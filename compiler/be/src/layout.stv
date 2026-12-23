@@ -54,6 +54,7 @@ pub const STEP_LANES: u8 = 0;
 pub const STEP_IF_TAG: u8 = 1;
 
 const NO_ROW: usize = 0xffff_ffff_ffff_ffff;
+const REFUSED: usize = NO_ROW - 1;
 
 // The text of error e, as stave-ir `LayoutError` displays it; `E_OK` and a code that is no error
 // have texts of their own.
@@ -380,7 +381,12 @@ impl MaskWalk {
     }
 
     fn known(&self, u: u32) -> bool {
-        return self.memo_lo[u as usize] != NO_ROW;
+        return self.memo_lo[u as usize] < REFUSED;
+    }
+
+    fn refuse(&mut self, u: u32) {
+        self.memo_lo[u as usize] = REFUSED;
+        self.touched.push(u);
     }
 
     fn push(&mut self, u: u32, ready: bool) {
@@ -388,7 +394,6 @@ impl MaskWalk {
         self.stk_r.push(ready);
     }
 
-    // The steps of t into the memo, after those of its parts; false: no answer.
     fn walk(&mut self, l: &Layouts, m: &model.Module, t: u32, limit: usize) -> bool {
         for k in 0..self.touched.len() {
             let u = self.touched[k] as usize;
@@ -396,6 +401,10 @@ impl MaskWalk {
         }
         self.touched.clear();
         self.pool.clear();
+        return self.fill(l, m, t, limit);
+    }
+
+    fn fill(&mut self, l: &Layouts, m: &model.Module, t: u32, limit: usize) -> bool {
         self.stk_t.clear();
         self.stk_r.clear();
         while self.memo_lo.len() < l.len() {
@@ -411,9 +420,9 @@ impl MaskWalk {
             self.stk_t.truncate(top);
             self.stk_r.truncate(top);
             if self.known(u) { continue; }
-            if l.err(u) != E_OK { return false; }
-            let k = l.shape(u);
+            if self.memo_lo[u as usize] == REFUSED || l.err(u) != E_OK { return self.stop(); }
             if !ready {
+                let k = l.shape(u);
                 self.push(u, true);
                 if k == SH_ARRAY {
                     let e = m.types.a_of(u);
@@ -428,48 +437,65 @@ impl MaskWalk {
                 continue;
             }
             let start = self.pool.len();
-            if k == SH_BYTES {
-                if m.types.tag_of(u) == types.TK_MASK {
-                    self.pool.push(MaskStep.{ kind: STEP_LANES, off: 0, ty: u, tag: 0, skip: 0 });
-                }
-            } else if k == SH_FIELDS {
-                let lo = l.fld_lo[u as usize];
-                for r in lo..lo + l.fld_n[u as usize] {
-                    if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
-                }
-            } else if k == SH_ARRAY {
-                match l.array(m, u) {
-                    Option.Some((e, stride, len)) => {
-                        if !self.known(e) { return false; }
-                        if self.memo_n[e as usize] > 0 {
-                            for i in 0..len {
-                                let (hi, base) = i.mul_wide(stride);
-                                if hi != 0 { return false; }
-                                if !self.append(start, e, base, limit) { return false; }
-                            }
-                        }
-                    }
-                    Option.None => { return false; }
-                }
-            } else if k == SH_ENUM {
-                for v in 0..l.variants(u) {
-                    let at = self.pool.len();
-                    self.pool.push(MaskStep.{ kind: STEP_IF_TAG, off: 0, ty: 0, tag: v, skip: 0 });
-                    let (a, b) = l.var_rows(u, v);
-                    for r in a..b {
-                        if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
-                    }
-                    let n = self.pool.len() - at - 1;
-                    if n == 0 {
-                        self.pool.truncate(at);
-                    } else {
-                        self.pool[at].skip = n;
-                    }
-                }
+            if !self.made(l, m, u, start, limit) {
+                self.pool.truncate(start);
+                self.refuse(u);
+                return self.stop();
             }
             self.memo_lo[u as usize] = start;
             self.memo_n[u as usize] = self.pool.len() - start;
             self.touched.push(u);
+        }
+        return true;
+    }
+
+    fn stop(&mut self) -> bool {
+        for r in 0..self.stk_t.len() {
+            if self.stk_r[r] { self.refuse(self.stk_t[r]); }
+        }
+        return false;
+    }
+
+    fn made(&mut self, l: &Layouts, m: &model.Module, u: u32, start: usize, limit: usize) -> bool {
+        let k = l.shape(u);
+        if k == SH_BYTES {
+            if m.types.tag_of(u) == types.TK_MASK {
+                self.pool.push(MaskStep.{ kind: STEP_LANES, off: 0, ty: u, tag: 0, skip: 0 });
+            }
+        } else if k == SH_FIELDS {
+            let lo = l.fld_lo[u as usize];
+            for r in lo..lo + l.fld_n[u as usize] {
+                if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
+            }
+        } else if k == SH_ARRAY {
+            match l.array(m, u) {
+                Option.Some((e, stride, len)) => {
+                    if !self.known(e) { return false; }
+                    if self.memo_n[e as usize] > 0 {
+                        for i in 0..len {
+                            let (hi, base) = i.mul_wide(stride);
+                            if hi != 0 { return false; }
+                            if !self.append(start, e, base, limit) { return false; }
+                        }
+                    }
+                }
+                Option.None => { return false; }
+            }
+        } else if k == SH_ENUM {
+            for v in 0..l.variants(u) {
+                let at = self.pool.len();
+                self.pool.push(MaskStep.{ kind: STEP_IF_TAG, off: 0, ty: 0, tag: v, skip: 0 });
+                let (a, b) = l.var_rows(u, v);
+                for r in a..b {
+                    if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
+                }
+                let n = self.pool.len() - at - 1;
+                if n == 0 {
+                    self.pool.truncate(at);
+                } else {
+                    self.pool[at].skip = n;
+                }
+            }
         }
         return true;
     }
@@ -490,6 +516,34 @@ impl MaskWalk {
             self.pool.push(s);
         }
         return true;
+    }
+}
+
+pub struct MaskTable {
+    lo: vec.Vec<usize>,
+    n: vec.Vec<usize>,
+    pool: vec.Vec<MaskStep>,
+}
+
+impl MaskTable {
+    pub fn compute(l: &Layouts, m: &model.Module, limit: usize) -> MaskTable {
+        let mut w = MaskWalk.new();
+        for t in 0..l.len() {
+            let _ = w.fill(l, m, t as% u32, limit);
+        }
+        let MaskWalk.{ memo_lo, memo_n, touched: _, pool, stk_t: _, stk_r: _ } = w;
+        return MaskTable.{ lo: memo_lo, n: memo_n, pool: pool };
+    }
+
+    pub fn steps(&self, t: u32) -> Option<&[MaskStep]> from self {
+        let i = t as usize;
+        if i >= self.lo.len() || self.lo[i] >= REFUSED { return Option.None; }
+        return Option.Some(&self.pool.as_slice()[self.lo[i]..self.lo[i] + self.n[i]]);
+    }
+
+    pub fn may_hold_mask(&self, t: u32) -> bool {
+        let i = t as usize;
+        return i >= self.lo.len() || self.lo[i] >= REFUSED || self.n[i] > 0;
     }
 }
 

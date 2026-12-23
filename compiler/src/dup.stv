@@ -36,6 +36,7 @@ import ir.types;
 import ir.umap;
 import prims.col;
 import prims.hindex;
+import prims.perm;
 import prims.ragged;
 import prims.search;
 import prims.sort;
@@ -531,7 +532,6 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
         }
     }
 
-    // Index generic unit instances by decl so conflict checks run over each decl's slice.
     let mut gen_decls = vec.Vec::<u32>.new();
     let mut gen_units = vec.Vec::<u32>.new();
     for i in 0..nu {
@@ -541,22 +541,8 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
         }
     }
     let gp = sort.sort_perm(gen_decls.as_slice());
-    let mut g_decl_key = vec.Vec::<u32>.new();
-    let mut g_lo = vec.Vec::<u32>.new();
-    let mut g_hi = vec.Vec::<u32>.new();
-    let mut g_list = vec.Vec::<u32>.with_capacity(gp.len());
-    let mut gk: usize = 0;
-    while gk < gp.len() {
-        let d = gen_decls.as_slice()[gp.as_slice()[gk] as usize];
-        let start = g_list.len() as% u32;
-        while gk < gp.len() && gen_decls.as_slice()[gp.as_slice()[gk] as usize] == d {
-            g_list.push(gen_units.as_slice()[gp.as_slice()[gk] as usize]);
-            gk = gk + 1;
-        }
-        g_decl_key.push(d);
-        g_lo.push(start);
-        g_hi.push(g_list.len() as% u32);
-    }
+    let g_decl = perm.gather(gen_decls.as_slice(), gp.as_slice());
+    let g_list = perm.gather(gen_units.as_slice(), gp.as_slice());
 
     let mut kept = vec.Vec::<u32>.new();
     for i in 0..nu {
@@ -620,16 +606,10 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
             for _ in 0..grp_d.len() { drop_d.push(false); }
             for a in 0..grp_d.len() {
                 let da = grp_d.as_slice()[a];
-                let pa = search.lower_bound(g_decl_key.as_slice(), da);
-                if pa >= g_decl_key.len() || g_decl_key.as_slice()[pa] != da { continue; }
-                let alo = g_lo.as_slice()[pa] as usize;
-                let ahi = g_hi.as_slice()[pa] as usize;
+                let (alo, ahi) = search.equal_range(g_decl.as_slice(), da);
                 for b in a + 1..grp_d.len() {
                     let db = grp_d.as_slice()[b];
-                    let pb = search.lower_bound(g_decl_key.as_slice(), db);
-                    if pb >= g_decl_key.len() || g_decl_key.as_slice()[pb] != db { continue; }
-                    let blo = g_lo.as_slice()[pb] as usize;
-                    let bhi = g_hi.as_slice()[pb] as usize;
+                    let (blo, bhi) = search.equal_range(g_decl.as_slice(), db);
                     let mut bad = false;
                     let mut x = alo;
                     while x < ahi && !bad {

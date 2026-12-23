@@ -3,8 +3,7 @@
 // or view (those are E0413 of the signatures), is asked whether its type implements `Sync`, in the
 // empty environment: no is E0417, at the static's type (else its name), after the initializer's
 // own diagnostics. Its body has an error then, so the diagnostic a failed evaluation deferred to
-// the body is not reported. A question the solver leaves open gives the body the error flag too,
-// without a diagnostic, so `build` refuses the program.
+// the body is not reported.
 import ast;
 import consteval;
 import decls;
@@ -43,37 +42,32 @@ fn asked(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast) 
     return out;
 }
 
-// Whether the type of static d implements `Sync`: `tc_traits.A_YES`, `A_NO`, or `A_WAIT`.
-fn sync_of(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, d: u32) -> u8 {
+fn is_sync(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, d: u32) -> bool {
     let sync = tc.tq.tr.lang.sync;
-    return tc.tq.holds(sg, 0, sg.cx.ty.as_slice()[d as usize], sync);
+    let ty = sg.cx.ty.as_slice()[d as usize];
+    return tc.tq.holds_now(sg, 0, ty, sync) == tc_traits.A_YES;
 }
 
 // Gives each asked static whose type is not answered `Sync` the error flag; the checker calls it
 // before it reports the evaluations' deferred diagnostics.
 pub fn mark(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast) {
     let xs = asked(tc, sg, ds, tree);
-    let mut open = false;
-    for i in 0..xs.len() {
-        if sync_of(tc, sg, xs.as_slice()[i]) == tc_traits.A_WAIT { open = true; }
-    }
-    if open { tc.tq.solve(sg); }
     for i in 0..xs.len() {
         let x = xs.as_slice()[i] as usize;
-        if sync_of(tc, sg, x as% u32) == tc_traits.A_YES { continue; }
+        if is_sync(tc, sg, x as% u32) { continue; }
         let o = tc.fx.body.as_slice()[x];
         tc.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
     }
 }
 
 // E0417 for each asked static whose type the solver answered is not `Sync`.
-pub fn report(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+pub fn report(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     let xs = asked(tc, sg, ds, tree);
     let ns = consteval.no_scope();
     let mut buf = vec.Vec::<u8>.new();
     for i in 0..xs.len() {
         let x = xs.as_slice()[i] as usize;
-        if sync_of(tc, sg, x as% u32) != tc_traits.A_NO { continue; }
+        if is_sync(tc, sg, x as% u32) { continue; }
         let g = sigs.decl_row(tree, ds, x) as usize;
         let base = tree.item_node.as_slice()[ds.item.as_slice()[x] as usize] as usize;
         let tn = consteval.child(tree, base, g, node_kinds.KIND_TYPE);

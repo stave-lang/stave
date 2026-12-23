@@ -1,0 +1,205 @@
+import files;
+import layout;
+import sigs;
+import tc_useful;
+import test_kit;
+import test_tc_builtins;
+import text;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn build(src: &str) -> (test_kit.Out, sigs.Sigs, layout.Shapes) {
+    let o = test_kit.single(src);
+    let fl = files.FileList.empty();
+    let sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let sh = layout.shapes(&o.ds, sg.cx.ty.as_slice(), &sg.params, sg.cx.wait.as_slice());
+    return (o, sg, sh);
+}
+
+fn no_variants(sh: &mut layout.Shapes, d: u32) {
+    debug.assert(sh.kind_of(d) == layout.SK_ENUM && sh.kind_of(d + 1) == layout.SK_NONE, "an enum, then its variant");
+    let lo = sh.v_lo.as_slice()[d as usize];
+    sh.v_lo.as_mut_slice()[d as usize + 1] = lo;
+}
+
+fn param_types(o: &test_kit.Out, sg: &sigs.Sigs) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    out.extend_from_slice(sg.params.row(o.item(o.module("main"), "f") as usize));
+    return out;
+}
+
+fn searched(tab: &mut types.Table, sh: &layout.Shapes, ps: &tc_useful.Pats, p: u32, t: u32) -> (bool, bool) {
+    let mut pa = layout.Parts.new();
+    let mut s = tc_useful.search();
+    let _ = s.describe(tab, sh, &mut pa, t);
+    s.begin();
+    s.prev.push(p);
+    let open = s.useful_row(tab, sh, &mut pa, ps, 1, 0, t);
+    return (open, s.exceeded);
+}
+
+fn single(ps: &mut tc_useful.Pats, k: usize) -> (u32, u32) {
+    let p = ps.alloc(1);
+    let sub = ps.alloc(k);
+    ps.set(p, tc_useful.C_SINGLE, 0, 0, 0, 0, sub, k as% u32);
+    return (p, sub);
+}
+
+const TYPES: &str = "enum Void { Z }\nenum Voids { A(Void), B(u32, Void) }\nenum Half { A(Void), B(u32) }\nstruct P { a: u32, b: bool }\nstruct V { a: u32, v: Void }\nstruct Rec { r: Rec, a: u32 }\nstruct X { y: Y, v: Void }\nstruct Y { x: X, a: u32 }\nview struct Node { next: Option<&Node>, n: u32 }\nenum Option<T: view> { Some(T), None }\nstruct Q { p: P, h: Half }\n";
+
+const QUESTIONS: &str = "fn f(a: Void, b: Voids, c: Half, d: P, e: V, g: Rec, h: X, i: Y, j: Node, k: Q, l: (P, bool), m: (Y, X), n: &(X, Y), o: (Void, P)) {}\nfn main() -> i32 { return 0; }\n";
+
+fn source() -> vec.Vec<u8> {
+    let mut s = vec.Vec::<u8>.new();
+    s.extend_from_slice(mem.str_bytes(TYPES));
+    s.extend_from_slice(mem.str_bytes(QUESTIONS));
+    return s;
+}
+
+test fn a_kept_answer_is_the_one_of_a_fresh_search() {
+    let src = source();
+    let (o, mut sg, mut sh) = build(text.string_of(src.as_slice()).as_str());
+    no_variants(&mut sh, o.item(o.module("main"), "Void"));
+    let qs = param_types(&o, &sg);
+    debug.assert(qs.len() == 14, "every question has a type");
+    let mut ps = tc_useful.pats();
+    let wild = ps.alloc(1);
+    let (two, _) = single(&mut ps, 2);
+    let (nested, inner) = single(&mut ps, 2);
+    let leaves = ps.alloc(2);
+    ps.set(inner, tc_useful.C_SINGLE, 0, 0, 0, 0, leaves, 2);
+    let (part, sub) = single(&mut ps, 2);
+    ps.set(sub + 1, tc_useful.C_BOOL, 0, 1, 0, 0, 0, 0);
+    let rows = [wild, two, nested, part];
+    for back in 0..2u32 {
+        let mut pa = layout.Parts.new();
+        let mut s = tc_useful.search();
+        for pass in 0..2u32 {
+            for k in 0..qs.len() {
+                let q = if back == 1 then qs.len() - 1 - k else k;
+                let t = qs.as_slice()[q];
+                debug.assert(!s.describe(&mut sg.cx.tab, &sh, &mut pa, t), "no tall field");
+                for r in 0..rows.len() {
+                    let (want, over) = searched(&mut sg.cx.tab, &sh, &ps, rows[r], t);
+                    let got = s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, rows[r], t);
+                    debug.assert(got == want && s.exceeded == over, "each question has the answer of a fresh search, in both orders, asked twice");
+                }
+            }
+        }
+    }
+}
+
+const HELD: &str = "enum First { A(X), B(Y) }\nenum Last { A(Y), B(X) }\nfn f(a: Option<Void>, b: Option<Voids>, c: Option<Half>, d: Option<P>, e: Option<V>, g: Option<Rec>, h: Option<X>, i: Option<Y>, j: Option<Q>, k: Option<(P, bool)>, l: Option<(Y, X)>, m: Option<&(X, Y)>, n: Option<(Void, P)>, o: Option<First>, p: Option<Last>, q: Option<Option<X>>) {}\nfn main() -> i32 { return 0; }\n";
+
+test fn the_types_with_a_value_are_the_expected_ones() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes(TYPES));
+    src.extend_from_slice(mem.str_bytes(HELD));
+    let (o, mut sg, mut sh) = build(text.string_of(src.as_slice()).as_str());
+    no_variants(&mut sh, o.item(o.module("main"), "Void"));
+    let qs = param_types(&o, &sg);
+    let want = [false, false, true, true, false, true, false, false, true, true, false, false, false, true, false, true];
+    debug.assert(qs.len() == want.len(), "every question has an answer");
+    let mut ps = tc_useful.pats();
+    let none = ps.alloc(1);
+    ps.set(none, tc_useful.C_VARIANT, 0, 1, 0, 0, 0, 0);
+    for back in 0..2u32 {
+        let mut pa = layout.Parts.new();
+        let mut s = tc_useful.search();
+        for _ in 0..2u32 {
+            for k in 0..qs.len() {
+                let q = if back == 1 then qs.len() - 1 - k else k;
+                let t = qs.as_slice()[q];
+                let _ = s.describe(&mut sg.cx.tab, &sh, &mut pa, t);
+                let past = q == 7 || q == 10 || q == 14;
+                debug.assert(s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, none, t) == (want[q] || past) && s.exceeded == past, "`None` leaves `Some` open when the type in it has a value, or the search of an empty cycle passes its limit");
+            }
+        }
+    }
+}
+
+test fn open_and_closed_let_patterns() {
+    let src = source();
+    let (o, mut sg, mut sh) = build(text.string_of(src.as_slice()).as_str());
+    no_variants(&mut sh, o.item(o.module("main"), "Void"));
+    let qs = param_types(&o, &sg);
+    let mut ps = tc_useful.pats();
+    let wild = ps.alloc(1);
+    let (two, _) = single(&mut ps, 2);
+    let (part, sub) = single(&mut ps, 2);
+    ps.set(sub + 1, tc_useful.C_BOOL, 0, 1, 0, 0, 0, 0);
+    let mut pa = layout.Parts.new();
+    let mut s = tc_useful.search();
+    for k in 0..qs.len() {
+        let t = qs.as_slice()[k];
+        let _ = s.describe(&mut sg.cx.tab, &sh, &mut pa, t);
+        let open = s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, wild, t);
+        let empty_cycle = k == 7 || k == 11;
+        debug.assert(open == empty_cycle && s.exceeded == empty_cycle, "a wildcard covers every type, but the search of a recursive one without a value may pass its limit");
+    }
+    let p = qs.as_slice()[3];
+    let pair = qs.as_slice()[10];
+    let gone = qs.as_slice()[13];
+    debug.assert(!s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, two, p), "a struct pattern of wildcards");
+    debug.assert(s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, part, p), "a field with one of two bools");
+    debug.assert(s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, part, pair), "a tuple with a wildcard and a refutable part");
+    debug.assert(!s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, two, gone), "a tuple without a value");
+    let u = sg.cx.tab.key(types.TK_INT, 5, 0);
+    debug.assert(s.let_open(&mut sg.cx.tab, &sh, &mut pa, &ps, two, u), "a pattern that is no pattern of the type is left to the search");
+}
+
+test fn a_wide_pattern_is_left_to_the_search() {
+    let (_, mut sg, sh) = build("fn main() -> i32 { return 0; }\n");
+    let tab = &mut sg.cx.tab;
+    let b = tab.key(types.TK_BOOL, 0, 0);
+    let mut ps = tc_useful.pats();
+    let mut pa = layout.Parts.new();
+    let mut s = tc_useful.search();
+    let widths = [0usize, 1, 499, 500, 1200];
+    for i in 0..widths.len() {
+        let n = widths[i];
+        tab.begin();
+        for _ in 0..n {
+            tab.push(b);
+        }
+        let t = tab.intern(types.TK_TUPLE, 0, 0);
+        let (p, sub) = single(&mut ps, n);
+        debug.assert(!s.describe(tab, &sh, &mut pa, t), "flat");
+        debug.assert(!s.let_open(tab, &sh, &mut pa, &ps, p, t) && !s.exceeded, "wildcards at every part");
+        if n == 0 { continue; }
+        ps.set(sub + (n - 1) as% u32, tc_useful.C_BOOL, 0, 0, 0, 0, 0, 0);
+        debug.assert(s.let_open(tab, &sh, &mut pa, &ps, p, t) && !s.exceeded, "the last part is refutable");
+    }
+}
+
+test fn a_tall_type_is_tall_each_time() {
+    let (o, mut sg, sh) = build("struct P { a: u32, b: bool }\nstruct W<T> { p: P, a: (((T, u8), u8), u8) }\nfn f(w: W<u8>, p: P) {}\nfn main() -> i32 { return 0; }\n");
+    let qs = param_types(&o, &sg);
+    let tab = &mut sg.cx.tab;
+    let w = qs.as_slice()[0];
+    let p = qs.as_slice()[1];
+    let d = tab.a_of(w);
+    let mut x = p;
+    while tab.height.as_slice()[x as usize] < types.MAX_HEIGHT - 2 {
+        x = test_tc_builtins.pair(tab, x, p);
+    }
+    tab.begin();
+    tab.push_garg(types.GA_TYPE, x, 0);
+    let tall = tab.intern(types.TK_ADT, d, 0);
+    let holder = test_tc_builtins.pair(tab, tall, p);
+    debug.assert(tall != types.ERR && holder != types.ERR, "both are under the height limit");
+    let mut pa = layout.Parts.new();
+    let mut s = tc_useful.search();
+    let refused = tab.refused;
+    debug.assert(s.describe(tab, &sh, &mut pa, tall) && s.describe(tab, &sh, &mut pa, tall), "a field past the limit, asked twice");
+    let n = tab.len();
+    debug.assert(!s.describe(tab, &sh, &mut pa, p) && !s.describe(tab, &sh, &mut pa, w), "types met on the way are not tall themselves");
+    debug.assert(s.describe(tab, &sh, &mut pa, holder) && s.describe(tab, &sh, &mut pa, holder), "a type that holds a tall one");
+    let k = tab.len();
+    let mut fresh = layout.Parts.new();
+    let mut again = tc_useful.search();
+    debug.assert(again.describe(tab, &sh, &mut fresh, holder) && !again.describe(tab, &sh, &mut fresh, w), "the answers of a fresh search");
+    debug.assert(tab.len() == k && n <= k && tab.refused == refused, "every type was made by the first walks, none refused");
+}

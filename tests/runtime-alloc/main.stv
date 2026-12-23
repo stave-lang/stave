@@ -1,0 +1,321 @@
+import runtime.alloc;
+import runtime.os;
+import std.atomic;
+import std.debug;
+import std.thread;
+import std.vec;
+
+const KIB: usize = 1024;
+const KEEP: usize = 8_388_608;
+const HUGE: usize = 0x4000_0000_0000_0000;
+const SIZES: [usize; 22] = [
+    1, 4096, 32767, 32768, 32769, 49151, 49152, 49153, 65535, 65536, 65537, 98304, 98305, 131072,
+    131073, 196608, 196609, 262143, 262144, 262145, 300000, 1048576,
+];
+const ALIGNS: [usize; 5] = [1, 8, 64, 4096, 65536];
+
+fn byte_at(k: usize, seed: usize) -> u8 {
+    return ((k *% 31) ^ (k >> 8) ^ seed) as% u8;
+}
+
+fn next_mark(k: usize, m: usize) -> usize {
+    if k < 8 || k + 8 >= m { return k + 1; }
+    return if k + 517 < m then k + 509 else m - 8;
+}
+
+unsafe("p holds m writable bytes") fn mark(p: *mut u8, m: usize, seed: usize) {
+    let mut k: usize = 0;
+    while k < m {
+        unsafe("k < m (this fn's obligation)") { *((p as usize + k) as *mut u8) = byte_at(k, seed); }
+        k = next_mark(k, m);
+    }
+}
+
+unsafe("p holds n bytes and mark(p, m, seed) was the last write") fn check(p: *mut u8, n: usize, m: usize, seed: usize) {
+    let mut k: usize = 0;
+    while k < n && k < m {
+        debug.assert(unsafe("k < n (this fn's obligation)") *((p as usize + k) as *const u8) == byte_at(k, seed), "the bytes of a block are its own");
+        k = next_mark(k, m);
+    }
+}
+
+fn large() -> usize {
+    let (_, l) = alloc.mapped();
+    return l;
+}
+
+fn every_size_and_alignment() {
+    for a in 0..ALIGNS.len() {
+        let mut held = vec.Vec::<usize>.new();
+        for round in 0..2usize {
+            for s in 0..SIZES.len() {
+                let p = alloc.alloc(SIZES[s], ALIGNS[a]);
+                debug.assert(p as usize % ALIGNS[a] == 0, "a block is aligned");
+                unsafe("p is a fresh block of this size") { mark(p, SIZES[s], round * 100 + s); }
+                held.push(p as usize);
+            }
+        }
+        for h in 0..held.len() {
+            let s = h % SIZES.len();
+            let p = held[h] as *mut u8;
+            unsafe("p is live, of this size and alignment, and freed once") {
+                check(p, SIZES[s], SIZES[s], h / SIZES.len() * 100 + s);
+                alloc.free(p, SIZES[s], ALIGNS[a]);
+            }
+        }
+    }
+}
+
+fn every_resize() {
+    for a in 0..ALIGNS.len() {
+        for old in 0..SIZES.len() {
+            for to in 0..SIZES.len() {
+                let n = SIZES[old];
+                let m = SIZES[to];
+                let p = alloc.alloc(n, ALIGNS[a]);
+                unsafe("p is a fresh block of n bytes; q replaces it") {
+                    mark(p, n, old);
+                    let q = alloc.realloc(p, n, ALIGNS[a], m);
+                    debug.assert(q as usize % ALIGNS[a] == 0, "a resized block is aligned");
+                    check(q, if n < m then n else m, n, old);
+                    mark(q, m, to);
+                    check(q, m, m, to);
+                    alloc.free(q, m, ALIGNS[a]);
+                }
+            }
+        }
+    }
+}
+
+fn a_block_stays_inside_its_class() {
+    let p = alloc.alloc(33000, 8);
+    unsafe("p is live and freed once, with its last size") {
+        debug.assert(alloc.realloc(p, 33000, 8, 49152) as usize == p as usize, "33000 to 49152 bytes");
+        debug.assert(alloc.realloc(p, 49152, 8, 32769) as usize == p as usize, "and back to 32769");
+        alloc.free(p, 32769, 8);
+        debug.assert(alloc.alloc(40000, 8) as usize == p as usize, "a freed block is the next one of its class");
+        alloc.free(p, 40000, 8);
+    }
+}
+
+fn the_count_of_mapped_bytes_is_exact() {
+    debug.assert(alloc.try_alloc(HUGE, 8) as usize == 0, "no address space for it");
+    let start = large();
+    let p = alloc.alloc(300000, 8);
+    debug.assert(large() == start + 303104, "whole pages");
+    unsafe("p is live and freed once, with its last size") {
+        let q = alloc.realloc(p, 300000, 8, 1048577);
+        debug.assert(large() == start + 1052672, "grown");
+        let r = alloc.realloc(q, 1048577, 8, 100000);
+        debug.assert(large() == start + 131072, "shrunk into a class");
+        let s = alloc.realloc(r, 100000, 8, 500000);
+        debug.assert(large() == start + 503808, "and out of it");
+        alloc.free(s, 500000, 8);
+    }
+    debug.assert(large() == start, "and returned");
+    let t = alloc.alloc(50000, 65536);
+    debug.assert(large() == start + 53248, "a block with a wider alignment has no class");
+    unsafe("t is live and freed once") { alloc.free(t, 50000, 65536); }
+    debug.assert(large() == start, "and is returned at once");
+}
+
+fn free_blocks_are_kept_up_to_a_limit() {
+    let size = 256 * KIB;
+    let count = 2 * KEEP / size;
+    debug.assert(alloc.try_alloc(HUGE, 8) as usize == 0, "no address space for it");
+    let start = large();
+    let mut held = vec.Vec::<usize>.with_capacity(count);
+    for k in 0..count {
+        let p = alloc.alloc(size, 8);
+        unsafe("p is a fresh block") { mark(p, size, k); }
+        held.push(p as usize);
+    }
+    debug.assert(large() == start + 2 * KEEP, "each block is a mapping of its own");
+    for k in 0..count {
+        unsafe("the block is live and freed once") {
+            check(held[k] as *mut u8, size, size, k);
+            alloc.free(held[k] as *mut u8, size, 8);
+        }
+    }
+    debug.assert(large() == start + KEEP, "half of them are kept");
+    let other = alloc.alloc(size / 4, 8);
+    debug.assert(large() == start + KEEP + size / 4, "a class has its own blocks");
+    unsafe("the block is live and freed once") { alloc.free(other, size / 4, 8); }
+    debug.assert(large() == start + KEEP, "which are not kept beyond the limit");
+    held.clear();
+    for k in 0..count / 2 { held.push(alloc.alloc(size, 8) as usize); }
+    debug.assert(large() == start + KEEP, "the kept blocks are used again");
+    for k in 0..count / 2 {
+        unsafe("the block is live and freed once") { alloc.free(held[k] as *mut u8, size, 8); }
+    }
+}
+
+fn a_refused_request_returns_the_kept_blocks() {
+    let p = alloc.alloc(100000, 8);
+    unsafe("p is a fresh block") { mark(p, 100000, 5); }
+    let q = alloc.alloc(200000, 8);
+    unsafe("q is live and freed once") { alloc.free(q, 200000, 8); }
+    let before = large();
+    let r = unsafe("p is live; a null result leaves it so") alloc.try_realloc(p, 100000, 8, HUGE);
+    debug.assert(r as usize == 0, "no address space for it");
+    unsafe("p is still live, and is freed once") {
+        check(p, 100000, 100000, 5);
+        debug.assert(large() + 262144 <= before, "the kept blocks went back to the kernel");
+        let live = large();
+        alloc.free(p, 100000, 8);
+        debug.assert(large() == live, "p is kept");
+    }
+    debug.assert(alloc.try_alloc(HUGE, 65536) as usize == 0, "nor with a wide alignment");
+    debug.assert(alloc.try_alloc(0xFFFF_FFFF_FFFF_FFFF, 8) as usize == 0, "nor past the last page");
+}
+
+fn blocks_change_threads() {
+    let mut slots = vec.Vec::<atomic.Usize>.new();
+    for _ in 0..64usize { slots.push(atomic.Usize.new(0)); }
+    let sizes = [40000usize, 60000, 90000, 130000, 190000, 260000, 200, 300000];
+    let last = slots.as_slice();
+    thread.par_for(0, 16, fn(w: usize) {
+        for k in 0..600usize {
+            let at = (k * 7 + w * 13) % 64;
+            let n = sizes[at % 8];
+            let p = alloc.alloc(n, 8);
+            unsafe("p is a fresh block of n bytes") { mark(p, n, at); }
+            let old = last[at].swap(p as usize);
+            if old != 0 {
+                unsafe("the swap took the block out of its slot: this thread alone has it") {
+                    check(old as *mut u8, n, n, at);
+                    alloc.free(old as *mut u8, n, 8);
+                }
+            }
+        }
+    });
+    for at in 0..64usize {
+        let p = slots[at].load();
+        let n = sizes[at % 8];
+        if p != 0 {
+            unsafe("no other thread runs: the block is live and freed once") {
+                check(p as *mut u8, n, n, at);
+                alloc.free(p as *mut u8, n, 8);
+            }
+        }
+    }
+}
+
+fn vecs_grow_on_every_thread() {
+    let mut sums = vec.Vec::<u64>.filled(48, 0);
+    thread.par_for_mut(sums.as_mut_slice(), fn(i: usize, s: &mut u64) {
+        for _ in 0..20u32 {
+            let mut v = vec.Vec::<u64>.new();
+            for k in 0..(i as u64) * 1500 { v.push(k); }
+            for k in 0..v.len() { debug.assert(v[k] == k as u64, "no element is lost"); }
+            *s = *s + v.len() as u64;
+        }
+    });
+    for i in 0..sums.len() { debug.assert(sums[i] == i as u64 * 1500 * 20, "every element counted"); }
+}
+
+fn class_of(bytes: usize) -> usize {
+    let mut c: usize = 16;
+    loop {
+        if bytes <= c { return c; }
+        if bytes <= c + c / 2 { return c + c / 2; }
+        c = c * 2;
+    }
+}
+
+fn capacities_of<const N: usize>() {
+    let mut v = vec.Vec::<[u8; N]>.new();
+    let mut want: usize = 0;
+    for k in 0..700usize {
+        if k == want {
+            let c = if want < 4 then 4 else want * 2;
+            want = if c * N <= 1024 then class_of(c * N) / N else c;
+        }
+        v.push([k as% u8; N]);
+        debug.assert(v.capacity() == want, "a full Vec doubles, and a small one fills its class");
+    }
+    for k in 0..v.len() { debug.assert(v[k][0] == k as% u8 && v[k][N - 1] == k as% u8, "growth keeps the elements"); }
+    let mut w = vec.Vec::<[u8; N]>.with_capacity(3);
+    debug.assert(w.capacity() == 3, "as asked");
+    w.extend_from_slice(&v[0..50]);
+    debug.assert(w.capacity() == (if 50 * N <= 1024 then class_of(50 * N) / N else 50), "a long slice asks for its own length");
+    w.try_reserve(101).unwrap();
+    debug.assert(w.capacity() == 151, "exactly what a reservation needs");
+    let full = 0xFFFF_FFFF_FFFF_FFFF / N;
+    debug.assert(w.try_reserve(full).is_err() && w.try_reserve(full - 49).is_err(), "more bytes than usize counts");
+    debug.assert(w.try_reserve(0xFFFF_FFFF_FFFF_FFFF).is_err(), "more elements than usize counts");
+    debug.assert(w.capacity() == 151 && w.len() == 50 && w[49][0] == 49, "a refused reservation changes nothing");
+}
+
+fn capacities_follow_the_classes() {
+    capacities_of::<1>();
+    capacities_of::<2>();
+    capacities_of::<3>();
+    capacities_of::<4>();
+    capacities_of::<5>();
+    capacities_of::<7>();
+    capacities_of::<8>();
+    capacities_of::<11>();
+    capacities_of::<12>();
+    capacities_of::<24>();
+    capacities_of::<31>();
+    capacities_of::<48>();
+    capacities_of::<85>();
+    capacities_of::<100>();
+    capacities_of::<255>();
+    capacities_of::<256>();
+    capacities_of::<257>();
+    capacities_of::<1024>();
+    capacities_of::<1025>();
+    capacities_of::<4096>();
+    let mut z = vec.Vec::<()>.new();
+    for _ in 0..100u32 { z.push(()); }
+    debug.assert(z.len() == 100 && z.capacity() == 0xFFFF_FFFF_FFFF_FFFF, "elements of no size need no room");
+}
+
+fn fill_the_address_space() -> vec.Vec<(usize, usize)> {
+    let mut maps = vec.Vec::<(usize, usize)>.with_capacity(4096);
+    let mut len: usize = 1 << 46;
+    while len >= 4096 {
+        let r = unsafe("fresh pages of no access the kernel picks") os.mmap(0, len, os.PROT_NONE, os.MAP_PRIVATE | os.MAP_ANONYMOUS | os.MAP_NORESERVE, -1, 0);
+        if r < 0 {
+            len = len / 2;
+        } else {
+            maps.push((r as% usize, len));
+        }
+    }
+    return maps;
+}
+
+fn a_thread_starts_in_the_room_of_the_kept_blocks() {
+    let (a, b) = thread.join(fn() -> u32 { return 1; }, fn() -> u32 { return 2; });
+    debug.assert(a + b == 3, "with room");
+    let mut held = vec.Vec::<usize>.new();
+    for _ in 0..24usize { held.push(alloc.alloc(256 * KIB, 8) as usize); }
+    for k in 0..held.len() {
+        unsafe("the block is live and freed once") { alloc.free(held[k] as *mut u8, 256 * KIB, 8); }
+    }
+    let kept = large();
+    let maps = fill_the_address_space();
+    let (c, d) = thread.join(fn() -> u32 { return 3; }, fn() -> u32 { return 4; });
+    for m in &maps {
+        let r = unsafe("the pages were mapped here and hold nothing") os.munmap(m.0, m.1);
+        debug.assert(r == 0, "unmapped");
+    }
+    debug.assert(c + d == 7, "without");
+    debug.assert(large() + 24 * 256 * KIB <= kept, "the kept blocks made the room");
+}
+
+fn main() -> i32 {
+    capacities_follow_the_classes();
+    every_size_and_alignment();
+    every_resize();
+    a_block_stays_inside_its_class();
+    the_count_of_mapped_bytes_is_exact();
+    free_blocks_are_kept_up_to_a_limit();
+    a_refused_request_returns_the_kept_blocks();
+    blocks_change_threads();
+    vecs_grow_on_every_thread();
+    a_thread_starts_in_the_room_of_the_kept_blocks();
+    return 0;
+}

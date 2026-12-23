@@ -214,6 +214,13 @@ test fn owner_of_finds_innermost_closure() {
     let sd = c.o.tree.size.as_slice()[c.cp.node.as_slice()[od as usize] as usize];
     debug.assert(sd < sb, "inner param owned by smaller closure");
     debug.assert(lo.owner_of(&x, NONE) == NONE, "NONE node owned by fn");
+    for l in 0..lo.owners() {
+        let node = lo.l_node.as_slice()[l];
+        let o = lo.owner_of(&x, node);
+        debug.assert(lo.local_owner(&x, l) == o, "a local's closure is the one of its node");
+    }
+    lo.cut_owners(1);
+    debug.assert(lo.l_owner.len() == 1, "forgotten owners are found again");
 }
 
 test fn local_of_resolves_uses_and_rejects_non_locals() {

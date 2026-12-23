@@ -1,0 +1,59 @@
+import pieces;
+import std.debug;
+import std.thread;
+import std.vec;
+
+fn check(sizes: &[usize], old: usize, workers: usize) {
+    let mut ends = vec.Vec::<usize>.new();
+    let mut fills = vec.Vec::<u32>.new();
+    let mut n: usize = 0;
+    for k in 0..sizes.len() {
+        n = n + sizes[k];
+        ends.push(n);
+        fills.push(k as% u32);
+    }
+    let mut out = vec.Vec::<u32>.filled(old, 77);
+    let ps = pieces.Pieces.new(&mut out, ends.as_slice(), fills.as_slice());
+    thread.par_for(0, workers, fn(_w: usize) {
+        loop {
+            match ps.take() {
+                Option.Some(q) => {
+                    let mut p = q;
+                    let at = p.index as% u32;
+                    let xs = p.as_mut_slice();
+                    for i in 0..xs.len() {
+                        debug.assert(xs[i] == at, "a piece starts with its fill");
+                        if i % 3 != 0 { xs[i] = at * 1000 + ((i % 1000) as% u32); }
+                    }
+                }
+                Option.None => { break; }
+            }
+        }
+    });
+    debug.assert(ps.take().is_none(), "nothing is left");
+    ps.finish();
+    debug.assert(out.len() == old + n, "the pieces follow the old elements");
+    for i in 0..old {
+        debug.assert(out[i] == 77, "the old elements stay");
+    }
+    let mut at = old;
+    for k in 0..sizes.len() {
+        for i in 0..sizes[k] {
+            let want = if i % 3 != 0 then k * 1000 + i % 1000 else k;
+            debug.assert(out[at + i] as usize == want, "each piece in its place");
+        }
+        at = at + sizes[k];
+    }
+}
+
+test fn pieces_are_handed_out_once_and_stay_in_order() {
+    let none = [0usize; 0];
+    check(&none, 0, 1);
+    check(&none, 3, 4);
+    check(&[0usize], 0, 1);
+    check(&[1usize], 0, 1);
+    check(&[0usize, 5, 0, 0, 7, 0], 2, 3);
+    check(&[100000usize, 1, 0, 65536, 3], 1, 8);
+    let many = [37usize; 500];
+    check(&many, 0, 16);
+}

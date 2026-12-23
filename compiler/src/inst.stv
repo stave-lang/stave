@@ -38,6 +38,7 @@ import traits;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.perm;
 import prims.search;
 import prims.sort;
 import std.debug;
@@ -177,9 +178,10 @@ fn key_hash(c: u32, w: &[u32]) -> u64 {
 // given only this cannot read the instance `St` is in: the impl of a type, a unification, a
 // layout answer alike whichever instance was entered last.
 struct Tables {
-    // pair(trait, impl) of each impl of a trait, sorted; an impl's methods by pair(impl, name)
-    ti_keys: vec.Vec<u64>,
-    imeth: umap.Map,
+    read: bool,
+    impls: Index,
+    methods: Index,
+    arg: vec.Vec<u32>,
     // the layouts asked: a type's row of its answer (whether it has one, its size, its alignment)
     lay: umap.Map,
     lay_ok: vec.Vec<bool>,
@@ -203,17 +205,16 @@ pub struct St {
 }
 
 impl St {
-    // The scratch, with the impls of each trait and the methods of each impl of ds read. Whether
-    // a type holds a param is the table's own fact (`types.Table.holds_param`): `ntypes` sizes
-    // nothing.
-    pub fn new(ntypes: usize, ds: &decls.Decls) -> St {
-        let mut st = St.{
+    pub fn new(_ntypes: usize, _ds: &decls.Decls) -> St {
+        return St.{
             args: vec.Vec::<u32>.new(),
             sm: umap.Map.new(),
             sv: vec.Vec::<u32>.new(),
             tb: Tables.{
-                ti_keys: vec.Vec::<u64>.new(),
-                imeth: umap.Map.new(),
+                read: false,
+                impls: Index.new(),
+                methods: Index.new(),
+                arg: vec.Vec::<u32>.new(),
                 lay: umap.Map.new(),
                 lay_ok: vec.Vec::<bool>.new(),
                 lay_size: vec.Vec::<u64>.new(),
@@ -222,8 +223,6 @@ impl St {
             },
             cargs: vec.Vec::<u32>.new(),
         };
-        st.index_impls(ds);
-        return st;
     }
 
     // Reads the types of the instance with arguments args (3 words each; none: no instance). A
@@ -270,26 +269,71 @@ impl St {
             self.sv.as_mut_slice()[i as usize] = v;
         }
     }
+}
 
-    // Reads the impls of each trait and the methods of each impl of ds.
-    fn index_impls(&mut self, ds: &decls.Decls) {
-        let nd = ds.decls();
-        for e in 0..nd {
+struct Index {
+    key: vec.Vec<u64>,
+    decl: vec.Vec<u32>,
+}
+
+impl Index {
+    fn new() -> Index {
+        return Index.{ key: vec.Vec::<u64>.new(), decl: vec.Vec::<u32>.new() };
+    }
+
+    fn push(&mut self, key: u64, d: u32) {
+        self.key.push(key);
+        self.decl.push(d);
+    }
+
+    fn sorted(&self) -> Index {
+        let p = sort.sort_perm(self.key.as_slice());
+        return Index.{ key: perm.gather(self.key.as_slice(), p.as_slice()), decl: perm.gather(self.decl.as_slice(), p.as_slice()) };
+    }
+
+    fn at(&self, key: u64, i: usize) -> u32 {
+        return if i < self.key.len() && self.key.as_slice()[i] == key then self.decl.as_slice()[i] else NONE;
+    }
+
+    fn first(&self, key: u64) -> u32 {
+        return self.at(key, search.lower_bound(self.key.as_slice(), key));
+    }
+}
+
+impl Tables {
+    fn index(&mut self, x: &In, tab: &types.Table) {
+        let ds = x.ds;
+        self.arg = col.filled(ds.decls(), NONE);
+        for e in 0..ds.decls() {
             let k = ds.kind.as_slice()[e];
-            let p = ds.parent.as_slice()[e];
-            if k == decls.DK_IMPL && ds.impl_trait.as_slice()[e] != NONE {
-                self.tb.ti_keys.push(search.pair(ds.impl_trait.as_slice()[e], e as% u32));
-            } else if k == decls.DK_METHOD && p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL {
-                let _ = self.tb.imeth.insert(search.pair(p, ds.name.as_slice()[e]), e as% u32);
+            let imp = if k == decls.DK_METHOD then ds.parent.as_slice()[e] else e as% u32;
+            if (k != decls.DK_METHOD && k != decls.DK_IMPL) || imp == NONE || ds.kind.as_slice()[imp as usize] != decls.DK_IMPL { continue; }
+            let tr = ds.impl_trait.as_slice()[imp as usize];
+            if tr == NONE { continue; }
+            if k == decls.DK_METHOD {
+                self.methods.push(search.pair(imp, ds.name.as_slice()[e]), e as% u32);
+            } else {
+                let r = x.sg.trait_ref.as_slice()[e];
+                if r != NONE {
+                    let args = x.sg.b_args.row(r as usize);
+                    if args.len() > 1 && args[0] == types.GA_TYPE && !tab.holds_param(args[1]) && !tab.has_err(args[1]) { self.arg.as_mut_slice()[e] = args[1]; }
+                }
+                let t = x.sg.cx.ty.as_slice()[e];
+                let whole = (t as usize) < tab.len() && !tab.holds_param(t);
+                self.impls.push(search.pair(tr, if whole then WHOLE | t else head_of(tab, t)), imp);
             }
         }
-        let tp = sort.sort_perm(self.tb.ti_keys.as_slice());
-        let mut tk = vec.Vec::<u64>.with_capacity(tp.len());
-        for j in 0..tp.len() {
-            tk.push(self.tb.ti_keys.as_slice()[tp.as_slice()[j] as usize]);
-        }
-        self.tb.ti_keys = tk;
+        self.impls = self.impls.sorted();
+        self.methods = self.methods.sorted();
+        self.read = true;
     }
+}
+
+const WHOLE: u32 = 0x8000_0000;
+
+fn head_of(tab: &types.Table, t: u32) -> u32 {
+    if t as usize >= tab.len() || tab.tag_of(t) == types.TK_PARAM { return NONE; }
+    return if tab.tag_of(t) == types.TK_ADT then tab.a_of(t) else NONE - 1 - tab.tag_of(t) as u32;
 }
 
 // The tables the facts read: signatures, decls, the token tree, the checker's target rows, the
@@ -769,11 +813,28 @@ pub fn find_impl(x: &In, tab: &types.Table, st: &mut St, tr: u32, targs: &[u32],
 
 fn impl_of(x: &In, tab: &types.Table, tb: &mut Tables, tr: u32, targs: &[u32], t: u32, out: &mut vec.Vec<u32>) -> u32 {
     let mut found = NONE;
-    let mut j = search.lower_bound(tb.ti_keys.as_slice(), search.pair(tr, 0));
+    if !tb.read { tb.index(x, tab); }
+    let whole = if (t as usize) < tab.len() then WHOLE | t else NONE;
+    let keys = [search.pair(tr, whole), search.pair(tr, head_of(tab, t)), search.pair(tr, NONE)];
+    let mut at = [0usize; 3];
+    for k in 0usize..3 {
+        at[k] = if k < 2 && keys[k] == keys[2] then tb.impls.key.len() else search.lower_bound(tb.impls.key.as_slice(), keys[k]);
+    }
     let mut w = vec.Vec::<u32>.new();
-    while j < tb.ti_keys.len() && (tb.ti_keys.as_slice()[j] >> 32) as% u32 == tr {
-        let imp = (tb.ti_keys.as_slice()[j] & 0xffff_ffff) as% u32;
-        j = j + 1;
+    loop {
+        let mut imp = NONE;
+        let mut list: usize = 0;
+        for k in 0usize..3 {
+            let e = tb.impls.at(keys[k], at[k]);
+            if e < imp {
+                imp = e;
+                list = k;
+            }
+        }
+        if imp == NONE { break; }
+        at[list] = at[list] + 1;
+        let a0 = tb.arg.as_slice()[imp as usize];
+        if a0 != NONE && targs.len() > 1 && targs[0] == types.GA_TYPE && targs[1] != a0 { continue; }
         let (_, own) = x.gens(imp);
         w.clear();
         for _k in 0..3 * own as usize {
@@ -880,7 +941,7 @@ pub fn cond_value_of(x: &In, tab: &types.Table, st: &mut St, form: u8, neg: bool
 // The `drop` method of `Drop` impl imp, whose params' arguments are out (the method has none of
 // its own); NONE when the impl has no such method.
 fn drop_of_impl(x: &In, tb: &Tables, imp: u32, out: &vec.Vec<u32>) -> u32 {
-    let m = tb.imeth.get(search.pair(imp, x.drop_name));
+    let m = tb.methods.first(search.pair(imp, x.drop_name));
     if m == NONE { return NONE; }
     let (par, own) = x.gens(m);
     if own != 0 || 3 * par as usize != out.len() { return NONE; }
@@ -954,7 +1015,7 @@ pub fn trait_method_display(x: &In, tab: &types.Table, st: &mut St, c: u32, tr: 
     let none = vec.Vec::<u32>.new();
     let imp = impl_of(x, tab, &mut st.tb, tr, none.as_slice(), self_t, &mut out);
     if imp == NONE && scalar_ty(tab, self_t) { return (TM_SCALAR, NONE); }
-    let m = if imp == NONE || imp == TWO then NONE else st.tb.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
+    let m = if imp == NONE || imp == TWO then NONE else st.tb.methods.first(search.pair(imp, x.ds.name.as_slice()[c as usize]));
     if m == NONE { return (TM_OPEN, NONE); }
     st.cargs.clear();
     st.cargs.extend_from_slice(out.as_slice());
@@ -974,7 +1035,7 @@ fn method_of(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr: u32, 
     let mut out = vec.Vec::<u32>.new();
     let imp = impl_of(x, tab, &mut st.tb, tr, targs, self_t, &mut out);
     if imp == NONE && scalar_ty(tab, self_t) { return (TM_SCALAR, NONE); }
-    let m = if imp == NONE || imp == TWO then NONE else st.tb.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
+    let m = if imp == NONE || imp == TWO then NONE else st.tb.methods.first(search.pair(imp, x.ds.name.as_slice()[c as usize]));
     if m == NONE { return (TM_OPEN, NONE); }
     st.cargs.clear();
     st.cargs.extend_from_slice(out.as_slice());

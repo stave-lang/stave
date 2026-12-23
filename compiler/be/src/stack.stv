@@ -28,10 +28,9 @@
 // reads a value another node of it writes in the same pass, and the only answer that could
 // depend on the order is which `Why` of a component's acyclic bound wins, of which only
 // bounded / unbounded is kept.
-import ir.generated.intrinsic_table;
-import ir.generated.ir_text_terminals;
+import link;
+import scan;
 import ir.bytes;
-import ir.intrinsics;
 import ir.known;
 import ir.model;
 import ir.types;
@@ -42,6 +41,7 @@ import prims.sort;
 import std.debug;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -105,47 +105,6 @@ fn known_bytes(d: Depth) -> u64 {
     return if d.why == W_OK then d.bytes else 0;
 }
 
-// Intrinsic classes for the bound.
-const IC_NONE: u8 = 0;
-const IC_CPU_INIT: u8 = 1;
-const IC_COPY_BYTES: u8 = 2;
-const IC_FOREIGN: u8 = 3;
-const IC_FILL_BYTES: u8 = 4;
-const IC_CONTEXT: u8 = 5;
-
-fn in_table(name: &[u8]) -> bool {
-    let off = intrinsic_table.INTR_NAME_OFF;
-    let names = intrinsic_table.INTR_NAME;
-    for r in 0..intrinsic_table.INTR_N {
-        if names[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
-    }
-    return false;
-}
-
-// What the bound reads of intrinsic `name`: `cpu_init` calls `runtime.cpu.init`, `copy_bytes`
-// calls `std.slice.copy_raw`, `fill_bytes` calls `std.slice.fill_raw`, `ccall<k>` runs C code; a name outside the table has no known frame
-// size either (the verifier refuses such a name, and the PTX set, before this runs).
-fn intr_class(name: &[u8]) -> u8 {
-    if name.eq(mem.str_bytes("cpu_init")) { return IC_CPU_INIT; }
-    if name.eq(mem.str_bytes("copy_bytes")) { return IC_COPY_BYTES; }
-    if name.eq(mem.str_bytes("fill_bytes")) { return IC_FILL_BYTES; }
-    if name.eq(mem.str_bytes("thread_block")) || name.eq(mem.str_bytes("call_on_host")) || name.eq(mem.str_bytes("lib_resume")) { return IC_CONTEXT; }
-    if intrinsics.is_wasm(name) { return IC_NONE; }
-    if !in_table(name) { return IC_FOREIGN; }
-    if name.len() >= 5 && name[0..5].eq(mem.str_bytes("ccall")) { return IC_FOREIGN; }
-    return IC_NONE;
-}
-
-// The first fn with a body marked as the known item of path p, or NONE.
-fn known_body(m: &model.Module, kt: &known.Table, p: &str) -> u32 {
-    let k = kt.find(mem.str_bytes(p));
-    if k == NONE { return NONE; }
-    for f in 0..m.fns() {
-        if m.fn_known[f] == k && m.has_body(f) { return f as% u32; }
-    }
-    return NONE;
-}
-
 // Whether fn g's code was made a fn value of type t: t has g's params (`env`: all but its
 // trailing environment param) and its return type. Features are not compared.
 pub fn made_at(m: &model.Module, g: usize, env: bool, t: u32) -> bool {
@@ -161,102 +120,10 @@ pub fn made_at(m: &model.Module, g: usize, env: bool, t: u32) -> bool {
     return vtypes.is_unit(m, x[np]);
 }
 
-// What each fn's body calls: its direct callees, its fn-value calls and their fn types, whether
-// one of those has a type that is no fn type, whether it runs C code; and the fns made into fn
-// values anywhere.
-struct Calls {
-    direct: ragged.Ragged<u32>,
-    vtys: ragged.Ragged<u32>,
-    ind: vec.Vec<bool>,
-    untyped: vec.Vec<bool>,
-    foreign: vec.Vec<bool>,
-    made: vec.Vec<bool>,
-    values: ragged.Ragged<u32>,
-    context: vec.Vec<bool>,
-}
-
-impl Calls {
-    fn new(nf: usize) -> Calls {
-        return Calls.{ direct: ragged.Ragged::<u32>.new(), vtys: ragged.Ragged::<u32>.new(), ind: col.filled(nf, false), untyped: col.filled(nf, false), foreign: col.filled(nf, false), made: col.filled(nf, false), values: ragged.Ragged::<u32>.new(), context: col.filled(nf, false) };
-    }
-
-    // Operand o made into a fn value when it names a fn.
-    fn value(&mut self, m: &model.Module, o: usize) {
-        if m.opnd_kind[o] != model.O_FUNC { return; }
-        let g = m.opnd_id[o] as usize;
-        if g < self.made.len() {
-            self.made[g] = true;
-            self.values.push(g as% u32);
-        }
-    }
-
-    // The rows of fn f (a fn without a body calls nothing).
-    fn scan(&mut self, m: &model.Module, f: usize, cpu_init: u32, copy_raw: u32, fill_raw: u32, icls: &[u8]) {
-        if m.has_body(f) {
-            let blo = m.fn_blk_lo[f] as usize;
-            let vlo = m.fn_val_lo[f] as usize;
-            for b in blo..blo + m.fn_blk_n[f] as usize {
-                let il = m.blk_ins_lo[b] as usize;
-                for i in il..il + m.blk_ins_n[b] as usize {
-                    let op = m.ins_op[i];
-                    let ol = m.ins_opnd_lo[i] as usize;
-                    let on = m.ins_opnd_n[i] as usize;
-                    let call = op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND;
-                    let named = call && on > 0 && m.opnd_kind[ol] == model.O_FUNC;
-                    if named {
-                        let g = m.opnd_id[ol] as usize;
-                        // an import runs C code on this stack: no frame size is known for it
-                        if g < m.fns() && !m.has_body(g) && m.fn_flags[g] & model.F_SYMBOL != 0 { self.foreign[f] = true; }
-                        self.direct.push(g as% u32);
-                    } else if op == ir_text_terminals.IR_T_CALL_DOT_IND {
-                        self.ind[f] = true;
-                        let mut t = NONE;
-                        if on > 0 && m.opnd_kind[ol] == model.O_VALUE { t = m.val_ty[vlo + m.opnd_id[ol] as usize]; }
-                        if t != NONE && m.types.tag_of(t) == types.TK_FN {
-                            self.vtys.push(t);
-                        } else {
-                            self.untyped[f] = true;
-                        }
-                    } else if op == ir_text_terminals.IR_T_INTR {
-                        let c = icls[m.ins_intr[i] as usize];
-                        if c == IC_CPU_INIT {
-                            if cpu_init != NONE { self.direct.push(cpu_init); }
-                        } else if c == IC_COPY_BYTES {
-                            if copy_raw != NONE { self.direct.push(copy_raw); }
-                        } else if c == IC_FILL_BYTES {
-                            if fill_raw != NONE { self.direct.push(fill_raw); }
-                        } else if c == IC_FOREIGN {
-                            self.foreign[f] = true;
-                        } else if c == IC_CONTEXT {
-                            self.context[f] = true;
-                        }
-                    }
-                    let skip: usize = if named then 1 else 0;
-                    for o in ol + skip..ol + on {
-                        self.value(m, o);
-                    }
-                }
-                let top = m.blk_topnd[b];
-                if top != NONE { self.value(m, top as usize); }
-                let tl = m.blk_tgt_lo[b] as usize;
-                for t in tl..tl + m.blk_tgt_n[b] as usize {
-                    let ol = m.tgt_opnd_lo[t] as usize;
-                    for o in ol..ol + m.tgt_opnd_n[t] as usize {
-                        self.value(m, o);
-                    }
-                }
-            }
-        }
-        self.direct.end_row();
-        self.vtys.end_row();
-        self.values.end_row();
-    }
-}
-
 // Whether a fn-value call of fn f (with `calls`) may reach fn g made into a value: only the shape
 // decides, with or without an environment.
-fn reaches(m: &model.Module, c: &Calls, f: usize, g: u32) -> bool {
-    if c.untyped[f] || g as usize >= m.fns() { return true; }
+fn reaches(m: &model.Module, c: &scan.Scan, f: usize, g: u32) -> bool {
+    if c.is(f, scan.H_UNTYPED) || g as usize >= m.fns() { return true; }
     let vt = c.vtys.row(f);
     for k in 0..vt.len() {
         if made_at(m, g as usize, false, vt[k]) || made_at(m, g as usize, true, vt[k]) { return true; }
@@ -335,19 +202,27 @@ fn components(start: &[u32], to: &[u32]) -> vec.Vec<u32> {
     return comp;
 }
 
-// CSR of the sorted edges `frm`/`to` over `total` nodes: (start, to).
-fn csr(total: usize, frm: &[u32], to: &[u32], start: &mut vec.Vec<u32>, out: &mut vec.Vec<u32>) {
-    start.clear();
-    start.extend_from_slice(col.filled(total + 1, 0u32).as_slice());
-    for k in 0..frm.len() {
-        let a = frm[k] as usize + 1;
-        start[a] = start[a] + 1;
+struct Csr {
+    start: vec.Vec<u32>,
+    to: vec.Vec<u32>,
+}
+
+impl Csr {
+    fn new(total: usize, edges: usize) -> Csr {
+        return Csr.{ start: col.filled(total + 1, 0u32), to: vec.Vec::<u32>.with_capacity(edges) };
     }
-    for x in 0..total {
-        start[x + 1] = start[x + 1] + start[x];
+
+    fn push(&mut self, a: usize, b: u32) {
+        self.start[a + 1] = self.start[a + 1] + 1;
+        self.to.push(b);
     }
-    out.clear();
-    out.extend_from_slice(to);
+
+    fn close(&mut self) {
+        let s = self.start.as_mut_slice();
+        for x in 1..s.len() {
+            s[x] = s[x] + s[x - 1];
+        }
+    }
 }
 
 // The bound's graph of a module, with its components and reserve-table slots.
@@ -386,7 +261,6 @@ pub struct Graph {
     // `runtime.panic.trap` runs on the alternate stack (or the module has none)
     pub trap_on_alt: bool,
     pub context: vec.Vec<bool>,
-    pub values: ragged.Ragged<u32>,
     pub unresolved: vec.Vec<bool>,
 }
 
@@ -439,14 +313,18 @@ impl Graph {
 // (no reserve slots, the empty tables): built without the call graph, this graph would find
 // cycles and slots stave-driver never has.
 pub fn graph(m: &model.Module) -> Graph {
-    return graph_of(m, false);
+    return graph_with(m, &scan.of(m));
 }
 
-pub fn lib_graph(m: &model.Module) -> Graph {
-    return graph_of(m, true);
+pub fn graph_with(m: &model.Module, c: &scan.Scan) -> Graph {
+    return graph_of(m, c, false);
 }
 
-fn graph_of(m: &model.Module, lib: bool) -> Graph {
+pub fn lib_graph(m: &model.Module, c: &scan.Scan) -> Graph {
+    return graph_of(m, c, true);
+}
+
+fn graph_of(m: &model.Module, c: &scan.Scan, lib: bool) -> Graph {
     debug.assert(m.has_stack, "the stack bound of a module without a stack section");
     let n = m.node_rec.len();
     let nf = m.fns();
@@ -509,26 +387,19 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
     let mut poison = col.filled(total, bounded(0));
     let mut unresolved = col.filled(total, false);
 
+    let mut base = vec.Vec::<u64>.with_capacity(ne);
     let mut keys = vec.Vec::<u64>.new();
     for x in 0..n {
         for e in g_start[x] as usize..g_start[x + 1] as usize {
             let k = m.edge_kind[e];
-            if k != model.EDGE_SPAWN { keys.push(edge_key(x as% u32, m.edge_to[e], k == model.EDGE_INDIRECT)); }
+            if k == model.EDGE_SPAWN { continue; }
+            let key = edge_key(x as% u32, m.edge_to[e], k == model.EDGE_INDIRECT);
+            let last = base.len();
+            if last > 0 && key < base[last - 1] { keys.push(key); } else { base.push(key); }
         }
     }
     let kt = known.Table.new();
-    let queued = known_body(m, &kt, "runtime.thread.run_queued");
-    let cpu_init = known_body(m, &kt, "runtime.cpu.init");
-    let copy_raw = known_body(m, &kt, "std.slice.copy_raw");
-    let fill_raw = known_body(m, &kt, "std.slice.fill_raw");
-    let mut icls = vec.Vec::<u8>.new();
-    for r in 0..m.intr.rows() {
-        icls.push(intr_class(m.intr.row(r)));
-    }
-    let mut c = Calls.new(nf);
-    for f in 0..nf {
-        c.scan(m, f, cpu_init, copy_raw, fill_raw, icls.as_slice());
-    }
+    let queued = link.known_body(m, &kt, "runtime.thread.run_queued");
     // a fn made into a fn value that no call-graph node stands for: a fn-value call of a type it
     // can have been made at may reach its own node; one without any node leaves every fn-value
     // call unresolved
@@ -573,11 +444,11 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
                     }
                 }
             }
-            if c.foreign[f] && poison[xi].why == W_OK { poison[xi] = unbounded(W_FOREIGN, x); }
-            let value_call = c.ind[f] && f as% u32 != queued;
+            if c.is(f, scan.H_FOREIGN) && poison[xi].why == W_OK { poison[xi] = unbounded(W_FOREIGN, x); }
+            let value_call = c.is(f, scan.H_IND) && f as% u32 != queued;
             if value_call {
                 for k in 0..ov_f.len() {
-                    if reaches(m, &c, f, ov_f[k]) { keys.push(edge_key(x, ov_y[k], true)); }
+                    if reaches(m, c, f, ov_f[k]) { keys.push(edge_key(x, ov_y[k], true)); }
                 }
             }
             if value_call {
@@ -592,21 +463,6 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
             }
         }
     }
-    // the edges sorted by (from, to, through a fn value), each once
-    let perm = sort.sort_perm(keys.as_slice());
-    let mut e_from = vec.Vec::<u32>.new();
-    let mut e_to = vec.Vec::<u32>.new();
-    let mut e_ind = vec.Vec::<bool>.new();
-    for k in 0..perm.len() {
-        let key = keys[perm[k] as usize];
-        if k > 0 && keys[perm[k - 1] as usize] == key { continue; }
-        e_from.push((key >> 33) as% u32);
-        e_to.push(((key >> 1) & 0xffff_ffff) as% u32);
-        e_ind.push((key & 1) == 1);
-    }
-    let mut full_start = vec.Vec::<u32>.new();
-    let mut full_to = vec.Vec::<u32>.new();
-    csr(total, e_from.as_slice(), e_to.as_slice(), &mut full_start, &mut full_to);
     // a node of mixed fns counts as one that runs where it is called
     let mut alt = col.filled(total, false);
     let mut code = col.filled(total, false);
@@ -620,18 +476,34 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
         }
         alt[x] = all;
     }
-    let mut u_from = vec.Vec::<u32>.new();
-    let mut u_to = vec.Vec::<u32>.new();
-    let mut ind = vec.Vec::<bool>.new();
-    for k in 0..e_from.len() {
-        if alt[e_from[k] as usize] { continue; }
-        u_from.push(e_from[k]);
-        u_to.push(e_to[k]);
-        ind.push(e_ind[k]);
+    // the edges sorted by (from, to, through a fn value), each once
+    let perm = sort.sort_perm(keys.as_slice());
+    let edges = base.len() + perm.len();
+    let mut full = Csr.new(total, edges);
+    let mut runs = Csr.new(total, edges);
+    let mut ind = vec.Vec::<bool>.with_capacity(edges);
+    let mut loops = vec.Vec::<u32>.new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut last: u64 = 0xffff_ffff_ffff_ffff;
+    while i < base.len() || j < perm.len() {
+        let own = j == perm.len() || i < base.len() && base[i] <= keys[perm[j] as usize];
+        let key = if own then base[i] else keys[perm[j] as usize];
+        if own { i = i + 1; } else { j = j + 1; }
+        if key == last { continue; }
+        last = key;
+        let a = (key >> 33) as usize;
+        let b = ((key >> 1) & 0xffff_ffff) as% u32;
+        full.push(a, b);
+        if alt[a] { continue; }
+        runs.push(a, b);
+        ind.push((key & 1) == 1);
+        if a == b as usize { loops.push(b); }
     }
-    let mut start = vec.Vec::<u32>.new();
-    let mut to = vec.Vec::<u32>.new();
-    csr(total, u_from.as_slice(), u_to.as_slice(), &mut start, &mut to);
+    full.close();
+    runs.close();
+    let Csr.{ start: full_start, to: full_to } = full;
+    let Csr.{ start, to } = runs;
     let comp = components(start.as_slice(), to.as_slice());
     let mut ncomp: usize = 0;
     for x in 0..total {
@@ -645,10 +517,10 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
     for k in 0..ncomp {
         cycle[k] = size[k] > 1;
     }
-    for k in 0..u_from.len() {
-        if u_from[k] == u_to[k] { cycle[comp[u_from[k] as usize] as usize] = true; }
+    for x in &loops {
+        cycle[comp[*x as usize] as usize] = true;
     }
-    let trap = known_body(m, &kt, "runtime.panic.trap");
+    let trap = link.known_body(m, &kt, "runtime.panic.trap");
     let mut trap_on_alt = true;
     if trap != NONE {
         let r = ids.row(trap as usize);
@@ -656,9 +528,11 @@ fn graph_of(m: &model.Module, lib: bool) -> Graph {
             if !alt[r[k] as usize] { trap_on_alt = false; }
         }
     }
-    let context = mem.replace(&mut c.context, vec.Vec::<bool>.new());
-    let values = mem.replace(&mut c.values, ragged.Ragged::<u32>.new());
-    let mut bg = Graph.{ n: n, total: total, ids: ids, funcs_of: funcs_of, pseudo: pseudo, g_start: g_start, start: start, to: to, ind: ind, full_start: full_start, full_to: full_to, alt: alt, code: code, poison: poison, comp: comp, cycle: cycle, slots: col.filled(nf, NO_SLOT), nslots: 0, incomplete: m.truncated, trap_on_alt: trap_on_alt, context: context, values: values, unresolved: unresolved };
+    let mut context = vec.Vec::<bool>.with_capacity(nf);
+    for f in 0..nf {
+        context.push(c.is(f, scan.H_CONTEXT));
+    }
+    let mut bg = Graph.{ n: n, total: total, ids: ids, funcs_of: funcs_of, pseudo: pseudo, g_start: g_start, start: start, to: to, ind: ind, full_start: full_start, full_to: full_to, alt: alt, code: code, poison: poison, unresolved: unresolved, comp: comp, cycle: cycle, slots: col.filled(nf, NO_SLOT), nslots: 0, incomplete: m.truncated, trap_on_alt: trap_on_alt, context: context };
     for f in 0..nf {
         if m.has_body(f) && (if lib then c.made[f] || bg.fn_cycles(f) else bg.fn_probes(f)) {
             bg.slots[f] = col.ids(bg.nslots);
@@ -681,84 +555,81 @@ fn find_edge(m: &model.Module, s0: usize, s1: usize, y: u32) -> u32 {
     return NONE;
 }
 
-// Longest paths over a graph in CSR form: the depth of x is weight[x] plus the largest of leaf[x]
-// and its successors' depths; a poisoned node has its poison. Sinks first, by out-degree peeling.
-// `has[x]` false: x reaches a cycle (no depth).
-fn longest(start: &[u32], to: &[u32], weight: &[u64], leaf: &[Depth], poison: &[Depth], done: &mut vec.Vec<Depth>, has: &mut vec.Vec<bool>) {
-    let n = weight.len();
-    let mut out_left = col.filled(n, 0u32);
-    for x in 0..n {
-        out_left[x] = start[x + 1] - start[x];
+const MIN_PAR_NODES: usize = 4096;
+
+const NEW: u8 = 0;
+const OPEN: u8 = 1;
+pub const DONE: u8 = 2;
+const CYCLIC: u8 = 3;
+
+pub struct Paths {
+    pub state: vec.Vec<u8>,
+    pub done: vec.Vec<Depth>,
+    path_v: vec.Vec<u32>,
+    path_e: vec.Vec<u32>,
+}
+
+impl Paths {
+    pub fn new(n: usize) -> Paths {
+        return Paths.{ state: col.filled(n, NEW), done: col.filled(n, bounded(0)), path_v: vec.Vec::<u32>.new(), path_e: vec.Vec::<u32>.new() };
     }
-    // in-edges (CSR of the transpose), duplicates kept so the counts match
-    let mut in_start = col.filled(n + 1, 0u32);
-    for k in 0..to.len() {
-        let a = to[k] as usize + 1;
-        in_start[a] = in_start[a] + 1;
+
+    fn open(&mut self, start: &[u32], x: u32) {
+        self.state[x as usize] = OPEN;
+        self.path_v.push(x);
+        self.path_e.push(start[x as usize]);
     }
-    for x in 0..n {
-        in_start[x + 1] = in_start[x + 1] + in_start[x];
-    }
-    let mut fill = vec.Vec::<u32>.new();
-    fill.extend_from_slice(in_start.as_slice());
-    let mut inv = col.filled(to.len(), 0u32);
-    for x in 0..n {
-        for k in start[x] as usize..start[x + 1] as usize {
-            let t = to[k] as usize;
-            inv[fill[t] as usize] = x as% u32;
-            fill[t] = fill[t] + 1;
-        }
-    }
-    done.clear();
-    done.extend_from_slice(col.filled(n, bounded(0)).as_slice());
-    has.clear();
-    has.extend_from_slice(col.filled(n, false).as_slice());
-    let mut ready = vec.Vec::<u32>.new();
-    for x in 0..n {
-        if out_left[x] == 0 { ready.push(x as% u32); }
-    }
-    while ready.len() > 0 {
-        let top = ready.len() - 1;
-        let xi = ready[top] as usize;
-        ready.truncate(top);
-        let mut d = poison[xi];
-        if d.why == W_OK {
-            let mut best = leaf[xi];
-            for k in start[xi] as usize..start[xi + 1] as usize {
-                // every successor is done: x became ready when its last one was
-                let s = to[k] as usize;
-                let ds = if has[s] then done[s] else bounded(0);
-                best = max_d(best, ds);
+
+    pub fn visit(&mut self, start: &[u32], to: &[u32], weight: &[u64], leaf: &[Depth], poison: &[Depth], root: u32) {
+        if self.state[root as usize] != NEW { return; }
+        self.open(start, root);
+        while self.path_v.len() > 0 {
+            let top = self.path_v.len() - 1;
+            let x = self.path_v[top] as usize;
+            let e = self.path_e[top];
+            if e < start[x + 1] {
+                self.path_e[top] = e + 1;
+                if self.state[to[e as usize] as usize] == NEW { self.open(start, to[e as usize]); }
+                continue;
             }
-            d = add_d(weight[xi], best);
+            self.path_v.truncate(top);
+            self.path_e.truncate(top);
+            self.close(start, to, weight, leaf, poison, x);
         }
-        done[xi] = d;
-        has[xi] = true;
-        for k in in_start[xi] as usize..in_start[xi + 1] as usize {
-            let p = inv[k] as usize;
-            out_left[p] = out_left[p] - 1;
-            if out_left[p] == 0 { ready.push(p as% u32); }
+    }
+
+    fn close(&mut self, start: &[u32], to: &[u32], weight: &[u64], leaf: &[Depth], poison: &[Depth], x: usize) {
+        let mut best = leaf[x];
+        for k in start[x] as usize..start[x + 1] as usize {
+            let y = to[k] as usize;
+            if self.state[y] != DONE {
+                self.state[x] = CYCLIC;
+                return;
+            }
+            best = max_d(best, self.done[y]);
         }
+        self.state[x] = DONE;
+        self.done[x] = if poison[x].why == W_OK then add_d(weight[x], best) else poison[x];
     }
 }
 
 // The first successor of c without a depth, or NONE.
-fn undone_succ(start: &[u32], to: &[u32], has: &[bool], c: u32) -> u32 {
+fn undone_succ(start: &[u32], to: &[u32], state: &[u8], c: u32) -> u32 {
     for k in start[c as usize] as usize..start[c as usize + 1] as usize {
-        if !has[to[k] as usize] { return to[k]; }
+        if state[to[k] as usize] != DONE { return to[k]; }
     }
     return NONE;
 }
 
 // The nodes of a cycle that x (without a depth) reaches: the walk along the first successor
 // without a depth repeats a node, and from there goes around one cycle.
-fn on_cycle(start: &[u32], to: &[u32], has: &[bool], x: u32, cyc: &mut vec.Vec<u32>) {
+fn on_cycle(start: &[u32], to: &[u32], state: &[u8], x: u32, cyc: &mut vec.Vec<u32>) {
     cyc.clear();
-    let mut seen = col.filled(has.len(), false);
+    let mut seen = col.filled(state.len(), false);
     let mut cur = x;
     while !seen[cur as usize] {
         seen[cur as usize] = true;
-        let s = undone_succ(start, to, has, cur);
+        let s = undone_succ(start, to, state, cur);
         if s == NONE {
             cyc.push(cur);
             return;
@@ -768,7 +639,7 @@ fn on_cycle(start: &[u32], to: &[u32], has: &[bool], x: u32, cyc: &mut vec.Vec<u
     cyc.push(cur);
     let mut c = cur;
     loop {
-        let s = undone_succ(start, to, has, c);
+        let s = undone_succ(start, to, state, c);
         if s == NONE || s == cur { break; }
         cyc.push(s);
         c = s;
@@ -859,19 +730,16 @@ struct Calc {
     weight: vec.Vec<u64>,
     // the leaf of each node: its trap stub, then its fn's reserve
     leaf: vec.Vec<Depth>,
-    done: vec.Vec<Depth>,
-    has: vec.Vec<bool>,
-    // per component: the largest member weight; the acyclic bound below it
-    cw: vec.Vec<u64>,
-    below: vec.Vec<Depth>,
+    paths: Paths,
+    flat: vec.Vec<Depth>,
     cyc: vec.Vec<u32>,
 }
 
 impl Calc {
     // The depth of x, or why it has none: a node reaching a cycle names the cycle's `rec fn`.
     fn finish(&mut self, g: &Graph, m: &model.Module, x: u32) -> Depth {
-        if self.has[x as usize] { return self.done[x as usize]; }
-        on_cycle(g.start.as_slice(), g.to.as_slice(), self.has.as_slice(), x, &mut self.cyc);
+        if self.paths.state[x as usize] == DONE { return self.paths.done[x as usize]; }
+        on_cycle(g.start.as_slice(), g.to.as_slice(), self.paths.state.as_slice(), x, &mut self.cyc);
         for k in 0..self.cyc.len() {
             let c = self.cyc[k];
             if (c as usize) < g.n && m.node_rec[c as usize] { return unbounded(W_REC, c); }
@@ -881,8 +749,7 @@ impl Calc {
 
     // The acyclic bound of x: its component collapsed to one node.
     fn flat(&self, g: &Graph, x: u32) -> Depth {
-        let c = g.comp[x as usize] as usize;
-        return add_d(self.cw[c], self.below[c]);
+        return self.flat[g.comp[x as usize] as usize];
     }
 
     fn node(&mut self, g: &Graph, m: &model.Module, x: u32, flatten: bool) -> Depth {
@@ -942,29 +809,66 @@ pub fn node_uses(g: &Graph, frame: &[u32], traps: &[bool]) -> (vec.Vec<u64>, vec
 
 pub fn report_entry(g: &Graph, weight: &[u64]) -> Depth {
     let zero = col.filled(g.total, bounded(0));
-    let mut first = vec.Vec::<Depth>.new();
-    let mut first_has = vec.Vec::<bool>.new();
-    longest(g.full_start.as_slice(), g.full_to.as_slice(), weight, zero.as_slice(), g.poison.as_slice(), &mut first, &mut first_has);
+    let mut p = Paths.new(g.total);
     let mut report = bounded(0);
     for x in 0..g.total {
         if !g.alt[x] { continue; }
-        if !first_has[x] { return unbounded(W_CYCLE, x as% u32); }
-        report = max_d(report, first[x]);
+        p.visit(g.full_start.as_slice(), g.full_to.as_slice(), weight, zero.as_slice(), g.poison.as_slice(), x as% u32);
+        if p.state[x] != DONE { return unbounded(W_CYCLE, x as% u32); }
+        report = max_d(report, p.done[x]);
         if report.why != W_OK { return report; }
     }
     return report;
 }
 
+fn depths(g: &Graph, weight: &[u64], leaf: &[Depth]) -> Paths {
+    let mut p = Paths.new(g.total);
+    for x in 0..g.total {
+        p.visit(g.start.as_slice(), g.to.as_slice(), weight, leaf, g.poison.as_slice(), x as% u32);
+    }
+    return p;
+}
+
+// the acyclic bound of each component: its largest member weight, plus the largest leaf of
+// its members and acyclic bound of a callee component (all smaller, so complete when read)
+fn flat_depths(g: &Graph, weight: &[u64], leaf: &[Depth], order: &[u32]) -> vec.Vec<Depth> {
+    let mut flat = col.filled(g.cycle.len(), bounded(0));
+    let mut k: usize = 0;
+    while k < order.len() {
+        let c = g.comp[order[k] as usize];
+        let mut most: u64 = 0;
+        let mut below = bounded(0);
+        while k < order.len() && g.comp[order[k] as usize] == c {
+            let x = order[k] as usize;
+            k = k + 1;
+            if weight[x] > most { most = weight[x]; }
+            let mut d = max_d(below, leaf[x]);
+            if g.poison[x].why != W_OK { d = g.poison[x]; }
+            for e in g.start[x] as usize..g.start[x + 1] as usize {
+                let y = g.comp[g.to[e] as usize];
+                if y != c { d = max_d(d, flat[y as usize]); }
+            }
+            below = d;
+        }
+        flat[c as usize] = add_d(most, below);
+    }
+    return flat;
+}
+
 // The bound of every stack of graph g of module m: `frame`, `traps` per fn (what its code takes
 // of the stack, whether it calls `runtime.panic.trap`), `main` the fn of `main`.
 pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main: u32) -> Report {
+    return compute_split(g, m, frame, traps, main, MIN_PAR_NODES);
+}
+
+pub fn compute_split(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main: u32, min_par: usize) -> Report {
     let total = g.total;
     let n = g.n;
     let kt = known.Table.new();
     // the report's graph weighs every frame; on the stacks user code runs on, the call of an
     // alternate-stack node puts down `ENTRY` and nothing of it traps there
     let (full_weight, full_traps) = node_uses(g, frame, traps);
-    let mut c = Calc.{ weight: col.filled(total, 0u64), leaf: vec.Vec::<Depth>.new(), done: vec.Vec::<Depth>.new(), has: vec.Vec::<bool>.new(), cw: vec.Vec::<u64>.new(), below: vec.Vec::<Depth>.new(), cyc: vec.Vec::<u32>.new() };
+    let mut c = Calc.{ weight: col.filled(total, 0u64), leaf: vec.Vec::<Depth>.new(), paths: Paths.new(0), flat: vec.Vec::<Depth>.new(), cyc: vec.Vec::<u32>.new() };
     let mut utraps = col.filled(total, false);
     for x in 0..total {
         c.weight[x] = if g.alt[x] then ENTRY else full_weight[x];
@@ -974,8 +878,8 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
     // the report's depth on its stack: the deepest report entry, twice (a trap during the
     // report), if nothing `runtime.panic.begin` reaches traps
     let report = report_entry(g, full_weight.as_slice());
-    let trap = known_body(m, &kt, "runtime.panic.trap");
-    let begin = known_body(m, &kt, "runtime.panic.begin");
+    let trap = link.known_body(m, &kt, "runtime.panic.trap");
+    let begin = link.known_body(m, &kt, "runtime.panic.begin");
     let mut alt_depth = bounded(0);
     if trap != NONE && begin != NONE {
         let t = trapping_node(g.full_start.as_slice(), g.full_to.as_slice(), full_traps.as_slice(), g.ids.row(begin as usize));
@@ -1157,31 +1061,14 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
         }
         c.leaf.push(d);
     }
-    longest(g.start.as_slice(), g.to.as_slice(), c.weight.as_slice(), c.leaf.as_slice(), g.poison.as_slice(), &mut c.done, &mut c.has);
-
-    // the acyclic bound of each component: its largest member weight, plus the largest leaf of
-    // its members and acyclic bound of a callee component (all smaller, so complete when read)
-    let ncomp = g.cycle.len();
-    c.cw.extend_from_slice(col.filled(ncomp, 0u64).as_slice());
-    c.below.extend_from_slice(col.filled(ncomp, bounded(0)).as_slice());
-    for x in 0..total {
-        let k = g.comp[x] as usize;
-        if c.weight[x] > c.cw[k] { c.cw[k] = c.weight[x]; }
-    }
-    for k in 0..order.len() {
-        let x = order[k] as usize;
-        let cx = g.comp[x] as usize;
-        let mut d = max_d(c.below[cx], c.leaf[x]);
-        if g.poison[x].why != W_OK { d = g.poison[x]; }
-        for e in g.start[x] as usize..g.start[x + 1] as usize {
-            let cy = g.comp[g.to[e] as usize] as usize;
-            if cy != cx { d = max_d(d, add_d(c.cw[cy], c.below[cy])); }
-        }
-        c.below[cx] = d;
-    }
+    let weight = c.weight.as_slice();
+    let leaf = c.leaf.as_slice();
+    let (paths, flat) = if total < min_par || thread.workers() < 2 then (depths(g, weight, leaf), flat_depths(g, weight, leaf, order.as_slice())) else thread.join(fn() -> Paths { return depths(g, weight, leaf); }, fn() -> vec.Vec<Depth> { return flat_depths(g, weight, leaf, order.as_slice()); });
+    c.paths = paths;
+    c.flat = flat;
 
     // the signal handler on the signal stack, where a report entry it calls puts down `ENTRY`
-    let on_signal = known_body(m, &kt, "runtime.panic.on_signal");
+    let on_signal = link.known_body(m, &kt, "runtime.panic.on_signal");
     let signal = if on_signal == NONE then bounded(0) else c.over(g, m, g.ids.row(on_signal as usize), false);
 
     let mut main_d = unbounded(W_INCOMPLETE, NONE);
@@ -1201,16 +1088,21 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
     let mut wl = vec.Vec::<u32>.new();
     let mr = g.ids.row(main as usize);
     for k in 0..mr.len() {
-        if (mr[k] as usize) < n { wl.push(mr[k]); }
+        let y = mr[k];
+        if (y as usize) < n && !live[y as usize] {
+            live[y as usize] = true;
+            wl.push(y);
+        }
     }
     while wl.len() > 0 {
         let top = wl.len() - 1;
         let x = wl[top] as usize;
         wl.truncate(top);
-        if live[x] { continue; }
-        live[x] = true;
         for e in g.g_start[x] as usize..g.g_start[x + 1] as usize {
-            wl.push(m.edge_to[e]);
+            let y = m.edge_to[e];
+            if live[y as usize] { continue; }
+            live[y as usize] = true;
+            wl.push(y);
         }
     }
     // threads: the fns live spawn edges reach, by (fn, start node), each once
@@ -1243,7 +1135,7 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
         last = key;
     }
     if r.th_func.len() > 0 { r.th_starts.end_row(); }
-    let entry = known_body(m, &kt, "runtime.thread.entry");
+    let entry = link.known_body(m, &kt, "runtime.thread.entry");
     for t in 0..r.th_func.len() {
         // the nodes a thread can start with, not every node of the fn
         let body = c.over(g, m, r.th_starts.row(t), false);

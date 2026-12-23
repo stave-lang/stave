@@ -7,8 +7,7 @@
 //   `old(..)` (at `old`), and `result` inside an `old(..)` of an `ensures` (at `result`);
 // - E0213: the argument of an `old(e)` of an `ensures` whose type is not Copy in the body's
 //   environment (a `&mut` reference; a shared reference and `never` are; the error type is not
-//   checked), at `e`. A question the trait solver has not answered yet leaves the body to a later
-//   round; still open in the last round, the body is `stage0_only`.
+//   checked), at `e`.
 // An `old` that is not the clause's `old(..)` (a call with another argument count, E0201) gets
 // none of these. The operand rules of the clauses (E0211) are `clauses`', after the checker.
 import ast;
@@ -71,7 +70,7 @@ impl tc_rows.Typeck {
     // After the check of the fn body at decl row g (a fn or an `extern` export; rows lo..=g, item
     // rows from base): E0212 and E0213 of its parameters, its `old(..)` arguments, and `result`
     // inside them.
-    pub fn contract_ends(&mut self, sg: &sigs.Sigs, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, base: usize, lo: usize, g: usize) {
+    pub fn contract_ends(&mut self, sg: &mut sigs.Sigs, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, base: usize, lo: usize, g: usize) {
         let gk = consteval.kind(tree, g);
         if (gk != K_FN_DECL && gk != node_kinds.KIND_EXTERN_ITEM) || consteval.child(tree, base, g, K_BLOCK) == NONE { return; }
         let ens = consteval.child(tree, base, g, K_ENSURES);
@@ -122,17 +121,17 @@ impl tc_rows.Typeck {
     // `arity`).
     fn arity_refused(&self, paren: u32) -> bool {
         let g = &self.dg;
-        for k in 0..g.len() {
-            if g.code.as_slice()[k] == 201 && g.case.as_slice()[k] == tc_rows.C_ARITY && g.lo.as_slice()[k] == paren && g.d.as_slice()[k] == self.cur_d && g.pass.as_slice()[k] == self.pass { return true; }
+        for k in self.dg_lo..g.len() {
+            if g.code.as_slice()[k] == 201 && g.case.as_slice()[k] == tc_rows.C_ARITY && g.lo.as_slice()[k] == paren { return true; }
         }
         return false;
     }
 
     // Whether the value of node row e may be kept from entry to the return (`A_YES`: Copy, a
     // shared reference, `never`, or of the error type), and its type.
-    fn old_copy(&mut self, sg: &sigs.Sigs, e: usize) -> (u8, u32) {
+    fn old_copy(&mut self, sg: &mut sigs.Sigs, e: usize) -> (u8, u32) {
         let tab = &sg.cx.tab;
-        let et = self.nty.as_slice()[e];
+        let et = self.nty.as_slice()[e - self.org];
         if et == NONE || et == UNK || tc_rows.is_lit(et) { return (tc_traits.A_WAIT, et); }
         if et == ERR || consteval.has_error(tab, et) { return (tc_traits.A_YES, et); }
         let tag = tab.tag_of(et);
@@ -141,6 +140,6 @@ impl tc_rows.Typeck {
         let cp = self.tq.tr.lang.copy_tr;
         if cp == NONE { return (tc_traits.A_WAIT, et); }
         let env = self.tq.env_of(sg, self.sc);
-        return (self.tq.holds(sg, env, et, cp), et);
+        return (self.tq.holds_now(sg, env, et, cp), et);
     }
 }

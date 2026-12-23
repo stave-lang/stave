@@ -18,8 +18,7 @@ import tc_rows;
 import tc_traits;
 import ir.types;
 import prims.col;
-import prims.search;
-import prims.sort;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
@@ -37,9 +36,7 @@ pub const V_SKIP: u8 = 0;
 pub const V_OK: u8 = 1;
 pub const V_OVER: u8 = 2;
 
-const ST_PART: u8 = 0;
-const ST_CALL: u8 = 1;
-const ST_OTHER: u8 = 2;
+const V_NEW: u8 = 3;
 
 // Buckets row indices of `(d_col, pass_col)` matching `last_pass[d]` per decl in O(N + nd).
 pub fn bucket_by_decl(nd: usize, d_col: &[u32], pass_col: &[u32], last_pass: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
@@ -73,205 +70,165 @@ pub fn bucket_by_decl(nd: usize, d_col: &[u32], pass_col: &[u32], last_pass: &[u
     return (lo, idx);
 }
 
-impl tc_rows.Typeck {
-    // Computes `held` and `temps` for every checked fn/method body and emits concrete E0911
-    // `size` / `overflow` / `frame` rows.
-    pub fn value_sizes(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
-        let nd = ds.decls();
-        let (ca_lo, ca_idx) = bucket_by_decl(nd, self.ca_d.as_slice(), self.ca_pass.as_slice(), self.last_pass.as_slice());
-        let (lhs_lo, lhs_idx) = bucket_by_decl(nd, self.lhs_d.as_slice(), self.lhs_pass.as_slice(), self.last_pass.as_slice());
-        let (d0, p0, sc0) = (self.cur_d, self.pass, self.sc);
-        for d in 0..nd {
-            let p = self.last_pass.as_slice()[d];
-            let k = ds.kind.as_slice()[d];
-            if p == 0 || (k != decls.DK_FN && k != decls.DK_METHOD) { continue; }
-            self.cur_d = d as% u32;
-            self.pass = p;
-            self.sc = consteval.no_scope();
-            let ca = &ca_idx.as_slice()[ca_lo.as_slice()[d] as usize..ca_lo.as_slice()[d + 1] as usize];
-            let lhs = &lhs_idx.as_slice()[lhs_lo.as_slice()[d] as usize..lhs_lo.as_slice()[d + 1] as usize];
-            self.body_sizes(sg, ds, md, t, cut, tree, d as% u32, ca, lhs);
+impl tc_rows.Sizes {
+    fn bytes_of(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: u32) -> (u8, u64) {
+        let i = t as usize;
+        if i >= self.known.len() {
+            if i >= sg.cx.tab.len() { return (V_SKIP, 0); }
+            self.known.resize(sg.cx.tab.len(), V_NEW);
+            self.bytes.resize(sg.cx.tab.len(), 0);
         }
-        self.cur_d = d0;
-        self.pass = p0;
-        self.sc = sc0;
+        if self.known.as_slice()[i] == V_NEW {
+            let (st, b) = bytes_of(sg, ds, t);
+            self.known.as_mut_slice()[i] = st;
+            self.bytes.as_mut_slice()[i] = b;
+        }
+        return (self.known.as_slice()[i], self.bytes.as_slice()[i]);
     }
+}
 
-    fn body_sizes(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, ca_rows: &[u32], lhs_rows: &[u32]) {
-        let it = ds.item.as_slice()[d as usize];
-        let base = tree.item_node.as_slice()[it as usize] as usize;
-        let g = base + ds.node.as_slice()[d as usize] as usize;
-        let lo = g - tree.size.as_slice()[g] as usize;
-        let mut held_n = vec.Vec::<u32>.new();
-        let mut held_t = vec.Vec::<u32>.new();
+impl tc_rows.Typeck {
+    pub fn body_sizes(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, lo: usize, g: usize) {
+        let sc = self.sc;
+        self.sc = consteval.no_scope();
+        let mut s = mem.replace(&mut self.szs, tc_rows.sizes());
+        let t0 = tree.tok.as_slice()[g];
+        s.counted.clear();
+        s.counted.resize((tree.tok_end.as_slice()[g] - t0) as usize, false);
+        s.place.clear();
+        s.place.resize(g - lo + 1, false);
+        s.node.clear();
+        let held0 = self.held_ty.len();
+        let temp0 = self.temp_ty.len();
+        self.call_temps(sg, ds, t, tree, t0, &mut s);
+        self.mark_places(sg, t, cut, tree, lo, g, s.place.as_mut_slice());
         for r in lo..g + 1 {
-            let lv = self.loc.as_slice()[r];
+            let k = consteval.kind(tree, r);
+            let lv = self.loc.as_slice()[r - self.org];
             // `loc` holds `result` on `ensures`; stage0 removes it from `locals` after contracts.
-            if lv != NONE && lv != UNK && consteval.kind(tree, r) != node_kinds.KIND_ENSURES {
-                held_n.push(r as% u32);
-                held_t.push(lv);
+            if lv != NONE && lv != UNK && k != node_kinds.KIND_ENSURES { self.hold(&sg.cx.tab, &mut s, r, lv); }
+            let ty = self.nty.as_slice()[r - self.org];
+            if ty == NONE || ty == UNK || !consteval.is_expr_kind(k) { continue; }
+            for _ in 0..copies_of(sg, ds, t, cut, tree, self.it, self.base, lo, r, s.place.as_slice(), s.counted.as_slice(), t0) {
+                self.hold(&sg.cx.tab, &mut s, r, ty);
             }
         }
-        let mut temps = vec.Vec::<u32>.new();
-        let mut cc_tok = vec.Vec::<u32>.new();
-        let mut cc_args = vec.Vec::<u32>.new();
-        self.collect_calls(sg, ds, t, tree, ca_rows, &mut temps, &mut cc_tok, &mut cc_args);
-        let perm = sort.sort_perm(cc_tok.as_slice());
-        let mut counted_toks = vec.Vec::<u32>.with_capacity(cc_tok.len());
-        for i in 0..perm.len() {
-            let idx = perm.as_slice()[i] as usize;
-            let tok = cc_tok.as_slice()[idx];
-            if counted_toks.len() > 0 && counted_toks.as_slice()[counted_toks.len() - 1] == tok { continue; }
-            counted_toks.push(tok);
-            let args_row = cc_args.as_slice()[idx];
-            if args_row == NONE { continue; }
-            let ks = tree.kids.row(args_row as usize);
-            for j in 0..ks.len() {
-                let a = base + ks[j] as usize;
-                let at = self.nty.as_slice()[a];
-                if at != NONE && at != UNK { temps.push(at); }
-            }
-        }
-        keep_valid(&sg.cx.tab, &mut temps);
-
-        let mut st_k = vec.Vec::<u8>.new();
-        let mut st_a = vec.Vec::<u32>.new();
-        let mut st_b = vec.Vec::<u32>.new();
-        let mut place_pos = col.filled(g - lo + 1, false);
-        self.mark_places(sg, ds, t, cut, tree, it, base, lo, g, lhs_rows, &mut place_pos, &mut st_k, &mut st_a, &mut st_b);
-
-        for r in lo..g + 1 {
-            if !consteval.is_expr_kind(consteval.kind(tree, r)) { continue; }
-            let ty = self.nty.as_slice()[r];
-            if ty == NONE || ty == UNK { continue; }
-            let cp = copies_of(sg, ds, t, cut, tree, it, base, lo, r, place_pos.as_slice(), counted_toks.as_slice(), &mut st_k, &mut st_a, &mut st_b);
-            for _ in 0..cp {
-                held_n.push(r as% u32);
-                held_t.push(ty);
-            }
-        }
-
-        let hperm = sort.sort_perm(held_n.as_slice());
-        let mut hn = vec.Vec::<u32>.with_capacity(held_n.len() + 1);
-        let mut ht = vec.Vec::<u32>.with_capacity(held_t.len() + 1);
-        for i in 0..hperm.len() {
-            let idx = hperm.as_slice()[i] as usize;
-            let ty = held_t.as_slice()[idx];
-            if ty == NONE || ty == ERR || consteval.has_error(&sg.cx.tab, ty) { continue; }
-            hn.push(held_n.as_slice()[idx]);
-            ht.push(ty);
-        }
-        if sg.sflags.as_slice()[d as usize] & sigs.SF_BUILT != 0 {
-            let ret = sg.cx.ty.as_slice()[d as usize];
-            if ret != NONE && ret != ERR && !consteval.has_error(&sg.cx.tab, ret) {
-                hn.push(g as% u32);
-                ht.push(ret);
-            }
-        }
-
+        if sg.sflags.as_slice()[d as usize] & sigs.SF_BUILT != 0 { self.hold(&sg.cx.tab, &mut s, g, sg.cx.ty.as_slice()[d as usize]); }
         self.sz_ok.as_mut_slice()[d as usize] = true;
-        self.held_lo.as_mut_slice()[d as usize] = self.held_ty.len() as% u32;
-        self.held_n.as_mut_slice()[d as usize] = ht.len() as% u32;
-        self.held_ty.extend_from_slice(ht.as_slice());
-        self.temp_lo.as_mut_slice()[d as usize] = self.temp_ty.len() as% u32;
-        self.temp_n.as_mut_slice()[d as usize] = temps.len() as% u32;
-        self.temp_ty.extend_from_slice(temps.as_slice());
+        self.held_lo.as_mut_slice()[d as usize] = held0 as% u32;
+        self.held_n.as_mut_slice()[d as usize] = (self.held_ty.len() - held0) as% u32;
+        self.temp_lo.as_mut_slice()[d as usize] = temp0 as% u32;
+        self.temp_n.as_mut_slice()[d as usize] = (self.temp_ty.len() - temp0) as% u32;
 
-        let no_args: [u32; 0] = [];
-        let (first_idx, _, _, _, sum) = frame_of(sg, ds, ht.as_slice(), temps.as_slice(), &no_args);
-        if first_idx != NONE {
-            let ep = self.bump_dag(sg.cx.tab.len());
-            for i in first_idx as usize..ht.len() {
-                let ty = ht.as_slice()[i];
-                if (ty as usize) < self.dag_mark.len() && self.dag_mark.as_slice()[ty as usize] == ep { continue; }
-                if sigs.has_params(&sg.cx.tab, ty) || consteval.has_error(&sg.cx.tab, ty) { continue; }
-                if (ty as usize) < self.dag_mark.len() { self.dag_mark.as_mut_slice()[ty as usize] = ep; }
-                let (st, b) = bytes_of(sg, ds, ty);
-                if st == V_SKIP || (st == V_OK && b <= tc_facts.MAX_VALUE_BYTES) { continue; }
-                let n = hn.as_slice()[i];
-                let case = if st == V_OVER then C_OVERFLOW else C_SIZE;
-                if (n as usize) == g {
-                    let nt = decls.name_tok(ds, md, t, d);
-                    self.report_span(911, case, nt, nt, NONE, ty, (b >> 32) as% u32, d);
-                } else {
-                    self.report(911, case, n, ty, (b >> 32) as% u32, d);
-                }
-                let x = self.dg.x.len() - 1;
-                self.dg.x.as_mut_slice()[x] = b as% u32;
-            }
+        let mut sum: u64 = 0;
+        let mut big = false;
+        for i in held0..self.held_ty.len() {
+            let (st, b) = s.bytes_of(sg, ds, self.held_ty.as_slice()[i]);
+            big = big || st == V_OVER || b > tc_facts.MAX_VALUE_BYTES;
+            sum = sum +| b;
+        }
+        for i in temp0..self.temp_ty.len() {
+            let (_, b) = s.bytes_of(sg, ds, self.temp_ty.as_slice()[i]);
+            sum = sum +| b;
+        }
+        if big {
+            self.big_values(sg, ds, md, t, d, held0, g, &mut s);
         } else if sum > tc_facts.MAX_FRAME_BYTES {
             let nt = decls.name_tok(ds, md, t, d);
             self.report_span(911, C_FRAME, nt, nt, NONE, NONE, (sum >> 32) as% u32, d);
             let x = self.dg.x.len() - 1;
             self.dg.x.as_mut_slice()[x] = sum as% u32;
         }
+        self.szs = s;
+        self.sc = sc;
     }
 
-    fn collect_calls(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, ca_rows: &[u32], temps: &mut vec.Vec<u32>, cc_tok: &mut vec.Vec<u32>, cc_args: &mut vec.Vec<u32>) {
-        let mut sargs = vec.Vec::<u32>.new();
-        for idx in 0..ca_rows.len() {
-            let k = ca_rows[idx] as usize;
+    fn hold(&mut self, tab: &types.Table, s: &mut tc_rows.Sizes, n: usize, ty: u32) {
+        if ty == NONE || consteval.has_error(tab, ty) { return; }
+        s.node.push(n as% u32);
+        self.held_ty.push(ty);
+    }
+
+    fn temp(&mut self, tab: &types.Table, ty: u32) {
+        if ty != NONE && ty != UNK && !consteval.has_error(tab, ty) { self.temp_ty.push(ty); }
+    }
+
+    fn big_values(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, d: u32, held0: usize, g: usize, s: &mut tc_rows.Sizes) {
+        let ep = self.bump_dag(sg.cx.tab.len());
+        for i in held0..self.held_ty.len() {
+            let ty = self.held_ty.as_slice()[i];
+            let (st, b) = s.bytes_of(sg, ds, ty);
+            if st == V_SKIP || (st == V_OK && b <= tc_facts.MAX_VALUE_BYTES) || self.dag_mark.as_slice()[ty as usize] == ep { continue; }
+            self.dag_mark.as_mut_slice()[ty as usize] = ep;
+            let n = s.node.as_slice()[i - held0];
+            let case = if st == V_OVER then C_OVERFLOW else C_SIZE;
+            if n as usize == g {
+                let nt = decls.name_tok(ds, md, t, d);
+                self.report_span(911, case, nt, nt, NONE, ty, (b >> 32) as% u32, d);
+            } else {
+                self.report(911, case, n, ty, (b >> 32) as% u32, d);
+            }
+            let x = self.dg.x.len() - 1;
+            self.dg.x.as_mut_slice()[x] = b as% u32;
+        }
+    }
+
+    fn call_temps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, t0: u32, s: &mut tc_rows.Sizes) {
+        for k in 0..self.ca_row.len() {
             let r = self.ca_row.as_slice()[k] as usize;
             let args_row = self.ca_args.as_slice()[k];
             let tok = self.fx.tok.as_slice()[r];
             let kd = self.fx.kind.as_slice()[r];
             let decl = self.fx.decl.as_slice()[r];
             let fx_ty = self.fx.ty.as_slice()[r];
-            let fx_val = self.fx.val.as_slice()[r];
-            let n_args = if args_row == NONE then 0usize else tree.kids.row(args_row as usize).len();
-            let mut ret = NONE;
-            let mut recv = NONE;
-            if kd == tc_facts.T_FN {
-                if consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
-                let rt = sg.cx.ty.as_slice()[decl as usize];
-                ret = self.sub_decl_ty(sg, ds, r, decl, rt, NONE, fx_ty, &mut sargs);
-            } else if kd == tc_facts.T_BUILTIN {
-                ret = fx_val;
+            let mut callee = decl;
+            let mut self_ty = NONE;
+            let mut inst = fx_ty;
+            if kd == tc_facts.T_BUILTIN {
+                self.temp(&sg.cx.tab, self.fx.val.as_slice()[r]);
+                callee = NONE;
             } else if kd == tc_facts.T_FN_VALUE {
                 if fx_ty == NONE || fx_ty == UNK || fx_ty == ERR || sg.cx.tab.tag_of(fx_ty) != types.TK_FN { continue; }
-                let np = sg.cx.tab.a_of(fx_ty) as usize;
-                ret = sg.cx.tab.x(fx_ty)[np];
+                self.temp(&sg.cx.tab, sg.cx.tab.x(fx_ty)[sg.cx.tab.a_of(fx_ty) as usize]);
+                callee = NONE;
+            } else if kd == tc_facts.T_FN {
+                if consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
             } else if kd == tc_facts.T_TRAIT {
-                let rt = sg.cx.ty.as_slice()[decl as usize];
-                ret = self.sub_decl_ty(sg, ds, r, decl, rt, fx_ty, NONE, &mut sargs);
-                let ps = sg.params.row(decl as usize);
-                if ps.len() > n_args {
-                    let p0 = ps[0];
-                    recv = self.sub_decl_ty(sg, ds, r, decl, p0, fx_ty, NONE, &mut sargs);
-                }
-            } else if kd == tc_facts.T_METHOD {
-                let st = if ds.kind.as_slice()[decl as usize] == decls.DK_TRAIT_METHOD then fx_ty else NONE;
-                let rt = sg.cx.ty.as_slice()[decl as usize];
-                ret = self.sub_decl_ty(sg, ds, r, decl, rt, st, fx_ty, &mut sargs);
-                let ps = sg.params.row(decl as usize);
-                if ps.len() > n_args {
-                    let p0 = ps[0];
-                    recv = self.sub_decl_ty(sg, ds, r, decl, p0, st, fx_ty, &mut sargs);
-                }
-            } else if kd == tc_facts.T_OP {
-                let m = self.fx.meth.as_slice()[r];
-                if m == NONE { continue; }
-                let st = if ds.kind.as_slice()[m as usize] == decls.DK_TRAIT_METHOD then fx_ty else NONE;
-                let np = sg.params.row(m as usize).len();
-                for j in 0..np {
-                    let pt = sg.params.row(m as usize)[j];
-                    let sp = self.sub_decl_ty(sg, ds, r, m, pt, st, fx_ty, &mut sargs);
-                    temps.push(sp);
-                }
-                let rt = sg.cx.ty.as_slice()[m as usize];
-                ret = self.sub_decl_ty(sg, ds, r, m, rt, st, fx_ty, &mut sargs);
+                self_ty = fx_ty;
+                inst = NONE;
             } else {
-                continue;
+                if kd == tc_facts.T_OP { callee = self.fx.meth.as_slice()[r]; }
+                if callee == NONE { continue; }
+                if ds.kind.as_slice()[callee as usize] == decls.DK_TRAIT_METHOD { self_ty = fx_ty; }
             }
-            cc_tok.push(tok);
-            cc_args.push(args_row);
-            if ret != NONE { temps.push(ret); }
-            if recv != NONE { temps.push(recv); }
+            if callee != NONE {
+                let np = sg.params.row(callee as usize).len();
+                let n_args = if args_row == NONE then 0usize else tree.kids.row(args_row as usize).len();
+                let own = if kd == tc_facts.T_OP then np else if kd != tc_facts.T_FN && np > n_args then 1usize else 0usize;
+                for j in 0..own {
+                    let raw = sg.params.row(callee as usize)[j];
+                    let pt = self.sub_decl_ty(sg, ds, r, callee, raw, self_ty, inst, &mut s.args);
+                    self.temp(&sg.cx.tab, pt);
+                }
+                let raw = sg.cx.ty.as_slice()[callee as usize];
+                let v = self.fx.val.as_slice()[r];
+                let known = kd != tc_facts.T_OP && v != NONE && v != UNK && !tc_rows.is_lit(v) && !consteval.has_error(&sg.cx.tab, v);
+                let ret = if known && sg.cx.tab.holds_param(raw) then v else self.sub_decl_ty(sg, ds, r, callee, raw, self_ty, inst, &mut s.args);
+                self.temp(&sg.cx.tab, ret);
+            }
+            let at = (tok - t0) as usize;
+            if s.counted.as_slice()[at] { continue; }
+            s.counted.as_mut_slice()[at] = true;
+            if args_row == NONE { continue; }
+            let ks = tree.kids.row(args_row as usize);
+            for j in 0..ks.len() {
+                self.temp(&sg.cx.tab, self.nty.as_slice()[self.base + ks[j] as usize - self.org]);
+            }
         }
     }
 
-    fn sub_decl_ty(&self, sg: &mut sigs.Sigs, ds: &decls.Decls, r: usize, decl: u32, ty: u32, self_ty: u32, inst: u32, args: &mut vec.Vec<u32>) -> u32 {
-        if ty == NONE || ty == UNK || ty == ERR { return ty; }
+    fn sub_decl_ty(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, r: usize, decl: u32, ty: u32, self_ty: u32, inst: u32, args: &mut vec.Vec<u32>) -> u32 {
+        if !sg.cx.tab.holds_param(ty) { return ty; }
         args.clear();
         let dk = ds.kind.as_slice()[decl as usize];
         let mut np: usize = 0;
@@ -323,50 +280,37 @@ impl tc_rows.Typeck {
             args.push(if self_ty == UNK || tc_rows.is_lit(self_ty) then ERR else self_ty);
             args.push(0);
         }
-        return subst_safe(&mut sg.cx.tab, target, args.as_slice());
+        return self.applied.subst_safe(&mut sg.cx.tab, target, args.as_slice());
     }
 
-    fn mark_places(&self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, lo: usize, g: usize, lhs_rows: &[u32], place_pos: &mut vec.Vec<bool>, st_k: &mut vec.Vec<u8>, st_a: &mut vec.Vec<u32>, st_b: &mut vec.Vec<u32>) {
-        let mut heads = vec.Vec::<u32>.with_capacity(lhs_rows.len());
-        for i in 0..lhs_rows.len() {
-            heads.push(self.lhs_node.as_slice()[lhs_rows[i] as usize]);
+    fn mark_places(&self, sg: &sigs.Sigs, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, lo: usize, g: usize, place: &mut [bool]) {
+        for i in 0..self.lhs_node.len() {
+            let h = deref_of(t, tree, self.base, self.lhs_node.as_slice()[i] as usize);
+            if h != NONE && h as usize >= lo && h as usize <= g { place[h as usize - lo] = true; }
         }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
+            if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { continue; }
+            let ks = tree.kids.row(r);
+            if ks.len() == 0 { continue; }
             if k == node_kinds.KIND_UNARY {
                 let op = consteval.tk(t, tree.tok.as_slice()[r]);
-                let ks = tree.kids.row(r);
-                if (op == terminals.T_AMP || op == terminals.T_AMP_AMP) && ks.len() > 0 {
-                    heads.push((base + ks[ks.len() - 1] as usize) as% u32);
-                }
-            } else if k == node_kinds.KIND_POSTFIX {
-                let ks = tree.kids.row(r);
-                if ks.len() == 0 { continue; }
-                collect_steps(sg, t, cut, tree, it, base, r, st_k, st_a, st_b);
-                if st_k.len() > 0 && st_k.as_slice()[0] == ST_PART && is_place(sg, ds, t, cut, tree, it, base, r, st_k, st_a, st_b) {
-                    heads.push((base + ks[0] as usize) as% u32);
-                }
+                if op != terminals.T_AMP && op != terminals.T_AMP_AMP { continue; }
             }
-        }
-        for k in 0..heads.len() {
-            let h = strip(t, tree, base, heads.as_slice()[k] as usize);
-            if h >= lo && h <= g && consteval.kind(tree, h) == node_kinds.KIND_UNARY && consteval.tk(t, tree.tok.as_slice()[h]) == terminals.T_STAR {
-                place_pos.as_mut_slice()[h - lo] = true;
+            let h = deref_of(t, tree, self.base, self.base + ks[if k == node_kinds.KIND_UNARY then ks.len() - 1 else 0usize] as usize);
+            if h == NONE { continue; }
+            if k == node_kinds.KIND_POSTFIX {
+                let (parts, _, _) = chain_steps(sg, t, cut, tree, self.it, self.base, r);
+                if !parts { continue; }
             }
+            place[h as usize - lo] = true;
         }
     }
 }
 
-fn keep_valid(tab: &types.Table, xs: &mut vec.Vec<u32>) {
-    let mut w: usize = 0;
-    for r in 0..xs.len() {
-        let ty = xs.as_slice()[r];
-        if ty != NONE && ty != UNK && ty != ERR && !consteval.has_error(tab, ty) {
-            xs.as_mut_slice()[w] = ty;
-            w = w + 1;
-        }
-    }
-    xs.truncate(w);
+fn deref_of(t: &lex.Tokens, tree: &ast.Ast, base: usize, n: usize) -> u32 {
+    let h = strip(t, tree, base, n);
+    return if consteval.kind(tree, h) == node_kinds.KIND_UNARY && consteval.tk(t, tree.tok.as_slice()[h]) == terminals.T_STAR then h as% u32 else NONE;
 }
 
 fn strip(t: &lex.Tokens, tree: &ast.Ast, base: usize, start: usize) -> usize {
@@ -391,19 +335,20 @@ fn use_at(sg: &sigs.Sigs, t: &lex.Tokens, it: u32, base: usize, prim: usize, tok
     return NONE;
 }
 
-fn collect_steps(sg: &sigs.Sigs, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, n: usize, sk: &mut vec.Vec<u8>, sa: &mut vec.Vec<u32>, sb: &mut vec.Vec<u32>) {
-    sk.clear();
-    sa.clear();
-    sb.clear();
-    if consteval.kind(tree, n) != node_kinds.KIND_POSTFIX { return; }
+fn chain_steps(sg: &sigs.Sigs, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, n: usize) -> (bool, u32, u32) {
     let ks = tree.kids.row(n);
-    if ks.len() == 0 { return; }
+    if ks.len() == 0 { return (false, NONE, NONE); }
     let prim = base + ks[0] as usize;
     let end = tree.tok_end.as_slice()[n];
     let mut p = tree.tok_end.as_slice()[prim];
+    let mut parts = p < end;
+    let mut name = NONE;
+    let mut paren = NONE;
     while p < end {
-        let tk0 = consteval.tk(t, p);
-        if tk0 == terminals.T_DOT && p + 1 < end && consteval.tk(t, p + 1) == terminals.T_IDENT {
+        let k = consteval.tk(t, p);
+        name = NONE;
+        paren = NONE;
+        if k == terminals.T_DOT && p + 1 < end && consteval.tk(t, p + 1) == terminals.T_IDENT {
             let seg = p + 1;
             let mut q = p + 2;
             if q < end && consteval.tk(t, q) == terminals.T_COLON_COLON {
@@ -411,46 +356,31 @@ fn collect_steps(sg: &sigs.Sigs, t: &lex.Tokens, cut: &items.Items, tree: &ast.A
                 q = e as% u32;
             }
             if q < end && consteval.tk(t, q) == terminals.T_L_PAREN {
-                sk.push(ST_CALL);
-                sa.push(seg);
-                sb.push(q);
+                name = seg;
+                paren = q;
+                parts = false;
                 p = consteval.close_of(cut, q) + 1;
             } else {
-                sk.push(if use_at(sg, t, it, base, prim, seg) != NONE then ST_OTHER else ST_PART);
-                sa.push(0);
-                sb.push(0);
+                if use_at(sg, t, it, base, prim, seg) != NONE { parts = false; }
                 p = q;
             }
-        } else if tk0 == terminals.T_DOT && p + 1 < end && consteval.tk(t, p + 1) == terminals.T_INT_LIT {
-            sk.push(ST_PART);
-            sa.push(0);
-            sb.push(0);
+        } else if k == terminals.T_DOT && p + 1 < end && consteval.tk(t, p + 1) == terminals.T_INT_LIT {
             p = p + 2;
-        } else if tk0 == terminals.T_L_BRACKET {
-            sk.push(ST_PART);
-            sa.push(0);
-            sb.push(0);
-            p = consteval.close_of(cut, p) + 1;
-        } else if tk0 == terminals.T_L_PAREN {
-            sk.push(ST_CALL);
-            sa.push(p);
-            sb.push(p);
-            p = consteval.close_of(cut, p) + 1;
-        } else if tk0 == terminals.T_DOT_L_BRACE {
-            sk.push(ST_OTHER);
-            sa.push(0);
-            sb.push(0);
+        } else if k == terminals.T_L_BRACKET {
             p = consteval.close_of(cut, p) + 1;
         } else {
-            sk.push(ST_OTHER);
-            sa.push(0);
-            sb.push(0);
-            p = p + 1;
+            parts = false;
+            if k == terminals.T_L_PAREN {
+                name = p;
+                paren = p;
+            }
+            p = if k == terminals.T_L_PAREN || k == terminals.T_DOT_L_BRACE then consteval.close_of(cut, p) + 1 else p + 1;
         }
     }
+    return (parts, name, paren);
 }
 
-fn is_place(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, start: usize, sk: &mut vec.Vec<u8>, sa: &mut vec.Vec<u32>, sb: &mut vec.Vec<u32>) -> bool {
+fn is_place(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, start: usize) -> bool {
     let mut cur = start;
     loop {
         let n = strip(t, tree, base, cur);
@@ -472,40 +402,25 @@ fn is_place(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items,
             return tag == resolve.TAG_DECL && ds.kind.as_slice()[target as usize] == decls.DK_STATIC;
         }
         if k != node_kinds.KIND_POSTFIX { return false; }
-        let ks = tree.kids.row(n);
-        if ks.len() == 0 { return false; }
-        collect_steps(sg, t, cut, tree, it, base, n, sk, sa, sb);
-        if sk.len() == 0 { return false; }
-        for i in 0..sk.len() {
-            if sk.as_slice()[i] != ST_PART { return false; }
-        }
-        cur = base + ks[0] as usize;
+        let (parts, _, _) = chain_steps(sg, t, cut, tree, it, base, n);
+        if !parts { return false; }
+        cur = base + tree.kids.row(n)[0] as usize;
     }
 }
 
-fn has_tok(sorted_toks: &[u32], tok: u32) -> bool {
-    let i = search.lower_bound(sorted_toks, tok);
-    return i < sorted_toks.len() && sorted_toks[i] == tok;
-}
-
-fn copies_of(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, lo: usize, r: usize, place_pos: &[bool], counted_toks: &[u32], sk: &mut vec.Vec<u8>, sa: &mut vec.Vec<u32>, sb: &mut vec.Vec<u32>) -> usize {
+fn copies_of(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, lo: usize, r: usize, place: &[bool], counted: &[bool], t0: u32) -> usize {
     let k = consteval.kind(tree, r);
     let a = consteval.tk(t, tree.tok.as_slice()[r]);
-    if k == node_kinds.KIND_PRIMARY && a == terminals.T_L_PAREN && tree.kids.row(r).len() == 1 { return 0; }
-    if k == node_kinds.KIND_UNARY && a == terminals.T_KW_UNSAFE { return 0; }
-    if k == node_kinds.KIND_UNARY && a == terminals.T_STAR { return if place_pos[r - lo] then 0 else 1; }
     if k == node_kinds.KIND_IF_EXPR || k == node_kinds.KIND_MATCH_EXPR { return 2; }
-    if (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_POSTFIX) && is_place(sg, ds, t, cut, tree, it, base, r, sk, sa, sb) { return 0; }
-    if k == node_kinds.KIND_POSTFIX {
-        collect_steps(sg, t, cut, tree, it, base, r, sk, sa, sb);
-        let n = sk.len();
-        if n > 0 && sk.as_slice()[n - 1] == ST_CALL {
-            let k1 = sa.as_slice()[n - 1];
-            let k2 = sb.as_slice()[n - 1];
-            if has_tok(counted_toks, k1) || has_tok(counted_toks, k2) { return 0; }
-        }
+    if k == node_kinds.KIND_UNARY { return if a == terminals.T_KW_UNSAFE || (a == terminals.T_STAR && place[r - lo]) then 0 else 1; }
+    if k == node_kinds.KIND_PRIMARY {
+        let wrap = a == terminals.T_L_PAREN && tree.kids.row(r).len() == 1;
+        return if wrap || is_place(sg, ds, t, cut, tree, it, base, r) then 0 else 1;
     }
-    return 1;
+    if k != node_kinds.KIND_POSTFIX { return 1; }
+    let (parts, name, paren) = chain_steps(sg, t, cut, tree, it, base, r);
+    if parts { return if is_place(sg, ds, t, cut, tree, it, base, base + tree.kids.row(r)[0] as usize) then 0 else 1; }
+    return if paren != NONE && (counted[(name - t0) as usize] || counted[(paren - t0) as usize]) then 0 else 1;
 }
 
 pub fn subst_safe(tab: &mut types.Table, ty: u32, args: &[u32]) -> u32 {

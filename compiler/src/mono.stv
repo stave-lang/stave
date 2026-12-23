@@ -203,7 +203,7 @@ fn built_in(x: &lw.In, module: &str, item: &str) -> u32 {
 }
 
 fn add_root(x: &lw.In, ii: &inst.In, d: u32, fixed: &mut vec.Vec<u32>, taken: &mut vec.Vec<bool>) {
-    if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, ii, d as usize) { return; }
+    if d == NONE || taken.as_slice()[d as usize] || x.ds.require_body(d) || !root_fn(x, ii, d as usize) { return; }
     fixed.push(d);
     taken.as_mut_slice()[d as usize] = true;
 }
@@ -475,6 +475,7 @@ impl lw.Lower {
     pub fn job_of_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
         let v = self.keys.find(self.jobs.decl.as_slice(), decl, args);
         if v != NONE { return v; }
+        let _ = x.ds.require_body(decl);
         if args.len() > 0 && self.job != NONE && self.same_decl_depth(self.job, decl) >= LOWER_INST_DEPTH {
             let mut path = vec.Vec::<u8>.new();
             self.fn_path(x, &mut path, decl);
@@ -621,9 +622,18 @@ impl lw.Lower {
     // vectors or masks held by value or reached transitively), refusing with `U_FACT` if an
     // undecided type or fact prevents computing them.
     pub fn features(&mut self, x: &lw.In, job: usize) -> u64 {
+        self.ask_features(x, job);
+        if self.jobs.feat_st.as_slice()[job] == lw_job_st.FE_UNKNOWN { self.unsupported(lw.U_FACT, "features"); }
+        return self.jobs.feat.as_slice()[job];
+    }
+
+    pub fn ask_features(&mut self, x: &lw.In, job: usize) {
+        if self.jobs.feat_st.as_slice()[job] != lw_job_st.FE_NONE { return; }
+        let refused = self.tab.refused;
         let (f, ok) = self.features_of(x, job);
-        if !ok { self.unsupported(lw.U_FACT, "features"); }
-        return f;
+        self.jobs.feat.as_mut_slice()[job] = f;
+        self.jobs.feat_st.as_mut_slice()[job] = if ok then lw_job_st.FE_KNOWN else lw_job_st.FE_UNKNOWN;
+        self.jobs.feat_ref.as_mut_slice()[job] = self.tab.refused - refused;
     }
 
     // Computes job's feature bits and whether every needed type and edge was decided cleanly.

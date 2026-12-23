@@ -1,11 +1,6 @@
-// Unit tests for extended borrow-checker foundations: `bkinds_ext`, `mir_live`
-// (`mlive_of`, `block_deltas`), `mb_diag` / `mir_ext`, and `mir_loans` (`RowPool`,
-// two-phase activation, self-borrowing `cannot_hold`, call `store_fits`, and two-pass
-// `exact` re-solver).
 import bkinds;
 import bkinds_ext;
 import captures;
-import decls;
 import dump;
 import kinds;
 import mb;
@@ -16,14 +11,13 @@ import mir_loans;
 import mir_set;
 import sigs;
 import stmts;
-import tc_rows;
 import test_kit;
 import test_mir_live;
 import text;
 import typeck;
-import ir.types;
 import prims.col;
 import prims.search;
+import prims.test_util;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -85,7 +79,7 @@ fn empty_diag(nb: usize) -> mir_ext.MirDiag {
 
 // Synthetic `ExtKinds` with types:
 // 0: u32, 1: &u32, 2: &mut u32, 3: &mut &u32, 4: & &mut &u32, 5: *mut &u32, 6: *const &mut &u32.
-fn synth_ek() -> bkinds_ext.ExtKinds {
+pub fn synth_ek() -> bkinds_ext.ExtKinds {
     let mut key = vec.Vec::<u64>.new();
     let mut bits = vec.Vec::<u16>.new();
     let mut b_ext = vec.Vec::<u16>.new();
@@ -204,12 +198,7 @@ test fn row_pool_interning_and_ops() {
     debug.assert(p.next(acc, 89) == 89 && p.next(acc, 90) == NONE, "all 90 bits retained");
 }
 
-test fn mir_live_mlive_and_block_deltas() {
-    // 5 locals:
-    // l0: moved then only `drop`/`dead` follow -> mvar NONE (not live-tested).
-    // l1: moved then partial overwrite (`!init && pn > 0`) in b1 -> mvar != NONE.
-    // l2: moved then `K_ACTIVATE` on reservation loan borrowing l2 (stm.local is l3) -> mvar != NONE.
-    // l4: moved then `RV_REF` (both operand and loan-only form) -> mvar != NONE.
+test fn mir_live_marks_of_moved_locals() {
     let mut h = test_mir_live.body(5, 1);
     let fproj = add_field_proj(&mut h.m, 0, 0);
     h.block(mir.T_BRANCH, &[1u32, 2]);
@@ -242,43 +231,25 @@ test fn mir_live_mlive_and_block_deltas() {
     h.ret(NONE);
 
     let cfg = mir_set.of_body(&h.m, 0);
-    let (mvar, mlv) = mir_live.mlive_of(&h.m, 0, &cfg);
-    debug.assert(mvar.as_slice()[0] == NONE, "drop and dead do not test moved mark");
-    debug.assert(mvar.as_slice()[1] != NONE, "non-init partial write tests moved mark");
-    debug.assert(mvar.as_slice()[2] != NONE, "K_ACTIVATE tests reserved loan place local");
-    debug.assert(mvar.as_slice()[4] != NONE, "RV_REF tests borrowed place local");
-    debug.assert(mlv.outs.find(0, 1) != NONE && mlv.outs.find(0, 2) != NONE && mlv.outs.find(0, 4) != NONE, "tested marks live out of b0");
-    debug.assert(mlv.ins.find(1, 0) == NONE && mlv.ins.find(1, 1) != NONE && mlv.ins.find(1, 2) != NONE, "b1 entry live set");
+    let mut f = mir_live.Facts.new();
+    debug.assert(f.collect(&h.m, 0, test_mir_live.trk_of(5, &[0u32; 0]).as_slice(), &cfg) && f.moves, "a body that moves");
+    debug.assert(f.mark[0] == NONE, "drop and dead do not test moved mark");
+    debug.assert(f.mark[1] != NONE, "non-init partial write tests moved mark");
+    debug.assert(f.mark[2] != NONE, "K_ACTIVATE tests reserved loan place local");
+    debug.assert(f.mark[3] == NONE, "a local nothing moves has no mark");
+    debug.assert(f.mark[4] != NONE, "RV_REF tests borrowed place local");
+    debug.assert(f.marks == 3, "three marks");
 
-    // `block_deltas` exact ordering (`born` recorded after `stmt_uses`):
-    // b0:
-    //  s0: l1 = pure[copy l0]        (l0 dies, l1 born)
-    //  s1: l1 = pure[copy l1, copy l1] (`x = f(x)` while l1 live after -> neither dies nor born)
-    //  s2: l2 = pure[copy l1]        (l1 dies, l2 NOT live after -> born NONE)
-    //  s3: l2 = pure[copy l2]        (l2 NOT live after -> l2 dies at s3, born NONE)
-    //  s4: return const
-    let mut g = test_mir_live.body(4, 1);
-    g.block(mir.T_RETURN, &[0u32; 0]);
-    let _ = g.set(1, &[0u32]);
-    let _ = g.set(1, &[1u32, 1]);
-    let _ = g.set(2, &[1u32]);
-    let _ = g.set(2, &[2u32]);
-    g.ret(NONE);
-    let trk = test_mir_live.trk_of(4, &[0u32, 1, 2]);
-    let bd = mir_live.block_deltas(&g.m, 0, trk.as_slice(), 0, &[0u32; 0]);
-    // s3 (`l2 = f(l2)`, l2 dead after): l2 dies, NONE born.
-    let n3 = bd.last_hi.as_slice()[3] - bd.last_lo.as_slice()[3];
-    debug.assert(n3 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[3] as usize] == 2 && bd.born.as_slice()[3] == NONE, "x = f(x) dead after dies");
-    // s2 (`l2 = f(l1)`): s3 makes l2 live entering s3 (`after = true`), `def` clears it and `uses` does not set it, so l1 dies and l2 is born.
-    debug.assert(bd.born.as_slice()[2] == 2, "l2 becomes live before s3");
-    let n2 = bd.last_hi.as_slice()[2] - bd.last_lo.as_slice()[2];
-    debug.assert(n2 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[2] as usize] == 1, "l1 dies at s2");
-    // s1 (`l1 = f(l1, l1)`, l1 live after s1): neither dies nor born!
-    let n1 = bd.last_hi.as_slice()[1] - bd.last_lo.as_slice()[1];
-    debug.assert(n1 == 0 && bd.born.as_slice()[1] == NONE, "x = f(x) while x live after is neither dies nor born");
-    // s0 (`l1 = f(l0)`, l1 live after s0): l0 dies, l1 born.
-    let n0 = bd.last_hi.as_slice()[0] - bd.last_lo.as_slice()[0];
-    debug.assert(n0 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[0] as usize] == 0 && bd.born.as_slice()[0] == 1, "normal def/use delta");
+    let mut t = test_mir_live.body(2, 1);
+    t.block(mir.T_GOTO, &[1u32]);
+    t.block(mir.T_BRANCH, &[1u32, 2]);
+    t.read(0);
+    let _ = t.assign(1, mir.RV_USE, &[mir.O_MOVE], &[0u32]);
+    t.block(mir.T_RETURN, &[0u32; 0]);
+    t.ret(NONE);
+    debug.assert(f.collect(&t.m, 0, test_mir_live.trk_of(2, &[0u32; 0]).as_slice(), &mir_set.of_body(&t.m, 0)) && f.mark[0] != NONE, "the loop tests the mark again");
+    t.m.succ[1] = 2;
+    debug.assert(f.collect(&t.m, 0, test_mir_live.trk_of(2, &[0u32; 0]).as_slice(), &mir_set.of_body(&t.m, 0)) && f.mark[0] == NONE, "no test after the move");
 }
 
 test fn bkinds_ext_queries_and_witnesses() {
@@ -371,13 +342,13 @@ test fn mir_loans_two_phase_self_borrow_and_cannot_hold() {
     let md = empty_diag(1);
     let mut flow = mir_loans.solve_body(&h.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
     debug.assert(!flow.unsolved, "two-phase body solved");
-    let mut st = mir_loans.FlowState.new(flow.ntracked, 4);
+    let mut st = flow.state();
     debug.assert(flow.enter(&h.m, &ek, 0, &mut st), "enter b0");
     // Step statements sequentially to inspect l1, l2, l3 after activation.
-    for si in 0..5usize { let _ = flow.apply(&h.m, &ek, si, &mut st); }
+    for si in 0..5usize { flow.apply(&h.m, &ek, si, &mut st); }
     debug.assert(!flow.pool.has(flow.local_o(&st, 1), flow.atoms.of_loan.as_slice()[res0 as usize]), "reserved loan replaced");
-    debug.assert(flow.holds(&h.m, &ek, &st, 1, act0), "active loan held after Activate");
-    debug.assert(!flow.holds(&h.m, &ek, &st, 2, act0), "Activate skips local not holding reserved loan");
+    debug.assert(flow.holds(&h.m, &st, 1, act0), "active loan held after Activate");
+    debug.assert(!flow.holds(&h.m, &st, 2, act0), "Activate skips local not holding reserved loan");
     debug.assert(flow.pool.has(flow.contents.as_slice()[act0 as usize], flow.pb(0)), "Activate copies contents[res] -> contents[act]");
     debug.assert(flow.pool.has(flow.made.as_slice()[act1 as usize], flow.atoms.of_loan.as_slice()[res0 as usize]), "Activate copies made[res] -> made[act]");
 
@@ -473,14 +444,14 @@ test fn mir_loans_store_fits_and_call_reach_val() {
     let ek = synth_ek();
     let md = empty_diag(1);
     let mut fl = mir_loans.solve_body(&k.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
-    let mut st = mir_loans.FlowState.new(fl.ntracked, 9);
+    let mut st = fl.state();
     debug.assert(fl.enter(&k.m, &ek, 0, &mut st), "enter k b0");
-    for si in 0..7usize { let _ = fl.apply(&k.m, &ek, si, &mut st); }
+    for si in 0..7usize { fl.apply(&k.m, &ek, si, &mut st); }
     debug.assert(fl.grown, "deref store grew l3");
     // 1) CALL_NO_VIEW with ptr=l6 ({ln_sh}) and val=l8 ({ln_read}): only `reach(val)` traverses
     // grown local `l3 -> Pb(0)`, flagging `MF_OBJECT` instead of `MF_OK`.
     let ptr_s = fl.local_o(&st, 6);
-    let mf_nv_reach = fl.store_fits(&k.m, &ek, &st, ptr_s, fl.local_o(&st, 8), NONE, mir_loans.CALL_NO_VIEW);
+    let mf_nv_reach = fl.store_fits(&k.m, &st, ptr_s, fl.local_o(&st, 8), NONE, mir_loans.CALL_NO_VIEW);
     debug.assert(mf_nv_reach.kind == mir_loans.MF_OBJECT, "CALL_NO_VIEW reaches grown Pb(0) via reach(val)");
     // 2) CALL_INTO_VIEW with ptr=l6 and val={ln_pas_read, Pb(1)} strips passive ln_pas_read
     // from held and traverses `reach(val) -> contents[ln_pas_read] = {Pb(0)}`, yielding `MF_CLAUSE(0, [1])`.
@@ -488,15 +459,15 @@ test fn mir_loans_store_fits_and_call_reach_val() {
     let sg_p = fl.pool.singleton(a_pas);
     let pb1 = fl.pb(1);
     let val_s = fl.pool.tweak(sg_p, NONE, pb1);
-    let mf = fl.store_fits(&k.m, &ek, &st, ptr_s, val_s, NONE, mir_loans.CALL_INTO_VIEW);
+    let mf = fl.store_fits(&k.m, &st, ptr_s, val_s, NONE, mir_loans.CALL_INTO_VIEW);
     debug.assert(mf.kind == mir_loans.MF_CLAUSE && mf.param == 0 && mf.add.len() == 1 && (mf.add.as_slice()[0] >> 1) == 1, "call store_fits traverses reach(val) to flag param 0 clause");
     // Compare CALL_NO_VIEW with only passive loan in `val`: `held` becomes empty after stripping passive, still `MF_OK`!
     let pas_v = fl.local_o(&st, 7);
-    let mf_p = fl.store_fits(&k.m, &ek, &st, ptr_s, pas_v, NONE, mir_loans.CALL_NO_VIEW);
+    let mf_p = fl.store_fits(&k.m, &st, ptr_s, pas_v, NONE, mir_loans.CALL_NO_VIEW);
     debug.assert(mf_p.kind == mir_loans.MF_OK, "passive & loan stripped from held in store_fits");
     // Raw pointer target fails with `MF_OBJECT` on non-empty `val`.
     let raw_v = fl.pool.singleton(pb1);
-    let mf_raw = fl.store_fits(&k.m, &ek, &st, 0, raw_v, NONE, mir_loans.CALL_INTO_VIEW);
+    let mf_raw = fl.store_fits(&k.m, &st, 0, raw_v, NONE, mir_loans.CALL_INTO_VIEW);
     debug.assert(mf_raw.kind == mir_loans.MF_OBJECT, "unplaced raw pointer target rejects origin");
 }
 
@@ -537,7 +508,7 @@ test fn mir_loans_exact_resolver_on_nonmonotone_shrink() {
     let md = empty_diag(1);
     let mut fl = mir_loans.solve_body(&h.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
     debug.assert(!fl.unsolved && fl.grown && fl.is_exact, "non-monotone shrink triggers two-pass exact solver");
-    let mut st = mir_loans.FlowState.new(fl.ntracked, 5);
+    let mut st = fl.state();
     debug.assert(fl.enter(&h.m, &ek, 2, &mut st), "enter b2");
     let o4 = fl.local_o(&st, 4);
     debug.assert(fl.pool.has(o4, fl.pb(0)) && fl.pool.has(o4, fl.pb(1)), "b2 entry joins Round 1 {Pb(0)} and Round 2 {Pb(1)}");
@@ -609,7 +580,7 @@ test fn mb_diag_records_e0503_e0504_e0505_and_ret() {
 
 test fn mir_loans_row_pool_widths() {
     let mut z = mir_loans.RowPool.new(0);
-    debug.assert(z.union(0, 0) == 0 && z.subtract(0, 0) == 0 && z.intern_slice(&[0u64; 0]) == 0, "empty pool");
+    debug.assert(z.union(0, 0) == 0 && z.subtract(0, 0) == 0, "empty pool");
 
     let mut one = mir_loans.RowPool.new(1);
     let o1 = one.singleton(0);
@@ -619,7 +590,6 @@ test fn mir_loans_row_pool_widths() {
     for si in 0..sizes.len() {
         let atoms = sizes[si];
         let mut p = mir_loans.RowPool.new(atoms);
-        let w = p.rows.width();
         let last = (atoms - 1) as% u32;
         let mid = (atoms / 2) as% u32;
 
@@ -630,16 +600,328 @@ test fn mir_loans_row_pool_widths() {
         debug.assert(p.union(u, a) == u && p.union(b, u) == u, "fused union short-circuits subset");
         debug.assert(p.subtract(u, b) == a && p.subtract(a, b) == a && p.subtract(a, a) == 0 && p.subtract(a, u) == 0, "subtract edges");
 
-        let mut ws = col.filled(w, 0u64);
-        debug.assert(p.intern_slice(ws.as_slice()) == 0, "all-zero slice interns to 0");
-        ws.as_mut_slice()[0] = 1u64;
-        let last_w = ws.as_slice()[w - 1];
-        ws.as_mut_slice()[w - 1] = last_w | (1u64 << ((last as usize % 64) as u64));
-        debug.assert(p.intern_slice(ws.as_slice()) == u, "intern_slice hits union row");
+        debug.assert(p.union(b, a) == u && p.tweak(a, NONE, last) == u, "one id for one set, however it is made");
 
         let t = p.tweak(u, 0, mid);
         debug.assert(!p.has(t, 0) && p.has(t, mid) && p.has(t, last), "tweak clears and sets");
         debug.assert(p.tweak(t, 0, mid) == t, "noop tweak");
         debug.assert(p.tweak(a, 0, NONE) == 0, "tweak to empty returns 0");
     }
+}
+
+const TYPES: [u32; 10] = [1u32, 1, 3, 3, 1, 4, 0, 5, 3, 1];
+const PLACES: [[u8; 2]; 12] = [
+    [mir.PJ_FIELD, 9], [mir.PJ_FIELD, 8], [mir.PJ_DEREF, 9], [mir.PJ_DEREF_MUT, 9], [mir.PJ_DEREF_RAW, 9], [mir.PJ_FIELD, mir.PJ_DEREF],
+    [mir.PJ_FIELD, mir.PJ_DEREF_MUT], [mir.PJ_DEREF_MUT, mir.PJ_FIELD], [mir.PJ_DEREF_MUT, mir.PJ_DEREF_MUT], [mir.PJ_DEREF, mir.PJ_DEREF],
+    [mir.PJ_DEREF_MUT, mir.PJ_DEREF], [mir.PJ_COLUMN, 9],
+];
+
+fn random_type(g: &mut test_util.Rng) -> u32 {
+    return TYPES[g.below(10) as usize];
+}
+
+fn random_place(g: &mut test_util.Rng) -> (u32, u32) {
+    if g.below(3) != 0 { return (0, 0); }
+    let k = g.below(12) as% u32;
+    return (2 * k, if PLACES[k as usize][1] >= 8 then 1u32 else 2u32);
+}
+
+fn random_operand(m: &mut mir.Mir, g: &mut test_util.Rng, nl: u32, kinds: u64) {
+    let mode = [mir.O_COPY, mir.O_COPY, mir.O_COPY, mir.O_MOVE, mir.O_CONST][g.below(kinds) as usize];
+    let l = g.below(nl as u64) as% u32;
+    let (plo, pn) = random_place(g);
+    let _ = m.opnd(mode, if mode == mir.O_CONST then NONE else l, plo, pn, random_type(g), g.below(99) as% u32);
+}
+
+fn random_stmt(m: &mut mir.Mir, g: &mut test_util.Rng, b: usize, blk: u32, nl: u32, nn: u32) {
+    let k = [mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ASSIGN, mir.K_ACTIVATE, mir.K_READ, mir.K_DROP, mir.K_DEAD, mir.K_RETURN][g.below(12) as usize];
+    let s = m.stm.add(if k == mir.K_ACTIVATE && nn == 0 then mir.K_DEAD else k, g.below(99) as% u32, blk);
+    let (l, ty, (plo, pn)) = (g.below(nl as u64) as% u32, random_type(g), random_place(g));
+    m.stm.local[s] = l;
+    m.stm.ty[s] = ty;
+    m.stm.opd_lo[s] = (m.o_mode.len() - m.lo(b, mir.P_OPND)) as% u32;
+    m.stm.w_lo[s] = (m.words.len() - m.lo(b, mir.P_WORD)) as% u32;
+    if k == mir.K_ACTIVATE && nn > 0 {
+        m.stm.loan[s] = g.below(nn as u64) as% u32;
+        m.stm.x[s] = g.below(nn as u64) as% u32;
+    } else if k == mir.K_READ || k == mir.K_RETURN {
+        random_operand(m, g, nl, 5);
+        m.stm.opd_n[s] = 1;
+        if g.below(4) == 0 { m.stm.flags[s] = mir.SF_PREFIX; }
+    } else if k == mir.K_DROP {
+        m.stm.plo[s] = plo;
+        m.stm.pn[s] = pn;
+    } else if k == mir.K_ASSIGN {
+        if g.below(3) == 0 {
+            m.stm.plo[s] = 2 * 3;
+            m.stm.pn[s] = 1;
+        } else {
+            m.stm.plo[s] = plo;
+            m.stm.pn[s] = pn;
+        }
+        let init = if g.below(2) == 0 then mir.SF_INIT else 0u8;
+        let rv = [mir.RV_USE, mir.RV_USE, mir.RV_REF, mir.RV_REF_MUT, mir.RV_REF_MUT, mir.RV_AGG, mir.RV_PURE, mir.RV_CALL, mir.RV_CALL][g.below(9) as usize];
+        if (rv == mir.RV_REF || rv == mir.RV_REF_MUT) && nn > 0 {
+            let q = g.below(nn as u64) as% u32;
+            let nr = m.lo(b, mir.P_LOAN) + q as usize;
+            m.stm.rv[s] = if m.n_flags[nr] & mir.NF_MUT != 0 then mir.RV_REF_MUT else mir.RV_REF;
+            m.stm.loan[s] = q;
+            m.stm.flags[s] = init;
+            let _ = m.opnd(mir.O_COPY, m.n_local[nr], m.n_plo[nr], m.n_pn[nr], m.n_ty[nr], 0);
+            m.stm.opd_n[s] = 1;
+            return;
+        }
+        m.stm.rv[s] = if rv == mir.RV_REF || rv == mir.RV_REF_MUT then mir.RV_USE else rv;
+        let n = if rv == mir.RV_AGG || rv == mir.RV_CALL then 1 + g.below(3) as% u32 else 1u32;
+        for _ in 0..n { random_operand(m, g, nl, if rv == mir.RV_CALL then 4u64 else 5u64); }
+        m.stm.opd_n[s] = n;
+        m.stm.flags[s] = init;
+        if rv != mir.RV_CALL { return; }
+        if g.below(2) == 0 {
+            m.stm.flags[s] = init | mir.SF_ALL;
+        } else {
+            m.stm.flags[s] = init | mir.SF_NAMED;
+            m.stm.nf[s] = 1;
+            m.words.push(g.below(2 * n as u64) as% u32);
+        }
+        for _ in 0..g.below(3) {
+            m.stm.ns[s] = m.stm.ns[s] + 1;
+            m.words.push(g.below(2 * n as u64) as% u32);
+            m.words.push(g.below(2 * n as u64) as% u32);
+        }
+    }
+}
+
+fn random_store(m: &mut mir.Mir, g: &mut test_util.Rng, b: usize, blk: u32) {
+    let k = g.below(12);
+    let s = m.stm.add(if k < 10 then mir.K_ASSIGN else if k == 10 then mir.K_READ else mir.K_DEAD, 0, blk);
+    let o = m.o_mode.len() - m.lo(b, mir.P_OPND);
+    let src = [0u32, 1, 0, 1, 2, 4, 5][g.below(7) as usize];
+    m.stm.local[s] = [2u32, 4, 5][g.below(3) as usize];
+    m.stm.ty[s] = 1;
+    m.stm.opd_lo[s] = o as% u32;
+    m.stm.opd_n[s] = 1;
+    m.stm.rv[s] = mir.RV_USE;
+    if k < 3 {
+        let q = g.below(2) as% u32;
+        m.stm.rv[s] = mir.RV_REF_MUT;
+        m.stm.loan[s] = q;
+        m.stm.local[s] = 3;
+        m.stm.ty[s] = 3;
+        let _ = m.opnd(mir.O_COPY, if q == 0 then 2u32 else 4u32, 0, 0, 1, 0);
+    } else if k < 5 {
+        m.stm.local[s] = 3;
+        m.stm.plo[s] = 6;
+        m.stm.pn[s] = 1;
+        let _ = m.opnd(mir.O_COPY, src, 0, 0, 1, 0);
+    } else if k < 7 {
+        let _ = m.opnd(mir.O_COPY, 3, 6, 1, 1, 0);
+    } else {
+        let _ = m.opnd(mir.O_COPY, src, 0, 0, 1, 0);
+    }
+}
+
+fn random_body(m: &mut mir.Mir, md: &mut mir_ext.MirDiag, g: &mut test_util.Rng, decl: u32) {
+    let b = m.begin(decl, NONE, NONE, 0);
+    md.begin(decl, NONE);
+    let stores = decl % 3 == 0;
+    let wide = !stores && decl % 5 == 4;
+    let nb = 1 + g.below(7) as% u32;
+    let (nl, np, nn) = if stores then (6u32, 2u32, 2u32) else if wide then (130 + g.below(90) as% u32, g.below(40) as% u32, 70 + g.below(90) as% u32) else (3 + g.below(7) as% u32, g.below(4) as% u32, g.below(9) as% u32);
+    for l in 0..nl {
+        let role = if l < np then mir.R_PARAM else [mir.R_BIND, mir.R_BIND, mir.R_TEMP, mir.R_CAPTURE][g.below(4) as usize];
+        let mut f: u16 = if g.below(2) == 0 then mir.LF_MUT else 0;
+        if l >= np && g.below(5) == 0 { f = f | mir.LF_UNINIT; }
+        if role == mir.R_CAPTURE && g.below(2) == 0 { f = f | mir.LF_CAPTURE_MUT; }
+        let _ = m.local(if !stores then random_type(g) else if l == 3 then 3u32 else 1u32, if stores && l >= np then mir.R_BIND else role, 0, f);
+        if l < np { m.l_param[m.lo(b, mir.P_LOCAL) + l as usize] = l; }
+    }
+    for i in 0..PLACES.len() {
+        for j in 0..2usize {
+            m.j_kind.push(if PLACES[i][j] >= 8 then mir.PJ_FIELD else PLACES[i][j]);
+            m.j_a.push(if PLACES[i][1] == 8 then 1u32 else 0u32);
+            m.j_b.push(0);
+            m.j_ty.push(random_type(g));
+        }
+    }
+    for q in 0..nn {
+        let (plo, pn) = random_place(g);
+        let whole = if q > 0 && g.below(3) == 0 then g.below(q as u64) as% u32 else NONE;
+        let f = [0u8, mir.NF_MUT, mir.NF_MUT, mir.NF_MUT | mir.NF_RESERVED, mir.NF_RESOLVED, mir.NF_MUT | mir.NF_CAPTURE][g.below(6) as usize];
+        if stores {
+            let _ = push_loan_proj(m, 2 + 2 * q, 0, 0, 1, NONE, mir.NF_MUT);
+            continue;
+        }
+        let _ = push_loan_proj(m, g.below(nl as u64) as% u32, plo, pn, random_type(g), whole, f);
+    }
+    if g.below(3) == 0 { m.deep.push(random_type(g)); }
+    for x in 0..nb {
+        let n = g.below(4);
+        let mut su = vec.Vec::<u32>.new();
+        for _ in 0..n { su.push(g.below(nb as u64) as% u32); }
+        if n == 0 && x + 1 < nb { su.push(x + 1); }
+        let count = g.below(if wide then 60 else 9) as% u32;
+        m.block(if su.len() == 0 then mir.T_RETURN else if su.len() == 1 then mir.T_GOTO else mir.T_BRANCH, su.as_slice(), count);
+        for _ in 0..count {
+            if stores { random_store(m, g, b, x); } else { random_stmt(m, g, b, x, nl, nn); }
+        }
+    }
+    if np > 1 && g.below(3) == 0 {
+        md.dc_target.push(g.below(np as u64) as% u32);
+        md.dc_source.push(g.below(np as u64) as% u32);
+        md.dc_copy.push(g.below(2) == 0);
+    }
+    if g.below(2) == 0 {
+        md.ret_kind[b] = if g.below(2) == 0 then mir_ext.RET_LOCALS_ONLY else mir_ext.RET_FROM;
+        if np > 0 && md.ret_kind[b] == mir_ext.RET_FROM {
+            md.rf_param.push(g.below(np as u64) as% u32);
+            md.rf_copy.push(g.below(2) == 0);
+        }
+    }
+}
+
+pub fn random_bodies(seed: u64, n: u32) -> (mir.Mir, mir_ext.MirDiag) {
+    let mut m = mir.new(n as usize);
+    let mut md = mir_ext.new();
+    let mut g = test_util.Rng.new(seed);
+    for d in 0..n { random_body(&mut m, &mut md, &mut g, d); }
+    return (m, md);
+}
+
+struct Plain {
+    fl: mir_loans.Flow,
+    o: vec.Vec<vec.Vec<u32>>,
+    mark: vec.Vec<vec.Vec<u64>>,
+}
+
+fn plain_solve(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, b: usize, max_rounds: u32) -> Plain {
+    let mut p = Plain.{ fl: mir_loans.Flow.new(), o: vec.Vec::<vec.Vec<u32>>.new(), mark: vec.Vec::<vec.Vec<u64>>.new() };
+    if !p.fl.prepare(m, md, ek, b, max_rounds) { return p; }
+    plain_rounds(&mut p, m, ek);
+    if p.fl.unsolved || !(p.fl.grown && p.fl.short) { return p; }
+    p.fl.is_exact = true;
+    for x in 0..p.fl.carried.len() { p.fl.carried[x] = false; }
+    plain_rounds(&mut p, m, ek);
+    return p;
+}
+
+fn plain_rounds(p: &mut Plain, m: &mir.Mir, ek: &bkinds_ext.ExtKinds) {
+    let fl = &mut p.fl;
+    let mut st = mir_loans.FlowState.new();
+    fl.begin(m, &mut st);
+    let nb = fl.cfg.blocks();
+    let mut set = col.filled(nb, false);
+    p.o.clear();
+    p.mark.clear();
+    for _ in 0..nb {
+        p.o.push(col.filled(fl.ntracked, 0u32));
+        p.mark.push(col.filled(st.mark.len(), 0u64));
+    }
+    fl.load(0, &mut st);
+    p.o[0].clear();
+    p.o[0].extend_from_slice(st.o.as_slice());
+    p.mark[0].clear();
+    p.mark[0].extend_from_slice(st.mark.as_slice());
+    set[0] = true;
+    let mut round: u32 = 0;
+    let mut was = vec.Vec::<u32>.new();
+    while fl.unsolved && round < fl.max_rounds {
+        round = round + 1;
+        fl.short = false;
+        let mut changed = false;
+        for i in 0..fl.cfg.order.len() {
+            let b = fl.cfg.order[i] as usize;
+            if !fl.carried[b] {
+                debug.assert(set[b], "a block runs after one of its predecessors");
+                st = fl.state();
+                for t in 0..fl.ntracked { st.put(t as% u32, p.o[b][t]); }
+                for k in 0..st.mark.len() { st.mark[k] = p.mark[b][k]; }
+            }
+            let s0 = m.lo(fl.b, mir.P_STMT) + m.b_stm[m.lo(fl.b, mir.P_BLOCK) + b] as usize;
+            for s in s0..s0 + m.b_nstm[m.lo(fl.b, mir.P_BLOCK) + b] as usize {
+                was.clear();
+                was.extend_from_slice(fl.contents.as_slice());
+                was.extend_from_slice(fl.made.as_slice());
+                fl.apply(m, ek, s, &mut st);
+                let nn = fl.contents.len();
+                changed = changed || !was.as_slice()[0..nn].eq(fl.contents.as_slice()) || !was.as_slice()[nn..2 * nn].eq(fl.made.as_slice());
+            }
+            for j in fl.cfg.s_lo[b]..fl.cfg.s_lo[b + 1] {
+                let su = fl.cfg.succ[j as usize] as usize;
+                if fl.carried[su] { continue; }
+                changed = changed || !set[su];
+                set[su] = true;
+                let mut kept = col.filled(fl.ntracked, false);
+                for t in 0..fl.ntracked { kept[t] = fl.is_lent(t as% u32); }
+                let ins = fl.live.of(su);
+                for k in 0..ins.len() { kept[ins[k] as usize] = true; }
+                for t in 0..fl.ntracked {
+                    if !kept[t] { continue; }
+                    let all = fl.pool.union(p.o[su][t], st.o[t]);
+                    changed = changed || all != p.o[su][t];
+                    p.o[su][t] = all;
+                }
+                for k in 0..st.mark.len() {
+                    changed = changed || st.mark[k] & ~p.mark[su][k] != 0;
+                    p.mark[su][k] = p.mark[su][k] | st.mark[k];
+                }
+            }
+        }
+        fl.unsolved = changed;
+    }
+}
+
+fn same_row(p: &mir_loans.RowPool, a: u32, q: &mir_loans.RowPool, b: u32) -> bool {
+    let (mut x, mut y) = (p.next(a, 0), q.next(b, 0));
+    while x == y {
+        if x == NONE { return true; }
+        x = p.next(a, x + 1);
+        y = q.next(b, y + 1);
+    }
+    return false;
+}
+
+fn same_solution(m: &mir.Mir, p: &Plain, fl: &mir_loans.Flow) -> bool {
+    let q = &p.fl;
+    if fl.unsolved != q.unsolved || fl.grown != q.grown || fl.is_exact != q.is_exact { return false; }
+    if fl.grown && !fl.unsolved && fl.short != q.short { return false; }
+    for l in 0..fl.contents.len() {
+        if !same_row(&fl.pool, fl.contents[l], &q.pool, q.contents[l]) || !same_row(&fl.pool, fl.made[l], &q.pool, q.made[l]) { return false; }
+    }
+    let mut st = fl.state();
+    for i in 0..fl.cfg.order.len() {
+        let b = fl.cfg.order[i] as usize;
+        if fl.carried[b] != q.carried[b] { return false; }
+        if fl.carried[b] { continue; }
+        fl.load(b, &mut st);
+        if !st.mark.as_slice().eq(p.mark[b].as_slice()) { return false; }
+        for t in 0..fl.ntracked {
+            if !same_row(&fl.pool, st.o[t], &q.pool, p.o[b][t]) { return false; }
+        }
+    }
+    return m.state[fl.b] == mir.S_OK;
+}
+
+test fn mir_loans_random_bodies_match_a_plain_round_loop() {
+    let mut ek = synth_ek();
+    ek.bk.env.resize(25, 0);
+    let (mut grown, mut twice, mut open, mut held, mut wide) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for seed in 0..40u64 {
+        let (m, md) = random_bodies(1000 + seed, 25);
+        for b in 0..m.bodies() {
+            let limits = [mir_loans.MAX_ROUNDS, 1, 2, 3];
+            for i in 0..limits.len() {
+                let p = plain_solve(&m, &md, &ek, b, limits[i]);
+                let fl = mir_loans.solve_body(&m, &md, &ek, b, limits[i]);
+                debug.assert(same_solution(&m, &p, &fl), f"seed {seed} body {b} limit {i}".as_str());
+                if fl.unsolved { open = open + 1; }
+                if i > 0 { continue; }
+                if fl.grown { grown = grown + 1; }
+                if fl.is_exact { twice = twice + 1; }
+                if fl.live.t.len() > 0 { held = held + 1; }
+                if fl.atoms.loans() > 64 && fl.ntracked > 64 && fl.state().mark.len() > 1 { wide = wide + 1; }
+            }
+        }
+    }
+    debug.assert(grown > 20 && twice > 5 && open > 50 && held > 500 && wide > 50, f"grown {grown} solved again {twice} unsolved {open} live {held} wide {wide}".as_str());
 }

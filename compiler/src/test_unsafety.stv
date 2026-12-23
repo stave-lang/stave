@@ -6,6 +6,7 @@ import bkinds;
 import diag;
 import diag_tc;
 import dump;
+import generated.terminals;
 import kinds;
 import sigs;
 import tc_facts;
@@ -101,4 +102,39 @@ test fn refused_arity_first() {
     let s = sites(&d);
     debug.assert(s.len() == 1, "a call refused for its count is no unsafe operation; a built-in is checked first");
     debug.assert(s.as_slice()[0] == o.at(0, "read(1u32)", 0), "the built-in `read`");
+}
+
+test fn contexts_side_by_side_and_nested() {
+    let src = "fn f(p: *mut u32) -> u32 {\n    let a = *p;\n    unsafe(\"x\") {\n        unsafe(\"y\") { p.write(a); }\n        p.write(a + 1);\n        let b = unsafe(\"z\") *p + *p;\n    }\n    p.write(a + 2);\n    let c = unsafe(\"x\") *p;\n    return a + *p;\n}\nfn plain(x: &u32) -> u32 {\n    return *x;\n}\nfn g(p: *mut u32) -> u32 {\n    return *p;\n}\nfn main() {}\n";
+    let (d, tc, o) = run(src);
+    let s = sites(&d);
+    let want = [o.at(0, "*p;\n    unsafe", 0), o.at(0, "write(a + 2)", 0), o.at(0, "*p;\n}\nfn plain", 0), o.at(0, "*p;\n}\nfn main", 0)];
+    debug.assert(s.len() == want.len() && d.len() == want.len(), "before, between, and after the contexts, and in a body without one");
+    for i in 0..want.len() {
+        let mut found = false;
+        for k in 0..s.len() {
+            if s.as_slice()[k] == want[i] { found = true; }
+        }
+        debug.assert(found, "an operation outside");
+    }
+    debug.assert(flags(&tc, &o, "f") & tc_facts.B_ERROR != 0 && flags(&tc, &o, "g") & tc_facts.B_ERROR != 0, "both bodies have an error");
+    debug.assert(flags(&tc, &o, "plain") & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "a `*` on a reference is no unsafe operation");
+}
+
+test fn context_depths() {
+    let (_, tc, o) = run("fn f(p: *mut u32) {\n    unsafe(\"x\") {\n        unsafe(\"y\") { p.write(1); }\n        p.write(2);\n    }\n    p.write(3);\n}\nfn g(p: *mut u32) {\n    p.write(4);\n}\nfn main() {}\n");
+    let mut depth = vec.Vec::<u32>.new();
+    let want = [2u32, 1, 0, 0];
+    for i in 0..want.len() {
+        let b = unsafety.body_of(&tc, &o.ds, &o.tree, o.item(o.module("main"), if i < 3 then "f" else "g"));
+        unsafety.contexts(&mut depth, &o.toks, &o.tree, b);
+        debug.assert(depth.len() == (b.z - b.a + 1) as usize && depth.as_slice()[depth.len() - 1] == 0, "one row per token, closed at the end");
+        let mut n: u32 = 0;
+        for x in b.a..b.z {
+            if o.toks.kind.as_slice()[x as usize] != terminals.T_INT_LIT || o.toks.start.as_slice()[x as usize] != o.at(0, "write(", i + 1) + 6 { continue; }
+            n = n + 1;
+            debug.assert(depth.as_slice()[(x - b.a) as usize] == want[i] && unsafety.inside(depth.as_slice(), b, x) == (want[i] > 0), "the contexts around the token");
+        }
+        debug.assert(n == 1, "the literal of the write");
+    }
 }

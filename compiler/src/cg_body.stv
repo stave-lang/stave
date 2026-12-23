@@ -1,0 +1,136 @@
+import ast;
+import cg_whole;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import lex;
+import sigs;
+import tc_facts;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const PLAIN_ROWS: u32 = 1u32 << (tc_facts.T_UNK as u32) | 1u32 << (tc_facts.T_METHOD as u32) | 1u32 << (tc_facts.T_TRAIT as u32) | 1u32 << (tc_facts.T_BUILTIN as u32) | 1u32 << (tc_facts.T_OP as u32) | 1u32 << (tc_facts.T_VARIANT as u32) | 1u32 << (tc_facts.T_STRUCT as u32) | 1u32 << (tc_facts.T_TUPLE as u32) | 1u32 << (tc_facts.T_COLUMN as u32) | 1u32 << (tc_facts.T_GLOBAL as u32) | 1u32 << (tc_facts.T_BIFN as u32) | 1u32 << (tc_facts.T_INDEX as u32) | 1u32 << (tc_facts.T_SLICE as u32) | 1u32 << (tc_facts.T_OLD as u32) | 1u32 << (tc_facts.T_TRY as u32) | 1u32 << (tc_facts.T_NEXT as u32) | 1u32 << (tc_facts.T_DISPLAY as u32) | 1u32 << (tc_facts.T_VEC_INDEX as u32) | 1u32 << (tc_facts.T_VEC_SLICE as u32) | 1u32 << (tc_facts.T_KERNEL_LAUNCH as u32);
+
+pub struct Fields {
+    at: umap.Map,
+    fns: vec.Vec<bool>,
+}
+
+impl Fields {
+    pub fn new(ds: &decls.Decls, tab: &types.Table, ty: &[u32]) -> Fields {
+        let nd = ds.decls();
+        let mut fns = col.filled(nd, false);
+        let mut at = umap.Map.new();
+        for e in 0..nd {
+            let p = ds.parent.as_slice()[e];
+            if ds.kind.as_slice()[e] != decls.DK_FIELD || p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_STRUCT { continue; }
+            let _ = at.insert(search.pair(p, ds.index.as_slice()[e]), e as% u32);
+            if cg_whole.is_fn_ty(tab, ty[e]) {
+                fns.as_mut_slice()[e] = true;
+                fns.as_mut_slice()[p as usize] = true;
+            }
+        }
+        return Fields.{ at: at, fns: fns };
+    }
+
+    pub fn field(&self, d: u32, i: u32) -> u32 {
+        return self.at.get(search.pair(d, i));
+    }
+
+    pub fn index_of(&self, ds: &decls.Decls, d: u32, name: u32) -> u32 {
+        let mut i: u32 = 0;
+        loop {
+            let f = self.field(d, i);
+            if f == NONE { return NONE; }
+            if ds.name.as_slice()[f as usize] == name { return i; }
+            i = i + 1;
+        }
+    }
+
+    pub fn holds_fn(&self, d: u32) -> bool {
+        return d != NONE && self.fns.as_slice()[d as usize];
+    }
+}
+
+pub view struct Src {
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub fx: &tc_facts.Facts,
+    pub loc: &[u32],
+    pub nty: &[u32],
+    pub tab: &types.Table,
+    pub fields: &Fields,
+}
+
+fn free_sig(x: &Src, d: usize) -> bool {
+    if cg_whole.is_fn_ty(x.tab, x.sg.cx.ty.as_slice()[d]) { return false; }
+    let ps = x.sg.params.row(d);
+    for j in 0..ps.len() {
+        if cg_whole.is_fn_ty(x.tab, ps[j]) { return false; }
+    }
+    let p = x.ds.parent.as_slice()[d];
+    if p == NONE || x.ds.kind.as_slice()[p as usize] != decls.DK_IMPL { return true; }
+    let tag = x.tab.tag_of(x.sg.cx.ty.as_slice()[p as usize]);
+    return tag != types.TK_FN && tag != types.TK_PARAM;
+}
+
+fn free_row(x: &Src, r: usize) -> bool {
+    if cg_whole.is_fn_ty(x.tab, x.fx.ty.as_slice()[r]) || cg_whole.is_fn_ty(x.tab, x.fx.val.as_slice()[r]) { return false; }
+    let k = x.fx.kind.as_slice()[r];
+    if k == tc_facts.T_FN { return consteval.tk(x.t, x.fx.tok.as_slice()[r]) == terminals.T_L_PAREN; }
+    if k == tc_facts.T_FIELD { return !x.fields.holds_fn(x.fields.field(x.fx.decl.as_slice()[r], x.fx.idx.as_slice()[r])); }
+    return k < 32 && (PLAIN_ROWS >> (k as u32)) & 1 != 0;
+}
+
+pub fn free_decl(x: &Src, d: u32, rows: &[u32]) -> bool {
+    let i = d as usize;
+    let k = x.ds.kind.as_slice()[i];
+    let it = x.ds.item.as_slice()[i];
+    let nd = x.ds.node.as_slice()[i];
+    if (k != decls.DK_FN && k != decls.DK_METHOD) || it == NONE || nd == NONE || !x.tree.ok(it as usize) || !free_sig(x, i) { return false; }
+    let base = x.tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + nd as usize;
+    let lo = top - x.tree.size.as_slice()[top] as usize;
+    let kinds = &x.tree.kind.as_slice()[lo..top + 1];
+    let toks = &x.tree.tok.as_slice()[lo..top + 1];
+    let nty = &x.nty[lo..top + 1];
+    let loc = &x.loc[lo..top + 1];
+    let cw = &x.fx.cw.as_slice()[lo..top + 1];
+    for r in 0..kinds.len() {
+        if cg_whole.is_fn_ty(x.tab, nty[r]) || cg_whole.is_fn_ty(x.tab, loc[r]) || cg_whole.is_fn_ty(x.tab, cw[r]) { return false; }
+        let nk = kinds[r];
+        if nk == node_kinds.KIND_PRIMARY {
+            if consteval.tk(x.t, toks[r]) == terminals.T_KW_FN { return false; }
+        } else if nk == node_kinds.KIND_STMT {
+            if consteval.tk(x.t, toks[r]) == terminals.T_KW_SPAWN { return false; }
+        } else if nk == node_kinds.KIND_PATTERN {
+            let (known, sd) = cg_whole.pattern_struct(x.sg, x.ds, x.t, x.tree, it, base, lo + r);
+            if !known || x.fields.holds_fn(sd) { return false; }
+        }
+    }
+    let (ra, _) = x.fx.at(x.tree.tok.as_slice()[top]);
+    let (rb, _) = x.fx.at(x.tree.tok_end.as_slice()[top]);
+    if rows.len() != rb - ra { return false; }
+    for j in 0..rows.len() {
+        if rows[j] as usize != ra + j || !free_row(x, ra + j) { return false; }
+    }
+    return true;
+}
+
+pub fn free_args(tab: &types.Table, args: &[u32]) -> bool {
+    let mut k: usize = 0;
+    while k + 2 < args.len() {
+        if args[k] == types.GA_TYPE && (args[k + 1] as usize >= tab.len() || cg_whole.is_fn_ty(tab, args[k + 1])) { return false; }
+        k = k + 3;
+    }
+    return true;
+}

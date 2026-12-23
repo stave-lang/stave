@@ -506,7 +506,7 @@ test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
     let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
     let mut g = cg.Cg.new(&ld.m, &cx, 0);
     g.rel = true;
-    g.hint = Option.Some(cg.R.G(asm.RAX));
+    g.hint = cg.code_of(cg.R.G(asm.RAX));
     // Reading an operand constant uses cache allocation (`alloc_g_cache`) which must NOT consume `self.hint`.
     let mut r_op = asm.RBX;
     match g.read_g(cg.Opnd.{ kind: model.O_CONST, id: 0 }) {
@@ -523,7 +523,7 @@ test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
     debug.assert(r_res.num() == asm.RAX.num(), "alloc_g uses self.hint RAX for result");
     // Also verify `alloc_x_cache` (`read_x`) never steals an XMM hint, whereas `alloc_x` does.
     let xhint = asm.Xmm.of_low(7);
-    g.hint = Option.Some(cg.R.X(xhint));
+    g.hint = cg.code_of(cg.R.X(xhint));
     let mut rx_op = asm.Xmm.of_low(0);
     match g.read_x(cg.Opnd.{ kind: model.O_CONST, id: 1 }, inst.Prec.F64) {
         Result.Ok(rx) => { rx_op = rx; }
@@ -542,7 +542,7 @@ test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
     gk.rel = true;
     gk.in_home[0] = true;
     gk.home_off[0] = -8;
-    gk.hint = Option.Some(cg.R.K(4));
+    gk.hint = cg.code_of(cg.R.K(4));
     let mut rk_op: u8 = 0;
     match gk.read_k(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
         Result.Ok(rk) => { rk_op = rk; }
@@ -660,7 +660,6 @@ test fn fold_addr_and_fold_vload_positive_and_negative() {
     let sse_movdqu: [u8; 3] = [0xf3, 0x0f, 0x6f];
     debug.assert(c4_rel.code.code.len() >= 16 && has_pat(c4_rel.code.code.as_slice(), &sse_movdqu), "SSE vec.load keeps separate movdqu instead of folding into addps");
 
-    // `fold_vload` rejects a dead-result user (`an.used[r1] == false`).
     let mut g6 = cg.Cg.new(&ld.m, &cx_rel, 6);
     g6.rel = true;
     for _ in 0..5usize {
@@ -781,8 +780,8 @@ test fn owned_msrc_and_out_of_regs_guards() {
     let mut g = cg.Cg.new(&ld.m, &cx, 0);
     g.rel = true;
     g.realign = true;
-    g.own.push(Option.Some(cg.R.X(asm.Xmm.of_low(6))));
-    g.vreg[0] = Option.Some(cg.R.X(asm.Xmm.of_low(6)));
+    g.own.push(cg.code_of(cg.R.X(asm.Xmm.of_low(6))));
+    g.vreg[0] = cg.code_of(cg.R.X(asm.Xmm.of_low(6)));
     match g.msrc(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
         Result.Ok(_) => {}
         Result.Err(_) => { debug.assert(false, "msrc on owned vec"); }
@@ -792,8 +791,8 @@ test fn owned_msrc_and_out_of_regs_guards() {
     let mut gu = cg.Cg.new(&ld.m, &cx, 0);
     gu.rel = true;
     gu.realign = true;
-    gu.own.push(Option.None);
-    gu.vreg[0] = Option.Some(cg.R.X(asm.Xmm.of_low(2)));
+    gu.own.push(cg.NOREG);
+    gu.vreg[0] = cg.code_of(cg.R.X(asm.Xmm.of_low(2)));
     match gu.msrc(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
         Result.Ok(_) => {}
         Result.Err(_) => { debug.assert(false, "msrc on unowned vec"); }
@@ -802,17 +801,17 @@ test fn owned_msrc_and_out_of_regs_guards() {
 
     // Exhausting GPR, XMM, and K files directly produces OUT_OF_G, OUT_OF_X, OUT_OF_K faults.
     let mut gf = cg.Cg.new(&ld.m, &cx, 0);
-    gf.gskip = 0xffff;
+    gf.skip = 0xffff;
     match gf.alloc_g() {
         Result.Ok(_) => { debug.assert(false, "OUT_OF_G"); }
         Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_G)), "exact OUT_OF_G text"); }
     }
-    gf.xown = 0xffff;
+    gf.skip = 0xffff_0000;
     match gf.alloc_x() {
         Result.Ok(_) => { debug.assert(false, "OUT_OF_X"); }
         Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_X)), "exact OUT_OF_X text"); }
     }
-    gf.kown = 0xff;
+    gf.skip = 0xff_0000_0000;
     match gf.alloc_k() {
         Result.Ok(_) => { debug.assert(false, "OUT_OF_K"); }
         Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_K)), "exact OUT_OF_K text"); }
@@ -924,10 +923,10 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
     let mut gt = cg.Cg.new(&ld.m, &cx, 0);
     gt.rel = true;
-    gt.own.push(Option.None);
-    gt.own.push(Option.None);
+    gt.own.push(cg.NOREG);
+    gt.own.push(cg.NOREG);
     let xa = asm.Xmm.of_low(1);
-    gt.vreg[0] = Option.Some(cg.R.X(xa));
+    gt.vreg[0] = cg.code_of(cg.R.X(xa));
     gt.set_occ(cg.R.X(xa), 0);
     gt.pos = 0;
     gt.cur_inst = gt.m.blk_ins_lo.as_slice()[gt.blk_lo as usize];
@@ -943,12 +942,12 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     // it is live into a successor (`own_out` of block 0 names RBX).
     let mut go = cg.Cg.new(&ld.m, &cx, 1);
     go.rel = true;
-    go.own.push(Option.Some(cg.R.G(asm.RBX)));
-    go.own.push(Option.None);
+    go.own.push(cg.code_of(cg.R.G(asm.RBX)));
+    go.own.push(cg.NOREG);
     for _ in 0..4usize {
         go.an.own_out.push(regs.rbit(cg.R.G(asm.RBX)));
     }
-    go.vreg[0] = Option.Some(cg.R.G(asm.RBX));
+    go.vreg[0] = cg.code_of(cg.R.G(asm.RBX));
     go.set_occ(cg.R.G(asm.RBX), 0);
     go.pos = 0;
     go.cur_inst = go.m.blk_ins_lo.as_slice()[go.blk_lo as usize];
@@ -964,12 +963,12 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     // for the blocks that read it later.
     let mut gd = cg.Cg.new(&ld.m, &cx, 1);
     gd.rel = true;
-    gd.own.push(Option.Some(cg.R.G(asm.RBX)));
-    gd.own.push(Option.None);
+    gd.own.push(cg.code_of(cg.R.G(asm.RBX)));
+    gd.own.push(cg.NOREG);
     for _ in 0..4usize {
         gd.an.own_out.push(0u64);
     }
-    gd.vreg[0] = Option.Some(cg.R.G(asm.RBX));
+    gd.vreg[0] = cg.code_of(cg.R.G(asm.RBX));
     gd.pos = 0;
     gd.cur_inst = gd.m.blk_ins_lo.as_slice()[gd.blk_lo as usize];
     gd.last_use[0] = 0;
@@ -978,7 +977,7 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
         Result.Ok(g0) => { in_place = g0; }
         Result.Err(_) => { debug.assert(false, "take_g succeeds"); }
     }
-    debug.assert(in_place.num() == asm.RBX.num() && gd.vreg[0].is_some(), "take_g computes in a dead owned register");
+    debug.assert(in_place.num() == asm.RBX.num() && gd.vreg[0] != cg.NOREG, "take_g computes in a dead owned register");
     gd.last_use[0] = 1;
     debug.assert(!gd.takeable(0), "an owned value read later in the block is not takeable");
 
@@ -986,14 +985,14 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     go.last_use[0] = 0;
     let il_go = go.m.blk_ins_lo.as_slice()[go.blk_lo as usize];
     debug.assert(go.end_inst(il_go).is_ok(), "end_inst succeeds");
-    debug.assert(go.vreg[0].is_some() && go.occ(cg.R.G(asm.RBX)) == 0, "end_inst preserves owned operand at its last use");
+    debug.assert(go.vreg[0] != cg.NOREG && go.occ(cg.R.G(asm.RBX)) == 0, "end_inst preserves owned operand at its last use");
 
     // `bind` skips `store_home` when the result already owns a register across blocks.
     let mut gb = cg.Cg.new(&ld.m, &cx, 2);
     gb.rel = true;
-    gb.own.push(Option.Some(cg.R.G(asm.R12)));
-    gb.own.push(Option.None);
-    gb.an.escapes[0] = true;
+    gb.own.push(cg.code_of(cg.R.G(asm.R12)));
+    gb.own.push(cg.NOREG);
+    gb.an.facts.escapes[0] = true;
     let before_bind = gb.a.bytes().len();
     debug.assert(gb.bind(0, cg.R.G(asm.R12)).is_ok(), "bind owned escaping value");
     debug.assert(gb.a.bytes().len() == before_bind && !gb.has_home[0], "bind skips store_home for owned result");
@@ -1642,14 +1641,14 @@ fn pick_state(ld: &read.Loaded, cx: &cg.Ctx, regs4: &[asm.Gpr]) -> cg.Cg from ld
     g.rel = true;
     let nv = g.vreg.len();
     for _ in 0..nv {
-        g.own.push(Option.None);
+        g.own.push(cg.NOREG);
         g.folded.push(cg.NONE);
         g.uses.push(1);
     }
     for k in 0..regs4.len() {
-        g.own[k] = Option.Some(cg.R.G(regs4[k]));
-        g.vreg[k] = Option.Some(cg.R.G(regs4[k]));
-        g.gskip = g.gskip | regs.bit(regs4[k]);
+        g.own[k] = cg.code_of(cg.R.G(regs4[k]));
+        g.vreg[k] = cg.code_of(cg.R.G(regs4[k]));
+        g.skip = g.skip | regs.rbit(cg.R.G(regs4[k]));
         g.last_use[k] = 1;
     }
     g.last_use[4] = 1;
@@ -1657,7 +1656,7 @@ fn pick_state(ld: &read.Loaded, cx: &cg.Ctx, regs4: &[asm.Gpr]) -> cg.Cg from ld
     g.folded[4] = i0;
     g.cur_inst = i0 + 1;
     g.pos = 1;
-    g.hint = Option.Some(cg.R.G(asm.RAX));
+    g.hint = cg.code_of(cg.R.G(asm.RAX));
     return g;
 }
 

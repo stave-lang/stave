@@ -6,17 +6,18 @@
 // Zero recursive functions (`rec fn`).
 import ast;
 import callgraph;
+import consteval;
 import decls;
 import diag;
 import diag_borrow_sub;
 import diag_tc;
+import gpu_borrow;
 import gpu_reach;
 import gpu_types;
 import intern;
 import items;
 import lex;
 import mir;
-import mir_ext;
 import mir_set;
 import sigs;
 import source;
@@ -24,7 +25,11 @@ import stmts;
 import tc_facts;
 import tc_rows;
 import unsafety;
+import generated.node_kinds;
+import generated.terminals;
+import ir.umap;
 import prims.col;
+import prims.ragged;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -34,32 +39,177 @@ import std.vec;
 const NONE: u32 = idx.NONE;
 const OWN_BIT: u64 = 1u64 << 63;
 const MAX_PARAMS: usize = 63;
+const SETTLE: usize = 64;
 
-fn join_span(sa1: u32, sb1: u32, sa2: u32, sb2: u32) -> (u32, u32) {
-    if sa1 == NONE { return (sa2, sb2); }
-    if sa2 == NONE { return (sa1, sb1); }
-    if sa1 <= sa2 { return (sa1, sb1); }
-    return (sa2, sb2);
+const SUMMARY: u8 = 0;
+const CALLERS: u8 = 1;
+const REPORT: u8 = 2;
+
+struct Taint {
+    m: u64,
+    sa: u32,
+    sb: u32,
 }
 
-fn local_taint(nl: usize, cur_m: &[u64], cur_sa: &[u32], cur_sb: &[u32], ref_tgt: &[u32], ol: usize) -> (u64, u32, u32) {
-    if ol >= nl { return (0, NONE, NONE); }
-    let mut m = cur_m[ol];
-    let mut sa = cur_sa[ol];
-    let mut sb = cur_sb[ol];
-    let mut tg = ref_tgt[ol];
-    for _ in 0..4usize {
-        if tg == NONE || (tg as usize) >= nl { break; }
-        let tu = tg as usize;
-        if cur_m[tu] != 0 {
-            m = m | cur_m[tu];
-            let sp = join_span(sa, sb, cur_sa[tu], cur_sb[tu]);
-            sa = sp.0;
-            sb = sp.1;
+impl Copy for Taint {}
+
+const CLEAN: Taint = Taint.{ m: 0, sa: NONE, sb: NONE };
+
+impl Taint {
+    fn add(&mut self, t: Taint) {
+        if t.m == 0 { return; }
+        self.m = self.m | t.m;
+        if self.sa == NONE || (t.sa != NONE && t.sa < self.sa) {
+            self.sa = t.sa;
+            self.sb = t.sb;
         }
-        tg = ref_tgt[tu];
     }
-    return (m, sa, sb);
+}
+
+fn local_taint(cur: &[Taint], refs: &[u32], l: usize) -> Taint {
+    if l >= cur.len() { return CLEAN; }
+    let mut t = cur[l];
+    let mut tg = refs[l] as usize;
+    for _ in 0..4usize {
+        if tg >= cur.len() { break; }
+        t.add(cur[tg]);
+        tg = refs[tg] as usize;
+    }
+    return t;
+}
+
+fn slot_of(i: usize) -> usize {
+    return if i < MAX_PARAMS then i else MAX_PARAMS - 1;
+}
+
+struct Reads {
+    at: umap.Map,
+    t: vec.Vec<Taint>,
+}
+
+impl Reads {
+    fn add(&mut self, row: u32, t: Taint) {
+        let id = self.at.insert(row as u64, self.t.len() as% u32) as usize;
+        if id == self.t.len() { self.t.push(CLEAN); }
+        self.t.as_mut_slice()[id].add(t);
+    }
+
+    fn of(&self, row: u32) -> Taint {
+        let id = self.at.get(row as u64);
+        return if id == NONE then CLEAN else self.t.as_slice()[id as usize];
+    }
+}
+
+fn is_paren(e: &Env, r: usize) -> bool {
+    let k = e.tree.kind.as_slice()[r];
+    if e.tree.kids.row(r).len() != 1 { return false; }
+    return k == node_kinds.KIND_PRIMARY && consteval.tk(e.t, e.tree.tok.as_slice()[r]) == terminals.T_L_PAREN;
+}
+
+fn follows(e: &Env, r: usize, k: u8) -> bool {
+    let a = e.tree.tok.as_slice()[r];
+    return a > 0 && consteval.tk(e.t, a - 1) == k;
+}
+
+fn outermost(e: &Env, base: usize, node: u32) -> usize {
+    let mut r = node as usize;
+    loop {
+        let p = e.tree.parent.as_slice()[r];
+        if p == NONE || !is_paren(e, base + p as usize) { return r; }
+        r = base + p as usize;
+    }
+}
+
+fn is_index(e: &Env, base: usize, r: usize) -> bool {
+    let p = e.tree.parent.as_slice()[r];
+    if p == NONE || e.tree.kind.as_slice()[base + p as usize] != node_kinds.KIND_POSTFIX { return false; }
+    return base + e.tree.kids.row(base + p as usize)[0] as usize != r && follows(e, r, terminals.T_L_BRACKET);
+}
+
+fn joined(e: &Env, base: usize, reads: &Reads, node: u32) -> Taint {
+    let mut t = CLEAN;
+    if node == NONE { return t; }
+    let k = e.tree.kind.as_slice()[node as usize];
+    if k != node_kinds.KIND_AND_EXPR && k != node_kinds.KIND_OR_EXPR { return t; }
+    let ks = e.tree.kids.row(node as usize);
+    for i in 0..ks.len() { t.add(reads.of((base + ks[i] as usize) as% u32)); }
+    return t;
+}
+
+fn is_arm(k: u8) -> bool {
+    return k == node_kinds.KIND_STMT_ARM || k == node_kinds.KIND_EXPR_ARM;
+}
+
+fn is_guard(e: &Env, base: usize, node: u32) -> bool {
+    let p = e.tree.parent.as_slice()[outermost(e, base, node)];
+    return p != NONE && is_arm(e.tree.kind.as_slice()[base + p as usize]);
+}
+
+fn is_pattern(k: u8) -> bool {
+    return k == node_kinds.KIND_PATTERN || k == node_kinds.KIND_FIELD_PAT || k == node_kinds.KIND_LITERAL || k == node_kinds.KIND_ARM_PATTERN;
+}
+
+fn taken_apart(e: &Env, base: usize, node: u32) -> (u32, usize) {
+    let kinds = e.tree.kind.as_slice();
+    let mut r = node as usize;
+    let mut alts: usize = 0;
+    while is_pattern(kinds[r]) {
+        if kinds[r] == node_kinds.KIND_ARM_PATTERN { alts = e.tree.kids.row(r).len(); }
+        let p = e.tree.parent.as_slice()[r];
+        if p == NONE { return (NONE, 0); }
+        r = base + p as usize;
+    }
+    if r == node as usize { return (NONE, 0); }
+    if is_arm(kinds[r]) {
+        let of = base + e.tree.parent.as_slice()[r] as usize;
+        return ((base + e.tree.kids.row(of)[0] as usize) as% u32, alts);
+    }
+    let ks = e.tree.kids.row(r);
+    for i in 1..ks.len() {
+        let g = base + ks[i] as usize;
+        if follows(e, g, terminals.T_EQ) { return (g as% u32, 0); }
+    }
+    return (NONE, 0);
+}
+
+fn has_index(m: &mir.Mir, b: usize, plo: u32, pn: u32) -> bool {
+    let lo = m.lo(b, mir.P_PROJ) + plo as usize;
+    let ks = &m.j_kind.as_slice()[lo..lo + pn as usize];
+    for i in 0..ks.len() {
+        if ks[i] == mir.PJ_INDEX || ks[i] == mir.PJ_COLUMN { return true; }
+    }
+    return false;
+}
+
+fn index_taint(e: &Env, base: usize, reads: &Reads, node: u32) -> Taint {
+    let mut t = CLEAN;
+    if node == NONE { return t; }
+    let (src, _) = taken_apart(e, base, node);
+    let mut r = if src != NONE then src as usize else node as usize;
+    loop {
+        let k = e.tree.kind.as_slice()[r];
+        let ks = e.tree.kids.row(r);
+        if k == node_kinds.KIND_POSTFIX {
+            for i in 1..ks.len() {
+                let g = base + ks[i] as usize;
+                if follows(e, g, terminals.T_L_BRACKET) { t.add(reads.of(g as% u32)); }
+            }
+        } else if !is_paren(e, r) && !(k == node_kinds.KIND_UNARY && ks.len() == 1) {
+            return t;
+        }
+        r = base + ks[0] as usize;
+    }
+}
+
+fn opnd_taint(e: &Env, di: usize, reads: &Reads, cur: &[Taint], refs: &[u32], st: usize, oi: usize) -> Taint {
+    let m = e.m;
+    if m.o_mode.as_slice()[oi] == mir.O_CONST { return CLEAN; }
+    let mut t = local_taint(cur, refs, m.o_local.as_slice()[oi] as usize);
+    if has_index(m, e.bodies[di] as usize, m.o_plo.as_slice()[oi], m.o_pn.as_slice()[oi]) {
+        let on = m.o_node.as_slice()[oi];
+        t.add(index_taint(e, e.base[di] as usize, reads, if on != NONE then on else m.stm.node.as_slice()[st]));
+    }
+    return t;
 }
 
 // Iterative Cooper-Harvey-Kennedy dominator computation on arbitrary directed graph.
@@ -309,9 +459,8 @@ struct LoopInfo {
     reach_exit: vec.Vec<bool>,
 }
 
-struct BodyCfg {
-    nb: usize,
-    idom: vec.Vec<u32>,
+struct Shape {
+    cfg: mir_set.Cfg,
     ipdom_global: vec.Vec<u32>,
     in_any_loop: vec.Vec<bool>,
     loops: vec.Vec<LoopInfo>,
@@ -333,13 +482,13 @@ fn bfs_loop_reach(cfg: &mir_set.Cfg, h: u32, in_loop: &[bool], reach: &mut [bool
     }
 }
 
-fn build_body_cfg(cfg: &mir_set.Cfg) -> BodyCfg {
+fn shape_of(cfg: mir_set.Cfg) -> Shape {
     let nb = cfg.blocks();
     let idom = compute_idom(nb, cfg.order.as_slice(), cfg.at.as_slice(), cfg.p_lo.as_slice(), cfg.pred.as_slice());
 
     let n_tot = nb + 1;
     let exit_node = nb;
-    let sinks = sink_scc_reps(cfg);
+    let sinks = sink_scc_reps(&cfg);
     let mut active = col.filled(n_tot, false);
     for b in 0..nb {
         if cfg.reached(b as% u32) { active.as_mut_slice()[b] = true; }
@@ -398,7 +547,7 @@ fn build_body_cfg(cfg: &mir_set.Cfg) -> BodyCfg {
                 linfo.in_loop.as_mut_slice()[u] = true;
                 let mut q = vec.Vec::<u32>.new();
                 q.push(u as% u32);
-                bfs_loop_reach(cfg, h, col.filled(nb, true).as_slice(), linfo.in_loop.as_mut_slice(), &mut q);
+                bfs_loop_reach(&cfg, h, col.filled(nb, true).as_slice(), linfo.in_loop.as_mut_slice(), &mut q);
             }
         }
     }
@@ -470,100 +619,142 @@ fn build_body_cfg(cfg: &mir_set.Cfg) -> BodyCfg {
                 q_ex.push(b as% u32);
             }
         }
-        bfs_loop_reach(cfg, h, lp.in_loop.as_slice(), lp.reach_latch.as_mut_slice(), &mut q_lat);
-        bfs_loop_reach(cfg, h, lp.in_loop.as_slice(), lp.reach_exit.as_mut_slice(), &mut q_ex);
+        bfs_loop_reach(&cfg, h, lp.in_loop.as_slice(), lp.reach_latch.as_mut_slice(), &mut q_lat);
+        bfs_loop_reach(&cfg, h, lp.in_loop.as_slice(), lp.reach_exit.as_mut_slice(), &mut q_ex);
     }
 
-    return BodyCfg.{
-        nb: nb,
-        idom: idom,
-        ipdom_global: ipdom_global,
-        in_any_loop: in_any_loop,
-        loops: loops,
-    };
+    return Shape.{ cfg: cfg, ipdom_global: ipdom_global, in_any_loop: in_any_loop, loops: loops };
 }
 
-struct FnSummary {
-    ret_mask: u64,
-    ret_sa: u32,
-    ret_sb: u32,
-    mut_param_mask: u64,
-    coll_mask: u64,
-    coll_own_sa: u32,
-    coll_own_sb: u32,
-    first_coll_decl: u32,
+struct Summary {
+    ret: Taint,
+    coll: Taint,
+    mut_params: u64,
+    coll_decl: u32,
 }
 
-impl Copy for FnSummary {}
+impl Copy for Summary {}
 
-fn empty_summary() -> FnSummary {
-    return FnSummary.{
-        ret_mask: 0,
-        ret_sa: NONE,
-        ret_sb: NONE,
-        mut_param_mask: 0,
-        coll_mask: 0,
-        coll_own_sa: NONE,
-        coll_own_sb: NONE,
-        first_coll_decl: NONE,
-    };
-}
+const NO_SUMMARY: Summary = Summary.{ ret: CLEAN, coll: CLEAN, mut_params: 0, coll_decl: NONE };
 
-fn mark_cf_taint(
-    cf_mask: &mut [u64],
-    cf_sa: &mut [u32],
-    cf_sb: &mut [u32],
-    blk: usize,
-    mask: u64,
+struct Finding {
+    op: u32,
     sa: u32,
     sb: u32,
-) -> bool {
-    let om = cf_mask[blk];
-    let nm = om | mask;
-    let (nsa, nsb) = join_span(cf_sa[blk], cf_sb[blk], sa, sb);
-    let chg = nm != om || (cf_sa[blk] == NONE && nsa != NONE);
-    cf_mask[blk] = nm;
-    cf_sa[blk] = nsa;
-    cf_sb[blk] = nsb;
-    return chg;
+    cause: Taint,
 }
 
-fn propagate_branch_cd(
-    bcfg: &BodyCfg,
-    cfg: &mir_set.Cfg,
-    blk: usize,
-    t_mask: u64,
-    t_sa: u32,
-    t_sb: u32,
-    cf_mask: &mut [u64],
-    cf_sa: &mut [u32],
-    cf_sb: &mut [u32],
-) -> bool {
-    if t_mask == 0 { return false; }
-    let nb = bcfg.nb;
+impl Copy for Finding {}
+
+struct Cond {
+    t: Taint,
+    sa: u32,
+    sb: u32,
+    node: u32,
+}
+
+impl Copy for Cond {}
+
+const NO_COND: Cond = Cond.{ t: CLEAN, sa: NONE, sb: NONE, node: NONE };
+
+struct Callers {
+    mask: vec.Vec<u64>,
+    span: vec.Vec<(u32, u32)>,
+    at: vec.Vec<u32>,
+    clock: u32,
+}
+
+impl Callers {
+    fn slot(&self, di: usize, slot: usize) -> Taint {
+        if (self.mask.as_slice()[di] >> slot as% u64) & 1 == 0 { return CLEAN; }
+        let (sa, sb) = self.span.as_slice()[di * MAX_PARAMS + slot];
+        return Taint.{ m: OWN_BIT, sa: sa, sb: sb };
+    }
+
+    fn taint(&mut self, di: usize, slot: usize, t: Taint) {
+        if t.m == 0 { return; }
+        let mask = self.mask.as_slice()[di];
+        let bit = 1u64 << slot as% u64;
+        let at = di * MAX_PARAMS + slot;
+        if mask & bit != 0 && (self.span.as_slice()[at].0 != NONE || t.sa == NONE) { return; }
+        self.mask.as_mut_slice()[di] = mask | bit;
+        self.span.as_mut_slice()[at] = (t.sa, t.sb);
+        self.clock = self.clock + 1;
+        self.at.as_mut_slice()[di] = self.clock;
+    }
+}
+
+view struct Env {
+    m: &mir.Mir,
+    gt: &gpu_types.GpuTypes,
+    fx: &tc_facts.Facts,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    mate: &[u32],
+    bodies: &[u32],
+    base: &[u32],
+    slot: &[u32],
+    decl_body: &[u32],
+    closure: &umap.Map,
+    entry: &[bool],
+    val_keys: &[u64],
+    val_tgts: &[u32],
+    shapes: &[Shape],
+}
+
+struct Work {
+    ins: vec.Vec<Taint>,
+    outs: vec.Vec<Taint>,
+    cur: vec.Vec<Taint>,
+    cf: vec.Vec<Taint>,
+    seen: vec.Vec<bool>,
+    refs: vec.Vec<u32>,
+    reads: Reads,
+    args: vec.Vec<Taint>,
+    targets: vec.Vec<u32>,
+    sums: vec.Vec<Summary>,
+    sum: Summary,
+    callers: Callers,
+    colls: vec.Vec<Finding>,
+    branches: vec.Vec<Finding>,
+}
+
+fn is_deref(pj: u8) -> bool {
+    return pj == mir.PJ_DEREF || pj == mir.PJ_DEREF_MUT;
+}
+
+fn mark_cf_taint(cf: &mut [Taint], blk: usize, t: Taint) -> bool {
+    let old = cf[blk];
+    cf[blk].add(t);
+    return cf[blk].m != old.m || (old.sa == NONE && cf[blk].sa != NONE);
+}
+
+fn propagate_branch_cd(sh: &Shape, blk: usize, t: Taint, cf: &mut [Taint]) -> bool {
+    let cfg = &sh.cfg;
+    let nb = cfg.blocks();
     let su = cfg.succs(blk as% u32);
     if su.len() < 2 { return false; }
     let mut chg = false;
 
-    let stop_g = bcfg.ipdom_global.as_slice()[blk];
+    let stop_g = sh.ipdom_global.as_slice()[blk];
     for si in 0..su.len() {
         let mut w = su[si];
         for _ in 0..nb + 1 {
             if w == NONE || w == stop_g || w as usize >= nb { break; }
-            if mark_cf_taint(cf_mask, cf_sa, cf_sb, w as usize, t_mask, t_sa, t_sb) { chg = true; }
-            w = bcfg.ipdom_global.as_slice()[w as usize];
+            if mark_cf_taint(cf, w as usize, t) { chg = true; }
+            w = sh.ipdom_global.as_slice()[w as usize];
         }
     }
 
-    for li in 0..bcfg.loops.len() {
-        let lp = &bcfg.loops.as_slice()[li];
+    for li in 0..sh.loops.len() {
+        let lp = &sh.loops.as_slice()[li];
         if !lp.in_loop.as_slice()[blk] { continue; }
         let stop_i = lp.ipdom_iter.as_slice()[blk];
         for si in 0..su.len() {
             let mut w = su[si];
             for _ in 0..nb + 1 {
                 if w == NONE || w == stop_i || w as usize >= nb || !lp.in_loop.as_slice()[w as usize] { break; }
-                if mark_cf_taint(cf_mask, cf_sa, cf_sb, w as usize, t_mask, t_sa, t_sb) { chg = true; }
+                if mark_cf_taint(cf, w as usize, t) { chg = true; }
                 w = lp.ipdom_iter.as_slice()[w as usize];
             }
         }
@@ -591,7 +782,7 @@ fn propagate_branch_cd(
             while qi < q.len() {
                 let u = q.as_slice()[qi] as usize;
                 qi = qi + 1;
-                if mark_cf_taint(cf_mask, cf_sa, cf_sb, u, t_mask, t_sa, t_sb) { chg = true; }
+                if mark_cf_taint(cf, u, t) { chg = true; }
                 let u_su = cfg.succs(u as% u32);
                 for ui in 0..u_su.len() {
                     let nx = u_su[ui] as usize;
@@ -619,7 +810,7 @@ fn propagate_branch_cd(
         if !all_same {
             for b in 0..nb {
                 if lp.in_loop.as_slice()[b] {
-                    if mark_cf_taint(cf_mask, cf_sa, cf_sb, b, t_mask, t_sa, t_sb) { chg = true; }
+                    if mark_cf_taint(cf, b, t) { chg = true; }
                 }
             }
         }
@@ -627,69 +818,30 @@ fn propagate_branch_cd(
     return chg;
 }
 
-fn resolve_call_targets(
-    b: usize,
-    is_fn_val: bool,
-    callee: u32,
-    ftok: u32,
-    fn_body: &[u32],
-    val_keys: &[u64],
-    val_tgts: &[u32],
-    body_in_dev: &[bool],
-    out: &mut vec.Vec<u32>,
-) {
+fn call_targets(e: &Env, di: usize, aux: usize, callee: u32, out: &mut vec.Vec<u32>) {
     out.clear();
-    if !is_fn_val {
-        if callee != NONE && (callee as usize) < fn_body.len() {
-            let tb = fn_body[callee as usize];
-            if tb != NONE && (tb as usize) < body_in_dev.len() && body_in_dev[tb as usize] {
-                out.push(tb);
-            }
-        }
+    if !is_fn_value(e.fx, aux) {
+        if (callee as usize) < e.decl_body.len() && e.decl_body[callee as usize] != NONE { out.push(e.decl_body[callee as usize]); }
         return;
     }
-    if ftok == NONE || val_keys.len() == 0 { return; }
-    let key = ((b as u64) << 32) | (ftok as u64);
-    let mut i = search.lower_bound(val_keys, key);
-    while i < val_keys.len() && val_keys[i] == key {
-        let tb = val_tgts[i];
-        if (tb as usize) < body_in_dev.len() && body_in_dev[tb as usize] {
-            out.push(tb);
-        }
+    let ftok = if aux < e.fx.tok.len() then e.fx.tok.as_slice()[aux] else NONE;
+    if ftok == NONE || e.val_keys.len() == 0 { return; }
+    let key = ((di as u64) << 32) | (ftok as u64);
+    let mut i = search.lower_bound(e.val_keys, key);
+    while i < e.val_keys.len() && e.val_keys[i] == key {
+        out.push(e.val_tgts[i]);
         i = i + 1;
     }
 }
 
-fn taint_caller_slot(
-    cu: usize,
-    slot: usize,
-    sa: u32,
-    sb: u32,
-    prop_pmask: &mut [u64],
-    prop_psa: &mut [u32],
-    prop_psb: &mut [u32],
-    prop_chg: &mut bool,
-) {
-    let bit = 1u64 << slot as% u64;
-    let old_pm = prop_pmask[cu];
-    let idx_s = cu * MAX_PARAMS + slot;
-    if (old_pm & bit) == 0 {
-        prop_pmask[cu] = old_pm | bit;
-        prop_psa[idx_s] = sa;
-        prop_psb[idx_s] = sb;
-        *prop_chg = true;
-    } else if prop_psa[idx_s] == NONE && sa != NONE {
-        prop_psa[idx_s] = sa;
-        prop_psb[idx_s] = sb;
-        *prop_chg = true;
-    }
+fn is_fn_value(fx: &tc_facts.Facts, aux: usize) -> bool {
+    return aux < fx.kind.len() && fx.kind.as_slice()[aux] == tc_facts.T_FN_VALUE;
 }
 
-fn mark_mut_slot(m: &mir.Mir, l0: usize, dst: usize, pj0: u8, pn: u32, out_summary: &mut FnSummary) {
+fn mark_mut_slot(m: &mir.Mir, l0: usize, dst: usize, deref: bool, sum: &mut Summary) {
     let role = m.l_role.as_slice()[l0 + dst];
     let is_mut_cap = role == mir.R_CAPTURE && (m.l_flags.as_slice()[l0 + dst] & mir.LF_CAPTURE_MUT) != 0;
-    let is_deref = pn > 0 && (pj0 == mir.PJ_DEREF || pj0 == mir.PJ_DEREF_MUT);
-    if !is_mut_cap && !(role == mir.R_PARAM && is_deref) { return; }
+    if !is_mut_cap && !(role == mir.R_PARAM && deref) { return; }
     let lp = m.l_param.as_slice()[l0 + dst];
     let mut ord: usize = 0;
     if lp != NONE {
@@ -700,641 +852,428 @@ fn mark_mut_slot(m: &mir.Mir, l0: usize, dst: usize, pj0: u8, pn: u32, out_summa
             if qr == mir.R_PARAM || qr == mir.R_CAPTURE { ord = ord + 1; }
         }
     }
-    if ord < 63 { out_summary.mut_param_mask = out_summary.mut_param_mask | (1u64 << ord as% u64); }
+    sum.mut_params = sum.mut_params | (1u64 << slot_of(ord) as% u64);
 }
 
-fn callee_taint(
-    gt: &gpu_types.GpuTypes,
-    summaries: &[FnSummary],
-    is_fn_val: bool,
-    callee: u32,
-    targets: &[u32],
-    arg_off: usize,
-    arg_masks: &[u64],
-    arg_sa: &[u32],
-    arg_sb: &[u32],
-    call_sa: u32,
-    call_sb: u32,
-) -> (u64, u32, u32) {
+fn callee_taint(gt: &gpu_types.GpuTypes, sums: &[Summary], is_fn_val: bool, callee: u32, targets: &[u32], args: &[Taint], here: Taint) -> Taint {
+    let mut t = CLEAN;
     if !is_fn_val {
         if gt.is_thread_varying_source(callee) || callee == gt.out_at || callee == gt.atomic_add || callee == gt.atomic_min || callee == gt.atomic_max || callee == gt.shared_read || callee == gt.shared_as_ptr {
-            return (OWN_BIT, call_sa, call_sb);
+            return here;
         }
         if callee == gt.thread1_block || callee == gt.thread2_block || callee == gt.in_len || callee == gt.block_reduce_add || callee == gt.block_reduce_min || callee == gt.block_reduce_max || callee == gt.block_reduce_and || callee == gt.block_reduce_or || callee == gt.grid1_cover || callee == gt.grid2_cover || callee == gt.grid1_blocks || callee == gt.grid1_block_size || callee == gt.grid2_blocks || callee == gt.grid2_block_size {
-            return (0, NONE, NONE);
+            return CLEAN;
         }
         if callee == gt.in_get || callee == gt.in_get_unchecked || callee == gt.tile_get || callee == gt.tile2_get || callee == gt.warp_mask_select || callee == gt.warp_reduce_add || callee == gt.warp_reduce_min || callee == gt.warp_reduce_max || callee == gt.warp_shuffle || callee == gt.warp_shuffle_up || callee == gt.warp_shuffle_down || callee == gt.warp_shuffle_xor || callee == gt.warp_ballot || callee == gt.warp_any || callee == gt.warp_all || callee == gt.shfl_sync {
-            let mut tm: u64 = 0;
-            let mut tsa = NONE;
-            let mut tsb = NONE;
-            if arg_off < arg_masks.len() {
-                for j in arg_off..arg_masks.len() {
-                    if arg_masks[j] != 0 {
-                        tm = tm | arg_masks[j];
-                        let sp = join_span(tsa, tsb, arg_sa[j], arg_sb[j]);
-                        tsa = sp.0;
-                        tsb = sp.1;
-                    }
-                }
-            }
-            return (tm, tsa, tsb);
+            for j in 0..args.len() { t.add(args[j]); }
+            return t;
         }
     }
-    let mut tm: u64 = 0;
-    let mut tsa = NONE;
-    let mut tsb = NONE;
-    if is_fn_val && arg_masks.len() > 0 && arg_masks[0] != 0 {
-        tm = tm | arg_masks[0];
-        let sp = join_span(tsa, tsb, arg_sa[0], arg_sb[0]);
-        tsa = sp.0;
-        tsb = sp.1;
-    }
+    let off: usize = if is_fn_val then 1 else 0;
+    if is_fn_val && args.len() > 0 { t.add(args[0]); }
     for ti in 0..targets.len() {
-        let tb = targets[ti] as usize;
-        if tb >= summaries.len() { continue; }
-        let sum = summaries[tb];
-        if (sum.ret_mask & OWN_BIT) != 0 {
-            tm = tm | OWN_BIT;
-            let sp = join_span(tsa, tsb, sum.ret_sa, sum.ret_sb);
-            tsa = sp.0;
-            tsb = sp.1;
-        }
-        if arg_off < arg_masks.len() {
-            for aj in arg_off..arg_masks.len() {
-                let pj = aj - arg_off;
-                if pj < 63 && (sum.ret_mask & (1u64 << pj as% u64)) != 0 && arg_masks[aj] != 0 {
-                    tm = tm | arg_masks[aj];
-                    let sp = join_span(tsa, tsb, arg_sa[aj], arg_sb[aj]);
-                    tsa = sp.0;
-                    tsb = sp.1;
-                }
-            }
+        let ret = sums[targets[ti] as usize].ret;
+        t.add(Taint.{ m: ret.m & OWN_BIT, sa: ret.sa, sb: ret.sb });
+        for aj in 0..args.len() {
+            if aj >= off && (ret.m >> slot_of(aj - off) as% u64) & 1 != 0 { t.add(args[aj]); }
         }
     }
-    if tm != 0 && tsa == NONE {
-        tsa = call_sa;
-        tsb = call_sb;
+    if t.m != 0 && t.sa == NONE {
+        t.sa = here.sa;
+        t.sb = here.sb;
     }
-    return (tm, tsa, tsb);
+    return t;
 }
 
-fn step_uniform_block(
-    m: &mir.Mir,
-    b: usize,
-    blk: usize,
-    nl: usize,
-    gt: &gpu_types.GpuTypes,
-    fx: &tc_facts.Facts,
-    summaries: &[FnSummary],
-    fn_body: &[u32],
-    val_keys: &[u64],
-    val_tgts: &[u32],
-    cl_nodes: &[u32],
-    cl_bodies: &[u32],
-    body_in_dev: &[bool],
-    body_is_kernel: &[bool],
-    blk_cf_m: u64,
-    blk_cf_sa: u32,
-    blk_cf_sb: u32,
-    cur_m: &mut [u64],
-    cur_sa: &mut [u32],
-    cur_sb: &mut [u32],
-    ref_tgt: &mut [u32],
-    arg_m: &mut vec.Vec<u64>,
-    arg_sa: &mut vec.Vec<u32>,
-    arg_sb: &mut vec.Vec<u32>,
-    targets: &mut vec.Vec<u32>,
-    out_summary: &mut FnSummary,
-    report: bool,
-    prop: bool,
-    prop_pmask: &mut [u64],
-    prop_psa: &mut [u32],
-    prop_psb: &mut [u32],
-    prop_chg: &mut bool,
-    e1105_op: &mut vec.Vec<u32>,
-    e1105_psa: &mut vec.Vec<u32>,
-    e1105_psb: &mut vec.Vec<u32>,
-    e1105_ssa: &mut vec.Vec<u32>,
-    e1105_ssb: &mut vec.Vec<u32>,
-) -> (u64, u32, u32, u32, u32, u32) {
+fn step(e: &Env, w: &mut Work, di: usize, blk: usize, mode: u8) {
+    let m = e.m;
+    let b = e.bodies[di] as usize;
     let l0 = m.lo(b, mir.P_LOCAL);
-    let k0 = m.lo(b, mir.P_BLOCK);
-    let st0 = m.lo(b, mir.P_STMT);
     let o0 = m.lo(b, mir.P_OPND);
-    let mut cond_m: u64 = 0;
-    let mut cond_sa = NONE;
-    let mut cond_sb = NONE;
-    let mut cond_tok_sa = NONE;
-    let mut cond_tok_sb = NONE;
-    let mut cond_node = NONE;
-
-    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
-    let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
-    for st in s0..s0 + ns {
+    let cf = w.cf.as_slice()[blk];
+    let cur = w.cur.as_mut_slice();
+    let refs = w.refs.as_mut_slice();
+    let sums = w.sums.as_slice();
+    let nl = cur.len();
+    let base = e.base[di] as usize;
+    let (s0, s1) = gpu_borrow.stms(m, b, blk);
+    for st in s0..s1 {
         let sk = m.stm.kind.as_slice()[st];
         if sk == mir.K_DEAD || sk == mir.K_DROP || sk == mir.K_ACTIVATE { continue; }
-        let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
-        let no = m.stm.opd_n.as_slice()[st] as usize;
+        let (oo, oe) = gpu_borrow.opnds(m, o0, st);
 
         if sk == mir.K_READ {
-            cond_m = 0;
-            cond_sa = NONE;
-            cond_sb = NONE;
-            cond_tok_sa = NONE;
-            cond_tok_sb = NONE;
-            cond_node = NONE;
-            if no > 0 && m.o_mode.as_slice()[oo] != mir.O_CONST {
-                let ol = m.o_local.as_slice()[oo] as usize;
-                if ol < nl {
-                    let (cm, csa, csb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, ol);
-                    cond_m = cm;
-                    cond_sa = csa;
-                    cond_sb = csb;
-                    cond_tok_sa = m.o_sa.as_slice()[oo];
-                    cond_tok_sb = m.o_sb.as_slice()[oo];
-                    let on = m.o_node.as_slice()[oo];
-                    cond_node = if on != NONE then on else m.stm.node.as_slice()[st];
-                }
+            if oo < oe && m.o_mode.as_slice()[oo] != mir.O_CONST {
+                let on = m.o_node.as_slice()[oo];
+                let node = if on != NONE then on else m.stm.node.as_slice()[st];
+                if node != NONE { w.reads.add(outermost(e, base, node) as% u32, opnd_taint(e, di, &w.reads, cur, refs, st, oo)); }
             }
             continue;
         }
-
         if sk == mir.K_RETURN {
-            if !report && !prop {
-                for oi_k in oo..oo + no {
-                    if m.o_mode.as_slice()[oi_k] != mir.O_CONST {
-                        let ol = m.o_local.as_slice()[oi_k] as usize;
-                        let (rm, rsa, rsb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, ol);
-                        if rm != 0 {
-                            out_summary.ret_mask = out_summary.ret_mask | rm;
-                            let sp = join_span(out_summary.ret_sa, out_summary.ret_sb, rsa, rsb);
-                            out_summary.ret_sa = sp.0;
-                            out_summary.ret_sb = sp.1;
-                        }
-                    }
-                }
+            if mode == SUMMARY {
+                for oi in oo..oe { w.sum.ret.add(opnd_taint(e, di, &w.reads, cur, refs, st, oi)); }
             }
             continue;
         }
-
         if sk != mir.K_ASSIGN { continue; }
         let dst = m.stm.local.as_slice()[st] as usize;
         let pn = m.stm.pn.as_slice()[st];
         let rv = m.stm.rv.as_slice()[st];
+        let here = Taint.{ m: OWN_BIT, sa: m.stm.sa.as_slice()[st], sb: m.stm.sb.as_slice()[st] };
 
         if (rv == mir.RV_REF || rv == mir.RV_REF_MUT) && dst < nl {
-            let ln = m.stm.loan.as_slice()[st] as usize;
-            let n0 = m.lo(b, mir.P_LOAN);
-            if n0 + ln < m.n_local.len() {
-                let base = m.n_local.as_slice()[n0 + ln] as usize;
-                if base < nl {
-                    let mut tg = base;
-                    let n_pn = m.n_pn.as_slice()[n0 + ln];
-                    if n_pn > 0 {
-                        let plo = m.lo(b, mir.P_PROJ) + m.n_plo.as_slice()[n0 + ln] as usize;
-                        let pj = m.j_kind.as_slice()[plo];
-                        if (pj == mir.PJ_DEREF || pj == mir.PJ_DEREF_MUT) && ref_tgt[base] != NONE && (ref_tgt[base] as usize) < nl {
-                            tg = ref_tgt[base] as usize;
-                        }
-                    }
-                    ref_tgt[dst] = tg as% u32;
-                    let (tm, tsa, tsb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, tg);
-                    let rm = blk_cf_m | tm;
-                    let sp = join_span(blk_cf_sa, blk_cf_sb, tsa, tsb);
-                    if pn > 0 {
-                        cur_m[dst] = cur_m[dst] | rm;
-                        let sp2 = join_span(cur_sa[dst], cur_sb[dst], sp.0, sp.1);
-                        cur_sa[dst] = sp2.0;
-                        cur_sb[dst] = sp2.1;
-                    } else {
-                        cur_m[dst] = rm;
-                        cur_sa[dst] = sp.0;
-                        cur_sb[dst] = sp.1;
-                    }
+            let n = m.lo(b, mir.P_LOAN) + m.stm.loan.as_slice()[st] as usize;
+            let of = if n < m.n_local.len() then m.n_local.as_slice()[n] as usize else nl;
+            if of >= nl { continue; }
+            let through = m.n_pn.as_slice()[n] > 0 && is_deref(m.j_kind.as_slice()[m.lo(b, mir.P_PROJ) + m.n_plo.as_slice()[n] as usize]);
+            let tg = if through && refs[of] != NONE then refs[of] as usize else of;
+            refs[dst] = tg as% u32;
+            let mut t = cf;
+            t.add(local_taint(cur, refs, tg));
+            if has_index(m, b, m.n_plo.as_slice()[n], m.n_pn.as_slice()[n]) {
+                let ix = index_taint(e, base, &w.reads, m.stm.node.as_slice()[st]);
+                t.add(ix);
+                if rv == mir.RV_REF_MUT {
+                    cur[tg].add(ix);
+                    if mode == SUMMARY && ix.m & OWN_BIT != 0 { mark_mut_slot(m, l0, tg, through, &mut w.sum); }
                 }
             }
+            if pn > 0 { cur[dst].add(t); } else { cur[dst] = t; }
             continue;
         }
 
-        let mut rhs_m: u64 = blk_cf_m;
-        let mut rhs_sa = blk_cf_sa;
-        let mut rhs_sb = blk_cf_sb;
-
+        let mut rhs = cf;
+        let closure = if rv == mir.RV_AGG && m.stm.node.as_slice()[st] != NONE then e.closure.get(m.stm.node.as_slice()[st] as u64) else NONE;
         if rv == mir.RV_CALL {
-            arg_m.clear();
-            arg_sa.clear();
-            arg_sb.clear();
-            for oi_k in oo..oo + no {
-                let mut om: u64 = 0;
-                let mut osa = NONE;
-                let mut osb = NONE;
-                if m.o_mode.as_slice()[oi_k] != mir.O_CONST {
-                    let ol = m.o_local.as_slice()[oi_k] as usize;
-                    let (lm, lsa, lsb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, ol);
-                    om = lm;
-                    osa = lsa;
-                    osb = lsb;
-                }
-                arg_m.push(om);
-                arg_sa.push(osa);
-                arg_sb.push(osb);
-            }
+            w.args.clear();
+            for oi in oo..oe { w.args.push(opnd_taint(e, di, &w.reads, cur, refs, st, oi)); }
+            let args = w.args.as_slice();
             let aux = m.stm.aux.as_slice()[st] as usize;
-            let callee = if aux < fx.decl.len() then fx.decl.as_slice()[aux] else NONE;
-            let fk = if aux < fx.kind.len() then fx.kind.as_slice()[aux] else tc_facts.T_UNK;
-            let ftok = if aux < fx.tok.len() then fx.tok.as_slice()[aux] else NONE;
-            let is_fn_val = fk == tc_facts.T_FN_VALUE;
-            let arg_off: usize = if is_fn_val then 1 else 0;
-            resolve_call_targets(b, is_fn_val, callee, ftok, fn_body, val_keys, val_tgts, body_in_dev, targets);
+            let callee = gpu_borrow.callee_of(m, e.fx, st);
+            let is_fn_val = is_fn_value(e.fx, aux);
+            let is_coll = !is_fn_val && e.gt.is_collective_decl(callee);
+            let off: usize = if is_fn_val then 1 else 0;
+            call_targets(e, di, aux, callee, &mut w.targets);
+            let targets = w.targets.as_slice();
+            let eff = if cf.m == 0 && is_fn_val && args.len() > 0 then args[0] else cf;
 
-            let fn_val_m = if is_fn_val && arg_m.len() > 0 then arg_m.as_slice()[0] else 0u64;
-            let eff_cf_m = if blk_cf_m != 0 then blk_cf_m else fn_val_m;
-            let eff_cf_sa = if blk_cf_m != 0 then blk_cf_sa else if is_fn_val && arg_sa.len() > 0 then arg_sa.as_slice()[0] else NONE;
-            let eff_cf_sb = if blk_cf_m != 0 then blk_cf_sb else if is_fn_val && arg_sb.len() > 0 then arg_sb.as_slice()[0] else NONE;
-
-            if report && eff_cf_m != 0 {
-                if !is_fn_val && gt.is_collective_decl(callee) {
-                    e1105_op.push(callee);
-                    e1105_psa.push(m.stm.sa.as_slice()[st]);
-                    e1105_psb.push(m.stm.sb.as_slice()[st]);
-                    e1105_ssa.push(eff_cf_sa);
-                    e1105_ssb.push(eff_cf_sb);
-                } else {
-                    let mut rep_op = NONE;
-                    for ti in 0..targets.len() {
-                        let tb = targets.as_slice()[ti] as usize;
-                        if tb < summaries.len() && summaries[tb].first_coll_decl != NONE {
-                            rep_op = summaries[tb].first_coll_decl;
-                            break;
-                        }
-                    }
-                    if rep_op != NONE {
-                        e1105_op.push(rep_op);
-                        e1105_psa.push(m.stm.sa.as_slice()[st]);
-                        e1105_psb.push(m.stm.sb.as_slice()[st]);
-                        e1105_ssa.push(eff_cf_sa);
-                        e1105_ssb.push(eff_cf_sb);
-                    }
+            if mode == REPORT && eff.m != 0 {
+                let mut op = if is_coll then callee else NONE;
+                for ti in 0..targets.len() {
+                    if op == NONE { op = sums[targets[ti] as usize].coll_decl; }
                 }
+                if op != NONE { w.colls.push(Finding.{ op: op, sa: here.sa, sb: here.sb, cause: eff }); }
             }
-            let (cm, csa, csb) = callee_taint(gt, summaries, is_fn_val, callee, targets.as_slice(), arg_off, arg_m.as_slice(), arg_sa.as_slice(), arg_sb.as_slice(), m.stm.sa.as_slice()[st], m.stm.sb.as_slice()[st]);
-            if cm != 0 {
-                rhs_m = rhs_m | cm;
-                let sp = join_span(rhs_sa, rhs_sb, csa, csb);
-                rhs_sa = sp.0;
-                rhs_sb = sp.1;
-            }
+            rhs.add(callee_taint(e.gt, sums, is_fn_val, callee, targets, args, here));
             for ti in 0..targets.len() {
-                let tb = targets.as_slice()[ti] as usize;
-                if tb >= summaries.len() { continue; }
-                let csum = summaries[tb];
-                if arg_off < no {
-                    for aj in arg_off..no {
-                        let pj = aj - arg_off;
-                        if pj < 63 && (csum.mut_param_mask & (1u64 << pj as% u64)) != 0 {
-                            let oi_k = oo + aj;
-                            if m.o_mode.as_slice()[oi_k] != mir.O_CONST {
-                                let ol = m.o_local.as_slice()[oi_k] as usize;
-                                if ol < nl && ref_tgt[ol] != NONE {
-                                    let tg = ref_tgt[ol] as usize;
-                                    if tg < nl {
-                                        cur_m[tg] = cur_m[tg] | OWN_BIT;
-                                        let sp = join_span(cur_sa[tg], cur_sb[tg], m.stm.sa.as_slice()[st], m.stm.sb.as_slice()[st]);
-                                        cur_sa[tg] = sp.0;
-                                        cur_sb[tg] = sp.1;
-                                        if !report && !prop { mark_mut_slot(m, l0, tg, mir.PJ_DEREF_MUT, 1, out_summary); }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let td = targets[ti] as usize;
+                let cs = sums[td];
+                if mode == SUMMARY {
+                    if w.sum.coll_decl == NONE { w.sum.coll_decl = cs.coll_decl; }
+                    if cs.coll_decl != NONE { w.sum.coll.add(eff); }
+                    w.sum.coll.add(Taint.{ m: cs.coll.m & OWN_BIT, sa: cs.coll.sa, sb: cs.coll.sb });
                 }
-                if !report && !prop {
-                    if csum.first_coll_decl != NONE && out_summary.first_coll_decl == NONE {
-                        out_summary.first_coll_decl = csum.first_coll_decl;
-                    }
-                    if eff_cf_m != 0 && csum.first_coll_decl != NONE {
-                        out_summary.coll_mask = out_summary.coll_mask | eff_cf_m;
-                        let sp = join_span(out_summary.coll_own_sa, out_summary.coll_own_sb, eff_cf_sa, eff_cf_sb);
-                        out_summary.coll_own_sa = sp.0;
-                        out_summary.coll_own_sb = sp.1;
-                    }
-                    if (csum.coll_mask & OWN_BIT) != 0 {
-                        out_summary.coll_mask = out_summary.coll_mask | OWN_BIT;
-                        let sp = join_span(out_summary.coll_own_sa, out_summary.coll_own_sb, csum.coll_own_sa, csum.coll_own_sb);
-                        out_summary.coll_own_sa = sp.0;
-                        out_summary.coll_own_sb = sp.1;
-                    }
-                    if arg_off < no {
-                        for aj in arg_off..no {
-                            let pj = aj - arg_off;
-                            if pj < 63 && (csum.coll_mask & (1u64 << pj as% u64)) != 0 && arg_m.as_slice()[aj] != 0 {
-                                out_summary.coll_mask = out_summary.coll_mask | arg_m.as_slice()[aj];
-                                let sp = join_span(out_summary.coll_own_sa, out_summary.coll_own_sb, arg_sa.as_slice()[aj], arg_sb.as_slice()[aj]);
-                                out_summary.coll_own_sa = sp.0;
-                                out_summary.coll_own_sb = sp.1;
-                            }
+                for aj in 0..args.len() {
+                    if aj < off { continue; }
+                    let pj = slot_of(aj - off);
+                    let bit = 1u64 << pj as% u64;
+                    let oi = oo + aj;
+                    if cs.mut_params & bit != 0 && m.o_mode.as_slice()[oi] != mir.O_CONST && (m.o_local.as_slice()[oi] as usize) < nl {
+                        let tg = refs[m.o_local.as_slice()[oi] as usize] as usize;
+                        if tg < nl {
+                            cur[tg].add(here);
+                            if mode == SUMMARY { mark_mut_slot(m, l0, tg, true, &mut w.sum); }
                         }
                     }
-                }
-                if prop && !body_is_kernel[tb] && arg_off < no {
-                    for aj in arg_off..no {
-                        let pj = aj - arg_off;
-                        if pj < MAX_PARAMS && arg_m.as_slice()[aj] != 0 {
-                            taint_caller_slot(tb, pj, arg_sa.as_slice()[aj], arg_sb.as_slice()[aj], prop_pmask, prop_psa, prop_psb, prop_chg);
-                        }
-                    }
+                    if mode == SUMMARY && cs.coll.m & bit != 0 { w.sum.coll.add(args[aj]); }
+                    if mode == CALLERS && !e.entry[td] { w.callers.taint(td, pj, args[aj]); }
                 }
             }
-            if !report && !prop && !is_fn_val && gt.is_collective_decl(callee) {
-                if out_summary.first_coll_decl == NONE { out_summary.first_coll_decl = callee; }
-                if blk_cf_m != 0 {
-                    out_summary.coll_mask = out_summary.coll_mask | blk_cf_m;
-                    let sp = join_span(out_summary.coll_own_sa, out_summary.coll_own_sb, blk_cf_sa, blk_cf_sb);
-                    out_summary.coll_own_sa = sp.0;
-                    out_summary.coll_own_sb = sp.1;
+            if mode == SUMMARY && is_coll {
+                if w.sum.coll_decl == NONE { w.sum.coll_decl = callee; }
+                w.sum.coll.add(cf);
+            }
+        } else if closure != NONE {
+            let cd = e.slot[closure as usize] as usize;
+            let mut_caps = if cd < sums.len() then sums[cd].mut_params else 0u64;
+            for oi in oo..oe {
+                let ol = m.o_local.as_slice()[oi] as usize;
+                if cd >= sums.len() || m.o_mode.as_slice()[oi] == mir.O_CONST || ol >= nl { continue; }
+                let tg = if refs[ol] != NONE then refs[ol] as usize else ol;
+                let bind = m.l_node.as_slice()[l0 + tg];
+                let t = local_taint(cur, refs, ol);
+                if bind == NONE || (mut_caps == 0 && (mode != CALLERS || t.m == 0)) { continue; }
+                for q in m.lo(closure as usize, mir.P_LOCAL)..m.hi(closure as usize, mir.P_LOCAL) {
+                    if m.l_role.as_slice()[q] != mir.R_CAPTURE || m.l_node.as_slice()[q] != bind || m.l_param.as_slice()[q] == NONE { continue; }
+                    let lp = slot_of(m.l_param.as_slice()[q] as usize);
+                    if mode == CALLERS { w.callers.taint(cd, lp, t); }
+                    if (m.l_flags.as_slice()[q] & mir.LF_CAPTURE_MUT) != 0 && (mut_caps >> lp as% u64) & 1 != 0 {
+                        cur[tg].add(here);
+                        if mode == SUMMARY { mark_mut_slot(m, l0, tg, true, &mut w.sum); }
+                    }
                 }
             }
         } else {
-            let mut is_closure_agg = false;
-            if rv == mir.RV_AGG {
-                let st_node = m.stm.node.as_slice()[st];
-                let cl_idx = if st_node != NONE && cl_nodes.len() > 0 then search.lower_bound(cl_nodes, st_node) else cl_nodes.len();
-                let cl_b = if cl_idx < cl_nodes.len() && cl_nodes[cl_idx] == st_node then cl_bodies[cl_idx] else NONE;
-                if cl_b != NONE {
-                    is_closure_agg = true;
-                    if (cl_b as usize) < body_in_dev.len() && body_in_dev[cl_b as usize] {
-                        let clu = cl_b as usize;
-                        let cl0 = m.lo(clu, mir.P_LOCAL);
-                        let cl_nl = m.hi(clu, mir.P_LOCAL) - cl0;
-                        let has_mut_cap = clu < summaries.len() && summaries[clu].mut_param_mask != 0;
-                        for oi_k in oo..oo + no {
-                            if m.o_mode.as_slice()[oi_k] == mir.O_CONST { continue; }
-                            let ol = m.o_local.as_slice()[oi_k] as usize;
-                            if ol >= nl { continue; }
-                            let tg = if ref_tgt[ol] != NONE then ref_tgt[ol] as usize else ol;
-                            let bg = if tg < nl then m.l_node.as_slice()[l0 + tg] else NONE;
-                            if bg == NONE { continue; }
-                            let (lm, lsa, lsb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, ol);
-                            if (!prop || lm == 0) && !has_mut_cap { continue; }
-                            for cl_l in 0..cl_nl {
-                                if m.l_role.as_slice()[cl0 + cl_l] == mir.R_CAPTURE && m.l_node.as_slice()[cl0 + cl_l] == bg {
-                                    let lp = m.l_param.as_slice()[cl0 + cl_l];
-                                    if lp != NONE && (lp as usize) < MAX_PARAMS {
-                                        if prop && lm != 0 {
-                                            taint_caller_slot(clu, lp as usize, lsa, lsb, prop_pmask, prop_psa, prop_psb, prop_chg);
-                                        }
-                                        if has_mut_cap && (m.l_flags.as_slice()[cl0 + cl_l] & mir.LF_CAPTURE_MUT) != 0 && (summaries[clu].mut_param_mask & (1u64 << lp as% u64)) != 0 && tg < nl {
-                                            cur_m[tg] = cur_m[tg] | OWN_BIT;
-                                            let sp = join_span(cur_sa[tg], cur_sb[tg], m.stm.sa.as_slice()[st], m.stm.sb.as_slice()[st]);
-                                            cur_sa[tg] = sp.0;
-                                            cur_sb[tg] = sp.1;
-                                            if !report && !prop { mark_mut_slot(m, l0, tg, mir.PJ_DEREF_MUT, 1, out_summary); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !is_closure_agg {
-                for oi_k in oo..oo + no {
-                    if m.o_mode.as_slice()[oi_k] != mir.O_CONST {
-                        let ol = m.o_local.as_slice()[oi_k] as usize;
-                        let (lm, lsa, lsb) = local_taint(nl, cur_m, cur_sa, cur_sb, ref_tgt, ol);
-                        if lm != 0 {
-                            rhs_m = rhs_m | lm;
-                            let sp = join_span(rhs_sa, rhs_sb, lsa, lsb);
-                            rhs_sa = sp.0;
-                            rhs_sb = sp.1;
-                        }
-                    }
-                }
-                if rv == mir.RV_USE && no > 0 && dst < nl && m.o_mode.as_slice()[oo] != mir.O_CONST {
-                    let ol = m.o_local.as_slice()[oo] as usize;
-                    if ol < nl && ref_tgt[ol] != NONE { ref_tgt[dst] = ref_tgt[ol]; }
-                }
+            for oi in oo..oe { rhs.add(opnd_taint(e, di, &w.reads, cur, refs, st, oi)); }
+            if rv == mir.RV_PURE && oo == oe { rhs.add(joined(e, base, &w.reads, m.stm.node.as_slice()[st])); }
+            if rv == mir.RV_USE && oo < oe && dst < nl && m.o_mode.as_slice()[oo] != mir.O_CONST {
+                let ol = m.o_local.as_slice()[oo] as usize;
+                if ol < nl && refs[ol] != NONE { refs[dst] = refs[ol]; }
             }
         }
-
-        if dst < nl {
-            if pn > 0 {
-                let plo = m.lo(b, mir.P_PROJ) + m.stm.plo.as_slice()[st] as usize;
-                let pj0 = m.j_kind.as_slice()[plo];
-                if rhs_m != 0 {
-                    if (pj0 == mir.PJ_DEREF || pj0 == mir.PJ_DEREF_MUT) && ref_tgt[dst] != NONE {
-                        let tg = ref_tgt[dst] as usize;
-                        if tg < nl {
-                            cur_m[tg] = cur_m[tg] | rhs_m;
-                            let sp = join_span(cur_sa[tg], cur_sb[tg], rhs_sa, rhs_sb);
-                            cur_sa[tg] = sp.0;
-                            cur_sb[tg] = sp.1;
-                            if !report && !prop { mark_mut_slot(m, l0, tg, mir.PJ_DEREF_MUT, 1, out_summary); }
-                        }
-                    } else if !report && !prop && ref_tgt[dst] == NONE {
-                        mark_mut_slot(m, l0, dst, pj0, pn, out_summary);
-                    }
-                    cur_m[dst] = cur_m[dst] | rhs_m;
-                    let sp = join_span(cur_sa[dst], cur_sb[dst], rhs_sa, rhs_sb);
-                    cur_sa[dst] = sp.0;
-                    cur_sb[dst] = sp.1;
-                }
-            } else {
-                cur_m[dst] = rhs_m;
-                cur_sa[dst] = rhs_sa;
-                cur_sb[dst] = rhs_sb;
-                if !report && !prop && rhs_m != 0 {
-                    if m.l_role.as_slice()[l0 + dst] == mir.R_RESULT {
-                        out_summary.ret_mask = out_summary.ret_mask | rhs_m;
-                        let sp = join_span(out_summary.ret_sa, out_summary.ret_sb, rhs_sa, rhs_sb);
-                        out_summary.ret_sa = sp.0;
-                        out_summary.ret_sb = sp.1;
-                    }
-                    mark_mut_slot(m, l0, dst, 0, 0, out_summary);
-                }
+        if dst >= nl { continue; }
+        if pn == 0 {
+            cur[dst] = rhs;
+            if mode == SUMMARY && rhs.m != 0 {
+                if m.l_role.as_slice()[l0 + dst] == mir.R_RESULT { w.sum.ret.add(rhs); }
+                mark_mut_slot(m, l0, dst, false, &mut w.sum);
             }
+            continue;
+        }
+        let ix = if has_index(m, b, m.stm.plo.as_slice()[st], pn) then index_taint(e, base, &w.reads, m.stm.node.as_slice()[st]) else CLEAN;
+        let marks = rhs.m != 0 || ix.m & OWN_BIT != 0;
+        rhs.add(ix);
+        if rhs.m != 0 {
+            let deref = is_deref(m.j_kind.as_slice()[m.lo(b, mir.P_PROJ) + m.stm.plo.as_slice()[st] as usize]);
+            let tg = if refs[dst] != NONE then refs[dst] as usize else dst;
+            if deref && tg != dst { cur[tg].add(rhs); }
+            if mode == SUMMARY && marks && (deref || refs[dst] == NONE) { mark_mut_slot(m, l0, tg, deref, &mut w.sum); }
+            cur[dst].add(rhs);
         }
     }
-    return (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb, cond_node);
 }
 
-fn analyze_body(
-    m: &mir.Mir,
-    b: usize,
-    bcfg: &BodyCfg,
-    cfg: &mir_set.Cfg,
-    gt: &gpu_types.GpuTypes,
-    fx: &tc_facts.Facts,
-    tree: &ast.Ast,
-    t: &lex.Tokens,
-    mate: &[u32],
-    summaries: &[FnSummary],
-    fn_body: &[u32],
-    val_keys: &[u64],
-    val_tgts: &[u32],
-    cl_nodes: &[u32],
-    cl_bodies: &[u32],
-    body_in_dev: &[bool],
-    body_is_kernel: &[bool],
-    is_kernel: bool,
-    caller_pmask: u64,
-    caller_psa: &[u32],
-    caller_psb: &[u32],
-    out_summary: &mut FnSummary,
-    report: bool,
-    prop: bool,
-    prop_pmask: &mut [u64],
-    prop_psa: &mut [u32],
-    prop_psb: &mut [u32],
-    prop_chg: &mut bool,
-    e1105_op: &mut vec.Vec<u32>,
-    e1105_psa: &mut vec.Vec<u32>,
-    e1105_psb: &mut vec.Vec<u32>,
-    e1105_ssa: &mut vec.Vec<u32>,
-    e1105_ssb: &mut vec.Vec<u32>,
-    e1112_psa: &mut vec.Vec<u32>,
-    e1112_psb: &mut vec.Vec<u32>,
-    e1112_ssa: &mut vec.Vec<u32>,
-    e1112_ssb: &mut vec.Vec<u32>,
-) {
+fn arm_reads(e: &Env, w: &Work, di: usize, blk: u32, min_alts: usize, arms: &mut Cond) {
+    let m = e.m;
+    let b = e.bodies[di] as usize;
+    let (a0, a1) = gpu_borrow.stms(m, b, blk as usize);
+    for st in a0..a1 {
+        let node = m.stm.node.as_slice()[st];
+        if node == NONE { return; }
+        let (of, alts) = taken_apart(e, e.base[di] as usize, node);
+        if of == NONE || alts < min_alts { return; }
+        arms.node = of;
+        let (oo, oe) = gpu_borrow.opnds(m, m.lo(b, mir.P_OPND), st);
+        if m.stm.kind.as_slice()[st] == mir.K_READ && oo < oe { arms.t.add(opnd_taint(e, di, &w.reads, w.cur.as_slice(), w.refs.as_slice(), st, oo)); }
+    }
+}
+
+fn branch_cond(e: &Env, w: &Work, di: usize, blk: usize) -> Cond {
+    let m = e.m;
+    let b = e.bodies[di] as usize;
+    let base = e.base[di] as usize;
+    let o0 = m.lo(b, mir.P_OPND);
+    let cur = w.cur.as_slice();
+    let refs = w.refs.as_slice();
+    let (s0, s1) = gpu_borrow.stms(m, b, blk);
+    let kinds = m.stm.kind.as_slice();
+    let nodes = m.stm.node.as_slice();
+    let mut end = s1;
+    while end > s0 {
+        let k = kinds[end - 1];
+        let kept = k == mir.K_READ && nodes[end - 1] == NONE;
+        if !kept && k != mir.K_DEAD && k != mir.K_DROP && k != mir.K_ACTIVATE { break; }
+        end = end - 1;
+    }
+    if end == s0 || kinds[end - 1] != mir.K_READ || !is_guard(e, base, nodes[end - 1]) {
+        let mut arms = NO_COND;
+        let cfg = &e.shapes[di].cfg;
+        let su = cfg.succs(blk as% u32);
+        for j in 0..su.len() {
+            let (a0, a1) = gpu_borrow.stms(m, b, su[j] as usize);
+            if a0 != a1 {
+                arm_reads(e, w, di, su[j], 1, &mut arms);
+                continue;
+            }
+            let alts = cfg.succs(su[j]);
+            for k in 0..alts.len() { arm_reads(e, w, di, alts[k], 2, &mut arms); }
+        }
+        if arms.node != NONE { return arms; }
+    }
+    if end == s0 { return NO_COND; }
+    let st = end - 1;
+    if kinds[st] == mir.K_READ {
+        let (oo, oe) = gpu_borrow.opnds(m, o0, st);
+        if oo >= oe || m.o_mode.as_slice()[oo] == mir.O_CONST { return NO_COND; }
+        let on = m.o_node.as_slice()[oo];
+        let node = if on != NONE then on else nodes[st];
+        if is_index(e, base, outermost(e, base, node)) { return NO_COND; }
+        return Cond.{ t: opnd_taint(e, di, &w.reads, cur, refs, st, oo), sa: m.o_sa.as_slice()[oo], sb: m.o_sb.as_slice()[oo], node: node };
+    }
+    let dst = m.stm.local.as_slice()[st] as usize;
+    let node = nodes[st];
+    if kinds[st] != mir.K_ASSIGN || m.stm.pn.as_slice()[st] != 0 || dst >= cur.len() || node == NONE { return NO_COND; }
+    if consteval.tk(e.t, e.tree.tok_end.as_slice()[node as usize] - 1) != terminals.T_QUESTION { return NO_COND; }
+    return Cond.{ t: local_taint(cur, refs, dst), sa: NONE, sb: NONE, node: node };
+}
+
+fn analyze(e: &Env, w: &mut Work, di: usize, mode: u8) {
+    let m = e.m;
+    let b = e.bodies[di] as usize;
+    let sh = &e.shapes[di];
+    let cfg = &sh.cfg;
+    let order = cfg.order.as_slice();
     let nb = cfg.blocks();
     let l0 = m.lo(b, mir.P_LOCAL);
     let nl = m.hi(b, mir.P_LOCAL) - l0;
-    let k0 = m.lo(b, mir.P_BLOCK);
+    let term = &m.b_term.as_slice()[m.lo(b, mir.P_BLOCK)..m.hi(b, mir.P_BLOCK)];
+    col.refill(&mut w.ins, nb * nl, CLEAN);
+    col.refill(&mut w.outs, nb * nl, CLEAN);
+    col.refill(&mut w.cur, nl, CLEAN);
+    col.refill(&mut w.refs, nl, NONE);
+    w.reads.at.reset();
+    w.reads.t.clear();
+    col.refill(&mut w.cf, nb, CLEAN);
+    col.refill(&mut w.seen, nb, false);
+    w.sum = NO_SUMMARY;
 
-    let mut in_m = col.filled(nb * nl, 0u64);
-    let mut in_sa = col.filled(nb * nl, NONE);
-    let mut in_sb = col.filled(nb * nl, NONE);
-    let mut out_m = col.filled(nb * nl, 0u64);
-    let mut out_sa = col.filled(nb * nl, NONE);
-    let mut out_sb = col.filled(nb * nl, NONE);
-    let mut blk_seen = col.filled(nb, false);
-    let mut cf_mask = col.filled(nb, 0u64);
-    let mut cf_sa = col.filled(nb, NONE);
-    let mut cf_sb = col.filled(nb, NONE);
-    let mut ref_tgt = col.filled(nl, NONE);
-
-    let use_caller_params = report || prop;
-    let mut param_idx: usize = 0;
+    let mut ord: usize = 0;
     for l in 0..nl {
         let role = m.l_role.as_slice()[l0 + l];
         if role != mir.R_PARAM && role != mir.R_CAPTURE { continue; }
         let lp = m.l_param.as_slice()[l0 + l];
-        let slot = if lp != NONE then lp as usize else param_idx;
-        param_idx = param_idx + 1;
-        if role == mir.R_PARAM {
-            if !is_kernel && slot < 63 {
-                if !use_caller_params {
-                    in_m.as_mut_slice()[l] = 1u64 << slot as% u64;
-                } else if slot < MAX_PARAMS && (caller_pmask & (1u64 << slot as% u64)) != 0 {
-                    in_m.as_mut_slice()[l] = OWN_BIT;
-                    in_sa.as_mut_slice()[l] = if slot < caller_psa.len() then caller_psa[slot] else NONE;
-                    in_sb.as_mut_slice()[l] = if slot < caller_psb.len() then caller_psb[slot] else NONE;
-                }
-            }
-        } else if slot < MAX_PARAMS && (caller_pmask & (1u64 << slot as% u64)) != 0 {
-            in_m.as_mut_slice()[l] = OWN_BIT;
-            in_sa.as_mut_slice()[l] = if slot < caller_psa.len() then caller_psa[slot] else NONE;
-            in_sb.as_mut_slice()[l] = if slot < caller_psb.len() then caller_psb[slot] else NONE;
-        }
+        let slot = slot_of(if lp != NONE then lp as usize else ord);
+        ord = ord + 1;
+        if role == mir.R_PARAM && e.entry[di] { continue; }
+        let t = if role == mir.R_PARAM && mode == SUMMARY then Taint.{ m: 1u64 << slot as% u64, sa: NONE, sb: NONE } else w.callers.slot(di, slot);
+        w.ins.as_mut_slice()[l] = t;
     }
 
-    let mut cur_m = col.filled(nl, 0u64);
-    let mut cur_sa = col.filled(nl, NONE);
-    let mut cur_sb = col.filled(nl, NONE);
-    let mut arg_m = vec.Vec::<u64>.new();
-    let mut arg_sa = vec.Vec::<u32>.new();
-    let mut arg_sb = vec.Vec::<u32>.new();
-    let mut targets = vec.Vec::<u32>.new();
-
-    for _ in 0..16usize {
+    let mut pass: usize = 0;
+    loop {
         let mut changed = false;
-        for oi in 0..cfg.order.len() {
-            let blk = cfg.order.as_slice()[oi] as usize;
-            let preds = cfg.preds(blk as% u32);
-            if blk == 0 {
-                for l in 0..nl {
-                    cur_m.as_mut_slice()[l] = in_m.as_slice()[l];
-                    cur_sa.as_mut_slice()[l] = in_sa.as_slice()[l];
-                    cur_sb.as_mut_slice()[l] = in_sb.as_slice()[l];
-                }
-            } else {
-                for l in 0..nl {
-                    cur_m.as_mut_slice()[l] = 0;
-                    cur_sa.as_mut_slice()[l] = NONE;
-                    cur_sb.as_mut_slice()[l] = NONE;
-                }
-                for pi in 0..preds.len() {
-                    let p = preds[pi] as usize;
-                    if !blk_seen.as_slice()[p] { continue; }
-                    let po = p * nl;
-                    for l in 0..nl {
-                        let pm = out_m.as_slice()[po + l];
-                        if pm != 0 {
-                            let prev_cm = cur_m.as_slice()[l];
-                            cur_m.as_mut_slice()[l] = prev_cm | pm;
-                            let sp = join_span(cur_sa.as_slice()[l], cur_sb.as_slice()[l], out_sa.as_slice()[po + l], out_sb.as_slice()[po + l]);
-                            cur_sa.as_mut_slice()[l] = sp.0;
-                            cur_sb.as_mut_slice()[l] = sp.1;
-                        }
-                    }
-                }
-                let bo = blk * nl;
-                for l in 0..nl {
-                    in_m.as_mut_slice()[bo + l] = cur_m.as_slice()[l];
-                    in_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
-                    in_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
-                }
-            }
-            let (cond_m, cond_sa, cond_sb, _, _, _) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, false, false, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
-            if m.b_term.as_slice()[k0 + blk] == mir.T_BRANCH && cond_m != 0 {
-                if propagate_branch_cd(bcfg, cfg, blk, cond_m, cond_sa, cond_sb, cf_mask.as_mut_slice(), cf_sa.as_mut_slice(), cf_sb.as_mut_slice()) {
-                    changed = true;
-                }
-            }
+        for oi in 0..order.len() {
+            let blk = order[oi] as usize;
             let bo = blk * nl;
-            for l in 0..nl {
-                if out_m.as_slice()[bo + l] != cur_m.as_slice()[l] || (out_sa.as_slice()[bo + l] == NONE && cur_sa.as_slice()[l] != NONE) {
-                    changed = true;
-                    out_m.as_mut_slice()[bo + l] = cur_m.as_slice()[l];
-                    out_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
-                    out_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
+            {
+                let cur = w.cur.as_mut_slice();
+                if blk == 0 {
+                    cur.copy_from(&w.ins.as_slice()[0..nl]);
+                } else {
+                    for l in 0..nl { cur[l] = CLEAN; }
+                    let preds = cfg.preds(blk as% u32);
+                    for pi in 0..preds.len() {
+                        let p = preds[pi] as usize;
+                        if !w.seen.as_slice()[p] { continue; }
+                        let out = &w.outs.as_slice()[p * nl..p * nl + nl];
+                        for l in 0..nl { cur[l].add(out[l]); }
+                    }
+                    w.ins.as_mut_slice()[bo..bo + nl].copy_from(cur);
                 }
             }
-            if !blk_seen.as_slice()[blk] {
-                blk_seen.as_mut_slice()[blk] = true;
+            step(e, w, di, blk, SUMMARY);
+            if term[blk] == mir.T_BRANCH {
+                let cond = branch_cond(e, w, di, blk);
+                if cond.t.m != 0 && propagate_branch_cd(sh, blk, cond.t, w.cf.as_mut_slice()) { changed = true; }
+            }
+            let cur = w.cur.as_slice();
+            let out = &mut w.outs.as_mut_slice()[bo..bo + nl];
+            for l in 0..nl {
+                let mut now = cur[l];
+                if pass >= SETTLE { now.add(out[l]); }
+                if out[l].m != now.m || (out[l].sa == NONE && now.sa != NONE) {
+                    changed = true;
+                    out[l] = now;
+                }
+            }
+            if !w.seen.as_slice()[blk] {
+                w.seen.as_mut_slice()[blk] = true;
                 changed = true;
             }
         }
         if !changed { break; }
+        pass = pass + 1;
     }
 
-    if !report && !prop { return; }
-    for oi in 0..cfg.order.len() {
-        let blk = cfg.order.as_slice()[oi] as usize;
-        let bo = blk * nl;
-        for l in 0..nl {
-            cur_m.as_mut_slice()[l] = in_m.as_slice()[bo + l];
-            cur_sa.as_mut_slice()[l] = in_sa.as_slice()[bo + l];
-            cur_sb.as_mut_slice()[l] = in_sb.as_slice()[bo + l];
-        }
-        let (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb, cond_node) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, report, prop, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
-        if report && m.b_term.as_slice()[k0 + blk] == mir.T_BRANCH && cond_m != 0 && bcfg.in_any_loop.as_slice()[blk] {
-            let mut tok_sa = cond_tok_sa;
-            let mut tok_sb = cond_tok_sb;
-            if tok_sa == NONE && cond_node != NONE && (cond_node as usize) < tree.tok.len() {
-                tok_sa = tree.tok.as_slice()[cond_node as usize];
-                tok_sb = stmts.end_tok(tree, t, mate, cond_node);
-            }
-            if tok_sa != NONE {
-                e1112_psa.push(tok_sa);
-                e1112_psb.push(tok_sb);
-                e1112_ssa.push(cond_sa);
-                e1112_ssb.push(cond_sb);
-            }
+    if mode == SUMMARY { return; }
+    for oi in 0..order.len() {
+        let blk = order[oi] as usize;
+        w.cur.as_mut_slice().copy_from(&w.ins.as_slice()[blk * nl..blk * nl + nl]);
+        step(e, w, di, blk, mode);
+        if mode != REPORT || term[blk] != mir.T_BRANCH || !sh.in_any_loop.as_slice()[blk] { continue; }
+        let cond = branch_cond(e, w, di, blk);
+        if cond.t.m == 0 { continue; }
+        let by_node = cond.sa == NONE && (cond.node as usize) < e.tree.tok.len();
+        let sa = if by_node then e.tree.tok.as_slice()[cond.node as usize] else cond.sa;
+        let sb = if by_node then stmts.end_tok(e.tree, e.t, e.mate, cond.node) else cond.sb;
+        if sa != NONE { w.branches.push(Finding.{ op: sb, sa: sa, sb: sb, cause: cond.t }); }
+    }
+}
+
+fn deps_of(e: &Env, di: usize, targets: &mut vec.Vec<u32>, out: &mut vec.Vec<u32>) {
+    let m = e.m;
+    let b = e.bodies[di] as usize;
+    for st in m.lo(b, mir.P_STMT)..m.hi(b, mir.P_STMT) {
+        if m.stm.kind.as_slice()[st] != mir.K_ASSIGN { continue; }
+        let rv = m.stm.rv.as_slice()[st];
+        let node = m.stm.node.as_slice()[st];
+        if rv == mir.RV_CALL {
+            call_targets(e, di, m.stm.aux.as_slice()[st] as usize, gpu_borrow.callee_of(m, e.fx, st), targets);
+            out.extend_from_slice(targets.as_slice());
+        } else if rv == mir.RV_AGG && node != NONE {
+            let c = e.closure.get(node as u64);
+            if c != NONE && e.slot[c as usize] != NONE { out.push(e.slot[c as usize]); }
         }
     }
+}
+
+fn newest(of: &[u32], at: &[u32]) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..of.len() {
+        let v = at[of[i] as usize];
+        if v > t { t = v; }
+    }
+    return t;
+}
+
+fn settle(e: &Env, w: &mut Work) {
+    let n = e.bodies.len();
+    let mut deps = ragged.Ragged::<u32>.new();
+    let mut row = vec.Vec::<u32>.new();
+    for di in 0..n {
+        row.clear();
+        deps_of(e, di, &mut w.targets, &mut row);
+        deps.push_row(row.as_slice());
+    }
+    let mut sum_at = col.filled(n, 1u32);
+    let mut ran = [col.filled(n, 0u32), col.filled(n, 0u32)];
+    let mut rounds: usize = 0;
+    let mut mode = SUMMARY;
+    let mut quiet: usize = 0;
+    while quiet < 2 {
+        let before = w.callers.clock;
+        for di in 0..n {
+            let last = &mut ran[mode as usize].as_mut_slice()[di];
+            if w.callers.at.as_slice()[di] <= *last && newest(deps.row(di), sum_at.as_slice()) <= *last { continue; }
+            *last = w.callers.clock;
+            analyze(e, w, di, mode);
+            if mode != SUMMARY { continue; }
+            let old = w.sums.as_slice()[di];
+            let mut now = w.sum;
+            if rounds >= SETTLE {
+                now.ret.add(old.ret);
+                now.coll.add(old.coll);
+                now.mut_params = now.mut_params | old.mut_params;
+                if old.coll_decl != NONE { now.coll_decl = old.coll_decl; }
+            }
+            if now.ret.m == old.ret.m && now.mut_params == old.mut_params && now.coll.m == old.coll.m && now.coll_decl == old.coll_decl { continue; }
+            w.sums.as_mut_slice()[di] = now;
+            w.callers.clock = w.callers.clock + 1;
+            sum_at.as_mut_slice()[di] = w.callers.clock;
+        }
+        rounds = rounds + 1;
+        if w.callers.clock != before {
+            quiet = 0;
+        } else {
+            quiet = quiet + 1;
+            mode = if mode == SUMMARY then CALLERS else SUMMARY;
+        }
+    }
+}
+
+fn in_order(xs: &[Finding]) -> vec.Vec<Finding> {
+    return gpu_borrow.once_each(xs, fn(x: &Finding) -> u64 { return ((x.sa as u64) << 32) | x.op as u64; });
 }
 
 // Checks `E1105` (collective in non-uniform control flow) and `E1112` (warning on thread-varying
@@ -1342,7 +1281,6 @@ fn analyze_body(
 pub fn check(
     d: &mut diag.Diags,
     m: &mir.Mir,
-    dg: &mir_ext.MirDiag,
     cg: &callgraph.Graph,
     kr: &gpu_reach.KernelReach,
     sg: &sigs.Sigs,
@@ -1356,268 +1294,154 @@ pub fn check(
     set: &source.SourceSet,
 ) {
     if !sg.gpu.gt.checked() { return; }
-    let gt = &sg.gpu.gt;
+    m.assert_whole();
     let nd = ds.decls();
     let nb_tot = m.bodies();
-    let mut fn_body = col.filled(nd, NONE);
+    let mut decl_body = col.filled(nd, NONE);
+    let mut closure = umap.Map.new();
+    let mut closure_at = umap.Map.new();
+    let mut in_dev = col.filled(nb_tot, false);
+    let is_kernel = fn(b: usize) -> bool {
+        let dc = m.decl.as_slice()[b] as usize;
+        return m.k.as_slice()[b] == NONE && dc < nd && (ds.flags.as_slice()[dc] & decls.F_KERNEL) != 0;
+    };
     for b in 0..nb_tot {
-        if m.state.as_slice()[b] != mir.S_OK || m.k.as_slice()[b] != NONE { continue; }
-        let d0 = m.decl.as_slice()[b] as usize;
-        if d0 < nd { fn_body.as_mut_slice()[d0] = b as% u32; }
+        if m.state.as_slice()[b] != mir.S_OK { continue; }
+        in_dev.as_mut_slice()[b] = is_kernel(b);
+        if m.k.as_slice()[b] == NONE {
+            let dc = m.decl.as_slice()[b] as usize;
+            if dc < nd { decl_body.as_mut_slice()[dc] = b as% u32; }
+            continue;
+        }
+        let bn = m.node.as_slice()[b];
+        if bn == NONE { continue; }
+        let _ = closure.insert(bn as u64, b as% u32);
+        if (bn as usize) < tree.tok.len() && tree.tok.as_slice()[bn as usize] != NONE { closure_at.set(tree.tok.as_slice()[bn as usize] as u64, b as% u32); }
     }
 
     let nn = cg.nodes();
-    let mut node_body = col.filled(nn, NONE);
-    let mut cg_cl_toks = vec.Vec::<u32>.new();
-    let mut cg_cl_nodes = vec.Vec::<u32>.new();
+    let node_body = fn(u: usize) -> usize {
+        let dc = cg.decl.as_slice()[u] as usize;
+        let tok = cg.tok.as_slice()[u];
+        let k = cg.kind.as_slice()[u];
+        if k == callgraph.NK_FN && dc < nd { return decl_body.as_slice()[dc] as usize; }
+        return if k == callgraph.NK_CLOSURE && tok != NONE then closure_at.get(tok as u64) as usize else NONE as usize;
+    };
     for u in 0..nn {
-        let uk = cg.kind.as_slice()[u];
-        if uk == callgraph.NK_FN {
-            let d0 = cg.decl.as_slice()[u] as usize;
-            if d0 < nd { node_body.as_mut_slice()[u] = fn_body.as_slice()[d0]; }
-        } else if uk == callgraph.NK_CLOSURE {
-            let tok_u = cg.tok.as_slice()[u];
-            if tok_u != NONE {
-                cg_cl_toks.push(tok_u);
-                cg_cl_nodes.push(u as% u32);
-            }
-        }
-    }
-    let mut s_cl_toks = vec.Vec::<u32>.with_capacity(cg_cl_toks.len());
-    let mut s_cl_nodes = vec.Vec::<u32>.with_capacity(cg_cl_nodes.len());
-    if cg_cl_toks.len() > 0 {
-        let perm = sort.sort_perm(cg_cl_toks.as_slice());
-        for pi in 0..perm.len() {
-            let i = perm.as_slice()[pi] as usize;
-            s_cl_toks.push(cg_cl_toks.as_slice()[i]);
-            s_cl_nodes.push(cg_cl_nodes.as_slice()[i]);
-        }
-    }
-    for b in 0..nb_tot {
-        if m.state.as_slice()[b] != mir.S_OK || m.k.as_slice()[b] == NONE { continue; }
-        let bn = m.node.as_slice()[b] as usize;
-        if bn >= tree.tok.len() { continue; }
-        let btok = tree.tok.as_slice()[bn];
-        if btok == NONE || s_cl_toks.len() == 0 { continue; }
-        let mut i = search.lower_bound(s_cl_toks.as_slice(), btok);
-        while i < s_cl_toks.len() && s_cl_toks.as_slice()[i] == btok {
-            let u = s_cl_nodes.as_slice()[i] as usize;
-            node_body.as_mut_slice()[u] = b as% u32;
-            i = i + 1;
-        }
+        if u >= kr.in_device.len() || !kr.in_device.as_slice()[u] { continue; }
+        let b = node_body(u);
+        if b < nb_tot { in_dev.as_mut_slice()[b] = true; }
     }
 
-    let mut body_in_dev = col.filled(nb_tot, false);
-    let mut body_is_kernel = col.filled(nb_tot, false);
+    let mut slot = col.filled(nb_tot, NONE);
+    let mut bodies = vec.Vec::<u32>.new();
+    let mut base = vec.Vec::<u32>.new();
+    let mut entry = vec.Vec::<bool>.new();
+    let mut shapes = vec.Vec::<Shape>.new();
     for b in 0..nb_tot {
-        if m.state.as_slice()[b] != mir.S_OK { continue; }
-        if m.k.as_slice()[b] == NONE {
-            let d0 = m.decl.as_slice()[b] as usize;
-            if d0 < nd && (ds.flags.as_slice()[d0] & decls.F_KERNEL) != 0 {
-                body_is_kernel.as_mut_slice()[b] = true;
-                body_in_dev.as_mut_slice()[b] = true;
-            }
-        }
+        if !in_dev.as_slice()[b] { continue; }
+        slot.as_mut_slice()[b] = bodies.len() as% u32;
+        bodies.push(b as% u32);
+        base.push(tree.item_node.as_slice()[ds.item.as_slice()[m.decl.as_slice()[diag_borrow_sub.top_body(m, b)] as usize] as usize]);
+        entry.push(is_kernel(b));
+        shapes.push(shape_of(mir_set.of_body(m, b)));
     }
-    for u in 0..nn {
-        if u < kr.in_device.len() && kr.in_device.as_slice()[u] {
-            let bi = node_body.as_slice()[u];
-            if bi != NONE && (bi as usize) < nb_tot {
-                body_in_dev.as_mut_slice()[bi as usize] = true;
-            }
-        }
-    }
+    let n = bodies.len();
+    if n == 0 { return; }
 
-    let mut raw_cl_node = vec.Vec::<u32>.new();
-    let mut raw_cl_body = vec.Vec::<u32>.new();
-    for b in 0..nb_tot {
-        if m.state.as_slice()[b] == mir.S_OK && m.k.as_slice()[b] != NONE {
-            let bn = m.node.as_slice()[b];
-            if bn != NONE {
-                raw_cl_node.push(bn);
-                raw_cl_body.push(b as% u32);
-            }
-        }
-    }
-    let mut cl_nodes = vec.Vec::<u32>.with_capacity(raw_cl_node.len());
-    let mut cl_bodies = vec.Vec::<u32>.with_capacity(raw_cl_body.len());
-    if raw_cl_node.len() > 0 {
-        let perm = sort.sort_perm(raw_cl_node.as_slice());
-        for pi in 0..perm.len() {
-            let i = perm.as_slice()[pi] as usize;
-            cl_nodes.push(raw_cl_node.as_slice()[i]);
-            cl_bodies.push(raw_cl_body.as_slice()[i]);
-        }
-    }
-
-    let mut raw_vkeys = vec.Vec::<u64>.new();
-    let mut raw_vtgts = vec.Vec::<u32>.new();
+    let mut keys = vec.Vec::<u64>.new();
+    let mut tgts = vec.Vec::<u32>.new();
     for vi in 0..cg.value_calls.len() {
-        let (from_u, tok_v, to_u) = cg.value_calls.as_slice()[vi];
-        if tok_v == NONE || (from_u as usize) >= nn || (to_u as usize) >= nn { continue; }
-        let cb = node_body.as_slice()[from_u as usize];
-        let tb = node_body.as_slice()[to_u as usize];
-        if cb == NONE || tb == NONE || (cb as usize) >= nb_tot || (tb as usize) >= nb_tot { continue; }
-        if !body_in_dev.as_slice()[cb as usize] || !body_in_dev.as_slice()[tb as usize] { continue; }
-        raw_vkeys.push(((cb as u64) << 32) | (tok_v as u64));
-        raw_vtgts.push(tb);
+        let (caller, tok, callee) = cg.value_calls.as_slice()[vi];
+        if tok == NONE || (caller as usize) >= nn || (callee as usize) >= nn { continue; }
+        let cb = node_body(caller as usize);
+        let tb = node_body(callee as usize);
+        if cb >= nb_tot || tb >= nb_tot || !in_dev.as_slice()[cb] || !in_dev.as_slice()[tb] { continue; }
+        keys.push(((slot.as_slice()[cb] as u64) << 32) | (tok as u64));
+        tgts.push(slot.as_slice()[tb]);
     }
+    let perm = sort.sort_perm(keys.as_slice());
     let mut val_keys = vec.Vec::<u64>.new();
     let mut val_tgts = vec.Vec::<u32>.new();
-    if raw_vkeys.len() > 0 {
-        let perm = sort.sort_perm(raw_vkeys.as_slice());
-        for pi in 0..perm.len() {
-            let i = perm.as_slice()[pi] as usize;
-            let k = raw_vkeys.as_slice()[i];
-            let tg = raw_vtgts.as_slice()[i];
-            let mut dup = false;
-            let mut j = val_keys.len();
-            while j > 0 && val_keys.as_slice()[j - 1] == k {
-                j = j - 1;
-                if val_tgts.as_slice()[j] == tg {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                val_keys.push(k);
-                val_tgts.push(tg);
-            }
-        }
+    for pi in 0..perm.len() {
+        let i = perm.as_slice()[pi] as usize;
+        let k = keys.as_slice()[i];
+        let mut j = val_keys.len();
+        while j > 0 && val_keys.as_slice()[j - 1] == k && val_tgts.as_slice()[j - 1] != tgts.as_slice()[i] { j = j - 1; }
+        if j > 0 && val_keys.as_slice()[j - 1] == k { continue; }
+        val_keys.push(k);
+        val_tgts.push(tgts.as_slice()[i]);
     }
 
-    let mut cfgs = vec.Vec::<mir_set.Cfg>.new();
-    let mut bcfgs = vec.Vec::<BodyCfg>.new();
-    for b in 0..nb_tot {
-        if m.state.as_slice()[b] != mir.S_OK {
-            cfgs.push(mir_set.of_body(m, 0));
-            bcfgs.push(BodyCfg.{ nb: 0, idom: vec.Vec::<u32>.new(), ipdom_global: vec.Vec::<u32>.new(), in_any_loop: vec.Vec::<bool>.new(), loops: vec.Vec::<LoopInfo>.new() });
-            continue;
-        }
-        let c = mir_set.of_body(m, b);
-        let bc = build_body_cfg(&c);
-        cfgs.push(c);
-        bcfgs.push(bc);
+    for dc in 0..nd {
+        let b = decl_body.as_slice()[dc];
+        if b != NONE { decl_body.as_mut_slice()[dc] = slot.as_slice()[b as usize]; }
     }
+    let e = Env.{
+        m: m,
+        gt: &sg.gpu.gt,
+        fx: &tc.fx,
+        tree: tree,
+        t: t,
+        mate: cut.mate.as_slice(),
+        bodies: bodies.as_slice(),
+        base: base.as_slice(),
+        slot: slot.as_slice(),
+        decl_body: decl_body.as_slice(),
+        closure: &closure,
+        entry: entry.as_slice(),
+        val_keys: val_keys.as_slice(),
+        val_tgts: val_tgts.as_slice(),
+        shapes: shapes.as_slice(),
+    };
+    let mut w = Work.{
+        ins: vec.Vec::<Taint>.new(),
+        outs: vec.Vec::<Taint>.new(),
+        cur: vec.Vec::<Taint>.new(),
+        cf: vec.Vec::<Taint>.new(),
+        seen: vec.Vec::<bool>.new(),
+        refs: vec.Vec::<u32>.new(),
+        reads: Reads.{ at: umap.Map.new(), t: vec.Vec::<Taint>.new() },
+        args: vec.Vec::<Taint>.new(),
+        targets: vec.Vec::<u32>.new(),
+        sums: col.filled(n, NO_SUMMARY),
+        sum: NO_SUMMARY,
+        callers: Callers.{ mask: col.filled(n, 0u64), span: col.filled(n * MAX_PARAMS, (NONE, NONE)), at: col.filled(n, 1u32), clock: 1 },
+        colls: vec.Vec::<Finding>.new(),
+        branches: vec.Vec::<Finding>.new(),
+    };
 
-    let mut summaries = col.filled(nb_tot, empty_summary());
-    let mut caller_pmask = col.filled(nb_tot, 0u64);
-    let mut caller_psa = col.filled(nb_tot * MAX_PARAMS, NONE);
-    let mut caller_psb = col.filled(nb_tot * MAX_PARAMS, NONE);
-    let mut dummy_pm = [0u64; 0];
-    let mut dummy_psa = [0u32; 0];
-    let mut dummy_psb = [0u32; 0];
-    let mut d_e1105_op = vec.Vec::<u32>.new();
-    let mut d_e1105_psa = vec.Vec::<u32>.new();
-    let mut d_e1105_psb = vec.Vec::<u32>.new();
-    let mut d_e1105_ssa = vec.Vec::<u32>.new();
-    let mut d_e1105_ssb = vec.Vec::<u32>.new();
-    let mut d_e1112_psa = vec.Vec::<u32>.new();
-    let mut d_e1112_psb = vec.Vec::<u32>.new();
-    let mut d_e1112_ssa = vec.Vec::<u32>.new();
-    let mut d_e1112_ssb = vec.Vec::<u32>.new();
-
-    for _ in 0..8usize {
-        let mut outer_chg = false;
-        for _ in 0..8usize {
-            let mut chg = false;
-            for b in 0..nb_tot {
-                if m.state.as_slice()[b] != mir.S_OK || !body_in_dev.as_slice()[b] { continue; }
-                let mut next_s = empty_summary();
-                let mut dchg = false;
-                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut next_s, false, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
-                let old = summaries.as_slice()[b];
-                if next_s.ret_mask != old.ret_mask || next_s.mut_param_mask != old.mut_param_mask || next_s.coll_mask != old.coll_mask || next_s.first_coll_decl != old.first_coll_decl {
-                    summaries.as_mut_slice()[b] = next_s;
-                    chg = true;
-                    outer_chg = true;
-                }
-            }
-            if !chg { break; }
-        }
-        for _ in 0..8usize {
-            let mut pchg = false;
-            for b in 0..nb_tot {
-                if m.state.as_slice()[b] != mir.S_OK || !body_in_dev.as_slice()[b] { continue; }
-                let pm_cur = caller_pmask.as_slice()[b];
-                let mut psa_b = vec.Vec::<u32>.with_capacity(MAX_PARAMS);
-                let mut psb_b = vec.Vec::<u32>.with_capacity(MAX_PARAMS);
-                psa_b.extend_from_slice(&caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS]);
-                psb_b.extend_from_slice(&caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS]);
-                let mut dummy_s = empty_summary();
-                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], pm_cur, psa_b.as_slice(), psb_b.as_slice(), &mut dummy_s, false, true, caller_pmask.as_mut_slice(), caller_psa.as_mut_slice(), caller_psb.as_mut_slice(), &mut pchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
-            }
-            if pchg {
-                outer_chg = true;
-            } else {
-                break;
-            }
-        }
-        if !outer_chg { break; }
-    }
+    settle(&e, &mut w);
 
     let mut err_decls = vec.Vec::<u32>.new();
-    let _ = dg;
-    for b in 0..nb_tot {
-        if m.state.as_slice()[b] != mir.S_OK || !body_in_dev.as_slice()[b] { continue; }
-        let td = m.decl.as_slice()[diag_borrow_sub.top_body(m, b)];
-        if td == NONE || (td as usize) >= nd { continue; }
-        d_e1105_op.clear();
-        d_e1105_psa.clear();
-        d_e1105_psb.clear();
-        d_e1105_ssa.clear();
-        d_e1105_ssb.clear();
-        d_e1112_psa.clear();
-        d_e1112_psb.clear();
-        d_e1112_ssa.clear();
-        d_e1112_ssb.clear();
-        let mut dummy_s = empty_summary();
-        let mut dchg = false;
-        analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut dummy_s, true, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
-
-        if d_e1105_op.len() > 0 {
-            let mut keys = vec.Vec::<u64>.with_capacity(d_e1105_op.len());
-            for i in 0..d_e1105_op.len() {
-                keys.push(((d_e1105_psa.as_slice()[i] as u64) << 32) | d_e1105_op.as_slice()[i] as u64);
-            }
-            let perm = sort.sort_perm(keys.as_slice());
-            let mut prev: u64 = 0xffff_ffff_ffff_ffff;
-            for pi in 0..perm.len() {
-                let i = perm.as_slice()[pi] as usize;
-                if keys.as_slice()[i] == prev { continue; }
-                prev = keys.as_slice()[i];
-                let op_d = d_e1105_op.as_slice()[i] as usize;
-                let op_sym = if op_d < ds.name.len() then ds.name.as_slice()[op_d] else NONE;
-                let op_txt = if op_sym != NONE then nm.tab.text(op_sym as usize) else mem.str_bytes("collective");
-                let (pf, ps, pz) = diag_tc.tok_range(lx, set, t, d_e1105_psa.as_slice()[i], d_e1105_psb.as_slice()[i]);
-                let (sf, ss, sz) = if d_e1105_ssa.as_slice()[i] != NONE then diag_tc.tok_range(lx, set, t, d_e1105_ssa.as_slice()[i], d_e1105_ssb.as_slice()[i]) else (pf, ps, pz);
-                d.begin(1105, "");
-                d.arg("op", op_txt);
-                d.role("source", sf, ss, sz);
-                d.end(pf, ps, pz);
-            }
-            err_decls.push(td);
+    for di in 0..n {
+        let td = m.decl.as_slice()[diag_borrow_sub.top_body(m, bodies.as_slice()[di] as usize)];
+        if (td as usize) >= nd { continue; }
+        w.colls.clear();
+        w.branches.clear();
+        analyze(&e, &mut w, di, REPORT);
+        let colls = in_order(w.colls.as_slice());
+        for i in 0..colls.len() {
+            let f = colls.as_slice()[i];
+            let op_sym = if (f.op as usize) < ds.name.len() then ds.name.as_slice()[f.op as usize] else NONE;
+            d.begin(1105, "");
+            d.arg("op", if op_sym != NONE then nm.tab.text(op_sym as usize) else mem.str_bytes("collective"));
+            end_at(d, f, lx, set, t);
         }
-
-        if d_e1112_psa.len() > 0 {
-            let mut keys = vec.Vec::<u64>.with_capacity(d_e1112_psa.len());
-            for i in 0..d_e1112_psa.len() {
-                keys.push(((d_e1112_psa.as_slice()[i] as u64) << 32) | d_e1112_psb.as_slice()[i] as u64);
-            }
-            let perm = sort.sort_perm(keys.as_slice());
-            let mut prev: u64 = 0xffff_ffff_ffff_ffff;
-            for pi in 0..perm.len() {
-                let i = perm.as_slice()[pi] as usize;
-                if keys.as_slice()[i] == prev { continue; }
-                prev = keys.as_slice()[i];
-                let (pf, ps, pz) = diag_tc.tok_range(lx, set, t, d_e1112_psa.as_slice()[i], d_e1112_psb.as_slice()[i]);
-                let (sf, ss, sz) = if d_e1112_ssa.as_slice()[i] != NONE then diag_tc.tok_range(lx, set, t, d_e1112_ssa.as_slice()[i], d_e1112_ssb.as_slice()[i]) else (pf, ps, pz);
-                d.begin(1112, "");
-                d.role("source", sf, ss, sz);
-                d.end(pf, ps, pz);
-            }
+        if colls.len() > 0 { err_decls.push(td); }
+        let branches = in_order(w.branches.as_slice());
+        for i in 0..branches.len() {
+            d.begin(1112, "");
+            end_at(d, branches.as_slice()[i], lx, set, t);
         }
     }
 
     unsafety.mark(tc, err_decls.as_slice(), tc_facts.B_ERROR);
+}
+
+fn end_at(d: &mut diag.Diags, f: Finding, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    let (pf, ps, pz) = diag_tc.tok_range(lx, set, t, f.sa, f.sb);
+    let (sf, ss, sz) = if f.cause.sa != NONE then diag_tc.tok_range(lx, set, t, f.cause.sa, f.cause.sb) else (pf, ps, pz);
+    d.role("source", sf, ss, sz);
+    d.end(pf, ps, pz);
 }

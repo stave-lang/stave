@@ -2,6 +2,7 @@
 import bkinds;
 import callgraph;
 import cg_ext;
+import cg_flow;
 import cg_scc;
 import decls;
 import dump;
@@ -22,14 +23,14 @@ const NONE: u32 = callgraph.NONE;
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
 
-struct Built {
-    o: test_kit.Out,
-    sg: sigs.Sigs,
-    tc: tc_rows.Typeck,
-    bk: bkinds.BKinds,
-    g: callgraph.Graph,
-    ce: cg_ext.CgExt,
-    sd: cg_scc.SccDag,
+pub struct Built {
+    pub o: test_kit.Out,
+    pub sg: sigs.Sigs,
+    pub tc: tc_rows.Typeck,
+    pub bk: bkinds.BKinds,
+    pub g: callgraph.Graph,
+    pub ce: cg_ext.CgExt,
+    pub sd: cg_scc.SccDag,
 }
 
 fn build_prog(main_src: &str, extra_std: &str) -> Built {
@@ -38,7 +39,7 @@ fn build_prog(main_src: &str, extra_std: &str) -> Built {
 
 // As `build_prog`, the graph with the built-in packages' bodies (`callgraph.build_all`) when
 // whole.
-fn build_prog_in(main_src: &str, extra_std: &str, whole: bool) -> Built {
+pub fn build_prog_in(main_src: &str, extra_std: &str, whole: bool) -> Built {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -61,7 +62,7 @@ fn build_prog_in(main_src: &str, extra_std: &str, whole: bool) -> Built {
     return Built.{ o: o, sg: sg, tc: tc, bk: bk, g: g, ce: ce, sd: sd };
 }
 
-fn fn_node_by_name(b: &Built, name: &str) -> u32 {
+pub fn fn_node_by_name(b: &Built, name: &str) -> u32 {
     let s = b.o.sym(name);
     for n in 0..b.g.nodes() {
         if b.g.kind.as_slice()[n] != callgraph.NK_FN { continue; }
@@ -90,7 +91,7 @@ pub fn join_lines(lines: &[&str]) -> string.String {
     return s;
 }
 
-fn edge_idx(g: &callgraph.Graph, src: u32, to: u32) -> usize {
+pub fn edge_idx(g: &callgraph.Graph, src: u32, to: u32) -> usize {
     let a = g.lo.as_slice()[src as usize] as usize;
     let b = g.lo.as_slice()[src as usize + 1] as usize;
     for ei in a..b {
@@ -151,9 +152,6 @@ test fn indirect_table_deny_intersects_across_sites_and_tracks_members() {
         if t.0 == caller && t.2 == tn { ind_calls = ind_calls + 1; }
     }
     debug.assert(ind_calls == 2, "both indirect call sites recorded in calls");
-
-    // `pick_a` and `pick_b` made `target_a` and `target_b` into fn values.
-    debug.assert(b.ce.made.len() == 4, "four (maker, target) fn-item coercions recorded");
 }
 
 // The table node caller has an edge to (NONE).
@@ -164,13 +162,13 @@ fn table_of(b: &Built, caller: u32) -> u32 {
     return NONE;
 }
 
-fn calls_between(b: &Built, caller: u32, to: u32) -> usize {
-    let mut n: usize = 0;
+fn call_tokens_between(b: &Built, caller: u32, to: u32) -> usize {
+    let mut toks = vec.Vec::<u32>.new();
     for i in 0..b.ce.calls.len() {
         let c = b.ce.calls.as_slice()[i];
-        if c.0 == caller && c.2 == to { n = n + 1; }
+        if c.0 == caller && c.2 == to { let _ = cg_flow.push_unique_u32(&mut toks, c.1); }
     }
-    return n;
+    return toks.len();
 }
 
 test fn value_use_deny_is_the_graphs_per_pair() {
@@ -211,7 +209,7 @@ test fn value_use_deny_is_the_graphs_per_pair() {
     let e1 = edge_idx(&b.g, tu, t1);
     debug.assert(b.g.e_value.as_slice()[e1] && b.g.e_deny.as_slice()[e1] == 1u8, "the graph intersects the denies of the pair's value uses");
     debug.assert(b.ce.e_kind.as_slice()[e1] == cg_ext.EK_INDIRECT && b.ce.e_deny.as_slice()[e1] == 1u8 && !b.ce.e_calls.as_slice()[e1], "the effect metadata reads the graph's deny");
-    debug.assert(calls_between(&b, tu, t1) == 2, "a calls triple per value use (one per call token)");
+    debug.assert(call_tokens_between(&b, tu, t1) == 2, "a calls triple per value use (one per call token)");
 
     // an untracked value reaches the param: its uses reach the table, with the param type's deny
     let mut uses: usize = 0;
@@ -259,7 +257,7 @@ test fn call_and_value_use_share_pair_deny() {
     let e1 = edge_idx(&b.g, cu, t1);
     debug.assert(b.g.e_deny.as_slice()[e1] == 0u8 && b.ce.e_deny.as_slice()[e1] == 0u8, "a call through a denying value and a use of a plain one: nothing masked");
     debug.assert(b.ce.e_kind.as_slice()[e1] == cg_ext.EK_INDIRECT && !b.ce.e_calls.as_slice()[e1], "both indirect");
-    debug.assert(calls_between(&b, cu, t1) == 2, "the call's and the use's triples");
+    debug.assert(call_tokens_between(&b, cu, t1) == 2, "the call's and the use's triples");
     let t2 = table_of(&b, uc);
     let e2 = edge_idx(&b.g, uc, t2);
     debug.assert(t2 != NONE && b.ce.e_deny.as_slice()[e2] == 1u8, "a use first, then a call: the bits both deny");
@@ -426,13 +424,14 @@ test fn coercions_distinguish_valued_made_value_arms_and_generic_instances() {
     let mut keep_val_wide = false;
     let mut keep_span_multi = false;
 
-    for i in 0..b.ce.co_owner.len() {
-        if b.ce.co_owner.as_slice()[i] != held { continue; }
-        let tgt = b.ce.co_target.as_slice()[i];
-        let d = b.ce.co_deny.as_slice()[i];
-        let val = b.ce.co_valued.as_slice()[i];
-        let t0 = b.ce.co_tok.as_slice()[i];
-        let t1 = b.ce.co_tok_end.as_slice()[i];
+    for i in 0..b.ce.coercions.len() {
+        let c = b.ce.coercions.as_slice()[i];
+        if c.owner != held { continue; }
+        let tgt = c.target;
+        let d = c.deny;
+        let val = c.valued;
+        let t0 = c.tok;
+        let t1 = c.tok_end;
         debug.assert(t1 > t0, "non-empty coercion token span");
         if tgt == pos && val && d == 2u8 { pos_val_only = pos_val_only + 1; }
         if tgt == pos && val && d == 34u8 { pos_val_wide = pos_val_wide + 1; }
@@ -450,13 +449,6 @@ test fn coercions_distinguish_valued_made_value_arms_and_generic_instances() {
     debug.assert(pos_made_io == 1 && pos_val_wide == 1, "coerced `w` separates Why::Made(extra=io) from Why::Value(trap|io)");
     debug.assert(noisy_made_io && noisy_made_alloc && cl_made_alloc, "if/match/paren value_arms record fn items and closure arm");
     debug.assert(keep_made_io && keep_val_wide && keep_span_multi, "generic fn item `keep::<u32>` resolves instance node and full token span");
-
-    let mut keep_in_made = false;
-    for i in 0..b.ce.made.len() {
-        let m = b.ce.made.as_slice()[i];
-        if m.0 == held && m.1 == keep_u32 { keep_in_made = true; }
-    }
-    debug.assert(keep_in_made, "ce.made records generic fn-item instance `keep::<u32>`");
 }
 
 test fn closure_inside_dead_const_if_arm_retains_its_own_calls_and_statics() {
@@ -495,17 +487,8 @@ test fn closure_inside_dead_const_if_arm_retains_its_own_calls_and_statics() {
     }
     debug.assert(cl_calls_bar && !outer_calls_bar, "closure inside dead outer arm keeps live call to bar");
 
-    let cl_stats = b.ce.used_statics.row(cl as usize);
-    let mut cl_has_clos_s = false;
-    for i in 0..cl_stats.len() {
-        if cl_stats[i] == clos_s { cl_has_clos_s = true; }
-    }
-    let outer_stats = b.ce.used_statics.row(outer as usize);
-    let mut outer_has_dead_s = false;
-    for i in 0..outer_stats.len() {
-        if outer_stats[i] == dead_s { outer_has_dead_s = true; }
-    }
-    debug.assert(cl_has_clos_s && !outer_has_dead_s, "closure static kept while outer dead-arm static dropped");
+    let stats = b.ce.used_statics.row(outer as usize);
+    debug.assert(stats.len() == 1 && stats[0] == clos_s && stats[0] != dead_s, "closure static kept while outer dead-arm static dropped");
 }
 
 test fn taken_skips_dead_arm_statics_and_records_live_arm_statics() {
@@ -648,7 +631,37 @@ test fn drop_edges_and_scc_drop_distinguish_builtin_from_user_drop_cycles() {
     debug.assert(user_cycles == 1, "UserNode Drop impl is a user cycle, not scc_drop");
 }
 
-fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to: &[u32]) -> callgraph.Graph {
+pub struct RawEdges {
+    ends: vec.Vec<(u32, u32)>,
+    rows: vec.Vec<cg_ext.EdgeRow>,
+}
+
+impl RawEdges {
+    pub fn new() -> RawEdges {
+        return RawEdges.{ ends: vec.Vec::<(u32, u32)>.new(), rows: vec.Vec::<cg_ext.EdgeRow>.new() };
+    }
+
+    pub fn push(&mut self, src: u32, to: u32, kind: u8, disp: u32, deny: u8, live: bool) {
+        let ord = self.rows.len() as% u32;
+        self.push_at(src, to, kind, disp, deny, live, ord);
+    }
+
+    pub fn push_at(&mut self, src: u32, to: u32, kind: u8, disp: u32, deny: u8, live: bool, tok: u32) {
+        self.ends.push((src, to));
+        self.rows.push(cg_ext.EdgeRow.{ edge: NONE, tok: tok, disp: disp, kind: kind, deny: deny, live: live });
+    }
+}
+
+pub fn finish_edges(g: &callgraph.Graph, raw: &RawEdges, tks: &[u8], ce: &mut cg_ext.CgExt) {
+    let mut best = cg_ext.start_edges(g, tks, ce);
+    for i in 0..raw.rows.len() {
+        let (src, to) = raw.ends.as_slice()[i];
+        let (ok, ei) = cg_flow.edge_slot(g, src, to);
+        if ok { cg_ext.merge_edge(ce, best.as_mut_slice(), ei, &raw.rows.as_slice()[i]); }
+    }
+}
+
+pub fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to: &[u32]) -> callgraph.Graph {
     let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
     for _ in 0..n + 1 { lo.push(0); }
     for i in 0..src_nodes.len() {
@@ -775,21 +788,125 @@ test fn scc_kahn_longest_path_levels_self_loops_and_dispatch_spawn_edges() {
 
     // Verify topological property on condensed DAG: every edge points to a strictly lower level.
     for s in 0..sd.scc_count() {
-        let su = sd.succ(s as% u32);
-        for k in 0..su.len() {
-            let t = su[k] as usize;
-            debug.assert(sd.scc_level.as_slice()[s] > sd.scc_level.as_slice()[t], "caller level > callee level");
+        let ms = sd.scc(s as% u32);
+        for k in 0..ms.len() {
+            for e in g.lo.as_slice()[ms[k] as usize] as usize..g.lo.as_slice()[ms[k] as usize + 1] as usize {
+                let t = sd.scc_of.as_slice()[g.to.as_slice()[e] as usize] as usize;
+                debug.assert(t == s || sd.scc_level.as_slice()[s] > sd.scc_level.as_slice()[t], "caller level > callee level");
+            }
         }
     }
 
     // Verify `finish_edges` classifies `EK_SPAWN` and `EK_DISPATCH`.
-    let mut raw = cg_ext.RawEdges.new();
+    let mut raw = RawEdges.new();
     raw.push(0, 1, cg_ext.EK_DISPATCH, 42, 0, true);
     let tk_spawn = [terminals.T_KW_SPAWN];
     let mut ce = cg_ext.empty_for(&g);
-    cg_ext.finish_edges(&g, &raw, &tk_spawn, &mut ce);
+    finish_edges(&g, &raw, &tk_spawn, &mut ce);
     let e01 = edge_idx(&g, 0, 1);
     let e24 = edge_idx(&g, 2, 4);
     debug.assert(ce.e_kind.as_slice()[e01] == cg_ext.EK_DISPATCH && ce.e_dispatch.as_slice()[e01] == 42, "dispatch edge kind and decl");
     debug.assert(ce.e_kind.as_slice()[e24] == cg_ext.EK_SPAWN, "spawn closure edge kind");
+}
+
+fn step(x: &mut u64) -> u32 {
+    *x = *x *% 0x5851_f42d_4c95_7f2d +% 0x1405_7b7e_f767_814f;
+    return (*x >> 33) as% u32;
+}
+
+fn longest_paths(reach: &[bool], n: usize) -> vec.Vec<u32> {
+    let mut level = col.filled(n, 0u32);
+    for _ in 0..n {
+        for u in 0..n {
+            for v in 0..n {
+                if reach[u * n + v] && !reach[v * n + u] {
+                    let l = level.as_slice()[v] + 1;
+                    if l > level.as_slice()[u] { level.as_mut_slice()[u] = l; }
+                }
+            }
+        }
+    }
+    return level;
+}
+
+fn check_condensed(g: &callgraph.Graph) {
+    let n = g.nodes();
+    let mut reach = col.filled(n * n, false);
+    let mut selfs = col.filled(n, false);
+    for u in 0..n {
+        for e in g.lo.as_slice()[u] as usize..g.lo.as_slice()[u + 1] as usize {
+            let v = g.to.as_slice()[e] as usize;
+            reach.as_mut_slice()[u * n + v] = true;
+            if u == v { selfs.as_mut_slice()[u] = true; }
+        }
+    }
+    for k in 0..n {
+        for u in 0..n {
+            for v in 0..n {
+                if reach.as_slice()[u * n + k] && reach.as_slice()[k * n + v] { reach.as_mut_slice()[u * n + v] = true; }
+            }
+        }
+    }
+    let r = reach.as_slice();
+    let paths = longest_paths(r, n);
+    let mut heads = vec.Vec::<(u32, u32)>.new();
+    for level in 0..n {
+        for u in 0..n {
+            let mut head = paths.as_slice()[u] == level as% u32;
+            for v in 0..u {
+                if r[u * n + v] && r[v * n + u] { head = false; }
+            }
+            if head { heads.push((level as% u32, u as% u32)); }
+        }
+    }
+    let sd = cg_scc.condense(g);
+    debug.assert(sd.scc_count() == heads.len() && sd.scc_of.len() == n && sd.scc_start.len() == heads.len() + 1, "one component per class of nodes that reach each other");
+    for s in 0..heads.len() {
+        let (level, h) = heads.as_slice()[s];
+        let head = h as usize;
+        debug.assert(sd.scc_level.as_slice()[s] == level, "the longest path to a sink");
+        let (la, lb) = sd.level_range(level as usize);
+        debug.assert(la as usize <= s && s < lb as usize, "the range of its level");
+        let ms = sd.scc(s as% u32);
+        let mut at: usize = 0;
+        let mut glue = false;
+        let mut lib = true;
+        for v in 0..n {
+            if v != head && !(r[head * n + v] && r[v * n + head]) { continue; }
+            debug.assert(at < ms.len() && ms[at] == v as% u32 && sd.scc_of.as_slice()[v] == s as% u32, "members ascend");
+            at = at + 1;
+            if g.kind.as_slice()[v] == callgraph.NK_GLUE { glue = true; } else if g.kind.as_slice()[v] != callgraph.NK_FN || !g.lib.as_slice()[v] { lib = false; }
+        }
+        debug.assert(at == ms.len(), "no other member");
+        let cycle = ms.len() > 1 || selfs.as_slice()[head];
+        debug.assert(sd.is_cycle.as_slice()[s] == cycle, "a cycle");
+        debug.assert(sd.scc_drop.as_slice()[s] == (cycle && glue && lib), "a cycle of glue and built-in fns");
+    }
+    debug.assert(sd.level_start.as_slice()[sd.level_count()] as usize == heads.len(), "every component is in a level");
+}
+
+test fn condensed_graphs_match_their_definition() {
+    let mut seed: u64 = 11;
+    for round in 0..300u32 {
+        let n = (round % 11) as usize;
+        let sparse = 1 + step(&mut seed) % 9;
+        let mut kinds = vec.Vec::<u8>.new();
+        let mut libs = vec.Vec::<bool>.new();
+        for _ in 0..n {
+            let k = step(&mut seed) % 4;
+            kinds.push(if k == 0 then callgraph.NK_CLOSURE else if k == 1 then callgraph.NK_FN else callgraph.NK_GLUE);
+            libs.push(step(&mut seed) % 4 != 0);
+        }
+        let mut srcs = vec.Vec::<u32>.new();
+        let mut to = vec.Vec::<u32>.new();
+        for a in 0..n {
+            for b in 0..n {
+                if step(&mut seed) % sparse == 0 {
+                    srcs.push(a as% u32);
+                    to.push(b as% u32);
+                }
+            }
+        }
+        check_condensed(&synthetic_graph(n, kinds.as_slice(), libs.as_slice(), srcs.as_slice(), to.as_slice()));
+    }
 }

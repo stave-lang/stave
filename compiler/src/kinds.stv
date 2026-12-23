@@ -14,7 +14,6 @@
 // and the impl-applies queries of every printed type (`traits`), expanded and solved; the
 // `drop-impl` impl of each ADT instance (the first applying `Drop` impl); `drop` and `lock` as
 // reachability rounds over the reversed containment edges.
-import consteval;
 import decls;
 import files;
 import intern;
@@ -127,8 +126,16 @@ pub fn sizes(kd: &Kinds, order: &[u32], n: usize, none: u64) -> (vec.Vec<u64>, v
 // The kinds of the printed types `order` (the `sigs` table by T), the impl lines, and the apply
 // lines. The type table grows (substituted fields, trait arguments) and is put back.
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32]) -> Kinds {
+    return build_with(sg, ds, fl, md, nm, order, true);
+}
+
+pub fn build_laid(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32]) -> Kinds {
+    return build_with(sg, ds, fl, md, nm, order, false);
+}
+
+fn build_with(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32], full: bool) -> Kinds {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
-    let kd = build_in(&mut tab, sg, ds, fl, md, nm, order);
+    let kd = build_in(&mut tab, sg, ds, fl, md, nm, order, full);
     sg.cx.tab = tab;
     sg.const_drop = const_drops(&kd, sg, ds, order);
     return kd;
@@ -159,23 +166,24 @@ fn const_drops(kd: &Kinds, sg: &sigs.Sigs, ds: &decls.Decls, order: &[u32]) -> v
     return out;
 }
 
-fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32]) -> Kinds {
+fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32], full: bool) -> Kinds {
     let n = ds.decls();
     let nopend = col.filled(n, false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
     let w = layout.closure(tab, &sh, &mut pa, order);
     let ly = layout.layouts(tab, &sh, &pa, w.as_slice());
-    let (dep, cyc) = layout.depths(tab, &sh, &pa, w.as_slice());
+    let (dep, cyc) = if full then layout.depths(tab, &sh, &pa, w.as_slice()) else (vec.Vec::<u32>.new(), vec.Vec::<bool>.new());
     let mut tr = traits.new(sg, tab, ds, fl, md, nm);
     tr.ensure_comp(tab);
     let lang_copy = tr.lang.copy_tr;
     let markers = [tr.lang.send, tr.lang.sync, tr.lang.flat, tr.lang.frozen];
     let nk = order.len();
+    let dumped = if full then nk else 0;
     // the goals of the flags: copy, then the four markers
     let mut gs = vec.Vec::<u32>.with_capacity(nk * 5);
     let empty = vec.Vec::<u32>.new();
-    for k in 0..nk {
+    for k in 0..dumped {
         let t = order[k];
         gs.push(tr.goal(t, lang_copy, empty.as_slice()));
         let fn_ty = tab.tag_of(t) == types.TK_FN;
@@ -206,7 +214,7 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
     let mut ap_q = ragged.Ragged::<u32>.new();
     let mut cands = vec.Vec::<u32>.new();
     let ntr = tr.im.traits.len();
-    for k in 0..nk {
+    for k in 0..dumped {
         let t = order[k];
         for p in 0..ntr {
             tr.candidates_at(tab, p as% u32, t, &mut cands);
@@ -323,6 +331,17 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
         }
     }
     let drop = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), dmark.as_slice());
+    if !full {
+        for k in 0..nk {
+            let t = order[k];
+            let laid = ly.at(t, 0) == layout.LS_OK;
+            kd.bits.push(if drop.as_slice()[t as usize] then K_DROP else 0);
+            kd.sz.push(if laid then SZ_OK else SZ_NONE);
+            kd.size.push(if laid then ly.size.as_slice()[t as usize] else 0);
+            kd.aln.push(if laid then ly.aln.as_slice()[t as usize] else 0);
+        }
+        return kd;
+    }
     let lock = layout.reach(nt, ls_src.as_slice(), ls_dst.as_slice(), lmark.as_slice());
     let wit = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), wmark.as_slice());
     let mc = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), mmark.as_slice());

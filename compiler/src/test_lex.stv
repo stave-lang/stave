@@ -8,6 +8,7 @@ import diag;
 import diag_lex;
 import lex;
 import source;
+import test_items;
 import test_kit;
 import text;
 import generated.terminals;
@@ -32,14 +33,18 @@ fn end_by_bytes(src: &[u8], j0: usize, ws: bool) -> usize {
 
 fn check_skips(lx: &lex.Lexer, src: &[u8], what: &str) {
     for j in 0..src.len() + 1 {
-        debug.assert(lx.idcont_end(src, j) == end_by_bytes(src, j, false) && lex.ident_end(src, j) == end_by_bytes(src, j, false), what);
+        debug.assert(lex.ident_end(src, j) == end_by_bytes(src, j, false), what);
         debug.assert(lx.skip_ws(src, j) == end_by_bytes(src, j, true), what);
     }
 }
 
 fn check_word(lx: &lex.Lexer, w: &[u8]) {
     if w.len() == 0 || !(is_id(w[0]) && !(w[0] >= 48 && w[0] <= 57)) { return; }
-    debug.assert(lx.keyword(w) == lx.keyword_scan(w), "keyword slot against the scan");
+    let mut want = lex.NO_KIND;
+    for id in 0..terminals.NTERM {
+        if !terminals.TERM_IS_CLASS[id] && lx.spelling(id).eq(w) { want = id as% u8; }
+    }
+    debug.assert(lx.keyword(w) == want, "keyword slot against the scan");
 }
 
 fn check_punct(lx: &lex.Lexer, src: &[u8]) {
@@ -61,11 +66,6 @@ fn random_bytes(seed: u64, n: usize, alphabet: &[u8]) -> vec.Vec<u8> {
         out.push(alphabet[(x % (alphabet.len() as u64)) as usize]);
     }
     return out;
-}
-
-test fn keyword_slots_hold_one_word() {
-    let lx = lex.Lexer.new();
-    debug.assert(lx.keyword_slots_shared() == 0, "no two fixed words share a slot");
 }
 
 test fn keywords_and_near_misses() {
@@ -263,5 +263,116 @@ test fn a_literal_open_at_the_end_of_the_file() {
         src.push(10);
         let (c2, s2, z2, _) = lexical(src.as_slice());
         debug.assert(c2.as_slice().eq(&[15u16]) && s2.as_slice().eq(&[8u32]) && z2.as_slice().eq(&[size]), "a raw newline is E0015 up to the newline");
+    }
+}
+
+fn check_lex(lx: &lex.Lexer, src: &[u8]) {
+    let mut t = lex.Tokens.new();
+    lx.lex_file(src, &mut t);
+    let n = t.kind.len() - 1;
+    let mut kinds = vec.Vec::<u8>.new();
+    let mut starts = vec.Vec::<u32>.new();
+    let bom = src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf;
+    let first = if bom then 3 else lex.shebang_end(src);
+    if t.stop.as_slice()[0] == lex.STOP_NONE {
+        lx.lex_kinds(&src[first..src.len()], false, &mut kinds, &mut starts);
+        debug.assert(kinds.as_slice().eq(&t.kind.as_slice()[0..n]), "the kinds of the tokens");
+        for i in 0..n { debug.assert(starts.as_slice()[i] as usize + first == t.start.as_slice()[i] as usize, "the starts of the tokens"); }
+    }
+    for k in 1..t.err_start.len() { debug.assert(t.err_start.as_slice()[k - 1] <= t.err_start.as_slice()[k], "errors by offset"); }
+    let (limit, _) = text.utf8_valid_up_to(src);
+    if limit == src.len() { return; }
+    debug.assert(t.stop.as_slice()[0] == lex.STOP_INVALID_UTF8 && t.start.as_slice()[n] as usize == limit, "an invalid byte stops the file");
+    if first > limit { return; }
+    lx.lex_kinds(&src[first..src.len()], false, &mut kinds, &mut starts);
+    debug.assert(n <= kinds.len(), "no token after the stop");
+    for i in 0..n { debug.assert(starts.as_slice()[i] as usize + first == t.start.as_slice()[i] as usize && kinds.as_slice()[i] == t.kind.as_slice()[i], "the tokens before the stop"); }
+    if n < kinds.len() { debug.assert(starts.as_slice()[n] as usize + first >= limit || lx.token_end(src, &[kinds.as_slice()[n]], &[starts.as_slice()[n] + first as% u32], 0) > limit, "every token that ends before the stop"); }
+}
+
+test fn blocks_against_the_scan() {
+    let lx = lex.Lexer.new();
+    let pieces = ["as", "as%", "as~", "f\"{a.b}\"", "f", "_", "_x", "struct", "structs", "a_name_that_is_longer_than_sixteen", "1.5e+3", "1.0", ".", "0", "0x1f_u8", "'a'", "'a ", "\"s\\\"t\"", "// c \"", "/", "/* x */", "<<%=", "..=", ".{", "(", ")", "@#", "\n", "    ", "\t", "\"open", "\r\n", "é", "\"é\""];
+    for k in 0..3000usize {
+        let mut v = vec.Vec::<u8>.new();
+        let picks = random_bytes(0x77 + k as u64 * 31, 1 + k % 90, &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]);
+        for i in 0..picks.len() {
+            v.extend_from_slice(mem.str_bytes(pieces[picks.as_slice()[i] as usize]));
+            if (k + i) % 3 != 0 { v.push(32); }
+        }
+        if k % 10 == 0 {
+            let at = v.len() * (k % 7) / 7;
+            v.as_mut_slice()[at] = 0xff;
+        }
+        check_lex(&lx, v.as_slice());
+    }
+    let mut any = vec.Vec::<u8>.new();
+    for b in 0usize..256 { any.push(b as% u8); }
+    for k in 0..2000usize {
+        let ascii = random_bytes(0x9191 + k as u64, k % 300, &any.as_slice()[0..128]);
+        check_lex(&lx, ascii.as_slice());
+        let r = random_bytes(0x4141 + k as u64, k % 200, any.as_slice());
+        check_lex(&lx, r.as_slice());
+    }
+}
+
+test fn utf8_check_at_every_offset() {
+    let seqs = ["é", "€", "😀"];
+    for pad in 0..140usize {
+        for k in 0usize..3 {
+            let mut v = vec.Vec::<u8>.new();
+            for _ in 0..pad { v.push(97); }
+            v.extend_from_slice(mem.str_bytes(seqs[k]));
+            let whole = v.len();
+            for _ in 0..70usize { v.push(98); }
+            let (ok, bad) = text.utf8_valid_up_to(v.as_slice());
+            debug.assert(ok == v.len() && bad == 0, "a valid text");
+            let (cut, len) = text.utf8_valid_up_to(&v.as_slice()[0..whole - 1]);
+            debug.assert(cut == pad && len == whole - 1 - pad, "a sequence cut short");
+            v.as_mut_slice()[pad] = 0x80;
+            let (at, one) = text.utf8_valid_up_to(v.as_slice());
+            debug.assert(at == pad && one == 1, "the first invalid byte");
+        }
+    }
+}
+
+test fn literals_of_every_length() {
+    let lx = lex.Lexer.new();
+    for n in 0..70usize {
+        for m in 0..6usize {
+            let mut v = vec.Vec::<u8>.new();
+            v.push(34);
+            for _ in 0..n { v.push(120); }
+            v.extend_from_slice(mem.str_bytes(["\"", "\\\"\" ", "\n\"", "\\\n x", "'\" y", ""][m]));
+            check_lex(&lx, v.as_slice());
+            let mut t = lex.Tokens.new();
+            lx.lex_file(v.as_slice(), &mut t);
+            let want = if m == 0 || m == 1 || m == 4 then terminals.T_STR_LIT else lex.KIND_ERROR;
+            debug.assert(t.kind.as_slice()[0] == want, "a literal or an open one");
+            let end = lx.token_end(v.as_slice(), t.kind.as_slice(), t.start.as_slice(), 0);
+            debug.assert(end == n + [2usize, 4, 1, 2, 3, 1][m], "where a literal ends");
+        }
+    }
+}
+
+test fn many_files_in_any_number_of_jobs() {
+    let lx = lex.Lexer.new();
+    let mut srcs = vec.Vec::<vec.Vec<u8>>.new();
+    let words = ["fn", "x", ".", "0", "1.5", "@", "\"s\"", "'a", "\"open\n", "// c\n", "{", "}"];
+    for n in 0..40usize {
+        for jobs in 1..5usize {
+            let set = test_items.set_of(srcs.as_slice());
+            let mut one = lex.Tokens.new();
+            for f in 0..set.files() { lx.lex_file(set.file(f), &mut one); }
+            let t = lex.build_jobs(&lx, &set, if jobs == 4 then 100 else jobs);
+            debug.assert(t.kind.as_slice().eq(one.kind.as_slice()) && t.start.as_slice().eq(one.start.as_slice()), "the tokens");
+            debug.assert(t.file_tok.as_slice().eq(one.file_tok.as_slice()) && t.stop.as_slice().eq(one.stop.as_slice()), "the files");
+            debug.assert(t.err_code.as_slice().eq(one.err_code.as_slice()) && t.err_start.as_slice().eq(one.err_start.as_slice()), "the errors");
+            debug.assert(t.err_end.as_slice().eq(one.err_end.as_slice()) && t.file_err.as_slice().eq(one.file_err.as_slice()), "their ends and files");
+        }
+        let mut v = test_items.random_words(n as u64 + 5, n * n % 37, &words);
+        if n % 9 == 4 { v.push(0xc0); }
+        if n % 5 == 0 { v.clear(); }
+        srcs.push(v);
     }
 }

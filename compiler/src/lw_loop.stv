@@ -590,7 +590,7 @@ impl lw.Lower {
         let mut cargs = mem.replace(&mut self.s_loop.cargs, vec.Vec::<u32>.new());
         cargs.clear();
         cargs.extend_from_slice(self.cargs.as_slice());
-        let ret = self.inst_sig(x, m_decl, cargs.as_slice());
+        let ret = self.call_sig(x, m_decl, cargs.as_slice());
         if !self.going() || ret == NONE {
             self.s_loop.cargs = cargs;
             self.pop_value();

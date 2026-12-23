@@ -3,6 +3,7 @@
 import image;
 import stub;
 import prims.hindex;
+import prims.sort;
 import prims.xxhash;
 import std.idx;
 import std.mem;
@@ -30,7 +31,7 @@ const PRODUCER: &str = "stave stage0";
 
 // code 1, DW_TAG_compile_unit, DW_CHILDREN_no; then (attribute, form): producer string, name
 // string, comp_dir string, stmt_list sec_offset, low_pc addr, high_pc data8 (a length); 0 0; 0.
-const ABBREV: [u8; 18] = [1, 0x11, 0, 0x25, 0x08, 0x03, 0x08, 0x1b, 0x08, 0x10, 0x17, 0x11, 0x01, 0x12, 0x07, 0, 0, 0];
+pub const ABBREV: [u8; 18] = [1, 0x11, 0, 0x25, 0x08, 0x03, 0x08, 0x1b, 0x08, 0x10, 0x17, 0x11, 0x01, 0x12, 0x07, 0, 0, 0];
 
 pub fn uleb(out: &mut vec.Vec<u8>, v: u64) {
     let mut x = v;
@@ -59,23 +60,21 @@ pub fn sleb(out: &mut vec.Vec<u8>, v: i64) {
 }
 
 // The bytes of s but its NULs (one would end the name early), then a NUL.
-fn cstr(out: &mut vec.Vec<u8>, s: &[u8]) {
-    for i in 0..s.len() {
-        if s[i] != 0 { out.push(s[i]); }
+pub fn cstr(out: &mut vec.Vec<u8>, s: &[u8]) {
+    if s.find_byte(0).is_none() {
+        out.extend_from_slice(s);
+    } else {
+        for i in 0..s.len() {
+            if s[i] != 0 { out.push(s[i]); }
+        }
     }
     out.push(0);
 }
 
 pub fn push32(out: &mut vec.Vec<u8>, v: u32) {
-    for i in 0..4u32 {
-        out.push((v >> (8 * i)) as% u8);
-    }
-}
-
-pub fn debug_abbrev() -> vec.Vec<u8> {
-    let mut v = vec.Vec::<u8>.new();
-    v.extend_from_slice(&ABBREV);
-    return v;
+    let mut w = [0u8; 16];
+    u32x4.splat(v).bitcast::<u8x16>().store(&mut w[0..16], 0);
+    out.extend_from_slice(&w[0..4]);
 }
 
 // `.debug_info`: one v5 compile unit over [low, low + len), line table at offset 0.
@@ -102,9 +101,31 @@ pub fn debug_info(cu_name: &[u8], comp_dir: &[u8], low: u64, len: u64) -> vec.Ve
 // `.debug_line` of img: `FileId(n)` is file entry n + 1; entry 0 (the v5 primary file) repeats
 // file 0, or is `cu_name` when there is no file (entry 1 must exist: the line program starts at
 // file 1). Directory 0 is `comp_dir`, then each distinct file directory in first-use order.
-// `funcs` are the function symbols in slot order, `addr` their slot addresses; `order` lists each
-// function's rows sorted by offset (stable), `order[lo..hi]` for the function whose rows are lo..hi.
-pub fn debug_line(img: &image.Image, funcs: &[u32], addr: &[u64], order: &[u32]) -> vec.Vec<u8> {
+pub fn debug_line(img: &image.Image, funcs: &[u32], addr: &[u64]) -> vec.Vec<u8> {
+    let prog = line_program(img, funcs, addr);
+    let mut out = line_start(img, prog.len());
+    out.extend_from_slice(prog.as_slice());
+    return out;
+}
+
+pub fn line_program(img: &image.Image, funcs: &[u32], addr: &[u64]) -> vec.Vec<u8> {
+    let mut prog = vec.Vec::<u8>.new();
+    for i in 0..funcs.len() {
+        let f = funcs[i] as usize;
+        let (lo, hi) = img.line_rows(f);
+        if lo < hi { sequence(&mut prog, img.part_of(f), lo, hi, addr[i], img.size(f)); }
+    }
+    return prog;
+}
+
+fn ascending(xs: &[u32]) -> bool {
+    for i in 1..xs.len() {
+        if xs[i] < xs[i - 1] { return false; }
+    }
+    return true;
+}
+
+pub fn line_start(img: &image.Image, prog: usize) -> vec.Vec<u8> {
     let nf = img.files();
     // directory of each file: 0 for comp_dir, else 1 + the index of the first file with that dir
     let mut first = vec.Vec::<u32>.new();
@@ -170,25 +191,18 @@ pub fn debug_line(img: &image.Image, funcs: &[u32], addr: &[u64], order: &[u32])
             uleb(&mut hdr, file_dir.as_slice()[f]);
         }
     }
-    let mut prog = vec.Vec::<u8>.new();
-    for i in 0..funcs.len() {
-        let (lo, hi) = img.rows(funcs[i] as usize);
-        if lo < hi { sequence(&mut prog, img, addr[i], img.size(funcs[i] as usize), &order[lo..hi]); }
-    }
-    let mut out = vec.Vec::<u8>.with_capacity(12 + hdr.len() + prog.len());
-    push32(&mut out, (8 + hdr.len() + prog.len()) as% u32);
+    let mut out = vec.Vec::<u8>.with_capacity(12 + hdr.len());
+    push32(&mut out, (8 + hdr.len() + prog) as% u32);
     out.push(5);
     out.push(0);
     out.push(8);
     out.push(0);
     push32(&mut out, hdr.len() as% u32);
     out.extend_from_slice(hdr.as_slice());
-    out.extend_from_slice(prog.as_slice());
     return out;
 }
 
-// One sequence: the function at addr of len bytes, its rows (ids of the row columns) by offset.
-fn sequence(out: &mut vec.Vec<u8>, img: &image.Image, addr: u64, len: u64, rows: &[u32]) {
+fn sequence(out: &mut vec.Vec<u8>, p: &image.Parts, lo: usize, hi: usize, addr: u64, len: u64) {
     out.push(0);
     out.push(9);
     out.push(DW_LNE_SET_ADDRESS);
@@ -197,11 +211,15 @@ fn sequence(out: &mut vec.Vec<u8>, img: &image.Image, addr: u64, len: u64, rows:
     let mut line: i64 = 1;
     let mut col: u64 = 0;
     let mut off: u64 = 0;
-    let offs = img.row_offsets();
-    for k in 0..rows.len() {
-        let w = rows[k] as usize;
-        let f = (img.row_file(w) as u64) + 1;
-        let c = img.row_col(w) as u64;
+    let offs = &p.w_off.as_slice()[lo..hi];
+    let files = &p.w_file.as_slice()[lo..hi];
+    let lines = &p.w_line.as_slice()[lo..hi];
+    let cols = &p.w_col.as_slice()[lo..hi];
+    let perm = if ascending(offs) then vec.Vec::<u32>.new() else sort.sort_perm(offs);
+    for k in 0..offs.len() {
+        let w = if perm.len() == 0 then k else perm[k] as usize;
+        let f = (files[w] as u64) + 1;
+        let c = cols[w] as u64;
         if f != file {
             out.push(DW_LNS_SET_FILE);
             uleb(out, f);
@@ -214,7 +232,7 @@ fn sequence(out: &mut vec.Vec<u8>, img: &image.Image, addr: u64, len: u64, rows:
         }
         let o = offs[w] as u64;
         let da = if o > off then o - off else 0;
-        let mut dl = (img.row_line(w) as i64) - line;
+        let mut dl = (lines[w] as i64) - line;
         if dl < LINE_BASE || dl >= LINE_BASE + (LINE_RANGE as% i64) {
             out.push(DW_LNS_ADVANCE_LINE);
             sleb(out, dl);
@@ -234,7 +252,7 @@ fn sequence(out: &mut vec.Vec<u8>, img: &image.Image, addr: u64, len: u64, rows:
             }
             out.push(DW_LNS_COPY);
         }
-        line = img.row_line(w) as i64;
+        line = lines[w] as i64;
         off = off + da;
     }
     if len > off {

@@ -147,6 +147,20 @@ pub unsafe(..) fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new
 Sized deallocation (no headers); `alignment` a power of two; size 0 → a dangling aligned pointer.
 `try_alloc` / `try_realloc` (std's `try_` methods) return null where `alloc` / `realloc` panic
 `OutOfMemory`; a failed `try_realloc` leaves its block unchanged.
+
+| Request | Served by |
+|---|---|
+| up to 32 KiB, alignment up to 4096 | one of 23 size classes (16 B to 32 KiB, powers of two and 1.5x between), cut from 64 KiB slabs of 4 MiB chunks; a cache per thread, shared lists under `state.alloc_lock` |
+| up to 256 KiB, alignment up to 4096 | one of 6 more classes (48 KiB to 256 KiB). Each block is a mapping of its class's size: up to a third more address space than asked, no memory for an untouched tail. A freed block goes to a shared list under `state.medium_lock` while the lists hold at most 8 MiB together, else back to the kernel |
+| above, or a wider alignment | a mapping of its own, unmapped by `free` |
+
+`realloc` inside a class returns the same pointer. Between two classes it copies; between two
+mappings, one of them above 256 KiB, it is one `mremap`. When the kernel refuses a mapping, here or
+for a thread's stack, the free blocks of the 48 KiB to 256 KiB lists go back to it (`trim`) and the
+request is tried once more, so a free block never makes an allocation or a thread start fail.
+`mapped()` counts the bytes mapped for chunks and for blocks above 32 KiB, the free ones on the
+lists included.
+
 `alloc` and `realloc` are derived: `try_alloc` / `try_realloc` plus the `OutOfMemory` trap.
 Planned: `allocator my.alloc;` provides only the fallible forms and `free` (`try_alloc`,
 `try_realloc`, `free`, the signatures above) and the compiler binds `runtime.alloc`'s calls of
@@ -166,7 +180,8 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
   table.
 - **Threads**: main runs on the start thread, switched onto its own mmap'd stack by
   `call_on_stack` (id 0, not in the registry). Other threads: runtime/thread.stv header. The
-  allocator's shared lists are guarded by one futex lock (`state.alloc_lock`); `panicking` is
+  allocator's shared lists are guarded by two futex locks (`state.alloc_lock`, `state.medium_lock`; the
+  second may be taken while the first is held, never the reverse); `panicking` is
   process-wide (a second concurrent panic sleeps until the first report's exit). Each thread's id,
   user site, and error trace are in its own `state.Block`, found through the thread pointer
   (contracts/intrinsics.md "Thread pointer"): main's in `STATE`, set first by `start.entry`; a

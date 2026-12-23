@@ -1,0 +1,173 @@
+import bytes;
+import canon;
+import load;
+import model;
+import print;
+import read;
+import test_scramble;
+import witness;
+import wremove;
+import std.debug;
+import std.vec;
+
+fn loaded(groups: u32) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 bool\ntype t2 ref mut t0\n");
+    for k in 0..groups {
+        let f = 4 * k;
+        test_scramble.put(&mut o, &["fn @", ""], f);
+        test_scramble.put(&mut o, &[" m.put", "(t2, t0) {\nb0(%0: t2, %1: t0):\n  store () %0 %1\n  store () %0 7\n  store () %0 ", "\n  ret\n}\n"], k);
+        test_scramble.put(&mut o, &["fn @", " m.ext", "(t0) -> t0 symbol \"ext", "\"\n"], f + 1);
+        test_scramble.put(&mut o, &["fn @", ""], f + 2);
+        test_scramble.put(&mut o, &[" m.call", "(t2, t0) -> t0 {\nb0(%0: t2, %1: t0):\n  call () @"], k);
+        test_scramble.put(&mut o, &["", " %0 %1\n  %2 = eq t1 %1 7\n  cbr %2 b1() b2(%1, 7)\nb1():\n  ret %1\nb2(%3: t0, %4: t0):\n  %5 = add.wrap t0 %3 %4\n  %6 = lt t1 %5 1000\n  cbr %6 b2(%5, 7) b1()\n}\n"], f);
+        test_scramble.put(&mut o, &["fn @", " m.stop() {\nb0():\n  panic.assert ()\n  unreachable\n}\n"], f + 3);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "the module loads");
+    return ld;
+}
+
+fn columns(m: &model.Module) -> vec.Vec<u64> {
+    let mut o = vec.Vec::<u64>.new();
+    let words = [m.fn_blk_lo.as_slice(), m.fn_blk_n.as_slice(), m.fn_val_lo.as_slice(), m.fn_val_n.as_slice(), m.fn_const_lo.as_slice(), m.fn_const_n.as_slice(), m.blk_val_lo.as_slice(), m.blk_param_n.as_slice(), m.blk_ins_lo.as_slice(), m.blk_ins_n.as_slice(), m.blk_topnd.as_slice(), m.blk_tgt_lo.as_slice(), m.blk_tgt_n.as_slice(), m.val_ty.as_slice(), m.ins_intr.as_slice(), m.ins_ty.as_slice(), m.ins_res.as_slice(), m.ins_opnd_lo.as_slice(), m.ins_opnd_n.as_slice(), m.ins_site.as_slice(), m.opnd_id.as_slice(), m.tgt_blk.as_slice(), m.tgt_opnd_lo.as_slice(), m.tgt_opnd_n.as_slice(), m.tgt_case.as_slice()];
+    for c in 0..words.len() {
+        o.push(words[c].len() as u64);
+        for i in 0..words[c].len() { o.push(words[c][i] as u64); }
+    }
+    let small = [m.blk_tkind.as_slice(), m.opnd_kind.as_slice(), m.const_kind.as_slice()];
+    for c in 0..small.len() {
+        o.push(small[c].len() as u64);
+        for i in 0..small[c].len() { o.push(small[c][i] as u64); }
+    }
+    for i in 0..m.ins_op.len() { o.push(m.ins_op.as_slice()[i] as u64); }
+    o.extend_from_slice(m.const_bits.as_slice());
+    return o;
+}
+
+fn cuts(m: &model.Module, n: usize) -> vec.Vec<usize> {
+    return m.fn_runs(n);
+}
+
+test fn joined_runs_are_the_bodies_appended_one_by_one() {
+    let groups = [0u32, 1, 9];
+    for g in 0..groups.len() {
+        let mut ld = loaded(groups[g]);
+        canon.canon(&mut ld.m);
+        let mut one = model.Module.new();
+        for f in 0..ld.m.fns() {
+            debug.assert(one.add_body(&ld.m, f), "a canonical body lies in print order");
+        }
+        let want = columns(&one);
+        debug.assert(want.as_slice().eq(columns(&ld.m).as_slice()), "appended in fn order, canonical bodies are the module's own columns");
+        for n in 1usize..40 {
+            let cs = cuts(&ld.m, n);
+            let o = model.gather(canon.split(&ld.m, cs.as_slice()));
+            debug.assert(columns(&o).as_slice().eq(want.as_slice()), "any number of runs joins to the same columns");
+        }
+    }
+    let mut none = vec.Vec::<model.Module>.new();
+    none.push(model.Module.new());
+    none.push(model.Module.new());
+    let o = model.gather(none);
+    debug.assert(o.fn_blk_lo.len() == 0 && o.ins_op.len() == 0, "runs without fns join to none");
+}
+
+test fn rows_grown_and_cut_leave_the_bodies_before_them() {
+    let ld = loaded(2);
+    let mut o = model.Module.new();
+    debug.assert(o.add_body(&ld.m, 0), "a loaded body lies in print order");
+    let want = columns(&o);
+    let at = o.mark();
+    debug.assert(o.add_body(&ld.m, 2), "a loaded body lies in print order");
+    o.truncate_bodies(&at);
+    debug.assert(columns(&o).as_slice().eq(want.as_slice()), "a body cut off takes its rows only");
+    o.grow_bodies(&model.Mark.{ n: [0, 1, 2, 3, 4, 5, 6] });
+    let end = o.mark();
+    for g in 0..end.n.len() {
+        debug.assert(end.n[g] == at.n[g] + (if g == 0 then 0 else g), "every column grows by its rows");
+    }
+    o.truncate_bodies(&at);
+    debug.assert(columns(&o).as_slice().eq(want.as_slice()), "grown rows are cut off");
+    o.clear_bodies();
+    debug.assert(o.mark().n[model.G_FN] == 0 && o.ins_op.len() == 0, "no body is left");
+}
+
+test fn canon_in_runs_is_canon_in_one() {
+    let mut ld = loaded(7);
+    let _ = canon.canon_in(&mut ld.m, 1);
+    let want = print.print(&ld.m);
+    let cols = columns(&ld.m);
+    let runs = [1usize, 2, 5, 100];
+    for seed in 1u64..5 {
+        for k in 0..runs.len() {
+            let mut lx = loaded(7);
+            test_scramble.scramble(&mut lx.m, seed);
+            let _ = canon.canon_in(&mut lx.m, runs[k]);
+            debug.assert(print.print(&lx.m).as_slice().eq(want.as_slice()), "a scrambled module in any number of runs");
+            debug.assert(columns(&lx.m).as_slice().eq(cols.as_slice()), "the same columns");
+        }
+    }
+}
+
+fn checked(func: u32, insts: &[u32], entry: &[u32], safe: &[u32], calls: &[u32]) -> witness.Checked {
+    let mut c = witness.Checked.{ func: func, insts: vec.Vec::<u32>.new(), jumps: vec.Vec::<u32>.new(), refuted: vec.Vec::<u32>.new(), entry: vec.Vec::<u32>.new(), safe: vec.Vec::<u32>.new(), calls: vec.Vec::<u32>.new(), call_refuted: vec.Vec::<u32>.new(), has_sum: false, pre_ak: vec.Vec::<u8>.new(), pre_ai: vec.Vec::<u32>.new(), pre_bk: vec.Vec::<u8>.new(), pre_bi: vec.Vec::<u32>.new(), pre_whi: vec.Vec::<u64>.new(), pre_wlo: vec.Vec::<u64>.new(), pre_entry: vec.Vec::<u32>.new(), post_ak: vec.Vec::<u8>.new(), post_ai: vec.Vec::<u32>.new(), post_bk: vec.Vec::<u8>.new(), post_bi: vec.Vec::<u32>.new(), post_whi: vec.Vec::<u64>.new(), post_wlo: vec.Vec::<u64>.new(), set: 1 };
+    c.insts.extend_from_slice(insts);
+    c.entry.extend_from_slice(entry);
+    c.safe.extend_from_slice(safe);
+    c.calls.extend_from_slice(calls);
+    return c;
+}
+
+fn removed(whole: bool, n: usize) -> vec.Vec<u8> {
+    let groups: u32 = 9;
+    let none: [u32; 0] = [];
+    let mut ld = loaded(groups);
+    let mut cs = vec.Vec::<witness.Checked>.new();
+    for k in 0..groups {
+        if k % 3 == 2 { continue; }
+        cs.push(checked(4 * (groups - 1 - k), &[1u32], &[2u32], &[0u32], &none));
+        if k % 2 == 0 { cs.push(checked(4 * (groups - 1 - k) + 2, &none, &none, &none, &[0u32])); }
+    }
+    let r = wremove.remove_in(&mut ld.m, cs.as_slice(), whole, n);
+    debug.assert(r.refused == model.NONE && r.unchecked_from.len() > 1, "accepted, with unchecked entries");
+    debug.assert(r.entry_quiet.rows() == r.entry_fn.len(), "one quiet row per entry");
+    let mut o = vec.Vec::<u8>.new();
+    let lists = [r.unchecked_from.as_slice(), r.unchecked_to.as_slice(), r.proved_caller.as_slice(), r.proved_callee.as_slice(), r.entry_fn.as_slice()];
+    for c in 0..lists.len() {
+        o.push(10);
+        for i in 0..lists[c].len() {
+            bytes.push_u32(&mut o, lists[c][i]);
+            o.push(32);
+        }
+    }
+    for q in 0..r.entry_quiet.rows() {
+        o.push(10);
+        let row = r.entry_quiet.row(q);
+        for i in 0..row.len() {
+            bytes.push_u32(&mut o, row[i]);
+            o.push(32);
+        }
+    }
+    o.push(10);
+    for f in 0..r.edited.len() { o.push(if r.edited.as_slice()[f] then 49 else 48); }
+    let mut edited = vec.Vec::<bool>.new();
+    edited.extend_from_slice(r.edited.as_slice());
+    let e = canon.edits_new(edited);
+    let _ = canon.restore_in(&mut ld.m, &e, n);
+    o.extend_from_slice(print.print(&ld.m).as_slice());
+    let _ = canon.canon_in(&mut ld.m, 1);
+    o.extend_from_slice(print.print(&ld.m).as_slice());
+    return o;
+}
+
+test fn checks_removed_in_runs_are_removed_as_in_one() {
+    let both = [false, true];
+    for w in 0..both.len() {
+        let one = removed(both[w], 1);
+        let runs = [2usize, 7, 100];
+        for k in 0..runs.len() {
+            debug.assert(removed(both[w], runs[k]).as_slice().eq(one.as_slice()), "the same module, clones, and quiet rows in any number of runs");
+        }
+    }
+}

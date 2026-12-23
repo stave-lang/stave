@@ -1,15 +1,3 @@
-// The job driver of lowering (`lw`), stage0's rounds as one queue: the roots, then every job
-// in index order, each to its end before the next begins; then the module's assembly. Only
-// this file knows the queue.
-//
-// Order. stage0 lowers a round of jobs at once, then looks up the requests of each in job
-// order, appending the new ones; one FIFO queue makes the same list: job j is lowered to its
-// end, then its requests (the bodies record them, every arm walked, in the order made) are
-// looked up in order and the new ones appended with j as parent (`look_up`). Only the request
-// lookup makes jobs after the roots: a job that is not lowered keeps no request. The printed
-// fn order is not this one: assembly sorts the instance jobs (stably, in job order) by decl
-// and arguments, then the glue jobs by type.
-//
 // A job's kind, as stage0 decides it: drop glue; a fn the target does not build, its code a
 // trap where its params and return can be passed, else declared only; a `dispatch` fn, its
 // plan body; a fn without a checked body, an import, or an intrinsic, declared only (a header
@@ -18,6 +6,7 @@ import decls;
 import inst;
 import lw;
 import lw_job_st;
+import lw_par;
 import mono;
 import sigs;
 import tc_facts;
@@ -47,6 +36,8 @@ impl lw.Lower {
         let rel = self.s_mono.release;
         let tests = self.s_mono.tests;
         let entries_only = self.s_mono.entries_only;
+        let workers = self.s_mono.workers;
+        let per_worker = self.s_mono.per_worker;
         while self.frames() > 0 {
             self.pop_frame();
         }
@@ -63,9 +54,12 @@ impl lw.Lower {
         self.st_decl.clear();
         self.st_of = col.filled(n_decls, NONE);
         self.s_mono.reset();
+        self.s_place.reset_sigs();
         self.s_mono.release = rel;
         self.s_mono.tests = tests;
         self.s_mono.entries_only = entries_only;
+        self.s_mono.workers = workers;
+        self.s_mono.per_worker = per_worker;
         self.s_emit.reset();
         self.s_emit.fin.clear();
         self.gpu_kernels.clear();
@@ -112,28 +106,47 @@ impl lw.Lower {
         return self.lower_jobs(x, m);
     }
 
-    // Lowers every job in index order, each followed by the look-up of its requests, then
-    // assembles m. False as for `lower_all`.
     pub fn lower_jobs(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
-        let mut j: usize = 0;
-        while j < self.jobs.len() {
-            if !self.lower_job(x, m, j) { return false; }
-            self.look_up(x, j);
-            if self.state == lw.S_INTERNAL { return false; }
-            j = j + 1;
-        }
+        if !self.lower_rounds(x, m) { return false; }
         self.begin_assembly();
         self.assemble(x, m);
         return self.end_assembly();
     }
 
+    pub fn lower_rounds(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
+        let mut pool = lw_par.pool();
+        let mut lo: usize = 0;
+        while lo < self.jobs.len() {
+            let hi = self.jobs.len();
+            for j in lo..hi {
+                self.ask_features(x, j);
+            }
+            let fit = (hi - lo) / self.s_mono.per_worker;
+            let workers = if fit < self.s_mono.workers then fit else self.s_mono.workers;
+            if workers > 1 {
+                if !pool.round(x, self, m, lo, hi, workers) { return false; }
+            } else if pool.started() {
+                for j in lo..hi {
+                    if !pool.alone(x, self, m, j) { return false; }
+                }
+            } else {
+                for j in lo..hi {
+                    if !self.lower_job(x, m, j) { return false; }
+                    self.look_up(x, j);
+                    if self.state == lw.S_INTERNAL { return false; }
+                }
+            }
+            lo = hi;
+        }
+        pool.finish(m);
+        return true;
+    }
+
     // Lowers job j to its end, by its kind (the head comment). False as for `lower_all`.
     pub fn lower_job(&mut self, x: &lw.In, m: &mut model.Module, j: usize) -> bool {
         self.reset_job(x, j);
-        let ref0 = self.tab.refused;
-        let feats = self.features(x, j);
-        self.feats = feats;
-        self.jobs.feat.as_mut_slice()[j] = feats;
+        self.feats = self.features(x, j);
+        let ref0 = self.tab.refused - self.jobs.feat_ref.as_slice()[j];
         if !self.going() { return self.finish_job(j, lw_job_st.D_LOWERED, ref0); }
         if self.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
             self.push_glue(self.jobs.ty.as_slice()[j]);

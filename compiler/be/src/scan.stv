@@ -1,0 +1,220 @@
+import link;
+import ir.generated.ir_text_terminals as tk;
+import ir.canon;
+import ir.intrinsics;
+import ir.known;
+import ir.model;
+import ir.types;
+import prims.col;
+import prims.ragged;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+pub const MIN_PAR_INSTS: usize = 65536;
+const RUNS_PER_WORKER: usize = 2;
+
+pub const H_IND: u8 = 1;
+pub const H_UNTYPED: u8 = 2;
+pub const H_FOREIGN: u8 = 4;
+pub const H_CONTEXT: u8 = 8;
+pub const H_FMA: u8 = 16;
+pub const H_COMPRESS: u8 = 32;
+pub const H_DL_OPEN: u8 = 64;
+
+pub struct Scan {
+    has: vec.Vec<u8>,
+    pub bodiless: vec.Vec<u32>,
+    pub direct: ragged.Ragged<u32>,
+    pub vtys: ragged.Ragged<u32>,
+    pub made: vec.Vec<bool>,
+    pub values: ragged.Ragged<u32>,
+}
+
+struct Names {
+    has: vec.Vec<u8>,
+    calls: vec.Vec<u32>,
+}
+
+struct Run {
+    lo: usize,
+    hi: usize,
+    s: Scan,
+}
+
+fn intr_bits(name: &[u8]) -> u8 {
+    if name.eq(mem.str_bytes("dl_open")) { return H_DL_OPEN; }
+    if name.eq(mem.str_bytes("thread_block")) || name.eq(mem.str_bytes("call_on_host")) || name.eq(mem.str_bytes("lib_resume")) { return H_CONTEXT; }
+    if intrinsics.is_wasm(name) { return 0; }
+    if intrinsics.row(name) == NONE || name.starts_with(mem.str_bytes("ccall")) { return H_FOREIGN; }
+    return 0;
+}
+
+impl Names {
+    fn of(m: &model.Module) -> Names {
+        let kt = known.Table.new();
+        let mut n = Names.{ has: vec.Vec::<u8>.new(), calls: vec.Vec::<u32>.new() };
+        for r in 0..m.intr.rows() {
+            let name = m.intr.row(r);
+            let to = if name.eq(mem.str_bytes("cpu_init")) then "runtime.cpu.init" else if name.eq(mem.str_bytes("copy_bytes")) then "std.slice.copy_raw" else if name.eq(mem.str_bytes("fill_bytes")) then "std.slice.fill_raw" else "";
+            n.calls.push(if to.len() == 0 then NONE else link.known_body(m, &kt, to));
+            n.has.push(if to.len() == 0 then intr_bits(name) else 0);
+        }
+        return n;
+    }
+}
+
+pub fn of(m: &model.Module) -> Scan {
+    if m.ins_op.len() < MIN_PAR_INSTS { return over(m, &[0usize, m.fns()]); }
+    return over(m, m.fn_runs(thread.workers() * RUNS_PER_WORKER).as_slice());
+}
+
+pub fn over(m: &model.Module, cuts: &[usize]) -> Scan {
+    let names = Names.of(m);
+    let mut runs = vec.Vec::<Run>.with_capacity(cuts.len() - 1);
+    for k in 1..cuts.len() {
+        runs.push(Run.{ lo: cuts[k - 1], hi: cuts[k], s: Scan.new() });
+    }
+    if runs.len() == 1 {
+        runs[0].walk(m, &names);
+    } else {
+        thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut Run) { r.walk(m, &names); });
+    }
+    let mut s = Scan.new();
+    s.made = col.filled(m.fns(), false);
+    for k in 0..runs.len() {
+        let r = &runs[k];
+        s.has.extend_from_slice(r.s.has.as_slice());
+        s.bodiless.extend_from_slice(r.s.bodiless.as_slice());
+        s.direct.append_rows(&r.s.direct.offsets()[1..r.s.direct.rows() + 1], r.s.direct.data());
+        s.vtys.append_rows(&r.s.vtys.offsets()[1..r.s.vtys.rows() + 1], r.s.vtys.data());
+        s.values.append_rows(&r.s.values.offsets()[1..r.s.values.rows() + 1], r.s.values.data());
+        for v in r.s.values.data() {
+            s.made[*v as usize] = true;
+        }
+    }
+    return s;
+}
+
+impl Scan {
+    fn new() -> Scan {
+        return Scan.{ has: vec.Vec::<u8>.new(), bodiless: vec.Vec::<u32>.new(), direct: ragged.Ragged::<u32>.new(), vtys: ragged.Ragged::<u32>.new(), made: vec.Vec::<bool>.new(), values: ragged.Ragged::<u32>.new() };
+    }
+
+    pub fn is(&self, f: usize, bits: u8) -> bool {
+        return self.has[f] & bits != 0;
+    }
+
+    pub fn any(&self, bits: u8) -> bool {
+        for h in &self.has {
+            if *h & bits != 0 { return true; }
+        }
+        return false;
+    }
+
+    pub fn opens_library(&self, m: &model.Module) -> bool {
+        for f in 0..self.has.len() {
+            if self.is(f, H_DL_OPEN) && reaches_dl_open(m, f) { return true; }
+        }
+        return false;
+    }
+}
+
+fn reaches_dl_open(m: &model.Module, f: usize) -> bool {
+    let blo = m.fn_blk_lo[f] as usize;
+    let nb = m.fn_blk_n[f] as usize;
+    let reach = canon.reached(m, blo, nb);
+    for b in 0..nb {
+        if !reach[b] { continue; }
+        let lo = m.blk_ins_lo[blo + b] as usize;
+        for i in lo..lo + m.blk_ins_n[blo + b] as usize {
+            if m.ins_op[i] == tk.IR_T_INTR && m.intr.row(m.ins_intr[i] as usize).eq(mem.str_bytes("dl_open")) { return true; }
+        }
+    }
+    return false;
+}
+
+impl Run {
+    fn walk(&mut self, m: &model.Module, names: &Names) {
+        for f in self.lo..self.hi {
+            let mut has: u8 = 0;
+            let mut bodiless = NONE;
+            if m.has_body(f) { self.body(m, names, f, &mut has, &mut bodiless); }
+            self.s.has.push(has);
+            self.s.bodiless.push(bodiless);
+            self.s.direct.end_row();
+            self.s.vtys.end_row();
+            self.s.values.end_row();
+        }
+    }
+
+    fn body(&mut self, m: &model.Module, names: &Names, f: usize, has: &mut u8, bodiless: &mut u32) {
+        let ops = m.ins_op.as_slice();
+        let opnd_lo = m.ins_opnd_lo.as_slice();
+        let opnd_n = m.ins_opnd_n.as_slice();
+        let kinds = m.opnd_kind.as_slice();
+        let ids = m.opnd_id.as_slice();
+        let vlo = m.fn_val_lo[f] as usize;
+        let blo = m.fn_blk_lo[f] as usize;
+        for b in blo..blo + m.fn_blk_n[f] as usize {
+            let il = m.blk_ins_lo[b] as usize;
+            for i in il..il + m.blk_ins_n[b] as usize {
+                let op = ops[i];
+                let ol = opnd_lo[i] as usize;
+                let on = opnd_n[i] as usize;
+                let mut named: usize = 0;
+                if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+                    if on > 0 && kinds[ol] == model.O_FUNC {
+                        let g = ids[ol];
+                        let gi = g as usize;
+                        // an import runs C code on this stack: no frame size is known for it
+                        if gi < m.fns() && !m.has_body(gi) && m.fn_flags[gi] & model.F_SYMBOL != 0 { *has = *has | H_FOREIGN; }
+                        self.s.direct.push(g);
+                        note_bodiless(m, g, bodiless);
+                        named = 1;
+                    } else if op == tk.IR_T_CALL_DOT_IND {
+                        *has = *has | H_IND;
+                        let t = if on > 0 && kinds[ol] == model.O_VALUE then m.val_ty[vlo + ids[ol] as usize] else NONE;
+                        if t != NONE && m.types.tag_of(t) == types.TK_FN {
+                            self.s.vtys.push(t);
+                        } else {
+                            *has = *has | H_UNTYPED;
+                        }
+                    }
+                } else if op == tk.IR_T_INTR {
+                    let r = m.ins_intr[i] as usize;
+                    *has = *has | names.has[r];
+                    if names.calls[r] != NONE { self.s.direct.push(names.calls[r]); }
+                } else if op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA {
+                    *has = *has | H_FMA;
+                } else if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
+                    *has = *has | H_COMPRESS;
+                }
+                self.made(m, ol + named, ol + on, bodiless);
+            }
+            let top = m.blk_topnd[b];
+            if top != NONE { self.made(m, top as usize, top as usize + 1, bodiless); }
+            let tl = m.blk_tgt_lo[b] as usize;
+            for t in tl..tl + m.blk_tgt_n[b] as usize {
+                let ol = m.tgt_opnd_lo[t] as usize;
+                self.made(m, ol, ol + m.tgt_opnd_n[t] as usize, bodiless);
+            }
+        }
+    }
+
+    fn made(&mut self, m: &model.Module, lo: usize, hi: usize, bodiless: &mut u32) {
+        let kinds = m.opnd_kind.as_slice();
+        for o in lo..hi {
+            if kinds[o] != model.O_FUNC { continue; }
+            let g = m.opnd_id[o];
+            if (g as usize) < m.fns() { self.s.values.push(g); }
+            note_bodiless(m, g, bodiless);
+        }
+    }
+}
+
+fn note_bodiless(m: &model.Module, g: u32, bodiless: &mut u32) {
+    if *bodiless == NONE && ((g as usize) >= m.fns() || !m.has_body(g as usize)) { *bodiless = g; }
+}

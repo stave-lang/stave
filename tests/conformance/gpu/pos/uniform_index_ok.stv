@@ -1,0 +1,54 @@
+//~ CHECK-ONLY
+import std.gpu;
+
+fn half(v: u32) -> Option<u32> {
+    if v > 3 { return Option.None; }
+    return Option.Some(v);
+}
+
+fn tried(t: &gpu.Thread1, v: u32) -> Option<u32> {
+    let w = half(v)?;
+    let _ = gpu.block_reduce_add(t, w);
+    return Option.Some(w);
+}
+
+fn put(a: &mut [u32], k: usize) {
+    a[k] = 5;
+}
+
+kernel fn k_match(t: gpu.Thread1, n: u32, x: gpu.In<u32>) {
+    let v = x[t.global()];
+    match n { 0 => { let _ = gpu.block_reduce_add(&t, v); } _ => {} }
+    let _ = v;
+    match n { 1 | 2 => { let _ = gpu.block_reduce_add(&t, v); } _ => {} }
+    let w = match n { 0 if n < 3 => 1u32, _ => 2 };
+    if w > 1 { let _ = gpu.block_reduce_add(&t, v); }
+    match n { 7 => { return; } _ => {} }
+    let _ = gpu.block_reduce_add(&t, v);
+}
+
+kernel fn k_rejoin(t: gpu.Thread1, n: u32) {
+    let i = t.local();
+    match n {
+        7 | 8 => { let _ = gpu.block_reduce_add(&t, 1u32); }
+        _ => { match i { 3 | 4 => {} _ => {} } }
+    }
+    if n > 1 {
+        match i { 1 | 2 => {} _ => {} }
+        let _ = gpu.block_reduce_add(&t, 1u32);
+    }
+    let _ = gpu.block_reduce_add(&t, 1u32);
+}
+
+kernel fn k_index(t: gpu.Thread1, n: usize, x: gpu.In<u32>) {
+    let v = x[t.global()];
+    let mut a = [1u32, 2, 3, 4];
+    a[n % 4] = 9;
+    put(&mut a, n % 4);
+    let q = &mut a[n % 2];
+    *q = 1;
+    if a[1] > 1 && x[n] > 2 { let _ = gpu.block_reduce_add(&t, v); }
+    let _ = tried(&t, x[0]);
+}
+
+fn main() {}

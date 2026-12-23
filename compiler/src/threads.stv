@@ -36,6 +36,7 @@ import tc_rows;
 import tc_traits;
 import unsafety;
 import ir.types;
+import prims.search;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -68,6 +69,7 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
     let mut q = Asked.{ d: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), tr: vec.Vec::<u32>.new(), tok: vec.Vec::<u32>.new(), bind: vec.Vec::<u32>.new(), sync: vec.Vec::<bool>.new() };
     let send = tc.tq.tr.lang.send;
     let sync = tc.tq.tr.lang.sync;
+    let (rows, toks) = rows_of(&tc.fx, join, pf, pfm);
     for dd in 0..ds.decls() {
         let b = unsafety.body_of(tc, ds, tree, dd as% u32);
         if b.d == NONE || tc.fx.body.as_slice()[dd] & (tc_facts.B_ERROR | tc_facts.B_UNKNOWN) != 0 { continue; }
@@ -75,16 +77,14 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
         for k in clo..chi {
             if cp.kind.as_slice()[k] == captures.CK_SPAWN { ask(&mut q, tc, cp, k, SENT, b.d, send, sync); }
         }
-        if join == NONE && pf == NONE && pfm == NONE { continue; }
-        let (rlo, rhi) = unsafety.steps(&tc.fx, b);
-        for x in rlo..rhi {
-            let tok = tc.fx.tok.as_slice()[x];
+        for r in search.lower_bound(toks.as_slice(), b.a)..search.lower_bound(toks.as_slice(), b.z) {
+            let x = rows[r] as usize;
+            let tok = toks[r];
             let c = tc.fx.decl.as_slice()[x];
-            if tc.fx.d.as_slice()[x] != b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_FN || consteval.tk(t, tok) != terminals.T_L_PAREN || c == NONE { continue; }
+            if tc.fx.d.as_slice()[x] != b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_FN || consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
             // the argument positions checked: `join` its first two, `par_for` its third,
             // `par_for_mut` its second
-            let (i0, i1, cross, callee) = if c == join then (0usize, 2usize, SENT, "`thread.join`") else if c == pf then (2usize, 3usize, SHARED, "`thread.par_for`") else if c == pfm then (1usize, 2usize, SHARED, "`thread.par_for_mut`") else (0usize, 0usize, SENT, "");
-            if i1 == 0 { continue; }
+            let (i0, i1, cross, callee) = if c == join then (0usize, 2usize, SENT, "`thread.join`") else if c == pf then (2usize, 3usize, SHARED, "`thread.par_for`") else (1usize, 2usize, SHARED, "`thread.par_for_mut`");
             let args = unsafety.args_at(tree, b, tok);
             if args == NONE { continue; }
             let ks = tree.kids.row(args as usize);
@@ -105,6 +105,31 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
         }
     }
     answer(d, tc, sg, ds, nm, lx, set, t, tree, &q);
+}
+
+fn rows_of(fx: &tc_facts.Facts, a: u32, b: u32, c: u32) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut rows = vec.Vec::<u32>.new();
+    let mut toks = vec.Vec::<u32>.new();
+    if a == NONE && b == NONE && c == NONE { return (rows, toks); }
+    let (va, vb, vc) = (u32x4.splat(a), u32x4.splat(b), u32x4.splat(c));
+    let xs = fx.decl.as_slice();
+    let mut i: usize = 0;
+    while i + 4 <= xs.len() {
+        let v = u32x4.load(xs, i);
+        if ((v == va) | (v == vb) | (v == vc)).to_bits() != 0 {
+            for k in i..i + 4 { keep(fx, k, a, b, c, &mut rows, &mut toks); }
+        }
+        i = i + 4;
+    }
+    for k in i..xs.len() { keep(fx, k, a, b, c, &mut rows, &mut toks); }
+    return (rows, toks);
+}
+
+fn keep(fx: &tc_facts.Facts, k: usize, a: u32, b: u32, c: u32, rows: &mut vec.Vec<u32>, toks: &mut vec.Vec<u32>) {
+    let x = fx.decl[k];
+    if x == NONE || (x != a && x != b && x != c) { return; }
+    rows.push(k as% u32);
+    toks.push(fx.tok[k]);
 }
 
 // The decl of `std.thread.<name>` (NONE: none).

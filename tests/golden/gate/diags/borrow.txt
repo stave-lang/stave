@@ -3188,6 +3188,27 @@ rank_fn_value.stv:23:13: error[E1405]: `main.main` acquires `Mutex<u32, 1>` (ran
   rank_fn_value.stv:21:9: `MutexGuard<u32, 5>` held from here
   rank_fn_value.stv:9:16: call on the way
   fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 5, or take two mutexes of one rank together with `sync.lock_pair`
+=== conformance/borrow/rank_fn_value_parts.stv
+rank_fn_value_parts.stv:16:5: error[E1405]: `main.field` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order
+  rank_fn_value_parts.stv:16:5: acquires rank 1 here
+  rank_fn_value_parts.stv:13:9: `MutexGuard<u32, 2>` held from here
+  rank_fn_value_parts.stv:8:15: call on the way
+  fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`
+rank_fn_value_parts.stv:24:5: error[E1405]: `main.again` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order
+  rank_fn_value_parts.stv:24:5: acquires rank 1 here
+  rank_fn_value_parts.stv:21:9: `MutexGuard<u32, 1>` held from here
+  rank_fn_value_parts.stv:8:15: call on the way
+  fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`
+rank_fn_value_parts.stv:32:5: error[E1405]: `main.method` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order
+  rank_fn_value_parts.stv:32:5: acquires rank 1 here
+  rank_fn_value_parts.stv:29:9: `MutexGuard<u32, 2>` held from here
+  rank_fn_value_parts.stv:8:15: call on the way
+  fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`
+rank_fn_value_parts.stv:40:5: error[E1405]: `main.called` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order
+  rank_fn_value_parts.stv:40:5: acquires rank 1 here
+  rank_fn_value_parts.stv:37:9: `MutexGuard<u32, 2>` held from here
+  rank_fn_value_parts.stv:8:15: call on the way
+  fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`
 === conformance/borrow/rank_generic.stv
 rank_generic.stv:9:13: error[E1405]: `main.nested<2, 1>` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order
   rank_generic.stv:9:13: acquires rank 1 here

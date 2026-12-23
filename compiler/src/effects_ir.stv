@@ -200,13 +200,6 @@ pub fn tok_span_range(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, lo
     return (f, s, s2 + z2 - s);
 }
 
-// Plans all clause checks and fn-value coercion checks matching stage0 `effects.plan`.
-pub fn plan(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> Plan {
-    let empty = vec.Vec::<bool>.new();
-    return plan_for(cg, ce, sg, lx, set, t, empty.as_slice());
-}
-
-// `plan` excluding kernel / device-only nodes marked in `skip`.
 pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, skip: &[bool]) -> Plan {
     let mut out = Plan.{
         node: vec.Vec::<u32>.new(),
@@ -226,14 +219,13 @@ pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &le
         out.push(i as% u32, deny, WHY_CLAUSE, (0, 0, 0));
     }
     let mut tgts = vec.Vec::<u32>.new();
-    for i in 0..ce.co_owner.len() {
-        let owner = ce.co_owner.as_slice()[i];
-        if owner != NONE && (owner as usize) < nn && skip.len() == nn && skip[owner as usize] { continue; }
-        let tgt = ce.co_target.as_slice()[i];
-        let deny = ce.co_deny.as_slice()[i];
-        if tgt == NONE || deny == 0 { continue; }
-        let site = tok_span_range(lx, set, t, ce.co_tok.as_slice()[i], ce.co_tok_end.as_slice()[i]);
-        let why_v = if ce.co_valued.as_slice()[i] then WHY_VALUE else WHY_MADE;
+    for i in 0..ce.coercions.len() {
+        let c = ce.coercions.as_slice()[i];
+        if c.owner != NONE && (c.owner as usize) < nn && skip.len() == nn && skip[c.owner as usize] { continue; }
+        let tgt = c.target;
+        if tgt == NONE || c.deny == 0 { continue; }
+        let site = tok_span_range(lx, set, t, c.tok, c.tok_end);
+        let why_v = if c.valued then WHY_VALUE else WHY_MADE;
         if (tgt as usize) < nn && cg.kind.as_slice()[tgt as usize] == callgraph.NK_FN {
             let td = cg.decl.as_slice()[tgt as usize];
             let targs = cg.args(tgt);
@@ -256,7 +248,7 @@ pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &le
             tgts.push(tgt);
         }
         for ti in 0..tgts.len() {
-            out.push(tgts.as_slice()[ti], deny, why_v, site);
+            out.push(tgts.as_slice()[ti], c.deny, why_v, site);
         }
     }
     return out;
@@ -296,13 +288,6 @@ fn consteval_params_count(tree: &ast.Ast, base: usize, g: usize) -> usize {
     return 0;
 }
 
-// Call-graph nodes whose checked IR decides contract diagnostics or caller `requires` proofs.
-pub fn contract_nodes(cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, st: &stmts.Stmts, tree: &ast.Ast, tc: &tc_rows.Typeck) -> vec.Vec<u32> {
-    let empty = vec.Vec::<bool>.new();
-    return contract_nodes_except(cg, ce, ds, st, tree, tc, empty.as_slice());
-}
-
-// `contract_nodes` excluding kernel / device-only nodes marked in `skip`.
 pub fn contract_nodes_except(cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, st: &stmts.Stmts, tree: &ast.Ast, tc: &tc_rows.Typeck, skip: &[bool]) -> vec.Vec<u32> {
     let nn = cg.nodes();
     let mut has_req = col.filled(nn, false);
@@ -908,15 +893,15 @@ pub fn run(
     cp: &captures.Captures,
     mr: &mir.Mir,
     kn: &lw_known.Known,
+    dev: &[bool],
     x86: bool,
     target_row: u32,
     baseline: u64,
     all: bool,
 ) -> RunOut {
     let nn = cg.nodes();
-    let dev = callgraph.device_only(cg, ds);
     let traps_need = all || pl.needs_ir();
-    let contracts = contract_nodes_except(cg, ce, ds, st, tree, tc, dev.as_slice());
+    let contracts = contract_nodes_except(cg, ce, ds, st, tree, tc, dev);
     if !traps_need && contracts.len() == 0 {
         return empty_run(nn);
     }
@@ -947,7 +932,7 @@ pub fn run(
     match &mut lo {
         Option.None => { return empty_run(nn); }
         Option.Some(lw_ref) => {
-            let planned = if traps_need then pl.ir_nodes_except(cg, all, dev.as_slice()) else vec.Vec::<u32>.new();
+            let planned = if traps_need then pl.ir_nodes_except(cg, all, dev) else vec.Vec::<u32>.new();
             let mut nodes = vec.Vec::<u32>.new();
             nodes.extend_from_slice(planned.as_slice());
             nodes.extend_from_slice(contracts.as_slice());

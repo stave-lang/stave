@@ -1003,6 +1003,27 @@ test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
 }
 
 // How many times w is in b.
+test fn equal_ways_go_by_the_structure_of_the_types_every_run() {
+    let drops = "import std.io;\nimport std.vec;\n\nstruct A {\n    x: u32,\n}\n\nstruct B {\n    x: u32,\n}\n\nimpl Drop for A {\n    fn drop(&mut self) {\n        io.print(\"a\\n\");\n    }\n}\n\nimpl Drop for B {\n    fn drop(&mut self) {\n        io.print(\"b\\n\");\n    }\n}\n\nfn g() without(io) {\n    let mut b = vec.Vec::<B>.new();\n    let mut a = vec.Vec::<A>.new();\n}\n\nfn main() {\n    g();\n}\n";
+    let recs = "struct P<T> {\n    x: T,\n    n: u32,\n}\n\nstruct Q<T> {\n    x: T,\n    n: u32,\n}\n\nimpl<T> Drop for P<T> {\n    rec fn drop(&mut self) {\n        if self.n > 0 { gp(self.n - 1); }\n    }\n}\n\nimpl<T> Drop for Q<T> {\n    rec fn drop(&mut self) {\n        if self.n > 0 { gq(self.n - 1); }\n    }\n}\n\nrec fn gp(n: u32) {\n    let p = P.{ x: 1u16, n: n };\n}\n\nrec fn gq(n: u32) {\n    let p = Q.{ x: 1u16, n: n };\n}\n\nfn main() {\n    let q = P.{ x: 1u8, n: 0 };\n    let p = Q.{ x: 1u8, n: 0 };\n}\n";
+    let mut first = vec.Vec::<u8>.new();
+    let mut lines = vec.Vec::<u8>.new();
+    for k in 0..6u32 {
+        let a = run_disk(drops, k % 2 == 1);
+        debug.assert(a.code == fmt_cmd.EXIT_USER && test_kit.has(a.err.as_slice(), "main.stv:26:9: drop on the way") && test_kit.has(a.err.as_slice(), "main.stv:14:12: call on the way") && !test_kit.has(a.err.as_slice(), "main.stv:25:9"), "through the drop of `a`, whose type is the smaller");
+        let mut cli = build_cmd.Cli.defaults(true);
+        cli.summary = true;
+        let b = run_disk_cli(recs, &mut cli);
+        debug.assert(b.code == fmt_cmd.EXIT_OK && test_kit.has(b.lines.as_slice(), "stack: main: unbounded (reaches rec fn `main.gq`)"), "the first of two cycles");
+        if k == 0 {
+            first = without_path(a.err.as_slice());
+            lines.extend_from_slice(b.lines.as_slice());
+            continue;
+        }
+        debug.assert(without_path(a.err.as_slice()).as_slice().eq(first.as_slice()) && b.lines.as_slice().eq(lines.as_slice()), "the same text");
+    }
+}
+
 fn times(b: &[u8], w: &str) -> usize {
     let n = mem.str_bytes(w);
     let mut k: usize = 0;
@@ -1399,6 +1420,22 @@ fn run_disk_for(src: &str, target: &str) -> build_cmd.BuildOut {
     cli.json = true;
     cli.target = string.String.from_str(target);
     return run_disk_cli(src, &mut cli);
+}
+
+test fn a_type_error_beside_a_vector_name_is_exit_1_in_every_mode() {
+    let src = "import std.vec;\nstruct S { a: Nope }\nfn u(a: vec.Vec<S>, x: f32x4, y: u8x32) {}\nfn main() {}\n";
+    let targets: [&str; 3] = ["x86_64-linux", "aarch64-linux", "gpu-sm86"];
+    for t in 0..targets.len() {
+        for mode in 0usize..4 {
+            let mut cli = build_cmd.Cli.defaults(mode == 1);
+            cli.target = string.String.from_str(targets[t]);
+            cli.suggest = mode == 2;
+            if mode == 3 { cli.dumps = build_cmd.D_STATS; }
+            let r = run_disk_cli(src, &mut cli);
+            debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E0101"), "the error alone decides");
+            debug.assert(!test_kit.has(r.err.as_slice(), "is not implemented yet"), "and no refusal joins it");
+        }
+    }
 }
 
 // On aarch64 no feature holds a 256-bit vector: a fn value of an instance holding one by value is

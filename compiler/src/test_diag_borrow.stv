@@ -1,24 +1,26 @@
 // Unit and Stage0-parity tests for `diag_borrow` and `diag_borrow_sub`: all E0501-E0505,
 // E0510, E0512, E0513 cases, `later_use` Dijkstra search, `pick_loan` ties, `Drop`+`Write`
 // suppression, `resolving` dedup, `place_text`/`local_name` formatting, and `unsolved` handling.
+import ast;
 import bkinds;
 import bkinds_ext;
 import captures;
 import diag;
 import diag_borrow;
-import diag_borrow_sub;
 import diag_out;
 import dump;
 import kinds;
+import lex;
 import mb;
 import mir;
 import mir_check;
+import mir_check_sub;
 import mir_ext;
 import mir_loans;
 import sigs;
 import stmts;
 import test_kit;
-import text;
+import test_mir_loans;
 import typeck;
 import prims.col;
 import std.debug;
@@ -53,7 +55,20 @@ fn run_json_opts(src: &str, with_extras: bool, with_string: bool, check_clause: 
         k.file(ps, "soa", SOA_MOD);
         k.file(ps, "thread", THREAD_MOD);
     }
-    let o = k.run();
+    return solved_json(&k.run(), fn(m: &mut mir.Mir) {
+        for li in 0..m.l_end.len() {
+            if check_clause && m.l_end[li] == stmts.B_STMT { m.l_end[li] = stmts.B_CHECK; }
+        }
+    });
+}
+
+fn solved_json(o: &test_kit.Out, edit: fn(&mut mir.Mir)) -> vec.Vec<u8> {
+    let (json, unsolved) = borrow_json(o, edit);
+    debug.assert(!unsolved, "expected all test bodies to solve");
+    return json;
+}
+
+fn borrow_json(o: &test_kit.Out, edit: fn(&mut mir.Mir)) -> (vec.Vec<u8>, bool) {
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
@@ -62,32 +77,98 @@ fn run_json_opts(src: &str, with_extras: bool, with_string: bool, check_clause: 
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let (mut m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
-    if check_clause {
-        for li in 0..m.l_end.len() {
-            if m.l_end.as_slice()[li] == stmts.B_STMT {
-                m.l_end.as_mut_slice()[li] = stmts.B_CHECK;
-            }
-        }
-    }
+    for b in 0..m.bodies() { debug.assert(m.state[b] == mir.S_OK, "expected all test bodies to build MIR cleanly"); }
+    edit(&mut m);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
+    let _ = judges_agree(&m, &dg, &ek, &o.toks, &o.tree);
     let mut d = diag.Diags.new();
-    let nb = m.bodies();
-    let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(nb);
-    for b in 0..nb {
-        debug.assert(m.state.as_slice()[b] == mir.S_OK, "expected all test bodies to build MIR cleanly");
-        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
-        cks.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &o.toks, &o.tree, false, false));
-    }
-    let un = diag_borrow.borrow_diags(&mut d, &bsrc, &sg, cks.as_slice());
-    debug.assert(!un, "expected all test bodies to solve");
+    let mut flow_out: Option<vec.Vec<u8>> = Option.None;
+    let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
+    let unsolved = diag_borrow.run_pass(&mut d, &m, &dg, col.iota(m.bodies()).as_slice(), &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, false, false, &mut flow_out, &mut borrow_out);
     debug.assert(!d.bad.get(), "every borrow diagnostic must build from its template");
     let mut ft = diag_out.FileTable.sources();
     ft.rank = col.iota(o.set.files());
     ft.nsrc = o.set.files();
     for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
     let rows = d.order(ft.rank.as_slice());
-    return diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    return (diag_out.render(&d, rows.as_slice(), &ft, &o.set, true), unsolved);
+}
+
+fn same_finding(f: &mir_check_sub.Findings, i: usize, g: &mir_check_sub.Findings, k: usize) -> bool {
+    let (a, b) = (f.row[i], g.row[k]);
+    if a.at != b.at || a.kind != b.kind || a.node != b.node || a.local != b.local || a.plo != b.plo || a.pn != b.pn || a.ty != b.ty { return false; }
+    if a.sa != b.sa || a.sb != b.sb || a.off != b.off || a.len != b.len || a.stm != b.stm || a.aux != b.aux { return false; }
+    return f.loans.as_slice()[a.loan_lo as usize..a.loan_hi as usize].eq(&g.loans.as_slice()[b.loan_lo as usize..b.loan_hi as usize]);
+}
+
+fn finds_the_same(f: &mir_check_sub.Findings, g: &mir_check_sub.Findings) -> bool {
+    if f.len() != g.len() { return false; }
+    let at = mir_check_sub.by_block(f.len(), fn(i: usize) -> u32 { return f.row[i].at; });
+    for k in 0..g.len() {
+        if !same_finding(f, at[k] as usize, g, k) { return false; }
+    }
+    return true;
+}
+
+struct Tally {
+    found: usize,
+    unsolved: usize,
+    one_walk: usize,
+}
+
+fn judges_agree(m: &mir.Mir, dg: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, t: &lex.Tokens, tree: &ast.Ast) -> Tally {
+    let mut n = Tally.{ found: 0, unsolved: 0, one_walk: 0 };
+    let mut said = vec.Vec::<u8>.new();
+    let mut s = diag_borrow.Scratch.new(ek);
+    for b in 0..m.bodies() {
+        let mut fl = mir_loans.solve_body(m, dg, ek, b, mir_loans.MAX_ROUNDS);
+        let ck = mir_check.check_body_at(m, dg, ek, &mut fl, t, tree, false, false);
+        let mut all = mir_loans.solve_body(m, dg, ek, b, mir_loans.MAX_ROUNDS);
+        let dumped = mir_check.check_body_at(m, dg, ek, &mut all, t, tree, true, true);
+        debug.assert(dumped.findings.len() == ck.findings.len(), f"body {b}: a walk of every statement finds something else".as_str());
+        let want = if fl.unsolved then diag_borrow.JUDGE_UNSOLVED else if ck.findings.len() > 0 then diag_borrow.JUDGE_FOUND else diag_borrow.JUDGE_CLEAN;
+        said.push(want);
+        debug.assert(s.judge(m, dg, b) == want, f"body {b}: the verdict".as_str());
+        debug.assert(diag_borrow.Scratch.new(ek).judge(m, dg, b) == want, f"body {b}: the verdict on new tables".as_str());
+        if fl.unsolved {
+            n.unsolved = n.unsolved + 1;
+            continue;
+        }
+        if ck.findings.len() > 0 { n.found = n.found + 1; }
+        let plain = mir_check.check_body(m, dg, ek, &mut fl, false, false);
+        let mut st = mir_loans.FlowState.new();
+        let mut cx = mir_check.Checker.new();
+        let mut one = mir_loans.Flow.new();
+        debug.assert(one.prepare(m, dg, ek, b, mir_loans.MAX_ROUNDS), "a solved body");
+        one.begin(m, &mut st);
+        cx.reset(m, &one, false);
+        if !cx.solve(m, dg, ek, &mut one, &mut st) || one.unsolved { continue; }
+        n.one_walk = n.one_walk + 1;
+        mir_check_sub.append_static_findings(m, dg, b, &mut cx.findings);
+        debug.assert(finds_the_same(&cx.findings, &plain.findings), f"body {b}: one walk finds something else".as_str());
+    }
+    for k in 0..m.bodies() {
+        let b = m.bodies() - 1 - k;
+        debug.assert(s.judge(m, dg, b) == said[b], f"body {b}: the verdict in reverse order".as_str());
+    }
+    return n;
+}
+
+test fn judge_of_random_bodies_is_the_verdict_of_solve_and_check() {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    k.file(pm, "main", "fn main() -> i32 { return 0; }\n");
+    let o = k.run();
+    let mut ek = test_mir_loans.synth_ek();
+    ek.bk.env.resize(25, 0);
+    let (mut found, mut one) = (0usize, 0usize);
+    for seed in 0..40u64 {
+        let (m, md) = test_mir_loans.random_bodies(5000 + seed, 25);
+        let n = judges_agree(&m, &md, &ek, &o.toks, &o.tree);
+        found = found + n.found;
+        one = one + n.one_walk;
+    }
+    debug.assert(found > 100 && found < 990 && one > 500, f"found {found} one walk {one}".as_str());
 }
 
 fn run_json_mode(src: &str, with_extras: bool, check_clause: bool) -> vec.Vec<u8> {
@@ -184,27 +265,29 @@ test fn e0505_e0510_e0512_e0513_and_long_temp_and_unsolved() {
     debug.assert(test_kit.has(j.as_slice(), "\"case\":\"several\""), "expected E0513 several");
     debug.assert(test_kit.has(j.as_slice(), "cannot write into `v.r`"), "expected E0513 base");
     debug.assert(test_kit.has(j.as_slice(), "..."), "expected >60 byte temporary name truncation");
+}
 
-    // Verify `borrow_diags` returns true when any `CheckOut.trace.unsolved` is set.
+test fn a_fn_with_an_unsolved_body_reports_nothing() {
     let mut k = test_kit.kit();
     let pm = k.package("main", false, true, false);
-    k.file(pm, "main", "fn main() -> i32 { return 0; }\n");
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(ps, "core", CORE);
+    k.file(pm, "main", "fn first() -> u32 {\n    let mut one: u32 = 1;\n    let p = &one;\n    one = 9;\n    let f = fn(a: u32) -> u32 {\n        let mut two: u32 = a;\n        let r = &two;\n        two = 9;\n        return *r;\n    };\n    return f(*p);\n}\nfn second() -> u32 {\n    let mut three: u32 = 1;\n    let r = &three;\n    three = 9;\n    return *r;\n}\n");
     let o = k.run();
-    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
-    let mut m = mir.new(1);
-    let _ = m.begin(0, mir.NONE, mir.NONE, 1);
-    let dg = mir_ext.new();
-    let ek = bkinds_ext.ExtKinds.{
-        bk: bkinds.BKinds.of(col.filled(1, 0u32), vec.Vec::<u64>.new(), vec.Vec::<u16>.new()),
-        b_ext: vec.Vec::<u16>.new(), wit_row: vec.Vec::<u32>.new(), wit_why: vec.Vec::<u8>.new(), wit_part: vec.Vec::<u32>.new(),
-        wit_off: col.filled(1, 0u32), wit_bytes: vec.Vec::<u8>.new(), lp_lo: col.filled(1, 0u32), lp_kind: vec.Vec::<u8>.new(), lp_data: vec.Vec::<u64>.new(), lp_ty: vec.Vec::<u32>.new(),
-    };
-    let ek64 = vec.Vec::<u64>.new();
-    let ek32 = vec.Vec::<u32>.new();
-    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: ek64.as_slice(), mem_d: ek32.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
-    let mut d = diag.Diags.new();
-    let cks = [mir_check.empty_check(false, true)];
-    debug.assert(diag_borrow.borrow_diags(&mut d, &bsrc, &sg, &cks), "expected unsolved trace to return true");
+    let all = solved_json(&o, fn(_m: &mut mir.Mir) {});
+    debug.assert(test_kit.has(all.as_slice(), "`one`") && test_kit.has(all.as_slice(), "`two`") && test_kit.has(all.as_slice(), "`three`"), "a finding in each body");
+    for of_closure in 0..2u32 {
+        let (left, unsolved) = borrow_json(&o, fn(m: &mut mir.Mir) {
+            for b in 0..m.bodies() {
+                let hit = if of_closure == 1 then m.k[b] != mir.NONE else b + 1 < m.bodies() && m.k[b + 1] != mir.NONE;
+                if hit { m.stm.kind[m.lo(b, mir.P_STMT)] = 255; }
+            }
+        });
+        debug.assert(unsolved, "a statement of an unknown kind leaves its body unsolved");
+        debug.assert(!test_kit.has(left.as_slice(), "`one`") && !test_kit.has(left.as_slice(), "`two`"), "no body of the fn is worded");
+        debug.assert(test_kit.has(left.as_slice(), "`three`"), "the other fn is");
+    }
 }
 
 test fn fstring_field_borrow_conflict() {
@@ -235,27 +318,7 @@ test fn embed_bytes_and_static_u8_slice_carry_no_loans() {
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
     k.file(ps, "core", CORE);
-    let o = k.run();
-    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
-    let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
-    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
-    let mut d = diag.Diags.new();
-    let nb = m.bodies();
-    let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(nb);
-    for b in 0..nb {
-        debug.assert(m.state.as_slice()[b] == mir.S_OK, "embed borrow bodies build MIR cleanly");
-        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
-        cks.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &o.toks, &o.tree, false, false));
-    }
-    let un = diag_borrow.borrow_diags(&mut d, &bsrc, &sg, cks.as_slice());
-    debug.assert(!un && !d.bad.get() && d.len() == 0, "embed_bytes and static &[u8] carry zero loans");
+    debug.assert(solved_json(&k.run(), fn(_m: &mut mir.Mir) {}).len() == 0, "embed_bytes and static &[u8] carry zero loans");
     cleanup_embed_borrow_tmp(dir.as_str(), raw.as_str());
 }
 
@@ -272,27 +335,7 @@ test fn static_view_aggregates_carry_no_loans() {
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
     k.file(ps, "core", CORE);
-    let o = k.run();
-    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
-    let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
-    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
-    let mut d = diag.Diags.new();
-    let nb = m.bodies();
-    let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(nb);
-    for b in 0..nb {
-        debug.assert(m.state.as_slice()[b] == mir.S_OK, "static view aggregate bodies build MIR cleanly");
-        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
-        cks.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &o.toks, &o.tree, false, false));
-    }
-    let un = diag_borrow.borrow_diags(&mut d, &bsrc, &sg, cks.as_slice());
-    debug.assert(!un && !d.bad.get() && d.len() == 0, "static view aggregates carry zero loans");
+    debug.assert(solved_json(&k.run(), fn(_m: &mut mir.Mir) {}).len() == 0, "static view aggregates carry zero loans");
     cleanup_embed_borrow_tmp(dir.as_str(), raw.as_str());
 }
 

@@ -37,6 +37,8 @@ import typeck;
 import ir.types;
 import prims.col;
 import prims.perm;
+import prims.scan;
+import prims.search;
 import prims.sort;
 import std.idx;
 import std.mem;
@@ -156,8 +158,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     let mut st = inst.St.new(tab.len(), ds);
     let ops = tc.tq.tr.lang.ops.as_slice();
     let nd = ds.decls();
-    let (rlo, by_row) = callgraph.rows_by_decl(&tc.fx, nd);
-    let (rows, key) = check_order(&ix, &tc.fx, tree, by_row.as_slice());
+    let (rlo, rows, placed) = check_order(&ix, nd);
     let mut out = Deep.{ tok: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), unknown: false, nested: false, crowded: false };
     let mut seen = inst.Keys.new(nd);
     let mut seen_decl = vec.Vec::<u32>.new();
@@ -217,7 +218,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
             // a site whose place in stage0's order is not known: the order may decide; a built-in
             // root's instances are of built-in generics and types, whose order moves no chain of a
             // user type
-            if user && key.as_slice()[r] == NONE && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) { out.nested = true; }
+            if user && !placed.as_slice()[r] && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) { out.nested = true; }
             if s != S_INST || st.cargs.len() == 0 { continue; }
             let cb = body_state(sg, ds, tree, tc, c, x86, target, has_target);
             if cb == BODY_UNKNOWN && user { out.unknown = true; }
@@ -260,60 +261,78 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     return out;
 }
 
-// The rows of every decl (`by_row`, grouped by decl as `callgraph.rows_by_decl` gives them) in
-// stage0's check order, and per target row the last token of its site's expression (NONE: not
-// known here). stage0 records a site when it has checked the site's expression: after the sites
-// inside its receiver, arguments, operands, or loop head. So a body's rows go by that last token,
-// and on a tie (an operator over an operand ending at the same token, a `for` loop's `next` after
-// its head) the site starting later is the inner one and comes first.
-fn check_order(ix: &inst.In, fx: &tc_facts.Facts, tree: &ast.Ast, by_row: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
-    let nt = ix.cut.mate.len();
-    // per token: the last token of the longest node starting there
-    let mut last = col.filled(nt + 1, NONE);
-    {
-        let lw = last.as_mut_slice();
-        let tt = tree.tok.as_slice();
-        let te = tree.tok_end.as_slice();
-        for n in 0..tree.nodes() {
-            let s = tt[n] as usize;
-            let e = te[n];
-            if s >= nt || e <= tt[n] { continue; }
-            if lw[s] == NONE || e - 1 > lw[s] { lw[s] = e - 1; }
+fn check_order(ix: &inst.In, nd: usize) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<bool>) {
+    let fx = ix.fx;
+    let ds = fx.d.as_slice();
+    let mut live = vec.Vec::<u32>.new();
+    let mut lo = col.filled(nd + 1, 0u32);
+    let count = lo.as_mut_slice();
+    for r in 0..fx.rows() {
+        let d = ds[r] as usize;
+        let (s, _) = callee(ix, r);
+        if s == S_NONE || d >= nd { continue; }
+        live.push(r as% u32);
+        count[d + 1] = count[d + 1] + 1;
+    }
+    let _ = scan.inclusive_in_place(count);
+    let mut next = perm.gather(lo.as_slice(), col.iota(nd).as_slice());
+    let at = next.as_mut_slice();
+    let mut rows = col.filled(live.len(), 0u32);
+    for i in 0..live.len() {
+        let r = live.as_slice()[i];
+        let d = ds[r as usize] as usize;
+        rows.as_mut_slice()[at[d] as usize] = r;
+        at[d] = at[d] + 1;
+    }
+    let mut placed = col.filled(fx.rows(), true);
+    let mut keys = vec.Vec::<u64>.new();
+    for d in 0..nd {
+        let own = &mut rows.as_mut_slice()[lo.as_slice()[d] as usize..lo.as_slice()[d + 1] as usize];
+        keys.clear();
+        for i in 0..own.len() {
+            let r = own[i] as usize;
+            let (e, s) = site_end(ix, d, fx.kind.as_slice()[r], fx.tok.as_slice()[r]);
+            placed.as_mut_slice()[r] = e != NONE;
+            keys.push(search.pair(if e == NONE then fx.tok.as_slice()[r] else e, NONE - s));
         }
+        sort_by(own, keys.as_slice());
     }
-    let mut key = col.filled(fx.rows(), NONE);
-    let mut ends = vec.Vec::<u32>.new();
-    let mut starts = vec.Vec::<u32>.new();
-    let mut owner = vec.Vec::<u32>.new();
-    for q in 0..by_row.len() {
-        let r = by_row[q] as usize;
-        let tok = fx.tok.as_slice()[r];
-        let (e, s) = site_end(ix, last.as_slice(), fx.kind.as_slice()[r], tok);
-        key.as_mut_slice()[r] = e;
-        ends.push(if e == NONE then tok else e);
-        starts.push(NONE - s);
-        owner.push(fx.d.as_slice()[r]);
-    }
-    // stable sorts, the least significant key first
-    let o0 = col.iota(by_row.len());
-    let o1 = by_key(starts.as_slice(), o0.as_slice());
-    let o2 = by_key(ends.as_slice(), o1.as_slice());
-    let o3 = by_key(owner.as_slice(), o2.as_slice());
-    return (perm.gather(by_row, o3.as_slice()), key);
+    return (lo, rows, placed);
 }
 
-// order (positions into keys) sorted stably by keys.
-fn by_key(keys: &[u32], order: &[u32]) -> vec.Vec<u32> {
-    let kk = perm.gather(keys, order);
-    let p = sort.sort_perm(kk.as_slice());
-    return perm.gather(order, p.as_slice());
+pub fn sort_by(rows: &mut [u32], keys: &[u64]) {
+    let mut sorted = true;
+    for i in 1..keys.len() {
+        if keys[i] < keys[i - 1] { sorted = false; }
+    }
+    if sorted { return; }
+    let p = sort.sort_perm(keys);
+    rows.copy_from(perm.gather(rows, p.as_slice()).as_slice());
+}
+
+pub fn node_end(tree: &ast.Ast, ds: &decls.Decls, d: usize, s: u32) -> u32 {
+    let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
+    let mut n = base + ds.node.as_slice()[d] as usize;
+    loop {
+        let (a, e) = (tree.tok.as_slice()[n], tree.tok_end.as_slice()[n]);
+        if e <= s { return NONE; }
+        if a == s { return e - 1; }
+        let ks = tree.kids.row(n);
+        let (mut l, mut h) = (0usize, ks.len());
+        while l < h {
+            let m = (l + h) / 2;
+            if tree.tok.as_slice()[base + ks[m] as usize] <= s { l = m + 1; } else { h = m; }
+        }
+        if l == 0 { return NONE; }
+        n = base + ks[l - 1] as usize;
+    }
 }
 
 // The last token of the expression of site row r (kind k, at tok), and the token the site starts
 // at: a call's `)`, a method call's `)`, a fn value's own token, an index's `]`, an operator's
 // right operand's last token, a `for` loop head's last token. NONE when not known.
-fn site_end(ix: &inst.In, last: &[u32], k: u8, tok: u32) -> (u32, u32) {
-    let nt = last.len() as% u32 - 1;
+fn site_end(ix: &inst.In, d: usize, k: u8, tok: u32) -> (u32, u32) {
+    let nt = ix.cut.mate.len() as% u32;
     if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
         if ix.tk(tok) == terminals.T_L_PAREN { return (ix.mate(tok), tok); }
         return (if k == tc_facts.T_FN then tok else NONE, tok);
@@ -322,8 +341,8 @@ fn site_end(ix: &inst.In, last: &[u32], k: u8, tok: u32) -> (u32, u32) {
         let mut p = tok + 1;
         // a turbofish's generic arguments between the name and the `(`
         if p < nt && ix.tk(p) != terminals.T_L_PAREN {
-            let mut e = last[p as usize];
-            if e == NONE && ix.tk(p) == terminals.T_COLON_COLON && p + 1 < nt { e = last[p as usize + 1]; }
+            let mut e = node_end(ix.tree, ix.ds, d, p);
+            if e == NONE && ix.tk(p) == terminals.T_COLON_COLON && p + 1 < nt { e = node_end(ix.tree, ix.ds, d, p + 1); }
             if e != NONE { p = e + 1; }
         }
         if p < nt && ix.tk(p) == terminals.T_L_PAREN { return (ix.mate(p), tok); }
@@ -332,7 +351,7 @@ fn site_end(ix: &inst.In, last: &[u32], k: u8, tok: u32) -> (u32, u32) {
     if k == tc_facts.T_OP {
         if ix.tk(tok) == terminals.T_L_BRACKET { return (ix.mate(tok), tok); }
         if tok + 1 >= nt { return (NONE, tok); }
-        return (last[tok as usize + 1], tok);
+        return (node_end(ix.tree, ix.ds, d, tok + 1), tok);
     }
     if k == tc_facts.T_NEXT {
         let mut j = tok + 1;
@@ -340,39 +359,35 @@ fn site_end(ix: &inst.In, last: &[u32], k: u8, tok: u32) -> (u32, u32) {
             j = j + 1;
         }
         if j + 1 >= nt { return (NONE, tok); }
-        return (last[j as usize + 1], tok);
+        return (node_end(ix.tree, ix.ds, d, j + 1), tok);
     }
     if k == tc_facts.T_UNK { return (NONE, tok); }
     return (tok, tok);
 }
 
+fn callee(ix: &inst.In, r: usize) -> (u8, u32) {
+    let k = ix.fx.kind.as_slice()[r];
+    if k == tc_facts.T_UNK { return (S_UNKNOWN, NONE); }
+    if k != tc_facts.T_FN && k != tc_facts.T_TRAIT && k != tc_facts.T_METHOD && k != tc_facts.T_NEXT && k != tc_facts.T_OP { return (S_NONE, NONE); }
+    let c = if k == tc_facts.T_OP then ix.fx.meth.as_slice()[r] else ix.fx.decl.as_slice()[r];
+    if c as usize >= ix.ds.decls() { return (S_UNKNOWN, NONE); }
+    let (par, own) = ix.gens(c);
+    return if ix.ds.kind.as_slice()[c as usize] != decls.DK_TRAIT_METHOD && par + own == 0 then (S_NONE, NONE) else (S_INST, c);
+}
+
 // What target row r of the body being read asks for (`S_*`), with its callee: a fn or method
 // with generics (its arguments in `st.cargs`), or the impl method a trait method reaches.
 fn site(ix: &inst.In, tab: &mut types.Table, st: &mut inst.St, ops: &[u32], r: usize) -> (u8, u32) {
-    let k = ix.fx.kind.as_slice()[r];
-    if k == tc_facts.T_UNK { return (S_UNKNOWN, NONE); }
-    let mut recv = false;
-    let mut c = NONE;
-    if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
-        c = ix.fx.decl.as_slice()[r];
-    } else if k == tc_facts.T_METHOD || k == tc_facts.T_NEXT {
-        c = ix.fx.decl.as_slice()[r];
-        recv = true;
-    } else if k == tc_facts.T_OP {
-        c = ix.fx.meth.as_slice()[r];
-        recv = true;
-    } else {
-        return (S_NONE, NONE);
-    }
-    if c == NONE || c as usize >= ix.ds.decls() { return (S_UNKNOWN, NONE); }
+    let (s, c) = callee(ix, r);
+    if s != S_INST { return (s, NONE); }
     if ix.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
         let (found, m) = inst.trait_method_in(ix, tab, st, ops, r, c, true);
         if found == inst.TM_OP || found == inst.TM_SCALAR { return (S_NONE, NONE); }
         if found != inst.TM_FOUND { return (S_UNKNOWN, NONE); }
         return (S_INST, m);
     }
-    let (par, own) = ix.gens(c);
-    if par + own == 0 { return (S_NONE, NONE); }
+    let k = ix.fx.kind.as_slice()[r];
+    let recv = k == tc_facts.T_METHOD || k == tc_facts.T_NEXT || k == tc_facts.T_OP;
     if !inst.callee_args_in(ix, tab, st, r, c, recv) { return (S_UNKNOWN, NONE); }
     return (S_INST, c);
 }

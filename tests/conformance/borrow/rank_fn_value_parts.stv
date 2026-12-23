@@ -1,0 +1,52 @@
+//~ CHECK-ONLY
+import std.sync;
+
+static A: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);
+static B: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);
+
+fn low() {
+    let g = A.lock();
+    let _ = *g.get();
+}
+
+fn field() {
+    let h = B.lock();
+    let t: (u32, fn()) = (1, low);
+    let g = t.1;
+    g(); //~ ERROR E1405
+    let _ = *h.get();
+}
+
+fn again() {
+    let h = A.lock();
+    let t: (u32, (fn(), u32)) = (1, (low, 2));
+    let g = (t.1).0;
+    g(); //~ ERROR E1405
+    let _ = *h.get();
+}
+
+fn method() {
+    let h = B.lock();
+    let o: Option<fn()> = Option.Some(low);
+    let g = o.unwrap();
+    g(); //~ ERROR E1405
+    let _ = *h.get();
+}
+
+fn called() {
+    let h = B.lock();
+    let mk = fn() -> fn() { return low; };
+    let g = mk();
+    g(); //~ ERROR E1405
+    let _ = *h.get();
+}
+
+fn before() {
+    let t: (u32, fn()) = (1, low);
+    let g = t.1;
+    g();
+    let h = B.lock();
+    let _ = *h.get();
+}
+
+fn main() {}

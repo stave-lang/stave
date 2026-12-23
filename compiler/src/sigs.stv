@@ -39,6 +39,7 @@ import ir.known;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.perm;
 import prims.ragged;
 import prims.search;
 import prims.sort;
@@ -206,140 +207,16 @@ fn effect_of(b: &[u8]) -> (bool, u8) {
     return (true, if e == 6 then bit | PARK else bit);
 }
 
-// A built-in type name: (kind, x, y): kind 1 a scalar (x = scalar code), 2 a vector (x = lane
-// code, y = lanes), 3 a mask (x = width, y = lanes), 4 `vec`, 5 `mask`, 6 `never`; 0 none.
-// Scalar codes: 0..9 i8 i16 i32 i64 isize u8 u16 u32 u64 usize, 10 f16, 11 bf16, 12 f32, 13 f64,
-// 14 bool, 15 char, 16 str.
-fn scalar_code(b: &[u8]) -> u32 {
-    let n = b.len();
-    if n < 2 || n > 5 { return NONE; }
-    let c0 = b[0];
-    if n == 2 {
-        if b[1] == 56 {
-            if c0 == 105 { return 0; }
-            if c0 == 117 { return 5; }
-        }
-        return NONE;
-    }
-    if n == 3 {
-        if c0 == 105 || c0 == 117 {
-            let base = if c0 == 105 then 0u32 else 5u32;
-            if b[1] == 49 && b[2] == 54 { return base + 1; }
-            if b[1] == 51 && b[2] == 50 { return base + 2; }
-            if b[1] == 54 && b[2] == 52 { return base + 3; }
-            return NONE;
-        }
-        if c0 == 102 {
-            if b[1] == 49 && b[2] == 54 { return 10; }
-            if b[1] == 51 && b[2] == 50 { return 12; }
-            if b[1] == 54 && b[2] == 52 { return 13; }
-            return NONE;
-        }
-        if c0 == 115 && b[1] == 116 && b[2] == 114 { return 16; }
-        return NONE;
-    }
-    if n == 4 {
-        if c0 == 98 {
-            if b[1] == 102 && b[2] == 49 && b[3] == 54 { return 11; }
-            if b[1] == 111 && b[2] == 111 && b[3] == 108 { return 14; }
-        }
-        if c0 == 99 && b[1] == 104 && b[2] == 97 && b[3] == 114 { return 15; }
-        return NONE;
-    }
-    if (c0 == 105 || c0 == 117) && b[1] == 115 && b[2] == 105 && b[3] == 122 && b[4] == 101 {
-        return if c0 == 105 then 4u32 else 9u32;
-    }
-    return NONE;
-}
-
-fn lanes_of(b: &[u8]) -> u32 {
-    if b.len() == 1 {
-        let c = b[0];
-        if c == 50 { return 2; }
-        if c == 52 { return 4; }
-        if c == 56 { return 8; }
-        return NONE;
-    }
-    if b.len() == 2 {
-        if b[0] == 49 && b[1] == 54 { return 16; }
-        if b[0] == 51 && b[1] == 50 { return 32; }
-        if b[0] == 54 && b[1] == 52 { return 64; }
-    }
-    return NONE;
-}
-
 pub fn prim_of(b: &[u8]) -> (u8, u32, u32) {
-    let n = b.len();
-    if n < 2 || n > 9 { return (0u8, 0, 0); }
-    let c0 = b[0];
-    if c0 == 105 || c0 == 117 || c0 == 102 || c0 == 98 || c0 == 99 || c0 == 115 {
-        if n <= 5 {
-            let s = scalar_code(b);
-            if s != NONE { return (1u8, s, 0); }
-        }
-        if n >= 4 && n <= 7 && c0 != 99 && c0 != 115 {
-            let x: usize = if c0 == 98 then 4 else if b[2] == 120 then 2 else 3;
-            if x < n && b[x] == 120 {
-                let lanes = lanes_of(&b[x + 1..n]);
-                if lanes != NONE {
-                    let l = scalar_code(&b[0..x]);
-                    if l != NONE && l != 4 && l != 9 && l < 14 { return (2u8, l, lanes); }
-                }
-            }
-        }
-        return (0u8, 0, 0);
-    }
-    if c0 == 118 {
-        if n == 3 && b[1] == 101 && b[2] == 99 { return (4u8, 0, 0); }
-        return (0u8, 0, 0);
-    }
-    if c0 == 110 {
-        if n == 5 && b[1] == 101 && b[2] == 118 && b[3] == 101 && b[4] == 114 { return (6u8, 0, 0); }
-        return (0u8, 0, 0);
-    }
-    if c0 == 109 {
-        if n == 4 && b[1] == 97 && b[2] == 115 && b[3] == 107 { return (5u8, 0, 0); }
-        if n >= 7 && b[1] == 97 && b[2] == 115 && b[3] == 107 {
-            let mut w = NONE;
-            let mut x: usize = 0;
-            if b[5] == 120 && b[4] == 56 {
-                w = 8;
-                x = 5;
-            } else if b[6] == 120 {
-                x = 6;
-                if b[4] == 49 && b[5] == 54 { w = 16; }
-                if b[4] == 51 && b[5] == 50 { w = 32; }
-                if b[4] == 54 && b[5] == 52 { w = 64; }
-            }
-            if w != NONE {
-                let lanes = lanes_of(&b[x + 1..n]);
-                if lanes != NONE { return (3u8, w, lanes); }
-            }
-        }
-    }
-    return (0u8, 0, 0);
+    return consteval.prim_of(b);
 }
 
-// The type of scalar code s.
 pub fn scalar_ty(tab: &mut types.Table, s: u32) -> u32 {
-    if s < 10 { return tab.int(s < 5, s % 5); }
-    if s == 10 { return tab.key(types.TK_FLOAT, 0, 0); }
-    if s == 11 { return tab.key(types.TK_FLOAT, 3, 0); }
-    if s == 12 { return tab.key(types.TK_FLOAT, 1, 0); }
-    if s == 13 { return tab.key(types.TK_FLOAT, 2, 0); }
-    if s == 14 { return tab.key(types.TK_BOOL, 0, 0); }
-    if s == 15 { return tab.key(types.TK_CHAR, 0, 0); }
-    return tab.key(types.TK_STR, 0, 0);
+    return consteval.scalar_of_code(tab, s);
 }
 
-// The type of built-in type name kind pk 1, 2, or 3 with words px, py (`prim_of`).
 pub fn prim_ty(tab: &mut types.Table, pk: u8, px: u32, py: u32) -> u32 {
-    if pk == 1 { return scalar_ty(tab, px); }
-    if pk == 2 {
-        let l = scalar_ty(tab, px);
-        return tab.key(types.TK_VECTOR, l, py);
-    }
-    return tab.key(types.TK_MASK, px, py);
+    return consteval.prim_ty(tab, pk, px, py);
 }
 
 // Diagnostic codes signature building raises (code numbers).
@@ -2045,7 +1922,7 @@ fn is_intrinsic(sg: &Sigs, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSe
 // Whether fn d may not declare `needs` (E0709): a trait method, a trait impl's method, or an
 // entry point (a `test fn`, an export, the root package's `main`, an allocator fn, a fn the
 // compiler knows by path).
-fn needs_forbidden(sg: &Sigs, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, d: u32) -> u32 {
+fn needs_forbidden(sg: &Sigs, ds: &decls.Decls, entries: &[u64], d: u32) -> u32 {
     let k = ds.kind.as_slice()[d as usize];
     if k == decls.DK_TRAIT_METHOD { return W_TRAIT_METHOD; }
     if k == decls.DK_METHOD {
@@ -2056,27 +1933,39 @@ fn needs_forbidden(sg: &Sigs, fl: &files.FileList, md: &modules.Modules, ds: &de
     let df = ds.flags.as_slice()[d as usize];
     if df & decls.F_TEST != 0 { return W_TEST; }
     if df & decls.F_EXTERN_EXPORT != 0 { return W_EXPORT; }
+    return entry_kind(entries, d);
+}
+
+pub fn entry_kind(entries: &[u64], d: u32) -> u32 {
+    let k = search.lower_bound(entries, search.pair(d, 0));
+    if k < entries.len() && (entries[k] >> 32) as% u32 == d { return entries[k] as% u32; }
+    return NONE;
+}
+
+pub fn entry_points(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> vec.Vec<u64> {
+    let mut found = vec.Vec::<u64>.new();
     let main = modules.lookup(&nm.tab, mem.str_bytes("main"));
     for p in 0..fl.pkg_root.len() {
-        if fl.pkg_root.as_slice()[p] && p < md.pkg_root_mod.len() {
-            let m = md.pkg_root_mod.as_slice()[p];
-            if m != NONE && main != NONE && ds.module_item(m, main) == d { return W_MAIN; }
-        }
+        if !fl.pkg_root.as_slice()[p] || p >= md.pkg_root_mod.len() { continue; }
+        let m = md.pkg_root_mod.as_slice()[p];
+        if m != NONE && main != NONE { found.push(search.pair(ds.module_item(m, main), W_MAIN)); }
     }
     let names = ["alloc", "free", "realloc"];
     for a in 0..md.alloc_item.len() {
         let hi = md.alloc_seg_off.as_slice()[a + 1];
-        let lo = md.alloc_seg_off.as_slice()[a];
-        if hi == lo { continue; }
+        if hi == md.alloc_seg_off.as_slice()[a] { continue; }
         let m = md.alloc_seg_mod.as_slice()[hi as usize - 1];
         if m == NONE { continue; }
-        for j in 0..3usize {
+        for j in 0..names.len() {
             let s = modules.lookup(&nm.tab, mem.str_bytes(names[j]));
-            if s != NONE && ds.module_item(m, s) == d { return W_ALLOCATOR; }
+            if s != NONE { found.push(search.pair(ds.module_item(m, s), W_ALLOCATOR)); }
         }
     }
-    if is_known_fn(fl, md, ds, nm, d) { return W_RUNTIME; }
-    return NONE;
+    let kt = known.Table.new();
+    for k in 0..kt.len() {
+        found.push(search.pair(known_decl(fl, md, ds, nm, &kt, k), W_RUNTIME));
+    }
+    return perm.gather(found.as_slice(), sort.sort_perm(found.as_slice()).as_slice());
 }
 
 // The module of a built-in package whose path text is b, or NONE.
@@ -2106,16 +1995,6 @@ pub fn known_decl(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, n
     return NONE;
 }
 
-// Whether fn or method d is a compiler-known item. Items that are no fn (types, traits, statics)
-// are never a fn decl d.
-fn is_known_fn(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, d: u32) -> bool {
-    let kt = known.Table.new();
-    for k in 0..kt.len() {
-        if known_decl(fl, md, ds, nm, &kt, k) == d { return true; }
-    }
-    return false;
-}
-
 // The `self` token of `SelfParam` row sp.
 fn self_token(tree: &ast.Ast, t: &lex.Tokens, sp: usize) -> u32 {
     let a = tree.tok.as_slice()[sp];
@@ -2124,7 +2003,7 @@ fn self_token(tree: &ast.Ast, t: &lex.Tokens, sp: usize) -> u32 {
 }
 
 // The signature of fn, method, or trait method d.
-fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
+fn build_fn(sg: &mut Sigs, lw: &mut Lw, entries: &[u64], md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
     let it = ds.item.as_slice()[d as usize];
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let g = base + ds.node.as_slice()[d as usize] as usize;
@@ -2184,7 +2063,7 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     unknown_names(sg, tree, t, nm, it, base, nd, wd);
     let mut feats = if nd == NONE then 0u64 else needs_bits(tree, t, nm, base, nd as usize);
     if nd != NONE {
-        let what = needs_forbidden(sg, fl, md, ds, nm, d);
+        let what = needs_forbidden(sg, ds, entries, d);
         if what != NONE {
             let (lo, hi) = span_of(tree, t, cut, nd as usize);
             let is_test = if ds.flags.as_slice()[d as usize] & decls.F_TEST != 0 then 1u32 else 0u32;
@@ -2309,6 +2188,7 @@ fn claim_decl(lw: &mut Lw, tab: &types.Table, ds: &decls.Decls, md: &modules.Mod
 // table where the types they reach by value wait for nothing. A round that decides none leaves
 // requests that wait on themselves: they fail (no layout), and the next round sees that.
 pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names) -> Sigs {
+    let entries = entry_points(fl, md, ds, nm);
     let mut lay = consteval.Lay.new();
     // what lowering a request's type argument reports (its own errors and those of the lengths
     // and const args inside it): a later round does not lower it again
@@ -2317,7 +2197,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     let mut tries: u32 = 0;
     loop {
         lay.new_round();
-        let mut sg = build_round(fl, md, ds, nm, set, t, cut, tree, res, lay);
+        let mut sg = build_round(fl, md, ds, nm, set, t, cut, tree, res, entries.as_slice(), lay);
         rounds = rounds + 1;
         sg.rounds = rounds;
         sg.tries = tries;
@@ -2855,7 +2735,7 @@ pub fn lower_garg_ty(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex
     return r;
 }
 
-fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names, lay: consteval.Lay) -> Sigs {
+fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names, entries: &[u64], lay: consteval.Lay) -> Sigs {
     let n = ds.decls();
     let kt = known.Table.new();
     let mut t_opt = known_by_path(fl, md, ds, nm, &kt, "std.core.Option");
@@ -3303,7 +3183,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let g = decl_row(tree, ds, d);
         if (k == decls.DK_FN || k == decls.DK_METHOD || k == decls.DK_TRAIT_METHOD) && g != NONE {
             lw.cur = d as% u32;
-            build_fn(&mut sg, &mut lw, fl, md, ds, nm, set, t, cut, tree, d as% u32);
+            build_fn(&mut sg, &mut lw, entries, md, ds, nm, set, t, cut, tree, d as% u32);
             continue;
         }
         lw.cur = owner_adt(ds, d as% u32);
@@ -3417,12 +3297,15 @@ fn field_or_variant(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.In
 // feature names of every dispatch arm, E0514 for the `from` clause of every closure parameter.
 fn syntactic(sg: &mut Sigs, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items) {
     let inode = tree.item_node.as_slice();
+    let kinds = tree.kind.as_slice();
+    let toks = tree.tok.as_slice();
     for i in 0..tree.items() {
         let base = inode[i] as usize;
         for g in base..inode[i + 1] as usize {
-            let k = kind(tree, g);
-            let a = tree.tok.as_slice()[g];
-            if k == K_TYPE_BASE && tk(t, a) == terminals.T_KW_FN {
+            let k = kinds[g];
+            if k != K_TYPE_BASE && k != K_PRIMARY && k != K_DISP_ARM { continue; }
+            if k != K_DISP_ARM && tk(t, toks[g]) != terminals.T_KW_FN { continue; }
+            if k == K_TYPE_BASE {
                 unknown_names(sg, tree, t, nm, i as% u32, base, child(tree, base, g, K_NEEDS), child(tree, base, g, K_WITHOUT));
             } else if k == K_DISP_ARM {
                 let ks = tree.kids.row(g);
@@ -3433,7 +3316,7 @@ fn syntactic(sg: &mut Sigs, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
                     let (ok, _) = feature_of(sym_text(nm, tok));
                     if !ok { sg.rows.add(D_E0708, i as% u32, tok, tok, NONE, NONE, ERR, consteval.no_scope()); }
                 }
-            } else if k == K_PRIMARY && tk(t, a) == terminals.T_KW_FN {
+            } else {
                 let pn = child(tree, base, g, K_PARAMS);
                 if pn == NONE { continue; }
                 let ks = tree.kids.row(pn as usize);

@@ -521,7 +521,7 @@ impl lw.Lower {
             let gn = self.s_chain.gargs.len() - glo;
             let mut ga = vec.Vec::<u32>.new();
             ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
-            let ret = self.inst_sig(x, callee, ga.as_slice());
+            let ret = self.call_sig(x, callee, ga.as_slice());
             if !self.going() || ret == NONE {
                 if self.going() { self.internal(ctok, "callee"); }
                 self.s_chain.gargs.truncate(glo);
@@ -561,7 +561,7 @@ impl lw.Lower {
                 let gn = self.s_chain.gargs.len() - glo;
                 let mut ga = vec.Vec::<u32>.new();
                 ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
-                let ret = self.inst_sig(x, m, ga.as_slice());
+                let ret = self.call_sig(x, m, ga.as_slice());
                 if !self.going() || ret == NONE {
                     if self.going() { self.internal(ctok, "callee"); }
                     self.s_chain.gargs.truncate(glo);
@@ -645,7 +645,7 @@ impl lw.Lower {
             let gn = self.s_chain.gargs.len() - glo;
             let mut ga = vec.Vec::<u32>.new();
             ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
-            let ret = self.inst_sig(x, m, ga.as_slice());
+            let ret = self.call_sig(x, m, ga.as_slice());
             if !self.going() || ret == NONE {
                 if self.going() { self.internal(seg, "callee"); }
                 self.s_chain.gargs.truncate(glo);

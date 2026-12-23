@@ -14,6 +14,7 @@ import text;
 const NONE: u32 = mir.NONE;
 
 pub fn borrow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.CheckOut], ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens) -> vec.Vec<u8> {
+    m.assert_whole();
     let nbodies = m.bodies();
     let mut bad_decl = vec.Vec::<u32>.new();
     for b in 0..nbodies {
@@ -30,7 +31,7 @@ pub fn borrow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.Check
     for b in 0..nbodies {
         if m.state.as_slice()[b] != mir.S_OK { continue; }
         let acc = &out[b].accesses;
-        if acc.node.len() == 0 { continue; }
+        if acc.len() == 0 { continue; }
         let d = m.decl.as_slice()[b];
         let mut skip = false;
         for bi in 0..bad_decl.len() {
@@ -43,14 +44,14 @@ pub fn borrow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.Check
         let it = ds.item.as_slice()[d as usize];
         let base = if (it as usize) < tree.item_node.len() then tree.item_node.as_slice()[it as usize] else 0u32;
         let (_, _, ln_num) = dump_mir.body_num(m, md, t, b);
-        for r in 0..acc.node.len() {
-            let raw_nd = acc.node.as_slice()[r];
+        for r in 0..acc.len() {
+            let raw_nd = acc[r].node;
             let rel_nd = if raw_nd >= base then raw_nd - base else raw_nd;
-            let raw_ln = acc.loan.as_slice()[r];
+            let raw_ln = acc[r].loan;
             li_item.push(it);
             li_node.push(rel_nd);
-            li_kind.push(acc.kind.as_slice()[r]);
-            li_verd.push(acc.verdict.as_slice()[r]);
+            li_kind.push(acc[r].kind);
+            li_verd.push(acc[r].verdict);
             if raw_ln == NONE {
                 li_has_ln.push(0);
                 li_loan.push(0);

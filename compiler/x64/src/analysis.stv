@@ -2,93 +2,29 @@
 // loop nesting depth, and value liveness as the block-local register cache needs it: which
 // values are used outside their defining block (they live in their frame home across block
 // boundaries) and which are used at all. Blocks and values are the fn's local ids.
-import ir.cfg;
+import be.blocks;
+import be.facts;
 import ir.model;
-import prims.col;
 import std.mem;
 import std.vec;
 
 pub const NONE: u32 = model.NONE;
 
 pub struct Analysis {
-    // Reachable blocks in reverse postorder (block 0 first).
+    pub edges: blocks.Edges,
+    pub facts: facts.Facts,
     pub rpo: vec.Vec<u32>,
-    // Loop nesting depth per block (0: not in a loop; unreachable blocks 0), at most 255.
-    pub loop_depth: vec.Vec<u8>,
-    // Defining block per value (`NONE`: no definition in a reachable block).
-    pub def_block: vec.Vec<u32>,
-    // Used in a reachable block other than its defining block.
-    pub escapes: vec.Vec<bool>,
-    // Used anywhere reachable.
-    pub used: vec.Vec<bool>,
     // Release, per block: the owned registers (`regs.rbit`) of the values live-in at it, and
     // at any of its successors; empty otherwise.
     pub own_in: vec.Vec<u64>,
     pub own_out: vec.Vec<u64>,
 }
 
-// Records a use of operand row k in block bi.
-fn note(m: &model.Module, k: usize, bi: u32, def_block: &[u32], escapes: &mut [bool], used: &mut [bool]) {
-    if m.opnd_kind.as_slice()[k] != model.O_VALUE { return; }
-    let v = m.opnd_id.as_slice()[k] as usize;
-    if v >= used.len() { return; }
-    used[v] = true;
-    if def_block[v] != bi { escapes[v] = true; }
-}
-
 // The analysis of fn `f` of `m`, which has a body.
-pub fn analyze(m: &model.Module, f: u32) -> Analysis {
-    let fi = f as usize;
-    let blo = m.fn_blk_lo.as_slice()[fi] as usize;
-    let nb = m.fn_blk_n.as_slice()[fi] as usize;
-    let nv = m.fn_val_n.as_slice()[fi] as usize;
-    let mut g = cfg.of(m, fi);
-    let mut rpo = vec.Vec::<u32>.new();
-    mem.swap(&mut rpo, &mut g.rpo);
-    let mut loop_depth = vec.Vec::<u8>.new();
-    mem.swap(&mut loop_depth, &mut g.depth);
-    // Definitions.
-    let mut def_block = col.filled(nv, NONE);
-    for b in 0..nb {
-        if !g.reach.as_slice()[b] { continue; }
-        let p0 = m.blk_val_lo.as_slice()[blo + b] as usize;
-        let pn = m.blk_param_n.as_slice()[blo + b] as usize;
-        for v in p0..p0 + pn {
-            if v < nv { def_block.as_mut_slice()[v] = b as% u32; }
-        }
-        let il = m.blk_ins_lo.as_slice()[blo + b] as usize;
-        let ih = il + m.blk_ins_n.as_slice()[blo + b] as usize;
-        for i in il..ih {
-            let r = m.ins_res.as_slice()[i];
-            if r != NONE && (r as usize) < nv { def_block.as_mut_slice()[r as usize] = b as% u32; }
-        }
-    }
-    // Uses.
-    let mut escapes = col.filled(nv, false);
-    let mut used = col.filled(nv, false);
-    for q in 0..rpo.len() {
-        let bi = rpo.as_slice()[q];
-        let b = blo + bi as usize;
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
-        for i in il..ih {
-            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-            let on = m.ins_opnd_n.as_slice()[i] as usize;
-            for o in ol..ol + on {
-                note(m, o, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice());
-            }
-        }
-        let top = m.blk_topnd.as_slice()[b];
-        if top != NONE { note(m, top as usize, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice()); }
-        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        let tn = m.blk_tgt_n.as_slice()[b] as usize;
-        for t in tl..tl + tn {
-            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
-            let on = m.tgt_opnd_n.as_slice()[t] as usize;
-            for o in ol..ol + on {
-                note(m, o, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice());
-            }
-        }
-    }
-    return Analysis.{ rpo: rpo, loop_depth: loop_depth, def_block: def_block, escapes: escapes, used: used, own_in: vec.Vec::<u64>.new(), own_out: vec.Vec::<u64>.new() };
+pub fn analyze(m: &model.Module, f: u32, s: &mut facts.Facts) -> Analysis {
+    let g = blocks.edges(m, f as usize);
+    let mut fa = mem.replace(s, facts.Facts.new());
+    fa.fill(m, f as usize, g.reach.as_slice());
+    let rpo = vec.Vec::<u32>.from_slice(g.rpo());
+    return Analysis.{ edges: g, facts: fa, rpo: rpo, own_in: vec.Vec::<u64>.new(), own_out: vec.Vec::<u64>.new() };
 }

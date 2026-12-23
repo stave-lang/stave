@@ -5,15 +5,10 @@
 // one's model row and block. A new instruction goes at a block's start, directly before, or
 // directly after an instruction of that numbering, also one deleted by the same edit (its old
 // position). New instructions at one place keep the order they were inserted in.
-//
-// `apply` writes the body's instructions as new rows at the end of the model's instruction
-// columns and points its blocks at them; the old rows are then read by nothing, and `canon`
-// drops them. Values keep their local ids; a new value gets the next id after the fn's values
-// (the value segment moves to the end of the column when it grows). Operands are rewritten in
-// place: a deleted value reads its replacement, followed to the end of a chain of replacements.
 import ir.model;
 import prims.col;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -43,21 +38,33 @@ pub struct Edit {
     // types of the new values
     new_ty: vec.Vec<u32>,
     changed: bool,
+    renamed: bool,
+    open: bool,
+    moved: bool,
+    o_row: vec.Vec<u32>,
+    o_blk: vec.Vec<u32>,
+    o_first: vec.Vec<u32>,
+    head: vec.Vec<u32>,
+    last: vec.Vec<u32>,
+    next: vec.Vec<u32>,
 }
 
 impl Edit {
     pub fn new(m: &model.Module, f: usize) -> Edit {
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let nb = m.fn_blk_n.as_slice()[f] as usize;
-        let nv = m.fn_val_n.as_slice()[f];
-        let mut e = Edit.{
-            f: f,
-            blo: blo,
-            nb: nb,
-            nv: nv,
+        let mut e = Edit.empty();
+        e.begin(m, f);
+        return e;
+    }
+
+    pub fn empty() -> Edit {
+        return Edit.{
+            f: 0,
+            blo: 0,
+            nb: 0,
+            nv: 0,
             row: vec.Vec::<u32>.new(),
             blk: vec.Vec::<u32>.new(),
-            first: vec.Vec::<u32>.with_capacity(nb + 1),
+            first: vec.Vec::<u32>.new(),
             rm: vec.Vec::<bool>.new(),
             rep: vec.Vec::<u32>.new(),
             n_at: vec.Vec::<u32>.new(),
@@ -70,19 +77,54 @@ impl Edit {
             n_site: vec.Vec::<u32>.new(),
             new_ty: vec.Vec::<u32>.new(),
             changed: false,
+            renamed: false,
+            open: false,
+            moved: false,
+            o_row: vec.Vec::<u32>.new(),
+            o_blk: vec.Vec::<u32>.new(),
+            o_first: vec.Vec::<u32>.new(),
+            head: vec.Vec::<u32>.new(),
+            last: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
         };
-        for b in 0..nb {
-            e.first.push(col.ids(e.row.len()));
-            let il = m.blk_ins_lo.as_slice()[blo + b];
-            for i in il..il + m.blk_ins_n.as_slice()[blo + b] {
-                e.row.push(i);
-                e.blk.push(b as% u32);
+    }
+
+    pub fn begin(&mut self, m: &model.Module, f: usize) {
+        if self.open && self.f == f { return; }
+        self.open = true;
+        self.f = f;
+        self.blo = m.fn_blk_lo.as_slice()[f] as usize;
+        self.nb = m.fn_blk_n.as_slice()[f] as usize;
+        self.nv = m.fn_val_n.as_slice()[f];
+        self.row.clear();
+        self.blk.clear();
+        self.first.clear();
+        for b in 0..self.nb {
+            self.first.push(col.ids(self.row.len()));
+            let il = m.blk_ins_lo.as_slice()[self.blo + b];
+            for i in il..il + m.blk_ins_n.as_slice()[self.blo + b] {
+                self.row.push(i);
+                self.blk.push(b as% u32);
             }
         }
-        e.first.push(col.ids(e.row.len()));
-        e.rm = col.filled(e.row.len(), false);
-        e.rep = col.filled(nv as usize, NONE);
-        return e;
+        self.first.push(col.ids(self.row.len()));
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.changed = false;
+        self.renamed = false;
+        col.refill(&mut self.rm, self.row.len(), false);
+        col.refill(&mut self.rep, self.nv as usize, NONE);
+        self.n_at.clear();
+        self.n_op.clear();
+        self.n_intr.clear();
+        self.n_ty.clear();
+        self.n_res.clear();
+        self.n_olo.clear();
+        self.n_on.clear();
+        self.n_site.clear();
+        self.new_ty.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -113,6 +155,7 @@ impl Edit {
         if v >= self.nv { return; }
         self.rep.as_mut_slice()[v as usize] = by;
         self.changed = true;
+        self.renamed = true;
     }
 
     // The place at the start of block b, before local instruction k, after it.
@@ -186,7 +229,7 @@ impl Edit {
         }
     }
 
-    fn values(&self, m: &mut model.Module) {
+    fn values(&mut self, m: &mut model.Module) {
         if self.new_ty.len() == 0 { return; }
         let f = self.f;
         let vlo = m.fn_val_lo.as_slice()[f] as usize;
@@ -197,78 +240,113 @@ impl Edit {
         }
         m.val_ty.extend_from_slice(self.new_ty.as_slice());
         m.fn_val_lo.as_mut_slice()[f] = lo;
-        m.fn_val_n.as_mut_slice()[f] = self.nv + col.ids(self.new_ty.len());
+        self.nv = self.nv + col.ids(self.new_ty.len());
+        m.fn_val_n.as_mut_slice()[f] = self.nv;
     }
 
-    fn put_old(&self, m: &mut model.Module, k: usize) {
-        let r = self.row.as_slice()[k] as usize;
-        let op = m.ins_op.as_slice()[r];
-        let intr = m.ins_intr.as_slice()[r];
-        let ty = m.ins_ty.as_slice()[r];
-        let res = m.ins_res.as_slice()[r];
-        let olo = m.ins_opnd_lo.as_slice()[r];
-        let on = m.ins_opnd_n.as_slice()[r];
-        let site = m.ins_site.as_slice()[r];
-        put_row(m, op, intr, ty, res, olo, on, site);
-    }
-
-    fn put_new(&self, m: &mut model.Module, j: usize) {
-        put_row(m, self.n_op.as_slice()[j], self.n_intr.as_slice()[j], self.n_ty.as_slice()[j], self.n_res.as_slice()[j], self.n_olo.as_slice()[j], self.n_on.as_slice()[j], self.n_site.as_slice()[j]);
-    }
-
-    // Writes the new instructions of place p, in insertion order.
-    fn put_at(&self, m: &mut model.Module, head: &[u32], next: &[u32], p: usize) {
-        let mut j = head[p];
+    fn put_new(&mut self, p: usize, at: u32, b: u32) {
+        let mut j = self.head.as_slice()[p];
         while j != NONE {
-            self.put_new(m, j as usize);
-            j = next[j as usize];
+            self.o_row.push(at + j);
+            self.o_blk.push(b);
+            j = self.next.as_slice()[j as usize];
         }
     }
 
-    pub fn apply(&self, m: &mut model.Module) {
+    pub fn step(&mut self, m: &mut model.Module) {
         if !self.changed { return; }
+        self.moved = true;
+        if self.renamed { self.operands(m); }
         self.values(m);
-        self.operands(m);
-        // per place, its new instructions as a list in insertion order
-        let places = self.nb + 2 * self.row.len();
-        let mut head = col.filled(places, NONE);
-        let mut last = col.filled(places, NONE);
-        let mut next = col.filled(self.n_at.len(), NONE);
-        for j in 0..self.n_at.len() {
-            let p = self.n_at.as_slice()[j] as usize;
-            let t = last.as_slice()[p];
-            if t == NONE {
-                head.as_mut_slice()[p] = j as% u32;
-            } else {
-                next.as_mut_slice()[t as usize] = j as% u32;
+        let at = col.ids(m.ins_op.len());
+        m.ins_op.extend_from_slice(self.n_op.as_slice());
+        m.ins_intr.extend_from_slice(self.n_intr.as_slice());
+        m.ins_ty.extend_from_slice(self.n_ty.as_slice());
+        m.ins_res.extend_from_slice(self.n_res.as_slice());
+        m.ins_opnd_lo.extend_from_slice(self.n_olo.as_slice());
+        m.ins_opnd_n.extend_from_slice(self.n_on.as_slice());
+        m.ins_site.extend_from_slice(self.n_site.as_slice());
+        let new = self.n_at.len();
+        if new > 0 {
+            let places = self.nb + 2 * self.row.len();
+            col.refill(&mut self.head, places, NONE);
+            col.refill(&mut self.last, places, NONE);
+            col.refill(&mut self.next, new, NONE);
+            for j in 0..new {
+                let p = self.n_at.as_slice()[j] as usize;
+                let t = self.last.as_slice()[p];
+                if t == NONE {
+                    self.head.as_mut_slice()[p] = j as% u32;
+                } else {
+                    self.next.as_mut_slice()[t as usize] = j as% u32;
+                }
+                self.last.as_mut_slice()[p] = j as% u32;
             }
-            last.as_mut_slice()[p] = j as% u32;
         }
-        let hs = head.as_slice();
-        let ns = next.as_slice();
+        self.o_row.clear();
+        self.o_blk.clear();
+        self.o_first.clear();
         for b in 0..self.nb {
-            let lo = col.ids(m.ins_op.len());
-            self.put_at(m, hs, ns, b);
+            let id = b as% u32;
+            self.o_first.push(col.ids(self.o_row.len()));
+            if new > 0 { self.put_new(b, at, id); }
             for k in self.first.as_slice()[b] as usize..self.first.as_slice()[b + 1] as usize {
-                self.put_at(m, hs, ns, self.nb + 2 * k);
-                if !self.rm.as_slice()[k] { self.put_old(m, k); }
-                self.put_at(m, hs, ns, self.nb + 2 * k + 1);
+                if new > 0 { self.put_new(self.nb + 2 * k, at, id); }
+                if !self.rm.as_slice()[k] {
+                    self.o_row.push(self.row.as_slice()[k]);
+                    self.o_blk.push(id);
+                }
+                if new > 0 { self.put_new(self.nb + 2 * k + 1, at, id); }
             }
-            let n = col.ids(m.ins_op.len()) - lo;
-            m.blk_ins_lo.as_mut_slice()[self.blo + b] = lo;
-            m.blk_ins_n.as_mut_slice()[self.blo + b] = n;
         }
+        self.o_first.push(col.ids(self.o_row.len()));
+        mem.swap(&mut self.row, &mut self.o_row);
+        mem.swap(&mut self.blk, &mut self.o_blk);
+        mem.swap(&mut self.first, &mut self.o_first);
+        self.reset();
+    }
+
+    pub fn flush(&mut self, m: &mut model.Module) {
+        if !self.moved { return; }
+        self.moved = false;
+        self.open = false;
+        let lo = col.ids(m.ins_op.len());
+        let rows = self.row.as_slice();
+        copy_rows(&mut m.ins_op, rows, 0);
+        copy_rows(&mut m.ins_intr, rows, 0);
+        copy_rows(&mut m.ins_ty, rows, 0);
+        copy_rows(&mut m.ins_res, rows, 0);
+        copy_rows(&mut m.ins_opnd_lo, rows, 0);
+        copy_rows(&mut m.ins_opnd_n, rows, 0);
+        copy_rows(&mut m.ins_site, rows, 0);
+        for b in 0..self.nb {
+            m.blk_ins_lo.as_mut_slice()[self.blo + b] = lo + self.first.as_slice()[b];
+            m.blk_ins_n.as_mut_slice()[self.blo + b] = self.first.as_slice()[b + 1] - self.first.as_slice()[b];
+        }
+    }
+
+    pub fn apply(&mut self, m: &mut model.Module) {
+        self.step(m);
+        self.flush(m);
     }
 }
 
-fn put_row(m: &mut model.Module, op: u16, intr: u32, ty: u32, res: u32, olo: u32, on: u32, site: u32) {
-    m.ins_op.push(op);
-    m.ins_intr.push(intr);
-    m.ins_ty.push(ty);
-    m.ins_res.push(res);
-    m.ins_opnd_lo.push(olo);
-    m.ins_opnd_n.push(on);
-    m.ins_site.push(site);
+pub fn gather<T: Copy>(to: &mut vec.Vec<T>, xs: &[T], rows: &[u32], zero: T) {
+    let lo = to.len();
+    to.resize(lo + rows.len(), zero);
+    let s = to.as_mut_slice();
+    for k in 0..rows.len() {
+        s[lo + k] = xs[rows[k] as usize];
+    }
+}
+
+fn copy_rows<T: Copy>(xs: &mut vec.Vec<T>, rows: &[u32], zero: T) {
+    let lo = xs.len();
+    xs.resize(lo + rows.len(), zero);
+    let s = xs.as_mut_slice();
+    for k in 0..rows.len() {
+        s[lo + k] = s[rows[k] as usize];
+    }
 }
 
 // Appends operand rows: one value operand v.

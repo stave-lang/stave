@@ -543,7 +543,7 @@ impl cg.Cg {
                     self.norm_into(r, src, t)?;
                     return self.bind_g(v, r);
                 }
-                Option.None if self.vreg[vi].is_none() && self.in_home[vi] && !self.is_slot[vi] => {
+                Option.None if self.vreg[vi] == cg.NOREG && self.in_home[vi] && !self.is_slot[vi] => {
                     let home = asm.Mem.base(asm.RBP, self.home_off[vi]);
                     let r = self.alloc_g()?;
                     // the home holds the 64-bit normalized value; its low bytes are the result

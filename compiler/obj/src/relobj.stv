@@ -75,8 +75,7 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
     if e.len() > 0 { return e; }
     if img.entry != image.NONE { return elf.fault_at(img, "an object file has no entry point: ", img.entry as usize); }
     if img.needed_count() > 0 { return elf.fault("an object file names no needed library"); }
-    let mut order = vec.Vec::<u32>.new();
-    return elf.check_symbols(img, &mut order);
+    return elf.check_symbols(img);
 }
 
 fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {

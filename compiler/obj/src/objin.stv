@@ -705,7 +705,7 @@ pub fn write(img: &image.Image) -> vec.Vec<u8> {
         let (wlo, whi) = img.rows(i);
         for w in wlo..whi {
             bytes.push_str(&mut out, "row");
-            push_dec(&mut out, img.row_offsets()[w] as u64);
+            push_dec(&mut out, img.row_off(w) as u64);
             push_dec(&mut out, img.row_file(w) as u64);
             push_dec(&mut out, img.row_line(w) as u64);
             push_dec(&mut out, img.row_col(w) as u64);

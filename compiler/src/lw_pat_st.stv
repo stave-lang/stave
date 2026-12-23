@@ -51,6 +51,8 @@ pub struct St {
     pub r_top: vec.Vec<u8>,
     pub r_hi: vec.Vec<u64>,
     pub r_lo: vec.Vec<u64>,
+    pub r_next: vec.Vec<u32>,
+    pub r_any: vec.Vec<u32>,
 
     // Saved environments (`save_env`) and guard state snapshots across active matches.
     pub env_vals: vec.Vec<u64>,
@@ -114,6 +116,8 @@ pub fn new() -> St {
         r_top: vec.Vec::<u8>.new(),
         r_hi: vec.Vec::<u64>.new(),
         r_lo: vec.Vec::<u64>.new(),
+        r_next: vec.Vec::<u32>.new(),
+        r_any: vec.Vec::<u32>.new(),
         env_vals: vec.Vec::<u64>.new(),
         env_st: vec.Vec::<u8>.new(),
         guard_save: vec.Vec::<u8>.new(),
@@ -174,6 +178,8 @@ impl St {
         self.r_top.clear();
         self.r_hi.clear();
         self.r_lo.clear();
+        self.r_next.clear();
+        self.r_any.clear();
         self.env_vals.clear();
         self.env_st.clear();
         self.guard_save.clear();

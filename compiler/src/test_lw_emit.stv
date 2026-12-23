@@ -40,6 +40,7 @@ import prims.xxhash;
 import std.debug;
 import std.io;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -926,6 +927,58 @@ test fn static_shape_mismatch_and_edge_cases() {
     debug.assert(!pm.lo.static_image(&xm, &mut mm, d2) && pm.lo.state == lw.S_INTERNAL, "scalar vid on struct returns false with S_INTERNAL");
     pm.lo.state = lw.S_OK;
     debug.assert(!pm.lo.static_image(&xm, &mut mm, d3) && pm.lo.state == lw.S_INTERNAL, "out-of-bounds ValId fails closed without Bounds panic");
+}
+
+fn image_of(m: &model.Module, s: usize) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.filled(64, 0);
+    let lo = m.st_data_lo.as_slice()[s] as usize;
+    for r in lo..lo + m.st_data_n.as_slice()[s] as usize {
+        let d = m.data_bytes.row(r);
+        for k in 0..d.len() {
+            b.as_mut_slice()[m.data_off.as_slice()[r] as usize + k] = d[k];
+        }
+    }
+    return b;
+}
+
+test fn an_array_of_scalars_has_the_bytes_of_its_elements_in_a_struct() {
+    let kinds = [("i8", "-1", "127", "-128"), ("i16", "-2", "300", "-32768"), ("i32", "-3", "70000", "2147483647"), ("i64", "-4", "5000000000", "-9223372036854775807"), ("u8", "255", "0", "7"), ("u16", "65535", "258", "0"), ("u32", "4294967295", "1", "65536"), ("u64", "18446744073709551615", "9", "4294967296"), ("f32", "-1.5", "0.0", "3.25"), ("f64", "-0.0", "1.0e300", "0.1"), ("bool", "true", "false", "true"), ("char", "'a'", "'\\u{1F600}'", "'\\u{0}'")];
+    let mut src = vec.Vec::<u8>.new();
+    for k in 0..kinds.len() {
+        let (t, a, b, c) = kinds[k];
+        for part in ["struct T_", t, " { a: ", t, ", b: ", t, ", c: ", t, " }\nstatic A_", t, ": [", t, "; 3] = [", a, ", ", b, ", ", c, "];\nstatic S_", t, ": T_", t, " = T_", t, ".{ a: ", a, ", b: ", b, ", c: ", c, " };\n"] {
+            src.extend_from_slice(mem.str_bytes(part));
+        }
+    }
+    src.extend_from_slice(mem.str_bytes("static HALF: [f16; 2] = [1.0, 2.0];\nfn main() {}\n"));
+    let mut p = prog(string.String.from_utf8(src).unwrap().as_str());
+    fill_fin_identity(&mut p.lo);
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    for k in 0..kinds.len() {
+        for side in ["A_", "S_"] {
+            let mut name = vec.Vec.from_slice(mem.str_bytes(side));
+            name.extend_from_slice(mem.str_bytes(kinds[k].0));
+            let d = find_static(&p.o, string.String.from_utf8(name).unwrap().as_str());
+            let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+            debug.assert(d != NONE && p.lo.static_image(&x, &mut m, d) && p.lo.going(), "a static of scalars has an image");
+        }
+        debug.assert(image_of(&m, 2 * k).as_slice().eq(image_of(&m, 2 * k + 1).as_slice()), "the same bytes");
+    }
+    let half = find_static(&p.o, "HALF");
+    {
+        let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+        debug.assert(!p.lo.static_image(&x, &mut m, half) && p.lo.state == lw.S_REFUSED && has_sub(p.lo.err_msg.as_slice(), "f16/bf16"), "an array of half floats is refused");
+    }
+    p.lo.state = lw.S_OK;
+    let bad = p.sg.cx.consts.push_bool(true);
+    let one = p.sg.cx.consts.push_int(false, 1);
+    let kids = [one, bad, one];
+    let val = p.sg.cx.consts.push_agg(&kids);
+    let d = find_static(&p.o, "A_u8");
+    p.sg.cx.consts.val.as_mut_slice()[d as usize] = val;
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    debug.assert(!p.lo.static_image(&x, &mut m, d) && p.lo.state == lw.S_INTERNAL, "an element of another kind is an internal error");
 }
 
 test fn static_variants_and_repeated_string_refs() {

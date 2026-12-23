@@ -5,9 +5,7 @@
 // the only place that names STATE; each use of the raw pointer is an `unsafe` operation whose
 // obligation is the field rules below.
 //
-// Threads (runtime.thread) share this block. Fields written after start-up are guarded:
-// the allocator fields by `alloc_lock`, the thread registry by `reg_lock` (runtime.atomic
-// futex locks); `stalled_fds`, `next_thread`, `ncpu`, and `panicking` change only through atomics.
+// Threads (runtime.thread) share this block.
 // `main_block` is main's thread block (below), written only by main.
 //
 // Thread blocks: each thread has one `Block`, reached through the thread pointer (`block()`, the
@@ -17,8 +15,9 @@
 // its own thread reads or writes a block, so its fields need no lock. The first word is the
 // block's own address: x86-64 reads the thread pointer as `fs:[0]` (static) or `gs:[0]` (dynamic).
 
-// Number of allocator size classes (runtime.alloc CLASS).
 pub const NCLASS: usize = 23;
+
+pub const NMEDIUM: usize = 6;
 
 // Thread registry (runtime.thread): MAX_THREADS live entries of REG_WORDS words each:
 // [lo, hi) address range of a stack mapping (its guard region at the bottom: [lo, guard_hi)),
@@ -124,14 +123,15 @@ pub struct State {
     pub next_thread: u64,
     pub ncpu: u64,
     pub reg: [usize; REG_LEN],
+    pub medium: [usize; NMEDIUM],
+    pub medium_free: usize,
+    pub medium_lock: u32,
 }
 
 // The one process-wide block. Who may read and write which field, and under what:
 // - start-up fields (argc .. altstack_size, `guard_*`, `stack_*`, `page_size`, `hwcap*`, `tls_ready`):
 //   written by runtime.start (and runtime.panic.install) before main, while no other thread exists;
 //   read-only afterwards, so reads take no lock;
-// - allocator fields (`free`, `arena_*`, `small_mapped`, `large_mapped`): read and written only
-//   with `alloc_lock` held;
 // - registry (`reg`): written only with `reg_lock` held; all four words of an entry are stored by
 //   atomic swaps and read lock-free by the signal handler with atomic loads;
 // - `alloc_lock`, `reg_lock`, `stalled_fds`, `next_thread`, `ncpu`, `panicking`: accessed only
@@ -183,6 +183,9 @@ static mut STATE: State = State.{
     next_thread: 0,
     ncpu: 0,
     reg: [0; REG_LEN],
+    medium: [0; NMEDIUM],
+    medium_free: 0,
+    medium_lock: 0,
 };
 
 pub fn get() -> *mut State {

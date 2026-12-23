@@ -6,6 +6,7 @@
 import stack;
 import ir.bytes;
 import ir.read;
+import prims.col;
 import std.debug;
 import std.io;
 import std.mem;
@@ -58,6 +59,10 @@ fn dump_of(body: &[u8], uses: &[&str]) -> vec.Vec<u8> {
     let r = stack.compute(&g, &ld.m, frame.as_slice(), traps.as_slice(), ld.m.main);
     let mut d = vec.Vec::<u8>.new();
     stack.dump(&g, &ld.m, &r, sym.as_slice(), &mut d);
+    let side = stack.compute_split(&g, &ld.m, frame.as_slice(), traps.as_slice(), ld.m.main, 0);
+    let mut e = vec.Vec::<u8>.new();
+    stack.dump(&g, &ld.m, &side, sym.as_slice(), &mut e);
+    debug.assert(e.as_slice().eq(d.as_slice()), "two threads give the bound of one");
     return d;
 }
 
@@ -371,4 +376,51 @@ test fn non_code_chain_and_cycle_in_component() {
             "rtable 128",
         ],
     );
+}
+
+test fn depths_are_those_of_peeling_from_the_sinks() {
+    let mut seed: u64 = 12345;
+    for round in 0..60usize {
+        let n = 1 + round % 12;
+        let mut start = vec.Vec::<u32>.new();
+        let mut to = vec.Vec::<u32>.new();
+        let mut weight = vec.Vec::<u64>.new();
+        let mut leaf = vec.Vec::<stack.Depth>.new();
+        let mut poison = vec.Vec::<stack.Depth>.new();
+        start.push(0);
+        for x in 0..n {
+            for y in 0..n {
+                seed = seed *% 6364136223846793005 +% 1442695040888963407;
+                if (seed >> 40) % 11 < 2 { to.push(y as% u32); }
+            }
+            start.push(to.len() as% u32);
+            weight.push(seed >> 52);
+            leaf.push(stack.bounded((seed >> 33) & 0xfff));
+            poison.push(if (seed >> 20) % 9 == 0 then stack.unbounded(stack.W_FOREIGN, x as% u32) else stack.bounded(0));
+        }
+        let mut p = stack.Paths.new(n);
+        for x in 0..n {
+            p.visit(start.as_slice(), to.as_slice(), weight.as_slice(), leaf.as_slice(), poison.as_slice(), (n - 1 - x) as% u32);
+        }
+        let mut has = col.filled(n, false);
+        let mut done = col.filled(n, stack.bounded(0));
+        for _ in 0..n {
+            for x in 0..n {
+                let mut all = true;
+                let mut best = leaf[x];
+                for k in start[x] as usize..start[x + 1] as usize {
+                    let y = to[k] as usize;
+                    if !has[y] { all = false; }
+                    best = stack.max_d(best, done[y]);
+                }
+                if !all || has[x] { continue; }
+                has[x] = true;
+                done[x] = if poison[x].why == stack.W_OK then stack.add_d(weight[x], best) else poison[x];
+            }
+        }
+        for x in 0..n {
+            debug.assert((p.state[x] == stack.DONE) == has[x], "a depth");
+            if has[x] { debug.assert(p.done[x].why == done[x].why && p.done[x].bytes == done[x].bytes && p.done[x].at == done[x].at, "the same depth"); }
+        }
+    }
 }

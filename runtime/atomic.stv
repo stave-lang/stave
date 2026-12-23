@@ -69,10 +69,19 @@ fn cas_u64(p: *mut u64, expected: u64, new: u64) -> u64 {
 
 // ---- futex lock ----
 
+const SPIN: u32 = 100;
+
 pub unsafe("w is a 4-byte aligned lock word (initially 0) that outlives every holder and waiter")
 fn lock(w: *mut u32) {
     if link.is_lib() { state.deepen(1); }
     let mut c = unsafe("w is the aligned lock word of this fn's obligation, mapped until every holder and waiter is done") cas_u32(w, 0, 1);
+    if c == 0 { return; }
+    let mut k: u32 = 0;
+    while c == 1 && k < SPIN {
+        c = unsafe("w is the aligned lock word of this fn's obligation, mapped until every holder and waiter is done") load_u32(w as *const u32);
+        k = k +% 1;
+    }
+    if c == 0 { c = unsafe("w is the aligned lock word of this fn's obligation, mapped until every holder and waiter is done") cas_u32(w, 0, 1); }
     if c == 0 { return; }
     if c != 2 {
         c = unsafe("w is the aligned lock word of this fn's obligation, mapped until every holder and waiter is done") swap_u32(w, 2);

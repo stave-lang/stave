@@ -1,0 +1,112 @@
+import par;
+import std.atomic;
+import std.debug;
+import std.thread;
+import std.vec;
+
+const COUNTS: [usize; 9] = [0, 1, 2, 3, 15, 16, 17, 1000, 20000];
+
+struct Job {
+    seen: u32,
+    index: usize,
+    turn: usize,
+    worker: usize,
+    out: vec.Vec<usize>,
+}
+
+fn jobs(n: usize) -> vec.Vec<Job> {
+    let mut v = vec.Vec::<Job>.with_capacity(n);
+    for _ in 0..n {
+        v.push(Job.{ seen: 0, index: 0, turn: 0, worker: 0, out: vec.Vec::<usize>.new() });
+    }
+    return v;
+}
+
+fn run(js: &mut [Job], w: usize) {
+    let q = par.Queue.new(js);
+    thread.par_for(0, w, fn(me: usize) {
+        let mut turn: usize = 0;
+        let mut scratch = vec.Vec::<usize>.new();
+        loop {
+            match q.take() {
+                Option.Some((i, j)) => {
+                    scratch.clear();
+                    for k in 0..i % 7 { scratch.push(i + k); }
+                    j.seen = j.seen + 1;
+                    j.index = i;
+                    j.turn = turn;
+                    j.worker = me;
+                    j.out.extend_from_slice(scratch.as_slice());
+                    turn = turn + 1;
+                }
+                Option.None => { break; }
+            }
+        }
+        debug.assert(q.take().is_none(), "an empty queue stays empty");
+    });
+}
+
+fn check(n: usize, w: usize) {
+    let mut js = jobs(n);
+    run(js.as_mut_slice(), w);
+    let mut turns = vec.Vec::<usize>.filled(w, 0);
+    for i in 0..n {
+        let j = &js[i];
+        debug.assert(j.seen == 1, "each element is handed out once");
+        debug.assert(j.index == i, "the index is the element's own");
+        debug.assert(j.turn == turns[j.worker], "the items of one worker ascend");
+        turns[j.worker] = turns[j.worker] + 1;
+        debug.assert(j.out.len() == i % 7, "the element is the caller's to write");
+        for k in 0..j.out.len() { debug.assert(j.out[k] == i + k, "no other worker wrote it"); }
+    }
+}
+
+test fn every_element_once() {
+    for k in 0..COUNTS.len() {
+        let n = COUNTS[k];
+        check(n, 1);
+        check(n, 3);
+        check(n, 16);
+        check(n, par.workers(n));
+    }
+}
+
+test fn more_workers_than_elements() {
+    check(1, 40);
+    check(3, 64);
+}
+
+test fn one_caller_sees_index_order() {
+    let mut xs = [10u32, 11, 12];
+    {
+        let q = par.Queue.new(&mut xs);
+        for i in 0..3usize {
+            let (k, x) = q.take().unwrap();
+            debug.assert(k == i && *x == 10 + (i as% u32), "in index order");
+            *x = 0;
+        }
+        debug.assert(q.take().is_none() && q.take().is_none(), "then nothing");
+    }
+    debug.assert((&xs[0..3]).eq(&[0u32, 0, 0]), "the slice is the caller's again");
+}
+
+test fn elements_of_no_size() {
+    let mut xs = [(); 100];
+    let q = par.Queue.new(&mut xs);
+    let hits = atomic.Usize.new(0);
+    thread.par_for(0, 8, fn(_w: usize) {
+        loop {
+            match q.take() {
+                Option.Some((i, _)) => { let _ = hits.fetch_add(i + 1); }
+                Option.None => { break; }
+            }
+        }
+    });
+    debug.assert(hits.load() == 5050, "every index once");
+}
+
+test fn workers_is_the_smaller_number() {
+    debug.assert(par.workers(0) == 0, "none for nothing");
+    debug.assert(par.workers(1) == 1, "one for one");
+    debug.assert(par.workers(0xFFFF_FFFF) == thread.workers(), "at most one per CPU");
+}

@@ -246,3 +246,46 @@ test fn has_err_and_holds_param_cache_dag_types() {
     debug.assert(!tab.has_err(tc) && !tab.holds_param(tc), "40-level concrete tuple DAG");
     debug.assert(tab.has_err(te) && !tab.holds_param(te), "40-level error tuple DAG");
 }
+
+fn nest(tab: &mut types.Table, u8t: u32) -> [u32; 5] {
+    tab.begin();
+    tab.push(u8t);
+    tab.push(u8t);
+    let p = tab.intern(types.TK_TUPLE, 0, 0);
+    let r = tab.mk_ref(false, p);
+    tab.begin();
+    tab.push_garg(types.GA_VALUE, 0, 7);
+    let s = tab.intern(types.TK_ARRAY, r, 0);
+    tab.begin();
+    tab.push_garg(types.GA_TYPE, s, 0);
+    tab.push_garg(types.GA_VALUE, 0, 3);
+    let d = tab.intern(types.TK_ADT, 5, 0);
+    tab.begin();
+    tab.push(d);
+    tab.push(p);
+    return [p, r, s, d, tab.intern(types.TK_TUPLE, 0, 0)];
+}
+
+test fn a_row_adopted_from_a_clone_is_the_row_interned_in_place() {
+    let mut a = types.Table.new();
+    let u8t = a.int(false, 8);
+    let base = a.len();
+    let mut w = a.cloned();
+    debug.assert(w.len() == base && w.int(false, 8) == u8t, "a clone knows the same types");
+    let _ = a.mk_ptr(false, u8t);
+    let made = nest(&mut w, u8t);
+    let mut map = vec.Vec::<u32>.new();
+    for t in 0..base {
+        map.push(t as% u32);
+    }
+    for t in base..w.len() {
+        let g = a.adopt(&w, t as% u32, map.as_slice());
+        map.push(g);
+    }
+    let n = a.len();
+    let want = nest(&mut a, u8t);
+    debug.assert(a.len() == n, "every row was adopted");
+    for k in 0..5usize {
+        debug.assert(map.as_slice()[made[k] as usize] == want[k], "the same id");
+    }
+}

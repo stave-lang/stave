@@ -273,3 +273,16 @@ test fn vec_sources() {
     let k1 = cap(cs, lo + 1, 0);
     debug.assert(shape(cs, lo + 1, 1) && k1.mode == captures.M_REF, "b: `v` read");
 }
+
+const FN_TOKENS: &str = "fn takes(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(x);\n}\nfn makes(f: fn(u32) -> u32) -> u32 {\n    let y: u32 = 1;\n    return takes(fn(x: u32) -> u32 { return x + y; }, f(2));\n}\nfn none() {}\nfn waits(x: u32) {\n    scope {\n        spawn { let z = x; }\n    }\n}\nfn main() {}\n";
+
+test fn bodies_with_and_without_closures() {
+    let r = run(FN_TOKENS);
+    debug.assert(r.cs.len() == 2, "a closure and a `spawn` body; a fn type is none");
+    let want = [0usize, 1, 0, 1, 0];
+    let names = ["takes", "makes", "none", "waits", "main"];
+    for i in 0..names.len() {
+        let (a, b) = r.cs.bodies(r.o.item(r.o.module("main"), names[i]));
+        debug.assert(b - a == want[i], "the bodies of each fn");
+    }
+}

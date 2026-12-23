@@ -649,8 +649,7 @@ test fn add_file_and_debug_line_dedup_many_dirs() {
     debug.assert(img.set_entry(st), "set entry");
     let funcs = [st];
     let addrs = [0x40_1000u64];
-    let order = [0u32, 1, 2];
-    let dl = dwarf.debug_line(&img, &funcs, &addrs, &order);
+    let dl = dwarf.debug_line(&img, &funcs, &addrs);
     let b = dl.as_slice();
     // DWARF5 unit header (12 bytes) + 6 standard header bytes + 12 opcode lengths = 30.
     let mut pos: usize = 30;
@@ -840,6 +839,11 @@ test fn relocated_rodata_goes_to_data_rel_ro() {
     rela_is(e, ".rela.data", 0, 0, ".rodata", 1, 9);
     let r = sec_field(e, ".rodata", SH_OFFSET) as usize;
     debug.assert(e[r..r + 16].eq(&[1u8, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]), "rodata without relocations");
+}
+
+test fn zeroed_data_may_lie_behind_the_end_of_an_object_file() {
+    let file = object_of(object_text(30, "bss \"far\" 8 1048576").as_slice());
+    debug.assert(file.len() < 1048576 && sec_field(file.as_slice(), ".bss", SH_ALIGN) == 1048576, "it takes no bytes of the file");
 }
 
 test fn an_object_is_a_function_of_the_image() {

@@ -32,6 +32,9 @@ import generated.terminals;
 import items;
 import lex;
 import source;
+import std.debug;
+import std.soa;
+import std.thread;
 import std.vec;
 
 const W: usize = terminals.NTERM;
@@ -40,10 +43,9 @@ const NT_BIT: u32 = 0x8000;
 const NT_MASK: u32 = 0x7fff;
 const NONE16: u32 = ast.NONE16;
 
-// Stack entries: the symbol (a terminal id, `NT_BIT | nonterminal`, or `CLOSE`) in bits 0..16,
-// the nonterminal whose production pushed it in bits 16..28, and the cast-tracking flags.
 const SYM_MASK: u32 = 0xFFFF;
 const CLOSE: u32 = 0xFFFF;
+const CHAIN_BIT: u32 = 0x4000;
 const PROD_SHIFT: u32 = 16;
 const PROD_MASK: u32 = 0xFFF;
 // The entry is on the right edge of a cast's type.
@@ -57,6 +59,7 @@ const SLOW: u32 = 0xFFFF_FFFF;
 const EPS: u32 = 0xFFFF_FFFE;
 // A macro that leaves no terminal on top.
 const NO_TERM: u32 = 0xFFFF_FFFF;
+const NO_REST: u32 = 0xFFFF_FFFF;
 // Macro op: a node opened and closed inside the macro, `EMIT | size << 8 | kind`; any other op
 // is the kind of a node it leaves open.
 const EMIT: u32 = 0x8000_0000;
@@ -67,6 +70,7 @@ const GONE: u32 = 0x4000_0000;
 // terminals consumed before it opened.
 const OWN: u32 = 256;
 const KIND_MASK: u32 = 255;
+const PAR_TOKENS: usize = 4096;
 
 pub struct Tables {
     table: vec.Vec<i16>,
@@ -89,6 +93,64 @@ pub struct Tables {
     mpush_off: vec.Vec<u32>,
     mpush: vec.Vec<u32>,
     mterm: vec.Vec<u32>,
+    chains: Chains,
+    room: usize,
+}
+
+struct Chains {
+    parent: vec.Vec<u32>,
+    kind: vec.Vec<u32>,
+    rest: vec.Vec<u32>,
+    child: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    stop: vec.Vec<u16>,
+}
+
+impl Chains {
+    fn new() -> Chains {
+        let mut c = Chains.{ parent: vec.Vec::<u32>.new(), kind: vec.Vec::<u32>.new(), rest: vec.Vec::<u32>.new(), child: vec.Vec::<u32>.new(), next: vec.Vec::<u32>.new(), stop: vec.Vec::<u16>.new() };
+        let _ = c.add(0, 0, NO_REST);
+        return c;
+    }
+
+    fn add(&mut self, parent: u32, kind: u32, rest: u32) -> u32 {
+        let id = self.kind.len() as% u32;
+        self.parent.push(parent);
+        self.kind.push(kind);
+        self.rest.push(rest);
+        self.child.push(0);
+        self.next.push(0);
+        if id != 0 {
+            let p = parent as usize;
+            self.next.as_mut_slice()[id as usize] = self.child.as_slice()[p];
+            self.child.as_mut_slice()[p] = id;
+        }
+        return id;
+    }
+
+    fn below(&mut self, parent: u32, kind: u32, rest: u32) -> u32 {
+        let mut c = self.child.as_slice()[parent as usize];
+        while c != 0 {
+            let k = c as usize;
+            if self.kind.as_slice()[k] == kind && self.rest.as_slice()[k] == rest { return c; }
+            c = self.next.as_slice()[k];
+        }
+        debug.assert(self.kind.len() < CHAIN_BIT as usize, "a chain id fits its stack entry");
+        return self.add(parent, kind, rest);
+    }
+
+    fn set_stops(&mut self, mcell: &[u32]) {
+        for _ in 0..W { self.stop.push(0); }
+        for id in 1..self.kind.len() {
+            let rest = self.rest.as_slice()[id];
+            let up = self.parent.as_slice()[id] as usize * W;
+            for c in 0..W {
+                let eps = rest == NO_REST || mcell[(rest & NT_MASK) as usize * W + c] == EPS;
+                let above = self.stop.as_slice()[up + c];
+                self.stop.push(if eps then above else id as% u16);
+            }
+        }
+    }
 }
 
 // The production of nonterminal nt on lookahead c (a split token falls back to its first
@@ -260,15 +322,34 @@ pub fn tables() -> Tables {
         mpush_off: vec.Vec::<u32>.new(),
         mpush: vec.Vec::<u32>.new(),
         mterm: vec.Vec::<u32>.new(),
+        chains: Chains.new(),
+        room: 0,
     };
-    let Macros.{ mcell, mops_off, mops, mpush_off, mpush, mterm } = build_macros(&t);
+    let Macros.{ mcell, mops_off, mops, mpush_off, mpush, mterm, chains } = build_macros(&t);
     t.mcell = mcell;
     t.mops_off = mops_off;
     t.mops = mops;
     t.mpush_off = mpush_off;
     t.mpush = mpush;
     t.mterm = mterm;
+    t.chains = chains;
+    t.room = widest(t.off.as_slice(), widest(t.mops_off.as_slice(), widest(t.mpush_off.as_slice(), 0))) + 2;
     return t;
+}
+
+pub fn tables_without_macros() -> Tables {
+    let mut t = tables();
+    t.mcell.as_mut_slice().fill(SLOW);
+    return t;
+}
+
+fn widest(off: &[u32], least: usize) -> usize {
+    let mut w = least;
+    for k in 1..off.len() {
+        let n = (off[k] - off[k - 1]) as usize;
+        if n > w { w = n; }
+    }
+    return w;
 }
 
 struct Macros {
@@ -278,45 +359,99 @@ struct Macros {
     mpush_off: vec.Vec<u32>,
     mpush: vec.Vec<u32>,
     mterm: vec.Vec<u32>,
+    chains: Chains,
+}
+
+fn chain_len(pass: &[bool], ops: &[u32], push: &[u32], o: usize, p: usize) -> (usize, usize) {
+    let mut n: usize = 0;
+    let mut q = p;
+    while o + n + 1 < ops.len() && ops[o + n] < EMIT && ops[o + n + 1] < EMIT && pass[ops[o + n] as usize] {
+        let mut e = q + 1;
+        if push[e] != CLOSE && push[e] & NT_BIT != 0 { e = e + 1; }
+        if push[e] != CLOSE { break; }
+        n = n + 1;
+        q = e;
+    }
+    return (n, q);
+}
+
+fn push_macro(m: &mut Macros, pass: &[bool], ops: &[u32], push: &[u32]) {
+    let mut o: usize = 0;
+    let mut p: usize = 0;
+    while p < push.len() {
+        if push[p] != CLOSE {
+            m.mpush.push(push[p]);
+            p = p + 1;
+            continue;
+        }
+        while ops[o] >= EMIT {
+            m.mops.push(ops[o]);
+            o = o + 1;
+        }
+        let (n, end) = chain_len(pass, ops, push, o, p);
+        if n == 0 {
+            m.mops.push(ops[o]);
+            m.mpush.push(CLOSE);
+            o = o + 1;
+            p = p + 1;
+            continue;
+        }
+        let mut id: u32 = 0;
+        for _ in 0..n {
+            let bare = push[p + 1] == CLOSE;
+            id = m.chains.below(id, ops[o], if bare then NO_REST else push[p + 1]);
+            o = o + 1;
+            p = p + (if bare then 1 else 2);
+        }
+        debug.assert(p == end, "a chain covers its entries");
+        m.mops.push(ops[o - 1]);
+        m.mpush.push(CHAIN_BIT | id);
+    }
+    m.mops.extend_from_slice(&ops[o..ops.len()]);
+    m.mops_off.push(m.mops.len() as% u32);
+    m.mpush_off.push(m.mpush.len() as% u32);
 }
 
 fn build_macros(t: &Tables) -> Macros {
-    let mut m = Sim.{ ev: vec.Vec::<u32>.new(), stack: vec.Vec::<u32>.new(), open: vec.Vec::<u32>.new() };
-    let mut mcell = vec.Vec::<u32>.with_capacity(ll1_table.NNT * W);
-    let mut mops_off = vec.Vec::<u32>.new();
-    let mut mops = vec.Vec::<u32>.new();
-    let mut mpush_off = vec.Vec::<u32>.new();
-    let mut mpush = vec.Vec::<u32>.new();
-    let mut mterm = vec.Vec::<u32>.new();
-    mops_off.push(0);
-    mpush_off.push(0);
+    let mut s = Sim.{ ev: vec.Vec::<u32>.new(), stack: vec.Vec::<u32>.new(), open: vec.Vec::<u32>.new() };
+    let mut m = Macros.{
+        mcell: vec.Vec::<u32>.with_capacity(ll1_table.NNT * W),
+        mops_off: vec.Vec::<u32>.new(),
+        mops: vec.Vec::<u32>.new(),
+        mpush_off: vec.Vec::<u32>.new(),
+        mpush: vec.Vec::<u32>.new(),
+        mterm: vec.Vec::<u32>.new(),
+        chains: Chains.new(),
+    };
+    m.mops_off.push(0);
+    m.mpush_off.push(0);
+    let mut ops = vec.Vec::<u32>.new();
     for nt in 0..ll1_table.NNT {
         for c in 0..W {
-            match simulate(t, &mut m, nt as% u32, c as% u32) {
-                Option.None => { mcell.push(SLOW); }
+            if cell_prod(t.table.as_slice(), t.split_first.as_slice(), nt, c as% u32) < 0 {
+                m.mcell.push(SLOW);
+                continue;
+            }
+            match simulate(t, &mut s, nt as% u32, c as% u32) {
+                Option.None => { m.mcell.push(SLOW); }
                 Option.Some(term) => {
-                    let mut nops: usize = 0;
-                    let ev = m.ev.as_slice();
-                    for k in 0..ev.len() {
-                        if ev[k] != GONE { nops = nops + 1; }
+                    ops.clear();
+                    for k in 0..s.ev.len() {
+                        if s.ev.as_slice()[k] != GONE { ops.push(s.ev.as_slice()[k]); }
                     }
-                    if nops == 0 && m.stack.len() == 0 && term == NO_TERM {
-                        mcell.push(EPS);
+                    if ops.len() == 0 && s.stack.len() == 0 && term == NO_TERM {
+                        m.mcell.push(EPS);
                     } else {
-                        mcell.push(mterm.len() as% u32);
-                        for k in 0..ev.len() {
-                            if ev[k] != GONE { mops.push(ev[k]); }
-                        }
-                        mops_off.push(mops.len() as% u32);
-                        mpush.extend_from_slice(m.stack.as_slice());
-                        mpush_off.push(mpush.len() as% u32);
-                        mterm.push(term);
+                        m.mcell.push(m.mterm.len() as% u32);
+                        push_macro(&mut m, t.pass.as_slice(), ops.as_slice(), s.stack.as_slice());
+                        m.mterm.push(term);
                     }
                 }
             }
         }
     }
-    return Macros.{ mcell: mcell, mops_off: mops_off, mops: mops, mpush_off: mpush_off, mpush: mpush, mterm: mterm };
+    m.chains.set_stops(m.mcell.as_slice());
+    return m;
 }
 
 // The machine's state, reused across items. `stack` and `open` are used up to a mark and
@@ -325,15 +460,114 @@ pub struct Scratch {
     stack: vec.Vec<u32>,
     open: vec.Vec<u32>,
     d2: vec.Vec<u32>,
-    kids: vec.Vec<u32>,
     fail: ast.Fail,
 }
 
 pub fn scratch() -> Scratch {
-    let mut s = Scratch.{ stack: vec.Vec::<u32>.new(), open: vec.Vec::<u32>.new(), d2: vec.Vec::<u32>.new(), kids: vec.Vec::<u32>.new(), fail: ast.no_fail() };
-    grow(&mut s.stack, 64);
-    grow(&mut s.open, 64);
-    return s;
+    return Scratch.{ stack: vec.Vec::<u32>.zeroed(256), open: vec.Vec::<u32>.zeroed(256), d2: vec.Vec::<u32>.new(), fail: ast.no_fail() };
+}
+
+struct Part {
+    items: (usize, usize),
+    n: usize,
+    kind: vec.Vec<u8>,
+    tok: vec.Vec<u32>,
+    tok_end: vec.Vec<u32>,
+    size: vec.Vec<u32>,
+    parent: vec.Vec<u32>,
+    kid: vec.Vec<u32>,
+    kid_end: vec.Vec<u32>,
+    item_end: vec.Vec<u32>,
+    status: vec.Vec<u8>,
+    fail: vec.Vec<ast.Fail>,
+}
+
+impl Part {
+    fn new(lo: usize, hi: usize) -> Part {
+        return Part.{
+            items: (lo, hi),
+            n: 0,
+            kind: vec.Vec::<u8>.new(),
+            tok: vec.Vec::<u32>.new(),
+            tok_end: vec.Vec::<u32>.new(),
+            size: vec.Vec::<u32>.new(),
+            parent: vec.Vec::<u32>.new(),
+            kid: vec.Vec::<u32>.new(),
+            kid_end: vec.Vec::<u32>.new(),
+            item_end: vec.Vec::<u32>.with_capacity(hi - lo),
+            status: vec.Vec::<u8>.with_capacity(hi - lo),
+            fail: vec.Vec::<ast.Fail>.with_capacity(hi - lo),
+        };
+    }
+
+    fn reserve(&mut self, nodes: usize) {
+        self.kind.reserve(nodes);
+        self.tok.reserve(nodes);
+        self.tok_end.reserve(nodes);
+        self.size.reserve(nodes);
+        self.parent.reserve(nodes);
+        self.kid.reserve(nodes);
+        self.kid_end.reserve(nodes);
+    }
+
+    fn lengthen(&mut self, need: usize) {
+        let n = need + need / 8 + 1024;
+        self.kind.resize(n, 0);
+        self.tok.resize(n, 0);
+        self.tok_end.resize(n, 0);
+        self.size.resize(n, 0);
+    }
+
+    fn trim(&mut self) {
+        self.kind.truncate(self.n);
+        self.tok.truncate(self.n);
+        self.tok_end.truncate(self.n);
+        self.size.truncate(self.n);
+    }
+
+    fn end_item(&mut self, status: u8, f: ast.Fail) {
+        self.item_end.push(self.n as% u32);
+        self.status.push(status);
+        self.fail.push(f);
+    }
+
+    fn drop_item(&mut self, base: usize, status: u8, f: ast.Fail) {
+        self.n = base;
+        self.end_item(status, f);
+    }
+
+    fn link(&mut self, base: usize) {
+        let size = &self.size.as_slice()[base..self.n];
+        let n = size.len();
+        let k0 = self.kid.len();
+        self.parent.resize(base + n, ast.NONE);
+        self.kid.resize(k0 + n, 0);
+        self.kid_end.reserve(n);
+        let parent = &mut self.parent.as_mut_slice()[base..base + n];
+        let kid = &mut self.kid.as_mut_slice()[k0..k0 + n];
+        let mut used: usize = 0;
+        for v in 0..n {
+            let lo = v - (size[v] as usize);
+            let mut c = v;
+            let mut m: usize = 0;
+            while c > lo {
+                c = c - 1 - (size[c - 1] as usize);
+                m = m + 1;
+            }
+            used = used + m;
+            let mut w = used;
+            c = v;
+            while c > lo {
+                c = c - 1;
+                w = w - 1;
+                kid[w] = c as% u32;
+                parent[c] = v as% u32;
+                c = c - (size[c] as usize);
+            }
+            self.kid_end.push((k0 + used) as% u32);
+        }
+        self.kid.truncate(k0 + used);
+    }
 }
 
 // A traced run of one item (`trace_item`). Per token `first + k`: `producer[k]`, the nonterminal
@@ -402,35 +636,14 @@ impl Trace {
     }
 }
 
-// Lengthens v (zero-filled) to at least `need` entries, at least doubling it.
-fn grow(v: &mut vec.Vec<u32>, need: usize) {
-    let mut n = v.len() * 2;
-    if n < 64 { n = 64; }
-    while n < need {
-        n = n * 2;
-    }
-    while v.len() < n {
-        v.push(0);
-    }
-}
-
-// Lengthens the node columns of out to at least `need` rows; `run` cuts the rows it did not use.
-// The rows added are twice the shortfall plus a constant, so an item adds O(its nodes) rows over
-// all its calls (the columns are cut back to the rows in use after every item).
-fn grow_nodes(out: &mut ast.Ast, need: usize) {
-    let n = need + (need - out.kind.len()) + 64;
-    while out.kind.len() < n {
-        out.kind.push(0);
-        out.tok.push(0);
-        out.tok_end.push(0);
-        out.size.push(0);
-    }
+fn lengthen(v: &mut vec.Vec<u32>, need: usize) {
+    if need > v.len() { v.resize(need * 2, 0); }
 }
 
 // Runs the machine over kinds[begin..end] (global token indices) from `[EOF, start]` and appends
 // the nodes to out. Returns false at the first error, its state in s.fail (the caller drops the
 // rows from its start on). A trace that is on takes every step one by one and records into tr.
-fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, start: u32, out: &mut ast.Ast, tr: &mut Trace) -> bool {
+fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, start: u32, out: &mut Part, tr: &mut Trace) -> bool {
     let tracing = tr.on;
     let table = t.table.as_slice();
     let rhs = t.rhs.as_slice();
@@ -447,21 +660,20 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
     let mpush_off = t.mpush_off.as_slice();
     let mpush = t.mpush.as_slice();
     let mterm = t.mterm.as_slice();
+    let up = t.chains.parent.as_slice();
+    let level = t.chains.kind.as_slice();
+    let rest = t.chains.rest.as_slice();
+    let stop = t.chains.stop.as_slice();
+    let room = t.room;
     let generic_args = node_kinds.KIND_GENERIC_ARGS as usize;
     s.d2.clear();
-    let mut st = s.stack.as_mut_slice();
-    let mut op = s.open.as_mut_slice();
-    st[0] = EOF;
-    st[1] = NT_BIT | start;
+    s.stack.as_mut_slice()[0] = EOF;
+    s.stack.as_mut_slice()[1] = NT_BIT | start;
     let mut sp: usize = 2;
     let mut osp: usize = 0;
-    let base = out.kind.len();
+    let base = out.n;
     // the node rows in use, and the columns written through
     let mut nn = base;
-    let mut nk = out.kind.as_mut_slice();
-    let mut ntok = out.tok.as_mut_slice();
-    let mut nend = out.tok_end.as_mut_slice();
-    let mut nsize = out.size.as_mut_slice();
     let mut i = begin;
     let mut cur: u32 = if i < end then kinds[i] as u32 else EOF;
     let mut shift: u32 = 0;
@@ -469,11 +681,21 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
     let mut nterm: u32 = 0;
     let mut last_end: u32 = begin as% u32;
     while sp > 0 {
-        sp = sp - 1;
-        let mut e = st[sp];
-        let sym = e & SYM_MASK;
-        if sym == CLOSE {
-            if osp > 0 {
+        lengthen(&mut s.stack, sp + room);
+        lengthen(&mut s.open, osp + 4 * room);
+        if nn + room > out.kind.len() { out.lengthen(nn + room); }
+        let st = s.stack.as_mut_slice();
+        let op = s.open.as_mut_slice();
+        let nk = out.kind.as_mut_slice();
+        let ntok = out.tok.as_mut_slice();
+        let nend = out.tok_end.as_mut_slice();
+        let nsize = out.size.as_mut_slice();
+        while sp > 0 && sp + room <= st.len() && osp + 4 * room <= op.len() && nn + room <= nk.len() {
+            sp = sp - 1;
+            let mut e = st[sp];
+            let sym = e & SYM_MASK;
+            if sym == CLOSE {
+                if osp == 0 { continue; }
                 osp = osp - 4;
                 let kw = op[osp];
                 let kind = kw & KIND_MASK;
@@ -483,13 +705,6 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
                 // and no terminal of its own is left out
                 let bare = pass[kind as usize] && kw & OWN == 0 && b > 0 && nsize[nn - 1] + 1 == b;
                 if !bare {
-                    if nn == nk.len() {
-                        grow_nodes(out, nn + 1);
-                        nk = out.kind.as_mut_slice();
-                        ntok = out.tok.as_mut_slice();
-                        nend = out.tok_end.as_mut_slice();
-                        nsize = out.size.as_mut_slice();
-                    }
                     nk[nn] = kind as% u8;
                     ntok[nn] = tok;
                     nend[nn] = if op[osp + 3] != nterm then last_end else tok;
@@ -497,140 +712,129 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
                     nn = nn + 1;
                 }
                 if tracing { tr.close_node(); }
-            }
-            continue;
-        }
-        if sym & NT_BIT != 0 {
-            let nt = (sym & NT_MASK) as usize;
-            let mi = if tracing || e & (F_CAST | F_D2) != 0 then SLOW else mcell[nt * W + (cur as usize)];
-            if mi == EPS { continue; }
-            if mi != SLOW {
-                let mk = mi as usize;
-                let count = (nn - base) as% u32;
-                let mut emitted: u32 = 0;
-                let ia = i as% u32;
-                let oa = mops_off[mk] as usize;
-                let ob = mops_off[mk + 1] as usize;
-                if nn + (ob - oa) > nk.len() {
-                    grow_nodes(out, nn + (ob - oa));
-                    nk = out.kind.as_mut_slice();
-                    ntok = out.tok.as_mut_slice();
-                    nend = out.tok_end.as_mut_slice();
-                    nsize = out.size.as_mut_slice();
-                }
-                for k in oa..ob {
-                    let x = mops[k];
-                    if x & EMIT != 0 {
-                        nk[nn] = (x & KIND_MASK) as% u8;
-                        ntok[nn] = ia;
-                        nend[nn] = ia;
-                        nsize[nn] = (x & 0x7FFF_FFFF) >> 8;
-                        nn = nn + 1;
-                        emitted = emitted + 1;
-                    } else {
-                        if osp + 4 > op.len() {
-                            grow(&mut s.open, osp + 4);
-                            op = s.open.as_mut_slice();
-                        }
-                        op[osp] = x;
-                        op[osp + 1] = ia;
-                        op[osp + 2] = count + emitted;
-                        op[osp + 3] = nterm;
-                        osp = osp + 4;
-                    }
-                }
-                let pa = mpush_off[mk] as usize;
-                let pb = mpush_off[mk + 1] as usize;
-                if sp + (pb - pa) > st.len() {
-                    grow(&mut s.stack, sp + (pb - pa));
-                    st = s.stack.as_mut_slice();
-                }
-                for k in pa..pb {
-                    st[sp] = mpush[k];
-                    sp = sp + 1;
-                }
-                let term = mterm[mk];
-                if term == NO_TERM { continue; }
-                // the matching terminal: consumed below
-                e = term;
-            } else {
-                let p = cell_prod(table, sf, nt, cur);
-                if p < 0 {
-                    s.fail = fail_at(&s.d2, e, i, cur, shift, op, osp);
-                    return false;
-                }
-                let pu = p as% usize;
-                let ra = off[pu] as usize;
-                let rb = off[pu + 1] as usize;
-                if sp + (rb - ra) + 1 > st.len() {
-                    grow(&mut s.stack, sp + (rb - ra) + 1);
-                    st = s.stack.as_mut_slice();
-                }
-                if named[nt] {
-                    if osp + 4 > op.len() {
-                        grow(&mut s.open, osp + 4);
-                        op = s.open.as_mut_slice();
-                    }
-                    op[osp] = nt as% u32;
-                    op[osp + 1] = i as% u32;
-                    op[osp + 2] = (nn - base) as% u32;
-                    op[osp + 3] = nterm;
-                    osp = osp + 4;
-                    st[sp] = CLOSE;
-                    sp = sp + 1;
-                    if tracing { tr.open_node(nt); }
-                }
-                let s0 = sp;
-                for k in ra..rb {
-                    st[sp] = rhs[k];
-                    sp = sp + 1;
-                }
-                if e & F_CAST != 0 || cast_seed[pu] != 0 {
-                    // the cast tracking
-                    let seed = cast_seed[pu] as usize;
-                    if seed > 0 { st[s0 + seed - 1] = st[s0 + seed - 1] | F_CAST; }
-                    if e & F_CAST != 0 {
-                        for k in ra..rb {
-                            let y = rhs[k] & SYM_MASK;
-                            if y & NT_BIT == 0 { break; }
-                            st[s0 + (k - ra)] = st[s0 + (k - ra)] | F_CAST;
-                            if !nullable[(y & NT_MASK) as usize] { break; }
-                        }
-                        if nt == generic_args && rb > ra {
-                            s.d2.push(i as% u32);
-                            st[s0] = st[s0] | F_D2;
-                        }
-                    }
-                }
                 continue;
             }
+            if sym & (NT_BIT | CHAIN_BIT) == CHAIN_BIT {
+                let k = stop[(sym & ~CHAIN_BIT) as usize * W + (cur as usize)] as usize;
+                if k == 0 {
+                    osp = osp - 4;
+                    continue;
+                }
+                if up[k] != 0 {
+                    op[osp - 4] = level[up[k] as usize];
+                    for w in 1usize..4 { op[osp + w] = op[osp + w - 4]; }
+                    osp = osp + 4;
+                    st[sp] = CHAIN_BIT | up[k];
+                    sp = sp + 1;
+                }
+                op[osp - 4] = level[k];
+                st[sp] = CLOSE;
+                st[sp + 1] = rest[k];
+                sp = sp + 2;
+                continue;
+            }
+            if sym & NT_BIT != 0 {
+                let nt = (sym & NT_MASK) as usize;
+                let mi = if tracing || e & (F_CAST | F_D2) != 0 then SLOW else mcell[nt * W + (cur as usize)];
+                if mi == EPS { continue; }
+                if mi != SLOW {
+                    let mk = mi as usize;
+                    let ia = i as% u32;
+                    for k in mops_off[mk] as usize..mops_off[mk + 1] as usize {
+                        let x = mops[k];
+                        if x & EMIT != 0 {
+                            nk[nn] = (x & KIND_MASK) as% u8;
+                            ntok[nn] = ia;
+                            nend[nn] = ia;
+                            nsize[nn] = (x & 0x7FFF_FFFF) >> 8;
+                            nn = nn + 1;
+                        } else {
+                            op[osp] = x;
+                            op[osp + 1] = ia;
+                            op[osp + 2] = (nn - base) as% u32;
+                            op[osp + 3] = nterm;
+                            osp = osp + 4;
+                        }
+                    }
+                    for k in mpush_off[mk] as usize..mpush_off[mk + 1] as usize {
+                        st[sp] = mpush[k];
+                        sp = sp + 1;
+                    }
+                    let term = mterm[mk];
+                    if term == NO_TERM { continue; }
+                    // the matching terminal: consumed below
+                    e = term;
+                } else {
+                    let p = cell_prod(table, sf, nt, cur);
+                    if p < 0 {
+                        s.fail = fail_at(&s.d2, e, i, cur, shift, op, osp);
+                        return false;
+                    }
+                    let pu = p as% usize;
+                    let ra = off[pu] as usize;
+                    let rb = off[pu + 1] as usize;
+                    if named[nt] {
+                        op[osp] = nt as% u32;
+                        op[osp + 1] = i as% u32;
+                        op[osp + 2] = (nn - base) as% u32;
+                        op[osp + 3] = nterm;
+                        osp = osp + 4;
+                        st[sp] = CLOSE;
+                        sp = sp + 1;
+                        if tracing { tr.open_node(nt); }
+                    }
+                    let s0 = sp;
+                    for k in ra..rb {
+                        st[sp] = rhs[k];
+                        sp = sp + 1;
+                    }
+                    if e & F_CAST != 0 || cast_seed[pu] != 0 {
+                        // the cast tracking
+                        let seed = cast_seed[pu] as usize;
+                        if seed > 0 { st[s0 + seed - 1] = st[s0 + seed - 1] | F_CAST; }
+                        if e & F_CAST != 0 {
+                            for k in ra..rb {
+                                let y = rhs[k] & SYM_MASK;
+                                if y & NT_BIT == 0 { break; }
+                                st[s0 + (k - ra)] = st[s0 + (k - ra)] | F_CAST;
+                                if !nullable[(y & NT_MASK) as usize] { break; }
+                            }
+                            if nt == generic_args && rb > ra {
+                                s.d2.push(i as% u32);
+                                st[s0] = st[s0] | F_D2;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // a terminal on top
+            let ts = e & SYM_MASK;
+            if osp > 0 { op[osp - 4] = op[osp - 4] | OWN; }
+            if ts == cur {
+                if tracing { tr.term(i, e); }
+                if e & F_D2 != 0 { let _ = s.d2.pop(); }
+                nterm = nterm + 1;
+                i = i + 1;
+                last_end = i as% u32;
+                cur = if i < end then kinds[i] as u32 else EOF;
+                shift = 0;
+                continue;
+            }
+            if sf[cur as usize] == ts {
+                if tracing { tr.term(i, e); }
+                if e & F_D2 != 0 { let _ = s.d2.pop(); }
+                nterm = nterm + 1;
+                last_end = (i + 1) as% u32;
+                cur = sr[cur as usize];
+                shift = shift + 1;
+                continue;
+            }
+            s.fail = fail_at(&s.d2, e, i, cur, shift, op, osp);
+            return false;
         }
-        // a terminal on top
-        let ts = e & SYM_MASK;
-        if osp > 0 { op[osp - 4] = op[osp - 4] | OWN; }
-        if ts == cur {
-            if tracing { tr.term(i, e); }
-            if e & F_D2 != 0 { let _ = s.d2.pop(); }
-            nterm = nterm + 1;
-            i = i + 1;
-            last_end = i as% u32;
-            cur = if i < end then kinds[i] as u32 else EOF;
-            shift = 0;
-            continue;
-        }
-        if sf[cur as usize] == ts {
-            if tracing { tr.term(i, e); }
-            if e & F_D2 != 0 { let _ = s.d2.pop(); }
-            nterm = nterm + 1;
-            last_end = (i + 1) as% u32;
-            cur = sr[cur as usize];
-            shift = shift + 1;
-            continue;
-        }
-        s.fail = fail_at(&s.d2, e, i, cur, shift, op, osp);
-        return false;
     }
-    out.truncate(nn);
+    out.n = nn;
     return true;
 }
 
@@ -652,14 +856,18 @@ fn fail_at(d2: &vec.Vec<u32>, top: u32, la: usize, la_kind: u32, shift: u32, ope
 
 // The first `unsafe` of kinds[lo..hi] followed by `(` and the empty string `""`, or `ast.NONE`.
 fn empty_obligation(kinds: &[u8], start: &[u32], src: &[u8], lo: usize, hi: usize) -> u32 {
-    if hi < lo + 3 { return ast.NONE; }
-    for i in lo..hi - 2 {
-        if kinds[i] == terminals.T_KW_UNSAFE && kinds[i + 1] == terminals.T_L_PAREN && kinds[i + 2] == terminals.T_STR_LIT {
+    let mut i = lo;
+    loop {
+        match kinds[i..hi].find_byte(terminals.T_KW_UNSAFE) {
+            Option.None => { return ast.NONE; }
+            Option.Some(k) => { i = i + k; }
+        }
+        if i + 2 < hi && kinds[i + 1] == terminals.T_L_PAREN && kinds[i + 2] == terminals.T_STR_LIT {
             let s = start[i + 2] as usize;
             if src[s] == 34 && src[s + 1] == 34 { return i as% u32; }
         }
+        i = i + 1;
     }
-    return ast.NONE;
 }
 
 // Of the fn types among nodes base.. (the current item's, postorder) that have a `Needs` or
@@ -667,12 +875,13 @@ fn empty_obligation(kinds: &[u8], start: &[u32], src: &[u8], lo: usize, hi: usiz
 // the one whose first clause comes first: its first clause keyword, its `fn` token, and the `)`
 // closing its last clause; `ast.NONE` three times when there is none. The grammar gives such a
 // clause to the fn type; a reader may give it to the fn of the `->`.
-fn ret_fn_clause(kinds: &[u8], out: &ast.Ast, base: usize, lo: usize, hi: usize) -> (u32, u32, u32) {
+fn ret_fn_clause(kinds: &[u8], out: &Part, base: usize, lo: usize, hi: usize) -> (u32, u32, u32) {
     let kind = out.kind.as_slice();
     let tok = out.tok.as_slice();
     let size = out.size.as_slice();
     let mut best = (ast.NONE, ast.NONE, ast.NONE);
-    for n in base..kind.len() {
+    if kind[base..out.n].find_byte(node_kinds.KIND_NEEDS).is_none() && kind[base..out.n].find_byte(node_kinds.KIND_WITHOUT).is_none() { return best; }
+    for n in base..out.n {
         let ft = tok[n] as usize;
         if kind[n] != node_kinds.KIND_TYPE_BASE || ft >= hi || kinds[ft] != terminals.T_KW_FN { continue; }
         // direct children, last first: the clauses close the fn type
@@ -711,12 +920,16 @@ fn ret_fn_clause(kinds: &[u8], out: &ast.Ast, base: usize, lo: usize, hi: usize)
 // The `..` token of the first range with no end (`a..`) among nodes base.. (the current item's,
 // postorder) that is not the index of a sub-slice (`xs[a..]`: a direct child of a `Postfix` right
 // after its `[`), or `ast.NONE`.
-fn open_range(kinds: &[u8], out: &ast.Ast, base: usize) -> u32 {
-    let kind = out.kind.as_slice();
+fn open_range(kinds: &[u8], out: &Part, base: usize) -> u32 {
+    let kind = &out.kind.as_slice()[0..out.n];
     let tok = out.tok.as_slice();
     let size = out.size.as_slice();
-    for n in base..kind.len() {
-        if kind[n] != node_kinds.KIND_RANGE_OPEN { continue; }
+    let mut n = base;
+    loop {
+        match kind[n..kind.len()].find_byte(node_kinds.KIND_RANGE_OPEN) {
+            Option.None => { return ast.NONE; }
+            Option.Some(k) => { n = n + k; }
+        }
         // the open end is the last child of its range
         let r = n + 1;
         let mut p = r + 1;
@@ -724,12 +937,12 @@ fn open_range(kinds: &[u8], out: &ast.Ast, base: usize) -> u32 {
         let first = tok[r] as usize;
         let index = p < kind.len() && kind[p] == node_kinds.KIND_POSTFIX && first > 0 && kinds[first - 1] == terminals.T_L_BRACKET;
         if !index { return tok[n] - 1; }
+        n = r;
     }
-    return ast.NONE;
 }
 
 // Parses item r of the cut and appends its nodes (none when it is dropped) and verdict to out.
-fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, r: usize, out: &mut ast.Ast, tr: &mut Trace) {
+fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, r: usize, out: &mut Part, tr: &mut Trace) {
     let kinds = toks.kind.as_slice();
     let lo = cut.tok_lo.as_slice()[r] as usize;
     let hi = cut.tok_hi.as_slice()[r] as usize;
@@ -739,11 +952,9 @@ fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.To
         out.end_item(ast.DROP_EMPTY, f);
         return;
     }
-    for i in lo..hi {
-        if kinds[i] >= lex.KIND_ERROR {
-            out.end_item(ast.DROP_ERROR_TOKEN, f);
-            return;
-        }
+    if kinds[lo..hi].find_byte(lex.KIND_ERROR).is_some() {
+        out.end_item(ast.DROP_ERROR_TOKEN, f);
+        return;
     }
     if kd == items.ITEM_PRE || kd == items.ITEM_LATE_IMPORT {
         f.tok = lo as% u32;
@@ -753,55 +964,94 @@ fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.To
         return;
     }
     let root = if kd == items.ITEM_IMPORT then node_kinds.KIND_IMPORT else node_kinds.KIND_ITEM;
-    let base = out.kind.len();
+    let base = out.n;
     if !run(t, s, kinds, lo, hi, root as u32, out, tr) {
-        out.truncate(base);
         out.end_item(ast.DROP_SYNTAX, s.fail);
         return;
     }
     let src = set.file(cut.file.as_slice()[r] as usize);
-    let at = empty_obligation(kinds, toks.start.as_slice(), src, lo, hi);
-    if at != ast.NONE {
-        out.truncate(base);
-        f.tok = at;
-        out.end_item(ast.DROP_EMPTY_OBLIGATION, f);
+    f.tok = empty_obligation(kinds, toks.start.as_slice(), src, lo, hi);
+    if f.tok != ast.NONE {
+        out.drop_item(base, ast.DROP_EMPTY_OBLIGATION, f);
         return;
     }
     let (kw, fn_tok, close) = ret_fn_clause(kinds, &*out, base, lo, hi);
     if kw != ast.NONE {
-        out.truncate(base);
         f.tok = kw;
         f.open_tok = fn_tok;
         f.top = close;
-        out.end_item(ast.DROP_RET_FN_CLAUSE, f);
+        out.drop_item(base, ast.DROP_RET_FN_CLAUSE, f);
         return;
     }
-    let dots = open_range(kinds, &*out, base);
-    if dots != ast.NONE {
-        out.truncate(base);
-        f.tok = dots;
-        out.end_item(ast.DROP_OPEN_RANGE, f);
+    f.tok = open_range(kinds, &*out, base);
+    if f.tok != ast.NONE {
+        out.drop_item(base, ast.DROP_OPEN_RANGE, f);
         return;
     }
-    out.add_kids(base, &mut s.kids);
+    out.link(base);
     out.end_item(ast.ITEM_OK, f);
+}
+
+fn parse_part(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, out: &mut Part) {
+    let mut off = Trace.off();
+    let (lo, hi) = out.items;
+    if lo < hi { out.reserve((cut.tok_hi.as_slice()[hi - 1] - cut.tok_lo.as_slice()[lo]) as usize); }
+    for r in lo..hi { parse_item(t, s, set, toks, cut, r, out, &mut off); }
+    out.trim();
+}
+
+fn join(parts: vec.Vec<Part>) -> ast.Ast {
+    let mut ps = parts;
+    let xs = ps.as_mut_slice();
+    let mut item_node = vec.Vec::<u32>.new();
+    let mut status = vec.Vec::<u8>.new();
+    let mut fail = soa.Soa::<ast.Fail>.new();
+    item_node.push(0);
+    let mut base: u32 = 0;
+    for k in 0..xs.len() {
+        let p = &xs[k];
+        for r in 0..p.status.len() {
+            item_node.push(base + p.item_end.as_slice()[r]);
+            fail.push(p.fail.as_slice()[r]);
+        }
+        status.extend_from_slice(p.status.as_slice());
+        base = base + p.n as% u32;
+    }
+    let mut cols = [
+        source.Col.of_bytes(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.kind; })),
+        source.Col.of_words(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.tok; })),
+        source.Col.of_words(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.tok_end; })),
+        source.Col.of_words(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.size; })),
+        source.Col.of_words(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.parent; })),
+        source.Col.of_rows(source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.kid_end; }), source.take(xs, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.kid; })),
+    ];
+    source.join(&mut cols);
+    return ast.Ast.{ kind: cols[0].bytes(), tok: cols[1].words(), tok_end: cols[2].words(), size: cols[3].words(), parent: cols[4].words(), kids: cols[5].rows(), item_node: item_node, status: status, fail: fail };
 }
 
 // The AST of every item of the cut, item after item.
 pub fn build(set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> ast.Ast {
-    let t = tables();
-    let mut s = scratch();
-    return build_with(&t, &mut s, set, toks, cut);
+    return build_jobs(&tables(), set, toks, cut, source.jobs_for(toks.kind.len(), PAR_TOKENS));
+}
+
+pub fn build_jobs(t: &Tables, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, jobs: usize) -> ast.Ast {
+    let hi = cut.tok_hi.as_slice();
+    let cuts = source.cuts(cut.len(), jobs, fn(r: usize) -> usize { return if r == 0 then 0 else hi[r - 1] as usize; });
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
+    for j in 1..cuts.len() { parts.push(Part.new(cuts.as_slice()[j - 1], cuts.as_slice()[j])); }
+    thread.par_for_mut(parts.as_mut_slice(), fn(_j: usize, p: &mut Part) {
+        let mut s = scratch();
+        parse_part(t, &mut s, set, toks, cut, p);
+    });
+    return join(parts);
 }
 
 // `build` with tables and scratch kept across calls (one parse per file of `stave fmt`).
 pub fn build_with(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> ast.Ast {
-    let mut off = Trace.off();
-    let mut out = ast.Ast.new();
-    for r in 0..cut.len() {
-        parse_item(t, s, set, toks, cut, r, &mut out, &mut off);
-    }
-    return out;
+    let mut parts = vec.Vec::<Part>.with_capacity(1);
+    parts.push(Part.new(0, cut.len()));
+    parse_part(t, s, set, toks, cut, parts.get_mut(0));
+    return join(parts);
 }
 
 // Runs the machine traced over kinds[lo..hi] from `Item` (`Import` when `is_import`) into tr;
@@ -809,6 +1059,6 @@ pub fn build_with(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &le
 pub fn trace_item(t: &Tables, s: &mut Scratch, kinds: &[u8], lo: usize, hi: usize, is_import: bool, tr: &mut Trace) -> bool {
     tr.reset(lo, hi);
     let root = if is_import then node_kinds.KIND_IMPORT else node_kinds.KIND_ITEM;
-    let mut nodes = ast.Ast.new();
+    let mut nodes = Part.new(0, 0);
     return run(t, s, kinds, lo, hi, root as u32, &mut nodes, tr);
 }

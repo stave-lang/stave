@@ -9,6 +9,7 @@
 // last of every column it has rows in.
 import ir.model;
 import prims.col;
+import prims.search;
 import std.idx;
 import std.vec;
 
@@ -189,6 +190,30 @@ impl St {
         return true;
     }
 
+    pub fn cut(&mut self, blocks: usize, insts: usize, opnds: usize, targets: usize) {
+        self.bk_vlo.truncate(blocks);
+        self.bk_pn.truncate(blocks);
+        self.bk_ilo.truncate(blocks);
+        self.bk_in.truncate(blocks);
+        self.bk_tk.truncate(blocks);
+        self.bk_top.truncate(blocks);
+        self.bk_glo.truncate(blocks);
+        self.bk_gn.truncate(blocks);
+        self.i_op.truncate(insts);
+        self.i_intr.truncate(insts);
+        self.i_ty.truncate(insts);
+        self.i_res.truncate(insts);
+        self.i_olo.truncate(insts);
+        self.i_on.truncate(insts);
+        self.i_site.truncate(insts);
+        self.o_kind.truncate(opnds);
+        self.o_id.truncate(opnds);
+        self.g_blk.truncate(targets);
+        self.g_olo.truncate(targets);
+        self.g_on.truncate(targets);
+        self.g_case.truncate(targets);
+    }
+
     // Writes the body back as fn f's segment (taken out by `load`, so its rows are the last).
     pub fn store(&self, m: &mut model.Module, f: usize) {
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
@@ -256,6 +281,25 @@ impl St {
         m.fn_const_n.as_mut_slice()[f] = self.c_kind.len() as% u32;
     }
 
+    pub fn has_lines(&self, f: usize) -> bool {
+        return f < self.ln_lo.len() && self.ln_lo.as_slice()[f] != NONE;
+    }
+
+    pub fn starts(&self, f: usize) -> &[u32] from self {
+        let lo = self.ln_lo.as_slice()[f] as usize;
+        return &self.ln.as_slice()[lo..lo + self.ln_n.as_slice()[f] as usize];
+    }
+
+    pub fn set_lines(&mut self, f: usize, nfiles: usize, starts: &[u32]) {
+        if self.ln_lo.len() < nfiles {
+            self.ln_lo = col.filled(nfiles, NONE);
+            self.ln_n = col.filled(nfiles, 0u32);
+        }
+        self.ln_lo.as_mut_slice()[f] = self.ln.len() as% u32;
+        self.ln_n.as_mut_slice()[f] = starts.len() as% u32;
+        self.ln.extend_from_slice(starts);
+    }
+
     // The line starts of file f of source text src: rows of `ln`, made once.
     pub fn lines(&mut self, f: usize, nfiles: usize, src: &[u8]) -> (usize, usize) {
         if self.ln_lo.len() < nfiles {
@@ -264,16 +308,26 @@ impl St {
         }
         if self.ln_lo.as_slice()[f] == NONE {
             let lo = self.ln.len();
-            self.ln.push(0);
-            for k in 0..src.len() {
-                if src[k] == 10 { self.ln.push((k + 1) as% u32); }
-            }
+            line_starts(src, &mut self.ln);
             self.ln_lo.as_mut_slice()[f] = lo as% u32;
             self.ln_n.as_mut_slice()[f] = (self.ln.len() - lo) as% u32;
         }
         let lo = self.ln_lo.as_slice()[f] as usize;
         return (lo, lo + self.ln_n.as_slice()[f] as usize);
     }
+}
+
+pub fn line_starts(src: &[u8], out: &mut vec.Vec<u32>) {
+    out.push(0);
+    for k in 0..src.len() {
+        if src[k] == 10 { out.push((k + 1) as% u32); }
+    }
+}
+
+pub fn place(starts: &[u32], off: u32) -> (u32, u32) {
+    let li = search.upper_bound(starts, off);
+    let line = if li == 0 then 1usize else li;
+    return (line as% u32, off - starts[line - 1] + 1);
 }
 
 // Where the instruction, target, and operand rows of the body whose blocks are blo..blo + nb

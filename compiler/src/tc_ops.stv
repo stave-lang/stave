@@ -4,8 +4,7 @@
 // that type implements the trait and is Copy where the operator is used, both goals of the one
 // solver in the body's environment (a generic param: its bounds); else the error type, as
 // stage0's: E0206 without an impl, E0422 when the operand is not Copy, E0901 for a generic param
-// without the operator's bound. A goal not answered yet leaves the operator unknown for this
-// round (`tc_traits`). An operator through its trait has a target
+// without the operator's bound. An operator through its trait has a target
 // (`tc_facts.T_OP`): the trait, the operand type, and the method it calls, as stage0's `Op`: for a
 // generic param the trait's method, else the method of the impl stage0's `find_impl` takes (the
 // first candidate that applies) with the impl's arguments as its bindings.
@@ -75,8 +74,8 @@ impl tc_rows.Typeck {
         let cp = self.tq.tr.lang.copy_tr;
         if cp == NONE { return UNK; }
         let e = self.tq.env_of(sg, self.sc);
-        let a = self.tq.holds(sg, e, t, tr);
-        let c = self.tq.holds(sg, e, t, cp);
+        let a = self.tq.holds_now(sg, e, t, tr);
+        let c = self.tq.holds_now(sg, e, t, cp);
         // E0206 (E0901 for a generic param without the operator's bound) / E0422: the
         // operator's value is the error type, the rest of the body is typed as without it
         if a == tc_traits.A_NO {
@@ -88,7 +87,6 @@ impl tc_rows.Typeck {
             self.report_span(206, if r then tc_rows.C_REF_OPERAND else 0u8, tok, tok, NONE, t, NONE, NONE);
             return ERR;
         }
-        if a == tc_traits.A_WAIT || c == tc_traits.A_WAIT { return UNK; }
         if c == tc_traits.A_NO { return self.e0422_operand(sg, e, k, tr, t, tok); }
         let (m, b) = if param then (self.op_tm.as_slice()[k], NONE) else self.op_impl(sg, e, tr, t);
         let x = self.fact(tok, tc_facts.T_OP, tr, k as% u32, 0, 0, b, t);
@@ -98,10 +96,6 @@ impl tc_rows.Typeck {
         return t;
     }
 
-    // The impl method an operator of trait tr on type t (no generic param) calls: of the
-    // candidate impls (in item order) the first that applies, its bindings row the impl's
-    // arguments (NONE: none). NONE twice while an answer is not given (the body is checked
-    // again) or when no impl applies.
     fn op_impl(&mut self, sg: &mut sigs.Sigs, e: u32, tr: u32, t: u32) -> (u32, u32) {
         let pos = self.tq.tr.im.trait_pos(tr);
         if pos == NONE { return (NONE, NONE); }
@@ -110,7 +104,6 @@ impl tc_rows.Typeck {
         for j in 0..cands.len() {
             let i = cands.as_slice()[j];
             let ap = self.tq.applies(sg, e, i, t);
-            if ap == tc_traits.A_WAIT { return (NONE, NONE); }
             if ap != tc_traits.A_YES { continue; }
             let p = search.lower_bound(self.op_imp.as_slice(), i);
             if p == self.op_imp.len() || self.op_imp.as_slice()[p] != i { return (NONE, NONE); }
@@ -148,7 +141,6 @@ impl tc_rows.Typeck {
             for j in 0..cands.len() {
                 let i = cands.as_slice()[j];
                 let ap = self.tq.applies(sg, e, i, t);
-                if ap == tc_traits.A_WAIT { return UNK; }
                 if ap == tc_traits.A_YES {
                     x = i;
                     break;

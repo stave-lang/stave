@@ -1,0 +1,348 @@
+import lw;
+import lw_bodies;
+import lw_emit_st;
+import lw_match;
+import lw_pat_st;
+import lw_post;
+import ir.model;
+import std.debug;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+struct Rand {
+    s: u64,
+}
+
+impl Rand {
+    fn below(&mut self, n: u32) -> u32 {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        return ((self.s >> 33) % n as u64) as% u32;
+    }
+}
+
+fn spread_by_rounds(used: &mut [bool], par: &[u32], val: &[u32]) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for k in 0..par.len() {
+            let (p, v) = (par[k] as usize, val[k] as usize);
+            if p < used.len() && v < used.len() && used[p] && !used[v] {
+                used[v] = true;
+                changed = true;
+            }
+        }
+    }
+}
+
+test fn the_worklist_marks_what_repeated_rounds_mark() {
+    let mut r = Rand.{ s: 7 };
+    for i in 0..400u32 {
+        let nv = i % 23;
+        let mut a = vec.Vec::<bool>.new();
+        let mut b = vec.Vec::<bool>.new();
+        for _v in 0..nv {
+            let u = r.below(5) == 0;
+            a.push(u);
+            b.push(u);
+        }
+        let mut par = vec.Vec::<u32>.new();
+        let mut val = vec.Vec::<u32>.new();
+        for _e in 0..r.below(40) {
+            par.push(r.below(nv + 2));
+            val.push(if r.below(20) == 0 then NONE else r.below(nv + 2));
+        }
+        lw_post.spread(a.as_mut_slice(), par.as_slice(), val.as_slice());
+        spread_by_rounds(b.as_mut_slice(), par.as_slice(), val.as_slice());
+        debug.assert(a.as_slice().eq(b.as_slice()), "the same values are used");
+    }
+}
+
+fn next_by_scan(top: &[u8], hi: &[u64], lo: &[u64], r: usize) -> u32 {
+    for m in r + 1..top.len() {
+        if top[m] == lw_pat_st.TOP_ANY || (top[r] == lw_pat_st.TOP_VAL && top[m] == lw_pat_st.TOP_VAL && hi[m] == hi[r] && lo[m] == lo[r]) { return m as% u32; }
+    }
+    return NONE;
+}
+
+test fn the_next_row_of_a_match_is_the_one_a_scan_finds() {
+    let mut r = Rand.{ s: 11 };
+    for i in 0..400usize {
+        let n = i % 19;
+        let mut top = vec.Vec::<u8>.new();
+        let mut hi = vec.Vec::<u64>.new();
+        let mut lo = vec.Vec::<u64>.new();
+        for _k in 0..n {
+            let any = r.below(9) == 0;
+            top.push(if any then lw_pat_st.TOP_ANY else lw_pat_st.TOP_VAL);
+            hi.push(if any then 0u64 else 0u64 -% r.below(2) as u64);
+            lo.push(if any then 0u64 else r.below(5) as u64);
+        }
+        let (t, h, l) = (top.as_slice(), hi.as_slice(), lo.as_slice());
+        let got = lw_match.next_rows(t, h, l);
+        for k in 0..n {
+            debug.assert(got.next.as_slice()[k] == next_by_scan(t, h, l, k), "the next row");
+            let mut any = NONE;
+            for m in k..n {
+                if any == NONE && t[m] == lw_pat_st.TOP_ANY { any = m as% u32; }
+            }
+            debug.assert(got.any.as_slice()[k] == any, "the next row that takes every value");
+            let mut first = t[k] == lw_pat_st.TOP_VAL;
+            for m in 0..k {
+                if t[m] == lw_pat_st.TOP_VAL && h[m] == h[k] && l[m] == l[k] { first = false; }
+            }
+            debug.assert(got.first.as_slice()[k] == first, "the first row of a value");
+        }
+    }
+}
+
+test fn the_site_map_of_a_fn_holds_its_own_span_only() {
+    let mut fs = lw_bodies.fns();
+    fs.add(0, 0, 0);
+    fs.first.push(5);
+    fs.sites.push_row(&[70u32, NONE, 71]);
+    fs.add(0, 1, 0);
+    fs.first.push(0);
+    fs.sites.push_row(&[0u32; 0]);
+    debug.assert(fs.site(0, 5) == 70 && fs.site(0, 6) == NONE && fs.site(0, 7) == 71, "inside the span");
+    debug.assert(fs.site(0, 4) == NONE && fs.site(0, 8) == NONE && fs.site(0, 0) == NONE && fs.site(0, NONE as u64) == NONE, "outside of it");
+    debug.assert(fs.site(1, 0) == NONE, "a fn without sites");
+}
+
+test fn the_sites_of_a_body_are_in_order_for_any_count() {
+    let mut r = Rand.{ s: 5 };
+    for n in 0..60usize {
+        for range in [3u32, 1000] {
+            let mut keys = vec.Vec::<u64>.new();
+            let mut sites = vec.Vec::<u32>.new();
+            for k in 0..n {
+                keys.push(((r.below(2) as u64) << 32) | r.below(range) as u64);
+                sites.push(k as% u32);
+            }
+            let was = vec.Vec.from_slice(keys.as_slice());
+            lw_bodies.by_place(&mut keys, &mut sites);
+            let (ks, ss) = (keys.as_slice(), sites.as_slice());
+            debug.assert(ks.len() == n && ss.len() == n, "as many sites");
+            for k in 0..n {
+                debug.assert(was.as_slice()[ss[k] as usize] == ks[k], "a site keeps its place");
+                debug.assert(k == 0 || ks[k - 1] < ks[k] || (ks[k - 1] == ks[k] && ss[k - 1] < ss[k]), "ascending, equal places in the order met");
+            }
+        }
+    }
+}
+
+fn raw_body(r: &mut Rand) -> lw_emit_st.St {
+    let mut b = lw_emit_st.new();
+    let nb = 1 + r.below(7);
+    let mut nv: u32 = 0;
+    let mut pn = vec.Vec::<u32>.new();
+    let mut lo = vec.Vec::<u32>.new();
+    let mut inn = vec.Vec::<u32>.new();
+    let mut has = vec.Vec::<bool>.new();
+    for _x in 0..nb {
+        let p = r.below(4);
+        let n = r.below(5);
+        pn.push(p);
+        inn.push(n);
+        lo.push(nv);
+        nv = nv + p;
+        for _i in 0..n {
+            let h = r.below(3) > 0;
+            has.push(h);
+            if h { nv = nv + 1; }
+        }
+    }
+    let mut row: usize = 0;
+    for x in 0..nb as usize {
+        let mut v = lo.as_slice()[x] + pn.as_slice()[x];
+        b.bk_vlo.push(lo.as_slice()[x]);
+        b.bk_pn.push(pn.as_slice()[x]);
+        b.bk_ilo.push(b.i_op.len() as% u32);
+        b.bk_in.push(inn.as_slice()[x]);
+        for _i in 0..inn.as_slice()[x] {
+            let n = r.below(4);
+            b.i_op.push(r.below(200) as% u16);
+            b.i_intr.push(r.below(9));
+            b.i_ty.push(r.below(9));
+            b.i_site.push(r.below(50));
+            b.i_olo.push(b.o_kind.len() as% u32);
+            b.i_on.push(n);
+            push_opnds(&mut b, r, n, nv);
+            if has.as_slice()[row] {
+                b.i_res.push(v);
+                v = v + 1;
+            } else {
+                b.i_res.push(NONE);
+            }
+            row = row + 1;
+        }
+        let tk = r.below(5) as% u8;
+        let top = tk == model.TM_CBR || tk == model.TM_SWITCH || (tk == model.TM_RET && r.below(2) == 0);
+        b.bk_tk.push(tk);
+        b.bk_top.push(if top then b.o_kind.len() as% u32 else NONE);
+        if top { push_opnds(&mut b, r, 1, nv); }
+        let gn = if tk == model.TM_BR then 1u32 else if tk == model.TM_CBR then 2u32 else if tk == model.TM_SWITCH then 1 + r.below(4) else 0u32;
+        b.bk_glo.push(b.g_blk.len() as% u32);
+        b.bk_gn.push(gn);
+        for _g in 0..gn {
+            let t = if nb > 1 then 1 + r.below(nb - 1) else 0u32;
+            b.g_blk.push(t);
+            b.g_case.push(r.below(9));
+            b.g_olo.push(b.o_kind.len() as% u32);
+            b.g_on.push(pn.as_slice()[t as usize]);
+            push_opnds(&mut b, r, pn.as_slice()[t as usize], nv);
+        }
+    }
+    for v in 0..nv {
+        b.vt.push(v % 7);
+    }
+    return b;
+}
+
+fn push_opnds(b: &mut lw_emit_st.St, r: &mut Rand, n: u32, nv: u32) {
+    for _k in 0..n {
+        let value = nv > 0 && r.below(3) > 0;
+        b.o_kind.push(if value then model.O_VALUE else model.O_CONST);
+        b.o_id.push(if value then r.below(nv) else r.below(100));
+    }
+}
+
+fn reached_from_first(b: &lw_emit_st.St) -> vec.Vec<bool> {
+    let nb = b.bk_tk.len();
+    let mut on = vec.Vec::<bool>.filled(nb, false);
+    on.as_mut_slice()[0] = true;
+    for _round in 0..nb {
+        for x in 0..nb {
+            if !on.as_slice()[x] { continue; }
+            for g in b.bk_glo.as_slice()[x]..b.bk_glo.as_slice()[x] + b.bk_gn.as_slice()[x] {
+                on.as_mut_slice()[b.g_blk.as_slice()[g as usize] as usize] = true;
+            }
+        }
+    }
+    return on;
+}
+
+fn plain_post(b: &lw_emit_st.St) -> vec.Vec<u32> {
+    let nb = b.bk_tk.len();
+    let nv = b.vt.len();
+    let on = reached_from_first(b);
+    let mut used = vec.Vec::<bool>.filled(nv, false);
+    let mut par = vec.Vec::<u32>.new();
+    let mut val = vec.Vec::<u32>.new();
+    let mut bnum = vec.Vec::<u32>.filled(nb, NONE);
+    let mut kept: u32 = 0;
+    for x in 0..nb {
+        if !on.as_slice()[x] { continue; }
+        bnum.as_mut_slice()[x] = kept;
+        kept = kept + 1;
+        for j in 0..b.bk_pn.as_slice()[x] {
+            if x == 0 { used.as_mut_slice()[(b.bk_vlo.as_slice()[x] + j) as usize] = true; }
+        }
+        for i in b.bk_ilo.as_slice()[x]..b.bk_ilo.as_slice()[x] + b.bk_in.as_slice()[x] {
+            for o in b.i_olo.as_slice()[i as usize]..b.i_olo.as_slice()[i as usize] + b.i_on.as_slice()[i as usize] {
+                if b.o_kind.as_slice()[o as usize] == model.O_VALUE { used.as_mut_slice()[b.o_id.as_slice()[o as usize] as usize] = true; }
+            }
+        }
+        let top = b.bk_top.as_slice()[x];
+        if top != NONE && b.o_kind.as_slice()[top as usize] == model.O_VALUE { used.as_mut_slice()[b.o_id.as_slice()[top as usize] as usize] = true; }
+        for g in b.bk_glo.as_slice()[x]..b.bk_glo.as_slice()[x] + b.bk_gn.as_slice()[x] {
+            let t = b.g_blk.as_slice()[g as usize] as usize;
+            for k in 0..b.g_on.as_slice()[g as usize] {
+                let o = (b.g_olo.as_slice()[g as usize] + k) as usize;
+                if b.o_kind.as_slice()[o] == model.O_VALUE {
+                    par.push(b.bk_vlo.as_slice()[t] + k);
+                    val.push(b.o_id.as_slice()[o]);
+                }
+            }
+        }
+    }
+    spread_by_rounds(used.as_mut_slice(), par.as_slice(), val.as_slice());
+    let mut num = vec.Vec::<u32>.filled(nv, NONE);
+    let mut next: u32 = 0;
+    for x in 0..nb {
+        if !on.as_slice()[x] { continue; }
+        let lo = b.bk_vlo.as_slice()[x];
+        for v in lo..lo + b.bk_pn.as_slice()[x] {
+            if used.as_slice()[v as usize] {
+                num.as_mut_slice()[v as usize] = next;
+                next = next + 1;
+            }
+        }
+        for i in b.bk_ilo.as_slice()[x]..b.bk_ilo.as_slice()[x] + b.bk_in.as_slice()[x] {
+            let v = b.i_res.as_slice()[i as usize];
+            if v != NONE {
+                num.as_mut_slice()[v as usize] = next;
+                next = next + 1;
+            }
+        }
+    }
+    return words(b, bnum.as_slice(), num.as_slice());
+}
+
+fn words(b: &lw_emit_st.St, bnum: &[u32], num: &[u32]) -> vec.Vec<u32> {
+    let mut o = vec.Vec::<u32>.new();
+    for x in 0..b.bk_tk.len() {
+        if bnum[x] == NONE { continue; }
+        o.push(1000 + bnum[x]);
+        let lo = b.bk_vlo.as_slice()[x];
+        for v in lo..lo + b.bk_pn.as_slice()[x] {
+            if num[v as usize] != NONE {
+                o.push(num[v as usize]);
+                o.push(b.vt.as_slice()[v as usize]);
+            }
+        }
+        o.push(2000);
+        for iu in b.bk_ilo.as_slice()[x]..b.bk_ilo.as_slice()[x] + b.bk_in.as_slice()[x] {
+            let i = iu as usize;
+            let v = b.i_res.as_slice()[i];
+            for w in [b.i_op.as_slice()[i] as u32, b.i_intr.as_slice()[i], b.i_ty.as_slice()[i], b.i_site.as_slice()[i], b.i_on.as_slice()[i], if v == NONE then NONE else num[v as usize], if v == NONE then NONE else b.vt.as_slice()[v as usize]] {
+                o.push(w);
+            }
+            for q in b.i_olo.as_slice()[i]..b.i_olo.as_slice()[i] + b.i_on.as_slice()[i] {
+                word(&mut o, b, num, q as usize);
+            }
+        }
+        o.push(3000 + b.bk_tk.as_slice()[x] as u32);
+        if b.bk_top.as_slice()[x] != NONE { word(&mut o, b, num, b.bk_top.as_slice()[x] as usize); }
+        for gu in b.bk_glo.as_slice()[x]..b.bk_glo.as_slice()[x] + b.bk_gn.as_slice()[x] {
+            let g = gu as usize;
+            let t = b.g_blk.as_slice()[g] as usize;
+            o.push(bnum[t]);
+            o.push(b.g_case.as_slice()[g]);
+            for k in 0..b.g_on.as_slice()[g] {
+                if num[(b.bk_vlo.as_slice()[t] + k) as usize] != NONE { word(&mut o, b, num, (b.g_olo.as_slice()[g] + k) as usize); }
+            }
+            o.push(4000);
+        }
+    }
+    return o;
+}
+
+fn word(o: &mut vec.Vec<u32>, b: &lw_emit_st.St, num: &[u32], q: usize) {
+    let id = b.o_id.as_slice()[q];
+    o.push(b.o_kind.as_slice()[q] as u32);
+    o.push(if b.o_kind.as_slice()[q] == model.O_VALUE && id != NONE then num[id as usize] else id);
+}
+
+fn ids(n: usize) -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    for k in 0..n {
+        v.push(k as% u32);
+    }
+    return v;
+}
+
+test fn the_post_pass_in_place_is_the_plain_one() {
+    let mut r = Rand.{ s: 3 };
+    let mut changed: u32 = 0;
+    for _k in 0..1500u32 {
+        let mut b = raw_body(&mut r);
+        let want = plain_post(&b);
+        if lw_post.post(&mut b) { changed = changed + 1; }
+        let (nb, nv) = (ids(b.bk_tk.len()), ids(b.vt.len()));
+        debug.assert(words(&b, nb.as_slice(), nv.as_slice()).as_slice().eq(want.as_slice()), "the blocks reached, the params used, and values numbered again");
+        debug.assert(b.o_kind.len() == b.o_id.len() && b.i_op.len() == b.i_site.len() && b.g_blk.len() == b.g_case.len(), "every column is cut");
+        debug.assert(!lw_post.post(&mut b), "nothing is left to remove");
+    }
+    debug.assert(changed > 500 && changed < 1500, "bodies of both kinds");
+}

@@ -72,7 +72,7 @@ impl tc_rows.Typeck {
         let a = tree.tok.as_slice()[x];
         if consteval.kind(tree, x) == node_kinds.KIND_PRIMARY && tk(t, a) == terminals.T_INT_LIT {
             let (mag, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, a, false));
-            if suf == 255 { return (AMT_NONE, 0); }
+            if suf == consteval.SUF_BAD { return (AMT_NONE, 0); }
             return (AMT_VALUE, if big then U64_MAX else mag);
         }
         if !paths { return (AMT_NONE, 0); }

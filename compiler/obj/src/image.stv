@@ -30,6 +30,7 @@ pub const S_BSS: u8 = 4;
 // loader fills (`R_X86_64_GLOB_DAT`); code calls it through the slot.
 pub const S_IMPORT: u8 = 5;
 pub const S_GPU: u8 = 6;
+pub const N_KINDS: usize = 7;
 
 // Relocation kinds (reloc.stv: their fields and machines). `R_A64_LDST_LO12 + shift`, shift 0..4,
 // is the load/store imm12 of an access of 2^shift bytes.
@@ -125,6 +126,70 @@ pub fn is_c_name(b: &[u8]) -> bool {
     return true;
 }
 
+const PART_SHIFT: usize = 32;
+const ROW_MASK: usize = 0xffff_ffff;
+
+pub struct Parts {
+    pub pool: vec.Vec<u8>,
+    pub r_off: vec.Vec<u32>,
+    pub r_kind: vec.Vec<u8>,
+    pub r_sym: vec.Vec<u32>,
+    pub r_add: vec.Vec<i64>,
+    pub w_off: vec.Vec<u32>,
+    pub w_file: vec.Vec<u32>,
+    pub w_line: vec.Vec<u32>,
+    pub w_col: vec.Vec<u32>,
+}
+
+pub struct Mark {
+    pub pool: usize,
+    pub rel: u32,
+    pub row: u32,
+}
+
+impl Copy for Mark {}
+
+impl Parts {
+    pub fn new() -> Parts {
+        return Parts.{
+            pool: vec.Vec::<u8>.new(),
+            r_off: vec.Vec::<u32>.new(),
+            r_kind: vec.Vec::<u8>.new(),
+            r_sym: vec.Vec::<u32>.new(),
+            r_add: vec.Vec::<i64>.new(),
+            w_off: vec.Vec::<u32>.new(),
+            w_file: vec.Vec::<u32>.new(),
+            w_line: vec.Vec::<u32>.new(),
+            w_col: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn mark(&self) -> Mark {
+        return Mark.{ pool: self.pool.len(), rel: col.ids(self.r_off.len()), row: col.ids(self.w_off.len()) };
+    }
+
+    pub fn add_reloc(&mut self, off: u32, kind: u8, sym: u32, addend: i64) {
+        self.r_off.push(off);
+        self.r_kind.push(kind);
+        self.r_sym.push(sym);
+        self.r_add.push(addend);
+    }
+
+    pub fn add_row(&mut self, off: u32, file: u32, line: u32, column: u32) {
+        self.w_off.push(off);
+        self.w_file.push(file);
+        self.w_line.push(line);
+        self.w_col.push(column);
+    }
+
+    pub fn add_relocs(&mut self, kind: u8, off: &[u32], sym: &[u32]) {
+        self.r_off.extend_from_slice(off);
+        self.r_sym.extend_from_slice(sym);
+        self.r_kind.resize(self.r_off.len(), kind);
+        self.r_add.resize(self.r_off.len(), 0);
+    }
+}
+
 pub struct Image {
     pub machine: u8,
     pub opts: Options,
@@ -141,19 +206,12 @@ pub struct Image {
     // bss: the size; else the length of the bytes
     size: vec.Vec<u64>,
     body_at: vec.Vec<usize>,
-    pool: vec.Vec<u8>,
     rel_lo: vec.Vec<u32>,
     rel_hi: vec.Vec<u32>,
-    r_off: vec.Vec<u32>,
-    r_kind: vec.Vec<u8>,
-    r_sym: vec.Vec<u32>,
-    r_add: vec.Vec<i64>,
     row_lo: vec.Vec<u32>,
     row_hi: vec.Vec<u32>,
-    w_off: vec.Vec<u32>,
-    w_file: vec.Vec<u32>,
-    w_line: vec.Vec<u32>,
-    w_col: vec.Vec<u32>,
+    part: vec.Vec<u32>,
+    parts: vec.Vec<Parts>,
     file_dir: ragged.Ragged<u8>,
     file_name: ragged.Ragged<u8>,
     file_map: umap.Map,
@@ -167,6 +225,8 @@ pub struct Image {
 
 impl Image {
     pub fn new(machine: u8, opts: Options) -> Image {
+        let mut parts = vec.Vec::<Parts>.new();
+        parts.push(Parts.new());
         return Image.{
             machine: machine,
             opts: opts,
@@ -179,19 +239,12 @@ impl Image {
             alignment: vec.Vec::<u32>.new(),
             size: vec.Vec::<u64>.new(),
             body_at: vec.Vec::<usize>.new(),
-            pool: vec.Vec::<u8>.new(),
             rel_lo: vec.Vec::<u32>.new(),
             rel_hi: vec.Vec::<u32>.new(),
-            r_off: vec.Vec::<u32>.new(),
-            r_kind: vec.Vec::<u8>.new(),
-            r_sym: vec.Vec::<u32>.new(),
-            r_add: vec.Vec::<i64>.new(),
             row_lo: vec.Vec::<u32>.new(),
             row_hi: vec.Vec::<u32>.new(),
-            w_off: vec.Vec::<u32>.new(),
-            w_file: vec.Vec::<u32>.new(),
-            w_line: vec.Vec::<u32>.new(),
-            w_col: vec.Vec::<u32>.new(),
+            part: vec.Vec::<u32>.new(),
+            parts: parts,
             file_dir: ragged.Ragged::<u8>.new(),
             file_name: ragged.Ragged::<u8>.new(),
             file_map: umap.Map.new(),
@@ -209,7 +262,10 @@ impl Image {
 
     // The id of `name`, or NONE.
     pub fn lookup(&self, name: &[u8]) -> u32 {
-        let h = xxhash.hash32(name, 0);
+        return self.find(name, xxhash.hash32(name, 0));
+    }
+
+    fn find(&self, name: &[u8], h: u32) -> u32 {
         let s = self.slots.as_slice();
         let mask = s.len() - 1;
         let mut at = (h as usize) & mask;
@@ -223,10 +279,10 @@ impl Image {
 
     // Declares `name` (an existing name returns its id); defining it is separate.
     pub fn declare(&mut self, name: &[u8]) -> u32 {
-        let found = self.lookup(name);
+        let h = xxhash.hash32(name, 0);
+        let found = self.find(name, h);
         if found != NONE { return found; }
         let id = col.ids(self.kind.len());
-        let h = xxhash.hash32(name, 0);
         self.names.push_row(name);
         self.hash.push(h);
         self.kind.push(S_UNDEF);
@@ -238,6 +294,7 @@ impl Image {
         self.rel_hi.push(0);
         self.row_lo.push(0);
         self.row_hi.push(0);
+        self.part.push(0);
         if self.kind.len() * 2 > self.slots.len() {
             let cap = self.slots.len() * 2;
             let mut slots = col.filled(cap, NONE);
@@ -285,51 +342,64 @@ impl Image {
     // The code or data bytes (none for bss and undefined symbols).
     pub fn body(&self, id: usize) -> &[u8] from self {
         let k = self.kind.as_slice()[id];
-        if k == S_UNDEF || k == S_BSS { return &self.pool.as_slice()[0..0]; }
+        let pool = self.part_of(id).pool.as_slice();
+        if k == S_UNDEF || k == S_BSS { return &pool[0..0]; }
         let at = self.body_at.as_slice()[id];
-        return &self.pool.as_slice()[at..at + (self.size.as_slice()[id] as usize)];
+        return &pool[at..at + (self.size.as_slice()[id] as usize)];
     }
 
-    // The relocations of symbol id: rows lo..hi of the relocation columns.
+    pub fn part_of(&self, id: usize) -> &Parts from self {
+        return &self.parts[self.part[id] as usize];
+    }
+
+    pub fn reloc_rows(&self, id: usize) -> (usize, usize) {
+        return (self.rel_lo[id] as usize, self.rel_hi[id] as usize);
+    }
+
+    pub fn line_rows(&self, id: usize) -> (usize, usize) {
+        return (self.row_lo[id] as usize, self.row_hi[id] as usize);
+    }
+
     pub fn relocs(&self, id: usize) -> (usize, usize) {
-        return (self.rel_lo.as_slice()[id] as usize, self.rel_hi.as_slice()[id] as usize);
+        let at = (self.part[id] as usize) << PART_SHIFT;
+        return (at + self.rel_lo[id] as usize, at + self.rel_hi[id] as usize);
     }
 
     pub fn reloc_off(&self, r: usize) -> u32 {
-        return self.r_off.as_slice()[r];
+        return self.parts[r >> PART_SHIFT].r_off[r & ROW_MASK];
     }
 
     pub fn reloc_kind(&self, r: usize) -> u8 {
-        return self.r_kind.as_slice()[r];
+        return self.parts[r >> PART_SHIFT].r_kind[r & ROW_MASK];
     }
 
     pub fn reloc_sym(&self, r: usize) -> u32 {
-        return self.r_sym.as_slice()[r];
+        return self.parts[r >> PART_SHIFT].r_sym[r & ROW_MASK];
     }
 
     pub fn reloc_addend(&self, r: usize) -> i64 {
-        return self.r_add.as_slice()[r];
+        return self.parts[r >> PART_SHIFT].r_add[r & ROW_MASK];
     }
 
-    // The line rows of function id: rows lo..hi of the row columns, in the order added.
     pub fn rows(&self, id: usize) -> (usize, usize) {
-        return (self.row_lo.as_slice()[id] as usize, self.row_hi.as_slice()[id] as usize);
+        let at = (self.part[id] as usize) << PART_SHIFT;
+        return (at + self.row_lo[id] as usize, at + self.row_hi[id] as usize);
     }
 
-    pub fn row_offsets(&self) -> &[u32] from self {
-        return self.w_off.as_slice();
+    pub fn row_off(&self, w: usize) -> u32 {
+        return self.parts[w >> PART_SHIFT].w_off[w & ROW_MASK];
     }
 
     pub fn row_file(&self, w: usize) -> u32 {
-        return self.w_file.as_slice()[w];
+        return self.parts[w >> PART_SHIFT].w_file[w & ROW_MASK];
     }
 
     pub fn row_line(&self, w: usize) -> u32 {
-        return self.w_line.as_slice()[w];
+        return self.parts[w >> PART_SHIFT].w_line[w & ROW_MASK];
     }
 
     pub fn row_col(&self, w: usize) -> u32 {
-        return self.w_col.as_slice()[w];
+        return self.parts[w >> PART_SHIFT].w_col[w & ROW_MASK];
     }
 
     pub fn files(&self) -> usize {
@@ -380,6 +450,16 @@ impl Image {
     }
 
     fn define(&mut self, id: u32, k: u8, b: &[u8], size: u64, alignment: u32) -> u8 {
+        let to = self.parts[0].mark();
+        let r = self.define_at(id, k, 0, to, to, size, alignment);
+        if r == DEF_OK {
+            self.open = id;
+            self.parts[0].pool.extend_from_slice(b);
+        }
+        return r;
+    }
+
+    fn define_at(&mut self, id: u32, k: u8, part: u32, lo: Mark, hi: Mark, size: u64, alignment: u32) -> u8 {
         if (id as usize) >= self.kind.len() { return DEF_UNKNOWN; }
         if self.kind.as_slice()[id as usize] != S_UNDEF { return DEF_TWICE; }
         if k != S_FUNC && !is_pow2(alignment as u64) { return DEF_ALIGN; }
@@ -387,16 +467,27 @@ impl Image {
         self.kind.as_mut_slice()[i] = k;
         self.alignment.as_mut_slice()[i] = alignment;
         self.size.as_mut_slice()[i] = size;
-        self.body_at.as_mut_slice()[i] = self.pool.len();
-        self.pool.extend_from_slice(b);
-        let nr = col.ids(self.r_off.len());
-        self.rel_lo.as_mut_slice()[i] = nr;
-        self.rel_hi.as_mut_slice()[i] = nr;
-        let nw = col.ids(self.w_off.len());
-        self.row_lo.as_mut_slice()[i] = nw;
-        self.row_hi.as_mut_slice()[i] = nw;
-        self.open = id;
+        self.body_at.as_mut_slice()[i] = lo.pool;
+        self.rel_lo.as_mut_slice()[i] = lo.rel;
+        self.rel_hi.as_mut_slice()[i] = hi.rel;
+        self.row_lo.as_mut_slice()[i] = lo.row;
+        self.row_hi.as_mut_slice()[i] = hi.row;
+        self.part[i] = part;
+        self.open = NONE;
         return DEF_OK;
+    }
+
+    pub fn own(&mut self) -> &mut Parts from self {
+        return &mut self.parts[0];
+    }
+
+    pub fn add_part(&mut self, p: Parts) -> u32 {
+        self.parts.push(p);
+        return col.ids(self.parts.len() - 1);
+    }
+
+    pub fn define_range(&mut self, id: u32, k: u8, part: u32, lo: Mark, hi: Mark, alignment: u32) -> u8 {
+        return self.define_at(id, k, part, lo, hi, (hi.pool - lo.pool) as u64, alignment);
     }
 
     pub fn define_func(&mut self, id: u32, code: &[u8]) -> u8 {
@@ -425,27 +516,25 @@ impl Image {
         return self.define(id, S_IMPORT, &none, 0, 1);
     }
 
-    // A relocation of the symbol defined last (a function or data object; false otherwise).
-    pub fn add_reloc(&mut self, off: u32, kind: u8, sym: u32, addend: i64) -> bool {
+    fn takes_relocs(&self) -> bool {
         if self.open == NONE { return false; }
         let k = self.kind.as_slice()[self.open as usize];
-        if k != S_FUNC && k != S_RODATA && k != S_DATA && k != S_GPU { return false; }
-        self.r_off.push(off);
-        self.r_kind.push(kind);
-        self.r_sym.push(sym);
-        self.r_add.push(addend);
-        self.rel_hi.as_mut_slice()[self.open as usize] = col.ids(self.r_off.len());
+        return k == S_FUNC || k == S_RODATA || k == S_DATA || k == S_GPU;
+    }
+
+    // A relocation of the symbol defined last (a function or data object; false otherwise).
+    pub fn add_reloc(&mut self, off: u32, kind: u8, sym: u32, addend: i64) -> bool {
+        if !self.takes_relocs() { return false; }
+        self.parts[0].add_reloc(off, kind, sym, addend);
+        self.rel_hi.as_mut_slice()[self.open as usize] = col.ids(self.parts[0].r_off.len());
         return true;
     }
 
     // A line row of the function defined last (false when that is no function).
     pub fn add_row(&mut self, off: u32, file: u32, line: u32, column: u32) -> bool {
         if self.open == NONE || self.kind.as_slice()[self.open as usize] != S_FUNC { return false; }
-        self.w_off.push(off);
-        self.w_file.push(file);
-        self.w_line.push(line);
-        self.w_col.push(column);
-        self.row_hi.as_mut_slice()[self.open as usize] = col.ids(self.w_off.len());
+        self.parts[0].add_row(off, file, line, column);
+        self.row_hi.as_mut_slice()[self.open as usize] = col.ids(self.parts[0].w_off.len());
         return true;
     }
 

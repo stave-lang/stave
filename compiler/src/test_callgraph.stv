@@ -19,12 +19,9 @@
 import bkinds;
 import callgraph;
 import cg_ext;
-import cg_flow;
 import cg_meta;
-import cg_meta_flow;
-import cg_meta_st;
+import cg_scan;
 import cg_sizes;
-import decls;
 import diag;
 import dump;
 import effects_report;
@@ -32,13 +29,13 @@ import inst;
 import inst_depth;
 import kinds;
 import layout;
-import lw_known;
 import modules;
 import recursion;
 import sigs;
 import tc_facts;
 import tc_rows;
 import test_kit;
+import text;
 import typeck;
 import ir.types;
 import prims.ragged;
@@ -109,6 +106,10 @@ fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool,
 
 // As `run_with`, the source extra as module `std.<module>`.
 fn run_mod(main_src: &str, module: &str, extra: &str, whole: bool, budget: usize, deep: bool, unk: &str, bits: u8) -> Run {
+    return run_way(main_src, module, extra, whole, callgraph.Way.{ budget: budget, scan: true, par_rows: cg_scan.PAR_ROWS }, deep, unk, bits);
+}
+
+fn run_way(main_src: &str, module: &str, extra: &str, whole: bool, way: callgraph.Way, deep: bool, unk: &str, bits: u8) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -141,7 +142,7 @@ fn run_mod(main_src: &str, module: &str, extra: &str, whole: bool, budget: usize
         fired = dp.fired();
         deep_short = !dp.answered();
     }
-    let g = if fired then callgraph.Graph.deep(o.ds.decls(), true) else if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let g = if fired then callgraph.Graph.deep(o.ds.decls(), true) else if whole then callgraph.build_all_by(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, way) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     if deep && g.cut_is_stage0s() { inst_depth.report_cut(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
     let (fx, rec_short, lone) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let short = if deep then deep_short else rec_short;
@@ -1625,61 +1626,205 @@ test fn many_fns_closures_and_slot_flow_ext_and_meta() {
     debug.assert(hi - lo == 80, "sink receives all 80 m_i targets through hop0 -> hop1 -> sink");
 }
 
-// The first edge of caller u to a fn node (c, w) by a scan of its edges, NONE.
-fn scan_edge(g: &callgraph.Graph, u: u32, c: u32, w: &[u32]) -> u32 {
-    let lo = g.lo.as_slice()[u as usize] as usize;
-    let hi = g.lo.as_slice()[u as usize + 1] as usize;
-    for e in lo..hi {
-        let to = g.to.as_slice()[e];
-        if g.decl.as_slice()[to as usize] == c && g.args(to).eq(w) { return e as% u32; }
-    }
-    return NONE;
+fn words(out: &mut vec.Vec<u32>, xs: &[u32]) {
+    out.push(xs.len() as% u32);
+    out.extend_from_slice(xs);
 }
 
-// A caller's edges to fn nodes are found by key (`cg_flow.out_keys`) as a scan of its edges finds
-// them: with two nodes of one key, the first edge in edge order, and every such edge in order; a
-// caller with no such edge falls back to the node of the key.
-test fn out_keys_match_a_scan() {
-    let mut g = callgraph.Graph.empty(4, true);
-    let none = vec.Vec::<u32>.new();
-    let mut w = vec.Vec::<u32>.new();
-    w.push(types.GA_TYPE);
-    w.push(9);
-    w.push(0);
-    // nodes 2 and 3: two nodes of decl 1 without arguments; 4: decl 1 over w; 5: decl 2
-    let decl = [0u32, 3, 1, 1, 1, 2];
-    for v in 0..6usize {
-        g.decl.push(decl[v]);
-        g.kind.push(callgraph.NK_FN);
-        g.keys.add_node();
-        if v == 4 {
-            g.keys.insert(v as% u32, decl[v], w.as_slice());
-        } else {
-            g.keys.insert(v as% u32, decl[v], none.as_slice());
+fn bits(out: &mut vec.Vec<u32>, xs: &[bool]) {
+    out.push(xs.len() as% u32);
+    for i in 0..xs.len() {
+        out.push(xs[i].select(1, 0));
+    }
+}
+
+fn graph_words(g: &callgraph.Graph) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    words(&mut out, g.decl.as_slice());
+    words(&mut out, g.tok.as_slice());
+    words(&mut out, g.up.as_slice());
+    words(&mut out, g.gty.as_slice());
+    words(&mut out, g.lo.as_slice());
+    words(&mut out, g.to.as_slice());
+    words(&mut out, g.site.as_slice());
+    words(&mut out, g.of_decl.as_slice());
+    words(&mut out, g.err_fns.as_slice());
+    words(&mut out, g.err_unsure.as_slice());
+    words(&mut out, g.value_sites.as_slice());
+    words(&mut out, g.rec_generic.as_slice());
+    words(&mut out, g.refused.as_slice());
+    bits(&mut out, g.open.as_slice());
+    bits(&mut out, g.narrow.as_slice());
+    bits(&mut out, g.root.as_slice());
+    bits(&mut out, g.entry.as_slice());
+    bits(&mut out, g.exit.as_slice());
+    bits(&mut out, g.ord.as_slice());
+    bits(&mut out, g.lib.as_slice());
+    bits(&mut out, g.plain.as_slice());
+    bits(&mut out, g.sure_fn.as_slice());
+    bits(&mut out, g.e_spawn.as_slice());
+    bits(&mut out, g.e_direct.as_slice());
+    bits(&mut out, g.e_value.as_slice());
+    for i in 0..g.e_deny.len() {
+        out.push(g.e_deny.as_slice()[i] as u32);
+    }
+    for i in 0..g.value_calls.len() {
+        let (a, b, c) = g.value_calls.as_slice()[i];
+        words(&mut out, &[a, b, c]);
+    }
+    for n in 0..g.nodes() {
+        out.push(g.kind.as_slice()[n] as u32);
+        words(&mut out, g.args(n as% u32));
+    }
+    bits(&mut out, &[g.whole, g.unplaced, g.lacks, g.truncated, g.unresolved, g.capped, g.cut_exact]);
+    words(&mut out, &[g.why as u32, g.late as% u32, g.cut_from, g.cut_decl]);
+    return out;
+}
+
+fn same_ways(name: &str, main_src: &str, extra: &str, budget: usize) {
+    let scans = [false, true, true];
+    let rows = [0usize, 1usize << 40, 0];
+    let mut want = vec.Vec::<u32>.new();
+    for i in 0..scans.len() {
+        let got = graph_words(&run_way(main_src, "extra", extra, true, callgraph.Way.{ budget: budget, scan: scans[i], par_rows: rows[i] }, false, "", 0).g);
+        if i == 0 { want = got; } else { debug.assert(want.as_slice().eq(got.as_slice()), name); }
+    }
+}
+
+const WAY_MIXED: &str = "struct D { k: u64 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct W<T> { v: T, d: D }\nstruct Op { f: fn(u32) -> u32 }\ntrait Go {\n    fn go(&self, n: u32) -> u32;\n}\nimpl Go for D {\n    fn go(&self, n: u32) -> u32 { return n; }\n}\nimpl<T> Go for W<T> {\n    fn go(&self, n: u32) -> u32 { return self.d.go(n); }\n}\nfn inc(x: u32) -> u32 { return x + 1; }\nfn ap<T>(x: T, f: fn(T) -> T) -> T { return f(x); }\nfn id<T>(x: T) -> T { return x; }\nfn run<X: Go>(x: X, n: u32) -> u32 {\n    if needs_drop::<X>() { return x.go(n); } else { return inc(n); }\n}\nfn mk(k: u64) -> D { return D.{ k: k }; }\nfn plain(n: u32) -> u32 {\n    let w = W.{ v: mk(1), d: mk(2) };\n    let p = &w as *const W<D>;\n    return run(w, n) + run(mk(3), n);\n}\nfn valued(n: u32) -> u32 {\n    let g: fn(u32) -> u32 = id(inc);\n    let c = fn(x: u32) -> u32 { return g(x) + plain(x); };\n    return ap(n, c) + ap(n, g);\n}\nfn main() {\n    let a = plain(1) + valued(2) + id(3u32);\n}\n";
+
+test fn bodies_without_fn_values_make_the_same_graph() {
+    let srcs = [CYCLES, REC_ERROR_BODY, OPERATOR, VALUES, CLOSURE, GENERIC, GENERIC_STRUCT, TWO_INSTANCES, NESTED_INSTANCES, POLY, NEEDS_DROP_ARM, DEAD_ARM_STALE, OR_COND, AND_COND, PAREN_COND, ALIAS_HEAD, BOUND, CONST_IF, ERRORS, BIG, CHAIN, GENERIC_TYPE];
+    for i in 0..srcs.len() { same_ways(srcs[i], srcs[i], "", callgraph.NODE_BUDGET); }
+    let more = [REMAKE, REMAKE_REC, GENERIC_REMAKE, MADE_ARGS, MADE_LOCAL, DISPATCH_NO_ARMS, MERGED, GROWING, GENERIC_ITEM_VALUE, GENERIC_ITEM_ARG, UNSEEN_TRAIT, MOVED, PARTS, FIRST, TWO_DROPS, POISON_FIRST, POISON_LAST, DROP_GROWS, CAST_POLY, WAY_MIXED];
+    for i in 0..more.len() { same_ways(more[i], more[i], "", callgraph.NODE_BUDGET); }
+}
+
+test fn bodies_with_fn_values_make_the_same_graph() {
+    let srcs = [VALUE_LOCAL, VALUE_TAINT, VALUE_RESULT, CLOSURE_CYCLE, NESTED_CLOSURES, ESCAPE_NONE, ESCAPE_COPY, ESCAPE_PARAM, ESCAPE_REF, UNSAFE_READ, VALUE_CAST, VALUE_FIELD, VALUE_DEAD, PAREN_NESTED];
+    for i in 0..srcs.len() { same_ways(srcs[i], srcs[i], "", callgraph.NODE_BUDGET); }
+    same_ways("eat", EAT_USE, EAT, callgraph.NODE_BUDGET);
+    same_ways("bag", BAG_USE, BAG, callgraph.NODE_BUDGET);
+    same_ways("bag remake", BAG_REMAKE, BAG, callgraph.NODE_BUDGET);
+    same_ways("free remake", FREE_REMAKE, HOLD_STD, callgraph.NODE_BUDGET);
+    same_ways("hook", HOOK_USE, HOOK, callgraph.NODE_BUDGET);
+}
+
+test fn cut_graphs_are_the_same() {
+    for b in 1..12usize {
+        same_ways("made", MADE_ARGS, "", b);
+        same_ways("drops", DROP_GROWS, "", 5 * b);
+        same_ways("mixed", WAY_MIXED, "", 2 * b);
+    }
+}
+
+fn name_at(r: &Run, n: usize) -> string.String {
+    let d = r.g.decl.as_slice()[n];
+    return if d == NONE then string.String.from_str("*") else text.string_of(r.o.nm.tab.text(r.o.ds.name.as_slice()[d as usize] as usize));
+}
+
+fn calls_of(r: &Run, name: &str) -> string.String {
+    let mut s = string.String.new();
+    for n in 0..r.g.nodes() {
+        if !name_at(r, n).as_str().eq(name) { continue; }
+        s.push_str("|");
+        for e in r.g.lo.as_slice()[n] as usize..r.g.lo.as_slice()[n + 1] as usize {
+            let to = name_at(r, r.g.to.as_slice()[e] as usize);
+            let direct = r.g.e_direct.as_slice()[e];
+            let value = r.g.e_value.as_slice()[e];
+            let deny = r.g.e_deny.as_slice()[e];
+            s.push_str(f" {to}:{direct}:{value}:{deny}".as_str());
         }
     }
-    // 0 calls 2, 3, 4, 5; 1 calls 3 alone; 5 calls 0
-    let to = [2u32, 3, 4, 5, 3, 0];
-    let lo = [0u32, 4, 5, 5, 5, 5, 6];
-    g.to.extend_from_slice(&to);
-    g.lo.extend_from_slice(&lo);
-    let ox = cg_flow.out_keys(&g);
-    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 0, 1, none.as_slice()) == 2, "two edges to one key: the first");
-    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 1, 1, none.as_slice()) == 3, "the node the caller's edge goes to, not the key's first node");
-    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 0, 1, w.as_slice()) == 4, "the arguments are part of the key");
-    let mut es = vec.Vec::<u32>.new();
-    cg_flow.edges_to(&g, &ox, 0, 1, none.as_slice(), &mut es);
-    debug.assert(es.len() == 2 && es.as_slice()[0] == 0 && es.as_slice()[1] == 1, "every edge of the key, in edge order");
-    cg_flow.edges_to(&g, &ox, 2, 1, none.as_slice(), &mut es);
-    debug.assert(es.len() == 0, "a caller without such an edge");
-    for u in 0..6u32 {
-        for c in 0..4u32 {
-            for a in 0..2u32 {
-                let ws = if a == 0 then none.as_slice() else w.as_slice();
-                let e = scan_edge(&g, u, c, ws);
-                let want = if e == NONE then cg_flow.lookup_fn_node(&g, c, ws) else g.to.as_slice()[e as usize];
-                debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, u, c, ws) == want, "the lookup by key is the scan's");
-            }
-        }
+    return s;
+}
+
+const COVERS: &str = "fn one(x: u32) -> u32 { return x; }\nfn two(x: u32) -> u32 { return x; }\nfn far(x: u32) -> u32 { return x; }\ntrait Go {\n    fn go(self, g: fn(u32) -> u32) -> u32;\n}\nimpl Go for fn(u32) -> u32 {\n    fn go(self, g: fn(u32) -> u32) -> u32 { return self(1) +% g(2); }\n}\nfn by<X: Go>(x: X, g: fn(u32) -> u32) -> u32 { return x.go(g); }\nimpl Add for fn(u32) -> u32 {\n    fn add(self, rhs: Self) -> Self {\n        let a = self(1);\n        let b = rhs(2);\n        return self;\n    }\n}\n";
+
+fn covers(body: &str, of: &str) -> string.String {
+    let src = f"{COVERS}fn main() \{ let f: fn(u32) -> u32 = one; {body} }\n";
+    return calls_of(&run_all(src.as_str()), of);
+}
+
+test fn a_callee_opens_the_params_no_call_covers() {
+    let pick = "let mut k: fn(u32) -> u32 = two; if 1u32 == 2 { k = far; }";
+    let args = covers(f"{pick} let a = f.add(k);".as_str(), "add");
+    debug.assert(args.as_str().eq("| far:false:true:0 two:false:true:0 *:false:true:0"), "a method call covers all but the receiver: the values of `rhs`, the table for `self`");
+    let both = covers(f"{pick} let a = f.add(k); let b = f + k;".as_str(), "add");
+    debug.assert(both.as_str().eq("| *:false:true:0"), "an operator of the same callee covers nothing: the table for both");
+    let turned = covers(f"{pick} let b = f + k; let a = f.add(k);".as_str(), "add");
+    debug.assert(turned.as_str().eq(both.as_str()), "in either order");
+}
+
+test fn a_call_and_value_uses_of_one_fn_are_one_edge() {
+    let src = "fn one(x: u32) -> u32 { return x; }\nfn two(x: u32) -> u32 { return x; }\nfn run(f: fn(u32) -> u32 without(io), h: fn(u32) -> u32 without(alloc)) -> u32 { return f(1) +% one(2) +% h(3); }\nfn main() {\n    let mut k: fn(u32) -> u32 without(io) = one;\n    if 1u32 == 2 { k = two; }\n    let mut l: fn(u32) -> u32 without(alloc) = two;\n    if 1u32 == 2 { l = two; }\n    let a = run(k, l);\n}\n";
+    let got = calls_of(&run_all(src), "run");
+    debug.assert(got.as_str().eq("| one:true:true:32 two:false:true:0"), got.as_str());
+}
+
+test fn a_long_row_of_edges_is_sorted_with_the_first_site_of_each() {
+    let mut s = string.String.new();
+    for i in 0..40usize { s.push_str(f"fn f{i}() \{}\n".as_str()); }
+    s.push_str("fn main() {\n");
+    for i in 0..40usize {
+        let j = 39 - i;
+        s.push_str(f"    f{j}();\n".as_str());
     }
+    s.push_str("    f5();\n}\n");
+    let r = run_all(s.as_str());
+    let m = r.node("main") as usize;
+    let lo = r.g.lo.as_slice()[m] as usize;
+    debug.assert(r.g.lo.as_slice()[m + 1] as usize - lo == 40, "one edge per callee");
+    for i in 0..40usize {
+        let e = lo + i;
+        debug.assert(i == 0 || r.g.to.as_slice()[e - 1] < r.g.to.as_slice()[e], "in the order of the nodes");
+        let name = name_at(&r, r.g.to.as_slice()[e] as usize);
+        let (_, at, _) = modules.tok_span(&r.o.lx, &r.o.set, &r.o.toks, r.g.site.as_slice()[e]);
+        debug.assert(at == r.o.at(0, f"    {name}();".as_str(), 0) + 4, "at the first call");
+    }
+}
+
+const WAY_READS: &str = "trait Go {\n    fn go(&self) -> u32;\n}\nstruct D { k: u64 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct V<T> { a: T }\nstruct W<T> { a: T }\nimpl<T: Copy> Go for W<T> {\n    fn go(&self) -> u32 {\n        let v = V.{ a: self.a };\n        return call(&v);\n    }\n}\nimpl<T: Copy> Go for V<T> {\n    fn go(&self) -> u32 {\n        let p = (self.a, self.a);\n        return last(p);\n    }\n}\nfn call<X: Go>(x: &X) -> u32 {\n    return x.go();\n}\nfn last<T>(x: T) -> u32 {\n    let d = D.{ k: 1 };\n    return 1;\n}\nfn start<T: Copy>(x: T) -> u32 {\n    let w = W.{ a: x };\n    return call(&w);\n}\nfn main() {\n    let a = start(1u32) + start(2u64);\n}\n";
+
+test fn a_program_read_several_times_is_the_same() {
+    same_ways("reads", WAY_READS, "", callgraph.NODE_BUDGET);
+    let r = run_all(WAY_READS);
+    let mut found: u32 = 0;
+    for n in 0..r.g.nodes() {
+        let d = r.g.decl.as_slice()[n];
+        if d != NONE && r.o.ds.name.as_slice()[d as usize] == r.o.sym("last") && r.g.args(n as% u32).len() > 0 { found = found + 1; }
+    }
+    debug.assert(found == 2 && !r.g.lacks, "the arguments of the last fn of each chain are made by the reads before");
+}
+
+fn body_list(k: usize, stmts: usize) -> string.String {
+    let mut s = string.String.new();
+    s.push_str("struct D { k: u64 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nfn mk(k: u64) -> D { return D.{ k: k }; }\nfn id<T>(x: T) -> T { return x; }\nfn bad(n: u32) -> u32 {\n    let x: nope = 1;\n    return bad(n);\n}\n");
+    for i in 0..k {
+        let head = f"fn f{i}(n: u64) -> u64 \{\n";
+        s.push_str(head.as_str());
+        let ns = if i == k / 2 then stmts else 1usize;
+        for j in 0..ns {
+            let line = f"    let d{j} = id(mk(n + {j}));\n";
+            s.push_str(line.as_str());
+        }
+        if i % 7 == 3 { s.push_str("    let c = fn() -> u64 { return n; };\n    let e = c();\n"); }
+        if i % 11 == 5 { s.push_str("    let y: nope = 1;\n"); }
+        let next = (i * 5 + 1) % k;
+        let last = f"    return f{next}(n) + id({i}u64);\n\}\n";
+        s.push_str(last.as_str());
+    }
+    s.push_str("fn main() {\n}\n");
+    return s;
+}
+
+test fn scans_on_many_threads_make_the_same_graph() {
+    same_ways("no body", "struct S {}\nfn main() {}\n", "", callgraph.NODE_BUDGET);
+    let ks = [1usize, 2, 17, 150];
+    for i in 0..ks.len() {
+        let s = body_list(ks[i], 1);
+        same_ways("many bodies", s.as_str(), "", callgraph.NODE_BUDGET);
+    }
+    let big = body_list(40, 1200);
+    same_ways("one body holds most rows", big.as_str(), "", callgraph.NODE_BUDGET);
 }

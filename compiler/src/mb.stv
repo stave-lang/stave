@@ -2,14 +2,6 @@
 // program, the rules of stage0's `cfg` builder: evaluation left to right, an operand takes its
 // value where it is evaluated, every temporary ends with its statement, every drop has its row.
 //
-// One body at a time, no recursion: a stack of frames (`f_*`), each a form being built with the
-// phase it is in; a form that evaluates a child pushes the child's frame and goes on when that
-// frame is gone. An expression frame leaves one value on the value stack (`v_*`: a place, a
-// constant, or `V_NEVER` for a value that never comes); operands wait on the operand stack
-// (`p_*`) until the statement that takes them is made. A builder owns its scratch and appends to
-// the `mir.Mir` it is given; everything else it reads is shared and read-only (`In`), so bodies
-// can be built apart.
-//
 // The frame ops are split by concern, each range owned by one module: `mb_core` (below 32),
 // `mb_place` (32..), `mb_pat` (64..), `mb_for` (96..), `mb_closure` (128..), `mb_contract`
 // (160..). The form dispatch is here (`enter_stmt`, `enter_expr`): every arm calls the module
@@ -23,6 +15,7 @@ import bkinds;
 import captures;
 import consteval;
 import decls;
+import diag_borrow;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
@@ -33,6 +26,7 @@ import mb_for_st;
 import mb_place_st;
 import mir;
 import mir_ext;
+import mir_run;
 import sigs;
 import source;
 import stmts;
@@ -41,25 +35,24 @@ import tc_rows;
 import tc_traits;
 import typeck;
 import ir.types;
-import prims.search;
+import prims.col;
 import prims.sort;
+import std.atomic;
 import std.idx;
 import std.mem;
 import std.thread;
 import std.vec;
 
-const MIN_PAR_DECLS: usize = 32;
-
 pub const NONE: u32 = idx.NONE;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
+
+const KINDS: usize = 256;
 
 pub const V_PLACE: u8 = 0;
 pub const V_CONST: u8 = 1;
 pub const V_NEVER: u8 = 2;
 
-// A block that branches to a list of blocks (any number) keeps them in `k_wide`: `k_s0` the
-// first one's index there, `k_s1` their count with this bit.
 pub const WIDE: u32 = 0x8000_0000;
 
 pub const F_BODY: u8 = 1;
@@ -139,6 +132,35 @@ pub view struct In {
     pub file: &[u32],
 }
 
+pub struct Frame {
+    pub op: u8,
+    pub n: u32,
+    pub ph: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+impl Copy for Frame {}
+
+pub struct Blk {
+    pub term: u8,
+    pub s0: u32,
+    pub s1: u32,
+}
+
+impl Copy for Blk {}
+
+pub struct Val {
+    pub tag: u8,
+    pub local: u32,
+    pub plo: u32,
+    pub pn: u32,
+    pub ty: u32,
+}
+
+impl Copy for Val {}
+
 pub struct Builder {
     // the body: decl, item, the item's first row, its rows `lo..=g`, its kinds environment, its
     // `SelfParam` row (NONE: none), its index in the `Mir`
@@ -153,38 +175,17 @@ pub struct Builder {
     // `S_OK` while it builds, else why it is refused
     pub state: u8,
     pub why: u8,
-    // frames: op, node row, phase, three words of the form's own
-    pub f_op: vec.Vec<u8>,
-    pub f_n: vec.Vec<u32>,
-    pub f_ph: vec.Vec<u32>,
-    pub f_a: vec.Vec<u32>,
-    pub f_b: vec.Vec<u32>,
-    pub f_c: vec.Vec<u32>,
-    // values
-    pub v_tag: vec.Vec<u8>,
-    pub v_local: vec.Vec<u32>,
-    pub v_plo: vec.Vec<u32>,
-    pub v_pn: vec.Vec<u32>,
-    pub v_ty: vec.Vec<u32>,
+    pub f: vec.Vec<Frame>,
+    pub v: vec.Vec<Val>,
     // operands not yet taken by a statement, each with its span's token range when that is not
     // its node's (NONE: the node's)
-    pub p_mode: vec.Vec<u8>,
-    pub p_local: vec.Vec<u32>,
-    pub p_plo: vec.Vec<u32>,
-    pub p_pn: vec.Vec<u32>,
-    pub p_ty: vec.Vec<u32>,
-    pub p_node: vec.Vec<u32>,
-    pub p_sa: vec.Vec<u32>,
-    pub p_sb: vec.Vec<u32>,
-    pub p_off: vec.Vec<u32>,
-    pub p_len: vec.Vec<u32>,
+    pub p: vec.Vec<mir.Opnd>,
+    pub ops: vec.Vec<mir.Opnd>,
     // blocks: the open one (NONE: the path is closed), terminators, successors
     pub cur: u32,
-    pub k_term: vec.Vec<u8>,
-    pub k_s0: vec.Vec<u32>,
-    pub k_s1: vec.Vec<u32>,
+    pub k: vec.Vec<Blk>,
     pub k_wide: vec.Vec<u32>,
-    pub stm: mir.Stm,
+    pub stm: vec.Vec<mir.StmRow>,
     // scopes: the locals of the open scopes, and where each scope's begin
     pub sc_lo: vec.Vec<u32>,
     pub sc_local: vec.Vec<u32>,
@@ -209,6 +210,8 @@ pub struct Builder {
     pub lent: vec.Vec<bool>,
     // per row of the body (from `lo`): the local bound there
     pub by_node: vec.Vec<u32>,
+    bound: vec.Vec<u32>,
+    kinds: vec.Vec<(u32, u32, u16)>,
     pub depth: u32,
     pub tmp: vec.Vec<u32>,
     pub tmp64: vec.Vec<u64>,
@@ -234,33 +237,14 @@ pub fn builder() -> Builder {
         body: 0,
         state: mir.S_OK,
         why: 0,
-        f_op: vec.Vec::<u8>.new(),
-        f_n: vec.Vec::<u32>.new(),
-        f_ph: vec.Vec::<u32>.new(),
-        f_a: vec.Vec::<u32>.new(),
-        f_b: vec.Vec::<u32>.new(),
-        f_c: vec.Vec::<u32>.new(),
-        v_tag: vec.Vec::<u8>.new(),
-        v_local: vec.Vec::<u32>.new(),
-        v_plo: vec.Vec::<u32>.new(),
-        v_pn: vec.Vec::<u32>.new(),
-        v_ty: vec.Vec::<u32>.new(),
-        p_mode: vec.Vec::<u8>.new(),
-        p_local: vec.Vec::<u32>.new(),
-        p_plo: vec.Vec::<u32>.new(),
-        p_pn: vec.Vec::<u32>.new(),
-        p_ty: vec.Vec::<u32>.new(),
-        p_node: vec.Vec::<u32>.new(),
-        p_sa: vec.Vec::<u32>.new(),
-        p_sb: vec.Vec::<u32>.new(),
-        p_off: vec.Vec::<u32>.new(),
-        p_len: vec.Vec::<u32>.new(),
+        f: vec.Vec::<Frame>.new(),
+        v: vec.Vec::<Val>.new(),
+        p: vec.Vec::<mir.Opnd>.new(),
+        ops: vec.Vec::<mir.Opnd>.new(),
         cur: NONE,
-        k_term: vec.Vec::<u8>.new(),
-        k_s0: vec.Vec::<u32>.new(),
-        k_s1: vec.Vec::<u32>.new(),
+        k: vec.Vec::<Blk>.new(),
         k_wide: vec.Vec::<u32>.new(),
-        stm: mir.Stm.new(),
+        stm: vec.Vec::<mir.StmRow>.new(),
         sc_lo: vec.Vec::<u32>.new(),
         sc_local: vec.Vec::<u32>.new(),
         lp_head: vec.Vec::<u32>.new(),
@@ -277,6 +261,8 @@ pub fn builder() -> Builder {
         os_depth: vec.Vec::<u32>.new(),
         lent: vec.Vec::<bool>.new(),
         by_node: vec.Vec::<u32>.new(),
+        bound: vec.Vec::<u32>.new(),
+        kinds: col.filled(KINDS, (NONE, NONE, 0u16)),
         depth: 0,
         tmp: vec.Vec::<u32>.new(),
         tmp64: vec.Vec::<u64>.new(),
@@ -322,97 +308,61 @@ impl Builder {
     // ---------- frames, values, operands ----------
 
     pub fn frame(&mut self, op: u8, n: usize) {
-        self.f_op.push(op);
-        self.f_n.push(n as% u32);
-        self.f_ph.push(0);
-        self.f_a.push(0);
-        self.f_b.push(0);
-        self.f_c.push(0);
+        self.f.push(Frame.{ op: op, n: n as% u32, ph: 0, a: 0, b: 0, c: 0 });
     }
 
     pub fn pop_frame(&mut self) {
-        let n = self.f_op.len() - 1;
-        self.f_op.truncate(n);
-        self.f_n.truncate(n);
-        self.f_ph.truncate(n);
-        self.f_a.truncate(n);
-        self.f_b.truncate(n);
-        self.f_c.truncate(n);
+        let n = self.f.len() - 1;
+        self.f.truncate(n);
     }
 
     pub fn value(&mut self, tag: u8, local: u32, plo: u32, pn: u32, ty: u32) {
-        self.v_tag.push(tag);
-        self.v_local.push(local);
-        self.v_plo.push(plo);
-        self.v_pn.push(pn);
-        self.v_ty.push(ty);
+        self.v.push(Val.{ tag: tag, local: local, plo: plo, pn: pn, ty: ty });
     }
 
     pub fn pop_value(&mut self) {
-        let n = self.v_tag.len() - 1;
-        self.v_tag.truncate(n);
-        self.v_local.truncate(n);
-        self.v_plo.truncate(n);
-        self.v_pn.truncate(n);
-        self.v_ty.truncate(n);
+        let n = self.v.len() - 1;
+        self.v.truncate(n);
     }
 
     // The value on top is one that never comes.
     pub fn never_value(&mut self) {
-        let n = self.v_tag.len() - 1;
-        self.v_tag.as_mut_slice()[n] = V_NEVER;
+        let n = self.v.len() - 1;
+        self.v.as_mut_slice()[n].tag = V_NEVER;
     }
 
     pub fn pending(&mut self, mode: u8, local: u32, plo: u32, pn: u32, ty: u32, node: u32) {
-        self.p_mode.push(mode);
-        self.p_local.push(local);
-        self.p_plo.push(plo);
-        self.p_pn.push(pn);
-        self.p_ty.push(ty);
-        self.p_node.push(node);
-        self.p_sa.push(NONE);
-        self.p_sb.push(NONE);
-        self.p_off.push(NONE);
-        self.p_len.push(0);
+        self.p.push(mir.Opnd.{ mode: mode, local: local, plo: plo, pn: pn, ty: ty, node: node, sa: NONE, sb: NONE, off: NONE, len: 0, whole: NONE });
     }
 
     // The last waiting operand's span is tokens a..=b, not its node's.
     pub fn pending_span(&mut self, a: u32, b: u32) {
-        let i = self.p_mode.len() - 1;
-        self.p_sa.as_mut_slice()[i] = a;
-        self.p_sb.as_mut_slice()[i] = b;
+        let i = self.p.len() - 1;
+        self.p.as_mut_slice()[i].sa = a;
+        self.p.as_mut_slice()[i].sb = b;
         self.update_pending_finding_span(a, b);
     }
 
     // Records a byte offset and length inside a token on the last waiting operand (f-string hole).
     pub fn pending_byte_span(&mut self, off: u32, len: u32) {
-        let i = self.p_mode.len() - 1;
-        self.p_off.as_mut_slice()[i] = off;
-        self.p_len.as_mut_slice()[i] = len;
+        let i = self.p.len() - 1;
+        self.p.as_mut_slice()[i].off = off;
+        self.p.as_mut_slice()[i].len = len;
     }
 
     // Statement row s's span is tokens a..=b, not its node's (s NONE: no statement).
     pub fn stmt_span(&mut self, s: u32, a: u32, b: u32) {
         if s == NONE { return; }
-        self.stm.sa.as_mut_slice()[s as usize] = a;
-        self.stm.sb.as_mut_slice()[s as usize] = b;
+        self.stm.as_mut_slice()[s as usize].sa = a;
+        self.stm.as_mut_slice()[s as usize].sb = b;
         self.update_stmt_finding_span(s, a, b);
     }
 
     // Forgets the last k waiting operands.
     pub fn drop_pending(&mut self, k: usize) {
-        let n = self.p_mode.len() - k;
+        let n = self.p.len() - k;
         self.diag.clear_pending(n);
-        self.p_mode.truncate(n);
-        self.p_local.truncate(n);
-        self.p_plo.truncate(n);
-        self.p_pn.truncate(n);
-        self.p_ty.truncate(n);
-        self.p_node.truncate(n);
-        self.p_sa.truncate(n);
-        self.p_sb.truncate(n);
-        self.p_off.truncate(n);
-        self.p_len.truncate(n);
+        self.p.truncate(n);
     }
 
     // ---------- kinds ----------
@@ -426,7 +376,10 @@ impl Builder {
             self.unknown(mir.Q_TYPE);
             return bkinds.B_KNOWN | bkinds.B_COPY | bkinds.B_REF;
         }
-        let b = x.bk.at(self.env, ty);
+        let at = ((ty ^ (self.env *% 0x9E37_79B1)) as usize) % KINDS;
+        let (e, t, have) = self.kinds.as_slice()[at];
+        let b = if e == self.env && t == ty then have else x.bk.at(self.env, ty);
+        self.kinds.as_mut_slice()[at] = (self.env, ty, b);
         if !bkinds.val_known(b) { self.unknown(mir.Q_KIND); }
         return b;
     }
@@ -446,10 +399,8 @@ impl Builder {
     // ---------- blocks ----------
 
     pub fn new_block(&mut self) -> u32 {
-        self.k_term.push(mir.T_UNREACHABLE);
-        self.k_s0.push(NONE);
-        self.k_s1.push(NONE);
-        return (self.k_term.len() - 1) as% u32;
+        self.k.push(Blk.{ term: mir.T_UNREACHABLE, s0: NONE, s1: NONE });
+        return (self.k.len() - 1) as% u32;
     }
 
     pub fn open(&self) -> bool {
@@ -460,10 +411,7 @@ impl Builder {
     // closed.
     pub fn terminate(&mut self, t: u8, s0: u32, s1: u32) {
         if self.cur == NONE { return; }
-        let b = self.cur as usize;
-        self.k_term.as_mut_slice()[b] = t;
-        self.k_s0.as_mut_slice()[b] = s0;
-        self.k_s1.as_mut_slice()[b] = s1;
+        self.k.as_mut_slice()[self.cur as usize] = Blk.{ term: t, s0: s0, s1: s1 };
         self.cur = NONE;
     }
 
@@ -479,22 +427,14 @@ impl Builder {
 
     // The last k waiting operands become operands of the body, in order; a temporary one of
     // them moves leaves the drop list. The id of the first.
-    fn take_pending(&mut self, m: &mut mir.Mir, k: usize) -> u32 {
-        let first = self.p_mode.len() - k;
-        let mut id = NONE;
+    fn take_pending(&mut self, k: usize) -> u32 {
+        let first = self.p.len() - k;
         for i in first..first + k {
-            let mode = self.p_mode.as_slice()[i];
-            let local = self.p_local.as_slice()[i];
-            let pn = self.p_pn.as_slice()[i];
-            if mode == mir.O_MOVE && pn == 0 { self.unlist(local); }
-            let o = m.opnd(mode, local, self.p_plo.as_slice()[i], pn, self.p_ty.as_slice()[i], self.p_node.as_slice()[i]);
-            let r = m.lo(self.body, mir.P_OPND) + o as usize;
-            m.o_sa.as_mut_slice()[r] = self.p_sa.as_slice()[i];
-            m.o_sb.as_mut_slice()[r] = self.p_sb.as_slice()[i];
-            m.o_off.as_mut_slice()[r] = self.p_off.as_slice()[i];
-            m.o_len.as_mut_slice()[r] = self.p_len.as_slice()[i];
-            if i == first { id = o; }
+            let o = self.p.as_slice()[i];
+            if o.mode == mir.O_MOVE && o.pn == 0 { self.unlist(o.local); }
         }
+        let id = self.ops.len() as% u32;
+        self.ops.extend_from_slice(&self.p.as_slice()[first..first + k]);
         self.drop_pending(k);
         return if k == 0 then 0u32 else id;
     }
@@ -513,47 +453,57 @@ impl Builder {
 
     // `local.proj = rv(the last k waiting operands)` at `node`; init: the first value of the
     // place. The statement's row in `stm` (NONE: the path is closed).
-    pub fn assign(&mut self, m: &mut mir.Mir, node: u32, local: u32, plo: u32, pn: u32, ty: u32, init: bool, rv: u8, k: usize) -> u32 {
-        let o = self.take_pending(m, k);
+    pub fn assign(&mut self, node: u32, local: u32, plo: u32, pn: u32, ty: u32, init: bool, rv: u8, k: usize) -> u32 {
+        let o = self.take_pending(k);
         if self.cur == NONE { return NONE; }
-        let s = self.stm.add(mir.K_ASSIGN, node, self.cur);
-        self.stm.flags.as_mut_slice()[s] = if init then mir.SF_INIT else 0u8;
-        self.stm.local.as_mut_slice()[s] = local;
-        self.stm.plo.as_mut_slice()[s] = plo;
-        self.stm.pn.as_mut_slice()[s] = pn;
-        self.stm.ty.as_mut_slice()[s] = ty;
-        self.stm.rv.as_mut_slice()[s] = rv;
-        self.stm.opd_lo.as_mut_slice()[s] = o;
-        self.stm.opd_n.as_mut_slice()[s] = k as% u32;
-        return s as% u32;
+        let mut r = mir.stm_row(mir.K_ASSIGN, node, self.cur);
+        r.flags = if init then mir.SF_INIT else 0u8;
+        r.local = local;
+        r.plo = plo;
+        r.pn = pn;
+        r.ty = ty;
+        r.rv = rv;
+        r.opd_lo = o;
+        r.opd_n = k as% u32;
+        self.stm.push(r);
+        return (self.stm.len() - 1) as% u32;
     }
 
     // A read (`K_READ`) or return (`K_RETURN`) of the last waiting operand at `node`.
-    pub fn use_stmt(&mut self, m: &mut mir.Mir, kind: u8, node: u32) {
-        let o = self.take_pending(m, 1);
+    pub fn use_stmt(&mut self, kind: u8, node: u32) {
+        let o = self.take_pending(1);
         if self.cur == NONE { return; }
-        let s = self.stm.add(kind, node, self.cur);
-        self.stm.opd_lo.as_mut_slice()[s] = o;
-        self.stm.opd_n.as_mut_slice()[s] = 1;
-        let r = m.lo(self.body, mir.P_OPND) + o as usize;
-        let osa = m.o_sa.as_slice()[r];
-        let osb = m.o_sb.as_slice()[r];
-        if osa != NONE && osb != NONE {
-            self.stm.sa.as_mut_slice()[s] = osa;
-            self.stm.sb.as_mut_slice()[s] = osb;
+        let p = self.ops.as_slice()[o as usize];
+        let mut w = mir.stm_row(kind, node, self.cur);
+        w.opd_lo = o;
+        w.opd_n = 1;
+        if p.sa != NONE && p.sb != NONE {
+            w.sa = p.sa;
+            w.sb = p.sb;
         }
-        self.stm.off.as_mut_slice()[s] = m.o_off.as_slice()[r];
-        self.stm.len.as_mut_slice()[s] = m.o_len.as_slice()[r];
+        w.off = p.off;
+        w.len = p.len;
+        self.stm.push(w);
     }
 
     // A drop (`K_DROP`) of the place, or the storage end (`K_DEAD`) of the local, at `node`.
     pub fn place_stmt(&mut self, kind: u8, node: u32, local: u32, plo: u32, pn: u32, ty: u32) {
         if self.cur == NONE { return; }
-        let s = self.stm.add(kind, node, self.cur);
-        self.stm.local.as_mut_slice()[s] = local;
-        self.stm.plo.as_mut_slice()[s] = plo;
-        self.stm.pn.as_mut_slice()[s] = pn;
-        self.stm.ty.as_mut_slice()[s] = ty;
+        let mut r = mir.stm_row(kind, node, self.cur);
+        r.local = local;
+        r.plo = plo;
+        r.pn = pn;
+        r.ty = ty;
+        self.stm.push(r);
+    }
+
+    pub fn activate(&mut self, node: u32, local: u32, reserved: u32, active: u32) -> u32 {
+        let mut r = mir.stm_row(mir.K_ACTIVATE, node, self.cur);
+        r.local = local;
+        r.loan = reserved;
+        r.x = active;
+        self.stm.push(r);
+        return (self.stm.len() - 1) as% u32;
     }
 
     // ---------- locals ----------
@@ -610,27 +560,23 @@ impl Builder {
         let l = self.named_local(m, ty, mir.R_BIND, bb as% u32, fl);
         let (sa, sb) = self.bind_tok(x, bb);
         self.diag.set_local_span(self.body, l, sa, sb);
-        self.by_node.as_mut_slice()[bb - self.lo] = l;
+        self.bind_row(bb, l);
         self.sc_local.push(l);
         return l;
     }
 
-    // ---------- operands ----------
-
-    // The place as an operand at `node`: a move when it is consumed and its type is not Copy.
-    pub fn op_of_place(&mut self, x: &In, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, node: u32, consume: bool) {
-        self.op_of_place_diag(x, m, local, plo, pn, ty, node, consume);
+    pub fn bind_row(&mut self, r: usize, l: u32) {
+        self.by_node.as_mut_slice()[r - self.lo] = l;
+        self.bound.push((r - self.lo) as% u32);
     }
+
+    // ---------- operands ----------
 
     // The value on top of the value stack, taken off it, as a waiting operand at row n: by
     // value (`consume`) or read. False, with no operand, for a value that never comes.
     pub fn operand(&mut self, x: &In, m: &mir.Mir, n: usize, consume: bool) -> bool {
-        let i = self.v_tag.len() - 1;
-        let tag = self.v_tag.as_slice()[i];
-        let local = self.v_local.as_slice()[i];
-        let plo = self.v_plo.as_slice()[i];
-        let pn = self.v_pn.as_slice()[i];
-        let ty = self.v_ty.as_slice()[i];
+        let i = self.v.len() - 1;
+        let Val.{ tag, local, plo, pn, ty } = self.v.as_slice()[i];
         self.pop_value();
         if tag == V_NEVER { return false; }
         if tag == V_CONST {
@@ -646,34 +592,24 @@ impl Builder {
     // copied or moved into a temporary of its node, at the operand's span; a constant and a
     // temporary are values already. A move held here is an earlier operand of that expression.
     pub fn hold(&mut self, x: &In, m: &mut mir.Mir, wend: u32) {
-        let i = self.p_mode.len() - 1;
-        let mode = self.p_mode.as_slice()[i];
-        if mode == mir.O_CONST || self.cur == NONE { return; }
-        let moved = mode == mir.O_MOVE;
-        let local = self.p_local.as_slice()[i];
-        if self.is_temp(m, local) && (moved || self.p_pn.as_slice()[i] == 0) { return; }
-        let ty = self.p_ty.as_slice()[i];
-        let node = self.p_node.as_slice()[i];
-        let sa = self.p_sa.as_slice()[i];
-        let sb = self.p_sb.as_slice()[i];
-        let off = self.p_off.as_slice()[i];
-        let len = self.p_len.as_slice()[i];
-        let t = self.temp(x, m, ty, node, node);
-        if sa != NONE { self.diag.set_local_span(self.body, t, sa, sb); }
-        let s = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
-        self.stmt_span(s, sa, sb);
+        let p = self.p.as_slice()[self.p.len() - 1];
+        if p.mode == mir.O_CONST || self.cur == NONE { return; }
+        let moved = p.mode == mir.O_MOVE;
+        if self.is_temp(m, p.local) && (moved || p.pn == 0) { return; }
+        let t = self.temp(x, m, p.ty, p.node, p.node);
+        if p.sa != NONE { self.diag.set_local_span(self.body, t, p.sa, p.sb); }
+        let s = self.assign(p.node, t, 0, 0, p.ty, true, mir.RV_USE, 1);
+        self.stmt_span(s, p.sa, p.sb);
         if s != NONE {
-            self.stm.off.as_mut_slice()[s as usize] = off;
-            self.stm.len.as_mut_slice()[s as usize] = len;
+            let r = &mut self.stm.as_mut_slice()[s as usize];
+            r.off = p.off;
+            r.len = p.len;
+            if moved { self.ops.as_mut_slice()[r.opd_lo as usize].whole = wend; }
         }
-        if moved && s != NONE {
-            let o = m.lo(self.body, mir.P_OPND) + self.stm.opd_lo.as_slice()[s as usize] as usize;
-            m.o_whole.as_mut_slice()[o] = wend;
-        }
-        if moved && self.needs_drop(x, ty) { self.temps.push(t); }
-        self.op_of_place(x, m, t, 0, 0, ty, node, moved);
-        self.pending_span(sa, sb);
-        self.pending_byte_span(off, len);
+        if moved && self.needs_drop(x, p.ty) { self.temps.push(t); }
+        self.op_of_place(x, m, t, 0, 0, p.ty, p.node, moved);
+        self.pending_span(p.sa, p.sb);
+        self.pending_byte_span(p.off, p.len);
     }
 
     // The last token of row n.
@@ -692,7 +628,7 @@ impl Builder {
         if ty == NONE { self.internal(mir.I_UNTYPED); }
         if ty == UNK || ty == ERR { self.unknown(mir.Q_TYPE); }
         let t = self.temp(x, m, ty, n as% u32, n as% u32);
-        let s = self.assign(m, n as% u32, t, 0, 0, ty, true, rv, k);
+        let s = self.assign(n as% u32, t, 0, 0, ty, true, rv, k);
         if ty != NONE && self.needs_drop(x, ty) { self.temps.push(t); }
         self.value(V_PLACE, t, 0, 0, ty);
         return s;
@@ -701,14 +637,14 @@ impl Builder {
     // The value on top of the value stack as a place: a constant goes into a temporary of row
     // n. False (the value taken off) when it never comes.
     pub fn place_of(&mut self, x: &In, m: &mut mir.Mir, n: usize) -> bool {
-        let i = self.v_tag.len() - 1;
-        let tag = self.v_tag.as_slice()[i];
+        let i = self.v.len() - 1;
+        let tag = self.v.as_slice()[i].tag;
         if tag == V_PLACE { return true; }
         self.pop_value();
         if tag == V_NEVER { return false; }
         self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
         let _ = self.put_temp(x, m, mir.RV_USE, 1, x.nty[n], n);
-        if self.v_tag.as_slice()[self.v_tag.len() - 1] == V_PLACE { return true; }
+        if self.v.as_slice()[self.v.len() - 1].tag == V_PLACE { return true; }
         self.pop_value();
         return false;
     }
@@ -717,10 +653,10 @@ impl Builder {
     // statement of its own at row n. False when it never comes.
     pub fn read_here(&mut self, x: &In, m: &mut mir.Mir, n: usize) -> bool {
         if !self.operand(x, m, n, false) { return false; }
-        if self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_CONST {
+        if self.p.as_slice()[self.p.len() - 1].mode == mir.O_CONST {
             self.drop_pending(1);
         } else {
-            self.use_stmt(m, mir.K_READ, n as% u32);
+            self.use_stmt(mir.K_READ, n as% u32);
         }
         return true;
     }
@@ -786,7 +722,7 @@ impl Builder {
         if self.cur == NONE { return; }
         self.place_stmt(mir.K_DROP, node, local, plo, pn, ty);
         let last = self.stm.len() - 1;
-        self.stm.drow.as_mut_slice()[last] = d;
+        self.stm.as_mut_slice()[last].drow = d;
     }
 
     // A value of type ty is dropped: the type is listed when its drop reaches references.
@@ -845,11 +781,6 @@ impl Builder {
         self.close_stmts(i as usize);
         if d0 < self.temps.len() { self.temps.truncate(d0); }
         if m0 < self.made.len() { self.made.truncate(m0); }
-    }
-
-    // The drops on an exit path at (point, at).
-    pub fn exit_path(&mut self, x: &In, m: &mut mir.Mir, scopes: usize, first: usize, drops: usize, made: usize, frame: bool, point: u8, at: u32) {
-        self.exit_path_span(x, m, scopes, first, drops, made, frame, point, at, NONE, NONE);
     }
 
     // ---------- the walk ----------
@@ -921,9 +852,9 @@ impl Builder {
 
     // Runs the frames until none is left or the body is unknown.
     pub fn run(&mut self, x: &In, m: &mut mir.Mir) {
-        while self.f_op.len() > 0 && self.going() {
-            let top = self.f_op.len() - 1;
-            let op = self.f_op.as_slice()[top];
+        while self.f.len() > 0 && self.going() {
+            let top = self.f.len() - 1;
+            let op = self.f.as_slice()[top].op;
             if op < F_PLACE {
                 self.core_frame(x, m, top, op);
             } else if op < F_PAT {
@@ -954,18 +885,13 @@ impl Builder {
         self.body = m.bodies() - 1;
         self.state = mir.S_OK;
         self.why = 0;
-        while self.f_op.len() > 0 {
-            self.pop_frame();
-        }
-        while self.v_tag.len() > 0 {
-            self.pop_value();
-        }
-        self.drop_pending(self.p_mode.len());
-        self.k_term.clear();
-        self.k_s0.clear();
-        self.k_s1.clear();
+        self.f.clear();
+        self.v.clear();
+        self.drop_pending(self.p.len());
+        self.k.clear();
         self.k_wide.clear();
-        self.stm.truncate(0);
+        self.stm.clear();
+        self.ops.clear();
         self.sc_lo.clear();
         self.sc_local.clear();
         self.lp_head.clear();
@@ -978,10 +904,9 @@ impl Builder {
         self.made.clear();
         self.close_stmts(0);
         self.lent.clear();
-        self.by_node.clear();
-        for _r in self.lo..g + 1 {
-            self.by_node.push(NONE);
-        }
+        for i in 0..self.bound.len() { self.by_node.as_mut_slice()[self.bound.as_slice()[i] as usize] = NONE; }
+        self.bound.clear();
+        self.by_node.resize(g + 1 - self.lo, NONE);
         self.depth = 0;
         self.le_stk.clear();
         self.ps.reset();
@@ -992,50 +917,31 @@ impl Builder {
 
     // The blocks of the built body, each with its statements in the order made.
     pub fn lay_out(&mut self, m: &mut mir.Mir) {
-        let nb = self.k_term.len();
-        let ns = self.stm.len();
+        let nb = self.k.len();
         self.tmp.clear();
-        for _b in 0..nb + 1 {
-            self.tmp.push(0);
+        self.tmp.resize(nb, 0);
+        for s in 0..self.stm.len() {
+            let b = self.stm.as_slice()[s].blk as usize;
+            let n = self.tmp.as_slice()[b] + 1;
+            self.tmp.as_mut_slice()[b] = n;
         }
-        for s in 0..ns {
-            let b = self.stm.blk.as_slice()[s] as usize;
-            let c = self.tmp.as_slice()[b + 1] + 1;
-            self.tmp.as_mut_slice()[b + 1] = c;
-        }
+        let mut first: u32 = 0;
         for b in 0..nb {
-            let c = self.tmp.as_slice()[b] + self.tmp.as_slice()[b + 1];
-            self.tmp.as_mut_slice()[b + 1] = c;
-        }
-        // statement rows by block, each block's in the order made
-        let mut order = vec.Vec::<u32>.with_capacity(ns);
-        for _s in 0..ns {
-            order.push(0);
-        }
-        for s in 0..ns {
-            let b = self.stm.blk.as_slice()[s] as usize;
-            let at = self.tmp.as_slice()[b];
-            order.as_mut_slice()[at as usize] = s as% u32;
-            self.tmp.as_mut_slice()[b] = at + 1;
-        }
-        let mut next: usize = 0;
-        for b in 0..nb {
-            let end = self.tmp.as_slice()[b] as usize;
-            let s0 = self.k_s0.as_slice()[b];
-            let s1 = self.k_s1.as_slice()[b];
+            let n = self.tmp.as_slice()[b];
+            self.tmp.as_mut_slice()[b] = first;
+            let Blk.{ term, s0, s1 } = self.k.as_slice()[b];
             if s1 != NONE && s1 & WIDE != 0 {
                 let w = s0 as usize;
-                m.block(self.k_term.as_slice()[b], &self.k_wide.as_slice()[w..w + (s1 & ~WIDE) as usize], (end - next) as% u32);
+                m.block_at(term, &self.k_wide.as_slice()[w..w + (s1 & ~WIDE) as usize], first, n);
             } else {
                 let pair = [s0, s1];
-                let n = if s0 == NONE then 0usize else if s1 == NONE then 1usize else 2usize;
-                m.block(self.k_term.as_slice()[b], &pair[0..n], (end - next) as% u32);
+                let ns = if s0 == NONE then 0usize else if s1 == NONE then 1usize else 2usize;
+                m.block_at(term, &pair[0..ns], first, n);
             }
-            while next < end {
-                m.stm.take(&self.stm, order.as_slice()[next] as usize);
-                next = next + 1;
-            }
+            first = first + n;
         }
+        m.stm.lay(self.stm.as_slice(), self.tmp.as_mut_slice());
+        m.opnds(self.ops.as_slice());
     }
 }
 
@@ -1054,33 +960,25 @@ pub fn build_src(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex
 
 // `build_src` for target row `target` (`ir.bytes.TARGETS`).
 pub fn build_src_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet) -> mir.Mir {
-    let (m, _) = build_diag_for(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target, set);
+    let mir_run.Out.{ m, dg: _, found: _, found_dg: _, bad: _ } = build_run_for(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target, set, Option::<mir_run.Judge>.None);
     return m;
 }
 
 // `build_src` plus collected borrow-diagnostic columns (`MirDiag`).
 pub fn build_diag(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
-    return build_diag_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, 0, false, set);
+    let mir_run.Out.{ m, dg, found: _, found_dg: _, bad: _ } = build_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, 0, false, set, Option::<mir_run.Judge>.None);
+    return (m, dg);
 }
 
-// `build_diag` for target row `target` (`ir.bytes.TARGETS`).
-pub fn build_diag_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
-    return build_diag_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target < 3, target, true, set);
+pub fn build_run_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet, judge: Option<mir_run.Judge>) -> mir_run.Out {
+    return build_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target < 3, target, true, set, judge);
 }
 
-struct MirSeg {
-    lo: usize,
-    hi: usize,
-    m: mir.Mir,
-    dg: mir_ext.MirDiag,
-}
-
-fn lower_decl(b: &mut Builder, x: &In, m: &mut mir.Mir, d: usize, seg_decl: bool) {
+fn lower_decl(b: &mut Builder, x: &In, m: &mut mir.Mir, d: usize) {
     let it = x.ds.item.as_slice()[d];
     let base = x.tree.item_node.as_slice()[it as usize] as usize;
     let g = base + x.ds.node.as_slice()[d] as usize;
-    let sb = m.begin(if seg_decl then 0u32 else d as% u32, NONE, NONE, g as% u32);
-    if seg_decl { m.decl.as_mut_slice()[sb] = d as% u32; }
+    let _ = m.begin(d as% u32, NONE, NONE, g as% u32);
     b.diag.begin(d as% u32, NONE);
     let fl = x.fx.body.as_slice()[d];
     if fl & tc_facts.B_CHECKED == 0 {
@@ -1107,267 +1005,36 @@ fn lower_decl(b: &mut Builder, x: &In, m: &mut mir.Mir, d: usize, seg_decl: bool
     b.build_fn(x, m, g);
 }
 
-fn extend_part<T: Copy>(dst: &mut vec.Vec<T>, src: &vec.Vec<T>, lo: usize, hi: usize) {
-    dst.extend_from_slice(&src.as_slice()[lo..hi]);
+struct Worker {
+    b: Builder,
+    m: mir.Mir,
+    done: vec.Vec<(usize, mir_run.Out)>,
 }
 
-fn append_mir_a(m: &mut mir.Mir, sm: &mir.Mir, sb: usize) {
-    let (llo, lhi) = (sm.lo(sb, mir.P_LOCAL), sm.hi(sb, mir.P_LOCAL));
-    if lhi > llo {
-        extend_part(&mut m.l_ty, &sm.l_ty, llo, lhi);
-        extend_part(&mut m.l_role, &sm.l_role, llo, lhi);
-        extend_part(&mut m.l_node, &sm.l_node, llo, lhi);
-        extend_part(&mut m.l_param, &sm.l_param, llo, lhi);
-        extend_part(&mut m.l_stmt, &sm.l_stmt, llo, lhi);
-        extend_part(&mut m.l_end, &sm.l_end, llo, lhi);
-        extend_part(&mut m.l_mfrom, &sm.l_mfrom, llo, lhi);
-        extend_part(&mut m.l_mto, &sm.l_mto, llo, lhi);
-        extend_part(&mut m.l_flags, &sm.l_flags, llo, lhi);
-    }
-    let (jlo, jhi) = (sm.lo(sb, mir.P_PROJ), sm.hi(sb, mir.P_PROJ));
-    if jhi > jlo {
-        extend_part(&mut m.j_kind, &sm.j_kind, jlo, jhi);
-        extend_part(&mut m.j_a, &sm.j_a, jlo, jhi);
-        extend_part(&mut m.j_b, &sm.j_b, jlo, jhi);
-        extend_part(&mut m.j_ty, &sm.j_ty, jlo, jhi);
-    }
-    let (blo, bhi) = (sm.lo(sb, mir.P_BLOCK), sm.hi(sb, mir.P_BLOCK));
-    if bhi > blo {
-        extend_part(&mut m.b_term, &sm.b_term, blo, bhi);
-        extend_part(&mut m.b_succ, &sm.b_succ, blo, bhi);
-        extend_part(&mut m.b_nsucc, &sm.b_nsucc, blo, bhi);
-        extend_part(&mut m.b_stm, &sm.b_stm, blo, bhi);
-        extend_part(&mut m.b_nstm, &sm.b_nstm, blo, bhi);
-    }
-    let (sulo, suhi) = (sm.lo(sb, mir.P_SUCC), sm.hi(sb, mir.P_SUCC));
-    if suhi > sulo { extend_part(&mut m.succ, &sm.succ, sulo, suhi); }
-    let (slo, shi) = (sm.lo(sb, mir.P_STMT), sm.hi(sb, mir.P_STMT));
-    if shi > slo {
-        extend_part(&mut m.stm.kind, &sm.stm.kind, slo, shi);
-        extend_part(&mut m.stm.flags, &sm.stm.flags, slo, shi);
-        extend_part(&mut m.stm.node, &sm.stm.node, slo, shi);
-        extend_part(&mut m.stm.blk, &sm.stm.blk, slo, shi);
-        extend_part(&mut m.stm.local, &sm.stm.local, slo, shi);
-        extend_part(&mut m.stm.plo, &sm.stm.plo, slo, shi);
-        extend_part(&mut m.stm.pn, &sm.stm.pn, slo, shi);
-        extend_part(&mut m.stm.ty, &sm.stm.ty, slo, shi);
-        extend_part(&mut m.stm.rv, &sm.stm.rv, slo, shi);
-        extend_part(&mut m.stm.opd_lo, &sm.stm.opd_lo, slo, shi);
-        extend_part(&mut m.stm.opd_n, &sm.stm.opd_n, slo, shi);
-    }
-}
-
-fn append_mir_b(m: &mut mir.Mir, sm: &mir.Mir, sb: usize) {
-    let (slo, shi) = (sm.lo(sb, mir.P_STMT), sm.hi(sb, mir.P_STMT));
-    if shi > slo {
-        extend_part(&mut m.stm.loan, &sm.stm.loan, slo, shi);
-        extend_part(&mut m.stm.x, &sm.stm.x, slo, shi);
-        extend_part(&mut m.stm.aux, &sm.stm.aux, slo, shi);
-        extend_part(&mut m.stm.w_lo, &sm.stm.w_lo, slo, shi);
-        extend_part(&mut m.stm.nf, &sm.stm.nf, slo, shi);
-        extend_part(&mut m.stm.ns, &sm.stm.ns, slo, shi);
-        extend_part(&mut m.stm.drow, &sm.stm.drow, slo, shi);
-        extend_part(&mut m.stm.sa, &sm.stm.sa, slo, shi);
-        extend_part(&mut m.stm.sb, &sm.stm.sb, slo, shi);
-        extend_part(&mut m.stm.off, &sm.stm.off, slo, shi);
-        extend_part(&mut m.stm.len, &sm.stm.len, slo, shi);
-    }
-    let (olo, ohi) = (sm.lo(sb, mir.P_OPND), sm.hi(sb, mir.P_OPND));
-    if ohi > olo {
-        extend_part(&mut m.o_mode, &sm.o_mode, olo, ohi);
-        extend_part(&mut m.o_local, &sm.o_local, olo, ohi);
-        extend_part(&mut m.o_plo, &sm.o_plo, olo, ohi);
-        extend_part(&mut m.o_pn, &sm.o_pn, olo, ohi);
-        extend_part(&mut m.o_ty, &sm.o_ty, olo, ohi);
-        extend_part(&mut m.o_node, &sm.o_node, olo, ohi);
-        extend_part(&mut m.o_sa, &sm.o_sa, olo, ohi);
-        extend_part(&mut m.o_sb, &sm.o_sb, olo, ohi);
-        extend_part(&mut m.o_off, &sm.o_off, olo, ohi);
-        extend_part(&mut m.o_len, &sm.o_len, olo, ohi);
-        extend_part(&mut m.o_whole, &sm.o_whole, olo, ohi);
-    }
-    let (nlo, nhi) = (sm.lo(sb, mir.P_LOAN), sm.hi(sb, mir.P_LOAN));
-    if nhi > nlo {
-        extend_part(&mut m.n_local, &sm.n_local, nlo, nhi);
-        extend_part(&mut m.n_plo, &sm.n_plo, nlo, nhi);
-        extend_part(&mut m.n_pn, &sm.n_pn, nlo, nhi);
-        extend_part(&mut m.n_ty, &sm.n_ty, nlo, nhi);
-        extend_part(&mut m.n_node, &sm.n_node, nlo, nhi);
-        extend_part(&mut m.n_whole, &sm.n_whole, nlo, nhi);
-        extend_part(&mut m.n_flags, &sm.n_flags, nlo, nhi);
-    }
-    let (dlo, dhi) = (sm.lo(sb, mir.P_DROP), sm.hi(sb, mir.P_DROP));
-    if dhi > dlo {
-        extend_part(&mut m.d_point, &sm.d_point, dlo, dhi);
-        extend_part(&mut m.d_at, &sm.d_at, dlo, dhi);
-        extend_part(&mut m.d_owner, &sm.d_owner, dlo, dhi);
-        extend_part(&mut m.d_oa, &sm.d_oa, dlo, dhi);
-        extend_part(&mut m.d_from, &sm.d_from, dlo, dhi);
-        extend_part(&mut m.d_to, &sm.d_to, dlo, dhi);
-        extend_part(&mut m.d_head, &sm.d_head, dlo, dhi);
-        extend_part(&mut m.d_hx, &sm.d_hx, dlo, dhi);
-        extend_part(&mut m.d_runs, &sm.d_runs, dlo, dhi);
-        extend_part(&mut m.d_flags, &sm.d_flags, dlo, dhi);
-        extend_part(&mut m.d_hk, &sm.d_hk, dlo, dhi);
-        extend_part(&mut m.d_ha, &sm.d_ha, dlo, dhi);
-        extend_part(&mut m.d_hf, &sm.d_hf, dlo, dhi);
-        extend_part(&mut m.d_ht, &sm.d_ht, dlo, dhi);
-    }
-    let (lplo, lphi) = (sm.lo(sb, mir.P_LOOP), sm.hi(sb, mir.P_LOOP));
-    if lphi > lplo {
-        extend_part(&mut m.lp_head, &sm.lp_head, lplo, lphi);
-        extend_part(&mut m.lp_exit, &sm.lp_exit, lplo, lphi);
-        extend_part(&mut m.lp_end, &sm.lp_end, lplo, lphi);
-    }
-    let (dplo, dphi) = (sm.lo(sb, mir.P_DEEP), sm.hi(sb, mir.P_DEEP));
-    if dphi > dplo { extend_part(&mut m.deep, &sm.deep, dplo, dphi); }
-    let (wlo, whi) = (sm.lo(sb, mir.P_WORD), sm.hi(sb, mir.P_WORD));
-    if whi > wlo { extend_part(&mut m.words, &sm.words, wlo, whi); }
-    let (mvlo, mvhi) = (sm.lo(sb, mir.P_MOVED), sm.hi(sb, mir.P_MOVED));
-    if mvhi > mvlo {
-        extend_part(&mut m.mv_use, &sm.mv_use, mvlo, mvhi);
-        extend_part(&mut m.mv_node, &sm.mv_node, mvlo, mvhi);
-        extend_part(&mut m.mv_sa, &sm.mv_sa, mvlo, mvhi);
-        extend_part(&mut m.mv_sb, &sm.mv_sb, mvlo, mvhi);
-        extend_part(&mut m.mv_local, &sm.mv_local, mvlo, mvhi);
-        extend_part(&mut m.mv_plo, &sm.mv_plo, mvlo, mvhi);
-        extend_part(&mut m.mv_pn, &sm.mv_pn, mvlo, mvhi);
-        extend_part(&mut m.mv_site, &sm.mv_site, mvlo, mvhi);
-    }
-}
-
-fn append_diag_body(dg: &mut mir_ext.MirDiag, sd: &mir_ext.MirDiag, sb: usize, pat_base: u32, wit_base: u32) {
-    let (rlo, rhi) = (sd.lo(sb, mir_ext.DP_RET_FROM), sd.hi(sb, mir_ext.DP_RET_FROM));
-    if rhi > rlo {
-        extend_part(&mut dg.rf_param, &sd.rf_param, rlo, rhi);
-        extend_part(&mut dg.rf_copy, &sd.rf_copy, rlo, rhi);
-    }
-    let (dlo, dhi) = (sd.lo(sb, mir_ext.DP_DECLARED), sd.hi(sb, mir_ext.DP_DECLARED));
-    if dhi > dlo {
-        extend_part(&mut dg.dc_target, &sd.dc_target, dlo, dhi);
-        extend_part(&mut dg.dc_source, &sd.dc_source, dlo, dhi);
-        extend_part(&mut dg.dc_copy, &sd.dc_copy, dlo, dhi);
-    }
-    let (blo, bhi) = (sd.lo(sb, mir_ext.DP_BAD_MOVE), sd.hi(sb, mir_ext.DP_BAD_MOVE));
-    if bhi > blo {
-        extend_part(&mut dg.bm_local, &sd.bm_local, blo, bhi);
-        extend_part(&mut dg.bm_plo, &sd.bm_plo, blo, bhi);
-        extend_part(&mut dg.bm_pn, &sd.bm_pn, blo, bhi);
-        extend_part(&mut dg.bm_ty, &sd.bm_ty, blo, bhi);
-        extend_part(&mut dg.bm_sa, &sd.bm_sa, blo, bhi);
-        extend_part(&mut dg.bm_sb, &sd.bm_sb, blo, bhi);
-        extend_part(&mut dg.bm_node, &sd.bm_node, blo, bhi);
-        extend_part(&mut dg.bm_why, &sd.bm_why, blo, bhi);
-        extend_part(&mut dg.bm_cap_sa, &sd.bm_cap_sa, blo, bhi);
-        extend_part(&mut dg.bm_cap_sb, &sd.bm_cap_sb, blo, bhi);
-        extend_part(&mut dg.bm_own_pn, &sd.bm_own_pn, blo, bhi);
-        extend_part(&mut dg.bm_own_ty, &sd.bm_own_ty, blo, bhi);
-        extend_part(&mut dg.bm_fix, &sd.bm_fix, blo, bhi);
-        for r in blo..bhi {
-            dg.bm_pat_lo.push(pat_base + sd.bm_pat_lo.as_slice()[r]);
-            dg.bm_pat_hi.push(pat_base + sd.bm_pat_hi.as_slice()[r]);
+impl Worker {
+    fn run(&mut self, x: &In, judge: &mut Option<diag_borrow.Scratch>, whole: bool, at: usize, ds: &[u32]) {
+        let mut out = mir_run.new(0);
+        for i in 0..ds.len() {
+            let b0 = self.m.bodies();
+            lower_decl(&mut self.b, x, &mut self.m, ds[i] as usize);
+            match judge {
+                Option.Some(s) => { out.judge(s, &self.m, &self.b.diag, b0, whole); }
+                Option.None => {}
+            }
+            if !whole {
+                self.m.clear();
+                self.b.diag.clear();
+            }
         }
-    }
-    let (pblo, pbhi) = (sd.lo(sb, mir_ext.DP_PAT_BYTE), sd.hi(sb, mir_ext.DP_PAT_BYTE));
-    if pbhi > pblo { extend_part(&mut dg.pat_bytes, &sd.pat_bytes, pblo, pbhi); }
-    let (glo, ghi) = (sd.lo(sb, mir_ext.DP_GUARD_EFF), sd.hi(sb, mir_ext.DP_GUARD_EFF));
-    if ghi > glo {
-        extend_part(&mut dg.ge_sa, &sd.ge_sa, glo, ghi);
-        extend_part(&mut dg.ge_sb, &sd.ge_sb, glo, ghi);
-        extend_part(&mut dg.ge_node, &sd.ge_node, glo, ghi);
-        extend_part(&mut dg.ge_kind, &sd.ge_kind, glo, ghi);
-        extend_part(&mut dg.ge_local, &sd.ge_local, glo, ghi);
-        extend_part(&mut dg.ge_plo, &sd.ge_plo, glo, ghi);
-        extend_part(&mut dg.ge_pn, &sd.ge_pn, glo, ghi);
-        extend_part(&mut dg.ge_ty, &sd.ge_ty, glo, ghi);
-        extend_part(&mut dg.ge_wit_why, &sd.ge_wit_why, glo, ghi);
-        extend_part(&mut dg.ge_wit_part, &sd.ge_wit_part, glo, ghi);
-        for r in glo..ghi {
-            dg.ge_wit_lo.push(wit_base + sd.ge_wit_lo.as_slice()[r]);
-            dg.ge_wit_hi.push(wit_base + sd.ge_wit_hi.as_slice()[r]);
+        if whole {
+            out.m = mem.replace(&mut self.m, mir.new(0));
+            out.dg = mem.replace(&mut self.b.diag, mir_ext.new());
         }
-    }
-    let (wblo, wbhi) = (sd.lo(sb, mir_ext.DP_WIT_BYTE), sd.hi(sb, mir_ext.DP_WIT_BYTE));
-    if wbhi > wblo { extend_part(&mut dg.wit_bytes, &sd.wit_bytes, wblo, wbhi); }
-    let (tlo, thi) = (sd.lo(sb, mir_ext.DP_TEMP_WRITE), sd.hi(sb, mir_ext.DP_TEMP_WRITE));
-    if thi > tlo {
-        extend_part(&mut dg.tw_sa, &sd.tw_sa, tlo, thi);
-        extend_part(&mut dg.tw_sb, &sd.tw_sb, tlo, thi);
-        extend_part(&mut dg.tw_node, &sd.tw_node, tlo, thi);
-    }
-    let (sblo, sbhi) = (sd.lo(sb, mir_ext.DP_STATIC_BORROW), sd.hi(sb, mir_ext.DP_STATIC_BORROW));
-    if sbhi > sblo {
-        extend_part(&mut dg.sb_sa, &sd.sb_sa, sblo, sbhi);
-        extend_part(&mut dg.sb_sb, &sd.sb_sb, sblo, sbhi);
-        extend_part(&mut dg.sb_node, &sd.sb_node, sblo, sbhi);
-        extend_part(&mut dg.sb_local, &sd.sb_local, sblo, sbhi);
-        extend_part(&mut dg.sb_plo, &sd.sb_plo, sblo, sbhi);
-        extend_part(&mut dg.sb_pn, &sd.sb_pn, sblo, sbhi);
-        extend_part(&mut dg.sb_ty, &sd.sb_ty, sblo, sbhi);
-    }
-    let (jlo, jhi) = (sd.lo(sb, mir_ext.DP_JOIN), sd.hi(sb, mir_ext.DP_JOIN));
-    if jhi > jlo {
-        extend_part(&mut dg.jn_local, &sd.jn_local, jlo, jhi);
-        extend_part(&mut dg.jn_sa, &sd.jn_sa, jlo, jhi);
-        extend_part(&mut dg.jn_sb, &sd.jn_sb, jlo, jhi);
-        extend_part(&mut dg.jn_node, &sd.jn_node, jlo, jhi);
-    }
-    let (elo, ehi) = (sd.lo(sb, mir_ext.DP_EXIT), sd.hi(sb, mir_ext.DP_EXIT));
-    if ehi > elo {
-        extend_part(&mut dg.ex_sa, &sd.ex_sa, elo, ehi);
-        extend_part(&mut dg.ex_sb, &sd.ex_sb, elo, ehi);
-        extend_part(&mut dg.ex_node, &sd.ex_node, elo, ehi);
-    }
-    let (swlo, swhi) = (sd.lo(sb, mir_ext.DP_STMT_WORD), sd.hi(sb, mir_ext.DP_STMT_WORD));
-    if swhi > swlo {
-        extend_part(&mut dg.sw_node, &sd.sw_node, swlo, swhi);
-        extend_part(&mut dg.sw_word, &sd.sw_word, swlo, swhi);
-    }
-    let (lclo, lchi) = (sd.lo(sb, mir_ext.DP_LOCAL_SPAN), sd.hi(sb, mir_ext.DP_LOCAL_SPAN));
-    if lchi > lclo {
-        extend_part(&mut dg.loc_sa, &sd.loc_sa, lclo, lchi);
-        extend_part(&mut dg.loc_sb, &sd.loc_sb, lclo, lchi);
-    }
-    let (lnlo, lnhi) = (sd.lo(sb, mir_ext.DP_LOAN_SPAN), sd.hi(sb, mir_ext.DP_LOAN_SPAN));
-    if lnhi > lnlo {
-        extend_part(&mut dg.ln_sa, &sd.ln_sa, lnlo, lnhi);
-        extend_part(&mut dg.ln_sb, &sd.ln_sb, lnlo, lnhi);
+        self.done.push((at, out));
     }
 }
 
-fn append_seg(m: &mut mir.Mir, dg: &mut mir_ext.MirDiag, seg: &mut MirSeg) {
-    let sm = &seg.m;
-    let sd = &seg.dg;
-    let base_b = m.bodies();
-    let pat_base = dg.pat_bytes.len() as% u32;
-    let wit_base = dg.wit_bytes.len() as% u32;
-    let nb = sm.bodies();
-    for sb in 0..nb {
-        let d = sm.decl.as_slice()[sb];
-        let k = sm.k.as_slice()[sb];
-        let par = sm.parent.as_slice()[sb];
-        let parent = if par == NONE then NONE else (base_b as% u32) + par;
-        let node = sm.node.as_slice()[sb];
-        let dst_b = m.begin(d, k, parent, node);
-        let st = sm.state.as_slice()[sb];
-        m.state.as_mut_slice()[dst_b] = st;
-        m.why.as_mut_slice()[dst_b] = sm.why.as_slice()[sb];
-        let dst_dg_b = dg.bodies();
-        dg.begin(d, k);
-        dg.ret_kind.as_mut_slice()[dst_dg_b] = sd.ret_kind.as_slice()[sb];
-        dg.ret_sa.as_mut_slice()[dst_dg_b] = sd.ret_sa.as_slice()[sb];
-        dg.ret_sb.as_mut_slice()[dst_dg_b] = sd.ret_sb.as_slice()[sb];
-        dg.ret_has_clause.as_mut_slice()[dst_dg_b] = sd.ret_has_clause.as_slice()[sb];
-        if st != mir.S_OK { continue; }
-        append_mir_a(m, sm, sb);
-        append_mir_b(m, sm, sb);
-        append_diag_body(dg, sd, sb, pat_base, wit_base);
-    }
-    seg.m = mir.new(0);
-    seg.dg = mir_ext.new();
-}
-
-fn build_diag_in(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, target: u32, has_target: bool, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
+fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, target: u32, has_target: bool, set: &source.SourceSet, judge: Option<mir_run.Judge>) -> mir_run.Out {
     let mut bad = vec.Vec::<u32>.new();
     for r in 0..sg.rows.len() {
         let c = sg.rows.code.as_slice()[r];
@@ -1409,36 +1076,42 @@ fn build_diag_in(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex
         let keep = if has_target then typeck.is_cfg_body_for(sg, ds, tree, d, target) else typeck.is_cfg_body(sg, ds, tree, d, x86);
         if keep { kept.push(d as% u32); }
     }
-    let mut m = mir.new(ds.decls());
-    if kept.len() < MIN_PAR_DECLS {
-        let mut b = builder();
-        for i in 0..kept.len() {
-            lower_decl(&mut b, &x, &mut m, kept.as_slice()[i] as usize, false);
-        }
-        let dg = mem.replace(&mut b.diag, mir_ext.new());
-        return (m, dg);
+    let mut weight = vec.Vec::<u32>.with_capacity(kept.len());
+    for i in 0..kept.len() {
+        let d = kept.as_slice()[i] as usize;
+        weight.push(tree.size.as_slice()[tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize + ds.node.as_slice()[d] as usize]);
     }
-    let total = kept.len();
-    let mut nj = thread.workers() * 16;
-    if nj == 0 { nj = 1; }
-    if nj > total { nj = total; }
-    let mut segs = vec.Vec::<MirSeg>.with_capacity(nj);
-    for ji in 0..nj {
-        let lo = ji * total / nj;
-        let hi = (ji + 1) * total / nj;
-        segs.push(MirSeg.{ lo: lo, hi: hi, m: mir.new(1), dg: mir_ext.new() });
-    }
-    let kept_s = kept.as_slice();
-    thread.par_for_mut(segs.as_mut_slice(), fn(_ji: usize, seg: &mut MirSeg) {
-        let mut b = builder();
-        for ki in seg.lo..seg.hi {
-            lower_decl(&mut b, &x, &mut seg.m, kept_s[ki] as usize, true);
+    let ends = mir_run.chunks(weight.as_slice());
+    let mut ws = vec.Vec::<Worker>.new();
+    let jobs = if ends.len() < thread.workers() then ends.len() else thread.workers();
+    for _w in 0..jobs { ws.push(Worker.{ b: builder(), m: mir.new(0), done: vec.Vec::<(usize, mir_run.Out)>.new() }); }
+    let whole = match &judge {
+        Option.Some(j) => j.whole,
+        Option.None => true,
+    };
+    let next = atomic.Usize.new(0);
+    thread.par_for_mut(ws.as_mut_slice(), fn(_i: usize, w: &mut Worker) {
+        let mut s: Option<diag_borrow.Scratch> = Option.None;
+        match &judge {
+            Option.Some(j) => { s = Option.Some(diag_borrow.Scratch.new(j.ek)); }
+            Option.None => {}
         }
-        seg.dg = mem.replace(&mut b.diag, mir_ext.new());
+        loop {
+            let c = next.fetch_add(1);
+            if c >= ends.len() { break; }
+            let lo = if c == 0 then 0usize else ends.as_slice()[c - 1] as usize;
+            w.run(&x, &mut s, whole, c, &kept.as_slice()[lo..ends.as_slice()[c] as usize]);
+        }
     });
-    let mut dg = mir_ext.new();
-    for ji in 0..segs.len() {
-        append_seg(&mut m, &mut dg, &mut segs.as_mut_slice()[ji]);
+    let mut made_by = col.filled(ends.len(), (0u32, 0u32));
+    for w in 0..ws.len() {
+        for k in 0..ws.as_slice()[w].done.len() { made_by.as_mut_slice()[ws.as_slice()[w].done.as_slice()[k].0] = (w as% u32, k as% u32); }
     }
-    return (m, dg);
+    let mut out = mir_run.new(ds.decls());
+    for c in 0..ends.len() {
+        let (w, k) = made_by.as_slice()[c];
+        let part = mem.replace(&mut ws.as_mut_slice()[w as usize].done.as_mut_slice()[k as usize].1, mir_run.new(0));
+        out.join(&part);
+    }
+    return out;
 }

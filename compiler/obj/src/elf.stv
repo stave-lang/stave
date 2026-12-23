@@ -22,7 +22,10 @@ import reloc;
 import stub;
 import ir.bytes;
 import prims.col;
-import prims.sort;
+import prims.pieces;
+import prims.search;
+import std.mem;
+import std.thread;
 import std.vec;
 
 const NONE: u32 = image.NONE;
@@ -47,6 +50,8 @@ const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 // Limit on any single size and on the sum of all sizes, so address arithmetic cannot overflow.
 pub const MAX_SIZE: u64 = 0x1_0000_0000;
+const MIN_PAR_SYMS: usize = 2048;
+const RUNS_PER_WORKER: usize = 2;
 
 // An allocated section; `on` false: the image has none.
 struct Sec {
@@ -68,8 +73,6 @@ struct Plan {
     nphdr: u64,
     // per symbol: its own address (a function's slot)
     addr: vec.Vec<u64>,
-    // per symbol: its slot, NONE for a symbol that is no function
-    slot: vec.Vec<u32>,
     // per slot: its function
     funcs: vec.Vec<u32>,
     // per slot: its address
@@ -101,6 +104,13 @@ struct Plan {
     rela: Sec,
     dynsec: Sec,
     got: Sec,
+    stub_addr: vec.Vec<u64>,
+}
+
+impl Plan {
+    fn refs(&self) -> &[u64] from self {
+        return if self.stub == 0 then self.addr.as_slice() else self.stub_addr.as_slice();
+    }
 }
 
 pub fn align_up(v: u64, a: u64) -> u64 {
@@ -145,54 +155,75 @@ pub fn check_opts(img: &image.Image) -> vec.Vec<u8> {
     return vec.Vec::<u8>.new();
 }
 
-// The relocation fields of symbol id, whose bytes are len long.
-fn check_code(img: &image.Image, id: usize, len: u64) -> vec.Vec<u8> {
-    if len > MAX_SIZE { return too_large(); }
-    let (lo, hi) = img.relocs(id);
-    for r in lo..hi {
-        let k = img.reloc_kind(r);
-        if !reloc.fits(k, img.machine) {
-            let mut v = fault_at(img, "a relocation not valid for this machine in ", id);
-            bytes.push_str(&mut v, ": ");
-            v.extend_from_slice(reloc.name(k));
-            return v;
-        }
-        if (img.reloc_sym(r) as usize) >= img.len() { return fault_at(img, "a relocation to an unknown symbol id in ", id); }
-        if (img.reloc_off(r) as u64) + (reloc.width(k) as u64) > len {
-            let mut v = fault_at(img, "a relocation outside its object in ", id);
-            bytes.push_str(&mut v, " at offset ");
-            bytes.push_u32(&mut v, img.reloc_off(r));
-            return v;
-        }
+fn first_bad_reloc(img: &image.Image, id: usize) -> usize {
+    let p = img.part_of(id);
+    let (lo, hi) = img.reloc_rows(id);
+    let len = img.size(id);
+    let n = img.len();
+    let kinds = &p.r_kind.as_slice()[lo..hi];
+    let offs = &p.r_off.as_slice()[lo..hi];
+    let syms = &p.r_sym.as_slice()[lo..hi];
+    for r in 0..kinds.len() {
+        let k = kinds[r];
+        if !reloc.fits(k, img.machine) || (syms[r] as usize) >= n || (offs[r] as u64) + (reloc.width(k) as u64) > len { return r; }
     }
-    return vec.Vec::<u8>.new();
+    return kinds.len();
 }
 
-// The rows of function id: each in a file and in the function; sorted by offset (stable) into
-// order[lo..hi].
-fn check_rows(img: &image.Image, id: usize, order: &mut [u32]) -> vec.Vec<u8> {
-    let (lo, hi) = img.rows(id);
+fn bad_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
+    let k = img.reloc_kind(r);
+    if !reloc.fits(k, img.machine) {
+        let mut v = fault_at(img, "a relocation not valid for this machine in ", id);
+        bytes.push_str(&mut v, ": ");
+        v.extend_from_slice(reloc.name(k));
+        return v;
+    }
+    if (img.reloc_sym(r) as usize) >= img.len() { return fault_at(img, "a relocation to an unknown symbol id in ", id); }
+    return reloc_fault(img, id, r, reloc.FAIL_BOUNDS);
+}
+
+fn first_bad_row(img: &image.Image, id: usize) -> usize {
+    let p = img.part_of(id);
+    let (lo, hi) = img.line_rows(id);
     let nf: u64 = if img.files() == 0 then 1 else img.files() as u64;
-    let offs = img.row_offsets();
-    for w in lo..hi {
-        if (img.row_file(w) as u64) >= nf {
-            let mut v = fault("unknown file id ");
-            bytes.push_u32(&mut v, img.row_file(w));
-            return v;
-        }
-        if (offs[w] as u64) >= img.size(id) {
-            let mut v = fault_at(img, "a line row outside the function ", id);
-            bytes.push_str(&mut v, " at offset ");
-            bytes.push_u32(&mut v, offs[w]);
-            return v;
-        }
+    let len = img.size(id);
+    let offs = &p.w_off.as_slice()[lo..hi];
+    let files = &p.w_file.as_slice()[lo..hi];
+    for w in 0..offs.len() {
+        if (files[w] as u64) >= nf || (offs[w] as u64) >= len { return w; }
     }
-    let perm = sort.sort_perm(&offs[lo..hi]);
-    let p = perm.as_slice();
-    for k in 0..p.len() {
-        order[lo + k] = (lo as% u32) + p[k];
+    return offs.len();
+}
+
+fn bad_row(img: &image.Image, id: usize, w: usize) -> vec.Vec<u8> {
+    let nf: u64 = if img.files() == 0 then 1 else img.files() as u64;
+    if (img.row_file(w) as u64) >= nf {
+        let mut v = fault("unknown file id ");
+        bytes.push_u32(&mut v, img.row_file(w));
+        return v;
     }
-    return vec.Vec::<u8>.new();
+    let mut v = fault_at(img, "a line row outside the function ", id);
+    bytes.push_str(&mut v, " at offset ");
+    bytes.push_u32(&mut v, img.row_off(w));
+    return v;
+}
+
+fn symbol_bad(img: &image.Image, id: usize) -> bool {
+    let k = img.kind(id);
+    if k == image.S_UNDEF || k == image.S_BSS { return false; }
+    let (rel_lo, rel_hi) = img.relocs(id);
+    if img.size(id) > MAX_SIZE || first_bad_reloc(img, id) != rel_hi - rel_lo { return true; }
+    let (row_lo, row_hi) = img.rows(id);
+    return k == image.S_FUNC && first_bad_row(img, id) != row_hi - row_lo;
+}
+
+fn symbol_fault(img: &image.Image, id: usize) -> vec.Vec<u8> {
+    if img.size(id) > MAX_SIZE { return too_large(); }
+    let (rel_lo, rel_hi) = img.relocs(id);
+    let r = rel_lo + first_bad_reloc(img, id);
+    if r != rel_hi { return bad_reloc(img, id, r); }
+    let (row_lo, _) = img.rows(id);
+    return bad_row(img, id, row_lo + first_bad_row(img, id));
 }
 
 // The byte capacity of a slot holding len bytes of code.
@@ -223,12 +254,10 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let mut data_align: u64 = 0;
     let mut bss_align: u64 = 0;
     let mut funcs = vec.Vec::<u32>.new();
-    let mut slot = col.filled(n, NONE);
     for i in 0..n {
         let k = img.kind(i);
         let a = img.alignment(i) as u64;
         if k == image.S_FUNC {
-            slot.as_mut_slice()[i] = col.ids(funcs.len());
             funcs.push(i as% u32);
         } else if k == image.S_RODATA {
             has_ro = true;
@@ -255,7 +284,6 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let mut p = Plan.{
         nphdr: nphdr,
         addr: vec.Vec::<u64>.new(),
-        slot: slot,
         funcs: vec.Vec::<u32>.new(),
         slot_addr: vec.Vec::<u64>.with_capacity(funcs.len()),
         ro: no_sec(),
@@ -281,6 +309,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         rela: no_sec(),
         dynsec: no_sec(),
         got: no_sec(),
+        stub_addr: vec.Vec::<u64>.new(),
     };
     let nimp = p.imps.len() as u64;
 
@@ -413,6 +442,12 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         off = seg_off + filesz;
     }
     p.loaded_end = off;
+    if p.stub != 0 {
+        p.stub_addr.extend_from_slice(addr.as_slice());
+        for s in 0..funcs.len() {
+            p.stub_addr[funcs[s] as usize] = p.jt_addr + (s as u64) * p.stub;
+        }
+    }
     p.addr = addr;
     p.funcs = funcs;
     return Result.Ok(p);
@@ -435,32 +470,29 @@ fn file_off(p: &Plan, base: u64, a: u64) -> u64 {
     return if a > base then a - base else 0;
 }
 
-// The address relocations to symbol id resolve to: a function's jump-table stub when there is a
-// jump table, else the symbol's own address.
-fn ref_addr(p: &Plan, id: usize) -> u64 {
-    let s = p.slot.as_slice()[id];
-    if s != NONE && p.stub != 0 { return p.jt_addr + (s as u64) * p.stub; }
-    return p.addr.as_slice()[id];
-}
-
-// The address a relocation of kind k to symbol id resolves to: the symbol's own address for
-// `R_ABS64_BODY`, else `ref_addr`.
 fn reloc_target(p: &Plan, k: u8, id: usize) -> u64 {
-    return if k == image.R_ABS64_BODY then p.addr.as_slice()[id] else ref_addr(p, id);
+    return if k == image.R_ABS64_BODY then p.addr[id] else p.refs()[id];
 }
 
-// Applies the relocations of symbol id.
-fn relocate(img: &image.Image, p: &Plan, out: &mut [u8], id: usize) -> vec.Vec<u8> {
-    let base = p.addr.as_slice()[id];
-    let fo = file_off(p, img.opts.base_addr, base);
-    let (lo, hi) = img.relocs(id);
-    for r in lo..hi {
-        let k = img.reloc_kind(r);
-        let sym = img.reloc_sym(r) as usize;
-        let s = reloc_target(p, k, sym);
-        let off = img.reloc_off(r) as u64;
-        let st = reloc.apply(k, out, (fo + off) as usize, base + off, s, img.reloc_addend(r));
-        if st != reloc.OK { return reloc_fault(img, id, r, st); }
+fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], at: usize) -> vec.Vec<u8> {
+    copy_at(out, at, img.body(id));
+    let base = p.addr[id];
+    let own = img.part_of(id);
+    let (lo, hi) = img.reloc_rows(id);
+    let kinds = &own.r_kind.as_slice()[lo..hi];
+    let offs = &own.r_off.as_slice()[lo..hi];
+    let syms = &own.r_sym.as_slice()[lo..hi];
+    let adds = &own.r_add.as_slice()[lo..hi];
+    let refs = p.refs();
+    for r in 0..kinds.len() {
+        let k = kinds[r];
+        let off = offs[r] as usize;
+        if k == image.R_ABS64 && adds[r] == 0 {
+            reloc.wr64(out, at + off, refs[syms[r] as usize]);
+            continue;
+        }
+        let st = reloc.apply(k, out, at + off, base + (off as u64), reloc_target(p, k, syms[r] as usize), adds[r]);
+        if st != reloc.OK { return reloc_fault(img, id, img.relocs(id).0 + r, st); }
     }
     return vec.Vec::<u8>.new();
 }
@@ -482,9 +514,8 @@ pub fn reloc_fault(img: &image.Image, id: usize, r: usize, st: u8) -> vec.Vec<u8
 }
 
 pub fn copy_at(out: &mut [u8], at: usize, b: &[u8]) {
-    for i in 0..b.len() {
-        out[at + i] = b[i];
-    }
+    if b.len() == 0 { return; }
+    (&mut out[at..at + b.len()]).copy_from(b);
 }
 
 fn put16(out: &mut vec.Vec<u8>, v: u64) {
@@ -513,7 +544,11 @@ pub fn pad_to(out: &mut vec.Vec<u8>, n: u64) {
 
 // Links img: the ELF file, or the fault that stops it.
 pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
-    let (out, _) = link_planned(img)?;
+    return link_split(img, MIN_PAR_SYMS, thread.workers() * RUNS_PER_WORKER);
+}
+
+pub fn link_split(img: &image.Image, min_par: usize, runs: usize) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let (out, _) = link_planned(img, min_par, runs)?;
     return Result.Ok(out);
 }
 
@@ -556,7 +591,7 @@ pub fn link_retargetable(img: &image.Image, id: u32) -> Result<Retargetable, vec
     if i >= img.len() || img.kind(i) != image.S_FUNC { return Result.Err(fault("retarget: not a function")); }
     let (lo, hi) = img.relocs(i);
     if hi != lo + 1 { return Result.Err(fault_at(img, "retarget: not exactly one relocation in ", i)); }
-    let (out, p) = link_planned(img)?;
+    let (out, p) = link_planned(img, MIN_PAR_SYMS, thread.workers() * RUNS_PER_WORKER)?;
     let k = img.reloc_kind(lo);
     let off = img.reloc_off(lo) as usize;
     let fn_addr = p.addr.as_slice()[i];
@@ -571,10 +606,21 @@ pub fn link_retargetable(img: &image.Image, id: u32) -> Result<Retargetable, vec
     return Result.Ok(Retargetable.{ file: out, kind: k, at: at, place: fn_addr + (off as u64), addend: img.reloc_addend(lo), body: body, target: target });
 }
 
-pub fn check_symbols(img: &image.Image, order: &mut vec.Vec<u32>) -> vec.Vec<u8> {
+pub fn check_symbols(img: &image.Image) -> vec.Vec<u8> {
+    return check_split(img, MIN_PAR_SYMS);
+}
+
+fn check_split(img: &image.Image, min_par: usize) -> vec.Vec<u8> {
     let n = img.len();
     if (n as u64) > 0xffff_ffef { return too_large(); }
-    *order = col.iota(img.row_offsets().len());
+    let mut bad = col.filled(n, false);
+    if n < min_par {
+        for i in 0..n {
+            bad[i] = symbol_bad(img, i);
+        }
+    } else {
+        thread.par_for_mut(bad.as_mut_slice(), fn(i: usize, x: &mut bool) { *x = symbol_bad(img, i); });
+    }
     let mut total: u64 = 0;
     for i in 0..n {
         let k = img.kind(i);
@@ -582,13 +628,8 @@ pub fn check_symbols(img: &image.Image, order: &mut vec.Vec<u32>) -> vec.Vec<u8>
         if k == image.S_IMPORT && img.needed_count() == 0 { return fault_at(img, "an import without a needed library: ", i); }
         if k == image.S_BSS {
             if img.size(i) > MAX_SIZE { return too_large(); }
-        } else {
-            let e = check_code(img, i, img.size(i));
-            if e.len() > 0 { return e; }
-            if k == image.S_FUNC {
-                let e2 = check_rows(img, i, order.as_mut_slice());
-                if e2.len() > 0 { return e2; }
-            }
+        } else if bad[i] {
+            return symbol_fault(img, i);
         }
         total = total + img.size(i) + 64;
         if total > MAX_SIZE { return too_large(); }
@@ -596,65 +637,169 @@ pub fn check_symbols(img: &image.Image, order: &mut vec.Vec<u32>) -> vec.Vec<u8>
     return vec.Vec::<u8>.new();
 }
 
-fn link_planned(img: &image.Image) -> Result<(vec.Vec<u8>, Plan), vec.Vec<u8>> {
+fn link_planned(img: &image.Image, min_par: usize, runs: usize) -> Result<(vec.Vec<u8>, Plan), vec.Vec<u8>> {
     let e = check_opts(img);
     if e.len() > 0 { return Result.Err(e); }
     if img.entry == NONE { return Result.Err(fault("no entry point")); }
     let exports = img.exports();
     if exports.len() > 0 { return Result.Err(fault_at(img, "an executable has no exports: ", exports.as_slice()[0] as usize)); }
     let n = img.len();
-    let mut order = vec.Vec::<u32>.new();
-    let e2 = check_symbols(img, &mut order);
+    let e2 = check_split(img, min_par);
     if e2.len() > 0 { return Result.Err(e2); }
     if img.kind(img.entry as usize) != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", img.entry as usize)); }
     if img.needed_count() > 0 && img.machine != image.M_X86_64 { return Result.Err(fault("needed libraries: a dynamic file is made for x86_64 only")); }
     let p = plan(img)?;
-    let base = img.opts.base_addr;
+    let mut shstr = vec.Vec::<u8>.new();
+    shstr.push(0);
+    let mut shdrs = col.filled(10, 0u64);
+    let shndx = loaded_headers(&p, &mut shstr, &mut shdrs);
 
-    // The loaded part.
-    let mut out = col.filled(p.loaded_end as usize, 0u8);
-    {
-        let b = out.as_mut_slice();
-        let fill: u8 = if img.machine == image.M_X86_64 then 0xcc else 0;
-        let t = p.text;
-        for i in t.offset..t.offset + t.size {
-            b[i as usize] = fill;
-        }
-        for pass in 0..3usize {
-            let want = if pass == 0 then image.S_RODATA else if pass == 1 then image.S_GPU else image.S_DATA;
-            for i in 0..n {
-                if img.kind(i) != want { continue; }
-                copy_at(b, file_off(&p, base, p.addr.as_slice()[i]) as usize, img.body(i));
-                let e4 = relocate(img, &p, b, i);
-                if e4.len() > 0 { return Result.Err(e4); }
-            }
-        }
-        let fs = p.funcs.as_slice();
-        for s in 0..fs.len() {
-            copy_at(b, file_off(&p, base, p.slot_addr.as_slice()[s]) as usize, img.body(fs[s] as usize));
-        }
-        for s in 0..fs.len() {
-            let e5 = relocate(img, &p, b, fs[s] as usize);
-            if e5.len() > 0 { return Result.Err(e5); }
-        }
-        if p.stub != 0 {
-            for s in 0..fs.len() {
-                let sa = p.jt_addr + (s as u64) * p.stub;
-                let fo = file_off(&p, base, sa) as usize;
-                let (at, kind, addend) = stub.jump_stub(img.machine, b, fo);
-                let st = reloc.apply(kind, b, fo + (at as usize), sa + (at as u64), p.slot_addr.as_slice()[s], addend);
-                if st != reloc.OK {
-                    let mut v = fault("jump table: relocation to ");
-                    bytes.quote(&mut v, img.name(fs[s] as usize));
-                    bytes.push_str(&mut v, " out of range");
-                    return Result.Err(v);
-                }
-            }
-        }
-        if p.dy { write_dynamic(img, &p, b); }
+    let par = n >= min_par;
+    let cut = Cuts.new(img, &p, if par then runs else 1);
+    let mut made = vec.Vec::<Made>.with_capacity(cut.ends.len());
+    for _ in 0..cut.ends.len() {
+        made.push(Made.{ piece: 0, bytes: vec.Vec::<u8>.new(), names: vec.Vec::<u8>.new(), fault: vec.Vec::<u8>.new() });
     }
-    write_tail(img, &p, order.as_slice(), &mut out);
+    let mut out = vec.Vec::<u8>.with_capacity(p.loaded_end as usize + n * TAIL_PER_SYMBOL);
+    let ps = pieces.Pieces.new(&mut out, cut.ends.as_slice(), cut.fills.as_slice());
+    if par {
+        thread.par_for_mut(made.as_mut_slice(), fn(_k: usize, x: &mut Made) { x.make(img, &p, ps.take().unwrap(), &cut, &shndx); });
+    } else {
+        for k in 0..made.len() {
+            made[k].make(img, &p, ps.take().unwrap(), &cut, &shndx);
+        }
+    }
+    ps.finish();
+    let mut at = col.filled(made.len(), 0u32);
+    for k in 0..made.len() {
+        at[made[k].piece] = k as% u32;
+    }
+    let after = made.len() - 1;
+    for k in 0..made.len() {
+        let piece = if k <= BEFORE then k else if k == RUNS then after else k - 1;
+        let fault = &mut made[at[piece] as usize].fault;
+        if fault.len() > 0 { return Result.Err(mem.replace(fault, vec.Vec::<u8>.new())); }
+    }
+    let e3 = write_jumps(img, &p, out.as_mut_slice());
+    if e3.len() > 0 { return Result.Err(e3); }
+    if p.dy { write_dynamic(img, &p, out.as_mut_slice()); }
+    write_tail(img, &p, made.as_slice(), at.as_slice(), &mut shstr, &mut shdrs, &mut out);
     return Result.Ok((out, p));
+}
+
+fn write_jumps(img: &image.Image, p: &Plan, b: &mut [u8]) -> vec.Vec<u8> {
+    if p.stub == 0 { return vec.Vec::<u8>.new(); }
+    for s in 0..p.funcs.len() {
+        let sa = p.jt_addr + (s as u64) * p.stub;
+        let fo = file_off(p, img.opts.base_addr, sa) as usize;
+        let (at, kind, addend) = stub.jump_stub(img.machine, b, fo);
+        let st = reloc.apply(kind, b, fo + (at as usize), sa + (at as u64), p.slot_addr[s], addend);
+        if st != reloc.OK {
+            let mut v = fault("jump table: relocation to ");
+            bytes.quote(&mut v, img.name(p.funcs[s] as usize));
+            bytes.push_str(&mut v, " out of range");
+            return v;
+        }
+    }
+    return vec.Vec::<u8>.new();
+}
+
+const TAIL_PER_SYMBOL: usize = 256;
+
+const SYMBOLS: usize = 0;
+const BEFORE: usize = 1;
+const RUNS: usize = 2;
+
+struct Cuts {
+    slots: vec.Vec<usize>,
+    ends: vec.Vec<usize>,
+    fills: vec.Vec<u8>,
+}
+
+impl Cuts {
+    fn new(img: &image.Image, p: &Plan, runs: usize) -> Cuts {
+        let nslots = p.funcs.len();
+        let t = p.text;
+        let mut slots = vec.Vec::<usize>.new();
+        slots.push(0);
+        for k in 1..runs {
+            let hi = search.lower_bound(p.slot_addr.as_slice(), t.addr + t.size / (runs as u64) * (k as u64));
+            if hi != slots[slots.len() - 1] { slots.push(hi); }
+        }
+        if nslots == 0 || nslots != slots[slots.len() - 1] { slots.push(nslots); }
+        let mut c = Cuts.{ slots: slots, ends: vec.Vec::<usize>.new(), fills: vec.Vec::<u8>.new() };
+        c.piece(0, 0);
+        c.piece(t.offset, 0);
+        for k in 1..c.slots.len() {
+            c.piece(t.offset + (c.run_addr(p, k) - t.addr), if img.machine == image.M_X86_64 then 0xcc else 0);
+        }
+        c.piece(p.loaded_end, 0);
+        return c;
+    }
+
+    fn piece(&mut self, end: u64, fill: u8) {
+        self.ends.push(end as usize);
+        self.fills.push(fill);
+    }
+
+    fn run_addr(&self, p: &Plan, k: usize) -> u64 {
+        if k == 0 { return p.text.addr; }
+        if k + 1 == self.slots.len() { return p.text.addr + p.text.size; }
+        return p.slot_addr[self.slots[k]];
+    }
+}
+
+struct Made {
+    piece: usize,
+    bytes: vec.Vec<u8>,
+    names: vec.Vec<u8>,
+    fault: vec.Vec<u8>,
+}
+
+impl Made {
+    fn make(&mut self, img: &image.Image, p: &Plan, piece: pieces.Piece<u8>, cut: &Cuts, shndx: &[u64; image.N_KINDS]) {
+        let mut own = piece;
+        self.piece = own.index;
+        let k = own.index;
+        let out = own.as_mut_slice();
+        if k == SYMBOLS {
+            if img.opts.symtab { self.symbols(img, p, shndx); }
+        } else if k == BEFORE {
+            self.data(img, p, image.S_RODATA, 0, out);
+            self.data(img, p, image.S_GPU, 0, out);
+        } else if k + 1 == cut.ends.len() {
+            self.data(img, p, image.S_DATA, p.text.offset + p.text.size, out);
+        } else {
+            let run = k - RUNS;
+            let lo = cut.slots[run];
+            let hi = cut.slots[run + 1];
+            let start = cut.run_addr(p, run);
+            for s in lo..hi {
+                self.fault = place_symbol(img, p, p.funcs[s] as usize, out, (p.slot_addr[s] - start) as usize);
+                if self.fault.len() > 0 { return; }
+            }
+            if img.opts.debug_info { self.bytes = dwarf.line_program(img, &p.funcs.as_slice()[lo..hi], &p.slot_addr.as_slice()[lo..hi]); }
+        }
+    }
+
+    fn data(&mut self, img: &image.Image, p: &Plan, kind: u8, start: u64, out: &mut [u8]) {
+        for i in 0..img.len() {
+            if img.kind(i) != kind || self.fault.len() > 0 { continue; }
+            let at = file_off(p, img.opts.base_addr, p.addr[i]) - start;
+            self.fault = place_symbol(img, p, i, out, at as usize);
+        }
+    }
+
+    fn symbols(&mut self, img: &image.Image, p: &Plan, shndx: &[u64; image.N_KINDS]) {
+        self.names.push(0);
+        self.bytes = col.filled(24, 0u8);
+        for i in 0..img.len() {
+            let name = sym_name(&mut self.names, img.name(i));
+            let k = img.kind(i);
+            // an import is undefined here (`SHN_UNDEF`, value 0)
+            put_sym(&mut self.bytes, name, GLOBAL | sym_type(k), shndx[k as usize], if k == image.S_IMPORT then 0 else p.addr[i], img.size(i));
+        }
+    }
 }
 
 // The contents of the dynamic sections (the GOT stays zero until the loader fills it).
@@ -668,87 +813,88 @@ fn write_dynamic(img: &image.Image, p: &Plan, b: &mut [u8]) {
     copy_at(b, p.dynsec.offset as usize, d.as_slice());
 }
 
-// The part that is not loaded (debug sections, symbols, section headers), then the headers.
-fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>) {
-    let mut shstr = vec.Vec::<u8>.new();
-    shstr.push(0);
-    let mut shdrs = col.filled(10, 0u64);
-    let mut ro_idx: u64 = 0;
-    let mut gpu_idx: u64 = 0;
-    let mut data_idx: u64 = 0;
-    let mut bss_idx: u64 = 0;
+fn loaded_headers(p: &Plan, shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>) -> [u64; image.N_KINDS] {
+    let mut shndx = [0u64; image.N_KINDS];
     let mut dynstr_idx: u64 = 0;
     if p.dy {
         let i = p.interp;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".interp"), SHT_PROGBITS, SHF_ALLOC, i.addr, i.offset, i.size, 0, 0, 1, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".interp"), SHT_PROGBITS, SHF_ALLOC, i.addr, i.offset, i.size, 0, 0, 1, 0]);
         let dynsym_idx = (shdrs.len() / 10) as u64;
         dynstr_idx = dynsym_idx + 1;
         let y = p.dynsym;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynsym"), dynamic.SHT_DYNSYM, SHF_ALLOC, y.addr, y.offset, y.size, dynstr_idx, 1, 8, dynamic.SYM_SIZE]);
+        sh_row(shdrs, [sh_name(shstr, ".dynsym"), dynamic.SHT_DYNSYM, SHF_ALLOC, y.addr, y.offset, y.size, dynstr_idx, 1, 8, dynamic.SYM_SIZE]);
         let s = p.dynstr;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynstr"), SHT_STRTAB, SHF_ALLOC, s.addr, s.offset, s.size, 0, 0, 1, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".dynstr"), SHT_STRTAB, SHF_ALLOC, s.addr, s.offset, s.size, 0, 0, 1, 0]);
         if p.rela.on {
             let r = p.rela;
-            sh_row(&mut shdrs, [sh_name(&mut shstr, ".rela.dyn"), dynamic.SHT_RELA, SHF_ALLOC, r.addr, r.offset, r.size, dynsym_idx, 0, 8, dynamic.RELA_SIZE]);
+            sh_row(shdrs, [sh_name(shstr, ".rela.dyn"), dynamic.SHT_RELA, SHF_ALLOC, r.addr, r.offset, r.size, dynsym_idx, 0, 8, dynamic.RELA_SIZE]);
         }
     }
     if p.ro.on {
-        ro_idx = (shdrs.len() / 10) as u64;
+        shndx[image.S_RODATA as usize] = (shdrs.len() / 10) as u64;
         let r = p.ro;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".rodata"), SHT_PROGBITS, SHF_ALLOC, r.addr, r.offset, r.size, 0, 0, r.alignment, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".rodata"), SHT_PROGBITS, SHF_ALLOC, r.addr, r.offset, r.size, 0, 0, r.alignment, 0]);
     }
     if p.gpu.on {
-        gpu_idx = (shdrs.len() / 10) as u64;
+        shndx[image.S_GPU as usize] = (shdrs.len() / 10) as u64;
         let g = p.gpu;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".stave.gpu"), SHT_PROGBITS, SHF_ALLOC, g.addr, g.offset, g.size, 0, 0, g.alignment, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".stave.gpu"), SHT_PROGBITS, SHF_ALLOC, g.addr, g.offset, g.size, 0, 0, g.alignment, 0]);
     }
-    let text_idx = (shdrs.len() / 10) as u64;
+    shndx[image.S_FUNC as usize] = (shdrs.len() / 10) as u64;
     let t = p.text;
-    sh_row(&mut shdrs, [sh_name(&mut shstr, ".text"), SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, t.addr, t.offset, t.size, 0, 0, t.alignment, 0]);
+    sh_row(shdrs, [sh_name(shstr, ".text"), SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, t.addr, t.offset, t.size, 0, 0, t.alignment, 0]);
     if p.dy {
         let d = p.dynsec;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynamic"), dynamic.SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, d.addr, d.offset, d.size, dynstr_idx, 0, 8, dynamic.DYN_SIZE]);
+        sh_row(shdrs, [sh_name(shstr, ".dynamic"), dynamic.SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, d.addr, d.offset, d.size, dynstr_idx, 0, 8, dynamic.DYN_SIZE]);
         if p.got.on {
             let g = p.got;
-            sh_row(&mut shdrs, [sh_name(&mut shstr, ".got"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, g.addr, g.offset, g.size, 0, 0, 8, dynamic.SLOT_SIZE]);
+            sh_row(shdrs, [sh_name(shstr, ".got"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, g.addr, g.offset, g.size, 0, 0, 8, dynamic.SLOT_SIZE]);
         }
     }
     if p.data.on {
-        data_idx = (shdrs.len() / 10) as u64;
+        shndx[image.S_DATA as usize] = (shdrs.len() / 10) as u64;
         let d = p.data;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".data"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, d.addr, d.offset, d.size, 0, 0, d.alignment, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".data"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, d.addr, d.offset, d.size, 0, 0, d.alignment, 0]);
     }
     if p.bss.on {
-        bss_idx = (shdrs.len() / 10) as u64;
+        shndx[image.S_BSS as usize] = (shdrs.len() / 10) as u64;
         let b = p.bss;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".bss"), SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b.addr, b.offset, b.size, 0, 0, b.alignment, 0]);
+        sh_row(shdrs, [sh_name(shstr, ".bss"), SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b.addr, b.offset, b.size, 0, 0, b.alignment, 0]);
     }
+    return shndx;
+}
+
+// The part that is not loaded (debug sections, symbols, section headers), then the headers.
+fn write_tail(img: &image.Image, p: &Plan, made: &[Made], at: &[u32], shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>, out: &mut vec.Vec<u8>) {
     if img.opts.debug_info {
-        for k in 0..3usize {
-            let sec = if k == 0 then dwarf.debug_abbrev() else if k == 1 then dwarf.debug_info(img.opts.cu_name.as_slice(), img.opts.comp_dir.as_slice(), t.addr, t.size) else dwarf.debug_line(img, p.funcs.as_slice(), p.slot_addr.as_slice(), order);
-            let nm = if k == 0 then ".debug_abbrev" else if k == 1 then ".debug_info" else ".debug_line";
-            let o = out.len() as u64;
-            out.extend_from_slice(sec.as_slice());
-            sh_row(&mut shdrs, [sh_name(&mut shstr, nm), SHT_PROGBITS, 0, 0, o, sec.len() as u64, 0, 0, 1, 0]);
+        put_debug(shstr, shdrs, out.len(), ".debug_abbrev", dwarf.ABBREV.len());
+        out.extend_from_slice(&dwarf.ABBREV);
+        let info = dwarf.debug_info(img.opts.cu_name.as_slice(), img.opts.comp_dir.as_slice(), p.text.addr, p.text.size);
+        put_debug(shstr, shdrs, out.len(), ".debug_info", info.len());
+        out.extend_from_slice(info.as_slice());
+        let runs = &at[RUNS..at.len() - 1];
+        let mut n: usize = 0;
+        for k in 0..runs.len() {
+            n = n + made[runs[k] as usize].bytes.len();
+        }
+        let start = dwarf.line_start(img, n);
+        put_debug(shstr, shdrs, out.len(), ".debug_line", start.len() + n);
+        out.extend_from_slice(start.as_slice());
+        for k in 0..runs.len() {
+            out.extend_from_slice(made[runs[k] as usize].bytes.as_slice());
         }
     }
     if img.opts.symtab {
-        let mut strtab = vec.Vec::<u8>.new();
-        strtab.push(0);
-        let mut syms = col.filled(24, 0u8);
-        for i in 0..img.len() {
-            let so = sym_name(&mut strtab, img.name(i));
-            let k = img.kind(i);
-            let ty = sym_type(k);
-            // an import is undefined here (`SHN_UNDEF`, value 0)
-            let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_GPU then gpu_idx else if k == image.S_DATA then data_idx else if k == image.S_IMPORT then 0 else bss_idx;
-            put_sym(&mut syms, so, GLOBAL | ty, shndx, if k == image.S_IMPORT then 0 else p.addr.as_slice()[i], img.size(i));
-        }
-        put_symtab(out, &mut shstr, &mut shdrs, syms.as_slice(), strtab.as_slice(), 1);
+        let syms = &made[at[SYMBOLS] as usize];
+        put_symtab(out, shstr, shdrs, syms.bytes.as_slice(), syms.names.as_slice(), 1);
     }
-    let (shoff, shnum) = put_shdrs(out, &mut shstr, &mut shdrs);
+    let (shoff, shnum) = put_shdrs(out, shstr, shdrs);
     let hdr = headers(img, p, shoff, shnum);
     copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+}
+
+fn put_debug(shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>, at: usize, name: &str, size: usize) {
+    sh_row(shdrs, [sh_name(shstr, name), SHT_PROGBITS, 0, 0, at as u64, size as u64, 0, 0, 1, 0]);
 }
 
 pub fn sym_type(k: u8) -> u8 {
@@ -757,18 +903,12 @@ pub fn sym_type(k: u8) -> u8 {
 
 pub fn sym_name(strtab: &mut vec.Vec<u8>, nm: &[u8]) -> u32 {
     let o = strtab.len() as% u32;
-    for j in 0..nm.len() {
-        if nm[j] != 0 { strtab.push(nm[j]); }
-    }
-    strtab.push(0);
+    dwarf.cstr(strtab, nm);
     return o;
 }
 
 pub fn put_sym(syms: &mut vec.Vec<u8>, name: u32, info: u8, shndx: u64, value: u64, size: u64) {
-    dwarf.push32(syms, name);
-    syms.push(info);
-    syms.push(0);
-    put16(syms, shndx);
+    stub.push64(syms, (name as u64) | ((info as u64) << 32) | ((shndx & 0xffff) << 48));
     stub.push64(syms, value);
     stub.push64(syms, size);
 }

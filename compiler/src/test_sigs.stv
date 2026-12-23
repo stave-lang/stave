@@ -16,6 +16,7 @@ import test_kit;
 import text;
 import ir.bytes;
 import ir.features;
+import ir.known;
 import ir.types;
 import ir.wremove;
 import std.debug;
@@ -450,6 +451,35 @@ test fn runtime_entry_needs() {
     let uo = test_kit.single("pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String needs(avx2) {\n        return String.{ n: 0 };\n    }\n}\nfn main() -> i32 { return 0; }\n");
     let u = sigs.build(&uo.fl, &uo.md, &uo.ds, &uo.nm, &uo.set, &uo.toks, &uo.cut, &uo.tree, &uo.res);
     debug.assert(u.rows.len() == 0, "a user item is no runtime entry");
+}
+
+test fn entry_points_match_a_scan_of_the_known_items() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", "import heap;\nallocator heap;\npub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String { return String.{ n: 0 }; }\n}\nfn alloc() {}\nfn main() -> i32 { return 0; }\n");
+    k.file(m, "heap", "pub fn alloc() {}\npub fn free() {}\npub fn spare() {}\n");
+    k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub trait Copy {}\n");
+    k.file(s, "string", "pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String { return String.{ n: 0 }; }\n    pub fn main(&self) {}\n}\n");
+    let o = k.run();
+    let entries = sigs.entry_points(&o.fl, &o.md, &o.ds, &o.nm);
+    let kt = known.Table.new();
+    let root = o.item(o.module("main"), "main");
+    let heap = o.module("heap");
+    let mut seen: u32 = 0;
+    for d in 0..o.ds.decls() as% u32 {
+        let mut want = NONE;
+        for j in 0..kt.len() {
+            if sigs.known_decl(&o.fl, &o.md, &o.ds, &o.nm, &kt, j) == d { want = sigs.W_RUNTIME; }
+        }
+        if d == o.item(heap, "alloc") || d == o.item(heap, "free") { want = sigs.W_ALLOCATOR; }
+        if d == root { want = sigs.W_MAIN; }
+        debug.assert(sigs.entry_kind(entries.as_slice(), d) == want, "what the scan finds");
+        if want != NONE { seen = seen + (1u32 << (4 * want)); }
+    }
+    debug.assert(root != NONE && heap != NONE, "the root module and the allocator's");
+    debug.assert(seen & 0xf == 1 && (seen >> 16) & 0xf == 2 && seen >> 20 > 0, "one main, two allocator fns, known items");
 }
 
 test fn slice_alignment_cases() {

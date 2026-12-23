@@ -5,6 +5,7 @@
 import bkinds;
 import callgraph;
 import captures;
+import cg_ext;
 import diag;
 import diag_effects;
 import diag_names;
@@ -16,6 +17,7 @@ import effects;
 import effects_cmd;
 import effects_ir;
 import effects_report;
+import inst;
 import kinds;
 import lw;
 import lw_known;
@@ -23,13 +25,11 @@ import mb;
 import recursion;
 import sigs;
 import stmts;
-import tc_rows;
 import test_cg_scc;
 import test_kit;
 import text;
 import typeck;
 import std.debug;
-import std.io;
 import std.mem;
 import std.string;
 import std.vec;
@@ -109,7 +109,8 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     let fx = recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut lo_opt: Option<lw.Lower> = Option.None;
     let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-    let (status, _, emsg, sets) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx != recursion.FX_STOP, all);
+    let mut ext = cg_ext.none();
+    let (status, _, emsg, sets) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx != recursion.FX_STOP, all, &mut ext);
 
     let ft = diag_out.file_table(&o.fl, "");
     let rows = d.order(ft.rank.as_slice());
@@ -710,4 +711,41 @@ test fn kernel_and_device_fns_do_not_open_host_effects() {
     debug.assert(r.st == effects_ir.ST_OK, "effects succeeds with kernel fn even when std.gpu absent");
     debug.assert(r.why.len() == 0, "kernel fn leaves cg.lacks false");
     debug.assert(count_code(&r.d, 1401) == 1 && count_code(&r.d, 1402) == 0, "host E1401 reported cleanly and device cycle omitted");
+}
+
+test fn body_ops_join_to_the_serial_read() {
+    let mut src = string.String.new();
+    src.push_str("extern \"stave-intrinsic\" {\n    fn syscall1(nr: usize, a1: usize) -> isize;\n}\nfn plain(x: u32) -> u32 { return x; }\n");
+    for i in 0..90usize {
+        let k = i % 5;
+        if k == 0 {
+            src.push_str(f"fn f{i}(c: bool) \{\n    if false \{ unsafe(\"t\") \{ let _ = plain(1); \} \} else \{ let g = fn() \{ unsafe(\"t\") \{ let _ = plain(2); \} \}; g(); \}\n    unsafe(\"t\") \{ let _ = plain(3); \}\n\}\n".as_str());
+        } else if k == 1 {
+            src.push_str(f"fn f{i}(c: bool) \{\n    let _ = unsafe(\"t\") syscall1(39, 0);\n    if true \{ let h = fn() \{ let _ = unsafe(\"t\") syscall1(1, 0); \}; h(); \}\n\}\n".as_str());
+        } else if k == 2 {
+            src.push_str(f"fn f{i}(c: bool) -> bool \{ return true; \}\n".as_str());
+        } else {
+            src.push_str(f"fn f{i}(c: bool) \{\n    scope \{ spawn \{ let _ = plain(1); \} spawn \{ unsafe(\"t\") \{ let _ = plain(2); \} \} \}\n\}\n".as_str());
+        }
+    }
+    let b = test_cg_scc.build_prog_in(src.as_str(), "", true);
+    let ix = inst.In.new(&b.sg, &b.o.ds, &b.o.md, &b.o.fl, &b.o.tree, &b.o.toks, &b.tc, &b.bk, &b.o.nm, &b.o.cut);
+    let (lo, rows) = callgraph.rows_by_decl(&b.tc.fx, b.o.ds.decls());
+    let one = effects.collect_body_ops(&b.g, &ix, &b.tc, lo.as_slice(), rows.as_slice(), 1);
+    debug.assert(one.ops.data().len() == 270 && one.ifs.data().len() == 36, "ops and constant ifs");
+    let jobs = [2usize, 3, 7, 64, 500];
+    for j in 0..jobs.len() {
+        let many = effects.collect_body_ops(&b.g, &ix, &b.tc, lo.as_slice(), rows.as_slice(), jobs[j]);
+        debug.assert(many.row_of.as_slice().eq(one.row_of.as_slice()) && many.ops.offsets().eq(one.ops.offsets()) && many.ifs.offsets().eq(one.ifs.offsets()), "the rows of each body");
+        for i in 0..one.ops.data().len() {
+            let p = one.ops.data()[i];
+            let q = many.ops.data()[i];
+            debug.assert(p.own == q.own && p.tok == q.tok && p.at == q.at && p.eff == q.eff && p.kind == q.kind, "each op");
+        }
+        for i in 0..one.ifs.data().len() {
+            let p = one.ifs.data()[i];
+            let q = many.ifs.data()[i];
+            debug.assert(p.own == q.own && p.then_lo == q.then_lo && p.then_hi == q.then_hi && p.else_lo == q.else_lo && p.else_hi == q.else_hi, "each constant if");
+        }
+    }
 }

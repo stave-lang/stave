@@ -611,8 +611,8 @@ impl tc_rows.Typeck {
             if lt == terminals.T_INT_LIT {
                 let b = consteval.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
-                ok = suf != 255;
-                if suf == 100 {
+                ok = suf != consteval.SUF_BAD;
+                if suf == consteval.SUF_FLOAT {
                     let fs = consteval.float_suffix(consteval.float_lit_suffix(b));
                     ok = fs != NONE;
                     if ok {
@@ -829,7 +829,7 @@ impl tc_rows.Typeck {
             } else if kk == K_FIELD_PAT {
                 let sp = consteval.child(tree, self.base, k, K_PATTERN);
                 if sp == NONE {
-                    self.loc.as_mut_slice()[k] = ERR;
+                    self.loc.as_mut_slice()[k - self.org] = ERR;
                     self.note_bind(k, ERR, M_MOVE);
                 } else {
                     self.push_pat(sp as usize, ERR, M_MOVE, NONE, lvl + 1);
@@ -930,7 +930,7 @@ impl tc_rows.Typeck {
     // Binding node n takes a value of type ty in mode m.
     fn bind(&mut self, tab: &mut types.Table, n: usize, ty: u32, m: u8) {
         let bt = if m == M_MOVE then ty else tab.mk_ref(m == M_MUT, ty);
-        if bt != ERR || m == M_MOVE { self.loc.as_mut_slice()[n] = bt; }
+        if bt != ERR || m == M_MOVE { self.loc.as_mut_slice()[n - self.org] = bt; }
         self.note_bind(n, bt, m);
     }
 
@@ -938,7 +938,7 @@ impl tc_rows.Typeck {
         self.ob_node.push(n as% u32);
         self.ob_ty.push(bt);
         self.ob_mode.push(m);
-        self.fx.bm.as_mut_slice()[n] = if m == M_MOVE then tc_facts.BM_MOVE else if m == M_REF then tc_facts.BM_REF else tc_facts.BM_MUT;
+        self.fx.bm.as_mut_slice()[n - self.org] = if m == M_MOVE then tc_facts.BM_MOVE else if m == M_REF then tc_facts.BM_REF else tc_facts.BM_MUT;
     }
 
     // A `let` or `for` pattern row p against type ty: binds, and covers every value.
@@ -965,10 +965,8 @@ impl tc_rows.Typeck {
             self.report(301, tc_rows.C_LET_ELSE, els as% u32, NONE, NONE, n as% u32);
             return;
         }
-        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
-        self.srch.begin();
-        self.srch.prev.push(p);
-        let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, 1, 0, ty);
+        if self.srch.describe(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
+        let open = self.srch.let_open(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, p, ty);
         if self.srch.exceeded {
             self.report(300, tc_rows.C_LIMIT_SPLIT, n as% u32, ty, NONE, NONE);
         } else if !open {
@@ -982,10 +980,8 @@ impl tc_rows.Typeck {
         if p == NONE || ty == NONE || ty == UNK || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
         let tag = tab.tag_of(ty);
         if self.pats.kind.as_slice()[p as usize] == tc_useful.P_WILD && tag != types.TK_ADT && tag != types.TK_TUPLE { return; }
-        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
-        self.srch.begin();
-        self.srch.prev.push(p);
-        let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, 1, 0, ty);
+        if self.srch.describe(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
+        let open = self.srch.let_open(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, p, ty);
         if self.srch.exceeded {
             self.report(300, tc_rows.C_LIMIT_SPLIT, n as% u32, ty, NONE, NONE);
         } else if open {
@@ -1086,7 +1082,7 @@ impl tc_rows.Typeck {
         let pool = self.ms_pool.as_slice()[top] as usize;
         self.ms_row.truncate(top);
         self.ms_pool.truncate(top);
-        let st = self.acc.as_slice()[r];
+        let st = self.acc.as_slice()[r - self.org];
         let err0 = st == ERR || consteval.has_error(tab, st);
         let mut decided = st != UNK && st != NONE && !err0;
         let mut err = err0;
@@ -1113,7 +1109,7 @@ impl tc_rows.Typeck {
     // alternatives still count), E0300 when some value is left (`limit` / `limit-split` past the
     // search limit); whether every value is covered.
     fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) -> bool {
-        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, st) { tab.refused = tab.refused + 1; }
+        if self.srch.describe(tab, &self.tq.sh, &mut self.tq.pa, st) { tab.refused = tab.refused + 1; }
         self.srch.begin();
         let hi = self.mr_pat.len();
         self.srch.fast_begin(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, &self.mr_pat.as_slice()[lo..hi], st);
@@ -1222,7 +1218,7 @@ fn alt_canon(fx: &mut tc_facts.Facts, nm: &intern.Interned, t: &lex.Tokens, tree
         let k = search.lower_bound(fkeys.as_slice(), ab.key.as_slice()[i]);
         if k == fkeys.len() || fkeys.as_slice()[k] != ab.key.as_slice()[i] { continue; }
         let f = fperm.as_slice()[k] as usize;
-        fx.canon.as_mut_slice()[ab.node.as_slice()[i] as usize] = fb.node.as_slice()[f];
+        fx.canon.as_mut_slice()[ab.node.as_slice()[i] as usize - fx.org] = fb.node.as_slice()[f];
     }
 }
 

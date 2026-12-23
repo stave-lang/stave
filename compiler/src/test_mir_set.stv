@@ -43,7 +43,6 @@ impl Model {
     }
 }
 
-// Whether row r of p holds the model's members, by `has`, `count`, and a walk with `next`.
 fn row_agrees(p: &mir_set.Rows, md: &Model, r: u32) -> bool {
     let mut n: usize = 0;
     for x in 0..md.n {
@@ -51,7 +50,6 @@ fn row_agrees(p: &mir_set.Rows, md: &Model, r: u32) -> bool {
         if p.has(r, x as% u32) != v { return false; }
         if v { n = n + 1; }
     }
-    if p.count(r) != n { return false; }
     let mut seen: usize = 0;
     let mut x = p.next(r, 0);
     while x != NONE {
@@ -84,7 +82,7 @@ fn random_ops(seed: u64, atoms: usize, ops: usize) -> bool {
     let _ = md.add();
     if p.width() != (atoms + 63) / 64 || p.atoms() != atoms { return false; }
     for _i in 0..ops {
-        let op = g.below(13);
+        let op = g.below(9);
         if md.rows < 6 || op == 0 {
             let r = p.add();
             if r != md.add() { return false; }
@@ -121,29 +119,19 @@ fn random_ops(seed: u64, atoms: usize, ops: usize) -> bool {
         } else if op == 4 {
             let a = pick(&mut g, &md, true);
             let c = pick(&mut g, &md, true);
-            if p.same(a, c) != (md.sub(a, c) && md.sub(c, a)) { return false; }
-        } else if op == 5 {
-            let a = pick(&mut g, &md, true);
-            let c = pick(&mut g, &md, true);
             if p.subset(a, c) != md.sub(a, c) { return false; }
-        } else if op == 6 {
-            let d = pick(&mut g, &md, false);
-            p.clear(d);
-            for x in 0..atoms {
-                md.put(d, x as% u32, false);
-            }
         } else if atoms == 0 {
             continue;
-        } else if op == 7 || op == 8 {
+        } else if op == 5 || op == 6 {
             // inserts twice as often as removes, so rows fill up
             let d = pick(&mut g, &md, false);
             let x = g.below(atoms as u64) as% u32;
-            let add = op == 7 || g.below(3) == 0;
+            let add = op == 5 || g.below(3) == 0;
             let was = md.get(d, x);
             md.put(d, x, add);
             let changed = if add then p.insert(d, x) else p.remove(d, x);
             if changed != (was != add) { return false; }
-        } else if op == 9 {
+        } else if op == 7 {
             let r = pick(&mut g, &md, true);
             let x = g.below(atoms as u64 + 2) as% u32;
             let mut want = NONE;
@@ -156,30 +144,6 @@ fn random_ops(seed: u64, atoms: usize, ops: usize) -> bool {
                 y = y + 1;
             }
             if p.next(r, x) != want { return false; }
-        } else if op == 10 {
-            let r = pick(&mut g, &md, true);
-            let a = g.below(atoms as u64 + 1) as% u32;
-            let c = g.below(atoms as u64 + 1) as% u32;
-            let (lo, hi) = if a <= c then (a, c) else (c, a);
-            let mut want = false;
-            for x in lo..hi {
-                if md.get(r, x) { want = true; }
-            }
-            if p.any_in(r, lo, hi) != want { return false; }
-        } else if op == 11 {
-            let a = pick(&mut g, &md, true);
-            let c = pick(&mut g, &md, true);
-            let n = p.len() as% u32;
-            let j = p.join(a, c);
-            let want = if md.sub(c, a) then a else if md.sub(a, c) then c else n;
-            if j != want { return false; }
-            if j == n {
-                let q = md.add();
-                for x in 0..atoms {
-                    let v = md.get(a, x as% u32) || md.get(c, x as% u32);
-                    md.put(q, x as% u32, v);
-                }
-            }
         } else {
             // a member set, then the same row read back word by word
             let r = pick(&mut g, &md, true);
@@ -191,7 +155,7 @@ fn random_ops(seed: u64, atoms: usize, ops: usize) -> bool {
         }
         if !agrees(&p, &md) { return false; }
     }
-    return p.size() == md.rows * p.width();
+    return true;
 }
 
 test fn mir_set_rows_match_a_bool_matrix() {
@@ -205,16 +169,19 @@ test fn mir_set_rows_match_a_bool_matrix() {
 
 test fn mir_set_row_zero_and_empty_atoms() {
     let mut p = mir_set.rows(0);
-    debug.assert(p.width() == 0 && p.len() == 1 && p.count(0) == 0 && p.next(0, 0) == NONE, "no atoms");
+    debug.assert(p.width() == 0 && p.len() == 1 && p.next(0, 0) == NONE, "no atoms");
     let r = p.add();
-    debug.assert(r == 1 && p.same(0, 1) && p.subset(1, 0) && p.join(0, 1) == 0 && !p.any_in(1, 0, 0), "an empty row over no atoms");
+    debug.assert(r == 1 && p.subset(1, 0) && p.subset(0, 1), "an empty row over no atoms");
     let mut q = mir_set.rows(70);
     let a = q.add();
     let _ = q.insert(a, 69);
     let _ = q.insert(a, 0);
-    debug.assert(q.next(a, 1) == 69 && q.next(a, 70) == NONE && q.any_in(a, 64, 70) && !q.any_in(a, 1, 69), "members at both ends");
-    debug.assert(q.count(0) == 0 && q.join(0, a) == a && q.join(a, a) == a, "row 0 stays empty, a join of covered rows makes none");
-    debug.assert(q.len() == 2, "no row made");
+    debug.assert(q.next(a, 1) == 69 && q.next(a, 70) == NONE, "members at both ends");
+    debug.assert(q.next(0, 0) == NONE && q.len() == 2, "row 0 stays empty");
+    q.reset(3);
+    debug.assert(q.len() == 1 && q.width() == 1 && q.next(0, 0) == NONE, "a reset pool holds the empty set alone");
+    let c = q.add();
+    debug.assert(c == 1 && q.next(c, 0) == NONE, "a row of a reset pool starts empty");
 }
 
 // The atoms by their definition: loan j's atom is the number of loans of a smaller key
@@ -248,7 +215,8 @@ fn atoms_agree(seed: u64) -> bool {
         lp.as_mut_slice()[i] = b;
         lp.as_mut_slice()[j] = a;
     }
-    let at = mir_set.atoms(nloc.as_slice(), nfl.as_slice(), lp.as_slice(), trk.as_slice());
+    let mut at = mir_set.Atoms.new();
+    at.number(nloc.as_slice(), nfl.as_slice(), lp.as_slice(), trk.as_slice());
     let mut cls = vec.Vec::<u32>.new();
     for j in 0..nn {
         let f = nfl.as_slice()[j];
@@ -298,30 +266,6 @@ test fn mir_set_atoms_follow_their_definition() {
     for s in 0..200u64 {
         debug.assert(atoms_agree(7 + 13 * s), "an atom number differs from its definition");
     }
-}
-
-test fn mir_set_pairs_find() {
-    let mut ps = mir_set.pairs();
-    ps.push(2);
-    ps.push(5);
-    ps.end_block();
-    ps.end_block();
-    ps.push(0);
-    ps.end_block();
-    debug.assert(ps.blocks() == 3 && ps.len() == 3 && ps.start(2) == 2, "three blocks, three pairs");
-    debug.assert(ps.find(0, 5) == 1 && ps.find(0, 3) == NONE && ps.find(1, 2) == NONE && ps.find(2, 0) == 2, "find by (block, local)");
-    debug.assert(ps.of(0).eq(&[2u32, 5]) && ps.of(1).len() == 0, "the locals of a block");
-    let mut qs = mir_set.pairs();
-    qs.push(2);
-    qs.push(5);
-    qs.end_block();
-    qs.end_block();
-    qs.push(0);
-    qs.end_block();
-    debug.assert(ps.same(&qs), "equal tables");
-    qs.push(1);
-    qs.end_block();
-    debug.assert(!ps.same(&qs), "a table with one more block");
 }
 
 // The CFG whose block b has the successors n[b] next ones of succ.
@@ -401,8 +345,35 @@ test fn mir_set_cfg_of_a_body() {
     debug.assert(shape(&c0, &[0u32], &[0u32], &[0u32; 0]), "the first body");
 }
 
-test fn mir_set_rows_wide_simd_and_add_words() {
-    // Covers 3, 4, 7, 8, 9, 10, and 17 words so scalar, u64x2, tail, and avx2 u64x4 paths run.
+test fn mir_set_one_cfg_loads_many_bodies() {
+    let mut m = mir.new(4);
+    let _ = m.begin(0, NONE, NONE, 0);
+    m.block(mir.T_BRANCH, &[1u32, 2, 1], 0);
+    m.block(mir.T_GOTO, &[0u32], 0);
+    m.block(mir.T_BRANCH, &[2u32, 3], 0);
+    m.block(mir.T_RETURN, &[0u32; 0], 0);
+    let _ = m.begin(1, NONE, NONE, 0);
+    m.block(mir.T_RETURN, &[0u32; 0], 0);
+    let _ = m.begin(2, NONE, NONE, 0);
+    let _ = m.begin(3, NONE, NONE, 0);
+    m.block(mir.T_GOTO, &[2u32], 0);
+    m.block(mir.T_GOTO, &[2u32], 0);
+    m.block(mir.T_RETURN, &[0u32; 0], 0);
+    let mut c = mir_set.Cfg.new();
+    let turns = [0usize, 1, 3, 2, 0, 3, 1];
+    for i in 0..turns.len() {
+        c.load(&m, turns[i]);
+        let f = mir_set.of_body(&m, turns[i]);
+        debug.assert(c.order.as_slice().eq(f.order.as_slice()) && c.at.as_slice().eq(f.at.as_slice()), "block order");
+        debug.assert(c.p_lo.as_slice().eq(f.p_lo.as_slice()) && c.pred.as_slice().eq(f.pred.as_slice()), "predecessors");
+        debug.assert(c.s_lo.as_slice().eq(f.s_lo.as_slice()) && c.succ.as_slice().eq(f.succ.as_slice()), "successors");
+        debug.assert(c.head.as_slice().eq(f.head.as_slice()), "loop heads");
+    }
+    let l = mir_set.of_body(&m, 0);
+    debug.assert(l.head.as_slice().eq(&[true, false, true, false]), "the entry and a self-loop are heads");
+}
+
+test fn mir_set_rows_wide_and_add_words() {
     let sizes = [192usize, 256, 448, 449, 512, 577, 1025];
     for i in 0..sizes.len() {
         debug.assert(random_ops(71 + 97 * i as u64, sizes[i], 200), "wide row ops agree with model");
@@ -412,6 +383,6 @@ test fn mir_set_rows_wide_simd_and_add_words() {
         ws.as_mut_slice()[r.width() - 1] = 1u64;
         let id = r.add_words(ws.as_slice());
         debug.assert(id == 1 && r.has(id, 0) && r.has(id, 63) && r.has(id, ((r.width() - 1) * 64) as% u32), "add_words");
-        debug.assert(r.count(id) == (if r.width() == 1 then 2usize else 3usize), "add_words count");
+        debug.assert(r.row(id).eq(ws.as_slice()), "add_words keeps the words");
     }
 }

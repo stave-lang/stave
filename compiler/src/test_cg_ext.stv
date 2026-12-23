@@ -1,0 +1,348 @@
+import callgraph;
+import cg_ext;
+import cg_flow;
+import inst;
+import lw_known;
+import test_cg_scc;
+import ir.types;
+import std.debug;
+import std.string;
+import std.vec;
+
+const NONE: u32 = callgraph.NONE;
+
+fn same_ext(a: &cg_ext.CgExt, b: &cg_ext.CgExt) -> bool {
+    let ne = a.e_kind.len();
+    if !a.e_kind.as_slice().eq(b.e_kind.as_slice()) || !a.e_dispatch.as_slice().eq(b.e_dispatch.as_slice()) || !a.e_deny.as_slice().eq(b.e_deny.as_slice()) { return false; }
+    if ne != b.e_calls.len() || a.settled != b.settled { return false; }
+    for i in 0..ne {
+        if a.e_calls.as_slice()[i] != b.e_calls.as_slice()[i] { return false; }
+    }
+    if a.calls.len() != b.calls.len() || a.coercions.len() != b.coercions.len() { return false; }
+    for i in 0..a.calls.len() {
+        let x = a.calls.as_slice()[i];
+        let y = b.calls.as_slice()[i];
+        if x.0 != y.0 || x.1 != y.1 || x.2 != y.2 { return false; }
+    }
+    for i in 0..a.coercions.len() {
+        let x = a.coercions.as_slice()[i];
+        let y = b.coercions.as_slice()[i];
+        if x.owner != y.owner || x.target != y.target || x.tok != y.tok || x.tok_end != y.tok_end || x.deny != y.deny || x.valued != y.valued { return false; }
+    }
+    if !a.taken.offsets().eq(b.taken.offsets()) || !a.used_statics.offsets().eq(b.used_statics.offsets()) || !a.used_statics.data().eq(b.used_statics.data()) { return false; }
+    for i in 0..a.taken.data().len() {
+        if a.taken.data()[i] != b.taken.data()[i] { return false; }
+    }
+    return true;
+}
+
+fn with_jobs(b: &test_cg_scc.Built, jobs: usize) -> cg_ext.CgExt {
+    let ix = inst.In.new(&b.sg, &b.o.ds, &b.o.md, &b.o.fl, &b.o.tree, &b.o.toks, &b.tc, &b.bk, &b.o.nm, &b.o.cut);
+    let kn = lw_known.build(&b.o.fl, &b.o.md, &b.o.ds, &b.o.nm, &b.tc);
+    let (lo, rows) = callgraph.rows_by_decl(&b.tc.fx, b.o.ds.decls());
+    return cg_ext.build_ext_jobs(&b.g, &ix, b.tc.nty.as_slice(), &kn, lo.as_slice(), rows.as_slice(), jobs);
+}
+
+fn check_jobs(b: &test_cg_scc.Built, what: &str) {
+    let serial = with_jobs(b, 1);
+    debug.assert(same_ext(&serial, &b.ce), what);
+    debug.assert(serial.taken.rows() == b.g.nodes() && serial.used_statics.rows() == b.g.nodes(), what);
+    let jobs = [2usize, 3, 7, 64, 1000];
+    for i in 0..jobs.len() {
+        let par = with_jobs(b, jobs[i]);
+        debug.assert(same_ext(&serial, &par), what);
+    }
+}
+
+fn body_lines(out: &mut string.String, i: usize) {
+    let k = i % 7;
+    if k == 0 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{\n    if false \{ return S0 +% leaf(1); \}\n    let g = fn() -> u32 \{ return S1 +% leaf(2); \};\n    return g() +% leaf(3);\n\}\n".as_str());
+    } else if k == 1 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{\n    run(if c then quiet else loud);\n    run(fn() \{ quiet(); \});\n    let h: fn() without(io) = quiet;\n    h();\n    return S1;\n\}\n".as_str());
+    } else if k == 2 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{ return size::<u32>(1u32) +% size::<Guard>(Guard.\{ x: 1 \}) +% pick(S0); \}\n".as_str());
+    } else if k == 3 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{ return true; \}\n".as_str());
+    } else if k == 4 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{\n    if false \{ let d = fn() -> u32 \{ return S0; \}; return d(); \} else \{ return leaf(S1); \}\n\}\n".as_str());
+    } else if k == 5 {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{\n    let p: [fn() without(alloc); 2] = [quiet, loud];\n    p[0]();\n    quiet();\n    return S0 +% S1 +% S0;\n\}\n".as_str());
+    } else {
+        out.push_str(f"fn f{i}(c: bool) -> u32 \{ return if c then f0(c) else S1; \}\n".as_str());
+    }
+}
+
+const HEAD: &str = "static S0: u32 = 1;\nstatic S1: u32 = 2;\nstruct Guard { x: u32 }\nimpl Drop for Guard {\n    fn drop(&mut self) {}\n}\nfn quiet() {}\nfn loud() without(io) {}\nfn run(f: fn() without(alloc, io)) { f(); }\nfn leaf(x: u32) -> u32 { return x; }\nfn slow(x: u32) -> u32 { return x +% 1; }\nfn fast(x: u32) -> u32 needs(avx2) { return x +% 1; }\ndispatch fn pick(x: u32) -> u32 { avx2 => fast, _ => slow, }\nfn size<T>(x: T) -> u32 {\n    let _ = x;\n    if needs_drop::<T>() { return S0; } else { return S1; }\n}\n";
+
+fn many(n: usize) -> string.String {
+    let mut s = string.String.new();
+    s.push_str(HEAD);
+    for i in 0..n { body_lines(&mut s, i); }
+    return s;
+}
+
+test fn parts_join_to_the_serial_scan() {
+    let none = test_cg_scc.build_prog_in("struct Only { x: u32 }\n", "", true);
+    debug.assert(none.g.nodes() == 0, "a program without fns");
+    check_jobs(&none, "no body");
+    let one = test_cg_scc.build_prog_in("pub fn main() {}\n", "", true);
+    debug.assert(one.g.nodes() == 1, "a program of one fn");
+    check_jobs(&one, "one body");
+    for whole in 0..2u32 {
+        let src = many(150);
+        let b = test_cg_scc.build_prog_in(src.as_str(), "", whole == 1);
+        debug.assert(b.ce.coercions.len() > 20 && b.ce.calls.len() > 100 && b.ce.used_statics.data().len() > 100 && b.ce.taken.data().len() > 30, "the bodies hold every kind of row");
+        check_jobs(&b, "many bodies, some with errors");
+    }
+}
+
+test fn a_huge_body_between_small_ones() {
+    let mut s = many(5);
+    s.push_str("fn huge(c: bool) -> u32 {\n    let mut n: u32 = 0;\n");
+    for i in 0..400usize {
+        let which = i & 1;
+        s.push_str(f"    n = n +% leaf({i}) +% S{which};\n    run(fn() \{ quiet(); \});\n".as_str());
+    }
+    s.push_str("    return n;\n}\n");
+    for i in 7..20usize { body_lines(&mut s, i); }
+    let b = test_cg_scc.build_prog_in(s.as_str(), "", true);
+    check_jobs(&b, "one huge body");
+}
+
+test fn coercions_merge_within_a_body_only() {
+    let src = "fn quiet() {}\nfn run(f: fn() without(alloc, io)) { f(); }\nfn a(c: bool) {\n    run(if c then (if c then quiet else quiet) else quiet);\n}\nfn b() {\n    run(quiet);\n    run(quiet);\n}\n";
+    let b = test_cg_scc.build_prog_in(src, "", true);
+    let quiet = test_cg_scc.fn_node_by_name(&b, "quiet");
+    let names = ["a", "b"];
+    let want = [3usize, 2];
+    for k in 0..2usize {
+        let n = test_cg_scc.fn_node_by_name(&b, names[k]);
+        let mut made: usize = 0;
+        for i in 0..b.ce.coercions.len() {
+            let c = b.ce.coercions.as_slice()[i];
+            debug.assert(c.target == quiet && c.deny != 0, "only `quiet` is made a value");
+            if c.owner == n && !c.valued { made = made + 1; }
+            for j in 0..i {
+                let p = b.ce.coercions.as_slice()[j];
+                debug.assert(p.owner != c.owner || p.tok != c.tok || p.tok_end != c.tok_end || p.valued != c.valued, "one row per value and place");
+            }
+        }
+        debug.assert(made == want[k], "each place a value is made at");
+    }
+}
+
+test fn a_dispatch_fn_reaches_its_arms() {
+    let b = test_cg_scc.build_prog_in(many(3).as_str(), "", true);
+    let f2 = test_cg_scc.fn_node_by_name(&b, "f2");
+    let d = b.o.sym("pick");
+    let names = ["fast", "slow"];
+    for i in 0..2usize {
+        let e = test_cg_scc.edge_idx(&b.g, f2, test_cg_scc.fn_node_by_name(&b, names[i]));
+        debug.assert(e < b.g.to.len() && b.ce.e_kind.as_slice()[e] == cg_ext.EK_DISPATCH, "an edge to each arm");
+        debug.assert(b.o.ds.name.as_slice()[b.ce.e_dispatch.as_slice()[e] as usize] == d, "through the dispatch fn");
+    }
+}
+
+struct Row {
+    src: u32,
+    to: u32,
+    kind: u8,
+    disp: u32,
+    deny: u8,
+    live: bool,
+}
+
+impl Copy for Row {}
+
+fn best_row(rows: &[Row], src: u32, to: u32, live: bool) -> usize {
+    let mut best = rows.len();
+    for i in 0..rows.len() {
+        if rows[i].src != src || rows[i].to != to || rows[i].live != live { continue; }
+        if best == rows.len() || (rows[best].kind == cg_ext.EK_INDIRECT && rows[i].kind != cg_ext.EK_INDIRECT) { best = i; }
+    }
+    return best;
+}
+
+fn step(x: &mut u64) -> u64 {
+    *x = *x *% 0x5851_f42d_4c95_7f2d +% 0x1405_7b7e_f767_814f;
+    return *x >> 33;
+}
+
+test fn an_edge_takes_its_first_live_row() {
+    let mut seed: u64 = 7;
+    let n: usize = 12;
+    for _round in 0..60u32 {
+        let mut kinds = vec.Vec::<u8>.new();
+        let mut libs = vec.Vec::<bool>.new();
+        for i in 0..n {
+            let k = step(&mut seed) % 8;
+            kinds.push(if k == 0 then callgraph.NK_GLUE else if k == 1 then callgraph.NK_TABLE else callgraph.NK_FN);
+            libs.push(i % 2 == 0);
+        }
+        let mut srcs = vec.Vec::<u32>.new();
+        let mut to = vec.Vec::<u32>.new();
+        for a in 0..n {
+            for b in 0..n {
+                if step(&mut seed) % 3 == 0 {
+                    srcs.push(a as% u32);
+                    to.push(b as% u32);
+                }
+            }
+        }
+        let g = test_cg_scc.synthetic_graph(n, kinds.as_slice(), libs.as_slice(), srcs.as_slice(), to.as_slice());
+        let mut raw = test_cg_scc.RawEdges.new();
+        let mut rows = vec.Vec::<Row>.new();
+        for i in 0..150u32 {
+            let k = (step(&mut seed) % 3) as% u8;
+            let r = Row.{ src: (step(&mut seed) % 12) as% u32, to: (step(&mut seed) % 12) as% u32, kind: k, disp: i, deny: (step(&mut seed) & 7) as% u8, live: step(&mut seed) % 2 == 0 };
+            raw.push(r.src, r.to, r.kind, r.disp, r.deny, r.live);
+            rows.push(r);
+        }
+        let mut ce = cg_ext.empty_for(&g);
+        test_cg_scc.finish_edges(&g, &raw, &[0u8], &mut ce);
+        for e in 0..to.len() {
+            let a = srcs.as_slice()[e];
+            let b = to.as_slice()[e];
+            let kind = ce.e_kind.as_slice()[e];
+            if kinds.as_slice()[a as usize] == callgraph.NK_TABLE || kinds.as_slice()[a as usize] == callgraph.NK_GLUE || kinds.as_slice()[b as usize] == callgraph.NK_GLUE {
+                debug.assert(kind == (if kinds.as_slice()[a as usize] == callgraph.NK_TABLE then cg_ext.EK_MEMBER else cg_ext.EK_DROP), "a kind the nodes decide stays");
+                debug.assert(ce.e_deny.as_slice()[e] == 0 && !ce.e_calls.as_slice()[e] && ce.e_dispatch.as_slice()[e] == NONE, "and takes no row");
+                continue;
+            }
+            let mut live = true;
+            let mut at = best_row(rows.as_slice(), a, b, true);
+            if at == rows.len() {
+                live = false;
+                at = best_row(rows.as_slice(), a, b, false);
+            }
+            if at == rows.len() {
+                debug.assert(kind == cg_ext.EK_INDIRECT && ce.e_dispatch.as_slice()[e] == NONE && ce.e_deny.as_slice()[e] == 0, "an edge no row stands for");
+                continue;
+            }
+            let mut deny = 255u8;
+            let mut calls = true;
+            for i in 0..rows.len() {
+                let r = rows.as_slice()[i];
+                if r.src != a || r.to != b || r.live != live { continue; }
+                deny = deny & (if r.kind == cg_ext.EK_INDIRECT then r.deny else 0u8);
+                calls = calls && r.kind == cg_ext.EK_CALL;
+            }
+            debug.assert(kind == rows.as_slice()[at].kind && ce.e_dispatch.as_slice()[e] == rows.as_slice()[at].disp, "kind and dispatch of the first row");
+            debug.assert(ce.e_deny.as_slice()[e] == deny && ce.e_calls.as_slice()[e] == calls, "deny and calls of every row");
+        }
+    }
+}
+
+test fn two_rows_at_one_token_keep_push_order() {
+    let kinds = [callgraph.NK_FN, callgraph.NK_FN];
+    let g = test_cg_scc.synthetic_graph(2, &kinds, &[false, false], &[0u32], &[1u32]);
+    let mut raw = test_cg_scc.RawEdges.new();
+    raw.push_at(0, 1, cg_ext.EK_DISPATCH, 5, 0, true, 9);
+    raw.push_at(0, 1, cg_ext.EK_CALL, NONE, 0, true, 9);
+    raw.push_at(0, 1, cg_ext.EK_INDIRECT, NONE, 3, true, 1);
+    raw.push_at(0, 1, cg_ext.EK_CALL, NONE, 0, false, 0);
+    let mut ce = cg_ext.empty_for(&g);
+    test_cg_scc.finish_edges(&g, &raw, &[0u8], &mut ce);
+    debug.assert(ce.e_kind.as_slice()[0] == cg_ext.EK_DISPATCH && ce.e_dispatch.as_slice()[0] == 5, "the first pushed of the smallest token; an indirect and a dead row come later");
+    debug.assert(!ce.e_calls.as_slice()[0] && ce.e_deny.as_slice()[0] == 0, "every live row counts");
+}
+
+fn scan_edge(g: &callgraph.Graph, u: u32, c: u32, w: &[u32]) -> u32 {
+    let lo = g.lo.as_slice()[u as usize] as usize;
+    let hi = g.lo.as_slice()[u as usize + 1] as usize;
+    for e in lo..hi {
+        let to = g.to.as_slice()[e];
+        if g.decl.as_slice()[to as usize] == c && g.args(to).eq(w) { return e as% u32; }
+    }
+    return NONE;
+}
+
+test fn call_targets_match_a_scan() {
+    let mut g = callgraph.Graph.empty(4, true);
+    let none = [0u32; 0];
+    let w = [types.GA_TYPE, 9u32, 0];
+    let decl = [0u32, 3, 1, 1, 1, 2];
+    for v in 0..6usize {
+        g.decl.push(decl[v]);
+        g.kind.push(callgraph.NK_FN);
+        g.keys.add_node();
+        if v == 4 {
+            g.keys.insert(v as% u32, decl[v], &w);
+        } else if v == 3 {
+            g.of_decl.as_mut_slice()[1] = 3;
+        } else {
+            g.keys.insert(v as% u32, decl[v], &none);
+        }
+    }
+    let to = [2u32, 3, 4, 5, 3, 0];
+    let lo = [0u32, 4, 5, 5, 5, 5, 6];
+    g.to.extend_from_slice(&to);
+    g.lo.extend_from_slice(&lo);
+    let mut tmp = vec.Vec::<u32>.new();
+    let (n0, e0) = cg_flow.call_target(&g, 0, 1, &none, &mut tmp);
+    debug.assert(n0 == 2 && e0 == 0, "two edges to one key: the first");
+    let (n1, e1) = cg_flow.call_target(&g, 1, 1, &none, &mut tmp);
+    debug.assert(n1 == 3 && e1 == 4, "the node the caller's edge goes to");
+    let (n2, e2) = cg_flow.call_target(&g, 0, 1, &w, &mut tmp);
+    debug.assert(n2 == 4 && e2 == 2, "the arguments are part of the key");
+    cg_flow.call_edges(&g, 0, 1, &none, &mut tmp);
+    debug.assert(tmp.len() == 2 && tmp.as_slice()[0] +% tmp.as_slice()[1] == 1, "every edge of the key");
+    cg_flow.call_edges(&g, 2, 1, &none, &mut tmp);
+    debug.assert(tmp.len() == 0, "a caller without such an edge");
+    for u in 0..6u32 {
+        for c in 0..4u32 {
+            for a in 0..2u32 {
+                let ws = if a == 0 then &none[0..0] else &w[0..3];
+                let e = scan_edge(&g, u, c, ws);
+                let want = if e == NONE then cg_flow.lookup_fn_node(&g, c, ws) else g.to.as_slice()[e as usize];
+                let (node, edge) = cg_flow.call_target(&g, u, c, ws, &mut tmp);
+                debug.assert(node == want && edge == e, "the lookup by key is the scan's");
+            }
+        }
+    }
+}
+
+test fn every_edge_to_a_fn_is_found_by_its_key() {
+    let b = test_cg_scc.build_prog_in(many(60).as_str(), "", true);
+    let mut tmp = vec.Vec::<u32>.new();
+    let mut n: usize = 0;
+    for u in 0..b.g.nodes() {
+        for e in b.g.lo.as_slice()[u]..b.g.lo.as_slice()[u + 1] {
+            let v = b.g.to.as_slice()[e as usize];
+            if b.g.kind.as_slice()[v as usize] != callgraph.NK_FN { continue; }
+            cg_flow.call_edges(&b.g, u as% u32, b.g.decl.as_slice()[v as usize], b.g.args(v), &mut tmp);
+            let mut found = false;
+            for i in 0..tmp.len() { found = found || tmp.as_slice()[i] == e; }
+            debug.assert(found, "a fn node is in the key table or the first of its decl");
+            n = n + 1;
+        }
+    }
+    debug.assert(n > 60, "edges to fns");
+}
+
+test fn a_grown_type_table_changes_no_answer() {
+    let mut b = test_cg_scc.build_prog_in(many(60).as_str(), "", true);
+    let n = b.sg.cx.tab.len();
+    for t in 0..n as% u32 {
+        b.sg.cx.tab.begin();
+        b.sg.cx.tab.push(t);
+        let _ = b.sg.cx.tab.intern(types.TK_TUPLE, 0, 0);
+    }
+    debug.assert(b.sg.cx.tab.len() > n, "types made after the graph");
+    debug.assert(b.ce.fits(&b.g) && same_ext(&b.ce, &with_jobs(&b, 0)), "the kept extension is what a build after them gives");
+}
+
+test fn an_extension_is_reused_only_when_settled_and_of_the_graph() {
+    let b = test_cg_scc.build_prog_in(many(30).as_str(), "", true);
+    debug.assert(b.ce.settled && b.ce.fits(&b.g), "every lookup answered");
+    let again = with_jobs(&b, 0);
+    debug.assert(same_ext(&b.ce, &again), "the reused one is what a second build gives");
+    let one = test_cg_scc.build_prog_in("pub fn main() {}\n", "", true);
+    debug.assert(one.ce.fits(&one.g) && !one.ce.fits(&b.g) && !b.ce.fits(&one.g), "of another graph");
+    debug.assert(!cg_ext.empty_for(&b.g).fits(&b.g), "a run that did not happen");
+    let src = "trait Say { fn say(&self) -> u32; }\nstruct A { x: u32 }\nfn talk<T: Say>(x: &T) -> u32 { return x.say(); }\npub fn main() { let a = A.{ x: 1 }; let _ = talk::<A>(&a); }\n";
+    let miss = test_cg_scc.build_prog_in(src, "", true);
+    debug.assert(!miss.ce.settled && !miss.ce.fits(&miss.g), "a call no impl answers: built again");
+    check_jobs(&miss, "a lookup miss");
+}

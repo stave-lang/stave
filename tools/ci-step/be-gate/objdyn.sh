@@ -131,7 +131,7 @@ for objdyn_f in "$ROOT"/tests/objin/*.objin; do
   cp "$objdyn_b.readelf" "$objdyn_b.all"
   timeout 60 readelf -sW "$objdyn_b" 2>&1 | sed -n "/'\\.symtab'/,\$p" >> "$objdyn_b.all" || true
   if ! objdyn_check "$objdyn_t" "$objdyn_b.all"; then objdyn_ok=0; fi
-  if [ -n "${STAVE_BLESS:-}" ]; then cp "$objdyn_b.readelf" "${objdyn_f%.objin}.readelf"; fi
+  if [ -n "${STAVE_BLESS:-}" ] && [ -f "${objdyn_f%.objin}.readelf" ]; then cp "$objdyn_b.readelf" "${objdyn_f%.objin}.readelf"; fi
   if [ -f "${objdyn_f%.objin}.readelf" ] && ! cmp -s "$objdyn_b.readelf" "${objdyn_f%.objin}.readelf"; then
     echo "stage1-be-gate: objdyn: readelf differs: $objdyn_f"
     diff "${objdyn_f%.objin}.readelf" "$objdyn_b.readelf" | head -20

@@ -8,6 +8,7 @@
 // operand combination the hardware rejects is an `EncError`, never some bytes.
 import ir.bytes;
 import ir.features;
+import std.cmp;
 import std.vec;
 
 // The bit of `avx` in `ir.features`: the feature every VEX instruction records.
@@ -26,6 +27,10 @@ impl Copy for Gpr {}
 impl Gpr {
     pub fn new(n: u8) -> Option<Gpr> {
         return if n < 16 then Option.Some(Gpr.{ n: n }) else Option.None;
+    }
+
+    pub fn of_low(n: u8) -> Gpr {
+        return Gpr.{ n: n & 15 };
     }
 
     pub fn num(self) -> u8 {
@@ -396,11 +401,11 @@ impl Copy for Jump {}
 const JMP: u8 = 16;
 
 // The bytes of a jump's rel32 and rel8 forms.
-fn long_len(cc: u8) -> i64 {
-    return if cc == JMP then 5i64 else 6i64;
+fn long_len(cc: u8) -> u8 {
+    return if cc == JMP then 5 else 6;
 }
 
-const SHORT_LEN: i64 = 2;
+const SHORT_LEN: u8 = 2;
 
 // The `n` nops `align_at` wrote at `at` to make `base` plus the offset after them a multiple of
 // `to` (`base` below `to`).
@@ -419,26 +424,24 @@ const PAD: u32 = 0x8000_0000;
 // The opcode bytes of one encoding (at most three after the prefixes: the escapes 0F 38 and
 // 0F 3A take two).
 pub struct Opc {
-    b0: u8,
-    b1: u8,
-    b2: u8,
+    code: u32,
     n: u8,
 }
 
 impl Copy for Opc {}
 
-pub const OPC_NONE: Opc = Opc.{ b0: 0, b1: 0, b2: 0, n: 0 };
+pub const OPC_NONE: Opc = Opc.{ code: 0, n: 0 };
 
 pub fn opc1(a: u8) -> Opc {
-    return Opc.{ b0: a, b1: 0, b2: 0, n: 1 };
+    return Opc.{ code: a as u32, n: 1 };
 }
 
 pub fn opc2(a: u8, b: u8) -> Opc {
-    return Opc.{ b0: a, b1: b, b2: 0, n: 2 };
+    return Opc.{ code: a as u32 | (b as u32 << 8), n: 2 };
 }
 
 pub fn opc3(a: u8, b: u8, c: u8) -> Opc {
-    return Opc.{ b0: a, b1: b, b2: c, n: 3 };
+    return Opc.{ code: a as u32 | (b as u32 << 8) | (c as u32 << 16), n: 3 };
 }
 
 // One legacy encoding: operand-size or SSE prefix, REX.W, a REX that byte registers `spl`..`dil`
@@ -527,17 +530,27 @@ pub fn fits_i8(v: i64) -> bool {
     return v >= -128 && v <= 127;
 }
 
-// The code buffer of one fn.
+const UNBOUND: u32 = 0xffff_ffff;
+
+struct Bound {
+    jumps: u32,
+    pads: u32,
+}
+
+impl Copy for Bound {}
+
 pub struct Asm {
     buf: vec.Vec<u8>,
-    // The bound offset of each label.
-    labels: vec.Vec<Option<u32>>,
+    n: usize,
+    bound: vec.Vec<u32>,
+    after: vec.Vec<Bound>,
     fixups: vec.Vec<Fixup>,
     // The jumps to labels and the alignment pads, each in buffer order.
     jumps: vec.Vec<Jump>,
     pads: vec.Vec<Pad>,
     relocs: vec.Vec<Reloc>,
     lines: vec.Vec<LineRow>,
+    layout: Layout,
     // The scalar SSE encoders emit their VEX forms.
     vex_scalars: bool,
     // The features (bits of `ir.features`, closed under implication) of the instructions so far
@@ -547,22 +560,33 @@ pub struct Asm {
 
 impl Asm {
     pub fn new() -> Asm {
-        return Asm.with_capacity(0, 0);
-    }
-
-    // An empty buffer with room for `n_bytes` of code and `n_labels` labels.
-    pub fn with_capacity(n_bytes: usize, n_labels: usize) -> Asm {
         return Asm.{
-            buf: vec.Vec::<u8>.with_capacity(n_bytes),
-            labels: vec.Vec::<Option<u32>>.with_capacity(n_labels),
+            buf: vec.Vec::<u8>.new(),
+            n: 0,
+            bound: vec.Vec::<u32>.new(),
+            after: vec.Vec::<Bound>.new(),
             fixups: vec.Vec::<Fixup>.new(),
             jumps: vec.Vec::<Jump>.new(),
             pads: vec.Vec::<Pad>.new(),
             relocs: vec.Vec::<Reloc>.new(),
             lines: vec.Vec::<LineRow>.new(),
+            layout: Layout.{ key: vec.Vec::<u64>.new(), item: vec.Vec::<u32>.new(), shift: vec.Vec::<i64>.new(), to: vec.Vec::<u32>.new(), len: vec.Vec::<u8>.new() },
             vex_scalars: false,
             used: 0,
         };
+    }
+
+    pub fn clear(&mut self) {
+        self.n = 0;
+        self.bound.clear();
+        self.after.clear();
+        self.fixups.clear();
+        self.jumps.clear();
+        self.pads.clear();
+        self.relocs.clear();
+        self.lines.clear();
+        self.vex_scalars = false;
+        self.used = 0;
     }
 
     // Makes the scalar SSE encoders emit their VEX forms, with the destination as the first
@@ -589,11 +613,11 @@ impl Asm {
     }
 
     pub fn offset(&self) -> u32 {
-        return self.buf.len() as| u32;
+        return self.n as| u32;
     }
 
     pub fn bytes(&self) -> &[u8] from self {
-        return self.buf.as_slice();
+        return &self.buf.as_slice()[0..self.n];
     }
 
     pub fn relocs(&self) -> &[Reloc] from self {
@@ -601,26 +625,25 @@ impl Asm {
     }
 
     pub fn new_label(&mut self) -> Label {
-        self.labels.push(Option.None);
-        return Label.{ id: (self.labels.len() - 1) as% u32 };
+        self.bound.push(UNBOUND);
+        self.after.push(Bound.{ jumps: 0, pads: 0 });
+        return Label.{ id: (self.bound.len() - 1) as% u32 };
     }
 
     pub fn bind(&mut self, l: Label) -> Result<(), EncError> {
-        let off = self.offset();
         let i = l.id as usize;
-        if i >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
-        match self.labels.as_slice()[i] {
-            Option.Some(_) => { return Result.Err(EncError.LabelRebound(l)); }
-            Option.None => { self.labels.as_mut_slice()[i] = Option.Some(off); }
-        }
+        if i >= self.bound.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        if self.bound[i] != UNBOUND { return Result.Err(EncError.LabelRebound(l)); }
+        self.bound[i] = self.offset();
+        self.after[i] = Bound.{ jumps: self.jumps.len() as% u32, pads: self.pads.len() as% u32 };
         return Result.Ok(());
     }
 
     // The bound offset of a label, in the buffer before `finish` shortens jumps.
     pub fn label_offset(&self, l: Label) -> Option<u32> {
         let i = l.id as usize;
-        if i >= self.labels.len() { return Option.None; }
-        return self.labels.as_slice()[i];
+        if i >= self.bound.len() || self.bound[i] == UNBOUND { return Option.None; }
+        return Option.Some(self.bound[i]);
     }
 
     // Starts a line-table row at the current offset; a row already at this offset is replaced.
@@ -634,20 +657,32 @@ impl Asm {
         self.lines.push(row);
     }
 
+    fn room(&mut self, more: usize) {
+        if self.n + more > self.buf.len() { self.buf.resize(cmp.max(cmp.max(2 * self.buf.len(), self.n + more), 256), 0); }
+    }
+
     // Appends raw bytes.
     pub fn raw(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
+        self.room(b.len());
+        self.buf.as_mut_slice()[self.n..self.n + b.len()].copy_from(b);
+        self.n = self.n + b.len();
     }
 
     pub fn put(&mut self, b: u8) {
-        self.buf.push(b);
+        self.room(1);
+        self.buf[self.n] = b;
+        self.n = self.n + 1;
+    }
+
+    fn word(&mut self, w: u64, n: usize) {
+        self.room(16);
+        u64x2.splat(w).bitcast::<u8x16>().store(self.buf.as_mut_slice(), self.n);
+        self.n = self.n + n;
     }
 
     // The low `n` bytes of v, little-endian.
     pub fn put_le(&mut self, v: i64, n: u8) {
-        for k in 0..n {
-            self.buf.push((v >> ((k as i64) * 8)) as% u8);
-        }
+        self.word(v as% u64, n as usize);
     }
 
     // Pads with `nop`s (0x90) to a multiple of `n`, a power of two up to 4096.
@@ -663,16 +698,14 @@ impl Asm {
         }
         let at = self.offset();
         let b = base % n;
-        while ((b as usize) + self.buf.len()) % (n as usize) != 0 {
-            self.buf.push(0x90);
-        }
+        while ((b as usize) + self.n) % (n as usize) != 0 { self.put(0x90); }
         // `finish` redoes the padding where shorter jumps before it move it
         if n > 1 { self.pads.push(Pad.{ at: at, n: self.offset() - at, to: n, base: b }); }
         return Result.Ok(());
     }
 
     pub fn check_label(&self, l: Label) -> Result<(), EncError> {
-        if l.id as usize >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        if l.id as usize >= self.bound.len() { return Result.Err(EncError.UnknownLabel(l)); }
         return Result.Ok(());
     }
 
@@ -690,15 +723,13 @@ impl Asm {
         match c {
             Option.Some(k) => {
                 self.jumps.push(Jump.{ at: at, label: l, cc: k.code() });
-                self.put(0x0f);
-                self.put(0x80 + k.code());
+                self.word(0x0f | ((0x80 + k.code()) as u64 << 8), 6);
             }
             Option.None => {
                 self.jumps.push(Jump.{ at: at, label: l, cc: JMP });
-                self.put(0xe9);
+                self.word(0xe9, 5);
             }
         }
-        self.put_le(0, 4);
     }
 
     // A rel32 field to symbol s: a relocation.
@@ -726,239 +757,230 @@ impl Asm {
     }
 
     pub fn finish_at(self, mark: Option<Label>) -> Result<(FuncCode, u32), EncError> {
-        let Asm.{ buf, labels, fixups, jumps, pads, relocs, lines, vex_scalars: _, used: _ } = self;
-        if buf.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
-        let ls = labels.as_slice();
-        let fs = fixups.as_slice();
-        let js = jumps.as_slice();
+        let mut a = self;
+        return a.finish_after(FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<Reloc>.new(), lines: vec.Vec::<LineRow>.new() }, mark);
+    }
+
+    pub fn finish_after(&mut self, before: FuncCode, mark: Option<Label>) -> Result<(FuncCode, u32), EncError> {
+        if self.n > MAX_CODE { return Result.Err(EncError.TooLarge); }
+        let old = &self.buf.as_slice()[0..self.n];
+        let bound = self.bound.as_slice();
+        let fs = self.fixups.as_slice();
+        let js = self.jumps.as_slice();
+        let ps = self.pads.as_slice();
         // the error names the label of the first field or jump in the buffer that reads an
         // unbound one
         let mut miss_at: u32 = 0xffff_ffff;
         let mut miss = Label.{ id: 0 };
         for k in 0..fs.len() {
-            if ls[fs[k].label.id as usize].is_none() && fs[k].at < miss_at {
+            if bound[fs[k].label.id as usize] == UNBOUND && fs[k].at < miss_at {
                 miss_at = fs[k].at;
                 miss = fs[k].label;
             }
         }
         for k in 0..js.len() {
-            if ls[js[k].label.id as usize].is_none() && js[k].at < miss_at {
+            if bound[js[k].label.id as usize] == UNBOUND && js[k].at < miss_at {
                 miss_at = js[k].at;
                 miss = js[k].label;
             }
         }
         if miss_at != 0xffff_ffff { return Result.Err(EncError.LabelUnbound(miss)); }
-        let lay = Layout.relax(js, pads.as_slice(), ls);
-        let mut code = buf;
-        if lay.item.len() > 0 {
-            let moved = lay.rewrite(code.as_slice(), js, pads.as_slice())?;
-            code = moved;
-            if code.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
-        }
-        for k in 0..fs.len() {
-            let f = fs[k];
-            let at = lay.map(f.at);
-            let v = lay.map(bound(ls, f.label)) - (at + 4) + f.bias;
-            if v < -0x8000_0000 || v > 0x7fff_ffff { return Result.Err(EncError.TooLarge); }
-            let c = code.as_mut_slice();
-            for j in 0..4i64 {
-                c[(at + j) as% usize] = (v >> (j * 8)) as% u8;
+        let ls = Labels.{ bound: bound, after: self.after.as_slice(), pads: ps };
+        let lay = &mut self.layout;
+        lay.relax(js, ps, &ls);
+        let mut out = before;
+        let base = out.code.len();
+        lay.rewrite(old, js, ps, &ls, &mut out.code)?;
+        if out.code.len() - base > MAX_CODE { return Result.Err(EncError.TooLarge); }
+        {
+            let mut near: usize = 0;
+            let whole = out.code.len();
+            let c = &mut out.code.as_mut_slice()[base..whole];
+            for k in 0..fs.len() {
+                let f = fs[k];
+                let at = lay.moved(&mut near, f.at);
+                let v = lay.label(&ls, f.label.id) - (at + 4) + f.bias;
+                if v < -0x8000_0000 || v > 0x7fff_ffff { return Result.Err(EncError.TooLarge); }
+                for j in 0..4i64 { c[(at + j) as% usize] = (v >> (j * 8)) as% u8; }
             }
         }
-        let mut rs = relocs;
-        for k in 0..rs.len() {
-            let r = rs.as_slice()[k];
-            rs.as_mut_slice()[k] = Reloc.{ offset: lay.map(r.offset) as% u32, kind: r.kind, sym: r.sym, addend: r.addend };
+        let shift = base as% i64;
+        let mut near: usize = 0;
+        out.relocs.reserve(self.relocs.len());
+        for k in 0..self.relocs.len() {
+            let r = self.relocs[k];
+            out.relocs.push(Reloc.{ offset: (shift + lay.moved(&mut near, r.offset)) as% u32, kind: r.kind, sym: r.sym, addend: r.addend });
         }
         // a row whose code all went (a dropped jump, a pad that shrank to nothing) gives way to
         // the next one
-        let mut rows = vec.Vec::<LineRow>.with_capacity(lines.len());
-        for k in 0..lines.len() {
-            let r = lines.as_slice()[k];
-            let row = LineRow.{ offset: lay.map(r.offset) as% u32, file: r.file, line: r.line, column: r.column };
-            let n = rows.len();
-            if n > 0 && rows.as_slice()[n - 1].offset == row.offset {
-                rows.as_mut_slice()[n - 1] = row;
+        near = 0;
+        let first = out.lines.len();
+        out.lines.reserve(self.lines.len());
+        for k in 0..self.lines.len() {
+            let r = self.lines[k];
+            let row = LineRow.{ offset: (shift + lay.moved(&mut near, r.offset)) as% u32, file: r.file, line: r.line, column: r.column };
+            let n = out.lines.len();
+            if n > first && out.lines[n - 1].offset == row.offset {
+                out.lines[n - 1] = row;
             } else {
-                rows.push(row);
+                out.lines.push(row);
             }
         }
         let mut at: u32 = 0;
         match mark {
             Option.Some(l) => {
-                if ls[l.id as usize].is_none() { return Result.Err(EncError.LabelUnbound(l)); }
-                at = lay.map(bound(ls, l)) as% u32;
+                if bound[l.id as usize] == UNBOUND { return Result.Err(EncError.LabelUnbound(l)); }
+                at = lay.label(&ls, l.id) as% u32;
             }
             Option.None => {}
         }
-        return Result.Ok((FuncCode.{ code: code, relocs: rs, lines: rows }, at));
+        return Result.Ok((out, at));
     }
 
-    // The REX / VEX `X` and `B` bits of an r/m operand. Every encoding asks here first: the one
-    // check of a memory operand (an `rsp` index, a label of another buffer).
-    pub fn rm_xb(&self, rm: RmEnc) -> Result<(u8, u8), EncError> {
+    pub fn place(&self, reg: u8, rm: RmEnc, unit: i64) -> Result<Place, EncError> {
+        let reg3 = (reg & 7) << 3;
         match rm {
-            RmEnc.Reg(r) => { return Result.Ok((0u8, (r >> 3) & 1)); }
-            RmEnc.Mem(Mem.Sib.{ base, index, disp: _ }) => {
-                let mut x: u8 = 0;
+            RmEnc.Reg(r) => { return Result.Ok(Place.{ word: (0xc0 | reg3 | (r & 7)) as u64, n: 1, x: 0, b: (r >> 3) & 1, rip: Option.None, disp: 0 }); }
+            RmEnc.Mem(Mem.Sib.{ base, index, disp }) => {
                 match index {
-                    Option.Some((i, _)) => {
+                    Option.Some((i, s)) => {
                         if i.n == 4 { return Result.Err(EncError.Invalid("rsp cannot be an index register")); }
-                        x = (i.n >> 3) & 1;
+                        return Result.Ok(sib(reg3, base, Option.Some(i.n), s.sib_ss(), disp as i64, unit));
                     }
-                    Option.None => {}
+                    Option.None => { return Result.Ok(sib(reg3, base, Option.None, 0, disp as i64, unit)); }
                 }
-                return Result.Ok((x, base_bit(base)));
             }
-            RmEnc.Mem(Mem.Rip.{ target, disp: _ }) => {
+            RmEnc.Mem(Mem.Rip.{ target, disp }) => {
                 match target {
                     Target.Label(l) => { self.check_label(l)?; }
                     Target.Sym(_) => {}
                 }
-                return Result.Ok((0u8, 0u8));
+                return Result.Ok(Place.{ word: (reg3 | 5) as u64, n: 1, x: 0, b: 0, rip: Option.Some(target), disp: disp as i64 });
             }
-            RmEnc.Vsib.{ base, index, scale: _, disp: _ } => { return Result.Ok(((index >> 3) & 1, base_bit(base))); }
+            RmEnc.Vsib.{ base, index, scale, disp } => { return Result.Ok(sib(reg3, base, Option.Some(index), scale.sib_ss(), disp as i64, unit)); }
+        }
+    }
+
+    pub fn put_place(&mut self, head: u64, n: usize, p: &Place, trailing: u8) {
+        let m = p.n as usize;
+        if n + m <= 8 {
+            self.word(head | (p.word << (8 * n as% u64)), n + m);
+        } else {
+            self.word(head, n);
+            self.word(p.word, m);
+        }
+        match p.rip {
+            Option.Some(t) => {
+                // the field counts from the end of the instruction, `trailing` bytes after it
+                let bias = p.disp - (trailing as i64);
+                match t {
+                    Target.Label(l) => { self.rel32_label(l, bias); }
+                    Target.Sym(s) => { self.rel32_sym(s, bias - 4); }
+                }
+            }
+            Option.None => {}
         }
     }
 
     // `[pfx] [REX] opcode ModRM [SIB] [disp]`; the caller writes the immediate.
     pub fn enc(&mut self, e: Enc) -> Result<(), EncError> {
-        let (x, b) = self.rm_xb(e.rm)?;
+        let p = self.place(e.reg, e.rm, 1)?;
+        let mut w: u64 = 0;
+        let mut n: usize = 0;
         match e.pfx {
-            Option.Some(p) => { self.put(p); }
+            Option.Some(b) => {
+                w = b as u64;
+                n = 1;
+            }
             Option.None => {}
         }
-        let rex = 0x40u8 | (if e.w then 8u8 else 0u8) | (((e.reg >> 3) & 1) << 2) | (x << 1) | b;
-        if rex != 0x40 || e.rex8 { self.put(rex); }
-        if e.opc.n > 0 { self.put(e.opc.b0); }
-        if e.opc.n > 1 { self.put(e.opc.b1); }
-        if e.opc.n > 2 { self.put(e.opc.b2); }
-        self.emit_modrm(e.reg, e.rm, e.trailing);
+        let rex = 0x40u8 | (if e.w then 8u8 else 0u8) | (((e.reg >> 3) & 1) << 2) | (p.x << 1) | p.b;
+        if rex != 0x40 || e.rex8 {
+            w = w | (rex as u64 << (8 * n as% u64));
+            n = n + 1;
+        }
+        w = w | (e.opc.code as u64 << (8 * n as% u64));
+        self.put_place(w, n + e.opc.n as usize, &p, e.trailing);
         return Result.Ok(());
     }
 
     // `C5 | C4` prefix, opcode, ModRM operand: the 2-byte prefix when it can express the
     // instruction (map 0F, W0, no X or B bit).
     pub fn vex(&mut self, v: Vex) -> Result<(), EncError> {
-        let (x, b) = self.rm_xb(v.rm)?;
+        let p = self.place(v.reg, v.rm, 1)?;
         let r = (v.reg >> 3) & 1;
         let l: u8 = if v.l256 then 1 else 0;
         let vv = ~v.vvvv & 15;
         let pp = v.pp.bits();
         let m = v.map.bits();
-        if m == 1 && !v.w && x == 0 && b == 0 {
-            self.put(0xc5);
-            self.put(((r ^ 1) << 7) | (vv << 3) | (l << 2) | pp);
+        if m == 1 && !v.w && p.x == 0 && p.b == 0 {
+            let b1 = ((r ^ 1) << 7) | (vv << 3) | (l << 2) | pp;
+            self.put_place(0xc5 | (b1 as u64 << 8) | (v.opc as u64 << 16), 3, &p, v.trailing);
         } else {
-            self.put(0xc4);
-            self.put(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | m);
-            self.put((if v.w then 0x80u8 else 0u8) | (vv << 3) | (l << 2) | pp);
+            let b1 = ((r ^ 1) << 7) | ((p.x ^ 1) << 6) | ((p.b ^ 1) << 5) | m;
+            let b2 = (if v.w then 0x80u8 else 0u8) | (vv << 3) | (l << 2) | pp;
+            self.put_place(0xc4 | (b1 as u64 << 8) | (b2 as u64 << 16) | (v.opc as u64 << 24), 4, &p, v.trailing);
         }
-        self.put(v.opc);
-        self.emit_modrm(v.reg, v.rm, v.trailing);
         return Result.Ok(());
     }
+}
 
-    // ModRM, SIB, and displacement for `reg` and `rm` (checked by `rm_xb`); `trailing` is the
-    // number of immediate bytes that follow.
-    pub fn emit_modrm(&mut self, reg: u8, rm: RmEnc, trailing: u8) {
-        self.emit_modrm_scaled(reg, rm, trailing, 1);
-    }
+pub struct Place {
+    word: u64,
+    n: u8,
+    pub x: u8,
+    pub b: u8,
+    rip: Option<Target>,
+    disp: i64,
+}
 
-    // `emit_modrm` where a one-byte displacement counts units of `n` bytes (EVEX `disp8 * N`).
-    pub fn emit_modrm_scaled(&mut self, reg: u8, rm: RmEnc, trailing: u8, n: i32) {
-        let reg3 = (reg & 7) << 3;
-        match rm {
-            RmEnc.Reg(r) => { self.put(0xc0 | reg3 | (r & 7)); }
-            RmEnc.Mem(Mem.Sib.{ base, index, disp }) => {
-                let ix = match index {
-                    Option.Some((i, s)) => Option.Some((i.n, s.sib_ss())),
-                    Option.None => Option.None,
-                };
-                self.emit_sib(reg3, base, ix, disp, n);
-            }
-            RmEnc.Vsib.{ base, index, scale, disp } => { self.emit_sib(reg3, base, Option.Some((index, scale.sib_ss())), disp, n); }
-            RmEnc.Mem(Mem.Rip.{ target, disp }) => {
-                self.put(reg3 | 5);
-                // the field counts from the end of the instruction, `trailing` bytes after it
-                let bias = (disp as i64) - (trailing as i64);
-                match target {
-                    Target.Label(l) => { self.rel32_label(l, bias); }
-                    Target.Sym(s) => { self.rel32_sym(s, bias - 4); }
-                }
-            }
+// A base of number 4 (`rsp`, `r12`) needs a SIB byte; one of number 5 (`rbp`, `r13`) has no
+// form without a displacement, so a zero one is written as disp8. `index` is the register
+// number and the scale field in place (`Scale.sib_ss`).
+fn sib(reg3: u8, base: Option<Gpr>, index: Option<u8>, ss: u8, disp: i64, unit: i64) -> Place {
+    let mut x: u8 = 0;
+    let mut ix: u8 = 0x20;
+    let mut indexed = false;
+    match index {
+        Option.Some(i) => {
+            x = (i >> 3) & 1;
+            ix = ss | ((i & 7) << 3);
+            indexed = true;
         }
+        Option.None => {}
     }
-
-    // A base of number 4 (`rsp`, `r12`) needs a SIB byte; one of number 5 (`rbp`, `r13`) has no
-    // form without a displacement, so a zero one is written as disp8. `index` is the register
-    // number and the scale field in place (`Scale.sib_ss`).
-    fn emit_sib(&mut self, reg3: u8, base: Option<Gpr>, index: Option<(u8, u8)>, disp: i32, n: i32) {
-        let d = disp as i64;
-        match base {
-            Option.None => {
-                let sib = match index {
-                    Option.Some((i, s)) => s | ((i & 7) << 3) | 5,
-                    Option.None => 0x25u8,
-                };
-                self.put(reg3 | 4);
-                self.put(sib);
-                self.put_le(d, 4);
+    match base {
+        Option.None => {
+            let d = (disp as% u32) as u64;
+            return Place.{ word: (reg3 | 4) as u64 | ((ix | 5) as u64 << 8) | (d << 16), n: 6, x: x, b: 0, rip: Option.None, disp: 0 };
+        }
+        Option.Some(g) => {
+            let b3 = g.n & 7;
+            let u = if unit > 1 then unit else 1i64;
+            let md: u8 = if disp == 0 && b3 != 5 then 0 else if disp % u == 0 && fits_i8(disp / u) then 1 else 2;
+            let mut w = ((md << 6) | reg3) as u64;
+            let mut n: u8 = 1;
+            if indexed || b3 == 4 {
+                w = w | 4 | ((ix | b3) as u64 << 8);
+                n = 2;
+            } else {
+                w = w | b3 as u64;
             }
-            Option.Some(bg) => {
-                let unit: i64 = if n > 1 then n as i64 else 1;
-                let b3 = bg.n & 7;
-                let md: u8 = if d == 0 && b3 != 5 then 0 else if d % unit == 0 && fits_i8(d / unit) then 1 else 2;
-                match index {
-                    Option.Some((i, s)) => {
-                        self.put((md << 6) | reg3 | 4);
-                        self.put(s | ((i & 7) << 3) | b3);
-                    }
-                    Option.None => {
-                        if b3 == 4 {
-                            self.put((md << 6) | reg3 | 4);
-                            self.put(0x20 | b3);
-                        } else {
-                            self.put((md << 6) | reg3 | b3);
-                        }
-                    }
-                }
-                if md == 1 { self.put_le(d / unit, 1); }
-                if md == 2 { self.put_le(d, 4); }
-            }
+            let d = if md == 1 then ((disp / u) as% u8) as u64 else if md == 2 then (disp as% u32) as u64 else 0u64;
+            return Place.{ word: w | (d << (8 * n as u64)), n: n + (if md == 1 then 1 else if md == 2 then 4 else 0u8), x: x, b: (g.n >> 3) & 1, rip: Option.None, disp: 0 };
         }
     }
 }
 
-// The offset label l is bound to (`finish` checked that it is bound).
-fn bound(ls: &[Option<u32>], l: Label) -> u32 {
-    return match ls[l.id as usize] {
-        Option.Some(t) => t,
-        Option.None => 0u32,
-    };
+view struct Labels {
+    bound: &[u32],
+    after: &[Bound],
+    pads: &[Pad],
 }
 
 // The most `jmp`s a jump is threaded through.
 const HOPS: u32 = 8;
 
-// The index of the jump that starts at old offset o, `js.len()` for none.
-fn jump_at(js: &[Jump], o: u32) -> usize {
-    let mut lo: usize = 0;
-    let mut hi = js.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if js[mid].at < o {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return if lo < js.len() && js[lo].at == o then lo else js.len();
-}
-
-// Where `finish` places the code: the jumps and pads merged in buffer order, the target and
-// form of each jump, and after each item the shift (new offset minus old) of the code that
-// follows it.
 struct Layout {
     item: vec.Vec<u32>,
     // Per item: 2 * offset + 1 for a jump, 2 * offset for a pad. An old offset o lies after the
@@ -966,9 +988,8 @@ struct Layout {
     // or before it (what is bound where a pad starts goes after the pad).
     key: vec.Vec<u64>,
     shift: vec.Vec<i64>,
-    // per jump: the old offset it goes to, and its bytes: 0 (none), rel8, or rel32
     to: vec.Vec<u32>,
-    len: vec.Vec<i64>,
+    len: vec.Vec<u8>,
 }
 
 impl Layout {
@@ -978,111 +999,114 @@ impl Layout {
     // items and widens to rel32 each rel8 jump whose displacement does not fit; passes repeat
     // until one widens none. A jump only ever grows, so this ends after at most one pass per
     // jump, and the result depends on the code alone.
-    fn relax(js: &[Jump], ps: &[Pad], ls: &[Option<u32>]) -> Layout {
-        let n = js.len() + ps.len();
-        let mut lay = Layout.{
-            item: vec.Vec::<u32>.with_capacity(n),
-            key: vec.Vec::<u64>.with_capacity(n),
-            shift: vec.Vec::<i64>.filled(n, 0),
-            to: vec.Vec::<u32>.with_capacity(js.len()),
-            len: vec.Vec::<i64>.with_capacity(js.len()),
-        };
+    fn relax(&mut self, js: &[Jump], ps: &[Pad], ls: &Labels) {
+        self.item.clear();
+        self.key.clear();
+        self.shift.clear();
+        self.to.clear();
+        self.len.clear();
+        let bound = ls.bound;
+        let after = ls.after;
         for k in 0..js.len() {
-            let end = (js[k].at as i64) + long_len(js[k].cc);
-            let mut t = bound(ls, js[k].label);
-            if (t as i64) != end {
+            let end = js[k].at + long_len(js[k].cc) as% u32;
+            let mut l = js[k].label.id as usize;
+            if bound[l] != end {
                 for _h in 0..HOPS {
-                    let q = jump_at(js, t);
-                    if q >= js.len() || q == k || js[q].cc != JMP { break; }
-                    t = bound(ls, js[q].label);
+                    let q = after[l].jumps as usize;
+                    if q >= js.len() || js[q].at != bound[l] || q == k || js[q].cc != JMP { break; }
+                    l = js[q].label.id as usize;
                 }
             }
-            lay.to.push(t);
-            lay.len.push(if (t as i64) == end then 0i64 else SHORT_LEN);
+            self.to.push(l as% u32);
+            self.len.push(if bound[l] == end then 0 else SHORT_LEN);
         }
+        let n = js.len() + ps.len();
         let mut a: usize = 0;
         let mut b: usize = 0;
         while a < js.len() || b < ps.len() {
             let ka = if a < js.len() then 2 * (js[a].at as u64) + 1 else 0xffff_ffff_ffff_ffffu64;
             let kb = if b < ps.len() then 2 * (ps[b].at as u64) else 0xffff_ffff_ffff_ffffu64;
             if kb < ka {
-                lay.item.push(PAD | (b as% u32));
-                lay.key.push(kb);
+                self.item.push(PAD | (b as% u32));
+                self.key.push(kb);
                 b = b + 1;
             } else {
-                lay.item.push(a as% u32);
-                lay.key.push(ka);
+                self.item.push(a as% u32);
+                self.key.push(ka);
                 a = a + 1;
             }
         }
+        self.shift.resize(n, 0);
         loop {
-            lay.place(js, ps);
+            self.place(js, ps);
             let mut grew = false;
+            let mut before: i64 = 0;
             for i in 0..n {
-                let it = lay.item.as_slice()[i];
-                if it & PAD != 0 || lay.len.as_slice()[it as usize] != SHORT_LEN { continue; }
+                let it = self.item[i];
+                let start = before;
+                before = self.shift[i];
+                if it & PAD != 0 || self.len[it as usize] != SHORT_LEN { continue; }
                 let j = js[it as usize];
-                let at = lay.start(i, j.at);
-                if !fits_i8(lay.map(lay.to.as_slice()[it as usize]) - (at + SHORT_LEN)) {
-                    lay.len.as_mut_slice()[it as usize] = long_len(j.cc);
+                if !fits_i8(self.label(ls, self.to[it as usize]) - (j.at as i64 + start + SHORT_LEN as i64)) {
+                    self.len[it as usize] = long_len(j.cc);
                     grew = true;
                 }
             }
-            if !grew { return lay; }
+            if !grew { return; }
         }
     }
 
     // The shifts of the current forms.
     fn place(&mut self, js: &[Jump], ps: &[Pad]) {
         let mut d: i64 = 0;
-        for i in 0..self.item.len() {
-            let it = self.item.as_slice()[i];
+        let len = self.len.as_slice();
+        let item = self.item.as_slice();
+        let shift = self.shift.as_mut_slice();
+        for i in 0..item.len() {
+            let it = item[i];
             if it & PAD != 0 {
                 let p = ps[(it & ~PAD) as usize];
                 let to = p.to as i64;
                 let at = (p.at as i64) + d + (p.base as i64);
                 d = d + (to - at % to) % to - (p.n as i64);
             } else {
-                d = d + self.len.as_slice()[it as usize] - long_len(js[it as usize].cc);
+                d = d + len[it as usize] as i64 - long_len(js[it as usize].cc) as i64;
             }
-            self.shift.as_mut_slice()[i] = d;
+            shift[i] = d;
         }
     }
 
-    // The new offset of item i, which starts at old offset at.
-    fn start(&self, i: usize, at: u32) -> i64 {
-        return (at as i64) + (if i == 0 then 0i64 else self.shift.as_slice()[i - 1]);
+    fn label(&self, ls: &Labels, l: u32) -> i64 {
+        let o = ls.bound[l as usize];
+        let a = ls.after[l as usize];
+        let mut k = a.pads as usize;
+        while k < ls.pads.len() && ls.pads[k].at <= o { k = k + 1; }
+        let i = a.jumps as usize + k;
+        return (o as i64) + (if i == 0 then 0i64 else self.shift[i - 1]);
     }
 
-    // The new offset of old offset o.
-    fn map(&self, o: u32) -> i64 {
+    fn moved(&self, near: &mut usize, o: u32) -> i64 {
         let q = 2 * (o as u64) + 1;
-        let ks = self.key.as_slice();
-        let mut lo: usize = 0;
-        let mut hi = ks.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if ks[mid] < q {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return (o as i64) + (if lo == 0 then 0i64 else self.shift.as_slice()[lo - 1]);
+        let key = self.key.as_slice();
+        let mut i = *near;
+        while i < key.len() && key[i] < q { i = i + 1; }
+        *near = i;
+        return (o as i64) + (if i == 0 then 0i64 else self.shift[i - 1]);
     }
 
     // The code of `old` in this layout: each jump in its form, each pad redone.
-    fn rewrite(&self, old: &[u8], js: &[Jump], ps: &[Pad]) -> Result<vec.Vec<u8>, EncError> {
+    fn rewrite(&self, old: &[u8], js: &[Jump], ps: &[Pad], ls: &Labels, out: &mut vec.Vec<u8>) -> Result<(), EncError> {
         let n = self.item.len();
-        let end = (old.len() as% i64) + (if n == 0 then 0i64 else self.shift.as_slice()[n - 1]);
-        let mut out = vec.Vec::<u8>.with_capacity(end as% usize);
+        let end = (old.len() as% i64) + (if n == 0 then 0i64 else self.shift[n - 1]);
+        let base = out.len();
+        out.reserve(end as% usize);
         let mut src: usize = 0;
         for i in 0..n {
-            let it = self.item.as_slice()[i];
+            let it = self.item[i];
             if it & PAD != 0 {
                 let p = ps[(it & ~PAD) as usize];
                 out.extend_from_slice(&old[src..(p.at as usize)]);
-                while ((p.base as usize) + out.len()) % (p.to as usize) != 0 {
+                while ((p.base as usize) + out.len() - base) % (p.to as usize) != 0 {
                     out.push(0x90);
                 }
                 src = (p.at + p.n) as usize;
@@ -1090,35 +1114,26 @@ impl Layout {
             }
             let j = js[it as usize];
             out.extend_from_slice(&old[src..(j.at as usize)]);
-            let at = out.len() as% i64;
-            let t = self.map(self.to.as_slice()[it as usize]);
-            let len = self.len.as_slice()[it as usize];
-            if len == long_len(j.cc) {
-                if j.cc == JMP {
-                    out.push(0xe9);
-                } else {
-                    out.push(0x0f);
-                    out.push(0x80 + j.cc);
-                }
-                let v = t - (at + long_len(j.cc));
-                if v < -0x8000_0000 || v > 0x7fff_ffff { return Result.Err(EncError.TooLarge); }
-                for k in 0..4i64 {
-                    out.push((v >> (k * 8)) as% u8);
-                }
-            } else if len == SHORT_LEN {
+            let at = (out.len() - base) as% i64;
+            let len = self.len[it as usize];
+            src = (j.at as usize) + (long_len(j.cc) as usize);
+            if len == 0 { continue; }
+            let v = self.label(ls, self.to[it as usize]) - (at + len as i64);
+            if len == SHORT_LEN {
                 out.push(if j.cc == JMP then 0xebu8 else 0x70u8 + j.cc);
-                out.push((t - (at + SHORT_LEN)) as% u8);
+                out.push(v as% u8);
+                continue;
             }
-            src = (j.at as usize) + (long_len(j.cc) as% usize);
+            if j.cc == JMP {
+                out.push(0xe9);
+            } else {
+                out.push(0x0f);
+                out.push(0x80 + j.cc);
+            }
+            if v < -0x8000_0000 || v > 0x7fff_ffff { return Result.Err(EncError.TooLarge); }
+            for k in 0..4i64 { out.push((v >> (k * 8)) as% u8); }
         }
         out.extend_from_slice(&old[src..old.len()]);
-        return Result.Ok(out);
+        return Result.Ok(());
     }
-}
-
-fn base_bit(base: Option<Gpr>) -> u8 {
-    return match base {
-        Option.Some(r) => (r.n >> 3) & 1,
-        Option.None => 0u8,
-    };
 }

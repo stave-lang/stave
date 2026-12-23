@@ -20,6 +20,13 @@ const CORE: &str = "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> 
 // The number of the gates' diagnostics for program main_src on target `target`, and their
 // messages, one per line.
 fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
+    let (n, m) = messages_in(main_src, target, false);
+    let (n2, m2) = messages_in(main_src, target, true);
+    debug.assert(n == n2 && m.as_slice().eq(m2.as_slice()), "an item the walk skips has no report");
+    return (n, m);
+}
+
+fn messages_in(main_src: &str, target: &str, every: bool) -> (usize, vec.Vec<u8>) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -35,7 +42,7 @@ fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
     let mut c = Option.Some(tc);
-    gates.check(&mut d, &mut sg, &mut c, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    gates.check_in(&mut d, &mut sg, &mut c, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, x86, 0, false, base, every);
     return (d.len(), test_kit.messages(&d));
 }
 
@@ -95,6 +102,25 @@ test fn turbofish_where_the_callee_lowers_it() {
     let ms = m.as_slice();
     debug.assert(n == 2, "only `id::<i64x16>` and the path `i64x16.splat`");
     debug.assert(test_kit.has(ms, "`i64x16` is 1024 bits wide") && !test_kit.has(ms, "f32x32") && !test_kit.has(ms, "u8x32"), "a closure local, a non-generic fn, a wrong count, a built-in without params, a const param, a vector as a bound or an impl's trait lower no type");
+}
+
+const BY_ITEM: &str = "type A = f32x32;\nstruct P<T> {\n    v: T,\n}\ntrait Tr {\n    fn m(&self, a: A) -> u32 needs(fma);\n    fn n(&self, a: A) -> u32;\n}\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn quiet(a: A) -> A {\n    return id::<A>(a);\n}\nfn by_alias(a: A) needs(fma) {\n}\nfn by_ret(n: u32) -> P<A> needs(fma) {\n    return id::<P<A>>(P.{ v: id::<A>(A.splat(0.0)) });\n}\nfn inner(n: u32) needs(fma) {\n    let k = fn(p: A) { let j = fn(q: P<A>) { }; };\n}\nstruct S {\n    n: u32,\n}\nimpl S {\n    fn plain(&self, a: A) {\n    }\n    fn gated(&self, a: A) needs(fma) {\n    }\n    fn after(&self) {\n        let k = fn(p: A) { };\n    }\n}\nconst N: u32 = 3;\nfn main() {}\n";
+
+test fn features_without_a_wide_name() {
+    let (n, m) = gate_messages(BY_ITEM, "x86_64-linux");
+    debug.assert(n == 6, "the alias, a param, a return type, a closure and the closure in it, a method between two without features; not a trait method, whose `needs` is refused");
+    debug.assert(test_kit.has(m.as_slice(), "`f32x32` is 1024 bits wide, the target allows at most 512\n"), "E0702 where a signature has features and where the alias writes the name");
+    let (n4, _) = gate_messages(BY_ITEM, "x86_64-linux-v4");
+    debug.assert(n4 == n, "no target holds 1024 bits");
+}
+
+const NO_FEATURES: &str = "fn id<T>(x: T) -> T {\n    return x;\n}\nfn before() {\n}\nfn arg() {\n    let a = id::<Option<f32x32>>(Option.None);\n}\nfn between() {\n}\nfn param(c: fn(u32x32) -> u32) {\n}\nfn ret() -> Option<i64x16> {\n    return Option.None;\n}\nfn closure() {\n    let k = fn(p: i32x32) { let j = fn() { let m = u16x64.splat(0); }; };\n}\nconst W: usize = size_of::<f64x16>();\nstatic Z: u32 = 0;\nfn main() {}\n";
+
+test fn wide_names_in_some_items() {
+    let (n, m) = gate_messages(NO_FEATURES, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(n == 6, "a turbofish, a fn type's param, a return type, a closure's param, a path head in a closure, a const's turbofish");
+    debug.assert(test_kit.has(ms, "`f32x32`") && test_kit.has(ms, "`u32x32`") && test_kit.has(ms, "`i64x16`") && test_kit.has(ms, "`i32x32`") && test_kit.has(ms, "`u16x64`") && test_kit.has(ms, "`f64x16`"), "each name once");
 }
 
 test fn width_and_feature_rules() {

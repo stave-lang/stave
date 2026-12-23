@@ -6,7 +6,6 @@
 import diag;
 import diag_kinds;
 import diag_out;
-import diag_reg;
 import dump;
 import kinds;
 import sigs;
@@ -207,4 +206,20 @@ test fn copy_checks_and_bucketed_impl_overlap_ordering() {
     let tr2_t = o.at(0, "impl<T> Tr2 for T {}", 0);
     debug.assert(roles.as_slice()[0] == tr_s0 && roles.as_slice()[1] == tr_s0, "concrete-before-wild preserves earliest concrete role");
     debug.assert(roles.as_slice()[2] == tr2_t && roles.as_slice()[3] == tr2_t, "wild-before-concrete preserves earliest wild role");
+}
+
+test fn layouts_alone_are_those_of_the_whole_table() {
+    let o = program(MAIN, CORE);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let whole = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut sg2 = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let laid = kinds.build_laid(&mut sg2, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    debug.assert(sg.const_drop.as_slice().eq(sg2.const_drop.as_slice()), "the drop glue of the consts");
+    let (a, b) = kinds.sizes(&whole, order.as_slice(), sg2.cx.tab.len(), 7);
+    let (c, d) = kinds.sizes(&laid, order.as_slice(), sg2.cx.tab.len(), 7);
+    debug.assert(a.as_slice().eq(c.as_slice()) && b.as_slice().eq(d.as_slice()), "sizes and alignments");
+    for k in 0..order.len() {
+        debug.assert(has(&whole, k, kinds.K_DROP) == has(&laid, k, kinds.K_DROP), "drop glue");
+    }
 }

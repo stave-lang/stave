@@ -1044,3 +1044,48 @@ test fn avx_bit_matches_the_feature_table() {
     a.note(asm.F_AVX);
     debug.assert(a.features() == 3, "avx implies sse42");
 }
+
+fn word_at(code: &[u8], at: usize) -> u32 {
+    let mut v: u32 = 0;
+    for k in 0..4usize { v = v | (code[at + k] as u32 << (8 * k as% u32)); }
+    return v;
+}
+
+fn labels_find_their_marks(seed: u64, n: usize, only_constants: bool) {
+    let mut r = seed;
+    let mut a = asm.Asm.new();
+    let mut ls = vec.Vec::<asm.Label>.new();
+    for _ in 0..n { ls.push(a.new_label()); }
+    for k in 0..n { a.rel32_label(ls[k], 0); }
+    for k in 0..n {
+        r = r *% 6364136223846793005 +% 1442695040888963407;
+        let pick = if only_constants then 0u64 else (r >> 40) % 8;
+        let to = [1u32, 2, 4, 16, 32, 64][(r >> 20) as usize % 6];
+        if pick == 1 { a.jump_label(Option.None, ls[(r >> 7) as usize % n]); }
+        if pick == 2 { a.jump_label(Option.Some(asm.Cond.E), ls[(r >> 7) as usize % n]); }
+        if pick == 0 || pick == 3 || pick == 4 { let _ = a.align_at(if only_constants then 16 else to, 0); }
+        if pick == 4 || pick == 5 { let _ = a.align_at(32, 0); }
+        debug.assert(a.bind(ls[k]).is_ok(), "a new label");
+        let mark = 0x9100_0000u32 | k as% u32;
+        a.raw(&[mark as% u8, (mark >> 8) as% u8, (mark >> 16) as% u8, (mark >> 24) as% u8]);
+        if only_constants { a.raw(&[0u8; 12]); }
+        if pick == 6 { a.raw(&[7u8; 90]); }
+    }
+    let c = a.finish().unwrap();
+    let code = c.code.as_slice();
+    for k in 0..n {
+        let at = 4 * k;
+        let to = at + 4 + word_at(code, at) as usize;
+        debug.assert(to + 4 <= code.len() && word_at(code, to) == 0x9100_0000 | k as% u32, "the field reads its mark");
+    }
+}
+
+test fn labels_beside_jumps_and_pads_find_their_marks() {
+    for s in 0u64..40 { labels_find_their_marks(s, 1 + s as usize * 7, false); }
+    labels_find_their_marks(1, 1500, false);
+}
+
+test fn labels_of_many_aligned_constants_find_their_marks() {
+    labels_find_their_marks(1, 1, true);
+    labels_find_their_marks(1, 9000, true);
+}

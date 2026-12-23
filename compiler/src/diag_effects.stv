@@ -16,6 +16,7 @@ import effects_ir;
 import files;
 import fix_spans;
 import generated.node_kinds;
+import inst;
 import intern;
 import items;
 import lex;
@@ -157,6 +158,7 @@ pub fn check(
     d: &mut diag.Diags,
     cg: &callgraph.Graph,
     ce: &cg_ext.CgExt,
+    callers: &cg_flow.Callers,
     pl: &effects_ir.Plan,
     sets: &effects.EffectSets,
     sg: &sigs.Sigs,
@@ -171,7 +173,6 @@ pub fn check(
     let nn = cg.nodes();
     let cl_idx = effects.cl_index_table(cg);
     let mut lost = false;
-    let (ilo, src) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
 
     let mut seen_path = ragged.Ragged::<u8>.new();
     let mut seen_mask = vec.Vec::<u8>.new();
@@ -247,8 +248,9 @@ pub fn check(
                 ps = cs;
                 pz = cz;
                 if cg.args(node).len() > 0 {
-                    for pi in ilo.as_slice()[node as usize] as usize..ilo.as_slice()[node as usize + 1] as usize {
-                        let caller = src.as_slice()[pi];
+                    let preds = callers.of(node);
+                    for pi in 0..preds.len() {
+                        let caller = preds[pi];
                         let (eok, ei) = cg_flow.edge_slot(cg, caller, node);
                         if eok && ce.e_kind.as_slice()[ei] != cg_ext.EK_MEMBER {
                             if !site_known(cg.site.as_slice()[ei]) { unknown = true; }
@@ -356,9 +358,7 @@ pub fn purity(
     let nn = cg.nodes();
     let impure = effects.E_IO | effects.E_LOCK | effects.E_BLOCK;
     let cl_idx = effects.cl_index_table(cg);
-    let mut seen_f = vec.Vec::<u32>.new();
-    let mut seen_s = vec.Vec::<u32>.new();
-    let mut seen_m = vec.Vec::<u8>.new();
+    let mut seen = umap.Map.new();
     let mut callee = vec.Vec::<u8>.new();
     let mut at = vec.Vec::<u8>.new();
 
@@ -381,17 +381,9 @@ pub fn purity(
             for bit in 0..8usize {
                 let e_mask = (1u32 << (bit as% u32)) as% u8;
                 if (have & e_mask) == 0 { continue; }
-                let mut dup = false;
-                for si in 0..seen_m.len() {
-                    if seen_f.as_slice()[si] == sf && seen_s.as_slice()[si] == ss && seen_m.as_slice()[si] == e_mask {
-                        dup = true;
-                        break;
-                    }
-                }
-                if dup { continue; }
-                seen_f.push(sf);
-                seen_s.push(ss);
-                seen_m.push(e_mask);
+                let bits = seen.insert(search.pair(sf, ss), 0);
+                if bits & e_mask as u32 != 0 { continue; }
+                seen.set(search.pair(sf, ss), bits | e_mask as u32);
 
                 let (fnd, end_raw, _, chain_raw) = sets.chain_end(cg, ce, to, e_mask);
                 let end_node = if fnd then end_raw else to;
@@ -427,6 +419,7 @@ pub fn shared_statics(
     d: &mut diag.Diags,
     cg: &callgraph.Graph,
     ce: &cg_ext.CgExt,
+    callers: &cg_flow.Callers,
     sg: &mut sigs.Sigs,
     ds: &decls.Decls,
     md: &modules.Modules,
@@ -489,7 +482,6 @@ pub fn shared_statics(
         }
     }
 
-    let (ilo, src) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
     let mut reach = col.filled(nn, false);
     let mut work = vec.Vec::<u32>.new();
     for i in 0..nn {
@@ -501,8 +493,9 @@ pub fn shared_statics(
     while work.len() > 0 {
         let u = work.as_slice()[work.len() - 1] as usize;
         work.truncate(work.len() - 1);
-        for pi in ilo.as_slice()[u] as usize..ilo.as_slice()[u + 1] as usize {
-            let p = src.as_slice()[pi] as usize;
+        let preds = callers.of(u as% u32);
+        for pi in 0..preds.len() {
+            let p = preds[pi] as usize;
             if p < nn && !reach.as_slice()[p] {
                 reach.as_mut_slice()[p] = true;
                 work.push(p as% u32);
@@ -511,8 +504,7 @@ pub fn shared_statics(
     }
 
     let cl_idx = effects.cl_index_table(cg);
-    let mut seen_f = vec.Vec::<u32>.new();
-    let mut seen_s = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
     let mut callee = vec.Vec::<u8>.new();
     let mut at = vec.Vec::<u8>.new();
     let mut sname = vec.Vec::<u8>.new();
@@ -537,16 +529,8 @@ pub fn shared_statics(
             let to = cg.to.as_slice()[ei];
             if (to as usize) >= nn || !reach.as_slice()[to as usize] { continue; }
             let (sf, ss, sz) = safe_tok_span(lx, set, t, stok);
-            let mut dup = false;
-            for si in 0..seen_f.len() {
-                if seen_f.as_slice()[si] == sf && seen_s.as_slice()[si] == ss {
-                    dup = true;
-                    break;
-                }
-            }
-            if dup { continue; }
-            seen_f.push(sf);
-            seen_s.push(ss);
+            if seen.get(search.pair(sf, ss)) != NONE { continue; }
+            let _ = seen.insert(search.pair(sf, ss), 0);
 
             queue.clear();
             bfs_vis.as_mut_slice()[to as usize] = true;
@@ -652,6 +636,17 @@ pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.
     }
 }
 
+fn kinds_of(lo: &Option<lw.Lower>, bk: &Option<bkinds.BKinds>) -> Option<&bkinds.BKinds> from lo + bk {
+    match bk {
+        Option.Some(b) => { return Option.Some(b); }
+        Option.None => {}
+    }
+    match lo {
+        Option.Some(l) => { return Option.Some(&l.bk); }
+        Option.None => { return Option.None; }
+    }
+}
+
 // Runs the effects analysis and emits contract/effect diagnostics; `all` computes `trap` from the
 // IR of every node (the report), not only of what the checks reach. Returns the status
 // (`effects_ir.ST_*`), the lowering reason of a refusal, its message, and the effect sets. Unless
@@ -681,63 +676,42 @@ pub fn run_pass(
     baseline: u64,
     report: bool,
     all: bool,
+    kept: &mut cg_ext.CgExt,
 ) -> (u8, u8, vec.Vec<u8>, Option<effects.EffectSets>) {
-    let mut has_ce = false;
-    let mut ce = cg_ext.empty_for(cg);
-    // a run before this one may have moved the kinds into the lowering
-    match bk_opt {
-        Option.Some(b) => {
-            ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, b);
-            has_ce = true;
+    let (row_lo, rows) = callgraph.rows_by_decl(&tc.fx, ds.decls());
+    match kinds_of(lo_opt, bk_opt) {
+        Option.Some(kinds) => {
+            let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, kinds, nm, cut);
+            *kept = cg_ext.build_ext_in(cg, &ix, tc.nty.as_slice(), kn, row_lo.as_slice(), rows.as_slice());
         }
-        Option.None => {
-            match lo_opt {
-                Option.Some(lo) => {
-                    ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, &lo.bk);
-                    has_ce = true;
-                }
-                Option.None => {}
-            }
-        }
+        Option.None => { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
     }
-    if !has_ce { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
+    let ce = &*kept;
     let dev = callgraph.device_only(cg, ds);
-    let mut pl = effects_ir.plan_for(cg, &ce, sg, lx, set, t, dev.as_slice());
+    let callers = cg_flow.Callers.new(cg);
+    let mut pl = effects_ir.plan_for(cg, ce, sg, lx, set, t, dev.as_slice());
     if fl.link & files.LINK_HOSTED != 0 { pl.deny_exports(cg, sg, ds, effects.E_IO); }
-    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, &ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, all);
+    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, dev.as_slice(), x86, target_row, baseline, all);
     if ir_out.status != effects_ir.ST_OK {
         let effects_ir.RunOut.{ status, why, err_msg, has_ir: _, ir: _, proved: _, cdiags: _ } = ir_out;
         return (status, why, err_msg, Option.None);
     }
     let scc = cg_scc.condense(cg);
-    let mut sets_opt: Option<effects.EffectSets> = Option.None;
-    match bk_opt {
-        Option.Some(b) => {
-            sets_opt = Option.Some(effects.solve_with(cg, &ce, &scc, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, b, kn, &ir_out));
-        }
-        Option.None => {
-            match lo_opt {
-                Option.Some(lo) => {
-                    sets_opt = Option.Some(effects.solve_with(cg, &ce, &scc, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, &lo.bk, kn, &ir_out));
-                }
-                Option.None => {}
-            }
-        }
+    let solved = match kinds_of(lo_opt, bk_opt) {
+        Option.Some(kinds) => Option.Some(effects.solve_with(cg, ce, &callers, &scc, &inst.In.new(sg, ds, md, fl, tree, t, tc, kinds, nm, cut), row_lo.as_slice(), rows.as_slice(), dev.as_slice(), fl, md, lx, set, tc, kn, &ir_out)),
+        Option.None => Option.None,
+    };
+    if solved.is_none() { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
+    if !report { return (effects_ir.ST_OK, 0, vec.Vec::<u8>.new(), Option.None); }
+    let sets = solved.unwrap();
+    emit_contracts(d, cg, &ir_out, sg, ds, md, nm, lx, set, t, tree);
+    let lost = check(d, cg, ce, &callers, &pl, &sets, sg, ds, md, nm, lx, set, t, tree);
+    purity(d, cg, ce, &sets, sg, ds, md, nm, lx, set, t, tree, st);
+    shared_statics(d, cg, ce, &callers, sg, ds, md, nm, lx, set, t, tree, st, tc);
+    if lost {
+        let mut why = vec.Vec::<u8>.new();
+        why.extend_from_slice(mem.str_bytes(UNKNOWN_SITE));
+        return (effects_ir.ST_UNSUPPORTED, 0, why, Option.None);
     }
-    match &sets_opt {
-        Option.Some(sets) => {
-            if !report { return (effects_ir.ST_OK, 0, vec.Vec::<u8>.new(), Option.None); }
-            emit_contracts(d, cg, &ir_out, sg, ds, md, nm, lx, set, t, tree);
-            let lost = check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
-            purity(d, cg, &ce, sets, sg, ds, md, nm, lx, set, t, tree, st);
-            shared_statics(d, cg, &ce, sg, ds, md, nm, lx, set, t, tree, st, tc);
-            if lost {
-                let mut why = vec.Vec::<u8>.new();
-                why.extend_from_slice(mem.str_bytes(UNKNOWN_SITE));
-                return (effects_ir.ST_UNSUPPORTED, 0, why, Option.None);
-            }
-        }
-        Option.None => { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
-    }
-    return (effects_ir.ST_OK, 0, vec.Vec::<u8>.new(), sets_opt);
+    return (effects_ir.ST_OK, 0, vec.Vec::<u8>.new(), Option.Some(sets));
 }

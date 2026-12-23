@@ -36,7 +36,6 @@ import tc_builtins;
 import tc_facts;
 import tc_rows;
 import ir.types;
-import prims.col;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -52,13 +51,34 @@ const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
 const K_STMT: u8 = node_kinds.KIND_STMT;
 const K_UNARY: u8 = node_kinds.KIND_UNARY;
 
-// The sites found: per report its token and, for a span over a whole node, that node's row
-// (NONE: the token's span); the bodies with a report, and those whose state is left unknown.
 struct Found {
     tok: vec.Vec<u32>,
     node: vec.Vec<u32>,
     err: vec.Vec<u32>,
     unk: vec.Vec<u32>,
+}
+
+impl Found {
+    fn add(&mut self, d: u32, tok: u32, node: u32) {
+        self.tok.push(tok);
+        self.node.push(node);
+        self.err.push(d);
+    }
+}
+
+struct Depth {
+    d: u32,
+    depth: vec.Vec<u32>,
+}
+
+impl Depth {
+    fn outside(&mut self, t: &lex.Tokens, tree: &ast.Ast, b: Body, tok: u32) -> bool {
+        if self.d != b.d {
+            contexts(&mut self.depth, t, tree, b);
+            self.d = b.d;
+        }
+        return !inside(self.depth.as_slice(), b, tok);
+    }
 }
 
 // A checked body: its decl, first node row, decl node row, and token range a..z.
@@ -84,6 +104,13 @@ pub fn body_of(tc: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, d: u32) ->
     let g = base + n as usize;
     let lo = g - tree.size.as_slice()[g] as usize;
     return Body.{ d: d, base: base, lo: lo, g: g, a: tree.tok.as_slice()[g], z: tree.tok_end.as_slice()[g] };
+}
+
+pub fn row_body(tc: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, r: usize) -> Body {
+    let mut b = body_of(tc, ds, tree, tc.fx.d.as_slice()[r]);
+    let tok = tc.fx.tok.as_slice()[r];
+    if tok < b.a || tok >= b.z { b.d = NONE; }
+    return b;
 }
 
 // The target rows of body b: lo..hi of the checker's rows (sorted by token).
@@ -143,102 +170,100 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
 }
 
 fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds) -> Found {
+    let mut out = Found.{ tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
+    let mut dp = Depth.{ d: NONE, depth: vec.Vec::<u32>.new() };
+    derefs(&mut out, &mut dp, tc, &sg.cx.tab, ds, t, tree);
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let fx = &tc.fx;
-    let tab = &sg.cx.tab;
     let refused = refused_calls(tc);
     let fence = modules.lookup(&nm.tab, mem.str_bytes("fence_stream"));
     let soa_read = modules.lookup(&nm.tab, mem.str_bytes("soa_read"));
     let soa_write = modules.lookup(&nm.tab, mem.str_bytes("soa_write"));
-    let mut out = Found.{ tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
-    let mut depth = vec.Vec::<u32>.new();
+    let ks = fx.kind.as_slice();
+    let cs = fx.decl.as_slice();
+    for x in 0..fx.rows() {
+        let k = ks[x];
+        let c = cs[x];
+        if c == NONE { continue; }
+        let call = k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT;
+        if !unsafe_step(tc, sg, ds, x, call, &[fence, soa_read, soa_write]) { continue; }
+        let b = row_body(tc, ds, tree, x);
+        let tok = fx.tok.as_slice()[x];
+        if b.d == NONE || !dp.outside(t, tree, b, tok) { continue; }
+        let mut at = tok;
+        let mut node = NONE;
+        if k == tc_facts.T_NEXT {
+            node = for_source(tree, t, b, tok);
+            if node == NONE { at = NONE; }
+        } else if k == tc_facts.T_METHOD {
+            at = method_paren(t, tok);
+            if at != NONE {
+                if search.contains(refused.as_slice(), at) { continue; }
+                at = tok;
+            }
+        } else if k == tc_facts.T_BIFN || call {
+            // (a `T_FN` row at another token makes a fn item a value: no call)
+            if call && consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
+            if (call || c != fence) && search.contains(refused.as_slice(), tok) { continue; }
+            at = cg_whole.callee_name(&ix, tok);
+        }
+        if at == NONE { out.unk.push(b.d); } else { out.add(b.d, at, node); }
+    }
+    return out;
+}
+
+fn unsafe_step(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, call: bool, bifns: &[u32; 3]) -> bool {
+    let k = tc.fx.kind.as_slice()[x];
+    let c = tc.fx.decl.as_slice()[x];
+    if k == tc_facts.T_BUILTIN { return tc_builtins.is_unsafe_method(c); }
+    if k == tc_facts.T_BIFN {
+        return c == bifns[0] || ((c == bifns[1] || c == bifns[2]) && tc.fx.ty.as_slice()[x] != NONE);
+    }
+    if c as usize >= ds.decls() { return false; }
+    if call { return sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0; }
+    return k == tc_facts.T_GLOBAL && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0;
+}
+
+fn derefs(out: &mut Found, dp: &mut Depth, tc: &tc_rows.Typeck, tab: &types.Table, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
+    let kinds = tree.kind.as_slice();
     for dd in 0..ds.decls() {
         let b = body_of(tc, ds, tree, dd as% u32);
         if b.d == NONE { continue; }
-        contexts(&mut depth, t, tree, b);
-        let before = out.tok.len();
-        let mut unk = false;
         for r in b.lo..b.g + 1 {
+            if kinds[r] != K_UNARY { continue; }
             let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
-            if tree.kind.as_slice()[r] != K_UNARY || consteval.tk(t, a) != terminals.T_STAR || ks.len() != 1 || inside(depth.as_slice(), b, a) { continue; }
+            if consteval.tk(t, a) != terminals.T_STAR || ks.len() != 1 { continue; }
             let o = tc.nty.as_slice()[b.base + ks[0] as usize];
-            if o == NONE || o == UNK || tc_rows.is_lit(o) {
-                unk = true;
-            } else if o != ERR && tab.tag_of(o) == types.TK_PTR {
-                out.tok.push(a);
-                out.node.push(NONE);
-            }
+            let open = o == NONE || o == UNK || tc_rows.is_lit(o);
+            if !open && (o == ERR || tab.tag_of(o) != types.TK_PTR) { continue; }
+            if !dp.outside(t, tree, b, a) { continue; }
+            if open { out.unk.push(b.d); } else { out.add(b.d, a, NONE); }
         }
-        let (rlo, rhi) = steps(fx, b);
-        for x in rlo..rhi {
-            let tok = fx.tok.as_slice()[x];
-            if fx.d.as_slice()[x] != b.d || inside(depth.as_slice(), b, tok) { continue; }
-            let k = fx.kind.as_slice()[x];
-            let c = fx.decl.as_slice()[x];
-            let mut at = NONE;
-            let mut node = NONE;
-            if k == tc_facts.T_GLOBAL {
-                if c != NONE && (c as usize) < ds.decls() && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0 { at = tok; }
-            } else if k == tc_facts.T_BUILTIN {
-                if tc_builtins.is_unsafe_method(c) { at = tok; }
-            } else if k == tc_facts.T_BIFN {
-                let soa = c != NONE && (c == soa_read || c == soa_write) && fx.ty.as_slice()[x] != NONE && !search.contains(refused.as_slice(), tok);
-                if (c != NONE && c == fence) || soa {
-                    at = cg_whole.callee_name(&ix, tok);
-                    if at == NONE { unk = true; }
-                }
-            } else if (k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT) && c != NONE && (c as usize) < ds.decls() && sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0 {
-                if k == tc_facts.T_NEXT {
-                    node = for_source(tree, t, b, tok);
-                    if node == NONE { unk = true; } else { at = tok; }
-                } else if k == tc_facts.T_METHOD {
-                    let lp = method_paren(t, tok);
-                    if lp == NONE {
-                        unk = true;
-                    } else if !search.contains(refused.as_slice(), lp) {
-                        at = tok;
-                    }
-                } else if consteval.tk(t, tok) == terminals.T_L_PAREN && !search.contains(refused.as_slice(), tok) {
-                    // (a `T_FN` row at another token makes a fn item a value: no call)
-                    at = cg_whole.callee_name(&ix, tok);
-                    if at == NONE { unk = true; }
-                }
-            }
-            if at != NONE {
-                out.tok.push(at);
-                out.node.push(node);
-            }
-        }
-        if out.tok.len() > before { out.err.push(b.d); }
-        if unk { out.unk.push(b.d); }
     }
-    return out;
 }
 
 // For body b, per token a..=z: how many `unsafe(..)` blocks and expressions hold it (a
 // statement or a unary expression whose first token is `unsafe`), as starts and ends counted
 // then summed.
 pub fn contexts(depth: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, b: Body) {
-    let n = (b.z - b.a + 1) as usize;
-    let mut open = col.filled(n, 0u32);
-    let mut shut = col.filled(n, 0u32);
+    depth.clear();
+    depth.resize((b.z - b.a + 1) as usize, 0u32);
+    let w = depth.as_mut_slice();
+    let kinds = tree.kind.as_slice();
     for r in b.lo..b.g + 1 {
-        let k = tree.kind.as_slice()[r];
+        if kinds[r] != K_STMT && kinds[r] != K_UNARY { continue; }
         let a = tree.tok.as_slice()[r];
-        if (k != K_STMT && k != K_UNARY) || consteval.tk(t, a) != terminals.T_KW_UNSAFE { continue; }
+        if consteval.tk(t, a) != terminals.T_KW_UNSAFE { continue; }
         let i = (a - b.a) as usize;
         let e = (tree.tok_end.as_slice()[r] - b.a) as usize;
-        let o = open.as_slice()[i] + 1;
-        open.as_mut_slice()[i] = o;
-        let c = shut.as_slice()[e] + 1;
-        shut.as_mut_slice()[e] = c;
+        w[i] = w[i] +% 1;
+        w[e] = w[e] -% 1;
     }
-    depth.clear();
     let mut run: u32 = 0;
-    for i in 0..n {
-        run = run + open.as_slice()[i] - shut.as_slice()[i];
-        depth.push(run);
+    for i in 0..w.len() {
+        run = run +% w[i];
+        w[i] = run;
     }
 }
 

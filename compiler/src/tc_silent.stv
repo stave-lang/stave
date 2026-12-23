@@ -33,15 +33,12 @@
 // clauses are `tc_contract`'s (E0212, E0213) and `clauses`' (E0211); a closure's `from` clause
 // (E0514) and a fn type's unknown feature name (E0708) in the block are `body_marks`'.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
-import ast;
 import decls;
 import fnvalue;
 import generated.node_kinds;
 import generated.terminals;
-import items;
 import lex;
 import sigs;
-import source;
 import tc_facts;
 import tc_rows;
 import tc_traits;
@@ -75,12 +72,8 @@ impl tc_rows.Typeck {
         self.fx.silent_why(self.cur_d, self.pass, true);
     }
 
-    // After the check of body d (decl node g, rows lo..=g, item rows from base): its forms where
-    // stage0 may report a code this stage does not.
-    pub fn silent_scan(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
-        // while a question is not answered yet the scan goes on, so the body asks all its
-        // questions in one round (`tc_traits`)
-        let f = self.silent_forms(sg, ds, tree, d, base, lo, g);
+    pub fn silent_scan(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, d: u32) {
+        let f = self.silent_forms(sg, ds, d);
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD {
             // an initializer: its evaluation's E0904 is not this check's, so its state stays
@@ -90,18 +83,12 @@ impl tc_rows.Typeck {
             self.stage0_only();
             return;
         }
-        if f == F_OTHER && !self.tq.pending {
-            self.stage0_only();
-            return;
-        }
-        if self.silent_steps(sg, ds, t, false) || f == F_OTHER {
-            self.stage0_only();
-        }
+        if f == F_OTHER || self.silent_steps(sg, ds, t, false) { self.stage0_only(); }
     }
 
     // `F_OTHER` when body d has a form of the list above other than a SIMD type, else `F_SIMD`
     // when it has a SIMD type (a form of an initializer only), else `F_NONE`.
-    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, d: u32) -> u8 {
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return F_OTHER; }
         let tab = &sg.cx.tab;
@@ -118,19 +105,10 @@ impl tc_rows.Typeck {
             }
         }
         if fl & decls.F_DISPATCH != 0 { return F_OTHER; }
-        for r in lo..g + 1 {
-            let k = consteval.kind(tree, r);
-            let ks = tree.kids.row(r);
-            if f != F_SIMD {
-                let nt = self.nty.as_slice()[r];
-                let lt = self.loc.as_slice()[r];
-                if has_simd(sc, nt) || has_simd(sc, lt) { f = F_SIMD; }
-            }
-            if k == K_EXPR_STMT {
-                let e = base + ks[ks.len() - 1] as usize;
-                let v = self.nty.as_slice()[e];
-                if ks.len() == 1 && v == UNK { return F_OTHER; }
-            }
+        if self.ends.open_stmt { return F_OTHER; }
+        for i in 0..self.ends.types.len() {
+            if f == F_SIMD { break; }
+            if has_simd(sc, self.ends.types.as_slice()[i]) { f = F_SIMD; }
         }
         return f;
     }
@@ -138,14 +116,10 @@ impl tc_rows.Typeck {
     // The steps of the check (of an initializer: `init`): a callee stage0 refuses or gates at a
     // call or as a value.
     fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, init: bool) -> bool {
-        let mut hit = false;
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
             let tok = self.fx.tok.as_slice()[r];
-            if self.silent_bounds(sg, ds, t, r) {
-                if !self.tq.pending { return true; }
-                hit = true;
-            }
+            if self.silent_bounds(sg, ds, t, r) { return true; }
             if k == tc_facts.T_BUILTIN { continue; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
@@ -178,18 +152,11 @@ impl tc_rows.Typeck {
                 if ds.flags.as_slice()[o] & decls.F_PUB == 0 && ds.module.as_slice()[o] != self.module { return true; }
             }
         }
-        return hit;
+        return false;
     }
 }
 
 impl tc_rows.Typeck {
-    // Whether target row r of the check binds generic params whose bounds stage0 checks at the
-    // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
-    // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
-    // question not answered yet: the body is checked again; in the last round it stays marked),
-    // or a type that may be a view for a param without `view` (the check open, `O_VIEW_ARG`) but
-    // a decided view at a step `flat_bounds` reports it at (E0414; that param's bounds are not
-    // asked, as stage0 does not).
     fn silent_bounds(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, r: usize) -> bool {
         let k = self.fx.kind.as_slice()[r];
         let b = self.fx.blo.as_slice()[r];
@@ -243,7 +210,6 @@ impl tc_rows.Typeck {
             if sf == UNK || sf == ERR || tc_rows.is_lit(sf) { sf = NONE; }
         }
         let mut i = b as usize;
-        let mut wait = false;
         for j in 0..n_owners {
             let o = owners[j] as usize;
             let glo = sg.cx.gens.lo.as_slice()[o] as usize;
@@ -269,16 +235,15 @@ impl tc_rows.Typeck {
                 for q in 0..nbs {
                     let x = sg.gp_bounds.row(gp)[q] as usize;
                     let h = self.tq.bound_holds(sg, env, v, x, sub_args.as_slice(), sf);
-                    if h == tc_traits.A_NO || h == tc_traits.A_UNK {
+                    if h != tc_traits.A_YES {
                         self.lw.sad_args = sub_args;
                         return true;
                     }
-                    if h == tc_traits.A_WAIT { wait = true; }
                 }
             }
         }
         self.lw.sad_args = sub_args;
-        return wait;
+        return false;
     }
 
     // Whether stage0's view rule finds a value of type v a view, as `sigs.is_view_in` decides it

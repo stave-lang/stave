@@ -1,25 +1,18 @@
 // The item cut: the bracket check and the items of every file, as stage0's `items` pass.
 //
-// - Bracket depth is a prefix sum over +1 (`( [ { .{`), -1 (`) ] }`), and 0 (every other token),
-//   per file (`bracket.depth_of`). A file is balanced iff the sum never goes below 0, ends at 0,
-//   and every bracket pair (`bracket.mates`) has matching kinds. An unbalanced file, a balanced
-//   one deeper than `MAX_DEPTH`, and one the lexer stopped (E0001, E0002) have no items.
 // - A token starts an item iff its depth is 0, it is an item keyword, and it is the first token
-//   of the file or follows `;` or `}`: a mark per token, the starts are the marked tokens in
-//   order (`select.indices`). The tokens before the first start are an item (kind `ITEM_PRE`);
-//   an `import` after the first start that is no `import` is `ITEM_LATE_IMPORT`. An item ends
-//   where the next starts, the last one before the file's EOF.
+//   of the file or follows `;` or `}`. The tokens before the first start are an item (kind
+//   `ITEM_PRE`); an `import` after the first start that is no `import` is `ITEM_LATE_IMPORT`. An
+//   item ends where the next starts, the last one before the file's EOF.
 // - Whether an item is dropped is the parser's verdict (`parse`).
 // - Item ids are the ranks of (file, start): files in order, an item's id is its row.
 //
 // Token and item columns are program-wide; a token index is the global index into `Tokens`.
 import generated.terminals;
 import lex;
-import prims.bracket;
-import prims.scan;
-import prims.select;
 import source;
 import std.idx;
+import std.thread;
 import std.vec;
 
 pub const ITEM_PRE: u8 = 0;
@@ -33,16 +26,11 @@ pub const FILE_LEX_STOP: u8 = 1;
 pub const FILE_UNBALANCED: u8 = 2;
 pub const FILE_TOO_DEEP: u8 = 3;
 
-pub const MAX_DEPTH: i32 = 10000;
+pub const MAX_DEPTH: usize = 10000;
 pub const NONE: u32 = idx.NONE;
+const PAR_TOKENS: usize = 262144;
 
-// The items of every file, and the bracket structure they came from. `depth` and `mate` are
-// per token (`mate`: the paired bracket, `NONE` for another token; `depth` and `mate` are
-// meaningful only in files with items). File F's items are `file_item[F]..file_item[F + 1]`;
-// item I is the token run `tok_lo[I]..tok_hi[I]` of file `file[I]` (the file's EOF belongs to no
-// item), the bytes `off_start[I]..off_end[I]` of that file, of kind `kind[I]`.
 pub struct Items {
-    pub depth: vec.Vec<i32>,
     pub mate: vec.Vec<u32>,
     pub file_state: vec.Vec<u8>,
     pub file_item: vec.Vec<u32>,
@@ -60,21 +48,24 @@ impl Items {
     }
 }
 
-// Token classes by kind.
+const C_OTHER: u8 = 0;
+const C_OPEN: u8 = 1;
+const C_CLOSE: u8 = 2;
+const C_ITEM: u8 = 3;
+
 struct Classes {
-    step: [i8; 256],
+    of: [u8; 256],
     closer: [u8; 256],
-    item_kw: [bool; 256],
 }
 
 fn classes() -> Classes {
-    let mut c = Classes.{ step: [0i8; 256], closer: [0u8; 256], item_kw: [false; 256] };
+    let mut c = Classes.{ of: [C_OTHER; 256], closer: [0u8; 256] };
     let open = [terminals.T_L_PAREN, terminals.T_L_BRACKET, terminals.T_L_BRACE, terminals.T_DOT_L_BRACE];
     let shut = [terminals.T_R_PAREN, terminals.T_R_BRACKET, terminals.T_R_BRACE, terminals.T_R_BRACE];
     for k in 0usize..4 {
-        c.step[open[k] as usize] = 1;
+        c.of[open[k] as usize] = C_OPEN;
         c.closer[open[k] as usize] = shut[k];
-        c.step[shut[k] as usize] = -1;
+        c.of[shut[k] as usize] = C_CLOSE;
     }
     let kws = [
         terminals.T_KW_IMPORT,
@@ -97,136 +88,134 @@ fn classes() -> Classes {
         terminals.T_KW_KERNEL,
     ];
     for k in 0usize..18 {
-        c.item_kw[kws[k] as usize] = true;
+        c.of[kws[k] as usize] = C_ITEM;
     }
     return c;
 }
 
-// The bracket structure of the file of tokens kind[lo..hi] (its EOF included), appended to
-// out.depth and out.mate; returns the file's state.
-fn brackets(cls: &Classes, kind: &[u8], lo: usize, hi: usize, out: &mut Items) -> u8 {
-    let mut steps = vec.Vec::<i8>.with_capacity(hi - lo);
-    for i in lo..hi {
-        steps.push(cls.step[kind[i] as usize]);
+struct Part {
+    files: (usize, usize),
+    open: vec.Vec<u32>,
+    start: vec.Vec<u32>,
+    out: Items,
+}
+
+impl Part {
+    fn new(lo: usize, hi: usize) -> Part {
+        let out = Items.{
+            mate: vec.Vec::<u32>.new(),
+            file_state: vec.Vec::<u8>.with_capacity(hi - lo),
+            file_item: vec.Vec::<u32>.with_capacity(hi - lo),
+            file: vec.Vec::<u32>.new(),
+            tok_lo: vec.Vec::<u32>.new(),
+            tok_hi: vec.Vec::<u32>.new(),
+            off_start: vec.Vec::<u32>.new(),
+            off_end: vec.Vec::<u32>.new(),
+            kind: vec.Vec::<u8>.new(),
+        };
+        return Part.{ files: (lo, hi), open: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), out: out };
     }
-    let depth = bracket.depth_of(steps.as_slice());
-    let mates = bracket.mates(depth.as_slice());
-    let d = depth.as_slice();
-    let m = mates.as_slice();
-    let st = steps.as_slice();
-    let mut mn: i32 = 0;
-    let mut mx: i32 = 0;
-    for k in 0..d.len() {
-        if d[k] < mn { mn = d[k]; }
-        if d[k] > mx { mx = d[k]; }
-    }
-    let mut state = FILE_OK;
-    if mn < 0 || d[d.len() - 1] != 0 {
-        state = FILE_UNBALANCED;
-    } else {
-        // balanced, so every opener has a mate
-        for k in 0..m.len() {
-            if st[k] == 1 && cls.closer[kind[lo + k] as usize] != kind[lo + (m[k] as usize)] { state = FILE_UNBALANCED; }
+
+    fn brackets(&mut self, cls: &Classes, kind: &[u8], first: usize) -> u8 {
+        self.open.clear();
+        self.start.clear();
+        let base = self.out.mate.len();
+        self.out.mate.resize(base + kind.len(), NONE);
+        let mate = &mut self.out.mate.as_mut_slice()[base..base + kind.len()];
+        let mut stray = false;
+        let mut mismatch = false;
+        let mut deepest: usize = 0;
+        for i in 0..kind.len() {
+            let c = cls.of[kind[i] as usize];
+            if c == C_OTHER { continue; }
+            if c == C_OPEN {
+                self.open.push(i as% u32);
+                if self.open.len() > deepest { deepest = self.open.len(); }
+            } else if c == C_CLOSE {
+                match self.open.pop() {
+                    Option.Some(o) => {
+                        mate[o as usize] = (first + i) as% u32;
+                        mate[i] = first as% u32 + o;
+                        if cls.closer[kind[o as usize] as usize] != kind[i] { mismatch = true; }
+                    }
+                    Option.None => { stray = true; }
+                }
+            } else if self.open.len() == 0 && (i == 0 || kind[i - 1] == terminals.T_SEMI || kind[i - 1] == terminals.T_R_BRACE) {
+                self.start.push(i as% u32);
+            }
         }
-        if state == FILE_OK && mx > MAX_DEPTH { state = FILE_TOO_DEEP; }
+        if stray || self.open.len() != 0 || mismatch { return FILE_UNBALANCED; }
+        return if deepest > MAX_DEPTH then FILE_TOO_DEEP else FILE_OK;
     }
-    out.depth.extend_from_slice(d);
-    let base = lo as% u32;
-    for k in 0..m.len() {
-        out.mate.push(if m[k] == NONE then NONE else m[k] + base);
+
+    fn push_item(&mut self, lx: &lex.Lexer, src: &[u8], kinds: &[u8], start: &[u32], first: usize, f: usize, run: (u32, u32), k: u8) {
+        self.out.file.push(f as% u32);
+        self.out.tok_lo.push(first as% u32 + run.0);
+        self.out.tok_hi.push(first as% u32 + run.1);
+        self.out.off_start.push(start[run.0 as usize]);
+        self.out.off_end.push(lx.token_end(src, kinds, start, run.1 as usize - 1) as% u32);
+        self.out.kind.push(k);
     }
-    return state;
+
+    fn cut_file(&mut self, cls: &Classes, lx: &lex.Lexer, src: &[u8], t: &lex.Tokens, f: usize) {
+        let first = t.file_tok.as_slice()[f] as usize;
+        let last = t.file_tok.as_slice()[f + 1] as usize;
+        let kinds = &t.kind.as_slice()[first..last];
+        let start = &t.start.as_slice()[first..last];
+        let stopped = t.stop.as_slice()[f] != lex.STOP_NONE;
+        let state = if stopped then FILE_LEX_STOP else self.brackets(cls, kinds, first);
+        self.out.file_state.push(state);
+        if stopped { self.out.mate.resize(self.out.mate.len() + kinds.len(), NONE); }
+        if state == FILE_OK {
+            let eof = (kinds.len() - 1) as% u32;
+            let ns = self.start.len();
+            let head = if ns == 0 then eof else self.start.as_slice()[0];
+            if head > 0 { self.push_item(lx, src, kinds, start, first, f, (0, head), ITEM_PRE); }
+            let mut other = false;
+            for k in 0..ns {
+                let s = self.start.as_slice()[k];
+                let end = if k + 1 < ns then self.start.as_slice()[k + 1] else eof;
+                let imports = kinds[s as usize] == terminals.T_KW_IMPORT;
+                if !imports { other = true; }
+                self.push_item(lx, src, kinds, start, first, f, (s, end), if !imports then ITEM_ITEM else if other then ITEM_LATE_IMPORT else ITEM_IMPORT);
+            }
+        }
+        self.out.file_item.push(self.out.file.len() as% u32);
+    }
 }
 
-fn push_item(out: &mut Items, f: usize, lo: usize, hi: usize, k: u8) {
-    out.file.push(f as% u32);
-    out.tok_lo.push(lo as% u32);
-    out.tok_hi.push(hi as% u32);
-    out.kind.push(k);
-}
-
-// The cut of every file of `t`; `lx` and `set` give the byte offsets of the items.
 pub fn build(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> Items {
-    let nt = t.kind.len();
-    let nf = t.files();
+    return build_jobs(lx, set, t, source.jobs_for(t.kind.len(), PAR_TOKENS));
+}
+
+pub fn build_jobs(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, jobs: usize) -> Items {
     let cls = classes();
-    let kind = t.kind.as_slice();
-    let start = t.start.as_slice();
     let ft = t.file_tok.as_slice();
-    let mut out = Items.{
-        depth: vec.Vec::<i32>.with_capacity(nt),
-        mate: vec.Vec::<u32>.with_capacity(nt),
-        file_state: vec.Vec::<u8>.with_capacity(nf),
-        file_item: vec.Vec::<u32>.new(),
-        file: vec.Vec::<u32>.new(),
-        tok_lo: vec.Vec::<u32>.new(),
-        tok_hi: vec.Vec::<u32>.new(),
-        off_start: vec.Vec::<u32>.new(),
-        off_end: vec.Vec::<u32>.new(),
-        kind: vec.Vec::<u8>.new(),
-    };
-    let mut counts = vec.Vec::<u32>.with_capacity(nf);
-    let mut keep = vec.Vec::<bool>.new();
-    for f in 0..nf {
-        let lo = ft[f] as usize;
-        let hi = ft[f + 1] as usize;
-        // the file's EOF token
-        let eof = hi - 1;
-        let mut state = FILE_LEX_STOP;
-        if t.stop.as_slice()[f] == lex.STOP_NONE {
-            state = brackets(&cls, kind, lo, hi, &mut out);
-        } else {
-            for _ in lo..hi {
-                out.depth.push(0);
-                out.mate.push(NONE);
-            }
-        }
-        out.file_state.push(state);
-        if state != FILE_OK {
-            counts.push(0);
-            continue;
-        }
-        keep.clear();
-        {
-            let depth = out.depth.as_slice();
-            for i in lo..eof {
-                let prev_ends = i == lo || kind[i - 1] == terminals.T_SEMI || kind[i - 1] == terminals.T_R_BRACE;
-                keep.push(depth[i] == 0 && cls.item_kw[kind[i] as usize] && prev_ends);
-            }
-        }
-        // the starts, as offsets from lo
-        let starts = select.indices(keep.as_slice());
-        let sl = starts.as_slice();
-        let ns = sl.len();
-        let first = if ns == 0 then eof else lo + (sl[0] as usize);
-        // the first start that is no `import`: a later `import` is late
-        let mut first_other = eof;
-        for k in 0..ns {
-            if kind[lo + (sl[k] as usize)] != terminals.T_KW_IMPORT {
-                first_other = lo + (sl[k] as usize);
-                break;
-            }
-        }
-        let first_item = out.file.len();
-        if first > lo { push_item(&mut out, f, lo, first, ITEM_PRE); }
-        for k in 0..ns {
-            let s = lo + (sl[k] as usize);
-            let e = if k + 1 < ns then lo + (sl[k + 1] as usize) else eof;
-            let kd = if kind[s] != terminals.T_KW_IMPORT then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
-            push_item(&mut out, f, s, e, kd);
-        }
-        // byte offsets of the new items
-        let src = set.file(f);
-        let fkind = &kind[lo..hi];
-        let fstart = &start[lo..hi];
-        for r in first_item..out.file.len() {
-            let a = out.tok_lo.as_slice()[r] as usize;
-            let b = out.tok_hi.as_slice()[r] as usize;
-            out.off_start.push(start[a]);
-            out.off_end.push(lx.token_end(src, fkind, fstart, b - 1 - lo) as% u32);
-        }
-        counts.push((out.file.len() - first_item) as% u32);
+    let cuts = source.cuts(t.files(), jobs, fn(f: usize) -> usize { return ft[f] as usize; });
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
+    for j in 1..cuts.len() { parts.push(Part.new(cuts.as_slice()[j - 1], cuts.as_slice()[j])); }
+    let ps = parts.as_mut_slice();
+    thread.par_for_mut(ps, fn(_j: usize, p: &mut Part) {
+        p.out.mate.reserve((ft[p.files.1] - ft[p.files.0]) as usize);
+        for f in p.files.0..p.files.1 { p.cut_file(&cls, lx, set.file(f), t, f); }
+    });
+    let mut file_item = vec.Vec::<u32>.with_capacity(t.files() + 1);
+    file_item.push(0);
+    let mut base: u32 = 0;
+    for j in 0..ps.len() {
+        for k in 0..ps[j].out.file_item.len() { file_item.push(base + ps[j].out.file_item.as_slice()[k]); }
+        base = base + ps[j].out.file.len() as% u32;
     }
-    out.file_item = scan.offsets(counts.as_slice());
-    return out;
+    let mut cols = [
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.mate; })),
+        source.Col.of_bytes(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.out.file_state; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.file; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.tok_lo; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.tok_hi; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.off_start; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.off_end; })),
+        source.Col.of_bytes(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.out.kind; })),
+    ];
+    source.join(&mut cols);
+    return Items.{ mate: cols[0].words(), file_state: cols[1].bytes(), file_item: file_item, file: cols[2].words(), tok_lo: cols[3].words(), tok_hi: cols[4].words(), off_start: cols[5].words(), off_end: cols[6].words(), kind: cols[7].bytes() };
 }

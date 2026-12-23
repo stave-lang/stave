@@ -10,6 +10,7 @@ import intern;
 import items;
 import lex;
 import mir;
+import mir_check_sub;
 import mir_ext;
 import mir_locks_st;
 import mir_set;
@@ -136,6 +137,28 @@ struct BodyCx {
 }
 
 impl BodyCx {
+    fn new() -> BodyCx {
+        return BodyCx.{
+            idx: vec.Vec::<u32>.new(), p_lo: vec.Vec::<u32>.new(), p_hi: vec.Vec::<u32>.new(),
+            local_of: vec.Vec::<u32>.new(), base: vec.Vec::<usize>.new(), ncand: 0, n: 0, nparts: 0,
+            memo_t: vec.Vec::<u32>.new(), memo_lo: vec.Vec::<u32>.new(), memo_hi: vec.Vec::<u32>.new(),
+            pb: mir_locks_st.PartBuf.new(),
+        };
+    }
+
+    fn reset(&mut self, nl: usize) {
+        self.idx.clear();
+        self.idx.resize(nl, NONE);
+        self.p_lo.clear();
+        self.p_hi.clear();
+        self.base.clear();
+        self.memo_t.clear();
+        self.memo_lo.clear();
+        self.memo_hi.clear();
+        self.pb.clear();
+        self.nparts = 0;
+    }
+
     fn own_range(&mut self, se: &mir_locks_st.ScanEnv, env: u32, sc: &[u32], t: u32) -> (u32, u32) {
         if t == NONE || t == types.ERR || (t as usize) >= se.sg.cx.tab.len() { return (0, 0); }
         for i in 0..self.memo_t.len() {
@@ -200,28 +223,10 @@ impl BodyCx {
         self.set_mask(rows, st, offset, i, mask.as_slice());
     }
 
-    fn op_has_deref(&self, se: &mir_locks_st.ScanEnv, b: usize, op: usize) -> bool {
-        let j0 = se.m.lo(b, mir.P_PROJ) + se.m.o_plo.as_slice()[op] as usize;
-        let jn = se.m.o_pn.as_slice()[op] as usize;
-        for k in j0..j0 + jn {
-            if se.m.j_kind.as_slice()[k] <= mir.PJ_DEREF_RAW { return true; }
-        }
-        return false;
-    }
-
-    fn stm_has_deref(&self, se: &mir_locks_st.ScanEnv, b: usize, s: usize) -> bool {
-        let j0 = se.m.lo(b, mir.P_PROJ) + se.m.stm.plo.as_slice()[s] as usize;
-        let jn = se.m.stm.pn.as_slice()[s] as usize;
-        for k in j0..j0 + jn {
-            if se.m.j_kind.as_slice()[k] <= mir.PJ_DEREF_RAW { return true; }
-        }
-        return false;
-    }
-
     fn mark_from_op(&mut self, se: &mir_locks_st.ScanEnv, b: usize, env: u32, sc: &[u32], rows: &mir_set.Rows, st: u32, op: usize, dest: usize, out: &mut [bool]) {
         if se.m.o_mode.as_slice()[op] == mir.O_CONST { return; }
         let ol = se.m.o_local.as_slice()[op];
-        if !self.op_has_deref(se, b, op) {
+        if !op_has_deref(se.m, b, op) {
             let j = self.cand(ol);
             if j != NONE as usize {
                 let has_proj = se.m.o_pn.as_slice()[op] > 0;
@@ -281,7 +286,7 @@ impl BodyCx {
         let on = m.stm.opd_n.as_slice()[s] as usize;
         if k == mir.K_RETURN && on > 0 {
             let op = o0;
-            if m.o_mode.as_slice()[op] != mir.O_CONST && !self.op_has_deref(se, b, op) {
+            if m.o_mode.as_slice()[op] != mir.O_CONST && !op_has_deref(m, b, op) {
                 let ci = self.cand(m.o_local.as_slice()[op]);
                 if ci != NONE as usize {
                     let plen = (self.p_hi.as_slice()[ci] - self.p_lo.as_slice()[ci]) as usize;
@@ -299,7 +304,7 @@ impl BodyCx {
         if k == mir.K_ASSIGN {
             assign_dest = m.stm.local.as_slice()[s];
             assign_pn = m.stm.pn.as_slice()[s];
-            assign_deref = self.stm_has_deref(se, b, s);
+            assign_deref = stm_has_deref(m, b, s);
             let ci = self.cand(assign_dest);
             if ci != NONE as usize {
                 has_mask = true;
@@ -345,6 +350,20 @@ impl BodyCx {
             }
         }
     }
+}
+
+fn op_has_deref(m: &mir.Mir, b: usize, op: usize) -> bool {
+    return mir_check_sub.proj_has_deref(m, m.lo(b, mir.P_PROJ), m.o_plo.as_slice()[op], m.o_pn.as_slice()[op]);
+}
+
+fn stm_has_deref(m: &mir.Mir, b: usize, s: usize) -> bool {
+    return mir_check_sub.proj_has_deref(m, m.lo(b, mir.P_PROJ), m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s]);
+}
+
+fn may_drop(se: &mir_locks_st.ScanEnv, b: usize, env: u32, s: usize) -> bool {
+    let m = se.m;
+    let k = m.stm.kind.as_slice()[s];
+    return k == mir.K_DROP || (k == mir.K_ASSIGN && (m.stm.flags.as_slice()[s] & mir.SF_INIT) == 0 && stm_has_deref(m, b, s) && bk_needs_drop(se.bk, env, m.stm.ty.as_slice()[s]));
 }
 
 fn push_held_from_bits(lp: &mut LockProg, se: &mir_locks_st.ScanEnv, cx: &BodyCx, base: usize, b: usize, rows: &mir_set.Rows, st: u32) -> (u32, u32) {
@@ -416,7 +435,7 @@ fn bk_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
 
 // Scans single MIR body `b` (`m.state[b] == mir.S_OK`), appending calls, sites, holding flag, and
 // deduplicated dropped types into per-top-decl accumulators.
-fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize, env: u32, sc: &[u32], bnode: u32, holds_out: &mut bool, calls_out: &mut vec.Vec<u32>, dropped_out: &mut vec.Vec<u32>, any_held_out: &mut vec.Vec<u32>) {
+fn scan_body(se: &mir_locks_st.ScanEnv, cx: &mut BodyCx, lp: &mut LockProg, base: usize, b: usize, env: u32, sc: &[u32], bnode: u32, holds_out: &mut bool, calls_out: &mut vec.Vec<u32>, dropped_out: &mut vec.Vec<u32>, any_held_out: &mut vec.Vec<u32>) {
     let m = se.m;
     let s0 = m.lo(b, mir.P_STMT);
     let s1 = m.hi(b, mir.P_STMT);
@@ -427,19 +446,12 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
             let x = m.stm.x.as_slice()[s];
             if x != NONE { calls_out.push(x); }
         }
-        if sk == mir.K_DROP || (sk == mir.K_ASSIGN && (m.stm.flags.as_slice()[s] & mir.SF_INIT) == 0) {
-            drops_any = true;
-        }
+        drops_any = drops_any || may_drop(se, b, env, s);
     }
     let l0 = m.lo(b, mir.P_LOCAL);
     let l1 = m.hi(b, mir.P_LOCAL);
     let nl = l1 - l0;
-    let mut cx = BodyCx.{
-        idx: col.filled(nl, NONE), p_lo: vec.Vec::<u32>.new(), p_hi: vec.Vec::<u32>.new(),
-        local_of: vec.Vec::<u32>.new(), base: vec.Vec::<usize>.new(), ncand: 0, n: 0, nparts: 0,
-        memo_t: vec.Vec::<u32>.new(), memo_lo: vec.Vec::<u32>.new(), memo_hi: vec.Vec::<u32>.new(),
-        pb: mir_locks_st.PartBuf.new(),
-    };
+    cx.reset(nl);
     for i in 0..nl {
         let ty = m.l_ty.as_slice()[l0 + i];
         if ty == NONE || ty == types.ERR || !bk_ref_like(se.bk, env, ty) { continue; }
@@ -534,17 +546,9 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
             let sk = m.stm.kind.as_slice()[s];
             let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[s] as usize;
             let on = m.stm.opd_n.as_slice()[s] as usize;
-            let mut is_drop = false;
-            let mut drop_ty = NONE;
-            let mut drop_whole = false;
-            if sk == mir.K_DROP && cx.live(&rows, st_work, m.stm.local.as_slice()[s]) {
-                is_drop = true;
-                drop_ty = m.stm.ty.as_slice()[s];
-                drop_whole = true;
-            } else if sk == mir.K_ASSIGN && (m.stm.flags.as_slice()[s] & mir.SF_INIT) == 0 && cx.stm_has_deref(se, b, s) && cx.live(&rows, st_work, m.stm.local.as_slice()[s]) && bk_needs_drop(se.bk, env, m.stm.ty.as_slice()[s]) {
-                is_drop = true;
-                drop_ty = m.stm.ty.as_slice()[s];
-            }
+            let is_drop = may_drop(se, b, env, s) && cx.live(&rows, st_work, m.stm.local.as_slice()[s]);
+            let drop_ty = m.stm.ty.as_slice()[s];
+            let drop_whole = sk == mir.K_DROP;
             if is_drop { dropped_out.push(drop_ty); }
             if cx.holding(&rows, st_work) {
                 if sk == mir.K_ASSIGN && m.stm.rv.as_slice()[s] == mir.RV_CALL {
@@ -556,7 +560,7 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
                         }
                     }
                     if cx.holding(&rows, scratch) {
-                        let (hlo, hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, scratch);
+                        let (hlo, hhi) = push_held_from_bits(lp, se, cx, base, b, &rows, scratch);
                         let tok = m.stm.x.as_slice()[s];
                         push_site(lp, AT_CALL, tok, (NONE, 0, 0), mir_locks_st.call_span(se, base, b, s), hlo, hhi, false, (NONE, 0, 0));
                     }
@@ -564,7 +568,7 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
                     let jl = m.o_local.as_slice()[o0];
                     for ji in jlo..jhi {
                         if se.dg.jn_local.as_slice()[ji] == jl {
-                            let (hlo, hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, st_work);
+                            let (hlo, hhi) = push_held_from_bits(lp, se, cx, base, b, &rows, st_work);
                             let scp = diag_tc.tok_range(se.lx, se.set, se.t, se.dg.jn_sa.as_slice()[ji], se.dg.jn_sb.as_slice()[ji]);
                             let sp = mir_locks_st.join_span(se, base, b, bk_i, si, s, bnode);
                             push_site(lp, AT_JOIN, NONE, scp, sp, hlo, hhi, false, (NONE, 0, 0));
@@ -584,7 +588,7 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
                     let ci = cx.cand(dl);
                     if ci != NONE as usize { cx.clear_held(&mut rows, scratch, ci); }
                 }
-                let (d_hlo, mut d_hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, scratch);
+                let (d_hlo, mut d_hhi) = push_held_from_bits(lp, se, cx, base, b, &rows, scratch);
                 let mut has_more = false;
                 if drop_whole && is_later {
                     let d_cand = cx.cand(dl);
@@ -627,7 +631,7 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
         }
     }
     if cx.holding(&rows, any_r) {
-        let (alo, ahi) = push_held_from_bits(lp, se, &cx, base, b, &rows, any_r);
+        let (alo, ahi) = push_held_from_bits(lp, se, cx, base, b, &rows, any_r);
         for h in alo..ahi { any_held_out.push(h); }
     }
     if body_holds { *holds_out = true; }
@@ -636,6 +640,7 @@ fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize
 // Scans every MIR fn decl (including all its nested closures/spawn bodies) in `m`, returning
 // `LockProg` with `BodyLocks` and `BodyDrops` matching Stage0.
 pub fn scan_program(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, lx: &lex.Lexer, set: &source.SourceSet, bk: &bkinds.BKinds, ek: &bkinds_ext.ExtKinds, tq: &tc_traits.Tq, guard: u32) -> LockProg {
+    m.assert_whole();
     let mut lp = empty_prog();
     let se = mir_locks_st.ScanEnv.{ m: m, dg: dg, sg: sg, ds: ds, nm: nm, tree: tree, t: t, cut: cut, lx: lx, set: set, bk: bk, ek: ek, tq: tq, guard: guard };
     let nb = m.bodies();
@@ -643,6 +648,8 @@ pub fn scan_program(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decl
     let mut dropped = vec.Vec::<u32>.new();
     let mut any_held = vec.Vec::<u32>.new();
     let mut cl_tmp = vec.Vec::<u32>.new();
+    let mut root_drops = vec.Vec::<u32>.new();
+    let mut cx = BodyCx.new();
     let mut b: usize = 0;
     while b < nb {
         let top = b;
@@ -669,11 +676,11 @@ pub fn scan_program(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decl
         lp.bd_ok.push(true);
         let _ = lp.drops_of_decl.insert(d as u64, bd_i);
         let site_lo = lp.s_kind.len() as% u32;
-        let mut root_drops = vec.Vec::<u32>.new();
+        root_drops.clear();
         for x in top..end {
             dropped.clear();
             let bnode = m.node.as_slice()[x];
-            scan_body(&se, &mut lp, base, x, env, &sc, bnode, &mut holds, &mut calls, &mut dropped, &mut any_held);
+            scan_body(&se, &mut cx, &mut lp, base, x, env, &sc, bnode, &mut holds, &mut calls, &mut dropped, &mut any_held);
             let dp = sort.sort_perm(dropped.as_slice());
             cl_tmp.clear();
             for j in 0..dp.len() {

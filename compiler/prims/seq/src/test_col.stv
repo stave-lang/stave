@@ -1,0 +1,43 @@
+import col;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+test fn append_rebased_moves_every_id_but_none() {
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        let mut src = vec.Vec::<u32>.new();
+        for i in 0..n {
+            src.push(if i % 5 == 3 then idx.NONE else i as% u32);
+        }
+        let mut out = vec.Vec::<u32>.new();
+        out.push(idx.NONE);
+        out.push(9);
+        col.append_rebased(&mut out, src.as_slice(), 1000);
+        col.append_rebased(&mut out, src.as_slice(), 0);
+        debug.assert(out.len() == 2 + 2 * n && out[0] == idx.NONE && out[1] == 9, "the old elements stay");
+        for i in 0..n {
+            let want = if i % 5 == 3 then idx.NONE else (i as% u32) + 1000;
+            debug.assert(out[2 + i] == want, "NONE stays, others move");
+            debug.assert(out[2 + n + i] == src[i], "base 0 copies");
+        }
+    }
+    let mut top = vec.Vec::<u32>.new();
+    col.append_rebased(&mut top, &[0u32, 1, 2, 3, 4], 0xffff_fffa);
+    debug.assert(top[4] == 0xffff_fffe, "the largest id");
+}
+
+test fn a_refilled_column_holds_nothing_of_the_old_one() {
+    let mut v = vec.Vec::<u32>.new();
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        for i in 0..v.len() { v[i] = 77; }
+        col.refill(&mut v, n, k as% u32);
+        debug.assert(v.as_slice().eq(col.filled(n, k as% u32).as_slice()), "n copies");
+        v.push(9);
+        let w = col.taken(&mut v, n, 5u32);
+        debug.assert(v.len() == 0 && w.as_slice().eq(col.filled(n, 5u32).as_slice()), "the column moves out");
+        v = w;
+    }
+}

@@ -98,8 +98,9 @@ fn new_image() -> image.Image {
 }
 
 fn emit(ld: &read.Loaded, lib: cg.Lib, img: &mut image.Image) -> Result<libstack.Report, cg.Fault> {
-    let g = be_stack.lib_graph(&ld.m);
-    let e = module.emit_lib(&ld.m, lib, false, features.baseline(ld.m.target), g.slots.as_slice(), img)?;
+    let p = module.plan(&ld.m, true, features.baseline(ld.m.target));
+    let g = be_stack.lib_graph(&ld.m, &p.scan);
+    let e = module.emit_lib(&ld.m, &p, lib, false, features.baseline(ld.m.target), g.slots.as_slice(), img)?;
     let r = module.lib_stack(&ld.m, &g, &e, img)?;
     module.finish(img, &e)?;
     return Result.Ok(r);
@@ -210,9 +211,10 @@ test fn a_float_export_passes_its_values_in_vector_registers() {
 test fn a_library_holds_the_exports_and_nothing_an_executable_alone_needs() {
     let src = plain();
     let ld = loaded(src.as_slice());
-    let g = be_stack.lib_graph(&ld.m);
+    let p = module.plan(&ld.m, true, features.baseline(ld.m.target));
+    let g = be_stack.lib_graph(&ld.m, &p.scan);
     let mut img = new_image();
-    match module.emit_lib(&ld.m, LIB, false, features.baseline(ld.m.target), g.slots.as_slice(), &mut img) {
+    match module.emit_lib(&ld.m, &p, LIB, false, features.baseline(ld.m.target), g.slots.as_slice(), &mut img) {
         Result.Ok(e) => {
             let names = ["nl_mix", "nl_half", "stave_set_hooks", "stave_panic_count", "stave_last_panic_copy", "stave_last_panic_ptr", "stave_last_panic_len"];
             debug.assert(e.exports.len() == names.len(), "the exports and the five of the runtime");

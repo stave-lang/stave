@@ -355,11 +355,11 @@ test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
     g.site.push(0);
     g.site.push(1);
 
-    let mut raw = cg_ext.RawEdges.new();
+    let mut raw = test_cg_scc.RawEdges.new();
     raw.push(0, 2, cg_ext.EK_DISPATCH, 42, 0, true);
     let tk_spawn = [terminals.T_KW_SPAWN];
     let mut ce = cg_ext.empty_for(&g);
-    cg_ext.finish_edges(&g, &raw, &tk_spawn, &mut ce);
+    test_cg_scc.finish_edges(&g, &raw, &tk_spawn, &mut ce);
 
     let mut m = model.Module.new();
     m.target = 0;

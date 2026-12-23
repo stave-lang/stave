@@ -1,0 +1,256 @@
+import consteval;
+import depth_walk;
+import gpu_sig;
+import sigs;
+import ir.types;
+import prims.ragged;
+import std.core;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const WORDS: usize = 3;
+
+pub view struct Fork {
+    pub sg: sigs.Sigs,
+    main: &sigs.Sigs,
+}
+
+impl core.Drop for Fork {
+    fn drop(&mut self) {
+        let (a, b) = (&mut self.sg.cx, &self.main.cx);
+        give_back(&mut a.parent, &b.parent);
+        give_back(&mut a.uses.key, &b.uses.key);
+        give_back(&mut a.uses.off, &b.uses.off);
+        give_back(&mut a.uses.tag, &b.uses.tag);
+        give_back(&mut a.uses.target, &b.uses.target);
+        give_back(&mut a.uses.unres, &b.uses.unres);
+        give_back(&mut a.uses.lost, &b.uses.lost);
+        give_back(&mut a.uses.item_lo, &b.uses.item_lo);
+        give_back(&mut a.uses.node_at, &b.uses.node_at);
+        give_back(&mut a.uses.node_lo, &b.uses.node_lo);
+    }
+}
+
+unsafe("the result is only read, and `give_back` takes it before xs changes or ends") fn lent<T: Copy>(xs: &vec.Vec<T>) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.new();
+    debug.assert(mem.type_size::<vec.Vec<T>>() == WORDS * mem.type_size::<usize>(), "a Vec is three words");
+    let src = xs as *const vec.Vec<T> as *const [*mut u8; WORDS];
+    let dst = &mut out as *mut vec.Vec<T> as *mut [*mut u8; WORDS];
+    unsafe("both are one Vec, three words; the words are Copy, so xs keeps its own, and the empty Vec written over owns no memory") { dst.write(src.read()); }
+    return out;
+}
+
+fn give_back<T: Copy>(xs: &mut vec.Vec<T>, own: &vec.Vec<T>) {
+    let x = mem.replace(xs, vec.Vec::<T>.new());
+    let same = mem.slice_ptr(x.as_slice()) as usize == mem.slice_ptr(own.as_slice()) as usize && x.len() == own.len() && x.capacity() == own.capacity();
+    mem.forget(x);
+    debug.assert(same, "a lent column is the one it was lent from");
+}
+
+fn col<T: Copy>(xs: &vec.Vec<T>) -> vec.Vec<T> {
+    return vec.Vec::<T>.from_slice(xs.as_slice());
+}
+
+fn rows<T: Copy>(xs: &ragged.Ragged<T>) -> ragged.Ragged<T> {
+    let mut out = ragged.Ragged::<T>.new();
+    for i in 0..xs.rows() {
+        out.push_row(xs.row(i));
+    }
+    return out;
+}
+
+pub fn table(src: &types.Table) -> types.Table {
+    let mut out = types.Table.new();
+    for i in 0..src.len() {
+        let t = i as% u32;
+        let x = src.x(t);
+        out.begin();
+        for k in 0..x.len() {
+            out.push(x[k]);
+        }
+        let _ = out.intern(src.tag_of(t), src.a_of(t), src.b_of(t));
+    }
+    debug.assert(out.len() == src.len(), "a copy keeps every type id");
+    out.refused = src.refused;
+    out.cnt_n = src.cnt_n;
+    out.cnt_max = src.cnt_max;
+    out.cnt_over = src.cnt_over;
+    out.cnt_at = src.cnt_at;
+    return out;
+}
+
+fn gens(g: &consteval.Gens) -> consteval.Gens {
+    return consteval.Gens.{
+        lo: col(&g.lo),
+        name: col(&g.name),
+        node: col(&g.node),
+        is_const: col(&g.is_const),
+        cty: col(&g.cty),
+        is_view: col(&g.is_view),
+    };
+}
+
+fn consts(c: &consteval.Consts) -> consteval.Consts {
+    return consteval.Consts.{
+        state: col(&c.state),
+        ty: col(&c.ty),
+        neg: col(&c.neg),
+        mag: col(&c.mag),
+        val: col(&c.val),
+        dfr: col(&c.dfr),
+        v_kind: col(&c.v_kind),
+        v_a: col(&c.v_a),
+        v_b: col(&c.v_b),
+        v_bytes: col(&c.v_bytes),
+        v_kids: col(&c.v_kids),
+        v_str: col(&c.v_str),
+        last_val: c.last_val,
+    };
+}
+
+fn lay(l: &consteval.Lay) -> consteval.Lay {
+    let mut out = consteval.Lay.new();
+    for k in 0..l.len() {
+        out.add(l.row.as_slice()[k], l.it.as_slice()[k], l.sc.as_slice()[k]);
+        out.st.as_mut_slice()[k] = l.st.as_slice()[k];
+        out.size.as_mut_slice()[k] = l.size.as_slice()[k];
+        out.aln.as_mut_slice()[k] = l.aln.as_slice()[k];
+        out.met.as_mut_slice()[k] = l.met.as_slice()[k];
+    }
+    return out;
+}
+
+fn embeds(e: &consteval.EmbedCache) -> consteval.EmbedCache {
+    return consteval.EmbedCache.{
+        file_pkg: col(&e.file_pkg),
+        pkg_dir: rows(&e.pkg_dir),
+        file_rel_dir: rows(&e.file_rel_dir),
+        keys: rows(&e.keys),
+        status: col(&e.status),
+        size: col(&e.size),
+        data: rows(&e.data),
+        asked: e.asked,
+    };
+}
+
+fn eval_ctx(c: &consteval.Cx, uses: consteval.Uses, parent: vec.Vec<u32>) -> consteval.Cx {
+    return consteval.Cx.{
+        tab: table(&c.tab),
+        uses: uses,
+        parent: parent,
+        gens: gens(&c.gens),
+        consts: consts(&c.consts),
+        ty: col(&c.ty),
+        ready: col(&c.ready),
+        skip: c.skip,
+        lay: lay(&c.lay),
+        sc: c.sc,
+        hits: c.hits,
+        wait: col(&c.wait),
+        rep: consteval.Reports.new(),
+        dfr: c.dfr,
+        typing_only: c.typing_only,
+        type_pos: c.type_pos,
+        sigs_done: c.sigs_done,
+        stop: c.stop,
+        held: col(&c.held),
+        rec_req: c.rec_req,
+        held_req: col(&c.held_req),
+        held_at: col(&c.held_at),
+        cur_decl: c.cur_decl,
+        fail_cover: col(&c.fail_cover),
+        unres_hit: c.unres_hit,
+        unready_hit: c.unready_hit,
+        const_end_only: col(&c.const_end_only),
+        unm_cycle: col(&c.unm_cycle),
+        sf_lo: col(&c.sf_lo),
+        sf_n: col(&c.sf_n),
+        sf_pool: col(&c.sf_pool),
+        fpos: col(&c.fpos),
+        adt_vlo: col(&c.adt_vlo),
+        adt_vn: col(&c.adt_vn),
+        var_decl: col(&c.var_decl),
+        var_shape: col(&c.var_shape),
+        var_flo: col(&c.var_flo),
+        var_fn: col(&c.var_fn),
+        fld_decl: col(&c.fld_decl),
+        fld_name: col(&c.fld_name),
+        fld_ty: col(&c.fld_ty),
+        file_mod: col(&c.file_mod),
+        t_option: c.t_option,
+        opt_none: c.opt_none,
+        opt_some: c.opt_some,
+        ctor_decl: col(&c.ctor_decl),
+        ctor_ret: col(&c.ctor_ret),
+        ctor_plo: col(&c.ctor_plo),
+        ctor_pn: col(&c.ctor_pn),
+        ctor_ptys: col(&c.ctor_ptys),
+        lay_st: col(&c.lay_st),
+        lay_sz: col(&c.lay_sz),
+        lay_al: col(&c.lay_al),
+        lay_h: col(&c.lay_h),
+        lay_unk_d: col(&c.lay_unk_d),
+        lay_err: col(&c.lay_err),
+        ty_said: col(&c.ty_said),
+        emb: embeds(&c.emb),
+    };
+}
+
+fn kernels(g: &gpu_sig.KernelSig) -> gpu_sig.KernelSig {
+    return gpu_sig.KernelSig.{
+        gt: g.gt,
+        is_kernel: col(&g.is_kernel),
+        witness_kind: col(&g.witness_kind),
+        sig_ok: col(&g.sig_ok),
+        param_kinds: rows(&g.param_kinds),
+    };
+}
+
+pub fn signatures(s: &sigs.Sigs) -> Fork from s {
+    let u = &s.cx.uses;
+    unsafe("a fork borrows s, its destructor gives the columns back, and no pass after the signatures writes them") {
+        let uses = consteval.Uses.{
+            key: lent(&u.key),
+            off: lent(&u.off),
+            tag: lent(&u.tag),
+            target: lent(&u.target),
+            unres: lent(&u.unres),
+            lost: lent(&u.lost),
+            item_lo: lent(&u.item_lo),
+            node_at: lent(&u.node_at),
+            node_lo: lent(&u.node_lo),
+        };
+        return Fork.{ sg: copied(s, uses, lent(&s.cx.parent)), main: s };
+    }
+}
+
+fn copied(s: &sigs.Sigs, uses: consteval.Uses, parent: vec.Vec<u32>) -> sigs.Sigs {
+    return sigs.Sigs.{
+        cx: eval_ctx(&s.cx, uses, parent),
+        sflags: col(&s.sflags),
+        feats: col(&s.feats),
+        deny: col(&s.deny),
+        params: rows(&s.params),
+        rfrom: rows(&s.rfrom),
+        pfrom: rows(&s.pfrom),
+        trait_ref: col(&s.trait_ref),
+        gp_bounds: rows(&s.gp_bounds),
+        b_trait: col(&s.b_trait),
+        b_args: rows(&s.b_args),
+        al_head: col(&s.al_head),
+        al_next: col(&s.al_next),
+        al_decl: col(&s.al_decl),
+        al_sargs: rows(&s.al_sargs),
+        al_mask: rows(&s.al_mask),
+        sites: sigs.Sites.new(),
+        rows: sigs.Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
+        const_drop: col(&s.const_drop),
+        dwalk: depth_walk.new_walk(),
+        dwalk_at: s.dwalk_at,
+        bad_view: col(&s.bad_view),
+        gpu: kernels(&s.gpu),
+        rounds: s.rounds,
+        tries: s.tries,
+    };
+}

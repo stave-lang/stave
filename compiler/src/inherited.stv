@@ -36,14 +36,12 @@ import bkinds;
 import callgraph;
 import captures;
 import cg_whole;
-import consteval;
 import decls;
 import diag;
 import diag_sigs;
 import diag_tc;
 import files;
 import gates;
-import inst;
 import generated.terminals;
 import intern;
 import items;
@@ -62,7 +60,9 @@ import tc_gates;
 import tc_rows;
 import tc_traits;
 import text;
+import traits;
 import unsafety;
+import wide_reach;
 import ir.types;
 import prims.col;
 import std.idx;
@@ -71,76 +71,29 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 const ERR: u32 = types.ERR;
+const INST_MAX: u32 = 256;
 
-// The reports found: caller and its feature node, callee decl (NONE: a glue's `drop`), whether
-// case `drops`, the type argument named (NONE: none), the missing features, the site and the `)`
-// closing the call written there (0: none), whether a drop.
-struct Found {
-    caller: vec.Vec<u32>,
-    node: vec.Vec<u32>,
-    // the node the caller's edge goes to
-    edge: vec.Vec<u32>,
-    callee: vec.Vec<u32>,
-    drops: vec.Vec<bool>,
-    arg: vec.Vec<u32>,
-    miss: vec.Vec<u64>,
-    site: vec.Vec<u32>,
-    end: vec.Vec<u32>,
-    drop: vec.Vec<bool>,
-    // E0702 case `inherited`: the vector no feature holds and its bits (NONE, 0: an E0704)
-    wty: vec.Vec<u32>,
-    wbits: vec.Vec<u32>,
+struct Report {
+    caller: u32,
+    node: u32,
+    callee: u32,
+    drops: bool,
+    arg: u32,
+    miss: u64,
+    site: u32,
+    end: u32,
+    drop: bool,
+    wty: u32,
+    wbits: u32,
 }
 
-impl Found {
-    fn truncate(&mut self, n: usize) {
-        self.caller.truncate(n);
-        self.node.truncate(n);
-        self.edge.truncate(n);
-        self.callee.truncate(n);
-        self.drops.truncate(n);
-        self.arg.truncate(n);
-        self.miss.truncate(n);
-        self.site.truncate(n);
-        self.end.truncate(n);
-        self.drop.truncate(n);
-        self.wty.truncate(n);
-        self.wbits.truncate(n);
-    }
+impl Copy for Report {}
 
-    // Keeps the reports i with keep[i], in order.
-    fn retain(&mut self, keep: &[bool]) {
-        let mut n: usize = 0;
-        for i in 0..keep.len() {
-            if !keep[i] { continue; }
-            let caller = self.caller.as_slice()[i];
-            self.caller.as_mut_slice()[n] = caller;
-            let node = self.node.as_slice()[i];
-            self.node.as_mut_slice()[n] = node;
-            let edge = self.edge.as_slice()[i];
-            self.edge.as_mut_slice()[n] = edge;
-            let callee = self.callee.as_slice()[i];
-            self.callee.as_mut_slice()[n] = callee;
-            let drops = self.drops.as_slice()[i];
-            self.drops.as_mut_slice()[n] = drops;
-            let arg = self.arg.as_slice()[i];
-            self.arg.as_mut_slice()[n] = arg;
-            let miss = self.miss.as_slice()[i];
-            self.miss.as_mut_slice()[n] = miss;
-            let site = self.site.as_slice()[i];
-            self.site.as_mut_slice()[n] = site;
-            let end = self.end.as_slice()[i];
-            self.end.as_mut_slice()[n] = end;
-            let drop = self.drop.as_slice()[i];
-            self.drop.as_mut_slice()[n] = drop;
-            let wty = self.wty.as_slice()[i];
-            self.wty.as_mut_slice()[n] = wty;
-            let wbits = self.wbits.as_slice()[i];
-            self.wbits.as_mut_slice()[n] = wbits;
-            n = n + 1;
-        }
-        self.truncate(n);
-    }
+struct Callers {
+    decl: vec.Vec<u32>,
+    known: vec.Vec<bool>,
+    hot: vec.Vec<bool>,
+    ask: vec.Vec<bool>,
 }
 
 // A visited set stamped by generation (one pass of a walk) and a stack, reused across walks so
@@ -208,129 +161,136 @@ pub fn check(
     target: u32,
     base: u64,
 ) -> bool {
-    let (spelled, widest, has_needs) = user_simd(fl, set, t, cut);
-    let legal_max = mono.max_legal_vector_bits(target, base);
-    if !wide_types(&sg.cx.tab, legal_max) || !spelled { return false; }
-    let calls = mono.rule_target(target) && !cg.truncated && (x86 || widest > legal_max || has_needs);
-    let dev = callgraph.device_only(cg, ds);
-    let mut seen_decl = col.filled(ds.decls(), false);
-    let mut host_decl = col.filled(ds.decls(), false);
-    for u in 0..cg.nodes() {
-        if cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
-        let ud = cg.decl.as_slice()[u];
-        if ud == NONE || (ud as usize) >= ds.decls() { continue; }
-        seen_decl.as_mut_slice()[ud as usize] = true;
-        if !dev.as_slice()[u] { host_decl.as_mut_slice()[ud as usize] = true; }
-    }
-    let mut callers = vec.Vec::<u32>.new();
-    let mut known = vec.Vec::<bool>.new();
-    for c in 0..ds.decls() {
-        let k = ds.kind.as_slice()[c];
-        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
-        if (ds.flags.as_slice()[c] & decls.F_KERNEL) != 0 || (seen_decl.as_slice()[c] && !host_decl.as_slice()[c]) { continue; }
-        let f = tc.fx.body.as_slice()[c];
-        if f & tc_facts.B_CHECKED == 0 || f & tc_facts.B_ERROR != 0 { continue; }
-        callers.push(c as% u32);
-        known.push(f & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) == 0);
-    }
-    if callers.len() == 0 { return false; }
+    let max = mono.max_legal_vector_bits(target, base);
+    if !wide_types(&sg.cx.tab, max) { return false; }
+    let (spelled, widest, has_needs) = user_simd(fl, nm, t, cut);
+    if !spelled { return false; }
+    let calls = mono.rule_target(target) && !cg.truncated && (x86 || widest > max || has_needs);
+    let callers = callers_of(cg, &*tc, &*sg, ds, fl, md, tree, max, calls);
+    if !any_of(callers.hot.as_slice()) && !any_of(callers.ask.as_slice()) { return false; }
     let taken = mem.replace(bk_opt, Option.None);
     if taken.is_none() { return false; }
-    let b = taken.unwrap();
-    let mut lo = lw.new(tc_traits.new(&*sg, ds, fl, md, nm), b, ds, sg.cx.tab.len());
+    let mut lo = lw.new(tc_traits.new(&*sg, ds, fl, md, nm), taken.unwrap(), ds, sg.cx.tab.len());
     let kn = lw_known.build(fl, md, ds, nm, tc);
-    let mut f = Found.{ caller: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), edge: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), drops: vec.Vec::<bool>.new(), arg: vec.Vec::<u32>.new(), miss: vec.Vec::<u64>.new(), site: vec.Vec::<u32>.new(), end: vec.Vec::<u32>.new(), drop: vec.Vec::<bool>.new(), wty: vec.Vec::<u32>.new(), wbits: vec.Vec::<u32>.new() };
+    let mut f = vec.Vec::<Report>.new();
     let mut refused = vec.Vec::<u32>.new();
     let mut unworded = vec.Vec::<u32>.new();
+    let mut held = vec.Vec::<Held>.new();
     lo.adopt(&mut sg.cx.tab);
     lo.s_mono.ev_on = true;
-    let mut cnode = vec.Vec::<u32>.new();
-    let mut bg = Gate.{ decl: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), bits: vec.Vec::<u32>.new(), max: vec.Vec::<u32>.new() };
-    let mut gated = col.filled(ds.decls(), false);
-    gate_bodies(&mut lo, &lw.In.{ tree: tree, t: t, mate: cut.mate.as_slice(), cut: cut, set: set, file: cut.file.as_slice(), fl: fl, md: md, ds: ds, nm: nm, sg: &*sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: st, cp: cp, mr: mr, kn: &kn, x86: x86, target: target, base: base }, callers.as_slice(), known.as_slice(), &mut bg, gated.as_mut_slice());
-    if calls {
-        find_all(&mut lo, &lw.In.{ tree: tree, t: t, mate: cut.mate.as_slice(), cut: cut, set: set, file: cut.file.as_slice(), fl: fl, md: md, ds: ds, nm: nm, sg: &*sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: st, cp: cp, mr: mr, kn: &kn, x86: x86, target: target, base: base }, callers.as_slice(), known.as_slice(), gated.as_slice(), &mut f, &mut refused, &mut unworded, &mut cnode);
-        let (rlo, rto) = reversed(&lo);
-        unknown_reach(&lo, tc, rlo.as_slice(), rto.as_slice(), &mut f, &mut refused);
+    {
+        let x = lw.In.{ tree: tree, t: t, mate: cut.mate.as_slice(), cut: cut, set: set, file: cut.file.as_slice(), fl: fl, md: md, ds: ds, nm: nm, sg: &*sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: st, cp: cp, mr: mr, kn: &kn, x86: x86, target: target, base: base };
+        let gated = gate_bodies(&mut lo, &x, &callers, &mut held);
+        if calls { find_all(&mut lo, &x, &callers, gated.as_slice(), &mut f, &mut refused, &mut unworded); }
     }
     lo.adopt(&mut sg.cx.tab);
     let none = bkinds.BKinds.empty();
     *bk_opt = Option.Some(mem.replace(&mut lo.bk, none));
-    report_gate(d, &bg, sg, ds, nm, lx, set, t, tc);
-    report(d, &f, sg, ds, md, nm, lx, set, t, tc, target, base);
+    report_gate(d, held.as_slice(), sg, ds, nm, lx, set, t, tc);
+    report(d, f.as_slice(), sg, ds, md, nm, lx, set, t, tc, target, base);
     unsafety.mark(tc, unworded.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, refused.as_slice(), tc_facts.B_ERROR);
     return refused.len() > 0 || unworded.len() > 0;
 }
 
-// Refuses each caller of f that reaches a generic body whose error state is not known (as for a
-// caller): stage0's graph gives it no edges where it has an error.
-// The feature graph's edges reversed: the nodes with an edge to w are `rto[rlo[w]..rlo[w + 1]]`.
+fn any_of(xs: &[bool]) -> bool {
+    return xs.any(fn(b: bool) -> bool { return b; });
+}
+
+fn callers_of(cg: &callgraph.Graph, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, tree: &ast.Ast, max: u32, calls: bool) -> Callers {
+    let dev = callgraph.device_only(cg, ds);
+    let mut on_device = col.filled(ds.decls(), false);
+    let mut on_host = col.filled(ds.decls(), false);
+    for u in 0..cg.nodes() {
+        let d = cg.decl.as_slice()[u] as usize;
+        if cg.kind.as_slice()[u] != callgraph.NK_FN || d >= ds.decls() { continue; }
+        if dev.as_slice()[u] { on_device.as_mut_slice()[d] = true; } else { on_host.as_mut_slice()[d] = true; }
+    }
+    let mut out = Callers.{ decl: vec.Vec::<u32>.new(), known: vec.Vec::<bool>.new(), hot: vec.Vec::<bool>.new(), ask: vec.Vec::<bool>.new() };
+    for c in 0..ds.decls() {
+        let k = ds.kind.as_slice()[c];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        if (ds.flags.as_slice()[c] & decls.F_KERNEL) != 0 || (on_device.as_slice()[c] && !on_host.as_slice()[c]) { continue; }
+        let f = tc.fx.body.as_slice()[c];
+        if f & tc_facts.B_CHECKED == 0 || f & tc_facts.B_ERROR != 0 { continue; }
+        let p = traits.decl_pkg(ds, md.mod_pkg.as_slice(), c as% u32) as usize;
+        if p >= fl.pkg_builtin.len() || fl.pkg_builtin.as_slice()[p] { continue; }
+        out.decl.push(c as% u32);
+        out.known.push(f & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) == 0);
+    }
+    let types_hot = wide_reach.hot_types(&sg.cx.tab, &tc.tq.sh, max);
+    out.hot = wide_reach.hot_bodies(tc, sg, ds, tree, &types_hot, out.decl.as_slice(), 0);
+    let quiet = calls && is_quiet(cg, tc, sg, ds, tree, &types_hot);
+    for i in 0..out.decl.len() {
+        let c = out.decl.as_slice()[i];
+        let sc = sigs.scope_of(&sg.cx, ds, c, NONE);
+        let plain = sc.par_lo == sc.par_hi && sc.own_lo == sc.own_hi;
+        out.ask.push(calls && plain && (!quiet || out.hot.as_slice()[i] || cg.of_decl.as_slice()[c as usize] == NONE));
+    }
+    return out;
+}
+
+pub fn is_quiet(cg: &callgraph.Graph, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, hot: &wide_reach.Hot) -> bool {
+    if cg.capped || cg.unresolved || cg.lacks || cg.unplaced || cg.refused.len() > 0 { return false; }
+    if cg.nodes() >= callgraph.NODE_BUDGET / 2 || cg.max_instances() >= INST_MAX { return false; }
+    let unknown = wide_reach.hot_types(&sg.cx.tab, &tc.tq.sh, NONE);
+    if 2 * unknown.peak > types.MAX_HEIGHT { return false; }
+    let mut seen = col.filled(ds.decls(), false);
+    let mut bodies = vec.Vec::<u32>.new();
+    for v in 0..cg.nodes() {
+        if cg.open.as_slice()[v] || hot.has(cg.gty.as_slice()[v]) { return false; }
+        let args = cg.args(v as% u32);
+        if args.len() == 0 { continue; }
+        let mut k: usize = 0;
+        while k + 2 < args.len() {
+            if args[k] != types.GA_VALUE && (args[k] != types.GA_TYPE || hot.has(args[k + 1])) { return false; }
+            k = k + 3;
+        }
+        let d = cg.decl.as_slice()[v];
+        if seen.as_slice()[d as usize] { continue; }
+        seen.as_mut_slice()[d as usize] = true;
+        if tc.fx.body.as_slice()[d as usize] & (tc_facts.B_CHECKED | tc_facts.B_ERROR) == tc_facts.B_CHECKED { bodies.push(d); }
+    }
+    return !any_of(wide_reach.hot_bodies(tc, sg, ds, tree, &unknown, bodies.as_slice(), 0).as_slice());
+}
+
 fn reversed(lo: &lw.Lower) -> (vec.Vec<u32>, vec.Vec<u32>) {
     let s = &lo.s_mono;
     let n = s.fg_decl.len();
-    let mut rlo = col.filled(n + 1, 0u32);
+    let mut out_lo = vec.Vec::<u32>.with_capacity(n + 1);
+    let mut to = vec.Vec::<u32>.with_capacity(s.fg_epool.len());
+    out_lo.push(0);
     for v in 0..n {
         let elo = s.fg_elo.as_slice()[v] as usize;
-        for k in elo..elo + s.fg_en.as_slice()[v] as usize {
-            let w = s.fg_epool.as_slice()[k] as usize;
-            let x = rlo.as_slice()[w + 1] + 1;
-            rlo.as_mut_slice()[w + 1] = x;
-        }
+        to.extend_from_slice(&s.fg_epool.as_slice()[elo..elo + s.fg_en.as_slice()[v] as usize]);
+        out_lo.push(to.len() as% u32);
     }
-    for v in 0..n {
-        let x = rlo.as_slice()[v + 1] + rlo.as_slice()[v];
-        rlo.as_mut_slice()[v + 1] = x;
-    }
-    let mut fill = col.filled(n, 0u32);
-    let mut rto = col.filled(rlo.as_slice()[n] as usize, 0u32);
-    for v in 0..n {
-        let elo = s.fg_elo.as_slice()[v] as usize;
-        for k in elo..elo + s.fg_en.as_slice()[v] as usize {
-            let w = s.fg_epool.as_slice()[k] as usize;
-            let at = rlo.as_slice()[w] + fill.as_slice()[w];
-            rto.as_mut_slice()[at as usize] = v as% u32;
-            fill.as_mut_slice()[w] = at + 1 - rlo.as_slice()[w];
-        }
-    }
-    return (rlo, rto);
+    return callgraph.transpose(n, out_lo.as_slice(), to.as_slice());
 }
 
-fn unknown_reach(lo: &lw.Lower, tc: &tc_rows.Typeck, rlo: &[u32], rto: &[u32], f: &mut Found, refused: &mut vec.Vec<u32>) {
-    if f.caller.len() == 0 { return; }
+// Refuses each caller of f that reaches a generic body whose error state is not known (as for a
+// caller): stage0's graph gives it no edges where it has an error.
+fn unknown_reach(lo: &lw.Lower, x: &lw.In, rlo: &[u32], rto: &[u32], f: &mut vec.Vec<Report>, refused: &mut vec.Vec<u32>) {
+    if f.len() == 0 { return; }
     let s = &lo.s_mono;
     let n = s.fg_decl.len();
-    let mut bad = col.filled(n, false);
-    let mut stack = vec.Vec::<u32>.new();
+    let mut seeds = vec.Vec::<bool>.with_capacity(n);
     for v in 0..n {
         let d = s.fg_decl.as_slice()[v];
-        if d == NONE { continue; }
-        let fl = tc.fx.body.as_slice()[d as usize];
-        let known = fl & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) == 0;
-        if known { continue; }
-        bad.as_mut_slice()[v] = true;
-        stack.push(v as% u32);
+        seeds.push(d != NONE && x.fx.body.as_slice()[d as usize] & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) != 0);
     }
-    while stack.len() > 0 {
-        let w = stack.as_slice()[stack.len() - 1] as usize;
-        stack.truncate(stack.len() - 1);
-        for k in rlo[w] as usize..rlo[w + 1] as usize {
-            let u = rto[k] as usize;
-            if bad.as_slice()[u] { continue; }
-            bad.as_mut_slice()[u] = true;
-            stack.push(u as% u32);
+    let bad = callgraph.reach(n, rlo, rto, seeds.as_slice());
+    let mut kept: usize = 0;
+    for i in 0..f.len() {
+        let r = f.as_slice()[i];
+        if bad.as_slice()[r.node as usize] {
+            if refused.len() == 0 || refused.as_slice()[refused.len() - 1] != r.caller { refused.push(r.caller); }
+            continue;
         }
+        f.as_mut_slice()[kept] = r;
+        kept = kept + 1;
     }
-    let mut keep = col.filled(f.caller.len(), true);
-    let mut any = false;
-    for i in 0..f.caller.len() {
-        if !bad.as_slice()[f.node.as_slice()[i] as usize] { continue; }
-        keep.as_mut_slice()[i] = false;
-        any = true;
-        let c = f.caller.as_slice()[i];
-        if refused.len() == 0 || refused.as_slice()[refused.len() - 1] != c { refused.push(c); }
-    }
-    if any { f.retain(keep.as_slice()); }
+    f.truncate(kept);
 }
 
 // Stage0's node id order over the feature graph (`rank` per node, NONE: not reached): stage0
@@ -413,9 +373,18 @@ fn inherits(lo: &lw.Lower, m: u32) -> bool {
 // source spells one, no caller reaches an instance or glue that inherits features and no body
 // holds a vector, so the check finds nothing. Also the widest vector or mask spelled (all bits
 // set for the generic spellings, whose width is not read here) and whether a `needs` is spelled.
-fn user_simd(fl: &files.FileList, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) -> (bool, u32, bool) {
-    let nt = t.kind.len();
-    let mut any = false;
+fn user_simd(fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items) -> (bool, u32, bool) {
+    let kind = t.kind.as_slice();
+    let names = nm.tok_str.as_slice();
+    let mut bits = vec.Vec::<u32>.with_capacity(nm.tab.len());
+    let mut most: u32 = 0;
+    for s in 0..nm.tab.len() {
+        let name = nm.tab.text(s);
+        let (pk, _, _) = sigs.prim_of(name);
+        let b = if pk == 4 || pk == 5 then 0xffff_ffffu32 else gates.named_bits(name);
+        bits.push(b);
+        if b > most { most = b; }
+    }
     let mut widest: u32 = 0;
     let mut has_needs = false;
     for it in 0..cut.len() {
@@ -425,21 +394,16 @@ fn user_simd(fl: &files.FileList, set: &source.SourceSet, t: &lex.Tokens, cut: &
         if p >= fl.pkg_builtin.len() { return (true, 0xffff_ffffu32, true); }
         if fl.pkg_builtin.as_slice()[p] { continue; }
         let lo = cut.tok_lo.as_slice()[it] as usize;
-        let hi = cut.tok_hi.as_slice()[it] as usize;
-        for k in lo..hi + 1 {
-            if k >= nt { break; }
-            let kk = t.kind.as_slice()[k];
-            if kk == terminals.T_KW_NEEDS { has_needs = true; }
-            if kk != terminals.T_IDENT { continue; }
-            let name = consteval.tok_text(t, set, cut, it as% u32, k as% u32, false);
-            let (pk, _, _) = sigs.prim_of(name);
-            if pk < 2 || pk > 5 { continue; }
-            any = true;
-            let b = if pk >= 4 then 0xffff_ffffu32 else gates.named_bits(name);
-            if b > widest { widest = b; }
+        let mut hi = cut.tok_hi.as_slice()[it] as usize + 1;
+        if hi > kind.len() { hi = kind.len(); }
+        if lo >= hi { continue; }
+        has_needs = has_needs || !(&kind[lo..hi]).find_byte(terminals.T_KW_NEEDS).is_none();
+        for k in lo..hi {
+            if widest == most { break; }
+            if kind[k] == terminals.T_IDENT && bits.as_slice()[names[k] as usize] > widest { widest = bits.as_slice()[names[k] as usize]; }
         }
     }
-    return (any, widest, has_needs);
+    return (widest > 0, widest, has_needs);
 }
 
 // Whether type table tab has a vector or mask wider than max bits.
@@ -450,84 +414,68 @@ fn wide_types(tab: &types.Table, max: u32) -> bool {
     return false;
 }
 
-// The call rule at each caller (`known`: its error state is known): its reports into f; the
-// caller into refused where they are not known, into unworded where stage0 also rejects it by a
-// code not worded here.
-fn find_all(lo: &mut lw.Lower, x: &lw.In, callers: &[u32], known: &[bool], gated: &[bool], f: &mut Found, refused: &mut vec.Vec<u32>, unworded: &mut vec.Vec<u32>, cnode: &mut vec.Vec<u32>) {
-    // the whole graph first (each caller's requests, `ev_*`, in its own range): the blame walk
-    // takes a glue's parts in the order of stage0's node ids, known only from the whole graph
-    let mut e_lo = vec.Vec::<u32>.new();
-    let mut e_hi = vec.Vec::<u32>.new();
-    let none = vec.Vec::<u32>.new();
-    for i in 0..callers.len() {
-        let c = callers[i];
-        let e0 = lo.s_mono.ev_v.len() as% u32;
-        let mut v = NONE;
-        if mono.is_checked_fn(x, c) && lw.inst_in(x, &lo.bk).pkg_kind(c) == inst.PK_USER {
-            let (par, own) = lw.inst_in(x, &lo.bk).gens(c);
-            if par + own == 0 { v = lo.feat_node(x, c, none.as_slice()); }
-        }
-        cnode.push(v);
-        e_lo.push(e0);
-        e_hi.push(lo.s_mono.ev_v.len() as% u32);
+fn find_all(lo: &mut lw.Lower, x: &lw.In, cs: &Callers, gated: &[bool], f: &mut vec.Vec<Report>, refused: &mut vec.Vec<u32>, unworded: &mut vec.Vec<u32>) {
+    let mut asked = vec.Vec::<usize>.new();
+    let mut node = vec.Vec::<u32>.new();
+    let mut e_lo = vec.Vec::<usize>.new();
+    let none = [0u32; 0];
+    for i in 0..cs.decl.len() {
+        let c = cs.decl.as_slice()[i];
+        if !cs.ask.as_slice()[i] || !mono.is_checked_fn(x, c) { continue; }
+        asked.push(i);
+        e_lo.push(lo.s_mono.ev_v.len());
+        node.push(lo.feat_node(x, c, &none));
     }
-    let rank = id_order(lo, cnode.as_slice());
+    e_lo.push(lo.s_mono.ev_v.len());
+    let rank = id_order(lo, node.as_slice());
     let (rlo, rto) = reversed(lo);
     let (wty, wbits) = wide_nodes(lo, rlo.as_slice(), rto.as_slice());
     let mut sc = Scratch.new();
-    for i in 0..callers.len() {
-        let c = callers[i];
-        let n0 = f.caller.len();
-        let v = cnode.as_slice()[i];
-        let r = find(lo, x, c, v, e_lo.as_slice()[i] as usize, e_hi.as_slice()[i] as usize, rank.as_slice(), wty.as_slice(), wbits.as_slice(), gated[c as usize], &mut sc, f);
-        if r == R_UNKNOWN || (!known[i] && f.caller.len() > n0) {
+    for j in 0..asked.len() {
+        let i = asked.as_slice()[j];
+        let c = cs.decl.as_slice()[i];
+        let n0 = f.len();
+        let r = find(lo, x, c, node.as_slice()[j], e_lo.as_slice()[j], e_lo.as_slice()[j + 1], rank.as_slice(), wty.as_slice(), wbits.as_slice(), cs.hot.as_slice()[i], gated[i], &mut sc, f);
+        if r == R_UNKNOWN || (!cs.known.as_slice()[i] && f.len() > n0) {
             f.truncate(n0);
             refused.push(c);
         } else if r == R_UNWORDED {
             unworded.push(c);
         }
     }
+    unknown_reach(lo, x, rlo.as_slice(), rto.as_slice(), f, refused);
 }
 
-// The E0702 reports of the body gate: the fn, the tokens of the value, its widest vector or mask
-// and that one's bits, and the bits the fn's features hold.
-struct Gate {
-    decl: vec.Vec<u32>,
-    lo: vec.Vec<u32>,
-    hi: vec.Vec<u32>,
-    ty: vec.Vec<u32>,
-    bits: vec.Vec<u32>,
-    max: vec.Vec<u32>,
+struct Held {
+    decl: u32,
+    lo: u32,
+    hi: u32,
+    ty: u32,
+    bits: u32,
+    max: u32,
 }
 
-// Stage0's body gate (`inherit::gate_bodies`) over the fns of the user's packages among callers
-// whose error state is known: a body, its closures included, that holds by value a vector or
-// mask wider than the registers of its `needs` and the target baseline gets E0702 at the first
-// such value, into g, and gated[c]. A fn whose signature is too wide has its signature's report
-// instead; a body with a value of a type not known is left as it was (the call rule refuses it).
-fn gate_bodies(lo: &mut lw.Lower, x: &lw.In, callers: &[u32], known: &[bool], g: &mut Gate, gated: &mut [bool]) {
-    for i in 0..callers.len() {
-        let c = callers[i];
-        if !known[i] || !mono.is_checked_fn(x, c) || lw.inst_in(x, &lo.bk).pkg_kind(c) != inst.PK_USER { continue; }
+impl Copy for Held {}
+
+fn gate_bodies(lo: &mut lw.Lower, x: &lw.In, cs: &Callers, g: &mut vec.Vec<Held>) -> vec.Vec<bool> {
+    let mut gated = col.filled(cs.decl.len(), false);
+    for i in 0..cs.decl.len() {
+        let c = cs.decl.as_slice()[i];
+        if !cs.known.as_slice()[i] || !cs.hot.as_slice()[i] || !mono.is_checked_fn(x, c) { continue; }
         // A body known only up to its SIMD types (`known`: a fn with `needs`): stage0 skips it where
         // its checker reported, and those codes are worded here: E0700 / E0701 by `tc_gates` (every
         // op on a vector of a known lane, from the same lowering table, on a target with a column)
         // and E0703 by `gates`; each marks the body as one with an error, so it is no caller. Not
         // on the GPU, which has no column.
         if x.fx.body.as_slice()[c as usize] & tc_facts.B_ERROR_UNK != 0 && !mono.rule_target(x.target) { continue; }
-        let have = x.sg.feats.as_slice()[c as usize] | x.base;
-        let width = mono.max_legal_vector_bits(x.target, have);
+        let width = mono.max_legal_vector_bits(x.target, x.sg.feats.as_slice()[c as usize] | x.base);
         if sig_wide(lo, x, c, width) { continue; }
         let (ok, a, e, v, bits) = lo.held_first(x, c, width);
         if !ok || a == NONE { continue; }
-        g.decl.push(c);
-        g.lo.push(a);
-        g.hi.push(e);
-        g.ty.push(v);
-        g.bits.push(bits);
-        g.max.push(width);
-        gated[c as usize] = true;
+        g.push(Held.{ decl: c, lo: a, hi: e, ty: v, bits: bits, max: width });
+        gated.as_mut_slice()[i] = true;
     }
+    return gated;
 }
 
 // Whether a param or the return of fn c holds a vector wider than width bits.
@@ -544,24 +492,28 @@ fn sig_wide(lo: &lw.Lower, x: &lw.In, c: u32, width: u32) -> bool {
 }
 
 // The body gate's E0702 reports, each body marked as one with an error.
-fn report_gate(d: &mut diag.Diags, g: &Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck) {
+fn report_gate(d: &mut diag.Diags, g: &[Held], sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck) {
     let mut buf = vec.Vec::<u8>.new();
     let gens = [NONE, NONE, NONE, NONE];
-    for i in 0..g.decl.len() {
+    let mut marked = vec.Vec::<u32>.new();
+    for i in 0..g.len() {
         d.begin(702, "");
         buf.clear();
-        diag_sigs.display(&mut buf, sg, ds, nm, &gens, g.ty.as_slice()[i]);
+        diag_sigs.display(&mut buf, sg, ds, nm, &gens, g[i].ty);
         d.arg("type", buf.as_slice());
-        buf.clear();
-        text.push_u64(&mut buf, g.bits.as_slice()[i] as u64);
-        d.arg("bits", buf.as_slice());
-        buf.clear();
-        text.push_u64(&mut buf, g.max.as_slice()[i] as u64);
-        d.arg("max", buf.as_slice());
-        let (fi, s, z) = diag_tc.tok_range(lx, set, t, g.lo.as_slice()[i], g.hi.as_slice()[i]);
+        num_arg(d, &mut buf, "bits", g[i].bits);
+        num_arg(d, &mut buf, "max", g[i].max);
+        let (fi, s, z) = diag_tc.tok_range(lx, set, t, g[i].lo, g[i].hi);
         d.end(fi, s, z);
+        marked.push(g[i].decl);
     }
-    unsafety.mark(tc, g.decl.as_slice(), tc_facts.B_ERROR);
+    unsafety.mark(tc, marked.as_slice(), tc_facts.B_ERROR);
+}
+
+fn num_arg(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, name: &str, x: u32) {
+    buf.clear();
+    text.push_u64(buf, x as u64);
+    d.arg(name, buf.as_slice());
 }
 
 // What `find` decides at a caller: its reports are stage0's; they are, but stage0 also rejects it
@@ -571,14 +523,11 @@ const R_UNWORDED: u8 = 1;
 const R_UNKNOWN: u8 = 2;
 
 // What the call rule finds at non-generic fn c, into f, and whether its reports are known.
-fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, v: u32, e0: usize, e1: usize, rank: &[u32], wty: &[u32], wbits: &[u32], gated: bool, sc: &mut Scratch, f: &mut Found) -> u8 {
-    if !mono.is_checked_fn(x, c) || lw.inst_in(x, &lo.bk).pkg_kind(c) != inst.PK_USER { return R_OK; }
-    let (par, own) = lw.inst_in(x, &lo.bk).gens(c);
-    if par + own > 0 { return R_OK; }
+fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, v: u32, e0: usize, e1: usize, rank: &[u32], wty: &[u32], wbits: &[u32], hot: bool, gated: bool, sc: &mut Scratch, f: &mut vec.Vec<Report>) -> u8 {
     if v == NONE || lo.s_mono.fg_unk.as_slice()[v as usize] { return R_UNKNOWN; }
     let have = x.sg.feats.as_slice()[c as usize] | x.base;
     let width = mono.max_legal_vector_bits(x.target, have);
-    let (held, g_need, g_wide) = held_need(lo, x, c, have, width);
+    let (held, g_need, g_wide) = if hot then held_need(lo, x, c, have, width) else (H_NONE, 0u64, false);
     if held == H_UNKNOWN { return R_UNKNOWN; }
     let elo = lo.s_mono.fg_elo.as_slice()[v as usize] as usize;
     let en = lo.s_mono.fg_en.as_slice()[v as usize] as usize;
@@ -617,18 +566,19 @@ fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, v: u32, e0: usize, e1: usize, rank
                 j = j + 3;
             }
         }
-        f.caller.push(c);
-        f.node.push(v);
-        f.edge.push(m);
-        f.callee.push(callee);
-        f.drops.push(drops);
-        f.arg.push(arg);
-        f.miss.push(if w != NONE then 0u64 else missing);
-        f.site.push(site);
-        f.end.push(end);
-        f.drop.push(glue);
-        f.wty.push(w);
-        f.wbits.push(if w != NONE then wbits[m as usize] else 0u32);
+        f.push(Report.{
+            caller: c,
+            node: v,
+            callee: callee,
+            drops: drops,
+            arg: arg,
+            miss: if w != NONE then 0u64 else missing,
+            site: site,
+            end: end,
+            drop: glue,
+            wty: w,
+            wbits: if w != NONE then wbits[m as usize] else 0u32,
+        });
     }
     // stage0's body gate (E0702) at a value the body holds: worded by `gate_bodies` where decided
     return if held == H_BODY && !gated then R_UNWORDED else R_OK;
@@ -804,36 +754,34 @@ fn mentions(tab: &types.Table, a: u32, b: u32, sc: &mut Scratch) -> bool {
 
 // The reports of f stage0 keeps, each with its body marked as one with an error. The reports of
 // a caller are consecutive in f, and the rules compare reports of one caller only.
-fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck, target: u32, base: u64) {
-    let n = f.caller.len();
+fn report(d: &mut diag.Diags, f: &[Report], sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck, target: u32, base: u64) {
+    let n = f.len();
     let tab = &sg.cx.tab;
     let mut keep = col.filled(n, true);
     let mut sc = Scratch.new();
     let mut g0: usize = 0;
     while g0 < n {
         let mut g1 = g0 + 1;
-        while g1 < n && f.caller.as_slice()[g1] == f.caller.as_slice()[g0] {
+        while g1 < n && f[g1].caller == f[g0].caller {
             g1 = g1 + 1;
         }
         for i in g0..g1 {
-            if f.drop.as_slice()[i] {
+            let a = f[i];
+            if a.drop {
                 // the earliest drop of its key, and only where no use has it
                 for j in g0..g1 {
-                    if j == i || f.arg.as_slice()[j] != f.arg.as_slice()[i] || f.miss.as_slice()[j] != f.miss.as_slice()[i] { continue; }
-                    let sj = f.site.as_slice()[j];
-                    let si = f.site.as_slice()[i];
-                    if !f.drop.as_slice()[j] || sj < si || (sj == si && j < i) { keep.as_mut_slice()[i] = false; }
+                    let b = f[j];
+                    if j == i || b.arg != a.arg || b.miss != a.miss { continue; }
+                    if !b.drop || b.site < a.site || (b.site == a.site && j < i) { keep.as_mut_slice()[i] = false; }
                 }
                 continue;
             }
             // an E0702 (no features missing) is never one cause with another use
-            let a = f.arg.as_slice()[i];
-            if a == NONE || f.miss.as_slice()[i] == 0 { continue; }
+            if a.arg == NONE || a.miss == 0 { continue; }
             for j in g0..g1 {
-                if j == i || f.drop.as_slice()[j] || f.miss.as_slice()[j] != f.miss.as_slice()[i] { continue; }
-                let s = f.site.as_slice()[j];
-                let b = f.arg.as_slice()[j];
-                if f.site.as_slice()[i] < s && s < f.end.as_slice()[i] && b != NONE && a != b && mentions(tab, a, b, &mut sc) { keep.as_mut_slice()[i] = false; }
+                let b = f[j];
+                if j == i || b.drop || b.miss != a.miss { continue; }
+                if a.site < b.site && b.site < a.end && b.arg != NONE && a.arg != b.arg && mentions(tab, a.arg, b.arg, &mut sc) { keep.as_mut_slice()[i] = false; }
             }
         }
         g0 = g1;
@@ -844,44 +792,38 @@ fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &
     let mut marked = vec.Vec::<u32>.new();
     for i in 0..n {
         if !keep.as_slice()[i] { continue; }
-        let callee = f.callee.as_slice()[i];
+        let r = f[i];
         buf.clear();
-        if callee == NONE {
+        if r.callee == NONE {
             buf.extend_from_slice(mem.str_bytes("drop"));
-        } else if !recursion.fn_path(&mut buf, sg, ds, md, nm, callee) {
-            decls.decl_path(&mut buf, ds, md, nm, callee);
+        } else if !recursion.fn_path(&mut buf, sg, ds, md, nm, r.callee) {
+            decls.decl_path(&mut buf, ds, md, nm, r.callee);
         }
-        let w = f.wty.as_slice()[i];
-        if w != NONE {
+        if r.wty != NONE {
             d.begin(702, "inherited");
             num.clear();
-            diag_sigs.display(&mut num, sg, ds, nm, &gens, w);
+            diag_sigs.display(&mut num, sg, ds, nm, &gens, r.wty);
             d.arg("type", num.as_slice());
-            num.clear();
-            text.push_u64(&mut num, f.wbits.as_slice()[i] as u64);
-            d.arg("bits", num.as_slice());
-            num.clear();
-            text.push_u64(&mut num, mono.max_legal_vector_bits(target, base) as u64);
-            d.arg("max", num.as_slice());
+            num_arg(d, &mut num, "bits", r.wbits);
+            num_arg(d, &mut num, "max", mono.max_legal_vector_bits(target, base));
             d.arg("callee", buf.as_slice());
         } else {
-            d.begin(704, if f.drops.as_slice()[i] then "drops" else "inherited");
+            d.begin(704, if r.drops then "drops" else "inherited");
             d.arg("callee", buf.as_slice());
             num.clear();
-            tc_gates.maximal_names(&mut num, f.miss.as_slice()[i]);
+            tc_gates.maximal_names(&mut num, r.miss);
             d.arg("feature", num.as_slice());
         }
         buf.clear();
-        let a = f.arg.as_slice()[i];
-        if a != NONE { diag_sigs.display(&mut buf, sg, ds, nm, &gens, a); }
+        if r.arg != NONE { diag_sigs.display(&mut buf, sg, ds, nm, &gens, r.arg); }
         d.arg("arg", buf.as_slice());
-        if callee != NONE {
-            let (cf, cs, cz) = decls.span(ds, md, lx, set, t, callee);
+        if r.callee != NONE {
+            let (cf, cs, cz) = decls.span(ds, md, lx, set, t, r.callee);
             d.role("callee", cf, cs, cz);
         }
-        let (fi, s, z) = modules.tok_span(lx, set, t, f.site.as_slice()[i]);
+        let (fi, s, z) = modules.tok_span(lx, set, t, r.site);
         d.end(fi, s, z);
-        marked.push(f.caller.as_slice()[i]);
+        marked.push(r.caller);
     }
     unsafety.mark(tc, marked.as_slice(), tc_facts.B_ERROR);
 }

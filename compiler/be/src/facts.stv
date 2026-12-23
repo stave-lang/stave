@@ -1,0 +1,139 @@
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Facts {
+    pub def_block: vec.Vec<u32>,
+    pub def_row: vec.Vec<u32>,
+    pub reads: vec.Vec<u8>,
+    pub outside: vec.Vec<bool>,
+    pub escapes: vec.Vec<bool>,
+    pub used: vec.Vec<bool>,
+    pub use_lo: vec.Vec<u32>,
+    pub use_v: vec.Vec<u32>,
+    pub use_row: vec.Vec<u32>,
+}
+
+pub fn of(m: &model.Module, f: usize, reach: &[bool]) -> Facts {
+    let mut fa = Facts.new();
+    fa.fill(m, f, reach);
+    return fa;
+}
+
+impl Facts {
+    pub fn new() -> Facts {
+        return Facts.{
+            def_block: vec.Vec::<u32>.new(),
+            def_row: vec.Vec::<u32>.new(),
+            reads: vec.Vec::<u8>.new(),
+            outside: vec.Vec::<bool>.new(),
+            escapes: vec.Vec::<bool>.new(),
+            used: vec.Vec::<bool>.new(),
+            use_lo: vec.Vec::<u32>.new(),
+            use_v: vec.Vec::<u32>.new(),
+            use_row: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn fill(&mut self, m: &model.Module, f: usize, reach: &[bool]) {
+        let blo = m.fn_blk_lo[f] as usize;
+        let nb = m.fn_blk_n[f] as usize;
+        let nv = m.fn_val_n[f] as usize;
+        col.refill(&mut self.def_block, nv, NONE);
+        col.refill(&mut self.def_row, nv, NONE);
+        col.refill(&mut self.reads, nv, 0u8);
+        col.refill(&mut self.outside, nv, false);
+        col.refill(&mut self.escapes, nv, false);
+        col.refill(&mut self.used, nv, false);
+        self.use_lo.clear();
+        self.use_v.clear();
+        self.use_row.clear();
+        self.definitions(m, blo, nb);
+        self.uses(m, blo, nb, reach);
+    }
+
+    pub fn block_uses(&self, b: usize) -> (usize, usize) {
+        return (self.use_lo[b] as usize, self.use_lo[b + 1] as usize);
+    }
+
+    fn definitions(&mut self, m: &model.Module, blo: usize, nb: usize) {
+        let db = self.def_block.as_mut_slice();
+        let dr = self.def_row.as_mut_slice();
+        let res = m.ins_res.as_slice();
+        for b in 0..nb {
+            let bi = b as% u32;
+            let p0 = m.blk_val_lo[blo + b] as usize;
+            for v in p0..p0 + m.blk_param_n[blo + b] as usize {
+                if v < db.len() {
+                    db[v] = bi;
+                    dr[v] = NONE;
+                }
+            }
+            let il = m.blk_ins_lo[blo + b] as usize;
+            for i in il..il + m.blk_ins_n[blo + b] as usize {
+                let v = res[i] as usize;
+                if v < db.len() {
+                    db[v] = bi;
+                    dr[v] = i as% u32;
+                }
+            }
+        }
+    }
+
+    fn uses(&mut self, m: &model.Module, blo: usize, nb: usize, reach: &[bool]) {
+        let kind = m.opnd_kind.as_slice();
+        let id = m.opnd_id.as_slice();
+        let olo = m.ins_opnd_lo.as_slice();
+        let on = m.ins_opnd_n.as_slice();
+        for b in 0..nb {
+            self.use_lo.push(col.ids(self.use_v.len()));
+            let il = m.blk_ins_lo[blo + b] as usize;
+            let ih = il + m.blk_ins_n[blo + b] as usize;
+            for i in il..ih {
+                let ol = olo[i] as usize;
+                for o in ol..ol + on[i] as usize {
+                    if kind[o] == model.O_VALUE { self.read(id[o], i as% u32); }
+                }
+            }
+            let top = m.blk_topnd[blo + b];
+            if top != NONE && kind[top as usize] == model.O_VALUE { self.read(id[top as usize], ih as% u32); }
+            let tl = m.blk_tgt_lo[blo + b] as usize;
+            for t in tl..tl + m.blk_tgt_n[blo + b] as usize {
+                let ol = m.tgt_opnd_lo[t] as usize;
+                for o in ol..ol + m.tgt_opnd_n[t] as usize {
+                    if kind[o] == model.O_VALUE { self.read(id[o], ih as% u32); }
+                }
+            }
+            self.count(b, reach[b]);
+        }
+        self.use_lo.push(col.ids(self.use_v.len()));
+    }
+
+    fn read(&mut self, v: u32, row: u32) {
+        if v as usize >= self.reads.len() { return; }
+        self.use_v.push(v);
+        self.use_row.push(row);
+    }
+
+    fn count(&mut self, b: usize, live: bool) {
+        let bi = b as% u32;
+        let db = self.def_block.as_slice();
+        let reads = self.reads.as_mut_slice();
+        let outside = self.outside.as_mut_slice();
+        let escapes = self.escapes.as_mut_slice();
+        let used = self.used.as_mut_slice();
+        let vs = self.use_v.as_slice();
+        for j in self.use_lo[b] as usize..vs.len() {
+            let v = vs[j] as usize;
+            reads[v] = reads[v] +| 1;
+            if live { used[v] = true; }
+            if db[v] != bi {
+                outside[v] = true;
+                if live { escapes[v] = true; }
+            }
+        }
+    }
+}

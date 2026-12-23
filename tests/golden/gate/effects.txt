@@ -1447,6 +1447,16 @@ rank_fn_value.stv: main.under_high: trap lock
 rank_fn_value.stv: main.main: trap lock
 rank_fn_value.stv: main.main.0: trap lock
 -- codes: E1405
+=== conformance/borrow/rank_fn_value_parts.stv exit 1
+rank_fn_value_parts.stv: main.low: lock
+rank_fn_value_parts.stv: main.field: trap lock
+rank_fn_value_parts.stv: main.again: trap lock
+rank_fn_value_parts.stv: main.method: trap lock
+rank_fn_value_parts.stv: main.called: trap lock
+rank_fn_value_parts.stv: main.called.0: none
+rank_fn_value_parts.stv: main.before: trap lock
+rank_fn_value_parts.stv: main.main: none
+-- codes: E1405
 === conformance/borrow/rank_generic.stv exit 1
 rank_generic.stv: main.nested<1, 2>: trap lock
 rank_generic.stv: main.nested<2, 1>: trap lock
@@ -2382,6 +2392,20 @@ drop_impl_remakes_rec.stv: main.main: trap rec io block
 === conformance/effects/drop_cycles/drop_recursive_type.stv exit 0
 drop_recursive_type.stv: main.T.drop: alloc trap io block
 drop_recursive_type.stv: main.main: alloc trap rec io block
+=== conformance/effects/drop_order_neg.stv exit 1
+drop_order_neg.stv: main.A.drop: trap io block
+drop_order_neg.stv: main.B.drop: trap io block
+drop_order_neg.stv: main.g: alloc trap io block
+drop_order_neg.stv: main.main: alloc trap io block
+-- codes: E1401
+=== conformance/effects/drop_order_rec.stv exit 0
+drop_order_rec.stv: main.P.drop<u16>: trap rec
+drop_order_rec.stv: main.P.drop<u8>: trap rec
+drop_order_rec.stv: main.Q.drop<u16>: trap rec
+drop_order_rec.stv: main.Q.drop<u8>: trap rec
+drop_order_rec.stv: main.gp: trap rec
+drop_order_rec.stv: main.gq: trap rec
+drop_order_rec.stv: main.main: trap rec
 === conformance/effects/extern_call.stv exit 1
 extern_call.stv: main.puts: alloc trap rec lock unsafe io block
 extern_call.stv: main.h: alloc trap rec lock unsafe io block

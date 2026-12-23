@@ -7,6 +7,7 @@ import resolve;
 import test_kit;
 import std.debug;
 import std.idx;
+import std.string;
 
 const NONE: u32 = idx.NONE;
 
@@ -119,4 +120,138 @@ test fn rows_are_sorted() {
         debug.assert(ok, "rows by (item, node, offset)");
     }
     debug.assert(o.ds.kind.as_slice()[decl_of(&o, "f(1u32", 0) as usize] == decls.DK_FN, "a call of a fn");
+}
+
+fn resolved(o: &test_kit.Out, jobs: usize) -> (resolve.Names, resdiag.Rows) {
+    let mut rows = resdiag.Rows.new();
+    let n = resolve.build_in(&o.md, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, jobs, &mut rows);
+    return (n, rows);
+}
+
+fn any_job_count_agrees(o: &test_kit.Out) {
+    let (n, r) = resolved(o, 1);
+    let js = [2usize, 3, 5, 64, 300];
+    for k in 0..js.len() {
+        let (m, q) = resolved(o, js[k]);
+        let lines = n.item.as_slice().eq(m.item.as_slice()) && n.node.as_slice().eq(m.node.as_slice()) && n.off.as_slice().eq(m.off.as_slice()) && n.tag.as_slice().eq(m.tag.as_slice()) && n.target.as_slice().eq(m.target.as_slice());
+        debug.assert(lines, "the lines do not depend on the number of jobs");
+        debug.assert(n.unres.as_slice().eq(m.unres.as_slice()) && n.lost.as_slice().eq(m.lost.as_slice()), "nor do the unresolved and the lost chains");
+        debug.assert(same_diags(&r, &q), "nor do the diagnostics and their order");
+    }
+}
+
+pub fn same_diags(r: &resdiag.Rows, q: &resdiag.Rows) -> bool {
+    let spans = r.code.as_slice().eq(q.code.as_slice()) && r.file.as_slice().eq(q.file.as_slice()) && r.off.as_slice().eq(q.off.as_slice()) && r.len.as_slice().eq(q.len.as_slice());
+    let ids = r.a.as_slice().eq(q.a.as_slice()) && r.b.as_slice().eq(q.b.as_slice()) && r.c.as_slice().eq(q.c.as_slice()) && r.d.as_slice().eq(q.d.as_slice());
+    return spans && ids && r.rel.data().eq(q.rel.data()) && r.rel.offsets().eq(q.rel.offsets());
+}
+
+const FAULTS: &str = "enum E { A, B(u32) }\nstruct S {}\nfn first(a: u32, a: u32) -> Self { let q = nope; let (z, z) = (self, A); return q.x; }\nimpl S { fn m(&self) -> Self { match 1u32 { E.C => { gone(); } m.g => { let E.D = 2u32; } } return Self.zip(); } }\nfn second<T, T>(x: T) { let f = f\"{self.x} {lost.y} {x}\"; m.g(); B(1u32); }\n";
+
+pub fn faulty() -> test_kit.Out {
+    let mut k = test_kit.kit();
+    let app = k.package("app", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(app, "std", s);
+    k.file(app, "main", f"import m;\n{FAULTS}fn main() \{\}\n");
+    k.file(app, "m", f"import n;\nfn g() \{\}\n{FAULTS}");
+    k.file(app, "n", FAULTS);
+    k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub trait Copy {}\n");
+    return k.run();
+}
+
+test fn faults_do_not_depend_on_the_jobs() {
+    any_job_count_agrees(&faulty());
+}
+
+test fn faults_come_phase_by_phase() {
+    let o = faulty();
+    let (_, r) = resolved(&o, 4);
+    let mut phase: u32 = 0;
+    let mut file: u32 = 0;
+    let mut seen = [0u32; 5];
+    for k in 0..r.len() {
+        let code = r.code.as_slice()[k];
+        let why = r.b.as_slice()[k];
+        let head = code == resdiag.E0103 || (code == resdiag.E0101 && k + 1 == r.len());
+        let p: u32 = if code == resdiag.E0105 then 1 else if head then 4 else if code == resdiag.E0101 && why == 2 then 0 else if code == resdiag.E0101 && why == 1 then 2 else 3;
+        if p == 4 || (phase == 4 && p == 3) { break; }
+        debug.assert(p >= phase, "`Self`, names twice, `self`, chains, then bare heads");
+        if p > phase { file = 0; }
+        phase = p;
+        debug.assert(r.file.as_slice()[k] >= file, "each in file order");
+        file = r.file.as_slice()[k];
+        seen[p as usize] = seen[p as usize] + 1;
+    }
+    debug.assert(seen[0] == 3 && seen[1] == 9 && seen[2] == 6 && seen[3] > 9, "every phase has rows of three files");
+}
+
+test fn a_pattern_path_fails_after_its_arm() {
+    let o = test_kit.single("enum E { A }\nfn main() { match E.A { E.X => { E.Y; } E.Z => {} } }\n");
+    let (_, r) = resolved(&o, 1);
+    let at = [o.at(0, "Y;", 0), o.at(0, "X =>", 0), o.at(0, "Z =>", 0)];
+    debug.assert(r.off.as_slice().eq(&at), "the arm's body, its pattern, the next arm");
+    debug.assert(o.res.unres.len() == 3 && o.res.unres.as_slice()[0] < o.res.unres.as_slice()[1], "the chains stay in node order");
+}
+
+test fn global_names_in_order() {
+    let mut k = test_kit.kit();
+    let app = k.package("app", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(app, "std", s);
+    k.file(app, "a", "import b;\npub fn same() {}\nfn t() { same(); b.same(); let o = Option.None; let n = size_of::<u8>(); let v: u32 = u32.MAX; }\n");
+    k.file(app, "b", "pub fn same() {}\npub struct u32 {}\nstruct Option {}\nfn size_of() {}\nfn t() { same(); let o = Option.None; let n = size_of(); let v: u32 = 1; }\n");
+    k.file(app, "main", "fn main() { let same = 1u8; let b = same; { let same = b; same; } }\n");
+    k.file(s, "core", "pub enum Option<T> { Some(T), None }\n");
+    let o = k.run();
+    let a = o.module("a");
+    let b = o.module("b");
+    let opt = o.item(o.module("std.core"), "Option");
+    debug.assert(decl_of(&o, "same();", 0) == o.item(a, "same") && decl_of(&o, "b.same", 0) == o.item(a, "b"), "a module's own names and its imports");
+    debug.assert(decl_of(&o, "same();", 1) == o.item(b, "same"), "the item of the other module through its path");
+    debug.assert(decl_of(&o, "Option.", 0) == opt && unresolved(&o, "size_of", 0) && unresolved(&o, "u32 =", 0), "the prelude, a built-in fn, a built-in type");
+    let (t1, d1) = o.res_of(1, "same();", 0);
+    let (t2, d2) = o.res_of(1, "Option.", 0);
+    let (t3, d3) = o.res_of(1, "size_of();", 0);
+    let (t4, d4) = o.res_of(1, "u32 =", 0);
+    debug.assert(t1 == resolve.TAG_DECL && d1 == o.item(b, "same") && t2 == resolve.TAG_DECL && d2 == o.item(b, "Option"), "a module's item hides the prelude's");
+    debug.assert(t3 == resolve.TAG_DECL && d3 == o.item(b, "size_of") && t4 == resolve.TAG_DECL && d4 == o.item(b, "u32"), "and the built-in names");
+    any_job_count_agrees(&o);
+}
+
+test fn origins_of_listed_parameters() {
+    let src = "struct S {}\nimpl S { fn m(&mut self from b + self, b: &u32) {} }\nunsafe(\"x\") extern \"C\" { fn f(a: i32, b: *mut u8 from c + a, c: i32, d: *mut u8 from b) -> i32; }\nfn main() { let k = fn(p: u32, q: u32) -> u32 { return p + q; }; }\n";
+    let o = test_kit.single(src);
+    debug.assert(local_is(&o, "b + self", 0, "b: &u32", 0), "a later parameter");
+    debug.assert(local_is(&o, "c + a", 0, "c: i32", 0) && local_is(&o, "a, c", 0, "a: i32", 0), "a later and an earlier one of an import");
+    debug.assert(local_is(&o, "b) -> i32;", 0, "b: *mut", 0), "the last parameter's");
+    debug.assert(o.rows.len() == 0, "all of them are found");
+}
+
+test fn holes_and_their_steps() {
+    let o = test_kit.single("struct S { n: u32 }\nimpl S { fn t(&self, a: S) { let s = f\"{self.n} {a.n} \\{a} {a.n.n}{gone.n}\"; } }\nfn main() {}\n");
+    debug.assert(local_is(&o, "a.n}", 0, "a: S", 0) && local_is(&o, "a.n.n", 0, "a: S", 0), "the head of each hole");
+    debug.assert(o.rows.len() == 1 && o.rows.off.as_slice()[0] == o.at(0, "gone", 0), "one head names nothing");
+}
+
+test fn items_without_names() {
+    let o = test_kit.single("struct S {}\n");
+    any_job_count_agrees(&o);
+    let mut k = test_kit.kit();
+    let _ = k.package("main", false, true, false);
+    let none = k.run();
+    any_job_count_agrees(&none);
+    debug.assert(none.res.len() == 0, "no item, no line");
+}
+
+test fn one_long_item_among_short_ones() {
+    let mut src = string.String.from_str("fn a() { b(); }\nfn b() {\n");
+    for i in 0..3000u32 {
+        src.push_str(f"    let x{i} = {i}u32; let y = x{i}; \{ let y = y; gone; \}\n");
+    }
+    src.push_str("}\nfn main() { a(); }\n");
+    let o = test_kit.single(src.as_str());
+    debug.assert(o.rows.count(resdiag.E0101) == 3000, "a row for each");
+    debug.assert(local_is(&o, "x2999; {", 0, "x2999 = ", 0) && local_is(&o, "y; gone", 2999, "y = x2999", 0), "each use sees its own binding");
+    any_job_count_agrees(&o);
 }

@@ -1,0 +1,164 @@
+import build_cmd;
+import dump_stats;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import paths;
+import reach;
+import source;
+import test_kit;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const EMPTY: &str = "fn main() -> i32 { return 0; }\n";
+const PRINT: &str = "import std.io;\nimport std.string;\nfn main() -> i32 {\n    let n = 3u32;\n    let x = 1.5f64;\n    let mut s = string.String.new();\n    s.push_str(f\"{n} {x}\");\n    io.print(f\"{s}\\n\");\n    return 0;\n}\n";
+const THREADS: &str = "import std.io;\nimport std.sync;\nimport std.thread;\nimport std.vec;\nfn main() -> i32 {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    scope {\n        spawn { let mut g = m.lock(); let r = g.get_mut(); *r = *r + 1; }\n        spawn { let mut g = m.lock(); let r = g.get_mut(); *r = *r + 2; }\n    }\n    let mut v = vec.Vec::<u32>.filled(64, 1u32);\n    thread.par_for_mut(v.as_mut_slice(), fn(i: usize, x: &mut u32) { *x = i as% u32; });\n    let (a, b) = thread.join(fn() -> u32 { return 1; }, fn() -> u32 { return 2; });\n    let t = v.as_slice().sum() + a + b;\n    io.print(f\"{t}\\n\");\n    return 0;\n}\n";
+const ALLOC: &str = "import std.map;\nimport std.vec;\nstruct D { n: u32 }\nimpl Drop for D {\n    fn drop(&mut self) { self.n = 0; }\n}\nfn main() -> i32 {\n    let mut v = vec.Vec::<D>.new();\n    for i in 0..9u32 { v.push(D.{ n: i }); }\n    let mut m = map.HashMap::<u32, u32>.new();\n    for d in &v { let _ = m.insert(d.n, d.n + 1); }\n    return match m.get(&3u32) { Option.Some(x) => (*x as% i32) - 4, Option.None => 1 };\n}\n";
+const CONTRACT: &str = "import std.vec;\nfn half(x: u32) -> u32 requires(x % 2 == 0) ensures(result * 2 == x) { return x / 2; }\nfn main() -> i32 {\n    let v = vec.Vec::<u32>.filled(3, 4u32);\n    return half(v[1] + (v.len() as% u32) + 1) as% i32 - 4;\n}\n";
+const VALUES: &str = "import std.io;\nimport std.vec;\nfn twice(x: u32) -> u32 { return x * 2; }\nfn apply(f: fn(u32) -> u32, x: u32) -> u32 { return f(x); }\nfn show(p: fn(&str)) { p(\"x\\n\"); }\nfn main() -> i32 {\n    let k = 3u32;\n    let a = apply(twice, 2) + apply(fn(x: u32) -> u32 { return x + k; }, 1);\n    show(io.print);\n    let xs = [1u32, 2, 3];\n    let s = &xs[0..3];\n    let c = s.count(fn(x: u32) -> bool { return x > 1; });\n    return (a as% i32) + (c as% i32) - 10;\n}\n";
+const ERRORS: &str = "import std.io;\nimport std.vec;\nstruct E { k: i32 }\nfn f(n: i32) -> Result<i32, E> {\n    if n < 0 { return Result.Err(E.{ k: n }); }\n    return Result.Ok(n);\n}\nfn g(n: i32) -> Result<i32, E> { return Result.Ok(f(n)? + 1); }\nfn main() -> i32 {\n    let r = io.read_file(\"/nonexistent\");\n    let k = if r.is_ok() then 1i32 else 0;\n    return match g(1) { Result.Ok(x) => x - 2 + k, Result.Err(e) => e.k };\n}\n";
+const VECTORS: &str = "fn add_v3(xs: &[f32]) -> f32 needs(avx2) {\n    let mut s = f32x8.splat(0.0);\n    for v: f32x8 in xs { s = s + v; } tail masked (v, m) { s = s + v; }\n    return s.reduce_add();\n}\nfn add_base(xs: &[f32]) -> f32 { return xs.sum(); }\ndispatch fn add(xs: &[f32]) -> f32 { avx2 => add_v3, _ => add_base, }\nfn main() -> i32 {\n    let xs = [1.0f32, 2.0, 3.0];\n    return if add(&xs) == 6.0 then 0 else 1;\n}\n";
+const TESTS: &str = "import std.debug;\nimport std.vec;\ntest fn plain() { debug.assert(vec.Vec::<u8>.new().len() == 0, \"empty\"); }\ntest fn drawn(x: u32, xs: &[u8]) requires(x < 9 && xs.len() <= 4) { debug.assert(x < 9, \"drawn\"); }\nfn main() -> i32 { return 0; }\n";
+const TYPE_ERROR: &str = "import std.vec;\nfn main() -> i32 {\n    let v = vec.Vec::<u32>.new();\n    let x: u8 = v.len();\n    v.nothing();\n    return 0;\n}\n";
+const BORROW_ERROR: &str = "import std.vec;\nfn main() -> i32 {\n    let mut v = vec.Vec::<u32>.new();\n    let r = &v;\n    v.push(1);\n    return r.len() as% i32;\n}\n";
+const GRAPH_ERROR: &str = "import std.vec;\nfn grow(v: &mut vec.Vec<u32>) without(alloc) { v.push(1); }\nfn main() -> i32 {\n    let mut v = vec.Vec::<u32>.new();\n    grow(&mut v);\n    return 0;\n}\n";
+const LONE_REC: &str = "import std.io;\nimport std.vec;\nrec fn once(n: u32) -> u32 { return n + 1; }\nrec fn each<T>(v: &vec.Vec<T>) -> usize { return v.len(); }\nrec fn down(n: u32) -> u32 { return if n == 0 then 0u32 else down(n - 1); }\nfn main() -> i32 {\n    let v = vec.Vec::<u32>.filled(3, once(1));\n    let n = each(&v) + down(2) as usize;\n    io.print(f\"{n}\\n\");\n    return 0;\n}\n";
+
+const UNNECESSARY: &str = "import std.io;\nimport std.vec;\nfn twice(x: u32) -> u32 requires(x < 10) requires(x < 20) { return x; }\nfn split(x: u32, y: u32) -> u32 requires(x < 10 && y > x && y > 0) { return y; }\nfn size(v: &vec.Vec<u8>) -> usize requires(v.len() < 9) requires(v.len() < 99) { return v.len(); }\nfn main() -> i32 {\n    let v = vec.Vec::<u8>.filled(3, 1u8);\n    let n = twice(1) as usize + split(1, 2) as usize + size(&v);\n    io.print(f\"{n}\\n\");\n    return 0;\n}\n";
+
+struct Program {
+    fl: files.FileList,
+    set: source.SourceSet,
+    tgt: files.Target,
+    cli: build_cmd.Cli,
+}
+
+fn program(tag: &str, src: &str, target: &str, is_build: bool, release: bool) -> Program {
+    let dir = test_kit.scratch_dir(f"reach-{tag}");
+    let path = paths.join(dir.as_str(), "main.stv");
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the program");
+    let lib = test_kit.repo("");
+    let tgt = loops_cmd.target_of(target).unwrap();
+    let std_p = test_kit.repo("std");
+    let fl = files.discover(path.as_str(), std_p.as_str(), loops_cmd.runtime_dir(if lib.len() > 0 then lib.as_str() else ".", &tgt).as_str(), &tgt);
+    let set = source.read_all(&fl);
+    test_kit.remove_tree(dir.as_str());
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.root = path;
+    cli.target = string.String.from_str(target);
+    cli.release = release;
+    cli.summary = true;
+    return Program.{ fl: fl, set: set, tgt: tgt, cli: cli };
+}
+
+fn whole(p: &Program) -> build_cmd.BuildOut {
+    return build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.All).unwrap();
+}
+
+fn alike(p: &Program, code: i32) {
+    let a = whole(p);
+    let part = build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.Reached);
+    debug.assert(part.is_some(), "the closure holds every body the run asks for");
+    let b = part.unwrap();
+    debug.assert(a.code == code, text.string_of(a.err.as_slice()).as_str());
+    debug.assert(b.code == a.code && b.err.as_slice().eq(a.err.as_slice()), "the same status and diagnostics");
+    debug.assert(b.has_elf == a.has_elf && b.elf.as_slice().eq(a.elf.as_slice()), "the same executable");
+    debug.assert(b.lines.as_slice().eq(a.lines.as_slice()), "the same summary lines");
+    debug.assert(b.tests.names.rows() == a.tests.names.rows() && b.tests.fns.as_slice().eq(a.tests.fns.as_slice()), "the same tests");
+}
+
+test fn small_programs_build_alike() {
+    alike(&program("empty", EMPTY, "x86_64-linux", true, false), fmt_cmd.EXIT_OK);
+    alike(&program("print", PRINT, "x86_64-linux", true, true), fmt_cmd.EXIT_OK);
+}
+
+test fn threads_and_locks_build_alike() {
+    alike(&program("threads", THREADS, "x86_64-linux", true, false), fmt_cmd.EXIT_OK);
+    alike(&program("threads-v3", THREADS, "x86_64-linux-v3", true, true), fmt_cmd.EXIT_OK);
+}
+
+test fn containers_and_drops_build_alike() {
+    alike(&program("alloc", ALLOC, "x86_64-linux", true, false), fmt_cmd.EXIT_OK);
+    alike(&program("contract", CONTRACT, "x86_64-linux", true, false), fmt_cmd.EXIT_OK);
+}
+
+test fn fn_values_and_results_build_alike() {
+    alike(&program("values", VALUES, "x86_64-linux", true, false), fmt_cmd.EXIT_OK);
+    alike(&program("errors", ERRORS, "x86_64-linux", true, true), fmt_cmd.EXIT_OK);
+}
+
+test fn vectors_and_other_targets_build_alike() {
+    alike(&program("vectors", VECTORS, "x86_64-linux", true, true), fmt_cmd.EXIT_OK);
+    alike(&program("wasm", PRINT, "wasm32", true, true), fmt_cmd.EXIT_OK);
+    alike(&program("a64", THREADS, "aarch64-linux", false, false), fmt_cmd.EXIT_OK);
+}
+
+test fn test_builds_are_alike() {
+    let mut p = program("tests", TESTS, "x86_64-linux", false, false);
+    p.cli.tests = true;
+    alike(&p, fmt_cmd.EXIT_OK);
+}
+
+test fn errors_are_reported_alike() {
+    alike(&program("type-error", TYPE_ERROR, "x86_64-linux", false, false), fmt_cmd.EXIT_USER);
+    alike(&program("borrow-error", BORROW_ERROR, "x86_64-linux", true, false), fmt_cmd.EXIT_USER);
+}
+
+test fn an_unnecessary_clause_takes_one_run() {
+    for release in [false, true] {
+        let p = program("unnecessary", UNNECESSARY, "x86_64-linux", true, release);
+        alike(&p, fmt_cmd.EXIT_OK);
+        debug.assert(test_kit.has(whole(&p).err.as_slice(), "E0216"), "the warning is there");
+    }
+}
+
+test fn a_recursion_marker_on_no_cycle_takes_one_run() {
+    for json in [false, true] {
+        let mut p = program("lone-rec", LONE_REC, "x86_64-linux", true, false);
+        p.cli.json = json;
+        alike(&p, fmt_cmd.EXIT_OK);
+        let r = whole(&p);
+        debug.assert(test_kit.has(r.err.as_slice(), "E1411") && test_kit.has(r.err.as_slice(), "once") && test_kit.has(r.err.as_slice(), "each"), "both markers are named");
+    }
+}
+
+test fn a_diagnostic_of_the_graph_checks_takes_every_body() {
+    let p = program("graph-error", GRAPH_ERROR, "x86_64-linux", false, false);
+    debug.assert(build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.Reached).is_none(), "its chain names nodes in the whole graph's order");
+    let a = whole(&p);
+    let b = build_cmd.execute_set(&p.cli, &p.fl, &p.set, &p.tgt);
+    debug.assert(a.code == fmt_cmd.EXIT_USER && b.code == a.code && b.err.as_slice().eq(a.err.as_slice()), "the run again reports it");
+}
+
+test fn a_body_wrongly_left_out_takes_every_body() {
+    let p = program("miss", THREADS, "x86_64-linux", true, false);
+    let named = ["std.io.print", "std.thread.par_for_mut", "runtime.start.entry", "runtime.panic.trap", "runtime.thread.scope_spawn", "runtime.panic.trap_msg"];
+    for k in 0..named.len() {
+        debug.assert(build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.ReachedBut(named[k])).is_none(), named[k]);
+    }
+    debug.assert(build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.ReachedBut("std.time.now_ns")).is_some(), "a body nothing asks for");
+}
+
+test fn reports_and_dumps_take_every_body() {
+    let mut p = program("dump", EMPTY, "x86_64-linux", false, false);
+    p.cli.dumps = build_cmd.D_STATS;
+    let r = build_cmd.execute_set(&p.cli, &p.fl, &p.set, &p.tgt);
+    let a = whole(&p);
+    let mut same = true;
+    for s in 0..dump_stats.S_LINK {
+        same = same && r.stats.items_of(s) == a.stats.items_of(s);
+    }
+    debug.assert(r.code == fmt_cmd.EXIT_OK && same, "the counts of a dump are those of every body");
+}
+
+test fn an_empty_program_checks_few_bodies() {
+    for t in ["x86_64-linux", "x86_64-linux-v4", "aarch64-linux", "wasm32"] {
+        let p = program("few", EMPTY, t, false, false);
+        let part = build_cmd.run_set(&p.cli, &p.fl, &p.set, &p.tgt, reach.Bodies.Reached).unwrap();
+        debug.assert(part.stats.items_of(dump_stats.S_BORROWCK) * 4 < whole(&p).stats.items_of(dump_stats.S_BORROWCK), t);
+    }
+}

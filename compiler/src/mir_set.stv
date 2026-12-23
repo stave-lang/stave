@@ -1,7 +1,7 @@
 // Sets of the borrow passes over one MIR body (`mir/live`, `mir/origins`, `mir/access`): the
-// block order and predecessor lists, the atom numbering, a pool of bit rows over the atoms, and
-// the table of the (block, local) pairs a pass keeps a row for. Each is built from one body's
-// rows alone and sized from that body's counts; nothing is shared between bodies.
+// block order and predecessor lists, the atom numbering, a pool of bit rows over the atoms.
+// Each is built from one body's rows alone and sized from that body's counts; nothing is shared
+// between bodies.
 //
 // Blocks are the body's own ids, entry 0. Only blocks the entry reaches take part: the order
 // holds them alone, predecessor lists name only them, and a block the entry does not reach has
@@ -13,14 +13,12 @@
 // order: `p`, what it borrowed at entry, and `c`, what the view behind it holds.
 //
 // Rows: row 0 is the empty set and never changes. A row whose id a pass has handed to more than
-// one place is frozen: a change makes a new row (`join` keeps an id when one input already
-// covers the other).
+// one place is frozen: a change makes a new row.
 //
 // Limits: no fixed cap. Every pool grows with the body; ids and offsets are u32, and a count
 // above u32::MAX traps `Assert` (`col.ids`). A row costs ceil(atoms / 64) words whatever it holds.
 import mir;
 import prims.col;
-import prims.ragged;
 import prims.search;
 import prims.sort;
 import std.debug;
@@ -43,9 +41,20 @@ pub struct Cfg {
     pub order: vec.Vec<u32>,
     // per block: its position in `order` (NONE: not reached)
     pub at: vec.Vec<u32>,
+    pub head: vec.Vec<bool>,
+    last: vec.Vec<u32>,
+    stk: vec.Vec<(u32, u32)>,
 }
 
 impl Cfg {
+    pub fn new() -> Cfg {
+        return Cfg.{
+            s_lo: vec.Vec::<u32>.new(), succ: vec.Vec::<u32>.new(), p_lo: vec.Vec::<u32>.new(), pred: vec.Vec::<u32>.new(),
+            order: vec.Vec::<u32>.new(), at: vec.Vec::<u32>.new(), head: vec.Vec::<bool>.new(),
+            last: vec.Vec::<u32>.new(), stk: vec.Vec::<(u32, u32)>.new(),
+        };
+    }
+
     pub fn blocks(&self) -> usize {
         return self.at.len();
     }
@@ -63,127 +72,141 @@ impl Cfg {
         let p = self.p_lo.as_slice();
         return &self.pred.as_slice()[p[b as usize] as usize..p[b as usize + 1] as usize];
     }
+
+    pub fn load(&mut self, m: &mir.Mir, b: usize) {
+        let k0 = m.lo(b, mir.P_BLOCK);
+        let k1 = m.hi(b, mir.P_BLOCK);
+        let s0 = m.lo(b, mir.P_SUCC);
+        let first = &m.b_succ.as_slice()[k0..k1];
+        let count = &m.b_nsucc.as_slice()[k0..k1];
+        let all = m.succ.as_slice();
+        self.s_lo.clear();
+        self.succ.clear();
+        self.s_lo.push(0);
+        for k in 0..first.len() {
+            let a = s0 + first[k] as usize;
+            if count[k] == 1 {
+                self.succ.push(all[a]);
+            } else {
+                self.succ.extend_from_slice(&all[a..a + count[k] as usize]);
+            }
+            self.s_lo.push(col.ids(self.succ.len()));
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        let lo = self.s_lo.as_slice();
+        let su = self.succ.as_slice();
+        debug.assert(lo.len() > 0 && lo[lo.len() - 1] as usize == su.len(), "mir_set: successor offsets");
+        let nb = lo.len() - 1;
+        let _ = col.ids(nb);
+        for k in 0..su.len() {
+            debug.assert((su[k] as usize) < nb, "mir_set: a successor names no block");
+        }
+        self.at.clear();
+        self.at.resize(nb, NONE);
+        self.order.clear();
+        if nb > 0 { self.walk(); }
+        self.link();
+    }
+
+    fn walk(&mut self) {
+        let (lo, su, at) = (self.s_lo.as_slice(), self.succ.as_slice(), self.at.as_mut_slice());
+        self.stk.clear();
+        let (mut b, mut k) = (0u32, lo[0]);
+        at[0] = 0;
+        loop {
+            if k < lo[b as usize + 1] {
+                let t = su[k as usize];
+                k = k + 1;
+                if at[t as usize] != NONE { continue; }
+                at[t as usize] = 0;
+                self.stk.push((b, k));
+                b = t;
+                k = lo[t as usize];
+                continue;
+            }
+            self.order.push(b);
+            match self.stk.pop() {
+                Option.Some(up) => {
+                    b = up.0;
+                    k = up.1;
+                }
+                Option.None => { break; }
+            }
+        }
+        let ord = self.order.as_mut_slice();
+        let n = ord.len();
+        for i in 0..n / 2 {
+            let x = ord[i];
+            ord[i] = ord[n - 1 - i];
+            ord[n - 1 - i] = x;
+        }
+        for i in 0..n {
+            at[ord[i] as usize] = i as% u32;
+        }
+    }
+
+    fn link(&mut self) {
+        let nb = self.at.len();
+        self.last.clear();
+        self.last.resize(nb, NONE);
+        self.head.clear();
+        self.head.resize(nb, false);
+        self.p_lo.clear();
+        self.p_lo.resize(nb + 1, 0);
+        let (lo, su, at) = (self.s_lo.as_slice(), self.succ.as_slice(), self.at.as_slice());
+        let (ls, pl, hd) = (self.last.as_mut_slice(), self.p_lo.as_mut_slice(), self.head.as_mut_slice());
+        for s in 0..nb {
+            if at[s] == NONE { continue; }
+            for k in lo[s] as usize..lo[s + 1] as usize {
+                let t = su[k] as usize;
+                if ls[t] == s as% u32 { continue; }
+                ls[t] = s as% u32;
+                pl[t + 1] = pl[t + 1] + 1;
+                if at[t] <= at[s] { hd[t] = true; }
+            }
+        }
+        for b in 0..nb {
+            pl[b + 1] = pl[b] + pl[b + 1];
+            ls[b] = NONE;
+        }
+        self.pred.clear();
+        self.pred.resize(pl[nb] as usize, 0);
+        let pv = self.pred.as_mut_slice();
+        for s in 0..nb {
+            if at[s] == NONE { continue; }
+            for k in lo[s] as usize..lo[s + 1] as usize {
+                let t = su[k] as usize;
+                if ls[t] == s as% u32 { continue; }
+                ls[t] = s as% u32;
+                pv[pl[t] as usize] = s as% u32;
+                pl[t] = pl[t] + 1;
+            }
+        }
+        for i in 0..nb {
+            pl[nb - i] = pl[nb - i - 1];
+        }
+        pl[0] = 0;
+    }
 }
 
 // The CFG of the blocks 0..s_lo.len() - 1 whose successors are succ[s_lo[b]..s_lo[b + 1]]. A
 // successor that names no block traps `Assert`.
 pub fn cfg(s_lo: vec.Vec<u32>, succ: vec.Vec<u32>) -> Cfg {
-    let lo = s_lo.as_slice();
-    let su = succ.as_slice();
-    debug.assert(lo.len() > 0 && lo[lo.len() - 1] as usize == su.len(), "mir_set: successor offsets");
-    let nb = lo.len() - 1;
-    let _ = col.ids(nb);
-    for k in 0..su.len() {
-        debug.assert((su[k] as usize) < nb, "mir_set: a successor names no block");
-    }
-    let (order, at) = walk(lo, su);
-    let (p_lo, pred) = link(lo, su, at.as_slice());
-    return Cfg.{ s_lo: s_lo, succ: succ, p_lo: p_lo, pred: pred, order: order, at: at };
+    let mut c = Cfg.new();
+    c.s_lo = s_lo;
+    c.succ = succ;
+    c.finish();
+    return c;
 }
 
 // The CFG of body b of m.
 pub fn of_body(m: &mir.Mir, b: usize) -> Cfg {
-    let k0 = m.lo(b, mir.P_BLOCK);
-    let k1 = m.hi(b, mir.P_BLOCK);
-    let s0 = m.lo(b, mir.P_SUCC);
-    let first = &m.b_succ.as_slice()[k0..k1];
-    let count = &m.b_nsucc.as_slice()[k0..k1];
-    let all = m.succ.as_slice();
-    let mut s_lo = vec.Vec::<u32>.with_capacity(first.len() + 1);
-    let mut succ = vec.Vec::<u32>.new();
-    s_lo.push(0);
-    for k in 0..first.len() {
-        let a = s0 + first[k] as usize;
-        succ.extend_from_slice(&all[a..a + count[k] as usize]);
-        s_lo.push(col.ids(succ.len()));
-    }
-    return cfg(s_lo, succ);
-}
-
-// (order, at) of the blocks with successors su[lo[b]..lo[b + 1]]: a depth-first walk from block
-// 0 on an explicit stack of (block, next successor offset), the postorder reversed.
-fn walk(lo: &[u32], su: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
-    let nb = lo.len() - 1;
-    let mut at = col.filled(nb, NONE);
-    let mut order = vec.Vec::<u32>.with_capacity(nb);
-    if nb == 0 { return (order, at); }
-    let mut post = vec.Vec::<u32>.with_capacity(nb);
-    let mut seen = col.filled(nb, false);
-    let sn = seen.as_mut_slice();
-    let mut stk = vec.Vec::<u32>.new();
-    let mut nxt = vec.Vec::<u32>.new();
-    sn[0] = true;
-    stk.push(0);
-    nxt.push(lo[0]);
-    while stk.len() > 0 {
-        let top = stk.len() - 1;
-        let b = stk.as_slice()[top] as usize;
-        let k = nxt.as_slice()[top];
-        if k < lo[b + 1] {
-            nxt.as_mut_slice()[top] = k + 1;
-            let t = su[k as usize] as usize;
-            if !sn[t] {
-                sn[t] = true;
-                stk.push(t as% u32);
-                nxt.push(lo[t]);
-            }
-        } else {
-            post.push(b as% u32);
-            stk.truncate(top);
-            nxt.truncate(top);
-        }
-    }
-    let ps = post.as_slice();
-    let n = ps.len();
-    let av = at.as_mut_slice();
-    for i in 0..n {
-        let b = ps[n - 1 - i];
-        order.push(b);
-        av[b as usize] = i as% u32;
-    }
-    return (order, at);
-}
-
-// (p_lo, pred): the edges from reached blocks (at[s] != NONE) counted by target, then placed.
-// Sources are visited ascending, so each list is ascending and an edge a terminator repeats is
-// adjacent and kept once.
-fn link(lo: &[u32], su: &[u32], at: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
-    let nb = at.len();
-    let mut last = col.filled(nb, NONE);
-    let mut p_lo = col.filled(nb + 1, 0u32);
-    let ls = last.as_mut_slice();
-    let pl = p_lo.as_mut_slice();
-    for s in 0..nb {
-        if at[s] == NONE { continue; }
-        for k in lo[s] as usize..lo[s + 1] as usize {
-            let t = su[k] as usize;
-            if ls[t] == s as% u32 { continue; }
-            ls[t] = s as% u32;
-            pl[t + 1] = pl[t + 1] + 1;
-        }
-    }
-    for b in 0..nb {
-        pl[b + 1] = pl[b] + pl[b + 1];
-        ls[b] = NONE;
-    }
-    let mut pred = col.filled(pl[nb] as usize, 0u32);
-    let pv = pred.as_mut_slice();
-    let mut fill = col.filled(nb, 0u32);
-    let fl = fill.as_mut_slice();
-    for b in 0..nb {
-        fl[b] = pl[b];
-    }
-    for s in 0..nb {
-        if at[s] == NONE { continue; }
-        for k in lo[s] as usize..lo[s + 1] as usize {
-            let t = su[k] as usize;
-            if ls[t] == s as% u32 { continue; }
-            ls[t] = s as% u32;
-            pv[fl[t] as usize] = s as% u32;
-            fl[t] = fl[t] + 1;
-        }
-    }
-    return (p_lo, pred);
+    let mut c = Cfg.new();
+    c.load(m, b);
+    return c;
 }
 
 // The atom numbering of one body.
@@ -192,75 +215,91 @@ pub struct Atoms {
     pub of_loan: vec.Vec<u32>,
     // per loan atom: its loan
     pub loan: vec.Vec<u32>,
-    // per local three words: the start, middle, and end of its loans' atoms, the `&mut` loans
-    // that are no reservations in start..middle
-    pub rng: vec.Vec<u32>,
+    run: vec.Vec<u32>,
     // per local: its `p` atom, `c` the next (NONE: not a tracked param)
     pub p: vec.Vec<u32>,
     // per param atom pair, in atom order: its local
     pub p_local: vec.Vec<u32>,
     pub n: u32,
+    keys: vec.Vec<u64>,
 }
 
 impl Atoms {
+    pub fn new() -> Atoms {
+        return Atoms.{ of_loan: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), run: vec.Vec::<u32>.new(), p: vec.Vec::<u32>.new(), p_local: vec.Vec::<u32>.new(), n: 0, keys: vec.Vec::<u64>.new() };
+    }
+
     pub fn loans(&self) -> usize {
         return self.loan.len();
     }
 
-    // The run of local l's loan atoms: (start, middle, end).
     pub fn range(&self, l: u32) -> (u32, u32, u32) {
-        let r = self.rng.as_slice();
-        let i = 3 * l as usize;
+        let r = self.run.as_slice();
+        let i = 2 * l as usize;
         return (r[i], r[i + 1], r[i + 2]);
     }
-}
 
-// The atoms of a body whose loans have place locals n_local and flags n_flags (`mir.NF_*`), and
-// whose locals have param indices l_param (NONE: none) and tracked indices trk (NONE: not
-// tracked). A loan of no local traps `Assert`.
-pub fn atoms(n_local: &[u32], n_flags: &[u8], l_param: &[u32], trk: &[u32]) -> Atoms {
-    let nl = l_param.len();
-    let nn = n_local.len();
-    let _ = col.ids(2 * nl + 2);
-    // counting sort by bucket 2 * local + class, stable in loan order
-    let mut start = col.filled(2 * nl + 1, 0u32);
-    for j in 0..nn {
-        let k = bucket(n_local[j], n_flags[j], nl);
-        let c = start.as_slice()[k + 1] + 1;
-        start.as_mut_slice()[k + 1] = c;
+    pub fn load(&mut self, m: &mir.Mir, b: usize, trk: &[u32]) {
+        let n0 = m.lo(b, mir.P_LOAN);
+        let n1 = m.hi(b, mir.P_LOAN);
+        let l0 = m.lo(b, mir.P_LOCAL);
+        let l1 = m.hi(b, mir.P_LOCAL);
+        self.number(&m.n_local.as_slice()[n0..n1], &m.n_flags.as_slice()[n0..n1], &m.l_param.as_slice()[l0..l1], trk);
     }
-    for k in 0..2 * nl {
-        let c = start.as_slice()[k] + start.as_slice()[k + 1];
-        start.as_mut_slice()[k + 1] = c;
+
+    pub fn number(&mut self, n_local: &[u32], n_flags: &[u8], l_param: &[u32], trk: &[u32]) {
+        let nl = l_param.len();
+        let nn = n_local.len();
+        let _ = col.ids(2 * nl + 2);
+        self.run.clear();
+        self.run.resize(2 * nl + 1, 0);
+        self.of_loan.clear();
+        self.of_loan.resize(nn, 0);
+        self.loan.clear();
+        self.loan.resize(nn, 0);
+        if nn > 0 {
+            // counting sort by bucket 2 * local + class, stable in loan order
+            let run = self.run.as_mut_slice();
+            for j in 0..nn {
+                let k = bucket(n_local[j], n_flags[j], nl);
+                run[k + 1] = run[k + 1] + 1;
+            }
+            for k in 0..2 * nl {
+                run[k + 1] = run[k] + run[k + 1];
+            }
+            for j in 0..nn {
+                let k = bucket(n_local[j], n_flags[j], nl);
+                self.of_loan[j] = run[k];
+                self.loan[run[k] as usize] = j as% u32;
+                run[k] = run[k] + 1;
+            }
+            for i in 0..2 * nl {
+                run[2 * nl - i] = run[2 * nl - i - 1];
+            }
+            run[0] = 0;
+        }
+        self.keys.clear();
+        let mut sorted = true;
+        for l in 0..nl {
+            if trk[l] == NONE || l_param[l] == NONE { continue; }
+            let key = search.pair(l_param[l], l as% u32);
+            sorted = sorted && (self.keys.len() == 0 || self.keys[self.keys.len() - 1] < key);
+            self.keys.push(key);
+        }
+        if !sorted {
+            let perm = sort.sort_perm(self.keys.as_slice());
+            self.keys.permute(perm.as_slice());
+        }
+        self.p.clear();
+        self.p.resize(nl, NONE);
+        self.p_local.clear();
+        for k in 0..self.keys.len() {
+            let l = self.keys[k] as% u32;
+            self.p[l as usize] = col.ids(nn + 2 * k);
+            self.p_local.push(l);
+        }
+        self.n = col.ids(nn + 2 * self.keys.len());
     }
-    let mut rng = vec.Vec::<u32>.with_capacity(3 * nl);
-    for l in 0..nl {
-        rng.push(start.as_slice()[2 * l]);
-        rng.push(start.as_slice()[2 * l + 1]);
-        rng.push(start.as_slice()[2 * l + 2]);
-    }
-    let mut of_loan = col.filled(nn, 0u32);
-    let mut loan = col.filled(nn, 0u32);
-    for j in 0..nn {
-        let k = bucket(n_local[j], n_flags[j], nl);
-        let a = start.as_slice()[k];
-        start.as_mut_slice()[k] = a + 1;
-        of_loan.as_mut_slice()[j] = a;
-        loan.as_mut_slice()[a as usize] = j as% u32;
-    }
-    let mut keys = vec.Vec::<u64>.new();
-    for l in 0..nl {
-        if trk[l] != NONE && l_param[l] != NONE { keys.push(search.pair(l_param[l], l as% u32)); }
-    }
-    let perm = sort.sort_perm(keys.as_slice());
-    let mut p = col.filled(nl, NONE);
-    let mut p_local = vec.Vec::<u32>.with_capacity(keys.len());
-    for k in 0..perm.len() {
-        let l = keys.as_slice()[perm.as_slice()[k] as usize] as% u32;
-        p.as_mut_slice()[l as usize] = col.ids(nn + 2 * k);
-        p_local.push(l);
-    }
-    return Atoms.{ of_loan: of_loan, loan: loan, rng: rng, p: p, p_local: p_local, n: col.ids(nn + 2 * keys.len()) };
 }
 
 fn bucket(local: u32, flags: u8, nl: usize) -> usize {
@@ -268,171 +307,6 @@ fn bucket(local: u32, flags: u8, nl: usize) -> usize {
     let excl = flags & mir.NF_MUT != 0 && flags & mir.NF_RESERVED == 0;
     return 2 * local as usize + (if excl then 0usize else 1usize);
 }
-
-// The atoms of body b of m with tracked indices trk.
-pub fn atoms_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Atoms {
-    let n0 = m.lo(b, mir.P_LOAN);
-    let n1 = m.hi(b, mir.P_LOAN);
-    let l0 = m.lo(b, mir.P_LOCAL);
-    let l1 = m.hi(b, mir.P_LOCAL);
-    return atoms(&m.n_local.as_slice()[n0..n1], &m.n_flags.as_slice()[n0..n1], &m.l_param.as_slice()[l0..l1], trk);
-}
-
-const LONG_WORDS: usize = 8;
-
-fn copy_v2(ws: &mut [u64], a: usize, b: usize, n: usize) {
-    let mut i: usize = 0;
-    while i + 2 <= n {
-        u64x2.load(ws, b + i).store(ws, a + i);
-        i = i + 2;
-    }
-    while i < n {
-        ws[a + i] = ws[b + i];
-        i = i + 1;
-    }
-}
-
-fn copy_v3(ws: &mut [u64], a: usize, b: usize, n: usize) needs(avx2) {
-    let mut i: usize = 0;
-    while i + 4 <= n {
-        u64x4.load(ws, b + i).store(ws, a + i);
-        i = i + 4;
-    }
-    while i < n {
-        ws[a + i] = ws[b + i];
-        i = i + 1;
-    }
-}
-
-dispatch fn copy_cpu(ws: &mut [u64], a: usize, b: usize, n: usize) { avx2 => copy_v3, _ => copy_v2, }
-
-fn union_v2(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool {
-    let mut gained = u64x2.splat(0);
-    let mut i: usize = 0;
-    while i + 2 <= n {
-        let x = u64x2.load(ws, a + i);
-        let y = u64x2.load(ws, b + i);
-        gained = gained | y.andnot(x);
-        (x | y).store(ws, a + i);
-        i = i + 2;
-    }
-    let mut rest: u64 = 0;
-    while i < n {
-        let x = ws[a + i];
-        let y = ws[b + i];
-        rest = rest | (y & ~x);
-        ws[a + i] = x | y;
-        i = i + 1;
-    }
-    return (gained.reduce_or() | rest) != 0;
-}
-
-fn union_v3(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool needs(avx2) {
-    let mut gained = u64x4.splat(0);
-    let mut i: usize = 0;
-    while i + 4 <= n {
-        let x = u64x4.load(ws, a + i);
-        let y = u64x4.load(ws, b + i);
-        gained = gained | y.andnot(x);
-        (x | y).store(ws, a + i);
-        i = i + 4;
-    }
-    let mut rest: u64 = 0;
-    while i < n {
-        let x = ws[a + i];
-        let y = ws[b + i];
-        rest = rest | (y & ~x);
-        ws[a + i] = x | y;
-        i = i + 1;
-    }
-    return (gained.reduce_or() | rest) != 0;
-}
-
-dispatch fn union_cpu(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool { avx2 => union_v3, _ => union_v2, }
-
-fn subset_v2(x: &[u64], y: &[u64], n: usize) -> bool {
-    let mut i: usize = 0;
-    while i + 2 <= n {
-        if u64x2.load(x, i).andnot(u64x2.load(y, i)).reduce_or() != 0 { return false; }
-        i = i + 2;
-    }
-    while i < n {
-        if x[i] & ~y[i] != 0 { return false; }
-        i = i + 1;
-    }
-    return true;
-}
-
-fn subset_v3(x: &[u64], y: &[u64], n: usize) -> bool needs(avx2) {
-    let mut i: usize = 0;
-    while i + 4 <= n {
-        if u64x4.load(x, i).andnot(u64x4.load(y, i)).reduce_or() != 0 { return false; }
-        i = i + 4;
-    }
-    while i < n {
-        if x[i] & ~y[i] != 0 { return false; }
-        i = i + 1;
-    }
-    return true;
-}
-
-dispatch fn subset_cpu(x: &[u64], y: &[u64], n: usize) -> bool { avx2 => subset_v3, _ => subset_v2, }
-
-fn clear_v2(ws: &mut [u64], a: usize, n: usize) {
-    let z = u64x2.splat(0);
-    let mut i: usize = 0;
-    while i + 2 <= n {
-        z.store(ws, a + i);
-        i = i + 2;
-    }
-    while i < n {
-        ws[a + i] = 0;
-        i = i + 1;
-    }
-}
-
-fn clear_v3(ws: &mut [u64], a: usize, n: usize) needs(avx2) {
-    let z = u64x4.splat(0);
-    let mut i: usize = 0;
-    while i + 4 <= n {
-        z.store(ws, a + i);
-        i = i + 4;
-    }
-    while i < n {
-        ws[a + i] = 0;
-        i = i + 1;
-    }
-}
-
-dispatch fn clear_cpu(ws: &mut [u64], a: usize, n: usize) { avx2 => clear_v3, _ => clear_v2, }
-
-fn count_v2(row: &[u64]) -> usize {
-    let mut acc = u64x2.splat(0);
-    let mut i: usize = 0;
-    while i + 2 <= row.len() {
-        acc = acc +% u64x2.load(row, i).popcount();
-        i = i + 2;
-    }
-    let mut rest: usize = 0;
-    while i < row.len() {
-        rest = rest + (row[i].popcount() as usize);
-        i = i + 1;
-    }
-    return acc.reduce_add_wrap() as usize + rest;
-}
-
-fn count_v3(row: &[u64]) -> usize needs(avx2) {
-    let mut acc = u64x4.splat(0);
-    let mut rest: usize = 0;
-    for v: u64x4 in row {
-        acc = acc +% v.popcount();
-    } tail scalar (w) {
-        rest = rest + (w.popcount() as usize);
-    }
-    return acc.reduce_add_wrap() as usize + rest;
-}
-
-dispatch fn count_cpu(row: &[u64]) -> usize { avx2 => count_v3, _ => count_v2, }
 
 // A pool of bit rows over 0..atoms, `w` words each, row r at words[r * w..].
 pub struct Rows {
@@ -444,12 +318,21 @@ pub struct Rows {
 
 // A pool over 0..atoms holding row 0, the empty set.
 pub fn rows(atoms: usize) -> Rows {
-    let _ = col.ids(atoms);
-    let w = (atoms + 63) / 64;
-    return Rows.{ atoms: atoms, w: w, n: 1, words: col.filled(w, 0u64) };
+    let mut r = Rows.{ atoms: 0, w: 0, n: 0, words: vec.Vec::<u64>.new() };
+    r.reset(atoms);
+    return r;
 }
 
 impl Rows {
+    pub fn reset(&mut self, atoms: usize) {
+        let _ = col.ids(atoms);
+        self.atoms = atoms;
+        self.w = (atoms + 63) / 64;
+        self.n = 1;
+        self.words.clear();
+        self.words.resize(self.w, 0);
+    }
+
     pub fn len(&self) -> usize {
         return self.n;
     }
@@ -461,11 +344,6 @@ impl Rows {
     // Words per row.
     pub fn width(&self) -> usize {
         return self.w;
-    }
-
-    // Words held by the pool.
-    pub fn size(&self) -> usize {
-        return self.words.len();
     }
 
     // Where row r begins (`Assert` unless r is a row).
@@ -485,132 +363,87 @@ impl Rows {
         return &self.words.as_slice()[a..a + self.w];
     }
 
+    pub fn word(&self, r: u32, k: usize) -> u64 {
+        return self.words[r as usize * self.w + k];
+    }
+
+    pub fn is(&self, r: u32, xs: &[u64]) -> bool {
+        let ws = self.row(r);
+        for k in 0..ws.len() {
+            if ws[k] != xs[k] { return false; }
+        }
+        return true;
+    }
+
+    fn next_id(&mut self) -> u32 {
+        let id = col.ids(self.n);
+        let _ = col.ids(self.words.len() + self.w);
+        self.n = self.n + 1;
+        return id;
+    }
+
     // A new empty row.
     pub fn add(&mut self) -> u32 {
-        let id = col.ids(self.n);
-        let n = self.w;
-        let _ = col.ids(self.words.len() + n);
-        if n == 1 {
+        let id = self.next_id();
+        if self.w == 1 {
             self.words.push(0);
-        } else if n > 1 {
-            self.words.resize(self.words.len() + n, 0u64);
+        } else {
+            self.words.resize(self.words.len() + self.w, 0);
         }
-        self.n = self.n + 1;
         return id;
     }
 
     // Appends a row initialized from `xs` (`xs.len() == self.w`).
     pub fn add_words(&mut self, xs: &[u64]) -> u32 {
         debug.assert(xs.len() == self.w, "mir_set: bad row width");
-        let id = col.ids(self.n);
-        let n = self.w;
-        let _ = col.ids(self.words.len() + n);
-        if n == 1 {
+        let id = self.next_id();
+        if xs.len() == 1 {
             self.words.push(xs[0]);
-        } else if n > 1 {
+        } else {
             self.words.extend_from_slice(xs);
         }
-        self.n = self.n + 1;
         return id;
     }
 
     // A new row equal to row r.
     pub fn dup(&mut self, r: u32) -> u32 {
-        let b = self.base(r);
-        let id = col.ids(self.n);
-        let n = self.w;
-        let _ = col.ids(self.words.len() + n);
-        if n == 1 {
-            let x = self.words.as_slice()[b];
-            self.words.push(x);
-            self.n = self.n + 1;
-            return id;
-        }
-        if n > 1 {
-            let a = self.words.len();
-            self.words.resize(a + n, 0u64);
-            let ws = self.words.as_mut_slice();
-            if n >= LONG_WORDS { copy_cpu(ws, a, b, n); } else { copy_v2(ws, a, b, n); }
-        }
-        self.n = self.n + 1;
+        let id = self.add();
+        if self.w > 0 { self.copy_row(id, r); }
         return id;
     }
 
     // Row d becomes row s.
     pub fn copy_row(&mut self, d: u32, s: u32) {
-        let a = self.edit(d);
-        let b = self.base(s);
-        if a == b { return; }
-        let n = self.w;
+        let (a, b, n) = (self.edit(d), self.base(s), self.w);
         let ws = self.words.as_mut_slice();
-        if n == 0 { return; }
-        if n == 1 {
-            ws[a] = ws[b];
-            return;
-        }
-        if n >= LONG_WORDS {
-            copy_cpu(ws, a, b, n);
-            return;
-        }
-        copy_v2(ws, a, b, n);
+        for k in 0..n { ws[a + k] = ws[b + k]; }
     }
 
     // Row d gains the members of row s; whether d changed.
     pub fn union_into(&mut self, d: u32, s: u32) -> bool {
-        let a = self.edit(d);
-        let b = self.base(s);
-        if a == b || s == 0 { return false; }
-        let n = self.w;
+        let (a, b, n) = (self.edit(d), self.base(s), self.w);
         let ws = self.words.as_mut_slice();
-        if n == 0 { return false; }
-        if n == 1 {
-            let x = ws[a];
-            let y = ws[b];
-            ws[a] = x | y;
-            return y & ~x != 0;
+        let mut gained: u64 = 0;
+        for k in 0..n {
+            let (x, y) = (ws[a + k], ws[b + k]);
+            gained = gained | (y & ~x);
+            ws[a + k] = x | y;
         }
-        if n >= LONG_WORDS { return union_cpu(ws, a, b, n); }
-        return union_v2(ws, a, b, n);
-    }
-
-    // Whether rows a and b have the same members.
-    pub fn same(&self, a: u32, b: u32) -> bool {
-        if a == b { return true; }
-        return self.row(a).eq(self.row(b));
+        return gained != 0;
     }
 
     // Whether every member of row a is in row b.
     pub fn subset(&self, a: u32, b: u32) -> bool {
-        let x = self.row(a);
-        let y = self.row(b);
-        if a == b || a == 0 { return true; }
-        let n = x.len();
-        if n == 0 { return true; }
-        if n == 1 { return x[0] & ~y[0] == 0; }
-        if n >= LONG_WORDS { return subset_cpu(x, y, n); }
-        return subset_v2(x, y, n);
-    }
-
-    // Row r becomes empty.
-    pub fn clear(&mut self, r: u32) {
-        let a = self.edit(r);
-        let n = self.w;
-        let ws = self.words.as_mut_slice();
-        if n == 0 { return; }
-        if n == 1 {
-            ws[a] = 0;
-            return;
+        let (x, y) = (self.row(a), self.row(b));
+        for k in 0..x.len() {
+            if x[k] & ~y[k] != 0 { return false; }
         }
-        if n >= LONG_WORDS {
-            clear_cpu(ws, a, n);
-            return;
-        }
-        clear_v2(ws, a, n);
+        return true;
     }
 
     // Adds atom x to row r; whether r changed (`Assert` unless x is an atom).
     pub fn insert(&mut self, r: u32, x: u32) -> bool {
-        let k = self.edit(r) + self.word(x);
+        let k = self.edit(r) + self.slot(x);
         let bit = 1u64 << (x as u64 % 64);
         let old = self.words.as_slice()[k];
         self.words.as_mut_slice()[k] = old | bit;
@@ -619,7 +452,7 @@ impl Rows {
 
     // Removes atom x from row r; whether r changed.
     pub fn remove(&mut self, r: u32, x: u32) -> bool {
-        let k = self.edit(r) + self.word(x);
+        let k = self.edit(r) + self.slot(x);
         let bit = 1u64 << (x as u64 % 64);
         let old = self.words.as_slice()[k];
         self.words.as_mut_slice()[k] = old & ~bit;
@@ -628,11 +461,11 @@ impl Rows {
 
     // Whether atom x is in row r.
     pub fn has(&self, r: u32, x: u32) -> bool {
-        let k = self.base(r) + self.word(x);
+        let k = self.base(r) + self.slot(x);
         return (self.words.as_slice()[k] >> (x as u64 % 64)) & 1 == 1;
     }
 
-    fn word(&self, x: u32) -> usize {
+    fn slot(&self, x: u32) -> usize {
         debug.assert((x as usize) < self.atoms, "mir_set: no such atom");
         return x as usize / 64;
     }
@@ -640,131 +473,18 @@ impl Rows {
     // The least member of row r that is at least `at` (NONE: none): `next(r, 0)`, then
     // `next(r, x + 1)` after each member x, visits the members ascending.
     pub fn next(&self, r: u32, at: u32) -> u32 {
-        let row = self.row(r);
-        if at as usize >= self.atoms { return NONE; }
-        let mut k = at as usize / 64;
-        let mut x = row[k] & (~0u64 << (at as u64 % 64));
-        while x == 0 {
-            k = k + 1;
-            if k == row.len() { return NONE; }
-            x = row[k];
-        }
-        return (k * 64 + x.ctz() as usize) as% u32;
-    }
-
-    // The number of members of row r.
-    pub fn count(&self, r: u32) -> usize {
-        let row = self.row(r);
-        let n = row.len();
-        if n == 0 { return 0; }
-        if n == 1 { return row[0].popcount() as usize; }
-        if n >= LONG_WORDS { return count_cpu(row); }
-        let mut acc = u64x2.splat(0);
-        let mut rest: usize = 0;
-        for v: u64x2 in row {
-            acc = acc +% v.popcount();
-        } tail scalar (w) {
-            rest = rest + (w.popcount() as usize);
-        }
-        return acc.reduce_add_wrap() as usize + rest;
-    }
-
-    // Whether row r has a member in lo..hi (the run of one local's loans).
-    pub fn any_in(&self, r: u32, lo: u32, hi: u32) -> bool {
-        if lo >= hi { return false; }
-        debug.assert((hi as usize) <= self.atoms, "mir_set: no such atom");
-        let row = self.row(r);
-        let first = lo as usize / 64;
-        let last = (hi as usize - 1) / 64;
-        for k in first..last + 1 {
-            let mut x = row[k];
-            if k == first { x = x & (~0u64 << (lo as u64 % 64)); }
-            if k == last && hi as usize % 64 != 0 { x = x & ((1u64 << (hi as u64 % 64)) - 1); }
-            if x != 0 { return true; }
-        }
-        return false;
-    }
-
-    // The row of the union of rows a and b: a when it covers b, b when it covers a, else a new
-    // row (so a join of equal ids makes nothing).
-    pub fn join(&mut self, a: u32, b: u32) -> u32 {
-        if self.w == 1 {
-            let ba = self.base(a);
-            let bb = self.base(b);
-            let ws = self.words.as_slice();
-            let va = ws[ba];
-            let vb = ws[bb];
-            let u = va | vb;
-            if u == va { return a; }
-            if u == vb { return b; }
-            let id = col.ids(self.n);
-            let _ = col.ids(ws.len() + 1);
-            self.words.push(u);
-            self.n = self.n + 1;
-            return id;
-        }
-        if self.subset(b, a) { return a; }
-        if self.subset(a, b) { return b; }
-        let r = self.dup(a);
-        let _ = self.union_into(r, b);
-        return r;
+        return next_bit(self.row(r), at, self.atoms);
     }
 }
 
-// Pairs (block, local): per block the locals a pass keeps a row for, ascending, each with its
-// row (0 until a pass sets it).
-pub struct Pairs {
-    pub t: ragged.Ragged<u32>,
-    pub row: vec.Vec<u32>,
-}
-
-pub fn pairs() -> Pairs {
-    return Pairs.{ t: ragged.Ragged::<u32>.new(), row: vec.Vec::<u32>.new() };
-}
-
-impl Pairs {
-    pub fn len(&self) -> usize {
-        return self.row.len();
+pub fn next_bit(ws: &[u64], at: u32, n: usize) -> u32 {
+    if at as usize >= n { return NONE; }
+    let mut k = at as usize / 64;
+    let mut x = ws[k] & (~0u64 << (at as u64 % 64));
+    while x == 0 {
+        k = k + 1;
+        if k == ws.len() { return NONE; }
+        x = ws[k];
     }
-
-    pub fn blocks(&self) -> usize {
-        return self.t.rows();
-    }
-
-    // The next pair of the open block, local l (above the block's last).
-    pub fn push(&mut self, l: u32) {
-        let n = self.t.data().len();
-        let s = self.t.start(self.t.rows());
-        debug.assert(n == s || self.t.data()[n - 1] < l, "mir_set: pairs out of order");
-        self.t.push(l);
-        self.row.push(0);
-    }
-
-    // Closes the open block.
-    pub fn end_block(&mut self) {
-        self.t.end_row();
-    }
-
-    // The locals of block b.
-    pub fn of(&self, b: u32) -> &[u32] from self {
-        return self.t.row(b as usize);
-    }
-
-    // The first pair of block b.
-    pub fn start(&self, b: u32) -> usize {
-        return self.t.start(b as usize);
-    }
-
-    // The pair (b, l) (NONE: l has none in b).
-    pub fn find(&self, b: u32, l: u32) -> u32 {
-        let xs = self.t.row(b as usize);
-        let k = search.lower_bound(xs, l);
-        if k < xs.len() && xs[k] == l { return col.ids(self.t.start(b as usize) + k); }
-        return NONE;
-    }
-
-    // Whether o holds the same pairs (rows not compared).
-    pub fn same(&self, o: &Pairs) -> bool {
-        return self.t.offsets().eq(o.t.offsets()) && self.t.data().eq(o.t.data());
-    }
+    return (k * 64 + x.ctz() as usize) as% u32;
 }

@@ -1,6 +1,7 @@
 // Shared state, node interning, glue expansion, and lock-item lookup for `cg_meta`.
 import bkinds;
 import callgraph;
+import cg_body;
 import cg_ext;
 import cg_flow;
 import cg_scc;
@@ -23,8 +24,6 @@ import ir.types;
 import ir.umap;
 import prims.col;
 import prims.ragged;
-import prims.search;
-import prims.sort;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -181,54 +180,9 @@ fn find_spec_in(ag: &callgraph.Graph, ss: &ragged.Ragged<u32>, smap: &umap.Map, 
     return NONE;
 }
 
-pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool) -> State {
-    return new_state_in(ds, fl, md, nm, fx, ntypes, x86, 0, false);
-}
-
-// Initializes `State` for target row `target` (`ir.bytes.TARGETS`).
-pub fn new_state_for(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, target: u32) -> State {
-    return new_state_in(ds, fl, md, nm, fx, ntypes, target < 3, target, true);
-}
-
-fn new_state_in(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool, target: u32, has_target: bool) -> State {
+pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool, target: u32, has_target: bool, fields: cg_body.Fields) -> State {
     let nd = ds.decls();
-    let nr = fx.rows();
-    let mut rlo = col.filled(nd + 1, 0u32);
-    for r in 0..nr {
-        let d = fx.d.as_slice()[r] as usize;
-        if d < nd {
-            let v = rlo.as_slice()[d + 1] + 1;
-            rlo.as_mut_slice()[d + 1] = v;
-        }
-    }
-    for d in 0..nd {
-        let v = rlo.as_slice()[d + 1] + rlo.as_slice()[d];
-        rlo.as_mut_slice()[d + 1] = v;
-    }
-    let mut fill = col.filled(nd, 0u32);
-    let mut raw_rows = col.filled(nr, 0u32);
-    for r in 0..nr {
-        let d = fx.d.as_slice()[r] as usize;
-        if d < nd {
-            let fv = fill.as_slice()[d];
-            let at = rlo.as_slice()[d] + fv;
-            raw_rows.as_mut_slice()[at as usize] = r as% u32;
-            fill.as_mut_slice()[d] = fv + 1;
-        }
-    }
-    let mut toks_tmp = vec.Vec::<u64>.new();
-    let mut sorted_rows = col.filled(nr, 0u32);
-    for d in 0..nd {
-        let a = rlo.as_slice()[d] as usize;
-        let b = rlo.as_slice()[d + 1] as usize;
-        toks_tmp.clear();
-        for j in a..b {
-            let r = raw_rows.as_slice()[j];
-            toks_tmp.push(((fx.tok.as_slice()[r as usize] as u64) << 32) | (j as u64));
-        }
-        let p = sort.sort_perm(toks_tmp.as_slice());
-        for j in 0..p.len() { sorted_rows.as_mut_slice()[a + j] = raw_rows.as_slice()[a + p.as_slice()[j] as usize]; }
-    }
+    let (rlo, rows) = callgraph.rows_by_decl(fx, nd);
     let mut body_ok = col.filled(nd, false);
     for d in 0..nd {
         let bfl = fx.body.as_slice()[d];
@@ -243,8 +197,8 @@ fn new_state_in(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm:
         tables: vec.Vec::<u32>.new(), tmap: umap.Map.new(), poisoned: vec.Vec::<bool>.new(),
         members: vec.Vec::<(u32, u32, u32)>.new(), e_from: vec.Vec::<u32>.new(), e_to: vec.Vec::<u32>.new(),
         e_kind: vec.Vec::<u8>.new(), e_site: vec.Vec::<u32>.new(), covers: vec.Vec::<(u32, u32, u8)>.new(),
-        calls: vec.Vec::<(u32, u32, u32)>.new(), flow: cg_flow.FlowState.new(ds), sites: vec.Vec::<ValueSite>.new(),
-        st: inst.St.new(ntypes, ds), rlo: rlo, rows: sorted_rows, locks: find_locks(fl, md, ds, nm),
+        calls: vec.Vec::<(u32, u32, u32)>.new(), flow: cg_flow.FlowState.new(fields), sites: vec.Vec::<ValueSite>.new(),
+        st: inst.St.new(ntypes, ds), rlo: rlo, rows: rows, locks: find_locks(fl, md, ds, nm),
         consts_b: vec.Vec::<u32>.new(), consts_ns: vec.Vec::<vec.Vec<u32>>.new(), body_ok: body_ok, x86: x86,
         has_target: has_target, target: target,
     };
@@ -642,10 +596,9 @@ pub fn fnish_ty(s: &mut State, ix: &inst.In, tab: &mut types.Table, raw: u32) ->
     return (raw as usize) < tab.len() && (tab.tag_of(raw) == types.TK_PARAM || tab.tag_of(raw) == types.TK_FN) && sub == NONE;
 }
 
-// Classifies struct field `(sd, idx)` against the active `tab` (`sg.cx.tab` may be swapped out).
-pub fn classify_field(ix: &inst.In, tab: &types.Table, flow: &mut cg_flow.FlowState, sd: u32, idx: u32) -> (u8, u32) {
+pub fn classify_field(ix: &inst.In, flow: &mut cg_flow.FlowState, sd: u32, idx: u32) -> (u8, u32) {
     if sd == NONE || (sd as usize) >= ix.ds.decls() || ix.pkg_kind(sd) != PK_USER { return (VK_TOP, NONE); }
-    let fd = flow.field_map.get(search.pair(sd, idx));
-    if fd == NONE || !cg_whole.is_fn_ty(tab, ix.sg.cx.ty.as_slice()[fd as usize]) { return (VK_TOP, NONE); }
+    let fd = flow.fields.field(sd, idx);
+    if !flow.fields.holds_fn(fd) { return (VK_TOP, NONE); }
     return (VK_SLOT, flow.field_slot(fd));
 }

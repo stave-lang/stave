@@ -16,6 +16,7 @@
 // Per item: `status` (`ITEM_OK` or why it was dropped) and a `fail` row: the state the parser
 // stopped in, for the diagnostic of a dropped item (all `NONE` for an ok item).
 import prims.ragged;
+import source;
 import std.idx;
 import std.soa;
 import std.vec;
@@ -76,6 +77,7 @@ pub struct Ast {
     pub tok: vec.Vec<u32>,
     pub tok_end: vec.Vec<u32>,
     pub size: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
     pub kids: ragged.Ragged<u32>,
     pub item_node: vec.Vec<u32>,
     pub status: vec.Vec<u8>,
@@ -83,21 +85,6 @@ pub struct Ast {
 }
 
 impl Ast {
-    pub fn new() -> Ast {
-        let mut item_node = vec.Vec::<u32>.new();
-        item_node.push(0);
-        return Ast.{
-            kind: vec.Vec::<u8>.new(),
-            tok: vec.Vec::<u32>.new(),
-            tok_end: vec.Vec::<u32>.new(),
-            size: vec.Vec::<u32>.new(),
-            kids: ragged.Ragged::<u32>.new(),
-            item_node: item_node,
-            status: vec.Vec::<u8>.new(),
-            fail: soa.Soa::<Fail>.new(),
-        };
-    }
-
     // The number of items.
     pub fn items(&self) -> usize {
         return self.status.len();
@@ -111,42 +98,13 @@ impl Ast {
         return self.status.as_slice()[i] == ITEM_OK;
     }
 
-    // Drops the nodes past row n (the nodes of an item that failed).
-    pub fn truncate(&mut self, n: usize) {
-        self.kind.truncate(n);
-        self.tok.truncate(n);
-        self.tok_end.truncate(n);
-        self.size.truncate(n);
+    pub fn item_cuts(&self, jobs: usize) -> vec.Vec<usize> {
+        let first = self.item_node.as_slice();
+        return source.cuts(self.items(), jobs, fn(i: usize) -> usize { return first[i] as usize; });
     }
 
-    // Closes the current item: its nodes are those added since the previous close.
-    pub fn end_item(&mut self, status: u8, f: Fail) {
-        self.item_node.push(self.kind.len() as% u32);
-        self.status.push(status);
-        self.fail.push(f);
-    }
-
-    // Appends the `kids` rows of the nodes from row `base` on (the current item's): row N lists
-    // the direct children of N, item-relative, in source order. They are found from the last
-    // child N - 1 back over subtree sizes.
-    pub fn add_kids(&mut self, base: usize, tmp: &mut vec.Vec<u32>) {
-        let n = self.kind.len() - base;
-        let size = &self.size.as_slice()[base..base + n];
-        for v in 0..n {
-            tmp.clear();
-            let lo = v - (size[v] as usize);
-            let mut c = v;
-            while c > lo {
-                c = c - 1;
-                tmp.push(c as% u32);
-                c = c - (size[c] as usize);
-            }
-            let ts = tmp.as_slice();
-            let m = ts.len();
-            for k in 0..m {
-                self.kids.push(ts[m - 1 - k]);
-            }
-            self.kids.end_row();
-        }
+    pub fn next_of(&self, kinds: &[u8], lo: usize, hi: usize) -> usize {
+        let rest = &self.kind.as_slice()[lo..hi];
+        return lo + rest.find_any_byte(kinds).unwrap_or(rest.len());
     }
 }

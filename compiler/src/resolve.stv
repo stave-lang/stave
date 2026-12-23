@@ -1,22 +1,6 @@
 // Name resolution: every identifier use of the items not dropped bound to a decl, a local, a
 // generic param, a built-in, or nothing, as stage0's resolver binds it; the `names` dump rows.
 //
-// stage0 walks each item with a task stack that pushes and pops locals. The same answers come
-// from ranges over node ids, with no walk: nodes are numbered in postorder, so a node's subtree
-// is the id range `N - size .. N` and a later sibling's subtree lies above it.
-// - Context per node, one item at a time, top-down (a parent's id is above its children's):
-//   whether stage0's walk visits it, the enclosing fn, closure, contract clause, impl or trait.
-// - A binding is a row (item, class, name, lo, hi, node): visible to the uses at positions
-//   lo..=hi. A `let` binds after its statement up to the end of its block, a parameter after
-//   itself up to the end of its fn or closure, a `for` pattern in its block, a match arm's first
-//   alternative after the pattern up to the end of the arm, a `tail` name in its clause, a
-//   generic param in its whole owner, `self` from the parameter list to the end of the fn.
-//   These ranges nest or are disjoint for one name, as the walk's stack is.
-// - A use's position is its key node (a `from` clause of a parameter: its parameter list, which
-//   stage0 resolves after every parameter is bound). The binding of a use is the innermost range
-//   holding it: binding and use rows are sorted by (item, name, class, position), then one
-//   scan per (item, name, class) keeps a stack of open ranges (pop what ended, the top holds the
-//   position). The same answers come from a segmented bracket match.
 // - Dotted chains go left to right from the head's resolution: a module step looks up the
 //   module's items, a type step a variant, an inherent method, or the one trait-impl method of
 //   that name; the first step after a value or a type whose members need types stops the chain.
@@ -29,8 +13,7 @@ import intern;
 import items;
 import lex;
 import modules;
-import prims.col;
-import prims.hindex;
+import prims.par;
 import prims.perm;
 import prims.search;
 import prims.sort;
@@ -38,6 +21,7 @@ import resdiag;
 import source;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -56,28 +40,53 @@ const C_LOCAL: u8 = 0;
 const C_GENERIC: u8 = 1;
 const C_SELF: u8 = 2;
 
-// Visit states: not visited, visited, a parameter of a visited parameter list.
-const S_NO: u8 = 0;
-const S_YES: u8 = 1;
-const S_PARAM: u8 = 2;
-
-// Name spaces of a chain head: value (locals, generics, globals), type (generics, globals),
-// global only (patterns, dispatch arms), local only (`from` origins).
 const NS_VALUE: u8 = 0;
 const NS_TYPE: u8 = 1;
 const NS_GLOBAL: u8 = 2;
-const NS_ORIGIN: u8 = 3;
 
-// What a name resolves to while a chain is followed.
-const R_NONE: u8 = 0;
-const R_DECL: u8 = 1;
-const R_LOCAL: u8 = 2;
-const R_GENERIC: u8 = 3;
-const R_CONST_GENERIC: u8 = 4;
-const R_PRIM: u8 = 5;
-const R_BUILTIN: u8 = 6;
-const R_SELF_TYPE: u8 = 7;
-const R_RESULT: u8 = 8;
+const W_CODE: u8 = 63;
+const W_OPEN: u8 = 64;
+const W_SKIP: u8 = 128;
+
+const W_NAME: u8 = 1;
+const W_SELF: u8 = 2;
+const W_SELF_VALUE: u8 = 3;
+const W_SELF_TYPE: u8 = 4;
+const W_FMT: u8 = 5;
+const W_TYPE: u8 = 6;
+const W_ARM_FN: u8 = 7;
+const W_PATH: u8 = 8;
+const W_PATH_ROWS: u8 = 9;
+const W_ORIGIN: u8 = 10;
+const W_ALLOCATOR: u8 = 11;
+
+const V_PLAIN: u8 = 0;
+const V_LEAF: u8 = 1;
+const V_PRIMARY: u8 = 2;
+const V_TYPE_BASE: u8 = 3;
+const V_BOUND: u8 = 4;
+const V_ARM_FN: u8 = 5;
+const V_ORIGIN: u8 = 6;
+const V_ALLOCATOR: u8 = 7;
+const V_GENERICS: u8 = 8;
+const V_TAIL: u8 = 9;
+const V_PARAMS: u8 = 10;
+const V_PARAM: u8 = 11;
+const V_STMT: u8 = 12;
+const V_FOR: u8 = 13;
+const V_ARM: u8 = 14;
+const V_FN: u8 = 15;
+const V_EXTERN_ITEM: u8 = 16;
+const V_CLAUSE: u8 = 17;
+const V_OWNER: u8 = 18;
+
+const ALL_ROWS: u8 = 0;
+const LINES_ONLY: u8 = 1;
+const DIAGS_ONLY: u8 = 2;
+
+const HOLES: u32 = NONE;
+
+const JOB_ROWS: usize = 8192;
 
 // The rows of the `names` dump, sorted by (item, node, offset).
 pub struct Names {
@@ -102,421 +111,8 @@ impl Names {
     }
 }
 
-// The node context of one item at a time, in columns sized for the largest item and reused
-// (rows held are global; a row g of the item is at g - base).
-struct Ctx {
-    parent: vec.Vec<u32>,
-    state: vec.Vec<u8>,
-    // nearest fn, closure `Primary`, `Requires` / `Ensures`, `ImplDecl` / `TraitDecl` (rows, the
-    // node itself included)
-    fnl: vec.Vec<u32>,
-    clo: vec.Vec<u32>,
-    cla: vec.Vec<u32>,
-    con: vec.Vec<u32>,
-    // `F_*` and `G_*` bits
-    flag: vec.Vec<u8>,
-    // per kind, the last row whose children held it: a child is the first of its kind iff that
-    // row is not its parent yet
-    seen: vec.Vec<u32>,
-}
-
-impl Ctx {
-    fn new(n: usize) -> Ctx {
-        return Ctx.{ parent: col.filled(n, NONE), state: col.filled(n, S_NO), fnl: col.filled(n, NONE), clo: col.filled(n, NONE), cla: col.filled(n, NONE), con: col.filled(n, NONE), flag: col.filled(n, 0u8), seen: col.filled(256, NONE) };
-    }
-
-    fn slices(&self, base: usize) -> CtxV from self {
-        return CtxV.{ base: base, parent_c: self.parent.as_slice(), state_c: self.state.as_slice(), fnl_c: self.fnl.as_slice(), clo_c: self.clo.as_slice(), cla_c: self.cla.as_slice(), con_c: self.con.as_slice(), flag_c: self.flag.as_slice() };
-    }
-}
-
-// The context of the item whose rows start at `base`, by row.
-view struct CtxV {
-    base: usize,
-    parent_c: &[u32],
-    state_c: &[u8],
-    fnl_c: &[u32],
-    clo_c: &[u32],
-    cla_c: &[u32],
-    con_c: &[u32],
-    flag_c: &[u8],
-}
-
-impl CtxV {
-    fn parent(&self, g: usize) -> u32 {
-        return self.parent_c[g - self.base];
-    }
-
-    fn state(&self, g: usize) -> u8 {
-        return self.state_c[g - self.base];
-    }
-
-    fn fnl(&self, g: usize) -> u32 {
-        return self.fnl_c[g - self.base];
-    }
-
-    fn clo(&self, g: usize) -> u32 {
-        return self.clo_c[g - self.base];
-    }
-
-    fn cla(&self, g: usize) -> u32 {
-        return self.cla_c[g - self.base];
-    }
-
-    fn con(&self, g: usize) -> u32 {
-        return self.con_c[g - self.base];
-    }
-
-    fn flag(&self, g: usize) -> u8 {
-        return self.flag_c[g - self.base];
-    }
-}
-
-// Node bits: the first child of its parent, the first child of its kind among its siblings; it
-// has a `SelfParam` child, a `Block` child, a `Block` child after its first child.
-const F_FIRST: u8 = 1;
-const F_FIRST_OF_KIND: u8 = 2;
-const G_SELF: u8 = 4;
-const G_BLOCK: u8 = 8;
-const G_LATE_BLOCK: u8 = 16;
-
-// The columns the passes read, borrowed once: a column read through its `Vec` is a call, which
-// costs more than the work per node.
-view struct Cols {
-    kind: &[u8],
-    tok: &[u32],
-    size: &[u32],
-    koff: &[u32],
-    kids: &[u32],
-    inode: &[u32],
-    tkind: &[u8],
-    tstart: &[u32],
-    tstr: &[u32],
-    str_off: &[u32],
-    ifile: &[u32],
-    fmod: &[u32],
-}
-
-impl Cols {
-    // The kind of global token g (`Eof` past the end).
-    fn tk(&self, g: usize) -> u8 {
-        return if g < self.tkind.len() then self.tkind[g] else terminals.T_EOF;
-    }
-
-    // The first child of row g (item base `base`) as a row, or NONE.
-    fn first_kid(&self, base: usize, g: usize) -> u32 {
-        let j = self.koff[g] as usize;
-        return if j < self.koff[g + 1] as usize then (base + self.kids[j] as usize) as% u32 else NONE;
-    }
-
-    // The first child of row g of kind k, as a row, or NONE.
-    fn child(&self, base: usize, g: usize, k: u8) -> u32 {
-        for j in self.koff[g] as usize..self.koff[g + 1] as usize {
-            let c = base + self.kids[j] as usize;
-            if self.kind[c] == k { return c as% u32; }
-        }
-        return NONE;
-    }
-
-    // The byte length of string s (0 for NONE).
-    fn str_len(&self, s: u32) -> u32 {
-        return if s == NONE then 0u32 else self.str_off[s as usize + 1] - self.str_off[s as usize];
-    }
-}
-
-fn cols(tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, md: &modules.Modules) -> Cols from tree + t + nm + cut + md {
-    return Cols.{
-        kind: tree.kind.as_slice(),
-        tok: tree.tok.as_slice(),
-        size: tree.size.as_slice(),
-        koff: tree.kids.offsets(),
-        kids: tree.kids.data(),
-        inode: tree.item_node.as_slice(),
-        tkind: t.kind.as_slice(),
-        tstart: t.start.as_slice(),
-        tstr: nm.tok_str.as_slice(),
-        str_off: nm.tab.str_off.as_slice(),
-        ifile: cut.file.as_slice(),
-        fmod: md.file_mod.as_slice(),
-    };
-}
-
-// Binding rows (positions and nodes item-relative).
-struct Binds {
-    item: vec.Vec<u32>,
-    class: vec.Vec<u8>,
-    sym: vec.Vec<u32>,
-    lo: vec.Vec<u32>,
-    hi: vec.Vec<u32>,
-    node: vec.Vec<u32>,
-}
-
-impl Binds {
-    fn add(&mut self, item: u32, class: u8, sym: u32, lo: u32, hi: u32, node: u32) {
-        self.item.push(item);
-        self.class.push(class);
-        self.sym.push(sym);
-        self.lo.push(lo);
-        self.hi.push(hi);
-        self.node.push(node);
-    }
-}
-
-// `Uses.flags` bits: a bare head may name a variant (E0103); the head is `Self`; the head's
-// contextual names are those of an `ensures` clause; the token after the head is `(` (`old(..)`);
-// a `Self` head inside an `ImplDecl`.
-const U_VARIANT_OK: u8 = 1;
-const U_SELF_HEAD: u8 = 2;
-const U_ENSURES: u8 = 4;
-const U_CALL: u8 = 8;
-const U_IN_IMPL: u8 = 16;
-
-fn uflags(variant_ok: bool, self_head: bool, ens: bool, call: bool) -> u8 {
-    return variant_ok.select(U_VARIANT_OK, 0u8) | self_head.select(U_SELF_HEAD, 0u8) | ens.select(U_ENSURES, 0u8) | call.select(U_CALL, 0u8);
-}
-
-// Uses: one row per chain, its segments in `seg_*` rows `seg_lo[u]..seg_lo[u + 1]`.
-struct Uses {
-    item: vec.Vec<u32>,
-    node: vec.Vec<u32>,
-    pos: vec.Vec<u32>,
-    ns: vec.Vec<u8>,
-    flags: vec.Vec<u8>,
-    // the clause row the head's contextual names come from (NONE: outside clauses); in an
-    // `ensures` clause the row `result` names
-    clause: vec.Vec<u32>,
-    seg_lo: vec.Vec<u32>,
-    seg_sym: vec.Vec<u32>,
-    seg_off: vec.Vec<u32>,
-    seg_len: vec.Vec<u32>,
-    // the answers of the local and generic lookups (binding rows, NONE)
-    local: vec.Vec<u32>,
-    generic: vec.Vec<u32>,
-}
-
-impl Uses {
-    fn new() -> Uses {
-        let mut lo = vec.Vec::<u32>.new();
-        lo.push(0);
-        return Uses.{
-            item: vec.Vec::<u32>.new(),
-            node: vec.Vec::<u32>.new(),
-            pos: vec.Vec::<u32>.new(),
-            ns: vec.Vec::<u8>.new(),
-            flags: vec.Vec::<u8>.new(),
-            clause: vec.Vec::<u32>.new(),
-            seg_lo: lo,
-            seg_sym: vec.Vec::<u32>.new(),
-            seg_off: vec.Vec::<u32>.new(),
-            seg_len: vec.Vec::<u32>.new(),
-            local: vec.Vec::<u32>.new(),
-            generic: vec.Vec::<u32>.new(),
-        };
-    }
-
-    fn seg(&mut self, sym: u32, off: u32, len: u32) {
-        self.seg_sym.push(sym);
-        self.seg_off.push(off);
-        self.seg_len.push(len);
-    }
-
-    // Closes the use whose segments were pushed since the last one.
-    fn end(&mut self, item: u32, node: u32, pos: u32, ns: u8, flags: u8, clause: u32) {
-        self.item.push(item);
-        self.node.push(node);
-        self.pos.push(pos);
-        self.ns.push(ns);
-        self.flags.push(flags);
-        self.clause.push(clause);
-        self.seg_lo.push(self.seg_sym.len() as% u32);
-    }
-
-    fn slices(&self) -> UseV from self {
-        return UseV.{ item: self.item.as_slice(), node: self.node.as_slice(), ns: self.ns.as_slice(), flags: self.flags.as_slice(), clause: self.clause.as_slice(), seg_lo: self.seg_lo.as_slice(), seg_sym: self.seg_sym.as_slice(), seg_off: self.seg_off.as_slice(), seg_len: self.seg_len.as_slice(), local: self.local.as_slice(), generic: self.generic.as_slice() };
-    }
-}
-
-// The columns of `Uses` that chains read.
-view struct UseV {
-    item: &[u32],
-    node: &[u32],
-    ns: &[u8],
-    flags: &[u8],
-    clause: &[u32],
-    seg_lo: &[u32],
-    seg_sym: &[u32],
-    seg_off: &[u32],
-    seg_len: &[u32],
-    local: &[u32],
-    generic: &[u32],
-}
-
-// Lookups of `self`: (item, position, the span of the keyword) for E0101 when no `self` holds it.
-struct SelfUses {
-    item: vec.Vec<u32>,
-    pos: vec.Vec<u32>,
-    off: vec.Vec<u32>,
-    len: vec.Vec<u32>,
-}
-
-impl SelfUses {
-    fn add(&mut self, item: u32, pos: u32, off: u32) {
-        self.item.push(item);
-        self.pos.push(pos);
-        self.off.push(off);
-        self.len.push(4);
-    }
-}
-
 fn kind_at(t: &lex.Tokens, g: usize) -> u8 {
     return if g < t.kind.len() then t.kind.as_slice()[g] else terminals.T_EOF;
-}
-
-// Kinds whose children stage0's walk never visits.
-fn leaf_kind(k: u8) -> bool {
-    return k == node_kinds.KIND_NEEDS || k == node_kinds.KIND_FEATURE || k == node_kinds.KIND_LITERAL || k == node_kinds.KIND_ASSIGN_OP || k == node_kinds.KIND_CMP_OP || k == node_kinds.KIND_UNSAFE || k == node_kinds.KIND_SELF_PARAM || k == node_kinds.KIND_IMPORT || k == node_kinds.KIND_ALLOCATOR_DECL || k == node_kinds.KIND_WITHOUT || k == node_kinds.KIND_EFFECT || k == node_kinds.KIND_PATTERN || k == node_kinds.KIND_FIELD_PAT || k == node_kinds.KIND_NAME || k == node_kinds.KIND_ORIGIN;
-}
-
-// How a parent's kind decides its children's visit state (`K_*`, by kind).
-const K_ALL: u8 = 0;
-const K_NONE: u8 = 1;
-const K_LIST: u8 = 2;
-const K_PARAM: u8 = 3;
-const K_STMT: u8 = 4;
-const K_FOR: u8 = 5;
-const K_ARM: u8 = 6;
-
-fn kind_rules() -> [u8; 256] {
-    let mut r = [K_ALL; 256];
-    for k in 0usize..256 {
-        if leaf_kind(k as% u8) { r[k] = K_NONE; }
-    }
-    r[node_kinds.KIND_PARAMS as usize] = K_LIST;
-    r[node_kinds.KIND_X_PARAMS as usize] = K_LIST;
-    r[node_kinds.KIND_PARAM as usize] = K_PARAM;
-    r[node_kinds.KIND_STMT as usize] = K_STMT;
-    r[node_kinds.KIND_FOR_STMT as usize] = K_FOR;
-    r[node_kinds.KIND_STMT_ARM as usize] = K_ARM;
-    r[node_kinds.KIND_EXPR_ARM as usize] = K_ARM;
-    return r;
-}
-
-// The visit state of child ch of row p (global rows; the item's rows start at base), whose state
-// is ps and rule rule (`parent`, `clo` filled for p and above, `flag` for every row of the item).
-fn child_state(c: &Cols, parent: &[u32], clo: &[u32], flag: &[u8], base: usize, p: usize, ps: u8, rule: u8, ch: usize) -> u8 {
-    let ck = c.kind[ch];
-    let fch = flag[ch - base];
-    let first_of_kind = fch & F_FIRST_OF_KIND != 0;
-    if ps == S_PARAM {
-        // the list visits every parameter's `from` clause after binding them all (not in a closure)
-        let pp = parent[p - base] as usize;
-        let pk2 = c.kind[pp];
-        let from_ok = (pk2 == node_kinds.KIND_PARAMS || pk2 == node_kinds.KIND_X_PARAMS) && clo[pp - base] == NONE;
-        if from_ok && ck == node_kinds.KIND_PARAM_FROM && first_of_kind { return S_YES; }
-        if flag[p - base] & G_SELF != 0 { return S_NO; }
-        return if ck == node_kinds.KIND_TYPE && first_of_kind then S_YES else S_NO;
-    }
-    if ps != S_YES || rule == K_NONE { return S_NO; }
-    if rule == K_ALL { return S_YES; }
-    if rule == K_LIST { return if ck == node_kinds.KIND_PARAM then S_PARAM else S_YES; }
-    if rule == K_PARAM {
-        // a parameter visited on its own: its type only
-        if ck == node_kinds.KIND_PARAM { return S_PARAM; }
-        if flag[p - base] & G_SELF != 0 { return S_NO; }
-        return if ck == node_kinds.KIND_TYPE && first_of_kind then S_YES else S_NO;
-    }
-    let first = fch & F_FIRST != 0;
-    if rule == K_STMT {
-        if c.tk(c.tok[p] as usize) != terminals.T_KW_LET { return S_YES; }
-        return if first then S_NO else S_YES;
-    }
-    if rule == K_FOR {
-        // without a `Block` after the first child stage0 visits nothing
-        if flag[p - base] & G_LATE_BLOCK == 0 { return S_NO; }
-        return if first then S_NO else S_YES;
-    }
-    return if first then S_NO else S_YES;
-}
-
-// The context of the item at rows base..end, into the first end - base rows of cx's columns.
-fn context(c: &Cols, rules: &[u8], base: usize, end: usize, cx: &mut Ctx) {
-    let len = end - base;
-    let kind = c.kind;
-    let par = cx.parent.as_mut_slice();
-    let sts = cx.state.as_mut_slice();
-    let fnl_s = cx.fnl.as_mut_slice();
-    let clo_s = cx.clo.as_mut_slice();
-    let cla_s = cx.cla.as_mut_slice();
-    let con_s = cx.con.as_mut_slice();
-    let fl = cx.flag.as_mut_slice();
-    let seen = cx.seen.as_mut_slice();
-    par[0..len].fill(NONE);
-    fl[0..len].fill(0);
-    for g in base..end {
-        let r = g - base;
-        let lo = c.koff[g] as usize;
-        let gg = g as% u32;
-        for j in lo..c.koff[g + 1] as usize {
-            let cr = c.kids[j] as usize;
-            par[cr] = gg;
-            let ck = kind[base + cr];
-            let mut f = fl[cr];
-            if j == lo { f = f | F_FIRST; }
-            if seen[ck as usize] != gg {
-                seen[ck as usize] = gg;
-                f = f | F_FIRST_OF_KIND;
-            }
-            fl[cr] = f;
-            if ck == node_kinds.KIND_SELF_PARAM { fl[r] = fl[r] | G_SELF; }
-            if ck == node_kinds.KIND_BLOCK {
-                fl[r] = fl[r] | G_BLOCK;
-                if j != lo { fl[r] = fl[r] | G_LATE_BLOCK; }
-            }
-        }
-    }
-    // parents before children: descending rows
-    let mut r = len;
-    while r > 0 {
-        r = r - 1;
-        let g = base + r;
-        let p = par[r];
-        let mut st = S_YES;
-        let mut fnl = NONE;
-        let mut clo = NONE;
-        let mut cla = NONE;
-        let mut con = NONE;
-        if p != NONE {
-            let pu = p as usize;
-            let pr = pu - base;
-            let ps = sts[pr];
-            let rule = rules[kind[pu] as usize];
-            // the usual cases without the call: a parent not visited, a leaf, a plain parent
-            if ps == S_NO || (ps == S_YES && rule == K_NONE) {
-                st = S_NO;
-            } else if ps != S_YES || rule != K_ALL {
-                st = child_state(c, par, clo_s, fl, base, pu, ps, rule, g);
-            }
-            fnl = fnl_s[pr];
-            clo = clo_s[pr];
-            cla = cla_s[pr];
-            con = con_s[pr];
-        }
-        let k = kind[g];
-        if k == node_kinds.KIND_FN_DECL || k == node_kinds.KIND_KERNEL_DECL || k == node_kinds.KIND_DISPATCH_DECL || k == node_kinds.KIND_EXTERN_FN || k == node_kinds.KIND_TRAIT_FN || (k == node_kinds.KIND_EXTERN_ITEM && fl[r] & G_BLOCK != 0) {
-            fnl = g as% u32;
-        } else if k == node_kinds.KIND_PRIMARY && c.tk(c.tok[g] as usize) == terminals.T_KW_FN {
-            clo = g as% u32;
-        } else if k == node_kinds.KIND_REQUIRES || k == node_kinds.KIND_ENSURES {
-            cla = g as% u32;
-        } else if k == node_kinds.KIND_IMPL_DECL || k == node_kinds.KIND_TRAIT_DECL {
-            con = g as% u32;
-        }
-        sts[r] = st;
-        fnl_s[r] = fnl;
-        clo_s[r] = clo;
-        cla_s[r] = cla;
-        con_s[r] = con;
-    }
 }
 
 // The end of the generic argument list opening at global token lt (a `<`): (next token,
@@ -565,204 +161,6 @@ pub fn angle_end(tks: &[u8], lt: usize) -> (usize, bool) {
     return (i, false);
 }
 
-// Pushes the segment of identifier token g.
-fn tok_seg(u: &mut Uses, c: &Cols, g: usize) {
-    let s = c.tstr[g];
-    u.seg(s, c.tstart[g], c.str_len(s));
-}
-
-// The uses, bindings, and `self` lookups of one ok item.
-struct Item {
-    i: u32,
-    base: usize,
-    end: usize,
-}
-
-impl Copy for Item {}
-
-fn rel(it: Item, g: usize) -> u32 {
-    return (g - it.base) as% u32;
-}
-
-// The lower end of the subtree of row g (item-relative).
-fn sub_lo(c: &Cols, it: Item, g: usize) -> u32 {
-    return rel(it, g) - c.size[g];
-}
-
-// Records the chain head use of `Primary` row g.
-fn primary(u: &mut Uses, su: &mut SelfUses, it: Item, c: &Cols, x: &CtxV, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, g: usize, rows: &mut resdiag.Rows, file: u32) {
-    let a = c.tok[g] as usize;
-    let k = c.tk(a);
-    let n = rel(it, g);
-    let cla = x.cla(g);
-    let ens = cla != NONE && c.kind[cla as usize] == node_kinds.KIND_ENSURES;
-    // the row `result` names in an `ensures` clause: the fn's first one, else the clause
-    let mut rc = cla;
-    if ens {
-        let f = x.fnl(g);
-        let fe = if f == NONE then NONE else c.child(it.base, f as usize, node_kinds.KIND_ENSURES);
-        if fe != NONE { rc = fe; }
-    }
-    if k == terminals.T_KW_SELF {
-        su.add(it.i, n, c.tstart[a]);
-        return;
-    }
-    if k == terminals.T_FMT_LIT {
-        fmt(u, su, it, c, t, nm, set, a, n, rc, ens);
-        return;
-    }
-    let self_head = k == terminals.T_KW_SELF_TYPE;
-    if k != terminals.T_IDENT && !self_head { return; }
-    let call = c.tk(a + 1) == terminals.T_L_PAREN;
-    let mut pos = a + 1;
-    if k == terminals.T_IDENT && c.tk(a + 1) == terminals.T_COLON_COLON {
-        let (e, partial) = angle_end(c.tkind, a + 2);
-        if partial {
-            tok_seg(u, c, a);
-            u.end(it.i, n, n, NS_VALUE, uflags(true, false, ens, call), rc);
-            return;
-        }
-        pos = e;
-    }
-    let mut in_impl = false;
-    if self_head {
-        let con = x.con(g);
-        if con == NONE {
-            rows.add(resdiag.E0101, file, c.tstart[a], 4, NONE, 2, NONE);
-            return;
-        }
-        in_impl = c.kind[con as usize] == node_kinds.KIND_IMPL_DECL;
-        u.seg(NONE, c.tstart[a], 4);
-    } else {
-        tok_seg(u, c, a);
-    }
-    while c.tk(pos) == terminals.T_DOT && c.tk(pos + 1) == terminals.T_IDENT {
-        tok_seg(u, c, pos + 1);
-        pos = pos + 2;
-        if c.tk(pos) == terminals.T_COLON_COLON {
-            let (e, partial) = angle_end(c.tkind, pos + 1);
-            if partial { break; }
-            pos = e;
-        }
-    }
-    u.end(it.i, n, n, NS_VALUE, uflags(!self_head, self_head, ens, call) | in_impl.select(U_IN_IMPL, 0u8), rc);
-}
-
-// The f-string holes of `FmtLit` token a (a `\` skips the next byte, the first unescaped `"`
-// ends it, a hole is `{` names `.`-separated `}`), each a chain keyed by the `Primary`; the
-// segment ids are the interned hole segments of the token in order (`self` is none).
-fn fmt(u: &mut Uses, su: &mut SelfUses, it: Item, c: &Cols, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, a: usize, n: u32, cla: u32, ens: bool) {
-    let f = modules.file_of(t, a as% u32) as usize;
-    let src = set.file(f);
-    let start = c.tstart[a] as usize;
-    let hole_str = nm.hole_str.as_slice();
-    let mut h = search.lower_bound(nm.hole_tok.as_slice(), a as% u32);
-    let call = c.tk(a + 1) == terminals.T_L_PAREN;
-    let len = src.len();
-    let mut j = start + 2;
-    let mut segs = vec.Vec::<u32>.new();
-    while j < len {
-        let b = src[j];
-        if b == B_DQUOTE { break; }
-        if b == B_BACKSLASH {
-            j = j + 2;
-            continue;
-        }
-        if b != B_LBRACE {
-            j = j + 1;
-            continue;
-        }
-        let mut k = j + 1;
-        let mut ok = false;
-        segs.clear();
-        loop {
-            let s = k;
-            while k < len && is_idcont(src[k]) { k = k + 1; }
-            if k == s { break; }
-            segs.push(s as% u32);
-            segs.push(k as% u32);
-            if k < len && src[k] == B_DOT {
-                k = k + 1;
-            } else if k < len && src[k] == B_RBRACE {
-                ok = true;
-                k = k + 1;
-                break;
-            } else {
-                break;
-            }
-        }
-        if ok {
-            let mut p: usize = 0;
-            let mut head_self = false;
-            while p < segs.len() {
-                let s = segs.as_slice()[p] as usize;
-                let e = segs.as_slice()[p + 1] as usize;
-                let is_self = src[s..e].eq(mem.str_bytes("self"));
-                if p == 0 && is_self { head_self = true; }
-                let mut sym = NONE;
-                if !is_self {
-                    sym = hole_str[h];
-                    h = h + 1;
-                }
-                u.seg(sym, s as% u32, (e - s) as% u32);
-                p = p + 2;
-            }
-            if head_self {
-                // `self` in a hole: no chain; the segments pushed are dropped
-                let lo = u.seg_lo.as_slice()[u.seg_lo.len() - 1] as usize;
-                su.add(it.i, n, u.seg_off.as_slice()[lo]);
-                u.seg_sym.truncate(lo);
-                u.seg_off.truncate(lo);
-                u.seg_len.truncate(lo);
-            } else {
-                u.end(it.i, n, n, NS_VALUE, uflags(true, false, ens, call), cla);
-            }
-        }
-        j = if k > j + 1 then k else j + 1;
-    }
-}
-
-fn is_idcont(b: u8) -> bool {
-    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
-}
-
-// An identifier chain at row g keyed there.
-fn path_use(u: &mut Uses, it: Item, c: &Cols, g: usize, ns: u8, chain: &mut vec.Vec<u32>) {
-    let a = c.tok[g] as usize;
-    if c.tk(a) != terminals.T_IDENT { return; }
-    modules.ident_chain(c.tkind, a, chain);
-    let ch = chain.as_slice();
-    for k in 0..ch.len() {
-        tok_seg(u, c, ch[k] as usize);
-    }
-    let n = rel(it, g);
-    u.end(it.i, n, n, ns, 0, NONE);
-}
-
-// E0105 for the later of two bindings named alike in one group (a pattern, a parameter list, a
-// generic list): rows (group, name, order) are sorted, each run's first is the first binding.
-struct Dups {
-    key: vec.Vec<u64>,
-    ord: vec.Vec<u32>,
-    off: vec.Vec<u32>,
-    len: vec.Vec<u32>,
-    sym: vec.Vec<u32>,
-    item: vec.Vec<u32>,
-    fnode: vec.Vec<u32>,
-}
-
-impl Dups {
-    fn add(&mut self, group: u32, sym: u32, ord: u32, off: u32, len: u32, item: u32, fnode: u32) {
-        self.key.push(search.pair(group, sym));
-        self.ord.push(ord);
-        self.off.push(off);
-        self.len.push(len);
-        self.sym.push(sym);
-        self.item.push(item);
-        self.fnode.push(fnode);
-    }
-}
-
 // The name S of the fn at row f, as stage0 names the scope of a binding in it: the identifier
 // after the first `fn` within eight tokens of the fn's first token, else the token after it
 // (NONE when that is no identifier, or f is NONE).
@@ -782,365 +180,6 @@ fn fn_name(tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, f: u32, file_en
     return nm.tok_str.as_slice()[name_tok];
 }
 
-// The bindings of the pattern rooted at row root (stage0 binds every name after the whole
-// pattern, so its own paths never see them), its path uses, and E0105 for names bound twice.
-fn pattern(u: &mut Uses, b: &mut Binds, dups: &mut Dups, it: Item, c: &Cols, root: usize, bind: bool, lo: u32, hi: u32, fnode: u32, chain: &mut vec.Vec<u32>) {
-    let first = root - c.size[root] as usize;
-    for g in first..root + 1 {
-        let k = c.kind[g];
-        let a = c.tok[g] as usize;
-        let mut name_tok = NONE;
-        if k == node_kinds.KIND_PATTERN {
-            let ak = c.tk(a);
-            if ak == terminals.T_KW_MUT {
-                if c.tk(a + 1) == terminals.T_IDENT { name_tok = (a + 1) as% u32; }
-            } else if ak == terminals.T_IDENT {
-                modules.ident_chain(c.tkind, a, chain);
-                let ch = chain.as_slice();
-                let e = ch[ch.len() - 1] as usize + 1;
-                let suffix = c.tk(e) == terminals.T_L_PAREN || c.tk(e) == terminals.T_DOT_L_BRACE;
-                if ch.len() == 1 && !suffix {
-                    name_tok = a as% u32;
-                } else {
-                    for q in 0..ch.len() {
-                        tok_seg(u, c, ch[q] as usize);
-                    }
-                    let n = rel(it, g);
-                    u.end(it.i, n, n, NS_GLOBAL, uflags(ch.len() == 1, false, false, false), NONE);
-                }
-            }
-        } else if k == node_kinds.KIND_FIELD_PAT {
-            if c.tk(a) == terminals.T_IDENT && c.tk(a + 1) != terminals.T_COLON { name_tok = a as% u32; }
-        }
-        if name_tok == NONE { continue; }
-        let s = c.tstr[name_tok as usize];
-        dups.add(rel(it, root), s, rel(it, g), c.tstart[name_tok as usize], c.str_len(s), it.i, fnode);
-        if bind { b.add(it.i, C_LOCAL, s, lo, hi, rel(it, g)); }
-    }
-}
-
-// The kinds `collect` reads a use or a binding at.
-fn work_kinds() -> vec.Vec<bool> {
-    let mut w = col.filled(256, false);
-    let ks = [node_kinds.KIND_PRIMARY, node_kinds.KIND_TYPE_BASE, node_kinds.KIND_BOUND_ITEM, node_kinds.KIND_NAME, node_kinds.KIND_ORIGIN, node_kinds.KIND_GENERICS, node_kinds.KIND_TAIL_CLAUSE, node_kinds.KIND_STMT, node_kinds.KIND_FOR_STMT, node_kinds.KIND_STMT_ARM, node_kinds.KIND_EXPR_ARM];
-    let ws = w.as_mut_slice();
-    for j in 0..ks.len() {
-        ws[ks[j] as usize] = true;
-    }
-    return w;
-}
-
-// Uses, bindings, and E0105 groups of every ok item.
-fn collect(u: &mut Uses, su: &mut SelfUses, b: &mut Binds, dups: &mut Dups, c: &Cols, cx: &mut Ctx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, rows: &mut resdiag.Rows) {
-    let mut chain = vec.Vec::<u32>.new();
-    let work_c = work_kinds();
-    let work = work_c.as_slice();
-    let rules = kind_rules();
-    for i in 0..c.ifile.len() {
-        if !tree.ok(i) { continue; }
-        let base = c.inode[i] as usize;
-        let end = c.inode[i + 1] as usize;
-        if end == base { continue; }
-        if c.kind[end - 1] != node_kinds.KIND_ITEM { continue; }
-        let it = Item.{ i: i as% u32, base: base, end: end };
-        let file = c.ifile[i];
-        context(c, &rules, base, end, cx);
-        let xv = cx.slices(base);
-        let x = &xv;
-        for g in base..end {
-            let st = x.state(g);
-            if st == S_PARAM {
-                param(b, dups, it, c, x, g);
-                continue;
-            }
-            if st != S_YES { continue; }
-            let k = c.kind[g];
-            if !work[k as usize] { continue; }
-            if k == node_kinds.KIND_PRIMARY {
-                primary(u, su, it, c, x, t, nm, set, g, rows, file);
-            } else if k == node_kinds.KIND_TYPE_BASE {
-                let a = c.tok[g] as usize;
-                if c.tk(a) == terminals.T_KW_SELF_TYPE {
-                    if x.con(g) == NONE { rows.add(resdiag.E0101, file, c.tstart[a], 4, NONE, 2, NONE); }
-                } else {
-                    path_use(u, it, c, g, NS_TYPE, &mut chain);
-                }
-            } else if k == node_kinds.KIND_BOUND_ITEM {
-                path_use(u, it, c, g, NS_TYPE, &mut chain);
-            } else if k == node_kinds.KIND_NAME {
-                path_use(u, it, c, g, NS_GLOBAL, &mut chain);
-            } else if k == node_kinds.KIND_ORIGIN {
-                origin(u, su, it, c, x, g);
-            } else if k == node_kinds.KIND_GENERICS {
-                for j in c.koff[g] as usize..c.koff[g + 1] as usize {
-                    let ch = base + c.kids[j] as usize;
-                    if c.kind[ch] != node_kinds.KIND_GENERIC_PARAM { continue; }
-                    let a = c.tok[ch] as usize;
-                    let nt = if c.tk(a) == terminals.T_KW_CONST then a + 1 else a;
-                    let s = c.tstr[nt];
-                    let owner = x.parent(g) as usize;
-                    b.add(it.i, C_GENERIC, s, sub_lo(c, it, g), rel(it, owner) - 1, rel(it, ch));
-                    dups.add(rel(it, g), s, rel(it, ch), c.tstart[nt], c.str_len(s), it.i, x.fnl(g));
-                }
-            } else if k == node_kinds.KIND_TAIL_CLAUSE {
-                for j in c.koff[g] as usize..c.koff[g + 1] as usize {
-                    let ch = base + c.kids[j] as usize;
-                    if c.kind[ch] != node_kinds.KIND_TAIL_BIND { continue; }
-                    let a = c.tok[ch] as usize;
-                    if c.tk(a) != terminals.T_IDENT { continue; }
-                    b.add(it.i, C_LOCAL, c.tstr[a], sub_lo(c, it, g), rel(it, g), rel(it, ch));
-                }
-            } else if k == node_kinds.KIND_STMT && c.tk(c.tok[g] as usize) == terminals.T_KW_LET {
-                let p = c.first_kid(base, g);
-                if p != NONE {
-                    let blk = x.parent(g) as usize;
-                    pattern(u, b, dups, it, c, p as usize, true, rel(it, g) + 1, rel(it, blk) - 1, x.fnl(g), &mut chain);
-                }
-            } else if k == node_kinds.KIND_FOR_STMT {
-                let p = c.first_kid(base, g);
-                if p != NONE && x.flag(g) & G_LATE_BLOCK != 0 {
-                    let blk = c.child(base, g, node_kinds.KIND_BLOCK) as usize;
-                    pattern(u, b, dups, it, c, p as usize, true, sub_lo(c, it, blk), rel(it, blk), x.fnl(g), &mut chain);
-                }
-            } else if k == node_kinds.KIND_STMT_ARM || k == node_kinds.KIND_EXPR_ARM {
-                let ap = c.first_kid(base, g);
-                if ap != NONE {
-                    let apu = ap as usize;
-                    let lo = c.koff[apu] as usize;
-                    for j in lo..c.koff[apu + 1] as usize {
-                        let r = base + c.kids[j] as usize;
-                        pattern(u, b, dups, it, c, r, j == lo, rel(it, apu) + 1, rel(it, g) - 1, x.fnl(g), &mut chain);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// The nearest fn or closure holding row g (rows: a closure lies below its fn).
-fn owner_of(x: &CtxV, g: usize) -> u32 {
-    let f = x.fnl(g);
-    let c = x.clo(g);
-    return if c < f then c else f;
-}
-
-// A parameter of a visited parameter list: its binding (or the `self` one) and its E0105 group.
-fn param(b: &mut Binds, dups: &mut Dups, it: Item, c: &Cols, x: &CtxV, g: usize) {
-    let list = x.parent(g) as usize;
-    let owner = owner_of(x, g);
-    if x.flag(g) & G_SELF != 0 {
-        let f = x.fnl(g);
-        if f != NONE { b.add(it.i, C_SELF, 0, sub_lo(c, it, list), rel(it, f as usize) - 1, rel(it, g)); }
-        return;
-    }
-    let a = c.tok[g] as usize;
-    if c.tk(a) != terminals.T_IDENT || owner == NONE { return; }
-    let s = c.tstr[a];
-    b.add(it.i, C_LOCAL, s, rel(it, g) + 1, rel(it, owner as usize) - 1, rel(it, g));
-    dups.add(rel(it, owner as usize), s, rel(it, g), c.tstart[a], c.str_len(s), it.i, x.fnl(g));
-}
-
-// A `from` origin: a local only (or `self`); inside a parameter's clause its position is the
-// parameter list's.
-fn origin(u: &mut Uses, su: &mut SelfUses, it: Item, c: &Cols, x: &CtxV, g: usize) {
-    let a = c.tok[g] as usize;
-    let tk = if c.tk(a) == terminals.T_KW_COPY then a + 1 else a;
-    let mut pos = rel(it, g);
-    let mut p = x.parent(g);
-    while p != NONE && c.kind[p as usize] == node_kinds.KIND_FROM {
-        p = x.parent(p as usize);
-    }
-    if p != NONE && c.kind[p as usize] == node_kinds.KIND_PARAM_FROM {
-        let q = x.parent(p as usize);
-        pos = rel(it, x.parent(q as usize) as usize);
-    }
-    if c.tk(tk) == terminals.T_KW_SELF {
-        su.add(it.i, pos, c.tstart[tk]);
-        return;
-    }
-    if c.tk(tk) != terminals.T_IDENT { return; }
-    tok_seg(u, c, tk);
-    u.end(it.i, rel(it, g), pos, NS_ORIGIN, 0, NONE);
-}
-
-// The innermost binding of each lookup: lookups (item, class, sym, pos) against the binding
-// ranges; `ans[q]` = the binding row or NONE.
-fn sweep(b: &Binds, q_item: &[u32], q_class: &[u8], q_sym: &[u32], q_pos: &[u32]) -> vec.Vec<u32> {
-    let bi = b.item.as_slice();
-    let bc = b.class.as_slice();
-    let bs = b.sym.as_slice();
-    let blo = b.lo.as_slice();
-    let bhi = b.hi.as_slice();
-    let bn = b.node.as_slice();
-    let nb = bi.len();
-    let nq = q_item.len();
-    // a lookup of a name no binding of its item has stays out of the sort: a hash index over the
-    // distinct (item, name) keys of the bindings decides it
-    let mut bkeys = col.filled(nb, 0u64);
-    {
-        let bk = bkeys.as_mut_slice();
-        for e in 0..nb {
-            bk[e] = search.pair(bi[e], bs[e]);
-        }
-    }
-    let bp = sort.sort_perm(bkeys.as_slice());
-    let mut uniq = vec.Vec::<u64>.new();
-    {
-        let bk = bkeys.as_slice();
-        let ps = bp.as_slice();
-        for k in 0..ps.len() {
-            let x = bk[ps[k] as usize];
-            if k == 0 || bk[ps[k - 1] as usize] != x { uniq.push(x); }
-        }
-    }
-    let hx = hindex.HashIndex.build(uniq.as_slice());
-    // names some binding has: the others skip the probe
-    let mut max_sym: u32 = 0;
-    for e in 0..nb {
-        if bs[e] != NONE && bs[e] > max_sym { max_sym = bs[e]; }
-    }
-    let mut bound_c = col.filled(max_sym as usize + 1, false);
-    {
-        let bd = bound_c.as_mut_slice();
-        for e in 0..nb {
-            if bs[e] != NONE { bd[bs[e] as usize] = true; }
-        }
-    }
-    let bound = bound_c.as_slice();
-    let mut qmap = vec.Vec::<u32>.new();
-    for e in 0..nq {
-        let s = q_sym[e];
-        if s != NONE && (s as usize >= bound.len() || !bound[s as usize]) { continue; }
-        if hx.probe(search.pair(q_item[e], s)) != NONE { qmap.push(e as% u32); }
-    }
-    let qm = qmap.as_slice();
-    let n = nb + qm.len();
-    // events: bindings open at lo, lookups at pos; at one position opens go first, by node (a
-    // lookup's place among lookups is its input order, which the stable sort keeps). Order:
-    // (item, name, class, position, lookup, node); positions and nodes are item-relative.
-    let mut mi: u32 = 0;
-    let mut ms: u32 = 0;
-    let mut mp: u32 = 0;
-    let mut mn: u32 = 0;
-    for e in 0..nb {
-        mi = if bi[e] > mi then bi[e] else mi;
-        ms = if bs[e] > ms then bs[e] else ms;
-        mp = if blo[e] > mp then blo[e] else mp;
-        mn = if bn[e] > mn then bn[e] else mn;
-    }
-    for x in 0..qm.len() {
-        let e = qm[x] as usize;
-        mi = if q_item[e] > mi then q_item[e] else mi;
-        ms = if q_sym[e] > ms then q_sym[e] else ms;
-        mp = if q_pos[e] > mp then q_pos[e] else mp;
-    }
-    let wn = bits_for(mn) as u64;
-    let wp = bits_for(mp) as u64;
-    let wl = wn + 1;
-    let wg = wl + wp;
-    let ws = bits_for(ms) as u64;
-    // the group (item, name, class) of event e is `grp[e]`, its position `at[e]`
-    let mut grp = col.filled(n, 0u64);
-    let mut at = col.filled(n, 0u32);
-    let mut order = col.filled(0, 0u32);
-    if wg + 2 + ws + (bits_for(mi) as u64) <= 64 {
-        // one key: item | name | class (2) | position | lookup (1) | node
-        let mut key = col.filled(n, 0u64);
-        {
-            let ks = key.as_mut_slice();
-            let gs = grp.as_mut_slice();
-            let ats = at.as_mut_slice();
-            for e in 0..nb {
-                let g = ((((bi[e] as u64) << ws) | (bs[e] as u64)) << 2) | (bc[e] as u64);
-                gs[e] = g;
-                ats[e] = blo[e];
-                ks[e] = (g << wg) | ((blo[e] as u64) << wl) | (bn[e] as u64);
-            }
-            for x in 0..qm.len() {
-                let e = qm[x] as usize;
-                let g = ((((q_item[e] as u64) << ws) | (q_sym[e] as u64)) << 2) | (q_class[e] as u64);
-                gs[nb + x] = g;
-                ats[nb + x] = q_pos[e];
-                ks[nb + x] = (g << wg) | ((q_pos[e] as u64) << wl) | (1u64 << wn);
-            }
-        }
-        order = sort.sort_perm(key.as_slice());
-    } else {
-        // two keys: (class (2) | position (30) | lookup (1) | node (30)), then (item, name)
-        let mut k2 = col.filled(n, 0u64);
-        let mut k1 = col.filled(n, 0u64);
-        {
-            let a2 = k2.as_mut_slice();
-            let a1 = k1.as_mut_slice();
-            let gs = grp.as_mut_slice();
-            let ats = at.as_mut_slice();
-            for e in 0..nb {
-                a2[e] = ((bc[e] as u64) << 61) | ((blo[e] as u64) << 31) | (bn[e] as u64);
-                a1[e] = search.pair(bi[e], bs[e]);
-                ats[e] = blo[e];
-            }
-            for x in 0..qm.len() {
-                let e = qm[x] as usize;
-                a2[nb + x] = ((q_class[e] as u64) << 61) | ((q_pos[e] as u64) << 31) | (1u64 << 30);
-                a1[nb + x] = search.pair(q_item[e], q_sym[e]);
-                ats[nb + x] = q_pos[e];
-            }
-            // a group number: (item, name) runs cut again by class
-            let p = sort.sort_perm(a1);
-            let ps = p.as_slice();
-            let mut r: u64 = 0;
-            for k in 0..n {
-                let e = ps[k] as usize;
-                if k > 0 {
-                    let pe = ps[k - 1] as usize;
-                    if a1[pe] != a1[e] { r = r + 4; }
-                }
-                gs[e] = r | (a2[e] >> 61);
-            }
-        }
-        order = sort.sort_perm(k2.as_slice());
-        let g1 = perm.gather(k1.as_slice(), order.as_slice());
-        order = perm.gather(order.as_slice(), sort.sort_perm(g1.as_slice()).as_slice());
-    }
-    let mut ans = col.filled(nq, NONE);
-    // the open ranges, innermost on top
-    let mut stack = col.filled(nb, 0u32);
-    {
-        let os = order.as_slice();
-        let gs = grp.as_slice();
-        let ats = at.as_slice();
-        let an = ans.as_mut_slice();
-        let st = stack.as_mut_slice();
-        let mut top: usize = 0;
-        for k in 0..n {
-            let e = os[k] as usize;
-            if k > 0 && gs[os[k - 1] as usize] != gs[e] { top = 0; }
-            let pos = ats[e];
-            while top > 0 && bhi[st[top - 1] as usize] < pos {
-                top = top - 1;
-            }
-            if e < nb {
-                if blo[e] <= bhi[e] {
-                    st[top] = e as% u32;
-                    top = top + 1;
-                }
-            } else if top > 0 {
-                an[qm[e - nb] as usize] = st[top - 1];
-            }
-        }
-    }
-    return ans;
-}
-
-// The number of bits a value up to x needs.
-fn bits_for(x: u32) -> u32 {
-    let mut w: u32 = 0;
-    while w < 32 && (x >> w) != 0 {
-        w = w + 1;
-    }
-    return w;
-}
-
 // What a resolution leads to when the chain goes on.
 const ST_STOP: u8 = 0;
 const ST_VALUE: u8 = 1;
@@ -1148,36 +187,999 @@ const ST_TYPE_REL: u8 = 2;
 const ST_MODULE: u8 = 3;
 const ST_TYPE: u8 = 4;
 
-fn classify(ds: &decls.Decls, r: u8, id: u32, self_adt: u32) -> (u8, u32) {
-    if r == R_DECL {
-        let k = ds.kind.as_slice()[id as usize];
-        if k == decls.DK_MODULE { return (ST_MODULE, ds.module.as_slice()[id as usize]); }
-        if k == decls.DK_STRUCT || k == decls.DK_ENUM || k == decls.DK_TRAIT { return (ST_TYPE, id); }
-        if k == decls.DK_TYPE_ALIAS { return (ST_TYPE_REL, NONE); }
-        if k == decls.DK_ERROR || k == decls.DK_IMPL { return (ST_STOP, NONE); }
-        return (ST_VALUE, NONE);
-    }
-    if r == R_PRIM || r == R_GENERIC { return (ST_TYPE_REL, NONE); }
-    if r == R_SELF_TYPE { return if self_adt != NONE then (ST_TYPE, self_adt) else (ST_TYPE_REL, NONE); }
-    if r == R_NONE { return (ST_STOP, NONE); }
+fn decl_step(ds: &decls.Decls, d: u32) -> (u8, u32) {
+    let k = ds.kind.as_slice()[d as usize];
+    if k == decls.DK_MODULE { return (ST_MODULE, ds.module.as_slice()[d as usize]); }
+    if k == decls.DK_STRUCT || k == decls.DK_ENUM || k == decls.DK_TRAIT { return (ST_TYPE, d); }
+    if k == decls.DK_TYPE_ALIAS { return (ST_TYPE_REL, NONE); }
+    if k == decls.DK_ERROR || k == decls.DK_IMPL { return (ST_STOP, NONE); }
     return (ST_VALUE, NONE);
 }
 
-// E0106 unless decl d may be named from module m (a trait-impl method has its trait's
-// visibility; variants and trait methods are always visible).
-fn check_vis(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, m: u32, d: u32, file: u32, off: u32, len: u32, rows: &mut resdiag.Rows) {
-    let mut owner = d;
-    if ds.kind.as_slice()[d as usize] == decls.DK_METHOD && ds.flags.as_slice()[d as usize] & decls.F_TRAIT_IMPL != 0 {
-        owner = ds.impl_trait.as_slice()[ds.parent.as_slice()[d as usize] as usize];
+view struct In {
+    kind: &[u8],
+    tok: &[u32],
+    size: &[u32],
+    parent: &[u32],
+    koff: &[u32],
+    kids: &[u32],
+    inode: &[u32],
+    tkind: &[u8],
+    tstart: &[u32],
+    tstr: &[u32],
+    str_off: &[u32],
+    visit: &[u8],
+    md: &modules.Modules,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    old_s: u32,
+    result_s: u32,
+    vec_s: u32,
+}
+
+impl In {
+    fn tk(&self, g: usize) -> u8 {
+        return if g < self.tkind.len() then self.tkind[g] else terminals.T_EOF;
+    }
+
+    fn dotted(&self, g: usize) -> bool {
+        return self.tk(g + 1) == terminals.T_DOT && self.tk(g + 2) == terminals.T_IDENT;
+    }
+
+    fn name_len(&self, s: u32) -> u32 {
+        return if s == NONE then 4u32 else self.str_off[s as usize + 1] - self.str_off[s as usize];
+    }
+}
+
+fn visit_rules() -> [u8; 256] {
+    let mut v = [V_PLAIN; 256];
+    let leaves = [node_kinds.KIND_NEEDS, node_kinds.KIND_FEATURE, node_kinds.KIND_LITERAL, node_kinds.KIND_ASSIGN_OP, node_kinds.KIND_CMP_OP, node_kinds.KIND_UNSAFE, node_kinds.KIND_SELF_PARAM, node_kinds.KIND_IMPORT, node_kinds.KIND_WITHOUT, node_kinds.KIND_EFFECT, node_kinds.KIND_PATTERN, node_kinds.KIND_FIELD_PAT];
+    for j in 0..leaves.len() {
+        v[leaves[j] as usize] = V_LEAF;
+    }
+    let fns = [node_kinds.KIND_FN_DECL, node_kinds.KIND_KERNEL_DECL, node_kinds.KIND_DISPATCH_DECL, node_kinds.KIND_EXTERN_FN, node_kinds.KIND_TRAIT_FN];
+    for j in 0..fns.len() {
+        v[fns[j] as usize] = V_FN;
+    }
+    v[node_kinds.KIND_PRIMARY as usize] = V_PRIMARY;
+    v[node_kinds.KIND_TYPE_BASE as usize] = V_TYPE_BASE;
+    v[node_kinds.KIND_BOUND_ITEM as usize] = V_BOUND;
+    v[node_kinds.KIND_NAME as usize] = V_ARM_FN;
+    v[node_kinds.KIND_ORIGIN as usize] = V_ORIGIN;
+    v[node_kinds.KIND_ALLOCATOR_DECL as usize] = V_ALLOCATOR;
+    v[node_kinds.KIND_GENERICS as usize] = V_GENERICS;
+    v[node_kinds.KIND_TAIL_CLAUSE as usize] = V_TAIL;
+    v[node_kinds.KIND_PARAMS as usize] = V_PARAMS;
+    v[node_kinds.KIND_X_PARAMS as usize] = V_PARAMS;
+    v[node_kinds.KIND_PARAM as usize] = V_PARAM;
+    v[node_kinds.KIND_STMT as usize] = V_STMT;
+    v[node_kinds.KIND_FOR_STMT as usize] = V_FOR;
+    v[node_kinds.KIND_STMT_ARM as usize] = V_ARM;
+    v[node_kinds.KIND_EXPR_ARM as usize] = V_ARM;
+    v[node_kinds.KIND_EXTERN_ITEM as usize] = V_EXTERN_ITEM;
+    v[node_kinds.KIND_REQUIRES as usize] = V_CLAUSE;
+    v[node_kinds.KIND_ENSURES as usize] = V_CLAUSE;
+    v[node_kinds.KIND_IMPL_DECL as usize] = V_OWNER;
+    v[node_kinds.KIND_TRAIT_DECL as usize] = V_OWNER;
+    return v;
+}
+
+struct Frame {
+    first: u32,
+    up: u32,
+    fnl: u32,
+    clo: u32,
+    cla: u32,
+    con: u32,
+}
+
+impl Copy for Frame {}
+
+struct Bind {
+    sym: u32,
+    end: u32,
+    node: u32,
+    next: u32,
+    under: u32,
+    class: u8,
+}
+
+impl Copy for Bind {}
+
+struct Sym {
+    local: u32,
+    generic: u32,
+    group: u32,
+    module: u32,
+    id: u32,
+    tag: u8,
+}
+
+impl Copy for Sym {}
+
+struct Seg {
+    sym: u32,
+    off: u32,
+}
+
+impl Copy for Seg {}
+
+struct Dup {
+    group: u32,
+    sym: u32,
+    node: u32,
+    off: u32,
+    fnode: u32,
+}
+
+impl Copy for Dup {}
+
+struct Pend {
+    file: u32,
+    sym: u32,
+    off: u32,
+}
+
+impl Copy for Pend {}
+
+struct Out {
+    item: vec.Vec<u32>,
+    node: vec.Vec<u32>,
+    off: vec.Vec<u32>,
+    tag: vec.Vec<u8>,
+    target: vec.Vec<u32>,
+    unres: vec.Vec<u64>,
+    lost: vec.Vec<u64>,
+    self_types: resdiag.Rows,
+    dups: resdiag.Rows,
+    selfs: resdiag.Rows,
+    chains: resdiag.Rows,
+    pend: vec.Vec<Pend>,
+    mode: u8,
+    held: bool,
+}
+
+impl Out {
+    fn new(lines: usize) -> Out {
+        return Out.{
+            item: vec.Vec::<u32>.with_capacity(lines),
+            node: vec.Vec::<u32>.with_capacity(lines),
+            off: vec.Vec::<u32>.with_capacity(lines),
+            tag: vec.Vec::<u8>.with_capacity(lines),
+            target: vec.Vec::<u32>.with_capacity(lines),
+            unres: vec.Vec::<u64>.new(),
+            lost: vec.Vec::<u64>.new(),
+            self_types: resdiag.Rows.new(),
+            dups: resdiag.Rows.new(),
+            selfs: resdiag.Rows.new(),
+            chains: resdiag.Rows.new(),
+            pend: vec.Vec::<Pend>.new(),
+            mode: ALL_ROWS,
+            held: false,
+        };
+    }
+
+    fn line(&mut self, node: usize, off: u32, tag: u8, target: u32) {
+        if self.mode == DIAGS_ONLY { return; }
+        self.node.push(node as% u32);
+        self.off.push(off);
+        self.tag.push(tag);
+        self.target.push(target);
+    }
+
+    fn unresolved(&mut self, item: u32, node: usize) {
+        if self.mode != DIAGS_ONLY { self.unres.push(search.pair(item, node as% u32)); }
+    }
+
+    fn holds(&mut self) -> bool {
+        if self.mode == LINES_ONLY { self.held = true; }
+        return self.mode == LINES_ONLY;
+    }
+}
+
+struct Scratch {
+    work: vec.Vec<u8>,
+    at: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+    syms: vec.Vec<Sym>,
+    groups: u32,
+    binds: vec.Vec<Bind>,
+    frames: vec.Vec<Frame>,
+    group: vec.Vec<Dup>,
+    dups: vec.Vec<Dup>,
+    segs: vec.Vec<Seg>,
+    spans: vec.Vec<u32>,
+    held: vec.Vec<u32>,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        return Scratch.{
+            work: vec.Vec::<u8>.new(),
+            at: vec.Vec::<u32>.new(),
+            open: vec.Vec::<u32>.new(),
+            syms: vec.Vec::<Sym>.new(),
+            groups: 0,
+            binds: vec.Vec::<Bind>.new(),
+            frames: vec.Vec::<Frame>.new(),
+            group: vec.Vec::<Dup>.new(),
+            dups: vec.Vec::<Dup>.new(),
+            segs: vec.Vec::<Seg>.new(),
+            spans: vec.Vec::<u32>.new(),
+            held: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn fit(&mut self, rows: usize, syms: usize) {
+        if self.syms.len() < syms { self.syms.resize(syms, Sym.{ local: 0, generic: 0, group: 0, module: NONE, id: 0, tag: 0 }); }
+        if self.work.len() >= rows { return; }
+        let twice = 2 * self.work.len() + 1024;
+        let n = if rows > twice then rows else twice;
+        self.work = vec.Vec::<u8>.zeroed(n);
+        self.at = vec.Vec::<u32>.zeroed(n);
+        self.open = vec.Vec::<u32>.zeroed(n);
+    }
+}
+
+view struct Walk {
+    x: &In,
+    item: u32,
+    file: u32,
+    module: u32,
+    kind: &[u8],
+    tok: &[u32],
+    size: &[u32],
+    koff: &[u32],
+    par: &[u32],
+    work: &mut [u8],
+    at: &mut [u32],
+    open: &mut [u32],
+    syms: &mut [Sym],
+    groups: &mut u32,
+    twice: bool,
+    self_top: u32,
+    frame: u32,
+    binds: &mut vec.Vec<Bind>,
+    frames: &mut vec.Vec<Frame>,
+    group: &mut vec.Vec<Dup>,
+    dups: &mut vec.Vec<Dup>,
+    segs: &mut vec.Vec<Seg>,
+    spans: &mut vec.Vec<u32>,
+    held: &mut vec.Vec<u32>,
+    out: &mut Out,
+}
+
+impl Walk {
+    fn row(&self, r: usize) -> &[u32] from copy self {
+        return &self.x.kids[self.koff[r] as usize..self.koff[r + 1] as usize];
+    }
+
+    fn child(&self, r: usize, k: u8) -> u32 {
+        let ks = self.row(r);
+        for j in 0..ks.len() {
+            if self.kind[ks[j] as usize] == k { return ks[j]; }
+        }
+        return NONE;
+    }
+
+    fn first(&self, r: usize) -> usize {
+        return r - self.size[r] as usize;
+    }
+
+    fn run(&mut self) {
+        let base = Frame.{ first: 0, up: 0, fnl: NONE, clo: NONE, cla: NONE, con: NONE };
+        self.frames.clear();
+        self.frames.push(base);
+        self.top_down();
+        self.bottom_up();
+        let bs = self.binds.as_slice();
+        for b in 0..bs.len() {
+            if bs[b].class == C_SELF { continue; }
+            let y = &mut self.syms[bs[b].sym as usize];
+            y.local = 0;
+            y.generic = 0;
+        }
+        self.binds.clear();
+        if self.dups.len() > 0 { self.dup_rows(); }
+    }
+
+    fn top_down(&mut self) {
+        let kind = self.kind;
+        let size = self.size;
+        let visit = self.x.visit;
+        let mut r = kind.len();
+        while r > 0 {
+            r = r - 1;
+            let w = self.work[r];
+            if w & W_SKIP != 0 {
+                self.work[r] = w ^ W_SKIP;
+                r = r - size[r] as usize;
+                continue;
+            }
+            let v = visit[kind[r] as usize];
+            if v == V_PLAIN { continue; }
+            if v == V_LEAF {
+                r = r - size[r] as usize;
+            } else if v <= V_ALLOCATOR {
+                self.mark_use(r, v);
+                if v >= V_ARM_FN { r = r - size[r] as usize; }
+            } else if v >= V_FN {
+                if v != V_EXTERN_ITEM || self.child(r, node_kinds.KIND_BLOCK) != NONE { self.enter(r, v); }
+            } else {
+                self.bind_at(r, v);
+            }
+        }
+    }
+
+    fn mark_use(&mut self, r: usize, v: u8) {
+        let k = self.x.tk(self.tok[r] as usize);
+        let ident = k == terminals.T_IDENT;
+        let mut code: u8 = 0;
+        if v == V_PRIMARY {
+            if k == terminals.T_KW_FN {
+                self.enter(r, v);
+                return;
+            }
+            code = if ident then W_NAME else if k == terminals.T_KW_SELF then W_SELF else if k == terminals.T_KW_SELF_TYPE then W_SELF_VALUE else if k == terminals.T_FMT_LIT then W_FMT else 0u8;
+            if code == 0 { return; }
+            let f = self.frame_of(r);
+            self.at[r] = f;
+        } else if v == V_TYPE_BASE {
+            if k == terminals.T_KW_SELF_TYPE {
+                let f = self.frame_of(r);
+                self.at[r] = f;
+                code = W_SELF_TYPE;
+            } else if ident {
+                code = W_TYPE;
+            }
+        } else if v == V_BOUND {
+            if ident { code = W_TYPE; }
+        } else if v == V_ARM_FN {
+            if ident { code = W_ARM_FN; }
+        } else if v == V_ORIGIN {
+            code = W_ORIGIN;
+        } else if v == V_ALLOCATOR {
+            code = W_ALLOCATOR;
+        }
+        self.work[r] = self.work[r] | code;
+    }
+
+    fn frame_of(&mut self, r: usize) -> u32 {
+        let fs = self.frames.as_slice();
+        while (r as% u32) < fs[self.frame as usize].first {
+            self.frame = fs[self.frame as usize].up;
+        }
+        return self.frame;
+    }
+
+    fn enter(&mut self, r: usize, v: u8) {
+        let up = self.frame_of(r);
+        let mut f = self.frames.as_slice()[up as usize];
+        f.first = self.first(r) as% u32;
+        f.up = up;
+        if v == V_PRIMARY {
+            f.clo = r as% u32;
+        } else if v == V_CLAUSE {
+            f.cla = r as% u32;
+        } else if v == V_OWNER {
+            f.con = r as% u32;
+        } else {
+            f.fnl = r as% u32;
+        }
+        self.frame = self.frames.len() as% u32;
+        self.frames.push(f);
+    }
+
+    fn bind_at(&mut self, r: usize, v: u8) {
+        let fi = self.frame_of(r) as usize;
+        let f = self.frames.as_slice()[fi];
+        if v == V_PARAM {
+            let clause = self.child(r, node_kinds.KIND_PARAM_FROM);
+            if clause != NONE && f.clo != NONE { self.skip(clause); }
+        } else if v == V_PARAMS {
+            self.params(r, &f);
+        } else if v == V_GENERICS {
+            self.generics(r, &f);
+        } else if v == V_TAIL {
+            let ks = self.row(r);
+            for j in 0..ks.len() {
+                let a = self.tok[ks[j] as usize] as usize;
+                if self.kind[ks[j] as usize] != node_kinds.KIND_TAIL_BIND || self.x.tk(a) != terminals.T_IDENT { continue; }
+                self.bind(C_LOCAL, self.x.tstr[a], self.first(r), r + 1, ks[j] as usize);
+            }
+        } else if v == V_ARM {
+            let ap = self.row(r)[0];
+            self.skip(ap);
+            let ks = self.row(ap as usize);
+            for j in 0..ks.len() {
+                self.pattern(ks[j] as usize, j == 0, ap as usize + 1, r, r, f.fnl);
+            }
+        } else if v == V_FOR {
+            let p = self.row(r)[0];
+            let blk = self.child(r, node_kinds.KIND_BLOCK) as usize;
+            self.skip(p);
+            self.pattern(p as usize, true, self.first(blk), blk + 1, r, f.fnl);
+        } else if self.x.tk(self.tok[r] as usize) == terminals.T_KW_LET {
+            let p = self.row(r)[0];
+            self.skip(p);
+            self.pattern(p as usize, true, r + 1, self.par[r] as usize, r, f.fnl);
+        }
+    }
+
+    fn skip(&mut self, r: u32) {
+        self.work[r as usize] = self.work[r as usize] | W_SKIP;
+    }
+
+    fn bind(&mut self, class: u8, sym: u32, lo: usize, end: usize, node: usize) {
+        if lo >= end { return; }
+        let mut b = Bind.{ sym: sym, end: end as% u32, node: node as% u32, next: self.open[lo], under: 0, class: class };
+        let id = self.binds.len() as% u32 + 1;
+        let bs = self.binds.as_mut_slice();
+        let mut before: u32 = 0;
+        while b.next != 0 && bs[b.next as usize - 1].node < b.node {
+            before = b.next;
+            b.next = bs[b.next as usize - 1].next;
+        }
+        if before == 0 {
+            self.open[lo] = id;
+            self.work[lo] = self.work[lo] | W_OPEN;
+        } else {
+            bs[before as usize - 1].next = id;
+        }
+        self.binds.push(b);
+    }
+
+    fn begin_group(&mut self) {
+        *self.groups = *self.groups + 1;
+        self.twice = false;
+        self.group.clear();
+    }
+
+    fn group_name(&mut self, group: usize, g: usize, node: usize, fnode: u32) -> u32 {
+        let s = self.x.tstr[g];
+        let y = &mut self.syms[s as usize];
+        if y.group == *self.groups { self.twice = true; }
+        y.group = *self.groups;
+        self.group.push(Dup.{ group: group as% u32, sym: s, node: node as% u32, off: self.x.tstart[g], fnode: fnode });
+        return s;
+    }
+
+    fn end_group(&mut self) {
+        if self.twice { self.dups.extend_from_slice(self.group.as_slice()); }
+    }
+
+    fn generics(&mut self, r: usize, f: &Frame) {
+        let owner = self.par[r] as usize;
+        let ks = self.row(r);
+        self.begin_group();
+        let mut j = ks.len();
+        while j > 0 {
+            j = j - 1;
+            let n = ks[j] as usize;
+            if self.kind[n] != node_kinds.KIND_GENERIC_PARAM { continue; }
+            let a = self.tok[n] as usize;
+            let g = if self.x.tk(a) == terminals.T_KW_CONST then a + 1 else a;
+            let s = self.group_name(r, g, n, f.fnl);
+            self.bind(C_GENERIC, s, self.first(r), owner, n);
+        }
+        self.end_group();
+    }
+
+    fn params(&mut self, r: usize, f: &Frame) {
+        let p = self.par[r];
+        if p != NONE && self.kind[p as usize] == node_kinds.KIND_X_PARAMS { return; }
+        let owner = if f.clo < f.fnl then f.clo else f.fnl;
         if owner == NONE { return; }
+        self.begin_group();
+        let mut list = r as% u32;
+        while list != NONE {
+            let l = list as usize;
+            let ks = self.row(l);
+            list = NONE;
+            for j in 0..ks.len() {
+                let n = ks[j] as usize;
+                if self.kind[n] == node_kinds.KIND_X_PARAMS { list = ks[j]; }
+                if self.kind[n] != node_kinds.KIND_PARAM { continue; }
+                let a = self.tok[n] as usize;
+                if self.child(n, node_kinds.KIND_SELF_PARAM) != NONE {
+                    if f.fnl != NONE { self.bind(C_SELF, 0, self.first(l), f.fnl as usize, n); }
+                } else if self.x.tk(a) == terminals.T_IDENT {
+                    let s = self.group_name(owner as usize, a, n, f.fnl);
+                    self.bind(C_LOCAL, s, n + 1, owner as usize, n);
+                }
+            }
+        }
+        self.end_group();
     }
-    let ok = ds.kind.as_slice()[owner as usize];
-    if ok == decls.DK_VARIANT || ok == decls.DK_TRAIT_METHOD { return; }
-    if ds.module.as_slice()[owner as usize] != m && ds.flags.as_slice()[owner as usize] & decls.F_PUB == 0 {
-        let (df, doff, dl) = decls.span(ds, md, lx, set, t, owner);
-        rows.related(df, doff, dl);
-        rows.add(resdiag.E0106, file, off, len, ds.name.as_slice()[d as usize], owner, NONE);
+
+    fn pattern(&mut self, root: usize, bind: bool, lo: usize, end: usize, turn: usize, fnode: u32) {
+        self.begin_group();
+        let first = self.first(root);
+        let mut n = root + 1;
+        while n > first {
+            n = n - 1;
+            let a = self.tok[n] as usize;
+            let k = self.x.tk(a);
+            let next = self.x.tk(a + 1);
+            let mut name = false;
+            let mut g = a;
+            if self.kind[n] == node_kinds.KIND_PATTERN {
+                if k == terminals.T_KW_MUT {
+                    name = next == terminals.T_IDENT;
+                    g = a + 1;
+                } else if k == terminals.T_IDENT {
+                    name = next != terminals.T_L_PAREN && next != terminals.T_DOT_L_BRACE && !self.x.dotted(a);
+                    if !name {
+                        self.work[n] = self.work[n] | W_PATH;
+                        self.at[n] = turn as% u32;
+                    }
+                }
+            } else if self.kind[n] == node_kinds.KIND_FIELD_PAT {
+                name = k == terminals.T_IDENT && next != terminals.T_COLON;
+            }
+            if !name { continue; }
+            let s = self.group_name(root, g, n, fnode);
+            if bind { self.bind(C_LOCAL, s, lo, end, n); }
+        }
+        self.end_group();
     }
+
+    fn bottom_up(&mut self) {
+        for r in 0..self.kind.len() {
+            let w = self.work[r];
+            if w == 0 { continue; }
+            self.work[r] = 0;
+            if w & W_OPEN != 0 { self.open_binds(r); }
+            let code = w & W_CODE;
+            if code != 0 { self.use_at(r, code); }
+        }
+    }
+
+    fn open_binds(&mut self, r: usize) {
+        let bs = self.binds.as_mut_slice();
+        let mut b = self.open[r];
+        self.open[r] = 0;
+        while b != 0 {
+            let x = &mut bs[b as usize - 1];
+            if x.class == C_SELF {
+                x.under = self.self_top;
+                self.self_top = b;
+            } else {
+                let y = &mut self.syms[x.sym as usize];
+                if x.class == C_LOCAL {
+                    x.under = y.local;
+                    y.local = b;
+                } else {
+                    x.under = y.generic;
+                    y.generic = b;
+                }
+            }
+            b = x.next;
+        }
+    }
+
+    fn innermost(&self, top: u32, r: usize) -> u32 {
+        let bs = self.binds.as_slice();
+        let mut b = top;
+        while b != 0 && bs[b as usize - 1].end <= r as% u32 {
+            b = bs[b as usize - 1].under;
+        }
+        return b;
+    }
+
+    fn local_at(&mut self, s: u32, r: usize) -> u32 {
+        let top = self.syms[s as usize].local;
+        if top == 0 { return NONE; }
+        let b = self.innermost(top, r);
+        self.syms[s as usize].local = b;
+        return if b == 0 then NONE else self.binds.as_slice()[b as usize - 1].node;
+    }
+
+    fn generic_at(&mut self, s: u32, r: usize) -> u32 {
+        let top = self.syms[s as usize].generic;
+        if top == 0 { return NONE; }
+        let b = self.innermost(top, r);
+        self.syms[s as usize].generic = b;
+        return if b == 0 then NONE else self.binds.as_slice()[b as usize - 1].node;
+    }
+
+    fn use_at(&mut self, r: usize, code: u8) {
+        let a = self.tok[r] as usize;
+        if code == W_NAME {
+            self.value(r, self.x.tstr[a], self.x.tstart[a], a + 1, self.x.tk(a + 1) == terminals.T_L_PAREN);
+        } else if code == W_TYPE {
+            self.type_name(r, a);
+        } else if code == W_SELF {
+            self.self_use(r, self.x.tstart[a]);
+        } else if code == W_SELF_VALUE || code == W_SELF_TYPE {
+            self.self_type(r, a, code == W_SELF_VALUE);
+        } else if code == W_FMT {
+            self.holes(r, a);
+        } else if code == W_ARM_FN {
+            self.global_use(r, NS_GLOBAL, self.x.tstr[a], self.x.tstart[a], a + 1, false);
+        } else if code == W_PATH {
+            self.pattern_path(r, a);
+        } else if code == W_PATH_ROWS {
+            self.path_rows(r);
+        } else if code == W_ORIGIN {
+            self.origin(r, a);
+        } else {
+            self.allocator_path(r);
+        }
+    }
+
+    fn value(&mut self, r: usize, s: u32, off: u32, next: usize, call: bool) {
+        let f = self.frames.as_slice()[self.at[r] as usize];
+        if f.cla != NONE {
+            if s == self.x.old_s && call && (next != HOLES as usize || self.segs.len() == 0) { return; }
+            if s == self.x.result_s && self.kind[f.cla as usize] == node_kinds.KIND_ENSURES {
+                let e = if f.fnl == NONE then NONE else self.child(f.fnl as usize, node_kinds.KIND_ENSURES);
+                self.out.line(r, off, TAG_LOCAL, if e == NONE then f.cla else e);
+                return;
+            }
+        }
+        let l = self.local_at(s, r);
+        let n = if l != NONE then l else self.generic_at(s, r);
+        if n != NONE {
+            self.out.line(r, off, TAG_LOCAL, n);
+            return;
+        }
+        self.global_use(r, NS_VALUE, s, off, next, true);
+    }
+
+    fn type_name(&mut self, r: usize, a: usize) {
+        let s = self.x.tstr[a];
+        let off = self.x.tstart[a];
+        let n = self.generic_at(s, r);
+        if n != NONE {
+            self.out.line(r, off, TAG_LOCAL, n);
+            self.steps(r, NS_TYPE, false, ST_TYPE_REL, NONE, s, a + 1);
+            return;
+        }
+        self.global_use(r, NS_TYPE, s, off, a + 1, false);
+    }
+
+    fn self_use(&mut self, r: usize, off: u32) {
+        self.self_top = self.innermost(self.self_top, r);
+        if self.self_top == 0 { self.out.selfs.add(resdiag.E0101, self.file, off, 4, NONE, 1, NONE); }
+    }
+
+    fn self_type(&mut self, r: usize, a: usize, value: bool) {
+        let con = self.frames.as_slice()[self.at[r] as usize].con;
+        if con == NONE {
+            self.out.self_types.add(resdiag.E0101, self.file, self.x.tstart[a], 4, NONE, 2, NONE);
+            return;
+        }
+        if !value || self.kind[con as usize] != node_kinds.KIND_IMPL_DECL { return; }
+        let ds = self.x.ds;
+        let d = ds.item_decl.as_slice()[self.item as usize];
+        if d == NONE || ds.kind.as_slice()[d as usize] != decls.DK_IMPL { return; }
+        let head = ds.impl_head.as_slice()[d as usize];
+        if head != NONE { self.steps(r, NS_VALUE, false, ST_TYPE, head, NONE, a + 1); }
+    }
+
+    fn holes(&mut self, r: usize, a: usize) {
+        let set = self.x.set;
+        let nm = self.x.nm;
+        let src = set.file(self.file as usize);
+        let hole_str = nm.hole_str.as_slice();
+        let mut h = search.lower_bound(nm.hole_tok.as_slice(), a as% u32);
+        let call = self.x.tk(a + 1) == terminals.T_L_PAREN;
+        let mut j = self.x.tstart[a] as usize + 2;
+        while j < src.len() && src[j] != B_DQUOTE {
+            if src[j] == B_BACKSLASH {
+                j = j + 2;
+                continue;
+            }
+            if src[j] != B_LBRACE {
+                j = j + 1;
+                continue;
+            }
+            let (end, ok) = hole_spans(src, j + 1, self.spans);
+            j = end;
+            if !ok { continue; }
+            self.segs.clear();
+            let mut head = NONE;
+            for p in 0..self.spans.len() / 2 {
+                let s = self.spans.as_slice()[2 * p] as usize;
+                let mut sym = NONE;
+                if !src[s..self.spans.as_slice()[2 * p + 1] as usize].eq(mem.str_bytes("self")) {
+                    sym = hole_str[h];
+                    h = h + 1;
+                }
+                if p == 0 { head = sym; } else { self.segs.push(Seg.{ sym: sym, off: s as% u32 }); }
+            }
+            let off = self.spans.as_slice()[0];
+            if head == NONE { self.self_use(r, off); } else { self.value(r, head, off, HOLES as usize, call); }
+        }
+    }
+
+    fn global(&mut self, s: u32) -> (u8, u32) {
+        let y = &mut self.syms[s as usize];
+        if y.module != self.module {
+            let (tag, id) = self.x.ds.global(self.x.md, self.module, s);
+            y.module = self.module;
+            y.tag = tag;
+            y.id = id;
+        }
+        return (y.tag, y.id);
+    }
+
+    fn global_use(&mut self, r: usize, ns: u8, s: u32, off: u32, next: usize, bare: bool) {
+        let (tag, id) = self.global(s);
+        if tag == decls.G_NONE {
+            self.out.unresolved(self.item, r);
+            if self.out.holds() { return; }
+            if bare {
+                self.out.pend.push(Pend.{ file: self.file, sym: s, off: off });
+            } else {
+                self.missing(s, off, 0, NONE);
+            }
+            return;
+        }
+        if tag == decls.G_DECL {
+            self.out.line(r, off, TAG_DECL, id);
+            let (st, sid) = decl_step(self.x.ds, id);
+            self.steps(r, ns, false, st, sid, s, next);
+            return;
+        }
+        let prim = tag == decls.G_PRIM;
+        self.steps(r, ns, prim, if prim then ST_TYPE_REL else ST_VALUE, NONE, s, next);
+    }
+
+    fn missing(&mut self, s: u32, off: u32, why: u32, m: u32) {
+        if !self.out.holds() { self.out.chains.add(resdiag.E0101, self.file, off, self.x.name_len(s), s, why, m); }
+    }
+
+    fn gather(&mut self, next: usize) {
+        self.segs.clear();
+        let mut p = next;
+        loop {
+            if self.x.tk(p) == terminals.T_COLON_COLON {
+                let (e, partial) = angle_end(self.x.tkind, p + 1);
+                if partial { return; }
+                p = e;
+            }
+            if self.x.tk(p) != terminals.T_DOT || self.x.tk(p + 1) != terminals.T_IDENT { return; }
+            self.segs.push(Seg.{ sym: self.x.tstr[p + 1], off: self.x.tstart[p + 1] });
+            p = p + 2;
+        }
+    }
+
+    fn steps(&mut self, r: usize, ns: u8, prim: bool, st0: u8, sid0: u32, head: u32, next: usize) {
+        let mut st = st0;
+        let mut sid = sid0;
+        if st == ST_STOP { return; }
+        if !prim && (st == ST_VALUE || st == ST_TYPE_REL) && (ns == NS_VALUE || (ns == NS_GLOBAL && st == ST_TYPE_REL)) { return; }
+        if next != HOLES as usize { self.gather(next); }
+        let ds = self.x.ds;
+        for q in 0..self.segs.len() {
+            let g = self.segs.as_slice()[q];
+            if st == ST_STOP { return; }
+            if st == ST_VALUE || st == ST_TYPE_REL {
+                // A type path has no step after a value, a built-in type, an alias, or a type param,
+                // and a pattern or a dispatch arm name none after a value: the step finds nothing.
+                // Elsewhere the checker looks the step up: a field or method of a value, or a member
+                // of a built-in type, an alias, or a type param.
+                if prim && self.unimported(head, g.sym) {
+                    self.missing(g.sym, g.off, resdiag.NOT_FOUND_UNIMPORTED, self.x.md.vec_mod);
+                    self.out.unresolved(self.item, r);
+                } else if ns == NS_TYPE || (ns == NS_GLOBAL && st == ST_VALUE) || (prim && memberless(self.x.nm, head)) {
+                    self.no_step(r, g);
+                }
+                return;
+            }
+            if st == ST_MODULE {
+                let d = ds.module_item(sid, g.sym);
+                if d == NONE {
+                    self.no_step(r, g);
+                    return;
+                }
+                self.visible(d, g);
+                self.out.line(r, g.off, TAG_DECL, d);
+                let (a, b) = decl_step(ds, d);
+                st = a;
+                sid = b;
+                continue;
+            }
+            // a struct, enum, or trait
+            if ns == NS_TYPE {
+                self.no_step(r, g);
+                return;
+            }
+            let member = ds.step_member(sid, g.sym);
+            if member != NONE {
+                self.out.line(r, g.off, TAG_DECL, member);
+                st = ST_VALUE;
+                continue;
+            }
+            if ds.kind.as_slice()[sid as usize] == decls.DK_TRAIT {
+                self.no_step(r, g);
+                return;
+            }
+            let (meth, ambiguous) = ds.method(sid, g.sym);
+            if meth == NONE {
+                if ambiguous { return; }
+                if search.contains(ds.poisoned.as_slice(), ds.name.as_slice()[sid as usize]) {
+                    if self.out.mode != DIAGS_ONLY { self.out.lost.push(search.pair(self.item, r as% u32)); }
+                } else {
+                    self.no_step(r, g);
+                }
+                return;
+            }
+            self.visible(meth, g);
+            self.out.line(r, g.off, TAG_DECL, meth);
+            st = ST_VALUE;
+        }
+    }
+
+    fn no_step(&mut self, r: usize, g: Seg) {
+        self.missing(g.sym, g.off, 0, NONE);
+        self.out.unresolved(self.item, r);
+    }
+
+    fn unimported(&self, head: u32, s: u32) -> bool {
+        if !self.x.md.prelude_ok.as_slice()[self.module as usize] || head != self.x.vec_s { return false; }
+        let d = self.x.ds.module_item(self.x.md.vec_mod, s);
+        return d != NONE && self.x.ds.flags.as_slice()[d as usize] & decls.F_PUB != 0;
+    }
+
+    fn visible(&mut self, d: u32, g: Seg) {
+        let x = self.x;
+        let ds = x.ds;
+        let mut owner = d;
+        if ds.kind.as_slice()[d as usize] == decls.DK_METHOD && ds.flags.as_slice()[d as usize] & decls.F_TRAIT_IMPL != 0 {
+            owner = ds.impl_trait.as_slice()[ds.parent.as_slice()[d as usize] as usize];
+            if owner == NONE { return; }
+        }
+        let k = ds.kind.as_slice()[owner as usize];
+        if k == decls.DK_VARIANT || k == decls.DK_TRAIT_METHOD { return; }
+        if ds.module.as_slice()[owner as usize] == self.module || ds.flags.as_slice()[owner as usize] & decls.F_PUB != 0 || self.out.holds() { return; }
+        let (df, doff, dl) = decls.span(ds, x.md, x.lx, x.set, x.t, owner);
+        self.out.chains.related(df, doff, dl);
+        self.out.chains.add(resdiag.E0106, self.file, g.off, x.name_len(g.sym), ds.name.as_slice()[d as usize], owner, NONE);
+    }
+
+    fn pattern_path(&mut self, r: usize, a: usize) {
+        self.out.mode = LINES_ONLY;
+        self.out.held = false;
+        self.global_use(r, NS_GLOBAL, self.x.tstr[a], self.x.tstart[a], a + 1, !self.x.dotted(a));
+        self.out.mode = ALL_ROWS;
+        if !self.out.held { return; }
+        let turn = self.at[r] as usize;
+        self.held.push(r as% u32);
+        self.work[turn] = self.work[turn] | W_PATH_ROWS;
+    }
+
+    fn path_rows(&mut self, turn: usize) {
+        let mut lo = self.held.len();
+        while lo > 0 && self.held.as_slice()[lo - 1] as usize >= self.first(turn) {
+            lo = lo - 1;
+        }
+        self.out.mode = DIAGS_ONLY;
+        for q in lo..self.held.len() {
+            let r = self.held.as_slice()[q] as usize;
+            let a = self.tok[r] as usize;
+            self.global_use(r, NS_GLOBAL, self.x.tstr[a], self.x.tstart[a], a + 1, !self.x.dotted(a));
+        }
+        self.out.mode = ALL_ROWS;
+        self.held.truncate(lo);
+    }
+
+    fn origin(&mut self, r: usize, a: usize) {
+        let g = if self.x.tk(a) == terminals.T_KW_COPY then a + 1 else a;
+        let k = self.x.tk(g);
+        let off = self.x.tstart[g];
+        if k == terminals.T_KW_SELF {
+            if self.listed_param(r, NONE) == NONE { self.self_use(r, off); }
+            return;
+        }
+        if k != terminals.T_IDENT { return; }
+        let s = self.x.tstr[g];
+        let p = self.listed_param(r, s);
+        let n = if p != NONE then p else self.local_at(s, r);
+        if n != NONE {
+            self.out.line(r, off, TAG_LOCAL, n);
+            return;
+        }
+        self.out.unresolved(self.item, r);
+        self.missing(s, off, 0, NONE);
+    }
+
+    fn listed_param(&self, r: usize, s: u32) -> u32 {
+        let mut p = self.par[r] as usize;
+        while self.kind[p] == node_kinds.KIND_FROM { p = self.par[p] as usize; }
+        if self.kind[p] != node_kinds.KIND_PARAM_FROM { return NONE; }
+        let mut list = self.par[self.par[p] as usize];
+        let mut found = NONE;
+        while list != NONE {
+            let ks = self.row(list as usize);
+            list = NONE;
+            for j in 0..ks.len() {
+                let n = ks[j] as usize;
+                if self.kind[n] == node_kinds.KIND_X_PARAMS { list = ks[j]; }
+                if self.kind[n] != node_kinds.KIND_PARAM { continue; }
+                let a = self.tok[n] as usize;
+                let hit = if s == NONE then self.child(n, node_kinds.KIND_SELF_PARAM) != NONE else self.x.tk(a) == terminals.T_IDENT && self.x.tstr[a] == s;
+                if hit { found = ks[j]; }
+            }
+        }
+        return found;
+    }
+
+    fn allocator_path(&mut self, r: usize) {
+        let md = self.x.md;
+        let k = search.lower_bound(md.alloc_item.as_slice(), self.item);
+        if k == md.alloc_item.len() || md.alloc_item.as_slice()[k] != self.item || md.alloc_node.as_slice()[k] as usize != r { return; }
+        module_lines(self.x, self.out, r, md.alloc_seg_off.as_slice(), k, md.alloc_seg_tok.as_slice(), md.alloc_seg_mod.as_slice());
+    }
+
+    fn dup_rows(&mut self) {
+        let x = self.x;
+        let ds = self.dups.as_slice();
+        let mut nodes = vec.Vec::<u32>.with_capacity(ds.len());
+        for k in 0..ds.len() { nodes.push(ds[k].node); }
+        let p0 = sort.sort_perm(nodes.as_slice());
+        let mut keys = vec.Vec::<u64>.with_capacity(ds.len());
+        for k in 0..ds.len() {
+            let d = &ds[p0.as_slice()[k] as usize];
+            keys.push(search.pair(d.group, d.sym));
+        }
+        let p1 = sort.sort_perm(keys.as_slice());
+        let base = x.inode[self.item as usize];
+        let file_end = x.t.file_tok.as_slice()[self.file as usize + 1] as usize;
+        let mut first: usize = 0;
+        for k in 0..ds.len() {
+            let e = p1.as_slice()[k] as usize;
+            if k == 0 || keys.as_slice()[p1.as_slice()[k - 1] as usize] != keys.as_slice()[e] {
+                first = p0.as_slice()[e] as usize;
+                continue;
+            }
+            let d = &ds[p0.as_slice()[e] as usize];
+            let len = x.name_len(d.sym);
+            self.out.dups.related(self.file, ds[first].off, len);
+            let fname = fn_name(x.tree, x.t, x.nm, if d.fnode == NONE then NONE else base + d.fnode, file_end);
+            self.out.dups.add_in(resdiag.E0105, self.file, d.off, len, d.sym, resdiag.SCOPE_ITEM, self.item, fname);
+        }
+        self.dups.clear();
+    }
+}
+
+fn hole_spans(src: &[u8], start: usize, spans: &mut vec.Vec<u32>) -> (usize, bool) {
+    spans.clear();
+    let mut k = start;
+    loop {
+        let s = k;
+        while k < src.len() && is_idcont(src[k]) { k = k + 1; }
+        if k == s || k == src.len() { return (k, false); }
+        spans.push(s as% u32);
+        spans.push(k as% u32);
+        if src[k] == B_RBRACE { return (k + 1, true); }
+        if src[k] != B_DOT { return (k, false); }
+        k = k + 1;
+    }
+}
+
+fn is_idcont(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn module_lines(x: &In, out: &mut Out, node: usize, off: &[u32], k: usize, tok: &[u32], module: &[u32]) {
+    for s in off[k] as usize..off[k + 1] as usize {
+        if module[s] != NONE { out.line(node, x.tstart[tok[s] as usize], TAG_DECL, x.ds.mod_decl.as_slice()[module[s] as usize]); }
+    }
+}
+
+// The built-in `vec`, `mask` (the generic spellings, always an error as types), and `never` have
+// no members, so a step after one finds nothing whatever it is.
+fn memberless(nm: &intern.Interned, hs: u32) -> bool {
+    let t = nm.tab.text(hs as usize);
+    return t.eq(mem.str_bytes("vec")) || t.eq(mem.str_bytes("mask")) || t.eq(mem.str_bytes("never"));
 }
 
 // The first enum visible from module m, in (module, offset) order, with a variant named s. A
@@ -1204,394 +1206,156 @@ fn visible_enum_of(ds: &decls.Decls, md: &modules.Modules, m: u32, s: u32, owner
     return NONE;
 }
 
-// The lines of the `names` dump being built.
-struct Lines {
-    item: vec.Vec<u32>,
-    node: vec.Vec<u32>,
-    off: vec.Vec<u32>,
-    tag: vec.Vec<u8>,
-    target: vec.Vec<u32>,
-    unres: vec.Vec<u64>,
-    lost: vec.Vec<u64>,
+fn run_items(x: &In, sc: &mut Scratch, lo: usize, hi: usize) -> Out {
+    let mut out = Out.new((x.inode[hi] - x.inode[lo]) as usize / 3 + 8);
+    let md = x.md;
+    let mut imp = search.lower_bound(md.imp_item.as_slice(), lo as% u32);
+    for i in lo..hi {
+        let base = x.inode[i] as usize;
+        let end = x.inode[i + 1] as usize;
+        if end == base || !x.tree.ok(i) { continue; }
+        let n = end - base;
+        if x.kind[end - 1] == node_kinds.KIND_ITEM {
+            sc.fit(n, x.nm.tab.len());
+            let file = x.cut.file.as_slice()[i];
+            let mut w = Walk.{
+                x: x,
+                item: i as% u32,
+                file: file,
+                module: md.file_mod.as_slice()[file as usize],
+                kind: &x.kind[base..end],
+                tok: &x.tok[base..end],
+                size: &x.size[base..end],
+                koff: &x.koff[base..end + 1],
+                par: &x.parent[base..end],
+                work: &mut sc.work.as_mut_slice()[0..n],
+                at: &mut sc.at.as_mut_slice()[0..n],
+                open: &mut sc.open.as_mut_slice()[0..n],
+                syms: sc.syms.as_mut_slice(),
+                groups: &mut sc.groups,
+                twice: false,
+                self_top: 0,
+                frame: 0,
+                binds: &mut sc.binds,
+                frames: &mut sc.frames,
+                group: &mut sc.group,
+                dups: &mut sc.dups,
+                segs: &mut sc.segs,
+                spans: &mut sc.spans,
+                held: &mut sc.held,
+                out: &mut out,
+            };
+            w.run();
+        } else {
+            while imp < md.imp_item.len() && (md.imp_item.as_slice()[imp] as usize) < i {
+                imp = imp + 1;
+            }
+            if imp == md.imp_item.len() || md.imp_item.as_slice()[imp] as usize != i { continue; }
+            module_lines(x, &mut out, n - 1, md.seg_off.as_slice(), imp, md.seg_tok.as_slice(), md.seg_mod.as_slice());
+        }
+        out.item.resize(out.node.len(), i as% u32);
+    }
+    return out;
 }
 
-impl Lines {
-    fn add(&mut self, item: u32, node: u32, off: u32, tag: u8, target: u32) {
-        self.item.push(item);
-        self.node.push(node);
-        self.off.push(off);
-        self.tag.push(tag);
-        self.target.push(target);
-    }
+struct Part {
+    items: (usize, usize),
+    out: Out,
 }
 
-// Follows chain k from its head; adds a line per segment that resolves to a decl or local.
-fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, c: &Cols, k: usize, out: &mut Lines, pend: &mut vec.Vec<u32>, rows: &mut resdiag.Rows) {
-    let item = v.item[k];
-    let node = v.node[k];
-    let ns = v.ns[k];
-    let fl = v.flags[k];
-    let lo = v.seg_lo[k] as usize;
-    let hi = v.seg_lo[k + 1] as usize;
-    if hi == lo { return; }
-    let file = c.ifile[item as usize];
-    let m = c.fmod[file as usize];
-    let base = c.inode[item as usize] as usize;
-    let hs = v.seg_sym[lo];
-    let hoff = v.seg_off[lo];
-    let hlen = v.seg_len[lo];
-    let mut r = R_NONE;
-    let mut id = NONE;
-    let mut self_adt = NONE;
-    if fl & U_SELF_HEAD != 0 {
-        r = R_SELF_TYPE;
-        if fl & U_IN_IMPL != 0 {
-            let d = ds.item_decl.as_slice()[item as usize];
-            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_IMPL { self_adt = ds.impl_head.as_slice()[d as usize]; }
-        }
-    } else if ns == NS_ORIGIN {
-        let l = v.local[k];
-        if l != NONE {
-            r = R_LOCAL;
-            id = bnode[l as usize];
-        }
-    } else {
-        let cla = v.clause[k];
-        if ns == NS_VALUE && cla != NONE {
-            let txt = if hs == NONE then mem.str_bytes("") else nm.tab.text(hs as usize);
-            if txt.eq(mem.str_bytes("old")) && hi - lo == 1 && fl & U_CALL != 0 {
-                r = R_BUILTIN;
-            } else if txt.eq(mem.str_bytes("result")) && fl & U_ENSURES != 0 {
-                r = R_RESULT;
-                id = cla - base as% u32;
-            }
-        }
-        if r == R_NONE && ns == NS_VALUE && v.local[k] != NONE {
-            r = R_LOCAL;
-            id = bnode[v.local[k] as usize];
-        }
-        if r == R_NONE && ns != NS_GLOBAL && v.generic[k] != NONE {
-            id = bnode[v.generic[k] as usize];
-            let ga = c.tok[base + id as usize] as usize;
-            r = if c.tk(ga) == terminals.T_KW_CONST then R_CONST_GENERIC else R_GENERIC;
-        }
-        if r == R_NONE {
-            let (tag, gid) = ds.global(md, m, hs);
-            if tag == decls.G_DECL {
-                r = R_DECL;
-                id = gid;
-            } else if tag == decls.G_PRIM {
-                r = R_PRIM;
-            } else if tag == decls.G_BUILTIN {
-                r = R_BUILTIN;
-            }
-        }
-    }
-    if r == R_NONE {
-        out.unres.push(search.pair(item, node));
-        if ns == NS_ORIGIN {
-            rows.add(resdiag.E0101, file, hoff, hlen, hs, 0, NONE);
-            return;
-        }
-        // E0103 or E0101: settled once per (module, name) after every chain
-        if fl & U_VARIANT_OK != 0 {
-            pend.push(k as% u32);
-            return;
-        }
-        rows.add(resdiag.E0101, file, hoff, hlen, hs, 0, NONE);
-        return;
-    }
-    if r == R_DECL { out.add(item, node, hoff, TAG_DECL, id); }
-    if r == R_LOCAL || r == R_GENERIC || r == R_CONST_GENERIC || r == R_RESULT { out.add(item, node, hoff, TAG_LOCAL, id); }
-    let (mut st, mut sid) = classify(ds, r, id, self_adt);
-    for q in lo + 1..hi {
-        let s = v.seg_sym[q];
-        let soff = v.seg_off[q];
-        let slen = v.seg_len[q];
-        if st == ST_STOP { break; }
-        if st == ST_VALUE || st == ST_TYPE_REL {
-            // A type path has no step after a value, a built-in type, an alias, or a type param,
-            // and a pattern or a dispatch arm name none after a value: the step finds nothing.
-            // Elsewhere the checker looks the step up: a field or method of a value, or a member
-            // of a built-in type, an alias, or a type param.
-            if r == R_PRIM && unimported(ds, md, nm, m, hs, s) {
-                rows.add(resdiag.E0101, file, soff, slen, s, resdiag.NOT_FOUND_UNIMPORTED, md.vec_mod);
-                out.unres.push(search.pair(item, node));
-            } else if ns == NS_TYPE || (ns == NS_GLOBAL && st == ST_VALUE) || (st == ST_TYPE_REL && r == R_PRIM && memberless(nm, hs)) {
-                rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-                out.unres.push(search.pair(item, node));
-            }
-            break;
-        }
-        if st == ST_MODULE {
-            let d = ds.module_item(sid, s);
-            if d == NONE {
-                rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-                out.unres.push(search.pair(item, node));
-                break;
-            }
-            check_vis(ds, md, lx, set, t, m, d, file, soff, slen, rows);
-            out.add(item, node, soff, TAG_DECL, d);
-            let (a, b) = classify(ds, R_DECL, d, NONE);
-            st = a;
-            sid = b;
-            continue;
-        }
-        // a struct, enum, or trait
-        if ns == NS_TYPE {
-            rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-            out.unres.push(search.pair(item, node));
-            break;
-        }
-        let mem = ds.step_member(sid, s);
-        if mem != NONE {
-            out.add(item, node, soff, TAG_DECL, mem);
-            st = ST_VALUE;
-            continue;
-        }
-        if ds.kind.as_slice()[sid as usize] == decls.DK_TRAIT {
-            rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-            out.unres.push(search.pair(item, node));
-            break;
-        }
-        let (meth, ambiguous) = ds.method(sid, s);
-        if meth != NONE {
-            check_vis(ds, md, lx, set, t, m, meth, file, soff, slen, rows);
-            out.add(item, node, soff, TAG_DECL, meth);
-            st = ST_VALUE;
-            continue;
-        }
-        if !ambiguous {
-            if search.contains(ds.poisoned.as_slice(), ds.name.as_slice()[sid as usize]) {
-                out.lost.push(search.pair(item, node));
-            } else {
-                rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-                out.unres.push(search.pair(item, node));
-            }
-        }
-        break;
-    }
+// Resolves every name use of the build.
+pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, rows: &mut resdiag.Rows) -> Names {
+    return build_in(md, ds, nm, lx, set, t, cut, tree, source.jobs_for(tree.nodes(), JOB_ROWS), rows);
 }
 
-// The built-in `vec`, `mask` (the generic spellings, always an error as types), and `never` have
-// no members, so a step after one finds nothing whatever it is.
-fn memberless(nm: &intern.Interned, hs: u32) -> bool {
-    let t = nm.tab.text(hs as usize);
-    return t.eq(mem.str_bytes("vec")) || t.eq(mem.str_bytes("mask")) || t.eq(mem.str_bytes("never"));
+pub fn build_in(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, jobs: usize, rows: &mut resdiag.Rows) -> Names {
+    let visit = visit_rules();
+    let x = In.{
+        kind: tree.kind.as_slice(),
+        tok: tree.tok.as_slice(),
+        size: tree.size.as_slice(),
+        parent: tree.parent.as_slice(),
+        koff: tree.kids.offsets(),
+        kids: tree.kids.data(),
+        inode: tree.item_node.as_slice(),
+        tkind: t.kind.as_slice(),
+        tstart: t.start.as_slice(),
+        tstr: nm.tok_str.as_slice(),
+        str_off: nm.tab.str_off.as_slice(),
+        visit: &visit,
+        md: md,
+        ds: ds,
+        nm: nm,
+        lx: lx,
+        set: set,
+        t: t,
+        cut: cut,
+        tree: tree,
+        old_s: modules.lookup(&nm.tab, mem.str_bytes("old")),
+        result_s: modules.lookup(&nm.tab, mem.str_bytes("result")),
+        vec_s: modules.lookup(&nm.tab, mem.str_bytes("vec")),
+    };
+    let cuts = tree.item_cuts(jobs);
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
+    for j in 1..cuts.len() { parts.push(Part.{ items: (cuts.as_slice()[j - 1], cuts.as_slice()[j]), out: Out.new(0) }); }
+    let n = parts.len();
+    let q = par.Queue.new(parts.as_mut_slice());
+    thread.par_for(0, par.workers(n), fn(_w: usize) {
+        let mut sc = Scratch.new();
+        loop {
+            match q.take() {
+                Option.Some((_, p)) => { p.out = run_items(&x, &mut sc, p.items.0, p.items.1); }
+                Option.None => { return; }
+            }
+        }
+    });
+    let names = joined(&x, parts.as_mut_slice(), rows);
+    alias_inherent_dups(&names, ds, md, nm, lx, set, t, tree, rows);
+    return names;
 }
 
-// Whether step s after the built-in type head hs, in module m, can only mean an item of
-// `std.vec` with the import missing: the head is `vec`, which has no members, s is a `pub` item
-// of that module, and m may import it.
-fn unimported(ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, m: u32, hs: u32, s: u32) -> bool {
-    if !md.prelude_ok.as_slice()[m as usize] || !nm.tab.text(hs as usize).eq(mem.str_bytes("vec")) { return false; }
-    let d = ds.module_item(md.vec_mod, s);
-    return d != NONE && ds.flags.as_slice()[d as usize] & decls.F_PUB != 0;
+fn joined(x: &In, parts: &mut [Part], rows: &mut resdiag.Rows) -> Names {
+    let mut unres = vec.Vec::<u64>.new();
+    let mut lost = vec.Vec::<u64>.new();
+    let mut pend = vec.Vec::<Pend>.new();
+    for j in 0..parts.len() {
+        let o = &parts[j].out;
+        unres.extend_from_slice(o.unres.as_slice());
+        lost.extend_from_slice(o.lost.as_slice());
+        pend.extend_from_slice(o.pend.as_slice());
+        rows.append(&o.self_types);
+    }
+    for j in 0..parts.len() { rows.append(&parts[j].out.dups); }
+    for j in 0..parts.len() { rows.append(&parts[j].out.selfs); }
+    for j in 0..parts.len() { rows.append(&parts[j].out.chains); }
+    unresolved_heads(x, pend.as_slice(), rows);
+    let mut cols = [
+        source.Col.of_words(source.take(parts, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.item; })),
+        source.Col.of_words(source.take(parts, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.node; })),
+        source.Col.of_words(source.take(parts, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.off; })),
+        source.Col.of_bytes(source.take(parts, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.out.tag; })),
+        source.Col.of_words(source.take(parts, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.target; })),
+    ];
+    source.join(&mut cols);
+    return Names.{ item: cols[0].words(), node: cols[1].words(), off: cols[2].words(), tag: cols[3].bytes(), target: cols[4].words(), unres: unres, lost: lost };
 }
 
 // E0103 for an unresolved head a visible enum has a variant of, else E0101; the enum is looked
 // up once per (module, name).
-fn unresolved_heads(u: &Uses, ds: &decls.Decls, md: &modules.Modules, cut: &items.Items, pend: &[u32], rows: &mut resdiag.Rows) {
+fn unresolved_heads(x: &In, pend: &[Pend], rows: &mut resdiag.Rows) {
     let mut keys = vec.Vec::<u64>.with_capacity(pend.len());
     for q in 0..pend.len() {
-        let k = pend[q] as usize;
-        let file = cut.file.as_slice()[u.item.as_slice()[k] as usize];
-        let s = u.seg_sym.as_slice()[u.seg_lo.as_slice()[k] as usize];
-        keys.push(search.pair(md.file_mod.as_slice()[file as usize], s));
+        keys.push(search.pair(x.md.file_mod.as_slice()[pend[q].file as usize], pend[q].sym));
     }
     let p = sort.sort_perm(keys.as_slice());
     let mut e = NONE;
     for r in 0..p.len() {
         let q = p.as_slice()[r] as usize;
         let key = keys.as_slice()[q];
-        if r == 0 || keys.as_slice()[p.as_slice()[r - 1] as usize] != key { e = enum_with_variant(ds, md, (key >> 32) as% u32, (key & 0xffff_ffff) as% u32); }
-        let k = pend[q] as usize;
-        let lo = u.seg_lo.as_slice()[k] as usize;
-        let file = cut.file.as_slice()[u.item.as_slice()[k] as usize];
-        let s = u.seg_sym.as_slice()[lo];
-        if e != NONE {
-            rows.add(resdiag.E0103, file, u.seg_off.as_slice()[lo], u.seg_len.as_slice()[lo], s, e, NONE);
-        } else {
-            rows.add(resdiag.E0101, file, u.seg_off.as_slice()[lo], u.seg_len.as_slice()[lo], s, 0, NONE);
-        }
+        let h = &pend[q];
+        if r == 0 || keys.as_slice()[p.as_slice()[r - 1] as usize] != key { e = enum_with_variant(x.ds, x.md, (key >> 32) as% u32, h.sym); }
+        rows.add(if e != NONE then resdiag.E0103 else resdiag.E0101, h.file, h.off, x.name_len(h.sym), h.sym, if e != NONE then e else 0u32, NONE);
     }
-}
-
-// E0105 for every later binding of a name within one group.
-fn dup_rows(d: &Dups, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, rows: &mut resdiag.Rows) {
-    let p0 = sort.sort_perm(d.ord.as_slice());
-    let ks = perm.gather(d.key.as_slice(), p0.as_slice());
-    let pk = perm.gather(p0.as_slice(), sort.sort_perm(ks.as_slice()).as_slice());
-    let ik = perm.gather(d.item.as_slice(), pk.as_slice());
-    let p = perm.gather(pk.as_slice(), sort.sort_perm(ik.as_slice()).as_slice());
-    let mut k: usize = 0;
-    while k < p.len() {
-        let e = p.as_slice()[k] as usize;
-        let mut j = k + 1;
-        while j < p.len() && d.key.as_slice()[p.as_slice()[j] as usize] == d.key.as_slice()[e] && d.item.as_slice()[p.as_slice()[j] as usize] == d.item.as_slice()[e] {
-            let x = p.as_slice()[j] as usize;
-            let file = cut.file.as_slice()[d.item.as_slice()[x] as usize];
-            rows.related(file, d.off.as_slice()[e], d.len.as_slice()[e]);
-            let file_end = t.file_tok.as_slice()[file as usize + 1] as usize;
-            let fname = fn_name(tree, t, nm, d.fnode.as_slice()[x], file_end);
-            rows.add_in(resdiag.E0105, file, d.off.as_slice()[x], d.len.as_slice()[x], d.sym.as_slice()[x], resdiag.SCOPE_ITEM, d.item.as_slice()[x], fname);
-            j = j + 1;
-        }
-        k = j;
-    }
-}
-
-// Resolves every name use of the build.
-pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, rows: &mut resdiag.Rows) -> Names {
-    let c = cols(tree, t, nm, cut, md);
-    let mut longest: usize = 0;
-    for i in 0..cut.len() {
-        let len = (c.inode[i + 1] - c.inode[i]) as usize;
-        if len > longest { longest = len; }
-    }
-    let mut cx = Ctx.new(longest);
-    let mut u = Uses.new();
-    let mut su = SelfUses.{ item: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), len: vec.Vec::<u32>.new() };
-    let mut b = Binds.{ item: vec.Vec::<u32>.new(), class: vec.Vec::<u8>.new(), sym: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new() };
-    let mut dups = Dups.{ key: vec.Vec::<u64>.new(), ord: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), len: vec.Vec::<u32>.new(), sym: vec.Vec::<u32>.new(), item: vec.Vec::<u32>.new(), fnode: vec.Vec::<u32>.new() };
-    collect(&mut u, &mut su, &mut b, &mut dups, &c, &mut cx, tree, t, nm, set, rows);
-    dup_rows(&dups, tree, t, nm, cut, rows);
-    // lookups: a value head asks for a local and a generic, a type head for a generic, an origin
-    // for a local, `self` for the self parameter
-    let nu = u.item.len();
-    let nself = su.item.len();
-    let mut nq = nself;
-    {
-        let fl = u.flags.as_slice();
-        let ns = u.ns.as_slice();
-        let sl = u.seg_lo.as_slice();
-        for k in 0..nu {
-            if fl[k] & U_SELF_HEAD != 0 || sl[k + 1] == sl[k] { continue; }
-            if ns[k] == NS_VALUE { nq = nq + 2; } else if ns[k] == NS_ORIGIN || ns[k] == NS_TYPE { nq = nq + 1; }
-        }
-    }
-    let mut q_item = col.filled(nq, 0u32);
-    let mut q_class = col.filled(nq, 0u8);
-    let mut q_sym = col.filled(nq, 0u32);
-    let mut q_pos = col.filled(nq, 0u32);
-    let mut q_use = col.filled(nq - nself, 0u32);
-    {
-        let fl = u.flags.as_slice();
-        let ns = u.ns.as_slice();
-        let sl = u.seg_lo.as_slice();
-        let ss = u.seg_sym.as_slice();
-        let ui = u.item.as_slice();
-        let up = u.pos.as_slice();
-        let qi = q_item.as_mut_slice();
-        let qc = q_class.as_mut_slice();
-        let qs = q_sym.as_mut_slice();
-        let qp = q_pos.as_mut_slice();
-        let qu = q_use.as_mut_slice();
-        let mut q: usize = 0;
-        for k in 0..nu {
-            let lo = sl[k] as usize;
-            if fl[k] & U_SELF_HEAD != 0 || sl[k + 1] as usize == lo { continue; }
-            let n = ns[k];
-            let s = ss[lo];
-            if n == NS_VALUE || n == NS_ORIGIN {
-                qi[q] = ui[k];
-                qc[q] = C_LOCAL;
-                qs[q] = s;
-                qp[q] = up[k];
-                qu[q] = (k as% u32) << 1;
-                q = q + 1;
-            }
-            if n == NS_VALUE || n == NS_TYPE {
-                qi[q] = ui[k];
-                qc[q] = C_GENERIC;
-                qs[q] = s;
-                qp[q] = up[k];
-                qu[q] = ((k as% u32) << 1) | 1;
-                q = q + 1;
-            }
-        }
-        let si = su.item.as_slice();
-        let sp = su.pos.as_slice();
-        for k in 0..nself {
-            qi[q] = si[k];
-            qc[q] = C_SELF;
-            qs[q] = 0;
-            qp[q] = sp[k];
-            q = q + 1;
-        }
-    }
-    let nuse_q = nq - nself;
-    let ans = sweep(&b, q_item.as_slice(), q_class.as_slice(), q_sym.as_slice(), q_pos.as_slice());
-    u.local = col.filled(nu, NONE);
-    u.generic = col.filled(nu, NONE);
-    {
-        let an = ans.as_slice();
-        let qu = q_use.as_slice();
-        let ul = u.local.as_mut_slice();
-        let ug = u.generic.as_mut_slice();
-        for q in 0..nuse_q {
-            let k = (qu[q] >> 1) as usize;
-            if qu[q] & 1 == 0 { ul[k] = an[q]; } else { ug[k] = an[q]; }
-        }
-    }
-    for k in 0..nself {
-        if ans.as_slice()[nuse_q + k] == NONE {
-            let file = c.ifile[su.item.as_slice()[k] as usize];
-            rows.add(resdiag.E0101, file, su.off.as_slice()[k], su.len.as_slice()[k], NONE, 1, NONE);
-        }
-    }
-    let mut out = Lines.{ item: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), tag: vec.Vec::<u8>.new(), target: vec.Vec::<u32>.new(), unres: vec.Vec::<u64>.new(), lost: vec.Vec::<u64>.new() };
-    let mut pend = vec.Vec::<u32>.new();
-    {
-        let v = u.slices();
-        let bnode = b.node.as_slice();
-        for k in 0..nu {
-            follow(&v, bnode, ds, md, nm, lx, set, t, &c, k, &mut out, &mut pend, rows);
-        }
-    }
-    unresolved_heads(&u, ds, md, cut, pend.as_slice(), rows);
-    // import and allocator paths: a line per segment that names a module
-    for k in 0..md.imp_item.len() {
-        let i = md.imp_item.as_slice()[k];
-        let root = c.inode[i as usize + 1] - c.inode[i as usize] - 1;
-        for s in md.seg_off.as_slice()[k]..md.seg_off.as_slice()[k + 1] {
-            let m = md.seg_mod.as_slice()[s as usize];
-            if m == NONE { continue; }
-            out.add(i, root, c.tstart[md.seg_tok.as_slice()[s as usize] as usize], TAG_DECL, ds.mod_decl.as_slice()[m as usize]);
-        }
-    }
-    for k in 0..md.alloc_item.len() {
-        let i = md.alloc_item.as_slice()[k];
-        for s in md.alloc_seg_off.as_slice()[k]..md.alloc_seg_off.as_slice()[k + 1] {
-            let m = md.alloc_seg_mod.as_slice()[s as usize];
-            if m == NONE { continue; }
-            out.add(i, md.alloc_node.as_slice()[k], c.tstart[md.alloc_seg_tok.as_slice()[s as usize] as usize], TAG_DECL, ds.mod_decl.as_slice()[m as usize]);
-        }
-    }
-    let p0 = sort.sort_perm(out.off.as_slice());
-    let mut keys = col.filled(p0.len(), 0u64);
-    {
-        let ps = p0.as_slice();
-        let oi = out.item.as_slice();
-        let on = out.node.as_slice();
-        let ks = keys.as_mut_slice();
-        for k in 0..ps.len() {
-            let e = ps[k] as usize;
-            ks[k] = search.pair(oi[e], on[e]);
-        }
-    }
-    let p = perm.gather(p0.as_slice(), sort.sort_perm(keys.as_slice()).as_slice());
-    let names = Names.{
-        item: perm.gather(out.item.as_slice(), p.as_slice()),
-        node: perm.gather(out.node.as_slice(), p.as_slice()),
-        off: perm.gather(out.off.as_slice(), p.as_slice()),
-        tag: perm.gather(out.tag.as_slice(), p.as_slice()),
-        target: perm.gather(out.target.as_slice(), p.as_slice()),
-        unres: perm.gather(out.unres.as_slice(), sort.sort_perm(out.unres.as_slice()).as_slice()),
-        lost: perm.gather(out.lost.as_slice(), sort.sort_perm(out.lost.as_slice()).as_slice()),
-    };
-    alias_inherent_dups(&names, ds, md, nm, lx, set, t, tree, rows);
-    return names;
 }
 
 // First child of row g (item base `base`) with kind `k1`, else fallback kind `k2` (`0`: none), as
@@ -1611,6 +1375,13 @@ fn child_rel(tree: &ast.Ast, base: usize, g: usize, k1: u8, k2: u8) -> u32 {
     return NONE;
 }
 
+fn last_line(names: &Names, item: u32, node: u32) -> u32 {
+    let (lo, hi) = search.equal_range(names.item.as_slice(), item);
+    let ns = &names.node.as_slice()[lo..hi];
+    let k = search.upper_bound(ns, node);
+    return if k > 0 && ns[k - 1] == node then (lo + k - 1) as% u32 else NONE;
+}
+
 const H_NONE: u8 = 0;
 const H_ADT: u8 = 1;
 const H_PRIM: u8 = 2;
@@ -1627,7 +1398,7 @@ impl Copy for AliasFrame {}
 // Resolves a `Type` or `GenericArg` child node `(it0, ty0)` through `type` aliases (including
 // primitive targets and multi-hop parameter forwarding) to `(H_ADT, decl)`, `(H_PRIM, prim_sym)`,
 // or `(H_NONE, NONE)`.
-fn resolve_alias_head(names: &Names, nkeys: &[u64], ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, it0: u32, ty0: u32) -> (u8, u32) {
+fn resolve_alias_head(names: &Names, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, it0: u32, ty0: u32) -> (u8, u32) {
     let mut it = it0;
     let mut ty_rel = ty0;
     let mut frame = NONE;
@@ -1643,10 +1414,8 @@ fn resolve_alias_head(names: &Names, nkeys: &[u64], ds: &decls.Decls, nm: &inter
         let tb = base + tb_rel as usize;
         let tok = tree.tok.as_slice()[tb];
         if t.kind.as_slice()[tok as usize] as% u8 != terminals.T_IDENT { return (H_NONE, NONE); }
-        let k = search.pair(it, tb_rel);
-        let lo = search.lower_bound(nkeys, k);
-        let hi = search.upper_bound(nkeys, k);
-        if lo >= hi {
+        let line = last_line(names, it, tb_rel);
+        if line == NONE {
             if tree.kids.row(tb).len() == 0 && tree.tok_end.as_slice()[tb] == tok + 1 {
                 let sym = nm.tok_str.as_slice()[tok as usize];
                 if sym != NONE && ds.is_prim.as_slice()[sym as usize] && !memberless(nm, sym) {
@@ -1655,7 +1424,7 @@ fn resolve_alias_head(names: &Names, nkeys: &[u64], ds: &decls.Decls, nm: &inter
             }
             return (H_NONE, NONE);
         }
-        let u = hi - 1;
+        let u = line as usize;
         if names.tag.as_slice()[u] == TAG_LOCAL {
             if frame == NONE { return (H_NONE, NONE); }
             let fr = frames.as_slice()[frame as usize];
@@ -1712,11 +1481,6 @@ fn resolve_alias_head(names: &Names, nkeys: &[u64], ds: &decls.Decls, nm: &inter
 // E0105 for duplicate inherent methods across impls when at least one impl names its self type
 // through a `type` alias (`decls.impls` already reported same-impl and direct-head duplicates).
 fn alias_inherent_dups(names: &Names, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, rows: &mut resdiag.Rows) {
-    let nu = names.item.len();
-    let mut nkeys = col.filled(nu, 0u64);
-    for k in 0..nu {
-        nkeys.as_mut_slice()[k] = search.pair(names.item.as_slice()[k], names.node.as_slice()[k]);
-    }
     let mut impl_items = vec.Vec::<u32>.new();
     let mut impl_decls = vec.Vec::<u32>.new();
     let mut impl_ht = vec.Vec::<u8>.new();
@@ -1740,7 +1504,7 @@ fn alias_inherent_dups(names: &Names, ds: &decls.Decls, md: &modules.Modules, nm
                 hid = dp;
             }
         } else {
-            let (rh, rd) = resolve_alias_head(names, nkeys.as_slice(), ds, nm, t, tree, ds.item.as_slice()[d], ds.impl_self_ty.as_slice()[d]);
+            let (rh, rd) = resolve_alias_head(names, ds, nm, t, tree, ds.item.as_slice()[d], ds.impl_self_ty.as_slice()[d]);
             ht = rh;
             hid = rd;
         }

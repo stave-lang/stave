@@ -110,6 +110,19 @@ impl Rows {
         self.rel.push(len);
     }
 
+    pub fn append(&mut self, o: &Rows) {
+        if o.len() == 0 { return; }
+        self.code.extend_from_slice(o.code.as_slice());
+        self.file.extend_from_slice(o.file.as_slice());
+        self.off.extend_from_slice(o.off.as_slice());
+        self.len.extend_from_slice(o.len.as_slice());
+        self.a.extend_from_slice(o.a.as_slice());
+        self.b.extend_from_slice(o.b.as_slice());
+        self.c.extend_from_slice(o.c.as_slice());
+        self.d.extend_from_slice(o.d.as_slice());
+        self.rel.append_rows(&o.rel.offsets()[1..o.rel.rows() + 1], o.rel.data());
+    }
+
     // How many rows have code `code`.
     pub fn count(&self, code: u16) -> usize {
         let mut n: usize = 0;

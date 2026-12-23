@@ -64,6 +64,27 @@ test fn equal_rows_group_at_their_first() {
     }
 }
 
+test fn equal_rows_of_runs_match_the_direct_search() {
+    let words = ["std/vec.stv", "", "std/vec.stw", "a", "std/vec.stv"];
+    for shape in 1..6usize {
+        let mut r = ragged.Ragged::<u8>.new();
+        let mut ids = vec.Vec::<u32>.new();
+        for i in 0..40 * (shape - 1) {
+            r.push_row(mem.str_bytes(words[(i / shape * shape * 7 / 5) % 5]));
+            ids.push(i as% u32);
+        }
+        let first = link.first_equal(&r, ids.as_slice());
+        debug.assert(first.len() == ids.len(), "an answer per position");
+        for k in 0..ids.len() {
+            let mut want: usize = 0;
+            while !r.row(want).eq(r.row(k)) {
+                want = want + 1;
+            }
+            debug.assert(first[k] as usize == want, "the first position with equal bytes");
+        }
+    }
+}
+
 test fn text_order_symbols_and_statics() {
     let ld = loaded(&["type t0 int s 32", "static 0 t0 a.s", "static 1 t0 \"\"", "static 2 t0 __stave_q", "static 3 t0 a.s", "fn @0 a.f() {", "b0():", "  ret", "}", "fn @1 a.f() {", "b0():", "  ret", "}", "fn @1.0 a.g() symbol \"g_c\" {", "b0():", "  ret", "}", "fn @2 a.h()", "fn @3 _start() {", "b0():", "  ret", "}", "fn @4 a.f() needs(neon) unbuilt"]);
     let m = &ld.m;

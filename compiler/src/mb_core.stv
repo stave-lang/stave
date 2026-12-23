@@ -208,9 +208,9 @@ impl mb.Builder {
     // The fn body: its params as locals of the outermost scope, its block, then the end of the
     // body: the params' drops and the return of a unit value.
     fn f_body(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let g = self.f_n.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+        let g = self.f.as_slice()[top].n as usize;
+        if self.f.as_slice()[top].ph == 0 {
+            self.f.as_mut_slice()[top].ph = 1;
             self.init_body_diag(x, g, false, false);
             self.push_scope();
             let ps = consteval.child(x.tree, self.base, g, K_PARAMS);
@@ -223,10 +223,10 @@ impl mb.Builder {
                     let l = self.named_local(m, ty, mir.R_PARAM, p as% u32, 0);
                     let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
                     m.l_param.as_mut_slice()[row] = i as% u32;
-                    self.by_node.as_mut_slice()[p - self.lo] = l;
+                    self.bind_row(p, l);
                     let sp = consteval.child(x.tree, self.base, p, K_SELF_PARAM);
                     if sp != NONE {
-                        self.by_node.as_mut_slice()[sp as usize - self.lo] = l;
+                        self.bind_row(sp as usize, l);
                         self.self_row = sp;
                     }
                     self.diag.set_local_span(self.body, l, if sp != NONE then x.tree.tok.as_slice()[sp as usize] else x.tree.tok.as_slice()[p], if sp != NONE then self.last_tok(x, sp as usize) else x.tree.tok.as_slice()[p]);
@@ -250,15 +250,15 @@ impl mb.Builder {
 
     // A block: a scope of its own, its statements while the path is open.
     fn f_block(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let b = self.f_n.as_slice()[top] as usize;
-        if self.f_a.as_slice()[top] == 0 {
-            self.f_a.as_mut_slice()[top] = 1;
+        let b = self.f.as_slice()[top].n as usize;
+        if self.f.as_slice()[top].a == 0 {
+            self.f.as_mut_slice()[top].a = 1;
             self.push_scope();
         }
         let ks = x.tree.kids.row(b);
-        let i = self.f_ph.as_slice()[top] as usize;
+        let i = self.f.as_slice()[top].ph as usize;
         if i < ks.len() && self.open() {
-            self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
+            self.f.as_mut_slice()[top].ph = (i + 1) as% u32;
             self.frame(mb.F_STMT, self.base + ks[i] as usize);
             return;
         }
@@ -269,15 +269,15 @@ impl mb.Builder {
 
     // A statement: opened, its form, then its temporaries end (a closed path forgets them).
     fn f_stmt(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let s = self.f_n.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
+        let s = self.f.as_slice()[top].n as usize;
+        if self.f.as_slice()[top].ph == 0 {
             let i = self.open_stmt(x, s);
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_c.as_mut_slice()[top] = i;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].c = i;
             self.enter_stmt(x, m, s);
             return;
         }
-        let i = self.f_c.as_slice()[top];
+        let i = self.f.as_slice()[top].c;
         self.pop_frame();
         if self.open() {
             self.end_stmt_temps(x, m, i);
@@ -290,9 +290,9 @@ impl mb.Builder {
     // moves nothing.
     // `let pat = init;`, `let [mut] x: T;`, or `let pat = init else { ... };`.
     fn f_let(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let s = self.f_n.as_slice()[top] as usize;
+        let s = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(s);
-        let ph = self.f_ph.as_slice()[top];
+        let ph = self.f.as_slice()[top].ph;
         if ph == 0 {
             let init = consteval.expr_child(x.tree, self.base, s);
             if init == NONE {
@@ -309,19 +309,19 @@ impl mb.Builder {
                 let l = self.named_local(m, ty, mir.R_BIND, pat as% u32, fl);
                 let (sa, sb) = self.bind_tok(x, pat);
                 self.diag.set_local_span(self.body, l, sa, sb);
-                self.by_node.as_mut_slice()[pat - self.lo] = l;
+                self.bind_row(pat, l);
                 self.sc_local.push(l);
                 return;
             }
             let els = consteval.child(x.tree, self.base, s, K_BLOCK);
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_a.as_mut_slice()[top] = init;
-            self.f_b.as_mut_slice()[top] = els;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].a = init;
+            self.f.as_mut_slice()[top].b = els;
             self.frame(mb.F_EXPR, init as usize);
             return;
         }
-        let init = self.f_a.as_slice()[top] as usize;
-        let els = self.f_b.as_slice()[top];
+        let init = self.f.as_slice()[top].a as usize;
+        let els = self.f.as_slice()[top].b;
         let pat = self.base + ks[0] as usize;
         if ph == 2 {
             if self.open() { self.terminate(mir.T_UNREACHABLE, NONE, NONE); }
@@ -352,7 +352,7 @@ impl mb.Builder {
             self.bind_let_else_pat(x, m, pat, local, plo, pn, ty, init);
             return;
         }
-        let tag = self.v_tag.as_slice()[self.v_tag.len() - 1];
+        let tag = self.v.as_slice()[self.v.len() - 1].tag;
         if tag == mb.V_NEVER || !self.open() {
             self.pop_value();
             self.pop_frame();
@@ -363,11 +363,8 @@ impl mb.Builder {
                 self.pop_frame();
                 return;
             }
-            let vi = self.v_tag.len() - 1;
-            let local = self.v_local.as_slice()[vi];
-            let plo = self.v_plo.as_slice()[vi];
-            let pn = self.v_pn.as_slice()[vi];
-            let ty = self.v_ty.as_slice()[vi];
+            let vi = self.v.len() - 1;
+            let mb.Val.{ tag: _, local, plo, pn, ty } = self.v.as_slice()[vi];
             self.pop_value();
             self.test_pattern(x, m, pat, local, plo, pn, ty);
             let b_match = self.new_block();
@@ -400,7 +397,7 @@ impl mb.Builder {
             self.temps.truncate(d0);
             self.made.truncate(m0);
             self.close_stmts(i);
-            self.f_ph.as_mut_slice()[top] = 2;
+            self.f.as_mut_slice()[top].ph = 2;
             self.frame(mb.F_BLOCK, els as usize);
             return;
         }
@@ -408,18 +405,15 @@ impl mb.Builder {
         let inner = consteval.peel_parens(x.tree, x.t, x.mate, self.base, pat);
         if consteval.tk(x.t, x.tree.tok.as_slice()[inner]) == terminals.T_UNDERSCORE {
             if tag == mb.V_PLACE {
-                let i = self.v_tag.len() - 1;
-                self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, init);
+                let i = self.v.len() - 1;
+                self.read_resolved(x, m, self.v.as_slice()[i].local, self.v.as_slice()[i].plo, self.v.as_slice()[i].pn, false, init);
             }
             self.pop_value();
             return;
         }
         if !self.place_of(x, m, init) { return; }
-        let i = self.v_tag.len() - 1;
-        let local = self.v_local.as_slice()[i];
-        let plo = self.v_plo.as_slice()[i];
-        let pn = self.v_pn.as_slice()[i];
-        let ty = self.v_ty.as_slice()[i];
+        let i = self.v.len() - 1;
+        let mb.Val.{ tag: _, local, plo, pn, ty } = self.v.as_slice()[i];
         self.pop_value();
         let a = x.tree.tok.as_slice()[inner];
         let ak = consteval.tk(x.t, a);
@@ -441,7 +435,7 @@ impl mb.Builder {
         self.op_of_place(x, m, local, plo, pn, ty, inner as% u32, true);
         self.pending_span(sa, sb);
         let lt = self.local_ty(m, l);
-        let st = self.assign(m, inner as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        let st = self.assign(inner as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
         self.stmt_span(st, sa, sb);
     }
 
@@ -449,24 +443,24 @@ impl mb.Builder {
     // evaluated first; `op=` reads it there; the value the write replaces is dropped after the
     // right side, before the write.
     fn f_expr_stmt(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let es = self.f_n.as_slice()[top] as usize;
+        let es = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(es);
-        let ph = self.f_ph.as_slice()[top];
+        let ph = self.f.as_slice()[top].ph;
         if ph == 0 {
             if ks.len() == 0 {
                 self.pop_frame();
                 return;
             }
-            self.f_ph.as_mut_slice()[top] = if ks.len() >= 3 then 1u32 else 9u32;
+            self.f.as_mut_slice()[top].ph = if ks.len() >= 3 then 1u32 else 9u32;
             self.frame(mb.F_EXPR, self.base + ks[0] as usize);
             return;
         }
         if ph == 9 {
             let e = self.base + ks[0] as usize;
             self.pop_frame();
-            let i = self.v_tag.len() - 1;
-            if self.v_tag.as_slice()[i] == mb.V_PLACE {
-                self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, e);
+            let i = self.v.len() - 1;
+            if self.v.as_slice()[i].tag == mb.V_PLACE {
+                self.read_resolved(x, m, self.v.as_slice()[i].local, self.v.as_slice()[i].plo, self.v.as_slice()[i].pn, false, e);
             }
             self.pop_value();
             return;
@@ -477,30 +471,27 @@ impl mb.Builder {
         if ph == 3 {
             self.pop_frame();
             if self.operand(x, m, rhs, true) {
-                if self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_CONST {
+                if self.p.as_slice()[self.p.len() - 1].mode == mir.O_CONST {
                     self.drop_pending(1);
                 } else {
-                    self.use_stmt(m, mir.K_READ, rhs as% u32);
+                    self.use_stmt(mir.K_READ, rhs as% u32);
                 }
             }
             return;
         }
         if ph == 1 {
-            let i = self.v_tag.len() - 1;
-            let tag = self.v_tag.as_slice()[i];
+            let i = self.v.len() - 1;
+            let tag = self.v.as_slice()[i].tag;
             if tag == mb.V_NEVER {
                 self.pop_frame();
                 self.pop_value();
                 return;
             }
-            let local = self.v_local.as_slice()[i];
-            let plo = self.v_plo.as_slice()[i];
-            let pn = self.v_pn.as_slice()[i];
-            let l_ty = self.v_ty.as_slice()[i];
+            let mb.Val.{ tag: _, local, plo, pn, ty: l_ty } = self.v.as_slice()[i];
             self.note_assign_lhs(x, m, lhs, tag, local, plo, pn, l_ty);
             if tag == mb.V_CONST {
                 self.pop_value();
-                self.f_ph.as_mut_slice()[top] = 3;
+                self.f.as_mut_slice()[top].ph = 3;
                 self.frame(mb.F_EXPR, rhs);
                 return;
             }
@@ -513,21 +504,21 @@ impl mb.Builder {
                 self.op_of_place(x, m, local, 0, 0, l_ty, lhs as% u32, false);
                 self.hold(x, m, self.last_tok(x, lhs));
             }
-            self.f_ph.as_mut_slice()[top] = 2;
-            self.f_a.as_mut_slice()[top] = if compound then 1u32 else 0u32;
+            self.f.as_mut_slice()[top].ph = 2;
+            self.f.as_mut_slice()[top].a = if compound then 1u32 else 0u32;
             self.frame(mb.F_EXPR, rhs);
             return;
         }
-        let compound = self.f_a.as_slice()[top] == 1;
+        let compound = self.f.as_slice()[top].a == 1;
         self.pop_frame();
         if !self.operand(x, m, rhs, true) {
             if compound { self.drop_pending(1); }
             self.pop_value();
             return;
         }
-        let i = self.v_tag.len() - 1;
-        let local = self.v_local.as_slice()[i];
-        let ty = self.v_ty.as_slice()[i];
+        let i = self.v.len() - 1;
+        let local = self.v.as_slice()[i].local;
+        let ty = self.v.as_slice()[i].ty;
         self.pop_value();
         let glue = ty != NONE && self.needs_drop(x, ty);
         if glue { self.hold(x, m, self.last_tok(x, es)); }
@@ -543,18 +534,18 @@ impl mb.Builder {
             k = 2;
         }
         if glue { self.drop_at(x, m, local, 0, 0, ty, mir.DP_ASSIGN, lhs as% u32, mir.DO_OLD, NONE, lhs as% u32); }
-        let s = self.assign(m, lhs as% u32, local, 0, 0, ty, false, rv, k);
+        let s = self.assign(lhs as% u32, local, 0, 0, ty, false, rv, k);
         if s != NONE && rv == mir.RV_CALL {
-            self.stm.x.as_mut_slice()[s as usize] = optok;
-            self.stm.aux.as_mut_slice()[s as usize] = op_row;
+            self.stm.as_mut_slice()[s as usize].x = optok;
+            self.stm.as_mut_slice()[s as usize].aux = op_row;
         }
     }
 
     // `if c { .. } else ..`: the condition a statement of its own, read where it is evaluated.
     fn f_if(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
-        let ph = self.f_ph.as_slice()[top];
+        let ph = self.f.as_slice()[top].ph;
         if ks.len() < 2 {
             self.pop_frame();
             return;
@@ -562,14 +553,14 @@ impl mb.Builder {
         let c = self.base + ks[0] as usize;
         if ph == 0 {
             let i = self.open_stmt(x, c);
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_c.as_mut_slice()[top] = i;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].c = i;
             self.frame(mb.F_EXPR, c);
             return;
         }
         if ph == 1 {
             let _ = self.read_here(x, m, c);
-            self.end_stmt_temps(x, m, self.f_c.as_slice()[top]);
+            self.end_stmt_temps(x, m, self.f.as_slice()[top].c);
             if !self.open() {
                 self.pop_frame();
                 return;
@@ -579,18 +570,18 @@ impl mb.Builder {
             let be = if ks.len() > 2 then self.new_block() else join;
             self.terminate(mir.T_BRANCH, bt, be);
             self.switch_to(bt);
-            self.f_ph.as_mut_slice()[top] = 2;
-            self.f_a.as_mut_slice()[top] = join;
-            self.f_b.as_mut_slice()[top] = be;
+            self.f.as_mut_slice()[top].ph = 2;
+            self.f.as_mut_slice()[top].a = join;
+            self.f.as_mut_slice()[top].b = be;
             self.frame(mb.F_BLOCK, self.base + ks[1] as usize);
             return;
         }
-        let join = self.f_a.as_slice()[top];
+        let join = self.f.as_slice()[top].a;
         self.goto(join);
         if ph == 2 && ks.len() > 2 {
             let e = self.base + ks[2] as usize;
-            self.switch_to(self.f_b.as_slice()[top]);
-            self.f_ph.as_mut_slice()[top] = 3;
+            self.switch_to(self.f.as_slice()[top].b);
+            self.f.as_mut_slice()[top].ph = 3;
             self.frame(if consteval.kind(x.tree, e) == K_IF_STMT then mb.F_IF else mb.F_BLOCK, e);
             return;
         }
@@ -618,15 +609,15 @@ impl mb.Builder {
         self.lp_open.truncate(n);
         m.lp_head.push(head);
         m.lp_exit.push(exit);
-        m.lp_end.push(self.k_term.len() as% u32);
+        m.lp_end.push(self.k.len() as% u32);
     }
 
     // `while c { .. }`: head (the condition, a statement of its own), body, exit.
     fn f_while(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let s = self.f_n.as_slice()[top] as usize;
+        let s = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(s);
         let c = self.base + ks[0] as usize;
-        let ph = self.f_ph.as_slice()[top];
+        let ph = self.f.as_slice()[top].ph;
         if ph == 0 {
             let head = self.new_block();
             let _ = self.new_block();
@@ -634,20 +625,20 @@ impl mb.Builder {
             self.goto(head);
             self.switch_to(head);
             let i = self.open_stmt(x, c);
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_a.as_mut_slice()[top] = head;
-            self.f_c.as_mut_slice()[top] = i;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].a = head;
+            self.f.as_mut_slice()[top].c = i;
             self.frame(mb.F_EXPR, c);
             return;
         }
-        let head = self.f_a.as_slice()[top];
+        let head = self.f.as_slice()[top].a;
         if ph == 1 {
             let _ = self.read_here(x, m, c);
-            self.end_stmt_temps(x, m, self.f_c.as_slice()[top]);
+            self.end_stmt_temps(x, m, self.f.as_slice()[top].c);
             self.terminate(mir.T_BRANCH, head + 1, head + 2);
             self.switch_to(head + 1);
             self.push_loop(head, head + 2);
-            self.f_ph.as_mut_slice()[top] = 2;
+            self.f.as_mut_slice()[top].ph = 2;
             self.frame(mb.F_BLOCK, self.base + ks[1] as usize);
             return;
         }
@@ -659,19 +650,19 @@ impl mb.Builder {
 
     // `loop { .. }`: body (its own head), exit.
     fn f_loop(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let s = self.f_n.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
+        let s = self.f.as_slice()[top].n as usize;
+        if self.f.as_slice()[top].ph == 0 {
             let body = self.new_block();
             let exit = self.new_block();
             self.goto(body);
             self.switch_to(body);
             self.push_loop(body, exit);
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_a.as_mut_slice()[top] = body;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].a = body;
             self.frame(mb.F_BLOCK, self.base + x.tree.kids.row(s)[0] as usize);
             return;
         }
-        let body = self.f_a.as_slice()[top];
+        let body = self.f.as_slice()[top].a;
         self.pop_frame();
         self.goto(body);
         self.pop_loop(m, body, body + 1);
@@ -698,17 +689,17 @@ impl mb.Builder {
     pub fn leave(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32, usa: u32, usb: u32) {
         self.env_free(x, m);
         if self.leave_result(x, m, point, at, usa, usb) { return; }
-        let node = self.p_node.as_slice()[self.p_node.len() - 1];
-        self.use_stmt(m, mir.K_RETURN, node);
+        let node = self.p.as_slice()[self.p.len() - 1].node;
+        self.use_stmt(mir.K_RETURN, node);
         self.exit_path_span(x, m, 0, 0, 0, 0, true, point, at, usa, usb);
         self.terminate(mir.T_RETURN, NONE, NONE);
     }
 
     fn f_return(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let s = self.f_n.as_slice()[top] as usize;
+        let s = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(s);
-        if self.f_ph.as_slice()[top] == 0 && ks.len() > 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+        if self.f.as_slice()[top].ph == 0 && ks.len() > 0 {
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, self.base + ks[0] as usize);
             return;
         }
@@ -726,8 +717,8 @@ impl mb.Builder {
     // An expression: its form's value, the coercion made at it, and the end of the path when
     // its type is `never`. A closed path gives a value that never comes.
     fn f_expr(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
+        let n = self.f.as_slice()[top].n as usize;
+        if self.f.as_slice()[top].ph == 0 {
             if !self.open() {
                 self.pop_frame();
                 self.value(mb.V_NEVER, 0, 0, 0, NONE);
@@ -741,7 +732,7 @@ impl mb.Builder {
                 return;
             }
             self.depth = self.depth + 1;
-            self.f_ph.as_mut_slice()[top] = 1;
+            self.f.as_mut_slice()[top].ph = 1;
             self.enter_expr(x, m, n);
             return;
         }
@@ -761,16 +752,16 @@ impl mb.Builder {
     // A value `if`: the condition read, a temporary of the node, each branch a statement of
     // its own that assigns it.
     fn f_if_expr(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
-        let ph = self.f_ph.as_slice()[top];
+        let ph = self.f.as_slice()[top].ph;
         if ks.len() < 3 {
             self.unknown(mir.Q_FORM);
             return;
         }
         let c = self.base + ks[0] as usize;
         if ph == 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, c);
             return;
         }
@@ -790,17 +781,17 @@ impl mb.Builder {
             self.switch_to(b0);
             let e = self.base + ks[1] as usize;
             let _ = self.open_stmt(x, e);
-            self.f_ph.as_mut_slice()[top] = 2;
-            self.f_a.as_mut_slice()[top] = t;
-            self.f_b.as_mut_slice()[top] = b0;
+            self.f.as_mut_slice()[top].ph = 2;
+            self.f.as_mut_slice()[top].a = t;
+            self.f.as_mut_slice()[top].b = b0;
             self.frame(mb.F_EXPR, e);
             return;
         }
-        let t = self.f_a.as_slice()[top];
-        let b0 = self.f_b.as_slice()[top];
+        let t = self.f.as_slice()[top].a;
+        let b0 = self.f.as_slice()[top].b;
         let e = self.base + ks[(ph - 1) as usize] as usize;
         if self.operand(x, m, e, true) {
-            let _ = self.assign(m, e as% u32, t, 0, 0, ty, true, mir.RV_USE, 1);
+            let _ = self.assign(e as% u32, t, 0, 0, ty, true, mir.RV_USE, 1);
         }
         // every statement opened inside the branch is closed: the innermost open is the branch
         let os = self.os_node.len();
@@ -809,17 +800,17 @@ impl mb.Builder {
             return;
         }
         self.end_stmt_temps(x, m, (os - 1) as% u32);
-        if self.open() { self.f_c.as_mut_slice()[top] = 1; }
+        if self.open() { self.f.as_mut_slice()[top].c = 1; }
         self.goto(b0 + 2);
         if ph == 2 {
             self.switch_to(b0 + 1);
             let e2 = self.base + ks[2] as usize;
             let _ = self.open_stmt(x, e2);
-            self.f_ph.as_mut_slice()[top] = 3;
+            self.f.as_mut_slice()[top].ph = 3;
             self.frame(mb.F_EXPR, e2);
             return;
         }
-        let reached = self.f_c.as_slice()[top] == 1;
+        let reached = self.f.as_slice()[top].c == 1;
         self.pop_frame();
         self.switch_to(b0 + 2);
         if !reached {
@@ -834,34 +825,34 @@ impl mb.Builder {
     // A comparison or range: the operands read left to right, each where it stands; a value
     // without origins.
     fn f_pure(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
-        let mut i = self.f_ph.as_slice()[top] as usize;
-        if self.f_b.as_slice()[top] == 1 {
-            self.f_b.as_mut_slice()[top] = 0;
+        let mut i = self.f.as_slice()[top].ph as usize;
+        if self.f.as_slice()[top].b == 1 {
+            self.f.as_mut_slice()[top].b = 0;
             let c = self.base + ks[i - 1] as usize;
             if !self.operand(x, m, c, false) {
-                let k = self.f_a.as_slice()[top] as usize;
+                let k = self.f.as_slice()[top].a as usize;
                 self.pop_frame();
                 self.drop_pending(k);
                 self.value(mb.V_NEVER, 0, 0, 0, NONE);
                 return;
             }
-            let k = self.f_a.as_slice()[top] + 1;
-            self.f_a.as_mut_slice()[top] = k;
+            let k = self.f.as_slice()[top].a + 1;
+            self.f.as_mut_slice()[top].a = k;
         }
         // operator and open-end (`a..`) children hold no operand
         while i < ks.len() && is_no_operand(consteval.kind(x.tree, self.base + ks[i] as usize)) {
             i = i + 1;
         }
         if i < ks.len() {
-            if self.f_a.as_slice()[top] > 0 { self.hold(x, m, self.last_tok(x, n)); }
-            self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
-            self.f_b.as_mut_slice()[top] = 1;
+            if self.f.as_slice()[top].a > 0 { self.hold(x, m, self.last_tok(x, n)); }
+            self.f.as_mut_slice()[top].ph = (i + 1) as% u32;
+            self.f.as_mut_slice()[top].b = 1;
             self.frame(mb.F_EXPR, self.base + ks[i] as usize);
             return;
         }
-        let k = self.f_a.as_slice()[top] as usize;
+        let k = self.f.as_slice()[top].a as usize;
         self.pop_frame();
         let _ = self.put_temp(x, m, mir.RV_PURE, k, x.nty[n], n);
     }
@@ -869,15 +860,15 @@ impl mb.Builder {
     // A binary operator chain: the operands are copies read left to right, the left one where
     // it stands; from the second operator on it is the temporary of the one before.
     fn f_binary(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
         let ty = x.nty[n];
-        if self.f_ph.as_slice()[top] == 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+        if self.f.as_slice()[top].ph == 0 {
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, self.base + ks[0] as usize);
             return;
         }
-        let j = self.f_a.as_slice()[top] as usize;
+        let j = self.f.as_slice()[top].a as usize;
         let c = self.base + ks[j] as usize;
         if !self.operand(x, m, c, false) {
             self.pop_frame();
@@ -891,21 +882,21 @@ impl mb.Builder {
             if !ok { return; }
             let s = self.put_temp(x, m, rv, 2, ty, n);
             if s != NONE && rv == mir.RV_CALL {
-                self.stm.x.as_mut_slice()[s as usize] = optok;
-                self.stm.aux.as_mut_slice()[s as usize] = op_row;
+                self.stm.as_mut_slice()[s as usize].x = optok;
+                self.stm.as_mut_slice()[s as usize].aux = op_row;
             }
-            let i = self.v_tag.len() - 1;
-            if self.v_tag.as_slice()[i] != mb.V_PLACE {
+            let i = self.v.len() - 1;
+            if self.v.as_slice()[i].tag != mb.V_PLACE {
                 self.pop_frame();
                 return;
             }
-            let t = self.v_local.as_slice()[i];
+            let t = self.v.as_slice()[i].local;
             self.pop_value();
             self.op_of_place(x, m, t, 0, 0, ty, n as% u32, false);
         }
         if j + 1 < ks.len() {
             self.hold(x, m, self.last_tok(x, n));
-            self.f_a.as_mut_slice()[top] = (j + 1) as% u32;
+            self.f.as_mut_slice()[top].a = (j + 1) as% u32;
             self.frame(mb.F_EXPR, self.base + ks[j + 1] as usize);
             return;
         }
@@ -915,24 +906,24 @@ impl mb.Builder {
 
     // `a && b`, `a || b`: each operand decides a branch and is read before its block ends.
     fn f_logic(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
-        if self.f_ph.as_slice()[top] == 0 {
+        if self.f.as_slice()[top].ph == 0 {
             let join = self.new_block();
-            self.f_ph.as_mut_slice()[top] = 1;
-            self.f_a.as_mut_slice()[top] = join;
+            self.f.as_mut_slice()[top].ph = 1;
+            self.f.as_mut_slice()[top].a = join;
             self.frame(mb.F_EXPR, self.base + ks[0] as usize);
             return;
         }
-        let join = self.f_a.as_slice()[top];
-        let i = self.f_b.as_slice()[top] as usize;
+        let join = self.f.as_slice()[top].a;
+        let i = self.f.as_slice()[top].b as usize;
         let _ = self.read_here(x, m, self.base + ks[i] as usize);
         if self.open() {
             if i + 1 < ks.len() {
                 let nx = self.new_block();
                 self.terminate(mir.T_BRANCH, nx, join);
                 self.switch_to(nx);
-                self.f_b.as_mut_slice()[top] = (i + 1) as% u32;
+                self.f.as_mut_slice()[top].b = (i + 1) as% u32;
                 self.frame(mb.F_EXPR, self.base + ks[i + 1] as usize);
                 return;
             }
@@ -946,30 +937,30 @@ impl mb.Builder {
     // A cast: a use of the operand when the result can hold borrows or is not Copy, else a
     // value without origins.
     fn f_cast(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let first = self.base + x.tree.kids.row(n)[0] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+        if self.f.as_slice()[top].ph == 0 {
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, first);
             return;
         }
         self.pop_frame();
         let ty = x.nty[n];
         let tab = &x.sg.cx.tab;
-        let i = self.v_tag.len() - 1;
+        let i = self.v.len() - 1;
         let (ok, first_ptr, any_mut) = cast_chain_info(x, self.base, self.it, n, ty);
         if !ok {
             self.unknown(mir.Q_TYPE);
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return;
         }
-        if self.v_tag.as_slice()[i] == mb.V_PLACE && first_ptr {
+        if self.v.as_slice()[i].tag == mb.V_PLACE && first_ptr {
             // a non-temporary `&mut T` place whose first cast step targets a raw pointer is a
             // reborrow unless it reaches `&` with no `*mut` step
-            let pt = self.v_ty.as_slice()[i];
-            let fresh = self.v_pn.as_slice()[i] == 0 && self.is_temp(m, self.v_local.as_slice()[i]);
+            let pt = self.v.as_slice()[i].ty;
+            let fresh = self.v.as_slice()[i].pn == 0 && self.is_temp(m, self.v.as_slice()[i].local);
             if is_ty(pt) && tab.tag_of(pt) == types.TK_REF && tab.a_of(pt) == 1 && !fresh {
-                let shared = self.shared_behind(m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i]);
+                let shared = self.shared_behind(m, self.v.as_slice()[i].local, self.v.as_slice()[i].plo, self.v.as_slice()[i].pn);
                 if any_mut || !shared {
                     self.cast_ptr(x, m, n);
                     return;
@@ -1009,11 +1000,11 @@ impl mb.Builder {
 
     // `-e`, `!e`, `~e`: the operand a copy, a value without origins.
     fn f_unary(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
         let c = self.base + ks[ks.len() - 1] as usize;
-        if self.f_ph.as_slice()[top] == 0 {
-            self.f_ph.as_mut_slice()[top] = 1;
+        if self.f.as_slice()[top].ph == 0 {
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, c);
             return;
         }
@@ -1027,8 +1018,8 @@ impl mb.Builder {
         if !ok { return; }
         let s = self.put_temp(x, m, rv, 1, x.nty[n], n);
         if s != NONE && rv == mir.RV_CALL {
-            self.stm.x.as_mut_slice()[s as usize] = optok;
-            self.stm.aux.as_mut_slice()[s as usize] = op_row;
+            self.stm.as_mut_slice()[s as usize].x = optok;
+            self.stm.as_mut_slice()[s as usize].aux = op_row;
         }
     }
 
@@ -1076,20 +1067,20 @@ impl mb.Builder {
     // the value of row n, made as `mode` says (row: the target row of a call or literal).
     pub fn operands(&mut self, n: usize, list: usize, count: usize, mode: u32, row: u32) {
         self.frame(mb.F_OPNDS, n);
-        let top = self.f_op.len() - 1;
-        self.f_a.as_mut_slice()[top] = list as% u32;
-        self.f_b.as_mut_slice()[top] = count as% u32 | (mode << 24);
-        self.f_c.as_mut_slice()[top] = row;
+        let top = self.f.len() - 1;
+        self.f.as_mut_slice()[top].a = list as% u32;
+        self.f.as_mut_slice()[top].b = count as% u32 | (mode << 24);
+        self.f.as_mut_slice()[top].c = row;
     }
 
     // Operands in order: each takes its value where it is evaluated (the one before is held
     // until the next is evaluated), then the statement that takes them all.
     fn f_opnds(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
-        let list = self.f_a.as_slice()[top] as usize;
-        let count = (self.f_b.as_slice()[top] & 0xff_ffff) as usize;
-        let mode = self.f_b.as_slice()[top] >> 24;
-        let ph = self.f_ph.as_slice()[top];
+        let n = self.f.as_slice()[top].n as usize;
+        let list = self.f.as_slice()[top].a as usize;
+        let count = (self.f.as_slice()[top].b & 0xff_ffff) as usize;
+        let mode = self.f.as_slice()[top].b >> 24;
+        let ph = self.f.as_slice()[top].ph;
         let mut i = (ph / 2) as usize;
         if ph % 2 == 1 {
             let c = self.base + x.tree.kids.row(list)[i] as usize;
@@ -1102,12 +1093,12 @@ impl mb.Builder {
             i = i + 1;
         }
         if i < count {
-            if i > 0 { self.hold(x, m, opnds_end(x, n, list, mode, self.f_c.as_slice()[top])); }
-            self.f_ph.as_mut_slice()[top] = (2 * i + 1) as% u32;
+            if i > 0 { self.hold(x, m, opnds_end(x, n, list, mode, self.f.as_slice()[top].c)); }
+            self.f.as_mut_slice()[top].ph = (2 * i + 1) as% u32;
             self.frame(mb.F_EXPR, self.base + x.tree.kids.row(list)[i] as usize);
             return;
         }
-        let row = self.f_c.as_slice()[top];
+        let row = self.f.as_slice()[top].c;
         self.pop_frame();
         if mode == OM_AGG {
             let _ = self.put_temp(x, m, mir.RV_AGG, count, x.nty[n], n);
@@ -1133,9 +1124,9 @@ impl mb.Builder {
     // The temporary on top of the value stack, made by a step of the chain of row n, holds the
     // chain up to the step's last token `end`.
     fn name_step(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, end: u32) {
-        let i = self.v_tag.len() - 1;
-        if self.v_tag.as_slice()[i] != mb.V_PLACE { return; }
-        let l = self.v_local.as_slice()[i];
+        let i = self.v.len() - 1;
+        if self.v.as_slice()[i].tag != mb.V_PLACE { return; }
+        let l = self.v.as_slice()[i].local;
         self.diag.set_local_span(self.body, l, x.tree.tok.as_slice()[n], end);
         let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
         m.l_mfrom.as_mut_slice()[row] = x.tree.tok.as_slice()[n];
@@ -1159,7 +1150,7 @@ impl mb.Builder {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return;
         }
-        let first = self.p_mode.len() - k;
+        let first = self.p.len() - k;
         self.tmp.clear();
         let mut nf: u32 = 0;
         let rf = x.sg.rfrom.row(decl);
@@ -1167,7 +1158,7 @@ impl mb.Builder {
         if is_ty(ret) && (rf.len() > 0 || is_kl) && self.ref_like(x, ret) {
             if is_kl {
                 for j in 2..k {
-                    if self.p_mode.as_slice()[first + j] != mir.O_CONST && self.ref_like(x, self.p_ty.as_slice()[first + j]) {
+                    if self.p.as_slice()[first + j].mode != mir.O_CONST && self.ref_like(x, self.p.as_slice()[first + j].ty) {
                         self.tmp.push((j as% u32) << 1);
                         nf = nf + 1;
                     }
@@ -1198,11 +1189,11 @@ impl mb.Builder {
                 let target = (pf[j] >> 33) as usize;
                 let source = ((pf[j] >> 1) & 0xffff_ffff) as usize;
                 if target >= k || source >= k { continue; }
-                if self.p_mode.as_slice()[first + target] == mir.O_CONST || self.p_mode.as_slice()[first + source] == mir.O_CONST { continue; }
-                let tt = self.p_ty.as_slice()[first + target];
+                if self.p.as_slice()[first + target].mode == mir.O_CONST || self.p.as_slice()[first + source].mode == mir.O_CONST { continue; }
+                let tt = self.p.as_slice()[first + target].ty;
                 let mut into = !is_ty(tt);
                 if is_ty(tt) && (x.sg.cx.tab.tag_of(tt) == types.TK_REF || x.sg.cx.tab.tag_of(tt) == types.TK_PTR) { into = self.ref_like(x, x.sg.cx.tab.b_of(tt)); }
-                if !self.ref_like(x, self.p_ty.as_slice()[first + source]) { continue; }
+                if !self.ref_like(x, self.p.as_slice()[first + source].ty) { continue; }
                 self.tmp.push((target as% u32) << 1 | (if into then 1u32 else 0u32));
                 self.tmp.push((source as% u32) << 1 | (pf[j] & 1) as% u32);
                 ns = ns + 1;
@@ -1211,15 +1202,15 @@ impl mb.Builder {
         let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
         if s != NONE {
             let si = s as usize;
-            self.stm.x.as_mut_slice()[si] = paren;
-            self.stm.aux.as_mut_slice()[si] = row as% u32;
+            self.stm.as_mut_slice()[si].x = paren;
+            self.stm.as_mut_slice()[si].aux = row as% u32;
             if nf > 0 {
-                let f = self.stm.flags.as_slice()[si];
-                self.stm.flags.as_mut_slice()[si] = f | mir.SF_NAMED;
+                let f = self.stm.as_slice()[si].flags;
+                self.stm.as_mut_slice()[si].flags = f | mir.SF_NAMED;
             }
-            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
-            self.stm.nf.as_mut_slice()[si] = nf;
-            self.stm.ns.as_mut_slice()[si] = ns;
+            self.stm.as_mut_slice()[si].w_lo = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.as_mut_slice()[si].nf = nf;
+            self.stm.as_mut_slice()[si].ns = ns;
             m.words.extend_from_slice(self.tmp.as_slice());
         }
         if end != NONE { self.name_step(x, m, n, end); }
@@ -1254,15 +1245,15 @@ impl mb.Builder {
         let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
         if s != NONE {
             let si = s as usize;
-            self.stm.x.as_mut_slice()[si] = paren;
-            self.stm.aux.as_mut_slice()[si] = row as% u32;
+            self.stm.as_mut_slice()[si].x = paren;
+            self.stm.as_mut_slice()[si].aux = row as% u32;
             if nf > 0 {
-                let f = self.stm.flags.as_slice()[si];
-                self.stm.flags.as_mut_slice()[si] = f | mir.SF_NAMED;
+                let f = self.stm.as_slice()[si].flags;
+                self.stm.as_mut_slice()[si].flags = f | mir.SF_NAMED;
             }
-            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
-            self.stm.nf.as_mut_slice()[si] = nf;
-            self.stm.ns.as_mut_slice()[si] = 0;
+            self.stm.as_mut_slice()[si].w_lo = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.as_mut_slice()[si].nf = nf;
+            self.stm.as_mut_slice()[si].ns = 0;
             m.words.extend_from_slice(self.tmp.as_slice());
         }
         if end != NONE { self.name_step(x, m, n, end); }

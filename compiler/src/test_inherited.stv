@@ -1,0 +1,284 @@
+import bkinds;
+import callgraph;
+import captures;
+import decls;
+import diag;
+import diag_out;
+import dump;
+import gates;
+import generated.node_kinds;
+import inherited;
+import kinds;
+import lw;
+import lw_known;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import text;
+import typeck;
+import wide_reach;
+import ir.bytes;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = callgraph.NONE;
+const TARGET: &str = "x86_64-linux-v2";
+const CORE: &str = "pub trait Copy {}\npub trait Drop { fn drop(&mut self); }\npub enum Option<T> { None, Some(T) }\nimpl<T: Copy> Copy for Option<T> {}\n";
+
+struct Env {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    bk: Option<bkinds.BKinds>,
+    m: mir.Mir,
+    cg: callgraph.Graph,
+}
+
+fn env(main_src: &str, side: &str) -> Env {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    if side.len() > 0 { k.file(mp, "aside", side); }
+    k.file(mp, "main", main_src);
+    k.file(sp, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes(TARGET)));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    return Env.{ o: o, sg: sg, tc: tc, st: st, cp: cp, bk: Option.Some(bk), m: m, cg: cg };
+}
+
+fn fns(e: &Env) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for d in 0..e.o.ds.decls() {
+        let k = e.o.ds.kind.as_slice()[d];
+        if (k != decls.DK_FN && k != decls.DK_METHOD) || e.tc.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 { continue; }
+        let sc = sigs.scope_of(&e.sg.cx, &e.o.ds, d as% u32, NONE);
+        if sc.par_lo == sc.par_hi && sc.own_lo == sc.own_hi { out.push(d as% u32); }
+    }
+    return out;
+}
+
+fn flags(e: &Env, bodies: &[u32]) -> vec.Vec<bool> {
+    let hot = wide_reach.hot_types(&e.sg.cx.tab, &e.tc.tq.sh, 128);
+    return wide_reach.hot_bodies(&e.tc, &e.sg, &e.o.ds, &e.o.tree, &hot, bodies, 0);
+}
+
+fn name_of(e: &Env, d: u32) -> string.String {
+    return text.string_of(e.o.nm.tab.text(e.o.ds.name.as_slice()[d as usize] as usize));
+}
+
+const BODIES: &str = "struct Cell<T> { v: T, n: u32 }\nstruct List<T> { v: T, next: *mut List<T> }\nstruct Node { next: *mut Node, v: f32x8 }\nstruct Thin { next: *mut Thin, n: u32 }\nenum Shape { Dot, Wide(f32x8), Text(u32) }\nfn cool_plain(x: u32) -> u32 { return x + 1; }\nfn cool_narrow(x: f32x4) -> f32x4 { return x + x; }\nfn cool_thin(p: *mut Thin) -> u32 { return 0; }\nfn cool_list(p: *mut List<f32x4>) -> u32 { return 0; }\nfn cool_calls() -> u32 { return hot_ref(); }\nfn hot_param(p: &f32x8) -> u32 { return 1; }\nfn hot_ref() -> u32 { let v = f32x8.splat(1.0); let r = &v; return 1; }\nfn hot_array() -> u32 { let a = [f32x8.splat(1.0); 2]; return 1; }\nfn hot_field() -> u32 { let c = Cell::<f32x8>.{ v: f32x8.splat(1.0), n: 3 }; return c.n; }\nfn hot_match(s: &Shape) -> u32 { match s { Shape.Wide(v) => { return 1; } _ => { return 2; } } }\nfn hot_closure() -> u32 { let f = fn() -> f32x8 { return f32x8.splat(1.0); }; return 1; }\nfn hot_node(p: *mut Node) -> u32 { return 0; }\nfn hot_list(p: *mut List<f32x8>) -> u32 { return 0; }\nfn unsure(x: u32) -> u32 { return x; }\nfn main() -> i32 { return 0; }\n";
+
+test fn a_body_without_the_flag_holds_nothing_wide_and_nothing_unknown() {
+    let mut e = env(BODIES, "");
+    let bodies = fns(&e);
+    let mut d_unsure = NONE;
+    let first = flags(&e, bodies.as_slice());
+    for i in 0..bodies.len() {
+        let d = bodies.as_slice()[i];
+        let name = name_of(&e, d);
+        if name.as_str().eq("unsure") { d_unsure = d; }
+        debug.assert(first.as_slice()[i] == name.as_str().starts_with("hot_"), f"flag of {name}".as_str());
+    }
+    debug.assert(d_unsure != NONE, "found the fn to spoil");
+    let base = e.o.tree.item_node.as_slice()[e.o.ds.item.as_slice()[d_unsure as usize] as usize] as usize;
+    let g = base + e.o.ds.node.as_slice()[d_unsure as usize] as usize;
+    let mut spoiled = false;
+    for r in g - e.o.tree.size.as_slice()[g] as usize..g {
+        if e.o.tree.kind.as_slice()[r] != node_kinds.KIND_PARAM { continue; }
+        e.tc.loc.as_mut_slice()[r] = tc_rows.UNK;
+        spoiled = true;
+    }
+    debug.assert(spoiled, "a param of an unknown type");
+    let after = flags(&e, bodies.as_slice());
+    let kn = lw_known.build(&e.o.fl, &e.o.md, &e.o.ds, &e.o.nm, &e.tc);
+    let bk = mem.replace(&mut e.bk, Option.None).unwrap();
+    let mut lo = lw.new(tc_traits.new(&e.sg, &e.o.ds, &e.o.fl, &e.o.md, &e.o.nm), bk, &e.o.ds, e.sg.cx.tab.len());
+    lo.adopt(&mut e.sg.cx.tab);
+    let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &kn, x86: true, target: bytes.target_row(mem.str_bytes(TARGET)), base: sigs.baseline(mem.str_bytes(TARGET)) };
+    for i in 0..bodies.len() {
+        let d = bodies.as_slice()[i];
+        if d == d_unsure { debug.assert(after.as_slice()[i], "an unknown type sets the flag"); }
+        if after.as_slice()[i] { continue; }
+        let (known, bits) = lo.held_bits(&x, d);
+        let (ok, at, _, _, _) = lo.held_first(&x, d, 128);
+        debug.assert(known && bits <= 128 && ok && at == NONE, "no flag: nothing wide, nothing unknown");
+    }
+}
+
+test fn a_type_without_the_flag_reaches_no_wide_vector() {
+    let e = env(BODIES, "");
+    let tab = &e.sg.cx.tab;
+    let hot = wide_reach.hot_types(tab, &e.tc.tq.sh, 128);
+    let mut n_hot: usize = 0;
+    for t in 0..tab.len() {
+        if hot.has(t as% u32) {
+            n_hot = n_hot + 1;
+            continue;
+        }
+        let (w, _) = gates.wide_part(tab, t as% u32, 128);
+        debug.assert(w == NONE, "a wide vector is reached only by flagged types");
+    }
+    debug.assert(n_hot > 0 && n_hot < tab.len(), "some types are flagged, not all");
+    debug.assert(!hot.has(NONE) && !hot.has(types.ERR) && hot.has(tc_rows.UNK) && hot.has(tab.len() as% u32), "no type, a type with an error, an unknown type, a type made later");
+}
+
+test fn split_scan_equals_one_body_at_a_time() {
+    let mut src = string.String.new();
+    for i in 0..500usize {
+        let v = if i % 37 == 5 then "let v = f32x8.splat(1.0);" else "let v = f32x4.splat(1.0);";
+        src.push_str(f"fn f{i}(a: u32) -> u32 \{ {v} let b = a * 3 + 1; let c = b ^ (a + 7); let d = (b + c) * (c + a); return d - b; }\n".as_str());
+    }
+    src.push_str("fn huge(a: u32) -> u32 {\n    let mut b = a;\n");
+    for i in 0..3000usize {
+        src.push_str("    b = b ^ (a + 7);\n");
+    }
+    src.push_str("    let v = f32x8.splat(1.0);\n    return b;\n}\nfn main() -> i32 { return 0; }\n");
+    let e = env(src.as_str(), "");
+    let bodies = fns(&e);
+    let all = flags(&e, bodies.as_slice());
+    let mut rows: usize = 0;
+    let mut n_hot: usize = 0;
+    for i in 0..bodies.len() {
+        let d = bodies.as_slice()[i] as usize;
+        let base = e.o.tree.item_node.as_slice()[e.o.ds.item.as_slice()[d] as usize] as usize;
+        rows = rows + e.o.tree.size.as_slice()[base + e.o.ds.node.as_slice()[d] as usize] as usize;
+        if all.as_slice()[i] { n_hot = n_hot + 1; }
+    }
+    debug.assert(rows > 40000 && all.len() == 502 && n_hot == 15, "large enough to be split, every 37th body and the huge one flagged");
+    let hot = wide_reach.hot_types(&e.sg.cx.tab, &e.tc.tq.sh, 128);
+    for i in 0..bodies.len() {
+        let one = wide_reach.hot_bodies(&e.tc, &e.sg, &e.o.ds, &e.o.tree, &hot, &bodies.as_slice()[i..i + 1], 0);
+        debug.assert(one.len() == 1 && one.as_slice()[0] == all.as_slice()[i], "the same flag alone and in the split scan");
+    }
+    let jobs = [1usize, 3, 16, 1000];
+    for j in 0..jobs.len() {
+        let split = wide_reach.hot_bodies(&e.tc, &e.sg, &e.o.ds, &e.o.tree, &hot, bodies.as_slice(), jobs[j]);
+        debug.assert(split.as_slice().eq(all.as_slice()), "the same flags in any number of runs");
+    }
+    let empty = wide_reach.hot_bodies(&e.tc, &e.sg, &e.o.ds, &e.o.tree, &hot, &bodies.as_slice()[0..0], 0);
+    debug.assert(empty.len() == 0, "no body, no flag");
+}
+
+test fn long_chains_and_cycles_of_types_are_decided() {
+    let mut src = string.String.new();
+    src.push_str("struct Wide0 { v: f32x8 }\nstruct Cool0 { v: f32x4 }\nstruct Ring0 { next: *mut Ring39, v: u32 }\nstruct Hoop0 { next: *mut Hoop39, v: f32x8 }\nstruct Grow<T> { next: *mut Grow<(T, T)>, v: T }\n");
+    for i in 1..200usize {
+        let p = i - 1;
+        src.push_str(f"struct Wide{i} \{ v: Wide{p}, n: u32 }\nstruct Cool{i} \{ v: Cool{p}, n: u32 }\n".as_str());
+        if i < 40 { src.push_str(f"struct Ring{i} \{ next: *mut Ring{p} }\nstruct Hoop{i} \{ next: *mut Hoop{p} }\n".as_str()); }
+    }
+    src.push_str("fn cool_chain(p: *mut Cool199) -> u32 { return 0; }\nfn hot_chain(p: *mut Wide199) -> u32 { return 0; }\nfn cool_ring(p: *mut Ring20) -> u32 { return 0; }\nfn hot_hoop(p: *mut Hoop20) -> u32 { return 0; }\nfn hot_grow(p: *mut Grow<u32>) -> u32 { return 0; }\nfn main() -> i32 { return 0; }\n");
+    let e = env(src.as_str(), "");
+    let bodies = fns(&e);
+    debug.assert(bodies.len() == 6, "every body is checked");
+    let flag = flags(&e, bodies.as_slice());
+    for i in 0..bodies.len() {
+        let name = name_of(&e, bodies.as_slice()[i]);
+        debug.assert(flag.as_slice()[i] == name.as_str().starts_with("hot_"), f"flag of {name}".as_str());
+    }
+}
+
+fn quiet(e: &Env) -> bool {
+    let hot = wide_reach.hot_types(&e.sg.cx.tab, &e.tc.tq.sh, 128);
+    return inherited.is_quiet(&e.cg, &e.tc, &e.sg, &e.o.ds, &e.o.tree, &hot);
+}
+
+test fn a_program_is_quiet_only_when_its_graph_is_whole_and_its_types_are_low() {
+    let mut e = env("fn hold<T>(x: T) -> u32 { return 1; }\nfn main() -> i32 { let n = hold::<u32>(1); return 0; }\n", "");
+    debug.assert(quiet(&e), "one instance of a narrow type");
+    debug.assert(!quiet(&env("fn hold<T>(x: T) -> u32 { return 1; }\nfn main() -> i32 { let n = hold::<f32x8>(f32x8.splat(1.0)); return 0; }\n", "")), "an instance of a wide type");
+    e.cg.capped = true;
+    debug.assert(!quiet(&e), "a cut graph");
+    e.cg.capped = false;
+    e.cg.unresolved = true;
+    debug.assert(!quiet(&e), "a call not resolved");
+    e.cg.unresolved = false;
+    e.cg.lacks = true;
+    debug.assert(!quiet(&e), "a graph that lacks a node");
+    e.cg.lacks = false;
+    e.cg.unplaced = true;
+    debug.assert(!quiet(&e), "a drop without a place");
+    e.cg.unplaced = false;
+    e.cg.refused.push(0);
+    debug.assert(!quiet(&e), "a refused instance");
+    e.cg.refused.clear();
+    let v = e.cg.nodes() - 1;
+    e.cg.open.as_mut_slice()[v] = true;
+    debug.assert(!quiet(&e), "an open node");
+    e.cg.open.as_mut_slice()[v] = false;
+    debug.assert(quiet(&e), "as at first");
+    let mut t: u32 = 0;
+    for _ in 0..types.MAX_HEIGHT / 2 + 1 {
+        e.sg.cx.tab.begin();
+        e.sg.cx.tab.push(t);
+        t = e.sg.cx.tab.intern(types.TK_TUPLE, 0, 0);
+    }
+    debug.assert(!quiet(&e), "a type whose substitution may be refused");
+}
+
+struct Said {
+    refused: bool,
+    n: usize,
+    text: vec.Vec<u8>,
+}
+
+fn said(main_src: &str, side: &str, ask_all: bool) -> Said {
+    let mut e = env(main_src, side);
+    debug.assert(!e.cg.capped && !e.cg.unresolved && !e.cg.lacks && !e.cg.unplaced, "the graph is whole");
+    e.cg.lacks = ask_all;
+    let mut d = diag.Diags.new();
+    let refused = inherited.check(&mut d, &mut e.bk, &e.cg, &mut e.sg, &e.o.ds, &e.o.fl, &e.o.md, &e.o.nm, &e.o.lx, &e.o.set, &e.o.toks, &e.o.cut, &e.o.tree, &mut e.tc, &e.st, &e.cp, &e.m, true, bytes.target_row(mem.str_bytes(TARGET)), sigs.baseline(mem.str_bytes(TARGET)));
+    debug.assert(e.bk.is_some(), "the kinds are given back");
+    let ft = diag_out.file_table(&e.o.fl, "");
+    let rows = d.order(ft.rank.as_slice());
+    return Said.{ refused: refused, n: rows.len(), text: diag_out.render(&d, rows.as_slice(), &ft, &e.o.set, true) };
+}
+
+fn same_both_ways(main_src: &str, side: &str, n: usize, refused: bool) {
+    let a = said(main_src, side, false);
+    let b = said(main_src, side, true);
+    let shown = text.string_of(a.text.as_slice());
+    let got = a.n;
+    debug.assert(a.n == n && a.refused == refused, f"{got} reports: {shown}".as_str());
+    debug.assert(b.n == a.n && b.refused == a.refused && b.text.as_slice().eq(a.text.as_slice()), "the same reports, in the same order, when every caller is asked");
+}
+
+const TOOLS: &str = "fn holds<T>() -> usize { let o: Option<T> = Option.None; return 1; }\nfn twice<T: Copy>(x: T) -> (T, T) { return (x, x); }\nfn pair<A, B>() -> usize { let a: Option<A> = Option.None; let b: Option<B> = Option.None; return 1; }\nstruct Own<T> { n: usize, p: *mut T }\nimpl<T> Drop for Own<T> { fn drop(&mut self) { unsafe(\"t\") { let v = self.p.read(); } } }\nfn own<T>() -> Own<T> { return Own::<T>.{ n: 0, p: 0usize as *mut T }; }\n";
+
+test fn reports_do_not_depend_on_which_callers_are_asked() {
+    let none = f"{TOOLS}struct Kept \{ v: f32x32 }\nfn main() -> i32 \{ return 0; }\n";
+    same_both_ways(none.as_str(), "", 0, false);
+    let quiet = f"{TOOLS}struct Kept \{ v: f32x32 }\nfn main() -> i32 \{ let n = holds::<f32x4>(); let w = own::<u32>(); return 0; }\n";
+    same_both_ways(quiet.as_str(), "", 0, false);
+    let one = f"{TOOLS}fn main() -> i32 \{ let n = holds::<f32x32>(); return 0; }\n";
+    same_both_ways(one.as_str(), "", 1, false);
+    let held = f"{TOOLS}fn main() -> i32 \{ let v = f32x32.splat(1.0); return 0; }\n";
+    same_both_ways(held.as_str(), "", 1, false);
+    let narrow = f"{TOOLS}fn wide() -> usize needs(avx2) \{ return holds::<f32x8>(); }\nfn main() -> i32 \{ return 0; }\n";
+    same_both_ways(narrow.as_str(), "", 0, false);
+    let side = "pub fn hold<T>() -> usize { let o: Option<T> = Option.None; return 1; }\npub fn away() -> usize { return hold::<f32x32>(); }\npub fn fine() -> usize { return hold::<u32>(); }\n";
+    let many = f"import aside;\n{TOOLS}fn first() -> usize \{ return holds::<f32x32>(); }\nfn second() -> usize \{ return holds::<f32x32>() + first(); }\nfn value() -> usize \{ let f = twice::<f32x32>; return 1; }\nfn drops() -> usize \{ let w = own::<f32x32>(); return w.n; }\nfn body() -> usize \{ let v = f32x32.splat(1.0); return 1; }\nfn main() -> i32 \{ let n = aside.away(); return 0; }\n";
+    same_both_ways(many.as_str(), side, 6, false);
+    let two = f"{TOOLS}fn main() -> i32 \{ let n = pair::<f32x32, f64x16>(); return 0; }\n";
+    same_both_ways(two.as_str(), "", 0, true);
+}

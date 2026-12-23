@@ -1,0 +1,91 @@
+import files;
+import source;
+import test_kit;
+import std.debug;
+import std.string;
+import std.vec;
+
+fn listed(paths: &[&str], n: usize) -> files.FileList {
+    let mut fl = files.FileList.empty();
+    for k in 0..n { fl.abs_path.push(string.String.from_str(test_kit.repo(paths[k % paths.len()]).as_str())); }
+    return fl;
+}
+
+test fn files_are_read_in_order() {
+    let names = ["std/vec.stv", "std", "std/no_such_file.stv", "std/mem.stv", "std/vec.stv"];
+    let none = source.read_all(&listed(&names, 0));
+    debug.assert(none.files() == 0 && none.file_off.as_slice().eq(&[0u64]) && none.bytes.len() == 0, "no files");
+    let set = source.read_all(&listed(&names, 5));
+    let want = [source.READ_OK, source.READ_IS_DIR, source.READ_NOT_FOUND, source.READ_OK, source.READ_OK];
+    debug.assert(set.read_err.as_slice().eq(&want), "how each file was read");
+    debug.assert(set.file(1).len() == 0 && set.file(2).len() == 0, "a file that cannot be read is empty");
+    debug.assert(set.file(0).len() > 1000 && set.file(3).len() > 1000 && set.file(0).eq(set.file(4)) && !set.file(0).eq(set.file(3)), "each file has its own bytes");
+    let one = source.read_all(&listed(&names[3..4], 1));
+    debug.assert(one.file(0).eq(set.file(3)) && one.bytes.len() == set.file(3).len(), "one file");
+}
+
+test fn cuts_cover_every_row_once() {
+    let weights = [5usize, 0, 0, 90, 1, 1, 1, 0, 40, 2];
+    let mut off = vec.Vec::<usize>.new();
+    off.push(0);
+    for k in 0usize..10 { off.push(off.as_slice()[k] + weights[k]); }
+    for n in 0..11usize {
+        for jobs in 1..14usize {
+            let c = source.cuts(n, jobs, fn(i: usize) -> usize { return off.as_slice()[i]; });
+            let cs = c.as_slice();
+            debug.assert(cs[0] == 0 && cs[cs.len() - 1] == n && cs.len() <= jobs + 1, "from the first row to the last");
+            for k in 1..cs.len() { debug.assert(cs[k - 1] < cs[k] || n == 0, "no empty range"); }
+            for k in 1..cs.len() - 1 {
+                let mut first = false;
+                for j in 1..jobs { first = first || (off.as_slice()[cs[k]] >= off.as_slice()[n] / jobs * j && off.as_slice()[cs[k] - 1] < off.as_slice()[n] / jobs * j); }
+                debug.assert(first, "a range starts at the first row that reaches a share");
+            }
+        }
+    }
+}
+
+struct Seg {
+    id: vec.Vec<u32>,
+    tag: vec.Vec<u8>,
+    end: vec.Vec<u32>,
+}
+
+fn joins(lens: &[usize]) {
+    let mut segs = vec.Vec::<Seg>.new();
+    let mut n: u32 = 0;
+    for k in 0..lens.len() {
+        let mut s = Seg.{ id: vec.Vec::<u32>.new(), tag: vec.Vec::<u8>.new(), end: vec.Vec::<u32>.new() };
+        for i in 0..lens[k] {
+            s.id.push(n);
+            s.tag.push(n as% u8);
+            if i % 3 == 2 || i + 1 == lens[k] { s.end.push(i as% u32 + 1); }
+            n = n + 1;
+        }
+        segs.push(s);
+    }
+    let ps = segs.as_mut_slice();
+    let mut rows: usize = 0;
+    for k in 0..ps.len() { rows = rows + ps[k].end.len(); }
+    let mut data = vec.Vec::<vec.Vec<u32>>.new();
+    for k in 0..ps.len() { data.push(vec.Vec::<u32>.from_slice(ps[k].id.as_slice())); }
+    let mut cols = [
+        source.Col.of_words(source.take(ps, fn(s: &mut Seg) -> &mut vec.Vec<u32> { return &mut s.id; })),
+        source.Col.of_bytes(source.take(ps, fn(s: &mut Seg) -> &mut vec.Vec<u8> { return &mut s.tag; })),
+        source.Col.of_rows(source.take(ps, fn(s: &mut Seg) -> &mut vec.Vec<u32> { return &mut s.end; }), data),
+    ];
+    source.join(&mut cols);
+    let ids = cols[0].words();
+    let tags = cols[1].bytes();
+    let table = cols[2].rows();
+    let mut same = ids.len() == n as usize && tags.len() == n as usize && table.data().eq(ids.as_slice()) && table.rows() == rows;
+    for i in 0..ids.len() { same = same && ids.as_slice()[i] as usize == i && tags.as_slice()[i] == i as% u8; }
+    for r in 0..table.rows() { same = same && table.row(r).len() > 0 && table.row(r).len() <= 3; }
+    debug.assert(same, "the parts of every column in order");
+}
+
+test fn columns_are_joined_in_part_order() {
+    joins(&[0usize]);
+    joins(&[7usize]);
+    joins(&[0usize, 5, 0, 1, 9, 0]);
+    joins(&[300_000usize, 0, 1, 250_000, 2, 100_000]);
+}

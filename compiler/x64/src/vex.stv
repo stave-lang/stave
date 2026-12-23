@@ -292,7 +292,7 @@ impl asm.Asm {
     pub fn popcnt(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
         if s.bits() == 8 { return Result.Err(asm.EncError.Invalid("popcnt has no 8-bit form")); }
         let rm = asm.rm_enc(src);
-        let _ = self.rm_xb(rm)?;
+        let _ = self.place(0, rm, 1)?;
         if s.bits() == 16 { self.put(0x66); }
         return self.enc(asm.Enc.{ pfx: Option.Some(0xf3u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0xb8), reg: dst.num(), rm: rm, trailing: 0 });
     }
@@ -314,7 +314,7 @@ impl asm.Asm {
     fn f3_count(&mut self, s: asm.Size, opc: u8, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
         if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("tzcnt / lzcnt need a 32- or 64-bit operand")); }
         let rm = asm.rm_enc(src);
-        let _ = self.rm_xb(rm)?;
+        let _ = self.place(0, rm, 1)?;
         self.enc(asm.Enc.{ pfx: Option.Some(0xf3u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, opc), reg: dst.num(), rm: rm, trailing: 0 })?;
         self.note(vex_ops.F_BMI2);
         return Result.Ok(());

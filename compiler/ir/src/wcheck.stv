@@ -7,12 +7,14 @@ import prims.col;
 import std.atomic;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 import types;
 import witness;
 
 const NONE: u32 = idx.NONE;
 const END: u32 = 0xffff_ffff;
+const MIN_PAR: usize = 64;
 const WONES: u64 = 0xffff_ffff_ffff_ffff;
 const WTOP: u64 = 0x8000_0000_0000_0000;
 
@@ -1055,17 +1057,26 @@ pub fn check_module(m: &model.Module, ws: &[witness.FnWitness]) -> Result<vec.Ve
         if (f as usize) < sum_of.len() { sum_of.as_mut_slice()[f as usize] = k as% u32; } else { for j in 0..k { if ws[j].func == f { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_REPEATED)); } } }
     }
     let set = next_set();
+    let sums = sum_of.as_slice();
+    let mut outs = vec.Vec::<Option<Result<witness.Checked, Rejected>>>.with_capacity(ws.len());
+    for _ in 0..ws.len() { outs.push(Option.None); }
+    if ws.len() < MIN_PAR {
+        for k in 0..ws.len() { outs.as_mut_slice()[k] = Option.Some(check_in(m, &ws[k], ws, sums, set)); }
+    } else {
+        thread.par_for_mut(outs.as_mut_slice(), fn(k: usize, o: &mut Option<Result<witness.Checked, Rejected>>) { *o = Option.Some(check_in(m, &ws[k], ws, sums, set)); });
+    }
     let mut ok = vec.Vec::<witness.Checked>.with_capacity(ws.len());
     let mut bad = Rejected.{ func: vec.Vec::<u32>.new(), inst: vec.Vec::<u32>.new(), edge: vec.Vec::<u32>.new(), why: vec.Vec::<u8>.new() };
     for k in 0..ws.len() {
-        match check_in(m, &ws[k], ws, sum_of.as_slice(), set) {
-            Result.Ok(c) => { ok.push(c); }
-            Result.Err(r) => {
+        match mem.replace(&mut outs.as_mut_slice()[k], Option.None) {
+            Option.Some(Result.Ok(c)) => { ok.push(c); }
+            Option.Some(Result.Err(r)) => {
                 bad.func.extend_from_slice(r.func.as_slice());
                 bad.inst.extend_from_slice(r.inst.as_slice());
                 bad.edge.extend_from_slice(r.edge.as_slice());
                 bad.why.extend_from_slice(r.why.as_slice());
             }
+            Option.None => { return Result.Err(one_rejected(ws[k].func, NONE, NONE, witness.RJ_SUMMARY)); }
         }
     }
     return if bad.func.len() == 0 then Result.Ok(ok) else Result.Err(bad);

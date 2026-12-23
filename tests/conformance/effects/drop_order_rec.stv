@@ -1,0 +1,35 @@
+//~ CHECK-ONLY
+struct P<T> {
+    x: T,
+    n: u32,
+}
+
+struct Q<T> {
+    x: T,
+    n: u32,
+}
+
+impl<T> Drop for P<T> {
+    rec fn drop(&mut self) {
+        if self.n > 0 { gp(self.n - 1); }
+    }
+}
+
+impl<T> Drop for Q<T> {
+    rec fn drop(&mut self) {
+        if self.n > 0 { gq(self.n - 1); }
+    }
+}
+
+rec fn gp(n: u32) {
+    let p = P.{ x: 1u16, n: n };
+}
+
+rec fn gq(n: u32) {
+    let p = Q.{ x: 1u16, n: n };
+}
+
+fn main() {
+    let q = P.{ x: 1u8, n: 0 };
+    let p = Q.{ x: 1u8, n: 0 };
+}

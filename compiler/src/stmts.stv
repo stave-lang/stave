@@ -27,13 +27,14 @@ import intern;
 import items;
 import lex;
 import modules;
-import prims.col;
 import prims.ragged;
 import prims.search;
 import prims.sort;
 import resolve;
+import source;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -91,6 +92,8 @@ pub struct Old {
 
 impl Copy for Old {}
 
+const JOB_ROWS: usize = 32768;
+
 pub struct Stmts {
     // per node row: the row of the statement holding it (a statement holds itself), NONE: none
     pub of: vec.Vec<u32>,
@@ -110,6 +113,19 @@ pub struct Stmts {
 }
 
 impl Stmts {
+    fn with_capacity(rows: usize) -> Stmts {
+        return Stmts.{
+            of: vec.Vec::<u32>.with_capacity(rows),
+            bound: vec.Vec::<u8>.with_capacity(rows),
+            fns: vec.Vec::<u32>.new(),
+            known: vec.Vec::<bool>.new(),
+            result: vec.Vec::<u32>.new(),
+            req: ragged.Ragged::<Check>.new(),
+            ens: ragged.Ragged::<Check>.new(),
+            olds: ragged.Ragged::<Old>.new(),
+        };
+    }
+
     // The kind of the statement a temporary made at row n ends with (`B_NONE`: no statement
     // holds n).
     pub fn bound_of(&self, n: u32) -> u8 {
@@ -121,10 +137,6 @@ impl Stmts {
     pub fn contract(&self, g: u32) -> u32 {
         let r = search.lower_bound(self.fns.as_slice(), g);
         return if r < self.fns.len() && self.fns.as_slice()[r] == g then r as% u32 else NONE;
-    }
-
-    fn mark(&mut self, n: usize, b: u8) {
-        self.bound.as_mut_slice()[n] = b;
     }
 
     // Adds the contract of row g (item base `base`), which has a clause among its children.
@@ -164,8 +176,24 @@ impl Stmts {
         self.olds.end_row();
     }
 
+    // The contracts mark children of clauses, of `&&`, and of argument lists, none of which
+    // `mark_below` marks, so the two sets of marks never meet.
+    fn mark_contract(&mut self, lo: usize) {
+        let c = self.fns.len() - 1;
+        let bound = self.bound.as_mut_slice();
+        let (req, ens, olds) = (self.req.row(c), self.ens.row(c), self.olds.row(c));
+        for j in 0..req.len() {
+            bound[req[j].node as usize - lo] = B_CHECK;
+        }
+        for j in 0..ens.len() {
+            bound[ens[j].node as usize - lo] = B_CHECK;
+        }
+        for j in 0..olds.len() {
+            bound[olds[j].node as usize - lo] = B_OLD;
+        }
+    }
+
     fn add_check(&mut self, post: bool, c: usize, e: usize) {
-        self.mark(e, B_CHECK);
         let x = Check.{ clause: c as% u32, node: e as% u32 };
         if post {
             self.ens.push(x);
@@ -204,49 +232,9 @@ impl Stmts {
         }
         for j in 0..ord.len() {
             let x = ord[j] as usize;
-            let e = operands.as_slice()[x];
-            self.mark(e as usize, B_OLD);
-            self.olds.push(Old.{ paren: ps[x], node: e });
+            self.olds.push(Old.{ paren: ps[x], node: operands.as_slice()[x] });
         }
         return true;
-    }
-
-    // Marks the statements among the arms of the `match` whose children are ks (the scrutinee,
-    // then the arms): each guard, and in a value `match` each body.
-    fn mark_arms(&mut self, tree: &ast.Ast, base: usize, ks: &[u32], value: bool) {
-        for j in 1..ks.len() {
-            // [ArmPattern, guard?, body]
-            let ak = tree.kids.row(base + ks[j] as usize);
-            if ak.len() >= 3 { self.mark(base + ak[1] as usize, B_GUARD); }
-            if value && ak.len() > 0 { self.mark(base + ak[ak.len() - 1] as usize, B_ARM); }
-        }
-    }
-
-    // Marks the children of row g that are statements of their own.
-    fn mark_below(&mut self, t: &lex.Tokens, tree: &ast.Ast, base: usize, g: usize) {
-        let k = consteval.kind(tree, g);
-        let ks = tree.kids.row(g);
-        if k == K_BLOCK {
-            for j in 0..ks.len() {
-                self.mark(base + ks[j] as usize, B_STMT);
-            }
-        } else if k == K_IF_STMT {
-            if ks.len() > 0 { self.mark(base + ks[0] as usize, B_COND); }
-        } else if k == K_IF_EXPR {
-            // [condition, then, else]
-            for j in 1..ks.len() {
-                if j <= 2 { self.mark(base + ks[j] as usize, B_BRANCH); }
-            }
-        } else if k == K_MATCH {
-            self.mark_arms(tree, base, ks, true);
-        } else if k == K_STMT {
-            let first = consteval.tk(t, tree.tok.as_slice()[g]);
-            if first == terminals.T_KW_WHILE {
-                if ks.len() > 0 { self.mark(base + ks[0] as usize, B_COND); }
-            } else if first == terminals.T_KW_MATCH {
-                self.mark_arms(tree, base, ks, false);
-            }
-        }
     }
 }
 
@@ -471,45 +459,133 @@ pub fn end_tok(tree: &ast.Ast, t: &lex.Tokens, mate: &[u32], n_in: u32) -> u32 {
     return tok;
 }
 
+struct Part {
+    items: (usize, usize),
+    s: Stmts,
+}
+
 pub fn build(nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> Stmts {
-    let n = tree.nodes();
-    let mut s = Stmts.{
-        of: col.filled(n, NONE),
-        bound: col.filled(n, B_NONE),
-        fns: vec.Vec::<u32>.new(),
-        known: vec.Vec::<bool>.new(),
-        result: vec.Vec::<u32>.new(),
-        req: ragged.Ragged::<Check>.new(),
-        ens: ragged.Ragged::<Check>.new(),
-        olds: ragged.Ragged::<Old>.new(),
-    };
+    return build_in(nm, t, cut, tree, source.jobs_for(tree.nodes(), JOB_ROWS));
+}
+
+pub fn build_in(nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, jobs: usize) -> Stmts {
     let old_s = modules.lookup(&nm.tab, mem.str_bytes("old"));
-    let inode = tree.item_node.as_slice();
-    // The contracts mark children of clauses, of `&&`, and of argument lists, none of which
-    // `mark_below` marks, so the two sets of marks never meet.
-    for i in 0..tree.items() {
-        let base = inode[i] as usize;
-        for g in base..inode[i + 1] as usize {
-            if has_clause(tree, base, g) { s.add_contract(t, nm, cut, tree, base, g, old_s); }
-        }
+    let cuts = tree.item_cuts(jobs);
+    if cuts.len() == 2 { return items_in(t, nm, cut, tree, 0, tree.items(), old_s); }
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
+    for j in 1..cuts.len() { parts.push(Part.{ items: (cuts.as_slice()[j - 1], cuts.as_slice()[j]), s: Stmts.with_capacity(0) }); }
+    let ps = parts.as_mut_slice();
+    thread.par_for_mut(ps, fn(_j: usize, p: &mut Part) { p.s = items_in(t, nm, cut, tree, p.items.0, p.items.1, old_s); });
+    let mut all = Stmts.with_capacity(0);
+    for j in 0..ps.len() {
+        let s = &ps[j].s;
+        all.fns.extend_from_slice(s.fns.as_slice());
+        all.known.extend_from_slice(s.known.as_slice());
+        all.result.extend_from_slice(s.result.as_slice());
+        append(&mut all.req, &s.req);
+        append(&mut all.ens, &s.ens);
+        append(&mut all.olds, &s.olds);
     }
-    // A parent is above its children, so from the top row down a node's mark and the statement
-    // around it are set before the node is reached.
-    let mut i = tree.items();
-    while i > 0 {
-        i = i - 1;
+    let mut cols = [
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.s.of; })),
+        source.Col.of_bytes(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.s.bound; })),
+    ];
+    source.join(&mut cols);
+    all.of = cols[0].words();
+    all.bound = cols[1].bytes();
+    return all;
+}
+
+fn append<T: Copy>(out: &mut ragged.Ragged<T>, more: &ragged.Ragged<T>) {
+    out.append_rows(&more.offsets()[1..more.rows() + 1], more.data());
+}
+
+fn items_in(t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, tree: &ast.Ast, first: usize, past: usize, old_s: u32) -> Stmts {
+    let inode = tree.item_node.as_slice();
+    let lo = inode[first] as usize;
+    let hi = inode[past] as usize;
+    let mut s = Stmts.with_capacity(hi - lo);
+    let mut open = vec.Vec::<u32>.new();
+    let clauses = [K_REQUIRES, K_ENSURES];
+    let mut clause = tree.next_of(&clauses, lo, hi);
+    for i in first..past {
         let base = inode[i] as usize;
-        let mut g = inode[i + 1] as usize;
-        while g > base {
-            g = g - 1;
-            if s.bound.as_slice()[g] != B_NONE { s.of.as_mut_slice()[g] = g as% u32; }
-            s.mark_below(t, tree, base, g);
-            let o = s.of.as_slice()[g];
-            let ks = tree.kids.row(g);
-            for j in 0..ks.len() {
-                s.of.as_mut_slice()[base + ks[j] as usize] = o;
+        let end = inode[i + 1] as usize;
+        s.of.resize(end - lo, NONE);
+        s.bound.resize(end - lo, B_NONE);
+        if clause < end {
+            for g in base..end {
+                if has_clause(tree, base, g) {
+                    s.add_contract(t, nm, cut, tree, base, g, old_s);
+                    s.mark_contract(lo);
+                }
             }
+            clause = tree.next_of(&clauses, end, hi);
         }
+        place(&mut s.of.as_mut_slice()[base - lo..end - lo], &mut s.bound.as_mut_slice()[base - lo..end - lo], &mut open, t, tree, base, end);
     }
     return s;
+}
+
+fn place(of: &mut [u32], bound: &mut [u8], open: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, base: usize, end: usize) {
+    let kind = &tree.kind.as_slice()[base..end];
+    let size = &tree.size.as_slice()[base..end];
+    // A parent is above its children, so from the top row down a node's mark and the statement
+    // around it are set before the node is reached.
+    let mut cur = NONE;
+    let mut first: usize = 0;
+    let mut r = kind.len();
+    open.clear();
+    while r > 0 {
+        r = r - 1;
+        while r < first {
+            cur = open.pop().unwrap();
+            first = if cur == NONE then 0 else cur as usize - base - size[cur as usize - base] as usize;
+        }
+        if bound[r] != B_NONE {
+            open.push(cur);
+            cur = (base + r) as% u32;
+            first = r - size[r] as usize;
+        }
+        of[r] = cur;
+        let k = kind[r];
+        if k == K_BLOCK || k == K_IF_STMT || k == K_IF_EXPR || k == K_MATCH || k == K_STMT { mark_below(t, tree, bound, base, base + r); }
+    }
+}
+
+// Marks the children of row g that are statements of their own.
+fn mark_below(t: &lex.Tokens, tree: &ast.Ast, bound: &mut [u8], base: usize, g: usize) {
+    let k = consteval.kind(tree, g);
+    let ks = tree.kids.row(g);
+    if k == K_BLOCK {
+        for j in 0..ks.len() {
+            bound[ks[j] as usize] = B_STMT;
+        }
+    } else if k == K_IF_STMT {
+        bound[ks[0] as usize] = B_COND;
+    } else if k == K_IF_EXPR {
+        // [condition, then, else]
+        bound[ks[1] as usize] = B_BRANCH;
+        bound[ks[2] as usize] = B_BRANCH;
+    } else if k == K_MATCH {
+        arms(tree, bound, base, ks, true);
+    } else if k == K_STMT {
+        let first = consteval.tk(t, tree.tok.as_slice()[g]);
+        if first == terminals.T_KW_WHILE {
+            bound[ks[0] as usize] = B_COND;
+        } else if first == terminals.T_KW_MATCH {
+            arms(tree, bound, base, ks, false);
+        }
+    }
+}
+
+// Marks the statements among the arms of the `match` whose children are ks (the scrutinee,
+// then the arms): each guard, and in a value `match` each body.
+fn arms(tree: &ast.Ast, bound: &mut [u8], base: usize, ks: &[u32], value: bool) {
+    for j in 1..ks.len() {
+        // [ArmPattern, guard?, body]
+        let ak = tree.kids.row(base + ks[j] as usize);
+        if ak.len() == 3 { bound[ak[1] as usize] = B_GUARD; }
+        if value { bound[ak[ak.len() - 1] as usize] = B_ARM; }
+    }
 }

@@ -1,0 +1,62 @@
+import inst_depth;
+import test_kit;
+import prims.col;
+import prims.perm;
+import prims.sort;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn by_key(keys: &[u32], order: &[u32]) -> vec.Vec<u32> {
+    let kk = perm.gather(keys, order);
+    return perm.gather(order, sort.sort_perm(kk.as_slice()).as_slice());
+}
+
+test fn sites_by_end_then_later_start() {
+    let sizes = [0usize, 1, 2, 3, 31, 32, 33, 700];
+    let mut x: u32 = 7;
+    for i in 0..sizes.len() {
+        for spread in 1u32..5 {
+            let mut ends = vec.Vec::<u32>.new();
+            let mut starts = vec.Vec::<u32>.new();
+            let mut keys = vec.Vec::<u64>.new();
+            for _ in 0..sizes[i] {
+                x = x *% 1664525 +% 1013904223;
+                let e = (x >> 16) % (3 * spread * spread);
+                x = x *% 1664525 +% 1013904223;
+                let s = (x >> 16) % (2 * spread);
+                ends.push(e);
+                starts.push(NONE - s);
+                keys.push(((e as u64) << 32) | (NONE - s) as u64);
+            }
+            let first = by_key(starts.as_slice(), col.iota(sizes[i]).as_slice());
+            let want = by_key(ends.as_slice(), first.as_slice());
+            let mut rows = col.iota(sizes[i]);
+            inst_depth.sort_by(rows.as_mut_slice(), keys.as_slice());
+            debug.assert(rows.as_slice().eq(want.as_slice()), "ends ascending, on a tie the later start, then the row");
+        }
+    }
+}
+
+test fn longest_node_at_a_token() {
+    let o = test_kit.single("struct S {\n    v: u32,\n}\nimpl S {\n    fn get(&self, i: u32) -> u32 {\n        return self.v + i * 2;\n    }\n    fn put(&mut self) {\n        for x in 0u32..3 {\n            self.v = self.get(x) + (x + 1) * 2;\n        }\n    }\n}\nconst K: [u32; 2] = [1, 2 + 3];\nfn empty() {}\nfn main() {\n    let mut s = S.{ v: 1 };\n    s.put();\n    let f = fn(a: u32) -> u32 { return a + -1i32 as% u32; };\n    if s.get(1) > 3 { let _ = f(2); } else { let _ = s.get::<>(3); }\n}\n");
+    let mut asked: usize = 0;
+    let mut found: usize = 0;
+    for d in 0..o.ds.decls() {
+        if o.ds.item.as_slice()[d] == NONE || o.ds.node.as_slice()[d] == NONE || !o.tree.ok(o.ds.item.as_slice()[d] as usize) { continue; }
+        let g = (o.tree.item_node.as_slice()[o.ds.item.as_slice()[d] as usize] + o.ds.node.as_slice()[d]) as usize;
+        for s in o.tree.tok.as_slice()[g] + 1..o.tree.tok_end.as_slice()[g] {
+            let mut want = NONE;
+            for n in 0..o.tree.nodes() {
+                let e = o.tree.tok_end.as_slice()[n];
+                if o.tree.tok.as_slice()[n] == s && e > s && (want == NONE || e - 1 > want) { want = e - 1; }
+            }
+            asked = asked + 1;
+            if want != NONE { found = found + 1; }
+            debug.assert(inst_depth.node_end(&o.tree, &o.ds, d, s) == want, "the longest of every node starting there");
+        }
+    }
+    debug.assert(asked > 100 && found > 60, "tokens with a node and tokens without one");
+}

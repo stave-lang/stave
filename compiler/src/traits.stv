@@ -285,6 +285,7 @@ pub struct Impls {
     // per decl: the impl's trait (NONE: none) and head
     pub trait_of: vec.Vec<u32>,
     pub head_of: vec.Vec<u64>,
+    fixed: vec.Vec<u32>,
     // the impl decls in line order
     pub line: vec.Vec<u32>,
     // the traits with impls, by D; trait k's impls are `t_impl[t_lo[k]..t_lo[k + 1]]`, by item
@@ -295,6 +296,11 @@ pub struct Impls {
 }
 
 impl Impls {
+    fn misses(&self, tab: &types.Table, i: u32, t: u32) -> bool {
+        let f = self.fixed.as_slice()[i as usize];
+        return f != NONE && f != t && !tab.has_err(t);
+    }
+
     // The position of trait tr among `traits`, or NONE.
     pub fn trait_pos(&self, tr: u32) -> u32 {
         if tr == NONE { return NONE; }
@@ -378,13 +384,15 @@ fn sort_lines(tab: &types.Table, ds: &decls.Decls, im: &Impls, ids: &mut vec.Vec
 // The impl table of the signatures.
 pub fn impls(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls) -> Impls {
     let n = ds.decls();
-    let mut im = Impls.{ trait_of: col.filled(n, NONE), head_of: col.filled(n, H_NONE), line: vec.Vec::<u32>.new(), traits: vec.Vec::<u32>.new(), t_lo: vec.Vec::<u32>.new(), t_impl: vec.Vec::<u32>.new(), t_index: hindex.HashIndex.build(&[0u64; 0]) };
+    let mut im = Impls.{ trait_of: col.filled(n, NONE), head_of: col.filled(n, H_NONE), fixed: col.filled(n, NONE), line: vec.Vec::<u32>.new(), traits: vec.Vec::<u32>.new(), t_lo: vec.Vec::<u32>.new(), t_impl: vec.Vec::<u32>.new(), t_index: hindex.HashIndex.build(&[0u64; 0]) };
     let mut all = vec.Vec::<u32>.new();
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL || ds.item.as_slice()[d] == NONE { continue; }
         let r = sg.trait_ref.as_slice()[d];
         im.trait_of.as_mut_slice()[d] = if r == NONE then NONE else sg.b_trait.as_slice()[r as usize];
-        im.head_of.as_mut_slice()[d] = head(tab, sg.cx.ty.as_slice()[d]);
+        let st = sg.cx.ty.as_slice()[d];
+        im.head_of.as_mut_slice()[d] = head(tab, st);
+        if !tab.holds_param(st) && !tab.has_err(st) { im.fixed.as_mut_slice()[d] = st; }
         all.push(d as% u32);
     }
     let mut line = vec.Vec::<u32>.new();
@@ -906,14 +914,38 @@ impl Traits {
         if tr != self.lang.copy_tr { self.w.extend_from_slice(args); }
         let e = self.cur_env;
         if e != 0 && (t as usize >= self.comp.hasp.len() || self.comp.hasp.as_slice()[t as usize]) { self.w.push(e); }
+        return self.asked();
+    }
+
+    fn asked(&mut self) -> u32 {
         let (g, fresh) = self.keys.id(self.w.as_slice());
         if fresh {
+            let tr = self.w.as_slice()[1];
             self.co.push(self.is_co(tr));
             self.cl_lo.push(0);
             self.cl_hi.push(0);
             self.val.push(false);
         }
         return g;
+    }
+
+    pub fn goal_words(&self, g: usize) -> &[u32] from self {
+        return self.keys.rows.row(g);
+    }
+
+    pub fn ask(&mut self, words: &[u32]) {
+        self.w.clear();
+        self.w.extend_from_slice(words);
+        let _ = self.asked();
+    }
+
+    pub fn environments(&self) -> usize {
+        return self.envs.len();
+    }
+
+    pub fn environment(&mut self, words: &[u32]) -> u32 {
+        let (e, _) = self.envs.id(words);
+        return e + 1;
     }
 
     // Whether impl i applies to t: its self type matches and no param without `view` takes a
@@ -942,6 +974,7 @@ impl Traits {
             args.push(0);
         }
         self.comp.ensure(tab, self.adt_view.as_slice());
+        if self.im.misses(tab, i, t) { return false; }
         let comp = mem.replace(&mut self.comp, Comp.new());
         let matched = match_ty(tab, &comp, st, t, args, stack, &mut self.s_seen);
         self.comp = comp;
@@ -1050,10 +1083,12 @@ impl Traits {
         self.candidates(tab, self.im.trait_pos(tr), t, &mut cands);
         for j in 0..cands.len() {
             let i = cands.as_slice()[j];
+            let r = sg.trait_ref.as_slice()[i as usize];
+            let gens = sg.cx.gens.lo.as_slice();
+            if gens[i as usize] == gens[i as usize + 1] && (r as usize) < sg.b_args.rows() && tr != self.lang.copy_tr && !sg.b_args.row(r as usize).eq(targs) { continue; }
             ms.clear();
             if !self.applies(tab, sg, i, t, &mut ms, &mut args) { continue; }
             // the trait args must match after substitution
-            let r = sg.trait_ref.as_slice()[i as usize];
             if r == NONE || (r as usize) >= sg.b_args.rows() { continue; }
             sub.clear();
             if tr != self.lang.copy_tr { sigs.subst_args(tab, sg.b_args.row(r as usize), args.as_slice(), &mut sub); }
@@ -1067,7 +1102,8 @@ impl Traits {
     }
 
     // A clause of one goal per type of ts (a type without a goal holds).
-    fn each(&mut self, ts: &[u32], tr: u32, targs: &[u32]) {
+    fn each(&mut self, tab: &types.Table, ts: &[u32], tr: u32, targs: &[u32]) {
+        self.ensure_comp(tab);
         let mut ms = mem.replace(&mut self.s_each, vec.Vec::<u32>.new());
         ms.clear();
         for k in 0..ts.len() {
@@ -1178,7 +1214,7 @@ impl Traits {
             let empty: [u32; 0] = [];
             self.clause(&empty);
         } else if st == DR_PARTS {
-            self.each(dp.ct.as_slice(), tr, targs);
+            self.each(tab, dp.ct.as_slice(), tr, targs);
         }
         self.s_dp = dp;
     }
@@ -1193,7 +1229,7 @@ impl Traits {
             let want = if tr == self.lang.send && a == 0 then self.lang.sync else tr;
             let ts = [tab.b_of(t)];
             let empty: [u32; 0] = [];
-            self.each(&ts, want, &empty);
+            self.each(tab, &ts, want, &empty);
             return;
         }
         if tag == types.TK_ADT {
@@ -1203,14 +1239,14 @@ impl Traits {
             let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
             ts.clear();
             ts.extend_from_slice(pa.fields(t));
-            self.each(ts.as_slice(), tr, targs);
+            self.each(tab, ts.as_slice(), tr, targs);
             self.s_ts = ts;
             return;
         }
         let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
         ts.clear();
         tab.kids(t, &mut ts);
-        self.each(ts.as_slice(), tr, targs);
+        self.each(tab, ts.as_slice(), tr, targs);
         self.s_ts = ts;
     }
 
@@ -1253,12 +1289,12 @@ impl Traits {
                 self.clause(&empty);
             } else if tag == types.TK_ARRAY || tag == types.TK_RANGE {
                 let ts = [a];
-                self.each(&ts, l_copy, targs);
+                self.each(tab, &ts, l_copy, targs);
             } else if tag == types.TK_TUPLE {
                 let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
                 ts.clear();
                 ts.extend_from_slice(tab.x(t));
-                self.each(ts.as_slice(), l_copy, targs);
+                self.each(tab, ts.as_slice(), l_copy, targs);
                 self.s_ts = ts;
             } else if tag == types.TK_ADT && l_copy != NONE {
                 self.impl_clauses(tab, sg, t, l_copy, targs);
@@ -1606,6 +1642,13 @@ impl Traits {
         self.s_vstack = stack;
         self.s_vkids = kids;
         return found;
+    }
+
+    pub fn misses(&mut self, tab: &types.Table, i: u32, t: u32) -> bool {
+        if !self.im.misses(tab, i, t) { return false; }
+        self.view_refused = false;
+        self.matched = false;
+        return true;
     }
 
     // A query in environment e: whether impl i applies to t, as `applies`; its bound goals into

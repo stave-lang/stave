@@ -333,7 +333,7 @@ test fn canon_restore_matches_canon_and_fn_nodes_on_edits() {
     edit_mask.push(false);
     edit_mask.push(true);
     edit_mask.push(false);
-    let edits = canon.edits_new(&pre.m, edit_mask);
+    let edits = canon.edits_new(edit_mask);
 
     let mut want_m = build_edited_fn_nodes_mod(&lines);
     let mut m_copy = build_edited_fn_nodes_mod(&lines);
@@ -924,7 +924,7 @@ test fn wremove_entry_rule_itself_vs_clone_and_fn_nodes() {
     let r_chk = wcheck.check_module(&ld_a.m, ws.as_slice());
     debug.assert(r_chk.is_ok(), "valid module witnesses accepted");
     let checked = r_chk.unwrap();
-    let ed_a = canon.edits_new(&ld_a.m, vec.Vec::<bool>.new());
+    let ed_a = canon.edits_new(vec.Vec::<bool>.new());
     let rem_a = wremove.remove(&mut ld_a.m, checked.as_slice());
     debug.assert(rem_a.refused == NONE && rem_a.unchecked_from.as_slice().eq(&[1u32]) && rem_a.unchecked_to.as_slice().eq(&[3u32]), "whole=false creates clone @1.u");
     debug.assert(rem_a.proved_caller.as_slice().eq(&[2u32]) && rem_a.proved_callee.as_slice().eq(&[1u32]), "proved call edge recorded");

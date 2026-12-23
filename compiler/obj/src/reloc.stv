@@ -64,15 +64,17 @@ pub fn rd32(buf: &[u8], at: usize) -> u32 {
 }
 
 pub fn wr32(buf: &mut [u8], at: usize, v: u32) {
-    for i in 0..4usize {
-        buf[at + i] = (v >> ((8 * i) as% u32)) as% u8;
-    }
+    let (lo, _) = u32x2.splat(v).bitcast::<u8x8>().split();
+    lo.store(buf, at);
 }
 
 pub fn wr64(buf: &mut [u8], at: usize, v: u64) {
-    for i in 0..8usize {
-        buf[at + i] = (v >> ((8 * i) as u64)) as% u8;
-    }
+    let (lo, _) = u64x2.splat(v).bitcast::<u8x16>().split();
+    lo.store(buf, at);
+}
+
+pub fn wr_words(buf: &mut [u8], at: usize, w: [u32; 4]) {
+    u32x4.load(&w[0..4], 0).bitcast::<u8x16>().store(buf, at);
 }
 
 // Patches the field at buf[at..] of kind k for target s + a seen from field address p.

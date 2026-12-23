@@ -883,14 +883,6 @@ impl asm.Asm {
 
     fn evex_raw(&mut self, pp: asm.Pp, map: asm.Map, w: bool, opc: u8, vl: EVL, reg: u8, vvvv: u8, rm: asm.RmEnc, k: KReg, z: bool, tt: Tt, imm: Option<u8>) -> Result<(), asm.EncError> {
         if z && k.n == 0 { return Result.Err(asm.EncError.Invalid("zeroing without a write mask")); }
-        let (x, b) = self.rm_xb(rm)?;
-        let r = (reg >> 3) & 1;
-        // R, X, B, R' and V' are stored inverted; R' (0x10) and V' (8) select registers 16..32.
-        self.put(0x62);
-        self.put(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | 0x10 | map.bits());
-        self.put((if w then 0x80u8 else 0u8) | ((~vvvv & 15) << 3) | 4 | pp.bits());
-        self.put((if z then 0x80u8 else 0u8) | (vl.code() << 5) | 8 | k.n);
-        self.put(opc);
         let n: u32 = match tt {
             Tt.Full => vl.bytes(),
             Tt.Half => vl.bytes() / 2,
@@ -898,8 +890,14 @@ impl asm.Asm {
             Tt.Eighth => vl.bytes() / 8,
             Tt.Fixed(f) => f as u32,
         };
-        let trailing: u8 = if imm.is_some() then 1 else 0;
-        self.emit_modrm_scaled(reg, rm, trailing, n as% i32);
+        let p = self.place(reg, rm, n as i64)?;
+        let r = (reg >> 3) & 1;
+        // R, X, B, R' and V' are stored inverted; R' (0x10) and V' (8) select registers 16..32.
+        let b1 = ((r ^ 1) << 7) | ((p.x ^ 1) << 6) | ((p.b ^ 1) << 5) | 0x10 | map.bits();
+        let b2 = (if w then 0x80u8 else 0u8) | ((~vvvv & 15) << 3) | 4 | pp.bits();
+        let b3 = (if z then 0x80u8 else 0u8) | (vl.code() << 5) | 8 | k.n;
+        let head = 0x62 | (b1 as u64 << 8) | (b2 as u64 << 16) | (b3 as u64 << 24) | (opc as u64 << 32);
+        self.put_place(head, 5, &p, if imm.is_some() then 1 else 0);
         match imm {
             Option.Some(i) => { self.put(i); }
             Option.None => {}

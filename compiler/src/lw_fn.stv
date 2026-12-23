@@ -48,6 +48,49 @@ const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_TAIL_BIND: u8 = node_kinds.KIND_TAIL_BIND;
 const K_UNARY: u8 = node_kinds.KIND_UNARY;
 
+fn by_block(blk: &[u32], nb: usize, head: usize) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut lo = col.filled(nb + 1, 0u32);
+    let at = lo.as_mut_slice();
+    at[1] = head as% u32;
+    for i in 0..blk.len() {
+        if blk[i] != NONE { at[blk[i] as usize + 1] = at[blk[i] as usize + 1] + 1; }
+    }
+    for k in 1..nb + 1 {
+        at[k] = at[k] + at[k - 1];
+    }
+    let mut fill = vec.Vec::<u32>.with_capacity(nb + 1);
+    fill.extend_from_slice(at);
+    let to = fill.as_mut_slice();
+    to[0] = head as% u32;
+    let mut rows = col.filled(at[nb] as usize, 0u32);
+    let rs = rows.as_mut_slice();
+    for i in 0..blk.len() {
+        if blk[i] == NONE { continue; }
+        let b = blk[i] as usize;
+        rs[to[b] as usize] = i as% u32;
+        to[b] = to[b] + 1;
+    }
+    return (lo, rows);
+}
+
+fn put_opnds(e: &mut lw_emit_st.St, num: &[u32], words: &[u64]) {
+    for k in 0..words.len() {
+        let kind = lw.o_kind(words[k]);
+        let id = lw.o_id(words[k]);
+        e.o_kind.push(kind);
+        e.o_id.push(if kind != model.O_VALUE then id else if (id as usize) < num.len() then num[id as usize] else NONE);
+    }
+}
+
+pub fn append_at(to: &mut vec.Vec<u32>, rows: &[u32], old: u32, new: u32) {
+    let n = to.len();
+    to.extend_from_slice(rows);
+    let xs = &mut to.as_mut_slice()[n..n + rows.len()];
+    for k in 0..xs.len() {
+        if xs[k] != NONE { xs[k] = xs[k] - old + new; }
+    }
+}
+
 impl lw.Lower {
     // The frames of this file: `F_BODY` and the ops 200 to 207. `F_BODY`: the pre-pass,
     // the slots and flags, the params, `F_ENTRY`, the block; then, the path still open,
@@ -89,7 +132,7 @@ impl lw.Lower {
         self.setup(x, n);
         if !self.going() { return; }
         let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
-        let ret = self.inst_sig(x, self.decl, args.as_slice());
+        let ret = self.call_sig(x, self.decl, args.as_slice());
         self.args = args;
         if !self.going() { return; }
         if ret == NONE {
@@ -184,8 +227,8 @@ impl lw.Lower {
         self.as_local.clear();
         let borrows = self.borrowing_steps(x, root);
         for m in lo..hi + 1 {
-            if self.row_off(x, m) { continue; }
             let k = kind[m];
+            if (k != K_PRIMARY && k != K_UNARY && k != K_POSTFIX && k != K_EXPR_STMT && k != node_kinds.KIND_STMT) || self.row_off(x, m) { continue; }
             if k == K_PRIMARY {
                 // an f-string hole is a `&self` call on the place it names
                 if consteval.tk(x.t, tok[m]) == terminals.T_FMT_LIT {
@@ -237,8 +280,9 @@ impl lw.Lower {
             }
         }
         self.try_toks.clear();
+        let toks = x.t.kind.as_slice();
         for t in tok[hi]..x.tree.tok_end.as_slice()[hi] {
-            if consteval.tk(x.t, t) == terminals.T_QUESTION && !self.tok_off(x, t) { self.try_toks.push(t); }
+            if toks[t as usize] == terminals.T_QUESTION && !self.tok_off(x, t) { self.try_toks.push(t); }
         }
     }
 
@@ -281,8 +325,7 @@ impl lw.Lower {
     pub fn make_slots(&mut self, x: &lw.In, owner: u32) {
         for l in 0..self.owners() {
             if !self.l_mem.as_slice()[l] || self.l_temp.as_slice()[l] { continue; }
-            let node = self.l_node.as_slice()[l];
-            if self.owner_of(x, node) != owner { continue; }
+            if self.local_owner(x, l) != owner { continue; }
             let ty = self.l_ty.as_slice()[l];
             let p = self.new_slot(ty);
             self.f.slot.as_mut_slice()[l] = p;
@@ -330,82 +373,46 @@ impl lw.Lower {
         self.s_emit.clear_body();
         let b = &self.f.b;
         let nb = b.blocks();
-        let ni = b.insts();
-        let mut in_b0 = col.filled(ni, false);
+        let head = b.slots.len() + b.entry.len();
+        let mut blk = vec.Vec::<u32>.with_capacity(b.insts());
+        blk.extend_from_slice(b.i_blk.as_slice());
         for k in 0..b.slots.len() {
-            in_b0.as_mut_slice()[b.slots.as_slice()[k] as usize] = true;
+            blk.as_mut_slice()[b.slots.as_slice()[k] as usize] = NONE;
         }
         for k in 0..b.entry.len() {
-            in_b0.as_mut_slice()[b.entry.as_slice()[k] as usize] = true;
+            blk.as_mut_slice()[b.entry.as_slice()[k] as usize] = NONE;
         }
-        let mut cnt = col.filled(nb + 1, 0u32);
-        for i in 0..ni {
-            let bi = b.i_blk.as_slice()[i];
-            if bi == NONE || in_b0.as_slice()[i] { continue; }
-            let w = cnt.as_slice()[bi as usize + 1] + 1;
-            cnt.as_mut_slice()[bi as usize + 1] = w;
-        }
-        let head = (b.slots.len() + b.entry.len()) as% u32;
-        let w = cnt.as_slice()[1] + head;
-        cnt.as_mut_slice()[1] = w;
-        for k in 1..nb + 1 {
-            let cw = cnt.as_slice()[k] + cnt.as_slice()[k - 1];
-            cnt.as_mut_slice()[k] = cw;
-        }
-        let total = cnt.as_slice()[nb] as usize;
-        let mut order = col.filled(total, 0u32);
-        let mut fill = vec.Vec::<u32>.with_capacity(cnt.len());
-        fill.extend_from_slice(cnt.as_slice());
+        let (ins_lo, mut ins) = by_block(blk.as_slice(), nb, head);
         for k in 0..b.slots.len() {
-            order.as_mut_slice()[k] = b.slots.as_slice()[k];
+            ins.as_mut_slice()[k] = b.slots.as_slice()[k];
         }
         for k in 0..b.entry.len() {
-            order.as_mut_slice()[b.slots.len() + k] = b.entry.as_slice()[k];
+            ins.as_mut_slice()[b.slots.len() + k] = b.entry.as_slice()[k];
         }
-        fill.as_mut_slice()[0] = head;
-        for i in 0..ni {
-            let bi = b.i_blk.as_slice()[i];
-            if bi == NONE || in_b0.as_slice()[i] { continue; }
-            let at = fill.as_slice()[bi as usize];
-            order.as_mut_slice()[at as usize] = i as% u32;
-            fill.as_mut_slice()[bi as usize] = at + 1;
-        }
+        let (par_lo, pars) = by_block(b.par_blk.as_slice(), nb, 0);
+        let lo = ins_lo.as_slice();
+        let order = ins.as_slice();
         let mut num = col.filled(b.values(), NONE);
-        let mut pcnt = col.filled(nb + 1, 0u32);
-        for k in 0..b.par.len() {
-            let pb = b.par_blk.as_slice()[k] as usize;
-            let pw = pcnt.as_slice()[pb + 1] + 1;
-            pcnt.as_mut_slice()[pb + 1] = pw;
-        }
-        for k in 1..nb + 1 {
-            let pw = pcnt.as_slice()[k] + pcnt.as_slice()[k - 1];
-            pcnt.as_mut_slice()[k] = pw;
-        }
-        let mut pars = col.filled(b.par.len(), 0u32);
-        let mut pfill = vec.Vec::<u32>.with_capacity(pcnt.len());
-        pfill.extend_from_slice(pcnt.as_slice());
-        for k in 0..b.par.len() {
-            let pb = b.par_blk.as_slice()[k] as usize;
-            let at = pfill.as_slice()[pb];
-            pars.as_mut_slice()[at as usize] = b.par.as_slice()[k];
-            pfill.as_mut_slice()[pb] = at + 1;
-        }
         let e = &mut self.s_emit;
-        for bi in 0..nb {
-            e.bk_vlo.push(e.vt.len() as% u32);
-            let p0 = pcnt.as_slice()[bi] as usize;
-            let p1 = pcnt.as_slice()[bi + 1] as usize;
-            e.bk_pn.push((p1 - p0) as% u32);
-            for k in p0..p1 {
-                let v = pars.as_slice()[k];
-                num.as_mut_slice()[v as usize] = e.vt.len() as% u32;
-                e.vt.push(b.v_ty.as_slice()[v as usize]);
-            }
-            for k in cnt.as_slice()[bi] as usize..cnt.as_slice()[bi + 1] as usize {
-                let r = b.i_res.as_slice()[order.as_slice()[k] as usize];
-                if r == NONE { continue; }
-                num.as_mut_slice()[r as usize] = e.vt.len() as% u32;
-                e.vt.push(b.v_ty.as_slice()[r as usize]);
+        {
+            let ns = num.as_mut_slice();
+            let ty = b.v_ty.as_slice();
+            let res = b.i_res.as_slice();
+            let pl = par_lo.as_slice();
+            for bi in 0..nb {
+                e.bk_vlo.push(e.vt.len() as% u32);
+                e.bk_pn.push(pl[bi + 1] - pl[bi]);
+                for k in pl[bi] as usize..pl[bi + 1] as usize {
+                    let v = b.par.as_slice()[pars.as_slice()[k] as usize] as usize;
+                    ns[v] = e.vt.len() as% u32;
+                    e.vt.push(ty[v]);
+                }
+                for k in lo[bi] as usize..lo[bi + 1] as usize {
+                    let r = res[order[k] as usize];
+                    if r == NONE { continue; }
+                    ns[r as usize] = e.vt.len() as% u32;
+                    e.vt.push(ty[r as usize]);
+                }
             }
         }
         for c in 0..b.c_kind.len() {
@@ -415,64 +422,50 @@ impl lw.Lower {
             e.c_kind.push(ck);
             e.c_bits.push(bits);
         }
-        let nv = num.len();
         let ns = num.as_slice();
+        let args = b.args.as_slice();
+        let alo = b.i_arg_lo.as_slice();
+        let an = b.i_arg_n.as_slice();
+        e.i_op.reserve(order.len());
+        e.i_intr.reserve(order.len());
+        e.i_ty.reserve(order.len());
+        e.i_res.reserve(order.len());
+        e.i_olo.reserve(order.len());
+        e.i_on.reserve(order.len());
+        e.i_site.reserve(order.len());
+        e.o_kind.reserve(args.len() + nb);
+        e.o_id.reserve(args.len() + nb);
         for bi in 0..nb {
-            e.bk_ilo.push(e.i_op.len() as% u32);
-            e.bk_in.push(cnt.as_slice()[bi + 1] - cnt.as_slice()[bi]);
-            for k in cnt.as_slice()[bi] as usize..cnt.as_slice()[bi + 1] as usize {
-                let i = order.as_slice()[k] as usize;
-                let olo = e.o_kind.len() as% u32;
-                let al = b.i_arg_lo.as_slice()[i] as usize;
-                let an = b.i_arg_n.as_slice()[i] as usize;
-                for a in al..al + an {
-                    let opd = b.args.as_slice()[a];
-                    let ok = lw.o_kind(opd);
-                    let oid = lw.o_id(opd);
-                    e.o_kind.push(ok);
-                    e.o_id.push(if ok == model.O_VALUE then (if (oid as usize) < nv then ns[oid as usize] else NONE) else oid);
-                }
+            e.bk_ilo.push(lo[bi]);
+            e.bk_in.push(lo[bi + 1] - lo[bi]);
+            for k in lo[bi] as usize..lo[bi + 1] as usize {
+                let i = order[k] as usize;
                 let r = b.i_res.as_slice()[i];
                 e.i_op.push(b.i_op.as_slice()[i]);
                 e.i_intr.push(b.i_intr.as_slice()[i]);
                 e.i_ty.push(b.i_ty.as_slice()[i]);
                 e.i_res.push(if r == NONE then NONE else ns[r as usize]);
-                e.i_olo.push(olo);
-                e.i_on.push(an as% u32);
+                e.i_olo.push(e.o_kind.len() as% u32);
+                e.i_on.push(an[i]);
                 e.i_site.push(b.i_site.as_slice()[i]);
+                put_opnds(e, ns, &args[alo[i] as usize..alo[i] as usize + an[i] as usize]);
             }
             e.bk_tk.push(b.b_term.as_slice()[bi]);
             let top = b.b_topnd.as_slice()[bi];
-            if top == lw.NO {
-                e.bk_top.push(NONE);
-            } else {
-                e.bk_top.push(e.o_kind.len() as% u32);
-                let ok = lw.o_kind(top);
-                let oid = lw.o_id(top);
-                e.o_kind.push(ok);
-                e.o_id.push(if ok == model.O_VALUE then (if (oid as usize) < nv then ns[oid as usize] else NONE) else oid);
-            }
+            e.bk_top.push(if top == lw.NO then NONE else e.o_kind.len() as% u32);
+            if top != lw.NO { put_opnds(e, ns, &b.b_topnd.as_slice()[bi..bi + 1]); }
             e.bk_glo.push(e.g_blk.len() as% u32);
             let gl = b.b_tgt_lo.as_slice()[bi] as usize;
             let gn = b.b_tgt_n.as_slice()[bi] as usize;
             e.bk_gn.push(gn as% u32);
             for g in gl..gl + gn {
-                let olo = e.o_kind.len() as% u32;
                 let al = b.g_arg_lo.as_slice()[g] as usize;
-                let an = b.g_arg_n.as_slice()[g] as usize;
-                for a in al..al + an {
-                    let opd = b.args.as_slice()[a];
-                    let ok = lw.o_kind(opd);
-                    let oid = lw.o_id(opd);
-                    e.o_kind.push(ok);
-                    e.o_id.push(if ok == model.O_VALUE then (if (oid as usize) < nv then ns[oid as usize] else NONE) else oid);
-                }
+                let n = b.g_arg_n.as_slice()[g];
                 e.g_blk.push(b.g_blk.as_slice()[g]);
-                e.g_olo.push(olo);
-                e.g_on.push(an as% u32);
-                let mut case = NONE;
-                if b.g_case.as_slice()[g] { case = m.wide.intern(b.g_hi.as_slice()[g], b.g_lo.as_slice()[g]); }
-                e.g_case.push(case);
+                e.g_olo.push(e.o_kind.len() as% u32);
+                e.g_on.push(n);
+                e.g_case.push(if b.g_case.as_slice()[g] then m.wide.intern(b.g_hi.as_slice()[g], b.g_lo.as_slice()[g]) else NONE);
+                put_opnds(e, ns, &args[al..al + n as usize]);
             }
         }
     }
@@ -508,12 +501,9 @@ impl lw.Lower {
         m.blk_ins_n.extend_from_slice(e.bk_in.as_slice());
         m.blk_tkind.extend_from_slice(e.bk_tk.as_slice());
         m.blk_tgt_n.extend_from_slice(e.bk_gn.as_slice());
-        for bi in 0..nb {
-            m.blk_ins_lo.push(e.bk_ilo.as_slice()[bi] + ilo);
-            let top = e.bk_top.as_slice()[bi];
-            m.blk_topnd.push(if top == NONE then NONE else top + olo);
-            m.blk_tgt_lo.push(e.bk_glo.as_slice()[bi] + glo);
-        }
+        append_at(&mut m.blk_ins_lo, e.bk_ilo.as_slice(), 0, ilo);
+        append_at(&mut m.blk_topnd, e.bk_top.as_slice(), 0, olo);
+        append_at(&mut m.blk_tgt_lo, e.bk_glo.as_slice(), 0, glo);
         m.val_ty.extend_from_slice(e.vt.as_slice());
         m.ins_op.extend_from_slice(e.i_op.as_slice());
         m.ins_intr.extend_from_slice(e.i_intr.as_slice());
@@ -521,17 +511,13 @@ impl lw.Lower {
         m.ins_res.extend_from_slice(e.i_res.as_slice());
         m.ins_opnd_n.extend_from_slice(e.i_on.as_slice());
         m.ins_site.extend_from_slice(e.i_site.as_slice());
-        for i in 0..e.i_olo.len() {
-            m.ins_opnd_lo.push(e.i_olo.as_slice()[i] + olo);
-        }
+        append_at(&mut m.ins_opnd_lo, e.i_olo.as_slice(), 0, olo);
         m.opnd_kind.extend_from_slice(e.o_kind.as_slice());
         m.opnd_id.extend_from_slice(e.o_id.as_slice());
         m.tgt_blk.extend_from_slice(e.g_blk.as_slice());
         m.tgt_opnd_n.extend_from_slice(e.g_on.as_slice());
         m.tgt_case.extend_from_slice(e.g_case.as_slice());
-        for g in 0..e.g_olo.len() {
-            m.tgt_opnd_lo.push(e.g_olo.as_slice()[g] + olo);
-        }
+        append_at(&mut m.tgt_opnd_lo, e.g_olo.as_slice(), 0, olo);
         m.const_kind.extend_from_slice(e.c_kind.as_slice());
         m.const_bits.extend_from_slice(e.c_bits.as_slice());
         return f as% u32;
@@ -561,6 +547,15 @@ impl lw.Lower {
         let _ = lw_post.post(&mut self.s_emit);
         let _ = lw_fence.fences(&mut self.s_emit);
         return self.flush_emit(m);
+    }
+
+    pub fn local_owner(&mut self, x: &lw.In, l: usize) -> u32 {
+        while self.l_owner.len() <= l {
+            let k = self.l_owner.len();
+            let o = if self.l_temp.as_slice()[k] then NONE else self.owner_of(x, self.l_node.as_slice()[k]);
+            self.l_owner.push(o);
+        }
+        return self.l_owner.as_slice()[l];
     }
 
     // The innermost closure body that holds node row n: its row of the capture table

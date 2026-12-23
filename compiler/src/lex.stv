@@ -1,8 +1,7 @@
 // The lexer: token kinds and start offsets of every file.
 //
 // - The lexical grammar is regular and no state crosses a newline (string, f-string, and char
-//   literals end at a raw newline, E0015), so every newline is a restart point; this pass is the
-//   sequential form.
+//   literals end at a raw newline, E0015), so every newline is a restart point.
 // - Whitespace is ` \t\r\n`; `//` comments run to the newline; `/*` is one error token (E0029)
 //   ending after the first `*/` on its line, else at the line end.
 // - A file starting `#!` begins with a comment line (offset 0 only). A byte-order mark at offset
@@ -24,8 +23,11 @@
 // token). Fixed spellings (keywords, punctuation) are read from its TERM_TEXT table, which is
 // sorted by spelling, so the terminals starting with one byte are a contiguous id range.
 import generated.terminals;
+import source;
 import text;
+import std.debug;
 import std.mem;
+import std.thread;
 import std.vec;
 
 pub const KIND_ERROR: u8 = terminals.NTERM as% u8;
@@ -57,6 +59,7 @@ const C_DIGIT: u8 = 4;
 const C_WS: u8 = 8;
 // starts no token: not whitespace, an identifier or digit byte, a quote, or punctuation
 const C_BAD: u8 = 16;
+const C_ALONE: u8 = 32;
 
 // The 16-byte skips classify each byte by its two nibbles: NIB_HI[b >> 4] & NIB_LO[b & 15] has a
 // bit of N_ID iff b is an identifier byte `[0-9A-Za-z_]` (C_IDCONT), of N_WS iff b is whitespace
@@ -67,12 +70,11 @@ const NIB_LO: [u8; 16] = [0x15u8, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07
 const N_ID: u8 = 0x0f;
 const N_WS: u8 = 0x30;
 
-// A keyword slot several fixed words hash to: those words are found by `keyword_scan`. No
-// terminal id is this value (NTERM < KW_MANY < NO_KIND).
-const KW_MANY: u8 = 254;
 // The longest punctuation the packed-word match reads; a first byte with a longer spelling is
 // matched by `punct_scan`.
 const P_MAX: usize = 4;
+const KW_MAX: usize = 16;
+const PAR_BYTES: usize = 65536;
 
 const B_TAB: u8 = 9;
 const B_NL: u8 = 10;
@@ -139,6 +141,11 @@ impl Tokens {
         return self.stop.len();
     }
 
+    fn dot_before(&self, at: usize) -> bool {
+        let n = self.kind.len();
+        return n > 0 && self.kind.as_slice()[n - 1] == terminals.T_DOT && self.start.as_slice()[n - 1] as usize + 1 == at;
+    }
+
     fn push(&mut self, kind: u8, start: usize) {
         self.kind.push(kind);
         self.start.push(start as% u32);
@@ -182,10 +189,10 @@ pub struct Lexer {
     text: vec.Vec<u8>,
     text_off: vec.Vec<u32>,
     is_class: vec.Vec<bool>,
-    // the fixed words (spellings that start with an identifier byte) by `kw_hash`: the one word
-    // of the slot, KW_MANY, or NO_KIND; none is longer than kw_max
     kw_slot: [u8; 256],
-    kw_max: usize,
+    kw_len: [u8; 256],
+    kw_text: vec.Vec<u8>,
+    one: [u8; 256],
     // punctuation of first byte b: rows p_lo[b]..p_hi[b], longest spelling first, each its
     // terminal, length, and bytes packed little-endian with the mask of that length; p_slow[b]:
     // b starts a spelling longer than P_MAX bytes
@@ -255,39 +262,62 @@ fn block_comment_end(src: &[u8], i: usize) -> usize {
     return e;
 }
 
-// The end of the identifier bytes `[0-9A-Za-z_]*` from j0 in src, for a reader without a `Lexer`:
-// the 16-byte step of `Lexer.skip_class`, then a byte test.
-pub fn ident_end(src: &[u8], j0: usize) -> usize {
+fn nibble_class(v: u8x16) -> u8x16 {
+    return u8x16.load(&NIB_HI, 0).lookup(v >> 4) & u8x16.load(&NIB_LO, 0).lookup(v & u8x16.splat(15));
+}
+
+fn class_bits(v: u8x16, nb: u8) -> u16 {
+    return ((nibble_class(v) & u8x16.splat(nb)) != u8x16.splat(0)).to_bits();
+}
+
+fn block_bits(src: &[u8], i: usize) -> (u64, u64) {
+    let zero = u8x16.splat(0);
+    let mut id: u64 = 0;
+    let mut other: u64 = 0;
+    for k in 0usize..4 {
+        let c = nibble_class(u8x16.load(src, i + 16 * k));
+        let at = (16 * k) as% u64;
+        id = id | (((c & u8x16.splat(N_ID)) != zero).to_bits() as u64) << at;
+        other = other | ((c == zero).to_bits() as u64) << at;
+    }
+    return (id, other);
+}
+
+pub fn ident_bits(v: u8x16) -> u16 {
+    return class_bits(v, N_ID);
+}
+
+fn class_end(src: &[u8], j0: usize, nb: u8) -> usize {
     let n = src.len();
     let mut j = j0;
-    if j + 16 <= n {
-        let hi = u8x16.load(&NIB_HI, 0);
-        let lo = u8x16.load(&NIB_LO, 0);
-        let low = u8x16.splat(15);
-        let want = u8x16.splat(N_ID);
-        let zero = u8x16.splat(0);
-        while j + 16 <= n {
-            let v = u8x16.load(src, j);
-            let other = ((hi.lookup(v >> 4) & lo.lookup(v & low) & want) == zero).to_bits();
-            if other != 0 { return j + (other.ctz() as usize); }
-            j = j + 16;
-        }
+    while j + 16 <= n {
+        let other = class_bits(u8x16.load(src, j), nb) ^ 0xffff;
+        if other != 0 { return j + (other.ctz() as usize); }
+        j = j + 16;
     }
-    while j < n {
-        let c = src[j];
-        if !((c >= B_0 && c <= B_9) || (c >= 65 && c <= 90) || (c >= B_A && c <= 122) || c == B_UNDERSCORE) { break; }
-        j = j + 1;
-    }
+    while j < n && NIB_HI[(src[j] >> 4) as usize] & NIB_LO[(src[j] & 15) as usize] & nb != 0 { j = j + 1; }
     return j;
 }
 
-// The keyword slot of word s (nonempty, at most the longest fixed word), from its first, middle,
-// and last byte and its length: one slot per fixed word of the grammar (a test checks it; words
-// sharing a slot are found by `keyword_scan`). The first and last byte and the length alone do
-// not tell `strict` from `struct` or `true` from `type`.
-fn kw_hash(s: &[u8]) -> usize {
-    let n = s.len();
-    return (s[0] as usize + 13 * (s[n >> 1] as usize) + 10 * (s[n - 1] as usize) + 10 * n) & 255;
+pub fn ident_end(src: &[u8], j0: usize) -> usize {
+    return class_end(src, j0, N_ID);
+}
+
+fn kw_hash(first: u8, middle: u8, last: u8, n: usize) -> usize {
+    return (first as usize + 13 * (middle as usize) + 10 * (last as usize) + 10 * n) & 255;
+}
+
+fn literal_run(src: &[u8], j0: usize, quote: u8) -> usize {
+    let n = src.len();
+    let mut j = j0;
+    while j + 16 <= n {
+        let v = u8x16.load(src, j);
+        let hit = ((v == u8x16.splat(quote)) | (v == u8x16.splat(B_BACKSLASH)) | (v == u8x16.splat(B_NL))).to_bits();
+        if hit != 0 { return j + (hit.ctz() as usize); }
+        j = j + 16;
+    }
+    while j < n && src[j] != quote && src[j] != B_BACKSLASH && src[j] != B_NL { j = j + 1; }
+    return j;
 }
 
 impl Lexer {
@@ -308,9 +338,11 @@ impl Lexer {
             hi[f] = (id + 1) as% u16;
             if !cls.as_slice()[id] { fixed[f] = true; }
         }
-        let class = class_table(&fixed);
+        let mut class = class_table(&fixed);
         let mut kw_slot = [NO_KIND; 256];
-        let mut kw_max: usize = 0;
+        let mut kw_len = [0u8; 256];
+        let mut kw_text = vec.Vec::<u8>.zeroed(256 * KW_MAX);
+        let mut one = [NO_KIND; 256];
         let mut p_lo = [0u16; 256];
         let mut p_hi = [0u16; 256];
         let mut p_slow = [false; 256];
@@ -328,9 +360,12 @@ impl Lexer {
                 let l = off.as_slice()[k + 1] - off.as_slice()[k];
                 if class[f] & C_IDSTART != 0 {
                     let sp = &text.as_slice()[off.as_slice()[k] as usize..off.as_slice()[k + 1] as usize];
-                    let h = kw_hash(sp);
-                    kw_slot[h] = if kw_slot[h] == NO_KIND then k as% u8 else KW_MANY;
-                    if l as usize > kw_max { kw_max = l as usize; }
+                    let n = sp.len();
+                    let h = kw_hash(sp[0], sp[n >> 1], sp[n - 1], n);
+                    debug.assert(kw_slot[h] == NO_KIND && n <= KW_MAX, "two words share a keyword slot, or one is too long: choose other factors in kw_hash");
+                    kw_slot[h] = k as% u8;
+                    kw_len[h] = n as% u8;
+                    kw_text.as_mut_slice()[KW_MAX * h..KW_MAX * h + n].copy_from(sp);
                 }
                 if l as usize > P_MAX { p_slow[f] = true; }
                 ids.push(k as% u8);
@@ -358,8 +393,12 @@ impl Lexer {
                 p_mask.push(m);
             }
             p_hi[f] = p_id.len() as% u16;
+            if class[f] == 0 && ids.len() > 0 && p_len.as_slice()[p_len.len() - 1] == 1 {
+                one[f] = ids.as_slice()[ids.len() - 1];
+                if ids.len() == 1 { class[f] = C_ALONE; }
+            }
         }
-        return Lexer.{ class: class, first_lo: lo, first_hi: hi, text: text, text_off: off, is_class: cls, kw_slot: kw_slot, kw_max: kw_max, p_lo: p_lo, p_hi: p_hi, p_slow: p_slow, p_id: p_id, p_len: p_len, p_word: p_word, p_mask: p_mask };
+        return Lexer.{ class: class, first_lo: lo, first_hi: hi, text: text, text_off: off, is_class: cls, kw_slot: kw_slot, kw_len: kw_len, kw_text: kw_text, one: one, p_lo: p_lo, p_hi: p_hi, p_slow: p_slow, p_id: p_id, p_len: p_len, p_word: p_word, p_mask: p_mask };
     }
 
     // The fixed spelling (or class name) of terminal id.
@@ -384,79 +423,96 @@ impl Lexer {
         return self.class[b as usize] & C_BAD != 0;
     }
 
-    fn skip_idcont(&self, src: &[u8], j0: usize) -> usize {
-        return self.skip_class(src, j0, N_ID, C_IDCONT);
-    }
-
-    // The first offset at or after j0 whose byte is not of class c (C_IDCONT or C_WS, whose
-    // nibble bits are nb), else src.len(): 16 bytes a step while a whole block lies inside src
-    // (the nibble tables, one compare, the lowest bit of the mask), then byte by byte.
-    fn skip_class(&self, src: &[u8], j0: usize, nb: u8, c: u8) -> usize {
-        let n = src.len();
-        let mut j = j0;
-        if j + 16 <= n {
-            let hi = u8x16.load(&NIB_HI, 0);
-            let lo = u8x16.load(&NIB_LO, 0);
-            let low = u8x16.splat(15);
-            let want = u8x16.splat(nb);
-            let zero = u8x16.splat(0);
-            while j + 16 <= n {
-                let v = u8x16.load(src, j);
-                let other = ((hi.lookup(v >> 4) & lo.lookup(v & low) & want) == zero).to_bits();
-                if other != 0 { return j + (other.ctz() as usize); }
-                j = j + 16;
-            }
-        }
-        while j < n && self.class[src[j] as usize] & c != 0 { j = j + 1; }
-        return j;
-    }
-
     // The offset of the first non-whitespace byte at or after j0, else src.len().
     pub fn skip_ws(&self, src: &[u8], j0: usize) -> usize {
-        return self.skip_class(src, j0, N_WS, C_WS);
+        return class_end(src, j0, N_WS);
     }
 
-    // The end of the identifier bytes from j0 (`[0-9A-Za-z_]*`).
-    pub fn idcont_end(&self, src: &[u8], j0: usize) -> usize {
-        return self.skip_idcont(src, j0);
-    }
-
-    // The terminal of fixed spelling s (nonempty, its first byte an identifier start), or
-    // NO_KIND: for a word its keyword, for `as` and the byte after it an `as` operator. The one
-    // candidate of its `kw_hash` slot, compared once.
     pub fn keyword(&self, s: &[u8]) -> u8 {
         let n = s.len();
-        if n > self.kw_max { return NO_KIND; }
-        let id = self.kw_slot[kw_hash(s)];
-        if id == NO_KIND { return NO_KIND; }
-        if id == KW_MANY { return self.keyword_scan(s); }
-        let sp = self.spelling(id as usize);
-        if sp.len() != n { return NO_KIND; }
-        for k in 0..n {
-            if sp[k] != s[k] { return NO_KIND; }
-        }
-        return id;
+        let h = kw_hash(s[0], s[n >> 1], s[n - 1], n);
+        if self.kw_len[h] as usize != n || !self.kw_text.as_slice()[KW_MAX * h..KW_MAX * h + n].eq(s) { return NO_KIND; }
+        return self.kw_slot[h];
     }
 
-    // `keyword` by a scan of the spellings starting with s's first byte.
-    pub fn keyword_scan(&self, s: &[u8]) -> u8 {
-        let f = s[0] as usize;
-        let cls = self.is_class.as_slice();
-        let o = self.text_off.as_slice();
-        for id in self.first_lo[f]..self.first_hi[f] {
-            let k = id as usize;
-            if !cls[k] && (o[k + 1] - o[k]) as usize == s.len() && text.eq(self.spelling(k), s) { return id as% u8; }
-        }
-        return NO_KIND;
+    fn word_kind(&self, src: &[u8], i: usize, n: usize) -> u8 {
+        let h = kw_hash(src[i], src[i + (n >> 1)], src[i + n - 1], n);
+        if self.kw_len[h] as usize != n { return terminals.T_IDENT; }
+        let same = (u8x16.load(src, i) == u8x16.load(self.kw_text.as_slice(), KW_MAX * h)).to_bits() as u32 | 0xffffu32 << (n as% u32);
+        return if same & 0xffff == 0xffff then self.kw_slot[h] else terminals.T_IDENT;
     }
 
-    // The keyword slots several fixed words share (0 for the grammar's words: one compare each).
-    pub fn keyword_slots_shared(&self) -> usize {
-        let mut n: usize = 0;
-        for h in 0usize..256 {
-            if self.kw_slot[h] == KW_MANY { n = n + 1; }
+    fn lex_block(&self, src: &[u8], i: usize, limit: usize, kinds: &mut [u8], starts: &mut [u32], first: usize, errs: &mut Errs) -> (usize, usize) {
+        let (id, other) = block_bits(src, i);
+        let paired = other >> 1 | 0x8000_0000_0000_0000;
+        let mut m = other | id & ~(id << 1);
+        let mut n = first;
+        while m != 0 {
+            let k = m.ctz() as u64;
+            let p = i + k as usize;
+            let c = src[p];
+            let cls = self.class[c as usize];
+            let mut kind = self.one[c as usize];
+            let mut e = p + 1;
+            m = m & (m - 1);
+            if kind != NO_KIND && ((paired >> k) & 1 == 0 || cls & C_ALONE != 0) {
+                kinds[n] = kind;
+                starts[n] = p as% u32;
+                n = n + 1;
+                continue;
+            }
+            kind = NO_KIND;
+            if cls & C_IDCONT != 0 {
+                e = p + (~(id >> k)).ctz() as usize;
+                if e == i + 64 { e = ident_end(src, e); }
+                if cls & C_IDSTART != 0 {
+                    kind = if e - p > KW_MAX then terminals.T_IDENT else self.word_kind(src, p, e - p);
+                    if kind == terminals.T_KW_AS || (e == p + 1 && c == B_F && src[e] == B_DQUOTE) { kind = NO_KIND; }
+                } else if e == p + 1 && src[e] != B_DOT {
+                    kind = terminals.T_INT_LIT;
+                }
+            }
+            if c == B_SLASH && src[p + 1] == B_SLASH {
+                e = line_end(src, p + 2);
+                if e > limit { return (p, n); }
+            } else {
+                if kind == NO_KIND {
+                    let mark = errs.len();
+                    let (scanned, end) = self.scan(src, p, n > 0 && kinds[n - 1] == terminals.T_DOT && starts[n - 1] as usize + 1 == p, errs);
+                    if end > limit {
+                        errs.truncate(mark);
+                        return (p, n);
+                    }
+                    kind = scanned;
+                    e = end;
+                }
+                kinds[n] = kind;
+                starts[n] = p as% u32;
+                n = n + 1;
+            }
+            if e >= i + 64 { return (e, n); }
+            m = m & (0xffff_ffff_ffff_ffff << ((e - i) as% u64));
         }
-        return n;
+        return (i + 64, n);
+    }
+
+    fn lex_blocks(&self, src: &[u8], first: usize, limit: usize, out: &mut Tokens, errs: &mut Errs) -> usize {
+        let mut i = first;
+        let mut n = out.kind.len();
+        while i + 80 <= limit {
+            if n + 64 > out.kind.len() {
+                out.kind.resize(n + 4096, 0);
+                out.start.resize(n + 4096, 0);
+            }
+            let (next, used) = self.lex_block(src, i, limit, out.kind.as_mut_slice(), out.start.as_mut_slice(), n, errs);
+            n = used;
+            let whole = next >= i + 64;
+            i = next;
+            if !whole { break; }
+        }
+        out.kind.truncate(n);
+        out.start.truncate(n);
+        return i;
     }
 
     // Lexes src (file F = out.files()) and appends its tokens, errors, and stop reason to out.
@@ -484,8 +540,9 @@ impl Lexer {
             errs.push(E_BOM, 0, 3);
             i = 3;
         }
-        // the end of the last token when it was a `.`, else n + 1 (no offset)
-        let mut dot_end = n + 1;
+        out.kind.reserve(n / 3);
+        out.start.reserve(n / 3);
+        i = self.lex_blocks(src, i, limit, out, &mut errs);
         while i < limit {
             let c = src[i];
             if self.class[c as usize] & C_WS != 0 {
@@ -501,7 +558,7 @@ impl Lexer {
                 continue;
             }
             let mark = errs.len();
-            let (kind, end) = self.scan(src, i, dot_end == i, &mut errs);
+            let (kind, end) = self.scan(src, i, out.dot_before(i), &mut errs);
             if end > limit {
                 // the token holds the invalid byte: not listed, except a run of bad bytes, which
                 // ends at it (the invalid byte is no character)
@@ -513,7 +570,6 @@ impl Lexer {
                 break;
             }
             out.push(kind, i);
-            dot_end = if kind == terminals.T_DOT then end else n + 1;
             i = end;
         }
         let eof = if stopped then limit else n;
@@ -586,7 +642,7 @@ impl Lexer {
         if c == B_DQUOTE { return scan_quoted(src, i, false, errs); }
         if c == B_QUOTE {
             if self.is_idstart(at(src, i + 1)) {
-                let j = self.skip_idcont(src, i + 2);
+                let j = ident_end(src, i + 2);
                 if at(src, j) != B_QUOTE {
                     errs.push(E_LIFETIME, i, j);
                     return (KIND_ERROR, j);
@@ -602,7 +658,7 @@ impl Lexer {
     }
 
     fn scan_word(&self, src: &[u8], i: usize) -> (u8, usize) {
-        let j = self.skip_idcont(src, i + 1);
+        let j = ident_end(src, i + 1);
         if j == i + 1 && src[i] == B_UNDERSCORE { return (terminals.T_UNDERSCORE, j); }
         if j == i + 2 && j < src.len() && src[i] == B_A && src[i + 1] == B_S {
             let op = self.keyword(&src[i..j + 1]);
@@ -613,9 +669,9 @@ impl Lexer {
     }
 
     fn scan_number(&self, src: &[u8], i: usize, after_dot: bool) -> (u8, usize) {
-        if after_dot { return (terminals.T_INT_LIT, self.skip_idcont(src, i + 1)); }
+        if after_dot { return (terminals.T_INT_LIT, ident_end(src, i + 1)); }
         let b1 = at(src, i + 1);
-        if src[i] == B_0 && (b1 == B_X || b1 == B_B || b1 == B_O) { return (terminals.T_INT_LIT, self.skip_idcont(src, i + 2)); }
+        if src[i] == B_0 && (b1 == B_X || b1 == B_B || b1 == B_O) { return (terminals.T_INT_LIT, ident_end(src, i + 2)); }
         let mut j = skip_digits(src, i + 1);
         let mut float = false;
         if at(src, j) == B_DOT && is_digit(at(src, j + 1)) {
@@ -633,7 +689,7 @@ impl Lexer {
                 j = skip_digits(src, j + 3);
             }
         }
-        let end = self.skip_idcont(src, j);
+        let end = ident_end(src, j);
         return (if float then terminals.T_FLOAT_LIT else terminals.T_INT_LIT, end);
     }
 
@@ -676,7 +732,7 @@ impl Lexer {
         loop {
             if !self.is_idstart(at(src, k)) { return 0; }
             let s = k;
-            k = self.skip_idcont(src, k + 1);
+            k = ident_end(src, k + 1);
             if k == s + 1 && src[s] == B_UNDERSCORE { return 0; }
             let kw = self.keyword(&src[s..k]);
             if kw != NO_KIND && !(head && kw == terminals.T_KW_SELF) { return 0; }
@@ -737,25 +793,67 @@ impl Lexer {
     }
 }
 
+struct Part {
+    files: (usize, usize),
+    out: Tokens,
+}
+
+pub fn build(lx: &Lexer, set: &source.SourceSet) -> Tokens {
+    return build_jobs(lx, set, source.jobs_for(set.bytes.len(), PAR_BYTES));
+}
+
+pub fn build_jobs(lx: &Lexer, set: &source.SourceSet, jobs: usize) -> Tokens {
+    let off = set.file_off.as_slice();
+    let cuts = source.cuts(set.files(), jobs, fn(f: usize) -> usize { return off[f] as usize; });
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
+    for j in 1..cuts.len() { parts.push(Part.{ files: (cuts.as_slice()[j - 1], cuts.as_slice()[j]), out: Tokens.new() }); }
+    let ps = parts.as_mut_slice();
+    thread.par_for_mut(ps, fn(_j: usize, p: &mut Part) {
+        for f in p.files.0..p.files.1 { lx.lex_file(set.file(f), &mut p.out); }
+    });
+    if ps.len() == 1 { return mem.replace(&mut ps[0].out, Tokens.new()); }
+    let mut all = Tokens.new();
+    let (mut ntok, mut nerr) = (0u32, 0u32);
+    for j in 0..ps.len() {
+        let p = &ps[j].out;
+        for f in 1..p.file_tok.len() {
+            all.file_tok.push(ntok + p.file_tok.as_slice()[f]);
+            all.file_err.push(nerr + p.file_err.as_slice()[f]);
+        }
+        all.stop.extend_from_slice(p.stop.as_slice());
+        all.err_code.extend_from_slice(p.err_code.as_slice());
+        all.err_start.extend_from_slice(p.err_start.as_slice());
+        all.err_end.extend_from_slice(p.err_end.as_slice());
+        ntok = ntok + p.kind.len() as% u32;
+        nerr = nerr + p.err_code.len() as% u32;
+    }
+    let mut cols = [
+        source.Col.of_bytes(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u8> { return &mut p.out.kind; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.out.start; })),
+    ];
+    source.join(&mut cols);
+    all.kind = cols[0].bytes();
+    all.start = cols[1].words();
+    return all;
+}
+
 // `"…"` (is_char false) or `'…'` at i.
 fn scan_quoted(src: &[u8], i: usize, is_char: bool, errs: &mut Errs) -> (u8, usize) {
     let quote = if is_char then B_QUOTE else B_DQUOTE;
     let ok = if is_char then terminals.T_CHAR_LIT else terminals.T_STR_LIT;
     let n = src.len();
-    let mut j = i + 1;
-    loop {
-        if j >= n {
-            errs.push(E_EOF_IN_LITERAL, i, n);
-            return (KIND_ERROR, n);
-        }
+    let mut j = literal_run(src, i + 1, quote);
+    while j < n {
         let b = src[j];
         if b == quote { return (ok, j + 1); }
         if b == B_NL {
             errs.push(E_NEWLINE_IN_LITERAL, i, j);
             return (KIND_ERROR, j);
         }
-        j = j + (if b == B_BACKSLASH && j + 1 < n && src[j + 1] != B_NL then 2 else 1);
+        j = literal_run(src, j + (if j + 1 < n && src[j + 1] != B_NL then 2 else 1), quote);
     }
+    errs.push(E_EOF_IN_LITERAL, i, n);
+    return (KIND_ERROR, n);
 }
 
 // Where the hole whose `{` is at h ends: (the end of its text, where the literal scan resumes).

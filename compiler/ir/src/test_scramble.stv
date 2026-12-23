@@ -16,7 +16,7 @@
 //   order followed by copies of some entries, each operand naming either copy;
 // - regroups the instruction rows of the blocks, the target rows of the terminators, and the
 //   operand rows in a random order, with unreferenced rows between the groups.
-import canon;
+import bytes;
 import model;
 import types;
 import generated.ir_text_terminals;
@@ -41,7 +41,7 @@ pub fn scramble(m: &mut model.Module, seed: u64) {
     let mut r = test_util.Rng.new(seed);
     let u = unused_rows(m, &mut r);
     let mut o = bodies(&*m, &mut r, &u);
-    canon.take_bodies(m, &mut o);
+    m.take_bodies(&mut o);
     regroup_rows(m, &mut r);
 }
 
@@ -483,4 +483,11 @@ fn regroup_rows(m: &mut model.Module, r: &mut test_util.Rng) {
     let id = perm.gather(m.opnd_id.as_slice(), oidx.as_slice());
     m.opnd_kind = kind;
     m.opnd_id = id;
+}
+
+pub fn put(o: &mut vec.Vec<u8>, parts: &[&str], k: u32) {
+    for i in 0..parts.len() {
+        if i > 0 { bytes.push_u32(o, k); }
+        bytes.push_str(o, parts[i]);
+    }
 }

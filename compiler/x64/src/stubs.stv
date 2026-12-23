@@ -14,9 +14,9 @@ import be.link;
 import ir.bytes;
 import ir.model;
 import ir.types;
-import obj.dwarf;
 import obj.image;
-import obj.stub;
+import obj.reloc;
+import prims.col;
 import std.mem;
 import std.vec;
 
@@ -74,21 +74,25 @@ pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
 
 // Defines symbol `id` as the fn `code`: its bytes, relocations, and line rows, in order.
 pub fn define_code(img: &mut image.Image, id: u32, code: &asm.FuncCode) -> Result<(), cg.Fault> {
-    let r = img.define_func(id, code.code.as_slice());
-    defined(img, r, id)?;
-    let rs = code.relocs.as_slice();
-    for i in 0..rs.len() {
-        let k = match rs[i].kind {
+    let lo = img.own().mark();
+    push_code(img.own(), code);
+    let hi = img.own().mark();
+    let r = img.define_range(id, image.S_FUNC, 0, lo, hi, 1);
+    return defined(img, r, id);
+}
+
+pub fn push_code(out: &mut image.Parts, code: &asm.FuncCode) {
+    out.pool.extend_from_slice(code.code.as_slice());
+    for r in &code.relocs {
+        let k = match r.kind {
             asm.RelocKind.X86Pc32 => image.R_X86_PC32,
             asm.RelocKind.Abs64 => image.R_ABS64,
         };
-        let _ = img.add_reloc(rs[i].offset, k, rs[i].sym, rs[i].addend);
+        out.add_reloc(r.offset, k, r.sym, r.addend);
     }
-    let ls = code.lines.as_slice();
-    for i in 0..ls.len() {
-        let _ = img.add_row(ls[i].offset, ls[i].file, ls[i].line, ls[i].column);
+    for l in &code.lines {
+        out.add_row(l.offset, l.file, l.line, l.column);
     }
-    return Result.Ok(());
 }
 
 // Declares `name` and defines it as the fn `code`.
@@ -220,12 +224,14 @@ pub fn push_file_path(out: &mut vec.Vec<u8>, p: &[u8]) {
     out.extend_from_slice(&p[k..p.len()]);
 }
 
-// `__stave_site_table` from the site rows of `m`; `file_of`: per site row its index in the
-// file list (first-use order of the site files). `u64 count`, then 32-byte rows `{file u64,
-// file_len u32, line u32, fn u64, fn_len u32, col u32}`; the file and fn path words are `abs64`
-// relocations to the strings `__stave_file.K` and `__stave_fnpath.K` (an empty fn path: none,
-// 0). The fn path strings are numbered in first-use order.
-pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> Result<u32, cg.Fault> {
+pub struct Sites {
+    pub table: u32,
+    file_sym: vec.Vec<u32>,
+    file_len: vec.Vec<u32>,
+    fn_sym: vec.Vec<u32>,
+}
+
+pub fn site_strings(m: &model.Module, file_of: &[u32], path_of: &[u32], img: &mut image.Image) -> Result<Sites, cg.Fault> {
     let n = file_of.len();
     let mut nfiles: usize = 0;
     for r in 0..n {
@@ -246,61 +252,55 @@ pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> R
         file_sym.push(s);
         file_len.push(p.len() as% u32);
     }
-    let mut ids = vec.Vec::<u32>.with_capacity(n);
-    for r in 0..n {
-        ids.push(r as% u32);
-    }
-    let first = link.first_equal(&m.site_fn, ids.as_slice());
     let mut fn_sym = vec.Vec::<u32>.with_capacity(n);
     let mut nfn: u64 = 0;
-    let mut b = vec.Vec::<u8>.with_capacity(8 + 32 * n);
-    let mut rel_off = vec.Vec::<u32>.new();
-    let mut rel_sym = vec.Vec::<u32>.new();
-    stub.push64(&mut b, n as u64);
     for r in 0..n {
-        let at = b.len() as% u32;
-        let mut fs = cg.NONE;
-        let mut fl: u32 = 0;
-        let fi = file_of[r] as usize;
-        if fi < file_sym.len() {
-            fs = file_sym.as_slice()[fi];
-            fl = file_len.as_slice()[fi];
+        let j = path_of[r] as usize;
+        if j != r {
+            let s = fn_sym[j];
+            fn_sym.push(s);
+            continue;
         }
         let path = m.site_fn.row(r);
-        let mut ps = cg.NONE;
-        if path.len() != 0 {
-            let j = first.as_slice()[r] as usize;
-            if j == r {
-                name.clear();
-                bytes.push_str(&mut name, "__stave_fnpath.");
-                bytes.push_u64(&mut name, nfn);
-                nfn = nfn + 1;
-                ps = rodata(img, name.as_slice(), path, 1)?;
-            } else {
-                ps = fn_sym.as_slice()[j];
+        if path.len() == 0 {
+            fn_sym.push(cg.NONE);
+            continue;
+        }
+        name.clear();
+        bytes.push_str(&mut name, "__stave_fnpath.");
+        bytes.push_u64(&mut name, nfn);
+        nfn = nfn + 1;
+        fn_sym.push(rodata(img, name.as_slice(), path, 1)?);
+    }
+    let id = img.declare(mem.str_bytes(SITE_TABLE));
+    return Result.Ok(Sites.{ table: id, file_sym: file_sym, file_len: file_len, fn_sym: fn_sym });
+}
+
+impl Sites {
+    pub fn rows(&self, m: &model.Module, file_of: &[u32], out: &mut image.Parts) {
+        let n = file_of.len();
+        let base = out.pool.len();
+        out.pool.resize(base + 8 + 32 * n, 0);
+        let mut rel_off = vec.Vec::<u32>.with_capacity(2 * n);
+        let mut rel_sym = vec.Vec::<u32>.with_capacity(2 * n);
+        let b = &mut out.pool.as_mut_slice()[base..base + 8 + 32 * n];
+        reloc.wr64(b, 0, n as u64);
+        for r in 0..n {
+            let at = 8 + 32 * r;
+            let fi = file_of[r] as usize;
+            rel_off.push(at as% u32);
+            rel_sym.push(self.file_sym[fi]);
+            let mut fn_len: u32 = 0;
+            if self.fn_sym[r] != cg.NONE {
+                fn_len = m.site_fn.row_len(r) as% u32;
+                rel_off.push((at + 16) as% u32);
+                rel_sym.push(self.fn_sym[r]);
             }
+            reloc.wr_words(b, at, [0, 0, self.file_len[fi], m.site_line[r]]);
+            reloc.wr_words(b, at + 16, [0, 0, fn_len, m.site_col[r]]);
         }
-        fn_sym.push(ps);
-        stub.push64(&mut b, 0);
-        dwarf.push32(&mut b, fl);
-        dwarf.push32(&mut b, m.site_line.as_slice()[r]);
-        stub.push64(&mut b, 0);
-        dwarf.push32(&mut b, if ps == cg.NONE then 0u32 else path.len() as% u32);
-        dwarf.push32(&mut b, m.site_col.as_slice()[r]);
-        if fs != cg.NONE {
-            rel_off.push(at);
-            rel_sym.push(fs);
-        }
-        if ps != cg.NONE {
-            rel_off.push(at + 16);
-            rel_sym.push(ps);
-        }
+        out.add_relocs(image.R_ABS64, rel_off.as_slice(), rel_sym.as_slice());
     }
-    let id = rodata(img, mem.str_bytes(SITE_TABLE), b.as_slice(), 8)?;
-    for k in 0..rel_off.len() {
-        let _ = img.add_reloc(rel_off.as_slice()[k], image.R_ABS64, rel_sym.as_slice()[k], 0);
-    }
-    return Result.Ok(id);
 }
 
 // The statics of `m`: `.bss` when zero-initialized with no address word, else `.data`; an
@@ -387,17 +387,22 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut 
 // u32}`; each `pc_lo` is an `abs64_body` relocation (the fn's body, never its jump-table stub).
 pub fn pc_table(img: &mut image.Image, id: u32, row_sym: &[u32], row_site: &[u32]) -> Result<(), cg.Fault> {
     let n = row_sym.len();
-    let mut b = vec.Vec::<u8>.with_capacity(8 + 16 * n);
-    stub.push64(&mut b, n as u64);
-    for k in 0..n {
-        stub.push64(&mut b, 0);
-        dwarf.push32(&mut b, row_site[k]);
-        dwarf.push32(&mut b, 0);
+    let own = img.own();
+    let lo = own.mark();
+    let end = lo.pool + 8 + 16 * n;
+    own.pool.resize(end, 0);
+    let mut off = vec.Vec::<u32>.with_capacity(n);
+    {
+        let b = &mut own.pool.as_mut_slice()[lo.pool..end];
+        reloc.wr64(b, 0, n as u64);
+        for k in 0..n {
+            let at = 8 + 16 * k;
+            off.push(at as% u32);
+            reloc.wr_words(b, at, [0, 0, row_site[k], 0]);
+        }
     }
-    let r = img.define_rodata(id, b.as_slice(), 8);
-    defined(img, r, id)?;
-    for k in 0..n {
-        let _ = img.add_reloc((8 + 16 * k) as% u32, image.R_ABS64_BODY, row_sym[k], 0);
-    }
-    return Result.Ok(());
+    own.add_relocs(image.R_ABS64_BODY, off.as_slice(), row_sym);
+    let hi = own.mark();
+    let r = img.define_range(id, image.S_RODATA, 0, lo, hi, 8);
+    return defined(img, r, id);
 }

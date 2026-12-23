@@ -7,10 +7,8 @@
 // `[` of an index; the `.{` of a struct literal; the operator token of a user operator; the int
 // token of a tuple element; the `?`; the last token of a fn item made a value; the `for` token of
 // a loop's `next`; the f-string token of each hole's `Display.fmt` (one row per hole, in order).
-// Rows are appended while the bodies are checked, tagged with the body's decl and check
-// (`pass`); `finish` keeps the rows of each body's last check, sorted by token (stable). A step
-// without a row, a row of kind `T_UNK`, and a token the checker gave two different rows (both
-// become `T_UNK`) are unknown: the reader's body is unknown.
+// A step without a row, a row of kind `T_UNK`, and a token the checker gave two different rows
+// (both become `T_UNK`) are unknown: the reader's body is unknown.
 //
 // Columns of a row: `kind`; `decl` by kind; `idx` a field, element, or variant position, an
 // operator trait's position in `traits.OPS`; `derefs` the auto-derefs before the step; `adj` the
@@ -19,12 +17,12 @@
 // not decided), a type no node has when the step is not the chain's last; `meth` the method an
 // operator calls (NONE for every other kind).
 //
-// Bindings: the generic bindings of a body's calls are scratch of one check. Each check keeps its
-// pool at its end, raw (a type, `tc_rows.CB | k` a const binding, NONE unbound; after a struct
-// literal's bindings the field decl each field expression names tagged with `tc_rows.WHY_DECL`),
-// with the body's const arguments (three words each), one range per decl: the last check's.
+// Bindings: the generic bindings of a body's calls, raw (a type, `tc_rows.CB | k` a const
+// binding, NONE unbound; after a struct literal's bindings the field decl each field expression
+// names tagged with `tc_rows.WHY_DECL`), with the body's const arguments (three words each), one
+// range per decl.
 //
-// Node facts, per global node row, reset with the checker's rows when a body is checked again:
+// Node facts, per global node row:
 // `co` the coercion made at a coercion site (`C_*`, with `C_SHARED` for a `&mut` given as a `&`
 // of another pointee form and `C_REBORROW` for a `&mut` argument; read through `taken`);
 // `cw` the type wanted there (an argument: its param type with the call's bindings); `bm` a
@@ -32,7 +30,7 @@
 // or-pattern alternative stands for (NONE: none); `fk` a `for` loop's kind; `call` the target
 // row an `Args` or `StructLit` row's call fills, and a chain's pending method.
 //
-// Per decl, after the rounds: `body` flags (`B_*`).
+// Per decl: `body` flags (`B_*`).
 import ast;
 import consteval;
 import decls;
@@ -259,6 +257,7 @@ pub fn open_refusal(o: u8) -> &str {
 }
 
 pub struct Facts {
+    pub org: usize,
     pub tok: vec.Vec<u32>,
     pub d: vec.Vec<u32>,
     pub pass: vec.Vec<u32>,
@@ -302,6 +301,7 @@ pub struct Facts {
 // The facts of a program of n node rows and nd decls, none recorded.
 pub fn new(n: usize, nd: usize) -> Facts {
     return Facts.{
+        org: 0,
         tok: vec.Vec::<u32>.new(),
         d: vec.Vec::<u32>.new(),
         pass: vec.Vec::<u32>.new(),
@@ -342,18 +342,6 @@ impl Facts {
         return self.tok.len();
     }
 
-    // The node facts of rows lo..=hi back to none (a body checked again).
-    pub fn reset(&mut self, lo: usize, hi: usize) {
-        for r in lo..hi + 1 {
-            self.co.as_mut_slice()[r] = C_NONE;
-            self.cw.as_mut_slice()[r] = NONE;
-            self.bm.as_mut_slice()[r] = BM_NONE;
-            self.canon.as_mut_slice()[r] = NONE;
-            self.fk.as_mut_slice()[r] = FK_NONE;
-            self.call.as_mut_slice()[r] = NONE;
-        }
-    }
-
     // A target row of check pass of body d at token tok; its value not decided yet. Its index.
     pub fn target(&mut self, tok: u32, d: u32, pass: u32, kind: u8, decl: u32, idx: u32, derefs: u32, adj: u8, blo: u32, ty: u32) -> u32 {
         let r = self.tok.len() as% u32;
@@ -391,13 +379,13 @@ impl Facts {
 
     // Coercion kind c at node e, a reborrow it has kept.
     pub fn set_co(&mut self, e: usize, c: u8) {
-        let o = self.co.as_slice()[e];
-        self.co.as_mut_slice()[e] = (o & C_REBORROW) | c;
+        let o = self.co.as_slice()[e - self.org];
+        self.co.as_mut_slice()[e - self.org] = (o & C_REBORROW) | c;
     }
 
     pub fn reborrow(&mut self, e: usize) {
-        let o = self.co.as_slice()[e];
-        self.co.as_mut_slice()[e] = o | C_REBORROW;
+        let o = self.co.as_slice()[e - self.org];
+        self.co.as_mut_slice()[e - self.org] = o | C_REBORROW;
     }
 
     // Whether check pass `pass` of body d met such a form (`silent`) so far.
@@ -503,10 +491,30 @@ impl Facts {
         self.cw3.extend_from_slice(cargs);
     }
 
-    // After the rounds (last_pass: per decl its last check): the rows of each body's last check,
-    // sorted by token, their bindings rows as words of `bw`; a token with two different rows
-    // (beside the holes of an f-string) is unknown.
+    fn swap_rows(&mut self, f: &mut Facts) {
+        mem.swap(&mut self.tok, &mut f.tok);
+        mem.swap(&mut self.d, &mut f.d);
+        mem.swap(&mut self.pass, &mut f.pass);
+        mem.swap(&mut self.kind, &mut f.kind);
+        mem.swap(&mut self.decl, &mut f.decl);
+        mem.swap(&mut self.idx, &mut f.idx);
+        mem.swap(&mut self.derefs, &mut f.derefs);
+        mem.swap(&mut self.adj, &mut f.adj);
+        mem.swap(&mut self.blo, &mut f.blo);
+        mem.swap(&mut self.ty, &mut f.ty);
+        mem.swap(&mut self.val, &mut f.val);
+        mem.swap(&mut self.meth, &mut f.meth);
+    }
+
     pub fn finish(&mut self, last_pass: &[u32]) {
+        self.settle(last_pass);
+        let mut starts = vec.Vec::<u32>.new();
+        add_starts(&mut starts, self.tok.as_slice(), 0);
+        starts.push(self.tok.len() as% u32);
+        self.tok_lo = starts;
+    }
+
+    pub fn settle(&mut self, last_pass: &[u32]) {
         let mut keep = vec.Vec::<u32>.new();
         let mut keys = vec.Vec::<u32>.new();
         for r in 0..self.tok.len() {
@@ -533,19 +541,34 @@ impl Facts {
             f.val.as_mut_slice()[last as usize] = self.val.as_slice()[r];
             f.meth.as_mut_slice()[last as usize] = self.meth.as_slice()[r];
         }
-        mem.swap(&mut self.tok, &mut f.tok);
-        mem.swap(&mut self.d, &mut f.d);
-        mem.swap(&mut self.pass, &mut f.pass);
-        mem.swap(&mut self.kind, &mut f.kind);
-        mem.swap(&mut self.decl, &mut f.decl);
-        mem.swap(&mut self.idx, &mut f.idx);
-        mem.swap(&mut self.derefs, &mut f.derefs);
-        mem.swap(&mut self.adj, &mut f.adj);
-        mem.swap(&mut self.blo, &mut f.blo);
-        mem.swap(&mut self.ty, &mut f.ty);
-        mem.swap(&mut self.val, &mut f.val);
-        mem.swap(&mut self.meth, &mut f.meth);
-        self.tok_lo = tok_starts(self.tok.as_slice());
+        self.swap_rows(&mut f);
+    }
+
+    pub fn set_starts(&mut self, starts: vec.Vec<u32>) {
+        self.tok_lo = starts;
+    }
+
+    pub fn take(&mut self) -> Facts {
+        let mut f = new(0, 0);
+        f.org = self.org;
+        self.swap_rows(&mut f);
+        mem.swap(&mut self.co, &mut f.co);
+        mem.swap(&mut self.cw, &mut f.cw);
+        mem.swap(&mut self.bm, &mut f.bm);
+        mem.swap(&mut self.canon, &mut f.canon);
+        mem.swap(&mut self.fk, &mut f.fk);
+        mem.swap(&mut self.bw, &mut f.bw);
+        mem.swap(&mut self.cw3, &mut f.cw3);
+        return f;
+    }
+
+    pub fn results(&mut self, org: usize, n: usize) {
+        self.org = org;
+        self.co = col.filled(n, C_NONE);
+        self.cw = col.filled(n, NONE);
+        self.bm = col.filled(n, BM_NONE);
+        self.canon = col.filled(n, NONE);
+        self.fk = col.filled(n, FK_NONE);
     }
 
     // Whether row r (its bindings row blo, as words of `bw`) says what row k of f says.
@@ -617,31 +640,17 @@ impl Facts {
     // the call's bindings), whose kinds are asked in their body's environment.
     pub fn node_roots(&self, lo: usize, hi: usize, out: &mut vec.Vec<u32>) {
         for r in lo..hi + 1 {
-            let t = self.cw.as_slice()[r];
+            let t = self.cw.as_slice()[r - self.org];
             if t != NONE && t != UNK && t != ERR { out.push(t); }
         }
     }
 }
 
-// The first row of each token of a column sorted by token, from token 0 to the last one's, then
-// the row count: rows of token t are out[t]..out[t + 1].
-fn tok_starts(tok: &[u32]) -> vec.Vec<u32> {
-    let n = tok.len();
-    let nt = if n == 0 then 0 else tok[n - 1] as usize + 1;
-    let mut out = col.filled(nt + 1, n as% u32);
-    {
-        let o = out.as_mut_slice();
-        // tokens below t have their start
-        let mut t: usize = 0;
-        for r in 0..n {
-            let k = tok[r] as usize;
-            while t <= k {
-                o[t] = r as% u32;
-                t = t + 1;
-            }
-        }
+pub fn add_starts(out: &mut vec.Vec<u32>, tok: &[u32], first: u32) {
+    for r in 0..tok.len() {
+        let t = tok[r] as usize;
+        if out.len() <= t { out.resize(t + 1, first + r as% u32); }
     }
-    return out;
 }
 
 // The coercion stage0's `coercible` names from type v to want, both decided and different, of

@@ -51,9 +51,11 @@
 // A body that is not contiguous (`!Body.contiguous`) or whose liveness walk visits more than WALK_LIMIT
 // blocks is left without registers.
 import blocks;
+import facts;
 import ir.model;
 import prims.col;
 import prims.sort;
+import std.cmp;
 import std.vec;
 
 // No register: the value lives in the block-local cache or its frame home.
@@ -107,57 +109,6 @@ impl Assignment {
     }
 }
 
-fn block_weight(freq: &[u64], b: u32) -> u64 {
-    let n = freq[b as usize];
-    return if n > 0 then n else 1u64;
-}
-
-// The first register of `rlo..rhi` of the pool at `base` that no interval holds at any of the
-// positions `at`, else NONE. `held[(base + r) * npos + p]`: the interval holding register r at
-// position p, or NONE.
-fn free_in(held: &[u32], npos: usize, base: usize, rlo: usize, rhi: usize, at: &[u32]) -> u32 {
-    for r in rlo..rhi {
-        let row = (base + r) * npos;
-        let mut free = true;
-        for k in 0..at.len() {
-            if held[row + at[k] as usize] != NONE {
-                free = false;
-                break;
-            }
-        }
-        if free { return r as% u32; }
-    }
-    return NONE;
-}
-
-// The weight `w` times the clobbering instructions of block b at or after instruction `at` (up to
-// the block's end `to`) that a value is live across: read after it (`read`: the last read in the
-// block, NONE for none) or live-in at a successor (`stamp[s] == v`); each is appended to `sink`.
-fn across(g: &blocks.Edges, b: usize, at: u32, to: u32, read: u32, next_clob: &[u32], stamp: &[u32], v: u32, w: u64, sink: &mut vec.Vec<u32>) -> u64 {
-    if at >= to { return 0; }
-    let mut out = false;
-    let ss = g.succs(b);
-    for k in 0..ss.len() {
-        let s = ss[k] as usize;
-        if s < stamp.len() && stamp[s] == v { out = true; }
-    }
-    let mut cost: u64 = 0;
-    let mut c = next_clob[at as usize];
-    while c != NONE && c < to {
-        if !out && (read == NONE || read <= c) { break; }
-        cost = cost +| w;
-        sink.push(c);
-        c = if c + 1 < to then next_clob[(c + 1) as usize] else NONE;
-    }
-    return cost;
-}
-
-// One past the last instruction of block b, as an index into the body.
-fn blk_end(bd: &blocks.Body, m: &model.Module, b: u32) -> usize {
-    let (_, ih) = bd.insts(m, b as usize);
-    return ih - bd.ilo;
-}
-
 // Assigns registers to the values of fn f.
 // - `order`: the reachable blocks in emission order, entry first.
 // - `class`: per value CLASS_INT / CLASS_FLOAT / CLASS_VEC for one that can live in a register of
@@ -175,410 +126,475 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
 // before a clobber. A value that crosses a clobbering instruction and is an operand of any
 // clobbering instruction, reading first or not, still gets no scratch register with saves.
 pub fn assign_reads(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools) -> Assignment {
+    let g = blocks.edges(m, f);
+    let fa = facts.of(m, f, g.reach.as_slice());
+    let freq = weights(m, f, &g, &g.loops());
+    return assign_in(m, f, &g, &fa, freq.as_slice(), order, class, clobbers, reads_first, pools, &mut Work.new());
+}
+
+fn first_reg(free: u64, base: u32, lo: u32, hi: u32) -> u32 {
+    if hi <= lo { return NONE; }
+    let set = free & ((0xffff_ffff_ffff_ffffu64 >> ((64 - (hi - lo)) as u64)) << ((base + lo) as u64));
+    return if set == 0 then NONE else (set.ctz() as% u32) - base;
+}
+
+struct Clobbers {
+    next: vec.Vec<u32>,
+    lo: vec.Vec<u32>,
+    hi: vec.Vec<u32>,
+}
+
+impl Clobbers {
+    fn fill(&mut self, m: &model.Module, bd: &blocks.Body, clobbers: &[bool]) {
+        col.refill(&mut self.next, bd.ni, NONE);
+        self.lo.clear();
+        self.hi.clear();
+        let next = self.next.as_mut_slice();
+        for b in 0..bd.nb {
+            let (il, ih) = bd.insts(m, b);
+            let lo = il - bd.ilo;
+            let mut i = ih - bd.ilo;
+            self.lo.push(lo as% u32);
+            self.hi.push(i as% u32);
+            let mut nx = NONE;
+            while i > lo {
+                i = i - 1;
+                if i >= clobbers.len() || clobbers[i] { nx = i as% u32; }
+                next[i] = nx;
+            }
+        }
+    }
+
+    fn across(&self, g: &blocks.Edges, b: usize, at: u32, read: u32, stamp: &[u32], v: u32, w: u64, sink: &mut vec.Vec<u32>) -> u64 {
+        let next = self.next.as_slice();
+        let to = self.hi[b];
+        let mut c = if at < to then next[at as usize] else NONE;
+        if c == NONE { return 0; }
+        let mut out = false;
+        let ss = g.succs(b);
+        for k in 0..ss.len() {
+            if stamp[ss[k] as usize] == v { out = true; }
+        }
+        let mut cost: u64 = 0;
+        while c != NONE {
+            if !out && (read == NONE || read <= c) { break; }
+            cost = cost +| w;
+            sink.push(c);
+            c = if c + 1 < to then next[(c + 1) as usize] else NONE;
+        }
+        return cost;
+    }
+}
+
+struct Chains {
+    head: vec.Vec<u32>,
+    links: vec.Vec<(u32, u32)>,
+}
+
+impl Chains {
+    fn new() -> Chains {
+        return Chains.{ head: vec.Vec::<u32>.new(), links: vec.Vec::<(u32, u32)>.new() };
+    }
+
+    fn reset(&mut self, n: usize) {
+        col.refill(&mut self.head, n, NONE);
+        self.links.clear();
+    }
+
+    fn add(&mut self, v: usize, x: u32) {
+        self.links.push((self.head[v], x));
+        self.head[v] = (self.links.len() - 1) as% u32;
+    }
+}
+
+struct Reads {
+    blocks: Chains,
+    last: vec.Vec<u32>,
+    def_last: vec.Vec<u32>,
+    weight: vec.Vec<u64>,
+    operand: vec.Vec<bool>,
+    early: vec.Vec<bool>,
+}
+
+impl Reads {
+    fn new() -> Reads {
+        return Reads.{ blocks: Chains.new(), last: vec.Vec::<u32>.new(), def_last: vec.Vec::<u32>.new(), weight: vec.Vec::<u64>.new(), operand: vec.Vec::<bool>.new(), early: vec.Vec::<bool>.new() };
+    }
+
+    fn fill(&mut self, fa: &facts.Facts, c: &Clobbers, ilo: usize, pos: &[u32], freq: &[u64], class: &[u8], clobbers: &[bool], reads_first: &[bool]) {
+        let nv = fa.def_block.len();
+        self.blocks.reset(nv);
+        self.last.clear();
+        col.refill(&mut self.def_last, nv, NONE);
+        col.refill(&mut self.weight, nv, 0u64);
+        col.refill(&mut self.operand, nv, false);
+        col.refill(&mut self.early, nv, false);
+        let db = fa.def_block.as_slice();
+        let use_v = fa.use_v.as_slice();
+        let use_row = fa.use_row.as_slice();
+        let def_last = self.def_last.as_mut_slice();
+        let weight = self.weight.as_mut_slice();
+        for v in 0..nv {
+            if class[v] != CLASS_NONE && db[v] != NONE { weight[v] = freq[db[v] as usize]; }
+        }
+        for b in 0..pos.len() {
+            if pos[b] == NONE { continue; }
+            let end = c.hi[b];
+            let (lo, hi) = fa.block_uses(b);
+            for j in lo..hi {
+                let v = use_v[j] as usize;
+                if class[v] == CLASS_NONE || db[v] == NONE || pos[db[v] as usize] == NONE { continue; }
+                let i = (use_row[j] as usize - ilo) as% u32;
+                let iu = i as usize;
+                if i < end && (iu >= clobbers.len() || clobbers[iu]) {
+                    self.operand[v] = true;
+                    if iu >= reads_first.len() || !reads_first[iu] { self.early[v] = true; }
+                }
+                weight[v] = weight[v] +| freq[b];
+                if db[v] as usize == b {
+                    def_last[v] = i;
+                    continue;
+                }
+                let e = self.blocks.head[v];
+                if e != NONE && self.blocks.links[e as usize].1 as usize == b {
+                    self.last[e as usize] = i;
+                } else {
+                    self.blocks.add(v, b as% u32);
+                    self.last.push(i);
+                }
+            }
+        }
+    }
+}
+
+struct Intervals {
+    value: vec.Vec<u32>,
+    def: vec.Vec<u32>,
+    start: vec.Vec<u32>,
+    at: vec.Vec<u32>,
+    light: vec.Vec<u64>,
+    clob: vec.Vec<bool>,
+    // clobbered, and may take a scratch register with saves around the crossings
+    save: vec.Vec<bool>,
+    // the crossings of such values: clobbering instruction, value
+    cross_at: vec.Vec<u32>,
+    cross_v: vec.Vec<u32>,
+}
+
+impl Intervals {
+    fn new() -> Intervals {
+        return Intervals.{
+            value: vec.Vec::<u32>.new(),
+            def: vec.Vec::<u32>.new(),
+            start: vec.Vec::<u32>.new(),
+            at: vec.Vec::<u32>.new(),
+            light: vec.Vec::<u64>.new(),
+            clob: vec.Vec::<bool>.new(),
+            save: vec.Vec::<bool>.new(),
+            cross_at: vec.Vec::<u32>.new(),
+            cross_v: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn fill(&mut self, g: &blocks.Edges, fa: &facts.Facts, c: &Clobbers, rd: &Reads, ilo: usize, pos: &[u32], freq: &[u64], class: &[u8], w: &mut Walk) -> bool {
+        self.value.clear();
+        self.def.clear();
+        self.start.clear();
+        self.at.clear();
+        self.light.clear();
+        self.clob.clear();
+        self.save.clear();
+        self.cross_at.clear();
+        self.cross_v.clear();
+        let nb = pos.len();
+        let head = rd.blocks.head.as_slice();
+        let links = rd.blocks.links.as_slice();
+        // `stamp[b] == v`: v is live-in at b; `ustamp[b] == v`: v is read in b, last at `uat[b]`
+        col.refill(&mut w.stamp, nb, NONE);
+        let stamp = w.stamp.as_mut_slice();
+        col.refill(&mut w.ustamp, nb, NONE);
+        let ustamp = w.ustamp.as_mut_slice();
+        col.refill(&mut w.uat, nb, 0u32);
+        let uat = w.uat.as_mut_slice();
+        let stack = &mut w.stack;
+        let sink = &mut w.sink;
+        stack.clear();
+        sink.clear();
+        let mut walked: u64 = 0;
+        for v in 0..class.len() {
+            let d = fa.def_block[v];
+            if class[v] == CLASS_NONE || d == NONE || pos[d as usize] == NONE { continue; }
+            // A param of a later block is written by the branches into it: it crosses blocks even
+            // when every read is in its own block.
+            let param = d != 0 && fa.def_row[v] == NONE && fa.used[v];
+            if head[v] == NONE && !param { continue; }
+            let vv = v as% u32;
+            let mut e = head[v];
+            while e != NONE {
+                let (up, x) = links[e as usize];
+                ustamp[x as usize] = vv;
+                uat[x as usize] = rd.last[e as usize];
+                stack.push(x);
+                e = up;
+            }
+            let first = self.at.len();
+            self.start.push(first as% u32);
+            self.at.push(pos[d as usize]);
+            let mut live: usize = 0;
+            // the clobbering instructions it is live across: in the definition's block after the
+            // definition, then in every live-in block; each counted with its block's frequency
+            loop {
+                match stack.pop() {
+                    Option.Some(x) => {
+                        if x == d || stamp[x as usize] == vv { continue; }
+                        stamp[x as usize] = vv;
+                        self.at.push(x);
+                        live = live + 1;
+                        stack.extend_from_slice(g.preds(x as usize));
+                    }
+                    Option.None => { break; }
+                }
+            }
+            walked = walked + live as u64;
+            if walked > WALK_LIMIT { return false; }
+            let begin = if fa.def_row[v] == NONE then c.lo[d as usize] else (fa.def_row[v] as usize - ilo) as% u32 + 1;
+            let mut cost = c.across(g, d as usize, begin, rd.def_last[v], stamp, vv, freq[d as usize], sink);
+            let xs = &mut self.at[first + 1..first + 1 + live];
+            for k in 0..xs.len() {
+                let x = xs[k] as usize;
+                let read = if ustamp[x] == vv then uat[x] else NONE;
+                cost = cost +| c.across(g, x, c.lo[x], read, stamp, vv, freq[x], sink);
+                xs[k] = pos[x];
+            }
+            let clob = cost > 0 || rd.early[v];
+            let savable = !rd.operand[v] && cost <= rd.weight[v] / 2;
+            if clob && savable {
+                for k in 0..sink.len() {
+                    self.cross_at.push(sink[k]);
+                    self.cross_v.push(vv);
+                }
+            }
+            sink.clear();
+            self.value.push(vv);
+            self.def.push(pos[d as usize]);
+            self.light.push(~rd.weight[v]);
+            self.clob.push(clob);
+            self.save.push(clob && savable);
+        }
+        self.start.push(self.at.len() as% u32);
+        return true;
+    }
+
+    fn positions(&self, i: usize) -> &[u32] from self {
+        return &self.at.as_slice()[self.start[i] as usize..self.start[i + 1] as usize];
+    }
+}
+
+fn ties(m: &model.Module, bd: &blocks.Body, reach: &[bool], class: &[u8], out: &mut Chains) {
+    out.reset(bd.nv);
+    let nv = bd.nv as% u32;
+    for b in 0..bd.nb {
+        if !reach[b] { continue; }
+        let (tl, th) = bd.targets(m, b);
+        for t in tl..th {
+            let on = m.tgt_opnd_n[t];
+            let tb = m.tgt_blk[t] as usize;
+            if on == 0 || tb >= bd.nb { continue; }
+            let (p0, pn) = bd.params(m, tb);
+            let ol = m.tgt_opnd_lo[t] as usize;
+            for k in 0..(if on < pn then on else pn) {
+                let a = blocks.value_of(m, ol + k as usize);
+                let p = p0 + k;
+                if a == p || a >= nv || p >= nv || class[a as usize] == CLASS_NONE || class[p as usize] == CLASS_NONE { continue; }
+                out.add(p as usize, a);
+                out.add(a as usize, p);
+            }
+        }
+    }
+}
+
+struct Walk {
+    stamp: vec.Vec<u32>,
+    ustamp: vec.Vec<u32>,
+    uat: vec.Vec<u32>,
+    stack: vec.Vec<u32>,
+    sink: vec.Vec<u32>,
+}
+
+pub struct Work {
+    pos: vec.Vec<u32>,
+    clobbers: Clobbers,
+    reads: Reads,
+    intervals: Intervals,
+    ties: Chains,
+    walk: Walk,
+    held: vec.Vec<u64>,
+    mine: vec.Vec<u32>,
+    saving: vec.Vec<bool>,
+}
+
+impl Work {
+    pub fn new() -> Work {
+        return Work.{
+            pos: vec.Vec::<u32>.new(),
+            clobbers: Clobbers.{ next: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() },
+            reads: Reads.new(),
+            intervals: Intervals.new(),
+            ties: Chains.new(),
+            walk: Walk.{ stamp: vec.Vec::<u32>.new(), ustamp: vec.Vec::<u32>.new(), uat: vec.Vec::<u32>.new(), stack: vec.Vec::<u32>.new(), sink: vec.Vec::<u32>.new() },
+            held: vec.Vec::<u64>.new(),
+            mine: vec.Vec::<u32>.new(),
+            saving: vec.Vec::<bool>.new(),
+        };
+    }
+}
+
+pub fn weights(m: &model.Module, f: usize, g: &blocks.Edges, loops: &blocks.Loops) -> vec.Vec<u64> {
+    let mut freq = blocks.frequencies(m, f, g, loops);
+    for b in 0..freq.len() { if freq[b] == 0 { freq[b] = 1; } }
+    return freq;
+}
+
+pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools, w: &mut Work) -> Assignment {
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
     let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new(), live_in: vec.Vec::<u64>.new() };
     if !bd.contiguous(m) { return out; }
-    let ints = pools.int_saved as usize + pools.int_scratch as usize;
-    let floats = pools.float_saved as usize + pools.float_scratch as usize;
+    let ints = pools.int_saved as u32 + pools.int_scratch as u32;
+    let floats = pools.float_saved as u32 + pools.float_scratch as u32;
     if order.len() < 2 || (ints == 0 && floats == 0) || ints > 32 || floats > 32 || class.len() < nv { return out; }
-    let mut pos = col.filled(nb, NONE);
+    col.refill(&mut w.pos, nb, NONE);
+    let pos = w.pos.as_mut_slice();
     for k in 0..order.len() {
         let b = order[k] as usize;
-        if b < nb { pos.as_mut_slice()[b] = k as% u32; }
+        if b < nb { pos[b] = k as% u32; }
     }
-    let g = blocks.edges(m, f);
     // `order` must hold every reachable block: the liveness walk follows predecessors
     for b in 0..nb {
-        if g.reach.as_slice()[b] != (pos.as_slice()[b] != NONE) { return out; }
+        if g.reach[b] != (pos[b] != NONE) { return out; }
     }
-    let fq = blocks.frequencies(m, f, &g);
-    let freq = fq.as_slice();
+    let cls = &class[0..nv];
+    w.clobbers.fill(m, &bd, clobbers);
+    w.reads.fill(fa, &w.clobbers, bd.ilo, pos, freq, cls, clobbers, reads_first);
+    if !w.intervals.fill(g, fa, &w.clobbers, &w.reads, bd.ilo, pos, freq, cls, &mut w.walk) || w.intervals.value.len() == 0 { return out; }
+    ties(m, &bd, g.reach.as_slice(), cls, &mut w.ties);
+    out.place(&w.intervals, &w.ties, order, nb, cls, pools, &mut w.held, &mut w.mine, &mut w.saving);
+    return out;
+}
 
-    // Definitions: block and instruction (NONE for a block param) per candidate.
-    let mut def_block = col.filled(nv, NONE);
-    let mut def_inst = col.filled(nv, NONE);
-    let mut weight = col.filled(nv, 0u64);
-    for k in 0..order.len() {
-        let bi = order[k];
-        let b = bi as usize;
-        if b >= nb { continue; }
-        let (p0, pn) = bd.params(m, b);
-        for p in p0..p0 + pn {
-            let v = p as usize;
-            if v < nv && class[v] != CLASS_NONE {
-                def_block.as_mut_slice()[v] = bi;
-                weight.as_mut_slice()[v] = block_weight(freq, bi);
+impl Assignment {
+    fn place(&mut self, iv: &Intervals, tie: &Chains, order: &[u32], nb: usize, class: &[u8], pools: Pools, helds: &mut vec.Vec<u64>, mine: &mut vec.Vec<u32>, saving: &mut vec.Vec<bool>) {
+        let ints = pools.int_saved as u32 + pools.int_scratch as u32;
+        let floats = pools.float_saved as u32 + pools.float_scratch as u32;
+        let by_lo = sort.sort_perm(iv.def.as_slice());
+        let mut light = vec.Vec::<u64>.with_capacity(by_lo.len());
+        for k in 0..by_lo.len() {
+            light.push(iv.light[by_lo[k] as usize]);
+        }
+        let by_w = sort.sort_perm(light.as_slice());
+        let reg = self.reg.as_mut_slice();
+        col.refill(helds, order.len(), 0u64);
+        let held = helds.as_mut_slice();
+        // per value: clobbered, in a scratch register
+        col.refill(saving, class.len(), false);
+        for k in 0..by_w.len() {
+            let i = by_lo[by_w[k] as usize] as usize;
+            let vv = iv.value[i] as usize;
+            let at = iv.positions(i);
+            let cls = class[vv];
+            let clobbered = iv.clob[i];
+            // `saved`: the registers that keep a value of this class across a clobber; `pushed`: the
+            // ones the prologue saves when used.
+            let mut saved = pools.float_saved as u32;
+            let mut pushed = saved;
+            let mut total = floats;
+            let mut vsaved: u32 = 0;
+            let base: u32 = if cls != CLASS_INT then 32 else 0;
+            if cls == CLASS_INT {
+                saved = pools.int_saved as u32;
+                pushed = saved;
+                total = ints;
+            } else if cls == CLASS_VEC {
+                saved = cmp.min(saved, pools.vec_saved as u32);
+            } else {
+                vsaved = cmp.min(saved, pools.vec_saved as u32);
+            }
+            let mut busy: u64 = 0;
+            for j in 0..at.len() { busy = busy | held[at[j] as usize]; }
+            // the lowest register of a tied value that is free here and keeps this value: a saved one
+            // for a clobbered value
+            let mut tied: u64 = 0;
+            let mut e = tie.head[vv];
+            while e != NONE {
+                let (up, with) = tie.links[e as usize];
+                let u = with as usize;
+                if reg[u] != NO_REG && (class[u] == CLASS_INT) == (cls == CLASS_INT) { tied = tied | (1u64 << (base + reg[u] as u32) as u64); }
+                e = up;
+            }
+            let mut r = first_reg(~busy & tied, base, 0, if clobbered then saved else total);
+            if r == NONE && clobbered {
+                r = first_reg(~busy, base, vsaved, saved);
+                if r == NONE { r = first_reg(~busy, base, 0, vsaved); }
+                if r == NONE && iv.save[i] {
+                    // the scratch registers proper: a float register below `float_saved` keeps a
+                    // float but not a vector, and has no save
+                    r = first_reg(~busy, base, pushed, total);
+                    if r != NONE { saving[vv] = true; }
+                }
+            } else if r == NONE {
+                r = first_reg(~busy, base, pushed, total);
+                if r == NONE { r = first_reg(~busy, base, 0, pushed); }
+            }
+            if r != NONE {
+                let bit = 1u64 << (base + r) as u64;
+                for j in 0..at.len() { held[at[j] as usize] = held[at[j] as usize] | bit; }
+                reg[vv] = r as% u8;
             }
         }
-        let (il, ih) = bd.insts(m, b);
-        for row in il..ih {
-            let i = row - bd.ilo;
-            let r = m.ins_res.as_slice()[row];
-            if r != NONE && (r as usize) < nv && class[r as usize] != CLASS_NONE {
-                def_block.as_mut_slice()[r as usize] = bi;
-                def_inst.as_mut_slice()[r as usize] = i as% u32;
-                weight.as_mut_slice()[r as usize] = block_weight(freq, bi);
-            }
-        }
-    }
-    // The entry's params are defined there whatever block lists them in `order`.
-    if nb > 0 {
-        let (p0, pn) = bd.params(m, 0);
-        for p in p0..p0 + pn {
-            let v = p as usize;
-            if v < nv && class[v] != CLASS_NONE && def_block.as_slice()[v] == NONE {
-                def_block.as_mut_slice()[v] = 0;
-                weight.as_mut_slice()[v] = block_weight(freq, 0);
-            }
-        }
-    }
-
-    // Uses in reading order of the blocks in `order`: value, block, instruction (`block_use_sites`).
-    let mut use_v = vec.Vec::<u32>.new();
-    let mut use_i = vec.Vec::<u32>.new();
-    let mut use_b = vec.Vec::<u32>.new();
-    for k in 0..order.len() {
-        let b = order[k] as usize;
-        if b >= nb { continue; }
-        blocks.block_use_sites(m, &bd, b, &mut use_v, &mut use_i);
-        while use_b.len() < use_v.len() {
-            use_b.push(order[k]);
-        }
-    }
-    // Uses in other blocks than the definition, grouped by value, each block once, in `order`,
-    // with the last instruction reading the value there; the last read in the defining block.
-    let mut start = col.filled(nv + 1, 0u32);
-    let mut last = col.filled(nv, NONE);
-    let mut used = col.filled(nv, false);
-    let mut def_last = col.filled(nv, NONE);
-    // read by a clobbering instruction; `early_clob`: by one that may clobber before it reads
-    let mut operand = col.filled(nv, false);
-    let mut early_clob = col.filled(nv, false);
-    for j in 0..use_v.len() {
-        let v = use_v.as_slice()[j] as usize;
-        let bi = use_b.as_slice()[j];
-        if v < nv && def_block.as_slice()[v] != NONE {
-            used.as_mut_slice()[v] = true;
-            let ui = use_i.as_slice()[j] as usize;
-            if ui < blk_end(&bd, m, bi) && (ui >= clobbers.len() || clobbers[ui]) {
-                operand.as_mut_slice()[v] = true;
-                if ui >= reads_first.len() || !reads_first[ui] { early_clob.as_mut_slice()[v] = true; }
-            }
-            let n = weight.as_slice()[v] +| block_weight(freq, bi);
-            weight.as_mut_slice()[v] = n;
-            if def_block.as_slice()[v] == bi {
-                def_last.as_mut_slice()[v] = use_i.as_slice()[j];
-            } else if last.as_slice()[v] != bi {
-                last.as_mut_slice()[v] = bi;
-                let n = start.as_slice()[v + 1] + 1;
-                start.as_mut_slice()[v + 1] = n;
-            }
-        }
-    }
-    for v in 0..nv {
-        let n = start.as_slice()[v + 1] + start.as_slice()[v];
-        start.as_mut_slice()[v + 1] = n;
-    }
-    let mut fill = vec.Vec::<u32>.with_capacity(nv + 1);
-    fill.extend_from_slice(start.as_slice());
-    let mut use_blocks = col.filled(start.as_slice()[nv] as usize, 0u32);
-    let mut use_last = col.filled(start.as_slice()[nv] as usize, 0u32);
-    for v in 0..nv {
-        last.as_mut_slice()[v] = NONE;
-    }
-    for j in 0..use_v.len() {
-        let v = use_v.as_slice()[j] as usize;
-        let bi = use_b.as_slice()[j];
-        if v < nv && def_block.as_slice()[v] != NONE && def_block.as_slice()[v] != bi {
-            if last.as_slice()[v] != bi {
-                last.as_mut_slice()[v] = bi;
-                let a = fill.as_slice()[v];
-                use_blocks.as_mut_slice()[a as usize] = bi;
-                fill.as_mut_slice()[v] = a + 1;
-            }
-            // a block's uses are consecutive and in instruction order
-            let a = fill.as_slice()[v] - 1;
-            use_last.as_mut_slice()[a as usize] = use_i.as_slice()[j];
-        }
-    }
-
-    // Per instruction the first clobbering one at or after it in its block, else NONE; per block
-    // its instruction range.
-    let mut next_clob = col.filled(bd.ni, NONE);
-    let mut blk_lo = col.filled(nb, 0u32);
-    let mut blk_hi = col.filled(nb, 0u32);
-    for b in 0..nb {
-        let (il, ih) = bd.insts(m, b);
-        let lo = (il - bd.ilo) as% u32;
-        let hi = (ih - bd.ilo) as% u32;
-        blk_lo.as_mut_slice()[b] = lo;
-        blk_hi.as_mut_slice()[b] = hi;
-        let mut nx = NONE;
-        let mut i = hi;
-        while i > lo {
-            i = i - 1;
-            if (i as usize) >= clobbers.len() || clobbers[i as usize] { nx = i; }
-            if (i as usize) < next_clob.len() { next_clob.as_mut_slice()[i as usize] = nx; }
-        }
-    }
-
-    // Intervals, by value: the positions in the order of the blocks the value lives in (its
-    // definition's, then those it is live-in at) are `iv_at[iv_start[i]..iv_start[i + 1]]`.
-    let mut iv_value = vec.Vec::<u32>.new();
-    let mut iv_def = vec.Vec::<u32>.new();
-    let mut iv_start = vec.Vec::<u32>.new();
-    let mut iv_at = vec.Vec::<u32>.new();
-    let mut iv_weight = vec.Vec::<u64>.new();
-    let mut iv_class = vec.Vec::<u8>.new();
-    let mut iv_clob = vec.Vec::<bool>.new();
-    // clobbered, and may take a scratch register with saves around the crossings
-    let mut iv_save = vec.Vec::<bool>.new();
-    // the crossings of such values: clobbering instruction, value
-    let mut cross_at = vec.Vec::<u32>.new();
-    let mut cross_v = vec.Vec::<u32>.new();
-    let mut sink = vec.Vec::<u32>.new();
-    // `stamp[b] == v`: v is live-in at b; `ustamp[b] == v`: v is read in b, last at `uat[b]`
-    let mut stamp = col.filled(nb, NONE);
-    let mut ustamp = col.filled(nb, NONE);
-    let mut uat = col.filled(nb, 0u32);
-    let mut stack = vec.Vec::<u32>.new();
-    let mut live = vec.Vec::<u32>.new();
-    let mut walked: u64 = 0;
-    for v in 0..nv {
-        let ul = start.as_slice()[v] as usize;
-        let uh = start.as_slice()[v + 1] as usize;
-        let d = def_block.as_slice()[v];
-        // A param of a later block is written by the branches into it: it crosses blocks even
-        // when every read is in its own block.
-        let param = d != NONE && d != 0 && def_inst.as_slice()[v] == NONE && used.as_slice()[v];
-        if ul == uh && !param { continue; }
-        let vv = v as% u32;
-        for a in ul..uh {
-            let x = use_blocks.as_slice()[a] as usize;
-            ustamp.as_mut_slice()[x] = vv;
-            uat.as_mut_slice()[x] = use_last.as_slice()[a];
-        }
-        stack.clear();
-        live.clear();
-        stack.extend_from_slice(&use_blocks.as_slice()[ul..uh]);
-        while stack.len() > 0 {
-            let top = stack.len() - 1;
-            let x = stack.as_slice()[top];
-            stack.truncate(top);
-            if x == d || stamp.as_slice()[x as usize] == vv { continue; }
-            stamp.as_mut_slice()[x as usize] = vv;
-            live.push(x);
-            walked = walked + 1;
-            stack.extend_from_slice(g.preds(x as usize));
-        }
-        if walked > WALK_LIMIT { return out; }
-        // the clobbering instructions it is live across: in the definition's block after the
-        // definition, then in every live-in block; each counted with its block's frequency
-        let du = d as usize;
-        let di = def_inst.as_slice()[v];
-        let at = if di == NONE then blk_lo.as_slice()[du] else di + 1;
-        let mut cost = across(&g, du, at, blk_hi.as_slice()[du], def_last.as_slice()[v], next_clob.as_slice(), stamp.as_slice(), vv, block_weight(freq, d), &mut sink);
-        for k in 0..live.len() {
-            let x = live.as_slice()[k] as usize;
-            let read = if ustamp.as_slice()[x] == vv then uat.as_slice()[x] else NONE;
-            cost = cost +| across(&g, x, blk_lo.as_slice()[x], blk_hi.as_slice()[x], read, next_clob.as_slice(), stamp.as_slice(), vv, block_weight(freq, x as% u32), &mut sink);
-        }
-        let clob = cost > 0 || early_clob.as_slice()[v];
-        // a scratch register costs a store and a load per crossing, a value in memory a load per read
-        let savable = !operand.as_slice()[v] && cost <= weight.as_slice()[v] / 2;
-        if clob && savable {
-            for k in 0..sink.len() {
-                cross_at.push(sink.as_slice()[k]);
-                cross_v.push(vv);
-            }
-        }
-        sink.clear();
-        iv_value.push(vv);
-        iv_def.push(pos.as_slice()[du]);
-        iv_start.push(iv_at.len() as% u32);
-        iv_at.push(pos.as_slice()[du]);
-        for k in 0..live.len() {
-            iv_at.push(pos.as_slice()[live.as_slice()[k] as usize]);
-        }
-        iv_weight.push(weight.as_slice()[v]);
-        iv_class.push(class[v]);
-        iv_clob.push(clob);
-        iv_save.push(clob && savable);
-    }
-
-    iv_start.push(iv_at.len() as% u32);
-    // Priority: falling weight, then the defining block's position, then value (the intervals are
-    // by value and both sorts are stable).
-    let by_lo = sort.sort_perm(iv_def.as_slice());
-    let mut light = vec.Vec::<u64>.with_capacity(by_lo.len());
-    for k in 0..by_lo.len() {
-        light.push(~iv_weight.as_slice()[by_lo.as_slice()[k] as usize]);
-    }
-    let by_w = sort.sort_perm(light.as_slice());
-
-    // Ties by value: a param and each argument a branch passes it, both ways, in the order of
-    // the blocks and their targets: `tie_v[tie_start[v]..tie_start[v + 1]]`.
-    let mut tie_start = col.filled(nv + 1, 0u32);
-    let mut tie_a = vec.Vec::<u32>.new();
-    let mut tie_b = vec.Vec::<u32>.new();
-    for b in 0..nb {
-        if !g.reach.as_slice()[b] { continue; }
-        let (tl, th) = bd.targets(m, b);
-        for t in tl..th {
-            let tb = m.tgt_blk.as_slice()[t] as usize;
-            if tb >= nb { continue; }
-            let (p0, pn) = bd.params(m, tb);
-            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
-            let on = m.tgt_opnd_n.as_slice()[t];
-            let n = if on < pn then on else pn;
-            for k in 0..n {
-                let a = blocks.value_of(m, ol + k as usize);
-                let p = p0 + k;
-                if a == NONE || a == p || (a as usize) >= nv || (p as usize) >= nv { continue; }
-                if class[a as usize] == CLASS_NONE || class[p as usize] == CLASS_NONE { continue; }
-                tie_a.push(p);
-                tie_b.push(a);
-                tie_a.push(a);
-                tie_b.push(p);
-            }
-        }
-    }
-    for k in 0..tie_a.len() {
-        let v = tie_a.as_slice()[k] as usize;
-        let n = tie_start.as_slice()[v + 1] + 1;
-        tie_start.as_mut_slice()[v + 1] = n;
-    }
-    for v in 0..nv {
-        let n = tie_start.as_slice()[v + 1] + tie_start.as_slice()[v];
-        tie_start.as_mut_slice()[v + 1] = n;
-    }
-    let mut tie_fill = vec.Vec::<u32>.with_capacity(nv + 1);
-    tie_fill.extend_from_slice(tie_start.as_slice());
-    let mut tie_v = col.filled(tie_a.len(), 0u32);
-    for k in 0..tie_a.len() {
-        let v = tie_a.as_slice()[k] as usize;
-        let at = tie_fill.as_slice()[v];
-        tie_v.as_mut_slice()[at as usize] = tie_b.as_slice()[k];
-        tie_fill.as_mut_slice()[v] = at + 1;
-    }
-
-    // `held[(pool * 32 + reg) * npos + p]`: the interval holding the register at position p of the
-    // order; pool 0 is the int registers, pool 1 the float registers.
-    let npos = order.len();
-    let mut held = col.filled(64 * npos, NONE);
-    // per value: clobbered, in a scratch register
-    let mut saving = col.filled(nv, false);
-    for k in 0..by_w.len() {
-        let i = by_lo.as_slice()[by_w.as_slice()[k] as usize] as usize;
-        let at = &iv_at.as_slice()[iv_start.as_slice()[i] as usize..iv_start.as_slice()[i + 1] as usize];
-        let cls = iv_class.as_slice()[i];
-        let clobbered = iv_clob.as_slice()[i];
-        // `saved`: the registers that keep a value of this class across a clobber; `pushed`: the
-        // ones the prologue saves when used.
-        let mut saved = pools.float_saved as usize;
-        let mut pushed = pools.float_saved as usize;
-        let mut total = floats;
-        if cls == CLASS_INT {
-            saved = pools.int_saved as usize;
-            pushed = pools.int_saved as usize;
-            total = ints;
-        } else if cls == CLASS_VEC {
-            let vs = pools.vec_saved as usize;
-            saved = if vs < saved then vs else saved;
-        }
-        let base: usize = if cls != CLASS_INT then 32usize else 0usize;
-        let mut vsaved: usize = 0;
-        if cls == CLASS_FLOAT {
-            let vs = pools.vec_saved as usize;
-            vsaved = if vs < saved then vs else saved;
-        }
-        // the lowest register of a tied value that is free here and keeps this value: a saved one
-        // for a clobbered value
-        let vv = iv_value.as_slice()[i] as usize;
-        let keep = if clobbered then saved else total;
-        let mut r = NONE;
-        for k in tie_start.as_slice()[vv] as usize..tie_start.as_slice()[vv + 1] as usize {
-            let u = tie_v.as_slice()[k] as usize;
-            let ru = out.reg.as_slice()[u];
-            if ru == NO_REG || (class[u] != CLASS_INT) != (cls != CLASS_INT) { continue; }
-            let rt = ru as u32;
-            if (rt as usize) >= keep || (r != NONE && rt >= r) { continue; }
-            if free_in(held.as_slice(), npos, base, rt as usize, rt as usize + 1, at) != NONE { r = rt; }
-        }
-        if r == NONE && clobbered {
-            r = free_in(held.as_slice(), npos, base, vsaved, saved, at);
-            if r == NONE { r = free_in(held.as_slice(), npos, base, 0, vsaved, at); }
-            if r == NONE && iv_save.as_slice()[i] {
-                // the scratch registers proper: a float register below `float_saved` keeps a
-                // float but not a vector, and has no save
-                let scr = if cls == CLASS_INT then saved else pools.float_saved as usize;
-                r = free_in(held.as_slice(), npos, base, scr, total, at);
-                if r != NONE { saving.as_mut_slice()[vv] = true; }
-            }
-        } else if r == NONE {
-            r = free_in(held.as_slice(), npos, base, pushed, total, at);
-            if r == NONE { r = free_in(held.as_slice(), npos, base, 0, pushed, at); }
-        }
-        if r != NONE {
-            let row = (base + r as usize) * npos;
-            for j in 0..at.len() {
-                held.as_mut_slice()[row + at[j] as usize] = i as% u32;
-            }
-            out.reg.as_mut_slice()[vv] = r as% u8;
-        }
-    }
-    for i in 0..iv_value.len() {
-        let v = iv_value.as_slice()[i] as usize;
-        let r = out.reg.as_slice()[v];
-        if r != NO_REG {
-            // the run of positions around the definition's where no other interval holds r
-            let base: usize = if iv_class.as_slice()[i] != CLASS_INT then 32usize else 0usize;
-            let row = &held.as_slice()[(base + r as usize) * npos..(base + r as usize + 1) * npos];
+        col.refill(mine, order.len(), NONE);
+        for i in 0..iv.value.len() {
+            let v = iv.value[i] as usize;
+            if reg[v] == NO_REG { continue; }
             let me = i as% u32;
-            let mut lo = iv_def.as_slice()[i] as usize;
-            while lo > 0 && (row[lo - 1] == NONE || row[lo - 1] == me) {
+            let at = iv.positions(i);
+            for j in 0..at.len() { mine[at[j] as usize] = me; }
+            // the run of positions around the definition's where no other interval holds r
+            let base: u32 = if class[v] != CLASS_INT then 32 else 0;
+            let bit = 1u64 << (base + reg[v] as u32) as u64;
+            let own = mine.as_slice();
+            let mut lo = iv.def[i] as usize;
+            while lo > 0 && (held[lo - 1] & bit == 0 || own[lo - 1] == me) {
                 lo = lo - 1;
             }
-            let mut hi = iv_def.as_slice()[i] as usize;
-            while hi + 1 < npos && (row[hi + 1] == NONE || row[hi + 1] == me) {
+            let mut hi = iv.def[i] as usize;
+            while hi + 1 < held.len() && (held[hi + 1] & bit == 0 || own[hi + 1] == me) {
                 hi = hi + 1;
             }
-            out.first.as_mut_slice()[v] = lo as% u32;
-            out.last.as_mut_slice()[v] = hi as% u32;
-            if iv_class.as_slice()[i] == CLASS_INT {
-                out.int_used = out.int_used | (1u32 << (r as u32));
-            } else {
-                out.float_used = out.float_used | (1u32 << (r as u32));
-            }
+            self.first[v] = lo as% u32;
+            self.last[v] = hi as% u32;
+            if base == 0 { self.int_used = self.int_used | (bit as% u32); } else { self.float_used = self.float_used | ((bit >> 32) as% u32); }
             // the interval's positions after the first are the blocks the value is live-in at
-            if out.live_in.len() == 0 { out.live_in = col.filled(nb, 0u64); }
-            let bit = 1u64 << ((base + r as usize) as u64);
-            let a0 = iv_start.as_slice()[i] as usize + 1;
-            let a1 = iv_start.as_slice()[i + 1] as usize;
-            for a in a0..a1 {
-                let x = order[iv_at.as_slice()[a] as usize] as usize;
-                let n = out.live_in.as_slice()[x] | bit;
-                out.live_in.as_mut_slice()[x] = n;
+            if self.live_in.len() == 0 { self.live_in = col.filled(nb, 0u64); }
+            for j in 1..at.len() {
+                let x = order[at[j] as usize] as usize;
+                self.live_in[x] = self.live_in[x] | bit;
             }
         }
+        // the crossings of values that took a scratch register while clobbered, by instruction
+        let mut keep_at = vec.Vec::<u32>.new();
+        let mut keep_v = vec.Vec::<u32>.new();
+        for k in 0..iv.cross_at.len() {
+            if !saving[iv.cross_v[k] as usize] { continue; }
+            keep_at.push(iv.cross_at[k]);
+            keep_v.push(iv.cross_v[k]);
+        }
+        // by instruction, then value: the crossings are by value, and the sort is stable
+        let by_at = sort.sort_perm(keep_at.as_slice());
+        for k in 0..by_at.len() {
+            let j = by_at[k] as usize;
+            self.saves_at.push(keep_at[j]);
+            self.saves_v.push(keep_v[j]);
+        }
     }
-    // the crossings of values that took a scratch register while clobbered, by instruction
-    let mut keep_at = vec.Vec::<u32>.new();
-    let mut keep_v = vec.Vec::<u32>.new();
-    for k in 0..cross_at.len() {
-        let v = cross_v.as_slice()[k] as usize;
-        if !saving.as_slice()[v] { continue; }
-        keep_at.push(cross_at.as_slice()[k]);
-        keep_v.push(cross_v.as_slice()[k]);
-    }
-    // by instruction, then value: the crossings are by value, and the sort is stable
-    let by_at = sort.sort_perm(keep_at.as_slice());
-    for k in 0..by_at.len() {
-        let j = by_at.as_slice()[k] as usize;
-        out.saves_at.push(keep_at.as_slice()[j]);
-        out.saves_v.push(keep_v.as_slice()[j]);
-    }
-    return out;
 }

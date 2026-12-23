@@ -5,6 +5,7 @@ import mir_ext;
 import mir_loans;
 import prims.col;
 import prims.search;
+import prims.sort;
 import std.idx;
 import std.vec;
 
@@ -74,186 +75,150 @@ pub fn acc_to_ext(k: u8) -> u8 {
     return mir_ext.ACC_READ;
 }
 
+pub struct Finding {
+    pub at: u32,
+    pub kind: u8,
+    pub sa: u32,
+    pub sb: u32,
+    pub off: u32,
+    pub len: u32,
+    pub node: u32,
+    pub local: u32,
+    pub plo: u32,
+    pub pn: u32,
+    pub ty: u32,
+    pub blk: u32,
+    pub stm: u32,
+    pub aux: u32,
+    pub from_sa: u32,
+    pub from_sb: u32,
+    pub diag_row: u32,
+    pub loan_lo: u32,
+    pub loan_hi: u32,
+    pub add_lo: u32,
+    pub add_hi: u32,
+}
+
+impl Copy for Finding {}
+
 pub struct Findings {
-    pub kind: vec.Vec<u8>,
-    pub sa: vec.Vec<u32>,
-    pub sb: vec.Vec<u32>,
-    pub off: vec.Vec<u32>,
-    pub len: vec.Vec<u32>,
-    pub node: vec.Vec<u32>,
-    pub local: vec.Vec<u32>,
-    pub plo: vec.Vec<u32>,
-    pub pn: vec.Vec<u32>,
-    pub ty: vec.Vec<u32>,
-    pub blk: vec.Vec<u32>,
-    pub stm: vec.Vec<u32>,
-    pub aux: vec.Vec<u32>,
-    pub from_sa: vec.Vec<u32>,
-    pub from_sb: vec.Vec<u32>,
-    pub diag_row: vec.Vec<u32>,
-    pub loan_lo: vec.Vec<u32>,
-    pub loan_hi: vec.Vec<u32>,
-    pub conflict_loans: vec.Vec<u32>,
-    pub add_lo: vec.Vec<u32>,
-    pub add_hi: vec.Vec<u32>,
-    pub clause_adds: vec.Vec<u64>,
+    pub row: vec.Vec<Finding>,
+    pub loans: vec.Vec<u32>,
+    pub adds: vec.Vec<u64>,
+    pub at: u32,
 }
 
 impl Findings {
     pub fn new() -> Findings {
-        return Findings.{
-            kind: vec.Vec::<u8>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), len: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(),
-            local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(),
-            blk: vec.Vec::<u32>.new(), stm: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(),
-            from_sa: vec.Vec::<u32>.new(), from_sb: vec.Vec::<u32>.new(), diag_row: vec.Vec::<u32>.new(),
-            loan_lo: vec.Vec::<u32>.new(), loan_hi: vec.Vec::<u32>.new(), conflict_loans: vec.Vec::<u32>.new(),
-            add_lo: vec.Vec::<u32>.new(), add_hi: vec.Vec::<u32>.new(), clause_adds: vec.Vec::<u64>.new(),
-        };
+        return Findings.{ row: vec.Vec::<Finding>.new(), loans: vec.Vec::<u32>.new(), adds: vec.Vec::<u64>.new(), at: 0 };
     }
 
     pub fn len(&self) -> usize {
-        return self.kind.len();
+        return self.row.len();
     }
 
     pub fn clear(&mut self) {
-        self.kind.clear();
-        self.sa.clear();
-        self.sb.clear();
-        self.off.clear();
-        self.len.clear();
-        self.node.clear();
-        self.local.clear();
-        self.plo.clear();
-        self.pn.clear();
-        self.ty.clear();
-        self.blk.clear();
-        self.stm.clear();
-        self.aux.clear();
-        self.from_sa.clear();
-        self.from_sb.clear();
-        self.diag_row.clear();
-        self.loan_lo.clear();
-        self.loan_hi.clear();
-        self.conflict_loans.clear();
-        self.add_lo.clear();
-        self.add_hi.clear();
-        self.clause_adds.clear();
+        self.row.clear();
+        self.loans.clear();
+        self.adds.clear();
     }
 
-    fn push_raw(&mut self, k: u8, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blk: u32, stm: u32, aux: u32, fsa: u32, fsb: u32, drow: u32) {
-        self.kind.push(k);
-        self.sa.push(sa);
-        self.sb.push(sb);
-        self.off.push(NONE);
-        self.len.push(0);
-        self.node.push(node);
-        self.local.push(loc);
-        self.plo.push(plo);
-        self.pn.push(pn);
-        self.ty.push(ty);
-        self.blk.push(blk);
-        self.stm.push(stm);
-        self.aux.push(aux);
-        self.from_sa.push(fsa);
-        self.from_sb.push(fsb);
-        self.diag_row.push(drow);
+    pub fn forget(&mut self, at: u32) {
+        let mut k: usize = 0;
+        for i in 0..self.row.len() {
+            if self.row[i].at == at { continue; }
+            self.row[k] = self.row[i];
+            k = k + 1;
+        }
+        self.row.truncate(k);
     }
 
-    fn finish_ranges(&mut self, llo: usize, alo: usize) {
-        self.loan_lo.push(llo as% u32);
-        self.loan_hi.push(self.conflict_loans.len() as% u32);
-        self.add_lo.push(alo as% u32);
-        self.add_hi.push(self.clause_adds.len() as% u32);
+    fn push(&mut self, k: u8, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blk: u32, stm: u32, aux: u32) {
+        let (nl, na) = (self.loans.len() as% u32, self.adds.len() as% u32);
+        self.row.push(Finding.{
+            at: self.at, kind: k, sa: sa, sb: sb, off: NONE, len: 0, node: node, local: loc, plo: plo, pn: pn, ty: ty,
+            blk: blk, stm: stm, aux: aux, from_sa: NONE, from_sb: NONE, diag_row: NONE,
+            loan_lo: nl, loan_hi: nl, add_lo: na, add_hi: na,
+        });
     }
 
     pub fn push_conflict(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blk: u32, stm: u32, acc: u8, loans: &[u32]) {
-        let llo = self.conflict_loans.len();
-        self.conflict_loans.extend_from_slice(loans);
-        self.push_raw(FK_CONFLICT, sa, sb, node, loc, plo, pn, ty, blk, stm, acc as u32, NONE, NONE, NONE);
-        self.finish_ranges(llo, self.clause_adds.len());
+        self.push(FK_CONFLICT, sa, sb, node, loc, plo, pn, ty, blk, stm, acc as u32);
+        self.loans.extend_from_slice(loans);
+        let i = self.row.len() - 1;
+        self.row[i].loan_hi = self.loans.len() as% u32;
     }
 
     pub fn push_moved(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, site: u32) {
-        self.push_raw(FK_MOVED, sa, sb, node, loc, plo, pn, ty, site, 0, 0, NONE, NONE, NONE);
-        self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
+        self.push(FK_MOVED, sa, sb, node, loc, plo, pn, ty, site, 0, 0);
     }
 
     // `how`: IM_ASSIGN, IM_CAST (a `&mut` reached for a `*mut` cast), or IM_BORROW (any other `&mut`).
     pub fn push_immutable(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blame: u32, why: u8, how: u32) {
-        self.push_raw(FK_IMMUTABLE, sa, sb, node, loc, plo, pn, ty, blame, why as u32, how, NONE, NONE, NONE);
-        self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
+        self.push(FK_IMMUTABLE, sa, sb, node, loc, plo, pn, ty, blame, why as u32, how);
     }
 
     pub fn push_escape(&mut self, sa: u32, sb: u32, node: u32, loan: u32) {
-        self.push_raw(FK_ESCAPE, sa, sb, node, NONE, 0, 0, NONE, loan, 0, 0, NONE, NONE, NONE);
-        self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
+        self.push(FK_ESCAPE, sa, sb, node, NONE, 0, 0, NONE, loan, 0, 0);
     }
 
     pub fn push_uncovered(&mut self, sa: u32, sb: u32, node: u32, param: u32, fsa: u32, fsb: u32, has_clause: bool, cpy: bool) {
-        self.push_raw(FK_UNCOVERED, sa, sb, node, NONE, 0, 0, NONE, param, if has_clause then 1u32 else 0u32, if cpy then 1u32 else 0u32, fsa, fsb, NONE);
-        self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
+        self.push(FK_UNCOVERED, sa, sb, node, NONE, 0, 0, NONE, param, if has_clause then 1u32 else 0u32, if cpy then 1u32 else 0u32);
+        let i = self.row.len() - 1;
+        self.row[i].from_sa = fsa;
+        self.row[i].from_sb = fsb;
     }
 
     pub fn push_view_write(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, ukind: u8, param: u32, extra_deref: bool, add: &[u64]) {
-        let alo = self.clause_adds.len();
-        self.clause_adds.extend_from_slice(add);
-        self.push_raw(FK_VIEW_WRITE, sa, sb, node, loc, plo, pn, ty, ukind as u32, param, if extra_deref then 1u32 else 0u32, NONE, NONE, NONE);
-        self.finish_ranges(self.conflict_loans.len(), alo);
-    }
-
-    pub fn set_last_byte_span(&mut self, off: u32, len: u32) {
-        let i = self.off.len() - 1;
-        self.off.as_mut_slice()[i] = off;
-        self.len.as_mut_slice()[i] = len;
+        self.push(FK_VIEW_WRITE, sa, sb, node, loc, plo, pn, ty, ukind as u32, param, if extra_deref then 1u32 else 0u32);
+        self.adds.extend_from_slice(add);
+        let i = self.row.len() - 1;
+        self.row[i].add_hi = self.adds.len() as% u32;
     }
 
     pub fn push_diag(&mut self, k: u8, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, row: u32) {
-        self.push_raw(k, sa, sb, node, loc, plo, pn, ty, 0, 0, 0, NONE, NONE, row);
-        self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
+        self.push(k, sa, sb, node, loc, plo, pn, ty, 0, 0, 0);
+        let i = self.row.len() - 1;
+        self.row[i].diag_row = row;
     }
 
-    pub fn append_from(&mut self, src: &Findings, r: usize) {
-        let llo = self.conflict_loans.len();
-        let alo = self.clause_adds.len();
-        let slo = src.loan_lo.as_slice()[r] as usize;
-        let shi = src.loan_hi.as_slice()[r] as usize;
-        self.conflict_loans.extend_from_slice(&src.conflict_loans.as_slice()[slo..shi]);
-        let sao = src.add_lo.as_slice()[r] as usize;
-        let sai = src.add_hi.as_slice()[r] as usize;
-        self.clause_adds.extend_from_slice(&src.clause_adds.as_slice()[sao..sai]);
-        self.push_raw(
-            src.kind.as_slice()[r], src.sa.as_slice()[r], src.sb.as_slice()[r], src.node.as_slice()[r],
-            src.local.as_slice()[r], src.plo.as_slice()[r], src.pn.as_slice()[r], src.ty.as_slice()[r],
-            src.blk.as_slice()[r], src.stm.as_slice()[r], src.aux.as_slice()[r],
-            src.from_sa.as_slice()[r], src.from_sb.as_slice()[r], src.diag_row.as_slice()[r],
-        );
-        self.set_last_byte_span(src.off.as_slice()[r], src.len.as_slice()[r]);
-        self.finish_ranges(llo, alo);
+    pub fn set_last_byte_span(&mut self, off: u32, len: u32) {
+        if off == NONE { return; }
+        let i = self.row.len() - 1;
+        self.row[i].off = off;
+        self.row[i].len = len;
+    }
+
+    pub fn append(&mut self, src: &Findings) {
+        let (nl, na) = (self.loans.len() as% u32, self.adds.len() as% u32);
+        for i in 0..src.row.len() {
+            let mut f = src.row[i];
+            f.at = self.at;
+            f.loan_lo = f.loan_lo + nl;
+            f.loan_hi = f.loan_hi + nl;
+            f.add_lo = f.add_lo + na;
+            f.add_hi = f.add_hi + na;
+            self.row.push(f);
+        }
+        self.loans.extend_from_slice(src.loans.as_slice());
+        self.adds.extend_from_slice(src.adds.as_slice());
     }
 }
 
-pub struct DumpAccesses {
-    pub node: vec.Vec<u32>,
-    pub kind: vec.Vec<u8>,
-    pub verdict: vec.Vec<u8>,
-    pub loan: vec.Vec<u32>,
+pub struct Access {
+    pub at: u32,
+    pub node: u32,
+    pub kind: u8,
+    pub verdict: u8,
+    pub loan: u32,
 }
 
-impl DumpAccesses {
-    pub fn new() -> DumpAccesses {
-        return DumpAccesses.{ node: vec.Vec::<u32>.new(), kind: vec.Vec::<u8>.new(), verdict: vec.Vec::<u8>.new(), loan: vec.Vec::<u32>.new() };
-    }
+impl Copy for Access {}
 
-    pub fn push(&mut self, node: u32, kind: u8, verdict: u8, loan: u32) {
-        self.node.push(node);
-        self.kind.push(kind);
-        self.verdict.push(verdict);
-        self.loan.push(loan);
-    }
-
-    pub fn append_row(&mut self, src: &DumpAccesses, r: usize) {
-        self.push(src.node.as_slice()[r], src.kind.as_slice()[r], src.verdict.as_slice()[r], src.loan.as_slice()[r]);
-    }
+pub fn by_block(n: usize, at: fn(usize) -> u32) -> vec.Vec<u32> {
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n { keys.push(search.pair(at(i), i as% u32)); }
+    return sort.sort_perm(keys.as_slice());
 }
 
 pub struct FlowTrace {
@@ -603,9 +568,9 @@ pub fn detached(m: &mir.Mir, fl: &mir_loans.Flow, b: usize, blk: u32, stm: u32, 
     return false;
 }
 
-pub fn move_site(m: &mir.Mir, fl: &mir_loans.Flow, b: usize, pend_l: &[u32], pend_s: &[u32], blk: u32, stm: u32, l: u32, op_off: &[u32]) -> u32 {
-    for k in 0..pend_l.len() {
-        if pend_l[k] == l { return pend_s[k]; }
+pub fn move_site(m: &mir.Mir, fl: &mir_loans.Flow, b: usize, pend: &[(u32, u32)], blk: u32, stm: u32, l: u32, op_off: &[u32]) -> u32 {
+    for k in 0..pend.len() {
+        if pend[k].0 == l { return pend[k].1; }
     }
     let k0 = m.lo(b, mir.P_BLOCK);
     let st0 = m.lo(b, mir.P_STMT);
@@ -676,6 +641,12 @@ fn seen_span(seen_k: &mut vec.Vec<u64>, sa: u32, sb: u32) -> bool {
     return false;
 }
 
+pub fn has_static_findings(md: &mir_ext.MirDiag, b: usize) -> bool {
+    if b >= md.bodies() { return false; }
+    return md.lo(b, mir_ext.DP_BAD_MOVE) < md.hi(b, mir_ext.DP_BAD_MOVE) || md.lo(b, mir_ext.DP_GUARD_EFF) < md.hi(b, mir_ext.DP_GUARD_EFF)
+        || md.lo(b, mir_ext.DP_TEMP_WRITE) < md.hi(b, mir_ext.DP_TEMP_WRITE) || md.lo(b, mir_ext.DP_STATIC_BORROW) < md.hi(b, mir_ext.DP_STATIC_BORROW);
+}
+
 pub fn append_static_findings(m: &mir.Mir, md: &mir_ext.MirDiag, b: usize, f: &mut Findings) {
     if b >= md.bodies() { return; }
     let mut seen = vec.Vec::<u64>.new();
@@ -733,7 +704,7 @@ pub fn ret_check(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl
             let is_cap = m.l_role.as_slice()[lrow] == mir.R_CAPTURE;
             let has_d = proj_has_deref(m, j0, m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr]);
             if !cap_mut && (has_d || (!has_from && is_cap)) { continue; }
-            if escape == NONE || loan_off[l as usize] < loan_off[escape as usize] { escape = l; }
+            if escape == NONE || (loan_off.len() > 0 && loan_off[l as usize] < loan_off[escape as usize]) { escape = l; }
         } else if has_from {
             let (p, cpy) = fl.param_of_atom(m, a);
             if p == NONE { continue; }
@@ -764,63 +735,47 @@ pub fn ret_check(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl
 
 pub fn collect_stores(m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mut mir_loans.FlowState, b: usize, s: usize, out: &mut Findings) {
     let l0 = m.lo(b, mir.P_LOCAL);
+    let (rv, dloc, dpn) = (m.stm.rv[s], m.stm.local[s], m.stm.pn[s]);
+    let calls = rv == mir.RV_CALL && m.stm.ns[s] > 0;
+    let is_cap = m.l_role[l0 + dloc as usize] == mir.R_CAPTURE;
+    if !calls && !is_cap && dpn == 0 { return; }
     let o0 = m.lo(b, mir.P_OPND);
     let j0 = m.lo(b, mir.P_PROJ);
-    let ssa = m.stm.sa.as_slice()[s];
-    let ssb = m.stm.sb.as_slice()[s];
-    let snd = m.stm.node.as_slice()[s];
-    let rv = m.stm.rv.as_slice()[s];
-    if rv == mir.RV_CALL && m.stm.ns.as_slice()[s] > 0 {
+    let ssa = m.stm.sa[s];
+    let ssb = m.stm.sb[s];
+    let snd = m.stm.node[s];
+    if calls {
         let o_lo = o0 + m.stm.opd_lo.as_slice()[s] as usize;
         let o_n = m.stm.opd_n.as_slice()[s] as usize;
         st.record();
-        let (groups, _) = fl.settle_call(m, ek, st, s);
-        let mut utgt = vec.Vec::<u32>.new();
-        let mut uptr = vec.Vec::<u32>.new();
-        let mut uval = vec.Vec::<u32>.new();
-        let mut uknd = vec.Vec::<u8>.new();
-        let mut uprm = vec.Vec::<u32>.new();
-        let mut ualo = vec.Vec::<u32>.new();
-        let mut uahi = vec.Vec::<u32>.new();
-        let mut uadd = vec.Vec::<u64>.new();
+        let groups = fl.settle_call(m, ek, st, s);
+        let mut bad = vec.Vec::<(usize, mir_loans.Misfit)>.new();
         for gi in 0..groups.len() {
-            let g = &groups.as_slice()[gi];
+            let g = &groups[gi];
             if (g.target as usize) >= o_n { continue; }
             let cm = if g.into_view then mir_loans.CALL_INTO_VIEW else mir_loans.CALL_NO_VIEW;
-            let mf = fl.store_fits(m, ek, st, g.ptr, g.val, NONE, cm);
-            if mf.kind != mir_loans.MF_OK {
-                utgt.push(g.target);
-                uptr.push(g.ptr);
-                uval.push(g.val);
-                uknd.push(mf.kind);
-                uprm.push(mf.param);
-                ualo.push(uadd.len() as% u32);
-                uadd.extend_from_slice(mf.add.as_slice());
-                uahi.push(uadd.len() as% u32);
-            }
+            let mf = fl.store_fits(m, st, g.ptr, g.val, NONE, cm);
+            if mf.kind != mir_loans.MF_OK { bad.push((gi, mf)); }
         }
         st.undo();
-        for i in 0..utgt.len() {
-            let op = o_lo + utgt.as_slice()[i] as usize;
-            let loc = m.o_local.as_slice()[op];
-            let extra = !is_temp_role(m.l_role.as_slice()[l0 + loc as usize]);
-            let cont = fl.contents_of(m, ek, st, uptr.as_slice()[i]);
-            let uk = if uknd.as_slice()[i] == mir_loans.MF_CLAUSE then UF_CLAUSE else if fl.pool.subset(uval.as_slice()[i], cont) then UF_SEVERAL else UF_ORIGINS;
-            out.push_view_write(ssa, ssb, snd, loc, m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], uk, uprm.as_slice()[i], extra, &uadd.as_slice()[ualo.as_slice()[i] as usize..uahi.as_slice()[i] as usize]);
+        for i in 0..bad.len() {
+            let (g, mf) = (&groups[bad[i].0], &bad[i].1);
+            let op = o_lo + g.target as usize;
+            let loc = m.o_local[op];
+            let extra = !is_temp_role(m.l_role[l0 + loc as usize]);
+            let cont = fl.contents_of(m, st, g.ptr);
+            let uk = if mf.kind == mir_loans.MF_CLAUSE then UF_CLAUSE else if fl.pool.subset(g.val, cont) then UF_SEVERAL else UF_ORIGINS;
+            out.push_view_write(ssa, ssb, snd, loc, m.o_plo[op], m.o_pn[op], m.o_ty[op], uk, mf.param, extra, mf.add.as_slice());
         }
     }
-    let dloc = m.stm.local.as_slice()[s];
-    let dplo = m.stm.plo.as_slice()[s];
-    let dpn = m.stm.pn.as_slice()[s];
-    let dty = m.stm.ty.as_slice()[s];
+    let (dplo, dty) = (m.stm.plo[s], m.stm.ty[s]);
     let has_d = proj_has_deref(m, j0, dplo, dpn);
-    let is_cap = m.l_role.as_slice()[l0 + dloc as usize] == mir.R_CAPTURE;
     if (has_d || is_cap) && fl.is_ref_like(ek, dty) && rv != mir.RV_PURE {
-        let (val, _) = fl.rv_origins(m, ek, st, s);
+        let val = fl.rv_origins(m, ek, st, s);
         if has_d {
-            let (target, ptr, _) = fl.place_origins(m, ek, st, dloc, dplo, dpn);
+            let (target, ptr, _) = fl.place_origins(m, st, dloc, dplo, dpn);
             let direct = if deref_count(m, j0, dplo, dpn) == 1 then m.l_param.as_slice()[l0 + dloc as usize] else NONE;
-            let mf = fl.store_fits(m, ek, st, ptr, val, direct, mir_loans.CALL_NONE);
+            let mf = fl.store_fits(m, st, ptr, val, direct, mir_loans.CALL_NONE);
             if mf.kind != mir_loans.MF_OK {
                 let uk = if mf.kind == mir_loans.MF_CLAUSE then UF_CLAUSE else if fl.pool.subset(val, target) then UF_SEVERAL else UF_ORIGINS;
                 out.push_view_write(ssa, ssb, snd, dloc, dplo, dpn, dty, uk, mf.param, false, mf.add.as_slice());

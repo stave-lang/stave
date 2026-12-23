@@ -877,6 +877,7 @@ fn run_func(
     kr: u32,
     ke: u32,
     ca: &mut bfacts.Cache,
+    bo: &mut bfacts.Body,
     want_audit: bool,
     out_bad: &mut baudit.Unguardeds,
 ) -> (bool, Proved) {
@@ -884,33 +885,34 @@ fn run_func(
     let checks = has_check(m, f, cl, kr, ke);
     let accesses = want_audit && baudit.has_access(m, f);
     if !checks && !accesses { return (false, empty_proved(f as% u32)); }
-    let g = cfg.of(m, f);
-    let bm = bfacts_fold.body_map(m, f);
-    let fg = bfacts.build(m, &bm, &g, cl, ca);
-    if accesses {
-        let mut dummy_ok = baudit.accesses_new();
-        baudit.audit_func_with_bm(m, &bm, &g, &fg, &mut dummy_ok, out_bad);
-    }
+    bo.set(m, f);
+    let bm = &bo.bm;
+    let g = &bo.g;
+    let mut fx = bfacts.facts(m, bm, g, cl, ca);
+    if accesses { baudit.unguarded_with_bm(m, bm, g, &mut fx, out_bad); }
     if !checks { return (false, empty_proved(f as% u32)); }
-    return prove_with_bm(m, &bm, &g, &fg, cl, kr, ke, ca);
+    let fg = fx.into_graph();
+    return prove_with_bm(m, bm, g, &fg, cl, kr, ke, ca);
 }
 
 pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Proved) {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, false, &mut dummy_bad);
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, false, &mut dummy_bad);
 }
 
 pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
     let mut out = vec.Vec::<Proved>.new();
     for f in 0..m.fns() {
-        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, false, &mut dummy_bad);
+        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, false, &mut dummy_bad);
         if ok { out.push(p); }
     }
     return out;
@@ -920,7 +922,8 @@ pub fn analyze_func(m: &model.Module, f: usize, cl: &witness.Claims, bad: &mut b
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let mut ca = bfacts.cache_new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, true, bad);
+    let mut bo = bfacts.Body.new();
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, true, bad);
 }
 
 // The proofs and the unguarded accesses of the fns `lo..hi` of one module.
@@ -934,6 +937,10 @@ struct ProveRun {
 // The proofs and the rows are in fn order whatever the thread count: each run of fns is
 // analyzed on its own (the callee cache only memoizes) and the runs are appended in order.
 pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) {
+    return analyze_in(m, m.run_count());
+}
+
+pub fn analyze_in(m: &model.Module, runs_n: usize) -> (vec.Vec<Proved>, baudit.Unguardeds) {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let kr = pids.req_fail;
@@ -941,12 +948,7 @@ pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) 
     let cl = bsummary.claims_from_module(m, kr, ke);
     let mut out = vec.Vec::<Proved>.new();
     let mut bad = baudit.unguardeds_new();
-    let nf = m.fns();
-    if nf < baudit.MIN_PAR_FNS {
-        analyze_fns(m, &cl, kr, ke, 0, nf, &mut out, &mut bad);
-        return (out, bad);
-    }
-    let cuts = baudit.fn_runs(m, thread.workers() * baudit.RUNS_PER_WORKER);
+    let cuts = m.fn_runs(runs_n);
     let cs = cuts.as_slice();
     let mut runs = vec.Vec::<ProveRun>.with_capacity(cs.len() - 1);
     for k in 0..cs.len() - 1 {
@@ -968,8 +970,9 @@ pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) 
 
 fn analyze_fns(m: &model.Module, cl: &witness.Claims, kr: u32, ke: u32, lo: usize, hi: usize, out: &mut vec.Vec<Proved>, bad: &mut baudit.Unguardeds) {
     let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
     for f in lo..hi {
-        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, true, bad);
+        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, &mut bo, true, bad);
         if ok { out.push(p); }
     }
 }

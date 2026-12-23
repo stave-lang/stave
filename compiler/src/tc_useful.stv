@@ -31,8 +31,7 @@
 // Types: a reference is peeled; an enum's variants and a struct's fields are `layout.Parts`
 // (substituted, `TALL` read as the error type); a tuple's elements; `bool`; an int type's range;
 // `char` as two ranges around the surrogates; any other type is opaque (only a wildcard covers
-// it). Whether a type has a value is decided once per check (`inhabited`, memoised, a type met
-// again while being decided counts as inhabited).
+// it).
 import layout;
 import ir.types;
 import prims.perm;
@@ -72,6 +71,14 @@ const D_CHAR: u8 = 5;
 const F_CANDS: u8 = 0;
 const F_ALL: u8 = 1;
 const F_WILD: u8 = 2;
+
+const K_FLAT: u8 = 1;
+const K_TALL: u8 = 2;
+const K_SEEN: u8 = 4;
+const K_LIVE: u8 = 8;
+const K_VOID: u8 = 16;
+
+const TREE_NODES: u32 = 500;
 
 pub struct Pats {
     pub kind: vec.Vec<u8>,
@@ -187,10 +194,12 @@ pub fn signed(neg: bool, mh: u64, ml: u64) -> (u64, u64) {
 pub struct Search {
     pub steps: u32,
     pub exceeded: bool,
-    // per type: the check whose answer `inh_val` is (`inh_gen`)
+    known: vec.Vec<u8>,
     inh_gen: vec.Vec<u32>,
     inh_val: vec.Vec<bool>,
     gen: u32,
+    loose: bool,
+    met: vec.Vec<u32>,
     // arenas: pattern rows of matrices and vectors, column types
     cells: vec.Vec<u32>,
     tys: vec.Vec<u32>,
@@ -244,9 +253,12 @@ pub fn search() -> Search {
     return Search.{
         steps: 0,
         exceeded: false,
+        known: vec.Vec::<u8>.new(),
         inh_gen: vec.Vec::<u32>.new(),
         inh_val: vec.Vec::<bool>.new(),
         gen: 0,
+        loose: false,
+        met: vec.Vec::<u32>.new(),
         cells: vec.Vec::<u32>.new(),
         tys: vec.Vec::<u32>.new(),
         c_ctor: vec.Vec::<u8>.new(),
@@ -482,52 +494,50 @@ pub fn adt_fields(tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Par
     }
 }
 
-// Describes every type reachable from t through fields and payloads once, so each type's
-// constructors are interned regardless of pattern depth. Returns whether any field type reached
-// exceeded the type table's height limit (`layout.TALL`).
-pub fn describe_all(tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32) -> bool {
-    let mut seen = vec.Vec::<bool>.new();
-    let mut todo = vec.Vec::<u32>.new();
-    todo.push(t);
-    let mut tall = false;
-    while todo.len() > 0 {
-        let cur = todo.as_slice()[todo.len() - 1];
-        todo.truncate(todo.len() - 1);
-        if cur == layout.TALL {
-            tall = true;
-            continue;
-        }
-        if cur == types.ERR || cur == NONE || (cur as usize) >= tab.len() { continue; }
-        while seen.len() <= cur as usize {
-            seen.push(false);
-        }
-        if seen.as_slice()[cur as usize] { continue; }
-        seen.as_mut_slice()[cur as usize] = true;
-        let (dk, x) = desc(tab, sh, pa, cur);
-        if dk == D_ENUM {
-            let n = pa.fields(x).len();
-            for k in 0..n {
-                todo.push(pa.fields(x)[k]);
-            }
-        } else if dk == D_SINGLE {
-            if tab.tag_of(x) == types.TK_TUPLE {
-                let n = tab.x(x).len();
-                for k in 0..n {
-                    todo.push(tab.x(x)[k]);
-                }
-            } else {
-                let n = pa.fields(x).len();
-                for k in 0..n {
-                    todo.push(pa.fields(x)[k]);
-                }
-            }
+impl Search {
+    fn grow(&mut self, n: usize) {
+        while self.known.len() < n {
+            self.known.push(0);
+            self.inh_gen.push(0);
+            self.inh_val.push(false);
         }
     }
-    return tall;
-}
 
-impl Search {
-    // A new check: its budget and its `inhabited` answers start afresh.
+    pub fn describe(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32) -> bool {
+        self.met.clear();
+        let base = self.tys.len();
+        self.tys.push(t);
+        let mut tall = false;
+        while self.tys.len() > base {
+            let top = self.tys.len() - 1;
+            let cur = self.tys.as_slice()[top];
+            self.tys.truncate(top);
+            if cur == layout.TALL {
+                tall = true;
+                continue;
+            }
+            let i = cur as usize;
+            if i >= tab.len() { continue; }
+            self.grow(i + 1);
+            let k = self.known.as_slice()[i];
+            if k & (K_FLAT | K_TALL | K_SEEN) != 0 {
+                tall = tall || k & K_TALL != 0;
+                continue;
+            }
+            self.known.as_mut_slice()[i] = k | K_SEEN;
+            self.met.push(cur);
+            let (dk, x) = desc(tab, sh, pa, cur);
+            if dk != D_ENUM && dk != D_SINGLE { continue; }
+            self.tys.extend_from_slice(if tab.tag_of(x) == types.TK_TUPLE then tab.x(x) else pa.fields(x));
+        }
+        for j in 0..self.met.len() {
+            let i = self.met.as_slice()[j] as usize;
+            let k = self.known.as_slice()[i] & ~K_SEEN;
+            self.known.as_mut_slice()[i] = if !tall then k | K_FLAT else if i == t as usize then k | K_TALL else k;
+        }
+        return tall;
+    }
+
     pub fn begin(&mut self) {
         self.steps = 0;
         self.exceeded = false;
@@ -694,6 +704,48 @@ impl Search {
         self.cells.truncate(c0);
         self.tys.truncate(t0);
         return r;
+    }
+
+    pub fn let_open(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ps: &Pats, p: u32, t: u32) -> bool {
+        self.begin();
+        if self.covers_all(tab, sh, pa, ps, p, t) { return false; }
+        self.begin();
+        self.prev.push(p);
+        return self.useful_row(tab, sh, pa, ps, 1, 0, t);
+    }
+
+    fn covers_all(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ps: &Pats, p: u32, t: u32) -> bool {
+        let c0 = self.cells.len();
+        let t0 = self.tys.len();
+        self.cells.push(p);
+        self.tys.push(t);
+        let mut nodes: u32 = 0;
+        let mut all = true;
+        while all && self.cells.len() > c0 {
+            let q = self.cells.as_slice()[self.cells.len() - 1];
+            let y = self.tys.as_slice()[self.tys.len() - 1];
+            self.cells.truncate(self.cells.len() - 1);
+            self.tys.truncate(self.tys.len() - 1);
+            nodes = nodes + 1;
+            if ps.wild(q) {
+                all = nodes <= TREE_NODES && self.inhabited(tab, sh, pa, y);
+                continue;
+            }
+            let (dk, x) = desc(tab, sh, pa, y);
+            let (_, n) = fields_of(tab, pa, D_SINGLE, x, 0);
+            all = nodes <= TREE_NODES && dk == D_SINGLE && ps.ctor.as_slice()[q as usize] == C_SINGLE && ps.n.as_slice()[q as usize] == n;
+            if !all { break; }
+            let sub = ps.sub.as_slice()[q as usize];
+            let mut j = n;
+            while j > 0 {
+                j = j - 1;
+                self.cells.push(sub + j);
+                self.tys.push(field(tab, pa, dk, x, j));
+            }
+        }
+        self.cells.truncate(c0);
+        self.tys.truncate(t0);
+        return all;
     }
 
     fn push_frame(&mut self, m: u32, rows: u32, w: u32, v: u32, t: u32, depth: u32, cells: usize, tys: usize) {
@@ -1042,31 +1094,28 @@ impl Search {
         }
     }
 
-    // The answer this check recorded for type t: 0 none, 1 no value, 2 a value.
     fn memo(&mut self, t: u32) -> u8 {
         if t >= layout.TALL { return 2; }
         let i = t as usize;
-        while self.inh_gen.len() <= i {
-            self.inh_gen.push(0);
-            self.inh_val.push(false);
-        }
+        self.grow(i + 1);
+        let k = self.known.as_slice()[i];
+        if k & K_LIVE != 0 { return 2; }
+        if k & K_VOID != 0 { return 1; }
         if self.inh_gen.as_slice()[i] != self.gen { return 0; }
+        self.loose = true;
         return if self.inh_val.as_slice()[i] then 2u8 else 1u8;
     }
 
     fn remember(&mut self, t: u32, b: bool) {
-        if t >= layout.TALL { return; }
-        let _ = self.memo(t);
-        self.inh_gen.as_mut_slice()[t as usize] = self.gen;
-        self.inh_val.as_mut_slice()[t as usize] = b;
+        let i = t as usize;
+        self.inh_gen.as_mut_slice()[i] = self.gen;
+        self.inh_val.as_mut_slice()[i] = b;
     }
 
-    // stage0's `inhabited`: whether type t has a value (an enum: a variant whose fields all do; a
-    // struct or tuple: all its fields do; any other type), in stage0's order, short-circuiting
-    // as it does.
     fn inhabited(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32) -> bool {
         let known = self.memo(t);
         if known != 0 { return known == 2; }
+        self.loose = false;
         self.ih_t.clear();
         self.ih_i.clear();
         self.ih_j.clear();
@@ -1107,7 +1156,13 @@ impl Search {
                 }
             }
             if !done { continue; }
-            self.remember(tf, b);
+            if self.loose {
+                self.remember(tf, b);
+            } else {
+                let i = tf as usize;
+                let k = self.known.as_slice()[i];
+                self.known.as_mut_slice()[i] = k | (if b then K_LIVE else K_VOID);
+            }
             self.ih_t.truncate(f);
             self.ih_i.truncate(f);
             self.ih_j.truncate(f);

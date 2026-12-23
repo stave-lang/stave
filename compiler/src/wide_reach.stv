@@ -1,0 +1,245 @@
+import ast;
+import callgraph;
+import cg_whole;
+import decls;
+import gates;
+import generated.node_kinds;
+import layout;
+import sigs;
+import tc_facts;
+import tc_rows;
+import unsafety;
+import ir.types;
+import prims.col;
+import std.idx;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const TOP: u32 = types.MAX_HEIGHT + 1;
+const BASE: u32 = 2;
+const LAST_PASS: u32 = 32;
+const MIN_PAR_ROWS: u64 = 500000;
+
+fn larger(a: u32, b: u32) -> u32 {
+    return if a > b then a else b;
+}
+
+struct Reach {
+    lo: vec.Vec<u32>,
+    to: vec.Vec<u32>,
+    up: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+    types: usize,
+}
+
+impl Reach {
+    fn new(tab: &types.Table, sh: &layout.Shapes, max: u32) -> Reach {
+        let n = tab.len();
+        let nd = sh.kind.len();
+        let mut r = Reach.{ lo: vec.Vec::<u32>.with_capacity(n + nd + 1), to: vec.Vec::<u32>.with_capacity(n + n), up: vec.Vec::<u32>.with_capacity(n + nd), open: col.filled(nd, 0u32), types: n };
+        let mut kids = vec.Vec::<u32>.new();
+        r.lo.push(0);
+        for t in 0..n {
+            tab.kids(t as% u32, &mut kids);
+            let known = r.hold(kids.as_slice());
+            if tab.tag_of(t as% u32) == types.TK_ADT && sh.kind_of(tab.a_of(t as% u32)) != layout.SK_NONE { r.to.push(n as% u32 + tab.a_of(t as% u32)); }
+            r.end(if known then own_height(tab, sh, t as% u32, max) else TOP);
+        }
+        for d in 0..nd {
+            let mut known = true;
+            for v in sh.v_lo.as_slice()[d] as usize..sh.v_lo.as_slice()[d + 1] as usize {
+                known = r.hold(sh.fields.row(v)) && known;
+            }
+            r.end(if known then 0 else TOP);
+        }
+        return r;
+    }
+
+    fn hold(&mut self, parts: &[u32]) -> bool {
+        let mut known = true;
+        for k in 0..parts.len() {
+            if (parts[k] as usize) < self.types { self.to.push(parts[k]); } else { known = false; }
+        }
+        return known;
+    }
+
+    fn end(&mut self, height: u32) {
+        self.lo.push(self.to.len() as% u32);
+        self.up.push(height);
+    }
+
+    fn of_type(&self, tab: &types.Table, t: usize) -> u32 {
+        let mut best = self.up.as_slice()[t];
+        let mut tall: u32 = 1;
+        let mut open: u32 = 0;
+        for e in self.lo.as_slice()[t] as usize..self.lo.as_slice()[t + 1] as usize {
+            let v = self.to.as_slice()[e] as usize;
+            best = larger(best, self.up.as_slice()[v]);
+            if v < self.types { tall = larger(tall, tab.height.as_slice()[v]); } else { open = self.open.as_slice()[v - self.types]; }
+        }
+        if open > 0 { best = larger(best, open + tall - 1); }
+        return if best > TOP then TOP else best;
+    }
+
+    fn of_decl(&self, tab: &types.Table, v: usize) -> (u32, u32) {
+        let mut closed = self.up.as_slice()[v];
+        let mut open: u32 = 0;
+        for e in self.lo.as_slice()[v] as usize..self.lo.as_slice()[v + 1] as usize {
+            let f = self.to.as_slice()[e];
+            let x = self.up.as_slice()[f as usize];
+            if tab.holds_param(f) { open = larger(open, x); } else { closed = larger(closed, x); }
+        }
+        return (closed, open);
+    }
+
+    fn settle(&mut self, tab: &types.Table, row: &[u32]) -> bool {
+        let mut moved = false;
+        for i in 0..row.len() {
+            let v = row[i] as usize;
+            let was = self.up.as_slice()[v];
+            if v < self.types {
+                let x = self.of_type(tab, v);
+                self.up.as_mut_slice()[v] = x;
+            } else {
+                let d = v - self.types;
+                let (closed, open) = self.of_decl(tab, v);
+                moved = moved || open != self.open.as_slice()[d];
+                self.up.as_mut_slice()[v] = closed;
+                self.open.as_mut_slice()[d] = open;
+            }
+            moved = moved || self.up.as_slice()[v] != was;
+        }
+        return moved;
+    }
+}
+
+fn own_height(tab: &types.Table, sh: &layout.Shapes, t: u32, max: u32) -> u32 {
+    let tag = tab.tag_of(t);
+    let bits = gates.type_bits(tab, t);
+    if tag > types.TK_SELF || bits > max || (tag == types.TK_VECTOR && bits == 0) { return TOP; }
+    if tag == types.TK_ADT {
+        if sh.kind_of(tab.a_of(t)) == layout.SK_NONE { return TOP; }
+        let args = tab.x(t);
+        let mut k: usize = 0;
+        while k + 2 < args.len() {
+            if args[k] != types.GA_TYPE && args[k] != types.GA_VALUE && args[k] != types.GA_PARAM { return TOP; }
+            k = k + 3;
+        }
+    }
+    return tab.height.as_slice()[t as usize];
+}
+
+pub struct Hot {
+    flag: vec.Vec<bool>,
+    pub peak: u32,
+}
+
+impl Hot {
+    pub fn has(&self, t: u32) -> bool {
+        let flag = self.flag.as_slice();
+        let i = (t +% BASE) as usize;
+        return i >= flag.len() || flag[i];
+    }
+
+    fn has_any(&self, ts: &[u32]) -> bool {
+        for k in 0..ts.len() {
+            if self.has(ts[k]) { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn hot_types(tab: &types.Table, sh: &layout.Shapes, max: u32) -> Hot {
+    let n = tab.len();
+    let mut r = Reach.new(tab, sh, max);
+    let (comp, count) = callgraph.sccs(n + sh.kind.len(), r.lo.as_slice(), r.to.as_slice());
+    let (at, nodes) = cg_whole.rows_by(count as usize, comp.as_slice());
+    for c in 0..count as usize {
+        let row = &nodes.as_slice()[at.as_slice()[c] as usize..at.as_slice()[c + 1] as usize];
+        let mut pass: u32 = 1;
+        while r.settle(tab, row) && row.len() > 1 {
+            pass = pass + 1;
+            if pass <= LAST_PASS { continue; }
+            for i in 0..row.len() { r.up.as_mut_slice()[row[i] as usize] = TOP; }
+            break;
+        }
+    }
+    let mut hot = Hot.{ flag: vec.Vec::<bool>.filled(BASE as usize, false), peak: 0 };
+    for t in 0..n {
+        let x = r.up.as_slice()[t];
+        hot.flag.push(x == TOP);
+        if x != TOP { hot.peak = larger(hot.peak, x); }
+    }
+    return hot;
+}
+
+struct Part {
+    lo: usize,
+    hi: usize,
+    flag: vec.Vec<bool>,
+}
+
+fn any_binding_hot(hot: &Hot, loc: &[u32], kind: &[u8], bm: &[u8]) -> bool {
+    let n = loc.len();
+    let none = u8x16.splat(tc_facts.BM_NONE);
+    let param = u8x16.splat(node_kinds.KIND_PARAM);
+    let self_param = u8x16.splat(node_kinds.KIND_SELF_PARAM);
+    let tail_bind = u8x16.splat(node_kinds.KIND_TAIL_BIND);
+    let mut r: usize = 0;
+    while r + 16 <= n {
+        let k = u8x16.load(kind, r);
+        let mut m = ((u8x16.load(bm, r) != none) | (k == param) | (k == self_param) | (k == tail_bind)).to_bits();
+        while m != 0 {
+            if hot.has(loc[r + m.ctz() as usize]) { return true; }
+            m = m & (m - 1);
+        }
+        r = r + 16;
+    }
+    while r < n {
+        let k = kind[r];
+        let binds = bm[r] != tc_facts.BM_NONE || k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM || k == node_kinds.KIND_TAIL_BIND;
+        if binds && hot.has(loc[r]) { return true; }
+        r = r + 1;
+    }
+    return false;
+}
+
+fn body_is_hot(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, hot: &Hot, d: u32) -> bool {
+    let b = unsafety.body_of(tc, ds, tree, d);
+    if b.d == NONE || hot.has(sg.cx.ty.as_slice()[d as usize]) || hot.has_any(sg.params.row(d as usize)) { return true; }
+    let hi = b.g + 1;
+    if hot.has_any(&tc.nty.as_slice()[b.lo..hi]) || any_binding_hot(hot, &tc.loc.as_slice()[b.lo..hi], &tree.kind.as_slice()[b.lo..hi], &tc.fx.bm.as_slice()[b.lo..hi]) { return true; }
+    let (r0, r1) = unsafety.steps(&tc.fx, b);
+    return !(&tc.fx.kind.as_slice()[r0..r1]).find_byte(tc_facts.T_UNK).is_none() || hot.has_any(&tc.fx.ty.as_slice()[r0..r1]) || hot.has_any(&tc.fx.val.as_slice()[r0..r1]);
+}
+
+fn read_part(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, hot: &Hot, bodies: &[u32], p: &mut Part) {
+    for i in p.lo..p.hi { p.flag.push(body_is_hot(tc, sg, ds, tree, hot, bodies[i])); }
+}
+
+pub fn hot_bodies(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, hot: &Hot, bodies: &[u32], jobs: usize) -> vec.Vec<bool> {
+    let mut rows: u64 = 0;
+    let mut ends = vec.Vec::<u64>.with_capacity(bodies.len());
+    for i in 0..bodies.len() {
+        let b = unsafety.body_of(tc, ds, tree, bodies[i]);
+        if b.d != NONE { rows = rows + (b.g - b.lo) as u64; }
+        ends.push(rows);
+    }
+    let runs = cg_whole.even_runs(ends.as_slice(), MIN_PAR_ROWS, jobs);
+    let mut parts = vec.Vec::<Part>.with_capacity(runs.len());
+    for k in 0..runs.len() {
+        let (lo, hi) = runs.as_slice()[k];
+        parts.push(Part.{ lo: lo, hi: hi, flag: vec.Vec::<bool>.with_capacity(hi - lo) });
+    }
+    if parts.len() == 1 {
+        read_part(tc, sg, ds, tree, hot, bodies, &mut parts.as_mut_slice()[0]);
+    } else {
+        thread.par_for_mut(parts.as_mut_slice(), fn(_k: usize, p: &mut Part) { read_part(tc, sg, ds, tree, hot, bodies, p); });
+    }
+    let mut out = vec.Vec::<bool>.with_capacity(bodies.len());
+    for k in 0..parts.len() {
+        out.extend_from_slice(parts.as_slice()[k].flag.as_slice());
+    }
+    return out;
+}

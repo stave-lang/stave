@@ -1,0 +1,213 @@
+import elf;
+import image;
+import ir.bytes;
+import std.debug;
+import std.mem;
+import std.vec;
+
+struct Shape {
+    funcs: usize,
+    huge: usize,
+    unsorted: usize,
+    jumps: bool,
+}
+
+fn code_len(sh: &Shape, k: usize) -> usize {
+    return if k == sh.huge then 300000 else 8 + (k * 37) % 200;
+}
+
+fn made(sh: &Shape) -> image.Image {
+    let mut img = image.Image.new(image.M_X86_64, if sh.jumps then image.Options.debug(image.M_X86_64) else image.Options.release(image.M_X86_64));
+    let mut name = vec.Vec::<u8>.new();
+    for k in 0..sh.funcs {
+        name.clear();
+        bytes.push_str(&mut name, "app.f");
+        bytes.push_u64(&mut name, k as u64);
+        let _ = img.declare(name.as_slice());
+    }
+    let table = img.declare(mem.str_bytes("table"));
+    let words = img.declare(mem.str_bytes("words"));
+    let zeros = img.declare(mem.str_bytes("zeros"));
+    let _ = img.add_file(mem.str_bytes("src"), mem.str_bytes("a.stv"));
+    let _ = img.add_file(mem.str_bytes("src/b"), mem.str_bytes("b.stv"));
+    for k in 0..sh.funcs {
+        let n = code_len(sh, k);
+        let mut code = vec.Vec::<u8>.new();
+        for i in 0..n {
+            code.push((i * 5 + k) as% u8);
+        }
+        debug.assert(img.define_func(k as% u32, code.as_slice()) == image.DEF_OK, "defined");
+        let _ = img.add_reloc(1, image.R_X86_PC32, ((k * 7) % sh.funcs) as% u32, -4);
+        if k % 3 == 0 { let _ = img.add_reloc((n - 4) as% u32, image.R_X86_PC32, table, 12); }
+        for w in 0..k % 9 {
+            let at = if k == sh.unsorted then 7 - w % 8 else w / 2;
+            let _ = img.add_row(at as% u32, (w % 2) as% u32, (k * 3 + w * w * 40) as% u32, (w * 3) as% u32);
+        }
+    }
+    debug.assert(img.define_rodata(table, vec.Vec::<u8>.filled(8 * sh.funcs + 8, 0).as_slice(), 16) == image.DEF_OK, "the table");
+    for k in 0..sh.funcs {
+        let _ = img.add_reloc((8 * k) as% u32, if k % 5 == 4 then image.R_ABS64_BODY else image.R_ABS64, k as% u32, if k % 4 == 3 then 2 else 0);
+    }
+    debug.assert(img.define_data(words, &[1u8, 2, 3, 4, 5, 6, 7, 8, 9], 8) == image.DEF_OK, "data");
+    let _ = img.add_reloc(0, image.R_ABS64, zeros, 0);
+    debug.assert(img.define_bss(zeros, 100, 32) == image.DEF_OK, "bss");
+    let _ = img.set_entry(0);
+    return img;
+}
+
+fn same(img: &image.Image, what: &str) -> vec.Vec<u8> {
+    let one = elf.link_split(img, 1000000, 1);
+    let runs = [1usize, 2, 7, 64];
+    for k in 0..runs.len() {
+        match elf.link_split(img, 0, runs[k]) {
+            Result.Ok(b) => {
+                match &one {
+                    Result.Ok(a) => { debug.assert(a.as_slice().eq(b.as_slice()), what); }
+                    Result.Err(_) => { debug.assert(false, "one thread refuses what several link"); }
+                }
+            }
+            Result.Err(b) => {
+                match &one {
+                    Result.Ok(_) => { debug.assert(false, "several threads refuse what one links"); }
+                    Result.Err(a) => { debug.assert(a.as_slice().eq(b.as_slice()), "the same fault"); }
+                }
+            }
+        }
+    }
+    return match one {
+        Result.Ok(a) => a,
+        Result.Err(e) => e,
+    };
+}
+
+test fn the_file_does_not_depend_on_the_split() {
+    let counts = [1usize, 2, 31, 32, 700];
+    for c in 0..counts.len() {
+        for j in 0..2usize {
+            let sh = Shape.{ funcs: counts[c], huge: counts[c] / 2, unsorted: 7, jumps: j == 1 };
+            let file = same(&made(&sh), "the bytes of one thread");
+            debug.assert(file.len() > 300000 && file[1] == 69, "an ELF file");
+        }
+    }
+}
+
+test fn the_first_fault_wins_whatever_the_split() {
+    let sh = Shape.{ funcs: 500, huge: 1, unsorted: 400, jumps: false };
+    let mut far = made(&sh);
+    let late = far.declare(mem.str_bytes("late"));
+    let last = far.declare(mem.str_bytes("last"));
+    debug.assert(far.define_func(late, &[0u8; 16]) == image.DEF_OK, "late");
+    let _ = far.add_reloc(3, image.R_X86_PC32, 0, 0x7fff_ffff_ffff);
+    debug.assert(far.define_func(last, &[0u8; 16]) == image.DEF_OK, "last");
+    let _ = far.add_reloc(3, image.R_X86_PC32, 1, 0x7fff_ffff_ffff);
+    debug.assert(same(&far, "").as_slice().eq(mem.str_bytes("relocation \"late\" x86_pc32 to \"app.f0\" out of range")), "the lower function");
+    let word = far.declare(mem.str_bytes("word"));
+    debug.assert(far.define_data(word, &[0u8; 8], 8) == image.DEF_OK, "word");
+    let _ = far.add_reloc(0, image.R_ABS64, 0, -0x7fff_ffff_ffff);
+    debug.assert(same(&far, "").as_slice().eq(mem.str_bytes("relocation \"word\" abs64 to \"app.f0\" out of range")), "data before functions");
+    let odd = far.declare(mem.str_bytes("odd"));
+    debug.assert(far.define_func(odd, &[0u8; 16]) == image.DEF_OK, "odd");
+    let _ = far.add_row(16, 0, 1, 1);
+    debug.assert(same(&far, "").as_slice().eq(mem.str_bytes("a line row outside the function \"odd\" at offset 16")), "a check comes before every relocation");
+    let next = far.declare(mem.str_bytes("next"));
+    debug.assert(far.define_func(next, &[0u8; 16]) == image.DEF_OK, "next");
+    let _ = far.add_reloc(13, image.R_X86_PC32, 0, 0);
+    debug.assert(same(&far, "").as_slice().eq(mem.str_bytes("a line row outside the function \"odd\" at offset 16")), "the lower symbol");
+    let _ = far.declare(mem.str_bytes("nothing"));
+    debug.assert(same(&far, "").as_slice().eq(mem.str_bytes("a line row outside the function \"odd\" at offset 16")), "an undefined symbol after it");
+}
+
+test fn each_refusal_names_its_first_field() {
+    let sh = Shape.{ funcs: 40, huge: 1, unsorted: 7, jumps: false };
+    let mut a = made(&sh);
+    let f = a.declare(mem.str_bytes("f"));
+    debug.assert(a.define_func(f, &[0u8; 16]) == image.DEF_OK, "f");
+    let _ = a.add_reloc(0, image.R_X86_PC32, 0, 0);
+    let _ = a.add_reloc(13, image.R_X86_PC32, 0, 0);
+    let _ = a.add_reloc(0, image.R_A64_BRANCH26, 0, 0);
+    debug.assert(same(&a, "").as_slice().eq(mem.str_bytes("a relocation outside its object in \"f\" at offset 13")), "outside");
+    let mut b = made(&sh);
+    let g = b.declare(mem.str_bytes("g"));
+    debug.assert(b.define_func(g, &[0u8; 16]) == image.DEF_OK, "g");
+    let _ = b.add_reloc(0, image.R_A64_BRANCH26, 0xffff, 0);
+    debug.assert(same(&b, "").as_slice().eq(mem.str_bytes("a relocation not valid for this machine in \"g\": a64_branch26")), "machine");
+    let mut c = made(&sh);
+    let h = c.declare(mem.str_bytes("h"));
+    debug.assert(c.define_func(h, &[0u8; 16]) == image.DEF_OK, "h");
+    let _ = c.add_reloc(400, image.R_X86_PC32, 0xffff, 0);
+    debug.assert(same(&c, "").as_slice().eq(mem.str_bytes("a relocation to an unknown symbol id in \"h\"")), "symbol");
+    let mut d = made(&sh);
+    let i = d.declare(mem.str_bytes("i"));
+    debug.assert(d.define_func(i, &[0u8; 16]) == image.DEF_OK, "i");
+    let _ = d.add_row(3, 0, 1, 1);
+    let _ = d.add_row(99, 2, 1, 1);
+    debug.assert(same(&d, "").as_slice().eq(mem.str_bytes("unknown file id 2")), "file");
+}
+
+fn relocs_of(img: &image.Image, id: usize) -> vec.Vec<u64> {
+    let (lo, hi) = img.relocs(id);
+    let mut v = vec.Vec::<u64>.new();
+    for r in lo..hi {
+        v.push(img.reloc_off(r) as u64);
+        v.push(img.reloc_kind(r) as u64);
+        v.push(img.reloc_sym(r) as u64);
+        v.push(img.reloc_addend(r) as% u64);
+    }
+    let (a, b) = img.rows(id);
+    for w in a..b {
+        v.push(img.row_off(w) as u64);
+        v.push(img.row_file(w) as u64);
+        v.push(img.row_line(w) as u64);
+        v.push(img.row_col(w) as u64);
+    }
+    return v;
+}
+
+test fn code_in_parts_is_the_code_defined_one_by_one() {
+    let sizes = [0usize, 1, 3, 40];
+    for z in 0..sizes.len() {
+        let n = sizes[z];
+        let mut one = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+        let mut two = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+        let mut segs = vec.Vec::<image.Parts>.new();
+        for _ in 0..3usize {
+            segs.push(image.Parts.new());
+        }
+        let mut lo = vec.Vec::<image.Mark>.new();
+        let mut hi = vec.Vec::<image.Mark>.new();
+        for k in 0..n {
+            let name = [97u8, (65 + k) as% u8];
+            let id = one.declare(&name);
+            debug.assert(two.declare(&name) == id, "the same ids");
+            let code = vec.Vec::<u8>.filled(k * 3, k as% u8);
+            debug.assert(one.define_func(id, code.as_slice()) == image.DEF_OK, "defined");
+            let g = &mut segs[(k * 5) % 3];
+            lo.push(g.mark());
+            g.pool.extend_from_slice(code.as_slice());
+            for r in 0..k % 4 {
+                let _ = one.add_reloc(r as% u32, image.R_X86_PC32, id, (k as% i64) - 9);
+                g.add_reloc(r as% u32, image.R_X86_PC32, id, (k as% i64) - 9);
+                let _ = one.add_row(r as% u32, 0, k as% u32, 4);
+                g.add_row(r as% u32, 0, k as% u32, 4);
+            }
+            hi.push(g.mark());
+        }
+        let mut at = vec.Vec::<u32>.new();
+        for i in 0..segs.len() {
+            at.push(two.add_part(mem.replace(&mut segs[i], image.Parts.new())));
+        }
+        for k in 0..n {
+            debug.assert(two.define_range(k as% u32, image.S_FUNC, at[(k * 5) % 3], lo[k], hi[k], 1) == image.DEF_OK, "a range");
+            debug.assert(two.define_range(k as% u32, image.S_FUNC, at[(k * 5) % 3], lo[k], hi[k], 1) == image.DEF_TWICE, "once");
+        }
+        let zero = image.Mark.{ pool: 0, rel: 0, row: 0 };
+        debug.assert(two.define_range(n as% u32, image.S_FUNC, 0, zero, zero, 1) == image.DEF_UNKNOWN, "no such symbol");
+        for k in 0..n {
+            debug.assert(two.kind(k) == image.S_FUNC && two.body(k).eq(one.body(k)), "the same bytes");
+            debug.assert(relocs_of(&two, k).as_slice().eq(relocs_of(&one, k).as_slice()), "the same relocations and rows");
+        }
+        if n > 0 {
+            debug.assert(!two.add_reloc(0, image.R_X86_PC32, 0, 0) && !two.add_row(0, 0, 0, 0), "a range takes no more");
+        }
+    }
+}

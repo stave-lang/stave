@@ -75,7 +75,7 @@ impl lw.Lower {
 
     fn run_unbuilt(&mut self, x: &lw.In, m: &mut model.Module, top: usize, d: u32) {
         let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
-        let ret = self.inst_sig(x, d, args.as_slice());
+        let ret = self.call_sig(x, d, args.as_slice());
         self.args = args;
         if !self.going() {
             self.pop_frame();
@@ -108,7 +108,7 @@ impl lw.Lower {
             return;
         }
         let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
-        let ret = self.inst_sig(x, d, args.as_slice());
+        let ret = self.call_sig(x, d, args.as_slice());
         self.args = args;
         if !self.going() {
             self.pop_frame();

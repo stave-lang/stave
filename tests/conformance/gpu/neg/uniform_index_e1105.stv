@@ -1,0 +1,80 @@
+//~ CHECK-ONLY
+import std.gpu;
+
+fn half(v: u32) -> Option<u32> {
+    if v > 3 { return Option.None; }
+    return Option.Some(v);
+}
+
+fn tried(t: &gpu.Thread1, v: u32) -> Option<u32> {
+    let w = half(v)?;
+    let _ = gpu.block_reduce_add(t, w); //~ ERROR E1105
+    return Option.Some(w);
+}
+
+fn at(a: &[u32], k: usize) -> u32 {
+    return a[k];
+}
+
+kernel fn k_load(t: gpu.Thread1, x: gpu.In<u32>) {
+    let i = t.global();
+    let v = x[i];
+    if v > 3 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    if x[(i)] > 3 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+}
+
+kernel fn k_load_twice(t: gpu.Thread1, x: gpu.In<u32>) {
+    let v = x[x[t.global()] as usize];
+    if v > 3 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+}
+
+kernel fn k_loop(t: gpu.Thread1, x: gpu.In<u32>) {
+    let i = t.global();
+    while x[i] > 3 { //~ WARNING E1112
+        let _ = gpu.block_reduce_add(&t, 1u32); //~ ERROR E1105
+    }
+}
+
+kernel fn k_array(t: gpu.Thread1) {
+    let i = t.local() % 2;
+    let a = [[1u32, 2], [3, 4]];
+    if a[i][0] > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    let r = &a[0][i];
+    if *r > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    if at(&a[0], i) > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+}
+
+kernel fn k_store(t: gpu.Thread1) {
+    let i = t.local() % 2;
+    let mut a = [1u32, 2];
+    a[i] = 9;
+    if a[0] > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    let mut b = [1u32, 2];
+    let q = &mut b[i];
+    *q = 9;
+    if b[0] > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+}
+
+kernel fn k_match(t: gpu.Thread1, n: u32, o: gpu.In<u32>) {
+    let i = t.global();
+    match i { 0 => { let _ = gpu.block_reduce_add(&t, 1u32); } _ => {} } //~ ERROR E1105
+    match i { 1 | 2 => { let _ = gpu.block_reduce_add(&t, 1u32); } _ => {} } //~ ERROR E1105
+    match half(o[i]) { Option.Some(_) => { let _ = gpu.block_reduce_add(&t, 1u32); } Option.None => {} } //~ ERROR E1105
+    let a = [half(1), half(5)];
+    match a[i % 2] { Option.Some(_) => { let _ = gpu.block_reduce_add(&t, 1u32); } Option.None => {} } //~ ERROR E1105
+    let v = match i { 0 => 1u32, _ => 2 };
+    if v > 1 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    match n { 0 if i > 2 => {} _ => { let _ = gpu.block_reduce_add(&t, 1u32); } } //~ ERROR E1105
+}
+
+kernel fn k_logic(t: gpu.Thread1, n: u32) {
+    let i = t.global();
+    if n > 1 && i > 3 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+    if (n > 1 || (i > 3)) && n > 2 { let _ = gpu.block_reduce_add(&t, 1u32); } //~ ERROR E1105
+}
+
+kernel fn k_try(t: gpu.Thread1, x: gpu.In<u32>) {
+    let _ = tried(&t, x[t.global()]);
+}
+
+fn main() {}

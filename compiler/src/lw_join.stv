@@ -115,9 +115,10 @@ impl lw.Lower {
             merged.extend_from_slice(&self.f.js.as_slice()[at..at + had]);
             self.merge_states(x, &mut merged, st.as_slice());
             if merged.len() == had {
-                let rows = self.f.js.as_mut_slice();
+                let rows = &mut self.f.js.as_mut_slice()[at..at + had];
+                let ms = merged.as_slice();
                 for k in 0..had {
-                    rows[at + k] = merged.as_slice()[k];
+                    rows[k] = ms[k];
                 }
             } else {
                 self.f.j_st_lo.as_mut_slice()[ji] = self.f.js.len() as% u32;
@@ -139,16 +140,16 @@ impl lw.Lower {
         let stmt_temps = if js < self.f.stmts.len() then self.f.stmts.as_slice()[js] else self.f.temps.len() as% u32;
         let scopes = self.f.j_scopes.as_slice()[ji];
         let outer = self.f.j_outer.as_slice()[ji];
-        for l in 0..self.owners() {
-            let mut outlives = self.l_drop.as_slice()[l];
-            if outlives && !self.l_temp.as_slice()[l] {
-                outlives = self.l_node.as_slice()[l] < outer;
-            } else if outlives {
-                let own = l >= self.f.own_temps as usize;
-                let by_stmt = self.t_ends.as_slice()[l] == lw.EN_STMT;
-                outlives = own && self.t_ei.as_slice()[l] < (if by_stmt then stmt_temps else scopes);
-            }
-            st.push(if outlives then self.f.state_of(l) else lw.GONE);
+        let drops = self.l_drop.as_slice();
+        let temp = self.l_temp.as_slice();
+        let node = self.l_node.as_slice();
+        let own = self.f.own_temps as usize;
+        st.resize(drops.len(), lw.GONE);
+        let out = st.as_mut_slice();
+        for l in 0..drops.len() {
+            if !drops[l] { continue; }
+            let outlives = if !temp[l] then node[l] < outer else l >= own && self.t_ei.as_slice()[l] < (if self.t_ends.as_slice()[l] == lw.EN_STMT then stmt_temps else scopes);
+            if outlives { out[l] = self.f.state_of(l); }
         }
     }
 
@@ -184,8 +185,12 @@ impl lw.Lower {
         // a local declared inside the construct has ended
         let outer = self.f.j_outer.as_slice()[ji];
         let n = if self.f.st.len() < self.owners() then self.f.st.len() else self.owners();
+        let drops = self.l_drop.as_slice();
+        let temp = self.l_temp.as_slice();
+        let node = self.l_node.as_slice();
+        let st = self.f.st.as_mut_slice();
         for l in 0..n {
-            if self.l_node.as_slice()[l] >= outer && self.l_drop.as_slice()[l] && !self.l_temp.as_slice()[l] { self.f.st.as_mut_slice()[l] = lw.GONE; }
+            if drops[l] && node[l] >= outer && !temp[l] { st[l] = lw.GONE; }
         }
     }
 

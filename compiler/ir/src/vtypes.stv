@@ -143,20 +143,21 @@ pub fn shape_rows(m: &model.Module) -> vec.Vec<u32> {
 
 // The fields of a tuple or struct type into out; false for any other type.
 pub fn record_fields(m: &model.Module, sh: &[u32], t: u32, out: &mut vec.Vec<u32>) -> bool {
+    let (ok, fs) = fields_of(m, sh, t);
     out.clear();
+    out.extend_from_slice(fs);
+    return ok;
+}
+
+pub fn fields_of(m: &model.Module, sh: &[u32], t: u32) -> (bool, &[u32]) from m {
+    let none = &m.shape_ty.as_slice()[0..0];
     let tag = m.types.tag_of(t);
-    if tag == types.TK_TUPLE {
-        out.extend_from_slice(m.types.x(t));
-        return true;
-    }
-    if tag == types.TK_ADT {
-        let s = sh[t as usize];
-        if s == NONE || m.shape_kind.as_slice()[s as usize] != model.KIND_STRUCT { return false; }
-        let vars = m.shape_vars.row(s as usize);
-        if vars.len() > 0 { out.extend_from_slice(m.var_fields.row(vars[0] as usize)); }
-        return true;
-    }
-    return false;
+    if tag == types.TK_TUPLE { return (true, m.types.x(t)); }
+    if tag != types.TK_ADT { return (false, none); }
+    let s = sh[t as usize];
+    if s == NONE || m.shape_kind.as_slice()[s as usize] != model.KIND_STRUCT { return (false, none); }
+    let vars = m.shape_vars.row(s as usize);
+    return (true, if vars.len() > 0 then m.var_fields.row(vars[0] as usize) else none);
 }
 
 // The variant rows (of `var_fields`) of an enum type, or none.

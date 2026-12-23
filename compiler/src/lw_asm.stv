@@ -24,6 +24,7 @@ import consteval;
 import decls;
 import files;
 import lw;
+import lw_bodies;
 import lw_job_st;
 import modules;
 import paths;
@@ -33,7 +34,6 @@ import ir.bytes;
 import ir.model;
 import ir.types;
 import ir.generated.intrinsic_table;
-import ir.generated.ir_text_terminals as irt;
 import ir.intrinsics;
 import prims.col;
 import prims.perm;
@@ -373,17 +373,16 @@ impl lw.Lower {
         let str_map = string_table(m, &self.jobs, x, self.st_decl.as_slice());
         let intr_map = intrinsic_rows(m, &self.jobs);
         let names = file_names(x.fl);
-        // the fns, in columns of their own until they replace the raw fns
-        let mut o = model.Module.new();
+        let mut fs = lw_bodies.fns();
         self.jobs.m_job.clear();
         self.jobs.m_fo.clear();
+        let mut req = col.filled(self.jobs.rq_kind.len(), NONE);
         let mut closures = vec.Vec::<u32>.new();
         let mut cks = vec.Vec::<u32>.new();
-        let mut fs = vec.Vec::<u32>.new();
         for r in 0..order.len() {
             let j = order.as_slice()[r] as usize;
             if self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
-                self.header_fn(x, m, &mut o, &a, j, r, &names);
+                fs.add(j as% u32, NONE, r as% u32);
                 continue;
             }
             let (lo, hi) = lw_job_st.rows_of(self.jobs.fo_lo.as_slice(), j, self.jobs.fo_k.len());
@@ -406,16 +405,34 @@ impl lw.Lower {
             let cperm = sort.sort_perm(cks.as_slice());
             let ks = perm.gather(cks.as_slice(), cperm.as_slice());
             if self.unlowered_closure(j, ks.as_slice()) { return; }
-            fs.clear();
-            fs.push(own);
+            fs.add(j as% u32, own, r as% u32);
             for c in 0..cperm.len() {
-                fs.push(closures.as_slice()[cperm.as_slice()[c] as usize]);
+                fs.add(j as% u32, closures.as_slice()[cperm.as_slice()[c] as usize], r as% u32);
             }
-            for k in 0..fs.len() {
-                self.body_fn(x, m, &mut o, &a, j, r, fs.as_slice()[k] as usize, &names, first.as_slice(), ks.as_slice(), str_map.as_slice(), intr_map.as_slice());
+            let (rlo, rhi) = lw_job_st.rows_of(self.jobs.rq_lo.as_slice(), j, self.jobs.rq_kind.len());
+            for q in rlo..rhi {
+                let jj = self.jobs.rq_job.as_slice()[q];
+                if self.jobs.rq_kind.as_slice()[q] == lw_job_st.R_CLOSURE {
+                    req.as_mut_slice()[q] = first.as_slice()[j] + 1 + search.lower_bound(ks.as_slice(), self.jobs.rq_a.as_slice()[q]) as% u32;
+                } else if jj != NONE && (jj as usize) < nj {
+                    req.as_mut_slice()[q] = first.as_slice()[jj as usize];
+                }
             }
         }
-        take_fns(m, &mut o);
+        let workers = self.s_mono.workers;
+        lw_bodies.fill_lines(x, &self.jobs, &mut self.s_emit, workers);
+        let rows = lw_bodies.site_rows(x, &self.jobs, &*m, &self.s_emit, &mut fs, workers);
+        let mut o = model.Module.new();
+        for i in 0..fs.job.len() {
+            self.fn_head(x, m, &mut o, &a, &fs, i);
+        }
+        let mut tys = vec.Vec::<u32>.with_capacity(self.tab.len());
+        for t in 0..self.tab.len() {
+            tys.push(a.final_ty(t as% u32));
+        }
+        let ids = lw_bodies.Ids.{ ty: tys, str: str_map, intr: intr_map, req: req };
+        lw_bodies.write(&self.jobs, m, &fs, &ids, &rows, &a.path, &names, workers);
+        swap_fns(m, &mut o);
         self.module_types(m, &a);
         // the decls the types name, and `cell`
         let mut named = vec.Vec::<u32>.new();
@@ -452,12 +469,7 @@ impl lw.Lower {
             self.fn_path(x, &mut path, d);
         }
         a.path.push_row(path.as_slice());
-        if self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
-            let (f, _) = self.features_of(x, j);
-            a.feat.push(f);
-        } else {
-            a.feat.push(self.features(x, j));
-        }
+        a.feat.push(self.jobs.feat.as_slice()[j]);
         a.ta_lo.push(a.ta_k.len() as% u32);
         let mut args = vec.Vec::<u32>.new();
         if glue {
@@ -501,79 +513,22 @@ impl lw.Lower {
         let nj = self.jobs.len();
         let mut used = vec.Vec::<u32>.new();
         let mut extra = vec.Vec::<u32>.new();
-        let mut seen = col.filled(self.tab.len(), false);
-        let mut hs = vec.Vec::<u32>.new();
         for j in 0..nj {
-            let done = self.jobs.done.as_slice()[j];
             let (lo, hi) = lw_job_st.rows_of(self.jobs.fo_lo.as_slice(), j, self.jobs.fo_k.len());
-            let mut body = done == lw_job_st.D_REFUSED;
+            let mut body = self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED;
             for f in lo..hi {
                 if self.jobs.fo_body.as_slice()[f] != NONE { body = true; }
             }
-            if body {
-                for k in a.ta_lo.as_slice()[j] as usize..a.ta_lo.as_slice()[j + 1] as usize {
-                    if a.ta_k.as_slice()[k] == A_TYPE { used.push(a.ta_v.as_slice()[k] as% u32); }
-                }
+            if !body { continue; }
+            for k in a.ta_lo.as_slice()[j] as usize..a.ta_lo.as_slice()[j + 1] as usize {
+                if a.ta_k.as_slice()[k] == A_TYPE { used.push(a.ta_v.as_slice()[k] as% u32); }
             }
-            if done == lw_job_st.D_REFUSED {
-                hs.clear();
-                hs.extend_from_slice(a.hp.row(j));
-                for k in 0..hs.len() {
-                    let t = a.tr(&self.tab, hs.as_slice()[k]);
-                    used.push(t);
-                }
-                let r = a.hr.as_slice()[j];
-                if r != NONE {
-                    let t = a.tr(&self.tab, r);
-                    used.push(t);
-                }
-                continue;
-            }
-            for f in lo..hi {
-                let rf = self.jobs.fo_body.as_slice()[f];
-                let pl = self.jobs.fo_par_lo.as_slice()[f] as usize;
-                let r = self.jobs.fo_ret.as_slice()[f];
-                for k in pl..pl + self.jobs.fo_par_n.as_slice()[f] as usize {
-                    let t = a.tr(&self.tab, self.jobs.fo_params.as_slice()[k]);
-                    if rf == NONE { extra.push(t); } else { used.push(t); }
-                }
-                if r != NONE {
-                    let t = a.tr(&self.tab, r);
-                    if rf == NONE { extra.push(t); } else { used.push(t); }
-                }
-                if rf == NONE { continue; }
-                // the types of the body's values and results, each once
-                let ff = rf as usize;
-                let vlo = m.fn_val_lo.as_slice()[ff] as usize;
-                for v in vlo..vlo + m.fn_val_n.as_slice()[ff] as usize {
-                    let t = m.val_ty.as_slice()[v];
-                    if first_use(seen.as_mut_slice(), t) {
-                        let k = a.tr(&self.tab, t);
-                        used.push(k);
-                    }
-                }
-                let blo = m.fn_blk_lo.as_slice()[ff] as usize;
-                for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
-                    let il = m.blk_ins_lo.as_slice()[b] as usize;
-                    for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                        let t = m.ins_ty.as_slice()[i];
-                        if t != NONE && first_use(seen.as_mut_slice(), t) {
-                            let k = a.tr(&self.tab, t);
-                            used.push(k);
-                        }
-                        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                        for q in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
-                            if m.opnd_kind.as_slice()[q] == model.O_TYPE {
-                                let ot = m.opnd_id.as_slice()[q];
-                                if ot != NONE && first_use(seen.as_mut_slice(), ot) {
-                                    let k = a.tr(&self.tab, ot);
-                                    used.push(k);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        }
+        let met = lw_bodies.used_types(&self.jobs, m, &a.hp, a.hr.as_slice(), self.tab.len(), self.s_mono.workers);
+        for k in 0..met.len() {
+            let w = met.as_slice()[k];
+            let t = a.tr(&self.tab, w as% u32);
+            if w & lw_bodies.EXTRA != 0 { extra.push(t); } else { used.push(t); }
         }
         a.close(&mut used, true);
         a.grow_keys();
@@ -735,80 +690,46 @@ impl lw.Lower {
         return false;
     }
 
-    // The header of job j, not lowered, as fn `@rank`.
-    fn header_fn(&mut self, x: &lw.In, m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, rank: usize, names: &ragged.Ragged<u8>) {
-        let mut ps = vec.Vec::<u32>.new();
-        let hp = a.hp.row(j);
-        for k in 0..hp.len() {
-            ps.push(a.final_ty(hp[k]));
-        }
-        let ret = a.final_ty(a.hr.as_slice()[j]);
-        let none = vec.Vec::<u32>.new();
-        let mut smap = vec.Vec::<u32>.new();
-        let tok = self.jobs.name_tok.as_slice()[j];
-        let site = self.site_rows(x, m, j, a.path.row(j), names, none.as_slice(), true, tok, &mut smap);
-        let mut sym = vec.Vec::<u8>.new();
-        let (flags, kn) = self.own_flags(x, j, &mut sym);
-        o.fn_inst.push(rank as% u32);
-        o.fn_inst.end_row();
-        fn_row(m, o, a, j, true, ps.as_slice(), ret, sym.as_slice(), flags, kn, site, NONE);
-        self.jobs.m_job.push(j as% u32);
-        self.jobs.m_fo.push(NONE);
-    }
-
-    // Fn row f of job j (its own fn or a closure body) as fn `@rank` / `@rank.k`, its body's
-    // ids rewritten.
-    fn body_fn(&mut self, x: &lw.In, m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, rank: usize, f: usize, names: &ragged.Ragged<u8>, first: &[u32], ks: &[u32], str_map: &[u32], intr_map: &[u32]) {
-        let k = self.jobs.fo_k.as_slice()[f];
+    fn fn_head(&mut self, x: &lw.In, m: &mut model.Module, o: &mut model.Module, a: &Asm, fs: &lw_bodies.Fns, i: usize) {
+        let j = fs.job.as_slice()[i] as usize;
+        let f = fs.row.as_slice()[i];
+        let k = if f == NONE then NONE else self.jobs.fo_k.as_slice()[f as usize];
         let own = k == NONE;
         let mut ps = vec.Vec::<u32>.new();
-        let pl = self.jobs.fo_par_lo.as_slice()[f] as usize;
-        for q in pl..pl + self.jobs.fo_par_n.as_slice()[f] as usize {
-            ps.push(a.final_ty(self.jobs.fo_params.as_slice()[q]));
+        let mut ret = a.hr.as_slice()[j];
+        let mut rf = NONE;
+        if f == NONE {
+            ps.extend_from_slice(a.hp.row(j));
+        } else {
+            let pl = self.jobs.fo_par_lo.as_slice()[f as usize] as usize;
+            ps.extend_from_slice(&self.jobs.fo_params.as_slice()[pl..pl + self.jobs.fo_par_n.as_slice()[f as usize] as usize]);
+            ret = self.jobs.fo_ret.as_slice()[f as usize];
+            rf = self.jobs.fo_body.as_slice()[f as usize];
         }
-        let ret = a.final_ty(self.jobs.fo_ret.as_slice()[f]);
-        let rf = self.jobs.fo_body.as_slice()[f];
-        // the sites: the instructions' and the user-site constants', then the name's
-        let mut local = vec.Vec::<u32>.new();
-        let sc_lo = self.jobs.fo_sc_lo.as_slice()[f] as usize;
-        let sc_n = self.jobs.fo_sc_n.as_slice()[f] as usize;
-        if rf != NONE {
-            let ff = rf as usize;
-            let blo = m.fn_blk_lo.as_slice()[ff] as usize;
-            for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
-                let il = m.blk_ins_lo.as_slice()[b] as usize;
-                for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                    let s = m.ins_site.as_slice()[i];
-                    if s != NONE { local.push(s); }
-                }
-            }
-            let clo = m.fn_const_lo.as_slice()[ff] as usize;
-            for q in sc_lo..sc_lo + sc_n {
-                let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
-                if c < m.const_kind.len() && m.const_kind.as_slice()[c] == model.C_INT {
-                    let w = m.const_bits.as_slice()[c] as usize;
-                    local.push(m.wide.lo.as_slice()[w] as% u32);
-                }
-            }
+        let ws = ps.as_mut_slice();
+        for q in 0..ws.len() {
+            ws[q] = a.final_ty(ws[q]);
         }
-        let tok = if own then self.jobs.name_tok.as_slice()[j] else self.jobs.fo_tok.as_slice()[f];
-        let mut smap = vec.Vec::<u32>.new();
-        let site = self.site_rows(x, m, j, a.path.row(j), names, local.as_slice(), own, tok, &mut smap);
-        if rf != NONE { self.remap_body(m, a, j, f, smap.as_slice(), first, ks, str_map, intr_map); }
+        if rf != NONE { self.site_consts(m, f as usize, fs, i); }
         let mut sym = vec.Vec::<u8>.new();
-        let mut flags: u8 = 0;
-        let mut kn = NONE;
-        if own {
-            let (fl, kr) = self.own_flags(x, j, &mut sym);
-            flags = fl;
-            kn = kr;
-        }
-        o.fn_inst.push(rank as% u32);
+        let (flags, kn) = if own then self.own_flags(x, j, &mut sym) else (0u8, NONE);
+        o.fn_inst.push(fs.rank.as_slice()[i]);
         if !own { o.fn_inst.push(k); }
         o.fn_inst.end_row();
-        fn_row(m, o, a, j, own, ps.as_slice(), ret, sym.as_slice(), flags, kn, site, rf);
+        fn_row(m, o, a, j, own, ps.as_slice(), a.final_ty(ret), sym.as_slice(), flags, kn, fs.name.as_slice()[i], rf);
         self.jobs.m_job.push(j as% u32);
-        self.jobs.m_fo.push(f as% u32);
+        self.jobs.m_fo.push(f);
+    }
+
+    fn site_consts(&self, m: &mut model.Module, f: usize, fs: &lw_bodies.Fns, i: usize) {
+        let clo = m.fn_const_lo.as_slice()[self.jobs.fo_body.as_slice()[f] as usize] as usize;
+        let sl = self.jobs.fo_sc_lo.as_slice()[f] as usize;
+        for q in sl..sl + self.jobs.fo_sc_n.as_slice()[f] as usize {
+            let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
+            if c >= m.const_kind.len() || m.const_kind.as_slice()[c] != model.C_INT { continue; }
+            let old = m.wide.lo.as_slice()[m.const_bits.as_slice()[c] as usize];
+            m.const_bits.as_mut_slice()[c] = m.wide.intern(0, fs.site(i, old) as u64) as u64;
+        }
     }
 
     // The flags of job j's own fn, its symbol into sym, its row of the known items (NONE):
@@ -833,160 +754,6 @@ impl lw.Lower {
             if x.kn.kt.report.as_slice()[kn as usize] { flags = flags | model.F_ALTSTACK; }
         }
         return (flags, kn);
-    }
-
-    // The site rows of a fn of job j with path `path`: the job's sites `local` (indexes, with
-    // repeats) and the name token tok (NONE: for an own inst fn, the decl's name offset; else
-    // none), by (file, offset), each once. smap gets the row of each job site; the name's row is
-    // returned (NONE: no name).
-    fn site_rows(&mut self, x: &lw.In, m: &mut model.Module, j: usize, path: &[u8], names: &ragged.Ragged<u8>, local: &[u32], own: bool, tok: u32, smap: &mut vec.Vec<u32>) -> u32 {
-        let (slo, shi) = lw_job_st.rows_of(self.jobs.site_lo.as_slice(), j, self.jobs.sites.len());
-        let ns = shi - slo;
-        *smap = col.filled(ns, NONE);
-        let mut seen_s = col.filled(ns, false);
-        let mut keys = vec.Vec::<u64>.new();
-        let mut ss = vec.Vec::<u32>.new();
-        for k in 0..local.len() {
-            let s = local[k];
-            if (s as usize) >= ns || seen_s.as_slice()[s as usize] { continue; }
-            seen_s.as_mut_slice()[s as usize] = true;
-            keys.push(tok_key(x, self.jobs.sites.as_slice()[slo + s as usize]));
-            ss.push(s);
-        }
-        let mut name_key: u64 = 0;
-        let mut has_name = false;
-        if tok != NONE {
-            name_key = tok_key(x, tok);
-            has_name = true;
-        } else if own && self.jobs.kind.as_slice()[j] == lw_job_st.J_INST {
-            let d = self.jobs.decl.as_slice()[j];
-            if d != NONE {
-                let it = x.ds.item.as_slice()[d as usize];
-                if it != NONE {
-                    let file = x.file[it as usize];
-                    name_key = ((file as u64) << 32) | x.ds.off.as_slice()[d as usize] as u64;
-                    has_name = true;
-                }
-            }
-        }
-        if has_name {
-            let mut there = false;
-            for k in 0..keys.len() {
-                if keys.as_slice()[k] == name_key { there = true; }
-            }
-            if !there {
-                keys.push(name_key);
-                ss.push(NONE);
-            }
-        }
-        let order = sort.sort_perm(keys.as_slice());
-        let mut name_site = NONE;
-        let nfiles = x.set.files();
-        for k in 0..order.len() {
-            let q = order.as_slice()[k] as usize;
-            let s = ss.as_slice()[q];
-            let key = keys.as_slice()[q];
-            let file = (key >> 32) as usize;
-            let off = key as% u32;
-            let row = m.site_line.len() as% u32;
-            let (lo, hi) = self.s_emit.lines(file, nfiles, x.set.file(file));
-            let starts = &self.s_emit.ln.as_slice()[lo..hi];
-            let li = search.upper_bound(starts, off);
-            let line = if li == 0 then 1usize else li;
-            let col = off - starts[line - 1] + 1;
-            m.site_file.push_row(names.row(file));
-            m.site_line.push(line as% u32);
-            m.site_col.push(col);
-            m.site_fn.push_row(path);
-            if s != NONE { smap.as_mut_slice()[s as usize] = row; }
-            if has_name && key == name_key { name_site = row; }
-        }
-        return name_site;
-    }
-
-    // Rewrites the ids of fn row f's body (job j): types to the module's, the user-site
-    // constants and instruction sites to site rows (smap), fns to fn ids, strings and
-    // intrinsic names to the module's rows.
-    fn remap_body(&mut self, m: &mut model.Module, a: &Asm, j: usize, f: usize, smap: &[u32], first: &[u32], ks: &[u32], str_map: &[u32], intr_map: &[u32]) {
-        let ff = self.jobs.fo_body.as_slice()[f] as usize;
-        let clo = m.fn_const_lo.as_slice()[ff] as usize;
-        let sc_lo = self.jobs.fo_sc_lo.as_slice()[f] as usize;
-        for q in sc_lo..sc_lo + self.jobs.fo_sc_n.as_slice()[f] as usize {
-            let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
-            if c >= m.const_kind.len() || m.const_kind.as_slice()[c] != model.C_INT { continue; }
-            let w = m.const_bits.as_slice()[c] as usize;
-            let old = m.wide.lo.as_slice()[w];
-            let new = if old < smap.len() as u64 then smap[old as usize] else NONE;
-            let row = m.wide.intern(0, new as u64);
-            m.const_bits.as_mut_slice()[c] = row as u64;
-        }
-        let vlo = m.fn_val_lo.as_slice()[ff] as usize;
-        for v in vlo..vlo + m.fn_val_n.as_slice()[ff] as usize {
-            let t = a.final_ty(m.val_ty.as_slice()[v]);
-            m.val_ty.as_mut_slice()[v] = t;
-        }
-        let (ilo, _) = lw_job_st.rows_of(self.jobs.intr_lo.as_slice(), j, self.jobs.intrs.len());
-        let blo = m.fn_blk_lo.as_slice()[ff] as usize;
-        for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
-            let il = m.blk_ins_lo.as_slice()[b] as usize;
-            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                let t = m.ins_ty.as_slice()[i];
-                if t != NONE {
-                    let ft = a.final_ty(t);
-                    m.ins_ty.as_mut_slice()[i] = ft;
-                }
-                if m.ins_op.as_slice()[i] == irt.IR_T_INTR {
-                    let k = m.ins_intr.as_slice()[i];
-                    let r = if k == NONE || ilo + k as usize >= intr_map.len() then NONE else intr_map[ilo + k as usize];
-                    m.ins_intr.as_mut_slice()[i] = r;
-                }
-                let s = m.ins_site.as_slice()[i];
-                if s != NONE {
-                    let r = if (s as usize) < smap.len() then smap[s as usize] else NONE;
-                    m.ins_site.as_mut_slice()[i] = r;
-                }
-                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                for q in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
-                    self.remap_opnd(m, a, j, q, first, ks, str_map);
-                }
-            }
-            let top = m.blk_topnd.as_slice()[b];
-            if top != NONE { self.remap_opnd(m, a, j, top as usize, first, ks, str_map); }
-            let gl = m.blk_tgt_lo.as_slice()[b] as usize;
-            for g in gl..gl + m.blk_tgt_n.as_slice()[b] as usize {
-                let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
-                for q in ol..ol + m.tgt_opnd_n.as_slice()[g] as usize {
-                    self.remap_opnd(m, a, j, q, first, ks, str_map);
-                }
-            }
-        }
-    }
-
-    // Operand row q of a body of job j with its type, fn, or string rewritten.
-    fn remap_opnd(&mut self, m: &mut model.Module, a: &Asm, j: usize, q: usize, first: &[u32], ks: &[u32], str_map: &[u32]) {
-        let k = m.opnd_kind.as_slice()[q];
-        let id = m.opnd_id.as_slice()[q];
-        let mut new = id;
-        if k == model.O_TYPE {
-            new = a.final_ty(id);
-        } else if k == model.O_STR {
-            let (slo, shi) = lw_job_st.rows_of(self.jobs.str_lo.as_slice(), j, self.jobs.st_lo.len());
-            new = if slo + (id as usize) < shi then str_map[slo + id as usize] else NONE;
-        } else if k == model.O_FUNC {
-            new = NONE;
-            let (rlo, rhi) = lw_job_st.rows_of(self.jobs.rq_lo.as_slice(), j, self.jobs.rq_kind.len());
-            let r = rlo + id as usize;
-            if r < rhi {
-                let rk = self.jobs.rq_kind.as_slice()[r];
-                if rk == lw_job_st.R_CLOSURE {
-                    new = first[j] + 1 + search.lower_bound(ks, self.jobs.rq_a.as_slice()[r]) as% u32;
-                } else {
-                    let jj = self.jobs.rq_job.as_slice()[r];
-                    if jj != NONE && (jj as usize) < first.len() { new = first[jj as usize]; }
-                }
-            }
-        }
-        m.opnd_id.as_mut_slice()[q] = new;
     }
 
     // The decl kind of ADT or `UnsafeCell` decl d; sets `S_INTERNAL` otherwise.
@@ -1065,7 +832,7 @@ fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bo
 }
 
 // The fn columns of o become m's (the raw fns are gone; their segments stay where they are).
-fn take_fns(m: &mut model.Module, o: &mut model.Module) {
+pub fn swap_fns(m: &mut model.Module, o: &mut model.Module) {
     mem.swap(&mut m.fn_inst, &mut o.fn_inst);
     mem.swap(&mut m.fn_path, &mut o.fn_path);
     mem.swap(&mut m.fn_targ, &mut o.fn_targ);
@@ -1084,14 +851,6 @@ fn take_fns(m: &mut model.Module, o: &mut model.Module) {
     mem.swap(&mut m.fn_const_n, &mut o.fn_const_n);
     mem.swap(&mut m.fn_claim_lo, &mut o.fn_claim_lo);
     mem.swap(&mut m.fn_claim_n, &mut o.fn_claim_n);
-}
-
-// Whether type t is met the first time (always for one outside `seen`).
-fn first_use(seen: &mut [bool], t: u32) -> bool {
-    if (t as usize) >= seen.len() { return true; }
-    if seen[t as usize] { return false; }
-    seen[t as usize] = true;
-    return true;
 }
 
 // The declared type of static (or const) d.
@@ -1279,13 +1038,6 @@ pub fn file_names(fl: &files.FileList) -> ragged.Ragged<u8> {
         }
     }
     return out;
-}
-
-// The place of token tok: its file above, its offset below.
-fn tok_key(x: &lw.In, tok: u32) -> u64 {
-    let ft = x.t.file_tok.as_slice();
-    let f = search.upper_bound(ft, tok) - 1;
-    return ((f as u64) << 32) | x.t.start.as_slice()[tok as usize] as u64;
 }
 
 // The fn `main` of the program: the first fn whose path is that of the root module's `fn

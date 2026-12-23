@@ -52,7 +52,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
     cx.cpu_word_sym = b + 10;
     cx.reloc_word_sym = b + 11;
     cx.host_call_sym = b + 12;
-    if intrin.needs_library(m) {
+    if intrin.needs_library(&cx) {
         cx.lib = cg.Lib.{ r_log2: stub.region_log2(stack.DEFAULT_RUN_STACK), hosted: false };
     }
     for t in 0..cg.NTAB {

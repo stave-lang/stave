@@ -455,11 +455,7 @@ impl cg.Cg {
         }
         let o = self.occ(r);
         if o == cg.OCC_FREE || o == cg.OCC_TEMP { return; }
-        match r {
-            cg.R.G(g) => { self.glock = self.glock & ~regs.bit(g); }
-            cg.R.X(x) => { self.xlock = self.xlock & ~regs.xbit(x); }
-            cg.R.K(k) => { self.klock = self.klock & ~regs.kbit(k); }
-        }
+        self.locks = self.locks & ~regs.rbit(r);
     }
 
     // The lane bytes of v when it is a mask (0: it is none).
@@ -523,11 +519,15 @@ impl cg.Cg {
     // `cg.S0`.
     pub fn norm_masks(&mut self, t: u32, at: asm.Mem) -> Result<(), cg.Fault> {
         let cx = self.cx;
-        let m = self.m;
-        let mut steps = vec.Vec::<layout.MaskStep>.new();
-        if !self.walk.steps(&cx.layouts, m, t, layout.MASK_STEPS_MAX, &mut steps) {
-            return Result.Err(cg.unsup("a load of an aggregate holding too many masks"));
+        match cx.masks.steps(t) {
+            Option.Some(steps) => { return self.mask_steps(steps, at); }
+            Option.None => { return Result.Err(cg.unsup("a load of an aggregate holding too many masks")); }
         }
+    }
+
+    fn mask_steps(&mut self, steps: &[layout.MaskStep], at: asm.Mem) -> Result<(), cg.Fault> {
+        if steps.len() == 0 { return Result.Ok(()); }
+        let m = self.m;
         // per open variant: the index of the first step past its steps, and the label there
         let mut end_at = vec.Vec::<usize>.new();
         let mut end_label = vec.Vec::<asm.Label>.new();

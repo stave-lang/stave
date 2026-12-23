@@ -70,7 +70,16 @@ fn run(src: &str) -> (test_kit.Out, stmts.Stmts) {
             debug.assert(s.of.as_slice()[g] == want, "`of` is the smallest statement holding the row");
         }
     }
+    for jobs in [2usize, 3, 40] {
+        same_rows(&o, &s, jobs);
+    }
     return (o, s);
+}
+
+fn same_rows(o: &test_kit.Out, s: &stmts.Stmts, jobs: usize) {
+    let p = stmts.build_in(&o.nm, &o.toks, &o.cut, &o.tree, jobs);
+    debug.assert(p.of.as_slice().eq(s.of.as_slice()) && p.bound.as_slice().eq(s.bound.as_slice()), "the statements do not depend on the jobs");
+    debug.assert(p.fns.as_slice().eq(s.fns.as_slice()) && contracts(o, &p).as_slice().eq(contracts(o, s).as_slice()), "the contracts do not depend on the jobs");
 }
 
 // A line `KIND TEXT` per statement of module `main`, in row order.
@@ -402,4 +411,21 @@ test fn deep_contracts() {
     for j in 1..chain.len() {
         debug.assert(chain[j - 1].paren < chain[j].paren, "in source order");
     }
+}
+
+test fn one_long_item_among_short_ones() {
+    let mut src = string.String.from_str("fn a(x: u32) requires(x > 0) {}\nfn b(x: u32) ensures(old(x) == x) {\n");
+    repeat(&mut src, "    if x > 0 { a(x); }\n", 3000);
+    src.push_str("}\nfn c(x: u32) requires(x > 2) ensures(x > 0 && old(x) > 1) { a(x); }\nstruct S {}\nfn d() {}\n");
+    let (o, s) = run(src.as_str());
+    debug.assert(s.fns.len() == 3 && count(&s, stmts.B_COND) == 3000, "contracts on both sides of the long item");
+}
+
+test fn no_item_has_no_statement() {
+    let mut k = test_kit.kit();
+    let _ = k.package("main", false, true, false);
+    let o = k.run();
+    let s = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    debug.assert(s.of.len() == o.tree.nodes() && s.fns.len() == 0, "a column entry per row");
+    same_rows(&o, &s, 5);
 }

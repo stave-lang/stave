@@ -230,13 +230,33 @@ fn in_table(tab: &types.Table, t: u32) -> bool {
     return t != types.ERR && (t as usize) < tab.len();
 }
 
-// Interns `[elem]` in `tab` and seeds it in environment `e`, when `elem` is a valid type.
-fn add_slice(tab: &mut types.Table, e: u32, elem: u32, root_e: &mut vec.Vec<u32>, root_t: &mut vec.Vec<u32>) {
-    if e == NONE || !in_table(tab, elem) { return; }
-    let sl = tab.key(types.TK_SLICE, elem, 0);
-    if !in_table(tab, sl) { return; }
-    root_e.push(e);
-    root_t.push(sl);
+pub struct Roots {
+    pub e: vec.Vec<u32>,
+    pub t: vec.Vec<u32>,
+    last: vec.Vec<u32>,
+}
+
+impl Roots {
+    pub fn new(types: usize) -> Roots {
+        return Roots.{ e: vec.Vec::<u32>.new(), t: vec.Vec::<u32>.new(), last: col.filled(types, NONE) };
+    }
+
+    pub fn add(&mut self, tab: &types.Table, e: u32, t: u32) {
+        if !in_table(tab, t) { return; }
+        if t as usize >= self.last.len() { self.last.resize(tab.len(), NONE); }
+        let last = self.last.as_mut_slice();
+        if last[t as usize] == e { return; }
+        last[t as usize] = e;
+        self.e.push(e);
+        self.t.push(t);
+    }
+
+    // Interns `[elem]` in `tab` and seeds it in environment `e`, when `elem` is a valid type.
+    fn add_slice(&mut self, tab: &mut types.Table, e: u32, elem: u32) {
+        if e == NONE || !in_table(tab, elem) { return; }
+        let sl = tab.key(types.TK_SLICE, elem, 0);
+        self.add(tab, e, sl);
+    }
 }
 
 // Element type of a `Vec<T>` source behind zero or more references, or `types.ERR`.
@@ -255,8 +275,8 @@ fn vec_seq_elem(tab: &types.Table, ty: u32) -> u32 {
 pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast) -> BKinds {
     let nd = ds.decls();
     let mut env = col.filled(nd, NONE);
-    let mut root_e = vec.Vec::<u32>.new();
-    let mut root_t = vec.Vec::<u32>.new();
+    let mut roots = Roots.new(sg.cx.tab.len());
+    let mut wanted = vec.Vec::<u32>.new();
     for d in 0..nd {
         if tc.last_pass.as_slice()[d] == 0 { continue; }
         let k = ds.kind.as_slice()[d];
@@ -271,33 +291,32 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
         let base = tree.item_node.as_slice()[it] as usize;
         let g = base + ds.node.as_slice()[d] as usize;
         let lo = g - tree.size.as_slice()[g] as usize;
-        for r in lo..g + 1 {
-            root_e.push(e);
-            root_t.push(tc.nty.as_slice()[r]);
-            root_e.push(e);
-            root_t.push(tc.loc.as_slice()[r]);
-            let fk = tc.fx.fk.as_slice()[r] & tc_facts.FK_KIND;
-            if fk == tc_facts.FK_VEC_SEQ || fk == tc_facts.FK_VEC_SEQ_MUT {
-                let ks = tree.kids.row(r);
-                for j in 1..ks.len() {
-                    let c = base + ks[j] as usize;
-                    if !consteval.is_expr_kind(consteval.kind(tree, c)) { continue; }
-                    let elem = vec_seq_elem(&sg.cx.tab, tc.nty.as_slice()[c]);
-                    add_slice(&mut sg.cx.tab, e, elem, &mut root_e, &mut root_t);
-                    break;
-                }
+        let ty = &tc.nty.as_slice()[lo..g + 1];
+        let loc = &tc.loc.as_slice()[lo..g + 1];
+        let fk = &tc.fx.fk.as_slice()[lo..g + 1];
+        for i in 0..ty.len() {
+            roots.add(&sg.cx.tab, e, ty[i]);
+            roots.add(&sg.cx.tab, e, loc[i]);
+            let f = fk[i] & tc_facts.FK_KIND;
+            if f != tc_facts.FK_VEC_SEQ && f != tc_facts.FK_VEC_SEQ_MUT { continue; }
+            let ks = tree.kids.row(lo + i);
+            for j in 1..ks.len() {
+                let c = base + ks[j] as usize;
+                if !consteval.is_expr_kind(consteval.kind(tree, c)) { continue; }
+                let elem = vec_seq_elem(&sg.cx.tab, tc.nty.as_slice()[c]);
+                roots.add_slice(&mut sg.cx.tab, e, elem);
+                break;
             }
         }
-        root_e.push(e);
-        root_t.push(sg.cx.ty.as_slice()[d]);
+        roots.add(&sg.cx.tab, e, sg.cx.ty.as_slice()[d]);
         // a closure's environment: a unit value, borrowed
-        root_e.push(e);
-        root_t.push(sg.cx.tab.unit());
+        let unit = sg.cx.tab.unit();
+        roots.add(&sg.cx.tab, e, unit);
         // the types wanted at the body's coercion sites
-        let n0 = root_t.len();
-        tc.fx.node_roots(lo, g, &mut root_t);
-        for _k in n0..root_t.len() {
-            root_e.push(e);
+        wanted.clear();
+        tc.fx.node_roots(lo, g, &mut wanted);
+        for t in &wanted {
+            roots.add(&sg.cx.tab, e, *t);
         }
     }
     // the types the checker's target rows name, in their body's environment
@@ -307,15 +326,14 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
     for k in 0..fd.len() {
         let e = env.as_slice()[fd.as_slice()[k] as usize];
         if e == NONE { continue; }
-        root_e.push(e);
-        root_t.push(ft.as_slice()[k]);
+        roots.add(&sg.cx.tab, e, ft.as_slice()[k]);
     }
     for r in 0..tc.fx.rows() {
         if tc.fx.kind.as_slice()[r] != tc_facts.T_VEC_INDEX { continue; }
         let e = env.as_slice()[tc.fx.d.as_slice()[r] as usize];
-        add_slice(&mut sg.cx.tab, e, tc.fx.val.as_slice()[r], &mut root_e, &mut root_t);
+        roots.add_slice(&mut sg.cx.tab, e, tc.fx.val.as_slice()[r]);
     }
-    let mut bk = build_roots(tc, sg, ds, md, root_e.as_slice(), root_t.as_slice());
+    let mut bk = build_roots(tc, sg, ds, md, roots.e.as_slice(), roots.t.as_slice());
     bk.env = env;
     return bk;
 }

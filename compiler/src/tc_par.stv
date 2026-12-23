@@ -1,0 +1,632 @@
+import ast;
+import consteval;
+import decls;
+import files;
+import generated.node_kinds;
+import intern;
+import items;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_fork;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.perm;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+
+pub const WHOLE: usize = 0;
+const MIN_PAR_NODES: usize = 32768;
+const CHUNKS: usize = 128;
+const MIN_CHUNK: usize = 4096;
+const OWN: usize = NONE as usize;
+
+pub view struct Prog {
+    pub ds: &decls.Decls,
+    pub fl: &files.FileList,
+    pub md: &modules.Modules,
+    pub nm: &intern.Interned,
+    pub set: &source.SourceSet,
+    pub t: &lex.Tokens,
+    pub cut: &items.Items,
+    pub tree: &ast.Ast,
+    pub base_feats: u64,
+}
+
+pub struct Chunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub first: usize,
+    pub end: usize,
+}
+
+pub struct Plan {
+    pub bodies: vec.Vec<u32>,
+    pub order: vec.Vec<u32>,
+    pub chunks: vec.Vec<Chunk>,
+    pub queue: vec.Vec<u32>,
+}
+
+pub fn chunk_nodes(nodes: usize) -> usize {
+    if nodes < MIN_PAR_NODES { return WHOLE; }
+    let n = nodes / CHUNKS;
+    return if n < MIN_CHUNK then MIN_CHUNK else n;
+}
+
+pub fn plan(ds: &decls.Decls, tree: &ast.Ast, bodies: vec.Vec<u32>, size: usize) -> Plan {
+    let mut keys = vec.Vec::<u64>.with_capacity(bodies.len());
+    for i in 0..bodies.len() {
+        let d = bodies.as_slice()[i] as usize;
+        keys.push(search.pair(ds.item.as_slice()[d], ds.node.as_slice()[d]));
+    }
+    let order = sort.sort_perm(keys.as_slice());
+    let starts = tree.item_node.as_slice();
+    let mut chunks = vec.Vec::<Chunk>.new();
+    let mut lo: usize = 0;
+    let mut at: usize = 0;
+    for i in 1..starts.len() {
+        let hi = starts[i] as usize;
+        let own = hi - starts[i - 1] as usize;
+        if own >= size && hi - own > lo {
+            let first = at;
+            while at < order.len() && ((keys.as_slice()[order.as_slice()[at] as usize] >> 32) as usize) < i - 1 {
+                at = at + 1;
+            }
+            chunks.push(Chunk.{ lo: lo, hi: hi - own, first: first, end: at });
+            lo = hi - own;
+        }
+        if hi - lo < size && i + 1 < starts.len() { continue; }
+        let first = at;
+        while at < order.len() && ((keys.as_slice()[order.as_slice()[at] as usize] >> 32) as usize) < i {
+            at = at + 1;
+        }
+        chunks.push(Chunk.{ lo: lo, hi: hi, first: first, end: at });
+        lo = hi;
+    }
+    let mut sizes = vec.Vec::<u32>.with_capacity(chunks.len());
+    for k in 0..chunks.len() {
+        let c = &chunks.as_slice()[k];
+        sizes.push(~((c.hi - c.lo) as% u32));
+    }
+    let queue = sort.sort_perm(sizes.as_slice());
+    return Plan.{ bodies: bodies, order: order, chunks: chunks, queue: queue };
+}
+
+struct Body {
+    d: u32,
+    pass: u32,
+    flags: u8,
+    quiet: bool,
+    b_lo: u32,
+    b_n: u32,
+    c_lo: u32,
+    c_n: u32,
+    sz_ok: bool,
+    held_lo: u32,
+    held_n: u32,
+    temp_lo: u32,
+    temp_n: u32,
+}
+
+pub struct Part {
+    pub chunk: usize,
+    run: usize,
+    pub dirty: bool,
+    nty: vec.Vec<u32>,
+    loc: vec.Vec<u32>,
+    fn_item: vec.Vec<bool>,
+    for_row: vec.Vec<u32>,
+    for_ty: vec.Vec<u32>,
+    fx: tc_facts.Facts,
+    bodies: vec.Vec<Body>,
+    tqp_d: vec.Vec<u32>,
+    tqp_pass: vec.Vec<u32>,
+    tqp_ty: vec.Vec<u32>,
+    held_ty: vec.Vec<u32>,
+    temp_ty: vec.Vec<u32>,
+    sites: sigs.Sites,
+}
+
+fn taken<T>(xs: &mut vec.Vec<T>) -> vec.Vec<T> {
+    return mem.replace(xs, vec.Vec::<T>.new());
+}
+
+pub fn part(tc: &mut tc_rows.Typeck, tree: &ast.Ast, plan: &Plan, chunk: usize, dirty: bool) -> Part {
+    let c = &plan.chunks.as_slice()[chunk];
+    let mut bodies = vec.Vec::<Body>.with_capacity(c.end - c.first);
+    for k in c.first..c.end {
+        let i = plan.order.as_slice()[k];
+        let d = plan.bodies.as_slice()[i as usize];
+        let x = d as usize;
+        bodies.push(Body.{
+            d: d,
+            pass: tc.last_pass.as_slice()[x],
+            flags: tc.fx.body.as_slice()[x],
+            quiet: tc.init_quiet.as_slice()[x],
+            b_lo: tc.fx.b_lo.as_slice()[x],
+            b_n: tc.fx.b_n.as_slice()[x],
+            c_lo: tc.fx.c_lo.as_slice()[x],
+            c_n: tc.fx.c_n.as_slice()[x],
+            sz_ok: tc.sz_ok.as_slice()[x],
+            held_lo: tc.held_lo.as_slice()[x],
+            held_n: tc.held_n.as_slice()[x],
+            temp_lo: tc.temp_lo.as_slice()[x],
+            temp_n: tc.temp_n.as_slice()[x],
+        });
+    }
+    let mut for_row = vec.Vec::<u32>.new();
+    let mut for_ty = vec.Vec::<u32>.new();
+    let kinds = &tree.kind.as_slice()[c.lo..c.hi];
+    for r in 0..kinds.len() {
+        if kinds[r] != node_kinds.KIND_FOR_STMT { continue; }
+        for_row.push((c.lo + r) as% u32);
+        for_ty.push(tc.acc.as_slice()[r]);
+    }
+    return Part.{
+        chunk: chunk,
+        run: OWN,
+        dirty: dirty,
+        nty: taken(&mut tc.nty),
+        loc: taken(&mut tc.loc),
+        fn_item: taken(&mut tc.fn_item),
+        for_row: for_row,
+        for_ty: for_ty,
+        fx: tc.fx.take(),
+        bodies: bodies,
+        tqp_d: taken(&mut tc.tqp_d),
+        tqp_pass: taken(&mut tc.tqp_pass),
+        tqp_ty: taken(&mut tc.tqp_ty),
+        held_ty: taken(&mut tc.held_ty),
+        temp_ty: taken(&mut tc.temp_ty),
+        sites: mem.replace(&mut tc.lw.sites, sigs.Sites.new()),
+    };
+}
+
+pub struct Run {
+    pub parts: vec.Vec<Part>,
+    pub tab: types.Table,
+    pub made: vec.Vec<u32>,
+    pub fields: vec.Vec<u32>,
+    pub envs: ragged.Ragged<u32>,
+    pub goals: ragged.Ragged<u32>,
+    pub refused: bool,
+    pub map: Map,
+}
+
+pub fn runners(workers: usize, chunks: usize, nodes: usize, types: usize) -> usize {
+    let copies = if types == 0 then workers else nodes / types;
+    let w = if copies < workers then copies else workers;
+    return if w < chunks then (if w == 0 then 1usize else w) else chunks;
+}
+
+pub fn run() -> Run {
+    return Run.{ parts: vec.Vec::<Part>.new(), tab: types.Table.new(), made: vec.Vec::<u32>.new(), fields: vec.Vec::<u32>.new(), envs: ragged.Ragged::<u32>.new(), goals: ragged.Ragged::<u32>.new(), refused: false, map: no_map() };
+}
+
+pub struct Map {
+    pub base: u32,
+    pub to: vec.Vec<u32>,
+}
+
+impl Map {
+    pub fn of(&self, x: u32) -> u32 {
+        if x < self.base || (x - self.base) as usize >= self.to.len() { return x; }
+        return self.to.as_slice()[(x - self.base) as usize];
+    }
+
+    fn types_into(&self, out: &mut vec.Vec<u32>, xs: &[u32]) {
+        for i in 0..xs.len() {
+            out.push(self.of(xs[i]));
+        }
+    }
+
+    fn args_into(&self, out: &mut vec.Vec<u32>, xs: &[u32]) {
+        for i in 0..xs.len() {
+            out.push(if i % 3 == 1 && xs[i - 1] == types.GA_TYPE then self.of(xs[i]) else xs[i]);
+        }
+    }
+}
+
+fn copy_type(dst: &mut types.Table, src: &types.Table, t: u32, map: &Map) -> u32 {
+    let tag = src.tag_of(t);
+    let (mut a, mut b) = (src.a_of(t), src.b_of(t));
+    let xs = src.x(t);
+    if tag == types.TK_REF || tag == types.TK_PTR { b = map.of(b); }
+    if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE { a = map.of(a); }
+    let whole = if tag == types.TK_TUPLE then xs.len() else if tag == types.TK_FN then a as usize + 1 else 0usize;
+    dst.begin();
+    for k in 0..xs.len() {
+        let ty = k < whole || (tag == types.TK_ADT && k % 3 == 1 && xs[k - 1] == types.GA_TYPE);
+        dst.push(if ty then map.of(xs[k]) else xs[k]);
+    }
+    return dst.intern(tag, a, b);
+}
+
+pub fn unite(tab: &mut types.Table, runs: &mut [Run]) {
+    let n0 = tab.len() as% u32;
+    let mut all = tc_fork.table(tab);
+    for r in 0..runs.len() {
+        let run = &mut runs[r];
+        run.map.base = n0;
+        for t in n0..run.tab.len() as% u32 {
+            let id = copy_type(&mut all, &run.tab, t, &run.map);
+            run.map.to.push(id);
+        }
+    }
+    let n = all.len() as% u32;
+    let mut fresh = vec.Vec::<u32>.with_capacity((n - n0) as usize);
+    for t in n0..n {
+        fresh.push(t);
+    }
+    let (num, _) = all.rank(fresh.as_slice());
+    let mut keys = vec.Vec::<u64>.with_capacity(fresh.len());
+    for t in n0..n {
+        keys.push(search.pair(all.height.as_slice()[t as usize], num.as_slice()[t as usize]));
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut last = Map.{ base: n0, to: col.filled(fresh.len(), NONE) };
+    for k in 0..perm.len() {
+        let i = perm.as_slice()[k];
+        let id = copy_type(tab, &all, n0 + i, &last);
+        last.to.as_mut_slice()[i as usize] = id;
+    }
+    for r in 0..runs.len() {
+        let map = &mut runs[r].map;
+        for i in 0..map.to.len() {
+            let x = map.to.as_slice()[i];
+            map.to.as_mut_slice()[i] = last.of(x);
+        }
+    }
+}
+
+pub fn carry(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, runs: &[Run]) {
+    let mut made = col.filled(sg.cx.tab.len(), false);
+    let mut fields = col.filled(ds.decls(), false);
+    for r in 0..runs.len() {
+        let run = &runs[r];
+        for i in 0..run.made.len() {
+            made.as_mut_slice()[run.map.of(run.made.as_slice()[i]) as usize] = true;
+        }
+        for i in 0..run.fields.len() {
+            fields.as_mut_slice()[run.fields.as_slice()[i] as usize] = true;
+        }
+    }
+    for t in 0..made.len() {
+        if made.as_slice()[t] { tc.tq.pa.make(&mut sg.cx.tab, &tc.tq.sh, t as% u32); }
+    }
+    for d in 0..fields.len() {
+        if fields.as_slice()[d] { let _ = consteval.fields_of(&mut sg.cx, ds, d as% u32); }
+    }
+    ask_again(tc, sg, runs);
+}
+
+fn ask_again(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, runs: &[Run]) {
+    let mut envs = ragged.Ragged::<u32>.new();
+    for r in 0..runs.len() {
+        for e in 0..runs[r].envs.rows() {
+            envs.push_row(runs[r].envs.row(e));
+        }
+    }
+    let order = word_order(&envs);
+    for k in 0..order.len() {
+        let _ = tc.tq.tr.environment(envs.row(order.as_slice()[k] as usize));
+    }
+    let mut goals = ragged.Ragged::<u32>.new();
+    for r in 0..runs.len() {
+        let run = &runs[r];
+        for g in 0..run.goals.rows() {
+            let w = run.goals.row(g);
+            goals.push(run.map.of(w[0]));
+            goals.push(w[1]);
+            for k in 2..w.len() {
+                let ty = k % 3 == 0 && k + 1 < w.len() && w[k - 1] == types.GA_TYPE;
+                let env = k + 1 == w.len() && w.len() % 3 == 0;
+                goals.push(if env then tc.tq.tr.environment(run.envs.row(w[k] as usize - 1)) else if ty then run.map.of(w[k]) else w[k]);
+            }
+            goals.end_row();
+        }
+    }
+    let order = word_order(&goals);
+    for k in 0..order.len() {
+        tc.tq.tr.ask(goals.row(order.as_slice()[k] as usize));
+    }
+    tc.tq.solve(sg);
+}
+
+fn word_order(rows: &ragged.Ragged<u32>) -> vec.Vec<u32> {
+    let n = rows.rows();
+    let mut longest: usize = 0;
+    for i in 0..n {
+        if rows.row_len(i) > longest { longest = rows.row_len(i); }
+    }
+    let mut order = col.iota(n);
+    let mut keys = col.filled(n, 0u64);
+    let mut k = longest;
+    while k > 0 {
+        k = k - 1;
+        for i in 0..n {
+            let w = rows.row(order.as_slice()[i] as usize);
+            keys.as_mut_slice()[i] = if k < w.len() then w[k] as u64 + 1 else 0u64;
+        }
+        order = perm.gather(order.as_slice(), sort.sort_perm(keys.as_slice()).as_slice());
+    }
+    return order;
+}
+
+const W_NTY: usize = 0;
+const W_LOC: usize = 1;
+const W_WANT: usize = 2;
+const W_TY: usize = 3;
+const W_VAL: usize = 4;
+const W_BIND: usize = 5;
+const W_HELD: usize = 6;
+const W_TEMP: usize = 7;
+const W_QUERY_TY: usize = 8;
+const W_CONST_ARG: usize = 9;
+const W_CANON: usize = 10;
+const W_TOK: usize = 11;
+const W_D: usize = 12;
+const W_PASS: usize = 13;
+const W_DECL: usize = 14;
+const W_IDX: usize = 15;
+const W_METH: usize = 16;
+const W_QUERY_D: usize = 17;
+const W_QUERY_PASS: usize = 18;
+const N_WORD_COLS: usize = 19;
+const B_KIND: usize = 19;
+const B_ADJ: usize = 20;
+const B_CO: usize = 21;
+const B_MODE: usize = 22;
+const B_FOR: usize = 23;
+const N_PART_COLS: usize = 24;
+const W_BIND_AT: usize = 24;
+const W_ACC: usize = 25;
+const W_TOK_LO: usize = 26;
+const O_REST: usize = 27;
+const N_COLS: usize = 28;
+
+struct Out {
+    w: vec.Vec<u32>,
+    b: vec.Vec<u8>,
+    fn_item: vec.Vec<bool>,
+    derefs: vec.Vec<u16>,
+    sites: sigs.Sites,
+}
+
+fn out() -> Out {
+    return Out.{ w: vec.Vec::<u32>.new(), b: vec.Vec::<u8>.new(), fn_item: vec.Vec::<bool>.new(), derefs: vec.Vec::<u16>.new(), sites: sigs.Sites.new() };
+}
+
+fn words(p: &Part, k: usize) -> &[u32] from p {
+    if k == W_NTY { return p.nty.as_slice(); }
+    if k == W_LOC { return p.loc.as_slice(); }
+    if k == W_WANT { return p.fx.cw.as_slice(); }
+    if k == W_TY { return p.fx.ty.as_slice(); }
+    if k == W_VAL { return p.fx.val.as_slice(); }
+    if k == W_BIND { return p.fx.bw.as_slice(); }
+    if k == W_HELD { return p.held_ty.as_slice(); }
+    if k == W_TEMP { return p.temp_ty.as_slice(); }
+    if k == W_QUERY_TY { return p.tqp_ty.as_slice(); }
+    if k == W_CONST_ARG { return p.fx.cw3.as_slice(); }
+    if k == W_CANON { return p.fx.canon.as_slice(); }
+    if k == W_TOK { return p.fx.tok.as_slice(); }
+    if k == W_D { return p.fx.d.as_slice(); }
+    if k == W_PASS { return p.fx.pass.as_slice(); }
+    if k == W_DECL { return p.fx.decl.as_slice(); }
+    if k == W_IDX { return p.fx.idx.as_slice(); }
+    if k == W_METH { return p.fx.meth.as_slice(); }
+    if k == W_QUERY_D { return p.tqp_d.as_slice(); }
+    return p.tqp_pass.as_slice();
+}
+
+fn small(p: &Part, k: usize) -> &[u8] from p {
+    if k == B_KIND { return p.fx.kind.as_slice(); }
+    if k == B_ADJ { return p.fx.adj.as_slice(); }
+    if k == B_CO { return p.fx.co.as_slice(); }
+    if k == B_MODE { return p.fx.bm.as_slice(); }
+    return p.fx.fk.as_slice();
+}
+
+fn add_all(out: &mut vec.Vec<u32>, xs: &[u32], by: u32) {
+    for i in 0..xs.len() {
+        out.push(if xs[i] == NONE then NONE else xs[i] + by);
+    }
+}
+
+fn fill(o: &mut Out, k: usize, parts: &[Part], maps: &[Map], n: usize) {
+    let mut total: usize = 0;
+    for j in 0..parts.len() {
+        let p = &parts[j];
+        total = total + (if k < N_WORD_COLS then words(p, k).len() else if k < N_PART_COLS then small(p, k).len() else p.fx.blo.len());
+    }
+    if k < N_WORD_COLS || k == W_BIND_AT { o.w.reserve(total); } else if k < N_PART_COLS { o.b.reserve(total); }
+    if k == W_ACC { o.w = col.filled(n, NONE); }
+    let mut at: u32 = 0;
+    for j in 0..parts.len() {
+        let p = &parts[j];
+        let own = p.run == OWN;
+        if k < N_PART_COLS {
+            if k >= N_WORD_COLS {
+                o.b.extend_from_slice(small(p, k));
+            } else if own || k > W_CONST_ARG {
+                o.w.extend_from_slice(words(p, k));
+            } else if k == W_CONST_ARG {
+                maps[p.run].args_into(&mut o.w, words(p, k));
+            } else {
+                maps[p.run].types_into(&mut o.w, words(p, k));
+            }
+        } else if k == W_BIND_AT {
+            add_all(&mut o.w, p.fx.blo.as_slice(), at);
+            at = at + p.fx.bw.len() as% u32;
+        } else if k == W_TOK_LO {
+            tc_facts.add_starts(&mut o.w, p.fx.tok.as_slice(), at);
+            at = at + p.fx.tok.len() as% u32;
+        } else if k == W_ACC {
+            for i in 0..p.for_row.len() {
+                let ty = p.for_ty.as_slice()[i];
+                o.w.as_mut_slice()[p.for_row.as_slice()[i] as usize] = if own then ty else maps[p.run].of(ty);
+            }
+        } else {
+            o.fn_item.extend_from_slice(p.fn_item.as_slice());
+            o.derefs.extend_from_slice(p.fx.derefs.as_slice());
+            let s = &p.sites;
+            add_all(&mut o.sites.a_lo, s.a_lo.as_slice(), o.sites.args.len() as% u32);
+            if own { o.sites.args.extend_from_slice(s.args.as_slice()); } else { maps[p.run].args_into(&mut o.sites.args, s.args.as_slice()); }
+            o.sites.it.extend_from_slice(s.it.as_slice());
+            o.sites.lo.extend_from_slice(s.lo.as_slice());
+            o.sites.hi.extend_from_slice(s.hi.as_slice());
+            o.sites.decl.extend_from_slice(s.decl.as_slice());
+            o.sites.of_alias.extend_from_slice(s.of_alias.as_slice());
+            o.sites.owner.extend_from_slice(s.owner.as_slice());
+            o.sites.alias.extend_from_slice(s.alias.as_slice());
+            o.sites.defer.extend_from_slice(s.defer.as_slice());
+            o.sites.pass.extend_from_slice(s.pass.as_slice());
+        }
+    }
+    if k == W_TOK_LO { o.w.push(at); }
+}
+
+pub fn join(tc: &mut tc_rows.Typeck, parts: &[Part], maps: &[Map], n: usize) {
+    let mut outs = vec.Vec::<Out>.with_capacity(N_COLS);
+    for _ in 0..N_COLS {
+        outs.push(out());
+    }
+    thread.par_for_mut(outs.as_mut_slice(), fn(k: usize, o: &mut Out) {
+        fill(o, k, parts, maps, n);
+    });
+    let o = outs.as_mut_slice();
+    tc.org = 0;
+    tc.nty = taken(&mut o[W_NTY].w);
+    tc.loc = taken(&mut o[W_LOC].w);
+    tc.acc = taken(&mut o[W_ACC].w);
+    tc.held_ty = taken(&mut o[W_HELD].w);
+    tc.temp_ty = taken(&mut o[W_TEMP].w);
+    tc.tqp_d = taken(&mut o[W_QUERY_D].w);
+    tc.tqp_pass = taken(&mut o[W_QUERY_PASS].w);
+    tc.tqp_ty = taken(&mut o[W_QUERY_TY].w);
+    tc.fn_item = taken(&mut o[O_REST].fn_item);
+    tc.lw.sites = mem.replace(&mut o[O_REST].sites, sigs.Sites.new());
+    let fx = &mut tc.fx;
+    fx.org = 0;
+    fx.tok = taken(&mut o[W_TOK].w);
+    fx.d = taken(&mut o[W_D].w);
+    fx.pass = taken(&mut o[W_PASS].w);
+    fx.kind = taken(&mut o[B_KIND].b);
+    fx.decl = taken(&mut o[W_DECL].w);
+    fx.idx = taken(&mut o[W_IDX].w);
+    fx.derefs = taken(&mut o[O_REST].derefs);
+    fx.adj = taken(&mut o[B_ADJ].b);
+    fx.blo = taken(&mut o[W_BIND_AT].w);
+    fx.ty = taken(&mut o[W_TY].w);
+    fx.val = taken(&mut o[W_VAL].w);
+    fx.meth = taken(&mut o[W_METH].w);
+    fx.co = taken(&mut o[B_CO].b);
+    fx.cw = taken(&mut o[W_WANT].w);
+    fx.bm = taken(&mut o[B_MODE].b);
+    fx.canon = taken(&mut o[W_CANON].w);
+    fx.fk = taken(&mut o[B_FOR].b);
+    fx.bw = taken(&mut o[W_BIND].w);
+    fx.cw3 = taken(&mut o[W_CONST_ARG].w);
+    fx.set_starts(taken(&mut o[W_TOK_LO].w));
+    let (mut bw, mut cw, mut held, mut temp) = (0u32, 0u32, 0u32, 0u32);
+    for j in 0..parts.len() {
+        let p = &parts[j];
+        for i in 0..p.bodies.len() {
+            let b = &p.bodies.as_slice()[i];
+            let d = b.d as usize;
+            tc.last_pass.as_mut_slice()[d] = b.pass;
+            tc.init_quiet.as_mut_slice()[d] = b.quiet;
+            tc.fx.body.as_mut_slice()[d] = b.flags;
+            tc.fx.b_lo.as_mut_slice()[d] = b.b_lo + bw;
+            tc.fx.b_n.as_mut_slice()[d] = b.b_n;
+            tc.fx.c_lo.as_mut_slice()[d] = b.c_lo + cw;
+            tc.fx.c_n.as_mut_slice()[d] = b.c_n;
+            tc.sz_ok.as_mut_slice()[d] = b.sz_ok;
+            tc.held_lo.as_mut_slice()[d] = b.held_lo + held;
+            tc.held_n.as_mut_slice()[d] = b.held_n;
+            tc.temp_lo.as_mut_slice()[d] = b.temp_lo + temp;
+            tc.temp_n.as_mut_slice()[d] = b.temp_n;
+        }
+        bw = bw + p.fx.bw.len() as% u32;
+        cw = cw + p.fx.cw3.len() as% u32;
+        held = held + p.held_ty.len() as% u32;
+        temp = temp + p.temp_ty.len() as% u32;
+    }
+}
+
+pub fn leave(r: &mut Run, main: &sigs.Sigs, fork: &mut sigs.Sigs, tc: &tc_rows.Typeck) {
+    r.refused = fork.cx.tab.refused != main.cx.tab.refused;
+    for t in 0..fork.cx.tab.len() as% u32 {
+        if tc.tq.pa.made(t) { r.made.push(t); }
+    }
+    for d in 0..fork.cx.sf_lo.len() {
+        let had = d < main.cx.sf_lo.len() && main.cx.sf_lo.as_slice()[d] != NONE;
+        if !had && fork.cx.sf_lo.as_slice()[d] != NONE { r.fields.push(d as% u32); }
+    }
+    r.tab = mem.replace(&mut fork.cx.tab, types.Table.new());
+    for e in 0..tc.tq.tr.environments() {
+        r.envs.push_row(tc.tq.tr.env_words((e + 1) as% u32));
+    }
+    for g in 0..tc.tq.tr.goals() {
+        r.goals.push_row(tc.tq.tr.goal_words(g));
+    }
+}
+
+pub fn in_order(runs: &mut [Run], n: usize) -> vec.Vec<Part> {
+    let mut at = col.filled(n, (0u32, 0u32));
+    for r in 0..runs.len() {
+        for k in 0..runs[r].parts.len() {
+            at.as_mut_slice()[runs[r].parts.as_slice()[k].chunk] = (r as% u32, k as% u32);
+        }
+    }
+    let mut out = vec.Vec::<Part>.with_capacity(n);
+    for c in 0..n {
+        let (r, k) = at.as_slice()[c];
+        let mut p = mem.replace(&mut runs[r as usize].parts.as_mut_slice()[k as usize], empty());
+        p.run = r as usize;
+        out.push(p);
+    }
+    return out;
+}
+
+pub fn maps(runs: &mut [Run]) -> vec.Vec<Map> {
+    let mut out = vec.Vec::<Map>.with_capacity(runs.len());
+    for r in 0..runs.len() {
+        out.push(mem.replace(&mut runs[r].map, no_map()));
+    }
+    return out;
+}
+
+fn no_map() -> Map {
+    return Map.{ base: 0, to: vec.Vec::<u32>.new() };
+}
+
+fn empty() -> Part {
+    return Part.{
+        chunk: 0,
+        run: OWN,
+        dirty: false,
+        nty: vec.Vec::<u32>.new(),
+        loc: vec.Vec::<u32>.new(),
+        fn_item: vec.Vec::<bool>.new(),
+        for_row: vec.Vec::<u32>.new(),
+        for_ty: vec.Vec::<u32>.new(),
+        fx: tc_facts.new(0, 0),
+        bodies: vec.Vec::<Body>.new(),
+        tqp_d: vec.Vec::<u32>.new(),
+        tqp_pass: vec.Vec::<u32>.new(),
+        tqp_ty: vec.Vec::<u32>.new(),
+        held_ty: vec.Vec::<u32>.new(),
+        temp_ty: vec.Vec::<u32>.new(),
+        sites: sigs.Sites.new(),
+    };
+}

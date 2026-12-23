@@ -103,3 +103,69 @@ test fn e1105_closures_cf_mask_refs_and_grid2() {
     let rg = test_gpu_space.check_src(good.as_str());
     debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "Grid2.block_size, uniform while, uniform capture/arg closures, and uniform helper pass");
 }
+
+fn count_1105(src: &string.String) -> usize {
+    let r = test_gpu_space.check_src(src.as_str());
+    return test_gpu_space.count_code(&r.observed, 0, 1105);
+}
+
+test fn e1105_through_many_loop_passes() {
+    for n in [3usize, 14, 15, 40, 90] {
+        let mut s = string.String.new();
+        s.push_str("import std.gpu;\nkernel fn k(t: gpu.Thread1, m: usize) {\n");
+        for i in 0..n + 1 { s.push_str(f"    let mut a{i}: usize = 0;\n"); }
+        s.push_str("    let mut i: usize = 0;\n    while i < m {\n        if a0 > 1 { let _ = gpu.block_reduce_add(&t, 1u32); }\n");
+        for i in 0..n {
+            let j = i + 1;
+            s.push_str(f"        a{i} = a{j};\n");
+        }
+        s.push_str(f"        a{n} = t.local();\n        i = i + 1;\n    \}\n\}\nfn main() \{\}\n");
+        debug.assert(count_1105(&s) == 1, "a value that takes one pass more per copy");
+    }
+}
+
+test fn e1105_past_the_parameters_with_their_own_bit() {
+    for n in [3usize, 62, 63, 64, 80] {
+        let mut s = string.String.new();
+        s.push_str("import std.gpu;\nfn big(t: &gpu.Thread1");
+        for i in 0..n { s.push_str(f", p{i}: usize"); }
+        let last = n - 1;
+        s.push_str(f") \{\n    if p{last} > 1 \{ let _ = gpu.block_reduce_add(t, 1u32); \}\n\}\n");
+        for k in 0usize..2 {
+            s.push_str(f"kernel fn k{k}(t: gpu.Thread1, m: usize) \{\n    big(&t");
+            for i in 0..n { s.push_str(if k == 1 && i + 1 == n then ", t.local()" else ", m"); }
+            s.push_str(");\n}\n");
+            let mut one = string.String.from_str(s.as_str());
+            one.push_str("fn main() {}\n");
+            debug.assert(count_1105(&one) == k, "only the thread-varying last argument is an error");
+        }
+    }
+}
+
+test fn e1105_through_deep_call_chains() {
+    for n in [3usize, 65, 130] {
+        for k in 0usize..2 {
+            let mut s = string.String.new();
+            s.push_str("import std.gpu;\n");
+            for j in 0..n {
+                let i = if k == 0 then j else n - 1 - j;
+                if i + 1 == n {
+                    s.push_str(f"fn c{i}(t: &gpu.Thread1, x: usize) -> usize \{\n    if x > 1 \{ let _ = gpu.block_reduce_add(t, 1u32); \}\n    return x +% t.local();\n\}\n");
+                } else {
+                    let next = i + 1;
+                    s.push_str(f"fn c{i}(t: &gpu.Thread1, x: usize) -> usize \{\n    return c{next}(t, x);\n\}\n");
+                }
+            }
+            s.push_str("kernel fn up(t: gpu.Thread1, m: usize) {\n    if c0(&t, m) > 3 { let _ = gpu.block_reduce_add(&t, 1u32); }\n}\n");
+            debug.assert(count_1105(&with_main(&s, "")) == 1, "a result from the end of the chain");
+            debug.assert(count_1105(&with_main(&s, "kernel fn down(t: gpu.Thread1) {\n    let _ = c0(&t, t.local());\n}\n")) == 2, "an argument that reaches the end of the chain");
+        }
+    }
+}
+
+fn with_main(src: &string.String, more: &str) -> string.String {
+    let mut s = string.String.from_str(src.as_str());
+    s.push_str(more);
+    s.push_str("fn main() {}\n");
+    return s;
+}

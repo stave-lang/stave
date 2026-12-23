@@ -1,0 +1,287 @@
+import bkinds;
+import captures;
+import decls;
+import dump;
+import kinds;
+import lw;
+import lw_job_st;
+import lw_known;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import text;
+import typeck;
+import generated.node_kinds;
+import ir.model;
+import ir.print;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+const HEAD: &str = "struct Leaf { n: u32 }\nimpl Drop for Leaf {\n    fn drop(&mut self) { self.n = 0; }\n}\nstruct Box<T> { v: T, l: Leaf }\nfn keep<T: Copy>(x: T) -> T { return x; }\nfn twice<T: Copy>(x: T) -> [T; 2] { return [keep(x), keep(x)]; }\nfn wrap<T>(x: T) -> Box<T> { return Box.{ v: x, l: Leaf.{ n: 1 } }; }\nfn deep<T: Copy>(x: T) -> u32 {\n    let b = wrap(twice(x));\n    let c = wrap(b);\n    return c.v.l.n;\n}\nfn pick(x: u64) -> u64 {\n    match x {\n        0 => { return 18446744073709551615; }\n        77 => { return 5; }\n        _ => { return x; }\n    }\n}\n";
+
+struct Prog {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    m: mir.Mir,
+    kn: lw_known.Known,
+    lo: lw.Lower,
+    base: u64,
+}
+
+fn prog(src: &str) -> Prog {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.file(mp, "main", src);
+    k.file(sp, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return Prog.{ o: o, sg: sg, tc: tc, st: st, cp: cp, m: m, kn: kn, lo: lo, base: base };
+}
+
+struct Run {
+    ok: bool,
+    p: Prog,
+    m: model.Module,
+}
+
+fn run(src: &str, workers: usize) -> Run {
+    let mut p = prog(src);
+    p.lo.s_mono.workers = workers;
+    p.lo.s_mono.per_worker = 1;
+    p.sg.cx.tab = p.lo.tab.cloned();
+    let mut m = model.Module.new();
+    let ok = lw.lower(&mut p.lo, &mut m, &p.sg, &p.o.ds, &p.o.fl, &p.o.md, &p.o.nm, &p.o.set, &p.o.toks, &p.o.cut, &p.o.tree, &p.tc, &p.st, &p.cp, &p.m, &p.kn, true, 0, p.base);
+    return Run.{ ok: ok, p: p, m: m };
+}
+
+fn same_run(a: &Run, b: &Run) {
+    let (x, y) = (&a.p.lo, &b.p.lo);
+    debug.assert(a.ok == b.ok && x.state == y.state && x.why == y.why, "the same end");
+    debug.assert(x.jobs.len() == y.jobs.len() && x.jobs.kind.as_slice().eq(y.jobs.kind.as_slice()) && x.jobs.decl.as_slice().eq(y.jobs.decl.as_slice()), "the same jobs");
+    debug.assert(x.jobs.ty.as_slice().eq(y.jobs.ty.as_slice()) && x.jobs.parent.as_slice().eq(y.jobs.parent.as_slice()), "the same glue types and parents");
+    for j in 0..x.jobs.len() {
+        debug.assert(x.keys.args_of(j as% u32).eq(y.keys.args_of(j as% u32)), "the same arguments");
+    }
+    debug.assert(x.tab.len() == y.tab.len() && x.bk.rows() == y.bk.rows(), "as many types and kinds");
+    for t in 0..x.tab.len() {
+        let u = t as% u32;
+        debug.assert(x.tab.tag_of(u) == y.tab.tag_of(u) && x.tab.a_of(u) == y.tab.a_of(u) && x.tab.b_of(u) == y.tab.b_of(u) && x.tab.x(u).eq(y.tab.x(u)), "the same type under each id");
+    }
+    debug.assert(x.err_tok == y.err_tok && x.err_decl == y.err_decl && x.err_has_body == y.err_has_body && x.err_glue == y.err_glue && x.err_msg.as_slice().eq(y.err_msg.as_slice()), "the same first error");
+    if !a.ok { return; }
+    debug.assert(x.jobs.done.as_slice().eq(y.jobs.done.as_slice()) && x.jobs.feat.as_slice().eq(y.jobs.feat.as_slice()) && x.jobs.name_tok.as_slice().eq(y.jobs.name_tok.as_slice()), "the same job answers");
+    debug.assert(x.jobs.rq_kind.as_slice().eq(y.jobs.rq_kind.as_slice()) && x.jobs.rq_a.as_slice().eq(y.jobs.rq_a.as_slice()) && x.jobs.rq_job.as_slice().eq(y.jobs.rq_job.as_slice()) && x.jobs.rq_args.as_slice().eq(y.jobs.rq_args.as_slice()), "the same requests");
+    debug.assert(x.jobs.fo_lo.as_slice().eq(y.jobs.fo_lo.as_slice()) && x.jobs.fo_body.as_slice().eq(y.jobs.fo_body.as_slice()) && x.jobs.fo_params.as_slice().eq(y.jobs.fo_params.as_slice()) && x.jobs.fo_ret.as_slice().eq(y.jobs.fo_ret.as_slice()) && x.jobs.fo_sites.as_slice().eq(y.jobs.fo_sites.as_slice()), "the same fns");
+    debug.assert(x.jobs.st_bytes.as_slice().eq(y.jobs.st_bytes.as_slice()) && x.jobs.sites.as_slice().eq(y.jobs.sites.as_slice()) && x.jobs.intrs.as_slice().eq(y.jobs.intrs.as_slice()), "the same strings, sites and intrinsics");
+    debug.assert(x.jobs.why.as_slice().eq(y.jobs.why.as_slice()) && x.jobs.what.as_slice().eq(y.jobs.what.as_slice()), "the same refusals");
+    debug.assert(a.m.wide.hi.as_slice().eq(b.m.wide.hi.as_slice()) && a.m.wide.lo.as_slice().eq(b.m.wide.lo.as_slice()), "the same wide ints");
+    debug.assert(a.m.opnd_id.as_slice().eq(b.m.opnd_id.as_slice()) && a.m.const_bits.as_slice().eq(b.m.const_bits.as_slice()) && a.m.tgt_case.as_slice().eq(b.m.tgt_case.as_slice()) && a.m.ins_ty.as_slice().eq(b.m.ins_ty.as_slice()), "the same rows");
+    let (pa, pb) = (print.print(&a.m), print.print(&b.m));
+    debug.assert(pa.as_slice().eq(pb.as_slice()), "the same text");
+}
+
+fn add(out: &mut vec.Vec<u8>, parts: &[&str], k: u32) {
+    for i in 0..parts.len() {
+        if i > 0 { text.push_u32(out, k); }
+        out.extend_from_slice(mem.str_bytes(parts[i]));
+    }
+}
+
+fn many(n: u32, bad: &[u32], odd: &[u32], huge: u32) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(mem.str_bytes(HEAD));
+    for k in 0..n {
+        add(&mut out, &["struct S", " { a: u32, b: [u8; ", "] }\nimpl Copy for S", " {}\n"], k + 1);
+        add(&mut out, &["fn f", "(x: u32) -> u32 {\n    let s = S"], k);
+        add(&mut out, &["", ".{ a: x, b: [0u8; ", "] };\n"], k + 1);
+        if k % 3 == 0 { add(&mut out, &["    let t = deep((s.a, s.b, ", "u32));\n"], k); } else { add(&mut out, &["    let t = deep(s) + ", ";\n"], k); }
+        if k % 4 == 1 { add(&mut out, &["    let g = fn(y: u32) -> u32 { return y + x + ", "; };\n    let u = g(t);\n"], k); } else { add(&mut out, &["    let u = t + pick(", ") as% u32;\n"], k); }
+        if k % 5 == 2 { add(&mut out, &["    let w = keep(\"text ", "\");\n    if w.len() == ", " { return 1; }\n"], k); }
+        if odd.count(fn(o: u32) -> bool { return o == k; }) > 0 { add(&mut out, &["    let z: [u8; ", " + 1] = [0; ", " + 1];\n    if z.len() == 9 { return 2; }\n"], k); }
+        if bad.count(fn(o: u32) -> bool { return o == k; }) > 0 { out.extend_from_slice(mem.str_bytes("    let h = 1.5f16;\n    let _ = h;\n")); }
+        if k == huge {
+            for i in 0..400u32 {
+                add(&mut out, &["    if x == ", " { return pick(", ") as% u32; }\n"], i + 1000);
+            }
+        }
+        out.extend_from_slice(mem.str_bytes("    return u + s.a;\n}\n"));
+    }
+    out.extend_from_slice(mem.str_bytes("fn main() {}\n"));
+    return string.String.from_utf8(out).unwrap();
+}
+
+test fn rounds_on_workers_give_the_jobs_types_and_rows_of_one_thread() {
+    let none = [0u32; 0];
+    let sizes = [0u32, 1, 5, 120];
+    for i in 0..sizes.len() {
+        let src = many(sizes[i], &none, &[3u32, 4, 17], 9);
+        let one = run(src.as_str(), 1);
+        debug.assert(one.ok, "the program lowers");
+        for w in 2..6usize {
+            let par = run(src.as_str(), w);
+            same_run(&one, &par);
+        }
+    }
+}
+
+test fn rounds_on_workers_end_with_the_first_error_in_job_order() {
+    let src = many(40, &[7u32, 8, 21, 39], &[5u32], 40);
+    let one = run(src.as_str(), 1);
+    debug.assert(!one.ok && one.p.lo.state == lw.S_REFUSED, "an f16 literal is refused");
+    for w in 2..6usize {
+        let par = run(src.as_str(), w);
+        same_run(&one, &par);
+    }
+}
+
+test fn rounds_on_workers_keep_partial_jobs_in_place() {
+    let none = [0u32; 0];
+    let src = many(24, &none, &none, 3);
+    let mut runs = vec.Vec::<Run>.new();
+    for w in 1..5usize {
+        let mut p = prog(src.as_str());
+        for k in [4u32, 11, 12] {
+            let mut name = vec.Vec::<u8>.new();
+            add(&mut name, &["f", ""], k);
+            let sym = p.o.sym(string.String.from_utf8(name).unwrap().as_str());
+            for d in 0..p.o.ds.decls() {
+                if p.o.ds.kind.as_slice()[d] == decls.DK_FN && p.o.ds.name.as_slice()[d] == sym { p.tc.fx.body.as_mut_slice()[d] = tc_facts.B_CHECKED | tc_facts.B_UNKNOWN; }
+            }
+        }
+        p.lo.s_mono.workers = w;
+        p.lo.s_mono.per_worker = 1;
+        p.sg.cx.tab = p.lo.tab.cloned();
+        let mut m = model.Module.new();
+        let ok = lw.lower(&mut p.lo, &mut m, &p.sg, &p.o.ds, &p.o.fl, &p.o.md, &p.o.nm, &p.o.set, &p.o.toks, &p.o.cut, &p.o.tree, &p.tc, &p.st, &p.cp, &p.m, &p.kn, true, 0, p.base);
+        runs.push(Run.{ ok: ok, p: p, m: m });
+    }
+    let rs = runs.as_slice();
+    debug.assert(rs[0].ok && rs[0].p.lo.jobs.done.as_slice().count(fn(d: u8) -> bool { return d == lw_job_st.D_REFUSED; }) == 3, "the run goes on past the refused jobs");
+    for w in 1..rs.len() {
+        same_run(&rs[0], &rs[w]);
+    }
+}
+
+fn chain(n: u32, first: u32, step: u32, down: bool) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(mem.str_bytes("trait Go {\n    fn go<U: Copy>(&self, u: U) -> u32;\n}\nfn walk<T: Go, U: Copy>(x: &T, u: U) -> u32 { return x.go(u); }\n"));
+    for k in 0..n {
+        add(&mut out, &["struct C", " { a: u32 }\nimpl Go for C", " {\n    fn go<U: Copy>(&self, u: U) -> u32 "], k);
+        if k + 1 < n {
+            add(&mut out, &["{\n        let c = C", ".{ a: self.a };\n        return walk(&c, u);\n    }\n}\n"], k + 1);
+        } else {
+            out.extend_from_slice(mem.str_bytes("{ return self.a; }\n}\n"));
+        }
+    }
+    out.extend_from_slice(mem.str_bytes("fn main() {\n"));
+    let m = (n - first + step - 1) / step;
+    for i in 0..m {
+        add(&mut out, &["    let c", " = C", ".{ a: 1 };\n    let _ = walk(&c", ", 2u32);\n"], first + (if down then m - 1 - i else i) * step);
+    }
+    out.extend_from_slice(mem.str_bytes("}\n"));
+    return string.String.from_utf8(out).unwrap();
+}
+
+test fn a_chain_of_instances_is_as_long_on_workers_as_on_one_thread() {
+    let down = chain(600, 50, 55, true);
+    let up = chain(600, 50, 55, false);
+    let one = run(down.as_str(), 1);
+    let cut = run(up.as_str(), 1);
+    debug.assert(one.ok && one.p.lo.jobs.done.as_slice().count(fn(d: u8) -> bool { return d == lw_job_st.D_REFUSED; }) == 0, "a chain asked from its end is short at every step");
+    debug.assert(cut.ok && cut.p.lo.jobs.done.as_slice().count(fn(d: u8) -> bool { return d == lw_job_st.D_REFUSED; }) > 1, "a chain asked from its start is cut, and what it reached is not known");
+    for w in 2..6usize {
+        same_run(&one, &run(down.as_str(), w));
+        same_run(&cut, &run(up.as_str(), w));
+    }
+}
+
+test fn a_kept_signature_is_the_one_made_anew() {
+    let none = [0u32; 0];
+    let src = many(12, &none, &none, 12);
+    let Run.{ ok: _, p: mut p, m: _ } = run(src.as_str(), 1);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut n: u32 = 0;
+    for round in 0..3u32 {
+        if round == 2 { p.lo.s_place.reset_sigs(); }
+        for i in 0..p.lo.jobs.len() {
+            let j = if round == 1 then p.lo.jobs.len() - 1 - i else i;
+            let d = p.lo.jobs.decl.as_slice()[j];
+            let args = vec.Vec.from_slice(p.lo.keys.args_of(j as% u32));
+            if d == NONE || args.len() == 0 { continue; }
+            let ret = p.lo.inst_sig(&x, d, args.as_slice());
+            let params = vec.Vec.from_slice(p.lo.sig.as_slice());
+            for _again in 0..2u32 {
+                p.lo.sig.push(7);
+                debug.assert(p.lo.call_sig(&x, d, args.as_slice()) == ret && p.lo.sig.as_slice().eq(params.as_slice()), "the params and the return type of the instance");
+            }
+            n = n + 1;
+        }
+    }
+    debug.assert(n > 100, "many instances of few fns");
+}
+
+test fn a_condition_asked_in_any_order_has_one_answer() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct D { n: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nfn conds<T>(n: u32) -> u32 {\n"));
+    let conds = ["needs_drop::<T>()", "!needs_drop::<T>()", "true", "false", "n == 1", "!needs_drop::<u32>()"];
+    for k in 0..60u32 {
+        for part in ["    if ", conds[k as usize * 7 % conds.len()], " { return 1; }\n"] {
+            src.extend_from_slice(mem.str_bytes(part));
+        }
+    }
+    src.extend_from_slice(mem.str_bytes("    return 0;\n}\nfn main() {\n    let _ = conds::<D>(1);\n    let _ = conds::<u32>(1);\n}\n"));
+    let Run.{ ok: _, p: mut p, m: _ } = run(string.String.from_utf8(src).unwrap().as_str(), 1);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut asked: u32 = 0;
+    for j in 0..p.lo.jobs.len() {
+        if p.lo.keys.args_of(j as% u32).len() == 0 { continue; }
+        p.lo.reset_job(&x, j);
+        let mut ifs = vec.Vec::<u32>.new();
+        for n in p.lo.lo..p.lo.g {
+            if x.tree.kind.as_slice()[n] == node_kinds.KIND_IF_STMT { ifs.push(n as% u32); }
+        }
+        let mut fresh = vec.Vec::<u8>.new();
+        for k in 0..ifs.len() {
+            p.lo.tk_node.clear();
+            p.lo.tk_val.clear();
+            fresh.push(p.lo.const_cond(&x, ifs.as_slice()[k]));
+        }
+        p.lo.tk_node.clear();
+        p.lo.tk_val.clear();
+        for i in 0..2 * ifs.len() {
+            let k = i * 23 % ifs.len();
+            debug.assert(p.lo.const_cond(&x, ifs.as_slice()[k]) == fresh.as_slice()[k] && p.lo.going(), "the answer of the first time");
+            asked = asked + 1;
+        }
+        debug.assert(p.lo.tk_node.as_slice().eq(ifs.as_slice()) && p.lo.tk_val.as_slice().eq(fresh.as_slice()), "one row per condition, by node");
+    }
+    debug.assert(asked == 240, "both instances");
+}
