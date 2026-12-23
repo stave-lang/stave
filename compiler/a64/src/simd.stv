@@ -1306,6 +1306,9 @@ fn emit_split(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let (ok1, o1, _) = abi.field(&g.cx.layouts, t, 1);
     if !ok0 || !ok1 { return Result.Err(cg.bad("vec.split result")); }
     let h = g.home(v);
+    if o0 == 0 && o1 == ((vt.size / 2u8) as u64) && (vt.size == 4u8 || vt.size == 8u8 || vt.size == 16u8) {
+        return g.st_bytes(a, vt.size, cg.SP, h);
+    }
     let hi = g.tmp_f()?;
     g.st_bytes(a, vt.size / 2u8, cg.SP, h + (o0 as% i64))?;
     high_half(g, hi, a, vt.size as u32)?;

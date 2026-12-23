@@ -158,6 +158,9 @@ pub fn load_to_v(g: &mut cg.Cg, vd: asm.VReg, o: cg.Opnd, s: abi.Sc) -> Result<(
 pub fn load_fat(g: &mut cg.Cg, r0: asm.Reg, r1: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault> {
     if o.kind == model.O_VALUE {
         let h = g.home(o.id);
+        if r0.num() != r1.num() && h >= -512 && h <= 504 && (h % 8) == 0 {
+            return cg.ck(g.a.ldp(cg.X, r0, r1, inst.Addr.Off(cg.SP, h)));
+        }
         g.ld(inst.MemSize.X, false, r0, cg.SP, h)?;
         return g.ld(inst.MemSize.X, false, r1, cg.SP, h + 8);
     }
@@ -753,8 +756,16 @@ fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fau
             cg.ck(g.a.umulh(hi, ra, rb))?;
         }
         cg.ck(g.a.mul(cg.X, lo, ra, rb))?;
-        g.st(inst.MemSize.X, hi, cg.SP, h + (o0 as% i64))?;
-        return g.st(inst.MemSize.X, lo, cg.SP, h + (o1 as% i64));
+        let d0 = h + (o0 as% i64);
+        let d1 = h + (o1 as% i64);
+        if d1 == d0 + 8 && d0 >= -512 && d0 <= 504 && (d0 % 8) == 0 {
+            return cg.ck(g.a.stp(cg.X, hi, lo, inst.Addr.Off(cg.SP, d0)));
+        }
+        if d0 == d1 + 8 && d1 >= -512 && d1 <= 504 && (d1 % 8) == 0 {
+            return cg.ck(g.a.stp(cg.X, lo, hi, inst.Addr.Off(cg.SP, d1)));
+        }
+        g.st(inst.MemSize.X, hi, cg.SP, d0)?;
+        return g.st(inst.MemSize.X, lo, cg.SP, d1);
     }
     if signed {
         cg.ck(g.a.smull(lo, ra, rb))?;
@@ -762,8 +773,16 @@ fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fau
         cg.ck(g.a.umull(lo, ra, rb))?;
     }
     cg.ck(g.a.shift_imm(if signed then inst.Shift.Asr else inst.Shift.Lsr, cg.X, hi, lo, 32))?;
-    g.st(inst.MemSize.W, hi, cg.SP, h + (o0 as% i64))?;
-    return g.st(inst.MemSize.W, lo, cg.SP, h + (o1 as% i64));
+    let d0 = h + (o0 as% i64);
+    let d1 = h + (o1 as% i64);
+    if d1 == d0 + 4 && d0 >= -256 && d0 <= 252 && (d0 % 4) == 0 {
+        return cg.ck(g.a.stp(cg.W, hi, lo, inst.Addr.Off(cg.SP, d0)));
+    }
+    if d0 == d1 + 4 && d1 >= -256 && d1 <= 252 && (d1 % 4) == 0 {
+        return cg.ck(g.a.stp(cg.W, lo, hi, inst.Addr.Off(cg.SP, d1)));
+    }
+    g.st(inst.MemSize.W, hi, cg.SP, d0)?;
+    return g.st(inst.MemSize.W, lo, cg.SP, d1);
 }
 
 fn fbin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
@@ -1567,6 +1586,17 @@ fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
     }
     let hv = g.home(v);
     if !dynamic {
+        if hv == ha {
+            return g.put(val, ft, cg.SP, hv + off);
+        }
+        let fsize = ft.size();
+        if fsize >= 16 && off >= 0 && (off % 16) == 0 && (fsize % 16) == 0 && (off as% u64) + (fsize as u64) <= (size as u64) {
+            let tail_off = off + (fsize as i64);
+            let tail_sz = size - ((off as% u32) + fsize);
+            g.memcpy(cg.SP, hv, cg.SP, ha, off as% u32)?;
+            g.put(val, ft, cg.SP, hv + off)?;
+            return g.memcpy(cg.SP, hv + tail_off, cg.SP, ha + tail_off, tail_sz);
+        }
         g.memcpy(cg.SP, hv, cg.SP, ha, size)?;
         return g.put(val, ft, cg.SP, hv + off);
     }
