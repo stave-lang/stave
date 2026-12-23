@@ -1234,11 +1234,9 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         if !changed { break; }
     }
 
-    // 3. Liveness worklist after pointer folding & `ext32` elision: find dead pure ops + dead block params.
     let mut alive = col.filled(nv, false);
     let mut work = vec.Vec::<u32>.new();
 
-    // Entry params stay live unconditionally (`n_params` fixed) and seed back-edges into block 0.
     for k in 0..pn as usize {
         let pv = p0 + (k as% u32);
         alive.as_mut_slice()[pv as usize] = true;
