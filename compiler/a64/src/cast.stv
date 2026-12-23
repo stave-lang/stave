@@ -376,21 +376,34 @@ pub fn option_layout(g: &cg.Cg, t: u32, some: u32) -> Result<(u32, i64), cg.Faul
 pub fn fits_check(g: &mut cg.Cg, ok: asm.Reg, ra: asm.Reg, src_sc: abi.Sc, to: abi.Sc) -> Result<(), cg.Fault> {
     let (fmin, fmax) = src_sc.range();
     let (tmin, tmax) = to.range();
-    cg.ck(g.a.mov_imm(cg.W, ok, 1))?;
-    if arith.i128_lt(tmax, fmax) {
-        let t = g.tmp_g()?;
+    let has_hi = arith.i128_lt(tmax, fmax);
+    let has_lo = arith.i128_lt(fmin, tmin);
+    if !has_hi && !has_lo {
+        return cg.ck(g.a.mov_imm(cg.W, ok, 1));
+    }
+    let t = g.tmp_g()?;
+    if has_hi && !has_lo {
         cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
         cg.ck(g.a.cmp(cg.X, ra, t))?;
-        cg.ck(g.a.cset(cg.W, ok, if src_sc.signed() then asm.Cond.Le else asm.Cond.Ls))?;
+        return cg.ck(g.a.cset(cg.W, ok, if src_sc.signed() then asm.Cond.Le else asm.Cond.Ls));
     }
-    if arith.i128_lt(fmin, tmin) {
-        let t = g.tmp_g()?;
+    if !has_hi && has_lo {
         cg.ck(g.a.mov_imm(cg.X, t, tmin.lo))?;
         cg.ck(g.a.cmp(cg.X, ra, t))?;
-        cg.ck(g.a.cset(cg.W, t, asm.Cond.Ge))?;
-        cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, t, inst.Shift.Lsl, 0))?;
+        return cg.ck(g.a.cset(cg.W, ok, asm.Cond.Ge));
     }
-    return Result.Ok(());
+    cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
+    cg.ck(g.a.cmp(cg.X, ra, t))?;
+    let c1 = if src_sc.signed() then asm.Cond.Le else asm.Cond.Ls;
+    if tmin.hi == 0 && tmin.lo <= 31 {
+        cg.ck(g.a.ccmp_imm(cg.X, ra, tmin.lo as% u32, 1u32, c1))?;
+    } else if tmin.hi == ~0u64 && (0u64 -% tmin.lo) >= 1 && (0u64 -% tmin.lo) <= 31 {
+        cg.ck(g.a.ccmn_imm(cg.X, ra, (0u64 -% tmin.lo) as% u32, 1u32, c1))?;
+    } else {
+        cg.ck(g.a.mov_imm(cg.X, t, tmin.lo))?;
+        cg.ck(g.a.ccmp(cg.X, ra, t, 1u32, c1))?;
+    }
+    return cg.ck(g.a.cset(cg.W, ok, asm.Cond.Ge));
 }
 
 fn fp_eq(a: asm.Fp, b: asm.Fp) -> bool {
@@ -465,10 +478,8 @@ pub fn f_to_f16(g: &mut cg.Cg, fx: asm.VReg, ff: asm.Fp, rd: asm.Reg, want_ok: b
     let back = g.tmp_f()?;
     g.a.fcvt_from_f16(ff, back, t);
     g.a.fcmp(ff, back, fx);
+    cg.ck(g.a.fccmp(ff, back, fx, 4u32, asm.Cond.Vc))?;
     cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
-    let c2 = g.tmp_g()?;
-    cg.ck(g.a.cset(cg.W, c2, asm.Cond.Vs))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok, ok, c2, inst.Shift.Lsl, 0))?;
     return Result.Ok(Option.Some(ok));
 }
 
@@ -486,20 +497,17 @@ pub fn int_to_f16(g: &mut cg.Cg, ra: asm.Reg, signed: bool, rd: asm.Reg, want_ok
     let ok = g.tmp_g()?;
     let back = g.tmp_f()?;
     let back_g = g.tmp_g()?;
-    // Reject infinities before converting back, since `fcvtzs`/`fcvtzu` saturate them into int bounds.
     cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, ok, rd, 0x7c00))?;
     cg.ck(g.a.mov_imm(cg.W, cg.s15(), 0x7c00))?;
     cg.ck(g.a.cmp(cg.W, ok, cg.s15()))?;
-    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Ne))?;
     g.a.fcvt_from_f16(asm.Fp.D, back, t);
     if signed {
         cg.ck(g.a.fcvtzs(cg.X, back_g, asm.Fp.D, back))?;
     } else {
         cg.ck(g.a.fcvtzu(cg.X, back_g, asm.Fp.D, back))?;
     }
-    cg.ck(g.a.cmp(cg.X, back_g, ra))?;
-    cg.ck(g.a.cset(cg.W, back_g, asm.Cond.Eq))?;
-    cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, back_g, inst.Shift.Lsl, 0))?;
+    cg.ck(g.a.ccmp(cg.X, back_g, ra, 0u32, asm.Cond.Ne))?;
+    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
     return Result.Ok(Option.Some(ok));
 }
 
@@ -528,8 +536,7 @@ pub fn f32_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> R
     cg.ck(g.a.csel(cg.W, rd, cg.s16(), cg.s17(), asm.Cond.Hi))?;
     match ok {
         Option.Some(ok_r) => {
-            cg.ck(g.a.cset(cg.W, cg.s15(), asm.Cond.Hi))?;
-            cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok_r, ok_r, cg.s15(), inst.Shift.Lsl, 0))?;
+            cg.ck(g.a.csinc(cg.W, ok_r, ok_r, cg.ZR, asm.Cond.Ls))?;
         }
         Option.None => {}
     }
@@ -572,8 +579,7 @@ pub fn f64_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> R
     cg.ck(g.a.add(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
     cg.ck(g.a.mov_imm(cg.X, cg.s16(), 0x8000_0000_0000_0000u64))?;
     cg.ck(g.a.cmp(cg.X, cg.s15(), cg.s16()))?;
-    cg.ck(g.a.cset(cg.W, cg.s16(), asm.Cond.Hi))?;
-    cg.ck(g.a.add(cg.X, rd, rd, cg.s16()))?;
+    cg.ck(g.a.csinc(cg.X, rd, rd, rd, asm.Cond.Ls))?;
     cg.ck(g.a.b(l_done))?;
     cg.ck(g.a.bind(l_zero))?;
     cg.ck(g.a.mov(cg.X, rd, cg.ZR))?;
@@ -595,9 +601,8 @@ pub fn f64_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> R
     cg.ck(g.a.fmov_from_gpr(asm.Fp.S, back, cg.s15()))?;
     cg.ck(g.a.fcvt(asm.Fp.D, back, asm.Fp.S, back))?;
     g.a.fcmp(asm.Fp.D, back, fx);
+    cg.ck(g.a.fccmp(asm.Fp.D, back, fx, 4u32, asm.Cond.Vc))?;
     cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
-    cg.ck(g.a.cset(cg.W, cg.s15(), asm.Cond.Vs))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok, ok, cg.s15(), inst.Shift.Lsl, 0))?;
     return Result.Ok(Option.Some(ok));
 }
 
@@ -836,6 +841,32 @@ pub fn option_const(g: &mut cg.Cg, v: u32, t: u32, none: u32, some: u32, payload
         Option.None => {}
     }
     return Result.Ok(());
+}
+
+pub fn option_write_flags(g: &mut cg.Cg, v: u32, t: u32, some: u32, ok_cond: asm.Cond, p: Payload, ps: abi.Sc) -> Result<(), cg.Fault> {
+    let (size, off) = option_layout(g, t, some)?;
+    let h = g.home(v);
+    let mut pv = cg.ZR;
+    match p {
+        Payload.G(r) => { pv = r; }
+        Payload.F(f, fp) => {
+            let r = g.tmp_g()?;
+            cg.ck(g.a.fmov_to_gpr(fp, r, f))?;
+            pv = r;
+        }
+    }
+    let tag = g.tmp_g()?;
+    let tag_cond = if some == 1 then ok_cond else ok_cond.negate();
+    cg.ck(g.a.cset(cg.W, tag, tag_cond))?;
+    g.memzero(cg.SP, h, size)?;
+    g.st(inst.MemSize.W, tag, cg.SP, h)?;
+    let mut use_cond = ok_cond;
+    if size > 128 {
+        cg.ck(g.a.cmp_imm(cg.W, tag, 0))?;
+        use_cond = if some == 1 then asm.Cond.Ne else asm.Cond.Eq;
+    }
+    cg.ck(g.a.csel(cg.X, tag, pv, cg.ZR, use_cond))?;
+    return g.st(cg.mem_size(ps.msize_code()), tag, cg.SP, h + off);
 }
 
 // Writes `Option` value `v`: `Some(payload)` if `ok` (0/1 in a W register), else `None` with payload zeroed.

@@ -424,21 +424,34 @@ fn opt_shape(g: &cg.Cg, t: u32) -> Result<(u32, u32, u32), cg.Fault> {
     return Result.Err(cg.bad("vector op result must be an Option"));
 }
 
-fn option_vec(g: &mut cg.Cg, v: u32, t: u32, fail: asm.Reg, payload: asm.VReg, pvt: abi.VTy) -> Result<(), cg.Fault> {
-    let (none_tag, some_tag, _) = opt_shape(g, t)?;
+fn option_vec_flags(g: &mut cg.Cg, v: u32, t: u32, ok_cond: asm.Cond, payload: asm.VReg, pvt: abi.VTy) -> Result<(), cg.Fault> {
+    let (_, some_tag, _) = opt_shape(g, t)?;
     let (size, off) = cast.option_layout(g, t, some_tag)?;
     let h = g.home(v);
     let keep = g.tmp_f()?;
-    g.memzero(cg.SP, h, size)?;
-    cg.ck(g.a.cmp_imm(cg.X, fail, 0u64))?;
-    cg.ck(g.a.mov_imm(cg.W, cg.s15(), some_tag as u64))?;
-    cg.ck(g.a.mov_imm(cg.W, cg.s16(), none_tag as u64))?;
-    cg.ck(g.a.csel(cg.W, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Eq))?;
-    cg.ck(g.a.csetm(cg.X, cg.s16(), asm.Cond.Eq))?;
-    g.st(inst.MemSize.W, cg.s15(), cg.SP, h)?;
+    let tag_cond = if some_tag == 1u32 then ok_cond else ok_cond.negate();
+    if size > 128 {
+        let tag = g.tmp_g()?;
+        cg.ck(g.a.cset(cg.W, tag, tag_cond))?;
+        g.memzero(cg.SP, h, size)?;
+        cg.ck(g.a.cmp_imm(cg.W, tag, 0u64))?;
+        let use_cond = if some_tag == 1u32 then asm.Cond.Ne else asm.Cond.Eq;
+        cg.ck(g.a.csetm(cg.X, cg.s16(), use_cond))?;
+        g.st(inst.MemSize.W, tag, cg.SP, h)?;
+    } else {
+        cg.ck(g.a.cset(cg.W, cg.s15(), tag_cond))?;
+        g.memzero(cg.SP, h, size)?;
+        cg.ck(g.a.csetm(cg.X, cg.s16(), ok_cond))?;
+        g.st(inst.MemSize.W, cg.s15(), cg.SP, h)?;
+    }
     cg.ck(g.a.dup_gpr(enc.Arr.D2, keep, cg.s16()))?;
     cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, keep, keep, payload))?;
     return g.st_bytes(keep, pvt.size, cg.SP, h + off);
+}
+
+fn option_vec(g: &mut cg.Cg, v: u32, t: u32, fail: asm.Reg, payload: asm.VReg, pvt: abi.VTy) -> Result<(), cg.Fault> {
+    cg.ck(g.a.cmp_imm(cg.X, fail, 0u64))?;
+    return option_vec_flags(g, v, t, asm.Cond.Eq, payload, pvt);
 }
 
 // ---- unary, binary, fma, splat ----
@@ -739,8 +752,8 @@ fn emit_checked(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let signed = vt.signed();
     let rd = g.tmp_f()?;
     let m = g.tmp_f()?;
-    let fail = g.tmp_g()?;
     if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB {
+        let fail = g.tmp_g()?;
         let is_add = op == tk.IR_T_VEC_DOT_CHECKED_ADD;
         let sat = if is_add then (if signed then enc.VBin.SqAdd else enc.VBin.UqAdd)
             else (if signed then enc.VBin.SqSub else enc.VBin.UqSub);
@@ -750,7 +763,9 @@ fn emit_checked(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, m, m, rd))?;
         cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, m, m))?;
         any_bits(g, fail, m, vt.size as u32)?;
+        return option_vec(g, v, t, fail, rd, vt);
     } else if vt.lane != abi.LANE_D {
+        let fail = g.tmp_g()?;
         let sign = sign_of(signed);
         let half = half_arr(vt.lane);
         let wide_arr = full_arr(wider(vt.lane));
@@ -771,27 +786,34 @@ fn emit_checked(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         let mut chk_bytes = 2u32 * (vt.size as u32);
         if chk_bytes > 16u32 { chk_bytes = 16u32; }
         any_bits(g, fail, m, chk_bytes)?;
+        return option_vec(g, v, t, fail, rd, vt);
     } else {
         let lo = g.tmp_g()?;
         let hi = g.tmp_g()?;
-        cg.ck(g.a.mov(cg.X, fail, cg.ZR))?;
         for k in 0u32..2u32 {
             cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
             cg.ck(g.a.umov(enc.Lane.D, cg.s16(), c, k))?;
             cg.ck(g.a.mul(cg.X, lo, cg.s15(), cg.s16()))?;
             if signed {
                 cg.ck(g.a.smulh(hi, cg.s15(), cg.s16()))?;
-                cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, hi, lo, inst.Shift.Asr, 63u32))?;
+                if k == 0u32 {
+                    cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, hi, lo, inst.Shift.Asr, 63u32))?;
+                } else {
+                    cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, cg.s15(), lo, 63u32))?;
+                    cg.ck(g.a.ccmp(cg.X, hi, cg.s15(), 0u32, asm.Cond.Eq))?;
+                }
             } else {
                 cg.ck(g.a.umulh(hi, cg.s15(), cg.s16()))?;
-                cg.ck(g.a.cmp_imm(cg.X, hi, 0u64))?;
+                if k == 0u32 {
+                    cg.ck(g.a.cmp_imm(cg.X, hi, 0u64))?;
+                } else {
+                    cg.ck(g.a.ccmp_imm(cg.X, hi, 0u32, 0u32, asm.Cond.Eq))?;
+                }
             }
-            cg.ck(g.a.cset(cg.W, hi, asm.Cond.Ne))?;
-            cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, fail, fail, hi, inst.Shift.Lsl, 0u32))?;
             cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, lo))?;
         }
+        return option_vec_flags(g, v, t, asm.Cond.Eq, rd, vt);
     }
-    return option_vec(g, v, t, fail, rd, vt);
 }
 
 // ---- division ----
