@@ -34,24 +34,23 @@ pub fn run_in(m: &mut model.Module, p: &expand.Plan, n: usize, lim: &decide.Limi
     let _ = whole::<phases.Nothing>(m, p, n, lim, none.as_slice(), false, &phases.Nothing.{});
 }
 
-pub fn tidy(m: &mut model.Module, site: u32, n: usize, lim: &decide.Limits, last: bool) {
+pub fn tidy(m: &mut model.Module, site: u32, n: usize, lim: &decide.Limits, sum: &summary.Sums, last: bool) {
     let mut p = expand.Plan.none();
     p.site = site;
     let none = vec.Vec::<bool>.new();
     let cuts = m.fn_runs(n);
     let on = last && phase.on(&*m);
-    let parts = bodies::<phases.Nothing>(m, &p, cuts.as_slice(), lim, on, none.as_slice(), &phases.Nothing.{});
+    let parts = bodies::<phases.Nothing>(m, &p, cuts.as_slice(), lim, sum, on, none.as_slice(), &phases.Nothing.{});
     m.put_bodies(parts);
 }
 
-fn bodies<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, p: &expand.Plan, cuts: &[usize], lim: &decide.Limits, on: bool, off: &[bool], extra: &T) -> vec.Vec<model.Module> {
+fn bodies<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, p: &expand.Plan, cuts: &[usize], lim: &decide.Limits, sum: &summary.Sums, on: bool, off: &[bool], extra: &T) -> vec.Vec<model.Module> {
     if on { phases.types(m); }
     let cl = clean.classes(&*m);
-    let sum = summary.build(&*m);
     let at = sites.build(m, p, &cl);
     p.mark(m);
     let ix = wides.index(&m.wide);
-    let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: &sum, sites: &at, lim: lim, off: off }, on: on, extra: extra };
+    let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: sum, sites: &at, lim: lim, off: off }, on: on, extra: extra };
     let outs = clean.over::<phase.Work, phases.Phases<T>>(&*m, p, &cl, &ix, cuts, &clean.WAKES, &ph);
     let (parts, _) = clean.commit(m, outs);
     return parts;
@@ -61,7 +60,8 @@ fn whole<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module
     let w = p.weights();
     let cuts = model.cuts_by(w.as_slice(), n);
     let on = phase.on(&*m);
-    let mut parts = bodies::<T>(m, p, cuts.as_slice(), lim, on, off, extra);
+    let sum = if on then summary.build(&*m) else summary.none();
+    let mut parts = bodies::<T>(m, p, cuts.as_slice(), lim, &sum, on, off, extra);
     let mut was = model.Module.new();
     m.take_bodies(&mut was);
     if keep { copy_tables(&*m, &mut was); } else { was = model.Module.new(); }

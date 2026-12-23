@@ -33,6 +33,7 @@ import opt.fused;
 import opt.late;
 import opt.phase;
 import opt.phases;
+import opt.summary;
 import prims.col;
 import text;
 import std.core;
@@ -211,10 +212,16 @@ fn opt_run(a: &[string.String]) -> i32 {
     return code;
 }
 
-fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>, site: &mut u32) -> bool {
+struct Kept {
+    site: u32,
+    sum: summary.Sums,
+}
+
+fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>, kept: &mut Kept) -> bool {
     let fx = facts.build(&*m);
     let d = decide.decide(&*m, &fx, lim);
-    *site = d.site;
+    kept.site = d.site;
+    if last && phase.on(&*m) { kept.sum = summary.build(&*m); }
     if show == SHOW_DUMP {
         decide.dump(&*m, &fx, &d, r as% u32, out);
         if last { return true; }
@@ -224,9 +231,9 @@ fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, sh
     return false;
 }
 
-fn clean_step(m: &mut model.Module, lim: &decide.Limits, site: u32, last: bool) {
+fn clean_step(m: &mut model.Module, lim: &decide.Limits, kept: &Kept, last: bool) {
     let n = m.run_count();
-    fused.tidy(m, site, n, lim, last);
+    fused.tidy(m, kept.site, n, lim, &kept.sum, last);
     canon.canon(m);
 }
 
@@ -239,7 +246,8 @@ fn base_step(m: &mut model.Module) {
 fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: bool, verify: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     if !verify && !want_out { return 0; }
     let txt = if want_out then print.print(&*m) else vec.Vec::<u8>.new();
-    if !verify_module(file, ph, m, want_out, err) { return 3; }
+    let audit = want_out && text.eq_str(mem.str_bytes(ph), "base");
+    if !verify_module(file, ph, m, audit, err) { return 3; }
     if want_out { out.extend_from_slice(txt.as_slice()); }
     return 0;
 }
@@ -268,16 +276,16 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         return finish_phase(file, "base", m, want_text, true, out, err);
     }
     let mut r: u64 = 1;
-    let mut site = facts.NONE;
+    let mut kept = Kept.{ site: facts.NONE, sum: summary.none() };
     while r <= n {
         let last = r == n;
-        if expand_step(m, lim, r, last, show, out, &mut site) { return 0; }
+        if expand_step(m, lim, r, last, show, out, &mut kept) { return 0; }
         after(m, r, SHOW_INLINE);
         let want_in = last && show == SHOW_INLINE && want_text;
         let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
         if rc_in != 0 { return rc_in; }
         if want_in { return 0; }
-        clean_step(m, lim, site, last);
+        clean_step(m, lim, &kept, last);
         after(m, r, SHOW_CLEAN);
         let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
         if rc_cl != 0 { return rc_cl; }
@@ -314,11 +322,12 @@ fn faults(m: model.Module, lines: bool, audit: bool) -> read.Loaded {
 
 fn refused_rows(ld: &mut read.Loaded) {
     let v = late.audit(&ld.m, false);
-    let bad = &v.bad;
-    for k in 0..bad.inst.len() {
+    for k in 0..v.bad.inst.len() {
         if ld.errs.full() { break; }
-        let line = ld.fn_line.as_slice()[bad.func.as_slice()[k] as usize];
-        ld.errs.add_str(errs.K_VERIFY, line, 0, baudit.unguarded_msg(bad.kind.as_slice()[k]));
+        let mut msg = vec.Vec.from_slice(mem.str_bytes("bounds audit: "));
+        let row = baudit.format_unguarded(&ld.m, &v.bad, k);
+        msg.extend_from_slice(row.as_slice());
+        ld.errs.add(errs.K_VERIFY, 1, 0, msg.as_slice());
     }
 }
 
