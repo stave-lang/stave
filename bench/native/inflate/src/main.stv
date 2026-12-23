@@ -1,3 +1,4 @@
+import std.debug;
 import std.io;
 
 const DATA: &[u8] = embed_bytes("../input.bin");
@@ -31,6 +32,7 @@ struct BitReader {
     pos: usize,
     bits: u64,
     nbits: u32,
+    eof: bool,
 }
 
 struct HuffTable {
@@ -53,7 +55,12 @@ fn fill_bits(br: &mut BitReader, src: &[u8]) {
 
 fn read_bits(br: &mut BitReader, src: &[u8], n: u32) -> u32 {
     if n == 0 { return 0; }
+    if br.eof { return 0; }
     if br.nbits < n { fill_bits(br, src); }
+    if br.nbits < n {
+        br.eof = true;
+        return 0;
+    }
     let mask = (1u64 << (n as u64)) - 1;
     let v = (br.bits & mask) as% u32;
     br.bits = br.bits >> (n as u64);
@@ -110,6 +117,7 @@ fn decode_sym(br: &mut BitReader, src: &[u8], t: &HuffTable) -> DecResult {
     let mut index: usize = 0;
     for l in 1usize..16 {
         let bit = read_bits(br, src, 1) as% i32;
+        if br.eof { return DecResult.{ sym: 0, ok: false }; }
         code = code | bit;
         let count = t.counts[l] as i32;
         if code - count < first {
@@ -139,12 +147,14 @@ fn inflate_codes(br: &mut BitReader, src: &[u8], lit: &HuffTable, dist: &HuffTab
             if li >= 29 { return false; }
             let extra = LEN_EXTRA[li] as u32;
             let length = (LEN_BASE[li] as usize) + (read_bits(br, src, extra) as usize);
+            if br.eof { return false; }
             let dd = decode_sym(br, src, dist);
             if !dd.ok { return false; }
             let di = dd.sym as usize;
             if di >= 30 { return false; }
             let dextra = DIST_EXTRA[di] as u32;
             let distance = (DIST_BASE[di] as usize) + (read_bits(br, src, dextra) as usize);
+            if br.eof { return false; }
             if distance == 0 || distance > *out_pos || *out_pos + length > out.len() { return false; }
             for k in 0..length {
                 let _ = k;
@@ -156,7 +166,7 @@ fn inflate_codes(br: &mut BitReader, src: &[u8], lit: &HuffTable, dist: &HuffTab
 }
 
 fn inflate_stream(src: &[u8], out: &mut [u8]) -> usize {
-    let mut br = BitReader.{ pos: 0, bits: 0, nbits: 0 };
+    let mut br = BitReader.{ pos: 0, bits: 0, nbits: 0, eof: false };
     let mut out_pos: usize = 0;
     let mut lit = HuffTable.{ counts: [0u16; 16], symbols: [0u16; 288] };
     let mut dist = HuffTable.{ counts: [0u16; 16], symbols: [0u16; 288] };
@@ -164,15 +174,19 @@ fn inflate_stream(src: &[u8], out: &mut [u8]) -> usize {
     loop {
         let bfinal = read_bits(&mut br, src, 1);
         let btype = read_bits(&mut br, src, 2);
+        if br.eof { return 0; }
         if btype == 0 {
             align_byte(&mut br);
             let lo = read_bits(&mut br, src, 16) as usize;
             let nlen = read_bits(&mut br, src, 16);
+            if br.eof { return 0; }
             if (lo as% u32) != ((~nlen) & 0xffff) { return 0; }
             if out_pos + lo > out.len() { return 0; }
             for k in 0..lo {
                 let _ = k;
-                out[out_pos] = read_bits(&mut br, src, 8) as% u8;
+                let b = read_bits(&mut br, src, 8);
+                if br.eof { return 0; }
+                out[out_pos] = b as% u8;
                 out_pos = out_pos + 1;
             }
         } else if btype == 1 {
@@ -190,10 +204,13 @@ fn inflate_stream(src: &[u8], out: &mut [u8]) -> usize {
             let hlit = (read_bits(&mut br, src, 5) as usize) + 257;
             let hdist = (read_bits(&mut br, src, 5) as usize) + 1;
             let hclen = (read_bits(&mut br, src, 4) as usize) + 4;
+            if br.eof { return 0; }
             if hlit > 286 || hdist > 30 { return 0; }
             let mut cl_lens: [u8; 19] = [0u8; 19];
             for i in 0..hclen {
-                cl_lens[CL_ORDER[i]] = read_bits(&mut br, src, 3) as% u8;
+                let code_len = read_bits(&mut br, src, 3);
+                if br.eof { return 0; }
+                cl_lens[CL_ORDER[i]] = code_len as% u8;
             }
             if !build_huff(&mut cl_tab, &cl_lens[0..19]) { return 0; }
             let total = hlit + hdist;
@@ -213,10 +230,13 @@ fn inflate_stream(src: &[u8], out: &mut [u8]) -> usize {
                         if idx == 0 { return 0; }
                         val = lens[idx - 1];
                         rep = 3 + (read_bits(&mut br, src, 2) as usize);
+                        if br.eof { return 0; }
                     } else if s == 17 {
                         rep = 3 + (read_bits(&mut br, src, 3) as usize);
+                        if br.eof { return 0; }
                     } else if s == 18 {
                         rep = 11 + (read_bits(&mut br, src, 7) as usize);
+                        if br.eof { return 0; }
                     } else {
                         return 0;
                     }
@@ -258,4 +278,27 @@ fn main() -> i32 {
     }
     io.print(f"{h}\n");
     return 0;
+}
+
+test fn inflate_truncated_and_blocks() {
+    let mut out: [u8; 4096] = [0u8; 4096];
+    let empty: [u8; 0] = [];
+    debug.assert(inflate_stream(&empty[0..0], &mut out[0..4096]) == 0, "empty input must fail");
+    let trunc_hdr: [u8; 1] = [0x01u8];
+    debug.assert(inflate_stream(&trunc_hdr[0..1], &mut out[0..4096]) == 0, "truncated stored header must fail");
+    let trunc_stored: [u8; 6] = [0x01u8, 0x02u8, 0x00u8, 0xfdu8, 0xffu8, 0x68u8];
+    debug.assert(inflate_stream(&trunc_stored[0..6], &mut out[0..4096]) == 0, "truncated stored body must fail");
+    let trunc_dyn: [u8; 2] = [0x05u8, 0x00u8];
+    debug.assert(inflate_stream(&trunc_dyn[0..2], &mut out[0..4096]) == 0, "truncated dynamic header must fail");
+    debug.assert(inflate_stream(&DATA[0..10], &mut out[0..4096]) == 0, "truncated dynamic prefix 10 must fail");
+    debug.assert(inflate_stream(&DATA[0..50], &mut out[0..4096]) == 0, "truncated dynamic prefix 50 must fail");
+    debug.assert(inflate_stream(&DATA[0..536], &mut out[0..4096]) == 0, "truncated dynamic prefix 536 must fail");
+    let stored: [u8; 7] = [0x01u8, 0x02u8, 0x00u8, 0xfdu8, 0xffu8, 0x68u8, 0x69u8];
+    let ns = inflate_stream(&stored[0..7], &mut out[0..4096]);
+    debug.assert(ns == 2 && out[0] == 0x68u8 && out[1] == 0x69u8, "stored block decode mismatch");
+    let fixed: [u8; 4] = [0xcbu8, 0xc8u8, 0x04u8, 0x00u8];
+    let nf = inflate_stream(&fixed[0..4], &mut out[0..4096]);
+    debug.assert(nf == 2 && out[0] == 0x68u8 && out[1] == 0x69u8, "fixed block decode mismatch");
+    let nd = inflate_stream(DATA, &mut out[0..4096]);
+    debug.assert(nd == 4096, "dynamic block decode length mismatch");
 }

@@ -33,6 +33,7 @@ typedef struct {
     size_t pos;
     uint64_t bits;
     uint32_t nbits;
+    int eof;
 } BitReader;
 
 typedef struct {
@@ -56,8 +57,15 @@ static uint32_t read_bits(BitReader *br, const unsigned char *src, size_t src_le
     if (n == 0) {
         return 0;
     }
+    if (br->eof) {
+        return 0;
+    }
     if (br->nbits < n) {
         fill_bits(br, src, src_len);
+    }
+    if (br->nbits < n) {
+        br->eof = 1;
+        return 0;
     }
     uint64_t mask = (UINT64_C(1) << n) - 1;
     uint32_t v = (uint32_t)(br->bits & mask);
@@ -117,6 +125,12 @@ static DecResult decode_sym(BitReader *br, const unsigned char *src, size_t src_
     size_t index = 0;
     for (size_t l = 1; l < 16; l++) {
         int32_t bit = (int32_t)read_bits(br, src, src_len, 1);
+        if (br->eof) {
+            DecResult r;
+            r.sym = 0;
+            r.ok = 0;
+            return r;
+        }
         code |= bit;
         int32_t count = (int32_t)t->counts[l];
         if (code - count < first) {
@@ -156,6 +170,9 @@ static int inflate_codes(BitReader *br, const unsigned char *src, size_t src_len
             }
             uint32_t extra = (uint32_t)LEN_EXTRA[li];
             size_t length = (size_t)LEN_BASE[li] + (size_t)read_bits(br, src, src_len, extra);
+            if (br->eof) {
+                return 0;
+            }
             DecResult dd = decode_sym(br, src, src_len, dist);
             if (!dd.ok) {
                 return 0;
@@ -166,6 +183,9 @@ static int inflate_codes(BitReader *br, const unsigned char *src, size_t src_len
             }
             uint32_t dextra = (uint32_t)DIST_EXTRA[di];
             size_t distance = (size_t)DIST_BASE[di] + (size_t)read_bits(br, src, src_len, dextra);
+            if (br->eof) {
+                return 0;
+            }
             if (distance == 0 || distance > *out_pos || *out_pos + length > out_cap) {
                 return 0;
             }
@@ -182,6 +202,7 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
     br.pos = 0;
     br.bits = 0;
     br.nbits = 0;
+    br.eof = 0;
     size_t out_pos = 0;
     HuffTable lit;
     HuffTable dist;
@@ -189,10 +210,16 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
     for (;;) {
         uint32_t bfinal = read_bits(&br, src, src_len, 1);
         uint32_t btype = read_bits(&br, src, src_len, 2);
+        if (br.eof) {
+            return 0;
+        }
         if (btype == 0) {
             align_byte(&br);
             size_t lo = (size_t)read_bits(&br, src, src_len, 16);
             uint32_t nlen = read_bits(&br, src, src_len, 16);
+            if (br.eof) {
+                return 0;
+            }
             if ((uint32_t)lo != ((~nlen) & 0xffffu)) {
                 return 0;
             }
@@ -200,7 +227,11 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
                 return 0;
             }
             for (size_t k = 0; k < lo; k++) {
-                out[out_pos++] = (unsigned char)read_bits(&br, src, src_len, 8);
+                uint32_t b = read_bits(&br, src, src_len, 8);
+                if (br.eof) {
+                    return 0;
+                }
+                out[out_pos++] = (unsigned char)b;
             }
         } else if (btype == 1) {
             unsigned char l_lens[288];
@@ -233,6 +264,9 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
             size_t hlit = (size_t)read_bits(&br, src, src_len, 5) + 257;
             size_t hdist = (size_t)read_bits(&br, src, src_len, 5) + 1;
             size_t hclen = (size_t)read_bits(&br, src, src_len, 4) + 4;
+            if (br.eof) {
+                return 0;
+            }
             if (hlit > 286 || hdist > 30) {
                 return 0;
             }
@@ -241,7 +275,11 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
                 cl_lens[i] = 0;
             }
             for (size_t i = 0; i < hclen; i++) {
-                cl_lens[CL_ORDER[i]] = (unsigned char)read_bits(&br, src, src_len, 3);
+                uint32_t code_len = read_bits(&br, src, src_len, 3);
+                if (br.eof) {
+                    return 0;
+                }
+                cl_lens[CL_ORDER[i]] = (unsigned char)code_len;
             }
             if (!build_huff(&cl_tab, cl_lens, 19)) {
                 return 0;
@@ -266,10 +304,19 @@ static size_t inflate_stream(const unsigned char *src, size_t src_len, unsigned 
                         }
                         val = lens[idx - 1];
                         rep = 3 + (size_t)read_bits(&br, src, src_len, 2);
+                        if (br.eof) {
+                            return 0;
+                        }
                     } else if (s == 17) {
                         rep = 3 + (size_t)read_bits(&br, src, src_len, 3);
+                        if (br.eof) {
+                            return 0;
+                        }
                     } else if (s == 18) {
                         rep = 11 + (size_t)read_bits(&br, src, src_len, 7);
+                        if (br.eof) {
+                            return 0;
+                        }
                     } else {
                         return 0;
                     }
