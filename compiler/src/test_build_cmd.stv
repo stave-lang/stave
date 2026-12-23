@@ -1401,6 +1401,22 @@ fn run_disk_for(src: &str, target: &str) -> build_cmd.BuildOut {
     return run_disk_cli(src, &mut cli);
 }
 
+test fn a_type_error_beside_a_vector_name_is_exit_1_in_every_mode() {
+    let src = "import std.vec;\nstruct S { a: Nope }\nfn u(a: vec.Vec<S>, x: f32x4, y: u8x32) {}\nfn main() {}\n";
+    let targets: [&str; 3] = ["x86_64-linux", "aarch64-linux", "gpu-sm86"];
+    for t in 0..targets.len() {
+        for mode in 0usize..4 {
+            let mut cli = build_cmd.Cli.defaults(mode == 1);
+            cli.target = string.String.from_str(targets[t]);
+            cli.suggest = mode == 2;
+            if mode == 3 { cli.dumps = build_cmd.D_STATS; }
+            let r = run_disk_cli(src, &mut cli);
+            debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E0101"), "the error alone decides");
+            debug.assert(!test_kit.has(r.err.as_slice(), "is not implemented yet"), "and no refusal joins it");
+        }
+    }
+}
+
 // On aarch64 no feature holds a 256-bit vector: a fn value of an instance holding one by value is
 // E0702 case `inherited` at the use (the caller's `needs` widens nothing), and an instance at a
 // 128-bit vector needs nothing.
