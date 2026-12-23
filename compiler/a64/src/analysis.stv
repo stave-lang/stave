@@ -226,6 +226,7 @@ pub struct Analysis {
     pub uses: vec.Vec<u8>,
     pub saved: vec.Vec<SavedReg>,
     pub fused: vec.Vec<u32>,
+    pub fused_skip: vec.Vec<bool>,
     pub block_loop: vec.Vec<u32>,
     pub loop_hdr: vec.Vec<u32>,
     pub loop_end: vec.Vec<u32>,
@@ -295,6 +296,7 @@ impl Analysis {
             uses: vec.Vec::<u8>.new(),
             saved: vec.Vec::<SavedReg>.new(),
             fused: vec.Vec::<u32>.new(),
+            fused_skip: vec.Vec::<bool>.new(),
             block_loop: vec.Vec::<u32>.new(),
             loop_hdr: vec.Vec::<u32>.new(),
             loop_end: vec.Vec::<u32>.new(),
@@ -986,8 +988,7 @@ impl Analysis {
 
     fn last_reads(&mut self, m: &model.Module, bd: &blocks.Body, nr: usize) {
         resize_fill(&mut self.last_at, bd.nv, NONE);
-        let mut skips = vec.Vec::<u32>.new();
-        let mut leaves = vec.Vec::<u32>.new();
+        let mut buf = FlagBuf.new();
         let has_rel = !self.uses.is_empty();
         for i in 0..nr {
             let blk = self.rpo.as_slice()[i] as usize;
@@ -1002,11 +1003,9 @@ impl Analysis {
                 }
                 if has_rel && op == tk.IR_T_KW_SELECT && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     let cv = m.opnd_id.as_slice()[ol];
-                    skips.clear();
-                    leaves.clear();
-                    let _ = collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
-                    for li in 0..leaves.len() {
-                        self.note_read(m, leaves.as_slice()[li] as usize, bu, k as% u32);
+                    let _ = collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut buf);
+                    for li in 0..buf.nleaves {
+                        self.note_read(m, buf.leaves[li] as usize, bu, k as% u32);
                     }
                 }
             }
@@ -1031,11 +1030,9 @@ impl Analysis {
                 let tkind = m.blk_tkind.as_slice()[bd.blo + blk];
                 if tkind == model.TM_CBR && top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
                     let cv = m.opnd_id.as_slice()[top as usize];
-                    skips.clear();
-                    leaves.clear();
-                    let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
-                    for li in 0..leaves.len() {
-                        self.note_read(m, leaves.as_slice()[li] as usize, bu, TERM_ROW);
+                    let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut buf);
+                    for li in 0..buf.nleaves {
+                        self.note_read(m, buf.leaves[li] as usize, bu, TERM_ROW);
                     }
                 } else if tkind == model.TM_BR && th - tl >= 1 {
                     let tb = m.tgt_blk.as_slice()[tl] as usize;
@@ -1043,11 +1040,9 @@ impl Analysis {
                     let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
                     if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                         let cv = m.opnd_id.as_slice()[ol];
-                        skips.clear();
-                        leaves.clear();
-                        let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
-                        for li in 0..leaves.len() {
-                            self.note_read(m, leaves.as_slice()[li] as usize, bu, TERM_ROW);
+                        let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut buf);
+                        for li in 0..buf.nleaves {
+                            self.note_read(m, buf.leaves[li] as usize, bu, TERM_ROW);
                         }
                     }
                 }
@@ -1112,6 +1107,29 @@ impl Analysis {
         if blk == 0 || blk + 1 >= self.pred_start.len() { return false; }
         let ps = self.pred_start.as_slice();
         return ps[blk + 1] - ps[blk] == 1;
+    }
+
+    pub fn sole_pred_is(&self, blk: usize, pred: usize) -> bool {
+        if blk == 0 || blk + 1 >= self.pred_start.len() { return false; }
+        let ps = self.pred_start.as_slice();
+        if ps[blk + 1] - ps[blk] != 1 { return false; }
+        return (self.preds.as_slice()[ps[blk] as usize] as usize) == pred;
+    }
+
+    pub fn is_fused_skip(&self, ku: u32) -> bool {
+        let k = ku as usize;
+        if k < self.ins_lo { return false; }
+        let idx = k - self.ins_lo;
+        return idx < self.fused_skip.len() && self.fused_skip.as_slice()[idx];
+    }
+
+    fn mark_fused_skips(&mut self, bd: &blocks.Body, skips: &[u32]) {
+        for i in 0..skips.len() {
+            let s = skips[i] as usize;
+            if s >= bd.ilo && s - bd.ilo < self.fused_skip.len() {
+                self.fused_skip.as_mut_slice()[s - bd.ilo] = true;
+            }
+        }
     }
 
     pub fn is_dead_trampoline(&self, m: &model.Module, f: usize, blk: usize) -> bool {
@@ -1332,10 +1350,10 @@ impl Analysis {
             }
         }
         resize_fill(&mut self.fused, bd.nb, NONE);
+        resize_fill(&mut self.fused_skip, bd.ni, false);
         let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
         let base = self.opnd_base as usize;
-        let mut skips = vec.Vec::<u32>.new();
-        let mut leaves = vec.Vec::<u32>.new();
+        let mut buf = FlagBuf.new();
         for ri in 0..self.rpo.len() {
             let blk = self.rpo.as_slice()[ri] as usize;
             let (il, ih) = bd.insts(m, blk);
@@ -1345,10 +1363,9 @@ impl Analysis {
                 let on = m.ins_opnd_n.as_slice()[k] as usize;
                 if op == tk.IR_T_KW_SELECT && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     let cv = m.opnd_id.as_slice()[ol];
-                    skips.clear();
-                    leaves.clear();
-                    if collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                        self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), k);
+                    if collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut buf) {
+                        self.clear_fused_leaf_uses(m, &buf.skips[0..buf.nskips], &buf.leaves[0..buf.nleaves], k);
+                        self.mark_fused_skips(bd, &buf.skips[0..buf.nskips]);
                     }
                 }
             }
@@ -1361,10 +1378,9 @@ impl Analysis {
                     let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
                     if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                         let cv = m.opnd_id.as_slice()[ol];
-                        skips.clear();
-                        leaves.clear();
-                        if collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                            self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), ih);
+                        if collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut buf) {
+                            self.clear_fused_leaf_uses(m, &buf.skips[0..buf.nskips], &buf.leaves[0..buf.nleaves], ih);
+                            self.mark_fused_skips(bd, &buf.skips[0..buf.nskips]);
                         }
                     }
                 }
@@ -1386,6 +1402,9 @@ impl Analysis {
                 let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);
                 if ok0 && ok1 && !(c0 && c1) {
                     self.fused.as_mut_slice()[blk] = j;
+                    if ji >= bd.ilo && ji - bd.ilo < self.fused_skip.len() {
+                        self.fused_skip.as_mut_slice()[ji - bd.ilo] = true;
+                    }
                     let r0 = if !c0 then m.opnd_id.as_slice()[ol] else NONE;
                     let r1 = if !c1 then m.opnd_id.as_slice()[ol + 1] else NONE;
                     for k in il..ih {
@@ -1405,10 +1424,9 @@ impl Analysis {
                     continue;
                 }
             }
-            skips.clear();
-            leaves.clear();
-            if collect_flag_rec(m, bd, self, blk, c as% u32, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), ih);
+            if collect_flag_rec(m, bd, self, blk, c as% u32, ih as% u32, 0u8, true, true, 0u16, true, &mut buf) {
+                self.clear_fused_leaf_uses(m, &buf.skips[0..buf.nskips], &buf.leaves[0..buf.nleaves], ih);
+                self.mark_fused_skips(bd, &buf.skips[0..buf.nskips]);
             }
         }
     }
@@ -1621,6 +1639,7 @@ impl Analysis {
         self.uses.clear();
         self.saved.clear();
         self.fused.clear();
+        self.fused_skip.clear();
         self.emit.clear();
         if release {
             self.reg_classes(m, &bd, tys);
@@ -1687,7 +1706,7 @@ pub fn is_half_opnd(m: &model.Module, an: &Analysis, clo: usize, oi: usize) -> b
         let v = m.opnd_id.as_slice()[oi] as usize;
         if v >= an.kind.len() { return false; }
         return match an.kind.as_slice()[v] {
-            Vk.Fpr(s) => s.is_half(),
+            Vk.Fpr(s) | Vk.Gpr(s) => s.is_half(),
             _ => false,
         };
     }
@@ -1796,6 +1815,7 @@ pub fn flag_kind(
     let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
     let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
     if op == tk.IR_T_KW_NOT && m.ins_opnd_n.as_slice()[ji] == 1 {
+        if !allow_compound { return NONE; }
         return if is_bool_val(m, vlo, ol) then j else NONE;
     }
     if (op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR) && m.ins_opnd_n.as_slice()[ji] == 2 {
@@ -1816,6 +1836,21 @@ struct FlagFrame {
 
 impl Copy for FlagFrame {}
 
+pub struct FlagBuf {
+    pub skips: [u32; 16],
+    pub nskips: usize,
+    pub leaves: [u32; 16],
+    pub nleaves: usize,
+}
+
+impl Copy for FlagBuf {}
+
+impl FlagBuf {
+    pub fn new() -> FlagBuf {
+        return FlagBuf.{ skips: [0u32; 16], nskips: 0, leaves: [0u32; 16], nleaves: 0 };
+    }
+}
+
 pub fn collect_flag_rec(
     m: &model.Module,
     bd: &blocks.Body,
@@ -1828,155 +1863,104 @@ pub fn collect_flag_rec(
     allow_compound: bool,
     parent_op: u16,
     use_window: bool,
-    skips: &mut vec.Vec<u32>,
-    leaves: &mut vec.Vec<u32>,
+    buf: &mut FlagBuf,
 ) -> bool {
-    let mut stk = vec.Vec::<FlagFrame>.new();
-    stk.push(FlagFrame.{
+    let empty_fr = FlagFrame.{ v: 0, depth: 0, allow_half: false, allow_compound: false, parent_op: 0u16, fallback_oi: NONE };
+    let mut stk: [FlagFrame; 16] = [empty_fr; 16];
+    let mut nstk: usize = 1;
+    stk[0] = FlagFrame.{
         v: v,
         depth: depth,
         allow_half: allow_half,
         allow_compound: allow_compound,
         parent_op: parent_op,
         fallback_oi: NONE,
-    });
+    };
+    buf.nskips = 0;
+    buf.nleaves = 0;
     let mut found = false;
-    while !stk.is_empty() {
-        let mut fr = FlagFrame.{ v: 0, depth: 0, allow_half: false, allow_compound: false, parent_op: 0u16, fallback_oi: NONE };
-        match stk.pop() {
-            Option.Some(x) => { fr = x; }
-            Option.None => { break; }
-        }
+    while nstk > 0 {
+        nstk = nstk - 1;
+        let fr = stk[nstk];
         let j = flag_kind(m, bd, an, blk, fr.v, consumer_row, fr.depth, fr.allow_half, fr.allow_compound, fr.parent_op, use_window);
         if j == NONE {
             if fr.fallback_oi != NONE {
-                leaves.push(fr.fallback_oi);
+                if buf.nleaves >= 16 {
+                    buf.nskips = 0;
+                    buf.nleaves = 0;
+                    return false;
+                }
+                buf.leaves[buf.nleaves] = fr.fallback_oi;
+                buf.nleaves = buf.nleaves + 1;
             } else {
+                buf.nskips = 0;
+                buf.nleaves = 0;
                 return false;
             }
             continue;
+        }
+        if buf.nskips >= 16 {
+            buf.nskips = 0;
+            buf.nleaves = 0;
+            return false;
         }
         found = true;
         let ji = j as usize;
         let op = m.ins_op.as_slice()[ji];
         let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
-        skips.push(j);
+        buf.skips[buf.nskips] = j;
+        buf.nskips = buf.nskips + 1;
         if vtypes.is_compare(op) {
-            leaves.push(ol as% u32);
-            leaves.push((ol + 1) as% u32);
+            if buf.nleaves + 2 > 16 {
+                buf.nskips = 0;
+                buf.nleaves = 0;
+                return false;
+            }
+            buf.leaves[buf.nleaves] = ol as% u32;
+            buf.leaves[buf.nleaves + 1] = (ol + 1) as% u32;
+            buf.nleaves = buf.nleaves + 2;
         } else if op == tk.IR_T_KW_NOT {
+            if nstk >= 16 {
+                buf.nskips = 0;
+                buf.nleaves = 0;
+                return false;
+            }
             let next_compound = if fr.parent_op == 0 then fr.allow_compound else false;
-            stk.push(FlagFrame.{
+            stk[nstk] = FlagFrame.{
                 v: m.opnd_id.as_slice()[ol],
                 depth: fr.depth + 1,
                 allow_half: fr.allow_half,
                 allow_compound: next_compound,
                 parent_op: fr.parent_op,
                 fallback_oi: ol as% u32,
-            });
+            };
+            nstk = nstk + 1;
         } else {
-            stk.push(FlagFrame.{
+            if nstk + 2 > 16 {
+                buf.nskips = 0;
+                buf.nleaves = 0;
+                return false;
+            }
+            stk[nstk] = FlagFrame.{
                 v: m.opnd_id.as_slice()[ol + 1],
                 depth: fr.depth + 1,
                 allow_half: false,
                 allow_compound: true,
                 parent_op: op,
                 fallback_oi: (ol + 1) as% u32,
-            });
-            stk.push(FlagFrame.{
+            };
+            stk[nstk + 1] = FlagFrame.{
                 v: m.opnd_id.as_slice()[ol],
                 depth: fr.depth + 1,
                 allow_half: false,
                 allow_compound: true,
                 parent_op: 0u16,
                 fallback_oi: ol as% u32,
-            });
+            };
+            nstk = nstk + 2;
         }
     }
     return found;
-}
-
-fn contains_u32(xs: &[u32], val: u32) -> bool {
-    for i in 0..xs.len() {
-        if xs[i] == val { return true; }
-    }
-    return false;
-}
-
-pub fn is_fused_skip(m: &model.Module, an: &Analysis, f: usize, blk: usize, ku: u32) -> bool {
-    if an.uses.is_empty() { return false; }
-    let kui = ku as usize;
-    let op = m.ins_op.as_slice()[kui];
-    let is_cand = vtypes.is_compare(op) || ((op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR) && is_bool_ty(m, m.ins_ty.as_slice()[kui]));
-    if !is_cand { return false; }
-    let r = m.ins_res.as_slice()[kui];
-    if r == NONE || (r as usize) >= an.uses.len() || an.uses.as_slice()[r as usize] != 1 { return false; }
-    if blk < an.fused.len() && an.fused.as_slice()[blk] == ku { return true; }
-    let bd = blocks.body(m, f);
-    let (_, ih) = bd.insts(m, blk);
-    if kui >= ih { return false; }
-    let lim = if ih - (kui + 1) > FUSE_WINDOW as usize then kui + 1 + (FUSE_WINDOW as usize) else ih;
-    let mut cur_v = r;
-    let mut skips = vec.Vec::<u32>.new();
-    let mut leaves = vec.Vec::<u32>.new();
-    for row in (kui + 1)..lim {
-        let rop = m.ins_op.as_slice()[row];
-        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-        let on = m.ins_opnd_n.as_slice()[row] as usize;
-        let mut matched = false;
-        for oi in ol..ol + on {
-            if m.opnd_kind.as_slice()[oi] == model.O_VALUE && m.opnd_id.as_slice()[oi] == cur_v {
-                if rop == tk.IR_T_KW_SELECT && oi == ol {
-                    skips.clear();
-                    leaves.clear();
-                    if collect_flag_rec(m, &bd, an, blk, cur_v, row as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                        return contains_u32(skips.as_slice(), ku);
-                    }
-                    return false;
-                }
-                if (rop == tk.IR_T_KW_NOT || rop == tk.IR_T_KW_AND || rop == tk.IR_T_KW_OR) && is_bool_ty(m, m.ins_ty.as_slice()[row]) {
-                    let next_v = m.ins_res.as_slice()[row];
-                    if next_v == NONE || (next_v as usize) >= an.uses.len() || an.uses.as_slice()[next_v as usize] != 1 {
-                        return false;
-                    }
-                    cur_v = next_v;
-                    matched = true;
-                    break;
-                }
-                return false;
-            }
-        }
-        let _ = matched;
-    }
-    if ih - kui <= FUSE_WINDOW as usize {
-        let b = bd.blo + blk;
-        let tkind = m.blk_tkind.as_slice()[b];
-        if tkind == model.TM_CBR {
-            let top = m.blk_topnd.as_slice()[b];
-            if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == cur_v {
-                skips.clear();
-                leaves.clear();
-                if collect_flag_rec(m, &bd, an, blk, cur_v, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                    return contains_u32(skips.as_slice(), ku);
-                }
-            }
-        } else if tkind == model.TM_BR {
-            let (tl, th) = bd.targets(m, blk);
-            if th - tl >= 1 {
-                let tb = m.tgt_blk.as_slice()[tl] as usize;
-                let on = m.tgt_opnd_n.as_slice()[tl] as usize;
-                let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
-                if on == 1 && is_trampoline(m, &bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE && m.opnd_id.as_slice()[ol] == cur_v {
-                    skips.clear();
-                    leaves.clear();
-                    if collect_flag_rec(m, &bd, an, blk, cur_v, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
-                        return contains_u32(skips.as_slice(), ku);
-                    }
-                }
-            }
-        }
-    }
-    return false;
 }
 
 fn spilled_ints(class: &[u8], reg: &[u8]) -> usize {

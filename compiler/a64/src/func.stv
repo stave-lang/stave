@@ -312,9 +312,11 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
     let mut plans = vec.Vec::<cg.HoistPlan>.new();
     let mut plan_of_blk = vec.Vec::<u32>.with_capacity(nb);
     let mut pre_plan_of_blk = vec.Vec::<u32>.with_capacity(nb);
+    let mut bypassed = vec.Vec::<bool>.with_capacity(nb);
     for _ in 0..nb {
         plan_of_blk.push(cg.NONE);
         pre_plan_of_blk.push(cg.NONE);
+        bypassed.push(false);
     }
     let nemit = g.an.emit.len();
     let nloops = g.an.loop_hdr.len();
@@ -505,6 +507,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
     }
     for at in 0..nemit {
         let blk = g.an.emit.as_slice()[at] as usize;
+        if bypassed.as_slice()[blk] { continue; }
         g.at = at;
         g.cur = g.an.rpo_of.as_slice()[blk];
         g.hoist_g_mask = 0u32;
@@ -573,7 +576,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                 }
             }
         }
-        term(g, blk)?;
+        term(g, blk, bypassed.as_mut_slice())?;
         if at + 1 < nemit {
             flush_lits_far(g)?;
         }
@@ -1359,7 +1362,7 @@ fn seen_blk(xs: &[usize; 4], n: usize, blk: usize) -> bool {
     return false;
 }
 
-fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, cond: cg.Opnd, then_t_in: usize, els_t_in: usize) -> Result<(), cg.Fault> {
+fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, cond: cg.Opnd, then_t_in: usize, els_t_in: usize, from_cbr: bool, bypassed: &mut [bool]) -> Result<(), cg.Fault> {
     let fused = g.fused_of(blk);
     let mut then_t = then_t_in;
     let mut els_t = els_t_in;
@@ -1392,6 +1395,7 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
     if g.rel && !g.an.uses.is_empty() {
         let mut visited: [usize; 4] = [blk, 0, 0, 0];
         let mut nvis: usize = 1;
+        let mut prev = if from_cbr then blk else bypassed.len();
         while nvis < 4 {
             let mut matched = false;
             for side in 0..2usize {
@@ -1447,6 +1451,12 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
                 els_t = b1_els;
                 visited[nvis] = b1;
                 nvis = nvis + 1;
+                if prev != bypassed.len() && g.an.sole_pred_is(b1, prev) {
+                    bypassed[b1] = true;
+                    prev = b1;
+                } else {
+                    prev = bypassed.len();
+                }
                 matched = true;
                 break;
             }
@@ -1457,7 +1467,7 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
     return emit_cbr_pair(g, cond_test, then_t, els_t);
 }
 
-fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
+fn term(g: &mut cg.Cg, blk: usize, bypassed: &mut [bool]) -> Result<(), cg.Fault> {
     if g.rel && g.an.is_dead_trampoline(g.m, g.f as usize, blk) {
         g.a.brk(1);
         return Result.Ok(());
@@ -1488,7 +1498,7 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
                     }
                     Option.None => {
                         if arg.kind == model.O_VALUE {
-                            return emit_cond_with_ccmp(g, &bd, blk, ih, arg, ttl, ttl + 1);
+                            return emit_cond_with_ccmp(g, &bd, blk, ih, arg, ttl, ttl + 1, false, bypassed);
                         }
                     }
                 }
@@ -1514,7 +1524,7 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
             }
             Option.None => {}
         }
-        return emit_cond_with_ccmp(g, &bd, blk, ih, cond, then_t, els_t);
+        return emit_cond_with_ccmp(g, &bd, blk, ih, cond, then_t, els_t, true, bypassed);
     }
     if tk_kind == model.TM_SWITCH {
         let top = g.m.blk_topnd.as_slice()[b];
@@ -1977,10 +1987,7 @@ fn inst_call_ind(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
 }
 
 fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    if (g.cur as usize) < g.an.rpo.len() {
-        let blk = g.an.rpo.as_slice()[g.cur as usize] as usize;
-        if analysis.is_fused_skip(g.m, &g.an, g.f as usize, blk, i) { return Result.Ok(()); }
-    }
+    if g.an.is_fused_skip(i) { return Result.Ok(()); }
     let op = g.op(i);
     let pk = panic_kind(op);
     if pk != cg.NOREG {
