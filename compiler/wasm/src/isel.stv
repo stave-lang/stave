@@ -877,7 +877,8 @@ impl Cx {
                 return;
             }
             if ru < self.inline_src.len() && self.inline_src.as_slice()[ru] != NONE {
-                self.run_scalar_chain(false, r, NONE);
+                self.run_scalar_chain(false, r, pt);
+                self.op(OP_I32_WRAP_I64);
                 return;
             }
             self.local_get(self.val_local.as_slice()[ru]);
@@ -1039,8 +1040,8 @@ impl Cx {
     pub fn is_native_i32_u(&self, o: usize) -> bool {
         let kind = self.m.opnd_kind.as_slice()[o];
         if kind == model.O_CONST {
-            let (kc, khi, _) = self.int_const(o);
-            return kc && khi == 0;
+            let (kc, khi, klo) = self.int_const(o);
+            return kc && khi == 0 && klo <= 0xffff_ffffu64;
         }
         if kind == model.O_VALUE {
             let v = self.m.opnd_id.as_slice()[o] as usize;
