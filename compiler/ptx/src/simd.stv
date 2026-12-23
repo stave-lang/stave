@@ -1098,8 +1098,8 @@ fn emit_vec_shift(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usi
     let dst_id = s.agg_local(res);
     let (ok_a, a_id) = src_local_or_zero(s, ol);
     if !ok_a || dst_id == cx.NONE { return; }
-    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-    let is_shl = op == tk.IR_T_VEC_DOT_SHL || is_wrap;
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+    let is_shl = op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
     let at = s.oty(ol + 1);
     let per_lane = at == ty;
     let lc = lane_cls(sh);
@@ -2713,7 +2713,7 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         emit_vec_unary(s, i, op, ty, res, ol);
         return;
     }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         emit_vec_shift(s, i, op, ty, res, ol);
         return;
     }
