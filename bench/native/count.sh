@@ -2,9 +2,8 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-BASE_DIR="$HOME/sw-base"
-STAVE="${STAVE:-$BASE_DIR/target/seed/verify/release/B}"
-BETOOL="${BETOOL:-$BASE_DIR/target/stage1-tools/betool}"
+STAVE="${STAVE:-$ROOT/target/seed/verify/release/B}"
+BETOOL="${BETOOL:-$ROOT/target/stage1-tools/betool}"
 STAVE_STD_DIR="${STAVE_STD_DIR:-$ROOT}"
 WORK="${WORK:-$ROOT/target/bench-native}"
 OBJDUMP="${OBJDUMP:-aarch64-linux-gnu-objdump}"
