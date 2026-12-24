@@ -17,7 +17,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -30,15 +30,7 @@ jobs:
           passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml --event push --branch main \
             --commit "$(git rev-parse HEAD)" --status success --json databaseId --jq length)
           [ "$passed" -ge 1 ]
-      - id: key
-        run: echo "b=$(sh tools/ci-step/stage1-key.sh)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/stave/b/${{ steps.key.outputs.b }}
-          key: stave-b-${{ steps.key.outputs.b }}
       - run: sh tools/ci-step/run.sh seed verify release
-        env:
-          STAVE_B_REVERIFY: ${{ github.event_name == 'push' && '1' || '' }}
       - name: pack
         env:
           EVENT: ${{ github.event_name }}
@@ -46,7 +38,7 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [ "$EVENT" = push ] || tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)-pr"
           sh tools/ci-step/run.sh release pack "$tag"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release
           path: |
@@ -65,17 +57,31 @@ jobs:
       attestations: write
       artifact-metadata: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: release
       - run: sha256sum -c SHA256SUMS
-      - uses: actions/attest@v4
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
         with:
           subject-path: "*.tar.xz"
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          printf 'Pre-alpha: the language and the library interface change without notice.\n\nUnpack and run `bin/stave`; it finds `lib/stave` beside itself. Needs x86-64 Linux, nothing else.\n\n`gh attestation verify FILE --repo %s` shows which commit and workflow built the file.\n' "$GITHUB_REPOSITORY" > notes.md
+          cat > notes.md <<EOF
+          Pre-alpha: the language and the library interface change without notice.
+
+          Unpack and run \`bin/stave\`; it finds \`lib/stave\` beside itself. Needs x86-64 Linux, nothing else.
+
+          Check that this repository's release workflow built the archive from this tag:
+
+          \`\`\`sh
+          gh attestation verify stave-${GITHUB_REF_NAME#v}-x86_64-linux.tar.xz --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml \\
+            --source-ref refs/tags/$GITHUB_REF_NAME --deny-self-hosted-runners
+          \`\`\`
+
+          A project that downloads it in CI should also keep its SHA-256 in its own repository.
+          EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "Stave ${GITHUB_REF_NAME#v} (x86_64-linux)" --notes-file notes.md ./*.tar.xz SHA256SUMS
