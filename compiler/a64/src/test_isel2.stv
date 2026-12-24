@@ -563,7 +563,7 @@ test fn flag_nan_trap_and_edge_guards() {
     debug.assert(!s3.insns.is_empty(), "slice.make across hinted loop var compiles");
 
     let s4 = emit_snap(&m, 4u32, true);
-    debug.assert(tally_words(s4.insns.as_slice(), 0, s4.insns.len(), 0xff20_0c10u32, 0x1e60_0400u32) == 1, "float and emits fccmp");
+    debug.assert(tally_words(s4.insns.as_slice(), 0, s4.insns.len(), 0xff60_0c10u32, 0x1e60_0400u32) == 1, "float and emits fccmp");
 
     let s5 = emit_snap(&m, 5u32, true);
     debug.assert(s5.traps, "trapping shifted add keeps overflow trap");
