@@ -65,7 +65,7 @@ jobs:
           BETOOL=target/seed/verify/release/betool
           mkdir -p out
           "$BETOOL" link tests/first-light/macos-arm64.objin -o out/macos-arm64.o --format macho
-          "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -syslibroot / -adhoc_codesign -o out/first-light-macos out/macos-arm64.o tests/first-light/libSystem.tbd
+          "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -fixup_chains -syslibroot / -adhoc_codesign -o out/first-light-macos out/macos-arm64.o tests/first-light/libSystem.tbd
           "$BETOOL" link tests/first-light/windows-x64.objin -o out/windows-x64.obj --format coff
           "$DLLTOOL" -m i386:x86-64 -d tests/first-light/kernel32.def -l out/kernel32.lib
           "$LLDLINK" /entry:main_entry /subsystem:console /out:out/first-light-windows.exe out/windows-x64.obj out/kernel32.lib
