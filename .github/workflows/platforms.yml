@@ -1,0 +1,188 @@
+name: platforms
+on:
+  push:
+    branches: [main]
+    paths:
+      - compiler/obj/**
+      - runtime*/**
+      - tests/first-light/**
+      - .github/workflows/platforms.yml
+  pull_request:
+    paths:
+      - compiler/obj/**
+      - runtime*/**
+      - tests/first-light/**
+      - .github/workflows/platforms.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: key
+        run: |
+          echo "b=$(sh tools/ci-step/stage1-key.sh)" >> "$GITHUB_OUTPUT"
+          echo "betool=$(sh tools/ci-step/stage1-key.sh tool compiler/betool)" >> "$GITHUB_OUTPUT"
+          echo "irmut=$(sh tools/ci-step/stage1-key.sh tool compiler/irmut)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/stave/b/${{ steps.key.outputs.b }}
+          key: stave-b-${{ steps.key.outputs.b }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cache/stave/tools/${{ steps.key.outputs.betool }}
+            ~/.cache/stave/tools/${{ steps.key.outputs.irmut }}
+          key: stave-tools-${{ steps.key.outputs.betool }}-${{ steps.key.outputs.irmut }}
+      - run: sh tools/ci-step/run.sh seed verify release
+      - run: sh tools/ci-step/run.sh seed tools
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld llvm
+      - run: |
+          set -eu
+          find_tool() {
+            for cand in "$@"; do
+              if command -v "$cand" >/dev/null 2>&1; then
+                command -v "$cand"
+                return 0
+              fi
+            done
+            echo "missing tool: $1" >&2
+            exit 1
+          }
+          LD64=$(find_tool ld64.lld ld64.lld-18 ld64.lld-19)
+          LLDLINK=$(find_tool lld-link lld-link-18 lld-link-19)
+          DLLTOOL=$(find_tool llvm-dlltool llvm-dlltool-18 llvm-dlltool-19)
+          READOBJ=$(find_tool llvm-readobj llvm-readobj-18 llvm-readobj-19)
+          OBJDUMP=$(find_tool llvm-objdump llvm-objdump-18 llvm-objdump-19)
+          BETOOL=target/seed/verify/release/betool
+          mkdir -p out
+          "$BETOOL" link tests/first-light/macos-arm64.objin -o out/macos-arm64.o --format macho
+          "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -fixup_chains -syslibroot / -adhoc_codesign -o out/first-light-macos out/macos-arm64.o tests/first-light/libSystem.tbd
+          "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -fixup_chains -syslibroot / -no_adhoc_codesign -o out/first-light-macos-nosig out/macos-arm64.o tests/first-light/libSystem.tbd
+          "$BETOOL" link tests/first-light/windows-x64.objin -o out/windows-x64.obj --format coff
+          "$DLLTOOL" -m i386:x86-64 -d tests/first-light/kernel32.def -l out/kernel32.lib
+          "$LLDLINK" /entry:main_entry /subsystem:console /out:out/first-light-windows.exe out/windows-x64.obj out/kernel32.lib
+          "$OBJDUMP" --macho --private-headers out/first-light-macos
+          "$READOBJ" --symbols out/first-light-macos
+          "$READOBJ" --coff-imports out/first-light-windows.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: first-light-macos
+          path: |
+            out/first-light-macos
+            out/first-light-macos-nosig
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: first-light-windows
+          path: out/first-light-windows.exe
+          retention-days: 1
+  macos-arm64:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: first-light-macos
+          path: out
+      - run: |
+          set -eu
+          sw_vers
+          uname -a
+          sip=$(csrutil status 2>&1 || true)
+          printf '%s\n' "$sip"
+          spctl --status || true
+          test "$(uname -m)" = "arm64"
+          chmod +x out/first-light-macos
+          otool -L out/first-light-macos
+          codesign -dvvv out/first-light-macos 2>&1 || true
+          codesign -v --strict out/first-light-macos
+          set +e
+          ./out/first-light-macos > out/stdout.txt
+          rc=$?
+          set -e
+          echo "signed exit=$rc"
+          cat out/stdout.txt
+          test "$rc" -eq 7
+          printf 'hello from stave\n' | cmp - out/stdout.txt
+          chmod +x out/first-light-macos-nosig
+          if codesign -v --strict out/first-light-macos-nosig 2>/dev/null; then
+            echo "nosig unexpectedly passes codesign -v --strict" >&2
+            exit 1
+          fi
+          set +e
+          ./out/first-light-macos-nosig > out/nosig.txt 2>&1
+          nrc=$?
+          set -e
+          echo "nosig exit=$nrc bytes=$(wc -c < out/nosig.txt | tr -d ' ')"
+          cat out/nosig.txt
+          cat out/first-light-macos > out/tmp-unsigned
+          codesign --remove-signature out/tmp-unsigned
+          cat out/tmp-unsigned > out/first-light-macos-unsigned
+          rm -f out/tmp-unsigned
+          chmod +x out/first-light-macos-unsigned
+          if codesign -v --strict out/first-light-macos-unsigned 2>/dev/null; then
+            echo "unsigned copy still passes codesign -v --strict" >&2
+            exit 1
+          fi
+          set +e
+          ./out/first-light-macos-unsigned > out/unsigned.txt 2>&1
+          urc=$?
+          set -e
+          echo "unsigned exit=$urc bytes=$(wc -c < out/unsigned.txt | tr -d ' ')"
+          cat out/unsigned.txt
+          python3 -c 'import pathlib; b = pathlib.Path("out/first-light-macos").read_bytes(); assert b"hello from stave\n" in b; pathlib.Path("out/first-light-macos-tampered").write_bytes(b.replace(b"hello from stave\n", b"Hello from stave\n", 1))'
+          chmod +x out/first-light-macos-tampered
+          if codesign -v --strict out/first-light-macos-tampered 2>/dev/null; then
+            echo "tampered copy still passes codesign -v --strict" >&2
+            exit 1
+          fi
+          set +e
+          ./out/first-light-macos-tampered > out/tampered.txt 2>&1
+          trc=$?
+          set -e
+          echo "tampered exit=$trc bytes=$(wc -c < out/tampered.txt | tr -d ' ')"
+          cat out/tampered.txt
+          if printf '%s\n' "$sip" | grep -qi 'disabled'; then
+            echo "::warning::SIP is disabled on this runner ($sip): kernel executed unsigned/tampered arm64 Mach-O (nosig=$nrc unsigned=$urc tampered=$trc); signature verified via codesign -v --strict"
+          else
+            test "$nrc" -ne 0 && test "$nrc" -ne 7
+            ! grep -q "from stave" out/nosig.txt
+            test "$urc" -ne 0 && test "$urc" -ne 7
+            ! grep -q "from stave" out/unsigned.txt
+            test "$trc" -ne 0 && test "$trc" -ne 7
+            ! grep -q "from stave" out/tampered.txt
+          fi
+  windows-x64:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: first-light-windows
+          path: out
+      - shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $rtArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "OS=$($os.Caption) Version=$($os.Version) Build=$($os.BuildNumber) Arch=$($os.OSArchitecture) RuntimeArch=$rtArch"
+          if ($rtArch -ne 'X64') { throw "unexpected arch: $rtArch" }
+          $p = Start-Process -FilePath "$PWD\out\first-light-windows.exe" -NoNewWindow -PassThru -RedirectStandardOutput "$PWD\out\stdout.txt"
+          $null = $p.Handle
+          $p.WaitForExit()
+          $rc = $p.ExitCode
+          $bytes = [System.IO.File]::ReadAllBytes("$PWD\out\stdout.txt")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          Write-Host "exit=$rc stdout=[$text]"
+          if ($rc -ne 7) { throw "expected exit 7, got $rc" }
+          if ($text -cne "hello from stave`n") { throw "unexpected stdout: [$text]" }
