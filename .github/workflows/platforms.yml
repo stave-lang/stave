@@ -98,7 +98,8 @@ jobs:
           set -eu
           sw_vers
           uname -a
-          csrutil status || true
+          sip=$(csrutil status 2>&1 || true)
+          printf '%s\n' "$sip"
           spctl --status || true
           test "$(uname -m)" = "arm64"
           chmod +x out/first-light-macos
@@ -114,8 +115,8 @@ jobs:
           test "$rc" -eq 7
           printf 'hello from stave\n' | cmp - out/stdout.txt
           chmod +x out/first-light-macos-nosig
-          if codesign -v out/first-light-macos-nosig 2>/dev/null; then
-            echo "nosig unexpectedly passes codesign -v" >&2
+          if codesign -v --strict out/first-light-macos-nosig 2>/dev/null; then
+            echo "nosig unexpectedly passes codesign -v --strict" >&2
             exit 1
           fi
           set +e
@@ -129,8 +130,8 @@ jobs:
           cat out/tmp-unsigned > out/first-light-macos-unsigned
           rm -f out/tmp-unsigned
           chmod +x out/first-light-macos-unsigned
-          if codesign -v out/first-light-macos-unsigned 2>/dev/null; then
-            echo "unsigned copy still passes codesign -v" >&2
+          if codesign -v --strict out/first-light-macos-unsigned 2>/dev/null; then
+            echo "unsigned copy still passes codesign -v --strict" >&2
             exit 1
           fi
           set +e
@@ -141,18 +142,26 @@ jobs:
           cat out/unsigned.txt
           python3 -c 'import pathlib; b = pathlib.Path("out/first-light-macos").read_bytes(); assert b"hello from stave\n" in b; pathlib.Path("out/first-light-macos-tampered").write_bytes(b.replace(b"hello from stave\n", b"Hello from stave\n", 1))'
           chmod +x out/first-light-macos-tampered
+          if codesign -v --strict out/first-light-macos-tampered 2>/dev/null; then
+            echo "tampered copy still passes codesign -v --strict" >&2
+            exit 1
+          fi
           set +e
           ./out/first-light-macos-tampered > out/tampered.txt 2>&1
           trc=$?
           set -e
           echo "tampered exit=$trc bytes=$(wc -c < out/tampered.txt | tr -d ' ')"
           cat out/tampered.txt
-          test "$nrc" -ne 0 && test "$nrc" -ne 7
-          ! grep -q "from stave" out/nosig.txt
-          test "$urc" -ne 0 && test "$urc" -ne 7
-          ! grep -q "from stave" out/unsigned.txt
-          test "$trc" -ne 0 && test "$trc" -ne 7
-          ! grep -q "from stave" out/tampered.txt
+          if printf '%s\n' "$sip" | grep -qi 'disabled'; then
+            echo "::warning::SIP is disabled on this runner ($sip): kernel executed unsigned/tampered arm64 Mach-O (nosig=$nrc unsigned=$urc tampered=$trc); signature verified via codesign -v --strict"
+          else
+            test "$nrc" -ne 0 && test "$nrc" -ne 7
+            ! grep -q "from stave" out/nosig.txt
+            test "$urc" -ne 0 && test "$urc" -ne 7
+            ! grep -q "from stave" out/unsigned.txt
+            test "$trc" -ne 0 && test "$trc" -ne 7
+            ! grep -q "from stave" out/tampered.txt
+          fi
   windows-x64:
     needs: build
     runs-on: windows-latest
