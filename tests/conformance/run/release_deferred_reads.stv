@@ -1,0 +1,130 @@
+//~ STDOUT release_deferred_reads.stdout
+//~ ARGS --release
+import std.io;
+import std.mem;
+
+fn shifted_before_step(n: u64) -> u64 {
+    let mut i: u64 = 1;
+    let mut s: u64 = 0;
+    let mut k: u64 = 0;
+    while k < n {
+        let t = i << 3;
+        i = i +% 7;
+        s = (s ^ k) +% t;
+        k = k + 1;
+    }
+    return s;
+}
+
+fn compared_before_step(n: u64) -> u64 {
+    let mut i: u64 = 1;
+    let mut s: u64 = 0;
+    let mut k: u64 = 0;
+    while k < n {
+        let c = i < 50;
+        i = i +% 7;
+        s = s +% c.select(k, 0);
+        k = k + 1;
+    }
+    return s;
+}
+
+fn stepped_elements(xs: &mut [u64; 16], n: usize) -> u64 {
+    let mut i: usize = 1;
+    let mut s: u64 = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let r = &mut xs[i & 15];
+        i = i +% 5;
+        s = s *% 3 +% *r;
+        *r = s;
+        k = k + 1;
+    }
+    return s;
+}
+
+fn picked_elements(xs: &[u64; 16], n: usize) -> u64 {
+    let mut i: usize = 0;
+    let mut s: u64 = 0;
+    while i < n {
+        let r = &xs[i];
+        i = i + 1;
+        s = s *% 3 +% *r;
+    }
+    return s;
+}
+
+rec fn length(xs: &[u64], d: u64) -> u64 {
+    if d > 0 { return length(xs, d - 1); }
+    return xs.len() as u64;
+}
+
+fn shrinking_slices(xs: &[u64; 8], k0: usize) -> u64 {
+    let p = &xs[0] as *const u64;
+    let mut n: usize = k0;
+    let mut h: u64 = 0;
+    while n > 0 {
+        let s = unsafe("n <= 8") mem.slice(xs, p, n);
+        n = n - 1;
+        h = h * 10 + length(s, 1);
+    }
+    return h;
+}
+
+fn mixed_tree(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let p = a < 10;
+    let q = b < 10;
+    let r = c < 10;
+    let s = d < 10;
+    return (p | ((q & r) | s)).select(1, 2);
+}
+
+fn mixed_tree_and(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let p = a < 10;
+    let q = b < 10;
+    let r = c < 10;
+    let s = d < 10;
+    return (p & ((q | r) & s)).select(1, 2);
+}
+
+fn hoisted_constants(xs: &mut [u64; 16], lim: u64, a0: u64, b0: u64) {
+    io.print("work\n");
+    let p9 = xs[9] *% 19;
+    let q1 = xs[10] *% 21;
+    let q2 = xs[11] *% 23;
+    let q3 = xs[12] *% 25;
+    let q4 = xs[13] *% 27;
+    let mut go = (a0 +% xs[0]) < (b0 ^ lim);
+    while go {
+        xs[6] = (xs[6] +% p9) ^ q1;
+        xs[7] = (xs[7] +% q2) ^ (q3 *% q4);
+        xs[9] = (xs[9] +% 0xff51afd7ed558ccd) ^ 0xc4ceb9fe1a85ec53;
+        xs[0] = xs[0] +% 1;
+        go = xs[0] < lim;
+    }
+}
+
+fn main() -> i32 {
+    let a = shifted_before_step(10);
+    let b = compared_before_step(20);
+    io.print(f"{a} {b}\n");
+    let ys: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 9];
+    let c = shrinking_slices(&ys, 8);
+    io.print(f"{c}\n");
+    let mut h: u64 = 0;
+    let mut g: u64 = 0;
+    for i in 0..16u64 {
+        h = h * 10 + mixed_tree((i & 1) * 20, (i & 2) * 20, (i & 4) * 20, (i & 8) * 20);
+        g = g * 10 + mixed_tree_and((i & 1) * 20, (i & 2) * 20, (i & 4) * 20, (i & 8) * 20);
+    }
+    io.print(f"{h} {g}\n");
+    let mut xs: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    hoisted_constants(&mut xs, 2, 0, 0);
+    let d = xs[9];
+    io.print(f"{d}\n");
+    let mut zs: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let e = stepped_elements(&mut zs, 23);
+    let f = picked_elements(&zs, 16);
+    io.print(f"{e} {f}\n");
+    return 0;
+}

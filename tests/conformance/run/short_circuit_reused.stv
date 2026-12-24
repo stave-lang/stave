@@ -1,0 +1,68 @@
+//~ STDOUT short_circuit_reused.stdout
+//~ ARGS --release
+import std.io;
+
+fn window(i: usize, lo: usize, hi: usize, x: f32, y: f32) -> f32 {
+    let inside = i >= lo && i < hi;
+    let a = if inside then x * 2.0 + y else y;
+    let b = if a < -4.0 then -4.0 else if a > 6.5 then 6.5 else a;
+    return if inside then b else 9.0;
+}
+
+fn either(a: i64, b: i64, k: i64) -> i64 {
+    let hit = a < 0 || b > k;
+    let mut r: i64 = 1;
+    if hit { r = r + a *% 3; } else { r = r + b *% 5; }
+    if r > 40 { r = r -% 7; }
+    if hit { r = r *% 2; }
+    return r;
+}
+
+fn three(a: u32, b: u32, c: u32) -> (u32, bool) {
+    let all = a > 3 && b > 4 && c > 5;
+    let mut n: u32 = 0;
+    if all { n = n +% a; }
+    if n > 6 { n = n +% b; }
+    if !all { n = n +% c; }
+    return (n, all);
+}
+
+fn main() -> i32 {
+    let mut bad: u32 = 0;
+    for i in 0usize..12 {
+        for lo in 0usize..6 {
+            for hi in 0usize..12 {
+                let x = (i as~ f32) - 5.0;
+                let y = (hi as~ f32) - 3.0;
+                let mut want: f32 = 9.0;
+                if i >= lo {
+                    if i < hi {
+                        want = x * 2.0 + y;
+                        if want < -4.0 { want = -4.0; }
+                        if want > 6.5 { want = 6.5; }
+                    }
+                }
+                if window(i, lo, hi, x, y) != want { bad = bad + 1; }
+            }
+        }
+    }
+    io.print(if bad == 0 then "window ok\n" else "window wrong\n");
+    let mut sum: i64 = 0;
+    for a in -4i64..5 {
+        for b in -4i64..12 {
+            sum = sum *% 31 +% either(a, b, 6);
+        }
+    }
+    io.print(f"{sum}\n");
+    let mut h: u32 = 17;
+    for a in 0u32..8 {
+        for b in 0u32..8 {
+            for c in 0u32..8 {
+                let (n, all) = three(a, b, c);
+                h = h *% 33 +% n +% (if all then 7 else 0);
+            }
+        }
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

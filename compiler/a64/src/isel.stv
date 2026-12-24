@@ -2446,6 +2446,26 @@ fn fused_consumer(g: &cg.Cg, p: u32) -> Option<u32> {
     return Option.None;
 }
 
+pub fn is_read_late(g: &cg.Cg, p: u32, k: u32, ih: u32) -> bool {
+    let op = g.op(p);
+    if op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE { return true; }
+    let mut q = p;
+    while q <= k {
+        if g.an.is_fused_skip(q) {
+            let v = g.ins_res(q);
+            let mut c = q + 1;
+            while c < ih && !inst_reads_val(g, c, v) { c = c + 1; }
+            q = c;
+        } else {
+            match fused_consumer(g, q) {
+                Option.Some(c) => { q = c; }
+                Option.None => { return false; }
+            }
+        }
+    }
+    return true;
+}
+
 fn defer_opnd_last_uses(g: &mut cg.Cg, p: u32, c: u32) {
     let a = g.args(p);
     let base = g.an.opnd_base as usize;
