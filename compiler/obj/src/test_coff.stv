@@ -294,11 +294,6 @@ test fn refusals_cover_machine_options_symbols_align_sizes_and_relocs() {
     debug.assert(with_gpu.define_gpu(g, &[1u8], 1) == image.DEF_OK, "gpu");
     refused_with(&with_gpu, "a COFF object file does not support GPU symbols: \"g\"");
 
-    let mut with_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
-    let imp = with_imp.declare(mem.str_bytes("imp"));
-    debug.assert(with_imp.define_import(imp) == image.DEF_OK, "import");
-    refused_with(&with_imp, "a COFF object file does not support import symbols: \"imp\"");
-
     let mut big_align = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
     let ba = big_align.declare(mem.str_bytes("big"));
     debug.assert(big_align.define_bss(ba, 8, 16384) == image.DEF_OK, "big align");
@@ -356,4 +351,110 @@ test fn refusals_cover_machine_options_symbols_align_sizes_and_relocs() {
     debug.assert(bad_row.define_func(wf, &[0u8; 8]) == image.DEF_OK, "wf");
     debug.assert(bad_row.add_row(8, 0, 1, 1), "bad row");
     refused_with(&bad_row, "a line row outside the function \"f\" at offset 8");
+}
+
+test fn import_symbols_emit_imp_prefix_and_relocs() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let i_short = img.declare(mem.str_bytes("ab"));
+    let i_edge = img.declare(mem.str_bytes("abc"));
+    let i_long = img.declare(mem.str_bytes("GetStdHandle"));
+    let f_main = img.declare(mem.str_bytes("main_entry"));
+    let d_ptrs = img.declare(mem.str_bytes("ptrs"));
+    debug.assert(img.define_import(i_short) == image.DEF_OK, "define short import");
+    debug.assert(img.define_import(i_edge) == image.DEF_OK, "define edge import");
+    debug.assert(img.define_import(i_long) == image.DEF_OK, "define long import");
+    let code = [
+        0xffu8, 0x15, 0, 0, 0, 0,
+        0x48, 0x8b, 0x05, 0, 0, 0, 0,
+        0xc3,
+    ];
+    debug.assert(img.define_func(f_main, &code) == image.DEF_OK, "define f_main");
+    debug.assert(img.add_reloc(2, image.R_X86_PC32, i_long, -4), "call [rip + imp]");
+    debug.assert(img.add_reloc(9, image.R_X86_PC32, i_short, -4), "mov [rip + imp]");
+    debug.assert(img.set_export(f_main), "export f_main");
+    let ptrs = [0u8; 16];
+    debug.assert(img.define_data(d_ptrs, &ptrs, 8) == image.DEF_OK, "define ptrs");
+    debug.assert(img.add_reloc(0, image.R_ABS64, i_edge, 0), "abs64 imp");
+    debug.assert(img.add_reloc(8, image.R_ABS64_BODY, i_long, 0), "abs64_body imp");
+
+    let out = coff.link_object(&img).unwrap();
+    let out2 = coff.link_object(&img).unwrap();
+    debug.assert(out.as_slice().eq(out2.as_slice()), "deterministic import coff");
+    let b = out.as_slice();
+    debug.assert(rd16(b, 2) == 3, "text, data, drectve");
+    debug.assert(reloc.rd32(b, 12) == 5, "5 symbols");
+
+    let s0 = 20usize;
+    let s1 = s0 + 40;
+    let text_raw = reloc.rd32(b, s0 + 20) as usize;
+    let text_rel = reloc.rd32(b, s0 + 24) as usize;
+    debug.assert(rd16(b, s0 + 32) == 2, "2 text relocs");
+    debug.assert(reloc.rd32(b, text_raw + 2) == 0, "call disp32 is 0 for -4");
+    debug.assert(reloc.rd32(b, text_raw + 9) == 0, "mov disp32 is 0 for -4");
+    debug.assert(reloc.rd32(b, text_rel) == 2 && reloc.rd32(b, text_rel + 4) == 2 && rd16(b, text_rel + 8) == 4, "call reloc");
+    debug.assert(reloc.rd32(b, text_rel + 10) == 9 && reloc.rd32(b, text_rel + 14) == 0 && rd16(b, text_rel + 18) == 4, "mov reloc");
+
+    let data_rel = reloc.rd32(b, s1 + 24) as usize;
+    debug.assert(rd16(b, s1 + 32) == 2, "2 data relocs");
+    debug.assert(reloc.rd32(b, data_rel) == 0 && reloc.rd32(b, data_rel + 4) == 1 && rd16(b, data_rel + 8) == 1, "abs64 reloc");
+    debug.assert(reloc.rd32(b, data_rel + 10) == 8 && reloc.rd32(b, data_rel + 14) == 2 && rd16(b, data_rel + 18) == 1, "abs64_body reloc");
+
+    let sym = reloc.rd32(b, 8) as usize;
+    let strtab = sym + 5 * 18;
+    debug.assert(b[sym..sym + 8].eq(mem.str_bytes("__imp_ab")), "inline 8-byte import");
+    debug.assert(reloc.rd32(b, sym + 8) == 0 && rd16(b, sym + 12) == 0 && rd16(b, sym + 14) == 0 && b[sym + 16] == 2 && b[sym + 17] == 0, "short import fields");
+
+    let sym1 = sym + 18;
+    debug.assert(reloc.rd32(b, sym1) == 0 && reloc.rd32(b, sym1 + 4) == 4, "9-byte import uses strtab");
+    debug.assert(b[strtab + 4..strtab + 14].eq(mem.str_bytes("__imp_abc\0")), "strtab edge import");
+    debug.assert(reloc.rd32(b, sym1 + 8) == 0 && rd16(b, sym1 + 12) == 0 && rd16(b, sym1 + 14) == 0 && b[sym1 + 16] == 2 && b[sym1 + 17] == 0, "edge import fields");
+
+    let sym2 = sym + 36;
+    debug.assert(reloc.rd32(b, sym2) == 0 && reloc.rd32(b, sym2 + 4) == 14, "long import strtab off");
+    debug.assert(b[strtab + 14..strtab + 33].eq(mem.str_bytes("__imp_GetStdHandle\0")), "strtab long import");
+    debug.assert(reloc.rd32(b, sym2 + 8) == 0 && rd16(b, sym2 + 12) == 0 && rd16(b, sym2 + 14) == 0 && b[sym2 + 16] == 2 && b[sym2 + 17] == 0, "long import fields");
+}
+
+test fn import_refuses_collision_bad_names_and_needed() {
+    let mut col_fn = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let imp_foo = col_fn.declare(mem.str_bytes("Foo"));
+    let fn_foo = col_fn.declare(mem.str_bytes("__imp_Foo"));
+    debug.assert(col_fn.define_import(imp_foo) == image.DEF_OK, "imp Foo");
+    debug.assert(col_fn.define_func(fn_foo, &[0xc3u8]) == image.DEF_OK, "fn __imp_Foo");
+    refused_with(&col_fn, "import symbol collides with COFF symbol name: \"Foo\"");
+
+    let mut col_undef = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let imp_bar = col_undef.declare(mem.str_bytes("Bar"));
+    let _ = col_undef.declare(mem.str_bytes("__imp_Bar"));
+    debug.assert(col_undef.define_import(imp_bar) == image.DEF_OK, "imp Bar");
+    refused_with(&col_undef, "import symbol collides with COFF symbol name: \"Bar\"");
+
+    let mut empty_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let ie = empty_imp.declare(mem.str_bytes(""));
+    debug.assert(empty_imp.define_import(ie) == image.DEF_OK, "empty imp");
+    refused_with(&empty_imp, "a COFF symbol name must be non-empty and contain no NUL byte: \"\"");
+
+    let mut nul_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let inul = nul_imp.declare(&[65u8, 0, 66]);
+    debug.assert(nul_imp.define_import(inul) == image.DEF_OK, "nul imp");
+    refused_with(&nul_imp, "a COFF symbol name must be non-empty and contain no NUL byte: \"A\\x00B\"");
+
+    let mut imp_needed = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let ineed = imp_needed.declare(mem.str_bytes("ExitProcess"));
+    debug.assert(imp_needed.define_import(ineed) == image.DEF_OK, "imp needed");
+    debug.assert(imp_needed.add_needed(mem.str_bytes("kernel32.dll")), "add needed");
+    refused_with(&imp_needed, "a COFF object file names no needed library");
+
+    let mut both_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let bi_a = both_imp.declare(mem.str_bytes("Foo"));
+    let bi_b = both_imp.declare(mem.str_bytes("__imp_Foo"));
+    debug.assert(both_imp.define_import(bi_a) == image.DEF_OK, "imp Foo");
+    debug.assert(both_imp.define_import(bi_b) == image.DEF_OK, "imp __imp_Foo");
+    let bi_out = coff.link_object(&both_imp).unwrap();
+    let bi_raw = bi_out.as_slice();
+    debug.assert(reloc.rd32(bi_raw, 12) == 2, "2 import symbols");
+    let bi_sym = reloc.rd32(bi_raw, 8) as usize;
+    let bi_st = bi_sym + 2 * 18;
+    debug.assert(bi_raw[bi_st + 4..bi_st + 14].eq(mem.str_bytes("__imp_Foo\0")), "first imp name");
+    debug.assert(bi_raw[bi_st + 14..bi_st + 30].eq(mem.str_bytes("__imp___imp_Foo\0")), "second imp name");
 }
