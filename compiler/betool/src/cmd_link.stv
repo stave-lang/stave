@@ -2,6 +2,7 @@ import cmd_objin;
 import obj.archive;
 import obj.elf;
 import obj.image;
+import obj.macho;
 import obj.objin;
 import obj.relobj;
 import std.io;
@@ -11,6 +12,46 @@ import std.vec;
 
 const MODE_EXEC_0755: u32 = 0x1ED;
 const MODE_PLAIN_0644: u32 = 0x1A4;
+
+pub const OUT_ELF: u8 = 0;
+pub const OUT_OBJECT: u8 = 1;
+pub const OUT_ARCHIVE: u8 = 2;
+pub const OUT_MACHO: u8 = 3;
+
+pub struct LinkArgs {
+    pub input: usize,
+    pub output: usize,
+    pub mode: u8,
+}
+
+impl Copy for LinkArgs {}
+
+pub fn parse_args(args: &[string.String]) -> Option<LinkArgs> {
+    if args.len() == 5 && args[3].as_bytes().eq(mem.str_bytes("-o")) {
+        return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_ELF });
+    }
+    if args.len() == 6 && args[3].as_bytes().eq(mem.str_bytes("-o")) {
+        if args[5].as_bytes().eq(mem.str_bytes("--object")) {
+            return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_OBJECT });
+        }
+        if args[5].as_bytes().eq(mem.str_bytes("--archive")) {
+            return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_ARCHIVE });
+        }
+    }
+    if args.len() == 7 {
+        if args[3].as_bytes().eq(mem.str_bytes("-o")) && args[5].as_bytes().eq(mem.str_bytes("--format")) && args[6].as_bytes().eq(mem.str_bytes("macho")) {
+            return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_MACHO });
+        }
+        if args[3].as_bytes().eq(mem.str_bytes("--format")) && args[4].as_bytes().eq(mem.str_bytes("macho")) && args[5].as_bytes().eq(mem.str_bytes("-o")) {
+            return Option.Some(LinkArgs.{ input: 2, output: 6, mode: OUT_MACHO });
+        }
+    }
+    return Option.None;
+}
+
+pub fn write_plain(path: &str, bytes: &[u8]) -> Result<(), io.Error> {
+    return io.write_file_atomic(path, bytes, MODE_PLAIN_0644);
+}
 
 // Writes the ELF as a whole file at path with mode 0755 (set with `fchmod`, so the umask does not
 // mask it): an emulator refuses a file without the exec bit.
@@ -38,21 +79,19 @@ pub fn link_archive(img: &image.Image, path: &[u8]) -> Result<vec.Vec<u8>, vec.V
 }
 
 pub fn run(args: &[string.String]) -> i32 {
-    let object = args.len() == 6 && args[5].as_bytes().eq(mem.str_bytes("--object"));
-    let lib = args.len() == 6 && args[5].as_bytes().eq(mem.str_bytes("--archive"));
-    if !(args.len() == 5 || object || lib) || !args[3].as_bytes().eq(mem.str_bytes("-o")) {
-        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive]\n");
+    let Option.Some(parsed) = parse_args(args) else {
+        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format macho]\n");
         return 2;
-    }
+    };
     let mut src = vec.Vec::<u8>.new();
-    if !cmd_objin.read_input(&args[2], &mut src) { return 2; }
-    let out = &args[4];
+    if !cmd_objin.read_input(&args[parsed.input], &mut src) { return 2; }
+    let out = &args[parsed.output];
     match objin.read(src.as_slice()) {
         Result.Ok(img) => {
-            let linked = if object then relobj.link_object(&img) else if lib then link_archive(&img, out.as_bytes()) else elf.link(&img);
+            let linked = if parsed.mode == OUT_OBJECT then relobj.link_object(&img) else if parsed.mode == OUT_ARCHIVE then link_archive(&img, out.as_bytes()) else if parsed.mode == OUT_MACHO then macho.link_object(&img) else elf.link(&img);
             match linked {
                 Result.Ok(b) => {
-                    let wrote = if object || lib then io.write_file_atomic(out.as_str(), b.as_slice(), MODE_PLAIN_0644) else write_elf(out.as_str(), b.as_slice());
+                    let wrote = if parsed.mode == OUT_ELF then write_elf(out.as_str(), b.as_slice()) else write_plain(out.as_str(), b.as_slice());
                     match wrote {
                         Result.Ok(_) => { return 0; }
                         Result.Err(e) => {
@@ -72,7 +111,7 @@ pub fn run(args: &[string.String]) -> i32 {
             }
         }
         Result.Err(f) => {
-            cmd_objin.report(&args[2], &f);
+            cmd_objin.report(&args[parsed.input], &f);
             return 1;
         }
     }
