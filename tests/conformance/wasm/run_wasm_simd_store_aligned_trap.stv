@@ -1,0 +1,17 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at run_wasm_simd_store_aligned_trap.stv:"
+fn id_usize(x: usize) -> usize { return x; }
+
+fn aligned_mut_u32(buf: &mut [u32x4; 4]) -> &mut [u32 align 16] from buf {
+    let a = &mut buf[0] as *mut u32x4 as usize;
+    let mut parts: [usize; 2] = [a, 16];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [u32 align 16];
+    return unsafe("buf holds 16 u32 at a 16-byte aligned address, lent while the view lives; q points to parts") q.read();
+}
+
+fn main() -> i32 {
+    let mut buf: [u32x4; 4] = [u32x4.splat(0u32); 4];
+    let s = aligned_mut_u32(&mut buf);
+    u32x4.splat(9u32).store_aligned(s, id_usize(2usize));
+    return 0;
+}
