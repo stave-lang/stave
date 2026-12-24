@@ -1,0 +1,74 @@
+import cmd_link;
+import obj.image;
+import obj.objin;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+fn args_from(xs: &[&str]) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.with_capacity(xs.len());
+    for i in 0..xs.len() {
+        v.push(string.String.from_str(xs[i]));
+    }
+    return v;
+}
+
+test fn parse_args_handles_coff_and_existing_flags() {
+    let p0 = cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b"]).as_slice()).unwrap();
+    debug.assert(p0.0 == 4 && p0.1 == cmd_link.OUT_EXE, "exe");
+    let p1 = cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--object"]).as_slice()).unwrap();
+    debug.assert(p1.0 == 4 && p1.1 == cmd_link.OUT_OBJECT, "object");
+    let p2 = cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--archive"]).as_slice()).unwrap();
+    debug.assert(p2.0 == 4 && p2.1 == cmd_link.OUT_ARCHIVE, "archive");
+    let p3 = cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--format", "coff"]).as_slice()).unwrap();
+    debug.assert(p3.0 == 4 && p3.1 == cmd_link.OUT_COFF, "coff after -o");
+    let p4 = cmd_link.parse_args(args_from(&["betool", "link", "a", "--format", "coff", "-o", "b"]).as_slice()).unwrap();
+    debug.assert(p4.0 == 6 && p4.1 == cmd_link.OUT_COFF, "coff before -o");
+    debug.assert(cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--format", "elf"]).as_slice()).is_none(), "unknown format");
+    debug.assert(cmd_link.parse_args(args_from(&["betool", "link", "a", "--format", "coff"]).as_slice()).is_none(), "missing -o");
+    debug.assert(cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--format", "coff", "--object"]).as_slice()).is_none(), "extra flag");
+}
+
+test fn link_coff_writes_mode_0644_deterministically_and_refuses_a64() {
+    let stamp = time.now_ns();
+    let d = f"/tmp/stave-betool-coff-{stamp}";
+    io.create_dir_all(d.as_str()).unwrap();
+    let in_ok = f"{d}/ok.objin";
+    let in_bad = f"{d}/bad.objin";
+    let out1 = f"{d}/out1.obj";
+    let out2 = f"{d}/out2.obj";
+    let out_bad = f"{d}/bad.obj";
+
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f = img.declare(mem.str_bytes("sample_export"));
+    let ret = [0xb8u8, 42, 0, 0, 0, 0xc3];
+    debug.assert(img.define_func(f, &ret) == image.DEF_OK && img.set_export(f), "define export");
+    let txt = objin.write(&img);
+    io.write_file(in_ok.as_str(), txt.as_slice()).unwrap();
+
+    let rc1 = cmd_link.run(args_from(&["betool", "link", in_ok.as_str(), "-o", out1.as_str(), "--format", "coff"]).as_slice());
+    let rc2 = cmd_link.run(args_from(&["betool", "link", in_ok.as_str(), "--format", "coff", "-o", out2.as_str()]).as_slice());
+    debug.assert(rc1 == 0 && rc2 == 0, "coff link exit 0");
+    let m1 = io.metadata(out1.as_str()).unwrap();
+    debug.assert(m1.perm == 0x1A4, "mode 0644");
+    let b1 = io.read_file(out1.as_str()).unwrap();
+    let b2 = io.read_file(out2.as_str()).unwrap();
+    debug.assert(b1.as_slice().eq(b2.as_slice()), "identical output for both arg orders");
+    debug.assert(b1.as_slice()[0] == 0x64 && b1.as_slice()[1] == 0x86, "machine amd64");
+
+    let bad_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let bad_txt = objin.write(&bad_img);
+    io.write_file(in_bad.as_str(), bad_txt.as_slice()).unwrap();
+    let rc_bad = cmd_link.run(args_from(&["betool", "link", in_bad.as_str(), "-o", out_bad.as_str(), "--format", "coff"]).as_slice());
+    debug.assert(rc_bad == 1, "aarch64 refused with exit 1");
+
+    let _ = io.remove_file(in_ok.as_str());
+    let _ = io.remove_file(in_bad.as_str());
+    let _ = io.remove_file(out1.as_str());
+    let _ = io.remove_file(out2.as_str());
+    let _ = io.remove_file(out_bad.as_str());
+    let _ = io.remove_dir(d.as_str());
+}

@@ -1,0 +1,412 @@
+import dwarf;
+import elf;
+import image;
+import reloc;
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+const COFF_HDR: u64 = 20;
+const SEC_HDR: u64 = 40;
+const SYM_SIZE: u64 = 18;
+const RELOC_SIZE: u64 = 10;
+const COFF_MAX_U32: u64 = 0xffff_ffff;
+const COFF_MAX_ALIGN: u64 = 8192;
+const MAX_RELOCS_SHORT: u64 = 0xffff;
+
+const MACHINE_AMD64: u16 = 0x8664;
+
+const REL_AMD64_ADDR64: u16 = 0x0001;
+const REL_AMD64_REL32: u16 = 0x0004;
+
+const SCN_CNT_CODE: u32 = 0x0000_0020;
+const SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+const SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+const SCN_LNK_INFO: u32 = 0x0000_0200;
+const SCN_LNK_REMOVE: u32 = 0x0000_0800;
+const SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const SCN_MEM_READ: u32 = 0x4000_0000;
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
+const SCN_ALIGN_1BYTES: u32 = 0x0010_0000;
+
+const SYM_TYPE_FUNC: u16 = 0x0020;
+const SYM_CLASS_EXTERNAL: u8 = 2;
+const SYM_CLASS_STATIC: u8 = 3;
+
+const TEXT: u8 = 0;
+const RDATA: u8 = 1;
+const DATA: u8 = 2;
+const BSS: u8 = 3;
+const DRECTVE: u8 = 4;
+const NO_CLASS: u8 = 5;
+const CLASSES: usize = 5;
+
+struct Plan {
+    class: vec.Vec<u8>,
+    at: vec.Vec<u64>,
+    on: [bool; 5],
+    sec_num: [u64; 5],
+    offset: [u64; 5],
+    size: [u64; 5],
+    alignment: [u64; 5],
+    drectve: vec.Vec<u8>,
+    nsec: u64,
+    raw_end: u64,
+}
+
+fn push16(out: &mut vec.Vec<u8>, v: u16) {
+    out.push((v & 0xff) as% u8);
+    out.push((v >> 8) as% u8);
+}
+
+fn align_flag(al: u64) -> u32 {
+    let mut shift: u32 = 1;
+    let mut v = al;
+    while v > 1 {
+        v = v >> 1;
+        shift = shift + 1;
+    }
+    return shift << 20;
+}
+
+fn class_of(k: u8) -> u8 {
+    if k == image.S_FUNC { return TEXT; }
+    if k == image.S_RODATA { return RDATA; }
+    if k == image.S_DATA { return DATA; }
+    if k == image.S_BSS { return BSS; }
+    return NO_CLASS;
+}
+
+fn sec_name(c: usize) -> [u8; 8] {
+    if c == (TEXT as usize) { return [46, 116, 101, 120, 116, 0, 0, 0]; }
+    if c == (RDATA as usize) { return [46, 114, 100, 97, 116, 97, 0, 0]; }
+    if c == (DATA as usize) { return [46, 100, 97, 116, 97, 0, 0, 0]; }
+    if c == (BSS as usize) { return [46, 98, 115, 115, 0, 0, 0, 0]; }
+    return [46, 100, 114, 101, 99, 116, 118, 101];
+}
+
+fn sec_chars(c: usize, al: u64, ovfl: bool) -> u32 {
+    let mut flags: u32 = 0;
+    if c == (TEXT as usize) {
+        flags = SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ | align_flag(al);
+    } else if c == (RDATA as usize) {
+        flags = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | align_flag(al);
+    } else if c == (DATA as usize) {
+        flags = SCN_CNT_INITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE | align_flag(al);
+    } else if c == (BSS as usize) {
+        flags = SCN_CNT_UNINITIALIZED_DATA | SCN_MEM_READ | SCN_MEM_WRITE | align_flag(al);
+    } else {
+        flags = SCN_LNK_INFO | SCN_LNK_REMOVE | SCN_ALIGN_1BYTES;
+    }
+    if ovfl { flags = flags | SCN_LNK_NRELOC_OVFL; }
+    return flags;
+}
+
+fn valid_export_name(nm: &[u8]) -> bool {
+    if nm.len() == 0 { return false; }
+    for i in 0..nm.len() {
+        let c = nm[i];
+        if c <= 32 || c > 126 || c == 34 || c == 44 || c == 61 { return false; }
+    }
+    return true;
+}
+
+fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
+    let k = img.kind(id);
+    if k == image.S_UNDEF { return vec.Vec::<u8>.new(); }
+    if k == image.S_IMPORT { return elf.fault_at(img, "a COFF object file does not support import symbols: ", id); }
+    if k == image.S_GPU { return elf.fault_at(img, "a COFF object file does not support GPU symbols: ", id); }
+    if k >= image.N_KINDS { return elf.fault_at(img, "unsupported symbol kind in a COFF object file: ", id); }
+    if k != image.S_FUNC && (img.alignment(id) as u64) > COFF_MAX_ALIGN {
+        return elf.fault_at(img, "alignment exceeds COFF maximum of 8192 bytes for ", id);
+    }
+    if img.size(id) > COFF_MAX_U32 { return elf.too_large(); }
+    if k == image.S_BSS { return vec.Vec::<u8>.new(); }
+    let (rlo, rhi) = img.relocs(id);
+    let len = img.size(id);
+    let n = img.len();
+    for r in rlo..rhi {
+        let rk = img.reloc_kind(r);
+        if !reloc.fits(rk, img.machine) {
+            let mut v = elf.fault_at(img, "a relocation not valid for this machine in ", id);
+            bytes.push_str(&mut v, ": ");
+            v.extend_from_slice(reloc.name(rk));
+            return v;
+        }
+        if (img.reloc_sym(r) as usize) >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", id); }
+        if (img.reloc_off(r) as u64) + (reloc.width(rk) as u64) > len { return elf.reloc_fault(img, id, r, reloc.FAIL_BOUNDS); }
+    }
+    if k == image.S_FUNC {
+        let nf: u64 = if img.files() == 0 then 1 else img.files() as u64;
+        let (wlo, whi) = img.rows(id);
+        for w in wlo..whi {
+            if (img.row_file(w) as u64) >= nf {
+                let mut v = elf.fault("unknown file id ");
+                bytes.push_u32(&mut v, img.row_file(w));
+                return v;
+            }
+            if (img.row_off(w) as u64) >= len {
+                let mut v = elf.fault_at(img, "a line row outside the function ", id);
+                bytes.push_str(&mut v, " at offset ");
+                bytes.push_u32(&mut v, img.row_off(w));
+                return v;
+            }
+        }
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn check(img: &image.Image) -> vec.Vec<u8> {
+    let o = &img.opts;
+    if img.machine != image.M_X86_64 { return elf.fault("a COFF object file is made for x86_64 only"); }
+    if o.slack || o.jump_table || o.text_reserve != 0 {
+        return elf.fault("invalid option: a COFF object file has no slack, no jump table, and no text reserve");
+    }
+    if o.debug_info || !o.symtab {
+        return elf.fault("invalid option: a COFF object file has symbols and no debug info");
+    }
+    let e = elf.check_opts(img);
+    if e.len() > 0 { return e; }
+    if (o.func_align as u64) > COFF_MAX_ALIGN {
+        return elf.fault("invalid option: alignment exceeds COFF maximum of 8192 bytes");
+    }
+    if img.entry != image.NONE { return elf.fault_at(img, "a COFF object file has no entry point: ", img.entry as usize); }
+    if img.needed_count() > 0 { return elf.fault("a COFF object file names no needed library"); }
+    let n = img.len();
+    if (n as u64) > COFF_MAX_U32 || (n as u64) > COFF_MAX_U32 / SYM_SIZE { return elf.too_large(); }
+    let exports = img.exports();
+    for x in 0..exports.len() {
+        let id = exports.as_slice()[x] as usize;
+        if img.kind(id) != image.S_FUNC || !valid_export_name(img.name(id)) {
+            return elf.fault_at(img, "invalid export name for COFF directive: ", id);
+        }
+    }
+    for i in 0..n {
+        let se = check_symbol(img, i);
+        if se.len() > 0 { return se; }
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn build_plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
+    let n = img.len();
+    let falign = img.opts.func_align as u64;
+    let mut p = Plan.{
+        class: vec.Vec::<u8>.with_capacity(n),
+        at: vec.Vec::<u64>.with_capacity(n),
+        on: [false; 5],
+        sec_num: [0; 5],
+        offset: [0; 5],
+        size: [0; 5],
+        alignment: [falign, 1, 1, 1, 1],
+        drectve: vec.Vec::<u8>.new(),
+        nsec: 0,
+        raw_end: 0,
+    };
+    for i in 0..n {
+        let k = img.kind(i);
+        if k == image.S_UNDEF {
+            p.class.push(NO_CLASS);
+            p.at.push(0);
+            continue;
+        }
+        let c = class_of(k);
+        let ci = c as usize;
+        let al = if c == TEXT then falign else img.alignment(i) as u64;
+        let len = if c == TEXT then elf.slot_cap(&img.opts, img.size(i)) else img.size(i);
+        let at = elf.align_up(p.size[ci], al);
+        if at > COFF_MAX_U32 || len > COFF_MAX_U32 - at { return Result.Err(elf.too_large()); }
+        p.class.push(c);
+        p.at.push(at);
+        p.on[ci] = true;
+        p.alignment[ci] = elf.max64(p.alignment[ci], al);
+        p.size[ci] = at + len;
+    }
+    let exports = img.exports();
+    if exports.len() > 0 {
+        let prefix = mem.str_bytes(" /EXPORT:");
+        for x in 0..exports.len() {
+            let nm = img.name(exports.as_slice()[x] as usize);
+            let cur = p.drectve.len() as u64;
+            let add = (prefix.len() as u64) + (nm.len() as u64);
+            if add > COFF_MAX_U32 - cur { return Result.Err(elf.too_large()); }
+            p.drectve.extend_from_slice(prefix);
+            p.drectve.extend_from_slice(nm);
+        }
+        p.on[DRECTVE as usize] = true;
+        p.size[DRECTVE as usize] = p.drectve.len() as u64;
+    }
+    let mut nsec: u64 = 0;
+    for c in 0..CLASSES {
+        if p.on[c] { nsec = nsec + 1; }
+    }
+    p.nsec = nsec;
+    let mut off = COFF_HDR + SEC_HDR * nsec;
+    if off > COFF_MAX_U32 { return Result.Err(elf.too_large()); }
+    let mut next: u64 = 1;
+    for c in 0..CLASSES {
+        if !p.on[c] { continue; }
+        p.sec_num[c] = next;
+        next = next + 1;
+        if c != (BSS as usize) && p.size[c] > 0 {
+            off = elf.align_up(off, 4);
+            if off > COFF_MAX_U32 || p.size[c] > COFF_MAX_U32 - off { return Result.Err(elf.too_large()); }
+            p.offset[c] = off;
+            off = off + p.size[c];
+        }
+    }
+    p.raw_end = off;
+    return Result.Ok(p);
+}
+
+fn push_reloc(buf: &mut vec.Vec<u8>, vaddr: u32, sym: u32, ty: u16) {
+    dwarf.push32(buf, vaddr);
+    dwarf.push32(buf, sym);
+    push16(buf, ty);
+}
+
+fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rbuf: &mut vec.Vec<u8>) -> vec.Vec<u8> {
+    let k = img.kind(id);
+    if k == image.S_UNDEF || k == image.S_BSS { return vec.Vec::<u8>.new(); }
+    let c = p.class.as_slice()[id] as usize;
+    let at = p.at.as_slice()[id];
+    let base = p.offset[c] + at;
+    elf.copy_at(out, base as usize, img.body(id));
+    let (lo, hi) = img.relocs(id);
+    for r in lo..hi {
+        let rk = img.reloc_kind(r);
+        let sym = img.reloc_sym(r);
+        let a = img.reloc_addend(r);
+        let off = img.reloc_off(r) as u64;
+        let field = (base + off) as usize;
+        let va = at + off;
+        if va > COFF_MAX_U32 { return elf.too_large(); }
+        if rk == image.R_X86_PC32 {
+            if a < -0x8000_0004 || a > 0x7fff_fffb {
+                return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+            }
+            reloc.wr32(out, field, ((a + 4) as% u64) as% u32);
+            push_reloc(rbuf, va as% u32, sym, REL_AMD64_REL32);
+        } else if rk == image.R_ABS64 || rk == image.R_ABS64_BODY {
+            reloc.wr64(out, field, a as% u64);
+            push_reloc(rbuf, va as% u32, sym, REL_AMD64_ADDR64);
+        } else {
+            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+        }
+    }
+    return vec.Vec::<u8>.new();
+}
+
+pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let e = check(img);
+    if e.len() > 0 { return Result.Err(e); }
+    let p = build_plan(img)?;
+    let n = img.len();
+    let mut out = vec.Vec::<u8>.filled(p.raw_end as usize, 0u8);
+    if p.on[TEXT as usize] && p.size[TEXT as usize] > 0 {
+        let t = p.offset[TEXT as usize] as usize;
+        (&mut out.as_mut_slice()[t..t + (p.size[TEXT as usize] as usize)]).fill(0xcc);
+    }
+    if p.on[DRECTVE as usize] && p.size[DRECTVE as usize] > 0 {
+        elf.copy_at(out.as_mut_slice(), p.offset[DRECTVE as usize] as usize, p.drectve.as_slice());
+    }
+    let mut rbufs = [vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new()];
+    for i in 0..n {
+        let c = p.class.as_slice()[i];
+        if c == NO_CLASS || c == BSS { continue; }
+        let e2 = place_symbol(img, &p, i, out.as_mut_slice(), &mut rbufs[c as usize]);
+        if e2.len() > 0 { return Result.Err(e2); }
+    }
+
+    let mut reloc_off = [0u64; 5];
+    let mut reloc_num = [0u16; 5];
+    let mut reloc_ovfl = [false; 5];
+    for c in 0..3usize {
+        let rb = rbufs[c].as_slice();
+        if rb.len() == 0 { continue; }
+        let count = (rb.len() as u64) / RELOC_SIZE;
+        let roff = elf.align_up(out.len() as u64, 4);
+        let extra = if count > MAX_RELOCS_SHORT then RELOC_SIZE else 0;
+        let rbytes = rb.len() as u64;
+        if count >= COFF_MAX_U32 || roff > COFF_MAX_U32 || extra > COFF_MAX_U32 - roff || rbytes > COFF_MAX_U32 - roff - extra {
+            return Result.Err(elf.too_large());
+        }
+        elf.pad_to(&mut out, roff);
+        reloc_off[c] = roff;
+        if count > MAX_RELOCS_SHORT {
+            reloc_num[c] = MAX_RELOCS_SHORT as% u16;
+            reloc_ovfl[c] = true;
+            push_reloc(&mut out, (count + 1) as% u32, 0, 0);
+        } else {
+            reloc_num[c] = count as% u16;
+        }
+        out.extend_from_slice(rb);
+    }
+
+    let mut symtab_off: u64 = 0;
+    if n > 0 {
+        symtab_off = elf.align_up(out.len() as u64, 4);
+        let sym_bytes = (n as u64) * SYM_SIZE;
+        if symtab_off > COFF_MAX_U32 || sym_bytes > COFF_MAX_U32 - symtab_off { return Result.Err(elf.too_large()); }
+        elf.pad_to(&mut out, symtab_off);
+        let mut strtab = vec.Vec::<u8>.filled(4, 0u8);
+        let exported = img.exported();
+        for i in 0..n {
+            let nm = img.name(i);
+            if nm.len() <= 8 {
+                out.extend_from_slice(nm);
+                for _ in nm.len()..8 {
+                    out.push(0);
+                }
+            } else {
+                let so = strtab.len() as u64;
+                let need = (nm.len() as u64) + 1;
+                if need > COFF_MAX_U32 - so { return Result.Err(elf.too_large()); }
+                strtab.extend_from_slice(nm);
+                strtab.push(0);
+                dwarf.push32(&mut out, 0);
+                dwarf.push32(&mut out, so as% u32);
+            }
+            let k = img.kind(i);
+            let val: u32 = if k == image.S_UNDEF then 0 else p.at.as_slice()[i] as% u32;
+            let sec: u16 = if k == image.S_UNDEF then 0 else p.sec_num[p.class.as_slice()[i] as usize] as% u16;
+            let ty: u16 = if k == image.S_FUNC then SYM_TYPE_FUNC else 0;
+            let cls: u8 = if k == image.S_UNDEF || exported[i] then SYM_CLASS_EXTERNAL else SYM_CLASS_STATIC;
+            dwarf.push32(&mut out, val);
+            push16(&mut out, sec);
+            push16(&mut out, ty);
+            out.push(cls);
+            out.push(0);
+        }
+        let st_len = strtab.len() as u64;
+        if st_len > COFF_MAX_U32 || (out.len() as u64) > COFF_MAX_U32 - st_len { return Result.Err(elf.too_large()); }
+        reloc.wr32(strtab.as_mut_slice(), 0, st_len as% u32);
+        out.extend_from_slice(strtab.as_slice());
+    }
+
+    let mut hdr = vec.Vec::<u8>.with_capacity((COFF_HDR + SEC_HDR * p.nsec) as usize);
+    push16(&mut hdr, MACHINE_AMD64);
+    push16(&mut hdr, p.nsec as% u16);
+    dwarf.push32(&mut hdr, 0);
+    dwarf.push32(&mut hdr, symtab_off as% u32);
+    dwarf.push32(&mut hdr, n as% u32);
+    push16(&mut hdr, 0);
+    push16(&mut hdr, 0);
+    for c in 0..CLASSES {
+        if !p.on[c] { continue; }
+        let nm = sec_name(c);
+        hdr.extend_from_slice(&nm);
+        dwarf.push32(&mut hdr, 0);
+        dwarf.push32(&mut hdr, 0);
+        dwarf.push32(&mut hdr, p.size[c] as% u32);
+        dwarf.push32(&mut hdr, p.offset[c] as% u32);
+        dwarf.push32(&mut hdr, reloc_off[c] as% u32);
+        dwarf.push32(&mut hdr, 0);
+        push16(&mut hdr, reloc_num[c]);
+        push16(&mut hdr, 0);
+        dwarf.push32(&mut hdr, sec_chars(c, p.alignment[c], reloc_ovfl[c]));
+    }
+    elf.copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+    return Result.Ok(out);
+}
