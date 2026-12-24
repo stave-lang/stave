@@ -73,7 +73,7 @@ gcc -shared -nostdlib -Wl,-z,text,-z,now,-z,noexecstack,--no-undefined -o libX.s
 - `-z pack-relative-relocs` makes the file smaller, and needs glibc 2.36 or later at run time. An older
   loader ignores the packed relocations; the first call then fails with kind `Assert` and leaves the library
   dead, instead of reading wrong tables.
-- mold and `ld.lld` take `-shared` with the same `-z` options. A plain `gcc -shared X.o` works too: the
+- `ld.lld` takes `-shared` with the same `-z` options. A plain `gcc -shared X.o` works too: the
   C start files then add four weak undefined symbols and their sections, and an export must not be named
   `__gmon_start__`, `__TMC_END__`, or `__dso_handle`.
 - An archive needs `-Wl,--whole-archive X.a -Wl,--no-whole-archive`: a linker takes a member only when
