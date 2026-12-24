@@ -660,3 +660,17 @@ test fn mem_intrinsic_len_guards_report_bounds_trap() {
     debug.assert(test_wasm.has_bytes(zd.as_slice(), &trap_seq) && count_op(zd.as_slice(), isel.OP_UNREACHABLE) == 1, "zero_bytes dynamic overflow reports PK_BOUNDS");
     debug.assert(test_wasm.has_bytes(wasm.as_slice(), mem.str_bytes("intr_bounds.stv")), "mem intrinsic site marked live in site table");
 }
+
+test fn mem_repr_guards_alignment() {
+    let r_zero = abi.mem_repr(0u64, 0u64);
+    debug.assert(r_zero.kind == abi.RK_ZERO, "zero size yields RK_ZERO");
+    debug.assert(abi.mem_repr(64u64, 0u64).kind == abi.RK_BAD, "zero alignment refused");
+    debug.assert(abi.mem_repr(64u64, 48u64).kind == abi.RK_BAD, "non-power-of-two alignment refused");
+    debug.assert(abi.mem_repr(64u64, 0x8000_0000u64).kind == abi.RK_BAD, "alignment above MAX_FRAME_BYTES refused");
+    debug.assert(abi.mem_repr(64u64, 0x1_0000_0000u64).kind == abi.RK_BAD, "alignment above u32 max refused");
+    debug.assert(abi.mem_repr(abi.MAX_VALUE_SIZE + 1u64, 16u64).kind == abi.RK_BAD, "size above MAX_VALUE_SIZE refused");
+    let r_ok = abi.mem_repr(64u64, 64u64);
+    debug.assert(r_ok.kind == abi.RK_MEM && r_ok.size == 64u32 && r_ok.al == 64u32, "valid size and alignment accepted");
+    let r_hi = abi.mem_repr(abi.MAX_VALUE_SIZE, 0x4000_0000u64);
+    debug.assert(r_hi.kind == abi.RK_MEM && r_hi.size == (abi.MAX_VALUE_SIZE as% u32) && r_hi.al == 0x4000_0000u32, "high valid power-of-two alignment accepted");
+}
