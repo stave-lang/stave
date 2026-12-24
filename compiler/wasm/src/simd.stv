@@ -2998,7 +2998,6 @@ fn emit_vec_fma(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
             cx.fail("missing vector scratch frame slot");
             return;
         }
-        // Scratch layout (128 bytes): `+0` = c (16B), `+16` = a (16B), `+32` = b (16B), `+64` = dst (16B).
         cx.push_frame_addr32(cx.vec_scratch_off + 16);
         cx.local_tee(a32);
         push_v128(cx, ol, ty);
