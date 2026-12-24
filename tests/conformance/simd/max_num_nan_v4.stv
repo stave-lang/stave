@@ -1,0 +1,91 @@
+//~ TARGET x86_64-linux
+//~ EXIT 0
+import std.debug;
+import std.mem;
+
+fn nans64(a: &[f64; 8], b: &[f64; 8], o: &mut [f64; 32]) needs(v4) {
+    let x = f64x8.load(a, 0);
+    let y = f64x8.load(b, 0);
+    x.max_num(y).store(o, 0);
+    x.min_num(y).store(o, 8);
+    f64x4.load(a, 0).max_num(f64x4.load(b, 0)).store(o, 16);
+    f64x4.load(a, 0).min_num(f64x4.load(b, 0)).store(o, 20);
+    f64x2.load(a, 0).max_num(f64x2.load(b, 0)).store(o, 24);
+    f64x2.load(a, 0).min_num(f64x2.load(b, 0)).store(o, 26);
+}
+
+fn nans64_base(a: &[f64; 8], b: &[f64; 8], o: &mut [f64; 32]) {
+    for i in 0..8usize {
+        o[i] = a[i].max_num(b[i]);
+        o[i + 8] = a[i].min_num(b[i]);
+    }
+    for i in 0..4usize {
+        o[i + 16] = a[i].max_num(b[i]);
+        o[i + 20] = a[i].min_num(b[i]);
+    }
+    for i in 0..2usize {
+        o[i + 24] = a[i].max_num(b[i]);
+        o[i + 26] = a[i].min_num(b[i]);
+    }
+}
+
+fn nans32(a: &[f32; 16], b: &[f32; 16], o: &mut [f32; 32]) needs(v4) {
+    let x = f32x16.load(a, 0);
+    let y = f32x16.load(b, 0);
+    x.max_num(y).store(o, 0);
+    x.min_num(y).store(o, 16);
+}
+
+fn nans32_base(a: &[f32; 16], b: &[f32; 16], o: &mut [f32; 32]) {
+    for i in 0..16usize {
+        o[i] = a[i].max_num(b[i]);
+        o[i + 16] = a[i].min_num(b[i]);
+    }
+}
+
+dispatch fn run64(a: &[f64; 8], b: &[f64; 8], o: &mut [f64; 32]) { v4 => nans64, _ => nans64_base, }
+
+dispatch fn run32(a: &[f32; 16], b: &[f32; 16], o: &mut [f32; 32]) { v4 => nans32, _ => nans32_base, }
+
+fn same64(x: f64, y: f64) -> bool {
+    let u = mem.f64_bits(x);
+    if x.is_nan() && y.is_nan() { return u & 0x8000000000000 != 0; }
+    return u == mem.f64_bits(y);
+}
+
+fn same32(x: f32, y: f32) -> bool {
+    let u = mem.f32_bits(x);
+    if x.is_nan() && y.is_nan() { return u & 0x400000 != 0; }
+    return u == mem.f32_bits(y);
+}
+
+fn main() {
+    let w: [u64; 8] = [0x7ff8000000000000, 0x7ff0000000000001, 0xfff0000000000001, 0x7ff0000000000000, 0xfff0000000000000, 0, 0x8000000000000000, 0x3ff8000000000000];
+    let n: [u32; 8] = [0x7fc00000, 0x7f800001, 0xff800001, 0x7f800000, 0xff800000, 0, 0x80000000, 0x3fc00000];
+    let mut bad: u32 = 0;
+    for d in 0..8usize {
+        let mut a: [f64; 8] = [0.0; 8];
+        let mut b: [f64; 8] = [0.0; 8];
+        let mut c: [f32; 16] = [0.0; 16];
+        let mut e: [f32; 16] = [0.0; 16];
+        for i in 0..8usize {
+            a[i] = mem.f64_from_bits(w[i]);
+            b[i] = mem.f64_from_bits(w[(i + d) % 8]);
+        }
+        for i in 0..16usize {
+            c[i] = mem.f32_from_bits(n[i % 8]);
+            e[i] = mem.f32_from_bits(n[(i + d) % 8]);
+        }
+        let mut o: [f64; 32] = [0.0; 32];
+        let mut p: [f64; 32] = [0.0; 32];
+        run64(&a, &b, &mut o);
+        nans64_base(&a, &b, &mut p);
+        for i in 0..28usize { if !same64(o[i], p[i]) { bad = bad + 1; } }
+        let mut q: [f32; 32] = [0.0; 32];
+        let mut r: [f32; 32] = [0.0; 32];
+        run32(&c, &e, &mut q);
+        nans32_base(&c, &e, &mut r);
+        for i in 0..32usize { if !same32(q[i], r[i]) { bad = bad + 1; } }
+    }
+    debug.assert(bad == 0, f"bad {bad}");
+}

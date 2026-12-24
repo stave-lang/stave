@@ -1,0 +1,38 @@
+//~ EXIT 0
+import std.debug;
+
+fn unsigned(src: &[u64]) {
+    let a = u64x2.load(src, 0);
+    let b = u64x2.load(src, 2);
+    let mut wrapped: [u32; 4] = [0; 4];
+    let mut clamped: [u32; 4] = [0; 4];
+    a.narrow_wrap(b).store(&mut wrapped, 0);
+    a.narrow_sat(b).store(&mut clamped, 0);
+    for i in 0..4usize {
+        debug.assert(wrapped[i] == src[i] as% u32, "narrow_wrap u64x2");
+        debug.assert(clamped[i] == src[i] as| u32, "narrow_sat u64x2");
+    }
+}
+
+fn signed(src: &[i64]) {
+    let a = i64x2.load(src, 0);
+    let b = i64x2.load(src, 2);
+    let mut wrapped: [i32; 4] = [0; 4];
+    let mut clamped: [i32; 4] = [0; 4];
+    a.narrow_wrap(b).store(&mut wrapped, 0);
+    a.narrow_sat(b).store(&mut clamped, 0);
+    for i in 0..4usize {
+        debug.assert(wrapped[i] == src[i] as% i32, "narrow_wrap i64x2");
+        debug.assert(clamped[i] == src[i] as| i32, "narrow_sat i64x2");
+    }
+}
+
+fn main() -> i32 {
+    unsigned(&[1u64, 2, 3, 4]);
+    unsigned(&[4294967299u64, 11, 21474836487, 9]);
+    unsigned(&[5u64, 8589934599, 6, 17179869193]);
+    signed(&[-1i64, 2, -3, 4]);
+    signed(&[4294967299i64, -11, -21474836487, 9]);
+    signed(&[-5i64, 8589934599, 6, -17179869193]);
+    return 0;
+}

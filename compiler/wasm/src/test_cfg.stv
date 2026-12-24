@@ -692,3 +692,60 @@ test fn func_stats_and_fallback_counts() {
     debug.assert(mcounts.loop_nesting == 0 && mcounts.layout == 0, "module counts no nesting or layout fallback");
     debug.assert(out_stats.as_slice().eq(out_plain.as_slice()), "emit_with_opts_stats bytes match emit_with_opts");
 }
+
+test fn a_loop_param_used_after_an_inner_loop_keeps_its_local() {
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.walk(t0) -> t0 symbol \"walk\" {",
+        "b0(%0: t0):",
+        "  br b1(0)",
+        "b1(%1: t0):",
+        "  br b2(%1)",
+        "b2(%2: t0):",
+        "  %3 = lt t1 %2 %0",
+        "  cbr %3 b3() b4()",
+        "b3():",
+        "  %4 = add.wrap t0 %2 7",
+        "  br b2(%4)",
+        "b4():",
+        "  %5 = eq t1 %2 %1",
+        "  cbr %5 b5(%1) b1(%2)",
+        "b5(%6: t0):",
+        "  ret %6",
+        "}",
+    ], true);
+    let (co, cl_end) = find_code_section(wasm.as_slice());
+    let code = &wasm.as_slice()[co..cl_end];
+    let mut tests: u32 = 0;
+    for b in 4..code.len() {
+        if code[b] != isel.OP_I32_EQ || code[b - 2] != isel.OP_LOCAL_GET || code[b - 4] != isel.OP_LOCAL_GET { continue; }
+        tests = tests + 1;
+        debug.assert(code[b - 1] != code[b - 3], "both sides of the test read one local");
+    }
+    debug.assert(tests == 1, "one test of two locals");
+}
+
+test fn a_fused_product_used_once_by_a_comparison_stays_a_call_of_three_values() {
+    let wasm = emit_ir_lines(&[
+        "type t0 float 32",
+        "type t1 bool",
+        "fn @0 app.below(t0, t0, t0) -> t0 symbol \"below\" {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = fma t0 %0 %1 %2",
+        "  %4 = lt t1 %3 0x40400000",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  ret %2",
+        "b2():",
+        "  ret %1",
+        "}",
+    ], true);
+    let (co, cl_end) = find_code_section(wasm.as_slice());
+    let code = &wasm.as_slice()[co..cl_end];
+    let body = &code[2..2 + code[1] as usize];
+    let want = [isel.OP_LOCAL_GET, 0, isel.OP_LOCAL_GET, 1, isel.OP_LOCAL_GET, 2, isel.OP_CALL];
+    let mut found = false;
+    for b in 0..body.len() - want.len() { found = found || (&body[b..b + want.len()]).eq(&want); }
+    debug.assert(found, "the call takes the three values");
+}

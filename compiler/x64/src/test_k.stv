@@ -661,3 +661,36 @@ test fn k_shr_wrap_all_widths_and_aliasing() {
         debug.assert(!c.stack.traps && c.code.code.len() > 0, "k wide vec.shr.wrap emits no traps");
     }
 }
+
+fn masked_op(hay: &[u8], op: u8) -> bool {
+    if hay.len() < 5 { return false; }
+    for i in 0..hay.len() - 4 {
+        if hay[i] == 0x62 && hay[i + 3] & 7 != 0 && hay[i + 4] == op { return true; }
+    }
+    return false;
+}
+
+test fn two_nans_of_max_num_take_their_sum() {
+    let lines = [
+        "type t0 float 64",
+        "type t1 vec t0 8",
+        "type t2 float 32",
+        "type t3 vec t2 8",
+        "fn @0 nums.max64(t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.max_num t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 nums.min32(t3, t3) -> t3 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = vec.min_num t3 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v4", true, &lines);
+    let vadd: u8 = 0x58;
+    let a = compile_k_fn(&ld.m, 0);
+    debug.assert(masked_op(a.code.code.as_slice(), vadd), "max_num adds where both lanes are NaN");
+    let b = compile_k_fn(&ld.m, 1);
+    debug.assert(masked_op(b.code.code.as_slice(), vadd), "min_num adds where both lanes are NaN");
+}
