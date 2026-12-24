@@ -1,0 +1,138 @@
+pub view struct CStr {
+    b: &[u8],
+}
+
+pub view struct Room {
+    p: *mut u8,
+    left: usize,
+    got: usize,
+    len: Option<&mut usize>,
+}
+
+pub fn of_str(s: &str) -> &[u8] from s {
+    return unsafe("&str and &[u8] are both (data pointer, byte length)") *(&s as *const &str as *const &[u8]);
+}
+
+pub fn cstr(z: &[u8]) -> Option<CStr> from z {
+    let n = z.len();
+    if n == 0 || z[n - 1] != 0 { return Option.None; }
+    return Option.Some(CStr.{ b: z });
+}
+
+pub fn addr(b: &[u8]) -> usize {
+    return if b.len() > 0 then &b[0] as *const u8 as usize else 0;
+}
+
+impl CStr {
+    pub fn at(&self) -> usize {
+        return addr(self.b);
+    }
+}
+
+pub unsafe("p..p+n are writable bytes that nothing else reaches until the last use of the result; len, when there is one, lies in what keeps them and may count each of them once it is written")
+fn room(len: Option<&mut usize>, p: *mut u8, n: usize) -> Room from len {
+    return Room.{ p: p, left: n, got: 0, len: len };
+}
+
+pub fn over(b: &mut [u8]) -> Room from b {
+    let n = b.len();
+    let p = if n > 0 then &mut b[0] as *mut u8 else 0usize as *mut u8;
+    return unsafe("view: b lends its n bytes exclusively, and p is the first of them when there is one") room(Option.None, p, n);
+}
+
+impl Room {
+    pub fn at(&mut self) -> *mut u8 {
+        return self.p;
+    }
+
+    pub fn left(&self) -> usize {
+        return self.left;
+    }
+
+    pub fn got(&self) -> usize {
+        return self.got;
+    }
+
+    pub unsafe("view: r answers a call that was given the present at() and left(): when r is more than 0 and at most left(), the call wrote the first r of those bytes")
+    fn took(&mut self, r: isize) -> isize {
+        if r <= 0 { return r; }
+        let n = r as% usize;
+        self.left = self.left - n;
+        self.p = ((self.p as usize) +% n) as *mut u8;
+        self.got = self.got +% n;
+        match &mut self.len {
+            Option.Some(l) => { **l = **l +% n; }
+            Option.None => {}
+        }
+        return r;
+    }
+}
+
+pub struct Cs {
+    at: *const u8,
+}
+
+pub unsafe("p is the address of a NUL-terminated string that is mapped, and written by nobody, for the whole run")
+fn known(p: usize) -> Cs {
+    return Cs.{ at: p as *const u8 };
+}
+
+impl Cs {
+    pub fn again(&self) -> Cs {
+        return Cs.{ at: self.at };
+    }
+
+    pub fn peek(&self) -> u8 {
+        return unsafe("at is inside a string made by known, at or before its NUL: next stops there") *self.at;
+    }
+
+    fn step(&mut self) {
+        self.at = ((self.at as usize) +% 1) as *const u8;
+    }
+
+    pub fn next(&mut self) -> u8 {
+        let c = self.peek();
+        if c != 0 { self.step(); }
+        return c;
+    }
+
+    pub fn eat(&mut self, s: &[u8]) -> bool {
+        for i in 0..s.len() {
+            if s[i] == 0 || self.peek() != s[i] { return false; }
+            self.step();
+        }
+        return true;
+    }
+}
+
+pub view struct CList {
+    w: &mut [usize],
+    n: usize,
+}
+
+pub fn clist(w: &mut [usize]) -> CList from w {
+    for x in &mut *w { *x = 0; }
+    return CList.{ w: w, n: 0 };
+}
+
+impl CList {
+    fn add(&mut self, at: usize) -> bool {
+        if self.n +% 1 >= self.w.len() { return false; }
+        self.w[self.n] = at;
+        self.n = self.n +% 1;
+        return true;
+    }
+
+    pub fn push(&mut self from c, c: CStr) -> bool {
+        return self.add(c.at());
+    }
+
+    pub fn push_known(&mut self, c: &Cs) -> bool {
+        return self.add(c.at as usize);
+    }
+
+    pub fn at(&self) -> Option<usize> {
+        if self.w.len() == 0 { return Option.None; }
+        return Option.Some(&self.w[0] as *const usize as usize);
+    }
+}

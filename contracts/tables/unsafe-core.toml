@@ -2,12 +2,18 @@ words = ["intrinsic"]
 
 [[primitive]]
 name = "slots"
-contract = "The slots below len hold a value, and the slots from len to cap hold none."
-files = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
-default = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
-core = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
-sites = 94
-lines = 143
+contract = "The slots below len hold a value, the slots from len to cap hold none, and a Slots is the only way to the empty ones."
+files = [
+    "std/arena.stv",
+    "std/slice.stv",
+    "std/slots.stv",
+    "std/soa.stv",
+    "std/vec.stv",
+]
+default = ["std/arena.stv", "std/slots.stv", "std/soa.stv", "std/vec.stv"]
+core = ["std/arena.stv", "std/slots.stv", "std/soa.stv", "std/vec.stv"]
+sites = 58
+lines = 98
 outside = false
 basis = "lean"
 theorems = [
@@ -21,37 +27,76 @@ theorems = [
     "Buffers/Ops.pop_full",
     "Buffers/Ops.push_full",
     "Buffers/Parts.split_ok",
+    "Core/Pool.appendBy_ok",
+    "Core/Pool.slots_ok",
+    "Core/Slots.append_ok",
+    "Core/Slots.fill_ok",
+    "Core/Slots.put_ok",
+]
+assumes = ["The borrow checker lets nothing else reach the slots a Slots borrows."]
+
+[[primitive]]
+name = "node"
+contract = "The first len entries of a node hold values, and so do its first len + 1 children if it is no leaf."
+files = ["std/node.stv"]
+default = ["std/node.stv"]
+core = ["std/node.stv"]
+sites = 35
+lines = 103
+outside = false
+basis = "lean"
+theorems = [
+    "Core/Node.cut_ok",
+    "Core/Node.merge_ok",
+    "Core/Node.pull_ok",
+    "Core/Node.put_ok",
+    "Core/Node.raise_ok",
+    "Core/Node.rollDown_ok",
+    "Core/Node.rollUp_ok",
+    "Core/Node.setVal_ok",
+    "Core/Node.sink_ok",
+    "Core/Node.splitKid_ok",
 ]
 assumes = []
 
 [[primitive]]
 name = "hash"
-contract = "Slot i of a hash table holds an entry exactly when its hash is not 0, and the first len entries of a tree node hold values."
+contract = "Slot i of a table holds an entry exactly when hash i is not 0."
 files = ["std/map.stv"]
 default = ["std/map.stv"]
 core = ["std/map.stv"]
-sites = 66
-lines = 93
+sites = 12
+lines = 21
 outside = false
-basis = "author"
-theorems = []
-assumes = []
+basis = "lean"
+theorems = [
+    "Core/Hash.a_map_without_a_table_shows_nothing",
+    "Core/Hash.a_slot_holds_an_entry_exactly_when_its_hash_is_not_0",
+    "Core/Hash.any_run_is_defined_and_ends",
+    "Core/Hash.no_empty_slot_between_home_and_entry",
+    "Core/Hash.the_table_is_the_map",
+    "Core/HashCut.a_clear_that_leaves_plain_entries_behind_is_whole",
+    "Core/HashCut.a_map_can_be_used_after_a_drop_that_ends_its_clear",
+]
+assumes = [
+    "The hashes and the entries of a table do not overlap, each entry is aligned, and the block is freed with the size and alignment it was made with.",
+]
 
 [[primitive]]
 name = "view"
 contract = "A view covers live bytes of the thing it borrows, and only bytes that are valid for its type."
 files = [
+    "std/bytes.stv",
     "std/fmt.stv",
-    "std/hash.stv",
     "std/mem.stv",
     "std/path.stv",
     "std/slice.stv",
     "std/string.stv",
 ]
 default = ["std/mem.stv", "std/slice.stv"]
-core = []
-sites = 74
-lines = 80
+core = ["std/bytes.stv"]
+sites = 56
+lines = 58
 outside = false
 basis = "assumption"
 theorems = []
@@ -66,8 +111,8 @@ contract = "No reference to the value of a cell exists, and one thread at a time
 files = ["std/atomic.stv", "std/cell.stv"]
 default = ["std/atomic.stv"]
 core = ["std/cell.stv"]
-sites = 12
-lines = 12
+sites = 13
+lines = 13
 outside = false
 basis = "assumption"
 theorems = []
@@ -303,8 +348,8 @@ name = "compiler"
 contract = "Nobody has sorted these markers yet: each text is a promise of its own."
 files = ["compiler/"]
 core = []
-sites = 274
-lines = 622
+sites = 254
+lines = 594
 outside = false
 basis = "author"
 theorems = []
@@ -381,7 +426,6 @@ assumes = []
     "sort_u32_by_key_raw index off",
     "sort_u32_by_key_raw number base",
 ]
-"compiler/prims/seq/src/par.stv" = ["Queue.take text"]
 "runtime-gpu/core/src/alloc_core.stv" = ["AllocCore.init number heap_base"]
 "runtime-gpu/gpu_driver.stv" = [
     "mem_free number dptr",
@@ -484,52 +528,6 @@ assumes = []
     "stream_retain pointer inner",
     "string_from_raw number ptr",
 ]
-"std/map.stv" = [
-    "BTreeMap.replace_entry_val pointer n",
-    "HashMap.entry_ptr text",
-    "HashMap.entry_ptr_mut index i",
-    "HashMap.entry_ptr_mut text",
-    "HashMap.hash_at index i",
-    "HashMap.replace_val index idx",
-    "HashMap.set_hash index i",
-    "HashMap.try_rehash index new_cap",
-    "HashMap.write_slot index idx",
-    "alloc_insert_nodes pointer path_nodes",
-    "alloc_insert_nodes pointer spares",
-    "free_table pointer buf",
-    "move_children index count",
-    "move_children index d0",
-    "move_children index s0",
-    "move_entries index count",
-    "move_entries index d0",
-    "move_entries index s0",
-    "move_entry index di",
-    "move_entry index si",
-    "move_entry pointer dst",
-    "move_entry pointer src",
-    "node_child index i",
-    "node_child pointer n",
-    "node_is_leaf pointer n",
-    "node_len pointer n",
-    "node_search pointer n",
-    "node_search_with pointer n",
-    "set_node_child index i",
-    "set_node_child pointer c",
-    "set_node_child pointer n",
-    "set_node_len pointer n",
-    "shift_children_left index count",
-    "shift_children_left index from_idx",
-    "shift_children_right index from_idx",
-    "shift_entries_left index count",
-    "shift_entries_left index from_idx",
-    "shift_entries_right index from_idx",
-    "split_node pointer carry_r",
-    "split_node pointer n",
-    "split_node pointer right",
-    "write_entry index i",
-    "write_entry pointer n",
-]
-"std/slice.stv" = ["swap_at text"]
 
 [known_paths]
 absent = []
@@ -546,10 +544,10 @@ instructions_percent = 0.5
 
 [cost.bodies]
 empty = 636
-map = 793
+map = 797
 par = 713
-print = 642
-sort = 716
+print = 643
+sort = 718
 
 [cost.instructions]
-print = 500538432
+print = 499427874

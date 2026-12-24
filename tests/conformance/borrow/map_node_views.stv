@@ -1,0 +1,47 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.map;
+import std.string;
+
+view struct Word { s: &str }
+
+impl cmp.Ord for Word {
+    fn cmp(&self, other: &Self) -> cmp.Ordering {
+        return self.s.cmp(other.s);
+    }
+}
+
+fn key_dies() -> usize {
+    let mut m = map.BTreeMap::<Word, u32>.new();
+    {
+        let s = string.String.from_str("a");
+        let _ = m.insert(Word.{ s: s.as_str() }, 1);
+    } //~ ERROR E0501
+    return m.len();
+}
+
+fn value_dies() -> usize {
+    let mut m = map.BTreeMap::<u32, &mut u32>.new();
+    {
+        let mut x: u32 = 1;
+        let _ = m.try_insert(1, &mut x);
+    } //~ ERROR E0501
+    return m.len();
+}
+
+fn key_written() -> bool {
+    let mut x: u32 = 1;
+    let mut m = map.BTreeMap::<u32, &u32>.new();
+    let _ = m.insert(1, &x);
+    x = 2; //~ ERROR E0501
+    return m.is_empty();
+}
+
+fn removed_value_dies(m: &mut map.BTreeMap<u32, &u32>) -> u32 {
+    let k: u32 = 1;
+    let y: u32 = 5;
+    let _ = m.insert(1, &y); //~ ERROR E0513
+    return *m.remove(&k).unwrap();
+}
+
+struct Holder { m: map.BTreeMap<&str, u32> } //~ ERROR E0410

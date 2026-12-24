@@ -1,4 +1,103 @@
 # diags std
+=== conformance/std/map_hash_lent.stv
+map_hash_lent.stv:10:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_hash_lent.stv:10:13: borrow mutably here
+  map_hash_lent.stv:9:13: `&` borrow of `*m` created here
+  map_hash_lent.stv:11:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:16:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_hash_lent.stv:16:13: borrow mutably here
+  map_hash_lent.stv:15:13: `&` borrow of `*m` created here
+  map_hash_lent.stv:17:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:22:5: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_hash_lent.stv:22:5: borrow mutably here
+  map_hash_lent.stv:21:13: `&` borrow of `*m` created here
+  map_hash_lent.stv:23:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:28:13: error[E0501]: cannot borrow `*m`: it has a live `&mut` borrow
+  map_hash_lent.stv:28:13: borrow here
+  map_hash_lent.stv:27:13: `&mut` borrow of `*m` created here
+  map_hash_lent.stv:30:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:28:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&mut` borrow
+  map_hash_lent.stv:28:13: borrow mutably here
+  map_hash_lent.stv:27:13: `&mut` borrow of `*m` created here
+  map_hash_lent.stv:30:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:35:13: error[E0501]: cannot borrow `*m`: it has a live `&mut` borrow
+  map_hash_lent.stv:35:13: borrow here
+  map_hash_lent.stv:34:13: `&mut` borrow of `*m` created here
+  map_hash_lent.stv:36:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:43:12: error[E0512]: returned value borrows local `m`
+  map_hash_lent.stv:43:12: returned here
+  map_hash_lent.stv:41:13: `m` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+map_hash_lent.stv:51:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
+  map_hash_lent.stv:51:5: drop here
+  map_hash_lent.stv:50:29: `&` borrow of `x` created here
+  map_hash_lent.stv:52:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:70:5: error[E0501]: cannot drop `s`: it has a live `&` borrow
+  map_hash_lent.stv:70:5: drop here
+  map_hash_lent.stv:69:40: `&` borrow of `s` created here
+  map_hash_lent.stv:71:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:79:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  map_hash_lent.stv:79:5: assign to here
+  map_hash_lent.stv:77:25: `&` borrow of `x` created here
+  map_hash_lent.stv:80:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:85:23: error[E0501]: cannot borrow mutably `*v`: it has a live `&mut` borrow
+  map_hash_lent.stv:85:23: borrow mutably here
+  map_hash_lent.stv:85:14: `&mut` borrow of `*v` created here
+  map_hash_lent.stv:85:14: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:89:38: error[E0501]: cannot borrow `*m`: it has a live `&mut` borrow
+  map_hash_lent.stv:89:38: borrow here
+  map_hash_lent.stv:89:14: `&mut` borrow of `*m` created here
+  map_hash_lent.stv:89:14: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:89:38: error[E0501]: cannot borrow mutably `*m`: it has a live `&mut` borrow
+  map_hash_lent.stv:89:38: borrow mutably here
+  map_hash_lent.stv:89:14: `&mut` borrow of `*m` created here
+  map_hash_lent.stv:89:14: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_hash_lent.stv:99:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  map_hash_lent.stv:99:5: assign to here
+  map_hash_lent.stv:96:17: `&` borrow of `x` created here
+  map_hash_lent.stv:100:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/std/map_hash_private.stv
+map_hash_private.stv:5:15: error[E0106]: `slot` is private to module `std.map`
+  map_hash_private.stv:5:15: private `slot` used here
+  <ROOT>/std/map.stv:LL:CC: `slot` declared here without `pub`
+  fix: mark `slot` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:9:15: error[E0106]: `slot_mut` is private to module `std.map`
+  map_hash_private.stv:9:15: private `slot_mut` used here
+  <ROOT>/std/map.stv:LL:CC: `slot_mut` declared here without `pub`
+  fix: mark `slot_mut` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:13:14: error[E0106]: `mask` is private to module `std.map`
+  map_hash_private.stv:13:14: private `mask` used here
+  <ROOT>/std/map.stv:LL:CC: `mask` declared here without `pub`
+  fix: mark `mask` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:17:7: error[E0106]: `len` is private to module `std.map`
+  map_hash_private.stv:17:7: private `len` used here
+  <ROOT>/std/map.stv:LL:CC: `len` declared here without `pub`
+  fix: mark `len` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:21:17: error[E0106]: `Tag` is private to module `std.map`
+  map_hash_private.stv:21:17: private `Tag` used here
+  <ROOT>/std/map.stv:LL:CC: `Tag` declared here without `pub`
+  fix: mark `Tag` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:21:23: error[E0106]: `h` is private to module `std.map`
+  map_hash_private.stv:21:23: private `h` used here
+  <ROOT>/std/map.stv:LL:CC: `h` declared here without `pub`
+  fix: mark `h` `pub` in `std.map`, or use it only inside `std.map`
+map_hash_private.stv:26:7: error[E0106]: `free_table` is private to module `std.map`
+  map_hash_private.stv:26:7: private `free_table` used here
+  <ROOT>/std/map.stv:LL:CC: `free_table` declared here without `pub`
+  fix: mark `free_table` `pub` in `std.map`, or use it only inside `std.map`
 === conformance/std/neg_core_expect_unwrap_borrow.stv
 neg_core_expect_unwrap_borrow.stv:9:12: error[E0512]: returned value borrows local `x`
   neg_core_expect_unwrap_borrow.stv:9:12: returned here

@@ -1,0 +1,28 @@
+//~ STDOUT slice_cast_own_types.stdout
+import std.io;
+import std.mem;
+
+struct Bytes { a: [u8; 8] }
+impl Copy for Bytes {}
+unsafe("eight bytes, no padding") impl mem.Plain for Bytes {}
+
+struct Words { a: u32, b: u32, c: u32 }
+impl Copy for Words {}
+unsafe("three words, no padding") impl mem.Plain for Words {}
+
+struct Nothing {}
+impl Copy for Nothing {}
+unsafe("no bytes") impl mem.Plain for Nothing {}
+
+fn main() -> i32 {
+    let b = [Bytes.{ a: [1; 8] }; 2];
+    let w = [Words.{ a: 1, b: 2, c: 3 }; 2];
+    let z = [Nothing.{}; 3];
+    let n = mem.cast::<Bytes, u8>(&b).len();
+    let m = mem.cast::<Words, u32>(&w).len();
+    let k = mem.cast::<Nothing, u8>(&z).len();
+    let one = mem.try_cast::<Words, u64>(&w[0..1]).is_some();
+    let none = mem.try_cast::<u8, Nothing>(&[1u8]).is_some();
+    io.print(f"{n} {m} {k} {one} {none}\n");
+    return 0;
+}

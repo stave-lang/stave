@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at slice_cast_own_type_align.stv:12:"
+import std.io;
+import std.mem;
+
+struct Bytes { a: [u8; 8] }
+impl Copy for Bytes {}
+unsafe("eight bytes, no padding") impl mem.Plain for Bytes {}
+
+fn main() -> i32 {
+    let b = [Bytes.{ a: [1; 8] }; 2];
+    let n = mem.cast::<Bytes, u64>(&b).len();
+    io.print(f"{n}\n");
+    return 0;
+}

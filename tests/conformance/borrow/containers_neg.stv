@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+import std.arena;
+import std.io;
+import std.mem;
+import std.soa;
+
+fn replace_the_arena() -> i32 {
+    let mut a = arena.Arena.new(64);
+    let r = a.alloc(7u64);
+    let old = mem.replace(&mut a, arena.Arena.new(0)); //~ ERROR E0501
+    let v = *r;
+    io.print(f"{v}\n");
+    return 0;
+}
+
+struct Z {}
+
+struct P { a: u8, b: u64 }
+
+fn grow_the_soa() -> i32 {
+    let mut s = soa.Soa::<P>.new();
+    for i in 0usize..100 { s.push(P.{ a: (i as% u8), b: i as u64 }); }
+    let c = &s.b;
+    s.push(P.{ a: 1, b: 2 }); //~ ERROR E0501
+    let v = c[0];
+    io.print(f"{v}\n");
+    return 0;
+}
+
+fn main() {}

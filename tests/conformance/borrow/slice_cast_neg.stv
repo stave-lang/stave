@@ -1,0 +1,37 @@
+//~ CHECK-ONLY
+import std.mem;
+
+struct Gap {
+    a: u8,
+    b: u32,
+}
+
+impl mem.Plain for Gap {} //~ ERROR E0810
+
+fn to_bool(xs: &[u8]) -> &[bool] from xs {
+    return mem.cast::<u8, bool>(xs); //~ ERROR E0901
+}
+
+fn to_char(xs: &[u32]) -> &[char] from xs {
+    return mem.cast::<u32, char>(xs); //~ ERROR E0901
+}
+
+fn to_ref(xs: &[u64]) -> usize {
+    return mem.cast::<u64, &u8>(xs).len(); //~ ERROR E0901
+}
+
+fn of_struct(xs: &[u32]) -> usize {
+    return mem.cast::<u32, S>(xs).len(); //~ ERROR E0901
+}
+
+struct S {
+    a: u32,
+}
+
+fn both(xs: &mut [f32]) {
+    let w = mem.cast_mut::<f32, u32>(xs);
+    xs[0] = 1.0; //~ ERROR E0501
+    w[0] = 0;
+}
+
+fn main() -> i32 { return 0; }

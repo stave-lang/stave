@@ -1,0 +1,46 @@
+//~ STDOUT slice_cast.stdout
+//~ EXIT 0
+import std.io;
+import std.mem;
+import std.slice;
+import std.vec;
+
+pub fn main() -> i32 {
+    let mut f: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    let bits = mem.cast::<f32, u32>(&f)[2];
+    mem.cast_mut::<f32, u32>(&mut f)[1] = 0x3F80_0000;
+    let one = f[1];
+    io.print(f"{bits} {one}\n");
+
+    let words: [u64; 3] = [0x0807_0605_0403_0201, 0, 0xFF00_0000_0000_0000];
+    let b = mem.cast::<u64, u8>(&words);
+    let n = b.len();
+    let first = b[0];
+    let last = b[23];
+    let h = mem.cast::<u64, i16>(&words);
+    let nh = h.len();
+    let h11 = h[11];
+    io.print(f"{n} {first} {last} {nh} {h11}\n");
+
+    match mem.try_cast::<u8, u64>(b) {
+        Option.Some(w) => {
+            let k = w.len();
+            let x = w[2] == words[2];
+            io.print(f"{k} {x}\n");
+        }
+        Option.None => { io.print("none\n"); }
+    }
+    let whole = mem.try_cast::<u8, u64>(&b[0..12]).is_none();
+    let off = mem.try_cast::<u8, u64>(&b[4..12]).is_none();
+    let half = mem.try_cast::<u8, u32>(&b[4..12]).is_some();
+    let empty = mem.try_cast::<u8, u64>(&b[8..8]).is_some();
+    io.print(f"{whole} {off} {half} {empty}\n");
+
+    let mut v = vec.Vec::<i32>.filled(5, -1);
+    mem.cast_mut::<i32, u8>(v.as_mut_slice())[4] = 0;
+    let e = v[1];
+    let flags = [true, false, true];
+    let set = slice.bool_bytes(&flags).sum();
+    io.print(f"{e} {set}\n");
+    return 0;
+}

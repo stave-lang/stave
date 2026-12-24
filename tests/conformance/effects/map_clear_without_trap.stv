@@ -1,0 +1,20 @@
+//~ EXIT 0
+import std.debug;
+import std.map;
+
+fn wipe(m: &mut map.HashMap<u32, [u64; 64]>) without(trap, lock, alloc, io) {
+    m.clear();
+}
+
+fn main() -> i32 {
+    let mut m = map.HashMap::<u32, [u64; 64]>.new();
+    wipe(&mut m);
+    for i in 0u32..20 { let _ = m.insert(i, [i as u64; 64]); }
+    let room = m.capacity();
+    wipe(&mut m);
+    debug.assert(m.is_empty() && m.capacity() == room, "the table stays");
+    for i in 0u32..20 { debug.assert(m.get(&i).is_none(), "nothing is left"); }
+    for i in 0u32..20 { let _ = m.insert(i, [7; 64]); }
+    debug.assert(m.len() == 20 && m.get(&19).unwrap()[63] == 7, "every slot can be filled again");
+    return 0;
+}

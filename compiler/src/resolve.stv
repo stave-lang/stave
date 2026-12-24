@@ -13,7 +13,6 @@ import intern;
 import items;
 import lex;
 import modules;
-import prims.par;
 import prims.perm;
 import prims.search;
 import prims.sort;
@@ -1298,17 +1297,7 @@ pub fn build_in(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx
     let cuts = tree.item_cuts(jobs);
     let mut parts = vec.Vec::<Part>.with_capacity(cuts.len());
     for j in 1..cuts.len() { parts.push(Part.{ items: (cuts.as_slice()[j - 1], cuts.as_slice()[j]), out: Out.new(0) }); }
-    let n = parts.len();
-    let q = par.Queue.new(parts.as_mut_slice());
-    thread.par_for(0, par.workers(n), fn(_w: usize) {
-        let mut sc = Scratch.new();
-        loop {
-            match q.take() {
-                Option.Some((_, p)) => { p.out = run_items(&x, &mut sc, p.items.0, p.items.1); }
-                Option.None => { return; }
-            }
-        }
-    });
+    thread.par_for_mut(parts.as_mut_slice(), fn(_j: usize, p: &mut Part) { p.out = run_items(&x, &mut Scratch.new(), p.items.0, p.items.1); });
     let names = joined(&x, parts.as_mut_slice(), rows);
     alias_inherent_dups(&names, ds, md, nm, lx, set, t, tree, rows);
     return names;

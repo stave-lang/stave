@@ -1,0 +1,148 @@
+import runtime.panic;
+import std.core;
+import std.mem;
+import std.slice;
+
+extern "stave-intrinsic" {
+    fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
+}
+
+pub view struct Slots<T> {
+    p: *mut T,
+    room: usize,
+    len: usize,
+    of: usize,
+}
+
+unsafe("a Slots is the only way to its empty slots; moving it moves them") impl<T: core.Send> core.Send for Slots<T> {}
+
+pub unsafe("p..p+room are aligned slots of one live block that hold no value; until the last use of the result nothing else reaches them, and owner keeps the block")
+fn shared<O: view, T>(owner: &O, p: *mut T, room: usize) -> Slots<T> from owner {
+    return Slots::<T>.{ p: p, room: room, len: 0, of: p as usize };
+}
+
+pub unsafe("p..p+room are aligned slots of one live block that hold no value; until the last use of the result nothing else reaches them, and owner keeps the block")
+fn at<O: view, T>(owner: &mut O, p: *mut T, room: usize) -> Slots<T> from owner {
+    return Slots::<T>.{ p: p, room: room, len: 0, of: p as usize };
+}
+
+impl<T> Slots<T> {
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn room(&self) -> usize {
+        return self.room -% self.len;
+    }
+
+    pub fn put(&mut self, x: T) -> Option<T> {
+        if self.len >= self.room { return Option.Some(x); }
+        unsafe("len < room: slot len is one of the slots and holds no value yet") { mem.at(self.p, self.len).write(x); }
+        self.len = self.len +% 1;
+        return Option.None;
+    }
+
+    pub fn fill_with(&mut self, f: fn(usize) -> T) {
+        for i in self.len..self.room { let _ = self.put(f(i)); }
+    }
+
+    pub fn split(self, n: usize) -> (Slots<T>, Slots<T>) from self {
+        if self.len != 0 || n > self.room { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        let rest = mem.at(self.p, n);
+        return (Slots::<T>.{ p: self.p, room: n, len: 0, of: self.of }, Slots::<T>.{ p: rest, room: self.room -% n, len: 0, of: self.of });
+    }
+
+    pub fn join(self, next: Slots<T>) -> Slots<T> from self + next {
+        if next.room == 0 { return self; }
+        if self.room == 0 { return next; }
+        if self.of != next.of || self.len != self.room || (mem.at(self.p, self.room) as usize) != (next.p as usize) { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        return Slots::<T>.{ p: self.p, room: self.room +% next.room, len: self.len +% next.len, of: self.of };
+    }
+
+    pub fn starts_at(&self, p: usize) -> bool {
+        return (self.p as usize) == p;
+    }
+
+    pub fn one(self, x: T) -> &mut T from self {
+        if self.len >= self.room { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        let q = mem.at(self.p, self.len);
+        unsafe("len < room: slot len is one of the slots and holds no value yet") { q.write(x); }
+        return unsafe("slot len holds x now; self is given up, so only the result reaches it") &mut *q;
+    }
+
+    pub fn filled(self) -> &mut [T] from self {
+        return unsafe("slots: every method raises len only after it has written the slots below the new len; self is given up, so only this slice reaches them") mem.slice_at(self.p, self.len);
+    }
+}
+
+impl<T: Copy> Slots<T> {
+    pub fn append(&mut self, xs: &[T]) -> bool {
+        let n = xs.len();
+        if n > self.room -% self.len { return false; }
+        unsafe("n <= room - len: the next n slots are empty, so xs does not reach them; T is Copy") {
+            copy_bytes(mem.at(self.p, self.len) as *mut u8, mem.slice_ptr(xs) as *const u8, n *% size_of::<T>());
+        }
+        self.len = self.len +% n;
+        return true;
+    }
+
+    pub fn repeat(&mut self, k: usize) -> bool {
+        if k > self.len || k > self.room -% self.len { return false; }
+        unsafe("k <= len: the first k slots hold values; k <= room - len: the next k are empty; T is Copy") {
+            copy_bytes(mem.at(self.p, self.len) as *mut u8, self.p as *const u8, k *% size_of::<T>());
+        }
+        self.len = self.len +% k;
+        return true;
+    }
+
+    pub fn fill(&mut self, val: T) {
+        unsafe("slots: the room - len slots after len are empty") { fill_at(mem.at(self.p, self.len), self.room -% self.len, val); }
+        self.len = self.room;
+    }
+}
+
+pub unsafe("slots: p..p+n are aligned slots of one live block that hold no value, and nothing else reaches them during the call")
+fn fill_at<T: Copy + view>(p: *mut T, n: usize, val: T) {
+    let size = size_of::<T>();
+    if size == 0 { return; }
+    if size == 1 {
+        unsafe("slots: a value of one byte has its byte set and every byte is a u8; p..p+n are n one-byte slots (this fn's obligation)") {
+            slice.fill_raw(p as *mut u8, *(&val as *const T as *const u8), n);
+        }
+        return;
+    }
+    let first = if n > FILL_LOOP then 1 else n;
+    unsafe("slots: first <= n: the first slots are among the empty ones (this fn's obligation)") {
+        for i in 0..first { mem.at(p, i).write(val); }
+    }
+    let most = chunk(size);
+    let mut done = first;
+    while done < n {
+        let want = if done < most then done else most;
+        let k = if want < n -% done then want else n -% done;
+        unsafe("slots: k <= done: k slots from p hold val; done + k <= n: the k after done are empty (this fn's obligation); T is Copy") {
+            copy_bytes(mem.at(p, done) as *mut u8, p as *const u8, k *% size);
+        }
+        done = done +% k;
+    }
+}
+
+const FILL_LOOP: usize = 16;
+const FILL_CHUNK: usize = 4096;
+
+fn chunk(size: usize) -> usize {
+    if size == 0 || size >= FILL_CHUNK { return 1; }
+    let low = size & (0 -% size);
+    let unit = if low >= 16 then size else size * (16 / low);
+    return (if unit <= FILL_CHUNK then FILL_CHUNK - FILL_CHUNK % unit else FILL_CHUNK - FILL_CHUNK % size) / size;
+}
+
+impl<T: mem.Zeroable> Slots<T> {
+    pub fn zero(&mut self) {
+        let n = self.room();
+        unsafe("the n empty slots after len are n * size bytes, and all-zero bytes are a T (T: Zeroable)") {
+            slice.fill_raw(mem.at(self.p, self.len) as *mut u8, 0u8, n *% size_of::<T>());
+        }
+        self.len = self.room;
+    }
+}

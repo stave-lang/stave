@@ -1,0 +1,132 @@
+//~ STDOUT map_node_runs.stdout
+import std.atomic;
+import std.cmp;
+import std.io;
+import std.map;
+
+static SUM: atomic.U64 = atomic.U64.new(7);
+static LIVE: atomic.U64 = atomic.U64.new(0);
+static RAND: atomic.U64 = atomic.U64.new(88172645463325252);
+static WILD: atomic.Bool = atomic.Bool.new(false);
+
+fn mix(x: u64) {
+    let old = SUM.load();
+    SUM.store((old ^ x) *% 0x9E37_79B9_7F4A_7C15 +% (old >> 29));
+}
+
+fn next() -> u64 {
+    let mut x = RAND.load();
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    RAND.store(x);
+    return x;
+}
+
+struct Key { v: u64, tag: u64 }
+
+struct Val { v: u64 }
+
+fn key(v: u64, tag: u64) -> Key {
+    let _ = LIVE.fetch_add(1);
+    return Key.{ v: v, tag: tag };
+}
+
+fn val(v: u64) -> Val {
+    let _ = LIVE.fetch_add(1);
+    return Val.{ v: v };
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        mix(self.v *% 5 +% self.tag);
+        LIVE.store(LIVE.load() - 1);
+    }
+}
+
+impl Drop for Val {
+    fn drop(&mut self) {
+        mix(self.v +% 3);
+        LIVE.store(LIVE.load() - 1);
+    }
+}
+
+impl cmp.Ord for Key {
+    fn cmp(&self, other: &Self) -> cmp.Ordering {
+        mix(self.v *% 31 +% other.v);
+        mix(self.tag ^ other.tag);
+        if WILD.load() {
+            let r = next() % 32;
+            if r == 0 { return cmp.Ordering.Equal; }
+            return if r & 1 == 0 then cmp.Ordering.Less else cmp.Ordering.Greater;
+        }
+        return self.v.cmp(&other.v);
+    }
+}
+
+fn look(m: &map.BTreeMap<Key, Val>) {
+    m.for_each(fn(k: &Key, v: &Val) {
+        mix(k.v ^ k.tag);
+        mix(v.v);
+    });
+}
+
+fn run(what: &str, span: u64, steps: usize, lean: u64) {
+    {
+        let mut m = map.BTreeMap::<Key, Val>.new();
+        for i in 0..steps {
+            let r = next();
+            let k = (r >> 8) % span;
+            if (r & 255) < lean {
+                if r & 1024 == 0 {
+                    match m.insert(key(k, r), val(r)) {
+                        Option.Some(old) => { mix(old.v); }
+                        Option.None => { mix(1); }
+                    }
+                } else {
+                    match m.try_insert(key(k, r), val(r)) {
+                        Result.Ok(old) => { mix(if old.is_some() then 2 else 3); }
+                        Result.Err(_) => { mix(4); }
+                    }
+                }
+            } else {
+                match m.remove(&key(k, 0)) {
+                    Option.Some(old) => { mix(old.v ^ 5); }
+                    Option.None => { mix(6); }
+                }
+            }
+            if i % 97 == 0 { look(&m); }
+            match m.get_mut(&key(k / 2, 0)) {
+                Option.Some(v) => { v.v = v.v +% 1; }
+                Option.None => { mix(7); }
+            }
+            match m.get_with(fn(q: &Key) -> cmp.Ordering { return q.v.cmp(&k); }) {
+                Option.Some(v) => { mix(v.v); }
+                Option.None => { mix(8); }
+            }
+            if i % 2003 == 2002 { m.clear(); }
+        }
+        look(&m);
+        match m.first() {
+            Option.Some((k, v)) => { mix(k.v ^ v.v); }
+            Option.None => {}
+        }
+        match m.last() {
+            Option.Some((k, v)) => { mix(k.v ^ v.v); }
+            Option.None => {}
+        }
+        let n = m.len();
+        io.print(f"{what}: {n} entries\n");
+    }
+    let (s, l) = (SUM.load(), LIVE.load());
+    io.print(f"{what}: {s}, {l} left\n");
+}
+
+fn main() {
+    run("small", 40, 2000, 140);
+    run("middle", 400, 5000, 150);
+    run("large", 100000, 5000, 200);
+    WILD.store(true);
+    run("wild small", 400, 3000, 140);
+    run("wild large", 5000, 3000, 200);
+}

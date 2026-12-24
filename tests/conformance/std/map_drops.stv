@@ -3,12 +3,14 @@
 // clear, and scope-end Drop; plus try_* OOM paths leaving maps and keys/values untouched.
 
 import std.atomic;
+import std.cell;
 import std.cmp;
 import std.debug;
 import std.hash;
 import std.io;
 import std.map;
 import std.mem;
+import std.string;
 import std.vec;
 
 const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
@@ -195,6 +197,89 @@ fn test_btree_drops() {
     io.print("btree drops ok\n");
 }
 
+struct Mark {}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let _ = VAL_DROPS.fetch_add(1);
+    }
+}
+
+view struct Seq { id: u32, last: &cell.Cell<u64> }
+
+impl Drop for Seq {
+    fn drop(&mut self) {
+        self.last.set(self.last.get() *% 1000003 +% (self.id as u64));
+    }
+}
+
+fn test_unit_value_drops() {
+    let v0 = vd();
+    {
+        let mut hm = map.HashMap::<u32, Mark>.new();
+        for i in 0u32..20 { debug.assert(hm.insert(i, Mark.{}).is_none(), "fresh"); }
+        debug.assert(vd() == v0, "no drops on rehash");
+        let old = hm.insert(3, Mark.{});
+        debug.assert(old.is_some() && vd() == v0, "the old value comes back");
+        mem.drop(old);
+        debug.assert(vd() == v0 + 1, "old value");
+        mem.drop(hm.remove(&3));
+        debug.assert(vd() == v0 + 2, "removed value");
+        debug.assert(hm.remove(&3).is_none() && vd() == v0 + 2, "removed once");
+        hm.clear();
+        debug.assert(vd() == v0 + 21 && hm.is_empty(), "clear");
+        hm.clear();
+        debug.assert(vd() == v0 + 21, "clear of an empty map");
+        for i in 0u32..5 { let _ = hm.insert(i, Mark.{}); }
+    }
+    debug.assert(vd() == v0 + 26, "drop of the map");
+    io.print("unit value drops ok\n");
+}
+
+fn test_clear_order() {
+    let last = cell.Cell::<u64>.new(0);
+    let mut hm = map.HashMap::<u32, Seq>.new();
+    for i in 0u32..50 { let _ = hm.insert(i, Seq.{ id: i, last: &last }); }
+    let mut want: u64 = 0;
+    hm.for_each(fn(_k: &u32, s: &Seq) { want = want *% 1000003 +% (s.id as u64); });
+    hm.clear();
+    debug.assert(last.get() == want, "clear drops in the order of for_each");
+    last.set(0);
+    want = 0;
+    for i in 0u32..50 { let _ = hm.insert(i, Seq.{ id: i, last: &last }); }
+    hm.for_each(fn(_k: &u32, s: &Seq) { want = want *% 1000003 +% (s.id as u64); });
+    mem.drop(hm);
+    debug.assert(last.get() == want, "the map drops in the same order");
+    io.print("clear order ok\n");
+}
+
+fn test_swap_drops() {
+    let v0 = vd();
+    {
+        let mut a = DropVal.{ code: 1 };
+        let mut b = DropVal.{ code: 2 };
+        mem.swap(&mut a, &mut b);
+        debug.assert(a.code == 2 && b.code == 1 && vd() == v0, "swap drops nothing");
+        let mut s = string.String.from_str("a longer text than the other");
+        let mut t = string.String.from_str("short");
+        mem.swap(&mut s, &mut t);
+        debug.assert(s.as_str().eq("short") && t.as_str().eq("a longer text than the other"), "texts");
+        t.push_str("!");
+        debug.assert(t.len() == 29 && s.len() == 5, "each owns its text");
+        let mut x = Mark.{};
+        let mut y = Mark.{};
+        mem.swap(&mut x, &mut y);
+        debug.assert(vd() == v0, "swap of values of size 0 drops nothing");
+        let mut p = map.HashMap::<u32, DropVal>.new();
+        let mut q = map.HashMap::<u32, DropVal>.new();
+        let _ = p.insert(1, DropVal.{ code: 10 });
+        mem.swap(&mut p, &mut q);
+        debug.assert(p.is_empty() && q.get(&1).unwrap().code == 10 && vd() == v0, "maps");
+    }
+    debug.assert(vd() == v0 + 5, "each value once");
+    io.print("swap drops ok\n");
+}
+
 fn test_oom_paths() {
     let r1 = map.HashMap::<u32, u32>.try_with_capacity(USIZE_MAX);
     debug.assert(r1.is_err(), "try_with_capacity USIZE_MAX");
@@ -231,6 +316,9 @@ fn test_oom_paths() {
 fn main() -> i32 {
     test_hash_drops();
     test_btree_drops();
+    test_unit_value_drops();
+    test_clear_order();
+    test_swap_drops();
     test_oom_paths();
     return 0;
 }

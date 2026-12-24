@@ -1,0 +1,58 @@
+//~ STDOUT map_node_sizes.stdout
+import std.debug;
+import std.io;
+import std.map;
+
+fn check(m: &map.BTreeMap<u32, u32>, has: &[bool], len: usize) {
+    debug.assert(m.len() == len && m.is_empty() == (len == 0), "len");
+    let mut at: usize = 0;
+    let mut seen: usize = 0;
+    m.for_each(fn(k: &u32, v: &u32) {
+        let i = *k as usize;
+        while at < i {
+            debug.assert(!has[at], "an entry was passed over");
+            at = at + 1;
+        }
+        debug.assert(at == i && has[i] && *v == *k * 3, "an entry out of place");
+        at = at + 1;
+        seen = seen + 1;
+    });
+    debug.assert(seen == len, "entries walked");
+    match m.first() {
+        Option.Some((k, _)) => { debug.assert(has[*k as usize], "first"); }
+        Option.None => { debug.assert(len == 0, "no first"); }
+    }
+    match m.last() {
+        Option.Some((k, _)) => { debug.assert(has[*k as usize], "last"); }
+        Option.None => { debug.assert(len == 0, "no last"); }
+    }
+}
+
+fn fill_and_empty(n: usize, up: usize, down: usize) {
+    let mut has = [false; 78];
+    let mut m = map.BTreeMap::<u32, u32>.new();
+    check(&m, &has, 0);
+    for i in 0..n {
+        let k = (i * up + 3) % n;
+        has[k] = true;
+        debug.assert(m.insert(k as% u32, k as% u32 * 3).is_none(), "a new key");
+        check(&m, &has, i + 1);
+    }
+    for i in 0..n {
+        let k = (i * down + 1) % n;
+        has[k] = false;
+        debug.assert(m.remove(&(k as% u32)).unwrap() == k as% u32 * 3, "a known key");
+        debug.assert(m.remove(&(k as% u32)).is_none(), "a key removed twice");
+        check(&m, &has, n - i - 1);
+    }
+}
+
+fn main() {
+    for n in [0usize, 1, 11, 12, 77, 78] {
+        fill_and_empty(n, 1, 1);
+        fill_and_empty(n, n -% 1, 1);
+        fill_and_empty(n, 1, n -% 1);
+        fill_and_empty(n, 5, 25);
+        io.print(f"{n} entries\n");
+    }
+}

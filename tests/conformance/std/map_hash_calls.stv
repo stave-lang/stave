@@ -1,0 +1,63 @@
+//~ STDOUT map_hash_calls.stdout
+import std.atomic;
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+
+static HASHED: atomic.U64 = atomic.U64.new(0);
+static COMPARED: atomic.U64 = atomic.U64.new(0);
+static ONCE: atomic.U64 = atomic.U64.new(0);
+
+struct Key { id: u32 }
+
+impl cmp.Eq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let n = COMPARED.fetch_add(1);
+        if ONCE.load() == 1 { return n == 0; }
+        return self.id == other.id;
+    }
+}
+
+impl hash.Hash for Key {
+    fn hash(&self, h: &mut hash.Hasher) {
+        let _ = HASHED.fetch_add(1);
+        h.write_u32(self.id);
+    }
+}
+
+fn full() -> map.HashMap<Key, u64> {
+    let mut m = map.HashMap::<Key, u64>.with_capacity(6);
+    for i in 0u32..6 { let _ = m.insert(Key.{ id: i }, i as u64); }
+    debug.assert(m.len() == m.capacity(), "full");
+    HASHED.store(0);
+    COMPARED.store(0);
+    return m;
+}
+
+fn calls(what: &str) {
+    let (h, e) = (HASHED.swap(0), COMPARED.swap(0));
+    io.print(f"{what}: hashed {h}, compared {e}\n");
+}
+
+fn main() -> i32 {
+    let mut m = full();
+    debug.assert(m.insert(Key.{ id: 3 }, 30).unwrap() == 3, "insert replaces");
+    calls("insert over a value");
+    debug.assert(m.try_insert(Key.{ id: 3 }, 31).ok().unwrap().unwrap() == 30, "try_insert replaces");
+    calls("try_insert over a value");
+    debug.assert(m.try_insert(Key.{ id: 9 }, 9).ok().unwrap().is_none(), "a new key");
+    calls("try_insert that grows");
+
+    let mut n = full();
+    let room = n.capacity();
+    ONCE.store(1);
+    debug.assert(n.try_insert(Key.{ id: 4 }, 40).ok().unwrap().unwrap() == 4, "one answer decides");
+    debug.assert(n.len() == 6 && n.capacity() == room, "nothing was added");
+    ONCE.store(0);
+    calls("try_insert with an eq that changes its answer");
+    debug.assert(n.remove(&Key.{ id: 5 }).unwrap() == 5 && n.len() == 5, "removed");
+    calls("remove");
+    return 0;
+}

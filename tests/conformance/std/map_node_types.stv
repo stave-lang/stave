@@ -1,0 +1,74 @@
+//~ STDOUT map_node_types.stdout
+import std.cmp;
+import std.debug;
+import std.io;
+import std.map;
+
+struct Zero {}
+
+struct Wide { a: u32x4, b: u8 }
+
+trait Code {
+    fn make(x: u32) -> Self;
+    fn code(&self) -> u32;
+}
+
+impl Code for Zero {
+    fn make(_x: u32) -> Self { return Zero.{}; }
+    fn code(&self) -> u32 { return 0; }
+}
+
+impl Code for Wide {
+    fn make(x: u32) -> Self { return Wide.{ a: u32x4.splat(x), b: x as% u8 }; }
+    fn code(&self) -> u32 { return self.a.extract::<3>(); }
+}
+
+impl Code for u8 {
+    fn make(x: u32) -> Self { return x as% u8; }
+    fn code(&self) -> u32 { return *self as u32; }
+}
+
+impl Code for u32 {
+    fn make(x: u32) -> Self { return x; }
+    fn code(&self) -> u32 { return *self; }
+}
+
+impl cmp.Ord for Zero {
+    fn cmp(&self, _other: &Self) -> cmp.Ordering { return cmp.Ordering.Equal; }
+}
+
+impl cmp.Ord for Wide {
+    fn cmp(&self, other: &Self) -> cmp.Ordering { return self.b.cmp(&other.b); }
+}
+
+fn run<K: cmp.Ord + Code, V: Code>(what: &str) {
+    let mut m = map.BTreeMap::<K, V>.new();
+    for i in 0u32..200 {
+        let _ = m.insert(K.make((i * 77) % 200), V.make((i * 77) % 200));
+    }
+    let mut n: usize = 0;
+    let mut last: u32 = 0;
+    m.for_each(fn(k: &K, v: &V) {
+        debug.assert((k as *const K as usize) % align_of::<K>() == 0, "a key is aligned");
+        debug.assert((v as *const V as usize) % align_of::<V>() == 0, "a value is aligned");
+        debug.assert(n == 0 || k.code() > last, "in order");
+        debug.assert(v.code() == 0 || k.code() == 0 || v.code() == k.code(), "a value beside its key");
+        last = k.code();
+        n = n + 1;
+    });
+    debug.assert(n == m.len(), "all walked");
+    for i in 0u32..150 {
+        let _ = m.remove(&K.make((i * 31) % 200));
+    }
+    let left = m.len();
+    io.print(f"{what}: {n}, then {left}\n");
+}
+
+fn main() {
+    run::<u32, Zero>("no value");
+    run::<Zero, u32>("no key");
+    run::<Zero, Zero>("nothing");
+    run::<u8, Wide>("wide value");
+    run::<Wide, u8>("wide key");
+    run::<u8, u8>("bytes");
+}

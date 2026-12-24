@@ -79,7 +79,7 @@ unsafe("body is sound to call from several threads at once: its captures passed 
     unsafe("list holds only the handles scope_spawn put there in this call, none joined yet") { rt.scope_join(&mut list); }
 }
 
-pub fn par_for_mut<T: core.Send>(xs: &mut [T], body: fn(usize, &mut T)) {
+pub fn par_for_mut<T: core.Send + view>(xs: &mut [T], body: fn(usize, &mut T)) {
     let n = xs.len();
     let base = mem.slice_ptr_mut(xs) as usize;
     let size = mem.type_size::<T>();

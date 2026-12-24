@@ -1,0 +1,24 @@
+//~ STDOUT pair_alignment.stdout
+import std.arena;
+import std.io;
+import std.slots;
+import std.vec;
+
+struct Big { v: f32x4, w: f32x4 }
+
+impl Copy for Big {}
+
+fn big(x: f32) -> Big { return Big.{ v: f32x4.splat(x), w: f32x4.splat(x) }; }
+
+fn main() {
+    let al = align_of::<Big>();
+    let mut v = vec.Vec::<Big>.with_capacity(20);
+    for i in 0usize..5 { v.push(big(1.0)); }
+    v.append_with(10, fn(s: &mut slots.Slots<Big>) { s.fill(big(2.0)); });
+    let bad = (v.spare_ptr() as usize) % al;
+    let a = arena.Arena.new(1000);
+    let _ = a.alloc(1u8);
+    let p = a.alloc(big(3.0)) as *mut Big as usize % al;
+    let n = v.len();
+    io.print(f"align {al} vec {bad} arena {p} len {n}\n");
+}

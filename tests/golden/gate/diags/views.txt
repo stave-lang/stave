@@ -116,6 +116,13 @@ fnval_union.stv:12:5: error[E0501]: cannot assign to `y`: it has a live `&` borr
   fnval_union.stv:11:19: `&` borrow of `y` created here
   fnval_union.stv:13:12: borrow used later here
   fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/views/forget_neg.stv
+forget_neg.stv:11:9: error[E0412]: view of type `MutexGuard<u64, 1>` passed to `forget`
+  forget_neg.stv:11:9: view argument
+  fix: remove the `forget` call and let the view go out of scope
+forget_neg.stv:19:13: error[E0412]: view of type `Slots<u64>` passed to `forget`
+  forget_neg.stv:19:13: view argument
+  fix: remove the `forget` call and let the view go out of scope
 === conformance/views/from_neg_bound_dispatch.stv
 from_neg_bound_dispatch.stv:21:5: error[E0513]: cannot write into `t`: parameter `t` does not declare that it keeps a borrow of `x`
   from_neg_bound_dispatch.stv:21:5: write here
@@ -1682,6 +1689,32 @@ from_neg_sig.stv:52:11: error[E0807]: `main.store` cannot become a fn value: a p
 from_neg_sig.stv:56:29: error[E0514]: parameter `p` cannot have a `from` clause
   from_neg_sig.stv:56:29: `from` here
   fix: remove the `from` clause: only a `&mut` parameter whose pointee is a view declares what may be stored into it
+=== conformance/views/kernel_types_neg.stv
+kernel_types_neg.stv:6:23: error[E0803]: unsafe operation outside `unsafe(..)`
+  kernel_types_neg.stv:6:23: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+kernel_types_neg.stv:10:19: error[E0803]: unsafe operation outside `unsafe(..)`
+  kernel_types_neg.stv:10:19: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+kernel_types_neg.stv:14:26: error[E0106]: `b` is private to module `std.bytes`
+  kernel_types_neg.stv:14:26: private `b` used here
+  <ROOT>/std/bytes.stv:LL:CC: `b` declared here without `pub`
+  fix: mark `b` `pub` in `std.bytes`, or use it only inside `std.bytes`
+kernel_types_neg.stv:22:5: error[E0501]: cannot drop `b`: it has a live `&` borrow
+  kernel_types_neg.stv:22:5: drop here
+  kernel_types_neg.stv:21:27: `&` borrow of `b` created here
+  kernel_types_neg.stv:23:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+kernel_types_neg.stv:28:17: error[E0501]: cannot borrow `*v`: it has a live `&mut` borrow
+  kernel_types_neg.stv:28:17: borrow here
+  kernel_types_neg.stv:27:17: `&mut` borrow of `*v` created here
+  kernel_types_neg.stv:30:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+kernel_types_neg.stv:28:17: error[E0501]: cannot borrow mutably `*v`: it has a live `&mut` borrow
+  kernel_types_neg.stv:28:17: borrow mutably here
+  kernel_types_neg.stv:27:17: `&mut` borrow of `*v` created here
+  kernel_types_neg.stv:30:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
 === conformance/views/neg_e0410_fields.stv
 neg_e0410_fields.stv:7:19: error[E0410]: field `r` has reference or view type `&u32`, but `RefField` is not a view type
   neg_e0410_fields.stv:7:19: borrowed type in a non-view type

@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at slice_split_at_bounds.stv:8:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+import std.io;
+
+fn main() -> i32 {
+    let xs = [5u32, 6];
+    let (a, b) = xs[0..2].split_at(3);
+    let n = a.len() + b.len();
+    io.print(f"{n}\n");
+    return 0;
+}

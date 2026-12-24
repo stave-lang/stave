@@ -19,7 +19,6 @@ import tc_rows;
 import ir.types;
 import ir.umap;
 import prims.col;
-import prims.par;
 import prims.ragged;
 import prims.search;
 import std.idx;
@@ -479,19 +478,6 @@ fn scan_part(x: &Src, s: &mut Scan, out: &mut Part) {
     out.settled = s.rd.settled;
 }
 
-fn scan_parts(x: &Src, q: &par.Queue<Part>) {
-    let mut next = q.take();
-    if next.is_none() { return; }
-    let mut s = new_scan(x.ix.ds);
-    loop {
-        match next {
-            Option.Some((_, p)) => { scan_part(x, &mut s, p); }
-            Option.None => { return; }
-        }
-        next = q.take();
-    }
-}
-
 pub fn start_edges(g: &callgraph.Graph, tks: &[u8], ce: &mut CgExt) -> vec.Vec<u64> {
     let ne = g.to.len();
     ce.e_kind = col.filled(ne, EK_INDIRECT);
@@ -612,9 +598,7 @@ pub fn build_ext_jobs(g: &callgraph.Graph, ix: &inst.In, nty: &[u32], kn: &lw_kn
     if parts.len() == 1 {
         scan_part(&x, &mut new_scan(ix.ds), &mut parts.as_mut_slice()[0]);
     } else {
-        let n = par.workers(parts.len());
-        let q = par.Queue.new(parts.as_mut_slice());
-        thread.par_for(0, n, fn(_w: usize) { scan_parts(&x, &q); });
+        thread.par_for_mut(parts.as_mut_slice(), fn(_j: usize, p: &mut Part) { scan_part(&x, &mut new_scan(ix.ds), p); });
     }
 
     let mut ce = none();

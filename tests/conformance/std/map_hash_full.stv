@@ -1,0 +1,79 @@
+//~ STDOUT map_hash_full.stdout
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+
+fn full() -> map.HashMap<u32, u64> {
+    let mut m = map.HashMap::<u32, u64>.with_capacity(6);
+    for i in 0u32..6 { let _ = m.insert(i, i as u64); }
+    debug.assert(m.len() == m.capacity(), "full");
+    return m;
+}
+
+fn home(m: &map.HashMap<u32, u64>) -> usize {
+    return m.get(&3).unwrap() as *const u64 as usize;
+}
+
+fn present_key_keeps_the_table() {
+    let mut m = full();
+    let (cap, at) = (m.capacity(), home(&m));
+    for i in 0u32..6 {
+        match m.try_insert(i, 100 + i as u64) {
+            Result.Ok(old) => { debug.assert(old.unwrap() == i as u64, "try_insert returns the old value"); }
+            Result.Err(_) => { debug.assert(false, "a present key needs no room"); }
+        }
+        debug.assert(m.insert(i, 200 + i as u64).unwrap() == 100 + i as u64, "insert returns the old value");
+    }
+    debug.assert(m.capacity() == cap && home(&m) == at && m.len() == 6, "the table is the same block");
+    for i in 0u32..6 { debug.assert(*m.get(&i).unwrap() == 200 + i as u64, "replaced"); }
+    io.print("present key ok\n");
+}
+
+fn absent_key_grows_the_table() {
+    let mut m = full();
+    let cap = m.capacity();
+    debug.assert(m.try_insert(6, 6).ok().unwrap().is_none(), "try_insert of a new key");
+    debug.assert(m.capacity() > cap && m.len() == 7, "one growth");
+    let mut n = full();
+    debug.assert(n.insert(6, 6).is_none() && n.capacity() == m.capacity(), "insert grows alike");
+    for i in 0u32..7 {
+        debug.assert(*m.get(&i).unwrap() == i as u64 && *n.get(&i).unwrap() == i as u64, "all moved over");
+    }
+    io.print("absent key ok\n");
+}
+
+struct Loud { id: u32 }
+
+impl cmp.Eq for Loud {
+    fn eq(&self, other: &Self) -> bool { return self.id == other.id; }
+}
+
+impl hash.Hash for Loud {
+    fn hash(&self, h: &mut hash.Hasher) { h.write_u32(self.id); }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) { io.print(f"drop {self.id}\n"); }
+}
+
+fn full_table_drops_the_new_key() {
+    let mut m = map.HashMap::<Loud, u32>.with_capacity(6);
+    for i in 0u32..6 { let _ = m.insert(Loud.{ id: i }, i); }
+    debug.assert(m.try_insert(Loud.{ id: 4 }, 40).ok().unwrap().unwrap() == 4, "replaced");
+    io.print("replaced\n");
+    let k = Loud.{ id: 5 };
+    debug.assert(m.remove(&k).unwrap() == 5, "removed");
+    io.print("removed\n");
+    let mut seen = 0u32;
+    m.for_each(fn(k: &Loud, _v: &u32) { seen = seen | (1 << k.id); });
+    debug.assert(seen == 0b11111, "the rest is there");
+}
+
+fn main() -> i32 {
+    present_key_keeps_the_table();
+    absent_key_grows_the_table();
+    full_table_drops_the_new_key();
+    return 0;
+}

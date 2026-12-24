@@ -1,0 +1,52 @@
+//~ STDOUT map_hash_align.stdout
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+
+struct Wide { lanes: u32x4, n: u8 }
+struct Odd { a: u8, b: u8, c: u8 }
+struct Pair { hi: u32x4, id: u8 }
+
+impl cmp.Eq for Pair {
+    fn eq(&self, other: &Self) -> bool { return self.id == other.id; }
+}
+
+impl hash.Hash for Pair {
+    fn hash(&self, h: &mut hash.Hasher) { h.write_u8(self.id); }
+}
+
+fn fits<K: hash.Hash + cmp.Eq, V>(n: u32, key: fn(u32) -> K, val: fn(u32) -> V, is: fn(u32, &K, &V) -> bool) -> bool {
+    let mut m = map.HashMap::<K, V>.new();
+    for i in 0..n { let _ = m.insert(key(i), val(i)); }
+    let mut half: u32 = 0;
+    while half < n {
+        debug.assert(m.remove(&key(half)).is_some(), "remove");
+        half = half + 2;
+    }
+    let mut good = m.len() == (n / 2) as usize;
+    let mut sum: u32 = 0;
+    m.for_each(fn(k: &K, v: &V) {
+        let (ka, va) = (k as *const K as usize, v as *const V as usize);
+        good = good && ka % align_of::<K>() == 0 && va % align_of::<V>() == 0;
+        for i in 0..n {
+            if key(i).eq(k) {
+                sum = sum + i;
+                good = good && is(i, k, v);
+            }
+        }
+    });
+    return good && sum == (n / 2) * (n / 2);
+}
+
+fn main() -> i32 {
+    debug.assert(fits::<u8, u8>(200, fn(i: u32) -> u8 { return i as% u8; }, fn(i: u32) -> u8 { return (i * 7) as% u8; }, fn(i: u32, k: &u8, v: &u8) -> bool { return *k == i as% u8 && *v == (i * 7) as% u8; }), "2 bytes");
+    debug.assert(fits::<u8, u64>(60, fn(i: u32) -> u8 { return i as% u8; }, fn(i: u32) -> u64 { return (i as u64) << 33; }, fn(i: u32, _k: &u8, v: &u64) -> bool { return *v == (i as u64) << 33; }), "small key");
+    debug.assert(fits::<u64, u8>(60, fn(i: u32) -> u64 { return (i as u64) << 40; }, fn(i: u32) -> u8 { return i as% u8; }, fn(i: u32, _k: &u64, v: &u8) -> bool { return *v == i as% u8; }), "small value");
+    debug.assert(fits::<u16, Odd>(100, fn(i: u32) -> u16 { return i as% u16; }, fn(i: u32) -> Odd { return Odd.{ a: i as% u8, b: 5, c: 9 }; }, fn(i: u32, _k: &u16, v: &Odd) -> bool { return v.a == i as% u8 && v.b == 5 && v.c == 9; }), "3 bytes");
+    debug.assert(fits::<u8, Wide>(60, fn(i: u32) -> u8 { return i as% u8; }, fn(i: u32) -> Wide { return Wide.{ lanes: u32x4.splat(i), n: 3 }; }, fn(i: u32, _k: &u8, v: &Wide) -> bool { return (v.lanes == u32x4.splat(i)).to_bits() == 15 && v.n == 3; }), "vector value");
+    debug.assert(fits::<Pair, u8>(60, fn(i: u32) -> Pair { return Pair.{ hi: u32x4.splat(i + 1), id: i as% u8 }; }, fn(i: u32) -> u8 { return i as% u8; }, fn(i: u32, k: &Pair, v: &u8) -> bool { return (k.hi == u32x4.splat(i + 1)).to_bits() == 15 && *v == i as% u8; }), "vector key");
+    io.print("aligned ok\n");
+    return 0;
+}

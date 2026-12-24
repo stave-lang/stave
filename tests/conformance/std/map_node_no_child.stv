@@ -1,0 +1,10 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at map_node_no_child.stv:8:"
+import std.node;
+
+fn main() {
+    let mut n = node.Node::<u32, u32>.try_new(true);
+    n.put(0, 1, 2);
+    let c = n.kid(0);
+    let _ = c.len();
+}

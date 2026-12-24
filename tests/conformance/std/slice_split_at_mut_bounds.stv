@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at slice_split_at_mut_bounds.stv:8:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+import std.io;
+
+fn main() -> i32 {
+    let mut xs = [5u32, 6];
+    let (a, b) = xs[0..2].split_at_mut(3);
+    b[0] = 1;
+    let n = a.len() + b.len();
+    io.print(f"{n}\n");
+    return 0;
+}

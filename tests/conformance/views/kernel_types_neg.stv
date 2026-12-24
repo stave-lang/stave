@@ -1,0 +1,33 @@
+//~ CHECK-ONLY
+import std.bytes;
+import std.vec;
+
+fn counted_without_a_promise(v: &mut vec.Vec<u8>) {
+    let _ = v.room(8).took(8); //~ ERROR E0803
+}
+
+fn made_from_an_address(at: usize) {
+    let _ = bytes.room(Option.None, at as *mut u8, 8); //~ ERROR E0803
+}
+
+fn made_without_its_end(b: &[u8]) {
+    let _ = bytes.CStr.{ b: b }; //~ ERROR E0106
+}
+
+fn longer_than_its_bytes() -> usize {
+    let mut name: Option<bytes.CStr> = Option.None;
+    {
+        let b = [97u8, 0];
+        name = bytes.cstr(&b);
+    } //~ ERROR E0501
+    return name.unwrap().at();
+}
+
+fn two_rooms_of_one_vector(v: &mut vec.Vec<u8>) -> usize {
+    let mut a = v.room(4);
+    let mut b = v.room(4); //~ ERROR E0501
+    //~^ ERROR E0501
+    return a.at() as usize + b.at() as usize;
+}
+
+fn main() {}

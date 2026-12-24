@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds"
+import std.slots;
+import std.string;
+import std.vec;
+
+fn main() {
+    let mut a = vec.Vec::<string.String>.with_capacity(8);
+    a.append_by(8, fn(s: slots.Slots<string.String>) -> slots.Slots<string.String> {
+        let (_x, y0) = s.split(4);
+        let mut y = y0;
+        let _ = y.put(string.String.from_str("hi"));
+        return y;
+    });
+}

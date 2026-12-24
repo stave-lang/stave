@@ -57,3 +57,44 @@ test fn pieces_are_handed_out_once_and_stay_in_order() {
     let many = [37usize; 500];
     check(&many, 0, 16);
 }
+
+test fn every_size_and_every_number_of_workers() {
+    for n in 1usize..66 {
+        let sizes = [n, 0, 66 - n, 1, n];
+        for w in 1usize..17 { check(&sizes, n % 3, w); }
+    }
+}
+
+fn parts_of_bytes(size: usize, workers: usize) -> vec.Vec<u8> {
+    let count = 9usize;
+    let mut ends = vec.Vec::<usize>.new();
+    let mut fills = vec.Vec::<u8>.new();
+    for k in 0..count {
+        ends.push((k + 1) * size);
+        fills.push(k as% u8);
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let ps = pieces.Pieces.new(&mut out, ends.as_slice(), fills.as_slice());
+    thread.par_for(0, workers, fn(_w: usize) {
+        while true {
+            match ps.take() {
+                Option.Some(q) => {
+                    let mut p = q;
+                    let at = p.index;
+                    let xs = p.as_mut_slice();
+                    for i in 0..xs.len() { xs[i] = xs[i] +% ((at * 31 + i) as% u8); }
+                }
+                Option.None => { break; }
+            }
+        }
+    });
+    ps.finish();
+    return out;
+}
+
+test fn bytes_are_the_same_with_any_number_of_workers() {
+    for n in 1usize..66 {
+        let one = parts_of_bytes(n, 1);
+        for w in 2usize..17 { debug.assert(parts_of_bytes(n, w).as_slice().eq(one.as_slice()), "the workers do not change the result"); }
+    }
+}

@@ -1,0 +1,43 @@
+//~ STDOUT bytes_room_counts.stdout
+import std.bytes;
+import std.io;
+import std.vec;
+
+fn stand_in(at: *mut u8, n: usize, answer: isize, b: u8) -> isize {
+    for i in 0..n {
+        if (i as% isize) < answer { unsafe("the room lent n bytes from at") { *((at as usize + i) as *mut u8) = b; } }
+    }
+    return answer;
+}
+
+fn fill(r: &mut bytes.Room, answer: isize, b: u8) {
+    let (p, n) = (r.at(), r.left());
+    let k = unsafe("stand_in wrote as many bytes as it answers") r.took(stand_in(p, n, answer, b));
+    let (left, got) = (r.left(), r.got());
+    io.print(f"{k}: left {left}, got {got}\n");
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u8>.with_capacity(8);
+    v.push(1);
+    {
+        let mut r = v.room(6);
+        fill(&mut r, 0, 9);
+        fill(&mut r, -4, 9);
+        fill(&mut r, 2, 7);
+        fill(&mut r, -9223372036854775808, 9);
+        fill(&mut r, 4, 8);
+        fill(&mut r, 0, 9);
+    }
+    let n = v.len();
+    let (a, b, c) = (v[0], v[2], v[6]);
+    io.print(f"{n}: {a} {b} {c}\n");
+    let mut none = [0u8; 0];
+    let mut e = bytes.over(&mut none);
+    fill(&mut e, 0, 9);
+    let mut one = [5u8; 1];
+    fill(&mut bytes.over(&mut one), 1, 6);
+    let x = one[0];
+    io.print(f"{x}\n");
+    return 0;
+}

@@ -1,0 +1,29 @@
+//~ STDOUT slots_fill_with.stdout
+//~ EXIT 0
+import std.io;
+import std.slots;
+import std.string;
+import std.vec;
+
+pub fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(6);
+    v.append_with(6, fn(s: &mut slots.Slots<u64>) {
+        let _ = s.put(100);
+        s.fill_with(fn(i: usize) -> u64 { return (i * i) as u64; });
+        let left = s.room();
+        s.fill_with(fn(i: usize) -> u64 { return 7; });
+        io.print(f"room {left}\n");
+    });
+    for x in v.as_slice() {
+        let k = *x;
+        io.print(f"{k} ");
+    }
+    let mut names = vec.Vec::<string.String>.with_capacity(3);
+    names.append_with(3, fn(s: &mut slots.Slots<string.String>) {
+        s.fill_with(fn(i: usize) -> string.String { return string.String.from_str(f"n{i}"); });
+    });
+    for x in names.as_slice() { io.print(x.as_str()); }
+    let n = v.len() + names.len();
+    io.print(f"\n{n}\n");
+    return 0;
+}

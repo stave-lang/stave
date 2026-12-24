@@ -1,0 +1,70 @@
+//~ STDOUT vec_growth_sizes.stdout
+//~ EXIT 0
+import std.core;
+import std.io;
+import std.vec;
+
+fn table<T: core.Copy>(name: &str, x: T, n: usize) {
+    let mut v = vec.Vec::<T>.new();
+    let mut last = v.capacity();
+    io.print(name);
+    for i in 0..n {
+        v.push(x);
+        if v.capacity() != last {
+            last = v.capacity();
+            let at = v.len();
+            io.print(f" {at}:{last}");
+        }
+    }
+    let mut a = vec.Vec::<T>.with_capacity(3);
+    a.push(x);
+    a.reserve(9);
+    let mut b = vec.Vec::<T>.new();
+    b.resize(5, x);
+    let mut c = vec.Vec::<T>.new();
+    let _ = c.try_reserve(7);
+    let mut d = vec.Vec::<T>.new();
+    d.extend_from_slice(b.as_slice());
+    let ca = a.capacity();
+    let cb = b.capacity();
+    let cc = c.capacity();
+    let cd = d.capacity();
+    io.print(f" | {ca} {cb} {cc} {cd}\n");
+}
+
+struct S3 {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+impl core.Copy for S3 {}
+
+struct S24 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+impl core.Copy for S24 {}
+
+struct S1025 {
+    a: [u8; 1025],
+}
+
+impl core.Copy for S1025 {}
+
+struct Empty {}
+
+impl core.Copy for Empty {}
+
+pub fn main() -> i32 {
+    table::<u8>("1", 1, 5000);
+    table::<u16>("2", 1, 5000);
+    table::<S3>("3", S3.{ a: 1, b: 2, c: 3 }, 5000);
+    table::<u64>("8", 1, 5000);
+    table::<S24>("24", S24.{ a: 1, b: 2, c: 3 }, 5000);
+    table::<S1025>("1025", S1025.{ a: [3; 1025] }, 100);
+    table::<Empty>("0", Empty.{}, 100);
+    return 0;
+}

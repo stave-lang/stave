@@ -1,0 +1,33 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds"
+import std.mem;
+import std.slots;
+import std.vec;
+
+fn mk() -> vec.Vec<u64> { return vec.Vec::<u64>.with_capacity(4); }
+
+fn main() {
+    let mut a = mk();
+    let mut b = mk();
+    let mut hold = vec.Vec::<vec.Vec<u64>>.new();
+    for _k in 0usize..64 {
+        if (a.spare_ptr() as usize) + 32 == (b.spare_ptr() as usize) { break; }
+        hold.push(mem.replace(&mut a, mk()));
+        hold.push(mem.replace(&mut b, mk()));
+        if (a.spare_ptr() as usize) > (b.spare_ptr() as usize) { mem.swap(&mut a, &mut b); }
+    }
+    a.append_by(4, fn(sa0: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (e, sa) = sa0.split(0);
+        let mut oa: Option<slots.Slots<u64>> = Option.Some(sa);
+        b.append_by(4, fn(sb0: slots.Slots<u64>) -> slots.Slots<u64> {
+            let (f, sb) = sb0.split(0);
+            let mut x = mem.replace(&mut oa, Option.None).unwrap();
+            let mut y = sb;
+            x.fill(1);
+            y.fill(2);
+            let all = x.join(y).filled();
+            return f;
+        });
+        return e;
+    });
+}
