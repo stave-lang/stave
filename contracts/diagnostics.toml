@@ -1976,7 +1976,7 @@ fix = { description = "give each call its own element through `thread.par_for_mu
 code = "E0803"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "unsafe operation outside `unsafe(..)`: a raw-pointer dereference, `read`, `write`, or `write_stream`, `fence_stream()`, a call of an `unsafe` fn or `extern` import, or any use (read, write, borrow) of a `static mut`"
+rule = "unsafe operation outside `unsafe(..)`: a raw-pointer dereference, `read`, `write`, or `write_stream`, `fence_stream()`, a call of an `unsafe` fn or `extern` import, or any use (read, write, borrow) of a `static mut`. Not one: the address of a place, `&P as *const T` or `&mut P as *mut T` with `P` a `*p` or a `static mut` followed by fields, tuple positions, and array indices; a call of an import whose `without` lists `unsafe`, or of an intrinsic without a precondition"
 message = "unsafe operation outside `unsafe(..)`"
 labels = [{ at = "primary", text = "unsafe operation" }]
 fix = { description = "wrap it in `unsafe(\"<obligation>\") {{ ... }}`, or `unsafe(\"<obligation>\") expr` in a value position" }
@@ -2029,7 +2029,7 @@ fix = { description = "pass a closure literal or a fn item directly to {callee}"
 code = "E0807"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing). A `dispatch` arm target is named as a value too: every case but `param-from` (the dispatch has the arm's clauses) applies to it"
+rule = "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `import`: a fn of an `extern` import block used as a fn value (the same, and its call may need `unsafe`). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing). A `dispatch` arm target is named as a value too: every case but `param-from` (the dispatch has the arm's clauses) applies to it"
 holes = { name = "path" }
 message = "unsafe fn `{name}` cannot become a fn value"
 labels = [{ at = "primary", text = "unsafe fn used as a fn value" }]
@@ -2044,6 +2044,11 @@ fix = { description = "call `{name}` directly with a closure literal or fn item"
 message = "`extern \"C\"` export `{name}` cannot become a fn value"
 labels = [{ at = "primary", text = "C-ABI fn used as a fn value" }]
 fix = { description = "call `{name}` directly, or wrap the call in a closure" }
+
+[diag.cases.import]
+message = "the import `{name}` cannot become a fn value"
+labels = [{ at = "primary", text = "import used as a fn value" }]
+fix = { description = "wrap the call in a fn or a closure, with its own `unsafe(\"..\")` where the call needs one" }
 
 [diag.cases.param-from]
 message = "`{name}` cannot become a fn value: a parameter of it has a `from` clause, and a call through a fn value stores nothing"
@@ -2159,6 +2164,15 @@ holes = { name = "name" }
 message = "the export `{name}` returns `never`, but a failed call of a library returns to its caller"
 labels = [{ at = "primary", text = "export with return type `never`" }]
 fix = { description = "give `{name}` another return type, and return to the host" }
+
+[[diag]]
+code = "E0816"
+severity = "warning"
+area = "threads-unsafe-ffi"
+rule = "an `unsafe(..)` block or expression that holds no unsafe operation (E0803). Reported when every check up to the borrow check has passed; an error of a later check (effects, contracts) stands beside it. Not reported where the checker can not tell: a call into a package chosen per target, a value of a GPU memory type inside; nor in `std` and the runtimes, except for a root package in their directory"
+message = "this `unsafe(..)` holds no unsafe operation"
+labels = [{ at = "primary", text = "obligation with nothing to justify" }]
+fix = { description = "remove the marker and its obligation" }
 
 [[diag]]
 code = "E0901"

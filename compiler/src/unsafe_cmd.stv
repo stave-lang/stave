@@ -1,0 +1,2113 @@
+import diag_out;
+import files;
+import fmt_cmd;
+import generated.terminals;
+import lex;
+import loops_cmd;
+import paths;
+import pretty;
+import text;
+import ir.bytes;
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.vec;
+
+const NONE: u32 = 0xffff_ffff;
+
+pub const M_BLOCK: u8 = 0;
+pub const M_EXPR: u8 = 1;
+pub const M_FN: u8 = 2;
+pub const M_IMPL: u8 = 3;
+pub const M_TRAIT: u8 = 4;
+pub const M_EXTERN: u8 = 5;
+
+const W_OK: u8 = 0;
+const W_NO_TEXT: u8 = 1;
+const W_UNKNOWN: u8 = 2;
+const W_NOT_LISTED: u8 = 3;
+const W_NO_FILE: u8 = 4;
+const W_NO_DEFAULT: u8 = 5;
+
+const T_TEXT: u8 = 0;
+const T_POINTER: u8 = 1;
+const T_NUMBER: u8 = 2;
+const T_INDEX: u8 = 3;
+const T_FIELD: u8 = 4;
+
+const WAY_NUMBER: u8 = 0;
+const WAY_INDEX: u8 = 1;
+const WAY_MAKES: u8 = 2;
+
+const MAX_PASSES: u32 = 16;
+const MAX_ALIASES: usize = 64;
+
+pub struct Mark {
+    pub tok: u32,
+    pub kind: u8,
+    pub fun: u32,
+    pub owner: u32,
+    pub lines: u32,
+    pub prim: u32,
+    pub why: u8,
+    text: u32,
+    lo: u32,
+    hi: u32,
+}
+
+struct Param {
+    name: u32,
+    ty: u32,
+    myself: bool,
+    int: bool,
+    raw: bool,
+    lent: bool,
+    seen_at: u32,
+}
+
+struct Func {
+    name: u32,
+    owner: u32,
+    p_lo: u32,
+    p_hi: u32,
+    b_lo: u32,
+    b_hi: u32,
+    asks: bool,
+    outer: bool,
+    probe: bool,
+    trust: u64,
+    gives: u64,
+    loose: u64,
+    makes: u64,
+    points: bool,
+}
+
+struct Field {
+    owner: u32,
+    name: u32,
+    addr: bool,
+}
+
+pub struct Unit {
+    pub name: string.String,
+    pub marks: vec.Vec<Mark>,
+    pub code_lines: usize,
+    pub bad_at: u32,
+    pub bad_code: u16,
+    stem: string.String,
+    src: vec.Vec<u8>,
+    kind: vec.Vec<u8>,
+    start: vec.Vec<u32>,
+    mate: vec.Vec<u32>,
+    funcs: vec.Vec<Func>,
+    params: vec.Vec<Param>,
+    fields: vec.Vec<Field>,
+    open: vec.Vec<Field>,
+    aliases: vec.Vec<u32>,
+    hot: vec.Vec<u32>,
+}
+
+struct Name {
+    base: u32,
+    field: u32,
+    star: bool,
+}
+
+impl Name {
+    fn plain(t: u32) -> Name {
+        return Name.{ base: t, field: NONE, star: false };
+    }
+}
+
+impl Unit {
+    fn ntok(&self) -> usize {
+        return self.kind.len();
+    }
+
+    fn at(&self, i: usize) -> u8 {
+        return if i < self.kind.len() then self.kind.as_slice()[i] else terminals.T_EOF;
+    }
+
+    fn before(&self, i: usize, back: usize) -> u8 {
+        return if i >= back then self.at(i - back) else terminals.T_EOF;
+    }
+
+    fn word(&self, i: usize) -> &[u8] from self {
+        let s = self.src.as_slice();
+        if i >= self.start.len() { return &s[0..0]; }
+        let a = self.start.as_slice()[i] as usize;
+        return &s[a..lex.ident_end(s, a)];
+    }
+
+    fn mate_of(&self, i: usize) -> usize {
+        return self.mate.as_slice()[i] as usize;
+    }
+
+    fn quoted(&self, i: usize) -> &[u8] from self {
+        let s = self.src.as_slice();
+        if i >= self.start.len() { return &s[0..0]; }
+        let a = self.start.as_slice()[i] as usize + 1;
+        let mut e = a;
+        while e < s.len() && s[e] != 34 && s[e] != 10 {
+            e = if s[e] == 92 && e + 1 < s.len() then e + 2 else e + 1;
+        }
+        if e > s.len() { e = s.len(); }
+        return if a <= e then &s[a..e] else &s[0..0];
+    }
+
+    pub fn text_of(&self, m: &Mark) -> &[u8] from self {
+        return if m.text == NONE then &self.src.as_slice()[0..0] else self.quoted(m.text as usize);
+    }
+
+    pub fn position(&self, tok: u32) -> (u32, u32) {
+        let s = self.src.as_slice();
+        let off = if (tok as usize) < self.start.len() then self.start.as_slice()[tok as usize] as usize else s.len();
+        let mut line: u32 = 1;
+        let mut from_at: usize = 0;
+        for i in 0..off {
+            if s[i] == 10 {
+                line = line + 1;
+                from_at = i + 1;
+            }
+        }
+        return (line, (off - from_at) as% u32 + 1);
+    }
+
+    fn rows_between(&self, a: usize, b: usize) -> u32 {
+        let s = self.src.as_slice();
+        let hi = self.start.as_slice()[b] as usize;
+        let mut n: u32 = 1;
+        for i in self.start.as_slice()[a] as usize..hi {
+            if s[i] == 10 { n = n + 1; }
+        }
+        return n;
+    }
+
+    fn same(&self, a: u32, b: u32) -> bool {
+        return a != NONE && b != NONE && text.eq(self.word(a as usize), self.word(b as usize));
+    }
+
+    pub fn fn_name(&self, m: &Mark) -> string.String {
+        let mut out = vec.Vec::<u8>.new();
+        if m.fun != NONE && (m.fun as usize) < self.funcs.len() {
+            let f = self.funcs.get_ref(m.fun as usize);
+            self.put_name(f, &mut out);
+        } else if m.owner != NONE {
+            out.extend_from_slice(self.word(m.owner as usize));
+        }
+        return text.string_of(out.as_slice());
+    }
+
+    fn put_name(&self, f: &Func, out: &mut vec.Vec<u8>) {
+        if f.owner != NONE {
+            out.extend_from_slice(self.word(f.owner as usize));
+            out.push(46);
+        }
+        out.extend_from_slice(self.word(f.name as usize));
+    }
+
+    fn after_angles(&self, i: usize) -> usize {
+        let mut d: usize = 0;
+        let mut k = i;
+        while k < self.ntok() {
+            let t = self.at(k);
+            if t == terminals.T_LT { d = d + 1; }
+            if t == terminals.T_GT { d = d -| 1; }
+            if t == terminals.T_GT_GT { d = d -| 2; }
+            if t == terminals.T_SEMI || t == terminals.T_EOF { return k; }
+            k = if pretty.is_opener(t) then self.mate_of(k) + 1 else k + 1;
+            if d == 0 { return k; }
+        }
+        return k;
+    }
+
+    fn before_angles(&self, i: usize) -> usize {
+        let mut d: usize = 0;
+        let mut k = i;
+        loop {
+            let t = self.at(k);
+            if t == terminals.T_GT { d = d + 1; }
+            if t == terminals.T_GT_GT { d = d + 2; }
+            if t == terminals.T_LT { d = d -| 1; }
+            if k == 0 { return 0; }
+            k = if pretty.is_closer(t) && self.mate_of(k) > 0 && self.mate_of(k) < k then self.mate_of(k) - 1 else k - 1;
+            if d == 0 { break; }
+        }
+        if self.at(k) == terminals.T_COLON_COLON && k > 0 { k = k - 1; }
+        return k;
+    }
+
+    fn item_end(&self, i: usize, hi: usize, types: bool) -> usize {
+        let mut k = i;
+        while k < hi {
+            let t = self.at(k);
+            if t == terminals.T_COMMA { return k; }
+            if t == terminals.T_LT && (types || self.before(k, 1) == terminals.T_COLON_COLON) {
+                k = self.after_angles(k);
+                continue;
+            }
+            k = if pretty.is_opener(t) then self.mate_of(k) + 1 else k + 1;
+        }
+        return hi;
+    }
+
+    fn upto(&self, i: usize, hi: usize, a: u8, b: u8) -> usize {
+        let mut k = i;
+        while k < hi {
+            let t = self.at(k);
+            if t == a || t == b { return k; }
+            k = if pretty.is_opener(t) then self.mate_of(k) + 1 else k + 1;
+        }
+        return hi;
+    }
+
+    fn type_name(&self, i: usize, hi: usize) -> u32 {
+        let mut k = i;
+        while k < hi && (self.at(k) == terminals.T_AMP || self.at(k) == terminals.T_KW_MUT) { k = k + 1; }
+        if self.at(k) == terminals.T_KW_SELF_TYPE { return k as% u32; }
+        let mut last = NONE;
+        while k < hi && self.at(k) == terminals.T_IDENT {
+            last = k as% u32;
+            if self.at(k + 1) != terminals.T_DOT { break; }
+            k = k + 2;
+        }
+        return last;
+    }
+
+    fn head_of(&self, i: usize) -> (u32, usize) {
+        let mut k = i + 1;
+        if self.at(k) == terminals.T_LT { k = self.after_angles(k); }
+        let mut from_at = k;
+        while k < self.ntok() {
+            let t = self.at(k);
+            if t == terminals.T_L_BRACE || t == terminals.T_SEMI || t == terminals.T_EOF { break; }
+            if t == terminals.T_KW_FOR { from_at = k + 1; }
+            k = if pretty.is_opener(t) then self.mate_of(k) + 1 else k + 1;
+        }
+        return (self.type_name(from_at, k), k);
+    }
+
+    fn alias(&self, i: usize) -> (usize, usize) {
+        if self.at(i) != terminals.T_IDENT || self.before(i, 1) == terminals.T_DOT || self.at(i + 1) == terminals.T_DOT { return (0, 0); }
+        for k in 0..self.aliases.len() {
+            let a = self.aliases[k] as usize;
+            if a == i || !text.eq(self.word(a), self.word(i)) { continue; }
+            let eq = self.upto(a + 1, self.ntok(), terminals.T_EQ, terminals.T_SEMI);
+            return (eq + 1, self.upto(eq, self.ntok(), terminals.T_SEMI, terminals.T_SEMI));
+        }
+        return (0, 0);
+    }
+
+    fn is_int_type(&self, i: usize, hi: usize) -> bool {
+        let (mut a, mut b) = (i, hi);
+        for _step in 0..MAX_PASSES {
+            while a < b && (self.at(a) == terminals.T_AMP || self.at(a) == terminals.T_KW_MUT) { a = a + 1; }
+            if a + 1 != b || self.at(a) != terminals.T_IDENT { return false; }
+            if int_name(self.word(a)) { return true; }
+            let (x, y) = self.alias(a);
+            a = x;
+            b = y;
+        }
+        return false;
+    }
+
+    fn holds_int(&self, i: usize, hi: usize) -> bool {
+        if self.is_int_type(i, hi) { return true; }
+        if hi < i + 4 || self.at(hi - 1) != terminals.T_GT || self.at(hi - 3) != terminals.T_LT { return false; }
+        return text.eq_str(self.word(hi - 4), "Cell") && self.is_int_type(hi - 2, hi - 1);
+    }
+
+    fn has_raw(&self, i: usize, hi: usize) -> bool {
+        let mut todo = vec.Vec::<(usize, usize)>.new();
+        todo.push((i, hi));
+        let mut at: usize = 0;
+        while at < todo.len() && at < MAX_ALIASES {
+            let (a, b) = todo[at];
+            if self.raw_within(a, b, &mut todo) { return true; }
+            at = at + 1;
+        }
+        return false;
+    }
+
+    fn raw_within(&self, i: usize, hi: usize, todo: &mut vec.Vec<(usize, usize)>) -> bool {
+        let mut k = i;
+        while k < hi {
+            let t = self.at(k);
+            if t == terminals.T_KW_FN && self.at(k + 1) == terminals.T_L_PAREN {
+                k = self.mate_of(k + 1) + 1;
+                continue;
+            }
+            if t == terminals.T_STAR && (self.at(k + 1) == terminals.T_KW_MUT || self.at(k + 1) == terminals.T_KW_CONST) { return true; }
+            let (a, b) = self.alias(k);
+            if a < b { todo.push((a, b)); }
+            k = k + 1;
+        }
+        return false;
+    }
+
+    fn pair_up(&mut self) {
+        let n = self.ntok();
+        let last = if n == 0 then 0u32 else (n - 1) as% u32;
+        let mut mate = vec.Vec::<u32>.filled(n, last);
+        let mut open = vec.Vec::<u32>.new();
+        for i in 0..n {
+            let t = self.at(i);
+            if pretty.is_opener(t) {
+                open.push(i as% u32);
+            } else if pretty.is_closer(t) {
+                match open.pop() {
+                    Option.Some(o) => {
+                        mate[o as usize] = i as% u32;
+                        mate[i] = o;
+                    }
+                    Option.None => { mate[i] = i as% u32; }
+                }
+            }
+        }
+        self.mate = mate;
+    }
+
+    fn read_struct(&mut self, i: usize) {
+        let owner = (i + 1) as% u32;
+        let open = self.upto(i + 2, self.ntok(), terminals.T_L_BRACE, terminals.T_SEMI);
+        if self.at(open) != terminals.T_L_BRACE { return; }
+        let hi = self.mate_of(open);
+        let mut k = open + 1;
+        while k < hi {
+            let e = self.item_end(k, hi, true);
+            let f = if self.at(k) == terminals.T_KW_PUB then k + 1 else k;
+            if self.at(f + 1) == terminals.T_COLON && self.holds_int(f + 2, e) {
+                self.fields.push(Field.{ owner: owner, name: f as% u32, addr: false });
+            }
+            if f > k && self.before(i, 1) != terminals.T_KW_VIEW && self.at(f + 1) == terminals.T_COLON && self.has_raw(f + 2, e) {
+                self.open.push(Field.{ owner: owner, name: f as% u32, addr: true });
+            }
+            k = e + 1;
+        }
+    }
+
+    fn read_params(&mut self, open: usize) {
+        let hi = self.mate_of(open);
+        let mut k = open + 1;
+        while k < hi {
+            let e = self.item_end(k, hi, true);
+            let mut p = Param.{ name: k as% u32, ty: NONE, myself: false, int: false, raw: false, lent: false, seen_at: NONE };
+            if self.at(k + 1) == terminals.T_COLON {
+                let ty_end = self.upto(k + 2, e, terminals.T_KW_FROM, terminals.T_KW_FROM);
+                p.ty = self.type_name(k + 2, ty_end);
+                p.int = self.is_int_type(k + 2, ty_end);
+                p.lent = self.at(k + 2) == terminals.T_AMP;
+                p.raw = self.has_raw(k + 2, ty_end);
+            } else {
+                for j in k..e {
+                    if self.at(j) == terminals.T_KW_SELF && !p.myself {
+                        p.myself = true;
+                        p.name = j as% u32;
+                    }
+                }
+            }
+            self.params.push(p);
+            k = e + 1;
+        }
+    }
+
+    fn read_fn(&mut self, i: usize, owner: u32, outer: bool) {
+        let mut k = i + 2;
+        if self.at(k) == terminals.T_LT { k = self.after_angles(k); }
+        if self.at(k) != terminals.T_L_PAREN { return; }
+        let p_lo = self.params.len() as% u32;
+        self.read_params(k);
+        let body = self.upto(self.mate_of(k) + 1, self.ntok(), terminals.T_L_BRACE, terminals.T_SEMI);
+        let has = self.at(body) == terminals.T_L_BRACE;
+        let mut b = i;
+        let mut probe = false;
+        while b > 0 {
+            let t = self.at(b - 1);
+            if t == terminals.T_KW_TEST { probe = true; }
+            if t == terminals.T_STR_LIT && self.before(b, 2) == terminals.T_KW_EXTERN {
+                b = b - 2;
+                continue;
+            }
+            if t != terminals.T_KW_PUB && t != terminals.T_KW_REC && t != terminals.T_KW_DISPATCH && t != terminals.T_KW_TEST { break; }
+            b = b - 1;
+        }
+        let mut trust: u64 = 0;
+        let mut free = false;
+        for j in self.mate_of(k)..body {
+            if self.at(j) == terminals.T_KW_UNSAFE { free = true; }
+        }
+        if outer && free {
+            for j in p_lo as usize..self.params.len() {
+                if self.params.get_ref(j).raw && j - (p_lo as usize) < 64 { trust = trust | (1u64 << ((j - p_lo as usize) as u64)); }
+            }
+        }
+        if trust != 0 { self.hot.push(self.funcs.len() as% u32); }
+        let asks = self.before(b, 1) == terminals.T_R_PAREN && self.before(b, 2) == terminals.T_STR_LIT && self.before(b, 4) == terminals.T_KW_UNSAFE;
+        self.funcs.push(Func.{
+            name: (i + 1) as% u32,
+            owner: owner,
+            p_lo: p_lo,
+            p_hi: self.params.len() as% u32,
+            b_lo: body as% u32,
+            b_hi: if has then self.mate_of(body) as% u32 else body as% u32,
+            asks: asks,
+            outer: outer,
+            probe: probe,
+            trust: trust,
+            gives: 0,
+            loose: 0,
+            makes: 0,
+            points: self.has_raw(self.mate_of(k) + 1, body),
+        });
+    }
+
+    fn expr_end(&self, i: usize) -> usize {
+        let mut k = i;
+        let mut last = i;
+        while k < self.ntok() {
+            let t = self.at(k);
+            if t == terminals.T_SEMI || t == terminals.T_COMMA || pretty.is_closer(t) || t == terminals.T_EOF { break; }
+            if t == terminals.T_L_BRACE && k > i { break; }
+            last = if pretty.is_opener(t) then self.mate_of(k) else k;
+            k = last + 1;
+        }
+        return last;
+    }
+
+    fn read_mark(&mut self, i: usize, inside: u32) {
+        let mut m = Mark.{ tok: i as% u32, kind: M_EXPR, fun: inside, owner: NONE, lines: 1, prim: NONE, why: W_OK, text: NONE, lo: 0, hi: 0 };
+        let mut j = i + 1;
+        if self.at(j) == terminals.T_L_PAREN {
+            if self.at(j + 1) == terminals.T_STR_LIT && self.at(j + 2) == terminals.T_R_PAREN {
+                m.text = (j + 1) as% u32;
+            } else {
+                m.why = W_NO_TEXT;
+            }
+            j = self.mate_of(j) + 1;
+        } else {
+            m.why = W_NO_TEXT;
+        }
+        m.lo = j as% u32;
+        if self.at(j) == terminals.T_L_BRACE {
+            m.kind = M_BLOCK;
+            m.hi = self.mate_of(j) as% u32;
+            m.lines = self.rows_between(i, m.hi as usize);
+        } else {
+            let mut k = j;
+            while self.at(k) == terminals.T_KW_PUB || self.at(k) == terminals.T_KW_REC || self.at(k) == terminals.T_KW_DISPATCH { k = k + 1; }
+            if self.at(k) == terminals.T_KW_EXTERN {
+                k = if self.at(k + 1) == terminals.T_STR_LIT then k + 2 else k + 1;
+                if self.at(k) == terminals.T_L_BRACE { m.kind = M_EXTERN; }
+            }
+            if self.at(k) == terminals.T_KW_FN && self.at(k + 1) == terminals.T_IDENT {
+                m.kind = M_FN;
+                m.fun = self.funcs.len() as% u32;
+            } else if self.at(k) == terminals.T_KW_IMPL || self.at(k) == terminals.T_KW_TRAIT {
+                m.kind = if self.at(k) == terminals.T_KW_IMPL then M_IMPL else M_TRAIT;
+                let (owner, _) = self.head_of(k);
+                m.owner = owner;
+            }
+            if m.kind == M_EXPR { m.hi = self.expr_end(j) as% u32; }
+        }
+        self.marks.push(m);
+    }
+
+    fn read_items(&mut self) {
+        let n = self.ntok();
+        for i in 0..n {
+            if self.at(i) == terminals.T_KW_TYPE && self.at(i + 1) == terminals.T_IDENT { self.aliases.push((i + 1) as% u32); }
+        }
+        let mut owner = NONE;
+        let mut owner_end: usize = 0;
+        let mut ext_end: usize = 0;
+        let mut inside = NONE;
+        let mut inside_end: usize = 0;
+        for i in 0..n {
+            if i > owner_end { owner = NONE; }
+            if i > inside_end { inside = NONE; }
+            let t = self.at(i);
+            if t == terminals.T_KW_UNSAFE {
+                if self.at(i + 1) != terminals.T_COMMA && self.at(i + 1) != terminals.T_R_PAREN { self.read_mark(i, inside); }
+            } else if inside == NONE && (t == terminals.T_KW_IMPL || t == terminals.T_KW_TRAIT) {
+                let (o, open) = self.head_of(i);
+                if self.at(open) == terminals.T_L_BRACE {
+                    owner = o;
+                    owner_end = self.mate_of(open);
+                }
+            } else if t == terminals.T_KW_EXTERN && self.at(i + 1) == terminals.T_STR_LIT && self.at(i + 2) == terminals.T_L_BRACE {
+                ext_end = self.mate_of(i + 2);
+            } else if inside == NONE && t == terminals.T_KW_STRUCT && self.at(i + 1) == terminals.T_IDENT {
+                self.read_struct(i);
+            } else if inside == NONE && t == terminals.T_KW_FN && self.at(i + 1) == terminals.T_IDENT {
+                let was = self.funcs.len();
+                self.read_fn(i, owner, i < ext_end);
+                if self.funcs.len() > was {
+                    inside = was as% u32;
+                    inside_end = self.funcs.get_ref(was).b_hi as usize;
+                }
+            }
+        }
+    }
+}
+
+fn int_name(w: &[u8]) -> bool {
+    let names = ["usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"];
+    for k in 0..names.len() {
+        if text.eq_str(w, names[k]) { return true; }
+    }
+    return false;
+}
+
+fn is_cast(t: u8) -> bool {
+    return t == terminals.T_KW_AS || t == terminals.T_AS_PERCENT || t == terminals.T_AS_PIPE || t == terminals.T_AS_QUESTION || t == terminals.T_AS_TILDE;
+}
+
+fn is_sum(t: u8) -> bool {
+    return t == terminals.T_PLUS || t == terminals.T_PLUS_PERCENT || t == terminals.T_PLUS_PIPE || t == terminals.T_MINUS || t == terminals.T_MINUS_PERCENT || t == terminals.T_MINUS_PIPE || t == terminals.T_AMP || t == terminals.T_PIPE || t == terminals.T_CARET || t == terminals.T_STAR || t == terminals.T_STAR_PERCENT || t == terminals.T_STAR_PIPE || t == terminals.T_LT_LT || t == terminals.T_LT_LT_PERCENT;
+}
+
+fn ends_operand(t: u8) -> bool {
+    return is_word(t) || pretty.is_closer(t);
+}
+
+fn is_word(t: u8) -> bool {
+    return t == terminals.T_IDENT || t == terminals.T_KW_SELF || t == terminals.T_KW_SELF_TYPE || t == terminals.T_INT_LIT || t == terminals.T_CHAR_LIT || t == terminals.T_STR_LIT || t == terminals.T_FLOAT_LIT;
+}
+
+fn is_upper(w: &[u8]) -> bool {
+    let mut some = false;
+    for i in 0..w.len() {
+        if w[i] >= 97 && w[i] <= 122 { return false; }
+        if w[i] >= 65 && w[i] <= 90 { some = true; }
+    }
+    return some;
+}
+
+fn stem_of(name: &str) -> string.String {
+    let mut last = vec.Vec::<u8>.new();
+    match paths.file_name_bytes(mem.str_bytes(name)) {
+        Option.Some(n) => { last = n; }
+        Option.None => {}
+    }
+    let b = last.as_slice();
+    let mut e: usize = 0;
+    while e < b.len() && b[e] != 46 { e = e + 1; }
+    return text.string_of(&b[0..e]);
+}
+
+fn code_lines_of(src: &[u8], start: &[u32]) -> usize {
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    let mut fresh = true;
+    for i in 0..start.len() -| 1 {
+        let to = start[i] as usize;
+        while at < to {
+            if src[at] == 10 { fresh = true; }
+            at = at + 1;
+        }
+        if fresh { n = n + 1; }
+        fresh = false;
+    }
+    return n;
+}
+
+pub fn scan(lx: &lex.Lexer, name: &str, src: vec.Vec<u8>) -> Unit {
+    let mut toks = lex.Tokens.new();
+    lx.lex_file(src.as_slice(), &mut toks);
+    let mut u = Unit.{
+        name: string.String.from_str(name),
+        marks: vec.Vec::<Mark>.new(),
+        code_lines: code_lines_of(src.as_slice(), toks.start.as_slice()),
+        bad_at: 0,
+        bad_code: 0,
+        stem: stem_of(name),
+        src: src,
+        kind: mem.replace(&mut toks.kind, vec.Vec::<u8>.new()),
+        start: mem.replace(&mut toks.start, vec.Vec::<u32>.new()),
+        mate: vec.Vec::<u32>.new(),
+        funcs: vec.Vec::<Func>.new(),
+        params: vec.Vec::<Param>.new(),
+        fields: vec.Vec::<Field>.new(),
+        open: vec.Vec::<Field>.new(),
+        aliases: vec.Vec::<u32>.new(),
+        hot: vec.Vec::<u32>.new(),
+    };
+    if toks.err_code.len() > 0 {
+        u.bad_code = toks.err_code[0];
+        u.bad_at = toks.err_start[0];
+    }
+    let mut any = false;
+    for i in 0..u.ntok() {
+        if u.at(i) == terminals.T_KW_UNSAFE { any = true; }
+    }
+    if any {
+        u.pair_up();
+        u.read_items();
+    } else {
+        u.src = vec.Vec::<u8>.new();
+        u.kind = vec.Vec::<u8>.new();
+        u.start = vec.Vec::<u32>.new();
+    }
+    return u;
+}
+
+pub struct Prim {
+    pub name: string.String,
+    pub sites: u32,
+    pub outside: bool,
+    files: vec.Vec<string.String>,
+    core: vec.Vec<string.String>,
+    takes: vec.Vec<string.String>,
+}
+
+pub struct Table {
+    pub prims: vec.Vec<Prim>,
+    words: vec.Vec<string.String>,
+}
+
+impl Table {
+    pub fn none() -> Table {
+        return Table.{ prims: vec.Vec::<Prim>.new(), words: vec.Vec::<string.String>.new() };
+    }
+}
+
+struct Value {
+    word: vec.Vec<u8>,
+    list: vec.Vec<string.String>,
+    is_list: bool,
+    is_text: bool,
+}
+
+view struct Reader {
+    s: &[u8],
+    i: usize,
+}
+
+impl Reader {
+    fn on(&self, c: u8) -> bool {
+        return self.i < self.s.len() && self.s[self.i] == c;
+    }
+
+    fn skip(&mut self) {
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c == 35 {
+                while self.i < self.s.len() && self.s[self.i] != 10 { self.i = self.i + 1; }
+            } else if c == 32 || c == 9 || c == 10 || c == 13 {
+                self.i = self.i + 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn wrong(&self, what: &str) -> string.String {
+        let mut line: u32 = 1;
+        for k in 0..self.i {
+            if k < self.s.len() && self.s[k] == 10 { line = line + 1; }
+        }
+        return f"line {line}: {what}";
+    }
+
+    fn string_lit(&mut self) -> Result<vec.Vec<u8>, string.String> {
+        let mut out = vec.Vec::<u8>.new();
+        self.i = self.i + 1;
+        while self.i < self.s.len() && self.s[self.i] != 10 {
+            let c = self.s[self.i];
+            self.i = self.i + 1;
+            if c == 34 { return Result.Ok(out); }
+            if c == 92 {
+                let e: u8 = if self.on(34) then 34 else 92;
+                if !self.on(e) { return Result.Err(self.wrong("only \\\" and \\\\ are read in a string")); }
+                self.i = self.i + 1;
+                out.push(e);
+                continue;
+            }
+            out.push(c);
+        }
+        return Result.Err(self.wrong("a string without its end"));
+    }
+
+    fn bare(&mut self) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.new();
+        while self.i < self.s.len() {
+            let c = self.s[self.i];
+            if c != 45 && !bytes.is_word_byte(c) { break; }
+            out.push(c);
+            self.i = self.i + 1;
+        }
+        return out;
+    }
+
+    fn value(&mut self) -> Result<Value, string.String> {
+        let mut v = Value.{ word: vec.Vec::<u8>.new(), list: vec.Vec::<string.String>.new(), is_list: false, is_text: false };
+        if self.on(34) {
+            v.word = self.string_lit()?;
+            v.is_text = true;
+            return Result.Ok(v);
+        }
+        if !self.on(91) {
+            v.word = self.bare();
+            if v.word.len() == 0 { return Result.Err(self.wrong("a value is a string, a number, true, false, or a list of strings")); }
+            return Result.Ok(v);
+        }
+        v.is_list = true;
+        self.i = self.i + 1;
+        loop {
+            self.skip();
+            if self.on(93) {
+                self.i = self.i + 1;
+                return Result.Ok(v);
+            }
+            if !self.on(34) { return Result.Err(self.wrong("a list holds strings")); }
+            let s = self.string_lit()?;
+            v.list.push(text.string_of(s.as_slice()));
+            self.skip();
+            if self.on(44) {
+                self.i = self.i + 1;
+            } else if !self.on(93) {
+                return Result.Err(self.wrong("a list without its end"));
+            }
+        }
+        return Result.Ok(v);
+    }
+}
+
+fn whole_number(w: &[u8]) -> Option<u32> {
+    return num.parse_u32(text.string_of(w).as_str());
+}
+
+fn set_key(p: &mut Prim, key: &[u8], v: Value) -> Option<string.String> {
+    let Value.{ word, list, is_list, is_text } = v;
+    if text.eq_str(key, "name") && is_text {
+        p.name = text.string_of(word.as_slice());
+    } else if text.eq_str(key, "files") && is_list {
+        p.files = list;
+    } else if text.eq_str(key, "core") && is_list {
+        p.core = list;
+    } else if text.eq_str(key, "default") && is_list {
+        p.takes = list;
+    } else if text.eq_str(key, "outside") && (text.eq_str(word.as_slice(), "true") || text.eq_str(word.as_slice(), "false")) {
+        p.outside = text.eq_str(word.as_slice(), "true");
+    } else if text.eq_str(key, "sites") {
+        match whole_number(word.as_slice()) {
+            Option.Some(n) => { p.sites = n; }
+            Option.None => { return Option.Some(string.String.from_str("`sites` is a number")); }
+        }
+    } else {
+        let others = ["contract", "basis", "lines", "theorems", "assumes"];
+        for k in 0..others.len() {
+            if text.eq_str(key, others[k]) { return Option.None; }
+        }
+        let k = text.lossy_str(key);
+        return Option.Some(f"`{k}` is no key of a primitive, or its value has another type");
+    }
+    return Option.None;
+}
+
+pub fn read_table(src: &[u8]) -> Result<Table, string.String> {
+    let mut t = Table.none();
+    let mut r = Reader.{ s: src, i: 0 };
+    let mut section = vec.Vec::<u8>.new();
+    loop {
+        r.skip();
+        if r.i >= src.len() { break; }
+        if r.on(91) {
+            r.i = r.i + 1;
+            let many = r.on(91);
+            if many { r.i = r.i + 1; }
+            section = r.bare();
+            let ends: usize = if many then 2 else 1;
+            for _k in 0..ends {
+                if !r.on(93) { return Result.Err(r.wrong("a header without its `]`")); }
+                r.i = r.i + 1;
+            }
+            if many && text.eq_str(section.as_slice(), "primitive") {
+                t.prims.push(Prim.{ name: string.String.new(), sites: 0, outside: false, files: vec.Vec::<string.String>.new(), core: vec.Vec::<string.String>.new(), takes: vec.Vec::<string.String>.new() });
+            }
+            continue;
+        }
+        let key = if r.on(34) then r.string_lit()? else r.bare();
+        r.skip();
+        if key.len() == 0 || !r.on(61) { return Result.Err(r.wrong("a line is `key = value`")); }
+        r.i = r.i + 1;
+        r.skip();
+        let v = r.value()?;
+        if text.eq_str(section.as_slice(), "primitive") && t.prims.len() > 0 {
+            let last = t.prims.len() - 1;
+            match set_key(t.prims.get_mut(last), key.as_slice(), v) {
+                Option.Some(m) => { return Result.Err(r.wrong(m.as_str())); }
+                Option.None => {}
+            }
+        } else if section.len() == 0 && text.eq_str(key.as_slice(), "words") {
+            let Value.{ word: _, list, is_list: _, is_text: _ } = v;
+            t.words = list;
+        }
+    }
+    for i in 0..t.prims.len() {
+        let p = t.prims.get_ref(i);
+        if p.name.len() == 0 { return Result.Err(string.String.from_str("a primitive has no name")); }
+        for j in 0..i {
+            if text.eq(t.prims.get_ref(j).name.as_bytes(), p.name.as_bytes()) {
+                let n = &p.name;
+                return Result.Err(f"`{n}` stands twice");
+            }
+        }
+    }
+    return Result.Ok(t);
+}
+
+fn listed(p: &Prim, file: &[u8], best: usize) -> usize {
+    let mut found: usize = 0;
+    for k in 0..p.files.len() {
+        let f = p.files.get_ref(k).as_bytes();
+        let folder = f.len() > 0 && f[f.len() - 1] == 47;
+        let hit = if folder then text.starts_with(file, f) else text.eq(file, f);
+        let weight = if folder then f.len() else file.len() + 1;
+        if hit && weight >= best && weight > found { found = weight; }
+    }
+    return found;
+}
+
+fn owners(t: &Table, file: &[u8]) -> vec.Vec<u32> {
+    let mut best: usize = 1;
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0..t.prims.len() {
+        let w = listed(t.prims.get_ref(i), file, best);
+        if w == 0 { continue; }
+        if w > best { out.clear(); }
+        best = w;
+        out.push(i as% u32);
+    }
+    return out;
+}
+
+fn takes(p: &Prim, file: &[u8], kind: &str) -> usize {
+    for k in 0..p.takes.len() {
+        let w = p.takes.get_ref(k).as_bytes();
+        if text.eq(w, file) { return 1; }
+        if text.starts_with(w, file) && w.len() > file.len() && w[file.len()] == 58 && text.eq_str(&w[file.len() + 1..w.len()], kind) { return 2; }
+    }
+    return 0;
+}
+
+pub fn prefix_len(b: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < b.len() && ((b[i] >= 97 && b[i] <= 122) || (i > 0 && (b[i] == 45 || (b[i] >= 48 && b[i] <= 57)))) { i = i + 1; }
+    return if i > 0 && i + 1 < b.len() && b[i] == 58 && b[i + 1] == 32 then i else 0;
+}
+
+fn sort_mark(t: &Table, own: &[u32], file: &[u8], kind: u8, says: &[u8]) -> (u32, u8) {
+    let n = prefix_len(says);
+    if n > 0 {
+        let name = &says[0..n];
+        for i in 0..t.prims.len() {
+            if !text.eq(t.prims.get_ref(i).name.as_bytes(), name) { continue; }
+            for k in 0..own.len() {
+                if own[k] as usize == i { return (own[k], W_OK); }
+            }
+            return (NONE, W_NOT_LISTED);
+        }
+        let mut plain = false;
+        for k in 0..t.words.len() {
+            if text.eq(t.words.get_ref(k).as_bytes(), name) { plain = true; }
+        }
+        if !plain { return (NONE, W_UNKNOWN); }
+    }
+    if own.len() == 0 { return (NONE, W_NO_FILE); }
+    if own.len() == 1 { return (own[0], W_OK); }
+    let mut best: usize = 0;
+    let mut prim = NONE;
+    for k in 0..own.len() {
+        let w = takes(t.prims.get_ref(own[k] as usize), file, kind_name(kind));
+        if w > best {
+            best = w;
+            prim = own[k];
+        }
+    }
+    return (prim, if prim == NONE then W_NO_DEFAULT else W_OK);
+}
+
+pub fn sort_marks(t: &Table, u: &mut Unit) {
+    let own = owners(t, u.name.as_bytes());
+    for i in 0..u.marks.len() {
+        if u.marks.get_ref(i).why == W_NO_TEXT { continue; }
+        let m = u.marks.get_ref(i);
+        let (prim, why) = sort_mark(t, own.as_slice(), u.name.as_bytes(), m.kind, u.text_of(m));
+        let w = u.marks.get_mut(i);
+        w.prim = prim;
+        w.why = why;
+    }
+}
+
+pub fn kind_name(k: u8) -> &str {
+    return match k {
+        0 => "block",
+        1 => "expr",
+        2 => "fn",
+        3 => "impl",
+        4 => "trait",
+        _ => "extern",
+    };
+}
+
+fn problem_of(why: u8) -> &str {
+    return match why {
+        1 => "no obligation text",
+        2 => "the name before the colon is no primitive",
+        3 => "the primitive it names does not list this file",
+        4 => "no primitive lists this file",
+        5 => "several primitives list this file and none takes a marker without a name",
+        _ => "",
+    };
+}
+
+fn holds(u: &Unit, set: &[Name], base: usize, field: usize) -> bool {
+    let two = field != base;
+    for k in 0..set.len() {
+        if (set[k].field != NONE) != two || !u.same(set[k].base, base as% u32) { continue; }
+        if !two || u.same(set[k].field, field as% u32) { return true; }
+    }
+    return false;
+}
+
+fn held(u: &Unit, set: &[Name], t: usize, star: bool) -> bool {
+    for k in 0..set.len() {
+        if set[k].field == NONE && set[k].star == star && u.same(set[k].base, t as% u32) { return true; }
+    }
+    return false;
+}
+
+fn is_const(u: &Unit, a0: usize, b0: usize) -> bool {
+    let (mut a, mut b) = (a0, b0);
+    while a + 1 < b && u.at(a) == terminals.T_L_PAREN && u.mate_of(a) == b - 1 {
+        a = a + 1;
+        b = b - 1;
+    }
+    if a + 1 == b && u.at(a) == terminals.T_INT_LIT { return true; }
+    if a >= b || u.at(b - 1) != terminals.T_IDENT || !is_upper(u.word(b - 1)) { return false; }
+    for k in a..b {
+        if u.at(k) != terminals.T_IDENT && u.at(k) != terminals.T_DOT { return false; }
+    }
+    return true;
+}
+
+fn given_args(u: &Unit, call: usize, todo: &mut vec.Vec<(usize, usize)>) {
+    for g in 0..u.funcs.len() {
+        let f = u.funcs.get_ref(g);
+        if f.gives == 0 || f.owner != NONE || !u.same(f.name, call as% u32) { continue; }
+        let hi = u.mate_of(call + 1);
+        let mut k = call + 2;
+        let mut bit: u64 = 0;
+        while k < hi && bit < 64 {
+            let e = u.item_end(k, hi, false);
+            if (f.gives >> bit) & 1 != 0 { todo.push((k, e)); }
+            bit = bit + 1;
+            k = e + 1;
+        }
+    }
+}
+
+fn flows(u: &Unit, a0: usize, b0: usize, set: &[Name]) -> bool {
+    if set.len() == 0 { return false; }
+    let mut todo = vec.Vec::<(usize, usize)>.new();
+    todo.push((a0, b0));
+    while todo.len() > 0 {
+        let (a, b) = todo.pop().unwrap();
+        if a >= b { continue; }
+        if u.at(a) == terminals.T_KW_IF {
+            let th = u.upto(a + 1, b, terminals.T_KW_THEN, terminals.T_KW_THEN);
+            let el = u.upto(th, b, terminals.T_KW_ELSE, terminals.T_KW_ELSE);
+            if el < b {
+                todo.push((th + 1, el));
+                todo.push((el + 1, b));
+            }
+            continue;
+        }
+        let mut lo = a;
+        let mut k = a;
+        let mut picked = false;
+        let mut split = false;
+        while k < b {
+            let t = u.at(k);
+            if is_sum(t) && k > lo && ends_operand(u.at(k - 1)) {
+                split = true;
+                if !is_const(u, lo, k) {
+                    todo.push((lo, k));
+                    picked = true;
+                    break;
+                }
+                lo = k + 1;
+            }
+            k = if pretty.is_opener(t) then u.mate_of(k) + 1 else k + 1;
+        }
+        if picked { continue; }
+        if split {
+            todo.push(if is_const(u, lo, b) then (a, a) else (lo, b));
+            continue;
+        }
+        let mut e = a;
+        while e < b && !is_cast(u.at(e)) { e = if pretty.is_opener(u.at(e)) then u.mate_of(e) + 1 else e + 1; }
+        if e > b { e = b; }
+        if u.at(a) == terminals.T_L_PAREN && u.mate_of(a) + 1 == e {
+            todo.push((a + 1, e - 1));
+            continue;
+        }
+        if u.at(a) == terminals.T_STAR && e == a + 2 && held(u, set, a + 1, true) { return true; }
+        let first = u.at(a) == terminals.T_IDENT || u.at(a) == terminals.T_KW_SELF;
+        if !first { continue; }
+        if u.at(a + 1) == terminals.T_L_PAREN && u.mate_of(a + 1) + 1 == e {
+            given_args(u, a, &mut todo);
+            continue;
+        }
+        if e == a + 1 && held(u, set, a, false) { return true; }
+        if u.at(a + 1) != terminals.T_DOT || u.at(a + 2) != terminals.T_IDENT { continue; }
+        let get = e == a + 7 && u.at(a + 3) == terminals.T_DOT && text.eq_str(u.word(a + 4), "get");
+        if (e == a + 3 || get) && holds(u, set, a, a + 2) { return true; }
+    }
+    return false;
+}
+
+fn operand(u: &Unit, cast: usize, lo: usize) -> usize {
+    let mut j = cast;
+    while j > lo {
+        let t = u.at(j - 1);
+        if t == terminals.T_R_PAREN || t == terminals.T_R_BRACKET {
+            j = u.mate_of(j - 1);
+            if j > lo && u.at(j - 1) == terminals.T_GT { j = u.before_angles(j - 1) + 1; }
+            if j > lo && is_word(u.at(j - 1)) { j = j - 1; }
+        } else if is_word(t) {
+            j = j - 1;
+        } else {
+            break;
+        }
+        if j > lo && (u.at(j - 1) == terminals.T_DOT || is_cast(u.at(j - 1))) {
+            j = j - 1;
+            continue;
+        }
+        break;
+    }
+    while j > lo + 1 {
+        let t = u.at(j - 1);
+        let p = u.at(j - 2);
+        if t == terminals.T_KW_MUT && p == terminals.T_AMP {
+            j = j - 2;
+            continue;
+        }
+        if t != terminals.T_AMP && t != terminals.T_STAR && t != terminals.T_MINUS && t != terminals.T_TILDE { break; }
+        if is_word(p) || pretty.is_closer(p) { break; }
+        j = j - 1;
+    }
+    return j;
+}
+
+fn to_pointer(u: &Unit, k: usize) -> bool {
+    return u.at(k) == terminals.T_KW_AS && u.at(k + 1) == terminals.T_STAR;
+}
+
+fn add_name(u: &Unit, set: &mut vec.Vec<Name>, t: usize) -> bool {
+    if holds(u, set.as_slice(), t, t) { return false; }
+    set.push(Name.plain(t as% u32));
+    return true;
+}
+
+fn follow(u: &Unit, f: &Func, nums: &mut vec.Vec<Name>, ptrs: &mut vec.Vec<Name>) {
+    let hi = f.b_hi as usize;
+    for _pass in 0..MAX_PASSES {
+        let mut grew = false;
+        for k in f.b_lo as usize..hi {
+            let t = u.at(k);
+            let mut name = k;
+            let mut eq = k + 1;
+            if t == terminals.T_KW_LET {
+                name = if u.at(k + 1) == terminals.T_KW_MUT then k + 2 else k + 1;
+                if u.at(name) != terminals.T_IDENT { continue; }
+                if u.at(name + 1) != terminals.T_EQ && u.at(name + 1) != terminals.T_COLON { continue; }
+                eq = u.upto(name + 1, hi, terminals.T_EQ, terminals.T_SEMI);
+            } else if t == terminals.T_IDENT {
+                let p = u.before(k, 1);
+                if p != terminals.T_L_BRACE && p != terminals.T_R_BRACE && p != terminals.T_SEMI { continue; }
+            } else {
+                continue;
+            }
+            if u.at(eq) != terminals.T_EQ { continue; }
+            let e = u.upto(eq + 1, hi, terminals.T_SEMI, terminals.T_SEMI);
+            if flows(u, eq + 1, e, nums.as_slice()) {
+                let mut cast = false;
+                for z in eq + 1..e {
+                    if to_pointer(u, z) { cast = true; }
+                }
+                if add_name(u, if cast then &mut *ptrs else &mut *nums, name) { grew = true; }
+            }
+            if flows(u, eq + 1, e, ptrs.as_slice()) && add_name(u, &mut *ptrs, name) { grew = true; }
+        }
+        if !grew { return; }
+    }
+}
+
+fn is_addr(u: &Unit, owner: u32, field: usize) -> bool {
+    for k in 0..u.fields.len() {
+        let x = u.fields.get_ref(k);
+        if x.addr && u.same(x.owner, owner) && u.same(x.name, field as% u32) { return true; }
+    }
+    return false;
+}
+
+fn hot_in(us: &[Unit], at: &Unit, u: &Unit, call: usize, open: usize, owner: u32, any_owner: bool, set: &[Name], way: u8) -> bool {
+    for h in 0..u.hot.len() {
+        let g = u.funcs.get_ref(u.hot[h] as usize);
+        if !text.eq(u.word(g.name as usize), at.word(call)) { continue; }
+        let method = g.p_lo < g.p_hi && u.params.get_ref(g.p_lo as usize).myself;
+        if owner == NONE && (g.owner != NONE) != any_owner { continue; }
+        if owner != NONE && (g.owner == NONE || !text.eq(u.word(g.owner as usize), at.word(owner as usize))) { continue; }
+        let skip: usize = if method && owner == NONE then 1 else 0;
+        let bits = if way == WAY_NUMBER then g.trust else if way == WAY_INDEX then g.loose else g.makes;
+        let hi = at.mate_of(open);
+        let mut k = open + 1;
+        let mut i = skip;
+        while k < hi {
+            let e = at.item_end(k, hi, false);
+            if i < 64 && (bits >> (i as u64)) & 1 != 0 && (if way == WAY_NUMBER then flows(at, k, e, set) else mentions(at, k, e, set)) { return true; }
+            i = i + 1;
+            k = e + 1;
+        }
+    }
+    return false;
+}
+
+fn is_stem(us: &[Unit], w: &[u8]) -> bool {
+    for i in 0..us.len() {
+        if text.eq(us[i].stem.as_bytes(), w) { return true; }
+    }
+    return false;
+}
+
+fn into_trusting(us: &[Unit], ui: usize, f: &Func, k: usize, set: &[Name], way: u8) -> bool {
+    let u = &us[ui];
+    let mut open = k + 1;
+    if u.at(open) == terminals.T_COLON_COLON && u.at(open + 1) == terminals.T_LT { open = u.after_angles(open + 1); }
+    if u.at(open) != terminals.T_L_PAREN || u.before(k, 1) == terminals.T_KW_FN { return false; }
+    if u.before(k, 1) != terminals.T_DOT || k < 2 { return hot_in(us, u, u, k, open, NONE, false, set, way); }
+    let of = k - 2;
+    let upper = u.at(of) == terminals.T_IDENT && u.word(of).len() > 0 && u.word(of)[0] >= 65 && u.word(of)[0] <= 90;
+    if u.at(of) == terminals.T_KW_SELF_TYPE { return hot_in(us, u, u, k, open, f.owner, true, set, way); }
+    let from_pkg = u.before(k, 3) != terminals.T_DOT || text.eq_str(u.word(k -| 4), "plat") || text.eq_str(u.word(k -| 4), "runtime") || text.eq_str(u.word(k -| 4), "std");
+    let mut named = false;
+    if u.at(of) == terminals.T_IDENT {
+        for i in 0..us.len() {
+            if us[i].hot.len() == 0 { continue; }
+            if from_pkg && text.eq(us[i].stem.as_bytes(), u.word(of)) {
+                named = true;
+                if hot_in(us, u, &us[i], k, open, NONE, false, set, way) { return true; }
+            }
+            if upper && u.before(k, 3) == terminals.T_DOT && text.eq(us[i].stem.as_bytes(), u.word(k - 4)) {
+                named = true;
+                if hot_in(us, u, &us[i], k, open, of as% u32, true, set, way) { return true; }
+            }
+        }
+    }
+    if named || u.hot.len() == 0 { return false; }
+    if upper { return hot_in(us, u, u, k, open, of as% u32, true, set, way); }
+    if !hot_in(us, u, u, k, open, NONE, true, set, way) { return false; }
+    return !(u.at(of) == terminals.T_IDENT && from_pkg && is_stem(us, u.word(of)));
+}
+
+fn others_of(u: &Unit, set: &[Name], base: usize, field: usize) -> vec.Vec<Name> {
+    let mut out = vec.Vec::<Name>.new();
+    for k in 0..set.len() {
+        let one = [Name.{ base: set[k].base, field: set[k].field, star: set[k].star }];
+        if !holds(u, &one, base, field) { out.push(Name.{ base: set[k].base, field: set[k].field, star: set[k].star }); }
+    }
+    return out;
+}
+
+fn into_literal(u: &Unit, f: &Func, k: usize, set: &[Name]) -> bool {
+    if k == 0 { return false; }
+    let j = if u.at(k - 1) == terminals.T_GT then u.before_angles(k - 1) else k - 1;
+    let owner = if u.at(j) == terminals.T_KW_SELF_TYPE then f.owner else j as% u32;
+    let hi = u.mate_of(k);
+    let mut i = k + 1;
+    while i < hi {
+        let e = u.item_end(i, hi, false);
+        if u.at(i + 1) == terminals.T_COLON && is_addr(u, owner, i) {
+            if flows(u, i + 2, e, set) { return true; }
+            if e > 0 && u.at(e - 1) == terminals.T_R_PAREN && e < u.ntok() {
+                let o = u.mate_of(e - 1);
+                if o > i && text.eq_str(u.word(o - 1), "new") && flows(u, o + 1, e - 1, set) { return true; }
+            }
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+fn reaches(us: &[Unit], ui: usize, f: &Func, src: Name) -> u32 {
+    let u = &us[ui];
+    let mut nums = vec.Vec::<Name>.new();
+    nums.push(src);
+    let mut ptrs = vec.Vec::<Name>.new();
+    follow(u, f, &mut nums, &mut ptrs);
+    let (lo, hi) = (f.b_lo as usize, f.b_hi as usize);
+    for i in 0..u.marks.len() {
+        let m = u.marks.get_ref(i);
+        if (m.tok as usize) < lo || m.tok as usize > hi || m.kind > M_EXPR { continue; }
+        for k in m.lo as usize..m.hi as usize + 1 {
+            if to_pointer(u, k) && flows(u, operand(u, k, m.lo as usize), k, nums.as_slice()) { return k as% u32; }
+            if u.at(k) == terminals.T_IDENT && u.before(k, 1) != terminals.T_DOT && holds(u, ptrs.as_slice(), k, k) { return k as% u32; }
+        }
+    }
+    for k in lo..hi {
+        let t = u.at(k);
+        if t == terminals.T_DOT_L_BRACE && into_literal(u, f, k, nums.as_slice()) { return k as% u32; }
+        if t != terminals.T_IDENT { continue; }
+        if u.before(k, 1) == terminals.T_DOT && u.before(k, 2) == terminals.T_KW_SELF && is_addr(u, f.owner, k) {
+            let rest = others_of(u, nums.as_slice(), k - 2, k);
+            if u.at(k + 1) == terminals.T_EQ && flows(u, k + 2, u.upto(k + 2, hi, terminals.T_SEMI, terminals.T_SEMI), rest.as_slice()) { return k as% u32; }
+            if u.at(k + 1) == terminals.T_DOT && text.eq_str(u.word(k + 2), "set") && u.at(k + 3) == terminals.T_L_PAREN && flows(u, k + 4, u.mate_of(k + 3), rest.as_slice()) { return k as% u32; }
+        }
+        if into_trusting(us, ui, f, k, nums.as_slice(), WAY_NUMBER) { return k as% u32; }
+    }
+    return NONE;
+}
+
+fn mentions(u: &Unit, a: usize, b: usize, set: &[Name]) -> bool {
+    if a < b && u.at(a) == terminals.T_AMP { return false; }
+    let mut hit = false;
+    let mut k = a;
+    while k < b {
+        let t = u.at(k);
+        let p = if k > a then u.at(k - 1) else terminals.T_EOF;
+        if t == terminals.T_PERCENT || (t == terminals.T_AMP && ends_operand(p)) { return false; }
+        if t == terminals.T_COLON_COLON && u.at(k + 1) == terminals.T_LT {
+            k = u.after_angles(k + 1);
+            continue;
+        }
+        if pretty.is_opener(t) && (t != terminals.T_L_PAREN || ends_operand(p) || p == terminals.T_GT) {
+            k = u.mate_of(k) + 1;
+            continue;
+        }
+        let star = p == terminals.T_STAR && !ends_operand(u.before(k, 2));
+        if named(u, k, set) && held(u, set, k, star) { hit = true; }
+        k = k + 1;
+    }
+    return hit;
+}
+
+fn named(u: &Unit, k: usize, set: &[Name]) -> bool {
+    if u.at(k) != terminals.T_IDENT || u.before(k, 1) == terminals.T_DOT { return false; }
+    if u.before(k, 1) == terminals.T_AMP && !ends_operand(u.before(k, 2)) { return false; }
+    let n = u.at(k + 1);
+    return n != terminals.T_DOT && n != terminals.T_L_PAREN && n != terminals.T_COLON && holds(u, set, k, k);
+}
+
+fn ends_test(t: u8) -> bool {
+    return t == terminals.T_SEMI || t == terminals.T_COMMA || t == terminals.T_AMP_AMP || t == terminals.T_PIPE_PIPE || t == terminals.T_KW_IF || t == terminals.T_KW_THEN || t == terminals.T_KW_ELSE || t == terminals.T_KW_WHILE || t == terminals.T_KW_RETURN || t == terminals.T_KW_LET || t == terminals.T_EQ || t == terminals.T_EOF;
+}
+
+fn any_named(u: &Unit, a: usize, b: usize, set: &[Name]) -> bool {
+    for k in a..b {
+        if named(u, k, set) { return true; }
+    }
+    return false;
+}
+
+fn compared(u: &Unit, f: &Func, upto: usize, set: &[Name]) -> bool {
+    let mut k = f.b_lo as usize;
+    for i in f.name as usize..f.b_lo as usize {
+        if u.at(i) == terminals.T_KW_REQUIRES {
+            k = i;
+            break;
+        }
+    }
+    while k < upto {
+        let t = u.at(k);
+        if t == terminals.T_COLON_COLON && u.at(k + 1) == terminals.T_LT {
+            k = u.after_angles(k + 1);
+            continue;
+        }
+        let p = u.before(k, 1);
+        if t == terminals.T_L_BRACKET && (ends_operand(p) || p == terminals.T_GT) && any_named(u, k + 1, u.mate_of(k), set) { return true; }
+        let sides = t == terminals.T_LT || t == terminals.T_GT || t == terminals.T_LT_EQ || t == terminals.T_GT_EQ || t == terminals.T_EQ_EQ || t == terminals.T_BANG_EQ;
+        if sides || (t == terminals.T_MINUS && ends_operand(p)) {
+            let mut e = k + 1;
+            while e < f.b_hi as usize && !ends_test(u.at(e)) && !pretty.is_closer(u.at(e)) && u.at(e) != terminals.T_L_BRACE { e = if pretty.is_opener(u.at(e)) then u.mate_of(e) + 1 else e + 1; }
+            if any_named(u, k + 1, e, set) { return true; }
+        }
+        if sides {
+            let mut a = k;
+            while a > f.name as usize && !ends_test(u.at(a - 1)) && !pretty.is_opener(u.at(a - 1)) && u.at(a - 1) != terminals.T_R_BRACE { a = if pretty.is_closer(u.at(a - 1)) then u.mate_of(a - 1) else a - 1; }
+            if any_named(u, a, k, set) { return true; }
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+fn place_arg(w: &[u8]) -> usize {
+    let second = ["add", "add_mut", "at", "offset", "offset_mut", "slice_at", "slice_mut_at"];
+    for k in 0..second.len() {
+        if text.eq_str(w, second[k]) { return 1; }
+    }
+    let third = ["slice", "slice_mut", "str_from"];
+    for k in 0..third.len() {
+        if text.eq_str(w, third[k]) { return 2; }
+    }
+    return 0;
+}
+
+fn makes_place(us: &[Unit], ui: usize, f: &Func, k: usize, set: &[Name]) -> bool {
+    let u = &us[ui];
+    if to_pointer(u, k) { return mentions(u, operand(u, k, f.b_lo as usize), k, set); }
+    if u.at(k) != terminals.T_IDENT { return false; }
+    let n = if u.before(k, 1) == terminals.T_DOT && text.eq_str(u.word(k -| 2), "mem") then place_arg(u.word(k)) else 0;
+    if n == 0 { return into_trusting(us, ui, f, k, set, WAY_MAKES); }
+    let mut open = k + 1;
+    if u.at(open) == terminals.T_COLON_COLON && u.at(open + 1) == terminals.T_LT { open = u.after_angles(open + 1); }
+    if u.at(open) != terminals.T_L_PAREN { return false; }
+    let hi = u.mate_of(open);
+    let mut a = open + 1;
+    for _skip in 0..n { a = u.item_end(a, hi, false) + 1; }
+    return a < hi && mentions(u, a, u.item_end(a, hi, false), set);
+}
+
+fn makes_within(us: &[Unit], ui: usize, f: &Func, a: usize, b: usize, set: &[Name]) -> bool {
+    for k in a..b {
+        if makes_place(us, ui, f, k, set) { return true; }
+    }
+    return false;
+}
+
+fn follow_index(us: &[Unit], ui: usize, f: &Func, nums: &mut vec.Vec<Name>, ptrs: &mut vec.Vec<Name>) {
+    let u = &us[ui];
+    let hi = f.b_hi as usize;
+    for _pass in 0..MAX_PASSES {
+        let mut grew = false;
+        for k in f.b_lo as usize..hi {
+            let t = u.at(k);
+            if t == terminals.T_KW_FOR && u.at(k + 2) == terminals.T_KW_IN {
+                if mentions(u, k + 3, u.upto(k + 3, hi, terminals.T_L_BRACE, terminals.T_SEMI), nums.as_slice()) && add_name(u, &mut *nums, k + 1) { grew = true; }
+                continue;
+            }
+            let bound = t == terminals.T_KW_LET;
+            let name = if !bound then k else if u.at(k + 1) == terminals.T_KW_MUT then k + 2 else k + 1;
+            if u.at(name) != terminals.T_IDENT { continue; }
+            let p = u.before(k, 1);
+            if !bound && p != terminals.T_L_BRACE && p != terminals.T_R_BRACE && p != terminals.T_SEMI { continue; }
+            if u.at(name + 1) != terminals.T_EQ && !(bound && u.at(name + 1) == terminals.T_COLON) { continue; }
+            let eq = u.upto(name + 1, hi, terminals.T_EQ, terminals.T_SEMI);
+            if u.at(eq) != terminals.T_EQ { continue; }
+            let e = u.upto(eq + 1, hi, terminals.T_SEMI, terminals.T_SEMI);
+            let made = makes_within(us, ui, f, eq + 1, e, nums.as_slice()) || mentions(u, eq + 1, e, ptrs.as_slice());
+            if made && add_name(u, &mut *ptrs, name) { grew = true; }
+            if !made && mentions(u, eq + 1, e, nums.as_slice()) && add_name(u, &mut *nums, name) { grew = true; }
+        }
+        if !grew { return; }
+    }
+}
+
+fn untested(us: &[Unit], ui: usize, f: &Func, src: Name) -> u32 {
+    let u = &us[ui];
+    let mut nums = vec.Vec::<Name>.new();
+    nums.push(src);
+    let mut ptrs = vec.Vec::<Name>.new();
+    follow_index(us, ui, f, &mut nums, &mut ptrs);
+    let (lo, hi) = (f.b_lo as usize, f.b_hi as usize);
+    let mut first = hi;
+    for i in 0..u.marks.len() {
+        let m = u.marks.get_ref(i);
+        if (m.tok as usize) < lo || m.tok as usize > hi || m.kind > M_EXPR { continue; }
+        for k in m.lo as usize..m.hi as usize + 1 {
+            if k < first && (named(u, k, ptrs.as_slice()) || makes_place(us, ui, f, k, nums.as_slice())) { first = k; }
+        }
+    }
+    for k in lo..first {
+        if u.at(k) == terminals.T_IDENT && into_trusting(us, ui, f, k, nums.as_slice(), WAY_INDEX) {
+            first = k;
+            break;
+        }
+    }
+    return if first < hi && !compared(u, f, first, nums.as_slice()) then first as% u32 else NONE;
+}
+
+fn hands_out(us: &[Unit], ui: usize, f: &Func, src: Name) -> bool {
+    if !f.points { return false; }
+    let u = &us[ui];
+    let mut nums = vec.Vec::<Name>.new();
+    nums.push(src);
+    let mut ptrs = vec.Vec::<Name>.new();
+    follow_index(us, ui, f, &mut nums, &mut ptrs);
+    let hi = f.b_hi as usize;
+    for k in f.b_lo as usize..hi {
+        if u.at(k) != terminals.T_KW_RETURN { continue; }
+        let e = u.upto(k + 1, hi, terminals.T_SEMI, terminals.T_SEMI);
+        if (any_named(u, k + 1, e, ptrs.as_slice()) || makes_within(us, ui, f, k + 1, e, nums.as_slice())) && !compared(u, f, k, nums.as_slice()) { return true; }
+    }
+    return false;
+}
+
+fn next_index(us: &[Unit], ui: usize, fi: usize, makes: bool) -> (u32, u32) {
+    let u = &us[ui];
+    let f = u.funcs.get_ref(fi);
+    let known = if makes then f.makes else f.loose | f.trust;
+    for i in f.p_lo..f.p_hi {
+        let bit = i - f.p_lo;
+        if bit >= 64 { break; }
+        let p = u.params.get_ref(i as usize);
+        if !p.int || (known >> (bit as u64)) & 1 != 0 { continue; }
+        if makes {
+            if hands_out(us, ui, f, Name.{ base: p.name, field: NONE, star: p.lent }) { return (bit, p.name); }
+            continue;
+        }
+        let at = untested(us, ui, f, Name.{ base: p.name, field: NONE, star: p.lent });
+        if at != NONE { return (bit, at); }
+    }
+    return (NONE, NONE);
+}
+
+fn next_field(us: &[Unit], ui: usize, fi: usize) -> u32 {
+    let u = &us[ui];
+    let f = u.funcs.get_ref(fi);
+    for i in f.p_lo..f.p_hi {
+        let p = u.params.get_ref(i as usize);
+        let ty = if p.myself || (p.ty != NONE && u.at(p.ty as usize) == terminals.T_KW_SELF_TYPE) then f.owner else p.ty;
+        if ty == NONE { continue; }
+        for k in 0..u.fields.len() {
+            let x = u.fields.get_ref(k);
+            if x.addr || !u.same(x.owner, ty) { continue; }
+            if reaches(us, ui, f, Name.{ base: p.name, field: x.name, star: false }) != NONE { return k as% u32; }
+        }
+    }
+    return NONE;
+}
+
+fn next_param(us: &[Unit], ui: usize, fi: usize) -> (u32, u32) {
+    let u = &us[ui];
+    let f = u.funcs.get_ref(fi);
+    for i in f.p_lo..f.p_hi {
+        let bit = i - f.p_lo;
+        if bit >= 64 { break; }
+        let p = u.params.get_ref(i as usize);
+        if !p.int || (f.trust >> (bit as u64)) & 1 != 0 { continue; }
+        let at = reaches(us, ui, f, Name.{ base: p.name, field: NONE, star: p.lent });
+        if at != NONE { return (bit, at); }
+    }
+    return (NONE, NONE);
+}
+
+fn next_given(u: &Unit, fi: usize) -> u32 {
+    let f = u.funcs.get_ref(fi);
+    if f.owner != NONE { return NONE; }
+    for i in f.p_lo..f.p_hi {
+        let bit = i - f.p_lo;
+        let p = u.params.get_ref(i as usize);
+        if bit >= 64 || !p.int || (f.gives >> (bit as u64)) & 1 != 0 { continue; }
+        let mut nums = vec.Vec::<Name>.new();
+        nums.push(Name.{ base: p.name, field: NONE, star: p.lent });
+        let mut ptrs = vec.Vec::<Name>.new();
+        follow(u, f, &mut nums, &mut ptrs);
+        let hi = f.b_hi as usize;
+        for k in f.b_lo as usize..hi {
+            if u.at(k) != terminals.T_KW_RETURN { continue; }
+            if flows(u, k + 1, u.upto(k + 1, hi, terminals.T_SEMI, terminals.T_SEMI), nums.as_slice()) { return bit; }
+        }
+    }
+    return NONE;
+}
+
+fn has_safe_import(us: &[Unit]) -> bool {
+    for ui in 0..us.len() {
+        for h in 0..us[ui].hot.len() {
+            if us[ui].funcs.get_ref(us[ui].hot[h] as usize).outer { return true; }
+        }
+    }
+    return false;
+}
+
+fn handed_on(us: &[Unit], ui: usize, f: &Func, p: u32) -> u32 {
+    let set = [Name.plain(p)];
+    for k in f.b_lo as usize..f.b_hi as usize {
+        if us[ui].at(k) == terminals.T_IDENT && into_trusting(us, ui, f, k, &set, WAY_NUMBER) { return k as% u32; }
+    }
+    return NONE;
+}
+
+pub fn find_trust(us: &mut [Unit]) {
+    let all = has_safe_import(us);
+    loop {
+        let mut grew = false;
+        for ui in 0..us.len() {
+            if us[ui].marks.len() == 0 && !all { continue; }
+            for fi in 0..us[ui].funcs.len() {
+                if us[ui].funcs.get_ref(fi).b_lo == us[ui].funcs.get_ref(fi).b_hi { continue; }
+                loop {
+                    let bit = next_given(&us[ui], fi);
+                    if bit == NONE { break; }
+                    let f = us[ui].funcs.get_mut(fi);
+                    f.gives = f.gives | (1u64 << (bit as u64));
+                    grew = true;
+                }
+                loop {
+                    let k = next_field(us, ui, fi);
+                    if k == NONE { break; }
+                    us[ui].fields.get_mut(k as usize).addr = true;
+                    grew = true;
+                }
+                loop {
+                    let (bit, at) = next_param(us, ui, fi);
+                    if bit == NONE { break; }
+                    let f = us[ui].funcs.get_mut(fi);
+                    let first = f.trust == 0;
+                    f.trust = f.trust | (1u64 << (bit as u64));
+                    let p = f.p_lo + bit;
+                    us[ui].params.get_mut(p as usize).seen_at = at;
+                    if first { us[ui].hot.push(fi as% u32); }
+                    grew = true;
+                }
+            }
+        }
+        if !grew { break; }
+    }
+    find_loose(us, true);
+    find_loose(us, false);
+}
+
+fn find_loose(us: &mut [Unit], makes: bool) {
+    loop {
+        let mut grew = false;
+        for ui in 0..us.len() {
+            if us[ui].marks.len() == 0 { continue; }
+            for fi in 0..us[ui].funcs.len() {
+                if us[ui].funcs.get_ref(fi).b_lo == us[ui].funcs.get_ref(fi).b_hi { continue; }
+                loop {
+                    let (bit, at) = next_index(us, ui, fi, makes);
+                    if bit == NONE { break; }
+                    let f = us[ui].funcs.get_mut(fi);
+                    let first = f.trust | f.loose | f.makes == 0;
+                    let one = 1u64 << (bit as u64);
+                    if makes { f.makes = f.makes | one; } else { f.loose = f.loose | one; }
+                    let p = f.p_lo + bit;
+                    if !makes { us[ui].params.get_mut(p as usize).seen_at = at; }
+                    if first { us[ui].hot.push(fi as% u32); }
+                    grew = true;
+                }
+            }
+        }
+        if !grew { return; }
+    }
+}
+
+fn joins(c: u8) -> bool {
+    return c != 46 && bytes.is_word_byte(c);
+}
+
+fn says_caller(b: &[u8]) -> bool {
+    let words = ["caller", "callers"];
+    for w in 0..words.len() {
+        let p = mem.str_bytes(words[w]);
+        for i in 0..b.len() -| (p.len() - 1) {
+            if !text.starts_with(&b[i..b.len()], p) { continue; }
+            let e = i + p.len();
+            let left = i == 0 || !joins(b[i - 1]);
+            let right = e == b.len() || !joins(b[e]);
+            if left && right { return true; }
+        }
+    }
+    let own = mem.str_bytes("this fn's obligation");
+    for i in 0..b.len() -| (own.len() - 1) {
+        if text.starts_with(&b[i..b.len()], own) { return true; }
+    }
+    return false;
+}
+
+pub struct Trusting {
+    pub unit: u32,
+    pub fun: u32,
+    pub how: u8,
+    pub param: u32,
+    pub at: u32,
+}
+
+pub fn trusting(us: &[Unit]) -> vec.Vec<Trusting> {
+    let mut out = vec.Vec::<Trusting>.new();
+    let all = has_safe_import(us);
+    for ui in 0..us.len() {
+        let u = &us[ui];
+        for fi in 0..u.funcs.len() {
+            let f = u.funcs.get_ref(fi);
+            if f.asks || f.outer || f.probe || f.b_lo == f.b_hi { continue; }
+            let mut marked = NONE;
+            let mut said = NONE;
+            for i in 0..u.marks.len() {
+                let m = u.marks.get_ref(i);
+                if m.fun as usize != fi || m.kind > M_EXPR { continue; }
+                if marked == NONE { marked = m.tok; }
+                if said == NONE && says_caller(u.text_of(m)) { said = m.tok; }
+            }
+            let row = Trusting.{ unit: ui as% u32, fun: fi as% u32, how: T_TEXT, param: NONE, at: said };
+            if said != NONE { out.push(row); }
+            for i in f.p_lo..f.p_hi {
+                let p = u.params.get_ref(i as usize);
+                if !p.raw { continue; }
+                let at = if marked != NONE then marked else if all then handed_on(us, ui, f, p.name) else NONE;
+                if at != NONE { out.push(Trusting.{ unit: ui as% u32, fun: fi as% u32, how: T_POINTER, param: p.name, at: at }); }
+            }
+            for i in f.p_lo..f.p_hi {
+                let bit = (i - f.p_lo) as u64;
+                if bit >= 64 || ((f.trust | f.loose) >> bit) & 1 == 0 { continue; }
+                let p = u.params.get_ref(i as usize);
+                out.push(Trusting.{ unit: ui as% u32, fun: fi as% u32, how: if (f.trust >> bit) & 1 != 0 then T_NUMBER else T_INDEX, param: p.name, at: p.seen_at });
+            }
+        }
+        for i in 0..u.open.len() {
+            out.push(Trusting.{ unit: ui as% u32, fun: NONE, how: T_FIELD, param: i as% u32, at: u.open.get_ref(i).name });
+        }
+    }
+    return out;
+}
+
+pub fn how_name(h: u8) -> &str {
+    return match h {
+        0 => "text",
+        1 => "pointer",
+        2 => "number",
+        3 => "index",
+        _ => "field",
+    };
+}
+
+fn put_trusting(u: &Unit, r: &Trusting, out: &mut vec.Vec<u8>) -> u32 {
+    if r.how != T_FIELD {
+        let f = u.funcs.get_ref(r.fun as usize);
+        u.put_name(f, out);
+        return f.name;
+    }
+    let x = u.open.get_ref(r.param as usize);
+    out.extend_from_slice(u.word(x.owner as usize));
+    out.push(46);
+    out.extend_from_slice(u.word(x.name as usize));
+    return x.name;
+}
+
+struct Row {
+    sites: u32,
+    texts: u32,
+    lines: u32,
+    core: usize,
+}
+
+fn different(us: &[Unit], of: u32) -> u32 {
+    let mut at = vec.Vec::<(u32, u32)>.new();
+    for ui in 0..us.len() {
+        for i in 0..us[ui].marks.len() {
+            if of == NONE || us[ui].marks.get_ref(i).prim == of { at.push((ui as% u32, i as% u32)); }
+        }
+    }
+    let says = fn(k: u32) -> &[u8] {
+        let (ui, i) = at[k as usize];
+        return us[ui as usize].text_of(us[ui as usize].marks.get_ref(i as usize));
+    };
+    let order = text.sorted(at.len(), fn(a: u32, b: u32) -> bool { return text.cmp(says(a), says(b)) < 0; });
+    let mut n: u32 = 0;
+    for k in 0..order.len() {
+        if k == 0 || !text.eq(says(order[k - 1]), says(order[k])) { n = n + 1; }
+    }
+    return n;
+}
+
+fn row_of(us: &[Unit], t: &Table, of: u32) -> Row {
+    let mut r = Row.{ sites: 0, texts: different(us, of), lines: 0, core: 0 };
+    for ui in 0..us.len() {
+        let u = &us[ui];
+        for i in 0..u.marks.len() {
+            let m = u.marks.get_ref(i);
+            if of != NONE && m.prim != of { continue; }
+            r.sites = r.sites + 1;
+            r.lines = r.lines + m.lines;
+        }
+        let mut core = false;
+        for p in 0..t.prims.len() {
+            if of != NONE && p != of as usize { continue; }
+            let c = &t.prims.get_ref(p).core;
+            for k in 0..c.len() {
+                if text.eq(c.get_ref(k).as_bytes(), u.name.as_bytes()) { core = true; }
+            }
+        }
+        if core { r.core = r.core + u.code_lines; }
+    }
+    return r;
+}
+
+fn put_n(out: &mut vec.Vec<u8>, n: u64) {
+    text.push_u64(out, n);
+}
+
+fn pad(out: &mut vec.Vec<u8>, s: &[u8], width: usize, right: bool) {
+    if !right { out.extend_from_slice(s); }
+    for _k in s.len()..width { out.push(32); }
+    if right { out.extend_from_slice(s); }
+}
+
+fn pad_n(out: &mut vec.Vec<u8>, n: u64, width: usize) {
+    let mut d = vec.Vec::<u8>.new();
+    put_n(&mut d, n);
+    pad(out, d.as_slice(), width, true);
+}
+
+fn put_json(out: &mut vec.Vec<u8>, key: &str, v: &[u8]) {
+    diag_out.push_str(out, ",\"");
+    diag_out.push_str(out, key);
+    diag_out.push_str(out, "\":");
+    diag_out.push_json_string(out, v);
+}
+
+fn put_json_n(out: &mut vec.Vec<u8>, key: &str, n: u64) {
+    diag_out.push_str(out, ",\"");
+    diag_out.push_str(out, key);
+    diag_out.push_str(out, "\":");
+    put_n(out, n);
+}
+
+fn marks_text(us: &[Unit], t: &Table, out: &mut vec.Vec<u8>) {
+    for ui in 0..us.len() {
+        let u = &us[ui];
+        for i in 0..u.marks.len() {
+            let m = u.marks.get_ref(i);
+            let (line, col) = u.position(m.tok);
+            let name = u.fn_name(m);
+            out.extend_from_slice(u.name.as_bytes());
+            out.push(58);
+            put_n(out, line as u64);
+            out.push(58);
+            put_n(out, col as u64);
+            diag_out.push_str(out, ": ");
+            diag_out.push_str(out, kind_name(m.kind));
+            if name.len() > 0 {
+                diag_out.push_str(out, if m.kind == M_IMPL then " for " else if m.kind == M_BLOCK || m.kind == M_EXPR then " in " else " ");
+                out.extend_from_slice(name.as_bytes());
+            }
+            if m.prim != NONE {
+                diag_out.push_str(out, " [");
+                out.extend_from_slice(t.prims.get_ref(m.prim as usize).name.as_bytes());
+                diag_out.push_str(out, "]");
+            } else if m.why != W_OK && (t.prims.len() > 0 || m.why == W_NO_TEXT) {
+                diag_out.push_str(out, " [? ");
+                diag_out.push_str(out, problem_of(m.why));
+                diag_out.push_str(out, "]");
+            }
+            diag_out.push_str(out, ": \"");
+            out.extend_from_slice(u.text_of(m));
+            diag_out.push_str(out, "\"\n");
+        }
+    }
+}
+
+pub fn render_text(us: &[Unit], t: &Table) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    marks_text(us, t, &mut out);
+    let tr = trusting(us);
+    if tr.len() > 0 { diag_out.push_str(&mut out, "\nsafe fns that trust their caller, and open pointers:\n"); }
+    for i in 0..tr.len() {
+        let r = tr.get_ref(i);
+        let u = &us[r.unit as usize];
+        let mut name = vec.Vec::<u8>.new();
+        let (line, _) = u.position(put_trusting(u, r, &mut name));
+        let (at, _) = u.position(r.at);
+        out.extend_from_slice(u.name.as_bytes());
+        out.push(58);
+        put_n(&mut out, line as u64);
+        diag_out.push_str(&mut out, ": ");
+        out.extend_from_slice(name.as_slice());
+        diag_out.push_str(&mut out, ": ");
+        diag_out.push_str(&mut out, how_name(r.how));
+        if r.how != T_FIELD && r.param != NONE {
+            out.push(32);
+            out.extend_from_slice(u.word(r.param as usize));
+        }
+        diag_out.push_str(&mut out, ", line ");
+        put_n(&mut out, at as u64);
+        out.push(10);
+    }
+    if t.prims.len() > 0 {
+        diag_out.push_str(&mut out, "\nprimitive   sites  limit  texts  lines   core  side\n");
+        for p in 0..t.prims.len() {
+            let r = row_of(us, t, p as% u32);
+            let q = t.prims.get_ref(p);
+            pad(&mut out, q.name.as_bytes(), 10, false);
+            pad_n(&mut out, r.sites as u64, 7);
+            pad_n(&mut out, q.sites as u64, 7);
+            pad_n(&mut out, r.texts as u64, 7);
+            pad_n(&mut out, r.lines as u64, 7);
+            pad_n(&mut out, r.core as u64, 7);
+            diag_out.push_str(&mut out, if q.outside then "  outside\n" else "  inside\n");
+        }
+    }
+    let all = row_of(us, t, NONE);
+    if out.len() > 0 { out.push(10); }
+    let (sites, texts, lines, nf, core) = (all.sites, all.texts, all.lines, us.len(), all.core);
+    let mut last = f"{sites} markers, {texts} different texts, {lines} lines, {nf} files";
+    if t.prims.len() > 0 { last.push_str(f", {core} lines of core"); }
+    out.extend_from_slice(last.as_bytes());
+    out.push(10);
+    return out;
+}
+
+pub fn render_json(us: &[Unit], t: &Table) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let o = &mut out;
+    diag_out.push_str(o, "{\"markers\":[");
+    let mut first = true;
+    for ui in 0..us.len() {
+        let u = &us[ui];
+        for i in 0..u.marks.len() {
+            let m = u.marks.get_ref(i);
+            let (line, col) = u.position(m.tok);
+            diag_out.push_str(o, if first then "\n{\"file\":" else ",\n{\"file\":");
+            first = false;
+            diag_out.push_json_string(o, u.name.as_bytes());
+            put_json_n(o, "line", line as u64);
+            put_json_n(o, "col", col as u64);
+            put_json(o, "kind", mem.str_bytes(kind_name(m.kind)));
+            put_json(o, "fn", u.fn_name(m).as_bytes());
+            put_json_n(o, "lines", m.lines as u64);
+            if m.prim != NONE {
+                put_json(o, "primitive", t.prims.get_ref(m.prim as usize).name.as_bytes());
+            } else if m.why != W_OK && (t.prims.len() > 0 || m.why == W_NO_TEXT) {
+                put_json(o, "problem", mem.str_bytes(problem_of(m.why)));
+            }
+            put_json(o, "text", u.text_of(m));
+            o.push(125);
+        }
+    }
+    diag_out.push_str(o, "],\n\"trusting\":[");
+    let tr = trusting(us);
+    for i in 0..tr.len() {
+        let r = tr.get_ref(i);
+        let u = &us[r.unit as usize];
+        let mut name = vec.Vec::<u8>.new();
+        let (line, _) = u.position(put_trusting(u, r, &mut name));
+        let (at, _) = u.position(r.at);
+        diag_out.push_str(o, if i == 0 then "\n{\"file\":" else ",\n{\"file\":");
+        diag_out.push_json_string(o, u.name.as_bytes());
+        put_json_n(o, "line", line as u64);
+        put_json(o, "fn", name.as_slice());
+        put_json(o, "how", mem.str_bytes(how_name(r.how)));
+        if r.how != T_FIELD && r.param != NONE { put_json(o, "param", u.word(r.param as usize)); }
+        put_json_n(o, "at", at as u64);
+        o.push(125);
+    }
+    diag_out.push_str(o, "],\n\"primitives\":[");
+    for p in 0..t.prims.len() {
+        let r = row_of(us, t, p as% u32);
+        let q = t.prims.get_ref(p);
+        diag_out.push_str(o, if p == 0 then "\n{\"name\":" else ",\n{\"name\":");
+        diag_out.push_json_string(o, q.name.as_bytes());
+        put_json_n(o, "sites", r.sites as u64);
+        put_json_n(o, "limit", q.sites as u64);
+        put_json_n(o, "texts", r.texts as u64);
+        put_json_n(o, "lines", r.lines as u64);
+        put_json_n(o, "core", r.core as u64);
+        diag_out.push_str(o, if q.outside then ",\"outside\":true}" else ",\"outside\":false}");
+    }
+    let all = row_of(us, t, NONE);
+    diag_out.push_str(o, "],\n\"total\":{\"sites\":");
+    put_n(o, all.sites as u64);
+    put_json_n(o, "texts", all.texts as u64);
+    put_json_n(o, "lines", all.lines as u64);
+    put_json_n(o, "core", all.core as u64);
+    put_json_n(o, "files", us.len() as u64);
+    diag_out.push_str(o, "}}\n");
+    return out;
+}
+
+pub struct Args {
+    pub json: bool,
+    pub library: bool,
+    pub table: string.String,
+    pub roots: vec.Vec<string.String>,
+}
+
+pub fn default_args() -> Args {
+    return Args.{ json: false, library: false, table: string.String.new(), roots: vec.Vec::<string.String>.new() };
+}
+
+pub fn parse_args(args: &[string.String], out: &mut Args) -> Result<bool, string.String> {
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") {
+            return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave unsafe-report`"));
+        }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") { return Result.Ok(true); }
+        if ab.len() < 2 || ab[0] != 45 {
+            out.roots.push(string.String.from_str(a.as_str()));
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(a);
+        let fb = flag.as_bytes();
+        if text.eq_str(fb, "--json") || text.eq_str(fb, "--std") {
+            if inline.is_some() { return Result.Err(f"{flag} takes no value"); }
+            let on = if text.eq_str(fb, "--json") then &mut out.json else &mut out.library;
+            if *on { return Result.Err(f"{flag} given twice"); }
+            *on = true;
+        } else if text.eq_str(fb, "--table") {
+            if out.table.len() > 0 { return Result.Err(f"{flag} given twice"); }
+            match inline {
+                Option.Some(v) => { out.table = v; }
+                Option.None => {
+                    if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                    out.table = string.String.from_str(args[i].as_str());
+                    i = i + 1;
+                }
+            }
+            if out.table.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+        } else {
+            if fmt_cmd.known_flag(fb) { return Result.Err(f"`stave unsafe-report` does not take {flag}"); }
+            return Result.Err(f"unknown flag `{flag}`");
+        }
+    }
+    if out.roots.len() == 0 && !out.library { out.roots.push(string.String.from_str(".")); }
+    return Result.Ok(false);
+}
+
+fn plain_name(dir: &str, name: &[u8]) -> Option<string.String> {
+    let (valid, _) = text.utf8_valid_up_to(name);
+    if valid < name.len() || name.len() == 0 || name[0] == 46 { return Option.None; }
+    let p = paths.join(dir, text.string_of(name).as_str());
+    return match io.read_link(p.as_str()) {
+        Result.Ok(Option.None) => Option.Some(p),
+        _ => Option.None,
+    };
+}
+
+fn walk(root: &str, found: &mut vec.Vec<string.String>) -> Result<(), io.Error> {
+    if !io.kind(root)?.is_dir() {
+        found.push(string.String.from_str(root));
+        return Result.Ok(());
+    }
+    let mut dirs = vec.Vec::<string.String>.new();
+    dirs.push(string.String.from_str(root));
+    let mut k: usize = 0;
+    while k < dirs.len() {
+        let here = string.String.from_str(dirs.get_ref(k).as_str());
+        k = k + 1;
+        let ents = io.read_dir(here.as_str())?;
+        for e in 0..ents.len() {
+            match plain_name(here.as_str(), ents.get_ref(e).name.as_slice()) {
+                Option.Some(p) => {
+                    if ents.get_ref(e).kind.is_dir() {
+                        dirs.push(p);
+                    } else if ents.get_ref(e).kind.is_file() && paths.has_extension(p.as_str(), "stv") {
+                        found.push(p);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+fn stop(what: &str, e: io.Error) -> i32 {
+    let m = fmt_cmd.os_message(e);
+    io.eprint(f"stave: {what}: {m}\n");
+    return fmt_cmd.EXIT_USAGE;
+}
+
+pub fn run() -> i32 {
+    let mut argv = vec.Vec::<string.String>.new();
+    for k in 2..env.count() {
+        match env.arg(k) {
+            Option.Some(s) => { argv.push(s); }
+            Option.None => { return fmt_cmd.usage_error(f"argument {k} is not valid UTF-8"); }
+        }
+    }
+    let mut a = default_args();
+    match parse_args(argv.as_slice(), &mut a) {
+        Result.Ok(help) => {
+            if help {
+                io.print("usage: stave unsafe-report [--json] [--std] [--table FILE] [PATH..]\n");
+                return fmt_cmd.EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    let mut table = Table.none();
+    if a.table.len() > 0 {
+        let name = a.table.as_str();
+        let mut raw = vec.Vec::<u8>.new();
+        match io.read_file(name) {
+            Result.Ok(b) => { raw = b; }
+            Result.Err(e) => { return stop(name, e); }
+        }
+        match read_table(raw.as_slice()) {
+            Result.Ok(t) => { table = t; }
+            Result.Err(m) => {
+                io.eprint(f"stave: {name}: {m}\n");
+                return fmt_cmd.EXIT_USAGE;
+            }
+        }
+    }
+    let mut found = vec.Vec::<string.String>.new();
+    let mut lib = string.String.new();
+    if a.library {
+        match loops_cmd.library_dir() {
+            Result.Ok(d) => { lib = d; }
+            Result.Err(m) => {
+                io.eprint(f"stave: {m}\n");
+                return fmt_cmd.EXIT_USAGE;
+            }
+        }
+        let parts = ["std", "runtime", "runtime-gpu", "runtime-wasm"];
+        for k in 0..parts.len() {
+            let p = paths.join(lib.as_str(), parts[k]);
+            if !files.is_dir(p.as_str()) { continue; }
+            match walk(p.as_str(), &mut found) {
+                Result.Ok(_) => {}
+                Result.Err(e) => { return stop(p.as_str(), e); }
+            }
+        }
+    }
+    let in_lib = found.len();
+    for k in 0..a.roots.len() {
+        let root = a.roots.get_ref(k).as_str();
+        match walk(root, &mut found) {
+            Result.Ok(_) => {}
+            Result.Err(e) => { return stop(root, e); }
+        }
+    }
+    let mut names = vec.Vec::<string.String>.new();
+    for k in 0..found.len() {
+        let p = found.get_ref(k).as_str();
+        names.push(if k < in_lib then paths.display(lib.as_str(), p) else paths.normalize(p));
+    }
+    let order = text.sorted(names.len(), fn(x: u32, y: u32) -> bool { return paths.cmp(names.get_ref(x as usize).as_str(), names.get_ref(y as usize).as_str()) < 0; });
+    let lx = lex.Lexer.new();
+    let mut us = vec.Vec::<Unit>.new();
+    let mut code = fmt_cmd.EXIT_OK;
+    for k in 0..order.len() {
+        let i = order[k] as usize;
+        let name = names.get_ref(i).as_str();
+        if k > 0 && text.eq_str(names.get_ref(order[k - 1] as usize).as_bytes(), name) { continue; }
+        let mut src = vec.Vec::<u8>.new();
+        match io.read_file(found.get_ref(i).as_str()) {
+            Result.Ok(b) => { src = b; }
+            Result.Err(e) => { return stop(name, e); }
+        }
+        let mut u = scan(&lx, name, src);
+        if u.bad_code != 0 {
+            let (n, at) = (u.bad_code, u.bad_at);
+            io.eprint(f"stave: {name}: lexical error {n} at byte {at}: its markers may be wrong\n");
+            code = fmt_cmd.EXIT_USER;
+        }
+        sort_marks(&table, &mut u);
+        us.push(u);
+    }
+    find_trust(us.as_mut_slice());
+    let shown = if a.json then render_json(us.as_slice(), &table) else render_text(us.as_slice(), &table);
+    let _ = io.write_all(1, shown.as_slice());
+    return code;
+}

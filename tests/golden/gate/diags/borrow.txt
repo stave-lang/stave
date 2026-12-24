@@ -21,6 +21,21 @@ e0501_pick_offset_over_path.stv:10:5: error[E0501]: cannot assign to `p`: it has
   e0501_pick_offset_over_path.stv:8:20: `&` borrow of `p.b` created here
   e0501_pick_offset_over_path.stv:11:24: borrow used later here
   fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/idle_marker.stv
+idle_marker.stv:9:13: warning[E0816]: this `unsafe(..)` holds no unsafe operation
+  idle_marker.stv:9:13: obligation with nothing to justify
+  fix: remove the marker and its obligation
+idle_marker.stv:10:5: warning[E0816]: this `unsafe(..)` holds no unsafe operation
+  idle_marker.stv:10:5: obligation with nothing to justify
+  fix: remove the marker and its obligation
+idle_marker.stv:13:12: warning[E0816]: this `unsafe(..)` holds no unsafe operation
+  idle_marker.stv:13:12: obligation with nothing to justify
+  fix: remove the marker and its obligation
+=== conformance/borrow/idle_marker_after_error.stv
+idle_marker_after_error.stv:10:12: error[E0502]: use of moved value `v`
+  idle_marker_after_error.stv:10:12: used here after the move
+  idle_marker_after_error.stv:9:9: `v` moved here
+  fix: use `v` before it is moved, or pass a reference (`&v`) instead of moving it
 === conformance/borrow/neg_arm_coerce_reborrow.stv
 neg_arm_coerce_reborrow.stv:16:5: error[E0501]: cannot assign to `*r`: it has a live `&` borrow
   neg_arm_coerce_reborrow.stv:16:5: assign to here
@@ -2866,6 +2881,64 @@ neg_vec_place_uses.stv:111:9: error[E0501]: cannot borrow `local[_]`: it has a l
   neg_vec_place_uses.stv:110:15: `&mut` borrow of `local` created here
   neg_vec_place_uses.stv:112:5: borrow used later here
   fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/place_address_neg.stv
+place_address_neg.stv:7:1: error[E0809]: `static mut N` is only allowed in the `std` and `runtime` packages
+  place_address_neg.stv:7:1: `static mut` here
+  fix: declare `static N: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+place_address_neg.stv:10:18: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:10:18: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:12:15: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:12:15: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:13:18: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:13:18: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:14:19: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:14:19: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:20:14: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:20:14: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:21:13: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:21:13: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:22:14: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:22:14: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:23:14: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:23:14: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:28:22: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:28:22: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:29:21: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:29:21: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:30:16: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:30:16: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:31:16: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:31:16: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:32:16: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:32:16: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:33:20: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:33:20: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:34:20: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:34:20: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:35:16: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:35:16: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:39:26: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:39:26: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+place_address_neg.stv:40:26: error[E0803]: unsafe operation outside `unsafe(..)`
+  place_address_neg.stv:40:26: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
 === conformance/borrow/rank_assign_keeps_guard.stv
 rank_assign_keeps_guard.stv:11:13: error[E1405]: `main.kept` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order
   rank_assign_keeps_guard.stv:11:13: acquires rank 1 here

@@ -306,12 +306,14 @@ impl lw.Lower {
         }
         let lo = self.e_plo.as_slice()[e] as usize;
         let n = self.e_pn.as_slice()[e] as usize;
+        let (_, mutable, raw) = self.pointee(cur_t);
+        let cast_last = want_mut && raw && !mutable;
         for k in 0..n {
             let r = lo + k;
             let pk = self.pj_kind.as_slice()[r];
             let ft = self.pj_ty.as_slice()[r];
             let a = self.pj_a.as_slice()[r];
-            let last = k + 1 == n && !materialize;
+            let last = k + 1 == n && !materialize && !cast_last;
             if pk == lw.PJ_ELEM {
                 let i = self.pj_op.as_slice()[r];
                 if a != lw.PJ_CHECKED {
@@ -347,7 +349,7 @@ impl lw.Lower {
             cur = s;
             cur_t = st;
         }
-        if want != NONE && (n == 0 || materialize) {
+        if want != NONE && (n == 0 || materialize || cast_last) {
             cur = self.convert_ptr(cur, cur_t, want);
             cur_t = want;
         }

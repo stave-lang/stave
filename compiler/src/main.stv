@@ -1,8 +1,3 @@
-// `stave` CLI dispatcher: `stave ir emit ...` (`ir_emit`), `stave ir ...` (`ir_cmd`), `stave fmt
-// ...` (`fmt_cmd`), `stave loops ...` (`loops_main`), `stave dup ...` (`dup_cmd`), `stave run
-// ...` (`run_cmd`), `stave test ...` (`test_cmd`), `stave effects ...` (`effects_cmd`), `stave
-// explain ...` (`explain_cmd`), `stave fix ...` (`fix_cmd`), and `stave build|check ...`
-// (`build_cmd`).
 import build_cmd;
 import dup_cmd;
 import effects_cmd;
@@ -16,6 +11,7 @@ import loops_main;
 import run_cmd;
 import test_cmd;
 import text;
+import unsafe_cmd;
 import std.env;
 
 fn main() -> i32 {
@@ -33,6 +29,7 @@ fn main() -> i32 {
         if text.eq_str(cmd.as_bytes(), "effects") { return effects_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "explain") { return explain_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "fix") { return fix_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "unsafe-report") { return unsafe_cmd.run(); }
     }
     return build_cmd.run();
 }

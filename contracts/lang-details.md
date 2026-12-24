@@ -685,6 +685,21 @@ fault during the same thread's panic report ends it with exit 101 (contracts/int
 - A cast chain whose first step does not target a raw pointer (`p as &mut T as *const T`)
   evaluates `p` by value (moving `p`, or E0504 behind `&`).
 
+## §3 The address of a place behind a raw pointer
+
+- `&P as *const T` and `&mut P as *mut T` with `P` = `*p` (`p` a raw pointer) or a `static mut`,
+  followed by any number of fields, tuple positions, and array indices, only compute an address
+  (borrow-model M20): no `unsafe`, also in a fn `without(unsafe)`. The borrow must be the
+  operand of the cast; parentheses change nothing: `(&mut (*p).f) as *mut T`.
+- Each array index is tested (`Bounds`), as in every other place.
+- An unsafe operation inside `p` or an index still needs `unsafe`: `&mut (*p).v[*q] as *mut T`
+  is E0803 at `*q`, `&mut (**b).a as *mut T` at the inner `*b`.
+- Still E0803: a borrow that is kept, given to a call, or cast in a later expression
+  (`&mut *p`), a read (`(*p).v[1]`), a second dereference (`*(*b).p`, a field of a `&` field), an
+  index into a slice or a `vec.Vec` behind `p` (its pointer is read from memory), and a range
+  `[a..b]`.
+- `&mut X` of a `static mut` as a reference stays E0809.
+
 ## §3 A `&mut` given where a reference of another form is wanted
 
 - The coercions that change what a reference points to (`[T; N]` to `[T]`, `[T align A]` to

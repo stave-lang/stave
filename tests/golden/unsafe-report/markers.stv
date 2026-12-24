@@ -1,0 +1,36 @@
+import std.mem;
+
+struct Word {
+    v: u32,
+}
+
+unsafe("claim: a Word is one u32") impl Send for Word {}
+
+unsafe("all-zero bytes are a Word") impl mem.Zeroable for Word {}
+
+unsafe("view: p is aligned and readable") fn first(p: *const u32) -> u32 {
+    return unsafe("view: p is aligned and readable") *p;
+}
+
+fn quoted() -> usize {
+    let a = "unsafe(\"no marker\") { }";
+    let b = '"';
+    // unsafe("no marker") { }
+    return a.len() + (b as usize);
+}
+
+fn twice(xs: &[u32]) -> u32 {
+    if xs.len() < 2 { return 0; }
+    let p = mem.slice_ptr(xs);
+    let n = unsafe("view: two elements") first(p) + unsafe("view: \"two\" elements") first(p);
+    unsafe("view: two elements") {
+        let m = unsafe("view: element 1") *((p as usize + 4) as *const u32);
+        return n + m;
+    }
+}
+
+fn main() {
+    let xs = [1u32, 2, 3];
+    let w = Word.{ v: twice(&xs) };
+    let _ = quoted() + w.v as usize;
+}

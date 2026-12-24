@@ -1,0 +1,46 @@
+//~ EXIT 0
+struct Inner { pub x: u32, pub y: u32 }
+struct S { pub a: u32, pub v: [u32; 4], pub t: (u32, u64), pub i: Inner }
+struct G<T> { pub n: u64, pub e: T }
+
+fn slot<T>(p: *const G<T>) -> *mut T without(unsafe) {
+    return &mut (*p).e as *mut T;
+}
+
+fn places(p: *const S, i: usize) -> [*mut u32; 5] without(unsafe) {
+    return [
+        &mut (*p).a as *mut u32,
+        &mut (*p).v[i] as *mut u32,
+        &mut (*p).t.0 as *mut u32,
+        &mut (*p).i.y as *mut u32,
+        &mut (*(&mut *p as *mut S)).i.x as *mut u32,
+    ];
+}
+
+fn entry(p: *const [u32], i: usize) -> *mut u32 {
+    return unsafe("p is a live slice") &mut (*p)[i] as *mut u32;
+}
+
+fn main() -> i32 {
+    let mut s = S.{ a: 1, v: [2, 3, 4, 5], t: (6, 7), i: Inner.{ x: 8, y: 9 } };
+    let ps = places(&mut s as *mut S as *const S, 2);
+    let mut sum: u32 = 0;
+    for i in 0..ps.len() {
+        let q = ps[i];
+        unsafe("each address is a field of `s`, which is live, lent as `&mut`, and not borrowed") {
+            sum = sum + *q;
+            *q = 0;
+        }
+    }
+    if sum != 1 + 4 + 6 + 9 + 8 { return 1; }
+    if s.a != 0 || s.v[2] != 0 || s.t.0 != 0 || s.i.y != 0 || s.i.x != 0 { return 2; }
+    if s.v[1] != 3 || s.t.1 != 7 { return 3; }
+    let mut g = G::<u16>.{ n: 1, e: 7 };
+    let q = slot(&mut g as *mut G<u16> as *const G<u16>);
+    unsafe("`q` is the field of `g`") { *q = 9; }
+    let mut a: [u32; 3] = [1, 2, 3];
+    let r = &mut a;
+    let e = entry(&mut r[0..3] as *mut [u32] as *const [u32], 1);
+    unsafe("`e` is an element of `a`") { *e = 5; }
+    return if g.e == 9 && g.n == 1 && a[1] == 5 then 0 else 4;
+}

@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+unsafe("sigs from stdlib.h") extern "C" {
+    fn labs(x: i64) -> i64 without(alloc, trap, rec, lock, unsafe, io, block);
+    fn exit(x: i32) -> never without(alloc, lock, block);
+}
+
+fn call(x: i64) -> i64 {
+    if x > 0 { exit(1); } //~ ERROR E0803
+    return labs(x);
+}
+
+fn denied(x: i64) without(unsafe) {
+    exit(1); //~ ERROR E0803
+}
+
+fn value() {
+    let f = labs; //~ ERROR E0807
+}
+
+fn clause(x: i64) requires(labs(x) > 0) {} //~ ERROR E0211
+
+fn main() {}

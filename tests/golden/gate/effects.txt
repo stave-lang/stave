@@ -662,6 +662,13 @@ run_target.stv: main.main: none
 -- codes: E0501
 === conformance/borrow/e0501_pick_offset_over_path.stv exit 1
 -- codes: E0501
+=== conformance/borrow/idle_marker.stv exit 0
+idle_marker.stv: main.read: unsafe
+idle_marker.stv: main.idle: trap unsafe
+idle_marker.stv: main.kept: trap unsafe
+idle_marker.stv: main.main: none
+=== conformance/borrow/idle_marker_after_error.stv exit 1
+-- codes: E0502
 === conformance/borrow/neg_arm_coerce_reborrow.stv exit 1
 -- codes: E0501 E0502 E0513
 === conformance/borrow/neg_cast_mut_chain.stv exit 1
@@ -870,6 +877,21 @@ run_target.stv: main.main: none
 -- codes: E0501 E0502 E0503 E0504 E0512 E0513
 === conformance/borrow/neg_vec_place_uses.stv exit 1
 -- codes: E0501 E0502 E0504 E0510
+=== conformance/borrow/place_address.stv exit 0
+place_address.stv: main.slot<u16>: none
+place_address.stv: main.places: trap
+place_address.stv: main.whole: none
+place_address.stv: main.main: trap unsafe
+=== conformance/borrow/place_address_bounds.stv exit 0
+place_address_bounds.stv: main.at: trap
+place_address_bounds.stv: main.main: trap
+=== conformance/borrow/place_address_const.stv exit 0
+place_address_const.stv: main.slot<u16>: none
+place_address_const.stv: main.places: trap
+place_address_const.stv: main.entry: trap unsafe
+place_address_const.stv: main.main: trap unsafe
+=== conformance/borrow/place_address_neg.stv exit 1
+-- codes: E0803 E0809
 === conformance/borrow/pos_arm_coerce_reborrow.stv exit 0
 pos_arm_coerce_reborrow.stv: main.look: trap
 pos_arm_coerce_reborrow.stv: main.size: none
@@ -2876,6 +2898,14 @@ generic_instance.stv: main.main: alloc trap
 -- codes: E1401
 === conformance/effects/impl_alias_names.stv exit 1
 -- codes: E1402
+=== conformance/effects/import_promise.stv exit 0
+import_promise.stv: main.labs: trap rec
+import_promise.stv: main.strlen: trap rec unsafe
+import_promise.stv: main.dist: trap rec
+import_promise.stv: main.len: trap rec unsafe
+import_promise.stv: main.main: none
+=== conformance/effects/import_promise_neg.stv exit 1
+-- codes: E0211 E0803 E0807
 === conformance/effects/instance_cond_forms.stv exit 1
 -- codes: E1402
 === conformance/effects/instance_rec_graph.stv exit 1

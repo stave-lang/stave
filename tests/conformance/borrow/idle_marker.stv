@@ -1,0 +1,24 @@
+//~ CHECK-ONLY
+struct R { pub a: u32, pub v: [u32; 4] }
+
+unsafe("p is valid for reads") fn read(p: *const u32) -> u32 {
+    return unsafe("p is valid (this fn's obligation)") *p;
+}
+
+fn idle(p: *mut R, a: u32) -> *mut u32 {
+    let b = unsafe("nothing") (a + 1); //~ WARNING E0816
+    unsafe("nothing in the block") {   //~ WARNING E0816
+        let c = b + 1;
+    }
+    return unsafe("an address only") &mut (*p).v[1] as *mut u32; //~ WARNING E0816
+}
+
+fn kept(p: *mut R) -> u32 {
+    let a = unsafe("p is valid") (*p).a;
+    let b = unsafe("p is valid") read(&(*p).a as *const u32);
+    let r = unsafe("p is valid and not aliased") &mut *p;
+    r.a = 1;
+    return a + b;
+}
+
+fn main() {}

@@ -153,6 +153,8 @@ kind = "Cpuid"
 arch = "x86"
 params = ["u32", "u32"]
 ret = "u32x4"
+safe = true
+why = "reads CPU identification for any leaf; every leaf gives a value and no memory is touched"
 
 [[intrinsic]]
 name = "xgetbv"
@@ -188,6 +190,8 @@ kind = "LinkDynamic"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "a link-time constant"
 
 [[intrinsic]]
 name = "thread_start_addr"
@@ -195,6 +199,8 @@ kind = "ThreadStartAddr"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made stub, a number"
 
 [[intrinsic]]
 name = "main_addr"
@@ -202,6 +208,8 @@ kind = "MainAddr"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made stub, a number"
 
 [[intrinsic]]
 name = "signal_handler_addr"
@@ -209,6 +217,8 @@ kind = "SignalHandlerAddr"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made stub, a number"
 
 [[intrinsic]]
 name = "site_table"
@@ -216,6 +226,8 @@ kind = "SiteTable"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made table, a number; a read of the table is its own obligation"
 
 [[intrinsic]]
 name = "gpu_table"
@@ -223,6 +235,8 @@ kind = "GpuTable"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made table, a number; a read of the table is its own obligation"
 
 [[intrinsic]]
 name = "pc_table"
@@ -230,6 +244,8 @@ kind = "PcTable"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made table, a number; a read of the table is its own obligation"
 
 [[intrinsic]]
 name = "stack_table"
@@ -237,6 +253,8 @@ kind = "StackTable"
 arch = "both"
 params = []
 ret = "usize"
+safe = true
+why = "the address of a compiler-made table, a number; a read of the table is its own obligation"
 
 [[intrinsic]]
 name = "thread_block"
@@ -272,6 +290,8 @@ kind = "CpuBaseline"
 arch = "both"
 params = []
 ret = "u64"
+safe = true
+why = "a compile-time constant"
 
 [[intrinsic]]
 name = "thread_clone"
@@ -641,6 +661,8 @@ kind = "Ptx(40)"
 arch = "ptx"
 params = []
 ret = "unit"
+safe = true
+why = "a fence only orders accesses, it makes none"
 
 [[intrinsic]]
 name = "fence_sc_sys"
@@ -648,6 +670,8 @@ kind = "Ptx(41)"
 arch = "ptx"
 params = []
 ret = "unit"
+safe = true
+why = "a fence only orders accesses, it makes none"
 
 [[intrinsic]]
 name = "fence_acqrel_gpu"
@@ -655,6 +679,8 @@ kind = "Ptx(42)"
 arch = "ptx"
 params = []
 ret = "unit"
+safe = true
+why = "a fence only orders accesses, it makes none"
 
 [[intrinsic]]
 name = "nanosleep"
@@ -662,6 +688,8 @@ kind = "Ptx(43)"
 arch = "ptx"
 params = ["u32"]
 ret = "unit"
+safe = true
+why = "delays the thread for any argument; no memory is touched"
 
 [[intrinsic]]
 name = "globaltimer"
@@ -669,6 +697,8 @@ kind = "Ptx(44)"
 arch = "ptx"
 params = []
 ret = "u64"
+safe = true
+why = "reads a clock"
 
 [[intrinsic]]
 name = "clock64"
@@ -676,6 +706,8 @@ kind = "Ptx(45)"
 arch = "ptx"
 params = []
 ret = "u64"
+safe = true
+why = "reads a clock"
 
 [[intrinsic]]
 name = "tid_x"
@@ -683,6 +715,8 @@ kind = "Ptx(46)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "tid_y"
@@ -690,6 +724,8 @@ kind = "Ptx(47)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "tid_z"
@@ -697,6 +733,8 @@ kind = "Ptx(48)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ntid_x"
@@ -704,6 +742,8 @@ kind = "Ptx(49)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ntid_y"
@@ -711,6 +751,8 @@ kind = "Ptx(50)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ntid_z"
@@ -718,6 +760,8 @@ kind = "Ptx(51)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ctaid_x"
@@ -725,6 +769,8 @@ kind = "Ptx(52)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ctaid_y"
@@ -732,6 +778,8 @@ kind = "Ptx(53)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "ctaid_z"
@@ -739,6 +787,8 @@ kind = "Ptx(54)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "nctaid_x"
@@ -746,6 +796,8 @@ kind = "Ptx(55)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "nctaid_y"
@@ -753,6 +805,8 @@ kind = "Ptx(56)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "nctaid_z"
@@ -760,6 +814,8 @@ kind = "Ptx(57)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "laneid"
@@ -767,6 +823,8 @@ kind = "Ptx(58)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "smid"
@@ -774,6 +832,8 @@ kind = "Ptx(59)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads a special register that every thread has"
 
 [[intrinsic]]
 name = "activemask"
@@ -781,6 +841,8 @@ kind = "Ptx(60)"
 arch = "ptx"
 params = []
 ret = "u32"
+safe = true
+why = "reads which lanes run now; the value may be stale, never invalid"
 
 [[intrinsic]]
 name = "match_any_u32"
@@ -879,6 +941,8 @@ kind = "LibAbort"
 arch = "x86"
 params = []
 ret = "unit"
+safe = true
+why = "ends the process by an illegal instruction and never returns, from any state"
 
 [[intrinsic]]
 name = "lib_region"
@@ -886,6 +950,8 @@ kind = "LibRegion"
 arch = "x86"
 params = []
 ret = "usize"
+safe = true
+why = "a link-time constant"
 
 [[intrinsic]]
 name = "lib_relocated"
@@ -893,6 +959,8 @@ kind = "LibRelocated"
 arch = "x86"
 params = []
 ret = "usize"
+safe = true
+why = "compares a constant word of the library's own image with its address"
 
 [[intrinsic]]
 name = "lib_resume"

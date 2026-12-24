@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import std.vec;
+
+fn idle(a: u32) -> u32 {
+    return unsafe("nothing") (a + 1);
+}
+
+fn moved(v: vec.Vec<u32>) -> usize {
+    let w = v;
+    return v.len() + w.len(); //~ ERROR E0502
+}
+
+fn main() {}

@@ -1,19 +1,3 @@
-// The unsafe-operation rule (E0803) over the checked bodies, read from the body checker's facts
-// (`tc_facts` rows, node types): each operation outside every `unsafe(..)` block or expression of
-// its body is reported where stage0 reports it, and its body has an error. The operations:
-// - `*` on a raw pointer (at the `*`);
-// - any use of a `static mut` (at its name);
-// - the built-in methods `read`, `write`, `write_stream` (at the name), and `fence_stream` (at
-//   its name), before their argument count is checked;
-// - `soa_read` and `soa_write` with their turbofish (at the name), and a call of an `unsafe` fn,
-//   method, or trait method, or of an `extern` import (at the callee's name), once the checker
-//   accepted the call's argument count (stage0 checks the count first: a call it refuses as E0201
-//   `arity` is not an unsafe operation);
-// - the `next` a `for` loop calls when it is `unsafe` (at the loop's source).
-// An `unsafe` fn's body is no unsafe context; a closure or `spawn` body is inside the contexts
-// around it. A form whose answer the checker left undecided (an operand it did not type, a
-// method call whose `(` is not found) reports nothing and leaves its body's error state unknown
-// (`tc_facts.B_ERROR_UNK`).
 import ast;
 import bkinds;
 import cg_whole;
@@ -24,10 +8,12 @@ import diag_tc;
 import files;
 import generated.node_kinds;
 import generated.terminals;
+import gpu_types;
 import inst;
 import intern;
 import items;
 import lex;
+import manifest;
 import modules;
 import resolve;
 import sigs;
@@ -35,21 +21,32 @@ import source;
 import tc_builtins;
 import tc_facts;
 import tc_rows;
+import text;
 import ir.types;
+import prims.perm;
 import prims.search;
 import prims.sort;
 import std.idx;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
+const NO_ROW: usize = idx.NONE as usize;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
 const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_CAST: u8 = node_kinds.KIND_CAST;
 const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_STMT: u8 = node_kinds.KIND_STMT;
 const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+const ST_NONE: u8 = 0;
+const ST_RAW: u8 = 1;
+const ST_OPEN: u8 = 2;
 
 struct Found {
     tok: vec.Vec<u32>,
@@ -172,24 +169,25 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
 fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds) -> Found {
     let mut out = Found.{ tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
     let mut dp = Depth.{ d: NONE, depth: vec.Vec::<u32>.new() };
-    derefs(&mut out, &mut dp, tc, &sg.cx.tab, ds, t, tree);
+    let w = Look.{ tc: tc, tab: &sg.cx.tab, ds: ds, t: t, tree: tree };
+    let addr = addresses(&w);
+    derefs(&mut out, &mut dp, &w, addr.as_slice());
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let fx = &tc.fx;
     let refused = refused_calls(tc);
-    let fence = modules.lookup(&nm.tab, mem.str_bytes("fence_stream"));
-    let soa_read = modules.lookup(&nm.tab, mem.str_bytes("soa_read"));
-    let soa_write = modules.lookup(&nm.tab, mem.str_bytes("soa_write"));
+    let bifns = unsafe_bifns(nm);
     let ks = fx.kind.as_slice();
     let cs = fx.decl.as_slice();
     for x in 0..fx.rows() {
         let k = ks[x];
         let c = cs[x];
         if c == NONE { continue; }
-        let call = k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT;
-        if !unsafe_step(tc, sg, ds, x, call, &[fence, soa_read, soa_write]) { continue; }
+        let call = is_call(k);
+        if !unsafe_step(tc, sg, ds, x, call, &bifns) { continue; }
         let b = row_body(tc, ds, tree, x);
         let tok = fx.tok.as_slice()[x];
-        if b.d == NONE || !dp.outside(t, tree, b, tok) { continue; }
+        if b.d == NONE || (k == tc_facts.T_GLOBAL && search.contains(addr.as_slice(), tok)) { continue; }
+        if !dp.outside(t, tree, b, tok) { continue; }
         let mut at = tok;
         let mut node = NONE;
         if k == tc_facts.T_NEXT {
@@ -204,10 +202,130 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
         } else if k == tc_facts.T_BIFN || call {
             // (a `T_FN` row at another token makes a fn item a value: no call)
             if call && consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
-            if (call || c != fence) && search.contains(refused.as_slice(), tok) { continue; }
+            if (call || c != bifns[0]) && search.contains(refused.as_slice(), tok) { continue; }
             at = cg_whole.callee_name(&ix, tok);
         }
         if at == NONE { out.unk.push(b.d); } else { out.add(b.d, at, node); }
+    }
+    return out;
+}
+
+pub fn idle(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let own = judged(fl);
+    let kinds = tree.kind.as_slice();
+    let mut marks = vec.Vec::<u32>.new();
+    let mut ends = vec.Vec::<u32>.new();
+    let mut bodies = vec.Vec::<u32>.new();
+    for dd in 0..ds.decls() {
+        let b = body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE || tc.fx.body.as_slice()[dd] & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) != 0 { continue; }
+        let p = package_of(ds, md, b.d);
+        if p >= own.len() || !own.as_slice()[p] { continue; }
+        let n = marks.len();
+        for r in b.lo..b.g + 1 {
+            if (kinds[r] != K_STMT && kinds[r] != K_UNARY) || consteval.tk(t, tree.tok.as_slice()[r]) != terminals.T_KW_UNSAFE { continue; }
+            marks.push(tree.tok.as_slice()[r]);
+            ends.push(tree.tok_end.as_slice()[r]);
+        }
+        if marks.len() > n { bodies.push(b.d); }
+    }
+    if marks.len() == 0 { return; }
+    let held = duties(tc, sg, ds, md, fl, nm, t, tree, bodies.as_slice());
+    let s = held.as_slice();
+    for i in 0..marks.len() {
+        let at = search.lower_bound(s, marks.as_slice()[i]);
+        if at < s.len() && s[at] < ends.as_slice()[i] { continue; }
+        let (fi, lo, z) = modules.tok_span(lx, set, t, marks.as_slice()[i]);
+        d.begin(816, "");
+        d.end(fi, lo, z);
+    }
+}
+
+fn duties(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, bodies: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let w = Look.{ tc: tc, tab: &sg.cx.tab, ds: ds, t: t, tree: tree };
+    let addr = addresses(&w);
+    let bifns = unsafe_bifns(nm);
+    let chosen = by_target(fl);
+    let gt = &sg.gpu.gt;
+    let fx = &tc.fx;
+    for i in 0..bodies.len() {
+        let b = body_of(tc, ds, tree, bodies[i]);
+        let home = package_of(ds, md, b.d);
+        for r in b.lo..b.g + 1 {
+            let a = tree.tok.as_slice()[r];
+            let space = gpu_types.classify_space(w.tab, gt, tc.nty.as_slice()[r]);
+            let star = w.star(b, r);
+            if (star == ST_RAW && !search.contains(addr.as_slice(), a)) || star == ST_OPEN || (space != gpu_types.MS_NONE && space != gpu_types.MS_HOST) { out.push(a); }
+        }
+        let (lo, hi) = steps(fx, b);
+        for x in lo..hi {
+            let k = fx.kind.as_slice()[x];
+            let c = fx.decl.as_slice()[x];
+            let tok = fx.tok.as_slice()[x];
+            let call = is_call(k);
+            let open = k == tc_facts.T_UNK || (call && (c == NONE || c as usize >= ds.decls()));
+            let to = if call && !open then package_of(ds, md, c) else home;
+            let away = to != home && (to >= chosen.len() || chosen.as_slice()[to]);
+            let step = !open && c != NONE && unsafe_step(tc, sg, ds, x, call, &bifns);
+            let taken = k == tc_facts.T_GLOBAL && search.contains(addr.as_slice(), tok);
+            if open || away || (step && !taken) { out.push(tok); }
+        }
+    }
+    return perm.gather(out.as_slice(), sort.sort_perm(out.as_slice()).as_slice());
+}
+
+fn unsafe_bifns(nm: &intern.Interned) -> [u32; 3] {
+    return [modules.lookup(&nm.tab, mem.str_bytes("fence_stream")), modules.lookup(&nm.tab, mem.str_bytes("soa_read")), modules.lookup(&nm.tab, mem.str_bytes("soa_write"))];
+}
+
+fn is_call(k: u8) -> bool {
+    return k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT;
+}
+
+fn package_of(ds: &decls.Decls, md: &modules.Modules, c: u32) -> usize {
+    let m = ds.module.as_slice()[c as usize];
+    return if m == NONE then NO_ROW else md.mod_pkg.as_slice()[m as usize] as usize;
+}
+
+fn judged(fl: &files.FileList) -> vec.Vec<bool> {
+    let mut out = vec.Vec::<bool>.with_capacity(fl.pkg_builtin.len());
+    let root = files.root_pkg_idx(fl);
+    let at = if root < fl.pkg_builtin.len() then package_dir(fl, root) else string.String.new();
+    for p in 0..fl.pkg_builtin.len() {
+        out.push(!fl.pkg_builtin.as_slice()[p] || holds_dir(package_dir(fl, p).as_bytes(), at.as_bytes()));
+    }
+    return out;
+}
+
+fn package_dir(fl: &files.FileList, p: usize) -> string.String {
+    let dir = text.lossy_str(fl.pkg_dir_raw.row(p));
+    return files.dir_key(if dir.len() == 0 then "." else dir.as_str(), "/proc/self/cwd");
+}
+
+fn holds_dir(outer: &[u8], dir: &[u8]) -> bool {
+    let n = outer.len();
+    return n > 0 && n <= dir.len() && dir[0..n].eq(outer) && (n == dir.len() || dir[n] == 47);
+}
+
+fn by_target(fl: &files.FileList) -> vec.Vec<bool> {
+    let mut names = vec.Vec::<string.String>.new();
+    for m in 0..fl.man_pkg.len() {
+        let lo = fl.man_off.as_slice()[m] as usize;
+        let hi = fl.man_off.as_slice()[m + 1] as usize;
+        let man = manifest.parse(&fl.man_bytes.as_slice()[lo..hi]);
+        for k in 0..man.deps.len() {
+            if man.dep_target.get_ref(k).len() > 0 { names.push(text.string_of(man.deps.get_ref(k).name.as_bytes())); }
+        }
+    }
+    let mut out = vec.Vec::<bool>.with_capacity(fl.pkg_name.len());
+    for p in 0..fl.pkg_name.len() {
+        out.push(fl.pkg_builtin.as_slice()[p] && text.eq_str(fl.pkg_name.get_ref(p).as_bytes(), "runtime"));
+    }
+    for k in 0..fl.dep_pkg.len() {
+        for j in 0..names.len() {
+            if text.eq(names.get_ref(j).as_bytes(), fl.dep_name.get_ref(k).as_bytes()) { out.as_mut_slice()[fl.dep_pkg.as_slice()[k] as usize] = true; }
+        }
     }
     return out;
 }
@@ -220,25 +338,147 @@ fn unsafe_step(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, 
         return c == bifns[0] || ((c == bifns[1] || c == bifns[2]) && tc.fx.ty.as_slice()[x] != NONE);
     }
     if c as usize >= ds.decls() { return false; }
-    if call { return sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0; }
-    return k == tc_facts.T_GLOBAL && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0;
+    if call { return sg.sflags.as_slice()[c as usize] & (sigs.SF_UNSAFE | sigs.SF_SAFE_CALL) == sigs.SF_UNSAFE; }
+    return k == tc_facts.T_GLOBAL && is_static_mut(ds, c);
 }
 
-fn derefs(out: &mut Found, dp: &mut Depth, tc: &tc_rows.Typeck, tab: &types.Table, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
-    let kinds = tree.kind.as_slice();
+view struct Look {
+    tc: &tc_rows.Typeck,
+    tab: &types.Table,
+    ds: &decls.Decls,
+    t: &lex.Tokens,
+    tree: &ast.Ast,
+}
+
+fn addresses(w: &Look) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let kinds = w.tree.kind.as_slice();
+    for dd in 0..w.ds.decls() {
+        let b = body_of(w.tc, w.ds, w.tree, dd as% u32);
+        if b.d == NONE { continue; }
+        for r in b.lo..b.g + 1 {
+            if kinds[r] != K_CAST { continue; }
+            let ks = w.tree.kids.row(r);
+            if ks.len() < 2 || w.first(b.base + ks[1] as usize) != terminals.T_STAR { continue; }
+            let u = w.bare(b, b.base + ks[0] as usize);
+            if kinds[u] != K_UNARY || w.first(u) != terminals.T_AMP { continue; }
+            let q = w.tree.kids.row(u);
+            let at = w.root(b, b.base + q[q.len() - 1] as usize);
+            if at != NONE { out.push(at); }
+        }
+    }
+    return perm.gather(out.as_slice(), sort.sort_perm(out.as_slice()).as_slice());
+}
+
+impl Look {
+    fn star(&self, b: Body, r: usize) -> u8 {
+        if self.tree.kind.as_slice()[r] != K_UNARY || self.first(r) != terminals.T_STAR { return ST_NONE; }
+        let ks = self.tree.kids.row(r);
+        if ks.len() != 1 { return ST_NONE; }
+        let o = self.tc.nty.as_slice()[b.base + ks[0] as usize];
+        if o == NONE || o == UNK || tc_rows.is_lit(o) { return ST_OPEN; }
+        return if o == ERR || self.tab.tag_of(o) != types.TK_PTR then ST_NONE else ST_RAW;
+    }
+
+    fn first(&self, r: usize) -> u8 {
+        return consteval.tk(self.t, self.tree.tok.as_slice()[r]);
+    }
+
+    fn within(&self, b: Body, r: usize) -> usize {
+        let ks = self.tree.kids.row(r);
+        if self.tree.kind.as_slice()[r] != K_PRIMARY || self.first(r) != terminals.T_L_PAREN || ks.len() != 1 { return NO_ROW; }
+        let c = b.base + ks[0] as usize;
+        let ends = self.tree.tok_end.as_slice();
+        return if ends[c] + 1 == ends[r] then c else NO_ROW;
+    }
+
+    fn bare(&self, b: Body, r0: usize) -> usize {
+        let mut r = r0;
+        loop {
+            let ks = self.tree.kids.row(r);
+            let c = if self.tree.kind.as_slice()[r] == K_UNARY && self.first(r) == terminals.T_KW_UNSAFE then b.base + ks[ks.len() - 1] as usize else self.within(b, r);
+            if c == NO_ROW { return r; }
+            r = c;
+        }
+    }
+
+    fn root(&self, b: Body, r0: usize) -> u32 {
+        let mut r = r0;
+        let mut index = false;
+        loop {
+            let k = self.tree.kind.as_slice()[r];
+            if k == K_UNARY { return self.pointer(b, r, index); }
+            if k != K_POSTFIX && k != K_PRIMARY { return NONE; }
+            let head = if k == K_POSTFIX then b.base + self.tree.kids.row(r)[0] as usize else r;
+            let c = self.within(b, head);
+            let named = c == NO_ROW;
+            let (at, first) = self.steps(b, r, if named then self.tree.tok.as_slice()[r] else self.tree.tok_end.as_slice()[head], named);
+            if at == NONE || named { return at; }
+            if first != NONE { index = first == tc_facts.T_INDEX as u32; }
+            r = c;
+        }
+    }
+
+    fn pointer(&self, b: Body, r: usize, index: bool) -> u32 {
+        if self.star(b, r) != ST_RAW { return NONE; }
+        let p = self.tab.b_of(self.tc.nty.as_slice()[b.base + self.tree.kids.row(r)[0] as usize]);
+        return if index && (p == ERR || self.tab.tag_of(p) != types.TK_ARRAY) then NONE else self.tree.tok.as_slice()[r];
+    }
+
+    fn steps(&self, b: Body, r: usize, p0: u32, named: bool) -> (u32, u32) {
+        let ks = self.tree.kids.row(r);
+        let f = &self.tc.fx;
+        let e = self.tree.tok_end.as_slice()[r];
+        let mut at = if named then NONE else p0;
+        let mut first = NONE;
+        let mut p = p0;
+        while p < e {
+            let x = consteval.tk(self.t, p);
+            let i = search.lower_bound(f.tok.as_slice(), p);
+            let hit = i < f.rows() && f.tok.as_slice()[i] == p;
+            let k = if hit then f.kind.as_slice()[i] else tc_facts.T_UNK;
+            if at == NONE {
+                if hit {
+                    if k != tc_facts.T_GLOBAL || !is_static_mut(self.ds, f.decl.as_slice()[i]) { return (NONE, NONE); }
+                    at = p;
+                } else if x != terminals.T_IDENT && x != terminals.T_DOT {
+                    return (NONE, NONE);
+                }
+            } else if x != terminals.T_DOT {
+                if !hit || f.derefs.as_slice()[i] != 0 { return (NONE, NONE); }
+                if first == NONE { first = k as u32; }
+                if x == terminals.T_L_BRACKET && k == tc_facts.T_INDEX {
+                    let mut z = NONE;
+                    for j in 0..ks.len() {
+                        let c = b.base + ks[j] as usize;
+                        if self.tree.tok.as_slice()[c] == p + 1 { z = self.tree.tok_end.as_slice()[c]; }
+                    }
+                    if z == NONE { return (NONE, NONE); }
+                    p = z;
+                } else if k != tc_facts.T_FIELD && k != tc_facts.T_TUPLE {
+                    return (NONE, NONE);
+                }
+            }
+            p = p + 1;
+        }
+        return (at, first);
+    }
+}
+
+fn is_static_mut(ds: &decls.Decls, c: u32) -> bool {
+    return (c as usize) < ds.decls() && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0;
+}
+
+fn derefs(out: &mut Found, dp: &mut Depth, w: &Look, addr: &[u32]) {
+    let (tc, ds, t, tree) = (w.tc, w.ds, w.t, w.tree);
     for dd in 0..ds.decls() {
         let b = body_of(tc, ds, tree, dd as% u32);
         if b.d == NONE { continue; }
         for r in b.lo..b.g + 1 {
-            if kinds[r] != K_UNARY { continue; }
+            let star = w.star(b, r);
             let a = tree.tok.as_slice()[r];
-            let ks = tree.kids.row(r);
-            if consteval.tk(t, a) != terminals.T_STAR || ks.len() != 1 { continue; }
-            let o = tc.nty.as_slice()[b.base + ks[0] as usize];
-            let open = o == NONE || o == UNK || tc_rows.is_lit(o);
-            if !open && (o == ERR || tab.tag_of(o) != types.TK_PTR) { continue; }
-            if !dp.outside(t, tree, b, a) { continue; }
-            if open { out.unk.push(b.d); } else { out.add(b.d, a, NONE); }
+            if star == ST_NONE || !dp.outside(t, tree, b, a) || search.contains(addr, a) { continue; }
+            if star == ST_OPEN { out.unk.push(b.d); } else { out.add(b.d, a, NONE); }
         }
     }
 }

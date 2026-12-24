@@ -1,0 +1,81 @@
+import std.cell;
+
+const HELD: usize = 1;
+const BELOW: usize = 2;
+
+struct Blk {
+    at: usize,
+}
+
+impl Copy for Blk {}
+
+impl Blk {
+    fn head(self) -> &cell.Cell<usize> {
+        return unsafe("blocks: a Blk is a block of the heap, and its first word is the allocator's") &*(self.at as *const cell.Cell<usize>);
+    }
+
+    fn size(self) -> usize {
+        return self.head().get() & ~(HELD | BELOW);
+    }
+}
+
+struct Idle {
+    at: usize,
+}
+
+impl Copy for Idle {}
+
+impl Idle {
+    fn insert(self) {
+        unsafe("blocks: an Idle is a free block, whose second word is its link") { *((self.at + 8) as *mut usize) = 0; }
+    }
+
+    fn blk(self) -> Blk {
+        return Blk.{ at: self.at };
+    }
+}
+
+struct Heap {
+    cur: cell.Cell<usize>,
+    last: cell.Cell<usize>,
+}
+
+impl Heap {
+    fn lay(&self, at: usize, size: usize, below: usize) {
+        Blk.{ at: at }.head().set(size | HELD | below);
+    }
+
+    fn lay_idle(&self, at: usize, size: usize, below: usize) {
+        Blk.{ at: at }.head().set(size | below);
+        Idle.{ at: at }.insert();
+    }
+
+    fn above(&self, at: usize) -> Option<Blk> {
+        if at >= self.cur.get() { return Option.None; }
+        return Option.Some(Blk.{ at: at });
+    }
+
+    fn rest(&self, at: usize, size: usize) {
+        match self.above(at +% size) {
+            Option.Some(b) => { b.head().set(b.size()); }
+            Option.None => { self.last.set(at); }
+        }
+        self.lay_idle(at, size, BELOW);
+    }
+
+    fn carve(&self, at: usize, start: usize, need: usize) {
+        let i = Idle.{ at: at };
+        let size = i.blk().size();
+        if size > need { self.rest(start + need, size - need); }
+        self.lay(start, need, BELOW);
+    }
+
+    fn room(&self, need: usize) -> bool {
+        return self.cur.get() + need > self.last.get();
+    }
+}
+
+fn main() {
+    let h = Heap.{ cur: cell.Cell.new(0), last: cell.Cell.new(0) };
+    if h.room(0) { h.carve(0, 0, 0); }
+}

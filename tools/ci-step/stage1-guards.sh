@@ -57,11 +57,11 @@ OUT="$ROOT/target/stage1-guards"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
 DUP="$ROOT/tests/dup"
-ALL="borrowcheck langmd effects loops dup schema fix limits faults order"
+ALL="borrowcheck langmd effects loops dup schema fix limits faults order unsafe-core"
 sections="${*:-$ALL}"
 
 usage() {
-  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults|order]..." >&2
+  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults|order|unsafe-core]..." >&2
   exit 2
 }
 for s in $sections; do
@@ -717,9 +717,74 @@ sec_order() {
   echo "stage1-guards: order: done"
 }
 
+sec_unsafe_core() {
+  w="$OUT/unsafe-core"
+  g="$ROOT/tools/ci-step/guards"
+  t="$ROOT/contracts/tables/unsafe-core.toml"
+  gold=tests/golden/unsafe-report
+  mkdir -p "$w"
+  checks=$((checks + 1))
+  if ! python3 -I -c 'import tomllib' 2>/dev/null; then
+    bad "needs python3 with tomllib"
+    return 0
+  fi
+  links=$(cd "$ROOT" && find std runtime runtime-wasm runtime-gpu compiler \( -name target -prune \) -o -type l \( -name '*.stv' -o -xtype d \) -print)
+  [ -z "$links" ] || bad "a symbolic link is not read: $(echo "$links" | tr '\n' ' ')"
+  python3 -I -B "$g/test_unsafe_core.py" >"$w/test.log" 2>&1 || bad "test_unsafe_core.py: $(tail -n 12 "$w/test.log" | tr '\n' '|')"
+  for form in text json; do
+    f="$ROOT/$gold/report.txt"
+    [ "$form" = text ] || f="$ROOT/$gold/report.json"
+    # shellcheck disable=SC2046
+    s1 "$ROOT" unsafe-report $([ "$form" = text ] || echo --json) --table "$gold/table.toml" "$gold"
+    expect_rc "unsafe-report $form" 0 || continue
+    [ "${STAVE_GOLDEN:-}" != write ] || cp "$OUT/o" "$f"
+    same_out "unsafe-report $form" "$f"
+  done
+  s1 "$ROOT" unsafe-report --json --table "$t" std runtime runtime-wasm runtime-gpu compiler
+  expect_rc "unsafe-report of the tree" 0 || return 0
+  cp "$OUT/o" "$w/report.json"
+  : >"$w/measured"
+  for p in empty map par print sort; do
+    s1 "$ROOT" check "$g/unsafe-cost/$p.stv" --target x86_64-linux --timings
+    expect_rc "check $p.stv" 0 || continue
+    cat "$OUT/o" "$OUT/e" | awk -v p="$p" '$1 == "typeck" && $5 == "fns" { print "bodies", p, $4 }' >>"$w/measured"
+  done
+  unsafe_core_count "$w" "$g/unsafe-cost/print.stv"
+  gate_rc=0
+  python3 -I -B "$g/unsafe_core.py" "$ROOT" "$t" "$w/report.json" "$w/measured" >"$w/lines" 2>"$w/err" || gate_rc=$?
+  checks=$((checks + 7))
+  while IFS= read -r l; do
+    case "$l" in
+      "bad "*) bad "${l#bad }" ;;
+      *) echo "stage1-guards: unsafe-core: ${l#note }" ;;
+    esac
+  done <"$w/lines"
+  if [ "$gate_rc" != 0 ] && ! grep -q '^bad ' "$w/lines"; then
+    bad "unsafe_core.py: exit $gate_rc ($(tail -n 3 "$w/err" | tr '\n' '|'))"
+  fi
+  echo "stage1-guards: unsafe-core: done"
+}
+
+unsafe_core_count() {
+  vg="${STAVE_VALGRIND:-$(command -v valgrind || :)}"
+  if [ -z "$vg" ] || [ "$(uname -m)" != x86_64 ]; then
+    [ -z "${UNSAFE_CORE_COUNT:-}" ] || bad "instructions not counted (needs valgrind on x86-64)"
+    echo "stage1-guards: unsafe-core: instructions not counted (needs valgrind on x86-64)"
+    return 0
+  fi
+  s1 "$ROOT" build "$ROOT/compiler" --release -o "$1/compiler"
+  expect_rc "build the compiler" 0 || return 0
+  cpu=$(taskset -cp $$ | sed 's/.*[ ,-]//')
+  rc=0
+  env -u STAVE_THREADS STAVE_STD_DIR="$ROOT" timeout 600 taskset -c "$cpu" "$vg" --tool=callgrind \
+    --callgrind-out-file="$1/calls" "$1/compiler" build "$2" --release --target x86_64-linux -o "$1/print" >"$OUT/o" 2>"$OUT/e" || rc=$?
+  expect_rc "count instructions" 0 || return 0
+  sed -n 's/.*Collected *: *\([0-9][0-9]*\)$/instructions print \1/p' "$OUT/e" >>"$1/measured"
+}
+
 for s in $sections; do
   sec="$s"
-  "sec_$s"
+  "sec_$(echo "$s" | tr - _)"
 done
 if [ "$fail" != 0 ]; then
   echo "stage1-guards: FAILED" >&2

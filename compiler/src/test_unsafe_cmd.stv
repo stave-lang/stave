@@ -1,0 +1,269 @@
+import lex;
+import test_kit;
+import test_loops;
+import text;
+import unsafe_cmd;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn bytes(s: &str) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(mem.str_bytes(s));
+    return out;
+}
+
+fn scanned(name: &str, src: &str) -> unsafe_cmd.Unit {
+    let lx = lex.Lexer.new();
+    return unsafe_cmd.scan(&lx, name, bytes(src));
+}
+
+fn table(src: &str) -> unsafe_cmd.Table {
+    let b = bytes(src);
+    match unsafe_cmd.read_table(b.as_slice()) {
+        Result.Ok(t) => { return t; }
+        Result.Err(m) => { debug.assert(false, m.as_str()); }
+    }
+    return unsafe_cmd.Table.none();
+}
+
+fn shown(names: &[&str], srcs: &[&str], t: &unsafe_cmd.Table, json: bool) -> vec.Vec<u8> {
+    let mut us = vec.Vec::<unsafe_cmd.Unit>.new();
+    for i in 0..names.len() {
+        let mut u = scanned(names[i], srcs[i]);
+        unsafe_cmd.sort_marks(t, &mut u);
+        us.push(u);
+    }
+    unsafe_cmd.find_trust(us.as_mut_slice());
+    return if json then unsafe_cmd.render_json(us.as_slice(), t) else unsafe_cmd.render_text(us.as_slice(), t);
+}
+
+fn same_text(names: &[&str], srcs: &[&str], t: &unsafe_cmd.Table, want: &str) {
+    let got = shown(names, srcs, t, false);
+    let s = text.lossy_str(got.as_slice());
+    debug.assert(text.eq_str(got.as_slice(), want), f"got:\n{s}");
+}
+
+fn table_error(src: &str, part: &str) {
+    let b = bytes(src);
+    match unsafe_cmd.read_table(b.as_slice()) {
+        Result.Ok(_) => { debug.assert(false, part); }
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+    }
+}
+
+fn args_error(xs: &[&str], part: &str) {
+    let a = test_loops.vec_strs(xs);
+    let mut out = unsafe_cmd.default_args();
+    match unsafe_cmd.parse_args(a.as_slice(), &mut out) {
+        Result.Ok(_) => { debug.assert(false, part); }
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+    }
+}
+
+test fn every_kind_of_marker_is_one_line() {
+    let src = "pub unsafe(\"a\") rec fn f(p: *mut u8) {\n    unsafe(\"b\") {\n        *p = 1;\n    }\n    let x = unsafe(\"c\") *p;\n}\nunsafe(\"d\") impl Send for S {}\nunsafe(\"e\") trait Zero {}\nunsafe(\"g\") extern \"C\" { fn c(); }\nunsafe(\"h\") dispatch fn g() {}\nimpl S {\n    unsafe(\"i\") pub fn m(&self) {}\n}\n";
+    same_text(&["a.stv"], &[src], &unsafe_cmd.Table.none(), "a.stv:1:5: fn f: \"a\"\na.stv:2:5: block in f: \"b\"\na.stv:5:13: expr in f: \"c\"\na.stv:7:1: impl for S: \"d\"\na.stv:8:1: trait Zero: \"e\"\na.stv:9:1: extern: \"g\"\na.stv:10:1: fn g: \"h\"\na.stv:12:5: fn S.m: \"i\"\n\n8 markers, 8 different texts, 10 lines, 1 files\n");
+}
+
+test fn strings_chars_and_comments_hold_no_marker() {
+    let src = "fn f() {\n    // unsafe(\"no\") { }\n    let a = \"unsafe(\\\"no\\\") {\";\n    let b = '\"';\n    let c = f\"{a} unsafe(\";\n    let d = '{';\n    let e = unsafe(\"yes\") g();\n}\n";
+    same_text(&["a.stv"], &[src], &unsafe_cmd.Table.none(), "a.stv:7:13: expr in f: \"yes\"\n\n1 markers, 1 different texts, 1 lines, 1 files\n");
+}
+
+test fn two_markers_on_a_line_and_one_inside_another() {
+    let src = "fn f() {\n    g(unsafe(\"a\") x(), unsafe(\"a\") y());\n    unsafe(\"b\") {\n        let z = unsafe(\"c\") h();\n    }\n}\n";
+    same_text(&["a.stv"], &[src], &unsafe_cmd.Table.none(), "a.stv:2:7: expr in f: \"a\"\na.stv:2:24: expr in f: \"a\"\na.stv:3:5: block in f: \"b\"\na.stv:4:17: expr in f: \"c\"\n\n4 markers, 3 different texts, 6 lines, 1 files\n");
+}
+
+test fn a_text_with_escapes_is_shown_as_written() {
+    let src = "fn f() {\n    let a = unsafe(\"a \\\"b\\\" \\\\\") g();\n}\n";
+    same_text(&["a.stv"], &[src], &unsafe_cmd.Table.none(), "a.stv:2:13: expr in f: \"a \\\"b\\\" \\\\\"\n\n1 markers, 1 different texts, 1 lines, 1 files\n");
+    let j = shown(&["a.stv"], &[src], &unsafe_cmd.Table.none(), true);
+    debug.assert(test_kit.has(j.as_slice(), "\"text\":\"a \\\\\\\"b\\\\\\\" \\\\\\\\\"}"), "json text");
+}
+
+test fn a_marker_without_a_text_still_counts() {
+    let j = shown(&["a.stv"], &["fn f() {\n    unsafe { g(); }\n    let a = unsafe(1) h();\n}\n"], &unsafe_cmd.Table.none(), true);
+    debug.assert(test_kit.has(j.as_slice(), "\"kind\":\"block\",\"fn\":\"f\",\"lines\":1,\"problem\":\"no obligation text\""), "block");
+    debug.assert(test_kit.has(j.as_slice(), "\"kind\":\"expr\",\"fn\":\"f\",\"lines\":1,\"problem\":\"no obligation text\""), "expr");
+    debug.assert(test_kit.has(j.as_slice(), "\"total\":{\"sites\":2,"), "total");
+}
+
+test fn a_lexical_error_is_kept() {
+    let u = scanned("a.stv", "fn f() { unsafe(\"a\") g(\"\n");
+    debug.assert(u.bad_code != 0, "an open string");
+    debug.assert(scanned("b.stv", "fn f() {}\n").bad_code == 0, "a sound file");
+}
+
+const TWO: &str = "words = [\"note\"]\n[[primitive]]\nname = \"one\"\nfiles = [\"std/a.stv\", \"std/both.stv\"]\ndefault = [\"std/both.stv\"]\ncore = [\"std/a.stv\"]\nsites = 3\noutside = false\n[[primitive]]\nname = \"two\"\nfiles = [\n    \"std/both.stv\",\n    \"lib/\",\n]\ndefault = [\"std/both.stv:impl\"]\ncore = []\nsites = 4\noutside = true\n";
+
+fn primitive(file: &str, src: &str, want: &str) {
+    let t = table(TWO);
+    let j = shown(&[file], &[src], &t, true);
+    let s = text.lossy_str(j.as_slice());
+    debug.assert(test_kit.has(j.as_slice(), want), f"want {want} in {s}");
+}
+
+test fn a_marker_finds_its_primitive() {
+    primitive("std/a.stv", "unsafe(\"x\") fn f() {}", "\"primitive\":\"one\"");
+    primitive("std/a.stv", "unsafe(\"one: x\") fn f() {}", "\"primitive\":\"one\"");
+    primitive("std/a.stv", "unsafe(\"note: x\") fn f() {}", "\"primitive\":\"one\"");
+    primitive("std/both.stv", "unsafe(\"x\") fn f() {}", "\"primitive\":\"one\"");
+    primitive("std/both.stv", "unsafe(\"x\") impl S {}", "\"primitive\":\"two\"");
+    primitive("std/both.stv", "unsafe(\"two: x\") fn f() {}", "\"primitive\":\"two\"");
+    primitive("lib/deep/c.stv", "unsafe(\"x\") fn f() {}", "\"primitive\":\"two\"");
+}
+
+test fn a_marker_without_a_primitive_says_why() {
+    primitive("std/a.stv", "unsafe(\"two: x\") fn f() {}", "\"problem\":\"the primitive it names does not list this file\"");
+    primitive("std/a.stv", "unsafe(\"onne: x\") fn f() {}", "\"problem\":\"the name before the colon is no primitive\"");
+    primitive("std/c.stv", "unsafe(\"x\") fn f() {}", "\"problem\":\"no primitive lists this file\"");
+    let t = table("[[primitive]]\nname = \"a\"\nfiles = [\"x.stv\"]\n[[primitive]]\nname = \"b\"\nfiles = [\"x.stv\"]\n");
+    let j = shown(&["x.stv"], &["unsafe(\"x\") fn f() {}"], &t, true);
+    debug.assert(test_kit.has(j.as_slice(), "several primitives list this file"), "no default");
+}
+
+test fn the_table_sums_each_primitive() {
+    let t = table(TWO);
+    let a = "unsafe(\"x\") fn f() {}\n\n// no code\nfn g() {\n    unsafe(\"x\") {\n        h();\n    }\n}\n";
+    let got = shown(&["lib/c.stv", "std/a.stv"], &["unsafe(\"y\") fn f() {}\n", a], &t, false);
+    debug.assert(test_kit.has(got.as_slice(), "one             2      3      1      4      6  inside\n"), "one");
+    debug.assert(test_kit.has(got.as_slice(), "two             1      4      1      1      0  outside\n"), "two");
+    debug.assert(test_kit.has(got.as_slice(), "3 markers, 2 different texts, 5 lines, 2 files, 6 lines of core\n"), "total");
+}
+
+test fn a_bad_table_is_refused() {
+    table_error("[[primitive]]\nfiles = []\n", "no name");
+    table_error("[[primitive]]\nname = \"a\"\n[[primitive]]\nname = \"a\"\n", "stands twice");
+    table_error("[[primitive]]\nname = \"a\"\nsite = 3\n", "line 3: `site`");
+    table_error("[[primitive]]\nname = \"a\"\nsites = many\n", "`sites` is a number");
+    table_error("words = [\"a\"\n[x]\n", "a list without its end");
+    table_error("words = \"a\n", "a string without its end");
+    table_error("words\n", "key = value");
+}
+
+fn trusts(src: &str, want: &str) {
+    let got = shown(&["a.stv"], &[src], &unsafe_cmd.Table.none(), false);
+    let s = text.lossy_str(got.as_slice());
+    debug.assert(test_kit.has(got.as_slice(), want), f"want {want} in {s}");
+}
+
+fn trusts_nobody(src: &str) {
+    let got = shown(&["a.stv"], &[src], &unsafe_cmd.Table.none(), false);
+    let s = text.lossy_str(got.as_slice());
+    debug.assert(!test_kit.has(got.as_slice(), "trust their caller"), s.as_str());
+}
+
+test fn a_text_that_names_the_caller() {
+    trusts("fn f() {\n    unsafe(\"i < n (caller)\") g();\n}\n", "a.stv:1: f: text, line 2\n");
+    trusts("fn f() {\n    unsafe(\"inside (this fn's obligation)\") g();\n}\n", "a.stv:1: f: text, line 2\n");
+    trusts_nobody("unsafe(\"x\") fn f() {\n    unsafe(\"i < n (caller)\") g();\n}\n");
+    trusts("fn f() {\n    unsafe(\"held by the caller.\") g();\n}\n", "a.stv:1: f: text, line 2\n");
+    trusts_nobody("fn f() {\n    unsafe(\"uncallered\") g();\n}\n");
+}
+
+test fn a_raw_pointer_and_a_marker() {
+    trusts("fn f(n: u32, p: *mut u8) {\n    unsafe(\"p is mapped\") { *p = 0; }\n}\n", "a.stv:1: f: pointer p, line 2\n");
+    trusts("fn f(p: Option<*const u8>) {\n    unsafe(\"p is mapped\") g();\n}\n", "a.stv:1: f: pointer p, line 2\n");
+    trusts_nobody("fn f(p: *mut u8) -> *mut u8 {\n    return p;\n}\nfn h() {\n    unsafe(\"x\") g();\n}\n");
+    trusts("type Ptr = *const u8;\nfn f(p: Ptr) {\n    unsafe(\"x\") g();\n}\n", "a.stv:2: f: pointer p, line 3\n");
+    trusts_nobody("fn f(p: fn(*mut u8)) {\n    unsafe(\"x\") g();\n}\n");
+}
+
+test fn a_number_that_becomes_an_address() {
+    trusts("fn f(at: usize) -> u8 {\n    return unsafe(\"mapped\") *(at as *const u8);\n}\n", "a.stv:1: f: number at, line 2\n");
+    trusts("fn f(at: usize) -> u8 {\n    let a = at + 8;\n    return unsafe(\"mapped\") *((a -% 16) as *const u8);\n}\n", "a.stv:1: f: number at, line 3\n");
+    trusts("unsafe(\"x\") fn low(at: usize) {\n    unsafe(\"x\") { *(at as *mut u8) = 0; }\n}\nfn f(i: u32, at: usize) {\n    unsafe(\"x\") low(at);\n}\n", "a.stv:4: f: number at, line 5\n");
+    trusts("fn f(a: usize) -> u32 {\n    return unsafe(\"mapped\") *((a << 2) as *const u32);\n}\n", "a.stv:1: f: number a, line 2\n");
+    trusts("fn f(a: usize) -> u32 {\n    return unsafe(\"mapped\") *((a * 4) as *const u32);\n}\n", "a.stv:1: f: number a, line 2\n");
+    trusts("fn f(a: &usize) -> u8 {\n    return unsafe(\"mapped\") *(*a as *const u8);\n}\n", "a.stv:1: f: number a, line 2\n");
+    trusts_nobody("fn f(a: &mut usize) {\n    unsafe(\"one word\") c(a as *mut usize);\n}\n");
+    trusts_nobody("fn f(a: &mut usize) -> *mut u8 {\n    unsafe(\"one word\") c(&mut *a as *mut usize as *mut u8);\n}\n");
+    trusts("type Addr = usize;\ntype At = Addr;\nfn f(a: At) -> u8 {\n    return unsafe(\"mapped\") *(a as *const u8);\n}\n", "a.stv:3: f: number a, line 4\n");
+}
+
+test fn an_index_or_a_length_that_nobody_tests() {
+    trusts("fn f(i: usize) -> u8 {\n    let p = base();\n    return unsafe(\"i < n\") *((p + i) as *const u8);\n}\n", "a.stv:1: f: index i, line 3\n");
+    trusts("fn f(p: &P, i: usize) -> u8 {\n    return unsafe(\"i < n\") *mem.at(p.q, i);\n}\n", "a.stv:1: f: index i, line 2\n");
+    trusts("fn f(p: &P, n: usize) -> &[u8] from p {\n    return unsafe(\"n <= len\") mem.slice(p, p.q, n);\n}\n", "a.stv:1: f: index n, line 2\n");
+    trusts("fn f(p: &P, n: usize) {\n    for i in 0..n {\n        let q = mem.at::<u8>(p.q, i + 1);\n        unsafe(\"i < n\") { *q = 0; }\n    }\n}\n", "a.stv:1: f: index n, line 4\n");
+    trusts_nobody("fn f(p: &P, i: usize) -> u8 {\n    if i >= p.n { bad(); }\n    return unsafe(\"i < n\") *mem.at(p.q, i);\n}\n");
+    trusts_nobody("fn f(p: &P, i: usize) -> u8\nrequires(i < p.n)\n{\n    return unsafe(\"i < n\") *mem.at(p.q, i);\n}\n");
+    trusts_nobody("fn f(p: &P, i: usize) -> u8 {\n    let _ = p.xs[i];\n    return unsafe(\"i < n\") *mem.at(p.q, i);\n}\n");
+    trusts_nobody("fn f(p: &P, i: usize) -> u8 {\n    return unsafe(\"masked\") *mem.at(p.q, i & p.mask);\n}\n");
+}
+
+const TABLE_FNS: &str = "impl T {\n    fn hash_p(&self, i: usize) -> *mut u64 {\n        return mem.at(self.buf, i);\n    }\n    fn set_hash(&mut self, i: usize, h: u64) {\n        unsafe(\"i < cap\") { *self.hash_p(i) = h; }\n    }\n    pub fn poke(&mut self, i: usize) {\n        self.set_hash(i, 7);\n    }\n    pub fn tested(&mut self, i: usize) {\n        if i < self.cap { self.set_hash(i, 7); }\n    }\n}\n";
+
+test fn an_index_is_followed_through_calls() {
+    trusts(TABLE_FNS, "a.stv:5: T.set_hash: index i, line 6\n");
+    trusts(TABLE_FNS, "a.stv:8: T.poke: index i, line 9\n");
+    let got = shown(&["a.stv"], &[TABLE_FNS], &unsafe_cmd.Table.none(), false);
+    debug.assert(!test_kit.has(got.as_slice(), "T.tested"), "a compared index");
+    debug.assert(!test_kit.has(got.as_slice(), "T.hash_p"), "an address alone");
+}
+
+const SAFE_IMPORT: &str = "unsafe(\"any argument is right\") extern \"C\" {\n    fn strlen(p: *const u8) -> usize without(alloc, unsafe, io);\n    fn labs(x: i64) -> i64 without(unsafe);\n    fn puts(p: *const u8) -> i32 without(alloc);\n}\n";
+
+test fn a_pointer_given_to_an_import_that_asks_for_nothing() {
+    let given = f"{SAFE_IMPORT}fn f(n: u32, p: *const u8) -> usize \{\n    return strlen(p);\n\}\n";
+    trusts(given.as_str(), "a.stv:6: f: pointer p, line 7\n");
+    let number = f"{SAFE_IMPORT}fn f(at: usize) -> usize \{\n    return strlen(at as *const u8);\n\}\n";
+    trusts(number.as_str(), "a.stv:6: f: number at, line 7\n");
+    let own = f"{SAFE_IMPORT}fn f(x: i64) -> i64 \{\n    return labs(x);\n\}\nfn g() -> usize \{\n    let b = [0u8; 1];\n    return strlen(&b[0] as *const u8);\n\}\n";
+    trusts_nobody(own.as_str());
+    let marked = f"{SAFE_IMPORT}unsafe(\"p is a C string\") fn f(p: *const u8) -> usize \{\n    return strlen(p);\n\}\n";
+    trusts_nobody(marked.as_str());
+}
+
+test fn unsafe_in_a_list_of_effects_is_no_marker() {
+    same_text(&["a.stv"], &["fn f(x: u32) -> u32 without(alloc, unsafe) {\n    return x;\n}\nfn g(h: fn() without(unsafe, io)) without(unsafe) {}\n"], &unsafe_cmd.Table.none(), "0 markers, 0 different texts, 0 lines, 1 files\n");
+}
+
+test fn a_struct_whose_pointer_anyone_sets() {
+    trusts("pub struct S {\n    pub p: *mut u8,\n    n: usize,\n}\nfn f(s: &S) {\n    unsafe(\"mapped\") { *s.p = 0; }\n}\n", "a.stv:2: S.p: field, line 2\n");
+    trusts("type Ptr = *const u8;\npub struct S {\n    pub p: Option<Ptr>,\n}\nunsafe(\"x\") impl Send for S {}\n", "a.stv:3: S.p: field, line 3\n");
+    trusts_nobody("pub struct S {\n    p: *mut u8,\n}\npub view struct V {\n    pub p: *mut u8,\n}\nunsafe(\"x\") impl Send for S {}\n");
+}
+
+fn with_blk(rest: &str) -> string.String {
+    let mut out = string.String.from_str("struct Blk {\n    at: usize,\n}\nimpl Blk {\n    fn head(self) -> usize {\n        return unsafe(\"a block\") *(self.at as *const usize);\n    }\n}\n");
+    out.push_str(rest);
+    return out;
+}
+
+test fn a_struct_that_holds_an_address() {
+    let lay = with_blk("fn lay(at: usize) {\n    Blk.{ at: at }.head();\n}\nfn rest(at: usize, n: usize) {\n    lay(at + n);\n}\n");
+    trusts(lay.as_str(), "a.stv:9: lay: number at, line 10\n");
+    trusts(lay.as_str(), "a.stv:12: rest: number at, line 13\n");
+    let size = with_blk("fn size(n: usize) -> usize {\n    return Blk.{ at: base() + n }.head();\n}\n");
+    trusts_nobody(size.as_str());
+}
+
+test fn the_arguments() {
+    let a = test_loops.vec_strs(&["--json", "std", "--table=t.toml", "runtime"]);
+    let mut out = unsafe_cmd.default_args();
+    match unsafe_cmd.parse_args(a.as_slice(), &mut out) {
+        Result.Ok(help) => { debug.assert(!help, "no help"); }
+        Result.Err(m) => { debug.assert(false, m.as_str()); }
+    }
+    debug.assert(out.json && !out.library && out.roots.len() == 2, "flags and roots");
+    debug.assert(text.eq_str(out.table.as_bytes(), "t.toml"), "table");
+    let none = vec.Vec::<string.String>.new();
+    let mut here = unsafe_cmd.default_args();
+    let _ = unsafe_cmd.parse_args(none.as_slice(), &mut here);
+    debug.assert(here.roots.len() == 1 && text.eq_str(here.roots.get_ref(0).as_bytes(), "."), "this folder");
+    let lib = test_loops.vec_strs(&["--std"]);
+    let mut only = unsafe_cmd.default_args();
+    let _ = unsafe_cmd.parse_args(lib.as_slice(), &mut only);
+    debug.assert(only.library && only.roots.len() == 0, "the library alone");
+    args_error(&["--table"], "needs a value");
+    args_error(&["--table="], "non-empty");
+    args_error(&["--json", "--json"], "given twice");
+    args_error(&["--std=x"], "takes no value");
+    args_error(&["--release"], "does not take --release");
+    args_error(&["--nope"], "unknown flag `--nope`");
+    args_error(&["--"], "only accepted by `stave run`");
+}

@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+import std.vec;
+
+struct S { pub a: u32, pub v: [u32; 4], pub p: *mut S, pub w: vec.Vec<u32> }
+view struct V { pub s: &mut [u32], pub r: &mut S }
+
+static mut N: u32 = 1; //~ ERROR E0809
+
+fn kept(p: *mut S) -> u32 {
+    let r = &mut *p; //~ ERROR E0803
+    r.a = 1;
+    let k = &(*p).v;     //~ ERROR E0803
+    let n = &mut N;      //~ ERROR E0803
+    let u = &mut (*p).a; //~ ERROR E0803
+    let late = u as *mut u32;
+    return k[0];
+}
+
+fn read(p: *mut S, a: *mut [u32; 4], i: usize) -> u32 {
+    let e = (*p).v[1];                     //~ ERROR E0803
+    let f = *(&mut (*p).v[i] as *mut u32); //~ ERROR E0803
+    let m = (*a)[i];                       //~ ERROR E0803
+    let c = (*p).a as u64;                 //~ ERROR E0803
+    return e + f + m;
+}
+
+fn second_step(p: *mut S, b: *mut *mut S, v: *mut V, w: *mut [u32], i: usize) {
+    let x0 = &mut (*(*p).p).a as *mut u32;        //~ ERROR E0803
+    let x1 = &mut (**b).a as *mut u32;            //~ ERROR E0803
+    let x2 = &(*v).s[1] as *const u32;            //~ ERROR E0803
+    let x3 = &(*v).r.a as *const u32;             //~ ERROR E0803
+    let x4 = &(*p).w[1] as *const u32;            //~ ERROR E0803
+    let x5 = &mut (*w)[1] as *mut u32;            //~ ERROR E0803
+    let x6 = &mut (*w)[0..1] as *mut [u32];       //~ ERROR E0803
+    let x7 = &(*p).w.as_slice()[0] as *const u32; //~ ERROR E0803
+}
+
+fn in_index(p: *mut S, q: *const usize) {
+    let y0 = &mut (*p).v[*q] as *mut u32;         //~ ERROR E0803
+    let y1 = &mut (*p).v[N as usize] as *mut u32; //~ ERROR E0803
+}
+
+fn address(p: *mut S) -> *mut u32 {
+    let n = &mut N as *mut u32;
+    return &mut (*p).a as *mut u32;
+}
+
+fn main() {}

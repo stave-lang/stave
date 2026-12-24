@@ -250,6 +250,7 @@ fn twice(x: &mut u32) -> u32 {
 | `v as T`, `T` the type of `v` | a by-value use of `v` (M8 or M9); the words keep their tags |
 | `r as *mut T`, `r as *const T`, `r` a `&mut T` place | a reborrow `&mut *r` (M6) whose word the pointer is: `r` is read, not moved, and stays usable; a later use of `r` is a foreign access for the pointer's tag |
 | `&x as *const T`, `&mut x as *mut T`, pointer to pointer, pointer to and from a 64-bit integer, a `&T` to a raw pointer | the same word with the same tag (M20) |
+| `&P as *const T`, `&mut P as *mut T`, cast at once, `P` the address form of M20 | no borrow: the word of the pointer `P` starts from, moved by the offset of `P`, with that pointer's tag (M20) |
 | `&mut T` to `&T` | a reborrow (M6) |
 | `&[T; N]` to `&[T]`, `&[T align A]` to `&[T]` | the same tag and range |
 | `&mut [T; N]` / `&mut [T align A]` to `&[T]`; to `&mut [T]` at the positions of M6 | a reborrow (M6) of the same range; elsewhere `&mut` to `&mut [T]` moves the source (M9): the same tag and range |
@@ -481,6 +482,17 @@ fn widened() -> u32 {
   A value that is no 64-bit word holds no tag (a narrower integer, a float, a
   `bool`, a vector lane), nor does a word put together from bytes that were read apart. In
   memory a stored word keeps its tag until one of its bytes is written again.
+  *Address of a place.* `&P as *const T` and `&mut P as *mut T`, where the borrow is the direct
+  operand of the cast (parentheses aside) and `P` is `*p` of a raw pointer `p`, or a
+  `static mut`, followed by fields, tuple positions, and array indices only, compute the word of
+  `p` (the address of the `static mut`, with its root's tag) moved by the offset of `P`, with
+  the tag of `p`. That is no event: no tag is made, no permission is asked or changed, and `p`
+  may hold any word, null and the address of ended memory included. Reading `p` itself and
+  evaluating an index are uses as anywhere, and an index is tested against the array's length.
+  A second dereference on the way, an index into a slice or a `vec.Vec`, a range, and a column
+  read a pointer from memory, so with one of them the borrow is a borrow (M4) through `*p`; so
+  is one that is bound, given to a call, or cast later. What the word may be used for is judged
+  at its use, like any `p + n`.
   *Reach.* A tagged word accesses only the allocation of its tag: an access of a byte outside
   that allocation is a violation, also when the byte lies in another live allocation. Inside
   it, a byte outside the tag's range is accessed through the nearest ancestor whose range holds

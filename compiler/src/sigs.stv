@@ -35,6 +35,7 @@ import resolve;
 import source;
 import ir.bytes;
 import ir.features;
+import ir.intrinsics;
 import ir.known;
 import ir.types;
 import ir.umap;
@@ -61,6 +62,7 @@ pub const SF_ABI_INTRINSIC: u16 = 8;
 pub const SF_UNSAFE: u16 = 16;
 pub const SF_VARIADIC: u16 = 32;
 pub const SF_BUILT: u16 = 64;
+pub const SF_SAFE_CALL: u16 = 128;
 
 // The most types the declarations of a program may create (E0902 case `types`): the results of
 // the signatures' alias substitutions, then of the field substitutions of `holds`, counted as
@@ -122,6 +124,7 @@ const V4: u32 = 1980;
 // The effect names, by deny bit.
 const EFFECTS: &str = "alloc trap rec lock unsafe io block park";
 const PARK: u8 = 128;
+const UNSAFE: u8 = 16;
 
 // The closure of feature set `bits` under implication.
 pub fn feature_closure(bits: u64) -> u64 {
@@ -2076,7 +2079,9 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, entries: &[u64], md: &modules.Modules, d
     if df & decls.F_UNSAFE != 0 { flags = flags | SF_UNSAFE; }
     let stave_abi = df & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) == 0;
     if df & decls.F_EXTERN_IMPORT != 0 {
-        flags = flags | SF_UNSAFE | (if is_intrinsic(sg, tree, t, set, cut, it, g) then SF_ABI_INTRINSIC else SF_ABI_C);
+        let intr = is_intrinsic(sg, tree, t, set, cut, it, g);
+        let free = if intr then intrinsics.is_safe(sym_text(nm, tree.tok.as_slice()[g] + 1)) else deny & UNSAFE != 0;
+        flags = flags | SF_UNSAFE | (if intr then SF_ABI_INTRINSIC else SF_ABI_C) | (if free then SF_SAFE_CALL else 0u16);
     } else if df & decls.F_EXTERN_EXPORT != 0 {
         flags = flags | SF_ABI_C;
     }

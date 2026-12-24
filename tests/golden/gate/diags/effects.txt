@@ -1342,6 +1342,19 @@ impl_alias_names.stv:31:16: error[E1402]: recursive call cycle `main.P.go -> mai
   impl_alias_names.stv:22:14: next call of the cycle
   impl_alias_names.stv:20:4: also in this recursion, not a `rec fn`
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/import_promise_neg.stv
+import_promise_neg.stv:8:16: error[E0803]: unsafe operation outside `unsafe(..)`
+  import_promise_neg.stv:8:16: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+import_promise_neg.stv:13:5: error[E0803]: unsafe operation outside `unsafe(..)`
+  import_promise_neg.stv:13:5: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+import_promise_neg.stv:17:13: error[E0807]: the import `main.labs` cannot become a fn value
+  import_promise_neg.stv:17:13: import used as a fn value
+  fix: wrap the call in a fn or a closure, with its own `unsafe("..")` where the call needs one
+import_promise_neg.stv:20:28: error[E0211]: this expression is not allowed in a contract
+  import_promise_neg.stv:20:28: not allowed in `requires`/`ensures`
+  fix: keep contracts side-effect free: compare params, fields, and `.len()`; move other checks into the body with `std.debug.assert`
 === conformance/effects/instance_cond_forms.stv
 instance_cond_forms.stv:12:57: error[E1402]: recursive call cycle `main.g<u8> -> main.r -> main.g<u8>`: `main.g` is not a `rec fn`
   instance_cond_forms.stv:12:57: `main.g` calls the next fn of the cycle here

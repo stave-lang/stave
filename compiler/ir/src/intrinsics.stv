@@ -12,6 +12,7 @@ pub const WASM_BASE: u32 = 0x1000;
 pub const WASM_N: usize = 4;
 
 const WASM_RET: [u8; 4] = [known_items.ITY_USIZE, known_items.ITY_U32, known_items.ITY_U32, ITY_NEVER];
+const WASM_SAFE: [bool; 4] = [true, false, true, true];
 
 pub fn wasm_name(id: u32) -> &str {
     let w = id - WASM_BASE;
@@ -60,6 +61,12 @@ pub fn find(name: &[u8]) -> u32 {
     let w = wasm_row(name);
     if w != idx.NONE { return WASM_BASE + w; }
     return idx.NONE;
+}
+
+pub fn is_safe(name: &[u8]) -> bool {
+    let id = find(name);
+    if id == idx.NONE { return false; }
+    return if id >= WASM_BASE then WASM_SAFE[(id - WASM_BASE) as usize] else intrinsic_table.INTR_SAFE[id as usize] != 0;
 }
 
 pub fn arch_of(id: u32) -> u8 {
