@@ -236,7 +236,7 @@ fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets,
     for dd in 0..nd {
         if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) || vals.as_slice()[dd] { continue; }
         let x = dd as% u32;
-        if fix_spans.takes_fn_value(t, ds, md, x) || is_main(ds, md, set, t, lx, x) { continue; }
+        if fix_spans.sig_takes_fn_value(sg, ds, t, md, x) || is_main(ds, md, set, t, lx, x) { continue; }
         let at = fix_spans.without_point(ds, tree, x);
         name.clear();
         if at == NONE || !recursion.fn_path(&mut name, sg, ds, md, nm, x) { continue; }

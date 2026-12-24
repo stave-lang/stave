@@ -1,0 +1,66 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+pub type Cb = fn(u32) -> u32;
+
+pub view struct Holder {
+    pub cb: Cb,
+}
+
+pub view struct Wrap<T: view> {
+    pub val: T,
+}
+
+pub view enum Choice {
+    Empty,
+    Tup(Cb),
+    Rec { cb: Cb },
+}
+
+pub view enum Maybe<T: view> {
+    None,
+    Some(T),
+}
+
+pub fn by_alias(cb: Cb, x: u32) -> u32 {
+    return cb(x);
+}
+
+pub fn by_struct(h: Holder, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_wrap(w: Wrap<Cb>, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_enum(c: Choice, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_maybe(m: Maybe<Cb>, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_ref(h: &Holder, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_ptr(p: *const Holder, x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_tuple(p: (u32, Cb), x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_slice(xs: &[Cb], x: u32) -> u32 {
+    return x;
+}
+
+pub fn by_array(xs: [Cb; 2], x: u32) -> u32 {
+    return x;
+}
+
+fn main() -> i32 {
+    return 0;
+}

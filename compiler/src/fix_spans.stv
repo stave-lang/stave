@@ -10,11 +10,15 @@ import decls;
 import diag_lex;
 import lex;
 import modules;
+import sigs;
 import source;
 import generated.node_kinds;
 import generated.terminals;
+import ir.types;
+import ir.umap;
 import prims.search;
 import std.idx;
+import std.vec;
 
 const NONE: u32 = idx.NONE;
 
@@ -131,6 +135,69 @@ fn after_params(t: &lex.Tokens, ds: &decls.Decls, md: &modules.Modules, d: u32) 
 pub fn takes_fn_value(t: &lex.Tokens, ds: &decls.Decls, md: &modules.Modules, d: u32) -> bool {
     let (g, fn_type) = after_params(t, ds, md, d);
     return g == NONE || fn_type;
+}
+
+pub fn sig_takes_fn_value(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, md: &modules.Modules, d: u32) -> bool {
+    if takes_fn_value(t, ds, md, d) { return true; }
+    if (d as usize) >= sg.params.rows() { return true; }
+    let tab = &sg.cx.tab;
+    let mut work = vec.Vec::<u32>.new();
+    work.extend_from_slice(sg.params.row(d as usize));
+    if work.len() == 0 { return false; }
+    let mut seen_ty = umap.Map.new();
+    let mut seen_adt = umap.Map.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mk = ds.mem_key.as_slice();
+    let mem_d = ds.mem_decl.as_slice();
+    let d_kind = ds.kind.as_slice();
+    let d_flags = ds.flags.as_slice();
+    let field_ty = sg.cx.ty.as_slice();
+    while work.len() > 0 {
+        let top = work.len() - 1;
+        let ty = work.as_slice()[top];
+        work.truncate(top);
+        if ty == NONE || ty == types.ERR || (ty as usize) >= tab.len() { return true; }
+        if seen_ty.get(ty as u64) != NONE { continue; }
+        let _ = seen_ty.insert(ty as u64, 0);
+        let tag = tab.tag_of(ty);
+        if tag == types.TK_FN { return true; }
+        tab.kids(ty, &mut kids);
+        work.extend_from_slice(kids.as_slice());
+        if tag == types.TK_ADT {
+            let adt_d = tab.a_of(ty);
+            if adt_d == NONE || (adt_d as usize) >= ds.decls() { return true; }
+            if seen_adt.get(adt_d as u64) != NONE { continue; }
+            let _ = seen_adt.insert(adt_d as u64, 0);
+            let dk = d_kind[adt_d as usize];
+            if dk != decls.DK_STRUCT && dk != decls.DK_ENUM { return true; }
+            let mut j = search.lower_bound(mk, search.pair(adt_d, 0));
+            while j < mk.len() && (mk[j] >> 32) == (adt_d as u64) {
+                let m = mem_d[j] as usize;
+                let mkind = d_kind[m];
+                if mkind == decls.DK_FIELD {
+                    if m >= field_ty.len() { return true; }
+                    work.push(field_ty[m]);
+                } else if mkind == decls.DK_VARIANT {
+                    if (d_flags[m] & decls.F_TUPLE) != 0 {
+                        if m >= sg.params.rows() { return true; }
+                        work.extend_from_slice(sg.params.row(m));
+                    } else {
+                        let mut rj = search.lower_bound(mk, search.pair(m as% u32, 0));
+                        while rj < mk.len() && (mk[rj] >> 32) == (m as u64) {
+                            let rf = mem_d[rj] as usize;
+                            if d_kind[rf] == decls.DK_FIELD {
+                                if rf >= field_ty.len() { return true; }
+                                work.push(field_ty[rf]);
+                            }
+                            rj = rj + 1;
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+    }
+    return false;
 }
 
 pub const RET_PLAIN: u32 = NONE;
