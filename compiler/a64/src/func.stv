@@ -235,12 +235,149 @@ fn flush_lits_far(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     return Result.Ok(());
 }
 
+fn static_addr_sym(g: &cg.Cg, ku: u32) -> Option<u32> {
+    if g.op(ku) != tk.IR_T_INTR || (ku as usize) >= g.m.ins_intr.len() { return Option.None; }
+    let intr_id = g.m.ins_intr.as_slice()[ku as usize];
+    if (intr_id as usize) >= g.m.intr.rows() { return Option.None; }
+    if !g.m.intr.row(intr_id as usize).eq(mem.str_bytes("static_addr")) { return Option.None; }
+    let args = g.args(ku);
+    if args.n != 1u32 { return Option.None; }
+    match g.int_const(g.opnd(args.lo)) {
+        Option.Some(c) => {
+            if c.hi != 0u64 || c.lo >= (g.cx.static_sym.len() as u64) { return Option.None; }
+            return Option.Some(g.cx.static_sym.as_slice()[c.lo as usize]);
+        }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn is_clobber_no_static(g: &cg.Cg, ku: u32) -> bool {
+    let op = g.op(ku);
+    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { return true; }
+    if op == tk.IR_T_INTR { return static_addr_sym(g, ku).is_none(); }
+    if op == tk.IR_T_KW_REM {
+        let mut rt = g.ins_ty(ku);
+        if rt == cg.NONE {
+            let r = g.ins_res(ku);
+            if r != cg.NONE { rt = g.val_tid(r); }
+        }
+        if rt != cg.NONE {
+            return match g.cx.ty(rt) {
+                abi.Ty.Sc(s) => s.is_fp(),
+                _ => false,
+            };
+        }
+    }
+    return false;
+}
+
+fn sym_repeats_in_blk(g: &cg.Cg, cur: u32, sym: u32) -> bool {
+    let b = (g.blk_lo as usize) + (g.cur_blk as usize);
+    let ih = (g.m.blk_ins_lo.as_slice()[b] as usize) + (g.m.blk_ins_n.as_slice()[b] as usize);
+    let mut k = (cur as usize) + 1;
+    while k < ih {
+        let ku = k as% u32;
+        if is_clobber_no_static(g, ku) { return false; }
+        match static_addr_sym(g, ku) {
+            Option.Some(s) => {
+                if s == sym { return true; }
+            }
+            Option.None => {}
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+fn emit_hoist_loads(g: &mut cg.Cg, p: &cg.HoistPlan, evict: bool) -> Result<(), cg.Fault> {
+    for k in 0..p.g_regs.len() {
+        let rn = p.g_regs.as_slice()[k];
+        let val = p.g_vals.as_slice()[k];
+        let sym = p.g_syms.as_slice()[k];
+        if evict { g.evict_g_for_hoist(rn)?; }
+        if sym == cg.NONE {
+            cg.ck(g.a.mov_imm(cg.X, cg.xr(rn), val))?;
+        } else {
+            cg.ck(g.a.addr_of_sym(cg.xr(rn), sym, val as% i64))?;
+        }
+    }
+    for k in 0..p.f_regs.len() {
+        let rn = p.f_regs.as_slice()[k];
+        let kd = p.f_kinds.as_slice()[k];
+        let lo = p.f_lo.as_slice()[k];
+        let hi = p.f_hi.as_slice()[k];
+        if evict { g.evict_f_for_hoist(rn)?; }
+        let r = cg.vr(rn);
+        if kd == cg.CK_F32 {
+            g.mat_f(r, asm.Fp.S, lo)?;
+        } else if kd == cg.CK_F64 {
+            g.mat_f(r, asm.Fp.D, lo)?;
+        } else {
+            simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
+        }
+    }
+    return Result.Ok(());
+}
+
+fn apply_hoist_plan(g: &mut cg.Cg, p: &cg.HoistPlan) {
+    g.hoist_g_mask = p.g_mask;
+    for k in 0..p.g_regs.len() {
+        let ri = p.g_regs.as_slice()[k] as usize;
+        g.hoist_g_val[ri] = p.g_vals.as_slice()[k];
+        g.hoist_g_sym[ri] = p.g_syms.as_slice()[k];
+    }
+    g.hoist_f_mask = p.f_mask;
+    for k in 0..p.f_regs.len() {
+        let ri = p.f_regs.as_slice()[k] as usize;
+        g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
+        g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
+        g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
+    }
+}
+
+fn emit_static_addr_cached(g: &mut cg.Cg, i: u32, sym: u32) -> Result<(), cg.Fault> {
+    let v = g.ins_res(i);
+    if v == cg.NONE { return Result.Err(cg.bad("static_addr missing result")); }
+    let rd = g.def_g(v)?;
+    match g.find_sym_g(sym, 0) {
+        Option.Some(cr) => {
+            if rd.num() != cr {
+                cg.ck(g.a.mov(cg.X, rd, cg.xr(cr)))?;
+            }
+            return Result.Ok(());
+        }
+        Option.None => {}
+    }
+    if g.rel && sym_repeats_in_blk(g, i, sym) {
+        match g.alloc_const_g_slot() {
+            Option.Some(cr) => {
+                let r = cg.xr(cr);
+                cg.ck(g.a.addr_of_sym(r, sym, 0))?;
+                g.record_sym_g(cr, sym, 0);
+                if rd.num() != cr {
+                    cg.ck(g.a.mov(cg.X, rd, r))?;
+                }
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+    }
+    return cg.ck(g.a.addr_of_sym(rd, sym, 0));
+}
+
 fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.HoistCandG>, cand_f: &mut vec.Vec<cg.HoistCandF>) {
     let b = (g.blk_lo as usize) + blk;
     let il = g.m.blk_ins_lo.as_slice()[b] as usize;
     let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
     for k in il..il + in_n {
         let ku = k as% u32;
+        match static_addr_sym(g, ku) {
+            Option.Some(sym) => {
+                cg.bump_cand_g_sym(cand_g, sym, 0u64, w * 2u32);
+                continue;
+            }
+            Option.None => {}
+        }
         let op = g.op(ku);
         if opfam.is_cast(op) { continue; }
         if opfam.is_vec(op) || opfam.is_vec_cast(op) {
@@ -338,27 +475,9 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             let mut has = false;
             for k in il..il + in_n {
                 let ku = k as% u32;
-                let op = g.op(ku);
-                if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR {
+                if is_clobber_no_static(g, ku) {
                     has = true;
                     break;
-                }
-                if op == tk.IR_T_KW_REM {
-                    let mut rt = g.ins_ty(ku);
-                    if rt == cg.NONE {
-                        let r = g.ins_res(ku);
-                        if r != cg.NONE { rt = g.val_tid(r); }
-                    }
-                    if rt != cg.NONE {
-                        let fp = match g.cx.ty(rt) {
-                            abi.Ty.Sc(s) => s.is_fp(),
-                            _ => false,
-                        };
-                        if fp {
-                            has = true;
-                            break;
-                        }
-                    }
                 }
             }
             if has {
@@ -491,23 +610,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
     }
     prologue(g)?;
     if entry_plan != cg.NONE {
-        let p0 = &plans.as_slice()[0];
-        for k in 0..p0.g_regs.len() {
-            cg.ck(g.a.mov_imm(cg.X, cg.xr(p0.g_regs.as_slice()[k]), p0.g_vals.as_slice()[k]))?;
-        }
-        for k in 0..p0.f_regs.len() {
-            let r = cg.vr(p0.f_regs.as_slice()[k]);
-            let kd = p0.f_kinds.as_slice()[k];
-            let lo = p0.f_lo.as_slice()[k];
-            let hi = p0.f_hi.as_slice()[k];
-            if kd == cg.CK_F32 {
-                g.mat_f(r, asm.Fp.S, lo)?;
-            } else if kd == cg.CK_F64 {
-                g.mat_f(r, asm.Fp.D, lo)?;
-            } else {
-                simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
-            }
-        }
+        emit_hoist_loads(g, &plans.as_slice()[0], false)?;
     }
     for at in 0..nemit {
         let blk = g.an.emit.as_slice()[at] as usize;
@@ -521,18 +624,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         g.hoist_f_mask = 0u32;
         let pid = plan_of_blk.as_slice()[blk];
         if pid != cg.NONE {
-            let p = &plans.as_slice()[pid as usize];
-            g.hoist_g_mask = p.g_mask;
-            for k in 0..p.g_regs.len() {
-                g.hoist_g_val[p.g_regs.as_slice()[k] as usize] = p.g_vals.as_slice()[k];
-            }
-            g.hoist_f_mask = p.f_mask;
-            for k in 0..p.f_regs.len() {
-                let ri = p.f_regs.as_slice()[k] as usize;
-                g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
-                g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
-                g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
-            }
+            apply_hoist_plan(g, &plans.as_slice()[pid as usize]);
         }
         g.forget_all();
         let bl = g.labels.as_slice()[blk];
@@ -570,41 +662,8 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         if pre_id != cg.NONE {
             g.blk_kg_mask = 0u32;
             g.blk_kf_mask = 0u32;
-            let ngr = plans.as_slice()[pre_id as usize].g_regs.len();
-            for k in 0..ngr {
-                let rn = plans.as_slice()[pre_id as usize].g_regs.as_slice()[k];
-                let val = plans.as_slice()[pre_id as usize].g_vals.as_slice()[k];
-                g.evict_g_for_hoist(rn)?;
-                cg.ck(g.a.mov_imm(cg.X, cg.xr(rn), val))?;
-            }
-            let nfr = plans.as_slice()[pre_id as usize].f_regs.len();
-            for k in 0..nfr {
-                let rn = plans.as_slice()[pre_id as usize].f_regs.as_slice()[k];
-                let kd = plans.as_slice()[pre_id as usize].f_kinds.as_slice()[k];
-                let lo = plans.as_slice()[pre_id as usize].f_lo.as_slice()[k];
-                let hi = plans.as_slice()[pre_id as usize].f_hi.as_slice()[k];
-                g.evict_f_for_hoist(rn)?;
-                let r = cg.vr(rn);
-                if kd == cg.CK_F32 {
-                    g.mat_f(r, asm.Fp.S, lo)?;
-                } else if kd == cg.CK_F64 {
-                    g.mat_f(r, asm.Fp.D, lo)?;
-                } else {
-                    simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
-                }
-            }
-            let p = &plans.as_slice()[pre_id as usize];
-            g.hoist_g_mask = p.g_mask;
-            for k in 0..p.g_regs.len() {
-                g.hoist_g_val[p.g_regs.as_slice()[k] as usize] = p.g_vals.as_slice()[k];
-            }
-            g.hoist_f_mask = p.f_mask;
-            for k in 0..p.f_regs.len() {
-                let ri = p.f_regs.as_slice()[k] as usize;
-                g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
-                g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
-                g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
-            }
+            emit_hoist_loads(g, &plans.as_slice()[pre_id as usize], true)?;
+            apply_hoist_plan(g, &plans.as_slice()[pre_id as usize]);
         }
         term(g, blk, bypassed.as_mut_slice())?;
         if at + 1 < nemit {
@@ -2054,7 +2113,18 @@ fn pass_args(g: &mut cg.Cg, locs: &[abi.Arg], params: &[u32], args: cg.Args) -> 
                                                                         break;
                                                                     }
                                                                 }
-                                                                Option.None => {}
+                                                                Option.None => {
+                                                                    if (sr as usize) < g.vreg.len() && g.vreg.as_slice()[sr as usize] == r {
+                                                                        let sr_gpr = match g.vkind(sr) {
+                                                                            analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+                                                                            _ => false,
+                                                                        };
+                                                                        if sr_gpr {
+                                                                            clobbered = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         if !saved {
@@ -2359,7 +2429,12 @@ fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     }
     if op == tk.IR_T_KW_CALL { return inst_call(g, i); }
     if op == tk.IR_T_CALL_DOT_IND { return inst_call_ind(g, i); }
-    if op == tk.IR_T_INTR { return intrin.emit(g, i); }
+    if op == tk.IR_T_INTR {
+        match static_addr_sym(g, i) {
+            Option.Some(sym) => { return emit_static_addr_cached(g, i, sym); }
+            Option.None => { return intrin.emit(g, i); }
+        }
+    }
     if opfam.is_cast(op) { return cast.emit(g, i); }
     if opfam.is_vec_cast(op) { return simd.emit_cast(g, i); }
     if opfam.is_vec(op) { return simd.emit_op(g, i); }

@@ -8,10 +8,12 @@ import enc;
 import inst;
 import profile;
 import roles;
+import be.blocks;
 import be.layout;
 import be.link;
 import ir.arith;
 import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.umap;
 import ir.vtypes;
@@ -151,6 +153,13 @@ pub fn vec_size(code: u8) -> inst.VecSize {
     if code == abi.VS_S { return inst.VecSize.S; }
     if code == abi.VS_D { return inst.VecSize.D; }
     return inst.VecSize.Q;
+}
+
+pub fn vec_mem_size(size: u8) -> Option<inst.VecSize> {
+    if size == 16 { return Option.Some(inst.VecSize.Q); }
+    if size == 8 { return Option.Some(inst.VecSize.D); }
+    if size == 4 { return Option.Some(inst.VecSize.S); }
+    return Option.None;
 }
 
 pub fn enc_arr(code: u8) -> enc.Arr {
@@ -349,6 +358,7 @@ impl Copy for Lit {}
 
 pub struct HoistCandG {
     pub val: u64,
+    pub sym: u32,
     pub score: u32,
 }
 
@@ -368,6 +378,7 @@ pub struct HoistPlan {
     pub f_mask: u32,
     pub g_regs: vec.Vec<u8>,
     pub g_vals: vec.Vec<u64>,
+    pub g_syms: vec.Vec<u32>,
     pub f_regs: vec.Vec<u8>,
     pub f_kinds: vec.Vec<u8>,
     pub f_lo: vec.Vec<u64>,
@@ -381,6 +392,7 @@ impl HoistPlan {
             f_mask: 0u32,
             g_regs: vec.Vec::<u8>.new(),
             g_vals: vec.Vec::<u64>.new(),
+            g_syms: vec.Vec::<u32>.new(),
             f_regs: vec.Vec::<u8>.new(),
             f_kinds: vec.Vec::<u8>.new(),
             f_lo: vec.Vec::<u64>.new(),
@@ -393,16 +405,20 @@ impl HoistPlan {
     }
 }
 
-pub fn bump_cand_g(cs: &mut vec.Vec<HoistCandG>, val: u64, add: u32) {
+pub fn bump_cand_g_sym(cs: &mut vec.Vec<HoistCandG>, sym: u32, val: u64, add: u32) {
     if add == 0u32 { return; }
     for k in 0..cs.len() {
-        if cs.as_slice()[k].val == val {
+        if cs.as_slice()[k].sym == sym && cs.as_slice()[k].val == val {
             let cur = cs.as_slice()[k].score;
             cs.as_mut_slice()[k].score = if cur > 0xffff_ffffu32 - add then 0xffff_ffffu32 else cur + add;
             return;
         }
     }
-    cs.push(HoistCandG.{ val: val, score: add });
+    cs.push(HoistCandG.{ val: val, sym: sym, score: add });
+}
+
+pub fn bump_cand_g(cs: &mut vec.Vec<HoistCandG>, val: u64, add: u32) {
+    bump_cand_g_sym(cs, NONE, val, add);
 }
 
 pub fn bump_cand_f(cs: &mut vec.Vec<HoistCandF>, kind: u8, lo: u64, hi: u64, add: u32) {
@@ -435,6 +451,7 @@ pub fn pick_hoist_plan(own_g_mask: u32, own_f_mask: u32, cg_list: &mut vec.Vec<H
         plan.g_mask = plan.g_mask | bit;
         plan.g_regs.push(r);
         plan.g_vals.push(c.val);
+        plan.g_syms.push(c.sym);
         picked_g = picked_g + 1;
     }
     let mut avail_f = FPOOL & ~own_f_mask;
@@ -509,12 +526,14 @@ pub view struct Cg {
     pub lit_first_off: u32,
     pub hoist_g_mask: u32,
     pub hoist_g_val: [u64; 32],
+    pub hoist_g_sym: [u32; 32],
     pub hoist_f_mask: u32,
     pub hoist_f_lo: [u64; 32],
     pub hoist_f_hi: [u64; 32],
     pub hoist_f_kind: [u8; 32],
     pub blk_kg_mask: u32,
     pub blk_kg_val: [u64; 32],
+    pub blk_kg_sym: [u32; 32],
     pub blk_kf_mask: u32,
     pub blk_kf_lo: [u64; 32],
     pub blk_kf_hi: [u64; 32],
@@ -608,12 +627,14 @@ impl Cg {
             lit_first_off: NONE,
             hoist_g_mask: 0,
             hoist_g_val: [0u64; 32],
+            hoist_g_sym: [NONE; 32],
             hoist_f_mask: 0,
             hoist_f_lo: [0u64; 32],
             hoist_f_hi: [0u64; 32],
             hoist_f_kind: [0u8; 32],
             blk_kg_mask: 0,
             blk_kg_val: [0u64; 32],
+            blk_kg_sym: [NONE; 32],
             blk_kf_mask: 0,
             blk_kf_lo: [0u64; 32],
             blk_kf_hi: [0u64; 32],
@@ -1315,7 +1336,7 @@ impl Cg {
         }
         if need_pad {
             while (self.a.offset() & 15u32) != 0u32 {
-                self.a.word(0u32);
+                self.a.word(0xd503_201fu32);
             }
         }
         let sizes: [u8; 3] = [16u8, 8u8, 4u8];
@@ -1323,7 +1344,7 @@ impl Cg {
             let sz = sizes[si];
             if sz == 8u8 {
                 while (self.a.offset() & 7u32) != 0u32 {
-                    self.a.word(0u32);
+                    self.a.word(0xd503_201fu32);
                 }
             }
             for k in 0..self.lits.len() {
@@ -1348,13 +1369,34 @@ impl Cg {
         while m != 0 {
             let r = m.ctz() as% u8;
             m = m & (m - 1);
-            if self.hoist_g_val[r as usize] == bits { return Option.Some(r); }
+            let ri = r as usize;
+            if self.hoist_g_sym[ri] == NONE && self.hoist_g_val[ri] == bits { return Option.Some(r); }
         }
         let mut mb = self.blk_kg_mask;
         while mb != 0 {
             let r = mb.ctz() as% u8;
             mb = mb & (mb - 1);
-            if self.blk_kg_val[r as usize] == bits { return Option.Some(r); }
+            let ri = r as usize;
+            if self.blk_kg_sym[ri] == NONE && self.blk_kg_val[ri] == bits { return Option.Some(r); }
+        }
+        return Option.None;
+    }
+
+    pub fn find_sym_g(&self, sym: u32, addend: i64) -> Option<u8> {
+        let bits = addend as% u64;
+        let mut m = self.hoist_g_mask;
+        while m != 0 {
+            let r = m.ctz() as% u8;
+            m = m & (m - 1);
+            let ri = r as usize;
+            if self.hoist_g_sym[ri] == sym && self.hoist_g_val[ri] == bits { return Option.Some(r); }
+        }
+        let mut mb = self.blk_kg_mask;
+        while mb != 0 {
+            let r = mb.ctz() as% u8;
+            mb = mb & (mb - 1);
+            let ri = r as usize;
+            if self.blk_kg_sym[ri] == sym && self.blk_kg_val[ri] == bits { return Option.Some(r); }
         }
         return Option.None;
     }
@@ -1400,8 +1442,69 @@ impl Cg {
     }
 
     pub fn record_const_g(&mut self, r: u8, bits: u64) {
-        self.blk_kg_val[r as usize] = bits;
+        let ri = r as usize;
+        self.blk_kg_val[ri] = bits;
+        self.blk_kg_sym[ri] = NONE;
         self.blk_kg_mask = self.blk_kg_mask | (1u32 << (r as u32));
+    }
+
+    pub fn record_sym_g(&mut self, r: u8, sym: u32, addend: i64) {
+        let ri = r as usize;
+        self.blk_kg_val[ri] = addend as% u64;
+        self.blk_kg_sym[ri] = sym;
+        self.blk_kg_mask = self.blk_kg_mask | (1u32 << (r as u32));
+    }
+
+    pub fn bool_load_is_test_only(&self, v: u32) -> bool {
+        if !self.rel || self.an.uses.is_empty() { return false; }
+        let vi = v as usize;
+        if vi >= self.an.uses.len() || self.an.uses.as_slice()[vi] != 1u8 { return false; }
+        if vi >= self.an.def_blk.len() { return false; }
+        let blk = self.an.def_blk.as_slice()[vi] as usize;
+        if blk != (self.cur_blk as usize) { return false; }
+        let b = (self.blk_lo as usize) + blk;
+        let tk_kind = self.m.blk_tkind.as_slice()[b];
+        if tk_kind == model.TM_CBR {
+            let top = self.m.blk_topnd.as_slice()[b];
+            if top != NONE && self.m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && self.m.opnd_id.as_slice()[top as usize] == v {
+                return true;
+            }
+        } else if tk_kind == model.TM_BR {
+            let tl = self.m.blk_tgt_lo.as_slice()[b] as usize;
+            let tn = self.m.blk_tgt_n.as_slice()[b] as usize;
+            if tn >= 1 {
+                let ta = self.tgt_args(tl);
+                if ta.n == 1 {
+                    let arg = self.opnd(ta.lo);
+                    if arg.kind == model.O_VALUE && arg.id == v {
+                        let tb = self.m.tgt_blk.as_slice()[tl] as usize;
+                        let bd = blocks.body(self.m, self.f as usize);
+                        if analysis.is_trampoline(self.m, &bd, self.an.uses.as_slice(), tb) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.row != NONE {
+            let il = self.m.blk_ins_lo.as_slice()[b] as usize;
+            let ih = il + (self.m.blk_ins_n.as_slice()[b] as usize);
+            let mut k = (self.row as usize) + 1;
+            while k < ih {
+                let ku = k as% u32;
+                if self.op(ku) == tk.IR_T_KW_SELECT {
+                    let ka = self.args(ku);
+                    if ka.n >= 1 {
+                        let c0 = self.opnd(ka.lo);
+                        if c0.kind == model.O_VALUE && c0.id == v {
+                            return true;
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        return false;
     }
 
     pub fn record_const_f(&mut self, r: u8, kind: u8, lo: u64, hi: u64) {
@@ -2044,7 +2147,7 @@ impl Cg {
                     abi.Sc.Bool => true,
                     _ => false,
                 };
-                if is_bool {
+                if is_bool && !self.bool_load_is_test_only(v) {
                     ck(self.a.cmp_imm(W, r, 0))?;
                     ck(self.a.cset(W, r, asm.Cond.Ne))?;
                 }
