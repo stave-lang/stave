@@ -117,7 +117,7 @@ fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
     if k == image.S_UNDEF { return vec.Vec::<u8>.new(); }
     if k == image.S_IMPORT { return elf.fault_at(img, "a COFF object file does not support import symbols: ", id); }
     if k == image.S_GPU { return elf.fault_at(img, "a COFF object file does not support GPU symbols: ", id); }
-    if k >= image.N_KINDS { return elf.fault_at(img, "unsupported symbol kind in a COFF object file: ", id); }
+    if (k as usize) >= image.N_KINDS { return elf.fault_at(img, "unsupported symbol kind in a COFF object file: ", id); }
     if k != image.S_FUNC && (img.alignment(id) as u64) > COFF_MAX_ALIGN {
         return elf.fault_at(img, "alignment exceeds COFF maximum of 8192 bytes for ", id);
     }
