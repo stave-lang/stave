@@ -448,7 +448,7 @@ test fn lib_package_checks_without_check_only_and_runs_test_fns() {
     let rt_dir = test_kit.repo("runtime");
     if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
 
-    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let tgt = loops_cmd.target_of(loops_cmd.host_target_name()).unwrap();
     let pid = time.now_ns();
     let work = f"/tmp/stave-lib-e2e-{pid}";
     let has_std_env = env.var("STAVE_STD_DIR").is_some();

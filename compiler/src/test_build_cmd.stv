@@ -148,7 +148,7 @@ pub fn run_report(src: &str, report: u8, json: bool) -> build_cmd.BuildOut {
 test fn cli_parses_build_check_and_rejects_invalid_args() {
     let a0 = test_kit.arg_vec(&["build"]);
     let c0 = build_cmd.parse_args(a0.as_slice(), 1).unwrap();
-    debug.assert(c0.is_build && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), "x86_64-linux"), "build defaults");
+    debug.assert(c0.is_build && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), loops_cmd.host_target_name()), "build defaults");
 
     let a1 = test_kit.arg_vec(&["build", "pkg", "--release", "-o", "dir/out", "--target=x86_64-linux-v3", "--dump=lir,ir,opt", "--dump-dir", "tmp_d", "--diagnostics", "json"]);
     let mut c1 = build_cmd.parse_args(a1.as_slice(), 1).unwrap();
@@ -590,7 +590,7 @@ fn bad_emit(xs: &[&str], msg_part: &str) {
 test fn ir_emit_cli_takes_stage0_flags_only() {
     let a0 = test_kit.arg_vec(&["emit"]);
     let c0 = ir_emit.parse_args(a0.as_slice(), 2).unwrap();
-    debug.assert(c0.is_build && c0.emit && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), "x86_64-linux") && c0.dumps == 0 && !c0.json, "ir emit defaults");
+    debug.assert(c0.is_build && c0.emit && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), loops_cmd.host_target_name()) && c0.dumps == 0 && !c0.json, "ir emit defaults");
     let a1 = test_kit.arg_vec(&["emit", "pkg", "--release", "--target=aarch64-linux", "-o", "out.ir", "--"]);
     let mut c1 = ir_emit.parse_args(a1.as_slice(), 2).unwrap();
     debug.assert(c1.emit && c1.release && text.eq_str(c1.root.as_bytes(), "pkg") && text.eq_str(c1.target.as_bytes(), "aarch64-linux") && text.eq_str(take(&mut c1.out).as_bytes(), "out.ir"), "ir emit flags parsed");
@@ -914,6 +914,7 @@ fn run_disk_with(src: &str, effects: bool, json: bool) -> build_cmd.BuildOut {
 // `run_disk_with`, a build when is_build.
 fn run_disk_as(src: &str, effects: bool, json: bool, is_build: bool) -> build_cmd.BuildOut {
     let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.target = string.String.from_str("x86_64-linux");
     cli.effects = effects;
     cli.json = json;
     return run_disk_cli(src, &mut cli);
@@ -1645,6 +1646,7 @@ test fn timings_text_has_stage0_forms() {
 test fn summary_lists_stages_emulated_and_stack_lines() {
     let src = "fn dl(a: i32x4, b: i32x4) -> i32x4 {\n    emulate { return a.div_lanes(b); }\n}\nfn main() -> i32 {\n    let a = i32x4.splat(8);\n    let r = dl(a, a);\n    return 0;\n}\n";
     let mut c = build_cmd.Cli.defaults(true);
+    c.target = string.String.from_str("x86_64-linux");
     c.summary = true;
     c.timings = true;
     let b = run_disk_cli(src, &mut c);
