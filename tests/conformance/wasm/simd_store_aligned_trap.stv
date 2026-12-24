@@ -1,5 +1,5 @@
 //~ EXIT 101
-//~ STDERR-CONTAINS "panic: Bounds at run_wasm_simd_store_stream_trap.stv:"
+//~ STDERR-CONTAINS "panic: Bounds at simd_store_aligned_trap.stv:"
 fn id_usize(x: usize) -> usize { return x; }
 
 fn aligned_mut_u32(buf: &mut [u32x4; 4]) -> &mut [u32 align 16] from buf {
@@ -12,6 +12,6 @@ fn aligned_mut_u32(buf: &mut [u32x4; 4]) -> &mut [u32 align 16] from buf {
 fn main() -> i32 {
     let mut buf: [u32x4; 4] = [u32x4.splat(0u32); 4];
     let s = aligned_mut_u32(&mut buf);
-    u32x4.splat(9u32).store_stream(s, id_usize(3usize));
+    u32x4.splat(9u32).store_aligned(s, id_usize(2usize));
     return 0;
 }
