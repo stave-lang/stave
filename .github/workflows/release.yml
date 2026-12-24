@@ -46,8 +46,21 @@ jobs:
             target/release-pack/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
-  publish:
+  test-a64:
     needs: pack
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release
+          path: target/release-pack
+      - run: sh tools/ci-step/run.sh release test target/release-pack/*-aarch64-linux.tar.xz
+  publish:
+    needs: [pack, test-a64]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -71,12 +84,12 @@ jobs:
           cat > notes.md <<EOF
           Pre-alpha: the language and the library interface change without notice.
 
-          Unpack and run \`bin/stave\`; it finds \`lib/stave\` beside itself. Needs x86-64 Linux, nothing else.
+          Unpack and run \`bin/stave\`; it finds \`lib/stave\` beside itself. Needs x86-64 or AArch64 Linux, nothing else.
 
           Check that this repository's release workflow built the archive from this tag:
 
           \`\`\`sh
-          gh attestation verify stave-${GITHUB_REF_NAME#v}-x86_64-linux.tar.xz --repo $GITHUB_REPOSITORY \\
+          gh attestation verify stave-${GITHUB_REF_NAME#v}-\$(uname -m)-linux.tar.xz --repo $GITHUB_REPOSITORY \\
             --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml \\
             --source-ref refs/tags/$GITHUB_REF_NAME --deny-self-hosted-runners
           \`\`\`
@@ -84,4 +97,4 @@ jobs:
           A project that downloads it in CI should also keep its SHA-256 in its own repository.
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "Stave ${GITHUB_REF_NAME#v} (x86_64-linux)" --notes-file notes.md ./*.tar.xz SHA256SUMS
+            --title "Stave ${GITHUB_REF_NAME#v}" --notes-file notes.md ./*.tar.xz SHA256SUMS
