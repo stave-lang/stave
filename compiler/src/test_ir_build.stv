@@ -355,11 +355,12 @@ test fn aarch64_ir_links_with_its_stack_table() {
         if c != 0 || e.len() != 0 { let _ = io.write_all(2, e.as_slice()); }
         debug.assert(c == 0 && e.len() == 0, "stack-annotated aarch64 IR builds");
         check_elf(b.as_slice(), 183);
+        let frames: u64 = if k == 0 then 3 else 2;
         let mut head_words = vec.Vec::<u8>.new();
         stub.push64(&mut head_words, 0);
-        stub.push64(&mut head_words, 3 * 16 + 4096);
+        stub.push64(&mut head_words, frames * 16 + 4096);
         stub.push64(&mut head_words, 1);
-        debug.assert(b.as_slice().contains(head_words.as_slice()), "the stack table: no default, main as three frames of saved x29 and x30, one thread");
+        debug.assert(b.as_slice().contains(head_words.as_slice()), "the stack table: no default, main frames with release leaf elided, one thread");
     }
 }
 
