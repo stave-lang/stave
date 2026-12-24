@@ -546,3 +546,61 @@ test fn extra_int_float_cross_save_no_ret_clobber_and_relayout() {
     let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
     debug.assert(func.compile(&mod_ir, &cx, 2).is_ok(), "compile ok with cross-save");
 }
+
+test fn retry_respects_extra_saved_cost() {
+    let mod_ir = parse_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 bool",
+        "fn @0 t.callee(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 t.fparam_bloat(t1, t0, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1, %4: t1):",
+        "  %5 = eq t2 %1 0",
+        "  cbr %5 b4() b1(%0, %1)",
+        "b1(%6: t1, %7: t0):",
+        "  %8 = eq t2 %7 0",
+        "  cbr %8 b3() b2()",
+        "b2():",
+        "  %9 = add t1 %6 %6",
+        "  %10 = call t0 @0 %7",
+        "  br b1(%9, %10)",
+        "b3():",
+        "  ret %6",
+        "b4():",
+        "  %11 = add t1 %2 %3",
+        "  %12 = add t1 %11 %4",
+        "  ret %12",
+        "}",
+        "fn @2 t.gparam_bloat(t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0):",
+        "  %5 = eq t2 %1 0",
+        "  cbr %5 b4() b1(%0, %1)",
+        "b1(%6: t0, %7: t0):",
+        "  %8 = eq t2 %7 0",
+        "  cbr %8 b3() b2()",
+        "b2():",
+        "  %9 = add.wrap t0 %6 1",
+        "  %10 = call t0 @0 %7",
+        "  br b1(%9, %10)",
+        "b3():",
+        "  ret %6",
+        "b4():",
+        "  %11 = add.wrap t0 %2 %3",
+        "  %12 = add.wrap t0 %11 %4",
+        "  ret %12",
+        "}",
+    ]);
+    let uf = run_unit(&mod_ir, 1);
+    debug.assert(in_f_scratch(uf.an.reg_of(6)), "float retry rejected when extra saved FPRs exceed promoted params");
+    let mut k: usize = 0;
+    while k < uf.an.saved.len() {
+        debug.assert(!uf.an.saved.as_slice()[k].fp, "no extra d8..d15 prologue saves added");
+        k = k + 1;
+    }
+    let ug = run_unit(&mod_ir, 2);
+    debug.assert(in_g_scratch(ug.an.reg_of(6)), "int retry rejected when extra saved GPRs exceed promoted params");
+}
