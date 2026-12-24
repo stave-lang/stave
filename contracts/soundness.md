@@ -993,8 +993,9 @@ touches `s`.
    bytes, or, for a slot with no escape, the return of F, with no read of those bytes between:
    the conditions of 1 with reads for writes, where a call given a `&` made from the param
    counts as a read. Across a trap, or a loop that may not end, only for bytes inside ρ of a
-   `w` param or of a slot with no escape, and only on a CPU target: no other thread reads them
-   (O2, LC) and nothing reads them after the trap (O7).
+   `w` param or of a slot with no escape, and only in a build where a trap ends the process (O7:
+   not a GPU kernel, wasm32, or a C library): no other thread reads them (O2, LC) and nothing
+   reads them after the trap.
 3. *A load moved out of a loop.* The load of an invariant address moves to the preheader when
    no instruction of the loop may write its bytes (as in 1, calls included) and either the
    bytes are inside ρ of a protected param, or in a slot with no escape, or among the bytes of
@@ -1007,7 +1008,7 @@ touches `s`.
    a load or store through `a`, nothing else in the loop may touch them (calls: LD, LC), and
    they are inside ρ of a `w` param or in a slot with no escape. The added load and store do
    not fault (O3) and are seen by nobody (O2, LC). A trap in the loop leaves the last values
-   unwritten, which is O7: a CPU target only. For no other memory: the store at the exit is a
+   unwritten, which is O7: only in a build where a trap ends the process. For no other memory: the store at the exit is a
    write the program did not make.
 5. *Lane loops.* The sources are a scope of their own (borrow-model.md M25), so within a step
    no load reads a byte that a store of the step writes, and loads of elements the sequential

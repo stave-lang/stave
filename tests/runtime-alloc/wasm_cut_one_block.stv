@@ -1,0 +1,59 @@
+import std.vec;
+import std.sync;
+
+struct Kept { z1: vec.Vec<u64>, g: vec.Vec<u64>, z2: vec.Vec<u64> }
+static KEEP: sync.Mutex<Option<Kept>, 1> = sync.Mutex::<Option<Kept>, 1>.new(Option.None);
+
+fn words(n: usize) -> vec.Vec<u64> { return vec.Vec::<u64>.with_capacity(n); }
+
+pub extern "C" fn setup() {
+    let h1 = words(12500);
+    let z1 = words(5000);
+    let g1 = words(5000);
+    let h2 = words(12500);
+    let z2 = words(5000);
+    { let _a = h2; }
+    { let _b = h1; }
+    let mut g = KEEP.lock();
+    *g.get_mut() = Option.Some(Kept.{ z1: z1, g: g1, z2: z2 });
+}
+
+rec fn deep(n: u32) -> u64 {
+    if n == 0 { return leaf(); }
+    let r = deep(n - 1);
+    return r ^ (n as u64);
+}
+
+fn leaf() -> u64 {
+    let mut v = words(5000);
+    v.push(1);
+    return v[0];
+}
+
+pub extern "C" fn dive(n: u32) -> u64 { return deep(n); }
+
+pub extern "C" fn probe() -> u64 {
+    {
+        let mut g = KEEP.lock();
+        match g.get_mut() {
+            Option.Some(k) => { k.z1 = vec.Vec::<u64>.new(); }
+            Option.None => {}
+        }
+    }
+    let mut v1 = words(12400);
+    for _i in 0usize..12400 { v1.push(1); }
+    let x = words(5000);
+    let _y = words(5000);
+    { let _d = x; }
+    let mut v2 = words(5000);
+    let mut v3 = words(5000);
+    for _i in 0usize..5000 {
+        v2.push(2);
+        v3.push(3);
+    }
+    let mut changed: u64 = 0;
+    for i in 0usize..12400 { if v1[i] != 1 { changed = changed + 1; } }
+    return changed;
+}
+
+pub fn main() -> i32 { return 0; }

@@ -1,0 +1,75 @@
+import std.vec;
+import std.sync;
+
+struct Blk { v: vec.Vec<u64>, tag: u64 }
+static KEEP: sync.Mutex<Option<vec.Vec<Blk>>, 1> = sync.Mutex::<Option<vec.Vec<Blk>>, 1>.new(Option.None);
+
+fn next(r: u64) -> u64 { return r *% 6364136223846793005 +% 1442695040888963407; }
+fn size(r: u64) -> usize { return 4200 + ((r >> 33) % 9000) as usize; }
+fn filled(n: usize, tag: u64) -> Blk {
+    let mut v = vec.Vec::<u64>.with_capacity(n);
+    for k in 0usize..n { v.push(tag *% 1000003 +% (k as u64)); }
+    return Blk.{ v: v, tag: tag };
+}
+fn wrong(b: &Blk) -> u64 {
+    let mut bad: u64 = 0;
+    for k in 0usize..b.v.len() { if b.v[k] != b.tag *% 1000003 +% (k as u64) { bad = bad + 1; } }
+    return bad;
+}
+
+pub extern "C" fn setup(seed: u64) {
+    let mut r = seed;
+    let mut all = vec.Vec::<Blk>.with_capacity(64);
+    for i in 0u64..40 {
+        r = next(r);
+        all.push(filled(size(r), i));
+    }
+    for i in 0usize..12 {
+        r = next(r);
+        let _ = all.swap_remove(((r >> 40) as usize) % all.len());
+    }
+    let mut g = KEEP.lock();
+    *g.get_mut() = Option.Some(all);
+}
+
+rec fn deep(n: u32, seed: u64) -> u64 {
+    if n == 0 { return leaf(seed); }
+    let r = deep(n - 1, seed);
+    return r ^ (n as u64);
+}
+
+fn leaf(seed: u64) -> u64 {
+    let mut a = vec.Vec::<u64>.with_capacity(size(next(seed)));
+    a.push(1);
+    let mut b = vec.Vec::<u64>.with_capacity(size(next(next(seed))));
+    b.push(2);
+    a.reserve(size(next(next(next(seed)))) * 2);
+    return a[0] + b[0];
+}
+
+pub extern "C" fn dive(n: u32, seed: u64) -> u64 { return deep(n, seed); }
+
+pub extern "C" fn probe(seed: u64) -> u64 {
+    let mut g = KEEP.lock();
+    let mut bad: u64 = 0;
+    match g.get_mut() {
+        Option.Some(all) => {
+            let mut r = seed;
+            for i in 0u64..150 {
+                r = next(r);
+                let at = ((r >> 40) as usize) % all.len();
+                if (r >> 20) % 2 == 0 && all.len() > 10 {
+                    let b = all.swap_remove(at);
+                    bad = bad + wrong(&b);
+                } else if all.len() < 60 {
+                    all.push(filled(size(r), 100 + i));
+                }
+            }
+            for i in 0usize..all.len() { bad = bad + wrong(&all[i]); }
+        }
+        Option.None => {}
+    }
+    return bad;
+}
+
+pub fn main() -> i32 { return 0; }

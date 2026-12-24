@@ -765,6 +765,10 @@ with such a payload).
   This is not so in a GPU `kernel`: a failed check ends one device thread, the launch reports it at `wait`, and
   the host may then read the buffers (gpu-lang.md). There no store is delayed past a check, or
   removed because a check follows.
+  On wasm32 a trap ends the call and not the instance: the host may call an export again and
+  sees memory as the trap left it. In a C library a trap ends the call too, and the host's thread
+  goes on (native-lib.md "What a failed call leaves"). For both, no store before a call or a check
+  is removed or delayed because a trap may follow.
 
 O1 to O3 also hold for the sources of a lane loop from the first test of its head to its exit
 (M25, planned). For the `gpu.In` and `gpu.Out` params of a kernel from launch to completion

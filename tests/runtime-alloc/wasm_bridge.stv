@@ -1,0 +1,24 @@
+import runtime.alloc;
+import runtime.heap;
+
+pub fn take(n: usize, al: usize) -> usize {
+    return alloc.try_alloc(n, al) as usize;
+}
+
+pub unsafe("p is a block of n bytes that take or change gave for the alignment al, and it is not used afterwards")
+fn give(p: usize, n: usize, al: usize) {
+    unsafe("p, n and al are a block of the allocator (this fn's obligation)") { alloc.free(p as *mut u8, n, al); }
+}
+
+pub unsafe("p is a block of n bytes that take or change gave for the alignment al; when the result is not 0 only the result is used")
+fn change(p: usize, n: usize, al: usize, m: usize) -> usize {
+    return unsafe("p, n and al are a block of the allocator (this fn's obligation)") alloc.try_realloc(p as *mut u8, n, al, m) as usize;
+}
+
+pub fn mapped() -> (usize, usize) {
+    return alloc.mapped();
+}
+
+pub fn wrong(k: u32) {
+    heap.wrong(k);
+}

@@ -1,0 +1,40 @@
+import std.bridge;
+
+pub extern "C" fn take(n: usize, al: usize) -> usize {
+    return bridge.take(n, al);
+}
+
+pub extern "C" fn give(p: usize, n: usize, al: usize) {
+    unsafe("the host gives back a block it got here, once") { bridge.give(p, n, al); }
+}
+
+pub extern "C" fn change(p: usize, n: usize, al: usize, m: usize) -> usize {
+    return unsafe("the host changes a block it got here and then uses the result alone") bridge.change(p, n, al, m);
+}
+
+pub extern "C" fn mapped() -> u64 {
+    let (small, large) = bridge.mapped();
+    return (small *% 0x1_0000_0000 +% large) as u64;
+}
+
+pub extern "C" fn wrong(k: u32) {
+    bridge.wrong(k);
+}
+
+rec fn deep(d: u32, op: u32, p: usize, n: usize, al: usize, m: usize) -> usize {
+    if d != 0 { return deep(d - 1, op, p, n, al, m) ^ 1 ^ 1; }
+    if op == 0 { return take(n, al); }
+    if op == 1 {
+        give(p, n, al);
+        return 0;
+    }
+    return change(p, n, al, m);
+}
+
+pub extern "C" fn cut(d: u32, op: u32, p: usize, n: usize, al: usize, m: usize) -> usize {
+    return deep(d, op, p, n, al, m);
+}
+
+pub fn main() -> i32 {
+    return 0;
+}

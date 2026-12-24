@@ -1,8 +1,8 @@
 # std (minimal)
 
-The Stave standard library, written in Stave. A built-in package (no
-manifest, supplied by the driver): `std/io.stv` is `std.io`; it depends on
-the built-in `runtime`, and every package depends on it implicitly. The prelude is the
+The Stave standard library, written in Stave. A built-in package (supplied by the driver):
+`std/io.stv` is `std.io`; it depends on the built-in `runtime`, and every package depends on it
+implicitly. Programs can not import `runtime` (E0101). The prelude is the
 `pub` items of `std.core` plus the built-in type names (ints, floats, `bool`, `char`, `str`,
 `never`); `Vec`, `String`, and the rest need an import (`import std.vec;` → `vec.Vec`).
 
