@@ -800,14 +800,13 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             _ => {}
         }
     }
-    let saved = g.an.saved.as_slice();
-    let nsaved = saved.len();
+    let nsaved = g.an.saved.len();
     let mut k: usize = 0;
     while k < nsaved {
-        let sr0 = saved[k];
+        let sr0 = g.an.saved.as_slice()[k];
         let off0 = -8i64 * ((k as% i64) + 1);
         if k + 1 < nsaved {
-            let sr1 = saved[k + 1];
+            let sr1 = g.an.saved.as_slice()[k + 1];
             let off1 = -8i64 * ((k as% i64) + 2);
             if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
                 if sr0.fp {
@@ -946,14 +945,13 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
 }
 
 pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
-    let saved = g.an.saved.as_slice();
-    let nsaved = saved.len();
+    let nsaved = g.an.saved.len();
     let mut k: usize = 0;
     while k < nsaved {
-        let sr0 = saved[k];
+        let sr0 = g.an.saved.as_slice()[k];
         let off0 = -8i64 * ((k as% i64) + 1);
         if k + 1 < nsaved {
-            let sr1 = saved[k + 1];
+            let sr1 = g.an.saved.as_slice()[k + 1];
             let off1 = -8i64 * ((k as% i64) + 2);
             if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
                 if sr0.fp {

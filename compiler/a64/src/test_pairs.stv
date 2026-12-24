@@ -35,7 +35,7 @@ fn to_words(raw: &[u8]) -> vec.Vec<u32> {
 
 fn compile_pair_case(m: &model.Module, release: bool, reserve: &[u32], f: u32) -> (vec.Vec<u32>, u32) {
     let mut cx = cg.Ctx.new(m, release, features.baseline(m.target));
-    if !reserve.is_empty() { cx.set_reserve(reserve); }
+    if reserve.len() > 0 { cx.set_reserve(reserve); }
     match func.compile(m, &cx, f) {
         Result.Ok(c) => { return (to_words(c.code.code.as_slice()), c.stack.frame); }
         Result.Err(_) => {
@@ -74,12 +74,12 @@ fn emit_saved_seq(saved_regs: &[analysis.SavedReg]) -> (vec.Vec<u32>, vec.Vec<u3
     debug.assert(an.run(&m, &l, &mut walk, tys.as_slice(), true, 0).is_ok(), "empty analysis ok");
     an.saved.clear();
     an.saved.extend_from_slice(saved_regs);
-    an.frame = ((saved_regs.len() as u32) * 8u32 + 15u32) & ~15u32;
+    an.frame = ((saved_regs.len() as% u32) * 8u32 + 15u32) & ~15u32;
     let mut gp = cg.Cg.with_analysis(&m, &cx, 0, an, false);
     debug.assert(func.prologue(&mut gp).is_ok(), "prologue ok");
     let mut an_e = analysis.Analysis.new();
     an_e.saved.extend_from_slice(saved_regs);
-    an_e.frame = ((saved_regs.len() as u32) * 8u32 + 15u32) & ~15u32;
+    an_e.frame = ((saved_regs.len() as% u32) * 8u32 + 15u32) & ~15u32;
     let mut ge = cg.Cg.with_analysis(&m, &cx, 0, an_e, false);
     debug.assert(func.epilogue(&mut ge).is_ok(), "epilogue ok");
     return (to_words(gp.a.bytes()), to_words(ge.a.bytes()));
@@ -184,7 +184,8 @@ test fn release_compiled_saved_pairs_gpr_and_fpr() {
         "}",
     ];
     let m = parse_ir_rows(&rows);
-    let (ws, frame) = compile_pair_case(&m, true, &[], 1);
+    let no_res: [u32; 0] = [];
+    let (ws, frame) = compile_pair_case(&m, true, &no_res, 1);
     debug.assert(frame >= 64u32, "frame holds fp/lr plus saved gprs and fprs");
     debug.assert(tally_op(ws.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) >= 1, "compiled release fn pairs gpr stp");
     debug.assert(tally_op(ws.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) >= 1, "compiled release fn pairs gpr ldp");
@@ -290,8 +291,9 @@ test fn release_frameless_leaf_and_non_elision_guards() {
         "}",
     ];
     let m = parse_ir_rows(&rows);
+    let no_res: [u32; 0] = [];
 
-    let (w_wrap, f_wrap) = compile_pair_case(&m, true, &[], 1);
+    let (w_wrap, f_wrap) = compile_pair_case(&m, true, &no_res, 1);
     debug.assert(f_wrap == 0u32, "release wrap leaf has frame == 0");
     debug.assert(!has_exact(w_wrap.as_slice(), 0xa9bf_7bfdu32), "wrap leaf omits stp fp, lr");
     debug.assert(!has_exact(w_wrap.as_slice(), 0x9100_03fdu32), "wrap leaf omits mov fp, sp");
@@ -299,15 +301,15 @@ test fn release_frameless_leaf_and_non_elision_guards() {
     debug.assert(!has_exact(w_wrap.as_slice(), 0xa8c1_7bfdu32), "wrap leaf omits ldp fp, lr");
     debug.assert(w_wrap.as_slice()[w_wrap.len() - 1] == 0xd65f_03c0u32, "wrap leaf ends with ret");
 
-    let (w_dbg, f_dbg) = compile_pair_case(&m, false, &[], 1);
+    let (w_dbg, f_dbg) = compile_pair_case(&m, false, &no_res, 1);
     debug.assert(f_dbg > 0u32 && has_exact(w_dbg.as_slice(), 0xa9bf_7bfdu32), "debug keeps frame");
 
-    let (w_fp, f_fp) = compile_pair_case(&m, true, &[], 2);
+    let (w_fp, f_fp) = compile_pair_case(&m, true, &no_res, 2);
     debug.assert(f_fp == 0u32 && !has_exact(w_fp.as_slice(), 0xa9bf_7bfdu32), "release fp add leaf is frameless");
 
     let non_elided = [3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32];
     for idx in 0..non_elided.len() {
-        let (ws, fr) = compile_pair_case(&m, true, &[], non_elided[idx]);
+        let (ws, fr) = compile_pair_case(&m, true, &no_res, non_elided[idx]);
         debug.assert(fr >= 16u32, "guarded fn keeps frame >= 16");
         debug.assert(has_exact(ws.as_slice(), 0xa9bf_7bfdu32), "guarded fn keeps stp fp, lr");
     }
@@ -330,6 +332,6 @@ test fn release_frameless_leaf_and_non_elision_guards() {
         "}",
     ];
     let m_nt = parse_ir_rows(&no_trap_rows);
-    let (w_fm, f_fm) = compile_pair_case(&m_nt, true, &[], 0);
+    let (w_fm, f_fm) = compile_pair_case(&m_nt, true, &no_res, 0);
     debug.assert(f_fm >= 16u32 && has_exact(w_fm.as_slice(), 0xa9bf_7bfdu32), "float rem keeps frame without trap_sym");
 }
