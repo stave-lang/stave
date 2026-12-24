@@ -133,6 +133,73 @@ fn count_all_csets(ws: &[u32]) -> usize {
     return n;
 }
 
+fn is_ccmp_or_fccmp(w: u32) -> bool {
+    if (w & 0x7fe0_0400u32) == 0x7a40_0000u32 { return true; }
+    if (w & 0xff60_0c00u32) == 0x1e20_0400u32 { return true; }
+    if (w & 0xffe0_0c00u32) == 0x1ee0_0400u32 { return true; }
+    return false;
+}
+
+fn count_ccmp_or_fccmp(ws: &[u32], lo: usize, hi: usize) -> usize {
+    let mut hits: usize = 0;
+    let end = if hi < ws.len() then hi else ws.len();
+    let mut i = lo;
+    while i < end {
+        if is_ccmp_or_fccmp(ws[i]) { hits = hits + 1; }
+        i = i + 1;
+    }
+    return hits;
+}
+
+fn writes_gpr(w: u32, rd: u32) -> bool {
+    if rd >= 31u32 { return false; }
+    let rt = w & 31u32;
+    let rt2 = (w >> 10) & 31u32;
+    if (w & 0x1c00_0000u32) == 0x1000_0000u32 {
+        return rt == rd;
+    }
+    if (w & 0x0e00_0000u32) == 0x0a00_0000u32 {
+        if (w & 0x3fe0_0000u32) == 0x3a40_0000u32 { return false; }
+        if (w & 0x3fe0_0000u32) == 0x1a40_0000u32 { return false; }
+        return rt == rd;
+    }
+    if (w & 0x3f00_0000u32) == 0x1800_0000u32 {
+        return ((w >> 30) & 3u32) != 3u32 && rt == rd;
+    }
+    if (w & 0x3e40_0000u32) == 0x2840_0000u32 {
+        return rt == rd || rt2 == rd;
+    }
+    if (w & 0x3e00_0000u32) == 0x3800_0000u32 {
+        let opc = (w >> 22) & 3u32;
+        let sz = (w >> 30) & 3u32;
+        if opc == 0u32 { return false; }
+        if sz == 3u32 && opc == 2u32 { return false; }
+        return rt == rd;
+    }
+    if (w & 0x3f40_0000u32) == 0x0840_0000u32 {
+        if (w & 0x0020_0000u32) != 0u32 {
+            return rt == rd || rt2 == rd;
+        }
+        return rt == rd;
+    }
+    if (w & 0x5f20_fc00u32) == 0x1e20_0000u32 {
+        return rt == rd;
+    }
+    if (w & 0x9fe0_ec00u32) == 0x0e00_2c00u32 {
+        return rt == rd;
+    }
+    if (w & 0xfff0_0000u32) == 0xd530_0000u32 {
+        return rt == rd;
+    }
+    return false;
+}
+
+fn is_mov_x_from(w: u32, rd: u32, rm: u32) -> bool {
+    if w == (0xaa00_03e0u32 | (rm << 16) | rd) { return true; }
+    if w == (0x9100_0000u32 | (rm << 5) | rd) { return true; }
+    return false;
+}
+
 test fn nop_pool_alignment_padding() {
     let m = join_ir(&[
         "stave.ir 4 \"aarch64-linux\" release opt",
@@ -207,9 +274,25 @@ test fn shared_vec_mem_size() {
         "  %5 = vec.load t2 %1 %2",
         "  ret %5",
         "}",
+        "fn @1 t.vmem_const(t5, t2) -> t2 {",
+        "b0(%0: t5, %1: t2):",
+        "  vec.store () %0 0 %1",
+        "  %2 = vec.load t2 %0 0",
+        "  ret %2",
+        "}",
     ]);
     let sn = emit_snap(&m, 0u32, true);
-    debug.assert(!sn.insns.is_empty(), "vector mem function compiles with shared vec_mem_size");
+    debug.assert(tally_words(sn.insns.as_slice(), 0, sn.insns.len(), 0xffe0_0c00u32, 0x3ce0_0800u32) == 1, "indexed vector load emits ldr q");
+    let sc = emit_snap(&m, 1u32, true);
+    let mut str_q_non_sp: usize = 0;
+    let mut ldr_q_non_sp: usize = 0;
+    for w in sc.insns.as_slice() {
+        let rn = (*w >> 5) & 31u32;
+        if rn != 31u32 && (*w & 0xfec0_0000u32) == 0x3c80_0000u32 { str_q_non_sp = str_q_non_sp + 1; }
+        if rn != 31u32 && (*w & 0xfec0_0000u32) == 0x3cc0_0000u32 { ldr_q_non_sp = ldr_q_non_sp + 1; }
+    }
+    debug.assert(str_q_non_sp == 1, "const vec.store emits str q");
+    debug.assert(ldr_q_non_sp == 1, "const vec.load emits ldr q");
 }
 
 test fn bool_load_cset_elimination() {
@@ -314,6 +397,7 @@ test fn static_addr_hoisting_and_caching() {
         "type t1 int u 64",
         "type t2 ptr const t0",
         "type t3 bool",
+        "type t4 ptr const t1",
         "static 0 t0 t.TBL",
         "fn @0 t.callee() {",
         "b0():",
@@ -386,27 +470,75 @@ test fn static_addr_hoisting_and_caching() {
         "b3():",
         "  ret %2",
         "}",
-        "fn @5 t.pre_reserved_and_skip(t1, t1, t1, t1) -> t1 {",
-        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "fn @5 t.pre_reserved_and_skip(t4, t1, t1, t1) -> t1 {",
+        "b0(%0: t4, %1: t1, %2: t1, %3: t1):",
         "  call () @0",
-        "  %4 = lt t3 %0 10",
+        "  %4 = lt t3 %1 10",
         "  cbr %4 b1() b5()",
         "b1():",
-        "  %5 = lt t3 %1 %2",
-        "  br b2(%5)",
-        "b2(%6: t3):",
-        "  cbr %6 b3() b5()",
+        "  %5 = addr.elem t4 %0 0",
+        "  %6 = load t1 %5",
+        "  %7 = addr.elem t4 %0 1",
+        "  %8 = load t1 %7",
+        "  %9 = addr.elem t4 %0 2",
+        "  %10 = load t1 %9",
+        "  %11 = addr.elem t4 %0 3",
+        "  %12 = load t1 %11",
+        "  %13 = addr.elem t4 %0 4",
+        "  %14 = load t1 %13",
+        "  %15 = addr.elem t4 %0 5",
+        "  %16 = load t1 %15",
+        "  %17 = addr.elem t4 %0 6",
+        "  %18 = load t1 %17",
+        "  %19 = addr.elem t4 %0 7",
+        "  %20 = load t1 %19",
+        "  %21 = addr.elem t4 %0 8",
+        "  %22 = load t1 %21",
+        "  %23 = addr.elem t4 %0 9",
+        "  %24 = load t1 %23",
+        "  %25 = addr.elem t4 %0 10",
+        "  %26 = load t1 %25",
+        "  %27 = addr.elem t4 %0 11",
+        "  %28 = load t1 %27",
+        "  %29 = addr.elem t4 %0 12",
+        "  %30 = load t1 %29",
+        "  %31 = addr.elem t4 %0 13",
+        "  %32 = load t1 %31",
+        "  %33 = addr.elem t4 %0 14",
+        "  %34 = load t1 %33",
+        "  %35 = add.wrap t1 %34 %1",
+        "  %36 = addr.elem t4 %0 15",
+        "  %37 = load t1 %36",
+        "  %38 = xor t1 %37 %2",
+        "  %39 = lt t3 %35 %38",
+        "  br b2(%39)",
+        "b2(%40: t3):",
+        "  cbr %40 b3() b5()",
         "b3():",
-        "  %7 = intrinsic.static_addr t2 0",
-        "  %8 = addr.elem t2 %7 %3",
-        "  %9 = load t0 %8",
-        "  %10 = cast t1 %9",
-        "  %11 = add.wrap t1 %10 18397679294719823053",
-        "  %12 = xor t1 %11 14181476777654086739",
-        "  %13 = lt t3 %12 %3",
-        "  br b2(%13)",
+        "  %41 = intrinsic.static_addr t2 0",
+        "  %42 = addr.elem t2 %41 %3",
+        "  %43 = load t0 %42",
+        "  %44 = cast t1 %43",
+        "  %45 = add.wrap t1 %44 18397679294719823053",
+        "  %46 = xor t1 %45 14181476777654086739",
+        "  %47 = xor t1 %46 %6",
+        "  %48 = xor t1 %47 %8",
+        "  %49 = xor t1 %48 %10",
+        "  %50 = xor t1 %49 %12",
+        "  %51 = xor t1 %50 %14",
+        "  %52 = xor t1 %51 %16",
+        "  %53 = xor t1 %52 %18",
+        "  %54 = xor t1 %53 %20",
+        "  %55 = xor t1 %54 %22",
+        "  %56 = xor t1 %55 %24",
+        "  %57 = xor t1 %56 %26",
+        "  %58 = xor t1 %57 %28",
+        "  %59 = xor t1 %58 %30",
+        "  %60 = xor t1 %59 %32",
+        "  %61 = lt t3 %60 %3",
+        "  br b2(%61)",
         "b5():",
-        "  ret %0",
+        "  ret %1",
         "}",
     ]);
     let s1 = emit_snap(&m, 1u32, true);
@@ -434,7 +566,7 @@ test fn static_addr_hoisting_and_caching() {
     debug.assert(hdr5 < end5, "pre_reserved_and_skip has back branch");
     debug.assert(adrp_relocs_in(s5.relocs.as_slice(), s5.static0, 0, hdr5) == 1, "preheader with plan is not bypassed and loads static_addr");
     debug.assert(adrp_relocs_in(s5.relocs.as_slice(), s5.static0, hdr5, end5 + 1) == 0, "preheader loop stays adrp-free");
-    debug.assert(tally_words(s5.insns.as_slice(), 0, hdr5, 0x7fe0_0c00u32, 0x7a40_0000u32) == 0, "caller branch does not ccmp across preheader with plan");
+    debug.assert(count_ccmp_or_fccmp(s5.insns.as_slice(), 0, hdr5) == 0, "caller branch does not ccmp or fccmp across preheader with plan");
     let mut pre_adrp_off: usize = hdr5;
     for r in s5.relocs.as_slice() {
         let is_a = match r.kind {
@@ -447,13 +579,42 @@ test fn static_addr_hoisting_and_caching() {
     }
     debug.assert(pre_adrp_off < hdr5, "found preheader adrp");
     let hreg = s5.insns.as_slice()[pre_adrp_off] & 31u32;
+    let mut hoist_mask: u32 = 1u32 << hreg;
+    let mut back = pre_adrp_off;
+    while back > 0 {
+        back = back - 1;
+        let wk = s5.insns.as_slice()[back];
+        let is_movzk = (wk & 0x5f80_0000u32) == 0x5280_0000u32;
+        let is_sp_str = (wk & 0xffc0_03e0u32) == 0xf900_03e0u32;
+        if is_movzk {
+            hoist_mask = hoist_mask | (1u32 << (wk & 31u32));
+        } else if !is_sp_str {
+            break;
+        }
+    }
+    debug.assert(hoist_mask.popcount() == 3u32, "preheader hoists static_addr and two constants");
+    let mut flushed_mask: u32 = 0u32;
+    let mut term_ldr_low = false;
     let mut w_i = pre_adrp_off + 2;
     while w_i < hdr5 {
         let wi = s5.insns.as_slice()[w_i];
-        let is_load_h = (wi & 0xffc0_001fu32) == (0xf940_0000u32 | hreg);
-        debug.assert(!is_load_h, "preheader term does not overwrite hoisted static_addr reg");
+        if (wi & 0xffc0_03e0u32) == 0xf900_03e0u32 {
+            flushed_mask = flushed_mask | (1u32 << (wi & 31u32));
+        }
+        if (wi & 0xffc0_03e0u32) == 0xf940_03e0u32 && (wi & 31u32) < 8u32 {
+            term_ldr_low = true;
+        }
+        let mut r: u32 = 0u32;
+        while r < 31u32 {
+            if (hoist_mask & (1u32 << r)) != 0u32 {
+                debug.assert(!writes_gpr(wi, r), "preheader term does not overwrite hoisted reg");
+            }
+            r = r + 1u32;
+        }
         w_i = w_i + 1;
     }
+    debug.assert((flushed_mask & 0x7e00u32) == 0x7e00u32, "preheader term flushes live x9..x14");
+    debug.assert(term_ldr_low, "preheader term reloads operand into x0..x7 without clobbering hoisted regs");
 }
 
 test fn flag_nan_trap_and_edge_guards() {
@@ -560,7 +721,41 @@ test fn flag_nan_trap_and_edge_guards() {
     debug.assert(!bad_lsl_after_add, "loop var update does not clobber deferred shifted operand");
 
     let s3 = emit_snap(&m, 3u32, true);
-    debug.assert(!s3.insns.is_empty(), "slice.make across hinted loop var compiles");
+    let (hdr3, end3) = first_back_branch(s3.insns.as_slice());
+    debug.assert(hdr3 < end3, "slice_edge has back branch");
+    let fn3_b0 = m.fn_blk_lo.as_slice()[3] as usize;
+    let b1_3 = fn3_b0 + 1;
+    let v_len = (m.blk_val_lo.as_slice()[b1_3] - m.blk_val_lo.as_slice()[fn3_b0]) as usize;
+    debug.assert(v_len < s3.an.own.len(), "slice_edge length param has own entry");
+    let len_reg = s3.an.own.as_slice()[v_len];
+    debug.assert(len_reg < 31u8 && analysis.is_saved_g(len_reg), "slice_edge length param owned in saved reg");
+    let mut bl_idx: usize = end3;
+    let mut si = hdr3;
+    while si < end3 {
+        if (s3.insns.as_slice()[si] & 0xfc00_0000u32) == 0x9400_0000u32 {
+            bl_idx = si;
+            break;
+        }
+        si = si + 1;
+    }
+    debug.assert(bl_idx < end3, "slice_edge loop calls sink");
+    let mut x1_idx: usize = bl_idx;
+    let mut len_clob_idx: usize = bl_idx;
+    let mut ci = hdr3;
+    while ci < bl_idx {
+        let wc = s3.insns.as_slice()[ci];
+        if len_clob_idx == bl_idx && writes_gpr(wc, len_reg as u32) {
+            len_clob_idx = ci;
+        }
+        if writes_gpr(wc, 1u32) {
+            x1_idx = ci;
+        }
+        ci = ci + 1;
+    }
+    debug.assert(x1_idx < bl_idx, "slice_edge sets x1 before call");
+    debug.assert(len_clob_idx == bl_idx, "slice_edge does not overwrite length reg before call");
+    let wx1 = s3.insns.as_slice()[x1_idx];
+    debug.assert(is_mov_x_from(wx1, 1u32, len_reg as u32), "slice_edge passes saved length reg in x1");
 
     let s4 = emit_snap(&m, 4u32, true);
     debug.assert(tally_words(s4.insns.as_slice(), 0, s4.insns.len(), 0xff60_0c10u32, 0x1e60_0400u32) == 1, "float and emits fccmp");
