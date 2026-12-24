@@ -444,4 +444,17 @@ test fn import_refuses_collision_bad_names_and_needed() {
     debug.assert(imp_needed.define_import(ineed) == image.DEF_OK, "imp needed");
     debug.assert(imp_needed.add_needed(mem.str_bytes("kernel32.dll")), "add needed");
     refused_with(&imp_needed, "a COFF object file names no needed library");
+
+    let mut both_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let bi_a = both_imp.declare(mem.str_bytes("Foo"));
+    let bi_b = both_imp.declare(mem.str_bytes("__imp_Foo"));
+    debug.assert(both_imp.define_import(bi_a) == image.DEF_OK, "imp Foo");
+    debug.assert(both_imp.define_import(bi_b) == image.DEF_OK, "imp __imp_Foo");
+    let bi_out = coff.link_object(&both_imp).unwrap();
+    let bi_raw = bi_out.as_slice();
+    debug.assert(reloc.rd32(bi_raw, 12) == 2, "2 import symbols");
+    let bi_sym = reloc.rd32(bi_raw, 8) as usize;
+    let bi_st = bi_sym + 2 * 18;
+    debug.assert(bi_raw[bi_st + 4..bi_st + 14].eq(mem.str_bytes("__imp_Foo\0")), "first imp name");
+    debug.assert(bi_raw[bi_st + 14..bi_st + 30].eq(mem.str_bytes("__imp___imp_Foo\0")), "second imp name");
 }

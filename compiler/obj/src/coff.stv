@@ -191,17 +191,15 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
     }
     if has_import {
         let imp_prefix = mem.str_bytes("__imp_");
+        let mut full = vec.Vec::<u8>.new();
         for i in 0..n {
             if img.kind(i) != image.S_IMPORT { continue; }
-            let nm = img.name(i);
-            let full_len = imp_prefix.len() + nm.len();
-            for j in 0..n {
-                if img.kind(j) == image.S_IMPORT { continue; }
-                let other = img.name(j);
-                if other.len() != full_len { continue; }
-                if other[0..imp_prefix.len()].eq(imp_prefix) && other[imp_prefix.len()..full_len].eq(nm) {
-                    return elf.fault_at(img, "import symbol collides with COFF symbol name: ", i);
-                }
+            full.clear();
+            full.extend_from_slice(imp_prefix);
+            full.extend_from_slice(img.name(i));
+            let other = img.lookup(full.as_slice());
+            if other != image.NONE && img.kind(other as usize) != image.S_IMPORT {
+                return elf.fault_at(img, "import symbol collides with COFF symbol name: ", i);
             }
         }
     }
