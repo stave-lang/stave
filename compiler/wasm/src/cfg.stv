@@ -138,49 +138,20 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
     if !single_fast && !use_structured {
         cx.pc_local = cx.alloc_local(abi.VT_I32);
     }
+    let locals_before_frame = cx.decl_locals.len();
     if cx.frame_size > 0 {
         cx.sp32_local = cx.alloc_local(abi.VT_I32);
         if cx.need_fp64 {
             cx.fp64_local = cx.alloc_local(abi.VT_I64);
         }
     }
+    let locals_after_frame = cx.decl_locals.len();
 
-    // Prologue: allocate shadow stack frame and guard against stack underflow (including 32-bit
-    // unsigned wrap when aligned > $__stack_pointer).
-    if cx.frame_size > 0 {
-        if cx.frame_size > 0xffff_fff0 {
-            cx.fail("stack frame exceeds 32-bit address space");
-            return Result.Err(cx.take_err());
-        }
-        let aligned = (cx.frame_size + 15) / 16 * 16;
-        cx.op_u32(isel.OP_GLOBAL_GET, 0);
-        cx.i32_const(aligned as% i32);
-        cx.op(isel.OP_I32_LT_U);
-        cx.op_u32(isel.OP_GLOBAL_GET, 0);
-        cx.i32_const(aligned as% i32);
-        cx.op(isel.OP_I32_SUB);
-        cx.local_tee(cx.sp32_local);
-        cx.i32_const(cx.env.stack_guard as% i32);
-        cx.op(isel.OP_I32_LT_U);
-        cx.op(isel.OP_I32_OR);
-        cx.begin_block(isel.OP_IF);
-        cx.op(isel.OP_UNREACHABLE);
-        cx.end_block();
-        cx.local_get(cx.sp32_local);
-        cx.op_u32(isel.OP_GLOBAL_SET, 0);
-        if cx.need_fp64 {
-            cx.local_get(cx.sp32_local);
-            cx.op(isel.OP_I64_EXTEND_I32_U);
-            cx.local_set(cx.fp64_local);
-        }
-    }
-
-    // Copy any aggregate entry parameters into their local frame homes.
     let (p0, pn) = bd.params(m, 0);
     for k in 0..pn as usize {
         let p = (p0 as usize) + k;
         let ptr_loc = cx.param_ptr_local.as_slice()[p];
-        if ptr_loc != NONE {
+        if ptr_loc != NONE && cx.use_count.as_slice()[p] > 0 {
             let pr = cx.repr(cx.vty(p as% u32));
             let dst_off = cx.frame_off.as_slice()[p];
             cx.push_frame_addr32(dst_off);
@@ -230,9 +201,72 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
     }
 
     if cx.failed() { return Result.Err(cx.take_err()); }
-    encode_locals(cx.decl_locals.as_slice(), out);
-    out.extend_from_slice(cx.out.as_slice());
-    out.push(isel.OP_END);
+    if cx.frame_used {
+        if cx.frame_size > 0xffff_fff0 {
+            cx.fail("stack frame exceeds 32-bit address space");
+            return Result.Err(cx.take_err());
+        }
+        let aligned = (cx.frame_size + 15) / 16 * 16;
+        let body_bytes = mem.replace(&mut cx.out, vec.Vec::<u8>.new());
+        let epi_offs = mem.replace(&mut cx.epilogue_offs, vec.Vec::<usize>.new());
+        let use_so_report = cx.env.trap_func != NONE && cx.env.panic_stack_top > cx.env.stack_guard && !cx.is_panic_fn();
+        let eff_guard = if use_so_report then cx.env.panic_stack_top else cx.env.stack_guard;
+        cx.op_u32(isel.OP_GLOBAL_GET, 0);
+        cx.i32_const(aligned as% i32);
+        cx.op(isel.OP_I32_LT_U);
+        cx.op_u32(isel.OP_GLOBAL_GET, 0);
+        cx.i32_const(aligned as% i32);
+        cx.op(isel.OP_I32_SUB);
+        cx.local_tee(cx.sp32_local);
+        cx.i32_const(eff_guard as% i32);
+        cx.op(isel.OP_I32_LT_U);
+        cx.op(isel.OP_I32_OR);
+        cx.begin_block(isel.OP_IF);
+        if use_so_report {
+            cx.i32_const(cx.env.panic_stack_top as% i32);
+            cx.op_u32(isel.OP_GLOBAL_SET, 0);
+            cx.i32_const(isel.PK_STACK_OVERFLOW as% i32);
+            let s = if cx.f < cx.m.fn_site.len() then cx.m.fn_site.as_slice()[cx.f] else NONE;
+            let site_arg: i32 = if cx.env.emit_site_table && s != NONE && (s as usize) < cx.m.site_line.len() then (s as% i32) else -1i32;
+            cx.i32_const(site_arg);
+            cx.op_u32(isel.OP_CALL, cx.env.trap_func);
+        }
+        cx.op(isel.OP_UNREACHABLE);
+        cx.end_block();
+        cx.local_get(cx.sp32_local);
+        cx.op_u32(isel.OP_GLOBAL_SET, 0);
+        if cx.need_fp64 {
+            cx.local_get(cx.sp32_local);
+            cx.op(isel.OP_I64_EXTEND_I32_U);
+            cx.local_set(cx.fp64_local);
+        }
+        let pro_bytes = mem.replace(&mut cx.out, vec.Vec::<u8>.new());
+        cx.local_get(cx.sp32_local);
+        cx.i32_const(aligned as% i32);
+        cx.op(isel.OP_I32_ADD);
+        cx.op_u32(isel.OP_GLOBAL_SET, 0);
+        let epi_bytes = mem.replace(&mut cx.out, vec.Vec::<u8>.new());
+        encode_locals(cx.decl_locals.as_slice(), out);
+        out.extend_from_slice(pro_bytes.as_slice());
+        let b = body_bytes.as_slice();
+        let epi = epi_bytes.as_slice();
+        let mut cur: usize = 0;
+        for k in 0..epi_offs.len() {
+            let at = epi_offs.as_slice()[k];
+            out.extend_from_slice(&b[cur..at]);
+            out.extend_from_slice(epi);
+            cur = at;
+        }
+        out.extend_from_slice(&b[cur..b.len()]);
+        out.push(isel.OP_END);
+    } else {
+        if cx.decl_locals.len() == locals_after_frame {
+            cx.decl_locals.truncate(locals_before_frame);
+        }
+        encode_locals(cx.decl_locals.as_slice(), out);
+        out.extend_from_slice(cx.out.as_slice());
+        out.push(isel.OP_END);
+    }
     let pc_fb = !single_fast && !use_structured;
     return Result.Ok(FuncStats.{
         single_fast: single_fast,
@@ -315,6 +349,9 @@ fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
     if m.opnd_kind.as_slice()[o] != model.O_VALUE { return NONE; }
     let v = m.opnd_id.as_slice()[o];
     let op = m.ins_op.as_slice()[i];
+    if op == tk.IR_T_MASK_DOT_SELECT && pos > 0 && simd.mask_select_simplified(cx, i) {
+        return NONE;
+    }
 
     // Index operands using the `i32` fast path consume `ext32_src` directly.
     let is_idx_fast = (op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET) && pos == 1 || (op == tk.IR_T_CHECK_DOT_BOUNDS && cx.is_u32_bounded(m.ins_opnd_lo.as_slice()[i] as usize) && cx.is_u32_bounded((m.ins_opnd_lo.as_slice()[i] as usize) + 1));
@@ -1234,6 +1271,8 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         if !changed { break; }
     }
 
+    cx.def_ins = def_ins;
+
     let mut alive = col.filled(nv, false);
     let mut work = vec.Vec::<u32>.new();
 
@@ -1284,7 +1323,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         wh = wh + 1;
         let dk = def_kind.as_slice()[v];
         if dk == 2 {
-            let i = def_ins.as_slice()[v] as usize;
+            let i = cx.def_ins.as_slice()[v] as usize;
             let ol = m.ins_opnd_lo.as_slice()[i] as usize;
             let on = m.ins_opnd_n.as_slice()[i] as usize;
             for pos in 0..on {
@@ -1386,6 +1425,13 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                     }
                 }
             }
+        }
+    }
+
+    for k in 0..pn as usize {
+        let p = (p0 as usize) + k;
+        if cx.param_ptr_local.as_slice()[p] != NONE && cx.use_count.as_slice()[p] > 0 {
+            cx.need_fp64 = true;
         }
     }
 
@@ -1872,7 +1918,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             let v = p2_defs.as_slice()[di] as usize;
             let dpos = blk_def_pos.as_slice()[v];
             let pk = vt_pool_idx(cx, v);
-            let ins_i = def_ins.as_slice()[v] as usize;
+            let ins_i = cx.def_ins.as_slice()[v] as usize;
             let dop = m.ins_op.as_slice()[ins_i];
             let can_same_pos = pk != 4 && pk != 5 && !opfam.is_vec(dop);
             let plen = p2_pools.as_slice()[pk].len();
@@ -1933,7 +1979,6 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
             cx.n_params = cx.n_params + 1;
             let off = cx.alloc_frame(pr.size, pr.al);
             cx.frame_off.as_mut_slice()[p] = off;
-            cx.need_fp64 = true;
         } else {
             cx.val_local.as_mut_slice()[p] = cx.n_params;
             cx.n_params = cx.n_params + 1;
@@ -1946,10 +1991,6 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
         if vr.kind == abi.RK_BAD {
             cx.fail("value has unsupported type");
             return;
-        }
-        if vr.kind == abi.RK_MEM {
-            let off = cx.alloc_frame(vr.size, vr.al);
-            cx.frame_off.as_mut_slice()[v] = off;
         }
     }
 
@@ -2018,6 +2059,16 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
     }
 
     analyze_and_alloc_locals(cx, bd, ord, p0, pn);
+    simd.mark_narrow_load_v128_values(cx, bd, ord);
+    for v in 0..cx.nv {
+        if v >= (p0 as usize) && v < (p0 as usize) + (pn as usize) { continue; }
+        if cx.narrow_no_frame.as_slice()[v] { continue; }
+        let vr = cx.repr(cx.vty(v as% u32));
+        if vr.kind == abi.RK_MEM {
+            let off = cx.alloc_frame(vr.size, vr.al);
+            cx.frame_off.as_mut_slice()[v] = off;
+        }
+    }
 }
 
 struct BlkSpan {
@@ -2852,6 +2903,7 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, or
 
 fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) {
     let (il, ih) = bd.insts(cx.m, bi);
+    cx.cur_blk_ih = ih;
     for i in il..ih {
         let op = cx.m.ins_op.as_slice()[i];
         if opfam.is_vec(op) {

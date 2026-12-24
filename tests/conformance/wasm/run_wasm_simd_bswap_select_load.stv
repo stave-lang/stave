@@ -1,0 +1,101 @@
+//~ EXIT 0
+import std.debug;
+
+fn main() -> i32 {
+    let a16: [u16; 8] = [0x0102, 0x0304, 0x0506, 0x0708, 0x090a, 0x0b0c, 0x0d0e, 0x0f10];
+    let mut o16: [u16; 8] = [0; 8];
+    u16x8.load(&a16, 0).bswap().store(&mut o16, 0);
+    for j in 0usize..8 {
+        debug.assert(o16[j] == a16[j].bswap(), "u16x8 bswap");
+    }
+
+    let a32: [u32; 4] = [0x01020304, 0xdeadbeef, 0x00112233, 0xaabbccdd];
+    let mut o32: [u32; 4] = [0; 4];
+    u32x4.load(&a32, 0).bswap().store(&mut o32, 0);
+    for j in 0usize..4 {
+        debug.assert(o32[j] == a32[j].bswap(), "u32x4 bswap");
+    }
+
+    let a64: [u64; 2] = [0x0102030405060708, 0xfedcba9876543210];
+    let mut o64: [u64; 2] = [0; 2];
+    u64x2.load(&a64, 0).bswap().store(&mut o64, 0);
+    for j in 0usize..2 {
+        debug.assert(o64[j] == a64[j].bswap(), "u64x2 bswap");
+    }
+
+    let a8: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut o8: [u8; 16] = [0; 16];
+    let mut s8: [u8; 16] = [0; 16];
+    u8x16.load(&a8, 0).bswap().store(&mut o8, 0);
+    for j in 0usize..16 {
+        debug.assert(o8[j] == a8[j], "u8x16 bswap");
+    }
+
+    let mut n16: [u16; 4] = [0; 4];
+    u16x4.load(&a16, 0).bswap().store(&mut n16, 0);
+    for j in 0usize..4 {
+        debug.assert(n16[j] == a16[j].bswap(), "u16x4 bswap");
+    }
+    let mut n32: [u32; 2] = [0; 2];
+    u32x2.load(&a32, 0).bswap().store(&mut n32, 0);
+    for j in 0usize..2 {
+        debug.assert(n32[j] == a32[j].bswap(), "u32x2 bswap");
+    }
+
+    let v8 = u8x16.load(&a8, 0);
+    let m8 = v8 < u8x16.splat(9);
+    m8.select(u8x16.splat(255), u8x16.splat(0)).store(&mut o8, 0);
+    m8.select(u8x16.splat(0), u8x16.splat(255)).store(&mut s8, 0);
+    for j in 0usize..16 {
+        let expect: u8 = if a8[j] < 9 then 255 else 0;
+        debug.assert(o8[j] == expect, "mask8x16 select(all1, 0)");
+        debug.assert(s8[j] == (~expect), "mask8x16 select(0, all1)");
+    }
+
+    let m16 = u16x8.load(&a16, 0) < u16x8.splat(0x0800);
+    m16.select(i16x8.splat(-1), i16x8.splat(0)).bitcast::<u16x8>().store(&mut o16, 0);
+    for j in 0usize..8 {
+        let expect: u16 = if a16[j] < 0x0800 then 0xffff else 0;
+        debug.assert(o16[j] == expect, "mask16x8 select(all1, 0)");
+    }
+
+    let m32 = u32x4.load(&a32, 0) < u32x4.splat(0x80000000);
+    m32.select(u32x4.splat(0), u32x4.splat(0xffffffff)).store(&mut o32, 0);
+    for j in 0usize..4 {
+        let expect: u32 = if a32[j] < 0x80000000 then 0 else 0xffffffff;
+        debug.assert(o32[j] == expect, "mask32x4 select(0, all1)");
+    }
+
+    let m64 = u64x2.load(&a64, 0) < u64x2.splat(0x8000000000000000);
+    m64.select(mask64x2.all().to_vec::<u64>(), mask64x2.none().to_vec::<u64>()).store(&mut o64, 0);
+    for j in 0usize..2 {
+        let expect: u64 = if a64[j] < 0x8000000000000000 then 0xffffffffffffffff else 0;
+        debug.assert(o64[j] == expect, "mask64x2 select(all, none)");
+    }
+
+    let mn8 = u8x8.load(&a8, 0) < u8x8.splat(4);
+    let mut on8: [u8; 8] = [0; 8];
+    mn8.select(u8x8.splat(255), u8x8.splat(0)).store(&mut on8, 0);
+    for j in 0usize..8 {
+        let expect: u8 = if a8[j] < 4 then 255 else 0;
+        debug.assert(on8[j] == expect, "narrow mask8x8 select(all1, 0)");
+    }
+
+    let data: [u8; 16] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0xff, 0x80, 0x00, 0x01, 0x02, 0xfe, 0xed, 0xfa, 0xce];
+    let w0 = u8x8.load(&data, 0).bitcast::<u32x2>().extract::<0>();
+    let w1 = u8x8.load(&data, 0).bitcast::<u32x2>().extract::<1>();
+    debug.assert(w0 == 0x44332211, "u8x8 load bitcast u32x2 extract 0");
+    debug.assert(w1 == 0xff776655, "u8x8 load bitcast u32x2 extract 1");
+
+    let pair = u8x8.load(&data, 4).bitcast::<u32x2>();
+    debug.assert(pair.extract::<0>() == 0xff776655, "u8x8 multi-extract 0");
+    debug.assert(pair.extract::<1>() == 0x02010080, "u8x8 multi-extract 1");
+
+    let h = u8x8.load(&data, 0).bitcast::<i16x4>().extract::<3>();
+    debug.assert(h == -137i16, "u8x8 bitcast i16x4 signed extract 3");
+
+    let u16v = u8x4.load(&data, 12).bitcast::<u16x2>().extract::<1>();
+    debug.assert(u16v == 0xcefa, "u8x4 bitcast u16x2 extract 1");
+
+    return 0;
+}

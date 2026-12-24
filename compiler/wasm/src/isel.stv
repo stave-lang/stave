@@ -25,6 +25,7 @@ pub const NONE: u32 = model.NONE;
 pub const PK_BOUNDS: u32 = 0;
 pub const PK_OVERFLOW: u32 = 1;
 pub const PK_DIV_BY_ZERO: u32 = 2;
+pub const PK_STACK_OVERFLOW: u32 = 5;
 
 // WebAssembly opcodes.
 pub const OP_UNREACHABLE: u8 = 0x00;
@@ -247,6 +248,8 @@ pub view struct ModEnv {
     pub fma32_func: u32,
     pub fma64_func: u32,
     pub stack_guard: u32,
+    pub panic_stack_top: u32,
+    pub in_panic_fn: &[bool],
 }
 
 // Per-function codegen state.
@@ -275,7 +278,7 @@ pub view struct Cx {
     pub param_ptr_local: vec.Vec<u32>,
     pub frame_size: u32,
     pub frame_align: u32,
-    // Prologue/dispatcher locals (allocated when needed).
+    pub frame_used: bool,
     pub sp32_local: u32,
     pub fp64_local: u32,
     pub pc_local: u32,
@@ -283,6 +286,7 @@ pub view struct Cx {
     pub agg_scratch_off: u32,
     pub agg_scratch_size: u32,
     pub vec_scratch_off: u32,
+    pub epilogue_offs: vec.Vec<usize>,
     // Reusable scratch locals.
     scr_i32: vec.Vec<u32>,
     scr_i64: vec.Vec<u32>,
@@ -310,6 +314,9 @@ pub view struct Cx {
     pub ext32_src: vec.Vec<u32>,
     pub u32_bounded: vec.Vec<bool>,
     pub vec_splat_const_i: vec.Vec<u32>,
+    pub narrow_no_frame: vec.Vec<bool>,
+    pub def_ins: vec.Vec<u32>,
+    pub cur_blk_ih: usize,
     pub need_fp64: bool,
     pub stack_val: u32,
     pub stack_res_mode: u8,
@@ -354,6 +361,7 @@ impl Cx {
             param_ptr_local: col.filled(nv, NONE),
             frame_size: 0,
             frame_align: 16,
+            frame_used: false,
             sp32_local: NONE,
             fp64_local: NONE,
             pc_local: NONE,
@@ -361,6 +369,7 @@ impl Cx {
             agg_scratch_off: NONE,
             agg_scratch_size: 0,
             vec_scratch_off: NONE,
+            epilogue_offs: vec.Vec::<usize>.new(),
             scr_i32: vec.Vec::<u32>.new(),
             scr_i64: vec.Vec::<u32>.new(),
             scr_f32: vec.Vec::<u32>.new(),
@@ -386,6 +395,9 @@ impl Cx {
             ext32_src: col.filled(nv, NONE),
             u32_bounded: col.filled(nv, false),
             vec_splat_const_i: col.filled(nv, NONE),
+            narrow_no_frame: col.filled(nv, false),
+            def_ins: col.filled(nv, NONE),
+            cur_blk_ih: 0,
             need_fp64: false,
             stack_val: NONE,
             stack_res_mode: 0,
@@ -404,6 +416,10 @@ impl Cx {
 
     pub fn repr(&self, t: u32) -> abi.ValRepr {
         return abi.repr_cached(self.env.reprs, t);
+    }
+
+    pub fn is_panic_fn(&self) -> bool {
+        return self.f < self.env.in_panic_fn.len() && self.env.in_panic_fn[self.f];
     }
 
     pub fn is_dead_res(&self, res: u32) -> bool {
@@ -662,6 +678,9 @@ impl Cx {
     }
 
     pub fn local_get(&mut self, l: u32) {
+        if (self.sp32_local != NONE && l == self.sp32_local) || (self.fp64_local != NONE && l == self.fp64_local) {
+            self.frame_used = true;
+        }
         self.op_u32(OP_LOCAL_GET, l);
     }
 
@@ -696,11 +715,7 @@ impl Cx {
 
     pub fn emit_epilogue_restore(&mut self) {
         if self.frame_size > 0 && self.sp32_local != NONE {
-            let aligned = (self.frame_size + 15) / 16 * 16;
-            self.local_get(self.sp32_local);
-            self.i32_const(aligned as% i32);
-            self.op(OP_I32_ADD);
-            self.op_u32(OP_GLOBAL_SET, 0);
+            self.epilogue_offs.push(self.out.len());
         }
     }
 
@@ -2866,6 +2881,49 @@ fn emit_shift_inline_finish(cx: &mut Cx, op: u16, ty: u32, ol: usize, push_const
     }
 }
 
+fn shift_amt_bounded(cx: &Cx, o: usize, bits: u32) -> bool {
+    if bits < 8 || bits > 64 { return false; }
+    let m = cx.m;
+    let mut cur_o = o;
+    let mut steps: usize = 0;
+    while steps < 8 {
+        steps = steps + 1;
+        if m.opnd_kind.as_slice()[cur_o] != model.O_VALUE { return false; }
+        let v = m.opnd_id.as_slice()[cur_o] as usize;
+        if v >= cx.def_ins.len() { return false; }
+        let di = cx.def_ins.as_slice()[v];
+        if di == NONE { return false; }
+        let i = di as usize;
+        let op = m.ins_op.as_slice()[i];
+        let ty = m.ins_ty.as_slice()[i];
+        let c = vtypes.classify(m, ty);
+        if c.k != vtypes.K_INT || c.bits < 8 || c.bits > 64 { return false; }
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        let on = m.ins_opnd_n.as_slice()[i] as usize;
+        if op == tk.IR_T_KW_AND && on == 2 {
+            let (kc0, hi0, lo0) = cx.int_const(ol);
+            if kc0 && hi0 == 0 && lo0 < (bits as u64) && (!c.signed || (lo0 >> ((c.bits - 1) as u64)) == 0) {
+                return true;
+            }
+            let (kc1, hi1, lo1) = cx.int_const(ol + 1);
+            if kc1 && hi1 == 0 && lo1 < (bits as u64) && (!c.signed || (lo1 >> ((c.bits - 1) as u64)) == 0) {
+                return true;
+            }
+            return false;
+        }
+        if (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) && on == 1 {
+            let st = cx.oty(ol);
+            if st == NONE { return false; }
+            let sc = vtypes.classify(m, st);
+            if sc.k != vtypes.K_INT || sc.bits < 8 || sc.bits > 64 { return false; }
+            cur_o = ol;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 fn emit_shift(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let c = vtypes.classify(cx.m, ty);
     if c.k != vtypes.K_INT {
@@ -2911,7 +2969,6 @@ fn emit_shift(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         return;
     }
 
-    // Checked `shl` / `shr`: trap Overflow unless 0 <= amt < bits (unsigned compare).
     let (ac, ahi, alo) = cx.int_const(ol + 1);
     if ac {
         if ahi != 0 || alo >= bits as u64 {
@@ -2924,6 +2981,14 @@ fn emit_shift(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
         cx.push_scalar(ol, ty);
         if is64 { cx.i64_const(alo as% i64); } else { cx.i32_const(alo as% i32); }
+    } else if at != NONE && shift_amt_bounded(cx, ol + 1, bits) {
+        cx.push_scalar(ol, ty);
+        cx.push_scalar(ol + 1, at);
+        if is64 && !amt_is64 {
+            cx.op(OP_I64_EXTEND_I32_U);
+        } else if !is64 && amt_is64 {
+            cx.op(OP_I32_WRAP_I64);
+        }
     } else {
         let lhs_tmp = if is64 then cx.scratch_i64() else cx.scratch_i32();
         cx.push_scalar(ol, ty);

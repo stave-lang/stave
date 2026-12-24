@@ -21,7 +21,7 @@ import std.io;
 import std.mem;
 import std.vec;
 
-fn read_uleb(buf: &[u8], pos: &mut usize) -> u64 {
+pub fn read_uleb(buf: &[u8], pos: &mut usize) -> u64 {
     let mut res: u64 = 0;
     let mut shift: u64 = 0;
     loop {
@@ -33,7 +33,7 @@ fn read_uleb(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
-fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+pub fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
     if needle.len() > hay.len() { return false; }
     for i in 0..hay.len() - needle.len() + 1 {
         if hay[i..i + needle.len()].eq(needle) { return true; }
@@ -121,7 +121,7 @@ fn code_body_count(wasm: &[u8]) -> usize {
     return read_uleb(wasm, &mut cp) as usize;
 }
 
-fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
+pub fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
     let mut o = vec.Vec::<u8>.new();
     bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
     for i in 0..lines.len() {
@@ -607,10 +607,14 @@ test fn shadow_stack_guard_checks_underflow_before_subtract() {
         "type t0 int u 8",
         "type t1 array t0 1200000",
         "type t2 ptr mut t1",
+        "type t3 ptr mut t0",
         "fn @0 app.huge_frame() -> t0 symbol \"huge_frame\" {",
         "b0():",
         "  %0 = slot t2",
-        "  ret 0",
+        "  %1 = addr.elem t3 %0 0",
+        "  store () %1 0",
+        "  %2 = load t0 %1",
+        "  ret %2",
         "}",
     ], true);
     let (ids, offs, lens) = parse_sections(wasm.as_slice());
@@ -942,7 +946,7 @@ test fn sig_table_hash_lookup_and_rehash_determinism() {
     debug.assert(buf1.len() > 40, "encoded type section payload non-empty");
 }
 
-fn skip_leb(buf: &[u8], pos: &mut usize) {
+pub fn skip_leb(buf: &[u8], pos: &mut usize) {
     loop {
         let b = buf[*pos];
         *pos = *pos + 1;

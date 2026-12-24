@@ -1,0 +1,94 @@
+//~ EXIT 0
+import std.debug;
+
+fn id_u64(x: u64) -> u64 {
+    return x;
+}
+
+fn id_i64(x: i64) -> i64 {
+    return x;
+}
+
+fn id_u32(x: u32) -> u32 {
+    return x;
+}
+
+fn id_i32(x: i32) -> i32 {
+    return x;
+}
+
+fn id_u8(x: u8) -> u8 {
+    return x;
+}
+
+fn id_i8(x: i8) -> i8 {
+    return x;
+}
+
+fn shr_u64_63(x: u64, p: u64) -> u64 {
+    return x >> (p & 63);
+}
+
+fn shl_u64_63(x: u64, p: u64) -> u64 {
+    return x << (p & 63);
+}
+
+fn shr_i64_63(x: i64, p: i64) -> i64 {
+    return x >> (p & 63);
+}
+
+fn shr_u64_cast_7(x: u64, p: u32) -> u64 {
+    return x >> ((p & 7) as u64);
+}
+
+fn shr_u32_31(x: u32, p: u32) -> u32 {
+    return x >> (p & 31);
+}
+
+fn shl_u32_31(x: u32, p: u32) -> u32 {
+    return x << (p & 31);
+}
+
+fn shr_i32_31(x: i32, p: i32) -> i32 {
+    return x >> (p & 31);
+}
+
+fn shr_u8_7(x: u8, p: u8) -> u8 {
+    return x >> (p & 7);
+}
+
+fn shr_i8_7(x: i8, p: i8) -> i8 {
+    return x >> (p & 7);
+}
+
+fn shr_u8_wrap(x: u8, p: u64) -> u8 {
+    return x >> ((p & 7) as% u8);
+}
+
+fn main() {
+    let x64 = id_u64(0x8123_4567_89ab_cdef);
+    let ps64: [u64; 5] = [0, 1, 63, 64, 0xffff_ffff_ffff_ffff];
+    for i in 0..5usize {
+        let p = id_u64(ps64[i]);
+        debug.assert(shr_u64_63(x64, p) == (x64 >>% p), "shr_u64_63");
+        debug.assert(shl_u64_63(x64, p) == (x64 <<% p), "shl_u64_63");
+        debug.assert(shr_u8_wrap(id_u8(0xb5), p) == (id_u8(0xb5) >>% (p as% u8)), "shr_u8_wrap");
+    }
+    let s64 = id_i64(-123456789012345);
+    let sps64: [i64; 4] = [0, 7, -1, -64];
+    for i in 0..4usize {
+        let p = id_i64(sps64[i]);
+        debug.assert(shr_i64_63(s64, p) == (s64 >>% p), "shr_i64_63");
+    }
+    let x32 = id_u32(0x89ab_cdef);
+    let ps32: [u32; 4] = [0, 5, 31, 0xffff_ffff];
+    for i in 0..4usize {
+        let p = id_u32(ps32[i]);
+        debug.assert(shr_u32_31(x32, p) == (x32 >>% p), "shr_u32_31");
+        debug.assert(shl_u32_31(x32, p) == (x32 <<% p), "shl_u32_31");
+        debug.assert(shr_u64_cast_7(x64, p) == (x64 >>% ((p & 7) as u64)), "shr_u64_cast_7");
+    }
+    debug.assert(shr_i32_31(id_i32(-256), id_i32(-29)) == (-256i32 >>% 3i32), "shr_i32_31");
+    debug.assert(shr_u8_7(id_u8(0x80), id_u8(0xff)) == 1u8, "shr_u8_7");
+    debug.assert(shr_i8_7(id_i8(-128), id_i8(-1)) == -1i8, "shr_i8_7");
+}

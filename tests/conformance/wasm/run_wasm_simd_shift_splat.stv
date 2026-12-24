@@ -1,0 +1,155 @@
+//~ EXIT 0
+import std.debug;
+
+fn id_i32(x: i32) -> i32 { return x; }
+fn id_u32(x: u32) -> u32 { return x; }
+fn id_i8(x: i8) -> i8 { return x; }
+fn id_u8(x: u8) -> u8 { return x; }
+fn id_i16(x: i16) -> i16 { return x; }
+fn id_u16(x: u16) -> u16 { return x; }
+fn id_i64(x: i64) -> i64 { return x; }
+fn id_u64(x: u64) -> u64 { return x; }
+
+fn shr_i16_masked(v: i16x8, n: i32) -> i16x8 {
+    return v >> i16x8.splat((n & 15) as% i16);
+}
+
+fn shl_i16_masked(v: i16x8, n: i32) -> i16x8 {
+    return v << i16x8.splat((n & 15) as% i16);
+}
+
+fn shr_u64_masked(v: u64x2, n: u64) -> u64x2 {
+    return v >> u64x2.splat(n & 63);
+}
+
+fn main() -> i32 {
+    let ai8: [i8; 16] = [-128, -1, 0, 1, 7, 15, 63, 127, -64, -33, -17, -9, 2, 4, 8, 16];
+    let au8: [u8; 16] = [0, 1, 2, 3, 7, 15, 31, 63, 127, 128, 192, 224, 240, 248, 254, 255];
+    let vi8 = i8x16.load(&ai8, 0);
+    let vu8 = u8x16.load(&au8, 0);
+    let mut oi8: [i8; 16] = [0; 16];
+    let mut ou8: [u8; 16] = [0; 16];
+    for k in 0i32..8 {
+        let s8 = i8x16.splat(id_i8(k as% i8));
+        let u8s = u8x16.splat(id_u8(k as% u8));
+        (vi8 >> s8).store(&mut oi8, 0);
+        for j in 0usize..16 {
+            debug.assert(oi8[j] == (ai8[j] >> (k as% i8)), "i8x16 shr splat");
+        }
+        (vi8 << s8).store(&mut oi8, 0);
+        for j in 0usize..16 {
+            debug.assert(oi8[j] == (ai8[j] << (k as% i8)), "i8x16 shl splat");
+        }
+        (vu8 >> u8s).store(&mut ou8, 0);
+        for j in 0usize..16 {
+            debug.assert(ou8[j] == (au8[j] >> (k as% u8)), "u8x16 shr splat");
+        }
+        (vu8 << u8s).store(&mut ou8, 0);
+        for j in 0usize..16 {
+            debug.assert(ou8[j] == (au8[j] << (k as% u8)), "u8x16 shl splat");
+        }
+    }
+
+    let ai16: [i16; 8] = [-32768, -12345, -1, 0, 1, 255, 16384, 32767];
+    let au16: [u16; 8] = [0, 1, 7, 255, 4096, 32767, 32768, 65535];
+    let vi16 = i16x8.load(&ai16, 0);
+    let vu16 = u16x8.load(&au16, 0);
+    let mut oi16: [i16; 8] = [0; 8];
+    let mut ou16: [u16; 8] = [0; 8];
+    let ks: [i32; 6] = [0, 1, 7, 15, 16, 35];
+    for ki in 0usize..6 {
+        let n = id_i32(ks[ki]);
+        let m = (n & 15) as% i16;
+        shr_i16_masked(vi16, n).store(&mut oi16, 0);
+        for j in 0usize..8 {
+            debug.assert(oi16[j] == (ai16[j] >> m), "i16x8 masked shr splat");
+        }
+        shl_i16_masked(vi16, n).store(&mut oi16, 0);
+        for j in 0usize..8 {
+            debug.assert(oi16[j] == (ai16[j] << m), "i16x8 masked shl splat");
+        }
+        let s16 = i16x8.splat(id_i16(m));
+        (vi16 >> s16).store(&mut oi16, 0);
+        for j in 0usize..8 {
+            debug.assert(oi16[j] == (ai16[j] >> m), "i16x8 multi-use shr");
+        }
+        (vi16 << s16).store(&mut oi16, 0);
+        for j in 0usize..8 {
+            debug.assert(oi16[j] == (ai16[j] << m), "i16x8 multi-use shl");
+        }
+        let u16s = u16x8.splat(id_u16(m as% u16));
+        (vu16 >> u16s).store(&mut ou16, 0);
+        for j in 0usize..8 {
+            debug.assert(ou16[j] == (au16[j] >> (m as% u16)), "u16x8 shr splat");
+        }
+        (vu16 << u16s).store(&mut ou16, 0);
+        for j in 0usize..8 {
+            debug.assert(ou16[j] == (au16[j] << (m as% u16)), "u16x8 shl splat");
+        }
+    }
+
+    let ai32: [i32; 4] = [-0x7fff_ffff - 1, -1, 0x1234_5678, 0x7fff_ffff];
+    let au32: [u32; 4] = [0, 1, 0x8000_0001, 0xffff_ffff];
+    let vi32 = i32x4.load(&ai32, 0);
+    let vu32 = u32x4.load(&au32, 0);
+    let mut oi32: [i32; 4] = [0; 4];
+    let mut ou32: [u32; 4] = [0; 4];
+    let k32: [u32; 4] = [0, 1, 17, 31];
+    for ki in 0usize..4 {
+        let s = id_u32(k32[ki]);
+        (vi32 << i32x4.splat(id_i32(s as% i32))).store(&mut oi32, 0);
+        (vu32 >> u32x4.splat(s)).store(&mut ou32, 0);
+        for j in 0usize..4 {
+            debug.assert(oi32[j] == (ai32[j] << (s as% i32)), "i32x4 shl splat");
+            debug.assert(ou32[j] == (au32[j] >> s), "u32x4 shr splat");
+        }
+        (vi32 >> i32x4.splat(id_i32(s as% i32))).store(&mut oi32, 0);
+        (vu32 << u32x4.splat(s)).store(&mut ou32, 0);
+        for j in 0usize..4 {
+            debug.assert(oi32[j] == (ai32[j] >> (s as% i32)), "i32x4 shr splat");
+            debug.assert(ou32[j] == (au32[j] << s), "u32x4 shl splat");
+        }
+    }
+
+    let ai64: [i64; 2] = [-0x7fff_ffff_ffff_ffff - 1, 0x0123_4567_89ab_cdef];
+    let au64: [u64; 2] = [0xfedc_ba98_7654_3210, 0xffff_ffff_ffff_ffff];
+    let vi64 = i64x2.load(&ai64, 0);
+    let vu64 = u64x2.load(&au64, 0);
+    let mut oi64: [i64; 2] = [0; 2];
+    let mut ou64: [u64; 2] = [0; 2];
+    let k64: [u64; 5] = [0, 1, 32, 63, 71];
+    for ki in 0usize..5 {
+        let n = id_u64(k64[ki]);
+        let m = n & 63;
+        shr_u64_masked(vu64, n).store(&mut ou64, 0);
+        let s64 = i64x2.splat(id_i64(m as% i64));
+        (vi64 >> s64).store(&mut oi64, 0);
+        for j in 0usize..2 {
+            debug.assert(ou64[j] == (au64[j] >> m), "u64x2 masked shr splat");
+            debug.assert(oi64[j] == (ai64[j] >> (m as% i64)), "i64x2 multi-use shr");
+        }
+        (vi64 << s64).store(&mut oi64, 0);
+        (vu64 <<% u64x2.splat(n)).store(&mut ou64, 0);
+        for j in 0usize..2 {
+            debug.assert(oi64[j] == (ai64[j] << (m as% i64)), "i64x2 multi-use shl");
+            debug.assert(ou64[j] == (au64[j] <<% n), "u64x2 wrap shl splat");
+        }
+    }
+
+    let vn8 = u8x8.load(&au8, 0);
+    let mut on8: [u8; 8] = [0; 8];
+    let sn = id_u8(3);
+    (vn8 >> u8x8.splat(sn)).store(&mut on8, 0);
+    for j in 0usize..8 {
+        debug.assert(on8[j] == (au8[j] >> sn), "u8x8 shr splat");
+    }
+    let vn16 = i16x4.load(&ai16, 0);
+    let mut on16: [i16; 4] = [0; 4];
+    let sn16 = id_i32(19);
+    (vn16 >> i16x4.splat((sn16 & 15) as% i16)).store(&mut on16, 0);
+    for j in 0usize..4 {
+        debug.assert(on16[j] == (ai16[j] >> 3i16), "i16x4 masked shr splat");
+    }
+
+    return 0;
+}
