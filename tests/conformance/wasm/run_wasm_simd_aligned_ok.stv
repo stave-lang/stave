@@ -1,0 +1,48 @@
+//~ EXIT 0
+import std.debug;
+
+fn id_usize(x: usize) -> usize { return x; }
+
+fn aligned_u32(buf: &mut [u32x4; 4]) -> &mut [u32 align 16] from buf {
+    let a = &mut buf[0] as *mut u32x4 as usize;
+    let mut parts: [usize; 2] = [a, 16];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [u32 align 16];
+    return unsafe("buf holds 16 u32 at a 16-byte aligned address, lent while the view lives; q points to parts") q.read();
+}
+
+fn aligned_i64(buf: &mut [i64x2; 4]) -> &mut [i64 align 16] from buf {
+    let a = &mut buf[0] as *mut i64x2 as usize;
+    let mut parts: [usize; 2] = [a, 8];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [i64 align 16];
+    return unsafe("buf holds 8 i64 at a 16-byte aligned address, lent while the view lives; q points to parts") q.read();
+}
+
+fn main() -> i32 {
+    let mut b32: [u32x4; 4] = [u32x4.splat(0u32); 4];
+    let s32 = aligned_u32(&mut b32);
+    let mut i: usize = id_usize(0usize);
+    while i < 16usize {
+        s32[i] = (i as% u32) + 10u32;
+        i = i + 1usize;
+    }
+    let v0 = u32x4.load_aligned(s32, 0usize);
+    let v1 = u32x4.load_aligned(s32, id_usize(4usize));
+    let v2 = u32x4.load_aligned(s32, id_usize(8usize));
+    debug.assert(v0.extract::<0>() == 10u32 && v0.extract::<3>() == 13u32, "u32x4 load_aligned 0");
+    debug.assert(v1.extract::<0>() == 14u32 && v1.extract::<3>() == 17u32, "u32x4 load_aligned 4");
+    debug.assert(v2.extract::<0>() == 18u32 && v2.extract::<3>() == 21u32, "u32x4 load_aligned 8");
+
+    (v1 +% u32x4.splat(100u32)).store_aligned(s32, id_usize(4usize));
+    debug.assert(s32[4] == 114u32 && s32[7] == 117u32, "u32x4 store_aligned 4");
+
+    (v2 +% u32x4.splat(200u32)).store_stream(s32, id_usize(12usize));
+    debug.assert(s32[12] == 218u32 && s32[15] == 221u32, "u32x4 store_stream 12");
+
+    let mut b64: [i64x2; 4] = [i64x2.splat(0i64); 4];
+    let s64 = aligned_i64(&mut b64);
+    i64x2.splat(42i64).store_aligned(s64, id_usize(2usize));
+    let w = i64x2.load_aligned(s64, id_usize(2usize));
+    debug.assert(w.extract::<0>() == 42i64 && w.extract::<1>() == 42i64, "i64x2 aligned 2");
+
+    return 0;
+}
