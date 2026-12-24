@@ -1,0 +1,558 @@
+import dwarf;
+import elf;
+import image;
+import reloc;
+import stub;
+import ir.bytes;
+import prims.col;
+import std.mem;
+import std.vec;
+
+const TEXT: u8 = 0;
+const CONST: u8 = 1;
+const DATA_CONST: u8 = 2;
+const DATA: u8 = 3;
+const BSS: u8 = 4;
+const UNDEF_CLASS: u8 = 5;
+const BAD_CLASS: u8 = 6;
+const CLASSES: usize = 5;
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+const MH_OBJECT: u32 = 1;
+
+const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0b;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_BUILD_VERSION: u32 = 0x32;
+
+const PLATFORM_MACOS: u32 = 1;
+const VERSION_14_0_0: u32 = 0x000e_0000;
+
+const VM_PROT_RWX: u32 = 7;
+
+const S_REGULAR: u32 = 0;
+const S_ZEROFILL: u32 = 1;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+const N_EXT: u8 = 0x01;
+const N_SECT: u8 = 0x0e;
+
+const ARM64_RELOC_UNSIGNED: u32 = 0;
+const ARM64_RELOC_BRANCH26: u32 = 2;
+const ARM64_RELOC_PAGE21: u32 = 3;
+const ARM64_RELOC_PAGEOFF12: u32 = 4;
+const ARM64_RELOC_ADDEND: u32 = 10;
+
+const HDR_SIZE: u64 = 32;
+const SEG_CMD_SIZE: u64 = 72;
+const SECT_SIZE: u64 = 80;
+const BUILD_CMD_SIZE: u64 = 24;
+const SYMTAB_CMD_SIZE: u64 = 24;
+const DYSYMTAB_CMD_SIZE: u64 = 80;
+const PAGE_SIZE: u64 = 0x4000;
+const MAX_U32: u64 = 0xffff_ffff;
+const MAX_R_ADDR: u64 = 0x7fff_ffff;
+const MAX_NSYMS: u64 = 0x00ff_ffff;
+const ADDEND_MIN: i64 = -0x0080_0000;
+const ADDEND_MAX: i64 = 0x007f_ffff;
+const BRK_INSN: u32 = 0xd420_0000;
+
+struct Plan {
+    class: vec.Vec<u8>,
+    at: vec.Vec<u64>,
+    on: [bool; 5],
+    sect_idx: [u8; 5],
+    addr: [u64; 5],
+    offset: [u64; 5],
+    size: [u64; 5],
+    alignment: [u64; 5],
+    nsects: u32,
+    sizeofcmds: u32,
+    seg_fileoff: u64,
+    seg_filesize: u64,
+    seg_vmsize: u64,
+    end: u64,
+}
+
+fn seg_name(c: usize) -> &str {
+    return if c == 0 || c == 1 then "__TEXT" else if c == 2 then "__DATA_CONST" else "__DATA";
+}
+
+fn sect_name(c: usize) -> &str {
+    return if c == 0 then "__text" else if c == 1 || c == 2 then "__const" else if c == 3 then "__data" else "__bss";
+}
+
+fn sect_flags(c: usize) -> u32 {
+    if c == (TEXT as usize) { return S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS; }
+    if c == (BSS as usize) { return S_ZEROFILL; }
+    return S_REGULAR;
+}
+
+fn classify(img: &image.Image, id: usize) -> u8 {
+    let k = img.kind(id);
+    if k == image.S_FUNC { return TEXT; }
+    if k == image.S_RODATA {
+        let (lo, hi) = img.relocs(id);
+        return if lo == hi then CONST else DATA_CONST;
+    }
+    if k == image.S_DATA { return DATA; }
+    if k == image.S_BSS { return BSS; }
+    if k == image.S_UNDEF { return UNDEF_CLASS; }
+    return BAD_CLASS;
+}
+
+fn is_c_symbol(img: &image.Image, id: usize) -> bool {
+    return img.exported()[id] || img.kind(id) == image.S_UNDEF;
+}
+
+fn log2_align(al: u64) -> u32 {
+    let mut e: u32 = 0;
+    let mut v = al;
+    while v > 1 {
+        v = v >> 1;
+        e = e + 1;
+    }
+    return e;
+}
+
+fn push_fixed16(out: &mut vec.Vec<u8>, s: &str) {
+    let b = mem.str_bytes(s);
+    let n = if b.len() < 16 then b.len() else 16;
+    out.extend_from_slice(&b[0..n]);
+    for _ in n..16 {
+        out.push(0);
+    }
+}
+
+fn name_less(img: &image.Image, a: u32, b: u32) -> bool {
+    let sa = img.name(a as usize);
+    let sb = img.name(b as usize);
+    let n = if sa.len() < sb.len() then sa.len() else sb.len();
+    for i in 0..n {
+        if sa[i] != sb[i] { return sa[i] < sb[i]; }
+    }
+    if sa.len() != sb.len() { return sa.len() < sb.len(); }
+    return a < b;
+}
+
+fn sift_down(img: &image.Image, ids: &mut [u32], start: usize, end: usize) {
+    let mut root = start;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { return; }
+        let mut big = root;
+        if name_less(img, ids[big], ids[left]) { big = left; }
+        let right = left + 1;
+        if right < end && name_less(img, ids[big], ids[right]) { big = right; }
+        if big == root { return; }
+        let tmp = ids[root];
+        ids[root] = ids[big];
+        ids[big] = tmp;
+        root = big;
+    }
+}
+
+fn sort_ids_by_name(img: &image.Image, ids: &mut [u32]) {
+    let n = ids.len();
+    if n < 2 { return; }
+    let mut i = n / 2;
+    while i > 0 {
+        i = i - 1;
+        sift_down(img, ids, i, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        let tmp = ids[0];
+        ids[0] = ids[end];
+        ids[end] = tmp;
+        sift_down(img, ids, 0, end);
+    }
+}
+
+fn check_macho(img: &image.Image) -> vec.Vec<u8> {
+    let o = &img.opts;
+    if img.machine != image.M_AARCH64 { return elf.fault("an arm64 Mach-O object file is made for aarch64 only"); }
+    if o.slack || o.jump_table || o.text_reserve != 0 {
+        return elf.fault("invalid option: a Mach-O object file has no slack, no jump table, and no text reserve");
+    }
+    if o.debug_info || !o.symtab { return elf.fault("invalid option: a Mach-O object file has symbols and no debug info"); }
+    let e = elf.check_opts(img);
+    if e.len() > 0 { return e; }
+    if img.entry != image.NONE { return elf.fault_at(img, "a Mach-O object file has no entry point: ", img.entry as usize); }
+    if img.needed_count() > 0 { return elf.fault("a Mach-O object file names no needed library"); }
+    let n = img.len();
+    if (n as u64) > MAX_NSYMS { return elf.fault("too many symbols for Mach-O object file"); }
+    let exps = img.exported();
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let k = img.kind(i);
+        if k == image.S_GPU { return elf.fault_at(img, "a Mach-O object file does not support GPU symbol: ", i); }
+        if k == image.S_IMPORT { return elf.fault_at(img, "a Mach-O object file does not support import symbol: ", i); }
+        if exps[i] && k != image.S_FUNC { return elf.fault_at(img, "only a function may be exported in a Mach-O object file: ", i); }
+        if (exps[i] || k == image.S_UNDEF) && !image.is_c_name(img.name(i)) {
+            return elf.fault_at(img, "invalid C symbol name in Mach-O object file: ", i);
+        }
+        if k != image.S_UNDEF && k != image.S_FUNC && k != image.S_RODATA && k != image.S_DATA && k != image.S_BSS {
+            return elf.fault_at(img, "unsupported symbol kind in Mach-O object file: ", i);
+        }
+        let sz = img.size(i);
+        if sz > MAX_U32 { return elf.too_large(); }
+        if k != image.S_UNDEF && k != image.S_BSS {
+            let (lo, hi) = img.relocs(i);
+            for r in lo..hi {
+                let rk = img.reloc_kind(r);
+                if !reloc.fits(rk, image.M_AARCH64) {
+                    let mut v = elf.fault_at(img, "a relocation not valid for arm64 Mach-O in ", i);
+                    bytes.push_str(&mut v, ": ");
+                    v.extend_from_slice(reloc.name(rk));
+                    return v;
+                }
+                if (img.reloc_sym(r) as usize) >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", i); }
+                let roff = img.reloc_off(r) as u64;
+                if roff > sz || sz - roff < (reloc.width(rk) as u64) { return elf.reloc_fault(img, i, r, reloc.FAIL_BOUNDS); }
+            }
+        }
+        if total > MAX_U32 - sz { return elf.too_large(); }
+        total = total + sz;
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn plan_macho(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
+    let n = img.len();
+    let mut p = Plan.{
+        class: vec.Vec::<u8>.with_capacity(n),
+        at: vec.Vec::<u64>.with_capacity(n),
+        on: [false; 5],
+        sect_idx: [0; 5],
+        addr: [0; 5],
+        offset: [0; 5],
+        size: [0; 5],
+        alignment: [img.opts.func_align as u64, 1, 1, 1, 1],
+        nsects: 0,
+        sizeofcmds: 0,
+        seg_fileoff: 0,
+        seg_filesize: 0,
+        seg_vmsize: 0,
+        end: 0,
+    };
+    for i in 0..n {
+        let c = classify(img, i);
+        if c == BAD_CLASS { return Result.Err(elf.fault_at(img, "unsupported symbol kind in Mach-O object file: ", i)); }
+        p.class.push(c);
+        if c == UNDEF_CLASS {
+            p.at.push(0);
+            continue;
+        }
+        let k = c as usize;
+        let al = if c == TEXT then img.opts.func_align as u64 else img.alignment(i) as u64;
+        if !image.is_pow2(al) || al > MAX_U32 { return Result.Err(elf.too_large()); }
+        let len = if c == TEXT then elf.slot_cap(&img.opts, img.size(i)) else img.size(i);
+        let at = elf.align_up(p.size[k], al);
+        if at > MAX_U32 || len > MAX_U32 - at { return Result.Err(elf.too_large()); }
+        p.at.push(at);
+        p.on[k] = true;
+        p.alignment[k] = elf.max64(p.alignment[k], al);
+        p.size[k] = at + len;
+    }
+
+    let mut nsects: u32 = 0;
+    let mut max_stored_align: u64 = 8;
+    let mut has_stored = false;
+    for k in 0..CLASSES {
+        if !p.on[k] { continue; }
+        nsects = nsects + 1;
+        p.sect_idx[k] = nsects as% u8;
+        if k != (BSS as usize) {
+            has_stored = true;
+            max_stored_align = elf.max64(max_stored_align, p.alignment[k]);
+        }
+    }
+    p.nsects = nsects;
+    let sizeofcmds = SEG_CMD_SIZE + SECT_SIZE * (nsects as u64) + BUILD_CMD_SIZE + SYMTAB_CMD_SIZE + DYSYMTAB_CMD_SIZE;
+    p.sizeofcmds = sizeofcmds as% u32;
+    let hdr_end = HDR_SIZE + sizeofcmds;
+    let seg_al = if max_stored_align < PAGE_SIZE then max_stored_align else PAGE_SIZE;
+    let seg_fileoff = if has_stored then elf.align_up(hdr_end, seg_al) else hdr_end;
+    if seg_fileoff > MAX_U32 { return Result.Err(elf.too_large()); }
+    p.seg_fileoff = seg_fileoff;
+
+    let mut vm_off: u64 = 0;
+    let mut file_off = seg_fileoff;
+    for k in 0..CLASSES {
+        if !p.on[k] { continue; }
+        let vm_at = elf.align_up(vm_off, p.alignment[k]);
+        if vm_at > MAX_U32 || p.size[k] > MAX_U32 - vm_at { return Result.Err(elf.too_large()); }
+        p.addr[k] = vm_at;
+        vm_off = vm_at + p.size[k];
+        if k == (BSS as usize) {
+            p.offset[k] = 0;
+        } else {
+            let fal = if p.alignment[k] < PAGE_SIZE then p.alignment[k] else PAGE_SIZE;
+            let fo = elf.align_up(file_off, fal);
+            if fo > MAX_U32 || p.size[k] > MAX_U32 - fo { return Result.Err(elf.too_large()); }
+            p.offset[k] = fo;
+            file_off = fo + p.size[k];
+        }
+    }
+    p.seg_vmsize = vm_off;
+    p.seg_filesize = if has_stored then file_off - seg_fileoff else 0;
+    p.end = file_off;
+    return Result.Ok(p);
+}
+
+fn push_reloc(out: &mut vec.Vec<u8>, r_addr: u32, r_symnum: u32, r_pcrel: u32, r_len: u32, r_extern: u32, r_type: u32) {
+    dwarf.push32(out, r_addr);
+    dwarf.push32(out, (r_type << 28) | (r_extern << 27) | (r_len << 25) | (r_pcrel << 24) | (r_symnum & 0x00ff_ffff));
+}
+
+fn reloc_err(img: &image.Image, id: usize, off: u64, msg: &str, k: u8) -> vec.Vec<u8> {
+    let mut v = elf.fault_at(img, msg, id);
+    bytes.push_str(&mut v, " at offset ");
+    bytes.push_u64(&mut v, off);
+    bytes.push_str(&mut v, ": ");
+    v.extend_from_slice(reloc.name(k));
+    return v;
+}
+
+fn emit_symbol(img: &image.Image, p: &Plan, sym_idx: &[u32], id: usize, out: &mut [u8], rels: &mut vec.Vec<u8>, nreloc: &mut u64) -> vec.Vec<u8> {
+    let c = p.class.as_slice()[id];
+    if c == UNDEF_CLASS || c == BSS { return vec.Vec::<u8>.new(); }
+    let at = p.at.as_slice()[id];
+    let base = p.offset[c as usize] + at;
+    elf.copy_at(out, base as usize, img.body(id));
+    let (lo, hi) = img.relocs(id);
+    for r in lo..hi {
+        let k = img.reloc_kind(r);
+        let t = img.reloc_sym(r) as usize;
+        let a = img.reloc_addend(r);
+        let off = img.reloc_off(r) as u64;
+        let r_addr = at + off;
+        if r_addr > MAX_R_ADDR { return elf.too_large(); }
+        let field = (base + off) as usize;
+        let symnum = sym_idx[t];
+        if k == image.R_ABS64 || k == image.R_ABS64_BODY {
+            if c == TEXT { return reloc_err(img, id, off, "absolute relocation not allowed in text section of Mach-O object in ", k); }
+            if *nreloc >= MAX_U32 { return elf.too_large(); }
+            reloc.wr64(out, field, a as% u64);
+            push_reloc(rels, r_addr as% u32, symnum, 0, 3, 1, ARM64_RELOC_UNSIGNED);
+            *nreloc = *nreloc + 1;
+            continue;
+        }
+        if c != TEXT { return reloc_err(img, id, off, "instruction relocation not allowed outside text section of Mach-O object in ", k); }
+        let mut r_type = ARM64_RELOC_PAGEOFF12;
+        let mut r_pcrel: u32 = 0;
+        let mut ins = reloc.rd32(out, field);
+        if k == image.R_A64_BRANCH26 {
+            r_type = ARM64_RELOC_BRANCH26;
+            r_pcrel = 1;
+            ins = ins & ~0x03ff_ffffu32;
+        } else if k == image.R_A64_ADR_PAGE21 {
+            r_type = ARM64_RELOC_PAGE21;
+            r_pcrel = 1;
+            ins = ins & ~((3u32 << 29) | (0x7ffffu32 << 5));
+        } else if k == image.R_A64_ADD_LO12 || k >= image.R_A64_LDST_LO12 {
+            ins = ins & ~(0xfffu32 << 10);
+        } else {
+            return reloc_err(img, id, off, "unsupported relocation in Mach-O object in ", k);
+        }
+        if a != 0 {
+            if a < ADDEND_MIN || a > ADDEND_MAX { return reloc_err(img, id, off, "relocation addend outside signed 24-bit range in ", k); }
+            if *nreloc > MAX_U32 - 2 { return elf.too_large(); }
+            push_reloc(rels, r_addr as% u32, (a as% u32) & 0x00ff_ffff, 0, 2, 0, ARM64_RELOC_ADDEND);
+            *nreloc = *nreloc + 1;
+        } else if *nreloc >= MAX_U32 {
+            return elf.too_large();
+        }
+        reloc.wr32(out, field, ins);
+        push_reloc(rels, r_addr as% u32, symnum, r_pcrel, 2, 1, r_type);
+        *nreloc = *nreloc + 1;
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn push_nlist(img: &image.Image, p: &Plan, id: usize, syms: &mut vec.Vec<u8>, strtab: &mut vec.Vec<u8>) {
+    let n_strx = strtab.len() as% u32;
+    if is_c_symbol(img, id) {
+        strtab.push(95);
+    }
+    dwarf.cstr(strtab, img.name(id));
+    let c = p.class.as_slice()[id];
+    let mut n_type: u8 = N_SECT;
+    let mut n_sect: u8 = 0;
+    let mut n_value: u64 = 0;
+    if c == UNDEF_CLASS {
+        n_type = N_EXT;
+    } else {
+        let k = c as usize;
+        n_sect = p.sect_idx[k];
+        n_value = p.addr[k] + p.at.as_slice()[id];
+        if img.exported()[id] { n_type = N_SECT | N_EXT; }
+    }
+    dwarf.push32(syms, n_strx);
+    syms.push(n_type);
+    syms.push(n_sect);
+    syms.push(0);
+    syms.push(0);
+    stub.push64(syms, n_value);
+}
+
+pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let e = check_macho(img);
+    if e.len() > 0 { return Result.Err(e); }
+    let p = plan_macho(img)?;
+    let n = img.len();
+
+    let mut locals = vec.Vec::<u32>.new();
+    let mut extdefs = vec.Vec::<u32>.new();
+    let mut undefs = vec.Vec::<u32>.new();
+    for i in 0..n {
+        if img.kind(i) == image.S_UNDEF {
+            undefs.push(i as% u32);
+        } else if img.exported()[i] {
+            extdefs.push(i as% u32);
+        } else {
+            locals.push(i as% u32);
+        }
+    }
+    sort_ids_by_name(img, extdefs.as_mut_slice());
+    sort_ids_by_name(img, undefs.as_mut_slice());
+
+    let mut sym_idx = col.filled(n, 0u32);
+    let mut syms = vec.Vec::<u8>.with_capacity(n * 16);
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut idx_cur: u32 = 0;
+    for i in 0..locals.len() {
+        let id = locals.as_slice()[i] as usize;
+        sym_idx[id] = idx_cur;
+        push_nlist(img, &p, id, &mut syms, &mut strtab);
+        idx_cur = idx_cur + 1;
+    }
+    for i in 0..extdefs.len() {
+        let id = extdefs.as_slice()[i] as usize;
+        sym_idx[id] = idx_cur;
+        push_nlist(img, &p, id, &mut syms, &mut strtab);
+        idx_cur = idx_cur + 1;
+    }
+    for i in 0..undefs.len() {
+        let id = undefs.as_slice()[i] as usize;
+        sym_idx[id] = idx_cur;
+        push_nlist(img, &p, id, &mut syms, &mut strtab);
+        idx_cur = idx_cur + 1;
+    }
+    while strtab.len() % 8 != 0 {
+        strtab.push(0);
+    }
+    if (strtab.len() as u64) > MAX_U32 { return Result.Err(elf.too_large()); }
+
+    let mut out = col.filled(p.end as usize, 0u8);
+    if p.on[TEXT as usize] {
+        let base = p.offset[TEXT as usize] as usize;
+        let words = (p.size[TEXT as usize] as usize) / 4;
+        for w in 0..words {
+            reloc.wr32(out.as_mut_slice(), base + w * 4, BRK_INSN);
+        }
+    }
+
+    let mut rels = [vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new()];
+    let mut nrelocs = [0u64; 5];
+    for i in 0..n {
+        let c = p.class.as_slice()[i];
+        if c == UNDEF_CLASS || c == BSS { continue; }
+        let k = c as usize;
+        let err = emit_symbol(img, &p, sym_idx.as_slice(), i, out.as_mut_slice(), &mut rels[k], &mut nrelocs[k]);
+        if err.len() > 0 { return Result.Err(err); }
+    }
+
+    let mut reloff = [0u64; 5];
+    for k in 0..CLASSES {
+        if nrelocs[k] == 0 { continue; }
+        let ro = elf.align_up(out.len() as u64, 8);
+        let rbytes = rels[k].len() as u64;
+        if ro > MAX_U32 || rbytes > MAX_U32 - ro { return Result.Err(elf.too_large()); }
+        elf.pad_to(&mut out, ro);
+        out.extend_from_slice(rels[k].as_slice());
+        reloff[k] = ro;
+    }
+
+    let symoff = elf.align_up(out.len() as u64, 8);
+    if symoff > MAX_U32 || (syms.len() as u64) > MAX_U32 - symoff { return Result.Err(elf.too_large()); }
+    elf.pad_to(&mut out, symoff);
+    out.extend_from_slice(syms.as_slice());
+
+    let stroff = out.len() as u64;
+    if stroff > MAX_U32 || (strtab.len() as u64) > MAX_U32 - stroff { return Result.Err(elf.too_large()); }
+    out.extend_from_slice(strtab.as_slice());
+
+    let mut hdr = vec.Vec::<u8>.with_capacity((HDR_SIZE + (p.sizeofcmds as u64)) as usize);
+    dwarf.push32(&mut hdr, MH_MAGIC_64);
+    dwarf.push32(&mut hdr, CPU_TYPE_ARM64);
+    dwarf.push32(&mut hdr, CPU_SUBTYPE_ARM64_ALL);
+    dwarf.push32(&mut hdr, MH_OBJECT);
+    dwarf.push32(&mut hdr, 4);
+    dwarf.push32(&mut hdr, p.sizeofcmds);
+    dwarf.push32(&mut hdr, 0);
+    dwarf.push32(&mut hdr, 0);
+
+    dwarf.push32(&mut hdr, LC_SEGMENT_64);
+    dwarf.push32(&mut hdr, (SEG_CMD_SIZE + SECT_SIZE * (p.nsects as u64)) as% u32);
+    push_fixed16(&mut hdr, "");
+    stub.push64(&mut hdr, 0);
+    stub.push64(&mut hdr, p.seg_vmsize);
+    stub.push64(&mut hdr, p.seg_fileoff);
+    stub.push64(&mut hdr, p.seg_filesize);
+    dwarf.push32(&mut hdr, VM_PROT_RWX);
+    dwarf.push32(&mut hdr, VM_PROT_RWX);
+    dwarf.push32(&mut hdr, p.nsects);
+    dwarf.push32(&mut hdr, 0);
+
+    for k in 0..CLASSES {
+        if !p.on[k] { continue; }
+        push_fixed16(&mut hdr, sect_name(k));
+        push_fixed16(&mut hdr, seg_name(k));
+        stub.push64(&mut hdr, p.addr[k]);
+        stub.push64(&mut hdr, p.size[k]);
+        dwarf.push32(&mut hdr, p.offset[k] as% u32);
+        dwarf.push32(&mut hdr, log2_align(p.alignment[k]));
+        dwarf.push32(&mut hdr, reloff[k] as% u32);
+        dwarf.push32(&mut hdr, nrelocs[k] as% u32);
+        dwarf.push32(&mut hdr, sect_flags(k));
+        dwarf.push32(&mut hdr, 0);
+        dwarf.push32(&mut hdr, 0);
+        dwarf.push32(&mut hdr, 0);
+    }
+
+    dwarf.push32(&mut hdr, LC_BUILD_VERSION);
+    dwarf.push32(&mut hdr, BUILD_CMD_SIZE as% u32);
+    dwarf.push32(&mut hdr, PLATFORM_MACOS);
+    dwarf.push32(&mut hdr, VERSION_14_0_0);
+    dwarf.push32(&mut hdr, VERSION_14_0_0);
+    dwarf.push32(&mut hdr, 0);
+
+    dwarf.push32(&mut hdr, LC_SYMTAB);
+    dwarf.push32(&mut hdr, SYMTAB_CMD_SIZE as% u32);
+    dwarf.push32(&mut hdr, symoff as% u32);
+    dwarf.push32(&mut hdr, n as% u32);
+    dwarf.push32(&mut hdr, stroff as% u32);
+    dwarf.push32(&mut hdr, strtab.len() as% u32);
+
+    dwarf.push32(&mut hdr, LC_DYSYMTAB);
+    dwarf.push32(&mut hdr, DYSYMTAB_CMD_SIZE as% u32);
+    dwarf.push32(&mut hdr, 0);
+    dwarf.push32(&mut hdr, locals.len() as% u32);
+    dwarf.push32(&mut hdr, locals.len() as% u32);
+    dwarf.push32(&mut hdr, extdefs.len() as% u32);
+    dwarf.push32(&mut hdr, (locals.len() + extdefs.len()) as% u32);
+    dwarf.push32(&mut hdr, undefs.len() as% u32);
+    for _ in 0..12usize {
+        dwarf.push32(&mut hdr, 0);
+    }
+
+    elf.copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+    return Result.Ok(out);
+}

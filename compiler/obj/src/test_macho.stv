@@ -1,0 +1,338 @@
+import image;
+import macho;
+import reloc;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn rd64(b: &[u8], at: usize) -> u64 {
+    return (reloc.rd32(b, at) as u64) | ((reloc.rd32(b, at + 4) as u64) << 32);
+}
+
+fn cstr_eq(b: &[u8], at: usize, want: &[u8]) -> bool {
+    if at + want.len() >= b.len() { return false; }
+    return b[at..at + want.len()].eq(want) && b[at + want.len()] == 0;
+}
+
+fn fixed16_eq(b: &[u8], at: usize, want: &str) -> bool {
+    let w = mem.str_bytes(want);
+    if !b[at..at + w.len()].eq(w) { return false; }
+    for i in w.len()..16 {
+        if b[at + i] != 0 { return false; }
+    }
+    return true;
+}
+
+fn expect_refused(img: &image.Image, label: &str) {
+    match macho.link_object(img) {
+        Result.Ok(_) => { debug.assert(false, label); }
+        Result.Err(e) => { debug.assert(e.len() > 0, label); }
+    }
+}
+
+fn base_img() -> image.Image {
+    let mut o = image.Options.object(image.M_AARCH64);
+    o.page_size = 0x4000;
+    return image.Image.new(image.M_AARCH64, o);
+}
+
+test fn macho_header_sections_and_sorted_symbols() {
+    let mut img = base_img();
+    let f_z = img.declare(mem.str_bytes("z_export"));
+    let f_loc = img.declare(mem.str_bytes("local_fn"));
+    let f_a = img.declare(mem.str_bytes("a_export"));
+    let c_plain = img.declare(mem.str_bytes("ro_plain"));
+    let c_rel = img.declare(mem.str_bytes("ro_rel"));
+    let d_val = img.declare(mem.str_bytes("dat_val"));
+    let b_zero = img.declare(mem.str_bytes("bss_zero"));
+    let u_z = img.declare(mem.str_bytes("z_ext"));
+    let u_a = img.declare(mem.str_bytes("a_ext"));
+
+    let ret4 = [0xc0u8, 0x03, 0x5f, 0xd6];
+    let ret8 = [0x20u8, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
+    debug.assert(img.define_func(f_z, &ret4) == image.DEF_OK && img.set_export(f_z), "z_export");
+    debug.assert(img.define_func(f_loc, &ret4) == image.DEF_OK, "local_fn");
+    debug.assert(img.define_func(f_a, &ret8) == image.DEF_OK && img.set_export(f_a), "a_export");
+    let ro = [1u8, 2, 3, 4];
+    debug.assert(img.define_rodata(c_plain, &ro, 4) == image.DEF_OK, "ro_plain");
+    let ptr_bytes = [0u8; 8];
+    debug.assert(img.define_rodata(c_rel, &ptr_bytes, 8) == image.DEF_OK, "ro_rel");
+    debug.assert(img.add_reloc(0, image.R_ABS64, f_a, 0), "ro_rel reloc");
+    let dbytes = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    debug.assert(img.define_data(d_val, &dbytes, 8) == image.DEF_OK, "dat_val");
+    debug.assert(img.define_bss(b_zero, 24, 16) == image.DEF_OK, "bss_zero");
+
+    let out = macho.link_object(&img).unwrap();
+    let b = out.as_slice();
+    debug.assert(reloc.rd32(b, 0) == 0xfeed_facf, "magic");
+    debug.assert(reloc.rd32(b, 4) == 0x0100_000c, "cputype arm64");
+    debug.assert(reloc.rd32(b, 8) == 0 && reloc.rd32(b, 12) == 1, "subtype and MH_OBJECT");
+    debug.assert(reloc.rd32(b, 16) == 4 && reloc.rd32(b, 20) == 600, "ncmds and sizeofcmds");
+    debug.assert(reloc.rd32(b, 24) == 0 && reloc.rd32(b, 28) == 0, "flags and reserved");
+
+    debug.assert(reloc.rd32(b, 32) == 0x19 && reloc.rd32(b, 36) == 472, "LC_SEGMENT_64");
+    debug.assert(fixed16_eq(b, 40, ""), "unnamed segment");
+    debug.assert(rd64(b, 56) == 0 && reloc.rd32(b, 88) == 7 && reloc.rd32(b, 92) == 7 && reloc.rd32(b, 96) == 5, "segment fields");
+    let seg_fileoff = rd64(b, 72) as usize;
+    let seg_filesize = rd64(b, 80);
+    let seg_vmsize = rd64(b, 64);
+    debug.assert(seg_fileoff % 16 == 0, "segment fileoff aligned");
+    debug.assert(seg_vmsize > seg_filesize, "bss extends vmsize past filesize");
+
+    let s0 = 104usize;
+    let s1 = s0 + 80;
+    let s2 = s1 + 80;
+    let s3 = s2 + 80;
+    let s4 = s3 + 80;
+    debug.assert(fixed16_eq(b, s0, "__text") && fixed16_eq(b, s0 + 16, "__TEXT") && reloc.rd32(b, s0 + 64) == 0x8000_0400, "__TEXT,__text");
+    debug.assert(fixed16_eq(b, s1, "__const") && fixed16_eq(b, s1 + 16, "__TEXT") && reloc.rd32(b, s1 + 64) == 0, "__TEXT,__const");
+    debug.assert(fixed16_eq(b, s2, "__const") && fixed16_eq(b, s2 + 16, "__DATA_CONST") && reloc.rd32(b, s2 + 64) == 0, "__DATA_CONST,__const");
+    debug.assert(fixed16_eq(b, s3, "__data") && fixed16_eq(b, s3 + 16, "__DATA") && reloc.rd32(b, s3 + 64) == 0, "__DATA,__data");
+    debug.assert(fixed16_eq(b, s4, "__bss") && fixed16_eq(b, s4 + 16, "__DATA") && reloc.rd32(b, s4 + 64) == 1 && reloc.rd32(b, s4 + 48) == 0, "__DATA,__bss");
+    debug.assert(reloc.rd32(b, seg_fileoff + 4) == 0xd420_0000 && reloc.rd32(b, seg_fileoff + 20) == 0xd420_0000, "brk #0 padding in text");
+
+    let build = s4 + 80;
+    debug.assert(reloc.rd32(b, build) == 0x32 && reloc.rd32(b, build + 4) == 24 && reloc.rd32(b, build + 8) == 1 && reloc.rd32(b, build + 12) == 0x000e_0000 && reloc.rd32(b, build + 16) == 0x000e_0000 && reloc.rd32(b, build + 20) == 0, "LC_BUILD_VERSION");
+    let symtab = build + 24;
+    let symoff = reloc.rd32(b, symtab + 8) as usize;
+    let nsyms = reloc.rd32(b, symtab + 12);
+    let stroff = reloc.rd32(b, symtab + 16) as usize;
+    let strsize = reloc.rd32(b, symtab + 20);
+    debug.assert(reloc.rd32(b, symtab) == 0x02 && nsyms == 9 && strsize % 8 == 0, "LC_SYMTAB");
+    let dysym = symtab + 24;
+    debug.assert(reloc.rd32(b, dysym) == 0x0b && reloc.rd32(b, dysym + 4) == 80, "LC_DYSYMTAB");
+    debug.assert(reloc.rd32(b, dysym + 8) == 0 && reloc.rd32(b, dysym + 12) == 5, "locals range");
+    debug.assert(reloc.rd32(b, dysym + 16) == 5 && reloc.rd32(b, dysym + 20) == 2, "extdef range");
+    debug.assert(reloc.rd32(b, dysym + 24) == 7 && reloc.rd32(b, dysym + 28) == 2, "undef range");
+
+    let n_loc = symoff;
+    debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, n_loc) as usize), mem.str_bytes("local_fn")) && b[n_loc + 4] == 0x0e && b[n_loc + 5] == 1 && rd64(b, n_loc + 8) == 16, "local_fn nlist");
+    let n_ea = symoff + 5 * 16;
+    let n_ez = symoff + 6 * 16;
+    debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, n_ea) as usize), mem.str_bytes("_a_export")) && b[n_ea + 4] == 0x0f && rd64(b, n_ea + 8) == 32, "_a_export first");
+    debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, n_ez) as usize), mem.str_bytes("_z_export")) && b[n_ez + 4] == 0x0f && rd64(b, n_ez + 8) == 0, "_z_export second");
+    let n_ua = symoff + 7 * 16;
+    let n_uz = symoff + 8 * 16;
+    debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, n_ua) as usize), mem.str_bytes("_a_ext")) && b[n_ua + 4] == 0x01 && b[n_ua + 5] == 0 && rd64(b, n_ua + 8) == 0, "_a_ext first");
+    debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, n_uz) as usize), mem.str_bytes("_z_ext")) && b[n_uz + 4] == 0x01 && b[n_uz + 5] == 0 && rd64(b, n_uz + 8) == 0, "_z_ext second");
+    debug.assert(u_z < u_a || u_a > 0, "undef ids used");
+}
+
+test fn macho_relocations_and_addends() {
+    let mut img = base_img();
+    let f = img.declare(mem.str_bytes("entry_fn"));
+    let target = img.declare(mem.str_bytes("ext_sym"));
+    let d = img.declare(mem.str_bytes("ptr_data"));
+    let code = [
+        0xffu8, 0xff, 0xff, 0x97,
+        0xff, 0x00, 0x00, 0xf0,
+        0x00, 0xfc, 0x3f, 0x91,
+        0x00, 0xfc, 0x3f, 0x39,
+        0x00, 0xfc, 0x7f, 0x79,
+        0x00, 0xfc, 0x7f, 0xb9,
+        0x00, 0xfc, 0x7f, 0xf9,
+        0x00, 0xfc, 0xbf, 0x3d,
+        0x00, 0x00, 0x00, 0x94,
+        0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK && img.set_export(f), "entry_fn");
+    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, target, 8), "branch26 +8");
+    debug.assert(img.add_reloc(4, image.R_A64_ADR_PAGE21, target, -4), "page21 -4");
+    debug.assert(img.add_reloc(8, image.R_A64_ADD_LO12, target, 0x7f_ffff), "add max");
+    debug.assert(img.add_reloc(12, image.R_A64_LDST_LO12 + 0, target, 0), "ldst 0");
+    debug.assert(img.add_reloc(16, image.R_A64_LDST_LO12 + 1, target, 0), "ldst 1");
+    debug.assert(img.add_reloc(20, image.R_A64_LDST_LO12 + 2, target, 0), "ldst 2");
+    debug.assert(img.add_reloc(24, image.R_A64_LDST_LO12 + 3, target, 0), "ldst 3");
+    debug.assert(img.add_reloc(28, image.R_A64_LDST_LO12 + 4, target, -0x80_0000), "ldst 4 min");
+    debug.assert(img.add_reloc(32, image.R_A64_BRANCH26, f, 0), "branch26 local");
+
+    let dbytes = [0u8; 16];
+    debug.assert(img.define_data(d, &dbytes, 8) == image.DEF_OK, "ptr_data");
+    debug.assert(img.add_reloc(0, image.R_ABS64, target, 0x1_2345_6789), "abs64 pos");
+    debug.assert(img.add_reloc(8, image.R_ABS64_BODY, f, -16), "abs64_body neg");
+
+    let out = macho.link_object(&img).unwrap();
+    let b = out.as_slice();
+    let text_off = reloc.rd32(b, 104 + 48) as usize;
+    debug.assert(reloc.rd32(b, text_off) == 0x9400_0000, "branch26 masked");
+    debug.assert(reloc.rd32(b, text_off + 4) == 0x9000_0000, "page21 masked");
+    debug.assert(reloc.rd32(b, text_off + 8) == 0x9100_0000, "add masked");
+    debug.assert(reloc.rd32(b, text_off + 28) == 0x3d80_0000, "ldst masked");
+
+    let text_reloff = reloc.rd32(b, 104 + 56) as usize;
+    let text_nreloc = reloc.rd32(b, 104 + 60);
+    debug.assert(text_nreloc == 13, "9 relocs plus 4 addends");
+    debug.assert(reloc.rd32(b, text_reloff) == 0 && reloc.rd32(b, text_reloff + 4) == 0xa400_0008, "addend +8");
+    debug.assert(reloc.rd32(b, text_reloff + 8) == 0 && reloc.rd32(b, text_reloff + 12) == 0x2d00_0002, "branch26 ext");
+    debug.assert(reloc.rd32(b, text_reloff + 16) == 4 && reloc.rd32(b, text_reloff + 20) == 0xa4ff_fffc, "addend -4");
+    debug.assert(reloc.rd32(b, text_reloff + 24) == 4 && reloc.rd32(b, text_reloff + 28) == 0x3d00_0002, "page21 ext");
+    debug.assert(reloc.rd32(b, text_reloff + 32) == 8 && reloc.rd32(b, text_reloff + 36) == 0xa47f_ffff, "addend max");
+    debug.assert(reloc.rd32(b, text_reloff + 40) == 8 && reloc.rd32(b, text_reloff + 44) == 0x4c00_0002, "pageoff12 add");
+    for s in 0..4usize {
+        let pos = text_reloff + (6 + s) * 8;
+        debug.assert(reloc.rd32(b, pos) == (12 + 4 * s) as% u32 && reloc.rd32(b, pos + 4) == 0x4c00_0002, "pageoff12 ldst 0..3");
+    }
+    debug.assert(reloc.rd32(b, text_reloff + 80) == 28 && reloc.rd32(b, text_reloff + 84) == 0xa480_0000, "addend min");
+    debug.assert(reloc.rd32(b, text_reloff + 88) == 28 && reloc.rd32(b, text_reloff + 92) == 0x4c00_0002, "pageoff12 ldst 4");
+    debug.assert(reloc.rd32(b, text_reloff + 96) == 32 && reloc.rd32(b, text_reloff + 100) == 0x2d00_0001, "branch26 to export");
+
+    let data_off = reloc.rd32(b, 104 + 80 + 48) as usize;
+    let data_reloff = reloc.rd32(b, 104 + 80 + 56) as usize;
+    let data_nreloc = reloc.rd32(b, 104 + 80 + 60);
+    debug.assert(data_nreloc == 2, "unsigned has no addend entry");
+    debug.assert(rd64(b, data_off) == 0x1_2345_6789 && rd64(b, data_off + 8) == 0xffff_ffff_ffff_fff0, "inline 64-bit addends");
+    debug.assert(reloc.rd32(b, data_reloff) == 0 && reloc.rd32(b, data_reloff + 4) == 0x0e00_0002, "unsigned ext");
+    debug.assert(reloc.rd32(b, data_reloff + 8) == 8 && reloc.rd32(b, data_reloff + 12) == 0x0e00_0001, "unsigned body");
+}
+
+test fn macho_long_names_alignment_and_determinism() {
+    let mut img = base_img();
+    let mut long_exp = vec.Vec::<u8>.new();
+    let mut long_ext = vec.Vec::<u8>.new();
+    let mut long_loc = vec.Vec::<u8>.new();
+    for i in 0..240usize {
+        long_exp.push(97 + ((i % 26) as% u8));
+        long_ext.push(98 + ((i % 25) as% u8));
+        long_loc.push(99 + ((i % 24) as% u8));
+    }
+    let f = img.declare(long_exp.as_slice());
+    let u = img.declare(long_ext.as_slice());
+    let d = img.declare(long_loc.as_slice());
+    let code = [0x00u8, 0x00, 0x00, 0x94, 0xc0, 0x03, 0x5f, 0xd6];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK && img.set_export(f), "long export");
+    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, u, 0), "call long ext");
+    let page_data = [0x42u8; 16];
+    debug.assert(img.define_data(d, &page_data, 0x4000) == image.DEF_OK, "16k aligned data");
+
+    let a = macho.link_object(&img).unwrap();
+    let b = macho.link_object(&img).unwrap();
+    debug.assert(a.as_slice().eq(b.as_slice()), "deterministic");
+    let s1 = 104 + 80;
+    debug.assert(reloc.rd32(a.as_slice(), s1 + 52) == 14, "16 KiB align is log2 14");
+    debug.assert(rd64(a.as_slice(), s1 + 32) == 0x4000 && (reloc.rd32(a.as_slice(), s1 + 48) as u64) % 0x4000 == 0, "16 KiB aligned addr and offset");
+    debug.assert(a.len() > 0x4000, "file includes aligned data");
+
+    img.opts.base_addr = 0x80_0000;
+    let c = macho.link_object(&img).unwrap();
+    debug.assert(a.as_slice().eq(c.as_slice()), "independent of base_addr");
+}
+
+test fn macho_empty_and_bss_only_images() {
+    let empty = base_img();
+    let eb = macho.link_object(&empty).unwrap();
+    debug.assert(reloc.rd32(eb.as_slice(), 16) == 4 && reloc.rd32(eb.as_slice(), 96) == 0 && rd64(eb.as_slice(), 80) == 0, "empty image");
+
+    let mut bss_only = base_img();
+    let z = bss_only.declare(mem.str_bytes("only_bss"));
+    debug.assert(bss_only.define_bss(z, 64, 16) == image.DEF_OK, "bss");
+    let bb = macho.link_object(&bss_only).unwrap();
+    debug.assert(reloc.rd32(bb.as_slice(), 96) == 1 && rd64(bb.as_slice(), 64) == 64 && rd64(bb.as_slice(), 80) == 0 && reloc.rd32(bb.as_slice(), 104 + 48) == 0, "bss only");
+}
+
+test fn macho_refuses_invalid_inputs() {
+    let ret = [0xc0u8, 0x03, 0x5f, 0xd6];
+    let x86 = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    expect_refused(&x86, "x86_64 refused");
+
+    let mut slack = base_img();
+    slack.opts.slack = true;
+    expect_refused(&slack, "slack refused");
+
+    let mut jt = base_img();
+    jt.opts.jump_table = true;
+    expect_refused(&jt, "jump_table refused");
+
+    let mut res = base_img();
+    res.opts.text_reserve = 16;
+    expect_refused(&res, "text_reserve refused");
+
+    let mut dbg = base_img();
+    dbg.opts.debug_info = true;
+    expect_refused(&dbg, "debug_info refused");
+
+    let mut nosym = base_img();
+    nosym.opts.symtab = false;
+    expect_refused(&nosym, "symtab false refused");
+
+    let mut bad_align = base_img();
+    bad_align.opts.func_align = 2;
+    expect_refused(&bad_align, "func_align 2 refused");
+
+    let mut bad_page = base_img();
+    bad_page.opts.page_size = 0x800;
+    expect_refused(&bad_page, "page_size refused");
+
+    let mut bad_base = base_img();
+    bad_base.opts.base_addr = 0x40_0001;
+    expect_refused(&bad_base, "base_addr refused");
+
+    let mut entry = base_img();
+    let ef = entry.declare(mem.str_bytes("main"));
+    debug.assert(entry.define_func(ef, &ret) == image.DEF_OK && entry.set_entry(ef), "entry");
+    expect_refused(&entry, "entry refused");
+
+    let mut needed = base_img();
+    debug.assert(needed.add_needed(mem.str_bytes("libSystem.B.dylib")), "needed");
+    expect_refused(&needed, "needed refused");
+
+    let mut gpu = base_img();
+    let gs = gpu.declare(mem.str_bytes("gpu_blob"));
+    debug.assert(gpu.define_gpu(gs, &ret, 4) == image.DEF_OK, "gpu");
+    expect_refused(&gpu, "gpu refused");
+
+    let mut imp = base_img();
+    let im = imp.declare(mem.str_bytes("imp_fn"));
+    debug.assert(imp.define_import(im) == image.DEF_OK, "import");
+    expect_refused(&imp, "import refused");
+
+    let mut add_hi = base_img();
+    let ahf = add_hi.declare(mem.str_bytes("f"));
+    let aht = add_hi.declare(mem.str_bytes("t"));
+    debug.assert(add_hi.define_func(ahf, &ret) == image.DEF_OK && add_hi.add_reloc(0, image.R_A64_BRANCH26, aht, 0x80_0000), "add_hi");
+    expect_refused(&add_hi, "addend above 24-bit signed refused");
+
+    let mut add_lo = base_img();
+    let alf = add_lo.declare(mem.str_bytes("f"));
+    let alt = add_lo.declare(mem.str_bytes("t"));
+    debug.assert(add_lo.define_func(alf, &ret) == image.DEF_OK && add_lo.add_reloc(0, image.R_A64_BRANCH26, alt, -0x80_0001), "add_lo");
+    expect_refused(&add_lo, "addend below 24-bit signed refused");
+
+    let mut wrong_rel = base_img();
+    let wrf = wrong_rel.declare(mem.str_bytes("f"));
+    let wrt = wrong_rel.declare(mem.str_bytes("t"));
+    debug.assert(wrong_rel.define_func(wrf, &ret) == image.DEF_OK && wrong_rel.add_reloc(0, image.R_X86_PC32, wrt, -4), "wrong_rel");
+    expect_refused(&wrong_rel, "x86 reloc refused");
+
+    let mut abs_text = base_img();
+    let atf = abs_text.declare(mem.str_bytes("f"));
+    let att = abs_text.declare(mem.str_bytes("t"));
+    let code8 = [0u8; 8];
+    debug.assert(abs_text.define_func(atf, &code8) == image.DEF_OK && abs_text.add_reloc(0, image.R_ABS64, att, 0), "abs_text");
+    expect_refused(&abs_text, "abs64 in text refused");
+
+    let mut insn_data = base_img();
+    let idd = insn_data.declare(mem.str_bytes("d"));
+    let idt = insn_data.declare(mem.str_bytes("t"));
+    debug.assert(insn_data.define_data(idd, &ret, 4) == image.DEF_OK && insn_data.add_reloc(0, image.R_A64_BRANCH26, idt, 0), "insn_data");
+    expect_refused(&insn_data, "branch26 in data refused");
+
+    let mut oob = base_img();
+    let of = oob.declare(mem.str_bytes("f"));
+    let ot = oob.declare(mem.str_bytes("t"));
+    debug.assert(oob.define_func(of, &ret) == image.DEF_OK && oob.add_reloc(2, image.R_A64_BRANCH26, ot, 0), "oob");
+    expect_refused(&oob, "oob reloc refused");
+
+    let mut bad_sym = base_img();
+    let bsf = bad_sym.declare(mem.str_bytes("f"));
+    debug.assert(bad_sym.define_func(bsf, &ret) == image.DEF_OK && bad_sym.add_reloc(0, image.R_A64_BRANCH26, 99, 0), "bad_sym");
+    expect_refused(&bad_sym, "unknown reloc sym refused");
+
+    let mut huge = base_img();
+    let h0 = huge.declare(mem.str_bytes("h0"));
+    let h1 = huge.declare(mem.str_bytes("h1"));
+    let h2 = huge.declare(mem.str_bytes("h2"));
+    debug.assert(huge.define_bss(h0, 4, 0x8000_0000) == image.DEF_OK, "h0");
+    debug.assert(huge.define_bss(h1, 4, 0x8000_0000) == image.DEF_OK, "h1");
+    debug.assert(huge.define_bss(h2, 4, 0x8000_0000) == image.DEF_OK, "h2");
+    expect_refused(&huge, "32-bit overflow refused");
+}
