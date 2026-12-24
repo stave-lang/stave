@@ -1,5 +1,6 @@
 import cmd_objin;
 import obj.archive;
+import obj.coff;
 import obj.elf;
 import obj.image;
 import obj.macho;
@@ -17,6 +18,7 @@ pub const OUT_ELF: u8 = 0;
 pub const OUT_OBJECT: u8 = 1;
 pub const OUT_ARCHIVE: u8 = 2;
 pub const OUT_MACHO: u8 = 3;
+pub const OUT_COFF: u8 = 4;
 
 pub struct LinkArgs {
     pub input: usize,
@@ -39,11 +41,21 @@ pub fn parse_args(args: &[string.String]) -> Option<LinkArgs> {
         }
     }
     if args.len() == 7 {
-        if args[3].as_bytes().eq(mem.str_bytes("-o")) && args[5].as_bytes().eq(mem.str_bytes("--format")) && args[6].as_bytes().eq(mem.str_bytes("macho")) {
-            return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_MACHO });
+        if args[3].as_bytes().eq(mem.str_bytes("-o")) && args[5].as_bytes().eq(mem.str_bytes("--format")) {
+            if args[6].as_bytes().eq(mem.str_bytes("macho")) {
+                return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_MACHO });
+            }
+            if args[6].as_bytes().eq(mem.str_bytes("coff")) {
+                return Option.Some(LinkArgs.{ input: 2, output: 4, mode: OUT_COFF });
+            }
         }
-        if args[3].as_bytes().eq(mem.str_bytes("--format")) && args[4].as_bytes().eq(mem.str_bytes("macho")) && args[5].as_bytes().eq(mem.str_bytes("-o")) {
-            return Option.Some(LinkArgs.{ input: 2, output: 6, mode: OUT_MACHO });
+        if args[3].as_bytes().eq(mem.str_bytes("--format")) && args[5].as_bytes().eq(mem.str_bytes("-o")) {
+            if args[4].as_bytes().eq(mem.str_bytes("macho")) {
+                return Option.Some(LinkArgs.{ input: 2, output: 6, mode: OUT_MACHO });
+            }
+            if args[4].as_bytes().eq(mem.str_bytes("coff")) {
+                return Option.Some(LinkArgs.{ input: 2, output: 6, mode: OUT_COFF });
+            }
         }
     }
     return Option.None;
@@ -80,7 +92,7 @@ pub fn link_archive(img: &image.Image, path: &[u8]) -> Result<vec.Vec<u8>, vec.V
 
 pub fn run(args: &[string.String]) -> i32 {
     let Option.Some(parsed) = parse_args(args) else {
-        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format macho]\n");
+        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format coff | --format macho]\n");
         return 2;
     };
     let mut src = vec.Vec::<u8>.new();
@@ -88,7 +100,7 @@ pub fn run(args: &[string.String]) -> i32 {
     let out = &args[parsed.output];
     match objin.read(src.as_slice()) {
         Result.Ok(img) => {
-            let linked = if parsed.mode == OUT_OBJECT then relobj.link_object(&img) else if parsed.mode == OUT_ARCHIVE then link_archive(&img, out.as_bytes()) else if parsed.mode == OUT_MACHO then macho.link_object(&img) else elf.link(&img);
+            let linked = if parsed.mode == OUT_OBJECT then relobj.link_object(&img) else if parsed.mode == OUT_ARCHIVE then link_archive(&img, out.as_bytes()) else if parsed.mode == OUT_MACHO then macho.link_object(&img) else if parsed.mode == OUT_COFF then coff.link_object(&img) else elf.link(&img);
             match linked {
                 Result.Ok(b) => {
                     let wrote = if parsed.mode == OUT_ELF then write_elf(out.as_str(), b.as_slice()) else write_plain(out.as_str(), b.as_slice());
