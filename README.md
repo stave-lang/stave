@@ -11,7 +11,7 @@ The compiler is written in Stave and builds itself.
 | target | what you get | vectors |
 |---|---|---|
 | `x86_64-linux`, `-v2`, `-v3`, `-v4` | static executables; C libraries (`kind = "lib"`) | 128 bits, 256 (`-v3`, AVX2), 512 (`-v4`, AVX-512) |
-| `aarch64-linux` | static executables (newer than v0.1.0-alpha.1) | 128 bits, NEON |
+| `aarch64-linux` | static executables | 128 bits, NEON |
 | `wasm32`, `wasm32+simd128` | WebAssembly modules | 128 bits with `simd128` |
 | x86-64 with `kernel fn` | an executable whose kernels run on an NVIDIA GPU through `std.gpu` | |
 | `gpu-sm86` | an executable that runs the whole program on an NVIDIA GPU | |
@@ -138,19 +138,20 @@ An ordinary program also runs on the GPU as a whole, unchanged: `stave run --tar
 
 ## Install
 
-Pre-alpha builds for x86-64 Linux are on the
+Pre-alpha builds for x86-64 and AArch64 Linux are on the
 [releases page](https://github.com/stave-lang/stave/releases): the compiler with `std/` and the
 runtimes, nothing else needed.
 
 ```sh
-tag=v0.1.0-alpha.1
+tag=v0.1.0-alpha.2
+name=stave-${tag#v}-$(uname -m)-linux
 gh release download $tag --repo stave-lang/stave
 sha256sum -c SHA256SUMS
-gh attestation verify stave-${tag#v}-x86_64-linux.tar.xz --repo stave-lang/stave \
+gh attestation verify $name.tar.xz --repo stave-lang/stave \
   --signer-workflow stave-lang/stave/.github/workflows/release.yml \
   --source-ref refs/tags/$tag --deny-self-hosted-runners
-tar xf stave-${tag#v}-x86_64-linux.tar.xz
-stave-${tag#v}-x86_64-linux/bin/stave --version
+tar xf $name.tar.xz
+$name/bin/stave --version
 ```
 
 `gh attestation verify` fails unless this repository's release workflow built the file from that tag.
