@@ -1,0 +1,26 @@
+tests/golden/unsafe-report/heap.stv:14:16: expr in Blk.head [blocks]: "blocks: a Blk is a block of the heap, and its first word is the allocator's"
+tests/golden/unsafe-report/heap.stv:30:9: block in Idle.insert [blocks]: "blocks: an Idle is a free block, whose second word is its link"
+tests/golden/unsafe-report/markers.stv:7:1: impl for Word [claim]: "claim: a Word is one u32"
+tests/golden/unsafe-report/markers.stv:9:1: impl for Word [zero]: "all-zero bytes are a Word"
+tests/golden/unsafe-report/markers.stv:11:1: fn first [view]: "view: p is aligned and readable"
+tests/golden/unsafe-report/markers.stv:12:12: expr in first [view]: "view: p is aligned and readable"
+tests/golden/unsafe-report/markers.stv:25:13: expr in twice [view]: "view: two elements"
+tests/golden/unsafe-report/markers.stv:25:53: expr in twice [view]: "view: \"two\" elements"
+tests/golden/unsafe-report/markers.stv:26:5: block in twice [view]: "view: two elements"
+tests/golden/unsafe-report/markers.stv:27:17: expr in twice [view]: "view: element 1"
+
+safe fns that trust their caller, and open pointers:
+tests/golden/unsafe-report/heap.stv:44: Heap.lay: number at, line 45
+tests/golden/unsafe-report/heap.stv:48: Heap.lay_idle: number at, line 49
+tests/golden/unsafe-report/heap.stv:53: Heap.above: number at, line 55
+tests/golden/unsafe-report/heap.stv:58: Heap.rest: number at, line 59
+tests/golden/unsafe-report/heap.stv:66: Heap.carve: number at, line 67
+tests/golden/unsafe-report/heap.stv:66: Heap.carve: number start, line 69
+
+primitive   sites  limit  texts  lines   core  side
+view            6      6      4      9      0  inside
+blocks          2      2      2      2     64  inside
+zero            1      1      1      1      0  inside
+claim           1      1      1      1      0  outside
+
+10 markers, 8 different texts, 13 lines, 2 files, 64 lines of core

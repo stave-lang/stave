@@ -14,9 +14,17 @@ Rules:
 - `extern "stave-intrinsic"` is allowed only in the `std`, `runtime`, and `runtime-gpu` packages
   shipped with the compiler. Anywhere else, or with a name or signature that is not in the
   table, it is **E0805**.
-- Calls are `unsafe` (as for every `extern` import). Each intrinsic lowers to the listed
-  instruction sequence inline. No call, no symbol, no relocation, except where a row names a
-  call (`ccallN`, `call_on_stack`, `cpu_init`, `copy_bytes`, `fill_bytes`).
+- Calls are `unsafe` (as for every `extern` import whose `without` does not list `unsafe`),
+  except of an intrinsic without a precondition: a row with `safe = true` in
+  contracts/tables/intrinsics.toml, whose `why` says why no argument, no machine state, and no
+  moment of the call can break anything. A row without it is unsafe. `thread_block`, `cpu_init`,
+  and `dl_error` have none: each needs a state the program must have set up. Of the wasm
+  intrinsics, which have no row, `wasm_memory_size` (reads the size), `wasm_heap_base` (a
+  link-time constant), and `wasm_unreachable` (traps) are safe, `wasm_memory_grow` is not. A
+  safe intrinsic is still no fn value (E0807).
+- Each intrinsic lowers to the listed instruction sequence inline. No call, no symbol, no
+  relocation, except where a row names a call (`ccallN`, `call_on_stack`, `cpu_init`,
+  `copy_bytes`, `fill_bytes`).
 - An intrinsic whose arch column does not match the target is not compiled, like any function
   needing another arch's features. Calling it on the wrong arch is E0704.
 - The checked IR prints an intrinsic call as `intrinsic.<name>` (checked-ir.md).

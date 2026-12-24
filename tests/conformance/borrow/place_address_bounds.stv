@@ -1,0 +1,17 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds"
+struct S { pub a: u32, pub v: [u32; 4] }
+
+fn at(p: *mut S, i: usize) -> *mut u32 {
+    return &mut (*p).v[i] as *mut u32;
+}
+
+fn main() -> i32 {
+    let mut s = S.{ a: 1, v: [2, 3, 4, 5] };
+    let mut i: usize = 0;
+    while i < 5 {
+        let q = at(&mut s as *mut S, i);
+        i = i + 1;
+    }
+    return 0;
+}

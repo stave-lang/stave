@@ -14,6 +14,7 @@ import tc_rows;
 import test_kit;
 import typeck;
 import unsafety;
+import ir.intrinsics;
 import std.debug;
 import std.mem;
 import std.string;
@@ -34,6 +35,10 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     k.dep(m, "std", s);
     k.file(m, "main", src.as_str());
     k.file(s, "core", CORE);
+    return checked(k);
+}
+
+fn checked(k: test_kit.Kit) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let o = k.run();
     let mut d = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -43,6 +48,7 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     unsafety.check(&mut d, &mut tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &bk);
+    unsafety.idle(&mut d, &tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     return (d, tc, o);
 }
 
@@ -54,6 +60,30 @@ fn sites(d: &diag.Diags) -> vec.Vec<u32> {
         if d.code.as_slice()[i] == 803 { out.push(d.start.as_slice()[i]); }
     }
     return out;
+}
+
+fn idle_sites(root: &str, head: &str, main_src: &str) -> (vec.Vec<u32>, usize, test_kit.Out) {
+    let mut src = string.String.from_str(head);
+    src.push_str(DECLS);
+    src.push_str(main_src);
+    let mut k = test_kit.kit();
+    let m = k.package_at("main", mem.str_bytes(root), false, true, false);
+    let r = k.package_at("runtime", mem.str_bytes("/nowhere/runtime"), true, false, false);
+    let s = k.package_at("std", mem.str_bytes("/nowhere/std"), true, false, false);
+    k.dep(m, "plat", r);
+    k.dep(m, "std", s);
+    k.file(m, "main", src.as_str());
+    k.file(r, "stub", "pub fn stub() {}\n");
+    k.file(s, "calm", "pub fn calm() {}\npub fn own() {\n    unsafe(\"i\") { calm(); }\n}\n");
+    k.file(s, "core", CORE);
+    let (d, _, o) = checked(k);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 816 { out.push(d.start.as_slice()[i]); }
+    }
+    let errors = d.len() - out.len();
+    return (out, errors, o);
 }
 
 // The body flags of fn `name` of module `main`.
@@ -137,4 +167,84 @@ test fn context_depths() {
         }
         debug.assert(n == 1, "the literal of the write");
     }
+}
+
+const PLACES: &str = "struct I { pub x: u32 }\nstruct S { pub a: u32, pub v: [u32; 4], pub t: (u32, u32), pub i: I, pub s: &[u32], pub p: *mut S }\nstruct G { pub m: [[u32; 2]; 3] }\nstatic mut GRID: G = G.{ m: [[0, 0], [0, 0], [0, 0]] };\nstatic mut Q: *mut S = 0usize as *mut S;\n";
+
+fn places(body: &str) -> (vec.Vec<u32>, test_kit.Out) {
+    let mut src = string.String.from_str(PLACES);
+    src.push_str("fn f(p: *mut S, w: *mut [u32], a: *mut [u32; 4], b: &S, i: usize, q: *const usize) {\n");
+    src.push_str(body);
+    src.push_str("}\nfn main() {}\n");
+    let (d, _, o) = run(src.as_str());
+    return (sites(&d), o);
+}
+
+test fn address_is_no_operation() {
+    let (s, _) = places("    let x0 = &mut *p as *mut S;\n    let x1 = &(*p).a as *const u32;\n    let x2 = &mut (*p).v[i] as *mut u32;\n    let x3 = &mut (*p).t.1 as *mut u32;\n    let x4 = &mut ((*p).i).x as *mut u32;\n    let x5 = &mut (*a)[2] as *mut u32;\n    let x6 = &mut N as *mut u32;\n    let x7 = &mut GRID.m[1][i] as *mut u32;\n    let x8 = (&mut (*p).a) as *mut u32;\n    let x9 = &mut *w as *mut [u32];\n");
+    debug.assert(s.len() == 0, "the address of a place behind a raw pointer or of a static, cast at once");
+}
+
+test fn kept_reference_is_one() {
+    let (s, o) = places("    let r = &mut *p;\n    let n = &mut N;\n    let u = &(*p).a as *const u32 as usize;\n    let k = &(*p).i;\n");
+    debug.assert(s.len() == 3, "a reference that stays is a use of the place");
+    debug.assert(s.as_slice()[0] == o.at(0, "*p;", 1), "`&mut *p` kept");
+    debug.assert(s.as_slice()[1] == o.at(0, "*p).i;", 0) && s.as_slice()[2] == o.at(0, "N;", 0), "`&(*p).i` and `&mut N` kept");
+}
+
+test fn read_inside_a_place_is_one() {
+    let (s, o) = places("    let x0 = &mut (*(*p).p).a as *mut u32;\n    let x1 = &(*p).s[1] as *const u32;\n    let x2 = &mut (*w)[1] as *mut u32;\n    let x3 = &mut (*p).v[*q] as *mut u32;\n    let x4 = *(&mut (*p).a as *mut u32);\n    let x5 = (*p).v[1];\n    let x6 = &mut (*p).v[N as usize] as *mut u32;\n    let x7 = &mut (*Q).a as *mut u32;\n");
+    let want = [o.at(0, "*p).p", 0), o.at(0, "*p).s", 0), o.at(0, "*w)[1]", 0), o.at(0, "*q]", 0), o.at(0, "*(&mut", 0), o.at(0, "*p).v[1];", 0), o.at(0, "N as usize", 0), o.at(0, "Q).a", 0)];
+    debug.assert(s.len() == want.len(), "a second dereference, a slice, and a read each stay one");
+    for i in 0..want.len() {
+        debug.assert(s.as_slice().find(want[i]).is_some(), "at the operation left");
+    }
+}
+
+test fn import_without_unsafe() {
+    let (d, _, o) = run("unsafe(\"c\") extern \"C\" {\n    fn labs(x: i64) -> i64 without(unsafe);\n    fn exit(x: i32) without(alloc);\n}\nfn f() {\n    let a = labs(1);\n    exit(2);\n}\nfn main() {}\n");
+    let s = sites(&d);
+    debug.assert(s.len() == 1 && s.as_slice()[0] == o.at(0, "exit(2)", 0), "the import that does not list `unsafe`");
+}
+
+test fn intrinsic_without_a_condition() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", "fn main() {}\n");
+    k.file(s, "core", CORE);
+    k.file(s, "raw", "extern \"stave-intrinsic\" {\n    fn site_table() -> usize;\n    fn thread_block() -> usize;\n    fn cpu_init();\n}\npub fn f() -> usize {\n    let a = site_table();\n    let b = thread_block();\n    cpu_init();\n    return a + b;\n}\n");
+    let (d, _, o) = checked(k);
+    let u = sites(&d);
+    debug.assert(d.len() == 2 && u.len() == 2, "the two whose rows are not `safe`");
+    debug.assert(u.as_slice().find(o.at(2, "thread_block();", 0)).is_some() && u.as_slice().find(o.at(2, "cpu_init();\n    return", 0)).is_some(), "at their names");
+    let free = ["cpuid", "pc_table", "nanosleep", "wasm_memory_size", "wasm_heap_base"];
+    let not = ["xgetbv", "syscall0", "dl_error", "copy_bytes", "vote_ballot", "wasm_memory_grow", "no_such_name"];
+    for i in 0..free.len() { debug.assert(intrinsics.is_safe(mem.str_bytes(free[i])), "a row marked `safe`"); }
+    for i in 0..not.len() { debug.assert(!intrinsics.is_safe(mem.str_bytes(not[i])), "a row that is not"); }
+}
+
+test fn idle_markers() {
+    let (s, n, o) = idle_sites("/nowhere/std-app", "import std.calm;\n", "fn f(p: *mut u32, r: &R) -> u32 {\n    unsafe(\"1\") { let x = 1u32; }\n    let a = unsafe(\"2\") *p;\n    let b = unsafe(\"3\") (a + 1);\n    unsafe(\"4\") { r.set(b); }\n    let c = unsafe(\"5\") &mut *p as *mut u32;\n    unsafe(\"6\") { unsafe(\"7\") { p.write(1); } }\n    unsafe(\"8\") { calm.calm(); }\n    unsafe(\"9\") { fence_stream(); }\n    return unsafe(\"10\") N;\n}\nfn main() {}\n");
+    let want = [o.at(0, "unsafe(\"1\")", 0), o.at(0, "unsafe(\"3\")", 0), o.at(0, "unsafe(\"5\")", 0), o.at(0, "unsafe(\"8\")", 0)];
+    debug.assert(n == 0 && s.len() == want.len(), "the markers that hold no operation, none of `std`");
+    for i in 0..want.len() {
+        debug.assert(s.as_slice()[i] == want[i], "at `unsafe`");
+    }
+}
+
+test fn idle_only_where_it_is_known() {
+    let (s, n, _) = idle_sites("/nowhere/app", "import plat.stub;\n", "fn f() {\n    unsafe(\"1\") { stub.stub(); }\n}\nfn main() {}\n");
+    debug.assert(n == 0 && s.len() == 0, "a package chosen per target may have an `unsafe` fn of that name");
+    let (e, m, _) = idle_sites("/nowhere/app", "", "fn f(p: *mut u32) {\n    unsafe(\"1\") { let x = 1u32; }\n    p.write(1);\n}\nfn main() {}\n");
+    debug.assert(m == 1 && e.len() == 0, "a body with an error is not judged");
+}
+
+test fn idle_in_a_built_in_package() {
+    let (head, src) = ("import std.calm;\n", "fn main() { calm.own(); }\n");
+    let (s, n, _) = idle_sites("/nowhere/app", head, src);
+    debug.assert(n == 0 && s.len() == 0, "a user's build says nothing about `std`");
+    let (t, k, o) = idle_sites("/nowhere/std/tests", head, src);
+    debug.assert(k == 0 && t.len() == 1 && t.as_slice()[0] == o.at(2, "unsafe(\"i\")", 0), "a root package in the directory of `std` does");
 }

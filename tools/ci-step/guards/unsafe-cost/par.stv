@@ -1,0 +1,8 @@
+import std.atomic;
+import std.thread;
+
+fn main() -> i32 {
+    let sum = atomic.U64.new(0);
+    thread.par_for(0, 64, fn(i: usize) { let _ = sum.fetch_add(i as u64); });
+    return if sum.load() == 2016 then 0 else 1;
+}

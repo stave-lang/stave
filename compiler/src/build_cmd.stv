@@ -139,7 +139,7 @@ pub const REPORT_DUP: u8 = 2;
 const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
-const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, and ir";
+const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, unsafe-report, and ir";
 
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
@@ -1924,6 +1924,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             let mut ext = cg_ext.none();
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
+                unsafety.idle(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
                 // a selected suggestion class needs the effect set of every fn (the `stave effects`
                 // route); a refusal of that route alone runs the plain one again, so suggestions

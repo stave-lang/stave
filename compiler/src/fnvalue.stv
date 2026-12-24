@@ -30,6 +30,7 @@ pub const NV_EXTERN: u8 = 2;
 pub const NV_UNSAFE: u8 = 3;
 pub const NV_THREAD: u8 = 4;
 pub const NV_PARAM_FROM: u8 = 5;
+pub const NV_IMPORT: u8 = 6;
 
 // The first refusal of naming fn decl x as a value (`arm`: as a `dispatch` arm target); `NV_NONE`
 // when it may be named.
@@ -37,6 +38,7 @@ pub fn first(sg: &sigs.Sigs, ds: &decls.Decls, lang: &traits.Lang, x: u32, arm: 
     let xu = x as usize;
     if is_drop_method(ds, lang.drop, x) { return NV_DROP; }
     if ds.flags.as_slice()[xu] & decls.F_EXTERN_EXPORT != 0 { return NV_EXTERN; }
+    if !arm && ds.flags.as_slice()[xu] & decls.F_EXTERN_IMPORT != 0 { return NV_IMPORT; }
     if !arm && sg.sflags.as_slice()[xu] & sigs.SF_UNSAFE != 0 { return NV_UNSAFE; }
     if x == lang.thread_join || x == lang.par_for || x == lang.par_for_mut { return NV_THREAD; }
     if !arm && sg.pfrom.row(xu).len() > 0 { return NV_PARAM_FROM; }
@@ -58,6 +60,6 @@ pub fn begin(d: &mut diag.Diags, r: u8, path: &[u8]) {
         d.begin(909, "");
         return;
     }
-    d.begin(807, if r == NV_EXTERN then "extern" else if r == NV_THREAD then "thread" else if r == NV_PARAM_FROM then "param-from" else "");
+    d.begin(807, if r == NV_EXTERN then "extern" else if r == NV_IMPORT then "import" else if r == NV_THREAD then "thread" else if r == NV_PARAM_FROM then "param-from" else "");
     d.arg("name", path);
 }

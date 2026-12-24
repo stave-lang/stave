@@ -153,6 +153,10 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user lld
           echo NL_ALL_LINKERS=1 >> "$GITHUB_ENV"
+      - if: matrix.step == 'stage1-guards'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+          echo UNSAFE_CORE_COUNT=1 >> "$GITHUB_ENV"
       - id: base
         if: github.event_name == 'pull_request'
         env:

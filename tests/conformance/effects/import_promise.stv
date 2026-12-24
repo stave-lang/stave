@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+unsafe("abs and labs of libc read no memory and are defined for every argument but the least") extern "C" {
+    fn labs(x: i64) -> i64 without(alloc, unsafe, io, lock, block);
+    fn strlen(p: *const u8) -> usize without(alloc, io, lock, block);
+}
+
+fn dist(a: i64, b: i64) -> i64 without(alloc, unsafe, io) {
+    return labs(a -% b);
+}
+
+fn len(p: *const u8) -> usize {
+    return unsafe("the caller gives a NUL-terminated string") strlen(p);
+}
+
+fn main() {}

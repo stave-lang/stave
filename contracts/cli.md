@@ -18,9 +18,9 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
 | `stave ir check\|fmt\|elide\|opt\|build FILE ...`, `stave ir emit [ROOT] ...` | Load, check, reprint, elide, optimize, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
 | `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics human\|json]` | Apply the `exact` fixes of the diagnostics (and, with `--suggest`, of the suggestions) and format the files they change |
+| `stave unsafe-report [--json] [--std] [--table FILE] [PATH..]` | List every `unsafe` marker with its text, the safe fns that trust their caller, and with `--table` the sums per primitive of [tables/unsafe-core.toml](tables/unsafe-core.toml) |
 | `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
 | `-V` / `--version` | Only as the first argument (anywhere else it is an unknown/unsupported flag, exit 2); arguments after it are ignored, though a non-UTF-8 argument is still exit 2. Prints `stave <version>\n` on stdout, exit 0, nothing on stderr (`<version>` comes from `compiler/src/generated/version.stv`, written by `gen` from root `Cargo.toml`) |
-| `stave unsafe-report [PKG_DIR] [--json]` | Planned: list the unsafe inventory |
 | `stave caps-report [PKG_DIR] [--json]` | Planned: per package, the OS capability classes its code can reach |
 | `stave bounds-report [PKG_DIR] [--target T] [--json]` | Planned: every bounds check kept in release code, with the reason |
 | `stave lowering --target T [--op OP]` | Planned: print the lowering-class table |
@@ -324,6 +324,51 @@ Outputs and statuses of the code-generating commands:
   `std`, `runtime`), then the same for `compiler/betool` (with `be`, `obj`, `x64`, `ptx`, `a64`) and
   `tools/ci-step/dup-baseline-be.txt`; `STAVE_BLESS=1` writes the baselines instead.
 
+- `stave unsafe-report [--json] [--std] [--table FILE] [PATH..]`: lists the `unsafe` markers of
+  source files. It reads text with the compiler's lexer and checks nothing: no package, no types,
+  no imports. A `PATH` is a file or a folder (default `.`), searched for `.stv` files; hidden names
+  and symbolic links are skipped. `--std` adds `std/` and the runtimes of the library, named from
+  its root (`std/vec.stv`). Files are in path order, markers in source order, and a file counts
+  once.
+
+  Each marker is one line: `<file>:<line>:<col>: <kind> in <fn> [<primitive>]: "<text>"`, the text
+  as the source writes it. `<kind>` is `block`, `expr`, `fn`, `impl`, `trait`, or `extern`; a marker
+  on an item names the item (`fn S.m`, `impl for S`), and `[..]` needs `--table`. Then the safe fns
+  that trust their caller, `<file>:<line>: <fn>: <how>, line <n>`, one line per parameter:
+  - `text`: the text of a marker in the body names the caller, or `this fn's obligation`;
+  - `pointer <param>`: a parameter whose type holds a raw pointer, and a marker in the body;
+  - `number <param>`: an int parameter that becomes an address: it is the first term of a sum or a
+    product cast to a raw pointer inside a marker, in this fn, in a fn it is given to, or in a method
+    that reads it from a field;
+  - `index <param>`: an int parameter that is an offset or a length of `mem.add`, `mem.at`,
+    `mem.slice`, `mem.str_from` and their kin, or a later term of such a cast, inside a marker, in
+    this fn or in a fn it is given to, and nothing before it tests the number: no comparison, no
+    `requires`, no slice index, no `-` that traps;
+  - `<struct>.<name>: field`: no fn but a `pub` field with a raw pointer in a struct that is no view,
+    which any code can set.
+
+  This is a search in the text, not a proof: no line means that nothing was found. It resolves a
+  `type` only in its own file, takes any comparison for the right one, and does not follow a number
+  through a tuple, an enum, a slice, an int field that is an index, the result of most calls, or a
+  fn of a file without `unsafe`.
+  The last line counts the markers, the different texts, the lines (a block counts its lines, every
+  other marker one), and the files.
+
+  `--table FILE` sorts each marker into a primitive of a table like
+  [tables/unsafe-core.toml](tables/unsafe-core.toml): the one whose name and a colon start the text,
+  else the one that lists the file (a name ending in `/` lists a folder, and the longest name wins),
+  else, when several do, the one whose `default` names the file or `<file>:<kind>`. A marker with no
+  primitive shows `[? <reason>]`. A name before a colon that is no primitive is such a reason,
+  unless `words` of the table lists it. One row per primitive follows: its markers, its number in
+  the table, different texts, lines, the lines of code of its `core` files, and its side.
+
+  `--json`: one object, `{"markers":[{"file","line","col","kind","fn","lines","primitive",
+  "problem","text"}],"trusting":[{"file","line","fn","how","param","at"}],"primitives":[{"name",
+  "sites","limit","texts","lines","core","outside"}],"total":{"sites","texts","lines","core",
+  "files"}}`, one array element per line; `primitive`, `problem`, and `param` only when there is one.
+  Exit 0; 1 when a file has a lexical error (named on stderr; its markers may be wrong); 2 for a bad
+  flag, a file that cannot be read, or a table that cannot be read.
+
 - `stave explain EXXXX [--json]`: prints the entry of a code from the registry tables
   (`compiler/src/generated/diag_templates.stv`, built from [diagnostics.toml](diagnostics.toml)); it
   reads no package and needs no library. stdout: `<code>: <severity> (<area>)`, `rule: <rule>`,
@@ -451,8 +496,6 @@ a `cbr` whose condition, a compare of two int operands that fold to constants, n
 
 Planned commands (exit codes as above):
 
-- `stave unsafe-report [PKG_DIR] [--json]`: list unsafe inventory (human `<file>:<line>:<col>:
-  <kind> in <fn>: "<obligation>"`, JSON objects, canonical order).
 - `stave grammar [--format ebnf|lark|gbnf]`: print grammar generated by `tools/ll1gen` from
   `contracts/grammar.ebnf`.
 - `stave caps-report [PKG_DIR] [--json]`: reachable OS capability classes per package (`fs mem

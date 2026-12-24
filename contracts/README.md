@@ -11,6 +11,7 @@ Machine-read and cross-compiler contracts for Stave. This is the only copy: tool
 | `diagnostic-codes.md` | the one diagnostic registry, human table (E0001–E13xx) |
 | `diagnostics.toml` | the same registry, machine-readable: message, label, fix templates (read by `tools/diaggen`) |
 | `parse-errors.md` | when E0011–E0014 and the Rust forms E0019–E0028 replace E0004; the E0004 expected set and found token (both parsers) |
+| `tables/unsafe-core.toml` | the primitives that `unsafe` markers belong to: contract, files, number of sites, what each rests on; the known safe fns that trust their caller; the cost numbers. Read by `stave unsafe-report --table` and the `unsafe-core` section of `stage1-guards` |
 | `suggestions.md` | the suggestion classes (E15xx): the fact each one needs, its edit, and what the edit keeps |
 | `conformance-annotations.md` | `//~` / `#~` test annotations read by `stave test` |
 | `diagnostics.schema.json` | JSON diagnostics, timings, and the `gpu-sm86` parallelism report |

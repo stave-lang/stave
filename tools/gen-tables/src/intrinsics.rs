@@ -28,6 +28,10 @@ struct Entry {
     params: Option<Vec<String>>,
     #[serde(default)]
     ret: Option<String>,
+    #[serde(default)]
+    safe: bool,
+    #[serde(default)]
+    why: Option<String>,
 }
 
 fn ity(name: &str) -> Result<usize, String> {
@@ -54,6 +58,11 @@ fn parse(text: &str) -> Result<RawTable, String> {
         }
         if e.params.is_some() != e.ret.is_some() {
             return Err(format!("{TABLE}: `{n}` has one of `params` and `ret` without the other"));
+        }
+        if e.safe != e.why.as_ref().is_some_and(|w| !w.trim().is_empty()) {
+            return Err(format!(
+                "{TABLE}: `{n}` has one of `safe = true` and its reason `why` without the other"
+            ));
         }
         arch(&e.arch)?;
         for p in e.params.iter().flatten() {
@@ -148,6 +157,8 @@ fn emit_stave(t: &RawTable) -> Result<String, String> {
     array(&mut o, "INTR_RET", "u8", &rets);
     array(&mut o, "INTR_PARAM_OFF", "u32", &poff);
     array(&mut o, "INTR_PARAM", "u8", &params);
+    let safe: Vec<String> = t.intrinsic.iter().map(|e| u8::from(e.safe).to_string()).collect();
+    array(&mut o, "INTR_SAFE", "u8", &safe);
     Ok(o)
 }
 
@@ -188,5 +199,19 @@ params = []
 ret = "unit"
 "#;
         assert!(parse(bad_arch).unwrap_err().contains("unknown arch `mips`"));
+    }
+
+    #[test]
+    fn a_safe_row_states_its_reason() {
+        let row = |extra: &str| {
+            format!(
+                "[[intrinsic]]\nname = \"a\"\nkind = \"A\"\narch = \"both\"\nparams = []\nret = \"unit\"\n{extra}"
+            )
+        };
+        assert!(parse(&row("safe = true\nwhy = \"a constant\"\n")).is_ok());
+        assert!(parse(&row("")).is_ok());
+        for bad in ["safe = true\n", "why = \"a constant\"\n", "safe = true\nwhy = \" \"\n"] {
+            assert!(parse(&row(bad)).unwrap_err().contains("without the other"));
+        }
     }
 }

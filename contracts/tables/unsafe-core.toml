@@ -1,0 +1,555 @@
+words = ["intrinsic"]
+
+[[primitive]]
+name = "slots"
+contract = "The slots below len hold a value, and the slots from len to cap hold none."
+files = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
+default = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
+core = ["std/arena.stv", "std/soa.stv", "std/vec.stv"]
+sites = 94
+lines = 143
+outside = false
+basis = "lean"
+theorems = [
+    "Buffers/ArenaParts.takeN_accepts",
+    "Buffers/ArenaParts.takeN_refuses",
+    "Buffers/Columns.columns_ok",
+    "Buffers/Copy.extend_ok",
+    "Buffers/Grow.growTo_ok",
+    "Buffers/Grow.reserve_ok",
+    "Buffers/Many.splitMany_ok",
+    "Buffers/Ops.pop_full",
+    "Buffers/Ops.push_full",
+    "Buffers/Parts.split_ok",
+]
+assumes = []
+
+[[primitive]]
+name = "hash"
+contract = "Slot i of a hash table holds an entry exactly when its hash is not 0, and the first len entries of a tree node hold values."
+files = ["std/map.stv"]
+default = ["std/map.stv"]
+core = ["std/map.stv"]
+sites = 66
+lines = 93
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[[primitive]]
+name = "view"
+contract = "A view covers live bytes of the thing it borrows, and only bytes that are valid for its type."
+files = [
+    "std/fmt.stv",
+    "std/hash.stv",
+    "std/mem.stv",
+    "std/path.stv",
+    "std/slice.stv",
+    "std/string.stv",
+]
+default = ["std/mem.stv", "std/slice.stv"]
+core = []
+sites = 74
+lines = 80
+outside = false
+basis = "assumption"
+theorems = []
+assumes = [
+    "A slice or str reference is its data pointer and its length.",
+    "Ints and floats have no padding, and each of their bit patterns is a value.",
+]
+
+[[primitive]]
+name = "cell"
+contract = "No reference to the value of a cell exists, and one thread at a time uses it."
+files = ["std/atomic.stv", "std/cell.stv"]
+default = ["std/atomic.stv"]
+core = ["std/cell.stv"]
+sites = 12
+lines = 12
+outside = false
+basis = "assumption"
+theorems = []
+assumes = ["A cell has the layout of its value."]
+
+[[primitive]]
+name = "atomic"
+contract = "The value is touched only by atomic steps."
+files = ["runtime/atomic.stv", "runtime-wasm/atomic.stv"]
+default = ["runtime/atomic.stv", "runtime-wasm/atomic.stv"]
+core = []
+sites = 56
+lines = 56
+outside = false
+basis = "assumption"
+theorems = []
+assumes = [
+    "An atomic access is one step, and all threads see the steps on one word in one order.",
+]
+
+[[primitive]]
+name = "lock"
+contract = "The value is reached only through a guard, and one guard lives at a time."
+files = ["runtime-wasm/host.stv", "std/sync.stv"]
+default = ["runtime-wasm/host.stv", "std/sync.stv"]
+core = ["std/sync.stv"]
+sites = 40
+lines = 49
+outside = false
+basis = "lean"
+theorems = ["Threads/Futex.futex_never_races", "Threads/Lock.locked_never_races"]
+assumes = ["The kernel compares a futex word and never writes it."]
+
+[[primitive]]
+name = "blocks"
+contract = "A free block is in one list, once, and a block in use is in none."
+files = ["runtime/alloc.stv", "runtime-wasm/alloc.stv"]
+default = ["runtime/alloc.stv"]
+core = ["runtime/alloc.stv", "runtime-wasm/alloc.stv"]
+sites = 221
+lines = 384
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[[primitive]]
+name = "thread"
+contract = "What a thread borrows lives until its join, and the join happens once."
+files = [
+    "runtime/errtrace.stv",
+    "runtime/state.stv",
+    "runtime/thread.stv",
+    "runtime-wasm/errtrace.stv",
+    "runtime-wasm/state.stv",
+    "runtime-wasm/thread.stv",
+    "std/thread.stv",
+]
+default = [
+    "runtime/state.stv",
+    "runtime/thread.stv",
+    "runtime-wasm/errtrace.stv",
+    "runtime-wasm/state.stv",
+]
+core = ["runtime/thread.stv", "std/thread.stv"]
+sites = 120
+lines = 199
+outside = false
+basis = "lean"
+theorems = [
+    "Threads/ParFor.par_for_is_the_loop",
+    "Threads/ParFor.par_for_never_races",
+    "Threads/Scope.scope_never_races",
+]
+assumes = [
+    "A started thread runs its body once, on a stack of its own.",
+    "The thread pointer addresses the block of the calling thread.",
+    "The join of the C library returns only after the thread has ended.",
+    "That a value may go to another thread is the rule of Send and Sync in the language, which no model here covers.",
+]
+
+[[primitive]]
+name = "syscall"
+contract = "The kernel touches only the memory that the arguments lend it, and says how many bytes it wrote."
+files = [
+    "runtime/aarch64/sys.stv",
+    "runtime/hosted/x86_64/sys.stv",
+    "runtime/os.stv",
+    "runtime/x86_64/sys.stv",
+    "runtime-wasm/os.stv",
+    "std/io.stv",
+    "std/process.stv",
+]
+default = ["runtime/hosted/x86_64/sys.stv", "runtime/os.stv", "std/io.stv"]
+core = []
+sites = 243
+lines = 249
+outside = true
+basis = "assumption"
+theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
+assumes = ["The kernel keeps to its documented calls."]
+
+[[primitive]]
+name = "entry"
+contract = "The first stack of a process, its environment, and the CPU are as their documents say."
+files = [
+    "runtime/cpu.stv",
+    "runtime/start.stv",
+    "runtime/x86_64/cpu.stv",
+    "runtime-wasm/cpu.stv",
+    "runtime-wasm/start.stv",
+    "std/env.stv",
+]
+default = [
+    "runtime/cpu.stv",
+    "runtime/start.stv",
+    "runtime-wasm/cpu.stv",
+    "std/env.stv",
+]
+core = []
+sites = 70
+lines = 105
+outside = true
+basis = "assumption"
+theorems = []
+assumes = [
+    "The kernel or the host enters a program once, with the documented stack.",
+    "The processor has the instructions it reports.",
+]
+
+[[primitive]]
+name = "signal"
+contract = "The kernel calls the handler with its documented records, on the stack that was named for it."
+files = ["runtime/panic.stv"]
+default = ["runtime/panic.stv"]
+core = []
+sites = 67
+lines = 87
+outside = true
+basis = "assumption"
+theorems = []
+assumes = ["siginfo_t and ucontext_t are laid out as the kernel documents."]
+
+[[primitive]]
+name = "c-call"
+contract = "A C fn is called with its declared types and touches only what its arguments lend it."
+files = ["runtime/aarch64/dl.stv", "runtime/pthread.stv", "runtime/x86_64/dl.stv"]
+core = []
+sites = 33
+lines = 57
+outside = true
+basis = "assumption"
+theorems = []
+assumes = ["libc and the dynamic loader keep to their documented interface."]
+
+[[primitive]]
+name = "c-library"
+contract = "A C host calls the exports of a library with the declared types and keeps each lent block alive for the call."
+files = [
+    "runtime/ctx.stv",
+    "runtime/host.stv",
+    "runtime/lib/host.stv",
+    "runtime/lib/lib.stv",
+]
+default = [
+    "runtime/ctx.stv",
+    "runtime/host.stv",
+    "runtime/lib/host.stv",
+    "runtime/lib/lib.stv",
+]
+core = ["runtime/ctx.stv", "runtime/lib/host.stv"]
+sites = 142
+lines = 274
+outside = true
+basis = "assumption"
+theorems = []
+assumes = ["A host keeps to the header of the library."]
+
+[[primitive]]
+name = "tables"
+contract = "A table written by the compiler starts with its row count, and nobody writes it."
+files = ["runtime/config.stv", "runtime-wasm/panic.stv", "std/debug.stv"]
+default = ["runtime/config.stv", "runtime-wasm/panic.stv", "std/debug.stv"]
+core = []
+sites = 48
+lines = 68
+outside = false
+basis = "assumption"
+theorems = []
+assumes = ["The compiler writes each table with as many rows as its count says."]
+
+[[primitive]]
+name = "zero"
+contract = "All-zero bytes are a value of the type."
+files = ["std/mem.stv"]
+default = ["std/mem.stv:impl", "std/mem.stv:trait"]
+core = []
+sites = 19
+lines = 19
+outside = false
+basis = "assumption"
+theorems = []
+assumes = [
+    "The zero bit pattern is a value of each int and float, false, and the char NUL, and padding has no meaning.",
+]
+
+[[primitive]]
+name = "claim"
+contract = "A type is Send only if its value may move to another thread, and Sync only if threads may share it."
+files = ["std/core.stv"]
+core = []
+sites = 2
+lines = 2
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[[primitive]]
+name = "gpu"
+contract = "The driver and the device touch only the memory that a call names."
+files = ["runtime-wasm/gpu_driver.stv", "runtime-wasm/gpu_launch.stv"]
+core = []
+sites = 6
+lines = 6
+outside = true
+basis = "assumption"
+theorems = []
+assumes = ["The driver keeps to its documented calls."]
+
+[[primitive]]
+name = "compiler"
+contract = "Nobody has sorted these markers yet: each text is a promise of its own."
+files = ["compiler/"]
+core = []
+sites = 274
+lines = 622
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[[primitive]]
+name = "gpu-host"
+contract = "Nobody has sorted these markers yet: each text is a promise of its own."
+files = [
+    "runtime/gpu_driver.stv",
+    "runtime/gpu_launch.stv",
+    "runtime/gpu_module.stv",
+    "runtime/gpu_probe.stv",
+    "std/gpu.stv",
+]
+core = []
+sites = 261
+lines = 704
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[[primitive]]
+name = "gpu-device"
+contract = "Nobody has sorted these markers yet: each text is a promise of its own."
+files = ["runtime-gpu/"]
+core = []
+sites = 893
+lines = 1447
+outside = false
+basis = "author"
+theorems = []
+assumes = []
+
+[trusting]
+"compiler/gpu_front/src/pparse.stv" = [
+    "fill_node_kids index kb",
+    "fill_node_kids pointer dst",
+    "stitch_item pointer out_kind",
+    "stitch_item pointer out_size",
+    "stitch_item pointer out_tok",
+    "stitch_item pointer out_tok_end",
+]
+"compiler/gpu_opt/src/live.stv" = [
+    "emit_upward_use index pos",
+    "emit_upward_use number out_base",
+    "populate_fn_range index bool_sz",
+    "populate_fn_range number bf_base",
+    "populate_fn_range number br_base",
+    "populate_fn_range number rs_base",
+    "populate_fn_range number vd_base",
+    "populate_fn_range number vf_base",
+    "scan_frontier_chunk index pos_in",
+    "scan_frontier_chunk number out_base",
+    "scan_out_chunk index pos_in",
+    "scan_out_chunk number out_base",
+    "scan_pred_chunk index pos_in",
+    "scan_pred_chunk number out_base",
+    "scan_slots_chunk index pos_in",
+    "scan_slots_chunk number out_base",
+    "scan_use_chunk index pos_in",
+    "scan_use_chunk number out_base",
+]
+"compiler/prims/gpu/src/scc_condense.stv" = [
+    "raw_get_u32 index idx",
+    "raw_get_u32 number base",
+    "raw_get_u32 text",
+    "raw_set_u32 index idx",
+    "raw_set_u32 number base",
+    "raw_set_u32 text",
+    "sort_u32_asc_raw index off",
+    "sort_u32_asc_raw number base",
+    "sort_u32_by_key_raw index off",
+    "sort_u32_by_key_raw number base",
+]
+"compiler/prims/seq/src/par.stv" = ["Queue.take text"]
+"runtime-gpu/core/src/alloc_core.stv" = ["AllocCore.init number heap_base"]
+"runtime-gpu/gpu_driver.stv" = [
+    "mem_free number dptr",
+    "memcpy_dtoh number dst_host",
+    "memcpy_dtoh number src_dev",
+    "memcpy_dtoh_async number dst_host",
+    "memcpy_dtoh_async number src_dev",
+    "memcpy_htod number dst_dev",
+    "memcpy_htod number src_host",
+    "memcpy_htod_async number dst_dev",
+    "memcpy_htod_async number src_host",
+    "memset_d8 number dst_dev",
+]
+"runtime-gpu/gpu_launch.stv" = [
+    "free_error_record number dptr",
+    "read_error_record number dptr",
+    "reset_error_record number dptr",
+]
+"runtime-gpu/shim/src/mem.stv" = ["StagingBuffer.alloc index size"]
+"runtime-gpu/shim/src/ops_fs.stv" = [
+    "dispatch_fs_worker number slot_addr",
+    "handle_close number slot_addr",
+    "handle_fd_sync number slot_addr",
+    "handle_fstat number slot_addr",
+    "handle_ftruncate number slot_addr",
+    "handle_getdents number slot_addr",
+    "handle_lock number slot_addr",
+    "handle_lseek number slot_addr",
+    "handle_open number slot_addr",
+    "handle_path_op number slot_addr",
+    "handle_read_like number slot_addr",
+    "handle_rename number slot_addr",
+    "handle_write_like number slot_addr",
+    "is_blocking_fs_op number slot_addr",
+]
+"runtime-gpu/shim/src/ops_heap.stv" = ["dispatch_heap number slot_addr"]
+"runtime-gpu/shim/src/ops_jit.stv" = ["dispatch_jit number slot_addr"]
+"runtime-gpu/shim/src/ops_proc.stv" = [
+    "dispatch_proc number slot_addr",
+    "handle_clock number slot_addr",
+    "handle_getrandom number slot_addr",
+    "handle_mem_info number slot_addr",
+    "handle_panic_sink number slot_addr",
+    "handle_table_read number slot_addr",
+]
+"runtime-gpu/shim/src/ops_sock.stv" = [
+    "dispatch_sock number slot_addr",
+    "handle_accept number slot_addr",
+    "handle_listen_unix number slot_addr",
+    "handle_peer_uid number slot_addr",
+    "handle_poll number slot_addr",
+    "handle_recv number slot_addr",
+    "handle_send number slot_addr",
+]
+"runtime-gpu/shim/src/poller.stv" = [
+    "dispatch_fast_op number req_addr",
+    "extract_panic_details number req_addr",
+    "op_needs_worker number req_addr",
+]
+"runtime-gpu/state.stv" = ["get text"]
+"runtime-gpu/tests/src/test_queue.stv" = [
+    "cpu_cas32 number addr",
+    "cpu_cas64 number addr",
+    "cpu_load64 number addr",
+    "cpu_store32 number addr",
+    "cpu_store64 number addr",
+    "run_test_task pointer t",
+]
+"runtime-gpu/thread.stv" = [
+    "q_cas32 number addr",
+    "q_cas64 number addr",
+    "q_load64 number addr",
+    "q_store32 number addr",
+    "q_store64 number addr",
+    "run_task pointer t",
+]
+"runtime/alloc.stv" = ["small_alloc_shared pointer b"]
+"runtime/gpu_driver.stv" = [
+    "memcpy_dtoh text",
+    "memcpy_dtoh_async text",
+    "memcpy_htod text",
+    "memcpy_htod_async text",
+    "memset_d8 text",
+]
+"runtime/gpu_launch.stv" = [
+    "free_error_record number dptr",
+    "read_error_record number dptr",
+    "reset_error_record number dptr",
+]
+"runtime/gpu_module.stv" = ["resolve_func_log pointer desc", "site_at pointer desc"]
+"runtime/gpu_probe.stv" = ["env_matches_visible_devices number entry"]
+"runtime/lib/host.stv" = ["get text", "text_of pointer r"]
+"runtime/state.stv" = ["get text"]
+"std/gpu.stv" = [
+    "Device.alloc_raw number host_ptr",
+    "Stream.async_copy number dptr",
+    "Stream.async_copy number host_ptr",
+    "retire_dropped_seq pointer inner",
+    "stream_release pointer inner",
+    "stream_retain pointer inner",
+    "string_from_raw number ptr",
+]
+"std/map.stv" = [
+    "BTreeMap.replace_entry_val pointer n",
+    "HashMap.entry_ptr text",
+    "HashMap.entry_ptr_mut index i",
+    "HashMap.entry_ptr_mut text",
+    "HashMap.hash_at index i",
+    "HashMap.replace_val index idx",
+    "HashMap.set_hash index i",
+    "HashMap.try_rehash index new_cap",
+    "HashMap.write_slot index idx",
+    "alloc_insert_nodes pointer path_nodes",
+    "alloc_insert_nodes pointer spares",
+    "free_table pointer buf",
+    "move_children index count",
+    "move_children index d0",
+    "move_children index s0",
+    "move_entries index count",
+    "move_entries index d0",
+    "move_entries index s0",
+    "move_entry index di",
+    "move_entry index si",
+    "move_entry pointer dst",
+    "move_entry pointer src",
+    "node_child index i",
+    "node_child pointer n",
+    "node_is_leaf pointer n",
+    "node_len pointer n",
+    "node_search pointer n",
+    "node_search_with pointer n",
+    "set_node_child index i",
+    "set_node_child pointer c",
+    "set_node_child pointer n",
+    "set_node_len pointer n",
+    "shift_children_left index count",
+    "shift_children_left index from_idx",
+    "shift_children_right index from_idx",
+    "shift_entries_left index count",
+    "shift_entries_left index from_idx",
+    "shift_entries_right index from_idx",
+    "split_node pointer carry_r",
+    "split_node pointer n",
+    "split_node pointer right",
+    "write_entry index i",
+    "write_entry pointer n",
+]
+"std/slice.stv" = ["swap_at text"]
+
+[known_paths]
+absent = []
+runtime-gpu = ["runtime.gpu.start.entry"]
+runtime-wasm = [
+    "runtime.panic.stave_last_panic_len",
+    "runtime.panic.stave_last_panic_ptr",
+    "runtime.start.entry_wasm",
+]
+
+[cost]
+bodies_percent = 0
+instructions_percent = 0.5
+
+[cost.bodies]
+empty = 636
+map = 793
+par = 713
+print = 642
+sort = 716
+
+[cost.instructions]
+print = 500538432

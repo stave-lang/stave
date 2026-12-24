@@ -17,6 +17,10 @@ aarch64-linux/debug/tests/conformance/_selftest/pkg_run/ emit
 aarch64-linux/debug/tests/conformance/_selftest/pos_plain.stv/ emit
 aarch64-linux/debug/tests/conformance/_selftest/run_directives.stv/ emit
 aarch64-linux/debug/tests/conformance/_selftest/run_target.stv/ emit
+aarch64-linux/debug/tests/conformance/borrow/idle_marker.stv/ emit
+aarch64-linux/debug/tests/conformance/borrow/place_address.stv/ emit
+aarch64-linux/debug/tests/conformance/borrow/place_address_bounds.stv/ emit
+aarch64-linux/debug/tests/conformance/borrow/place_address_const.stv/ emit
 aarch64-linux/debug/tests/conformance/borrow/pos_arm_coerce_reborrow.stv/ emit
 aarch64-linux/debug/tests/conformance/borrow/pos_cast_mut_chain.stv/ emit
 aarch64-linux/debug/tests/conformance/borrow/pos_cast_mut_place.stv/ emit
@@ -170,6 +174,7 @@ aarch64-linux/debug/tests/conformance/effects/fn_value_writes/op_param_stack_rhs
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ emit
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ emit
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ emit
+aarch64-linux/debug/tests/conformance/effects/import_promise.stv/ emit
 aarch64-linux/debug/tests/conformance/effects/io_ok.stv/ emit
 aarch64-linux/debug/tests/conformance/effects/lock_ok.stv/ emit
 aarch64-linux/debug/tests/conformance/effects/park_ok.stv/ emit
@@ -869,6 +874,8 @@ aarch64-linux/release/bench/simd/histogram/ emit
 aarch64-linux/release/bench/simd/minmax/ emit
 aarch64-linux/release/tests/conformance/_selftest/pos_plain.stv/ emit
 aarch64-linux/release/tests/conformance/_selftest/run_target.stv/ emit
+aarch64-linux/release/tests/conformance/borrow/place_address.stv/ emit
+aarch64-linux/release/tests/conformance/borrow/place_address_const.stv/ emit
 aarch64-linux/release/tests/conformance/borrow/pos_coerce_reborrow_forms.stv/ emit
 aarch64-linux/release/tests/conformance/borrow/pos_discard_place.stv/ emit
 aarch64-linux/release/tests/conformance/borrow/pos_for_by_value.stv/ emit
@@ -1091,6 +1098,10 @@ x86_64-linux/debug/tests/conformance/_selftest/pkg_run/ emit ir.stack
 x86_64-linux/debug/tests/conformance/_selftest/pos_plain.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/_selftest/run_directives.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/_selftest/run_target.stv/ emit ir.stack
+x86_64-linux/debug/tests/conformance/borrow/idle_marker.stv/ emit ir.stack
+x86_64-linux/debug/tests/conformance/borrow/place_address.stv/ emit ir.stack
+x86_64-linux/debug/tests/conformance/borrow/place_address_bounds.stv/ emit ir.stack
+x86_64-linux/debug/tests/conformance/borrow/place_address_const.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/borrow/pos_arm_coerce_reborrow.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/borrow/pos_cast_mut_chain.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/borrow/pos_cast_mut_place.stv/ emit ir.stack
@@ -1240,6 +1251,7 @@ x86_64-linux/debug/tests/conformance/effects/fn_value_writes/op_param_stack_rhs.
 x86_64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ emit ir.stack
+x86_64-linux/debug/tests/conformance/effects/import_promise.stv/ emit
 x86_64-linux/debug/tests/conformance/effects/io_ok.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/effects/lock_ok.stv/ emit ir.stack
 x86_64-linux/debug/tests/conformance/effects/park_ok.stv/ emit
@@ -1951,6 +1963,10 @@ x86_64-linux/release/tests/conformance/_selftest/pkg_run/ opt.stack
 x86_64-linux/release/tests/conformance/_selftest/pos_plain.stv/ emit opt.stack
 x86_64-linux/release/tests/conformance/_selftest/run_directives.stv/ opt.stack
 x86_64-linux/release/tests/conformance/_selftest/run_target.stv/ emit opt.stack
+x86_64-linux/release/tests/conformance/borrow/idle_marker.stv/ opt.stack
+x86_64-linux/release/tests/conformance/borrow/place_address.stv/ emit opt.stack
+x86_64-linux/release/tests/conformance/borrow/place_address_bounds.stv/ opt.stack
+x86_64-linux/release/tests/conformance/borrow/place_address_const.stv/ emit opt.stack
 x86_64-linux/release/tests/conformance/borrow/pos_arm_coerce_reborrow.stv/ opt.stack
 x86_64-linux/release/tests/conformance/borrow/pos_cast_mut_chain.stv/ opt.stack
 x86_64-linux/release/tests/conformance/borrow/pos_cast_mut_place.stv/ opt.stack
@@ -2098,6 +2114,7 @@ x86_64-linux/release/tests/conformance/effects/fn_value_writes/op_param_stack_rh
 x86_64-linux/release/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ opt.stack
 x86_64-linux/release/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ opt.stack
 x86_64-linux/release/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ opt.stack
+x86_64-linux/release/tests/conformance/effects/import_promise.stv/ opt.stack
 x86_64-linux/release/tests/conformance/effects/io_ok.stv/ opt.stack
 x86_64-linux/release/tests/conformance/effects/lock_ok.stv/ opt.stack
 x86_64-linux/release/tests/conformance/effects/question_all_ok.stv/ emit opt.stack
