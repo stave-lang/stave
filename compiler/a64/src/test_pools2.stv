@@ -269,7 +269,7 @@ test fn hoisted_regs_excluded_from_cache() {
         "b1(%2: t0, %3: t2):",
         "  %4 = add.wrap t0 %2 0xff51afd7ed558ccd",
         "  %5 = xor t0 %4 0xc4ceb9fe1a85ec53",
-        "  %6 = mul t2 %3 3.141592653589793",
+        "  %6 = mul t2 %3 0x400921fb54442d18",
         "  %7 = lt t1 %5 1000",
         "  cbr %7 b1(%5, %6) b2(%5, %6)",
         "b2(%8: t0, %9: t2):",
@@ -339,7 +339,7 @@ fn build_cold_call_module() -> model.Module {
     bytes.push_str(&mut txt, "b2(%10: t0):\n  ret %10\n}\n");
     bytes.push_str(&mut txt, "fn @4 t.fmod_cold(t0, t1, t2) -> t0 {\n");
     bytes.push_str(&mut txt, "b0(%0: t0, %1: t1, %2: t2):\n");
-    bytes.push_str(&mut txt, "  %3 = rem t1 %1 3.0\n");
+    bytes.push_str(&mut txt, "  %3 = rem t1 %1 0x4008000000000000\n");
     bytes.push_str(&mut txt, "  br b1(%0, 0)\n");
     bytes.push_str(&mut txt, "b1(%4: t0, %5: t0):\n");
     bytes.push_str(&mut txt, "  %6 = vec.reduce_add_wrap t0 %2\n");
@@ -383,7 +383,8 @@ test fn cross_save_vec_fmod_ind_ccall_and_fparam() {
     debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, 0, bl0) == 1, "one str q before first call");
     debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, bl0 + 1, bl1) == 0, "dedup skips second str q");
     debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rv, bl0 + 1, bl1) >= 1, "ldr q after first call");
-    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rv, bl1 + 1, u3.words.len()) >= 1, "ldr q after second call");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rv, bl1 + 1, u3.words.len()) == 1, "single ldr q after second call and none in loop");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, bl1 + 1, u3.words.len()) == 0, "zero str q in hot call-free loop");
 
     let u4 = run_unit(&mod_ir, 4);
     let rvf = u4.an.reg_of(2);
