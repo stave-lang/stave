@@ -6522,7 +6522,6 @@ pub fn emit_fma_body(is64: bool, out: &mut vec.Vec<u8>) {
     if is64 { g.f64c(0); } else { g.f32c(0); }
     g.els();
 
-    // Re-normalize `(phi, plo)` so bit 62 of `phi` is the leading 1.
     g.lget(phi);
     g.i64c(0);
     g.op(isel.OP_I64_EQ);
@@ -6535,6 +6534,23 @@ pub fn emit_fma_body(is64: bool, out: &mut vec.Vec<u8>) {
     g.i32c(64);
     g.op(isel.OP_I32_SUB);
     g.lset(rexp);
+    g.lget(phi);
+    g.i64c(0);
+    g.op(isel.OP_I64_LT_S);
+    g.begin_if(abi.VT_VOID);
+    g.lget(phi);
+    g.i64c(63);
+    g.op(isel.OP_I64_SHL);
+    g.lset(plo);
+    g.lget(phi);
+    g.i64c(1);
+    g.op(isel.OP_I64_SHR_U);
+    g.lset(phi);
+    g.lget(rexp);
+    g.i32c(1);
+    g.op(isel.OP_I32_ADD);
+    g.lset(rexp);
+    g.end();
     g.end();
     g.lget(phi);
     g.op(isel.OP_I64_CLZ);

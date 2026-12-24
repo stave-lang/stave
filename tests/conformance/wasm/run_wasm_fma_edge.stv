@@ -1,0 +1,36 @@
+//~ EXIT 0
+import std.debug;
+import std.mem;
+
+fn f64b(b: u64) -> f64 {
+    return mem.f64_from_bits(b);
+}
+
+fn b64(x: f64) -> u64 {
+    return mem.f64_bits(x);
+}
+
+fn check_case(au: u64, bu: u64, cu: u64, want: u64, msg: &str) {
+    let a = f64b(au);
+    let b = f64b(bu);
+    let c = f64b(cu);
+    debug.assert(b64(a.fma(b, c)) == want, msg);
+    debug.assert(b64(b.fma(a, c)) == want, msg);
+    let aa: [f64; 2] = [a, b];
+    let bb: [f64; 2] = [b, a];
+    let va = f64x2.load(&aa, 0);
+    let vb = f64x2.load(&bb, 0);
+    let vc = f64x2.splat(c);
+    let vr = va.fma(vb, vc);
+    debug.assert(b64(vr.extract::<0>()) == want, msg);
+    debug.assert(b64(vr.extract::<1>()) == want, msg);
+}
+
+fn main() {
+    check_case(0x3ffc_260f_7b37_5698, 0x3ff2_306b_16f7_f564, 0xc000_0000_0000_0000, 0x3c11_56d0_952d_8000, "f64 fma cancel plo msb");
+    check_case(0x3ffc_260f_7b37_5698, 0xbff2_306b_16f7_f564, 0x4000_0000_0000_0000, 0xbc11_56d0_952d_8000, "f64 fma negative cancel plo msb");
+    check_case(0x3fff_ffff_ffd2_be10, 0x3ff0_0000_0016_a0f8, 0xc000_0000_0000_0000, 0xbc10_007e_b782_0000, "f64 fma c larger cancel plo msb");
+    check_case(0x03ec_260f_7b37_5698, 0x3ff2_306b_16f7_f564, 0x83f0_0000_0000_0000, 0x0008_ab68_4a96_c000, "f64 fma subnormal boundary");
+    check_case(0x03dc_260f_7b37_5698, 0x3ff2_306b_16f7_f564, 0x83e0_0000_0000_0000, 0x0004_55b4_254b_6000, "f64 fma subnormal result");
+    check_case(0x00ac_260f_7b37_5698, 0x3ff2_306b_16f7_f564, 0x80b0_0000_0000_0000, 0x0000_0000_0000_0001, "f64 fma tiny subnormal");
+}
