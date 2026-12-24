@@ -170,14 +170,22 @@ fn scan_body(body: &[u8]) -> Scan {
     };
     let mut prev_op: u8 = 0xff;
     let mut prev2_op: u8 = 0xff;
+    let mut prev3_op: u8 = 0xff;
     let mut prev_i32: i32 = 0;
     let mut prev_i64: i64 = 0;
     let mut sp_local: u32 = 0xffff_ffff;
     let mut prev_local: u32 = 0xffff_ffff;
+    let mut prev2_local: u32 = 0xffff_ffff;
+    let mut prev_global: u32 = 0xffff_ffff;
+    let mut prev2_global: u32 = 0xffff_ffff;
+    let mut prev3_global: u32 = 0xffff_ffff;
+    let mut pending_sp_off = false;
+    let mut pending_off: u32 = 0;
     while p < body.len() {
         let op = body[p];
         p = p + 1;
         let mut cur_local: u32 = 0xffff_ffff;
+        let mut cur_global: u32 = 0xffff_ffff;
         let mut cur_i32: i32 = 0;
         let mut cur_i64: i64 = 0;
         if op == isel.OP_UNREACHABLE {
@@ -186,22 +194,29 @@ fn scan_body(body: &[u8]) -> Scan {
             sc.n_if = sc.n_if + 1;
             let bt = body[p];
             p = p + 1;
-            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { test_wasm.skip_leb(body, &mut p); }
+            if (bt & 0x80) != 0 { test_wasm.skip_leb(body, &mut p); }
         } else if op == isel.OP_BLOCK || op == isel.OP_LOOP {
             let bt = body[p];
             p = p + 1;
-            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { test_wasm.skip_leb(body, &mut p); }
-        } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_CALL || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
+            if (bt & 0x80) != 0 { test_wasm.skip_leb(body, &mut p); }
+        } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_CALL || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
             test_wasm.skip_leb(body, &mut p);
+        } else if op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET {
+            cur_global = test_wasm.read_uleb(body, &mut p) as% u32;
         } else if op == isel.OP_LOCAL_GET {
             cur_local = test_wasm.read_uleb(body, &mut p) as% u32;
         } else if op == isel.OP_LOCAL_SET {
-            let l = test_wasm.read_uleb(body, &mut p) as% u32;
-            if prev_op == isel.OP_GLOBAL_GET && sp_local == 0xffff_ffff {
-                sp_local = l;
+            test_wasm.skip_leb(body, &mut p);
+            if sp_local != 0xffff_ffff && prev_op == isel.OP_LOCAL_GET && prev_local == sp_local {
+                sc.sp_offs.push(0);
             }
         } else if op == isel.OP_LOCAL_TEE {
-            test_wasm.skip_leb(body, &mut p);
+            let l = test_wasm.read_uleb(body, &mut p) as% u32;
+            if sp_local == 0xffff_ffff && prev3_op == isel.OP_GLOBAL_GET && prev3_global == 0 && prev2_op == isel.OP_I32_CONST && prev_op == isel.OP_I32_SUB {
+                sp_local = l;
+            } else if sp_local != 0xffff_ffff && prev_op == isel.OP_LOCAL_GET && prev_local == sp_local {
+                sc.sp_offs.push(0);
+            }
         } else if op == isel.OP_BR_TABLE {
             let n = test_wasm.read_uleb(body, &mut p) as usize;
             for _ in 0..n + 1 { test_wasm.skip_leb(body, &mut p); }
@@ -221,9 +236,6 @@ fn scan_body(body: &[u8]) -> Scan {
             p = p + 8;
         } else if op == isel.OP_I32_ADD {
             sc.n_i32_add = sc.n_i32_add + 1;
-            if prev2_op == isel.OP_LOCAL_GET && prev_local == sp_local && prev_op == isel.OP_I32_CONST {
-                sc.sp_offs.push(prev_i32 as% u32);
-            }
         } else if op == isel.OP_I32_AND {
             sc.n_i32_and = sc.n_i32_and + 1;
             if prev_op == isel.OP_I32_CONST {
@@ -254,11 +266,29 @@ fn scan_body(body: &[u8]) -> Scan {
                 p = p + 1;
             }
         }
+        if pending_sp_off {
+            if !(op == isel.OP_GLOBAL_SET && cur_global == 0) {
+                sc.sp_offs.push(pending_off);
+            }
+            pending_sp_off = false;
+        }
+        if op == isel.OP_I32_ADD && sp_local != 0xffff_ffff && prev2_op == isel.OP_LOCAL_GET && prev2_local == sp_local && prev_op == isel.OP_I32_CONST {
+            pending_sp_off = true;
+            pending_off = prev_i32 as% u32;
+        }
+        prev3_op = prev2_op;
         prev2_op = prev_op;
         prev_op = op;
+        prev3_global = prev2_global;
+        prev2_global = prev_global;
+        prev_global = cur_global;
+        prev2_local = prev_local;
         prev_local = cur_local;
         prev_i32 = cur_i32;
         prev_i64 = cur_i64;
+    }
+    if pending_sp_off {
+        sc.sp_offs.push(pending_off);
     }
     debug.assert(p == body.len(), "decoded full body");
     return sc;
@@ -296,12 +326,12 @@ test fn narrow64_scratch_offsets_disjoint() {
         let _ = op;
         let wasm = emit_ir_opts(&lines, 8, false);
         let sc = scan_body(body_named(wasm.as_slice(), "app.nar").as_slice());
-        debug.assert(sc.sp_offs.len() >= 3, "narrow64 computes three scratch addresses");
-        let a = sc.sp_offs.as_slice()[sc.sp_offs.len() - 3];
-        let b = sc.sp_offs.as_slice()[sc.sp_offs.len() - 2];
-        let d = sc.sp_offs.as_slice()[sc.sp_offs.len() - 1];
-        debug.assert(a != b && a != d && b != d, "narrow64 operand and result scratch slots are disjoint");
-        debug.assert(a + 16 <= b && b + 16 <= d, "narrow64 scratch slots do not overlap");
+        debug.assert(sc.sp_offs.len() == 3, "narrow64 computes three scratch addresses");
+        let a = sc.sp_offs.as_slice()[0];
+        let b = sc.sp_offs.as_slice()[1];
+        let d = sc.sp_offs.as_slice()[2];
+        debug.assert(a == 0 && b == 64 && d == 96, "narrow64 operand and result scratch slots are disjoint");
+        debug.assert(a + 16 <= b && b + 16 <= d && d + 16 <= 128, "narrow64 scratch slots do not overlap");
     }
 }
 
@@ -357,7 +387,7 @@ test fn aligned_vec_mem_checks_lane_alignment() {
             let bad = scan_body(body_named(wasm.as_slice(), "app.ld_const_bad").as_slice());
             debug.assert(bad.n_unreach >= 1, "constant misaligned load traps");
             let ok = scan_body(body_named(wasm.as_slice(), "app.ld_const_ok").as_slice());
-            debug.assert(ok.n_if >= 1, "constant aligned slice load keeps bounds check only");
+            debug.assert(ok.n_if >= 1 && ok.n_unreach == ok.n_if, "constant aligned slice load keeps bounds check only");
         }
     }
 
