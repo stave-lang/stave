@@ -2123,13 +2123,6 @@ fn masked_lane(g: &mut cg.Cg, m: asm.VReg, vt: abi.VTy, k: u32, ri: asm.Reg, len
     return cg.ck(g.a.b_cond(asm.Cond.Hs, trap));
 }
 
-fn vec_mem_size(size: u8) -> Option<inst.VecSize> {
-    if size == 16 { return Option.Some(inst.VecSize.Q); }
-    if size == 8 { return Option.Some(inst.VecSize.D); }
-    if size == 4 { return Option.Some(inst.VecSize.S); }
-    return Option.None;
-}
-
 fn emit_load(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     let is_masked = op == tk.IR_T_VEC_DOT_LOAD_MASKED;
@@ -2141,7 +2134,7 @@ fn emit_load(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let site = g.site(i);
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
-        match vec_mem_size(vt.size) {
+        match cg.vec_mem_size(vt.size) {
             Option.Some(vs) => {
                 match g.int_bits(index) {
                     Option.Some(k) => {
@@ -2210,7 +2203,7 @@ fn emit_store(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
         let (x, vt) = use_v(g, val)?;
-        match vec_mem_size(vt.size) {
+        match cg.vec_mem_size(vt.size) {
             Option.Some(vs) => {
                 match g.int_bits(index) {
                     Option.Some(k) => {

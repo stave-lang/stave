@@ -1,0 +1,606 @@
+import abi;
+import analysis;
+import cg;
+import func;
+import profile;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+struct CompiledUnit {
+    words: vec.Vec<u32>,
+    an: analysis.Analysis,
+    frame: u32,
+}
+
+fn parse_text(buf: &[u8]) -> model.Module {
+    let loaded = read.read(buf);
+    debug.assert(loaded.ok(), "ir text must parse");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = loaded;
+    return m;
+}
+
+fn parse_lines(rows: &[&str]) -> model.Module {
+    let mut text = vec.Vec::<u8>.new();
+    let mut idx: usize = 0;
+    while idx < rows.len() {
+        bytes.push_str(&mut text, rows[idx]);
+        text.push(10u8);
+        idx = idx + 1;
+    }
+    return parse_text(text.as_slice());
+}
+
+fn run_unit(mod_ir: &model.Module, fn_id: u32) -> CompiledUnit {
+    let lay = layout.Layouts.compute(mod_ir);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(mod_ir, &lay);
+    let mut an = analysis.Analysis.new();
+    let st = an.run(mod_ir, &lay, &mut walk, tys.as_slice(), true, fn_id as usize);
+    debug.assert(st.is_ok(), "analysis run must succeed");
+    let cx = cg.Ctx.new(mod_ir, true, features.baseline(mod_ir.target));
+    match func.compile(mod_ir, &cx, fn_id) {
+        Result.Ok(comp) => {
+            let raw = comp.code.code.as_slice();
+            let count = raw.len() / 4;
+            let mut words = vec.Vec::<u32>.with_capacity(count);
+            let mut k: usize = 0;
+            while k < count {
+                let off = k * 4;
+                let w = (raw[off] as u32) | ((raw[off + 1] as u32) << 8) | ((raw[off + 2] as u32) << 16) | ((raw[off + 3] as u32) << 24);
+                words.push(w);
+                k = k + 1;
+            }
+            return CompiledUnit.{ words: words, an: an, frame: comp.stack.frame };
+        }
+        Result.Err(_) => {
+            debug.assert(false, "compile must succeed");
+            return CompiledUnit.{ words: vec.Vec::<u32>.new(), an: an, frame: 0u32 };
+        }
+    }
+}
+
+fn in_g_scratch(reg: u8) -> bool {
+    return reg == 10u8 || reg == 11u8 || reg == 12u8 || reg == 13u8 || reg == 14u8 || reg == 18u8;
+}
+
+fn in_f_scratch(reg: u8) -> bool {
+    return reg >= 16u8 && reg <= 27u8;
+}
+
+fn has_cross_val(an: &analysis.Analysis, val_id: u32) -> bool {
+    let vs = an.saves_v.as_slice();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        if vs[i] == val_id { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn count_sp_ldst(words: &[u32], op_mask: u32, op_tag: u32, reg: u8, lo: usize, hi: usize) -> usize {
+    let want = op_tag | (reg as u32);
+    let mut hits: usize = 0;
+    let mut i = lo;
+    while i < hi {
+        if (words[i] & (op_mask | 31u32)) == want { hits = hits + 1; }
+        i = i + 1;
+    }
+    return hits;
+}
+
+fn scan_call(words: &[u32], start: usize) -> usize {
+    let mut i = start;
+    while i < words.len() {
+        let w = words[i];
+        if (w & 0xfc00_0000u32) == 0x9400_0000u32 || (w & 0xffff_fc1fu32) == 0xd63f_0000u32 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return words.len();
+}
+
+test fn per_block_cache_mask_isolation() {
+    let mod_ir = parse_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "fn @0 t.iso(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = add.wrap t0 %0 11",
+        "  %4 = add t2 %1 %1",
+        "  br b3(%3, %4)",
+        "b2():",
+        "  %5 = add.wrap t0 %0 22",
+        "  %6 = mul t2 %1 %1",
+        "  br b4(%5, %6)",
+        "b3(%7: t0, %8: t2):",
+        "  %9 = add.wrap t0 %7 33",
+        "  %10 = cast.sat t0 %8",
+        "  %11 = add.wrap t0 %9 %10",
+        "  ret %11",
+        "b4(%12: t0, %13: t2):",
+        "  %14 = add.wrap t0 %12 44",
+        "  %15 = cast.sat t0 %13",
+        "  %16 = add.wrap t0 %14 %15",
+        "  ret %16",
+        "}",
+        "fn @1 t.sib(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = add.wrap t0 %0 1",
+        "  %4 = add.wrap t0 %0 2",
+        "  %5 = add.wrap t0 %0 3",
+        "  %6 = add t2 %1 %1",
+        "  %7 = mul t2 %1 %1",
+        "  br b3()",
+        "b2():",
+        "  %8 = add.wrap t0 %0 7",
+        "  ret %8",
+        "b3():",
+        "  %9 = add.wrap t0 %3 %4",
+        "  %10 = add.wrap t0 %9 %5",
+        "  %11 = add t2 %6 %7",
+        "  %12 = cast.sat t0 %11",
+        "  %13 = add.wrap t0 %10 %12",
+        "  ret %13",
+        "}",
+    ]);
+    let unit = run_unit(&mod_ir, 1);
+    let r3 = unit.an.reg_of(3);
+    let r4 = unit.an.reg_of(4);
+    let r6 = unit.an.reg_of(6);
+    debug.assert(in_g_scratch(r3) && in_g_scratch(r4) && in_f_scratch(r6), "b1 values own scratch regs");
+    let b3_bit = 1u32 << (r3 as u32);
+    let b4_bit = 1u32 << (r4 as u32);
+    let b6_bit = 1u32 << (r6 as u32);
+    debug.assert((unit.an.blk_own_g(1) & (b3_bit | b4_bit)) == (b3_bit | b4_bit), "def block excludes owned ints");
+    debug.assert((unit.an.blk_own_g(3) & (b3_bit | b4_bit)) == (b3_bit | b4_bit), "use block excludes live-in ints");
+    debug.assert((unit.an.blk_own_g(0) & (b3_bit | b4_bit)) == 0u32, "unrelated entry excludes nothing defined only in b1");
+    debug.assert((unit.an.blk_own_g(2) & (b3_bit | b4_bit)) == 0u32, "sibling b2 frees b1 int scratch regs");
+    debug.assert((unit.an.blk_own_f(1) & b6_bit) != 0u32, "def block excludes owned float");
+    debug.assert((unit.an.blk_own_f(3) & b6_bit) != 0u32, "use block excludes live-in float");
+    debug.assert((unit.an.blk_own_f(2) & b6_bit) == 0u32, "sibling b2 frees b1 float scratch reg");
+
+    let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 1, u_an, false);
+    debug.assert((cg.GPOOL & b4_bit) != 0u32, "second int scratch reg x14 lies in GPOOL");
+    g.cur_blk = 1u32;
+    debug.assert((g.gpool() & b4_bit) == 0u32, "gpool excludes b1 owned x14 inside b1");
+    g.cur_blk = 2u32;
+    debug.assert((g.gpool() & b4_bit) != 0u32, "gpool reclaims b1 owned x14 inside b2");
+    g.cur_blk = 1u32;
+    debug.assert((g.fpool() & b6_bit) == 0u32, "fpool excludes b1 owned float inside b1");
+    g.cur_blk = 2u32;
+    debug.assert((g.fpool() & b6_bit) != 0u32, "fpool reclaims b1 owned float inside b2");
+
+    let u0 = run_unit(&mod_ir, 0);
+    let r7 = u0.an.reg_of(7);
+    let r8 = u0.an.reg_of(8);
+    if r7 != analysis.NO_REG && r7 != 18u8 {
+        debug.assert((u0.an.blk_own_g(1) & (1u32 << (r7 as u32))) != 0u32, "predecessor excludes successor int param");
+    }
+    if r8 != analysis.NO_REG {
+        debug.assert((u0.an.blk_own_f(1) & (1u32 << (r8 as u32))) != 0u32, "predecessor excludes successor float param");
+    }
+}
+
+test fn ccmp_successor_mask_union_and_evict() {
+    let mod_ir = parse_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "fn @0 t.chain(t0, t0, t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t2):",
+        "  %4 = lt t1 %0 100",
+        "  cbr %4 b1() b3()",
+        "b1():",
+        "  %5 = lt t1 %1 200",
+        "  cbr %5 b2() b3()",
+        "b2():",
+        "  %6 = add.wrap t0 %0 %1",
+        "  %7 = add.wrap t0 %6 %2",
+        "  %8 = cast.sat t0 %3",
+        "  %9 = add.wrap t0 %7 %8",
+        "  ret %9",
+        "b3():",
+        "  %10 = add.wrap t0 %2 9",
+        "  ret %10",
+        "}",
+    ]);
+    let unit = run_unit(&mod_ir, 0);
+    let r1 = unit.an.reg_of(1);
+    debug.assert(in_g_scratch(r1), "b1 cmp operand uses scratch reg");
+    let bit1 = 1u32 << (r1 as u32);
+    debug.assert((unit.an.blk_own_g(1) & bit1) != 0u32, "b1 owns r1");
+    debug.assert((unit.an.blk_own_g(0) & bit1) != 0u32, "b0 inherits b1 live-in mask");
+    let mut saw_ccmp = false;
+    let mut i: usize = 0;
+    while i < unit.words.len() {
+        let w = unit.words[i];
+        if (w & 0x7fe0_0c10u32) == 0x7a40_0000u32 || (w & 0x7fe0_0c10u32) == 0x7a40_0800u32 {
+            saw_ccmp = true;
+        }
+        i = i + 1;
+    }
+    debug.assert(saw_ccmp, "short-circuit chain emits ccmp");
+
+    let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, u_an, false);
+    g.cur_blk = 3u32;
+    let mg = 1u32 << 12u32;
+    let mf = 1u32 << 20u32;
+    g.bind_g(2u32, 12u8, false);
+    g.bind_f(3u32, 20u8, false);
+    g.record_const_g(12u8, 0x1234_5678_9abc_def0u64);
+    g.record_const_f(20u8, cg.CK_F64, 0x4009_21fb_5444_2d18u64, 0u64);
+    g.extra_own_g = mg;
+    g.extra_own_f = mf;
+    debug.assert(g.evict_mask(mg, mf).is_ok(), "evict_mask succeeds");
+    debug.assert((g.gpool() & mg) == 0u32 && (g.fpool() & mf) == 0u32, "extra_own excludes regs from cache pools");
+    debug.assert((g.gocc & mg) == 0u32 && (g.focc & mf) == 0u32, "evict_mask clears occupancy");
+    debug.assert((g.blk_kg_mask & mg) == 0u32 && (g.blk_kf_mask & mf) == 0u32, "evict_mask clears block const masks");
+    debug.assert(g.vreg.as_slice()[2] == cg.NOREG && g.vreg.as_slice()[3] == cg.NOREG, "evict_mask clears vreg");
+}
+
+test fn hoisted_regs_excluded_from_cache() {
+    let mod_ir = parse_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "fn @0 t.hoist_ex(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  br b1(%0, %1)",
+        "b1(%2: t0, %3: t2):",
+        "  %4 = add.wrap t0 %2 18397679294719823053",
+        "  %5 = xor t0 %4 14181476777654086739",
+        "  %6 = mul t2 %3 0x400921fb54442d18",
+        "  %7 = lt t1 %5 1000",
+        "  cbr %7 b1(%5, %6) b2(%5, %6)",
+        "b2(%8: t0, %9: t2):",
+        "  %10 = cast.sat t0 %9",
+        "  %11 = add.wrap t0 %8 %10",
+        "  ret %11",
+        "}",
+    ]);
+    let unit = run_unit(&mod_ir, 0);
+    debug.assert(unit.words.len() > 0, "hoisted loop compiles cleanly");
+    let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, u_an, false);
+    g.cur_blk = 2u32;
+    let h_g = (1u32 << 11u32) | (1u32 << 12u32) | (1u32 << 13u32);
+    let h_f = (1u32 << 21u32) | (1u32 << 22u32) | (1u32 << 23u32);
+    g.hoist_g_mask = h_g;
+    g.hoist_f_mask = h_f;
+    debug.assert((g.gpool() & h_g) == 0u32 && (g.fpool() & h_f) == 0u32, "cache pools never contain hoisted regs");
+    let mut n: usize = 0;
+    while n < 4 {
+        let rg = g.alloc_g();
+        let rf = g.alloc_f();
+        debug.assert(rg.is_ok() && rf.is_ok(), "alloc succeeds outside hoisted mask");
+        match rg {
+            Result.Ok(r) => { debug.assert(((1u32 << (r.num() as u32)) & h_g) == 0u32, "alloc_g avoids hoist_g_mask"); }
+            Result.Err(_) => {}
+        }
+        match rf {
+            Result.Ok(r) => { debug.assert(((1u32 << (r.num() as u32)) & h_f) == 0u32, "alloc_f avoids hoist_f_mask"); }
+            Result.Err(_) => {}
+        }
+        n = n + 1;
+    }
+    match g.alloc_const_g_slot() {
+        Option.Some(r) => { debug.assert(((1u32 << (r as u32)) & h_g) == 0u32, "const g slot avoids hoist_g_mask"); }
+        Option.None => {}
+    }
+    match g.alloc_const_f_slot() {
+        Option.Some(r) => { debug.assert(((1u32 << (r as u32)) & h_f) == 0u32, "const f slot avoids hoist_f_mask"); }
+        Option.None => {}
+    }
+}
+
+fn build_cold_call_module() -> model.Module {
+    let mut txt = vec.Vec::<u8>.new();
+    bytes.push_str(&mut txt, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    bytes.push_str(&mut txt, "type t0 int u 64\n");
+    bytes.push_str(&mut txt, "type t1 float 64\n");
+    bytes.push_str(&mut txt, "type t2 vec t0 2\n");
+    bytes.push_str(&mut txt, "type t3 bool\n");
+    bytes.push_str(&mut txt, "type t4 fntype t0 -> t0\n");
+    bytes.push_str(&mut txt, "fn @0 t.ext_i(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    bytes.push_str(&mut txt, "fn @1 t.ext_f(t1) -> t1 {\nb0(%0: t1):\n  ret %0\n}\n");
+    bytes.push_str(&mut txt, "fn @2 t.ext_v(t2) -> t2 {\nb0(%0: t2):\n  ret %0\n}\n");
+    bytes.push_str(&mut txt, "fn @3 t.vec_cold(t0, t2) -> t0 {\n");
+    bytes.push_str(&mut txt, "b0(%0: t0, %1: t2):\n");
+    bytes.push_str(&mut txt, "  %2 = call t0 @0 %0\n");
+    bytes.push_str(&mut txt, "  %3 = call t0 @0 %2\n");
+    bytes.push_str(&mut txt, "  br b1(%3, %0)\n");
+    bytes.push_str(&mut txt, "b1(%4: t0, %5: t0):\n");
+    bytes.push_str(&mut txt, "  %6 = vec.reduce_add_wrap t0 %1\n");
+    bytes.push_str(&mut txt, "  %7 = add.wrap t0 %4 %6\n");
+    bytes.push_str(&mut txt, "  %8 = sub.wrap t0 %5 1\n");
+    bytes.push_str(&mut txt, "  %9 = eq t3 %8 0\n");
+    bytes.push_str(&mut txt, "  cbr %9 b2(%7) b1(%7, %8)\n");
+    bytes.push_str(&mut txt, "b2(%10: t0):\n  ret %10\n}\n");
+    bytes.push_str(&mut txt, "fn @4 t.fmod_cold(t0, t1, t2) -> t0 {\n");
+    bytes.push_str(&mut txt, "b0(%0: t0, %1: t1, %2: t2):\n");
+    bytes.push_str(&mut txt, "  %3 = rem t1 %1 0x4008000000000000\n");
+    bytes.push_str(&mut txt, "  br b1(%0, 0)\n");
+    bytes.push_str(&mut txt, "b1(%4: t0, %5: t0):\n");
+    bytes.push_str(&mut txt, "  %6 = vec.reduce_add_wrap t0 %2\n");
+    bytes.push_str(&mut txt, "  %7 = add.wrap t0 %5 %6\n");
+    bytes.push_str(&mut txt, "  %8 = sub.wrap t0 %4 1\n");
+    bytes.push_str(&mut txt, "  %9 = eq t3 %8 0\n");
+    bytes.push_str(&mut txt, "  cbr %9 b2(%7) b1(%8, %7)\n");
+    bytes.push_str(&mut txt, "b2(%10: t0):\n  %11 = cast.sat t0 %3\n  %12 = add.wrap t0 %10 %11\n  ret %12\n}\n");
+    bytes.push_str(&mut txt, "fn @5 t.ind_and_cc(t4, t0, t2) -> t0 {\n");
+    bytes.push_str(&mut txt, "b0(%0: t4, %1: t0, %2: t2):\n");
+    bytes.push_str(&mut txt, "  %3 = call.ind t0 %0 %1\n");
+    bytes.push_str(&mut txt, "  %4 = intrinsic.ccall1 t0 %0 %3\n");
+    bytes.push_str(&mut txt, "  br b1(%4, %1)\n");
+    bytes.push_str(&mut txt, "b1(%5: t0, %6: t0):\n");
+    bytes.push_str(&mut txt, "  %7 = vec.reduce_add_wrap t0 %2\n");
+    bytes.push_str(&mut txt, "  %8 = add.wrap t0 %5 %7\n");
+    bytes.push_str(&mut txt, "  %9 = sub.wrap t0 %6 1\n");
+    bytes.push_str(&mut txt, "  %10 = eq t3 %9 0\n");
+    bytes.push_str(&mut txt, "  cbr %10 b2(%8) b1(%8, %9)\n");
+    bytes.push_str(&mut txt, "b2(%11: t0):\n  ret %11\n}\n");
+    bytes.push_str(&mut txt, "fn @6 t.fparam_retry(t1, t0) -> t1 {\n");
+    bytes.push_str(&mut txt, "b0(%0: t1, %1: t0):\n  br b1(%0, %1)\n");
+    bytes.push_str(&mut txt, "b1(%2: t1, %3: t0):\n  %4 = eq t3 %3 0\n  cbr %4 b3() b2()\n");
+    bytes.push_str(&mut txt, "b2():\n  %5 = add t1 %2 %2\n  %6 = call t0 @0 %3\n  br b1(%5, %6)\n");
+    bytes.push_str(&mut txt, "b3():\n  ret %2\n}\n");
+    return parse_text(txt.as_slice());
+}
+
+test fn cross_save_vec_fmod_ind_ccall_and_fparam() {
+    let mod_ir = build_cold_call_module();
+
+    let u3 = run_unit(&mod_ir, 3);
+    let rv = u3.an.reg_of(1);
+    debug.assert(in_f_scratch(rv), "vec across two cold calls keeps v16..v27");
+    debug.assert(has_cross_val(&u3.an, 1u32), "vec recorded in saves_v");
+    debug.assert(u3.an.cross_saved.as_slice()[1] && u3.an.homed.as_slice()[1], "vec gets save home");
+    debug.assert((u3.an.home.as_slice()[1] % 16u32) == 0u32, "16B vec save home is 16B-aligned");
+    let bl0 = scan_call(u3.words.as_slice(), 0);
+    let bl1 = scan_call(u3.words.as_slice(), bl0 + 1);
+    debug.assert(bl0 < bl1 && bl1 < u3.words.len(), "two cold bl instructions emitted");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, 0, bl0) == 1, "one str q before first call");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, bl0 + 1, bl1) == 0, "dedup skips second str q");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rv, bl0 + 1, bl1) >= 1, "ldr q after first call");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rv, bl1 + 1, u3.words.len()) == 1, "single ldr q after second call and none in loop");
+    debug.assert(count_sp_ldst(u3.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rv, bl1 + 1, u3.words.len()) == 0, "zero str q in hot call-free loop");
+
+    let u4 = run_unit(&mod_ir, 4);
+    let rvf = u4.an.reg_of(2);
+    debug.assert(in_f_scratch(rvf) && u4.an.cross_saved.as_slice()[2] && u4.an.homed.as_slice()[2], "vec across float rem gets cross-save home");
+    let fbl = scan_call(u4.words.as_slice(), 0);
+    debug.assert(fbl < u4.words.len(), "float rem emits bl __stave_fmod");
+    debug.assert(count_sp_ldst(u4.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rvf, 0, fbl) == 1, "str q before fmod");
+    debug.assert(count_sp_ldst(u4.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rvf, fbl + 1, u4.words.len()) >= 1, "ldr q after fmod");
+
+    let u5 = run_unit(&mod_ir, 5);
+    let rvi = u5.an.reg_of(2);
+    debug.assert(in_f_scratch(rvi) && u5.an.cross_saved.as_slice()[2] && u5.an.homed.as_slice()[2], "vec across call.ind and ccall1 gets cross-save home");
+    let blr0 = scan_call(u5.words.as_slice(), 0);
+    let blr1 = scan_call(u5.words.as_slice(), blr0 + 1);
+    debug.assert(blr0 < blr1 && blr1 < u5.words.len(), "call.ind and ccall1 emit two calls");
+    debug.assert(count_sp_ldst(u5.words.as_slice(), 0xffc0_03e0u32, 0x3d80_03e0u32, rvi, 0, blr0) == 1, "str q before call.ind");
+    debug.assert(count_sp_ldst(u5.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rvi, blr0 + 1, blr1) >= 1, "ldr q after call.ind");
+    debug.assert(count_sp_ldst(u5.words.as_slice(), 0xffc0_03e0u32, 0x3dc0_03e0u32, rvi, blr1 + 1, u5.words.len()) >= 1, "ldr q after ccall1");
+
+    let u6 = run_unit(&mod_ir, 6);
+    debug.assert(profile.is_saved_f(u6.an.reg_of(2)), "float loop param stored before call promotes to saved v8..v15");
+}
+
+fn build_overflow_and_ret_module() -> model.Module {
+    let mut txt = vec.Vec::<u8>.new();
+    bytes.push_str(&mut txt, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    bytes.push_str(&mut txt, "type t0 int u 64\n");
+    bytes.push_str(&mut txt, "type t1 float 64\n");
+    bytes.push_str(&mut txt, "type t2 bool\n");
+    bytes.push_str(&mut txt, "fn @0 t.ret_i(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    bytes.push_str(&mut txt, "fn @1 t.ret_f(t1) -> t1 {\nb0(%0: t1):\n  ret %0\n}\n");
+    bytes.push_str(&mut txt, "fn @2 t.many_if(t0, t1) -> t0 {\n");
+    bytes.push_str(&mut txt, "b0(%0: t0, %1: t1):\n");
+    let mut k: u32 = 2;
+    while k < 14 {
+        bytes.push_str(&mut txt, "  %");
+        bytes.push_u32(&mut txt, k);
+        bytes.push_str(&mut txt, " = add.wrap t0 %0 ");
+        bytes.push_u32(&mut txt, k);
+        txt.push(10u8);
+        k = k + 1;
+    }
+    let mut kf: u32 = 14;
+    while kf < 24 {
+        bytes.push_str(&mut txt, "  %");
+        bytes.push_u32(&mut txt, kf);
+        bytes.push_str(&mut txt, " = add t1 %1 %1\n");
+        kf = kf + 1;
+    }
+    bytes.push_str(&mut txt, "  %24 = call t0 @0 %0\n");
+    bytes.push_str(&mut txt, "  %25 = call t1 @1 %1\n");
+    bytes.push_str(&mut txt, "  br b1(%0)\nb1(%26: t0):\n");
+    let mut acc: u32 = 24;
+    let mut nxt: u32 = 27;
+    k = 2;
+    while k < 14 {
+        bytes.push_str(&mut txt, "  %");
+        bytes.push_u32(&mut txt, nxt);
+        bytes.push_str(&mut txt, " = add.wrap t0 %");
+        bytes.push_u32(&mut txt, acc);
+        bytes.push_str(&mut txt, " %");
+        bytes.push_u32(&mut txt, k);
+        txt.push(10u8);
+        acc = nxt;
+        nxt = nxt + 1;
+        k = k + 1;
+    }
+    let mut facc: u32 = 25;
+    kf = 14;
+    while kf < 24 {
+        bytes.push_str(&mut txt, "  %");
+        bytes.push_u32(&mut txt, nxt);
+        bytes.push_str(&mut txt, " = add t1 %");
+        bytes.push_u32(&mut txt, facc);
+        bytes.push_str(&mut txt, " %");
+        bytes.push_u32(&mut txt, kf);
+        txt.push(10u8);
+        facc = nxt;
+        nxt = nxt + 1;
+        kf = kf + 1;
+    }
+    bytes.push_str(&mut txt, "  %");
+    bytes.push_u32(&mut txt, nxt);
+    bytes.push_str(&mut txt, " = cast.sat t0 %");
+    bytes.push_u32(&mut txt, facc);
+    bytes.push_str(&mut txt, "\n  %");
+    bytes.push_u32(&mut txt, nxt + 1);
+    bytes.push_str(&mut txt, " = add.wrap t0 %");
+    bytes.push_u32(&mut txt, acc);
+    bytes.push_str(&mut txt, " %");
+    bytes.push_u32(&mut txt, nxt);
+    bytes.push_str(&mut txt, "\n  %");
+    bytes.push_u32(&mut txt, nxt + 2);
+    bytes.push_str(&mut txt, " = eq t2 %26 0\n  cbr %");
+    bytes.push_u32(&mut txt, nxt + 2);
+    bytes.push_str(&mut txt, " b2(%");
+    bytes.push_u32(&mut txt, nxt + 1);
+    bytes.push_str(&mut txt, ") b1(");
+    bytes.push_str(&mut txt, "%");
+    bytes.push_u32(&mut txt, nxt + 1);
+    bytes.push_str(&mut txt, ")\nb2(%");
+    bytes.push_u32(&mut txt, nxt + 3);
+    bytes.push_str(&mut txt, ": t0):\n  ret %");
+    bytes.push_u32(&mut txt, nxt + 3);
+    bytes.push_str(&mut txt, "\n}\n");
+    return parse_text(txt.as_slice());
+}
+
+test fn extra_int_float_cross_save_no_ret_clobber_and_relayout() {
+    let mod_ir = build_overflow_and_ret_module();
+    let unit = run_unit(&mod_ir, 2);
+    let mut got_g = false;
+    let mut got_f = false;
+    let mut i: usize = 0;
+    while i < unit.an.saves_v.len() {
+        let vid = unit.an.saves_v.as_slice()[i];
+        let r = unit.an.reg_of(vid as usize);
+        debug.assert(r != 0u8, "cross-save restore never writes x0 or v0");
+        debug.assert(unit.an.homed.as_slice()[vid as usize], "cross-saved value always homed");
+        if vid >= 2 && vid < 14 && in_g_scratch(r) { got_g = true; }
+        if vid >= 14 && vid < 24 && in_f_scratch(r) { got_f = true; }
+        i = i + 1;
+    }
+    debug.assert(got_g, "extra int past x19..x28 uses scratch cross-save");
+    debug.assert(got_f, "extra float past v8..v15 uses scratch cross-save");
+    let bl0 = scan_call(unit.words.as_slice(), 0);
+    let bl1 = scan_call(unit.words.as_slice(), bl0 + 1);
+    debug.assert(bl0 < bl1 && bl1 < unit.words.len(), "both returning calls emitted");
+    debug.assert(count_sp_ldst(unit.words.as_slice(), 0xffc0_03e0u32, 0xf940_03e0u32, 0u8, bl0 + 1, bl1) == 0, "no x0 restore clobber after call 0");
+    debug.assert(count_sp_ldst(unit.words.as_slice(), 0xffc0_03e0u32, 0xfd40_03e0u32, 0u8, bl1 + 1, unit.words.len()) == 0, "no d0 restore clobber after call 1");
+
+    let lay = layout.Layouts.compute(&mod_ir);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(&mod_ir, &lay);
+    let mut an = analysis.Analysis.new();
+    debug.assert(an.run(&mod_ir, &lay, &mut walk, tys.as_slice(), true, 2).is_ok(), "analysis run ok");
+    let saves_n = an.saves_v.len();
+    let mask_g0 = an.blk_own_g(0);
+    let mask_f0 = an.blk_own_f(0);
+    an.force.push(24u32);
+    debug.assert(an.relayout(&mod_ir, &lay, &mut walk, tys.as_slice(), 2).is_ok(), "relayout force ok");
+    debug.assert(an.saves_v.len() == saves_n && an.blk_own_g(0) == mask_g0 && an.blk_own_f(0) == mask_f0, "relayout keeps saves and block masks");
+    let mut j: usize = 0;
+    while j < an.saves_v.len() {
+        let vid = an.saves_v.as_slice()[j] as usize;
+        debug.assert(an.cross_saved.as_slice()[vid] && an.homed.as_slice()[vid], "relayout force keeps cross-save homes");
+        debug.assert((an.home.as_slice()[vid] % 8u32) == 0u32, "scalar cross-save home aligned");
+        j = j + 1;
+    }
+    an.full = true;
+    debug.assert(an.relayout(&mod_ir, &lay, &mut walk, tys.as_slice(), 2).is_ok(), "relayout full ok");
+    debug.assert(an.saves_v.len() == saves_n, "relayout full keeps saves");
+    j = 0;
+    while j < an.saves_v.len() {
+        let vid = an.saves_v.as_slice()[j] as usize;
+        debug.assert(an.cross_saved.as_slice()[vid] && an.homed.as_slice()[vid], "relayout full keeps cross-save homes");
+        j = j + 1;
+    }
+    let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
+    debug.assert(func.compile(&mod_ir, &cx, 2).is_ok(), "compile ok with cross-save");
+}
+
+test fn retry_respects_extra_saved_cost() {
+    let mod_ir = parse_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 bool",
+        "fn @0 t.callee(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 t.fparam_bloat(t1, t0, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1, %4: t1):",
+        "  %5 = eq t2 %1 0",
+        "  cbr %5 b4() b1(%0, %1)",
+        "b1(%6: t1, %7: t0):",
+        "  %8 = eq t2 %7 0",
+        "  cbr %8 b3() b2()",
+        "b2():",
+        "  %9 = add t1 %6 %6",
+        "  %10 = call t0 @0 %7",
+        "  br b1(%9, %10)",
+        "b3():",
+        "  ret %6",
+        "b4():",
+        "  %11 = add t1 %2 %3",
+        "  %12 = add t1 %11 %4",
+        "  ret %12",
+        "}",
+        "fn @2 t.gparam_bloat(t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0):",
+        "  %5 = eq t2 %1 0",
+        "  cbr %5 b4() b1(%0, %1)",
+        "b1(%6: t0, %7: t0):",
+        "  %8 = eq t2 %7 0",
+        "  cbr %8 b3() b2()",
+        "b2():",
+        "  %9 = add.wrap t0 %6 1",
+        "  %10 = call t0 @0 %7",
+        "  br b1(%9, %10)",
+        "b3():",
+        "  ret %6",
+        "b4():",
+        "  %11 = add.wrap t0 %2 %3",
+        "  %12 = add.wrap t0 %11 %4",
+        "  ret %12",
+        "}",
+    ]);
+    let uf = run_unit(&mod_ir, 1);
+    debug.assert(in_f_scratch(uf.an.reg_of(6)), "float retry rejected when extra saved FPRs exceed promoted params");
+    let mut k: usize = 0;
+    while k < uf.an.saved.len() {
+        debug.assert(!uf.an.saved.as_slice()[k].fp, "no extra d8..d15 prologue saves added");
+        k = k + 1;
+    }
+    let ug = run_unit(&mod_ir, 2);
+    debug.assert(in_g_scratch(ug.an.reg_of(6)), "int retry rejected when extra saved GPRs exceed promoted params");
+}

@@ -186,12 +186,14 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
     // Long branch veneers start off and turn on once, when a conditional or 14-bit branch is out
     // of range; that round goes through the same home checks as every other.
     let mut veneers = false;
+    let mut force_frame = false;
     loop {
         let frame_locals = an.frame;
         let mut g = cg.Cg.with_analysis(m, cx, f, mem.replace(&mut an, analysis.Analysis.new()), veneers);
         g.has_reserve = has_reserve;
         g.reserve_off = reserve_off;
         g.reserve_below = below;
+        g.force_frame = force_frame;
         let traps = run_body(&mut g)?;
         // A value the cache had to store without a home (evicted under register pressure) gets
         // one, and the body is emitted again: no choice of the generator reads a home offset or
@@ -208,11 +210,16 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
             an.relayout(m, &cx.layouts, &mut walk, cx.tys.as_slice(), f as usize)?;
             continue;
         }
+        if g.frameless && traps {
+            force_frame = true;
+            mem.swap(&mut an, &mut g.an);
+            continue;
+        }
         let mut a = asm.Asm.new();
         mem.swap(&mut a, &mut g.a);
         match a.finish() {
             Result.Ok(code) => {
-                let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+                let total = if g.frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
                 return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps } });
             }
             Result.Err(e) => {
@@ -234,12 +241,149 @@ fn flush_lits_far(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     return Result.Ok(());
 }
 
+fn static_addr_sym(g: &cg.Cg, ku: u32) -> Option<u32> {
+    if g.op(ku) != tk.IR_T_INTR || (ku as usize) >= g.m.ins_intr.len() { return Option.None; }
+    let intr_id = g.m.ins_intr.as_slice()[ku as usize];
+    if (intr_id as usize) >= g.m.intr.rows() { return Option.None; }
+    if !g.m.intr.row(intr_id as usize).eq(mem.str_bytes("static_addr")) { return Option.None; }
+    let args = g.args(ku);
+    if args.n != 1u32 { return Option.None; }
+    match g.int_const(g.opnd(args.lo)) {
+        Option.Some(c) => {
+            if c.hi != 0u64 || c.lo >= (g.cx.static_sym.len() as u64) { return Option.None; }
+            return Option.Some(g.cx.static_sym.as_slice()[c.lo as usize]);
+        }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn is_clobber_no_static(g: &cg.Cg, ku: u32) -> bool {
+    let op = g.op(ku);
+    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { return true; }
+    if op == tk.IR_T_INTR { return static_addr_sym(g, ku).is_none(); }
+    if op == tk.IR_T_KW_REM {
+        let mut rt = g.ins_ty(ku);
+        if rt == cg.NONE {
+            let r = g.ins_res(ku);
+            if r != cg.NONE { rt = g.val_tid(r); }
+        }
+        if rt != cg.NONE {
+            return match g.cx.ty(rt) {
+                abi.Ty.Sc(s) => s.is_fp(),
+                _ => false,
+            };
+        }
+    }
+    return false;
+}
+
+fn sym_repeats_in_blk(g: &cg.Cg, cur: u32, sym: u32) -> bool {
+    let b = (g.blk_lo as usize) + (g.cur_blk as usize);
+    let ih = (g.m.blk_ins_lo.as_slice()[b] as usize) + (g.m.blk_ins_n.as_slice()[b] as usize);
+    let mut k = (cur as usize) + 1;
+    while k < ih {
+        let ku = k as% u32;
+        if is_clobber_no_static(g, ku) { return false; }
+        match static_addr_sym(g, ku) {
+            Option.Some(s) => {
+                if s == sym { return true; }
+            }
+            Option.None => {}
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+fn emit_hoist_loads(g: &mut cg.Cg, p: &cg.HoistPlan, evict: bool) -> Result<(), cg.Fault> {
+    for k in 0..p.g_regs.len() {
+        let rn = p.g_regs.as_slice()[k];
+        let val = p.g_vals.as_slice()[k];
+        let sym = p.g_syms.as_slice()[k];
+        if evict { g.evict_g_for_hoist(rn)?; }
+        if sym == cg.NONE {
+            cg.ck(g.a.mov_imm(cg.X, cg.xr(rn), val))?;
+        } else {
+            cg.ck(g.a.addr_of_sym(cg.xr(rn), sym, val as% i64))?;
+        }
+    }
+    for k in 0..p.f_regs.len() {
+        let rn = p.f_regs.as_slice()[k];
+        let kd = p.f_kinds.as_slice()[k];
+        let lo = p.f_lo.as_slice()[k];
+        let hi = p.f_hi.as_slice()[k];
+        if evict { g.evict_f_for_hoist(rn)?; }
+        let r = cg.vr(rn);
+        if kd == cg.CK_F32 {
+            g.mat_f(r, asm.Fp.S, lo)?;
+        } else if kd == cg.CK_F64 {
+            g.mat_f(r, asm.Fp.D, lo)?;
+        } else {
+            simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
+        }
+    }
+    return Result.Ok(());
+}
+
+fn apply_hoist_plan(g: &mut cg.Cg, p: &cg.HoistPlan) {
+    g.hoist_g_mask = p.g_mask;
+    for k in 0..p.g_regs.len() {
+        let ri = p.g_regs.as_slice()[k] as usize;
+        g.hoist_g_val[ri] = p.g_vals.as_slice()[k];
+        g.hoist_g_sym[ri] = p.g_syms.as_slice()[k];
+    }
+    g.hoist_f_mask = p.f_mask;
+    for k in 0..p.f_regs.len() {
+        let ri = p.f_regs.as_slice()[k] as usize;
+        g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
+        g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
+        g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
+    }
+}
+
+fn emit_static_addr_cached(g: &mut cg.Cg, i: u32, sym: u32) -> Result<(), cg.Fault> {
+    let v = g.ins_res(i);
+    if v == cg.NONE { return Result.Err(cg.bad("static_addr missing result")); }
+    let rd = g.def_g(v)?;
+    match g.find_sym_g(sym, 0) {
+        Option.Some(cr) => {
+            if rd.num() != cr {
+                cg.ck(g.a.mov(cg.X, rd, cg.xr(cr)))?;
+            }
+            return Result.Ok(());
+        }
+        Option.None => {}
+    }
+    if g.rel && sym_repeats_in_blk(g, i, sym) {
+        match g.alloc_const_g_slot() {
+            Option.Some(cr) => {
+                let r = cg.xr(cr);
+                cg.ck(g.a.addr_of_sym(r, sym, 0))?;
+                g.record_sym_g(cr, sym, 0);
+                if rd.num() != cr {
+                    cg.ck(g.a.mov(cg.X, rd, r))?;
+                }
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+    }
+    return cg.ck(g.a.addr_of_sym(rd, sym, 0));
+}
+
 fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.HoistCandG>, cand_f: &mut vec.Vec<cg.HoistCandF>) {
     let b = (g.blk_lo as usize) + blk;
     let il = g.m.blk_ins_lo.as_slice()[b] as usize;
     let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
     for k in il..il + in_n {
         let ku = k as% u32;
+        match static_addr_sym(g, ku) {
+            Option.Some(sym) => {
+                cg.bump_cand_g_sym(cand_g, sym, 0u64, w * 2u32);
+                continue;
+            }
+            Option.None => {}
+        }
         let op = g.op(ku);
         if opfam.is_cast(op) { continue; }
         if opfam.is_vec(op) || opfam.is_vec_cast(op) {
@@ -337,27 +481,9 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             let mut has = false;
             for k in il..il + in_n {
                 let ku = k as% u32;
-                let op = g.op(ku);
-                if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR {
+                if is_clobber_no_static(g, ku) {
                     has = true;
                     break;
-                }
-                if op == tk.IR_T_KW_REM {
-                    let mut rt = g.ins_ty(ku);
-                    if rt == cg.NONE {
-                        let r = g.ins_res(ku);
-                        if r != cg.NONE { rt = g.val_tid(r); }
-                    }
-                    if rt != cg.NONE {
-                        let fp = match g.cx.ty(rt) {
-                            abi.Ty.Sc(s) => s.is_fp(),
-                            _ => false,
-                        };
-                        if fp {
-                            has = true;
-                            break;
-                        }
-                    }
                 }
             }
             if has {
@@ -488,47 +614,24 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             }
         }
     }
+    g.frameless = !g.force_frame && can_elide_frame(g);
     prologue(g)?;
     if entry_plan != cg.NONE {
-        let p0 = &plans.as_slice()[0];
-        for k in 0..p0.g_regs.len() {
-            cg.ck(g.a.mov_imm(cg.X, cg.xr(p0.g_regs.as_slice()[k]), p0.g_vals.as_slice()[k]))?;
-        }
-        for k in 0..p0.f_regs.len() {
-            let r = cg.vr(p0.f_regs.as_slice()[k]);
-            let kd = p0.f_kinds.as_slice()[k];
-            let lo = p0.f_lo.as_slice()[k];
-            let hi = p0.f_hi.as_slice()[k];
-            if kd == cg.CK_F32 {
-                g.mat_f(r, asm.Fp.S, lo)?;
-            } else if kd == cg.CK_F64 {
-                g.mat_f(r, asm.Fp.D, lo)?;
-            } else {
-                simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
-            }
-        }
+        emit_hoist_loads(g, &plans.as_slice()[0], false)?;
     }
     for at in 0..nemit {
         let blk = g.an.emit.as_slice()[at] as usize;
         if bypassed.as_slice()[blk] { continue; }
         g.at = at;
         g.cur = g.an.rpo_of.as_slice()[blk];
+        g.cur_blk = blk as% u32;
+        g.extra_own_g = 0u32;
+        g.extra_own_f = 0u32;
         g.hoist_g_mask = 0u32;
         g.hoist_f_mask = 0u32;
         let pid = plan_of_blk.as_slice()[blk];
         if pid != cg.NONE {
-            let p = &plans.as_slice()[pid as usize];
-            g.hoist_g_mask = p.g_mask;
-            for k in 0..p.g_regs.len() {
-                g.hoist_g_val[p.g_regs.as_slice()[k] as usize] = p.g_vals.as_slice()[k];
-            }
-            g.hoist_f_mask = p.f_mask;
-            for k in 0..p.f_regs.len() {
-                let ri = p.f_regs.as_slice()[k] as usize;
-                g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
-                g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
-                g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
-            }
+            apply_hoist_plan(g, &plans.as_slice()[pid as usize]);
         }
         g.forget_all();
         let bl = g.labels.as_slice()[blk];
@@ -537,16 +640,27 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         let il = g.m.blk_ins_lo.as_slice()[b] as usize;
         let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
         let fused = g.fused_of(blk);
+        let mut s0 = saves_from(g, il as% u32);
         for k in il..il + in_n {
             let ku = k as% u32;
             let s = g.site(ku);
             g.line(s);
+            let s1 = saves_end(g, s0, ku);
             if ku != fused {
                 if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
                 g.row = ku;
+                for si in s0..s1 {
+                    let sv = g.an.saves_v.as_slice()[si];
+                    cross_save(g, sv, true)?;
+                }
                 inst_emit(g, ku)?;
                 g.hint = cg.NOREG;
+                for si in s0..s1 {
+                    let sv = g.an.saves_v.as_slice()[si];
+                    cross_save(g, sv, false)?;
+                }
             }
+            s0 = s1;
             let res = g.ins_res(ku);
             g.end_inst(ku, res);
             flush_lits_far(g)?;
@@ -555,41 +669,8 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         if pre_id != cg.NONE {
             g.blk_kg_mask = 0u32;
             g.blk_kf_mask = 0u32;
-            let ngr = plans.as_slice()[pre_id as usize].g_regs.len();
-            for k in 0..ngr {
-                let rn = plans.as_slice()[pre_id as usize].g_regs.as_slice()[k];
-                let val = plans.as_slice()[pre_id as usize].g_vals.as_slice()[k];
-                g.evict_g_for_hoist(rn)?;
-                cg.ck(g.a.mov_imm(cg.X, cg.xr(rn), val))?;
-            }
-            let nfr = plans.as_slice()[pre_id as usize].f_regs.len();
-            for k in 0..nfr {
-                let rn = plans.as_slice()[pre_id as usize].f_regs.as_slice()[k];
-                let kd = plans.as_slice()[pre_id as usize].f_kinds.as_slice()[k];
-                let lo = plans.as_slice()[pre_id as usize].f_lo.as_slice()[k];
-                let hi = plans.as_slice()[pre_id as usize].f_hi.as_slice()[k];
-                g.evict_f_for_hoist(rn)?;
-                let r = cg.vr(rn);
-                if kd == cg.CK_F32 {
-                    g.mat_f(r, asm.Fp.S, lo)?;
-                } else if kd == cg.CK_F64 {
-                    g.mat_f(r, asm.Fp.D, lo)?;
-                } else {
-                    simd.mat_v(g, r, lo, kd == cg.CK_VEC128, hi)?;
-                }
-            }
-            let p = &plans.as_slice()[pre_id as usize];
-            g.hoist_g_mask = p.g_mask;
-            for k in 0..p.g_regs.len() {
-                g.hoist_g_val[p.g_regs.as_slice()[k] as usize] = p.g_vals.as_slice()[k];
-            }
-            g.hoist_f_mask = p.f_mask;
-            for k in 0..p.f_regs.len() {
-                let ri = p.f_regs.as_slice()[k] as usize;
-                g.hoist_f_kind[ri] = p.f_kinds.as_slice()[k];
-                g.hoist_f_lo[ri] = p.f_lo.as_slice()[k];
-                g.hoist_f_hi[ri] = p.f_hi.as_slice()[k];
-            }
+            emit_hoist_loads(g, &plans.as_slice()[pre_id as usize], true)?;
+            apply_hoist_plan(g, &plans.as_slice()[pre_id as usize]);
         }
         term(g, blk, bypassed.as_mut_slice())?;
         if at + 1 < nemit {
@@ -656,13 +737,94 @@ fn c_narrow(g: &cg.Cg, t: abi.Ty) -> Option<abi.Sc> {
     };
 }
 
-fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+fn can_elide_frame(g: &cg.Cg) -> bool {
+    if !g.cx.release { return false; }
+    if g.an.frame != 0 || !g.an.saved.is_empty() { return false; }
     let fi = g.f as usize;
-    if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
-        alt_entry(g)?;
+    if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 { return false; }
+    if g.has_reserve || g.reserve_below != 0 { return false; }
+    let ret_tid = g.m.fn_ret.as_slice()[fi];
+    if ret_tid != cg.NONE {
+        let is_mem_ret = match g.cx.ty(ret_tid) {
+            abi.Ty.Mem.{ size: _, al: _ } => true,
+            _ => false,
+        };
+        if is_mem_ret { return false; }
     }
-    cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
-    cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
+    let mut ptids = vec.Vec::<u32>.with_capacity(np);
+    for k in 0..np {
+        ptids.push(g.val_tid(p0 + (k as% u32)));
+    }
+    let mut args = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), ptids.as_slice(), false, &mut args);
+    let xs = args.as_slice();
+    for k in 0..xs.len() {
+        let on_stack = match xs[k].loc {
+            abi.Loc.Stack(_) => true,
+            _ => false,
+        };
+        if on_stack { return false; }
+    }
+    let has_trap_sym = g.cx.trap_sym != cg.NONE;
+    let blo = g.blk_lo as usize;
+    let bn = g.m.fn_blk_n.as_slice()[fi] as usize;
+    if bn == 0 { return false; }
+    for b in blo..blo + bn {
+        let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+        for k in il..il + in_n {
+            let ku = k as% u32;
+            let op = g.op(ku);
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR {
+                return false;
+            }
+            if panic_kind(op) != cg.NOREG {
+                return false;
+            }
+            let mut tid = g.ins_ty(ku);
+            if tid == cg.NONE {
+                let r = g.ins_res(ku);
+                if r != cg.NONE { tid = g.val_tid(r); }
+            }
+            let is_fp = if tid != cg.NONE then match g.cx.ty(tid) {
+                abi.Ty.Sc(s) => s.is_fp(),
+                _ => false,
+            } else false;
+            let is_fp_fmt = if tid != cg.NONE then match g.cx.ty(tid) {
+                abi.Ty.Sc(s) => s.float_fmt().is_some(),
+                _ => false,
+            } else false;
+            if op == tk.IR_T_KW_REM {
+                if is_fp || has_trap_sym || tid == cg.NONE { return false; }
+            }
+            if has_trap_sym {
+                if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
+                    if !is_fp_fmt { return false; }
+                }
+                if op == tk.IR_T_KW_NEG && !is_fp { return false; }
+                if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_CHECK_DOT_BOUNDS || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET {
+                    return false;
+                }
+                if op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let fi = g.f as usize;
+    if !g.frameless {
+        if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
+            alt_entry(g)?;
+        }
+        cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
+        cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+    }
     let frame = g.an.frame as i64;
     if frame > 4096 {
         let pages = frame / 4096;
@@ -719,14 +881,29 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         }
     }
     let nsaved = g.an.saved.len();
-    for k in 0..nsaved {
-        let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as% i64) + 1);
-        if sr.fp {
-            g.stf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
-        } else {
-            g.st(inst.MemSize.X, cg.xr(sr.reg), asm.FP, off)?;
+    let mut k: usize = 0;
+    while k < nsaved {
+        let sr0 = g.an.saved.as_slice()[k];
+        let off0 = -8i64 * ((k as% i64) + 1);
+        if k + 1 < nsaved {
+            let sr1 = g.an.saved.as_slice()[k + 1];
+            let off1 = -8i64 * ((k as% i64) + 2);
+            if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
+                if sr0.fp {
+                    cg.ck(g.a.stp_fp(inst.VecSize.D, cg.vr(sr1.reg), cg.vr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                } else {
+                    cg.ck(g.a.stp(cg.X, cg.xr(sr1.reg), cg.xr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                }
+                k = k + 2;
+                continue;
+            }
         }
+        if sr0.fp {
+            g.stf(inst.VecSize.D, cg.vr(sr0.reg), asm.FP, off0)?;
+        } else {
+            g.st(inst.MemSize.X, cg.xr(sr0.reg), asm.FP, off0)?;
+        }
+        k = k + 1;
     }
     let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
     let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
@@ -847,24 +1024,101 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     return Result.Ok(());
 }
 
-fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let nsaved = g.an.saved.len();
-    for k in 0..nsaved {
-        let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as% i64) + 1);
-        if sr.fp {
-            g.ldf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
-        } else {
-            g.ld(inst.MemSize.X, false, cg.xr(sr.reg), asm.FP, off)?;
+    let mut k: usize = 0;
+    while k < nsaved {
+        let sr0 = g.an.saved.as_slice()[k];
+        let off0 = -8i64 * ((k as% i64) + 1);
+        if k + 1 < nsaved {
+            let sr1 = g.an.saved.as_slice()[k + 1];
+            let off1 = -8i64 * ((k as% i64) + 2);
+            if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
+                if sr0.fp {
+                    cg.ck(g.a.ldp_fp(inst.VecSize.D, cg.vr(sr1.reg), cg.vr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                } else {
+                    cg.ck(g.a.ldp(cg.X, cg.xr(sr1.reg), cg.xr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                }
+                k = k + 2;
+                continue;
+            }
         }
+        if sr0.fp {
+            g.ldf(inst.VecSize.D, cg.vr(sr0.reg), asm.FP, off0)?;
+        } else {
+            g.ld(inst.MemSize.X, false, cg.xr(sr0.reg), asm.FP, off0)?;
+        }
+        k = k + 1;
     }
-    cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
-    cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    if !g.frameless {
+        cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
+        cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    }
     g.a.ret();
     return Result.Ok(());
 }
 
 // ---- edge hints and parallel moves ----
+
+fn saves_from(g: &cg.Cg, i: u32) -> usize {
+    let sa = g.an.saves_at.as_slice();
+    let n = sa.len();
+    if n == 0 { return 0; }
+    let ilo = g.m.blk_ins_lo.as_slice()[g.blk_lo as usize];
+    if i < ilo { return 0; }
+    let at = i - ilo;
+    let mut lo: usize = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sa[mid] < at { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn saves_end(g: &cg.Cg, lo: usize, i: u32) -> usize {
+    let sa = g.an.saves_at.as_slice();
+    let n = sa.len();
+    if lo >= n { return lo; }
+    let ilo = g.m.blk_ins_lo.as_slice()[g.blk_lo as usize];
+    if i < ilo { return lo; }
+    let at = i - ilo;
+    let mut end = lo;
+    while end < n && sa[end] == at { end = end + 1; }
+    return end;
+}
+
+fn cross_save(g: &mut cg.Cg, v: u32, out: bool) -> Result<(), cg.Fault> {
+    let vk = g.vkind(v);
+    let is_dead = match vk {
+        analysis.Vk.Dead => true,
+        _ => false,
+    };
+    if is_dead { return Result.Ok(()); }
+    if !out && g.row != cg.NONE && v == g.ins_res(g.row) { return Result.Ok(()); }
+    let vi = v as usize;
+    if g.row != cg.NONE && vi < g.an.def_blk.len() && g.an.def_blk.as_slice()[vi] == g.cur_blk && !g.live_after(v, g.row) {
+        return Result.Ok(());
+    }
+    let mut r: u8 = 0;
+    match g.owned(v) {
+        Option.Some(o) => { r = o; }
+        Option.None => { return Result.Ok(()); }
+    }
+    let stamp = (g.at as% u32) + 1u32;
+    if out && vi < g.saved_in.len() && g.saved_in.as_slice()[vi] == stamp {
+        return Result.Ok(());
+    }
+    let fp = match vk {
+        analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => true,
+        _ => false,
+    };
+    if out {
+        if vi < g.saved_in.len() { g.saved_in.as_mut_slice()[vi] = stamp; }
+        return g.save_reg_home(v, r, fp);
+    }
+    return g.load_reg_home(v, r, fp);
+}
 
 fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
     let b = (g.blk_lo as usize) + blk;
@@ -1486,6 +1740,11 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
                     }
                 }
                 g.tmp_reset(mark);
+                let mg = g.an.blk_own_g(b1);
+                let mf = g.an.blk_own_f(b1);
+                g.extra_own_g = g.extra_own_g | mg;
+                g.extra_own_f = g.extra_own_f | mf;
+                g.evict_mask(mg, mf)?;
                 let guard = if is_or then cur_cond.negate() else cur_cond;
                 if cmp_j != cg.NONE {
                     cur_cond = isel.emit_cmp_ccmp_leaf(g, cmp_j, false, is_or, guard)?;
@@ -1861,7 +2120,18 @@ fn pass_args(g: &mut cg.Cg, locs: &[abi.Arg], params: &[u32], args: cg.Args) -> 
                                                                         break;
                                                                     }
                                                                 }
-                                                                Option.None => {}
+                                                                Option.None => {
+                                                                    if (sr as usize) < g.vreg.len() && g.vreg.as_slice()[sr as usize] == r {
+                                                                        let sr_gpr = match g.vkind(sr) {
+                                                                            analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+                                                                            _ => false,
+                                                                        };
+                                                                        if sr_gpr {
+                                                                            clobbered = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         if !saved {
@@ -2166,7 +2436,12 @@ fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     }
     if op == tk.IR_T_KW_CALL { return inst_call(g, i); }
     if op == tk.IR_T_CALL_DOT_IND { return inst_call_ind(g, i); }
-    if op == tk.IR_T_INTR { return intrin.emit(g, i); }
+    if op == tk.IR_T_INTR {
+        match static_addr_sym(g, i) {
+            Option.Some(sym) => { return emit_static_addr_cached(g, i, sym); }
+            Option.None => { return intrin.emit(g, i); }
+        }
+    }
     if opfam.is_cast(op) { return cast.emit(g, i); }
     if opfam.is_vec_cast(op) { return simd.emit_cast(g, i); }
     if opfam.is_vec(op) { return simd.emit_op(g, i); }

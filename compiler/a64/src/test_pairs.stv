@@ -1,0 +1,388 @@
+import abi;
+import analysis;
+import cg;
+import func;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn parse_ir_rows(rows: &[&str]) -> model.Module {
+    let mut buf = vec.Vec::<u8>.new();
+    for idx in 0..rows.len() {
+        bytes.push_str(&mut buf, rows[idx]);
+        buf.push(10u8);
+    }
+    let ld = read.read(buf.as_slice());
+    debug.assert(ld.ok(), "pairs test IR parses");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn to_words(raw: &[u8]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.with_capacity(raw.len() / 4);
+    let mut i: usize = 0;
+    while i + 4 <= raw.len() {
+        let w = (raw[i] as u32) | ((raw[i + 1] as u32) << 8) | ((raw[i + 2] as u32) << 16) | ((raw[i + 3] as u32) << 24);
+        out.push(w);
+        i = i + 4;
+    }
+    return out;
+}
+
+fn compile_pair_case(m: &model.Module, release: bool, reserve: &[u32], f: u32) -> (vec.Vec<u32>, u32) {
+    let mut cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    if reserve.len() > 0 { cx.set_reserve(reserve); }
+    match func.compile(m, &cx, f) {
+        Result.Ok(c) => { return (to_words(c.code.code.as_slice()), c.stack.frame); }
+        Result.Err(_) => {
+            debug.assert(false, "pairs test fn compiles");
+            return (vec.Vec::<u32>.new(), 0u32);
+        }
+    }
+}
+
+fn scan_op(ws: &[u32], mask: u32, pat: u32) -> (usize, usize) {
+    let mut hits: usize = 0;
+    let mut first: usize = ws.len();
+    for idx in 0..ws.len() {
+        if (ws[idx] & mask) == pat {
+            if hits == 0 { first = idx; }
+            hits = hits + 1;
+        }
+    }
+    return (hits, first);
+}
+
+fn count_op(ws: &[u32], mask: u32, pat: u32) -> usize {
+    return scan_op(ws, mask, pat).0;
+}
+
+fn has_exact(ws: &[u32], want: u32) -> bool {
+    return scan_op(ws, 0xffff_ffffu32, want).0 > 0;
+}
+
+fn emit_saved_seq(saved_regs: &[analysis.SavedReg]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let rows = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "fn @0 p.empty() {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let m = parse_ir_rows(&rows);
+    let cx = cg.Ctx.new(&m, true, features.baseline(m.target));
+    let l = layout.Layouts.compute(&m);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(&m, &l);
+    let mut an = analysis.Analysis.new();
+    debug.assert(an.run(&m, &l, &mut walk, tys.as_slice(), true, 0).is_ok(), "empty analysis ok");
+    an.saved.clear();
+    an.saved.extend_from_slice(saved_regs);
+    an.frame = ((saved_regs.len() as% u32) * 8u32 + 15u32) & ~15u32;
+    let mut gp = cg.Cg.with_analysis(&m, &cx, 0, an, false);
+    debug.assert(func.prologue(&mut gp).is_ok(), "prologue ok");
+    let mut an_e = analysis.Analysis.new();
+    an_e.saved.extend_from_slice(saved_regs);
+    an_e.frame = ((saved_regs.len() as% u32) * 8u32 + 15u32) & ~15u32;
+    let mut ge = cg.Cg.with_analysis(&m, &cx, 0, an_e, false);
+    debug.assert(func.epilogue(&mut ge).is_ok(), "epilogue ok");
+    return (to_words(gp.a.bytes()), to_words(ge.a.bytes()));
+}
+
+test fn saved_pair_encodings_odd_tail_mixed_and_dup_guard() {
+    let gpr2 = [
+        analysis.SavedReg.{ fp: false, reg: 19u8 },
+        analysis.SavedReg.{ fp: false, reg: 20u8 },
+    ];
+    let (p2, e2) = emit_saved_seq(&gpr2);
+    debug.assert(count_op(p2.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) == 1, "two gprs use one stp");
+    debug.assert(count_op(e2.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) == 1, "two gprs use one ldp");
+    debug.assert(has_exact(p2.as_slice(), 0xa93f_4fb4u32), "stp x20, x19, [x29, #-16]");
+    debug.assert(has_exact(e2.as_slice(), 0xa97f_4fb4u32), "ldp x20, x19, [x29, #-16]");
+
+    let gpr3 = [
+        analysis.SavedReg.{ fp: false, reg: 19u8 },
+        analysis.SavedReg.{ fp: false, reg: 20u8 },
+        analysis.SavedReg.{ fp: false, reg: 21u8 },
+    ];
+    let (p3, e3) = emit_saved_seq(&gpr3);
+    debug.assert(count_op(p3.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) == 1, "three gprs: one stp");
+    debug.assert(count_op(p3.as_slice(), 0xffe0_0fe0u32, 0xf800_03a0u32) == 1, "three gprs: one stur tail");
+    debug.assert(has_exact(p3.as_slice(), 0xf81e_83b5u32), "stur x21, [x29, #-24]");
+    debug.assert(count_op(e3.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) == 1, "three gprs: one ldp");
+    debug.assert(count_op(e3.as_slice(), 0xffe0_0fe0u32, 0xf840_03a0u32) == 1, "three gprs: one ldur tail");
+
+    let fpr3 = [
+        analysis.SavedReg.{ fp: true, reg: 8u8 },
+        analysis.SavedReg.{ fp: true, reg: 9u8 },
+        analysis.SavedReg.{ fp: true, reg: 10u8 },
+    ];
+    let (pf, ef) = emit_saved_seq(&fpr3);
+    debug.assert(count_op(pf.as_slice(), 0xffc0_03e0u32, 0x6d00_03a0u32) == 1, "three fprs: one stp d");
+    debug.assert(has_exact(pf.as_slice(), 0x6d3f_23a9u32), "stp d9, d8, [x29, #-16]");
+    debug.assert(count_op(pf.as_slice(), 0xffe0_0fe0u32, 0xfc00_03a0u32) == 1, "three fprs: one stur d tail");
+    debug.assert(count_op(ef.as_slice(), 0xffc0_03e0u32, 0x6d40_03a0u32) == 1, "three fprs: one ldp d");
+    debug.assert(has_exact(ef.as_slice(), 0x6d7f_23a9u32), "ldp d9, d8, [x29, #-16]");
+    debug.assert(count_op(ef.as_slice(), 0xffe0_0fe0u32, 0xfc40_03a0u32) == 1, "three fprs: one ldur d tail");
+
+    let mixed = [
+        analysis.SavedReg.{ fp: false, reg: 19u8 },
+        analysis.SavedReg.{ fp: true, reg: 8u8 },
+        analysis.SavedReg.{ fp: false, reg: 20u8 },
+        analysis.SavedReg.{ fp: true, reg: 9u8 },
+    ];
+    let (pm, em) = emit_saved_seq(&mixed);
+    debug.assert(count_op(pm.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) == 0, "mixed classes never pair gpr");
+    debug.assert(count_op(pm.as_slice(), 0xffc0_03e0u32, 0x6d00_03a0u32) == 0, "mixed classes never pair fpr");
+    debug.assert(count_op(pm.as_slice(), 0xffe0_0fe0u32, 0xf800_03a0u32) == 2, "mixed classes emit two stur x");
+    debug.assert(count_op(pm.as_slice(), 0xffe0_0fe0u32, 0xfc00_03a0u32) == 2, "mixed classes emit two stur d");
+    debug.assert(count_op(em.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) == 0, "mixed classes never pair ldp x");
+    debug.assert(count_op(em.as_slice(), 0xffc0_03e0u32, 0x6d40_03a0u32) == 0, "mixed classes never pair ldp d");
+
+    let dup = [
+        analysis.SavedReg.{ fp: false, reg: 19u8 },
+        analysis.SavedReg.{ fp: false, reg: 19u8 },
+    ];
+    let (pd, ed) = emit_saved_seq(&dup);
+    debug.assert(count_op(pd.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) == 0, "same reg never pairs stp");
+    debug.assert(count_op(ed.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) == 0, "same reg never pairs ldp");
+    debug.assert(count_op(pd.as_slice(), 0xffe0_0fe0u32, 0xf800_03a0u32) == 2, "same reg uses two stur x");
+    debug.assert(count_op(ed.as_slice(), 0xffe0_0fe0u32, 0xf840_03a0u32) == 2, "same reg uses two ldur x");
+}
+
+test fn saved_pair_offset_boundary_falls_back_past_minus_512() {
+    let mut regs = vec.Vec::<analysis.SavedReg>.new();
+    for k in 0..66usize {
+        let r = if (k & 1usize) == 0 then 19u8 else 20u8;
+        regs.push(analysis.SavedReg.{ fp: false, reg: r });
+    }
+    let (ps, es) = emit_saved_seq(regs.as_slice());
+    debug.assert(count_op(ps.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) == 32, "offsets -16..-512 emit 32 stp");
+    debug.assert(count_op(es.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) == 32, "offsets -16..-512 emit 32 ldp");
+    debug.assert(has_exact(ps.as_slice(), 0xa920_4fb4u32), "pair at exact -512 uses stp");
+    debug.assert(has_exact(es.as_slice(), 0xa960_4fb4u32), "pair at exact -512 uses ldp");
+    debug.assert(has_exact(ps.as_slice(), 0xf900_0233u32) && has_exact(ps.as_slice(), 0xf900_0234u32), "stores past -512 fall back via x17");
+    debug.assert(has_exact(es.as_slice(), 0xf940_0273u32) && has_exact(es.as_slice(), 0xf940_0294u32), "loads past -512 fall back via rt");
+}
+
+test fn release_compiled_saved_pairs_gpr_and_fpr() {
+    let rows = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "fn @0 p.sink(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  ret %0",
+        "}",
+        "fn @1 p.keep(t0, t0, t0, t1, t1, t1) -> t1 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t1, %4: t1, %5: t1):",
+        "  br b1()",
+        "b1():",
+        "  %6 = call t0 @0 %0 %3",
+        "  %7 = add.wrap t0 %0 %1",
+        "  %8 = add.wrap t0 %7 %2",
+        "  %9 = add.wrap t0 %8 %6",
+        "  %10 = cast t1 %9",
+        "  %11 = add t1 %3 %4",
+        "  %12 = add t1 %11 %5",
+        "  %13 = add t1 %12 %10",
+        "  ret %13",
+        "}",
+    ];
+    let m = parse_ir_rows(&rows);
+    let no_res: [u32; 0] = [];
+    let (ws, frame) = compile_pair_case(&m, true, &no_res, 1);
+    debug.assert(frame >= 64u32, "frame holds fp/lr plus saved gprs and fprs");
+    debug.assert(count_op(ws.as_slice(), 0xffc0_03e0u32, 0xa900_03a0u32) >= 1, "compiled release fn pairs gpr stp");
+    debug.assert(count_op(ws.as_slice(), 0xffc0_03e0u32, 0xa940_03a0u32) >= 1, "compiled release fn pairs gpr ldp");
+    debug.assert(count_op(ws.as_slice(), 0xffc0_03e0u32, 0x6d00_03a0u32) >= 1, "compiled release fn pairs fpr stp d");
+    debug.assert(count_op(ws.as_slice(), 0xffc0_03e0u32, 0x6d40_03a0u32) >= 1, "compiled release fn pairs fpr ldp d");
+    debug.assert(count_op(ws.as_slice(), 0xffe0_0fe0u32, 0xf800_03a0u32) == 1, "odd gpr tail falls back to stur x");
+    debug.assert(count_op(ws.as_slice(), 0xffe0_0fe0u32, 0xfc00_03a0u32) == 1, "odd fpr tail falls back to stur d");
+}
+
+test fn release_frameless_leaf_and_non_elision_guards() {
+    let rows = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 int s 64",
+        "type t2 float 64",
+        "type t3 int u 8",
+        "type t4 array t3 32",
+        "type t5 fntype t0 -> t0",
+        "type t6 vec t0 2",
+        "type t7 ptr mut t0",
+        "fn @0 runtime.panic.trap(t0, t0) known {",
+        "b0(%0: t0, %1: t0):",
+        "  unreachable",
+        "}",
+        "fn @1 p.leaf_wrap(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1()",
+        "b1():",
+        "  %2 = add.wrap t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 p.leaf_fp(t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2):",
+        "  br b1()",
+        "b1():",
+        "  %2 = add t2 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 p.call_leaf(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  %1 = call t0 @1 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @4 p.call_ind_leaf(t5, t0) -> t0 {",
+        "b0(%0: t5, %1: t0):",
+        "  br b1()",
+        "b1():",
+        "  %2 = call.ind t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @5 p.intr_leaf() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+        "fn @6 p.fmod_leaf(t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2):",
+        "  br b1()",
+        "b1():",
+        "  %2 = rem t2 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @7 p.trap_add(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1()",
+        "b1():",
+        "  %2 = add t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @8 p.panic_leaf() {",
+        "b0():",
+        "  panic.bounds ()",
+        "  unreachable",
+        "}",
+        "fn @9 p.alt_leaf(t0) -> t0 altstack {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+        "fn @10 p.reserve_leaf(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+        "fn @11 p.stack_arg_leaf(t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0):",
+        "  br b1()",
+        "b1():",
+        "  ret %8",
+        "}",
+        "fn @12 p.mem_ret_leaf(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  ret %0",
+        "}",
+        "fn @13 p.saved_leaf(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  %1 = call t0 @1 %0 %0",
+        "  %2 = add.wrap t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @14 p.trap_vec(t6, t0) -> t6 {",
+        "b0(%0: t6, %1: t0):",
+        "  br b1()",
+        "b1():",
+        "  %2 = vec.shl t6 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @15 p.below_leaf(t5, t0, t0) -> t0 {",
+        "b0(%0: t5, %1: t0, %2: t0):",
+        "  %3 = intrinsic.call_on_stack t0 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @16 p.frame_leaf(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t7",
+        "  store () %1 %0",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @17 p.leaf_const() -> t0 {",
+        "b0():",
+        "  ret 42",
+        "}",
+    ];
+    let m = parse_ir_rows(&rows);
+    let no_res: [u32; 0] = [];
+
+    let (w_wrap, f_wrap) = compile_pair_case(&m, true, &no_res, 1);
+    debug.assert(f_wrap == 0u32, "release wrap leaf has frame == 0");
+    debug.assert(!has_exact(w_wrap.as_slice(), 0xa9bf_7bfdu32), "wrap leaf omits stp fp, lr");
+    debug.assert(!has_exact(w_wrap.as_slice(), 0x9100_03fdu32), "wrap leaf omits mov fp, sp");
+    debug.assert(!has_exact(w_wrap.as_slice(), 0x9100_03bfu32), "wrap leaf omits mov sp, fp");
+    debug.assert(!has_exact(w_wrap.as_slice(), 0xa8c1_7bfdu32), "wrap leaf omits ldp fp, lr");
+    debug.assert(w_wrap.as_slice()[w_wrap.len() - 1] == 0xd65f_03c0u32, "wrap leaf ends with ret");
+
+    let (w_const, f_const) = compile_pair_case(&m, true, &no_res, 17);
+    debug.assert(f_const == 0u32 && !has_exact(w_const.as_slice(), 0xa9bf_7bfdu32), "const leaf is frameless");
+
+    let (w_dbg, f_dbg) = compile_pair_case(&m, false, &no_res, 1);
+    debug.assert(f_dbg > 0u32 && has_exact(w_dbg.as_slice(), 0xa9bf_7bfdu32), "debug keeps frame");
+
+    let (w_fp, f_fp) = compile_pair_case(&m, true, &no_res, 2);
+    debug.assert(f_fp == 0u32 && !has_exact(w_fp.as_slice(), 0xa9bf_7bfdu32), "release fp add leaf is frameless");
+
+    let non_elided = [3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32];
+    for idx in 0..non_elided.len() {
+        let (ws, fr) = compile_pair_case(&m, true, &no_res, non_elided[idx]);
+        debug.assert(fr >= 16u32, "guarded fn keeps frame >= 16");
+        debug.assert(has_exact(ws.as_slice(), 0xa9bf_7bfdu32), "guarded fn keeps stp fp, lr");
+    }
+
+    let mut slots = vec.Vec::<u32>.new();
+    for _ in 0..11usize {
+        slots.push(cg.NONE);
+    }
+    slots.as_mut_slice()[10] = 0u32;
+    let (w_res, f_res) = compile_pair_case(&m, true, slots.as_slice(), 10);
+    debug.assert(f_res >= 16u32 && has_exact(w_res.as_slice(), 0xa9bf_7bfdu32), "reserve fn keeps frame");
+
+    let no_trap_rows = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 float 64",
+        "fn @0 p.fmod_notrap(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rem t0 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let m_nt = parse_ir_rows(&no_trap_rows);
+    let (w_fm, f_fm) = compile_pair_case(&m_nt, true, &no_res, 0);
+    debug.assert(f_fm >= 16u32 && has_exact(w_fm.as_slice(), 0xa9bf_7bfdu32), "float rem keeps frame without trap_sym");
+
+    let cx_ff = cg.Ctx.new(&m, true, features.baseline(m.target));
+    let l_ff = layout.Layouts.compute(&m);
+    let mut walk_ff = layout.MaskWalk.new();
+    let tys_ff = abi.classify_all(&m, &l_ff);
+    let mut an_ff = analysis.Analysis.new();
+    debug.assert(an_ff.run(&m, &l_ff, &mut walk_ff, tys_ff.as_slice(), true, 1).is_ok(), "force_frame analysis ok");
+    let mut g_ff = cg.Cg.with_analysis(&m, &cx_ff, 1u32, an_ff, false);
+    g_ff.force_frame = true;
+    debug.assert(func.run_body(&mut g_ff).is_ok(), "force_frame run_body ok");
+    debug.assert(!g_ff.frameless, "force_frame disables frame elision");
+    debug.assert(has_exact(to_words(g_ff.a.bytes()).as_slice(), 0xa9bf_7bfdu32), "force_frame emits stp fp, lr");
+}

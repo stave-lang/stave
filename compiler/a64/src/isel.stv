@@ -2185,13 +2185,6 @@ fn match_shifted_addsub(g: &cg.Cg, c: u32) -> Option<Fusion> {
     }
 }
 
-fn vec_mem_size(size: u8) -> Option<inst.VecSize> {
-    if size == 16 { return Option.Some(inst.VecSize.Q); }
-    if size == 8 { return Option.Some(inst.VecSize.D); }
-    if size == 4 { return Option.Some(inst.VecSize.S); }
-    return Option.None;
-}
-
 fn mem_access_scale(g: &cg.Cg, t: abi.Ty) -> Option<u32> {
     match t {
         abi.Ty.Sc(s) => {
@@ -2199,7 +2192,7 @@ fn mem_access_scale(g: &cg.Cg, t: abi.Ty) -> Option<u32> {
         }
         abi.Ty.Vec(vt) => {
             if !g.vregs() { return Option.None; }
-            match vec_mem_size(vt.size) {
+            match cg.vec_mem_size(vt.size) {
                 Option.Some(vs) => { return Option.Some(vs.scale()); }
                 Option.None => { return Option.None; }
             }
@@ -2728,7 +2721,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                                 abi.Sc.Bool => true,
                                 _ => false,
                             };
-                            if is_bool {
+                            if is_bool && !g.bool_load_is_test_only(v) {
                                 cg.ck(g.a.cmp_imm(cg.W, rd, 0))?;
                                 cg.ck(g.a.cset(cg.W, rd, asm.Cond.Ne))?;
                             }
@@ -2736,7 +2729,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                     }
                     abi.Ty.Vec(vt) => {
                         let mut vs = inst.VecSize.Q;
-                        match vec_mem_size(vt.size) {
+                        match cg.vec_mem_size(vt.size) {
                             Option.Some(s) => { vs = s; }
                             Option.None => { return Result.Err(cg.bad("indexed vector load size")); }
                         }
@@ -2797,7 +2790,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                     }
                     abi.Ty.Vec(vt) => {
                         let mut vs = inst.VecSize.Q;
-                        match vec_mem_size(vt.size) {
+                        match cg.vec_mem_size(vt.size) {
                             Option.Some(s) => { vs = s; }
                             Option.None => { return Result.Err(cg.bad("indexed vector store size")); }
                         }

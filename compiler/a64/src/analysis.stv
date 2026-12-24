@@ -41,14 +41,26 @@ pub fn is_saved_f(r: u8) -> bool {
     return profile.is_saved_f(r);
 }
 
-pub fn pools(scratch: bool) -> regalloc.Pools {
+pub fn pools_ex(int_scr: bool, fp_scr: bool) -> regalloc.Pools {
     return regalloc.Pools.{
         int_saved: INTS,
-        int_scratch: if scratch then profile.OWN_G_SCRATCH_COUNT else 0u8,
+        int_scratch: if int_scr then profile.OWN_G_SCRATCH_COUNT else 0u8,
         float_saved: FLOATS,
-        float_scratch: profile.OWN_F_SCRATCH_COUNT,
+        float_scratch: if fp_scr then profile.OWN_F_SCRATCH_COUNT else 0u8,
         vec_saved: profile.VEC_SAVED_COUNT,
     };
+}
+
+pub fn pools(scratch: bool) -> regalloc.Pools {
+    return pools_ex(scratch, true);
+}
+
+fn int_phys(r: u8) -> u8 {
+    return if r < INTS then 19u8 + r else profile.own_g_scratch_reg(r - INTS);
+}
+
+fn fp_phys(r: u8) -> u8 {
+    return if r < FLOATS then 8u8 + r else profile.own_f_scratch_reg(r - FLOATS);
 }
 
 // Storage class of a value in the baseline frame or release register pools.
@@ -221,6 +233,11 @@ pub struct Analysis {
     pub own: vec.Vec<u8>,
     pub own_g_mask: u32,
     pub own_f_mask: u32,
+    pub blk_own_g_mask: vec.Vec<u32>,
+    pub blk_own_f_mask: vec.Vec<u32>,
+    pub saves_at: vec.Vec<u32>,
+    pub saves_v: vec.Vec<u32>,
+    pub cross_saved: vec.Vec<bool>,
     pub own_first: vec.Vec<u32>,
     pub own_last: vec.Vec<u32>,
     pub uses: vec.Vec<u8>,
@@ -291,6 +308,11 @@ impl Analysis {
             own: vec.Vec::<u8>.new(),
             own_g_mask: 0,
             own_f_mask: 0,
+            blk_own_g_mask: vec.Vec::<u32>.new(),
+            blk_own_f_mask: vec.Vec::<u32>.new(),
+            saves_at: vec.Vec::<u32>.new(),
+            saves_v: vec.Vec::<u32>.new(),
+            cross_saved: vec.Vec::<bool>.new(),
             own_first: vec.Vec::<u32>.new(),
             own_last: vec.Vec::<u32>.new(),
             uses: vec.Vec::<u8>.new(),
@@ -342,6 +364,16 @@ impl Analysis {
     pub fn reg_of(&self, v: usize) -> u8 {
         if v >= self.own.len() { return NO_REG; }
         return self.own.as_slice()[v];
+    }
+
+    pub fn blk_own_g(&self, blk: usize) -> u32 {
+        if blk < self.blk_own_g_mask.len() { return self.blk_own_g_mask.as_slice()[blk]; }
+        return self.own_g_mask;
+    }
+
+    pub fn blk_own_f(&self, blk: usize) -> u32 {
+        if blk < self.blk_own_f_mask.len() { return self.blk_own_f_mask.as_slice()[blk]; }
+        return self.own_f_mask;
     }
 
     // Whether a clobbering instruction follows the instruction at `row` in its block (true for a
@@ -1141,7 +1173,9 @@ impl Analysis {
             Vk.Mem(_) => { return true; }
             _ => {}
         }
-        if v < self.own.len() && self.own.as_slice()[v] != NO_REG { return false; }
+        if v < self.own.len() && self.own.as_slice()[v] != NO_REG {
+            return v < self.cross_saved.len() && self.cross_saved.as_slice()[v];
+        }
         if release && self.def_param_idx.as_slice()[v] != NONE {
             let db = self.def_blk.as_slice()[v] as usize;
             if self.is_dead_trampoline(m, bd.f, db) { return false; }
@@ -1250,40 +1284,106 @@ impl Analysis {
     }
 
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
-        let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(true));
-        drop_saves(&mut asg);
-        let retry = self.scratch_param_stored(m, bd, asg.reg.as_slice());
-        if retry {
-            let mut alt = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(false));
-            drop_saves(&mut alt);
-            if spilled_ints(self.class.as_slice(), alt.reg.as_slice()) <= spilled_ints(self.class.as_slice(), asg.reg.as_slice()) {
+        let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(true, true));
+        let (retry_g, retry_f) = self.scratch_param_stored(m, bd, asg.reg.as_slice());
+        let cls = self.class.as_slice();
+        let mut use_g = true;
+        if retry_g {
+            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(false, true));
+            if self.accept_retry(m, bd, &asg, &alt, false) {
+                asg = alt;
+                use_g = false;
+            }
+        }
+        if retry_f {
+            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(use_g, false));
+            if self.accept_retry(m, bd, &asg, &alt, true) {
                 asg = alt;
             }
         }
         return asg;
     }
 
-    fn scratch_param_stored(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8]) -> bool {
+    fn accept_retry(&self, m: &model.Module, bd: &blocks.Body, base: &regalloc.Assignment, alt: &regalloc.Assignment, want_fp: bool) -> bool {
+        let cls = self.class.as_slice();
+        if want_fp {
+            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_FLOAT) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_FLOAT) {
+                return false;
+            }
+            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_VEC) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_VEC) {
+                return false;
+            }
+        } else if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_INT) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_INT) {
+            return false;
+        }
+        let lim = if want_fp then FLOATS else INTS;
+        let (base_bad, promoted, budget) = self.scratch_param_stats(m, bd, base.reg.as_slice(), alt.reg.as_slice(), want_fp);
+        if promoted == 0 { return false; }
+        let (alt_bad, _, _) = self.scratch_param_stats(m, bd, alt.reg.as_slice(), &alt.reg.as_slice()[0..0], want_fp);
+        if alt_bad >= base_bad { return false; }
+        let base_used = saved_regs_used(if want_fp then base.float_used else base.int_used, lim);
+        let alt_used = saved_regs_used(if want_fp then alt.float_used else alt.int_used, lim);
+        if alt_used > base_used && alt_used - base_used > budget { return false; }
+        return true;
+    }
+
+    fn scratch_param_stored(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8]) -> (bool, bool) {
+        let (bad_g, _, _) = self.scratch_param_stats(m, bd, reg, &reg[0..0], false);
+        let (bad_f, _, _) = self.scratch_param_stats(m, bd, reg, &reg[0..0], true);
+        return (bad_g > 0, bad_f > 0);
+    }
+
+    fn is_back_edge(&self, blk: usize, tb: usize) -> bool {
+        if blk >= self.rpo_of.len() || tb >= self.rpo_of.len() { return false; }
+        let br = self.rpo_of.as_slice()[blk];
+        let tr = self.rpo_of.as_slice()[tb];
+        return br != NONE && tr != NONE && tr <= br;
+    }
+
+    fn scratch_param_stats(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8], alt: &[u8], want_fp: bool) -> (u32, u32, u32) {
+        let target = if want_fp then regalloc.CLASS_FLOAT else regalloc.CLASS_INT;
+        let lim = if want_fp then FLOATS else INTS;
+        let mut bad: u32 = 0;
+        let mut promoted: u32 = 0;
+        let mut budget: u32 = 0;
+        let mut seen = col.filled(bd.nv, 0u8);
+        let ss = seen.as_mut_slice();
         for blk in 0..bd.nb {
             if m.blk_tkind.as_slice()[bd.blo + blk] != model.TM_BR { continue; }
             let (tl, th) = bd.targets(m, blk);
             for ti in tl..th {
-                let (p0, pn) = bd.params(m, m.tgt_blk.as_slice()[ti] as usize);
+                let tb = m.tgt_blk.as_slice()[ti] as usize;
+                let back = self.is_back_edge(blk, tb);
+                let (p0, pn) = bd.params(m, tb);
                 let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
                 let on = m.tgt_opnd_n.as_slice()[ti] as usize;
                 for j in 0..on {
                     let p = (p0 as usize) + j;
-                    if j >= (pn as usize) || p >= reg.len() || p >= self.class.len() { continue; }
-                    if self.class.as_slice()[p] != regalloc.CLASS_INT || reg[p] == regalloc.NO_REG || reg[p] < INTS { continue; }
+                    if j >= (pn as usize) || p >= reg.len() || p >= self.class.len() || p >= ss.len() { continue; }
+                    if ss[p] == 2u8 || (ss[p] == 1u8 && !back) || self.class.as_slice()[p] != target { continue; }
+                    let r = reg[p];
+                    if r == regalloc.NO_REG || r < lim { continue; }
                     if m.opnd_kind.as_slice()[ol + j] != model.O_VALUE { continue; }
                     let a = m.opnd_id.as_slice()[ol + j] as usize;
                     if a >= reg.len() || reg[a] != regalloc.NO_REG { continue; }
                     let d = self.def_inst.as_slice()[a];
-                    if d != NONE && self.def_blk.as_slice()[a] == (blk as% u32) && self.clobber_follows(d) { return true; }
+                    if d != NONE && self.def_blk.as_slice()[a] == (blk as% u32) && self.clobber_follows(d) {
+                        let was_fwd = ss[p] == 1u8;
+                        ss[p] = if back then 2u8 else 1u8;
+                        if !was_fwd {
+                            bad = bad + 1;
+                            if p < alt.len() && alt[p] < lim {
+                                promoted = promoted + 1;
+                                budget = budget + (if back then 2u32 else 1u32);
+                            }
+                        } else if p < alt.len() && alt[p] < lim {
+                            budget = budget + 1u32;
+                        }
+                    }
                 }
             }
         }
-        return false;
+        return (bad, promoted, budget);
     }
 
     fn is_early_opnd(&self, m: &model.Module, reg: &[u8], oi: usize, k: u32) -> bool {
@@ -1328,7 +1428,7 @@ impl Analysis {
         return false;
     }
 
-    fn ownership(&mut self, asg: &regalloc.Assignment) {
+    fn ownership(&mut self, asg: &regalloc.Assignment, m: &model.Module, bd: &blocks.Body) {
         if asg.is_empty() { return; }
         self.own_first.extend_from_slice(asg.first.as_slice());
         self.own_last.extend_from_slice(asg.last.as_slice());
@@ -1337,11 +1437,11 @@ impl Analysis {
             if r == regalloc.NO_REG {
                 self.own.push(NO_REG);
             } else if v < self.class.len() && self.class.as_slice()[v] == regalloc.CLASS_INT {
-                let phys = if r < INTS then 19u8 + r else profile.own_g_scratch_reg(r - INTS);
+                let phys = int_phys(r);
                 self.own.push(phys);
                 self.own_g_mask = self.own_g_mask | (1u32 << (phys as u32));
             } else {
-                let phys = if r < FLOATS then 8u8 + r else profile.own_f_scratch_reg(r - FLOATS);
+                let phys = fp_phys(r);
                 self.own.push(phys);
                 self.own_f_mask = self.own_f_mask | (1u32 << (phys as u32));
             }
@@ -1355,6 +1455,82 @@ impl Analysis {
             if (asg.float_used & (1u32 << (r as u32))) != 0 {
                 self.saved.push(SavedReg.{ fp: true, reg: 8u8 + r });
             }
+        }
+        self.saves_at.extend_from_slice(asg.saves_at.as_slice());
+        self.saves_v.extend_from_slice(asg.saves_v.as_slice());
+        resize_fill(&mut self.cross_saved, bd.nv, false);
+        for k in 0..self.saves_v.len() {
+            let vi = self.saves_v.as_slice()[k] as usize;
+            if vi < self.cross_saved.len() { self.cross_saved.as_mut_slice()[vi] = true; }
+        }
+        let nb = bd.nb;
+        let mut li_g = col.filled(nb, 0u32);
+        let mut li_f = col.filled(nb, 0u32);
+        let g_total = (INTS as usize) + (profile.OWN_G_SCRATCH_COUNT as usize);
+        let f_total = (FLOATS as usize) + (profile.OWN_F_SCRATCH_COUNT as usize);
+        for b in 0..nb {
+            if b >= asg.live_in.len() { break; }
+            let w = asg.live_in.as_slice()[b];
+            let mut mg = 0u32;
+            let mut mf = 0u32;
+            for r in 0..g_total {
+                if ((w >> (r as u64)) & 1u64) != 0u64 {
+                    mg = mg | (1u32 << (int_phys(r as% u8) as u32));
+                }
+            }
+            for r in 0..f_total {
+                if ((w >> ((32usize + r) as u64)) & 1u64) != 0u64 {
+                    mf = mf | (1u32 << (fp_phys(r as% u8) as u32));
+                }
+            }
+            li_g.as_mut_slice()[b] = mg;
+            li_f.as_mut_slice()[b] = mf;
+        }
+        resize_fill(&mut self.blk_own_g_mask, nb, 0u32);
+        resize_fill(&mut self.blk_own_f_mask, nb, 0u32);
+        for b in 0..nb {
+            self.blk_own_g_mask.as_mut_slice()[b] = li_g.as_slice()[b];
+            self.blk_own_f_mask.as_mut_slice()[b] = li_f.as_slice()[b];
+        }
+        for v in 0..self.own.len() {
+            let phys = self.own.as_slice()[v];
+            if phys == NO_REG || v >= self.def_blk.len() || v >= self.class.len() { continue; }
+            let db = self.def_blk.as_slice()[v] as usize;
+            if db >= nb { continue; }
+            let bit = 1u32 << (phys as u32);
+            if self.class.as_slice()[v] == regalloc.CLASS_INT {
+                let cur = self.blk_own_g_mask.as_slice()[db];
+                self.blk_own_g_mask.as_mut_slice()[db] = cur | bit;
+            } else {
+                let cur = self.blk_own_f_mask.as_slice()[db];
+                self.blk_own_f_mask.as_mut_slice()[db] = cur | bit;
+            }
+        }
+        for b in 0..nb {
+            let (tl, th) = bd.targets(m, b);
+            let mut eg = self.blk_own_g_mask.as_slice()[b];
+            let mut ef = self.blk_own_f_mask.as_slice()[b];
+            for ti in tl..th {
+                let tb = m.tgt_blk.as_slice()[ti] as usize;
+                if tb >= nb { continue; }
+                eg = eg | li_g.as_slice()[tb];
+                ef = ef | li_f.as_slice()[tb];
+                let (p0, pn) = bd.params(m, tb);
+                for pj in 0..pn {
+                    let pv = (p0 + pj) as usize;
+                    if pv >= self.own.len() || pv >= self.class.len() { continue; }
+                    let phys = self.own.as_slice()[pv];
+                    if phys == NO_REG { continue; }
+                    let bit = 1u32 << (phys as u32);
+                    if self.class.as_slice()[pv] == regalloc.CLASS_INT {
+                        eg = eg | bit;
+                    } else {
+                        ef = ef | bit;
+                    }
+                }
+            }
+            self.blk_own_g_mask.as_mut_slice()[b] = eg;
+            self.blk_own_f_mask.as_mut_slice()[b] = ef;
         }
     }
 
@@ -1689,6 +1865,11 @@ impl Analysis {
         self.own.clear();
         self.own_g_mask = 0;
         self.own_f_mask = 0;
+        self.blk_own_g_mask.clear();
+        self.blk_own_f_mask.clear();
+        self.saves_at.clear();
+        self.saves_v.clear();
+        self.cross_saved.clear();
         self.own_first.clear();
         self.own_last.clear();
         self.uses.clear();
@@ -1709,7 +1890,7 @@ impl Analysis {
                 self.emit = blocks.order(m, f);
                 asg = self.release_plan(m, f, &bd);
             }
-            self.ownership(&asg);
+            self.ownership(&asg, m, &bd);
             self.fusion(m, &bd, tys);
         } else {
             self.emit.extend_from_slice(self.rpo.as_slice());
@@ -2010,20 +2191,15 @@ pub fn collect_flag_rec(
     return found;
 }
 
-fn spilled_ints(class: &[u8], reg: &[u8]) -> usize {
+fn saved_regs_used(mask: u32, lim: u8) -> u32 {
+    return (mask & ((1u32 << (lim as u32)) - 1u32)).popcount();
+}
+
+fn spilled_class(class: &[u8], reg: &[u8], target: u8) -> usize {
     let mut n: usize = 0;
     let lim = if class.len() < reg.len() then class.len() else reg.len();
     for v in 0..lim {
-        if class[v] == regalloc.CLASS_INT && reg[v] == regalloc.NO_REG { n = n + 1; }
+        if class[v] == target && reg[v] == regalloc.NO_REG { n = n + 1; }
     }
     return n;
-}
-
-fn drop_saves(asg: &mut regalloc.Assignment) {
-    for k in 0..asg.saves_v.len() {
-        let v = asg.saves_v.as_slice()[k] as usize;
-        if v < asg.reg.len() { asg.reg.as_mut_slice()[v] = regalloc.NO_REG; }
-    }
-    asg.saves_at.clear();
-    asg.saves_v.clear();
 }
