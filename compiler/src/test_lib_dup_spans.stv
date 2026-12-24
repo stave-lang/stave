@@ -55,8 +55,8 @@ fn find_fn(o: &test_kit.Out, name: &str) -> u32 {
     return 0;
 }
 
-fn lower_pick_has_probe(link: u8) -> bool {
-    let src = "fn pick_gpu(x: u32) -> u32 needs(cuda) {\n    return x +% 1;\n}\nfn pick_cpu(x: u32) -> u32 {\n    return x +% 2;\n}\ndispatch fn pick(x: u32) -> u32 {\n    cuda => pick_gpu,\n    _ => pick_cpu,\n}\nfn main() -> i32 {\n    return pick(1) as% i32;\n}\n";
+fn lower_pick_ir(link: u8, entry: &str) -> vec.Vec<u8> {
+    let src = "fn pick_gpu(x: u32) -> u32 needs(cuda) {\n    return x +% 1;\n}\nfn pick_avx(x: u32) -> u32 needs(avx2) {\n    return x +% 2;\n}\nfn pick_cpu(x: u32) -> u32 {\n    return x +% 3;\n}\ndispatch fn pick(x: u32) -> u32 {\n    cuda => pick_gpu,\n    _ => pick_cpu,\n}\ndispatch fn pick_mixed(x: u32) -> u32 {\n    cuda => pick_gpu,\n    avx2 => pick_avx,\n    _ => pick_cpu,\n}\nfn main() -> i32 {\n    return (pick(1) +% pick_mixed(2)) as% i32;\n}\n";
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let rp = k.package("runtime", true, false, true);
@@ -91,21 +91,23 @@ fn lower_pick_has_probe(link: u8) -> bool {
     m.level = model.LEVEL_LOWERED;
     let x = lw.In.{ tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), cut: &o.cut, set: &o.set, file: o.cut.file.as_slice(), fl: &o.fl, md: &o.md, ds: &o.ds, nm: &o.nm, sg: &sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: &st, cp: &cp, mr: &mr, kn: &kn, x86: true, target: 0, base: base };
     lo.begin_assembly();
-    let d_pick = find_fn(&o, "pick");
+    let d_entry = find_fn(&o, entry);
     let empty = vec.Vec::<u32>.new();
-    let _ = lo.inst_job(d_pick, empty.as_slice(), decls.NONE);
+    let _ = lo.inst_job(d_entry, empty.as_slice(), decls.NONE);
     lo.static_list(&x);
     debug.assert(lo.end_assembly(), "assembly ok");
     let mut j: usize = 0;
     while j < lo.jobs.len() {
         debug.assert(lo.lower_job(&x, &mut m, j), "lower_job ok");
+        lo.look_up(&x, j);
+        debug.assert(lo.state != lw.S_INTERNAL, "look_up ok");
         j = j + 1;
     }
     lo.begin_assembly();
     lo.assemble(&x, &mut m);
     debug.assert(lo.end_assembly(), "final assembly ok");
-    let txt = dump_lir.lir_txt(&m, &lo);
-    return test_kit.has(txt.as_slice(), "runtime.gpu_probe.available");
+    debug.assert(!dump_lir.partial(&lo), "complete lowering");
+    return dump_lir.lir_txt(&m, &lo);
 }
 
 test fn lib_dispatch_gpu_checks_e0814_and_skips_probe() {
@@ -118,8 +120,12 @@ test fn lib_dispatch_gpu_checks_e0814_and_skips_probe() {
     let c = build_lib(exported, &check_cli);
     debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E0814") && test_kit.has(c.err.as_slice(), "the GPU"), text.lossy_str(c.err.as_slice()).as_str());
 
-    debug.assert(lower_pick_has_probe(files.LINK_EXE), "exe dispatch probes gpu availability");
-    debug.assert(!lower_pick_has_probe(files.LINK_LIB), "lib dispatch skips gpu availability probe");
+    let exe_ir = lower_pick_ir(files.LINK_EXE, "pick");
+    debug.assert(test_kit.has(exe_ir.as_slice(), "runtime.gpu_probe.available") && test_kit.has(exe_ir.as_slice(), "intrinsic.static_addr"), "exe dispatch probes gpu availability");
+    let lib_ir = lower_pick_ir(files.LINK_LIB, "pick");
+    debug.assert(!test_kit.has(lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(lib_ir.as_slice(), "intrinsic.static_addr"), "lib dispatch skips gpu probe and cpu word load");
+    let mixed_lib_ir = lower_pick_ir(files.LINK_LIB, "pick_mixed");
+    debug.assert(!test_kit.has(mixed_lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(mixed_lib_ir.as_slice(), "pick_gpu") && test_kit.has(mixed_lib_ir.as_slice(), "intrinsic.static_addr") && test_kit.has(mixed_lib_ir.as_slice(), "pick_avx"), "mixed lib dispatch keeps cpu arms and skips cuda arm");
 }
 
 test fn sig_takes_fn_value_walks_indirect_types() {
