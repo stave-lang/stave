@@ -1,0 +1,511 @@
+import abi;
+import isel;
+import leb;
+import module;
+import test_wasm;
+import be.layout;
+import ir.model;
+import ir.read;
+import ir.vtypes;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn emit_ir(lines: &[&str], target: u32, emit_sites: bool) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let src = test_wasm.ir_bytes(lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR parses");
+    ld.m.target = target;
+    let mut opts = module.default_opts();
+    opts.emit_site_table = emit_sites;
+    opts.check_target = false;
+    opts.emit_names = true;
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit_with_opts(&ld.m, opts, &mut out) {
+        Result.Ok(()) => { return Result.Ok(out); }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+}
+
+fn find_body(wasm: &[u8], name: &str) -> vec.Vec<u8> {
+    let target = mem.str_bytes(name);
+    let mut pos: usize = 8;
+    let mut imports: usize = 0;
+    let mut code_at: usize = 0;
+    let mut want_idx: usize = 0;
+    let mut found = false;
+    while pos < wasm.len() {
+        let sid = wasm[pos];
+        pos = pos + 1;
+        let slen = test_wasm.read_uleb(wasm, &mut pos) as usize;
+        let end = pos + slen;
+        if sid == leb.SEC_IMPORT {
+            let mut p = pos;
+            imports = test_wasm.read_uleb(wasm, &mut p) as usize;
+        } else if sid == leb.SEC_CODE {
+            code_at = pos;
+        } else if sid == leb.SEC_CUSTOM {
+            let mut p = pos;
+            let nlen = test_wasm.read_uleb(wasm, &mut p) as usize;
+            if wasm[p..p + nlen].eq(mem.str_bytes("name")) {
+                p = p + nlen;
+                while p < end {
+                    let sub = wasm[p];
+                    p = p + 1;
+                    let sub_len = test_wasm.read_uleb(wasm, &mut p) as usize;
+                    let sub_end = p + sub_len;
+                    if sub == 1 {
+                        let cnt = test_wasm.read_uleb(wasm, &mut p) as usize;
+                        for _ in 0..cnt {
+                            let fi = test_wasm.read_uleb(wasm, &mut p) as usize;
+                            let fl = test_wasm.read_uleb(wasm, &mut p) as usize;
+                            if wasm[p..p + fl].eq(target) {
+                                want_idx = fi;
+                                found = true;
+                            }
+                            p = p + fl;
+                        }
+                    }
+                    p = sub_end;
+                }
+            }
+        }
+        pos = end;
+    }
+    debug.assert(found && code_at > 0 && want_idx >= imports, "named body present");
+    let bi = want_idx - imports;
+    let mut p = code_at;
+    let cnt = test_wasm.read_uleb(wasm, &mut p) as usize;
+    debug.assert(bi < cnt, "body index valid");
+    for k in 0..cnt {
+        let bsz = test_wasm.read_uleb(wasm, &mut p) as usize;
+        let bend = p + bsz;
+        if k == bi {
+            let mut out = vec.Vec::<u8>.new();
+            out.extend_from_slice(&wasm[p..bend]);
+            return out;
+        }
+        p = bend;
+    }
+    debug.assert(false, "missing body");
+    return vec.Vec::<u8>.new();
+}
+
+fn local_i32_count(body: &[u8]) -> u64 {
+    let mut p: usize = 0;
+    let n = test_wasm.read_uleb(body, &mut p) as usize;
+    let mut total: u64 = 0;
+    for _ in 0..n {
+        let c = test_wasm.read_uleb(body, &mut p);
+        let vt = body[p];
+        p = p + 1;
+        if vt == abi.VT_I32 {
+            total = total + c;
+        }
+    }
+    return total;
+}
+
+fn count_op(code: &[u8], want: u8) -> usize {
+    let mut p: usize = 0;
+    let n = test_wasm.read_uleb(code, &mut p) as usize;
+    for _ in 0..n {
+        let _ = test_wasm.read_uleb(code, &mut p);
+        p = p + 1;
+    }
+    let mut cnt: usize = 0;
+    while p < code.len() {
+        let op = code[p];
+        p = p + 1;
+        if op == want { cnt = cnt + 1; }
+        if op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE || op == isel.OP_CALL || op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW || op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
+            let _ = test_wasm.read_uleb(code, &mut p);
+        } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
+            let bt = code[p];
+            if (bt & 0x80) != 0 {
+                let _ = test_wasm.read_uleb(code, &mut p);
+            } else {
+                p = p + 1;
+            }
+        } else if op == isel.OP_BR_TABLE {
+            let m = test_wasm.read_uleb(code, &mut p) as usize;
+            for _ in 0..m + 1 {
+                let _ = test_wasm.read_uleb(code, &mut p);
+            }
+        } else if op == isel.OP_CALL_INDIRECT || (op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16) {
+            let _ = test_wasm.read_uleb(code, &mut p);
+            let _ = test_wasm.read_uleb(code, &mut p);
+        } else if op == isel.OP_F32_CONST {
+            p = p + 4;
+        } else if op == isel.OP_F64_CONST {
+            p = p + 8;
+        } else if op == isel.OP_PREFIX_FC {
+            let sub = test_wasm.read_uleb(code, &mut p);
+            if sub == isel.FC_MEMORY_COPY as u64 { p = p + 2; }
+            else if sub == isel.FC_MEMORY_FILL as u64 { p = p + 1; }
+        } else if op == isel.OP_PREFIX_FD {
+            let sub = test_wasm.read_uleb(code, &mut p) as% u32;
+            if sub <= 0x0b || sub == 0x5c || sub == 0x5d {
+                let _ = test_wasm.read_uleb(code, &mut p);
+                let _ = test_wasm.read_uleb(code, &mut p);
+            } else if sub >= 0x54 && sub <= 0x5b {
+                let _ = test_wasm.read_uleb(code, &mut p);
+                let _ = test_wasm.read_uleb(code, &mut p);
+                p = p + 1;
+            } else if sub == 0x0c || sub == 0x0d {
+                p = p + 16;
+            } else if sub >= 0x15 && sub <= 0x34 {
+                p = p + 1;
+            }
+        }
+    }
+    return cnt;
+}
+
+test fn start_sret_guards_overflow_and_over_align() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 array t0 2097152",
+        "type t2 int u 32",
+        "type t3 ptr mut t1",
+        "fn @0 runtime.panic.trap(t2, t2) known {",
+        "b0(%0: t2, %1: t2):",
+        "  unreachable",
+        "}",
+        "fn @1 app.main() -> t1 {",
+        "b0():",
+        "  %0 = slot t3",
+        "  %1 = load t1 %0",
+        "  ret %1",
+        "}",
+    ];
+    let src = test_wasm.ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "start sret IR parses");
+    ld.m.target = 7;
+    ld.m.main = 1;
+    let mut opts = module.default_opts();
+    opts.emit_site_table = false;
+    opts.check_target = false;
+    opts.emit_names = true;
+    let mut wasm = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts, &mut wasm).is_ok(), "start sret emits");
+    let sb = find_body(wasm.as_slice(), "_start");
+    let mut guard = vec.Vec::<u8>.new();
+    guard.push(isel.OP_GLOBAL_GET);
+    guard.push(0);
+    guard.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut guard, (module.STACK_GUARD + module.PANIC_STACK_SIZE) as% i32);
+    guard.push(isel.OP_I32_LT_U);
+    guard.push(isel.OP_GLOBAL_GET);
+    guard.push(0);
+    guard.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut guard, (module.STACK_GUARD + module.PANIC_STACK_SIZE) as% i32);
+    guard.push(isel.OP_I32_SUB);
+    guard.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut guard, 2097152i32);
+    guard.push(isel.OP_I32_LT_U);
+    guard.push(isel.OP_I32_OR);
+    guard.push(isel.OP_IF);
+    guard.push(abi.VT_VOID);
+    debug.assert(test_wasm.has_bytes(sb.as_slice(), guard.as_slice()), "_start checks sp < guard || sp - guard < sz");
+    debug.assert(test_wasm.has_bytes(sb.as_slice(), &[isel.OP_I32_CONST, isel.PK_STACK_OVERFLOW as% u8]), "_start reports StackOverflow");
+    debug.assert(local_i32_count(sb.as_slice()) == 0, "_start align <= 16 needs zero locals");
+
+    let lines_al = [
+        "decl d0 struct app.Wide",
+        "type t0 int u 64",
+        "type t1 vec t0 8",
+        "type t2 adt d0",
+        "type t3 int u 32",
+        "type t4 ptr mut t2",
+        "shape t2 struct t1",
+        "fn @0 app.main() -> t2 {",
+        "b0():",
+        "  %0 = slot t4",
+        "  %1 = load t2 %0",
+        "  ret %1",
+        "}",
+    ];
+    let src_al = test_wasm.ir_bytes(&lines_al);
+    let mut ld_al = read.read(src_al.as_slice());
+    debug.assert(ld_al.ok(), "aligned start sret IR parses");
+    ld_al.m.target = 8;
+    ld_al.m.main = 0;
+    let mut wasm_al = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld_al.m, opts, &mut wasm_al).is_ok(), "aligned start sret emits");
+    let sba = find_body(wasm_al.as_slice(), "_start");
+    debug.assert(local_i32_count(sba.as_slice()) == 1, "_start over-aligned sret allocates one saved_sp local");
+    let mut mask = vec.Vec::<u8>.new();
+    mask.push(isel.OP_I32_SUB);
+    mask.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut mask, -64i32);
+    mask.push(isel.OP_I32_AND);
+    debug.assert(test_wasm.has_bytes(sba.as_slice(), mask.as_slice()), "_start aligns sret buffer to 64");
+    debug.assert(count_op(sba.as_slice(), isel.OP_I32_LT_U) == 2, "_start guards over-aligned main sret buffer");
+    debug.assert(count_op(sba.as_slice(), isel.OP_UNREACHABLE) == 1, "_start traps before decrementing global 0");
+}
+
+test fn over_aligned_frame_saves_aligns_and_restores_sp() {
+    let lines = [
+        "decl d0 struct app.Wide",
+        "type t0 int u 8",
+        "type t1 int u 64",
+        "type t2 vec t1 8",
+        "type t3 adt d0",
+        "type t4 ptr mut t3",
+        "type t5 ptr mut t0",
+        "type t6 bool",
+        "type t7 array t0 32",
+        "type t8 ptr mut t7",
+        "shape t3 struct t0 t2",
+        "fn @0 app.over(t6, t0) -> t0 symbol \"over\" {",
+        "b0(%0: t6, %1: t0):",
+        "  %2 = slot t4",
+        "  %3 = cast t5 %2",
+        "  store () %3 %1",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "b2():",
+        "  ret 0",
+        "}",
+        "fn @1 app.plain(t0) -> t0 symbol \"plain\" {",
+        "b0(%0: t0):",
+        "  %1 = slot t8",
+        "  %2 = cast t5 %1",
+        "  store () %2 %0",
+        "  %3 = load t0 %2",
+        "  ret %3",
+        "}",
+    ];
+    let wasm = emit_ir(&lines, 8, false).unwrap();
+    let bo = find_body(wasm.as_slice(), "app.over");
+    debug.assert(local_i32_count(bo.as_slice()) == 2, "over-aligned frame allocates sp32 and saved_sp");
+    let mut mask = vec.Vec::<u8>.new();
+    mask.push(isel.OP_I32_SUB);
+    mask.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut mask, -64i32);
+    mask.push(isel.OP_I32_AND);
+    debug.assert(test_wasm.has_bytes(bo.as_slice(), mask.as_slice()), "over-aligned frame masks sp to 64-byte alignment");
+    let mut need = vec.Vec::<u8>.new();
+    need.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut need, (128u32 + 63u32) as% i32);
+    need.push(isel.OP_I32_LT_U);
+    need.push(isel.OP_I32_OR);
+    debug.assert(test_wasm.has_bytes(bo.as_slice(), need.as_slice()), "over-aligned frame checks frame_size + (frame_align - 1)");
+    debug.assert(count_op(bo.as_slice(), isel.OP_GLOBAL_SET) == 3, "over-aligned frame restores global 0 on both returns");
+
+    let bp = find_body(wasm.as_slice(), "app.plain");
+    debug.assert(local_i32_count(bp.as_slice()) == 1, "align <= 16 frame keeps zero extra saved_sp local");
+}
+
+test fn alloc_frame64_bounds_and_alignment_checks() {
+    let lines = [
+        "type t0 int u 32",
+        "fn @0 app.f() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let src = test_wasm.ir_bytes(&lines);
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "cx IR parses");
+    let l = layout.Layouts.compute(&ld.m);
+    let sr = vtypes.shape_rows(&ld.m);
+    let reprs = abi.build_repr_table(&ld.m, &l);
+    let empty_u32: [u32; 0] = [];
+    let empty_bool: [bool; 0] = [];
+    let env = isel.ModEnv.{
+        m: &ld.m,
+        l: &l,
+        shape_rows: sr.as_slice(),
+        reprs: reprs.as_slice(),
+        emit_site_table: false,
+        func_idx: &empty_u32,
+        table_idx: &empty_u32,
+        thunk_table_idx: &empty_u32,
+        str_addr: &empty_u32,
+        static_addr: &empty_u32,
+        site_table_addr: 0,
+        heap_base: 0,
+        trap_func: model.NONE,
+        cpu_init_func: model.NONE,
+        fmod32_func: model.NONE,
+        fmod64_func: model.NONE,
+        fma32_func: model.NONE,
+        fma64_func: model.NONE,
+        stack_guard: module.STACK_GUARD,
+        panic_stack_top: 0,
+        in_panic_fn: &empty_bool,
+    };
+    let mut sigs = abi.SigTable.new();
+
+    {
+        let mut cx1 = isel.Cx.new(&env, &mut sigs, 0);
+        let _ = cx1.alloc_frame64(64, 48);
+        debug.assert(cx1.failed(), "non-power-of-two align refused");
+    }
+    {
+        let mut cx2 = isel.Cx.new(&env, &mut sigs, 0);
+        let _ = cx2.alloc_frame64(64, 0x1_0000_0000u64);
+        debug.assert(cx2.failed(), "align > u32::MAX refused");
+    }
+    {
+        let mut cx3 = isel.Cx.new(&env, &mut sigs, 0);
+        let _ = cx3.alloc_frame64(0x1_0000_0010u64, 16);
+        debug.assert(cx3.failed(), "slot size > MAX_FRAME_BYTES refused");
+    }
+    {
+        let mut cx4 = isel.Cx.new(&env, &mut sigs, 0);
+        let _ = cx4.alloc_frame64(0x7fff_ffe0u64, 64);
+        debug.assert(cx4.failed(), "frame plus over-align headroom > MAX_FRAME_BYTES refused");
+    }
+    {
+        let mut cx5 = isel.Cx.new(&env, &mut sigs, 0);
+        let off = cx5.alloc_frame64(0x7fff_ffb0u64, 64);
+        debug.assert(!cx5.failed() && off == 0 && cx5.frame_size == 0x7fff_ffb0u32 && cx5.frame_align == 64u32, "exact boundary accepted");
+    }
+}
+
+test fn zst_large_array_u32_idx_emits() {
+    let lines = [
+        "decl d0 struct app.Empty",
+        "type t0 adt d0",
+        "type t1 array t0 4294967301",
+        "type t2 int u 32",
+        "type t3 int u size",
+        "type t4 ptr mut t1",
+        "shape t0 struct",
+        "fn @0 app.get_val(t1, t2) -> t0 {",
+        "b0(%0: t1, %1: t2):",
+        "  %2 = cast t3 %1",
+        "  %3 = get t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 app.call_it(t2) -> t2 symbol \"call_it\" {",
+        "b0(%0: t2):",
+        "  %1 = slot t4",
+        "  %2 = load t1 %1",
+        "  %3 = call t0 @0 %2 %0",
+        "  ret 1",
+        "}",
+    ];
+    let w32 = emit_ir(&lines, 7, false);
+    debug.assert(w32.is_ok(), "zst large array u32 index emits on wasm32");
+    let wsimd = emit_ir(&lines, 8, false);
+    debug.assert(wsimd.is_ok(), "zst large array u32 index emits on wasm32+simd128");
+}
+
+test fn oversized_slot_refused_without_truncation() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 array t0 4294967312",
+        "type t2 ptr mut t1",
+        "type t3 int u 32",
+        "type t4 int u size",
+        "type t5 ptr mut t0",
+        "fn @0 app.slot_trunc() -> t3 symbol \"slot_trunc\" {",
+        "b0():",
+        "  %0 = slot t2",
+        "  %1 = cast t4 %0",
+        "  %2 = add.wrap t4 %1 4294967296",
+        "  %3 = cast t5 %2",
+        "  store () %3 77",
+        "  %4 = cast t5 %0",
+        "  %5 = load t0 %4",
+        "  %6 = cast t3 %5",
+        "  ret %6",
+        "}",
+    ];
+    let res = emit_ir(&lines, 8, false);
+    debug.assert(res.is_err(), "slot larger than MAX_FRAME_BYTES is refused");
+}
+
+test fn mem_intrinsic_len_guards_u64() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 ptr const t0",
+        "type t3 int u size",
+        "type t4 int u 32",
+        "type t5 array t0 16",
+        "type t6 ptr mut t5",
+        "static 0 t5 app.BUF",
+        "fn @0 app.fill_const_hi() {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t6 0",
+        "  %1 = cast t1 %0",
+        "  intrinsic.fill_bytes () %1 66 4294967296",
+        "  ret",
+        "}",
+        "fn @1 app.copy_const_hi() {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t6 0",
+        "  %1 = cast t1 %0",
+        "  %2 = cast t2 %0",
+        "  intrinsic.copy_bytes () %1 %2 4294967297",
+        "  ret",
+        "}",
+        "fn @2 app.fill_dyn(t3) {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.static_addr t6 0",
+        "  %2 = cast t1 %1",
+        "  intrinsic.fill_bytes () %2 66 %0",
+        "  ret",
+        "}",
+        "fn @3 app.zero_dyn(t3) {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.static_addr t6 0",
+        "  %2 = cast t1 %1",
+        "  intrinsic.zero_bytes () %2 %0",
+        "  ret",
+        "}",
+        "fn @4 app.copy_u32(t4) {",
+        "b0(%0: t4):",
+        "  %1 = intrinsic.static_addr t6 0",
+        "  %2 = cast t1 %1",
+        "  %3 = cast t2 %1",
+        "  %4 = cast t3 %0",
+        "  intrinsic.copy_bytes () %2 %3 %4",
+        "  ret",
+        "}",
+    ];
+    let wasm = emit_ir(&lines, 8, false).unwrap();
+    debug.assert(count_op(find_body(wasm.as_slice(), "app.fill_const_hi").as_slice(), isel.OP_UNREACHABLE) == 1, "fill_bytes const >= 2^32 traps");
+    debug.assert(count_op(find_body(wasm.as_slice(), "app.copy_const_hi").as_slice(), isel.OP_UNREACHABLE) == 1, "copy_bytes const >= 2^32 traps");
+    let fd = find_body(wasm.as_slice(), "app.fill_dyn");
+    debug.assert(test_wasm.has_bytes(fd.as_slice(), &[isel.OP_I64_SHR_U, isel.OP_I64_CONST, 0, isel.OP_I64_NE, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "fill_bytes dynamic u64 checks high 32 bits");
+    debug.assert(count_op(fd.as_slice(), isel.OP_I32_WRAP_I64) == 1, "fill_bytes dynamic u64 wraps after guard");
+    let zd = find_body(wasm.as_slice(), "app.zero_dyn");
+    debug.assert(test_wasm.has_bytes(zd.as_slice(), &[isel.OP_I64_SHR_U, isel.OP_I64_CONST, 0, isel.OP_I64_NE, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "zero_bytes dynamic u64 checks high 32 bits");
+    let cu = find_body(wasm.as_slice(), "app.copy_u32");
+    debug.assert(count_op(cu.as_slice(), isel.OP_UNREACHABLE) == 0, "u32-bounded copy_bytes omits high-bit guard");
+}
+
+test fn stackified_min_num_max_num_emit_typed_if() {
+    let lines = [
+        "type t0 float 32",
+        "type t1 float 64",
+        "fn @0 app.mix32(t0, t0, t0) -> t0 symbol \"mix32\" {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = min_num t0 %0 %1",
+        "  %4 = max_num t0 %3 %2",
+        "  %5 = add t0 %4 %0",
+        "  ret %5",
+        "}",
+        "fn @1 app.mix64(t1, t1, t1) -> t1 symbol \"mix64\" {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = max_num t1 %0 %1",
+        "  %4 = min_num t1 %3 %2",
+        "  %5 = sub t1 %4 %1",
+        "  ret %5",
+        "}",
+    ];
+    let wasm = emit_ir(&lines, 8, false).unwrap();
+    let b32 = find_body(wasm.as_slice(), "app.mix32");
+    debug.assert(test_wasm.has_bytes(b32.as_slice(), &[isel.OP_IF, abi.VT_F32]), "f32 min_num/max_num uses typed f32 if");
+    let b64 = find_body(wasm.as_slice(), "app.mix64");
+    debug.assert(test_wasm.has_bytes(b64.as_slice(), &[isel.OP_IF, abi.VT_F64]), "f64 min_num/max_num uses typed f64 if");
+}

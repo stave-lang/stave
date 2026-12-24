@@ -1,0 +1,140 @@
+//~ EXIT 0
+import std.debug;
+import std.mem;
+
+fn id32(x: f32) -> f32 {
+    return x;
+}
+
+fn id64(x: f64) -> f64 {
+    return x;
+}
+
+fn b32(x: f32) -> u32 {
+    return mem.f32_bits(x);
+}
+
+fn b64(x: f64) -> u64 {
+    return mem.f64_bits(x);
+}
+
+fn f32b(b: u32) -> f32 {
+    return mem.f32_from_bits(b);
+}
+
+fn f64b(b: u64) -> f64 {
+    return mem.f64_from_bits(b);
+}
+
+fn is_qnan32(x: f32) -> bool {
+    let b = b32(x);
+    return (b & 0x7f80_0000) == 0x7f80_0000 && (b & 0x007f_ffff) != 0 && (b & 0x0040_0000) != 0;
+}
+
+fn is_qnan64(x: f64) -> bool {
+    let b = b64(x);
+    return (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (b & 0x000f_ffff_ffff_ffff) != 0 && (b & 0x0008_0000_0000_0000) != 0;
+}
+
+fn stack_expr_f32(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    return a.min_num(b) + c.max_num(d);
+}
+
+fn stack_expr_f64(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    return a.min_num(b) + c.max_num(d);
+}
+
+fn stack_chain_f32(a: f32, b: f32, c: f32) -> f32 {
+    return a.min_num(b).fma(c.max_num(a), b.max_num(c));
+}
+
+fn stack_chain_f64(a: f64, b: f64, c: f64) -> f64 {
+    return a.min_num(b).fma(c.max_num(a), b.max_num(c));
+}
+
+fn discard_f32(a: f32, b: f32) {
+    let _ = a.min_num(b);
+    let _ = a.max_num(b);
+    let _ = a.min_num(b) + b.max_num(a);
+}
+
+fn discard_f64(a: f64, b: f64) {
+    let _ = a.min_num(b);
+    let _ = a.max_num(b);
+    let _ = a.min_num(b) + b.max_num(a);
+}
+
+fn main() {
+    let pz32 = f32b(0);
+    let nz32 = f32b(0x8000_0000);
+    let one32 = id32(1.0);
+    let two32 = id32(2.0);
+    let four32 = id32(4.0);
+    let n1_32 = id32(-1.0);
+    let inf32 = f32b(0x7f80_0000);
+    let qnan32 = f32b(0x7fc0_0000);
+    let snan32 = f32b(0x7f80_0001);
+    let neg_snan32 = f32b(0xff81_2345);
+    let sub32 = f32b(1);
+
+    debug.assert(b32(nz32.abs()) == 0, "f32 abs");
+    debug.assert(b32(four32.sqrt()) == b32(two32), "f32 sqrt");
+    debug.assert(b32(id32(-0.5).floor()) == b32(n1_32), "f32 floor");
+    debug.assert(b32(id32(0.5).ceil()) == b32(one32), "f32 ceil");
+    debug.assert(b32(id32(2.5).round()) == b32(two32), "f32 round");
+    debug.assert(b32(id32(-1.9).trunc()) == b32(n1_32), "f32 trunc");
+    debug.assert(b32(two32.copysign(n1_32)) == b32(-2.0), "f32 copysign");
+    debug.assert(b32(nz32.min(pz32)) == 0x8000_0000 && b32(nz32.max(pz32)) == 0, "f32 min/max");
+    debug.assert(is_qnan32(qnan32.min(one32)) && is_qnan32(snan32.max(one32)), "f32 min/max NaN");
+    debug.assert(b32(snan32.min_num(nz32)) == 0x8000_0000, "f32 min_num(SNaN, -0)");
+    debug.assert(b32(one32.min_num(neg_snan32)) == b32(one32), "f32 min_num(1, neg_snan)");
+    debug.assert(b32(qnan32.max_num(sub32)) == 1, "f32 max_num(QNaN, sub)");
+    debug.assert(is_qnan32(neg_snan32.min_num(snan32)) && is_qnan32(qnan32.max_num(snan32)), "f32 min_num/max_num NaN");
+    let fx = id32(1.000244140625);
+    let fc = id32(-1.00048828125);
+    debug.assert(b32(fx.fma(fx, fc)) == 0x3380_0000, "f32 fma single rounding");
+    debug.assert(is_qnan32(inf32.fma(pz32, one32)), "f32 fma inf*0+1");
+    debug.assert(b32(id32(5.0).clamp(pz32, two32)) == b32(two32), "f32 clamp");
+    debug.assert(qnan32.is_nan() && !one32.is_nan() && one32.is_finite() && !inf32.is_finite(), "f32 predicates");
+    debug.assert(b32(stack_expr_f32(snan32, two32, qnan32, four32)) == b32(id32(6.0)), "f32 stackified binary expr");
+    debug.assert(b32(stack_chain_f32(two32, four32, one32)) == b32(id32(8.0)), "f32 stackified chain");
+    discard_f32(snan32, two32);
+    let _ = one32.min_num(two32);
+    let _ = one32.max_num(two32);
+
+    let pz64 = f64b(0);
+    let nz64 = f64b(0x8000_0000_0000_0000);
+    let one64 = id64(1.0);
+    let two64 = id64(2.0);
+    let four64 = id64(4.0);
+    let n1_64 = id64(-1.0);
+    let inf64 = f64b(0x7ff0_0000_0000_0000);
+    let qnan64 = f64b(0x7ff8_0000_0000_0000);
+    let snan64 = f64b(0x7ff0_0000_0000_0001);
+    let neg_snan64 = f64b(0xfff0_0000_0000_0002);
+
+    debug.assert(b64(nz64.abs()) == 0, "f64 abs");
+    debug.assert(b64(four64.sqrt()) == b64(two64), "f64 sqrt");
+    debug.assert(b64(id64(-0.5).floor()) == b64(n1_64), "f64 floor");
+    debug.assert(b64(id64(0.5).ceil()) == b64(one64), "f64 ceil");
+    debug.assert(b64(id64(2.5).round()) == b64(two64), "f64 round");
+    debug.assert(b64(id64(-1.9).trunc()) == b64(n1_64), "f64 trunc");
+    debug.assert(b64(two64.copysign(n1_64)) == b64(-2.0), "f64 copysign");
+    debug.assert(b64(nz64.min(pz64)) == 0x8000_0000_0000_0000 && b64(nz64.max(pz64)) == 0, "f64 min/max");
+    debug.assert(is_qnan64(snan64.min(one64)) && is_qnan64(one64.max(qnan64)), "f64 min/max NaN");
+    debug.assert(b64(snan64.min_num(nz64)) == 0x8000_0000_0000_0000, "f64 min_num(SNaN, -0)");
+    debug.assert(b64(one64.max_num(neg_snan64)) == b64(one64), "f64 max_num(1, neg_snan)");
+    debug.assert(is_qnan64(neg_snan64.min_num(snan64)) && is_qnan64(qnan64.max_num(snan64)), "f64 min_num/max_num NaN");
+    let a64 = f64b(0x3fb9_9999_9999_999a);
+    let b64_v = f64b(0x4024_0000_0000_0000);
+    let c64 = f64b(0xbff0_0000_0000_0000);
+    debug.assert(b64(a64.fma(b64_v, c64)) == 0x3c90_0000_0000_0000, "f64 fma single rounding");
+    debug.assert(is_qnan64(inf64.fma(pz64, one64)), "f64 fma inf*0+1");
+    debug.assert(b64(id64(3.0).clamp(n1_64, two64)) == b64(two64), "f64 clamp");
+    debug.assert(qnan64.is_nan() && !one64.is_nan() && one64.is_finite() && !inf64.is_finite(), "f64 predicates");
+    debug.assert(b64(stack_expr_f64(snan64, two64, qnan64, four64)) == b64(id64(6.0)), "f64 stackified binary expr");
+    debug.assert(b64(stack_chain_f64(two64, four64, one64)) == b64(id64(8.0)), "f64 stackified chain");
+    discard_f64(snan64, two64);
+    let _ = one64.min_num(two64);
+    let _ = one64.max_num(two64);
+}

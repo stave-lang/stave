@@ -1,0 +1,39 @@
+//~ EXIT 0
+import std.debug;
+
+struct AlignedWide {
+    pub a: u8,
+    pub v: u64x8,
+}
+
+impl Copy for AlignedWide {}
+
+fn check_inner(x: u64) -> usize {
+    let s = AlignedWide.{ a: x as% u8, v: u64x8.splat(x) };
+    let addr = (&s as *const AlignedWide) as usize;
+    return addr % align_of::<AlignedWide>();
+}
+
+fn check_multi_exit(flag: bool, x: u64) -> usize {
+    let s = AlignedWide.{ a: x as% u8, v: u64x8.splat(x) };
+    let rem = ((&s as *const AlignedWide) as usize) % align_of::<AlignedWide>();
+    if flag {
+        return rem +% (s.v.extract::<0>() as% usize & 0usize);
+    }
+    return rem;
+}
+
+fn check_padded(x: u64) -> usize {
+    let pad: [u64; 2] = [x, x +% 1u64];
+    let r0 = check_inner(pad[0usize]);
+    let r1 = check_multi_exit(true, pad[1usize]);
+    let r2 = check_multi_exit(false, pad[0usize]);
+    debug.assert(pad[0usize] == x && pad[1usize] == (x +% 1u64), "caller frame preserved");
+    return r0 | r1 | r2;
+}
+
+fn main() {
+    debug.assert(align_of::<AlignedWide>() == 64usize, "alignment is 64");
+    debug.assert(check_inner(7u64) == 0usize, "direct aligned frame");
+    debug.assert(check_padded(9u64) == 0usize, "padded caller aligned frame");
+}
