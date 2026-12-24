@@ -72,6 +72,12 @@ if [ -z "$LEGS" ]; then
   if [ -n "$QEMU_BIN" ] && [ -x "$QEMU_BIN" ]; then
     LEGS="$LEGS,a64-debug,a64-release"
   else
+    case ",${STAVE_REQUIRE_LEGS:-}," in
+      *,a64,*)
+        echo "randprog: the a64 leg is required (STAVE_REQUIRE_LEGS) and there is no qemu-aarch64" >&2
+        exit 1
+        ;;
+    esac
     echo "randprog: skipping a64 legs (qemu-aarch64 not found)" >&2
   fi
 fi
