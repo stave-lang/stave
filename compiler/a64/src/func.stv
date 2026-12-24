@@ -208,11 +208,12 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
             an.relayout(m, &cx.layouts, &mut walk, cx.tys.as_slice(), f as usize)?;
             continue;
         }
+        let frameless = can_elide_frame(&g);
         let mut a = asm.Asm.new();
         mem.swap(&mut a, &mut g.a);
         match a.finish() {
             Result.Ok(code) => {
-                let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+                let total = if frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
                 return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps } });
             }
             Result.Err(e) => {
@@ -656,13 +657,94 @@ fn c_narrow(g: &cg.Cg, t: abi.Ty) -> Option<abi.Sc> {
     };
 }
 
-fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+fn can_elide_frame(g: &cg.Cg) -> bool {
+    if !g.cx.release { return false; }
+    if g.an.frame != 0 || !g.an.saved.is_empty() { return false; }
     let fi = g.f as usize;
-    if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
-        alt_entry(g)?;
+    if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 { return false; }
+    if g.has_reserve || g.reserve_below != 0 { return false; }
+    let ret_tid = g.m.fn_ret.as_slice()[fi];
+    if ret_tid != cg.NONE {
+        let is_mem_ret = match g.cx.ty(ret_tid) {
+            abi.Ty.Mem.{ size: _, al: _ } => true,
+            _ => false,
+        };
+        if is_mem_ret { return false; }
     }
-    cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
-    cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
+    let mut ptids = vec.Vec::<u32>.with_capacity(np);
+    for k in 0..np {
+        ptids.push(g.val_tid(p0 + (k as% u32)));
+    }
+    let mut args = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), ptids.as_slice(), false, &mut args);
+    let xs = args.as_slice();
+    for k in 0..xs.len() {
+        let on_stack = match xs[k].loc {
+            abi.Loc.Stack(_) => true,
+            _ => false,
+        };
+        if on_stack { return false; }
+    }
+    let has_trap_sym = g.cx.trap_sym != cg.NONE;
+    let blo = g.blk_lo as usize;
+    let bn = g.m.fn_blk_n.as_slice()[fi] as usize;
+    if bn == 0 { return false; }
+    for b in blo..blo + bn {
+        let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+        for k in il..il + in_n {
+            let ku = k as% u32;
+            let op = g.op(ku);
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR {
+                return false;
+            }
+            if panic_kind(op) != cg.NOREG {
+                return false;
+            }
+            let mut tid = g.ins_ty(ku);
+            if tid == cg.NONE {
+                let r = g.ins_res(ku);
+                if r != cg.NONE { tid = g.val_tid(r); }
+            }
+            let is_fp = if tid != cg.NONE then match g.cx.ty(tid) {
+                abi.Ty.Sc(s) => s.is_fp(),
+                _ => false,
+            } else false;
+            let is_fp_fmt = if tid != cg.NONE then match g.cx.ty(tid) {
+                abi.Ty.Sc(s) => s.float_fmt().is_some(),
+                _ => false,
+            } else false;
+            if op == tk.IR_T_KW_REM {
+                if is_fp || has_trap_sym || tid == cg.NONE { return false; }
+            }
+            if has_trap_sym {
+                if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
+                    if !is_fp_fmt { return false; }
+                }
+                if op == tk.IR_T_KW_NEG && !is_fp { return false; }
+                if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_CHECK_DOT_BOUNDS || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET {
+                    return false;
+                }
+                if op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let fi = g.f as usize;
+    if !can_elide_frame(g) {
+        if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
+            alt_entry(g)?;
+        }
+        cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
+        cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+    }
     let frame = g.an.frame as i64;
     if frame > 4096 {
         let pages = frame / 4096;
@@ -718,15 +800,31 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             _ => {}
         }
     }
-    let nsaved = g.an.saved.len();
-    for k in 0..nsaved {
-        let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as% i64) + 1);
-        if sr.fp {
-            g.stf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
-        } else {
-            g.st(inst.MemSize.X, cg.xr(sr.reg), asm.FP, off)?;
+    let saved = g.an.saved.as_slice();
+    let nsaved = saved.len();
+    let mut k: usize = 0;
+    while k < nsaved {
+        let sr0 = saved[k];
+        let off0 = -8i64 * ((k as% i64) + 1);
+        if k + 1 < nsaved {
+            let sr1 = saved[k + 1];
+            let off1 = -8i64 * ((k as% i64) + 2);
+            if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
+                if sr0.fp {
+                    cg.ck(g.a.stp_fp(inst.VecSize.D, cg.vr(sr1.reg), cg.vr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                } else {
+                    cg.ck(g.a.stp(cg.X, cg.xr(sr1.reg), cg.xr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                }
+                k = k + 2;
+                continue;
+            }
         }
+        if sr0.fp {
+            g.stf(inst.VecSize.D, cg.vr(sr0.reg), asm.FP, off0)?;
+        } else {
+            g.st(inst.MemSize.X, cg.xr(sr0.reg), asm.FP, off0)?;
+        }
+        k = k + 1;
     }
     let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
     let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
@@ -847,19 +945,37 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     return Result.Ok(());
 }
 
-fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
-    let nsaved = g.an.saved.len();
-    for k in 0..nsaved {
-        let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as% i64) + 1);
-        if sr.fp {
-            g.ldf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
-        } else {
-            g.ld(inst.MemSize.X, false, cg.xr(sr.reg), asm.FP, off)?;
+pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let saved = g.an.saved.as_slice();
+    let nsaved = saved.len();
+    let mut k: usize = 0;
+    while k < nsaved {
+        let sr0 = saved[k];
+        let off0 = -8i64 * ((k as% i64) + 1);
+        if k + 1 < nsaved {
+            let sr1 = saved[k + 1];
+            let off1 = -8i64 * ((k as% i64) + 2);
+            if sr0.fp == sr1.fp && sr0.reg != sr1.reg && off1 >= -512 && off1 <= 504 {
+                if sr0.fp {
+                    cg.ck(g.a.ldp_fp(inst.VecSize.D, cg.vr(sr1.reg), cg.vr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                } else {
+                    cg.ck(g.a.ldp(cg.X, cg.xr(sr1.reg), cg.xr(sr0.reg), inst.Addr.Off(asm.FP, off1)))?;
+                }
+                k = k + 2;
+                continue;
+            }
         }
+        if sr0.fp {
+            g.ldf(inst.VecSize.D, cg.vr(sr0.reg), asm.FP, off0)?;
+        } else {
+            g.ld(inst.MemSize.X, false, cg.xr(sr0.reg), asm.FP, off0)?;
+        }
+        k = k + 1;
     }
-    cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
-    cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    if !can_elide_frame(g) {
+        cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
+        cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    }
     g.a.ret();
     return Result.Ok(());
 }
