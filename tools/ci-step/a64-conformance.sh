@@ -13,6 +13,7 @@ if [ "$(uname -m)" != aarch64 ]; then
   where=qemu
   if command -v qemu-aarch64 >/dev/null 2>&1; then
     runner=qemu-aarch64
+    export QEMU_RESERVED_VA=0x400000000000
   else
     case ",${STAVE_REQUIRE_LEGS:-}," in
       *,a64,*)
