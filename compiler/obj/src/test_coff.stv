@@ -4,14 +4,20 @@ import reloc;
 import std.debug;
 import std.mem;
 
+fn rd_le(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..n {
+        v = v | ((b[at + i] as u64) << ((8 * i) as% u64));
+    }
+    return v;
+}
+
 fn rd16(b: &[u8], at: usize) -> u16 {
-    return (b[at] as u16) | ((b[at + 1] as u16) << 8);
+    return rd_le(b, at, 2) as% u16;
 }
 
 fn rd64(b: &[u8], at: usize) -> u64 {
-    let lo = reloc.rd32(b, at) as u64;
-    let hi = reloc.rd32(b, at + 4) as u64;
-    return lo | (hi << 32);
+    return rd_le(b, at, 8);
 }
 
 fn refused_with(img: &image.Image, want: &str) {
