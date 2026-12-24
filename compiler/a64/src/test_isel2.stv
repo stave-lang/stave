@@ -74,7 +74,7 @@ fn first_back_branch(ws: &[u32]) -> (usize, usize) {
             if (imm26 & 0x0200_0000u32) != 0u32 {
                 let d = ((imm26 | 0xfc00_0000u32) as% i32) as i64;
                 let t = (i as% i64) + d;
-                if t >= 0 { return (t as usize, i); }
+                if t >= 0 { return (t as% usize, i); }
             }
         }
         if (w & 0xff00_0010u32) == 0x5400_0000u32 {
@@ -82,7 +82,7 @@ fn first_back_branch(ws: &[u32]) -> (usize, usize) {
             if (imm19 & 0x0004_0000u32) != 0u32 {
                 let d = ((imm19 | 0xfff8_0000u32) as% i32) as i64;
                 let t = (i as% i64) + d;
-                if t >= 0 { return (t as usize, i); }
+                if t >= 0 { return (t as% usize, i); }
             }
         }
         i = i + 1;
