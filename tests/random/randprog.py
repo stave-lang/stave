@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 INTS = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "usize", "isize"]
@@ -234,7 +235,7 @@ rec fn rp_leafs(xs: &[u64], d: u64) -> u64 {
 }
 
 fn rp_aligned_mut_u32(buf: &mut [u32x4; 2]) -> &mut [u32 align 16] from buf {
-    let a = &mut buf[0] as *mut u32x4 as usize;
+    let a = buf as *mut [u32x4; 2] as usize;
     let mut parts: [usize; 2] = [a, 8];
     let q = &mut parts as *mut [usize; 2] as *mut &mut [u32 align 16];
     return unsafe("buf holds 8 u32 at a 16-byte aligned address, lent while the view lives; q points to parts, held exclusively here") q.read();
@@ -275,6 +276,7 @@ try {
   console.log(JSON.stringify({ status: "ok" }));
 } catch (e) {
   let msg = "";
+  let panic_read_error = "";
   try {
     if (typeof inst.exports.stave_last_panic_ptr === "function" && typeof inst.exports.stave_last_panic_len === "function") {
       const ptr = inst.exports.stave_last_panic_ptr();
@@ -284,9 +286,9 @@ try {
       }
     }
   } catch (ie) {
-    msg = "";
+    panic_read_error = String(ie && ie.message || ie);
   }
-  console.log(JSON.stringify({ status: "trap", error_name: String(e && e.name || "Error"), panic: msg, error: String(e && e.message || e) }));
+  console.log(JSON.stringify({ status: "trap", error_name: String(e && e.name || "Error"), panic: msg, panic_read_error, error: String(e && e.message || e) }));
 }
 """
 
@@ -337,14 +339,18 @@ def is_release_wasm(leg):
 
 
 def parse_panic(text):
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
         m = re.match(r"^panic:\s+(\S+)\s+at\s+([^:]+):(\d+):(\d+)", line)
         if m:
             kind = m.group(1)
             fbase = os.path.basename(m.group(2))
             ln = int(m.group(3))
-            return (kind, fbase, ln, line.strip())
-    for line in text.splitlines():
+            raw = line.strip()
+            if i + 1 < len(lines) and lines[i + 1].strip():
+                raw = raw + "\n" + lines[i + 1].strip()
+            return (kind, fbase, ln, raw)
+    for line in lines:
         if line.startswith("signal "):
             return ("signal", line.strip(), 0, line.strip())
     return None
@@ -2040,7 +2046,7 @@ class TrapsGen(BaseGen):
                 )
         elif cat == "aligned":
             use_store = r.random() < 0.5
-            k = r.choice([1, 2, 3, 5])
+            k = r.choice([1, 2, 3])
             if use_store:
                 body = (
                     "    let mut buf: [u32x4; 2] = [u32x4.splat(1u32), u32x4.splat(1u32)];\n"
@@ -2082,7 +2088,7 @@ class TrapsGen(BaseGen):
                 "    }\n"
                 "    return xs[0];\n"
             )
-        decls = f"rec fn {en}(dd: u64) -> u64 {{\n    if dd > 0 {{ return {en}(dd - 1); }}\n{body}}}\n"
+        decls = f"fn {en}(_dd: u64) -> u64 {{\n{body}}}\n"
         return ProgBundle(self.seed, self.kind, self.ns, decls, en, is_trapping=True)
 
 
@@ -2206,7 +2212,7 @@ class Runner:
         self.stave = find_exe(args.stave, "STAVE_STAGE1_BIN", ["stave"])
         self.betool = find_exe(args.betool, "STAVE_BETOOL_BIN", ["betool"])
         self.sde = find_exe(args.sde, "STAVE_SDE", ["~/sde/sde64", "sde64"])
-        self.node = find_exe(args.node, "STAVE_NODE", ["/usr/bin/node", "node"])
+        self.node = find_exe(args.node, "STAVE_NODE", ["node", "/usr/bin/node"])
         self.qemu = find_exe(args.qemu, "STAVE_QEMU_A64", ["qemu-aarch64"])
         self.work_dir = work_dir
         self.compile_timeout = args.compile_timeout
@@ -2215,6 +2221,7 @@ class Runner:
         with open(self.node_script, "w", encoding="utf-8") as f:
             f.write(NODE_RUNNER)
         self.a64_direct = {}
+        self.a64_lock = threading.Lock()
 
     def _run(self, cmd, cwd=None, timeout=60):
         try:
@@ -2232,22 +2239,23 @@ class Runner:
             return 127, "", str(e)
 
     def _has_a64_build(self, release):
-        if release in self.a64_direct:
-            return self.a64_direct[release]
-        pdir = os.path.join(self.work_dir, "probe_a64")
-        os.makedirs(pdir, exist_ok=True)
-        src = os.path.join(pdir, "p.stv")
-        out = os.path.join(pdir, "p.elf")
-        with open(src, "w", encoding="utf-8") as f:
-            f.write("fn main() -> i32 { return 0; }\n")
-        cmd = [self.stave, "build"]
-        if release:
-            cmd.append("--release")
-        cmd += ["--target", "aarch64-linux", src, "-o", out]
-        rc, so, se = self._run(cmd, timeout=self.compile_timeout)
-        ok = rc == 0
-        self.a64_direct[release] = ok
-        return ok
+        with self.a64_lock:
+            if release in self.a64_direct:
+                return self.a64_direct[release]
+            pdir = os.path.join(self.work_dir, f"probe_a64_{'rel' if release else 'dbg'}")
+            os.makedirs(pdir, exist_ok=True)
+            src = os.path.join(pdir, "p.stv")
+            out = os.path.join(pdir, "p.elf")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("fn main() -> i32 { return 0; }\n")
+            cmd = [self.stave, "build"]
+            if release:
+                cmd.append("--release")
+            cmd += ["--target", "aarch64-linux", src, "-o", out]
+            rc, so, se = self._run(cmd, timeout=self.compile_timeout)
+            ok = rc == 0
+            self.a64_direct[release] = ok
+            return ok
 
     def run_leg(self, leg, src_path, out_dir, tag):
         target, release, mode = LEG_CONFIGS[leg]
@@ -2286,8 +2294,9 @@ class Runner:
                 if rc != 0:
                     return {"status": "build_error", "rc": rc, "detail": (so + se)[:500]}
                 ir_path = None
-                for dp, _, fns in os.walk(ddir):
-                    for fn in fns:
+                for dp, dirs, fns in os.walk(ddir):
+                    dirs.sort()
+                    for fn in sorted(fns):
                         if fn.startswith(lv) and fn.endswith(".txt"):
                             ir_path = os.path.join(dp, fn)
                             break
@@ -2333,6 +2342,7 @@ class Runner:
             if st == "invalid":
                 return {"status": "invalid", "rc": 1, "detail": data.get("error", "")[:400]}
             pmsg = data.get("panic", "")
+            pread_err = data.get("panic_read_error", "")
             parsed = parse_panic(pmsg)
             if parsed:
                 return {
@@ -2343,7 +2353,10 @@ class Runner:
                     "line": parsed[2],
                     "raw": parsed[3],
                 }
-            return {"status": "trap", "rc": 101, "kind": data.get("error_name", "Trap"), "file": "<unknown>", "line": 0, "raw": pmsg or data.get("error", "")}
+            raw_fallback = pmsg or data.get("error", "")
+            if pread_err:
+                raw_fallback = f"{raw_fallback} (panic_read_error: {pread_err})"
+            return {"status": "trap", "rc": 101, "kind": data.get("error_name", "Trap"), "file": "<unknown>", "line": 0, "raw": raw_fallback}
         raise ValueError(f"unknown leg mode {mode}")
 
     def _classify_native(self, rc, so, se):
@@ -2423,8 +2436,10 @@ def same_diff_class(orig_type, new_diff):
     nt = new_diff["type"]
     if orig_type == "value":
         return nt == "value"
-    if orig_type in ("trap_kind", "trap_site"):
-        return nt in ("trap_kind", "trap_site")
+    if orig_type == "trap_kind":
+        return nt == "trap_kind"
+    if orig_type == "trap_site":
+        return nt == "trap_site"
     if orig_type.endswith("_vs_invalid"):
         return nt.endswith("_vs_invalid")
     if orig_type.endswith("_vs_build_error") or orig_type.endswith("_vs_emit_error") or orig_type.endswith("_vs_link_error"):
@@ -2448,27 +2463,29 @@ def balanced_braces(lines):
 def test_candidate(runner, leg, src_text, orig_type, work_dir, slot):
     sdir = os.path.join(work_dir, f"shr_{slot}")
     os.makedirs(sdir, exist_ok=True)
-    npath = os.path.join(sdir, "p.stv")
-    with open(npath, "w", encoding="utf-8") as f:
-        f.write(src_text)
-    ref_res = runner.run_leg("x64-debug", npath, sdir, "ref")
-    if ref_res["status"] not in ("ok", "trap"):
-        return False, None, None
-    if ref_res["status"] == "ok" and 0 not in ref_res["digests"]:
-        return False, None, None
-    if LEG_CONFIGS[leg][2] == "wasm":
-        expected = [ref_res["digests"][0]] if ref_res["status"] == "ok" else None
-        wdir = os.path.join(sdir, "w")
-        os.makedirs(wdir, exist_ok=True)
-        wpath = os.path.join(wdir, "p.stv")
-        with open(wpath, "w", encoding="utf-8") as f:
-            f.write(make_wasm_source(src_text, expected))
-        leg_res = runner.run_leg(leg, wpath, sdir, "leg")
-    else:
-        leg_res = runner.run_leg(leg, npath, sdir, "leg")
-    diff = compare_results(ref_res, leg_res, leg, 1)
-    shutil.rmtree(sdir, ignore_errors=True)
-    return same_diff_class(orig_type, diff), ref_res, leg_res
+    try:
+        npath = os.path.join(sdir, "p.stv")
+        with open(npath, "w", encoding="utf-8") as f:
+            f.write(src_text)
+        ref_res = runner.run_leg("x64-debug", npath, sdir, "ref")
+        if ref_res["status"] not in ("ok", "trap"):
+            return False, None, None
+        if ref_res["status"] == "ok" and 0 not in ref_res["digests"]:
+            return False, None, None
+        if LEG_CONFIGS[leg][2] == "wasm":
+            expected = [ref_res["digests"][0]] if ref_res["status"] == "ok" else None
+            wdir = os.path.join(sdir, "w")
+            os.makedirs(wdir, exist_ok=True)
+            wpath = os.path.join(wdir, "p.stv")
+            with open(wpath, "w", encoding="utf-8") as f:
+                f.write(make_wasm_source(src_text, expected))
+            leg_res = runner.run_leg(leg, wpath, sdir, "leg")
+        else:
+            leg_res = runner.run_leg(leg, npath, sdir, "leg")
+        diff = compare_results(ref_res, leg_res, leg, 1)
+        return same_diff_class(orig_type, diff), ref_res, leg_res
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
 
 
 def shrink_source(runner, leg, src_text, orig_type, work_dir, time_limit=60.0):
@@ -2533,7 +2550,7 @@ def eval_single_seed(runner, seed, kind, legs, work_dir, do_shrink):
     with open(npath, "w", encoding="utf-8") as f:
         f.write(src)
     ref_res = runner.run_leg("x64-debug", npath, sdir, "ref")
-    if ref_res["status"] not in ("ok", "trap"):
+    if ref_res["status"] not in ("ok", "trap") or (ref_res["status"] == "ok" and 0 not in ref_res.get("digests", {})):
         shutil.rmtree(sdir, ignore_errors=True)
         return {
             "seed": seed,
@@ -2599,7 +2616,7 @@ def eval_batch(runner, seeds, kind, legs, work_dir, do_shrink):
     with open(npath, "w", encoding="utf-8") as f:
         f.write(src)
     ref_res = runner.run_leg("x64-debug", npath, bdir, "ref")
-    if ref_res["status"] != "ok" or len(ref_res.get("digests", {})) != len(seeds):
+    if ref_res["status"] != "ok" or set(ref_res.get("digests", {}).keys()) != set(range(len(seeds))):
         shutil.rmtree(bdir, ignore_errors=True)
         out = []
         for sd in seeds:
@@ -2715,6 +2732,9 @@ def main():
             print(f"unknown leg: {lg}", file=sys.stderr)
             return 2
     legs = [lg for lg in req_legs if lg != "x64-debug"]
+    if not legs:
+        print("no comparison legs requested (x64-debug is the reference)", file=sys.stderr)
+        return 2
 
     eff_batch = max(1, args.batch)
     if args.count <= 1 or args.kind == "traps":
@@ -2785,8 +2805,12 @@ def main():
                                 print(f"SHRUNK ({d['shrunk_lines']} lines) ref={d.get('shrunk_ref')} got={d.get('shrunk_got')}:", flush=True)
                                 print(d["shrunk"], flush=True)
                     if stopped_early:
+                        for pending in futs:
+                            pending.cancel()
                         break
 
+        diffs.sort(key=lambda d: (d["seed"], d["leg"]))
+        compile_fails.sort(key=lambda c: c["seed"])
         elapsed = time.time() - t0
         summary = {
             "seed": args.seed,

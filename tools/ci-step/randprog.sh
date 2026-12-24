@@ -1,11 +1,15 @@
 #!/bin/sh
 set -eu
-CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 
 STAVE_BIN="${STAVE_STAGE1_BIN:-}"
-if [ -z "$STAVE_BIN" ]; then
+if [ -n "$STAVE_BIN" ]; then
+  if [ ! -x "$STAVE_BIN" ]; then
+    echo "randprog: STAVE_STAGE1_BIN is not executable: $STAVE_BIN" >&2
+    exit 2
+  fi
+else
   if [ -x "$ROOT/target/seed/verify/release/B" ]; then
     STAVE_BIN="$ROOT/target/seed/verify/release/B"
   elif command -v stave >/dev/null 2>&1; then
@@ -29,16 +33,16 @@ fi
 
 NODE_BIN="${STAVE_NODE:-}"
 if [ -z "$NODE_BIN" ]; then
-  if [ -x /usr/bin/node ]; then
-    NODE_BIN=/usr/bin/node
-  elif command -v node >/dev/null 2>&1; then
+  if command -v node >/dev/null 2>&1; then
     NODE_BIN="$(command -v node)"
+  elif [ -x /usr/bin/node ]; then
+    NODE_BIN=/usr/bin/node
   fi
 fi
 
 SDE_BIN="${STAVE_SDE:-}"
 if [ -z "$SDE_BIN" ]; then
-  if [ -x "$HOME/sde/sde64" ]; then
+  if [ -n "${HOME:-}" ] && [ -x "$HOME/sde/sde64" ]; then
     SDE_BIN="$HOME/sde/sde64"
   elif command -v sde64 >/dev/null 2>&1; then
     SDE_BIN="$(command -v sde64)"
@@ -65,10 +69,10 @@ if [ -z "$LEGS" ]; then
   else
     echo "randprog: skipping wasm32 legs (node not found)" >&2
   fi
-  if [ -n "$BETOOL_BIN" ] && [ -x "$BETOOL_BIN" ] && [ -n "$QEMU_BIN" ] && [ -x "$QEMU_BIN" ]; then
+  if [ -n "$QEMU_BIN" ] && [ -x "$QEMU_BIN" ]; then
     LEGS="$LEGS,a64-debug,a64-release"
   else
-    echo "randprog: skipping a64 legs (betool or qemu-aarch64 not found)" >&2
+    echo "randprog: skipping a64 legs (qemu-aarch64 not found)" >&2
   fi
 fi
 
@@ -80,23 +84,7 @@ JOBS="${STAVE_RANDPROG_JOBS:-4}"
 
 export STAVE_STD_DIR="${STAVE_STD_DIR:-$ROOT}"
 
-EXTRA=""
-if [ -n "$BETOOL_BIN" ]; then
-  EXTRA="$EXTRA --betool $BETOOL_BIN"
-fi
-if [ -n "$NODE_BIN" ]; then
-  EXTRA="$EXTRA --node $NODE_BIN"
-fi
-if [ -n "$SDE_BIN" ]; then
-  EXTRA="$EXTRA --sde $SDE_BIN"
-fi
-if [ -n "$QEMU_BIN" ]; then
-  EXTRA="$EXTRA --qemu $QEMU_BIN"
-fi
-
-rc=0
-echo "randprog: legs=$LEGS seed=$SEED count=$COUNT batch=$BATCH jobs=$JOBS"
-python3 "$ROOT/tests/random/randprog.py" \
+set -- python3 "$ROOT/tests/random/randprog.py" \
   --stave "$STAVE_BIN" \
   --seed "$SEED" \
   --count "$COUNT" \
@@ -104,21 +92,57 @@ python3 "$ROOT/tests/random/randprog.py" \
   --kind all \
   --legs "$LEGS" \
   --jobs "$JOBS" \
-  --shrink \
-  $EXTRA || rc=1
+  --shrink
+if [ -n "$BETOOL_BIN" ]; then
+  set -- "$@" --betool "$BETOOL_BIN"
+fi
+if [ -n "$NODE_BIN" ]; then
+  set -- "$@" --node "$NODE_BIN"
+fi
+if [ -n "$SDE_BIN" ]; then
+  set -- "$@" --sde "$SDE_BIN"
+fi
+if [ -n "$QEMU_BIN" ]; then
+  set -- "$@" --qemu "$QEMU_BIN"
+fi
+
+rc=0
+echo "randprog: legs=$LEGS seed=$SEED count=$COUNT batch=$BATCH jobs=$JOBS"
+r=0
+"$@" || r=$?
+if [ "$r" != 0 ]; then
+  rc="$r"
+fi
 
 if [ "$TRAP_COUNT" -gt 0 ]; then
-  echo "randprog: traps legs=$LEGS seed=$((SEED + 50000)) count=$TRAP_COUNT jobs=$JOBS"
-  python3 "$ROOT/tests/random/randprog.py" \
+  trap_seed=$((SEED + 50000))
+  set -- python3 "$ROOT/tests/random/randprog.py" \
     --stave "$STAVE_BIN" \
-    --seed "$((SEED + 50000))" \
+    --seed "$trap_seed" \
     --count "$TRAP_COUNT" \
     --batch 1 \
     --kind traps \
     --legs "$LEGS" \
     --jobs "$JOBS" \
-    --shrink \
-    $EXTRA || rc=1
+    --shrink
+  if [ -n "$BETOOL_BIN" ]; then
+    set -- "$@" --betool "$BETOOL_BIN"
+  fi
+  if [ -n "$NODE_BIN" ]; then
+    set -- "$@" --node "$NODE_BIN"
+  fi
+  if [ -n "$SDE_BIN" ]; then
+    set -- "$@" --sde "$SDE_BIN"
+  fi
+  if [ -n "$QEMU_BIN" ]; then
+    set -- "$@" --qemu "$QEMU_BIN"
+  fi
+  echo "randprog: traps legs=$LEGS seed=$trap_seed count=$TRAP_COUNT jobs=$JOBS"
+  r=0
+  "$@" || r=$?
+  if [ "$r" != 0 ] && [ "$rc" = 0 ]; then
+    rc="$r"
+  fi
 fi
 
 exit "$rc"
