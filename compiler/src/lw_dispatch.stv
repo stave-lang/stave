@@ -1,6 +1,7 @@
 // Dispatch plan bodies (`F_DISPATCH`) and trap bodies for unbuilt fns (`F_UNBUILT`).
 import decls;
 import dispcheck;
+import files;
 import inst;
 import lw;
 import lw_job_st;
@@ -173,7 +174,7 @@ impl lw.Lower {
             for i in 0..test_decls.len() {
                 let mask = test_masks.as_slice()[i];
                 let t = test_decls.as_slice()[i];
-                if (mask & CUDA_BIT) != 0 && x.kn.gpu_available == NONE { continue; }
+                if (mask & CUDA_BIT) != 0 && (x.kn.gpu_available == NONE || (x.fl.link & files.LINK_LIB) != 0) { continue; }
                 let hit = self.create_block();
                 let next = self.create_block();
                 if (mask & CUDA_BIT) != 0 {
