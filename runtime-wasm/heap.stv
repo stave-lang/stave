@@ -1,0 +1,391 @@
+import runtime.one;
+import runtime.panic;
+import std.cell;
+
+extern "stave-intrinsic" {
+    fn wasm_memory_size() -> u32;
+    fn wasm_memory_grow(pages: u32) -> u32;
+    fn wasm_heap_base() -> usize;
+}
+
+const PAGE: usize = 65536;
+const NO_PAGES: u32 = 0xFFFF_FFFF;
+const MAX_END: usize = 0x1_0000_0000;
+const MAX_SIZE: usize = 0xFFFF_0000;
+const MAX_ALIGN: usize = 0x8000_0000;
+
+const HDR: usize = 16;
+const LEAST: usize = 32;
+const HELD: usize = 1;
+const BELOW_HELD: usize = 2;
+const SIZE: usize = ~15usize;
+const NBINS: usize = 64;
+
+struct Head {
+    w: cell.Cell<usize>,
+}
+
+struct Link {
+    w: cell.Cell<usize>,
+}
+
+struct Node {
+    head: Head,
+    back: cell.Cell<usize>,
+    next: Link,
+    last: cell.Cell<usize>,
+}
+
+struct Heap {
+    busy: cell.Cell<u32>,
+    cur: cell.Cell<usize>,
+    end: cell.Cell<usize>,
+    used: cell.Cell<usize>,
+    roof: Head,
+    none: Node,
+    bitmap: cell.Cell<u64>,
+    bins: [Link; NBINS],
+}
+
+const NO: Link = Link.{ w: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) } };
+
+static HEAP: one.One<Heap> = one.One::<Heap>.{ v: Heap.{
+    busy: cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) },
+    cur: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    end: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    used: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    roof: Head.{ w: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(HELD | BELOW_HELD) } },
+    none: Node.{
+        head: Head.{ w: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(HELD | BELOW_HELD) } },
+        back: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+        next: NO,
+        last: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    },
+    bitmap: cell.Cell::<u64>.{ v: cell.UnsafeCell::<u64>.new(0) },
+    bins: [
+        NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO,
+        NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO,
+        NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO,
+        NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO, NO,
+    ],
+} };
+
+impl Head {
+    fn size(&self) -> usize {
+        return self.w.get() & SIZE;
+    }
+
+    fn held(&self) -> bool {
+        return self.w.get() & HELD != 0;
+    }
+
+    fn below(&self) -> usize {
+        return self.w.get() & BELOW_HELD;
+    }
+}
+
+impl Link {
+    fn at(&self) -> usize {
+        return self as *const Link as usize;
+    }
+
+    fn node(&self) -> &Node {
+        return unsafe("heap: a Link is a list head or the next word of a free block in a list, and names the free block that follows in that list, or HEAP.none at its end") &*(self.w.get() as *const Node);
+    }
+}
+
+impl Node {
+    fn at(&self) -> usize {
+        return self as *const Node as usize;
+    }
+}
+
+struct Hole {
+    at: usize,
+    size: usize,
+    below: usize,
+}
+
+fn shut() -> Hole {
+    return Hole.{ at: 0, size: 0, below: BELOW_HELD };
+}
+
+impl Drop for Hole {
+    fn drop(&mut self) {
+        if self.size == 0 { HEAP.v.busy.set(0); }
+    }
+}
+
+fn start(h: &Heap) {
+    for b in 0..NBINS { h.bins[b].w.set(h.none.at()); }
+    h.none.next.w.set(h.none.at());
+    let base = (unsafe("intrinsic: it is a constant of the module") wasm_heap_base() + 15) & ~15usize;
+    h.end.set(pages() * PAGE);
+    let _ = reach(base);
+    h.cur.set(base);
+}
+
+fn pages() -> usize {
+    return unsafe("intrinsic: it only reads the size of memory") wasm_memory_size() as usize;
+}
+
+fn reach(to: usize) -> bool {
+    let h = &HEAP.v;
+    let end = h.end.get();
+    if to <= end { return true; }
+    if to > MAX_END { return false; }
+    let n = (to - end + PAGE - 1) / PAGE;
+    if unsafe("intrinsic: it only adds zeroed pages after the last one") wasm_memory_grow(n as% u32) == NO_PAGES { return false; }
+    h.end.set(pages() * PAGE);
+    return h.end.get() >= to;
+}
+
+fn broken() -> never {
+    panic.trap(panic.KIND_BOUNDS, panic.SITE_NONE);
+}
+
+impl Hole {
+    fn open(&mut self) {
+        let h = &HEAP.v;
+        if h.busy.get() != 0 { panic.trap(panic.KIND_POISONED, panic.user_site()); }
+        if h.cur.get() == 0 { start(h); }
+        let _ = self.fill_held(0, 0);
+        h.busy.set(1);
+        self.at = h.cur.get();
+    }
+
+    fn unit(&self, off: usize) -> &Node from self {
+        if off > self.size || self.size -% off < LEAST { broken(); }
+        return unsafe("heap: the bytes of the hole belong to no block, list or value: they are free blocks that swallow took out of their lists, a block that own got back, or memory from cur on, which this module alone uses and where no block ever lay; the hole starts at a multiple of 16 and so does off, a sum of sizes of blocks and gaps, each a multiple of 16; the four words at off lie inside the hole, tested above") &*((self.at +% off) as *const Node);
+    }
+
+    fn above(&self) -> &Head {
+        let h = &HEAP.v;
+        let end = self.at +% self.size;
+        if end >= h.cur.get() { return &h.roof; }
+        return unsafe("heap: outside the hole blocks lie without a gap up to cur, so one of them starts where the hole ends") &*(end as *const Head);
+    }
+
+    fn mark_above(&self, below: usize) {
+        let a = self.above();
+        a.w.set((a.w.get() & ~BELOW_HELD) | below);
+    }
+
+    fn under(&self) -> &Node {
+        let at = self.at;
+        if self.below != 0 { return &HEAP.v.none; }
+        return unsafe("heap: the flag says that the block that ends where the hole starts is free, so the word there holds its size, and it starts that many bytes below") &*((at -% *((at -% 8) as *const usize)) as *const Node);
+    }
+
+    fn swallow(&mut self, n: &Node) {
+        let at = n.at();
+        let w = n.head.w.get();
+        let size = w & SIZE;
+        if w & HELD != 0 { return; }
+        if self.size != 0 && at == self.at +% self.size {
+            self.size = self.size +% size;
+        } else {
+            if self.size != 0 && at +% size != self.at { broken(); }
+            self.at = at;
+            self.size = self.size +% size;
+            self.below = w & BELOW_HELD;
+        }
+        n.head.w.set(HELD);
+        let back = n.back.get();
+        n.next.node().back.set(back);
+        let l = unsafe("heap: n is free, so it lies in a list, and its back word is the address of the Link that names it") &*(back as *const Link);
+        l.w.set(n.next.w.get());
+    }
+
+    fn swallow_low(&mut self) {
+        let low = self.under();
+        self.swallow(low);
+    }
+
+    fn swallow_up(&mut self) {
+        let up = self.above();
+        if !up.held() { self.swallow(unsafe("heap: the flag says that the block above the hole is free, so its first four words belong to the heap") &*(up as *const Head as *const Node)); }
+    }
+
+    fn lay_free(&self, off: usize, size: usize, below: usize) {
+        let h = &HEAP.v;
+        if size == 0 {
+            let _ = h.none.next.node();
+            return;
+        }
+        let n = self.unit(off);
+        let b = bin(size);
+        let list = &h.bins[b];
+        self.unit(off +% size -% LEAST).last.set(size);
+        n.head.w.set(size | below);
+        n.back.set(list.at());
+        n.next.w.set(list.w.get());
+        list.node().back.set(n.next.at());
+        list.w.set(n.at());
+        h.bitmap.set(h.bitmap.get() | (1u64 <<% (b as u64)));
+    }
+
+    fn fill_free(&mut self) {
+        if self.size == 0 { broken(); }
+        self.mark_above(0);
+        self.lay_free(0, self.size, self.below);
+        self.size = 0;
+    }
+
+    fn fill_held(&mut self, gap: usize, need: usize) -> usize {
+        if need == 0 {
+            self.lay_free(0, 0, 0);
+            return 0;
+        }
+        let h = &HEAP.v;
+        if gap > 0 {
+            self.lay_free(0, gap, self.below);
+            self.at = self.at +% gap;
+            self.size = self.size - gap;
+            self.below = 0;
+        }
+        let rest = self.size - need;
+        if rest >= LEAST {
+            self.mark_above(0);
+            self.lay_free(need, rest, BELOW_HELD);
+            self.size = need;
+        } else {
+            self.mark_above(BELOW_HELD);
+        }
+        self.unit(0).head.w.set(self.size | HELD | self.below);
+        h.used.set(h.used.get() +% self.size);
+        self.size = 0;
+        return self.at +% HDR;
+    }
+
+    fn find(&mut self, need: usize, alignment: usize) -> bool {
+        let h = &HEAP.v;
+        let none = h.none.at();
+        let mut avail = h.bitmap.get() & ((~0u64) <<% (bin(need) as u64));
+        while avail != 0 {
+            let b = avail.ctz() as usize;
+            avail = avail & (avail -% 1);
+            let mut n = h.bins[b].node();
+            if n.at() == none { h.bitmap.set(h.bitmap.get() & ~(1u64 <<% (b as u64))); }
+            while n.at() != none {
+                if n.head.size() >= gap_at(n.at(), alignment) +% need {
+                    self.swallow(n);
+                    return true;
+                }
+                n = n.next.node();
+            }
+        }
+        return false;
+    }
+
+    fn rise(&mut self, to: usize) -> bool {
+        let h = &HEAP.v;
+        let cur = h.cur.get();
+        if self.at +% self.size != cur || to < cur { broken(); }
+        if !reach(to) { return false; }
+        self.size = self.size +% (to -% cur);
+        h.cur.set(to);
+        return true;
+    }
+
+    fn top(&mut self, need: usize, alignment: usize) -> bool {
+        if self.size != 0 { broken(); }
+        self.below = HEAP.v.roof.below();
+        let low = self.under();
+        let at = if low.head.held() then self.at else low.at();
+        let start = at + gap_at(at, alignment);
+        if start > MAX_END || need > MAX_END - start || !self.rise(start + need) { return false; }
+        self.swallow(low);
+        return true;
+    }
+}
+
+pub struct Held {
+    at: usize,
+}
+
+impl Held {
+    pub unsafe("heap: p came from take of this module, nothing else uses its block, and the block is not used after a call of give")
+    fn from_raw(p: *mut u8) -> Held {
+        return Held.{ at: p as usize };
+    }
+
+    fn head(&self) -> &Head {
+        return unsafe("heap: a Held names the bytes that follow the header of a block in use") &*((self.at -% HDR) as *const Head);
+    }
+}
+
+fn bin(size: usize) -> usize {
+    if size < 64 { return if size < 48 then 0 else 1; }
+    let p = 63 -% size.clz();
+    let b = ((p -% 5) <<% 1) +% ((size >> (p -% 1)) & 1);
+    return if b < NBINS then b else NBINS - 1;
+}
+
+fn gap_at(at: usize, alignment: usize) -> usize {
+    if alignment <= HDR { return 0; }
+    let g = ((at + HDR + alignment - 1) & ~(alignment - 1)) - HDR - at;
+    return if g != 0 && g < LEAST then g + alignment else g;
+}
+
+fn need_for(size: usize) -> usize {
+    return (HDR +% (if size < 16 then 16 else size) +% 15) & ~15usize;
+}
+
+pub fn used() -> usize {
+    return HEAP.v.used.get();
+}
+
+pub fn take(size: usize, alignment: usize) -> *mut u8 {
+    if size > MAX_SIZE || alignment > MAX_ALIGN { return 0usize as *mut u8; }
+    let need = need_for(size);
+    let mut h = shut();
+    h.open();
+    if !h.find(need, alignment) {
+        if !h.top(need, alignment) { return 0usize as *mut u8; }
+    }
+    return h.fill_held(gap_at(h.at, alignment), need) as *mut u8;
+}
+
+impl Hole {
+    fn own(&mut self, p: &Held) {
+        let h = &HEAP.v;
+        if self.size != 0 { broken(); }
+        let w = p.head().w.get();
+        self.at = p.at -% HDR;
+        self.size = w & SIZE;
+        self.below = w & BELOW_HELD;
+        h.used.set(h.used.get() -% self.size);
+    }
+}
+
+pub fn give(p: Held) {
+    let mut h = shut();
+    h.open();
+    h.own(&p);
+    h.swallow_low();
+    h.swallow_up();
+    h.fill_free();
+}
+
+pub fn resize(p: &mut Held, size: usize) -> bool {
+    if size > MAX_SIZE { return false; }
+    let need = need_for(size);
+    let old = p.head().size();
+    if need <= old && old -% need < LEAST { return true; }
+    let mut h = shut();
+    h.open();
+    h.own(p);
+    let up = h.above();
+    let all = old +% (if up.held() then 0 else up.size());
+    let more = need > all;
+    let end = h.at +% need;
+    if more && (h.at +% all != HEAP.v.cur.get() || !reach(end)) {
+        let _ = h.fill_held(0, old);
+        return false;
+    }
+    h.swallow_up();
+    if more { let _ = h.rise(end); }
+    let _ = h.fill_held(0, need);
+    return true;
+}

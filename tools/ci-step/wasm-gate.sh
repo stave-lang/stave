@@ -262,6 +262,31 @@ for bn in bounds_shr_const bounds_wasm_u32_loop bounds_wasm_u32_trap bounds_wasm
   "$S1" build "$bc" --release --target wasm32+simd128 -o "$OUT/bounds/$bn-simd-rel.wasm"
 done
 
+H="$ROOT/tests/runtime-alloc"
+for ht in wasm32 wasm32+simd128; do
+  if "$S1" check "$H/wasm_imports.stv" --target $ht > "$OUT/heap-imports.log" 2>&1; then
+    echo "wasm-gate: a program for $ht imports the parts of the allocator" >&2
+    exit 1
+  fi
+  if [ "$(grep -c '^wasm_imports.stv:[1-4]:.*error\[E0101\]' "$OUT/heap-imports.log")" != 4 ]; then
+    cat "$OUT/heap-imports.log" >&2
+    exit 1
+  fi
+done
+mkdir -p "$OUT/heap-tree" "$OUT/heap-debug" "$OUT/heap-release"
+cp -R "$ROOT/std" "$ROOT/runtime" "$ROOT/runtime-wasm" "$ROOT/runtime-gpu" "$OUT/heap-tree/"
+cp "$H/wasm_bridge.stv" "$OUT/heap-tree/std/bridge.stv"
+cat "$H/wasm_wrong.stv" >> "$OUT/heap-tree/runtime-wasm/heap.stv"
+for hp in debug release; do
+  o=""
+  if [ "$hp" = release ]; then o=--release; fi
+  for hn in wasm_addresses wasm_cut_one_block wasm_cut_many_blocks; do
+    "$S1" build "$H/$hn.stv" $o --target wasm32 -o "$OUT/heap-$hp/$hn.wasm"
+  done
+  STAVE_STD_DIR="$OUT/heap-tree" "$S1" build "$H/wasm_walk.stv" $o --target wasm32 -o "$OUT/heap-$hp/wasm_walk.wasm"
+  "$NODE" "$H/wasm.js" "$OUT/heap-$hp"
+done
+
 # 2. Reactor / library mode package (`kind = "lib"`, no `fn main`).
 cat > "$OUT/reactor/stave.toml" <<'EOF'
 name = "wasm_reactor"

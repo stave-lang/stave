@@ -1,0 +1,43 @@
+import std.vec;
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13);
+    let b = a ^ (a >> 7);
+    return b ^ (b << 17);
+}
+
+pub extern "C" fn run(seed: u64, rounds: u64) -> u64 {
+    let mut r = seed;
+    let mut h: u64 = 1469598103934665603;
+    let mut first: u64 = 0;
+    let mut live = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0..rounds {
+        r = step(r);
+        let k = (r >> 5) % 10;
+        if k < 5 || live.len() == 0 {
+            let big = (r >> 20) % 100;
+            let cap = if big < 70 then (r >> 32) % 1500 + 1 else if big < 97 then (r >> 32) % 90000 + 1 else (r >> 32) % 900000 + 1;
+            let mut v = vec.Vec::<u8>.with_capacity(cap as usize);
+            v.push(i as% u8);
+            let at = &v[0] as *const u8 as usize as u64;
+            if first == 0 { first = at; }
+            h = (h ^ (at -% first)) *% 1099511628211;
+            live.push(v);
+        } else if k < 7 {
+            let j = ((r >> 32) as usize) % live.len();
+            let more = ((r >> 40) as usize) % 70000 + 1;
+            live[j].reserve(more);
+            let at = &live[j][0] as *const u8 as usize as u64;
+            h = (h ^ (at -% first)) *% 1099511628211;
+        } else {
+            let j = ((r >> 32) as usize) % live.len();
+            let v = live.swap_remove(j);
+            h = (h ^ (v[0] as u64)) *% 1099511628211;
+        }
+    }
+    return h;
+}
+
+pub fn main() -> i32 {
+    return 0;
+}

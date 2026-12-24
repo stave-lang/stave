@@ -1,0 +1,88 @@
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+import std.debug;
+import std.vec;
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13);
+    let b = a ^ (a >> 7);
+    return b ^ (b << 17);
+}
+
+fn filled(n: usize, tag: u64) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.with_capacity(n);
+    for k in 0..n { v.push(tag *% 1000003 +% (k as u64)); }
+    return v;
+}
+
+fn whole(v: &vec.Vec<u64>, n: usize, tag: u64) -> bool {
+    if v.len() != n { return false; }
+    for k in 0..n {
+        if v[k] != tag *% 1000003 +% (k as u64) { return false; }
+    }
+    return true;
+}
+
+struct Kept { v: vec.Vec<u64>, n: usize, tag: u64 }
+
+fn size_of_step(r: u64) -> usize {
+    return if (r >> 11) % 3 == 0 then 1 + ((r >> 33) % 500) as usize else 4200 + ((r >> 33) % 9000) as usize;
+}
+
+fn blocks_keep_their_words() {
+    let mut r: u64 = 88172645463325252;
+    let mut all = vec.Vec::<Kept>.new();
+    for i in 0..600u64 {
+        r = step(r);
+        let k = (r >> 5) % 10;
+        if all.len() < 8 || k < 4 && all.len() < 60 {
+            let n = size_of_step(r);
+            all.push(Kept.{ v: filled(n, i), n: n, tag: i });
+        } else if k < 7 {
+            let j = ((r >> 40) as usize) % all.len();
+            let more = size_of_step(step(r));
+            all[j].v.reserve(more);
+            debug.assert(whole(&all[j].v, all[j].n, all[j].tag), "a block that grew keeps its words");
+        } else {
+            let j = ((r >> 40) as usize) % all.len();
+            let b = all.swap_remove(j);
+            debug.assert(whole(&b.v, b.n, b.tag), "a block keeps its words until it is given back");
+        }
+    }
+    for j in 0..all.len() { debug.assert(whole(&all[j].v, all[j].n, all[j].tag), "no block was written by another"); }
+}
+
+fn one_vector_grows() {
+    let mut a = vec.Vec::<u64>.new();
+    let mut b = vec.Vec::<u64>.new();
+    for k in 0..60000u64 {
+        a.push(k);
+        if k % 3 == 0 { b.push(~k); }
+    }
+    for k in 0..a.len() { debug.assert(a[k] == k as u64, "the first vector keeps its words"); }
+    for k in 0..b.len() { debug.assert(b[k] == ~((k as u64) * 3), "the second vector keeps its words"); }
+}
+
+fn aligned_blocks() {
+    let mut held = vec.Vec::<vec.Vec<u8x16>>.new();
+    let mut between = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0..60usize {
+        let mut v = vec.Vec::<u8x16>.with_capacity(i * 37 * 4 % 3600 + 1);
+        v.push(u8x16.splat(i as% u8));
+        debug.assert(&v[0] as *const u8x16 as usize % 16 == 0, "a block is aligned");
+        held.push(v);
+        between.push(vec.Vec::<u8>.with_capacity(33000 + i * 16));
+        if i % 3 == 2 {
+            let _ = held.swap_remove(i / 3);
+            let _ = between.swap_remove(i / 4);
+        }
+    }
+    for i in 0..held.len() { debug.assert(held[i][0].reduce_min() == held[i][0].reduce_max() && held[i][0].reduce_max() < 60, "an aligned block keeps its bytes"); }
+}
+
+fn main() {
+    blocks_keep_their_words();
+    one_vector_grows();
+    aligned_blocks();
+}

@@ -744,8 +744,9 @@ fault during the same thread's panic report ends it with exit 101 (contracts/int
   the program's memory. So on a CPU target the trapping thread reads no memory after a trap,
   and the other threads read only what they could read before it; a release pass may delay a
   store past a trap, or drop it, when only the running fn can reach the bytes
-  (soundness.md "Memory facts"). GPU kernels are excluded: the host reads the buffers after a
-  failed check.
+  (soundness.md "Memory facts"). Three kinds of build are excluded, because a trap does not end
+  the process there: a GPU kernel (the host reads the buffers after a failed check), wasm32 (the
+  host may call the instance again), and a C library (the host's thread goes on after a failed call).
 
 ## §3 Unspecified results
 

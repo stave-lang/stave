@@ -1,0 +1,125 @@
+import std.cell;
+
+pub const NCLASS: usize = 23;
+const PAGE: usize = 4096;
+
+pub fn class_size(c: usize) -> usize {
+    let b = 1usize <<% ((c >> 1) +% 4);
+    return if c & 1 == 0 then b else b +% (b >> 1);
+}
+
+pub struct Region {
+    lo: usize,
+    len: usize,
+}
+
+impl Region {
+    pub unsafe("lo..lo+len is mapped, writable memory that nothing else uses from now on")
+    fn from_raw(lo: usize, len: usize) -> Region {
+        return Region.{ lo: lo, len: len };
+    }
+}
+
+pub struct Stock {
+    lo: cell.Cell<usize>,
+    len: cell.Cell<usize>,
+}
+
+pub const NO_STOCK: Stock = Stock.{
+    lo: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    len: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+};
+
+impl Stock {
+    pub fn put(&self, r: Region) {
+        self.len.set(0);
+        self.lo.set(r.lo);
+        self.len.set(r.len);
+    }
+
+    pub fn take(&self, n: usize) -> Option<Region> {
+        let lo = self.lo.get();
+        let len = self.len.get();
+        if n > len { return Option.None; }
+        self.len.set(len -% n);
+        self.lo.set(lo +% n);
+        return Option.Some(Region.{ lo: lo, len: n });
+    }
+}
+
+struct Slot {
+    at: usize,
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    fn link(self) -> &cell.Cell<usize> {
+        return unsafe("a Slot is made only from a Dead, a list head, a link or a Region, and names a dead block whose first word only this module uses") &*(self.at as *const cell.Cell<usize>);
+    }
+}
+
+pub struct Dead {
+    at: usize,
+    class: usize,
+}
+
+impl Dead {
+    pub unsafe("blocks: at is the start of a block of class_size(class) bytes, 8-byte aligned, that nothing else uses from now on")
+    fn from_raw(at: usize, class: usize) -> Dead {
+        return Dead.{ at: at, class: class };
+    }
+}
+
+pub struct Bins {
+    heads: cell.Cell<[usize; NCLASS]>,
+}
+
+pub const EMPTY: Bins = Bins.{ heads: cell.Cell::<[usize; NCLASS]>.{ v: cell.UnsafeCell::<[usize; NCLASS]>.new([0; NCLASS]) } };
+
+impl Bins {
+    pub fn new() -> Bins {
+        return EMPTY;
+    }
+
+    pub fn push(&self, b: Dead) -> usize {
+        self.add(Slot.{ at: b.at }, b.class);
+        return b.class;
+    }
+
+    fn add(&self, b: Slot, c: usize) {
+        let head = &self.heads.cells()[c];
+        b.link().set(head.get());
+        head.set(b.at);
+    }
+
+    pub fn pop(&self, c: usize) -> *mut u8 {
+        let head = &self.heads.cells()[c];
+        let at = head.get();
+        if at != 0 { head.set(Slot.{ at: at }.link().get()); }
+        return at as *mut u8;
+    }
+
+    pub fn shift(&self, to: &Bins, c: usize) -> bool {
+        let at = self.pop(c) as usize;
+        if at == 0 { return false; }
+        to.add(Slot.{ at: at }, c);
+        return true;
+    }
+
+    pub fn cut(&self, r: Region, c: usize) -> *mut u8 {
+        let size = class_size(c);
+        if r.lo & (PAGE - 1) != 0 || r.len < size { return 0usize as *mut u8; }
+        let head = &self.heads.cells()[c];
+        let mut next = head.get();
+        let mut k = r.len / size -% 1;
+        while k > 0 {
+            let b = Slot.{ at: r.lo +% k *% size };
+            b.link().set(next);
+            next = b.at;
+            k = k -% 1;
+        }
+        head.set(next);
+        return r.lo as *mut u8;
+    }
+}

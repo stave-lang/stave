@@ -108,11 +108,11 @@ assumes = [
 [[primitive]]
 name = "cell"
 contract = "No reference to the value of a cell exists, and one thread at a time uses it."
-files = ["std/atomic.stv", "std/cell.stv"]
+files = ["runtime-wasm/one.stv", "std/atomic.stv", "std/cell.stv"]
 default = ["std/atomic.stv"]
 core = ["std/cell.stv"]
-sites = 13
-lines = 13
+sites = 14
+lines = 14
 outside = false
 basis = "assumption"
 theorems = []
@@ -149,15 +149,54 @@ assumes = ["The kernel compares a futex word and never writes it."]
 [[primitive]]
 name = "blocks"
 contract = "A free block is in one list, once, and a block in use is in none."
-files = ["runtime/alloc.stv", "runtime-wasm/alloc.stv"]
+files = ["runtime/alloc.stv", "runtime/own/blocks.stv", "runtime-wasm/alloc.stv"]
 default = ["runtime/alloc.stv"]
-core = ["runtime/alloc.stv", "runtime-wasm/alloc.stv"]
-sites = 221
-lines = 384
+core = ["runtime/alloc.stv", "runtime/own/blocks.stv", "runtime-wasm/alloc.stv"]
+sites = 103
+lines = 153
 outside = false
 basis = "author"
 theorems = []
 assumes = []
+
+[[primitive]]
+name = "heap"
+contract = "Blocks lie without a gap from the heap base to the top, each header says its size and whether the block below is held, and the bytes of a hole are in no block."
+files = ["runtime-wasm/heap.stv"]
+default = ["runtime-wasm/heap.stv"]
+core = ["runtime-wasm/heap.stv"]
+sites = 11
+lines = 11
+outside = false
+basis = "lean"
+theorems = [
+    "Core/Cut.no_entry_on_a_half_written_heap",
+    "Core/Heap.carve_ok",
+    "Core/Heap.give_ok",
+    "Core/Heap.raise_ok",
+    "Core/HeapLinks.a_link_names_a_free_block_or_the_end",
+    "Core/HeapLinks.each_free_block_is_in_one_list",
+    "Core/HeapLinks.give_ok",
+    "Core/HeapLinks.link_ok",
+    "Core/HeapLinks.take_found_ok",
+    "Core/HeapLinks.take_top_ok",
+    "Core/HeapLinks.the_back_word_names_the_link",
+    "Core/HeapLinks.unlink_ok",
+    "Core/HeapResize.a_block_from_a_list_is_new",
+    "Core/HeapResize.a_block_from_the_top_is_new",
+    "Core/HeapResize.a_block_is_live_or_in_one_list",
+    "Core/HeapResize.a_live_block_can_change_its_size",
+    "Core/HeapResize.resize_ok",
+    "Core/HeapRuns.a_block_that_is_got_is_new",
+    "Core/HeapRuns.live_blocks_apart",
+    "Core/HeapRuns.the_heap_keeps_what_live_blocks_hold",
+]
+assumes = [
+    "The bitmap of the lists that are not empty is not in the model.",
+    "Sizes and addresses of blocks are multiples of 16, so two words of the heap are the same or lie apart.",
+    "Linear memory from the heap base to the end of memory belongs to this module alone.",
+    "The borrow model does not judge the bodies of the allocator, so a word next to a block may be reached from the block's address.",
+]
 
 [[primitive]]
 name = "thread"
@@ -531,7 +570,8 @@ assumes = []
 
 [known_paths]
 absent = []
-runtime-gpu = ["runtime.gpu.start.entry"]
+runtime = ["runtime.alloc.realloc"]
+runtime-gpu = ["runtime.alloc.realloc", "runtime.gpu.start.entry"]
 runtime-wasm = [
     "runtime.panic.stave_last_panic_len",
     "runtime.panic.stave_last_panic_ptr",
@@ -550,4 +590,4 @@ print = 643
 sort = 718
 
 [cost.instructions]
-print = 499427874
+print = 499527563

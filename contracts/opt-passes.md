@@ -1964,8 +1964,8 @@ outside it. Today F8 gives this for `runtime.alloc`, `std.slice.copy_raw`, and
 - reads a capture, the environment param of a closure body, a word loaded from memory, or a
   call result as protected;
 - moves a store across a trap source, or removes one because a trap follows, in a fn compiled
-  for a GPU kernel; on a CPU target only for bytes of a `w` param or of a slot with no escape
-  (O7);
+  for a GPU kernel, for wasm32, or for a C library; in any other build only for bytes of a `w`
+  param or of a slot with no escape (O7);
 - treats the `UnsafeCell` bytes of a `static` or of an `r` param as fixed.
 
 **A6. Summaries.** Whether a callee keeps an argument is computed (soundness.md "Capture
