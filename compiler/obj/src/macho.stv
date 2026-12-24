@@ -44,6 +44,8 @@ const ARM64_RELOC_UNSIGNED: u32 = 0;
 const ARM64_RELOC_BRANCH26: u32 = 2;
 const ARM64_RELOC_PAGE21: u32 = 3;
 const ARM64_RELOC_PAGEOFF12: u32 = 4;
+const ARM64_RELOC_GOT_LOAD_PAGE21: u32 = 5;
+const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u32 = 6;
 const ARM64_RELOC_ADDEND: u32 = 10;
 
 const HDR_SIZE: u64 = 32;
@@ -100,12 +102,12 @@ fn classify(img: &image.Image, id: usize) -> u8 {
     }
     if k == image.S_DATA { return DATA; }
     if k == image.S_BSS { return BSS; }
-    if k == image.S_UNDEF { return UNDEF_CLASS; }
+    if k == image.S_UNDEF || k == image.S_IMPORT { return UNDEF_CLASS; }
     return BAD_CLASS;
 }
 
 fn is_c_symbol(img: &image.Image, id: usize) -> bool {
-    return img.exported()[id] || img.kind(id) == image.S_UNDEF;
+    return img.exported()[id] || img.kind(id) == image.S_UNDEF || img.kind(id) == image.S_IMPORT;
 }
 
 fn log2_align(al: u64) -> u32 {
@@ -191,17 +193,16 @@ fn check_macho(img: &image.Image) -> vec.Vec<u8> {
     for i in 0..n {
         let k = img.kind(i);
         if k == image.S_GPU { return elf.fault_at(img, "a Mach-O object file does not support GPU symbol: ", i); }
-        if k == image.S_IMPORT { return elf.fault_at(img, "a Mach-O object file does not support import symbol: ", i); }
         if exps[i] && k != image.S_FUNC { return elf.fault_at(img, "only a function may be exported in a Mach-O object file: ", i); }
-        if (exps[i] || k == image.S_UNDEF) && !image.is_c_name(img.name(i)) {
+        if (exps[i] || k == image.S_UNDEF || k == image.S_IMPORT) && !image.is_c_name(img.name(i)) {
             return elf.fault_at(img, "invalid C symbol name in Mach-O object file: ", i);
         }
-        if k != image.S_UNDEF && k != image.S_FUNC && k != image.S_RODATA && k != image.S_DATA && k != image.S_BSS {
+        if k != image.S_UNDEF && k != image.S_IMPORT && k != image.S_FUNC && k != image.S_RODATA && k != image.S_DATA && k != image.S_BSS {
             return elf.fault_at(img, "unsupported symbol kind in Mach-O object file: ", i);
         }
         let sz = img.size(i);
         if sz > MAX_U32 { return elf.too_large(); }
-        if k != image.S_UNDEF && k != image.S_BSS {
+        if k != image.S_UNDEF && k != image.S_IMPORT && k != image.S_BSS {
             let (lo, hi) = img.relocs(i);
             for r in lo..hi {
                 let rk = img.reloc_kind(r);
@@ -215,10 +216,25 @@ fn check_macho(img: &image.Image) -> vec.Vec<u8> {
                 if t >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", i); }
                 let roff = img.reloc_off(r) as u64;
                 if roff > sz || sz - roff < (reloc.width(rk) as u64) { return elf.reloc_fault(img, i, r, reloc.FAIL_BOUNDS); }
-                if rk >= image.R_A64_BRANCH26 {
+                let tk = img.kind(t);
+                if tk == image.S_IMPORT {
+                    if k != image.S_FUNC || (rk != image.R_A64_BRANCH26 && rk != image.R_A64_ADR_PAGE21 && rk != image.R_A64_LDST_LO12 + 3) {
+                        return reloc_err(img, i, roff, "unsupported relocation to import symbol in Mach-O object in ", rk);
+                    }
+                    if roff % 4 != 0 { return reloc_err(img, i, roff, "unaligned arm64 relocation in Mach-O object in ", rk); }
+                    if img.reloc_addend(r) != 0 {
+                        return reloc_err(img, i, roff, "non-zero addend to import symbol in Mach-O object in ", rk);
+                    }
+                    let ins = reloc.rd32(img.body(i), roff as usize);
+                    if rk == image.R_A64_ADR_PAGE21 && (ins & 0x9f00_0000u32) != 0x9000_0000u32 {
+                        return reloc_err(img, i, roff, "import page21 relocation requires ADRP instruction in Mach-O object in ", rk);
+                    }
+                    if rk == image.R_A64_LDST_LO12 + 3 && (ins & 0xffc0_0000u32) != 0xf940_0000u32 {
+                        return reloc_err(img, i, roff, "import ldst_lo12_3 relocation requires 64-bit unsigned-offset LDR in Mach-O object in ", rk);
+                    }
+                } else if rk >= image.R_A64_BRANCH26 {
                     if roff % 4 != 0 { return reloc_err(img, i, roff, "unaligned arm64 relocation in Mach-O object in ", rk); }
                     let a = img.reloc_addend(r);
-                    let tk = img.kind(t);
                     if rk == image.R_A64_BRANCH26 && tk == image.S_UNDEF && a != 0 {
                         return reloc_err(img, i, roff, "non-zero branch addend to undefined symbol in Mach-O object in ", rk);
                     }
@@ -357,7 +373,9 @@ fn emit_symbol(img: &image.Image, p: &Plan, sym_idx: &[u32], id: usize, out: &mu
         if r_addr > MAX_R_ADDR { return elf.too_large(); }
         let field = (base + off) as usize;
         let symnum = sym_idx[t];
+        let is_imp = img.kind(t) == image.S_IMPORT;
         if k == image.R_ABS64 || k == image.R_ABS64_BODY {
+            if is_imp { return reloc_err(img, id, off, "unsupported relocation to import symbol in Mach-O object in ", k); }
             if c == TEXT { return reloc_err(img, id, off, "absolute relocation not allowed in text section of Mach-O object in ", k); }
             if *nreloc >= MAX_U32 { return elf.too_large(); }
             reloc.wr64(out, field, a as% u64);
@@ -365,11 +383,36 @@ fn emit_symbol(img: &image.Image, p: &Plan, sym_idx: &[u32], id: usize, out: &mu
             *nreloc = *nreloc + 1;
             continue;
         }
-        if c != TEXT { return reloc_err(img, id, off, "instruction relocation not allowed outside text section of Mach-O object in ", k); }
+        if c != TEXT {
+            if is_imp { return reloc_err(img, id, off, "unsupported relocation to import symbol in Mach-O object in ", k); }
+            return reloc_err(img, id, off, "instruction relocation not allowed outside text section of Mach-O object in ", k);
+        }
         let mut r_type = ARM64_RELOC_PAGEOFF12;
         let mut r_pcrel: u32 = 0;
         let mut ins = reloc.rd32(out, field);
-        if k == image.R_A64_BRANCH26 {
+        if is_imp {
+            if a != 0 { return reloc_err(img, id, off, "non-zero addend to import symbol in Mach-O object in ", k); }
+            if k == image.R_A64_BRANCH26 {
+                r_type = ARM64_RELOC_BRANCH26;
+                r_pcrel = 1;
+                ins = ins & ~0x03ff_ffffu32;
+            } else if k == image.R_A64_ADR_PAGE21 {
+                if (ins & 0x9f00_0000u32) != 0x9000_0000u32 {
+                    return reloc_err(img, id, off, "import page21 relocation requires ADRP instruction in Mach-O object in ", k);
+                }
+                r_type = ARM64_RELOC_GOT_LOAD_PAGE21;
+                r_pcrel = 1;
+                ins = ins & ~((3u32 << 29) | (0x7ffffu32 << 5));
+            } else if k == image.R_A64_LDST_LO12 + 3 {
+                if (ins & 0xffc0_0000u32) != 0xf940_0000u32 {
+                    return reloc_err(img, id, off, "import ldst_lo12_3 relocation requires 64-bit unsigned-offset LDR in Mach-O object in ", k);
+                }
+                r_type = ARM64_RELOC_GOT_LOAD_PAGEOFF12;
+                ins = ins & ~(0xfffu32 << 10);
+            } else {
+                return reloc_err(img, id, off, "unsupported relocation to import symbol in Mach-O object in ", k);
+            }
+        } else if k == image.R_A64_BRANCH26 {
             r_type = ARM64_RELOC_BRANCH26;
             r_pcrel = 1;
             ins = ins & ~0x03ff_ffffu32;
@@ -433,7 +476,7 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     let mut extdefs = vec.Vec::<u32>.new();
     let mut undefs = vec.Vec::<u32>.new();
     for i in 0..n {
-        if img.kind(i) == image.S_UNDEF {
+        if img.kind(i) == image.S_UNDEF || img.kind(i) == image.S_IMPORT {
             undefs.push(i as% u32);
         } else if img.exported()[i] {
             extdefs.push(i as% u32);

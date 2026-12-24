@@ -117,8 +117,7 @@ fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
         return elf.fault_at(img, "a COFF symbol name must be non-empty and contain no NUL byte: ", id);
     }
     let k = img.kind(id);
-    if k == image.S_UNDEF { return vec.Vec::<u8>.new(); }
-    if k == image.S_IMPORT { return elf.fault_at(img, "a COFF object file does not support import symbols: ", id); }
+    if k == image.S_UNDEF || k == image.S_IMPORT { return vec.Vec::<u8>.new(); }
     if k == image.S_GPU { return elf.fault_at(img, "a COFF object file does not support GPU symbols: ", id); }
     if (k as usize) >= image.N_KINDS { return elf.fault_at(img, "unsupported symbol kind in a COFF object file: ", id); }
     if k != image.S_FUNC && (img.alignment(id) as u64) > COFF_MAX_ALIGN {
@@ -184,9 +183,27 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
             return elf.fault_at(img, "invalid export name for COFF directive: ", id);
         }
     }
+    let mut has_import = false;
     for i in 0..n {
         let se = check_symbol(img, i);
         if se.len() > 0 { return se; }
+        if img.kind(i) == image.S_IMPORT { has_import = true; }
+    }
+    if has_import {
+        let imp_prefix = mem.str_bytes("__imp_");
+        for i in 0..n {
+            if img.kind(i) != image.S_IMPORT { continue; }
+            let nm = img.name(i);
+            let full_len = imp_prefix.len() + nm.len();
+            for j in 0..n {
+                if img.kind(j) == image.S_IMPORT { continue; }
+                let other = img.name(j);
+                if other.len() != full_len { continue; }
+                if other[0..imp_prefix.len()].eq(imp_prefix) && other[imp_prefix.len()..full_len].eq(nm) {
+                    return elf.fault_at(img, "import symbol collides with COFF symbol name: ", i);
+                }
+            }
+        }
     }
     return vec.Vec::<u8>.new();
 }
@@ -208,7 +225,7 @@ fn build_plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     };
     for i in 0..n {
         let k = img.kind(i);
-        if k == image.S_UNDEF {
+        if k == image.S_UNDEF || k == image.S_IMPORT {
             p.class.push(NO_CLASS);
             p.at.push(0);
             continue;
@@ -270,7 +287,7 @@ fn push_reloc(buf: &mut vec.Vec<u8>, vaddr: u32, sym: u32, ty: u16) {
 
 fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rbuf: &mut vec.Vec<u8>) -> vec.Vec<u8> {
     let k = img.kind(id);
-    if k == image.S_UNDEF || k == image.S_BSS { return vec.Vec::<u8>.new(); }
+    if k == image.S_UNDEF || k == image.S_IMPORT || k == image.S_BSS { return vec.Vec::<u8>.new(); }
     let c = p.class.as_slice()[id] as usize;
     let at = p.at.as_slice()[id];
     let base = p.offset[c] + at;
@@ -354,27 +371,33 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
         elf.pad_to(&mut out, symtab_off);
         let mut strtab = vec.Vec::<u8>.filled(4, 0u8);
         let exported = img.exported();
+        let imp_prefix = mem.str_bytes("__imp_");
         for i in 0..n {
+            let k = img.kind(i);
             let nm = img.name(i);
-            if nm.len() <= 8 {
+            let is_imp = k == image.S_IMPORT;
+            let full_len = if is_imp then imp_prefix.len() + nm.len() else nm.len();
+            if full_len <= 8 {
+                if is_imp { out.extend_from_slice(imp_prefix); }
                 out.extend_from_slice(nm);
-                for _ in nm.len()..8 {
+                for _ in full_len..8 {
                     out.push(0);
                 }
             } else {
                 let so = strtab.len() as u64;
-                let need = (nm.len() as u64) + 1;
+                let need = (full_len as u64) + 1;
                 if need > COFF_MAX_U32 - so { return Result.Err(elf.too_large()); }
+                if is_imp { strtab.extend_from_slice(imp_prefix); }
                 strtab.extend_from_slice(nm);
                 strtab.push(0);
                 dwarf.push32(&mut out, 0);
                 dwarf.push32(&mut out, so as% u32);
             }
-            let k = img.kind(i);
-            let val: u32 = if k == image.S_UNDEF then 0 else p.at.as_slice()[i] as% u32;
-            let sec: u16 = if k == image.S_UNDEF then 0 else p.sec_num[p.class.as_slice()[i] as usize] as% u16;
+            let is_ext_undef = k == image.S_UNDEF || is_imp;
+            let val: u32 = if is_ext_undef then 0 else p.at.as_slice()[i] as% u32;
+            let sec: u16 = if is_ext_undef then 0 else p.sec_num[p.class.as_slice()[i] as usize] as% u16;
             let ty: u16 = if k == image.S_FUNC then SYM_TYPE_FUNC else 0;
-            let cls: u8 = if k == image.S_UNDEF || exported[i] then SYM_CLASS_EXTERNAL else SYM_CLASS_STATIC;
+            let cls: u8 = if is_ext_undef || exported[i] then SYM_CLASS_EXTERNAL else SYM_CLASS_STATIC;
             dwarf.push32(&mut out, val);
             push16(&mut out, sec);
             push16(&mut out, ty);

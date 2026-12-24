@@ -293,11 +293,6 @@ test fn macho_refuses_invalid_inputs() {
     debug.assert(gpu.define_gpu(gs, &ret, 4) == image.DEF_OK, "gpu");
     expect_refused(&gpu, "gpu refused");
 
-    let mut imp = base_img();
-    let im = imp.declare(mem.str_bytes("imp_fn"));
-    debug.assert(imp.define_import(im) == image.DEF_OK, "import");
-    expect_refused(&imp, "import refused");
-
     let mut add_hi = base_img();
     let ahf = add_hi.declare(mem.str_bytes("f"));
     let aht = add_hi.declare(mem.str_bytes("t"));
@@ -448,4 +443,182 @@ test fn macho_refuses_invalid_inputs() {
     debug.assert(huge.define_bss(h1, 4, 0x8000_0000) == image.DEF_OK, "h1");
     debug.assert(huge.define_bss(h2, 4, 0x8000_0000) == image.DEF_OK, "h2");
     expect_refused(&huge, "32-bit overflow refused");
+}
+
+test fn macho_import_symbols_sort_with_undefs_and_emit_relocs() {
+    let mut img = base_img();
+    let f_main = img.declare(mem.str_bytes("main"));
+    let u_z = img.declare(mem.str_bytes("z_ext"));
+    let i_write = img.declare(mem.str_bytes("write"));
+    let u_b = img.declare(mem.str_bytes("b_ext"));
+    let i_exit = img.declare(mem.str_bytes("_exit"));
+    let i_env = img.declare(mem.str_bytes("environ"));
+    let i_a = img.declare(mem.str_bytes("a_imp"));
+    debug.assert(img.define_import(i_write) == image.DEF_OK, "imp write");
+    debug.assert(img.define_import(i_exit) == image.DEF_OK, "imp _exit");
+    debug.assert(img.define_import(i_env) == image.DEF_OK, "imp environ");
+    debug.assert(img.define_import(i_a) == image.DEF_OK, "imp a_imp");
+    debug.assert(u_z > 0 && u_b > 0, "undef ids");
+
+    let code = [
+        0xffu8, 0xff, 0xff, 0x97,
+        0x01, 0x00, 0x00, 0x94,
+        0xe8, 0xff, 0xff, 0xf0,
+        0x08, 0xfd, 0x7f, 0xf9,
+        0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    debug.assert(img.define_func(f_main, &code) == image.DEF_OK && img.set_export(f_main), "main");
+    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, i_write, 0), "bl write");
+    debug.assert(img.add_reloc(4, image.R_A64_BRANCH26, i_exit, 0), "bl _exit");
+    debug.assert(img.add_reloc(8, image.R_A64_ADR_PAGE21, i_env, 0), "adrp environ");
+    debug.assert(img.add_reloc(12, image.R_A64_LDST_LO12 + 3, i_env, 0), "ldr environ");
+
+    let out = macho.link_object(&img).unwrap();
+    let out2 = macho.link_object(&img).unwrap();
+    debug.assert(out.as_slice().eq(out2.as_slice()), "deterministic macho imports");
+    let b = out.as_slice();
+
+    let symtab = 104usize + 80 + 24;
+    let symoff = reloc.rd32(b, symtab + 8) as usize;
+    let nsyms = reloc.rd32(b, symtab + 12);
+    let stroff = reloc.rd32(b, symtab + 16) as usize;
+    debug.assert(nsyms == 7, "1 export + 6 undef/import");
+    let dysym = symtab + 24;
+    debug.assert(reloc.rd32(b, dysym + 12) == 0, "0 locals");
+    debug.assert(reloc.rd32(b, dysym + 16) == 0 && reloc.rd32(b, dysym + 20) == 1, "1 extdef");
+    debug.assert(reloc.rd32(b, dysym + 24) == 1 && reloc.rd32(b, dysym + 28) == 6, "6 undefs");
+
+    let want = ["__exit", "_a_imp", "_b_ext", "_environ", "_write", "_z_ext"];
+    for idx in 0..6usize {
+        let entry = symoff + (1 + idx) * 16;
+        debug.assert(cstr_eq(b, stroff + (reloc.rd32(b, entry) as usize), mem.str_bytes(want[idx])), "sorted undef/import name");
+        debug.assert(b[entry + 4] == 0x01 && b[entry + 5] == 0 && rd64(b, entry + 8) == 0, "undef/import nlist fields");
+    }
+
+    let text_off = reloc.rd32(b, 104 + 48) as usize;
+    debug.assert(reloc.rd32(b, text_off) == 0x9400_0000, "bl masked");
+    debug.assert(reloc.rd32(b, text_off + 4) == 0x9400_0000, "bl2 masked");
+    debug.assert(reloc.rd32(b, text_off + 8) == 0x9000_0008, "adrp masked");
+    debug.assert(reloc.rd32(b, text_off + 12) == 0xf940_0108, "ldr masked");
+
+    let reloff = reloc.rd32(b, 104 + 56) as usize;
+    debug.assert(reloc.rd32(b, 104 + 60) == 4, "4 text relocs");
+    debug.assert(reloc.rd32(b, reloff) == 0 && reloc.rd32(b, reloff + 4) == 0x2d00_0005, "branch26 write");
+    debug.assert(reloc.rd32(b, reloff + 8) == 4 && reloc.rd32(b, reloff + 12) == 0x2d00_0001, "branch26 _exit");
+    debug.assert(reloc.rd32(b, reloff + 16) == 8 && reloc.rd32(b, reloff + 20) == 0x5d00_0004, "got_load_page21 environ");
+    debug.assert(reloc.rd32(b, reloff + 24) == 12 && reloc.rd32(b, reloff + 28) == 0x6c00_0004, "got_load_pageoff12 environ");
+}
+
+test fn macho_refuses_invalid_import_relocs_and_names() {
+    let bl = [0x00u8, 0x00, 0x00, 0x94];
+    let adrp = [0x08u8, 0x00, 0x00, 0x90];
+    let adr = [0x08u8, 0x00, 0x00, 0x10];
+    let ldr64 = [0x08u8, 0x01, 0x40, 0xf9];
+    let str64 = [0x08u8, 0x01, 0x00, 0xf9];
+    let ldr32 = [0x08u8, 0x01, 0x40, 0xb9];
+    let ldrfp = [0x08u8, 0x01, 0x40, 0xfd];
+    let z8 = [0u8; 8];
+
+    let mut nz_br = base_img();
+    let f0 = nz_br.declare(mem.str_bytes("f"));
+    let i0 = nz_br.declare(mem.str_bytes("imp"));
+    debug.assert(nz_br.define_import(i0) == image.DEF_OK, "i0");
+    debug.assert(nz_br.define_func(f0, &bl) == image.DEF_OK && nz_br.add_reloc(0, image.R_A64_BRANCH26, i0, 4), "nz br");
+    expect_refused_has(&nz_br, "non-zero addend to import symbol", "branch26 nonzero addend refused");
+
+    let mut nz_pg = base_img();
+    let f1 = nz_pg.declare(mem.str_bytes("f"));
+    let i1 = nz_pg.declare(mem.str_bytes("imp"));
+    debug.assert(nz_pg.define_import(i1) == image.DEF_OK, "i1");
+    debug.assert(nz_pg.define_func(f1, &adrp) == image.DEF_OK && nz_pg.add_reloc(0, image.R_A64_ADR_PAGE21, i1, -4), "nz pg");
+    expect_refused_has(&nz_pg, "non-zero addend to import symbol", "page21 nonzero addend refused");
+
+    let mut nz_ld = base_img();
+    let f2 = nz_ld.declare(mem.str_bytes("f"));
+    let i2 = nz_ld.declare(mem.str_bytes("imp"));
+    debug.assert(nz_ld.define_import(i2) == image.DEF_OK, "i2");
+    debug.assert(nz_ld.define_func(f2, &ldr64) == image.DEF_OK && nz_ld.add_reloc(0, image.R_A64_LDST_LO12 + 3, i2, 8), "nz ld");
+    expect_refused_has(&nz_ld, "non-zero addend to import symbol", "ldst3 nonzero addend refused");
+
+    let mut abs_data = base_img();
+    let d0 = abs_data.declare(mem.str_bytes("d"));
+    let i3 = abs_data.declare(mem.str_bytes("imp"));
+    debug.assert(abs_data.define_import(i3) == image.DEF_OK, "i3");
+    debug.assert(abs_data.define_data(d0, &z8, 8) == image.DEF_OK && abs_data.add_reloc(0, image.R_ABS64, i3, 0), "abs data");
+    expect_refused_has(&abs_data, "unsupported relocation to import symbol", "abs64 data to import refused");
+
+    let mut absb_data = base_img();
+    let d1 = absb_data.declare(mem.str_bytes("d"));
+    let i4 = absb_data.declare(mem.str_bytes("imp"));
+    debug.assert(absb_data.define_import(i4) == image.DEF_OK, "i4");
+    debug.assert(absb_data.define_rodata(d1, &z8, 8) == image.DEF_OK && absb_data.add_reloc(0, image.R_ABS64_BODY, i4, 0), "absb rodata");
+    expect_refused_has(&absb_data, "unsupported relocation to import symbol", "abs64_body rodata to import refused");
+
+    let mut abs_text = base_img();
+    let f3 = abs_text.declare(mem.str_bytes("f"));
+    let i5 = abs_text.declare(mem.str_bytes("imp"));
+    debug.assert(abs_text.define_import(i5) == image.DEF_OK, "i5");
+    debug.assert(abs_text.define_func(f3, &z8) == image.DEF_OK && abs_text.add_reloc(0, image.R_ABS64, i5, 0), "abs text");
+    expect_refused_has(&abs_text, "unsupported relocation to import symbol", "abs64 text to import refused");
+
+    let mut add_lo = base_img();
+    let f4 = add_lo.declare(mem.str_bytes("f"));
+    let i6 = add_lo.declare(mem.str_bytes("imp"));
+    debug.assert(add_lo.define_import(i6) == image.DEF_OK, "i6");
+    debug.assert(add_lo.define_func(f4, &ldr64) == image.DEF_OK && add_lo.add_reloc(0, image.R_A64_ADD_LO12, i6, 0), "add lo12");
+    expect_refused_has(&add_lo, "unsupported relocation to import symbol", "add_lo12 to import refused");
+
+    let narrow = [0u8, 1, 2, 4];
+    for s in 0..narrow.len() {
+        let mut nm = base_img();
+        let fnm = nm.declare(mem.str_bytes("f"));
+        let inm = nm.declare(mem.str_bytes("imp"));
+        debug.assert(nm.define_import(inm) == image.DEF_OK, "inm");
+        debug.assert(nm.define_func(fnm, &ldr64) == image.DEF_OK && nm.add_reloc(0, image.R_A64_LDST_LO12 + narrow[s], inm, 0), "narrow");
+        expect_refused_has(&nm, "unsupported relocation to import symbol", "narrow ldst to import refused");
+    }
+
+    let mut bad_adrp = base_img();
+    let f5 = bad_adrp.declare(mem.str_bytes("f"));
+    let i7 = bad_adrp.declare(mem.str_bytes("imp"));
+    debug.assert(bad_adrp.define_import(i7) == image.DEF_OK, "i7");
+    debug.assert(bad_adrp.define_func(f5, &adr) == image.DEF_OK && bad_adrp.add_reloc(0, image.R_A64_ADR_PAGE21, i7, 0), "adr");
+    expect_refused_has(&bad_adrp, "requires ADRP instruction", "non-ADRP page21 to import refused");
+
+    let mut bad_str = base_img();
+    let f6 = bad_str.declare(mem.str_bytes("f"));
+    let i8 = bad_str.declare(mem.str_bytes("imp"));
+    debug.assert(bad_str.define_import(i8) == image.DEF_OK, "i8");
+    debug.assert(bad_str.define_func(f6, &str64) == image.DEF_OK && bad_str.add_reloc(0, image.R_A64_LDST_LO12 + 3, i8, 0), "str64");
+    expect_refused_has(&bad_str, "requires 64-bit unsigned-offset LDR", "STR ldst3 to import refused");
+
+    let mut bad_ldr32 = base_img();
+    let f7 = bad_ldr32.declare(mem.str_bytes("f"));
+    let i9 = bad_ldr32.declare(mem.str_bytes("imp"));
+    debug.assert(bad_ldr32.define_import(i9) == image.DEF_OK, "i9");
+    debug.assert(bad_ldr32.define_func(f7, &ldr32) == image.DEF_OK && bad_ldr32.add_reloc(0, image.R_A64_LDST_LO12 + 3, i9, 0), "ldr32");
+    expect_refused_has(&bad_ldr32, "requires 64-bit unsigned-offset LDR", "32-bit LDR ldst3 to import refused");
+
+    let mut bad_ldrfp = base_img();
+    let f8 = bad_ldrfp.declare(mem.str_bytes("f"));
+    let i10 = bad_ldrfp.declare(mem.str_bytes("imp"));
+    debug.assert(bad_ldrfp.define_import(i10) == image.DEF_OK, "i10");
+    debug.assert(bad_ldrfp.define_func(f8, &ldrfp) == image.DEF_OK && bad_ldrfp.add_reloc(0, image.R_A64_LDST_LO12 + 3, i10, 0), "ldrfp");
+    expect_refused_has(&bad_ldrfp, "requires 64-bit unsigned-offset LDR", "FP LDR ldst3 to import refused");
+
+    let mut imp_needed = base_img();
+    let i11 = imp_needed.declare(mem.str_bytes("write"));
+    debug.assert(imp_needed.define_import(i11) == image.DEF_OK, "i11");
+    debug.assert(imp_needed.add_needed(mem.str_bytes("libSystem.B.dylib")), "needed");
+    expect_refused_has(&imp_needed, "names no needed library", "needed with import refused");
+
+    let mut bad_name = base_img();
+    let i12 = bad_name.declare(mem.str_bytes(""));
+    debug.assert(bad_name.define_import(i12) == image.DEF_OK, "empty name");
+    expect_refused_has(&bad_name, "invalid C symbol name", "empty import name refused");
+
+    let mut nul_name = base_img();
+    let i13 = nul_name.declare(&[97u8, 0, 98]);
+    debug.assert(nul_name.define_import(i13) == image.DEF_OK, "nul name");
+    expect_refused_has(&nul_name, "invalid C symbol name", "NUL import name refused");
 }
