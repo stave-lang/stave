@@ -6,7 +6,13 @@ import std.mem;
 import std.vec;
 
 fn rd64(b: &[u8], at: usize) -> u64 {
-    return (reloc.rd32(b, at) as u64) | ((reloc.rd32(b, at + 4) as u64) << 32);
+    let mut v: u64 = 0;
+    let mut i: usize = 8;
+    while i > 0 {
+        i = i - 1;
+        v = (v << 8) | (b[at + i] as u64);
+    }
+    return v;
 }
 
 fn cstr_eq(b: &[u8], at: usize, want: &[u8]) -> bool {
@@ -125,7 +131,7 @@ test fn macho_relocations_and_addends() {
     let d = img.declare(mem.str_bytes("ptr_data"));
     let code = [
         0xffu8, 0xff, 0xff, 0x97,
-        0xff, 0x00, 0x00, 0xf0,
+        0xe0, 0xff, 0xff, 0xf0,
         0x00, 0xfc, 0x3f, 0x91,
         0x00, 0xfc, 0x3f, 0x39,
         0x00, 0xfc, 0x7f, 0x79,
@@ -207,7 +213,7 @@ test fn macho_long_names_alignment_and_determinism() {
     let a = macho.link_object(&img).unwrap();
     let b = macho.link_object(&img).unwrap();
     debug.assert(a.as_slice().eq(b.as_slice()), "deterministic");
-    let s1 = 104 + 80;
+    let s1: usize = 104 + 80;
     debug.assert(reloc.rd32(a.as_slice(), s1 + 52) == 14, "16 KiB align is log2 14");
     debug.assert(rd64(a.as_slice(), s1 + 32) == 0x4000 && (reloc.rd32(a.as_slice(), s1 + 48) as u64) % 0x4000 == 0, "16 KiB aligned addr and offset");
     debug.assert(a.len() > 0x4000, "file includes aligned data");
