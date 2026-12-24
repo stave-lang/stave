@@ -1,0 +1,1003 @@
+import abi;
+import analysis;
+import cg;
+import func;
+import profile;
+import test_simd;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn load_ir(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10u8);
+    }
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR must parse cleanly");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn analyze(m: &model.Module, release: bool, f: usize) -> analysis.Analysis {
+    let l = layout.Layouts.compute(m);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(m, &l);
+    let mut an = analysis.Analysis.new();
+    let r = an.run(m, &l, &mut walk, tys.as_slice(), release, f);
+    debug.assert(r.is_ok(), "analysis must succeed");
+    return an;
+}
+
+fn compile_words(m: &model.Module, release: bool, baseline: u64, f: u32) -> (vec.Vec<u32>, u32, analysis.Analysis) {
+    let cx = cg.Ctx.new(m, release, baseline);
+    let an = analyze(m, release, f as usize);
+    match func.compile(m, &cx, f) {
+        Result.Ok(c) => { return (test_simd.decode_words(c.code.code.as_slice()), c.stack.frame, an); }
+        Result.Err(_) => {
+            debug.assert(false, "compile must succeed");
+            return (vec.Vec::<u32>.new(), 0u32, an);
+        }
+    }
+}
+
+fn find_word(ws: &[u32], start: usize, mask: u32, want: u32) -> usize {
+    for i in start..ws.len() {
+        if (ws[i] & mask) == want { return i; }
+    }
+    return ws.len();
+}
+
+fn is_int_scratch(r: u8) -> bool {
+    for i in 0..profile.OWN_G_SCRATCH_REGS.len() {
+        if profile.OWN_G_SCRATCH_REGS[i] == r { return true; }
+    }
+    return false;
+}
+
+fn is_fp_scratch(r: u8) -> bool {
+    return r >= profile.OWN_F_SCRATCH_FIRST && r < profile.OWN_F_SCRATCH_FIRST + profile.OWN_F_SCRATCH_COUNT;
+}
+
+fn has_saved(saved: &[analysis.SavedReg], fp: bool, reg: u8) -> bool {
+    for i in 0..saved.len() {
+        if saved[i].fp == fp && saved[i].reg == reg { return true; }
+    }
+    return false;
+}
+
+fn push_many_values(out: &mut vec.Vec<u8>, ty_name: &str, op_name: &str, count: u32, tail_call: bool, call_ty: &str, use_vec_reduce: bool) {
+    bytes.push_str(out, "b0(%0: ");
+    bytes.push_str(out, ty_name);
+    bytes.push_str(out, "):\n");
+    for k in 1u32..count + 1u32 {
+        bytes.push_str(out, "  %");
+        bytes.push_u32(out, k);
+        bytes.push_str(out, " = ");
+        bytes.push_str(out, op_name);
+        bytes.push_str(out, " ");
+        bytes.push_str(out, ty_name);
+        bytes.push_str(out, " %0 ");
+        if op_name.len() == 8 {
+            bytes.push_u32(out, k);
+        } else {
+            bytes.push_str(out, "%0");
+        }
+        out.push(10u8);
+    }
+    bytes.push_str(out, "  br b1()\nb1():\n");
+    let mut acc = 1u32;
+    let mut nxt = count + 1u32;
+    if use_vec_reduce {
+        let mut prev = 1u32;
+        for k in 2u32..count + 1u32 {
+            bytes.push_str(out, "  %");
+            bytes.push_u32(out, nxt);
+            bytes.push_str(out, " = vec.add.wrap ");
+            bytes.push_str(out, ty_name);
+            bytes.push_str(out, " %");
+            bytes.push_u32(out, prev);
+            bytes.push_str(out, " %");
+            bytes.push_u32(out, k);
+            out.push(10u8);
+            prev = nxt;
+            nxt = nxt + 1u32;
+        }
+        bytes.push_str(out, "  %");
+        bytes.push_u32(out, nxt);
+        bytes.push_str(out, " = vec.reduce_add_wrap t0 %");
+        bytes.push_u32(out, prev);
+        out.push(10u8);
+        acc = nxt;
+        nxt = nxt + 1u32;
+    } else {
+        for k in 2u32..count + 1u32 {
+            bytes.push_str(out, "  %");
+            bytes.push_u32(out, nxt);
+            bytes.push_str(out, " = ");
+            bytes.push_str(out, op_name);
+            bytes.push_str(out, " ");
+            bytes.push_str(out, ty_name);
+            bytes.push_str(out, " %");
+            bytes.push_u32(out, acc);
+            bytes.push_str(out, " %");
+            bytes.push_u32(out, k);
+            out.push(10u8);
+            acc = nxt;
+            nxt = nxt + 1u32;
+        }
+    }
+    if tail_call {
+        bytes.push_str(out, "  %");
+        bytes.push_u32(out, nxt);
+        bytes.push_str(out, " = call ");
+        bytes.push_str(out, call_ty);
+        bytes.push_str(out, " @0 %");
+        bytes.push_u32(out, acc);
+        out.push(10u8);
+        bytes.push_str(out, "  ret %");
+        bytes.push_u32(out, nxt);
+        out.push(10u8);
+    } else {
+        bytes.push_str(out, "  ret %");
+        bytes.push_u32(out, acc);
+        out.push(10u8);
+    }
+    bytes.push_str(out, "}\n");
+}
+
+fn many_int_module(count: u32, with_loop_param_before_call: bool) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    bytes.push_str(&mut src, "type t0 int u 64\n");
+    bytes.push_str(&mut src, "type t1 bool\n");
+    bytes.push_str(&mut src, "fn @0 t.id(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    bytes.push_str(&mut src, "fn @1 t.many(t0) -> t0 {\n");
+    if !with_loop_param_before_call {
+        push_many_values(&mut src, "t0", "add.wrap", count, false, "t0", false);
+        let ld = read.read(src.as_slice());
+        debug.assert(ld.ok(), "many_int IR parses");
+        let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+        return m;
+    }
+    bytes.push_str(&mut src, "b0(%0: t0):\n  br b1(%0)\nb1(%1: t0):\n");
+    for k in 2u32..count + 2u32 {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u32(&mut src, k);
+        bytes.push_str(&mut src, " = add.wrap t0 %1 ");
+        bytes.push_u32(&mut src, k);
+        src.push(10u8);
+    }
+    bytes.push_str(&mut src, "  %");
+    let cond = count + 2u32;
+    bytes.push_u32(&mut src, cond);
+    bytes.push_str(&mut src, " = eq t1 %1 0\n  cbr %");
+    bytes.push_u32(&mut src, cond);
+    bytes.push_str(&mut src, " b3() b2()\nb2():\n");
+    let dec = count + 3u32;
+    bytes.push_str(&mut src, "  %");
+    bytes.push_u32(&mut src, dec);
+    bytes.push_str(&mut src, " = sub.wrap t0 %1 1\n");
+    let mut acc = 2u32;
+    let mut nxt = dec + 1u32;
+    for k in 3u32..count + 2u32 {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u32(&mut src, nxt);
+        bytes.push_str(&mut src, " = add.wrap t0 %");
+        bytes.push_u32(&mut src, acc);
+        bytes.push_str(&mut src, " %");
+        bytes.push_u32(&mut src, k);
+        src.push(10u8);
+        acc = nxt;
+        nxt = nxt + 1u32;
+    }
+    bytes.push_str(&mut src, "  %");
+    bytes.push_u32(&mut src, nxt);
+    bytes.push_str(&mut src, " = call t0 @0 %");
+    bytes.push_u32(&mut src, acc);
+    src.push(10u8);
+    bytes.push_str(&mut src, "  br b1(%");
+    bytes.push_u32(&mut src, dec);
+    bytes.push_str(&mut src, ")\nb3():\n  ret %1\n}\n");
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "many_int loop IR parses");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn many_fp_module(count: u32, vec_mode: bool) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    bytes.push_str(&mut src, "type t0 int u 64\n");
+    bytes.push_str(&mut src, "type t1 float 64\n");
+    bytes.push_str(&mut src, "type t2 vec t0 2\n");
+    if vec_mode {
+        bytes.push_str(&mut src, "fn @0 t.id(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+        bytes.push_str(&mut src, "fn @1 t.manyv(t2) -> t0 {\n");
+        bytes.push_str(&mut src, "b0(%0: t2):\n");
+        for k in 1u32..count + 1u32 {
+            bytes.push_str(&mut src, "  %");
+            bytes.push_u32(&mut src, k);
+            bytes.push_str(&mut src, " = vec.add.wrap t2 %0 %0\n");
+        }
+        bytes.push_str(&mut src, "  br b1()\nb1():\n");
+        let mut prev = 1u32;
+        let mut nxt = count + 1u32;
+        for k in 2u32..count + 1u32 {
+            bytes.push_str(&mut src, "  %");
+            bytes.push_u32(&mut src, nxt);
+            bytes.push_str(&mut src, " = vec.add.wrap t2 %");
+            bytes.push_u32(&mut src, prev);
+            bytes.push_str(&mut src, " %");
+            bytes.push_u32(&mut src, k);
+            src.push(10u8);
+            prev = nxt;
+            nxt = nxt + 1u32;
+        }
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u32(&mut src, nxt);
+        bytes.push_str(&mut src, " = vec.reduce_add_wrap t0 %");
+        bytes.push_u32(&mut src, prev);
+        src.push(10u8);
+        bytes.push_str(&mut src, "  ret %");
+        bytes.push_u32(&mut src, nxt);
+        bytes.push_str(&mut src, "\n}\n");
+    } else {
+        bytes.push_str(&mut src, "fn @0 t.id(t1) -> t1\n");
+        bytes.push_str(&mut src, "fn @1 t.manyf(t1) -> t1 {\n");
+        bytes.push_str(&mut src, "b0(%0: t1):\n");
+        for k in 1u32..count + 1u32 {
+            bytes.push_str(&mut src, "  %");
+            bytes.push_u32(&mut src, k);
+            bytes.push_str(&mut src, " = add t1 %0 %0\n");
+        }
+        bytes.push_str(&mut src, "  br b1()\nb1():\n");
+        let mut prev = 1u32;
+        let mut nxt = count + 1u32;
+        for k in 2u32..count + 1u32 {
+            bytes.push_str(&mut src, "  %");
+            bytes.push_u32(&mut src, nxt);
+            bytes.push_str(&mut src, " = add t1 %");
+            bytes.push_u32(&mut src, prev);
+            bytes.push_str(&mut src, " %");
+            bytes.push_u32(&mut src, k);
+            src.push(10u8);
+            prev = nxt;
+            nxt = nxt + 1u32;
+        }
+        bytes.push_str(&mut src, "  ret %");
+        bytes.push_u32(&mut src, prev);
+        bytes.push_str(&mut src, "\n}\n");
+    }
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "many_fp IR parses");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn far_scratch_module(n: u32) -> model.Module {
+    let mut o = vec.Vec::<u8>.new();
+    let head = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "type t3 vec t0 2",
+        "fn @0 t.far_s(t0, t2, t3) -> t0 {",
+        "b0(%0: t0, %1: t2, %2: t3):",
+        "  %3 = add.wrap t0 %0 1",
+        "  %4 = add t2 %1 %1",
+        "  %5 = vec.add.wrap t3 %2 %2",
+        "  %6 = eq t1 %0 0",
+        "  cbr %6 b1() b2()",
+    ];
+    for i in 0..head.len() {
+        bytes.push_str(&mut o, head[i]);
+        o.push(10u8);
+    }
+    let mut next: u32 = 7;
+    for blk in 1u32..3u32 {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, blk);
+        bytes.push_str(&mut o, "():\n");
+        let mut prev: u32 = 3;
+        for k in 0u32..n {
+            bytes.push_str(&mut o, "  %");
+            bytes.push_u32(&mut o, next);
+            bytes.push_str(&mut o, " = mul.wrap t0 %");
+            bytes.push_u32(&mut o, prev);
+            bytes.push_str(&mut o, " ");
+            bytes.push_u64(&mut o, 0x1234_5678_9abc_def1u64 +% ((k + blk * n) as u64) *% 0x1_0001_0001u64);
+            o.push(10u8);
+            prev = next;
+            next = next + 1u32;
+        }
+        bytes.push_str(&mut o, "  br b3(%");
+        bytes.push_u32(&mut o, prev);
+        bytes.push_str(&mut o, ")\n");
+    }
+    let x = next;
+    bytes.push_str(&mut o, "b3(%");
+    bytes.push_u32(&mut o, x);
+    bytes.push_str(&mut o, ": t0):\n  %");
+    bytes.push_u32(&mut o, x + 1u32);
+    bytes.push_str(&mut o, " = cast.sat t0 %4\n  %");
+    bytes.push_u32(&mut o, x + 2u32);
+    bytes.push_str(&mut o, " = vec.reduce_add_wrap t0 %5\n  %");
+    bytes.push_u32(&mut o, x + 3u32);
+    bytes.push_str(&mut o, " = add.wrap t0 %");
+    bytes.push_u32(&mut o, x);
+    bytes.push_str(&mut o, " %");
+    bytes.push_u32(&mut o, x + 1u32);
+    bytes.push_str(&mut o, "\n  %");
+    bytes.push_u32(&mut o, x + 4u32);
+    bytes.push_str(&mut o, " = add.wrap t0 %");
+    bytes.push_u32(&mut o, x + 3u32);
+    bytes.push_str(&mut o, " %");
+    bytes.push_u32(&mut o, x + 2u32);
+    bytes.push_str(&mut o, "\n  ret %");
+    bytes.push_u32(&mut o, x + 4u32);
+    bytes.push_str(&mut o, "\n}\n");
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "far scratch IR parses");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+test fn x18_and_int_scratch_pool_rules() {
+    let m6 = many_int_module(6u32, false);
+    let cx6 = cg.Ctx.new(&m6, true, features.baseline(m6.target));
+    let an6 = analyze(&m6, true, 1);
+    debug.assert(an6.saved.is_empty(), "6 unclobbered cross-block ints need no saved regs");
+    debug.assert(an6.reg_of(1) == profile.OWN_G_SCRATCH, "first int scratch reg is x18");
+    let mut seen: u32 = 0;
+    for v in 1usize..7usize {
+        let r = an6.reg_of(v);
+        debug.assert(is_int_scratch(r), "unclobbered int gets int scratch reg");
+        debug.assert((seen & (1u32 << (r as u32))) == 0, "distinct int scratch regs");
+        seen = seen | (1u32 << (r as u32));
+    }
+    debug.assert(seen == an6.own_g_mask, "own_g_mask tracks assigned int scratch regs");
+    let g6 = cg.Cg.with_analysis(&m6, &cx6, 1, an6, false);
+    debug.assert((g6.gpool() & g6.an.own_g_mask) == 0, "release gpool excludes owned regs");
+    debug.assert(g6.gpool().popcount() >= 9, "at least 9 cache GPRs remain (x0..x7, x9)");
+    debug.assert((g6.gpool() & 0x02ffu32) == 0x02ffu32, "x0..x7 and x9 stay in gpool");
+
+    let m20 = many_int_module(20u32, false);
+    let (_, _, an20) = compile_words(&m20, true, features.baseline(m20.target), 1);
+    let mut n_scratch: u32 = 0;
+    let mut n_saved: u32 = 0;
+    let mut n_spill: u32 = 0;
+    for v in 1usize..21usize {
+        let r = an20.reg_of(v);
+        if r == analysis.NO_REG {
+            n_spill = n_spill + 1;
+        } else if is_int_scratch(r) {
+            n_scratch = n_scratch + 1;
+        } else if profile.is_saved_g(r) {
+            n_saved = n_saved + 1;
+        }
+    }
+    debug.assert(n_scratch == (profile.OWN_G_SCRATCH_COUNT as u32), "all 6 int scratch regs used");
+    debug.assert(n_saved == (profile.INT_SAVED_COUNT as u32), "all 10 saved GPRs used");
+    debug.assert(n_spill == 4, "overflow past 16 GPRs spills cleanly");
+
+    let m_keep = many_int_module(12u32, true);
+    let (_, _, an_keep) = compile_words(&m_keep, true, features.baseline(m_keep.target), 1);
+    let mut kept_scratch: u32 = 0;
+    for v in 1usize..14usize {
+        let r = an_keep.reg_of(v);
+        if r != analysis.NO_REG && is_int_scratch(r) { kept_scratch = kept_scratch + 1; }
+    }
+    debug.assert(kept_scratch > 0, "wide loop keeps int scratch pool instead of spilling more ints");
+
+    let m_edge = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "fn @0 t.id(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 t.edge_s(t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0):",
+        "  %4 = add.wrap t0 %0 1",
+        "  %5 = add.wrap t0 %1 2",
+        "  %6 = add.wrap t0 %2 3",
+        "  %7 = add.wrap t0 %3 4",
+        "  %8 = eq t1 %4 0",
+        "  %9 = call t0 @0 %7",
+        "  cbr %8 b1(%4, %5, %6) b2(%9)",
+        "b1(%10: t0, %11: t0, %12: t0):",
+        "  %13 = add.wrap t0 %10 %11",
+        "  %14 = add.wrap t0 %13 %12",
+        "  ret %14",
+        "b2(%15: t0):",
+        "  %16 = add.wrap t0 %15 %4",
+        "  ret %16",
+        "}",
+        "fn @2 t.fedge(t2, t0) -> t2 {",
+        "b0(%0: t2, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t2, %3: t0):",
+        "  %4 = eq t1 %3 0",
+        "  cbr %4 b3() b2()",
+        "b2():",
+        "  %5 = add t2 %2 %2",
+        "  %6 = call t0 @0 %3",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %2",
+        "}",
+        "fn @3 t.count(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t0, %3: t0):",
+        "  %4 = eq t1 %2 0",
+        "  cbr %4 b3() b2()",
+        "b2():",
+        "  %5 = sub.wrap t0 %2 1",
+        "  %6 = call t0 @0 %3",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %3",
+        "}",
+    ]);
+    let an_e1 = analyze(&m_edge, true, 1);
+    debug.assert(an_e1.fused.as_slice()[0] == analysis.NONE, "compare before call never fuses across call");
+    let (we2, _, an_e2) = compile_words(&m_edge, true, features.baseline(m_edge.target), 2);
+    debug.assert(an_e2.reg_of(2) == profile.OWN_F_SCRATCH_FIRST, "unclobbered float loop param gets v16");
+    debug.assert(!has_saved(an_e2.saved.as_slice(), true, 8u8), "v16 needs no d8 save");
+    debug.assert(an_e2.reg_of(5) == analysis.NO_REG, "float computed before call is not hinted into v16");
+    let bl_e2 = find_word(we2.as_slice(), 0, 0xfc00_0000u32, 0x9400_0000u32);
+    debug.assert(bl_e2 < we2.len() && find_word(we2.as_slice(), 0, 0xffff_ffffu32, 0x1e70_2a10u32) > bl_e2, "no fadd d16, d16, d16 before call");
+    let (wc, _, anc) = compile_words(&m_edge, true, features.baseline(m_edge.target), 3);
+    debug.assert(profile.is_saved_g(anc.reg_of(2)), "small loop counter keeps saved reg via scratch_param_stored retry");
+    let bl_c = find_word(wc.as_slice(), 0, 0xfc00_0000u32, 0x9400_0000u32);
+    debug.assert(bl_c < wc.len() && find_word(wc.as_slice(), bl_c, 0xffc0_03e0u32, 0xf940_03e0u32) == wc.len(), "no frame load after call");
+}
+
+test fn float_and_vec_scratch_pools_and_def_vec_safety() {
+    let mf = many_fp_module(12u32, false);
+    let cxf = cg.Ctx.new(&mf, true, features.baseline(mf.target));
+    let anf = analyze(&mf, true, 1);
+    debug.assert(anf.saved.is_empty(), "12 unclobbered floats need no d8..d15 saves");
+    let mut fseen: u32 = 0;
+    for v in 1usize..13usize {
+        let r = anf.reg_of(v);
+        debug.assert(is_fp_scratch(r), "unclobbered float gets v16..v27");
+        debug.assert((fseen & (1u32 << (r as u32))) == 0, "distinct float scratch regs");
+        fseen = fseen | (1u32 << (r as u32));
+    }
+    debug.assert(fseen == anf.own_f_mask, "own_f_mask records float scratch regs");
+    let gf = cg.Cg.with_analysis(&mf, &cxf, 1, anf, false);
+    debug.assert((gf.fpool() & gf.an.own_f_mask) == 0, "release fpool excludes owned FPRs");
+    debug.assert(gf.fpool().popcount() >= 10, "at least 10 cache FPRs remain (v0..v7, v28, v29)");
+    debug.assert((gf.fpool() & 0x3000_00ffu32) == 0x3000_00ffu32, "v0..v7, v28, v29 remain in fpool");
+
+    let mf24 = many_fp_module(24u32, false);
+    let (_, _, anf24) = compile_words(&mf24, true, features.baseline(mf24.target), 1);
+    let mut nf_scr: u32 = 0;
+    let mut nf_sav: u32 = 0;
+    let mut nf_sp: u32 = 0;
+    for v in 1usize..25usize {
+        let r = anf24.reg_of(v);
+        if r == analysis.NO_REG {
+            nf_sp = nf_sp + 1;
+        } else if is_fp_scratch(r) {
+            nf_scr = nf_scr + 1;
+        } else if profile.is_saved_f(r) {
+            nf_sav = nf_sav + 1;
+        }
+    }
+    debug.assert(nf_scr == (profile.OWN_F_SCRATCH_COUNT as u32), "all 12 float scratch regs used");
+    debug.assert(nf_sav == (profile.FP_SAVED_COUNT as u32), "all 8 saved FPRs used");
+    debug.assert(nf_sp == 4, "overflow past 20 FPRs spills cleanly");
+
+    let mv = many_fp_module(12u32, true);
+    let (wv, _, anv) = compile_words(&mv, true, features.baseline(mv.target), 1);
+    debug.assert(wv.len() > 0 && anv.saved.is_empty(), "12 unclobbered vectors need no saved regs");
+    for v in 1usize..13usize {
+        debug.assert(is_fp_scratch(anv.reg_of(v)), "unclobbered vector gets v16..v27");
+    }
+
+    let m_bc = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 vec t0 2",
+        "fn @0 t.bc(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = vec.add.wrap t1 %0 %0",
+        "  %2 = vec.bitcast t1 %1",
+        "  br b1()",
+        "b1():",
+        "  %3 = vec.reduce_add_wrap t0 %1",
+        "  %4 = vec.reduce_add_wrap t0 %2",
+        "  %5 = add.wrap t0 %3 %4",
+        "  ret %5",
+        "}",
+    ]);
+    let (_, _, an_bc) = compile_words(&m_bc, true, features.baseline(m_bc.target), 0);
+    let r1 = an_bc.reg_of(1);
+    let r2 = an_bc.reg_of(2);
+    debug.assert(is_fp_scratch(r1) && is_fp_scratch(r2) && r1 != r2, "distinct scratch regs for vec and bitcast");
+    let cx_bc = cg.Ctx.new(&m_bc, true, features.baseline(m_bc.target));
+    let mut g_bc = cg.Cg.with_analysis(&m_bc, &cx_bc, 0, an_bc, false);
+    let vt = abi.VTy.{ size: 16, lane: abi.LANE_D, kind: abi.LaneKind.Int.{ signed: false } };
+    debug.assert(g_bc.def_vec(2u32, cg.vr(r1), vt).is_ok(), "def_vec runs on owned source reg");
+    let mut g_fresh = cg.Cg.with_analysis(&m_bc, &cx_bc, 0, analyze(&m_bc, true, 0), false);
+    g_fresh.an.own.as_mut_slice()[2] = analysis.NO_REG;
+    debug.assert(g_fresh.def_vec(2u32, cg.vr(r1), vt).is_ok(), "def_vec copies instead of aliasing owned reg");
+    debug.assert(g_fresh.vreg.as_slice()[2] != r1, "def_vec never binds non-owned value to owned reg");
+
+    let m_vclob = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "fn @0 t.vclob(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = vec.splat t2 %0",
+        "  %3 = add t1 %1 %1",
+        "  %4 = rem t1 %1 %1",
+        "  br b1()",
+        "b1():",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = cast.sat t0 %3",
+        "  %7 = cast.sat t0 %4",
+        "  %8 = add.wrap t0 %5 %6",
+        "  %9 = add.wrap t0 %8 %7",
+        "  ret %9",
+        "}",
+    ]);
+    let (_, _, an_vc) = compile_words(&m_vclob, true, features.baseline(m_vclob.target), 0);
+    debug.assert(an_vc.reg_of(2) == analysis.NO_REG, "vector crossing float rem gets NO_REG");
+    debug.assert(profile.is_saved_f(an_vc.reg_of(3)), "float crossing float rem gets v8..v15");
+}
+
+test fn stub_fmod_and_veneer_scratch_regs() {
+    let m_rem = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "fn @0 t.fmod_clob(t0, t0, t0, t0, t0, t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t1):",
+        "  %7 = rem t1 %6 %6",
+        "  br b1()",
+        "b1():",
+        "  %8 = add.wrap t0 %0 %1",
+        "  %9 = add.wrap t0 %2 %3",
+        "  %10 = add.wrap t0 %4 %5",
+        "  %11 = add.wrap t0 %8 %9",
+        "  %12 = add.wrap t0 %11 %10",
+        "  %13 = cast.sat t0 %7",
+        "  %14 = add.wrap t0 %12 %13",
+        "  ret %14",
+        "}",
+    ]);
+    let (_, _, an_rem) = compile_words(&m_rem, true, features.baseline(m_rem.target), 0);
+    for v in 0usize..6usize {
+        let r = an_rem.reg_of(v);
+        debug.assert(profile.is_saved_g(r), "no x10 or scratch GPR crosses fmod stub");
+    }
+
+    let m_far = far_scratch_module(56000u32);
+    let (ws, _, an_far) = compile_words(&m_far, true, features.baseline(m_far.target), 0);
+    debug.assert(ws.len() * 4 > 0x20_0000, "veneer function exceeds 2 MiB");
+    let mut veneer = false;
+    for i in 0..ws.len() - 1 {
+        let w = ws.as_slice()[i];
+        let cond = (w & 0xff00_0010u32) == 0x5400_0000u32 || (w & 0x7e00_0000u32) == 0x3400_0000u32;
+        if cond && ((w >> 5) & 0x7_ffffu32) == 2u32 && (ws.as_slice()[i + 1] & 0xfc00_0000u32) == 0x1400_0000u32 {
+            veneer = true;
+        }
+    }
+    debug.assert(veneer, "long branch veneer emitted");
+    debug.assert(is_int_scratch(an_far.reg_of(3)), "int scratch survives veneer round");
+    debug.assert(is_fp_scratch(an_far.reg_of(4)), "float scratch survives veneer round");
+    debug.assert(is_fp_scratch(an_far.reg_of(5)), "vec scratch survives veneer round");
+    debug.assert(an_far.saved.is_empty(), "veneer function saves no regs");
+}
+
+fn run_arg_moves(ws: &[u32], lo: usize, hi: usize) -> (bool, [u32; 32], [u32; 32], [bool; 32]) {
+    let mut g = [0u32; 32];
+    let mut v = [0u32; 32];
+    let mut vq = [false; 32];
+    for r in 0usize..32usize {
+        g[r] = r as% u32;
+        v[r] = 50u32 + (r as% u32);
+    }
+    g[0] = 100u32;
+    g[1] = 101u32;
+    v[0] = 200u32;
+    v[1] = 201u32;
+    v[2] = 202u32;
+    vq[2] = true;
+    v[3] = 203u32;
+    vq[3] = true;
+    let mut i = lo;
+    let mut steps: usize = 0;
+    while i < hi {
+        if steps >= ws.len() { return (false, g, v, vq); }
+        steps = steps + 1;
+        let w = ws[i];
+        let d = (w & 31u32) as usize;
+        let n = ((w >> 5) & 31u32) as usize;
+        let m = ((w >> 16) & 31u32) as usize;
+        if (w & 0xffe0_ffe0u32) == 0xaa00_03e0u32 {
+            g[d] = g[m];
+            i = i + 1;
+        } else if (w & 0xffff_fc00u32) == 0x1e60_4000u32 {
+            v[d] = v[n];
+            vq[d] = false;
+            i = i + 1;
+        } else if (w & 0xffe0_fc00u32) == 0x4ea0_1c00u32 && m == n {
+            v[d] = v[n];
+            vq[d] = true;
+            i = i + 1;
+        } else if (w & 0xfc00_0000u32) == 0x1400_0000u32 {
+            let off = w & 0x03ff_ffffu32;
+            let delta = if (off & 0x0200_0000u32) != 0u32 then ((off | 0xfc00_0000u32) as% i32) as i64 else (off as i64);
+            let next = (i as% i64) + delta;
+            if next < 0 || (next as% usize) > hi { return (false, g, v, vq); }
+            i = next as% usize;
+        } else {
+            return (false, g, v, vq);
+        }
+    }
+    return (true, g, v, vq);
+}
+
+test fn par_moves_arg_regs_and_call_results() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "type t3 float 32",
+        "type t4 vec t3 2",
+        "fn @0 t.sink(t0, t0, t1, t1, t2, t2) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t1, %3: t1, %4: t2, %5: t2):",
+        "  ret %0",
+        "}",
+        "fn @1 t.gi() -> t0 {",
+        "b0():",
+        "  ret 1",
+        "}",
+        "fn @2 t.gf() -> t1 {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @3 t.gv16() -> t2 {",
+        "b0():",
+        "  %0 = vec.splat t2 1",
+        "  ret %0",
+        "}",
+        "fn @4 t.gv8() -> t4 {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @5 t.args(t0, t0, t1, t1, t2, t2) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t1, %3: t1, %4: t2, %5: t2):",
+        "  br b1()",
+        "b1():",
+        "  %6 = call t0 @0 %1 %0 %3 %2 %5 %4",
+        "  ret %6",
+        "}",
+        "fn @6 t.res() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1",
+        "  %1 = call t1 @2",
+        "  %2 = call t2 @3",
+        "  %3 = call t4 @4",
+        "  br b1()",
+        "b1():",
+        "  %4 = cast.sat t0 %1",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = vec.extract t3 %3 0",
+        "  %7 = cast.sat t0 %6",
+        "  %8 = add.wrap t0 %0 %4",
+        "  %9 = add.wrap t0 %8 %5",
+        "  %10 = add.wrap t0 %9 %7",
+        "  ret %10",
+        "}",
+    ]);
+    let (w5, _, an5) = compile_words(&m, true, features.baseline(m.target), 5);
+    debug.assert(w5.len() > 0 && an5.saved.is_empty(), "assign_reads keeps last-use call args in scratch regs");
+    debug.assert(is_int_scratch(an5.reg_of(0)) && is_int_scratch(an5.reg_of(1)), "int call args in scratch regs");
+    debug.assert(is_fp_scratch(an5.reg_of(2)) && is_fp_scratch(an5.reg_of(3)), "float call args in scratch regs");
+    debug.assert(is_fp_scratch(an5.reg_of(4)) && is_fp_scratch(an5.reg_of(5)), "vec call args in scratch regs");
+    let fp5 = find_word(w5.as_slice(), 0, 0xffff_ffffu32, 0x9100_03fdu32);
+    let bl5 = find_word(w5.as_slice(), fp5 + 1, 0xfc00_0000u32, 0x9400_0000u32);
+    debug.assert(fp5 < bl5 && bl5 < w5.len(), "t.args has prologue frame setup before bl");
+    let (ok5, g5, v5, vq5) = run_arg_moves(w5.as_slice(), fp5 + 1, bl5);
+    debug.assert(ok5, "t.args only emits register moves before bl");
+    debug.assert(g5[0] == 101u32 && g5[1] == 100u32, "x0 and x1 receive swapped ints");
+    debug.assert(v5[0] == 201u32 && !vq5[0] && v5[1] == 200u32 && !vq5[1], "d0 and d1 receive swapped scalar floats");
+    debug.assert(v5[2] == 203u32 && vq5[2] && v5[3] == 202u32 && vq5[3], "q2 and q3 receive swapped 16B vectors");
+
+    let (_, _, an6) = compile_words(&m, true, features.baseline(m.target), 6);
+    debug.assert(profile.is_saved_g(an6.reg_of(0)), "int result crossing later calls uses saved reg");
+    debug.assert(profile.is_saved_f(an6.reg_of(1)), "float result crossing later calls uses saved reg");
+    debug.assert(an6.reg_of(2) == analysis.NO_REG, "16B vec result crossing later call gets NO_REG");
+    debug.assert(is_fp_scratch(an6.reg_of(3)), "last 8B vec result crossing no call gets scratch reg");
+
+    let m_res = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "type t3 float 32",
+        "type t4 vec t3 2",
+        "fn @0 t.gi() -> t0 {",
+        "b0():",
+        "  ret 1",
+        "}",
+        "fn @1 t.gf() -> t1 {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @2 t.gv16() -> t2 {",
+        "b0():",
+        "  %0 = vec.splat t2 1",
+        "  ret %0",
+        "}",
+        "fn @3 t.gv8() -> t4 {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @4 t.ri() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @0",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+        "fn @5 t.rf() -> t1 {",
+        "b0():",
+        "  %0 = call t1 @1",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+        "fn @6 t.rv16() -> t2 {",
+        "b0():",
+        "  %0 = call t2 @2",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+        "fn @7 t.rv8() -> t4 {",
+        "b0():",
+        "  %0 = call t4 @3",
+        "  br b1()",
+        "b1():",
+        "  ret %0",
+        "}",
+    ]);
+    let (wi, _, ani) = compile_words(&m_res, true, features.baseline(m_res.target), 4);
+    debug.assert(ani.reg_of(0) == profile.OWN_G_SCRATCH && ani.saved.is_empty(), "X0 result goes to x18");
+    debug.assert(find_word(wi.as_slice(), 0, 0xffff_ffffu32, 0xaa00_03f2u32) < wi.len(), "mov x18, x0 emitted");
+    let (_, _, anf) = compile_words(&m_res, true, features.baseline(m_res.target), 5);
+    debug.assert(anf.reg_of(0) == profile.OWN_F_SCRATCH_FIRST && anf.saved.is_empty(), "V0 result goes to v16");
+    let (_, _, anv16) = compile_words(&m_res, true, features.baseline(m_res.target), 6);
+    debug.assert(anv16.reg_of(0) == profile.OWN_F_SCRATCH_FIRST && anv16.saved.is_empty(), "Q0 16B result goes to v16");
+    let (wv8, _, anv8) = compile_words(&m_res, true, features.baseline(m_res.target), 7);
+    debug.assert(anv8.reg_of(0) == profile.OWN_F_SCRATCH_FIRST && anv8.saved.is_empty(), "Q0 8B result goes to v16");
+    debug.assert(find_word(wv8.as_slice(), 0, 0xffff_ffffu32, 0x1e60_4010u32) < wv8.len(), "fmov d16, d0 zeroes upper half");
+}
+
+test fn panic_paths_printing_values() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "type t3 vec t0 2",
+        "fn @0 runtime.panic.trap(t0, t0) known {",
+        "b0(%0: t0, %1: t0):",
+        "  unreachable",
+        "}",
+        "fn @1 t.print_i(t0) {",
+        "b0(%0: t0):",
+        "  ret",
+        "}",
+        "fn @2 t.print_f(t2) {",
+        "b0(%0: t2):",
+        "  ret",
+        "}",
+        "fn @3 t.panic_once(t0, t2, t3) -> t0 {",
+        "b0(%0: t0, %1: t2, %2: t3):",
+        "  %3 = eq t1 %0 0",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  call () @1 %0",
+        "  panic.assert ()",
+        "  unreachable",
+        "b2():",
+        "  %4 = cast.sat t0 %1",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = add.wrap t0 %0 %4",
+        "  %7 = add.wrap t0 %6 %5",
+        "  ret %7",
+        "}",
+        "fn @4 t.panic_twice(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  call () @1 %0",
+        "  call () @1 %0",
+        "  call () @2 %1",
+        "  call () @2 %1",
+        "  panic.bounds ()",
+        "  unreachable",
+        "b2():",
+        "  %3 = cast.sat t0 %1",
+        "  %4 = add.wrap t0 %0 %3",
+        "  ret %4",
+        "}",
+    ]);
+    let (w3, _, an3) = compile_words(&m, true, features.baseline(m.target), 3);
+    debug.assert(w3.len() > 0 && an3.saved.is_empty(), "single panic print keeps values in scratch regs");
+    debug.assert(is_int_scratch(an3.reg_of(0)), "int printed once before panic gets scratch reg");
+    debug.assert(is_fp_scratch(an3.reg_of(1)), "float unused on panic path gets scratch reg");
+    debug.assert(is_fp_scratch(an3.reg_of(2)), "vec unused on panic path gets scratch reg");
+
+    let (w4, _, an4) = compile_words(&m, true, features.baseline(m.target), 4);
+    debug.assert(w4.len() > 0, "panic_twice compiles");
+    debug.assert(profile.is_saved_g(an4.reg_of(0)), "int printed twice on panic path gets saved reg");
+    debug.assert(profile.is_saved_f(an4.reg_of(1)), "float printed twice on panic path gets saved reg");
+}
+
+test fn closure_env_call_ind_threads_alt_entry_sve_big_frame_and_debug() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "type t3 fntype t0 t0 t1 t2 -> t0",
+        "type t4 fntype t0 t0 t0 t0 t0 t0 t0 t0 -> t0",
+        "type t5 int u 8",
+        "type t6 array t5 36864",
+        "type t7 ref mut t6",
+        "fn @0 runtime.thread.entry(t0) known {",
+        "b0(%0: t0):",
+        "  unreachable",
+        "}",
+        "fn @1 t.ci_reg(t3, t0, t0, t1, t2) -> t0 {",
+        "b0(%0: t3, %1: t0, %2: t0, %3: t1, %4: t2):",
+        "  br b1()",
+        "b1():",
+        "  %5 = call.ind t0 %0 %1 %2 %3 %4",
+        "  ret %5",
+        "}",
+        "fn @2 t.ci_stk(t4, t0, t0) -> t0 {",
+        "b0(%0: t4, %1: t0, %2: t0):",
+        "  br b1()",
+        "b1():",
+        "  %3 = call.ind t0 %0 %1 %2 %1 %2 %1 %2 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @3 t.alt(t0, t1, t2) -> t0 altstack {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  br b1()",
+        "b1():",
+        "  %3 = cast.sat t0 %1",
+        "  %4 = vec.reduce_add_wrap t0 %2",
+        "  %5 = add.wrap t0 %0 %3",
+        "  %6 = add.wrap t0 %5 %4",
+        "  ret %6",
+        "}",
+        "fn @4 t.clone(t0, t1, t2) -> t0 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  %3 = intrinsic.thread_clone t0 220 %0 1 2 3 4 5",
+        "  br b1()",
+        "b1():",
+        "  %4 = cast.sat t0 %1",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = add.wrap t0 %0 %4",
+        "  %7 = add.wrap t0 %6 %5",
+        "  %8 = add.wrap t0 %7 %3",
+        "  ret %8",
+        "}",
+        "fn @5 t.big(t0, t1, t2) -> t0 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  %3 = slot t7",
+        "  br b1()",
+        "b1():",
+        "  %4 = cast.sat t0 %1",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = add.wrap t0 %0 %4",
+        "  %7 = add.wrap t0 %6 %5",
+        "  ret %7",
+        "}",
+    ]);
+    let base = features.baseline(m.target);
+
+    let (w1, _, an1) = compile_words(&m, true, base, 1);
+    debug.assert(w1.len() > 0 && an1.saved.is_empty(), "call.ind reg env keeps args in scratch regs");
+    debug.assert(an1.reg_of(0) == analysis.NO_REG, "fn value stays in frame home");
+    debug.assert(is_int_scratch(an1.reg_of(1)) && is_int_scratch(an1.reg_of(2)), "call.ind int args in scratch");
+    debug.assert(is_fp_scratch(an1.reg_of(3)) && is_fp_scratch(an1.reg_of(4)), "call.ind fp/vec args in scratch");
+
+    let (w2, _, an2) = compile_words(&m, true, base, 2);
+    debug.assert(w2.len() > 0 && an2.saved.is_empty(), "call.ind stack env keeps args in scratch regs");
+    debug.assert(is_int_scratch(an2.reg_of(1)) && is_int_scratch(an2.reg_of(2)), "call.ind stack env args in scratch");
+
+    let (w3, _, an3) = compile_words(&m, true, base, 3);
+    debug.assert(w3.len() > 0 && an3.saved.is_empty(), "altstack fn keeps values in scratch regs");
+    debug.assert(is_int_scratch(an3.reg_of(0)) && is_fp_scratch(an3.reg_of(1)) && is_fp_scratch(an3.reg_of(2)), "alt_entry leaves scratch regs untouched");
+
+    let (w4, _, an4) = compile_words(&m, true, base, 4);
+    debug.assert(w4.len() > 0, "thread_clone fn compiles");
+    debug.assert(profile.is_saved_g(an4.reg_of(0)), "int crossing thread_clone gets saved reg");
+    debug.assert(profile.is_saved_f(an4.reg_of(1)), "float crossing thread_clone gets saved reg");
+    debug.assert(an4.reg_of(2) == analysis.NO_REG, "vec crossing thread_clone gets NO_REG");
+
+    let (w5, fr5, an5) = compile_words(&m, true, base, 5);
+    debug.assert(w5.len() > 0 && fr5 >= 36864u32 + 16u32 && an5.saved.is_empty(), "big frame keeps scratch regs");
+    debug.assert(is_int_scratch(an5.reg_of(0)) && is_fp_scratch(an5.reg_of(1)) && is_fp_scratch(an5.reg_of(2)), "big frame scratch regs assigned");
+
+    let cx_dbg = cg.Ctx.new(&m, false, base);
+    let an_dbg = analyze(&m, false, 5);
+    debug.assert(an_dbg.own.is_empty() && an_dbg.own_g_mask == 0 && an_dbg.own_f_mask == 0, "debug mode assigns no owned regs");
+    debug.assert(an_dbg.saved.is_empty() && an_dbg.fused.is_empty(), "debug mode saves nothing and fuses nothing");
+    let g_dbg = cg.Cg.with_analysis(&m, &cx_dbg, 5, an_dbg, false);
+    debug.assert(g_dbg.gpool() == cg.GPOOL && g_dbg.fpool() == cg.FPOOL, "debug mode keeps full GPOOL/FPOOL");
+    debug.assert(g_dbg.gpool().popcount() == 14 && g_dbg.fpool().popcount() == 22, "debug pool counts unchanged");
+
+    let m_sve = load_ir(&[
+        "stave.ir 4 \"aarch64-linux+sve\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "type t3 vec t0 4",
+        "fn @0 t.sve(t0, t1, t2) -> t0 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  br b1()",
+        "b1():",
+        "  %3 = cast.sat t0 %1",
+        "  %4 = vec.reduce_add_wrap t0 %2",
+        "  %5 = add.wrap t0 %0 %3",
+        "  %6 = add.wrap t0 %5 %4",
+        "  ret %6",
+        "}",
+        "fn @1 t.sve_wide(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  ret %0",
+        "}",
+    ]);
+    let (_, _, an_sve) = compile_words(&m_sve, true, features.baseline(m_sve.target), 0);
+    debug.assert(is_int_scratch(an_sve.reg_of(0)) && is_fp_scratch(an_sve.reg_of(1)) && is_fp_scratch(an_sve.reg_of(2)), "SVE target gets int/float/vec scratch regs");
+    let l_sve = layout.Layouts.compute(&m_sve);
+    let mut walk_sve = layout.MaskWalk.new();
+    let tys_sve = abi.classify_all(&m_sve, &l_sve);
+    let mut an_sw = analysis.Analysis.new();
+    debug.assert(an_sw.run(&m_sve, &l_sve, &mut walk_sve, tys_sve.as_slice(), true, 1).is_err(), "256-bit vector still rejected on SVE target");
+
+    let m_sve2 = load_ir(&[
+        "stave.ir 4 \"aarch64-linux+sve2\" release opt",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "fn @0 t.sve2(t0, t1, t2) -> t0 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  br b1()",
+        "b1():",
+        "  %3 = cast.sat t0 %1",
+        "  %4 = vec.reduce_add_wrap t0 %2",
+        "  %5 = add.wrap t0 %0 %3",
+        "  %6 = add.wrap t0 %5 %4",
+        "  ret %6",
+        "}",
+    ]);
+    let (_, _, an_sve2) = compile_words(&m_sve2, true, features.baseline(m_sve2.target), 0);
+    debug.assert(is_int_scratch(an_sve2.reg_of(0)) && is_fp_scratch(an_sve2.reg_of(1)) && is_fp_scratch(an_sve2.reg_of(2)), "SVE2 target gets int/float/vec scratch regs");
+}

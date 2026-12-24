@@ -604,6 +604,22 @@ impl asm.Asm {
         return self.bitfield(2, w, rd, rn, immr, imms);
     }
 
+    pub fn sbfx(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg, lsb: u32, width: u32) -> Result<(), asm.EncError> {
+        let bits = w.bits();
+        if width == 0 || lsb >= bits || width > bits - lsb {
+            return Result.Err(asm.EncError.Invalid("sbfx bitfield must fit within register width"));
+        }
+        return self.sbfm(w, rd, rn, lsb, lsb + width - 1);
+    }
+
+    pub fn ubfx(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg, lsb: u32, width: u32) -> Result<(), asm.EncError> {
+        let bits = w.bits();
+        if width == 0 || lsb >= bits || width > bits - lsb {
+            return Result.Err(asm.EncError.Invalid("ubfx bitfield must fit within register width"));
+        }
+        return self.ubfm(w, rd, rn, lsb, lsb + width - 1);
+    }
+
     // `lsl/lsr/asr/ror rd, rn, #amount` (`ubfm`/`sbfm`/`extr` aliases).
     pub fn shift_imm(&mut self, op: Shift, w: asm.Width, rd: asm.Reg, rn: asm.Reg, amount: u32) -> Result<(), asm.EncError> {
         let bits = w.bits();
@@ -781,10 +797,14 @@ impl asm.Asm {
         return self.ccmp_any(0x7a40_0800, w, rn, imm5, nzcv, c);
     }
 
-    // `ccmn rn, rm, #nzcv, c`.
     pub fn ccmn(&mut self, w: asm.Width, rn: asm.Reg, rm: asm.Reg, nzcv: u32, c: asm.Cond) -> Result<(), asm.EncError> {
         let m = zr(rm)?;
         return self.ccmp_any(0x3a40_0000, w, rn, m, nzcv, c);
+    }
+
+    pub fn ccmn_imm(&mut self, w: asm.Width, rn: asm.Reg, imm5: u32, nzcv: u32, c: asm.Cond) -> Result<(), asm.EncError> {
+        range(imm5 as i64, 0, 31, 5)?;
+        return self.ccmp_any(0x3a40_0800, w, rn, imm5, nzcv, c);
     }
 
     // ---- branches ----
@@ -1254,9 +1274,14 @@ impl asm.Asm {
         self.word(0x1e20_2008 | fp.ftype() | (v(vn) << 5));
     }
 
-    // `fcmpe vn, vm` (signalling).
     pub fn fcmpe(&mut self, fp: asm.Fp, vn: asm.VReg, vm: asm.VReg) {
         self.word(0x1e20_2010 | fp.ftype() | (v(vm) << 16) | (v(vn) << 5));
+    }
+
+    pub fn fccmp(&mut self, fp: asm.Fp, vn: asm.VReg, vm: asm.VReg, nzcv: u32, c: asm.Cond) -> Result<(), asm.EncError> {
+        range(nzcv as i64, 0, 15, 4)?;
+        self.word(0x1e20_0400 | fp.ftype() | (v(vm) << 16) | (c.code() << 12) | (v(vn) << 5) | nzcv);
+        return Result.Ok(());
     }
 
     // `fcsel vd, vn, vm, c`.

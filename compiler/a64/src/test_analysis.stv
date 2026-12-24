@@ -125,9 +125,8 @@ test fn rpo_loops_intervals_and_irreducible_fallback() {
     debug.assert(an0.start.as_slice()[1] == 0 && an0.end.as_slice()[1] >= b5_rpo, "preheader %1 lives through loop to exit");
     debug.assert(an0.end.as_slice()[1] < nr0, "exit RPO within nr");
     debug.assert(an0.vtmp_off == an0.x8_off, "non-vector scalar fn reserves no vtmp area");
-    // Explicit `release` flag activates release regalloc even when module header says debug.
     let an0_rel = run_fn(&m, true, 0);
-    debug.assert(!an0_rel.saved.is_empty(), "release flag enables regalloc on debug-header IR");
+    debug.assert(!an0_rel.own.is_empty() && an0_rel.own_g_mask != 0 && an0_rel.saved.is_empty(), "release flag enables regalloc on debug-header IR");
 
     let an1 = run_fn(&m, false, 1);
     debug.assert(!an1.irreducible, "swap loop reducible");
@@ -283,7 +282,6 @@ test fn release_pools_clobbers_fusion_and_early_fallback() {
         "  %18 = select t0 %16 1 2",
         "  ret %18",
         "}",
-        // @2: 12 live ints defined in loop header and used in body force 2 spills -> rotation falls back to `order`.
         "fn @2 t.spill_rot(t0) -> t0 {",
         "b0(%0: t0):",
         "  br b1(%0)",
@@ -300,20 +298,32 @@ test fn release_pools_clobbers_fusion_and_early_fallback() {
         "  %11 = add.wrap t0 %1 10",
         "  %12 = add.wrap t0 %1 11",
         "  %13 = add.wrap t0 %1 12",
-        "  %14 = lt t1 %13 20",
-        "  cbr %14 b2() b3()",
+        "  %14 = add.wrap t0 %1 13",
+        "  %15 = add.wrap t0 %1 14",
+        "  %16 = add.wrap t0 %1 15",
+        "  %17 = add.wrap t0 %1 16",
+        "  %18 = add.wrap t0 %1 17",
+        "  %19 = add.wrap t0 %1 18",
+        "  %20 = lt t1 %19 20",
+        "  cbr %20 b2() b3()",
         "b2():",
-        "  %15 = add.wrap t0 %2 %3",
-        "  %16 = add.wrap t0 %4 %5",
-        "  %17 = add.wrap t0 %6 %7",
-        "  %18 = add.wrap t0 %8 %9",
-        "  %19 = add.wrap t0 %10 %11",
-        "  %20 = add.wrap t0 %12 %15",
-        "  %21 = add.wrap t0 %16 %17",
-        "  %22 = add.wrap t0 %18 %19",
-        "  %23 = add.wrap t0 %20 %21",
-        "  %24 = add.wrap t0 %22 %23",
-        "  br b1(%24)",
+        "  %21 = add.wrap t0 %2 %3",
+        "  %22 = add.wrap t0 %4 %5",
+        "  %23 = add.wrap t0 %6 %7",
+        "  %24 = add.wrap t0 %8 %9",
+        "  %25 = add.wrap t0 %10 %11",
+        "  %26 = add.wrap t0 %12 %13",
+        "  %27 = add.wrap t0 %14 %15",
+        "  %28 = add.wrap t0 %16 %17",
+        "  %29 = add.wrap t0 %18 %21",
+        "  %30 = add.wrap t0 %22 %23",
+        "  %31 = add.wrap t0 %24 %25",
+        "  %32 = add.wrap t0 %26 %27",
+        "  %33 = add.wrap t0 %28 %29",
+        "  %34 = add.wrap t0 %30 %31",
+        "  %35 = add.wrap t0 %32 %33",
+        "  %36 = add.wrap t0 %34 %35",
+        "  br b1(%36)",
         "b3():",
         "  ret %1",
         "}",

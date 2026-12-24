@@ -1,0 +1,101 @@
+import std.debug;
+import std.io;
+
+const DATA: &[u8] = embed_bytes("../input.bin");
+const ROWS: usize = 32;
+const ROW_BYTES: usize = 64;
+const BPP: usize = 4;
+const REPS: usize = 32;
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+fn unfilter(src: &[u8], out: &mut [u8]) -> bool {
+    let stride = ROW_BYTES + 1;
+    for y in 0usize..ROWS {
+        let srow = y * stride;
+        let drow = y * ROW_BYTES;
+        let ftype = src[srow];
+        if ftype == 0 {
+            for x in 0usize..ROW_BYTES {
+                out[drow + x] = src[srow + 1 + x];
+            }
+        } else if ftype == 1 {
+            for x in 0usize..ROW_BYTES {
+                let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                out[drow + x] = src[srow + 1 + x] +% a;
+            }
+        } else if ftype == 2 {
+            for x in 0usize..ROW_BYTES {
+                let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                out[drow + x] = src[srow + 1 + x] +% b;
+            }
+        } else if ftype == 3 {
+            for x in 0usize..ROW_BYTES {
+                let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                let avg = (((a as u32) + (b as u32)) >> 1) as% u8;
+                out[drow + x] = src[srow + 1 + x] +% avg;
+            }
+        } else if ftype == 4 {
+            for x in 0usize..ROW_BYTES {
+                let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                let c = if y > 0 && x >= BPP then out[drow - ROW_BYTES + x - BPP] else 0u8;
+                out[drow + x] = src[srow + 1 + x] +% paeth(a, b, c);
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn fnv1a(h0: u64, data: &[u8]) -> u64 {
+    let mut h = h0;
+    for i in 0..data.len() {
+        h = (h ^ (data[i] as u64)) *% 1099511628211;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut out: [u8; 2048] = [0u8; 2048];
+    let mut h: u64 = 14695981039346656037;
+    for r in 0..REPS {
+        let _ = r;
+        if !unfilter(DATA, &mut out[0..2048]) {
+            return 1;
+        }
+        h = fnv1a(h, &out[0..2048]);
+    }
+    io.print(f"{h}\n");
+    return 0;
+}
+
+test fn png_unfilter_rejects_invalid_filter() {
+    let mut out: [u8; 2048] = [0u8; 2048];
+    debug.assert(unfilter(DATA, &mut out[0..2048]), "valid png rows must succeed");
+    let mut bad: [u8; 2080] = [0u8; 2080];
+    bad[0] = 5u8;
+    debug.assert(!unfilter(&bad[0..2080], &mut out[0..2048]), "filter 5 must fail");
+    bad[0] = 255u8;
+    debug.assert(!unfilter(&bad[0..2080], &mut out[0..2048]), "filter 255 must fail");
+    bad[0] = 0u8;
+    bad[ROW_BYTES + 1] = 5u8;
+    debug.assert(!unfilter(&bad[0..2080], &mut out[0..2048]), "row 1 filter 5 must fail");
+}

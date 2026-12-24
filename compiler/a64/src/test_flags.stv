@@ -1,0 +1,689 @@
+import analysis;
+import asm;
+import cg;
+import func;
+import isel;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn parse_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "IR text verifies");
+    return ld;
+}
+
+fn parse_raw_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "raw IR text reads");
+    return ld;
+}
+
+fn compile_fn(m: &model.Module, f: u32, release: bool) -> (asm.FuncCode, analysis.Analysis) {
+    let mut cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    for i in 0..m.fns() {
+        if i >= cx.func_sym.len() {
+            cx.func_sym.push(i as% u32);
+        } else if cx.func_sym.as_slice()[i] == cg.NONE {
+            cx.func_sym.as_mut_slice()[i] = i as% u32;
+        }
+    }
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f as usize).unwrap();
+    let func.Compiled.{ code, stack: _ } = func.compile(m, &cx, f).unwrap();
+    return (code, an);
+}
+
+fn word_at(code: &[u8], idx: usize) -> u32 {
+    let o = idx * 4;
+    return (code[o] as u32) | ((code[o + 1] as u32) << 8) | ((code[o + 2] as u32) << 16) | ((code[o + 3] as u32) << 24);
+}
+
+fn count_masked(code: &[u8], mask: u32, val: u32) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if (word_at(code, i) & mask) == val { c = c + 1; }
+    }
+    return c;
+}
+
+fn has_masked(code: &[u8], mask: u32, val: u32) -> bool {
+    return count_masked(code, mask, val) > 0;
+}
+
+fn is_cset(w: u32) -> bool {
+    return (w & 0x7fe0_0c00u32) == 0x1a80_0400u32 && ((w >> 16) & 31u32) == 31u32 && ((w >> 5) & 31u32) == 31u32;
+}
+
+fn is_ccmp_any(w: u32) -> bool {
+    return (w & 0x3fe0_0410u32) == 0x3a40_0000u32;
+}
+
+fn is_fccmp(w: u32) -> bool {
+    return (w & 0xff20_0c10u32) == 0x1e20_0400u32;
+}
+
+fn is_cmp_zero_w(w: u32) -> bool {
+    return (w & 0xffff_fc1fu32) == 0x7100_001fu32;
+}
+
+fn is_cbz_cbnz(w: u32) -> bool {
+    return (w & 0x7e00_0000u32) == 0x3400_0000u32;
+}
+
+fn count_cset(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if is_cset(word_at(code, i)) { c = c + 1; }
+    }
+    return c;
+}
+
+fn count_cmp_zero_w(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if is_cmp_zero_w(word_at(code, i)) { c = c + 1; }
+    }
+    return c;
+}
+
+fn count_ccmp_any(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if is_ccmp_any(word_at(code, i)) { c = c + 1; }
+    }
+    return c;
+}
+
+fn count_fccmp(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if is_fccmp(word_at(code, i)) { c = c + 1; }
+    }
+    return c;
+}
+
+fn count_cbz(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    let n = code.len() / 4;
+    for i in 0..n {
+        if is_cbz_cbnz(word_at(code, i)) { c = c + 1; }
+    }
+    return c;
+}
+
+fn eval_cond(c: asm.Cond, nzcv: u32) -> bool {
+    let n = ((nzcv >> 3) & 1u32) != 0;
+    let z = ((nzcv >> 2) & 1u32) != 0;
+    let cy = ((nzcv >> 1) & 1u32) != 0;
+    let v = (nzcv & 1u32) != 0;
+    return match c {
+        asm.Cond.Eq => z,
+        asm.Cond.Ne => !z,
+        asm.Cond.Hs => cy,
+        asm.Cond.Lo => !cy,
+        asm.Cond.Mi => n,
+        asm.Cond.Pl => !n,
+        asm.Cond.Vs => v,
+        asm.Cond.Vc => !v,
+        asm.Cond.Hi => cy && !z,
+        asm.Cond.Ls => !cy || z,
+        asm.Cond.Ge => n == v,
+        asm.Cond.Lt => n != v,
+        asm.Cond.Gt => !z && n == v,
+        asm.Cond.Le => z || n != v,
+        asm.Cond.Al => true,
+        asm.Cond.Nv => true,
+    };
+}
+
+test fn ccmn_imm_fccmp_encoding_and_nzcv_table() {
+    let mut a = asm.Asm.new();
+    a.ccmn_imm(asm.Width.W, asm.Reg.xn(0), 5u32, 4u32, asm.Cond.Eq).unwrap();
+    a.ccmn_imm(asm.Width.X, asm.Reg.xn(2), 31u32, 1u32, asm.Cond.Le).unwrap();
+    a.fccmp(asm.Fp.S, asm.VReg.vn(1), asm.VReg.vn(3), 4u32, asm.Cond.Vc).unwrap();
+    a.fccmp(asm.Fp.D, asm.VReg.vn(4), asm.VReg.vn(7), 8u32, asm.Cond.Mi).unwrap();
+    debug.assert(a.ccmn_imm(asm.Width.X, asm.Reg.xn(0), 32u32, 0u32, asm.Cond.Eq).is_err(), "ccmn_imm rejects imm5=32");
+    debug.assert(a.ccmn_imm(asm.Width.X, asm.Reg.xn(0), 1u32, 16u32, asm.Cond.Eq).is_err(), "ccmn_imm rejects nzcv=16");
+    debug.assert(a.ccmn_imm(asm.Width.X, asm.SP, 1u32, 0u32, asm.Cond.Eq).is_err(), "ccmn_imm rejects sp");
+    debug.assert(a.fccmp(asm.Fp.D, asm.VReg.vn(0), asm.VReg.vn(1), 16u32, asm.Cond.Eq).is_err(), "fccmp rejects nzcv=16");
+    let fc = a.finish().unwrap();
+    let ws = fc.code.as_slice();
+    debug.assert(word_at(ws, 0) == 0x3a45_0804u32, "ccmn w0, #5, #4, eq");
+    debug.assert(word_at(ws, 1) == 0xba5f_d841u32, "ccmn x2, #31, #1, le");
+    debug.assert(word_at(ws, 2) == 0x1e23_7424u32, "fccmp s1, s3, #4, vc");
+    debug.assert(word_at(ws, 3) == 0x1e67_4488u32, "fccmp d4, d7, #8, mi");
+    for code in 0u32..14u32 {
+        let c = asm.Cond.of_code(code);
+        debug.assert(!eval_cond(c, isel.nzcv_for(c, false)), "nzcv_for false falsifies cond");
+        debug.assert(eval_cond(c, isel.nzcv_for(c, true)), "nzcv_for true satisfies cond");
+    }
+}
+
+test fn select_stays_in_flags_and_handles_compound_and_guards() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 bool",
+        "type t1 int s 64",
+        "type t2 float 32",
+        "type t3 float 64",
+        "type t4 int u 8",
+        "type t5 vec t4 16",
+        "type t6 array t1 70",
+        "fn @0 t.callee(t1) -> t1",
+        "fn @1 t.sel_int(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = select t1 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @2 t.sel_fp(t2, t2, t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2, %2: t2, %3: t2):",
+        "  %4 = lt t0 0x00000000 %0",
+        "  %5 = select t2 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @3 t.sel_vec(t1, t1, t5, t5) -> t5 {",
+        "b0(%0: t1, %1: t1, %2: t5, %3: t5):",
+        "  %4 = eq t0 %0 %1",
+        "  %5 = select t5 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @4 t.sel_mem(t1, t1, t6, t6) -> t6 {",
+        "b0(%0: t1, %1: t1, %2: t6, %3: t6):",
+        "  %4 = ge t0 %0 %1",
+        "  %5 = select t6 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @5 t.sel_multi(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = select t1 %4 %2 %3",
+        "  %6 = select t1 %4 %3 %2",
+        "  %7 = add.wrap t1 %5 %6",
+        "  ret %7",
+        "}",
+        "fn @6 t.sel_clob(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = call t1 @0 %2",
+        "  %6 = select t1 %4 %5 %3",
+        "  ret %6",
+        "}",
+        "fn @7 t.sel_and(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = ge t0 %0 0",
+        "  %5 = lt t0 %0 %1",
+        "  %6 = and t0 %4 %5",
+        "  %7 = select t1 %6 %2 %3",
+        "  ret %7",
+        "}",
+        "fn @8 t.sel_or_neg(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = eq t0 %0 -3",
+        "  %5 = gt t0 %1 5",
+        "  %6 = not t0 %5",
+        "  %7 = or t0 %4 %6",
+        "  %8 = select t1 %7 %2 %3",
+        "  ret %8",
+        "}",
+        "fn @9 t.sel_f64_and(t3, t3, t3, t3) -> t3 {",
+        "b0(%0: t3, %1: t3, %2: t3, %3: t3):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = eq t0 %0 0x0000000000000000",
+        "  %6 = or t0 %4 %5",
+        "  %7 = select t3 %6 %2 %3",
+        "  ret %7",
+        "}",
+        "fn @10 t.sel_and_rhs_or(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = eq t0 %1 1",
+        "  %6 = eq t0 %1 2",
+        "  %7 = or t0 %5 %6",
+        "  %8 = and t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @11 t.sel_and_3(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = ge t0 %0 0",
+        "  %5 = lt t0 %0 10",
+        "  %6 = ne t0 %1 -1",
+        "  %7 = and t0 %5 %6",
+        "  %8 = and t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @12 t.sel_and_bool(t0, t1, t1, t1) -> t1 {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %1 10",
+        "  %5 = and t0 %0 %4",
+        "  %6 = select t1 %5 %2 %3",
+        "  ret %6",
+        "}",
+        "fn @13 t.sel_and_not_not_cmp(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = gt t0 %1 20",
+        "  %6 = not t0 %5",
+        "  %7 = not t0 %6",
+        "  %8 = and t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @14 t.sel_or_not_not_bool(t1, t0, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = not t0 %1",
+        "  %6 = not t0 %5",
+        "  %7 = or t0 %4 %6",
+        "  %8 = select t1 %7 %2 %3",
+        "  ret %8",
+        "}",
+        "fn @15 t.sel_or_not_not_cmp(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = gt t0 %1 20",
+        "  %6 = not t0 %5",
+        "  %7 = not t0 %6",
+        "  %8 = or t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @16 t.sel_and_not_not_bool(t1, t0, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = not t0 %1",
+        "  %6 = not t0 %5",
+        "  %7 = and t0 %4 %6",
+        "  %8 = select t1 %7 %2 %3",
+        "  ret %8",
+        "}",
+    ]);
+    let (c1, _) = compile_fn(&ld.m, 1u32, true);
+    debug.assert(count_cset(c1.code.as_slice()) == 0 && count_cmp_zero_w(c1.code.as_slice()) == 0, "int select emits no cset or cmp #0");
+    debug.assert(has_masked(c1.code.as_slice(), 0x7fe0_0c00u32, 0x1a80_0000u32), "int select emits csel");
+
+    let (c2, _) = compile_fn(&ld.m, 2u32, true);
+    debug.assert(count_cset(c2.code.as_slice()) == 0 && count_cmp_zero_w(c2.code.as_slice()) == 0, "fp select emits no cset or cmp #0");
+    debug.assert(count_masked(c2.code.as_slice(), 0xffbf_fc1fu32, 0x1e20_2008u32) == 1, "mirrored 0.0 < f32 uses fcmp #0.0");
+
+    let (c3, _) = compile_fn(&ld.m, 3u32, true);
+    debug.assert(count_cset(c3.code.as_slice()) == 0 && count_cmp_zero_w(c3.code.as_slice()) == 0, "vec select emits no cset or cmp #0");
+
+    let (c4, _) = compile_fn(&ld.m, 4u32, true);
+    debug.assert(count_cset(c4.code.as_slice()) == 0 && count_cmp_zero_w(c4.code.as_slice()) == 0, "looped mem select emits no cset or cmp #0");
+
+    let (c5, _) = compile_fn(&ld.m, 5u32, true);
+    debug.assert(count_cset(c5.code.as_slice()) == 1, "multi-use compare keeps cset");
+
+    let (c6, _) = compile_fn(&ld.m, 6u32, true);
+    debug.assert(count_cset(c6.code.as_slice()) == 1, "compare across call keeps cset");
+
+    let (c7, _) = compile_fn(&ld.m, 7u32, true);
+    debug.assert(count_cset(c7.code.as_slice()) == 0 && count_cmp_zero_w(c7.code.as_slice()) == 0, "select(and(cmp,cmp)) stays in flags");
+    debug.assert(count_ccmp_any(c7.code.as_slice()) == 1, "select(and(cmp,cmp)) emits ccmp");
+
+    let (c8, _) = compile_fn(&ld.m, 8u32, true);
+    debug.assert(count_cset(c8.code.as_slice()) == 0 && count_cmp_zero_w(c8.code.as_slice()) == 0, "select(or(cmp,not(cmp))) stays in flags");
+    debug.assert(has_masked(c8.code.as_slice(), 0x7fe0_0c10u32, 0x7a40_0800u32), "select(or(cmp,not(cmp))) emits ccmp imm5");
+
+    let (c9, _) = compile_fn(&ld.m, 9u32, true);
+    debug.assert(count_cset(c9.code.as_slice()) == 0 && count_fccmp(c9.code.as_slice()) == 1, "float or emits fccmp");
+
+    let (c10, _) = compile_fn(&ld.m, 10u32, true);
+    debug.assert(count_ccmp_any(c10.code.as_slice()) == 1 && count_cset(c10.code.as_slice()) == 2, "rhs or in and emits bare bool ccmp without flattening");
+
+    let (c11, _) = compile_fn(&ld.m, 11u32, true);
+    debug.assert(count_cset(c11.code.as_slice()) == 0 && count_ccmp_any(c11.code.as_slice()) == 2, "right-associated 3-way and chains ccmp");
+    debug.assert(has_masked(c11.code.as_slice(), 0x7fe0_0c10u32, 0x3a40_0800u32), "ne -1 emits ccmn imm");
+
+    let (c12, _) = compile_fn(&ld.m, 12u32, true);
+    debug.assert(count_cset(c12.code.as_slice()) == 0 && count_ccmp_any(c12.code.as_slice()) == 1, "bool && cmp uses ccmp");
+
+    let (c13, an13) = compile_fn(&ld.m, 13u32, true);
+    let il13 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[13] as usize];
+    debug.assert(count_ccmp_any(c13.code.as_slice()) == 1 && count_cset(c13.code.as_slice()) == 1, "and(cmp1, not(not(cmp2))) leaves inner not and cmp2 emitted");
+    debug.assert(an13.is_fused_skip(il13) && !an13.is_fused_skip(il13 + 1) && !an13.is_fused_skip(il13 + 2) && an13.is_fused_skip(il13 + 3) && an13.is_fused_skip(il13 + 4), "inner not and cmp2 are not skipped");
+    debug.assert(an13.last_at.as_slice()[6] == il13 + 5, "inner not stays live to select");
+
+    let (c14, an14) = compile_fn(&ld.m, 14u32, true);
+    let il14 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[14] as usize];
+    debug.assert(count_ccmp_any(c14.code.as_slice()) == 1 && count_cset(c14.code.as_slice()) == 0, "or(cmp1, not(not(bool))) emits one ccmp and keeps inner not");
+    debug.assert(an14.is_fused_skip(il14) && !an14.is_fused_skip(il14 + 1) && an14.is_fused_skip(il14 + 2) && an14.is_fused_skip(il14 + 3), "inner not of bool is not skipped");
+    debug.assert(an14.last_at.as_slice()[5] == il14 + 4, "inner bool not stays live to select");
+
+    let (c15, an15) = compile_fn(&ld.m, 15u32, true);
+    let il15 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[15] as usize];
+    debug.assert(count_ccmp_any(c15.code.as_slice()) == 1 && count_cset(c15.code.as_slice()) == 1, "or(cmp1, not(not(cmp2))) leaves inner not and cmp2 emitted");
+    debug.assert(an15.is_fused_skip(il15) && !an15.is_fused_skip(il15 + 1) && !an15.is_fused_skip(il15 + 2) && an15.is_fused_skip(il15 + 3) && an15.is_fused_skip(il15 + 4), "or inner not and cmp2 are not skipped");
+    debug.assert(an15.last_at.as_slice()[6] == il15 + 5, "or inner not stays live to select");
+
+    let (c16, an16) = compile_fn(&ld.m, 16u32, true);
+    let il16 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[16] as usize];
+    debug.assert(count_ccmp_any(c16.code.as_slice()) == 1 && count_cset(c16.code.as_slice()) == 0, "and(cmp1, not(not(bool))) emits one ccmp and keeps inner not");
+    debug.assert(an16.is_fused_skip(il16) && !an16.is_fused_skip(il16 + 1) && an16.is_fused_skip(il16 + 2) && an16.is_fused_skip(il16 + 3), "and inner not of bool is not skipped");
+    debug.assert(an16.last_at.as_slice()[5] == il16 + 4, "and inner bool not stays live to select");
+
+    let raw_half = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 bool",
+        "type t1 float 16",
+        "type t2 int s 64",
+        "fn @0 t.half_and(t1, t1, t2, t2) -> t2 {",
+        "b0(%0: t1, %1: t1, %2: t2, %3: t2):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = eq t0 %0 %1",
+        "  %6 = and t0 %4 %5",
+        "  %7 = select t2 %6 %2 %3",
+        "  ret %7",
+        "}",
+        "fn @1 t.half_sel(t1, t1, t2, t2) -> t2 {",
+        "b0(%0: t1, %1: t1, %2: t2, %3: t2):",
+        "  %4 = lt t0 %0 %1",
+        "  %5 = select t2 %4 %2 %3",
+        "  ret %5",
+        "}",
+    ]);
+    let (ch0, _) = compile_fn(&raw_half.m, 0u32, true);
+    debug.assert(count_fccmp(ch0.code.as_slice()) == 0, "f16 compares do not emit fccmp");
+    let (ch1, _) = compile_fn(&raw_half.m, 1u32, true);
+    debug.assert(count_cset(ch1.code.as_slice()) == 0 && count_cmp_zero_w(ch1.code.as_slice()) == 0, "single f16 compare stays in flags for select");
+}
+
+test fn short_circuit_threading_ccmp_and_guards() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 bool",
+        "type t1 int s 64",
+        "type t2 float 64",
+        "type t3 ptr const t1",
+        "site 0 \"src/f.stv\" 1 1 t.f",
+        "fn @0 t.sc_and(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = ge t0 %0 0",
+        "  cbr %2 b1() b2(0)",
+        "b1():",
+        "  %3 = lt t0 %0 %1",
+        "  br b2(%3)",
+        "b2(%4: t0):",
+        "  cbr %4 b3() b4()",
+        "b3():",
+        "  ret 1",
+        "b4():",
+        "  ret 0",
+        "}",
+        "fn @1 t.sc_or(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = eq t0 %0 0",
+        "  cbr %2 b2(1) b1()",
+        "b1():",
+        "  %3 = eq t0 %1 -1",
+        "  br b2(%3)",
+        "b2(%4: t0):",
+        "  cbr %4 b3() b4()",
+        "b3():",
+        "  ret 1",
+        "b4():",
+        "  ret 0",
+        "}",
+        "fn @2 t.sc_chain3(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = ge t0 %0 0",
+        "  cbr %3 b1() b3(0)",
+        "b1():",
+        "  %4 = lt t0 %0 %1",
+        "  cbr %4 b2() b3(0)",
+        "b2():",
+        "  %5 = gt t0 %2 7",
+        "  br b3(%5)",
+        "b3(%6: t0):",
+        "  cbr %6 b4() b5()",
+        "b4():",
+        "  ret 1",
+        "b5():",
+        "  ret 0",
+        "}",
+        "fn @3 t.sc_float(t2, t2) -> t1 {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = lt t0 %0 %1",
+        "  cbr %2 b1() b2(0)",
+        "b1():",
+        "  %3 = ge t0 %1 0x0000000000000000",
+        "  br b2(%3)",
+        "b2(%4: t0):",
+        "  cbr %4 b3() b4()",
+        "b3():",
+        "  ret 1",
+        "b4():",
+        "  ret 0",
+        "}",
+        "fn @4 t.sc_trap_b1(t1, t1, t3) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t3):",
+        "  %3 = lt t0 %0 %1",
+        "  cbr %3 b1() b2(0)",
+        "b1():",
+        "  %4 = load t1 %2",
+        "  %5 = eq t0 %4 0",
+        "  br b2(%5)",
+        "b2(%6: t0):",
+        "  cbr %6 b3() b4()",
+        "b3():",
+        "  ret 1",
+        "b4():",
+        "  ret 0",
+        "}",
+        "fn @5 t.sc_multi_pred_b1(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = lt t0 %0 0",
+        "  cbr %2 b2() b1()",
+        "b2():",
+        "  %3 = gt t0 %0 10",
+        "  cbr %3 b1() b3()",
+        "b1():",
+        "  %4 = eq t0 %1 5",
+        "  cbr %4 b3() b4()",
+        "b3():",
+        "  ret 1",
+        "b4():",
+        "  ret 0",
+        "}",
+        "fn @6 t.sc_non_empty_b2(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = lt t0 %0 0",
+        "  cbr %2 b1() b2(0)",
+        "b1():",
+        "  %3 = gt t0 %1 0",
+        "  br b2(%3)",
+        "b2(%4: t0):",
+        "  %5 = add.wrap t1 %0 1",
+        "  cbr %4 b3(%5) b4()",
+        "b3(%6: t1):",
+        "  ret %6",
+        "b4():",
+        "  ret 0",
+        "}",
+    ]);
+
+    let (c0, an0) = compile_fn(&ld.m, 0u32, true);
+    debug.assert(!an0.homed.as_slice()[4], "dead trampoline param gets no frame home");
+    debug.assert(an0.is_dead_trampoline(&ld.m, 0, 2), "b2 is a dead trampoline");
+    debug.assert(count_ccmp_any(c0.code.as_slice()) == 1, "short-circuit && emits ccmp");
+    debug.assert(count_cbz(c0.code.as_slice()) == 0 && count_cset(c0.code.as_slice()) == 0, "short-circuit && drops cbz and cset");
+    debug.assert(count_masked(c0.code.as_slice(), 0xbfc0_03e0u32, 0xb900_03e0u32) == 0 && count_masked(c0.code.as_slice(), 0xbfc0_03e0u32, 0xb940_03e0u32) == 0, "short-circuit && has no frame store/load");
+
+    let (c1, an1) = compile_fn(&ld.m, 1u32, true);
+    debug.assert(!an1.homed.as_slice()[4], "|| dead trampoline param gets no home");
+    debug.assert(count_masked(c1.code.as_slice(), 0x7fe0_0c10u32, 0x3a40_0800u32) == 1, "|| eq -1 emits ccmn imm");
+    debug.assert(count_cbz(c1.code.as_slice()) == 0 && count_cset(c1.code.as_slice()) == 0, "short-circuit || drops cbz and cset");
+
+    let (c2, an2) = compile_fn(&ld.m, 2u32, true);
+    debug.assert(!an2.homed.as_slice()[6], "3-way && dead trampoline param gets no home");
+    debug.assert(count_ccmp_any(c2.code.as_slice()) == 2 && count_cbz(c2.code.as_slice()) == 0, "3-way && chains 2 ccmps with no cbz");
+
+    let (c3, _) = compile_fn(&ld.m, 3u32, true);
+    debug.assert(count_fccmp(c3.code.as_slice()) == 1 && count_cbz(c3.code.as_slice()) == 0, "short-circuit float && emits fccmp with no cbz");
+
+    let (c4, an4) = compile_fn(&ld.m, 4u32, true);
+    debug.assert(count_ccmp_any(c4.code.as_slice()) == 0, "load in b1 must not merge into ccmp");
+    debug.assert(!an4.homed.as_slice()[6] && count_cbz(c4.code.as_slice()) == 0 && count_cset(c4.code.as_slice()) == 0, "trapping b1 still threads past trampoline without cbz or cset");
+
+    let (c5, _) = compile_fn(&ld.m, 5u32, true);
+    debug.assert(count_ccmp_any(c5.code.as_slice()) == 0, "multi-predecessor b1 must not merge into ccmp");
+
+    let (_, an6) = compile_fn(&ld.m, 6u32, true);
+    debug.assert(!an6.is_dead_trampoline(&ld.m, 6, 2), "non-empty b2 is not a trampoline");
+}
+
+test fn nested_trampoline_const_threading() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 bool",
+        "type t1 int u 64",
+        "fn @0 t.nested_tramp(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = ge t0 %0 23",
+        "  cbr %3 b1() b2(0)",
+        "b1():",
+        "  %4 = ge t0 %1 23",
+        "  br b2(%4)",
+        "b2(%5: t0):",
+        "  cbr %5 b3() b4(0)",
+        "b3():",
+        "  %6 = le t0 %2 4096",
+        "  br b4(%6)",
+        "b4(%7: t0):",
+        "  cbr %7 b5() b6()",
+        "b5():",
+        "  ret 1",
+        "b6():",
+        "  ret 0",
+        "}",
+    ]);
+    let (c0, an0) = compile_fn(&ld.m, 0u32, true);
+    debug.assert(an0.is_dead_trampoline(&ld.m, 0, 2) && an0.is_dead_trampoline(&ld.m, 0, 4), "both trampolines are dead");
+    let code = c0.code.as_slice();
+    let n = code.len() / 4;
+    for i in 0..n {
+        let w = word_at(code, i);
+        let mut tgt: usize = n;
+        if (w & 0xfc00_0000u32) == 0x1400_0000u32 {
+            let imm = (w & 0x03ff_ffffu32) as i64;
+            let disp = if imm >= 0x0200_0000 then imm - 0x0400_0000 else imm;
+            tgt = ((i as% i64) + disp) as% usize;
+        } else if (w & 0xff00_0010u32) == 0x5400_0000u32 {
+            let imm = ((w >> 5) & 0x0007_ffffu32) as i64;
+            let disp = if imm >= 0x0004_0000 then imm - 0x0008_0000 else imm;
+            tgt = ((i as% i64) + disp) as% usize;
+        }
+        if tgt < n {
+            debug.assert(word_at(code, tgt) != 0xd420_0020u32, "branch must not target dead trampoline brk #1");
+        }
+    }
+}
+
+test fn checked_sat_casts_and_vec_checked_stay_in_flags() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "decl d0 enum t.OptI64",
+        "decl d1 enum t.OptU8",
+        "decl d2 enum t.OptI64First",
+        "decl d3 enum t.OptV2I64",
+        "decl d4 enum t.OptV2U64First",
+        "decl d5 enum t.OptF16",
+        "decl d6 enum t.OptBF16",
+        "type t0 int s 64",
+        "type t1 int u 8",
+        "type t2 int u 32",
+        "type t3 int s 8",
+        "type t4 float 32",
+        "type t5 float 64",
+        "type t6 float 16",
+        "type t7 float b16",
+        "type t8 int u 64",
+        "type t9 vec t0 2",
+        "type t10 vec t8 2",
+        "type t11 adt d0",
+        "type t12 adt d1",
+        "type t13 adt d2",
+        "type t14 adt d3",
+        "type t15 adt d4",
+        "type t16 adt d5",
+        "type t17 adt d6",
+        "shape t11 enum | | t0",
+        "shape t12 enum | | t1",
+        "shape t13 enum | t0 |",
+        "shape t14 enum | | t9",
+        "shape t15 enum | t10 |",
+        "shape t16 enum | | t6",
+        "shape t17 enum | | t7",
+        "fn @0 t.checked_all(t0, t0, t1, t1) -> t11 {",
+        "b0(%0: t0, %1: t0, %2: t1, %3: t1):",
+        "  %4 = checked_add t11 %0 %1",
+        "  %5 = checked_sub t13 %0 %1",
+        "  %6 = checked_mul t11 %0 %1",
+        "  %7 = checked_add t12 %2 %3",
+        "  ret %4",
+        "}",
+        "fn @1 t.usub_sat(t2, t2, t1, t1) -> t2 {",
+        "b0(%0: t2, %1: t2, %2: t1, %3: t1):",
+        "  %4 = sub.sat t2 %0 %1",
+        "  %5 = sub.sat t1 %2 %3",
+        "  ret %4",
+        "}",
+        "fn @2 t.casts_flags(t0, t4, t5) -> t12 {",
+        "b0(%0: t0, %1: t4, %2: t5):",
+        "  %3 = cast.try t12 %0",
+        "  %4 = cast.try t16 %2",
+        "  %5 = cast.try t16 %0",
+        "  %6 = cast.try t17 %1",
+        "  %7 = cast.try t17 %2",
+        "  ret %3",
+        "}",
+        "fn @3 t.vec_checked_d(t9, t9, t10, t10) -> t14 {",
+        "b0(%0: t9, %1: t9, %2: t10, %3: t10):",
+        "  %4 = vec.checked_mul t14 %0 %1",
+        "  %5 = vec.checked_mul t15 %2 %3",
+        "  ret %4",
+        "}",
+    ]);
+
+    let (c0, _) = compile_fn(&ld.m, 0u32, true);
+    debug.assert(count_cmp_zero_w(c0.code.as_slice()) == 0, "checked_add/sub/mul emit no cmp #0");
+    debug.assert(count_cset(c0.code.as_slice()) == 4, "checked_add/sub/mul each emit one cset for tag");
+
+    let (c1, _) = compile_fn(&ld.m, 1u32, true);
+    debug.assert(count_masked(c1.code.as_slice(), 0xffe0_0000u32, 0xeb00_0000u32) >= 2, "unsigned sub.sat uses subs");
+    debug.assert(count_cmp_zero_w(c1.code.as_slice()) == 0, "unsigned sub.sat emits no cmp #0");
+
+    let (c2, _) = compile_fn(&ld.m, 2u32, true);
+    debug.assert(has_masked(c2.code.as_slice(), 0x7fe0_0c10u32, 0x7a40_0800u32), "i64->u8 fits_check emits ccmp imm5");
+    debug.assert(count_fccmp(c2.code.as_slice()) >= 2, "f_to_f16 and f64_to_bf16 emit fccmp");
+    debug.assert(count_ccmp_any(c2.code.as_slice()) >= 2, "fits_check and int_to_f16 emit ccmp");
+
+    let (c3, _) = compile_fn(&ld.m, 3u32, true);
+    debug.assert(count_ccmp_any(c3.code.as_slice()) == 2, "64-bit vec.checked_mul chains lanes with ccmp");
+    debug.assert(count_cset(c3.code.as_slice()) == 2, "vec.checked_mul emits one cset per Option tag");
+}

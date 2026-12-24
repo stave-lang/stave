@@ -1,0 +1,108 @@
+import std.io;
+
+const DATA: &[u8] = embed_bytes("../input.bin");
+const REPS: usize = 128;
+
+const TOO_SHORT: u8 = 1;
+const TOO_LONG: u8 = 2;
+const OVERLONG_3: u8 = 4;
+const TOO_LARGE: u8 = 8;
+const SURROGATE: u8 = 16;
+const OVERLONG_2: u8 = 32;
+const TOO_LARGE_1000: u8 = 64;
+const OVERLONG_4: u8 = 64;
+const TWO_CONTS: u8 = 128;
+const CARRY: u8 = 131;
+
+static H1: [u8; 16] = [
+    TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG,
+    TWO_CONTS, TWO_CONTS, TWO_CONTS, TWO_CONTS,
+    TOO_SHORT | OVERLONG_2,
+    TOO_SHORT,
+    TOO_SHORT | OVERLONG_3 | SURROGATE,
+    TOO_SHORT | TOO_LARGE | TOO_LARGE_1000 | OVERLONG_4,
+];
+
+static L1: [u8; 16] = [
+    CARRY | OVERLONG_3 | OVERLONG_2 | OVERLONG_4,
+    CARRY | OVERLONG_2,
+    CARRY,
+    CARRY,
+    CARRY | TOO_LARGE,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000 | SURROGATE,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+    CARRY | TOO_LARGE | TOO_LARGE_1000,
+];
+
+static H2: [u8; 16] = [
+    TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT,
+    TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE_1000 | OVERLONG_4,
+    TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE,
+    TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+    TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+    TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT,
+];
+
+fn block(xs: &[u8], i: usize, back: usize) -> u8x16 {
+    let n = xs.len();
+    if i >= back && i - back + 16 <= n {
+        return u8x16.load(xs, i - back);
+    }
+    let mut b: [u8; 16] = [0u8; 16];
+    for k in 0usize..16 {
+        if i + k >= back && i + k - back < n {
+            b[k] = xs[i + k - back];
+        }
+    }
+    return u8x16.load(&b[0..16], 0);
+}
+
+fn valid_utf8(xs: &[u8]) -> bool {
+    let t1 = u8x16.load(&H1[0..16], 0);
+    let t2 = u8x16.load(&L1[0..16], 0);
+    let t3 = u8x16.load(&H2[0..16], 0);
+    let low = u8x16.splat(15u8);
+    let mut err = u8x16.splat(0u8);
+    let mut i: usize = 0;
+    while i < xs.len() + 3 {
+        let cur = block(xs, i, 0);
+        let p1 = block(xs, i, 1);
+        let p2 = block(xs, i, 2);
+        let p3 = block(xs, i, 3);
+        let special = t1.lookup(p1 >> 4) & t2.lookup(p1 & low) & t3.lookup(cur >> 4);
+        let third = p2 -| u8x16.splat(0x60u8);
+        let fourth = p3 -| u8x16.splat(0x70u8);
+        let must = ((third | fourth) >= u8x16.splat(0x80u8)).select(u8x16.splat(0x80u8), u8x16.splat(0u8));
+        err = err | (special ^ must);
+        i = i + 16;
+    }
+    return err.reduce_or() == 0;
+}
+
+fn main() -> i32 {
+    let mut buf: [u8; 2048] = [0u8; 2048];
+    for i in 0usize..2048 {
+        buf[i] = DATA[i];
+    }
+    let mut h: u64 = 14695981039346656037;
+    for r in 0..REPS {
+        let at = (r * 7919) % 2048;
+        let was = buf[at];
+        if r % 3 == 0 {
+            buf[at] = 0xffu8;
+        }
+        let v: u64 = if valid_utf8(&buf[0..2048]) then 1 else 0;
+        h = (h ^ v) *% 1099511628211;
+        buf[at] = was;
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

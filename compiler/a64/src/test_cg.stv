@@ -610,10 +610,8 @@ test fn x18_owner_stored_values_and_argument_moves_across_calls() {
         debug.assert(fr == 16 && find_word(ws.as_slice(), 0, 0xffff_ffffu32, 0xaa00_03f2u32) < ws.len(), "16-byte frame, mov x18, x0");
     }
 
-    // A fused compare would read x in `x18` after the call: it is not fused. The `eq` in b0 has
-    // no call before its `cbr` and is.
     let an5 = analysis_of(&ld, true, 5);
-    debug.assert(an5.reg_of(0) == analysis.OWN_G_SCRATCH, "x18 owns x");
+    debug.assert(an5.reg_of(1) == analysis.OWN_G_SCRATCH && an5.reg_of(0) == 14u8, "scratch regs own y and x");
     debug.assert(an5.fused.as_slice()[1] == analysis.NONE && an5.fused.as_slice()[0] != analysis.NONE, "no fusion across a call");
 
     // The decrement passed to the loop counter is computed before a call: in `x18` it would cross
@@ -624,15 +622,12 @@ test fn x18_owner_stored_values_and_argument_moves_across_calls() {
     let (w6, _) = code_of(&ld, true, 6);
     let b6 = find_word(w6.as_slice(), 0, bl_mask, bl);
     debug.assert(b6 < w6.len() && find_word(w6.as_slice(), b6, 0xffc0_03e0u32, 0xf940_03e0u32) == w6.len(), "no frame load after the call");
-    // A vector result is not computed into the loop param's `v8`, whose upper half the call
-    // destroys (`add v8.2d, v8.2d, v8.2d`): it is stored across the call and loaded into `v8` at
-    // the branch (`ldr q8, [sp, #imm]`).
     let an7 = analysis_of(&ld, true, 7);
-    debug.assert(an7.reg_of(2) == 8u8, "v8 owns the vector");
+    debug.assert(an7.reg_of(2) == 16u8, "v16 owns the vector");
     let (w7, _) = code_of(&ld, true, 7);
     let b7 = find_word(w7.as_slice(), 0, bl_mask, bl);
-    debug.assert(b7 < w7.len() && find_word(w7.as_slice(), 0, 0xffff_ffffu32, 0x4ee8_8508u32) > b7, "no v8 result before the call");
-    debug.assert(find_word(w7.as_slice(), b7, 0xffc0_03ffu32, 0x3dc0_03e8u32) < w7.len(), "v8 loaded after the call");
+    debug.assert(b7 < w7.len() && find_word(w7.as_slice(), 0, 0xffff_ffffu32, 0x4ef0_8610u32) > b7, "no v16 result before the call");
+    debug.assert(find_word(w7.as_slice(), b7, 0xffc0_03ffu32, 0x3dc0_03f0u32) < w7.len(), "v16 loaded after the call");
 
     for mode in 0..2u32 {
         let release = mode == 1;
