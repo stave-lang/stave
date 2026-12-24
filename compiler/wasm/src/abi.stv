@@ -41,6 +41,17 @@ pub fn has_v128(m: &model.Module) -> bool {
 
 // Maximum aggregate size supported by value on the shadow stack.
 pub const MAX_VALUE_SIZE: u64 = 0x1000_0000;
+pub const MAX_FRAME_BYTES: u64 = 0x7fff_fff0;
+
+pub fn mem_repr(sz: u64, al: u64) -> ValRepr {
+    if sz == 0 {
+        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
+    }
+    if sz > MAX_VALUE_SIZE || al == 0 || al > MAX_FRAME_BYTES || (al & (al - 1)) != 0 {
+        return ValRepr.{ kind: RK_BAD, vt: VT_VOID, size: 0, al: 1 };
+    }
+    return ValRepr.{ kind: RK_MEM, vt: VT_I64, size: sz as% u32, al: al as% u32 };
+}
 
 pub struct ValRepr {
     pub kind: u8,
@@ -97,14 +108,7 @@ pub fn repr_of(m: &model.Module, l: &layout.Layouts, t: u32) -> ValRepr {
     if has_v128(m) && (tag == types.TK_VECTOR || tag == types.TK_MASK) && sz == 16 {
         return ValRepr.{ kind: RK_V128, vt: VT_V128, size: 16, al: 16 };
     }
-    if sz == 0 {
-        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
-    }
-    if sz > MAX_VALUE_SIZE {
-        return ValRepr.{ kind: RK_BAD, vt: VT_VOID, size: 0, al: 1 };
-    }
-    let eff_al: u32 = if al > 1 then al as% u32 else 1;
-    return ValRepr.{ kind: RK_MEM, vt: VT_I64, size: sz as% u32, al: eff_al };
+    return mem_repr(sz, al);
 }
 
 pub fn build_repr_table(m: &model.Module, l: &layout.Layouts) -> vec.Vec<ValRepr> {

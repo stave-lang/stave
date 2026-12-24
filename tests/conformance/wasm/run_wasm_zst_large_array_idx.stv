@@ -1,0 +1,17 @@
+//~ EXIT 0
+import std.debug;
+
+struct Empty {}
+
+impl Copy for Empty {}
+
+fn get_val(a: [Empty; 0x1_0000_0005], k: u32) -> Empty {
+    return a[k as usize];
+}
+
+fn main() {
+    let a: [Empty; 0x1_0000_0005] = [Empty.{}; 0x1_0000_0005];
+    let _ = get_val(a, 0u32);
+    let _ = get_val(a, 0xffff_ffffu32);
+    debug.assert(a.len() == 0x1_0000_0005usize, "large ZST array length");
+}

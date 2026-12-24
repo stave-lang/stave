@@ -1004,8 +1004,9 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
                 let (ok_s, sh) = shape_of(cx, nty);
                 if !ok_s { return; }
                 let (mkind, base32, base_disp, arr_len) = resolve_vec_mem_target(cx, ol);
-                let al = if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then 4u32 else 0u32;
-                let disp = push_vec_mem_addr_stack(cx, mkind, base32, base_disp, arr_len, ol + 1, sh.w, sh.k, false);
+                let aligned = op == tk.IR_T_VEC_DOT_LOAD_ALIGNED;
+                let al = if aligned then 4u32 else 0u32;
+                let disp = push_vec_mem_addr_stack(cx, mkind, base32, base_disp, arr_len, ol + 1, sh.w, sh.k, false, aligned);
                 cx.v128_memarg(FD_V128_LOAD, al, disp);
                 continue;
             }
@@ -1275,7 +1276,7 @@ fn res_addr32(cx: &mut isel.Cx, ty: u32, res: u32) -> (u32, bool) {
             cx.fail("missing vector scratch frame slot");
             return (addr, true);
         }
-        cx.push_frame_addr32(cx.vec_scratch_off + 64);
+        cx.push_frame_addr32(cx.vec_scratch_off + 96);
         cx.local_set(addr);
         return (addr, true);
     }
@@ -2188,7 +2189,7 @@ fn emit_inlined_widen_load(cx: &mut isel.Cx, li: u32, ss: VShape, hi: bool) {
     let lol = cx.m.ins_opnd_lo.as_slice()[li as usize] as usize;
     let aligned = cx.m.ins_op.as_slice()[li as usize] == tk.IR_T_VEC_DOT_LOAD_ALIGNED;
     let (mkind, base32, base_disp, arr_len) = resolve_vec_mem_target(cx, lol);
-    let disp = push_vec_mem_addr_stack(cx, mkind, base32, base_disp, arr_len, lol + 1, ss.w, ss.k, false);
+    let disp = push_vec_mem_addr_stack(cx, mkind, base32, base_disp, arr_len, lol + 1, ss.w, ss.k, false, aligned);
     cx.v128_memarg(widen_load_sub(ss.w, ss.signed), if aligned then 3u32 else 0u32, disp + (if hi then 8u32 else 0u32));
 }
 
@@ -2997,7 +2998,6 @@ fn emit_vec_fma(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
             cx.fail("missing vector scratch frame slot");
             return;
         }
-        // Scratch layout (128 bytes): `+0` = c (16B), `+16` = a (16B), `+32` = b (16B), `+64` = dst (16B).
         cx.push_frame_addr32(cx.vec_scratch_off + 16);
         cx.local_tee(a32);
         push_v128(cx, ol, ty);
@@ -5250,11 +5250,22 @@ fn check_const_vec_bounds(cx: &mut isel.Cx, mkind: u8, len_or_disp: u32, arr_len
     return false;
 }
 
-// Emits bounds check and returns `memarg` disp (leaving `i32` base address on stack when `!save_local`, else local).
-fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or_disp: u32, arr_len: u64, idx_o: usize, w: u32, k: u32, allow_disp: bool) -> u32 {
+fn emit_vec_align_check_i32(cx: &mut isel.Cx, idx32: u32, k: u32) {
+    cx.local_get(idx32);
+    cx.i32_const((k - 1) as% i32);
+    cx.op(isel.OP_I32_AND);
+    cx.trap_if_nz(isel.PK_BOUNDS);
+}
+
+fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or_disp: u32, arr_len: u64, idx_o: usize, w: u32, k: u32, allow_disp: bool, aligned: bool) -> u32 {
     let base_disp: u32 = if mkind == VM_ELEM || mkind == VM_ARRAY then len_or_disp else 0u32;
     let (kc, khi, klo) = cx.int_const(idx_o);
     if kc {
+        if aligned && k > 1 && (klo & ((k - 1) as u64)) != 0 {
+            cx.emit_trap(isel.PK_BOUNDS);
+            cx.i32_const(0);
+            return 0;
+        }
         let trapped = check_const_vec_bounds(cx, mkind, if mkind == VM_SLICE_VAL then base_or_fat else len_or_disp, arr_len, khi, klo, k);
         if trapped {
             cx.i32_const(0);
@@ -5266,11 +5277,10 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
         } else {
             cx.local_get(base_or_fat);
         }
-        let can_fold = allow_disp && khi == 0 && (w == 0 || klo <= (0x7fff_ffffu64 / (w as u64)));
-        if can_fold {
-            let off = ((klo as% u32) * w);
-            if off <= 0x7fff_ffffu32 - base_disp {
-                return base_disp + off;
+        if allow_disp && khi == 0 {
+            let bd64 = base_disp as u64;
+            if w == 0 || klo <= ((0xffff_ffffu64 - bd64) / (w as u64)) {
+                return base_disp + ((klo as% u32) * w);
             }
         }
         let off_all = base_disp +% ((klo *% (w as u64)) as% u32);
@@ -5283,8 +5293,17 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
 
     let u32_idx = cx.is_u32_bounded(idx_o);
     if mkind == VM_ELEM && u32_idx {
-        cx.local_get(base_or_fat);
-        cx.push_i32_idx(idx_o);
+        if aligned && k > 1 {
+            let idx32 = cx.scratch_i32();
+            cx.push_i32_idx(idx_o);
+            cx.local_set(idx32);
+            emit_vec_align_check_i32(cx, idx32, k);
+            cx.local_get(base_or_fat);
+            cx.local_get(idx32);
+        } else {
+            cx.local_get(base_or_fat);
+            cx.push_i32_idx(idx_o);
+        }
         if w > 1 {
             cx.i32_const(w as% i32);
             cx.op(isel.OP_I32_MUL);
@@ -5308,6 +5327,12 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
         let idx32 = cx.scratch_i32();
         cx.push_i32_idx(idx_o);
         cx.local_tee(idx32);
+        if aligned && k > 1 {
+            cx.i32_const((k - 1) as% i32);
+            cx.op(isel.OP_I32_AND);
+            cx.trap_if_nz(isel.PK_BOUNDS);
+            cx.local_get(idx32);
+        }
         cx.i32_const((arr_len - ku) as% i32);
         cx.op(isel.OP_I32_GT_U);
         cx.trap_if_nz(isel.PK_BOUNDS);
@@ -5326,7 +5351,6 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
         return 0u32;
     }
 
-    // General slice or 64-bit array bounds check.
     let idx64 = cx.scratch_i64();
     let mut idx32_saved = NONE;
     if u32_idx {
@@ -5339,6 +5363,19 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
     } else {
         push_usize_opnd(cx, idx_o);
         cx.local_set(idx64);
+    }
+
+    if aligned && k > 1 {
+        if idx32_saved != NONE {
+            emit_vec_align_check_i32(cx, idx32_saved, k);
+        } else {
+            cx.local_get(idx64);
+            cx.i64_const((k - 1) as i64);
+            cx.op(isel.OP_I64_AND);
+            cx.i64_const(0);
+            cx.op(isel.OP_I64_NE);
+            cx.trap_if_nz(isel.PK_BOUNDS);
+        }
     }
 
     if mkind == VM_ARRAY {
@@ -5717,20 +5754,21 @@ fn emit_vec_load(cx: &mut isel.Cx, i: usize, op: u16, ty: u32, res: u32, ol: usi
         return;
     }
 
+    let aligned = op == tk.IR_T_VEC_DOT_LOAD_ALIGNED;
     if sh.native {
-        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
-        cx.v128_memarg(FD_V128_LOAD, if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then 4u32 else 0u32, disp);
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true, aligned);
+        cx.v128_memarg(FD_V128_LOAD, if aligned then 4u32 else 0u32, disp);
         cx.store_result(res);
         return;
     }
     if is_narrow_v128(cx, sh) {
-        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
-        emit_narrow_load(cx, sh.size, if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then 4u32 else 0u32, disp);
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true, aligned);
+        emit_narrow_load(cx, sh.size, if aligned then 4u32 else 0u32, disp);
         store_narrow_vec_or_home(cx, res, sh);
         return;
     }
     let src32 = cx.scratch_i32();
-    let _ = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, false);
+    let _ = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, false, aligned);
     let dst_off = cx.frame_off.as_slice()[res as usize];
     if dst_off == NONE || cx.is_dead_res(res) {
         cx.op(isel.OP_DROP);
@@ -5792,22 +5830,21 @@ fn emit_vec_store(cx: &mut isel.Cx, op: u16, ol: usize) {
         return;
     }
 
+    let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
     if sh.native {
-        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true, aligned);
         push_v128(cx, ol + 2, vt);
-        let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
         cx.v128_memarg(FD_V128_STORE, if aligned then 4u32 else 0u32, disp);
         return;
     }
     if is_narrow_v128(cx, sh) {
-        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true, aligned);
         push_vec_v128(cx, ol + 2, vt, sh);
-        let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
         emit_lane_store(cx, sh.size, if aligned then 4u32 else 0u32, disp, 0);
         return;
     }
     let dst32 = cx.scratch_i32();
-    let _ = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, false);
+    let _ = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, false, aligned);
     cx.local_set(dst32);
     let src32 = vec_addr32(cx, ol + 2, vt, 0);
     cx.copy_mem32(dst32, src32, sh.size);
@@ -6485,7 +6522,6 @@ pub fn emit_fma_body(is64: bool, out: &mut vec.Vec<u8>) {
     if is64 { g.f64c(0); } else { g.f32c(0); }
     g.els();
 
-    // Re-normalize `(phi, plo)` so bit 62 of `phi` is the leading 1.
     g.lget(phi);
     g.i64c(0);
     g.op(isel.OP_I64_EQ);
@@ -6498,6 +6534,23 @@ pub fn emit_fma_body(is64: bool, out: &mut vec.Vec<u8>) {
     g.i32c(64);
     g.op(isel.OP_I32_SUB);
     g.lset(rexp);
+    g.lget(phi);
+    g.i64c(0);
+    g.op(isel.OP_I64_LT_S);
+    g.begin_if(abi.VT_VOID);
+    g.lget(phi);
+    g.i64c(63);
+    g.op(isel.OP_I64_SHL);
+    g.lset(plo);
+    g.lget(phi);
+    g.i64c(1);
+    g.op(isel.OP_I64_SHR_U);
+    g.lset(phi);
+    g.lget(rexp);
+    g.i32c(1);
+    g.op(isel.OP_I32_ADD);
+    g.lset(rexp);
+    g.end();
     g.end();
     g.lget(phi);
     g.op(isel.OP_I64_CLZ);

@@ -1,0 +1,61 @@
+//~ EXIT 0
+import std.debug;
+
+fn id_i64(x: i64) -> i64 { return x; }
+fn id_u64(x: u64) -> u64 { return x; }
+
+fn main() -> i32 {
+    let ai: [i64; 2] = [id_i64(0i64), id_i64(1i64)];
+    let bi: [i64; 2] = [id_i64(0i64), id_i64(1i64)];
+    let va = i64x2.load(&ai, 0usize);
+    let vb = i64x2.load(&bi, 0usize);
+    let mut oi: [i32; 4] = [0i32; 4];
+
+    va.narrow_wrap(vb).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 0i32 && oi[1] == 1i32 && oi[2] == 0i32 && oi[3] == 1i32, "i64x2 narrow_wrap distinct");
+
+    va.narrow_wrap(va).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 0i32 && oi[1] == 1i32 && oi[2] == 0i32 && oi[3] == 1i32, "i64x2 narrow_wrap alias");
+
+    va.narrow_sat(vb).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 0i32 && oi[1] == 1i32 && oi[2] == 0i32 && oi[3] == 1i32, "i64x2 narrow_sat distinct");
+
+    va.narrow_sat(va).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 0i32 && oi[1] == 1i32 && oi[2] == 0i32 && oi[3] == 1i32, "i64x2 narrow_sat alias");
+
+    let ci: [i64; 2] = [id_i64(0x1_0000_0002i64), id_i64(-0x1_0000_0003i64)];
+    let di: [i64; 2] = [id_i64(0x7fff_ffff_ffff_ffffi64), id_i64(-0x7fff_ffff_ffff_ffffi64 - 1i64)];
+    i64x2.load(&ci, 0usize).narrow_wrap(i64x2.load(&di, 0usize)).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 2i32 && oi[1] == -3i32 && oi[2] == -1i32 && oi[3] == 0i32, "i64x2 narrow_wrap wide");
+
+    i64x2.load(&ci, 0usize).narrow_sat(i64x2.load(&di, 0usize)).store(&mut oi, 0usize);
+    debug.assert(oi[0] == 0x7fff_ffffi32 && oi[1] == (-0x7fff_ffffi32 - 1i32) && oi[2] == 0x7fff_ffffi32 && oi[3] == (-0x7fff_ffffi32 - 1i32), "i64x2 narrow_sat wide");
+
+    let au: [u64; 2] = [id_u64(0u64), id_u64(1u64)];
+    let bu: [u64; 2] = [id_u64(0u64), id_u64(1u64)];
+    let ua = u64x2.load(&au, 0usize);
+    let ub = u64x2.load(&bu, 0usize);
+    let mut ou: [u32; 4] = [0u32; 4];
+
+    ua.narrow_wrap(ub).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 0u32 && ou[1] == 1u32 && ou[2] == 0u32 && ou[3] == 1u32, "u64x2 narrow_wrap distinct");
+
+    ua.narrow_wrap(ua).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 0u32 && ou[1] == 1u32 && ou[2] == 0u32 && ou[3] == 1u32, "u64x2 narrow_wrap alias");
+
+    ua.narrow_sat(ub).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 0u32 && ou[1] == 1u32 && ou[2] == 0u32 && ou[3] == 1u32, "u64x2 narrow_sat distinct");
+
+    ua.narrow_sat(ua).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 0u32 && ou[1] == 1u32 && ou[2] == 0u32 && ou[3] == 1u32, "u64x2 narrow_sat alias");
+
+    let cu: [u64; 2] = [id_u64(0x2_0000_0007u64), id_u64(9u64)];
+    let du: [u64; 2] = [id_u64(0xffff_ffff_ffff_ffffu64), id_u64(0x1_0000_0000u64)];
+    u64x2.load(&cu, 0usize).narrow_wrap(u64x2.load(&du, 0usize)).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 7u32 && ou[1] == 9u32 && ou[2] == 0xffff_ffffu32 && ou[3] == 0u32, "u64x2 narrow_wrap wide");
+
+    u64x2.load(&cu, 0usize).narrow_sat(u64x2.load(&du, 0usize)).store(&mut ou, 0usize);
+    debug.assert(ou[0] == 0xffff_ffffu32 && ou[1] == 9u32 && ou[2] == 0xffff_ffffu32 && ou[3] == 0xffff_ffffu32, "u64x2 narrow_sat wide");
+
+    return 0;
+}
