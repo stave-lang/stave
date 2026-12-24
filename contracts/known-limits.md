@@ -312,8 +312,8 @@ that would run.
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a
   `par_for` inside a `par_for` body starts threads of its own, so the counts multiply.
-- Generated code is slow next to `-O2`: `--release` assigns registers and cleans up slice
-  accesses, but nothing is inlined, hoisted out of loops, or vectorized.
+- Scalar code is slow next to `-O2`: `--release` inlines small functions, assigns registers and
+  cleans up slice accesses, but nothing is hoisted out of loops and no scalar loop is vectorized.
 - Two searches of `--release` give up on a huge function. The result is the same program, slower:
   - Register assignment stops after 50 million block visits of its liveness walk and keeps every
     value of the function in its stack frame (the speed of a debug build). A function of values
@@ -339,4 +339,5 @@ that would run.
 - A C library: a failed call leaks what it had allocated and runs no `drop`; it cannot use threads or
   child processes; a panic in the runtime's own code ends it for good. Debuggers and profilers do not see
   the host's frames below an export, and AArch64, Windows, and macOS libraries are not built.
-- GPU: design only. There is no PTX back end and no kernel checks beyond the front end.
+- GPU: tested by hand on one device, an RTX A6000 (`gpu-sm86`), not in CI. `stave test` runs no
+  tests on `gpu-sm86`.

@@ -1,7 +1,7 @@
 # Stave language reference for agents (v0.7; grammar: contracts/grammar.ebnf)
 
 Stave = Rust-family syntax + borrow checker, **no lifetimes, no macros, no implicit anything**, SIMD in type system.
-Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Vector code: x86-64, AArch64, wasm32 (§4 Status). Items marked *planned*, §4, and §7 describe design.
+Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Vector code: x86-64, AArch64, wasm32 (§4 Status). Items marked *planned* and §4 describe design.
 
 ## 1. Differences from Rust (most common agent mistakes first)
 
@@ -204,7 +204,7 @@ dispatch fn sum(xs: &[f32]) -> f32 { v4 => sum_v4, avx2 => sum_v3, sve => sum_sv
 - An arm may name several features: `avx2 + fma => sum_fma,`. The dispatch fn may have its own `needs(..)`. An arm whose features (implied ones counted) include an earlier arm's is never picked (E0718): `avx2 => a, avx512f => b`.
 - Each arm target is a fn with a body (not a `dispatch`, a fn that cannot be a fn value, or a fn the compiler knows by path) of the dispatch's signature, `unsafe` included (an `unsafe("..") dispatch fn` has `unsafe` arms), needs = dispatch needs + the arm's features (else E0705). The `_` target needs ⊆ dispatch needs ∪ the target baseline (E0706).
 - CPU features are read once at start; an arm the `--target` baseline (plus the dispatch's needs) covers ends the chain at compile time. At run time `STAVE_CPU=-avx2,-fma` hides features above the baseline; `STAVE_DISPATCH_TRACE=1` traces picks to stderr (contracts/intrinsics.md).
-- Arms of another arch are dropped. A `cuda` arm picks a GPU path when a usable NVIDIA device exists (planned, §7).
+- Arms of another arch are dropped. A `cuda` arm picks a GPU path when a usable NVIDIA device exists (§7).
 
 **Lowering gates.** Some ops are unavailable (class U) for some features (`fma` on v2 or with `needs(avx2)` alone, scatter below v4; all: `stave lowering`, contracts/simd-ops.md). Using one is E0700, unless inside `emulate { }` (scalar loop, the only opt-in; in the build summary). `strict { }` also rejects multi-instruction, unlisted, and split-vector ops (E0701). Both blocks are lexical (a closure inside counts) and check the fn's `needs` plus the target baseline; `gpu-sm86` is not gated (E0702 only, at 128 bits).
 
@@ -404,9 +404,9 @@ fn double_all(xs: &mut [u64]) {
 - The default target is the baseline (v2 / neon), never auto-upgraded.
 - No warnings in v1 for unused imports, variables, `mut`, or private fns. Lint: E1411 (§2 `rec`).
 
-## 7. GPU (designed, not yet implemented)
+## 7. GPU
 
-NVIDIA GPUs through PTX (sm_86) from x86-64 hosts. Nothing here compiles yet: don't write GPU code. No new syntax beyond `kernel fn`; the rest is calls on `std.gpu` (`import std.gpu;`). Rules: contracts/gpu-lang.md, gpu-ops.md; codes E11xx: contracts/gpu-diagnostics.md.
+NVIDIA GPUs through PTX (sm_86) from x86-64 hosts. No new syntax beyond `kernel fn`; the rest is calls on `std.gpu` (`import std.gpu;`). Rules: contracts/gpu-lang.md, gpu-ops.md; codes E11xx: contracts/gpu-diagnostics.md.
 
 Kernels (device side):
 - `kernel fn k(t: gpu.Thread1, ..)` runs once per thread. First param: the thread witness `gpu.Thread1` or `gpu.Thread2` (missing: E1108). Others: `gpu.In<T>` (read: `x[i]`, `x.len()`), `gpu.Out<T>` (write), `gpu.AtomicOut<T>` (`atomic_add/min/max(i, v)`), or a `Flat` value (E1407). Returns `()`; no generics, `needs` (E1108).
