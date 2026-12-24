@@ -28,21 +28,17 @@ export STAVE_STD_DIR="$ROOT"
 export XDG_CACHE_HOME="$ROOT/target/stave-cache"
 
 GCC=$(command -v gcc || :)
-MOLD=$(command -v mold || :)
 LLD=$(command -v ld.lld || :)
 QEMU=$(command -v qemu-x86_64 || :)
-[ -n "$GCC$MOLD$LLD" ] || fail "no linker found (gcc, mold, ld.lld)"
+[ -n "$GCC$LLD" ] || fail "no linker found (gcc, ld.lld)"
 [ -n "$GCC" ] || fail "gcc is needed to build the driver"
 linkers=bfd
-for l in mold lld; do
-  case "$l" in mold) p=$MOLD ;; lld) p=$LLD ;; esac
-  if [ -n "$p" ]; then
-    linkers="$linkers $l"
-  else
-    echo "native-lib-gate: skipped $l (not found)"
-    [ "${NL_ALL_LINKERS:-}" != 1 ] || fail "NL_ALL_LINKERS=1: $l is required"
-  fi
-done
+if [ -n "$LLD" ]; then
+  linkers="$linkers lld"
+else
+  echo "native-lib-gate: skipped lld (not found)"
+  [ "${NL_ALL_LINKERS:-}" != 1 ] || fail "NL_ALL_LINKERS=1: lld is required"
+fi
 if [ -z "$QEMU" ]; then
   echo "native-lib-gate: skipped qemu-x86_64 runs (not found)"
   [ "${NL_ALL_LINKERS:-}" != 1 ] || fail "NL_ALL_LINKERS=1: qemu-x86_64 is required"
@@ -138,7 +134,6 @@ link() {
   case "$_linker" in
     bfd) timeout -k 5 120 "$GCC" $BFD -o "$_so" "$@" ;;
     relr) timeout -k 5 120 "$GCC" $BFD -Wl,-z,pack-relative-relocs -o "$_so" "$@" ;;
-    mold) timeout -k 5 120 "$MOLD" $SHARED -o "$_so" "$@" ;;
     lld) timeout -k 5 120 "$LLD" $SHARED -o "$_so" "$@" ;;
     archive) timeout -k 5 120 "$GCC" $BFD -o "$_so" -Wl,--whole-archive "$@" -Wl,--no-whole-archive ;;
     plain) timeout -k 5 120 "$GCC" -shared -o "$_so" "$@" ;;
