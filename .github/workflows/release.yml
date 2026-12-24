@@ -1,0 +1,87 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, tools/ci-step/release.sh]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the tag is a commit of main that passed check
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml --event push --branch main \
+            --commit "$(git rev-parse HEAD)" --status success --json databaseId --jq length)
+          [ "$passed" -ge 1 ]
+      - run: sh tools/ci-step/run.sh seed verify release
+      - name: pack
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [ "$EVENT" = push ] || tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)-pr"
+          sh tools/ci-step/run.sh release pack "$tag"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release
+          path: |
+            target/release-pack/*.tar.xz
+            target/release-pack/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: pack
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release
+      - run: sha256sum -c SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: "*.tar.xz"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Pre-alpha: the language and the library interface change without notice.
+
+          Unpack and run \`bin/stave\`; it finds \`lib/stave\` beside itself. Needs x86-64 Linux, nothing else.
+
+          Check that this repository's release workflow built the archive from this tag:
+
+          \`\`\`sh
+          gh attestation verify stave-${GITHUB_REF_NAME#v}-x86_64-linux.tar.xz --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml \\
+            --source-ref refs/tags/$GITHUB_REF_NAME --deny-self-hosted-runners
+          \`\`\`
+
+          A project that downloads it in CI should also keep its SHA-256 in its own repository.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Stave ${GITHUB_REF_NAME#v} (x86_64-linux)" --notes-file notes.md ./*.tar.xz SHA256SUMS
