@@ -63,13 +63,18 @@ pub fn parse_args(args: &[string.String]) -> Option<(usize, u8)> {
 }
 
 pub fn run(args: &[string.String]) -> i32 {
-    let (out_idx, mode) = match parse_args(args) {
-        Option.Some(p) => p,
+    let mut out_idx: usize = 0;
+    let mut mode: u8 = 0;
+    match parse_args(args) {
+        Option.Some(p) => {
+            out_idx = p.0;
+            mode = p.1;
+        }
         Option.None => {
             io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format coff]\n");
             return 2;
         }
-    };
+    }
     let mut src = vec.Vec::<u8>.new();
     if !cmd_objin.read_input(&args[2], &mut src) { return 2; }
     let out = &args[out_idx];
