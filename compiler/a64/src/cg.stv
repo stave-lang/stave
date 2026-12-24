@@ -559,6 +559,8 @@ pub view struct Cg {
     pub need_home: vec.Vec<u32>,
     pub spilled: vec.Vec<bool>,
     pub home_miss: cell.Cell<bool>,
+    pub force_frame: bool,
+    pub frameless: bool,
 }
 
 fn bad_v_use(v: u32, k: analysis.Vk, msg_tail: &str) -> Fault {
@@ -654,6 +656,8 @@ impl Cg {
             need_home: vec.Vec::<u32>.new(),
             spilled: col.filled(nv, false),
             home_miss: cell.Cell::<bool>.new(false),
+            force_frame: false,
+            frameless: false,
         };
     }
 
@@ -1494,10 +1498,20 @@ impl Cg {
                 let ku = k as% u32;
                 if self.op(ku) == tk.IR_T_KW_SELECT {
                     let ka = self.args(ku);
-                    if ka.n >= 1 {
+                    if ka.n == 3 {
                         let c0 = self.opnd(ka.lo);
                         if c0.kind == model.O_VALUE && c0.id == v {
-                            return true;
+                            let mut tid = self.ins_ty(ku);
+                            if tid == NONE {
+                                let r = self.ins_res(ku);
+                                if r != NONE { tid = self.val_tid(r); }
+                            }
+                            let bool_res = tid != NONE && analysis.is_bool_ty(self.m, tid);
+                            let a1 = self.opnd(ka.lo + 1);
+                            let a2 = self.opnd(ka.lo + 2);
+                            if !bool_res && a1.kind != model.O_CONST && a2.kind != model.O_CONST {
+                                return true;
+                            }
                         }
                     }
                 }

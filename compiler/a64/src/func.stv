@@ -186,12 +186,14 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
     // Long branch veneers start off and turn on once, when a conditional or 14-bit branch is out
     // of range; that round goes through the same home checks as every other.
     let mut veneers = false;
+    let mut force_frame = false;
     loop {
         let frame_locals = an.frame;
         let mut g = cg.Cg.with_analysis(m, cx, f, mem.replace(&mut an, analysis.Analysis.new()), veneers);
         g.has_reserve = has_reserve;
         g.reserve_off = reserve_off;
         g.reserve_below = below;
+        g.force_frame = force_frame;
         let traps = run_body(&mut g)?;
         // A value the cache had to store without a home (evicted under register pressure) gets
         // one, and the body is emitted again: no choice of the generator reads a home offset or
@@ -208,12 +210,16 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
             an.relayout(m, &cx.layouts, &mut walk, cx.tys.as_slice(), f as usize)?;
             continue;
         }
-        let frameless = can_elide_frame(&g);
+        if g.frameless && traps {
+            force_frame = true;
+            mem.swap(&mut an, &mut g.an);
+            continue;
+        }
         let mut a = asm.Asm.new();
         mem.swap(&mut a, &mut g.a);
         match a.finish() {
             Result.Ok(code) => {
-                let total = if frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+                let total = if g.frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
                 return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps } });
             }
             Result.Err(e) => {
@@ -608,6 +614,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             }
         }
     }
+    g.frameless = !g.force_frame && can_elide_frame(g);
     prologue(g)?;
     if entry_plan != cg.NONE {
         emit_hoist_loads(g, &plans.as_slice()[0], false)?;
@@ -811,7 +818,7 @@ fn can_elide_frame(g: &cg.Cg) -> bool {
 
 pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let fi = g.f as usize;
-    if !can_elide_frame(g) {
+    if !g.frameless {
         if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
             alt_entry(g)?;
         }
@@ -1043,7 +1050,7 @@ pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         }
         k = k + 1;
     }
-    if !can_elide_frame(g) {
+    if !g.frameless {
         cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
         cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
     }

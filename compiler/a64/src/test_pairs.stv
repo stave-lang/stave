@@ -373,4 +373,16 @@ test fn release_frameless_leaf_and_non_elision_guards() {
     let m_nt = parse_ir_rows(&no_trap_rows);
     let (w_fm, f_fm) = compile_pair_case(&m_nt, true, &no_res, 0);
     debug.assert(f_fm >= 16u32 && has_exact(w_fm.as_slice(), 0xa9bf_7bfdu32), "float rem keeps frame without trap_sym");
+
+    let cx_ff = cg.Ctx.new(&m, true, features.baseline(m.target));
+    let l_ff = layout.Layouts.compute(&m);
+    let mut walk_ff = layout.MaskWalk.new();
+    let tys_ff = abi.classify_all(&m, &l_ff);
+    let mut an_ff = analysis.Analysis.new();
+    debug.assert(an_ff.run(&m, &l_ff, &mut walk_ff, tys_ff.as_slice(), true, 1).is_ok(), "force_frame analysis ok");
+    let mut g_ff = cg.Cg.with_analysis(&m, &cx_ff, 1u32, an_ff, false);
+    g_ff.force_frame = true;
+    debug.assert(func.run_body(&mut g_ff).is_ok(), "force_frame run_body ok");
+    debug.assert(!g_ff.frameless, "force_frame disables frame elision");
+    debug.assert(has_exact(to_words(g_ff.a.bytes()).as_slice(), 0xa9bf_7bfdu32), "force_frame emits stp fp, lr");
 }
