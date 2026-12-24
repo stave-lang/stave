@@ -551,12 +551,14 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                 if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
                 g.row = ku;
                 for si in s0..s1 {
-                    cross_save(g, g.an.saves_v.as_slice()[si], true)?;
+                    let sv = g.an.saves_v.as_slice()[si];
+                    cross_save(g, sv, true)?;
                 }
                 inst_emit(g, ku)?;
                 g.hint = cg.NOREG;
                 for si in s0..s1 {
-                    cross_save(g, g.an.saves_v.as_slice()[si], false)?;
+                    let sv = g.an.saves_v.as_slice()[si];
+                    cross_save(g, sv, false)?;
                 }
             }
             s0 = s1;

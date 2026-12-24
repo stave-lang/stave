@@ -1450,9 +1450,11 @@ impl Analysis {
             if db >= nb { continue; }
             let bit = 1u32 << (phys as u32);
             if self.class.as_slice()[v] == regalloc.CLASS_INT {
-                self.blk_own_g_mask.as_mut_slice()[db] = self.blk_own_g_mask.as_slice()[db] | bit;
+                let cur = self.blk_own_g_mask.as_slice()[db];
+                self.blk_own_g_mask.as_mut_slice()[db] = cur | bit;
             } else {
-                self.blk_own_f_mask.as_mut_slice()[db] = self.blk_own_f_mask.as_slice()[db] | bit;
+                let cur = self.blk_own_f_mask.as_slice()[db];
+                self.blk_own_f_mask.as_mut_slice()[db] = cur | bit;
             }
         }
         for b in 0..nb {

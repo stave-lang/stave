@@ -174,7 +174,8 @@ test fn per_block_cache_mask_isolation() {
     debug.assert((unit.an.blk_own_f(2) & b6_bit) == 0u32, "sibling b2 frees b1 float scratch reg");
 
     let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
-    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 1, unit.an, false);
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 1, u_an, false);
     debug.assert((cg.GPOOL & b4_bit) != 0u32, "second int scratch reg x14 lies in GPOOL");
     g.cur_blk = 1u32;
     debug.assert((g.gpool() & b4_bit) == 0u32, "gpool excludes b1 owned x14 inside b1");
@@ -238,7 +239,8 @@ test fn ccmp_successor_mask_union_and_evict() {
     debug.assert(saw_ccmp, "short-circuit chain emits ccmp");
 
     let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
-    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, unit.an, false);
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, u_an, false);
     g.cur_blk = 3u32;
     let mg = 1u32 << 12u32;
     let mf = 1u32 << 20u32;
@@ -279,7 +281,8 @@ test fn hoisted_regs_excluded_from_cache() {
     let unit = run_unit(&mod_ir, 0);
     debug.assert(unit.words.len() > 0, "hoisted loop compiles cleanly");
     let cx = cg.Ctx.new(&mod_ir, true, features.baseline(mod_ir.target));
-    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, unit.an, false);
+    let CompiledUnit.{ words: _, an: u_an, frame: _ } = unit;
+    let mut g = cg.Cg.with_analysis(&mod_ir, &cx, 0, u_an, false);
     g.cur_blk = 2u32;
     let h_g = (1u32 << 11u32) | (1u32 << 12u32) | (1u32 << 13u32);
     let h_f = (1u32 << 21u32) | (1u32 << 22u32) | (1u32 << 23u32);
