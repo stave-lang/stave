@@ -21,7 +21,10 @@ fn check_case(au: u64, bu: u64, cu: u64, want: u64, msg: &str) {
     let va = f64x2.load(&aa, 0);
     let vb = f64x2.load(&bb, 0);
     let vc = f64x2.splat(c);
-    let vr = va.fma(vb, vc);
+    let mut vr = f64x2.splat(0.0);
+    emulate {
+        vr = va.fma(vb, vc);
+    }
     debug.assert(b64(vr.extract::<0>()) == want, msg);
     debug.assert(b64(vr.extract::<1>()) == want, msg);
 }
