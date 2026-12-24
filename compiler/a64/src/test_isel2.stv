@@ -28,7 +28,8 @@ fn join_ir(src: &[&str]) -> model.Module {
     }
     let ld = read.read(buf.as_slice());
     debug.assert(ld.ok(), "test ir must parse cleanly");
-    return ld.m;
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
 }
 
 fn emit_snap(m: &model.Module, fn_idx: u32, rel: bool) -> Snap {
@@ -72,7 +73,7 @@ fn first_back_branch(ws: &[u32]) -> (usize, usize) {
             let imm26 = w & 0x03ff_ffffu32;
             if (imm26 & 0x0200_0000u32) != 0u32 {
                 let d = ((imm26 | 0xfc00_0000u32) as% i32) as i64;
-                let t = (i as i64) + d;
+                let t = (i as% i64) + d;
                 if t >= 0 { return (t as usize, i); }
             }
         }
@@ -80,7 +81,7 @@ fn first_back_branch(ws: &[u32]) -> (usize, usize) {
             let imm19 = (w >> 5) & 0x0007_ffffu32;
             if (imm19 & 0x0004_0000u32) != 0u32 {
                 let d = ((imm19 | 0xfff8_0000u32) as% i32) as i64;
-                let t = (i as i64) + d;
+                let t = (i as% i64) + d;
                 if t >= 0 { return (t as usize, i); }
             }
         }
@@ -90,8 +91,8 @@ fn first_back_branch(ws: &[u32]) -> (usize, usize) {
 }
 
 fn adrp_relocs_in(rs: &[asm.Reloc], sym: u32, lo_word: usize, hi_word: usize) -> usize {
-    let lo_b = (lo_word * 4) as u32;
-    let hi_b = (hi_word * 4) as u32;
+    let lo_b = (lo_word * 4) as% u32;
+    let hi_b = (hi_word * 4) as% u32;
     let mut n: usize = 0;
     for r in rs {
         let is_adrp = match r.kind {
@@ -111,7 +112,6 @@ fn is_vec_sz(got: Option<inst.VecSize>, tag: u8) -> bool {
             inst.VecSize.S => tag == 4u8,
             inst.VecSize.D => tag == 8u8,
             inst.VecSize.Q => tag == 16u8,
-            _ => false,
         },
         Option.None => tag == 0u8,
     };
