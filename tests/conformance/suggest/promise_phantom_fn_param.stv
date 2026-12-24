@@ -1,0 +1,103 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+pub type Cb = fn(u32) -> u32;
+
+pub view struct Holder {
+    pub cb: Cb,
+}
+
+pub view struct Phantom<F: view> {
+    pub x: u32,
+}
+
+pub view struct Pair<A: view, B: view> {
+    pub a: A,
+}
+
+pub view struct Wrap<T: view> {
+    pub val: T,
+}
+
+pub view struct Outer<X: view, Y: view> {
+    pub inner: Pair<Y, X>,
+}
+
+pub view struct RecPhantom<T: view> {
+    pub next: *mut RecPhantom<T>,
+    pub x: u32,
+}
+
+pub view struct RecUsed<T: view> {
+    pub next: *mut RecUsed<T>,
+    pub val: T,
+}
+
+pub view struct Swap<A: view, B: view> {
+    pub next: *mut Swap<B, A>,
+    pub val: A,
+}
+
+pub view enum PhantomEnum<T: view> {
+    Empty,
+    Num(u32),
+}
+
+pub fn phantom_direct(p: Phantom<fn(u32) -> u32>) -> u32 { //~ SUGGEST E1508
+    return p.x;
+}
+
+pub fn phantom_alias(p: Phantom<Cb>) -> u32 { //~ SUGGEST E1508
+    return p.x;
+}
+
+pub fn phantom_holder(p: Phantom<Holder>) -> u32 { //~ SUGGEST E1508
+    return p.x;
+}
+
+pub fn phantom_nested(p: Phantom<Phantom<Cb>>) -> u32 { //~ SUGGEST E1508
+    return p.x;
+}
+
+pub fn phantom_enum(e: PhantomEnum<Cb>) -> u32 { //~ SUGGEST E1508
+    return 0;
+}
+
+pub fn pair_phantom_second(p: Pair<u32, Cb>) -> u32 { //~ SUGGEST E1508
+    return p.a;
+}
+
+pub fn pair_used_first(p: Pair<Cb, u32>) -> u32 {
+    return 0;
+}
+
+pub fn outer_phantom_first(o: Outer<Cb, u32>) -> u32 { //~ SUGGEST E1508
+    return o.inner.a;
+}
+
+pub fn outer_used_second(o: Outer<u32, Cb>) -> u32 {
+    return 0;
+}
+
+pub fn rec_phantom(n: &RecPhantom<Cb>) -> u32 { //~ SUGGEST E1508
+    return n.x;
+}
+
+pub fn rec_used(n: &RecUsed<Cb>) -> u32 {
+    return 0;
+}
+
+pub fn swap_used(n: &Swap<u32, Cb>) -> u32 {
+    return 0;
+}
+
+pub fn wrap_phantom(w: Wrap<Phantom<Cb>>) -> u32 { //~ SUGGEST E1508
+    return w.val.x;
+}
+
+pub fn wrap_cb(w: Wrap<Cb>) -> u32 {
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}
