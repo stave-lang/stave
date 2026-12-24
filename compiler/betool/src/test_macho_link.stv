@@ -1,0 +1,86 @@
+import cmd_link;
+import obj.image;
+import obj.macho;
+import obj.objin;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+fn make_args(items: &[&str]) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.with_capacity(items.len());
+    for i in 0..items.len() {
+        let mut s = string.String.new();
+        s.push_str(items[i]);
+        v.push(s);
+    }
+    return v;
+}
+
+test fn parse_args_accepts_both_macho_orders_and_preserves_existing() {
+    let a1 = make_args(&["betool", "link", "in.objin", "-o", "out.o"]);
+    let p1 = cmd_link.parse_args(a1.as_slice()).unwrap();
+    debug.assert(p1.input == 2 && p1.output == 4 && p1.mode == cmd_link.OUT_ELF, "elf");
+
+    let a2 = make_args(&["betool", "link", "in.objin", "-o", "out.o", "--object"]);
+    let p2 = cmd_link.parse_args(a2.as_slice()).unwrap();
+    debug.assert(p2.input == 2 && p2.output == 4 && p2.mode == cmd_link.OUT_OBJECT, "object");
+
+    let a3 = make_args(&["betool", "link", "in.objin", "-o", "out.a", "--archive"]);
+    let p3 = cmd_link.parse_args(a3.as_slice()).unwrap();
+    debug.assert(p3.input == 2 && p3.output == 4 && p3.mode == cmd_link.OUT_ARCHIVE, "archive");
+
+    let a4 = make_args(&["betool", "link", "in.objin", "-o", "out.o", "--format", "macho"]);
+    let p4 = cmd_link.parse_args(a4.as_slice()).unwrap();
+    debug.assert(p4.input == 2 && p4.output == 4 && p4.mode == cmd_link.OUT_MACHO, "macho after -o");
+
+    let a5 = make_args(&["betool", "link", "in.objin", "--format", "macho", "-o", "out.o"]);
+    let p5 = cmd_link.parse_args(a5.as_slice()).unwrap();
+    debug.assert(p5.input == 2 && p5.output == 6 && p5.mode == cmd_link.OUT_MACHO, "macho before -o");
+
+    let b1 = make_args(&["betool", "link", "in.objin", "-o", "out.o", "--format", "unknown"]);
+    debug.assert(cmd_link.parse_args(b1.as_slice()).is_none(), "unknown format");
+
+    let b2 = make_args(&["betool", "link", "in.objin", "--format", "macho", "out.o"]);
+    debug.assert(cmd_link.parse_args(b2.as_slice()).is_none(), "missing -o");
+
+    let b3 = make_args(&["betool", "link", "in.objin", "-o", "out.o", "--format"]);
+    debug.assert(cmd_link.parse_args(b3.as_slice()).is_none(), "missing format value");
+}
+
+test fn macho_link_command_writes_plain_mode_file_and_refuses_x86() {
+    let stamp = time.now_ns();
+    let d = f"/tmp/stave-betool-macho-{stamp}";
+    io.create_dir_all(d.as_str()).unwrap();
+    let in_ok = f"{d}/ok.objin";
+    let in_bad = f"{d}/bad.objin";
+    let out_ok = f"{d}/ok.o";
+    let out_bad = f"{d}/bad.o";
+
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let f = img.declare(mem.str_bytes("entry"));
+    let ret = [0xc0u8, 0x03, 0x5f, 0xd6];
+    debug.assert(img.define_func(f, &ret) == image.DEF_OK && img.set_export(f), "define entry");
+    let expected = macho.link_object(&img).unwrap();
+    io.write_file(in_ok.as_str(), objin.write(&img).as_slice()).unwrap();
+
+    let x86 = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    io.write_file(in_bad.as_str(), objin.write(&x86).as_slice()).unwrap();
+
+    let ok_args = make_args(&["betool", "link", in_ok.as_str(), "-o", out_ok.as_str(), "--format", "macho"]);
+    debug.assert(cmd_link.run(ok_args.as_slice()) == 0, "exit 0");
+    let m = io.metadata(out_ok.as_str()).unwrap();
+    debug.assert(m.perm == 0x1A4, "mode 0644");
+    debug.assert(io.read_file(out_ok.as_str()).unwrap().as_slice().eq(expected.as_slice()), "bytes match");
+
+    let bad_args = make_args(&["betool", "link", in_bad.as_str(), "--format", "macho", "-o", out_bad.as_str()]);
+    debug.assert(cmd_link.run(bad_args.as_slice()) == 1, "exit 1 on x86");
+    debug.assert(io.metadata(out_bad.as_str()).is_err(), "no output on refusal");
+
+    let _ = io.remove_file(in_ok.as_str());
+    let _ = io.remove_file(in_bad.as_str());
+    let _ = io.remove_file(out_ok.as_str());
+    let _ = io.remove_dir(d.as_str());
+}
