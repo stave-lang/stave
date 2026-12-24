@@ -59,7 +59,7 @@ One column per kernel, the wall time of the whole process (median of `--runs`), 
 | gcc -O2 | `gcc -std=c99 -march=x86-64-v3 -ffp-contract=off -O2`: the comparison |
 | gcc -O3, clang -O2 | the same flags, for information |
 
-A cell reads `not built` when stage0 stops on that kernel with "not implemented yet" (the
+A cell reads `not built` when `stave` stops on that kernel with "not implemented yet" (the
 report lists the message), and `cannot run` when the CPU lacks the target's features. After the
 table, a second table says for each twin whether gcc's `-fopt-info-vec-optimized` reports a
 vectorized loop inside the kernel's functions, at `-O2` and at `-O3`.
@@ -68,7 +68,7 @@ vectorized loop inside the kernel's functions, at `-O2` and at `-O3`.
 
 - A debug build keeps every vector value in a stack slot between operations: each vector op
   loads its operands from memory and stores its result. A release build keeps vectors in
-  registers, but stage0 has no loop optimizer: bounds checks, slice addresses, and other
+  registers, but `stave` has no loop optimizer: bounds checks, slice addresses, and other
   loop-invariant work stay inside the loops.
 - `compress` (`filter`) runs lane by lane on the stack copy of the vector.
 - `histogram` uses gather and scatter, which lower to scalar loops on x86_64-linux (both) and
