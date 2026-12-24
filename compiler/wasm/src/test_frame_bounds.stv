@@ -4,6 +4,7 @@ import leb;
 import module;
 import test_wasm;
 import be.layout;
+import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.read;
 import ir.vtypes;
@@ -154,7 +155,7 @@ fn count_op(code: &[u8], want: u8) -> usize {
                 p = p + 1;
             } else if sub == 0x0c || sub == 0x0d {
                 p = p + 16;
-            } else if sub >= 0x15 && sub <= 0x34 {
+            } else if sub >= 0x15 && sub <= 0x22 {
                 p = p + 1;
             }
         }
@@ -392,10 +393,10 @@ test fn zst_large_array_u32_idx_emits() {
         "  ret 1",
         "}",
     ];
-    let w32 = emit_ir(&lines, 7, false);
-    debug.assert(w32.is_ok(), "zst large array u32 index emits on wasm32");
-    let wsimd = emit_ir(&lines, 8, false);
-    debug.assert(wsimd.is_ok(), "zst large array u32 index emits on wasm32+simd128");
+    let w32 = emit_ir(&lines, 7, false).unwrap();
+    debug.assert(count_op(find_body(w32.as_slice(), "app.get_val").as_slice(), isel.OP_I64_GE_U) == 1, "zst large array keeps i64 bounds check on wasm32");
+    let wsimd = emit_ir(&lines, 8, false).unwrap();
+    debug.assert(count_op(find_body(wsimd.as_slice(), "app.get_val").as_slice(), isel.OP_I64_GE_U) == 1, "zst large array keeps i64 bounds check on wasm32+simd128");
 }
 
 test fn oversized_slot_refused_without_truncation() {
@@ -508,4 +509,154 @@ test fn stackified_min_num_max_num_emit_typed_if() {
     debug.assert(test_wasm.has_bytes(b32.as_slice(), &[isel.OP_IF, abi.VT_F32]), "f32 min_num/max_num uses typed f32 if");
     let b64 = find_body(wasm.as_slice(), "app.mix64");
     debug.assert(test_wasm.has_bytes(b64.as_slice(), &[isel.OP_IF, abi.VT_F64]), "f64 min_num/max_num uses typed f64 if");
+}
+
+test fn start_sret_params_refusal_paths() {
+    let r_non_pow2 = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 64u32, al: 48u32 };
+    debug.assert(module.start_sret_params(r_non_pow2).is_err(), "non-power-of-two align refused");
+    let r_al_over = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 64u32, al: 0x8000_0000u32 };
+    debug.assert(module.start_sret_params(r_al_over).is_err(), "align above MAX_FRAME_BYTES refused");
+    let r_pad_over = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 0x7fff_ffc0u32, al: 64u32 };
+    debug.assert(module.start_sret_params(r_pad_over).is_err(), "size plus over-align pad above MAX_FRAME_BYTES refused");
+    let r_plain_over = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 0x7fff_fff1u32, al: 16u32 };
+    debug.assert(module.start_sret_params(r_plain_over).is_err(), "aligned size above MAX_FRAME_BYTES refused");
+    let r_over_ok = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 0x7fff_ffb0u32, al: 64u32 };
+    match module.start_sret_params(r_over_ok) {
+        Result.Ok((ov, sz, need, mask)) => {
+            debug.assert(ov && sz == 0x7fff_ffb0u32 && need == 0x7fff_ffefu32 && mask == 0xffff_ffc0u32, "over-aligned exact boundary accepted");
+        }
+        Result.Err(_) => {
+            debug.assert(false, "over-aligned exact boundary accepted");
+        }
+    }
+    let r_plain_ok = abi.ValRepr.{ kind: abi.RK_MEM, vt: abi.VT_I64, size: 0x7fff_ffe1u32, al: 16u32 };
+    match module.start_sret_params(r_plain_ok) {
+        Result.Ok((ov, sz, need, mask)) => {
+            debug.assert(!ov && sz == 0x7fff_fff0u32 && need == 0x7fff_fff0u32 && mask == 0u32, "plain aligned exact boundary accepted");
+        }
+        Result.Err(_) => {
+            debug.assert(false, "plain aligned exact boundary accepted");
+        }
+    }
+}
+
+test fn main_sret_marks_fn_site_live() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 int u 32",
+        "type t3 slice t0",
+        "type t4 ref t3",
+        "type t5 array t0 4",
+        "type t6 ptr mut t5",
+        "static 0 t5 app.BUF",
+        "fn @0 runtime.panic.trap(t2, t2) known {",
+        "b0(%0: t2, %1: t2):",
+        "  unreachable",
+        "}",
+        "fn @1 app.main() -> t4 {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t6 0",
+        "  %1 = cast t1 %0",
+        "  %2 = slice.make t4 %1 4",
+        "  ret %2",
+        "}",
+    ];
+    let src = test_wasm.ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "fat main IR parses");
+    ld.m.target = 7;
+    ld.m.main = 1;
+    ld.m.site_file.push_row(mem.str_bytes("main_sret.stv"));
+    ld.m.site_line.push(12);
+    ld.m.site_col.push(1);
+    ld.m.site_fn.push_row(mem.str_bytes("app.main"));
+    while ld.m.fn_site.len() <= 1 { ld.m.fn_site.push(model.NONE); }
+    ld.m.fn_site.as_mut_slice()[1] = 0;
+    let mut opts = module.default_opts();
+    opts.emit_site_table = true;
+    opts.check_target = false;
+    opts.emit_names = true;
+    let mut wasm = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts, &mut wasm).is_ok(), "fat main emits");
+    let sb = find_body(wasm.as_slice(), "_start");
+    debug.assert(test_wasm.has_bytes(sb.as_slice(), &[isel.OP_I32_CONST, isel.PK_STACK_OVERFLOW as% u8, isel.OP_I32_CONST, 0, isel.OP_CALL]), "_start passes live main fn_site");
+    debug.assert(count_op(sb.as_slice(), isel.OP_UNREACHABLE) == 1, "_start traps after reporting StackOverflow");
+    debug.assert(test_wasm.has_bytes(wasm.as_slice(), mem.str_bytes("main_sret.stv")), "main fn_site emitted in site table");
+}
+
+test fn mem_intrinsic_len_guards_report_bounds_trap() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 ptr const t0",
+        "type t3 int u size",
+        "type t4 int u 32",
+        "type t5 array t0 16",
+        "type t6 ptr mut t5",
+        "static 0 t5 app.BUF",
+        "fn @0 runtime.panic.trap(t4, t4) known {",
+        "b0(%0: t4, %1: t4):",
+        "  unreachable",
+        "}",
+        "fn @1 app.fill_const_hi() symbol \"fill_const_hi\" {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t6 0",
+        "  %1 = cast t1 %0",
+        "  intrinsic.fill_bytes () %1 66 4294967296",
+        "  ret",
+        "}",
+        "fn @2 app.fill_dyn(t3) symbol \"fill_dyn\" {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.static_addr t6 0",
+        "  %2 = cast t1 %1",
+        "  intrinsic.fill_bytes () %2 66 %0",
+        "  ret",
+        "}",
+        "fn @3 app.zero_dyn(t3) symbol \"zero_dyn\" {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.static_addr t6 0",
+        "  %2 = cast t1 %1",
+        "  intrinsic.zero_bytes () %2 %0",
+        "  ret",
+        "}",
+        "fn @4 app.copy_const_hi() symbol \"copy_const_hi\" {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t6 0",
+        "  %1 = cast t1 %0",
+        "  %2 = cast t2 %0",
+        "  intrinsic.copy_bytes () %1 %2 4294967297",
+        "  ret",
+        "}",
+    ];
+    let src = test_wasm.ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "mem intrinsic trap IR parses");
+    ld.m.target = 8;
+    ld.m.site_file.push_row(mem.str_bytes("intr_bounds.stv"));
+    ld.m.site_line.push(5);
+    ld.m.site_col.push(3);
+    ld.m.site_fn.push_row(mem.str_bytes("app.fill_const_hi"));
+    for i in 0..ld.m.ins_op.len() {
+        while ld.m.ins_site.len() <= i { ld.m.ins_site.push(model.NONE); }
+        if ld.m.ins_op.as_slice()[i] == tk.IR_T_INTR {
+            ld.m.ins_site.as_mut_slice()[i] = 0;
+        }
+    }
+    let mut opts = module.default_opts();
+    opts.emit_site_table = true;
+    opts.check_target = false;
+    opts.emit_names = true;
+    let mut wasm = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts, &mut wasm).is_ok(), "mem intrinsic trap IR emits");
+    let trap_seq: [u8; 5] = [isel.OP_I32_CONST, isel.PK_BOUNDS as% u8, isel.OP_I32_CONST, 0, isel.OP_CALL];
+    let fc = find_body(wasm.as_slice(), "app.fill_const_hi");
+    debug.assert(test_wasm.has_bytes(fc.as_slice(), &trap_seq) && count_op(fc.as_slice(), isel.OP_UNREACHABLE) == 1, "fill_bytes const overflow reports PK_BOUNDS");
+    let cc = find_body(wasm.as_slice(), "app.copy_const_hi");
+    debug.assert(test_wasm.has_bytes(cc.as_slice(), &trap_seq) && count_op(cc.as_slice(), isel.OP_UNREACHABLE) == 1, "copy_bytes const overflow reports PK_BOUNDS");
+    let fd = find_body(wasm.as_slice(), "app.fill_dyn");
+    debug.assert(test_wasm.has_bytes(fd.as_slice(), &trap_seq) && count_op(fd.as_slice(), isel.OP_UNREACHABLE) == 1, "fill_bytes dynamic overflow reports PK_BOUNDS");
+    let zd = find_body(wasm.as_slice(), "app.zero_dyn");
+    debug.assert(test_wasm.has_bytes(zd.as_slice(), &trap_seq) && count_op(zd.as_slice(), isel.OP_UNREACHABLE) == 1, "zero_bytes dynamic overflow reports PK_BOUNDS");
+    debug.assert(test_wasm.has_bytes(wasm.as_slice(), mem.str_bytes("intr_bounds.stv")), "mem intrinsic site marked live in site table");
 }

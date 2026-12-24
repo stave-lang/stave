@@ -4918,7 +4918,7 @@ fn push_checked_mem_len32(cx: &mut Cx, len_o: usize) {
     if cx.m.opnd_kind.as_slice()[len_o] == model.O_CONST {
         let (_, khi, klo) = cx.int_const(len_o);
         if khi != 0 || klo > 0xffff_ffffu64 {
-            cx.op(OP_UNREACHABLE);
+            cx.emit_trap(PK_BOUNDS);
             cx.i32_const(0);
             return;
         }
@@ -4940,9 +4940,7 @@ fn push_checked_mem_len32(cx: &mut Cx, len_o: usize) {
     cx.op(OP_I64_SHR_U);
     cx.i64_const(0);
     cx.op(OP_I64_NE);
-    cx.begin_block(OP_IF);
-    cx.op(OP_UNREACHABLE);
-    cx.end_block();
+    cx.trap_if_nz(PK_BOUNDS);
     cx.local_get(l64);
     cx.op(OP_I32_WRAP_I64);
 }

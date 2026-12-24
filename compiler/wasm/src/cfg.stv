@@ -218,7 +218,6 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
             return Result.Err(cx.take_err());
         }
         let aligned = ((fsz64 + 15u64) / 16u64 * 16u64) as% u32;
-        let align_mask = (0u32 -% cx.frame_align) as% i32;
         let body_bytes = mem.replace(&mut cx.out, vec.Vec::<u8>.new());
         let epi_offs = mem.replace(&mut cx.epilogue_offs, vec.Vec::<usize>.new());
         let use_so_report = cx.env.trap_func != NONE && cx.env.panic_stack_top > cx.env.stack_guard && !cx.is_panic_fn();
@@ -260,6 +259,7 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
         cx.op(isel.OP_UNREACHABLE);
         cx.end_block();
         if over_aligned {
+            let align_mask = (0u32 -% cx.frame_align) as% i32;
             cx.local_get(cx.saved_sp_local);
             cx.i32_const(cx.frame_size as% i32);
             cx.op(isel.OP_I32_SUB);

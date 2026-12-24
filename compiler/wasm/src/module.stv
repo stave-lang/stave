@@ -166,6 +166,13 @@ fn ins_may_trap(m: &model.Module, i: usize) -> bool {
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER || op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_CHECKED_MUL || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR {
         return true;
     }
+    if op == tk.IR_T_INTR {
+        let iid = m.ins_intr.as_slice()[i] as usize;
+        if iid < m.intr.rows() {
+            let nm = m.intr.row(iid);
+            return nm.eq(mem.str_bytes("copy_bytes")) || nm.eq(mem.str_bytes("zero_bytes")) || nm.eq(mem.str_bytes("fill_bytes"));
+        }
+    }
     return false;
 }
 
@@ -1422,7 +1429,7 @@ fn emit_fmod_body(is64: bool, out: &mut vec.Vec<u8>) {
     out.extend_from_slice(g.out.as_slice());
 }
 
-fn start_sret_params(r: abi.ValRepr) -> Result<(bool, u32, u32, u32), vec.Vec<u8>> {
+pub fn start_sret_params(r: abi.ValRepr) -> Result<(bool, u32, u32, u32), vec.Vec<u8>> {
     let al: u32 = if r.al > 16 then r.al else 16;
     if (al & (al - 1)) != 0 || (al as u64) > isel.MAX_FRAME_BYTES {
         let mut msg = vec.Vec::<u8>.new();
