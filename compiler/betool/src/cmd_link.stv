@@ -79,12 +79,9 @@ pub fn link_archive(img: &image.Image, path: &[u8]) -> Result<vec.Vec<u8>, vec.V
 }
 
 pub fn run(args: &[string.String]) -> i32 {
-    let parsed = match parse_args(args) {
-        Option.Some(p) => p,
-        Option.None => {
-            io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format macho]\n");
-            return 2;
-        }
+    let Option.Some(parsed) = parse_args(args) else {
+        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive | --format macho]\n");
+        return 2;
     };
     let mut src = vec.Vec::<u8>.new();
     if !cmd_objin.read_input(&args[parsed.input], &mut src) { return 2; }
