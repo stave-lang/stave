@@ -462,6 +462,13 @@ pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<
                 if s < n_sites { live_site.as_mut_slice()[s] = true; }
             }
         }
+        if m.main != NONE && (m.main as usize) < nf && !in_panic_fn.as_slice()[m.main as usize] && (m.main as usize) < m.fn_site.len() {
+            let mr = abi.repr_cached(reprs.as_slice(), m.fn_ret.as_slice()[m.main as usize]);
+            if mr.kind == abi.RK_FAT || mr.kind == abi.RK_MEM {
+                let s = m.fn_site.as_slice()[m.main as usize] as usize;
+                if s < n_sites { live_site.as_mut_slice()[s] = true; }
+            }
+        }
     }
 
     // Build static data segment starting at `opts.stack_top` (default 0x10_1000).
@@ -781,7 +788,10 @@ pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<
     if has_start {
         final_def_sigs.push(start_sig);
         body_buf.clear();
-        emit_start_body(m, &l, &env, entry_wasm_fn, m.main, &mut body_buf);
+        match emit_start_body(m, &l, &env, entry_wasm_fn, m.main, &mut body_buf) {
+            Result.Ok(()) => {}
+            Result.Err(e) => { return Result.Err(e); }
+        }
         bodies.push_row(body_buf.as_slice());
     }
 
@@ -1412,48 +1422,167 @@ fn emit_fmod_body(is64: bool, out: &mut vec.Vec<u8>) {
     out.extend_from_slice(g.out.as_slice());
 }
 
-fn emit_start_body(m: &model.Module, l: &layout.Layouts, env: &isel.ModEnv, entry_wasm_fn: u32, main_fn: u32, out: &mut vec.Vec<u8>) {
-    leb.push_u32(out, 0);
-    if entry_wasm_fn != NONE {
-        let ew = env.func_idx[entry_wasm_fn as usize];
+fn start_sret_params(r: abi.ValRepr) -> Result<(bool, u32, u32, u32), vec.Vec<u8>> {
+    let al: u32 = if r.al > 16 then r.al else 16;
+    if (al & (al - 1)) != 0 || (al as u64) > isel.MAX_FRAME_BYTES {
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "_start sret alignment unsupported or exceeds 32-bit address space");
+        return Result.Err(msg);
+    }
+    if al > 16 {
+        let sz64 = r.size as u64;
+        let pad64 = (al as u64) - 1u64;
+        if sz64 > isel.MAX_FRAME_BYTES || pad64 > isel.MAX_FRAME_BYTES - sz64 {
+            let mut msg = vec.Vec::<u8>.new();
+            bytes.push_str(&mut msg, "_start sret buffer exceeds 32-bit address space");
+            return Result.Err(msg);
+        }
+        return Result.Ok((true, sz64 as% u32, (sz64 + pad64) as% u32, 0u32 -% al));
+    }
+    let aligned64 = ((r.size as u64) + 15u64) / 16u64 * 16u64;
+    if aligned64 > isel.MAX_FRAME_BYTES {
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "_start sret buffer exceeds 32-bit address space");
+        return Result.Err(msg);
+    }
+    return Result.Ok((false, aligned64 as% u32, aligned64 as% u32, 0u32));
+}
+
+fn emit_start_sret_call(m: &model.Module, env: &isel.ModEnv, fn_id: u32, r: abi.ValRepr, report_so: bool, saved_sp_local: u32, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let (over_aligned, sz, need, align_mask) = start_sret_params(r)?;
+    let use_so_report = report_so && env.trap_func != NONE && env.panic_stack_top > env.stack_guard && !((fn_id as usize) < env.in_panic_fn.len() && env.in_panic_fn[fn_id as usize]);
+    let eff_guard = if use_so_report then env.panic_stack_top else env.stack_guard;
+    if over_aligned {
+        out.push(isel.OP_GLOBAL_GET);
+        leb.push_u32(out, 0);
+        out.push(isel.OP_LOCAL_TEE);
+        leb.push_u32(out, saved_sp_local);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, eff_guard as% i32);
+        out.push(isel.OP_I32_LT_U);
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, saved_sp_local);
+    } else {
+        out.push(isel.OP_GLOBAL_GET);
+        leb.push_u32(out, 0);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, eff_guard as% i32);
+        out.push(isel.OP_I32_LT_U);
+        out.push(isel.OP_GLOBAL_GET);
+        leb.push_u32(out, 0);
+    }
+    out.push(isel.OP_I32_CONST);
+    leb.push_i32(out, eff_guard as% i32);
+    out.push(isel.OP_I32_SUB);
+    out.push(isel.OP_I32_CONST);
+    leb.push_i32(out, need as% i32);
+    out.push(isel.OP_I32_LT_U);
+    out.push(isel.OP_I32_OR);
+    out.push(isel.OP_IF);
+    out.push(abi.VT_VOID);
+    if use_so_report {
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, env.panic_stack_top as% i32);
+        out.push(isel.OP_GLOBAL_SET);
+        leb.push_u32(out, 0);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, isel.PK_STACK_OVERFLOW as% i32);
+        let s = if (fn_id as usize) < m.fn_site.len() then m.fn_site.as_slice()[fn_id as usize] else NONE;
+        let site_arg: i32 = if env.emit_site_table && s != NONE && (s as usize) < m.site_line.len() then (s as% i32) else -1i32;
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, site_arg);
         out.push(isel.OP_CALL);
-        leb.push_u32(out, ew);
+        leb.push_u32(out, env.trap_func);
+    }
+    out.push(isel.OP_UNREACHABLE);
+    out.push(isel.OP_END);
+    if over_aligned {
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, saved_sp_local);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, sz as% i32);
+        out.push(isel.OP_I32_SUB);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, align_mask as% i32);
+        out.push(isel.OP_I32_AND);
+        out.push(isel.OP_GLOBAL_SET);
+        leb.push_u32(out, 0);
+    } else {
+        out.push(isel.OP_GLOBAL_GET);
+        leb.push_u32(out, 0);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, sz as% i32);
+        out.push(isel.OP_I32_SUB);
+        out.push(isel.OP_GLOBAL_SET);
+        leb.push_u32(out, 0);
+    }
+    out.push(isel.OP_GLOBAL_GET);
+    leb.push_u32(out, 0);
+    out.push(isel.OP_I64_EXTEND_I32_U);
+    out.push(isel.OP_CALL);
+    leb.push_u32(out, env.func_idx[fn_id as usize]);
+    if over_aligned {
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, saved_sp_local);
+        out.push(isel.OP_GLOBAL_SET);
+        leb.push_u32(out, 0);
+    } else {
+        out.push(isel.OP_GLOBAL_GET);
+        leb.push_u32(out, 0);
+        out.push(isel.OP_I32_CONST);
+        leb.push_i32(out, sz as% i32);
+        out.push(isel.OP_I32_ADD);
+        out.push(isel.OP_GLOBAL_SET);
+        leb.push_u32(out, 0);
+    }
+    return Result.Ok(());
+}
+
+fn emit_start_body(m: &model.Module, l: &layout.Layouts, env: &isel.ModEnv, entry_wasm_fn: u32, main_fn: u32, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut need_saved_sp = false;
+    if entry_wasm_fn != NONE {
         let er = abi.repr_cached(env.reprs, m.fn_ret.as_slice()[entry_wasm_fn as usize]);
-        if er.kind != abi.RK_ZERO && er.kind != abi.RK_FAT && er.kind != abi.RK_MEM {
-            out.push(isel.OP_DROP);
+        if (er.kind == abi.RK_FAT || er.kind == abi.RK_MEM) && er.al > 16 {
+            need_saved_sp = true;
+        }
+    }
+    if main_fn != NONE && (main_fn as usize) < m.fns() {
+        let mr = abi.repr_cached(env.reprs, m.fn_ret.as_slice()[main_fn as usize]);
+        if (mr.kind == abi.RK_FAT || mr.kind == abi.RK_MEM) && mr.al > 16 {
+            need_saved_sp = true;
+        }
+    }
+    if need_saved_sp {
+        leb.push_u32(out, 1);
+        leb.push_u32(out, 1);
+        out.push(abi.VT_I32);
+    } else {
+        leb.push_u32(out, 0);
+    }
+    if entry_wasm_fn != NONE {
+        let er = abi.repr_cached(env.reprs, m.fn_ret.as_slice()[entry_wasm_fn as usize]);
+        if er.kind == abi.RK_FAT || er.kind == abi.RK_MEM {
+            emit_start_sret_call(m, env, entry_wasm_fn, er, false, 0, out)?;
+        } else {
+            let ew = env.func_idx[entry_wasm_fn as usize];
+            out.push(isel.OP_CALL);
+            leb.push_u32(out, ew);
+            if er.kind != abi.RK_ZERO {
+                out.push(isel.OP_DROP);
+            }
         }
         if m.types.tag_of(m.fn_ret.as_slice()[entry_wasm_fn as usize]) == types.TK_NEVER {
             out.push(isel.OP_UNREACHABLE);
             out.push(isel.OP_END);
-            return;
+            return Result.Ok(());
         }
     }
     if main_fn != NONE && (main_fn as usize) < m.fns() {
-        let mf = env.func_idx[main_fn as usize];
         let mr = abi.repr_cached(env.reprs, m.fn_ret.as_slice()[main_fn as usize]);
         if mr.kind == abi.RK_FAT || mr.kind == abi.RK_MEM {
-            // Allocate temporary sret buffer on the shadow stack.
-            let sz = align_up_u32(mr.size, 16);
-            out.push(isel.OP_GLOBAL_GET);
-            leb.push_u32(out, 0);
-            out.push(isel.OP_I32_CONST);
-            leb.push_i32(out, sz as% i32);
-            out.push(isel.OP_I32_SUB);
-            out.push(isel.OP_GLOBAL_SET);
-            leb.push_u32(out, 0);
-            out.push(isel.OP_GLOBAL_GET);
-            leb.push_u32(out, 0);
-            out.push(isel.OP_I64_EXTEND_I32_U);
-            out.push(isel.OP_CALL);
-            leb.push_u32(out, mf);
-            out.push(isel.OP_GLOBAL_GET);
-            leb.push_u32(out, 0);
-            out.push(isel.OP_I32_CONST);
-            leb.push_i32(out, sz as% i32);
-            out.push(isel.OP_I32_ADD);
-            out.push(isel.OP_GLOBAL_SET);
-            leb.push_u32(out, 0);
+            emit_start_sret_call(m, env, main_fn, mr, true, 0, out)?;
         } else {
+            let mf = env.func_idx[main_fn as usize];
             out.push(isel.OP_CALL);
             leb.push_u32(out, mf);
             if mr.kind != abi.RK_ZERO {
@@ -1462,4 +1591,5 @@ fn emit_start_body(m: &model.Module, l: &layout.Layouts, env: &isel.ModEnv, entr
         }
     }
     out.push(isel.OP_END);
+    return Result.Ok(());
 }

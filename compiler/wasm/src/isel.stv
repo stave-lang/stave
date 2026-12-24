@@ -26,6 +26,7 @@ pub const PK_BOUNDS: u32 = 0;
 pub const PK_OVERFLOW: u32 = 1;
 pub const PK_DIV_BY_ZERO: u32 = 2;
 pub const PK_STACK_OVERFLOW: u32 = 5;
+pub const MAX_FRAME_BYTES: u64 = 0x7fff_fff0;
 
 // WebAssembly opcodes.
 pub const OP_UNREACHABLE: u8 = 0x00;
@@ -280,6 +281,7 @@ pub view struct Cx {
     pub frame_align: u32,
     pub frame_used: bool,
     pub sp32_local: u32,
+    pub saved_sp_local: u32,
     pub fp64_local: u32,
     pub pc_local: u32,
     pub sret_scratch_off: u32,
@@ -363,6 +365,7 @@ impl Cx {
             frame_align: 16,
             frame_used: false,
             sp32_local: NONE,
+            saved_sp_local: NONE,
             fp64_local: NONE,
             pc_local: NONE,
             sret_scratch_off: NONE,
@@ -520,14 +523,44 @@ impl Cx {
         return idx;
     }
 
-    // Allocates `size` bytes aligned to `al` in the function's shadow stack frame.
+    pub fn alloc_frame64(&mut self, size: u64, al: u64) -> u32 {
+        let a = if al < 1 then 1u64 else al;
+        let sz = if size < 1 then 1u64 else size;
+        if a > MAX_FRAME_BYTES || (a & (a - 1)) != 0 {
+            self.fail("stack frame alignment unsupported or exceeds 32-bit address space");
+            return 0;
+        }
+        if sz > MAX_FRAME_BYTES {
+            self.fail("stack frame slot exceeds 32-bit address space");
+            return 0;
+        }
+        let cur = self.frame_size as u64;
+        let rem = cur % a;
+        let pad = if rem == 0 then 0u64 else a - rem;
+        if pad > MAX_FRAME_BYTES - cur {
+            self.fail("stack frame exceeds 32-bit address space");
+            return 0;
+        }
+        let off = cur + pad;
+        if sz > MAX_FRAME_BYTES - off {
+            self.fail("stack frame exceeds 32-bit address space");
+            return 0;
+        }
+        let next = off + sz;
+        let cur_al = self.frame_align as u64;
+        let new_al = if a > cur_al then a else cur_al;
+        let headroom = if new_al > 16 then new_al - 1 else 0u64;
+        if headroom > MAX_FRAME_BYTES - next {
+            self.fail("stack frame exceeds 32-bit address space");
+            return 0;
+        }
+        self.frame_size = next as% u32;
+        self.frame_align = new_al as% u32;
+        return off as% u32;
+    }
+
     pub fn alloc_frame(&mut self, size: u32, al: u32) -> u32 {
-        let a = if al < 1 then 1u32 else al;
-        let sz = if size < 1 then 1u32 else size;
-        let off = (self.frame_size + a - 1) / a * a;
-        self.frame_size = off + sz;
-        if a > self.frame_align { self.frame_align = a; }
-        return off;
+        return self.alloc_frame64(size as u64, al as u64);
     }
 
     pub fn reset_scratch(&mut self) {
@@ -1660,14 +1693,14 @@ fn emit_inline_finish(cx: &mut Cx, i: usize, aux: u32) {
         cx.op(if c.fmt == vtypes.F64 then OP_F64_NEG else OP_F32_NEG);
         return;
     }
-    if vtypes.is_float_math(op) {
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC {
         let c = vtypes.classify(cx.m, ty);
-        let is64 = c.fmt == vtypes.F64;
-        if op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX {
-            emit_float_bin_math_finish(cx, op, is64);
-        } else {
-            emit_float_unary_finish(cx, op, is64);
-        }
+        emit_float_unary_finish(cx, op, c.fmt == vtypes.F64);
+        return;
+    }
+    if op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX {
+        let c = vtypes.classify(cx.m, ty);
+        emit_float_bin_math_finish(cx, op, c.fmt == vtypes.F64);
         return;
     }
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP {
@@ -2136,9 +2169,8 @@ fn emit_float_math(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         cx.store_result(res);
         return;
     }
-    let dst = cx.val_local.as_slice()[res as usize];
-    if dst == NONE { return; }
     let is_min = op == tk.IR_T_KW_MIN_NUM;
+    let res_vt = if is64 then abi.VT_F64 else abi.VT_F32;
     let sa = if is64 then cx.scratch_f64() else cx.scratch_f32();
     let sb = if is64 then cx.scratch_f64() else cx.scratch_f32();
     cx.push_scalar(ol, ty);
@@ -2151,35 +2183,38 @@ fn emit_float_math(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     cx.local_get(sa);
     cx.op(eq_op);
     cx.op(OP_I32_EQZ);
-    cx.begin_block(OP_IF);
+    cx.op(OP_IF);
+    cx.op(res_vt);
+    cx.ctrl_depth = cx.ctrl_depth + 1;
     cx.local_get(sb);
     cx.local_get(sb);
     cx.op(eq_op);
     cx.op(OP_I32_EQZ);
-    cx.begin_block(OP_IF);
+    cx.op(OP_IF);
+    cx.op(res_vt);
+    cx.ctrl_depth = cx.ctrl_depth + 1;
     cx.local_get(sa);
     cx.local_get(sb);
     cx.op(mm_op);
-    cx.local_set(dst);
     cx.emit_else();
     cx.local_get(sb);
-    cx.local_set(dst);
     cx.end_block();
     cx.emit_else();
     cx.local_get(sb);
     cx.local_get(sb);
     cx.op(eq_op);
     cx.op(OP_I32_EQZ);
-    cx.begin_block(OP_IF);
+    cx.op(OP_IF);
+    cx.op(res_vt);
+    cx.ctrl_depth = cx.ctrl_depth + 1;
     cx.local_get(sa);
-    cx.local_set(dst);
     cx.emit_else();
     cx.local_get(sa);
     cx.local_get(sb);
     cx.op(mm_op);
-    cx.local_set(dst);
     cx.end_block();
     cx.end_block();
+    cx.store_result(res);
 }
 
 fn emit_wrap_int_bin_finish(cx: &mut Cx, op: u16, bits: u32, signed: bool) {
@@ -4879,6 +4914,39 @@ fn emit_intr_value_stack(cx: &mut Cx, i: usize, ol: usize) {
     cx.i64_const(0);
 }
 
+fn push_checked_mem_len32(cx: &mut Cx, len_o: usize) {
+    if cx.m.opnd_kind.as_slice()[len_o] == model.O_CONST {
+        let (_, khi, klo) = cx.int_const(len_o);
+        if khi != 0 || klo > 0xffff_ffffu64 {
+            cx.op(OP_UNREACHABLE);
+            cx.i32_const(0);
+            return;
+        }
+        cx.i32_const(klo as% i32);
+        return;
+    }
+    if cx.is_u32_bounded(len_o) {
+        cx.push_i32_idx(len_o);
+        return;
+    }
+    let lt = cx.oty(len_o);
+    let l64 = cx.scratch_i64();
+    cx.push_scalar(len_o, lt);
+    if cx.repr(lt).kind != abi.RK_I64 {
+        cx.op(OP_I64_EXTEND_I32_S);
+    }
+    cx.local_tee(l64);
+    cx.i64_const(32);
+    cx.op(OP_I64_SHR_U);
+    cx.i64_const(0);
+    cx.op(OP_I64_NE);
+    cx.begin_block(OP_IF);
+    cx.op(OP_UNREACHABLE);
+    cx.end_block();
+    cx.local_get(l64);
+    cx.op(OP_I32_WRAP_I64);
+}
+
 fn emit_intrinsic(cx: &mut Cx, i: usize, ol: usize, on: usize, ty: u32, res: u32) {
     let intr_id = cx.m.ins_intr.as_slice()[i] as usize;
     if intr_id >= cx.m.intr.rows() {
@@ -4945,7 +5013,7 @@ fn emit_intrinsic(cx: &mut Cx, i: usize, ol: usize, on: usize, ty: u32, res: u32
             let (_, _, lo) = cx.int_const(ol + 1);
             cx.i32_const(lo as% i32);
         }
-        cx.push_i32_idx(ol + 2);
+        push_checked_mem_len32(cx, ol + 2);
         cx.emit_memory_copy();
         return;
     }
@@ -4962,7 +5030,7 @@ fn emit_intrinsic(cx: &mut Cx, i: usize, ol: usize, on: usize, ty: u32, res: u32
             cx.i32_const(lo as% i32);
         }
         cx.i32_const(0);
-        cx.push_i32_idx(ol + 1);
+        push_checked_mem_len32(cx, ol + 1);
         cx.emit_memory_fill();
         return;
     }
@@ -4985,7 +5053,7 @@ fn emit_intrinsic(cx: &mut Cx, i: usize, ol: usize, on: usize, ty: u32, res: u32
             let (_, _, lo) = cx.int_const(ol + 1);
             cx.i32_const(lo as% i32);
         }
-        cx.push_i32_idx(ol + 2);
+        push_checked_mem_len32(cx, ol + 2);
         cx.emit_memory_fill();
         return;
     }
