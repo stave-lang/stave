@@ -521,6 +521,10 @@ pub view struct Cg {
     pub blk_kf_kind: [u8; 32],
     // RPO index (`an.rpo_of[blk]`) and emission index (`0..an.emit.len()`) of the current block.
     pub cur: u32,
+    pub cur_blk: u32,
+    pub extra_own_g: u32,
+    pub extra_own_f: u32,
+    pub saved_in: vec.Vec<u32>,
     pub at: usize,
     // Release: hinted owned register for the current instruction's result, `NOREG` otherwise.
     pub hint: u8,
@@ -615,6 +619,10 @@ impl Cg {
             blk_kf_hi: [0u64; 32],
             blk_kf_kind: [0u8; 32],
             cur: 0,
+            cur_blk: 0,
+            extra_own_g: 0,
+            extra_own_f: 0,
+            saved_in: col.filled(nv, 0u32),
             at: 0,
             hint: NOREG,
             line_site: NONE,
@@ -1182,6 +1190,14 @@ impl Cg {
         return best;
     }
 
+    fn fp_home_size(k: analysis.Vk) -> inst.VecSize {
+        return match k {
+            analysis.Vk.Fpr(s) => vec_size(s.vsize_code()),
+            analysis.Vk.Mem(abi.Ty.Vec(vt)) => vec_size(vt.home_vsize()),
+            _ => inst.VecSize.D,
+        };
+    }
+
     fn store_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
         if !self.has_home(v) {
             let i = v as usize;
@@ -1193,14 +1209,21 @@ impl Cg {
         }
         let off = self.home(v);
         if fp {
-            let vs = match self.vkind(v) {
-                analysis.Vk.Fpr(s) => vec_size(s.vsize_code()),
-                analysis.Vk.Mem(abi.Ty.Vec(vt)) => vec_size(vt.home_vsize()),
-                _ => inst.VecSize.D,
-            };
-            return self.stf(vs, vr(r), SP, off);
+            return self.stf(Cg.fp_home_size(self.vkind(v)), vr(r), SP, off);
         }
         return self.st(inst.MemSize.X, xr(r), SP, off);
+    }
+
+    pub fn save_reg_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
+        return self.store_home(v, r, fp);
+    }
+
+    pub fn load_reg_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
+        let off = self.home(v);
+        if fp {
+            return self.ldf(Cg.fp_home_size(self.vkind(v)), vr(r), SP, off);
+        }
+        return self.ld(inst.MemSize.X, false, xr(r), SP, off);
     }
 
     fn evict_g(&mut self, r: u8) -> Result<(), Fault> {
@@ -1229,14 +1252,36 @@ impl Cg {
         return Result.Ok(());
     }
 
+    pub fn evict_mask(&mut self, mg: u32, mf: u32) -> Result<(), Fault> {
+        let mut eg = self.gocc & mg;
+        while eg != 0u32 {
+            let r = eg.ctz() as% u8;
+            eg = eg & (eg - 1u32);
+            self.evict_g(r)?;
+        }
+        let mut ef = self.focc & mf;
+        while ef != 0u32 {
+            let r = ef.ctz() as% u8;
+            ef = ef & (ef - 1u32);
+            self.evict_f(r)?;
+        }
+        self.blk_kg_mask = self.blk_kg_mask & ~mg;
+        self.blk_kf_mask = self.blk_kf_mask & ~mf;
+        return Result.Ok(());
+    }
+
     pub fn gpool(&self) -> u32 {
         let kmask = self.hoist_g_mask | self.blk_kg_mask;
-        return if self.rel then (GPOOL & ~self.an.own_g_mask & ~kmask) else (GPOOL & ~kmask);
+        if !self.rel { return GPOOL & ~kmask; }
+        let own = self.an.blk_own_g(self.cur_blk as usize) | self.extra_own_g;
+        return GPOOL & ~own & ~kmask;
     }
 
     pub fn fpool(&self) -> u32 {
         let kmask = self.hoist_f_mask | self.blk_kf_mask;
-        return if self.rel then (FPOOL & ~self.an.own_f_mask & ~kmask) else (FPOOL & ~kmask);
+        if !self.rel { return FPOOL & ~kmask; }
+        let own = self.an.blk_own_f(self.cur_blk as usize) | self.extra_own_f;
+        return FPOOL & ~own & ~kmask;
     }
 
     pub fn add_lit(&mut self, size: u8, lo: u64, hi: u64) -> Option<asm.Label> {
@@ -1833,7 +1878,7 @@ impl Cg {
         return Result.Ok(());
     }
 
-    fn live_after(&self, v: u32, row: u32) -> bool {
+    pub fn live_after(&self, v: u32, row: u32) -> bool {
         let i = v as usize;
         if i >= self.an.end.len() || i >= self.an.last_at.len() { return true; }
         if self.an.end.as_slice()[i] > self.cur { return true; }

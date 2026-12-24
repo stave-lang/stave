@@ -514,6 +514,9 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         if bypassed.as_slice()[blk] { continue; }
         g.at = at;
         g.cur = g.an.rpo_of.as_slice()[blk];
+        g.cur_blk = blk as% u32;
+        g.extra_own_g = 0u32;
+        g.extra_own_f = 0u32;
         g.hoist_g_mask = 0u32;
         g.hoist_f_mask = 0u32;
         let pid = plan_of_blk.as_slice()[blk];
@@ -538,16 +541,25 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         let il = g.m.blk_ins_lo.as_slice()[b] as usize;
         let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
         let fused = g.fused_of(blk);
+        let mut s0 = saves_from(g, il as% u32);
         for k in il..il + in_n {
             let ku = k as% u32;
             let s = g.site(ku);
             g.line(s);
+            let s1 = saves_end(g, s0, ku);
             if ku != fused {
                 if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
                 g.row = ku;
+                for si in s0..s1 {
+                    cross_save(g, g.an.saves_v.as_slice()[si], true)?;
+                }
                 inst_emit(g, ku)?;
                 g.hint = cg.NOREG;
+                for si in s0..s1 {
+                    cross_save(g, g.an.saves_v.as_slice()[si], false)?;
+                }
             }
+            s0 = s1;
             let res = g.ins_res(ku);
             g.end_inst(ku, res);
             flush_lits_far(g)?;
@@ -979,6 +991,66 @@ pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
 }
 
 // ---- edge hints and parallel moves ----
+
+fn saves_from(g: &cg.Cg, i: u32) -> usize {
+    let sa = g.an.saves_at.as_slice();
+    let n = sa.len();
+    if n == 0 { return 0; }
+    let ilo = g.m.blk_ins_lo.as_slice()[g.blk_lo as usize];
+    if i < ilo { return 0; }
+    let at = i - ilo;
+    let mut lo: usize = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if sa[mid] < at { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn saves_end(g: &cg.Cg, lo: usize, i: u32) -> usize {
+    let sa = g.an.saves_at.as_slice();
+    let n = sa.len();
+    if lo >= n { return lo; }
+    let ilo = g.m.blk_ins_lo.as_slice()[g.blk_lo as usize];
+    if i < ilo { return lo; }
+    let at = i - ilo;
+    let mut end = lo;
+    while end < n && sa[end] == at { end = end + 1; }
+    return end;
+}
+
+fn cross_save(g: &mut cg.Cg, v: u32, out: bool) -> Result<(), cg.Fault> {
+    let vk = g.vkind(v);
+    let is_dead = match vk {
+        analysis.Vk.Dead => true,
+        _ => false,
+    };
+    if is_dead { return Result.Ok(()); }
+    if !out && g.row != cg.NONE && v == g.ins_res(g.row) { return Result.Ok(()); }
+    let vi = v as usize;
+    if g.row != cg.NONE && vi < g.an.def_blk.len() && g.an.def_blk.as_slice()[vi] == g.cur_blk && !g.live_after(v, g.row) {
+        return Result.Ok(());
+    }
+    let mut r: u8 = 0;
+    match g.owned(v) {
+        Option.Some(o) => { r = o; }
+        Option.None => { return Result.Ok(()); }
+    }
+    let stamp = (g.at as% u32) + 1u32;
+    if out && vi < g.saved_in.len() && g.saved_in.as_slice()[vi] == stamp {
+        return Result.Ok(());
+    }
+    let fp = match vk {
+        analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => true,
+        _ => false,
+    };
+    if out {
+        if vi < g.saved_in.len() { g.saved_in.as_mut_slice()[vi] = stamp; }
+        return g.save_reg_home(v, r, fp);
+    }
+    return g.load_reg_home(v, r, fp);
+}
 
 fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
     let b = (g.blk_lo as usize) + blk;
@@ -1600,6 +1672,11 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
                     }
                 }
                 g.tmp_reset(mark);
+                let mg = g.an.blk_own_g(b1);
+                let mf = g.an.blk_own_f(b1);
+                g.extra_own_g = g.extra_own_g | mg;
+                g.extra_own_f = g.extra_own_f | mf;
+                g.evict_mask(mg, mf)?;
                 let guard = if is_or then cur_cond.negate() else cur_cond;
                 if cmp_j != cg.NONE {
                     cur_cond = isel.emit_cmp_ccmp_leaf(g, cmp_j, false, is_or, guard)?;
