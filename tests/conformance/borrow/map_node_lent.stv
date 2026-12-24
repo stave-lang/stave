@@ -1,0 +1,46 @@
+//~ CHECK-ONLY
+import std.map;
+
+fn insert_under_get(m: &mut map.BTreeMap<u32, u32>) -> u32 {
+    let k: u32 = 1;
+    let v = m.get(&k).unwrap();
+    let _ = m.insert(2, 3); //~ ERROR E0501
+    return *v;
+}
+
+fn insert_under_first(m: &mut map.BTreeMap<u32, u32>) -> u32 {
+    let (k, v) = m.first().unwrap();
+    let _ = m.insert(2, 3); //~ ERROR E0501
+    return *k + *v;
+}
+
+fn remove_under_last(m: &mut map.BTreeMap<u32, u32>) -> u32 {
+    let k: u32 = 1;
+    let (_, v) = m.last().unwrap();
+    let _ = m.remove(&k); //~ ERROR E0501
+    return *v;
+}
+
+fn clear_under_get_mut(m: &mut map.BTreeMap<u32, u32>) {
+    let k: u32 = 1;
+    let v = m.get_mut(&k).unwrap();
+    m.clear(); //~ ERROR E0501
+    //~^ ERROR E0501
+    *v = 2;
+}
+
+fn insert_in_for_each(m: &mut map.BTreeMap<u32, u32>) {
+    m.for_each(fn(k: &u32, v: &u32) { //~ ERROR E0501
+        let _ = m.insert(*k, *v);
+    });
+}
+
+fn two_get_mut(m: &mut map.BTreeMap<u32, u32>) {
+    let a: u32 = 1;
+    let b: u32 = 2;
+    let x = m.get_mut(&a).unwrap();
+    let y = m.get_mut(&b).unwrap(); //~ ERROR E0501
+    //~^ ERROR E0501
+    *x = 1;
+    *y = 2;
+}

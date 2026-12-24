@@ -18,57 +18,75 @@ import std.vec;
 pub fn sort_perm<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
     let n = keys.len();
     let _ = col.ids(n);
-    let mut pa = col.iota(n);
-    if n < 2 { return pa; }
     if n <= 32 {
-        let ps = pa.as_mut_slice();
-        for i in 1..n {
-            let idx = ps[i];
-            let k = keys[idx as usize];
+        let mut pa = vec.Vec::<u32>.zeroed(n);
+        let ps = &mut pa.as_mut_slice()[0..n];
+        for i in 0..n {
+            let k = keys[i];
             let mut j = i;
             while j > 0 && k.less(keys[ps[j - 1] as usize]) {
                 ps[j] = ps[j - 1];
                 j = j - 1;
             }
-            ps[j] = idx;
+            ps[j] = i as% u32;
         }
         return pa;
     }
-    // the keys widened once: a digit is then a shift and a mask, not a call per element and pass
-    let mut ka = vec.Vec::<u64>.with_capacity(n);
     // the bits that differ between keys: a pass whose byte has none of them is the identity
     let mut any: u64 = 0;
     let mut all: u64 = 0xffff_ffff_ffff_ffff;
-    {
-        let kp = ka.spare_ptr();
-        let kw = unsafe("n elements are reserved in ka and will all be initialized before set_len") mem.slice_mut(&mut ka, kp, n);
-        for i in 0..n {
-            let w = keys[i].wide();
-            kw[i] = w;
-            any = any | w;
-            all = all & w;
-        }
+    for i in 0..n {
+        let w = keys[i].wide();
+        any = any | w;
+        all = all & w;
     }
-    unsafe("all n elements 0..n of ka were initialized above") { ka.set_len(n); }
     let vary = any ^ all;
-    if vary == 0 { return pa; }
+    if vary == 0 { return col.iota(n); }
     let passes = T.bits() / 8;
+    let mut first_pass = passes;
     let mut last_pass: u32 = 0;
     let mut n_active: u32 = 0;
     for p in 0..passes {
         if ((vary >> ((p * 8) as u64)) & 0xff) != 0 {
+            if n_active == 0 { first_pass = p; }
             last_pass = p;
             n_active = n_active + 1;
         }
     }
-    let mut pb = vec.Vec::<u32>.with_capacity(n);
-    unsafe("u32 has no Drop and the scatter loop initializes all n slots before pb is read") { pb.set_len(n); }
-    let mut kb = if n_active > 1 then vec.Vec::<u64>.with_capacity(n) else vec.Vec::<u64>.new();
-    if n_active > 1 {
-        unsafe("u64 has no Drop and the scatter loop initializes all n slots before kb is read") { kb.set_len(n); }
-    }
     let mut count: [u32; 256] = [0u32; 256];
-    let mut pass: u32 = 0;
+    let low = (first_pass * 8) as u64;
+    for i in 0..n {
+        let d = ((keys[i].wide() >> low) as usize) & 0xff;
+        count[d] = count[d] + 1;
+    }
+    let _ = scan.exclusive_in_place(&mut count[0..256]);
+    let mut pa = vec.Vec::<u32>.zeroed(n);
+    if n_active == 1 {
+        let pd = &mut pa.as_mut_slice()[0..n];
+        for i in 0..n {
+            let d = ((keys[i].wide() >> low) as usize) & 0xff;
+            let o = count[d] as usize;
+            count[d] = count[d] + 1;
+            pd[o] = i as% u32;
+        }
+        return pa;
+    }
+    let mut ka = vec.Vec::<u64>.zeroed(n);
+    {
+        let kd = &mut ka.as_mut_slice()[0..n];
+        let pd = &mut pa.as_mut_slice()[0..n];
+        for i in 0..n {
+            let w = keys[i].wide();
+            let d = ((w >> low) as usize) & 0xff;
+            let o = count[d] as usize;
+            count[d] = count[d] + 1;
+            kd[o] = w;
+            pd[o] = i as% u32;
+        }
+    }
+    let mut pb = vec.Vec::<u32>.zeroed(n);
+    let mut kb = vec.Vec::<u64>.zeroed(if n_active > 2 then n else 0);
+    let mut pass = first_pass + 1;
     while pass < passes {
         let sh = (pass * 8) as u64;
         if (vary >> sh) & 0xff == 0 {
@@ -77,7 +95,7 @@ pub fn sort_perm<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
         }
         for d in 0usize..256 { count[d] = 0; }
         {
-            let ks = ka.as_slice();
+            let ks = &ka.as_slice()[0..n];
             for i in 0..n {
                 let d = ((ks[i] >> sh) as usize) & 0xff;
                 count[d] = count[d] + 1;
@@ -85,9 +103,9 @@ pub fn sort_perm<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
         }
         let _ = scan.exclusive_in_place(&mut count[0..256]);
         if pass == last_pass {
-            let ks = ka.as_slice();
-            let ps = pa.as_slice();
-            let pd = pb.as_mut_slice();
+            let ks = &ka.as_slice()[0..n];
+            let ps = &pa.as_slice()[0..n];
+            let pd = &mut pb.as_mut_slice()[0..n];
             for i in 0..n {
                 let d = ((ks[i] >> sh) as usize) & 0xff;
                 let o = count[d] as usize;
@@ -97,10 +115,10 @@ pub fn sort_perm<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
             return pb;
         }
         {
-            let ks = ka.as_slice();
-            let ps = pa.as_slice();
-            let kd = kb.as_mut_slice();
-            let pd = pb.as_mut_slice();
+            let ks = &ka.as_slice()[0..n];
+            let ps = &pa.as_slice()[0..n];
+            let kd = &mut kb.as_mut_slice()[0..n];
+            let pd = &mut pb.as_mut_slice()[0..n];
             for i in 0..n {
                 let d = ((ks[i] >> sh) as usize) & 0xff;
                 let o = count[d] as usize;

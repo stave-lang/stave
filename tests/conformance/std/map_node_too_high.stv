@@ -1,0 +1,16 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at map_node_too_high.stv:15:"
+import std.mem;
+import std.node;
+
+fn tower(levels: usize) -> node.Node<u32, u32> {
+    let mut n = node.Node::<u32, u32>.none();
+    for _ in 0..levels { n.raise(node.Node::<u32, u32>.try_new(false)); }
+    return n;
+}
+
+fn main() {
+    let ok = tower(node.MAX_HEIGHT);
+    mem.drop(ok);
+    mem.drop(tower(node.MAX_HEIGHT + 1));
+}

@@ -1,0 +1,367 @@
+import runtime.alloc;
+import runtime.panic;
+import std.core;
+import std.mem;
+
+pub const MIN_KEYS: usize = 5;
+pub const MAX_KEYS: usize = 11;
+pub const MAX_HEIGHT: usize = 40;
+
+struct Head {
+    len: u16,
+    inner: u8,
+}
+
+pub struct Node<K: view, V: view> {
+    p: *mut Head,
+}
+
+static NONE: Head = Head.{ len: 0, inner: 0 };
+
+unsafe("node: a Node alone owns its block, its entries and its children; moving it moves them")
+impl<K: core.Send + view, V: core.Send + view> core.Send for Node<K, V> {}
+
+unsafe("node: &Node gives only & of entries and children; every change needs &mut Node")
+impl<K: core.Sync + view, V: core.Sync + view> core.Sync for Node<K, V> {}
+
+fn bad() -> never {
+    panic.trap(panic.KIND_BOUNDS, panic.user_site());
+}
+
+fn keys_off<K: view>() -> usize {
+    return mem.align_to(size_of::<Head>(), align_of::<K>());
+}
+
+fn vals_off<K: view, V: view>() -> usize {
+    return mem.align_to(keys_off::<K>() +% MAX_KEYS *% size_of::<K>(), align_of::<V>());
+}
+
+fn kids_off<K: view, V: view>() -> usize {
+    return mem.align_to(vals_off::<K, V>() +% MAX_KEYS *% size_of::<V>(), align_of::<*mut Head>());
+}
+
+fn block_align<K: view, V: view>(leaf: bool) -> usize {
+    let mut al: usize = if leaf then align_of::<Head>() else align_of::<*mut Head>();
+    if align_of::<K>() > al { al = align_of::<K>(); }
+    if align_of::<V>() > al { al = align_of::<V>(); }
+    return al;
+}
+
+fn block_size<K: view, V: view>(leaf: bool) -> usize {
+    let most: usize = 0x0400_0000_0000_0000;
+    if size_of::<K>() > most || size_of::<V>() > most { return 0; }
+    return if leaf then vals_off::<K, V>() +% MAX_KEYS *% size_of::<V>() else kids_off::<K, V>() +% (MAX_KEYS + 1) *% size_of::<*mut Head>();
+}
+
+unsafe("node: p[0..n] hold values and p[n] none; afterwards p[0] holds none")
+fn shift_up<T: view>(p: *mut T, n: usize) {
+    let mut k = n;
+    while k > 0 {
+        unsafe("node: p[k - 1] holds a value and p[k] none by now") { mem.at(p, k).write(mem.at(p, k -% 1).read()); }
+        k = k -% 1;
+    }
+}
+
+unsafe("node: q[0..n] hold values, p[0..n] none but for those the move itself empties; p is below q or apart from it")
+fn shift_down<T: view>(p: *mut T, q: *mut T, n: usize) {
+    for k in 0..n {
+        unsafe("node: q[k] holds a value and p[k] none by now") { mem.at(p, k).write(mem.at(q, k).read()); }
+    }
+}
+
+impl<K: view, V: view> Node<K, V> {
+    pub fn none() -> Node<K, V> {
+        return Node.{ p: &NONE as *const Head as *mut Head };
+    }
+
+    pub fn try_new(leaf: bool) -> Node<K, V> {
+        let size = block_size::<K, V>(leaf);
+        let p = if size == 0 then 0usize as *mut u8 else alloc.try_alloc(size, block_align::<K, V>(leaf));
+        if (p as usize) == 0 { return Self.none(); }
+        let n = Node::<K, V>.{ p: p as *mut Head };
+        unsafe("node: p is a fresh block with room for the head, and for a first child if it is no leaf") {
+            n.p.write(Head.{ len: 0, inner: if leaf then 0 else 1 });
+            if !leaf { n.kid_p(0).write(Self.none()); }
+        }
+        return n;
+    }
+
+    pub fn is_none(&self) -> bool {
+        return (self.p as usize) == (&NONE as *const Head as usize);
+    }
+
+    fn head(&self) -> &Head from self {
+        return unsafe("node: p is the block of this node or NONE, and both start with a Head") &*self.p;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.head().len as usize;
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        return self.head().inner == 0;
+    }
+
+    fn key_p(&self, i: usize) -> *mut K {
+        return mem.at(((self.p as usize) +% keys_off::<K>()) as *mut K, i);
+    }
+
+    fn val_p(&self, i: usize) -> *mut V {
+        return mem.at(((self.p as usize) +% vals_off::<K, V>()) as *mut V, i);
+    }
+
+    fn kid_p(&self, i: usize) -> *mut Node<K, V> {
+        return mem.at(((self.p as usize) +% kids_off::<K, V>()) as *mut Node<K, V>, i);
+    }
+
+    pub fn keys(&self) -> &[K] from self {
+        let n = self.len();
+        let p = if n == 0 then mem.dangling::<K>() else self.key_p(0);
+        return unsafe("node: the first len keys are there, and self is borrowed while the slice lives; with len 0 p is any aligned address") mem.slice(self, p as *const K, n);
+    }
+
+    pub fn entry(&self, i: usize) -> (&K, &V) from self {
+        if i >= self.len() { bad(); }
+        return unsafe("node: i < len, so entry i is there") (&*self.key_p(i), &*self.val_p(i));
+    }
+
+    pub fn val(&self, i: usize) -> &V from self {
+        let (_, v) = self.entry(i);
+        return v;
+    }
+
+    pub fn val_mut(&mut self, i: usize) -> &mut V from self {
+        if i >= self.len() { bad(); }
+        return unsafe("node: i < len, so value i is there, and self is borrowed exclusively") &mut *self.val_p(i);
+    }
+
+    pub fn kid(&self, i: usize) -> &Node<K, V> from self {
+        if self.is_leaf() || i > self.len() { bad(); }
+        return unsafe("node: no leaf and i <= len, so child i is there") &*self.kid_p(i);
+    }
+
+    pub fn kid_mut(&mut self, i: usize) -> &mut Node<K, V> from self {
+        if self.is_leaf() || i > self.len() { bad(); }
+        return unsafe("node: no leaf and i <= len, so child i is there, and self is borrowed exclusively") &mut *self.kid_p(i);
+    }
+
+    fn pair(&mut self, i: usize) -> (&mut Node<K, V>, &mut Node<K, V>) from self {
+        if self.is_leaf() || i >= self.len() { bad(); }
+        return unsafe("node: no leaf and i < len, so children i and i + 1 are there, two places apart, and self is borrowed exclusively") (&mut *self.kid_p(i), &mut *self.kid_p(i +% 1));
+    }
+
+    pub fn set_val(&mut self from v, i: usize, v: V) -> V from copy self {
+        return mem.replace(self.val_mut(i), v);
+    }
+
+    pub fn put(&mut self from k + v, i: usize, k: K, v: V) {
+        let n = self.len();
+        if !self.is_leaf() || self.is_none() || i > n || n >= MAX_KEYS { bad(); }
+        unsafe("node: a leaf with a block of its own, not NONE, and i <= n < MAX_KEYS, so the shifts leave entry i free for k and v, and then n + 1 entries are filled") {
+            shift_up(self.key_p(i), n -% i);
+            shift_up(self.val_p(i), n -% i);
+            self.key_p(i).write(k);
+            self.val_p(i).write(v);
+            (*self.p).len = (n +% 1) as% u16;
+        }
+    }
+
+    pub fn cut(&mut self, i: usize) -> (K, V) from copy self {
+        let n = self.len();
+        if !self.is_leaf() || i >= n { bad(); }
+        let out = unsafe("node: a leaf and i < n, so entry i holds a key and a value and no child stands beside it; both are taken out") (self.key_p(i).read(), self.val_p(i).read());
+        unsafe("node: n > 0, so the block is not NONE; entry i was taken out, the shifts close the gap, and n - 1 entries are filled, all that a leaf has") {
+            shift_down(self.key_p(i), self.key_p(i +% 1), n -% i -% 1);
+            shift_down(self.val_p(i), self.val_p(i +% 1), n -% i -% 1);
+            (*self.p).len = (n -% 1) as% u16;
+        }
+        return out;
+    }
+
+    pub fn pull(&mut self, i: usize) -> (K, V) from copy self {
+        if self.is_leaf() || i >= self.len() { bad(); }
+        let (kq, vq) = (self.key_p(i), self.val_p(i));
+        let mut m: &mut Node<K, V> = self.kid_mut(i);
+        while !m.is_leaf() {
+            let last = m.len();
+            m = m.kid_mut(last);
+        }
+        let n = m.len();
+        if n == 0 { bad(); }
+        unsafe("node: no leaf and i < len, so entry i is there, and the last entry of a leaf below, which that leaf gives up, takes its place") {
+            (*m.p).len = (n -% 1) as% u16;
+            return (mem.replace(&mut *kq, m.key_p(n -% 1).read()), mem.replace(&mut *vq, m.val_p(n -% 1).read()));
+        }
+    }
+
+    pub fn raise(&mut self, top: Node<K, V>) {
+        let mut top = top;
+        if top.is_leaf() || top.len() != 0 || !top.kid(0).is_none() { bad(); }
+        let old = self.p;
+        self.p = top.p;
+        top.p = &NONE as *const Head as *mut Head;
+        self.kid_mut(0).p = old;
+    }
+
+    pub fn lower(&mut self) -> Node<K, V> from copy self {
+        let mut out = Node::<K, V>.{ p: self.p };
+        self.p = &NONE as *const Head as *mut Head;
+        if !out.is_leaf() {
+            self.p = out.kid(0).p;
+            out.kid_mut(0).p = &NONE as *const Head as *mut Head;
+        }
+        return out;
+    }
+
+    pub fn split_kid(&mut self, i: usize, at: usize, right: Node<K, V>) {
+        let n = self.len();
+        let (m, leaf) = (self.kid(i).len(), self.kid(i).is_leaf());
+        if n >= MAX_KEYS || at >= m || right.is_none() || right.is_leaf() != leaf || right.len() != 0 { bad(); }
+        if !leaf && !right.kid(0).is_none() { bad(); }
+        let (kq, vq, nq) = (self.key_p(i), self.val_p(i), self.kid_p(i +% 1));
+        unsafe("node: this is no leaf, so not NONE, and i <= n < MAX_KEYS, so the shifts leave entry i and child i + 1 free, and both are filled below") {
+            shift_up(kq, n -% i);
+            shift_up(vq, n -% i);
+            shift_up(nq, n -% i);
+            (*self.p).len = (n +% 1) as% u16;
+        }
+        let left = self.kid_mut(i);
+        unsafe("node: entry i is free, and entry at < m of child i goes up to it; child i ends before that entry now, and no leaf without entries has one, so it is not NONE") {
+            kq.write(left.key_p(at).read());
+            vq.write(left.val_p(at).read());
+            (*left.p).len = at as% u16;
+        }
+        unsafe("node: right has a block of its own, not NONE, without entries, so it has room for the m - at - 1 entries of child i after the one that went up, and child i no longer counts them") {
+            shift_down(right.key_p(0), left.key_p(at +% 1), m -% at -% 1);
+            shift_down(right.val_p(0), left.val_p(at +% 1), m -% at -% 1);
+            (*right.p).len = (m -% at -% 1) as% u16;
+        }
+        if !leaf {
+            unsafe("node: neither is a leaf, and right has no children: the last m - at children of child i go with those entries") { shift_down(right.kid_p(0), left.kid_p(at +% 1), m -% at); }
+        }
+        unsafe("node: child i + 1 is free, and right is a whole node of the same kind as child i") { nq.write(right); }
+    }
+
+    pub fn roll_right(&mut self, i: usize) {
+        let (kq, vq) = (self.key_p(i), self.val_p(i));
+        let (l, r) = self.pair(i);
+        let (n, m, leaf) = (l.len(), r.len(), l.is_leaf());
+        if r.is_leaf() != leaf || r.is_none() || n == 0 || m >= MAX_KEYS { bad(); }
+        unsafe("node: r has a block of its own, not NONE, and m < MAX_KEYS entries, so the shifts leave its first entry free, and it is filled below") {
+            shift_up(r.key_p(0), m);
+            shift_up(r.val_p(0), m);
+            (*r.p).len = (m +% 1) as% u16;
+        }
+        unsafe("node: the first entry of r is free for entry i, and the last of the n > 0 entries of l takes the place of that; l no longer counts it") {
+            r.key_p(0).write(kq.read());
+            r.val_p(0).write(vq.read());
+            kq.write(l.key_p(n -% 1).read());
+            vq.write(l.val_p(n -% 1).read());
+            (*l.p).len = (n -% 1) as% u16;
+        }
+        if !leaf {
+            unsafe("node: neither is a leaf: the shift of the m + 1 children of r leaves its first child free for child n of l, the last, which left with the last entry") {
+                shift_up(r.kid_p(0), m +% 1);
+                r.kid_p(0).write(l.kid_p(n).read());
+            }
+        }
+    }
+
+    pub fn roll_left(&mut self, i: usize) {
+        let (kq, vq) = (self.key_p(i), self.val_p(i));
+        let (l, r) = self.pair(i);
+        let (n, m, leaf) = (l.len(), r.len(), l.is_leaf());
+        if r.is_leaf() != leaf || l.is_none() || m == 0 || n >= MAX_KEYS { bad(); }
+        unsafe("node: l has a block of its own, not NONE, and n < MAX_KEYS entries, so entry n of l is free for entry i, and the first of the m > 0 entries of r takes the place of that") {
+            l.key_p(n).write(kq.read());
+            l.val_p(n).write(vq.read());
+            (*l.p).len = (n +% 1) as% u16;
+            kq.write(r.key_p(0).read());
+            vq.write(r.val_p(0).read());
+        }
+        unsafe("node: the first entry of r went up, and the shifts close the gap; r has m > 0 entries, so it is not NONE") {
+            shift_down(r.key_p(0), r.key_p(1), m -% 1);
+            shift_down(r.val_p(0), r.val_p(1), m -% 1);
+            (*r.p).len = (m -% 1) as% u16;
+        }
+        if !leaf {
+            unsafe("node: neither is a leaf: child n + 1 of l is free for the first child of r, and the shift closes the gap in r") {
+                l.kid_p(n +% 1).write(r.kid_p(0).read());
+                shift_down(r.kid_p(0), r.kid_p(1), m);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, i: usize) {
+        let n = self.len();
+        if i >= n { bad(); }
+        let (kq, vq, nq) = (self.key_p(i), self.val_p(i), self.kid_p(i +% 1));
+        let (l, r) = self.pair(i);
+        let (a, b, leaf) = (l.len(), r.len(), l.is_leaf());
+        if r.is_leaf() != leaf || l.is_none() || r.is_none() || a +% b >= MAX_KEYS { bad(); }
+        unsafe("node: l has a block of its own, not NONE, and a < MAX_KEYS entries, so entry a of l is free for entry i") {
+            l.key_p(a).write(kq.read());
+            l.val_p(a).write(vq.read());
+        }
+        unsafe("node: a + b < MAX_KEYS, so l has room for the b entries of r behind entry a, which is filled; r has a block of its own, not NONE, and no longer counts them") {
+            shift_down(l.key_p(a +% 1), r.key_p(0), b);
+            shift_down(l.val_p(a +% 1), r.val_p(0), b);
+            (*l.p).len = (a +% b +% 1) as% u16;
+            (*r.p).len = 0;
+        }
+        if !leaf {
+            unsafe("node: neither is a leaf: the b + 1 children of r go behind the a + 1 of l") { shift_down(l.kid_p(a +% 1), r.kid_p(0), b +% 1); }
+        }
+        r.release();
+        unsafe("node: entry i and child i + 1 are empty, for the entry is in l and the child gave its block back; the shifts close both gaps, and i < n, so this is not NONE") {
+            shift_down(kq, mem.at(kq, 1), n -% i -% 1);
+            shift_down(vq, mem.at(vq, 1), n -% i -% 1);
+            shift_down(nq, mem.at(nq, 1), n -% i -% 1);
+            (*self.p).len = (n -% 1) as% u16;
+        }
+    }
+
+    fn release(&mut self) {
+        if self.is_none() { return; }
+        let (n, leaf, old) = (self.len(), self.is_leaf(), self.p);
+        let (kp, vp) = (self.key_p(0), self.val_p(0));
+        self.p = &NONE as *const Head as *mut Head;
+        if needs_drop::<(K, V)>() {
+            for i in 0..n {
+                let _entry = unsafe("node: i < n, so entry i of the block held a key and a value, and the node forgot the block above") (mem.at(kp, i).read(), mem.at(vp, i).read());
+            }
+        }
+        unsafe("node: old is the block try_new asked for with this size and alignment, and the node forgot it above") { alloc.free(old as *mut u8, block_size::<K, V>(leaf), block_align::<K, V>(leaf)); }
+    }
+}
+
+fn wipe<K: view, V: view>(root: &mut Node<K, V>) {
+    let mut at = [0usize; MAX_HEIGHT];
+    let mut d: usize = 0;
+    loop {
+        let mut n: &mut Node<K, V> = &mut *root;
+        for k in 0..d { n = n.kid_mut(at[k]); }
+        while !n.is_leaf() && at[d] <= n.len() {
+            let i = at[d];
+            if n.kid(i).is_leaf() {
+                n.kid_mut(i).release();
+                at[d] = i + 1;
+                continue;
+            }
+            d = d + 1;
+            if d == MAX_HEIGHT { bad(); }
+            at[d] = 0;
+            n = n.kid_mut(i);
+        }
+        n.release();
+        if d == 0 { return; }
+        d = d - 1;
+        at[d] = at[d] + 1;
+    }
+}
+
+impl<K: view, V: view> core.Drop for Node<K, V> {
+    fn drop(&mut self) {
+        if self.is_leaf() { self.release(); } else { wipe::<K, V>(self); }
+    }
+}

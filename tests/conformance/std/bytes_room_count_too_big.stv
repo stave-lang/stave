@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at std/bytes.stv"
+//~ STDERR-CONTAINS "in std.bytes.Room.took (thread 0)"
+import std.bytes;
+import std.io;
+
+fn lying_call(at: *mut u8, n: usize) -> isize {
+    return n as% isize + 1;
+}
+
+fn main() -> i32 {
+    let mut b = [0u8; 32];
+    let mut r = bytes.over(&mut b);
+    let (p, n) = (r.at(), r.left());
+    let k = unsafe("the call answers one more than it was given, which took must refuse") r.took(lying_call(p, n));
+    io.print(f"counted {k}\n");
+    return 0;
+}

@@ -656,6 +656,12 @@ run_directives.stv: main.main: alloc trap io block
 -- codes: E1402
 === conformance/_selftest/run_target.stv exit 0
 run_target.stv: main.main: none
+=== conformance/borrow/bytes_neg.stv exit 1
+-- codes: E0501 E0513
+=== conformance/borrow/containers_neg.stv exit 1
+-- codes: E0501
+=== conformance/borrow/copy_reach_neg.stv exit 1
+-- codes: E0513
 === conformance/borrow/e0501_pick_first.stv exit 1
 -- codes: E0501
 === conformance/borrow/e0501_pick_mut_later.stv exit 1
@@ -669,6 +675,14 @@ idle_marker.stv: main.kept: trap unsafe
 idle_marker.stv: main.main: none
 === conformance/borrow/idle_marker_after_error.stv exit 1
 -- codes: E0502
+=== conformance/borrow/map_node_lent.stv exit 1
+-- codes: E0501
+=== conformance/borrow/map_node_moved.stv exit 1
+-- codes: E0106 E0501 E0502
+=== conformance/borrow/map_node_through.stv exit 1
+-- codes: E0501 E0513
+=== conformance/borrow/map_node_views.stv exit 1
+-- codes: E0410 E0501 E0513
 === conformance/borrow/neg_arm_coerce_reborrow.stv exit 1
 -- codes: E0501 E0502 E0513
 === conformance/borrow/neg_cast_mut_chain.stv exit 1
@@ -877,6 +891,8 @@ idle_marker.stv: main.main: none
 -- codes: E0501 E0502 E0503 E0504 E0512 E0513
 === conformance/borrow/neg_vec_place_uses.stv exit 1
 -- codes: E0501 E0502 E0504 E0510
+=== conformance/borrow/par_for_mut_neg.stv exit 1
+-- codes: E0501 E0513 E0802 E0901
 === conformance/borrow/place_address.stv exit 0
 place_address.stv: main.slot<u16>: none
 place_address.stv: main.places: trap
@@ -1068,7 +1084,7 @@ pos_lexer_view.stv: main.Lexer.source: none
 pos_lexer_view.stv: main.lengths: trap
 pos_lexer_view.stv: main.main: trap
 === conformance/borrow/pos_mem_replace.stv exit 0
-pos_mem_replace.stv: main.take: alloc trap
+pos_mem_replace.stv: main.take: alloc
 pos_mem_replace.stv: main.main: alloc trap io block
 === conformance/borrow/pos_moved_holds_nothing.stv exit 0
 pos_moved_holds_nothing.stv: main.W.drop: trap
@@ -1096,13 +1112,13 @@ pos_nll_conditional_return.stv: main.main: alloc trap
 pos_option_get.stv: main.find: trap
 pos_option_get.stv: main.main: alloc trap
 === conformance/borrow/pos_orpat.stv exit 0
-pos_orpat.stv: main.eat: alloc trap
-pos_orpat.stv: main.owned: alloc trap
+pos_orpat.stv: main.eat: alloc
+pos_orpat.stv: main.owned: alloc
 pos_orpat.stv: main.shared: none
 pos_orpat.stv: main.exclusive: alloc trap
 pos_orpat.stv: main.guarded: alloc trap
-pos_orpat.stv: main.untouched: alloc trap
-pos_orpat.stv: main.reused: alloc trap
+pos_orpat.stv: main.untouched: alloc
+pos_orpat.stv: main.reused: alloc
 pos_orpat.stv: main.main: none
 === conformance/borrow/pos_param_from.stv exit 0
 pos_param_from.stv: main.Pick.take: trap
@@ -1126,12 +1142,12 @@ pos_place_resolved.stv: main.main: alloc trap
 pos_read_positions.stv: main.bump: none
 pos_read_positions.stv: main.pair: none
 pos_read_positions.stv: main.add_to: none
-pos_read_positions.stv: main.count: alloc trap
-pos_read_positions.stv: main.size: alloc trap
+pos_read_positions.stv: main.count: alloc
+pos_read_positions.stv: main.size: alloc
 pos_read_positions.stv: main.push_own_element: alloc trap
 pos_read_positions.stv: main.push_view_part: alloc trap
 pos_read_positions.stv: main.element_then_move: alloc trap
-pos_read_positions.stv: main.part_then_move: alloc trap
+pos_read_positions.stv: main.part_then_move: alloc
 pos_read_positions.stv: main.value_then_mut_borrow: none
 pos_read_positions.stv: main.old_value_then_write: none
 pos_read_positions.stv: main.last_use_in_an_earlier_operand: none
@@ -1352,8 +1368,8 @@ rank_drop.stv: main.main: alloc trap lock
 -- codes: E1405
 === conformance/borrow/rank_drop_closure_body.stv exit 1
 rank_drop_closure_body.stv: main.Lk.drop: lock
-rank_drop_closure_body.stv: main.closure_drops_ignored_part: alloc trap lock
-rank_drop_closure_body.stv: main.closure_drops_ignored_part.0: alloc trap lock
+rank_drop_closure_body.stv: main.closure_drops_ignored_part: alloc lock
+rank_drop_closure_body.stv: main.closure_drops_ignored_part.0: alloc lock
 rank_drop_closure_body.stv: main.closure_drops_whole_param: lock
 rank_drop_closure_body.stv: main.closure_drops_whole_param.0: lock
 rank_drop_closure_body.stv: main.closure_only_makes: trap lock io block
@@ -1426,8 +1442,8 @@ rank_drop_pattern_part.stv: main.match_arm: trap lock io block
 rank_drop_pattern_part.stv: main.match_enum: trap lock io block
 rank_drop_pattern_part.stv: main.for_item: trap lock io block
 rank_drop_pattern_part.stv: main.join_in_ignored_part: alloc trap lock io block
-rank_drop_pattern_part.stv: main.callee: alloc trap lock
-rank_drop_pattern_part.stv: main.caller: alloc trap lock
+rank_drop_pattern_part.stv: main.callee: alloc lock
+rank_drop_pattern_part.stv: main.caller: alloc lock
 rank_drop_pattern_part.stv: main.main: alloc trap lock io block
 -- codes: E1405
 === conformance/borrow/rank_drop_select.stv exit 1
@@ -1623,6 +1639,12 @@ rank_vec_guards.stv: main.hold: alloc trap
 rank_vec_guards.stv: main.stored: alloc trap lock
 rank_vec_guards.stv: main.ordered: alloc trap lock
 -- codes: E1405
+=== conformance/borrow/slice_cast_neg.stv exit 1
+-- codes: E0501 E0810 E0901
+=== conformance/borrow/slice_split_neg.stv exit 1
+-- codes: E0501 E0503
+=== conformance/borrow/slots_neg.stv exit 1
+-- codes: E0501 E0502 E0513
 === conformance/borrow/threads_e0501_join.stv exit 1
 -- codes: E0501
 === conformance/borrow/threads_e0801.stv exit 1
@@ -2076,8 +2098,8 @@ io.stv: main.print: none
 string.stv: main.String.write_str: none
 === conformance/dumps/_lib_kinds/std/sync.stv exit 0
 === conformance/effects/alloc_drop_neg.stv exit 1
-alloc_drop_neg.stv: main.g: alloc trap
-alloc_drop_neg.stv: main.main: alloc trap
+alloc_drop_neg.stv: main.g: alloc
+alloc_drop_neg.stv: main.main: alloc
 -- codes: E1401
 === conformance/effects/alloc_neg.stv exit 1
 alloc_neg.stv: main.h: alloc trap
@@ -2168,7 +2190,10 @@ const_cond_not_constant_neg.stv: main.by_local: trap
 const_cond_not_constant_neg.stv: main.by_compare: trap
 const_cond_not_constant_neg.stv: main.by_paren: trap
 const_cond_not_constant_neg.stv: main.by_and: trap
-const_cond_not_constant_neg.stv: main.clear_strings: alloc trap
+const_cond_not_constant_neg.stv: main.only_with_glue<String>: trap
+const_cond_not_constant_neg.stv: main.only_with_glue<u32>: none
+const_cond_not_constant_neg.stv: main.by_glue: trap
+const_cond_not_constant_neg.stv: main.by_no_glue: none
 const_cond_not_constant_neg.stv: main.main: none
 -- codes: E1401
 === conformance/effects/contract_always_fails.stv exit 1
@@ -2448,6 +2473,14 @@ extern_without_neg.stv: main.main: trap rec lock unsafe io block
 extern_without_ok.stv: main.abs: trap rec unsafe
 extern_without_ok.stv: main.magnitude: trap rec unsafe
 extern_without_ok.stv: main.main: trap rec unsafe
+=== conformance/effects/float_bits_without_trap.stv exit 0
+float_bits_without_trap.stv: main.a: none
+float_bits_without_trap.stv: main.b: none
+float_bits_without_trap.stv: main.e: none
+float_bits_without_trap.stv: main.g: none
+float_bits_without_trap.stv: main.h: none
+float_bits_without_trap.stv: main.n: none
+float_bits_without_trap.stv: main.main: alloc trap io block
 === conformance/effects/fn_types.stv exit 1
 fn_types.stv: main.inc: trap
 fn_types.stv: main.wrap_inc: none
@@ -2940,6 +2973,9 @@ lock_neg.stv: main.main: lock
 lock_ok.stv: main.h: none
 lock_ok.stv: main.g: none
 lock_ok.stv: main.main: none
+=== conformance/effects/map_clear_without_trap.stv exit 0
+map_clear_without_trap.stv: main.wipe: none
+map_clear_without_trap.stv: main.main: alloc trap
 === conformance/effects/neg_e1403_select_items.stv exit 1
 -- codes: E1403
 === conformance/effects/park_ok.stv exit 0
@@ -4478,7 +4514,7 @@ assign_right_side_first.stv: main.id: alloc trap io block
 assign_right_side_first.stv: main.no: none
 assign_right_side_first.stv: main.self_assign: alloc trap io block
 assign_right_side_first.stv: main.self_assign_heap: alloc trap io block
-assign_right_side_first.stv: main.pass: alloc trap
+assign_right_side_first.stv: main.pass: alloc
 assign_right_side_first.stv: main.self_assign_loop: alloc trap io block
 assign_right_side_first.stv: main.other_local: alloc trap io block
 assign_right_side_first.stv: main.through_local: alloc trap io block
@@ -6363,7 +6399,7 @@ orpat_arms.stv: main.first_guard: trap
 orpat_arms.stv: main.same_top: trap
 orpat_arms.stv: main.mixed: none
 orpat_arms.stv: main.size: none
-orpat_arms.stv: main.take: alloc trap
+orpat_arms.stv: main.take: alloc
 orpat_arms.stv: main.bump: trap
 orpat_arms.stv: main.twice: trap
 orpat_arms.stv: main.apply: trap
@@ -7692,6 +7728,8 @@ run_while_load_trap.stv: main.main: alloc trap io block
 === conformance/simd/run_while_sat_trap.stv exit 0
 run_while_sat_trap.stv: main.sum4: trap
 run_while_sat_trap.stv: main.main: alloc trap io block
+=== conformance/std/arena_edges.stv exit 0
+arena_edges.stv: main.main: alloc trap io block
 === conformance/std/arena_slices.stv exit 0
 arena_slices.stv: main.main: alloc trap io block
 === conformance/std/arena_slices_overflow.stv exit 0
@@ -7723,6 +7761,13 @@ buf_codec.stv: main.assert_vovf<u64>: trap
 buf_codec.stv: main.test_endian_and_floats: alloc trap io block
 buf_codec.stv: main.test_varints_and_bounds: alloc trap io block
 buf_codec.stv: main.main: alloc trap io block
+=== conformance/std/bytes_room_count_too_big.stv exit 0
+bytes_room_count_too_big.stv: main.lying_call: trap
+bytes_room_count_too_big.stv: main.main: alloc trap unsafe io block
+=== conformance/std/bytes_room_counts.stv exit 0
+bytes_room_counts.stv: main.stand_in: trap unsafe
+bytes_room_counts.stv: main.fill: alloc trap unsafe io block
+bytes_room_counts.stv: main.main: alloc trap unsafe io block
 === conformance/std/cmp_clamp_panic.stv exit 0
 cmp_clamp_panic.stv: main.main: trap
 === conformance/std/cmp_num_ops.stv exit 0
@@ -7821,6 +7866,13 @@ map_drops.stv: main.kd: none
 map_drops.stv: main.vd: none
 map_drops.stv: main.test_hash_drops: alloc trap io block
 map_drops.stv: main.test_btree_drops: alloc trap io block
+map_drops.stv: main.Mark.drop: none
+map_drops.stv: main.Seq.drop: none
+map_drops.stv: main.test_unit_value_drops: alloc trap io block
+map_drops.stv: main.test_clear_order: alloc trap io block
+map_drops.stv: main.test_clear_order.0: none
+map_drops.stv: main.test_clear_order.1: none
+map_drops.stv: main.test_swap_drops: alloc trap io block
 map_drops.stv: main.test_oom_paths: alloc trap io block
 map_drops.stv: main.main: alloc trap io block
 === conformance/std/map_hash.stv exit 0
@@ -7844,6 +7896,177 @@ map_hash.stv: main.check_zst_view_and_threads.2: trap
 map_hash.stv: main.check_zst_view_and_threads.3: alloc trap
 map_hash.stv: main.check_zst_view_and_threads.4: none
 map_hash.stv: main.main: alloc trap io block
+=== conformance/std/map_hash_align.stv exit 0
+map_hash_align.stv: main.Pair.eq: none
+map_hash_align.stv: main.Pair.hash: none
+map_hash_align.stv: main.fits<Pair, u8>: alloc trap
+map_hash_align.stv: main.fits<u16, Odd>: alloc trap
+map_hash_align.stv: main.fits<u64, u8>: alloc trap
+map_hash_align.stv: main.fits<u8, Wide>: alloc trap
+map_hash_align.stv: main.fits<u8, u64>: alloc trap
+map_hash_align.stv: main.fits<u8, u8>: alloc trap
+map_hash_align.stv: main.fits<Pair, u8>.0: trap
+map_hash_align.stv: main.fits<u16, Odd>.0: trap
+map_hash_align.stv: main.fits<u64, u8>.0: trap
+map_hash_align.stv: main.fits<u8, Wide>.0: trap
+map_hash_align.stv: main.fits<u8, u64>.0: trap
+map_hash_align.stv: main.fits<u8, u8>.0: trap
+map_hash_align.stv: main.main: alloc trap io block
+map_hash_align.stv: main.main.0: none
+map_hash_align.stv: main.main.1: trap
+map_hash_align.stv: main.main.2: trap
+map_hash_align.stv: main.main.3: none
+map_hash_align.stv: main.main.4: none
+map_hash_align.stv: main.main.5: none
+map_hash_align.stv: main.main.6: none
+map_hash_align.stv: main.main.7: none
+map_hash_align.stv: main.main.8: none
+map_hash_align.stv: main.main.9: none
+map_hash_align.stv: main.main.10: none
+map_hash_align.stv: main.main.11: none
+map_hash_align.stv: main.main.12: none
+map_hash_align.stv: main.main.13: none
+map_hash_align.stv: main.main.14: none
+map_hash_align.stv: main.main.15: trap
+map_hash_align.stv: main.main.16: none
+map_hash_align.stv: main.main.17: trap
+=== conformance/std/map_hash_calls.stv exit 0
+map_hash_calls.stv: main.Key.eq: none
+map_hash_calls.stv: main.Key.hash: none
+map_hash_calls.stv: main.full: alloc trap
+map_hash_calls.stv: main.calls: alloc trap io block
+map_hash_calls.stv: main.main: alloc trap io block
+=== conformance/std/map_hash_empty.stv exit 0
+map_hash_empty.stv: main.hash_of: none
+map_hash_empty.stv: main.nothing_there: alloc trap
+map_hash_empty.stv: main.nothing_there.0: trap
+map_hash_empty.stv: main.nothing_there.1: trap
+map_hash_empty.stv: main.nothing_there.2: trap
+map_hash_empty.stv: main.main: alloc trap io block
+map_hash_empty.stv: main.main.0: none
+map_hash_empty.stv: main.main.1: none
+map_hash_empty.stv: main.main.2: none
+=== conformance/std/map_hash_full.stv exit 0
+map_hash_full.stv: main.full: alloc trap
+map_hash_full.stv: main.home: trap
+map_hash_full.stv: main.present_key_keeps_the_table: alloc trap io block
+map_hash_full.stv: main.absent_key_grows_the_table: alloc trap io block
+map_hash_full.stv: main.Loud.eq: none
+map_hash_full.stv: main.Loud.hash: none
+map_hash_full.stv: main.Loud.drop: alloc trap io block
+map_hash_full.stv: main.full_table_drops_the_new_key: alloc trap io block
+map_hash_full.stv: main.full_table_drops_the_new_key.0: trap
+map_hash_full.stv: main.main: alloc trap io block
+=== conformance/std/map_hash_gap.stv exit 0
+map_hash_gap.stv: main.start_of: none
+map_hash_gap.stv: main.ids_at: trap
+map_hash_gap.stv: main.build: alloc trap
+map_hash_gap.stv: main.check: trap
+map_hash_gap.stv: main.all_orders: alloc trap
+map_hash_gap.stv: main.main: alloc trap io block
+=== conformance/std/map_hash_guards.stv exit 0
+map_hash_guards.stv: main.free: none
+map_hash_guards.stv: main.main: alloc trap io block
+=== conformance/std/map_hash_lent.stv exit 1
+-- codes: E0501 E0512
+=== conformance/std/map_hash_model.stv exit 0
+map_hash_model.stv: main.Same.eq: none
+map_hash_model.stv: main.Same.hash: none
+map_hash_model.stv: main.Plain.eq: none
+map_hash_model.stv: main.Plain.hash: none
+map_hash_model.stv: main.Rng.below: trap
+map_hash_model.stv: main.place: trap
+map_hash_model.stv: main.slot_of: none
+map_hash_model.stv: main.last_slots: alloc trap
+map_hash_model.stv: main.drive<Plain>: alloc trap
+map_hash_model.stv: main.drive<Same>: alloc trap
+map_hash_model.stv: main.drive<Plain>.0: trap
+map_hash_model.stv: main.drive<Same>.0: trap
+map_hash_model.stv: main.main: alloc trap io block
+map_hash_model.stv: main.main.0: none
+map_hash_model.stv: main.main.1: none
+map_hash_model.stv: main.main.2: none
+=== conformance/std/map_hash_private.stv exit 1
+-- codes: E0106
+=== conformance/std/map_node_full.stv exit 0
+map_node_full.stv: main.main: alloc trap
+=== conformance/std/map_node_merge_full.stv exit 0
+map_node_merge_full.stv: main.main: alloc trap
+=== conformance/std/map_node_mixed.stv exit 0
+map_node_mixed.stv: main.main: alloc trap
+=== conformance/std/map_node_no_child.stv exit 0
+map_node_no_child.stv: main.main: alloc trap
+=== conformance/std/map_node_past_end.stv exit 0
+map_node_past_end.stv: main.main: alloc trap
+=== conformance/std/map_node_put_none.stv exit 0
+map_node_put_none.stv: main.main: alloc trap
+=== conformance/std/map_node_refuse.stv exit 0
+map_node_refuse.stv: main.Key.cmp: none
+map_node_refuse.stv: main.Key.drop: none
+map_node_refuse.stv: main.big: none
+map_node_refuse.stv: main.take: alloc
+map_node_refuse.stv: main.take_all: alloc trap
+map_node_refuse.stv: main.check: trap
+map_node_refuse.stv: main.check.0: trap
+map_node_refuse.stv: main.refused: alloc trap
+map_node_refuse.stv: main.main: alloc trap io block
+=== conformance/std/map_node_runs.stv exit 0
+map_node_runs.stv: main.mix: none
+map_node_runs.stv: main.next: none
+map_node_runs.stv: main.key: trap
+map_node_runs.stv: main.val: trap
+map_node_runs.stv: main.Key.drop: trap
+map_node_runs.stv: main.Val.drop: trap
+map_node_runs.stv: main.Key.cmp: none
+map_node_runs.stv: main.look: trap
+map_node_runs.stv: main.look.0: none
+map_node_runs.stv: main.run: alloc trap io block
+map_node_runs.stv: main.run.0: none
+map_node_runs.stv: main.main: alloc trap io block
+=== conformance/std/map_node_sizes.stv exit 0
+map_node_sizes.stv: main.check: trap
+map_node_sizes.stv: main.check.0: trap
+map_node_sizes.stv: main.fill_and_empty: alloc trap
+map_node_sizes.stv: main.main: alloc trap io block
+=== conformance/std/map_node_too_high.stv exit 0
+map_node_too_high.stv: main.tower: alloc trap
+map_node_too_high.stv: main.main: alloc trap
+=== conformance/std/map_node_tree.stv exit 0
+map_node_tree.stv: main.Val.drop: alloc trap io block
+map_node_tree.stv: main.leaf: alloc trap io block
+map_node_tree.stv: main.show: alloc trap io block
+map_node_tree.stv: main.main: alloc trap io block
+=== conformance/std/map_node_types.stv exit 0
+map_node_types.stv: main.Zero.make: none
+map_node_types.stv: main.Zero.code: none
+map_node_types.stv: main.Wide.make: none
+map_node_types.stv: main.Wide.code: none
+map_node_types.stv: main.u8.make: none
+map_node_types.stv: main.u8.code: none
+map_node_types.stv: main.u32.make: none
+map_node_types.stv: main.u32.code: none
+map_node_types.stv: main.Zero.cmp: none
+map_node_types.stv: main.Wide.cmp: none
+map_node_types.stv: main.run<Wide, u8>: alloc trap io block
+map_node_types.stv: main.run<Zero, Zero>: alloc trap io block
+map_node_types.stv: main.run<Zero, u32>: alloc trap io block
+map_node_types.stv: main.run<u32, Zero>: alloc trap io block
+map_node_types.stv: main.run<u8, Wide>: alloc trap io block
+map_node_types.stv: main.run<u8, u8>: alloc trap io block
+map_node_types.stv: main.run<Wide, u8>.0: trap
+map_node_types.stv: main.run<Zero, Zero>.0: trap
+map_node_types.stv: main.run<Zero, u32>.0: trap
+map_node_types.stv: main.run<u32, Zero>.0: trap
+map_node_types.stv: main.run<u8, Wide>.0: trap
+map_node_types.stv: main.run<u8, u8>.0: trap
+map_node_types.stv: main.main: alloc trap io block
+=== conformance/std/map_node_views.stv exit 0
+map_node_views.stv: main.Word.cmp: trap
+map_node_views.stv: main.count: alloc trap
+map_node_views.stv: main.words: alloc trap io block
+map_node_views.stv: main.words.0: alloc trap io block
+map_node_views.stv: main.values: alloc trap io block
+map_node_views.stv: main.main: alloc trap io block
 === conformance/std/math_clamp_panic.stv exit 0
 math_clamp_panic.stv: main.main: trap
 === conformance/std/math_ilog2_panic.stv exit 0
@@ -7870,10 +8093,10 @@ math_transcendentals.stv: main.check_accuracy_f64: trap
 math_transcendentals.stv: main.check_f32_transcendentals: trap
 math_transcendentals.stv: main.main: trap io block
 === conformance/std/mem_offset.stv exit 0
-mem_offset.stv: main.check<Rec>: alloc trap unsafe io block
-mem_offset.stv: main.check<u32>: alloc trap unsafe io block
-mem_offset.stv: main.check<u64x2>: alloc trap unsafe io block
-mem_offset.stv: main.check<u8>: alloc trap unsafe io block
+mem_offset.stv: main.check<Rec>: alloc trap io block
+mem_offset.stv: main.check<u32>: alloc trap io block
+mem_offset.stv: main.check<u64x2>: alloc trap io block
+mem_offset.stv: main.check<u8>: alloc trap io block
 mem_offset.stv: main.main: alloc trap unsafe io block
 === conformance/std/mem_slice_parts.stv exit 0
 mem_slice_parts.stv: main.bytes_sum: trap
@@ -7894,6 +8117,14 @@ one_thread_spin_join.stv: main.main.1: none
 === conformance/std/one_thread_spin_scope.stv exit 0
 one_thread_spin_scope.stv: main.main: alloc trap io block
 one_thread_spin_scope.stv: main.main.0: none
+=== conformance/std/pair_alignment.stv exit 0
+pair_alignment.stv: main.big: none
+pair_alignment.stv: main.main: alloc trap io block
+pair_alignment.stv: main.main.0: trap
+=== conformance/std/par_for_mut_nested.stv exit 0
+par_for_mut_nested.stv: main.main: alloc trap io block
+par_for_mut_nested.stv: main.main.0: alloc trap io block
+par_for_mut_nested.stv: main.main.1: trap
 === conformance/std/path_ops.stv exit 0
 path_ops.stv: main.assert_opt_str: trap
 path_ops.stv: main.assert_opt_bytes: trap
@@ -7908,6 +8139,16 @@ run_wasm_arena_slices.stv: main.main: alloc trap
 === conformance/std/run_wasm_endian.stv exit 0
 run_wasm_endian.stv: main.swapped: none
 run_wasm_endian.stv: main.main: alloc trap io block
+=== conformance/std/slice_cast.stv exit 0
+slice_cast.stv: main.main: alloc trap io block
+=== conformance/std/slice_cast_grows.stv exit 0
+slice_cast_grows.stv: main.main: alloc trap io block
+=== conformance/std/slice_cast_own_type_align.stv exit 0
+slice_cast_own_type_align.stv: main.main: alloc trap io block
+=== conformance/std/slice_cast_own_type_size.stv exit 0
+slice_cast_own_type_size.stv: main.main: alloc trap io block
+=== conformance/std/slice_cast_own_types.stv exit 0
+slice_cast_own_types.stv: main.main: alloc trap io block
 === conformance/std/slice_copy_eq_sizes.stv exit 0
 slice_copy_eq_sizes.stv: main.pat: none
 slice_copy_eq_sizes.stv: main.check_len: alloc trap
@@ -7934,12 +8175,21 @@ slice_sort.stv: main.test_strings_and_views.6: none
 slice_sort.stv: main.test_strings_and_views.7: none
 slice_sort.stv: main.test_strings_and_views.8: none
 slice_sort.stv: main.main: alloc trap io block
+=== conformance/std/slice_split_at.stv exit 0
+slice_split_at.stv: main.main: alloc trap io block
+slice_split_at.stv: main.main.0: trap
+=== conformance/std/slice_split_at_bounds.stv exit 0
+slice_split_at_bounds.stv: main.main: alloc trap io block
+=== conformance/std/slice_split_at_mut_bounds.stv exit 0
+slice_split_at_mut_bounds.stv: main.main: alloc trap io block
 === conformance/std/slice_sum_trap_u32.stv exit 0
 slice_sum_trap_u32.stv: main.main: trap
 === conformance/std/slice_sum_trap_u64.stv exit 0
 slice_sum_trap_u64.stv: main.main: alloc trap
 === conformance/std/slice_sum_unsigned_edges.stv exit 0
 slice_sum_unsigned_edges.stv: main.main: alloc trap io block
+=== conformance/std/slice_swap_ends.stv exit 0
+slice_swap_ends.stv: main.main: alloc trap io block
 === conformance/std/slice_u8_edges.stv exit 0
 slice_u8_edges.stv: main.fill_pattern: trap
 slice_u8_edges.stv: main.check_eq_find_fill: alloc trap
@@ -7947,14 +8197,64 @@ slice_u8_edges.stv: main.check_find_any: alloc trap
 slice_u8_edges.stv: main.main: alloc trap io block
 === conformance/std/slice_u8_search.stv exit 0
 slice_u8_search.stv: main.main: alloc trap io block
+=== conformance/std/slots_adjacent_blocks.stv exit 0
+slots_adjacent_blocks.stv: main.mk: alloc trap
+slots_adjacent_blocks.stv: main.main: alloc trap
+slots_adjacent_blocks.stv: main.main.0: trap
+slots_adjacent_blocks.stv: main.main.1: trap
+=== conformance/std/slots_fill_one_part.stv exit 0
+slots_fill_one_part.stv: main.bad_bytes: alloc trap
+slots_fill_one_part.stv: main.bad_bytes.0: trap
+slots_fill_one_part.stv: main.bad_words: alloc trap
+slots_fill_one_part.stv: main.bad_words.0: trap
+slots_fill_one_part.stv: main.main: alloc trap io block
+=== conformance/std/slots_fill_with.stv exit 0
+slots_fill_with.stv: main.main: alloc trap io block
+slots_fill_with.stv: main.main.0: alloc trap io block
+slots_fill_with.stv: main.main.1: trap
+slots_fill_with.stv: main.main.2: none
+slots_fill_with.stv: main.main.3: alloc trap
+slots_fill_with.stv: main.main.4: alloc trap
+=== conformance/std/slots_full_block_joins.stv exit 0
+slots_full_block_joins.stv: main.mk: alloc trap
+slots_full_block_joins.stv: main.main: alloc trap io block
+slots_full_block_joins.stv: main.main.0: alloc trap io block
+slots_full_block_joins.stv: main.main.1: alloc trap io block
+=== conformance/std/slots_split_join.stv exit 0
+slots_split_join.stv: main.main: alloc trap io block
+slots_split_join.stv: main.main.0: trap
+=== conformance/std/slots_two_threads.stv exit 0
+slots_two_threads.stv: main.main: alloc trap io block
+slots_two_threads.stv: main.main.0: alloc trap io block
+slots_two_threads.stv: main.main.1: trap
+=== conformance/std/slots_wrong_part.stv exit 0
+slots_wrong_part.stv: main.main: alloc trap
+slots_wrong_part.stv: main.main.0: alloc trap
+=== conformance/std/slots_zero_sized.stv exit 0
+slots_zero_sized.stv: main.tok: none
+slots_zero_sized.stv: main.Tok.drop: none
+slots_zero_sized.stv: main.main: alloc trap io block
+slots_zero_sized.stv: main.main.0: trap
+slots_zero_sized.stv: main.main.1: trap
+slots_zero_sized.stv: main.main.2: trap
 === conformance/std/soa_permute_dup.stv exit 0
 soa_permute_dup.stv: main.main: alloc trap
 === conformance/std/soa_swap_remove_bounds.stv exit 0
 soa_swap_remove_bounds.stv: main.main: alloc trap
+=== conformance/std/sort_no_order.stv exit 0
+sort_no_order.stv: main.try_all: alloc trap
+sort_no_order.stv: main.try_all.0: none
+sort_no_order.stv: main.main: alloc trap io block
 === conformance/std/string_ergo.stv exit 0
 string_ergo.stv: main.main: alloc trap io block
 === conformance/std/string_utf8_edges.stv exit 0
 string_utf8_edges.stv: main.main: alloc trap io block
+=== conformance/std/sync_parts_in_order.stv exit 0
+sync_parts_in_order.stv: main.value: none
+sync_parts_in_order.stv: main.parallel: alloc trap io block
+sync_parts_in_order.stv: main.parallel.0: alloc trap io block
+sync_parts_in_order.stv: main.parallel.1: trap
+sync_parts_in_order.stv: main.main: alloc trap io block
 === conformance/std/thread_non_guard_fault.stv exit 0
 thread_non_guard_fault.stv: main.churn: alloc trap io block
 thread_non_guard_fault.stv: main.churn.0: trap
@@ -7968,11 +8268,25 @@ thread_non_guard_fault.stv: main.main.4: alloc trap io block
 thread_non_guard_fault.stv: main.main.5: unsafe
 === conformance/std/time_monotonic.stv exit 0
 time_monotonic.stv: main.main: alloc trap io block
+=== conformance/std/vec_capacity_edges.stv exit 0
+vec_capacity_edges.stv: main.refused: alloc trap
+vec_capacity_edges.stv: main.main: alloc trap io block
 === conformance/std/vec_ergo.stv exit 0
 vec_ergo.stv: main.take_from_temp_slice: alloc trap
 vec_ergo.stv: main.main: alloc trap io block
 === conformance/std/vec_exact_capacity.stv exit 0
 vec_exact_capacity.stv: main.main: alloc trap io block
+=== conformance/std/vec_filled_zero_sized.stv exit 0
+vec_filled_zero_sized.stv: main.main: alloc trap io block
+=== conformance/std/vec_growth_sizes.stv exit 0
+vec_growth_sizes.stv: main.table<Empty>: alloc trap io block
+vec_growth_sizes.stv: main.table<S1025>: alloc trap io block
+vec_growth_sizes.stv: main.table<S24>: alloc trap io block
+vec_growth_sizes.stv: main.table<S3>: alloc trap io block
+vec_growth_sizes.stv: main.table<u16>: alloc trap io block
+vec_growth_sizes.stv: main.table<u64>: alloc trap io block
+vec_growth_sizes.stv: main.table<u8>: alloc trap io block
+vec_growth_sizes.stv: main.main: alloc trap io block
 === conformance/std/vec_permute_len.stv exit 0
 vec_permute_len.stv: main.main: alloc trap
 === conformance/std/vec_permute_range.stv exit 0
@@ -7981,6 +8295,9 @@ vec_permute_range.stv: main.main: alloc trap
 vec_reserve_room.stv: main.lowbit: none
 vec_reserve_room.stv: main.addr: none
 vec_reserve_room.stv: main.main: alloc trap io block
+=== conformance/std/vec_room.stv exit 0
+vec_room.stv: main.text: alloc trap io block
+vec_room.stv: main.main: alloc trap io block
 === conformance/std/vec_soa_reorder.stv exit 0
 vec_soa_reorder.stv: main.Loud.drop: none
 vec_soa_reorder.stv: main.drops: none
@@ -7993,6 +8310,8 @@ vec_soa_reorder.stv: main.soa_part: alloc trap io block
 vec_soa_reorder.stv: main.main: alloc trap io block
 === conformance/std/vec_swap_bounds.stv exit 0
 vec_swap_bounds.stv: main.main: alloc trap
+=== conformance/std/vec_swap_first_bounds.stv exit 0
+vec_swap_first_bounds.stv: main.main: alloc trap
 === conformance/suggest/fix_comment.stv exit 0
 fix_comment.stv: main.f: none
 fix_comment.stv: main.g: none
@@ -8523,6 +8842,8 @@ flat_accept.stv: main.main: none
 -- codes: E1407 E1408
 === conformance/types/flat_reject.stv exit 1
 -- codes: E1407
+=== conformance/types/flat_std_reject.stv exit 1
+-- codes: E1407
 === conformance/types/frame_size_limit.stv exit 1
 -- codes: E0911
 === conformance/types/frame_values.stv exit 1
@@ -8942,7 +9263,7 @@ select_aggregates.stv: main.main: alloc trap io block
 === conformance/types/select_drop.stv exit 0
 select_drop.stv: main.Loud.drop: alloc trap io block
 select_drop.stv: main.pick_loud: alloc trap io block
-select_drop.stv: main.pick_string: alloc trap
+select_drop.stv: main.pick_string: alloc
 select_drop.stv: main.pick_vec: alloc trap io block
 select_drop.stv: main.main: alloc trap io block
 === conformance/types/select_mismatch.stv exit 1
@@ -9110,6 +9431,8 @@ fnval_item_from.stv: main.use_items: trap
 -- codes: E0510 E0521
 === conformance/views/fnval_union.stv exit 1
 -- codes: E0501
+=== conformance/views/forget_neg.stv exit 1
+-- codes: E0412
 === conformance/views/from_neg_bound_dispatch.stv exit 1
 -- codes: E0501 E0513
 === conformance/views/from_neg_clause_forms.stv exit 1
@@ -9238,6 +9561,8 @@ from_wide_params.stv: main.ret_past_ref: none
 from_wide_params.stv: main.store_past: none
 from_wide_params.stv: main.store_next_to_view: none
 from_wide_params.stv: main.main: none
+=== conformance/views/kernel_types_neg.stv exit 1
+-- codes: E0106 E0501 E0803
 === conformance/views/neg_e0410_fields.stv exit 1
 -- codes: E0410
 === conformance/views/neg_e0412_forget.stv exit 1

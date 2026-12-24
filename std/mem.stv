@@ -23,6 +23,8 @@
 //       padding too.
 
 import runtime.alloc;
+import runtime.panic;
+import std.bytes;
 
 pub fn type_size<T: view>() -> usize {
     return size_of::<T>();
@@ -45,13 +47,9 @@ pub fn replace<T: view>(dst: &mut T from v, v: T) -> T from copy dst {
     return old;
 }
 
-// Exchanges *a and *b (two `&mut` never overlap).
 pub fn swap<T: view>(a: &mut T from copy b, b: &mut T from copy a) {
     let pa = &mut *a as *mut T;
-    let pb = &mut *b as *mut T;
-    let t = unsafe("pa comes from a: valid and initialized") pa.read();
-    unsafe("pa was moved out; pb is valid and does not overlap pa (a and b are both &mut)") { pa.write(pb.read()); }
-    unsafe("pb was moved out by the read above") { pb.write(t); }
+    unsafe("view: pa comes from a and does not overlap b, and the read moved *a out: the write refills it without dropping, and no call stands between the write of b and this one") { pa.write(replace(b, unsafe("view: pa comes from a, valid and initialized; what moves out here is stored in b, and a stop before that leaves both as they were") pa.read())); }
 }
 
 // Ends the ownership of x without running its destructor: x moves into a scratch block by a
@@ -82,16 +80,21 @@ pub fn add_mut<T: view>(p: *mut T, i: usize) -> *mut T {
     return ((p as usize) + i * type_size::<T>()) as *mut T;
 }
 
-// p + i elements without the overflow checks of `add`: an allocation never reaches past usize,
-// so an offset inside one cannot wrap.
-pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
-fn offset<T: view>(p: *const T, i: usize) -> *const T {
-    return ((p as usize) +% i *% type_size::<T>()) as *const T;
+pub fn offset<T: view>(p: *const T, i: usize) -> *const T {
+    return at(p as *mut T, i) as *const T;
 }
 
-pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
-fn offset_mut<T: view>(p: *mut T, i: usize) -> *mut T {
-    return ((p as usize) +% i *% type_size::<T>()) as *mut T;
+pub fn offset_mut<T: view>(p: *mut T, i: usize) -> *mut T {
+    return at(p, i);
+}
+
+pub fn align_to(n: usize, al: usize) -> usize {
+    let mask = al -% 1;
+    return (n +% mask) & ~mask;
+}
+
+pub fn at<T: view>(p: *mut T, i: usize) -> *mut T {
+    return ((p as usize) +% i *% size_of::<T>()) as *mut T;
 }
 
 // (data, len) of a slice and of a str (A3). The compiler lowers a call of `slice_ptr`,
@@ -109,13 +112,18 @@ pub fn slice_ptr_mut<T: view>(xs: &mut [T]) -> *mut T {
     return parts[0] as *mut T;
 }
 
+pub unsafe("p..p+len holds initialized T that nothing else reaches while the result is used")
+fn slice_at<T: view>(p: *mut T, len: usize) -> &mut [T] {
+    return unsafe("p..p+len are initialized T for the result alone (this fn's obligation); a pointee of no bytes needs only an address") slice_mut(&mut *(p as *mut ()), p, len);
+}
+
 pub fn str_ptr(s: &str) -> *const u8 {
     let parts = unsafe("a str reference is (data pointer, length)") *(&s as *const &str as *const [usize; 2]);
     return parts[0] as *const u8;
 }
 
 pub fn str_bytes(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
+    return bytes.of_str(s);
 }
 
 // The slice of len elements at p, borrowed from owner (A3, A4).
@@ -139,22 +147,59 @@ fn str_from<O>(owner: &O, p: *const u8, len: usize) -> &str from owner {
     return unsafe("a str reference is (data pointer, byte length)") *(&parts as *const [usize; 2] as *const &str);
 }
 
-// ---- float bits (same size, every bit pattern valid) ----
+pub unsafe("view: every bit pattern is a value of the type, and no byte of it is padding") trait Plain {}
+
+unsafe("view: a u8 is its bits, and any bits of that size are one") impl Plain for u8 {}
+unsafe("view: a u16 is its bits, and any bits of that size are one") impl Plain for u16 {}
+unsafe("view: a u32 is its bits, and any bits of that size are one") impl Plain for u32 {}
+unsafe("view: a u64 is its bits, and any bits of that size are one") impl Plain for u64 {}
+unsafe("view: a usize is its bits, and any bits of that size are one") impl Plain for usize {}
+unsafe("view: an i8 is its bits, and any bits of that size are one") impl Plain for i8 {}
+unsafe("view: an i16 is its bits, and any bits of that size are one") impl Plain for i16 {}
+unsafe("view: an i32 is its bits, and any bits of that size are one") impl Plain for i32 {}
+unsafe("view: an i64 is its bits, and any bits of that size are one") impl Plain for i64 {}
+unsafe("view: an isize is its bits, and any bits of that size are one") impl Plain for isize {}
+unsafe("view: an f32 is its 32 bits, NaNs included") impl Plain for f32 {}
+unsafe("view: an f64 is its 64 bits, NaNs included") impl Plain for f64 {}
+
+fn parts_of<T: Plain, U: Plain>() -> usize {
+    if size_of::<U>() == 0 || size_of::<T>() % size_of::<U>() != 0 || align_of::<U>() > align_of::<T>() { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+    return size_of::<T>() / size_of::<U>();
+}
+
+pub fn cast<T: Plain, U: Plain>(xs: &[T]) -> &[U] from xs {
+    let n = xs.len() *% parts_of::<T, U>();
+    return unsafe("view: parts_of comes back only when a T is a whole number of U at an address that suits U; every byte of xs has a value, and any bytes are a U") slice(xs, slice_ptr(xs) as *const U, n);
+}
+
+pub fn cast_mut<T: Plain, U: Plain>(xs: &mut [T]) -> &mut [U] from xs {
+    let n = xs.len() *% parts_of::<T, U>();
+    let p = slice_ptr_mut(xs) as *mut U;
+    return unsafe("view: parts_of comes back only when a T is a whole number of U at an address that suits U; any bytes are a U, and what is written through the result is a T again; xs stays borrowed") slice_mut(xs, p, n);
+}
+
+pub fn try_cast<T: Plain, U: Plain>(xs: &[T]) -> Option<&[U]> from xs {
+    let p = slice_ptr(xs) as *const U;
+    let size = size_of::<U>();
+    let bytes = xs.len() *% size_of::<T>();
+    if size == 0 || (p as usize) & (align_of::<U>() -% 1) != 0 || bytes % size != 0 { return Option.None; }
+    return Option.Some(unsafe("view: the address suits U and the bytes of xs are a whole number of U; every one of them has a value, and any bytes are a U") slice(xs, p, bytes / size));
+}
 
 pub fn f64_bits(x: f64) -> u64 {
-    return unsafe("f64 and u64 have the same size and every u64 is valid") *(&x as *const f64 as *const u64);
+    return unsafe("view: f64 and u64 have the same size and alignment, and every u64 is valid") *(&x as *const f64 as *const u64);
 }
 
 pub fn f64_from_bits(b: u64) -> f64 {
-    return unsafe("f64 and u64 have the same size and every bit pattern is an f64") *(&b as *const u64 as *const f64);
+    return unsafe("view: f64 and u64 have the same size and alignment, and every bit pattern is an f64") *(&b as *const u64 as *const f64);
 }
 
 pub fn f32_bits(x: f32) -> u32 {
-    return unsafe("f32 and u32 have the same size and every u32 is valid") *(&x as *const f32 as *const u32);
+    return unsafe("view: f32 and u32 have the same size and alignment, and every u32 is valid") *(&x as *const f32 as *const u32);
 }
 
 pub fn f32_from_bits(b: u32) -> f32 {
-    return unsafe("f32 and u32 have the same size and every bit pattern is an f32") *(&b as *const u32 as *const f32);
+    return unsafe("view: f32 and u32 have the same size and alignment, and every bit pattern is an f32") *(&b as *const u32 as *const f32);
 }
 
 // ---- all-zero values ----

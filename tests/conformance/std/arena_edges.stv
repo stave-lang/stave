@@ -1,0 +1,30 @@
+//~ STDOUT arena_edges.stdout
+import std.arena;
+import std.io;
+
+struct Big { a: [u64; 1024] }
+
+impl Copy for Big {}
+
+struct Z {}
+
+impl Copy for Z {}
+
+fn main() {
+    let a = arena.Arena.new(100);
+    let _ = a.alloc(1u8);
+    let r0 = a.try_alloc_slice(0x2000_0000_0000_0001, 7u64).is_err();
+    let r1 = a.try_alloc_slice(0xFFFF_FFFF_FFFF_FFFF, 7u8).is_err();
+    let r2 = a.try_alloc_slice(0x1FFF_FFFF_FFFF_FFFF, 7u64).is_err();
+    let z = a.alloc_slice(0xFFFF_FFFF_FFFF_FFFF, Z.{}).len();
+    let e = a.alloc_slice(0, 7u64).len();
+    let u = a.used();
+    let x = a.alloc_slice(11, 5u64);
+    let r3 = a.try_alloc(1u64).is_err();
+    let r4 = a.try_alloc_slice(5, 1u8).is_err();
+    let n = arena.Arena.new(0);
+    let r5 = n.try_alloc(1u8).is_err();
+    let r6 = arena.Arena.try_new(0xFFFF_FFFF_FFFF_FFFF).is_err();
+    let sum = x[0] + x[10];
+    io.print(f"{r0} {r1} {r2} {z} {e} {u} {r3} {r4} {r5} {r6} {sum}\n");
+}

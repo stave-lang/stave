@@ -1,0 +1,30 @@
+//~ STDOUT vec_room.stdout
+import std.bytes;
+import std.io;
+import std.vec;
+
+fn text() -> vec.Vec<u8> {
+    return io.read_file("/proc/self/comm").unwrap();
+}
+
+fn main() {
+    let mut v = vec.Vec::<u8>.with_capacity(8);
+    v.push(1);
+    let cap = v.capacity();
+    let l0 = v.room(3).left();
+    let l1 = v.room(0xFFFF_FFFF_FFFF_FFFF).left();
+    let rest = l1 == cap - 1;
+    let mut r = v.room(5);
+    let at0 = r.at() as usize;
+    let g0 = r.got();
+    let first = at0 == bytes.addr(v.as_slice()) + 1;
+    let len = v.len();
+    io.print(f"{l0} {rest} {g0} {first} {len}\n");
+    let mut none = vec.Vec::<u8>.new();
+    let n0 = none.room(9).left();
+    let len0 = none.len();
+    io.print(f"{n0} {len0}\n");
+    let whole = text();
+    let filled = whole.len() > 1 && whole[whole.len() - 1] == 10;
+    io.print(f"{filled}\n");
+}

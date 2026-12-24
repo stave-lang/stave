@@ -1,0 +1,41 @@
+//~ STDOUT vec_capacity_edges.stdout
+import std.io;
+import std.string;
+import std.vec;
+
+struct Big { a: [u64; 1024] }
+
+impl Copy for Big {}
+
+fn refused(n: usize) -> bool {
+    let mut w = vec.Vec::<Big>.new();
+    let a = w.try_reserve(n).is_err();
+    let b = vec.Vec::<Big>.try_with_capacity(n).is_err();
+    let c = vec.Vec::<[u64; 1024]>.try_zeroed(n).is_err();
+    return a && b && c && w.capacity() == 0;
+}
+
+fn main() {
+    let mut v = vec.Vec::<string.String>.with_capacity(0);
+    let c0 = v.capacity();
+    v.reserve(0);
+    let c1 = v.capacity();
+    v.push(string.String.from_str("hello there, a long string"));
+    let r0 = v.try_reserve(0xFFFF_FFFF_FFFF_FFFF).is_err();
+    let r1 = v.try_reserve(0xFFFF_FFFF_FFFF_FFFE).is_err();
+    let c2 = v.capacity();
+    let s = v[0].as_str();
+    io.print(f"{c0} {c1} {r0} {r1} {c2} {s}\n");
+    for _i in 0usize..1000 {
+        let mut a = vec.Vec::<u64>.with_capacity(0);
+        let mut b = vec.Vec::<u64>.with_capacity(8);
+        b.push(7);
+        a.push(9);
+        if b[0] != 7 { io.print("shared\n"); }
+    }
+    let s0 = refused(0x0008_0000_0000_0000);
+    let s1 = refused(0x0008_0000_0000_0001);
+    let s2 = refused(0xFFFF_FFFF_FFFF_FFFF);
+    let s3 = refused(0x0007_FFFF_FFFF_FFFF);
+    io.print(f"{s0} {s1} {s2} {s3}\n");
+}

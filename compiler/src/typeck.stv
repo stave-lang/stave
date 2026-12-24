@@ -2944,7 +2944,7 @@ impl tc_rows.Typeck {
             thread.par_for_mut(runs.as_mut_slice(), fn(_i: usize, r: &mut tc_par.Run) {
                 let mut k = next.fetch_add(1);
                 if k >= n { return; }
-                let mut fork = tc_fork.signatures(main);
+                let mut fork = unsafe("checking a body only reads sg.cx.uses and sg.cx.parent: both are filled by the signatures") tc_fork.signatures(main);
                 let mut tc = checker(&mut fork.sg, p);
                 while k < n {
                     let part = tc.chunk(&mut fork.sg, p, plan, plan.queue.as_slice()[k] as usize);

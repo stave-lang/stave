@@ -164,8 +164,9 @@ still storing its report, the last report is the one before it. `stave_last_pani
    belongs behind a lock per session. In a dead library a call that waits for a lock fails with kind
    `Poisoned` too, within a second, whatever the state of that lock.
 6. Not covered: `static mut` data and memory behind raw pointers that the call left half changed (a
-   `BTreeMap` whose `clear` panicked in a `drop` must not be used again), and faults in `unsafe` code, which
-   are signals of the host process.
+   `BTreeMap` whose `clear` panicked in a `drop` keeps an unspecified part of its entries and a wrong length
+   until a later `clear` ends; no memory is damaged), and faults in `unsafe` code, which are signals of the
+   host process.
 7. Running out of stack is a panic (`StackOverflow`), on any host thread: the members of a call cycle and
    every fn made a fn value test the space left before they use it.
 

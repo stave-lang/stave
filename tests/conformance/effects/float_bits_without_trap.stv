@@ -1,0 +1,22 @@
+//~ STDOUT float_bits_without_trap.stdout
+import std.mem;
+import std.math;
+import std.io;
+
+fn a(x: f64) -> u64 without(trap) { return mem.f64_bits(x); }
+fn b(x: u64) -> f64 without(trap) { return mem.f64_from_bits(x); }
+fn e(x: f64) -> f64 without(trap) { return math.abs(x); }
+fn g(x: f64, y: f64) -> f64 without(trap) { return math.copysign(x, y); }
+fn h(x: f32) -> f32 without(trap) { return math.abs_f32(x); }
+fn n(x: f64) -> bool without(trap) { return math.is_nan(x); }
+
+fn main() -> i32 {
+    let p = a(1.5);
+    let q = b(p);
+    let t = e(-1.0);
+    let v = g(1.0, -2.0);
+    let w = h(-2.0);
+    let z = n(1.0);
+    io.print(f"{p} {q} {t} {v} {w} {z}\n");
+    return 0;
+}

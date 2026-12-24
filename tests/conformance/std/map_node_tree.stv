@@ -1,0 +1,84 @@
+//~ STDOUT map_node_tree.stdout
+import std.debug;
+import std.io;
+import std.mem;
+import std.node;
+
+struct Val { v: u32 }
+
+impl Drop for Val {
+    fn drop(&mut self) {
+        io.print(f" -{self.v}");
+    }
+}
+
+fn leaf(from_v: u32, n: usize) -> node.Node<u32, Val> {
+    let mut l = node.Node::<u32, Val>.try_new(true);
+    for i in 0..n {
+        let v = from_v + i as% u32;
+        l.put(i, v, Val.{ v: v });
+    }
+    return l;
+}
+
+fn show(what: &str, n: &node.Node<u32, Val>) {
+    io.print(f"{what}:");
+    for i in 0..n.len() {
+        let (k, v) = n.entry(i);
+        debug.assert(*k == v.v && n.keys()[i] == n.val(i).v, "key and value");
+        let x = *k;
+        io.print(f" {x}");
+    }
+    if !n.is_leaf() {
+        for i in 0..=n.len() {
+            let c = n.kid(i).len();
+            io.print(f" [{c}]");
+        }
+    }
+    io.print("\n");
+}
+
+fn main() {
+    let mut root = leaf(0, 11);
+    show("leaf", &root);
+    root.raise(node.Node::<u32, Val>.try_new(false));
+    show("raised", &root);
+    root.split_kid(0, 5, node.Node::<u32, Val>.try_new(true));
+    show("split", &root);
+    root.split_kid(1, 2, node.Node::<u32, Val>.try_new(true));
+    show("split again", &root);
+    root.roll_right(0);
+    show("rolled right", &root);
+    root.roll_left(1);
+    show("rolled left", &root);
+    let (k, v) = root.pull(0);
+    io.print(f"pulled {k}:");
+    mem.drop(v);
+    io.print("\n");
+    show("after", &root);
+    let (c, w) = root.kid_mut(1).cut(1);
+    io.print(f"cut {c}:");
+    mem.drop(w);
+    io.print("\n");
+    let old = root.kid_mut(1).set_val(0, Val.{ v: 5 });
+    io.print(f"value {old.v} for a new one:");
+    mem.drop(old);
+    io.print("\n");
+    root.merge(1);
+    show("merged", &root);
+    root.merge(0);
+    show("merged again", &root);
+    let top = root.lower();
+    show("top", &top);
+    show("lowered", &root);
+    root.raise(top);
+    let mut other = leaf(50, 3);
+    mem.swap(&mut other, root.kid_mut(0));
+    show("swapped out", &other);
+    io.print("drops:");
+    mem.drop(root);
+    mem.drop(other);
+    io.print("\n");
+    let n = node.Node::<u32, Val>.none();
+    debug.assert(n.is_none() && n.is_leaf() && n.len() == 0, "no node");
+}

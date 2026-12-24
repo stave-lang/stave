@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at slice_cast_grows.stv:8:"
+import std.io;
+import std.mem;
+
+fn main() -> i32 {
+    let xs = [5u8, 6, 7, 8];
+    let w = mem.cast::<u8, u32>(&xs);
+    let n = w.len();
+    io.print(f"{n}\n");
+    return 0;
+}

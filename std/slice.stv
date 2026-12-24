@@ -78,22 +78,6 @@ extern "stave-intrinsic" {
     fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
 }
 
-// xs as a slice of U: same address, xs.len() * size_of::<T>() / size_of::<U>() elements. One size
-// alone is not enough: `cast::<u8, bool>` yields invalid bools and `cast::<[u8; 8], u64>` a
-// misaligned slice. Copies of any T go through `copy_bytes`, never a cast.
-unsafe("every bit pattern of T is a valid U and U's alignment is at most T's (T, U ints or floats of one size, or U = u8 and T an int or bool)") fn cast<T, U>(xs: &[T]) -> &[U] from xs {
-    let n = xs.len() * size_of::<T>() / size_of::<U>();
-    let p = mem.slice_ptr(xs) as usize as *const U;
-    return unsafe("xs covers n elements of U, every byte of them initialized, at an address aligned for U, and every bit pattern of T is a valid U (this fn's obligation)") mem.slice(xs, p, n);
-}
-
-// The mutable view; callers write only values valid as T (bytes 0 and 1 into a bool slice).
-unsafe("every bit pattern of T is a valid U and U's alignment is at most T's (T, U ints or floats of one size, or U = u8 and T an int or bool); only values valid as T are written through the result") fn cast_mut<T, U>(xs: &mut [T]) -> &mut [U] from xs {
-    let n = xs.len() * size_of::<T>() / size_of::<U>();
-    let p = mem.slice_ptr_mut(xs) as *mut U;
-    return unsafe("xs covers n elements of U at an address aligned for U, borrowed exclusively; every T is a valid U and only values valid as T are written (this fn's obligation)") mem.slice_mut(xs, p, n);
-}
-
 fn some_at(i: usize, bits: u64) -> Option<usize> {
     return Option.Some(i + (bits.ctz() as usize));
 }
@@ -909,7 +893,7 @@ impl [u16] {
     }
 
     pub fn eq(&self, other: &[u16]) -> bool {
-        return unsafe("u16 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most u16's") bytes_eq_any(cast::<u16, u8>(self), cast::<u16, u8>(other));
+        return bytes_eq_any(mem.cast::<u16, u8>(self), mem.cast::<u16, u8>(other));
     }
 
     pub fn fill(&mut self, x: u16) {
@@ -1112,7 +1096,7 @@ impl [u32] {
     }
 
     pub fn eq(&self, other: &[u32]) -> bool {
-        return unsafe("u32 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most u32's") bytes_eq_any(cast::<u32, u8>(self), cast::<u32, u8>(other));
+        return bytes_eq_any(mem.cast::<u32, u8>(self), mem.cast::<u32, u8>(other));
     }
 
     pub fn fill(&mut self, x: u32) {
@@ -1321,7 +1305,7 @@ impl [u64] {
     }
 
     pub fn eq(&self, other: &[u64]) -> bool {
-        return unsafe("u64 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most u64's") bytes_eq_any(cast::<u64, u8>(self), cast::<u64, u8>(other));
+        return bytes_eq_any(mem.cast::<u64, u8>(self), mem.cast::<u64, u8>(other));
     }
 
     pub fn fill(&mut self, x: u64) {
@@ -1444,15 +1428,15 @@ impl [i8] {
     }
 
     pub fn find(&self, x: i8) -> Option<usize> {
-        return unsafe("i8 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most i8's") cast::<i8, u8>(self).find(x as% u8);
+        return mem.cast::<i8, u8>(self).find(x as% u8);
     }
 
     pub fn eq(&self, other: &[i8]) -> bool {
-        return unsafe("i8 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most i8's") bytes_eq_any(cast::<i8, u8>(self), cast::<i8, u8>(other));
+        return bytes_eq_any(mem.cast::<i8, u8>(self), mem.cast::<i8, u8>(other));
     }
 
     pub fn fill(&mut self, x: i8) {
-        unsafe("i8 and u8 are ints of one size and one alignment; fill writes a bit pattern, valid for i8") { cast_mut::<i8, u8>(self).fill(x as% u8); }
+        mem.cast_mut::<i8, u8>(self).fill(x as% u8);
     }
 }
 
@@ -1564,15 +1548,15 @@ impl [i16] {
     }
 
     pub fn find(&self, x: i16) -> Option<usize> {
-        return unsafe("i16 and u16 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<i16, u16>(self).find(x as% u16);
+        return mem.cast::<i16, u16>(self).find(x as% u16);
     }
 
     pub fn eq(&self, other: &[i16]) -> bool {
-        return unsafe("i16 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most i16's") bytes_eq_any(cast::<i16, u8>(self), cast::<i16, u8>(other));
+        return bytes_eq_any(mem.cast::<i16, u8>(self), mem.cast::<i16, u8>(other));
     }
 
     pub fn fill(&mut self, x: i16) {
-        unsafe("i16 and u16 are ints of one size and one alignment; fill writes a bit pattern, valid for i16") { cast_mut::<i16, u16>(self).fill(x as% u16); }
+        mem.cast_mut::<i16, u16>(self).fill(x as% u16);
     }
 }
 
@@ -1684,15 +1668,15 @@ impl [i32] {
     }
 
     pub fn find(&self, x: i32) -> Option<usize> {
-        return unsafe("i32 and u32 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<i32, u32>(self).find(x as% u32);
+        return mem.cast::<i32, u32>(self).find(x as% u32);
     }
 
     pub fn eq(&self, other: &[i32]) -> bool {
-        return unsafe("i32 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most i32's") bytes_eq_any(cast::<i32, u8>(self), cast::<i32, u8>(other));
+        return bytes_eq_any(mem.cast::<i32, u8>(self), mem.cast::<i32, u8>(other));
     }
 
     pub fn fill(&mut self, x: i32) {
-        unsafe("i32 and u32 are ints of one size and one alignment; fill writes a bit pattern, valid for i32") { cast_mut::<i32, u32>(self).fill(x as% u32); }
+        mem.cast_mut::<i32, u32>(self).fill(x as% u32);
     }
 }
 
@@ -1804,80 +1788,80 @@ impl [i64] {
     }
 
     pub fn find(&self, x: i64) -> Option<usize> {
-        return unsafe("i64 and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<i64, u64>(self).find(x as% u64);
+        return mem.cast::<i64, u64>(self).find(x as% u64);
     }
 
     pub fn eq(&self, other: &[i64]) -> bool {
-        return unsafe("i64 has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most i64's") bytes_eq_any(cast::<i64, u8>(self), cast::<i64, u8>(other));
+        return bytes_eq_any(mem.cast::<i64, u8>(self), mem.cast::<i64, u8>(other));
     }
 
     pub fn fill(&mut self, x: i64) {
-        unsafe("i64 and u64 are ints of one size and one alignment; fill writes a bit pattern, valid for i64") { cast_mut::<i64, u64>(self).fill(x as% u64); }
+        mem.cast_mut::<i64, u64>(self).fill(x as% u64);
     }
 }
 
 // usize and isize are 64-bit on every target: the u64 / i64 code.
 impl [usize] {
     pub fn sum(&self) -> usize {
-        return unsafe("usize and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<usize, u64>(self).sum() as usize;
+        return mem.cast::<usize, u64>(self).sum() as usize;
     }
 
     pub fn min(&self) -> Option<usize> {
-        return match unsafe("usize and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<usize, u64>(self).min() {
+        return match mem.cast::<usize, u64>(self).min() {
             Option.Some(x) => Option.Some(x as usize),
             Option.None => Option.None,
         };
     }
 
     pub fn max(&self) -> Option<usize> {
-        return match unsafe("usize and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<usize, u64>(self).max() {
+        return match mem.cast::<usize, u64>(self).max() {
             Option.Some(x) => Option.Some(x as usize),
             Option.None => Option.None,
         };
     }
 
     pub fn find(&self, x: usize) -> Option<usize> {
-        return unsafe("usize and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<usize, u64>(self).find(x as u64);
+        return mem.cast::<usize, u64>(self).find(x as u64);
     }
 
     pub fn eq(&self, other: &[usize]) -> bool {
-        return unsafe("usize has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most usize's") bytes_eq_any(cast::<usize, u8>(self), cast::<usize, u8>(other));
+        return bytes_eq_any(mem.cast::<usize, u8>(self), mem.cast::<usize, u8>(other));
     }
 
     pub fn fill(&mut self, x: usize) {
-        unsafe("usize and u64 are ints of one size and one alignment; fill writes a bit pattern, valid for usize") { cast_mut::<usize, u64>(self).fill(x as u64); }
+        mem.cast_mut::<usize, u64>(self).fill(x as u64);
     }
 }
 
 impl [isize] {
     pub fn sum(&self) -> isize {
-        return unsafe("isize and i64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<isize, i64>(self).sum() as isize;
+        return mem.cast::<isize, i64>(self).sum() as isize;
     }
 
     pub fn min(&self) -> Option<isize> {
-        return match unsafe("isize and i64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<isize, i64>(self).min() {
+        return match mem.cast::<isize, i64>(self).min() {
             Option.Some(x) => Option.Some(x as isize),
             Option.None => Option.None,
         };
     }
 
     pub fn max(&self) -> Option<isize> {
-        return match unsafe("isize and i64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<isize, i64>(self).max() {
+        return match mem.cast::<isize, i64>(self).max() {
             Option.Some(x) => Option.Some(x as isize),
             Option.None => Option.None,
         };
     }
 
     pub fn find(&self, x: isize) -> Option<usize> {
-        return unsafe("isize and u64 are ints of one size and one alignment, and every bit pattern is valid for both") cast::<isize, u64>(self).find(x as% u64);
+        return mem.cast::<isize, u64>(self).find(x as% u64);
     }
 
     pub fn eq(&self, other: &[isize]) -> bool {
-        return unsafe("isize has no padding, each of its bytes is a valid u8, and u8's alignment 1 is at most isize's") bytes_eq_any(cast::<isize, u8>(self), cast::<isize, u8>(other));
+        return bytes_eq_any(mem.cast::<isize, u8>(self), mem.cast::<isize, u8>(other));
     }
 
     pub fn fill(&mut self, x: isize) {
-        unsafe("isize and u64 are ints of one size and one alignment; fill writes a bit pattern, valid for isize") { cast_mut::<isize, u64>(self).fill(x as% u64); }
+        mem.cast_mut::<isize, u64>(self).fill(x as% u64);
     }
 }
 
@@ -2462,7 +2446,7 @@ impl [f32] {
     }
 
     pub fn fill(&mut self, x: f32) {
-        unsafe("f32 and u32 have one size and one alignment, every f32 bit pattern is a valid u32, and fill writes the bits of an f32") { cast_mut::<f32, u32>(self).fill(mem.f32_bits(x)); }
+        mem.cast_mut::<f32, u32>(self).fill(mem.f32_bits(x));
     }
 }
 
@@ -3041,22 +3025,25 @@ impl [f64] {
     }
 
     pub fn fill(&mut self, x: f64) {
-        unsafe("f64 and u64 have one size and one alignment, every f64 bit pattern is a valid u64, and fill writes the bits of an f64") { cast_mut::<f64, u64>(self).fill(mem.f64_bits(x)); }
+        mem.cast_mut::<f64, u64>(self).fill(mem.f64_bits(x));
     }
 }
 
-// A bool is one byte, 0 or 1.
+pub fn bool_bytes(xs: &[bool]) -> &[u8] from xs {
+    return unsafe("view: a bool is one byte of alignment 1, 0 or 1, and both are a u8") mem.slice(xs, mem.slice_ptr(xs) as *const u8, xs.len());
+}
+
 impl [bool] {
     pub fn find(&self, x: bool) -> Option<usize> {
-        return unsafe("a bool is one byte, 0 or 1, a valid u8, and both have alignment 1") cast::<bool, u8>(self).find(x as u8);
+        return bool_bytes(self).find(x as u8);
     }
 
     pub fn eq(&self, other: &[bool]) -> bool {
-        return unsafe("a bool is one byte, 0 or 1, a valid u8, and both have alignment 1") bytes_eq_any(cast::<bool, u8>(self), cast::<bool, u8>(other));
+        return bytes_eq_any(bool_bytes(self), bool_bytes(other));
     }
 
     pub fn fill(&mut self, x: bool) {
-        unsafe("a bool and a u8 are one byte of alignment 1, every bool is a valid u8, and fill writes 0 or 1, a valid bool") { cast_mut::<bool, u8>(self).fill(x as u8); }
+        unsafe("view: a bool is one byte of alignment 1; every byte written is 0 or 1, a bool; self is borrowed exclusively") { fill_raw(mem.slice_ptr_mut(self) as *mut u8, x as u8, self.len()); }
     }
 }
 
@@ -3097,6 +3084,21 @@ impl<T: Copy + view> [T] {
     }
 }
 
+impl<T: view> [T] {
+    pub fn split_at(&self, n: usize) -> (&[T], &[T]) from self {
+        if n > self.len() { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        return (&self[0..n], &self[n..self.len()]);
+    }
+
+    pub fn split_at_mut(&mut self, n: usize) -> (&mut [T], &mut [T]) from self {
+        let all = self.len();
+        if n > all { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+        let p = mem.slice_ptr_mut(self);
+        let q = mem.at(p, n);
+        return unsafe("slots: n <= len: 0..n and n..len are two ranges of self without a common element, each lent once; self stays borrowed while a part lives") (mem.slice_at(p, n), mem.slice_at(q, all -% n));
+    }
+}
+
 // copy_from stores into self: over views it would need a `from` clause, so T is no view.
 impl<T: Copy> [T] {
     pub fn copy_from(&mut self, src: &[T]) {
@@ -3112,16 +3114,17 @@ impl<T: Copy> [T] {
 
 const SORT_INSERTION_MAX: usize = 16;
 
-fn swap_at<T: view>(xs: &mut [T], i: usize, j: usize) {
-    if i == j { return; }
-    let p = mem.slice_ptr_mut(xs);
-    let a = unsafe("i < xs.len() (callers): element i of xs") mem.offset_mut(p, i);
-    let b = unsafe("j < xs.len() (callers): element j of xs") mem.offset_mut(p, j);
-    unsafe("i != j, both < xs.len(): two distinct initialized elements of xs, moved out and refilled; swapping within xs stores no foreign borrow") {
-        let tmp = a.read();
+pub fn swap<T: view>(xs: &mut [T], i: usize, j: usize) -> bool {
+    if i >= xs.len() || j >= xs.len() { return false; }
+    if i == j { return true; }
+    let a = mem.at(mem.slice_ptr_mut(xs), i);
+    let b = mem.at(mem.slice_ptr_mut(xs), j);
+    unsafe("slots: i != j, both below len: two separate elements of xs, each moved out and refilled; no foreign borrow is stored") {
+        let x = a.read();
         a.write(b.read());
-        b.write(tmp);
+        b.write(x);
     }
+    return true;
 }
 
 fn insertion_sort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
@@ -3130,7 +3133,8 @@ fn insertion_sort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
     while i < n {
         let mut j = i;
         while j > 0 && less(&xs[j], &xs[j - 1]) {
-            swap_at(xs, j, j - 1);
+            let p = mem.slice_ptr_mut(xs);
+            unsafe("slots: xs[j] and xs[j - 1] were tested just above: two separate elements of xs") { mem.swap(&mut *mem.at(p, j), &mut *mem.at(p, j -% 1)); }
             j = j - 1;
         }
         i = i + 1;
@@ -3151,7 +3155,7 @@ fn sift_down<T: view>(xs: &mut [T], start: usize, end: usize, less: fn(&T, &T) -
             best = right;
         }
         if best == root { break; }
-        swap_at(xs, root, best);
+        let _ = swap(xs, root, best);
         root = best;
     }
 }
@@ -3167,7 +3171,7 @@ fn heapsort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
     let mut end = n;
     while end > 1 {
         end = end - 1;
-        swap_at(xs, 0, end);
+        let _ = swap(xs, 0, end);
         sift_down(xs, 0, end, less);
     }
 }
@@ -3177,21 +3181,22 @@ fn heapsort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
 fn partition<T: view>(xs: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> bool) -> usize {
     let mid = lo + (hi - lo) / 2;
     let last = hi - 1;
-    if less(&xs[mid], &xs[lo]) { swap_at(xs, lo, mid); }
-    if less(&xs[last], &xs[mid]) { swap_at(xs, mid, last); }
-    if less(&xs[mid], &xs[lo]) { swap_at(xs, lo, mid); }
-    swap_at(xs, lo, mid);
+    if less(&xs[mid], &xs[lo]) { let _ = swap(xs, lo, mid); }
+    if less(&xs[last], &xs[mid]) { let _ = swap(xs, mid, last); }
+    if less(&xs[mid], &xs[lo]) { let _ = swap(xs, lo, mid); }
+    let _ = swap(xs, lo, mid);
     let mut i = lo + 1;
     let mut j = last;
     loop {
         while i <= j && less(&xs[i], &xs[lo]) { i = i + 1; }
         while i <= j && less(&xs[lo], &xs[j]) { j = j - 1; }
         if i >= j { break; }
-        swap_at(xs, i, j);
+        let p = mem.slice_ptr_mut(xs);
+        unsafe("slots: i < j, and the second loop ends with i <= j only after it tested xs[j]: two separate elements of xs") { mem.swap(&mut *mem.at(p, i), &mut *mem.at(p, j)); }
         i = i + 1;
         j = j - 1;
     }
-    swap_at(xs, lo, j);
+    let _ = swap(xs, lo, j);
     return j;
 }
 

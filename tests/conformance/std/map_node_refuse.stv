@@ -1,0 +1,118 @@
+//~ STDOUT map_node_refuse.stdout
+import std.atomic;
+import std.cmp;
+import std.debug;
+import std.io;
+import std.map;
+import std.mem;
+import std.vec;
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct Key { id: u32 }
+
+struct Big { id: u32, room: [u64; 8192] }
+
+impl cmp.Ord for Key {
+    fn cmp(&self, other: &Self) -> cmp.Ordering {
+        return self.id.cmp(&other.id);
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1);
+    }
+}
+
+fn big(id: u32) -> Big {
+    return Big.{ id: id, room: [id as u64; 8192] };
+}
+
+fn take(n: usize) -> vec.Vec<u8> {
+    match vec.Vec::<u8>.try_with_capacity(n) {
+        Result.Ok(v) => { return v; }
+        Result.Err(_) => { return vec.Vec::<u8>.new(); }
+    }
+}
+
+fn take_all(held: &mut vec.Vec<vec.Vec<u8>>) {
+    let mut n: usize = 0x4000_0000_0000;
+    while n > 0 {
+        let v = take(n);
+        if v.capacity() > 0 && held.len() < held.capacity() {
+            held.push(v);
+        } else {
+            n = if n > 1048576 then n / 2 else if n > 270336 then 270336 else 0;
+        }
+    }
+}
+
+fn check(m: &map.BTreeMap<Key, Big>, len: usize) {
+    debug.assert(m.len() == len, "len");
+    let mut seen: usize = 0;
+    m.for_each(fn(k: &Key, v: &Big) {
+        debug.assert(k.id as usize == seen && v.id == k.id && v.room[8191] == k.id as u64, "entry");
+        seen = seen + 1;
+    });
+    debug.assert(seen == len, "seen");
+}
+
+fn refused(m: &mut map.BTreeMap<Key, Big>, id: u32) {
+    let before = DROPS.load();
+    match m.try_insert(Key.{ id: id }, big(id)) {
+        Result.Ok(_) => { debug.assert(false, "an insert that must be refused"); }
+        Result.Err((k, v)) => {
+            debug.assert(k.id == id && v.id == id && v.room[0] == id as u64, "key and value come back");
+            debug.assert(DROPS.load() == before, "nothing dropped");
+        }
+    }
+    debug.assert(DROPS.load() == before + 1, "one key dropped by its caller");
+}
+
+fn main() {
+    let mut held = vec.Vec::<vec.Vec<u8>>.with_capacity(300000);
+    let mut m = map.BTreeMap::<Key, Big>.new();
+    let mut none = map.BTreeMap::<Key, Big>.new();
+    for id in 0u32..11 {
+        let _ = m.insert(Key.{ id: id }, big(id));
+    }
+    let node: usize = 786432;
+    let mut one = take(node);
+    let mut two = take(node);
+    take_all(&mut held);
+
+    refused(&mut none, 0);
+    debug.assert(none.is_empty() && none.first().is_none(), "still empty");
+    refused(&mut m, 11);
+    check(&m, 11);
+    io.print("no node to be had\n");
+
+    mem.drop(one);
+    for _ in 0usize..3 {
+        refused(&mut m, 11);
+        check(&m, 11);
+    }
+    one = take(node);
+    debug.assert(one.capacity() == node, "the leaf went back");
+    io.print("a leaf and no parent\n");
+
+    mem.drop(one);
+    mem.drop(two);
+    match m.try_insert(Key.{ id: 11 }, big(11)) {
+        Result.Ok(old) => { debug.assert(old.is_none(), "a new entry"); }
+        Result.Err(_) => { debug.assert(false, "room for a leaf and a parent"); }
+    }
+    check(&m, 12);
+    match m.try_insert(Key.{ id: 5 }, big(5)) {
+        Result.Ok(old) => { debug.assert(old.unwrap().id == 5, "the old value"); }
+        Result.Err(_) => { debug.assert(false, "no node is needed"); }
+    }
+    check(&m, 12);
+    mem.drop(held);
+    for id in 12u32..40 {
+        let _ = m.insert(Key.{ id: id }, big(id));
+    }
+    check(&m, 40);
+    io.print("both\n");
+}

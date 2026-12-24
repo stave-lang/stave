@@ -2,9 +2,8 @@
 // Only `true`, `false`, `needs_drop::<T>()`, and `!` of one are constant conditions. A `const`
 // item, a local, a comparison, parentheses, or `&&` is computed at run time even where its value
 // is known: both arms are code, and the trap in the other one counts (E1401), inline or behind a
-// call. `vec.Vec<String>` has drop glue: its `clear` runs the element loop, which can trap.
+// call.
 import std.string;
-import std.vec;
 
 const OFF: bool = false;
 
@@ -56,8 +55,19 @@ fn by_and(xs: &[u32], i: usize) -> u32 without(trap) { //~ ERROR E1401
     return 0;
 }
 
-fn clear_strings(v: &mut vec.Vec<string.String>) without(trap) { //~ ERROR E1401
-    v.clear();
+fn only_with_glue<T>(xs: &[u32], i: usize) -> u32 {
+    if needs_drop::<T>() {
+        return xs[i];
+    }
+    return 0;
+}
+
+fn by_glue(xs: &[u32], i: usize) -> u32 without(trap) { //~ ERROR E1401
+    return only_with_glue::<string.String>(xs, i);
+}
+
+fn by_no_glue(xs: &[u32], i: usize) -> u32 without(trap) {
+    return only_with_glue::<u32>(xs, i);
 }
 
 fn main() {}

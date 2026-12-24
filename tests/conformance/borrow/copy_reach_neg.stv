@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+view struct V { pub r: &u32 }
+view struct P { pub p: *mut V }
+impl Copy for P {}
+
+trait Put {
+    fn put(&mut self from x, x: &u32);
+}
+
+impl Put for P {
+    fn put(&mut self from x, x: &u32) {
+        unsafe("p points to a live view that this value stands for") { *(self.p as *mut *const u32) = x as *const u32; }
+    }
+}
+
+fn store<T: Put + Copy + view>(t0: T) {
+    let y: u32 = 7;
+    let mut t = t0;
+    t.put(&y); //~ ERROR E0513
+}
+
+fn main() {
+    let z: u32 = 1;
+    let mut v = V.{ r: &z };
+    store(P.{ p: &mut v as *mut V });
+}

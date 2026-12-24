@@ -1,0 +1,23 @@
+//~ STDOUT slots_two_threads.stdout
+import std.io;
+import std.slots;
+import std.thread;
+import std.vec;
+
+fn main() {
+    let mut v = vec.Vec::<u64>.with_capacity(1000);
+    v.append_by(1000, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (x, y) = s.split(500);
+        let mut p = vec.Vec::<slots.Slots<u64>>.new();
+        p.push(x);
+        p.push(y);
+        thread.par_for_mut(p.as_mut_slice(), fn(i: usize, q: &mut slots.Slots<u64>) {
+            for k in 0u64..500 { let _ = q.put(k + (i as u64) * 1000); }
+        });
+        let b = p.pop().unwrap();
+        let a = p.pop().unwrap();
+        return a.join(b);
+    });
+    let (n, a, b, c) = (v.len(), v[499], v[500], v[999]);
+    io.print(f"{n} {a} {b} {c}\n");
+}

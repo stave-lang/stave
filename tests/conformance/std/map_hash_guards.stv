@@ -1,0 +1,39 @@
+//~ STDOUT map_hash_guards.stdout
+import std.debug;
+import std.io;
+import std.map;
+import std.mem;
+import std.sync;
+
+fn free(m: &sync.Mutex<u32, 0>) -> bool {
+    return m.try_lock().is_some();
+}
+
+fn main() -> i32 {
+    let a = sync.Mutex::<u32, 0>.new(1);
+    let b = sync.Mutex::<u32, 0>.new(2);
+    let c = sync.Mutex::<u32, 0>.new(3);
+    {
+        let mut m = map.HashMap::<u32, sync.MutexGuard<u32, 0>>.new();
+        let _ = m.insert(1, a.try_lock().unwrap());
+        let _ = m.insert(2, b.try_lock().unwrap());
+        debug.assert(!free(&a) && !free(&b) && *m.get(&1).unwrap().get() == 1, "held in the map");
+        let old = m.insert(1, c.try_lock().unwrap());
+        debug.assert(!free(&a) && !free(&c), "the old guard comes back");
+        mem.drop(old);
+        debug.assert(free(&a), "released with the old guard");
+        io.print("replace ok\n");
+        mem.drop(m.remove(&2));
+        debug.assert(free(&b) && !free(&c), "released with the removed guard");
+        io.print("remove ok\n");
+        m.clear();
+        debug.assert(free(&c), "released by clear");
+        io.print("clear ok\n");
+        for i in 0u32..3 { let _ = m.insert(i, (if i == 0 then &a else if i == 1 then &b else &c).try_lock().unwrap()); }
+        m.reserve(40);
+        debug.assert(!free(&a) && !free(&b) && !free(&c), "held through a growth");
+    }
+    debug.assert(free(&a) && free(&b) && free(&c), "released with the map");
+    io.print("drop ok\n");
+    return 0;
+}

@@ -1,0 +1,60 @@
+//~ STDOUT sync_parts_in_order.stdout
+import std.debug;
+import std.io;
+import std.mem;
+import std.slots;
+import std.thread;
+import std.vec;
+
+fn value(i: usize) -> u64 {
+    return (i as u64) *% 0x9E37_79B9_7F4A_7C15;
+}
+
+view struct Part {
+    lo: usize,
+    s: Option<slots.Slots<u64>>,
+}
+
+fn parallel(n: usize, parts: usize) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.with_capacity(n);
+    v.append_by(n, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let mut ps = vec.Vec::<Part>.new();
+        let size = (n + parts - 1) / parts;
+        let mut rest = s;
+        let mut lo = 0usize;
+        while rest.room() > size {
+            let (a, b) = rest.split(size);
+            ps.push(Part.{ lo: lo, s: Option.Some(a) });
+            rest = b;
+            lo = lo + size;
+        }
+        ps.push(Part.{ lo: lo, s: Option.Some(rest) });
+        thread.par_for_mut(ps.as_mut_slice(), fn(_k: usize, p: &mut Part) {
+            let mut i = p.lo;
+            match &mut p.s {
+                Option.Some(s) => { while s.put(value(i)).is_none() { i = i + 1; } }
+                Option.None => {}
+            }
+        });
+        let mut whole: Option<slots.Slots<u64>> = Option.None;
+        for k in 0..ps.len() {
+            let next = mem.replace(&mut ps.as_mut_slice()[k].s, Option.None).unwrap();
+            whole = match whole { Option.Some(w) => Option.Some(w.join(next)), Option.None => Option.Some(next) };
+        }
+        return whole.unwrap();
+    });
+    return v;
+}
+
+fn main() {
+    let mut same = 0usize;
+    for n in 1usize..66 {
+        let want = vec.Vec::<u64>.from_fn(n, value);
+        for parts in 1usize..17 {
+            let got = parallel(n, parts);
+            debug.assert(got.as_slice().eq(want.as_slice()), "the parts hold what one loop writes");
+            same = same + 1;
+        }
+    }
+    io.print(f"{same}\n");
+}

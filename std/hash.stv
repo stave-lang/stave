@@ -46,15 +46,12 @@ impl Hasher {
         let n = bytes.len();
         let mut i: usize = 0;
         if n >= 8 {
-            match bytes.align_to::<8>() {
-                Option.Some(_) => {
-                    let nw = n / 8;
-                    let p = mem.slice_ptr(bytes) as usize as *const u64;
-                    let ws = unsafe("align_to::<8> proved 8-byte alignment (u64 alignment); bytes covers nw * 8 <= n initialized bytes") mem.slice(bytes, p, nw);
+            match mem.try_cast::<u8, u64>(&bytes[0..n & ~7]) {
+                Option.Some(ws) => {
                     for k in 0..ws.len() {
                         self.state = mum(self.state ^ ws[k], P1);
                     }
-                    i = nw * 8;
+                    i = n & ~7;
                 }
                 Option.None => {
                     while i + 16 <= n {

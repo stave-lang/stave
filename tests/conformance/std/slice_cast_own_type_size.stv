@@ -1,0 +1,19 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at slice_cast_own_type_size.stv:16:"
+import std.io;
+import std.mem;
+
+struct Words { a: u32, b: u32, c: u32 }
+impl Copy for Words {}
+unsafe("three words, no padding") impl mem.Plain for Words {}
+
+struct Pair { a: u32, b: u32 }
+impl Copy for Pair {}
+unsafe("two words, no padding") impl mem.Plain for Pair {}
+
+fn main() -> i32 {
+    let w = [Words.{ a: 1, b: 2, c: 3 }; 2];
+    let n = mem.cast::<Words, Pair>(&w).len();
+    io.print(f"{n}\n");
+    return 0;
+}

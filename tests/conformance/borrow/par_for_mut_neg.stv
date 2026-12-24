@@ -1,0 +1,84 @@
+//~ CHECK-ONLY
+import std.cell;
+import std.io;
+import std.sync;
+import std.thread;
+
+view struct Fns { f: fn() }
+
+fn a_fn_value() -> i32 {
+    let c = cell.Cell::<u64>.new(0);
+    let g = fn() { for _i in 0usize..100000 { c.set(c.get() + 1); } };
+    let mut vs = [Fns.{ f: g }, Fns.{ f: g }, Fns.{ f: g }, Fns.{ f: g }];
+    thread.par_for_mut(&mut vs, fn(i: usize, v: &mut Fns) { //~ ERROR E0901
+        let f = v.f;
+        f();
+    });
+    let n = c.get();
+    io.print(f"{n}\n");
+    return 0;
+}
+
+view struct Cells { c: &cell.Cell<u64> }
+
+fn a_cell_reference() -> i32 {
+    let c = cell.Cell::<u64>.new(0);
+    let mut vs = [Cells.{ c: &c }, Cells.{ c: &c }];
+    thread.par_for_mut(&mut vs, fn(i: usize, v: &mut Cells) { for _i in 0usize..100000 { v.c.set(v.c.get() + 1); } }); //~ ERROR E0901
+    let n = c.get();
+    io.print(f"{n}\n");
+    return 0;
+}
+
+fn a_guard() -> i32 {
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let mut gs = [m.lock()];
+    thread.par_for_mut(&mut gs, fn(i: usize, g: &mut sync.MutexGuard<u64, 1>) { *g.get_mut() = 1; }); //~ ERROR E0901
+    return 0;
+}
+
+fn a_local_kept() -> i32 {
+    let z: u32 = 0;
+    let mut vs = [&z, &z, &z];
+    thread.par_for_mut(&mut vs, fn(i: usize, v: &mut &u32) {
+        let t: u32 = 7;
+        *v = &t; //~ ERROR E0513
+    });
+    let a = *vs[0];
+    io.print(f"{a}\n");
+    return 0;
+}
+
+view struct Raw { p: *mut u32 }
+
+fn a_raw_pointer() -> i32 {
+    let mut z: u32 = 0;
+    let mut vs = [Raw.{ p: &mut z as *mut u32 }];
+    thread.par_for_mut(&mut vs, fn(i: usize, v: &mut Raw) { let _ = v.p; }); //~ ERROR E0901
+    return 0;
+}
+
+view struct Out { out: &mut [u64] }
+
+fn two_views_of_one_slice() -> i32 {
+    let mut a = [0u64; 4];
+    let mut ps = vec_of(&mut a);
+    thread.par_for_mut(&mut ps, fn(i: usize, p: &mut Out) { p.out[0] = i as u64; });
+    return 0;
+}
+
+fn vec_of(a: &mut [u64]) -> [Out; 2] from a { return [Out.{ out: a }, Out.{ out: a }]; } //~ ERROR E0501
+
+fn a_captured_fn_value() -> i32 {
+    let c = cell.Cell::<u64>.new(0);
+    let g = fn() { for _i in 0usize..100000 { c.set(c.get() + 1); } };
+    let (_x, _y) = thread.join(fn() -> u32 {
+        g(); //~ ERROR E0802
+        return 0;
+    }, fn() -> u32 { return 0; });
+    let n = c.get();
+    io.print(f"{n}\n");
+    return 0;
+}
+
+fn main() {}

@@ -1,0 +1,16 @@
+//~ STDOUT slots_split_join.stdout
+import std.io;
+import std.slots;
+import std.vec;
+
+fn main() {
+    let mut v = vec.Vec::<u64>.with_capacity(1000);
+    v.append_by(1000, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (mut x, mut y) = s.split(500);
+        x.fill(1);
+        y.fill(2);
+        return x.join(y);
+    });
+    let (n, s) = (v.len(), v.as_slice().sum());
+    io.print(f"{n} {s}\n");
+}

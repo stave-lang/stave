@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at map_node_merge_full.stv:12:"
+import std.node;
+
+fn main() {
+    let mut n = node.Node::<u32, u32>.try_new(true);
+    for i in 0..node.MAX_KEYS { n.put(i, 1, 2); }
+    n.raise(node.Node::<u32, u32>.try_new(false));
+    n.split_kid(0, 5, node.Node::<u32, u32>.try_new(true));
+    for _ in 0usize..5 { n.kid_mut(1).put(0, 1, 2); }
+    n.kid_mut(0).put(0, 1, 2);
+    n.merge(0);
+}

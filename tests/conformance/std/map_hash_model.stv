@@ -1,0 +1,153 @@
+//~ STDOUT map_hash_model.stdout
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+import std.vec;
+
+struct Same { id: u32 }
+
+impl cmp.Eq for Same {
+    fn eq(&self, other: &Self) -> bool { return self.id == other.id; }
+}
+
+impl hash.Hash for Same {
+    fn hash(&self, h: &mut hash.Hasher) { h.write_u8(7); }
+}
+
+struct Plain { id: u32 }
+
+impl cmp.Eq for Plain {
+    fn eq(&self, other: &Self) -> bool { return self.id == other.id; }
+}
+
+impl hash.Hash for Plain {
+    fn hash(&self, h: &mut hash.Hasher) { h.write_u32(self.id); }
+}
+
+struct Row { id: u32, val: u64 }
+
+struct Rng { s: u64 }
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.s = self.s ^ (self.s <<% 13);
+        self.s = self.s ^ (self.s >> 7);
+        self.s = self.s ^ (self.s <<% 17);
+        return ((self.s >> 11) % (n as u64)) as usize;
+    }
+}
+
+fn place(rows: &vec.Vec<Row>, id: u32) -> (bool, usize) {
+    let mut i: usize = 0;
+    while i < rows.len() && rows[i].id < id { i = i + 1; }
+    return (i < rows.len() && rows[i].id == id, i);
+}
+
+fn slot_of(id: u32) -> u64 {
+    let mut h = hash.Hasher.new();
+    h.write_u32(id);
+    return h.finish();
+}
+
+fn last_slots(n: usize, bits: u64, first: u64) -> vec.Vec<u32> {
+    let mut ids = vec.Vec::<u32>.new();
+    let mut id: u32 = 0;
+    while ids.len() < n {
+        if slot_of(id) & bits >= first { ids.push(id); }
+        id = id + 1;
+    }
+    return ids;
+}
+
+fn drive<K: hash.Hash + cmp.Eq>(ids: &vec.Vec<u32>, steps: usize, seed: u64, key: fn(u32) -> K) -> (usize, usize) {
+    let mut m = map.HashMap::<K, u64>.new();
+    let mut rows = vec.Vec::<Row>.new();
+    let mut r = Rng.{ s: seed };
+    let mut most: usize = 0;
+    let mut hits: usize = 0;
+    for step in 0..steps {
+        let id = ids[r.below(ids.len())];
+        let k = key(id);
+        let (there, at) = place(&rows, id);
+        let val = step as u64;
+        let grow = (step / 400) % 2 == 0;
+        let pick = r.below(8);
+        if pick < 2 {
+            let got = m.get(&k);
+            debug.assert(got.is_some() == there, "get finds what is there");
+            if there { debug.assert(*got.unwrap() == rows[at].val, "get reads the value"); }
+        } else if pick == 2 {
+            match m.get_mut(&k) {
+                Option.Some(v) => {
+                    debug.assert(there && *v == rows[at].val, "get_mut reads the value");
+                    *v = val;
+                    rows[at].val = val;
+                }
+                Option.None => { debug.assert(!there, "get_mut misses only what is absent"); }
+            }
+        } else if (pick < 7) == grow {
+            let old = if pick % 2 == 0 then m.insert(k, val) else m.try_insert(k, val).ok().unwrap();
+            debug.assert(old.is_some() == there, "insert reports a replaced value");
+            if there {
+                debug.assert(old.unwrap() == rows[at].val, "insert returns the old value");
+                rows[at].val = val;
+            } else {
+                rows.push(Row.{ id: id, val: val });
+                let mut i = rows.len() - 1;
+                while i > at {
+                    rows.swap(i, i - 1);
+                    i = i - 1;
+                }
+            }
+        } else {
+            let old = m.remove(&k);
+            debug.assert(old.is_some() == there, "remove finds what is there");
+            if there {
+                debug.assert(old.unwrap() == rows[at].val, "remove returns the value");
+                for i in at + 1..rows.len() { rows.swap(i - 1, i); }
+                let _ = rows.pop();
+            }
+        }
+        if there { hits = hits + 1; }
+        if rows.len() > most { most = rows.len(); }
+        debug.assert(m.len() == rows.len() && m.len() <= m.capacity(), "len");
+        if step % 16 == 0 {
+            for id in ids.as_slice() {
+                let (there, at) = place(&rows, *id);
+                let got = m.get(&key(*id));
+                debug.assert(got.is_some() == there && (!there || *got.unwrap() == rows[at].val), "every key");
+                debug.assert(m.contains_key(&key(*id)) == there, "contains_key");
+            }
+            let mut n: usize = 0;
+            let mut sum: u64 = 0;
+            m.for_each(fn(_k: &K, v: &u64) {
+                n = n + 1;
+                sum = sum + *v;
+            });
+            let mut want: u64 = 0;
+            for row in rows.as_slice() { want = want + row.val; }
+            debug.assert(n == rows.len() && sum == want, "for_each");
+        }
+    }
+    return (most, hits);
+}
+
+fn main() -> i32 {
+    let mut few = vec.Vec::<u32>.new();
+    for id in 0u32..40 { few.push(id * 3); }
+    let (most, hits) = drive::<Same>(&few, 4000, 88172645463325252, fn(id: u32) -> Same { return Same.{ id: id }; });
+    debug.assert(most > 24 && hits > 1000, "one slot: the table filled and emptied");
+    io.print("one slot ok\n");
+    let ends = last_slots(40, 63, 61);
+    let (most, hits) = drive::<Plain>(&ends, 4000, 1234567, fn(id: u32) -> Plain { return Plain.{ id: id }; });
+    debug.assert(most > 24 && hits > 1000, "end of the table: the table filled and emptied");
+    io.print("end of the table ok\n");
+    let mut many = vec.Vec::<u32>.new();
+    for id in 0u32..300 { many.push(id); }
+    let (most, _) = drive::<Plain>(&many, 6000, 42, fn(id: u32) -> Plain { return Plain.{ id: id }; });
+    debug.assert(most > 100, "spread keys: the table grew");
+    io.print("spread keys ok\n");
+    return 0;
+}

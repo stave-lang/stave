@@ -1,0 +1,39 @@
+//~ CHECK-ONLY
+import std.node;
+
+fn after_raise(root: &mut node.Node<u32, u32>) -> usize {
+    let top = node.Node::<u32, u32>.try_new(false);
+    root.raise(top);
+    return top.len(); //~ ERROR E0502
+}
+
+fn after_split(root: &mut node.Node<u32, u32>) -> bool {
+    let right = node.Node::<u32, u32>.try_new(true);
+    root.split_kid(0, 5, right);
+    return right.is_none(); //~ ERROR E0502
+}
+
+fn raise_under_entry(root: &mut node.Node<u32, u32>) -> u32 {
+    let (k, _) = root.entry(0);
+    root.raise(node.Node::<u32, u32>.try_new(false)); //~ ERROR E0501
+    return *k;
+}
+
+fn merge_under_child(root: &mut node.Node<u32, u32>) -> usize {
+    let kid = root.kid(1);
+    root.merge(0); //~ ERROR E0501
+    return kid.len();
+}
+
+fn entry_dies() -> usize {
+    let mut n = node.Node::<u32, &u32>.try_new(true);
+    {
+        let x: u32 = 1;
+        n.put(0, 1, &x);
+    } //~ ERROR E0501
+    return n.len();
+}
+
+fn takes_a_block_apart(n: node.Node<u32, u32>) -> usize {
+    return n.p as usize; //~ ERROR E0106
+}

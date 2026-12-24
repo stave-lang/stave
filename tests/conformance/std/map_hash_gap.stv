@@ -1,0 +1,82 @@
+//~ STDOUT map_hash_gap.stdout
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+import std.vec;
+
+const ROOM: usize = 6;
+
+fn start_of(id: u32) -> u64 {
+    let mut h = hash.Hasher.new();
+    id.hash(&mut h);
+    return h.finish() & 7;
+}
+
+fn ids_at(starts: &[u64; ROOM]) -> [u32; ROOM] {
+    let mut ids = [0u32; ROOM];
+    let mut id: u32 = 0;
+    for i in 0..ROOM {
+        while start_of(id) != starts[i] { id = id + 1; }
+        ids[i] = id;
+        id = id + 1;
+    }
+    return ids;
+}
+
+fn build(ids: &[u32; ROOM]) -> map.HashMap<u32, u32> {
+    let mut m = map.HashMap::<u32, u32>.new();
+    for i in 0..ROOM { debug.assert(m.insert(ids[i], ids[i] + 1000).is_none(), "fresh"); }
+    debug.assert(m.capacity() == ROOM, "one table of 8 slots, full");
+    return m;
+}
+
+fn check(m: &map.HashMap<u32, u32>, ids: &[u32; ROOM], gone: &[bool; ROOM]) {
+    let mut left: usize = 0;
+    for i in 0..ROOM {
+        match m.get(&ids[i]) {
+            Option.Some(v) => {
+                debug.assert(!gone[i] && *v == ids[i] + 1000, "every other key is found");
+                left = left + 1;
+            }
+            Option.None => { debug.assert(gone[i], "only a removed key is gone"); }
+        }
+    }
+    debug.assert(m.len() == left, "len");
+}
+
+fn all_orders(starts: [u64; ROOM]) -> usize {
+    let ids = ids_at(&starts);
+    let mut n: usize = 0;
+    for a in 0..ROOM {
+        for b in 0..ROOM {
+            if a == b { continue; }
+            let mut m = build(&ids);
+            let mut gone = [false; ROOM];
+            for i in [a, b] {
+                debug.assert(m.remove(&ids[i]).unwrap() == ids[i] + 1000, "remove returns the value");
+                gone[i] = true;
+                debug.assert(m.remove(&ids[i]).is_none(), "a key is removed once");
+                check(&m, &ids, &gone);
+            }
+            for i in [b, a] {
+                debug.assert(m.insert(ids[i], ids[i] + 1000).is_none(), "the freed slots take the keys back");
+                gone[i] = false;
+                check(&m, &ids, &gone);
+            }
+            debug.assert(m.capacity() == ROOM, "no growth");
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+fn main() -> i32 {
+    let mut n = all_orders([6, 6, 6, 6, 6, 6]);
+    n = n + all_orders([7, 6, 7, 6, 0, 7]);
+    n = n + all_orders([5, 6, 7, 0, 1, 2]);
+    n = n + all_orders([6, 7, 0, 6, 7, 0]);
+    n = n + all_orders([7, 7, 1, 1, 6, 4]);
+    io.print(f"{n} pairs ok\n");
+    return 0;
+}

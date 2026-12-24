@@ -34,7 +34,13 @@ impl<T> UnsafeCell<T> {
 }
 
 pub struct Cell<T: Copy> {
-    v: UnsafeCell<T>,
+    pub v: UnsafeCell<T>,
+}
+
+impl<T: Copy, const N: usize> Cell<[T; N]> {
+    pub fn cells(&self) -> &[Cell<T>; N] from self {
+        return unsafe("a Cell<T> is its T and nothing else, so a cell that holds an array is an array of cells") &*(self as *const Cell<[T; N]> as *const [Cell<T>; N]);
+    }
 }
 
 impl<T: Copy> Cell<T> {

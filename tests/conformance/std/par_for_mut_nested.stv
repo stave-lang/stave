@@ -1,0 +1,18 @@
+//~ STDOUT par_for_mut_nested.stdout
+import std.io;
+import std.thread;
+
+view struct P { out: &mut [u64], src: &[u64] }
+
+fn main() {
+    let src = [1u64, 2, 3, 4];
+    let mut a = [0u64; 4];
+    let mut b = [0u64; 4];
+    let mut ps = [P.{ out: &mut a, src: &src }, P.{ out: &mut b, src: &src }];
+    thread.par_for_mut(&mut ps, fn(i: usize, p: &mut P) {
+        let s = p.src;
+        thread.par_for_mut(&mut *p.out, fn(k: usize, o: &mut u64) { *o = s[k] + (i as u64); });
+    });
+    let (x, y) = (a[3], b[3]);
+    io.print(f"{x} {y}\n");
+}

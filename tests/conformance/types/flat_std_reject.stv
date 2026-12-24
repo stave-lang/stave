@@ -1,0 +1,40 @@
+//~ CHECK-ONLY
+import std.arena;
+import std.bitset;
+import std.buf;
+import std.bytes;
+import std.map;
+import std.node;
+import std.soa;
+import std.sync;
+import std.vec;
+
+struct Row {
+    a: u32,
+    b: u64,
+}
+
+enum Line {
+    At(bytes.Cs),
+    End,
+}
+
+fn need<T: Flat>() {}
+
+fn main() -> i32 {
+    need::<bytes.Cs>();             //~ ERROR E1407
+    need::<Line>();                 //~ ERROR E1407
+    need::<bytes.CStr>();           //~ ERROR E1407
+    need::<bytes.Room>();           //~ ERROR E1407
+    need::<bytes.CList>();          //~ ERROR E1407
+    need::<node.Node<u8, u8>>();    //~ ERROR E1407
+    need::<map.HashMap<u8, u8>>();  //~ ERROR E1407
+    need::<map.BTreeMap<u8, u8>>(); //~ ERROR E1407
+    need::<arena.Arena>();          //~ ERROR E1407
+    need::<soa.Soa<Row>>();         //~ ERROR E1407
+    need::<sync.Once<u64, 1>>();    //~ ERROR E1407
+    need::<vec.PermMarks>();        //~ ERROR E1407
+    need::<bitset.BitSet>();        //~ ERROR E1407
+    need::<buf.ByteWriter>();       //~ ERROR E1407
+    return 0;
+}

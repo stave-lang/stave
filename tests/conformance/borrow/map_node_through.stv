@@ -1,0 +1,58 @@
+//~ CHECK-ONLY
+import std.node;
+import std.mem;
+
+fn through_child() -> usize {
+    let mut n = node.Node::<u32, &u32>.try_new(true);
+    n.raise(node.Node::<u32, &u32>.try_new(false));
+    {
+        let x: u32 = 1;
+        n.kid_mut(0).put(0, 1, &x);
+    } //~ ERROR E0501
+    return n.kid(0).len();
+}
+
+fn through_swap() -> usize {
+    let mut n = node.Node::<u32, &u32>.try_new(true);
+    n.raise(node.Node::<u32, &u32>.try_new(false));
+    {
+        let x: u32 = 1;
+        let mut o = node.Node::<u32, &u32>.try_new(true);
+        o.put(0, 1, &x);
+        mem.swap(n.kid_mut(0), &mut o);
+    } //~ ERROR E0501
+    return n.kid(0).len();
+}
+
+fn through_val() -> u32 {
+    let y: u32 = 5;
+    let mut n = node.Node::<u32, &u32>.try_new(true);
+    n.put(0, 1, &y);
+    {
+        let x: u32 = 1;
+        *n.val_mut(0) = &x;
+    } //~ ERROR E0501
+    return **n.val(0);
+}
+
+fn through_cut() -> u32 {
+    let mut n = node.Node::<u32, &u32>.try_new(true);
+    let mut r: &u32 = &0;
+    {
+        let y: u32 = 5;
+        n.put(0, 1, &y);
+        let (_, v) = n.cut(0);
+        r = v;
+    } //~ ERROR E0501
+    return *r;
+}
+
+fn child_after_lower(n: &mut node.Node<u32, u32>) -> usize {
+    let k = n.kid(0);
+    let t = n.lower(); //~ ERROR E0501
+    return k.len() + t.len();
+}
+
+fn param(n: &mut node.Node<u32, &u32>, x: &u32) {
+    n.put(0, 1, x); //~ ERROR E0513
+}

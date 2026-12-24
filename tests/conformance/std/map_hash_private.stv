@@ -1,0 +1,27 @@
+//~ CHECK-ONLY
+import std.map;
+
+fn takes_a_slot(m: &map.HashMap<u32, u32>) {
+    let _ = m.slot(0); //~ ERROR E0106
+}
+
+fn takes_a_slot_to_write(m: &mut map.HashMap<u32, u32>) {
+    let _ = m.slot_mut(0); //~ ERROR E0106
+}
+
+fn reads_the_mask(m: &map.HashMap<u32, u32>) -> usize {
+    return m.mask; //~ ERROR E0106
+}
+
+fn sets_the_length(m: &mut map.HashMap<u32, u32>) {
+    m.len = 7; //~ ERROR E0106
+}
+
+fn makes_a_hash_of_0() {
+    let _ = map.Tag.{ h: 0 }; //~ ERROR E0106
+    //~^ ERROR E0106
+}
+
+fn frees_the_table(m: &mut map.HashMap<u32, u32>) {
+    m.free_table(); //~ ERROR E0106
+}

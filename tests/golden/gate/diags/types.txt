@@ -1250,6 +1250,63 @@ flat_reject.stv:91:16: error[E1407]: `*const u32` is not `Flat`: it is a raw poi
   flat_reject.stv:91:16: `Flat` required here
   flat_reject.stv:51:12: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+=== conformance/types/flat_std_reject.stv
+flat_std_reject.stv:25:5: error[E1407]: `Cs` is not `Flat`: component `at` has type `*const u8`, a raw pointer
+  flat_std_reject.stv:25:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:26:5: error[E1407]: `Line` is not `Flat`: component `At.0.at` has type `*const u8`, a raw pointer
+  flat_std_reject.stv:26:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:27:5: error[E1407]: `CStr` is not `Flat`: it is a view type
+  flat_std_reject.stv:27:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:28:5: error[E1407]: `Room` is not `Flat`: it is a view type
+  flat_std_reject.stv:28:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:29:5: error[E1407]: `CList` is not `Flat`: it is a view type
+  flat_std_reject.stv:29:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:30:5: error[E1407]: `Node<u8, u8>` is not `Flat`: it is a type with `Drop`
+  flat_std_reject.stv:30:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:31:5: error[E1407]: `HashMap<u8, u8>` is not `Flat`: it is a type with `Drop`
+  flat_std_reject.stv:31:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:32:5: error[E1407]: `BTreeMap<u8, u8>` is not `Flat`: component `root` has type `Node<u8, u8>`, a type with `Drop`
+  flat_std_reject.stv:32:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:33:5: error[E1407]: `Arena` is not `Flat`: it is a type with `Drop`
+  flat_std_reject.stv:33:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:34:5: error[E1407]: `Soa<Row>` is not `Flat`: it is a type with `Drop`
+  flat_std_reject.stv:34:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:35:5: error[E1407]: `Once<u64, 1>` is not `Flat`: component `state` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+  flat_std_reject.stv:35:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:36:5: error[E1407]: `PermMarks` is not `Flat`: component `words` has type `Vec<u64>`, a type with `Drop`
+  flat_std_reject.stv:36:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:37:5: error[E1407]: `BitSet` is not `Flat`: component `words` has type `Vec<u64>`, a type with `Drop`
+  flat_std_reject.stv:37:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+flat_std_reject.stv:38:5: error[E1407]: `ByteWriter` is not `Flat`: component `buf` has type `Vec<u8>`, a type with `Drop`
+  flat_std_reject.stv:38:5: `Flat` required here
+  flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
 === conformance/types/frame_size_limit.stv
 frame_size_limit.stv:27:4: error[E0911]: the values `main.over_bound` holds take 704643076 bytes together, more than 704,643,072
   frame_size_limit.stv:27:4: too large a stack frame

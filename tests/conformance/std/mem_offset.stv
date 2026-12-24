@@ -21,8 +21,8 @@ fn check<T: Copy>(v: &mut vec.Vec<T>, what: &str) {
     let q = mem.slice_ptr_mut(v.as_mut_slice());
     let mut bad: u64 = 0;
     for i in 0..n + 1 {
-        let a = unsafe("i <= len: inside the buffer or one past it") mem.offset(p, i);
-        let b = unsafe("i <= len: inside the buffer or one past it") mem.offset_mut(q, i);
+        let a = mem.offset(p, i);
+        let b = mem.offset_mut(q, i);
         if (a as usize) != (mem.add(p, i) as usize) || (b as usize) != (mem.add_mut(q, i) as usize) { bad = bad + 1; }
     }
     io.print(f"{what}: {n} elements, {bad} wrong\n");

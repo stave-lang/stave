@@ -1,0 +1,177 @@
+//~ CHECK-ONLY
+import std.mem;
+import std.slice;
+import std.slots;
+import std.vec;
+
+fn reenter() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(8);
+    a.append_with(4, fn(s: &mut slots.Slots<u32>) { //~ ERROR E0501
+        //~^ ERROR E0501
+        a.push(1);
+        let _ = s.put(2);
+    });
+    return a.len() as% i32;
+}
+
+fn swap_two() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(4);
+    let mut b = vec.Vec::<u32>.with_capacity(64);
+    a.append_with(4, fn(sa: &mut slots.Slots<u32>) {
+        b.append_with(64, fn(sb: &mut slots.Slots<u32>) {
+            for i in 0u32..64 { let _ = sb.put(i); }
+            mem.swap(sa, sb); //~ ERROR E0513
+            //~^ ERROR E0513
+        });
+    });
+    return a.len() as% i32;
+}
+
+fn sw(a: &mut slots.Slots<u32> from copy b, b: &mut slots.Slots<u32> from copy a) { mem.swap(a, b); }
+
+fn swap_in_a_fn() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(4);
+    let mut b = vec.Vec::<u32>.with_capacity(64);
+    a.append_with(4, fn(sa: &mut slots.Slots<u32>) {
+        b.append_with(64, fn(sb: &mut slots.Slots<u32>) {
+            for i in 0u32..64 { let _ = sb.put(i); }
+            sw(sa, sb); //~ ERROR E0513
+            //~^ ERROR E0513
+        });
+    });
+    return a.len() as% i32;
+}
+
+fn store_by_value() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(4);
+    let mut b = vec.Vec::<u32>.with_capacity(64);
+    b.append_by(64, fn(sb: slots.Slots<u32>) -> slots.Slots<u32> {
+        let (mut x, y) = sb.split(32);
+        for i in 0u32..32 { let _ = x.put(i); }
+        let mut o: Option<slots.Slots<u32>> = Option.Some(x);
+        a.append_with(4, fn(sa: &mut slots.Slots<u32>) {
+            match mem.replace(&mut o, Option.None) {
+                Option.Some(x) => { *sa = x; } //~ ERROR E0513
+                Option.None => {}
+            }
+        });
+        return y;
+    });
+    return a.len() as% i32;
+}
+
+fn swap_with_a_vec_slot() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(4);
+    let mut b = vec.Vec::<u32>.with_capacity(64);
+    b.append_by(64, fn(sb: slots.Slots<u32>) -> slots.Slots<u32> {
+        let (x, y) = sb.split(32);
+        let mut x2 = x;
+        for i in 0u32..32 { let _ = x2.put(i); }
+        let mut vs = vec.Vec::<slots.Slots<u32>>.new();
+        vs.push(x2);
+        a.append_with(4, fn(sa: &mut slots.Slots<u32>) {
+            mem.swap(sa, &mut vs[0]); //~ ERROR E0513
+            //~^ ERROR E0513
+        });
+        return y;
+    });
+    return a.len() as% i32;
+}
+
+fn swap_through_a_vec_of_references() -> i32 {
+    let mut a = vec.Vec::<u32>.with_capacity(4);
+    let mut b = vec.Vec::<u32>.with_capacity(64);
+    a.append_with(4, fn(sa: &mut slots.Slots<u32>) {
+        b.append_with(64, fn(sb: &mut slots.Slots<u32>) {
+            for i in 0u32..64 { let _ = sb.put(i); }
+            let mut ps = vec.Vec::<&mut slots.Slots<u32>>.new();
+            ps.push(sa); //~ ERROR E0513
+            ps.push(sb); //~ ERROR E0513
+            let p1 = ps.pop().unwrap();
+            let p0 = ps.pop().unwrap();
+            mem.swap(p0, p1); //~ ERROR E0513
+            //~^ ERROR E0513
+        });
+    });
+    return a.len() as% i32;
+}
+
+view struct Two { a: &mut slots.Slots<u64>, b: slots.Slots<u64> }
+
+fn exch(t: &mut Two) { mem.swap(&mut *t.a, &mut t.b); } //~ ERROR E0513
+//~^ ERROR E0513
+
+fn swap_in_a_view() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    let mut w = vec.Vec::<u64>.with_capacity(64);
+    w.append_by(64, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (e, big0) = s.split(0);
+        let mut big = big0;
+        big.fill(7);
+        let mut o: Option<slots.Slots<u64>> = Option.Some(big);
+        v.append_with(4, fn(q: &mut slots.Slots<u64>) {
+            let mut t = Two.{ a: q, b: mem.replace(&mut o, Option.None).unwrap() };
+            exch(&mut t);
+        });
+        return e;
+    });
+    return v.len() as% i32;
+}
+
+fn both<A: view>(a: &mut A, b: &mut A, f: fn(&mut A, &mut A)) { f(a, b); }
+
+fn swap_in_a_generic_fn() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    let mut w = vec.Vec::<u64>.with_capacity(64);
+    v.append_with(4, fn(q: &mut slots.Slots<u64>) {
+        w.append_with(64, fn(p: &mut slots.Slots<u64>) {
+            p.fill(7);
+            both(q, p, fn(x: &mut slots.Slots<u64>, y: &mut slots.Slots<u64>) { mem.swap(x, y); }); //~ ERROR E0513
+            //~^ ERROR E0513
+        });
+    });
+    return v.len() as% i32;
+}
+
+fn keep_a_part() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    let mut keep: Option<slots.Slots<u64>> = Option.None;
+    v.append_by(4, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (a, b) = s.split(2);
+        keep = Option.Some(b); //~ ERROR E0513
+        return a;
+    });
+    v.push(1);
+    let _ = keep.unwrap().put(5);
+    return 0;
+}
+
+fn keep_a_filled_part() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    let mut e = [0u64; 1];
+    let mut keep: &mut [u64] = &mut e;
+    v.append_by(4, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (a, b) = s.split(2);
+        let mut c = b;
+        c.fill(3);
+        keep = c.filled(); //~ ERROR E0513
+        return a;
+    });
+    v.push(1);
+    keep[0] = 9;
+    return 0;
+}
+
+fn use_after_filled() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    v.append_by(4, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let mut c = s;
+        c.fill(3);
+        let r = c.filled();
+        r[0] = 1;
+        return c; //~ ERROR E0502
+    });
+    return 0;
+}
+
+fn main() {}

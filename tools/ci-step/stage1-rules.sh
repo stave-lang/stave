@@ -40,6 +40,7 @@ origin="(copy +)?$name"
 # a `from` clause that `,` or `)` follows is a parameter's: a result's is followed by the body, a
 # clause of the fn, or `;`
 rule 'parameter `from` clause' "(^|[^A-Za-z0-9_])from +$origin( *\+ *$origin)* *[,)]"
+rule 'a lock of `std.sync` (one lock call makes each check of the compiler walk every call for lock ranks)' '^compiler/[^:]*:[0-9]+: *(pub +)?import +std\.sync([^A-Za-z0-9_]|$)'
 rule 'stored borrow (a `Vec` of references)' '(^|[^A-Za-z0-9_])Vec(::)?<[^>;{]*&'
 rule "the signatures' type table named by lowering" '^compiler/src/(lw(_[a-z_]+)?|mono|inst|dump_lir)\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])cx\.tab([^A-Za-z0-9_]|$)'
 rule 'witness.stv must stay data-only (0 fn definitions)' '^compiler/ir/src/witness\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])fn([^A-Za-z0-9_]|$)'

@@ -1,0 +1,44 @@
+//~ CHECK-ONLY
+import std.bytes;
+import std.mem;
+import std.vec;
+
+fn string_dies_first() -> i32 {
+    let mut w = [0usize; 4];
+    let mut l = bytes.clist(&mut w);
+    {
+        let b = [97u8, 0];
+        let _ = l.push(bytes.cstr(&b).unwrap());
+    } //~ ERROR E0501
+    let _ = l.at();
+    return 0;
+}
+
+fn grow_under_a_room() -> i32 {
+    let mut v = vec.Vec::<u8>.with_capacity(4);
+    let mut r = v.room(4);
+    v.push(1); //~ ERROR E0501
+    //~^ ERROR E0501
+    let _ = r.at();
+    return 0;
+}
+
+fn swapped_rooms_keep_both() -> i32 {
+    let mut v = vec.Vec::<u8>.with_capacity(4);
+    let mut mine = v.room(4);
+    {
+        let mut big = [0u8; 100];
+        let mut other = bytes.over(&mut big);
+        mem.swap(&mut mine, &mut other);
+    } //~ ERROR E0501
+    let _ = mine.at();
+    return 0;
+}
+
+fn a_room_behind_a_borrow(r: &mut bytes.Room) {
+    let mut big = [0u8; 100];
+    let mut other = bytes.over(&mut big);
+    mem.swap(r, &mut other); //~ ERROR E0513
+}
+
+fn main() {}

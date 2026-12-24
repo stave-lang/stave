@@ -1,0 +1,49 @@
+//~ STDOUT sort_no_order.stdout
+//~ EXIT 0
+import std.io;
+import std.slice;
+import std.string;
+import std.vec;
+
+fn try_all(n: usize) -> usize {
+    let mut bad = 0usize;
+    for k in 0..6usize {
+        let mut v = vec.Vec::<string.String>.new();
+        let mut want = 0usize;
+        for i in 0..n {
+            v.push(string.String.from_str(f"{i}"));
+            want = want + i;
+        }
+        let mut s = 88172645463325252u64;
+        slice.sort_by(v.as_mut_slice(), fn(a: &string.String, b: &string.String) -> bool {
+            s = s ^ (s <<% 13);
+            s = s ^ (s >> 7);
+            s = s ^ (s <<% 17);
+            return match k {
+                0 => false,
+                1 => a.len() <= b.len(),
+                2 => s & 1 == 0,
+                3 => s & 7 == 0,
+                4 => s & 7 != 0,
+                _ => a.len() != b.len(),
+            };
+        });
+        let mut got = 0usize;
+        for x in v.as_slice() {
+            let mut d = 0usize;
+            for c in x.as_bytes() { d = d * 10 + ((*c - 48) as usize); }
+            got = got + d;
+        }
+        if got != want { bad = bad + 1; }
+    }
+    return bad;
+}
+
+pub fn main() -> i32 {
+    for n in 0..70usize {
+        if try_all(n) != 0 { io.print(f"lost at {n}\n"); }
+    }
+    let far = try_all(700);
+    io.print(f"{far}\n");
+    return 0;
+}

@@ -1,0 +1,37 @@
+//~ CHECK-ONLY
+import std.slice;
+
+view struct Keep { s: &mut [u32] }
+
+fn whole_while_part_lives(xs: &mut [u32]) -> u32 {
+    let (a, b) = xs.split_at_mut(1);
+    let n = xs[0]; //~ ERROR E0501
+    a[0] = n;
+    return b[0];
+}
+
+fn twice(xs: &mut [u32]) {
+    let (a, _b) = xs.split_at_mut(1);
+    let (c, _d) = xs.split_at_mut(1); //~ ERROR E0501
+    //~^ ERROR E0501
+    a[0] = 1;
+    c[0] = 2;
+}
+
+fn beyond() -> u32 {
+    let mut first = [7u32];
+    let mut k = Keep.{ s: &mut first };
+    {
+        let mut xs = [1u32, 2, 3];
+        let (a, _b) = xs[0..3].split_at_mut(2);
+        k.s = a;
+    } //~ ERROR E0501
+    return k.s[0];
+}
+
+fn write_shared(xs: &[u32]) {
+    let (a, _b) = xs.split_at(1);
+    a[0] = 1; //~ ERROR E0503
+}
+
+fn main() -> i32 { return 0; }

@@ -3,6 +3,45 @@
 src/main.stv:10:9: error[E0504]: cannot move `h.d` out of `h`: a value that is not `Copy` moves whole
   src/main.stv:10:9: a part moved here
   fix: take the part out and leave a value in its place: `mem.replace(&mut h.d, other)` (`import std.mem;`)
+=== conformance/borrow/bytes_neg.stv
+bytes_neg.stv:12:5: error[E0501]: cannot drop `b`: it has a live `&` borrow
+  bytes_neg.stv:12:5: drop here
+  bytes_neg.stv:11:35: `&` borrow of `b` created here
+  bytes_neg.stv:13:13: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+bytes_neg.stv:20:5: error[E0501]: cannot borrow `v`: it has a live `&mut` borrow
+  bytes_neg.stv:20:5: borrow here
+  bytes_neg.stv:19:17: `&mut` borrow of `v` created here
+  bytes_neg.stv:22:13: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+bytes_neg.stv:20:5: error[E0501]: cannot borrow mutably `v`: it has a live `&mut` borrow
+  bytes_neg.stv:20:5: borrow mutably here
+  bytes_neg.stv:19:17: `&mut` borrow of `v` created here
+  bytes_neg.stv:22:13: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+bytes_neg.stv:33:5: error[E0501]: cannot drop `big`: it has a live `&mut` borrow
+  bytes_neg.stv:33:5: drop here
+  bytes_neg.stv:31:36: `&mut` borrow of `big` created here
+  bytes_neg.stv:34:13: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+bytes_neg.stv:41:5: error[E0513]: cannot write into `r`: the value borrows from origins `r` does not have
+  bytes_neg.stv:41:5: write here
+  fix: write a value that borrows only from the origins of `r`, or add the origin to the `from` clause that created `r`
+=== conformance/borrow/containers_neg.stv
+containers_neg.stv:10:27: error[E0501]: cannot borrow mutably `a`: it has a live `&` borrow
+  containers_neg.stv:10:27: borrow mutably here
+  containers_neg.stv:9:13: `&` borrow of `a` created here
+  containers_neg.stv:11:9: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+containers_neg.stv:24:5: error[E0501]: cannot borrow mutably `s`: it has a live `&` borrow
+  containers_neg.stv:24:5: borrow mutably here
+  containers_neg.stv:23:13: `&` borrow of `s.b` created here
+  containers_neg.stv:25:9: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/copy_reach_neg.stv
+copy_reach_neg.stv:19:5: error[E0513]: cannot write into `t`: the value borrows from origins `t` does not have
+  copy_reach_neg.stv:19:5: write here
+  fix: write a value that borrows only from the origins of `t`, or add the origin to the `from` clause that created `t`
 === conformance/borrow/e0501_pick_first.stv
 e0501_pick_first.stv:9:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
   e0501_pick_first.stv:9:5: assign to here
@@ -36,6 +75,126 @@ idle_marker_after_error.stv:10:12: error[E0502]: use of moved value `v`
   idle_marker_after_error.stv:10:12: used here after the move
   idle_marker_after_error.stv:9:9: `v` moved here
   fix: use `v` before it is moved, or pass a reference (`&v`) instead of moving it
+=== conformance/borrow/map_node_lent.stv
+map_node_lent.stv:7:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_node_lent.stv:7:13: borrow mutably here
+  map_node_lent.stv:6:13: `&` borrow of `*m` created here
+  map_node_lent.stv:8:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:13:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_node_lent.stv:13:13: borrow mutably here
+  map_node_lent.stv:12:18: `&` borrow of `*m` created here
+  map_node_lent.stv:14:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:20:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
+  map_node_lent.stv:20:13: borrow mutably here
+  map_node_lent.stv:19:18: `&` borrow of `*m` created here
+  map_node_lent.stv:21:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:27:5: error[E0501]: cannot borrow `*m`: it has a live `&mut` borrow
+  map_node_lent.stv:27:5: borrow here
+  map_node_lent.stv:26:13: `&mut` borrow of `*m` created here
+  map_node_lent.stv:29:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:27:5: error[E0501]: cannot borrow mutably `*m`: it has a live `&mut` borrow
+  map_node_lent.stv:27:5: borrow mutably here
+  map_node_lent.stv:26:13: `&mut` borrow of `*m` created here
+  map_node_lent.stv:29:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:33:16: error[E0501]: cannot borrow mutably `m`: it has a live `&` borrow
+  map_node_lent.stv:33:16: borrow mutably here
+  map_node_lent.stv:33:5: `&` borrow of `*m` created here
+  map_node_lent.stv:33:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:42:13: error[E0501]: cannot borrow `*m`: it has a live `&mut` borrow
+  map_node_lent.stv:42:13: borrow here
+  map_node_lent.stv:41:13: `&mut` borrow of `*m` created here
+  map_node_lent.stv:44:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_lent.stv:42:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&mut` borrow
+  map_node_lent.stv:42:13: borrow mutably here
+  map_node_lent.stv:41:13: `&mut` borrow of `*m` created here
+  map_node_lent.stv:44:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/map_node_moved.stv
+map_node_moved.stv:7:12: error[E0502]: use of moved value `top`
+  map_node_moved.stv:7:12: used here after the move
+  map_node_moved.stv:6:16: `top` moved here
+  fix: use `top` before it is moved, or pass a reference (`&top`) instead of moving it
+map_node_moved.stv:13:12: error[E0502]: use of moved value `right`
+  map_node_moved.stv:13:12: used here after the move
+  map_node_moved.stv:12:26: `right` moved here
+  fix: use `right` before it is moved, or pass a reference (`&right`) instead of moving it
+map_node_moved.stv:18:5: error[E0501]: cannot borrow mutably `*root`: it has a live `&` borrow
+  map_node_moved.stv:18:5: borrow mutably here
+  map_node_moved.stv:17:18: `&` borrow of `*root` created here
+  map_node_moved.stv:19:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_moved.stv:24:5: error[E0501]: cannot borrow mutably `*root`: it has a live `&` borrow
+  map_node_moved.stv:24:5: borrow mutably here
+  map_node_moved.stv:23:15: `&` borrow of `*root` created here
+  map_node_moved.stv:25:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_moved.stv:33:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
+  map_node_moved.stv:33:5: drop here
+  map_node_moved.stv:32:21: `&` borrow of `x` created here
+  map_node_moved.stv:34:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_moved.stv:38:14: error[E0106]: `p` is private to module `std.node`
+  map_node_moved.stv:38:14: private `p` used here
+  <ROOT>/std/node.stv:LL:CC: `p` declared here without `pub`
+  fix: mark `p` `pub` in `std.node`, or use it only inside `std.node`
+=== conformance/borrow/map_node_through.stv
+map_node_through.stv:11:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
+  map_node_through.stv:11:5: drop here
+  map_node_through.stv:10:32: `&` borrow of `x` created here
+  map_node_through.stv:12:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_through.stv:23:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
+  map_node_through.stv:23:5: drop here
+  map_node_through.stv:21:21: `&` borrow of `x` created here
+  map_node_through.stv:24:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_through.stv:34:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
+  map_node_through.stv:34:5: drop here
+  map_node_through.stv:33:25: `&` borrow of `x` created here
+  map_node_through.stv:35:14: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_through.stv:46:5: error[E0501]: cannot drop `y`: it has a live `&` borrow
+  map_node_through.stv:46:5: drop here
+  map_node_through.stv:43:21: `&` borrow of `y` created here
+  map_node_through.stv:47:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_through.stv:52:13: error[E0501]: cannot borrow mutably `*n`: it has a live `&` borrow
+  map_node_through.stv:52:13: borrow mutably here
+  map_node_through.stv:51:13: `&` borrow of `*n` created here
+  map_node_through.stv:53:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_through.stv:57:5: error[E0513]: cannot write into `n`: parameter `n` does not declare that it keeps a borrow of `x`
+  map_node_through.stv:57:5: write here
+  fix: add `from x` to parameter `n` (`+ x` after a `from` it already has)
+=== conformance/borrow/map_node_views.stv
+map_node_views.stv:19:5: error[E0501]: cannot drop `s`: it has a live `&` borrow
+  map_node_views.stv:19:5: drop here
+  map_node_views.stv:18:36: `&` borrow of `s` created here
+  map_node_views.stv:20:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_views.stv:28:5: error[E0501]: cannot drop `x`: it has a live `&mut` borrow
+  map_node_views.stv:28:5: drop here
+  map_node_views.stv:27:33: `&mut` borrow of `x` created here
+  map_node_views.stv:29:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_views.stv:36:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  map_node_views.stv:36:5: assign to here
+  map_node_views.stv:35:25: `&` borrow of `x` created here
+  map_node_views.stv:37:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+map_node_views.stv:43:13: error[E0513]: cannot write into `m`: the value borrows from origins `m` does not have
+  map_node_views.stv:43:13: write here
+  fix: write a value that borrows only from the origins of `m`, or add the origin to the `from` clause that created `m`
+map_node_views.stv:47:17: error[E0410]: field `m` has reference or view type `BTreeMap<&str, u32>`, but `Holder` is not a view type
+  map_node_views.stv:47:17: borrowed type in a non-view type
+  fix: declare `Holder` as `view struct` or `view enum`, or give `m` an owned type
 === conformance/borrow/neg_arm_coerce_reborrow.stv
 neg_arm_coerce_reborrow.stv:16:5: error[E0501]: cannot assign to `*r`: it has a live `&` borrow
   neg_arm_coerce_reborrow.stv:16:5: assign to here
@@ -2881,6 +3040,34 @@ neg_vec_place_uses.stv:111:9: error[E0501]: cannot borrow `local[_]`: it has a l
   neg_vec_place_uses.stv:110:15: `&mut` borrow of `local` created here
   neg_vec_place_uses.stv:112:5: borrow used later here
   fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/par_for_mut_neg.stv
+par_for_mut_neg.stv:13:12: error[E0901]: `Fns` does not implement `Send`
+  par_for_mut_neg.stv:13:12: required by a bound here
+  <ROOT>/std/thread.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Send` for `Fns`, or pass a type that implements it
+par_for_mut_neg.stv:27:12: error[E0901]: `Cells` does not implement `Send`
+  par_for_mut_neg.stv:27:12: required by a bound here
+  <ROOT>/std/thread.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Send` for `Cells`, or pass a type that implements it
+par_for_mut_neg.stv:36:12: error[E0901]: `MutexGuard<u64, 1>` does not implement `Send`
+  par_for_mut_neg.stv:36:12: required by a bound here
+  <ROOT>/std/thread.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Send` for `MutexGuard<u64, 1>`, or pass a type that implements it
+par_for_mut_neg.stv:45:9: error[E0513]: cannot write into `*v`: the value borrows from origins `*v` does not have
+  par_for_mut_neg.stv:45:9: write here
+  fix: write a value that borrows only from the origins of `*v`, or add the origin to the `from` clause that created `*v`
+par_for_mut_neg.stv:57:12: error[E0901]: `Raw` does not implement `Send`
+  par_for_mut_neg.stv:57:12: required by a bound here
+  <ROOT>/std/thread.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Send` for `Raw`, or pass a type that implements it
+par_for_mut_neg.stv:70:82: error[E0501]: cannot borrow mutably `*a`: it has a live `&mut` borrow
+  par_for_mut_neg.stv:70:82: borrow mutably here
+  par_for_mut_neg.stv:70:66: `&mut` borrow of `*a` created here
+  par_for_mut_neg.stv:70:55: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+par_for_mut_neg.stv:76:9: error[E0802]: captured `&g` needs `Sync`, and `fn()` is not `Sync`
+  par_for_mut_neg.stv:76:9: captured here
+  fix: share a `Sync` value instead of `g`, or move `g` into the thread
 === conformance/borrow/place_address_neg.stv
 place_address_neg.stv:7:1: error[E0809]: `static mut N` is only allowed in the `std` and `runtime` packages
   place_address_neg.stv:7:1: `static mut` here
@@ -3504,6 +3691,123 @@ rank_vec_guards.stv:30:14: error[E1405]: `main.stored` acquires `Mutex<u32, 1>` 
   rank_vec_guards.stv:30:14: acquires rank 1 here
   rank_vec_guards.stv:28:13: `MutexGuard<u32, 2>` held from here
   fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`
+=== conformance/borrow/slice_cast_neg.stv
+slice_cast_neg.stv:9:1: error[E0810]: impl of unsafe trait `std.mem.Plain` needs `unsafe("..")`
+  slice_cast_neg.stv:9:1: impl without an obligation
+  <ROOT>/std/mem.stv:LL:CC: `std.mem.Plain` declared unsafe here
+  fix: state why the type meets the obligation of `std.mem.Plain`: write `unsafe("<obligation>") impl`
+slice_cast_neg.stv:12:16: error[E0901]: `bool` does not implement `Plain`
+  slice_cast_neg.stv:12:16: required by a bound here
+  <ROOT>/std/mem.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Plain` for `bool`, or pass a type that implements it
+slice_cast_neg.stv:16:16: error[E0901]: `char` does not implement `Plain`
+  slice_cast_neg.stv:16:16: required by a bound here
+  <ROOT>/std/mem.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Plain` for `char`, or pass a type that implements it
+slice_cast_neg.stv:20:16: error[E0901]: `&u8` does not implement `Plain`
+  slice_cast_neg.stv:20:16: required by a bound here
+  <ROOT>/std/mem.stv:LL:CC: the bound's parameter is declared here
+  fix: pass an owned type that implements `Plain`: `&u8` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `Plain` for it would not help
+slice_cast_neg.stv:24:16: error[E0901]: `S` does not implement `Plain`
+  slice_cast_neg.stv:24:16: required by a bound here
+  <ROOT>/std/mem.stv:LL:CC: the bound's parameter is declared here
+  fix: implement `Plain` for `S`, or pass a type that implements it
+slice_cast_neg.stv:33:5: error[E0501]: cannot assign to `*xs[_]`: it has a live `&mut` borrow
+  slice_cast_neg.stv:33:5: assign to here
+  slice_cast_neg.stv:32:38: `&mut` borrow of `*xs` created here
+  slice_cast_neg.stv:34:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/slice_split_neg.stv
+slice_split_neg.stv:8:9: error[E0501]: cannot borrow `*xs[_]`: it has a live `&mut` borrow
+  slice_split_neg.stv:8:9: borrow here
+  slice_split_neg.stv:7:18: `&mut` borrow of `*xs` created here
+  slice_split_neg.stv:9:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slice_split_neg.stv:15:19: error[E0501]: cannot borrow `*xs`: it has a live `&mut` borrow
+  slice_split_neg.stv:15:19: borrow here
+  slice_split_neg.stv:14:19: `&mut` borrow of `*xs` created here
+  slice_split_neg.stv:17:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slice_split_neg.stv:15:19: error[E0501]: cannot borrow mutably `*xs`: it has a live `&mut` borrow
+  slice_split_neg.stv:15:19: borrow mutably here
+  slice_split_neg.stv:14:19: `&mut` borrow of `*xs` created here
+  slice_split_neg.stv:17:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slice_split_neg.stv:28:5: error[E0501]: cannot drop `xs`: it has a live `&mut` borrow
+  slice_split_neg.stv:28:5: drop here
+  slice_split_neg.stv:26:23: `&mut` borrow of `xs[_]` created here
+  slice_split_neg.stv:29:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slice_split_neg.stv:34:5: error[E0503]: cannot assign to `*a[_]` through a `&` reference
+  slice_split_neg.stv:34:5: assignment through `&`
+  slice_split_neg.stv:33:10: `&` reference created here
+  fix: create a `&mut` reference instead of `&` where this reference comes from
+=== conformance/borrow/slots_neg.stv
+slots_neg.stv:9:5: error[E0501]: cannot borrow mutably `a`: it has a live `&mut` borrow
+  slots_neg.stv:9:5: borrow mutably here
+  slots_neg.stv:9:22: `&mut` borrow of `a` created here
+  slots_neg.stv:9:22: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slots_neg.stv:9:22: error[E0501]: cannot borrow mutably `a`: it has a live `&` borrow
+  slots_neg.stv:9:22: borrow mutably here
+  slots_neg.stv:9:5: `&` borrow of `a` created here
+  slots_neg.stv:9:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+slots_neg.stv:23:13: error[E0513]: cannot write into `sa`: the value borrows from origins `sa` does not have
+  slots_neg.stv:23:13: write here
+  fix: write a value that borrows only from the origins of `sa`, or add the origin to the `from` clause that created `sa`
+slots_neg.stv:23:13: error[E0513]: cannot write into `sb`: the value borrows from origins `sb` does not have
+  slots_neg.stv:23:13: write here
+  fix: write a value that borrows only from the origins of `sb`, or add the origin to the `from` clause that created `sb`
+slots_neg.stv:38:13: error[E0513]: cannot write into `sa`: the value borrows from origins `sa` does not have
+  slots_neg.stv:38:13: write here
+  fix: write a value that borrows only from the origins of `sa`, or add the origin to the `from` clause that created `sa`
+slots_neg.stv:38:13: error[E0513]: cannot write into `sb`: the value borrows from origins `sb` does not have
+  slots_neg.stv:38:13: write here
+  fix: write a value that borrows only from the origins of `sb`, or add the origin to the `from` clause that created `sb`
+slots_neg.stv:54:37: error[E0513]: cannot write into `*sa`: the value borrows from origins `*sa` does not have
+  slots_neg.stv:54:37: write here
+  fix: write a value that borrows only from the origins of `*sa`, or add the origin to the `from` clause that created `*sa`
+slots_neg.stv:73:13: error[E0513]: cannot write into `&mut vs[0]`: the value borrows from origins `&mut vs[0]` does not have
+  slots_neg.stv:73:13: write here
+  fix: write a value that borrows only from the origins of `&mut vs[0]`, or add the origin to the `from` clause that created `&mut vs[0]`
+slots_neg.stv:73:13: error[E0513]: cannot write into `sa`: the value borrows from origins `sa` does not have
+  slots_neg.stv:73:13: write here
+  fix: write a value that borrows only from the origins of `sa`, or add the origin to the `from` clause that created `sa`
+slots_neg.stv:88:13: error[E0513]: cannot write into `ps`: the value borrows from origins `ps` does not have
+  slots_neg.stv:88:13: write here
+  fix: write a value that borrows only from the origins of `ps`, or add the origin to the `from` clause that created `ps`
+slots_neg.stv:89:13: error[E0513]: cannot write into `ps`: the value borrows from origins `ps` does not have
+  slots_neg.stv:89:13: write here
+  fix: write a value that borrows only from the origins of `ps`, or add the origin to the `from` clause that created `ps`
+slots_neg.stv:92:13: error[E0513]: cannot write into `p0`: it may be one of several view objects, and not every one of them has the origins the value borrows from
+  slots_neg.stv:92:13: write here
+  fix: write through a pointer to one view object: a `&mut` borrow of one local, or a `&mut` parameter itself
+slots_neg.stv:92:13: error[E0513]: cannot write into `p1`: it may be one of several view objects, and not every one of them has the origins the value borrows from
+  slots_neg.stv:92:13: write here
+  fix: write through a pointer to one view object: a `&mut` borrow of one local, or a `&mut` parameter itself
+slots_neg.stv:101:24: error[E0513]: cannot write into `&mut *t.a`: it may be one of several view objects, and not every one of them has the origins the value borrows from
+  slots_neg.stv:101:24: write here
+  fix: write through a pointer to one view object: a `&mut` borrow of one local, or a `&mut` parameter itself
+slots_neg.stv:101:24: error[E0513]: cannot write into `&mut t.b`: it may be one of several view objects, and not every one of them has the origins the value borrows from
+  slots_neg.stv:101:24: write here
+  fix: write through a pointer to one view object: a `&mut` borrow of one local, or a `&mut` parameter itself
+slots_neg.stv:129:81: error[E0513]: cannot write into `x`: the value borrows from origins `x` does not have
+  slots_neg.stv:129:81: write here
+  fix: write a value that borrows only from the origins of `x`, or add the origin to the `from` clause that created `x`
+slots_neg.stv:129:81: error[E0513]: cannot write into `y`: the value borrows from origins `y` does not have
+  slots_neg.stv:129:81: write here
+  fix: write a value that borrows only from the origins of `y`, or add the origin to the `from` clause that created `y`
+slots_neg.stv:141:9: error[E0513]: cannot write into `keep`: the value borrows from origins `keep` does not have
+  slots_neg.stv:141:9: write here
+  fix: write a value that borrows only from the origins of `keep`, or add the origin to the `from` clause that created `keep`
+slots_neg.stv:157:9: error[E0513]: cannot write into `keep`: the value borrows from origins `keep` does not have
+  slots_neg.stv:157:9: write here
+  fix: write a value that borrows only from the origins of `keep`, or add the origin to the `from` clause that created `keep`
+slots_neg.stv:172:16: error[E0502]: use of moved value `c`
+  slots_neg.stv:172:16: used here after the move
+  slots_neg.stv:170:17: `c` moved here
+  fix: use `c` before it is moved, or pass a reference (`&c`) instead of moving it
 === conformance/borrow/threads_e0501_join.stv
 threads_e0501_join.stv:8:68: error[E0501]: cannot borrow mutably `x`: it has a live `&mut` borrow
   threads_e0501_join.stv:8:68: borrow mutably here

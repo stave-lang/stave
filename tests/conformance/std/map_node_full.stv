@@ -1,0 +1,9 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at map_node_full.stv:8:"
+import std.node;
+
+fn main() {
+    let mut n = node.Node::<u32, u32>.try_new(true);
+    for i in 0..node.MAX_KEYS { n.put(i, 1, 2); }
+    n.put(0, 1, 2);
+}

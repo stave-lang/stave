@@ -1,0 +1,13 @@
+//~ STDOUT vec_filled_zero_sized.stdout
+import std.io;
+import std.vec;
+
+struct Z {}
+
+impl Copy for Z {}
+
+fn main() {
+    let v = vec.Vec::<Z>.filled(0x0000_0100_0000_0000, Z.{});
+    let n = v.len();
+    io.print(f"{n}\n");
+}

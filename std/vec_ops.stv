@@ -1,0 +1,33 @@
+import std.slice;
+import std.vec;
+
+impl<T: view> vec.Vec<T> {
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    pub fn permute(&mut self, perm: &[u32]) {
+        let mut todo = vec.PermMarks.new(perm, self.len());
+        let xs = self.as_mut_slice();
+        for s in 0..xs.len() {
+            if todo.take(s) {
+                let mut j = s;
+                loop {
+                    let k = perm[j] as usize;
+                    if k == s { break; }
+                    let _ = todo.take(k);
+                    let _ = slice.swap(xs, j, k);
+                    j = k;
+                }
+            }
+        }
+    }
+}
+
+impl<T> vec.Vec<T> {
+    pub fn from_fn(n: usize, f: fn(usize) -> T) -> vec.Vec<T> {
+        let mut v = vec.Vec::<T>.with_capacity(n);
+        for i in 0..n { v.push(f(i)); }
+        return v;
+    }
+}

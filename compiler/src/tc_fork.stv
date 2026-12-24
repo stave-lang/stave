@@ -207,7 +207,8 @@ fn kernels(g: &gpu_sig.KernelSig) -> gpu_sig.KernelSig {
     };
 }
 
-pub fn signatures(s: &sigs.Sigs) -> Fork from s {
+pub unsafe("no one pushes to, shortens or replaces sg.cx.uses or sg.cx.parent of the result: their columns are the buffers of s")
+fn signatures(s: &sigs.Sigs) -> Fork from s {
     let u = &s.cx.uses;
     unsafe("a fork borrows s, its destructor gives the columns back, and no pass after the signatures writes them") {
         let uses = consteval.Uses.{

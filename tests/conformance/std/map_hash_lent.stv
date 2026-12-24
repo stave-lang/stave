@@ -1,0 +1,101 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.hash;
+import std.map;
+import std.mem;
+import std.string;
+
+fn get_then_insert(m: &mut map.HashMap<u32, u32>) -> u32 {
+    let v = m.get(&1).unwrap();
+    let _ = m.insert(2, 2); //~ ERROR E0501
+    return *v;
+}
+
+fn get_then_remove(m: &mut map.HashMap<u32, string.String>) -> usize {
+    let v = m.get(&1).unwrap();
+    let _ = m.remove(&1); //~ ERROR E0501
+    return v.len();
+}
+
+fn get_then_clear(m: &mut map.HashMap<u32, string.String>) -> usize {
+    let v = m.get_with(1, fn(k: &u32) -> bool { return *k == 1; }).unwrap();
+    m.clear(); //~ ERROR E0501
+    return v.len();
+}
+
+fn two_mut(m: &mut map.HashMap<u32, u32>) {
+    let a = m.get_mut(&1).unwrap();
+    let b = m.get_mut(&2).unwrap(); //~ ERROR E0501
+    //~^ ERROR E0501
+    *a = *b;
+}
+
+fn mut_and_shared(m: &mut map.HashMap<u32, u32>) -> usize {
+    let a = m.get_mut_with(1, fn(k: &u32) -> bool { return *k == 1; }).unwrap();
+    let n = m.len(); //~ ERROR E0501
+    *a = 1;
+    return n;
+}
+
+fn value_outlives_map() -> &u32 {
+    let mut m = map.HashMap::<u32, u32>.new();
+    let _ = m.insert(1, 1);
+    return m.get(&1).unwrap(); //~ ERROR E0512
+}
+
+fn value_dies() -> usize {
+    let mut m = map.HashMap::<u32, &u32>.new();
+    {
+        let x: u32 = 1;
+        let _ = m.insert(1, &x);
+    } //~ ERROR E0501
+    return m.len();
+}
+
+view struct Word { s: &str }
+
+impl cmp.Eq for Word {
+    fn eq(&self, other: &Self) -> bool { return self.s.eq(other.s); }
+}
+
+impl hash.Hash for Word {
+    fn hash(&self, h: &mut hash.Hasher) { self.s.hash(h); }
+}
+
+fn key_dies() -> usize {
+    let mut m = map.HashMap::<Word, u32>.new();
+    {
+        let s = string.String.from_str("a");
+        let _ = m.try_insert(Word.{ s: s.as_str() }, 1);
+    } //~ ERROR E0501
+    return m.len();
+}
+
+fn removed_value_keeps_its_loan() -> u32 {
+    let mut x: u32 = 1;
+    let mut m = map.HashMap::<u32, &u32>.new();
+    let _ = m.insert(1, &x);
+    let v = m.remove(&1).unwrap();
+    x = 2; //~ ERROR E0501
+    return *v;
+}
+
+fn swap_a_value_with_itself(m: &mut map.HashMap<u32, string.String>) {
+    let v = m.get_mut(&1).unwrap();
+    mem.swap(&mut *v, &mut *v); //~ ERROR E0501
+}
+
+fn swap_two_values_of_one_map(m: &mut map.HashMap<u32, string.String>) {
+    mem.swap(m.get_mut(&1).unwrap(), m.get_mut(&2).unwrap()); //~ ERROR E0501
+    //~^ ERROR E0501
+}
+
+fn swap_keeps_both_loans() -> u32 {
+    let mut x: u32 = 1;
+    let y: u32 = 2;
+    let mut a = &x;
+    let mut b = &y;
+    mem.swap(&mut a, &mut b);
+    x = 3; //~ ERROR E0501
+    return *a + *b;
+}

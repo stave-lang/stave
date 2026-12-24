@@ -1,0 +1,51 @@
+//~ STDOUT slots_fill_one_part.stdout
+import std.io;
+import std.slots;
+import std.vec;
+
+fn bad_bytes(n: usize, m: usize) -> usize {
+    let mut v = vec.Vec::<u8>.with_capacity(300);
+    v.append_by(300, fn(s: slots.Slots<u8>) -> slots.Slots<u8> {
+        let (a, r) = s.split(n);
+        let (b, c) = r.split(m);
+        let mut p = a;
+        let mut q = b;
+        let mut t = c;
+        t.fill(5);
+        p.fill(7);
+        q.fill(9);
+        return p.join(q).join(t);
+    });
+    let mut bad: usize = 0;
+    for i in 0..300usize {
+        let want: u8 = if i < n then 7 else if i < n + m then 9 else 5;
+        if v[i] != want { bad = bad + 1; }
+    }
+    return bad;
+}
+
+fn bad_words(n: usize) -> usize {
+    let mut v = vec.Vec::<u64>.with_capacity(800);
+    v.append_by(800, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (a, b) = s.split(n);
+        let mut p = a;
+        let mut q = b;
+        q.fill(9);
+        p.fill(7);
+        return p.join(q);
+    });
+    let mut bad: usize = 0;
+    for i in 0..800usize { if v[i] != (if i < n then 7 else 9) { bad = bad + 1; } }
+    return bad;
+}
+
+fn main() -> i32 {
+    let mut bytes: usize = 0;
+    let mut words: usize = 0;
+    for n in 1..70usize {
+        for m in 1..70usize { bytes = bytes + bad_bytes(n, m); }
+    }
+    for n in 1..700usize { words = words + bad_words(n); }
+    io.print(f"{bytes} bytes, {words} words\n");
+    return 0;
+}

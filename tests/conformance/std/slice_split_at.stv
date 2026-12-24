@@ -1,0 +1,67 @@
+//~ STDOUT slice_split_at.stdout
+//~ EXIT 0
+import std.io;
+import std.string;
+import std.thread;
+import std.vec;
+
+view struct Part {
+    keys: &mut [u32],
+    sums: &mut [u64],
+    at: usize,
+}
+
+struct Empty {}
+
+pub fn main() -> i32 {
+    let mut keys = vec.Vec::<u32>.filled(1000, 1);
+    let mut sums = vec.Vec::<u64>.filled(1000, 2);
+    {
+        let mut parts = vec.Vec::<Part>.new();
+        let mut k = keys.as_mut_slice();
+        let mut s = sums.as_mut_slice();
+        let mut at = 0usize;
+        while k.len() > 0 {
+            let n = if k.len() < 130 then k.len() else 130;
+            let (k0, k1) = k.split_at_mut(n);
+            let (s0, s1) = s.split_at_mut(n);
+            parts.push(Part.{ keys: k0, sums: s0, at: at });
+            k = k1;
+            s = s1;
+            at = at + n;
+        }
+        thread.par_for_mut(parts.as_mut_slice(), fn(i: usize, p: &mut Part) {
+            for j in 0..p.keys.len() {
+                p.keys[j] = (p.at + j) as% u32;
+                p.sums[j] = p.keys[j] as u64 * 2;
+            }
+        });
+    }
+    let total = sums.as_slice().sum();
+    let (a, b) = keys.as_slice().split_at(300);
+    let la = a.len();
+    let lb = b.len();
+    let x = a[299];
+    let y = b[0];
+    io.print(f"{total} {la} {lb} {x} {y}\n");
+
+    let mut names = vec.Vec::<string.String>.new();
+    for i in 0..4usize { names.push(string.String.from_str(f"s{i}")); }
+    {
+        let (p, q) = names.as_mut_slice().split_at_mut(4);
+        let n = q.len();
+        p[3].push_str("!");
+        let (p0, p1) = p.split_at_mut(0);
+        let m = p0.len();
+        p1[0].push_str("?");
+        io.print(f"{n} {m}\n");
+    }
+    for s in names.as_slice() { io.print(s.as_str()); }
+
+    let mut none: [Empty; 5] = [Empty.{}, Empty.{}, Empty.{}, Empty.{}, Empty.{}];
+    let (e, f) = none[0..5].split_at_mut(2);
+    let ne = e.len();
+    let nf = f.len();
+    io.print(f"\n{ne} {nf}\n");
+    return 0;
+}

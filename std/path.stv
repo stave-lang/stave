@@ -6,6 +6,7 @@
 // paths). `join`, `join_into`, `normalize`, and `with_extension` build owned `String` or `Vec<u8>`
 // paths.
 
+import runtime.panic;
 import std.mem;
 import std.string;
 import std.vec;
@@ -20,12 +21,16 @@ fn dot_kind(c: &[u8]) -> u8 {
     return 0;
 }
 
-// Slices valid UTF-8 `s` at ASCII `/` or `.` byte boundaries `lo..hi`.
+fn inside_char(b: &[u8], i: usize) -> bool {
+    return i < b.len() && b[i] & 0xC0 == 0x80;
+}
+
 fn sub_str(s: &str, lo: usize, hi: usize) -> &str from s {
     if lo == hi { return ""; }
     let b = mem.str_bytes(s);
     let sub = &b[lo..hi];
-    return unsafe("lo..hi splits s on ASCII '/' or '.' boundaries, so sub is valid UTF-8 owned by s") mem.str_from(s, mem.slice_ptr(sub), sub.len());
+    if inside_char(b, lo) || inside_char(b, hi) { panic.trap(panic.KIND_BOUNDS, panic.user_site()); }
+    return unsafe("view: sub lies in s, which is valid UTF-8, and neither end of sub is inside a character, both tested above, so sub is valid UTF-8 too") mem.str_from(s, mem.slice_ptr(sub), sub.len());
 }
 
 fn bytes_to_string(b: vec.Vec<u8>) -> string.String {

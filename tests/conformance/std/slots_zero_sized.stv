@@ -1,0 +1,54 @@
+//~ STDOUT slots_zero_sized.stdout
+import std.atomic;
+import std.io;
+import std.mem;
+import std.slots;
+import std.vec;
+
+static LIVE: atomic.U64 = atomic.U64.new(0);
+static DEAD: atomic.U64 = atomic.U64.new(0);
+
+struct Tok {}
+
+fn tok() -> Tok {
+    let _ = LIVE.fetch_add(1);
+    return Tok.{};
+}
+
+impl Drop for Tok { fn drop(&mut self) { let _ = DEAD.fetch_add(1); } }
+
+struct Z {}
+
+impl Copy for Z {}
+
+fn main() {
+    {
+        let mut a = vec.Vec::<Tok>.new();
+        let mut b = vec.Vec::<Tok>.new();
+        a.append_by(100, fn(s0: slots.Slots<Tok>) -> slots.Slots<Tok> {
+            let (e, s) = s0.split(0);
+            let mut o: Option<slots.Slots<Tok>> = Option.Some(s);
+            b.append_by(100, fn(t0: slots.Slots<Tok>) -> slots.Slots<Tok> {
+                let (mut x, _r) = mem.replace(&mut o, Option.None).unwrap().split(3);
+                for _i in 0usize..3 { let _ = x.put(tok()); }
+                let (mut y, _q) = t0.split(2);
+                for _i in 0usize..2 { let _ = y.put(tok()); }
+                return x.join(y);
+            });
+            return e;
+        });
+        let (la, lb) = (a.len(), b.len());
+        io.print(f"a {la} b {lb}\n");
+    }
+    let (l, d) = (LIVE.load(), DEAD.load());
+    io.print(f"made {l} dropped {d}\n");
+    let mut z = vec.Vec::<Z>.new();
+    z.append_by(0xFFFF_FFFF_FFFF_FFFF, fn(s: slots.Slots<Z>) -> slots.Slots<Z> {
+        let (mut x, mut y) = s.split(0x8000_0000_0000_0000);
+        x.fill(Z.{});
+        y.fill(Z.{});
+        return x.join(y);
+    });
+    let n = z.len();
+    io.print(f"z {n}\n");
+}

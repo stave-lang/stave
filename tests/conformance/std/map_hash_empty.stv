@@ -1,0 +1,65 @@
+//~ STDOUT map_hash_empty.stdout
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+import std.string;
+
+fn hash_of(k: u32) -> u64 {
+    let mut h = hash.Hasher.new();
+    k.hash(&mut h);
+    return h.finish();
+}
+
+fn nothing_there(m: &mut map.HashMap<u32, string.String>) {
+    let cap = m.capacity();
+    let mut calls: usize = 0;
+    for k in 0u32..20 {
+        for h in [hash_of(k), 0, 1, 0xFFFF_FFFF_FFFF_FFFF] {
+            debug.assert(m.get_with(h, fn(_k: &u32) -> bool {
+                calls = calls + 1;
+                return true;
+            }).is_none(), "get_with");
+            debug.assert(m.get_mut_with(h, fn(_k: &u32) -> bool {
+                calls = calls + 1;
+                return true;
+            }).is_none(), "get_mut_with");
+        }
+        debug.assert(m.get(&k).is_none() && m.get_mut(&k).is_none(), "get");
+        debug.assert(!m.contains_key(&k) && m.remove(&k).is_none(), "contains_key, remove");
+    }
+    m.for_each(fn(_k: &u32, _v: &string.String) { calls = calls + 1; });
+    m.clear();
+    debug.assert(calls == 0 && m.is_empty() && m.capacity() == cap, "no entry, no call, the same table");
+}
+
+fn main() -> i32 {
+    let mut a = map.HashMap::<u32, string.String>.new();
+    nothing_there(&mut a);
+    debug.assert(a.capacity() == 0, "no table yet");
+    io.print("no table ok\n");
+
+    let mut b = map.HashMap::<u32, string.String>.with_capacity(20);
+    nothing_there(&mut b);
+    io.print("fresh table ok\n");
+
+    for k in 0u32..20 { let _ = a.insert(k, f"value {k}"); }
+    for k in 0u32..20 { debug.assert(a.remove(&k).unwrap().as_str().eq(f"value {k}".as_str()), "remove"); }
+    nothing_there(&mut a);
+    io.print("emptied by remove ok\n");
+
+    for k in 0u32..20 { let _ = b.insert(k, f"value {k}"); }
+    b.clear();
+    nothing_there(&mut b);
+    let _ = b.insert(3, string.String.from_str("again"));
+    debug.assert(b.len() == 1 && b.get(&3).unwrap().as_str().eq("again"), "the table is used again");
+    io.print("emptied by clear ok\n");
+
+    let mut z = map.HashMap::<u32, ()>.new();
+    let zero = z.get_with(0, fn(_k: &u32) -> bool { return true; }).is_none();
+    debug.assert(zero && z.insert(9, ()).is_none(), "zero-sized values");
+    debug.assert(z.get_with(hash_of(9), fn(k: &u32) -> bool { return *k == 9; }).is_some(), "found by hash");
+    debug.assert(z.get_mut_with(hash_of(9), fn(k: &u32) -> bool { return *k == 8; }).is_none(), "refused by pred");
+    io.print("zero-sized values ok\n");
+    return 0;
+}

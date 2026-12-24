@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+import std.mem;
+import std.slots;
+import std.sync;
+import std.vec;
+
+static M: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+
+fn a_guard() -> i32 {
+    let g = M.lock();
+    mem.forget(g); //~ ERROR E0412
+    return 0;
+}
+
+fn slots_in_use() -> i32 {
+    let mut v = vec.Vec::<u64>.with_capacity(4);
+    v.append_by(4, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (a, b) = s.split(1);
+        mem.forget(a); //~ ERROR E0412
+        return b;
+    });
+    return 0;
+}
+
+fn main() {}
