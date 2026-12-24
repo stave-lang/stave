@@ -200,6 +200,31 @@ test fn reloc_overflow_writes_sentinel() {
     debug.assert(reloc.rd32(raw, rptr + 4) == 0 && rd16(raw, rptr + 8) == 0, "sentinel zero sym and type");
 }
 
+test fn func_align_8192_ignores_elf_page_size_and_base_addr() {
+    let mut o1 = image.Options.object(image.M_X86_64);
+    o1.func_align = 8192;
+    let mut img1 = image.Image.new(image.M_X86_64, o1);
+    let f1 = img1.declare(mem.str_bytes("aligned"));
+    debug.assert(img1.define_func(f1, &[0xc3u8]) == image.DEF_OK, "define aligned");
+    let out1 = coff.link_object(&img1).unwrap();
+    let b1 = out1.as_slice();
+    debug.assert(rd16(b1, 2) == 1, "1 section");
+    debug.assert(reloc.rd32(b1, 20 + 16) == 8192, ".text size 8192");
+    debug.assert(reloc.rd32(b1, 20 + 36) == 0x60e0_0020, ".text flags align 8192");
+    debug.assert(reloc.rd32(b1, 8) == 60 + 8192, "symtab after 8192-byte .text");
+
+    let mut o2 = image.Options.object(image.M_X86_64);
+    o2.page_size = 1024;
+    o2.base_addr = 3;
+    o2.func_align = 16;
+    let mut img2 = image.Image.new(image.M_X86_64, o2);
+    let f2 = img2.declare(mem.str_bytes("plain"));
+    debug.assert(img2.define_func(f2, &[0xc3u8]) == image.DEF_OK, "define plain");
+    let out2 = coff.link_object(&img2).unwrap();
+    let b2 = out2.as_slice();
+    debug.assert(rd16(b2, 2) == 1 && reloc.rd32(b2, 20 + 36) == 0x6050_0020, "ignores elf page_size and base_addr");
+}
+
 test fn refusals_cover_machine_options_symbols_align_sizes_and_relocs() {
     let a64 = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
     refused_with(&a64, "a COFF object file is made for x86_64 only");
@@ -215,14 +240,45 @@ test fn refusals_cover_machine_options_symbols_align_sizes_and_relocs() {
     has_dbg.debug_info = true;
     refused_with(&image.Image.new(image.M_X86_64, has_dbg), "invalid option: a COFF object file has symbols and no debug info");
 
-    let mut bad_align_opt = image.Options.object(image.M_X86_64);
-    bad_align_opt.page_size = 0x4000;
-    bad_align_opt.func_align = 16384;
-    refused_with(&image.Image.new(image.M_X86_64, bad_align_opt), "invalid option: alignment exceeds COFF maximum of 8192 bytes");
+    let mut bad_align_hi = image.Options.object(image.M_X86_64);
+    bad_align_hi.func_align = 16384;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_hi), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
 
-    let mut bad_page = image.Options.object(image.M_X86_64);
-    bad_page.page_size = 1024;
-    refused_with(&image.Image.new(image.M_X86_64, bad_page), "invalid option: page_size must be a power of two in 4 KiB..=1 GiB");
+    let mut bad_align_lo = image.Options.object(image.M_X86_64);
+    bad_align_lo.func_align = 8;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_lo), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut bad_align_np2 = image.Options.object(image.M_X86_64);
+    bad_align_np2.func_align = 24;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_np2), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut bad_align_zero = image.Options.object(image.M_X86_64);
+    bad_align_zero.func_align = 0;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_zero), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut empty_undef = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let _ = empty_undef.declare(mem.str_bytes(""));
+    refused_with(&empty_undef, "a COFF symbol name must be non-empty and contain no NUL byte: \"\"");
+
+    let mut nul_ptr = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let np = nul_ptr.declare(&[0u8, 0, 0, 0, 4, 0, 0, 0]);
+    debug.assert(nul_ptr.define_func(np, &[0xc3u8]) == image.DEF_OK, "define nul_ptr");
+    refused_with(&nul_ptr, "a COFF symbol name must be non-empty and contain no NUL byte: \"\\x00\\x00\\x00\\x00\\x04\\x00\\x00\\x00\"");
+
+    let mut nul_mid = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nm = nul_mid.declare(&[97u8, 98, 0, 99]);
+    debug.assert(nul_mid.define_func(nm, &[0xc3u8]) == image.DEF_OK, "define nul_mid");
+    refused_with(&nul_mid, "a COFF symbol name must be non-empty and contain no NUL byte: \"ab\\x00c\"");
+
+    let mut nul_long = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nl = nul_long.declare(&[97u8, 98, 99, 100, 101, 102, 103, 104, 0, 122]);
+    debug.assert(nul_long.define_func(nl, &[0xc3u8]) == image.DEF_OK, "define nul_long");
+    refused_with(&nul_long, "a COFF symbol name must be non-empty and contain no NUL byte: \"abcdefgh\\x00z\"");
+
+    let mut nul_bss = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nb = nul_bss.declare(&[0u8]);
+    debug.assert(nul_bss.define_bss(nb, 8, 1) == image.DEF_OK, "define nul_bss");
+    refused_with(&nul_bss, "a COFF symbol name must be non-empty and contain no NUL byte: \"\\x00\"");
 
     let mut with_entry = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
     let ef = with_entry.declare(mem.str_bytes("_start"));

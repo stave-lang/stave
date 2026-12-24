@@ -113,6 +113,9 @@ fn valid_export_name(nm: &[u8]) -> bool {
 }
 
 fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
+    if !image.is_c_name(img.name(id)) {
+        return elf.fault_at(img, "a COFF symbol name must be non-empty and contain no NUL byte: ", id);
+    }
     let k = img.kind(id);
     if k == image.S_UNDEF { return vec.Vec::<u8>.new(); }
     if k == image.S_IMPORT { return elf.fault_at(img, "a COFF object file does not support import symbols: ", id); }
@@ -166,10 +169,9 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
     if o.debug_info || !o.symtab {
         return elf.fault("invalid option: a COFF object file has symbols and no debug info");
     }
-    let e = elf.check_opts(img);
-    if e.len() > 0 { return e; }
-    if (o.func_align as u64) > COFF_MAX_ALIGN {
-        return elf.fault("invalid option: alignment exceeds COFF maximum of 8192 bytes");
+    let fa = o.func_align as u64;
+    if !image.is_pow2(fa) || fa < 16 || fa > COFF_MAX_ALIGN {
+        return elf.fault("invalid option: func_align must be a power of two in 16..=8192 for COFF");
     }
     if img.entry != image.NONE { return elf.fault_at(img, "a COFF object file has no entry point: ", img.entry as usize); }
     if img.needed_count() > 0 { return elf.fault("a COFF object file names no needed library"); }
