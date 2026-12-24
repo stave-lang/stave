@@ -566,6 +566,6 @@ test fn flag_nan_trap_and_edge_guards() {
     debug.assert(tally_words(s4.insns.as_slice(), 0, s4.insns.len(), 0xff60_0c10u32, 0x1e60_0400u32) == 1, "float and emits fccmp");
 
     let s5 = emit_snap(&m, 5u32, true);
-    debug.assert(s5.traps, "trapping shifted add keeps overflow trap");
+    debug.assert(tally_words(s5.insns.as_slice(), 0, s5.insns.len(), 0xffff_fe00u32, 0xd420_2000u32) == 1, "trapping shifted add emits trap brk stub");
     debug.assert(tally_words(s5.insns.as_slice(), 0, s5.insns.len(), 0xff00_001fu32, 0x5400_0002u32) == 1, "trapping unsigned shifted add emits b.hs");
 }
