@@ -126,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, a64-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c, stage1-be-gate a64mod a64fn, wasm-gate, native-lib-gate, differential]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, a64-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c, stage1-be-gate a64mod a64fn, wasm-gate, native-lib-gate, differential, randprog]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -145,7 +145,7 @@ jobs:
             echo "STAVE_BETOOL_BIN=$PWD/target/seed-bin/betool"
             echo "STAVE_IRMUT_BIN=$PWD/target/seed-bin/irmut"
           } >> "$GITHUB_ENV"
-      - if: matrix.step == 'stage1-opt-gate' || matrix.step == 'a64-conformance' || matrix.step == 'differential'
+      - if: matrix.step == 'stage1-opt-gate' || matrix.step == 'a64-conformance' || matrix.step == 'differential' || matrix.step == 'randprog'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
       - if: matrix.step == 'stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
