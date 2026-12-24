@@ -452,11 +452,11 @@ test fn x18_and_int_scratch_pool_rules() {
     let an_e1 = analyze(&m_edge, true, 1);
     debug.assert(an_e1.fused.as_slice()[0] == analysis.NONE, "compare before call never fuses across call");
     let (we2, _, an_e2) = compile_words(&m_edge, true, features.baseline(m_edge.target), 2);
-    debug.assert(an_e2.reg_of(2) == profile.OWN_F_SCRATCH_FIRST, "unclobbered float loop param gets v16");
-    debug.assert(!has_saved(an_e2.saved.as_slice(), true, 8u8), "v16 needs no d8 save");
-    debug.assert(an_e2.reg_of(5) == analysis.NO_REG, "float computed before call is not hinted into v16");
+    debug.assert(profile.is_saved_f(an_e2.reg_of(2)), "float loop param stored before call promotes to saved reg");
+    debug.assert(has_saved(an_e2.saved.as_slice(), true, an_e2.reg_of(2)), "promoted float loop param is saved in prologue");
+    debug.assert(an_e2.reg_of(5) != profile.OWN_F_SCRATCH_FIRST, "float computed before call is not hinted into v16");
     let bl_e2 = find_word(we2.as_slice(), 0, 0xfc00_0000u32, 0x9400_0000u32);
-    debug.assert(bl_e2 < we2.len() && find_word(we2.as_slice(), 0, 0xffff_ffffu32, 0x1e70_2a10u32) > bl_e2, "no fadd d16, d16, d16 before call");
+    debug.assert(bl_e2 < we2.len() && find_word(we2.as_slice(), bl_e2, 0xffc0_03e0u32, 0xfd40_03e0u32) == we2.len(), "no float frame load after call");
     let (wc, _, anc) = compile_words(&m_edge, true, features.baseline(m_edge.target), 3);
     debug.assert(profile.is_saved_g(anc.reg_of(2)), "small loop counter keeps saved reg via scratch_param_stored retry");
     let bl_c = find_word(wc.as_slice(), 0, 0xfc00_0000u32, 0x9400_0000u32);
@@ -557,7 +557,7 @@ test fn float_and_vec_scratch_pools_and_def_vec_safety() {
         "}",
     ]);
     let (_, _, an_vc) = compile_words(&m_vclob, true, features.baseline(m_vclob.target), 0);
-    debug.assert(an_vc.reg_of(2) == analysis.NO_REG, "vector crossing float rem gets NO_REG");
+    debug.assert(is_fp_scratch(an_vc.reg_of(2)) && an_vc.cross_saved.as_slice()[2] && an_vc.homed.as_slice()[2], "vector crossing single float rem uses cross-saved scratch reg");
     debug.assert(profile.is_saved_f(an_vc.reg_of(3)), "float crossing float rem gets v8..v15");
 }
 
@@ -725,7 +725,7 @@ test fn par_moves_arg_regs_and_call_results() {
     let (_, _, an6) = compile_words(&m, true, features.baseline(m.target), 6);
     debug.assert(profile.is_saved_g(an6.reg_of(0)), "int result crossing later calls uses saved reg");
     debug.assert(profile.is_saved_f(an6.reg_of(1)), "float result crossing later calls uses saved reg");
-    debug.assert(an6.reg_of(2) == analysis.NO_REG, "16B vec result crossing later call gets NO_REG");
+    debug.assert(is_fp_scratch(an6.reg_of(2)) && an6.cross_saved.as_slice()[2] && an6.homed.as_slice()[2], "16B vec result crossing single later call uses cross-saved scratch reg");
     debug.assert(is_fp_scratch(an6.reg_of(3)), "last 8B vec result crossing no call gets scratch reg");
 
     let m_res = load_ir(&[
@@ -939,7 +939,7 @@ test fn closure_env_call_ind_threads_alt_entry_sve_big_frame_and_debug() {
     debug.assert(w4.len() > 0, "thread_clone fn compiles");
     debug.assert(profile.is_saved_g(an4.reg_of(0)), "int crossing thread_clone gets saved reg");
     debug.assert(profile.is_saved_f(an4.reg_of(1)), "float crossing thread_clone gets saved reg");
-    debug.assert(an4.reg_of(2) == analysis.NO_REG, "vec crossing thread_clone gets NO_REG");
+    debug.assert(is_fp_scratch(an4.reg_of(2)) && an4.cross_saved.as_slice()[2] && an4.homed.as_slice()[2], "vec crossing single thread_clone uses cross-saved scratch reg");
 
     let (w5, fr5, an5) = compile_words(&m, true, base, 5);
     debug.assert(w5.len() > 0 && fr5 >= 36864u32 + 16u32 && an5.saved.is_empty(), "big frame keeps scratch regs");
