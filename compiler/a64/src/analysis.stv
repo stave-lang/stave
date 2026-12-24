@@ -1290,51 +1290,100 @@ impl Analysis {
         let mut use_g = true;
         if retry_g {
             let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(false, true));
-            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_INT) <= spilled_class(cls, asg.reg.as_slice(), regalloc.CLASS_INT) {
+            if self.accept_retry(m, bd, &asg, &alt, false) {
                 asg = alt;
                 use_g = false;
             }
         }
         if retry_f {
             let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(use_g, false));
-            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_FLOAT) <= spilled_class(cls, asg.reg.as_slice(), regalloc.CLASS_FLOAT) && spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_VEC) <= spilled_class(cls, asg.reg.as_slice(), regalloc.CLASS_VEC) {
+            if self.accept_retry(m, bd, &asg, &alt, true) {
                 asg = alt;
             }
         }
         return asg;
     }
 
+    fn accept_retry(&self, m: &model.Module, bd: &blocks.Body, base: &regalloc.Assignment, alt: &regalloc.Assignment, want_fp: bool) -> bool {
+        let cls = self.class.as_slice();
+        if want_fp {
+            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_FLOAT) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_FLOAT) {
+                return false;
+            }
+            if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_VEC) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_VEC) {
+                return false;
+            }
+        } else if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_INT) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_INT) {
+            return false;
+        }
+        let lim = if want_fp then FLOATS else INTS;
+        let (base_bad, promoted, budget) = self.scratch_param_stats(m, bd, base.reg.as_slice(), alt.reg.as_slice(), want_fp);
+        if promoted == 0 { return false; }
+        let (alt_bad, _, _) = self.scratch_param_stats(m, bd, alt.reg.as_slice(), &alt.reg.as_slice()[0..0], want_fp);
+        if alt_bad >= base_bad { return false; }
+        let base_used = saved_regs_used(if want_fp then base.float_used else base.int_used, lim);
+        let alt_used = saved_regs_used(if want_fp then alt.float_used else alt.int_used, lim);
+        if alt_used > base_used && alt_used - base_used > budget { return false; }
+        return true;
+    }
+
     fn scratch_param_stored(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8]) -> (bool, bool) {
-        let mut hit_g = false;
-        let mut hit_f = false;
+        let (bad_g, _, _) = self.scratch_param_stats(m, bd, reg, &reg[0..0], false);
+        let (bad_f, _, _) = self.scratch_param_stats(m, bd, reg, &reg[0..0], true);
+        return (bad_g > 0, bad_f > 0);
+    }
+
+    fn is_back_edge(&self, blk: usize, tb: usize) -> bool {
+        if blk >= self.rpo_of.len() || tb >= self.rpo_of.len() { return false; }
+        let br = self.rpo_of.as_slice()[blk];
+        let tr = self.rpo_of.as_slice()[tb];
+        return br != NONE && tr != NONE && tr <= br;
+    }
+
+    fn scratch_param_stats(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8], alt: &[u8], want_fp: bool) -> (u32, u32, u32) {
+        let target = if want_fp then regalloc.CLASS_FLOAT else regalloc.CLASS_INT;
+        let lim = if want_fp then FLOATS else INTS;
+        let mut bad: u32 = 0;
+        let mut promoted: u32 = 0;
+        let mut budget: u32 = 0;
+        let mut seen = col.filled(bd.nv, 0u8);
+        let ss = seen.as_mut_slice();
         for blk in 0..bd.nb {
             if m.blk_tkind.as_slice()[bd.blo + blk] != model.TM_BR { continue; }
             let (tl, th) = bd.targets(m, blk);
             for ti in tl..th {
-                let (p0, pn) = bd.params(m, m.tgt_blk.as_slice()[ti] as usize);
+                let tb = m.tgt_blk.as_slice()[ti] as usize;
+                let back = self.is_back_edge(blk, tb);
+                let (p0, pn) = bd.params(m, tb);
                 let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
                 let on = m.tgt_opnd_n.as_slice()[ti] as usize;
                 for j in 0..on {
                     let p = (p0 as usize) + j;
-                    if j >= (pn as usize) || p >= reg.len() || p >= self.class.len() { continue; }
-                    if reg[p] == regalloc.NO_REG { continue; }
-                    let cls = self.class.as_slice()[p];
-                    let is_g = cls == regalloc.CLASS_INT && reg[p] >= INTS;
-                    let is_f = cls == regalloc.CLASS_FLOAT && reg[p] >= FLOATS;
-                    if !is_g && !is_f { continue; }
+                    if j >= (pn as usize) || p >= reg.len() || p >= self.class.len() || p >= ss.len() { continue; }
+                    if ss[p] == 2u8 || (ss[p] == 1u8 && !back) || self.class.as_slice()[p] != target { continue; }
+                    let r = reg[p];
+                    if r == regalloc.NO_REG || r < lim { continue; }
                     if m.opnd_kind.as_slice()[ol + j] != model.O_VALUE { continue; }
                     let a = m.opnd_id.as_slice()[ol + j] as usize;
                     if a >= reg.len() || reg[a] != regalloc.NO_REG { continue; }
                     let d = self.def_inst.as_slice()[a];
                     if d != NONE && self.def_blk.as_slice()[a] == (blk as% u32) && self.clobber_follows(d) {
-                        if is_g { hit_g = true; }
-                        if is_f { hit_f = true; }
-                        if hit_g && hit_f { return (true, true); }
+                        let was_fwd = ss[p] == 1u8;
+                        ss[p] = if back then 2u8 else 1u8;
+                        if !was_fwd {
+                            bad = bad + 1;
+                            if p < alt.len() && alt[p] < lim {
+                                promoted = promoted + 1;
+                                budget = budget + (if back then 2u32 else 1u32);
+                            }
+                        } else if p < alt.len() && alt[p] < lim {
+                            budget = budget + 1u32;
+                        }
                     }
                 }
             }
         }
-        return (hit_g, hit_f);
+        return (bad, promoted, budget);
     }
 
     fn is_early_opnd(&self, m: &model.Module, reg: &[u8], oi: usize, k: u32) -> bool {
@@ -2140,6 +2189,10 @@ pub fn collect_flag_rec(
         }
     }
     return found;
+}
+
+fn saved_regs_used(mask: u32, lim: u8) -> u32 {
+    return (mask & ((1u32 << (lim as u32)) - 1u32)).popcount();
 }
 
 fn spilled_class(class: &[u8], reg: &[u8], target: u8) -> usize {
