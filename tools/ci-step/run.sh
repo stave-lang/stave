@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|a64-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -174,6 +174,9 @@ case "$step" in
   # The conformance corpus (`tests/conformance`, every non-`_` directory): checks every `//~`
   # annotation and `expected.*` expectation with stage1.
   stage1-conformance) run_stave test tests/conformance "$@" ;;
+  a64-conformance)
+           if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
+           sh tools/ci-step/a64-conformance.sh ;;
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
   # `seed tools`, `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;

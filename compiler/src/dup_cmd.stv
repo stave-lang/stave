@@ -14,7 +14,6 @@ import manifest;
 import paths;
 import source;
 import text;
-import std.cpu;
 import std.env;
 import std.io;
 import std.mem;
@@ -32,10 +31,6 @@ pub struct Args {
     pub has_baseline: bool,
     pub write_baseline: string.String,
     pub has_write_baseline: bool,
-}
-
-pub fn host_target_name() -> &str {
-    return if (cpu.features() & cpu.NEON) != 0 then "aarch64-linux" else "x86_64-linux";
 }
 
 fn allowed_dup_flag(fb: &[u8]) -> bool {
@@ -152,7 +147,7 @@ pub fn parse_slice(argv: &[Option<string.String>], out: &mut Args) -> Result<boo
 pub fn default_args() -> Args {
     return Args.{
         root: string.String.from_str("."),
-        target: string.String.from_str(host_target_name()),
+        target: string.String.from_str(loops_cmd.host_target_name()),
         all: false,
         min_size: dup.DEFAULT_MIN_SIZE,
         json: false,

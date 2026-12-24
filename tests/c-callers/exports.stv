@@ -1,0 +1,125 @@
+import std.io;
+
+fn mix(h: u64, v: i64) -> u64 {
+    return (h ^ (v as% u64)) *% 1099511628211;
+}
+
+fn bit(b: bool) -> i64 {
+    return if b then 1 else 0;
+}
+
+rec fn depth(n: u64) -> u64 {
+    if n == 0 { return 0; }
+    return depth(n - 1) + 1;
+}
+
+extern "C" fn ca_regs(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64) -> u64 {
+    let mut s = mix(7, a as i64);
+    s = mix(s, b as i64);
+    s = mix(s, c as i64);
+    s = mix(s, d as i64);
+    s = mix(s, e as i64);
+    s = mix(s, f as i64);
+    s = mix(s, bit(g));
+    return mix(s, h);
+}
+
+extern "C" fn ca_regs_kept(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64) -> u64 {
+    let mut s = mix(7 + depth(3) - 3, a as i64);
+    s = mix(s, b as i64);
+    s = mix(s, c as i64);
+    s = mix(s, d as i64);
+    s = mix(s, e as i64);
+    s = mix(s, f as i64);
+    s = mix(s, bit(g));
+    return mix(s, h);
+}
+
+extern "C" fn ca_stack(x0: i64, x1: i64, x2: i64, x3: i64, x4: i64, x5: i64, x6: i64, x7: i64, a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64) -> u64 {
+    let mut s = mix(7, x0 ^ x1 ^ x2 ^ x3 ^ x4 ^ x5 ^ x6 ^ x7);
+    s = mix(s, a as i64);
+    s = mix(s, b as i64);
+    s = mix(s, c as i64);
+    s = mix(s, d as i64);
+    s = mix(s, e as i64);
+    s = mix(s, f as i64);
+    s = mix(s, bit(g));
+    return mix(s, h);
+}
+
+extern "C" fn ca_stack_kept(x0: i64, x1: i64, x2: i64, x3: i64, x4: i64, x5: i64, x6: i64, x7: i64, a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: bool, h: i64) -> u64 {
+    let mut s = mix(7 + depth(3) - 3, x0 ^ x1 ^ x2 ^ x3 ^ x4 ^ x5 ^ x6 ^ x7);
+    s = mix(s, a as i64);
+    s = mix(s, b as i64);
+    s = mix(s, c as i64);
+    s = mix(s, d as i64);
+    s = mix(s, e as i64);
+    s = mix(s, f as i64);
+    s = mix(s, bit(g));
+    return mix(s, h);
+}
+
+extern "C" fn ca_floats(a: f32, b: f64, c: f32, d: f64, e: f32, f: f64, g: f32, h: f64, i: f32, j: f64, k: f32) -> f64 {
+    let lo = a as f64 + 2.0 * b + 3.0 * c as f64 + 4.0 * d + 5.0 * e as f64 + 6.0 * f;
+    return lo + 7.0 * g as f64 + 8.0 * h + 9.0 * i as f64 + 10.0 * j + 11.0 * k as f64;
+}
+
+extern "C" fn ca_single(a: f32, n: i32) -> f32 {
+    return a * n as~ f32;
+}
+
+extern "C" fn ca_mixed(i0: i32, f0: f32, i1: u8, f1: f64, i2: i16, f2: f32, i3: bool, f3: f64, i4: u16, f4: f32, i5: i8, f5: f64, i6: u32, f6: f32, i7: i64, f7: f64, i8_: i32, f8: f32, i9: u8, f9: f64) -> f64 {
+    let mut s = mix(7, i0 as i64);
+    s = mix(s, i1 as i64);
+    s = mix(s, i2 as i64);
+    s = mix(s, bit(i3));
+    s = mix(s, i4 as i64);
+    s = mix(s, i5 as i64);
+    s = mix(s, i6 as i64);
+    s = mix(s, i7);
+    s = mix(s, i8_ as i64);
+    s = mix(s, i9 as i64);
+    let f = f0 as f64 + 2.0 * f1 + 3.0 * f2 as f64 + 4.0 * f3 + 5.0 * f4 as f64 + 6.0 * f5 + 7.0 * f6 as f64 + 8.0 * f7 + 9.0 * f8 as f64 + 10.0 * f9;
+    return f * 1024.0 + ((s >> 32) as% u32) as f64;
+}
+
+unsafe("p points to more than i + n words") extern "C" fn ca_load(p: *const u32, i: u32, n: u8) -> u32 {
+    let at = (p as usize) + ((i as usize) + (n as usize)) * 4;
+    return unsafe("inside the array the caller passes") *(at as *const u32);
+}
+
+extern "C" fn ca_less(a: i32, b: i16, c: u32, d: u16) -> bool {
+    return (a as i64) < (b as i64) && (c as u64) < (d as u64);
+}
+
+extern "C" fn ca_ret_i8(x: i64) -> i8 {
+    return x as% i8;
+}
+
+extern "C" fn ca_ret_u8(x: i64) -> u8 {
+    return x as% u8;
+}
+
+extern "C" fn ca_ret_i16(x: i64) -> i16 {
+    return x as% i16;
+}
+
+extern "C" fn ca_ret_u16(x: i64) -> u16 {
+    return x as% u16;
+}
+
+extern "C" fn ca_ret_i32(x: i64) -> i32 {
+    return x as% i32;
+}
+
+extern "C" fn ca_ret_u32(x: i64) -> u32 {
+    return x as% u32;
+}
+
+extern "C" fn ca_ret_bool(x: i64) -> bool {
+    return x < 0;
+}
+
+fn main() {
+    io.print("exports ok\n");
+}

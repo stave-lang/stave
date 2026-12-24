@@ -1,0 +1,11 @@
+//~ EXIT 139
+//~ INTERP-REPORT out-of-bounds
+//~ STDERR-CONTAINS "signal: SIGSEGV at <unknown>:0:0 in <unknown> (thread 0), address 0x10, pc 0x10"
+import std.io;
+
+fn main() {
+    let words: [usize; 2] = [16, 0];
+    let f = unsafe("address 16 is never mapped: the call faults at its first instruction") *(&words as *const [usize; 2] as *const fn(u64) -> u64);
+    let v = f(1);
+    io.print(f"{v}\n");
+}

@@ -1,7 +1,3 @@
-# Shell helpers shared by the AArch64 back-end gate scripts (a64enc, a64simd, a64mod, a64fn,
-# a64run, irbuild), sourced by a unit's script in stage1-be-gate.sh (ROOT, OUT, S0, STAGE1,
-# BETOOL, TARGETS, run_units, u, fail, corpus_texts). Every name here starts with `a64_`.
-
 # Directory holding frozen AArch64 golden manifests and encoder case files.
 a64_gold_dir() {
   printf '%s\n' "${STAVE_A64_GOLD_DIR:-$ROOT/tests/golden/a64}"
@@ -133,10 +129,9 @@ a64_enc_gate() {
   fi
 }
 
-# a64_require_leg: returns 0 when STAVE_REQUIRE_LEGS includes `aarch64`.
 a64_require_leg() {
   case ",${STAVE_REQUIRE_LEGS:-}," in
-    *,aarch64,*) return 0 ;;
+    *,a64,*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -154,7 +149,7 @@ a64_probe_runner() {
     return 0
   fi
   if a64_require_leg; then
-    echo "stage1-be-gate: aarch64 leg required by STAVE_REQUIRE_LEGS, but neither native aarch64 nor qemu-aarch64 is available" >&2
+    echo "stage1-be-gate: a64 leg required by STAVE_REQUIRE_LEGS, but neither native aarch64 nor qemu-aarch64 is available" >&2
     fail=1
   else
     echo "stage1-be-gate: aarch64: SKIP (no qemu-aarch64 and not an AArch64 Linux host)"

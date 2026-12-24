@@ -657,7 +657,9 @@ no panic: one line on stderr, then the signal's default action, so the process e
 
 `<fn>` holds the faulting pc (`<unknown>:0:0 in <unknown>` outside the program's code). A sent
 signal prints `sent by pid <p>` and a fault the kernel gives no address for (x86-64: a
-non-canonical address) `address unknown` in place of `address 0x<a>`. While another thread
+non-canonical address) `address unknown` in place of `address 0x<a>`. AArch64 ignores the top byte
+of a data address, so the line shows it cleared; a misaligned atomic access there is a SIGBUS (from
+Armv8.4 on only one across a multiple of 16), where x86-64 does it. While another thread
 reports a panic or fault, a faulting thread prints nothing and that report ends the process; a
 fault during the same thread's panic report ends it with exit 101 (contracts/intrinsics.md
 "Alternate stack").

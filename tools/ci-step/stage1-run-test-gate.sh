@@ -468,9 +468,10 @@ for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_fu
   same "run-$name-release" "$R" run "$name.stv" --release
 done
 same run-args "$R" run bounds_ok.stv one "two words" -- --three
-# A target that is not x86-64 is refused at `codegen` (exit 2), in both output forms.
 same run-target-a64 "$R" run bounds_ok.stv --target aarch64-linux
 same run-target-a64-json "$R" run bounds_ok.stv --target aarch64-linux --diagnostics json
+same run-target-sve "$R" run bounds_ok.stv --target aarch64-linux+sve
+same run-target-sve-json "$R" run bounds_ok.stv --target aarch64-linux+sve --diagnostics json
 # A target this CPU cannot run is E1001 (exit 1) before anything is built, on stderr in both
 # forms. `x86_64-linux-v4` needs AVX-512; STAVE_CPU takes it from the CPU's features, so the
 # target is unrunnable on every host.

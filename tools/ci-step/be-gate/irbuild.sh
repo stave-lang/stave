@@ -8,9 +8,6 @@
 #   section) for a slice of roots, `bounds`/`contract`/`effects` conformance roots, plus `stage1`
 #   and `stage1/betool`;
 # - the fixed `accept/*.ir` and `refuse/*.ir` texts of `tools/ci-step/be-gate/x64mod-texts`.
-# Also checks refusal (exit 2) for AArch64 / GPU, exit 1 for refuted `lowered` contracts,
-# `./<stem>` default outputs and bad stems, mode `0o755` under `umask 077`, symlink replacement,
-# and atomic overwrite of an actively running binary with zero temporary leftovers.
 if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>&1; then . "$ROOT/tools/ci-step/golden-lib.sh"; fi
 ib_min_debug=507
 ib_min_release=508
@@ -235,6 +232,7 @@ sed 's/"x86_64-linux-v2"/"aarch64-linux"/' "$ib_p/hello.ir" > "$ib_p/a64.ir"
 sed 's/"x86_64-linux-v2"/"gpu-sm86"/' "$ib_p/hello.ir" > "$ib_p/gpu.ir"
 sed 's/debug checked/release lowered/' "$ib_p/hello.ir" > "$ib_p/lowered.ir"
 sed 's/"x86_64-linux-v2"/"aarch64-linux"/' "$ib_p/lowered.ir" > "$ib_p/a64_lowered.ir"
+sed 's/"x86_64-linux-v2"/"aarch64-linux+sve"/' "$ib_p/hello.ir" > "$ib_p/sve.ir"
 cat > "$ib_p/lowered_refuted.ir" <<'EOF'
 stave.ir 4 "x86_64-linux-v2" debug lowered
 type t0 int u size
@@ -273,13 +271,20 @@ ib_expect_exit() {
   got=0
   "$@" > /dev/null 2> "$ib_p/probe.err" || got=$?
   if [ "$got" != "$want" ]; then
-    echo "stage1-be-gate: irbuild: probe `$label` exited $got, expected $want ($(head -n 1 "$ib_p/probe.err" 2>/dev/null))"
+    echo "stage1-be-gate: irbuild: probe '$label' exited $got, expected $want ($(head -n 1 "$ib_p/probe.err" 2>/dev/null))"
     fail=1
   fi
 }
 
-ib_expect_exit 2 "aarch64 target" "$STAGE1" ir build "$ib_p/a64.ir" -o "$ib_p/a64.elf"
-ib_expect_exit 2 "aarch64 lowered target" "$STAGE1" ir build "$ib_p/a64_lowered.ir" -o "$ib_p/a64l.elf"
+ib_expect_exit 0 "aarch64 target" "$STAGE1" ir build "$ib_p/a64.ir" -o "$ib_p/a64.elf"
+ib_expect_exit 0 "aarch64 lowered target" "$STAGE1" ir build "$ib_p/a64_lowered.ir" -o "$ib_p/a64l.elf"
+for ib_a in a64 a64l; do
+  if [ "$(od -An -tu2 -j18 -N2 "$ib_p/$ib_a.elf" 2>/dev/null | tr -d ' ')" != 183 ]; then
+    echo "stage1-be-gate: irbuild: $ib_a.elf is no EM_AARCH64 file"
+    fail=1
+  fi
+done
+ib_expect_exit 2 "sve target" "$STAGE1" ir build "$ib_p/sve.ir" -o "$ib_p/sve.elf"
 ib_expect_exit 2 "gpu target" "$STAGE1" ir build "$ib_p/gpu.ir" -o "$ib_p/gpu.elf"
 if [ "$STAVE_GOLDEN" = off ]; then
   ib_expect_exit 0 "level lowered stage0" "$S0" ir build "$ib_p/lowered.ir" -o "$ib_p/low.s0"

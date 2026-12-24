@@ -667,7 +667,7 @@ sec_faults() {
     s1 "$ROOT" build "$ROOT/tests/runtime-faults/$p.stv" -o "$w/$p"
     expect_rc "build $p" 0 || return 0
   done
-  timeout 900 python3 -I "$ROOT/tools/ci-step/guards/faults.py" "$w" >"$w/report" 2>&1 || :
+  timeout 900 python3 -I "$ROOT/tools/ci-step/guards/faults.py" "$w" >"$w/report" 2>&1 || bad "faults.py exit $?"
   checks=$((checks + $(grep -vc '^skip ' "$w/report" || :)))
   while IFS= read -r l; do
     case "$l" in

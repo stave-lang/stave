@@ -648,6 +648,14 @@ fn alt_entry(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     return cg.ck(g.a.bind(skip));
 }
 
+fn c_narrow(g: &cg.Cg, t: abi.Ty) -> Option<abi.Sc> {
+    if (g.m.fn_flags.as_slice()[g.f as usize] & model.F_SYMBOL) == 0 { return Option.None; }
+    return match t {
+        abi.Ty.Sc(s) if !s.is_fp() && s.msize_code() != abi.MS_X => Option.Some(abi.Sc.Int.{ bits: (abi.msize_bytes(s.msize_code()) * 8) as% u8, signed: s.signed() }),
+        _ => Option.None,
+    };
+}
+
 fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let fi = g.f as usize;
     if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
@@ -738,6 +746,10 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         if is_dead { continue; }
         let t = g.vty(p);
         let loc = args.as_slice()[k].loc;
+        match (loc, c_narrow(g, t)) {
+            (abi.Loc.X(n), Option.Some(s)) => { cast.norm(g, cg.xr(n), s)?; }
+            _ => {}
+        }
         match g.owned(p) {
             Option.Some(r) => {
                 match loc {
@@ -793,6 +805,10 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             abi.Loc.Stack(so) => {
                 let src = 16i64 + (so as i64);
                 let t = g.vty(p);
+                let (sz, signed) = match c_narrow(g, t) {
+                    Option.Some(s) => (cg.mem_size(s.msize_code()), s.signed()),
+                    Option.None => (inst.MemSize.X, false),
+                };
                 match g.owned(p) {
                     Option.Some(r) => {
                         match t {
@@ -800,7 +816,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
                                 if s.is_fp() {
                                     g.ldf(cg.vec_size(s.vsize_code()), cg.vr(r), asm.FP, src)?;
                                 } else {
-                                    g.ld(inst.MemSize.X, false, cg.xr(r), asm.FP, src)?;
+                                    g.ld(sz, signed, cg.xr(r), asm.FP, src)?;
                                 }
                             }
                             abi.Ty.Vec(vt) => { g.ld_bytes(cg.vr(r), vt.size, asm.FP, src)?; }
@@ -820,7 +836,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
                     abi.Ty.Fat => { g.memcpy(cg.SP, h, asm.FP, src, 16)?; }
                     abi.Ty.Vec(vt) => { g.memcpy(cg.SP, h, asm.FP, src, vt.size as u32)?; }
                     _ => {
-                        g.ld(inst.MemSize.X, false, cg.s15(), asm.FP, src)?;
+                        g.ld(sz, signed, cg.s15(), asm.FP, src)?;
                         g.st(inst.MemSize.X, cg.s15(), cg.SP, h)?;
                     }
                 }

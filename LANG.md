@@ -1,7 +1,7 @@
 # Stave language reference for agents (v0.7; grammar: contracts/grammar.ebnf)
 
 Stave = Rust-family syntax + borrow checker, **no lifetimes, no macros, no implicit anything**, SIMD in type system.
-Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Vector code: x86-64 and wasm32 (§4 Status). Items marked *planned*, §4, and §7 describe design.
+Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Vector code: x86-64, AArch64, wasm32 (§4 Status). Items marked *planned*, §4, and §7 describe design.
 
 ## 1. Differences from Rust (most common agent mistakes first)
 
@@ -155,7 +155,7 @@ Same as Rust: `fn`, `let`/`let mut` (with `= e`, `= e else { .. };` whose `else`
 
 ## 4. SIMD
 
-**Status.** Vector machine code: x86-64 (`x86_64-linux`: up to 128 bits, SSE4.2; `-v3`: 256, AVX2; `-v4`: 512, AVX-512), no f16/bf16 lanes; `wasm32`, `wasm32+simd128`: f16/bf16 lanes only move, select, and convert between float lane types. `aarch64-linux`: `check` only (`build`, `run`: exit 2; its scalar and 128-bit NEON back end is not driven by `stave`). Planned (not enforced): E0700/E0701 on `gpu-sm86`. Reserved: `TxN.load_first_fault` (E0208). E0601-E0604, E0607, E0704 are checked in part.
+**Status.** Vector machine code: x86-64 (`x86_64-linux`: up to 128 bits, SSE4.2; `-v3`: 256, AVX2; `-v4`: 512, AVX-512), no f16/bf16 lanes; `wasm32`, `wasm32+simd128`: f16/bf16 lanes only move, select, and convert between float lane types. `aarch64-linux`: up to 128 bits, NEON, no f16/bf16 arithmetic; `+sve`, `+sve2`: `check` only (`build`, `run`: exit 2). Planned (not enforced): E0700/E0701 on `gpu-sm86`. Reserved: `TxN.load_first_fault` (E0208). E0601-E0604, E0607, E0704 are checked in part.
 
 **Types.** `TxN`: T ∈ `i8..i64 u8..u64 f32 f64 f16 bf16`, N a power of two from 2 to 64. Total width ≤ 512 bits on CPU targets (above 512 bits, or above 128 on `gpu-sm86`: E0702). Vectors wider than the target register (128 bits on v2/NEON/SVE, 256 on v3, 512 on v4) are split into register-sized parts (cross-lane ops and boundary conversions cost more; contracts/simd-ops.md). Masks `maskWxN` are typed by lane **width** and count: `i32x8`, `u32x8` and `f32x8` compares all give `mask32x8`. `vec<T, N>` / `mask<W, N>` are E0609: write `f32x8` (a generic lane type is planned); lane counts and mask widths are literals, never a const param.
 

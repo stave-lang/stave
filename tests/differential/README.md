@@ -1,7 +1,7 @@
 # Differential tests of SIMD kernels
 
 Hand-written vector kernels checked against element-by-element scalar references, in native
-builds for x86_64-linux and x86_64-linux-v3. Run by `tools/ci-step/run.sh differential kernels`
+builds for x86_64-linux and x86_64-linux-v3, and in aarch64-linux builds under qemu-aarch64. Run by `tools/ci-step/run.sh differential kernels`
 (the `kernels` section of `tools/ci-step/stage1-differential.sh`); Linux, x86-64 host.
 
 ## Files
@@ -83,8 +83,7 @@ programs for x86_64-linux-v3 only):
 
 A leg the host cannot run (x86_64-linux-v3 without AVX2) is a note, or a failure when
 `STAVE_REQUIRE_LEGS` lists `v3` (`v4`: no AVX-512 CPU and no `STAVE_SDE`; `nehalem`: no
-qemu-x86_64). The result line names the legs this host ran. There are no AArch64 legs: stage1
-builds no aarch64-linux program.
+qemu-x86_64; `a64`: no qemu-aarch64). The result line names the legs this host ran.
 
 Default run: about 8,450 cases over the 28 programs, 195 runs, a few seconds on a 16-thread host.
 
@@ -97,7 +96,9 @@ natively with `STAVE_CPU=-avx2` (`_`), on an AVX-512 host with `STAVE_CPU` remov
 AVX-512 names or only `avx512cd` (`avx2`; without AVX-512 the same under Intel SDE when `STAVE_SDE`
 names its `sde64`, which also runs the v4 arm), and under `qemu-x86_64 -cpu Nehalem` (`_`; skipped
 without qemu-x86_64, or a failure when `STAVE_REQUIRE_LEGS` lists `nehalem`). The x86_64-linux-v3
-binary picks `avx2` natively and `v4` on an AVX-512 host.
+binary picks `avx2` natively and `v4` on an AVX-512 host. The aarch64-linux binary runs under
+`qemu-aarch64` with `-cpu cortex-a72` (`_`), with `-cpu max` (`sve`), and
+with `-cpu max` and `STAVE_CPU=-sve,-sve2` (`_`).
 
 ## Other sections of the script
 
@@ -105,10 +106,14 @@ binary picks `avx2` natively and `v4` on an AVX-512 host.
   `run_default_arm_baseline.stv` and `run_foreign_fn_value.stv` under `qemu-x86_64 -cpu Nehalem`
   (the first three also name their arms with an argument: `_` arms only), and the first two
   natively (the host's arms) and for x86_64-linux-v3 (every line the 256-bit arm, `dot` the
-  `avx2, fma` one, and no dispatch of the program left to run time).
+  `avx2, fma` one, and no dispatch of the program left to run time). The first two also run for
+  aarch64-linux under `qemu-aarch64` (`_` arms), and traced aarch64-linux runs of
+  `tests/conformance/run/dispatch_nested.stv` under CPU models with and without sve take its
+  `neon` arm at build time and pick the other arm by the CPU.
 - `cpu`: `STAVE_CPU` and `STAVE_DISPATCH_TRACE` on a dispatch program (the mask, its errors,
   the trace), and `UnsupportedCpu` for `-v3` and `-v4` builds under Nehalem (`-v4` on a host CPU
   without AVX-512 when there is no qemu-x86_64).
 - `simd`: the programs of `tests/conformance/simd` of the default target that have a `.stdout`
   and are CHECK-ONLY (with `.exit`, `.stderr` files) or `//~ STDOUT` tests, built and run for
-  x86_64-linux (natively and under Nehalem) and x86_64-linux-v3.
+  x86_64-linux (natively and under Nehalem), x86_64-linux-v3, and aarch64-linux (under
+  `qemu-aarch64`).

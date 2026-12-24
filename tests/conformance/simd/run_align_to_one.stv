@@ -1,0 +1,25 @@
+//~ EXIT 0
+fn len_from<T>(s: &[T], at: usize) -> usize {
+    return match (&s[at..s.len()]).align_to::<1>() {
+        Option.Some(t) => t.len(),
+        Option.None => 1000,
+    };
+}
+
+fn sum(s: &[u8 align 1]) -> u32 {
+    let mut n: u32 = 0;
+    for i in 0..s.len() { n = n + (s[i] as u32); }
+    return n;
+}
+
+fn main() -> i32 {
+    let bs = [3u8; 40];
+    let ws = [7u64; 9];
+    if len_from(&bs, 0) != 40 || len_from(&bs, 1) != 39 || len_from(&bs, 40) != 0 { return 1; }
+    if len_from(&ws, 2) != 7 { return 2; }
+    match (&bs[5..16]).align_to::<1>() {
+        Option.Some(t) => { if sum(t) != 33 { return 3; } }
+        Option.None => { return 4; }
+    }
+    return 0;
+}

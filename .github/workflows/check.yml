@@ -15,7 +15,7 @@ concurrency:
 env:
   CI: "1"
   # A native test leg that cannot run here (CPU feature, qemu-aarch64, qemu-x86_64) fails instead of skipping.
-  STAVE_REQUIRE_LEGS: v2,v3,aarch64,nehalem
+  STAVE_REQUIRE_LEGS: v2,v3,a64,nehalem
 jobs:
   # A pull request that changes only *.md files skips the build and test jobs. Any other diff,
   # a push, a merge group, an empty diff, or a diff that cannot be computed runs everything.
@@ -86,6 +86,35 @@ jobs:
             target/seed/verify/release/betool
             target/seed/verify/release/irmut
           retention-days: 1
+      - run: |
+          mkdir -p target/a64
+          STAVE_STD_DIR="$PWD" timeout 1800 target/seed/verify/release/B build compiler --release --target aarch64-linux -o target/a64/stave
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stave-a64
+          path: target/a64/stave
+          retention-days: 1
+  native-a64:
+    needs: [scope, seed]
+    if: needs.scope.outputs.docs_only != 'true' && needs.seed.result == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      STAVE_REQUIRE_LEGS: a64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stave-a64
+          path: target/a64
+      - run: |
+          chmod +x target/a64/stave
+          echo "STAVE_STAGE1_BIN=$PWD/target/a64/stave" >> "$GITHUB_ENV"
+      - run: sh tools/ci-step/run.sh stage1-test
+      - if: "!cancelled()"
+        run: sh tools/ci-step/run.sh a64-conformance
+      - if: "!cancelled()"
+        run: sh tools/ci-step/run.sh stage1-be-gate a64c
   # The parts of `run.sh check` run side by side: one after another they are longer than a job
   # may take on a slow runner. The `gates` matrix lists every part, and the shards of one step
   # list every K of the same N. A failing leg does not cancel the others.
@@ -97,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd, stage1-be-gate a64mod a64fn a64run, wasm-gate, native-lib-gate, differential]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, a64-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c, stage1-be-gate a64mod a64fn, wasm-gate, native-lib-gate, differential]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,8 +145,10 @@ jobs:
             echo "STAVE_BETOOL_BIN=$PWD/target/seed-bin/betool"
             echo "STAVE_IRMUT_BIN=$PWD/target/seed-bin/irmut"
           } >> "$GITHUB_ENV"
-      - if: matrix.step == 'stage1-opt-gate' || matrix.step == 'stage1-be-gate a64mod a64fn a64run' || matrix.step == 'differential'
+      - if: matrix.step == 'stage1-opt-gate' || matrix.step == 'a64-conformance' || matrix.step == 'differential'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
+      - if: matrix.step == 'stage1-be-gate x64enc x64vex x64evex a64enc a64simd a64c'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
       - if: matrix.step == 'native-lib-gate'
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user mold lld

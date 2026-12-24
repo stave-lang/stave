@@ -1,0 +1,17 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: StackOverflow at stack_overflow_thread.stv:6:8 in main.down (thread 1)"
+//~ RESOURCE-LIMIT
+import std.io;
+
+rec fn down(n: u64) -> u64 {
+    let pad: [u64; 32] = [n; 32];
+    return down(n +% 1) +% pad[(n % 32) as usize];
+}
+
+fn main() {
+    let mut out: u64 = 0;
+    scope {
+        spawn { out = down(0); }
+    }
+    io.print(f"{out}\n");
+}

@@ -1,0 +1,172 @@
+import a64.cg as a64_cg;
+import a64.module as a64_module;
+import a64.profile;
+import be.stack;
+import ir.bytes;
+import ir.model;
+import obj.image;
+import std.mem;
+import std.string;
+import std.vec;
+import x64.cg;
+import x64.module;
+
+pub struct Fault {
+    pub unsupported: bool,
+    pub text: vec.Vec<u8>,
+}
+
+pub enum Emitted {
+    X64(module.Emitted),
+    A64(a64_module.Emitted),
+}
+
+pub fn machine(target_row: u32) -> Option<u8> {
+    if target_row <= 2 { return Option.Some(image.M_X86_64); }
+    if target_row == profile.TARGET_BASE { return Option.Some(image.M_AARCH64); }
+    return Option.None;
+}
+
+pub fn refusal(target: &str) -> string.String {
+    return f"target `{target}` is not supported for codegen";
+}
+
+pub fn x64_fault(f: &cg.Fault) -> Fault {
+    let mut t = vec.Vec::<u8>.new();
+    cg.push_fault(&mut t, f, cg.NONE);
+    return Fault.{ unsupported: f.kind == cg.FK_UNSUPPORTED, text: t };
+}
+
+fn a64_fault(f: &a64_cg.Fault) -> Fault {
+    let mut t = vec.Vec::<u8>.new();
+    a64_cg.push_fault(&mut t, f, a64_cg.NONE);
+    return Fault.{ unsupported: f.kind == a64_cg.FK_UNSUPPORTED, text: t };
+}
+
+pub fn x64_not_built(e: &module.Emitted) -> Option<Fault> {
+    if e.pending.len() == 0 { return Option.None; }
+    let mut why = vec.Vec::<u8>.new();
+    why.extend_from_slice(e.pending_entry.row(0));
+    let mut f = cg.fault_bytes(cg.FK_NOT_BUILT, why);
+    f.func = e.pending.as_slice()[0];
+    return Option.Some(x64_fault(&f));
+}
+
+fn a64_not_built(e: &a64_module.Emitted) -> Option<Fault> {
+    if e.pending.len() == 0 { return Option.None; }
+    let mut why = vec.Vec::<u8>.new();
+    why.extend_from_slice(e.pending_entry.row(0));
+    let mut f = a64_cg.fault_bytes(a64_cg.FK_NOT_BUILT, why);
+    f.func = e.pending.as_slice()[0];
+    return Option.Some(a64_fault(&f));
+}
+
+fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+    let p = module.plan(m, false, baseline);
+    let (ready, graph) = module.prepare_with_graph(m, &p, release, baseline, img);
+    let none = [0u32; 0];
+    let slots = match &graph {
+        Option.Some(g) => g.slots.as_slice(),
+        Option.None => &none[0..0],
+    };
+    let made = match ready {
+        Result.Ok(r) => module.emit_ready(m, &p, r, slots, img, module.MIN_PAR_FNS),
+        Result.Err(f) => Result.Err(f),
+    };
+    let res: Result<Emitted, Fault> = match made {
+        Result.Ok(e) => Result.Ok(Emitted.X64(e)),
+        Result.Err(f) => Result.Err(x64_fault(&f)),
+    };
+    return (res, graph);
+}
+
+fn emit_a64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+    let graph = if m.has_stack then Option.Some(stack.graph(m)) else Option.None;
+    let none = [0u32; 0];
+    let slots = match &graph {
+        Option.Some(g) => g.slots.as_slice(),
+        Option.None => &none[0..0],
+    };
+    let res: Result<Emitted, Fault> = match a64_module.emit(m, release, baseline, slots, img) {
+        Result.Ok(e) => Result.Ok(Emitted.A64(e)),
+        Result.Err(f) => Result.Err(a64_fault(&f)),
+    };
+    return (res, graph);
+}
+
+pub fn emit(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+    if img.machine == image.M_X86_64 { return emit_x64(m, release, baseline, img); }
+    if img.machine == image.M_AARCH64 { return emit_a64(m, release, baseline, img); }
+    let mut t = vec.Vec::<u8>.new();
+    bytes.push_str(&mut t, "no code generator for machine ");
+    bytes.push_u32(&mut t, img.machine as u32);
+    return (Result.Err(Fault.{ unsupported: true, text: t }), Option.None);
+}
+
+impl Emitted {
+    pub fn func_syms(&self) -> &[u32] from self {
+        return match self {
+            Emitted.X64(e) => e.func_syms.as_slice(),
+            Emitted.A64(e) => e.func_syms.as_slice(),
+        };
+    }
+
+    pub fn into_syms(self) -> vec.Vec<u32> {
+        let mut e = self;
+        return match &mut e {
+            Emitted.X64(x) => mem.replace(&mut x.func_syms, vec.Vec::<u32>.new()),
+            Emitted.A64(a) => mem.replace(&mut a.func_syms, vec.Vec::<u32>.new()),
+        };
+    }
+
+    pub fn stack_use(&self, f: usize) -> (u32, bool) {
+        match self {
+            Emitted.X64(e) => {
+                let u = e.stack.as_slice()[f];
+                return (u.frame, u.traps);
+            }
+            Emitted.A64(e) => {
+                let u = e.stack.as_slice()[f];
+                return (u.frame, u.traps);
+            }
+        }
+    }
+
+    pub fn stack_table(&self) -> u32 {
+        return match self {
+            Emitted.X64(e) => e.stack_table,
+            Emitted.A64(e) => e.stack_table,
+        };
+    }
+
+    pub fn reserve_table(&self) -> u32 {
+        return match self {
+            Emitted.X64(e) => e.reserve_table,
+            Emitted.A64(e) => e.reserve_table,
+        };
+    }
+
+    pub fn not_built(&self) -> Option<Fault> {
+        return match self {
+            Emitted.X64(e) => x64_not_built(e),
+            Emitted.A64(e) => a64_not_built(e),
+        };
+    }
+
+    pub fn finish(&self, img: &mut image.Image) -> Result<(), Fault> {
+        match self {
+            Emitted.X64(e) => {
+                return match module.finish(img, e) {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(f) => Result.Err(x64_fault(&f)),
+                };
+            }
+            Emitted.A64(e) => {
+                return match a64_module.finish(img, e) {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(f) => Result.Err(a64_fault(&f)),
+                };
+            }
+        }
+    }
+}

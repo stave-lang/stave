@@ -265,13 +265,22 @@ test fn version_flag_is_the_first_argument_and_ignores_the_rest() {
     debug.assert(mem.str_bytes(v).len() > 0 && text.eq_str(got.as_bytes(), want.as_str()), "version line is `stave <version>`");
 }
 
-test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
+test fn builds_for_aarch64_and_refuses_sve_non_x86_lib_invalid_default_out_and_extern_c() {
     let ok_src = "fn main() -> i32 { return 0; }\n";
-    let a64_b = run_pkg("app", false, "", ok_src, true, true, "aarch64-linux", Option.None, build_cmd.D_LIR | build_cmd.D_IR | build_cmd.D_OPT, false);
-    debug.assert(a64_b.code == fmt_cmd.EXIT_USAGE && test_kit.has(a64_b.err.as_slice(), "not supported for codegen") && !a64_b.has_elf, "aarch64 build refused at codegen with exit 2");
-    debug.assert(a64_b.lir.is_some() && a64_b.ir.is_some() && a64_b.opt.is_some(), "aarch64 build still produces lir/ir/opt dumps");
+    let sve_targets = ["aarch64-linux+sve", "aarch64-linux+sve2"];
+    for k in 0..sve_targets.len() {
+        let t = sve_targets[k];
+        let sve = run_pkg("app", false, "", ok_src, true, true, t, Option.None, build_cmd.D_LIR | build_cmd.D_IR | build_cmd.D_OPT, false);
+        debug.assert(sve.code == fmt_cmd.EXIT_USAGE && test_kit.has(sve.err.as_slice(), f"target `{t}` is not supported for codegen\n") && !sve.has_elf, "an SVE build is refused at codegen with exit 2");
+        debug.assert(sve.lir.is_some() && sve.ir.is_some() && sve.opt.is_some(), "a build refused at codegen still produces lir/ir/opt dumps");
+    }
+    for k in 0..2usize {
+        let a64_b = run_pkg("app", false, "", ok_src, true, k == 1, "aarch64-linux", Option.Some("dir/out"), 0, false);
+        debug.assert(a64_b.code == fmt_cmd.EXIT_OK && a64_b.has_elf && text.eq_str(a64_b.out_path.as_bytes(), "dir/out"), "aarch64 build, -o");
+        debug.assert(a64_b.elf.as_slice()[18] == 183 && a64_b.elf.as_slice()[19] == 0, "EM_AARCH64");
+    }
     let a64_bad = run_pkg("app", false, "", "fn helper() -> i32 { return 0; }\n", true, false, "aarch64-linux", Option.None, 0, true);
-    debug.assert(a64_bad.code == fmt_cmd.EXIT_USER && test_kit.has(a64_bad.err.as_slice(), "\"code\":\"E0108\""), "aarch64 invalid build exits 1 before codegen refusal");
+    debug.assert(a64_bad.code == fmt_cmd.EXIT_USER && test_kit.has(a64_bad.err.as_slice(), "\"code\":\"E0108\""), "aarch64 invalid build exits 1");
     let a64_c = run_pkg("app", false, "", ok_src, false, false, "aarch64-linux", Option.None, 0, false);
     debug.assert(a64_c.code == fmt_cmd.EXIT_OK, "aarch64 check succeeds");
 

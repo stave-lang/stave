@@ -202,19 +202,14 @@ impl lw.Lower {
         let ep = self.t_ref(false, elem);
         let p = self.op1(irt.IR_T_SLICE_DOT_PTR, ep, s);
         let addr = self.op1(irt.IR_T_KW_CAST, us, p);
-        let mut c = lw.NO;
-        if aln <= 1 {
-            c = self.int(1);
-        } else {
-            let a = self.int(aln as u64);
-            let r = self.trapping(x, tok, irt.IR_T_KW_REM, us, &[addr, a]);
-            if r == lw.NO {
-                self.never_value();
-                return;
-            }
-            let z = self.int(0);
-            c = self.op2(irt.IR_T_KW_EQ, bt, r, z);
+        let a = self.int(aln as u64);
+        let r = self.trapping(x, tok, irt.IR_T_KW_REM, us, &[addr, a]);
+        if r == lw.NO {
+            self.never_value();
+            return;
         }
+        let z = self.int(0);
+        let c = self.op2(irt.IR_T_KW_EQ, bt, r, z);
         let s2 = self.convert_ptr(s, st, at);
         let some_tag = self.int(x.kn.opt_some as u64);
         let none_tag = self.int(x.kn.opt_none as u64);

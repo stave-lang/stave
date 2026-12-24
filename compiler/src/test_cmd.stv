@@ -2,41 +2,8 @@
 // stage0's `stave test` of a directory of tests, a package, or one `.stv` file, with stage1
 // compiling.
 //
-// First the conformance runner (`conf_run`, contracts/conformance-annotations.md) over PATH: a
-// directory that is no package holds the tests found below it, each run in a child process of
-// this executable (`--case`); a package or a `.stv` file is one test, run here. Result lines in
-// name order, then the `conformance:` summary line. Then, for a package, its `test fn`s
-// (`harness`): the package is lowered once with every `test fn` a root, and each `test fn` of the
-// root package that `--filter` selects is linked as its own executable (a `test fn` with
-// parameters through its input caller, `harness.emit_test_caller`) and run from memory
-// (`std.process`) for x86-64 or via a temporary `.wasm` file passed to `--runner` for `wasm32`
-// (`wasm32+simd128`) in the package directory, stdin `/dev/null`, its output captured, for at most
-// `--timeout` seconds (default 60, 0: no limit). Result lines and the `test fns:` summary are
-// stage0's byte for byte; the exit status is the worse of the two parts (3 > 1 > 2 > 0).
-//
 // `--case NAME` (stage1's own): run PATH, a package or a `.stv` file, as the one test NAME, with
 // no `test fn`s and no `--filter`; the corpus runner starts one such child per test.
-//
-// x86-64 `test fn`s without parameters share one executable (`ir_build.SharedEntry`): the package
-// is linked once, and each test's executable is that file with the call target of `__stave_main`
-// rewritten, byte for byte the file linked for that test alone from the module as built (with
-// `STAVE_TEST_VERIFY_LINK=1` every test is also linked alone and the two compared, exit 3 on a
-// difference). Their processes run first, on up to `-j N` threads (`--jobs N`, `-jN`, `-j=N`;
-// default `STAVE_JOBS` when it is a count from 1 to 4096, else the CPU count; never more than the
-// CPU count); then the other `test fn`s (with parameters, or not x86-64) are built and run one at
-// a time. The report follows selection order whatever N is. A shared test that timed out while
-// another test process ran runs again alone, that run being its outcome (a time limit is wall
-// time, which the others stretch), and a stderr line names it with both times. `--shard K/N`
-// (N up to 4096; a package only, not with `--input`) runs only the selected `test fn`s at
-// selection indexes i with i mod N = K - 1, and the summary counts those; the conformance case of
-// the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` in
-// selection order: the wall time of its process (when not shared, of its build and process).
-//
-// Not here (exit 2): an AArch64 `--target` (an AArch64 `TARGET` annotation is the test's
-// `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target gpu-sm86` (`GPU_TARGET_REFUSAL`),
-// `--target wasm32*` without `--runner`, and stage0's flags `--features`, `--compiler`, `--dump`, `--dump-dir`,
-// `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. stage0's `compiled on ...` summary line
-// is not printed.
 import build_cmd;
 import conf_run;
 import conf_spec;
@@ -46,11 +13,12 @@ import harness;
 import ir_build;
 import loops_cmd;
 import lw_gpu;
+import native;
 import paths;
 import run_cmd;
+import run_under;
 import testgen;
 import text;
-import wasm_runner;
 import ir.bytes;
 import ir.model;
 import obj.elf;
@@ -108,7 +76,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             return Result.Err(f"argument {idx_a} is not valid UTF-8");
         }
     }
-    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None, jobs: Option.None, shard_k: 0, shard_n: 0 };
+    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str(loops_cmd.host_target_name()), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None, jobs: Option.None, shard_k: 0, shard_n: 0 };
     let mut root_set = false;
     let mut seen_target = false;
     let mut i: usize = 0;
@@ -321,20 +289,25 @@ fn run_elf(root: &str, k: usize, limit_ms: u64, elf: &[u8]) -> Result<process.Ra
 }
 
 fn run_test_bin(p: &Plan, k: usize, bin: &[u8]) -> Result<process.Ran, string.String> {
-    if p.is_wasm {
-        let rcmd = match &p.runner { Option.Some(s) => s.as_str(), Option.None => "" };
-        return match wasm_runner.run_wasm(rcmd, bin, p.root.as_str(), p.limit_ms) {
-            Result.Ok(r) => Result.Ok(r),
-            Result.Err(e) => Result.Err(fmt_cmd.os_message(e)),
-        };
+    match &p.runner {
+        Option.Some(cmd) => {
+            return match run_under.run(cmd.as_str(), bin, if p.is_wasm then ".wasm" else "", p.root.as_str(), p.limit_ms) {
+                Result.Ok(r) => Result.Ok(r),
+                Result.Err(e) => Result.Err(fmt_cmd.os_message(e)),
+            };
+        }
+        Option.None => { return run_elf(p.root.as_str(), k, p.limit_ms, bin); }
     }
-    return run_elf(p.root.as_str(), k, p.limit_ms, bin);
 }
 
 fn record_run_err(rep: &mut harness.TestFnReport, name: &[u8], m: &str) {
     let nm = text.string_of(name);
     io.eprint(f"stave: test fns: test {nm}: {m}\n");
     rep.push_simple(name, harness.OUT_INCOMPLETE, 0, &[0u8][0..0], &[0u8][0..0], mem.str_bytes(m));
+}
+
+pub fn record_not_run(rep: &mut harness.TestFnReport, name: &[u8], target: &str) {
+    rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], run_cmd.not_run_reason(target).as_bytes());
 }
 
 fn record_built_outcome(root: &str, release: bool, target: &str, name: &[u8], res: Result<process.Ran, string.String>, timeout_secs: Option<u64>, rep: &mut harness.TestFnReport) {
@@ -379,7 +352,7 @@ fn run_test(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name
 fn run_plain(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
     let bin = link(m, gpu, p, f)?;
     if !p.runnable {
-        rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
+        record_not_run(rep, name, p.target.as_str());
         return Result.Ok(());
     }
     record_built_outcome(p.root.as_str(), p.release, p.target.as_str(), name, run_test_bin(p, k, bin.as_slice()), p.timeout_secs, rep);
@@ -419,7 +392,7 @@ fn run_inputs(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, na
     }
     let bin = link(m, gpu, p, caller)?;
     if !p.runnable {
-        rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
+        record_not_run(rep, name, p.target.as_str());
         return Result.Ok(());
     }
     let mut ran: Option<process.Ran> = Option.None;
@@ -465,23 +438,24 @@ fn run_inputs(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, na
 // run under `stave test` of their directory without `--target`.
 pub const GPU_TARGET_REFUSAL: &str = "stave: target gpu-sm86: `stave test` links no gpu-sm86 executable, so it cannot run tests on it; run a device program with `stave run --target gpu-sm86`, or run the device conformance cases with `stave test` and no `--target`\n";
 
-// Validates target/runner pairing: wasm32 targets require non-empty `--runner`, while
-// non-wasm32 targets reject `--runner`, gpu-sm86 is refused, and non-x86 targets refuse codegen.
 pub fn check_target_runner(cli: &TestCli, target: &files.Target) -> i32 {
-    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
-    if is_wasm {
-        if !wasm_runner.has_words(&cli.runner) {
+    let row = bytes.target_row(target.name.as_bytes());
+    if bytes.is_wasm_target(row) {
+        if !run_under.has_words(&cli.runner) {
             let tn = target.name.as_str();
             return build_cmd.usage(f"--target {tn} requires --runner CMD");
         }
         return fmt_cmd.EXIT_OK;
     }
-    if bytes.is_gpu_target(bytes.target_row(target.name.as_bytes())) {
+    if bytes.is_gpu_target(row) {
         io.eprint(GPU_TARGET_REFUSAL);
         return fmt_cmd.EXIT_USAGE;
     }
-    if cli.runner.is_some() { return build_cmd.usage("--runner is only supported for wasm32 targets"); }
-    if target.alias.as_bytes()[0] != 120 { return run_cmd.no_codegen(target); }
+    if cli.runner.is_some() {
+        if !cli.explicit_target { return build_cmd.usage("--runner needs --target T: it runs the programs built for T"); }
+        if !run_under.has_words(&cli.runner) { return build_cmd.usage("--runner needs a command"); }
+    }
+    if native.machine(row).is_none() { return run_cmd.no_codegen(target); }
     return fmt_cmd.EXIT_OK;
 }
 
@@ -586,7 +560,7 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
             continue;
         }
         if !runnable {
-            rep.push_simple(ts.names.row(k), harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
+            record_not_run(rep, ts.names.row(k), p.target.as_str());
             continue;
         }
         match mem.replace(&mut ran.as_mut_slice()[si], Option.None) {
@@ -813,7 +787,6 @@ pub fn run() -> i32 {
     }
     if corpus && cli.case.is_some() { return build_cmd.usage(f"--case needs a .stv file or package directory, not the directory {root}"); }
     if cli.shard_n != 0 && !package { return build_cmd.usage(f"--shard needs a package directory, not {root}"); }
-    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
     let tr_rc = check_target_runner(&cli, &target);
     if tr_rc != fmt_cmd.EXIT_OK { return tr_rc; }
     let limit_ms = match cli.timeout {
@@ -822,6 +795,7 @@ pub fn run() -> i32 {
     };
     let shown_target = if cli.explicit_target then target.name.as_str() else "";
     let mut rep = conf_run.Report.new();
+    rep.release = cli.release;
     if corpus {
         let mut cases = vec.Vec::<conf_spec.Case>.new();
         match conf_spec.discover(root) {
@@ -844,6 +818,7 @@ pub fn run() -> i32 {
             }
             Option.None => {}
         }
+        if cli.release { extra.push(string.String.from_str("--release")); }
         match cli.timeout {
             Option.Some(s) => {
                 extra.push(string.String.from_str("--timeout"));
@@ -876,7 +851,7 @@ pub fn run() -> i32 {
     let mut code = if rep.success() then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
     if cli.case.is_some() { return code; }
     if package {
-        code = combine(code, test_fns(&cli, &target, is_wasm || run_cmd.runnable(&target), limit_ms));
+        code = combine(code, test_fns(&cli, &target, cli.runner.is_some() || run_cmd.runnable(&target), limit_ms));
     } else {
         match cli.input {
             Option.Some(i) => {

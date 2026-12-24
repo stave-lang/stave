@@ -1,0 +1,10 @@
+//~ EXIT 101
+//~ INTERP-REPORT out-of-bounds
+import std.debug;
+import std.env;
+
+fn main() {
+    let words: [usize; 2] = [0x7000_0000_0000, 64];
+    let text = unsafe("no page is mapped there: the report faults as it reads the message") *(&words as *const [usize; 2] as *const &str);
+    debug.assert(env.count() == 0, text);
+}

@@ -312,7 +312,7 @@ struct ReportRow { kind: u8, code_or_secs: i64, has_inputs: bool, total: usize, 
 impl Copy for ReportRow {}
 pub struct TestFnReport { rows: vec.Vec<ReportRow>, texts: ragged.Ragged<u8> }
 
-fn push_prefixed_lines(out: &mut vec.Vec<u8>, txt: &[u8], prefix: &str) {
+pub fn push_prefixed_lines(out: &mut vec.Vec<u8>, txt: &[u8], prefix: &str) {
     let mut at: usize = 0;
     while at < txt.len() {
         let mut nl = at;
@@ -367,7 +367,10 @@ impl TestFnReport {
                 bytes.push_str(&mut s, msg.as_str());
                 if r.has_inputs && run * 10 < r.total { bytes.push_str(&mut s, f"    note: `requires` skipped {r.skipped} of {r.total} inputs; only comparisons of a parameter, its int fields, or `p.len()` with a constant narrow the inputs\n".as_str()); }
             }
-            if r.kind == OUT_NOT_RUN { bytes.push_str(&mut s, f"not run   test {nm}: E1001: target not runnable on this host\n".as_str()); }
+            if r.kind == OUT_NOT_RUN {
+                let why = text.string_of(self.texts.row(6 * i + 3));
+                bytes.push_str(&mut s, f"not run   test {nm}: {why}\n".as_str());
+            }
             if r.kind == OUT_INCOMPLETE {
                 let why = text.string_of(self.texts.row(6 * i + 3));
                 bytes.push_str(&mut s, f"FAILED    test {nm}: {why}\n".as_str());

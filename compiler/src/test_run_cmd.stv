@@ -10,11 +10,11 @@ import harness;
 import ir_build;
 import loops_cmd;
 import run_cmd;
+import run_under;
 import source;
 import test_cmd;
 import test_kit;
 import text;
-import wasm_runner;
 import std.debug;
 import std.env;
 import std.io;
@@ -60,7 +60,10 @@ test fn run_args_follow_the_path_and_the_dashes() {
     debug.assert(g.alloc_check && text.eq_str(g.target.as_bytes(), "gpu-sm86") && g.args.len() == 1, "run --target gpu-sm86 --alloc-check");
     debug.assert(!d.alloc_check, "no --alloc-check by default");
     debug.assert(!run_cmd.runnable(&loops_cmd.target_of("gpu-sm86").unwrap()), "run_cmd.runnable stays false for gpu-sm86");
-    debug.assert(run_cmd.gpu_runnable(), "an x86-64 CPU runs a gpu-sm86 executable (its shim)");
+    let on_x86 = run_cmd.runnable(&loops_cmd.target_of("x86_64-linux").unwrap());
+    debug.assert(on_x86 != run_cmd.runnable(&loops_cmd.target_of("aarch64-linux").unwrap()), "this CPU runs the programs of one arch");
+    debug.assert(text.eq_str(d.target.as_bytes(), if on_x86 then "x86_64-linux" else "aarch64-linux"), "the default target is the host's baseline");
+    debug.assert(run_cmd.gpu_runnable() == on_x86, "an x86-64 CPU runs a gpu-sm86 executable (its shim)");
     run_err(&["p.stv", "--alloc-check"], "--alloc-check needs --target gpu-sm86");
     run_err(&["p.stv", "--alloc-check", "--target", "x86_64-linux-v3"], "--alloc-check needs --target gpu-sm86");
     run_err(&["p.stv", "--target", "gpu-sm86", "--alloc-check=1"], "--alloc-check takes no value");
@@ -115,8 +118,13 @@ test fn test_flags_are_stage0_s_or_refused() {
     cw.runner = Option.Some(string.String.from_str("node run.mjs"));
     debug.assert(test_cmd.check_target_runner(&cw, &wt) == fmt_cmd.EXIT_OK, "wasm32 with --runner accepted");
     debug.assert(test_cmd.check_target_runner(&cw, &wst) == fmt_cmd.EXIT_OK, "wasm32+simd128 with --runner accepted");
-    debug.assert(test_cmd.check_target_runner(&cw, &xt) == fmt_cmd.EXIT_USAGE, "x86_64-linux with --runner refused");
-    debug.assert(test_cmd.check_target_runner(&c, &at) == fmt_cmd.EXIT_USAGE, "aarch64-linux refused");
+    debug.assert(test_cmd.check_target_runner(&cw, &xt) == fmt_cmd.EXIT_OK && test_cmd.check_target_runner(&cw, &at) == fmt_cmd.EXIT_OK, "a native --target with --runner accepted");
+    debug.assert(test_cmd.check_target_runner(&c, &xt) == fmt_cmd.EXIT_USAGE && test_cmd.check_target_runner(&c, &at) == fmt_cmd.EXIT_USAGE, "--runner without --target refused");
+    cw.runner = Option.Some(string.String.from_str(" "));
+    debug.assert(test_cmd.check_target_runner(&cw, &at) == fmt_cmd.EXIT_USAGE, "a --runner of white space refused");
+    cw.runner = Option.None;
+    debug.assert(test_cmd.check_target_runner(&cw, &at) == fmt_cmd.EXIT_OK, "aarch64-linux without --runner: built, and run where the CPU can");
+    debug.assert(test_cmd.check_target_runner(&cw, &loops_cmd.target_of("aarch64-linux+sve").unwrap()) == fmt_cmd.EXIT_USAGE, "SVE refused at codegen");
     let gt = loops_cmd.target_of("gpu-sm86").unwrap();
     debug.assert(test_cmd.check_target_runner(&c, &gt) == fmt_cmd.EXIT_USAGE, "gpu-sm86 refused");
     debug.assert(test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "target gpu-sm86") && test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "stave run --target gpu-sm86") && !test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "not implemented"), "the gpu-sm86 refusal names the target and the alternative");
@@ -206,16 +214,16 @@ test fn output_tails_decode_invalid_utf8_lossily() {
     debug.assert(harness.tail_text(&c).as_bytes().eq(&[0xefu8, 0xbf, 0xbd, 10]), "a cut sequence is one U+FFFD");
 }
 
-test fn wasm_runner_executes_captures_times_out_and_cleans_temp_file() {
-    let ws = wasm_runner.split_words("  node   /tmp/a.mjs  --flag ");
+test fn a_runner_executes_captures_times_out_and_cleans_its_temp_file() {
+    let ws = run_under.split_words("  node   /tmp/a.mjs  --flag ");
     debug.assert(ws.len() == 3 && text.eq_str(ws.as_slice()[0].as_bytes(), "node") && text.eq_str(ws.as_slice()[2].as_bytes(), "--flag"), "split_words");
-    debug.assert(!wasm_runner.has_words(&Option.Some(string.String.from_str("  \t "))), "whitespace-only runner has no words");
+    debug.assert(!run_under.has_words(&Option.Some(string.String.from_str("  \t "))), "whitespace-only runner has no words");
 
     let payload = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let pid = time.now_ns();
     let script = f"/tmp/stave-test-sh-runner-{pid}.sh";
     io.write_file(script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nprintf '\\nout-ok\\n'\nprintf 'err-ok\\n' >&2\ntest -f \"$1\"\nexit 0\n")).unwrap();
-    let res_ok = wasm_runner.run_wasm(f"/bin/sh {script}".as_str(), &payload, "", 5000).unwrap();
+    let res_ok = run_under.run(f"/bin/sh {script}".as_str(), &payload, ".wasm", "", 5000).unwrap();
     let _ = io.remove_file(script.as_str());
     debug.assert(res_ok.exit == 0 && !res_ok.timed_out, "sh runner exit 0");
     debug.assert(test_kit.has(res_ok.stdout.as_slice(), "out-ok\n") && test_kit.has(res_ok.stderr.as_slice(), "err-ok\n"), "runner stdout/stderr captured");
@@ -228,7 +236,7 @@ test fn wasm_runner_executes_captures_times_out_and_cleans_temp_file() {
 
     let fail_script = f"/tmp/stave-test-sh-fail-{pid}.sh";
     io.write_file(fail_script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nexit 7\n")).unwrap();
-    let res_fail = wasm_runner.run_wasm(f"/bin/sh {fail_script}".as_str(), &payload, "", 5000).unwrap();
+    let res_fail = run_under.run(f"/bin/sh {fail_script}".as_str(), &payload, ".wasm", "", 5000).unwrap();
     let _ = io.remove_file(fail_script.as_str());
     debug.assert(res_fail.exit == 7 && !res_fail.timed_out, "sh runner exit 7");
     let fail_path = text.string_of(res_fail.stdout.as_slice());
@@ -236,15 +244,60 @@ test fn wasm_runner_executes_captures_times_out_and_cleans_temp_file() {
 
     let spin_script = f"/tmp/stave-test-sh-spin-{pid}.sh";
     io.write_file(spin_script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nsleep 5\n")).unwrap();
-    let res_to = wasm_runner.run_wasm(f"/bin/sh {spin_script}".as_str(), &payload, "", 120).unwrap();
+    let res_to = run_under.run(f"/bin/sh {spin_script}".as_str(), &payload, ".wasm", "", 120).unwrap();
     let _ = io.remove_file(spin_script.as_str());
     debug.assert(res_to.timed_out, "sh runner timed out");
     let to_path = text.string_of(res_to.stdout.as_slice());
     debug.assert(io.kind(to_path.as_str()).is_err(), "temp .wasm cleaned up after timeout");
 }
 
-fn find_node() -> Option<string.String> {
-    if files.is_file("/usr/bin/node") { return Option.Some(string.String.from_str("/usr/bin/node")); }
+test fn a_relative_temp_directory_is_below_the_working_directory() {
+    let cwd = files.working_dir();
+    debug.assert(cwd.len() > 0 && cwd.as_bytes()[0] == 47, "the working directory is absolute");
+    debug.assert(text.eq(run_under.temp_base("rel/").unwrap().as_bytes(), f"{cwd}/rel".as_bytes()), "a relative directory");
+    debug.assert(text.eq_str(run_under.temp_base("/tmp//").unwrap().as_bytes(), "/tmp"), "an absolute directory, its last slashes cut");
+    debug.assert(text.eq_str(run_under.temp_base("/").unwrap().as_bytes(), "/"), "the root directory");
+}
+
+test fn a_case_shows_the_stderr_of_a_wrong_exit_status() {
+    if env.var("STAVE_STD_DIR").is_none() { return; }
+    let host = loops_cmd.host_target_name();
+    let dir = test_kit.scratch_dir("runner-missing");
+    let path = f"{dir}/zero.stv";
+    io.write_file(path.as_str(), mem.str_bytes("//~ EXIT 0\nfn main() {}\n")).unwrap();
+    let c = conf_spec.Case.{ path: text.string_of(path.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("zero.stv"), package: false, utf8: true };
+    let mut rep = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, host, &Option.Some(string.String.from_str("no-such-runner")), 60000, &mut rep);
+    debug.assert(rep.failed == 1 && test_kit.has(rep.out.as_slice(), "    exit status 127, expected 0\n    stderr: "), "the text of the shell follows the status");
+    debug.assert(test_kit.has(rep.out.as_slice(), "no-such-runner"), "the missing command is named");
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn a_library_its_target_cannot_build_is_not_run() {
+    if env.var("STAVE_STD_DIR").is_none() { return; }
+    let dir = test_kit.scratch_dir("lib-target");
+    io.create_dir_all(f"{dir}/src".as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"pk\"\nkind = \"lib\"\nversion = \"0.1.0\"\n\n[lib]\nstack = \"256KiB\"\n")).unwrap();
+    io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes("pub extern \"C\" fn pk_one() -> u32 {\n    return 1;\n}\n")).unwrap();
+    let c = conf_spec.Case.{ path: text.string_of(dir.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("pk"), package: true, utf8: true };
+    let mut a64 = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, "aarch64-linux", &Option.None, 60000, &mut a64);
+    debug.assert(a64.gaps == 1 && a64.success() && test_kit.has(a64.out.as_slice(), "needs codegen (not implemented yet)\n    compiler: building a library for `aarch64-linux`"), "no library build for aarch64: not run");
+    let mut x64 = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, "x86_64-linux", &Option.None, 60000, &mut x64);
+    debug.assert(x64.passed == 1, "the x86-64 library builds");
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn a_test_that_cannot_run_here_names_the_runner_flag() {
+    let mut rep = harness.TestFnReport.new();
+    test_cmd.record_not_run(&mut rep, mem.str_bytes("main.t"), "aarch64-linux");
+    debug.assert(text.eq_str(rep.render().as_bytes(), "not run   test main.t: E1001: target aarch64-linux is not runnable on this host (binary built; pass --runner to run it)\ntest fns: 0 passed, 0 failed, 1 not run\n"), "the same text as a conformance file");
+}
+
+fn find_tool(name: &str) -> Option<string.String> {
+    let usual = f"/usr/bin/{name}";
+    if files.is_file(usual.as_str()) { return Option.Some(usual); }
     match env.var("PATH") {
         Option.Some(p) => {
             let pb = p.as_bytes();
@@ -254,7 +307,7 @@ fn find_node() -> Option<string.String> {
                 while hi < pb.len() && pb[hi] != 58 { hi = hi + 1; }
                 if hi > lo {
                     let dir = text.string_of(&pb[lo..hi]);
-                    let cand = f"{dir}/node";
+                    let cand = f"{dir}/{name}";
                     if files.is_file(cand.as_str()) { return Option.Some(cand); }
                 }
                 lo = hi + 1;
@@ -265,9 +318,56 @@ fn find_node() -> Option<string.String> {
     return Option.None;
 }
 
+test fn a_runner_runs_the_programs_of_the_arch_of_target() {
+    if env.var("STAVE_STD_DIR").is_none() { return; }
+    let host = loops_cmd.host_target_name();
+    let other = if text.eq_str(mem.str_bytes(host), "x86_64-linux") then "aarch64-linux" else "x86_64-linux";
+    let dir = test_kit.scratch_dir("runner-arch");
+    let path = f"{dir}/both.stv";
+    let src = f"//~ EXIT 3\n//~ TARGET {host}\n//~ TARGET {other}\nfn main() -> i32 \{ return 3; \}\n";
+    io.write_file(path.as_str(), src.as_bytes()).unwrap();
+    let c = conf_spec.Case.{ path: text.string_of(path.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("both.stv"), package: false, utf8: true };
+    let mut plain = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, other, &Option.None, 60000, &mut plain);
+    debug.assert(plain.passed == 1 && plain.not_run == 1 && test_kit.has(plain.out.as_slice(), f"E1001: target {other}"), "no runner: the host's program runs, the other is E1001");
+    let mut under = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, other, &Option.Some(string.String.from_str("false")), 60000, &mut under);
+    debug.assert(under.passed == 1 && under.failed == 1 && under.not_run == 0, "the runner gets the program of the other arch only");
+    let mut own = conf_run.Report.new();
+    conf_run.run_here_with_runner(&c, host, &Option.Some(string.String.from_str("env")), 60000, &mut own);
+    debug.assert(own.passed == 1 && own.not_run == 1, "a runner of the host's own programs");
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn a_release_report_builds_a_case_without_args_in_release() {
+    if env.var("STAVE_STD_DIR").is_none() { return; }
+    let host = loops_cmd.host_target_name();
+    let dir = test_kit.scratch_dir("report-release");
+    let path = f"{dir}/plain.stv";
+    io.write_file(path.as_str(), mem.str_bytes("//~ EXIT 0\nfn main() -> i32 { return 0; }\n")).unwrap();
+    let script = f"{dir}/size.sh";
+    let sizes = f"{dir}/sizes";
+    let body = f"wc -c < \"$1\" >> {sizes}\n";
+    io.write_file(script.as_str(), body.as_bytes()).unwrap();
+    let c = conf_spec.Case.{ path: text.string_of(path.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("plain.stv"), package: false, utf8: true };
+    let runner: Option<string.String> = Option.Some(f"sh {script}");
+    for release in 0u32..2 {
+        let mut rep = conf_run.Report.new();
+        rep.release = release == 1;
+        conf_run.run_here_with_runner(&c, host, &runner, 60000, &mut rep);
+        debug.assert(rep.passed == 1, "the case runs under the runner");
+    }
+    let got = io.read_file(sizes.as_str()).unwrap();
+    let b = got.as_slice();
+    let mut nl = 0usize;
+    while nl < b.len() && b[nl] != 10 { nl = nl + 1; }
+    debug.assert(nl + 1 < b.len() && !text.eq(&b[0..nl], &b[nl + 1..b.len() - 1]), "the release file is not the debug file");
+    test_kit.remove_tree(dir.as_str());
+}
+
 test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
     let mut node = string.String.new();
-    match find_node() {
+    match find_tool("node") {
         Option.Some(p) => { node = p; }
         Option.None => { return; }
     }
@@ -500,6 +600,7 @@ fn shared_link_build(dir: &str, std_dir: &str, rt_dir: &str, tgt: &files.Target)
     let mut tbuild = build_cmd.Cli.defaults(false);
     tbuild.tests = true;
     tbuild.root = text.string_of(mem.str_bytes(dir));
+    tbuild.target = text.string_of(tgt.name.as_bytes());
     return build_cmd.execute_set(&tbuild, &fl, &set, tgt);
 }
 
@@ -527,20 +628,8 @@ fn shared_link_package(dir: &str, src: &str) {
     io.write_file(f"{sdir}/lib.stv".as_str(), mem.str_bytes(src)).unwrap();
 }
 
-test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on_jobs() {
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_dir = f"{prefix}std";
-    let rt_dir = f"{prefix}runtime";
-    if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
-    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
-    let pdir_abs = test_kit.scratch_dir("shared-link");
-    let pdir = f"{pdir_abs}/main";
-    shared_link_package(pdir.as_str(), "import std.debug;\nimport std.io;\n\npub fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\ntest fn a_pass() {\n    debug.assert(add(2, 3) == 5, \"add\");\n}\n\ntest fn b_fail() {\n    io.print(\"b out\\n\");\n    debug.assert(add(1, 1) == 3, \"shared boom\");\n}\n\ntest fn c_print() {\n    io.print(\"c out\\n\");\n}\n\ntest fn d_param(x: u8) requires(x < 3) {\n    debug.assert(add(x as i32, 1) > 0, \"param\");\n}\n\ntest fn e_pass() {\n    debug.assert(add(0, 0) == 0, \"zero\");\n}\n");
-    let spin = f"{pdir_abs}/spin";
-    shared_link_package(spin.as_str(), "test fn f_spin() {\n    let mut n: u64 = 0;\n    loop {\n        n = n +% 1;\n    }\n}\n\ntest fn g_pass() {}\n");
-
-    // Every test fn without parameters: the shared file with its call field is its own link.
-    let mut built = shared_link_build(pdir.as_str(), std_dir.as_str(), rt_dir.as_str(), &tgt);
+fn shared_links_are_own_links(dir: &str, std_dir: &str, rt_dir: &str, tgt: &files.Target) {
+    let mut built = shared_link_build(dir, std_dir, rt_dir, tgt);
     debug.assert(built.code == fmt_cmd.EXIT_OK, "the shared-link package builds");
     let mut m = mem.replace(&mut built.tests.module, Option.None).unwrap();
     let ts = &built.tests;
@@ -581,6 +670,22 @@ test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on
         fields.push(field);
     }
     debug.assert(equal == 4, "each shared executable is byte for byte its own link");
+}
+
+test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on_jobs() {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_dir = f"{prefix}std";
+    let rt_dir = f"{prefix}runtime";
+    if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
+    let tgt = loops_cmd.target_of(loops_cmd.host_target_name()).unwrap();
+    let pdir_abs = test_kit.scratch_dir("shared-link");
+    let pdir = f"{pdir_abs}/main";
+    shared_link_package(pdir.as_str(), "import std.debug;\nimport std.io;\n\npub fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\ntest fn a_pass() {\n    debug.assert(add(2, 3) == 5, \"add\");\n}\n\ntest fn b_fail() {\n    io.print(\"b out\\n\");\n    debug.assert(add(1, 1) == 3, \"shared boom\");\n}\n\ntest fn c_print() {\n    io.print(\"c out\\n\");\n}\n\ntest fn d_param(x: u8) requires(x < 3) {\n    debug.assert(add(x as i32, 1) > 0, \"param\");\n}\n\ntest fn e_pass() {\n    debug.assert(add(0, 0) == 0, \"zero\");\n}\n");
+    let spin = f"{pdir_abs}/spin";
+    shared_link_package(spin.as_str(), "test fn f_spin() {\n    let mut n: u64 = 0;\n    loop {\n        n = n +% 1;\n    }\n}\n\ntest fn g_pass() {}\n");
+
+    shared_links_are_own_links(pdir.as_str(), std_dir.as_str(), rt_dir.as_str(), &tgt);
+    shared_links_are_own_links(pdir.as_str(), std_dir.as_str(), rt_dir.as_str(), &loops_cmd.target_of("aarch64-linux").unwrap());
 
     // One thread or several, one report; the shards partition the selection.
     let (r1, c1) = shared_link_report(pdir.as_str(), &["-j", "1"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
@@ -589,6 +694,14 @@ test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on
     debug.assert(r3.as_bytes().eq(r1.as_bytes()), "the report does not depend on -j");
     debug.assert(test_kit.has(r1.as_bytes(), "FAILED    test lib.b_fail (exit 101)\n") && test_kit.has(r1.as_bytes(), "    stdout: b out\n") && test_kit.has(r1.as_bytes(), "shared boom"), "the failing shared test's row");
     debug.assert(test_kit.has(r1.as_bytes(), "ok        test lib.d_param: 3 inputs run, 0 skipped\n") && test_kit.has(r1.as_bytes(), "ok        test lib.e_pass\n") && test_kit.has(r1.as_bytes(), "test fns: 4 passed, 1 failed, 0 not run\n"), "the parameterized test fn and the shared ones");
+    match find_tool("qemu-aarch64") {
+        Option.Some(q) => {
+            let at = loops_cmd.target_of("aarch64-linux").unwrap();
+            let (ra, ca) = shared_link_report(pdir.as_str(), &["--target", "aarch64-linux", "--runner", q.as_str()], 60000, std_dir.as_str(), rt_dir.as_str(), &at);
+            debug.assert(ca == c1 && ra.as_bytes().eq(r1.as_bytes()), "under qemu-aarch64, the report of the host");
+        }
+        Option.None => {}
+    }
     let (s1, _) = shared_link_report(pdir.as_str(), &["--shard", "1/2", "-j", "2"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
     let (s2, _) = shared_link_report(pdir.as_str(), &["--shard", "2/2", "-j", "1"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
     let names = ["lib.a_pass", "lib.b_fail", "lib.c_print", "lib.d_param", "lib.e_pass"];
