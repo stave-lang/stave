@@ -211,9 +211,31 @@ fn check_macho(img: &image.Image) -> vec.Vec<u8> {
                     v.extend_from_slice(reloc.name(rk));
                     return v;
                 }
-                if (img.reloc_sym(r) as usize) >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", i); }
+                let t = img.reloc_sym(r) as usize;
+                if t >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", i); }
                 let roff = img.reloc_off(r) as u64;
                 if roff > sz || sz - roff < (reloc.width(rk) as u64) { return elf.reloc_fault(img, i, r, reloc.FAIL_BOUNDS); }
+                if rk >= image.R_A64_BRANCH26 {
+                    if roff % 4 != 0 { return reloc_err(img, i, roff, "unaligned arm64 relocation in Mach-O object in ", rk); }
+                    let a = img.reloc_addend(r);
+                    let tk = img.kind(t);
+                    if rk == image.R_A64_BRANCH26 && tk == image.S_UNDEF && a != 0 {
+                        return reloc_err(img, i, roff, "non-zero branch addend to undefined symbol in Mach-O object in ", rk);
+                    }
+                    if tk == image.S_FUNC || tk == image.S_RODATA || tk == image.S_DATA || tk == image.S_BSS {
+                        let step: u64 = if rk == image.R_A64_BRANCH26 then 4 else if rk > image.R_A64_LDST_LO12 then (1u32 << ((rk - image.R_A64_LDST_LO12) as u32)) as u64 else 1;
+                        if step > 1 {
+                            let t_al = if tk == image.S_FUNC then img.opts.func_align as u64 else img.alignment(t) as u64;
+                            if image.is_pow2(t_al) {
+                                let req = if t_al < step then t_al else step;
+                                if ((a as% u64) & (req - 1)) != 0 {
+                                    let msg = if rk == image.R_A64_BRANCH26 then "misaligned branch addend in Mach-O object in " else "misaligned load/store addend in Mach-O object in ";
+                                    return reloc_err(img, i, roff, msg, rk);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if total > MAX_U32 - sz { return elf.too_large(); }

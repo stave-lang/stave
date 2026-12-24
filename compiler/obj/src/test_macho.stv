@@ -29,6 +29,13 @@ fn fixed16_eq(b: &[u8], at: usize, want: &str) -> bool {
     return true;
 }
 
+fn expect_refused_has(img: &image.Image, needle: &str, label: &str) {
+    match macho.link_object(img) {
+        Result.Ok(_) => { debug.assert(false, label); }
+        Result.Err(e) => { debug.assert(e.as_slice().contains(mem.str_bytes(needle)), label); }
+    }
+}
+
 fn expect_refused(img: &image.Image, label: &str) {
     match macho.link_object(img) {
         Result.Ok(_) => { debug.assert(false, label); }
@@ -142,7 +149,7 @@ test fn macho_relocations_and_addends() {
         0xc0, 0x03, 0x5f, 0xd6,
     ];
     debug.assert(img.define_func(f, &code) == image.DEF_OK && img.set_export(f), "entry_fn");
-    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, target, 8), "branch26 +8");
+    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, f, 8), "branch26 +8");
     debug.assert(img.add_reloc(4, image.R_A64_ADR_PAGE21, target, -4), "page21 -4");
     debug.assert(img.add_reloc(8, image.R_A64_ADD_LO12, target, 0x7f_ffff), "add max");
     debug.assert(img.add_reloc(12, image.R_A64_LDST_LO12 + 0, target, 0), "ldst 0");
@@ -150,7 +157,7 @@ test fn macho_relocations_and_addends() {
     debug.assert(img.add_reloc(20, image.R_A64_LDST_LO12 + 2, target, 0), "ldst 2");
     debug.assert(img.add_reloc(24, image.R_A64_LDST_LO12 + 3, target, 0), "ldst 3");
     debug.assert(img.add_reloc(28, image.R_A64_LDST_LO12 + 4, target, -0x80_0000), "ldst 4 min");
-    debug.assert(img.add_reloc(32, image.R_A64_BRANCH26, f, 0), "branch26 local");
+    debug.assert(img.add_reloc(32, image.R_A64_BRANCH26, target, 0), "branch26 ext");
 
     let dbytes = [0u8; 16];
     debug.assert(img.define_data(d, &dbytes, 8) == image.DEF_OK, "ptr_data");
@@ -169,7 +176,7 @@ test fn macho_relocations_and_addends() {
     let text_nreloc = reloc.rd32(b, 104 + 60);
     debug.assert(text_nreloc == 13, "9 relocs plus 4 addends");
     debug.assert(reloc.rd32(b, text_reloff) == 0 && reloc.rd32(b, text_reloff + 4) == 0xa400_0008, "addend +8");
-    debug.assert(reloc.rd32(b, text_reloff + 8) == 0 && reloc.rd32(b, text_reloff + 12) == 0x2d00_0002, "branch26 ext");
+    debug.assert(reloc.rd32(b, text_reloff + 8) == 0 && reloc.rd32(b, text_reloff + 12) == 0x2d00_0001, "branch26 local");
     debug.assert(reloc.rd32(b, text_reloff + 16) == 4 && reloc.rd32(b, text_reloff + 20) == 0xa4ff_fffc, "addend -4");
     debug.assert(reloc.rd32(b, text_reloff + 24) == 4 && reloc.rd32(b, text_reloff + 28) == 0x3d00_0002, "page21 ext");
     debug.assert(reloc.rd32(b, text_reloff + 32) == 8 && reloc.rd32(b, text_reloff + 36) == 0xa47f_ffff, "addend max");
@@ -180,7 +187,7 @@ test fn macho_relocations_and_addends() {
     }
     debug.assert(reloc.rd32(b, text_reloff + 80) == 28 && reloc.rd32(b, text_reloff + 84) == 0xa480_0000, "addend min");
     debug.assert(reloc.rd32(b, text_reloff + 88) == 28 && reloc.rd32(b, text_reloff + 92) == 0x4c00_0002, "pageoff12 ldst 4");
-    debug.assert(reloc.rd32(b, text_reloff + 96) == 32 && reloc.rd32(b, text_reloff + 100) == 0x2d00_0001, "branch26 to export");
+    debug.assert(reloc.rd32(b, text_reloff + 96) == 32 && reloc.rd32(b, text_reloff + 100) == 0x2d00_0002, "branch26 ext");
 
     let data_off = reloc.rd32(b, 104 + 80 + 48) as usize;
     let data_reloff = reloc.rd32(b, 104 + 80 + 56) as usize;
@@ -294,14 +301,115 @@ test fn macho_refuses_invalid_inputs() {
     let mut add_hi = base_img();
     let ahf = add_hi.declare(mem.str_bytes("f"));
     let aht = add_hi.declare(mem.str_bytes("t"));
+    debug.assert(add_hi.define_func(aht, &ret) == image.DEF_OK, "aht");
     debug.assert(add_hi.define_func(ahf, &ret) == image.DEF_OK && add_hi.add_reloc(0, image.R_A64_BRANCH26, aht, 0x80_0000), "add_hi");
-    expect_refused(&add_hi, "addend above 24-bit signed refused");
+    expect_refused_has(&add_hi, "signed 24-bit", "addend above 24-bit signed refused");
 
     let mut add_lo = base_img();
     let alf = add_lo.declare(mem.str_bytes("f"));
     let alt = add_lo.declare(mem.str_bytes("t"));
-    debug.assert(add_lo.define_func(alf, &ret) == image.DEF_OK && add_lo.add_reloc(0, image.R_A64_BRANCH26, alt, -0x80_0001), "add_lo");
-    expect_refused(&add_lo, "addend below 24-bit signed refused");
+    debug.assert(add_lo.define_func(alf, &ret) == image.DEF_OK && add_lo.add_reloc(0, image.R_A64_ADR_PAGE21, alt, -0x80_0001), "add_lo");
+    expect_refused_has(&add_lo, "signed 24-bit", "addend below 24-bit signed refused");
+
+    let mut ext_br_pos = base_img();
+    let ebpf = ext_br_pos.declare(mem.str_bytes("caller"));
+    let ebpt = ext_br_pos.declare(mem.str_bytes("ext"));
+    debug.assert(ext_br_pos.define_func(ebpf, &ret) == image.DEF_OK && ext_br_pos.add_reloc(0, image.R_A64_BRANCH26, ebpt, 8), "ext_br_pos");
+    expect_refused_has(&ext_br_pos, "undefined symbol", "branch26 positive addend to undef refused");
+
+    let mut ext_br_neg = base_img();
+    let ebnf = ext_br_neg.declare(mem.str_bytes("caller"));
+    let ebnt = ext_br_neg.declare(mem.str_bytes("ext"));
+    debug.assert(ext_br_neg.define_func(ebnf, &ret) == image.DEF_OK && ext_br_neg.add_reloc(0, image.R_A64_BRANCH26, ebnt, -4), "ext_br_neg");
+    expect_refused_has(&ext_br_neg, "undefined symbol", "branch26 negative addend to undef refused");
+
+    let mut unal_br = base_img();
+    let ubf = unal_br.declare(mem.str_bytes("f"));
+    let ubt = unal_br.declare(mem.str_bytes("t"));
+    let code8 = [0u8; 8];
+    debug.assert(unal_br.define_func(ubt, &ret) == image.DEF_OK, "ubt");
+    debug.assert(unal_br.define_func(ubf, &code8) == image.DEF_OK && unal_br.add_reloc(1, image.R_A64_BRANCH26, ubt, 0), "unal_br");
+    expect_refused_has(&unal_br, "unaligned arm64 relocation", "unaligned branch26 offset refused");
+
+    let mut unal_pg = base_img();
+    let upf = unal_pg.declare(mem.str_bytes("f"));
+    let upt = unal_pg.declare(mem.str_bytes("t"));
+    debug.assert(unal_pg.define_func(upf, &code8) == image.DEF_OK && unal_pg.add_reloc(2, image.R_A64_ADR_PAGE21, upt, 0), "unal_pg");
+    expect_refused_has(&unal_pg, "unaligned arm64 relocation", "unaligned page21 offset refused");
+
+    let mut unal_ld = base_img();
+    let ulf = unal_ld.declare(mem.str_bytes("f"));
+    let ult = unal_ld.declare(mem.str_bytes("t"));
+    debug.assert(unal_ld.define_func(ulf, &code8) == image.DEF_OK && unal_ld.add_reloc(3, image.R_A64_LDST_LO12 + 3, ult, 0), "unal_ld");
+    expect_refused_has(&unal_ld, "unaligned arm64 relocation", "unaligned ldst offset refused");
+
+    let mut mis_br = base_img();
+    let mbf = mis_br.declare(mem.str_bytes("f"));
+    let mbt = mis_br.declare(mem.str_bytes("t"));
+    debug.assert(mis_br.define_func(mbt, &ret) == image.DEF_OK, "mbt");
+    debug.assert(mis_br.define_func(mbf, &ret) == image.DEF_OK && mis_br.add_reloc(0, image.R_A64_BRANCH26, mbt, 2), "mis_br");
+    expect_refused_has(&mis_br, "misaligned branch addend", "misaligned branch26 addend refused");
+
+    let ro16 = [0u8; 16];
+    let mut mis_ld3_pos = base_img();
+    let ml3f = mis_ld3_pos.declare(mem.str_bytes("f"));
+    let ml3r = mis_ld3_pos.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld3_pos.define_rodata(ml3r, &ro16, 16) == image.DEF_OK, "ml3r");
+    debug.assert(mis_ld3_pos.define_func(ml3f, &ret) == image.DEF_OK && mis_ld3_pos.add_reloc(0, image.R_A64_LDST_LO12 + 3, ml3r, 1), "mis_ld3_pos");
+    expect_refused_has(&mis_ld3_pos, "misaligned load/store addend", "misaligned ldst3 +1 refused");
+
+    let mut mis_ld3_neg = base_img();
+    let ml3nf = mis_ld3_neg.declare(mem.str_bytes("f"));
+    let ml3nr = mis_ld3_neg.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld3_neg.define_rodata(ml3nr, &ro16, 16) == image.DEF_OK, "ml3nr");
+    debug.assert(mis_ld3_neg.define_func(ml3nf, &ret) == image.DEF_OK && mis_ld3_neg.add_reloc(0, image.R_A64_LDST_LO12 + 3, ml3nr, -1), "mis_ld3_neg");
+    expect_refused_has(&mis_ld3_neg, "misaligned load/store addend", "misaligned ldst3 -1 refused");
+
+    let mut mis_ld1 = base_img();
+    let ml1f = mis_ld1.declare(mem.str_bytes("f"));
+    let ml1r = mis_ld1.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld1.define_rodata(ml1r, &ro16, 2) == image.DEF_OK, "ml1r");
+    debug.assert(mis_ld1.define_func(ml1f, &ret) == image.DEF_OK && mis_ld1.add_reloc(0, image.R_A64_LDST_LO12 + 1, ml1r, 1), "mis_ld1");
+    expect_refused_has(&mis_ld1, "misaligned load/store addend", "misaligned ldst1 +1 refused");
+
+    let mut mis_ld2 = base_img();
+    let ml2f = mis_ld2.declare(mem.str_bytes("f"));
+    let ml2r = mis_ld2.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld2.define_rodata(ml2r, &ro16, 4) == image.DEF_OK, "ml2r");
+    debug.assert(mis_ld2.define_func(ml2f, &ret) == image.DEF_OK && mis_ld2.add_reloc(0, image.R_A64_LDST_LO12 + 2, ml2r, 2), "mis_ld2");
+    expect_refused_has(&mis_ld2, "misaligned load/store addend", "misaligned ldst2 +2 refused");
+
+    let mut mis_ld4 = base_img();
+    let ml4f = mis_ld4.declare(mem.str_bytes("f"));
+    let ml4r = mis_ld4.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld4.define_rodata(ml4r, &ro16, 16) == image.DEF_OK, "ml4r");
+    debug.assert(mis_ld4.define_func(ml4f, &ret) == image.DEF_OK && mis_ld4.add_reloc(0, image.R_A64_LDST_LO12 + 4, ml4r, 8), "mis_ld4");
+    expect_refused_has(&mis_ld4, "misaligned load/store addend", "misaligned ldst4 +8 refused");
+
+    let mut mis_ld_partial = base_img();
+    let mlpf = mis_ld_partial.declare(mem.str_bytes("f"));
+    let mlpr = mis_ld_partial.declare(mem.str_bytes("r"));
+    debug.assert(mis_ld_partial.define_rodata(mlpr, &ro16, 4) == image.DEF_OK, "mlpr");
+    debug.assert(mis_ld_partial.define_func(mlpf, &ret) == image.DEF_OK && mis_ld_partial.add_reloc(0, image.R_A64_LDST_LO12 + 3, mlpr, 1), "mis_ld_partial");
+    expect_refused_has(&mis_ld_partial, "misaligned load/store addend", "misaligned ldst3 +1 on 4-byte target refused");
+
+    let mut ok_align = base_img();
+    let oaf = ok_align.declare(mem.str_bytes("f"));
+    let oar = ok_align.declare(mem.str_bytes("r"));
+    let oar4 = ok_align.declare(mem.str_bytes("r4"));
+    let oad = ok_align.declare(mem.str_bytes("d"));
+    let code24 = [0u8; 24];
+    debug.assert(ok_align.define_rodata(oar, &ro16, 16) == image.DEF_OK, "oar");
+    debug.assert(ok_align.define_rodata(oar4, &ro16, 4) == image.DEF_OK, "oar4");
+    debug.assert(ok_align.define_data(oad, &ro16, 8) == image.DEF_OK && ok_align.add_reloc(1, image.R_ABS64, oar, 1), "unaligned abs64 ok");
+    debug.assert(ok_align.define_func(oaf, &code24) == image.DEF_OK, "oaf");
+    debug.assert(ok_align.add_reloc(0, image.R_A64_BRANCH26, oaf, -4), "branch26 local -4 ok");
+    debug.assert(ok_align.add_reloc(4, image.R_A64_LDST_LO12 + 3, oar, -8), "ldst3 -8 ok");
+    debug.assert(ok_align.add_reloc(8, image.R_A64_LDST_LO12 + 4, oar, 16), "ldst4 +16 ok");
+    debug.assert(ok_align.add_reloc(12, image.R_A64_LDST_LO12 + 0, oar, 1), "ldst0 +1 ok");
+    debug.assert(ok_align.add_reloc(16, image.R_A64_ADD_LO12, oar, 1), "add_lo12 +1 ok");
+    debug.assert(ok_align.add_reloc(20, image.R_A64_LDST_LO12 + 3, oar4, 4), "ldst3 +4 on 4-byte target ok");
+    debug.assert(macho.link_object(&ok_align).is_ok(), "aligned cases accepted");
 
     let mut wrong_rel = base_img();
     let wrf = wrong_rel.declare(mem.str_bytes("f"));
@@ -312,7 +420,6 @@ test fn macho_refuses_invalid_inputs() {
     let mut abs_text = base_img();
     let atf = abs_text.declare(mem.str_bytes("f"));
     let att = abs_text.declare(mem.str_bytes("t"));
-    let code8 = [0u8; 8];
     debug.assert(abs_text.define_func(atf, &code8) == image.DEF_OK && abs_text.add_reloc(0, image.R_ABS64, att, 0), "abs_text");
     expect_refused(&abs_text, "abs64 in text refused");
 
