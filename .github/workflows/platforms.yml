@@ -66,6 +66,7 @@ jobs:
           mkdir -p out
           "$BETOOL" link tests/first-light/macos-arm64.objin -o out/macos-arm64.o --format macho
           "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -fixup_chains -syslibroot / -adhoc_codesign -o out/first-light-macos out/macos-arm64.o tests/first-light/libSystem.tbd
+          "$LD64" -arch arm64 -platform_version macos 14.0 14.0 -fixup_chains -syslibroot / -no_adhoc_codesign -o out/first-light-macos-nosig out/macos-arm64.o tests/first-light/libSystem.tbd
           "$BETOOL" link tests/first-light/windows-x64.objin -o out/windows-x64.obj --format coff
           "$DLLTOOL" -m i386:x86-64 -d tests/first-light/kernel32.def -l out/kernel32.lib
           "$LLDLINK" /entry:main_entry /subsystem:console /out:out/first-light-windows.exe out/windows-x64.obj out/kernel32.lib
@@ -75,7 +76,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: first-light-macos
-          path: out/first-light-macos
+          path: |
+            out/first-light-macos
+            out/first-light-macos-nosig
           retention-days: 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -95,10 +98,13 @@ jobs:
           set -eu
           sw_vers
           uname -a
+          csrutil status || true
+          spctl --status || true
           test "$(uname -m)" = "arm64"
           chmod +x out/first-light-macos
           otool -L out/first-light-macos
-          codesign -v out/first-light-macos
+          codesign -dvvv out/first-light-macos 2>&1 || true
+          codesign -v --strict out/first-light-macos
           set +e
           ./out/first-light-macos > out/stdout.txt
           rc=$?
@@ -107,18 +113,46 @@ jobs:
           cat out/stdout.txt
           test "$rc" -eq 7
           printf 'hello from stave\n' | cmp - out/stdout.txt
-          cp out/first-light-macos out/first-light-macos-unsigned
-          codesign --remove-signature out/first-light-macos-unsigned
+          chmod +x out/first-light-macos-nosig
+          if codesign -v out/first-light-macos-nosig 2>/dev/null; then
+            echo "nosig unexpectedly passes codesign -v" >&2
+            exit 1
+          fi
+          set +e
+          ./out/first-light-macos-nosig > out/nosig.txt 2>&1
+          nrc=$?
+          set -e
+          echo "nosig exit=$nrc bytes=$(wc -c < out/nosig.txt | tr -d ' ')"
+          cat out/nosig.txt
+          cat out/first-light-macos > out/tmp-unsigned
+          codesign --remove-signature out/tmp-unsigned
+          cat out/tmp-unsigned > out/first-light-macos-unsigned
+          rm -f out/tmp-unsigned
+          chmod +x out/first-light-macos-unsigned
           if codesign -v out/first-light-macos-unsigned 2>/dev/null; then
             echo "unsigned copy still passes codesign -v" >&2
             exit 1
           fi
           set +e
-          ./out/first-light-macos-unsigned > out/unsigned.txt
+          ./out/first-light-macos-unsigned > out/unsigned.txt 2>&1
           urc=$?
           set -e
-          echo "unsigned exit=$urc"
-          test "$urc" -ne 0
+          echo "unsigned exit=$urc bytes=$(wc -c < out/unsigned.txt | tr -d ' ')"
+          cat out/unsigned.txt
+          python3 -c 'import pathlib; b = pathlib.Path("out/first-light-macos").read_bytes(); assert b"hello from stave\n" in b; pathlib.Path("out/first-light-macos-tampered").write_bytes(b.replace(b"hello from stave\n", b"Hello from stave\n", 1))'
+          chmod +x out/first-light-macos-tampered
+          set +e
+          ./out/first-light-macos-tampered > out/tampered.txt 2>&1
+          trc=$?
+          set -e
+          echo "tampered exit=$trc bytes=$(wc -c < out/tampered.txt | tr -d ' ')"
+          cat out/tampered.txt
+          test "$nrc" -ne 0 && test "$nrc" -ne 7
+          ! grep -q "from stave" out/nosig.txt
+          test "$urc" -ne 0 && test "$urc" -ne 7
+          ! grep -q "from stave" out/unsigned.txt
+          test "$trc" -ne 0 && test "$trc" -ne 7
+          ! grep -q "from stave" out/tampered.txt
   windows-x64:
     needs: build
     runs-on: windows-latest
