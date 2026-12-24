@@ -1093,7 +1093,7 @@ impl Analysis {
                     let tb = m.tgt_blk.as_slice()[tl] as usize;
                     let on = m.tgt_opnd_n.as_slice()[tl] as usize;
                     let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
-                    if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    if on == 1 && is_trampoline(m, bd, self.uses.as_slice(), tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                         let cv = m.opnd_id.as_slice()[ol];
                         let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut buf);
                         for li in 0..buf.nleaves {
@@ -1189,7 +1189,7 @@ impl Analysis {
 
     pub fn is_dead_trampoline(&self, m: &model.Module, f: usize, blk: usize) -> bool {
         let bd = blocks.body(m, f);
-        if !is_trampoline(m, &bd, blk) { return false; }
+        if !is_trampoline(m, &bd, self.uses.as_slice(), blk) { return false; }
         if blk + 1 >= self.pred_start.len() { return false; }
         let ps = self.pred_start.as_slice()[blk] as usize;
         let pe = self.pred_start.as_slice()[blk + 1] as usize;
@@ -1431,7 +1431,7 @@ impl Analysis {
                     let tb = m.tgt_blk.as_slice()[tl] as usize;
                     let on = m.tgt_opnd_n.as_slice()[tl] as usize;
                     let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
-                    if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    if on == 1 && is_trampoline(m, bd, self.uses.as_slice(), tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                         let cv = m.opnd_id.as_slice()[ol];
                         if collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut buf) {
                             self.clear_fused_leaf_uses(m, &buf.skips[0..buf.nskips], &buf.leaves[0..buf.nleaves], ih);
@@ -1799,12 +1799,13 @@ pub fn fusible_cmp_at(m: &model.Module, bd: &blocks.Body, an: &Analysis, j: usiz
     return true;
 }
 
-pub fn is_trampoline(m: &model.Module, bd: &blocks.Body, blk: usize) -> bool {
+pub fn is_trampoline(m: &model.Module, bd: &blocks.Body, uses: &[u8], blk: usize) -> bool {
     if blk == 0 || blk >= bd.nb { return false; }
     let (il, ih) = bd.insts(m, blk);
     if il != ih { return false; }
     let (p0, pn) = bd.params(m, blk);
     if pn != 1 { return false; }
+    if (p0 as usize) >= uses.len() || uses[p0 as usize] != 1 { return false; }
     let b = bd.blo + blk;
     if m.blk_tkind.as_slice()[b] != model.TM_CBR { return false; }
     let top = m.blk_topnd.as_slice()[b];
@@ -1817,15 +1818,6 @@ pub fn is_trampoline(m: &model.Module, bd: &blocks.Body, blk: usize) -> bool {
     let t_blk = m.tgt_blk.as_slice()[tl] as usize;
     let e_blk = m.tgt_blk.as_slice()[tl + 1] as usize;
     if t_blk == blk || e_blk == blk { return false; }
-    for ti in tl..tl + 2 {
-        let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
-        let on = m.tgt_opnd_n.as_slice()[ti] as usize;
-        for oi in ol..ol + on {
-            if m.opnd_kind.as_slice()[oi] == model.O_VALUE && m.opnd_id.as_slice()[oi] == p0 {
-                return false;
-            }
-        }
-    }
     return true;
 }
 
@@ -2009,7 +2001,7 @@ pub fn collect_flag_rec(
                 depth: fr.depth + 1,
                 allow_half: false,
                 allow_compound: true,
-                parent_op: 0u16,
+                parent_op: if fr.parent_op == 0 then 0u16 else op,
                 fallback_oi: ol as% u32,
             };
             nstk = nstk + 2;
