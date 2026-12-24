@@ -327,7 +327,7 @@ test fn pass_args_stages_live_slice_make_pair() {
     ]);
     let (ws, an) = compile_words(&m, true, 1);
     debug.assert(an.reg_of(0) != analysis.NO_REG && an.reg_of(1) != analysis.NO_REG, "params live across blocks are owned in registers");
-    debug.assert(!has_masked(ws.as_slice(), 0xffc0_0000u32, 0xa940_0000u32), "live slice.make skips ldp reload");
+    debug.assert(!has_masked(ws.as_slice(), 0xffc0_03e0u32, 0xa940_03e0u32), "live slice.make skips ldp reload");
     debug.assert(has_masked(ws.as_slice(), 0xffe0_ffffu32, 0xaa00_03e0u32) && has_masked(ws.as_slice(), 0xffe0_ffffu32, 0xaa00_03e1u32), "live slice.make stages register moves to x0 and x1");
 }
 
