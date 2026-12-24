@@ -1,0 +1,30 @@
+//~ STDOUT join_in_drop.stdout
+import std.atomic;
+import std.io;
+import std.thread;
+import std.vec;
+
+static SUM: atomic.U64 = atomic.U64.new(0);
+
+struct Job { n: u64 }
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let n = self.n;
+        let (a, b) = thread.join(fn() -> u64 { return n + 1; }, fn() -> u64 { return n + 2; });
+        let _ = SUM.fetch_add(a * b);
+    }
+}
+
+fn main() {
+    {
+        let mut v = vec.Vec::<Job>.new();
+        for i in 0u64..3 { v.push(Job.{ n: i * 10 }); }
+        v.truncate(1);
+        let some = SUM.load();
+        io.print(f"{some}\n");
+    }
+    thread.par_for(0, 4, fn(i: usize) { let _job = Job.{ n: 100 + i as u64 }; });
+    let all = SUM.load();
+    io.print(f"{all}\n");
+}

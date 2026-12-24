@@ -22,7 +22,9 @@ import arch.cpu;
 import runtime.link;
 import runtime.os;
 import runtime.panic;
+import runtime.start;
 import runtime.state;
+import std.bytes;
 
 extern "stave-intrinsic" {
     // contracts/intrinsics.md "CPU feature detection": the build target's baseline as a feature
@@ -122,46 +124,37 @@ pub fn close(raw: u64) -> u64 {
 // The features of the running CPU and OS. Pure: reads the CPU (x86-64) or the auxiliary vector
 // values runtime.start saved (AArch64), writes nothing.
 pub fn detect() -> u64 {
-    let st = state.get();
-    let hwcap = unsafe("st is runtime.state.STATE; hwcap is written only by runtime.start before main") (*st).hwcap;
-    let hwcap2 = unsafe("st is runtime.state.STATE; hwcap2 is written only by runtime.start before main") (*st).hwcap2;
+    let st = &state.STATE;
+    let hwcap = st.hwcap.load();
+    let hwcap2 = st.hwcap2.load();
     return close(cpu.probe(hwcap, hwcap2));
 }
 
-// Fills the process word. Start code calls it once (intrinsic `cpu_init`), before main and before
-// any other thread. A CPU without a baseline feature cannot run the program's code, which may
-// use that feature anywhere: UnsupportedCpu before main.
-pub unsafe("called once, before main and before any thread other than the start thread exists")
+pub unsafe("entry: called once, and no other access to the feature word overlaps the call")
 fn init() {
     let detected = detect();
-    let base = unsafe("cpu_baseline only yields a constant") cpu_baseline();
+    let base = unsafe("intrinsic: cpu_baseline only yields a constant") cpu_baseline();
     if detected & base != base { unsupported(base & ~detected); }
-    if link.is_lib() {
-        unsafe("the first call of a library runs init once, while every other call waits for it, so no other access to WORD overlaps this write") { WORD = detected; }
-    } else {
-        // The removed set is closed upward, so the masked word stays closed downward; it holds no
-        // baseline feature, since the baseline is closed downward.
+    let mut w = detected;
+    if !link.is_lib() {
         let removed = env_removed(base);
-        let mut w = detected & ~removed;
+        w = detected & ~removed;
         if (removed & CUDA) != 0 && (base & CUDA) == 0 { w = w | NO_CUDA; }
         if env_trace() { w = w | TRACE; }
-        unsafe("init runs once, before main and before any other thread exists (its obligation), so no other access to WORD overlaps this write") {
-            WORD = w;
-        }
     }
+    unsafe("entry: init runs once and no other access to WORD overlaps it (its obligation)") { WORD = w; }
 }
 
 // The process word `init` stored (0 before `init`), TRACE included.
 pub fn features() -> u64 {
-    return unsafe("WORD is written only once, by init before any other thread exists, and never after, so this read overlaps no write") WORD;
+    return unsafe("entry: only init writes WORD, once, and no other access overlaps that call (its obligation), so this read overlaps no write") WORD;
 }
 
 // One dispatch trace line (`dispatch: <fn> -> <arm>\n`, a string literal) in one write, so lines
 // of concurrent threads never interleave; on a full non-blocking stderr it waits for room as a
 // panic report does (panic.write_line).
 pub fn trace(line: &str) {
-    let parts = unsafe("a &str is (data pointer, byte length)") *(&line as *const &str as *const [usize; 2]);
-    unsafe("parts is the (data, length) of line, which stays readable during the call") { panic.write_line(os.STDERR, parts[0] as *const u8, parts[1]); }
+    panic.write_line(os.STDERR, panic.str_bytes(line));
 }
 
 fn unsupported(missing: u64) -> never {
@@ -178,37 +171,35 @@ fn unsupported(missing: u64) -> never {
 
 // ---- environment ----
 
-// Features STAVE_CPU removes: for each `-name` item whose feature is not in `base`, that feature
-// and every feature implying it (an item naming a baseline feature removes nothing: the
-// program's code assumes it). An empty or unset value removes none. Any other value stops the
-// program (exit 101) with one line: a typo silently ignored would make a test pass for the
-// wrong reason.
 fn env_removed(base: u64) -> u64 {
-    let v = env("STAVE_CPU");
-    if v == 0 || unsafe("v is the value env found, a NUL-terminated environment string") at(v) == 0 { return 0; }
     let mut out: u64 = 0;
-    let mut a = v;
-    loop {
-        if unsafe("a is inside the value string: every scan stops at its NUL") at(a) != 45u8 { bad_syntax(); }
-        a = a + 1;
-        let s = a;
-        while unsafe("a is inside the value string: every scan stops at its NUL") at(a) != 0 && unsafe("a is inside the value string: every scan stops at its NUL") at(a) != 44u8 { a = a + 1; }
-        if a == s { bad_syntax(); }
-        let i = unsafe("s..a lies inside the value string, before its NUL") lookup(s, a - s);
-        if i == NFEATURES {
-            unsafe("s..a lies inside the value string, before its NUL") { unknown(s, a - s); }
+    match env("STAVE_CPU") {
+        Option.Some(v) => {
+            let mut c = v;
+            let mut more = c.peek() != 0;
+            while more {
+                if c.next() != 45u8 || ends(&c) { bad_syntax(); }
+                let i = lookup(&mut c);
+                if i == NFEATURES { unknown(c); }
+                if base & (1u64 << (i as u64)) == 0 { out = out | implying(i); }
+                more = c.next() != 0;
+            }
         }
-        if base & (1u64 << (i as u64)) == 0 { out = out | implying(i); }
-        if unsafe("a is inside the value string: every scan stops at its NUL") at(a) == 0 { return out; }
-        a = a + 1;
+        Option.None => {}
     }
+    return out;
 }
 
 // Whether STAVE_DISPATCH_TRACE is set to a value other than empty or `0`.
 fn env_trace() -> bool {
-    let v = env("STAVE_DISPATCH_TRACE");
-    if v == 0 || unsafe("v is the value env found, a NUL-terminated environment string") at(v) == 0 { return false; }
-    return !(unsafe("v is the value env found, a NUL-terminated environment string") at(v) == 48u8 && unsafe("byte v is not the NUL, so v + 1 is inside the string") at(v + 1) == 0);
+    match env("STAVE_DISPATCH_TRACE") {
+        Option.Some(v) => {
+            let mut c = v;
+            let first = c.next();
+            return first != 0 && (first != 48u8 || c.peek() != 0);
+        }
+        Option.None => { return false; }
+    }
 }
 
 // Feature i and every feature that implies it.
@@ -221,15 +212,18 @@ fn implying(i: usize) -> u64 {
     return m;
 }
 
-// The feature named by the n bytes at address s; NFEATURES if none.
-unsafe("s..s+n lies inside one NUL-terminated environment string") fn lookup(s: usize, n: usize) -> usize {
+fn ends(c: &bytes.Cs) -> bool {
+    return c.peek() == 0 || c.peek() == 44u8;
+}
+
+fn lookup(c: &mut bytes.Cs) -> usize {
     let x = panic.str_bytes(NAMES);
     for i in 0..NFEATURES {
         let (a, e) = word(i);
-        if e - a == n {
-            let mut k: usize = 0;
-            while k < n && unsafe("k < n: inside s..s+n (this fn's obligation)") at(s + k) == x[a + k] { k = k + 1; }
-            if k == n { return i; }
+        let mut t = c.again();
+        if t.eat(&x[a..e]) && ends(&t) {
+            *c = t;
+            return i;
         }
     }
     return NFEATURES;
@@ -256,35 +250,29 @@ fn bad_syntax() -> never {
     m.fail();
 }
 
-unsafe("s..s+n lies inside one NUL-terminated environment string") fn unknown(s: usize, n: usize) -> never {
+fn unknown(from_c: bytes.Cs) -> never {
+    let mut c = from_c;
     let mut m = Msg.new();
     m.lit("stave: STAVE_CPU: unknown feature '");
-    let shown = if n < NAME_CAP then n else NAME_CAP;
-    for k in 0..shown { m.byte(unsafe("k < shown <= n: inside s..s+n (this fn's obligation)") at(s + k)); }
+    for k in 0..NAME_CAP {
+        if ends(&c) { break; }
+        m.byte(c.next());
+    }
     m.lit("'\n");
     m.fail();
 }
 
-// Address of the value of environment variable `name` (the byte after `name=`), 0 if unset.
-fn env(name: &str) -> usize {
-    let x = panic.str_bytes(name);
-    let st = state.get();
-    let mut p = unsafe("st is runtime.state.STATE; envp is written only by runtime.start before main") (*st).envp;
-    if p == 0 { return 0; }
+fn env(name: &str) -> Option<bytes.Cs> {
+    let mut es = start.envs();
     loop {
-        let e = unsafe("envp is a NULL-terminated array on the initial stack, which stays mapped") *(p as *const usize);
-        if e == 0 { return 0; }
-        // a NUL byte of `name` ends the scan, so it never passes the entry's NUL
-        let mut k: usize = 0;
-        while k < x.len() && x[k] != 0 && unsafe("bytes e..e+k matched non-NUL bytes of name, so e + k is at or before the entry's NUL") at(e + k) == x[k] { k = k + 1; }
-        if k == x.len() && unsafe("bytes e..e+k matched non-NUL bytes of name, so e + k is at or before the entry's NUL") at(e + k) == 61u8 { return e + k + 1; }
-        p = p + 8;
+        match es.next() {
+            Option.Some(e) => {
+                let mut c = e;
+                if c.eat(panic.str_bytes(name)) && c.eat(panic.str_bytes("=")) { return Option.Some(c); }
+            }
+            Option.None => { return Option.None; }
+        }
     }
-}
-
-// The byte at address a of an environment string.
-unsafe("a lies inside a NUL-terminated environment string on the initial stack, at or before its NUL") fn at(a: usize) -> u8 {
-    return unsafe("a lies inside a NUL-terminated environment string on the initial stack (this fn's obligation), which stays mapped") *(a as *const u8);
 }
 
 // A message line built without allocation (start code, before main).
@@ -318,8 +306,7 @@ impl Msg {
 
     // Writes the line to the diagnostic channel and exits 101.
     fn fail(&self) -> never {
-        let p = &self.b as *const [u8; MSG_CAP] as *const u8;
-        unsafe("p..p+n lies inside self.b") { panic.write_line(os.STDERR, p, self.n); }
+        panic.write_line(os.STDERR, &self.b[0..self.n]);
         os.exit_group(panic.EXIT_PANIC);
     }
 }

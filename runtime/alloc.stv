@@ -4,7 +4,6 @@
 //   try_alloc(size, alignment) -> *mut u8              null on failure
 //   try_realloc(p, old_size, alignment, new_size)      null on failure, p then left as it was
 //   free(p, size, alignment)                           size and alignment as passed to alloc/realloc
-// Derived, never replaced: alloc and realloc, the same calls with an `OutOfMemory` panic on null.
 // `alignment` is a power of two. size 0 returns `alignment` itself as a dangling, aligned, non-null
 // pointer that is never dereferenced; freeing it is a no-op. The caller passes the size back
 // (sized deallocation), so blocks carry no header.
@@ -19,22 +18,17 @@
 // OutOfMemory reports the user site: the compiler stores it with
 // runtime.panic.set_user_site before a call from user code into a std fn that may allocate.
 // A size whose page rounding overflows usize is OutOfMemory too, never an Overflow panic.
-//
-// Threads: small allocations and frees first hit the calling thread's local bin cache in
-// `state.Block` (`tls_bins`, `tls_counts`) without taking `state.alloc_lock`. The block's
-// `use_tls_cache` alone gates it: runtime.start (main) and runtime.thread (every other thread)
-// install the block as the thread pointer before the thread runs any code that allocates, and
-// flush_thread_cache clears the flag before the thread exits. An empty local bin takes
-// `alloc_lock` once to pop one block and refill a bounded batch of already-carved blocks; a full
-// local bin flushes half its blocks back under `alloc_lock`, and spawned threads drain all
-// remaining cached blocks before exit.
 
-import runtime.os;
-import runtime.state;
-import runtime.panic;
-import runtime.atomic;
+import own.blocks;
+import runtime.block;
 import runtime.host;
 import runtime.link;
+import runtime.lock;
+import runtime.os;
+import runtime.pages;
+import runtime.panic;
+import runtime.state;
+import std.cell;
 
 extern "stave-intrinsic" {
     // The one byte copy (contracts/intrinsics.md "Untyped copy"): std.slice.copy_raw's vector
@@ -42,15 +36,37 @@ extern "stave-intrinsic" {
     fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
 }
 
-pub const NCLASS: usize = state.NCLASS;
+pub const NCLASS: usize = blocks.NCLASS;
+const NMEDIUM: usize = 6;
 
-const LARGE: usize = NCLASS + state.NMEDIUM;
+const LARGE: usize = NCLASS + NMEDIUM;
 const MAX_MEDIUM: usize = 262144;
 const MEDIUM_KEEP: usize = 8388608;
 
 const SLAB: usize = 65536;
 const CHUNK: usize = 4194304;
 const SMALL_ALIGN_MAX: usize = 4096;
+
+struct Small {
+    bins: blocks.Bins,
+    chunk: blocks.Stock,
+    mapped: usize,
+}
+
+struct Medium {
+    idle: [pages.Stack; NMEDIUM],
+    bytes: usize,
+}
+
+static SMALL: lock.Locked<Small> = lock.Locked::<Small>.{
+    latch: lock.OPEN,
+    v: cell.UnsafeCell::<Small>.new(Small.{ bins: blocks.EMPTY, chunk: blocks.NO_STOCK, mapped: 0 }),
+};
+
+static MEDIUM: lock.Locked<Medium> = lock.Locked::<Medium>.{
+    latch: lock.OPEN,
+    v: cell.UnsafeCell::<Medium>.new(Medium.{ idle: [pages.EMPTY, pages.EMPTY, pages.EMPTY, pages.EMPTY, pages.EMPTY, pages.EMPTY], bytes: 0 }),
+};
 
 pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
     let p = try_alloc(size, alignment);
@@ -70,7 +86,7 @@ pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
     return large_alloc(c, size, alignment);
 }
 
-pub unsafe("p came from alloc/realloc with this size and alignment and is not used afterwards")
+pub unsafe("blocks: p came from alloc, try_alloc or try_realloc with this size and alignment and is not used afterwards")
 fn free(p: *mut u8, size: usize, alignment: usize) {
     if size == 0 { return; }
     if link.is_lib() {
@@ -81,26 +97,19 @@ fn free(p: *mut u8, size: usize, alignment: usize) {
     }
     let c = class_of(size, alignment);
     if c < NCLASS {
-        unsafe("p is a free block of class c owned by the allocator from now on") { small_free(p, c); }
+        small_free(unsafe("small_alloc made p for class c, and nothing uses it any more (this fn's obligation)") blocks.Dead.from_raw(p as usize, c));
         return;
     }
-    unsafe("p is a mapping of large_alloc's for this class and size that the caller no longer uses") { large_free(p as usize, c, size); }
-}
-
-pub unsafe("p came from alloc/realloc with old_size and alignment; on return only the result is used")
-fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
-    let q = unsafe("p, old_size, alignment describe the caller's block (this fn's obligation); try_realloc leaves p valid on a null result, which oom() turns into a trap, so p is used afterwards only through the result") try_realloc(p, old_size, alignment, new_size);
-    if (q as usize) == 0 { oom(); }
-    return q;
+    large_free(unsafe("large_alloc made p for this class and size, and nothing uses it any more (this fn's obligation)") pages.Pages.from_raw(p as usize, mapped_len(c, size)), c);
 }
 
 // Null when the memory is not available; p is then still the caller's, unchanged.
-pub unsafe("p came from alloc/realloc with old_size and alignment; on a non-null return only the result is used")
+pub unsafe("blocks: p came from alloc, try_alloc or try_realloc with old_size and alignment; on a non-null return only the result is used")
 fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
     check_align(alignment);
     if old_size == 0 { return try_alloc(new_size, alignment); }
     if new_size == 0 {
-        unsafe("p came from alloc/realloc with old_size and alignment (this fn's obligation); the result is the dangling alignment address, so p is not used afterwards") { free(p, old_size, alignment); }
+        unsafe("blocks: p came from alloc, try_alloc or try_realloc with old_size and alignment (this fn's obligation); the result is the dangling alignment address, so p is not used afterwards") { free(p, old_size, alignment); }
         return alignment as *mut u8;
     }
     if link.is_lib() {
@@ -115,14 +124,15 @@ fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -
         let lo = mapped_len(co, old_size);
         let ln = mapped_len(cn, new_size);
         if lo == ln { return p; }
-        let mut r = unsafe("p..p+lo is a mapping of its own, owned by the caller, that nothing else points into; MREMAP_MAYMOVE alone") os.mremap(p as usize, lo, ln, os.MREMAP_MAYMOVE);
-        if r < 0 && trim() {
-            r = unsafe("the failed call left p..p+lo as it was") os.mremap(p as usize, lo, ln, os.MREMAP_MAYMOVE);
+        let old = unsafe("large_alloc made p for this class and size, and only the result is used from now on, or p again when it is null (this fn's obligation)") pages.Pages.from_raw(p as usize, lo);
+        match resized(old, ln) {
+            Result.Ok(q) => {
+                add_large(ln);
+                sub_large(lo);
+                return q.into_raw() as *mut u8;
+            }
+            Result.Err(_) => { return null(); }
         }
-        if r < 0 { return null(); }
-        add_large(ln);
-        sub_large(lo);
-        return (r as% usize) as *mut u8;
     }
     let q = try_alloc(new_size, alignment);
     if (q as usize) == 0 { return q; }
@@ -134,15 +144,21 @@ fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -
     return q;
 }
 
+fn resized(p: pages.Pages, len: usize) -> Result<pages.Pages, pages.Pages> {
+    match p.resize(len) {
+        Result.Ok(q) => { return Result.Ok(q); }
+        Result.Err(p) => {
+            if !trim() { return Result.Err(p); }
+            return p.resize(len);
+        }
+    }
+}
+
 // Total bytes mapped for small blocks and for large blocks (diagnostics, tests).
 pub fn mapped() -> (usize, usize) {
-    let st = state.get();
-    let w = alloc_lock();
-    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-    let s = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).small_mapped;
-    let l = unsafe("the counter is an aligned word of the state block") atomic.load_u64(large_counter() as *const u64);
-    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
-    return (s, l as usize);
+    let mut g = SMALL.lock();
+    let s = g.get().mapped;
+    return (s, state.STATE.large_mapped.load() as usize);
 }
 
 fn check_align(alignment: usize) {
@@ -198,7 +214,7 @@ fn class_of(size: usize, alignment: usize) -> usize {
     }
     if alignment <= 8 { return c; }
     while c < LARGE {
-        let a = lowbit(class_size(c));
+        let a = lowbit(blocks.class_size(c));
         let blk = if a < SMALL_ALIGN_MAX then a else SMALL_ALIGN_MAX;
         if blk >= alignment { return c; }
         c = c +% 1;
@@ -206,315 +222,174 @@ fn class_of(size: usize, alignment: usize) -> usize {
     return LARGE;
 }
 
-fn class_size(c: usize) -> usize {
-    let b = 1usize <<% ((c >> 1) +% 4);
-    return if c & 1 == 0 then b else b +% (b >> 1);
-}
-
 fn mapped_len(c: usize, size: usize) -> usize {
-    return round_up(if c < LARGE then class_size(c) else size, state.page_size());
-}
-
-fn alloc_lock() -> *mut u32 {
-    let st = state.get();
-    return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).alloc_lock as *mut u32;
+    return round_up(if c < LARGE then blocks.class_size(c) else size, state.page_size());
 }
 
 // Per class: the blocks one refill moves into a thread's cache, and twice that is the most it
 // keeps before a free flushes half back (big classes cache few blocks).
 static TLS_BATCH: [u8; NCLASS] = [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 2, 2, 1, 1];
 
-fn tls_batch(c: usize) -> u8 {
-    return TLS_BATCH[c];
-}
-
-fn tls_max(c: usize) -> u8 {
-    let n = TLS_BATCH[c];
-    return n +% n;
-}
-
-// The calling thread's block while its allocator cache is on (file head), else null.
-// Allocation runs only after the thread pointer is installed, so state.block() is valid here.
-fn cache_block() -> *mut state.Block {
-    let b = state.block();
-    if unsafe("b is this thread's block; only this thread uses it") (*b).use_tls_cache == 0 {
-        return null() as *mut state.Block;
-    }
-    return b;
-}
-
 fn small_alloc(c: usize) -> *mut u8 {
-    let b = cache_block();
-    if c < NCLASS {
-        if (b as usize) != 0 {
-            let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
-            if head != 0 {
-                let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
-                unsafe("b is this thread's block; only this thread uses it") {
-                    (*b).tls_bins[c] = next;
-                    (*b).tls_counts[c] = (*b).tls_counts[c] -| 1;
-                }
-                return head as *mut u8;
-            }
+    let b = block.me();
+    if b.use_tls_cache.get() != 0 && c < NCLASS {
+        let p = b.bins.pop(c);
+        if p as usize != 0 {
+            let n = &b.counts.cells()[c];
+            n.set(n.get() -| 1);
+            return p;
         }
     }
     return small_alloc_shared(b, c);
 }
 
-// The shared lists: one block of class c, and a refill of b's cache (null b: none).
-fn small_alloc_shared(b: *mut state.Block, c: usize) -> *mut u8 {
-    let w = alloc_lock();
-    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-    let p = unsafe("this thread holds the allocator lock (above)") small_alloc_locked(c);
-    if (p as usize) != 0 && (b as usize) != 0 {
-        let batch = tls_batch(c);
-        if batch > 1 {
-            unsafe("this thread holds the allocator lock; b is this thread's block") {
-                refill_tls_locked(b, c, batch -% 1);
-            }
-        }
+fn small_alloc_shared(b: &block.Block, c: usize) -> *mut u8 {
+    let mut g = SMALL.lock();
+    let s = g.get();
+    let p = take_shared(s, c);
+    if p as usize == 0 || b.use_tls_cache.get() == 0 { return p; }
+    let batch = TLS_BATCH[c];
+    let n = &b.counts.cells()[c];
+    let mut k: u8 = 1;
+    while k < batch {
+        let had = n.get();
+        if had >= batch +% batch || !s.bins.shift(&b.bins, c) { break; }
+        n.set(had +% 1);
+        k = k +% 1;
     }
-    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
     return p;
 }
 
-unsafe("p is a block of class c that nothing else uses") fn small_free(p: *mut u8, c: usize) {
-    let b = cache_block();
-    if c < NCLASS {
-        if (b as usize) != 0 {
-            let mut cnt: u8 = 0;
-            unsafe("b is this thread's block; only this thread uses it; p is a dead block of class c (caller)") {
-                *(p as *mut usize) = (*b).tls_bins[c];
-                (*b).tls_bins[c] = p as usize;
-                cnt = (*b).tls_counts[c] +| 1;
-                (*b).tls_counts[c] = cnt;
-            }
-            let keep = TLS_BATCH[c];
-            if cnt >= keep +% keep {
-                unsafe("b is this thread's block") { flush_tls_bin(b, c, keep); }
-            }
-            return;
-        }
+fn take_shared(s: &mut Small, c: usize) -> *mut u8 {
+    let p = s.bins.pop(c);
+    if p as usize != 0 { return p; }
+    match next_slab(s) {
+        Option.Some(r) => { return s.bins.cut(r, c); }
+        Option.None => { return null(); }
     }
-    let w = alloc_lock();
-    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-    unsafe("p is a block of class c that nothing else uses (this fn's obligation) and the allocator lock is held") { small_free_locked(p, c); }
-    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
 }
 
-// Moves the blocks of b's class-c cache past `keep` back to the shared list.
-unsafe("b is this thread's block") fn flush_tls_bin(b: *mut state.Block, c: usize, keep: u8) {
-    let w = alloc_lock();
-    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-    unsafe("this thread holds the allocator lock; b is this thread's block (this fn's obligation)") {
-        flush_tls_bin_locked(b, c, keep);
+fn next_slab(s: &mut Small) -> Option<blocks.Region> {
+    match s.chunk.take(SLAB) {
+        Option.Some(r) => { return Option.Some(r); }
+        Option.None => {}
     }
-    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
+    match map(CHUNK, 0) {
+        Result.Ok(p) => { s.chunk.put(p.into_region()); }
+        Result.Err(_) => { return Option.None; }
+    }
+    s.mapped = s.mapped +% CHUNK;
+    return s.chunk.take(SLAB);
+}
+
+fn small_free(d: blocks.Dead) {
+    let b = block.me();
+    if b.use_tls_cache.get() == 0 {
+        give_shared(d);
+        return;
+    }
+    let c = b.bins.push(d);
+    let n = &b.counts.cells()[c];
+    let had = n.get() +| 1;
+    n.set(had);
+    let keep = TLS_BATCH[c];
+    if had >= keep +% keep { flush_half(b, c, keep); }
+}
+
+fn give_shared(d: blocks.Dead) {
+    let mut g = SMALL.lock();
+    let _ = g.get().bins.push(d);
+}
+
+fn flush_half(b: &block.Block, c: usize, keep: u8) {
+    let mut g = SMALL.lock();
+    flush_bin(b, g.get(), c, keep);
 }
 
 // Drains all cached small blocks of the calling thread back to the global free lists and
 // disables per-thread caching on its block before thread exit.
 pub fn flush_thread_cache() {
-    let b = state.tls_block();
-    if (b as usize) == 0 { return; }
-    unsafe("b is this thread's block; only this thread uses it") { (*b).use_tls_cache = 0; }
-    let w = alloc_lock();
-    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-    for c in 0..NCLASS {
-        unsafe("this thread holds the allocator lock; b is this thread's block") {
-            flush_tls_bin_locked(b, c, 0);
+    match state.tls() {
+        Option.Some(b) => {
+            b.use_tls_cache.set(0);
+            let mut g = SMALL.lock();
+            let s = g.get();
+            let counts = b.counts.cells();
+            for c in 0..NCLASS { if counts[c].get() != 0 { flush_bin(b, s, c, 0); } }
         }
-    }
-    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
-}
-
-// Moves up to `want` already-carved blocks from global free[c] into b's cache without
-// allocating a new slab.
-unsafe("this thread holds the allocator lock; b is this thread's block")
-fn refill_tls_locked(b: *mut state.Block, c: usize, want: u8) {
-    let st = state.get();
-    let max = tls_max(c);
-    let mut i: u8 = 0;
-    while i < want {
-        let cnt = unsafe("b is this thread's block; only this thread uses it") (*b).tls_counts[c];
-        if cnt >= max { break; }
-        let head = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).free[c];
-        if head == 0 { break; }
-        let next = unsafe("head is a free block of class c: its first word links the list") *(head as *const usize);
-        unsafe("st is runtime.state.STATE (allocator lock held); b is this thread's block; head is a free block of class c") {
-            (*st).free[c] = next;
-            *(head as *mut usize) = (*b).tls_bins[c];
-            (*b).tls_bins[c] = head;
-            (*b).tls_counts[c] = cnt +% 1;
-        }
-        i = i +% 1;
+        Option.None => {}
     }
 }
 
-unsafe("this thread holds the allocator lock; b is this thread's block")
-fn flush_tls_bin_locked(b: *mut state.Block, c: usize, keep: u8) {
+fn flush_bin(b: &block.Block, s: &mut Small, c: usize, keep: u8) {
+    let n = &b.counts.cells()[c];
     loop {
-        let cnt = unsafe("b is this thread's block; only this thread uses it") (*b).tls_counts[c];
-        let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
-        if cnt <= keep && (keep > 0 || head == 0) { break; }
-        if head == 0 {
-            unsafe("b is this thread's block; only this thread uses it") { (*b).tls_counts[c] = 0; }
-            break;
+        let had = n.get();
+        if had <= keep && keep > 0 { return; }
+        if !b.bins.shift(&s.bins, c) {
+            n.set(0);
+            return;
         }
-        let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
-        unsafe("b is this thread's block; only this thread uses it") {
-            (*b).tls_bins[c] = next;
-            (*b).tls_counts[c] = cnt -| 1;
-        }
-        unsafe("head is a free block of class c that nothing else uses and the allocator lock is held") {
-            small_free_locked(head as *mut u8, c);
-        }
+        n.set(had -| 1);
     }
 }
 
-// The bodies below run with the allocator lock held.
-unsafe("this thread holds the allocator lock") fn small_alloc_locked(c: usize) -> *mut u8 {
-    let st = state.get();
-    let head = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).free[c];
-    if head != 0 {
-        let next = unsafe("head is a free block of class c: its first word links the list") *(head as *const usize);
-        unsafe("st is runtime.state.STATE; the allocator lock is held") { (*st).free[c] = next; }
-        return head as *mut u8;
-    }
-    return unsafe("this thread holds the allocator lock (this fn's obligation); the list of class c is empty") refill(c);
+fn medium_take(m: usize, len: usize) -> *mut u8 {
+    let mut g = MEDIUM.lock();
+    let s = g.get();
+    let p = s.idle[m].pop();
+    if p as usize != 0 { s.bytes = s.bytes -% len; }
+    return p;
 }
 
-unsafe("this thread holds the allocator lock; p is a block of class c that nothing else uses") fn small_free_locked(p: *mut u8, c: usize) {
-    let st = state.get();
-    unsafe("st is runtime.state.STATE (allocator lock held); p is a dead block of class c (caller)") {
-        *(p as *mut usize) = (*st).free[c];
-        (*st).free[c] = p as usize;
-    }
-}
-
-unsafe("this thread holds the allocator lock and the list of class c is empty") fn refill(c: usize) -> *mut u8 {
-    let slab = unsafe("this thread holds the allocator lock (this fn's obligation)") take_slab();
-    if slab == 0 { return null(); }
-    let size = class_size(c);
-    let last = slab +% SLAB -% size;
-    let mut b = slab +% size;
-    unsafe("this thread holds the allocator lock and the list of class c is empty (this fn's obligation); a slab holds two blocks of any class, so b is the second") { (*state.get()).free[c] = b; }
-    loop {
-        let next = b +% size;
-        let end = next > last;
-        unsafe("b is a block of class c inside the fresh slab, which nothing uses: its first word links the list") { *(b as *mut usize) = if end then 0 else next; }
-        if end { return slab as *mut u8; }
-        b = next;
-    }
-}
-
-// 0 when the next chunk cannot be mapped.
-unsafe("this thread holds the allocator lock") fn take_slab() -> usize {
-    let st = state.get();
-    let cur = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).arena_cur;
-    let end = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).arena_end;
-    if cur +% SLAB <= end {
-        unsafe("st is runtime.state.STATE; the allocator lock is held") { (*st).arena_cur = cur +% SLAB; }
-        return cur;
-    }
-    let r = map(CHUNK, 0);
-    if r < 0 { return 0; }
-    let base = r as% usize;
-    unsafe("st is runtime.state.STATE; the allocator lock is held") {
-        (*st).arena_cur = base +% SLAB;
-        (*st).arena_end = base +% CHUNK;
-        (*st).small_mapped = (*st).small_mapped +% CHUNK;
-    }
-    return base;
-}
-
-fn medium_lock() -> *mut u32 {
-    let st = state.get();
-    return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).medium_lock as *mut u32;
-}
-
-fn medium_take(m: usize, len: usize) -> usize {
-    let st = state.get();
-    let w = medium_lock();
-    unsafe("w is the medium lock word in the state block") { atomic.lock(w); }
-    let head = unsafe("st is runtime.state.STATE; the medium lock is held") (*st).medium[m];
-    if head != 0 {
-        unsafe("the medium lock is held; head is a free block of len bytes on list m: its first word links the list") {
-            (*st).medium[m] = *(head as *const usize);
-            (*st).medium_free = (*st).medium_free -% len;
-        }
-    }
-    unsafe("this thread holds the medium lock") { atomic.unlock(w); }
-    return head;
-}
-
-unsafe("p is a mapping of len bytes, the length of the blocks of list m, that nothing uses any more")
-fn medium_give(p: usize, m: usize, len: usize) -> bool {
-    let st = state.get();
-    let w = medium_lock();
-    unsafe("w is the medium lock word in the state block") { atomic.lock(w); }
-    let sum = unsafe("st is runtime.state.STATE; the medium lock is held") (*st).medium_free +% len;
-    let keep = sum <= MEDIUM_KEEP;
-    if keep {
-        unsafe("the medium lock is held; p is a dead block of list m (this fn's obligation), whose first word may hold the link") {
-            *(p as *mut usize) = (*st).medium[m];
-            (*st).medium[m] = p;
-            (*st).medium_free = sum;
-        }
-    }
-    unsafe("this thread holds the medium lock") { atomic.unlock(w); }
-    return keep;
-}
-
-unsafe("p is what large_alloc returned for class c and size, and nothing uses it any more")
-fn large_free(p: usize, c: usize, size: usize) {
-    let len = mapped_len(c, size);
+fn large_free(p: pages.Pages, c: usize) {
     if c < LARGE {
-        if unsafe("p is a block of class c, a mapping of len bytes that nothing uses any more (this fn's obligation)") medium_give(p, c -% NCLASS, len) { return; }
+        let len = p.len();
+        let mut g = MEDIUM.lock();
+        let s = g.get();
+        let sum = s.bytes +% len;
+        if sum <= MEDIUM_KEEP {
+            if s.idle[c - NCLASS].push(p) { s.bytes = sum; } else { sub_large(len); }
+            return;
+        }
     }
-    unsafe("p..p+len is a mapping that nothing uses any more (this fn's obligation)") { unmap(p, len); }
+    unmap(p);
+}
+
+fn unmap(p: pages.Pages) {
+    let len = p.len();
+    if p.unmap() { sub_large(len); }
+}
+
+fn idle_next(m: usize) -> Option<pages.Pages> {
+    let mut g = MEDIUM.lock();
+    let s = g.get();
+    let p = s.idle[m].next();
+    match &p {
+        Option.Some(p) => { s.bytes = s.bytes -% p.len(); }
+        Option.None => {}
+    }
+    return p;
 }
 
 fn trim() -> bool {
-    let st = state.get();
-    let w = medium_lock();
-    let mut heads = [0usize; state.NMEDIUM];
-    unsafe("w is the medium lock word in the state block") { atomic.lock(w); }
-    for m in 0..state.NMEDIUM {
-        unsafe("st is runtime.state.STATE; the medium lock is held") {
-            heads[m] = (*st).medium[m];
-            (*st).medium[m] = 0;
-        }
-    }
-    unsafe("st is runtime.state.STATE; the medium lock is held") { (*st).medium_free = 0; }
-    unsafe("this thread holds the medium lock") { atomic.unlock(w); }
     let mut any = false;
-    for m in 0..state.NMEDIUM {
-        let mut p = heads[m];
-        while p != 0 {
-            let next = unsafe("p is a free block of the list this thread took: its first word links the list") *(p as *const usize);
-            unsafe("p was a free block of list m, a mapping of its class's length, and is on no list now") { unmap(p, mapped_len(NCLASS +% m, 0)); }
-            p = next;
+    for m in 0..NMEDIUM {
+        loop {
+            match idle_next(m) {
+                Option.Some(p) => { unmap(p); }
+                Option.None => { break; }
+            }
             any = true;
         }
     }
     return any;
 }
 
-fn fresh(len: usize, flags: u32) -> isize {
-    return unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") os.mmap(0, len, os.PROT_READ | os.PROT_WRITE, os.MAP_PRIVATE | os.MAP_ANONYMOUS | os.MAP_NORESERVE | flags, -1, 0);
-}
-
-pub fn map(len: usize, flags: u32) -> isize {
-    let r = fresh(len, flags);
-    if r >= 0 || !trim() { return r; }
-    return fresh(len, flags);
-}
-
-unsafe("p..p+len is a mapping of large_alloc or of its realloc that nothing uses any more")
-fn unmap(p: usize, len: usize) {
-    let r = unsafe("nothing uses p..p+len any more (this fn's obligation)") os.munmap(p, len);
-    if r == 0 { sub_large(len); }
+pub fn map(len: usize, flags: u32) -> Result<pages.Pages, isize> {
+    let r = pages.map(len, os.MAP_NORESERVE | flags);
+    if r.is_ok() || !trim() { return r; }
+    return pages.map(len, os.MAP_NORESERVE | flags);
 }
 
 // Null when the mapping fails.
@@ -522,40 +397,33 @@ fn large_alloc(c: usize, size: usize, alignment: usize) -> *mut u8 {
     let page = state.page_size();
     if !rounds_up(size, page) { return null(); }
     let len = mapped_len(c, size);
-    if c < LARGE {
-        let p = medium_take(c -% NCLASS, len);
-        if p != 0 { return p as *mut u8; }
+    if c >= NCLASS && c < LARGE {
+        let p = medium_take(c - NCLASS, len);
+        if p as usize != 0 { return p; }
     }
-    if alignment <= page {
-        let r = map(len, 0);
-        if r < 0 { return null(); }
-        add_large(len);
-        return (r as% usize) as *mut u8;
+    match fresh(len, alignment, page) {
+        Result.Ok(p) => {
+            add_large(len);
+            return p.into_raw() as *mut u8;
+        }
+        Result.Err(_) => { return null(); }
     }
-    // Over-map by alignment, then return the unaligned head and the tail_len to the kernel, so the
-    // mapping is exactly [p, p + len) as free() expects.
-    if len > USIZE_MAX -% alignment { return null(); }
-    let r = map(len +% alignment, 0);
-    if r < 0 { return null(); }
-    let base = r as% usize;
-    let p = round_up(base, alignment);
-    let head = p -% base;
-    let tail_len = alignment -% head;
-    unsafe("the head and tail_len pages belong to this fresh mapping and hold no objects") {
-        if head != 0 { let r1 = os.munmap(base, head); }
-        if tail_len != 0 { let r2 = os.munmap(p +% len, tail_len); }
-    }
-    add_large(len);
-    return p as *mut u8;
 }
 
-fn large_counter() -> *mut u64 {
-    let st = state.get();
-    return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).large_mapped as *mut usize as *mut u64;
+fn fresh(len: usize, alignment: usize, page: usize) -> Result<pages.Pages, isize> {
+    if alignment <= page { return map(len, 0); }
+    if len > USIZE_MAX -% alignment { return Result.Err(-os.ENOMEM); }
+    let wide = map(len +% alignment, 0)?;
+    let base = wide.addr();
+    let (head, rest) = wide.split(round_up(base, alignment) -% base)?;
+    let (p, over) = rest.split(len)?;
+    let _ = head.unmap();
+    let _ = over.unmap();
+    return Result.Ok(p);
 }
 
 fn add_large(n: usize) {
-    let _ = unsafe("the counter is an aligned word of the state block, changed only by atomics") atomic.fetch_add_u64(large_counter(), n as u64);
+    let _ = state.STATE.large_mapped.fetch_add(n as u64);
 }
 
 fn sub_large(n: usize) {

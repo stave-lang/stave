@@ -1,0 +1,10 @@
+import runtime.os;
+import runtime.word;
+
+pub fn wait(w: &word.Word32, seen: u32) {
+    let _ = os.futex(w.v.get(), os.FUTEX_WAIT | os.FUTEX_PRIVATE, seen, 0, 0, 0);
+}
+
+pub fn wake(w: &word.Word32, n: u32) {
+    let _ = os.futex(w.v.get(), os.FUTEX_WAKE | os.FUTEX_PRIVATE, n, 0, 0, 0);
+}

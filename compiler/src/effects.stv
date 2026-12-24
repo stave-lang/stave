@@ -259,7 +259,6 @@ fn build_fixed_table(kn: &lw_known.Known) -> FixedTable {
     add_boundary(&mut ft, kn, "runtime.alloc.alloc", E_ALLOC | E_TRAP, OP_ALLOC);
     add_boundary(&mut ft, kn, "runtime.alloc.try_alloc", E_ALLOC, OP_ALLOC);
     add_boundary(&mut ft, kn, "runtime.alloc.free", E_ALLOC, OP_FREE);
-    add_boundary(&mut ft, kn, "runtime.alloc.realloc", E_ALLOC | E_TRAP, OP_ALLOC);
     add_boundary(&mut ft, kn, "runtime.alloc.try_realloc", E_ALLOC, OP_ALLOC);
     add_boundary(&mut ft, kn, "runtime.panic.trap", E_TRAP, OP_TRAP);
     add_boundary(&mut ft, kn, "runtime.panic.trap_msg", E_TRAP, OP_TRAP);
@@ -271,6 +270,8 @@ fn build_fixed_table(kn: &lw_known.Known) -> FixedTable {
     add_boundary(&mut ft, kn, "runtime.atomic.lock", E_LOCK, OP_LOCK);
     add_boundary(&mut ft, kn, "runtime.atomic.try_lock", E_NONE, OP_LOCK);
     add_boundary(&mut ft, kn, "runtime.atomic.unlock", E_NONE, OP_LOCK);
+    add_boundary(&mut ft, kn, "runtime.atomic.lock_word", E_LOCK, OP_LOCK);
+    add_boundary(&mut ft, kn, "runtime.atomic.unlock_word", E_NONE, OP_LOCK);
     add_boundary(&mut ft, kn, "runtime.os.futex", E_LOCK, OP_LOCK);
     add_boundary(&mut ft, kn, "runtime.thread.start", E_SPAWN, OP_SPAWN);
     add_boundary(&mut ft, kn, "runtime.thread.scope_spawn", E_SPAWN, OP_SPAWN);
@@ -279,10 +280,7 @@ fn build_fixed_table(kn: &lw_known.Known) -> FixedTable {
 
     add_fd_wait(&mut ft, kn, "runtime.os.read");
     add_fd_wait(&mut ft, kn, "runtime.os.write");
-    add_fd_wait(&mut ft, kn, "runtime.os.pread64");
-    add_fd_wait(&mut ft, kn, "runtime.os.pwrite64");
     add_fd_wait(&mut ft, kn, "runtime.os.openat");
-    add_fd_wait(&mut ft, kn, "runtime.os.flock");
     return ft;
 }
 

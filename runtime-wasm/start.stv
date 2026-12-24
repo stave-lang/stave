@@ -1,27 +1,19 @@
 // runtime.start: WebAssembly target initialization and start stubs.
 
+import std.bytes;
 import runtime.state;
 import runtime.cpu;
 import runtime.panic;
 
 pub fn entry_wasm() {
-    let st = state.get();
-    unsafe("single-threaded start initialization of STATE") {
-        (*st).page_size = 65536;
-        (*st).tls_ready = 1;
-        (*st).ncpu = 1;
-        (*st).main_block.thread_id = 0;
-        (*st).main_block.user_site = state.NO_SITE;
-        (*st).main_block.origin = state.NO_SITE;
-        (*st).main_block.use_tls_cache = 1;
-    }
-    unsafe("called once at start") {
-        cpu.init();
-    }
+    let b = state.me();
+    b.thread_id.set(0);
+    b.user_site.set(state.NO_SITE);
+    b.origin.set(state.NO_SITE);
+    cpu.init();
 }
 
-pub unsafe("called once at start")
-fn entry(sp: *const usize) -> never {
+pub fn entry(sp: *const usize) -> never {
     entry_wasm();
     panic.trap(panic.KIND_ASSERT, panic.SITE_NONE);
 }
@@ -40,4 +32,24 @@ pub fn env_at(i: usize) -> usize {
 
 pub fn hwcap() -> (u64, u64) {
     return (0, 0);
+}
+
+pub fn arg_c(i: usize) -> Option<bytes.Cs> {
+    return Option.None;
+}
+
+pub fn env_c(i: usize) -> Option<bytes.Cs> {
+    return Option.None;
+}
+
+pub struct Env {}
+
+pub fn envs() -> Env {
+    return Env.{};
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        return Option.None;
+    }
 }

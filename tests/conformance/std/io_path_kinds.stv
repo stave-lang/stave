@@ -1,0 +1,35 @@
+//~ STDOUT io_path_kinds.stdout
+import std.io;
+import std.mem;
+
+fn show(what: &str, r: Result<io.Kind, io.Error>) {
+    match r {
+        Result.Ok(k) => {
+            let n = match k { io.Kind.File => "file", io.Kind.Dir => "directory", io.Kind.Other => "other" };
+            io.print(f"{what}: {n}\n");
+        }
+        Result.Err(e) => { io.print(f"{what}: {e}\n"); }
+    }
+}
+
+fn main() -> i32 {
+    show("a directory", io.kind("/proc/self"));
+    show("a link itself", io.lkind_bytes(mem.str_bytes("/proc/self/exe")));
+    show("what the link names", io.kind("/proc/self/exe"));
+    show("nothing there", io.kind("/proc/self/no such name"));
+    show("a NUL inside", io.kind("/proc\0/self"));
+    show("a NUL at the end", io.kind("/proc/self\0"));
+    show("no name", io.kind(""));
+    match io.read_file("/proc/self/exe\0.txt") {
+        Result.Ok(b) => {
+            let n = b.len();
+            io.print(f"read {n} bytes\n");
+        }
+        Result.Err(e) => { io.print(f"read with a NUL inside: {e}\n"); }
+    }
+    let link = io.read_link("/proc/self/exe").unwrap().is_some();
+    let none = io.read_link("/proc/self/stat").unwrap().is_none();
+    let empty = io.read_file("/dev/null").unwrap().len();
+    io.print(f"link {link}, no link {none}, {empty} bytes\n");
+    return 0;
+}

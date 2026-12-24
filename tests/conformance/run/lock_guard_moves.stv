@@ -1,0 +1,60 @@
+//~ EXIT 0
+import std.debug;
+import std.mem;
+import std.sync;
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(1);
+
+view struct Pack {
+    g: Option<sync.MutexGuard<u32, 1>>,
+}
+
+fn free() -> bool {
+    return M.try_lock().is_some();
+}
+
+fn ends(g: sync.MutexGuard<u32, 1>) -> u32 {
+    debug.assert(!free(), "held while the fn has the guard");
+    return *g.get();
+}
+
+fn passes(g: sync.MutexGuard<u32, 1>) -> sync.MutexGuard<u32, 1> from g {
+    return g;
+}
+
+fn maybe(g: sync.MutexGuard<u32, 1>, keep: bool) -> Option<sync.MutexGuard<u32, 1>> from g {
+    if keep { return Option.Some(g); }
+    return Option.None;
+}
+
+fn main() -> i32 {
+    let v = ends(M.lock());
+    debug.assert(v == 1 && free(), "a guard moved into a fn ends there");
+    let g = passes(passes(M.lock()));
+    debug.assert(!free(), "a guard passed through holds the lock");
+    mem.drop(g);
+    debug.assert(free(), "and gives it back once");
+    let kept = maybe(M.lock(), true);
+    debug.assert(!free() && kept.is_some(), "a guard in an Option holds the lock");
+    mem.drop(kept);
+    {
+        let lost = maybe(M.lock(), false);
+        debug.assert(free() && lost.is_none(), "a guard that a fn does not give back ends in it");
+    }
+    {
+        let mut p = Pack.{ g: Option.Some(M.lock()) };
+        debug.assert(!free(), "a guard in a view holds the lock");
+        p.g = Option.None;
+        debug.assert(free(), "a guard that is written over ends");
+        p.g = M.try_lock();
+        debug.assert(p.g.is_some() && M.try_lock().is_none(), "this thread can not take a word that it holds");
+        debug.assert(M.try_lock().is_none(), "and a refused try gives nothing back");
+    }
+    debug.assert(free(), "the end of the view ends the guard");
+    let r = M.with_lock(fn(x: &mut u32) -> u32 {
+        *x = *x + 1;
+        return if M.try_lock().is_none() then *x else 0u32;
+    });
+    debug.assert(r == 2 && free(), "with_lock gives the lock back");
+    return 0;
+}

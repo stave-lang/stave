@@ -436,6 +436,7 @@ pub fn shared_statics(
     let nd = ds.decls();
     let nn = cg.nodes();
 
+    let own = if md.link_mod == NONE then NONE else md.mod_pkg.as_slice()[md.link_mod as usize];
     let mut need_q = col.filled(nd, false);
     for i in 0..nn {
         let fn_n = cg_ext.fn_of(cg, i as% u32);
@@ -443,7 +444,7 @@ pub fn shared_statics(
         let row = ce.used_statics.row(fn_n as usize);
         for k in 0..row.len() {
             let sd = row[k] as usize;
-            if sd < nd && ds.kind.as_slice()[sd] == decls.DK_STATIC && (ds.flags.as_slice()[sd] & decls.F_MUT) == 0 {
+            if sd < nd && ds.kind.as_slice()[sd] == decls.DK_STATIC && (ds.flags.as_slice()[sd] & decls.F_MUT) == 0 && md.mod_pkg.as_slice()[ds.module.as_slice()[sd] as usize] != own {
                 need_q.as_mut_slice()[sd] = true;
             }
         }

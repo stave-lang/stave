@@ -1,0 +1,77 @@
+import runtime.os;
+import runtime.panic;
+import std.bytes;
+
+fn count(r: isize, n: usize) -> isize {
+    if r > 0 && r as% usize > n { panic.trap(panic.KIND_ASSERT, panic.user_site()); }
+    return r;
+}
+
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("syscall: read writes at most n bytes from p, which to lends exclusively") os.read(fd, p, n);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then read wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("syscall: getdents64 writes at most n bytes from p, which to lends exclusively") os.getdents64(fd, p, n);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then getdents64 wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("syscall: readlinkat reads the C string path and writes at most n bytes from p, which to lends exclusively") os.readlinkat(dirfd, path.at() as *const u8, p, n);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then readlinkat wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn write(fd: i32, b: &[u8]) -> isize {
+    return unsafe("b is borrowed for the call") os.write(fd, bytes.addr(b) as *const u8, b.len());
+}
+
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    return unsafe("path is a C string") os.openat(dirfd, path.at() as *const u8, flags, mode);
+}
+
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    return unsafe("st is 144 bytes, borrowed exclusively") os.fstat(fd, st as *mut [u8; 144] as *mut u8);
+}
+
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("old and new are C strings") os.renameat2(olddir, old.at() as *const u8, newdir, new.at() as *const u8, flags);
+}
+
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    return unsafe("path is a C string") os.mkdirat(dirfd, path.at() as *const u8, mode);
+}
+
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("path is a C string") os.unlinkat(dirfd, path.at() as *const u8, flags);
+}
+
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("path is a C string") os.utimensat_now(dirfd, path.at() as *const u8, flags);
+}
+
+pub fn chdir(path: &bytes.CStr) -> isize {
+    return unsafe("path is a C string") os.chdir(path.at() as *const u8);
+}
+
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("name is a C string") os.memfd_create(name.at() as *const u8, flags);
+}
+
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
+    let n = fds.len() / 2;
+    let t = match ts { Option.Some(x) => x as *mut [i64; 2] as usize, Option.None => 0usize };
+    let mut fp = 0usize;
+    if n > 0 { fp = &mut fds[0] as *mut u32 as usize; }
+    return unsafe("fds is n records of 8 bytes, borrowed exclusively; t is 0 or two words") os.ppoll(fp as *mut u8, n, t as *const i64);
+}
+
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
+    match (argv.at(), envp.at()) {
+        (Option.Some(a), Option.Some(e)) => { return unsafe("path is a C string; both lists hold addresses of C strings and end in 0") os.execve(path.at() as *const u8, a as *const usize, e as *const usize); }
+        _ => { return -os.EINVAL; }
+    }
+}

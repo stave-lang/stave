@@ -1,0 +1,15 @@
+//~ STDOUT atomic_words.stdout
+import std.atomic;
+import std.cell;
+import std.io;
+
+static W: atomic.U64s<4> = atomic.U64s::<4>.{ v: cell.UnsafeCell::<[u64; 4]>.new([0; 4]) };
+
+fn main() {
+    W.cells()[3].store(7);
+    let mut w = atomic.U64s::<2>.{ v: cell.UnsafeCell::<[u64; 2]>.new([0; 2]) };
+    w.cells()[0].store(1);
+    w.v.get_mut()[1] = 3;
+    let (a, b, c) = (W.cells()[3].load(), w.cells()[0].load(), w.cells()[1].load());
+    io.print(f"{a} {b} {c}\n");
+}

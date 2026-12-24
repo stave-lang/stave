@@ -239,10 +239,10 @@ src/runtime/panic.stv:1:1: error[E0107]: module `runtime.panic` of package `user
   src/runtime/panic.stv:1:1: this module is never `runtime`'s
   fix: rename the directory or file so the module path does not start with `runtime`: compiler-known items come from the built-in packages only
 === conformance/types/user_std_cell
-src/main.stv:11:44: error[E0211]: `c` cannot be used in a contract: `&Counter` is not `Frozen`: component `*.hits.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+src/main.stv:11:44: error[E0211]: `c` cannot be used in a contract: `&Counter` is not `Frozen`: component `*.hits.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   src/main.stv:11:44: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
-src/main.stv:16:5: error[E1410]: `&Counter` is not `Frozen`: component `*.hits.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+src/main.stv:16:5: error[E1410]: `&Counter` is not `Frozen`: component `*.hits.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   src/main.stv:16:5: `Frozen` required here
   src/main.stv:9:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
@@ -570,13 +570,13 @@ contract_mut_result_wide.stv:4109:41: error[E0211]: `ensures` cannot read `x`: `
   contract_mut_result_wide.stv:4109:7: the result borrows from this parameter
   fix: read the value at entry with `old(..)`, or state the property through `result`
 === conformance/types/contracts_frozen.stv
-contracts_frozen.stv:33:34: error[E0211]: `c` cannot be used in a contract: `&U64` is not `Frozen`: component `*.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+contracts_frozen.stv:33:34: error[E0211]: `c` cannot be used in a contract: `&U64` is not `Frozen`: component `*.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   contracts_frozen.stv:33:34: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
-contracts_frozen.stv:34:47: error[E0211]: `m` cannot be used in a contract: `&Mutex<u32, 1>` is not `Frozen`: component `*.word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+contracts_frozen.stv:34:47: error[E0211]: `m` cannot be used in a contract: `&Mutex<u32, 1>` is not `Frozen`: component `*.word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   contracts_frozen.stv:34:47: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
-contracts_frozen.stv:37:34: error[E0211]: `c` cannot be used in a contract: `&U64` is not `Frozen`: component `*.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+contracts_frozen.stv:37:34: error[E0211]: `c` cannot be used in a contract: `&U64` is not `Frozen`: component `*.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   contracts_frozen.stv:37:34: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
 contracts_frozen.stv:38:36: error[E0211]: `c` cannot be used in a contract: `&Cell<u32>` is not `Frozen`: component `*.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
@@ -585,7 +585,7 @@ contracts_frozen.stv:38:36: error[E0211]: `c` cannot be used in a contract: `&Ce
 contracts_frozen.stv:39:30: error[E0211]: `m` cannot be used in a contract: `&Mixed` is not `Frozen`: component `*.hits.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   contracts_frozen.stv:39:30: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
-contracts_frozen.stv:40:38: error[E0211]: `cs` cannot be used in a contract: `&[Bool]` is not `Frozen`: component `*[_].v.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+contracts_frozen.stv:40:38: error[E0211]: `cs` cannot be used in a contract: `&[Bool]` is not `Frozen`: component `*[_].v.w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   contracts_frozen.stv:40:38: a contract may change this value through a shared reference
   fix: pass the fields the check needs as Copy values or `&` to Frozen data, or move this check into the body with `std.debug.assert`; a generic parameter needs a `Frozen` bound
 contracts_frozen.stv:41:71: error[E0211]: `f` cannot be used in a contract: `fn(u32) -> bool without(lock, io, block)` is not `Frozen`: it is a fn value (its captures are not in its type)
@@ -723,10 +723,10 @@ derived_one_rule.stv:90:9: error[E0505]: a match guard only reads: `y` is bound 
 derived_one_rule.stv:97:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `(Vec<u32>, fn() -> u32)` is not `Frozen`: component `1` has type `fn() -> u32`, a fn value (its captures are not in its type)
   derived_one_rule.stv:97:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-derived_one_rule.stv:111:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `Option<Vec<U32>>` is not `Frozen`: component `Some.0.ptr.*.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+derived_one_rule.stv:111:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `Option<Vec<U32>>` is not `Frozen`: component `Some.0.ptr.*.w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   derived_one_rule.stv:111:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-derived_one_rule.stv:118:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `Two<Vec<u32>, *mut U64>` is not `Frozen`: component `R.0.*.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+derived_one_rule.stv:118:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `Two<Vec<u32>, *mut U64>` is not `Frozen`: component `R.0.*.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   derived_one_rule.stv:118:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
 derived_one_rule.stv:139:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `G<T>` is not `Frozen`: component `a` has type `T`, a generic parameter without a `Frozen` bound
@@ -779,11 +779,11 @@ derived_one_rule.stv:181:5: error[E1410]: `(Vec<u32>, fn() -> u32)` is not `Froz
   derived_one_rule.stv:181:5: `Frozen` required here
   derived_one_rule.stv:21:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-derived_one_rule.stv:183:5: error[E1410]: `Option<Vec<U32>>` is not `Frozen`: component `Some.0.ptr.*.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+derived_one_rule.stv:183:5: error[E1410]: `Option<Vec<U32>>` is not `Frozen`: component `Some.0.ptr.*.w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   derived_one_rule.stv:183:5: `Frozen` required here
   derived_one_rule.stv:21:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-derived_one_rule.stv:184:5: error[E1410]: `Two<Vec<u32>, *mut U64>` is not `Frozen`: component `R.0.*.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+derived_one_rule.stv:184:5: error[E1410]: `Two<Vec<u32>, *mut U64>` is not `Frozen`: component `R.0.*.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   derived_one_rule.stv:184:5: `Frozen` required here
   derived_one_rule.stv:21:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
@@ -1186,11 +1186,11 @@ flat_reject.stv:74:5: error[E1407]: `Cell<u32>` is not `Flat`: component `v` has
   flat_reject.stv:74:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:75:5: error[E1407]: `U32` is not `Flat`: component `v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+flat_reject.stv:75:5: error[E1407]: `U32` is not `Flat`: component `w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_reject.stv:75:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:76:5: error[E1407]: `Mutex<u32, 1>` is not `Flat`: component `word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+flat_reject.stv:76:5: error[E1407]: `Mutex<u32, 1>` is not `Flat`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_reject.stv:76:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
@@ -1291,7 +1291,7 @@ flat_std_reject.stv:34:5: error[E1407]: `Soa<Row>` is not `Flat`: it is a type w
   flat_std_reject.stv:34:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_std_reject.stv:35:5: error[E1407]: `Once<u64, 1>` is not `Flat`: component `state` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+flat_std_reject.stv:35:5: error[E1407]: `Once<u64, 1>` is not `Flat`: component `state.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_std_reject.stv:35:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
   fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
@@ -1349,27 +1349,27 @@ frozen_reject.stv:45:5: error[E1410]: `Cell<u32>` is not `Frozen`: component `v`
   frozen_reject.stv:45:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:46:5: error[E1410]: `U64` is not `Frozen`: component `v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:46:5: error[E1410]: `U64` is not `Frozen`: component `w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:46:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:47:5: error[E1410]: `&U64` is not `Frozen`: component `*.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:47:5: error[E1410]: `&U64` is not `Frozen`: component `*.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:47:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:48:5: error[E1410]: `Mutex<u32, 1>` is not `Frozen`: component `word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:48:5: error[E1410]: `Mutex<u32, 1>` is not `Frozen`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:48:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:49:5: error[E1410]: `Once<u32, 1>` is not `Frozen`: component `state` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:49:5: error[E1410]: `Once<u32, 1>` is not `Frozen`: component `state.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:49:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:50:5: error[E1410]: `Stats` is not `Frozen`: component `hits.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:50:5: error[E1410]: `Stats` is not `Frozen`: component `hits.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:50:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:51:5: error[E1410]: `Shared` is not `Frozen`: component `p.*.hits.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:51:5: error[E1410]: `Shared` is not `Frozen`: component `p.*.hits.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:51:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
@@ -1377,7 +1377,7 @@ frozen_reject.stv:52:5: error[E1410]: `&[Cell<u8>]` is not `Frozen`: component `
   frozen_reject.stv:52:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:53:5: error[E1410]: `Vec<Bool>` is not `Frozen`: component `ptr.*.v.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:53:5: error[E1410]: `Vec<Bool>` is not `Frozen`: component `ptr.*.v.w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:53:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
@@ -1389,7 +1389,7 @@ frozen_reject.stv:55:5: error[E1410]: `fn(u32) -> bool` is not `Frozen`: it is a
   frozen_reject.stv:55:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
-frozen_reject.stv:56:5: error[E1410]: `Option<&Stats>` is not `Frozen`: component `Some.0.*.hits.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+frozen_reject.stv:56:5: error[E1410]: `Option<&Stats>` is not `Frozen`: component `Some.0.*.hits.w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   frozen_reject.stv:56:5: `Frozen` required here
   frozen_reject.stv:33:9: the `Frozen` bound is on this parameter
   fix: pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value

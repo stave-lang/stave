@@ -1,9 +1,14 @@
 import runtime.atomic;
+import runtime.block;
 import runtime.config;
 import runtime.ctx;
+import runtime.futex;
 import runtime.link;
 import runtime.os;
-import runtime.state;
+import runtime.word;
+import std.atomic as shared;
+import std.bytes;
+import std.cell;
 
 extern "stave-intrinsic" {
     fn call_on_host(f: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize;
@@ -11,21 +16,21 @@ extern "stave-intrinsic" {
     fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
 }
 
-pub const BUSY: u32 = 0;
-pub const TAKEN: u32 = 1;
-pub const POISONED: u32 = 2;
 pub const ONCE_POISONED: u32 = ctx.ONCE_POISONED;
 
-pub const DEAD_NO: u32 = 0;
-pub const DEAD_SETTING: u32 = 1;
-pub const DEAD_YES: u32 = 2;
+const DEAD_NO: u32 = 0;
+const DEAD_SETTING: u32 = 1;
+const DEAD_YES: u32 = 2;
+
+const HOOKS_OPEN: u32 = 0;
+const HOOKS_SETTING: u32 = 1;
+const HOOKS_CLOSED: u32 = 2;
 
 pub const READY: u32 = 2;
 
-const FORMATTING: u32 = 1;
-const ENDING: u32 = 2;
 const WAIT_NS: u64 = 1_000_000_000;
 const REPORT_WORDS: usize = config.CTX_PAGE / 8;
+const WORD_MASK: usize = REPORT_WORDS - 1;
 const COPY_TRIES: u32 = 1000;
 
 pub struct Hooks {
@@ -43,327 +48,354 @@ pub struct Hooks {
     pub wake: usize,
 }
 
+pub struct Set {
+    state: word.Word32,
+    ctx: shared.Usize,
+    alloc: shared.Usize,
+    free: shared.Usize,
+    realloc: shared.Usize,
+    map: shared.Usize,
+    panic: shared.Usize,
+    abort: shared.Usize,
+    wait: shared.Usize,
+    wake: shared.Usize,
+}
+
+impl Set {
+    pub unsafe("c-library: every word of k but size, version and ctx is 0 or the host's C fn of the version 1 signature, callable for the whole run, and alloc and free are both 0 or both set")
+    fn keep(&self, k: &Hooks) -> bool {
+        if self.state.cas(HOOKS_OPEN, HOOKS_SETTING) != HOOKS_OPEN { return false; }
+        self.ctx.store(k.ctx);
+        self.alloc.store(k.alloc);
+        self.free.store(k.free);
+        self.realloc.store(k.realloc);
+        self.map.store(k.map);
+        self.panic.store(k.panic);
+        self.abort.store(k.abort);
+        self.wait.store(k.wait);
+        self.wake.store(k.wake);
+        let _ = self.state.swap(HOOKS_CLOSED);
+        return true;
+    }
+
+    pub fn close(&self) {
+        if self.state.load() == HOOKS_CLOSED { return; }
+        while self.state.cas(HOOKS_OPEN, HOOKS_CLOSED) == HOOKS_SETTING {}
+    }
+
+    pub fn ctx(&self) -> usize {
+        return self.ctx.load();
+    }
+
+    pub fn map(&self) -> usize {
+        return self.map.load();
+    }
+
+    pub fn panic(&self) -> usize {
+        return self.panic.load();
+    }
+
+    pub fn abort(&self) -> usize {
+        return self.abort.load();
+    }
+}
+
 pub struct Report {
-    pub n: u64,
-    pub text: [u64; REPORT_WORDS],
+    n: shared.Usize,
+    text: shared.U64s<REPORT_WORDS>,
 }
 
 pub struct Lib {
-    pub hooks: Hooks,
-    pub hooks_state: u32,
-    pub init: u32,
-    pub dead: u32,
-    pub text_lock: u32,
-    pub pool: u64,
-    pub contexts: u64,
-    pub panics: u64,
-    pub dead_n: usize,
-    pub last: [Report; 2],
-    pub dead_text: [u8; config.CTX_PAGE],
+    pub hooks: Set,
+    pub init: shared.U32,
+    dead: shared.U32,
+    text_lock: shared.U32,
+    pub pool: ctx.Pool,
+    panics: shared.U64,
+    last: [Report; 2],
+    dead_text: Report,
 }
 
-static mut LIB: Lib = Lib.{
-    hooks: Hooks.{ size: 0, version: 0, ctx: 0, alloc: 0, free: 0, realloc: 0, map: 0, unmap: 0, panic: 0, abort: 0, wait: 0, wake: 0 },
-    hooks_state: 0,
-    init: 0,
-    dead: 0,
-    text_lock: 0,
-    pool: 0,
-    contexts: 0,
-    panics: 0,
-    dead_n: 0,
-    last: [Report.{ n: 0, text: [0; REPORT_WORDS] }, Report.{ n: 0, text: [0; REPORT_WORDS] }],
-    dead_text: [0; config.CTX_PAGE],
+pub static LIB: Lib = Lib.{
+    hooks: Set.{ state: word.Word32.{ v: cell.UnsafeCell::<u32>.new(HOOKS_OPEN) }, ctx: shared.Usize.new(0), alloc: shared.Usize.new(0), free: shared.Usize.new(0), realloc: shared.Usize.new(0), map: shared.Usize.new(0), panic: shared.Usize.new(0), abort: shared.Usize.new(0), wait: shared.Usize.new(0), wake: shared.Usize.new(0) },
+    init: shared.U32.new(0),
+    dead: shared.U32.new(0),
+    text_lock: shared.U32.new(0),
+    pool: ctx.NO_POOL,
+    panics: shared.U64.new(0),
+    last: [
+        Report.{ n: shared.Usize.new(0), text: shared.U64s::<REPORT_WORDS>.{ v: cell.UnsafeCell::<[u64; REPORT_WORDS]>.new([0; REPORT_WORDS]) } },
+        Report.{ n: shared.Usize.new(0), text: shared.U64s::<REPORT_WORDS>.{ v: cell.UnsafeCell::<[u64; REPORT_WORDS]>.new([0; REPORT_WORDS]) } },
+    ],
+    dead_text: Report.{ n: shared.Usize.new(0), text: shared.U64s::<REPORT_WORDS>.{ v: cell.UnsafeCell::<[u64; REPORT_WORDS]>.new([0; REPORT_WORDS]) } },
 };
 
 const DEAD_HEAD: &str = "panic: Poisoned at <unknown>:0:0 in <unknown> (no thread)\nthe library is unusable since an earlier panic:\n";
 
-pub fn get() -> *mut Lib {
-    return unsafe("only the address is taken; callers follow the rules of each field") &mut LIB as *mut Lib;
-}
+impl Report {
+    fn at(&self) -> usize {
+        return self.text.v.get() as usize;
+    }
 
-pub fn words(s: &str) -> (usize, usize) {
-    let p = &s as *const &str as usize;
-    return unsafe("a &str is two words: data address, byte length") (*(p as *const usize), *((p +% 8) as *const usize));
+    fn word(&self, i: usize) -> &shared.U64 from self {
+        return &self.text.cells()[i & WORD_MASK];
+    }
+
+    fn put(&self, start: usize, text: &[u8]) -> usize {
+        let mut k = start;
+        let mut at = ((k & 7) as u64) *% 8;
+        let mut w = if at == 0 then 0u64 else self.word(k >> 3).load() & ((1u64 <<% at) -% 1);
+        for b in text {
+            if k >= config.CTX_PAGE { break; }
+            w = w | ((*b as u64) <<% at);
+            k = k +% 1;
+            at = at +% 8;
+            if at == 64 {
+                self.word((k -% 1) >> 3).store(w);
+                w = 0;
+                at = 0;
+            }
+        }
+        if at != 0 { self.word(k >> 3).store(w); }
+        return k;
+    }
 }
 
 pub fn is_dead() -> bool {
-    let l = get();
-    return unsafe("dead is a 4-byte aligned word of LIB") atomic.load_u32(&(*l).dead as *const u32) != DEAD_NO;
-}
-
-fn counter() -> *mut u64 {
-    let l = get();
-    return unsafe("only the field address is taken") &mut (*l).panics as *mut u64;
+    return LIB.dead.load() != DEAD_NO;
 }
 
 pub fn panics() -> u64 {
-    return unsafe("the counter is an 8-byte aligned word of LIB") atomic.load_u64(counter() as *const u64);
+    return LIB.panics.load();
 }
 
-fn report_of(count: u64) -> *mut Report {
-    let l = get();
-    let a = unsafe("only the field address is taken") &mut (*l).last as *mut [Report; 2] as usize;
-    return (a +% (count & 1) as usize *% size_of::<Report>()) as *mut Report;
+fn report_of(count: u64) -> &Report {
+    return &LIB.last[(count & 1) as usize];
 }
 
 pub fn last_len() -> usize {
-    return unsafe("n is an 8-byte aligned word of LIB") atomic.load_u64(&(*report_of(panics())).n as *const u64) as usize;
-}
-
-fn text_of(r: *mut Report) -> usize {
-    return unsafe("only the field address is taken") &(*r).text as *const [u64; REPORT_WORDS] as usize;
+    return report_of(panics()).n.load();
 }
 
 pub fn last_text() -> usize {
-    return text_of(report_of(panics()));
+    return report_of(panics()).at();
 }
 
-fn lock_text() {
-    let l = get();
-    let w = unsafe("only the field address is taken") &mut (*l).text_lock as *mut u32;
-    while unsafe("w is a 4-byte aligned word of LIB") atomic.swap_u32(w, 1) != 0 {}
-}
-
-fn unlock_text() {
-    let l = get();
-    let was = unsafe("text_lock is a 4-byte aligned word of LIB, held by this thread") atomic.swap_u32(&mut (*l).text_lock as *mut u32, 0);
-}
-
-pub unsafe("p..p+n is readable, and n is at most CTX_PAGE")
-fn record(p: usize, n: usize) {
-    lock_text();
+pub fn record(text: &[u8]) {
+    while LIB.text_lock.swap(1) != 0 {}
     let next = panics() +% 1;
     let r = report_of(next);
-    let t = text_of(r);
-    unsafe("this thread holds text_lock, so nothing else writes r, which is not the report the counter names; its words are accessed only through atomics; p..p+n is readable and fits the text (this fn's obligation)") {
-        let mut was = atomic.swap_u64(&mut (*r).n as *mut u64, n as u64);
-        let mut k: usize = 0;
-        while k < n {
-            let mut w: u64 = 0;
-            let mut j: usize = 0;
-            while j < 8 && k +% j < n {
-                w = w | ((*((p +% k +% j) as *const u8) as u64) <<% ((j as u64) *% 8));
-                j = j +% 1;
-            }
-            was = atomic.swap_u64((t +% k) as *mut u64, w);
-            k = k +% 8;
-        }
-        was = atomic.swap_u64(counter(), next);
-    }
-    unlock_text();
+    r.n.store(r.put(0, text));
+    LIB.panics.store(next);
+    LIB.text_lock.store(0);
 }
 
-unsafe("start..end is writable") fn wipe(start: usize, end: usize) {
-    let mut p = start;
-    while p < end {
-        unsafe("start <= p < end (this fn's obligation)") { *(p as *mut u8) = 0; }
-        p = p +% 1;
-    }
-}
-
-pub unsafe("buf..buf+cap is writable")
-fn copy_last(buf: usize, cap: usize) -> usize {
+pub fn copy_last(buf: &mut [u8]) -> usize {
     let mut tries = COPY_TRIES;
     let mut written: usize = 0;
     while tries != 0 {
         let count = panics();
         if count == 0 { return 0; }
         let r = report_of(count);
-        let t = text_of(r);
-        let n = unsafe("n is an 8-byte aligned word of LIB") atomic.load_u64(&(*r).n as *const u64) as usize;
-        let m = if n < cap then n else cap;
+        let n = r.n.load();
         let mut w: u64 = 0;
         let mut k: usize = 0;
-        while k < m {
-            unsafe("k < m, at most the length of a report and cap: the word is inside the text, the byte inside buf (this fn's obligation)") {
-                if k & 7 == 0 { w = atomic.load_u64((t +% k) as *const u64); }
-                *((buf +% k) as *mut u8) = w as% u8;
-            }
+        for b in &mut *buf {
+            if k >= n && k >= written { break; }
+            if k & 7 == 0 { w = r.word(k >> 3).load(); }
+            *b = if k < n then w as% u8 else 0;
             w = w >> 8;
             k = k +% 1;
         }
-        if m > written { written = m; }
-        if panics() == count {
-            unsafe("m <= written <= cap (this fn's obligation)") { wipe(buf +% m, buf +% written); }
-            return n;
-        }
+        written = k;
+        if panics() == count { return n; }
         tries = tries -% 1;
     }
-    unsafe("written <= cap (this fn's obligation)") { wipe(buf, buf +% written); }
+    let mut k: usize = 0;
+    for b in &mut *buf {
+        if k >= written { break; }
+        *b = 0;
+        k = k +% 1;
+    }
     return 0;
 }
 
-unsafe("p..p+n is readable") fn die(p: usize, n: usize) {
-    let l = get();
-    let w = unsafe("only the field address is taken") &mut (*l).dead as *mut u32;
-    if unsafe("w is a 4-byte aligned word of LIB") atomic.cas_u32(w, DEAD_NO, DEAD_SETTING) != DEAD_NO { return; }
-    let (hp, hn) = words(DEAD_HEAD);
-    let room = config.CTX_PAGE -% hn;
-    let m = if n < room then n else room;
-    unsafe("only the thread that moved dead from 0 writes dead_text and dead_n, and others read them after dead is 2; the head and m bytes fit; p..p+n is readable (this fn's obligation)") {
-        let t = &mut (*l).dead_text as *mut [u8; config.CTX_PAGE] as usize;
-        ctx.put(t, hp, hn);
-        ctx.put(t +% hn, p, m);
-        (*l).dead_n = hn +% m;
-        let was = atomic.swap_u32(w, DEAD_YES);
-    }
+fn die(text: &[u8]) {
+    if LIB.dead.compare_exchange(DEAD_NO, DEAD_SETTING).is_err() { return; }
+    let h = bytes.of_str(DEAD_HEAD);
+    LIB.dead_text.n.store(LIB.dead_text.put(LIB.dead_text.put(0, h), text));
+    LIB.dead.store(DEAD_YES);
+}
+
+pub fn dead_text() -> Option<&[u8]> {
+    if !is_dead() { return Option.None; }
+    while LIB.dead.load() != DEAD_YES {}
+    let w: [usize; 2] = [LIB.dead_text.at(), LIB.dead_text.n.load()];
+    return Option.Some(unsafe("c-library: w is the slice of the text of the dead library, which die wrote once before it stored DEAD_YES, and which nothing writes again") *(&w as *const [usize; 2] as *const &[u8]));
 }
 
 pub fn report(kind: u32) {
-    let c = state.ctx();
-    let s = unsafe("c is this call's context") (*c).in_report;
-    if s == ENDING { os.abort(); }
-    if s == FORMATTING {
-        unsafe("c is this call's context") { (*c).held_lost = (*c).held_lost +% 1; }
+    let c = ctx.here();
+    let s = c.phase();
+    if s == ctx.ENDING { os.abort(); }
+    if s == ctx.FORMATTING {
+        c.held.lose();
         fail();
     }
-    unsafe("c is this call's context") {
-        (*c).in_report = FORMATTING;
-        (*c).kind = kind;
-    }
+    c.open(kind);
 }
 
-pub unsafe("p..p+n is readable")
-fn append(p: *const u8, n: usize) {
-    unsafe("the context is this call's; p..p+n is a buffer of the report stack, readable (this fn's obligation)") { ctx.append(state.ctx(), p, n); }
+pub fn write(text: &[u8]) {
+    ctx.here().append(text);
 }
 
 pub fn fail() -> never {
-    let c = state.ctx();
-    let l = get();
-    unsafe("c is this call's context, which this fn leaves; its text and its held cells are written by nothing else; hooks is written once, before the first export") {
-        (*c).in_report = ENDING;
-        let p = ctx.text(c);
-        let n = ctx.text_len(c);
-        let held = (*c).held_n;
-        if (*c).rt_depth != 0 || (*c).held_lost != 0 { die(p, n); }
-        record(p, n);
-        let mut k: u32 = 0;
-        while k != held {
-            let w = ctx.poison(c, k);
-            if (w as usize) != 0 { wake_all(w); }
-            k = k +% 1;
-        }
-        if link.writes_stderr() { os.write_report(p as *const u8, n); }
-        let hook = (*l).hooks.panic;
-        if hook != 0 { let r = call_on_host(hook, (*l).hooks.ctx, p, n, (*c).kind as usize, 0); }
-        if link.panic_aborts() { stop(p, n); } else if hook == 0 { stop(p, n); }
-        lib_resume(c as usize);
-    }
+    let c = ctx.here();
+    c.end();
+    let cells = c.text();
+    let text = unsafe("c-library: a Cell<u8> is its byte; append writes the text only while a report is open, and this fn has ended the report, opens none and never returns") *(&cells as *const &[cell.Cell<u8>] as *const &[u8]);
+    if c.broken() { die(text); }
+    record(text);
+    c.held.poison(fn(w: &word.Word32) { wake_all(w); });
+    show(text);
+    let hook = LIB.hooks.panic.load();
+    if hook != 0 { let r = unsafe("c-call: hook is the host's C fn of the version 1 signature, and text lives through the call") call_on_host(hook, LIB.hooks.ctx.load(), bytes.addr(text), text.len(), c.kind() as usize, 0); }
+    if link.panic_aborts() { stop(text); } else if hook == 0 { stop(text); }
+    c.clear();
+    unsafe("c-library: the call of this context has failed, and no code of it runs again") { lib_resume(block.raw() as usize); }
     loop {}
 }
 
-unsafe("p..p+n is readable") fn stop(p: usize, n: usize) -> never {
-    let l = get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.abort;
-    if hook != 0 {
-        let r = unsafe("hook is the host's C fn of the version 1 signature") call_on_host(hook, (*l).hooks.ctx, 0, 0, 0, 0);
+fn stop(text: &[u8]) -> never {
+    let hook = LIB.hooks.abort.load();
+    if hook != 0 { let r = unsafe("c-call: hook is the host's C fn of the version 1 signature") call_on_host(hook, LIB.hooks.ctx.load(), 0, 0, 0, 0); }
+    end(text);
+}
+
+pub fn show(text: &[u8]) {
+    if link.writes_stderr() {
+        os.write_report(text);
     }
-    unsafe("p..p+n is readable (this fn's obligation)") { os.abort_with(p as *const u8, n); }
+}
+
+pub fn end(text: &[u8]) -> never {
+    os.abort_with(text);
 }
 
 pub fn allocates() -> bool {
-    let l = get();
-    return unsafe("hooks is written once, before the first export") (*l).hooks.alloc != 0;
+    return LIB.hooks.alloc.load() != 0;
 }
 
 pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
-    let l = get();
-    return unsafe("hooks is written once, before the first export; alloc is the host's C fn of the version 1 signature") call_on_host((*l).hooks.alloc, (*l).hooks.ctx, size, alignment, 0, 0) as *mut u8;
+    let hook = LIB.hooks.alloc.load();
+    if hook == 0 { return 0usize as *mut u8; }
+    return unsafe("c-call: hook is the host's C fn of the version 1 signature") call_on_host(hook, LIB.hooks.ctx.load(), size, alignment, 0, 0) as *mut u8;
 }
 
-pub unsafe("p came from alloc or realloc with this size and alignment and is not used afterwards")
+pub unsafe("c-library: p came from alloc or realloc with this size and alignment and is not used afterwards")
 fn free(p: *mut u8, size: usize, alignment: usize) {
-    let l = get();
-    let r = unsafe("hooks is written once, before the first export; p, size and alignment are a block of the host's alloc (this fn's obligation)") call_on_host((*l).hooks.free, (*l).hooks.ctx, p as usize, size, alignment, 0);
+    let r = unsafe("c-call: p, size and alignment are a block of the host's alloc (this fn's obligation), so alloc is set, and with it free, a C fn of the version 1 signature") call_on_host(LIB.hooks.free.load(), LIB.hooks.ctx.load(), p as usize, size, alignment, 0);
 }
 
-pub unsafe("p came from alloc or realloc with old_size and alignment; on a non-null return only the result is used")
+pub unsafe("c-library: p came from alloc or realloc with old_size and alignment; on a non-null return only the result is used")
 fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
-    let l = get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.realloc;
+    let hook = LIB.hooks.realloc.load();
     if hook != 0 {
-        return unsafe("p, old_size and alignment are a block of the host's alloc (this fn's obligation)") call_on_host(hook, (*l).hooks.ctx, p as usize, old_size, alignment, new_size) as *mut u8;
+        return unsafe("c-call: hook is the host's C fn of the version 1 signature, and p, old_size and alignment are a block of its alloc (this fn's obligation)") call_on_host(hook, LIB.hooks.ctx.load(), p as usize, old_size, alignment, new_size) as *mut u8;
     }
     let q = alloc(new_size, alignment);
     if (q as usize) == 0 { return q; }
-    unsafe("p and q are distinct live blocks of at least the smaller size; p is not used afterwards") {
+    unsafe("c-library: p and q are distinct live blocks of at least the smaller size; p is not used afterwards") {
         copy_bytes(q, p as *const u8, if old_size < new_size then old_size else new_size);
         free(p, old_size, alignment);
     }
     return q;
 }
 
-pub unsafe("w is a 4-byte aligned lock word (initially 0) that outlives every holder and waiter")
-fn lock(w: *mut u32) -> bool {
-    let mut c = unsafe("w is a lock word (this fn's obligation)") atomic.cas_u32(w, 0, 1);
+pub view struct Held {
+    w: &word.Word32,
+    here: [*const u8; 0],
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        unlock(self.w);
+    }
+}
+
+pub trait Refuse {
+    fn refuse(self) -> never;
+}
+
+pub fn lock<P: Refuse>(w: &word.Word32, p: P) -> Held from w {
+    let mut c = w.cas(0, 1);
     while c != 0 {
-        if c == ctx.MUTEX_POISONED { return false; }
-        if c == 2 || unsafe("w is a lock word (this fn's obligation)") atomic.cas_u32(w, 1, 2) != 0 {
-            if unsafe("w is a lock word that outlives every waiter (this fn's obligation)") sleep(w, 2) { return false; }
+        if c == ctx.MUTEX_POISONED { p.refuse(); }
+        if c == 2 || w.cas(1, 2) != 0 {
+            if sleep(w, 2) { p.refuse(); }
         }
-        c = unsafe("w is a lock word (this fn's obligation)") atomic.cas_u32(w, 0, 2);
+        c = w.cas(0, 2);
     }
-    unsafe("this call has just taken w") { ctx.hold(state.ctx(), w, false); }
-    return true;
+    unsafe("lock: this call has just taken the mutex whose word is w; the Held made next borrows w until its drop gives w to release, a view can not be forgotten, and no container that takes a view skips its drop") { ctx.here().held.hold(w, false); }
+    return Held.{ w: w, here: [] };
 }
 
-pub unsafe("w is a 4-byte aligned lock word that outlives every holder and waiter")
-fn try_lock(w: *mut u32) -> u32 {
-    if unsafe("w is a lock word (this fn's obligation)") atomic.try_lock(w) {
-        unsafe("this call has just taken w") { ctx.hold(state.ctx(), w, false); }
-        return TAKEN;
-    }
-    let s = unsafe("w is a lock word (this fn's obligation)") atomic.load_u32(w as *const u32);
-    return if s == ctx.MUTEX_POISONED then POISONED else BUSY;
+pub fn try_lock(w: &word.Word32) -> Option<Held> from w {
+    if !atomic.try_lock_word(w) { return Option.None; }
+    unsafe("lock: this call has just taken the mutex whose word is w; the Held made next borrows w until its drop gives w to release, a view can not be forgotten, and no container that takes a view skips its drop") { ctx.here().held.hold(w, false); }
+    return Option.Some(Held.{ w: w, here: [] });
 }
 
-pub unsafe("w is a lock word held by this call")
-fn unlock(w: *mut u32) {
-    let l = get();
-    unsafe("this call holds w (this fn's obligation); hooks is written once, before the first export") {
-        ctx.release(state.ctx(), w);
-        let hook = (*l).hooks.wake;
-        if hook == 0 {
-            state.deepen(1);
-            atomic.unlock(w);
-            return;
-        }
-        if atomic.swap_u32(w, 0) == 2 { let r = call_on_host(hook, (*l).hooks.ctx, w as usize, 1, 0, 0); }
+pub fn is_poisoned(w: &word.Word32) -> bool {
+    return w.load() == ctx.MUTEX_POISONED;
+}
+
+fn unlock(w: &word.Word32) {
+    ctx.here().held.release(w);
+    if LIB.hooks.wake.load() == 0 {
+        block.deepen(1);
+        atomic.unlock_word(w);
+    } else if w.swap(0) == 2 {
+        wake(w, 1);
     }
 }
 
-pub unsafe("w is the state word of a Once that this call moved from 0 to 1")
-fn once_begin(w: *mut u32) {
-    unsafe("this call has just taken w") { ctx.hold(state.ctx(), w, true); }
+pub view struct Running {
+    w: &word.Word32,
+    here: [*const u8; 0],
 }
 
-pub unsafe("w is the word this call gave to once_begin last")
-fn once_end(w: *mut u32) {
-    unsafe("this call holds w (this fn's obligation)") { ctx.release(state.ctx(), w); }
+impl Drop for Running {
+    fn drop(&mut self) {
+        ctx.here().held.release(self.w);
+    }
 }
 
-pub unsafe("w is a 4-byte aligned word that outlives every waiter")
-fn sleep(w: *mut u32, expected: u32) -> bool {
-    let l = get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.wait;
+pub fn once_begin(w: &word.Word32) -> Option<Running> from w {
+    if w.cas(0, 1) != 0 { return Option.None; }
+    unsafe("lock: this call has just taken the once whose word is w; the Running made next borrows w until its drop gives w to release, a view can not be forgotten, and no container that takes a view skips its drop") { ctx.here().held.hold(w, true); }
+    return Option.Some(Running.{ w: w, here: [] });
+}
+
+pub fn sleep(w: &word.Word32, expected: u32) -> bool {
+    let hook = LIB.hooks.wait.load();
     if hook != 0 {
-        let r = unsafe("w outlives every waiter (this fn's obligation)") call_on_host(hook, (*l).hooks.ctx, w as usize, expected as usize, WAIT_NS as usize, 0);
+        let r = unsafe("c-call: hook is the host's C fn of the version 1 signature, and w is a live word") call_on_host(hook, LIB.hooks.ctx.load(), w.addr(), expected as usize, WAIT_NS as usize, 0);
     } else {
-        let ts: [u64; 2] = [WAIT_NS / 1_000_000_000, WAIT_NS % 1_000_000_000];
-        let r = unsafe("w outlives every waiter (this fn's obligation); ts is a timespec, a local") os.futex(w, os.FUTEX_WAIT | os.FUTEX_PRIVATE, expected, &ts as *const [u64; 2] as usize, 0, 0);
+        futex.wait_until(w, expected, &[WAIT_NS / 1_000_000_000, WAIT_NS % 1_000_000_000]);
     }
     return is_dead();
 }
 
-pub unsafe("w is a 4-byte aligned word that outlives every waiter")
-fn wake_all(w: *mut u32) {
-    let l = get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.wake;
+pub fn wake_all(w: &word.Word32) {
+    wake(w, 0x7FFF_FFFF);
+}
+
+fn wake(w: &word.Word32, n: u32) {
+    let hook = LIB.hooks.wake.load();
     if hook != 0 {
-        let r = unsafe("w outlives every waiter (this fn's obligation)") call_on_host(hook, (*l).hooks.ctx, w as usize, 0x7FFF_FFFF, 0, 0);
+        let r = unsafe("c-call: hook is the host's C fn of the version 1 signature, and the host uses the address of w only as the key of its waiters: w may be gone already") call_on_host(hook, LIB.hooks.ctx.load(), w.addr(), n as usize, 0, 0);
     } else {
-        let r = unsafe("w is a valid futex word (this fn's obligation)") os.futex(w, os.FUTEX_WAKE | os.FUTEX_PRIVATE, 0x7FFF_FFFF, 0, 0, 0);
+        futex.wake(w, n);
     }
 }

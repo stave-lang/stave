@@ -27,6 +27,44 @@ bytes_neg.stv:33:5: error[E0501]: cannot drop `big`: it has a live `&mut` borrow
 bytes_neg.stv:41:5: error[E0513]: cannot write into `r`: the value borrows from origins `r` does not have
   bytes_neg.stv:41:5: write here
   fix: write a value that borrows only from the origins of `r`, or add the origin to the `from` clause that created `r`
+=== conformance/borrow/cell_neg.stv
+cell_neg.stv:11:5: error[E0501]: cannot borrow `c`: it has a live `&mut` borrow
+  cell_neg.stv:11:5: borrow here
+  cell_neg.stv:10:13: `&mut` borrow of `c.v` created here
+  cell_neg.stv:12:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+cell_neg.stv:16:11: error[E0417]: `static` of type `Cell<u32>`, which is not `Sync`
+  cell_neg.stv:16:11: `static` type
+  fix: wrap the value in a `Sync` type such as `atomic.U64`, `sync.Mutex<Cell<u32>, R>`, or `sync.Once<Cell<u32>, R>` (R: the lock rank)
+cell_neg.stv:28:13: error[E0504]: cannot move captured `g` out of a closure: closures capture by reference
+  cell_neg.stv:28:13: moved here
+  cell_neg.stv:27:32: captured by reference by this closure
+  fix: use `&g` inside the closure, or take the value out with `mem.replace(&mut g, other)` (`import std.mem;`)
+cell_neg.stv:39:13: error[E0501]: cannot move `m`: it has a live `&` borrow
+  cell_neg.stv:39:13: move here
+  cell_neg.stv:37:17: `&` borrow of `m` created here
+  cell_neg.stv:40:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+cell_neg.stv:45:12: error[E0413]: static `N2` has reference or view type `Mutex<Option<MutexGuard<u64, 1>>, 2>`
+  cell_neg.stv:45:12: borrowed type in a static
+  fix: give `N2` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+cell_neg.stv:45:12: error[E0414]: `Option<MutexGuard<u64, 1>>` is a view, and `std.sync.Mutex` does not accept views: its parameter `T` has no `view` bound
+  cell_neg.stv:45:12: view type argument
+  <ROOT>/std/sync.stv:LL:CC: `T` declared here
+  fix: keep `Option<MutexGuard<u64, 1>>` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value
+cell_neg.stv:45:110: error[E0414]: `Option<MutexGuard<u64, 1>>` is a view, and the impl of `std.sync.Mutex` used here does not accept views: its parameter `T` has no `view` bound
+  cell_neg.stv:45:110: view type argument
+  <ROOT>/std/sync.stv:LL:CC: `T` declared here
+  fix: pass an owned type for `T`: this impl of `std.sync.Mutex` applies to no view
+cell_neg.stv:51:20: error[E0414]: `Option<MutexGuard<u64, 1>>` is a view, and the impl of `std.sync.Mutex` used here does not accept views: its parameter `T` has no `view` bound
+  cell_neg.stv:51:20: view type argument
+  <ROOT>/std/sync.stv:LL:CC: `T` declared here
+  fix: pass an owned type for `T`: this impl of `std.sync.Mutex` applies to no view
+cell_neg.stv:59:5: error[E0501]: cannot borrow `w`: it has a live `&mut` borrow
+  cell_neg.stv:59:5: borrow here
+  cell_neg.stv:58:13: `&mut` borrow of `w.v` created here
+  cell_neg.stv:60:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
 === conformance/borrow/containers_neg.stv
 containers_neg.stv:10:27: error[E0501]: cannot borrow mutably `a`: it has a live `&` borrow
   containers_neg.stv:10:27: borrow mutably here
@@ -2049,25 +2087,25 @@ neg_e0504_static.stv:67:24: error[E0504]: cannot move `S` out of a `static`: its
   neg_e0504_static.stv:67:24: moved here
   fix: borrow it instead (`&S`): a `static` is never moved from
 === conformance/borrow/neg_e0505_guard_binding.stv
-neg_e0505_guard_binding.stv:30:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:30:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:30:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-neg_e0505_guard_binding.stv:40:13: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:40:13: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:40:13: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-neg_e0505_guard_binding.stv:47:13: error[E0505]: a match guard only reads: `n` is bound by value before the guard runs, and `U64` is not `Frozen`: component `v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:47:13: error[E0505]: a match guard only reads: `n` is bound by value before the guard runs, and `U64` is not `Frozen`: component `w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:47:13: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-neg_e0505_guard_binding.stv:55:15: error[E0505]: a match guard only reads: `a` is bound by value before the guard runs, and `U64` is not `Frozen`: component `v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:55:15: error[E0505]: a match guard only reads: `a` is bound by value before the guard runs, and `U64` is not `Frozen`: component `w.v` has type `UnsafeCell<u64>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:55:15: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
 neg_e0505_guard_binding.stv:65:13: error[E0505]: a match guard only reads: `a` is bound by value before the guard runs, and `T` is not `Frozen`: it is a generic parameter without a `Frozen` bound
   neg_e0505_guard_binding.stv:65:13: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-neg_e0505_guard_binding.stv:73:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:73:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `Mutex<u32, 1>` is not `Frozen`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:73:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
-neg_e0505_guard_binding.stv:81:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `&mut Mutex<u32, 1>` is not `Frozen`: component `*.word` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+neg_e0505_guard_binding.stv:81:9: error[E0505]: a match guard only reads: `m` is bound by value before the guard runs, and `&mut Mutex<u32, 1>` is not `Frozen`: component `*.word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   neg_e0505_guard_binding.stv:81:9: bound by value in an arm with a guard
   fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
 neg_e0505_guard_binding.stv:88:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `Cb` is not `Frozen`: component `f` has type `fn() -> u32`, a fn value (its captures are not in its type)
@@ -3808,6 +3846,78 @@ slots_neg.stv:172:16: error[E0502]: use of moved value `c`
   slots_neg.stv:172:16: used here after the move
   slots_neg.stv:170:17: `c` moved here
   fix: use `c` before it is moved, or pass a reference (`&c`) instead of moving it
+=== conformance/borrow/sync_neg.stv
+sync_neg.stv:13:5: error[E0501]: cannot drop `o`: it has a live `&` borrow
+  sync_neg.stv:13:5: drop here
+  sync_neg.stv:12:25: `&` borrow of `o` created here
+  sync_neg.stv:14:13: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:20:9: error[E0501]: cannot move `o`: it has a live `&` borrow
+  sync_neg.stv:20:9: move here
+  sync_neg.stv:19:13: `&` borrow of `o` created here
+  sync_neg.stv:21:9: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:26:15: error[E0417]: `static` of type `Once<Cell<u64>, 1>`, which is not `Sync`
+  sync_neg.stv:26:15: `static` type
+  fix: wrap the value in a `Sync` type such as `atomic.U64`, `sync.Mutex<Once<Cell<u64>, 1>, R>`, or `sync.Once<Once<Cell<u64>, 1>, R>` (R: the lock rank)
+sync_neg.stv:28:18: error[E0417]: `static` of type `Mutex<*mut u64, 1>`, which is not `Sync`
+  sync_neg.stv:28:18: `static` type
+  fix: wrap the value in a `Sync` type such as `atomic.U64`, `sync.Mutex<Mutex<*mut u64, 1>, R>`, or `sync.Once<Mutex<*mut u64, 1>, R>` (R: the lock rank)
+sync_neg.stv:34:13: error[E0501]: cannot borrow `g`: it has a live `&mut` borrow
+  sync_neg.stv:34:13: borrow here
+  sync_neg.stv:33:13: `&mut` borrow of `g` created here
+  sync_neg.stv:36:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:34:13: error[E0501]: cannot borrow mutably `g`: it has a live `&mut` borrow
+  sync_neg.stv:34:13: borrow mutably here
+  sync_neg.stv:33:13: `&mut` borrow of `g` created here
+  sync_neg.stv:36:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:45:6: error[E0501]: cannot borrow mutably `g`: it has a live `&` borrow
+  sync_neg.stv:45:6: borrow mutably here
+  sync_neg.stv:44:13: `&` borrow of `g` created here
+  sync_neg.stv:46:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:56:12: error[E0501]: cannot borrow mutably `a`: it has a live `&mut` borrow
+  sync_neg.stv:56:12: borrow mutably here
+  sync_neg.stv:53:36: `&mut` borrow of `a` created here
+  sync_neg.stv:53:36: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+sync_neg.stv:69:9: error[E0502]: use of moved value `b`
+  sync_neg.stv:69:9: used here after the move
+  sync_neg.stv:68:24: `b` moved here
+  fix: use `b` before it is moved, or pass a reference (`&b`) instead of moving it
+sync_neg.stv:79:13: error[E0504]: cannot move captured `g` out of a closure: closures capture by reference
+  sync_neg.stv:79:13: moved here
+  sync_neg.stv:78:32: captured by reference by this closure
+  fix: use `&g` inside the closure, or take the value out with `mem.replace(&mut g, other)` (`import std.mem;`)
+sync_neg.stv:90:13: error[E0501]: cannot move `m`: it has a live `&` borrow
+  sync_neg.stv:90:13: move here
+  sync_neg.stv:88:17: `&` borrow of `m` created here
+  sync_neg.stv:91:5: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+=== conformance/borrow/thread_handle_once.stv
+thread_handle_once.stv:51:5: error[E0502]: use of moved value `h`
+  thread_handle_once.stv:51:5: used here after the move
+  thread_handle_once.stv:50:5: `h` moved here
+  fix: use `h` before it is moved, or pass a reference (`&h`) instead of moving it
+thread_handle_once.stv:57:5: error[E0502]: use of moved value `idle`
+  thread_handle_once.stv:57:5: used here after the move
+  thread_handle_once.stv:56:13: `idle` moved here
+  fix: use `idle` before it is moved, or pass a reference (`&idle`) instead of moving it
+thread_handle_once.stv:64:13: error[E0502]: use of moved value `idle`
+  thread_handle_once.stv:64:13: used here after the move
+  thread_handle_once.stv:63:13: `idle` moved here
+  fix: use `idle` before it is moved, or pass a reference (`&idle`) instead of moving it
+thread_handle_once.stv:70:5: error[E0501]: cannot move `idle`: it has a live `&` borrow
+  thread_handle_once.stv:70:5: move here
+  thread_handle_once.stv:69:14: `&` borrow of `idle` created here
+  thread_handle_once.stv:71:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+thread_handle_once.stv:77:9: error[E0502]: use of moved value `h`
+  thread_handle_once.stv:77:9: used here after the move
+  thread_handle_once.stv:77:9: `h` moved here
+  fix: use `h` before it is moved, or pass a reference (`&h`) instead of moving it
 === conformance/borrow/threads_e0501_join.stv
 threads_e0501_join.stv:8:68: error[E0501]: cannot borrow mutably `x`: it has a live `&mut` borrow
   threads_e0501_join.stv:8:68: borrow mutably here

@@ -1,0 +1,109 @@
+import std.node;
+
+const WENT_THROUGH: u64 = 1;
+const PAST_THE_END: u64 = 2;
+
+fn leaf(n: usize) -> node.Node<u32, u64> {
+    let mut l = node.Node::<u32, u64>.try_new(true);
+    for i in 0..n { l.put(i, i as% u32, i as u64); }
+    return l;
+}
+
+fn inner() -> node.Node<u32, u64> { return node.Node::<u32, u64>.try_new(false); }
+
+fn none() -> node.Node<u32, u64> { return node.Node::<u32, u64>.none(); }
+
+fn two(a: usize, b: usize) -> node.Node<u32, u64> {
+    let mut n = leaf(3);
+    n.raise(inner());
+    n.split_kid(0, 1, leaf(0));
+    *n.kid_mut(0) = leaf(a);
+    *n.kid_mut(1) = leaf(b);
+    return n;
+}
+
+fn high(l: node.Node<u32, u64>, r: node.Node<u32, u64>) -> node.Node<u32, u64> {
+    let mut n = two(1, 1);
+    *n.kid_mut(0) = l;
+    *n.kid_mut(1) = r;
+    return n;
+}
+
+fn wide() -> node.Node<u32, u64> {
+    let mut n = leaf(3);
+    n.raise(inner());
+    for _ in 0usize..11 {
+        n.split_kid(0, 1, leaf(0));
+        *n.kid_mut(0) = leaf(3);
+    }
+    return n;
+}
+
+pub extern "C" fn nl_misuse(id: u32) -> u64 {
+    let mut n = two(4, 4);
+    match id {
+        0 => {
+            let mut m = inner();
+            m.put(0, 1, 2);
+        }
+        1 => {
+            let mut m = none();
+            m.put(0, 1, 2);
+        }
+        2 => { leaf(1).put(2, 1, 2); }
+        3 => { leaf(11).put(0, 1, 2); }
+        4 => { let _ = n.cut(0); }
+        5 => { let _ = leaf(1).cut(1); }
+        6 => { let _ = leaf(1).pull(0); }
+        7 => { let _ = n.pull(1); }
+        8 => { let _ = two(0, 4).pull(0); }
+        9 => { n.raise(leaf(0)); }
+        10 => {
+            let mut t = two(1, 1);
+            *t.kid_mut(0) = none();
+            n.raise(t);
+        }
+        11 => {
+            let mut t = leaf(1);
+            t.raise(inner());
+            n.raise(t);
+        }
+        12 => { wide().split_kid(0, 1, leaf(0)); }
+        13 => { n.split_kid(0, 4, leaf(0)); }
+        14 => { n.split_kid(0, 1, none()); }
+        15 => { n.split_kid(0, 1, inner()); }
+        16 => { n.split_kid(0, 1, leaf(2)); }
+        17 => {
+            let mut t = leaf(1);
+            t.raise(inner());
+            high(two(1, 1), two(1, 1)).split_kid(0, 0, t);
+        }
+        18 => { high(leaf(2), two(1, 1)).roll_right(0); }
+        19 => { two(4, 4).split_kid(2, 0, leaf(0)); }
+        20 => { two(0, 4).roll_right(0); }
+        21 => { two(4, 11).roll_right(0); }
+        22 => { high(leaf(2), two(1, 1)).roll_left(0); }
+        23 => { high(none(), leaf(2)).roll_left(0); }
+        24 => { two(4, 0).roll_left(0); }
+        25 => { two(11, 4).roll_left(0); }
+        26 => { high(two(1, 1), leaf(2)).merge(0); }
+        27 => { high(none(), leaf(2)).merge(0); }
+        28 => { high(leaf(2), none()).merge(0); }
+        29 => { two(5, 6).merge(0); }
+        30 => { leaf(1).merge(0); }
+        31 => { n.merge(1); }
+        32 => { let _ = n.entry(1); }
+        33 => { *n.val_mut(1) = 7; }
+        34 => { let _ = leaf(1).kid(0); }
+        35 => { let _ = n.kid(2); }
+        36 => { let _ = leaf(1).kid_mut(0); }
+        37 => { let _ = n.kid_mut(2); }
+        38 => { high(leaf(2), none()).roll_right(0); }
+        39 => { high(two(1, 1), leaf(2)).split_kid(0, 0, leaf(0)); }
+        40 => { high(two(1, 1), leaf(2)).roll_right(0); }
+        41 => { high(two(1, 1), leaf(2)).roll_left(0); }
+        42 => { high(leaf(2), two(1, 1)).merge(0); }
+        _ => { return PAST_THE_END; }
+    }
+    return WENT_THROUGH;
+}

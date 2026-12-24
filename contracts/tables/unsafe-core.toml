@@ -3,13 +3,7 @@ words = ["intrinsic"]
 [[primitive]]
 name = "slots"
 contract = "The slots below len hold a value, the slots from len to cap hold none, and a Slots is the only way to the empty ones."
-files = [
-    "std/arena.stv",
-    "std/slice.stv",
-    "std/slots.stv",
-    "std/soa.stv",
-    "std/vec.stv",
-]
+files = ["std/arena.stv", "std/slice.stv", "std/slots.stv", "std/soa.stv", "std/vec.stv"]
 default = ["std/arena.stv", "std/slots.stv", "std/soa.stv", "std/vec.stv"]
 core = ["std/arena.stv", "std/slots.stv", "std/soa.stv", "std/vec.stv"]
 sites = 58
@@ -78,25 +72,34 @@ theorems = [
     "Core/HashCut.a_clear_that_leaves_plain_entries_behind_is_whole",
     "Core/HashCut.a_map_can_be_used_after_a_drop_that_ends_its_clear",
 ]
-assumes = [
-    "The hashes and the entries of a table do not overlap, each entry is aligned, and the block is freed with the size and alignment it was made with.",
-]
+assumes = ["The hashes and the entries of a table do not overlap, each entry is aligned, and the block is freed with the size and alignment it was made with."]
 
 [[primitive]]
 name = "view"
 contract = "A view covers live bytes of the thing it borrows, and only bytes that are valid for its type."
 files = [
+    "runtime/config.stv",
+    "runtime/cpu.stv",
+    "runtime/os.stv",
+    "runtime/panic.stv",
+    "runtime/start.stv",
+    "runtime-wasm/panic.stv",
+    "std/arena.stv",
     "std/bytes.stv",
     "std/fmt.stv",
+    "std/hash.stv",
     "std/mem.stv",
     "std/path.stv",
+    "std/plat-gpu/os.stv",
     "std/slice.stv",
+    "std/slots.stv",
     "std/string.stv",
+    "std/vec.stv",
 ]
 default = ["std/mem.stv", "std/slice.stv"]
 core = ["std/bytes.stv"]
-sites = 56
-lines = 58
+sites = 62
+lines = 64
 outside = false
 basis = "assumption"
 theorems = []
@@ -108,11 +111,22 @@ assumes = [
 [[primitive]]
 name = "cell"
 contract = "No reference to the value of a cell exists, and one thread at a time uses it."
-files = ["runtime-wasm/one.stv", "std/atomic.stv", "std/cell.stv"]
+files = [
+    "runtime/block.stv",
+    "runtime/ctx.stv",
+    "runtime/lib/host.stv",
+    "runtime/lib/lib.stv",
+    "runtime/panic.stv",
+    "runtime/state.stv",
+    "runtime-wasm/cpu.stv",
+    "runtime-wasm/one.stv",
+    "std/atomic.stv",
+    "std/cell.stv",
+]
 default = ["std/atomic.stv"]
 core = ["std/cell.stv"]
-sites = 14
-lines = 14
+sites = 9
+lines = 9
 outside = false
 basis = "assumption"
 theorems = []
@@ -121,11 +135,18 @@ assumes = ["A cell has the layout of its value."]
 [[primitive]]
 name = "atomic"
 contract = "The value is touched only by atomic steps."
-files = ["runtime/atomic.stv", "runtime-wasm/atomic.stv"]
-default = ["runtime/atomic.stv", "runtime-wasm/atomic.stv"]
-core = []
-sites = 56
-lines = 56
+files = [
+    "runtime/atomic.stv",
+    "runtime/word.stv",
+    "runtime-wasm/atomic.stv",
+    "runtime-wasm/word.stv",
+    "std/atomic.stv",
+    "std/plat-gpu/word.stv",
+]
+default = ["runtime-wasm/atomic.stv", "runtime/atomic.stv", "runtime/word.stv"]
+core = ["runtime/word.stv", "runtime-wasm/word.stv"]
+sites = 24
+lines = 24
 outside = false
 basis = "assumption"
 theorems = []
@@ -136,28 +157,65 @@ assumes = [
 [[primitive]]
 name = "lock"
 contract = "The value is reached only through a guard, and one guard lives at a time."
-files = ["runtime-wasm/host.stv", "std/sync.stv"]
-default = ["runtime-wasm/host.stv", "std/sync.stv"]
-core = ["std/sync.stv"]
-sites = 40
-lines = 49
+files = [
+    "runtime/alloc.stv",
+    "runtime/atomic.stv",
+    "runtime/ctx.stv",
+    "runtime/futex.stv",
+    "runtime/host.stv",
+    "runtime/lib/host.stv",
+    "runtime/lock.stv",
+    "runtime/thread.stv",
+    "runtime-wasm/atomic.stv",
+    "runtime-wasm/host.stv",
+    "std/plat-gpu/atomic.stv",
+    "std/plat-gpu/futex.stv",
+    "std/plat-gpu/host.stv",
+    "std/sync.stv",
+]
+default = ["runtime/lock.stv", "std/sync.stv"]
+core = ["runtime/lock.stv", "std/sync.stv"]
+sites = 31
+lines = 31
 outside = false
 basis = "lean"
-theorems = ["Threads/Futex.futex_never_races", "Threads/Lock.locked_never_races"]
+theorems = [
+    "Core/Once.slot_never_races",
+    "Core/Once.written_at_most_once",
+    "Threads/Futex.futex_never_races",
+    "Threads/Lock.locked_never_races",
+]
 assumes = ["The kernel compares a futex word and never writes it."]
+
+[[primitive]]
+name = "pages"
+contract = "A Pages is the only name of its mapping."
+files = ["runtime/alloc.stv", "runtime/pages.stv", "runtime/thread.stv"]
+default = ["runtime/pages.stv"]
+core = ["runtime/pages.stv"]
+sites = 8
+lines = 8
+outside = false
+basis = "assumption"
+theorems = []
+assumes = ["A new mapping overlaps no other, and its bytes are 0."]
 
 [[primitive]]
 name = "blocks"
 contract = "A free block is in one list, once, and a block in use is in none."
-files = ["runtime/alloc.stv", "runtime/own/blocks.stv", "runtime-wasm/alloc.stv"]
+files = ["runtime/alloc.stv", "runtime/own/blocks.stv", "runtime-wasm/alloc.stv", "std/mem.stv"]
 default = ["runtime/alloc.stv"]
 core = ["runtime/alloc.stv", "runtime/own/blocks.stv", "runtime-wasm/alloc.stv"]
-sites = 103
-lines = 153
+sites = 20
+lines = 26
 outside = false
-basis = "author"
-theorems = []
-assumes = []
+basis = "lean"
+theorems = [
+    "Core/Blocks.never_twice",
+    "Core/Blocks.taken_is_new",
+    "Core/Cut.length_first_keeps",
+]
+assumes = ["A block is given back once, by the only one who holds it."]
 
 [[primitive]]
 name = "heap"
@@ -202,26 +260,33 @@ assumes = [
 name = "thread"
 contract = "What a thread borrows lives until its join, and the join happens once."
 files = [
+    "runtime/block.stv",
     "runtime/errtrace.stv",
-    "runtime/state.stv",
     "runtime/thread.stv",
     "runtime-wasm/errtrace.stv",
+    "runtime-wasm/panic.stv",
     "runtime-wasm/state.stv",
     "runtime-wasm/thread.stv",
     "std/thread.stv",
 ]
 default = [
-    "runtime/state.stv",
-    "runtime/thread.stv",
     "runtime-wasm/errtrace.stv",
     "runtime-wasm/state.stv",
+    "runtime/block.stv",
+    "runtime/thread.stv",
 ]
-core = ["runtime/thread.stv", "std/thread.stv"]
-sites = 120
-lines = 199
+core = ["runtime/block.stv", "runtime/thread.stv", "std/thread.stv"]
+sites = 37
+lines = 46
 outside = false
 basis = "lean"
 theorems = [
+    "Core/Handles.a_fn_runs_at_most_once",
+    "Core/Handles.a_freed_record_is_over",
+    "Core/Handles.a_record_is_freed_at_most_once",
+    "Core/Handles.join_frees_the_record_once",
+    "Core/Handles.no_step_touches_a_record_after_its_free",
+    "Core/Handles.scope_join_frees_each_record_once",
     "Threads/ParFor.par_for_is_the_loop",
     "Threads/ParFor.par_for_never_races",
     "Threads/Scope.scope_never_races",
@@ -229,6 +294,9 @@ theorems = [
 assumes = [
     "A started thread runs its body once, on a stack of its own.",
     "The thread pointer addresses the block of the calling thread.",
+    "The kernel writes the id of a thread into its word before the thread runs and before clone returns.",
+    "The kernel sets the id word of a thread to 0 only after the thread has left its record.",
+    "The wake after the word is 0 may meet an address that is free or used again, and does no harm there.",
     "The join of the C library returns only after the thread has ended.",
     "That a value may go to another thread is the rule of Send and Sync in the language, which no model here covers.",
 ]
@@ -239,16 +307,21 @@ contract = "The kernel touches only the memory that the arguments lend it, and s
 files = [
     "runtime/aarch64/sys.stv",
     "runtime/hosted/x86_64/sys.stv",
+    "runtime/lib/host.stv",
+    "runtime/lib/lib.stv",
     "runtime/os.stv",
+    "runtime/pages.stv",
+    "runtime/panic.stv",
+    "runtime/thread.stv",
     "runtime/x86_64/sys.stv",
     "runtime-wasm/os.stv",
-    "std/io.stv",
+    "std/plat-gpu/os.stv",
     "std/process.stv",
 ]
-default = ["runtime/hosted/x86_64/sys.stv", "runtime/os.stv", "std/io.stv"]
+default = ["runtime/os.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 243
-lines = 249
+sites = 84
+lines = 93
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -258,22 +331,19 @@ assumes = ["The kernel keeps to its documented calls."]
 name = "entry"
 contract = "The first stack of a process, its environment, and the CPU are as their documents say."
 files = [
+    "runtime/block.stv",
     "runtime/cpu.stv",
     "runtime/start.stv",
+    "runtime/state.stv",
     "runtime/x86_64/cpu.stv",
     "runtime-wasm/cpu.stv",
     "runtime-wasm/start.stv",
-    "std/env.stv",
+    "std/plat-gpu/start.stv",
 ]
-default = [
-    "runtime/cpu.stv",
-    "runtime/start.stv",
-    "runtime-wasm/cpu.stv",
-    "std/env.stv",
-]
+default = ["runtime/cpu.stv", "runtime/start.stv"]
 core = []
-sites = 70
-lines = 105
+sites = 25
+lines = 27
 outside = true
 basis = "assumption"
 theorems = []
@@ -285,11 +355,17 @@ assumes = [
 [[primitive]]
 name = "signal"
 contract = "The kernel calls the handler with its documented records, on the stack that was named for it."
-files = ["runtime/panic.stv"]
+files = [
+    "runtime/block.stv",
+    "runtime/ctx.stv",
+    "runtime/os.stv",
+    "runtime/panic.stv",
+    "runtime/thread.stv",
+]
 default = ["runtime/panic.stv"]
 core = []
-sites = 67
-lines = 87
+sites = 14
+lines = 14
 outside = true
 basis = "assumption"
 theorems = []
@@ -298,10 +374,17 @@ assumes = ["siginfo_t and ucontext_t are laid out as the kernel documents."]
 [[primitive]]
 name = "c-call"
 contract = "A C fn is called with its declared types and touches only what its arguments lend it."
-files = ["runtime/aarch64/dl.stv", "runtime/pthread.stv", "runtime/x86_64/dl.stv"]
+files = [
+    "runtime/aarch64/dl.stv",
+    "runtime/hosted/x86_64/sys.stv",
+    "runtime/lib/host.stv",
+    "runtime/lib/lib.stv",
+    "runtime/pthread.stv",
+    "runtime/x86_64/dl.stv",
+]
 core = []
-sites = 33
-lines = 57
+sites = 24
+lines = 24
 outside = true
 basis = "assumption"
 theorems = []
@@ -315,6 +398,7 @@ files = [
     "runtime/host.stv",
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
+    "runtime-wasm/host.stv",
 ]
 default = [
     "runtime/ctx.stv",
@@ -323,8 +407,8 @@ default = [
     "runtime/lib/lib.stv",
 ]
 core = ["runtime/ctx.stv", "runtime/lib/host.stv"]
-sites = 142
-lines = 274
+sites = 28
+lines = 35
 outside = true
 basis = "assumption"
 theorems = []
@@ -332,12 +416,18 @@ assumes = ["A host keeps to the header of the library."]
 
 [[primitive]]
 name = "tables"
-contract = "A table written by the compiler starts with its row count, and nobody writes it."
-files = ["runtime/config.stv", "runtime-wasm/panic.stv", "std/debug.stv"]
-default = ["runtime/config.stv", "runtime-wasm/panic.stv", "std/debug.stv"]
-core = []
-sites = 48
-lines = 68
+contract = "A table written by the compiler says how many rows it has, is aligned to 8 bytes, lasts as long as the program, and nobody writes it."
+files = [
+    "runtime/config.stv",
+    "runtime/panic.stv",
+    "runtime/start.stv",
+    "runtime-wasm/panic.stv",
+    "std/tables.stv",
+]
+default = ["runtime-wasm/panic.stv", "runtime/config.stv"]
+core = ["std/tables.stv"]
+sites = 8
+lines = 8
 outside = false
 basis = "assumption"
 theorems = []
@@ -346,7 +436,7 @@ assumes = ["The compiler writes each table with as many rows as its count says."
 [[primitive]]
 name = "zero"
 contract = "All-zero bytes are a value of the type."
-files = ["std/mem.stv"]
+files = ["std/mem.stv", "std/vec.stv"]
 default = ["std/mem.stv:impl", "std/mem.stv:trait"]
 core = []
 sites = 19
@@ -361,7 +451,20 @@ assumes = [
 [[primitive]]
 name = "claim"
 contract = "A type is Send only if its value may move to another thread, and Sync only if threads may share it."
-files = ["std/core.stv"]
+files = [
+    "runtime/block.stv",
+    "runtime/lock.stv",
+    "runtime/word.stv",
+    "std/arena.stv",
+    "std/atomic.stv",
+    "std/core.stv",
+    "std/map.stv",
+    "std/node.stv",
+    "std/slots.stv",
+    "std/soa.stv",
+    "std/sync.stv",
+    "std/vec.stv",
+]
 core = []
 sites = 2
 lines = 2
@@ -541,7 +644,6 @@ assumes = []
     "q_store64 number addr",
     "run_task pointer t",
 ]
-"runtime/alloc.stv" = ["small_alloc_shared pointer b"]
 "runtime/gpu_driver.stv" = [
     "memcpy_dtoh text",
     "memcpy_dtoh_async text",
@@ -556,8 +658,6 @@ assumes = []
 ]
 "runtime/gpu_module.stv" = ["resolve_func_log pointer desc", "site_at pointer desc"]
 "runtime/gpu_probe.stv" = ["env_matches_visible_devices number entry"]
-"runtime/lib/host.stv" = ["get text", "text_of pointer r"]
-"runtime/state.stv" = ["get text"]
 "std/gpu.stv" = [
     "Device.alloc_raw number host_ptr",
     "Stream.async_copy number dptr",
@@ -570,9 +670,11 @@ assumes = []
 
 [known_paths]
 absent = []
-runtime = ["runtime.alloc.realloc"]
-runtime-gpu = ["runtime.alloc.realloc", "runtime.gpu.start.entry"]
+runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word"]
+runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [
+    "runtime.atomic.lock_word",
+    "runtime.atomic.unlock_word",
     "runtime.panic.stave_last_panic_len",
     "runtime.panic.stave_last_panic_ptr",
     "runtime.start.entry_wasm",
@@ -583,11 +685,11 @@ bodies_percent = 0
 instructions_percent = 0.5
 
 [cost.bodies]
-empty = 636
-map = 797
-par = 713
-print = 643
-sort = 718
+empty = 645
+map = 818
+par = 807
+print = 648
+sort = 816
 
 [cost.instructions]
-print = 499527563
+print = 555266117

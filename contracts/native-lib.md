@@ -156,7 +156,8 @@ still storing its report, the last report is the one before it. `stave_last_pani
 2. Each `std.sync` mutex it held, and each `Once` whose fn it ran, is *poisoned* and its waiters wake. A
    later `lock`, `try_lock`, `lock_pair`, or `get_or_init` of one panics with kind `Poisoned`, and that
    call fails the same way.
-3. Nothing stays on the host's thread: the state of a call is in its context, and the next call resets it.
+3. Nothing stays on the host's thread: the state of a call is in its context, and no later call sees
+   it.
 4. A panic inside the allocator or another part of the runtime that holds its lock, a call that holds more
    than 16 locks, or a panic while a report is made leaves the library dead: every later call fails at
    entry.
@@ -219,7 +220,7 @@ uint32_t stave_set_hooks(const stave_hooks *hooks);
 | `panic` | optional | optional | the report of a failed call: `len` bytes of UTF-8, valid during the hook, and the kind |
 | `abort` | optional | optional | must not return |
 | `wait` | optional, with `wake` | optional, with `wake` | sleeps while `*addr == expected`, at most `timeout_ns`; may return early. Without it a `host = "hooks"` library spins |
-| `wake` | optional, with `wait` | optional, with `wait` | wakes at most `n` threads that wait at `addr` |
+| `wake` | optional, with `wait` | optional, with `wait` | wakes at most `n` threads that wait at `addr`; `addr` is only the key of the waiters: its memory may be gone already |
 
 - Set them once, before the first export. Later is result 1.
 - A hook runs on the thread that called the export, on its own stack, during the call, with the default
@@ -245,10 +246,10 @@ multiple of 2^(17 + log2(R)) meanwhile: 2^34 calls for the smallest R (2^18), 2^
 
 | offset | size | holds |
 |---|---|---|
-| 0 | 400 | the runtime's block (`runtime.state.Block`) |
+| 0 | 400 | the runtime's block (`runtime.block.Block`) |
 | `CTX_HOST_SP` = 400 | 8 | the host's `rsp` in the entry code |
 | `CTX_RESUME` = 408 | 8 | where a failed call goes on |
-| 416 | 3680 | the runtime's fields of the call |
+| 416 | 3680 | the runtime's fields of the call (`runtime.ctx.Ctx`) |
 | `CTX_PAGE` = 4096 | `CTX_GUARD` = 65536 | the guard, no access with `host = "linux"` |
 | `CTX_STACK_LO` = 69632 | R - `CTX_FIXED` | the stack of the call; its top is R - 69632 |
 | R - 69632 | 4096 | one page, no access with `host = "linux"` |

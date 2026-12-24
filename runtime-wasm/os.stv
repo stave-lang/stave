@@ -1,6 +1,7 @@
 // runtime.os: WebAssembly stubs for the Linux/POSIX runtime.os surface.
 // Syscall stubs return -ENOSYS (-38); exit_group terminates via wasm_unreachable.
 
+import std.bytes;
 extern "stave-intrinsic" {
     fn wasm_unreachable() -> never;
 }
@@ -152,33 +153,19 @@ pub const AT_HWCAP: usize = 16;
 pub const AT_RANDOM: usize = 25;
 pub const AT_HWCAP2: usize = 26;
 
-pub unsafe("uctx is the ucontext pointer passed to a signal handler")
-fn signal_pc(uctx: usize) -> usize {
+pub fn signal_pc(uctx: usize) -> usize {
     return 0;
 }
 
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn read(fd: i32, buf: *mut u8, len: usize) -> isize {
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("buf..buf+len is readable for the duration of the call")
-fn write(fd: i32, buf: *const u8, len: usize) -> isize {
+pub fn write(fd: i32, b: &[u8]) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn pread64(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("buf..buf+len is readable for the duration of the call")
-fn pwrite64(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
     return -ENOSYS;
 }
 
@@ -186,8 +173,7 @@ pub fn close(fd: i32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("st points to a writable buffer of at least 144 bytes")
-fn fstat(fd: i32, st: *mut u8) -> isize {
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
     return -ENOSYS;
 }
 
@@ -196,53 +182,27 @@ pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
     return 0;
 }
 
-pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
-    return -ENOSYS;
-}
-
 pub fn fsync(fd: i32) -> isize {
     return -ENOSYS;
 }
 
-pub fn fdatasync(fd: i32) -> isize {
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
     return -ENOSYS;
 }
 
-pub fn ftruncate(fd: i32, len: u64) -> isize {
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("arg is valid for cmd")
-fn fcntl(fd: i32, cmd: i32, arg: usize) -> isize {
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
     return -ENOSYS;
 }
 
-pub fn flock(fd: i32, op: i32) -> isize {
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("path points to a NUL-terminated byte string; buf..buf+len is writable for the duration of the call")
-fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("old and new point to NUL-terminated byte strings")
-fn renameat2(olddir: i32, old: *const u8, newdir: i32, new: *const u8, flags: u32) -> isize {
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
     return -ENOSYS;
 }
 
@@ -250,53 +210,39 @@ pub fn fchmod(fd: i32, mode: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("with MAP_FIXED, addr..addr+len holds no live object")
-fn mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, off: u64) -> isize {
+pub fn mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, off: u64) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("addr..addr+len holds no live object")
-fn munmap(addr: usize, len: usize) -> isize {
+pub fn munmap(addr: usize, len: usize) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("old_addr..old_addr+old_len is a mapping owned by the caller")
-fn mremap(old_addr: usize, old_len: usize, new_len: usize, flags: u32) -> isize {
+pub fn mremap(old_addr: usize, old_len: usize, new_len: usize, flags: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("no live object in addr..addr+len needs an access that prot removes")
-fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
+pub fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("the advice discards no live memory")
-fn madvise(addr: usize, len: usize, advice: i32) -> isize {
+pub fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, uaddr2: usize, val3: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("uaddr is valid for the op")
-fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, uaddr2: usize, val3: u32) -> isize {
+pub fn futex_wait(uaddr: *mut u32, val: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("uaddr is a u32 word that stays mapped while the call waits")
-fn futex_wait(uaddr: *mut u32, val: u32) -> isize {
+pub fn sched_getaffinity(pid: i32, mask: &mut [u64]) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("mask..mask+len is writable")
-fn sched_getaffinity(pid: i32, len: usize, mask: *mut u8) -> isize {
+pub fn spawn_thread(stack: usize, size: usize, tid: *mut u32, tls: usize, arg: usize) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("stack, tid, tls, and arg describe a thread launch")
-fn spawn_thread(stack: usize, size: usize, tid: *mut u32, tls: usize, arg: usize) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("p is a runtime.state Block of this thread that outlives it")
-fn set_thread_pointer(p: usize) -> isize {
+pub fn set_thread_pointer(p: usize) -> isize {
     return -ENOSYS;
 }
 
@@ -305,7 +251,7 @@ pub fn sched_yield() -> isize {
 }
 
 pub fn exit_group(code: i32) -> never {
-    unsafe("terminates execution via WASM unreachable") { wasm_unreachable(); }
+    unsafe("intrinsic: the instruction only ends the call") { wasm_unreachable(); }
 }
 
 pub fn getpid() -> i32 {
@@ -316,13 +262,11 @@ pub fn kill(pid: i32, sig: i32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("in the child, only system calls are made")
-fn fork() -> isize {
+pub fn fork() -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("path, argv, and envp are valid NUL-terminated C strings/arrays")
-fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> isize {
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
     return -ENOSYS;
 }
 
@@ -342,28 +286,19 @@ pub fn dup_min(fd: i32, min: i32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn chdir(path: *const u8) -> isize {
+pub fn chdir(path: &bytes.CStr) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("name points to a NUL-terminated byte string")
-fn memfd_create(name: *const u8, flags: u32) -> isize {
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
-fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("path points to a NUL-terminated byte string")
-fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
-    return -ENOSYS;
-}
-
-pub unsafe("buf..buf+len is writable")
-fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize {
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
     return -ENOSYS;
 }
 
@@ -371,17 +306,14 @@ pub fn clock_gettime(clock: i32, ts: &mut [i64; 2]) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("act and old are null or point to four readable/writable u64 words")
-fn rt_sigaction(sig: i32, act: *const u64, old: *mut u64) -> isize {
+pub fn rt_sigaction(sig: i32, act: *const u64, old: *mut u64) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("set and old are null or point to one u64")
-fn rt_sigprocmask(how: i32, set: *const u64, old: *mut u64) -> isize {
+pub fn rt_sigprocmask(how: i32, set: *const u64, old: *mut u64) -> isize {
     return -ENOSYS;
 }
 
-pub unsafe("ss and old are null or point to three words")
-fn sigaltstack(ss: *const u64, old: *mut u64) -> isize {
+pub fn sigaltstack(ss: *const u64, old: *mut u64) -> isize {
     return -ENOSYS;
 }

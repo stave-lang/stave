@@ -1,0 +1,30 @@
+//~ EXIT 0
+import std.debug;
+import std.mem;
+import std.sync;
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(1);
+
+fn ends(g: sync.MutexGuard<u32, 1>) -> u32 without(lock, trap, alloc, io, block) {
+    return *g.get();
+}
+
+fn tries() -> bool without(lock, trap, alloc, io, block) {
+    let g = M.try_lock();
+    let had = g.is_some();
+    mem.drop(g);
+    return had && M.try_lock().is_some();
+}
+
+fn takes() -> u32 without(trap, alloc, io, block) {
+    let mut g = M.lock();
+    *g.get_mut() = 5;
+    return *g.get();
+}
+
+fn main() -> i32 {
+    debug.assert(ends(M.lock()) == 1, "the end of a guard takes no lock and can not trap");
+    debug.assert(tries(), "nor does a try");
+    debug.assert(takes() == 5, "a taken lock can not trap");
+    return 0;
+}

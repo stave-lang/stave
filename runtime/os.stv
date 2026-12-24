@@ -2,61 +2,10 @@
 //
 // Results are the raw kernel result: >= 0 on success, -errno on failure. Integer arguments are
 // passed as `usize`; a negative C `int` (AT_FDCWD) is sign-extended with `as%`.
-// The runtime package does not depend on std, so it uses no Option, Result, or std traits.
 
 import oscall.sys;
+import std.bytes;
 import runtime.link;
-
-// ---- call ids: line number - 1 in runtime/syscalls.list ----
-pub const SYS_READ: usize = 0;
-pub const SYS_WRITE: usize = 1;
-pub const SYS_PREAD64: usize = 2;
-pub const SYS_PWRITE64: usize = 3;
-pub const SYS_OPENAT: usize = 4;
-pub const SYS_CLOSE: usize = 5;
-pub const SYS_FSTAT: usize = 6;
-pub const SYS_LSEEK: usize = 7;
-pub const SYS_FSYNC: usize = 8;
-pub const SYS_FDATASYNC: usize = 9;
-pub const SYS_FTRUNCATE: usize = 10;
-pub const SYS_FCNTL: usize = 11;
-pub const SYS_FLOCK: usize = 12;
-pub const SYS_MMAP: usize = 13;
-pub const SYS_MUNMAP: usize = 14;
-pub const SYS_MREMAP: usize = 15;
-pub const SYS_MPROTECT: usize = 16;
-pub const SYS_MADVISE: usize = 17;
-pub const SYS_CLONE3: usize = 18;
-pub const SYS_FUTEX: usize = 19;
-pub const SYS_EXIT_GROUP: usize = 20;
-pub const SYS_GETRANDOM: usize = 21;
-pub const SYS_CLOCK_GETTIME: usize = 22;
-pub const SYS_RT_SIGACTION: usize = 23;
-pub const SYS_RT_SIGPROCMASK: usize = 24;
-pub const SYS_SIGALTSTACK: usize = 25;
-pub const SYS_SCHED_GETAFFINITY: usize = 26;
-pub const SYS_SCHED_YIELD: usize = 27;
-pub const SYS_GETDENTS64: usize = 28;
-pub const SYS_UNLINKAT: usize = 29;
-pub const SYS_MKDIRAT: usize = 30;
-pub const SYS_RENAMEAT2: usize = 31;
-pub const SYS_KILL: usize = 32;
-pub const SYS_GETPID: usize = 33;
-pub const SYS_CLONE: usize = 34;
-// `exit` (one thread) is issued only by the thread_clone intrinsic's child path.
-pub const SYS_EXIT: usize = 35;
-pub const SYS_READLINKAT: usize = 36;
-pub const SYS_FCHMOD: usize = 37;
-pub const SYS_MEMFD_CREATE: usize = 38;
-pub const SYS_EXECVE: usize = 39;
-pub const SYS_WAIT4: usize = 40;
-pub const SYS_PIPE2: usize = 41;
-pub const SYS_DUP3: usize = 42;
-pub const SYS_CHDIR: usize = 43;
-pub const SYS_PPOLL: usize = 44;
-pub const SYS_UTIMENSAT: usize = 45;
-pub const SYS_GETTID: usize = 46;
-pub const SYS_TGKILL: usize = 47;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -150,7 +99,6 @@ pub const SA_RESTORER: u64 = 0x0400_0000;
 // thread pointer: CLONE_SETTLS), plus the tid word written for the parent and cleared +
 // futex-woken at the thread's exit.
 pub const CLONE_THREAD_FLAGS: u64 = 0x003D_0F00;
-pub const CLONE_ARGS_SIZE: usize = 64;
 pub const FUTEX_WAIT: i32 = 0;
 pub const FUTEX_WAKE: i32 = 1;
 pub const FUTEX_PRIVATE: i32 = 128;
@@ -182,55 +130,15 @@ pub const AT_HWCAP2: usize = 26;
 // Interrupted PC from the `ucontext_t` of an SA_SIGINFO handler.
 pub unsafe("uctx is the ucontext pointer the kernel passed to the running signal handler")
 fn signal_pc(uctx: usize) -> usize {
-    return unsafe("uctx is the ucontext pointer the kernel passed to the running signal handler (this fn's obligation)") sys.ucontext_pc(uctx);
+    return unsafe("signal: uctx is the ucontext pointer the kernel passed to the running signal handler (this fn's obligation), and the interrupted PC lies UCONTEXT_PC bytes into it") *((uctx + sys.UCONTEXT_PC) as *const usize);
 }
 
 fn fd_arg(fd: i32) -> usize {
     return fd as% usize;
 }
 
-fn ptr_arg(p: *const u8) -> usize {
-    return p as usize;
-}
-
-fn mut_arg(p: *mut u8) -> usize {
-    return p as usize;
-}
-
-// ---- files ----
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn read(fd: i32, buf: *mut u8, len: usize) -> isize {
-    return unsafe("read writes at most len bytes at buf, writable for the call (this fn's obligation)") sys.sc3(SYS_READ, fd_arg(fd), mut_arg(buf), len);
-}
-
-pub unsafe("buf..buf+len is readable for the duration of the call")
-fn write(fd: i32, buf: *const u8, len: usize) -> isize {
-    return unsafe("write reads len bytes at buf, readable for the call (this fn's obligation)") sys.sc3(SYS_WRITE, fd_arg(fd), ptr_arg(buf), len);
-}
-
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn pread64(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
-    return unsafe("pread64 writes at most len bytes at buf, writable for the call (this fn's obligation)") sys.sc4(SYS_PREAD64, fd_arg(fd), mut_arg(buf), len, off as usize);
-}
-
-pub unsafe("buf..buf+len is readable for the duration of the call")
-fn pwrite64(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
-    return unsafe("pwrite64 reads len bytes at buf, readable for the call (this fn's obligation)") sys.sc4(SYS_PWRITE64, fd_arg(fd), ptr_arg(buf), len, off as usize);
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
-    return unsafe("openat reads the NUL-terminated string at path (this fn's obligation) and no other memory") sys.sc4(SYS_OPENAT, fd_arg(dirfd), ptr_arg(path), flags as usize, mode as usize);
-}
-
 pub fn close(fd: i32) -> isize {
-    return unsafe("close takes no memory") sys.sc1(SYS_CLOSE, fd_arg(fd));
-}
-
-// `st` must hold the arch's `struct stat` (144 bytes on x86-64, 128 on AArch64).
-pub unsafe("st points to a writable buffer of at least 144 bytes")
-fn fstat(fd: i32, st: *mut u8) -> isize {
-    return unsafe("fstat writes the arch's struct stat (at most 144 bytes) at st, writable (this fn's obligation)") sys.sc2(SYS_FSTAT, fd_arg(fd), mut_arg(st));
+    return unsafe("syscall: close takes no memory") sys.sc(sys.NR_CLOSE, fd_arg(fd), 0, 0, 0, 0, 0);
 }
 
 fn stat_u64(st: &[u8], off: usize) -> u64 {
@@ -254,105 +162,45 @@ pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
     return (s as% u64) *% 1000000000 +% ns;
 }
 
-pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
-    return unsafe("lseek takes no memory") sys.sc3(SYS_LSEEK, fd_arg(fd), off as% usize, whence as% usize);
-}
-
 pub fn fsync(fd: i32) -> isize {
-    return unsafe("fsync takes no memory") sys.sc1(SYS_FSYNC, fd_arg(fd));
-}
-
-pub fn fdatasync(fd: i32) -> isize {
-    return unsafe("fdatasync takes no memory") sys.sc1(SYS_FDATASYNC, fd_arg(fd));
-}
-
-pub fn ftruncate(fd: i32, len: u64) -> isize {
-    return unsafe("ftruncate takes no memory") sys.sc2(SYS_FTRUNCATE, fd_arg(fd), len as usize);
-}
-
-pub unsafe("arg is valid for cmd (a pointer argument points to the kernel's expected struct)")
-fn fcntl(fd: i32, cmd: i32, arg: usize) -> isize {
-    return unsafe("arg is valid for cmd (this fn's obligation)") sys.sc3(SYS_FCNTL, fd_arg(fd), cmd as% usize, arg);
-}
-
-pub fn flock(fd: i32, op: i32) -> isize {
-    return unsafe("flock takes no memory") sys.sc2(SYS_FLOCK, fd_arg(fd), op as% usize);
-}
-
-pub unsafe("buf..buf+len is writable for the duration of the call")
-fn getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
-    return unsafe("getdents64 writes at most len bytes at buf, writable for the call (this fn's obligation)") sys.sc3(SYS_GETDENTS64, fd_arg(fd), mut_arg(buf), len);
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
-    return unsafe("unlinkat reads the NUL-terminated string at path (this fn's obligation) and no other memory") sys.sc3(SYS_UNLINKAT, fd_arg(dirfd), ptr_arg(path), flags as usize);
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
-    return unsafe("mkdirat reads the NUL-terminated string at path (this fn's obligation) and no other memory") sys.sc3(SYS_MKDIRAT, fd_arg(dirfd), ptr_arg(path), mode as usize);
-}
-
-// Writes the symlink's target (no NUL) at buf, at most len bytes, and returns its length;
-// -EINVAL when path names something that is not a symlink.
-pub unsafe("path points to a NUL-terminated byte string; buf..buf+len is writable for the duration of the call")
-fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
-    return unsafe("readlinkat reads the NUL-terminated string at path and writes at most len bytes at buf, writable for the call (this fn's obligation)") sys.sc4(SYS_READLINKAT, fd_arg(dirfd), ptr_arg(path), mut_arg(buf), len);
-}
-
-pub unsafe("old and new point to NUL-terminated byte strings")
-fn renameat2(olddir: i32, old: *const u8, newdir: i32, new: *const u8, flags: u32) -> isize {
-    return unsafe("renameat2 reads the NUL-terminated strings at old and new (this fn's obligation) and no other memory") sys.sc5(SYS_RENAMEAT2, fd_arg(olddir), ptr_arg(old), fd_arg(newdir), ptr_arg(new), flags as usize);
+    return unsafe("syscall: fsync takes no memory") sys.sc(sys.NR_FSYNC, fd_arg(fd), 0, 0, 0, 0, 0);
 }
 
 pub fn fchmod(fd: i32, mode: u32) -> isize {
-    return unsafe("fchmod takes no memory") sys.sc2(SYS_FCHMOD, fd_arg(fd), mode as usize);
+    return unsafe("syscall: fchmod takes no memory") sys.sc(sys.NR_FCHMOD, fd_arg(fd), mode as usize, 0, 0, 0, 0);
 }
 
 // ---- memory ----
-// Returns the address (as isize) or -errno. Without MAP_FIXED it touches no existing mapping.
-pub unsafe("with MAP_FIXED, addr..addr+len holds no live Stave object and no code or stack in use; fd is -1: the pages are anonymous")
-fn mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, off: u64) -> isize {
-    return unsafe("mmap reads no memory; without MAP_FIXED it replaces no mapping, a MAP_FIXED range holds nothing in use, and fd is -1, so no file backs the new pages (this fn's obligation)") sys.sc6(SYS_MMAP, addr, len, prot as usize, flags as usize, fd_arg(fd), off as usize);
+pub fn map_pages(len: usize, hints: u32) -> isize {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | (hints & (MAP_NORESERVE | MAP_STACK));
+    return unsafe("syscall: no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") sys.sc(sys.NR_MMAP, 0, len, (PROT_READ | PROT_WRITE) as usize, flags as usize, 0xFFFF_FFFF_FFFF_FFFF, 0);
 }
 
 pub unsafe("addr..addr+len holds no live Stave object and no code or stack in use")
 fn munmap(addr: usize, len: usize) -> isize {
-    return unsafe("munmap removes only addr..addr+len, which holds no live Stave object and no code or stack in use (this fn's obligation)") sys.sc2(SYS_MUNMAP, addr, len);
+    return unsafe("syscall: munmap removes only addr..addr+len, which holds no live Stave object and no code or stack in use (this fn's obligation)") sys.sc(sys.NR_MUNMAP, addr, len, 0, 0, 0, 0);
 }
 
 pub unsafe("old_addr..old_addr+old_len is a mapping owned by the caller that nothing else points into; flags has neither MREMAP_FIXED nor MREMAP_DONTUNMAP")
 fn mremap(old_addr: usize, old_len: usize, new_len: usize, flags: u32) -> isize {
-    return unsafe("old_addr..old_addr+old_len is the caller's mapping that nothing else points into, and without MREMAP_FIXED the kernel ignores the new address word 0 and moves it only to fresh pages (this fn's obligation)") sys.sc5(SYS_MREMAP, old_addr, old_len, new_len, flags as usize, 0);
+    return unsafe("syscall: old_addr..old_addr+old_len is the caller's mapping that nothing else points into, and without MREMAP_FIXED the kernel ignores the new address word 0 and moves it only to fresh pages (this fn's obligation)") sys.sc(sys.NR_MREMAP, old_addr, old_len, new_len, flags as usize, 0, 0);
 }
 
 pub unsafe("no live Stave object, code, or stack in use in addr..addr+len needs an access that prot removes")
 fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
-    return unsafe("mprotect changes only addr..addr+len, where nothing in use needs an access that prot removes (this fn's obligation)") sys.sc3(SYS_MPROTECT, addr, len, prot as usize);
-}
-
-pub unsafe("the advice discards no memory holding live Stave objects, code, or a stack in use")
-fn madvise(addr: usize, len: usize, advice: i32) -> isize {
-    return unsafe("madvise touches only addr..addr+len, and the advice discards nothing in use there (this fn's obligation)") sys.sc3(SYS_MADVISE, addr, len, advice as% usize);
+    return unsafe("syscall: mprotect changes only addr..addr+len, where nothing in use needs an access that prot removes (this fn's obligation)") sys.sc(sys.NR_MPROTECT, addr, len, prot as usize, 0, 0, 0);
 }
 
 // ---- threads ----
 pub unsafe("uaddr (and uaddr2, timeout when the op uses them) are valid for the op")
 fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, uaddr2: usize, val3: u32) -> isize {
-    return unsafe("uaddr, and uaddr2 and timeout where op uses them, are valid for op (this fn's obligation)") sys.sc6(SYS_FUTEX, uaddr as usize, op as% usize, val as usize, timeout, uaddr2, val3 as usize);
+    return unsafe("syscall: uaddr, and uaddr2 and timeout where op uses them, are valid for op (this fn's obligation)") sys.sc(sys.NR_FUTEX, uaddr as usize, op as% usize, val as usize, timeout, uaddr2, val3 as usize);
 }
 
-// FUTEX_WAIT | FUTEX_PRIVATE on uaddr while it holds val, without a timeout. It calls the kernel
-// by number (arch.sys.futex_wait), so nothing on its path traps: runtime.panic.begin waits here.
-pub unsafe("uaddr is a u32 word that stays mapped while the call waits")
-fn futex_wait(uaddr: *mut u32, val: u32) -> isize {
-    return unsafe("uaddr is a u32 word mapped while the call waits (this fn's obligation); the op is FUTEX_WAIT | FUTEX_PRIVATE") sys.futex_wait(uaddr as usize, (FUTEX_WAIT | FUTEX_PRIVATE) as% usize, val as usize);
-}
-
-pub unsafe("mask..mask+len is writable")
-fn sched_getaffinity(pid: i32, len: usize, mask: *mut u8) -> isize {
-    return unsafe("sched_getaffinity writes at most len bytes at mask, writable (this fn's obligation)") sys.sc3(SYS_SCHED_GETAFFINITY, pid as% usize, len, mut_arg(mask));
+pub fn sched_getaffinity(pid: i32, mask: &mut [u64]) -> isize {
+    let n = mask.len();
+    let p = if n > 0 then &mut mask[0] as *mut u64 as usize else 0usize;
+    return unsafe("syscall: sched_getaffinity writes at most the n words of mask, borrowed exclusively") sys.sc(sys.NR_SCHED_GETAFFINITY, pid as% usize, n *% 8, p, 0, 0, 0);
 }
 
 // A thread running runtime.thread.entry(arg) on the stack [stack, stack + size): clone3, or
@@ -363,12 +211,14 @@ fn sched_getaffinity(pid: i32, len: usize, mask: *mut u8) -> isize {
 // Returns the id or -errno.
 pub unsafe("stack..stack+size is a fresh 16-byte aligned stack used by nothing else; tid is a u32 word and tls a runtime.state Block that outlive the thread; arg is what runtime.thread.entry expects")
 fn spawn_thread(stack: usize, size: usize, tid: *mut u32, tls: usize, arg: usize) -> isize {
-    let t = tid as usize;
-    let args: [u64; 8] = [CLONE_THREAD_FLAGS, 0, t as u64, t as u64, 0, stack as u64, size as u64, tls as u64];
-    let ap = &args as *const [u64; 8] as usize;
-    let r = unsafe("args is the local clone_args (VER0, 64 bytes) that lives through the call, naming the fresh stack [stack, stack + size) of this fn's obligation; arg is the record entry expects") sys.clone3_thread(ap, CLONE_ARGS_SIZE, arg);
-    if r != -ENOSYS && r != -EPERM { return r; }
-    return unsafe("stack + size is the 16-byte aligned top of the fresh stack, t the tid word for ptid and ctid, tls the block, all of this fn's obligation") sys.clone_thread(CLONE_THREAD_FLAGS as usize, stack + size, t, t, tls, arg);
+    let t = tid as usize as u64;
+    let args: [u64; 8] = [CLONE_THREAD_FLAGS, 0, t, t, 0, stack as u64, size as u64, tls as u64];
+    let mut r: isize = 0;
+    for newer in [true, false] {
+        r = unsafe("syscall: args names the fresh stack [stack, stack + size), tid as both id words and the block tls, and arg is the record entry expects, all of this fn's obligation") sys.thread(&args, newer, arg);
+        if r != -ENOSYS && r != -EPERM { return r; }
+    }
+    return r;
 }
 
 // Points the calling thread's thread pointer at p (runtime.state Block): x86-64 `arch_prctl`,
@@ -379,63 +229,43 @@ fn set_thread_pointer(p: usize) -> isize {
 }
 
 pub fn sched_yield() -> isize {
-    return sys.sched_yield();
-}
-
-pub fn map_pages(len: usize) -> isize {
-    let prot = PROT_READ | PROT_WRITE;
-    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK;
-    return unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") sys.direct(sys.NR_MMAP, 0, len, prot as usize, flags as usize, 0xFFFF_FFFF_FFFF_FFFF, 0);
-}
-
-pub unsafe("addr..addr+len holds no live Stave object and no code or stack in use")
-fn unmap_pages(addr: usize, len: usize) -> isize {
-    return unsafe("munmap removes only addr..addr+len, which holds nothing in use (this fn's obligation)") sys.direct(sys.NR_MUNMAP, addr, len, 0, 0, 0, 0);
-}
-
-pub unsafe("addr..addr+len holds no live Stave object and no code or stack in use")
-fn guard_pages(addr: usize, len: usize) -> isize {
-    return unsafe("mprotect changes only addr..addr+len, which holds nothing in use (this fn's obligation)") sys.direct(sys.NR_MPROTECT, addr, len, PROT_NONE as usize, 0, 0, 0);
+    return unsafe("syscall: sched_yield takes no memory") sys.sc(sys.NR_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
 const INTERRUPTED: isize = -EINTR;
 const NO_READER: isize = -EPIPE;
 
-fn mask_set(how: i32, set: u64) -> u64 {
+pub fn mask_set(how: i32, set: u64) -> u64 {
     let mut old: u64 = 0;
-    let r = unsafe("set and old are one sigset word each, both locals; masking changes no other memory") sys.direct(sys.NR_RT_SIGPROCMASK, how as% usize, &set as *const u64 as usize, &mut old as *mut u64 as usize, 8, 0, 0);
+    let r = unsafe("syscall: set and old are one sigset word each, both locals; masking changes no other memory") sys.sc(sys.NR_RT_SIGPROCMASK, how as% usize, &set as *const u64 as usize, &mut old as *mut u64 as usize, 8, 0, 0);
     return old;
 }
 
-pub unsafe("p..p+n is readable")
-fn write_report(p: *const u8, n: usize) {
+pub fn write_report(b: &[u8]) {
     let old = mask_set(SIG_BLOCK, SIGPIPE_SET);
+    let n = b.len();
     let mut done: usize = 0;
     let mut r: isize = 0;
     while done < n {
-        r = unsafe("p+done..p+n lies inside p..p+n, readable (this fn's obligation)") sys.direct(sys.NR_WRITE, fd_arg(STDERR), (p as usize) +% done, n -% done, 0, 0, 0);
+        r = unsafe("syscall: done < n: write reads the rest of b, borrowed for the call") sys.sc(sys.NR_WRITE, fd_arg(STDERR), bytes.addr(b) +% done, n -% done, 0, 0, 0);
         if r > 0 { done = done +% (r as% usize); } else if r != INTERRUPTED { break; }
     }
     if old & SIGPIPE_SET != 0 { return; }
     if r == NO_READER {
         let set: u64 = SIGPIPE_SET;
         let now: [i64; 2] = [0, 0];
-        let t = unsafe("set is one sigset word and now a timespec, both locals; no siginfo is asked for") sys.direct(sys.NR_RT_SIGTIMEDWAIT, &set as *const u64 as usize, 0, &now as *const [i64; 2] as usize, 8, 0, 0);
+        let t = unsafe("syscall: set is one sigset word and now a timespec, both locals; no siginfo is asked for") sys.sc(sys.NR_RT_SIGTIMEDWAIT, &set as *const u64 as usize, 0, &now as *const [i64; 2] as usize, 8, 0, 0);
     }
     let _ = mask_set(SIG_UNBLOCK, SIGPIPE_SET);
 }
 
 fn raise(sig: i32) {
-    unsafe("getpid, gettid and tgkill take no memory") {
-        let pid = sys.direct(sys.NR_GETPID, 0, 0, 0, 0, 0, 0);
-        let tid = sys.direct(sys.NR_GETTID, 0, 0, 0, 0, 0, 0);
-        let r = sys.direct(sys.NR_TGKILL, pid as% usize, tid as% usize, sig as% usize, 0, 0, 0);
-    }
+    let _ = tgkill(getpid(), gettid(), sig);
 }
 
-fn default_action(sig: i32) {
+pub fn default_action(sig: i32) {
     let dfl: [u64; 4] = [0, 0, 0, 0];
-    let r = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL, a local; the old one is not asked for") sys.direct(sys.NR_RT_SIGACTION, sig as% usize, &dfl as *const [u64; 4] as usize, 0, 8, 0, 0);
+    let r = unsafe("syscall: dfl is the kernel's four-word struct sigaction for SIG_DFL, a local; the old one is not asked for") sys.sc(sys.NR_RT_SIGACTION, sig as% usize, &dfl as *const [u64; 4] as usize, 0, 8, 0, 0);
 }
 
 pub fn abort() -> never {
@@ -450,11 +280,8 @@ pub fn abort() -> never {
     loop {}
 }
 
-pub unsafe("p..p+n is readable")
-fn abort_with(p: *const u8, n: usize) -> never {
-    if !link.writes_stderr() {
-        unsafe("p..p+n is readable (this fn's obligation)") { write_report(p, n); }
-    }
+pub fn abort_with(b: &[u8]) -> never {
+    if !link.writes_stderr() { write_report(b); }
     abort();
 }
 
@@ -467,24 +294,24 @@ pub fn exit_group(code: i32) -> never {
 }
 
 pub fn getpid() -> i32 {
-    let r = unsafe("getpid takes no memory") sys.sc0(SYS_GETPID);
+    let r = unsafe("syscall: getpid takes no memory") sys.sc(sys.NR_GETPID, 0, 0, 0, 0, 0, 0);
     return r as% i32;
 }
 
 pub fn kill(pid: i32, sig: i32) -> isize {
-    return unsafe("kill takes no memory and changes none") sys.sc2(SYS_KILL, pid as% usize, sig as% usize);
+    return unsafe("syscall: kill takes no memory and changes none") sys.sc(sys.NR_KILL, pid as% usize, sig as% usize, 0, 0, 0, 0);
 }
 
 // The calling thread's kernel id (the process id for the thread running main).
 pub fn gettid() -> i32 {
-    let r = unsafe("gettid takes no memory") sys.sc0(SYS_GETTID);
+    let r = unsafe("syscall: gettid takes no memory") sys.sc(sys.NR_GETTID, 0, 0, 0, 0, 0, 0);
     return r as% i32;
 }
 
 // Sends sig to thread tid of process tgid alone: unlike kill, no other thread of the process
 // can take it.
 pub fn tgkill(tgid: i32, tid: i32, sig: i32) -> isize {
-    return unsafe("tgkill takes no memory and changes none") sys.sc3(SYS_TGKILL, tgid as% usize, tid as% usize, sig as% usize);
+    return unsafe("syscall: tgkill takes no memory and changes none") sys.sc(sys.NR_TGKILL, tgid as% usize, tid as% usize, sig as% usize, 0, 0, 0);
 }
 
 // A copy of this process: 0 in the child, the child's id in the parent, or -errno. `clone` with
@@ -493,90 +320,124 @@ pub fn tgkill(tgid: i32, tid: i32, sig: i32) -> isize {
 // so up to its execve or exit_group it may only make system calls (no allocation, no lock).
 pub unsafe("in the child, up to its execve or exit_group, the caller makes system calls only: no allocation, no lock, no panic")
 fn fork() -> isize {
-    return unsafe("a fork shares no memory with the parent: each process works on its own copy") sys.sc5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    return unsafe("syscall: a fork shares no memory with the parent: each process works on its own copy") sys.sc(sys.NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
 }
 
 // Replaces this process's program; returns only on failure (-errno).
-pub unsafe("path is a NUL-terminated byte string; argv and envp are NULL-terminated arrays of addresses of NUL-terminated byte strings, all alive during the call")
-fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> isize {
-    return unsafe("execve reads only the NUL-terminated strings and NULL-terminated arrays of this fn's obligation") sys.sc3(SYS_EXECVE, ptr_arg(path), argv as usize, envp as usize);
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
+    match (argv.at(), envp.at()) {
+        (Option.Some(a), Option.Some(e)) => { return unsafe("syscall: execve reads the C string path and two lists of addresses of C strings, each ended by 0") sys.sc(sys.NR_EXECVE, path.at(), a, e, 0, 0, 0); }
+        _ => { return -EINVAL; }
+    }
 }
 
 // Waits for child pid (options: 0 or WNOHANG); its status word goes to status[0]. Returns the
 // child's id, 0 (WNOHANG, still running), or -errno.
 pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
     let p = status as *mut [i32; 1];
-    return unsafe("p is status: one writable i32, the kernel's wstatus; no rusage") sys.sc4(SYS_WAIT4, pid as% usize, p as usize, options as% usize, 0);
+    return unsafe("syscall: p is status: one writable i32, the kernel's wstatus; no rusage") sys.sc(sys.NR_WAIT4, pid as% usize, p as usize, options as% usize, 0, 0, 0);
 }
 
 // A pipe: fds[0] the read end, fds[1] the write end.
 pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
     let p = fds as *mut [i32; 2];
-    return unsafe("p is fds: two writable i32 words") sys.sc2(SYS_PIPE2, p as usize, flags as usize);
+    return unsafe("syscall: p is fds: two writable i32 words") sys.sc(sys.NR_PIPE2, p as usize, flags as usize, 0, 0, 0, 0);
 }
 
 // Makes newfd a copy of oldfd (closing newfd first); the copy is not close-on-exec unless flags
 // says so.
 pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
-    return unsafe("dup3 takes no memory") sys.sc3(SYS_DUP3, fd_arg(oldfd), fd_arg(newfd), flags as usize);
+    return unsafe("syscall: dup3 takes no memory") sys.sc(sys.NR_DUP3, fd_arg(oldfd), fd_arg(newfd), flags as usize, 0, 0, 0);
 }
 
 // A close-on-exec copy of fd at the lowest free number >= min (`F_DUPFD_CLOEXEC`), or -errno
 // (EBADF: fd is not open).
 pub fn dup_min(fd: i32, min: i32) -> isize {
-    return unsafe("F_DUPFD_CLOEXEC takes a number, no memory") fcntl(fd, 1030, min as% usize);
-}
-
-pub unsafe("path points to a NUL-terminated byte string")
-fn chdir(path: *const u8) -> isize {
-    return unsafe("chdir reads the NUL-terminated string at path (this fn's obligation)") sys.sc1(SYS_CHDIR, ptr_arg(path));
-}
-
-// An anonymous file in memory; MFD_CLOEXEC closes it on execve.
-pub unsafe("name points to a NUL-terminated byte string")
-fn memfd_create(name: *const u8, flags: u32) -> isize {
-    return unsafe("memfd_create reads the NUL-terminated string at name (this fn's obligation)") sys.sc2(SYS_MEMFD_CREATE, ptr_arg(name), flags as usize);
-}
-
-// Waits until one of the n `struct pollfd` records at fds (8 bytes each: i32 fd, u16 events, u16
-// revents) is ready or the timeout passes (ts: null for none, else a `struct timespec`). Returns
-// the number of ready records, 0 on timeout, or -errno.
-pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
-fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
-    return unsafe("ppoll writes only the revents words of the n records at fds and reads ts, as this fn's obligation allows") sys.sc5(SYS_PPOLL, mut_arg(fds), n, ts as usize, 0, 8);
-}
-
-// Sets the access and modification times of path (relative to dirfd) to now.
-pub unsafe("path points to a NUL-terminated byte string")
-fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
-    return unsafe("utimensat reads the NUL-terminated string at path (this fn's obligation); its times pointer is null, so it reads no other memory") sys.sc4(SYS_UTIMENSAT, fd_arg(dirfd), ptr_arg(path), 0, flags as usize);
-}
-
-pub unsafe("buf..buf+len is writable")
-fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize {
-    return unsafe("getrandom writes at most len bytes at buf, writable (this fn's obligation)") sys.sc3(SYS_GETRANDOM, mut_arg(buf), len, flags as usize);
+    return unsafe("syscall: fcntl F_DUPFD_CLOEXEC takes a number, no memory") sys.sc(sys.NR_FCNTL, fd_arg(fd), 1030, min as% usize, 0, 0, 0);
 }
 
 // `struct timespec` is two 64-bit words on both arches: ts[0] = seconds, ts[1] = nanoseconds.
 pub fn clock_gettime(clock: i32, ts: &mut [i64; 2]) -> isize {
     let p = ts as *mut [i64; 2];
-    return unsafe("p is ts: two writable i64 words, the kernel's struct timespec") sys.sc2(SYS_CLOCK_GETTIME, clock as% usize, p as usize);
+    return unsafe("syscall: p is ts: two writable i64 words, the kernel's struct timespec") sys.sc(sys.NR_CLOCK_GETTIME, clock as% usize, p as usize, 0, 0, 0, 0);
 }
 
 // ---- signals ----
 // Kernel `struct sigaction` (x86-64 and AArch64): handler, flags, restorer, mask: four words.
 pub unsafe("act and old are null or point to four readable/writable u64 words; act's handler is SIG_DFL, SIG_IGN, or code that follows the SA_SIGINFO handler ABI, and its restorer is never returned into or is restorer code")
 fn rt_sigaction(sig: i32, act: *const u64, old: *mut u64) -> isize {
-    return unsafe("act and old are null or four-word struct sigactions, and the handler act installs is valid code for every signal it gets (this fn's obligation); 8 is the size of the kernel sigset") sys.sc4(SYS_RT_SIGACTION, sig as% usize, act as usize, old as usize, 8);
-}
-
-pub unsafe("set and old are null or point to one u64 (the kernel sigset)")
-fn rt_sigprocmask(how: i32, set: *const u64, old: *mut u64) -> isize {
-    return unsafe("set and old are null or one sigset word (this fn's obligation); 8 is its size; masking changes no memory") sys.sc4(SYS_RT_SIGPROCMASK, how as% usize, set as usize, old as usize, 8);
+    return unsafe("syscall: act and old are null or four-word struct sigactions, and the handler act installs is valid code for every signal it gets (this fn's obligation); 8 is the size of the kernel sigset") sys.sc(sys.NR_RT_SIGACTION, sig as% usize, act as usize, old as usize, 8, 0, 0);
 }
 
 // `stack_t`: ss_sp (word 0), ss_flags (low 32 bits of word 1), ss_size (word 2).
 pub unsafe("ss and old are null or point to three words; ss_sp..ss_sp+ss_size is used for nothing else, stays mapped while the thread runs, and holds the kernel's signal frame and the handler's stack use")
 fn sigaltstack(ss: *const u64, old: *mut u64) -> isize {
-    return unsafe("ss and old are null or three-word stack_t records, and the stack ss names is the thread's own, large enough and used for nothing else (this fn's obligation)") sys.sc2(SYS_SIGALTSTACK, ss as usize, old as usize);
+    return unsafe("syscall: ss and old are null or three-word stack_t records, and the stack ss names is the thread's own, large enough and used for nothing else (this fn's obligation)") sys.sc(sys.NR_SIGALTSTACK, ss as usize, old as usize, 0, 0, 0, 0);
+}
+
+fn count(r: isize, n: usize) -> isize {
+    if r > 0 && (r as% usize) > n { abort(); }
+    return r;
+}
+
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at() as usize, to.left());
+    let r = unsafe("syscall: read writes at most n bytes from p, which to lends exclusively") sys.sc(sys.NR_READ, fd_arg(fd), p, n, 0, 0, 0);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then read wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at() as usize, to.left());
+    let r = unsafe("syscall: getdents64 writes at most n bytes from p, which to lends exclusively") sys.sc(sys.NR_GETDENTS64, fd_arg(fd), p, n, 0, 0, 0);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then getdents64 wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at() as usize, to.left());
+    let r = unsafe("syscall: readlinkat reads the C string path and writes at most n bytes from p, which to lends exclusively") sys.sc(sys.NR_READLINKAT, fd_arg(dirfd), path.at(), p, n, 0, 0);
+    return unsafe("view: count ends the program unless r is an error or at most n, and then readlinkat wrote the first r bytes of to") to.took(count(r, n));
+}
+
+pub fn write(fd: i32, b: &[u8]) -> isize {
+    return unsafe("syscall: write reads the bytes of b, borrowed for the call") sys.sc(sys.NR_WRITE, fd as% usize, bytes.addr(b), b.len(), 0, 0, 0);
+}
+
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    return unsafe("syscall: openat reads the C string path and no other memory") sys.sc(sys.NR_OPENAT, dirfd as% usize, path.at(), flags as usize, mode as usize, 0, 0);
+}
+
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    return unsafe("syscall: fstat writes a struct stat, at most 144 bytes, into st, borrowed exclusively") sys.sc(sys.NR_FSTAT, fd as% usize, st as *mut [u8; 144] as usize, 0, 0, 0, 0);
+}
+
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("syscall: renameat2 reads the C strings old and new and no other memory") sys.sc(sys.NR_RENAMEAT2, olddir as% usize, old.at(), newdir as% usize, new.at(), flags as usize, 0);
+}
+
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    return unsafe("syscall: mkdirat reads the C string path and no other memory") sys.sc(sys.NR_MKDIRAT, dirfd as% usize, path.at(), mode as usize, 0, 0, 0);
+}
+
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("syscall: unlinkat reads the C string path and no other memory") sys.sc(sys.NR_UNLINKAT, dirfd as% usize, path.at(), flags as usize, 0, 0, 0);
+}
+
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("syscall: utimensat reads the C string path; its times pointer is null, so it reads no other memory") sys.sc(sys.NR_UTIMENSAT, dirfd as% usize, path.at(), 0, flags as usize, 0, 0);
+}
+
+pub fn chdir(path: &bytes.CStr) -> isize {
+    return unsafe("syscall: chdir reads the C string path and no other memory") sys.sc(sys.NR_CHDIR, path.at(), 0, 0, 0, 0, 0);
+}
+
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
+    return unsafe("syscall: memfd_create reads the C string name and no other memory") sys.sc(sys.NR_MEMFD_CREATE, name.at(), flags as usize, 0, 0, 0, 0);
+}
+
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
+    let n = fds.len() / 2;
+    let t = match ts { Option.Some(x) => x as *mut [i64; 2] as usize, Option.None => 0usize };
+    let mut fp = 0usize;
+    if n > 0 { fp = &mut fds[0] as *mut u32 as usize; }
+    return unsafe("syscall: ppoll writes only the revents words of the n records of fds, borrowed exclusively, and reads and writes ts, lent the same way") sys.sc(sys.NR_PPOLL, fp, n, t, 0, 8, 0);
 }

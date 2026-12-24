@@ -202,6 +202,7 @@ aarch64-linux/debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.st
 aarch64-linux/debug/tests/conformance/effects/import_promise.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/io_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/lock_ok.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/effects/lock_word_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/map_clear_without_trap.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/park_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/question_all_ok.stv/ ir.layout1
@@ -211,6 +212,8 @@ aarch64-linux/debug/tests/conformance/effects/report/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/select_fn_items.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/trap_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/trap_ok_release.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/effects/try_lock_ok.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/effects/try_lock_without_trap.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/unsafe_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/effects/vec_index_fact_ok.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/langmd/block_0.stv/ ir.layout1
@@ -473,6 +476,9 @@ aarch64-linux/debug/tests/conformance/run/load_fold_overflow_release.stv/ ir.lay
 aarch64-linux/debug/tests/conformance/run/load_fold_release.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/run/local_part_stores.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/run/local_part_stores_release.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/run/lock_guard_containers.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/run/lock_guard_moves.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/run/lock_pair_guards.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/run/lock_pair_same.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/run/mem_forget.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/run/mutex_drop_guard.stv/ ir.layout1
@@ -724,6 +730,7 @@ aarch64-linux/debug/tests/conformance/simd/run_while_sat_trap.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/arena_edges.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/arena_slices.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/arena_slices_overflow.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/atomic_words.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/bitset_bounds.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/bitset_len_mismatch.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/bitset_ops.stv/ ir.layout1
@@ -754,6 +761,8 @@ aarch64-linux/debug/tests/conformance/std/idx_none_index.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/idx_of_bounds.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/io_dirs/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/io_metadata/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/io_path_kinds.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/join_in_drop.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/map_btree.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/map_drops.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/map_hash.stv/ ir.layout1
@@ -789,6 +798,7 @@ aarch64-linux/debug/tests/conformance/std/one_thread_spin_scope.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/pair_alignment.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/par_for_mut_nested.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/path_ops.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/process_child_sees_all.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/run_wasm_arena_slices.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/run_wasm_endian.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/slice_cast.stv/ ir.layout1
@@ -821,7 +831,10 @@ aarch64-linux/debug/tests/conformance/std/sort_no_order.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/string_ergo.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/string_utf8_edges.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/sync_parts_in_order.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/thread_cpu_names.stv/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/thread_cpu_off.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/thread_guard_overflow/ ir.layout1
+aarch64-linux/debug/tests/conformance/std/thread_many_joins.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/thread_non_guard_fault.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/time_monotonic.stv/ ir.layout1
 aarch64-linux/debug/tests/conformance/std/vec_capacity_edges.stv/ ir.layout1
@@ -1150,6 +1163,7 @@ aarch64-linux/release/tests/conformance/effects/fn_value_writes/stack_ptr_store.
 aarch64-linux/release/tests/conformance/effects/import_promise.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/io_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/lock_ok.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/effects/lock_word_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/map_clear_without_trap.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/park_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/question_all_ok.stv/ opt.layout1
@@ -1159,6 +1173,8 @@ aarch64-linux/release/tests/conformance/effects/report/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/select_fn_items.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/trap_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/trap_ok_release.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/effects/try_lock_ok.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/effects/try_lock_without_trap.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/unsafe_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/effects/vec_index_fact_ok.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/langmd/block_0.stv/ opt.layout1
@@ -1421,6 +1437,9 @@ aarch64-linux/release/tests/conformance/run/load_fold_overflow_release.stv/ opt.
 aarch64-linux/release/tests/conformance/run/load_fold_release.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/run/local_part_stores.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/run/local_part_stores_release.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/run/lock_guard_containers.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/run/lock_guard_moves.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/run/lock_pair_guards.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/run/lock_pair_same.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/run/mem_forget.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/run/mutex_drop_guard.stv/ opt.layout1
@@ -1672,6 +1691,7 @@ aarch64-linux/release/tests/conformance/simd/run_while_sat_trap.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/arena_edges.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/arena_slices.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/arena_slices_overflow.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/std/atomic_words.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/bitset_bounds.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/bitset_len_mismatch.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/bitset_ops.stv/ opt.layout1
@@ -1702,6 +1722,8 @@ aarch64-linux/release/tests/conformance/std/idx_none_index.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/idx_of_bounds.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/io_dirs/ opt.layout1
 aarch64-linux/release/tests/conformance/std/io_metadata/ opt.layout1
+aarch64-linux/release/tests/conformance/std/io_path_kinds.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/std/join_in_drop.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/map_btree.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/map_drops.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/map_hash.stv/ opt.layout1
@@ -1737,6 +1759,7 @@ aarch64-linux/release/tests/conformance/std/one_thread_spin_scope.stv/ opt.layou
 aarch64-linux/release/tests/conformance/std/pair_alignment.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/par_for_mut_nested.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/path_ops.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/std/process_child_sees_all.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/run_wasm_arena_slices.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/run_wasm_endian.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/slice_cast.stv/ opt.layout1
@@ -1769,7 +1792,10 @@ aarch64-linux/release/tests/conformance/std/sort_no_order.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/string_ergo.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/string_utf8_edges.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/sync_parts_in_order.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/std/thread_cpu_names.stv/ opt.layout1
+aarch64-linux/release/tests/conformance/std/thread_cpu_off.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/thread_guard_overflow/ opt.layout1
+aarch64-linux/release/tests/conformance/std/thread_many_joins.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/thread_non_guard_fault.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/time_monotonic.stv/ opt.layout1
 aarch64-linux/release/tests/conformance/std/vec_capacity_edges.stv/ opt.layout1
@@ -2090,6 +2116,7 @@ x86_64-linux/debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv
 x86_64-linux/debug/tests/conformance/effects/import_promise.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/io_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/lock_ok.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/effects/lock_word_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/map_clear_without_trap.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/park_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/question_all_ok.stv/ ir.layout1
@@ -2099,6 +2126,8 @@ x86_64-linux/debug/tests/conformance/effects/report/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/select_fn_items.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/trap_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/trap_ok_release.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/effects/try_lock_ok.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/effects/try_lock_without_trap.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/unsafe_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/effects/vec_index_fact_ok.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/langmd/block_0.stv/ ir.layout1
@@ -2361,6 +2390,9 @@ x86_64-linux/debug/tests/conformance/run/load_fold_overflow_release.stv/ ir.layo
 x86_64-linux/debug/tests/conformance/run/load_fold_release.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/run/local_part_stores.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/run/local_part_stores_release.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/run/lock_guard_containers.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/run/lock_guard_moves.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/run/lock_pair_guards.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/run/lock_pair_same.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/run/mem_forget.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/run/mutex_drop_guard.stv/ ir.layout1
@@ -2611,6 +2643,7 @@ x86_64-linux/debug/tests/conformance/simd/run_while_sat_trap.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/arena_edges.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/arena_slices.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/arena_slices_overflow.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/atomic_words.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/bitset_bounds.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/bitset_len_mismatch.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/bitset_ops.stv/ ir.layout1
@@ -2641,6 +2674,8 @@ x86_64-linux/debug/tests/conformance/std/idx_none_index.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/idx_of_bounds.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/io_dirs/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/io_metadata/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/io_path_kinds.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/join_in_drop.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/map_btree.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/map_drops.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/map_hash.stv/ ir.layout1
@@ -2676,6 +2711,7 @@ x86_64-linux/debug/tests/conformance/std/one_thread_spin_scope.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/pair_alignment.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/par_for_mut_nested.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/path_ops.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/process_child_sees_all.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/run_wasm_arena_slices.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/run_wasm_endian.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/slice_cast.stv/ ir.layout1
@@ -2708,7 +2744,10 @@ x86_64-linux/debug/tests/conformance/std/sort_no_order.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/string_ergo.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/string_utf8_edges.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/sync_parts_in_order.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/thread_cpu_names.stv/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/thread_cpu_off.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/thread_guard_overflow/ ir.layout1
+x86_64-linux/debug/tests/conformance/std/thread_many_joins.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/thread_non_guard_fault.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/time_monotonic.stv/ ir.layout1
 x86_64-linux/debug/tests/conformance/std/vec_capacity_edges.stv/ ir.layout1
@@ -3026,6 +3065,7 @@ x86_64-linux/release/tests/conformance/effects/fn_value_writes/stack_ptr_store.s
 x86_64-linux/release/tests/conformance/effects/import_promise.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/io_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/lock_ok.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/effects/lock_word_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/map_clear_without_trap.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/park_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/question_all_ok.stv/ opt.layout1
@@ -3035,6 +3075,8 @@ x86_64-linux/release/tests/conformance/effects/report/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/select_fn_items.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/trap_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/trap_ok_release.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/effects/try_lock_ok.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/effects/try_lock_without_trap.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/unsafe_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/effects/vec_index_fact_ok.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/langmd/block_0.stv/ opt.layout1
@@ -3297,6 +3339,9 @@ x86_64-linux/release/tests/conformance/run/load_fold_overflow_release.stv/ opt.l
 x86_64-linux/release/tests/conformance/run/load_fold_release.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/run/local_part_stores.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/run/local_part_stores_release.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/run/lock_guard_containers.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/run/lock_guard_moves.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/run/lock_pair_guards.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/run/lock_pair_same.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/run/mem_forget.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/run/mutex_drop_guard.stv/ opt.layout1
@@ -3547,6 +3592,7 @@ x86_64-linux/release/tests/conformance/simd/run_while_sat_trap.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/arena_edges.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/arena_slices.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/arena_slices_overflow.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/std/atomic_words.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/bitset_bounds.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/bitset_len_mismatch.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/bitset_ops.stv/ opt.layout1
@@ -3577,6 +3623,8 @@ x86_64-linux/release/tests/conformance/std/idx_none_index.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/idx_of_bounds.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/io_dirs/ opt.layout1
 x86_64-linux/release/tests/conformance/std/io_metadata/ opt.layout1
+x86_64-linux/release/tests/conformance/std/io_path_kinds.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/std/join_in_drop.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/map_btree.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/map_drops.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/map_hash.stv/ opt.layout1
@@ -3612,6 +3660,7 @@ x86_64-linux/release/tests/conformance/std/one_thread_spin_scope.stv/ opt.layout
 x86_64-linux/release/tests/conformance/std/pair_alignment.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/par_for_mut_nested.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/path_ops.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/std/process_child_sees_all.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/run_wasm_arena_slices.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/run_wasm_endian.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/slice_cast.stv/ opt.layout1
@@ -3644,7 +3693,10 @@ x86_64-linux/release/tests/conformance/std/sort_no_order.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/string_ergo.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/string_utf8_edges.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/sync_parts_in_order.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/std/thread_cpu_names.stv/ opt.layout1
+x86_64-linux/release/tests/conformance/std/thread_cpu_off.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/thread_guard_overflow/ opt.layout1
+x86_64-linux/release/tests/conformance/std/thread_many_joins.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/thread_non_guard_fault.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/time_monotonic.stv/ opt.layout1
 x86_64-linux/release/tests/conformance/std/vec_capacity_edges.stv/ opt.layout1

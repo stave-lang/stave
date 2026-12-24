@@ -4,3 +4,30 @@ src/main.stv:34:8: warning[E1411]: `rec fn main.f4` is on no call cycle
   src/main.stv:34:8: no instance of this fn recurses
   fix: remove `rec`: the fn is not recursive
   edit src/main.stv:34:1 (4 bytes): ""
+=== conformance/run/lock_guard_misuse.stv
+lock_guard_misuse.stv:7:9: error[E0412]: view of type `MutexGuard<u32, 1>` passed to `forget`
+  lock_guard_misuse.stv:7:9: view argument
+  fix: remove the `forget` call and let the view go out of scope
+lock_guard_misuse.stv:16:5: error[E0501]: cannot drop `m`: it has a live `&` borrow
+  lock_guard_misuse.stv:16:5: drop here
+  lock_guard_misuse.stv:15:13: `&` borrow of `m` created here
+  lock_guard_misuse.stv:17:15: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+lock_guard_misuse.stv:23:13: error[E0501]: cannot move `m`: it has a live `&` borrow
+  lock_guard_misuse.stv:23:13: move here
+  lock_guard_misuse.stv:22:13: `&` borrow of `m` created here
+  lock_guard_misuse.stv:24:17: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+lock_guard_misuse.stv:29:12: error[E0512]: returned value borrows local `m`
+  lock_guard_misuse.stv:29:12: returned here
+  lock_guard_misuse.stv:28:9: `m` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+=== conformance/run/lock_guard_slots.stv
+lock_guard_slots.stv:5:24: error[E0414]: `MutexGuard<u32, 1>` is a view, and `std.slots.Slots` does not accept views: its parameter `T` has no `view` bound
+  lock_guard_slots.stv:5:24: view type argument
+  <ROOT>/std/slots.stv:LL:CC: `T` declared here
+  fix: keep `MutexGuard<u32, 1>` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value
+lock_guard_slots.stv:7:24: error[E0414]: `Option<MutexGuard<u32, 1>>` is a view, and `std.slots.Slots` does not accept views: its parameter `T` has no `view` bound
+  lock_guard_slots.stv:7:24: view type argument
+  <ROOT>/std/slots.stv:LL:CC: `T` declared here
+  fix: keep `Option<MutexGuard<u32, 1>>` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value

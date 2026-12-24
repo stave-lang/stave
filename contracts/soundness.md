@@ -564,7 +564,7 @@ claim of its block's obligation, never checked); a system-call intrinsic is `io`
 and `cpu_init` have every effect; a trapping instruction of the node's checked IR after the removal
 of proven checks is `trap`, and a `panic.out_of_memory` there is `alloc`; membership in a call cycle
 is `rec` and `trap`; an `unsafe(..)` outside the built-in packages is `unsafe`; a `scope` and
-the runtime's file waits (`read`, `write`, `pread64`, `pwrite64`, `openat`, `flock`) are `block`; a
+the runtime's file waits (`read`, `write`, `openat`) are `block`; a
 `spawn` is `alloc io trap`. A node's set is its own effects and, over each edge, the callee's set
 minus the deny clause of a fn-value call's type: every value of that type is checked where it is
 made or converted (E1403 case `made`, and the coercion rule between fn types). A conversion of a
@@ -747,9 +747,7 @@ return type are those of the call's fn type: a call through a value made at anot
 (LANG.md §3), and a value moves only between fn types of equal params and return.
 No bound for a node that calls C code, for one with a fn-value call
 but no such edge (or any fn-value call while some function made into a value has no node at all;
-the call in `runtime.thread.run_queued` is
-left out: it runs a queued spawn body at the join only in an image without a stack table, and
-every built image has one; a failed thread creation panics, so no spawn body runs on the joiner's
+a failed thread creation panics, so no spawn body runs on the joiner's
 stack), or for one on or above a cycle. The panic report entries (`runtime.panic.trap` and the
 other `-> never` report fns) run on the thread's alternate signal stack: their entry moves the
 stack pointer there before it touches the stack (contracts/intrinsics.md "Alternate stack"), so

@@ -1,0 +1,66 @@
+//~ EXIT 0
+import std.debug;
+import std.mem;
+import std.sync;
+
+fn free(m: &sync.Mutex<u32, 1>) -> bool {
+    return m.try_lock().is_some();
+}
+
+fn names(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 1>) {
+    {
+        let (mut ga, gb) = sync.lock_pair(a, b);
+        debug.assert(!free(a) && !free(b), "a pair holds both");
+        let (was, other) = (*ga.get(), *gb.get());
+        *ga.get_mut() = was + 10;
+        mem.drop(ga);
+        debug.assert(free(a) && !free(b), "the first guard is the lock of the first mutex");
+        debug.assert(*gb.get() == other, "the second still reads the second value");
+    }
+    debug.assert(free(a) && free(b), "the end of the scope gives the second back");
+    {
+        let (ga, gb) = sync.lock_pair(a, b);
+        mem.drop(gb);
+        debug.assert(!free(a) && free(b), "the second guard is the lock of the second mutex");
+        debug.assert(*ga.get() >= 10, "the first still reads the first value");
+    }
+    {
+        let both = sync.lock_pair(a, b);
+        debug.assert(!free(a) && !free(b), "a pair in one local holds both");
+    }
+    debug.assert(free(a) && free(b), "and gives both back");
+}
+
+view struct Look {
+    a: &sync.Mutex<u32, 1>,
+    b: &sync.Mutex<u32, 1>,
+    seen: &mut (bool, bool),
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        *self.seen = (free(self.a), free(self.b));
+    }
+}
+
+fn order(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 1>) -> (bool, bool) {
+    let mut seen = (false, false);
+    {
+        let (ga, gb) = sync.lock_pair(a, b);
+        let first = ga;
+        let look = Look.{ a: a, b: b, seen: &mut seen };
+        let last = gb;
+    }
+    return seen;
+}
+
+fn main() -> i32 {
+    let mut ms = [sync.Mutex::<u32, 1>.new(1), sync.Mutex::<u32, 1>.new(2)];
+    names(&ms[0], &ms[1]);
+    names(&ms[1], &ms[0]);
+    let (low, high) = (order(&ms[0], &ms[1]), order(&ms[1], &ms[0]));
+    debug.assert(!low.0 && low.1 && !high.0 && high.1, "guards end in the reverse order of their names, in either order of addresses");
+    debug.assert(*ms[0].get_mut() == 11, "the first value was written through its own guard");
+    debug.assert(*ms[1].get_mut() == 12, "and so was the second");
+    return 0;
+}

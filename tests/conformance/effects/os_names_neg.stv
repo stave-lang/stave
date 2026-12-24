@@ -1,0 +1,50 @@
+//~ CHECK-ONLY
+import std.io;
+import std.process;
+import std.string;
+import std.sync;
+import std.vec;
+
+fn reads() without(io) { //~ ERROR E1401
+    let _ = io.read_all(0);
+}
+
+fn read_waits() without(block) { //~ ERROR E1401
+    let _ = io.read_all(0);
+}
+
+fn writes() without(io) { //~ ERROR E1401
+    let _ = io.write_all(1, &[10u8]);
+}
+
+fn write_waits() without(block) { //~ ERROR E1401
+    let _ = io.write_all(1, &[10u8]);
+}
+
+fn opens() without(io) { //~ ERROR E1401
+    let _ = io.kind("/");
+}
+
+fn open_waits() without(block) { //~ ERROR E1401
+    let _ = io.kind("/");
+}
+
+fn polls() without(io) { //~ ERROR E1401
+    let args = vec.Vec::<string.String>.new();
+    let _ = process.run_image("t", &[0u8], args.as_slice(), "", false, 0);
+}
+
+fn poll_waits() without(block) { //~ ERROR E1401
+    let args = vec.Vec::<string.String>.new();
+    let _ = process.run_image("t", &[0u8], args.as_slice(), "", false, 0);
+}
+
+fn sleeps(m: &sync.Mutex<u32, 1>) without(lock) { //~ ERROR E1401
+    let _ = *m.lock().get();
+}
+
+fn first_use_sleeps(o: &sync.Once<u32, 1>) without(lock) { //~ ERROR E1401
+    let _ = *o.get_or_init(fn() -> u32 { return 1; });
+}
+
+fn main() {}

@@ -1,0 +1,63 @@
+//~ CHECK-ONLY
+import std.atomic;
+import std.cell;
+import std.io;
+import std.sync;
+import std.thread;
+
+fn write_while_borrowed() -> i32 {
+    let mut c = cell.Cell::<u32>.new(1);
+    let r = c.v.get_mut();
+    c.set(5); //~ ERROR E0501
+    *r = 2;
+    return 0;
+}
+
+static C: cell.Cell<u32> = cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) }; //~ ERROR E0417
+
+fn in_a_static() -> i32 {
+    C.set(3);
+    return C.get() as% i32;
+}
+
+static N1: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+
+fn send_a_guard() -> i32 {
+    let g = N1.lock();
+    let (_a, _b) = thread.join(fn() -> u64 {
+        let h = g; //~ ERROR E0504
+        return *h.get();
+    }, fn() -> u64 { return 1; });
+    return 0;
+}
+
+fn outlive_the_mutex() -> i32 {
+    let mut o: Option<&mut u64> = Option.None;
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let mut g = m.lock();
+    let r = g.get_mut();
+    let v = m.into_inner(); //~ ERROR E0501
+    *r = 5;
+    return v as% i32;
+}
+
+static M2: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+static N2: sync.Mutex<Option<sync.MutexGuard<u64, 1>>, 2> = sync.Mutex::<Option<sync.MutexGuard<u64, 1>>, 2>.new(Option.None); //~ ERROR E0413
+//~^ ERROR E0414
+//~^^ ERROR E0414
+
+fn guard_in_a_static() -> i32 {
+    let g = M2.lock();
+    let mut h = N2.lock(); //~ ERROR E0414
+    *h.get_mut() = Option.Some(g);
+    return 0;
+}
+
+fn words_while_borrowed() {
+    let mut w = atomic.U64s::<2>.{ v: cell.UnsafeCell::<[u64; 2]>.new([0; 2]) };
+    let r = w.v.get_mut();
+    w.cells()[0].store(1); //~ ERROR E0501
+    r[0] = 3;
+}
+
+fn main() {}

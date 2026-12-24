@@ -1,5 +1,7 @@
 import runtime.alloc;
 import runtime.os;
+import runtime.pages;
+import runtime.state;
 import std.atomic;
 import std.debug;
 import std.thread;
@@ -75,8 +77,8 @@ fn every_resize() {
                 let p = alloc.alloc(n, ALIGNS[a]);
                 unsafe("p is a fresh block of n bytes; q replaces it") {
                     mark(p, n, old);
-                    let q = alloc.realloc(p, n, ALIGNS[a], m);
-                    debug.assert(q as usize % ALIGNS[a] == 0, "a resized block is aligned");
+                    let q = alloc.try_realloc(p, n, ALIGNS[a], m);
+                    debug.assert(q as usize != 0 && q as usize % ALIGNS[a] == 0, "a resized block is aligned");
                     check(q, if n < m then n else m, n, old);
                     mark(q, m, to);
                     check(q, m, m, to);
@@ -90,8 +92,8 @@ fn every_resize() {
 fn a_block_stays_inside_its_class() {
     let p = alloc.alloc(33000, 8);
     unsafe("p is live and freed once, with its last size") {
-        debug.assert(alloc.realloc(p, 33000, 8, 49152) as usize == p as usize, "33000 to 49152 bytes");
-        debug.assert(alloc.realloc(p, 49152, 8, 32769) as usize == p as usize, "and back to 32769");
+        debug.assert(alloc.try_realloc(p, 33000, 8, 49152) as usize == p as usize, "33000 to 49152 bytes");
+        debug.assert(alloc.try_realloc(p, 49152, 8, 32769) as usize == p as usize, "and back to 32769");
         alloc.free(p, 32769, 8);
         debug.assert(alloc.alloc(40000, 8) as usize == p as usize, "a freed block is the next one of its class");
         alloc.free(p, 40000, 8);
@@ -104,11 +106,11 @@ fn the_count_of_mapped_bytes_is_exact() {
     let p = alloc.alloc(300000, 8);
     debug.assert(large() == start + 303104, "whole pages");
     unsafe("p is live and freed once, with its last size") {
-        let q = alloc.realloc(p, 300000, 8, 1048577);
+        let q = alloc.try_realloc(p, 300000, 8, 1048577);
         debug.assert(large() == start + 1052672, "grown");
-        let r = alloc.realloc(q, 1048577, 8, 100000);
+        let r = alloc.try_realloc(q, 1048577, 8, 100000);
         debug.assert(large() == start + 131072, "shrunk into a class");
-        let s = alloc.realloc(r, 100000, 8, 500000);
+        let s = alloc.try_realloc(r, 100000, 8, 500000);
         debug.assert(large() == start + 503808, "and out of it");
         alloc.free(s, 500000, 8);
     }
@@ -277,7 +279,7 @@ fn fill_the_address_space() -> vec.Vec<(usize, usize)> {
     let mut maps = vec.Vec::<(usize, usize)>.with_capacity(4096);
     let mut len: usize = 1 << 46;
     while len >= 4096 {
-        let r = unsafe("fresh pages of no access the kernel picks") os.mmap(0, len, os.PROT_NONE, os.MAP_PRIVATE | os.MAP_ANONYMOUS | os.MAP_NORESERVE, -1, 0);
+        let r = os.map_pages(len, os.MAP_NORESERVE);
         if r < 0 {
             len = len / 2;
         } else {
@@ -306,7 +308,26 @@ fn a_thread_starts_in_the_room_of_the_kept_blocks() {
     debug.assert(large() + 24 * 256 * KIB <= kept, "the kept blocks made the room");
 }
 
+fn values_in_fenced_pages_keep_apart() {
+    let page = state.page_size();
+    let fresh = pages.map(4 * page, 0).ok().unwrap();
+    let mut f = fresh.fence(&[(0usize, page)]).ok().unwrap();
+    debug.assert(f.place(page - 8, 1u64).is_none(), "a value in the guard");
+    debug.assert(f.place(page + 4, 1u64).is_none(), "a value at an odd address");
+    let a = f.place(page, [1u64, 2, 3]).unwrap();
+    debug.assert(f.place(page + 16, 4u64).is_none(), "a value over the end of another");
+    debug.assert(f.place(page, 4u64).is_none(), "a value over the start of another");
+    let b = f.place(page + 24, 4u64).unwrap();
+    debug.assert(f.place(4 * page - 8, [5u64, 6]).is_none(), "a value past the end");
+    debug.assert(f.place(4 * page, 5u64).is_none(), "a value after the end");
+    debug.assert(f.place(4 * page - 8, 5u64).is_some(), "the last word");
+    let sum = unsafe("both values lie in pages that f still owns") ((*a)[2] + *b);
+    debug.assert(sum == 7, "both values are whole");
+    debug.assert(f.unmap(), "unmapped");
+}
+
 fn main() -> i32 {
+    values_in_fenced_pages_keep_apart();
     capacities_follow_the_classes();
     every_size_and_alignment();
     every_resize();

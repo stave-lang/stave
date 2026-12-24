@@ -13,14 +13,20 @@ extern "stave-intrinsic" {
 
 pub unsafe("path is a readable NUL-terminated C string and flags are valid dlopen flags")
 fn open(path: usize, flags: usize) -> usize {
-    return unsafe("caller guarantees path is NUL-terminated and flags are valid for dlopen") dl_open(path, flags);
+    return unsafe("c-call: path is NUL-terminated and flags are valid for dlopen (this fn's obligation)") dl_open(path, flags);
 }
 
 pub unsafe("handle is 0 or an open dlopen handle and name is a readable NUL-terminated C symbol name")
 fn sym(handle: usize, name: usize) -> usize {
-    return unsafe("caller guarantees handle and NUL-terminated symbol name are valid for dlsym") dl_sym(handle, name);
+    return unsafe("c-call: handle is 0 or open and name is NUL-terminated, as dlsym wants them (this fn's obligation)") dl_sym(handle, name);
+}
+
+pub fn find(name: &[u8]) -> usize {
+    let n = name.len();
+    if n == 0 || name[n - 1] != 0 { return 0; }
+    return unsafe("c-call: name ends in a NUL, so dlsym reads no further, and handle 0 searches what is loaded") dl_sym(0, &name[0] as *const u8 as usize);
 }
 
 pub fn error() -> usize {
-    return unsafe("dlerror returns 0 or the address of a static/thread-local C error string without dereferencing") dl_error();
+    return unsafe("c-call: dlerror takes nothing and gives 0 or the address of a C string, which nobody reads here") dl_error();
 }

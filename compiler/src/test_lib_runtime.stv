@@ -75,6 +75,7 @@ fn built_with(path: &str, target: &str, link: u8, release: bool, dumps: u32, edi
     cli.release = release;
     cli.emit = dumps != 0;
     cli.dumps = dumps;
+    cli.summary = true;
     return build_cmd.execute_set(&cli, &fl, &set, &tgt);
 }
 
@@ -94,6 +95,32 @@ test fn the_context_pool_and_the_held_list_run_in_an_executable() {
     }
 }
 
+fn refusals(err: &[u8]) -> string.String {
+    let mut out = string.String.new();
+    let name = mem.str_bytes("refused.stv:");
+    let mid = mem.str_bytes(": error[");
+    let mut rest = err;
+    loop {
+        let found = rest.find_slice(mid);
+        if found.is_none() { return out; }
+        let m = found.unwrap();
+        let mut k = m;
+        while !rest[k..rest.len()].starts_with(name) { k = k - 1; }
+        let at = &rest[k + name.len()..m];
+        let line = text.lossy_str(&at[0..at.find_byte(58).unwrap()]);
+        let code = text.lossy_str(&rest[m + mid.len()..m + mid.len() + 5]);
+        out.push_str(f"{line} {code}\n".as_str());
+        rest = &rest[m + mid.len()..rest.len()];
+    }
+}
+
+test fn a_context_a_pool_and_a_held_list_refuse_what_their_owner_must_promise() {
+    let b = built("tests/runtime-ctx/refused.stv", files.LINK_EXE, false, 0);
+    debug.assert(b.code == fmt_cmd.EXIT_USER && !b.has_elf, "the program is refused");
+    let got = refusals(b.err.as_slice());
+    debug.assert(text.eq_str(got.as_bytes(), "11 E0803\n15 E0803\n16 E0803\n20 E0106\n21 E0106\n22 E0106\n27 E0802\n"), got.as_str());
+}
+
 test fn the_allocator_keeps_blocks_apart_and_counts_what_it_maps() {
     let args = vec.Vec::<string.String>.new();
     for r in 0..2u32 {
@@ -102,6 +129,26 @@ test fn the_allocator_keeps_blocks_apart_and_counts_what_it_maps() {
         let o = process.run_image("runtime-alloc", b.elf.as_slice(), args.as_slice(), "", true, 60000).unwrap();
         debug.assert(o.exit == 0 && !o.timed_out, text.lossy_str(o.stderr.as_slice()).as_str());
     }
+}
+
+fn refused_thread(old: &str, new: &str, code: &str) {
+    let path = test_kit.repo("tests/conformance/std/thread_many_joins.stv");
+    let b = built_with(path.as_str(), "x86_64-linux", files.LINK_EXE, false, 0, &[(old, new)]);
+    let err = text.lossy_str(b.err.as_slice());
+    debug.assert(b.code == fmt_cmd.EXIT_USER, f"{new}: accepted");
+    debug.assert(test_kit.has(b.err.as_slice(), f"error[{code}]") && test_kit.has(b.err.as_slice(), "thread.stv:"), f"{new}: want {code}, got {err}");
+}
+
+test fn the_thread_module_refuses_a_second_use_of_a_record() {
+    refused_thread("    t.wait().free();\n", "    t.wait().free();\n    t.wait().free();\n", "E0502");
+    refused_thread("            i.free();\n", "            i.free();\n            i.free();\n", "E0502");
+    refused_thread("Result.Ok(h) => { return h; }", "Result.Ok(h) => {\n            h.free();\n            cannot_create();\n        }", "E0208");
+    refused_thread("    r.owner().pages = Option.Some(p);\n    return r;\n", "    r.owner().pages = Option.Some(p);\n    r.free();\n    return r;\n", "E0502");
+    refused_thread("        h.of.owner().next = Option.Some(old);\n", "        h.of.owner().next = Option.Some(old);\n        h.of.owner().next = Option.Some(old);\n", "E0502");
+    refused_thread("    *list = h.into_raw();\n", "    *list = h.into_raw();\n    *list = h.into_raw();\n", "E0502");
+    refused_thread("{ let _ = p.unmap(); }", "{\n                let _ = p.unmap();\n                let _ = p.unmap();\n            }", "E0502");
+    refused_thread("            let th = idle.record();\n", "            let th = idle.record();\n            let _ = idle.owner();\n", "E0501");
+    refused_thread("unsafe(\"thread: h came from start, and this is its only join (this fn's obligation)\") ", "", "E0803");
 }
 
 fn refused_map(edits: &[(&str, &str)], code: &str) {
@@ -120,6 +167,18 @@ test fn the_map_module_refuses_a_slot_used_twice_and_a_store_that_no_clause_name
     refused_map(&[("    pub fn try_insert(&mut self from key + val, key: K, val: V) -> Result<Option<V>, (K, V)> from copy self + key + val {\n        let site = panic.user_site();\n        let t =", "    pub fn try_insert(&mut self, key: K, val: V) -> Result<Option<V>, (K, V)> from copy self + key + val {\n        let site = panic.user_site();\n        let t ="), (try_over, "                if e.key.eq(&key) { return Result.Ok(Option.None); }\n")], "E0513");
     refused_map(&[("                if s.hash != 0 { let (_, _dead) = s.take(); }\n", "                if s.hash != 0 {\n                    let (_, _dead) = s.take();\n                    let (_, _again) = s.take();\n                }\n")], "E0502");
     refused_map(&[("                let mut to = self.slot_mut(hole);\n", "                let mut to = self.slot_mut(hole);\n                self.clear();\n")], "E0501");
+}
+
+test fn the_stack_of_each_started_thread_is_bounded() {
+    let b = built("tests/conformance/run/stack_par_for_spawn", files.LINK_EXE, true, 0);
+    let err = text.lossy_str(b.err.as_slice());
+    debug.assert(b.code == fmt_cmd.EXIT_OK, err.as_str());
+    let lines = text.lossy_str(b.lines.as_slice());
+    let want = ["stack: main: 1", "stack: thread `std.thread.run.0`: 1", "stack: spawn at src/main.stv:35:9: "];
+    for k in 0..want.len() {
+        let w = want[k];
+        debug.assert(test_kit.has(b.lines.as_slice(), w), f"no {w} in {lines}");
+    }
 }
 
 const LOCKS: &str = "import std.sync;\n\nstatic CELL: sync.Mutex<u32, 1> = sync.Mutex.new(1);\nstatic LAZY: sync.Once<u32, 2> = sync.Once.new();\n\npub extern \"C\" fn nl_locks() -> u32 {\n    let g = CELL.lock();\n    let v = LAZY.get_or_init(fn() -> u32 { return 2; });\n    return *g.get() + *v;\n}\n";

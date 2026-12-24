@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+import std.sync;
+
+fn tries(m: &sync.Mutex<u32, 1>) -> u32 without(lock) {
+    match m.try_lock() {
+        Option.Some(g) => { return *g.get(); }
+        Option.None => { return 0; }
+    }
+}
+
+fn main() {}

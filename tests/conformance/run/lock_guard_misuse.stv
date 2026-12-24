@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+import std.mem;
+import std.sync;
+
+fn forgets(m: &sync.Mutex<u32, 1>) {
+    let g = m.lock();
+    mem.forget(g); //~ ERROR E0412
+}
+
+fn outlives() -> u32 {
+    let other = sync.Mutex::<u32, 1>.new(0);
+    let mut g = other.try_lock();
+    {
+        let m = sync.Mutex::<u32, 1>.new(1);
+        g = m.try_lock();
+    } //~ ERROR E0501
+    return if g.is_some() then 1u32 else 0u32;
+}
+
+fn moved() -> u32 {
+    let m = sync.Mutex::<u32, 1>.new(1);
+    let g = m.lock();
+    let v = m.into_inner(); //~ ERROR E0501
+    return v + *g.get();
+}
+
+fn returned() -> sync.MutexGuard<u32, 1> {
+    let m = sync.Mutex::<u32, 1>.new(1);
+    return m.lock(); //~ ERROR E0512
+}
+
+fn main() {}

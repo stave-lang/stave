@@ -1,0 +1,121 @@
+import runtime.link;
+import std.cell;
+import own.blocks;
+
+pub const NRING: usize = 32;
+pub const NO_SITE: u32 = 0xFFFF_FFFF;
+pub const USER_SITE: usize = 16;
+
+pub struct Trail {
+    w: cell.Cell<u64>,
+}
+
+impl Trail {
+    pub fn retrace(&self, origin: u32, vias: u32) {
+        self.w.set(origin as u64 | (vias as u64) <<% 32);
+    }
+
+    pub fn renew(&self, origin: u32) {
+        self.w.set(origin as u64);
+    }
+
+    pub fn err_site(&self) -> u32 {
+        return self.w.get() as% u32;
+    }
+
+    pub fn vias(&self) -> u32 {
+        return (self.w.get() >> 32) as% u32;
+    }
+}
+
+pub struct Block {
+    this: cell.Cell<usize>,
+    pub thread_id: cell.Cell<u64>,
+    pub user_site: cell.Cell<u32>,
+    pub requires_site: cell.Cell<u32>,
+    pub trail: Trail,
+    pub ring: cell.Cell<[u32; NRING]>,
+    alt_top: cell.Cell<usize>,
+    alt_size: cell.Cell<usize>,
+    pub in_signal: cell.Cell<u32>,
+    pub use_tls_cache: cell.Cell<u32>,
+    pub bins: blocks.Bins,
+    pub counts: cell.Cell<[u8; blocks.NCLASS]>,
+    pub depth: cell.Cell<u8>,
+    pub gpu_ctx_id: u64,
+}
+
+extern "stave-intrinsic" {
+    fn thread_block() -> usize;
+}
+
+pub fn me() -> &Block {
+    return unsafe("the thread pointer addresses this thread's own block, which outlives every frame of the thread") &*(thread_block() as *const Block);
+}
+
+fn own() -> usize {
+    return unsafe("the thread pointer addresses this thread's own block, whatever thread asks") thread_block();
+}
+
+pub fn raw() -> *mut Block {
+    return own() as *mut Block;
+}
+
+pub fn deepen(by: u8) {
+    if !link.is_lib() { return; }
+    let d = &me().depth;
+    d.set(d.get() +% by);
+}
+
+impl Block {
+    pub fn settle(&self) {
+        self.this.set(self as *const Block as usize);
+    }
+
+    pub unsafe("signal: until the thread of this block ends, only its panic reports use the size bytes below top, which are mapped and writable")
+    fn report_on(&self, top: usize, size: usize) {
+        self.alt_top.set(top);
+        self.alt_size.set(size);
+    }
+}
+
+const BLANK: Block = Block.{
+    this: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    thread_id: cell.Cell::<u64>.{ v: cell.UnsafeCell::<u64>.new(0) },
+    user_site: cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) },
+    requires_site: cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) },
+    trail: Trail.{ w: cell.Cell::<u64>.{ v: cell.UnsafeCell::<u64>.new(0) } },
+    ring: cell.Cell::<[u32; NRING]>.{ v: cell.UnsafeCell::<[u32; NRING]>.new([0; NRING]) },
+    alt_top: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    alt_size: cell.Cell::<usize>.{ v: cell.UnsafeCell::<usize>.new(0) },
+    in_signal: cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) },
+    use_tls_cache: cell.Cell::<u32>.{ v: cell.UnsafeCell::<u32>.new(0) },
+    bins: blocks.EMPTY,
+    counts: cell.Cell::<[u8; blocks.NCLASS]>.{ v: cell.UnsafeCell::<[u8; blocks.NCLASS]>.new([0; blocks.NCLASS]) },
+    depth: cell.Cell::<u8>.{ v: cell.UnsafeCell::<u8>.new(0) },
+    gpu_ctx_id: 0,
+};
+
+pub fn new(id: u64, site: u32) -> Block {
+    let b = BLANK;
+    b.thread_id.set(id);
+    b.user_site.set(site);
+    b.trail.renew(NO_SITE);
+    b.use_tls_cache.set(1);
+    return b;
+}
+
+pub struct Main {
+    b: cell.UnsafeCell<Block>,
+}
+
+pub const MAIN: Main = Main.{ b: cell.UnsafeCell::<Block>.new(BLANK) };
+
+unsafe("own hands the block out to the start thread alone, before any other thread exists") impl Sync for Main {}
+
+impl Main {
+    pub unsafe("the caller is the start thread, and no other thread exists yet")
+    fn own(&self) -> &Block from self {
+        return unsafe("entry: the block of the start thread, which is the only thread (this fn's obligation)") &*self.b.get();
+    }
+}

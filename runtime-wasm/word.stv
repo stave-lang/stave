@@ -1,0 +1,56 @@
+import std.cell;
+
+pub struct Word32 {
+    pub v: cell.UnsafeCell<u32>,
+}
+
+pub struct Word64 {
+    pub v: cell.UnsafeCell<u64>,
+}
+
+unsafe("this target runs one thread") impl Sync for Word32 {}
+unsafe("this target runs one thread") impl Sync for Word64 {}
+
+impl Word32 {
+    fn value(&self) -> &cell.Cell<u32> from self {
+        return unsafe("atomic: this target runs one thread, a Cell is its UnsafeCell and nothing else, and no reference to the value of a word exists") &*(self as *const Word32 as *const cell.Cell<u32>);
+    }
+
+    pub fn load(&self) -> u32 { return self.value().get(); }
+    pub fn swap(&self, x: u32) -> u32 { return self.value().replace(x); }
+    pub fn add(&self, x: u32) -> u32 {
+        let v = self.value();
+        let was = v.get();
+        v.set(was +% x);
+        return was;
+    }
+
+    pub fn cas(&self, old: u32, new: u32) -> u32 {
+        let v = self.value();
+        let was = v.get();
+        if was == old { v.set(new); }
+        return was;
+    }
+}
+
+impl Word64 {
+    fn value(&self) -> &cell.Cell<u64> from self {
+        return unsafe("atomic: this target runs one thread, a Cell is its UnsafeCell and nothing else, and no reference to the value of a word exists") &*(self as *const Word64 as *const cell.Cell<u64>);
+    }
+
+    pub fn load(&self) -> u64 { return self.value().get(); }
+    pub fn swap(&self, x: u64) -> u64 { return self.value().replace(x); }
+    pub fn add(&self, x: u64) -> u64 {
+        let v = self.value();
+        let was = v.get();
+        v.set(was +% x);
+        return was;
+    }
+
+    pub fn cas(&self, old: u64, new: u64) -> u64 {
+        let v = self.value();
+        let was = v.get();
+        if was == old { v.set(new); }
+        return was;
+    }
+}
