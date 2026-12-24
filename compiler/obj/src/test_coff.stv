@@ -1,0 +1,359 @@
+import coff;
+import image;
+import reloc;
+import std.debug;
+import std.mem;
+
+fn rd_le(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..n {
+        v = v | ((b[at + i] as u64) << ((8 * i) as% u64));
+    }
+    return v;
+}
+
+fn rd16(b: &[u8], at: usize) -> u16 {
+    return rd_le(b, at, 2) as% u16;
+}
+
+fn rd64(b: &[u8], at: usize) -> u64 {
+    return rd_le(b, at, 8);
+}
+
+fn refused_with(img: &image.Image, want: &str) {
+    match coff.link_object(img) {
+        Result.Ok(_) => { debug.assert(false, "expected COFF link refusal"); }
+        Result.Err(m) => {
+            debug.assert(m.as_slice().eq(mem.str_bytes(want)), "unexpected COFF refusal message");
+        }
+    }
+}
+
+fn basic_obj_image() -> image.Image {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f_ext = img.declare(mem.str_bytes("ext_func"));
+    let f_exp = img.declare(mem.str_bytes("exported_entry"));
+    let f_loc = img.declare(mem.str_bytes("helper"));
+    let r_msg = img.declare(mem.str_bytes("ro_data_long_name"));
+    let d_val = img.declare(mem.str_bytes("g_data"));
+    let b_buf = img.declare(mem.str_bytes("g_bss"));
+    let code_exp = [0xe8u8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x48, 0x8b, 0x05, 0, 0, 0, 0, 0x48, 0x8b, 0x05, 0, 0, 0, 0, 0xc3];
+    debug.assert(img.define_func(f_exp, &code_exp) == image.DEF_OK, "define f_exp");
+    debug.assert(img.add_reloc(1, image.R_X86_PC32, f_loc, -4), "reloc -4");
+    debug.assert(img.add_reloc(6, image.R_X86_PC32, f_ext, -8), "reloc -8");
+    debug.assert(img.add_reloc(13, image.R_X86_PC32, r_msg, 0), "reloc 0");
+    debug.assert(img.add_reloc(20, image.R_X86_PC32, d_val, 12), "reloc +12");
+    let code_loc = [0x90u8, 0xc3];
+    debug.assert(img.define_func(f_loc, &code_loc) == image.DEF_OK, "define f_loc");
+    let ro = [1u8, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    debug.assert(img.define_rodata(r_msg, &ro, 32) == image.DEF_OK, "define r_msg");
+    debug.assert(img.add_reloc(8, image.R_ABS64_BODY, f_loc, 1), "reloc abs64_body");
+    let dat = [0u8; 16];
+    debug.assert(img.define_data(d_val, &dat, 64) == image.DEF_OK, "define d_val");
+    debug.assert(img.add_reloc(0, image.R_ABS64, b_buf, 8), "reloc abs64 +8");
+    debug.assert(img.add_reloc(8, image.R_ABS64, f_exp, -8), "reloc abs64 -8");
+    debug.assert(img.define_bss(b_buf, 40, 4096) == image.DEF_OK, "define b_buf");
+    debug.assert(img.set_export(f_exp), "export f_exp");
+    return img;
+}
+
+test fn empty_image_writes_header_only() {
+    let img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let out = coff.link_object(&img).unwrap();
+    let b = out.as_slice();
+    debug.assert(b.len() == 20, "20-byte header");
+    debug.assert(rd16(b, 0) == 0x8664, "machine amd64");
+    debug.assert(rd16(b, 2) == 0, "0 sections");
+    debug.assert(reloc.rd32(b, 4) == 0, "timestamp 0");
+    debug.assert(reloc.rd32(b, 8) == 0, "symtab ptr 0");
+    debug.assert(reloc.rd32(b, 12) == 0, "0 symbols");
+    debug.assert(rd16(b, 16) == 0, "no optional header");
+    debug.assert(rd16(b, 18) == 0, "characteristics 0");
+}
+
+test fn sections_symbols_relocations_and_determinism() {
+    let img = basic_obj_image();
+    let first = coff.link_object(&img).unwrap();
+    let second = coff.link_object(&img).unwrap();
+    debug.assert(first.as_slice().eq(second.as_slice()), "deterministic output");
+    let b = first.as_slice();
+    debug.assert(rd16(b, 0) == 0x8664, "machine amd64");
+    debug.assert(rd16(b, 2) == 5, "5 sections");
+    debug.assert(reloc.rd32(b, 4) == 0, "timestamp 0");
+    debug.assert(reloc.rd32(b, 12) == 6, "6 symbols");
+    debug.assert(rd16(b, 16) == 0, "opt header size 0");
+
+    let s0 = 20usize;
+    let s1 = s0 + 40;
+    let s2 = s1 + 40;
+    let s3 = s2 + 40;
+    let s4 = s3 + 40;
+    debug.assert(b[s0..s0 + 8].eq(mem.str_bytes(".text\0\0\0")), ".text name");
+    debug.assert(reloc.rd32(b, s0 + 16) == 48, ".text size 48");
+    let text_raw = reloc.rd32(b, s0 + 20) as usize;
+    debug.assert(b[text_raw + 25] == 0xcc && b[text_raw + 31] == 0xcc, "0xcc fill between functions");
+    debug.assert(rd16(b, s0 + 32) == 4, "4 .text relocs");
+    debug.assert(reloc.rd32(b, s0 + 36) == 0x6050_0020, ".text flags align 16");
+
+    debug.assert(b[s1..s1 + 8].eq(mem.str_bytes(".rdata\0\0")), ".rdata name");
+    debug.assert(reloc.rd32(b, s1 + 16) == 16, ".rdata size 16");
+    debug.assert(rd16(b, s1 + 32) == 1, "1 .rdata reloc");
+    debug.assert(reloc.rd32(b, s1 + 36) == 0x4060_0040, ".rdata flags align 32");
+
+    debug.assert(b[s2..s2 + 8].eq(mem.str_bytes(".data\0\0\0")), ".data name");
+    debug.assert(reloc.rd32(b, s2 + 16) == 16, ".data size 16");
+    debug.assert(rd16(b, s2 + 32) == 2, "2 .data relocs");
+    debug.assert(reloc.rd32(b, s2 + 36) == 0xc070_0040, ".data flags align 64");
+
+    debug.assert(b[s3..s3 + 8].eq(mem.str_bytes(".bss\0\0\0\0")), ".bss name");
+    debug.assert(reloc.rd32(b, s3 + 16) == 40, ".bss size 40");
+    debug.assert(reloc.rd32(b, s3 + 20) == 0, ".bss raw ptr 0");
+    debug.assert(rd16(b, s3 + 32) == 0, ".bss relocs 0");
+    debug.assert(reloc.rd32(b, s3 + 36) == 0xc0d0_0080, ".bss flags align 4096");
+
+    debug.assert(b[s4..s4 + 8].eq(mem.str_bytes(".drectve")), ".drectve name");
+    let dr_size = reloc.rd32(b, s4 + 16) as usize;
+    let dr_ptr = reloc.rd32(b, s4 + 20) as usize;
+    debug.assert(b[dr_ptr..dr_ptr + dr_size].eq(mem.str_bytes(" /EXPORT:exported_entry")), ".drectve content");
+    debug.assert(reloc.rd32(b, s4 + 36) == 0x0010_0a00, ".drectve flags");
+
+    debug.assert(reloc.rd32(b, text_raw + 1) == 0, "inline rel32 for -4 is 0");
+    debug.assert(reloc.rd32(b, text_raw + 6) == 0xffff_fffc, "inline rel32 for -8 is -4");
+    debug.assert(reloc.rd32(b, text_raw + 13) == 4, "inline rel32 for 0 is +4");
+    debug.assert(reloc.rd32(b, text_raw + 20) == 16, "inline rel32 for +12 is +16");
+
+    let tr = reloc.rd32(b, s0 + 24) as usize;
+    debug.assert(reloc.rd32(b, tr) == 1 && reloc.rd32(b, tr + 4) == 2 && rd16(b, tr + 8) == 4, "reloc 0");
+    debug.assert(reloc.rd32(b, tr + 10) == 6 && reloc.rd32(b, tr + 14) == 0 && rd16(b, tr + 18) == 4, "reloc 1");
+    debug.assert(reloc.rd32(b, tr + 20) == 13 && reloc.rd32(b, tr + 24) == 3 && rd16(b, tr + 28) == 4, "reloc 2");
+    debug.assert(reloc.rd32(b, tr + 30) == 20 && reloc.rd32(b, tr + 34) == 4 && rd16(b, tr + 38) == 4, "reloc 3");
+
+    let rdata_raw = reloc.rd32(b, s1 + 20) as usize;
+    let rr = reloc.rd32(b, s1 + 24) as usize;
+    debug.assert(rd64(b, rdata_raw + 8) == 1, "inline abs64_body +1");
+    debug.assert(reloc.rd32(b, rr) == 8 && reloc.rd32(b, rr + 4) == 2 && rd16(b, rr + 8) == 1, "rdata reloc");
+
+    let data_raw = reloc.rd32(b, s2 + 20) as usize;
+    debug.assert(rd64(b, data_raw) == 8, "inline abs64 +8");
+    debug.assert(rd64(b, data_raw + 8) == 0xffff_ffff_ffff_fff8, "inline abs64 -8");
+
+    let sym = reloc.rd32(b, 8) as usize;
+    let strtab = sym + 6 * 18;
+    let st_size = reloc.rd32(b, strtab) as usize;
+    debug.assert(b[sym..sym + 8].eq(mem.str_bytes("ext_func")), "8-byte inline name");
+    debug.assert(rd16(b, sym + 12) == 0 && rd16(b, sym + 14) == 0 && b[sym + 16] == 2, "undef external");
+
+    let sym1 = sym + 18;
+    debug.assert(reloc.rd32(b, sym1) == 0 && reloc.rd32(b, sym1 + 4) == 4, "long name strtab off 4");
+    debug.assert(reloc.rd32(b, sym1 + 8) == 0 && rd16(b, sym1 + 12) == 1 && rd16(b, sym1 + 14) == 0x20 && b[sym1 + 16] == 2, "exported func");
+    debug.assert(b[strtab + 4..strtab + 19].eq(mem.str_bytes("exported_entry\0")), "strtab entry 0");
+
+    let sym2 = sym + 2 * 18;
+    debug.assert(b[sym2..sym2 + 8].eq(mem.str_bytes("helper\0\0")), "short name padded");
+    debug.assert(reloc.rd32(b, sym2 + 8) == 32 && rd16(b, sym2 + 12) == 1 && rd16(b, sym2 + 14) == 0x20 && b[sym2 + 16] == 3, "local func");
+
+    let sym3 = sym + 3 * 18;
+    debug.assert(reloc.rd32(b, sym3) == 0 && reloc.rd32(b, sym3 + 4) == 19, "second long name offset");
+    debug.assert(b[strtab + 19..strtab + 37].eq(mem.str_bytes("ro_data_long_name\0")), "strtab entry 1");
+    debug.assert(st_size == 37, "strtab total size");
+
+    let sym5 = sym + 5 * 18;
+    debug.assert(rd16(b, sym5 + 12) == 4 && b[sym5 + 16] == 3, "bss local");
+}
+
+test fn no_exports_omits_drectve_and_allows_align_8192_and_rel32_limits() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f = img.declare(mem.str_bytes("f"));
+    let b = img.declare(mem.str_bytes("b"));
+    let code = [0xc3u8; 16];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK, "define f");
+    debug.assert(img.add_reloc(0, image.R_X86_PC32, f, -0x8000_0004), "min rel32");
+    debug.assert(img.add_reloc(4, image.R_X86_PC32, f, 0x7fff_fffb), "max rel32");
+    debug.assert(img.add_reloc(8, image.R_X86_PC32, f, 8), "plus 8 rel32");
+    debug.assert(img.add_row(0, 0, 1, 1), "row file 0 with no files");
+    debug.assert(img.define_bss(b, 8, 8192) == image.DEF_OK, "bss align 8192");
+    let out = coff.link_object(&img).unwrap();
+    let raw = out.as_slice();
+    debug.assert(rd16(raw, 2) == 2, "only .text and .bss");
+    let t_ptr = reloc.rd32(raw, 20 + 20) as usize;
+    debug.assert(reloc.rd32(raw, t_ptr) == 0x8000_0000, "i32 min inline");
+    debug.assert(reloc.rd32(raw, t_ptr + 4) == 0x7fff_ffff, "i32 max inline");
+    debug.assert(reloc.rd32(raw, t_ptr + 8) == 12, "8 + 4 inline");
+    debug.assert(reloc.rd32(raw, 20 + 40 + 36) == 0xc0e0_0080, "align 8192 flag");
+}
+
+test fn reloc_overflow_writes_sentinel() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f = img.declare(mem.str_bytes("many"));
+    let g = img.declare(mem.str_bytes("dst"));
+    let code = [0u8; 16];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK, "define f");
+    for _ in 0..65536usize {
+        debug.assert(img.add_reloc(0, image.R_X86_PC32, g, -4), "add reloc");
+    }
+    let out = coff.link_object(&img).unwrap();
+    let raw = out.as_slice();
+    debug.assert(rd16(raw, 20 + 32) == 0xffff, "reloc count 0xffff");
+    debug.assert((reloc.rd32(raw, 20 + 36) & 0x0100_0000) != 0, "nreloc_ovfl flag set");
+    let rptr = reloc.rd32(raw, 20 + 24) as usize;
+    debug.assert(reloc.rd32(raw, rptr) == 65537, "sentinel holds count + 1");
+    debug.assert(reloc.rd32(raw, rptr + 4) == 0 && rd16(raw, rptr + 8) == 0, "sentinel zero sym and type");
+}
+
+test fn func_align_8192_ignores_elf_page_size_and_base_addr() {
+    let mut o1 = image.Options.object(image.M_X86_64);
+    o1.func_align = 8192;
+    let mut img1 = image.Image.new(image.M_X86_64, o1);
+    let f1 = img1.declare(mem.str_bytes("aligned"));
+    debug.assert(img1.define_func(f1, &[0xc3u8]) == image.DEF_OK, "define aligned");
+    let out1 = coff.link_object(&img1).unwrap();
+    let b1 = out1.as_slice();
+    debug.assert(rd16(b1, 2) == 1, "1 section");
+    debug.assert(reloc.rd32(b1, 20 + 16) == 8192, ".text size 8192");
+    debug.assert(reloc.rd32(b1, 20 + 36) == 0x60e0_0020, ".text flags align 8192");
+    debug.assert(reloc.rd32(b1, 8) == 60 + 8192, "symtab after 8192-byte .text");
+
+    let mut o2 = image.Options.object(image.M_X86_64);
+    o2.page_size = 1024;
+    o2.base_addr = 3;
+    o2.func_align = 16;
+    let mut img2 = image.Image.new(image.M_X86_64, o2);
+    let f2 = img2.declare(mem.str_bytes("plain"));
+    debug.assert(img2.define_func(f2, &[0xc3u8]) == image.DEF_OK, "define plain");
+    let out2 = coff.link_object(&img2).unwrap();
+    let b2 = out2.as_slice();
+    debug.assert(rd16(b2, 2) == 1 && reloc.rd32(b2, 20 + 36) == 0x6050_0020, "ignores elf page_size and base_addr");
+}
+
+test fn refusals_cover_machine_options_symbols_align_sizes_and_relocs() {
+    let a64 = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    refused_with(&a64, "a COFF object file is made for x86_64 only");
+
+    let dbg = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    refused_with(&dbg, "invalid option: a COFF object file has no slack, no jump table, and no text reserve");
+
+    let mut no_sym = image.Options.object(image.M_X86_64);
+    no_sym.symtab = false;
+    refused_with(&image.Image.new(image.M_X86_64, no_sym), "invalid option: a COFF object file has symbols and no debug info");
+
+    let mut has_dbg = image.Options.object(image.M_X86_64);
+    has_dbg.debug_info = true;
+    refused_with(&image.Image.new(image.M_X86_64, has_dbg), "invalid option: a COFF object file has symbols and no debug info");
+
+    let mut bad_align_hi = image.Options.object(image.M_X86_64);
+    bad_align_hi.func_align = 16384;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_hi), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut bad_align_lo = image.Options.object(image.M_X86_64);
+    bad_align_lo.func_align = 8;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_lo), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut bad_align_np2 = image.Options.object(image.M_X86_64);
+    bad_align_np2.func_align = 24;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_np2), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut bad_align_zero = image.Options.object(image.M_X86_64);
+    bad_align_zero.func_align = 0;
+    refused_with(&image.Image.new(image.M_X86_64, bad_align_zero), "invalid option: func_align must be a power of two in 16..=8192 for COFF");
+
+    let mut empty_undef = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let _ = empty_undef.declare(mem.str_bytes(""));
+    refused_with(&empty_undef, "a COFF symbol name must be non-empty and contain no NUL byte: \"\"");
+
+    let mut nul_ptr = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let np = nul_ptr.declare(&[0u8, 0, 0, 0, 4, 0, 0, 0]);
+    debug.assert(nul_ptr.define_func(np, &[0xc3u8]) == image.DEF_OK, "define nul_ptr");
+    refused_with(&nul_ptr, "a COFF symbol name must be non-empty and contain no NUL byte: \"\\x00\\x00\\x00\\x00\\x04\\x00\\x00\\x00\"");
+
+    let mut nul_mid = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nm = nul_mid.declare(&[97u8, 98, 0, 99]);
+    debug.assert(nul_mid.define_func(nm, &[0xc3u8]) == image.DEF_OK, "define nul_mid");
+    refused_with(&nul_mid, "a COFF symbol name must be non-empty and contain no NUL byte: \"ab\\x00c\"");
+
+    let mut nul_long = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nl = nul_long.declare(&[97u8, 98, 99, 100, 101, 102, 103, 104, 0, 122]);
+    debug.assert(nul_long.define_func(nl, &[0xc3u8]) == image.DEF_OK, "define nul_long");
+    refused_with(&nul_long, "a COFF symbol name must be non-empty and contain no NUL byte: \"abcdefgh\\x00z\"");
+
+    let mut nul_bss = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let nb = nul_bss.declare(&[0u8]);
+    debug.assert(nul_bss.define_bss(nb, 8, 1) == image.DEF_OK, "define nul_bss");
+    refused_with(&nul_bss, "a COFF symbol name must be non-empty and contain no NUL byte: \"\\x00\"");
+
+    let mut with_entry = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let ef = with_entry.declare(mem.str_bytes("_start"));
+    debug.assert(with_entry.define_func(ef, &[0xc3u8]) == image.DEF_OK && with_entry.set_entry(ef), "entry");
+    refused_with(&with_entry, "a COFF object file has no entry point: \"_start\"");
+
+    let mut with_needed = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    debug.assert(with_needed.add_needed(mem.str_bytes("kernel32.dll")), "needed");
+    refused_with(&with_needed, "a COFF object file names no needed library");
+
+    let mut with_gpu = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let g = with_gpu.declare(mem.str_bytes("g"));
+    debug.assert(with_gpu.define_gpu(g, &[1u8], 1) == image.DEF_OK, "gpu");
+    refused_with(&with_gpu, "a COFF object file does not support GPU symbols: \"g\"");
+
+    let mut with_imp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let imp = with_imp.declare(mem.str_bytes("imp"));
+    debug.assert(with_imp.define_import(imp) == image.DEF_OK, "import");
+    refused_with(&with_imp, "a COFF object file does not support import symbols: \"imp\"");
+
+    let mut big_align = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let ba = big_align.declare(mem.str_bytes("big"));
+    debug.assert(big_align.define_bss(ba, 8, 16384) == image.DEF_OK, "big align");
+    refused_with(&big_align, "alignment exceeds COFF maximum of 8192 bytes for \"big\"");
+
+    let mut bad_exp = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let bx = bad_exp.declare(mem.str_bytes("bad name"));
+    debug.assert(bad_exp.define_func(bx, &[0xc3u8]) == image.DEF_OK && bad_exp.set_export(bx), "bad exp");
+    refused_with(&bad_exp, "invalid export name for COFF directive: \"bad name\"");
+
+    let mut big_bss = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let bb = big_bss.declare(mem.str_bytes("huge"));
+    debug.assert(big_bss.define_bss(bb, 0x1_0000_0000, 1) == image.DEF_OK, "big bss");
+    refused_with(&big_bss, "image too large");
+
+    let mut sum_bss = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let b0 = sum_bss.declare(mem.str_bytes("b0"));
+    let b1 = sum_bss.declare(mem.str_bytes("b1"));
+    debug.assert(sum_bss.define_bss(b0, 0x8000_0000, 1) == image.DEF_OK, "b0");
+    debug.assert(sum_bss.define_bss(b1, 0x8000_0000, 1) == image.DEF_OK, "b1");
+    refused_with(&sum_bss, "image too large");
+
+    let mut bad_rk = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let rf = bad_rk.declare(mem.str_bytes("f"));
+    debug.assert(bad_rk.define_func(rf, &[0u8; 8]) == image.DEF_OK, "rf");
+    debug.assert(bad_rk.add_reloc(0, image.R_A64_BRANCH26, rf, 0), "bad kind");
+    refused_with(&bad_rk, "a relocation not valid for this machine in \"f\": a64_branch26");
+
+    let mut bad_sym = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let sf = bad_sym.declare(mem.str_bytes("f"));
+    debug.assert(bad_sym.define_func(sf, &[0u8; 8]) == image.DEF_OK, "sf");
+    debug.assert(bad_sym.add_reloc(0, image.R_X86_PC32, 99, -4), "bad sym");
+    refused_with(&bad_sym, "a relocation to an unknown symbol id in \"f\"");
+
+    let mut bad_off = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let of = bad_off.declare(mem.str_bytes("f"));
+    debug.assert(bad_off.define_func(of, &[0u8; 8]) == image.DEF_OK, "of");
+    debug.assert(bad_off.add_reloc(5, image.R_X86_PC32, of, -4), "bad off");
+    refused_with(&bad_off, "a relocation outside its object in \"f\" at offset 5");
+
+    let mut ovf_lo = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let fl = ovf_lo.declare(mem.str_bytes("f"));
+    debug.assert(ovf_lo.define_func(fl, &[0u8; 8]) == image.DEF_OK, "fl");
+    debug.assert(ovf_lo.add_reloc(0, image.R_X86_PC32, fl, -0x8000_0005), "ovf lo");
+    refused_with(&ovf_lo, "relocation \"f\" x86_pc32 to \"f\" out of range");
+
+    let mut ovf_hi = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let fh = ovf_hi.declare(mem.str_bytes("f"));
+    debug.assert(ovf_hi.define_func(fh, &[0u8; 8]) == image.DEF_OK, "fh");
+    debug.assert(ovf_hi.add_reloc(0, image.R_X86_PC32, fh, 0x7fff_fffc), "ovf hi");
+    refused_with(&ovf_hi, "relocation \"f\" x86_pc32 to \"f\" out of range");
+
+    let mut bad_row = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let wf = bad_row.declare(mem.str_bytes("f"));
+    debug.assert(bad_row.define_func(wf, &[0u8; 8]) == image.DEF_OK, "wf");
+    debug.assert(bad_row.add_row(8, 0, 1, 1), "bad row");
+    refused_with(&bad_row, "a line row outside the function \"f\" at offset 8");
+}
