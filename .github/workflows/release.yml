@@ -1,0 +1,81 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, tools/ci-step/release.sh]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the tag is a commit of main that passed check
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml --event push --branch main \
+            --commit "$(git rev-parse HEAD)" --status success --json databaseId --jq length)
+          [ "$passed" -ge 1 ]
+      - id: key
+        run: echo "b=$(sh tools/ci-step/stage1-key.sh)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/stave/b/${{ steps.key.outputs.b }}
+          key: stave-b-${{ steps.key.outputs.b }}
+      - run: sh tools/ci-step/run.sh seed verify release
+        env:
+          STAVE_B_REVERIFY: ${{ github.event_name == 'push' && '1' || '' }}
+      - name: pack
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [ "$EVENT" = push ] || tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)-pr"
+          sh tools/ci-step/run.sh release pack "$tag"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            target/release-pack/*.tar.xz
+            target/release-pack/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: pack
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - run: sha256sum -c SHA256SUMS
+      - uses: actions/attest@v4
+        with:
+          subject-path: "*.tar.xz"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'Pre-alpha: the language and the library interface change without notice.\n\nUnpack and run `bin/stave`; it finds `lib/stave` beside itself. Needs x86-64 Linux, nothing else.\n\n`gh attestation verify FILE --repo %s` shows which commit and workflow built the file.\n' "$GITHUB_REPOSITORY" > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Stave ${GITHUB_REF_NAME#v} (x86_64-linux)" --notes-file notes.md ./*.tar.xz SHA256SUMS

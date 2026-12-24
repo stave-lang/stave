@@ -175,6 +175,17 @@ fn run_gpu(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> needs(cuda) {
 
 `LANG.md` is the full language reference, written for people and coding agents.
 
+## Install
+
+Pre-alpha builds for x86-64 Linux are on the
+[releases page](https://github.com/stave-lang/stave/releases): the compiler with `std/` and the
+runtimes, nothing else needed.
+
+```sh
+sha256sum -c SHA256SUMS && tar xf stave-*-x86_64-linux.tar.xz
+stave-*/bin/stave --version
+```
+
 ## Build
 
 Linux only (x86-64; plus `wasm32` WebAssembly output); `stave run` executes the built ELF

@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -340,6 +340,7 @@ EOF
   gpu-sanitize) sh tools/ci-step/gpu-sanitize.sh ;;
   wasm-gate) sh tools/ci-step/wasm-gate.sh ;;
   native-lib-gate) sh tools/ci-step/native-lib-gate.sh ;;
+  release) sh tools/ci-step/release.sh "$@" ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
   # tests/agent-eval with stage1; the result goes to target/agent-eval/. `test`
   # runs the self-test over the reference answers.
