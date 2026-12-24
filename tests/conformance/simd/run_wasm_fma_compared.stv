@@ -1,0 +1,18 @@
+//~ EXIT 0
+import std.debug;
+
+fn pick(x: f32, y: f32, z: f32) -> f32 {
+    if x.fma(y, z) < 3.0 { return z; }
+    return y;
+}
+
+fn empty(x: f64, y: f64, z: f64) -> f64 {
+    if x.fma(y, z) >= 3.0 {}
+    return y;
+}
+
+fn main() {
+    debug.assert(pick(2.0, 2.5, 1.0) == 2.5, "six is not below three");
+    debug.assert(pick(1.0, 9.0, -7.0) == -7.0, "two is");
+    debug.assert(empty(1.0, 2.0, 3.0) == 2.0, "nothing depends on the test");
+}

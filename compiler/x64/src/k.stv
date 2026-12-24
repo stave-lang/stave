@@ -498,8 +498,6 @@ impl cg.Cg {
             self.kfminmax(sz, p, min, xa, xb, k)?;
             return self.vput(rv, cg.xs0(), sz);
         }
-        // min_num / max_num: a NaN lane is missing, so each operand takes the other's lane where
-        // it is NaN; two NaNs stay, and adding -0 (which changes no other value) quiets them.
         let r = self.alloc_x()?;
         let ka = self.alloc_k()?;
         let kb = self.alloc_k()?;
@@ -514,11 +512,12 @@ impl cg.Cg {
         self.ku(mov, sz, cg.xs1(), rx(xb))?;
         self.ev(evex.Ev.new(mov, vl, cg.xs1().num(), 0, rx(xa)).mask(kr(kb), false))?;
         self.kb(m, sz, r, cg.xs0(), rx(cg.xs1()))?;
+        self.kcmp(cmp, sz, ka, cg.xs0(), cg.xs1(), Option.Some(K_UNORD))?;
         self.kb(m, sz, cg.xs0(), cg.xs1(), rx(cg.xs0()))?;
         let join = if min then fp(p, evex.EOp.Orps, evex.EOp.Orpd) else fp(p, evex.EOp.Andps, evex.EOp.Andpd);
         self.kb(join, sz, r, r, rx(cg.xs0()))?;
-        self.ksplat(cg.xs1(), sz, sh.w, sh.sign())?;
-        self.kb(fp(p, evex.EOp.Addps, evex.EOp.Addpd), sz, r, r, rx(cg.xs1()))?;
+        let add = evex.Ev.new(fp(p, evex.EOp.Addps, evex.EOp.Addpd), vl, r.num(), xa.num(), rx(xb));
+        self.ev(add.mask(kr(ka), false))?;
         return self.vput(rv, r, sz);
     }
 
