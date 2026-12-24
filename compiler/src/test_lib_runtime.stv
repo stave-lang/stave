@@ -38,18 +38,18 @@ fn open_runtime(fl: &mut files.FileList) {
 }
 
 fn built(rel: &str, link: u8, release: bool, dumps: u32) -> build_cmd.BuildOut {
-    return built_at(test_kit.repo(rel).as_str(), link, release, dumps);
+    return built_at(test_kit.repo(rel).as_str(), "x86_64-linux", link, release, dumps);
 }
 
-fn built_at(path: &str, link: u8, release: bool, dumps: u32) -> build_cmd.BuildOut {
-    let mut tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+fn built_at(path: &str, target: &str, link: u8, release: bool, dumps: u32) -> build_cmd.BuildOut {
+    let mut tgt = loops_cmd.target_of(target).unwrap();
     tgt.link = link;
     let mut fl = files.discover(path, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
     open_runtime(&mut fl);
     let set = source.read_all(&fl);
     let mut cli = build_cmd.Cli.defaults(true);
     cli.root = string.String.from_str(path);
-    cli.target = string.String.from_str("x86_64-linux");
+    cli.target = string.String.from_str(target);
     cli.release = release;
     cli.emit = dumps != 0;
     cli.dumps = dumps;
@@ -66,6 +66,7 @@ test fn the_context_pool_and_the_held_list_run_in_an_executable() {
     for r in 0..2u32 {
         let b = built("tests/runtime-ctx/main.stv", files.LINK_EXE, r == 1, 0);
         debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, text.lossy_str(b.err.as_slice()).as_str());
+        if !text.eq_str(mem.str_bytes(loops_cmd.host_target_name()), "x86_64-linux") { continue; }
         let o = process.run_image("runtime-ctx", b.elf.as_slice(), args.as_slice(), "", true, 60000).unwrap();
         debug.assert(o.exit == 0 && !o.timed_out, text.lossy_str(o.stderr.as_slice()).as_str());
     }
@@ -74,7 +75,7 @@ test fn the_context_pool_and_the_held_list_run_in_an_executable() {
 test fn the_allocator_keeps_blocks_apart_and_counts_what_it_maps() {
     let args = vec.Vec::<string.String>.new();
     for r in 0..2u32 {
-        let b = built("tests/runtime-alloc/main.stv", files.LINK_EXE, r == 1, 0);
+        let b = built_at(test_kit.repo("tests/runtime-alloc/main.stv").as_str(), loops_cmd.host_target_name(), files.LINK_EXE, r == 1, 0);
         debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, text.lossy_str(b.err.as_slice()).as_str());
         let o = process.run_image("runtime-alloc", b.elf.as_slice(), args.as_slice(), "", true, 60000).unwrap();
         debug.assert(o.exit == 0 && !o.timed_out, text.lossy_str(o.stderr.as_slice()).as_str());
@@ -91,7 +92,7 @@ fn built_lib(link: u8) -> build_cmd.BuildOut {
     io.create_dir_all(f"{dir}/src".as_str()).unwrap();
     io.write_file(f"{dir}/stave.toml".as_str(), f"name = \"entries\"\nkind = \"lib\"\n[lib]\nhost = \"{host}\"\npanic = \"{panic}\"\nstderr = {stderr}\n".as_bytes()).unwrap();
     io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes(LOCKS)).unwrap();
-    let b = built_at(dir.as_str(), files.LINK_LIB, false, build_cmd.D_IR);
+    let b = built_at(dir.as_str(), "x86_64-linux", files.LINK_LIB, false, build_cmd.D_IR);
     test_kit.remove_tree(dir.as_str());
     return b;
 }

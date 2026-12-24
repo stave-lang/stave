@@ -29,10 +29,10 @@ import harness;
 import loops_cmd;
 import paths;
 import run_cmd;
+import run_under;
 import source;
 import suggest;
 import text;
-import wasm_runner;
 import ir.bytes;
 import std.atomic;
 import std.env;
@@ -62,6 +62,7 @@ pub const GPU_RUN_NODEV: u8 = 4;
 
 // The report: result lines in run order and the counts of the `conformance:` line.
 pub struct Report {
+    pub release: bool,
     pub out: vec.Vec<u8>,
     pub negative: u32,
     pub positive: u32,
@@ -78,7 +79,7 @@ pub struct Report {
 
 impl Report {
     pub fn new() -> Report {
-        return Report.{ out: vec.Vec::<u8>.new(), negative: 0, positive: 0, passed: 0, failed: 0, malformed: 0, not_run: 0, gaps: 0, gpu_neg: 0, gpu_pos: 0, gpu_run: 0, gpu_run_nodev: 0 };
+        return Report.{ release: false, out: vec.Vec::<u8>.new(), negative: 0, positive: 0, passed: 0, failed: 0, malformed: 0, not_run: 0, gaps: 0, gpu_neg: 0, gpu_pos: 0, gpu_run: 0, gpu_run_nodev: 0 };
     }
 
     // Records a well-formed test's GPU directory class in the summary counts.
@@ -735,6 +736,11 @@ fn judge_ran(c: &conf_spec.Case, ts: &conf_spec.Spec, r: &process.Ran, limit_ms:
             fails.push(f"stderr does not contain {d}");
         }
     }
+    if r.exit != want {
+        let mut shown = vec.Vec::<u8>.new();
+        harness.push_prefixed_lines(&mut shown, harness.tail_text(r.stderr.as_slice()).as_bytes(), "    stderr: ");
+        if shown.len() > 4 { fails.push(text.string_of(&shown.as_slice()[4..shown.len() - 1])); }
+    }
     if fails.len() == 0 { return Verdict.{ o: O_PASSED, details: fails }; }
     return Verdict.{ o: O_FAILED, details: fails };
 }
@@ -761,9 +767,9 @@ fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64)
     }
 }
 
-fn judge_run_wasm(c: &conf_spec.Case, ts: &conf_spec.Spec, runner: &str, wasm: &[u8], limit_ms: u64) -> Verdict {
+fn judge_run_under(c: &conf_spec.Case, ts: &conf_spec.Spec, runner: &str, image: &[u8], suffix: &str, limit_ms: u64) -> Verdict {
     let base = c.base_dir();
-    match wasm_runner.run_wasm(runner, wasm, base.as_str(), limit_ms) {
+    match run_under.run(runner, image, suffix, base.as_str(), limit_ms) {
         Result.Ok(r) => { return judge_ran(c, ts, &r, limit_ms); }
         Result.Err(e) => {
             let m = fmt_cmd.os_message(e);
@@ -780,9 +786,9 @@ pub fn is_check_only(c: &conf_spec.Case, ts: &conf_spec.Spec) -> bool {
 }
 
 // Builds test c for target tname ("": the host baseline) and judges it.
-fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option<string.String>, limit_ms: u64) -> Verdict {
+fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option<string.String>, limit_ms: u64, all_release: bool) -> Verdict {
     let tb = mem.str_bytes(tname);
-    let to = loops_cmd.target_of(if tb.len() == 0 then "x86_64-linux-v2" else tname);
+    let to = loops_cmd.target_of(if tb.len() == 0 then loops_cmd.host_target_name() else tname);
     // A target stage1 has no front end for (`gpu-sm86`): the test is lexed and parsed, which no
     // target changes, and judged as a build refused before `resolve`.
     let front = to.is_some();
@@ -797,7 +803,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     b.conformance = true;
     b.run = ts.is_run();
     b.parse_only = ts.parse_only || !front;
-    b.release = release;
+    b.release = release || all_release;
     b.root = text.string_of(c.path.as_bytes());
     b.raw_root.extend_from_slice(c.raw());
     b.target = text.string_of(target.name.as_bytes());
@@ -816,7 +822,8 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let status = &res.err.as_slice()[res.shown..res.err.len()];
     let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
-    let v = judge_build(ts, res.code, status, &obs);
+    let no_lib = text.eq(compiler_error(status).as_bytes(), build_cmd.no_lib_build(b.target.as_str()).as_bytes());
+    let v = if no_lib then judge_incomplete(ts, mem.str_bytes("codegen"), res.code, status, &obs) else judge_build(ts, res.code, status, &obs);
     if v.o == O_PASSED {
         let fv = judge_fixed(c, ts, &b, &target, front, suggests_exactly(&res.fixes));
         if fv.o != O_PASSED { return fv; }
@@ -826,28 +833,21 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let gated = gate_gpu_run(gpu_kind, gpu_run_enabled(), v);
     if gated.o != O_PASSED || !ts.is_run() { return gated; }
     let row = bytes.target_row(target.name.as_bytes());
-    let is_wasm = bytes.is_wasm_target(row);
     if bytes.is_gpu_target(row) {
         // a device run needs a device directory: `run/` (gated above) or `run-nodev/`
         if (gpu_kind != GPU_RUN && gpu_kind != GPU_RUN_NODEV) || !run_cmd.gpu_runnable() {
             return verdict(O_NOT_RUN, string.String.from_str("E1001: target gpu-sm86 is not runnable here (binary built; it runs from gpu/run/ or gpu/run-nodev/ on an x86-64 host)"));
         }
     } else {
-        let has_runner = wasm_runner.has_words(runner);
-        if !run_cmd.runnable(&target) && !(is_wasm && has_runner) {
-            let tn = target.name.as_str();
-            return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
+        if runner.is_none() && !run_cmd.runnable(&target) {
+            return verdict(O_NOT_RUN, run_cmd.not_run_reason(target.name.as_str()));
         }
     }
     if !res.has_elf { return verdict(O_FAILED, string.String.from_str("harness: no binary was built")); }
-    if is_wasm {
-        let rcmd = match runner {
-            Option.Some(s) => s.as_str(),
-            Option.None => "",
-        };
-        return judge_run_wasm(c, ts, rcmd, res.elf.as_slice(), limit_ms);
+    match runner {
+        Option.Some(cmd) => { return judge_run_under(c, ts, cmd.as_str(), res.elf.as_slice(), if bytes.is_wasm_target(row) then ".wasm" else "", limit_ms); }
+        Option.None => { return judge_run(c, ts, res.elf.as_slice(), limit_ms); }
     }
-    return judge_run(c, ts, res.elf.as_slice(), limit_ms);
 }
 
 // Whether a segment of path (a test's name, relative to the conformance root) is `suggest` with
@@ -980,10 +980,18 @@ pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit
     run_case_with_runner(c, ts, cli_target, &none, limit_ms, rep);
 }
 
+fn same_arch(a: &str, b: &str) -> bool {
+    return match (loops_cmd.target_of(a), loops_cmd.target_of(b)) {
+        (Option.Some(x), Option.Some(y)) => text.eq(x.alias.as_bytes(), y.alias.as_bytes()),
+        _ => false,
+    };
+}
+
 pub fn run_case_with_runner(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, runner: &Option<string.String>, limit_ms: u64, rep: &mut Report) {
     if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
     rep.count_gpu(case_gpu_kind(c));
     let n = if ts.targets.len() == 0 then 1usize else ts.targets.len();
+    let none: Option<string.String> = Option.None;
     for k in 0..n {
         let t = if ts.targets.len() == 0 then cli_target else ts.targets.as_slice()[k].as_str();
         let mut shown = text.string_of(c.name.as_bytes());
@@ -992,7 +1000,7 @@ pub fn run_case_with_runner(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target:
             shown.push_str(t);
             shown.push_str("]");
         }
-        let v = run_one(c, ts, t, runner, limit_ms);
+        let v = run_one(c, ts, t, if same_arch(t, cli_target) then runner else &none, limit_ms, rep.release);
         rep.push(shown.as_bytes(), v.o, v.details.as_slice());
     }
 }

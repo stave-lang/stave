@@ -1,0 +1,15 @@
+//~ TARGET aarch64-linux
+//~ EXIT 135
+//~ INTERP-REPORT misaligned
+//~ STDERR-CONTAINS "signal: SIGBUS at "
+//~ STDERR-CONTAINS " (thread 0), address 0x"
+import std.atomic;
+import std.io;
+
+fn main() {
+    let words: [u64; 8] = [1; 8];
+    let at = (&words as *const [u64; 8] as usize +% 15) / 16 * 16 +% 13;
+    let w = unsafe("eight bytes of words across a multiple of 16: the atomic access faults") &*(at as *const atomic.U64);
+    let v = w.fetch_add(1);
+    io.print(f"{v}\n");
+}

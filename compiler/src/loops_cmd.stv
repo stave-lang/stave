@@ -11,6 +11,7 @@ import source;
 import text;
 import ir.bytes;
 import prims.col;
+import std.cpu;
 import std.env;
 import std.io;
 import std.mem;
@@ -51,6 +52,10 @@ pub fn split_long_flag(a: &string.String) -> (string.String, Option<string.Strin
         }
     }
     return (text.string_of(b), Option.None);
+}
+
+pub fn host_target_name() -> &str {
+    return if (cpu.features() & cpu.NEON) != 0 then "aarch64-linux" else "x86_64-linux";
 }
 
 // The target's name and arch table, or None if stage1 cannot build it.

@@ -21,7 +21,6 @@
 # the unit's own counts) and prints each difference. `be_stage1` builds the stage1 binary as
 # $STAGE1 (once per run).
 #
-# Units: obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn a64mod a64fn a64run irbuild.
 # The corpus is made only when a named unit
 # reads it (every unit but those in NO_CORPUS). The units of the code generator share
 # tools/ci-step/be-gate/lib.sh (stage0's link input texts, the landed lowerings of
@@ -62,9 +61,9 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   export STAVE_STAGE1_BIN="$STAGE1"
 fi
 BETOOL="$OUT/betool"
-UNITS="obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn a64mod a64fn a64run irbuild"
+UNITS="obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd a64c x64mod x64fn a64mod a64fn irbuild"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
-NO_CORPUS="x64enc x64vex x64evex a64enc a64simd stack objdyn"
+NO_CORPUS="x64enc x64vex x64evex a64enc a64simd a64c stack objdyn"
 if [ -n "${STAVE_BE_CORPUS_SRC:-}" ]; then
   CORPUS_SRC="$STAVE_BE_CORPUS_SRC"
 elif [ "$STAVE_GOLDEN" != off ]; then
@@ -159,8 +158,8 @@ else
     case "$u" in
       obj | layout | stack) be_x86=1; be_a64=1 ;;
       plan | x64fn | x64mod | irbuild) be_x86=1 ;;
-      a64mod | a64fn | a64run) be_a64=1 ;;
-      objdyn | x64enc | x64vex | x64evex | a64enc | a64simd) ;;
+      a64mod | a64fn) be_a64=1 ;;
+      objdyn | x64enc | x64vex | x64evex | a64enc | a64simd | a64c) ;;
       *)
         echo "stage1-be-gate: unit \`$u\` names no targets it reads" >&2
         exit 2

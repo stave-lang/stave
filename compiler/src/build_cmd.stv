@@ -1,8 +1,3 @@
-// End-to-end compiler driver for `stage1 build` and `stage1 check`: discovers packages and
-// sources, runs the front end and borrow checker, checks `fn main` (`E0108`), runs selective
-// effects lowering and lock-rank checking before full lowering, promotes lowered IR to checked IR
-// (plus `--release` optimization and bounds audit via `ir_build`), attaches stack bounds
-// (`lw_stack`), and emits a static x86-64 ELF64 binary (`ir_build.emit_and_link`).
 import ast;
 import bkinds;
 import bkinds_ext;
@@ -72,6 +67,7 @@ import mir;
 import mir_ext;
 import mir_run;
 import modules;
+import native;
 import parse;
 import paths;
 import ranks;
@@ -206,7 +202,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -1212,10 +1208,8 @@ fn lower_and_emit(
         *elf_bytes = t;
         return;
     }
-    if !x86 && !is_wasm && !is_gpu {
-        let tn = cli.target.as_str();
-        let why = f"target `{tn}` is not supported for codegen";
-        fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
+    if !is_wasm && !is_gpu && native.machine(target_row).is_none() {
+        fmt_cmd.push_refusal(ir_err, "codegen", native.refusal(cli.target.as_str()).as_bytes());
         *ir_err_code = fmt_cmd.EXIT_USAGE;
         return;
     }
@@ -1605,8 +1599,11 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
 
 fn lib_refusal(cli: &Cli) -> string.String {
     if cli.run { return string.String.from_str("a library (`kind = \"lib\"`) has no `fn main` to run"); }
-    let t = cli.target.as_str();
-    return f"building a library for `{t}` is not implemented yet (x86_64-linux builds an object, wasm32 a module)";
+    return no_lib_build(cli.target.as_str());
+}
+
+pub fn no_lib_build(target: &str) -> string.String {
+    return f"building a library for `{target}` is not implemented yet (x86_64-linux builds an object, wasm32 a module)";
 }
 
 pub fn lib_target(cli: &Cli, target: &files.Target) -> files.Target {

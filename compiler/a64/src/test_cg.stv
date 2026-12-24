@@ -437,6 +437,47 @@ fn code_of(ld: &read.Loaded, release: bool, f: u32) -> (vec.Vec<u32>, u32) {
     }
 }
 
+test fn a_frame_above_a_page_stores_to_every_page() {
+    let (sub_page, touch, pages_down, back) = (0xd140_07ffu32, 0xf900_03ffu32, 0xf100_0610u32, 0x54ff_ffa1u32);
+    let sizes = ["4000", "8192", "65536", "131072"];
+    for k in 0..sizes.len() {
+        let size = sizes[k];
+        let ty = f"type t1 array t0 {size}";
+        let lines = [
+            "stave.ir 4 \"aarch64-linux\" release opt",
+            "type t0 int u 8",
+            ty.as_str(),
+            "fn @0 app.big() -> t1 {",
+            "b0():",
+            "  unreachable",
+            "}",
+            "fn @1 app.big_caller() {",
+            "b0():",
+            "  %0 = call t1 @0",
+            "  ret",
+            "}",
+        ];
+        let ld = read_ir(&lines);
+        let (ws, frame) = code_of(&ld, true, 1);
+        let c = ws.as_slice();
+        let pages = (frame - 16) / 4096;
+        let mut subs: u32 = 0;
+        for i in 0..c.len() {
+            if c[i] == sub_page {
+                subs = subs + 1;
+                debug.assert(i + 1 < c.len() && c[i + 1] == touch, "a store follows each step of a page");
+            }
+        }
+        if pages <= 16 {
+            debug.assert(subs == pages, "one step for each page");
+        } else {
+            let at = find_word(c, 0, 0xffff_ffff, 0xd280_0010u32 | (pages << 5));
+            debug.assert(subs == 1 && at + 4 < c.len() && c[at + 1] == sub_page && c[at + 3] == pages_down && c[at + 4] == back, "the loop steps through the pages");
+        }
+        debug.assert((k == 0) == (pages == 0) && (k == 3) == (pages > 16), "sizes on both sides of a page and of the loop");
+    }
+}
+
 fn analysis_of(ld: &read.Loaded, release: bool, f: usize) -> analysis.Analysis {
     let l = layout.Layouts.compute(&ld.m);
     let tys = abi.classify_all(&ld.m, &l);
@@ -498,6 +539,67 @@ fn run_moves(ws: &[u32], lo: usize, hi: usize, sum: u32, regs: &mut vec.Vec<u32>
         }
     }
     return true;
+}
+
+test fn an_export_extends_its_narrow_params_at_entry() {
+    let sums = [
+        "b0(%0: t0, %1: t1, %2: t3, %3: t2, %4: t0, %5: t0, %6: t4, %7: t3, %8: t2, %9: t5):",
+        "  %10 = cast t3 %0",
+        "  %11 = add.wrap t3 %10 %2",
+        "  %12 = cast t3 %3",
+        "  %13 = add.wrap t3 %11 %12",
+        "  %14 = cast t3 %4",
+        "  %15 = add.wrap t3 %13 %14",
+        "  %16 = cast t3 %5",
+        "  %17 = add.wrap t3 %15 %16",
+        "  %18 = cast t3 %6",
+        "  %19 = add.wrap t3 %17 %18",
+        "  %20 = add.wrap t3 %19 %7",
+        "  %21 = cast t3 %8",
+        "  %22 = add.wrap t3 %20 %21",
+        "  %23 = cast t3 %9",
+        "  %24 = add.wrap t3 %22 %23",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %24",
+        "b2():",
+        "  ret %2",
+        "}",
+    ];
+    let regs = [0x9340_7c00u32, 0x5300_1c21, 0x5300_1c63, 0x9340_7c84, 0x9340_7ca5, 0x5300_3cc6];
+    let mems = [0x3940_43a0u32, 0x7980_33a0];
+    let modes = ["debug checked", "release opt"];
+    for k in 0..modes.len() {
+        let mut src = vec.Vec::<u8>.new();
+        bytes.push_str(&mut src, "stave.ir 4 \"aarch64-linux\" ");
+        bytes.push_str(&mut src, modes[k]);
+        bytes.push_str(&mut src, "\ntype t0 int s 32\ntype t1 bool\ntype t2 int u 8\ntype t3 int s 64\ntype t4 int u 16\ntype t5 int s 16\n");
+        let heads = [
+            "fn @0 t.h_many(t0, t1, t3, t2, t0, t0, t4, t3, t2, t5) -> t3 symbol \"h_many\" {",
+            "fn @1 t.many(t0, t1, t3, t2, t0, t0, t4, t3, t2, t5) -> t3 {",
+        ];
+        for h in 0..heads.len() {
+            bytes.push_str(&mut src, heads[h]);
+            src.push(10);
+            for i in 0..sums.len() {
+                bytes.push_str(&mut src, sums[i]);
+                src.push(10);
+            }
+        }
+        let ld = read.read(src.as_slice());
+        debug.assert(ld.ok(), "the export reads");
+        for f in 0..2u32 {
+            let (ws, _) = code_of(&ld, k == 1, f);
+            let c = ws.as_slice();
+            for i in 0..regs.len() {
+                debug.assert((find_word(c, 0, 0xffff_ffff, regs[i]) < c.len()) == (f == 0), "only the export extends a register param");
+            }
+            for i in 0..mems.len() {
+                debug.assert((find_word(c, 0, 0xffff_ffe0, mems[i]) < c.len()) == (f == 0), "only the export loads a stack param by its width");
+            }
+            debug.assert(find_word(c, 0, 0xffff_ffff, 0x9340_7c42) == c.len() && find_word(c, 0, 0xffff_ffff, 0x9340_7ce7) == c.len(), "an i64 param is not extended");
+        }
+    }
 }
 
 test fn x18_owner_stored_values_and_argument_moves_across_calls() {

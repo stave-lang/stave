@@ -301,7 +301,7 @@ todo() {
       -|x86_64-linux|x86_64-linux-v2|x86_64-linux-v3) ;;
       aarch64-linux)
         if [ "$STAVE_GOLDEN" != off ]; then
-          echo "target $tg (stage1 builds x86-64 only)" >> "$OUT/skips.txt"
+          echo "target $tg (AArch64 programs run here only with STAVE_GOLDEN=off)" >> "$OUT/skips.txt"
           continue
         elif [ -z "$QEMU" ]; then
           echo "target $tg without qemu-aarch64" >> "$OUT/skips.txt"

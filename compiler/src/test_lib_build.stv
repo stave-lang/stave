@@ -20,6 +20,7 @@ const ADD: &str = "pub extern \"C\" fn nl_add(a: u32, b: u32) -> u32 {\n    retu
 
 fn lib_cli(out: &str) -> build_cmd.Cli {
     let mut cli = build_cmd.Cli.defaults(true);
+    cli.target = string.String.from_str("x86_64-linux");
     cli.root = string.String.from_str("mylib");
     cli.summary = true;
     if mem.str_bytes(out).len() > 0 { cli.out = Option.Some(string.String.from_str(out)); }

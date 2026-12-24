@@ -1,13 +1,8 @@
-"""Runtime fault handling against what only another process can do (stage1-guards.sh `faults`).
-
-python3 -I faults.py DIR: DIR holds the x86-64 builds of tests/runtime-faults (ready_loop,
-ready_thread, unwrap_none, workers, fault_all, mtime, fault_main, dispatch_trace). Prints `ok NAME`, `FAIL NAME: why`, or
-`skip NAME: why` (the host cannot set the check up: no seccomp filters, an unreadable
-/proc/PID/syscall, no tmpfs at /dev/shm) per check.
-"""
+"""Runtime fault handling against what only another process can do (stage1-guards.sh `faults`)."""
 
 import ctypes
 import os
+import platform
 import resource
 import signal
 import struct
@@ -17,12 +12,15 @@ import time
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
-SYS_TGKILL = 234
-SYS_RT_SIGQUEUEINFO = 129
+A64_HOST = platform.machine() == "aarch64"
+SYS_TGKILL = 131 if A64_HOST else 234
+SYS_RT_SIGQUEUEINFO = 138 if A64_HOST else 129
 SYS_ARCH_PRCTL = 158
-SYS_SCHED_GETAFFINITY = 204
-SYS_PPOLL = 271
-SYS_SIGALTSTACK = 131
+SYS_SCHED_GETAFFINITY = 123 if A64_HOST else 204
+SYS_PPOLL = 73 if A64_HOST else 271
+SYS_SIGALTSTACK = 132 if A64_HOST else 131
+RUNNER = sys.argv[2:]
+A64 = A64_HOST or bool(RUNNER)
 EPERM = 1
 ENOMEM = 12
 EINVAL = 22
@@ -48,7 +46,7 @@ def skip(name, why):
 
 def started(path):
     """The program at path, once it printed `ready`."""
-    p = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(RUNNER + [path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     line = p.stdout.readline()
     if line != b"ready\n":
         p.kill()
@@ -67,14 +65,18 @@ def ended(p):
     return p.returncode, err
 
 
+def program_threads(pid):
+    tids = sorted(int(t) for t in os.listdir(f"/proc/{pid}/task"))
+    return tids[:1] + tids[2:] if RUNNER else tids
+
+
 def thread_sigbus(d):
     # a SIGBUS sent to a spawned thread is raised again at that thread: the process dies by
     # SIGBUS, not by the SIGSEGV of the handler's own fault on a thread the signal missed
     got = []
     for _ in range(5):
         p = started(os.path.join(d, "ready_thread"))
-        tids = [int(t) for t in os.listdir(f"/proc/{p.pid}/task") if int(t) != p.pid]
-        libc.syscall(SYS_TGKILL, p.pid, tids[0], signal.SIGBUS)
+        libc.syscall(SYS_TGKILL, p.pid, program_threads(p.pid)[1], signal.SIGBUS)
         st, err = ended(p)
         got.append(st)
         line_ok = b"signal: SIGBUS at " in err and b" (thread 1), sent by pid " + str(os.getpid()).encode() in err
@@ -185,7 +187,7 @@ def sent_while_waiting(d, name, argv, to_threads):
     # stay pending: the line comes out whole once the pipe drains and the fault's own SIGSEGV
     # ends the process, not the exit of a handler entered again.
     r, w, filler = full_pipe()
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w, preexec_fn=no_core)
+    p = subprocess.Popen(RUNNER + argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w, preexec_fn=no_core)
     os.close(w)
     owner = task_in_ppoll(p.pid)
     if owner is False:
@@ -196,9 +198,9 @@ def sent_while_waiting(d, name, argv, to_threads):
         return
     if owner is not None:
         if to_threads:
-            for t in os.listdir(f"/proc/{p.pid}/task"):
-                if int(t) != owner:
-                    libc.syscall(SYS_TGKILL, p.pid, int(t), signal.SIGSEGV)
+            for t in program_threads(p.pid):
+                if t != owner:
+                    libc.syscall(SYS_TGKILL, p.pid, t, signal.SIGSEGV)
             os.kill(p.pid, signal.SIGBUS)
         else:
             os.kill(p.pid, signal.SIGSEGV)
@@ -230,7 +232,7 @@ def trace_on_stuck_stderr(d):
     # ends the waiting for the process, so the run takes about one wait, not one per line
     path = os.path.join(d, "dispatch_trace")
     env = dict(os.environ, STAVE_DISPATCH_TRACE="1")
-    plain = subprocess.run([path], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=LIMIT)
+    plain = subprocess.run(RUNNER + [path], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=LIMIT)
     lines = plain.stderr.count(b"dispatch: ")
     if lines < 4:
         skip("trace-on-stuck-stderr", f"{lines} dispatch lines on this CPU")
@@ -238,7 +240,7 @@ def trace_on_stuck_stderr(d):
     r, w, _ = full_pipe()
     t0 = time.monotonic()
     try:
-        p = subprocess.run([path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=w, env=env, timeout=LIMIT)
+        p = subprocess.run(RUNNER + [path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=w, env=env, timeout=LIMIT)
         st, out = p.returncode, p.stdout
     except subprocess.TimeoutExpired:
         st, out = "timeout", b""
@@ -250,13 +252,12 @@ def trace_on_stuck_stderr(d):
 
 
 def fault_without_address(d):
-    # a fault the kernel gives no address for (SI_KERNEL: a non-canonical load) prints
-    # `address unknown`, not the 0 in si_addr that reads like a null load
-    p = subprocess.run([os.path.join(d, "fault_main"), "noncanonical"], stdin=subprocess.DEVNULL,
+    p = subprocess.run(RUNNER + [os.path.join(d, "fault_main"), "noncanonical"], stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=LIMIT, preexec_fn=no_core)
     err = p.stderr
+    where = b"address 0x0" if A64 else b"address unknown"
     check("fault-without-address", p.returncode == -signal.SIGSEGV and err.count(b"signal: ") == 1
-          and b"signal: SIGSEGV at " in err and b" in main.main (thread 0), address unknown, pc 0x" in err,
+          and b"signal: SIGSEGV at " in err and b" in main.main (thread 0), " + where + b", pc 0x" in err,
           f"status {p.returncode}, stderr {err[-300:]!r}")
 
 
@@ -264,7 +265,7 @@ def full_stderr(d, drain):
     # stderr on a full O_NONBLOCK pipe: the report waits for room (bounded) instead of dropping
     r, w, filler = full_pipe()
     t0 = time.monotonic()
-    p = subprocess.Popen([os.path.join(d, "unwrap_none")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w)
+    p = subprocess.Popen(RUNNER + [os.path.join(d, "unwrap_none")], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w)
     os.close(w)
     got = b""
     seen = True
@@ -339,6 +340,9 @@ def seccomp_run(path, nr, arg1, errno):
 
 
 def refused_start(d, name, nr, errno, want):
+    if RUNNER:
+        skip(name, "a filter would stop the runner")
+        return
     st, _, err = seccomp_run(os.path.join(d, "ready_loop"), nr, None, errno)
     if st == UNARMED and not err:
         skip(name, "seccomp filters are refused here")
@@ -347,6 +351,9 @@ def refused_start(d, name, nr, errno, want):
 
 
 def refused_thread_pointer(d):
+    if A64:
+        skip("refused-thread-pointer", "the thread pointer is set without a system call")
+        return
     refused_start(d, "refused-thread-pointer", SYS_ARCH_PRCTL, EPERM,
                   b"panic: Assert at <unknown>:0:0 in runtime.start.entry (thread 0)\ncannot set the thread pointer (errno 1)\n")
 
@@ -360,6 +367,9 @@ def small_signal_stack(d):
 def narrow_affinity(d):
     # sched_getaffinity refuses a 128-byte buffer (more than 1,024 possible CPUs): the count is
     # the one a wide enough buffer gives
+    if RUNNER:
+        skip("narrow-affinity", "a filter would stop the runner")
+        return
     path = os.path.join(d, "workers")
     plain = subprocess.run([path], stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
     st, out, err = seccomp_run(path, SYS_SCHED_GETAFFINITY, 128, EINVAL)
@@ -382,7 +392,7 @@ def simultaneous_faults(d):
     bad = []
     runs = [[path]] * 40 + [[path, "panic"]] * 40
     for i, argv in enumerate(runs):
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT, preexec_fn=no_core)
+        p = subprocess.run(RUNNER + argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT, preexec_fn=no_core)
         st, err = p.returncode, p.stderr
         lines = err.count(b"signal: SIGSEGV at ")
         reports = err.count(b"panic: Unwrap at ")
@@ -421,7 +431,7 @@ def late_mtime(d):
             if os.stat(f).st_mtime_ns != sec * 10**9:
                 skip("late-mtime", f"{t} does not keep the time {sec} s")
                 return
-            p = subprocess.run([os.path.join(d, "mtime"), f], stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+            p = subprocess.run(RUNNER + [os.path.join(d, "mtime"), f], stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
             got.append((sec, p.returncode, p.stdout, want))
     finally:
         try:

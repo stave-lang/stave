@@ -1,13 +1,3 @@
-// `stage1 ir build FILE [-o OUT]` (contracts/cli-stage1.md): compiles lowered, checked, or
-// optimized x86-64 IR text into a static ELF64 executable written atomically with mode 0755.
-//
-// Pipeline: loads IR text through steps 1–5 (at level `lowered`: canonicalizes, removes proven
-// checks via isolated witness validation, reports non-generic refuted `E0215`/`E0217`/`E0218`,
-// and verifies + audits the resulting `checked` module), checks `main` before target, refuses
-// non-x86-64 targets (exit 2), runs the base release passes (`base`) when `release checked`, runs
-// `be.stack` if a stack section is present, emits via `x64.module`, links via `obj.elf.link`, and
-// writes `OUT` (default `./<file stem>`).
-//
 // Exit codes: 0 built, 1 IR/audit/contract fault or missing `main`, 2 usage / I/O / unsupported
 // target or op, 3 internal compiler error (witness/audit/verifier bug, unbuilt lowering,
 // codegen/link failure).
@@ -17,6 +7,7 @@ import lw;
 import lw_gpu;
 import lw_stack;
 import manifest_check;
+import native;
 import paths;
 import text;
 import be.libstack;
@@ -547,23 +538,21 @@ pub fn default_out(file: &str) -> Result<string.String, string.String> {
     return Result.Ok(text.string_of(stem));
 }
 
-fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
-    if f.kind == cg.FK_UNSUPPORTED {
-        let mut why = vec.Vec::<u8>.new();
-        cg.push_fault(&mut why, f, cg.NONE);
-        fmt_cmd.push_refusal(err, stage, why.as_slice());
-        return;
+fn refused(f: &native.Fault, stage: &str, err: &mut vec.Vec<u8>) -> i32 {
+    if f.unsupported {
+        fmt_cmd.push_refusal(err, stage, f.text.as_slice());
+        return EXIT_USAGE;
     }
     bytes.push_str(err, "stave: internal compiler error: ");
     bytes.push_str(err, stage);
     bytes.push_str(err, " failed: ");
-    cg.push_fault(err, f, cg.NONE);
+    err.extend_from_slice(f.text.as_slice());
     err.push(10);
+    return EXIT_BUG;
 }
 
 fn failed(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) -> i32 {
-    push_fault_line(f, stage, err);
-    return if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
+    return refused(&native.x64_fault(f), stage, err);
 }
 
 fn link_failed(msg: &[u8], err: &mut vec.Vec<u8>) -> i32 {
@@ -573,14 +562,16 @@ fn link_failed(msg: &[u8], err: &mut vec.Vec<u8>) -> i32 {
     return EXIT_BUG;
 }
 
-fn all_built(e: &module.Emitted, err: &mut vec.Vec<u8>) -> bool {
-    if e.pending.len() == 0 { return true; }
-    bytes.push_str(err, "stave: internal compiler error: x86-64 backend: not built in fn #");
-    bytes.push_u32(err, e.pending.as_slice()[0]);
-    bytes.push_str(err, ": ");
-    err.extend_from_slice(e.pending_entry.row(0));
-    err.push(10);
-    return false;
+fn all_built(missing: Option<native.Fault>, err: &mut vec.Vec<u8>) -> bool {
+    match missing {
+        Option.Some(f) => {
+            bytes.push_str(err, "stave: internal compiler error: ");
+            err.extend_from_slice(f.text.as_slice());
+            err.push(10);
+            return false;
+        }
+        Option.None => { return true; }
+    }
 }
 
 pub struct Emit {
@@ -604,8 +595,6 @@ impl Emit {
     }
 }
 
-// Emits x86-64 machine code for canonical module `rm`, computes stack tables if `rm.has_stack`,
-// and links a static ELF64 executable image, writing diagnostics into `err`.
 pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let mut unused = Emit.new();
     return emit_and_link_ex(rm, err, &mut unused);
@@ -872,7 +861,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     if bytes.is_gpu_target(rm.target) {
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
-    let (img, _) = emit_x86(rm, gpu, release, t_start, err, out)?;
+    let (img, _) = emit_native(rm, gpu, release, t_start, err, out)?;
     let t_emitted = t_start + out.codegen_ns;
     match elf.link(&img) {
         Result.Ok(b) => {
@@ -883,58 +872,43 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     }
 }
 
-// The finished x86-64 image of `rm` (code, stack tables, `.stave.gpu` payload) and the image
-// symbol of each FuncId (`cg.NONE`: no code). Sets `out.codegen_ns` (from `t_start`), `out.rep`,
-// and `out.graph`; Err: the exit status, its message in `err`.
-fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
-    let p = module.plan(rm, false, features.baseline(rm.target));
-    let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
-    let mut img = image.Image.new(image.M_X86_64, opts);
-    let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
-    let mut emitted = module.Emitted.{
-        func_syms: vec.Vec::<u32>.new(),
-        pc_table: cg.NONE,
-        pc_row_sym: vec.Vec::<u32>.new(),
-        pc_row_site: vec.Vec::<u32>.new(),
-        stack: vec.Vec::<cg.StackUse>.new(),
-        stack_table: cg.NONE,
-        reserve_table: cg.NONE,
-        reserve_count: 0,
-        pending: vec.Vec::<u32>.new(),
-        pending_entry: ragged.Ragged::<u8>.new(),
-        exports: vec.Vec::<u32>.new(),
-        export_args: vec.Vec::<u32>.new(),
-        lib: cg.EXE,
-    };
-    let base = features.baseline(rm.target);
-    let (ready, graph) = module.prepare_with_graph(rm, &p, release, base, &mut img);
-    let none = [0u32; 0];
-    let slots = match &graph {
-        Option.Some(g) => g.slots.as_slice(),
-        Option.None => &none[0..0],
-    };
-    let made = match ready {
-        Result.Ok(r) => module.emit_ready(rm, &p, r, slots, &mut img, module.MIN_PAR_FNS),
-        Result.Err(f) => Result.Err(f),
-    };
-    match made {
-        Result.Ok(x) => { emitted = x; }
-        Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
+fn native_machine(target: u32, err: &mut vec.Vec<u8>) -> Result<u8, i32> {
+    match native.machine(target) {
+        Option.Some(m) => { return Result.Ok(m); }
+        Option.None => {
+            let mut tn = vec.Vec::<u8>.new();
+            bytes.push_target(&mut tn, target);
+            fmt_cmd.push_refusal(err, "codegen", native.refusal(text.string_of(tn.as_slice()).as_str()).as_bytes());
+            return Result.Err(EXIT_USAGE);
+        }
     }
+}
+
+fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
+    let mach = native_machine(rm.target, err)?;
+    let opts = if release then image.Options.release(mach) else image.Options.debug(mach);
+    let mut img = image.Image.new(mach, opts);
+    let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
+    let (made, graph) = native.emit(rm, release, features.baseline(rm.target), &mut img);
+    match &made {
+        Result.Ok(_) => {}
+        Result.Err(f) => { return Result.Err(refused(f, "codegen", err)); }
+    }
+    let emitted = made.unwrap();
     let t_emitted = time.now_ns();
     out.codegen_ns = t_emitted - t_start;
-    if !all_built(&emitted, err) { return Result.Err(EXIT_BUG); }
+    if !all_built(emitted.not_built(), err) { return Result.Err(EXIT_BUG); }
     match &graph {
         Option.Some(g) => {
             let nf = rm.fns();
             let mut frame = vec.Vec::<u32>.with_capacity(nf);
             let mut traps = vec.Vec::<bool>.with_capacity(nf);
             let mut sym = vec.Vec::<bool>.with_capacity(nf);
-            let ss = emitted.stack.as_slice();
-            let fs = emitted.func_syms.as_slice();
+            let fs = emitted.func_syms();
             for f in 0..nf {
-                frame.push(ss[f].frame);
-                traps.push(ss[f].traps);
+                let (fr, tr) = emitted.stack_use(f);
+                frame.push(fr);
+                traps.push(tr);
                 sym.push(fs[f] != cg.NONE);
             }
             let rep = stack.compute(g, rm, frame.as_slice(), traps.as_slice(), rm.main);
@@ -946,23 +920,17 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
             for k in 0..rfs.len() {
                 rfs[k] = fs[rfs[k] as usize];
             }
-            let r1 = stub.define_stack_table(&mut img, emitted.stack_table, def, main_b, rf.as_slice(), rn.as_slice());
-            match stubs.defined(&img, r1, emitted.stack_table) {
+            let r1 = stub.define_stack_table(&mut img, emitted.stack_table(), def, main_b, rf.as_slice(), rn.as_slice());
+            match stubs.defined(&img, r1, emitted.stack_table()) {
                 Result.Ok(_) => {}
-                Result.Err(f) => {
-                    push_fault_line(&f, "link", err);
-                    return Result.Err(EXIT_BUG);
-                }
+                Result.Err(f) => { return Result.Err(failed(&f, "link", err)); }
             }
             let mut rwords = vec.Vec::<u64>.new();
             rep.reserve_table(&mut rwords);
-            let r2 = stub.define_reserve_table(&mut img, emitted.reserve_table, rwords.as_slice());
-            match stubs.defined(&img, r2, emitted.reserve_table) {
+            let r2 = stub.define_reserve_table(&mut img, emitted.reserve_table(), rwords.as_slice());
+            match stubs.defined(&img, r2, emitted.reserve_table()) {
                 Result.Ok(_) => {}
-                Result.Err(f) => {
-                    push_fault_line(&f, "link", err);
-                    return Result.Err(EXIT_BUG);
-                }
+                Result.Err(f) => { return Result.Err(failed(&f, "link", err)); }
             }
             out.rep = Option.Some(rep);
         }
@@ -970,12 +938,11 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
     }
     out.graph = graph;
     if gpu.count() > 0 { lw_gpu.emit_into_image(&mut img, gpu_tbl_sym, gpu); }
-    match module.finish(&mut img, &emitted) {
+    match emitted.finish(&mut img) {
         Result.Ok(_) => {}
-        Result.Err(f) => { return Result.Err(failed(&f, "link", err)); }
+        Result.Err(f) => { return Result.Err(refused(&f, "link", err)); }
     }
-    let syms = mem.replace(&mut emitted.func_syms, vec.Vec::<u32>.new());
-    return Result.Ok((img, syms));
+    return Result.Ok((img, emitted.into_syms()));
 }
 
 pub view struct LibOpts {
@@ -1000,7 +967,7 @@ pub fn emit_lib(rm: &mut model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: 
         Result.Ok(e) => {
             let t_emitted = time.now_ns();
             out.codegen_ns = t_emitted - t_start;
-            if !all_built(e, err) { return Result.Err(EXIT_BUG); }
+            if !all_built(native.x64_not_built(e), err) { return Result.Err(EXIT_BUG); }
             match module.lib_stack(rm, &g, e, &mut img) {
                 Result.Ok(r) => { lib_stacks(rm, &r, e.export_args.as_slice(), stub.region_stack(ctx.r_log2), err, out)?; }
                 Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
@@ -1057,20 +1024,13 @@ fn lib_stacks(rm: &model.Module, r: &libstack.Report, args: &[u32], room: u64, e
     return Result.Ok(());
 }
 
-// The x86-64 executable of a module for many entry fns, linked once. Only `__stave_main` depends
-// on the entry (`module.emit` reads `m.main` there alone, without a stack section): its code by
-// `stubs.main_unit` and its one relocation, the call. So for an entry f of the same `main_unit`,
-// the executable `emit_and_link_full` links with `m.main = f` is `linked.file` with the call
-// field replaced (`entry_field`).
 pub struct SharedEntry {
     pub linked: elf.Retargetable,
     func_syms: vec.Vec<u32>,
     unit: bool,
+    ret: u32,
 }
 
-// Links rm (x86-64, no stack section) with `rm.main = main` for `entry_field`. None: rm is no
-// such module, or emitting or linking it fails; then each entry is linked on its own, which
-// reports the failure.
 pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32) -> Option<SharedEntry> {
     if bytes.is_wasm_target(rm.target) || bytes.is_gpu_target(rm.target) || rm.has_stack { return Option.None; }
     if (main as usize) >= rm.fns() || !rm.has_body(main as usize) { return Option.None; }
@@ -1083,12 +1043,13 @@ pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32)
     let mut err = vec.Vec::<u8>.new();
     let mut out = Emit.new();
     let release = rm.mode == model.MODE_RELEASE;
-    match emit_x86(&*rm, gpu, release, time.now_ns(), &mut err, &mut out) {
+    let ret = rm.fn_ret.as_slice()[main as usize];
+    match emit_native(&*rm, gpu, release, time.now_ns(), &mut err, &mut out) {
         Result.Ok((img, syms)) => {
             let id = img.lookup(mem.str_bytes(stubs.MAIN));
             if id == image.NONE { return Option.None; }
             match elf.link_retargetable(&img, id) {
-                Result.Ok(lk) => { return Option.Some(SharedEntry.{ linked: lk, func_syms: syms, unit: unit }); }
+                Result.Ok(lk) => { return Option.Some(SharedEntry.{ linked: lk, func_syms: syms, unit: unit, ret: ret }); }
                 Result.Err(_) => { return Option.None; }
             }
         }
@@ -1107,7 +1068,7 @@ pub fn entry_field(se: &SharedEntry, rm: &model.Module, f: u32, out: &mut vec.Ve
     if sym == cg.NONE { return false; }
     match stubs.main_unit(rm, f) {
         Result.Ok(u) => {
-            if u != se.unit { return false; }
+            if u != se.unit || (!u && rm.fn_ret.as_slice()[i] != se.ret) { return false; }
         }
         Result.Err(_) => { return false; }
     }
@@ -1143,7 +1104,7 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         bytes.push_str(err, GPU_LINK_REFUSAL);
         return Result.Err(EXIT_USAGE);
     }
-    if m.target > 2 && !is_wasm {
+    if native.machine(m.target).is_none() && !is_wasm {
         bytes.push_str(err, "stave: target `");
         bytes.push_target(err, m.target);
         bytes.push_str(err, "` is not supported\n");

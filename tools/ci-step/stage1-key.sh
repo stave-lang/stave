@@ -1,8 +1,7 @@
 #!/bin/sh
 # Content key of the stage1 binary B: sha256 over the pinned seed's hash, every file of the
 # packages `compiler` builds from (its path dependencies, transitively), `std/`, and `runtime/`.
-# Files are hashed directly, so the key does not need `.git`. Packages the compiler does not
-# import (a64, betool, irmut, the gpu_* ones, daemon) are not inputs of B.
+# Files are hashed directly, so the key does not need `.git`.
 #
 #   tools/ci-step/stage1-key.sh              the key of B, 64 hex digits on stdout
 #   tools/ci-step/stage1-key.sh tool PKG     the key of the binary B builds from PKG (a path

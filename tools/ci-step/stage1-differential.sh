@@ -1,43 +1,4 @@
 #!/bin/sh
-# Run-time checks of vector code that `stave test` does not make: native, qemu and CPU-masked runs.
-# Sections (default: all; `stage1-differential.sh SECTION...` runs the named ones):
-#   kernels   tests/differential/kernels: each program prints, per generated case, the vector
-#             kernels' results, ` =`, then the scalar references'; every line must match itself
-#             (tools/ci-step/guards/differential-check.pl), nothing may reach stderr, and every leg
-#             must print what the first leg prints. Legs: x86_64-linux and x86_64-linux-v3 (native;
-#             the latter needs AVX2), debug and release; a `_v3` kernel builds for x86_64-linux-v3
-#             only. A `_disp` kernel's binary runs several times with STAVE_DISPATCH_TRACE=1, under
-#             STAVE_CPU masks and qemu-x86_64 CPU models, and each run must pick the arm that CPU
-#             allows and print the same results. The utf8, bytesearch, sum_disp and reduce
-#             programs' reference tokens are also computed by differential-check.pl from the raw
-#             cases (`oracle`); with the default seed the reduce cases must tell std's float rule
-#             from its variants. On an AVX-512 host the v4 arms run natively; elsewhere under
-#             Intel SDE when STAVE_SDE names its sde64.
-#   dispatch  The dispatch programs of tests/conformance/dispatch under qemu-x86_64 `-cpu Nehalem`
-#             (the `_` arms: no AVX) and, for the two with 256-bit arms, natively and for
-#             x86_64-linux-v3: their stdout is the .stdout file, and run with an argument every
-#             line names the arm the CPU of the leg allows (`avx2`, `dot` with `avx2+fma`, for
-#             v3; the host's for a native run; `base` for Nehalem, `sse42` for
-#             run_default_arm_baseline) and reports no mismatch. A v3 build leaves no dispatch of
-#             the program to decide at run time (STAVE_DISPATCH_TRACE=1 prints none of main).
-#   cpu       STAVE_CPU and STAVE_DISPATCH_TRACE: the mask hides features above the baseline, an
-#             unknown name or bad syntax exits 101 before main, the trace names the arm picked, and
-#             a CPU lacking a feature of the build target stops with UnsupportedCpu.
-#   simd      The programs of tests/conformance/simd of the default target (no `//~ TARGET`) that
-#             have a `<name>.stdout` and are CHECK-ONLY (their `.exit` and `.stderr` files) or
-#             `//~ STDOUT` tests: built (debug and release) for x86_64-linux and x86_64-linux-v3
-#             and run natively, the first also under qemu `-cpu Nehalem`; stdout is the file,
-#             the exit status the file's (`.exit`, `//~ EXIT`; default 0), stderr starts with
-#             the `.stderr` file's text, contains each `//~ STDERR-CONTAINS`, or is empty.
-#             Fewer than 31 programs, or no combinators_wide, is a failure.
-# Env: STAVE_DIFF_SEED (default 24301), STAVE_DIFF_FULL=1 (every misalignment of every short
-# length), STAVE_DIFF_RANDOM (random cases per kind, default 24), STAVE_DIFF_KERNELS (comma-
-# separated kernel names), STAVE_DIFF_MODES (default `debug release`). A leg that cannot run here
-# is a note; STAVE_REQUIRE_LEGS listing `v3` (AVX2 CPU), `v4` (AVX-512 CPU or STAVE_SDE) or
-# `nehalem` (qemu-x86_64) makes it a failure. The result line names the legs of this host. There are no AArch64 legs: stage1 builds no aarch64-linux program. Needs Linux on x86-64 and perl.
-# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by the pinned seed.
-# Every compiler and program run is under `timeout`.
-#   tools/ci-step/run.sh differential [SECTION...]
 set -eu
 CALLER="$PWD"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -66,6 +27,7 @@ if [ "$HOST_V3" = 1 ] && has_cpu avx512f && has_cpu avx512bw && has_cpu avx512vl
 HOST_FMA=0
 has_cpu fma && HOST_FMA=1
 QEMU_X64=$(command -v qemu-x86_64 || true)
+QEMU_A64=$(command -v qemu-aarch64 || true)
 # The v4 leg: AVX-512 code runs natively on a CPU with the v4 set, else under Intel SDE
 # (STAVE_SDE names its sde64), else it does not run.
 V4_LEG=none
@@ -76,7 +38,7 @@ elif [ -n "${STAVE_SDE:-}" ] && [ -x "$STAVE_SDE" ]; then
   V4_LEG=sde
   V4_RUN="$STAVE_SDE -icx --"
 fi
-LEGS="v3=$([ "$HOST_V3" = 1 ] && echo yes || echo no) v4=$V4_LEG nehalem=$([ -n "$QEMU_X64" ] && echo yes || echo no)"
+LEGS="v3=$([ "$HOST_V3" = 1 ] && echo yes || echo no) v4=$V4_LEG nehalem=$([ -n "$QEMU_X64" ] && echo yes || echo no) a64=$([ -n "$QEMU_A64" ] && echo yes || echo no)"
 
 # res NAME TEXT...: a line of the result log of worker NAME.
 res() {
@@ -195,11 +157,26 @@ kernel_runs() {
             fi
           fi
           ;;
+        aarch64-linux)
+          if [ -z "$QEMU_A64" ]; then
+            missing "$1" a64 "$kr_l"
+            return 0
+          fi
+          kr_fns="$KFNS"
+          KFNS=$(printf '%s\n' $KFNS | grep '^main:')
+          kernel_leg "$1" "$2" "$kr_l cortex-a72" "$5" "$QEMU_A64 -cpu cortex-a72" "" base "$6"
+          kernel_leg "$1" "$2" "$kr_l max" "$5" "$QEMU_A64 -cpu max" "" sve "$6"
+          kernel_leg "$1" "$2" "$kr_l max -sve" "$5" "$QEMU_A64 -cpu max" "-sve,-sve2" base "$6"
+          KFNS="$kr_fns"
+          ;;
       esac
       ;;
     *)
       case "$3" in
         x86_64-linux) kernel_leg "$1" "$2" "$kr_l" "$5" "" "" "" "$6" ;;
+        aarch64-linux)
+          if [ -n "$QEMU_A64" ]; then kernel_leg "$1" "$2" "$kr_l" "$5" "$QEMU_A64" "" "" "$6"; else missing "$1" a64 "$kr_l"; fi
+          ;;
         x86_64-linux-v3)
           if [ "$HOST_V3" = 1 ]; then kernel_leg "$1" "$2" "$kr_l" "$5" "" "" "" "$6"; else missing "$1" v3 "$kr_l"; fi
           ;;
@@ -234,7 +211,7 @@ worker_kernel() {
       ;;
   esac
   KLEGS=0
-  case "$k" in *_v3) targets="x86_64-linux-v3" ;; *) targets="x86_64-linux x86_64-linux-v3" ;; esac
+  case "$k" in *_v3) targets="x86_64-linux-v3" ;; *) targets="x86_64-linux x86_64-linux-v3 aarch64-linux" ;; esac
   for t in $targets; do
     for m in $MODES; do
       if build "$k" "$d" "$t" "$m" "$d/bin-$t-$m"; then
@@ -339,6 +316,46 @@ worker_dispatch() {
       fi
       ;;
     esac
+    case "$n" in run_vector_arms | run_generic_needs)
+      if [ -z "$QEMU_A64" ]; then
+        missing "$n" a64 "aarch64-linux $m"
+      elif build "$n" "$src" aarch64-linux "$m" "$OUT/d/$n.a64.$m"; then
+        dispatch_run "$n" "aarch64-linux $m" "$OUT/d/$n.a64.$m" "$QEMU_A64" "$want" base
+      fi
+      ;;
+    esac
+  done
+  res "$n" "OK $DLEGS runs"
+}
+
+neon_leg() {
+  nl_o="$OUT/d/$1.$(printf '%s' "$2" | tr -c 'A-Za-z0-9_\n' '_')"
+  run_bin "$CONF/run" "$nl_o" "$nl_o.err" "$4" "$5" 1 "$3"
+  if [ "$run_rc" != 0 ] || ! cmp -s "$CONF/run/dispatch_nested.stdout" "$nl_o"; then
+    fail "$1" "$2: exit $run_rc, stdout \`$(head -c 200 "$nl_o" | tr '\n' '|')\`"
+  elif grep -q '^dispatch: main\.base_pick ' "$nl_o.err"; then
+    fail "$1" "$2: the baseline neon arm is decided at run time"
+  elif ! grep -q "^dispatch: main\\.pick -> main\\.$6\$" "$nl_o.err"; then
+    fail "$1" "$2: pick is not $6 ($(grep '^dispatch: main\.pick ' "$nl_o.err" | head -n 1))"
+  else
+    DLEGS=$((DLEGS + 1))
+  fi
+}
+
+worker_neon() {
+  n="$1"
+  src="$CONF/run/dispatch_nested.stv"
+  mkdir -p "$OUT/d"
+  DLEGS=0
+  for m in $MODES; do
+    if [ -z "$QEMU_A64" ]; then
+      missing "$n" a64 "aarch64-linux $m"
+      continue
+    fi
+    build "$n" "$src" aarch64-linux "$m" "$OUT/d/$n.$m" || continue
+    neon_leg "$n" "aarch64-linux $m cortex-a72" "$OUT/d/$n.$m" "$QEMU_A64 -cpu cortex-a72" "" on_base
+    neon_leg "$n" "aarch64-linux $m max" "$OUT/d/$n.$m" "$QEMU_A64 -cpu max" "" on_sve
+    neon_leg "$n" "aarch64-linux $m max -sve" "$OUT/d/$n.$m" "$QEMU_A64 -cpu max" "-sve,-sve2" on_dotprod
   done
   res "$n" "OK $DLEGS runs"
 }
@@ -487,6 +504,11 @@ worker_simd() {
     elif build "$n" "$n.stv" x86_64-linux-v3 "$m" "$OUT/s/$n.$m.v3.bin"; then
       simd_leg "$n" "x86_64-linux-v3 $m" "$OUT/s/$n.$m.v3.bin" ""
     fi
+    if [ -z "$QEMU_A64" ]; then
+      missing "$n" a64 "aarch64-linux $m"
+    elif build "$n" "$n.stv" aarch64-linux "$m" "$OUT/s/$n.$m.a64.bin"; then
+      simd_leg "$n" "aarch64-linux $m" "$OUT/s/$n.$m.a64.bin" "$QEMU_A64"
+    fi
   done
   res "$n" "OK $SLEGS runs"
 }
@@ -534,6 +556,7 @@ if [ "${1:-}" = --worker ]; then
   case "$kind" in
     kernel) worker_kernel "$arg" ;;
     dispatch) worker_dispatch "$arg" ;;
+    neon) worker_neon "$arg" ;;
     simd) worker_simd "$arg" ;;
     cpu) worker_cpu ;;
   esac
@@ -619,7 +642,10 @@ for sec in $sections; do
       # shellcheck disable=SC2086
       run_workers kernel $names
       ;;
-    dispatch) run_workers dispatch run_vector_arms run_generic_needs run_default_arm_baseline run_foreign_fn_value ;;
+    dispatch)
+      run_workers dispatch run_vector_arms run_generic_needs run_default_arm_baseline run_foreign_fn_value
+      run_workers neon dispatch_nested
+      ;;
     cpu) run_workers cpu cpu ;;
     simd)
       names=""

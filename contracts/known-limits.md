@@ -326,6 +326,11 @@ that would run.
 - C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)), but
   Stave cannot call C yet: `extern "C"` imports check, but a program that reaches one cannot be built
   (there is no C linker step), and `[target.<T>.link]` is reserved ([cli.md](cli.md)).
+- `build`, `run`, and `test` work for `aarch64-linux`, debug and release. For that target SVE and
+  SVE2 are check only, and a `kind = "lib"` package, a program that needs a dynamic library, and
+  f16/bf16 vector arithmetic are refused (casts to and from f16/bf16 lanes work). GPU host code
+  builds, but `gpu.probe()` there always returns `NoDriver`. CI runs the AArch64 programs under
+  qemu-aarch64 (required) and on an AArch64 machine (advisory).
 - In an x86-64 or AArch64 executable, an `extern "C"` export entered from foreign code runs without
   the runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
   not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its
