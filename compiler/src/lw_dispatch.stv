@@ -1,6 +1,7 @@
 // Dispatch plan bodies (`F_DISPATCH`) and trap bodies for unbuilt fns (`F_UNBUILT`).
 import decls;
 import dispcheck;
+import files;
 import inst;
 import lw;
 import lw_job_st;
@@ -138,6 +139,20 @@ impl lw.Lower {
         }
         let wd = x.kn.cpu_word;
         let none32 = vec.Vec::<u32>.new();
+        let skip_cuda = x.kn.gpu_available == NONE || (x.fl.link & files.LINK_LIB) != 0;
+        if wd != NONE && skip_cuda {
+            let mut kept: usize = 0;
+            for i in 0..test_decls.len() {
+                let mask = test_masks.as_slice()[i];
+                if (mask & CUDA_BIT) != 0 { continue; }
+                let t = test_decls.as_slice()[i];
+                test_masks.as_mut_slice()[kept] = mask;
+                test_decls.as_mut_slice()[kept] = t;
+                kept = kept + 1;
+            }
+            test_masks.truncate(kept);
+            test_decls.truncate(kept);
+        }
         if wd != NONE && test_decls.len() > 0 {
             let u64t = self.t_int(false, types.W_64);
             let bt = self.t_bool();
@@ -173,7 +188,6 @@ impl lw.Lower {
             for i in 0..test_decls.len() {
                 let mask = test_masks.as_slice()[i];
                 let t = test_decls.as_slice()[i];
-                if (mask & CUDA_BIT) != 0 && x.kn.gpu_available == NONE { continue; }
                 let hit = self.create_block();
                 let next = self.create_block();
                 if (mask & CUDA_BIT) != 0 {

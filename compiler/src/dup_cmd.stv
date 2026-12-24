@@ -132,7 +132,7 @@ pub fn parse_slice(argv: &[Option<string.String>], out: &mut Args) -> Result<boo
     }
     if !manifest.known_target(out.target.as_bytes()) {
         let t = out.target.as_str();
-        return Result.Err(f"unknown target `{t}` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86)");
+        return Result.Err(f"unknown target `{t}` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86, wasm32[+simd128])");
     }
     let mut modes: u32 = 0;
     if out.json { modes = modes + 1; }

@@ -1,0 +1,172 @@
+import bkinds;
+import build_cmd;
+import captures;
+import decls;
+import dump;
+import dump_lir;
+import dup_cmd;
+import dup_out;
+import files;
+import fix_spans;
+import fmt_cmd;
+import kinds;
+import lw;
+import lw_known;
+import mb;
+import modules;
+import sigs;
+import stmts;
+import tc_traits;
+import test_build_cmd;
+import test_ir_build;
+import test_kit;
+import text;
+import typeck;
+import ir.model;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const RT_CPU_STUB: &str = "static mut WORD: u64 = 0;\npub fn ready() -> bool { return unsafe(\"word\") WORD != 0; }\n";
+const RT_LIB_STUB: &str = "import runtime.cpu;\nextern \"stave-intrinsic\" {\n    fn lib_region() -> usize;\n}\npub fn acquire() -> usize { return unsafe(\"region\") lib_region(); }\npub fn enter(base: usize) { let _ = cpu.ready(); }\npub fn release(base: usize) {}\npub fn refused() {}\npub fn set_hooks(h: *const u8) -> u32 { return 0; }\npub fn panic_count() -> u64 { return 0; }\npub fn last_panic_copy(buf: *mut u8, cap: usize) -> usize { return 0; }\npub fn last_panic_ptr() -> *const u8 { return 0usize as *const u8; }\npub fn last_panic_len() -> u32 { return 0; }\n";
+const RT_PANIC_STUB: &str = "extern \"stave-intrinsic\" {\n    fn thread_block() -> usize;\n    fn lib_resume(base: usize);\n}\npub fn trap(kind: u32, site: u32) -> never {\n    unsafe(\"ctx\") { lib_resume(thread_block()); }\n    loop {}\n}\npub fn trap_msg(kind: u32, site: u32, msg: &[u8]) -> never { trap(kind, site); }\n";
+const RT_PROBE_STUB: &str = "pub fn available() -> bool { return false; }\n";
+
+fn lib_cli() -> build_cmd.Cli {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str("mylib");
+    return cli;
+}
+
+fn build_lib(src: &str, cli: &build_cmd.Cli) -> build_cmd.BuildOut {
+    let panic = f"{test_kit.RT_PANIC}{RT_PANIC_STUB}";
+    return test_build_cmd.run_linked("mylib", true, "", "", src, cli, Option.Some(files.LINK_LIB), &[("cpu", RT_CPU_STUB), ("gpu_probe", RT_PROBE_STUB), ("lib", RT_LIB_STUB), ("panic", panic.as_str())]);
+}
+
+fn find_fn(o: &test_kit.Out, name: &str) -> u32 {
+    let sym = modules.lookup(&o.nm.tab, mem.str_bytes(name));
+    for d in 0..o.ds.decls() {
+        if o.ds.kind.as_slice()[d] == decls.DK_FN && o.ds.name.as_slice()[d] == sym {
+            return d as% u32;
+        }
+    }
+    debug.assert(false, name);
+    return 0;
+}
+
+fn lower_pick_ir(link: u8, entry: &str) -> vec.Vec<u8> {
+    let src = "fn pick_gpu(x: u32) -> u32 needs(cuda) {\n    return x +% 1;\n}\nfn pick_avx(x: u32) -> u32 needs(avx2) {\n    return x +% 2;\n}\nfn pick_cpu(x: u32) -> u32 {\n    return x +% 3;\n}\ndispatch fn pick(x: u32) -> u32 {\n    cuda => pick_gpu,\n    _ => pick_cpu,\n}\ndispatch fn pick_mixed(x: u32) -> u32 {\n    cuda => pick_gpu,\n    avx2 => pick_avx,\n    _ => pick_cpu,\n}\nfn main() -> i32 {\n    return (pick(1) +% pick_mixed(2)) as% i32;\n}\n";
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let rp = k.package("runtime", true, false, true);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "runtime", rp);
+    k.dep(mp, "std", sp);
+    k.dep(sp, "runtime", rp);
+    k.file(mp, "main", src);
+    k.file(rp, "cpu", "static WORD: u64 = 0;\n");
+    k.file(rp, "gpu_probe", RT_PROBE_STUB);
+    k.file(rp, "panic", test_kit.RT_PANIC);
+    k.file(sp, "core", "pub enum Option<T> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\n");
+    let mut o = k.run();
+    o.fl.link = link;
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, ord) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, ord.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    let mut m = model.Module.new();
+    m.target = 0;
+    m.mode = model.MODE_DEBUG;
+    m.level = model.LEVEL_LOWERED;
+    let x = lw.In.{ tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), cut: &o.cut, set: &o.set, file: o.cut.file.as_slice(), fl: &o.fl, md: &o.md, ds: &o.ds, nm: &o.nm, sg: &sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: &st, cp: &cp, mr: &mr, kn: &kn, x86: true, target: 0, base: base };
+    lo.begin_assembly();
+    let d_entry = find_fn(&o, entry);
+    let empty = vec.Vec::<u32>.new();
+    let _ = lo.inst_job(d_entry, empty.as_slice(), decls.NONE);
+    lo.static_list(&x);
+    debug.assert(lo.end_assembly(), "assembly ok");
+    let mut j: usize = 0;
+    while j < lo.jobs.len() {
+        debug.assert(lo.lower_job(&x, &mut m, j), "lower_job ok");
+        lo.look_up(&x, j);
+        debug.assert(lo.state != lw.S_INTERNAL, "look_up ok");
+        j = j + 1;
+    }
+    lo.begin_assembly();
+    lo.assemble(&x, &mut m);
+    debug.assert(lo.end_assembly(), "final assembly ok");
+    debug.assert(!dump_lir.partial(&lo), "complete lowering");
+    return dump_lir.lir_txt(&m, &lo);
+}
+
+test fn lib_dispatch_gpu_checks_e0814_and_skips_probe() {
+    let exported = "fn g_gpu(x: u32) -> u32 needs(cuda) {\n    return x +% 1;\n}\nfn g_cpu(x: u32) -> u32 {\n    return x +% 2;\n}\ndispatch fn g(x: u32) -> u32 {\n    cuda => g_gpu,\n    _ => g_cpu,\n}\npub extern \"C\" fn f(x: u32) -> u32 {\n    return g(x);\n}\n";
+    let b = build_lib(exported, &lib_cli());
+    debug.assert(b.code == fmt_cmd.EXIT_USER && !b.has_elf && test_kit.has(b.err.as_slice(), "E0814") && test_kit.has(b.err.as_slice(), "the GPU"), text.lossy_str(b.err.as_slice()).as_str());
+
+    let mut check_cli = lib_cli();
+    check_cli.is_build = false;
+    let c = build_lib(exported, &check_cli);
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E0814") && test_kit.has(c.err.as_slice(), "the GPU"), text.lossy_str(c.err.as_slice()).as_str());
+
+    let exe_ir = lower_pick_ir(files.LINK_EXE, "pick");
+    debug.assert(test_kit.has(exe_ir.as_slice(), "runtime.gpu_probe.available") && test_kit.has(exe_ir.as_slice(), "intrinsic.static_addr"), "exe dispatch probes gpu availability");
+    let lib_ir = lower_pick_ir(files.LINK_LIB, "pick");
+    debug.assert(!test_kit.has(lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(lib_ir.as_slice(), "intrinsic.static_addr"), "lib dispatch skips gpu probe and cpu word load");
+    let mixed_lib_ir = lower_pick_ir(files.LINK_LIB, "pick_mixed");
+    debug.assert(!test_kit.has(mixed_lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(mixed_lib_ir.as_slice(), "pick_gpu") && test_kit.has(mixed_lib_ir.as_slice(), "intrinsic.static_addr") && test_kit.has(mixed_lib_ir.as_slice(), "pick_avx"), "mixed lib dispatch keeps cpu arms and skips cuda arm");
+}
+
+test fn sig_takes_fn_value_walks_indirect_types() {
+    let src = "pub type Cb = fn(u32) -> u32;\npub view struct Holder { pub cb: Cb }\npub view struct Wrap<T: view> { pub v: T }\npub view struct Phantom<T: view> { pub x: u32 }\npub view struct Pair<A: view, B: view> { pub a: A }\npub view struct Outer<X: view, Y: view> { pub p: Pair<Y, X> }\npub view struct RecPhantom<T: view> { pub next: *mut RecPhantom<T>, pub x: u32 }\npub view struct RecUsed<T: view> { pub next: *mut RecUsed<T>, pub v: T }\npub view struct Swap<A: view, B: view> { pub next: *mut Swap<B, A>, pub v: A }\npub view struct ConstPhantom<const N: usize, T: view> { pub a: [u32; N] }\npub view struct ConstUsed<const N: usize, T: view> { pub a: [T; N] }\npub view struct GenericCb<T: view> { pub cb: fn(T) -> u32 }\npub view enum PhantomEnum<T: view> { Empty, Num(u32) }\npub view enum TupEnum { Empty, Tup(Cb) }\npub view enum RecEnum { Empty, Rec { cb: Cb } }\npub view enum Maybe<T: view> { None, Some(T) }\npub struct Plain { pub v: u32 }\npub struct Node { pub next: *mut Node, pub v: u32 }\npub fn plain(x: u32) -> u32 { return x; }\npub fn plain_ref(p: &Plain) -> u32 { return p.v; }\npub fn plain_wrap(w: Wrap<u32>) -> u32 { return w.v; }\npub fn plain_maybe(m: Maybe<u32>) -> u32 { return 0; }\npub fn plain_rec(n: &Node) -> u32 { return n.v; }\npub fn phantom_fn(p: Phantom<fn(u32) -> u32>) -> u32 { return p.x; }\npub fn phantom_cb(p: Phantom<Cb>) -> u32 { return p.x; }\npub fn phantom_holder(p: Phantom<Holder>) -> u32 { return p.x; }\npub fn phantom_bad(p: Phantom<GenericCb<u32>>) -> u32 { return p.x; }\npub fn phantom_nested(p: Phantom<Phantom<Cb>>) -> u32 { return p.x; }\npub fn phantom_wrap(w: Wrap<Phantom<Cb>>) -> u32 { return w.v.x; }\npub fn phantom_enum(e: PhantomEnum<Cb>) -> u32 { return 0; }\npub fn phantom_pair(p: Pair<u32, Cb>) -> u32 { return p.a; }\npub fn phantom_outer(o: Outer<Cb, u32>) -> u32 { return o.p.a; }\npub fn phantom_rec(n: &RecPhantom<Cb>) -> u32 { return n.x; }\npub fn phantom_const(c: ConstPhantom<2, Cb>) -> u32 { return c.a[0]; }\npub fn by_fn(f: fn(u32) -> u32) -> u32 { return f(1); }\npub fn by_alias(cb: Cb) -> u32 { return cb(1); }\npub fn by_struct(h: Holder) -> u32 { return 0; }\npub fn by_wrap_cb(w: Wrap<Cb>) -> u32 { return 0; }\npub fn by_wrap_holder(w: Wrap<Holder>) -> u32 { return 0; }\npub fn by_nested(w: Wrap<Maybe<Holder>>) -> u32 { return 0; }\npub fn by_enum_tup(e: TupEnum) -> u32 { return 0; }\npub fn by_enum_rec(e: RecEnum) -> u32 { return 0; }\npub fn by_maybe_cb(m: Maybe<Cb>) -> u32 { return 0; }\npub fn by_ref(h: &Holder) -> u32 { return 0; }\npub fn by_ptr(p: *const Holder) -> u32 { return 0; }\npub fn by_slice(xs: &[Cb]) -> u32 { return 0; }\npub fn by_arr(xs: [Holder; 2]) -> u32 { return 0; }\npub fn by_tup(p: (u32, Cb)) -> u32 { return p.0; }\npub fn by_pair_first(p: Pair<Cb, u32>) -> u32 { return 0; }\npub fn by_outer_second(o: Outer<u32, Cb>) -> u32 { return 0; }\npub fn by_rec_used(n: &RecUsed<Cb>) -> u32 { return 0; }\npub fn by_swap_second(n: &Swap<u32, Cb>) -> u32 { return 0; }\npub fn by_const_used(c: ConstUsed<2, Cb>) -> u32 { return 0; }\npub fn by_generic_cb(g: GenericCb<u32>) -> u32 { return 0; }\n";
+    let mut k = test_kit.kit();
+    let app = k.package("app", false, true, false);
+    k.file(app, "main", src);
+    let o = k.run();
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+
+    let no_fn = ["plain", "plain_ref", "plain_wrap", "plain_maybe", "plain_rec", "phantom_fn", "phantom_cb", "phantom_holder", "phantom_bad", "phantom_nested", "phantom_wrap", "phantom_enum", "phantom_pair", "phantom_outer", "phantom_rec", "phantom_const"];
+    for i in 0..no_fn.len() {
+        let d = find_fn(&o, no_fn[i]);
+        debug.assert(!fix_spans.sig_takes_fn_value(&sg, &o.ds, &o.toks, &o.md, d), no_fn[i]);
+    }
+    let has_fn = ["by_fn", "by_alias", "by_struct", "by_wrap_cb", "by_wrap_holder", "by_nested", "by_enum_tup", "by_enum_rec", "by_maybe_cb", "by_ref", "by_ptr", "by_slice", "by_arr", "by_tup", "by_pair_first", "by_outer_second", "by_rec_used", "by_swap_second", "by_const_used", "by_generic_cb"];
+    for i in 0..has_fn.len() {
+        let d = find_fn(&o, has_fn[i]);
+        debug.assert(fix_spans.sig_takes_fn_value(&sg, &o.ds, &o.toks, &o.md, d), has_fn[i]);
+    }
+}
+
+test fn baseline_dedup_requires_two_unique_paths() {
+    match dup_out.parse_baseline(mem.str_bytes("exact a.f a.f\n")) {
+        Result.Ok(_) => { debug.assert(false, "duplicate exact pair must fail"); }
+        Result.Err(msg) => { debug.assert(text.eq_str(msg.as_bytes(), "line 1: a class has at least two fn paths"), msg.as_str()); }
+    }
+    match dup_out.parse_baseline(mem.str_bytes("self a.f a.f a.f\n")) {
+        Result.Ok(_) => { debug.assert(false, "duplicate self triple must fail"); }
+        Result.Err(msg) => { debug.assert(text.eq_str(msg.as_bytes(), "line 1: a class has at least two fn paths"), msg.as_str()); }
+    }
+    match dup_out.parse_baseline(mem.str_bytes("exact a.f b.g a.f\n")) {
+        Result.Ok(b) => { debug.assert(b.paths.rows() == 2 && b.kind.len() == 1, "two unique paths accepted"); }
+        Result.Err(msg) => { debug.assert(false, msg.as_str()); }
+    }
+}
+
+test fn dup_unknown_target_names_wasm32() {
+    let mut args = dup_cmd.default_args();
+    match dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--target", "nope"]).as_slice(), &mut args) {
+        Result.Ok(_) => { debug.assert(false, "unknown target must fail"); }
+        Result.Err(msg) => { debug.assert(text.eq_str(msg.as_bytes(), "unknown target `nope` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86, wasm32[+simd128])"), msg.as_str()); }
+    }
+}

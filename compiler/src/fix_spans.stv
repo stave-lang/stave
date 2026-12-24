@@ -10,11 +10,15 @@ import decls;
 import diag_lex;
 import lex;
 import modules;
+import sigs;
 import source;
 import generated.node_kinds;
 import generated.terminals;
+import ir.types;
+import ir.umap;
 import prims.search;
 import std.idx;
+import std.vec;
 
 const NONE: u32 = idx.NONE;
 
@@ -131,6 +135,132 @@ fn after_params(t: &lex.Tokens, ds: &decls.Decls, md: &modules.Modules, d: u32) 
 pub fn takes_fn_value(t: &lex.Tokens, ds: &decls.Decls, md: &modules.Modules, d: u32) -> bool {
     let (g, fn_type) = after_params(t, ds, md, d);
     return g == NONE || fn_type;
+}
+
+fn adt_fields(sg: &sigs.Sigs, ds: &decls.Decls, adt_d: u32, out: &mut vec.Vec<u32>) -> bool {
+    if adt_d == NONE || (adt_d as usize) >= ds.decls() { return false; }
+    let d_kind = ds.kind.as_slice();
+    let dk = d_kind[adt_d as usize];
+    if dk != decls.DK_STRUCT && dk != decls.DK_ENUM { return false; }
+    let mk = ds.mem_key.as_slice();
+    let mem_d = ds.mem_decl.as_slice();
+    let d_flags = ds.flags.as_slice();
+    let field_ty = sg.cx.ty.as_slice();
+    let mut j = search.lower_bound(mk, search.pair(adt_d, 0));
+    while j < mk.len() && (mk[j] >> 32) == (adt_d as u64) {
+        let m = mem_d[j] as usize;
+        let mkind = d_kind[m];
+        if mkind == decls.DK_FIELD {
+            if m >= field_ty.len() { return false; }
+            out.push(field_ty[m]);
+        } else if mkind == decls.DK_VARIANT {
+            if (d_flags[m] & decls.F_TUPLE) != 0 {
+                if m >= sg.params.rows() { return false; }
+                out.extend_from_slice(sg.params.row(m));
+            } else {
+                let mut rj = search.lower_bound(mk, search.pair(m as% u32, 0));
+                while rj < mk.len() && (mk[rj] >> 32) == (m as u64) {
+                    let rf = mem_d[rj] as usize;
+                    if d_kind[rf] == decls.DK_FIELD {
+                        if rf >= field_ty.len() { return false; }
+                        out.push(field_ty[rf]);
+                    }
+                    rj = rj + 1;
+                }
+            }
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+pub fn sig_takes_fn_value(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, md: &modules.Modules, d: u32) -> bool {
+    let (g, _) = after_params(t, ds, md, d);
+    if g == NONE || (d as usize) >= sg.params.rows() { return true; }
+    let root = sg.params.row(d as usize);
+    if root.len() == 0 { return false; }
+    let tab = &sg.cx.tab;
+    let mut work = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
+    let mut adt_map = umap.Map.new();
+    let mut adt_used = vec.Vec::<u64>.new();
+    let mut adt_lo = vec.Vec::<usize>.new();
+    let mut adt_hi = vec.Vec::<usize>.new();
+    let mut adt_tys = vec.Vec::<u32>.new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i: usize = 0;
+        let mut at_root = true;
+        while at_root || i < adt_used.len() {
+            let owner = if at_root then NONE else i as% u32;
+            work.clear();
+            if at_root {
+                work.extend_from_slice(root);
+                at_root = false;
+            } else {
+                let lo = adt_lo.as_slice()[i];
+                let hi = adt_hi.as_slice()[i];
+                work.extend_from_slice(&adt_tys.as_slice()[lo..hi]);
+                i = i + 1;
+            }
+            seen.reset();
+            while work.len() > 0 {
+                let top = work.len() - 1;
+                let ty = work.as_slice()[top];
+                work.truncate(top);
+                if ty == NONE || ty == types.ERR || (ty as usize) >= tab.len() { return true; }
+                if seen.get(ty as u64) != NONE { continue; }
+                let _ = seen.insert(ty as u64, 0);
+                let tag = tab.tag_of(ty);
+                if tag == types.TK_FN || tag == types.TK_SELF { return true; }
+                if tag == types.TK_PARAM {
+                    if owner == NONE { return true; }
+                    let p = tab.a_of(ty);
+                    if p >= 64 { return true; }
+                    let bit = 1u64 << (p as u64);
+                    let cur = adt_used.as_slice()[owner as usize];
+                    if (cur & bit) == 0 {
+                        adt_used.as_mut_slice()[owner as usize] = cur | bit;
+                        changed = true;
+                    }
+                    continue;
+                }
+                if tag == types.TK_ADT {
+                    let sub_d = tab.a_of(ty);
+                    let mut idx = adt_map.get(sub_d as u64);
+                    if idx == NONE {
+                        idx = adt_used.len() as% u32;
+                        let lo = adt_tys.len();
+                        if !adt_fields(sg, ds, sub_d, &mut adt_tys) { return true; }
+                        let _ = adt_map.insert(sub_d as u64, idx);
+                        adt_used.push(0);
+                        adt_lo.push(lo);
+                        adt_hi.push(adt_tys.len());
+                        changed = true;
+                    }
+                    let mut mask = adt_used.as_slice()[idx as usize];
+                    if mask != 0 {
+                        let xs = tab.x(ty);
+                        let mut p: usize = 0;
+                        while mask != 0 {
+                            if (mask & 1) != 0 {
+                                if 3 * p + 2 >= xs.len() || xs[3 * p] != types.GA_TYPE { return true; }
+                                work.push(xs[3 * p + 1]);
+                            }
+                            mask = mask >> 1;
+                            p = p + 1;
+                        }
+                    }
+                    continue;
+                }
+                tab.kids(ty, &mut kids);
+                work.extend_from_slice(kids.as_slice());
+            }
+        }
+    }
+    return false;
 }
 
 pub const RET_PLAIN: u32 = NONE;

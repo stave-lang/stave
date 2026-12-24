@@ -1,0 +1,17 @@
+//~ TARGET x86_64-linux
+fn step_gpu(x: u32) -> u32 needs(cuda) {
+    return x +% 1;
+}
+
+fn step_cpu(x: u32) -> u32 {
+    return x +% 2;
+}
+
+dispatch fn step(x: u32) -> u32 {
+    cuda => step_gpu,
+    _ => step_cpu,
+}
+
+pub extern "C" fn run_step(x: u32) -> u32 {
+    return step(x); //~ ERROR E0814
+}

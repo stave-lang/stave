@@ -71,6 +71,16 @@ fn features_of(s: &Src) -> vec.Vec<u8> {
             if s.ds.module.as_slice()[d] == m { out.as_mut_slice()[d] = F_GPU; }
         }
     }
+    let (has_cuda, cuda_bit) = sigs.feature_of(mem.str_bytes("cuda"));
+    let feats_s = s.sg.feats.as_slice();
+    let flags_s = s.ds.flags.as_slice();
+    for d in 0..s.ds.decls() {
+        if out.as_slice()[d] != F_NONE { continue; }
+        let needs_cuda = has_cuda && d < feats_s.len() && (feats_s[d] & cuda_bit) != 0;
+        if needs_cuda || (flags_s[d] & decls.F_KERNEL) != 0 {
+            out.as_mut_slice()[d] = F_GPU;
+        }
+    }
     return out;
 }
 
