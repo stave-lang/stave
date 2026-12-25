@@ -97,14 +97,11 @@ fn id_flags(op: u16) -> u8 {
     return 0;
 }
 
-// K2 per op: its `removable` class (a `lanes` row resolved to yes or no) and its `fold` class, by
-// terminal id and by row of the module's intrinsic table.
 pub struct Classes {
     rm: vec.Vec<u8>,
     fold: vec.Vec<u8>,
     intr_rm: vec.Vec<u8>,
     intr_fold: vec.Vec<u8>,
-    // the op's weight by terminal id (C3b; an op without a row weighs NONE)
     pub w: vec.Vec<u32>,
     c2: vec.Vec<bool>,
     intr_c2: vec.Vec<bool>,
@@ -178,16 +175,11 @@ impl Classes {
     }
 }
 
-// One body under clean-up.
 pub view struct Body {
-    // operand rows: kind and id (a value of the fn, a row of `ck`/`cb`, or the model's id)
     pub ok: vec.Vec<u8>,
     pub oi: vec.Vec<u32>,
-    // the constant pool: the fn's, then the fold results (an int's bits are its wide-int row)
     pub ck: vec.Vec<u8>,
     pub cb: vec.Vec<u64>,
-    // instructions: as the model, their operands rows `i_lo .. i_lo + i_n`; `i_live` false once
-    // deleted
     pub i_op: vec.Vec<u16>,
     pub i_intr: vec.Vec<u32>,
     pub i_ty: vec.Vec<u32>,
@@ -196,8 +188,6 @@ pub view struct Body {
     pub i_n: vec.Vec<u32>,
     pub i_site: vec.Vec<u32>,
     pub i_live: vec.Vec<bool>,
-    // blocks: params `pv[p_lo ..]`, instructions `il[l_lo ..]`, terminator kind, its tested or
-    // returned operand row (NONE: none), targets `g_lo .. g_lo + g_n`; `live` false once deleted
     pub p_lo: vec.Vec<u32>,
     pub p_n: vec.Vec<u32>,
     pub pv: vec.Vec<u32>,
@@ -209,12 +199,10 @@ pub view struct Body {
     pub g_lo: vec.Vec<u32>,
     pub g_n: vec.Vec<u32>,
     pub live: vec.Vec<bool>,
-    // targets: block, argument rows, the switch case's wide-int row (NONE: none)
     pub t_blk: vec.Vec<u32>,
     pub t_lo: vec.Vec<u32>,
     pub t_n: vec.Vec<u32>,
     pub t_case: vec.Vec<u32>,
-    // per value: the operand that replaces it (`rk` NO_REP: none)
     pub rk: vec.Vec<u8>,
     pub ri: vec.Vec<u32>,
     pub ty: vec.Vec<u32>,
@@ -235,7 +223,6 @@ pub view struct Body {
     vnum: vec.Vec<u32>,
     cnum: vec.Vec<u32>,
     consts: canon.Consts,
-    // the wide-int rows of the run that cleans the body
     pub w: &mut wides.Pool,
 }
 
@@ -460,12 +447,10 @@ impl Body {
         }
     }
 
-    // The type of value v.
     pub fn vty(&self, v: u32) -> u32 {
         return self.ty.as_slice()[v as usize];
     }
 
-    // A new value of type t, without a replacement.
     pub fn new_value(&mut self, t: u32) -> u32 {
         let v = col.ids(self.rk.len());
         self.rk.push(NO_REP);
@@ -474,7 +459,6 @@ impl Body {
         return v;
     }
 
-    // A new operand row (k, i); returns it.
     pub fn push_row(&mut self, k: u8, i: u32) -> u32 {
         let at = col.ids(self.ok.len());
         self.ok.push(k);
@@ -499,8 +483,6 @@ impl Body {
         return i;
     }
 
-    // Operand (k, i) through the replacements, followed to their end. No chain is a cycle; one
-    // longer than the values is cut there.
     pub fn resolve(&self, k: u8, i: u32) -> (u8, u32) {
         let mut rk = k;
         let mut ri = i;
@@ -546,7 +528,6 @@ impl Body {
         return self.ok.as_slice()[x] == model.O_CONST && self.ck.as_slice()[self.oi.as_slice()[x] as usize] == model.C_INT;
     }
 
-    // Operand row x as an int constant: (is one, hi, lo).
     pub fn int_const(&self, m: &model.Module, x: usize) -> (bool, u64, u64) {
         if !self.is_int_const(x) { return (false, 0, 0); }
         let w = self.cb.as_slice()[self.oi.as_slice()[x] as usize] as% u32;
@@ -554,7 +535,6 @@ impl Body {
         return (true, hi, lo);
     }
 
-    // The same operand (opt-passes.md section 0) in rows x and y.
     pub fn same_operand(&self, x: usize, y: usize) -> bool {
         let k = self.ok.as_slice()[x];
         if k != self.ok.as_slice()[y] { return false; }
@@ -625,7 +605,6 @@ impl Body {
         return changed;
     }
 
-    // Whether resolved operands (k, i) and (l, j) are the same operand (section 0).
     pub fn same_ki(&self, k: u8, i: u32, l: u8, j: u32) -> bool {
         if k != l { return false; }
         if k != model.O_CONST { return i == j; }
@@ -1614,7 +1593,6 @@ impl Body {
         return changed;
     }
 
-    // C4: the blocks not reachable from b0 go.
     pub fn drop_unreachable(&mut self) -> bool {
         let nb = self.live.len();
         let mut seen = mem.replace(&mut self.s_seen, vec.Vec::<bool>.new());
@@ -1693,7 +1671,6 @@ impl Body {
         return changed;
     }
 
-    // Whether instruction i may go when its result is not live (K2).
     pub fn removable(&self, m: &model.Module, cl: &Classes, i: usize) -> bool {
         let r = cl.removable_of(self.i_op.as_slice()[i], self.i_intr.as_slice()[i]);
         if r == opt_table.REMOVABLE_YES { return true; }
