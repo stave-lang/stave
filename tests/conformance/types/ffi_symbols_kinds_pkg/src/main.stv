@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+import a;
+
+unsafe("test declarations") extern "C" {
+    fn width(n: i64);                //~ ERROR E0812
+    fn sign(n: u32);                 //~ ERROR E0812
+    fn small_sign() -> i8;           //~ ERROR E0812
+    fn float_width(x: f64);          //~ ERROR E0812
+    fn int_or_float(x: f64);         //~ ERROR E0812
+    fn int_or_pointer(p: *const u8); //~ ERROR E0812
+    fn bool_or_int(b: u8);           //~ ERROR E0812
+    fn result_or_none();             //~ ERROR E0812
+    fn count(a: i32);                //~ ERROR E0812
+}
+
+fn main() -> i32 {
+    return 0;
+}

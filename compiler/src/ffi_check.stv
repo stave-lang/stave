@@ -11,11 +11,6 @@
 //   reference, fn type, or any type that is or holds a view; case `struct`: a struct by value
 //   (the AArch64 Stave convention passes every aggregate by reference); any other type the plain
 //   case.
-// - E0812: the symbol of a C import or export is its fn name, one namespace for the whole program,
-//   decls in order: a name the compiler defines (`_start`, `__stave*`, case `reserved`, and the
-//   decl takes no part in the rest); a second export of a name (plain case, `first` the first
-//   export); a declaration whose signature (params, return, `...`; type ids are interned, so
-//   equal ids are equal types) differs from the name's first declaration (case `signature`).
 // - E0813: an argument past the params of a variadic import's call whose argument count the
 //   checker accepted, of a type C's default promotions do not leave as written: only `i32`,
 //   `u32`, `i64`, `u64`, `isize`, `usize`, `f64`, and a raw pointer whose pointee is not `[T]` or
@@ -93,13 +88,14 @@ fn is_linker_symbol(name: &[u8]) -> bool {
     return false;
 }
 
-pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, link: u8, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
-    // per symbol: its row of `fd` (the first declaration) and `fe` (the first export, NONE)
+pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     let mut first = umap.Map.new();
     let mut fd = vec.Vec::<u32>.new();
     let mut fe = vec.Vec::<u32>.new();
+    let mut fi = vec.Vec::<u32>.new();
+    let mut other = vec.Vec::<(u32, u32)>.new();
     let mut buf = vec.Vec::<u8>.new();
-    let lib = link & files.LINK_LIB != 0;
+    let lib = fl.link & files.LINK_LIB != 0;
     for k in 0..ds.decls() {
         let c = k as% u32;
         if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) == 0 || sg.sflags.as_slice()[k] & sigs.SF_ABI_C == 0 { continue; }
@@ -125,6 +121,7 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
             let _ = first.insert(s as u64, fd.len() as% u32);
             fd.push(c);
             fe.push(if export then c else NONE);
+            fi.push(if export then NONE else c);
             continue;
         }
         let f = fd.as_slice()[i as usize];
@@ -144,8 +141,30 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
             d.arg("name", name);
             d.role("first", ff, fs, fz);
             d.end(nf, ns, nz);
+            continue;
         }
+        if export { continue; }
+        if fi.as_slice()[i as usize] == NONE { fi.as_mut_slice()[i as usize] = c; }
+        if !text.eq(library_of(fl, md, ds, c), library_of(fl, md, ds, fi.as_slice()[i as usize])) { other.push((i, c)); }
     }
+    for k in 0..other.len() {
+        let (i, c) = other.as_slice()[k];
+        if fe.as_slice()[i as usize] != NONE { continue; }
+        let f = fi.as_slice()[i as usize];
+        let (ff, fs, fz) = decls.span(ds, md, lx, set, t, f);
+        let (nf, ns, nz) = decls.span(ds, md, lx, set, t, c);
+        d.begin(812, "two-libraries");
+        d.arg("name", nm.tab.text(ds.name.as_slice()[c as usize] as usize));
+        d.arg("library", library_of(fl, md, ds, c));
+        d.arg("other", library_of(fl, md, ds, f));
+        d.role("first", ff, fs, fz);
+        d.end(nf, ns, nz);
+    }
+}
+
+fn library_of(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, c: u32) -> &[u8] from fl {
+    let m = ds.module.as_slice()[c as usize];
+    return fl.library_of(if m == NONE then NONE else md.mod_file.as_slice()[m as usize]);
 }
 
 pub fn link_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nsrc: usize) {
@@ -259,14 +278,29 @@ fn is_int(tab: &types.Table, t: u32, s: u32, w: u32) -> bool {
     return tab.tag_of(t) == types.TK_INT && tab.a_of(t) == s && tab.b_of(t) == w;
 }
 
-// Whether C fns a and b have one signature: params, return, and `...`.
+fn passed_alike(tab: &types.Table, a: u32, b: u32) -> bool {
+    if a == b { return true; }
+    let (ta, tb) = (tab.tag_of(a), tab.tag_of(b));
+    if ta == types.TK_INT && tb == types.TK_INT {
+        return tab.int_bits(a) == tab.int_bits(b) && (tab.int_bits(a) == 64 || tab.is_signed(a) == tab.is_signed(b));
+    }
+    if ta == types.TK_PTR && tb == types.TK_PTR { return !wide_ptr(tab, a) && !wide_ptr(tab, b); }
+    return no_result(tab, a) && no_result(tab, b);
+}
+
+fn no_result(tab: &types.Table, t: u32) -> bool {
+    let tag = tab.tag_of(t);
+    return tag == types.TK_NEVER || (tag == types.TK_TUPLE && tab.x(t).len() == 0);
+}
+
 fn same_sig(sg: &sigs.Sigs, a: u32, b: u32) -> bool {
     let pa = sg.params.row(a as usize);
     let pb = sg.params.row(b as usize);
-    if pa.len() != pb.len() || sg.cx.ty.as_slice()[a as usize] != sg.cx.ty.as_slice()[b as usize] { return false; }
+    let tab = &sg.cx.tab;
+    if pa.len() != pb.len() || !passed_alike(tab, sg.cx.ty.as_slice()[a as usize], sg.cx.ty.as_slice()[b as usize]) { return false; }
     if sg.sflags.as_slice()[a as usize] & sigs.SF_VARIADIC != sg.sflags.as_slice()[b as usize] & sigs.SF_VARIADIC { return false; }
     for j in 0..pa.len() {
-        if pa[j] != pb[j] { return false; }
+        if !passed_alike(tab, pa[j], pb[j]) { return false; }
     }
     return true;
 }

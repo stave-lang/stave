@@ -627,8 +627,9 @@ unbounded/cyclic call stacks; a build that writes a C library refuses `[run]` in
 the value is the name the system's loader gets, unchanged. One module takes C functions from one
 library. A module without an entry takes them from the system library, `libc.so.6` on Linux; so does
 a program without a manifest. The tables merge as `[target.T.dependencies]` do, and each package has
-its own. Only the Linux targets have C libraries. Invalid entries are E1002 `link-*`. A Linux build
-of a program that calls an import is still refused (exit 2).
+its own. Only the Linux targets have C libraries. Invalid entries are E1002 `link-*`, and one symbol
+from two libraries is E0812 `two-libraries`. A Linux build of a program that calls an import is
+still refused (exit 2).
 
 ## Bootstrap and pinned seed
 

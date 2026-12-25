@@ -2113,8 +2113,8 @@ fix = { description = "remove the `unsafe(\"..\")`" }
 code = "E0812"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol with different signatures (`signature`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
-holes = { name = "name" }
+rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol that C would not call the same way (`signature`: the count of params, `...`, and per param and result an int of another width, or below 64 bits another signedness, a float of another width, or an int, a float, a `bool`, a pointer, and no result against each other; all pointers are alike), two imports of one symbol from different libraries when no export has the name (`two-libraries`: `[target.<T>.link]`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
+holes = { name = "name", library = "source", other = "source" }
 message = "C symbol `{name}` is exported twice"
 labels = [{ at = "primary", text = "second export" }, { at = "first", text = "first export" }]
 fix = { description = "rename one of the `extern \"C\"` fns: C symbols are the fn names, global across the program" }
@@ -2123,6 +2123,11 @@ fix = { description = "rename one of the `extern \"C\"` fns: C symbols are the f
 message = "C symbol `{name}` is declared with two different signatures"
 labels = [{ at = "primary", text = "this signature" }, { at = "first", text = "differs from this one" }]
 fix = { description = "declare `{name}` with one signature everywhere (the one of its C definition)" }
+
+[diag.cases.two-libraries]
+message = "C symbol `{name}` is imported from two libraries, `{library}` and `{other}`"
+labels = [{ at = "primary", text = "from `{library}`" }, { at = "first", text = "from `{other}`" }]
+fix = { description = "import `{name}` in modules of one library: `[target.<T>.link]` in `stave.toml` gives each module its library" }
 
 [diag.cases.reserved]
 message = "C symbol `{name}` is reserved for the compiler"
