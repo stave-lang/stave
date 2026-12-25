@@ -70,9 +70,13 @@ jobs:
           "$BETOOL" link tests/first-light/windows-x64.objin -o out/windows-x64.obj --format coff
           "$DLLTOOL" -m i386:x86-64 -d tests/first-light/kernel32.def -l out/kernel32.lib
           "$LLDLINK" /entry:main_entry /subsystem:console /out:out/first-light-windows.exe out/windows-x64.obj out/kernel32.lib
+          "$BETOOL" link tests/first-light/windows-arm64.objin -o out/windows-arm64.obj --format coff
+          "$DLLTOOL" -m arm64 -d tests/first-light/kernel32.def -l out/kernel32-arm64.lib
+          "$LLDLINK" /machine:arm64 /entry:main_entry /subsystem:console /out:out/first-light-windows-arm64.exe out/windows-arm64.obj out/kernel32-arm64.lib
           "$OBJDUMP" --macho --private-headers out/first-light-macos
           "$READOBJ" --symbols out/first-light-macos
           "$READOBJ" --coff-imports out/first-light-windows.exe
+          "$READOBJ" --coff-imports out/first-light-windows-arm64.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: first-light-macos
@@ -84,6 +88,11 @@ jobs:
         with:
           name: first-light-windows
           path: out/first-light-windows.exe
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: first-light-windows-arm64
+          path: out/first-light-windows-arm64.exe
           retention-days: 1
   macos-arm64:
     needs: build
@@ -178,6 +187,30 @@ jobs:
           Write-Host "OS=$($os.Caption) Version=$($os.Version) Build=$($os.BuildNumber) Arch=$($os.OSArchitecture) RuntimeArch=$rtArch"
           if ($rtArch -ne 'X64') { throw "unexpected arch: $rtArch" }
           $p = Start-Process -FilePath "$PWD\out\first-light-windows.exe" -NoNewWindow -PassThru -RedirectStandardOutput "$PWD\out\stdout.txt"
+          $null = $p.Handle
+          $p.WaitForExit()
+          $rc = $p.ExitCode
+          $bytes = [System.IO.File]::ReadAllBytes("$PWD\out\stdout.txt")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          Write-Host "exit=$rc stdout=[$text]"
+          if ($rc -ne 7) { throw "expected exit 7, got $rc" }
+          if ($text -cne "hello from stave`n") { throw "unexpected stdout: [$text]" }
+  windows-arm64:
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: first-light-windows-arm64
+          path: out
+      - shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $rtArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "OS=$($os.Caption) Version=$($os.Version) Build=$($os.BuildNumber) Arch=$($os.OSArchitecture) RuntimeArch=$rtArch"
+          if ($rtArch -ne 'Arm64') { throw "unexpected arch: $rtArch" }
+          $p = Start-Process -FilePath "$PWD\out\first-light-windows-arm64.exe" -NoNewWindow -PassThru -RedirectStandardOutput "$PWD\out\stdout.txt"
           $null = $p.Handle
           $p.WaitForExit()
           $rc = $p.ExitCode
