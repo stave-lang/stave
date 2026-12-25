@@ -1,0 +1,32 @@
+import std.env;
+import std.io;
+
+rec fn fib(n: u32) -> u64 {
+    if n < 2 {
+        return n as u64;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+rec fn ack(m: u32, n: u32) -> u32 {
+    if m == 0 {
+        return n + 1;
+    }
+    if n == 0 {
+        return ack(m - 1, 1);
+    }
+    return ack(m - 1, ack(m, n - 1));
+}
+
+fn hot(n: u32) -> u64 {
+    let a = fib(n);
+    let b = ack(2, n * 6) as u64;
+    return a *% 1000003 +% b;
+}
+
+fn main() -> i32 {
+    let n: u32 = if env.count() > 1 then 8 else 16;
+    let h = hot(n);
+    io.print(f"{h}\n");
+    return 0;
+}

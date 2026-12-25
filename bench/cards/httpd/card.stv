@@ -1,0 +1,116 @@
+import std.env;
+import std.io;
+import std.mem;
+
+fn ascii_lower(b: u8) -> u8 {
+    return if b >= 65 && b <= 90 then b + 32 else b;
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn hash_bytes(b: &[u8], h0: u64) -> u64 {
+    let mut h = h0;
+    for i in 0..b.len() {
+        h = (h ^ (b[i] as u64)) *% 1099511628211;
+    }
+    return h;
+}
+
+fn parse_one(buf: &[u8]) -> u64 {
+    let n = buf.len();
+    let mut pos: usize = 0;
+    let mut h: u64 = 14695981039346656037;
+    let mut sp1: usize = 0;
+    while sp1 < n && buf[sp1] != 32 {
+        sp1 = sp1 + 1;
+    }
+    h = hash_bytes(&buf[0..sp1], h);
+    pos = sp1 + 1;
+    let mut sp2 = pos;
+    while sp2 < n && buf[sp2] != 32 {
+        sp2 = sp2 + 1;
+    }
+    h = hash_bytes(&buf[pos..sp2], h);
+    pos = sp2;
+    while pos + 1 < n {
+        if buf[pos] == 13 && buf[pos + 1] == 10 {
+            pos = pos + 2;
+            break;
+        }
+        pos = pos + 1;
+    }
+    let host_k = mem.str_bytes("host");
+    let cl_k = mem.str_bytes("content-length");
+    let mut hdrs: u64 = 0;
+    let mut cl: u64 = 0;
+    while pos + 1 < n {
+        if buf[pos] == 13 && buf[pos + 1] == 10 {
+            break;
+        }
+        let lstart = pos;
+        let mut colon: usize = n;
+        let mut lend = pos;
+        while lend + 1 < n {
+            if buf[lend] == 13 && buf[lend + 1] == 10 {
+                break;
+            }
+            if colon == n && buf[lend] == 58 {
+                colon = lend;
+            }
+            lend = lend + 1;
+        }
+        if colon < lend {
+            let name = &buf[lstart..colon];
+            let mut vstart = colon + 1;
+            while vstart < lend && (buf[vstart] == 32 || buf[vstart] == 9) {
+                vstart = vstart + 1;
+            }
+            let val = &buf[vstart..lend];
+            h = hash_bytes(name, h);
+            h = hash_bytes(val, h);
+            if eq_ci(name, host_k) {
+                hdrs = hdrs + 100;
+            } else if eq_ci(name, cl_k) {
+                let mut v: u64 = 0;
+                for k in 0..val.len() {
+                    if val[k] >= 48 && val[k] <= 57 {
+                        v = v *% 10 +% ((val[k] - 48) as u64);
+                    }
+                }
+                cl = v;
+            }
+            hdrs = hdrs + 1;
+        }
+        pos = lend + 2;
+    }
+    return h ^ hdrs ^ cl;
+}
+
+fn hot(buf: &[u8], reps: u32) -> u64 {
+    let mut total: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        total = total *% 31 +% parse_one(buf);
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    let req = mem.str_bytes(
+        "GET /assets/app.js?v=42 HTTP/1.1\r\nHost: example.local\r\nUser-Agent: bench/1.0\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Length: 1024\r\n\r\n",
+    );
+    let reps: u32 = if env.count() > 1 then 1 else 16;
+    let h = hot(req, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

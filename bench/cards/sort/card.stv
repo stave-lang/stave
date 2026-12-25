@@ -1,0 +1,78 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn sift(xs: &mut [u32], start: usize, end: usize) {
+    let mut root = start;
+    while root * 2 + 1 < end {
+        let mut child = root * 2 + 1;
+        if child + 1 < end && xs[child] < xs[child + 1] {
+            child = child + 1;
+        }
+        if xs[root] >= xs[child] {
+            return;
+        }
+        let t = xs[root];
+        xs[root] = xs[child];
+        xs[child] = t;
+        root = child;
+    }
+}
+
+fn hot(a: &mut [u32], b: &mut [u32], reps: u32) -> u64 {
+    let mut h: u64 = 0;
+    let mut s: u64 = 88172645463325252;
+    for r in 0..reps {
+        let _ = r;
+        for i in 0..a.len() {
+            s = next(s);
+            a[i] = (s >> 32) as% u32;
+        }
+        let n = a.len();
+        let mut i = n / 2;
+        while i > 0 {
+            i = i - 1;
+            sift(a, i, n);
+        }
+        let mut e = n;
+        while e > 1 {
+            e = e - 1;
+            let t = a[0];
+            a[0] = a[e];
+            a[e] = t;
+            sift(a, 0, e);
+        }
+        for k in 0..b.len() {
+            s = next(s);
+            b[k] = (s >> 32) as% u32;
+        }
+        for k in 1..b.len() {
+            let x = b[k];
+            let mut j = k;
+            while j > 0 && b[j - 1] > x {
+                b[j] = b[j - 1];
+                j = j - 1;
+            }
+            b[j] = x;
+        }
+        h = h *% 31 +% (a[77] as u64) +% (b[31] as u64);
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<u32>.zeroed(256);
+    let mut ys = vec.Vec::<u32>.zeroed(64);
+    let reps: u32 = if env.count() > 1 then 1 else 2;
+    let h = hot(xs.as_mut_slice(), ys.as_mut_slice(), reps);
+    io.print(f"{h}\n");
+    return 0;
+}

@@ -1,0 +1,107 @@
+import std.env;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn push_escaped(out: &mut vec.Vec<u8>, b: u8) {
+    if b == 60 {
+        out.extend_from_slice(mem.str_bytes("&lt;"));
+    } else if b == 62 {
+        out.extend_from_slice(mem.str_bytes("&gt;"));
+    } else if b == 38 {
+        out.extend_from_slice(mem.str_bytes("&amp;"));
+    } else if b == 34 {
+        out.extend_from_slice(mem.str_bytes("&quot;"));
+    } else {
+        out.push(b);
+    }
+}
+
+fn render_inline(ln: &[u8], out: &mut vec.Vec<u8>) {
+    let mut i: usize = 0;
+    let mut in_em = false;
+    let mut in_code = false;
+    while i < ln.len() {
+        let b = ln[i];
+        if b == 96 {
+            if in_code {
+                out.extend_from_slice(mem.str_bytes("</code>"));
+                in_code = false;
+            } else {
+                out.extend_from_slice(mem.str_bytes("<code>"));
+                in_code = true;
+            }
+            i = i + 1;
+        } else if !in_code && b == 42 {
+            if in_em {
+                out.extend_from_slice(mem.str_bytes("</em>"));
+                in_em = false;
+            } else {
+                out.extend_from_slice(mem.str_bytes("<em>"));
+                in_em = true;
+            }
+            i = i + 1;
+        } else {
+            push_escaped(out, b);
+            i = i + 1;
+        }
+    }
+    if in_code {
+        out.extend_from_slice(mem.str_bytes("</code>"));
+    }
+    if in_em {
+        out.extend_from_slice(mem.str_bytes("</em>"));
+    }
+}
+
+fn hot(src: &[u8], out: &mut vec.Vec<u8>, reps: u32) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for r in 0..reps {
+        let _ = r;
+        out.clear();
+        let mut i: usize = 0;
+        while i < src.len() {
+            let start = i;
+            while i < src.len() && src[i] != 10 {
+                i = i + 1;
+            }
+            let ln = &src[start..i];
+            if i < src.len() {
+                i = i + 1;
+            }
+            if ln.len() == 0 {
+                continue;
+            }
+            if ln[0] == 35 {
+                let mut lvl: usize = 0;
+                while lvl < ln.len() && ln[lvl] == 35 {
+                    lvl = lvl + 1;
+                }
+                let mut p = lvl;
+                while p < ln.len() && ln[p] == 32 {
+                    p = p + 1;
+                }
+                out.extend_from_slice(mem.str_bytes("<h1>"));
+                render_inline(&ln[p..ln.len()], out);
+                out.extend_from_slice(mem.str_bytes("</h1>\n"));
+            } else {
+                out.extend_from_slice(mem.str_bytes("<p>"));
+                render_inline(ln, out);
+                out.extend_from_slice(mem.str_bytes("</p>\n"));
+            }
+        }
+        for k in 0..out.len() {
+            h = (h ^ (out[k] as u64)) *% 1099511628211;
+        }
+    }
+    return h ^ (out.len() as u64);
+}
+
+fn main() -> i32 {
+    let src = mem.str_bytes("# Title *em* `x < y`\nHello & welcome to \"md\" with *fast* `a > b`.\n## Sub\nAnother line <tag> & end.\n");
+    let mut out = vec.Vec::<u8>.with_capacity(512);
+    let reps: u32 = if env.count() > 1 then 1 else 6;
+    let h = hot(src, &mut out, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

@@ -1,0 +1,66 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+struct Node {
+    key: u64,
+    next: u32,
+    hits: u32,
+}
+
+const NONE: u32 = 0xffff_ffff;
+
+fn hot(heads: &mut [u32], nodes: &mut vec.Vec<Node>, keys: &[u64], reps: u32) -> u64 {
+    let mask = heads.len() - 1;
+    let mut total: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        for i in 0..keys.len() {
+            let key = keys[i];
+            let h = (((key *% 0x9E3779B97F4A7C15) >> 32) as usize) & mask;
+            let mut idx = heads[h];
+            let mut found = false;
+            let mut res: u32 = 1;
+            while idx != NONE {
+                if nodes[idx as usize].key == key {
+                    nodes[idx as usize].hits = nodes[idx as usize].hits + 1;
+                    res = nodes[idx as usize].hits;
+                    found = true;
+                    break;
+                }
+                idx = nodes[idx as usize].next;
+            }
+            if !found {
+                let at = nodes.len() as% u32;
+                nodes.push(Node.{ key: key, next: heads[h], hits: 1 });
+                heads[h] = at;
+            }
+            total = total *% 31 +% (res as u64);
+        }
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    let mut heads = vec.Vec::<u32>.filled(128, NONE);
+    let mut nodes = vec.Vec::<Node>.with_capacity(512);
+    let mut keys = vec.Vec::<u64>.with_capacity(256);
+    let mut s: u64 = 88172645463325252;
+    for i in 0..256usize {
+        let _ = i;
+        s = next(s);
+        keys.push((s >> 40) & 511);
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 6;
+    let h = hot(heads.as_mut_slice(), &mut nodes, keys.as_slice(), reps);
+    io.print(f"{h}\n");
+    return 0;
+}

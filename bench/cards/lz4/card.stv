@@ -1,0 +1,125 @@
+import std.env;
+import std.io;
+import std.vec;
+
+const HASH_BITS: usize = 1024;
+const HASH_MASK: usize = 1023;
+const MIN_MATCH: usize = 4;
+
+fn load_u32_le(b: &[u8], i: usize) -> u32 {
+    return (b[i] as u32)
+        | ((b[i + 1] as u32) << 8)
+        | ((b[i + 2] as u32) << 16)
+        | ((b[i + 3] as u32) << 24);
+}
+
+fn hash4(v: u32) -> usize {
+    return ((v *% 2654435761u32) >> 22) as usize & HASH_MASK;
+}
+
+fn write_ext_len(dst: &mut vec.Vec<u8>, extra0: usize) {
+    let mut extra = extra0;
+    while extra >= 255 {
+        dst.push(255u8);
+        extra = extra - 255;
+    }
+    dst.push(extra as% u8);
+}
+
+fn hot(src: &[u8], dst: &mut vec.Vec<u8>, table: &mut [u32], reps: u32) -> u64 {
+    let n = src.len();
+    let mut h: u64 = 14695981039346656037;
+    for rep in 0..reps {
+        let _ = rep;
+        dst.clear();
+        for i in 0..table.len() {
+            table[i] = 0;
+        }
+        let mut ip: usize = 0;
+        let mut anchor: usize = 0;
+        let limit = n - 12;
+        while ip < limit {
+            let v = load_u32_le(src, ip);
+            let slot = hash4(v);
+            let ref_tag = table[slot];
+            table[slot] = (ip + 1) as% u32;
+            let mut matched = false;
+            let mut ref_pos: usize = 0;
+            if ref_tag != 0 {
+                let rp = (ref_tag - 1) as usize;
+                if ip - rp <= 65535 && load_u32_le(src, rp) == v {
+                    ref_pos = rp;
+                    matched = true;
+                }
+            }
+            if !matched {
+                ip = ip + 1;
+                continue;
+            }
+            let lit_len = ip - anchor;
+            let mut mlen = MIN_MATCH;
+            while ip + mlen < n - 5 && src[ref_pos + mlen] == src[ip + mlen] {
+                mlen = mlen + 1;
+            }
+            let lit_tok = if lit_len < 15 then lit_len else 15;
+            let m_extra = mlen - MIN_MATCH;
+            let m_tok = if m_extra < 15 then m_extra else 15;
+            dst.push(((lit_tok << 4) | m_tok) as% u8);
+            if lit_len >= 15 {
+                write_ext_len(dst, lit_len - 15);
+            }
+            for k in 0..lit_len {
+                dst.push(src[anchor + k]);
+            }
+            let off = ip - ref_pos;
+            dst.push(off as% u8);
+            dst.push((off >> 8) as% u8);
+            if m_extra >= 15 {
+                write_ext_len(dst, m_extra - 15);
+            }
+            ip = ip + mlen;
+            anchor = ip;
+        }
+        let rem = n - anchor;
+        let r_tok = if rem < 15 then rem else 15;
+        dst.push((r_tok << 4) as% u8);
+        if rem >= 15 {
+            write_ext_len(dst, rem - 15);
+        }
+        for k in 0..rem {
+            dst.push(src[anchor + k]);
+        }
+        for i in 0..dst.len() {
+            h = (h ^ (dst[i] as u64)) *% 1099511628211;
+        }
+    }
+    return h ^ (dst.len() as u64);
+}
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn main() -> i32 {
+    let mut src: [u8; 512] = [0u8; 512];
+    let mut s: u64 = 88172645463325252;
+    for i in 0usize..512 {
+        s = next(s);
+        let m = i & 63;
+        if m < 40 {
+            src[i] = (65u8 + ((i % 12) as% u8));
+        } else {
+            src[i] = (s >> 40) as% u8;
+        }
+    }
+    let mut dst = vec.Vec::<u8>.with_capacity(1024);
+    let mut table: [u32; HASH_BITS] = [0u32; HASH_BITS];
+    let reps: u32 = if env.count() > 1 then 1 else 6;
+    let h = hot(&src[0..512], &mut dst, &mut table[0..HASH_BITS], reps);
+    io.print(f"{h}\n");
+    return 0;
+}

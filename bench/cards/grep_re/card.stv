@@ -1,0 +1,123 @@
+import std.env;
+import std.io;
+import std.mem;
+import std.vec;
+
+const ST_SPLIT: u8 = 0;
+const ST_LIT: u8 = 1;
+const ST_RANGE: u8 = 2;
+const ST_MATCH: u8 = 3;
+
+struct Inst {
+    op: u8,
+    a: u8,
+    b: u8,
+    pad: u8,
+    out1: u32,
+    out2: u32,
+}
+
+fn step_match(prog: &[Inst], text: &[u8]) -> u64 {
+    let n = prog.len();
+    let mut cur: [u8; 16] = [0u8; 16];
+    let mut nxt: [u8; 16] = [0u8; 16];
+    let mut hits: u64 = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        for s in 0..n {
+            cur[s] = 0;
+        }
+        let mut j = i;
+        let mut matched = false;
+        cur[0] = 1;
+        while j <= text.len() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for s in 0..n {
+                    if cur[s] != 0 && prog[s].op == ST_SPLIT {
+                        let o1 = prog[s].out1 as usize;
+                        let o2 = prog[s].out2 as usize;
+                        if cur[o1] == 0 {
+                            cur[o1] = 1;
+                            changed = true;
+                        }
+                        if cur[o2] == 0 {
+                            cur[o2] = 1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if cur[n - 1] != 0 {
+                matched = true;
+                break;
+            }
+            if j >= text.len() {
+                break;
+            }
+            let ch = text[j];
+            if ch == 10 {
+                break;
+            }
+            for s in 0..n {
+                nxt[s] = 0;
+            }
+            let mut any = false;
+            for s in 0..n {
+                if cur[s] != 0 {
+                    let op = prog[s].op;
+                    if op == ST_LIT && ch == prog[s].a {
+                        nxt[prog[s].out1 as usize] = 1;
+                        any = true;
+                    } else if op == ST_RANGE && ch >= prog[s].a && ch <= prog[s].b {
+                        nxt[prog[s].out1 as usize] = 1;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                break;
+            }
+            for s in 0..n {
+                cur[s] = nxt[s];
+            }
+            j = j + 1;
+        }
+        if matched {
+            hits = hits *% 31 +% (i as u64) +% 1;
+        }
+        i = i + 1;
+    }
+    return hits;
+}
+
+fn hot(prog: &[Inst], text: &[u8], reps: u32) -> u64 {
+    let mut h: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        h = h *% 131 +% step_match(prog, text);
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let prog: [Inst; 6] = [
+        Inst.{ op: ST_SPLIT, a: 0, b: 0, pad: 0, out1: 1, out2: 2 },
+        Inst.{ op: ST_LIT, a: 102, b: 0, pad: 0, out1: 3, out2: 0 },
+        Inst.{ op: ST_LIT, a: 98, b: 0, pad: 0, out1: 3, out2: 0 },
+        Inst.{ op: ST_RANGE, a: 48, b: 57, pad: 0, out1: 4, out2: 0 },
+        Inst.{ op: ST_SPLIT, a: 0, b: 0, pad: 0, out1: 3, out2: 5 },
+        Inst.{ op: ST_MATCH, a: 0, b: 0, pad: 0, out1: 0, out2: 0 },
+    ];
+    let pat = mem.str_bytes("xx f123 bar b9 z0 a1 f77 b420 q\n");
+    let mut text = vec.Vec::<u8>.with_capacity(256);
+    for k in 0usize..6 {
+        let _ = k;
+        text.extend_from_slice(pat);
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 2;
+    let h = hot(&prog[0..6], text.as_slice(), reps);
+    io.print(f"{h}\n");
+    return 0;
+}

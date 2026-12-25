@@ -1,0 +1,41 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn hot(v: &mut vec.Vec<u32>, w: &mut vec.Vec<u32>, reps: u32) -> u64 {
+    let mut total: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        v.clear();
+        w.clear();
+        for i in 0..512u32 {
+            v.push(i *% 2654435761);
+            if (i & 3) == 3 {
+                match v.pop() {
+                    Option.Some(x) => {
+                        w.push(x);
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        let mut h: u64 = 0;
+        for i in 0..v.len() {
+            h = h +% (v[i] as u64);
+        }
+        for i in 0..w.len() {
+            h = h ^ (w[i] as u64);
+        }
+        total = total *% 31 +% h;
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.with_capacity(512);
+    let mut w = vec.Vec::<u32>.with_capacity(256);
+    let reps: u32 = if env.count() > 1 then 1 else 4;
+    let h = hot(&mut v, &mut w, reps);
+    io.print(f"{h}\n");
+    return 0;
+}
