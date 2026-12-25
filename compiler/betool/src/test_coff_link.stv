@@ -36,14 +36,16 @@ test fn parse_args_handles_coff_and_existing_flags() {
     debug.assert(cmd_link.parse_args(args_from(&["betool", "link", "a", "-o", "b", "--format", "coff", "--object"]).as_slice()).is_none(), "extra flag");
 }
 
-test fn link_coff_writes_mode_0644_deterministically_and_refuses_a64() {
+test fn link_coff_writes_mode_0644_deterministically_for_x64_and_arm64() {
     let stamp = time.now_ns();
     let d = f"/tmp/stave-betool-coff-{stamp}";
     io.create_dir_all(d.as_str()).unwrap();
     let in_ok = f"{d}/ok.objin";
+    let in_a64 = f"{d}/a64.objin";
     let in_bad = f"{d}/bad.objin";
     let out1 = f"{d}/out1.obj";
     let out2 = f"{d}/out2.obj";
+    let out_a64 = f"{d}/a64.obj";
     let out_bad = f"{d}/bad.obj";
 
     let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
@@ -63,16 +65,28 @@ test fn link_coff_writes_mode_0644_deterministically_and_refuses_a64() {
     debug.assert(b1.as_slice().eq(b2.as_slice()), "identical output for both arg orders");
     debug.assert(b1.as_slice()[0] == 0x64 && b1.as_slice()[1] == 0x86, "machine amd64");
 
-    let bad_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let a64_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let a64_txt = objin.write(&a64_img);
+    io.write_file(in_a64.as_str(), a64_txt.as_slice()).unwrap();
+    let rc_a64 = cmd_link.run(args_from(&["betool", "link", in_a64.as_str(), "-o", out_a64.as_str(), "--format", "coff"]).as_slice());
+    debug.assert(rc_a64 == 0, "aarch64 links with exit 0");
+    let b_a64 = io.read_file(out_a64.as_str()).unwrap();
+    debug.assert(b_a64.as_slice()[0] == 0x64 && b_a64.as_slice()[1] == 0xaa, "machine arm64");
+
+    let mut bad_opts = image.Options.object(image.M_AARCH64);
+    bad_opts.debug_info = true;
+    let bad_img = image.Image.new(image.M_AARCH64, bad_opts);
     let bad_txt = objin.write(&bad_img);
     io.write_file(in_bad.as_str(), bad_txt.as_slice()).unwrap();
     let rc_bad = cmd_link.run(args_from(&["betool", "link", in_bad.as_str(), "-o", out_bad.as_str(), "--format", "coff"]).as_slice());
-    debug.assert(rc_bad == 1, "aarch64 refused with exit 1");
+    debug.assert(rc_bad == 1, "debug_info refused with exit 1");
 
     let _ = io.remove_file(in_ok.as_str());
+    let _ = io.remove_file(in_a64.as_str());
     let _ = io.remove_file(in_bad.as_str());
     let _ = io.remove_file(out1.as_str());
     let _ = io.remove_file(out2.as_str());
+    let _ = io.remove_file(out_a64.as_str());
     let _ = io.remove_file(out_bad.as_str());
     let _ = io.remove_dir(d.as_str());
 }

@@ -15,9 +15,18 @@ const COFF_MAX_ALIGN: u64 = 8192;
 const MAX_RELOCS_SHORT: u64 = 0xffff;
 
 const MACHINE_AMD64: u16 = 0x8664;
+const MACHINE_ARM64: u16 = 0xaa64;
 
 const REL_AMD64_ADDR64: u16 = 0x0001;
 const REL_AMD64_REL32: u16 = 0x0004;
+
+const REL_ARM64_BRANCH26: u16 = 0x0003;
+const REL_ARM64_PAGEBASE_REL21: u16 = 0x0004;
+const REL_ARM64_PAGEOFFSET_12A: u16 = 0x0006;
+const REL_ARM64_PAGEOFFSET_12L: u16 = 0x0007;
+const REL_ARM64_ADDR64: u16 = 0x000e;
+
+const BRK_INSN: u32 = 0xd420_0000;
 
 const SCN_CNT_CODE: u32 = 0x0000_0020;
 const SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
@@ -112,6 +121,99 @@ fn valid_export_name(nm: &[u8]) -> bool {
     return true;
 }
 
+fn reloc_err(img: &image.Image, id: usize, r: usize, msg: &str) -> vec.Vec<u8> {
+    let mut v = elf.fault_at(img, msg, id);
+    bytes.push_str(&mut v, " at offset ");
+    bytes.push_u64(&mut v, img.reloc_off(r) as u64);
+    bytes.push_str(&mut v, ": ");
+    v.extend_from_slice(reloc.name(img.reloc_kind(r)));
+    return v;
+}
+
+fn check_a64_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
+    let k = img.kind(id);
+    let rk = img.reloc_kind(r);
+    let t = img.reloc_sym(r) as usize;
+    let tk = img.kind(t);
+    let off = img.reloc_off(r) as u64;
+    let a = img.reloc_addend(r);
+    if rk == image.R_ABS64 {
+        if k == image.S_FUNC {
+            return reloc_err(img, id, r, "absolute relocation not allowed in text section of ARM64 COFF object in ");
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_ABS64_BODY {
+        if k == image.S_FUNC {
+            return reloc_err(img, id, r, "absolute relocation not allowed in text section of ARM64 COFF object in ");
+        }
+        if tk == image.S_UNDEF || tk == image.S_IMPORT {
+            return reloc_err(img, id, r, "abs64_body relocation cannot target undefined or import symbol in ARM64 COFF object in ");
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if k != image.S_FUNC {
+        return reloc_err(img, id, r, "instruction relocation not allowed outside text section of ARM64 COFF object in ");
+    }
+    if (off & 3) != 0 {
+        return reloc_err(img, id, r, "unaligned arm64 relocation in ARM64 COFF object in ");
+    }
+    let ins = reloc.rd32(img.body(id), off as usize);
+    if tk == image.S_IMPORT {
+        if rk != image.R_A64_ADR_PAGE21 && rk != image.R_A64_LDST_LO12 + 3 {
+            return reloc_err(img, id, r, "unsupported relocation to import symbol in ARM64 COFF object in ");
+        }
+        if a != 0 {
+            return reloc_err(img, id, r, "non-zero addend to import symbol in ARM64 COFF object in ");
+        }
+        if rk == image.R_A64_ADR_PAGE21 && (ins & 0x9f00_0000u32) != 0x9000_0000u32 {
+            return reloc_err(img, id, r, "import page21 relocation requires ADRP instruction in ARM64 COFF object in ");
+        }
+        if rk == image.R_A64_LDST_LO12 + 3 && (ins & 0xffc0_0000u32) != 0xf940_0000u32 {
+            return reloc_err(img, id, r, "import ldst_lo12_3 relocation requires 64-bit unsigned-offset LDR in ARM64 COFF object in ");
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_A64_BRANCH26 {
+        if (a & 3) != 0 {
+            return reloc_err(img, id, r, "misaligned branch addend in ARM64 COFF object in ");
+        }
+        if a < -0x800_0000 || a > 0x7ff_fffc {
+            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+        }
+        if tk == image.S_UNDEF && a != 0 {
+            return reloc_err(img, id, r, "non-zero branch addend to undefined symbol in ARM64 COFF object in ");
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_A64_ADR_PAGE21 {
+        if (ins & 0x9f00_0000u32) != 0x9000_0000u32 {
+            return reloc_err(img, id, r, "page21 relocation requires ADRP instruction in ARM64 COFF object in ");
+        }
+        if a < -0x10_0000 || a > 0x0f_ffff {
+            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_A64_ADD_LO12 {
+        if a < -0x10_0000 || a > 0x0f_ffff {
+            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+        }
+        return vec.Vec::<u8>.new();
+    }
+    if rk >= image.R_A64_LDST_LO12 && rk <= image.R_A64_LDST_LO12 + 4 {
+        if a < -0x10_0000 || a > 0x0f_ffff {
+            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+        }
+        let shift = (rk - image.R_A64_LDST_LO12) as u32;
+        if ((a as% u64) & (((1u32 << shift) as u64) - 1)) != 0 {
+            return reloc_err(img, id, r, "misaligned load/store addend in ARM64 COFF object in ");
+        }
+        return vec.Vec::<u8>.new();
+    }
+    return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+}
+
 fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
     if !image.is_c_name(img.name(id)) {
         return elf.fault_at(img, "a COFF symbol name must be non-empty and contain no NUL byte: ", id);
@@ -124,6 +226,9 @@ fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
         return elf.fault_at(img, "alignment exceeds COFF maximum of 8192 bytes for ", id);
     }
     if img.size(id) > COFF_MAX_U32 { return elf.too_large(); }
+    if k == image.S_FUNC && img.machine == image.M_AARCH64 && (img.size(id) & 3) != 0 {
+        return elf.fault_at(img, "an ARM64 COFF function size must be a multiple of 4 bytes: ", id);
+    }
     if k == image.S_BSS { return vec.Vec::<u8>.new(); }
     let (rlo, rhi) = img.relocs(id);
     let len = img.size(id);
@@ -138,6 +243,10 @@ fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
         }
         if (img.reloc_sym(r) as usize) >= n { return elf.fault_at(img, "a relocation to an unknown symbol id in ", id); }
         if (img.reloc_off(r) as u64) + (reloc.width(rk) as u64) > len { return elf.reloc_fault(img, id, r, reloc.FAIL_BOUNDS); }
+        if img.machine == image.M_AARCH64 {
+            let re = check_a64_reloc(img, id, r);
+            if re.len() > 0 { return re; }
+        }
     }
     if k == image.S_FUNC {
         let nf: u64 = if img.files() == 0 then 1 else img.files() as u64;
@@ -161,7 +270,9 @@ fn check_symbol(img: &image.Image, id: usize) -> vec.Vec<u8> {
 
 fn check(img: &image.Image) -> vec.Vec<u8> {
     let o = &img.opts;
-    if img.machine != image.M_X86_64 { return elf.fault("a COFF object file is made for x86_64 only"); }
+    if img.machine != image.M_X86_64 && img.machine != image.M_AARCH64 {
+        return elf.fault("a COFF object file is made for x86_64 or aarch64 only");
+    }
     if o.slack || o.jump_table || o.text_reserve != 0 {
         return elf.fault("invalid option: a COFF object file has no slack, no jump table, and no text reserve");
     }
@@ -169,7 +280,11 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
         return elf.fault("invalid option: a COFF object file has symbols and no debug info");
     }
     let fa = o.func_align as u64;
-    if !image.is_pow2(fa) || fa < 16 || fa > COFF_MAX_ALIGN {
+    let min_fa: u64 = if img.machine == image.M_AARCH64 then 4 else 16;
+    if !image.is_pow2(fa) || fa < min_fa || fa > COFF_MAX_ALIGN {
+        if img.machine == image.M_AARCH64 {
+            return elf.fault("invalid option: func_align must be a power of two in 4..=8192 for ARM64 COFF");
+        }
         return elf.fault("invalid option: func_align must be a power of two in 16..=8192 for COFF");
     }
     if img.entry != image.NONE { return elf.fault_at(img, "a COFF object file has no entry point: ", img.entry as usize); }
@@ -283,6 +398,66 @@ fn push_reloc(buf: &mut vec.Vec<u8>, vaddr: u32, sym: u32, ty: u16) {
     push16(buf, ty);
 }
 
+fn place_a64_reloc(img: &image.Image, id: usize, r: usize, field: usize, va: u64, out: &mut [u8], rbuf: &mut vec.Vec<u8>) -> vec.Vec<u8> {
+    let k = img.kind(id);
+    let rk = img.reloc_kind(r);
+    let sym = img.reloc_sym(r);
+    let tk = img.kind(sym as usize);
+    let a = img.reloc_addend(r);
+    if rk == image.R_ABS64 || rk == image.R_ABS64_BODY {
+        if k == image.S_FUNC {
+            return reloc_err(img, id, r, "absolute relocation not allowed in text section of ARM64 COFF object in ");
+        }
+        if rk == image.R_ABS64_BODY && (tk == image.S_UNDEF || tk == image.S_IMPORT) {
+            return reloc_err(img, id, r, "abs64_body relocation cannot target undefined or import symbol in ARM64 COFF object in ");
+        }
+        reloc.wr64(out, field, a as% u64);
+        push_reloc(rbuf, va as% u32, sym, REL_ARM64_ADDR64);
+        return vec.Vec::<u8>.new();
+    }
+    let ins = reloc.rd32(out, field);
+    if tk == image.S_IMPORT {
+        if rk == image.R_A64_ADR_PAGE21 {
+            reloc.wr32(out, field, ins & ~((3u32 << 29) | (0x7ffffu32 << 5)));
+            push_reloc(rbuf, va as% u32, sym, REL_ARM64_PAGEBASE_REL21);
+            return vec.Vec::<u8>.new();
+        }
+        if rk == image.R_A64_LDST_LO12 + 3 {
+            reloc.wr32(out, field, ins & ~(0xfffu32 << 10));
+            push_reloc(rbuf, va as% u32, sym, REL_ARM64_PAGEOFFSET_12L);
+            return vec.Vec::<u8>.new();
+        }
+        return reloc_err(img, id, r, "unsupported relocation to import symbol in ARM64 COFF object in ");
+    }
+    if rk == image.R_A64_BRANCH26 {
+        let imm = ((a >> 2) as% u32) & 0x03ff_ffffu32;
+        reloc.wr32(out, field, (ins & ~0x03ff_ffffu32) | imm);
+        push_reloc(rbuf, va as% u32, sym, REL_ARM64_BRANCH26);
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_A64_ADR_PAGE21 {
+        let immlo = ((a as% u32) & 3u32) << 29;
+        let immhi = (((a as% u32) >> 2) & 0x7ffffu32) << 5;
+        reloc.wr32(out, field, (ins & ~((3u32 << 29) | (0x7ffffu32 << 5))) | immlo | immhi);
+        push_reloc(rbuf, va as% u32, sym, REL_ARM64_PAGEBASE_REL21);
+        return vec.Vec::<u8>.new();
+    }
+    if rk == image.R_A64_ADD_LO12 {
+        let imm = ((a as% u32) & 0xfffu32) << 10;
+        reloc.wr32(out, field, (ins & ~(0xfffu32 << 10)) | imm);
+        push_reloc(rbuf, va as% u32, sym, REL_ARM64_PAGEOFFSET_12A);
+        return vec.Vec::<u8>.new();
+    }
+    if rk >= image.R_A64_LDST_LO12 && rk <= image.R_A64_LDST_LO12 + 4 {
+        let shift = (rk - image.R_A64_LDST_LO12) as u32;
+        let imm = (((a as% u32) & 0xfffu32) >> shift) << 10;
+        reloc.wr32(out, field, (ins & ~(0xfffu32 << 10)) | imm);
+        push_reloc(rbuf, va as% u32, sym, REL_ARM64_PAGEOFFSET_12L);
+        return vec.Vec::<u8>.new();
+    }
+    return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
+}
+
 fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rbuf: &mut vec.Vec<u8>) -> vec.Vec<u8> {
     let k = img.kind(id);
     if k == image.S_UNDEF || k == image.S_IMPORT || k == image.S_BSS { return vec.Vec::<u8>.new(); }
@@ -299,7 +474,10 @@ fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rbuf: &m
         let field = (base + off) as usize;
         let va = at + off;
         if va > COFF_MAX_U32 { return elf.too_large(); }
-        if rk == image.R_X86_PC32 {
+        if img.machine == image.M_AARCH64 {
+            let re = place_a64_reloc(img, id, r, field, va, out, rbuf);
+            if re.len() > 0 { return re; }
+        } else if rk == image.R_X86_PC32 {
             if a < -0x8000_0004 || a > 0x7fff_fffb {
                 return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
             }
@@ -323,7 +501,15 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     let mut out = vec.Vec::<u8>.filled(p.raw_end as usize, 0u8);
     if p.on[TEXT as usize] && p.size[TEXT as usize] > 0 {
         let t = p.offset[TEXT as usize] as usize;
-        (&mut out.as_mut_slice()[t..t + (p.size[TEXT as usize] as usize)]).fill(0xcc);
+        let tsz = p.size[TEXT as usize] as usize;
+        if img.machine == image.M_AARCH64 {
+            let words = tsz / 4;
+            for w in 0..words {
+                reloc.wr32(out.as_mut_slice(), t + w * 4, BRK_INSN);
+            }
+        } else {
+            (&mut out.as_mut_slice()[t..t + tsz]).fill(0xcc);
+        }
     }
     if p.on[DRECTVE as usize] && p.size[DRECTVE as usize] > 0 {
         elf.copy_at(out.as_mut_slice(), p.offset[DRECTVE as usize] as usize, p.drectve.as_slice());
@@ -409,7 +595,8 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     }
 
     let mut hdr = vec.Vec::<u8>.with_capacity((COFF_HDR + SEC_HDR * p.nsec) as usize);
-    push16(&mut hdr, MACHINE_AMD64);
+    let mach: u16 = if img.machine == image.M_AARCH64 then MACHINE_ARM64 else MACHINE_AMD64;
+    push16(&mut hdr, mach);
     push16(&mut hdr, p.nsec as% u16);
     dwarf.push32(&mut hdr, 0);
     dwarf.push32(&mut hdr, symtab_off as% u32);
