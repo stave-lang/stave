@@ -1,0 +1,104 @@
+//~ STDOUT const_run_tables.stdout
+import std.debug;
+import std.io;
+
+fn crc_table() -> [u32; 256] {
+    let mut t: [u32; 256] = [0; 256];
+    for i in 0u32..256 {
+        let mut c = i;
+        for _ in 0u32..8 {
+            c = if c & 1 != 0 then (c >> 1) ^ 0xedb8_8320 else c >> 1;
+        }
+        t[i as usize] = c;
+    }
+    return t;
+}
+
+fn decode_table() -> [u8; 256] {
+    let mut t = [0xffu8; 256];
+    let mut i: u8 = 0;
+    while i < 26 {
+        t[(b'A' + i) as usize] = i;
+        t[(b'a' + i) as usize] = i + 26;
+        i += 1;
+    }
+    for d in 0u8..10 { t[(b'0' + d) as usize] = d + 52; }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    return t;
+}
+
+const LIMIT: usize = 1000;
+
+fn count_primes(n: usize) -> usize requires(n <= LIMIT) {
+    let mut s = [true; LIMIT + 1];
+    s[0] = false;
+    s[1] = false;
+    let mut p: usize = 2;
+    while p * p <= n {
+        if s[p] {
+            let mut q = p * p;
+            loop {
+                if q > n { break; }
+                s[q] = false;
+                q += p;
+            }
+        }
+        p += 1;
+    }
+    let mut c: usize = 0;
+    for i in 0usize..=n {
+        if !s[i] { continue; }
+        c += 1;
+    }
+    debug.assert(c > 0, "a prime below the limit");
+    return c;
+}
+
+const N: usize = count_primes(LIMIT);
+
+fn primes() -> [u32; N] {
+    let mut out: [u32; N] = [0; N];
+    let mut k: usize = 0;
+    for i in 2u32..=1000 {
+        let mut prime = true;
+        for j in 2u32..i {
+            if j * j > i { break; }
+            if i % j == 0 {
+                prime = false;
+                break;
+            }
+        }
+        if prime {
+            out[k] = i;
+            k += 1;
+        }
+    }
+    return out;
+}
+
+const CRC: [u32; 256] = crc_table();
+static DECODE: [u8; 256] = decode_table();
+const PRIMES: [u32; N] = primes();
+
+fn main() {
+    let c = crc_table();
+    let mut same = true;
+    for i in 0..256usize {
+        if c[i] != CRC[i] { same = false; }
+    }
+    let b = decode_table();
+    for i in 0..256usize {
+        if b[i] != DECODE[i] { same = false; }
+    }
+    let p = primes();
+    for i in 0..N {
+        if p[i] != PRIMES[i] { same = false; }
+    }
+    let x = CRC[255];
+    let y = PRIMES[N - 1];
+    io.print(f"{same} {N} {x} {y}\n");
+    let z = [7u8; count_primes(30)];
+    let n = z.len();
+    io.print(f"{n}\n");
+}

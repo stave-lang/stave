@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+fn id<T: Copy>(x: T) -> T { return x; }
+fn yes<T: Copy>(x: T) -> bool { return true; }
+
+fn name(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }          //~ ERROR E0101
+fn count(n: u32) -> u32 ensures(result == id(n, 2)) { return n; }       //~ ERROR E0201
+fn field<T: Copy>(n: T) -> T requires(yes(n) && yes(n.x)) { return n; } //~ ERROR E0208
+fn fine(n: u32) -> u32 requires(id(n) > 0u32) { return n; }
+
+fn main() {
+    let a = name(1);
+    let b = count(1);
+    let c = field(1u8);
+    let d = fine("a"); //~ ERROR E0201
+}

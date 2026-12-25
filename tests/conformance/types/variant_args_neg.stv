@@ -1,0 +1,44 @@
+//~ CHECK-ONLY
+enum G<T> { U(T), N, R { v: T } }
+enum P { A(u8), B, C { v: u8 } }
+enum K<const N: usize, T> { X([T; N]), Y }
+enum Q<T: Copy> { A(T), B }
+enum Z<T: Copy> { A, B }
+enum W<T: Send> { A(T), B }
+enum F<T: Flat> { A(T), B }
+struct NoCopy { n: u32 }
+type GA = G<u8>;
+const LAST: u8 = Z.B::<NoCopy> as u8;       //~ ERROR E0901
+
+impl<T> G<T> {
+    fn own() -> G<T> { return Self.N::<T>; } //~ ERROR E0201
+}
+
+fn any<T>() {
+    let a = Q.B::<T>;                       //~ ERROR E0901
+}
+
+fn main() {
+    let a = G.U::<u8>(300);                 //~ ERROR E0203
+    let b = G.R::<u8>.{ v: 300 };           //~ ERROR E0203
+    let c: G<u16> = G.N::<u8>;              //~ ERROR E0201
+    let d = G::<u8>.U::<u8>(1);             //~ ERROR E0201
+    let e = G::<u8>.N::<u8>;                //~ ERROR E0201
+    let f = GA.N::<u8>;                     //~ ERROR E0201
+    let g = G.U::<u8, u16>(1u8);            //~ ERROR E0201
+    let h: G<u8> = G.N::<u8, u8>;           //~ ERROR E0201
+    let i = G.R::<u8, u8>.{ v: 1u8 };       //~ ERROR E0201
+    let j = P.A::<u8>(1);                   //~ ERROR E0201
+    let k = P.B::<u8>;                      //~ ERROR E0201
+    let l = P.C::<u8>.{ v: 1 };             //~ ERROR E0201
+    let m = K.X::<2, u8>([1, 2, 3]);        //~ ERROR E0201
+    let n = Q.A::<NoCopy>(NoCopy.{ n: 1 }); //~ ERROR E0901
+    let o = G.U::<3>(1u8);                  //~ ERROR E0101
+    let p = G.N::<Nope>;                    //~ ERROR E0101
+    let q = Q.B::<NoCopy>;                  //~ ERROR E0901
+    let r = [Q.B::<u8>, Q.B::<u8>];
+    let s = Z.A::<NoCopy> as u8;            //~ ERROR E0901
+    let t = G.N::<&u8>;                     //~ ERROR E0414
+    let v = W.B::<*mut u8>;                 //~ ERROR E0901
+    let w = F.B::<*const u8>;               //~ ERROR E1407
+}

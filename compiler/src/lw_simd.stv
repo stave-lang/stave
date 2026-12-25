@@ -7,6 +7,7 @@ import generated.terminals;
 import lw;
 import lw_closure_st;
 import sigs;
+import tc_builtins;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
 import ir.types;
@@ -20,6 +21,16 @@ const VK_BINARY: u8 = 1;
 const VK_STORE: u8 = 2;
 const VK_STORE_MASKED: u8 = 3;
 const VK_LOAD: u8 = 4;
+const VK_SHUFFLE: u8 = 5;
+const VK_NARROW_SATU: u8 = 6;
+const VK_OF: u8 = 7;
+const VK_LOAD_PTR: u8 = 8;
+const VK_STORE_PTR: u8 = 9;
+
+const SH_ZIP_LO: u16 = 0;
+const SH_ZIP_HI: u16 = 1;
+const SH_UNZIP_EVEN: u16 = 2;
+const SH_UNZIP_ODD: u16 = 3;
 
 fn vop_traps(v: u16) -> bool {
     return v == irt.IR_T_VEC_DOT_SHL || v == irt.IR_T_VEC_DOT_SHR || v == irt.IR_T_VEC_DOT_DIV_LANES || v == irt.IR_T_VEC_DOT_DIV_CONST || v == irt.IR_T_VEC_DOT_LOAD_ALIGNED || v == irt.IR_T_VEC_DOT_STORE_ALIGNED || v == irt.IR_T_VEC_DOT_STORE_STREAM || v == irt.IR_T_VEC_DOT_LOAD_MASKED || v == irt.IR_T_VEC_DOT_STORE_MASKED || v == irt.IR_T_VEC_DOT_GATHER || v == irt.IR_T_VEC_DOT_SCATTER;
@@ -77,6 +88,20 @@ fn binary_vec_op(name: &[u8]) -> u16 {
     if name.eq(mem.str_bytes("rotl")) { return irt.IR_T_VEC_DOT_ROTL; }
     if name.eq(mem.str_bytes("rotr")) { return irt.IR_T_VEC_DOT_ROTR; }
     return 0xffffu16;
+}
+
+fn shuffle_op(name: &[u8]) -> u16 {
+    if name.eq(mem.str_bytes("zip_lo")) { return SH_ZIP_LO; }
+    if name.eq(mem.str_bytes("zip_hi")) { return SH_ZIP_HI; }
+    if name.eq(mem.str_bytes("unzip_even")) { return SH_UNZIP_EVEN; }
+    if name.eq(mem.str_bytes("unzip_odd")) { return SH_UNZIP_ODD; }
+    return 0xffffu16;
+}
+
+fn push_lane(out: &mut vec.Vec<u8>, v: u64, bytes: u32) {
+    for k in 0..bytes {
+        out.push((v >> (8 * k) as u64) as% u8);
+    }
 }
 
 fn vec_binop_op(o: u16, mask: bool) -> u16 {
@@ -291,6 +316,26 @@ impl lw.Lower {
             self.launch_vec_call(tok, rt, bop, VK_UNARY, 0, recv, true, args_node, 1);
             return;
         }
+        let sh = shuffle_op(name);
+        if sh != 0xffffu16 {
+            self.sig.clear();
+            self.sig.push(t);
+            self.launch_vec_call(tok, rt, sh, VK_SHUFFLE, t, recv, true, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("narrow_sat_unsigned")) {
+            self.sig.clear();
+            self.sig.push(t);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_NARROW_SAT, VK_NARROW_SATU, t, recv, true, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("store_ptr")) {
+            let pt = self.t_ptr(true, lane);
+            self.sig.clear();
+            self.sig.push(pt);
+            self.launch_vec_call(tok, NONE, irt.IR_T_VEC_DOT_STORE, VK_STORE_PTR, t, recv, true, args_node, 1);
+            return;
+        }
         if name.eq(mem.str_bytes("fma")) {
             self.sig.clear();
             self.sig.push(t);
@@ -426,6 +471,24 @@ impl lw.Lower {
             self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_JOIN, VK_UNARY, 0, lw.NO, false, args_node, 2);
             return;
         }
+        if name.eq(mem.str_bytes("of")) {
+            self.sig.clear();
+            for _ in 0..lanes { self.sig.push(lane); }
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_LOAD, VK_OF, t, lw.NO, false, args_node, lanes);
+            return;
+        }
+        if name.eq(mem.str_bytes("iota")) {
+            let r = self.vec_iota(x, t);
+            self.value(r, rt);
+            return;
+        }
+        if name.eq(mem.str_bytes("load_ptr")) {
+            let pt = self.t_ptr(false, lane);
+            self.sig.clear();
+            self.sig.push(pt);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_LOAD, VK_LOAD_PTR, t, lw.NO, false, args_node, 1);
+            return;
+        }
         let is_load = name.eq(mem.str_bytes("load"));
         let is_aligned = name.eq(mem.str_bytes("load_aligned"));
         let is_masked = name.eq(mem.str_bytes("load_masked"));
@@ -519,11 +582,207 @@ impl lw.Lower {
             self.unit_value();
             return;
         }
+        if kind == VK_SHUFFLE || kind == VK_NARROW_SATU || kind == VK_OF || kind == VK_LOAD_PTR {
+            let a = args.as_slice();
+            let r = if kind == VK_SHUFFLE then self.vec_shuffle(vop_code, recv, a[0], lanes) else if kind == VK_OF then self.vec_of(x, a, lanes) else if kind == VK_LOAD_PTR then self.vec_load_ptr(a[0], lanes) else self.vec_narrow_satu(recv, a[0], lanes, rt);
+            self.value(r, rt);
+            return;
+        }
+        if kind == VK_STORE_PTR {
+            let s = self.ptr_lanes(args.as_slice()[0], lanes, true);
+            let z = self.int(0);
+            let _ = self.opn(vop_code, NONE, &[s, z, recv]);
+            self.unit_value();
+            return;
+        }
         let mut ops = vec.Vec::<u64>.with_capacity(args.len() + 1);
         if has_recv { ops.push(recv); }
         ops.extend_from_slice(args.as_slice());
         let r = self.vop(x, tok, vop_code, rt, ops.as_slice());
         if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+    }
+
+    fn t_vec(&mut self, lane: u32, n: u32) -> u32 {
+        return self.tab.key(types.TK_VECTOR, lane, n);
+    }
+
+    fn uint_vec(&mut self, wc: u32, n: u32) -> u32 {
+        let lane = self.t_int(false, wc);
+        return self.t_vec(lane, n);
+    }
+
+    fn lane_bytes(&self, t: u32) -> u32 {
+        return tc_builtins.lane_bits(&self.tab, self.tab.a_of(t)) / 8;
+    }
+
+    fn vec_half(&mut self, v: u64, t: u32, hi: bool) -> u64 {
+        let h = self.t_vec(self.tab.a_of(t), self.tab.b_of(t) / 2);
+        self.tab.begin();
+        self.tab.push(h);
+        self.tab.push(h);
+        let pair = self.tab.intern(types.TK_TUPLE, 0, 0);
+        let p = self.op1(irt.IR_T_VEC_DOT_SPLIT, pair, v);
+        let k = self.int(if hi then 1u64 else 0u64);
+        return self.op2(irt.IR_T_KW_GET, h, p, k);
+    }
+
+    fn vec_as(&mut self, v: u64, t: u32, to: u32) -> u64 {
+        return if t == to then v else self.op1(irt.IR_T_VEC_DOT_BITCAST, to, v);
+    }
+
+    fn interleave(&mut self, v: u64, t: u32, block: u32) -> u64 {
+        let mut ops = vec.Vec::<u64>.new();
+        ops.push(v);
+        for j in 0..self.tab.b_of(t) {
+            let i = j % block;
+            ops.push(self.int((j - i + i / 2 + (i % 2) * (block / 2)) as u64));
+        }
+        return self.opn(irt.IR_T_VEC_DOT_PERMUTE, t, ops.as_slice());
+    }
+
+    fn deinterleave(&mut self, v: u64, t: u32, block: u32, first: u32) -> u64 {
+        let mut ops = vec.Vec::<u64>.new();
+        ops.push(v);
+        for j in 0..self.tab.b_of(t) {
+            let i = j % block;
+            ops.push(self.int((j - i + (if i < block / 2 then 2 * i + first else 2 * i - block + 1 - first)) as u64));
+        }
+        return self.opn(irt.IR_T_VEC_DOT_PERMUTE, t, ops.as_slice());
+    }
+
+    fn vec_shuffle(&mut self, sh: u16, a: u64, b: u64, t: u32) -> u64 {
+        let lane = self.tab.a_of(t);
+        let n = self.tab.b_of(t);
+        let w = self.lane_bytes(t);
+        let zip = sh == SH_ZIP_LO || sh == SH_ZIP_HI;
+        let hi = sh == SH_ZIP_HI || sh == SH_UNZIP_ODD;
+        if w * n < 16 {
+            let jt = self.t_vec(lane, 2 * n);
+            let j = self.op2(irt.IR_T_VEC_DOT_JOIN, jt, a, b);
+            let p = if zip then self.interleave(j, jt, 2 * n) else self.deinterleave(j, jt, 2 * n, 0);
+            return self.vec_half(p, jt, hi);
+        }
+        if n == 2 {
+            let ht = self.uint_vec(types.W_32, 4);
+            let ca = self.vec_as(a, t, ht);
+            let ha = self.vec_half(ca, ht, hi);
+            let cb = self.vec_as(b, t, ht);
+            let hb = self.vec_half(cb, ht, hi);
+            let j = self.op2(irt.IR_T_VEC_DOT_JOIN, ht, ha, hb);
+            return self.vec_as(j, ht, t);
+        }
+        if sh == SH_UNZIP_EVEN && w < 8 {
+            let wc = if w == 1 then types.W_16 else if w == 2 then types.W_32 else types.W_64;
+            let wt = self.uint_vec(wc, n / 2);
+            let nt = self.uint_vec(wc - 1, n);
+            let wa = self.vec_as(a, t, wt);
+            let wb = self.vec_as(b, t, wt);
+            let r = self.op2(irt.IR_T_VEC_DOT_NARROW_WRAP, nt, wa, wb);
+            return self.vec_as(r, nt, t);
+        }
+        let blocks = w == 1 && n > 16 || w == 2 && n == 16;
+        let qt = self.uint_vec(types.W_64, w * n / 8);
+        if zip {
+            let ha = self.vec_half(a, t, hi);
+            let hb = self.vec_half(b, t, hi);
+            let j = self.op2(irt.IR_T_VEC_DOT_JOIN, t, ha, hb);
+            if !blocks { return self.interleave(j, t, n); }
+            let q = self.vec_as(j, t, qt);
+            let qi = self.interleave(q, qt, w * n / 8);
+            let qb = self.vec_as(qi, qt, t);
+            return self.interleave(qb, t, 16 / w);
+        }
+        let mut halves = [a, b];
+        for k in 0..2usize {
+            let first = if hi then 1u32 else 0u32;
+            let mut p = self.deinterleave(halves[k], t, if blocks then 16 / w else n, first);
+            if blocks {
+                let q = self.vec_as(p, t, qt);
+                let qd = self.deinterleave(q, qt, w * n / 8, 0);
+                p = self.vec_as(qd, qt, t);
+            }
+            halves[k] = self.vec_half(p, t, false);
+        }
+        return self.op2(irt.IR_T_VEC_DOT_JOIN, t, halves[0], halves[1]);
+    }
+
+    fn vec_narrow_satu(&mut self, a: u64, b: u64, t: u32, rt: u32) -> u64 {
+        let lane = self.tab.a_of(t);
+        let ut = self.uint_vec(self.tab.b_of(lane), self.tab.b_of(t));
+        let zero = self.int(0);
+        let z = self.op1(irt.IR_T_VEC_DOT_SPLAT, t, zero);
+        let ma = self.op2(irt.IR_T_VEC_DOT_MAX, t, a, z);
+        let ua = self.vec_as(ma, t, ut);
+        let mb = self.op2(irt.IR_T_VEC_DOT_MAX, t, b, z);
+        let ub = self.vec_as(mb, t, ut);
+        return self.op2(irt.IR_T_VEC_DOT_NARROW_SAT, rt, ua, ub);
+    }
+
+    fn vec_data(&mut self, x: &lw.In, data: &[u8], t: u32) -> u64 {
+        let u8t = self.t_int(false, types.W_8);
+        let s = self.string(x, data);
+        let us = self.t_usize();
+        let ep = self.t_ref(false, u8t);
+        let p = self.op1(irt.IR_T_SLICE_DOT_PTR, ep, lw.opnd(model.O_STR, s));
+        let addr = self.op1(irt.IR_T_KW_CAST, us, p);
+        let rp = self.t_ptr(false, u8t);
+        let q = self.op1(irt.IR_T_KW_CAST, rp, addr);
+        let bt = self.t_vec(u8t, data.len() as% u32);
+        let v = self.vec_load_ptr(q, bt);
+        return self.vec_as(v, bt, t);
+    }
+
+    fn vec_iota(&mut self, x: &lw.In, t: u32) -> u64 {
+        let lane = self.tab.a_of(t);
+        let w = self.lane_bytes(t);
+        let f = self.tab.a_of(lane);
+        let float = self.tab.tag_of(lane) == types.TK_FLOAT;
+        let (exp_bits, man_bits) = if f == 0 then (5u32, 10u32) else if f == 1 then (8u32, 23u32) else if f == 2 then (11u32, 52u32) else (8u32, 7u32);
+        let mut data = vec.Vec::<u8>.new();
+        for j in 0..self.tab.b_of(t) {
+            push_lane(&mut data, if float then consteval.round_to_format(false, j as u64, 0, exp_bits, man_bits) else j as u64, w);
+        }
+        return self.vec_data(x, data.as_slice(), t);
+    }
+
+    fn vec_of(&mut self, x: &lw.In, args: &[u64], t: u32) -> u64 {
+        let lane = self.tab.a_of(t);
+        let w = self.lane_bytes(t);
+        let mut data = vec.Vec::<u8>.new();
+        for j in 0..args.len() {
+            if lw.o_kind(args[j]) != model.O_CONST { break; }
+            push_lane(&mut data, self.f.b.c_lo.as_slice()[lw.o_id(args[j]) as usize], w);
+        }
+        if data.len() == args.len() * w as usize { return self.vec_data(x, data.as_slice(), t); }
+        let at = self.lane_array(t);
+        let p = self.new_slot(at);
+        let ep = self.t_ref(true, lane);
+        for j in 0..args.len() {
+            let k = self.int(j as u64);
+            let e = self.op2(irt.IR_T_ADDR_DOT_ELEM, ep, p, k);
+            let _ = self.op2(irt.IR_T_KW_STORE, NONE, e, args[j]);
+        }
+        let z = self.int(0);
+        return self.op2(irt.IR_T_VEC_DOT_LOAD, t, p, z);
+    }
+
+    fn lane_array(&mut self, t: u32) -> u32 {
+        let n = self.tab.b_of(t);
+        self.tab.begin();
+        self.tab.push_garg(types.GA_VALUE, 0, n);
+        return self.tab.intern(types.TK_ARRAY, self.tab.a_of(t), 0);
+    }
+
+    fn ptr_lanes(&mut self, p: u64, t: u32, mutable: bool) -> u64 {
+        let at = self.lane_array(t);
+        let rt = self.t_ref(mutable, at);
+        return self.op1(irt.IR_T_KW_CAST, rt, p);
+    }
+
+    fn vec_load_ptr(&mut self, p: u64, t: u32) -> u64 {
+        let s = self.ptr_lanes(p, t, false);
+        let z = self.int(0);
+        return self.op2(irt.IR_T_VEC_DOT_LOAD, t, s, z);
     }
 
     // The lane index of `extract::<K>` at name token seg, which the checker found to be one int

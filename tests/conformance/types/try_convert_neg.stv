@@ -1,0 +1,42 @@
+//~ CHECK-ONLY
+import std.convert;
+
+struct Low { pub n: u32 }
+view struct Seen { pub n: &u32 }
+struct Mid { pub n: u32 }
+struct App { pub n: u32 }
+enum Lone { Only }
+
+impl convert.FromErr<Low> for Mid {
+    fn from_err(e: Low) -> Self { return Mid.{ n: e.n }; }
+}
+impl convert.FromErr<&u32> for App {
+    fn from_err(e: &u32) -> Self { return App.{ n: *e }; }
+}
+impl convert.FromErr<Mid> for App {
+    fn from_err(e: Mid) -> Self { return App.{ n: e.n }; }
+}
+
+fn low(n: u32) -> Result<u32, Low> { return Result.Err(Low.{ n: n }); }
+fn by_ref(n: &u32) -> Result<u32, &u32> from n { return Result.Err(n); }
+fn seen(n: &u32) -> Result<u32, Seen> from n { return Result.Err(Seen.{ n: n }); }
+
+fn no_impl(n: u32) -> Result<u32, Lone> { return Result.Ok(low(n)?); }                           //~ ERROR E0201
+fn no_chain(n: u32) -> Result<u32, App> { return Result.Ok(low(n)?); }                           //~ ERROR E0201
+fn a_reference(n: &u32) -> Result<u32, App> { return Result.Ok(by_ref(n)?); }                    //~ ERROR E0201
+fn a_view(n: &u32) -> Result<u32, App> { return Result.Ok(seen(n)?); }                           //~ ERROR E0201
+fn to_a_view(n: u32, v: &u32) -> Result<u32, Seen> from v { return Result.Ok(low(n)?); }        //~ ERROR E0201
+fn by_hand(n: &u32) -> Result<u32, App> { return Result.Ok(by_ref(n).map_err(fn(e: &u32) -> App { return App.{ n: *e }; })?); }
+fn to_option(n: u32) -> Option<u32> { return Option.Some(low(n)?); }                             //~ ERROR E0201
+fn from_option(n: Option<u32>) -> Result<u32, App> { return Result.Ok(n?); }                     //~ ERROR E0201
+fn to_scalar(n: u32) -> Result<u32, u8> { return Result.Ok(low(n)?); }                           //~ ERROR E0201
+fn unbound<E>(n: u32) -> Result<u32, E> { return Result.Ok(low(n)?); }                           //~ ERROR E0201
+fn other_bound<E: convert.FromErr<Mid>>(n: u32) -> Result<u32, E> { return Result.Ok(low(n)?); } //~ ERROR E0201
+
+fn in_closure(n: u32) -> Result<u32, Mid> {
+    let f = fn(k: u32) -> Result<u32, Lone> { return Result.Ok(low(k)?); }; //~ ERROR E0201
+    let _ = f(n);
+    return Result.Ok(low(n)?);
+}
+
+fn main() {}

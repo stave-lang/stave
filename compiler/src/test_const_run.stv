@@ -1,0 +1,120 @@
+import const_code;
+import const_run;
+import diag_reg;
+import generated.terminals;
+import std.debug;
+import std.idx;
+import std.mem;
+
+const NONE: u32 = idx.NONE;
+
+fn op(k: u8, t: u8, d: u32, a: u32, b: u32) -> const_code.Op {
+    return const_code.Op.{ op: k, t: t, w: 32, s: 32, d: d, a: a, b: b, n: 1, m: 1, row: 0, ty: 0 };
+}
+
+fn endless() -> (const_code.Store, u32) {
+    let mut st = const_code.Store.new();
+    let f = st.add(7, 0, 0);
+    st.k.push(0);
+    st.k.push(1);
+    st.k.push(0xffff_ffff);
+    let k = const_code.KONST;
+    st.ops.push(op(const_code.OP_CMP, terminals.T_LT, 2, 0, k | 2));
+    st.ops.push(op(const_code.OP_JUMP_NOT, 0, 6, 2, NONE));
+    st.ops.push(op(const_code.OP_BIN, terminals.T_PLUS_PERCENT, 1, 1, 0));
+    st.ops.push(op(const_code.OP_BIN, terminals.T_CARET, 1, 1, 0));
+    st.ops.push(op(const_code.OP_BIN, terminals.T_PLUS, 0, 0, k | 1));
+    st.ops.push(op(const_code.OP_JUMP, 0, 0, 0, NONE));
+    st.ops.push(op(const_code.OP_RETURN, 0, 0, 1, NONE));
+    let r = &mut st.fns.as_mut_slice()[f as usize];
+    r.hi = 7;
+    r.frame = 3;
+    r.nret = 1;
+    return (st, f);
+}
+
+test fn a_loop_without_end_stops_at_the_step_limit() {
+    let (st, f) = endless();
+    let mut m = const_run.Machine.new();
+    let mut lim = const_run.Limits.{ left: 100000, total: const_code.TOTAL_STEPS };
+    let s = const_run.run(&st, f, &mut m, &mut lim);
+    debug.assert(s.why == const_run.STOP_STEPS && lim.left == 0 && lim.total == const_code.TOTAL_STEPS - 100000, "every step counts against both limits");
+}
+
+test fn the_program_limit_stops_before_the_limit_of_one_run() {
+    let (st, f) = endless();
+    let mut m = const_run.Machine.new();
+    let mut lim = const_run.Limits.{ left: 1000, total: 1500 };
+    let a = const_run.run(&st, f, &mut m, &mut lim);
+    lim.left = 1000;
+    let b = const_run.run(&st, f, &mut m, &mut lim);
+    debug.assert(a.why == const_run.STOP_STEPS && b.why == const_run.STOP_TOTAL && lim.total == 0 && lim.left == 500, "the second run uses what the first left");
+}
+
+test fn a_frame_past_a_limit_is_not_entered() {
+    let mut m = const_run.Machine.new();
+    debug.assert(m.enter(const_code.CELL_LIMIT + 1, 0, 0) == const_run.STOP_CELLS && m.fp.len() == 0, "one value too many");
+    debug.assert(m.enter(const_code.CELL_LIMIT, 0, 0) == const_run.STOP_NONE, "the last value that fits");
+    while m.fp.len() < const_code.FRAME_LIMIT as usize { let _ = m.enter(1, 0, 0); }
+    debug.assert(m.enter(1, 0, 0) == const_run.STOP_FRAMES, "one call too deep");
+}
+
+test fn copying_costs_a_step_a_value() {
+    let mut st = const_code.Store.new();
+    let f = st.add(7, 0, 0);
+    let mut c = op(const_code.OP_COPY, 0, 100, 0, NONE);
+    c.n = 100;
+    st.ops.push(c);
+    st.ops.push(op(const_code.OP_RETURN, 0, 0, 100, NONE));
+    let r = &mut st.fns.as_mut_slice()[f as usize];
+    r.hi = 2;
+    r.frame = 200;
+    r.nret = 1;
+    let mut m = const_run.Machine.new();
+    let mut lim = const_run.Limits.{ left: 1000, total: 1000 };
+    let s = const_run.run(&st, f, &mut m, &mut lim);
+    debug.assert(s.why == const_run.STOP_NONE && 1000 - lim.left == 103, "two steps, 100 values, 1 value back");
+}
+
+test fn every_operator_before_an_equals_sign_has_its_binary_operator() {
+    let (all, off) = (terminals.TERM_TEXT, terminals.TERM_TEXT_OFF);
+    let n = off.len() - 1;
+    let mut found: u32 = 0;
+    for t in 0..n {
+        let a = &all[off[t] as usize..off[t + 1] as usize];
+        let mut want: u8 = 0;
+        for b in 0..n {
+            let c = &all[off[b] as usize..off[b + 1] as usize];
+            if const_code.is_binary(b as% u8, false) && a.len() == c.len() + 1 && a[0..c.len()].eq(c) && a[c.len()] == 61 { want = b as% u8; }
+        }
+        debug.assert(const_code.compound_op(t as% u8) == want, "the operator without its `=`, 0 for any other token");
+        if want != 0 { found += 1; }
+    }
+    debug.assert(found == 18, "the assignment operators of the grammar");
+}
+
+fn listed(l: &diag_reg.Loaded, hole: &str, text: &str) -> u64 {
+    let h = l.reg.hole(l.reg.row(904), mem.str_bytes(hole));
+    let (lo, hi) = (l.explain.choice_first.as_slice()[h], l.explain.choice_first.as_slice()[h + 1]);
+    for k in lo..hi {
+        if l.explain.choice_text.get(k as usize).eq(mem.str_bytes(text)) { return 1 << (k - lo) as u64; }
+    }
+    debug.assert(false, "the registry lists every text of the hole");
+    return 0;
+}
+
+fn all_used(l: &diag_reg.Loaded, hole: &str, seen: u64) -> bool {
+    let h = l.reg.hole(l.reg.row(904), mem.str_bytes(hole));
+    let n = (l.explain.choice_first.as_slice()[h + 1] - l.explain.choice_first.as_slice()[h]) as u64;
+    return seen == (1 << n) - 1;
+}
+
+test fn the_registry_lists_the_forms_and_traps_of_a_const_expr_and_no_others() {
+    let l = diag_reg.load_explained();
+    let mut forms: u64 = 0;
+    for f in const_code.FM_FLOAT..=const_code.FM_RANGE { forms = forms | listed(&l, "form", const_code.form_text(f)); }
+    debug.assert(all_used(&l, "form", forms), "every listed form is one the evaluator names");
+    let mut traps: u64 = 0;
+    for t in const_code.TR_OVERFLOW..=const_code.TR_CONTRACT { traps = traps | listed(&l, "trap", const_code.trap_text(t)); }
+    debug.assert(all_used(&l, "trap", traps), "every listed trap is one a run ends in");
+}

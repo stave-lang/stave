@@ -93,7 +93,7 @@ fn file_list_with_manifests(a: &str, b: &str) -> files.FileList {
 test fn shim_cache_key_separates_manifest_boundaries() {
     let mut off = vec.Vec::<u64>.new();
     off.push(0);
-    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new() };
+    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new(), gen: source.Gen.none() };
     let id = mem.str_bytes("compiler-id");
     let fl1 = file_list_with_manifests("name = \"a\"\nkind = \"lib\"\n", "name = \"b\"\n");
     let fl2 = file_list_with_manifests("name = \"a\"\n", "kind = \"lib\"\nname = \"b\"\n");

@@ -1,0 +1,16 @@
+//~ CHECK-ONLY
+import std.env;
+
+fn endless() -> i32 { loop {} }
+fn over(n: i32) -> i32 { return n + 2147483647; }
+fn twice(n: i32) -> i32 { return n * 2; }
+fn count() -> i32 { return if env.arg(1).is_none() then 1 else 2; }
+
+fn main() {
+    let v = i32x4.splat(3);
+    let a = v.div_const(endless()); //~ ERROR E0904
+    let b = v.div_const(over(1));   //~ ERROR E0904
+    let c = v.div_const(twice(2));
+    let d = v.div_const(twice(0));  //~ ERROR E0607
+    let e = v.div_const(count());   //~ ERROR E0607
+}

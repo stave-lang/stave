@@ -9,9 +9,8 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-// The literal kind that E0003 and E0015 name, from the literal's first byte.
-fn literal_kind(first: u8) -> &str {
-    return if first == 34 then "string" else if first == 102 then "f-string" else "char";
+fn literal_kind(first: u8, second: u8) -> &str {
+    return if first == 34 then "string" else if first == 102 then "f-string" else if first != 98 then "char" else if second == 34 then "byte string" else "byte";
 }
 
 pub fn is_blank(c: u8) -> bool {
@@ -45,7 +44,7 @@ fn one(d: &mut diag.Diags, f: u32, src: &[u8], code: u16, s: usize, t: usize) {
         d.end(f, a, n);
     } else if code == lex.E_EOF_IN_LITERAL || code == lex.E_NEWLINE_IN_LITERAL {
         d.begin(code, "");
-        let what = literal_kind(src[s]);
+        let what = literal_kind(src[s], if s + 1 < src.len() then src[s + 1] else 0);
         d.arg("what", mem.str_bytes(what));
         d.end(f, a, n);
     } else if code == lex.E_BAD_HOLE {

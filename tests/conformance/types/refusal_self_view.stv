@@ -1,0 +1,24 @@
+//~ CHECK-ONLY
+trait Tr { fn f(&self) -> u32; }
+struct W<T> { v: T }
+struct S { a: u32 }
+struct P<T: view> { v: T }
+fn g<T>(x: T) {}
+fn keep<T: view>(x: T) {}
+
+impl S {
+    fn bare(&self) { g(self); } //~ ERROR E0414
+    fn named(&self) { g::<&Self>(self); } //~ ERROR E0414
+    fn literal(&self) { let w = W.{ v: self }; } //~ ERROR E0414
+    fn inside(&self, o: Option<&Self>) { g(o); } //~ ERROR E0414
+    fn value(&self) { let f = g::<&Self>; } //~ ERROR E0414
+    fn kept(&self) { keep(self); keep::<&Self>(self); }
+}
+
+impl<T: view> P<T> {
+    fn of_view(&self) { g(self); } //~ ERROR E0414
+}
+
+impl<T> Tr for T {
+    fn f(&self) -> u32 { g(self); return 0; } //~ ERROR E0414
+}

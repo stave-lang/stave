@@ -4,10 +4,13 @@
 // (E1003).
 import files;
 import prims.ragged;
+import prims.search;
 import std.io;
 import std.mem;
 import std.thread;
 import std.vec;
+
+const NONE: u32 = 0xffff_ffff;
 
 pub const READ_OK: u8 = 0;
 pub const READ_NOT_FOUND: u8 = 1;
@@ -19,6 +22,123 @@ pub struct SourceSet {
     pub bytes: vec.Vec<u8>,
     pub file_off: vec.Vec<u64>,
     pub read_err: vec.Vec<u8>,
+    pub gen: Gen,
+}
+
+pub struct Gen {
+    pub file: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+    pub head: vec.Vec<u32>,
+    pub head_len: vec.Vec<u32>,
+    pub kw: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
+    pub what: vec.Vec<u8>,
+    pub part_key: vec.Vec<u64>,
+    pub part_off: vec.Vec<u32>,
+    pub part_len: vec.Vec<u32>,
+}
+
+pub struct GenLine {
+    pub file: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub head: u32,
+    pub head_len: u32,
+    pub kw: u32,
+    pub ty: u32,
+    pub what: u8,
+}
+
+impl Copy for GenLine {}
+
+impl Gen {
+    pub fn none() -> Gen {
+        return Gen.{
+            file: vec.Vec::<u32>.new(),
+            lo: vec.Vec::<u32>.new(),
+            hi: vec.Vec::<u32>.new(),
+            head: vec.Vec::<u32>.new(),
+            head_len: vec.Vec::<u32>.new(),
+            kw: vec.Vec::<u32>.new(),
+            ty: vec.Vec::<u32>.new(),
+            what: vec.Vec::<u8>.new(),
+            part_key: vec.Vec::<u64>.new(),
+            part_off: vec.Vec::<u32>.new(),
+            part_len: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.file.len() == 0;
+    }
+
+    pub fn push(&mut self, g: GenLine) {
+        self.file.push(g.file);
+        self.lo.push(g.lo);
+        self.hi.push(g.hi);
+        self.head.push(g.head);
+        self.head_len.push(g.head_len);
+        self.kw.push(g.kw);
+        self.ty.push(g.ty);
+        self.what.push(g.what);
+    }
+
+    pub fn push_part(&mut self, file: u32, at: u32, off: u32, len: u32) {
+        self.part_key.push(((file as u64) << 32) | at as u64);
+        self.part_off.push(off);
+        self.part_len.push(len);
+    }
+
+    pub fn row_at(&self, file: u32, off: u32) -> u32 {
+        let mut a: usize = 0;
+        let mut b = self.file.len();
+        while a < b {
+            let mid = (a + b) / 2;
+            let f = self.file.as_slice()[mid];
+            if f < file || (f == file && self.hi.as_slice()[mid] <= off) { a = mid + 1; } else { b = mid; }
+        }
+        if a == self.file.len() || self.file.as_slice()[a] != file || self.lo.as_slice()[a] > off { return NONE; }
+        return a as% u32;
+    }
+
+    pub fn in_body(&self, r: u32, off: u32) -> bool {
+        return off - self.lo.as_slice()[r as usize] >= self.head_len.as_slice()[r as usize];
+    }
+
+    pub fn origin(&self, file: u32, off: u32) -> u32 {
+        let r = self.row_at(file, off);
+        if r == NONE { return off; }
+        let k = r as usize;
+        return if self.in_body(r, off) then self.kw.as_slice()[k] else self.head.as_slice()[k] + (off - self.lo.as_slice()[k]);
+    }
+
+    pub fn part_at(&self, r: u32, off: u32) -> u32 {
+        let f = self.file.as_slice()[r as usize] as u64;
+        let k = search.upper_bound(self.part_key.as_slice(), (f << 32) | off as u64);
+        if k == 0 || self.part_key.as_slice()[k - 1] < (f << 32) | self.lo.as_slice()[r as usize] as u64 { return NONE; }
+        return (k - 1) as% u32;
+    }
+
+    pub fn clone(&self) -> Gen {
+        let mut g = Gen.none();
+        g.file.extend_from_slice(self.file.as_slice());
+        g.lo.extend_from_slice(self.lo.as_slice());
+        g.hi.extend_from_slice(self.hi.as_slice());
+        g.head.extend_from_slice(self.head.as_slice());
+        g.head_len.extend_from_slice(self.head_len.as_slice());
+        g.kw.extend_from_slice(self.kw.as_slice());
+        g.ty.extend_from_slice(self.ty.as_slice());
+        g.what.extend_from_slice(self.what.as_slice());
+        g.part_key.extend_from_slice(self.part_key.as_slice());
+        g.part_off.extend_from_slice(self.part_off.as_slice());
+        g.part_len.extend_from_slice(self.part_len.as_slice());
+        return g;
+    }
+}
+
+pub fn origin(set: &SourceSet, file: u32, off: u32) -> u32 {
+    return set.gen.origin(file, off);
 }
 
 pub fn read_error(e: io.Error) -> u8 {
@@ -43,8 +163,12 @@ impl SourceSet {
     }
 }
 
+pub fn empty() -> SourceSet {
+    return SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new(), gen: Gen.none() };
+}
+
 pub fn read_all(fl: &files.FileList) -> SourceSet {
-    let mut s = SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let mut s = empty();
     s.file_off.push(0);
     for f in 0..fl.abs_path.len() {
         let got = if f < fl.raw_abs.rows() && fl.raw_abs.row(f).len() > 0 then io.read_file_bytes(fl.raw_abs.row(f)) else io.read_file(fl.abs_path.get_ref(f).as_str());

@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+struct N { k: u32 }
+
+impl Drop for N {
+    fn drop(&mut self) {
+        if self.k > 0 { make(self.k - 1); } //~ ERROR E1402
+    }
+}
+
+enum O<T> { S(T), E }
+
+fn hold<T>() {
+    let b: O<(T, u8)> = O.E;
+    let a: O<(N, u8)> = O.E;
+}
+
+fn hold_one<T>() { let c: O<(T, u8)> = O.E; }
+
+fn first() { hold::<N>(); }
+
+fn make(k: u32) { hold_one::<N>(); }
+
+fn main() {
+    first();
+    make(2);
+}

@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import std.mem;
+
+struct Plain { v: u8, next: Option<Plain> } //~ ERROR E0423
+struct Param<T> { v: T, next: Option<Param<T>> } //~ ERROR E0423
+
+fn plain(a: &mut Plain) {
+    let n = mem.replace(&mut a.next, Option.None);
+}
+
+fn param(a: &mut Param<u8>) {
+    let n = mem.replace(&mut a.next, Option.None);
+}

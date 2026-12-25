@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+import std.convert;
+
+struct Low { pub n: u32 }
+struct App { pub n: u32 }
+
+impl convert.FromErr<Low> for App {
+    fn from_err(e: Low) -> Self { return App.{ n: e.n }; }
+}
+impl convert.FromErr<Low> for App { //~ ERROR E0903
+    fn from_err(e: Low) -> Self { return App.{ n: e.n + 1 }; }
+}
+
+fn low(n: u32) -> Result<u32, Low> { return Result.Err(Low.{ n: n }); }
+
+fn app(n: u32) -> Result<u32, App> { return Result.Ok(low(n)?); }
+
+fn main() {
+    let _ = app(1);
+}

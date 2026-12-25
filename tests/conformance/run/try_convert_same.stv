@@ -1,0 +1,26 @@
+//~ STDOUT try_convert_same.stdout
+//~ EXIT 0
+import std.convert;
+import std.io;
+
+struct Low { n: u32 }
+struct High { n: u32 }
+impl convert.FromErr<Low> for Low { fn from_err(e: Low) -> Self { return Low.{ n: e.n + 1000 }; } }
+impl convert.FromErr<Low> for High { fn from_err(e: Low) -> Self { return High.{ n: e.n + 1000 }; } }
+
+fn low(n: u32) -> Result<u32, Low> { return Result.Err(Low.{ n: n }); }
+fn by_try<E: convert.FromErr<Low>>(n: u32) -> Result<u32, E> { let v = low(n)?; return Result.Ok(v); }
+fn by_hand<E: convert.FromErr<Low>>(n: u32) -> Result<u32, E> {
+    match low(n) { Result.Ok(v) => { return Result.Ok(v); } Result.Err(e) => { return Result.Err(convert.FromErr.from_err(e)); } }
+}
+fn by_map<E: convert.FromErr<Low>>(n: u32) -> Result<u32, E> { let v = low(n).map_err(fn(e: Low) -> E { return convert.FromErr.from_err(e); })?; return Result.Ok(v); }
+
+fn main() {
+    let a = by_try::<High>(1).unwrap_err().n;
+    let b = by_hand::<High>(1).unwrap_err().n;
+    let c = by_map::<High>(1).unwrap_err().n;
+    let d = by_try::<Low>(1).unwrap_err().n;
+    let e = by_hand::<Low>(1).unwrap_err().n;
+    let f = by_map::<Low>(1).unwrap_err().n;
+    io.print(f"High {a} {b} {c}\nLow {d} {e} {f}\n");
+}

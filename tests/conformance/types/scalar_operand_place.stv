@@ -1,0 +1,53 @@
+//~ CHECK-ONLY
+struct P { n: u32 }
+
+fn f(x: u32, a: u32x4, b: f32x4, c: bool, y: u64, p: P, m: mask32x4) {
+    let r1 =
+        x //~ ERROR E0602
+        +% a;
+    let r2 = a
+        +% x; //~ ERROR E0602
+    let r3 =
+        x +% x //~ ERROR E0602
+        +% a;
+    let r4 =
+        1 +% 2 //~ ERROR E0602
+        +% a;
+    let r5 =
+        y //~ ERROR E0602
+        +% a;
+    let r6 =
+        x //~ ERROR E0602
+        == a;
+    let r7 = if c
+        then x //~ ERROR E0602
+        else a;
+    let r8 = if c
+        then a
+        else x; //~ ERROR E0602
+    let r9 = match c {
+        true => x, //~ ERROR E0602
+        false => a,
+    };
+    let r10 = m.select(
+        x, //~ ERROR E0201
+        a);
+    let r11 =
+        1.5 //~ ERROR E0201
+        +% a;
+    let r12 = a
+        +% p; //~ ERROR E0201
+    let r13 =
+        m //~ ERROR E0201
+        & a;
+    let r14 =
+        1 //~ ERROR E0602
+        + b;
+    let mut v = a;
+    v +%= x; //~ ERROR E0602
+    v +%= 1; //~ ERROR E0602
+    v &= y; //~ ERROR E0602
+    v +%= p; //~ ERROR E0201
+    let mut s = x;
+    s +%= a; //~ ERROR E0201
+}

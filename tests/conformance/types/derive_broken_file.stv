@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+import std.cmp;
+
+struct P { a: u32 }
+impl cmp.Eq for P {}
+
+struct Q { a: f32 }
+impl cmp.Eq for Q {} //~ ERROR E0222
+
+fn uses(a: &P, b: &P) -> bool { return a.eq(b); }
+
+fn f() -> u32 { return 1 $ 2; } //~ ERROR E0018
+
+fn g() -> &str { return "ab
+; }
+//~^^ ERROR E0015
+
+fn main() {}

@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+trait Mk<T> { fn make(a: T) -> u32; }
+trait Own<T> { fn own<U>(u: U, t: T) -> U; }
+trait Me<T> { fn me(a: T, b: Self) -> Self; }
+struct S {}
+
+impl Mk<u32> for S { fn make(a: u32) -> u32 { return a; } }
+impl Mk<u64> for S { fn make(a: u64) -> u32 { return 2; } }
+impl Own<u32> for S { fn own<U>(u: U, t: u32) -> U { return u; } }
+impl Own<u64> for S { fn own<U>(u: U, t: u64) -> U { return u; } }
+
+fn by_bound<X: Mk<u32> + Mk<u64>>(x: X) -> u32 {
+    return X.make(1u32); //~ ERROR E0908
+}
+
+fn with_self<X: Me<u32> + Me<u64>>(x: X) -> X {
+    return X.me(1u32, x); //~ ERROR E0908
+}
+
+fn own_params() -> u8 {
+    return S.own(1u8, 2u32); //~ ERROR E0908
+}

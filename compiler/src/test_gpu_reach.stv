@@ -51,7 +51,6 @@ struct ReachRun {
     kr: gpu_reach.KernelReach,
     d: diag.Diags,
     rendered: vec.Vec<u8>,
-    rec_short: bool,
 }
 
 fn run_gpu_prog_opts(main_src: &str, with_panic: bool) -> ReachRun {
@@ -84,7 +83,7 @@ fn run_gpu_prog_opts(main_src: &str, with_panic: bool) -> ReachRun {
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cg = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
     let kr = gpu_reach.check(&mut d, &cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice());
-    let (_, rec_short, _) = recursion.check_all_except(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, kr.in_device.as_slice());
+    let _ = recursion.check_except(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, kr.in_device.as_slice());
     let mut ft = diag_out.FileTable.sources();
     for fi in 0..o.set.files() {
         ft.rank.push(fi as% u32);
@@ -93,7 +92,7 @@ fn run_gpu_prog_opts(main_src: &str, with_panic: bool) -> ReachRun {
     ft.nsrc = ft.rank.len();
     let rows = d.order(ft.rank.as_slice());
     let rendered = diag_out.render(&d, rows.as_slice(), &ft, &o.set, false);
-    return ReachRun.{ o: o, sg: sg, cg: cg, kr: kr, d: d, rendered: rendered, rec_short: rec_short };
+    return ReachRun.{ o: o, sg: sg, cg: cg, kr: kr, d: d, rendered: rendered };
 }
 
 fn run_gpu_prog(main_src: &str) -> ReachRun {
@@ -140,7 +139,6 @@ test fn e1102_recursion_and_indirect() {
     let src = "import std.gpu;\nfn ping(n: i32) { pong(n); }\nfn pong(n: i32) { ping(n); }\nrec fn dev_marked(n: i32) { if n > 0 { dev_marked(n - 1); } }\nfn apply(f: fn(i32) -> i32) { let _ = f(1); }\nfn id(x: i32) -> i32 { return x; }\nfn host_only_rec() { host_only_rec(); }\nkernel fn k_self(t: gpu.Thread1) { k_self(t); }\nkernel fn k_mut(t: gpu.Thread1) { ping(2); }\nkernel fn k_rec_kw(t: gpu.Thread1) { dev_marked(2); }\nkernel fn k_ind(t: gpu.Thread1) { apply(id); }\n";
     let r = run_gpu_prog(src);
     debug.assert(!r.d.bad.get(), "E1102 templates valid");
-    debug.assert(!r.rec_short, "device recursion causes no recursion refusal");
     debug.assert(test_ffi_check.count(&r.d, 1102) == 4, "3 recursion + 1 indirect E1102");
     debug.assert(test_ffi_check.count(&r.d, 1402) == 1, "only host_only_rec triggers E1402");
     let b = r.rendered.as_slice();

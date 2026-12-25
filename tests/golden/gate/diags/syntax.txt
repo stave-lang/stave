@@ -1,11 +1,26 @@
 # diags syntax
 === conformance/syntax/recover_multi
-src/main.stv:6:9: error[E0004]: unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+src/main.stv:6:9: error[E0004]: unexpected =, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   src/main.stv:6:9: unexpected =
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
 src/other.stv:2:14: error[E0004]: unexpected IntLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
   src/other.stv:2:14: unexpected IntLit
   fix: write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove IntLit
+=== conformance/syntax/byte_lit_apart.stv
+byte_lit_apart.stv:3:15: error[E0004]: unexpected CharLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ::, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
+  byte_lit_apart.stv:3:15: unexpected CharLit
+  fix: write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ::, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove CharLit
+byte_lit_apart.stv:7:15: error[E0004]: unexpected StrLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ::, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
+  byte_lit_apart.stv:7:15: unexpected StrLit
+  fix: write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ::, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove StrLit
+=== conformance/syntax/byte_lit_newline.stv
+byte_lit_newline.stv:3:13: error[E0015]: raw newline inside a byte literal
+  byte_lit_newline.stv:3:13: byte literal starts here; the line ends before its closing quote
+  fix: write `\n` for the newline and close the byte literal on this line
+=== conformance/syntax/byte_str_lit_newline.stv
+byte_str_lit_newline.stv:3:13: error[E0015]: raw newline inside a byte string literal
+  byte_str_lit_newline.stv:3:13: byte string literal starts here; the line ends before its closing quote
+  fix: write `\n` for the newline and close the byte string literal on this line
 === conformance/syntax/let_else_and_uninit_parse.stv
 let_else_and_uninit_parse.stv:20:32: error[E0004]: unexpected ;, expected one of: {
   let_else_and_uninit_parse.stv:20:32: unexpected ;
@@ -113,9 +128,9 @@ lex_slash_star.stv:11:1: error[E0029]: block comments are not Stave: use `//`
   lex_slash_star.stv:11:1: `/*` here
   fix: start each comment line with `//`
 === conformance/syntax/lex_underscore.stv
-lex_underscore.stv:12:12: error[E0004]: unexpected _, expected one of: !, &, (, *, -, ;, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+lex_underscore.stv:12:12: error[E0004]: unexpected _, expected one of: !, &, (, *, -, ;, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   lex_underscore.stv:12:12: unexpected _
-  fix: write one of !, &, (, *, -, ;, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove _
+  fix: write one of !, &, (, *, -, ;, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove _
 === conformance/syntax/lex_utf8_invalid.stv
 lex_utf8_invalid.stv:4:1: error[E0001]: source is not valid UTF-8
   lex_utf8_invalid.stv:4:1: invalid UTF-8 byte sequence starts here
@@ -415,12 +430,12 @@ parse_neg_open_range.stv:18:15: error[E0031]: a range with no end is only a sub-
 parse_neg_open_range.stv:22:11: error[E0031]: a range with no end is only a sub-slice index
   parse_neg_open_range.stv:22:11: `..` with no end
   fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
-parse_neg_open_range.stv:26:15: error[E0004]: unexpected .., expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+parse_neg_open_range.stv:26:15: error[E0004]: unexpected .., expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   parse_neg_open_range.stv:26:15: unexpected ..
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ..
-parse_neg_open_range.stv:30:19: error[E0004]: unexpected ], expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ..
+parse_neg_open_range.stv:30:19: error[E0004]: unexpected ], expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
   parse_neg_open_range.stv:30:19: unexpected ]
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ]
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ]
 === conformance/syntax/parse_neg_orpat_position.stv
 parse_neg_orpat_position.stv:10:43: error[E0004]: unexpected |, expected one of: ), ,
   parse_neg_orpat_position.stv:10:43: unexpected |
@@ -492,7 +507,7 @@ parse_neg_rec_without.stv:12:23: error[E0004]: unexpected without, expected one 
 parse_neg_rec_without.stv:16:13: error[E0004]: `rec` is a reserved word; it cannot be used as a name
   parse_neg_rec_without.stv:16:13: reserved word `rec`
   fix: rename it: `rec` is a reserved word
-  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  help: expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
 parse_neg_rec_without.stv:20:20: error[E0004]: unexpected ), expected one of: Ident, rec, unsafe
   parse_neg_rec_without.stv:20:20: unexpected )
   fix: write one of Ident, rec, unsafe here, or remove )
@@ -518,7 +533,7 @@ parse_neg_rec_without.stv:27:31: error[E0004]: unexpected without, expected one 
 parse_neg_reserved_word.stv:2:23: error[E0004]: `tail` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:2:23: reserved word `tail`
   fix: rename it: `tail` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 parse_neg_reserved_word.stv:3:15: error[E0004]: `tail` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:3:15: reserved word `tail`
   fix: rename it: `tail` is a reserved word
@@ -534,23 +549,23 @@ parse_neg_reserved_word.stv:5:12: error[E0004]: `tail` is a reserved word; it ca
 parse_neg_reserved_word.stv:6:26: error[E0004]: `tail` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:6:26: reserved word `tail`
   fix: rename it: `tail` is a reserved word
-  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  help: expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
 parse_neg_reserved_word.stv:7:19: error[E0004]: `tail` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:7:19: reserved word `tail`
   fix: rename it: `tail` is a reserved word
-  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  help: expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
 parse_neg_reserved_word.stv:8:27: error[E0004]: `async` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:8:27: reserved word `async`
   fix: rename it: `async` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 parse_neg_reserved_word.stv:9:28: error[E0004]: `effect` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:9:28: reserved word `effect`
   fix: rename it: `effect` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 parse_neg_reserved_word.stv:10:31: error[E0004]: `invariant` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:10:31: reserved word `invariant`
   fix: rename it: `invariant` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 parse_neg_reserved_word.stv:11:33: error[E0004]: `mut` is a reserved word; it cannot be used as a name
   parse_neg_reserved_word.stv:11:33: reserved word `mut`
   fix: rename it: `mut` is a reserved word
@@ -622,24 +637,24 @@ parse_neg_ret_fn_clause.stv:34:44: error[E0101]: cannot find `fs` in this scope
   parse_neg_ret_fn_clause.stv:34:44: not found
   fix: declare `fs`, import the module that defines it, or correct the spelling
 === conformance/syntax/parse_neg_stmts.stv
-parse_neg_stmts.stv:4:19: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+parse_neg_stmts.stv:4:19: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   parse_neg_stmts.stv:4:19: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
-parse_neg_stmts.stv:5:47: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
+parse_neg_stmts.stv:5:47: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   parse_neg_stmts.stv:5:47: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
-parse_neg_stmts.stv:6:39: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
+parse_neg_stmts.stv:6:39: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   parse_neg_stmts.stv:6:39: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
-parse_neg_stmts.stv:7:45: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
+parse_neg_stmts.stv:7:45: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   parse_neg_stmts.stv:7:45: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
-parse_neg_stmts.stv:8:28: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
+parse_neg_stmts.stv:8:28: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   parse_neg_stmts.stv:8:28: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
-parse_neg_stmts.stv:9:31: error[E0004]: unexpected {, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove ;
+parse_neg_stmts.stv:9:31: error[E0004]: unexpected {, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   parse_neg_stmts.stv:9:31: unexpected {
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove {
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove {
 parse_neg_stmts.stv:10:59: error[E0004]: unexpected =, expected one of: ), ,, .., ..=, ;, =>, ], else, then, {, }
   parse_neg_stmts.stv:10:59: unexpected =
   fix: write one of ), ,, .., ..=, ;, =>, ], else, then, {, } here, or remove =
@@ -658,18 +673,18 @@ parse_neg_stmts.stv:14:30: error[E0004]: unexpected =, expected one of: &, (, *,
 parse_neg_stmts.stv:15:37: error[E0004]: unexpected ;, expected one of: ]
   parse_neg_stmts.stv:15:37: unexpected ;
   fix: write one of ] here, or remove ;
-parse_neg_stmts.stv:16:31: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, ], false, fn, if, match, self, true, unsafe, ~
+parse_neg_stmts.stv:16:31: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, ], false, fn, if, match, self, true, unsafe, ~
   parse_neg_stmts.stv:16:31: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, ], false, fn, if, match, self, true, unsafe, ~ here, or remove ;
-parse_neg_stmts.stv:17:34: error[E0004]: unexpected ,, expected one of: !, &, (, ), *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, ], false, fn, if, match, self, true, unsafe, ~ here, or remove ;
+parse_neg_stmts.stv:17:34: error[E0004]: unexpected ,, expected one of: !, &, (, ), *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   parse_neg_stmts.stv:17:34: unexpected ,
-  fix: write one of !, &, (, ), *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ,
-parse_neg_stmts.stv:18:34: error[E0004]: unexpected ,, expected one of: !, &, (, ), *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  fix: write one of !, &, (, ), *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ,
+parse_neg_stmts.stv:18:34: error[E0004]: unexpected ,, expected one of: !, &, (, ), *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   parse_neg_stmts.stv:18:34: unexpected ,
-  fix: write one of !, &, (, ), *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ,
-parse_neg_stmts.stv:19:30: error[E0004]: unexpected ], expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  fix: write one of !, &, (, ), *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ,
+parse_neg_stmts.stv:19:30: error[E0004]: unexpected ], expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
   parse_neg_stmts.stv:19:30: unexpected ]
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ]
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ]
 parse_neg_stmts.stv:20:29: error[E0004]: unexpected ,, expected one of: ]
   parse_neg_stmts.stv:20:29: unexpected ,
   fix: write one of ] here, or remove ,
@@ -685,13 +700,13 @@ parse_neg_stmts.stv:23:32: error[E0004]: unexpected .., expected one of: ;, else
 parse_neg_stmts.stv:24:41: error[E0004]: unexpected ;, expected one of: else
   parse_neg_stmts.stv:24:41: unexpected ;
   fix: write one of else here, or remove ;
-parse_neg_stmts.stv:25:40: error[E0004]: unexpected }, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+parse_neg_stmts.stv:25:40: error[E0004]: unexpected }, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   parse_neg_stmts.stv:25:40: unexpected }
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove }
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove }
 parse_neg_stmts.stv:26:19: error[E0004]: `tail` is a reserved word; it cannot be used as a name
   parse_neg_stmts.stv:26:19: reserved word `tail`
   fix: rename it: `tail` is a reserved word
-  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+  help: expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
 parse_neg_stmts.stv:27:54: error[E0004]: unexpected ), expected one of: ,
   parse_neg_stmts.stv:27:54: unexpected )
   fix: write one of , here, or remove )
@@ -707,15 +722,15 @@ parse_neg_stmts.stv:30:36: error[E0004]: unexpected ), expected one of: :
 parse_neg_stmts.stv:31:43: error[E0004]: unexpected }, expected one of: :
   parse_neg_stmts.stv:31:43: unexpected }
   fix: write one of : here, or remove }
-parse_neg_stmts.stv:32:49: error[E0004]: unexpected =>, expected one of: -, CharLit, FloatLit, IntLit, StrLit, false, true
+parse_neg_stmts.stv:32:49: error[E0004]: unexpected =>, expected one of: -, ByteLit, ByteStrLit, CharLit, FloatLit, IntLit, StrLit, false, true
   parse_neg_stmts.stv:32:49: unexpected =>
-  fix: write one of -, CharLit, FloatLit, IntLit, StrLit, false, true here, or remove =>
-parse_neg_stmts.stv:33:47: error[E0004]: unexpected ..=, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  fix: write one of -, ByteLit, ByteStrLit, CharLit, FloatLit, IntLit, StrLit, false, true here, or remove =>
+parse_neg_stmts.stv:33:47: error[E0004]: unexpected ..=, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   parse_neg_stmts.stv:33:47: unexpected ..=
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove ..=
-parse_neg_stmts.stv:34:34: error[E0004]: unexpected &, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove ..=
+parse_neg_stmts.stv:34:34: error[E0004]: unexpected &, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   parse_neg_stmts.stv:34:34: unexpected &
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove &
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove &
 parse_neg_stmts.stv:35:36: error[E0023]: `::` is not a path separator: write `.`
   parse_neg_stmts.stv:35:36: `::` in a path
   fix: replace `::` with `.`
@@ -773,6 +788,12 @@ parse_types.stv:23:11: error[E0101]: `4` is not a type
 parse_types.stv:24:11: error[E0101]: `{N + 1` is not a type
   parse_types.stv:24:11: expected a type here
   fix: name a struct, enum, type alias, generic parameter, or built-in type
+parse_types.stv:28:11: error[E0221]: a field has the unsized type `[u8]`
+  parse_types.stv:28:11: `[u8]` by value has no size known at compile time
+  fix: take it behind a reference: `&[u8]`; to own the data use a `String` or a `vec.Vec<T>`
+parse_types.stv:29:12: error[E0221]: a field has the unsized type `[f32 align 16]`
+  parse_types.stv:29:12: `[f32 align 16]` by value has no size known at compile time
+  fix: take it behind a reference: `&[f32 align 16]`; to own the data use a `String` or a `vec.Vec<T>`
 parse_types.stv:30:9: error[E0414]: `&i32` is a view, but parameter `T` of `main.V` has no `view` bound
   parse_types.stv:30:9: view type argument
   parse_types.stv:3:10: `T` declared here
@@ -794,9 +815,9 @@ recover_dot_brace_mismatch.stv:6:22: error[E0016]: ) closes .{
 recover_error_token.stv:5:13: error[E0015]: raw newline inside a string literal
   recover_error_token.stv:5:13: string literal starts here; the line ends before its closing quote
   fix: write `\n` for the newline and close the string literal on this line
-recover_error_token.stv:9:14: error[E0004]: unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+recover_error_token.stv:9:14: error[E0004]: unexpected =, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   recover_error_token.stv:9:14: unexpected =
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
 === conformance/syntax/recover_keyword_mid.stv
 recover_keyword_mid.stv:3:18: error[E0004]: unexpected fn, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
   recover_keyword_mid.stv:3:18: unexpected fn
@@ -828,9 +849,9 @@ recover_pre_item.stv:3:1: error[E0004]: unexpected Ident, expected one of: EOF, 
   recover_pre_item.stv:3:1: unexpected Ident
   fix: write one of EOF, allocator, const, dispatch, enum, extern, fn, impl, import, kernel, pub, rec, static, struct, test, trait, type, unsafe, view here, or remove Ident
 === conformance/syntax/recover_two_items.stv
-recover_two_items.stv:4:9: error[E0004]: unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+recover_two_items.stv:4:9: error[E0004]: unexpected =, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   recover_two_items.stv:4:9: unexpected =
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
 recover_two_items.stv:11:14: error[E0004]: unexpected IntLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
   recover_two_items.stv:11:14: unexpected IntLit
   fix: write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove IntLit
@@ -915,15 +936,15 @@ reserved_async.stv:9:4: error[E0004]: `yield` is a reserved word; it cannot be u
 reserved_async.stv:10:15: error[E0004]: `async` is a reserved word; it cannot be used as a name
   reserved_async.stv:10:15: reserved word `async`
   fix: rename it: `async` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_async.stv:11:15: error[E0004]: `await` is a reserved word; it cannot be used as a name
   reserved_async.stv:11:15: reserved word `await`
   fix: rename it: `await` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_async.stv:12:15: error[E0004]: `yield` is a reserved word; it cannot be used as a name
   reserved_async.stv:12:15: reserved word `yield`
   fix: rename it: `yield` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_async.stv:13:7: error[E0004]: `async` is a reserved word; it cannot be used as a name
   reserved_async.stv:13:7: reserved word `async`
   fix: rename it: `async` is a reserved word
@@ -956,11 +977,11 @@ reserved_words.stv:4:4: error[E0004]: `rec` is a reserved word; it cannot be use
 reserved_words.stv:5:15: error[E0004]: `without` is a reserved word; it cannot be used as a name
   reserved_words.stv:5:15: reserved word `without`
   fix: rename it: `without` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_words.stv:6:15: error[E0004]: `invariant` is a reserved word; it cannot be used as a name
   reserved_words.stv:6:15: reserved word `invariant`
   fix: rename it: `invariant` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_words.stv:7:7: error[E0004]: `decreases` is a reserved word; it cannot be used as a name
   reserved_words.stv:7:7: reserved word `decreases`
   fix: rename it: `decreases` is a reserved word
@@ -972,7 +993,7 @@ reserved_words.stv:8:12: error[E0004]: `ghost` is a reserved word; it cannot be 
 reserved_words.stv:9:19: error[E0004]: `pure` is a reserved word; it cannot be used as a name
   reserved_words.stv:9:19: reserved word `pure`
   fix: rename it: `pure` is a reserved word
-  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  help: expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
 reserved_words.stv:10:12: error[E0004]: `spec` is a reserved word; it cannot be used as a name
   reserved_words.stv:10:12: reserved word `spec`
   fix: rename it: `spec` is a reserved word
@@ -980,7 +1001,7 @@ reserved_words.stv:10:12: error[E0004]: `spec` is a reserved word; it cannot be 
 reserved_words.stv:11:15: error[E0004]: `forall` is a reserved word; it cannot be used as a name
   reserved_words.stv:11:15: reserved word `forall`
   fix: rename it: `forall` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_words.stv:12:13: error[E0004]: `exists` is a reserved word; it cannot be used as a name
   reserved_words.stv:12:13: reserved word `exists`
   fix: rename it: `exists` is a reserved word
@@ -988,11 +1009,11 @@ reserved_words.stv:12:13: error[E0004]: `exists` is a reserved word; it cannot b
 reserved_words.stv:13:15: error[E0004]: `derive` is a reserved word; it cannot be used as a name
   reserved_words.stv:13:15: reserved word `derive`
   fix: rename it: `derive` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_words.stv:14:15: error[E0004]: `effect` is a reserved word; it cannot be used as a name
   reserved_words.stv:14:15: reserved word `effect`
   fix: rename it: `effect` is a reserved word
-  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  help: expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
 reserved_words.stv:15:4: error[E0004]: `effect` is a reserved word; it cannot be used as a name
   reserved_words.stv:15:4: reserved word `effect`
   fix: rename it: `effect` is a reserved word
@@ -1209,9 +1230,9 @@ v07_from.stv:40:44: error[E0004]: unexpected {, expected one of: Ident, copy, se
   v07_from.stv:40:44: unexpected {
   fix: write one of Ident, copy, self here, or remove {
 === conformance/syntax/v07_or_pattern.stv
-v07_or_pattern.stv:24:9: error[E0004]: unexpected |, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+v07_or_pattern.stv:24:9: error[E0004]: unexpected |, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   v07_or_pattern.stv:24:9: unexpected |
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove |
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove |
 v07_or_pattern.stv:30:16: error[E0004]: unexpected |, expected one of: :, ;, =
   v07_or_pattern.stv:30:16: unexpected |
   fix: write one of :, ;, = here, or remove |

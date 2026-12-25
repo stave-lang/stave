@@ -1,0 +1,133 @@
+import consteval;
+import decls;
+import sigs;
+import tc_facts;
+import tc_par;
+import tc_rows;
+import prims.col;
+import prims.perm;
+import prims.search;
+import prims.sort;
+import text;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+
+pub fn settle(tc: &tc_rows.Typeck, sg: &mut sigs.Sigs, p: &tc_par.Prog) {
+    let mut seen = col.filled(p.ds.decls(), false);
+    let mut q = mem.replace(&mut sg.cx.run.ran, vec.Vec::<u32>.new());
+    let mut at: usize = 0;
+    let rep0 = sg.cx.rep.len();
+    while at < q.len() {
+        let d = q.as_slice()[at];
+        at = at + 1;
+        if seen.as_slice()[d as usize] { continue; }
+        seen.as_mut_slice()[d as usize] = true;
+        if tc.last_pass.as_slice()[d as usize] == 0 {
+            sg.cx.run.unchecked = true;
+            continue;
+        }
+        let f = consteval.code_of(&mut sg.cx, p.tree, p.t, p.nm, p.set, p.cut, p.ds, d);
+        sg.cx.rep.truncate(rep0);
+        let bad = tc.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR != 0;
+        if f == NONE {
+            if !bad { clash(sg, p, p.ds.item.as_slice()[d as usize], NONE, d); }
+            continue;
+        }
+        let r = sg.cx.run.code.fns.as_slice()[f as usize];
+        for c in r.clo as usize..r.chi as usize {
+            q.push(sg.cx.run.code.fns.as_slice()[sg.cx.run.code.calls.as_slice()[c] as usize].decl);
+        }
+        if bad { continue; }
+        for i in r.slo as usize..r.shi as usize {
+            let row = sg.cx.run.code.seen_row.as_slice()[i];
+            if tc.nty.as_slice()[row as usize] == sg.cx.run.code.seen_ty.as_slice()[i] { continue; }
+            clash(sg, p, r.it, row, d);
+            break;
+        }
+    }
+    own_errors(tc, sg, p);
+}
+
+fn clash(sg: &mut sigs.Sigs, p: &tc_par.Prog, it: u32, row: u32, d: u32) {
+    let n = p.ds.name.as_slice()[d as usize];
+    let name = text.string_of(if n == NONE then mem.str_bytes("") else p.nm.tab.text(n as usize));
+    let f = p.cut.file.as_slice()[it as usize] as usize;
+    let file = p.fl.rel_path.as_slice()[f].as_str();
+    let off = if row == NONE then p.ds.off.as_slice()[d as usize] else p.t.start.as_slice()[p.tree.tok.as_slice()[row as usize] as usize];
+    sg.cx.run.clash.extend_from_slice(f"stave: internal compiler error: const-expr: the code of `{name}` and the checker give a node different types at {file}, byte {off}\n".as_bytes());
+}
+
+fn own_errors(tc: &tc_rows.Typeck, sg: &mut sigs.Sigs, p: &tc_par.Prog) {
+    let mut keep = vec.Vec::<bool>.new();
+    let mut any = false;
+    let mut by_item = vec.Vec::<u32>.new();
+    let mut items = vec.Vec::<u32>.new();
+    for k in 0..sg.cx.rep.len() {
+        let mut ok = true;
+        if consteval.is_run(sg.cx.rep.code.as_slice()[k]) && sg.cx.rep.code.as_slice()[k] != consteval.EV_TOTAL_STEPS {
+            let mut by = sg.cx.rep.ty.as_slice()[k];
+            let y = sg.cx.rep.y.as_slice()[k];
+            ok = tc.fx.body.as_slice()[by as usize] & tc_facts.B_ERROR == 0;
+            let lo = sg.cx.rep.x.as_slice()[k] as usize;
+            let n = (y >> 8) as usize;
+            if n > 0 && y & 0xff == consteval.SUB_FAILED {
+                by = sg.cx.run.trail.decl.as_slice()[lo + n - 1];
+                ok = !signature_failed(sg, by);
+            }
+            for i in lo..lo + n {
+                let d = sg.cx.run.trail.decl.as_slice()[i];
+                if !ok || tc.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR == 0 { continue; }
+                ok = false;
+                by = d;
+            }
+            let f = sg.cx.run.code.find(sg.cx.rep.ty.as_slice()[k]);
+            if ok && f != NONE {
+                let c = sg.cx.run.code.cycle_from(f);
+                if c != NONE {
+                    ok = false;
+                    by = sg.cx.run.code.fns.as_slice()[c as usize].decl;
+                }
+            }
+            if !ok {
+                if !any {
+                    by_item = sort.sort_perm(p.ds.item.as_slice());
+                    items = perm.gather(p.ds.item.as_slice(), by_item.as_slice());
+                }
+                any = true;
+                let d = holder(p, by_item.as_slice(), items.as_slice(), sg.cx.rep.item.as_slice()[k], sg.cx.rep.lo.as_slice()[k]);
+                if d != NONE {
+                    sg.cx.note_cover(d, by);
+                    if sg.cx.run.hushed.len() == 0 { sg.cx.run.hushed = col.filled(p.ds.decls(), false); }
+                    sg.cx.run.hushed.as_mut_slice()[d as usize] = true;
+                }
+            }
+        }
+        keep.push(ok);
+    }
+    if any { sg.cx.rep.keep(keep.as_slice()); }
+}
+
+fn signature_failed(sg: &sigs.Sigs, d: u32) -> bool {
+    if consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[d as usize]) { return true; }
+    let ps = sg.params.row(d as usize);
+    for i in 0..ps.len() {
+        if consteval.has_error(&sg.cx.tab, ps[i]) { return true; }
+    }
+    return false;
+}
+
+fn holder(p: &tc_par.Prog, by_item: &[u32], items: &[u32], it: u32, tok: u32) -> u32 {
+    let mut i = search.lower_bound(items, it);
+    while i < items.len() && items[i] == it {
+        let d = by_item[i];
+        let k = p.ds.kind.as_slice()[d as usize];
+        if k == decls.DK_CONST || k == decls.DK_STATIC || k == decls.DK_FN || k == decls.DK_METHOD {
+            let g = p.tree.item_node.as_slice()[it as usize] + p.ds.node.as_slice()[d as usize];
+            if tok >= p.tree.tok.as_slice()[g as usize] && tok < p.tree.tok_end.as_slice()[g as usize] { return d; }
+        }
+        i = i + 1;
+    }
+    return NONE;
+}

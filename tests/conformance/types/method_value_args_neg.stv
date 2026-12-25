@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+import std.vec;
+
+struct W<T> { n: T }
+
+impl<T> W<T> {
+    fn id(x: T) -> T { return x; }
+    fn three() -> u32 { return 3; }
+    fn own<U>(x: U) -> U { return x; }
+}
+
+fn statement() { W.id; }                                //~ ERROR E0202
+fn of_impl() { let f = W.id; }                          //~ ERROR E0202
+fn not_in_signature() { let f: fn() -> u32 = W.three; } //~ ERROR E0202
+fn of_method() { let f = W::<u8>.own; }                 //~ ERROR E0202
+fn of_std() { let f = vec.Vec.new; }                    //~ ERROR E0202
+
+fn main() {}

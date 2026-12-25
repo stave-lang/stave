@@ -147,6 +147,23 @@ test fn test_plex_determinism_all_forms() {
     assert_tok(&lx_ex, 5, tables.T_IDENT as u16, 9, 10, 1);
 }
 
+test fn test_plex_byte_literals() {
+    let d = plex.dfa();
+    let lx = assert_lex_chunks(&d, mem.str_bytes("b'a' b'\\'' b\"x\\\"y\" b bb ab\"s\" b 'c' b''"));
+    debug.assert(lx.stop == plex.STOP_NONE && lx.err_code.len() == 0, "expected clean lex");
+    debug.assert(lx.len() == 11, "expected 10 tokens + EOF");
+    assert_tok(&lx, 0, tables.T_BYTE_LIT as u16, 0, 4, 1);
+    assert_tok(&lx, 1, tables.T_BYTE_LIT as u16, 5, 10, 1);
+    assert_tok(&lx, 2, tables.T_BYTE_STR_LIT as u16, 11, 18, 1);
+    assert_tok(&lx, 3, tables.T_IDENT as u16, 19, 20, 1);
+    assert_tok(&lx, 4, tables.T_IDENT as u16, 21, 23, 1);
+    assert_tok(&lx, 5, tables.T_IDENT as u16, 24, 26, 1);
+    assert_tok(&lx, 6, tables.T_STR_LIT as u16, 26, 29, 1);
+    assert_tok(&lx, 7, tables.T_IDENT as u16, 30, 31, 1);
+    assert_tok(&lx, 8, tables.T_CHAR_LIT as u16, 32, 35, 1);
+    assert_tok(&lx, 9, tables.T_BYTE_LIT as u16, 36, 39, 1);
+}
+
 test fn test_plex_lexical_errors_and_edges() {
     let d = plex.dfa();
 
@@ -168,6 +185,12 @@ test fn test_plex_lexical_errors_and_edges() {
     let shebang = mem.str_bytes("#!/usr/bin/env stave\nlet x = 1;\n");
     let lx_sh = assert_lex_chunks(&d, shebang);
     assert_tok(&lx_sh, 0, tables.T_KW_LET as u16, 21, 24, 2);
+
+    let open = mem.str_bytes("let u = b'a;\nlet v = b\"cd\nlet w = b'");
+    let lx_o = assert_lex_chunks(&d, open);
+    debug.assert(assert_lex_err(&lx_o, plex.E_NEWLINE_IN_LITERAL, 8), "expected E0003 at an open byte");
+    debug.assert(assert_lex_err(&lx_o, plex.E_NEWLINE_IN_LITERAL, 21), "expected E0003 at an open byte string");
+    debug.assert(assert_lex_err(&lx_o, plex.E_EOF_IN_LITERAL, 34), "expected E0003 eof byte");
 
     // UTF-8 BOM emits E0017 once and still lexes body.
     let mut bom = vec.Vec::<u8>.new();

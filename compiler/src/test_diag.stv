@@ -170,3 +170,18 @@ test fn diag_lines_u32_max_offset() {
     let (ln2, col2) = l1.line_col(0, 0xffff_ffff);
     debug.assert(ln2 == 3 && col2 == 1, "offset after u32 boundary newline");
 }
+
+test fn hidden_rows_are_not_ordered() {
+    let mut d = diag.Diags.new();
+    bad_hole(&mut d, 0, 4, 5, "a");
+    bad_hole(&mut d, 1, 7, 6, "bb");
+    bad_char(&mut d, 0, 2);
+    let rank = [0u32, 1];
+    same(d.order(&rank[0..2]).as_slice(), &[2u32, 0, 1], "no row is hidden");
+    let mut h = vec.Vec::<bool>.filled(3, false);
+    h[0] = true;
+    d.hide(h);
+    same(d.order(&rank[0..2]).as_slice(), &[2u32, 1], "a hidden row has no place in the order");
+    debug.assert(d.len() == 3 && d.is_hidden(0) && !d.is_hidden(1), "the number of rows stays");
+    debug.assert(d.has_edits(0) && d.has_edits(1), "edits stay until places move");
+}

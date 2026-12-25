@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+struct W<T> { g: T, k: u32 }
+
+impl Drop for W<u8> {
+    fn drop(&mut self) {
+        if self.k > 0 { both(self.k - 1); } //~ ERROR E1402
+    }
+}
+
+impl Drop for W<u16> {
+    fn drop(&mut self) {
+        if self.k > 0 { both(self.k - 1); }
+    }
+}
+
+fn both(k: u32) {
+    let a = W::<u16>.{ g: 1, k: k };
+    let b = W::<u8>.{ g: 1, k: k };
+}
+
+fn main() { both(2); }

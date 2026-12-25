@@ -9,6 +9,11 @@ allocator_parts_import_neg.stv:3:8: error[E0101]: cannot find `runtime` in this 
 allocator_parts_import_neg.stv:4:8: error[E0101]: cannot find `runtime` in this scope
   allocator_parts_import_neg.stv:4:8: not found
   fix: declare `runtime`, import the module that defines it, or correct the spelling
+=== conformance/std/derive_clone_arrays_neg.stv
+derive_clone_arrays_neg.stv:9:1: error[E0222]: `Words` cannot derive `std.clone.Clone`: field `w` has type `[String; 2]`, which does not implement it
+  derive_clone_arrays_neg.stv:9:1: empty impl of `std.clone.Clone` here
+  derive_clone_arrays_neg.stv:8:16: `w` declared here
+  fix: write the methods of this impl by hand, or put the value into a struct of this package that implements `std.clone.Clone`: this package cannot implement it for `[String; 2]`. Where std has an impl for `[String; 2]` with a bound on the elements (`Copy` for the `Clone` of an array, else `std.clone.Clone`), the element type has to meet that bound
 === conformance/std/map_hash_lent.stv
 map_hash_lent.stv:10:13: error[E0501]: cannot borrow mutably `*m`: it has a live `&` borrow
   map_hash_lent.stv:10:13: borrow mutably here

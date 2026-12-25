@@ -51,6 +51,7 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         let p = sg.cx.tab.a_of(c);
         self.tq.tr.bound_methods(ds, e, p, s, &mut self.tq.bm);
+        self.drop_bad_bounds(e);
         // no bound has the method (E0901), or two do (E0908)
         if self.tq.bm.len() != 4 {
             self.nbp = c;
@@ -76,7 +77,8 @@ impl tc_rows.Typeck {
             let (k, x, y) = (w[off + 3 * i], w[off + 3 * i + 1], w[off + 3 * i + 2]);
             if k == types.GA_ERROR || k == types.GA_TYPE && x == ERR {
                 self.binds.truncate(b);
-                return (NONE, NONE, NONE);
+                self.lk = self.known_bad();
+                return (tc_rows.NOT_FOUND, NONE, NONE);
             }
             let v = self.bind_of(k, x, y);
             self.binds.push(v);
@@ -95,6 +97,7 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         let p = sg.cx.tab.a_of(c);
         self.tq.tr.bound_methods(ds, e, p, s, &mut self.tq.bm);
+        self.drop_bad_bounds(e);
         if self.tq.bm.len() != 4 {
             self.nbp = c;
             self.lk = if self.tq.bm.len() == 0 then tc_rows.LK_NOBOUND else self.bound_pair(sg, e, c);
@@ -115,6 +118,7 @@ impl tc_rows.Typeck {
             let (k, x, y) = (w[off + 3 * i], w[off + 3 * i + 1], w[off + 3 * i + 2]);
             if k == types.GA_ERROR || k == types.GA_TYPE && x == ERR {
                 self.binds.truncate(b);
+                self.lk = self.known_bad();
                 return (NONE, NONE, NONE);
             }
             let v = self.bind_of(k, x, y);
@@ -366,13 +370,6 @@ impl tc_rows.Typeck {
         return if pk.takes_part(caller, p, owner) then tc_traits.A_YES else tc_traits.A_NO;
     }
 
-    // The E0908 pair stage0's `trait_at` names when the trait impl methods ms (in the order of its
-    // impl lists; each one's impl arguments at a (start, count) pair of qo in qs) supply method s
-    // at type c: an impl of a trait met before with the same trait arguments is skipped (stage0's
-    // E0903 reports the overlap); a method's label is its trait's method, or the impl's own when
-    // its trait supplies it twice; the pair is the first two by trait. Returns `LK_FOUND` with
-    // the sole surviving candidate when overlap leaves one, `LK_AMBIG` with the pair in `amb_c`,
-    // or `LK_OPEN` when a part of the pair has no text here.
     fn amb_pick(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, s: u32, c: u32, ms: &[u32], qo: &[u32], qs: &[u32]) -> (u8, u32, usize) {
         // stage0's found list: trait, impl method, label, candidate
         let mut ft = vec.Vec::<u32>.new();
@@ -383,13 +380,14 @@ impl tc_rows.Typeck {
         let mut other = vec.Vec::<u32>.new();
         for k in 0..ms.len() {
             let m = ms[k];
+            trait_args(sg, ds, m, &qs[qo[2 * k] as usize..(qo[2 * k] + qo[2 * k + 1]) as usize], &mut mine);
+            if args_bad(mine.as_slice()) { continue; }
             let tr = self.tq.tr.im.trait_of.as_slice()[ds.parent.as_slice()[m as usize] as usize];
             let mut first = NONE;
             for j in 0..ft.len() {
                 if ft.as_slice()[j] == tr && first == NONE { first = j as% u32; }
             }
             if first != NONE {
-                trait_args(sg, ds, m, &qs[qo[2 * k] as usize..(qo[2 * k] + qo[2 * k + 1]) as usize], &mut mine);
                 let mut dup = false;
                 for j in 0..ft.len() {
                     if ft.as_slice()[j] != tr { continue; }
@@ -409,6 +407,7 @@ impl tc_rows.Typeck {
             fk.push(k as% u32);
         }
         let n = ft.len();
+        if n == 0 { return (tc_rows.LK_FOUND, ms[0], 0); }
         if n < 2 { return (tc_rows.LK_FOUND, fm.as_slice()[0], fk.as_slice()[0] as usize); }
         // a stable sort by trait: the least, then the least of the others (in order among equals)
         let f = ft.as_slice();
@@ -428,18 +427,10 @@ impl tc_rows.Typeck {
         trait_args(sg, ds, fm.as_slice()[b], qb, &mut other);
         let ia = inst_key(sg, ft.as_slice()[a], mine.as_slice());
         let ib = inst_key(sg, ft.as_slice()[b], other.as_slice());
-        if ia == ERR || ib == ERR {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return (tc_rows.LK_OPEN, NONE, 0);
-        }
         let la = fl.as_slice()[a];
         let mut fty = NONE;
         if ft.as_slice()[a] == ft.as_slice()[b] && sg.sflags.as_slice()[la as usize] & sigs.SF_SELF_MASK == 0 {
             fty = pick_fn(sg, fm.as_slice()[a], qa);
-            if fty == ERR {
-                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-                return (tc_rows.LK_OPEN, NONE, 0);
-            }
         }
         self.amb_c.clear();
         self.amb_c.push(ft.as_slice()[a]);
@@ -454,10 +445,6 @@ impl tc_rows.Typeck {
         return (tc_rows.LK_AMBIG, NONE, 0);
     }
 
-    // The E0908 pair of the bounds of generic param type c in environment e that supply the
-    // method (`tq.bm`, two entries or more): its first two, as stage0's bound lookup names them.
-    // `LK_OPEN` for two instances of one trait of a method without `self` (its fix writes the
-    // trait method's signature with `Self` replaced, not done here).
     fn bound_pair(&mut self, sg: &mut sigs.Sigs, e: u32, c: u32) -> u8 {
         let mut xs = vec.Vec::<u32>.new();
         let mut ys = vec.Vec::<u32>.new();
@@ -467,16 +454,10 @@ impl tc_rows.Typeck {
         let w = self.tq.tr.env_words(e);
         xs.extend_from_slice(&w[oa..oa + na]);
         ys.extend_from_slice(&w[ob..ob + nb]);
-        if ta == tb && sg.sflags.as_slice()[ma as usize] & sigs.SF_SELF_MASK == 0 {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return tc_rows.LK_OPEN;
-        }
         let ia = inst_key(sg, ta, xs.as_slice());
         let ib = inst_key(sg, tb, ys.as_slice());
-        if ia == ERR || ib == ERR {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return tc_rows.LK_OPEN;
-        }
+        let fixed = ta == tb && sg.sflags.as_slice()[ma as usize] & sigs.SF_SELF_MASK == 0;
+        let fty = if fixed then pick_fn(sg, ma, xs.as_slice()) else NONE;
         self.amb_c.clear();
         self.amb_c.push(ta);
         self.amb_c.push(tb);
@@ -485,8 +466,35 @@ impl tc_rows.Typeck {
         self.amb_c.push(ia);
         self.amb_c.push(ib);
         self.amb_c.push(ma);
-        self.amb_c.push(NONE);
+        self.amb_c.push(fty);
         self.amb_c.push(c);
+        return tc_rows.LK_AMBIG;
+    }
+
+    fn drop_bad_bounds(&mut self, e: u32) {
+        let n = self.tq.bm.len();
+        if n <= 4 { return; }
+        let mut to: usize = 0;
+        let mut k: usize = 0;
+        while k + 3 < n {
+            let b = self.tq.bm.as_slice();
+            let o = b[k + 2] as usize;
+            let bad = args_bad(&self.tq.tr.env_words(e)[o..o + b[k + 3] as usize]);
+            if !bad {
+                for i in 0usize..4 {
+                    let w = self.tq.bm.as_slice()[k + i];
+                    self.tq.bm.as_mut_slice()[to + i] = w;
+                }
+                to = to + 4;
+            }
+            k = k + 4;
+        }
+        self.tq.bm.truncate(if to == 0 then 4 else to);
+    }
+
+    fn known_bad(&mut self) -> u8 {
+        self.amb_c.clear();
+        for _ in 0..tc_rows.AMB_W { self.amb_c.push(ERR); }
         return tc_rows.LK_AMBIG;
     }
 
@@ -570,6 +578,7 @@ impl tc_rows.Typeck {
     // E0908 at name token seg for the pair in `amb_c`: case `impls` when one trait supplies both
     // (`impls-static` for a method without `self`, its fix's signature found), else the base.
     pub fn report_amb(&mut self, seg: u32, n: u32) {
+        if self.amb_c.as_slice()[4] == ERR { return; }
         let at = self.amb.len() as% u32;
         let c = self.amb_c.as_slice();
         let case = if c[0] != c[1] then 0u8 else if c[7] != NONE then tc_rows.C_IMPLS_STATIC else tc_rows.C_IMPLS;
@@ -628,11 +637,10 @@ impl tc_rows.Typeck {
     fn absent_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, recv: u32, seg: u32, n: u32) {
         let s = nm.tok_str.as_slice()[seg as usize];
         let rv = self.refused_view(sg, ds, recv, s, seg, seg, n, NONE, NONE);
-        if rv == RV_OPEN { self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP); }
         if rv != RV_NONE { return; }
         let e = self.tq.env_of(sg, self.sc);
+        if self.failed_bound(sg, ds, e, recv, s, seg, n) { return; }
         let caller = if self.module == NONE then NONE else self.tq.tr.pk.mod_pkg.as_slice()[self.module as usize];
-        let mut unsure = false;
         let mut dep = NONE;
         let mut c = recv;
         loop {
@@ -661,23 +669,16 @@ impl tc_rows.Typeck {
             for j in 0..ms.len() {
                 let imp = ds.parent.as_slice()[ms.as_slice()[j] as usize];
                 let st = sg.cx.ty.as_slice()[imp as usize];
-                if st == NONE { unsure = true; }
                 if st == NONE || st == ERR { continue; }
                 // an impl the `view` rule refuses is `refused_view`'s, decided above
                 if self.tq.applies(sg, e, imp, c) != tc_traits.A_YES || !self.trait_impl(imp) { continue; }
                 let p = traits.decl_pkg(ds, self.tq.tr.pk.mod_pkg.as_slice(), imp);
                 let tp = self.takes_part(ds, imp, owner);
-                if tp == tc_traits.A_WAIT { unsure = true; }
                 if tp != tc_traits.A_NO || !self.tq.tr.pk.sees_pkg(caller, p) { continue; }
-                if dep != NONE && dep != p { unsure = true; }
-                dep = p;
+                if dep == NONE { dep = p; }
             }
             if sg.cx.tab.tag_of(c) != types.TK_REF { break; }
             c = sg.cx.tab.b_of(c);
-        }
-        if unsure {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return;
         }
         if dep != NONE {
             self.report_span(208, tc_rows.C_DEPENDENCY, seg, seg, n, recv, dep, NONE);
@@ -709,19 +710,18 @@ impl tc_rows.Typeck {
         let mut imps = vec.Vec::<u32>.new();
         let mut c = recv;
         loop {
-            if c == NONE || c == tc_rows.UNK || tc_rows.is_lit(c) { return RV_OPEN; }
+            if c == NONE || c == tc_rows.UNK { return RV_OPEN; }
+            if tc_rows.is_lit(c) { return RV_NONE; }
             if c == ERR { return RV_NONE; }
             self.view_cands(sg, ds, c, s, &mut imps);
             for j in 0..imps.len() {
                 let imp = imps.as_slice()[j];
                 let st = sg.cx.ty.as_slice()[imp as usize];
-                if st == NONE { return RV_OPEN; }
-                if st == ERR { continue; }
+                if st == NONE || st == ERR { continue; }
                 if self.tq.applies_any_view(sg, e, imp, c) == tc_traits.A_YES {
                     if !self.tq.tr.view_refused { return RV_NONE; }
                     return self.view_rows(sg, e, imp, lo, hi, n, hb, hx);
                 }
-                if self.tq.tr.matched && self.view_bounds(sg, e, imp) { return RV_OPEN; }
             }
             if sg.cx.tab.tag_of(c) != types.TK_REF { return RV_NONE; }
             c = sg.cx.tab.b_of(c);
@@ -768,53 +768,96 @@ impl tc_rows.Typeck {
         }
     }
 
-    // Whether a bound of impl imp, its arguments in `tq.qargs`, may be answered otherwise with
-    // the `view` rule passed over inside it (an impl it reaches refused for a view): one on a type
-    // holding a view, or with trait arguments, but `Flat` and `Frozen` (derived from the type, no
-    // impl takes part) and `Copy` of a type whose views are only references, fn types, and
-    // generic params (each Copy or not by itself or its bounds).
-    fn view_bounds(&mut self, sg: &sigs.Sigs, e: u32, imp: u32) -> bool {
+    fn failed_bound(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, e: u32, recv: u32, s: u32, seg: u32, n: u32) -> bool {
+        let mut imps = vec.Vec::<u32>.new();
+        let mut c = recv;
+        loop {
+            if c == NONE || c == tc_rows.UNK || c == ERR || tc_rows.is_lit(c) { return false; }
+            self.view_cands(sg, ds, c, s, &mut imps);
+            let owner = self.owner_pkg(sg, ds, c);
+            for j in 0..imps.len() {
+                let imp = imps.as_slice()[j];
+                let st = sg.cx.ty.as_slice()[imp as usize];
+                if st == NONE || st == ERR { continue; }
+                if self.trait_impl(imp) && self.takes_part(ds, imp, owner) != tc_traits.A_YES { continue; }
+                self.tq.tr.matched = false;
+                if self.tq.applies(sg, e, imp, c) == tc_traits.A_YES || !self.tq.tr.matched { continue; }
+                if self.derived_misses(sg, ds, e, imp, c, s, seg) || self.bound_misses(sg, e, imp, c, seg, n) { return true; }
+            }
+            if sg.cx.tab.tag_of(c) != types.TK_REF { return false; }
+            c = sg.cx.tab.b_of(c);
+        }
+    }
+
+    fn derived_misses(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, e: u32, imp: u32, c: u32, s: u32, seg: u32) -> bool {
+        let m = impl_member(ds, imp, s);
         let glo = sg.cx.gens.lo.as_slice()[imp as usize] as usize;
         let ghi = sg.cx.gens.lo.as_slice()[imp as usize + 1] as usize;
-        let lang_copy = self.tq.tr.lang.copy_tr;
-        let mut st = vec.Vec::<u32>.new();
-        let mut kids = vec.Vec::<u32>.new();
+        let mut q = vec.Vec::<u32>.new();
+        q.extend_from_slice(self.tq.qargs.as_slice());
+        if m == NONE || q.len() != 3 * (ghi - glo) || args_bad(q.as_slice()) { return false; }
+        let mut hit = false;
         for gp in glo..ghi {
-            let k = gp - glo;
-            if 3 * k + 1 >= self.tq.qargs.len() || self.tq.qargs.as_slice()[3 * k] != types.GA_TYPE { continue; }
-            let a = self.tq.qargs.as_slice()[3 * k + 1];
-            if a == ERR || a == NONE { continue; }
-            let bs = sg.gp_bounds.row(gp);
-            for q in 0..bs.len() {
-                let tr = sg.b_trait.as_slice()[bs[q] as usize];
-                if tr == NONE || tr == self.tq.tr.lang.flat || tr == self.tq.tr.lang.frozen { continue; }
-                if sg.b_args.row(bs[q] as usize).len() > 0 { return true; }
-                if !self.tq.tr.holds_view(&sg.cx.tab, e, a) { continue; }
-                if tr != lang_copy { return true; }
-                // `Copy`: a struct or enum instance holding a view is answered by its impls
-                let ep = self.bump_dag(sg.cx.tab.len());
-                if (a as usize) < self.dag_mark.len() { self.dag_mark.as_mut_slice()[a as usize] = ep; }
-                st.clear();
-                st.push(a);
-                while st.len() > 0 {
-                    let x = st.as_slice()[st.len() - 1];
-                    st.truncate(st.len() - 1);
-                    let tag = sg.cx.tab.tag_of(x);
-                    if tag == types.TK_ADT && self.tq.tr.holds_view(&sg.cx.tab, e, x) { return true; }
-                    if tag == types.TK_TUPLE || tag == types.TK_ARRAY {
-                        sg.cx.tab.kids(x, &mut kids);
-                        for kc in 0..kids.len() {
-                            let c = kids.as_slice()[kc];
-                            if c != ERR && c != NONE && (c as usize) < self.dag_mark.len() && self.dag_mark.as_slice()[c as usize] != ep {
-                                self.dag_mark.as_mut_slice()[c as usize] = ep;
-                                st.push(c);
-                            }
-                        }
-                    }
-                }
+            let k = 3 * (gp - glo);
+            if q.as_slice()[k] != types.GA_TYPE { continue; }
+            let v = q.as_slice()[k + 1];
+            for i in 0..sg.gp_bounds.row(gp).len() {
+                let x = sg.gp_bounds.row(gp)[i] as usize;
+                let tr = sg.b_trait.as_slice()[x];
+                if tr == NONE || (tr != self.tq.tr.lang.flat && tr != self.tq.tr.lang.frozen) { continue; }
+                hit = hit || self.tq.bound_holds(sg, e, v, x, q.as_slice(), c) == tc_traits.A_NO;
             }
         }
-        return false;
+        if !hit { return false; }
+        let b = self.binds.len();
+        for i in 0..ghi - glo {
+            let a = q.as_slice();
+            let v = self.bind_of(a[3 * i], a[3 * i + 1], a[3 * i + 2]);
+            self.binds.push(v);
+        }
+        for _ in sg.cx.gens.lo.as_slice()[m as usize]..sg.cx.gens.lo.as_slice()[m as usize + 1] { self.binds.push(NONE); }
+        let _ = self.fact(seg, tc_facts.T_METHOD, m, 0, 0, 0, b as% u32, c);
+        return true;
+    }
+
+    fn bound_misses(&mut self, sg: &mut sigs.Sigs, e: u32, imp: u32, c: u32, seg: u32, n: u32) -> bool {
+        let glo = sg.cx.gens.lo.as_slice()[imp as usize] as usize;
+        let ghi = sg.cx.gens.lo.as_slice()[imp as usize + 1] as usize;
+        let mut q = vec.Vec::<u32>.new();
+        q.extend_from_slice(self.tq.qargs.as_slice());
+        if q.len() != 3 * (ghi - glo) { return false; }
+        let mut raw = vec.Vec::<u32>.new();
+        let mut args = vec.Vec::<u32>.new();
+        let mut hit = false;
+        for gp in glo..ghi {
+            let k = 3 * (gp - glo);
+            if q.as_slice()[k] != types.GA_TYPE { continue; }
+            let v = q.as_slice()[k + 1];
+            if v == ERR || v == NONE { continue; }
+            for i in 0..sg.gp_bounds.row(gp).len() {
+                let x = sg.gp_bounds.row(gp)[i] as usize;
+                let tr = sg.b_trait.as_slice()[x];
+                if tr == NONE || self.tq.bound_holds(sg, e, v, x, q.as_slice(), c) != tc_traits.A_NO { continue; }
+                raw.clear();
+                raw.extend_from_slice(sg.b_args.row(x));
+                sigs.subst_args(&mut sg.cx.tab, raw.as_slice(), q.as_slice(), &mut args);
+                let mut j: usize = 0;
+                while j + 2 < args.len() {
+                    if args.as_slice()[j] == types.GA_TYPE {
+                        let ty = tc_traits.subst_self(&mut sg.cx.tab, args.as_slice()[j + 1], c);
+                        args.as_mut_slice()[j + 1] = ty;
+                    }
+                    j = j + 3;
+                }
+                let key = if args.len() == 0 then NONE else inst_key(sg, tr, args.as_slice());
+                if key == ERR { continue; }
+                self.report_span(901, tc_rows.C_UNSATISFIED, seg, seg, n, v, tr, gp as% u32);
+                let r = self.dg.x.len() - 1;
+                self.dg.x.as_mut_slice()[r] = key;
+                hit = true;
+            }
+        }
+        return hit;
     }
 
     // The E0414 rows of impl imp, which applies but for the `view` rule with its arguments in
@@ -911,7 +954,10 @@ impl tc_rows.Typeck {
             tab.begin();
             for i in 0..np {
                 let q = self.tq.qargs.as_slice();
-                if q[3 * i] == types.GA_ERROR || q[3 * i] == types.GA_TYPE && (q[3 * i + 1] == ERR || q[3 * i + 1] == NONE) { return (NONE, NONE, NONE); }
+                if q[3 * i] == types.GA_ERROR || q[3 * i] == types.GA_TYPE && (q[3 * i + 1] == ERR || q[3 * i + 1] == NONE) {
+                    self.lk = self.known_bad();
+                    return (NONE, NONE, NONE);
+                }
                 tab.push_garg(q[3 * i], q[3 * i + 1], q[3 * i + 2]);
             }
             let inst = tab.intern(types.TK_ADT, imp, 0);
@@ -924,6 +970,7 @@ impl tc_rows.Typeck {
             let (k, x, y) = (q[3 * i], q[3 * i + 1], q[3 * i + 2]);
             if k == types.GA_ERROR || k == types.GA_TYPE && (x == ERR || x == NONE) {
                 self.binds.truncate(b);
+                self.lk = self.known_bad();
                 return (NONE, NONE, NONE);
             }
             let v = self.bind_of(k, x, y);
@@ -956,21 +1003,31 @@ fn trait_args(sg: &mut sigs.Sigs, ds: &decls.Decls, m: u32, q: &[u32], out: &mut
     sigs.subst_args(&mut sg.cx.tab, xs.as_slice(), q, out);
 }
 
-// A key for decl d with generic arguments xs (3 words each): a `TK_ADT` key, which the type
-// dumps never name. ERR when an argument has no text as stage0 shows it (the error type, a
-// value unknown after an error, a value outside u64 or past i64).
-fn inst_key(sg: &mut sigs.Sigs, d: u32, xs: &[u32]) -> u32 {
+fn impl_member(ds: &decls.Decls, imp: u32, s: u32) -> u32 {
+    let it = ds.item.as_slice()[imp as usize];
+    let mut m = imp as usize + 1;
+    while m < ds.decls() && ds.item.as_slice()[m] == it {
+        if ds.kind.as_slice()[m] == decls.DK_METHOD && ds.parent.as_slice()[m] == imp && ds.name.as_slice()[m] == s { return m as% u32; }
+        m = m + 1;
+    }
+    return NONE;
+}
+
+fn args_bad(xs: &[u32]) -> bool {
     let mut k: usize = 0;
     while k + 2 < xs.len() {
         let (g, x) = (xs[k], xs[k + 1]);
-        if g == types.GA_ERROR || g == types.GA_WIDE { return ERR; }
-        if g == types.GA_TYPE && (x == ERR || x == NONE) { return ERR; }
-        if g == types.GA_VALUE && x >= 0x8000_0000 { return ERR; }
+        if g == types.GA_ERROR || g == types.GA_WIDE || g == types.GA_TYPE && (x == ERR || x == NONE) { return true; }
         k = k + 3;
     }
+    return false;
+}
+
+fn inst_key(sg: &mut sigs.Sigs, d: u32, xs: &[u32]) -> u32 {
+    if args_bad(xs) { return ERR; }
     let tab = &mut sg.cx.tab;
     tab.begin();
-    k = 0;
+    let mut k: usize = 0;
     while k + 2 < xs.len() {
         tab.push_garg(xs[k], xs[k + 1], xs[k + 2]);
         k = k + 3;

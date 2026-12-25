@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+struct W<T> {
+    pub v: T,
+}
+type A0<T> = W<T>;
+type A1<T> = A0<A0<T>>;
+type A2<T> = A1<A1<T>>;
+type A3<T> = A2<A2<T>>;
+type A4<T> = A3<A3<T>>;
+type A5<T> = A4<A4<T>>;
+type A6<T> = A5<A5<T>>;
+type A7<T> = A6<A6<T>>;
+type A8<T> = A7<A7<T>>;
+type A9<T> = A8<A8<T>>;
+type K = A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>;
+type J = A9<A8<A7<A6<A5<A2<A0<u8>>>>>>>;
+struct G<T> {
+    pub w: W<T>,
+}
+struct Q<T> {
+    t: T,
+}
+impl<T> Q<T> {
+    fn made<U>(self) -> u8 {
+        return 1;
+    }
+}
+fn method(q: Q<u8>) -> u8 {
+    return q.made::<G<K>>(); //~ ERROR E0005
+}
+fn main() {}

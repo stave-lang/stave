@@ -112,14 +112,19 @@ impl lw.Lower {
     fn str_lit_test(&mut self, x: &lw.In, l0: u32, pe: usize, fail: u32) -> bool {
         if fail == NONE { return true; }
         let s_op = self.e_bop.as_slice()[pe];
-        if self.e_base.as_slice()[pe] != lw.B_MEM || self.e_pn.as_slice()[pe] != 0 || self.tab.tag_of(self.e_ty.as_slice()[pe]) != types.TK_STR || s_op == lw.NO {
+        if self.e_base.as_slice()[pe] != lw.B_MEM || self.e_pn.as_slice()[pe] != 0 || s_op == lw.NO {
             self.internal(l0, "a string literal pattern");
             return false;
         }
         let tok = x.tree.tok.as_slice()[l0 as usize];
         let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, tok);
         let mut bs = vec.Vec::<u8>.new();
-        if q.len() < 2 || !consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+        let bytes = consteval.tk(x.t, tok) == terminals.T_BYTE_STR_LIT;
+        if self.tab.tag_of(self.e_ty.as_slice()[pe]) != (if bytes then types.TK_SLICE else types.TK_STR) {
+            self.internal(l0, "a string literal pattern");
+            return false;
+        }
+        if q.len() < 2 || !(if bytes then consteval.byte_str(q, &mut bs) == consteval.BY_OK else consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs)) {
             self.internal(l0, "string literal bytes");
             return false;
         }
@@ -190,6 +195,14 @@ impl lw.Lower {
                 return lw.NO;
             }
             return self.int(cp as u64);
+        }
+        if tk == terminals.T_BYTE_LIT {
+            let (st, b) = consteval.byte_value(consteval.quoted_text(x.t, x.set, x.cut, self.it, tok));
+            if st != consteval.BY_OK {
+                self.internal(tok, "malformed byte");
+                return lw.NO;
+            }
+            return self.int(b as u64);
         }
         self.literal(x, tok, neg, t);
         let le = self.values() - 1;
@@ -359,7 +372,8 @@ impl lw.Lower {
                 }
                 if !skip && pat_phase != PAT_BIND {
                     let l1 = if ks.len() == 2 then (self.base + ks[1] as usize) as% u32 else NONE;
-                    if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
+                    let lk = consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]);
+                    if lk == terminals.T_STR_LIT || lk == terminals.T_BYTE_STR_LIT {
                         if l1 != NONE {
                             self.internal(a, "string literal range pattern");
                             ok = false;

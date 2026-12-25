@@ -1,18 +1,11 @@
 //~ CHECK-ONLY
-// A `size_of` / `align_of` type argument is lowered before its params are asked for: each length
-// or const argument inside it reports its own error (a value local, which also shadows a type
-// param's name, a static, a call, a `match`: E0904 at that form; an overflow: E0203), also beside
-// a type param; so does the argument's own type lowering (a type given for a const param: E0201,
-// a const given for a type param: E0101), once also where the signature lowers the same type; only
-// an argument without an error that has a type or const param is case `generic`, the argument
-// spelled as written, through its closing `]`.
 struct G<const N: usize> { pub a: [u8; N] }
 struct W<T> { pub v: T }
 static S: usize = 2;
 const K: usize = 3;
 
 fn f() -> usize {
-    return 1;
+    return S;
 }
 
 fn arg_param(n: usize, g: G<{size_of::<[u8; n]>()}>) -> usize { //~ ERROR E0904

@@ -1,0 +1,47 @@
+//~ STDOUT derive_option_array.stdout
+import std.clone;
+import std.cmp;
+import std.hash;
+import std.io;
+import std.map;
+import std.string;
+
+fn code(o: cmp.Ordering) -> i32 {
+    return match o { cmp.Ordering.Less => -1, cmp.Ordering.Equal => 0, cmp.Ordering.Greater => 1 };
+}
+
+fn hash_of<T: hash.Hash>(x: &T) -> u64 {
+    let mut h = hash.Hasher.new();
+    x.hash(&mut h);
+    return h.finish();
+}
+
+fn word(s: &str) -> string.String { return string.String.from_str(s); }
+
+fn main() {
+    let none: Option<u32> = Option.None;
+    let one: Option<u32> = Option.Some(1);
+    let two: Option<u32> = Option.Some(2);
+    let eq = none.eq(&none) && one.eq(&one) && !one.eq(&two) && !one.eq(&none) && !none.eq(&one);
+    let (a, b, c, d) = (code(none.cmp(&one)), code(one.cmp(&none)), code(one.cmp(&two)), code(none.cmp(&none)));
+    let zero: Option<u32> = Option.Some(0);
+    let apart = hash_of(&none) != hash_of(&zero) && hash_of(&one) == hash_of(&one);
+    io.print(f"option {eq} {a} {b} {c} {d} {apart}\n");
+
+    let x = [1u32, 2, 3];
+    let y = [1u32, 3, 0];
+    let e: [u32; 0] = [];
+    let (f, g, h) = (code(x.cmp(&y)), code(y.cmp(&x)), code(x.cmp(&x)));
+    let same = cmp.Eq.eq(&x, &x) && !cmp.Eq.eq(&x, &y) && cmp.Eq.eq(&e, &e) && code(e.cmp(&e)) == 0;
+    let parts = hash_of(&x) == hash_of(&[1u32, 2, 3]) && hash_of(&x) != hash_of(&y) && hash_of(&e) == hash.Hasher.new().finish();
+    io.print(f"array {same} {f} {g} {h} {parts}\n");
+
+    let p = [Option.Some(word("a")), Option.None, Option.Some(word("b"))];
+    let q = [Option.Some(word("a")), Option.None, Option.Some(word("c"))];
+    let deep = !cmp.Eq.eq(&p, &q) && code(p.cmp(&q)) == -1 && hash_of(&p) != hash_of(&q);
+    let mut m = map.HashMap::<[Option<string.String>; 3], u32>.new();
+    let _ = m.insert(p, 5);
+    let hit = m.contains_key(&[Option.Some(word("a")), Option.None, Option.Some(word("b"))]);
+    let miss = m.contains_key(&q);
+    io.print(f"nested {deep} {hit} {miss}\n");
+}

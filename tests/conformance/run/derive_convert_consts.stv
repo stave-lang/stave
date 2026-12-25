@@ -1,0 +1,71 @@
+import std.cmp;
+import std.clone;
+import std.hash;
+import std.convert;
+import std.debug;
+import std.vec;
+import std.string;
+
+enum Op { Add, Sub, Mul }
+impl cmp.Eq for Op {}
+impl clone.Clone for Op {}
+
+fn tag(k: u32) -> u8 {
+    return if k == 0 then b'a' else if k == 1 then b'\n' else b'z';
+}
+fn table() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 256 {
+        let b = i as% u8;
+        t[i] = if b >= b'a' && b <= b'z' then b - 32 else b;
+        i += 1;
+    }
+    return t;
+}
+const UP: [u8; 256] = table();
+const T0: u8 = tag(0);
+const M: u32 = Op.Mul as u32;
+static KEY: [u8; Op.Mul as usize + 2] = [b'k'; Op.Mul as usize + 2];
+
+struct Low { why: string.String, op: Op }
+impl clone.Clone for Low {}
+impl cmp.Eq for Low {}
+struct High { low: Low, depth: u32 }
+impl clone.Clone for High {}
+impl cmp.Eq for High {}
+impl convert.FromErr<Low> for High {
+    fn from_err(e: Low) -> Self {
+        return High.{ low: clone.Clone.clone(&e), depth: M };
+    }
+}
+fn low(b: bool) -> Result<u32, Low> {
+    if b { return Result.Err(Low.{ why: string.String.from_str("no"), op: Op.Sub }); }
+    return Result.Ok(4);
+}
+fn high(b: bool) -> Result<u32, High> {
+    let v = low(b)?;
+    return Result.Ok(v + 1);
+}
+fn count<T: cmp.Eq>(xs: &[T], x: &T) -> usize {
+    let mut n: usize = 0;
+    for y in xs { if y.eq(x) { n += 1; } }
+    return n;
+}
+fn main() {
+    debug.assert(UP[b'q' as usize] == b'Q' && UP[b'0' as usize] == b'0' && T0 == b'a' && KEY.len() == 4 && KEY[3] == b'k', "bytes in constants");
+    let v = u8x16.of(b'a', b'b', b'c', b'd', 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    debug.assert(v.extract::<2>() == b'c', "bytes as lanes");
+    let e = high(true);
+    let want = High.{ low: Low.{ why: string.String.from_str("no"), op: Op.Sub }, depth: 2 };
+    match &e {
+        Result.Err(h) => { debug.assert(h.eq(&want), "converted and compared"); }
+        Result.Ok(_) => { debug.assert(false, "an error"); }
+    }
+    debug.assert(high(false).unwrap() == 5, "ok");
+    let mut hs = vec.Vec::<High>.new();
+    hs.push(clone.Clone.clone(&want));
+    hs.push(want);
+    let hs2 = clone.Clone.clone(&hs);
+    debug.assert(count(hs2.as_slice(), &hs.as_slice()[0]) == 2, "derived impls in a generic fn");
+}

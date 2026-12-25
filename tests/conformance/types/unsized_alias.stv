@@ -1,0 +1,27 @@
+//~ CHECK-ONLY
+struct Pair<A, B> { a: A, b: B }
+struct Wrap<T> { v: T }
+struct Far<T> { p: *const T, n: u32 }
+struct Deep<T> { p: *const Wrap<T> }
+type Swap<A, B> = Pair<B, A>;
+type Twice<T> = Wrap<Wrap<T>>;
+type Same<T> = T;
+type Call<T> = fn(T) -> u32;
+type Point<T> = *const Wrap<T>;
+type Rows<T> = Wrap<[T]>; //~ ERROR E0221
+
+struct Held { q: Swap<Wrap<str>, u32> } //~ ERROR E0221
+
+fn swapped(x: &Swap<Wrap<str>, u32>) -> usize { return x.b.v.len(); } //~ ERROR E0221
+fn by_value(x: Swap<u32, Wrap<str>>) {} //~ ERROR E0221
+fn twice(x: &Twice<str>) {} //~ ERROR E0221
+fn second(x: &Swap<u32, str>) {} //~ ERROR E0221
+fn same(x: Same<str>) {} //~ ERROR E0221
+fn inside(x: &Wrap<Same<str>>) {} //~ ERROR E0221
+fn called(x: Call<str>) {} //~ ERROR E0221
+fn pointed(x: Point<str>) {} //~ ERROR E0221
+fn deep(x: &Deep<str>) {} //~ ERROR E0221
+fn reported_once(x: &Rows<u32>) {}
+fn fine(a: &Same<str>, b: &Far<str>, c: Point<u32>, d: &Swap<u32, u8>) {}
+
+fn main() {}

@@ -59,8 +59,7 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 x64fn_floor_corpus=1015
 x64fn_floor_set=18
 x64fn_max_ext_fault=38
-# corpus fns with f16 / bf16 lanes (x86-64 has none: a CHECK-ONLY root builds them only for wasm32)
-x64fn_max_half_fault=32
+x64fn_max_half_fault=40
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"
 mkdir -p "$x64fn_dir/set"

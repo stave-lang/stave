@@ -13,6 +13,14 @@ src/main.stv:32:5: error[E0907]: trait impl method `raw` cannot be `pub`
 src/main.stv:35:17: error[E1108]: first parameter of kernel `scale` must be the thread witness
   src/main.stv:35:17: not a thread witness
   fix: make the first parameter `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid)
+src/main.stv:62:8: error[E0221]: a parameter has the unsized type `[T]`
+  src/main.stv:62:8: `[T]` by value has no size known at compile time
+  fix: take it behind a reference: `&[T]`; to own the data use a `String` or a `vec.Vec<T>`
+  edit src/main.stv:62:8 (3 bytes): "&[T]"
+src/main.stv:63:8: error[E0221]: a parameter has the unsized type `[T align 16]`
+  src/main.stv:63:8: `[T align 16]` by value has no size known at compile time
+  fix: take it behind a reference: `&[T align 16]`; to own the data use a `String` or a `vec.Vec<T>`
+  edit src/main.stv:63:8 (12 bytes): "&[T align 16]"
 src/main.stv:74:12: error[E0101]: `{ N + 1` is not a type
   src/main.stv:74:12: expected a type here
   fix: name a struct, enum, type alias, generic parameter, or built-in type
@@ -24,9 +32,9 @@ src/main.stv:76:8: error[E0609]: `vec<f32, 8>` has no generic argument: write `f
   fix: write `f32x8`
   edit src/main.stv:76:8 (11 bytes): "f32x8"
 === conformance/dumps/dropped_item/input
-src/main.stv:8:9: error[E0004]: unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+src/main.stv:8:9: error[E0004]: unexpected =, expected one of: (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   src/main.stv:8:9: unexpected =
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
+  fix: write one of (, -, ByteLit, ByteStrLit, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
 === conformance/dumps/flow_forms/input
 src/main.stv:105:5: error[E0501]: cannot assign to `a`: it has a live `&` borrow
   src/main.stv:105:5: assign to here

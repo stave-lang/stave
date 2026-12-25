@@ -110,19 +110,16 @@ pub const T_INDEX: u8 = 14;
 pub const T_SLICE: u8 = 15;
 pub const T_OLD: u8 = 16;
 pub const T_TRY: u8 = 17;
+pub const TRY_VIEW: u8 = 1;
 pub const T_NEXT: u8 = 18;
 pub const T_DISPLAY: u8 = 19;
 pub const T_VEC_INDEX: u8 = 20;
 pub const T_VEC_SLICE: u8 = 21;
 pub const T_KERNEL_LAUNCH: u8 = 22;
 
-// Whether a step of kind k at a token of kind tx is one whose bindings `flat_bounds` checks at a
-// span of its own (its view rule, E0414, among them): a fn call or fn item value, a method call,
-// a trait method call, a variant by call, record literal, or name, a struct literal.
 pub fn view_step(k: u8, tx: u8) -> bool {
-    if k == T_FN || k == T_METHOD { return true; }
+    if k == T_FN || k == T_METHOD || k == T_VARIANT { return true; }
     if k == T_TRAIT { return tx == terminals.T_L_PAREN; }
-    if k == T_VARIANT { return tx == terminals.T_L_PAREN || tx == terminals.T_DOT_L_BRACE || tx == terminals.T_IDENT; }
     return k == T_STRUCT && tx == terminals.T_DOT_L_BRACE;
 }
 
@@ -210,51 +207,13 @@ pub const B_ERROR_UNK: u8 = 8;
 // counts such a body as checked when no error diagnostic lies in its source; every pass that
 // decides lowering reads `B_ERROR` alone.
 pub const B_HELD_ERR: u8 = 64;
-// With `B_ERROR_UNK`: a mark made at a form where a target row may have been left out (a `for`
-// loop whose `next` is not found, a `Display` hole or trait bound not decided, an alias past the
-// height limit, or a name resolution diagnostic in the body). Marks that only guard stage0
-// diagnostics (post-check `silent_scan`, `silent_adt_types`, E0207, `repeat_ends`, `contract_ends`,
-// `shift_ends`, pattern head lookup, and passes after the checker) leave the rows complete and
-// set no such bit.
 pub const B_ROWS_UNK: u8 = 32;
 
-// Why a check is open (`Facts.open_why`), one bit each, and the refusal each says: a method named
-// through its type made a value with a generic param not bound (`O_VALUE`); a method lookup, a
-// `for` loop's `next`, or an f-string hole's `fmt` this stage does not decide (`O_LOOKUP`: an impl
-// the `view` rule refuses whose bounds stage0 asks with views allowed inside them, or an answer
-// not given); a generic param bound to a type not decided where stage0 checks the `view` rule
-// (`O_VIEW_ARG`); a struct literal that leaves a field out whose type is not decided (`O_LITERAL`:
-// stage0's E0208 `missing-field` names it); a struct or enum named with generic arguments that
-// hold the error type, or a struct literal of the error type or under such a context
-// (`O_LITERAL_ARG`: stage0 keeps the arguments it has and types the fields or payloads in their
-// context, E0202 for a literal left without one); a shift whose amount names a const or static
-// this stage has no value of (`O_SHIFT`: stage0's E0205 reads that value).
-pub const O_VALUE: u8 = 1;
-pub const O_LOOKUP: u8 = 2;
-pub const O_VIEW_ARG: u8 = 4;
-pub const O_LITERAL: u8 = 8;
-pub const O_LITERAL_ARG: u8 = 16;
-pub const O_SHIFT: u8 = 64;
-pub const OPEN_REFUSAL: &str = "a method named through its type made a fn value with a generic parameter not bound, typed by stage0's checker as this stage does not";
-pub const LOOKUP_REFUSAL: &str = "a method lookup whose impls the `view` rule refuses, decided by stage0's checker as this stage does not";
-pub const VIEW_ARG_REFUSAL: &str = "a generic parameter without `view` bound to a type not decided, checked by stage0's `view` rule";
-pub const LITERAL_REFUSAL: &str = "a struct literal that leaves a field out, of a type stage0's checker decides as this stage does not";
-pub const LITERAL_ARG_REFUSAL: &str = "a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0's checker as this stage does not";
-pub const SHIFT_REFUSAL: &str = "a shift by a const or static whose value this stage does not evaluate, checked by stage0's shift rule";
+pub const OPEN_REFUSAL: &str = "a body whose types hold themselves by value or nest past the height limit, beside another error";
 
 // The bytes one value may take, and a fn's values together (E0911 `size`, `frame`).
 pub const MAX_VALUE_BYTES: u64 = 268435456;
 pub const MAX_FRAME_BYTES: u64 = 704643072;
-
-// The refusal of open reason bit o (`O_*`).
-pub fn open_refusal(o: u8) -> &str {
-    if o == O_LOOKUP { return LOOKUP_REFUSAL; }
-    if o == O_VIEW_ARG { return VIEW_ARG_REFUSAL; }
-    if o == O_LITERAL { return LITERAL_REFUSAL; }
-    if o == O_LITERAL_ARG { return LITERAL_ARG_REFUSAL; }
-    if o == O_SHIFT { return SHIFT_REFUSAL; }
-    return OPEN_REFUSAL;
-}
 
 pub struct Facts {
     pub org: usize,
@@ -292,7 +251,6 @@ pub struct Facts {
     // the checks (decl, pass) that left a value undecided where stage0 reports (`open`)
     pub op_d: vec.Vec<u32>,
     pub op_pass: vec.Vec<u32>,
-    pub op_why: vec.Vec<u8>,
     // after `finish`: the rows at token t are tok_lo[t]..tok_lo[t + 1], for every t up to the
     // last row's token (empty before `finish`)
     tok_lo: vec.Vec<u32>,
@@ -332,7 +290,6 @@ pub fn new(n: usize, nd: usize) -> Facts {
         su_rows: vec.Vec::<bool>.new(),
         op_d: vec.Vec::<u32>.new(),
         op_pass: vec.Vec::<u32>.new(),
-        op_why: vec.Vec::<u8>.new(),
         tok_lo: vec.Vec::<u32>.new(),
     };
 }
@@ -397,29 +354,17 @@ impl Facts {
     // Check pass `pass` of body d left a value undecided where stage0's checker reports a
     // diagnostic this stage does not word.
     pub fn open(&mut self, d: u32, pass: u32) {
-        self.open_why(d, pass, O_VALUE);
-    }
-
-    // As `open`, for reason `why` (`O_*`).
-    pub fn open_why(&mut self, d: u32, pass: u32, why: u8) {
         self.op_d.push(d);
         self.op_pass.push(pass);
-        self.op_why.push(why);
     }
 
     // Whether the last check (`last_pass`, per decl) of a body left such a value: the run's
     // diagnostics may be short of stage0's whatever else the body reports (`OPEN_REFUSAL`).
     pub fn any_open(&self, last_pass: &[u32]) -> bool {
-        return self.open_reasons(last_pass) != 0;
-    }
-
-    // The reasons (`O_*` bits) the last checks are open for.
-    pub fn open_reasons(&self, last_pass: &[u32]) -> u8 {
-        let mut o: u8 = 0;
         for i in 0..self.op_d.len() {
-            if self.op_pass.as_slice()[i] == last_pass[self.op_d.as_slice()[i] as usize] { o = o | self.op_why.as_slice()[i]; }
+            if self.op_pass.as_slice()[i] == last_pass[self.op_d.as_slice()[i] as usize] { return true; }
         }
-        return o;
+        return false;
     }
 
     pub fn silent(&mut self, d: u32, pass: u32) {
@@ -533,15 +478,25 @@ impl Facts {
             let d = self.d.as_slice()[r];
             let blo = if b == NONE then NONE else self.b_lo.as_slice()[d as usize] + b;
             if last != NONE && f.tok.as_slice()[last as usize] == tok && self.kind.as_slice()[r] != T_DISPLAY {
-                if self.same(r, &f, last as usize, blo) { continue; }
-                f.kind.as_mut_slice()[last as usize] = T_UNK;
-                continue;
+                let k = f.beside(last as usize, self.kind.as_slice()[r]);
+                if k != NONE {
+                    if !self.same(r, &f, k as usize, blo) { f.kind.as_mut_slice()[k as usize] = T_UNK; }
+                    continue;
+                }
             }
             last = f.target(tok, d, self.pass.as_slice()[r], self.kind.as_slice()[r], self.decl.as_slice()[r], self.idx.as_slice()[r], self.derefs.as_slice()[r] as u32, self.adj.as_slice()[r], blo, self.ty.as_slice()[r]);
             f.val.as_mut_slice()[last as usize] = self.val.as_slice()[r];
             f.meth.as_mut_slice()[last as usize] = self.meth.as_slice()[r];
         }
         self.swap_rows(&mut f);
+    }
+
+    fn beside(&self, last: usize, kind: u8) -> u32 {
+        let k = self.kind.as_slice();
+        let pair = (k[last] == T_TRY && kind == T_TRAIT) || (k[last] == T_TRAIT && kind == T_TRY);
+        if !pair { return last as% u32; }
+        if last == 0 || self.tok.as_slice()[last - 1] != self.tok.as_slice()[last] { return NONE; }
+        return if k[last - 1] == kind then (last - 1) as% u32 else last as% u32;
     }
 
     pub fn set_starts(&mut self, starts: vec.Vec<u32>) {
@@ -592,6 +547,17 @@ impl Facts {
     pub fn find(&self, tok: u32) -> u32 {
         let (lo, hi) = self.at(tok);
         return if hi == lo + 1 then lo as% u32 else NONE;
+    }
+
+    pub fn find_kind(&self, tok: u32, kind: u8) -> u32 {
+        let (lo, hi) = self.at(tok);
+        let mut r = NONE;
+        for k in lo..hi {
+            if self.kind.as_slice()[k] != kind { continue; }
+            if r != NONE { return NONE; }
+            r = k as% u32;
+        }
+        return r;
     }
 
     // Binding i of target row r (after `finish`) as a generic argument's three words (`types.GA_*`,

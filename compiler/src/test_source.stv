@@ -2,6 +2,7 @@ import files;
 import source;
 import test_kit;
 import std.debug;
+import std.idx;
 import std.string;
 import std.vec;
 
@@ -22,6 +23,29 @@ test fn files_are_read_in_order() {
     debug.assert(set.file(0).len() > 1000 && set.file(3).len() > 1000 && set.file(0).eq(set.file(4)) && !set.file(0).eq(set.file(3)), "each file has its own bytes");
     let one = source.read_all(&listed(&names[3..4], 1));
     debug.assert(one.file(0).eq(set.file(3)) && one.bytes.len() == set.file(3).len(), "one file");
+}
+
+fn line(file: u32, at: (u32, u32), head: (u32, u32), kw: u32) -> source.GenLine {
+    return source.GenLine.{ file: file, lo: at.0, hi: at.1, head: head.0, head_len: head.1, kw: kw, ty: at.0, what: 0 };
+}
+
+test fn an_offset_in_a_generated_line_is_at_its_impl() {
+    let mut set = source.empty();
+    debug.assert(set.gen.is_empty() && source.origin(&set, 0, 17) == 17 && set.files() == 0, "nothing is generated");
+    set.gen.push(line(1, (100, 150), (20, 8), 22));
+    set.gen.push(line(1, (151, 180), (60, 9), 60));
+    set.gen.push(line(3, (40, 70), (5, 4), 5));
+    set.gen.push_part(1, 110, 7, 1);
+    set.gen.push_part(1, 160, 8, 2);
+    let twin = set.gen.clone();
+    let at: [(u32, u32, u32); 17] = [(0, 120, 120), (1, 20, 20), (1, 99, 99), (1, 100, 20), (1, 107, 27), (1, 108, 22), (1, 149, 22), (1, 150, 150), (1, 151, 60), (1, 159, 68), (1, 160, 60), (1, 179, 60), (1, 180, 180), (2, 120, 120), (3, 39, 39), (3, 69, 5), (4, 40, 40)];
+    for k in 0..at.len() {
+        let (f, off, want) = at[k];
+        debug.assert(source.origin(&set, f, off) == want && twin.origin(f, off) == want, "a header is where it was written, a body at the keyword of the impl");
+    }
+    debug.assert(set.gen.row_at(1, 160) == 1 && set.gen.head_len.as_slice()[1] == 9 && !set.gen.is_empty(), "the row of the line");
+    debug.assert(set.gen.part_at(0, 109) == idx.NONE && set.gen.part_at(0, 110) == 0 && set.gen.part_at(0, 149) == 0, "the last part before an offset");
+    debug.assert(set.gen.part_at(1, 159) == idx.NONE && set.gen.part_at(1, 179) == 1 && set.gen.part_at(2, 69) == idx.NONE, "never the part of another line");
 }
 
 test fn cuts_cover_every_row_once() {

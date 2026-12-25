@@ -88,8 +88,10 @@ pub fn step_of(x: &cg_drops.In, st: &mut inst.St, tx: &Text, r: usize) -> Step {
         s.recv = true;
         a = call_answer(x, st, r, c, true);
     } else if k == tc_facts.T_TRAIT {
-        if paren { s.cover = cg_whole.COVER_ALL; }
-        s.site = cg_whole.callee_name(x.ix, tok);
+        if paren {
+            s.cover = cg_whole.COVER_ALL;
+            s.site = cg_whole.callee_name(x.ix, tok);
+        }
         a = trait_answer(x, st, r, c);
     } else if k == tc_facts.T_OP {
         s.recv = true;
@@ -202,6 +204,7 @@ pub struct Marks {
     pub unks: vec.Vec<u32>,
     pub fmts: vec.Vec<u32>,
     pub ifs: vec.Vec<u32>,
+    pub arrays: vec.Vec<u32>,
     pub binds: vec.Vec<u32>,
     pub casts: vec.Vec<u32>,
     pub chains: vec.Vec<u32>,
@@ -230,6 +233,7 @@ impl Marks {
             unks: vec.Vec::<u32>.new(),
             fmts: vec.Vec::<u32>.new(),
             ifs: vec.Vec::<u32>.new(),
+            arrays: vec.Vec::<u32>.new(),
             binds: vec.Vec::<u32>.new(),
             casts: vec.Vec::<u32>.new(),
             chains: vec.Vec::<u32>.new(),
@@ -242,6 +246,7 @@ impl Marks {
         self.unks.clear();
         self.fmts.clear();
         self.ifs.clear();
+        self.arrays.clear();
         self.binds.clear();
         self.casts.clear();
         self.chains.clear();
@@ -262,6 +267,7 @@ impl Marks {
                 let k = x.ix.tk(toks[i]);
                 if k == terminals.T_KW_FN { self.lits.push(r); }
                 if k == terminals.T_FMT_LIT { self.fmts.push(toks[i]); }
+                if k == terminals.T_L_BRACKET { self.arrays.push(r); }
             } else if m == M_CHAIN {
                 self.chains.push(r);
             } else if m == M_TYPE {
@@ -398,6 +404,9 @@ fn scan(s: &Src, fit: u8, w: &mut Lane, st: &mut inst.St, d: u32, rows: &[u32], 
     let mut done = true;
     w.marks.read(x, top - tree.size.as_slice()[top] as usize, top);
     w.ranges.live();
+    for i in 0..w.marks.arrays.len() {
+        w.ranges.kill_count(tree, x.t, 0, base, w.marks.arrays.as_slice()[i] as usize);
+    }
     for i in 0..w.marks.ifs.len() {
         let (v, a, z) = const_arm(x, st, base, w.marks.ifs.as_slice()[i] as usize, true);
         if v == ARM_DEAD { w.ranges.kill(0, a, z); }

@@ -1,0 +1,49 @@
+//~ CHECK-ONLY
+import std.debug;
+
+fn add(a: u8, b: u8) -> u8 { return a + b; }
+fn neg(a: i8) -> i8 { return -a; }
+fn div(a: i64, b: i64) -> i64 { return a / b; }
+fn rem(a: u32, b: u32) -> u32 { return a % b; }
+fn at(i: usize) -> u8 {
+    let a: [u8; 4] = [1, 2, 3, 4];
+    return a[i];
+}
+fn set(i: usize) -> u8 {
+    let mut a: [u8; 4] = [1, 2, 3, 4];
+    a[i] = 9;
+    return a[0];
+}
+fn shift(a: u32, n: u32) -> u32 { return a << n; }
+fn half(a: u32) -> u32 requires(a % 2 == 0) { return a / 2; }
+fn said(a: u32) -> u32 {
+    debug.assert(a > 10, "more than ten");
+    return a;
+}
+fn outer(a: u32) -> u32 { return half(a) + 1; }
+fn range(a: u32) -> u32 { return a.clamp(5, 3); }
+fn size(a: i32) -> i32 { return a.abs(); }
+
+const A: u8 = add(200, 100); //~ ERROR E0904
+const B: i8 = neg(-128); //~ ERROR E0904
+const C: i64 = div(-9223372036854775808, -1); //~ ERROR E0904
+const D: i64 = div(1, 0); //~ ERROR E0904
+const E: u32 = rem(1, 0); //~ ERROR E0904
+const F: u8 = at(4); //~ ERROR E0904
+const G: u8 = set(5); //~ ERROR E0904
+const I: u32 = shift(1, 32); //~ ERROR E0904
+const J: u32 = half(3); //~ ERROR E0904
+const K: u32 = said(3); //~ ERROR E0904
+const L: u32 = outer(5); //~ ERROR E0904
+const M: u32 = range(1); //~ ERROR E0904
+const N: i32 = size(-2147483648); //~ ERROR E0904
+static O: u8 = add(255, 1); //~ ERROR E0904
+const AFTER: u32 = L + 1;
+const FINE: u8 = add(1, 2);
+
+fn body() -> usize {
+    let a = [0u8; at(9) as usize]; //~ ERROR E0904
+    return a.len();
+}
+
+fn main() {}

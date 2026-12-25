@@ -1,0 +1,1517 @@
+import ast;
+import generated.node_kinds;
+import generated.terminals;
+import lex;
+import ir.types;
+import ir.umap;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_MUL: u8 = node_kinds.KIND_MUL;
+const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
+const K_BIT_AND: u8 = node_kinds.KIND_BIT_AND;
+const K_BIT_OR: u8 = node_kinds.KIND_BIT_OR;
+const K_BIT_XOR: u8 = node_kinds.KIND_BIT_XOR;
+const K_AND: u8 = node_kinds.KIND_AND_EXPR;
+const K_OR: u8 = node_kinds.KIND_OR_EXPR;
+const K_CMP: u8 = node_kinds.KIND_CMP_EXPR;
+const K_IF: u8 = node_kinds.KIND_IF_EXPR;
+const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_CAST: u8 = node_kinds.KIND_CAST;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+
+pub const CELL_LIMIT: u32 = 1 << 20;
+pub const FRAME_LIMIT: u32 = 1024;
+pub const ITEM_STEPS: u64 = 1 << 24;
+pub const BODY_STEPS: u64 = 1 << 20;
+pub const TOTAL_STEPS: u64 = 1 << 28;
+
+pub const KONST: u32 = 0x8000_0000;
+
+pub const W_BOOL: u8 = 1;
+pub const W_CHAR: u8 = 96;
+pub const W_SIGNED: u8 = 128;
+
+pub const FM_NONE: u8 = 0;
+pub const FM_FLOAT: u8 = 1;
+pub const FM_REF: u8 = 2;
+pub const FM_SLICE: u8 = 3;
+pub const FM_PTR: u8 = 4;
+pub const FM_STRUCT: u8 = 5;
+pub const FM_ENUM: u8 = 6;
+pub const FM_TUPLE: u8 = 7;
+pub const FM_VECTOR: u8 = 8;
+pub const FM_MATCH: u8 = 9;
+pub const FM_QUESTION: u8 = 10;
+pub const FM_FSTRING: u8 = 11;
+pub const FM_CLOSURE: u8 = 12;
+pub const FM_FN_VALUE: u8 = 13;
+pub const FM_METHOD: u8 = 14;
+pub const FM_UNSAFE: u8 = 15;
+pub const FM_STATIC: u8 = 16;
+pub const FM_SCOPE: u8 = 17;
+pub const FM_FOR: u8 = 18;
+pub const FM_PATTERN: u8 = 19;
+pub const FM_EXTERN: u8 = 20;
+pub const FM_GENERIC: u8 = 21;
+pub const FM_REC: u8 = 22;
+pub const FM_ENSURES: u8 = 23;
+pub const FM_DISPATCH: u8 = 24;
+pub const FM_INTRINSIC: u8 = 25;
+pub const FM_TYPE: u8 = 26;
+pub const FM_CELLS: u8 = 27;
+pub const FM_CALLEE: u8 = 28;
+pub const FM_NEVER: u8 = 29;
+pub const FM_KERNEL: u8 = 30;
+pub const FM_RANGE: u8 = 31;
+
+pub const TR_OVERFLOW: u8 = 1;
+pub const TR_BOUNDS: u8 = 2;
+pub const TR_DIV_ZERO: u8 = 3;
+pub const TR_ASSERT: u8 = 4;
+pub const TR_CONTRACT: u8 = 5;
+pub const TR_NO_RETURN: u8 = 6;
+
+pub const OP_BIN: u8 = 1;
+pub const OP_BOOL: u8 = 2;
+pub const OP_CMP: u8 = 3;
+pub const OP_NEG: u8 = 4;
+pub const OP_NOT: u8 = 5;
+pub const OP_INV: u8 = 6;
+pub const OP_CAST: u8 = 7;
+pub const OP_MOV: u8 = 8;
+pub const OP_COPY: u8 = 9;
+pub const OP_FILL: u8 = 10;
+pub const OP_INDEX: u8 = 11;
+pub const OP_LOAD: u8 = 12;
+pub const OP_STORE: u8 = 13;
+pub const OP_JUMP: u8 = 14;
+pub const OP_JUMP_IF: u8 = 15;
+pub const OP_JUMP_NOT: u8 = 16;
+pub const OP_CALL: u8 = 17;
+pub const OP_RETURN: u8 = 18;
+pub const OP_GUARD: u8 = 19;
+pub const OP_NEXT: u8 = 20;
+pub const OP_METHOD: u8 = 21;
+
+pub const ME_POPCOUNT: u8 = 1;
+pub const ME_CLZ: u8 = 2;
+pub const ME_CTZ: u8 = 3;
+pub const ME_MUL_HI: u8 = 4;
+pub const ME_MIN: u8 = 5;
+pub const ME_MAX: u8 = 6;
+pub const ME_ABS: u8 = 7;
+pub const ME_CLAMP: u8 = 8;
+pub const ME_DIV_CEIL: u8 = 9;
+pub const ME_ROTL: u8 = 10;
+pub const ME_ROTR: u8 = 11;
+pub const ME_BSWAP: u8 = 12;
+pub const ME_REVERSE_BITS: u8 = 13;
+pub const ME_CLMUL: u8 = 14;
+pub const ME_CLMUL_HI: u8 = 15;
+
+pub const ST_KNOWN: u8 = 1;
+pub const ST_NODE: u8 = 2;
+pub const ST_INDEX: u8 = 4;
+pub const ST_LOCAL: u8 = 8;
+pub const ST_CALL: u8 = 9;
+pub const ST_METHOD: u8 = 10;
+pub const ST_LEN: u8 = 11;
+pub const ST_ASSERT: u8 = 12;
+
+pub const NO_TY: u64 = 0xffff_ffff_ffff_ffff;
+
+pub const ASK_DONE: u8 = 0;
+pub const ASK_EXPR: u8 = 1;
+pub const ASK_RANGE: u8 = 2;
+pub const ASK_TYPE: u8 = 3;
+pub const ASK_OUT: u8 = 4;
+
+pub const FS_NEW: u8 = 0;
+pub const FS_SIGNED: u8 = 1;
+pub const FS_READY: u8 = 2;
+pub const FS_OUT: u8 = 3;
+
+pub struct Op {
+    pub op: u8,
+    pub t: u8,
+    pub w: u8,
+    pub s: u8,
+    pub d: u32,
+    pub a: u32,
+    pub b: u32,
+    pub n: u32,
+    pub m: u32,
+    pub row: u32,
+    pub ty: u32,
+}
+
+impl Copy for Op {}
+
+pub struct FnRow {
+    pub decl: u32,
+    pub it: u32,
+    pub node: u32,
+    pub state: u8,
+    pub form: u8,
+    pub at: u32,
+    pub next: u32,
+    pub failed: bool,
+    pub closed: bool,
+    pub ran: bool,
+    pub plo: u32,
+    pub pn: u32,
+    pub ret_ty: u32,
+    pub nargs: u32,
+    pub nret: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub frame: u32,
+    pub clo: u32,
+    pub chi: u32,
+    pub slo: u32,
+    pub shi: u32,
+}
+
+impl Copy for FnRow {}
+
+pub struct Store {
+    at: umap.Map,
+    pub fns: vec.Vec<FnRow>,
+    pub ptys: vec.Vec<u32>,
+    pub ops: vec.Vec<Op>,
+    pub k: vec.Vec<u64>,
+    pub calls: vec.Vec<u32>,
+    pub call_row: vec.Vec<u32>,
+    pub seen_row: vec.Vec<u32>,
+    pub seen_ty: vec.Vec<u32>,
+    konst: umap.Map,
+}
+
+pub struct Mark {
+    ops: usize,
+    calls: usize,
+    seen: usize,
+}
+
+impl Store {
+    pub fn new() -> Store {
+        return Store.{ at: umap.Map.new(), fns: vec.Vec::<FnRow>.new(), ptys: vec.Vec::<u32>.new(), ops: vec.Vec::<Op>.new(), k: vec.Vec::<u64>.new(), calls: vec.Vec::<u32>.new(), call_row: vec.Vec::<u32>.new(), seen_row: vec.Vec::<u32>.new(), seen_ty: vec.Vec::<u32>.new(), konst: umap.Map.new() };
+    }
+
+    pub fn find(&self, decl: u32) -> u32 {
+        return self.at.get(decl as u64);
+    }
+
+    pub fn add(&mut self, decl: u32, it: u32, node: u32) -> u32 {
+        let f = self.fns.len() as% u32;
+        self.at.set(decl as u64, f);
+        self.fns.push(FnRow.{ decl: decl, it: it, node: node, state: FS_NEW, form: FM_NONE, at: NONE, next: NONE, failed: false, closed: false, ran: false, plo: 0, pn: 0, ret_ty: NONE, nargs: 0, nret: 0, lo: 0, hi: 0, frame: 0, clo: 0, chi: 0, slo: 0, shi: 0 });
+        return f;
+    }
+
+    pub fn refuse(&mut self, f: u32, form: u8, at: u32) {
+        let r = &mut self.fns.as_mut_slice()[f as usize];
+        r.state = FS_OUT;
+        r.form = form;
+        r.at = at;
+    }
+
+    pub fn mark(&self) -> Mark {
+        return Mark.{ ops: self.ops.len(), calls: self.calls.len(), seen: self.seen_row.len() };
+    }
+
+    pub fn end_fn(&mut self, f: u32, m: &Mark, frame: u32) {
+        let r = &mut self.fns.as_mut_slice()[f as usize];
+        r.lo = m.ops as% u32;
+        r.hi = self.ops.len() as% u32;
+        r.clo = m.calls as% u32;
+        r.chi = self.calls.len() as% u32;
+        r.slo = m.seen as% u32;
+        r.shi = self.seen_row.len() as% u32;
+        r.frame = if frame < r.nret then r.nret else if frame < r.nargs then r.nargs else frame;
+        r.state = FS_READY;
+    }
+
+    pub fn fn_at(&self, op: u32) -> FnRow {
+        let mut k: usize = 0;
+        for i in 0..self.fns.len() {
+            let r = self.fns.as_slice()[i];
+            if r.state == FS_READY && op >= r.lo && op < r.hi { k = i; }
+        }
+        return self.fns.as_slice()[k];
+    }
+
+    pub fn rewind(&mut self, m: &Mark) {
+        self.ops.truncate(m.ops);
+        self.calls.truncate(m.calls);
+        self.call_row.truncate(m.calls);
+        self.seen_row.truncate(m.seen);
+        self.seen_ty.truncate(m.seen);
+    }
+
+    pub fn konst_at(&self, decl: u32) -> u32 {
+        return self.konst.get(decl as u64);
+    }
+
+    pub fn keep_konst(&mut self, decl: u32, at: u32) {
+        self.konst.set(decl as u64, at);
+    }
+
+    fn word(&mut self, v: u64) -> u32 {
+        self.k.push(v);
+        return KONST | (self.k.len() - 1) as% u32;
+    }
+
+    pub fn open_chain(&self, f: u32) -> vec.Vec<u32> {
+        let n = self.fns.len();
+        let mut prev = col.filled(n, NONE);
+        let mut q = vec.Vec::<u32>.new();
+        q.push(f);
+        prev.as_mut_slice()[f as usize] = f;
+        let mut at: usize = 0;
+        let mut hit = NONE;
+        while at < q.len() && hit == NONE {
+            let g = q.as_slice()[at] as usize;
+            at = at + 1;
+            let r = self.fns.as_slice()[g];
+            if r.state != FS_READY {
+                hit = g as% u32;
+                break;
+            }
+            for c in r.clo as usize..r.chi as usize {
+                let to = self.calls.as_slice()[c];
+                if prev.as_slice()[to as usize] == NONE {
+                    prev.as_mut_slice()[to as usize] = g as% u32;
+                    q.push(to);
+                }
+            }
+        }
+        let mut out = vec.Vec::<u32>.new();
+        if hit == NONE { return out; }
+        while hit != f {
+            out.push(hit);
+            hit = prev.as_slice()[hit as usize];
+        }
+        out.push(f);
+        let k = out.len();
+        for i in 0..k / 2 {
+            out.swap(i, k - 1 - i);
+        }
+        return out;
+    }
+
+    pub fn cycle_from(&self, f: u32) -> u32 {
+        let mut seen = umap.Map.new();
+        let mut path = vec.Vec::<u32>.new();
+        let mut edge = vec.Vec::<u32>.new();
+        path.push(f);
+        edge.push(self.fns.as_slice()[f as usize].clo);
+        seen.set(f as u64, 1);
+        while path.len() > 0 {
+            let top = path.len() - 1;
+            let g = path.as_slice()[top];
+            let e = edge.as_slice()[top];
+            if e >= self.fns.as_slice()[g as usize].chi {
+                seen.set(g as u64, 2);
+                path.truncate(top);
+                edge.truncate(top);
+                continue;
+            }
+            edge.as_mut_slice()[top] = e + 1;
+            let to = self.calls.as_slice()[e as usize];
+            let was = seen.get(to as u64);
+            if was == 1 { return to; }
+            if was != NONE { continue; }
+            seen.set(to as u64, 1);
+            path.push(to);
+            edge.push(self.fns.as_slice()[to as usize].clo);
+        }
+        return NONE;
+    }
+
+    pub fn row_of_call(&self, f: u32, to: u32) -> u32 {
+        let r = self.fns.as_slice()[f as usize];
+        for c in r.clo as usize..r.chi as usize {
+            if self.calls.as_slice()[c] == to { return self.call_row.as_slice()[c]; }
+        }
+        return NONE;
+    }
+
+    pub fn close(&mut self, f: u32) {
+        let mut q = vec.Vec::<u32>.new();
+        q.push(f);
+        let mut at: usize = 0;
+        while at < q.len() {
+            let g = q.as_slice()[at] as usize;
+            at = at + 1;
+            if self.fns.as_slice()[g].closed { continue; }
+            self.fns.as_mut_slice()[g].closed = true;
+            let r = self.fns.as_slice()[g];
+            for c in r.clo as usize..r.chi as usize {
+                q.push(self.calls.as_slice()[c]);
+            }
+        }
+    }
+}
+
+pub fn form_text(form: u8) -> &str {
+    if form == FM_FLOAT { return "a float"; }
+    if form == FM_REF { return "a reference"; }
+    if form == FM_SLICE { return "a slice or `str`"; }
+    if form == FM_PTR { return "a raw pointer"; }
+    if form == FM_STRUCT { return "a struct"; }
+    if form == FM_ENUM { return "an enum"; }
+    if form == FM_TUPLE { return "a tuple"; }
+    if form == FM_VECTOR { return "a vector"; }
+    if form == FM_MATCH { return "a `match`"; }
+    if form == FM_QUESTION { return "a `?`"; }
+    if form == FM_FSTRING { return "an f-string"; }
+    if form == FM_CLOSURE { return "a closure"; }
+    if form == FM_FN_VALUE { return "a fn value"; }
+    if form == FM_METHOD { return "a method call"; }
+    if form == FM_UNSAFE { return "an `unsafe` block"; }
+    if form == FM_STATIC { return "a `static`"; }
+    if form == FM_SCOPE { return "a `scope` or `spawn`"; }
+    if form == FM_FOR { return "a `for` over something other than an integer range"; }
+    if form == FM_PATTERN { return "a `let` pattern"; }
+    if form == FM_EXTERN { return "an `extern` signature"; }
+    if form == FM_GENERIC { return "generic parameters"; }
+    if form == FM_REC { return "the word `rec`"; }
+    if form == FM_ENSURES { return "an `ensures` clause"; }
+    if form == FM_DISPATCH { return "a `dispatch` table"; }
+    if form == FM_INTRINSIC { return "an intrinsic"; }
+    if form == FM_NEVER { return "the return type `never`"; }
+    if form == FM_KERNEL { return "the word `kernel`"; }
+    if form == FM_RANGE { return "a range outside the head of a `for`"; }
+    return "an expression whose type a const-expr cannot tell";
+}
+
+pub fn trap_text(trap: u8) -> &str {
+    if trap == TR_OVERFLOW { return "Overflow"; }
+    if trap == TR_BOUNDS { return "Bounds"; }
+    if trap == TR_DIV_ZERO { return "DivByZero"; }
+    if trap == TR_ASSERT { return "Assert"; }
+    return "Contract";
+}
+
+pub fn type_word(tab: &types.Table, t: u32) -> u8 {
+    let tag = tab.tag_of(t);
+    if tag == types.TK_BOOL { return W_BOOL; }
+    if tag == types.TK_CHAR { return W_CHAR; }
+    let b = tab.int_bits(t) as% u8;
+    return if tab.is_signed(t) then b | W_SIGNED else b;
+}
+
+fn form_of_type(tab: &types.Table, t: u32) -> u8 {
+    let tag = tab.tag_of(t);
+    if tag == types.TK_FLOAT { return FM_FLOAT; }
+    if tag == types.TK_REF {
+        let to = tab.b_of(t);
+        return if to != types.ERR && (tab.tag_of(to) == types.TK_STR || tab.tag_of(to) == types.TK_SLICE) then FM_SLICE else FM_REF;
+    }
+    if tag == types.TK_STR || tag == types.TK_SLICE { return FM_SLICE; }
+    if tag == types.TK_PTR { return FM_PTR; }
+    if tag == types.TK_ADT { return FM_STRUCT; }
+    if tag == types.TK_TUPLE { return FM_TUPLE; }
+    if tag == types.TK_FN { return FM_FN_VALUE; }
+    if tag == types.TK_NEVER { return FM_NEVER; }
+    if tag == types.TK_VECTOR || tag == types.TK_MASK { return FM_VECTOR; }
+    return FM_TYPE;
+}
+
+pub fn cells_of(tab: &types.Table, ty: u32) -> (u8, u32) {
+    let mut n: u64 = 1;
+    let mut t = ty;
+    loop {
+        if t == NONE || t == types.ERR { return (FM_TYPE, 0); }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return (FM_NONE, n as% u32); }
+        if tag == types.TK_TUPLE && tab.x(t).len() == 0 { return (FM_NONE, 0); }
+        if tag != types.TK_ARRAY { return (form_of_type(tab, t), 0); }
+        let (known, len) = array_len(tab, t);
+        if !known { return (FM_TYPE, 0); }
+        if len > CELL_LIMIT as u64 { return (FM_CELLS, 0); }
+        n = n * len;
+        if n > CELL_LIMIT as u64 { return (FM_CELLS, 0); }
+        t = tab.a_of(t);
+    }
+}
+
+pub fn array_len(tab: &types.Table, t: u32) -> (bool, u64) {
+    let xs = tab.x(t);
+    if xs.len() < 3 || xs[0] != types.GA_VALUE { return (false, 0); }
+    return (true, ((xs[1] as u64) << 32) | xs[2] as u64);
+}
+
+pub fn compound_op(op: u8) -> u8 {
+    if op == terminals.T_PLUS_EQ { return terminals.T_PLUS; }
+    if op == terminals.T_MINUS_EQ { return terminals.T_MINUS; }
+    if op == terminals.T_STAR_EQ { return terminals.T_STAR; }
+    if op == terminals.T_SLASH_EQ { return terminals.T_SLASH; }
+    if op == terminals.T_PERCENT_EQ { return terminals.T_PERCENT; }
+    if op == terminals.T_PLUS_PERCENT_EQ { return terminals.T_PLUS_PERCENT; }
+    if op == terminals.T_MINUS_PERCENT_EQ { return terminals.T_MINUS_PERCENT; }
+    if op == terminals.T_STAR_PERCENT_EQ { return terminals.T_STAR_PERCENT; }
+    if op == terminals.T_PLUS_PIPE_EQ { return terminals.T_PLUS_PIPE; }
+    if op == terminals.T_MINUS_PIPE_EQ { return terminals.T_MINUS_PIPE; }
+    if op == terminals.T_STAR_PIPE_EQ { return terminals.T_STAR_PIPE; }
+    if op == terminals.T_AMP_EQ { return terminals.T_AMP; }
+    if op == terminals.T_PIPE_EQ { return terminals.T_PIPE; }
+    if op == terminals.T_CARET_EQ { return terminals.T_CARET; }
+    if op == terminals.T_LT_LT_EQ { return terminals.T_LT_LT; }
+    if op == terminals.T_GT_GT_EQ { return terminals.T_GT_GT; }
+    if op == terminals.T_LT_LT_PERCENT_EQ { return terminals.T_LT_LT_PERCENT; }
+    if op == terminals.T_GT_GT_PERCENT_EQ { return terminals.T_GT_GT_PERCENT; }
+    return 0;
+}
+
+pub fn is_binary(op: u8, bit: bool) -> bool {
+    if op == terminals.T_AMP || op == terminals.T_PIPE || op == terminals.T_CARET { return true; }
+    if bit { return false; }
+    return op == terminals.T_PLUS || op == terminals.T_MINUS || op == terminals.T_STAR || op == terminals.T_SLASH || op == terminals.T_PERCENT || op == terminals.T_PLUS_PERCENT || op == terminals.T_MINUS_PERCENT || op == terminals.T_STAR_PERCENT || op == terminals.T_PLUS_PIPE || op == terminals.T_MINUS_PIPE || op == terminals.T_STAR_PIPE || op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT_PERCENT;
+}
+
+pub view struct In {
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub tab: &types.Table,
+}
+
+pub view struct Typed {
+    pub lo: usize,
+    pub nty: &[u64],
+    pub lit: &[u8],
+    pub form: &[u8],
+    pub aux: &[u64],
+    pub cast_to: &[u32],
+    pub s_kind: &[u8],
+    pub s_a: &[u32],
+    pub s_b: &[u32],
+    pub s_c: &[u32],
+    pub s_cty: &[u32],
+    pub s_kids: &[u32],
+}
+
+const F_STEPS: u8 = 1;
+
+pub const LIT_NONE: u8 = 0;
+pub const LIT_FLOAT: u8 = 3;
+pub const LIT_BAD: u8 = 4;
+
+struct Val {
+    base: u32,
+    off: u32,
+    ty: u32,
+    n: u32,
+}
+
+impl Copy for Val {}
+
+struct Frame {
+    kind: u8,
+    node: u32,
+    ph: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    top: u32,
+}
+
+impl Copy for Frame {}
+
+const SF_FN: u8 = 1;
+const SF_BLOCK: u8 = 2;
+const SF_IF: u8 = 3;
+const SF_WHILE: u8 = 4;
+const SF_LOOP: u8 = 5;
+const SF_FOR: u8 = 6;
+const SF_LET: u8 = 7;
+const SF_RETURN: u8 = 8;
+const SF_EXPR: u8 = 9;
+
+struct Part {
+    row: u32,
+    ph: u32,
+    sub: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    dst: u32,
+    top: u32,
+}
+
+impl Copy for Part {}
+
+impl Copy for Mark {}
+
+pub struct Walk {
+    base: usize,
+    lo: usize,
+    slot: vec.Vec<u32>,
+    lty: vec.Vec<u32>,
+    top: u32,
+    high: u32,
+    fr: vec.Vec<Frame>,
+    ps: vec.Vec<Part>,
+    vs: vec.Vec<Val>,
+    label: usize,
+    ret_ty: u32,
+    pub asked: u8,
+    pub node: u32,
+    pub want: u32,
+    pub got: u32,
+    pub form: u8,
+    pub at: u32,
+    pub next: u32,
+}
+
+pub fn is_chain(k: u8) -> bool {
+    return k == K_ADD || k == K_MUL || k == K_SHIFT || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR;
+}
+
+pub fn tk(t: &lex.Tokens, tok: u32) -> u8 {
+    let k = t.kind.as_slice();
+    let i = tok as usize;
+    return if i < k.len() then k[i] else 0xffu8;
+}
+
+fn is_type(k: u8) -> bool {
+    return k == node_kinds.KIND_TYPE;
+}
+
+fn op_of(op: u8, row: u32, ty: u32) -> Op {
+    return Op.{ op: op, t: 0, w: 0, s: 0, d: 0, a: 0, b: NONE, n: 1, m: 1, row: row, ty: ty };
+}
+
+impl Walk {
+    pub fn new(base: usize, node: usize, size: usize, ret_ty: u32) -> Walk {
+        let mut w = Walk.{ base: base, lo: node - size, slot: col.filled(size + 1, NONE), lty: col.filled(size + 1, NONE), top: 0, high: 0, fr: vec.Vec::<Frame>.new(), ps: vec.Vec::<Part>.new(), vs: vec.Vec::<Val>.new(), label: 0, ret_ty: ret_ty, asked: ASK_DONE, node: NONE, want: NONE, got: NONE, form: FM_NONE, at: NONE, next: NONE };
+        w.push(SF_FN, node as% u32);
+        return w;
+    }
+
+    pub fn local(&self, rel: u32) -> u32 {
+        let g = self.base + rel as usize;
+        if g < self.lo || g - self.lo >= self.lty.len() { return NONE; }
+        return self.lty.as_slice()[g - self.lo];
+    }
+
+    pub fn param(&mut self, node: usize, ty: u32, n: u32) {
+        let s = self.alloc(n);
+        self.bind(node, ty, s);
+        self.fr.as_mut_slice()[0].top = self.top;
+    }
+
+    pub fn stop(&mut self, form: u8, at: u32, next: u32) {
+        self.form = form;
+        self.at = at;
+        self.next = next;
+    }
+
+    pub fn frame(&self) -> u32 {
+        return self.high;
+    }
+
+    fn bind(&mut self, node: usize, ty: u32, s: u32) {
+        self.slot.as_mut_slice()[node - self.lo] = s;
+        self.lty.as_mut_slice()[node - self.lo] = ty;
+    }
+
+    fn push(&mut self, kind: u8, node: u32) {
+        self.fr.push(Frame.{ kind: kind, node: node, ph: 0, a: NONE, b: NONE, c: NONE, top: self.top });
+    }
+
+    fn alloc(&mut self, n: u32) -> u32 {
+        let s = self.top;
+        if s <= CELL_LIMIT { self.top = s + n; }
+        if self.top > self.high { self.high = self.top; }
+        return s;
+    }
+
+    fn out(&mut self, form: u8, at: usize) -> bool {
+        self.form = form;
+        self.at = at as% u32;
+        return false;
+    }
+
+    fn here(&mut self, st: &Store) -> u32 {
+        self.label = st.ops.len();
+        return self.label as% u32;
+    }
+
+    fn patch(&mut self, st: &mut Store, chain: u32) {
+        let to = self.here(st);
+        let mut c = chain;
+        while c != NONE {
+            let next = st.ops.as_slice()[c as usize].d;
+            st.ops.as_mut_slice()[c as usize].d = to;
+            c = next;
+        }
+    }
+
+    fn jump(&mut self, st: &mut Store, op: u8, a: u32, chain: u32, row: u32) -> u32 {
+        let mut o = op_of(op, row, NONE);
+        o.a = a;
+        o.d = chain;
+        st.ops.push(o);
+        return (st.ops.len() - 1) as% u32;
+    }
+
+    fn store_to(&mut self, st: &mut Store, slot: u32, v: Val, row: u32) {
+        if v.n == 0 || (v.off == NONE && v.base == slot) { return; }
+        let len = st.ops.len();
+        if v.off == NONE && v.base & KONST == 0 && len > 0 && self.label != len {
+            let p = st.ops.as_slice()[len - 1];
+            let one = v.n == 1 && (p.op == OP_BIN || p.op == OP_BOOL || p.op == OP_CMP || p.op == OP_NEG || p.op == OP_NOT || p.op == OP_INV || p.op == OP_CAST || p.op == OP_MOV || p.op == OP_METHOD || (p.op == OP_LOAD && p.n == 1));
+            let many = (p.op == OP_FILL && p.n * p.m == v.n) || ((p.op == OP_COPY || p.op == OP_LOAD) && p.n == v.n);
+            if p.d == v.base && v.base >= self.floor() && (one || many) {
+                st.ops.as_mut_slice()[len - 1].d = slot;
+                return;
+            }
+        }
+        let mut o = op_of(if v.off != NONE then OP_LOAD else if v.n == 1 then OP_MOV else OP_COPY, row, v.ty);
+        o.d = slot;
+        o.a = v.base;
+        o.b = v.off;
+        o.n = v.n;
+        st.ops.push(o);
+    }
+
+    fn floor(&self) -> u32 {
+        let n = self.fr.len();
+        return if n == 0 then 0 else self.fr.as_slice()[n - 1].top;
+    }
+
+    fn flat(&mut self, st: &mut Store, v: Val, row: u32) -> u32 {
+        if v.off == NONE { return v.base; }
+        let s = self.alloc(v.n);
+        self.store_to(st, s, v, row);
+        return s;
+    }
+
+    fn pop(&mut self) -> Val {
+        return match self.vs.pop() {
+            Option.Some(v) => v,
+            Option.None => Val.{ base: 0, off: NONE, ty: types.ERR, n: 0 },
+        };
+    }
+
+    fn put(&mut self, tab: &types.Table, base: u32, off: u32, ty: u32, row: usize) -> bool {
+        let (form, n) = cells_of(tab, ty);
+        if form != FM_NONE { return self.out(form, row); }
+        self.vs.push(Val.{ base: base, off: off, ty: ty, n: n });
+        return true;
+    }
+
+    fn ask(&mut self, node: u32, want: u32) -> u8 {
+        self.node = node;
+        self.want = want;
+        return ASK_EXPR;
+    }
+
+    fn ask_type(&mut self, node: u32) -> u8 {
+        self.node = node;
+        self.want = NONE;
+        return ASK_TYPE;
+    }
+
+    pub fn advance(&mut self, st: &mut Store, x: &In) -> u8 {
+        loop {
+            let n = self.fr.len();
+            if n == 0 {
+                self.asked = ASK_DONE;
+                return ASK_DONE;
+            }
+            let f = self.fr.as_slice()[n - 1];
+            let r = if f.kind == SF_FN then self.step_fn(st, x, f, n - 1) else if f.kind == SF_BLOCK then self.step_block(x, f, n - 1) else if f.kind == SF_LET then self.step_let(st, x, f, n - 1) else if f.kind == SF_EXPR then self.step_expr(st, x, f, n - 1) else if f.kind == SF_RETURN then self.step_return(st, x, f, n - 1) else if f.kind == SF_IF then self.step_if(st, x, f, n - 1) else if f.kind == SF_FOR then self.step_for(st, x, f, n - 1) else self.step_loop(st, x, f, n - 1);
+            if r == ASK_DONE { continue; }
+            self.asked = r;
+            return r;
+        }
+    }
+
+    fn leave(&mut self, top: u32) {
+        let _ = self.fr.pop();
+        self.top = top;
+    }
+
+    fn step_fn(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        if f.a != NONE {
+            let v = self.pop();
+            let mut o = op_of(OP_GUARD, f.a, v.ty);
+            o.t = TR_CONTRACT;
+            o.a = self.flat(st, v, f.a);
+            st.ops.push(o);
+            self.top = f.top;
+            self.fr.as_mut_slice()[at].a = NONE;
+            return ASK_DONE;
+        }
+        let i = f.ph as usize;
+        if i >= ks.len() {
+            let unit = x.tab.tag_of(self.ret_ty) == types.TK_TUPLE;
+            let mut o = op_of(if unit then OP_RETURN else OP_GUARD, f.node, self.ret_ty);
+            o.t = TR_NO_RETURN;
+            o.n = 0;
+            if !unit { o.a = st.word(0); }
+            st.ops.push(o);
+            self.leave(f.top);
+            return ASK_DONE;
+        }
+        self.fr.as_mut_slice()[at].ph = f.ph + 1;
+        let c = self.base + ks[i] as usize;
+        let k = x.tree.kind.as_slice()[c];
+        if k == node_kinds.KIND_REQUIRES {
+            let e = (self.base + x.tree.kids.row(c)[0] as usize) as% u32;
+            self.fr.as_mut_slice()[at].a = e;
+            return self.ask(e, NONE);
+        }
+        if k == K_BLOCK { self.push(SF_BLOCK, c as% u32); }
+        return ASK_DONE;
+    }
+
+    fn step_block(&mut self, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        let i = f.ph as usize;
+        if i >= ks.len() {
+            self.leave(f.top);
+            return ASK_DONE;
+        }
+        self.fr.as_mut_slice()[at].ph = f.ph + 1;
+        let s = self.base + ks[i] as usize;
+        let a = x.tree.tok.as_slice()[s];
+        let w = tk(x.t, a);
+        let sk = x.tree.kids.row(s);
+        let c = if sk.len() > 0 then self.base + sk[0] as usize else s;
+        let ck = x.tree.kind.as_slice()[c];
+        if w == terminals.T_KW_LET {
+            self.push(SF_LET, s as% u32);
+        } else if w == terminals.T_KW_RETURN {
+            self.push(SF_RETURN, s as% u32);
+        } else if w == terminals.T_KW_WHILE {
+            self.push(SF_WHILE, s as% u32);
+        } else if w == terminals.T_KW_LOOP {
+            self.push(SF_LOOP, s as% u32);
+        } else if w == terminals.T_KW_BREAK || w == terminals.T_KW_CONTINUE {
+            self.push(SF_EXPR, s as% u32);
+        } else if ck == K_IF_STMT {
+            self.push(SF_IF, c as% u32);
+        } else if ck == K_FOR_STMT {
+            self.push(SF_FOR, c as% u32);
+        } else if ck == K_EXPR_STMT {
+            self.push(SF_EXPR, c as% u32);
+        } else if ck == K_BLOCK && (w == terminals.T_L_BRACE || w == terminals.T_KW_STRICT || w == terminals.T_KW_EMULATE) {
+            self.push(SF_BLOCK, c as% u32);
+        } else {
+            let form = if w == terminals.T_KW_MATCH then FM_MATCH else if w == terminals.T_KW_UNSAFE then FM_UNSAFE else if w == terminals.T_KW_SCOPE || w == terminals.T_KW_SPAWN then FM_SCOPE else FM_TYPE;
+            let _ = self.out(form, s);
+            return ASK_OUT;
+        }
+        return ASK_DONE;
+    }
+
+    fn step_let(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        let pat = self.base + ks[0] as usize;
+        let last = self.base + ks[ks.len() - 1] as usize;
+        let typed = ks.len() > 1 && is_type(x.tree.kind.as_slice()[self.base + ks[1] as usize]);
+        let ei: usize = if typed then 2 else 1;
+        if f.ph == 0 {
+            if x.tree.kind.as_slice()[last] == K_BLOCK || !single(x, pat) {
+                let _ = self.out(FM_PATTERN, pat);
+                return ASK_OUT;
+            }
+            self.fr.as_mut_slice()[at].ph = 1;
+            if typed { return self.ask_type((self.base + ks[1] as usize) as% u32); }
+            return ASK_DONE;
+        }
+        if f.ph == 1 {
+            let ty = if typed then self.got else NONE;
+            if ei < ks.len() {
+                self.fr.as_mut_slice()[at].ph = 2;
+                self.fr.as_mut_slice()[at].a = ty;
+                return self.ask((self.base + ks[ei] as usize) as% u32, ty);
+            }
+            let (form, n) = cells_of(x.tab, ty);
+            if form != FM_NONE {
+                let _ = self.out(form, pat);
+                return ASK_OUT;
+            }
+            let _ = self.fr.pop();
+            let s = self.alloc(n);
+            if n > 0 {
+                let mut z = op_of(OP_FILL, pat as% u32, ty);
+                z.a = st.word(0);
+                z.d = s;
+                z.n = n;
+                st.ops.push(z);
+            }
+            self.bind(pat, ty, s);
+            return ASK_DONE;
+        }
+        let v = self.pop();
+        if tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_UNDERSCORE {
+            self.leave(f.top);
+            return ASK_DONE;
+        }
+        let mut s = f.top;
+        if v.off == NONE && v.base == s {
+            self.top = s + v.n;
+        } else {
+            self.top = s;
+            s = self.alloc(v.n);
+            self.store_to(st, s, v, (self.base + ks[ei] as usize) as% u32);
+        }
+        let _ = self.fr.pop();
+        self.bind(pat, v.ty, s);
+        return ASK_DONE;
+    }
+
+    fn step_return(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        if f.ph == 0 && ks.len() > 0 {
+            self.fr.as_mut_slice()[at].ph = 1;
+            return self.ask((self.base + ks[0] as usize) as% u32, self.ret_ty);
+        }
+        let mut o = op_of(OP_RETURN, f.node, self.ret_ty);
+        o.n = 0;
+        if f.ph == 1 {
+            let v = self.pop();
+            o.a = self.flat(st, v, f.node);
+            o.n = v.n;
+        }
+        st.ops.push(o);
+        self.leave(f.top);
+        return ASK_DONE;
+    }
+
+    fn step_expr(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let node = f.node as usize;
+        if x.tree.kind.as_slice()[node] == node_kinds.KIND_STMT { return self.leave_loop(st, x, f); }
+        let ks = x.tree.kids.row(node);
+        let lhs = (self.base + ks[0] as usize) as% u32;
+        if f.ph == 0 {
+            self.fr.as_mut_slice()[at].ph = if ks.len() < 3 then 9u32 else 1u32;
+            return self.ask(lhs, NONE);
+        }
+        let v = self.pop();
+        if f.ph == 9 {
+            self.leave(f.top);
+            return ASK_DONE;
+        }
+        if f.ph == 1 {
+            if v.base & KONST != 0 {
+                let _ = self.out(FM_TYPE, lhs as usize);
+                return ASK_OUT;
+            }
+            let fm = self.fr.as_mut_slice();
+            fm[at].ph = 2;
+            fm[at].a = v.base;
+            fm[at].b = v.off;
+            fm[at].c = v.ty;
+            return self.ask((self.base + ks[2] as usize) as% u32, v.ty);
+        }
+        let place = Val.{ base: f.a, off: f.b, ty: f.c, n: v.n };
+        let op = tk(x.t, x.tree.tok.as_slice()[self.base + ks[1] as usize]);
+        if op == terminals.T_EQ {
+            self.assign(st, place, v, f.node);
+            self.leave(f.top);
+            return ASK_DONE;
+        }
+        let b = self.flat(st, v, f.node);
+        let a = self.flat(st, place, f.node);
+        let bit = x.tab.tag_of(f.c) == types.TK_BOOL;
+        if !bit && x.tab.tag_of(f.c) != types.TK_INT {
+            let _ = self.out(FM_TYPE, lhs as usize);
+            return ASK_OUT;
+        }
+        let mut o = op_of(if bit then OP_BOOL else OP_BIN, f.node, f.c);
+        o.t = compound_op(op);
+        if !is_binary(o.t, bit) {
+            let _ = self.out(FM_TYPE, f.node as usize);
+            return ASK_OUT;
+        }
+        o.w = type_word(x.tab, f.c);
+        o.a = a;
+        o.b = b;
+        if f.b == NONE {
+            o.d = f.a;
+            st.ops.push(o);
+        } else {
+            o.d = self.alloc(1);
+            st.ops.push(o);
+            self.assign(st, place, Val.{ base: o.d, off: NONE, ty: f.c, n: 1 }, f.node);
+        }
+        self.leave(f.top);
+        return ASK_DONE;
+    }
+
+    fn assign(&mut self, st: &mut Store, to: Val, v: Val, row: u32) {
+        if to.off == NONE {
+            self.store_to(st, to.base, v, row);
+            return;
+        }
+        if v.n == 0 { return; }
+        let mut o = op_of(OP_STORE, row, to.ty);
+        o.a = self.flat(st, v, row);
+        o.d = to.base;
+        o.b = to.off;
+        o.n = v.n;
+        st.ops.push(o);
+    }
+
+    fn leave_loop(&mut self, st: &mut Store, x: &In, f: Frame) -> u8 {
+        let out = tk(x.t, x.tree.tok.as_slice()[f.node as usize]) == terminals.T_KW_BREAK;
+        self.leave(f.top);
+        let mut i = self.fr.len();
+        while i > 0 {
+            i = i - 1;
+            let g = self.fr.as_slice()[i];
+            if g.kind != SF_WHILE && g.kind != SF_LOOP && g.kind != SF_FOR { continue; }
+            if out {
+                let c = self.jump(st, OP_JUMP, 0, g.b, f.node);
+                self.fr.as_mut_slice()[i].b = c;
+            } else {
+                let _ = self.jump(st, OP_JUMP, 0, g.a, f.node);
+            }
+            return ASK_DONE;
+        }
+        let _ = self.out(FM_TYPE, f.node as usize);
+        return ASK_OUT;
+    }
+
+    fn step_if(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        if f.ph == 0 {
+            self.fr.as_mut_slice()[at].ph = 1;
+            return self.ask((self.base + ks[0] as usize) as% u32, NONE);
+        }
+        if f.ph == 1 {
+            let v = self.pop();
+            let c = self.flat(st, v, f.node);
+            let j = self.jump(st, OP_JUMP_NOT, c, NONE, f.node);
+            self.fr.as_mut_slice()[at].ph = 2;
+            self.fr.as_mut_slice()[at].a = j;
+            self.top = f.top;
+            self.push(SF_BLOCK, (self.base + ks[1] as usize) as% u32);
+            return ASK_DONE;
+        }
+        if f.ph == 2 && ks.len() > 2 {
+            let j = self.jump(st, OP_JUMP, 0, NONE, f.node);
+            self.patch(st, f.a);
+            self.fr.as_mut_slice()[at].ph = 3;
+            self.fr.as_mut_slice()[at].b = j;
+            let e = self.base + ks[2] as usize;
+            self.push(if x.tree.kind.as_slice()[e] == K_IF_STMT then SF_IF else SF_BLOCK, e as% u32);
+            return ASK_DONE;
+        }
+        self.patch(st, if f.ph == 2 then f.a else f.b);
+        self.leave(f.top);
+        return ASK_DONE;
+    }
+
+    fn step_loop(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        let cond = f.kind == SF_WHILE;
+        if f.ph == 0 {
+            let h = self.here(st);
+            self.fr.as_mut_slice()[at].a = h;
+            self.fr.as_mut_slice()[at].ph = 1;
+            if cond { return self.ask((self.base + ks[0] as usize) as% u32, NONE); }
+            return ASK_DONE;
+        }
+        if f.ph == 1 {
+            if cond {
+                let v = self.pop();
+                let c = self.flat(st, v, f.node);
+                let j = self.jump(st, OP_JUMP_NOT, c, f.b, f.node);
+                self.fr.as_mut_slice()[at].b = j;
+                self.top = f.top;
+            }
+            self.fr.as_mut_slice()[at].ph = 2;
+            self.push(SF_BLOCK, (self.base + ks[ks.len() - 1] as usize) as% u32);
+            return ASK_DONE;
+        }
+        self.end_loop(st, f);
+        return ASK_DONE;
+    }
+
+    fn end_loop(&mut self, st: &mut Store, f: Frame) {
+        let _ = self.jump(st, OP_JUMP, 0, f.a, f.node);
+        self.patch(st, f.b);
+        self.leave(f.top);
+    }
+
+    fn step_for(&mut self, st: &mut Store, x: &In, f: Frame, at: usize) -> u8 {
+        let ks = x.tree.kids.row(f.node as usize);
+        let kinds = x.tree.kind.as_slice();
+        let pat = self.base + ks[0] as usize;
+        let typed = is_type(kinds[self.base + ks[1] as usize]);
+        let ri = in_parens(x, self.base, self.base + ks[if typed then 2usize else 1usize] as usize);
+        if f.ph == 0 {
+            let rk = x.tree.kids.row(ri);
+            let range = kinds[ri] == K_RANGE && rk.len() == 2 && kinds[self.base + rk[1] as usize] != node_kinds.KIND_RANGE_OPEN;
+            if kinds[self.base + ks[ks.len() - 1] as usize] != K_BLOCK || !range || !single(x, pat) {
+                let _ = self.out(FM_FOR, f.node as usize);
+                return ASK_OUT;
+            }
+            self.fr.as_mut_slice()[at].ph = 1;
+            if typed { return self.ask_type((self.base + ks[1] as usize) as% u32); }
+            return ASK_DONE;
+        }
+        if f.ph == 1 {
+            self.fr.as_mut_slice()[at].ph = 2;
+            let _ = self.alloc(4);
+            let _ = self.ask(ri as% u32, if typed then self.got else NONE);
+            return ASK_RANGE;
+        }
+        if f.ph == 2 {
+            let hi = self.pop();
+            let lo = self.pop();
+            if x.tab.tag_of(lo.ty) != types.TK_INT {
+                let _ = self.out(FM_FOR, f.node as usize);
+                return ASK_OUT;
+            }
+            self.store_to(st, f.top + 1, hi, ri as% u32);
+            self.store_to(st, f.top, lo, ri as% u32);
+            let rk = x.tree.kids.row(ri);
+            let closed = tk(x.t, x.tree.tok_end.as_slice()[self.base + rk[0] as usize]) == terminals.T_DOT_DOT_EQ;
+            if closed {
+                let mut z = op_of(OP_MOV, ri as% u32, lo.ty);
+                z.d = f.top + 3;
+                z.a = st.word(0);
+                st.ops.push(z);
+            }
+            let h = self.here(st);
+            let mut o = op_of(OP_NEXT, ri as% u32, lo.ty);
+            o.t = if closed then 1u8 else 0u8;
+            o.w = type_word(x.tab, lo.ty);
+            o.a = f.top;
+            o.d = f.b;
+            st.ops.push(o);
+            let fm = self.fr.as_mut_slice();
+            fm[at].a = h;
+            fm[at].b = h;
+            fm[at].ph = 3;
+            if tk(x.t, x.tree.tok.as_slice()[pat]) != terminals.T_UNDERSCORE { self.bind(pat, lo.ty, f.top + 2); }
+            self.top = f.top + 4;
+            self.push(SF_BLOCK, (self.base + ks[ks.len() - 1] as usize) as% u32);
+            return ASK_DONE;
+        }
+        self.end_loop(st, f);
+        return ASK_DONE;
+    }
+
+    fn part(&mut self, row: usize, dst: u32) {
+        self.ps.push(Part.{ row: row as% u32, ph: 0, sub: 0, a: NONE, b: NONE, c: NONE, dst: dst, top: self.top });
+    }
+
+    pub fn expr(&mut self, st: &mut Store, x: &In, v: &Typed, root: usize) -> bool {
+        self.ps.clear();
+        self.part(root, NONE);
+        while self.ps.len() > 0 {
+            let at = self.ps.len() - 1;
+            let p = self.ps.as_slice()[at];
+            if !self.step(st, x, v, p, at) { return false; }
+        }
+        for i in 0..v.nty.len() {
+            if v.nty[i] == NO_TY || (v.lo + i == root && x.tree.kind.as_slice()[root] == K_RANGE) { continue; }
+            st.seen_row.push((v.lo + i) as% u32);
+            st.seen_ty.push(v.nty[i] as% u32);
+        }
+        return true;
+    }
+
+    fn step(&mut self, st: &mut Store, x: &In, v: &Typed, p: Part, at: usize) -> bool {
+        let row = p.row as usize;
+        let i = row - v.lo;
+        let k = x.tree.kind.as_slice()[row];
+        let ks = x.tree.kids.row(row);
+        let ty = v.nty[i] as% u32;
+        if v.lit[i] != LIT_NONE {
+            let _ = self.ps.pop();
+            if v.lit[i] == LIT_FLOAT { return self.out(FM_FLOAT, row); }
+            if v.lit[i] == LIT_BAD { return self.out(FM_TYPE, row); }
+            let c = st.word(v.aux[i]);
+            return self.put(x.tab, c, NONE, ty, row);
+        }
+        if v.form[i] == F_STEPS { return self.step_chain(st, x, v, p, at); }
+        if v.form[i] != 0 { return self.out(FM_TUPLE, row); }
+        let bracket = k == K_PRIMARY && tk(x.t, x.tree.tok.as_slice()[row]) == terminals.T_L_BRACKET;
+        if bracket { return self.step_array(st, x, v, p, at); }
+        if ks.len() == 1 && k != K_UNARY {
+            self.ps.as_mut_slice()[at].row = (self.base + ks[0] as usize) as% u32;
+            return true;
+        }
+        if k == K_RANGE {
+            if p.ph == 2 {
+                let _ = self.ps.pop();
+                return true;
+            }
+            self.ps.as_mut_slice()[at].ph = p.ph + 1;
+            self.part(self.base + ks[p.ph as usize] as usize, NONE);
+            return true;
+        }
+        if is_chain(k) { return self.step_binary(st, x, v, p, at); }
+        if k == K_AND || k == K_OR { return self.step_logic(st, x, p, at); }
+        if k == K_IF { return self.step_choice(st, x, v, p, at); }
+        if p.ph == 0 {
+            self.ps.as_mut_slice()[at].ph = 1;
+            self.part(self.base + ks[0] as usize, NONE);
+            return true;
+        }
+        if k == K_CMP {
+            if p.ph == 1 {
+                self.ps.as_mut_slice()[at].ph = 2;
+                self.part(self.base + ks[2] as usize, NONE);
+                return true;
+            }
+            let r = self.pop();
+            let l = self.pop();
+            let mut o = op_of(OP_CMP, p.row, l.ty);
+            o.t = tk(x.t, x.tree.tok.as_slice()[self.base + ks[1] as usize]);
+            if !plain(x.tab, l.ty) { return self.out(FM_TYPE, row); }
+            o.w = type_word(x.tab, l.ty);
+            o.a = self.flat(st, l, p.row);
+            o.b = self.flat(st, r, p.row);
+            return self.finish(st, x, o, p, ty);
+        }
+        let a = self.pop();
+        if !plain(x.tab, a.ty) { return self.out(FM_TYPE, row); }
+        if k == K_UNARY {
+            let t = tk(x.t, x.tree.tok.as_slice()[row]);
+            let code = if t == terminals.T_BANG then OP_INV else if t == terminals.T_MINUS then OP_NEG else if t == terminals.T_TILDE then OP_NOT else 0u8;
+            if code == 0 { return self.out(FM_REF, row); }
+            let mut o = op_of(code, p.row, a.ty);
+            o.w = type_word(x.tab, a.ty);
+            o.a = self.flat(st, a, p.row);
+            return self.finish(st, x, o, p, ty);
+        }
+        if k == K_CAST {
+            let mut cur = self.flat(st, a, p.row);
+            let mut old = a.ty;
+            let mut d = NONE;
+            for j in 1..ks.len() {
+                let c = self.base + ks[j] as usize;
+                let to = v.cast_to[c - v.lo];
+                let t = tk(x.t, x.tree.tok.as_slice()[c] - 1);
+                if t == terminals.T_AS_QUESTION { return self.out(FM_ENUM, c); }
+                let (form, _) = cells_of(x.tab, to);
+                if form != FM_NONE { return self.out(form, c); }
+                if to != old {
+                    if d == NONE {
+                        self.top = p.top;
+                        d = self.alloc(1);
+                    }
+                    let mut o = op_of(OP_CAST, c as% u32, to);
+                    o.t = t;
+                    o.s = type_word(x.tab, old);
+                    o.w = type_word(x.tab, to);
+                    o.a = cur;
+                    o.d = d;
+                    st.ops.push(o);
+                    cur = d;
+                }
+                old = to;
+            }
+            let _ = self.ps.pop();
+            return self.put(x.tab, cur, NONE, old, row);
+        }
+        return self.out(FM_TYPE, row);
+    }
+
+    fn finish(&mut self, st: &mut Store, x: &In, o0: Op, p: Part, ty: u32) -> bool {
+        let mut o = o0;
+        self.top = p.top;
+        o.d = self.alloc(1);
+        st.ops.push(o);
+        let _ = self.ps.pop();
+        return self.put(x.tab, o.d, NONE, ty, p.row as usize);
+    }
+
+    fn step_binary(&mut self, st: &mut Store, x: &In, v: &Typed, p: Part, at: usize) -> bool {
+        let ks = x.tree.kids.row(p.row as usize);
+        let j = p.ph as usize;
+        let ty = v.nty[p.row as usize - v.lo] as% u32;
+        if j >= 2 {
+            let r = self.pop();
+            let l = self.pop();
+            let bit = x.tab.tag_of(ty) == types.TK_BOOL;
+            if !bit && x.tab.tag_of(ty) != types.TK_INT { return self.out(if x.tab.tag_of(ty) == types.TK_FLOAT then FM_FLOAT else FM_TYPE, p.row as usize); }
+            let c = self.base + ks[j - 1] as usize;
+            let mut o = op_of(if bit then OP_BOOL else OP_BIN, c as% u32, ty);
+            o.t = tk(x.t, x.tree.tok.as_slice()[c] - 1);
+            if !is_binary(o.t, bit) { return self.out(FM_TYPE, p.row as usize); }
+            o.w = type_word(x.tab, ty);
+            o.a = self.flat(st, l, c as% u32);
+            o.b = self.flat(st, r, c as% u32);
+            self.top = p.top;
+            o.d = self.alloc(1);
+            st.ops.push(o);
+            self.vs.push(Val.{ base: o.d, off: NONE, ty: ty, n: 1 });
+        }
+        if j == ks.len() {
+            let _ = self.ps.pop();
+            return true;
+        }
+        self.ps.as_mut_slice()[at].ph = p.ph + 1;
+        self.part(self.base + ks[j] as usize, NONE);
+        return true;
+    }
+
+    fn step_logic(&mut self, st: &mut Store, x: &In, p: Part, at: usize) -> bool {
+        let ks = x.tree.kids.row(p.row as usize);
+        let or = x.tree.kind.as_slice()[p.row as usize] == K_OR;
+        let j = p.ph as usize;
+        if j == 0 {
+            let r = self.alloc(1);
+            self.ps.as_mut_slice()[at].a = r;
+        } else {
+            let v = self.pop();
+            self.store_to(st, p.a, v, p.row);
+            self.top = p.a + 1;
+            if j == ks.len() {
+                self.patch(st, p.b);
+                let _ = self.ps.pop();
+                self.vs.push(Val.{ base: p.a, off: NONE, ty: v.ty, n: 1 });
+                return true;
+            }
+            let c = self.jump(st, if or then OP_JUMP_IF else OP_JUMP_NOT, p.a, p.b, p.row);
+            self.ps.as_mut_slice()[at].b = c;
+        }
+        self.ps.as_mut_slice()[at].ph = p.ph + 1;
+        self.part(self.base + ks[j] as usize, NONE);
+        return true;
+    }
+
+    fn step_choice(&mut self, st: &mut Store, x: &In, v: &Typed, p: Part, at: usize) -> bool {
+        let ks = x.tree.kids.row(p.row as usize);
+        let ty = v.nty[p.row as usize - v.lo] as% u32;
+        let (form, n) = cells_of(x.tab, ty);
+        if form != FM_NONE { return self.out(form, p.row as usize); }
+        self.ps.as_mut_slice()[at].ph = p.ph + 1;
+        if p.ph == 0 {
+            let r = self.alloc(n);
+            self.ps.as_mut_slice()[at].a = r;
+            self.part(self.base + ks[0] as usize, NONE);
+            return true;
+        }
+        let r = self.pop();
+        if p.ph == 1 {
+            let c = self.flat(st, r, p.row);
+            let j = self.jump(st, OP_JUMP_NOT, c, NONE, p.row);
+            self.ps.as_mut_slice()[at].b = j;
+        } else {
+            self.store_to(st, p.a, r, p.row);
+        }
+        self.top = p.a + n;
+        if p.ph == 2 {
+            let j = self.jump(st, OP_JUMP, 0, NONE, p.row);
+            self.ps.as_mut_slice()[at].c = j;
+            self.patch(st, p.b);
+        }
+        if p.ph == 3 {
+            self.patch(st, p.c);
+            let _ = self.ps.pop();
+            self.vs.push(Val.{ base: p.a, off: NONE, ty: ty, n: n });
+            return true;
+        }
+        self.part(self.base + ks[p.ph as usize] as usize, NONE);
+        return true;
+    }
+
+    fn step_array(&mut self, st: &mut Store, x: &In, v: &Typed, p: Part, at: usize) -> bool {
+        let row = p.row as usize;
+        let ks = x.tree.kids.row(row);
+        let ty = v.nty[row - v.lo] as% u32;
+        let (form, n) = cells_of(x.tab, ty);
+        if form != FM_NONE { return self.out(form, row); }
+        let (_, len) = array_len(x.tab, ty);
+        let m = if len == 0 then 0 else n / (len as% u32);
+        let j = p.ph as usize;
+        let rep = ks.len() == 2 && tk(x.t, x.tree.tok_end.as_slice()[self.base + ks[0] as usize]) == terminals.T_SEMI;
+        if j == 0 {
+            let region = if p.dst != NONE then p.dst else self.alloc(n);
+            self.ps.as_mut_slice()[at].a = region;
+            self.ps.as_mut_slice()[at].b = self.top;
+        } else {
+            let e = self.pop();
+            let c = (self.base + ks[j - 1] as usize) as% u32;
+            if !rep {
+                self.store_to(st, p.a + (j as% u32 - 1) * m, e, c);
+            } else if n > 0 {
+                let mut o = op_of(OP_FILL, p.row, e.ty);
+                o.a = self.flat(st, e, c);
+                o.d = p.a;
+                o.n = len as% u32;
+                o.m = m;
+                st.ops.push(o);
+            }
+            self.top = p.b;
+        }
+        if j == ks.len() || (rep && j == 1) {
+            let _ = self.ps.pop();
+            self.vs.push(Val.{ base: p.a, off: NONE, ty: ty, n: n });
+            return true;
+        }
+        let region = self.ps.as_slice()[at].a;
+        self.ps.as_mut_slice()[at].ph = p.ph + 1;
+        self.part(self.base + ks[j] as usize, if rep then NONE else region + p.ph * m);
+        return true;
+    }
+
+    fn step_chain(&mut self, st: &mut Store, x: &In, v: &Typed, p: Part, at: usize) -> bool {
+        let row = p.row as usize;
+        let steps = v.aux[row - v.lo];
+        let s = (steps >> 32) as usize + p.ph as usize;
+        if p.ph as u64 == steps & 0xffff_ffff {
+            let _ = self.ps.pop();
+            return true;
+        }
+        let k = v.s_kind[s];
+        let a = v.s_a[s];
+        let klo = v.s_b[s] as usize;
+        if k == ST_KNOWN || k == ST_LOCAL {
+            self.ps.as_mut_slice()[at].ph = p.ph + 1;
+            if k == ST_KNOWN { return self.put(x.tab, KONST | a, NONE, v.s_cty[s], row); }
+            let g = self.base + a as usize - self.lo;
+            return self.put(x.tab, self.slot.as_slice()[g], NONE, self.lty.as_slice()[g], row);
+        }
+        if k == ST_LEN {
+            self.ps.as_mut_slice()[at].ph = p.ph + 1;
+            let r = self.pop();
+            let (_, len) = array_len(x.tab, r.ty);
+            let c = st.word(len);
+            return self.put(x.tab, c, NONE, v.s_cty[s], row);
+        }
+        if k == ST_NODE || k == ST_INDEX {
+            if p.sub == 0 {
+                self.ps.as_mut_slice()[at].sub = 1;
+                self.part(v.lo + a as usize, NONE);
+                return true;
+            }
+            self.ps.as_mut_slice()[at].sub = 0;
+            self.ps.as_mut_slice()[at].ph = p.ph + 1;
+            if k == ST_NODE { return true; }
+            return self.index(st, x, v.lo + a as usize);
+        }
+        if k != ST_CALL && k != ST_METHOD && k != ST_ASSERT { return self.out(if x.tab.tag_of(v.nty[row - v.lo] as% u32) == types.TK_TUPLE then FM_TUPLE else FM_STRUCT, row); }
+        let q = p.sub as usize;
+        if k == ST_CALL && q == 0 {
+            self.ps.as_mut_slice()[at].b = self.top;
+            self.ps.as_mut_slice()[at].c = 0;
+        }
+        if k == ST_CALL && q > 0 {
+            let r = self.pop();
+            self.store_to(st, p.b + p.c, r, p.row);
+            let c = if p.b + p.c > CELL_LIMIT then p.c else p.c + r.n;
+            self.ps.as_mut_slice()[at].c = c;
+            self.top = p.b + c;
+            if self.top > self.high { self.high = self.top; }
+        }
+        if q < v.s_c[s] as usize {
+            self.ps.as_mut_slice()[at].sub = p.sub + 1;
+            let c = v.lo + v.s_kids[klo + q] as usize;
+            let dst = if k == ST_CALL then self.top else NONE;
+            if k == ST_CALL {
+                let (form, n) = cells_of(x.tab, v.nty[c - v.lo] as% u32);
+                if form != FM_NONE { return self.out(form, c); }
+                let _ = self.alloc(n);
+            }
+            self.part(c, dst);
+            return true;
+        }
+        self.ps.as_mut_slice()[at].sub = 0;
+        self.ps.as_mut_slice()[at].ph = p.ph + 1;
+        if k == ST_ASSERT {
+            let c = self.pop();
+            let mut o = op_of(OP_GUARD, p.row, c.ty);
+            o.t = TR_ASSERT;
+            o.a = self.flat(st, c, p.row);
+            st.ops.push(o);
+            return self.put(x.tab, KONST, NONE, v.s_cty[s], row);
+        }
+        if k == ST_METHOD {
+            let mut o = op_of(OP_METHOD, p.row, v.s_cty[s]);
+            o.t = a as% u8;
+            o.w = type_word(x.tab, v.s_cty[s]);
+            if q == 2 { o.n = self.operand(st, p.row); }
+            if q >= 1 { o.b = self.operand(st, p.row); }
+            o.a = self.operand(st, p.row);
+            o.d = self.alloc(1);
+            st.ops.push(o);
+            return self.put(x.tab, o.d, NONE, o.ty, row);
+        }
+        let b = if q == 0 then self.top else p.b;
+        let r = st.fns.as_slice()[a as usize];
+        st.calls.push(a);
+        st.call_row.push(p.row);
+        let mut o = op_of(OP_CALL, p.row, r.ret_ty);
+        o.a = a;
+        o.d = b;
+        st.ops.push(o);
+        self.label = st.ops.len();
+        self.top = b;
+        let _ = self.alloc(r.nret);
+        return self.put(x.tab, b, NONE, r.ret_ty, row);
+    }
+
+    fn operand(&mut self, st: &mut Store, row: u32) -> u32 {
+        let v = self.pop();
+        return self.flat(st, v, row);
+    }
+
+    fn index(&mut self, st: &mut Store, x: &In, row: usize) -> bool {
+        let i = self.operand(st, row as% u32);
+        let cur = self.pop();
+        if x.tab.tag_of(cur.ty) != types.TK_ARRAY { return self.out(FM_TYPE, row); }
+        let (_, len) = array_len(x.tab, cur.ty);
+        let et = x.tab.a_of(cur.ty);
+        let (_, m) = cells_of(x.tab, et);
+        if i & KONST != 0 && cur.off == NONE {
+            let w = st.k.as_slice()[(i & ~KONST) as usize];
+            if w < len { return self.put(x.tab, cur.base + (w as% u32) * m, NONE, et, row); }
+        }
+        let mut o = op_of(OP_INDEX, row as% u32, cur.ty);
+        o.a = i;
+        o.b = cur.off;
+        o.n = len as% u32;
+        o.m = m;
+        o.d = self.alloc(1);
+        st.ops.push(o);
+        return self.put(x.tab, cur.base, o.d, et, row);
+    }
+}
+
+fn plain(tab: &types.Table, t: u32) -> bool {
+    let tag = tab.tag_of(t);
+    return tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR;
+}
+
+fn in_parens(x: &In, base: usize, row: usize) -> usize {
+    let mut g = row;
+    loop {
+        let ks = x.tree.kids.row(g);
+        let open = x.tree.kind.as_slice()[g] == K_PRIMARY && tk(x.t, x.tree.tok.as_slice()[g]) == terminals.T_L_PAREN;
+        if !open || ks.len() != 1 || tk(x.t, x.tree.tok_end.as_slice()[g] - 2) == terminals.T_COMMA { return g; }
+        g = base + ks[0] as usize;
+    }
+}
+
+fn single(x: &In, pat: usize) -> bool {
+    let a = x.tree.tok.as_slice()[pat];
+    let k = tk(x.t, a);
+    let n = x.tree.tok_end.as_slice()[pat] - a;
+    return (n == 1 && (k == terminals.T_IDENT || k == terminals.T_UNDERSCORE)) || (n == 2 && k == terminals.T_KW_MUT);
+}

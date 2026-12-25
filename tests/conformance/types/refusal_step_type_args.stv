@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+const K: u32 = 3;
+
+fn values(x: u32) {
+    let a = x::<u32>(1u32); //~ ERROR E0201
+    let c = x::<u32>.y; //~ ERROR E0201
+    let e = K::<u8>(1); //~ ERROR E0201
+}
+
+fn built_in() {
+    let a = size_of::<u32>[0]; //~ ERROR E0201
+    let b = align_of::<u32>.x; //~ ERROR E0201
+    let c = needs_drop::<u32>.x(); //~ ERROR E0201
+    let d = size_of::<u32, u8>(); //~ ERROR E0201
+}
+
+fn lane_args(v: f32x4) {
+    let a = v.permute(); //~ ERROR E0202
+    let b = v.extract(); //~ ERROR E0202
+    let c = v.bitcast::<i32x4>(1); //~ ERROR E0201
+}

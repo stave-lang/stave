@@ -33,29 +33,28 @@ pub fn user_ty(tab: &types.Table, ty: u32) -> bool {
     return tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_MASK && tag != types.TK_VECTOR && tag != types.TK_NEVER;
 }
 
-const BINOP_TRAIT: [u8; 256] = [
-    255, 255, 10, 255, 15, 255, 255, 255, 255, 6, 7, 255, 255, 8, 255, 0,
-    1, 255, 255, 2, 255, 255, 3, 4, 255, 255, 255, 5, 255, 255, 255, 255,
-    255, 255, 9, 255, 255, 255, 255, 255, 11, 12, 255, 255, 255, 255, 255, 255,
-    255, 255, 13, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 17, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 16, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-];
-
-// The position in `traits.OPS` of the trait of binary operator token op, or NONE.
 pub fn binop_trait(op: u8) -> usize {
-    let t = BINOP_TRAIT[op as usize];
-    return if t == 255u8 then NONE as usize else t as usize;
+    return match op {
+        terminals.T_PLUS => 0,
+        terminals.T_PLUS_PERCENT => 1,
+        terminals.T_PLUS_PIPE => 2,
+        terminals.T_MINUS => 3,
+        terminals.T_MINUS_PERCENT => 4,
+        terminals.T_MINUS_PIPE => 5,
+        terminals.T_STAR => 6,
+        terminals.T_STAR_PERCENT => 7,
+        terminals.T_STAR_PIPE => 8,
+        terminals.T_SLASH => 9,
+        terminals.T_PERCENT => 10,
+        terminals.T_LT_LT => 11,
+        terminals.T_LT_LT_PERCENT => 12,
+        terminals.T_GT_GT => 13,
+        terminals.T_GT_GT_PERCENT => 14,
+        terminals.T_AMP => 15,
+        terminals.T_PIPE => 16,
+        terminals.T_CARET => 17,
+        _ => NONE as usize,
+    };
 }
 
 impl tc_rows.Typeck {

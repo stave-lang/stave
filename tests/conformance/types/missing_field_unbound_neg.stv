@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+struct S<T> { a: T, b: u32 }
+enum E<T> { R { x: T, y: u32 }, N }
+struct A<T, const N: usize> { xs: [T; N], n: u32 }
+
+fn main() {
+    let b = S.{ b: 1 };          //~ ERROR E0208
+    let g = E.R.{ y: 1 };        //~ ERROR E0208
+    let h = A.{ n: 1 };          //~ ERROR E0208
+    let i = A::<u8, 2>.{ n: 1 }; //~ ERROR E0208
+}

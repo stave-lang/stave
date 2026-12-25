@@ -137,13 +137,96 @@ found by the full trait ref, wherever the impl is.
   `\u{+41}`, and `\u{4_1}` are no escape. Any other `\` sequence is E0203 case `malformed` at the
   literal; the lexer only pairs a `\` with the next byte, so the literal stays one token.
 - `\x80` and up are no escape because a `str` holds UTF-8 bytes, which std's unsafe code relies
-  on. A non-ASCII char is written as itself or as `\u{..}`; other bytes go in a `[u8]` value
-  (`[0xffu8]`).
+  on. A non-ASCII char is written as itself or as `\u{..}`; other bytes go in a byte string
+  (`b"\xff"`).
 - A char literal holds exactly one scalar value (`'a'`, `'\x41'`, `'\u{e9}'`, `'é'`); `'ab'` is
   E0203 `malformed`.
 - In an f-string a `{` opens a hole, so `\{` is a literal `{` and the `\u{..}` form is not
   available there: its `{` opens a hole too. A `}` alone is literal. Rust's `{{` opens a hole that
   starts no name: E0006 case `brace`.
+
+## §2 Byte literals
+
+- `b` directly before a quote starts a byte literal: `b'a'` is one byte of type `u8`, `b".."` a
+  static `&[u8]` like an `embed_bytes` value. `b`, `b1`, and `b 'a'` are the name `b` (`b1`) and
+  what follows it.
+- The type is fixed: `b'a'` is a `u8` also where another integer type is expected (`let x: u16 =
+  b'a';` is E0201, `b'a' as u16` is the way), and an operand beside it is a `u8`.
+- The text is ASCII. Rule `ByteEscape` of `grammar.ebnf` is the whole set of escapes: `\n \t \r
+  \0 \\ \' \"` and `\x00` to `\xFF`; there is no `\u{..}`, and `\{` is none, since no hole can open.
+  A character that is not ASCII is E0203 case `byte`: its UTF-8 bytes are written as `\x..`. Any
+  other `\` sequence, and a `b'..'` that does not hold exactly one byte, is E0203 case
+  `malformed-byte`.
+- A byte in a pattern is an integer pattern: `b'0'..=b'9'`, and `97` after `b'a'` never matches
+  (E0301). A byte string in a pattern matches a `&[u8]` with the same length and bytes, as a
+  string literal matches a `&str`; on a `[u8]` or in a range it is E0206 case `pattern-bytes`.
+
+## §2 Enum to integer
+
+- `e as u8` on a value of an enum whose variants all have no fields is the position of its
+  variant in the declaration, from 0. The target is any integer type that holds the last
+  position: 256 variants fit `u8`, 128 fit `i8`. Else E0204 case `enum`; an enum that has a
+  variant with fields is E0204 case `enum-payload`. No other cast (`as%`, `as|`, `as?`, `as~`) and
+  no other target (`bool`, `char`, a float) takes an enum: write the integer first, `e as u8 as f32`.
+- The cast reads the variant and moves nothing: `s.kind as u8` works behind a `&`, `e` is usable
+  after it, and no `Copy` is needed. A value made by a call (`make() as u8`) is dropped with the
+  temporaries of its statement.
+- Inserting or moving a variant changes the numbers; there is no way to write them. No cast goes
+  from an integer to an enum: write a `match`.
+
+## §1 Derived impls
+
+An impl with an empty body derives its methods when its trait is written through an import of
+`std.cmp`, `std.hash` or `std.clone` in the same file (`import std.cmp as c;` and
+`impl c.Eq for P {}`), the trait is `Eq`, `Ord`, `Hash` or `Clone`, and the self type names a
+`struct` or `enum` of the file. The methods are what a person would write: `eq` is true iff the
+variants are the same and every field in declaration order is `eq`; `cmp` is the first field that
+is not `Equal`, and between variants their positions; `hash` writes the position as `u32` when
+there is more than one variant, then every field; `clone` builds the value from the clone of every
+field. They are checked, counted in the effect sets and compiled like written code, and called only
+where the source calls them.
+
+A field written `&T` asks for `T: Trait`; behind an alias or in parentheses it is asked as it is,
+and references implement none of the four. All places (errors, `stave effects`, panic sites) name
+the impl: its header, or the word `impl` for the body. A file whose text ends inside a literal or
+an item without its `;` derives nothing until that is mended.
+
+Costs: derived `Eq` compares `[u8; N]` byte by byte (for N = 64 it runs 4 times, for 1,024 it runs
+13 times the instructions of `a[0..N].eq(&b[0..N])`). `clone` of a `Vec<T>` calls `clone` per
+element; for a Copy element `extend_from_slice` into a new `Vec` is 3 to 6 times as fast (measured
+on 1,000,000 elements, release: struct of two `u32` 7.1 ms against 2.2 to 2.7 ms, `u8` 2.0 ms
+against 0.34 ms). Derived `Eq` of an enum with 2,000 variants takes about 2.6 s to check.
+
+## §2 Compile-time constants
+
+A call of a module fn (not a method of an `impl`) runs at compile time when it, and every fn it
+calls, holds only: `let`, assignment, `if`, `while`, `loop`, `for` over an int range, `return`,
+ints, `bool`, `char`, arrays of these, indexing, `len()`, int methods, `size_of`, consts,
+`requires`, and `debug.assert`. No marker is needed. A range stands only in the head of a `for`.
+A call in the count of `[x; f()]` runs at compile time and has no effect on the fn around it.
+
+Forms outside that subset (struct, enum, tuple, `match`, reference, float, generic or `rec` fn,
+`ensures`, static, `unsafe`) are refused with E0904 and their place. Traps (`Overflow`, `Bounds`,
+`DivByZero`, `Contract`, `Assert`) are also E0904. Limits: 16,777,216 steps per `const`, `static`,
+or signature type; 1,048,576 steps per const-expr in a body (not counted in the program total);
+268,435,456 steps for the program; 1,048,576 cells; 1,024 calls deep. A `const` waits for every
+`const` its fns name; a cycle is E0904 even in a branch that would not run.
+
+Example:
+
+```text
+fn crc_row(n: u32) -> u32 {
+    let mut c = n;
+    for _ in 0u32..8 { c = if c & 1 == 1 then 0xedb8_8320 ^ (c >> 1) else c >> 1; }
+    return c;
+}
+fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    for i in 0..t.len() { t[i] = crc_row(i as% u32); }
+    return t;
+}
+const CRC: [u32; 256] = crc_table();
+```
 
 ## §2 Type nesting depth
 
@@ -181,6 +264,8 @@ Each limit is decided in one place; every reader of a size takes a size past `u6
   used twice is one value (`(C, C)` costs a step, not a copy), so doubling consts stop at the
   data limit without building it. An all-zero `static` takes no file bytes; a const of more
   than 64 value cells is read from its image where it is used.
+- A call in the count `n` of `[e; n]` runs while compiling, as in a `const`: it is no call-graph
+  edge of the fn the array stands in, and none of its effects (E1401) count for that fn.
 - Reason: const evaluation and the image hold compile-time data. Both targets reach a static
   PC-relatively from code laid out before all data: x86-64 by a `rel32` (±2 GiB), AArch64 by
   `ADRP` (±4 GiB); half of the x86-64 range is kept for code and the rest of the image, so the
@@ -642,7 +727,10 @@ an operator trait) is inductive.
 
 `<site>` = `<file>:<line>:<col> in <fn>`. Each evaluated `Result.Err(..)` in a user package
 restarts it (std restarts it at the user site where it makes an error: I/O, `AllocError`,
-`ok_or`); `?` on a `Result` adds its via before the scope's drops. One trace per task (main, each
+`ok_or`); `?` on a `Result` adds its via before the scope's drops. A `?` that converts keeps the
+trace: an error that `from_err` makes or drops does not restart it. It is saved before the call
+and restored after it, on the error path only (140 bytes each way), unless the impl only builds and
+reads values. One trace per task (main, each
 `spawn` body, `thread.join` arm, `par_*` body call; a task leaves its caller's trace as it was): the
 task's latest error, not necessarily the unwrapped one. The trace is out of band: `Result` layout
 and fn ABI are unchanged, and it has no effect (`without`).

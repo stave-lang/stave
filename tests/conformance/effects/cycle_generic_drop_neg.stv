@@ -1,0 +1,12 @@
+//~ CHECK-ONLY
+struct W<T> { g: T, k: u32 }
+
+impl<T> Drop for W<T> {
+    fn drop(&mut self) {
+        if self.k > 0 { make(self.k - 1); } //~ ERROR E1402
+    }
+}
+
+fn make(k: u32) { let w = W::<u16>.{ g: 1, k: k }; }
+
+fn main() { let v = W::<u8>.{ g: 1, k: 2 }; }

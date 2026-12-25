@@ -467,7 +467,7 @@ impl Lexer {
                 if e == i + 64 { e = ident_end(src, e); }
                 if cls & C_IDSTART != 0 {
                     kind = if e - p > KW_MAX then terminals.T_IDENT else self.word_kind(src, p, e - p);
-                    if kind == terminals.T_KW_AS || (e == p + 1 && c == B_F && src[e] == B_DQUOTE) { kind = NO_KIND; }
+                    if kind == terminals.T_KW_AS || (e == p + 1 && ((c == B_F && src[e] == B_DQUOTE) || (c == B_B && (src[e] == B_DQUOTE || src[e] == B_QUOTE)))) { kind = NO_KIND; }
                 } else if e == p + 1 && src[e] != B_DOT {
                     kind = terminals.T_INT_LIT;
                 }
@@ -630,7 +630,9 @@ impl Lexer {
         let cls = self.class[c as usize];
         if cls & C_DIGIT != 0 { return self.scan_number(src, i, after_dot); }
         if cls & C_IDSTART != 0 {
-            if c == B_F && at(src, i + 1) == B_DQUOTE { return self.scan_fmt(src, i, errs); }
+            let q = at(src, i + 1);
+            if c == B_F && q == B_DQUOTE { return self.scan_fmt(src, i, errs); }
+            if c == B_B && (q == B_DQUOTE || q == B_QUOTE) { return scan_quoted(src, i, i + 1, if q == B_QUOTE then terminals.T_BYTE_LIT else terminals.T_BYTE_STR_LIT, errs); }
             return self.scan_word(src, i);
         }
         if cls & C_BAD != 0 {
@@ -639,7 +641,7 @@ impl Lexer {
             errs.push(E_BAD_CHAR, i, j);
             return (KIND_ERROR, j);
         }
-        if c == B_DQUOTE { return scan_quoted(src, i, false, errs); }
+        if c == B_DQUOTE { return scan_quoted(src, i, i, terminals.T_STR_LIT, errs); }
         if c == B_QUOTE {
             if self.is_idstart(at(src, i + 1)) {
                 let j = ident_end(src, i + 2);
@@ -648,7 +650,7 @@ impl Lexer {
                     return (KIND_ERROR, j);
                 }
             }
-            return scan_quoted(src, i, true, errs);
+            return scan_quoted(src, i, i, terminals.T_CHAR_LIT, errs);
         }
         if c == B_SLASH && at(src, i + 1) == B_STAR {
             errs.push(E_BLOCK_COMMENT, i, i + 2);
@@ -837,12 +839,35 @@ pub fn build_jobs(lx: &Lexer, set: &source.SourceSet, jobs: usize) -> Tokens {
     return all;
 }
 
-// `"…"` (is_char false) or `'…'` at i.
-fn scan_quoted(src: &[u8], i: usize, is_char: bool, errs: &mut Errs) -> (u8, usize) {
-    let quote = if is_char then B_QUOTE else B_DQUOTE;
-    let ok = if is_char then terminals.T_CHAR_LIT else terminals.T_STR_LIT;
+pub fn build_again(lx: &Lexer, set: &source.SourceSet, old: &Tokens, changed: &[u32]) -> Tokens {
+    let mut out = Tokens.new();
+    out.kind.reserve(old.kind.len());
+    out.start.reserve(old.start.len());
+    let mut k: usize = 0;
+    for f in 0..set.files() {
+        if k < changed.len() && changed[k] as usize == f {
+            lx.lex_file(set.file(f), &mut out);
+            while k < changed.len() && changed[k] as usize == f { k = k + 1; }
+            continue;
+        }
+        let (lo, hi) = (old.file_tok.as_slice()[f] as usize, old.file_tok.as_slice()[f + 1] as usize);
+        out.kind.extend_from_slice(&old.kind.as_slice()[lo..hi]);
+        out.start.extend_from_slice(&old.start.as_slice()[lo..hi]);
+        let (elo, ehi) = (old.file_err.as_slice()[f] as usize, old.file_err.as_slice()[f + 1] as usize);
+        out.err_code.extend_from_slice(&old.err_code.as_slice()[elo..ehi]);
+        out.err_start.extend_from_slice(&old.err_start.as_slice()[elo..ehi]);
+        out.err_end.extend_from_slice(&old.err_end.as_slice()[elo..ehi]);
+        out.stop.push(old.stop.as_slice()[f]);
+        out.file_tok.push(out.kind.len() as% u32);
+        out.file_err.push(out.err_code.len() as% u32);
+    }
+    return out;
+}
+
+fn scan_quoted(src: &[u8], i: usize, open: usize, ok: u8, errs: &mut Errs) -> (u8, usize) {
+    let quote = src[open];
     let n = src.len();
-    let mut j = literal_run(src, i + 1, quote);
+    let mut j = literal_run(src, open + 1, quote);
     while j < n {
         let b = src[j];
         if b == quote { return (ok, j + 1); }

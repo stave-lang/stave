@@ -154,8 +154,6 @@ test fn too_deep_through_fields_once_per_new_cause() {
     debug.assert(!test_kit.has(ms, "holds itself by value"), "no cycle");
 }
 
-// The messages of the declarations' walk and of the bodies' walk (`holds.body_depths`) of src,
-// then a line `opened` per body the walk refused (`Facts.open`).
 fn body_messages(src: &str) -> vec.Vec<u8> {
     let o = test_kit.single(src);
     let fl = files.FileList.empty();
@@ -165,7 +163,7 @@ fn body_messages(src: &str) -> vec.Vec<u8> {
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
     let mut c = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     debug.assert(!d.bad.get(), "every row builds from its template");
     let mut out = vec.Vec::<u8>.new();
     for i in 0..d.len() {
@@ -197,7 +195,7 @@ test fn body_type_too_deep_through_fields() {
     debug.assert(lines(ms) == 1 && test_kit.has(ms, "type nested deeper than 1000 levels\n"), "E0005 case `type` once, where a body first builds `G<K>`");
 }
 
-test fn call_binding_too_deep_refuses_its_body() {
+test fn call_binding_too_deep_is_reported_at_the_call() {
     let mut src = vec.Vec::<u8>.new();
     src.extend_from_slice(mem.str_bytes("struct W<T> { v: T }\nstruct G<T> { w: W<T> }\ntype A0<T> = W<T>;\n"));
     for i in 1..10u32 {
@@ -209,14 +207,10 @@ test fn call_binding_too_deep_refuses_its_body() {
         text.push_u32(&mut src, i - 1);
         src.extend_from_slice(mem.str_bytes("<T>>;\n"));
     }
-    // `G<K>` (1001 deep) only as a call's type argument, in a generic body nothing instantiates:
-    // stage0 measures a body's call sites' type arguments after its node and binding types and
-    // reports at the site; this walk does not take the site's span, so it refuses the body
     src.extend_from_slice(mem.str_bytes("type K = A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>;\nfn mk<T>() -> u8 {\n    return 0;\n}\nfn h<U>(u: U) -> u8 {\n    return mk::<G<K>>();\n}\nfn main() -> i32 {\n    return 0;\n}\n"));
     let m = body_messages(text.string_of(src.as_slice()).as_str());
     let ms = m.as_slice();
-    debug.assert(!test_kit.has(ms, "type nested deeper than 1000 levels\n"), "no E0005 at a node of `h`");
-    debug.assert(test_kit.has(ms, "opened\n"), "`h` refused");
+    debug.assert(lines(ms) == 1 && test_kit.has(ms, "type nested deeper than 1000 levels\n"), "E0005 at the call, the body is decided");
 }
 
 test fn alias_operand_cycle_after_const_stops_keeps_e0904() {
@@ -241,7 +235,7 @@ test fn inst_depths_ignores_struct_literal_field_decls() {
     let kd = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut c = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     let mut bk = bkinds.build(&mut c, &mut sg, &o.ds, &o.md, &o.tree);
     let cg = callgraph.build_all(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
     let deep = holds.inst_depths(&mut sg, &o.ds, &o.md, &o.tree, &c, &cg);

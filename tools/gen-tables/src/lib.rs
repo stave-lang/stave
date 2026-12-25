@@ -103,7 +103,7 @@ pub struct Cell {
 
 const LANES: [&str; 12] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64"];
 const MASKS: [&str; 4] = ["m8", "m16", "m32", "m64"];
-const FORMS: [&str; 3] = ["", "const", "vector"];
+const FORMS: [&str; 4] = ["", "const", "vector", "narrow"];
 
 /// The lane types a lane token stands for.
 fn lane_group(tok: &str) -> Option<Vec<&'static str>> {
@@ -261,7 +261,7 @@ fn entry(arch: &Arch, e: RawEntry) -> Result<Entry, String> {
         return Err("op must be a dotted lowercase name".into());
     }
     if !FORMS.contains(&e.form.as_str()) {
-        return Err(format!("unknown form `{}` (const, vector)", e.form));
+        return Err(format!("unknown form `{}` (const, vector, narrow)", e.form));
     }
     if e.ty.is_empty() {
         return Err("empty ty".into());

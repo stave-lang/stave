@@ -1,0 +1,35 @@
+//~ STDOUT unsized_behind.stdout
+import std.io;
+import std.mem;
+
+struct Far<T> { p: *const T, n: u32 }
+
+trait Size {
+    fn size(&self) -> usize;
+}
+
+impl Size for str {
+    fn size(&self) -> usize { return self.len(); }
+}
+
+impl Size for [u8] {
+    fn size(&self) -> usize { return self.len(); }
+}
+
+fn text(s: &str, f: fn(&str) -> usize) -> usize { return f(s); }
+
+fn first<T>(x: &T) -> &T from x { return x; }
+
+fn far(f: &Far<str>, g: Far<[u8]>) -> u32 { return f.n + g.n; }
+
+fn main() {
+    let s: &str = "abcd";
+    let b: &[u8] = mem.str_bytes(s);
+    let f = fn(x: &str) -> usize { return x.len() + 1; };
+    let n = text(s, f);
+    let k = first::<str>("xyz").size() + first::<[u8]>(b).size();
+    let p: *const str = "q" as *const str;
+    let q: *const [u8] = b as *const [u8];
+    let m = far(&Far::<str>.{ p: p, n: 3 }, Far::<[u8]>.{ p: q, n: 4 });
+    io.print(f"{n} {k} {m}\n");
+}

@@ -1,0 +1,80 @@
+//~ STDOUT byte_lit_patterns.stdout
+import std.io;
+
+const GET: &[u8] = b"GET";
+const CR: u8 = b'\r';
+const SGET: &str = "GET";
+
+enum Kind { Word, Num, End }
+
+view struct Lex { src: &[u8] }
+
+fn opt(s: Option<&[u8]>) -> u32 {
+    return match s {
+        Option.Some(b"yes") => 1,
+        Option.Some(b"no") => 2,
+        Option.Some(_) => 3,
+        Option.None => 4,
+    };
+}
+
+fn pair(a: &[u8], c: u8) -> u32 {
+    match (a, c) {
+        (b"a", b'b') => { return 1; }
+        (b"a", _) => { return 2; }
+        (_, b'c'..=b'e') => { return 3; }
+        _ => { return 4; }
+    }
+}
+
+fn iff(c: u8) -> bool {
+    match c { b'x' => { return true; } _ => {} }
+    return false;
+}
+
+fn cr(c: u8) -> bool {
+    return c == CR;
+}
+
+fn many(s: &[u8]) -> u32 {
+    let mut n = 0u32;
+    for c in s {
+        let y: u32 = match *c { b' ' => 1u32, b'\t' => 10, _ => 0 }; n = n + y;
+    }
+    return n;
+}
+
+fn tern(k: u32) -> u8 {
+    return if k == 0 then b'0' else b'1';
+}
+
+fn main() {
+    let a = opt(Option.Some(b"yes"));
+    let b = opt(Option.Some(b"no"));
+    let c = opt(Option.Some(b""));
+    let d = opt(Option.None);
+    io.print(f"{a} {b} {c} {d}\n");
+    let e = pair(b"a", b'b');
+    let f = pair(b"a", b'c');
+    let g = pair(b"b", b'd');
+    let h = pair(b"b", b'z');
+    io.print(f"{e} {f} {g} {h}\n");
+    let i = iff(b'x');
+    let j = cr(b'\r');
+    let k = many(b"a b\tc \x20");
+    let l = tern(0);
+    let m = tern(3);
+    let n = &b"hello"[1..3];
+    let o = n[0];
+    let p = b"hello".len();
+    let q = b'a' as char;
+    let r = b'z' as u32 + 1;
+    let s = b"\\\"\'\r\n\t\0".len();
+    io.print(f"{i} {j} {k} {l} {m} {o} {p} {q} {r} {s}\n");
+    let t = [b"ab", b"cde"];
+    let u = t[1].len();
+    let v = b'a'..b'd';
+    let mut w = 0u32;
+    for x in v { w = w + x as u32; }
+    io.print(f"{u} {w}\n");
+}

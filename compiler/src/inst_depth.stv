@@ -135,12 +135,14 @@ pub fn report(d: &mut diag.Diags, dp: &Deep, ds: &decls.Decls, md: &modules.Modu
     }
 }
 
-// E0902 case `graph` at the span of the node whose expansion asked for g's first cut instance
-// (a fn's name, a glue's site), with that instance's generic, or "drop glue" for a glue past the
-// node budget. Only for a cut that is stage0's (`callgraph.Graph.cut_is_stage0s`).
-pub fn report_cut(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+pub fn report_cut(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> bool {
+    if g.cut_from == NONE { return false; }
     let by = g.cut_from as usize;
-    let (f, s, z) = if g.kind.as_slice()[by] == callgraph.NK_FN then decls.span(ds, md, lx, set, t, g.decl.as_slice()[by]) else modules.tok_span(lx, set, t, g.tok.as_slice()[by]);
+    let fun = g.kind.as_slice()[by] == callgraph.NK_FN;
+    let tok = g.tok.as_slice()[by];
+    let lost = !fun && (tok == NONE || tok == callgraph.SITE_UNKNOWN);
+    if lost && g.cut_decl == NONE { return false; }
+    let (f, s, z) = if fun then decls.span(ds, md, lx, set, t, g.decl.as_slice()[by]) else if lost then decls.span(ds, md, lx, set, t, g.cut_decl) else modules.tok_span(lx, set, t, tok);
     let mut path = vec.Vec::<u8>.new();
     if g.cut_decl == NONE {
         path.extend_from_slice(mem.str_bytes("drop glue"));
@@ -150,6 +152,7 @@ pub fn report_cut(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md:
     d.begin(902, "graph");
     d.arg("generic", path.as_slice());
     d.end(f, s, z);
+    return true;
 }
 
 // The check, with the types it makes in tab (sg's own is not read).
@@ -335,7 +338,7 @@ fn site_end(ix: &inst.In, d: usize, k: u8, tok: u32) -> (u32, u32) {
     let nt = ix.cut.mate.len() as% u32;
     if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
         if ix.tk(tok) == terminals.T_L_PAREN { return (ix.mate(tok), tok); }
-        return (if k == tc_facts.T_FN then tok else NONE, tok);
+        return (tok, tok);
     }
     if k == tc_facts.T_METHOD {
         let mut p = tok + 1;

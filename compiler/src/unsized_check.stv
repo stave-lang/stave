@@ -1,0 +1,542 @@
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import layout;
+import lex;
+import resolve;
+import sigs;
+import tc_rows;
+import tc_sizes;
+import ir.types;
+import prims.col;
+import prims.ragged;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+
+const U_ARG: u8 = 9;
+const U_SELF: u8 = 10;
+
+view struct Src {
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    t: &lex.Tokens,
+    tree: &ast.Ast,
+}
+
+struct Out {
+    f: tc_rows.Unsized,
+    cur: u32,
+}
+
+impl Out {
+    fn new() -> Out {
+        return Out.{ f: tc_rows.Unsized.new(), cur: NONE };
+    }
+
+    fn add(&mut self, node: u32, ty: u32, use: u8, edit: bool) {
+        self.f.node.push(node);
+        self.f.ty.push(ty);
+        self.f.use.push(if edit then use | tc_rows.U_EDIT else use);
+        self.f.decl.push(self.cur);
+    }
+
+    fn len(&self) -> usize {
+        return self.f.node.len();
+    }
+
+    fn done(self) -> tc_rows.Unsized {
+        let Out.{ f, cur: _ } = self;
+        return f;
+    }
+}
+
+struct At {
+    node: u32,
+    ty: u32,
+    use: u8,
+    gp: u32,
+    edit: bool,
+}
+
+impl Copy for At {}
+
+fn at(node: u32, ty: u32, use: u8, edit: bool) -> At {
+    return At.{ node: node, ty: ty, use: use, gp: NONE, edit: edit };
+}
+
+pub fn quiet(tab: &types.Table, ty0: u32) -> bool {
+    let mut ty = ty0;
+    let mut behind = false;
+    loop {
+        if ty == NONE || ty == UNK || ty == ERR || tc_rows.is_lit(ty) { return true; }
+        let tag = tab.tag_of(ty);
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            behind = true;
+            ty = tab.b_of(ty);
+        } else if tag == types.TK_SLICE || tag == types.TK_ARRAY {
+            if tag == types.TK_SLICE && !behind { return false; }
+            behind = false;
+            ty = tab.a_of(ty);
+        } else {
+            if tag == types.TK_STR { return behind; }
+            if tag == types.TK_ADT || tag == types.TK_TUPLE { return tab.x(ty).len() == 0; }
+            return tag != types.TK_FN;
+        }
+    }
+}
+
+pub fn is_unsized(tab: &types.Table, ty: u32) -> bool {
+    if ty == NONE || ty == UNK || ty == ERR || tc_rows.is_lit(ty) { return false; }
+    let tag = tab.tag_of(ty);
+    return tag == types.TK_STR || tag == types.TK_SLICE;
+}
+
+struct Kid {
+    ty: u32,
+    use: u8,
+    gp: u32,
+}
+
+fn kid_n(tab: &types.Table, v: u32) -> usize {
+    if v == NONE || v == UNK || v == ERR { return 0; }
+    let tag = tab.tag_of(v);
+    if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE { return 1; }
+    if tag == types.TK_TUPLE { return tab.x(v).len(); }
+    if tag == types.TK_FN { return tab.a_of(v) as usize + 1; }
+    return if tag == types.TK_ADT then tab.x(v).len() / 3 else 0;
+}
+
+fn kid(tab: &types.Table, lo: &[u32], v: u32, j: usize) -> Kid {
+    let tag = tab.tag_of(v);
+    if tag == types.TK_REF || tag == types.TK_PTR { return Kid.{ ty: tab.b_of(v), use: tc_rows.U_NONE, gp: NONE }; }
+    if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE { return Kid.{ ty: tab.a_of(v), use: tc_rows.U_ELEMENT, gp: NONE }; }
+    let xs = tab.x(v);
+    if tag == types.TK_TUPLE { return Kid.{ ty: xs[j], use: tc_rows.U_ELEMENT, gp: NONE }; }
+    if tag == types.TK_FN { return Kid.{ ty: xs[j], use: if j < tab.a_of(v) as usize then tc_rows.U_PARAM else tc_rows.U_RESULT, gp: NONE }; }
+    let ty = if xs[3 * j] == types.GA_TYPE then xs[3 * j + 1] else NONE;
+    return Kid.{ ty: ty, use: U_ARG, gp: lo[tab.a_of(v) as usize] + j as% u32 };
+}
+
+struct Spot {
+    ty: u32,
+    up: u32,
+    step: u32,
+}
+
+impl Copy for Spot {}
+
+struct Walk {
+    q: vec.Vec<Spot>,
+    seen: vec.Vec<u32>,
+    epoch: u32,
+}
+
+impl Walk {
+    fn restart(&mut self) {
+        self.q.clear();
+        self.epoch = self.epoch + 1;
+    }
+
+    fn add(&mut self, ty: u32, up: u32, step: u32) {
+        if ty == NONE || ty == UNK || ty == ERR || self.seen.as_slice()[ty as usize] == self.epoch { return; }
+        self.seen.as_mut_slice()[ty as usize] = self.epoch;
+        self.q.push(Spot.{ ty: ty, up: up, step: step });
+    }
+
+    fn way_to(&self, at: u32, out: &mut vec.Vec<u32>) {
+        out.clear();
+        let mut i = at;
+        while i != NONE {
+            let s = self.q.as_slice()[i as usize];
+            if s.up != NONE { out.push(s.step); }
+            i = s.up;
+        }
+        let n = out.len();
+        for k in 0..n / 2 {
+            let (a, b) = (out.as_slice()[k], out.as_slice()[n - 1 - k]);
+            out.as_mut_slice()[k] = b;
+            out.as_mut_slice()[n - 1 - k] = a;
+        }
+    }
+}
+
+struct Passed {
+    first: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    into: vec.Vec<u32>,
+    use: vec.Vec<u8>,
+}
+
+impl Passed {
+    fn add(&mut self, src: u32, into: u32, use: u8) {
+        self.next.push(self.first.as_slice()[src as usize]);
+        self.first.as_mut_slice()[src as usize] = self.into.len() as% u32;
+        self.into.push(into);
+        self.use.push(use);
+    }
+}
+
+fn param_of(tab: &types.Table, ty: u32) -> u32 {
+    if ty == NONE || ty == UNK || ty == ERR || tab.tag_of(ty) != types.TK_PARAM { return NONE; }
+    return tab.a_of(ty);
+}
+
+fn stand_in_fields(sg: &sigs.Sigs, ds: &decls.Decls, w: &mut Walk, stand: &mut vec.Vec<u8>) {
+    let cx = &sg.cx;
+    let lo = cx.gens.lo.as_slice();
+    let mut held = vec.Vec::<u32>.new();
+    let mut links = Passed.{ first: col.filled(stand.len(), NONE), next: vec.Vec::<u32>.new(), into: vec.Vec::<u32>.new(), use: vec.Vec::<u8>.new() };
+    for d in 0..cx.adt_vlo.len() {
+        if cx.adt_vlo.as_slice()[d] == NONE || lo[d] == lo[d + 1] { continue; }
+        let vlo = cx.adt_vlo.as_slice()[d] as usize;
+        let own = if ds.kind.as_slice()[d] == decls.DK_ENUM then tc_rows.U_PAYLOAD else tc_rows.U_FIELD;
+        w.restart();
+        for v in 0..cx.adt_vn.as_slice()[d] as usize {
+            let flo = cx.var_flo.as_slice()[vlo + v] as usize;
+            for f in 0..cx.var_fn.as_slice()[vlo + v] as usize {
+                let ty = cx.fld_ty.as_slice()[flo + f];
+                hold(param_of(&cx.tab, ty), lo, d, own, stand, &mut held);
+                w.add(ty, NONE, 0);
+            }
+        }
+        let mut i: usize = 0;
+        while i < w.q.len() {
+            let x = w.q.as_slice()[i].ty;
+            for j in 0..kid_n(&cx.tab, x) {
+                let c = kid(&cx.tab, lo, x, j);
+                let p = param_of(&cx.tab, c.ty);
+                if p != NONE && c.use == U_ARG && lo[d] + p < lo[d + 1] {
+                    links.add(c.gp, lo[d] + p, own);
+                } else if c.use != tc_rows.U_NONE && c.use != U_ARG {
+                    hold(p, lo, d, own, stand, &mut held);
+                }
+                w.add(c.ty, i as% u32, j as% u32);
+            }
+            i = i + 1;
+        }
+    }
+    let mut k: usize = 0;
+    while k < held.len() {
+        let mut l = links.first.as_slice()[held.as_slice()[k] as usize];
+        while l != NONE {
+            let g = links.into.as_slice()[l as usize];
+            if stand.as_slice()[g as usize] == tc_rows.U_NONE {
+                stand.as_mut_slice()[g as usize] = links.use.as_slice()[l as usize];
+                held.push(g);
+            }
+            l = links.next.as_slice()[l as usize];
+        }
+        k = k + 1;
+    }
+}
+
+fn hold(p: u32, lo: &[u32], d: usize, use: u8, stand: &mut vec.Vec<u8>, held: &mut vec.Vec<u32>) {
+    if p == NONE || lo[d] + p >= lo[d + 1] || stand.as_slice()[(lo[d] + p) as usize] != tc_rows.U_NONE { return; }
+    stand.as_mut_slice()[(lo[d] + p) as usize] = use;
+    held.push(lo[d] + p);
+}
+
+fn positions(sg: &mut sigs.Sigs, ds: &decls.Decls) {
+    let cx = &sg.cx;
+    let lo = cx.gens.lo.as_slice();
+    let n = cx.gens.node.len();
+    let mut stand = col.filled(n, tc_rows.U_NONE);
+    let mut w = Walk.{ q: vec.Vec::<Spot>.new(), seen: col.filled(cx.tab.len(), 0u32), epoch: 0 };
+    stand_in_fields(sg, ds, &mut w, &mut stand);
+    let mut way = ragged.Ragged::<u32>.new();
+    let mut at = col.filled(n, NONE);
+    let mut step = col.filled(n, NONE);
+    let mut row = vec.Vec::<u32>.new();
+    for d in 0..ds.decls() {
+        if lo[d] == lo[d + 1] { continue; }
+        w.restart();
+        if ds.kind.as_slice()[d] == decls.DK_TYPE_ALIAS {
+            let target = cx.ty.as_slice()[d];
+            let r = param_of(&cx.tab, target);
+            if r != NONE && lo[d] + r < lo[d + 1] { stand.as_mut_slice()[(lo[d] + r) as usize] = U_SELF; }
+            w.add(target, NONE, 0);
+        }
+        let mut i: usize = 0;
+        while i < w.q.len() {
+            let x = w.q.as_slice()[i].ty;
+            for j in 0..kid_n(&cx.tab, x) {
+                let c = kid(&cx.tab, lo, x, j);
+                let p = param_of(&cx.tab, c.ty);
+                if p != NONE && lo[d] + p < lo[d + 1] {
+                    let g = (lo[d] + p) as usize;
+                    let use = if c.use == U_ARG then stand.as_slice()[c.gp as usize] else c.use;
+                    if stand.as_slice()[g] == tc_rows.U_NONE { stand.as_mut_slice()[g] = use; }
+                    if at.as_slice()[g] == NONE {
+                        at.as_mut_slice()[g] = i as% u32;
+                        step.as_mut_slice()[g] = j as% u32;
+                    }
+                }
+                w.add(c.ty, i as% u32, j as% u32);
+            }
+            i = i + 1;
+        }
+        for g in lo[d] as usize..lo[d + 1] as usize {
+            row.clear();
+            if at.as_slice()[g] != NONE {
+                w.way_to(at.as_slice()[g], &mut row);
+                row.push(step.as_slice()[g]);
+            }
+            way.push_row(row.as_slice());
+        }
+    }
+    sg.cx.gens.stand = stand;
+    sg.cx.gens.way = way;
+}
+
+fn type_kids(tree: &ast.Ast, base: usize, g: usize, out: &mut vec.Vec<u32>) {
+    out.clear();
+    let ks = tree.kids.row(g);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        if tree.kind.as_slice()[c] == K_TYPE { out.push(c as% u32); }
+    }
+}
+
+pub fn written(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, node: u32, ty: u32, use: u8) -> tc_rows.Unsized {
+    let mut out = Out.new();
+    let _ = place(&Src.{ sg: sg, ds: ds, t: t, tree: tree }, it, at(node, ty, use, true), &mut out);
+    return out.done();
+}
+
+pub fn given(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, node: u32, ty: u32, gp: u32) -> tc_rows.Unsized {
+    let mut out = Out.new();
+    let edit = sg.cx.gens.is_view.as_slice()[gp as usize];
+    let _ = place(&Src.{ sg: sg, ds: ds, t: t, tree: tree }, it, At.{ node: node, ty: ty, use: U_ARG, gp: gp, edit: edit }, &mut out);
+    return out.done();
+}
+
+fn place(x: &Src, it: u32, a0: At, out: &mut Out) -> bool {
+    let tab = &x.sg.cx.tab;
+    if a0.node == NONE || quiet(tab, a0.ty) { return false; }
+    let n0 = out.len();
+    let mut st = vec.Vec::<At>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    st.push(a0);
+    while st.len() > 0 {
+        let a = st.as_slice()[st.len() - 1];
+        st.truncate(st.len() - 1);
+        if a.node == NONE || quiet(tab, a.ty) { continue; }
+        step(x, it, a, &mut st, &mut kids, out);
+    }
+    return out.len() > n0;
+}
+
+fn step(x: &Src, it: u32, a: At, st: &mut vec.Vec<At>, kids: &mut vec.Vec<u32>, out: &mut Out) {
+    let (tab, tree) = (&x.sg.cx.tab, x.tree);
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = a.node as usize;
+    let tok = tree.tok.as_slice()[g];
+    let first = consteval.tk(x.t, tok);
+    let tag = tab.tag_of(a.ty);
+    if is_unsized(tab, a.ty) && a.use != tc_rows.U_NONE {
+        let use = if a.use == U_ARG then x.sg.cx.gens.stand.as_slice()[a.gp as usize] else a.use;
+        if use != tc_rows.U_NONE && use != U_SELF {
+            out.add(a.node, a.ty, use, a.edit);
+            return;
+        }
+    }
+    let k = tree.kind.as_slice()[g];
+    if first == terminals.T_L_BRACKET {
+        let h = if k == node_kinds.KIND_GENERIC_ARG then consteval.child(tree, base, g, node_kinds.KIND_ARR_OR_IDX) else a.node;
+        let e = if h == NONE then NONE else consteval.child(tree, base, h as usize, K_TYPE);
+        if tag == types.TK_ARRAY || tag == types.TK_SLICE { st.push(at(e, tab.a_of(a.ty), tc_rows.U_ELEMENT, a.edit)); }
+        return;
+    }
+    if k != node_kinds.KIND_TYPE_BASE {
+        st.push(At.{ node: consteval.first_child(tree, base, g), ty: a.ty, use: a.use, gp: a.gp, edit: a.edit });
+        return;
+    }
+    if first == terminals.T_AMP || first == terminals.T_AMP_AMP || first == terminals.T_STAR {
+        if tag == types.TK_REF || tag == types.TK_PTR { st.push(at(consteval.first_child(tree, base, g), tab.b_of(a.ty), tc_rows.U_NONE, a.edit)); }
+        return;
+    }
+    if first == terminals.T_L_PAREN {
+        type_kids(tree, base, g, kids);
+        let close = tree.tok_end.as_slice()[g] - 1;
+        if kids.len() == 1 && consteval.tk(x.t, close - 1) != terminals.T_COMMA {
+            st.push(At.{ node: kids.as_slice()[0], ty: a.ty, use: a.use, gp: a.gp, edit: a.edit });
+        } else if tag == types.TK_TUPLE && tab.x(a.ty).len() == kids.len() {
+            for j in 0..kids.len() {
+                st.push(at(kids.as_slice()[j], tab.x(a.ty)[j], tc_rows.U_ELEMENT, a.edit));
+            }
+        }
+        return;
+    }
+    if first == terminals.T_KW_FN {
+        type_kids(tree, base, g, kids);
+        if tag != types.TK_FN { return; }
+        let n = tab.a_of(a.ty) as usize;
+        if kids.len() != n && kids.len() != n + 1 { return; }
+        for j in 0..kids.len() {
+            st.push(at(kids.as_slice()[j], tab.x(a.ty)[j], if j < n then tc_rows.U_PARAM else tc_rows.U_RESULT, a.edit));
+        }
+        return;
+    }
+    let ga = consteval.child(tree, base, g, node_kinds.KIND_GENERIC_ARGS);
+    if ga == NONE { return; }
+    let gens = &x.sg.cx.gens;
+    let u = x.sg.cx.uses.last(it, (g - base) as% u32);
+    if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return; }
+    let d = x.sg.cx.uses.target.as_slice()[u as usize];
+    let ks = tree.kids.row(ga as usize);
+    let lo = gens.lo.as_slice()[d as usize];
+    if gens.lo.as_slice()[d as usize + 1] - lo != ks.len() as% u32 { return; }
+    let alias = x.ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS;
+    if !alias && (tag != types.TK_ADT || tab.a_of(a.ty) != d) { return; }
+    for j in 0..ks.len() {
+        let gp = lo + j as% u32;
+        let whole = gens.stand.as_slice()[gp as usize] == U_SELF;
+        let ty = if alias then along(x, a.ty, gp) else kid(tab, gens.lo.as_slice(), a.ty, j).ty;
+        if ty == NONE { continue; }
+        let edit = a.edit && gens.is_view.as_slice()[gp as usize];
+        st.push(At.{ node: (base + ks[j] as usize) as% u32, ty: ty, use: if whole then a.use else U_ARG, gp: if whole then a.gp else gp, edit: edit });
+    }
+}
+
+fn along(x: &Src, root: u32, gp: u32) -> u32 {
+    let (tab, gens) = (&x.sg.cx.tab, &x.sg.cx.gens);
+    let way = gens.way.row(gp as usize);
+    if way.len() == 0 && gens.stand.as_slice()[gp as usize] != U_SELF { return NONE; }
+    let mut ty = root;
+    for i in 0..way.len() {
+        if way[i] as usize >= kid_n(tab, ty) { return NONE; }
+        ty = kid(tab, gens.lo.as_slice(), ty, way[i] as usize).ty;
+    }
+    return ty;
+}
+
+fn signature(x: &Src, d: usize, it: u32, g: usize, edit: bool, out: &mut Out, bad: &mut vec.Vec<u32>) {
+    let (sg, ds, t, tree) = (x.sg, x.ds, x.t, x.tree);
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let ps = sg.params.row(d);
+    let pn = consteval.child(tree, base, g, node_kinds.KIND_PARAMS);
+    let tested = ds.flags.as_slice()[d] & decls.F_TEST != 0;
+    if pn != NONE && !tested {
+        let ks = tree.kids.row(pn as usize);
+        let mut i: usize = 0;
+        for j in 0..ks.len() {
+            let p = base + ks[j] as usize;
+            if tree.kind.as_slice()[p] != K_PARAM { continue; }
+            if i < ps.len() {
+                let sp = consteval.child(tree, base, p, node_kinds.KIND_SELF_PARAM);
+                if sp == NONE {
+                    if place(x, it, at(consteval.child(tree, base, p, K_TYPE), ps[i], tc_rows.U_PARAM, edit), out) { spoil(bad, d, i as% u32); }
+                } else if is_unsized(&sg.cx.tab, ps[i]) {
+                    out.add(sp, ps[i], tc_rows.U_PARAM, false);
+                    spoil(bad, d, i as% u32);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let rc = consteval.child(tree, base, g, node_kinds.KIND_RET_CLAUSE);
+    if rc != NONE && place(x, it, at(consteval.child(tree, base, rc as usize, K_TYPE), sg.cx.ty.as_slice()[d], tc_rows.U_RESULT, edit), out) { spoil(bad, d, NONE); }
+}
+
+fn spoil(bad: &mut vec.Vec<u32>, d: usize, j: u32) {
+    bad.push(d as% u32);
+    bad.push(j);
+}
+
+fn declared(x: &Src, out: &mut Out, bad: &mut vec.Vec<u32>) {
+    let (sg, ds, tree) = (x.sg, x.ds, x.tree);
+    let mut kids = vec.Vec::<u32>.new();
+    for d in 0..ds.decls() {
+        let k = ds.kind.as_slice()[d];
+        let f = ds.flags.as_slice()[d];
+        let it = ds.item.as_slice()[d];
+        let n = ds.node.as_slice()[d];
+        if it == NONE || n == NONE { continue; }
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let g = base + n as usize;
+        let ty = sg.cx.ty.as_slice()[d];
+        out.cur = d as% u32;
+        if k == decls.DK_FN || k == decls.DK_METHOD || k == decls.DK_TRAIT_METHOD {
+            if f & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) != 0 { continue; }
+            let p = ds.parent.as_slice()[d];
+            let bound = k == decls.DK_METHOD && p != NONE && ds.impl_trait.as_slice()[p as usize] != NONE;
+            signature(x, d, it, g, !bound, out, bad);
+        } else if k == decls.DK_FIELD {
+            let p = ds.parent.as_slice()[d] as usize;
+            let variant = ds.kind.as_slice()[p] == decls.DK_VARIANT;
+            let o = if variant then ds.parent.as_slice()[p] as usize else p;
+            out.cur = o as% u32;
+            if place(x, it, at(consteval.child(tree, base, g, K_TYPE), ty, if variant then tc_rows.U_PAYLOAD else tc_rows.U_FIELD, ds.flags.as_slice()[o] & decls.F_VIEW != 0), out) { spoil(bad, d, NONE); }
+        } else if k == decls.DK_VARIANT && f & decls.F_TUPLE != 0 {
+            type_kids(tree, base, g, &mut kids);
+            let ps = sg.params.row(d);
+            out.cur = ds.parent.as_slice()[d];
+            let borrowed = ds.flags.as_slice()[ds.parent.as_slice()[d] as usize] & decls.F_VIEW != 0;
+            for j in 0..kids.len() {
+                if j < ps.len() && place(x, it, at(kids.as_slice()[j], ps[j], tc_rows.U_PAYLOAD, borrowed), out) { spoil(bad, d, j as% u32); }
+            }
+        } else if k == decls.DK_CONST || k == decls.DK_STATIC {
+            if place(x, it, at(consteval.child(tree, base, g, K_TYPE), ty, if k == decls.DK_STATIC then tc_rows.U_STATIC else tc_rows.U_CONST, true), out) { spoil(bad, d, NONE); }
+        } else if k == decls.DK_TYPE_ALIAS {
+            if place(x, it, at(consteval.child(tree, base, g, K_TYPE), ty, tc_rows.U_NONE, false), out) { spoil(bad, d, NONE); }
+        } else if k == decls.DK_IMPL {
+            let s = ds.impl_self_ty.as_slice()[d];
+            if s != NONE { let _ = place(x, it, at(base as% u32 + s, ty, tc_rows.U_NONE, false), out); }
+        }
+    }
+}
+
+pub fn instance_value(sg: &mut sigs.Sigs, ds: &decls.Decls, held: &[u32], temps: &[u32], args: &[u32]) -> u32 {
+    let mut any = false;
+    for j in 0..args.len() / 3 {
+        if args[3 * j] == types.GA_TYPE && no_layout(sg, ds, args[3 * j + 1]) { any = true; }
+    }
+    if !any { return NONE; }
+    for i in 0..held.len() + temps.len() {
+        let h = if i < held.len() then held[i] else temps[i - held.len()];
+        if !sigs.has_params(&sg.cx.tab, h) { continue; }
+        let v = tc_sizes.subst_safe(&mut sg.cx.tab, h, args);
+        if no_layout(sg, ds, v) { return v; }
+    }
+    return NONE;
+}
+
+fn no_layout(sg: &mut sigs.Sigs, ds: &decls.Decls, ty: u32) -> bool {
+    if ty == NONE || ty == ERR || sigs.has_params(&sg.cx.tab, ty) || consteval.has_error(&sg.cx.tab, ty) { return false; }
+    let (st, _, _) = consteval.type_layout(&mut sg.cx, ds, ty, 0);
+    return st == layout.LS_UNK;
+}
+
+pub fn check(sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) -> tc_rows.Unsized {
+    positions(sg, ds);
+    let mut out = Out.new();
+    let mut bad = vec.Vec::<u32>.new();
+    declared(&Src.{ sg: &*sg, ds: ds, t: t, tree: tree }, &mut out, &mut bad);
+    if bad.len() == 0 { return out.done(); }
+    let mut ps = ragged.Ragged::<u32>.new();
+    let mut k: usize = 0;
+    for d in 0..sg.params.rows() {
+        let mut row = vec.Vec::<u32>.new();
+        row.extend_from_slice(sg.params.row(d));
+        while k < bad.len() && bad.as_slice()[k] as usize == d {
+            let j = bad.as_slice()[k + 1];
+            if j == NONE {
+                sg.cx.ty.as_mut_slice()[d] = ERR;
+            } else {
+                row.as_mut_slice()[j as usize] = ERR;
+            }
+            k = k + 2;
+        }
+        ps.push_row(row.as_slice());
+    }
+    sg.params = ps;
+    return out.done();
+}

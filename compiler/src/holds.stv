@@ -52,6 +52,7 @@ import callgraph;
 import decls;
 import depth_walk;
 import diag;
+import diag_forget;
 import diag_kinds;
 import diag_sigs;
 import consteval;
@@ -774,14 +775,7 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, w: &mut depth_walk.Walk, 
     return false;
 }
 
-// E0005 case `type` for the types the bodies build too deep through fields (the walk of
-// `holds_in` goes on from the declarations' roots, measured again here without reports: what
-// they reached has nothing left to report). Per body in decl order, the types of its node rows
-// in row order, then those of its bindings: at the first row whose type reaches a type too deep
-// no type before reached, once per body. A body whose walk closes a by-value cycle no
-// declaration closed is left open (`Facts.open`): stage0 reports it (E0423) as this walk does
-// not.
-pub fn body_depths(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+pub fn body_depths(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     // the type budget counts the declarations' substitutions only
     let max0 = tab.cnt_max;
@@ -789,7 +783,7 @@ pub fn body_depths(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sig
     let nopend = col.filled(ds.decls(), false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
-    let mut at = vec.Vec::<u32>.new();
+    let mut at = vec.Vec::<(u32, u32)>.new();
     let mut open = vec.Vec::<u32>.new();
     let mut unk = vec.Vec::<u32>.new();
     let (mut w, ok) = decls_walked(sg, &mut tab, &sh, &mut pa, ds, md, tree);
@@ -801,7 +795,8 @@ pub fn body_depths(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sig
     tab.cnt_max = max0;
     sg.cx.tab = tab;
     for k in 0..at.len() {
-        let (f, s, z) = diag_tc.node_span(tree, lx, set, t, at.as_slice()[k]);
+        let (node, tok) = at.as_slice()[k];
+        let (f, s, z) = if node != NONE then diag_tc.node_span(tree, lx, set, t, node) else diag_forget.site_span(lx, set, t, cut, tok);
         typedepth.report(d, f, s, z);
     }
     for k in 0..open.len() {
@@ -816,8 +811,6 @@ pub fn body_depths(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sig
     }
 }
 
-// The answers of `inst_depths`: nothing new, or stage0's report is not decided here (else the
-// global token of the call site to report at).
 pub const INST_NONE: u32 = NONE;
 pub const INST_OPEN: u32 = NONE - 1;
 
@@ -825,14 +818,6 @@ pub const INST_OPEN: u32 = NONE - 1;
 pub const INST_STAGE: &str = "typeck";
 pub const INST_REFUSAL: &str = "a generic instance or drop glue whose types reach a type nested too deep or a by-value cycle, without its diagnostic";
 
-// Whether an instance of the graph (its type arguments, and the types of its generic fn's body
-// with them put in when that body has no error) or a type a drop glue drops reaches a type too
-// deep that no declaration and no body reached, or a by-value cycle none closed (stage0: E0005
-// case `type` at the instance's first site, E0423). Worded (the site's token) when one fn
-// instance alone reaches a new cause, the same one with the nodes taken in order and in reverse
-// (a node before it in one order is after it in the other, so no other node reaches its causes
-// and no order of stage0's decides another place), its types fit the table, no walk closes a
-// cycle, and every edge into it has one site. `INST_OPEN` otherwise.
 pub fn inst_depths(sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, c: &tc_rows.Typeck, cg: &callgraph.Graph) -> u32 {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let max0 = tab.cnt_max;
@@ -840,38 +825,24 @@ pub fn inst_depths(sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t
     let nopend = col.filled(ds.decls(), false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
-    let mut r = INST_NONE;
     let (mut w, ok) = bodies_walked(sg, &mut tab, &sh, &mut pa, ds, md, tree, c);
-    if ok {
-        let mut w1 = w.duplicate();
-        let fwd = inst_pass(&mut w1, &mut tab, &sh, &mut pa, ds, tree, c, cg, false);
-        r = fwd;
-        if fwd != INST_NONE && fwd != INST_OPEN {
-            let rev = inst_pass(&mut w, &mut tab, &sh, &mut pa, ds, tree, c, cg, true);
-            r = if rev != fwd || cg.kind.as_slice()[fwd as usize] != callgraph.NK_FN then INST_OPEN else one_site(cg, fwd);
-        }
-    }
+    let r = if ok then inst_pass(&mut w, &mut tab, &sh, &mut pa, ds, tree, c, cg) else INST_NONE;
     tab.cnt_max = max0;
     sg.cx.tab = tab;
     return r;
 }
 
-// The one site of the edges into node m, `INST_OPEN` if they have more or none known.
-fn one_site(cg: &callgraph.Graph, m: u32) -> u32 {
-    let mut site = NONE;
+fn first_site(cg: &callgraph.Graph, m: u32) -> u32 {
+    let mut site = INST_OPEN;
     for e in 0..cg.to.len() {
         if cg.to.as_slice()[e] != m { continue; }
         let s = cg.site.as_slice()[e];
-        if s == callgraph.SITE_UNKNOWN || (site != NONE && s != site) { return INST_OPEN; }
-        site = s;
+        if s != callgraph.SITE_UNKNOWN && s < site { site = s; }
     }
-    return if site == NONE then INST_OPEN else site;
+    return site;
 }
 
-// The graph's nodes in order (`rev`: in reverse), the walk going on from the bodies': the one
-// node that reaches a new cause, `INST_NONE` for none, `INST_OPEN` for more, a cycle, or a
-// substitution too tall.
-fn inst_pass(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, cg: &callgraph.Graph, rev: bool) -> u32 {
+fn inst_pass(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, cg: &callgraph.Graph) -> u32 {
     let comps0 = w.comps.rows();
     let mut closed = vec.Vec::<bool>.with_capacity(tab.len());
     for ty in 0..tab.len() {
@@ -879,11 +850,8 @@ fn inst_pass(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes,
     }
     let mut ir = InstRoots.{ closed: closed, g_lo: col.filled(ds.decls(), NONE), g_n: col.filled(ds.decls(), 0u32), pool: vec.Vec::<u32>.new(), mark: col.filled(tab.len(), NONE), tys: vec.Vec::<u32>.new(), rows: vec.Vec::<u32>.new() };
     let mut roots = vec.Vec::<u32>.new();
-    let mut found = INST_NONE;
-    let nn = cg.kind.len();
-    for j in 0..nn {
-        let n = if rev then nn - 1 - j else j;
-        if !inst_roots(&mut ir, tab, ds, tree, c, cg, n, &mut roots) { return INST_OPEN; }
+    for n in 0..cg.kind.len() {
+        let fits = inst_roots(&mut ir, tab, ds, tree, c, cg, n, &mut roots);
         let before = w.n_causes;
         for q in 0..roots.len() {
             let r = roots.as_slice()[q];
@@ -891,13 +859,10 @@ fn inst_pass(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes,
             if w.seen.as_slice()[r as usize] { continue; }
             check_root(w, tab, sh, pa, r);
         }
-        if w.n_causes > before {
-            if found != INST_NONE { return INST_OPEN; }
-            found = n as% u32;
-        }
+        if !fits || w.n_causes > before { return first_site(cg, n as% u32); }
         if w.comps.rows() > comps0 { return INST_OPEN; }
     }
-    return found;
+    return INST_NONE;
 }
 
 // The types an instance's walk starts from (`inst_depths`).
@@ -936,7 +901,7 @@ fn inst_roots(ir: &mut InstRoots, tab: &mut types.Table, ds: &decls.Decls, tree:
     if c.fx.body.as_slice()[du] & tc_facts.B_ERROR != 0 { return true; }
     if ir.g_lo.as_slice()[du] == NONE {
         ir.g_lo.as_mut_slice()[du] = ir.pool.len() as% u32;
-        body_types(ds, tree, c, ir.closed.as_slice(), du, &mut ir.tys, &mut ir.rows);
+        let _ = body_types(ds, tree, c, ir.closed.as_slice(), du, &mut ir.tys, &mut ir.rows);
         for q in 0..ir.tys.len() {
             let ty = ir.tys.as_slice()[q];
             if ir.mark.as_slice()[ty as usize] == dj { continue; }
@@ -975,7 +940,7 @@ fn bodies_walked(sg: &mut sigs.Sigs, tab: &mut types.Table, sh: &layout.Shapes, 
     }
     let (mut w, ok) = decls_walked(sg, tab, sh, pa, ds, md, tree);
     if ok {
-        let mut at = vec.Vec::<u32>.new();
+        let mut at = vec.Vec::<(u32, u32)>.new();
         let mut open = vec.Vec::<u32>.new();
         let mut unk = vec.Vec::<u32>.new();
         bodies_walk(&mut w, tab, sh, pa, ds, tree, c, &mut at, &mut open, &mut unk);
@@ -998,14 +963,12 @@ fn decl_walk(w: &mut depth_walk.Walk, tab: &mut types.Table, sg: &sigs.Sigs, sh:
     return true;
 }
 
-// The bodies' types measured (`body_depths`): the row each body reports at into `at`, the bodies
-// whose walk closed a by-value cycle into `open`.
-fn bodies_walk(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, at: &mut vec.Vec<u32>, open: &mut vec.Vec<u32>, unk: &mut vec.Vec<u32>) {
+fn bodies_walk(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, at: &mut vec.Vec<(u32, u32)>, open: &mut vec.Vec<u32>, unk: &mut vec.Vec<u32>) {
     let mut tys = vec.Vec::<u32>.new();
     let mut rows = vec.Vec::<u32>.new();
     for dj in 0..ds.decls() {
         w.grow(tab.len());
-        body_types(ds, tree, c, w.seen.as_slice(), dj, &mut tys, &mut rows);
+        let nodes = body_types(ds, tree, c, w.seen.as_slice(), dj, &mut tys, &mut rows);
         let comps0 = w.comps.rows();
         for q in 0..tys.len() {
             let ty = tys.as_slice()[q];
@@ -1015,8 +978,9 @@ fn bodies_walk(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shape
             check_root(w, tab, sh, pa, ty);
             if w.n_causes > before {
                 unk.push(dj as% u32);
-                // a call's binding: its span (the call's) is not taken here
-                if rows.as_slice()[q] == NONE { open.push(dj as% u32); } else { at.push(rows.as_slice()[q]); }
+                let r = rows.as_slice()[q];
+                let tok = if q < nodes then NONE else binding_tok(&c.fx, dj as% u32, c.last_pass.as_slice()[dj], r);
+                if q >= nodes && tok == NONE { open.push(dj as% u32); } else { at.push((if q < nodes then r else NONE, tok)); }
                 break;
             }
         }
@@ -1027,11 +991,23 @@ fn bodies_walk(w: &mut depth_walk.Walk, tab: &mut types.Table, sh: &layout.Shape
     }
 }
 
-fn body_types(ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, skip: &[bool], dj: usize, tys: &mut vec.Vec<u32>, rows: &mut vec.Vec<u32>) {
+fn binding_tok(fx: &tc_facts.Facts, d: u32, pass: u32, k: u32) -> u32 {
+    let mut tok = NONE;
+    let mut lo: u32 = 0;
+    for r in 0..fx.rows() {
+        let b = fx.blo.as_slice()[r];
+        if fx.d.as_slice()[r] != d || fx.pass.as_slice()[r] != pass || b == NONE || b > k || (tok != NONE && b <= lo) { continue; }
+        tok = fx.tok.as_slice()[r];
+        lo = b;
+    }
+    return tok;
+}
+
+fn body_types(ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, skip: &[bool], dj: usize, tys: &mut vec.Vec<u32>, rows: &mut vec.Vec<u32>) -> usize {
     tys.clear();
     rows.clear();
     let it = ds.item.as_slice()[dj];
-    if c.last_pass.as_slice()[dj] == 0 || it == NONE { return; }
+    if c.last_pass.as_slice()[dj] == 0 || it == NONE { return 0; }
     let g = tree.item_node.as_slice()[it as usize] as usize + ds.node.as_slice()[dj] as usize;
     let lo = g - tree.size.as_slice()[g] as usize;
     let cols = [&c.nty.as_slice()[lo..g + 1], &c.loc.as_slice()[lo..g + 1]];
@@ -1044,21 +1020,19 @@ fn body_types(ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, skip: &[bool
             rows.push((lo + j) as% u32);
         }
     }
-    // then the type arguments of the body's calls (row NONE). These are the bindings of every
-    // generic step of the check, a superset of the calls' instance arguments: one more type
-    // measured that reaches nothing new changes no report, and one that reaches a new cause
-    // refuses the body.
-    if dj >= c.fx.b_lo.len() { return; }
+    let nodes = tys.len();
+    if dj >= c.fx.b_lo.len() { return nodes; }
     let b0 = c.fx.b_lo.as_slice()[dj] as usize;
     let bn = c.fx.b_n.as_slice()[dj] as usize;
-    if b0 == NONE as usize { return; }
+    if b0 == NONE as usize { return nodes; }
     for k in b0..b0 + bn {
         if k >= c.fx.bw.len() { break; }
         let v = c.fx.bw.as_slice()[k];
         if v & 0xc000_0000 != 0 || v as usize >= skip.len() || skip[v as usize] { continue; }
         tys.push(v);
-        rows.push(NONE);
+        rows.push(k as% u32);
     }
+    return nodes;
 }
 
 // The cycles of one component (positions 0..n of its members), split again by the fields cut.

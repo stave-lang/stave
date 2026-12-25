@@ -138,7 +138,8 @@ const S_P_GTGT: u8 = 49;
 const S_P_CARET: u8 = 50;
 const S_P_PIPE: u8 = 51;
 const S_BAD: u8 = 52;
-const NSTATES: usize = 53;
+const S_W_B: u8 = 53;
+const NSTATES: usize = 54;
 
 // Packed DFA transition actions (high byte of trans[s * 256 + b]).
 const ACT_CONT: u8 = 0;
@@ -306,6 +307,8 @@ fn fill_code_row(trans: &mut [u16], cls: &[u8; 256], st: u8, after_dot: bool) {
         } else if c & C_IDSTART != 0 {
             if b == B_A {
                 v = tr(ACT_START, S_W_A);
+            } else if b == B_B {
+                v = tr(ACT_START, S_W_B);
             } else if b == B_F {
                 v = tr(ACT_START, S_W_F);
             } else {
@@ -476,6 +479,10 @@ fn build_trans(cls: &[u8; 256]) -> vec.Vec<u16> {
 
     fill_idcont(t, cls, S_W_F, S_WORD);
     set_tr(t, S_W_F, B_DQUOTE, tr(ACT_CONT, S_FMT));
+
+    fill_idcont(t, cls, S_W_B, S_WORD);
+    set_tr(t, S_W_B, B_DQUOTE, tr(ACT_CONT, S_STR));
+    set_tr(t, S_W_B, B_QUOTE, tr(ACT_CONT, S_CHAR));
 
     fill_idcont(t, cls, S_WORD, S_WORD);
 
@@ -830,7 +837,7 @@ fn find_utf8_limit(src: &[u8], chunk_count: usize) -> (usize, usize) {
 
 struct ChunkSummary {
     nl: u32,
-    map: [u8; 53],
+    map: [u8; 54],
 }
 
 impl Copy for ChunkSummary {}
@@ -886,20 +893,20 @@ fn summarize_chunk(d: &Dfa, src: &[u8], lo: usize, hi: usize) -> ChunkSummary {
     let trans = d.trans.as_slice();
     let mut nl: u32 = 0;
     let mut k = NSTATES;
-    let mut slots = [0u8; 53];
-    let mut owner = [0u8; 53];
+    let mut slots = [0u8; 54];
+    let mut owner = [0u8; 54];
     for s in 0..NSTATES {
         slots[s] = s as% u8;
         owner[s] = s as% u8;
     }
-    let mut seen = [255u8; 53];
+    let mut seen = [255u8; 54];
     let mut i = lo;
     while i < hi && k > 1 {
         let b = src[i];
         if b == B_NL { nl = nl + 1; }
         let bu = b as usize;
         let mut new_k: usize = 0;
-        let mut remap = [0u8; 53];
+        let mut remap = [0u8; 54];
         for r in 0..k {
             let ns = (trans[(slots[r] as usize) * 256 + bu] & 0xff) as% u8;
             let mut slot = seen[ns as usize];
@@ -928,9 +935,9 @@ fn summarize_chunk(d: &Dfa, src: &[u8], lo: usize, hi: usize) -> ChunkSummary {
             cur = (trans[(cur as usize) * 256 + (b as usize)] & 0xff) as% u8;
             i = i + 1;
         }
-        return ChunkSummary.{ nl: nl, map: [cur; 53] };
+        return ChunkSummary.{ nl: nl, map: [cur; 54] };
     }
-    let mut map = [0u8; 53];
+    let mut map = [0u8; 54];
     for s in 0..NSTATES {
         map[s] = slots[owner[s] as usize];
     }
@@ -1040,7 +1047,7 @@ fn sort_chunk_errs(out: &mut TokWriter, start_idx: usize) {
 }
 
 fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, closed_by_quote: bool, at_eof: bool, eof_lim: usize, out: &mut TokWriter) {
-    if state == S_WORD || state == S_W_A || state == S_W_AS || state == S_W_F {
+    if state == S_WORD || state == S_W_A || state == S_W_AS || state == S_W_F || state == S_W_B {
         if e - s == 1 && src[s] == B_UNDERSCORE {
             push_tok(out, tables.T_UNDERSCORE as u16, s, e, ln);
             return;
@@ -1072,7 +1079,7 @@ fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, clos
     }
     if state == S_STR || state == S_STR_ESC {
         if closed_by_quote {
-            push_tok(out, tables.T_STR_LIT as u16, s, e, ln);
+            push_tok(out, if src[s] == B_B then (tables.T_BYTE_STR_LIT as u16) else tables.T_STR_LIT as u16, s, e, ln);
         } else {
             push_err(out, if at_eof then E_EOF_IN_LITERAL else E_NEWLINE_IN_LITERAL, s, e);
             push_tok(out, KIND_ERROR, s, e, ln);
@@ -1086,7 +1093,7 @@ fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, clos
     }
     if state == S_CHAR_HEAD || state == S_CHAR || state == S_CHAR_ESC {
         if closed_by_quote {
-            push_tok(out, tables.T_CHAR_LIT as u16, s, e, ln);
+            push_tok(out, if src[s] == B_B then (tables.T_BYTE_LIT as u16) else tables.T_CHAR_LIT as u16, s, e, ln);
         } else {
             push_err(out, if at_eof then E_EOF_IN_LITERAL else E_NEWLINE_IN_LITERAL, s, e);
             push_tok(out, KIND_ERROR, s, e, ln);
@@ -1333,7 +1340,7 @@ pub fn lex_with(d: &Dfa, src: &[u8], chunk_count: usize) -> LexOut {
     }
 
     let m = if req_chunks > body_len then body_len else if req_chunks == 0 then 1 else req_chunks;
-    let mut summaries = col.filled(m, ChunkSummary.{ nl: 0, map: [0u8; 53] });
+    let mut summaries = col.filled(m, ChunkSummary.{ nl: 0, map: [0u8; 54] });
     thread.par_for_mut(summaries.as_mut_slice(), fn(c: usize, out: &mut ChunkSummary) {
         let lo = start_off + (c * body_len) / m;
         let hi = start_off + ((c + 1) * body_len) / m;
@@ -1653,7 +1660,7 @@ pub fn lex_batch_with(d: &Dfa, bytes: &[u8], file_off: &[u64], chunk_count: usiz
     });
 
     let ch_ro = chunks.as_slice();
-    let mut summaries = col.filled(total_chunks, ChunkSummary.{ nl: 0, map: [0u8; 53] });
+    let mut summaries = col.filled(total_chunks, ChunkSummary.{ nl: 0, map: [0u8; 54] });
     let sum_base = mem.slice_ptr_mut(summaries.as_mut_slice()) as usize;
     thread.par_for(0, total_chunks, fn(c: usize) {
         let ch = ch_ro[c];

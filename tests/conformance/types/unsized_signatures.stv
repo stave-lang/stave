@@ -1,0 +1,33 @@
+//~ CHECK-ONLY
+fn unused(s: str) {} //~ ERROR E0221
+fn read(s: str) -> usize { return s.len(); } //~ ERROR E0221
+fn bytes(n: u32, xs: [u8]) -> usize { return xs.len(); } //~ ERROR E0221
+fn result() -> str { return "a"; } //~ ERROR E0221
+fn pair(p: (u32, str)) {} //~ ERROR E0221
+fn many(p: [str; 3]) {} //~ ERROR E0221
+fn behind(p: &(u8, str)) -> usize { return p.1.len(); } //~ ERROR E0221
+fn rows(p: &[[u8]]) -> usize { return p[0usize].len(); } //~ ERROR E0221
+fn maybe(p: Option<str>) {} //~ ERROR E0221
+fn held(p: &Option<[u8]>) {} //~ ERROR E0221
+fn callback(f: fn(str) -> u32) {} //~ ERROR E0221
+fn source(f: fn() -> str) {} //~ ERROR E0221
+fn generic<T>(p: [T]) {} //~ ERROR E0221
+fn generic_result<T>(p: &[T]) -> [T] { return p; } //~ ERROR E0221
+
+trait Tr {
+    fn a(self) -> u32;
+    fn b(x: Self) -> u32;
+    fn c(x: str) -> u32; //~ ERROR E0221
+}
+
+impl Tr for str {
+    fn a(self) -> u32 { return 1; } //~ ERROR E0221
+    fn b(x: Self) -> u32 { return 2; } //~ ERROR E0221
+    fn c(x: &str) -> u32 { return 3; } //~ ERROR E0905
+}
+
+fn calls() {
+    let n = read("abc");
+}
+
+fn main() {}

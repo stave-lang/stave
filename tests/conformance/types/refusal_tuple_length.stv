@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+fn arg(p: (u8, u8)) {}
+
+fn longer(a: u8, b: u8) -> (u8, u8) {
+    return (a, b, a); //~ ERROR E0201
+}
+
+fn shorter(a: u8) -> (u8, u8) {
+    return (a,); //~ ERROR E0201
+}
+
+fn literals(x: u32) {
+    let a: (u32, u32) = (1, 2, 3); //~ ERROR E0201
+    let b: (u32, u32) = (1,); //~ ERROR E0201
+    let c: (u32, (u32, u8)) = (1, (2, 3, 4)); //~ ERROR E0201
+    let d: (u32, u32) = (x, 2, 3); //~ ERROR E0201
+    let e: (u32,) = (1, 2); //~ ERROR E0201
+    arg((1, 2, 3)); //~ ERROR E0201
+    let f: [(u8, u8); 1] = [(1, 2, 3)]; //~ ERROR E0201
+    let g: (u32, u32) = (nope, 2, 3); //~ ERROR E0101
+    let h: () = (1,); //~ ERROR E0201
+    let i: () = (x, 2, 1.5); //~ ERROR E0201
+    let j: () = (nope,); //~ ERROR E0101
+    let k: (u32, ()) = (1, (2, 3)); //~ ERROR E0201
+}

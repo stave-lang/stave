@@ -255,6 +255,20 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   most 62 and so are exact in that low half, the high 64 bits are
   `low(x1, y1) ^ ((low(x1, y0) ^ low(x0, y1)) >> 32)` (no `reverse_bits`, which GPU kernels
   lack).
+- Lanes from two vectors, N the lane count, lane 0 first:
+  - `a.zip_lo(b)` is `a[0], b[0], a[1], b[1], ..` up to lane N/2 - 1 of both, `a.zip_hi(b)` the
+    same from lane N/2. `a.unzip_even(b)` is the even lanes of `a`, then those of `b`,
+    `a.unzip_odd(b)` the odd ones. With `l = a.zip_lo(b)` and `h = a.zip_hi(b)`,
+    `l.unzip_even(h)` is `a` and `l.unzip_odd(h)` is `b`. The halves are those of the whole
+    vector, never of its 128-bit blocks. A vector below 128 bits has a class of its own where the
+    table has a row of form `narrow`: its halves are joined and split again.
+  - `v.narrow_sat_unsigned(w)` (signed lanes of 16, 32 or 64 bits, N ≤ 32) gives the lanes of
+    `v`, then of `w`, as unsigned lanes of half the width: a negative lane is 0, one above the
+    largest value is that value.
+- `TxN.of(a, b, ..)` takes N arguments (E0201), lane 0 first, evaluated left to right. When every
+  argument is a literal, with or without `-`, the call is class N (table form `const`), else M;
+  the name of a `const` is data as a literal is, but counts as M. `TxN.iota()` has the value i in
+  lane i, on float lanes too.
 - Integer vector arithmetic needs a mode (`+%`, `+|`, `checked_add`). Plain `+ - *` is E0604.
 - Shifts: per-lane amounts ≥ bits trap (`<<`, `>>`) or are masked (`<<%`, `>>%`), as for scalars.
   A constant out-of-range amount is E0205.
@@ -268,6 +282,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
     read 0, are never written, and are not checked. If an active lane is out of range
     (`i + k ≥ s.len()`), the op traps `Bounds`; a masked store checks every active lane before it
     writes any.
+  - `TxN.load_ptr(p: *const T)` and `v.store_ptr(p: *mut T)` are unsafe operations (E0803) and
+    check nothing: `p` points to N lanes that may be read, or written. `p` is aligned to T, not to
+    the vector.
   - Gather traps if any active index is ≥ len. Scatter traps on an out-of-range active index. On
     duplicate indices the highest lane wins (defined, not UB).
   - Aligned forms require `s: &[T align A]` with A ≥ the vector size in bytes (E0606), obtained
@@ -335,6 +352,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | mask to_bits | `m.to_bits()` | M 16, N (movmsk) | N | N | M | N 8, M |
 | select | `m.select(a, b)` | N | N | N | N | N |
 | load/store unaligned | `TxN.load(s, i)` / `v.store(s, i)` | N | N | N | N | N |
+| load/store through a pointer (unsafe) | `TxN.load_ptr(p)`, `v.store_ptr(p)` | N | N | N | N | N |
 | load/store aligned | `TxN.load_aligned(s, i)` | N | N | N | N | N |
 | masked load/store 32/64-bit | `TxN.load_masked(s, i, m)`, `v.store_masked(s, i, m)` | M | N | N | M | N |
 | masked load/store 8/16-bit | same | M | M | N | M | N |
@@ -351,6 +369,11 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | reduce add ordered (float) | `v.reduce_add_ordered(init)` | N f64, M | M | M | M | N (fadda) |
 | prefix scan add | `v.scan_add()`, `v.scan_add_wrap()` (int) | N i64/u64, M | M | M | N i64/u64, M | N i64/u64, M |
 | permute (const indices) | `v.permute::<[i0, …]>()` | N | M 8/16, N | M 8, N | N | N |
+| interleave, low halves | `a.zip_lo(b)` | M | M | M | M | M |
+| interleave, high halves | `a.zip_hi(b)` | M | M | M | M | M |
+| even lanes of both, 128 bits or more | `a.unzip_even(b)` | N 32, M | N 32, M | N 16/32, M | M | M 64, N |
+| even lanes of both, below 128 bits | same | M | M | M | M | M |
+| odd lanes of both | `a.unzip_odd(b)` | M | M | M | M | M |
 | table lookup bytes (out-of-range → 0) | `tbl.lookup(idx)` | N (16 B) | M | N (+avx512vbmi), M | N | N |
 | in-block table lookup bytes | `tbl.lookup16(idx)` | N | N | N | N | N |
 | lane extract (constant lane) | `v.extract::<K>()` | N | N 64/float, M | N 64/float, M | N | N |
@@ -365,6 +388,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | N | N | N | M | M |
 | narrow truncating | `v.narrow_wrap(w)` | N 64, M | N 64, M | M 16, N | M | N |
 | narrow saturating | `v.narrow_sat(w)` | N i16/i32, M | N i16/i32, M | N i16/i32, M | M | M |
+| narrow saturating, signed to unsigned | `v.narrow_sat_unsigned(w)` | M | M | M | M | M |
 | int widen one step | `v as i32x4`, `v as% i32x4` (from 16-bit lanes) | N | N | N | N | N |
 | int narrow one step, wrapping | `v as% i16x4` (from 32-bit lanes) | N | M | N | N | N |
 | int → float exact (e.g. i32 → f64) | `v as f64x4` | M u32, N | M u32, N | N | M 8, N | M 8, N |
@@ -374,6 +398,8 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | float → int checked | `v as? i32x4` (Option) | M | M | M | M | M |
 | f16 ↔ f32 convert | `v as f32x8` / `v as~ f16x8` | U | N (+f16c) | N | N | N |
 | splat | `TxN.splat(x)` | M 16, N | N | N | N | N |
+| lane by lane | `TxN.of(a, b, ..)` | N literals, M | N literals, M | N literals, M | N literals, M | N literals, M |
+| lane numbers | `TxN.iota()` | N | N | N | N | N |
 | bitcast / split / join | `v.bitcast::<UxM>()`, `v.split()`, `TxN.join(a, b)` | N | N | N | N | N |
 | tail mask | `maskWxN.first_n(k)` | M | M | M | M | N (whilelt) |
 

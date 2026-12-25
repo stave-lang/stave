@@ -659,7 +659,7 @@ fn fold_exec(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, 
             o = x;
         } else if op == ops.IR_T_SLICE_DOT_LEN && on == 1 {
             let s = opnd_at(m, ol);
-            if s.kind != model.O_VALUE { return (false, TERM_ZERO); }
+            if s.kind != model.O_VALUE { return (true, opaque); }
             let sv = s.id;
             if emit {
                 if *out_n >= out.len() { return (false, TERM_ZERO); }

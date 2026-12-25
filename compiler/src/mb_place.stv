@@ -864,13 +864,9 @@ impl mb.Builder {
         return true;
     }
 
-    // `?` on the chain's value: the value moves into a temporary; the error path returns a
-    // constant when its error type carries no origin (`Option.None`, non-view `Result.Err`), or a
-    // copy of the `Err` payload when it does; the other goes on with its payload.
     fn try_step(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, c: usize) -> bool {
         let p = self.cw(c, C_P);
-        let row = x.fx.find(p);
-        if row == NONE || x.fx.kind.as_slice()[row as usize] != tc_facts.T_TRY {
+        if x.fx.find_kind(p, tc_facts.T_TRY) == NONE {
             self.unknown(mir.Q_TRY);
             return false;
         }
@@ -907,7 +903,16 @@ impl mb.Builder {
         self.terminate(mir.T_BRANCH, cont, err);
         self.switch_to(err);
         let top = self.f.len() - 1;
-        if !err_ref {
+        let made = x.fx.find_kind(p, tc_facts.T_TRAIT);
+        if made != NONE && et != NONE {
+            self.try_convert(x, m, n, p, hold, err_idx, et, made as usize);
+            if self.state == mir.S_UNKNOWN { return false; }
+            if bt_ref {
+                self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
+                if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
+            }
+            self.leave(x, m, mir.DP_TRY, p, p, p);
+        } else if !err_ref {
             if bt_ref {
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
                 if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
@@ -953,6 +958,29 @@ impl mb.Builder {
         return self.try_done(x, m, n, c);
     }
 
+    fn try_convert(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, p: u32, hold: u32, err_idx: u32, et: u32, row: usize) {
+        let plo = self.extend(m, 0, 0, mir.PJ_ENUM_FIELD, err_idx, 0, et);
+        let cp = self.is_copy(x, et);
+        self.pending(if cp then mir.O_COPY else mir.O_MOVE, hold, plo, 1, et, n as% u32);
+        self.pending_span(p, p);
+        let s0 = self.stm.len();
+        let to = x.fx.val.as_slice()[row];
+        self.call_finish(x, m, n, row, 1, to, NONE);
+        for s in s0..self.stm.len() { self.stmt_span(s as% u32, p, p); }
+        if self.state == mir.S_UNKNOWN { return; }
+        let i = self.v.len() - 1;
+        if self.v.as_slice()[i].tag != mb.V_PLACE {
+            self.unknown(mir.Q_TRY);
+            return;
+        }
+        let w = self.v.as_slice()[i].local;
+        self.pop_value();
+        self.diag.set_local_span(self.body, w, p, p);
+        if self.temps.len() > 0 && self.temps.as_slice()[self.temps.len() - 1] == w { self.temps.truncate(self.temps.len() - 1); }
+        self.op_of_place(x, m, w, 0, 0, to, n as% u32, true);
+        self.pending_span(p, p);
+    }
+
     // The path after the `?` at the chain's token: the payload out of the held value (`C_T` the
     // block, `C_RES` the hold, `C_ACT` its type). False when the body is refused.
     fn try_done(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, c: usize) -> bool {
@@ -961,7 +989,7 @@ impl mb.Builder {
         let bt = self.cw(c, C_ACT);
         self.switch_to(self.cw(c, C_T));
         let last = p == x.tree.tok_end.as_slice()[n] - 1;
-        let pt = if last then x.nty[n] else x.fx.val.as_slice()[x.fx.find(p) as usize];
+        let pt = if last then x.nty[n] else x.fx.val.as_slice()[x.fx.find_kind(p, tc_facts.T_TRY) as usize];
         self.op_of_place(x, m, hold, 0, 0, bt, n as% u32, true);
         self.pending_span(p, p);
         let _ = self.put_temp(x, m, mir.RV_USE, 1, pt, n);
