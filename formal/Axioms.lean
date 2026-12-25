@@ -11,6 +11,7 @@ import Boundary
 import Threads
 import Joined
 import Core
+import A64
 
 open Lean
 
@@ -19,7 +20,7 @@ namespace Axioms
 def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
-  [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined, `Core]
+  [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined, `Core, `A64]
 
 structure Seen where
   names : NameSet := {}

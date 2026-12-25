@@ -51,6 +51,7 @@ code owes:
 | `Threads` | chunks, parallel loops, locks, scopes, joins |
 | `Joined` | a program and its imports in one machine, over one heap: where the libraries above meet |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
+| `A64` | pure Lean decoder, state, step semantics, and core theorems for the integer, branch, load/store, pair, atomic, barrier, hint, PAC/BTI, exception, and system-register subset of AArch64 (FP/NEON/SVE excluded); exe `a64test` |
 | `Axioms` | no theorems; its build fails if a theorem of any library rests on an axiom outside the three below or on an opaque definition |
 
 "Certificate" below means data that the search for a proof leaves behind and a small checker reads.
