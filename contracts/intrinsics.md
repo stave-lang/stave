@@ -459,6 +459,16 @@ from an executable's in:
   `main_addr`, `gpu_table`, `dl_*`, and with host hooks `syscallN`; the five intrinsics above everywhere
   else.
 
+**WebAssembly** (arch `wasm`; `runtime-wasm/` only). Their names and signatures are in
+`compiler/ir/src/intrinsics.stv`, not in `contracts/tables/intrinsics.toml`.
+
+| Intrinsic | Arch | Lowering |
+|---|---|---|
+| `wasm_heap_base() -> usize` | wasm32 | the first page behind the shadow stack and the static data |
+| `wasm_memory_grow(pages: u32) -> u32` | wasm32 | `memory.grow`: the page count before, or 2^32 - 1 if the memory did not grow |
+| `wasm_memory_size() -> u32` | wasm32 | `memory.size`: the page count |
+| `wasm_unreachable() -> never` | wasm32 | `unreachable`: ends the instance with a trap. It has no result, and lowering puts nothing behind it in its block |
+
 **PTX** (arch `ptx`): `std.gpu` (the device operations of kernels, gpu-ops.md "Device operations
 in checked IR"), the GPU program runtime (package `runtime-gpu/`, bound as `runtime` for
 `gpu-sm86` through `[target.gpu-sm86.dependencies]`), and `std` backends for `gpu-sm86` use the

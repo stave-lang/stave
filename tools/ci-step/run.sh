@@ -171,9 +171,16 @@ case "$step" in
   # programs under qemu `-cpu Nehalem`, STAVE_CPU and the dispatch trace, the simd sidecars
   # (`differential SECTION...`).
   differential) sh tools/ci-step/stage1-differential.sh "$@" ;;
-  # The conformance corpus (`tests/conformance`, every non-`_` directory): checks every `//~`
-  # annotation and `expected.*` expectation with stage1.
-  stage1-conformance) run_stave test tests/conformance "$@" ;;
+  stage1-conformance)
+    mkdir -p target
+    _rc=0
+    run_stave test tests/conformance "$@" > target/conformance.txt || _rc=$?
+    cat target/conformance.txt
+    [ $_rc -eq 0 ] || exit $_rc
+    grep -q '^conformance: .* 0 not run (stage not implemented)$' target/conformance.txt || {
+      echo "stage1-conformance: a program was not built: a stage is missing, or the IR verifier refused what the compiler made" >&2
+      exit 1
+    } ;;
   a64-conformance)
            if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
            sh tools/ci-step/a64-conformance.sh ;;
