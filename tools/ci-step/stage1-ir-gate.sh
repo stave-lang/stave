@@ -296,8 +296,15 @@ done <<'EOF'
 1|error: ir opt reads a `release checked` module|@DIR@/lowered.ir
 1|error: ir opt reads a `release checked` module|--passes=base @OPT@
 1|bad.ir:|@DIR@/bad.ir
+0||--dump-phase=late @IN@
+0||--passes=base --dump-phase=late @IN@
+2|--dump and --dump-phase exclude each other|--dump=inline --dump-phase=late @IN@
 EOF
 echo "stage1-ir-gate: opt command line $cliok / $clicases cases exit and report as cli.md says"
+if ! "$S1" ir opt --dump-phase=late "$cin" > "$CLI/late.ir" 2> "$CLI/late.err" || [ -s "$CLI/late.err" ] || [ ! -s "$CLI/late.ir" ] || ! "$S1" ir check "$CLI/late.ir" > "$CLI/late-check.out" 2> "$CLI/late-check.err" || [ -s "$CLI/late-check.err" ]; then
+  echo "OPT LATE CHECK DIFF: $(head -c 200 "$CLI/late.err" "$CLI/late-check.err" 2>/dev/null | tr '\n' ' ')"
+  fail=1
+fi
 
 LIST="$OUT/roots.txt"
 corpus_roots "$OUT" > "$OUT/roots-all.txt"

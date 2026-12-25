@@ -6,13 +6,6 @@
 // (exit 2 otherwise) and prints the resulting canonical `checked` module (`claim` lines and
 // `@<inst>.u` entries).
 //
-// `stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
-// [--verify-phases] [--limit NAME=N]... FILE` (contracts/cli-stage1.md): on a `release checked`
-// FILE, canonicalized before the first round, the rounds of rule P1, each `canon(C*(X(D(M'))))`,
-// then the base passes and `canon`: the module at level `opt`, or the decision tables of every
-// round, or the canonical module after X, after C*, or after B. With `--passes=base` the rounds
-// are left out (rule P3). The stage1 verifier checks the module printed and, with
-// `--verify-phases`, the canonical module after every phase of every round (a fault: exit 3).
 // `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt|elide FILE`, `opt ... FILE`, and
 // `build FILE [-o OUT]`; `emit`, which compiles a program, is `ir_emit`'s.
 import ir_build;
@@ -56,7 +49,7 @@ pub fn run() -> i32 {
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
     if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stave: usage: stave ir check|fmt|elide FILE, stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stave ir build FILE [-o OUT], stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
+        io.eprint("stave: usage: stave ir check|fmt|elide FILE, stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE, stave ir build FILE [-o OUT], stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
@@ -136,6 +129,7 @@ pub const SHOW_DUMP: u8 = 0;
 pub const SHOW_INLINE: u8 = 1;
 pub const SHOW_CLEAN: u8 = 2;
 pub const SHOW_OUTPUT: u8 = 3;
+pub const SHOW_LATE: u8 = 4;
 
 fn opt_run(a: &[string.String]) -> i32 {
     let mut lim = decide.Limits.table();
@@ -158,6 +152,9 @@ fn opt_run(a: &[string.String]) -> i32 {
             phased = true;
         } else if text.eq_str(f, "--dump-phase=base") && !phased {
             phased = true;
+        } else if text.eq_str(f, "--dump-phase=late") && !phased {
+            show = SHOW_LATE;
+            phased = true;
         } else if (text.eq_str(f, "--passes=base") || text.eq_str(f, "--passes=full")) && !passed {
             only_base = text.eq_str(f, "--passes=base");
             passed = true;
@@ -178,7 +175,7 @@ fn opt_run(a: &[string.String]) -> i32 {
         k = k + 1;
     }
     if k + 1 != a.len() || text.starts_with(a[k].as_bytes(), mem.str_bytes("--")) {
-        io.eprint("stave: usage: stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE\n");
+        io.eprint("stave: usage: stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE\n");
         return 2;
     }
     if dump && phased {
@@ -206,7 +203,15 @@ fn opt_run(a: &[string.String]) -> i32 {
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let n = if only_base then 0 else lim.rounds;
-    let code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
+    let to = if show == SHOW_LATE then SHOW_OUTPUT else show;
+    let mut code = optimize_direct(file, &mut ld.m, &lim, n, to, verify, true, &mut out, &mut err);
+    if code == 0 && show == SHOW_LATE {
+        let v = late.audit(&ld.m, lim.late > 0);
+        late.run(&mut ld.m, &v);
+        canon.canon(&mut ld.m);
+        out.truncate(0);
+        code = finish_phase(file, "late", &mut ld.m, true, true, &mut out, &mut err);
+    }
     let _ = io.write_all(2, err.as_slice());
     if code == 0 { let _ = io.write_all(1, out.as_slice()); }
     return code;

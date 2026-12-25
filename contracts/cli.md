@@ -465,12 +465,13 @@ Outputs and statuses of the code-generating commands:
   - `fmt FILE`: prints the canonical text of the loaded module on stdout, at FILE's level.
   - `elide FILE`: requires a `lowered` FILE (non-`lowered`: exit 2) and prints the canonical
     `checked` text on stdout (`claim` lines and `@<inst>.u` entries included).
-  - `opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE`:
+  - `opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE`:
     runs the release passes of [opt-passes.md](opt-passes.md), `full` (default, rule P1) or `base`
     (rule P3), on a `release checked` FILE, canonicalized before the first round, and prints the
     module at level `opt` on stdout in the file's form (preserving the stack section). `--dump=inline`
     prints decision tables (`--passes=base`: usage error); `--dump-phase=P` prints after phase P
-    (`inline` / `clean` require `--passes=full`); `--verify-phases` verifies every phase of every
+    (`inline` / `clean` require `--passes=full`; `late` prints the module behind the late step, which the
+    bounds audit does not read); `--verify-phases` verifies every phase of every
     round (`FILE: internal error: <phase>: @<inst>: MSG`, exit 3 on failure); `--limit NAME=N`
     overrides `[limits]` (`opt.toml`) subject to opt-passes.md K3 (`rounds=0`: usage error).
   - `build FILE [-o OUT]`: loads FILE (promoting `lowered` with `whole = true`), requires `main`,
