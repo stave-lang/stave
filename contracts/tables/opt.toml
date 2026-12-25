@@ -24,16 +24,6 @@
 #                   is inlined whatever the caller's budget; with call_saved 3, 3 takes a getter
 #                   that builds a slice from two fields (two `addr.field`, two `load`, a pointer
 #                   `cast`, `slice.make`: weight 6), as `Vec.as_slice`
-#   mem scalar loops site late
-#                   the phases of section 12, run on x86-64: 1 on, 0 off; `mem` 2 also lets stores
-#                   pass a `&mut` param
-#   strict          1: a fn the bounds audit refuses is an error instead of a second run
-#   unroll_trip     the most trips of a loop that is unrolled whole
-#   unroll_weight   the most weight of its copies
-#   unswitch        the most weight of a loop that is copied for an invariant test
-#   thread_weight   the most weight of a block copied to thread a jump through it
-#   slot_discount const_discount
-#                   what an argument that is a slot address or a constant takes off S
 #
 # [term]: the weight of each terminator.
 #
