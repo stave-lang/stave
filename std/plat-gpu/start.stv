@@ -1,0 +1,34 @@
+import runtime.start;
+import std.bytes;
+
+pub fn argc() -> usize {
+    return start.argc();
+}
+
+pub fn arg_c(i: usize) -> Option<bytes.Cs> {
+    let p = start.arg(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("arg gave the address of a string that stays mapped") bytes.known(p));
+}
+
+pub fn env_c(i: usize) -> Option<bytes.Cs> {
+    let p = start.env_at(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("env_at gave the address of a string that stays mapped") bytes.known(p));
+}
+
+pub struct Env {
+    i: usize,
+}
+
+pub fn envs() -> Env {
+    return Env.{ i: 0 };
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        let e = env_c(self.i);
+        self.i = self.i + 1;
+        return e;
+    }
+}

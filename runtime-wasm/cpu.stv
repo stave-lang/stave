@@ -79,19 +79,16 @@ pub fn close(raw: u64) -> u64 {
 }
 
 pub fn detect() -> u64 {
-    return unsafe("cpu_baseline only yields a constant") cpu_baseline();
+    return unsafe("entry: the intrinsic only yields a constant") cpu_baseline();
 }
 
-pub unsafe("called once, before main")
-fn init() {
+pub fn init() {
     let w = detect();
-    unsafe("single-threaded wasm32 init writes WORD once") {
-        WORD = w;
-    }
+    unsafe("cell: this target runs one thread, and no reference to WORD exists") { WORD = w; }
 }
 
 pub fn features() -> u64 {
-    let w = unsafe("WORD holds the constant baseline feature mask once initialized") WORD;
+    let w = unsafe("cell: this target runs one thread, and no reference to WORD exists") WORD;
     if w == 0 { return detect(); }
     return w;
 }

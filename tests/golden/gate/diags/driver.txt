@@ -18,14 +18,14 @@ src/lib.stv:11:22: error[E0814]: a library cannot use the GPU: the export `lib.n
   src/lib.stv:11:22: `std.gpu.Device.open` needs the GPU
   fix: do this work on the calling thread, or in the host program
 === conformance/driver/neg_lib_hooks_io
-src/lib.stv:9:19: error[E1401]: the export `lib.nl_say` reaches `runtime_hosted_x86_64.sys.sc3`, which makes a system call: a library with `host = "hooks"` has no `io`
+src/lib.stv:9:19: error[E1401]: the export `lib.nl_say` reaches `runtime_hosted_x86_64.sys.sc`, which makes a system call: a library with `host = "hooks"` has no `io`
   src/lib.stv:9:19: `lib.nl_say` must not have `io`
   src/lib.stv:10:5: call on the way
   src/lib.stv:6:19: call on the way
   <ROOT>/std/io.stv:LL:CC: call on the way
   <ROOT>/std/io.stv:LL:CC: call on the way
   <ROOT>/runtime/os.stv:LL:CC: call on the way
-  fix: change the calls so that `runtime_hosted_x86_64.sys.sc3` is not reached, or write `host = "linux"` in `[lib]`
+  fix: change the calls so that `runtime_hosted_x86_64.sys.sc` is not reached, or write `host = "linux"` in `[lib]`
 === conformance/driver/neg_lib_manifest
 stave.toml:5:8: error[E1002]: `host` in `[lib]` must be `"linux"` or `"hooks"`, not "windows"
   stave.toml:5:8: unknown host

@@ -1,0 +1,27 @@
+import runtime.atomic;
+import std.cell;
+
+pub struct Word32 {
+    pub v: cell.UnsafeCell<u32>,
+}
+
+pub struct Word64 {
+    pub v: cell.UnsafeCell<u64>,
+}
+
+unsafe("the value is read and written only by atomic instructions") impl Sync for Word32 {}
+unsafe("the value is read and written only by atomic instructions") impl Sync for Word64 {}
+
+impl Word32 {
+    pub fn load(&self) -> u32 { return unsafe("the address is that of a live aligned u32") atomic.load_u32(self.v.get() as *const u32); }
+    pub fn swap(&self, x: u32) -> u32 { return unsafe("the address is that of a live aligned u32") atomic.swap_u32(self.v.get(), x); }
+    pub fn add(&self, x: u32) -> u32 { return unsafe("the address is that of a live aligned u32") atomic.fetch_add_u32(self.v.get(), x); }
+    pub fn cas(&self, old: u32, new: u32) -> u32 { return unsafe("the address is that of a live aligned u32") atomic.cas_u32(self.v.get(), old, new); }
+}
+
+impl Word64 {
+    pub fn load(&self) -> u64 { return unsafe("the address is that of a live aligned u64") atomic.load_u64(self.v.get() as *const u64); }
+    pub fn swap(&self, x: u64) -> u64 { return unsafe("the address is that of a live aligned u64") atomic.swap_u64(self.v.get(), x); }
+    pub fn add(&self, x: u64) -> u64 { return unsafe("the address is that of a live aligned u64") atomic.fetch_add_u64(self.v.get(), x); }
+    pub fn cas(&self, old: u64, new: u64) -> u64 { return unsafe("the address is that of a live aligned u64") atomic.cas_u64(self.v.get(), old, new); }
+}

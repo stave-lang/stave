@@ -12,23 +12,20 @@
 // `new` of each type is a path fixed by the compiler (contracts/intrinsics.md): its body must
 // stay one `return` of a struct literal whose operands are const-exprs over the parameters.
 
-import runtime.atomic as rt;
+import plat.word;
 import std.cell;
-import std.core;
 
 pub struct U32 {
-    v: cell.UnsafeCell<u32>,
+    w: word.Word32,
 }
-
-unsafe("the value is read and written only by atomic instructions") impl core.Sync for U32 {}
 
 impl U32 {
     pub fn new(v: u32) -> U32 {
-        return U32.{ v: cell.UnsafeCell::<u32>.new(v) };
+        return U32.{ w: word.Word32.{ v: cell.UnsafeCell::<u32>.new(v) } };
     }
 
     pub fn load(&self) -> u32 {
-        return unsafe("the cell is an aligned u32 that lives as long as self") rt.load_u32(self.v.get() as *const u32);
+        return self.w.load();
     }
 
     pub fn store(&self, x: u32) {
@@ -36,32 +33,30 @@ impl U32 {
     }
 
     pub fn swap(&self, x: u32) -> u32 {
-        return unsafe("the cell is an aligned u32 that lives as long as self") rt.swap_u32(self.v.get(), x);
+        return self.w.swap(x);
     }
 
     pub fn fetch_add(&self, x: u32) -> u32 {
-        return unsafe("the cell is an aligned u32 that lives as long as self") rt.fetch_add_u32(self.v.get(), x);
+        return self.w.add(x);
     }
 
     pub fn compare_exchange(&self, old: u32, new: u32) -> Result<u32, u32> {
-        let was = unsafe("the cell is an aligned u32 that lives as long as self") rt.cas_u32(self.v.get(), old, new);
+        let was = self.w.cas(old, new);
         return if was == old then Result.Ok(was) else Result.Err(was);
     }
 }
 
 pub struct U64 {
-    v: cell.UnsafeCell<u64>,
+    w: word.Word64,
 }
-
-unsafe("the value is read and written only by atomic instructions") impl core.Sync for U64 {}
 
 impl U64 {
     pub fn new(v: u64) -> U64 {
-        return U64.{ v: cell.UnsafeCell::<u64>.new(v) };
+        return U64.{ w: word.Word64.{ v: cell.UnsafeCell::<u64>.new(v) } };
     }
 
     pub fn load(&self) -> u64 {
-        return unsafe("the cell is an aligned u64 that lives as long as self") rt.load_u64(self.v.get() as *const u64);
+        return self.w.load();
     }
 
     pub fn store(&self, x: u64) {
@@ -69,16 +64,28 @@ impl U64 {
     }
 
     pub fn swap(&self, x: u64) -> u64 {
-        return unsafe("the cell is an aligned u64 that lives as long as self") rt.swap_u64(self.v.get(), x);
+        return self.w.swap(x);
     }
 
     pub fn fetch_add(&self, x: u64) -> u64 {
-        return unsafe("the cell is an aligned u64 that lives as long as self") rt.fetch_add_u64(self.v.get(), x);
+        return self.w.add(x);
     }
 
     pub fn compare_exchange(&self, old: u64, new: u64) -> Result<u64, u64> {
-        let was = unsafe("the cell is an aligned u64 that lives as long as self") rt.cas_u64(self.v.get(), old, new);
+        let was = self.w.cas(old, new);
         return if was == old then Result.Ok(was) else Result.Err(was);
+    }
+}
+
+pub struct U64s<const N: usize> {
+    pub v: cell.UnsafeCell<[u64; N]>,
+}
+
+unsafe("the words are reached only as U64 cells") impl<const N: usize> Sync for U64s<N> {}
+
+impl<const N: usize> U64s<N> {
+    pub fn cells(&self) -> &[U64; N] from self {
+        return unsafe("a U64 is one u64 and nothing else, so an array of u64 in a cell is an array of U64") &*(self as *const U64s<N> as *const [U64; N]);
     }
 }
 

@@ -1,0 +1,44 @@
+//~ TARGET x86_64-linux
+//~ STDOUT thread_cpu_off.stdout
+import std.cpu;
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+fn text(b: &vec.Vec<u8>) -> string.String {
+    let mut s = vec.Vec::<u8>.new();
+    for i in 0..b.len() { s.push(if b[i] == 10u8 then 47u8 else b[i]); }
+    return string.String.from_utf8(s).unwrap();
+}
+
+fn child() {
+    let f = cpu.features();
+    let avx2 = f & cpu.AVX2 != 0;
+    let bmi2 = f & cpu.BMI2 != 0;
+    let sse42 = f & cpu.SSE42 != 0;
+    io.print(f"{avx2} {bmi2} {sse42}\n");
+}
+
+fn main() {
+    if env.count() > 1 {
+        child();
+        return;
+    }
+    let f = cpu.features();
+    if f & cpu.AVX2 == 0 || f & cpu.BMI2 == 0 { io.eprint("this CPU has no AVX2 or no BMI2: the rows show less\n"); }
+    let image = io.read_file("/proc/self/exe").unwrap();
+    let values = ["-avx2,-bmi2", "-bmi2,-avx", "-sse42,-avx2,-bmi2", "-avx2,-cuda,-bmi2"];
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("child"));
+    for i in 0..values.len() {
+        let v = values[i];
+        let mut e = vec.Vec::<string.String>.new();
+        e.push(f"STAVE_CPU={v}");
+        let r = process.run_image_env("names", image.as_slice(), args.as_slice(), "/", e.as_slice(), true, 20000).unwrap();
+        let o = text(&r.stdout);
+        let x = text(&r.stderr);
+        io.print(f"[{v}] {r.exit} {o}{x}\n");
+    }
+}

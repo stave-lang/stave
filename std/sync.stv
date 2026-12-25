@@ -18,54 +18,57 @@
 // whose operands are const-exprs over the parameters. `Mutex.lock`, `Once.get_or_init`, and
 // `lock_pair` are fixed paths too: the rank check knows them as the acquisitions of rank R.
 
-import runtime.atomic;
-import runtime.host;
+import plat.futex;
+import plat.host;
+import plat.word;
 import runtime.link;
-import runtime.os;
 import runtime.panic;
+import std.atomic as shared;
 import std.core;
 import std.cell;
+import std.mem;
 
 fn poisoned() -> never {
     panic.trap(panic.KIND_POISONED, panic.user_site());
 }
 
-unsafe("w is a mutex's lock word that outlives its guards") fn lock_or_trap(w: *mut u32) {
-    if !unsafe("w is a mutex's lock word (this fn's obligation)") host.lock(w) { poisoned(); }
-}
+struct Poisoned {}
 
-unsafe("w is a mutex's lock word that outlives its guards") fn try_or_trap(w: *mut u32) -> bool {
-    let r = unsafe("w is a mutex's lock word (this fn's obligation)") host.try_lock(w);
-    if r == host.POISONED { poisoned(); }
-    return r == host.TAKEN;
+impl host.Refuse for Poisoned {
+    fn refuse(self) -> never {
+        poisoned();
+    }
 }
 
 pub struct Mutex<T, const R: u32> {
-    word: cell.UnsafeCell<u32>,
+    word: word.Word32,
     v: cell.UnsafeCell<T>,
 }
 
-unsafe("the value is reached only under the lock; moving the mutex moves the value") impl<T: core.Send, const R: u32> core.Send for Mutex<T, R> {}
 unsafe("the lock serializes every access to the value") impl<T: core.Send, const R: u32> core.Sync for Mutex<T, R> {}
 
 impl<T, const R: u32> Mutex<T, R> {
     pub fn new(v: T) -> Mutex<T, R> {
-        return Mutex::<T, R>.{ word: cell.UnsafeCell::<u32>.new(0), v: cell.UnsafeCell::<T>.new(v) };
+        return Mutex::<T, R>.{ word: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) }, v: cell.UnsafeCell::<T>.new(v) };
     }
 
     // Blocks until the lock is free, then holds it while the guard lives.
     pub fn lock(&self) -> MutexGuard<T, R> from self {
-        if link.is_lib() {
-            unsafe("word is this mutex's lock word; it lives as long as self") { lock_or_trap(self.word.get()); }
-        } else {
-            unsafe("word is this mutex's lock word; it lives as long as self") { atomic.lock(self.word.get()); }
-        }
-        return MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 };
+        return self.guard();
+    }
+
+    fn guard(&self) -> MutexGuard<T, R> from self {
+        return MutexGuard::<T, R>.{ held: host.lock(&self.word, Poisoned.{}), v: &self.v };
     }
 
     pub fn try_lock(&self) -> Option<MutexGuard<T, R>> from self {
-        let ok = if link.is_lib() then unsafe("word is this mutex's lock word; it lives as long as self") try_or_trap(self.word.get()) else unsafe("word is this mutex's lock word; it lives as long as self") atomic.try_lock(self.word.get());
-        return if ok then Option.Some(MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 }) else Option.None;
+        match host.try_lock(&self.word) {
+            Option.Some(held) => { return Option.Some(MutexGuard::<T, R>.{ held: held, v: &self.v }); }
+            Option.None => {
+                if link.is_lib() { if host.is_poisoned(&self.word) { poisoned(); } }
+                return Option.None;
+            }
+        }
     }
 
     // f(&mut value) under the lock.
@@ -88,72 +91,57 @@ impl<T, const R: u32> Mutex<T, R> {
 // Locks two mutexes of one rank, lower address first, so that threads naming one pair in either
 // order cannot deadlock. The same mutex twice can never be granted: it traps `Deadlock`.
 pub fn lock_pair<A, B, const R: u32>(a: &Mutex<A, R>, b: &Mutex<B, R>) -> (MutexGuard<A, R>, MutexGuard<B, R>) from a + b {
-    let wa = a.word.get();
-    let wb = b.word.get();
-    let (pa, pb) = (wa as usize, wb as usize);
+    let pa = a.word.v.get() as usize;
+    let pb = b.word.v.get() as usize;
     if pa == pb {
         panic.trap(panic.KIND_DEADLOCK, panic.user_site());
     }
-    if link.is_lib() {
-        unsafe("wa and wb are the lock words of a and b, which outlive the guards") {
-            lock_or_trap(if pa < pb then wa else wb);
-            lock_or_trap(if pa < pb then wb else wa);
-        }
-    } else if pa < pb {
-        unsafe("wa and wb are the lock words of a and b, which outlive the guards") {
-            atomic.lock(wa);
-            atomic.lock(wb);
-        }
-    } else {
-        unsafe("wa and wb are the lock words of a and b, which outlive the guards") {
-            atomic.lock(wb);
-            atomic.lock(wa);
-        }
+    if pa < pb {
+        let ga = a.guard();
+        return (ga, b.guard());
     }
-    let ga = MutexGuard::<A, R>.{ m: a, marker: 0usize as *const u8 };
-    let gb = MutexGuard::<B, R>.{ m: b, marker: 0usize as *const u8 };
-    return (ga, gb);
+    let gb = b.guard();
+    return (a.guard(), gb);
 }
 
 // The lock of a Mutex, held while this view lives.
 pub view struct MutexGuard<T, const R: u32> {
-    m: &Mutex<T, R>,
-    // A raw pointer is neither Send nor Sync, so the structural rule gives the guard neither;
-    // Sync comes back only through the impl below. Without it, `&Mutex<T, R>` would make the
-    // guard Sync for every T: Send (Mutex<T, R> is Sync then), sharing `&T` of a non-Sync T.
-    marker: *const u8,
+    held: host.Held,
+    v: &cell.UnsafeCell<T>,
 }
 
 unsafe("a shared guard only gives out &T, which is safe to share when T is Sync") impl<T: core.Sync, const R: u32> core.Sync for MutexGuard<T, R> {}
 
 impl<T, const R: u32> MutexGuard<T, R> {
     pub fn get(&self) -> &T from self {
-        let p = self.m.v.get();
+        let p = self.v.get();
         return unsafe("this guard holds the lock: nothing writes the value while the guard is shared") &*p;
     }
 
     pub fn get_mut(&mut self) -> &mut T from self {
-        let p = self.m.v.get();
+        let p = self.v.get();
         return unsafe("this guard holds the lock and is itself borrowed mutably") &mut *p;
     }
 }
 
-impl<T, const R: u32> core.Drop for MutexGuard<T, R> {
-    fn drop(&mut self) {
-        if link.is_lib() {
-            unsafe("this guard holds the lock") { host.unlock(self.m.word.get()); }
-        } else {
-            unsafe("this guard holds the lock") { atomic.unlock(self.m.word.get()); }
-        }
+fn wake_all(w: &word.Word32) {
+    if link.is_lib() { host.wake_all(w); } else { futex.wake(w, 2147483647); }
+}
+
+fn sleep(w: &word.Word32) {
+    if link.is_lib() {
+        if host.sleep(w, 2) { poisoned(); }
+    } else {
+        futex.wait(w, 2);
     }
 }
 
 // A value computed once, by the first caller of `get_or_init`.
 pub struct Once<T, const R: u32> {
     // 0 empty, 1 the first caller is running `f`, 2 the same with callers asleep, 3 ready
-    state: cell.UnsafeCell<u32>,
+    state: word.Word32,
     // the thread id + 1 of the caller running `f`, 0 before; written once, before `f` runs
-    owner: cell.UnsafeCell<u64>,
+    owner: shared.U64,
     v: cell.UnsafeCell<Option<T>>,
 }
 
@@ -161,39 +149,28 @@ unsafe("the slot is written once, by the thread that moved the state from 0 to 1
 
 impl<T, const R: u32> Once<T, R> {
     pub fn new() -> Once<T, R> {
-        return Once::<T, R>.{ state: cell.UnsafeCell::<u32>.new(0), owner: cell.UnsafeCell::<u64>.new(0), v: cell.UnsafeCell::<Option<T>>.new(Option.None) };
+        return Once::<T, R>.{ state: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) }, owner: shared.U64.new(0), v: cell.UnsafeCell::<Option<T>>.new(Option.None) };
     }
 
     // The value; the first caller computes it with `f`, callers arriving meanwhile wait for it.
     pub fn get_or_init(&self, f: fn() -> T) -> &T from self {
-        let w = self.state.get();
-        let o = self.owner.get();
+        let w = &self.state;
         let p = self.v.get();
         loop {
-            let s = unsafe("w is this Once's state word") atomic.load_u32(w as *const u32);
+            let s = w.load();
             if s == 3 { break; }
             if s == 0 {
-                let was = unsafe("w is this Once's state word") atomic.cas_u32(w, 0, 1);
-                if was == 0 {
-                    let me = panic.thread_id() + 1;
-                    let prev = unsafe("o is this Once's owner word") atomic.swap_u64(o, me);
-                    if link.is_lib() {
-                        unsafe("this call has just moved w from 0 to 1") { host.once_begin(w); }
+                match host.once_begin(w) {
+                    Option.Some(running) => {
+                        let me = panic.thread_id() + 1;
+                        let _ = self.owner.swap(me);
+                        let val = f();
+                        unsafe("lock: once_begin took the word from 0 to 1 for this thread, so nobody else touches the slot until the word is 3") { *p = Option.Some(val); }
+                        mem.drop(running);
+                        if w.swap(3) == 2 { wake_all(w); }
+                        break;
                     }
-                    let val = f();
-                    unsafe("state 1 or 2: only this thread touches the slot") { *p = Option.Some(val); }
-                    if link.is_lib() {
-                        unsafe("f has returned, so every cell it took is released") { host.once_end(w); }
-                    }
-                    let before = unsafe("w is this Once's state word") atomic.swap_u32(w, 3);
-                    if before == 2 {
-                        if link.is_lib() {
-                            unsafe("w is a valid futex word") { host.wake_all(w); }
-                        } else {
-                            let r = unsafe("w is a valid futex word") os.futex(w, os.FUTEX_WAKE | os.FUTEX_PRIVATE, 2147483647, 0, 0, 0);
-                        }
-                    }
-                    break;
+                    Option.None => {}
                 }
             } else {
                 if link.is_lib() {
@@ -201,19 +178,12 @@ impl<T, const R: u32> Once<T, R> {
                 }
                 // the owner word is written before `f` runs, so the thread running `f` always
                 // finds itself there; any other thread finds 0 or another id
-                let who = unsafe("o is this Once's owner word") atomic.load_u64(o as *const u64);
-                if who == panic.thread_id() + 1 {
+                if self.owner.load() == panic.thread_id() + 1 {
                     panic.trap(panic.KIND_DEADLOCK, panic.user_site());
                 }
                 // the first caller is running `f`: mark the word and sleep until it changes
-                let c = if s == 1 then unsafe("w is this Once's state word") atomic.cas_u32(w, 1, 2) else s;
-                if c == 1 || c == 2 {
-                    if link.is_lib() {
-                        if unsafe("w is a valid futex word") host.sleep(w, 2) { poisoned(); }
-                    } else {
-                        let r = unsafe("w is a valid futex word") os.futex(w, os.FUTEX_WAIT | os.FUTEX_PRIVATE, 2, 0, 0, 0);
-                    }
-                }
+                let c = w.cas(1, 2);
+                if c == 1 || c == 2 { sleep(w); }
             }
         }
         let slot: &Option<T> = unsafe("state 3: the slot holds Some and is never written again") &*p;

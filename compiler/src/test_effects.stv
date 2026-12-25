@@ -37,8 +37,8 @@ import std.vec;
 const STD_CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Frozen {}\n";
 const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n";
 const RT_ALLOC: &str = "import runtime.atomic;\nimport runtime.os;\npub fn alloc(n: usize) -> usize {\n    atomic.lock();\n    let _ = os.write();\n    return n;\n}\n";
-const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\n";
-const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\n";
+const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\npub fn lock_word() { let _ = os.futex(); }\npub fn unlock_word() { let _ = os.futex(); }\n";
+const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\npub fn futex() -> i32 { return 0; }\n";
 const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) -> usize { return t; }\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn start() {}\npub fn join() {}\n";
 
 struct FxRun {
@@ -159,6 +159,18 @@ test fn boundary_cut_and_fd_waits() {
     debug.assert(test_kit.has(r.rendered.as_slice(), "`main.use_read` denies `block`"), "FD_WAITS reports block");
     debug.assert(test_kit.has(r.rendered.as_slice(), "may wait on a file descriptor"), "FD_WAITS reports OpKind.FdWait");
     debug.assert(!test_kit.has(r.rendered.as_slice(), "`lock`"), "boundary runtime.alloc.alloc cuts off inner lock/io/block");
+}
+
+test fn a_taken_word_is_named_and_a_released_one_waits_for_nobody() {
+    let lines = [
+        "import runtime.atomic;",
+        "fn takes() without(lock) { atomic.lock_word(); }",
+        "fn gives() without(lock, io, block, alloc, trap) { atomic.unlock_word(); }",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    debug.assert(count_code(&r.d, 1401) == 1, "one fn takes a lock");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.takes` denies `lock`, but it reaches `runtime.atomic.lock_word`, which takes a lock"), "the word is named");
+    debug.assert(!test_kit.has(r.rendered.as_slice(), "futex"), "the wait under it is not");
 }
 
 test fn recursion_sets_rec_and_trap() {

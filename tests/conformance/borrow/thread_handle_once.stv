@@ -1,0 +1,83 @@
+//~ CHECK-ONLY
+import std.cell;
+
+struct Record {
+    id: u64,
+    runs: cell.Cell<u32>,
+}
+
+struct Idle {
+    r: Record,
+}
+
+struct Handle {
+    of: Idle,
+}
+
+impl Idle {
+    fn record(&self) -> &Record from self {
+        return &self.r;
+    }
+
+    fn start(self) -> Handle {
+        self.r.runs.set(1);
+        return Handle.{ of: self };
+    }
+
+    fn free(self) {}
+}
+
+impl Handle {
+    fn wait(self) -> Idle {
+        let Handle.{ of } = self;
+        return of;
+    }
+}
+
+fn fresh(id: u64) -> Idle {
+    return Idle.{ r: Record.{ id: id, runs: cell.Cell::<u32>.new(0) } };
+}
+
+fn right() -> u64 {
+    let idle = fresh(1).start().wait();
+    let id = idle.record().id;
+    idle.free();
+    return id;
+}
+
+fn joined_twice() {
+    let h = fresh(2).start();
+    h.wait().free();
+    h.wait().free(); //~ ERROR E0502
+}
+
+fn freed_while_it_runs() {
+    let idle = fresh(3);
+    let h = idle.start();
+    idle.free(); //~ ERROR E0502
+    h.wait().free();
+}
+
+fn started_twice() {
+    let idle = fresh(4);
+    let a = idle.start();
+    let b = idle.start(); //~ ERROR E0502
+}
+
+fn record_outlives_free() -> u64 {
+    let idle = fresh(5);
+    let th = idle.record();
+    idle.free(); //~ ERROR E0501
+    return th.id;
+}
+
+fn joined_in_a_loop() {
+    let h = fresh(6).start();
+    for i in 0..2usize {
+        h.wait().free(); //~ ERROR E0502
+    }
+}
+
+fn main() {
+    let id = right();
+}

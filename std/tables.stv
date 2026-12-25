@@ -1,0 +1,60 @@
+extern "stave-intrinsic" {
+    fn site_table() -> usize;
+    fn pc_table() -> usize;
+}
+
+pub unsafe("tables: t is the address of a table the compiler wrote into the image, aligned to 8 bytes, there for the whole run and written by nobody; its word at t + count is the number of its rows, and at t + skip stand ahead words and then the rows, width words each")
+fn words(t: usize, count: usize, skip: usize, ahead: usize, width: usize) -> &[u64] {
+    let n = unsafe("tables: the number of rows stands at t + count (this fn's obligation)") *((t +% count) as *const u64);
+    let w: [usize; 2] = [t +% skip, ahead +% (n as usize) *% width];
+    return unsafe("tables: ahead words and n rows of width words stand at t + skip (this fn's obligation); a slice reference is (data pointer, length)") *(&w as *const [usize; 2] as *const &[u64]);
+}
+
+pub fn sites() -> &[u64] {
+    return unsafe("tables: site_table is the address of the table of trap sites: a count, then rows of 32 bytes") words(site_table(), 0, 8, 0, 4);
+}
+
+pub fn pcs() -> &[u64] {
+    return unsafe("tables: pc_table is the address of the table of fn addresses: a count, then rows of 16 bytes; on wasm32 it is 0, and the guard page there is a table without rows") words(pc_table(), 0, 8, 0, 2);
+}
+
+pub fn site(i: u32) -> Option<&[u64]> {
+    let t = sites();
+    let at = (i as usize) *% 4;
+    if at >= t.len() { return Option.None; }
+    return Option.Some(&t[at..at + 4]);
+}
+
+fn text(i: u32, which: usize) -> &str {
+    let k = which & 2;
+    match site(i) {
+        Option.Some(r) => {
+            let w: [usize; 2] = [r[k] as usize, (r[k + 1] & 0xFFFF_FFFF) as usize];
+            return unsafe("words 0, 1 and 2, 3 of a site row name a constant UTF-8 string: address, then length in the low half; k is 0 or 2") *(&w as *const [usize; 2] as *const &str);
+        }
+        Option.None => { return "<unknown>"; }
+    }
+}
+
+pub fn file(i: u32) -> &str {
+    return text(i, 0);
+}
+
+pub fn func(i: u32) -> &str {
+    return text(i, 2);
+}
+
+fn high(i: u32, k: usize) -> u32 {
+    return match site(i) {
+        Option.Some(r) => (r[k] >> 32) as% u32,
+        Option.None => 0u32,
+    };
+}
+
+pub fn line(i: u32) -> u32 {
+    return high(i, 1);
+}
+
+pub fn col(i: u32) -> u32 {
+    return high(i, 3);
+}

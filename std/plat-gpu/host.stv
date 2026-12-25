@@ -1,0 +1,48 @@
+import atomic;
+import word;
+
+pub const ONCE_POISONED: u32 = 4;
+
+pub view struct Held {
+    w: &word.Word32,
+    here: [*const u8; 0],
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        atomic.unlock_word(self.w);
+    }
+}
+
+pub trait Refuse {
+    fn refuse(self) -> never;
+}
+
+pub fn lock<P: Refuse>(w: &word.Word32, p: P) -> Held from w {
+    atomic.lock_word(w);
+    return Held.{ w: w, here: [] };
+}
+
+pub fn try_lock(w: &word.Word32) -> Option<Held> from w {
+    return if atomic.try_lock_word(w) then Option.Some(Held.{ w: w, here: [] }) else Option.None;
+}
+
+pub fn is_poisoned(w: &word.Word32) -> bool {
+    return false;
+}
+
+pub view struct Running {
+    w: &word.Word32,
+    here: [*const u8; 0],
+}
+
+pub fn once_begin(w: &word.Word32) -> Option<Running> from w {
+    if w.cas(0, 1) != 0 { return Option.None; }
+    return Option.Some(Running.{ w: w, here: [] });
+}
+
+pub fn sleep(w: &word.Word32, expected: u32) -> bool {
+    return false;
+}
+
+pub fn wake_all(w: &word.Word32) {}

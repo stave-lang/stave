@@ -1,0 +1,92 @@
+//~ STDOUT process_child_sees_all.stdout
+import std.env;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.vec;
+
+const LONG: usize = 200000;
+
+fn told() -> i32 {
+    for i in 1..env.count() {
+        match env.arg(i) {
+            Option.Some(s) => {
+                let x = s.as_str();
+                io.print(f"argument {x}\n");
+            }
+            Option.None => { io.print("an argument that is no text\n"); }
+        }
+    }
+    match env.var("TOLD") {
+        Option.Some(s) => {
+            let x = s.as_str();
+            io.print(f"variable {x}\n");
+        }
+        Option.None => { io.print("no variable\n"); }
+    }
+    let input = io.read_all(0).unwrap().len();
+    io.print(f"input {input} bytes\n");
+    io.eprint("to the other pipe\n");
+    return 7;
+}
+
+fn long() -> i32 {
+    let mut b = vec.Vec::<u8>.with_capacity(LONG);
+    for i in 0..LONG { b.push(97 + (i % 26) as% u8); }
+    let _ = io.write_all(1, b.as_slice());
+    return 0;
+}
+
+fn is_long(b: &vec.Vec<u8>) -> bool {
+    if b.len() != LONG { return false; }
+    for i in 0..b.len() {
+        if b[i] != 97 + (i % 26) as% u8 { return false; }
+    }
+    return true;
+}
+
+fn put(b: &vec.Vec<u8>) {
+    let _ = io.write_all(1, b.as_slice());
+}
+
+fn names(a: &str, b: &str) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    v.push(string.String.from_str(a));
+    if b.len() > 0 { v.push(string.String.from_str(b)); }
+    return v;
+}
+
+fn failed(what: &str, r: Result<process.Ran, io.Error>) {
+    match r {
+        Result.Ok(_) => { io.print(f"{what}: it ran\n"); }
+        Result.Err(e) => { io.print(f"{what}: {e}\n"); }
+    }
+}
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        let mode = env.arg(1).unwrap();
+        if mode.eq(&string.String.from_str("long")) { return long(); }
+        if mode.eq(&string.String.from_str("stuck")) { loop {} }
+        return told();
+    }
+    let me = io.read_file("/proc/self/exe").unwrap();
+    let two = names("one", "two words");
+    let vars = names("TOLD=set by the parent", "");
+    let r = process.run_image_env("child", me.as_slice(), two.as_slice(), "/", vars.as_slice(), true, 0).unwrap();
+    io.print(f"exit {r.exit}, timed out {r.timed_out}\n");
+    put(&r.stdout);
+    put(&r.stderr);
+    let l = process.run_image("child", me.as_slice(), names("long", "").as_slice(), "", true, 0).unwrap();
+    let whole = is_long(&l.stdout);
+    io.print(f"exit {l.exit}, more than a pipe holds {whole}\n");
+    let s = process.run_image("child", me.as_slice(), names("stuck", "").as_slice(), "", true, 200).unwrap();
+    io.print(f"exit {s.exit}, timed out {s.timed_out}\n");
+    failed("a NUL in the name", process.run_image("child\0x", me.as_slice(), two.as_slice(), "", true, 0));
+    failed("a NUL in an argument", process.run_image("child", me.as_slice(), names("a\0b", "").as_slice(), "", true, 0));
+    failed("a NUL in the directory", process.run_image("child", me.as_slice(), two.as_slice(), "/\0", true, 0));
+    failed("no such directory", process.run_image("child", me.as_slice(), two.as_slice(), "/no such directory", true, 0));
+    failed("no program", process.run_image("child", mem.str_bytes("text"), two.as_slice(), "", true, 0));
+    return 0;
+}

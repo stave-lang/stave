@@ -2,16 +2,44 @@ extern "stave-intrinsic" {
     fn lib_abort();
 }
 
-pub const NR_WRITE: usize = 0;
+pub const NR_CHDIR: usize = 0;
+pub const NR_CLOCK_GETTIME: usize = 0;
+pub const NR_CLONE: usize = 0;
+pub const NR_CLOSE: usize = 0;
+pub const NR_DUP3: usize = 0;
+pub const NR_EXECVE: usize = 0;
+pub const NR_FCHMOD: usize = 0;
+pub const NR_FCNTL: usize = 0;
+pub const NR_FSTAT: usize = 0;
+pub const NR_FSYNC: usize = 0;
+pub const NR_FUTEX: usize = 0;
+pub const NR_GETDENTS64: usize = 0;
+pub const NR_GETPID: usize = 0;
+pub const NR_GETTID: usize = 0;
+pub const NR_KILL: usize = 0;
+pub const NR_MEMFD_CREATE: usize = 0;
+pub const NR_MKDIRAT: usize = 0;
 pub const NR_MMAP: usize = 0;
-pub const NR_MUNMAP: usize = 0;
 pub const NR_MPROTECT: usize = 0;
+pub const NR_MREMAP: usize = 0;
+pub const NR_MUNMAP: usize = 0;
+pub const NR_OPENAT: usize = 0;
+pub const NR_PIPE2: usize = 0;
+pub const NR_PPOLL: usize = 0;
+pub const NR_READ: usize = 0;
+pub const NR_READLINKAT: usize = 0;
+pub const NR_RENAMEAT2: usize = 0;
 pub const NR_RT_SIGACTION: usize = 0;
 pub const NR_RT_SIGPROCMASK: usize = 0;
 pub const NR_RT_SIGTIMEDWAIT: usize = 0;
-pub const NR_GETPID: usize = 0;
-pub const NR_GETTID: usize = 0;
+pub const NR_SCHED_GETAFFINITY: usize = 0;
+pub const NR_SCHED_YIELD: usize = 0;
+pub const NR_SIGALTSTACK: usize = 0;
 pub const NR_TGKILL: usize = 0;
+pub const NR_UNLINKAT: usize = 0;
+pub const NR_UTIMENSAT: usize = 0;
+pub const NR_WAIT4: usize = 0;
+pub const NR_WRITE: usize = 0;
 
 pub const STAT_NLINK_OFF: usize = 0;
 pub const STAT_NLINK_LEN: usize = 8;
@@ -19,79 +47,23 @@ pub const STAT_MODE_OFF: usize = 0;
 pub const STAT_UID_OFF: usize = 0;
 pub const STAT_GID_OFF: usize = 0;
 pub const O_NOFOLLOW: u32 = 0;
+pub const UCONTEXT_PC: usize = 0;
 
 const NO_CALL: isize = -38;
 
 pub fn exit_group(code: usize) -> isize {
-    unsafe("ends the process") { lib_abort(); }
+    unsafe("c-call: lib_abort is C's abort, which takes nothing and does not return") { lib_abort(); }
     return NO_CALL;
 }
 
-pub fn sched_yield() -> isize {
+pub fn sc(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
     return NO_CALL;
 }
 
-pub unsafe("no system call is made")
-fn futex_wait(uaddr: usize, op: usize, val: usize) -> isize {
+pub fn thread(args: &[u64; 8], newer: bool, arg: usize) -> isize {
     return NO_CALL;
 }
 
-pub unsafe("no system call is made")
-fn sc0(id: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc1(id: usize, a1: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc2(id: usize, a1: usize, a2: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc3(id: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc4(id: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc5(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn sc6(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn direct(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn ucontext_pc(uctx: usize) -> usize {
-    return 0;
-}
-
-pub unsafe("no system call is made")
-fn clone3_thread(args: usize, size: usize, arg: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn clone_thread(flags: usize, sp: usize, ptid: usize, ctid: usize, tls: usize, arg: usize) -> isize {
-    return NO_CALL;
-}
-
-pub unsafe("no system call is made")
-fn set_thread_pointer(p: usize) -> isize {
+pub fn set_thread_pointer(p: usize) -> isize {
     return NO_CALL;
 }

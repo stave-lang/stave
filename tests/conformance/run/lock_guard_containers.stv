@@ -1,0 +1,59 @@
+//~ EXIT 0
+import std.debug;
+import std.map;
+import std.mem;
+import std.sync;
+import std.vec;
+
+static A: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(1);
+static B: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(2);
+
+fn free(m: &sync.Mutex<u32, 1>) -> bool {
+    return m.try_lock().is_some();
+}
+
+fn a_vec_ends_the_guards_it_holds() {
+    let mut v = vec.Vec::<Option<sync.MutexGuard<u32, 1>>>.new();
+    v.push(A.try_lock());
+    v.push(B.try_lock());
+    debug.assert(!free(&A) && !free(&B), "both are held in the vector");
+    let g = v.swap_remove(0);
+    mem.drop(v);
+    debug.assert(!free(&A) && free(&B), "the guard that left the vector lives on");
+    mem.drop(g);
+    debug.assert(free(&A), "its drop releases the lock");
+}
+
+fn a_vec_that_is_cut_ends_what_it_loses() {
+    let mut v = vec.Vec::<Option<sync.MutexGuard<u32, 1>>>.new();
+    v.push(A.try_lock());
+    v.push(B.try_lock());
+    v.truncate(1);
+    debug.assert(!free(&A) && free(&B), "truncate");
+    v.clear();
+    debug.assert(free(&A), "clear");
+}
+
+fn a_map_ends_the_guards_it_holds() {
+    let mut m = map.HashMap::<u32, Option<sync.MutexGuard<u32, 1>>>.new();
+    let _ = m.insert(1, A.try_lock());
+    debug.assert(!free(&A), "held in the map");
+    let _ = m.insert(1, B.try_lock());
+    debug.assert(free(&A) && !free(&B), "the value it took the place of is gone");
+    mem.drop(m);
+    debug.assert(free(&B), "the drop of the map");
+    let mut t = map.BTreeMap::<u32, Option<sync.MutexGuard<u32, 1>>>.new();
+    let _ = t.insert(1, A.try_lock());
+    let _ = t.insert(2, B.try_lock());
+    mem.drop(t.remove(&1));
+    debug.assert(free(&A) && !free(&B), "removed from the tree");
+    mem.drop(t);
+    debug.assert(free(&B), "the drop of the tree");
+}
+
+fn main() -> i32 {
+    a_vec_ends_the_guards_it_holds();
+    a_vec_that_is_cut_ends_what_it_loses();
+    a_map_ends_the_guards_it_holds();
+    return 0;
+}

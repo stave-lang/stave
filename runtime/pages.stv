@@ -1,0 +1,148 @@
+import own.blocks;
+import runtime.os;
+import runtime.state;
+import std.cell;
+
+pub struct Pages {
+    lo: usize,
+    len: usize,
+}
+
+pub fn map(len: usize, hints: u32) -> Result<Pages, isize> {
+    let r = os.map_pages(len, hints);
+    if r < 0 { return Result.Err(r); }
+    return Result.Ok(Pages.{ lo: r as% usize, len: len });
+}
+
+impl Pages {
+    pub unsafe("pages: lo..lo+len is a mapping of its own, or whole pages of one, readable and writable, that nothing else uses from now on")
+    fn from_raw(lo: usize, len: usize) -> Pages {
+        return Pages.{ lo: lo, len: len };
+    }
+
+    pub fn addr(&self) -> usize {
+        return self.lo;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn into_raw(self) -> usize {
+        return self.lo;
+    }
+
+    pub fn into_region(self) -> blocks.Region {
+        return unsafe("a Pages is the only name of its pages, and it ends here") blocks.Region.from_raw(self.lo, self.len);
+    }
+
+    pub fn unmap(self) -> bool {
+        if self.len == 0 { return true; }
+        return unsafe("a Pages is the only name of its pages, and it ends here") os.munmap(self.lo, self.len) == 0;
+    }
+
+    pub fn resize(self, len: usize) -> Result<Pages, Pages> {
+        let r = unsafe("a Pages is the only name of its pages, and the result is the only name of the new ones") os.mremap(self.lo, self.len, len, os.MREMAP_MAYMOVE);
+        if r < 0 { return Result.Err(self); }
+        return Result.Ok(Pages.{ lo: r as% usize, len: len });
+    }
+
+    pub fn split(self, at: usize) -> Result<(Pages, Pages), isize> {
+        if at > self.len || at & (state.page_size() -% 1) != 0 {
+            let _ = self.unmap();
+            return Result.Err(-os.EINVAL);
+        }
+        return Result.Ok((Pages.{ lo: self.lo, len: at }, Pages.{ lo: self.lo +% at, len: self.len -% at }));
+    }
+
+    pub fn fence(self, holes: &[(usize, usize)]) -> Result<Fenced, isize> {
+        let mut top: usize = 0;
+        for i in 0..holes.len() {
+            let (lo, len) = holes[i];
+            let fits = (lo | len) & (state.page_size() -% 1) == 0 && lo <= self.len && len <= self.len -% lo;
+            let r = if fits then unsafe("the hole lies in pages that only self names, and only a Fenced or the unmapping comes after it") os.mprotect(self.lo +% lo, len, os.PROT_NONE) else -os.EINVAL;
+            if r < 0 {
+                let _ = self.unmap();
+                return Result.Err(r);
+            }
+            if lo +% len > top { top = lo +% len; }
+        }
+        return Result.Ok(Fenced.{ p: self, top: top });
+    }
+
+    pub fn words(&mut self) -> &mut [u64] from self {
+        let mut w: [usize; 2] = [self.lo, self.len / 8];
+        let q = &mut w as *mut [usize; 2] as *mut &mut [u64];
+        return unsafe("w is the slice of the whole words of pages that only self names, and any bytes are a u64") q.read();
+    }
+}
+
+pub struct Fenced {
+    p: Pages,
+    top: usize,
+}
+
+impl Fenced {
+    pub fn place<T>(&mut self, at: usize, v: T) -> Option<*mut T> {
+        let p = self.p.lo +% at;
+        if at < self.top || at > self.p.len || size_of::<T>() > self.p.len -% at || p & (align_of::<T>() -% 1) != 0 { return Option.None; }
+        let t = p as *mut T;
+        unsafe("pages: the range lies above the holes and above every value placed before, in pages that only self names, aligned for a T") { t.write(v); }
+        self.top = at +% size_of::<T>();
+        return Option.Some(t);
+    }
+
+    pub fn into_raw(self) -> usize {
+        let Fenced.{ p, top: _ } = self;
+        return p.lo;
+    }
+
+    pub fn unmap(self) -> bool {
+        let Fenced.{ p, top: _ } = self;
+        return p.unmap();
+    }
+}
+
+struct Page {
+    at: usize,
+}
+
+impl Copy for Page {}
+
+impl Page {
+    fn link(self) -> &cell.Cell<usize> {
+        return unsafe("a Page is made only from a Pages given to a Stack, its head or a link, and names idle pages whose first word only this module uses") &*(self.at as *const cell.Cell<usize>);
+    }
+}
+
+pub struct Stack {
+    head: usize,
+    len: usize,
+}
+
+pub const EMPTY: Stack = Stack.{ head: 0, len: 0 };
+
+impl Stack {
+    pub fn push(&mut self, p: Pages) -> bool {
+        if self.head == 0 { self.len = p.len; }
+        if self.len != p.len || p.len < size_of::<usize>() {
+            let _ = p.unmap();
+            return false;
+        }
+        Page.{ at: p.lo }.link().set(self.head);
+        self.head = p.lo;
+        return true;
+    }
+
+    pub fn pop(&mut self) -> *mut u8 {
+        let at = self.head;
+        if at != 0 { self.head = Page.{ at: at }.link().get(); }
+        return at as *mut u8;
+    }
+
+    pub fn next(&mut self) -> Option<Pages> {
+        let at = self.pop() as usize;
+        if at == 0 { return Option.None; }
+        return Option.Some(Pages.{ lo: at, len: self.len });
+    }
+}

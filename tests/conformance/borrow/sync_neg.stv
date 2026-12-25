@@ -1,0 +1,95 @@
+//~ CHECK-ONLY
+import std.cell;
+import std.slots;
+import std.sync;
+import std.thread;
+import std.vec;
+
+fn a_value_outlives_its_once() -> i32 {
+    let mut r: Option<&u64> = Option.None;
+    {
+        let o = sync.Once::<u64, 1>.new();
+        r = Option.Some(o.get_or_init(fn() -> u64 { return 7; }));
+    } //~ ERROR E0501
+    return *r.unwrap() as% i32;
+}
+
+fn a_once_moves_while_its_value_is_lent() -> i32 {
+    let o = sync.Once::<u64, 1>.new();
+    let r = o.get_or_init(fn() -> u64 { return 7; });
+    let p = o; //~ ERROR E0501
+    let n = *r;
+    let m = *p.get_or_init(fn() -> u64 { return 8; });
+    return (n + m) as% i32;
+}
+
+static CELLS: sync.Once<cell.Cell<u64>, 1> = sync.Once::<cell.Cell<u64>, 1>.new(); //~ ERROR E0417
+
+static POINTERS: sync.Mutex<*mut u64, 1> = sync.Mutex::<*mut u64, 1>.new(0usize as *mut u64); //~ ERROR E0417
+
+fn two_borrows_through_one_guard() -> i32 {
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let mut g = m.lock();
+    let a = g.get_mut();
+    let b = g.get_mut(); //~ ERROR E0501
+    //~^ ERROR E0501
+    *a = 1;
+    *b = 2;
+    return 0;
+}
+
+fn a_shared_view_while_written() -> i32 {
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let mut g = m.lock();
+    let a = g.get();
+    *g.get_mut() = 1; //~ ERROR E0501
+    return *a as% i32;
+}
+
+fn one_part_for_two_threads() {
+    let mut v = vec.Vec::<u64>.with_capacity(8);
+    v.append_by(8, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (mut a, b) = s.split(4);
+        let (_x, _y) = thread.join(fn() -> u32 {
+            a.fill(1);
+            return 0;
+        }, fn() -> u32 { //~ ERROR E0501
+            a.fill(2);
+            return 0;
+        });
+        return a.join(b);
+    });
+}
+
+fn a_part_after_its_join() {
+    let mut v = vec.Vec::<u64>.with_capacity(8);
+    v.append_by(8, fn(s: slots.Slots<u64>) -> slots.Slots<u64> {
+        let (a, mut b) = s.split(4);
+        let w = a.join(b);
+        b.fill(2); //~ ERROR E0502
+        return w;
+    });
+}
+
+static SHARED: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+
+fn a_guard_goes_to_another_thread() {
+    let g = SHARED.lock();
+    let (_x, _y) = thread.join(fn() -> u64 {
+        let h = g; //~ ERROR E0504
+        return *h.get();
+    }, fn() -> u64 {
+        return 1;
+    });
+}
+
+fn the_value_leaves_under_a_guard() -> u64 {
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let mut g = m.lock();
+    let r = g.get_mut();
+    let v = m.into_inner(); //~ ERROR E0501
+    *r = 5;
+    return v;
+}
+
+fn main() {}

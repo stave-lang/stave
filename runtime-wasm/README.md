@@ -1,8 +1,9 @@
 # runtime (WebAssembly)
 
 The zero-import WebAssembly runtime, written in Stave. Package `runtime`, selected for `wasm32`
-and `wasm32+simd128` targets in place of `runtime/`. It imports `std.cell`, which needs no
-runtime, and the small block lists of `runtime/own`. Programs can import neither `runtime` nor `own`.
+and `wasm32+simd128` targets in place of `runtime/`. It imports the modules of `std` that need no
+runtime (`std.cell`, `std.bytes`, `std.tables`) and the small block lists of `runtime/own`, which
+both runtimes share. Programs can import neither `runtime` nor `own`.
 
 | Module | File | Role |
 |---|---|---|
@@ -12,9 +13,11 @@ runtime, and the small block lists of `runtime/own`. Programs can import neither
 | `runtime.heap` | `heap.stv` | Blocks with a header in linear memory over `wasm_heap_base` and `wasm_memory_grow`: `take give resize used` |
 | `runtime.one` | `one.stv` | `One<T>`: a value that may be a `static` because this target runs one thread |
 | `runtime.panic` | `panic.stv` | Static 4096-byte panic buffer (`stave_last_panic_ptr` / `stave_last_panic_len`) and `wasm_unreachable` trap |
-| `runtime.state` | `state.stv` | Single-threaded process `State` and `Block` in static linear memory (`page_size` = 65536) |
+| `runtime.state` | `state.stv` | `me()`: the one thread's `Block` of cells in static linear memory (`page_size` = 65536) |
 | `runtime.errtrace` | `errtrace.stv` | Error trace ring in `state.Block`: `restart`, `push`, `clear`, `save`, `restore` |
-| `runtime.atomic` | `atomic.stv` | Single-threaded linear-memory load/store/xchg/add/cas and lock stubs |
+| `runtime.atomic` | `atomic.stv` | The lock of one thread: `lock_word try_lock_word unlock_word` on a `Word32`, and on a raw word. Taking a word that is held never returns: no other thread could release it |
+| `runtime.word` | `word.stv` | `Word32 Word64`: `load swap add cas` as plain loads and stores of linear memory |
+| `runtime.futex` | `futex.stv` | `wait wake`, which do nothing here |
 | `runtime.thread` | `thread.stv` | `cpu_count() -> 1`; traps on OS thread spawn (`start`, `scope_spawn`) |
 | `runtime.config` | `config.stv` | Stack constants matching `runtime.config` |
 | `runtime.cpu` | `cpu.stv` | Constant feature word from `cpu_baseline()` (`SIMD128` bit 24 when enabled, else `0`) |
@@ -22,7 +25,7 @@ runtime, and the small block lists of `runtime/own`. Programs can import neither
 
 ## Zero-Import Panic Contract
 
-Every panic formats its message into a static 4096-byte buffer (`PANIC_BUF`) and ends via
+Every panic formats its message into a static 4096-byte buffer and ends via
 `wasm_unreachable()`. Hosts catch `WebAssembly.RuntimeError` and read the UTF-8 diagnostic from
 exported memory using `stave_last_panic_ptr() -> *const u8` and `stave_last_panic_len() -> u32`.
 

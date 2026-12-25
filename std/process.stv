@@ -19,7 +19,9 @@
 // `block` effect: without a limit, the child may never end.
 
 import runtime.os;
-import runtime.start;
+import plat.os as call;
+import std.bytes;
+import plat.start;
 import std.io;
 import std.mem;
 import std.string;
@@ -90,25 +92,26 @@ fn exit_of(status: i32) -> i32 {
 fn fail(report: i32, r: isize) -> never {
     let e = (0 - r) as% u32;
     let w: [u8; 4] = [e as% u8, (e >> 8) as% u8, (e >> 16) as% u8, (e >> 24) as% u8];
-    let _ = unsafe("w is a local of four bytes") os.write(report, &w as *const [u8; 4] as *const u8, 4);
+    let _ = call.write(report, &w);
     os.exit_group(127);
 }
 
 // The child between fork and execve: system calls only. fds[k] (or NO_FD: keep) becomes fd k.
-unsafe("dir is 0 or the address of a NUL-terminated string; path, argv, envp as os.execve requires")
-fn child(fds: [i32; 3], dir: usize, path: *const u8, argv: *const usize, envp: *const usize, report: i32) -> never {
+fn child(fds: [i32; 3], dir: Option<bytes.CStr>, path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList, report: i32) -> never {
     for k in 0usize..3 {
         if fds[k] >= 0 {
             let r = os.dup3(fds[k], k as% i32, 0);
             if r < 0 { fail(report, r); }
         }
     }
-    if dir != 0 {
-        let r = unsafe("dir is a NUL-terminated string (this fn's obligation)") os.chdir(dir as *const u8);
-        if r < 0 { fail(report, r); }
+    match dir {
+        Option.Some(d) => {
+            let r = call.chdir(&d);
+            if r < 0 { fail(report, r); }
+        }
+        Option.None => {}
     }
-    let r = unsafe("path, argv, and envp are as execve requires (this fn's obligation)") os.execve(path, argv, envp);
-    fail(report, r);
+    fail(report, call.execve(path, argv, envp));
 }
 
 // Reads what fd has into v: the byte count, 0 at its end, or -errno.
@@ -116,12 +119,8 @@ fn read_some(fd: i32, v: &mut vec.Vec<u8>) -> isize {
     loop {
         v.reserve(READ_CHUNK);
         let room = v.capacity() - v.len();
-        let r = unsafe("spare_ptr..spare_ptr+room is the vector's uninitialized capacity") os.read(fd, v.spare_ptr(), room);
+        let r = call.read(fd, &mut v.room(room));
         if r == -os.EINTR { continue; }
-        if r > 0 {
-            let n = v.len() + (r as% usize);
-            unsafe("the kernel initialized r more bytes after len, within capacity") { v.set_len(n); }
-        }
         return r;
     }
 }
@@ -131,16 +130,14 @@ fn read_some(fd: i32, v: &mut vec.Vec<u8>) -> isize {
 fn poll_until(pf: &mut [u32; 4], n: usize, deadline: u64) -> isize {
     loop {
         let mut ts: [i64; 2] = [0; 2];
-        let mut tp: usize = 0;
         if deadline != 0 {
             let now = time.now_ns();
             if now >= deadline { return 0; }
             let left = deadline - now;
             ts[0] = (left / NS_PER_SEC) as% i64;
             ts[1] = (left % NS_PER_SEC) as% i64;
-            tp = &ts as *const [i64; 2] as usize;
         }
-        let r = unsafe("pf holds n <= 2 records of 8 bytes; tp is 0 or ts, a local timespec") os.ppoll(pf as *mut [u32; 4] as *mut u8, n, tp as *const i64);
+        let r = call.ppoll(&mut pf[0..2 * n], if deadline == 0 then Option.None else Option.Some(&mut ts));
         if r != -os.EINTR { return r; }
     }
 }
@@ -182,8 +179,9 @@ fn pause_until(deadline: u64) {
     if now >= deadline { return; }
     let left = deadline - now;
     let step = if left < POLL_STEP_NS then left else POLL_STEP_NS;
-    let ts: [i64; 2] = [0, step as% i64];
-    let _ = unsafe("no records; ts is a local timespec") os.ppoll(0usize as *mut u8, 0, &ts as *const [i64; 2] as *const i64);
+    let mut ts: [i64; 2] = [0, step as% i64];
+    let mut none: [u32; 0] = [];
+    let _ = call.ppoll(&mut none, Option.Some(&mut ts));
 }
 
 // Waits for pid until deadline (0: none): its status word, or None when the deadline passed.
@@ -216,9 +214,9 @@ fn mem_file(name: &[u8], image: &[u8]) -> Result<i32, io.Error> {
     // the kernel takes labels of at most 249 bytes
     let mut label = vec.Vec::<u8>.new();
     let _ = push_c(&mut label, &name[0..(if name.len() > MAX_LABEL then MAX_LABEL else name.len())]);
-    let lp = mem.slice_ptr(label.as_slice());
-    let mut r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(lp, os.MFD_CLOEXEC | os.MFD_EXEC);
-    if r == -os.EINVAL { r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(lp, os.MFD_CLOEXEC); }
+    let lp = bytes.cstr(label.as_slice()).unwrap();
+    let mut r = call.memfd_create(&lp, os.MFD_CLOEXEC | os.MFD_EXEC);
+    if r == -os.EINVAL { r = call.memfd_create(&lp, os.MFD_CLOEXEC); }
     r = high(r);
     if r < 0 { return Result.Err(io.os_error(r)); }
     let fd = r as% i32;
@@ -232,16 +230,6 @@ fn mem_file(name: &[u8], image: &[u8]) -> Result<i32, io.Error> {
     return Result.Ok(fd);
 }
 
-// Whether NUL-terminated environment entry `e` starts with `key_eq` (`NAME=`).
-unsafe("e is a NUL-terminated byte string mapped for the whole run; key_eq has no NUL bytes")
-fn env_matches_key(e: usize, key_eq: &[u8]) -> bool {
-    for j in 0..key_eq.len() {
-        let c = unsafe("key_eq has no NUL bytes and e..e+j matched key_eq, so e + j is at or before the entry's NUL (this fn's obligation)") *((e + j) as *const u8);
-        if c != key_eq[j] { return false; }
-    }
-    return true;
-}
-
 // Length of the `NAME=` prefix of `entry` (including `=`), or 0 if `entry` holds no `=`.
 fn env_key_len(entry: &[u8]) -> usize {
     for i in 0..entry.len() {
@@ -251,12 +239,12 @@ fn env_key_len(entry: &[u8]) -> usize {
 }
 
 // Whether `e` shares a `NAME=` key with any entry of `extra_env`.
-unsafe("e is a NUL-terminated byte string mapped for the whole run; extra_env entries have no NUL bytes")
-fn env_overridden(e: usize, extra_env: &[string.String]) -> bool {
+fn env_overridden(e: &bytes.Cs, extra_env: &[string.String]) -> bool {
     for k in 0..extra_env.len() {
         let eb = extra_env[k].as_bytes();
         let kl = env_key_len(eb);
-        if kl > 0 && unsafe("e is mapped and NUL-terminated, and eb[0..kl] has no NUL bytes (this fn's obligation)") env_matches_key(e, &eb[0..kl]) { return true; }
+        let mut c = e.again();
+        if kl > 0 && c.eat(&eb[0..kl]) { return true; }
     }
     return false;
 }
@@ -300,31 +288,42 @@ fn dev_null(write: bool) -> isize {
     let z = "/dev/null\0";
     let mode = if write then os.O_RDWR else os.O_RDONLY;
     loop {
-        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), mode | os.O_CLOEXEC, 0);
+        let r = call.openat(os.AT_FDCWD, &bytes.cstr(mem.str_bytes(z)).unwrap(), mode | os.O_CLOEXEC, 0);
         if r != -os.EINTR { return high(r); }
     }
+}
+
+fn entry(words: &[u8], offs: &[usize], i: usize) -> bytes.CStr from words {
+    let end = if i + 1 < offs.len() then offs[i + 1] else words.len();
+    return bytes.cstr(&words[offs[i]..end]).unwrap();
 }
 
 fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], extra_env: &[string.String], env_words: &[u8], env_offs: &[usize], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
     let mut path = vec.Vec::<u8>.new();
     let ps = f"/proc/self/fd/{mfd}";
     let _ = push_c(&mut path, ps.as_bytes());
-    let base = mem.slice_ptr(words) as usize;
-    let mut argv = vec.Vec::<usize>.with_capacity(offs.len() + 1);
-    for i in 0..offs.len() { argv.push(base + offs[i]); }
-    argv.push(0);
-    let mut envp = vec.Vec::<usize>.new();
-    let env_base = if env_offs.len() > 0 then mem.slice_ptr(env_words) as usize else 0usize;
-    for k in 0..env_offs.len() { envp.push(env_base + env_offs[k]); }
-    let mut ei: usize = 0;
-    loop {
-        let e = start.env_at(ei);
-        if e == 0 { break; }
-        ei = ei + 1;
-        if env_offs.len() == 0 || !unsafe("start.env_at(ei) is a NUL-terminated entry on the initial stack; extra_env passed push_c so it has no NUL bytes") env_overridden(e, extra_env) { envp.push(e); }
+    let mut argw = vec.Vec::<usize>.with_capacity(offs.len() + 1);
+    argw.resize(offs.len() + 1, 0);
+    let mut argv = bytes.clist(argw.as_mut_slice());
+    for i in 0..offs.len() { let _ = argv.push(entry(words, offs, i)); }
+    let mut ne: usize = 0;
+    let mut all = start.envs();
+    while all.next().is_some() { ne = ne + 1; }
+    let mut envw = vec.Vec::<usize>.new();
+    envw.resize(env_offs.len() + ne + 1, 0);
+    let mut envp = bytes.clist(envw.as_mut_slice());
+    for k in 0..env_offs.len() { let _ = envp.push(entry(env_words, env_offs, k)); }
+    let mut inherited = start.envs();
+    for _ in 0..ne {
+        match inherited.next() {
+            Option.Some(e) => {
+                if env_offs.len() == 0 || !env_overridden(&e, extra_env) { let _ = envp.push_known(&e); }
+            }
+            Option.None => {}
+        }
     }
-    envp.push(0);
-    let dir_at = if dir.len() > 0 then mem.slice_ptr(dir) as usize else 0usize;
+    let dir_at = if dir.len() > 0 then bytes.cstr(dir) else Option.None;
+    let exe = bytes.cstr(path.as_slice()).unwrap();
     // fds: the child's stdin, stdout, stderr; ends: the read ends of its stdout and stderr pipes
     let mut fds: [i32; 3] = [NO_FD; 3];
     let mut ends: [i32; 2] = [NO_FD; 2];
@@ -358,9 +357,7 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], extra_env:
     if bad == 0 {
         pid = unsafe("the child below makes system calls only, up to its execve or exit_group") os.fork();
         if pid == 0 {
-            unsafe("dir_at is 0 or dir, NUL-terminated; path, argv, and envp are NUL-terminated strings and NULL-terminated arrays, alive in the child's copy") {
-                child(fds, dir_at, mem.slice_ptr(path.as_slice()), mem.slice_ptr(argv.as_slice()), mem.slice_ptr(envp.as_slice()), report[1]);
-            }
+            child(fds, dir_at, &exe, &argv, &envp, report[1]);
         }
         if pid < 0 { bad = pid; }
     }

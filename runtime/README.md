@@ -3,32 +3,51 @@
 The libc-free CPU runtime, written in Stave. Package
 `runtime`; std depends on it. It serves the CPU targets only: for `gpu-sm86` the name `runtime`
 is bound to the `runtime-gpu/` package instead (contracts/intrinsics.md "PTX"), with the same
-module paths and `pub` signatures. The runtime does not depend on std, so it sees no prelude and uses no
-Option, Result, or std traits (only the built-in type names and `size_of`/`align_of`).
+module paths and raw `pub` signatures; std reaches it through `std/plat-gpu`, which gives them the typed names
+of this package. std depends on the runtime, and the runtime on a part of std: the prelude and the
+modules that import nothing of the runtime (`std.bytes`, `std.cell`, `std.tables`), and `std.atomic`,
+which needs only `runtime.word`. An import cycle is E0102, so no other module of std can be used here.
 
 | Module | File | Role |
 |---|---|---|
 | `runtime.start` | `start.stv` | `entry(sp) -> never`: argc/argv/envp/auxv, signal handler, main's stack + guard, run main, `exit_group` |
 | `runtime.os` | `os.stv` | arch-neutral wrappers of the `syscalls.list` syscalls (raw result, `-errno` on failure); the only importer of `oscall.sys` |
-| `runtime_x86_64.sys`, `runtime_aarch64.sys` | `{x86_64,aarch64}/sys.stv` | syscall numbers, `syscall0`–`syscall6` intrinsics, ucontext PC offset (one arch package per build, below) |
+| `runtime_x86_64.sys`, `runtime_aarch64.sys` | `{x86_64,aarch64}/sys.stv` | syscall numbers, `sc` (the one call of the `syscall6` intrinsic that takes a number from outside), `thread` (`clone3` or `clone`, in the arch's word order), ucontext PC offset (one arch package per build, below) |
 | `runtime.alloc` | `alloc.stv` | global allocator over mmap/munmap/mremap with per-thread small-bin caches |
 | `runtime.panic` | `panic.stv` | panic report, exit 101, SIGSEGV guard-page handler |
-| `runtime.state` | `state.stv` | the process-wide state block, one `static mut`; allocator lock, thread registry; the per-thread `Block` behind the thread pointer (`block()`: thread id, user site, error trace, allocator caches) |
+| `runtime.state` | `state.stv` | the process-wide state: `STATE`, a `static` of atomic words (start-up values, the thread registry, counters) and main's block |
+| `runtime.block` | `block.stv` | the per-thread `Block` behind the thread pointer (thread id, user site, error trace, allocator caches, the depth of a library's own critical sections), all cells; `me() -> &Block` is the calling thread's own |
+| `runtime.word` | `word.stv` | `Word32 Word64`: `load swap add cas` on `&self`, one atomic instruction each; std gets them as `plat.word` |
+| `runtime.lock` | `lock.stv` | `Locked<T>`: a futex lock that owns its data, reached only through the guard `lock()` gives; its `Latch` hides the lock word, so no other module can unlock it |
+| `runtime.futex` | `futex.stv` | `wait`, `wait_shared`, `wait_until`, `wake` on a borrowed `Word32` |
+| `runtime.pages` | `pages.stv` | `Pages`, the one owner of a mapping: `map unmap resize split`, `fence` (guard pages; it unmaps everything when one cannot be protected), `words`; `Stack`, a list of idle mappings of one length |
+| `runtime_own.blocks` | `own/blocks.stv` | the free lists of the allocator: `Bins` (a list per size class, linked through the first word of each block), `Dead` (a block nobody uses, by value), `Region` and `Stock` (memory not cut yet) |
 | `runtime.errtrace` | `errtrace.stv` | the calling thread's error trace in its `state.Block`: `restart`, `push` (the compiler's hooks of `Result.Err(..)` and `?`), `clear`, `save` / `restore` (a `Trace` copy), all trap-free |
-| `runtime.atomic` | `atomic.stv` | CPU atomic intrinsics (load/xchg/add/cas u32/u64) and a three-state futex lock |
+| `runtime.atomic` | `atomic.stv` | a three-state futex lock on a borrowed `Word32`: `lock_word try_lock_word unlock_word`. A word guards nothing by itself: whoever pairs it with data keeps the word private. `lock try_lock unlock` do the same on a raw word, for the GPU driver files and `std.gpu` |
 | `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS or EPERM), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |
 | `runtime.link` | `link.stv` | the switches of library builds (contracts/intrinsics.md "Library builds"); `false` in an executable |
-| `runtime.host` | `host.stv` | what a library build does in place of an executable's behaviour: the report and the end of a panicked call, the host's allocator, the cells of `std.sync`; stubs no executable reaches, replaced by `lib/host.stv` |
-| `runtime.ctx` | `ctx.stv` | one library call's context (`state.Ctx`): the free pool, the list of held cells and their poison marks, the report text. Every fn takes the context or the pool word, so it runs in an executable too (`tests/runtime-ctx/`) |
+| `runtime.host` | `host.stv` | what a library build does in place of an executable's behaviour: the report and the end of a panicked call, the host's allocator, the cells of `std.sync`: `lock try_lock once_begin` take a word and give a view (`Held`, `Running`) that gives it back when it ends; `lock` calls `refuse` of its second argument, which does not return, when the mutex is poisoned or the library is dead, and an executable never does. An executable uses these three; the rest are stubs it never reaches. A library build puts `lib/host.stv` in its place |
+| `runtime.ctx` | `ctx.stv` | one library call's context (`Ctx`, which starts with a `Block` and is `config.CTX_PAGE` bytes): the list of held cells and their poison marks, the phase of a report and its text, all cells behind safe methods; `here() -> &Ctx` is the running call's own. `Pool` keeps the free contexts. Both run in an executable too (`tests/runtime-ctx/`) |
 | `runtime.lib` | `lib/lib.stv` | library builds only: `acquire` / `enter` / `release` / `refused` around every export (contracts/intrinsics.md "Library builds"), the first call's setup, `set_hooks`, the panic queries |
-| `runtime.config` | `config.stv` | per-binary settings (`[run] stack`) |
+| `runtime.config` | `config.stv` | per-binary settings: the stack table, read as one slice of words (a stack without bytes gets `RUN_STACK`) |
 | `runtime.cpu` | `cpu.stv` | feature word (contracts/intrinsics.md "CPU feature detection"): `detect()` probes (through `arch.cpu`) and closes under implication; `init()` checks it against the target baseline (`cpu_baseline()`; UnsupportedCpu), applies `STAVE_CPU` and `STAVE_DISPATCH_TRACE`, and stores it once in `WORD`, a `static mut` (start code, through the `cpu_init` intrinsic, only in programs that read the word, a dispatch body or `features()`, or whose baseline is above the arch's lowest); dispatch bodies load `WORD` directly, `features()` returns it, `trace(line)` writes a dispatch trace line |
 | `runtime_x86_64.cpu`, `runtime_aarch64.cpu` | `{x86_64,aarch64}/cpu.stv` | `probe(hwcap, hwcap2)`: raw feature bits from CPUID + XCR0 (x86-64) or AT_HWCAP/AT_HWCAP2 (AArch64); imported only by `runtime.cpu` |
 
-`syscalls.list`: the syscall set, one per line. Line i + 1 is call id i in `os.stv` (`SYS_*`) and the
-index into `NR` in each `sys.stv` (a test compares them). A row with an arch directory after the name
-(`arch_prctl x86_64`, last) is that arch's own: no call id, no `NR` entry; that arch's `sys.stv`
-names its `NR_*` constant in the call.
+**System calls.** A call that touches memory takes it as a type, so its caller has no obligation: a
+path is a `bytes.CStr`, bytes to read a `&[u8]`, bytes to fill a `bytes.Room` (a call that filled r bytes moves it on by
+r), an argument list a `bytes.CList`. `fstat` fills `struct stat`, 144 bytes on x86-64 and 128 on AArch64.
+`readlinkat` gives the target without a NUL and `-EINVAL` for a path that is no symlink. `ppoll` takes records of two
+words (`i32 fd`, then `u16 events` and `u16 revents`) and gives the number of ready ones, 0 when the time is up; the kernel writes the time
+that was left into `ts`, so it is lent `&mut`. `memfd_create` makes a file in memory, which `MFD_CLOEXEC` closes on
+execve. `utimensat_now` sets both times of a path to now. `map_pages` gives fresh pages where the
+kernel picks them. Calls that unmap or protect memory, start threads or install handlers stay `unsafe fn`: only
+their callers know what lives there.
+
+`syscalls.list`: the system calls a program makes, one per line, each an `NR_*` constant in every `sys.stv`
+(the `unsafe-core` guard compares them). A row with an arch directory after the name (`arch_prctl x86_64`) is
+that arch's own, and `exit compiler` is made by code of the compiler, the end of a thread: no `sys.stv` names it.
+`panic.begin` and what it calls, down to `sys.sc`, hold no operation that can trap: a trap there would start the
+report again.
 
 ## Per-arch selection: per-target dependencies
 
@@ -139,58 +158,83 @@ unit main). `call_on_stack(f, arg, top)` runs it on main's own stack.
 ```
 pub fn alloc(size: usize, alignment: usize) -> *mut u8                 // never null; OOM panics
 pub unsafe(..) fn free(p: *mut u8, size: usize, alignment: usize)
-pub unsafe(..) fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8
 pub fn try_alloc(size: usize, alignment: usize) -> *mut u8             // null instead of OOM
 pub unsafe(..) fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8
 ```
 
 Sized deallocation (no headers); `alignment` a power of two; size 0 → a dangling aligned pointer.
-`try_alloc` / `try_realloc` (std's `try_` methods) return null where `alloc` / `realloc` panic
-`OutOfMemory`; a failed `try_realloc` leaves its block unchanged.
+`try_alloc` and `try_realloc` return null where `alloc` panics `OutOfMemory`; a failed `try_realloc` leaves its block unchanged.
 
 | Request | Served by |
 |---|---|
-| up to 32 KiB, alignment up to 4096 | one of 23 size classes (16 B to 32 KiB, powers of two and 1.5x between), cut from 64 KiB slabs of 4 MiB chunks; a cache per thread, shared lists under `state.alloc_lock` |
-| up to 256 KiB, alignment up to 4096 | one of 6 more classes (48 KiB to 256 KiB). Each block is a mapping of its class's size: up to a third more address space than asked, no memory for an untouched tail. A freed block goes to a shared list under `state.medium_lock` while the lists hold at most 8 MiB together, else back to the kernel |
-| above, or a wider alignment | a mapping of its own, unmapped by `free` |
+| up to 32 KiB, alignment up to 4096 | one of 23 size classes (16 B to 32 KiB, powers of two and 1.5x between), cut from 64 KiB slabs of 4 MiB chunks; a cache per thread (below), shared lists behind one lock |
+| up to 256 KiB, alignment up to 4096 | one of 6 more classes (48 KiB to 256 KiB). Each block is a mapping of its class's size: up to a third more address space than asked, no memory for an untouched tail. A freed block goes to a shared list behind a second lock while the lists hold at most 8 MiB together, else back to the kernel |
+| above, or a wider alignment | a mapping of its own, unmapped by `free`. For an alignment above a page the mapping starts larger by the alignment, and both ends go back to the kernel at once |
 
-`realloc` inside a class returns the same pointer. Between two classes it copies; between two
+An allocation takes the first block of its class from the cache in the calling thread's `Block`, without a lock,
+and a free puts it back there. An empty cache takes the lock once: it gets one block and a
+batch of blocks already cut (`TLS_BATCH`: 8, fewer for the large classes). When a free leaves two batches in the cache, one batch goes back
+to the shared list under the lock. The cache is on from the moment the thread pointer
+names the block, before the thread runs any code that allocates, until `flush_thread_cache` gives everything
+back at the end of the thread.
+
+`try_realloc` inside a class returns the same pointer. Between two classes it copies; between two
 mappings, one of them above 256 KiB, it is one `mremap`. When the kernel refuses a mapping, here or
 for a thread's stack, the free blocks of the 48 KiB to 256 KiB lists go back to it (`trim`) and the
 request is tried once more, so a free block never makes an allocation or a thread start fail.
 `mapped()` counts the bytes mapped for chunks and for blocks above 32 KiB, the free ones on the
 lists included.
 
-`alloc` and `realloc` are derived: `try_alloc` / `try_realloc` plus the `OutOfMemory` trap.
+`alloc` is derived: `try_alloc` plus the `OutOfMemory` trap.
 Planned: `allocator my.alloc;` provides only the fallible forms and `free` (`try_alloc`,
 `try_realloc`, `free`, the signatures above) and the compiler binds `runtime.alloc`'s calls of
-them to its module; `alloc` and `realloc` stay derived. Today the declaration is only parsed and
+them to its module; `alloc` stays derived. Today the declaration is only parsed and
 checked (at most one per binary, E0104), and release builds keep its module's `alloc`, `free`,
 and `realloc` as roots; std's calls still go to `runtime.alloc`.
 
 ## Assumptions (not yet specified)
 
-- **State block**: `runtime.state.STATE` is a zero-initialized `static mut` (.bss). Every module
-  reaches it through `state.get() -> *mut State`; each dereference is `unsafe` and follows the
-  field rules in the `state.stv` header. Its initializer uses a struct literal and `[0; NCLASS]`,
-  both const-exprs.
+- **State block**: `runtime.state.STATE` is a zero-initialized `static` in writable data (.bss), because its
+  fields are cells and atomic words: it exists before `start.entry` runs and needs no mapping. The
+  start-up values (`argc` to `altstack_size`, the guard and stack bounds, `page_size`, `hwcap`, `tls_ready`)
+  are written before main, while no other thread exists. A registry entry is four words, `lo hi guard_hi generation`:
+  written under the registry lock and read without it by the signal handler, which believes an
+  entry only when its generation is odd and the same before and after. `lo` is 0 in a free entry.
+  The allocator's lists, the `pthread` symbols and the registry lock are `Locked` statics of
+  their own modules. The page size is 4096 until `start` has read the auxiliary vector.
+- **Thread block**: only its own thread reads or writes a `Block`, so its fields need no lock, and `Block`
+  is not Sync, so a `&Block` cannot leave the thread. It has 400 bytes on every target. The compiler reads
+  its first word (its own address: `fs:[0]` in a static x86-64 image, `gs:[0]` in a dynamic one, where glibc
+  owns FS), `user_site`, and `alt_top` and `alt_size` at 160 and 168 (contracts/intrinsics.md).
+  `in_signal` is 1 once `on_signal` runs, which never returns.
 - **Stack sizes**: main's and each thread's stack size come from the compiler-emitted stack
   table (`stack_table()`, contracts/intrinsics.md): the computed bound, else `[run] stack`;
   `runtime.config.RUN_STACK` (8 MiB) is the default where the manifest sets none or there is no
   table.
 - **Threads**: main runs on the start thread, switched onto its own mmap'd stack by
   `call_on_stack` (id 0, not in the registry). Other threads: runtime/thread.stv header. The
-  allocator's shared lists are guarded by two futex locks (`state.alloc_lock`, `state.medium_lock`; the
+  allocator's shared lists are guarded by two futex locks (`SMALL` and `MEDIUM` in `alloc.stv`; the
   second may be taken while the first is held, never the reverse); `panicking` is
   process-wide (a second concurrent panic sleeps until the first report's exit). Each thread's id,
   user site, and error trace are in its own `state.Block`, found through the thread pointer
   (contracts/intrinsics.md "Thread pointer"): main's in `STATE`, set first by `start.entry`; a
   thread's in its record page, set by `CLONE_SETTLS`. If a thread cannot be created (no memory, the
-  guard pages cannot be protected, EAGAIN) the program panics with "cannot create thread"; only in an image with no stack table whose clone is ENOSYS (no built image)
-  the body is queued and runs on the joining thread at the join (`join`, `scope_join`), oldest
-  first.
+  guard pages cannot be protected, clone fails) the program panics with "cannot create thread".
+- **Who owns a thread**: a `Handle` is a started thread and an `Idle` a record that no thread runs on. Both
+  are move-only and the only name of the record, so a second join, a second unmapping and a use of the
+  record after it are E0502 or E0501 in `thread.stv`. `wait` takes the `Handle` and gives the `Idle` once
+  the kernel has cleared `tid` or `pthread_join` has returned; `free` takes the `Idle`, leaves the registry
+  and unmaps. `start` makes an `Idle` and gives it to `by_pthread` or `by_clone`, which returns the `Handle` of the started
+  thread or the `Idle` again. A record has two parts: `Thread`, all that the running thread reaches, and `Owner` (its own
+  pages, its `pthread`, the next `Handle` of a scope), which only a `&mut Idle` gives. The record's page starts with the
+  thread's block, and the record is in its upper half. A handle
+  outside `thread.stv` (`start`, `join`, the `usize` list of a scope) is a number, and turning it back into
+  a `Handle` is the caller's promise.
 - **A5** a fn value is two words, (code, environment) (contracts/checked-ir.md "Closures");
   runtime.thread stores and rebuilds one through `*const [usize; 2]`.
+- **Names the compiler knows**: `read write openat futex fork execve` of `runtime.os`, `alloc try_alloc free realloc try_realloc` of
+  `runtime.alloc`, the locks of `runtime.atomic`, the entries of `runtime.thread` and `runtime.panic`. The effects of a
+  program follow from these paths (compiler/src/effects.stv), so a fn of this list keeps its module and its name.
 - **Layouts used by pointer casts**: `&str`/`&[u8]` = (data, len) words; kernel structs are
   written as `u64` arrays (sigaction 4 words, stack_t 3 words, sigset 1 word, timespec `[i64; 2]`).
 - Imports inside `runtime` are package-qualified (`import runtime.os;`: LANG.md lets the first

@@ -4,13 +4,15 @@
 pub const SUPPORTED: bool = false;
 pub const RTLD_LAZY: usize = 1;
 
-pub unsafe("stub on static-only AArch64 targets; never succeeds")
-fn open(_path: usize, _flags: usize) -> usize {
+pub fn open(_path: usize, _flags: usize) -> usize {
     return 0;
 }
 
-pub unsafe("stub on static-only AArch64 targets; never finds a symbol")
-fn sym(_handle: usize, _name: usize) -> usize {
+pub fn sym(_handle: usize, _name: usize) -> usize {
+    return 0;
+}
+
+pub fn find(_name: &[u8]) -> usize {
     return 0;
 }
 

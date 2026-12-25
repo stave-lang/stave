@@ -65,6 +65,8 @@ ar rcsD "$OUT/obj/ar/basic.a" "$OUT/obj/rel/basic.o"
 cmp "$OUT/obj/rel/basic.a" "$OUT/obj/ar/basic.a" || fail "-o basic.a differs from ar rcsD of the object"
 build hooked rel/hooked.o --release
 build abort rel/abort.o --release
+build misuse dbg/misuse.o
+build misuse rel/misuse.o --release
 build basic v3/basic.o --release --target x86_64-linux-v3
 
 { cat "$SRC/exports.txt"; } >"$OUT/exports-basic.txt"
@@ -234,6 +236,11 @@ done
 for so in $aborts; do
   drive 60 "$OUT/driver" "$OUT/so/$so.so" abort
 done
+for m in dbg rel; do
+  timeout -k 5 120 "$GCC" -O2 -Wall -Wextra -pthread -o "$OUT/misuse-$m" "$SRC/misuse.c" "$OUT/obj/$m/misuse.o" || fail "the misuse driver does not link ($m)"
+  drive 60 "$OUT/misuse-$m"
+done
+CC="$GCC" sh "$SRC/held.sh" "$S1" "$OUT/held" || fail "the locks, hooks, and contexts of failed calls"
 if [ -n "$QEMU" ]; then
   drive 300 "$QEMU" -cpu Nehalem "$OUT/driver" "$OUT/so/basic-bfd.so" all
   drive 120 "$QEMU" -cpu Nehalem "$OUT/driver" "$OUT/so/v3.so" nocpu

@@ -1,4 +1,4 @@
-import runtime.atomic;
+import runtime.block;
 import runtime.config;
 import runtime.cpu;
 import runtime.ctx;
@@ -7,6 +7,7 @@ import runtime.link;
 import runtime.os;
 import runtime.panic;
 import runtime.state;
+import std.bytes;
 
 extern "stave-intrinsic" {
     fn ccall1(f: usize, a1: usize) -> usize;
@@ -15,10 +16,6 @@ extern "stave-intrinsic" {
     fn lib_region() -> usize;
     fn lib_relocated() -> usize;
 }
-
-const HOOKS_OPEN: u32 = 0;
-const HOOKS_SETTING: u32 = 1;
-const HOOKS_CLOSED: u32 = 2;
 
 const SET_OK: u32 = 0;
 const SET_LATE: u32 = 1;
@@ -31,175 +28,125 @@ const HOOKS_VERSION: u32 = 1;
 const NO_CONTEXT: &str = "panic: OutOfMemory at <unknown>:0:0 in <unknown> (no thread)\ncannot map a context for the call\n";
 
 fn region() -> usize {
-    return unsafe("a constant of the build") lib_region();
-}
-
-fn low_bits() -> u64 {
-    return (region() -% 1) as u64;
-}
-
-fn pool() -> *mut u64 {
-    let l = host.get();
-    return unsafe("only the field address is taken") &mut (*l).pool as *mut u64;
-}
-
-fn hooks_state() -> *mut u32 {
-    let l = host.get();
-    return unsafe("only the field address is taken") &mut (*l).hooks_state as *mut u32;
-}
-
-fn close_hooks() {
-    let w = hooks_state();
-    unsafe("w is a 4-byte aligned word of LIB") {
-        if atomic.load_u32(w as *const u32) == HOOKS_CLOSED { return; }
-        while atomic.cas_u32(w, HOOKS_OPEN, HOOKS_CLOSED) == HOOKS_SETTING {}
-    }
+    return unsafe("c-library: a constant of the build") lib_region();
 }
 
 pub fn acquire() -> usize {
-    close_hooks();
+    host.LIB.hooks.close();
     if host.is_dead() { return 0; }
-    let base = unsafe("only acquire and release access the pool word") ctx.take(pool(), low_bits());
+    let base = host.LIB.pool.take();
     if base != 0 { return base; }
     let fresh = if link.is_hosted() then hooked_region() else mapped_region();
     if fresh == 0 { return 0; }
-    let l = host.get();
-    unsafe("contexts is an 8-byte aligned word of LIB; fresh is new memory of region() bytes at a multiple of region()") {
-        ctx.init(fresh, region(), atomic.fetch_add_u64(&mut (*l).contexts as *mut u64, 1));
-    }
-    return fresh;
+    let made = unsafe("c-library: fresh is new memory of region() bytes at a multiple of region(), which no code unmaps") host.LIB.pool.make(fresh, region());
+    return if made then fresh else 0;
 }
 
 fn hooked_region() -> usize {
-    let l = host.get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.map;
+    let hook = host.LIB.hooks.map();
     if hook == 0 { return 0; }
-    let base = unsafe("hook is the host's C fn of the version 1 signature, on the host's stack") ccall3(hook, (*l).hooks.ctx, region(), region());
-    return if ctx.holds(base, low_bits()) then base else 0;
+    return unsafe("c-call: hook is the host's C fn of the version 1 signature, and this is the host's stack") ccall3(hook, host.LIB.hooks.ctx(), region(), region());
 }
 
 fn mapped_region() -> usize {
     let size = region();
-    let m = os.map_pages(size +% size);
+    let m = os.map_pages(size +% size, os.MAP_NORESERVE | os.MAP_STACK);
     if m < 0 { return 0; }
     let at = m as% usize;
     let base = (at +% size -% 1) & ~(size -% 1);
     let end = base +% size;
-    unsafe("the ranges are parts of the fresh mapping, which holds no object") {
-        if base != at { let r = os.unmap_pages(at, base -% at); }
-        if end != at +% size +% size { let r = os.unmap_pages(end, at +% size +% size -% end); }
-        let g = os.guard_pages(base +% config.CTX_PAGE, config.GUARD);
-        let h = os.guard_pages(end -% config.REPORT_STACK -% config.CTX_PAGE, config.CTX_PAGE);
+    unsafe("syscall: the ranges are parts of the fresh mapping, which holds no object") {
+        if base != at { let r = os.munmap(at, base -% at); }
+        if end != at +% size +% size { let r = os.munmap(end, at +% size +% size -% end); }
+        let g = os.mprotect(base +% config.CTX_PAGE, config.GUARD, os.PROT_NONE);
+        let h = os.mprotect(end -% config.REPORT_STACK -% config.CTX_PAGE, config.CTX_PAGE, os.PROT_NONE);
         if g < 0 || h < 0 {
-            let r = os.unmap_pages(base, size);
+            let r = os.munmap(base, size);
             return 0;
         }
     }
     return base;
 }
 
-pub unsafe("base came from acquire, and the call that ran in it has left it")
+pub unsafe("c-library: base came from acquire, and the call that ran in it has left it")
 fn release(base: usize) {
-    unsafe("only acquire and release access the pool word; base is a context nothing uses (this fn's obligation)") { ctx.give(pool(), low_bits(), base); }
+    unsafe("c-library: acquire got base from this pool, and nothing uses it now (this fn's obligation)") { host.LIB.pool.give(base); }
 }
 
-pub unsafe("base came from acquire, and this fn runs on its stack before anything else of the call")
+pub unsafe("c-library: base came from acquire, and the entry code of an export calls this on the stack of that context before anything else of the call")
 fn enter(base: usize) {
-    let l = host.get();
-    unsafe("base is this call's context (this fn's obligation)") { ctx.reset(base as *mut state.Ctx); }
-    let s = unsafe("init is a 4-byte aligned word of LIB") atomic.load_u32(&(*l).init as *const u32);
+    ctx.here().begin();
+    let s = host.LIB.init.load();
     if s != host.READY { start(base); }
 }
 
 fn start(base: usize) {
-    let l = host.get();
-    let w = unsafe("only the field address is taken") &mut (*l).init as *mut u32;
-    state.deepen(1);
+    let w = &host.LIB.init;
+    block.deepen(1);
     loop {
-        let s = unsafe("w is a 4-byte aligned word of LIB") atomic.cas_u32(w, 0, 1);
-        if s == host.READY { break; }
-        if s == 0 {
-            prepare(base);
-            let was = unsafe("w is a 4-byte aligned word of LIB") atomic.swap_u32(w, host.READY);
+        if w.compare_exchange(0, 1).is_ok() {
+            if (block.raw() as usize) != base { os.abort(); }
+            if unsafe("c-library: compares a relocated word with its own address") lib_relocated() == 0 {
+                panic.trap_msg(panic.KIND_ASSERT, panic.SITE_NONE, panic.str_bytes("relocations not applied (DT_RELR needs glibc 2.36)"));
+            }
+            unsafe("c-library: the call that moved init from 0 runs this once, and every other call waits for it") {
+                cpu.init();
+            }
+            state.STATE.tls_ready.store(1);
+            w.store(host.READY);
             break;
         }
+        if w.load() == host.READY { break; }
         if host.is_dead() { panic.trap(panic.KIND_POISONED, panic.SITE_NONE); }
         let r = os.sched_yield();
     }
-    state.deepen(0xFFFF_FFFF);
-}
-
-fn prepare(base: usize) {
-    if (state.ctx() as usize) != base { os.abort(); }
-    if unsafe("compares a relocated word with its own address") lib_relocated() == 0 {
-        panic.trap_msg(panic.KIND_ASSERT, panic.SITE_NONE, panic.str_bytes("relocations not applied (DT_RELR needs glibc 2.36)"));
-    }
-    let st = state.get();
-    unsafe("the call that moved init from 0 runs this once, and every other call waits for it") {
-        cpu.init();
-        (*st).tls_ready = 1;
-    }
+    block.deepen(0xFF);
 }
 
 pub fn refused() {
-    let l = host.get();
-    let (p, n, kind) = if host.is_dead() then dead_text() else no_context();
-    unsafe("p..p+n is a text of this library, never written again; hooks is written once, before the first export; its fns are C fns of the version 1 signatures, on the host's stack") {
-        host.record(p, n);
-        if link.writes_stderr() { os.write_report(p as *const u8, n); }
-        let hook = (*l).hooks.panic;
-        if hook != 0 { let r = ccall4(hook, (*l).hooks.ctx, p, n, kind as usize); }
-        if link.panic_aborts() { stop(p, n); } else if hook == 0 { stop(p, n); }
-    }
+    let (text, kind) = match host.dead_text() {
+        Option.Some(t) => (t, panic.KIND_POISONED),
+        Option.None => (bytes.of_str(NO_CONTEXT), panic.KIND_OUT_OF_MEMORY),
+    };
+    host.record(text);
+    host.show(text);
+    let hook = host.LIB.hooks.panic();
+    if hook != 0 { let r = unsafe("c-call: hook is the host's C fn of the version 1 signature, this is the host's stack, and text lives through the call") ccall4(hook, host.LIB.hooks.ctx(), bytes.addr(text), text.len(), kind as usize); }
+    if link.panic_aborts() { stop(text); } else if hook == 0 { stop(text); }
 }
 
-fn dead_text() -> (usize, usize, u32) {
-    let l = host.get();
-    let w = unsafe("only the field address is taken") &(*l).dead as *const u32;
-    while unsafe("w is a 4-byte aligned word of LIB") atomic.load_u32(w) != host.DEAD_YES {}
-    return unsafe("dead is 2: dead_text and dead_n are never written again") (&(*l).dead_text as *const [u8; config.CTX_PAGE] as usize, (*l).dead_n, panic.KIND_POISONED);
+fn stop(text: &[u8]) -> never {
+    let hook = host.LIB.hooks.abort();
+    if hook != 0 { let r = unsafe("c-call: hook is the host's C fn of the version 1 signature, and this is the host's stack") ccall1(hook, host.LIB.hooks.ctx()); }
+    host.end(text);
 }
 
-fn no_context() -> (usize, usize, u32) {
-    let (p, n) = host.words(NO_CONTEXT);
-    return (p, n, panic.KIND_OUT_OF_MEMORY);
-}
-
-unsafe("p..p+n is readable") fn stop(p: usize, n: usize) -> never {
-    let l = host.get();
-    let hook = unsafe("hooks is written once, before the first export") (*l).hooks.abort;
-    if hook != 0 {
-        let r = unsafe("hook is the host's C fn of the version 1 signature, on the host's stack") ccall1(hook, (*l).hooks.ctx);
-    }
-    unsafe("p..p+n is readable (this fn's obligation)") { os.abort_with(p as *const u8, n); }
-}
-
-pub unsafe("h is null or points to a stave_hooks of the size its first word says")
+pub unsafe("c-library: h is null or points to a stave_hooks of the size its first word says, whose fns have the version 1 signatures and stay callable for the whole run")
 fn set_hooks(h: usize) -> u32 {
     if h == 0 { return SET_BAD; }
     let q = h as *const host.Hooks;
-    let l = host.get();
-    let w = hooks_state();
-    unsafe("q is a stave_hooks (this fn's obligation), read past its first word only when that is this version's size; hooks is written by the one caller that moved hooks_state from open") {
+    unsafe("c-library: q points to a stave_hooks (this fn's obligation), whose first two words every version has") {
         if ((*q).size as usize) != HOOKS_SIZE || (*q).version != HOOKS_VERSION { return SET_BAD; }
-        if ((*q).alloc == 0) != ((*q).free == 0) || ((*q).wait == 0) != ((*q).wake == 0) { return SET_MISSING; }
-        if link.is_hosted() {
-            if (*q).alloc == 0 || (*q).map == 0 { return SET_MISSING; }
-        }
-        if atomic.cas_u32(w, HOOKS_OPEN, HOOKS_SETTING) != HOOKS_OPEN { return SET_LATE; }
-        ctx.put(&mut (*l).hooks as *mut host.Hooks as usize, h, HOOKS_SIZE);
-        let was = atomic.swap_u32(w, HOOKS_CLOSED);
     }
-    return SET_OK;
+    let k = unsafe("c-library: q is a stave_hooks of this version's size (this fn's obligation)") q.read();
+    if (k.alloc == 0) != (k.free == 0) || (k.wait == 0) != (k.wake == 0) { return SET_MISSING; }
+    if link.is_hosted() {
+        if k.alloc == 0 || k.map == 0 { return SET_MISSING; }
+    }
+    let set = unsafe("c-library: the words come from the host's stave_hooks of version 1 (this fn's obligation), and alloc and free were tested above to come together") host.LIB.hooks.keep(&k);
+    return if set then SET_OK else SET_LATE;
 }
 
 pub fn panic_count() -> u64 {
     return host.panics();
 }
 
-pub unsafe("buf..buf+cap is writable")
+pub unsafe("c-library: buf is null, or buf..buf+cap is writable and this call's alone")
 fn last_panic_copy(buf: usize, cap: usize) -> usize {
-    return unsafe("buf..buf+cap is writable (this fn's obligation)") host.copy_last(buf, cap);
+    if buf == 0 || cap == 0 { return host.last_len(); }
+    let mut w: [usize; 2] = [buf, cap];
+    let q = &mut w as *mut [usize; 2] as *mut &mut [u8];
+    return host.copy_last(unsafe("c-library: w is the slice buf..buf+cap, which is this call's alone (this fn's obligation)") q.read());
 }
 
 pub fn last_panic_ptr() -> usize {

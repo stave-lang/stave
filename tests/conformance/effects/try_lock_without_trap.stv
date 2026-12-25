@@ -1,0 +1,19 @@
+//~ EXIT 0
+import std.debug;
+import std.sync;
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(7);
+
+fn grab() -> Option<u32> without(trap, lock, alloc, io) {
+    return match M.try_lock() {
+        Option.Some(g) => Option.Some(*g.get()),
+        Option.None => Option.None,
+    };
+}
+
+fn main() -> i32 {
+    debug.assert(grab().unwrap_or(0) == 7, "free");
+    let g = M.lock();
+    debug.assert(grab().is_none(), "held");
+    return 0;
+}

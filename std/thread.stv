@@ -16,10 +16,9 @@
 // (the caller runs `a` and one par_for worker itself).
 
 import runtime.thread as rt;
-import runtime.atomic;
 import runtime.errtrace;
 import std.core;
-import std.cell;
+import std.atomic as shared;
 import std.mem;
 
 pub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) {
@@ -56,10 +55,10 @@ unsafe("body is sound to call from several threads at once: its captures passed 
     // The counter numbers chunks, not indices: each worker overshoots it by one claim at most,
     // so it stays below chunks + w and never wraps to a chunk that was handed out already.
     let chunks = ((n - 1) / ch + 1) as u64;
-    let next = cell.UnsafeCell::<u64>.new(0);
+    let next = shared.U64.new(0);
     let work = fn() {
         loop {
-            let c = unsafe("next lives until every worker is joined") atomic.fetch_add_u64(next.get(), 1);
+            let c = next.fetch_add(1);
             if c >= chunks { break; }
             let i = lo + (c as usize) * ch;
             let stop = if hi - i < ch then hi else i + ch;
@@ -71,7 +70,7 @@ unsafe("body is sound to call from several threads at once: its captures passed 
     };
     let mut list: usize = 0;
     for k in 1..w {
-        unsafe("work's captures live until scope_join below") { rt.scope_spawn(&mut list, work); }
+        unsafe("thread: work's captures live until scope_join below, and list is 0 at first and then only what scope_spawn left there") { rt.scope_spawn(&mut list, work); }
     }
     let saved = errtrace.save();
     work();

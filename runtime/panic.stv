@@ -34,13 +34,17 @@
 //     +16 fn: u64 address of UTF-8 bytes    +24 fn_len: u32     +28 col: u32 (1-based, bytes)
 // PC table (address from `pc_table()`): u64 count; then count rows of 16 bytes sorted by pc_lo:
 //     +0 pc_lo: u64 (first instruction of a fn)   +8 site: u32 (the fn's name token)   +12 pad
-//
-// The runtime does not depend on std: no Option, Result, traits, or std.mem helpers here.
 
 import runtime.os;
+import runtime.pages;
 import runtime.state;
+import runtime.word;
 import runtime.config;
-import runtime.atomic;
+import runtime.block;
+import runtime.futex;
+import std.bytes;
+import std.cell;
+import std.tables;
 import runtime.errtrace;
 import runtime.host;
 import runtime.link;
@@ -48,8 +52,6 @@ import runtime.link;
 extern "stave-intrinsic" {
     // contracts/intrinsics.md "Runtime start and traps": addresses of compiler-emitted data and
     // of the `__stave_signal` C-ABI stub.
-    fn site_table() -> usize;
-    fn pc_table() -> usize;
     fn signal_handler_addr() -> usize;
 }
 
@@ -71,8 +73,6 @@ pub const SITE_NONE: u32 = 0xFFFF_FFFF;
 
 pub const EXIT_PANIC: i32 = 101;
 
-const SITE_ROW: usize = 32;
-const PC_ROW: usize = 16;
 const LINE_CAP: usize = 1024;
 // A full non-blocking fd delays a line by at most FULL_WAITS waits of FULL_WAIT_S seconds each,
 // and a wait that times out ends the waiting on that fd for the whole process (stalled_fds): a
@@ -86,28 +86,18 @@ const SI_KERNEL: i32 = 0x80;
 // ---- user site word ----
 // Per thread (runtime.state Block): a report names the last user site of its own thread.
 pub fn set_user_site(site: u32) {
-    let b = state.block();
-    unsafe("b is this thread's block; only this thread uses it") { (*b).user_site = site; }
+    unsafe("cell: user_site is a u32 that lies USER_SITE bytes into the block of this thread, and no reference into it exists") { *((block.me() as *const block.Block as usize +% block.USER_SITE) as *mut u32) = site; }
 }
 
 pub fn user_site() -> u32 {
-    let b = state.block();
-    return unsafe("b is this thread's block; only this thread uses it") (*b).user_site;
+    return block.me().user_site.get();
 }
 
 // CPU thread id: 0 for the thread running main, then creation order (the thread's block).
 // No trapping operation: runtime.panic.begin calls it before it marks the process as
 // panicking, where a trap would start the report again without end.
 pub fn thread_id() -> u64 {
-    let b = state.block();
-    return unsafe("b is this thread's block; only this thread uses it") (*b).thread_id;
-}
-
-// Word i of the registry.
-unsafe("i < REG_LEN") fn reg_word(i: usize) -> usize {
-    let st = state.get();
-    let base = unsafe("st is runtime.state.STATE; only the field address is taken") &(*st).reg as *const [usize; state.REG_LEN] as usize;
-    return unsafe("i < REG_LEN (caller): an 8-byte aligned word of the registry, stored atomically by runtime.thread") atomic.load_u64((base +% i *% 8) as *const u64) as usize;
+    return block.me().thread_id.get();
 }
 
 // ---- report line buffer ----
@@ -125,7 +115,7 @@ impl Line {
 
     fn flush(&mut self) {
         if link.is_lib() {
-            unsafe("the n bytes at the start of self.b") { host.append(&self.b as *const [u8; LINE_CAP] as *const u8, self.n); }
+            host.write(&self.b[0..self.n]);
             self.n = 0;
         } else {
             self.flush_to(os.STDERR);
@@ -133,8 +123,7 @@ impl Line {
     }
 
     fn flush_to(&mut self, fd: i32) {
-        let p = &self.b as *const [u8; LINE_CAP] as *const u8;
-        unsafe("p..p+n lies inside self.b") { write_out(fd, p, self.n, &mut self.waits); }
+        write_out(fd, &self.b[0..self.n], &mut self.waits);
         self.n = 0;
     }
 
@@ -145,19 +134,20 @@ impl Line {
     }
 
     fn bytes(&mut self, s: &[u8]) {
-        for i in 0..s.len() { self.byte(s[i]); }
+        let mut i: usize = 0;
+        while i < s.len() {
+            if self.n == LINE_CAP { self.flush(); }
+            let left = s.len() - i;
+            let room = LINE_CAP - self.n;
+            let k = if left < room then left else room;
+            for j in 0..k { self.b[self.n + j] = s[i + j]; }
+            self.n = self.n + k;
+            i = i + k;
+        }
     }
 
     fn lit(&mut self, s: &str) {
         self.bytes(str_bytes(s));
-    }
-
-    // Copies len bytes from address a (site-table strings).
-    unsafe("a..a+len is readable") fn raw(&mut self, a: usize, len: usize) {
-        for i in 0..len {
-            let c = unsafe("a..a+len is readable (caller)") *((a + i) as *const u8);
-            self.byte(c);
-        }
     }
 
     fn dec(&mut self, v: u64) {
@@ -195,11 +185,11 @@ impl Line {
 // leave a shared pipe or pty so) it waits for room while *waits allows, else drops the rest.
 // No trapping operation, as a trap during a report ends it in begin: the wrapping ones cannot
 // wrap (done < n, and write returns at most n - done).
-unsafe("p..p+n is readable") fn write_out(fd: i32, p: *const u8, n: usize, waits: &mut u32) {
+fn write_out(fd: i32, b: &[u8], waits: &mut u32) {
+    let n = b.len();
     let mut done: usize = 0;
     while done < n {
-        let q = ((p as usize) +% done) as *const u8;
-        let r = unsafe("q..q+(n-done) lies inside p..p+n, which is readable (caller)") os.write(fd, q, n -% done);
+        let r = os.write(fd, &b[done..n]);
         if r == -os.EINTR { continue; }
         if r == -os.EAGAIN && wait_writable(fd, waits) { continue; }
         if r <= 0 { break; }
@@ -211,21 +201,21 @@ unsafe("p..p+n is readable") fn write_out(fd: i32, p: *const u8, n: usize, waits
 // *waits; one that times out uses them all and marks fd stalled, which no later line waits for.
 fn wait_writable(fd: i32, waits: &mut u32) -> bool {
     if *waits == 0 { return false; }
-    let w = stalled_word();
+    let w = &state.STATE.stalled_fds;
     let bit = fd_bit(fd);
-    let stalled = unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.load_u32(w as *const u32);
+    let stalled = w.load();
     if (stalled & bit) != 0 { return false; }
     *waits = *waits -% 1;
     // one struct pollfd: i32 fd, then u16 events and u16 revents in one little-endian word
     let mut pf: [u32; 2] = [fd as% u32, os.POLLOUT as u32];
-    let ts: [i64; 2] = [FULL_WAIT_S, 0];
-    let r = unsafe("pf is one pollfd record and ts a timespec, both locals") os.ppoll(&mut pf as *mut [u32; 2] as *mut u8, 1, &ts as *const [i64; 2] as *const i64);
+    let mut ts: [i64; 2] = [FULL_WAIT_S, 0];
+    let r = os.ppoll(&mut pf, Option.Some(&mut ts));
     if r == 0 {
         *waits = 0;
         loop {
-            let old = unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.load_u32(w as *const u32);
+            let old = w.load();
             if (old & bit) == bit { break; }
-            if unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.cas_u32(w, old, old | bit) == old { break; }
+            if w.compare_exchange(old, old | bit).is_ok() { break; }
         }
     }
     return r > 0 || r == -os.EINTR;
@@ -237,93 +227,45 @@ fn fd_bit(fd: i32) -> u32 {
     return 1u32 <<% (fd as% u32);
 }
 
-fn stalled_word() -> *mut u32 {
-    let st = state.get();
-    return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).stalled_fds as *mut u32;
-}
-
 // Runtime output that is no report (runtime.cpu's dispatch trace and start-up check): p..p+n on
 // fd, with the waits for a full fd one report line may make.
-pub unsafe("p..p+n is readable") fn write_line(fd: i32, p: *const u8, n: usize) {
+pub fn write_line(fd: i32, b: &[u8]) {
     let mut waits = FULL_WAITS;
-    unsafe("p..p+n is readable (caller)") { write_out(fd, p, n, &mut waits); }
+    write_out(fd, b, &mut waits);
 }
 
 // &str -> its UTF-8 bytes. ASSUMPTION (runtime/README.md): `&str` and `&[u8]` share the
 // (data, len) representation. std.mem.str_bytes is the std copy of this helper.
 pub fn str_bytes(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
+    return bytes.of_str(s);
 }
 
-unsafe("a is 4-byte aligned and readable") fn ld32(a: usize) -> u32 {
-    return unsafe("a is 4-byte aligned and readable (caller)") *(a as *const u32);
-}
-
-unsafe("a is 8-byte aligned and readable") fn ld64(a: usize) -> u64 {
-    return unsafe("a is 8-byte aligned and readable (caller)") *(a as *const u64);
-}
-
-fn put_kind(l: &mut Line, kind: u32) {
-    if kind == KIND_BOUNDS {
-        l.lit("Bounds");
-    } else if kind == KIND_OVERFLOW {
-        l.lit("Overflow");
-    } else if kind == KIND_DIV_BY_ZERO {
-        l.lit("DivByZero");
-    } else if kind == KIND_ASSERT {
-        l.lit("Assert");
-    } else if kind == KIND_OUT_OF_MEMORY {
-        l.lit("OutOfMemory");
-    } else if kind == KIND_STACK_OVERFLOW {
-        l.lit("StackOverflow");
-    } else if kind == KIND_UNWRAP {
-        l.lit("Unwrap");
-    } else if kind == KIND_UNSUPPORTED_CPU {
-        l.lit("UnsupportedCpu");
-    } else if kind == KIND_DEADLOCK {
-        l.lit("Deadlock");
-    } else if kind == KIND_CONTRACT {
-        l.lit("Contract");
-    } else if link.is_lib() {
-        if kind == KIND_POISONED { l.lit("Poisoned"); } else { l.lit("Unknown"); }
-    } else {
-        l.lit("Unknown");
+fn kind_name(kind: u32) -> &str {
+    if kind == KIND_BOUNDS { return "Bounds"; }
+    if kind == KIND_OVERFLOW { return "Overflow"; }
+    if kind == KIND_DIV_BY_ZERO { return "DivByZero"; }
+    if kind == KIND_ASSERT { return "Assert"; }
+    if kind == KIND_OUT_OF_MEMORY { return "OutOfMemory"; }
+    if kind == KIND_STACK_OVERFLOW { return "StackOverflow"; }
+    if kind == KIND_UNWRAP { return "Unwrap"; }
+    if kind == KIND_UNSUPPORTED_CPU { return "UnsupportedCpu"; }
+    if kind == KIND_DEADLOCK { return "Deadlock"; }
+    if kind == KIND_CONTRACT { return "Contract"; }
+    if link.is_lib() {
+        if kind == KIND_POISONED { return "Poisoned"; }
     }
+    return "Unknown";
 }
 
 // "<file>:<line>:<col> in <fn>"
 fn put_site(l: &mut Line, site: u32) {
-    let row = site_row(site);
-    if row == 0 {
-        l.lit("<unknown>:0:0 in <unknown>");
-        return;
-    }
-    unsafe("row is inside the site table; its string addresses point to read-only UTF-8 bytes") {
-        let file = ld64(row) as usize;
-        let file_len = ld32(row + 8) as usize;
-        let line = ld32(row + 12);
-        let func = ld64(row + 16) as usize;
-        let func_len = ld32(row + 24) as usize;
-        let col = ld32(row + 28);
-        l.raw(file, file_len);
-        l.byte(58);
-        l.dec(line as u64);
-        l.byte(58);
-        l.dec(col as u64);
-        l.lit(" in ");
-        l.raw(func, func_len);
-    }
-}
-
-// The address of row `site` of the site table (layout in the header; std.debug reads its
-// fields); 0 for SITE_NONE or a row the table does not hold.
-pub fn site_row(site: u32) -> usize {
-    let t = unsafe("intrinsic: address of the compiler-emitted site table") site_table();
-    let count = unsafe("the site table is compiler-emitted read-only data, 8-byte aligned") ld64(t);
-    if site == SITE_NONE || (site as u64) >= count {
-        return 0;
-    }
-    return t + 8 + (site as usize) * SITE_ROW;
+    l.lit(tables.file(site));
+    l.byte(58);
+    l.dec(tables.line(site) as u64);
+    l.byte(58);
+    l.dec(tables.col(site) as u64);
+    l.lit(" in ");
+    l.lit(tables.func(site));
 }
 
 // Marks the process as panicking. A panic while this thread reports one (or in its signal
@@ -333,45 +275,33 @@ pub fn site_row(site: u32) -> usize {
 // The owner is the full u64 id + 1: ids are never reused, so no thread's word is 0 or another
 // live thread's.
 fn begin() {
-    let st = state.get();
     let me = thread_id() +% 1;
-    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
-    let prev = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.cas_u64(w, 0, me);
+    let prev = claim(me);
     if prev == 0 { return; }
     if prev == me { os.exit_group(EXIT_PANIC); }
     wait_for_end();
 }
 
-// The wait of a thread that finds `panicking` owned by another thread, whose report (exit_group)
-// or fault (on_signal's default action) always ends the process. Nothing wakes this thread: it
-// sleeps on a word of its own stack that stays 0, until the process exits. The loop covers EINTR
-// and spurious returns. os.futex_wait, not os.futex: the latter's syscall-table lookup may trap.
+fn claim(me: u64) -> u64 {
+    return match state.STATE.panicking.compare_exchange(0, me) { Result.Ok(was) => was, Result.Err(was) => was };
+}
+
 fn wait_for_end() -> never {
-    let mut z: u32 = 0;
-    loop {
-        let r = unsafe("z is a u32 on this thread's stack that lives as long as the loop, which never ends") os.futex_wait(&mut z as *mut u32, 0);
-    }
+    let z = word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) };
+    loop { futex.wait(&z, 0); }
 }
 
 // Before a report writes: a write to a pipe without a reader then fails with EPIPE instead of
 // ending the process by SIGPIPE, so the exit status stays the report's.
 fn block_sigpipe() {
-    mask(os.SIG_BLOCK, os.SIGPIPE_SET);
-}
-
-// Blocks (how: SIG_BLOCK) or unblocks (SIG_UNBLOCK) the signals of sigset word set for the
-// calling thread.
-fn mask(how: i32, set: u64) {
-    let w: [u64; 1] = [set];
-    let none = 0usize as *mut u64;
-    let r = unsafe("w is one sigset word; masking changes no memory") os.rt_sigprocmask(how, &w as *const [u64; 1] as *const u64, none);
+    let _ = os.mask_set(os.SIG_BLOCK, os.SIGPIPE_SET);
 }
 
 // The first line of every report, after begin.
 fn head(l: &mut Line, kind: u32, site: u32) {
     if !link.is_lib() { block_sigpipe(); }
     l.lit("panic: ");
-    put_kind(l, kind);
+    l.lit(kind_name(kind));
     l.lit(" at ");
     put_site(l, site);
     l.lit(" (thread ");
@@ -487,7 +417,7 @@ pub fn start_failed(func: &str, thread: u64, kind: u32, what: &str, r: isize) ->
     block_sigpipe();
     let mut l = Line.new();
     l.lit("panic: ");
-    put_kind(&mut l, kind);
+    l.lit(kind_name(kind));
     l.lit(" at <unknown>:0:0 in ");
     l.lit(func);
     l.lit(" (thread ");
@@ -510,18 +440,15 @@ pub fn errno_kind(r: isize) -> u32 {
 // Site of the fn containing pc (its name token), from the PC table; SITE_NONE if pc precedes
 // every fn.
 pub fn site_for_pc(pc: usize) -> u32 {
-    let t = unsafe("intrinsic: address of the compiler-emitted PC table") pc_table();
-    let count = unsafe("the PC table is compiler-emitted read-only data, 8-byte aligned") ld64(t) as usize;
+    let t = tables.pcs();
     let mut lo: usize = 0;
-    let mut hi: usize = count;
-    // invariant: rows [0, lo) have pc_lo <= pc, rows [hi, count) have pc_lo > pc
+    let mut hi: usize = t.len() / 2;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let start = unsafe("mid < count: inside the PC table") ld64(t + 8 + mid * PC_ROW) as usize;
-        if start <= pc { lo = mid + 1; } else { hi = mid; }
+        if t[2 * mid] as usize <= pc { lo = mid + 1; } else { hi = mid; }
     }
     if lo == 0 { return SITE_NONE; }
-    return unsafe("lo - 1 < count: inside the PC table") ld32(t + 8 + (lo - 1) * PC_ROW + 8);
+    return t[2 * lo - 1] as% u32;
 }
 
 // site_for_pc for a pc in this program's code, else SITE_NONE. The ELF writer puts .text below
@@ -529,7 +456,7 @@ pub fn site_for_pc(pc: usize) -> u32 {
 // above STATE is other code (the vDSO, a library of a dynamic binary) that the PC table's last
 // row would claim.
 fn code_site(pc: usize) -> u32 {
-    if pc >= (state.get() as usize) { return SITE_NONE; }
+    if pc >= (&state.STATE as *const state.State as usize) { return SITE_NONE; }
     return site_for_pc(pc);
 }
 
@@ -552,55 +479,50 @@ pub fn signal_base(base: usize, page: usize) -> usize {
     return report_top(base, page) + page;
 }
 
-// Makes the two guard pages of the region at base PROT_NONE. Returns 0, or the -errno of the call
-// that failed.
-pub unsafe("base..base+alt_len(page) is a fresh read-write mapping no object and no thread uses yet")
-fn alt_guards(base: usize, page: usize) -> isize {
-    let a = unsafe("the bottom page of the region holds no object (this fn's obligation)") os.mprotect(base, page, os.PROT_NONE);
-    if a < 0 { return a; }
-    return unsafe("the page below the signal stack holds no object (this fn's obligation)") os.mprotect(report_top(base, page), page, os.PROT_NONE);
+pub fn alt_holes(at: usize, page: usize) -> [(usize, usize); 2] {
+    return [(at, page), (report_top(at, page), page)];
 }
 
-// Installs main's alternate stacks and the process-wide SIGSEGV/SIGBUS handler. Called by
-// runtime.start.entry before main; a failed call ends the process with the start-up report
-// naming it (start_failed).
-pub unsafe("called before main, while no thread other than the start thread exists")
-fn install() {
-    let st = state.get();
+pub fn install() {
     let page = state.page_size();
     let len = alt_len(page);
-    let prot = os.PROT_READ | os.PROT_WRITE;
-    let flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS;
-    let p = unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") os.mmap(0, len, prot, flags, -1, 0);
-    if p < 0 { install_failed(errno_kind(p), "cannot map the signal stacks", p); }
-    let base = p as% usize;
-    let g = unsafe("base..base+len is the fresh mapping above") alt_guards(base, page);
-    if g < 0 { install_failed(errno_kind(g), "cannot protect the guards of the signal stacks", g); }
+    let base = match pages.map(len, 0) {
+        Result.Ok(p) => match p.fence(&alt_holes(0, page)) {
+            Result.Ok(q) => q.into_raw(),
+            Result.Err(g) => install_failed(errno_kind(g), "cannot protect the guards of the signal stacks", g),
+        },
+        Result.Err(r) => install_failed(errno_kind(r), "cannot map the signal stacks", r),
+    };
     let sig = signal_base(base, page);
     let size = round_up(config.ALTSTACK, page);
-    unsafe("st is runtime.state.STATE; no other thread exists yet (this fn's obligation)") {
-        (*st).altstack = sig;
-        (*st).altstack_size = size;
-    }
     let a = unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is config.ALTSTACK rounded up") set_altstack(sig, size);
     // sigaltstack's ENOMEM is a size below the kernel's minimum, which grows with the CPU's
     // signal frame: no shortage of memory
     if a < 0 { install_failed(KIND_ASSERT, "cannot set the signal stack", a); }
-    unsafe("st is runtime.state.STATE; main_block is the calling thread's, main's, and no other thread exists yet") {
-        (*st).main_block.alt_top = report_top(base, page);
-        (*st).main_block.alt_size = round_up(config.REPORT_STACK, page);
-    }
-    let none = 0usize as *mut u64;
-    let h = unsafe("intrinsic: address of the compiler-emitted __stave_signal stub") signal_handler_addr() as u64;
+    unsafe("signal: the report stack of the fresh region above, never unmapped and used for nothing else") { block.me().report_on(report_top(base, page), round_up(config.REPORT_STACK, page)); }
+    let on = Action.report();
+    let r1 = on.set(os.SIGSEGV);
+    if r1 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGSEGV handler", r1); }
+    let r2 = on.set(os.SIGBUS);
+    if r2 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGBUS handler", r2); }
+}
+
+struct Action {
+    w: [u64; 4],
+}
+
+impl Action {
     // The restorer is never used: the handler either exits or re-raises with the default
     // action. x86-64 still requires SA_RESTORER and a non-zero address. The mask blocks SIGSEGV
     // and SIGBUS from the handler's entry on (on_signal): a sent one never enters it again.
-    let act: [u64; 4] = [h, os.SA_SIGINFO | os.SA_ONSTACK | os.SA_RESTORER, h, os.FAULT_SET];
-    let ap = &act as *const [u64; 4] as *const u64;
-    let r1 = unsafe("act is the kernel's four-word struct sigaction; handler and restorer are the compiler's __stave_signal stub, an SA_SIGINFO handler that never returns") os.rt_sigaction(os.SIGSEGV, ap, none);
-    if r1 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGSEGV handler", r1); }
-    let r2 = unsafe("act is the kernel's four-word struct sigaction; handler and restorer are the compiler's __stave_signal stub, an SA_SIGINFO handler that never returns") os.rt_sigaction(os.SIGBUS, ap, none);
-    if r2 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGBUS handler", r2); }
+    fn report() -> Action {
+        let h = unsafe("intrinsic: address of the compiler-emitted __stave_signal stub") signal_handler_addr() as u64;
+        return Action.{ w: [h, os.SA_SIGINFO | os.SA_ONSTACK | os.SA_RESTORER, h, os.FAULT_SET] };
+    }
+
+    fn set(&self, sig: i32) -> isize {
+        return unsafe("signal: an Action is made only by report: the kernel's four-word struct sigaction, which names as handler and restorer the compiler's __stave_signal stub, an SA_SIGINFO handler that never returns") os.rt_sigaction(sig, &self.w as *const [u64; 4] as *const u64, 0usize as *mut u64);
+    }
 }
 
 fn install_failed(kind: u32, what: &str, r: isize) -> never {
@@ -621,18 +543,16 @@ fn set_altstack(base: usize, size: usize) -> isize {
 // (word 3) is odd only while [lo, hi) and guard_hi belong to one live mapping, so matching odd
 // generations before and after the range loads witness a consistent live entry.
 fn in_guard(addr: usize) -> bool {
-    let st = state.get();
-    let mlo = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_lo;
-    let mhi = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_hi;
+    let mlo = state.STATE.guard_lo.load();
+    let mhi = state.STATE.guard_hi.load();
     if mlo != 0 && addr >= mlo && addr < mhi { return true; }
     for e in 0..state.MAX_THREADS {
-        let k = e *% state.REG_WORDS;
-        let g1 = unsafe("e < MAX_THREADS, so k + 3 < REG_LEN") reg_word(k +% 3);
+        let g1 = state.reg(e, 3).load();
         if (g1 & 1) == 0 { continue; }
-        let lo = unsafe("e < MAX_THREADS, so k < REG_LEN") reg_word(k);
-        let hi = unsafe("e < MAX_THREADS, so k + 1 < REG_LEN") reg_word(k +% 1);
-        let ghi = unsafe("e < MAX_THREADS, so k + 2 < REG_LEN") reg_word(k +% 2);
-        let g2 = unsafe("e < MAX_THREADS, so k + 3 < REG_LEN") reg_word(k +% 3);
+        let lo = state.reg(e, 0).load() as usize;
+        let hi = state.reg(e, 1).load() as usize;
+        let ghi = state.reg(e, 2).load() as usize;
+        let g2 = state.reg(e, 3).load();
         if g1 == g2 && lo != 0 && ghi <= hi && addr >= lo && addr < ghi {
             return true;
         }
@@ -658,22 +578,21 @@ fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
     // forces on a blocked fault. No second entry on one thread goes past this check: it would
     // fault again (a handler past its stack restarts at the top and overruns at the same depth:
     // no end), so it ends the process here, before anything else uses the stack.
-    let b = state.block();
-    let again = unsafe("b is this thread's block; only this thread uses it") (*b).in_signal;
+    let b = block.me();
+    let again = b.in_signal.get();
     if again != 0 { os.exit_group(EXIT_PANIC); }
-    unsafe("b is this thread's block; only this thread uses it") { (*b).in_signal = 1; }
+    b.in_signal.set(1);
     // A fault while this thread reports (its report overran the report stack into the guard,
     // or any other): the report cannot finish, and a second one would start over.
-    let st = state.get();
-    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
     let me = thread_id() +% 1;
-    let p = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.load_u64(w as *const u64);
+    let p = state.STATE.panicking.load();
     if p == me { os.exit_group(EXIT_PANIC); }
     // siginfo_t (x86-64 and AArch64): si_code at offset 8, si_addr at 16. si_code > 0 is a fault
     // the kernel raised at si_addr; <= 0 (kill, tgkill, sigqueue) a signal a process sent, whose
     // word at 16 holds the sender's pid and uid: never an overflow.
-    let code = unsafe("info is the kernel's siginfo_t") ld32(info + 8) as% i32;
-    let word = unsafe("info is the kernel's siginfo_t") ld64(info + 16);
+    let si = unsafe("info is the kernel's siginfo_t, 128 bytes, 8-byte aligned") *(info as *const [u64; 3]);
+    let code = si[1] as% i32;
+    let word = si[2];
     let pc = unsafe("uctx is the kernel's ucontext_t for this handler") os.signal_pc(uctx);
     if sig == (os.SIGSEGV as% usize) && code > 0 && in_guard(word as usize) {
         trap(KIND_STACK_OVERFLOW, site_for_pc(pc));
@@ -682,7 +601,7 @@ fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
     // signal below ends the process. A thread that finds another owner waits the same way and
     // prints no line: the owner ends the process after its own report or line, which this
     // thread's default action could cut short, and two writers would interleave.
-    let prev = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.cas_u64(w, 0, me);
+    let prev = claim(me);
     if prev != 0 { wait_for_end(); }
     fault_line(sig, code, word, pc);
     // Default action: restore SIG_DFL for the signal, unblock it alone and raise it again at
@@ -692,13 +611,11 @@ fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
     // handler for), this thread faults itself (address 0 is never mapped): the kernel forces a
     // fault's default action, also while SIGSEGV is blocked, so the process ends by a signal,
     // never by the exit below.
-    let none = 0usize as *mut u64;
-    let dfl: [u64; 4] = [0, 0, 0, 0];
     let sig32 = sig as% i32;
-    let r = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL") os.rt_sigaction(sig32, &dfl as *const [u64; 4] as *const u64, none);
-    mask(os.SIG_UNBLOCK, 1u64 <<% ((sig as% u64) -% 1));
+    os.default_action(sig32);
+    let _ = os.mask_set(os.SIG_UNBLOCK, 1u64 <<% ((sig as% u64) -% 1));
     let r3 = os.tgkill(os.getpid(), os.gettid(), sig32);
-    let z = unsafe("address 0 is never mapped: the read faults, with SIGSEGV's default action") atomic.load_u64(0usize as *const u64);
+    let z = unsafe("signal: address 0 is never mapped: the read faults, with SIGSEGV's default action") (*(0usize as *const word.Word64)).load();
     os.exit_group(128 + sig32);
 }
 

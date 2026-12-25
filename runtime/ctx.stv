@@ -1,159 +1,191 @@
-import runtime.atomic;
+import runtime.block;
 import runtime.config;
-import runtime.state;
+import runtime.link;
+import runtime.word;
+import std.cell;
 
 pub const MUTEX_POISONED: u32 = 3;
 pub const ONCE_POISONED: u32 = 4;
 
+pub const NHELD: usize = 16;
+pub const NTEXT: usize = 3512;
+
+pub const RUNNING: u32 = 0;
+pub const FORMATTING: u32 = 1;
+pub const ENDING: u32 = 2;
+
 const ONCE_TAG: usize = 1;
 
-pub unsafe("base..base+size is fresh writable memory at a multiple of size, a power of two of at least CTX_PAGE")
-fn init(base: usize, size: usize, id: u64) {
-    let mut a = base;
-    while a != base +% config.CTX_PAGE {
-        unsafe("a is an aligned word of the first page of the fresh memory (this fn's obligation)") { *(a as *mut usize) = 0; }
-        a = a +% 8;
+pub struct Held {
+    n: cell.Cell<usize>,
+    lost: cell.Cell<usize>,
+    at: [cell.Cell<usize>; NHELD],
+}
+
+impl Held {
+    pub unsafe("lock: this call has just taken the cell whose word is w, a Once when once, else a Mutex; w lives until release gets it or the call ends")
+    fn hold(&self, w: &word.Word32, once: bool) {
+        let n = self.n.get();
+        let mut count = &self.lost;
+        if n < NHELD {
+            self.at[n].set(w.addr() | (if once then ONCE_TAG else 0));
+            count = &self.n;
+        }
+        count.set(count.get() +% 1);
     }
-    let b = base as *mut state.Block;
-    unsafe("b is the block at the start of the fresh memory (this fn's obligation)") {
-        (*b).this = base;
-        (*b).thread_id = id;
-        (*b).user_site = state.NO_SITE;
-        (*b).origin = state.NO_SITE;
-        (*b).use_tls_cache = 1;
-        (*b).alt_top = base +% size;
-        (*b).alt_size = config.REPORT_STACK;
-    }
-}
 
-pub unsafe("c is the context this call runs in, and only this call uses it")
-fn reset(c: *mut state.Ctx) {
-    unsafe("c is this call's context (this fn's obligation)") {
-        (*c).block.user_site = state.NO_SITE;
-        (*c).block.requires_site = 0;
-        (*c).block.origin = state.NO_SITE;
-        (*c).block.count = 0;
-        (*c).held_n = 0;
-        (*c).held_lost = 0;
-        (*c).rt_depth = 0;
-        (*c).in_report = 0;
-        (*c).text_n = 0;
-    }
-}
-
-unsafe("base is a context of the pool of head") fn next_word(base: usize) -> *mut u64 {
-    let c = base as *mut state.Ctx;
-    return unsafe("contexts are never unmapped, and pool_next is accessed only through atomics") &mut (*c).pool_next as *mut u64;
-}
-
-fn tag_bits(low: u64) -> u64 {
-    return (low <<% 17) | 0x1_FFFF;
-}
-
-pub fn pack(base: usize, was: u64, low: u64) -> u64 {
-    return ((base as u64) <<% 17) | ((was +% 1) & tag_bits(low));
-}
-
-pub fn unpack(word: u64, low: u64) -> usize {
-    return ((word & ~tag_bits(low)) >> 17) as usize;
-}
-
-pub fn holds(base: usize, low: u64) -> bool {
-    return unpack(pack(base, 0, low), low) == base;
-}
-
-pub unsafe("head is a pool word that only take and give access, low the size of its contexts minus one")
-fn take(head: *mut u64, low: u64) -> usize {
-    loop {
-        let h = unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.load_u64(head as *const u64);
-        let base = unpack(h, low);
-        if base == 0 { return 0; }
-        let next = unsafe("base came from give, so it is a context of this pool") atomic.load_u64(next_word(base) as *const u64);
-        let new = pack(next as usize, h, low);
-        if unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.cas_u64(head, h, new) == h { return base; }
-    }
-}
-
-pub unsafe("head is a pool word that only take and give access, low the size of its contexts minus one; base is a context that nothing uses, that is not in the pool, and that holds takes")
-fn give(head: *mut u64, low: u64, base: usize) {
-    loop {
-        let h = unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.load_u64(head as *const u64);
-        let was = unsafe("base is a context (this fn's obligation)") atomic.swap_u64(next_word(base), unpack(h, low) as u64);
-        if unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.cas_u64(head, h, pack(base, h, low)) == h { return; }
-    }
-}
-
-unsafe("c is a context and k < state.NHELD") fn slot(c: *mut state.Ctx, k: u32) -> *mut usize {
-    let a = unsafe("only the field address is taken") &mut (*c).held as *mut [usize; state.NHELD] as usize;
-    return (a +% (k as usize) *% 8) as *mut usize;
-}
-
-pub unsafe("c is this call's context; w is the word of a cell this call has just taken: a Once when once, else a Mutex")
-fn hold(c: *mut state.Ctx, w: *mut u32, once: bool) {
-    let e = (w as usize) | (if once then ONCE_TAG else 0);
-    unsafe("c is this call's context (this fn's obligation); the slot is below NHELD") {
-        let n = (*c).held_n;
-        if (n as usize) < state.NHELD {
-            *slot(c, n) = e;
-            (*c).held_n = n +% 1;
+    pub fn release(&self, w: &word.Word32) {
+        let top = self.n.get() -% 1;
+        if top < NHELD && self.at[top].get() & ~ONCE_TAG == w.addr() {
+            self.n.set(top);
         } else {
-            (*c).held_lost = (*c).held_lost +% 1;
+            self.take_out(w);
         }
     }
-}
 
-pub unsafe("c is this call's context; w is the word of a cell given to hold and not yet to release")
-fn release(c: *mut state.Ctx, w: *mut u32) {
-    unsafe("c is this call's context (this fn's obligation); every slot read or written is below held_n <= NHELD") {
-        let n = (*c).held_n;
-        let mut k = n;
-        while k != 0 {
-            k = k -% 1;
-            if *slot(c, k) & ~ONCE_TAG == (w as usize) {
-                while k +% 1 != n {
-                    *slot(c, k) = *slot(c, k +% 1);
-                    k = k +% 1;
-                }
-                (*c).held_n = n -% 1;
+    fn take_out(&self, w: &word.Word32) {
+        let n = self.n.get();
+        let mut k: usize = 0;
+        while k < n {
+            if k >= NHELD { break; }
+            if self.at[k].get() & ~ONCE_TAG == w.addr() {
+                self.close_up(k);
+                self.n.set(n -% 1);
                 return;
             }
+            k = k +% 1;
         }
-        (*c).held_lost = (*c).held_lost -% 1;
+        if self.lost.get() != 0 { self.lost.set(self.lost.get() -% 1); }
+    }
+
+    fn close_up(&self, gap: usize) {
+        let mut k = gap;
+        loop {
+            let next = k +% 1;
+            if k >= NHELD { return; }
+            if next >= NHELD { return; }
+            self.at[k].set(self.at[next].get());
+            k = next;
+        }
+    }
+
+    pub fn poison(&self, wake: fn(&word.Word32)) {
+        let n = self.n.replace(0);
+        let mut k: usize = 0;
+        while k < n {
+            if k >= NHELD { break; }
+            let e = self.at[k].get();
+            let w = unsafe("lock: a slot below n names the word of a cell the call holds, which lives until release gets it or the call ends (kept by hold), and both come after this fn") &*((e & ~ONCE_TAG) as *const word.Word32);
+            if w.swap(if e & ONCE_TAG != 0 then ONCE_POISONED else MUTEX_POISONED) == 2 { wake(w); }
+            k = k +% 1;
+        }
+    }
+
+    pub fn lose(&self) {
+        self.lost.set(self.lost.get() +% 1);
+    }
+
+    pub fn count(&self) -> usize {
+        return self.n.get();
+    }
+
+    pub fn lost(&self) -> usize {
+        return self.lost.get();
+    }
+
+    fn clear(&self) {
+        self.n.set(0);
+        self.lost.set(0);
     }
 }
 
-pub unsafe("c is this call's context, whose call has panicked, and k < held_n: the cell of slot k outlives its waiters")
-fn poison(c: *mut state.Ctx, k: u32) -> *mut u32 {
-    let e = unsafe("k < held_n <= NHELD (this fn's obligation)") *slot(c, k);
-    let w = (e & ~ONCE_TAG) as *mut u32;
-    let mark = if e & ONCE_TAG != 0 then ONCE_POISONED else MUTEX_POISONED;
-    let was = unsafe("w is the word of a cell this call holds (this fn's obligation)") atomic.swap_u32(w, mark);
-    return if was == 2 then w else 0usize as *mut u32;
+pub struct Ctx {
+    pub block: block.Block,
+    host_sp: cell.Cell<usize>,
+    resume_pc: cell.Cell<usize>,
+    next: word.Word64,
+    pub held: Held,
+    phase: cell.Cell<u32>,
+    kind: cell.Cell<u32>,
+    text_n: cell.Cell<usize>,
+    text: [cell.Cell<u8>; NTEXT],
 }
 
-pub unsafe("src..src+n is readable and dst..dst+n writable; they do not overlap")
-fn put(dst: usize, src: usize, n: usize) {
-    let mut k: usize = 0;
-    while k < n {
-        unsafe("k < n: inside both ranges (this fn's obligation)") { *((dst +% k) as *mut u8) = *((src +% k) as *const u8); }
-        k = k +% 1;
+pub fn here() -> &Ctx {
+    if !link.is_lib() { loop {} }
+    return unsafe("c-library: the code of a library runs on the stack of a context and finds its block from the stack pointer, and the compiler refuses a library in which a fn that runs on the host's stack reaches its block; a context is all cells, and another thread uses only its atomic word") &*(block.raw() as *const Ctx);
+}
+
+impl Ctx {
+    pub fn begin(&self) {
+        self.block.depth.set(0);
+        self.held.clear();
+        self.block.user_site.set(block.NO_SITE);
+        self.block.requires_site.set(0);
+        self.block.trail.renew(block.NO_SITE);
     }
-}
 
-pub unsafe("c is a context")
-fn text(c: *mut state.Ctx) -> usize {
-    return unsafe("only the field address is taken") &(*c).text as *const [u8; state.NTEXT] as usize;
-}
+    pub fn clear(&self) {
+        self.block.depth.set(0);
+        self.held.clear();
+        self.phase.set(RUNNING);
+        self.text_n.set(0);
+    }
 
-pub unsafe("c is this call's context; p..p+n is readable and outside the context's text")
-fn append(c: *mut state.Ctx, p: *const u8, n: usize) {
-    let at = unsafe("c is this call's context (this fn's obligation)") (*c).text_n as usize;
-    if at > state.NTEXT { return; }
-    let room = state.NTEXT -% at;
-    let m = if n < room then n else room;
-    unsafe("at <= NTEXT, so at + m stays inside the text; p..p+n is readable (this fn's obligation)") {
-        put(text(c) +% at, p as usize, m);
-        (*c).text_n = (if m == n then at +% n else state.NTEXT +% 1) as% u32;
+    pub fn phase(&self) -> u32 {
+        return self.phase.get();
+    }
+
+    pub fn open(&self, kind: u32) {
+        self.phase.set(FORMATTING);
+        self.kind.set(kind);
+    }
+
+    pub fn end(&self) {
+        self.phase.set(ENDING);
+    }
+
+    pub fn kind(&self) -> u32 {
+        return self.kind.get();
+    }
+
+    pub fn broken(&self) -> bool {
+        return self.block.depth.get() != 0 || self.held.lost() != 0;
+    }
+
+    pub fn append(&self, bytes: &[u8]) {
+        if self.phase.get() != FORMATTING { return; }
+        let mut at = self.text_n.get();
+        for b in bytes {
+            if at < NTEXT {
+                self.text[at].set(*b);
+                at = at +% 1;
+            } else {
+                at = NTEXT + 1;
+                break;
+            }
+        }
+        self.text_n.set(at);
+    }
+
+    pub fn text(&self) -> &[cell.Cell<u8>] from self {
+        return &self.text[0..self.text_len()];
+    }
+
+    pub fn text_len(&self) -> usize {
+        let n = self.text_n.get();
+        if n <= NTEXT { return n; }
+        let mut k = NTEXT -% 1;
+        while k < NTEXT {
+            let b = self.text[k].get();
+            if b & 0xC0 != 0x80 { return if k +% char_len(b) == NTEXT then NTEXT else k; }
+            k = k -% 1;
+        }
+        return 0;
+    }
+
+    pub fn entry_words(&self) -> (usize, usize) {
+        return (self.host_sp.v.get() as usize, self.resume_pc.v.get() as usize);
     }
 }
 
@@ -163,16 +195,90 @@ fn char_len(first: u8) -> usize {
     return if first < 0xF0 then 3 else 4;
 }
 
-pub unsafe("c is this call's context")
-fn text_len(c: *mut state.Ctx) -> usize {
-    let mut n = unsafe("c is this call's context (this fn's obligation)") (*c).text_n as usize;
-    if n <= state.NTEXT { return n; }
-    let a = unsafe("c is a context (this fn's obligation)") text(c);
-    n = state.NTEXT;
-    loop {
-        n = n -% 1;
-        if n == 0 { return 0; }
-        let b = unsafe("0 < n < NTEXT: inside the text") *((a +% n) as *const u8);
-        if b & 0xC0 != 0x80 { return if n +% char_len(b) == state.NTEXT then state.NTEXT else n; }
+struct Link {
+    at: usize,
+}
+
+impl Copy for Link {}
+
+impl Link {
+    fn next(self) -> &word.Word64 {
+        return unsafe("c-library: a Link is made only from a context given to a pool or from the head of one; make stores the tag before the first head, and take reads the head first, so a head that is not 0 is unpacked with the tag it was packed with; a context stays mapped for the whole run, and next is only ever a shared word") &(*(self.at as *const Ctx)).next;
+    }
+}
+
+pub struct Pool {
+    head: word.Word64,
+    tag: word.Word64,
+    made: word.Word64,
+}
+
+pub const NO_POOL: Pool = Pool.{
+    head: word.Word64.{ v: cell.UnsafeCell::<u64>.new(0) },
+    tag: word.Word64.{ v: cell.UnsafeCell::<u64>.new(0) },
+    made: word.Word64.{ v: cell.UnsafeCell::<u64>.new(0) },
+};
+
+pub fn tag_of(size: usize) -> u64 {
+    return (((size -% 1) as u64) <<% 17) | 0x1_FFFF;
+}
+
+pub fn pack(base: usize, was: u64, tag: u64) -> u64 {
+    return ((base as u64) <<% 17) | ((was +% 1) & tag);
+}
+
+pub fn unpack(word: u64, tag: u64) -> usize {
+    return ((word & ~tag) >> 17) as usize;
+}
+
+pub fn holds(base: usize, tag: u64) -> bool {
+    return unpack(pack(base, 0, tag), tag) == base;
+}
+
+impl Pool {
+    pub unsafe("c-library: base..base+size is fresh writable memory at a multiple of size, a power of two of at least CTX_PAGE, and stays mapped for the whole run; a call that runs in it leaves its last config.REPORT_STACK bytes to the reports")
+    fn make(&self, base: usize, size: usize) -> bool {
+        let _fits: [u8; config.CTX_PAGE - size_of::<Ctx>()] = [0; config.CTX_PAGE - size_of::<Ctx>()];
+        let tag = tag_of(size);
+        if !holds(base, tag) { return false; }
+        let was = self.tag.cas(0, tag);
+        if was != 0 && was != tag { return false; }
+        let mut a = base;
+        while a != base +% config.CTX_PAGE {
+            unsafe("c-library: a is an aligned word of the first page of the fresh memory (this fn's obligation)") { *(a as *mut usize) = 0; }
+            a = a +% 8;
+        }
+        let c = unsafe("c-library: a Ctx fits the first page of the fresh memory, whose words are now 0 (this fn's obligation)") &*(base as *const Ctx);
+        c.block.settle();
+        c.block.thread_id.set(self.made.add(1));
+        c.block.use_tls_cache.set(1);
+        unsafe("signal: the region ends in the report stack of the calls that run in it (this fn's obligation)") { c.block.report_on(base +% size, config.REPORT_STACK); }
+        return true;
+    }
+
+    pub fn take(&self) -> usize {
+        let mut h = self.head.load();
+        let tag = self.tag.load();
+        loop {
+            let base = unpack(h, tag);
+            if base == 0 { return 0; }
+            let next = Link.{ at: base }.next().load();
+            let was = self.head.cas(h, pack(next as usize, h, tag));
+            if was == h { return base; }
+            h = was;
+        }
+    }
+
+    pub unsafe("c-library: base came from make or take of this pool, and the call that ran in it has left it")
+    fn give(&self, base: usize) {
+        let tag = self.tag.load();
+        let next = Link.{ at: base }.next();
+        let mut h = self.head.load();
+        loop {
+            let _ = next.swap(unpack(h, tag) as u64);
+            let was = self.head.cas(h, pack(base, h, tag));
+            if was == h { return; }
+            h = was;
+        }
     }
 }

@@ -1,0 +1,9 @@
+//~ CHECK-ONLY
+import std.slots;
+import std.sync;
+
+fn leaves_them(s: &mut slots.Slots<sync.MutexGuard<u32, 1>>) {} //~ ERROR E0414
+
+fn leaves_some(s: &mut slots.Slots<Option<sync.MutexGuard<u32, 1>>>) {} //~ ERROR E0414
+
+fn main() {}

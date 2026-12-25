@@ -1,0 +1,40 @@
+import runtime.atomic;
+import runtime.word;
+import std.cell;
+
+pub struct Latch {
+    w: word.Word32,
+}
+
+pub const OPEN: Latch = Latch.{ w: word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) } };
+
+pub struct Locked<T> {
+    pub latch: Latch,
+    pub v: cell.UnsafeCell<T>,
+}
+
+unsafe("lock: the value is reached only through a Guard, and at most one Guard lives at a time") impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub fn lock(&self) -> Guard<T> from self {
+        atomic.lock_word(&self.latch.w);
+        return Guard::<T>.{ of: self };
+    }
+}
+
+pub view struct Guard<T> {
+    of: &Locked<T>,
+}
+
+impl<T> Guard<T> {
+    pub fn get(&mut self) -> &mut T from self {
+        let p = self.of.v.get();
+        return unsafe("lock: a Guard lives only while its lock is held, and it is borrowed exclusively here") &mut *p;
+    }
+}
+
+impl<T> Drop for Guard<T> {
+    fn drop(&mut self) {
+        atomic.unlock_word(&self.of.latch.w);
+    }
+}

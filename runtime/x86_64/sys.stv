@@ -1,19 +1,5 @@
-// Call ids are arch-neutral: id i is line i + 1 of runtime/syscalls.list. NR[id] is this
-// arch's number.
-// `arch_prctl` is x86-64's own (its syscalls.list row names the arch): no call id, called by
-// number.
-
 extern "stave-intrinsic" {
-    fn syscall0(nr: usize) -> isize;
-    fn syscall1(nr: usize, a1: usize) -> isize;
-    fn syscall2(nr: usize, a1: usize, a2: usize) -> isize;
-    fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize;
-    fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize;
-    fn syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize;
     fn syscall6(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize;
-    // A thread-creating system call `nr` with a1..a5 (contracts/intrinsics.md): the child, on
-    // its new stack, calls `__stave_thread_start(arg)` (runtime.thread.entry), then the `exit`
-    // system call (NR_EXIT) with its result; the parent gets the call's result.
     fn thread_clone(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, arg: usize) -> isize;
     // 1 in a dynamically linked binary, 0 in a static one.
     fn link_dynamic() -> usize;
@@ -21,26 +7,18 @@ extern "stave-intrinsic" {
 
 pub const NR_READ: usize = 0;
 pub const NR_WRITE: usize = 1;
-pub const NR_PREAD64: usize = 17;
-pub const NR_PWRITE64: usize = 18;
 pub const NR_OPENAT: usize = 257;
 pub const NR_CLOSE: usize = 3;
 pub const NR_FSTAT: usize = 5;
-pub const NR_LSEEK: usize = 8;
 pub const NR_FSYNC: usize = 74;
-pub const NR_FDATASYNC: usize = 75;
-pub const NR_FTRUNCATE: usize = 77;
 pub const NR_FCNTL: usize = 72;
-pub const NR_FLOCK: usize = 73;
 pub const NR_MMAP: usize = 9;
 pub const NR_MUNMAP: usize = 11;
 pub const NR_MREMAP: usize = 25;
 pub const NR_MPROTECT: usize = 10;
-pub const NR_MADVISE: usize = 28;
 pub const NR_CLONE3: usize = 435;
 pub const NR_FUTEX: usize = 202;
 pub const NR_EXIT_GROUP: usize = 231;
-pub const NR_GETRANDOM: usize = 318;
 pub const NR_CLOCK_GETTIME: usize = 228;
 pub const NR_RT_SIGACTION: usize = 13;
 pub const NR_RT_SIGPROCMASK: usize = 14;
@@ -54,7 +32,6 @@ pub const NR_RENAMEAT2: usize = 316;
 pub const NR_KILL: usize = 62;
 pub const NR_GETPID: usize = 39;
 pub const NR_CLONE: usize = 56;
-pub const NR_EXIT: usize = 60;
 pub const NR_READLINKAT: usize = 267;
 pub const NR_FCHMOD: usize = 91;
 pub const NR_MEMFD_CREATE: usize = 319;
@@ -83,60 +60,6 @@ pub const STAT_GID_OFF: usize = 32;
 // This arch's `O_NOFOLLOW`: an open whose last path component is a symlink fails with ELOOP.
 pub const O_NOFOLLOW: u32 = 131072;
 
-pub const NCALLS: usize = 48;
-
-// Indexed by call id (syscalls.list order).
-pub const NR: [usize; 48] = [
-    NR_READ,
-    NR_WRITE,
-    NR_PREAD64,
-    NR_PWRITE64,
-    NR_OPENAT,
-    NR_CLOSE,
-    NR_FSTAT,
-    NR_LSEEK,
-    NR_FSYNC,
-    NR_FDATASYNC,
-    NR_FTRUNCATE,
-    NR_FCNTL,
-    NR_FLOCK,
-    NR_MMAP,
-    NR_MUNMAP,
-    NR_MREMAP,
-    NR_MPROTECT,
-    NR_MADVISE,
-    NR_CLONE3,
-    NR_FUTEX,
-    NR_EXIT_GROUP,
-    NR_GETRANDOM,
-    NR_CLOCK_GETTIME,
-    NR_RT_SIGACTION,
-    NR_RT_SIGPROCMASK,
-    NR_SIGALTSTACK,
-    NR_SCHED_GETAFFINITY,
-    NR_SCHED_YIELD,
-    NR_GETDENTS64,
-    NR_UNLINKAT,
-    NR_MKDIRAT,
-    NR_RENAMEAT2,
-    NR_KILL,
-    NR_GETPID,
-    NR_CLONE,
-    NR_EXIT,
-    NR_READLINKAT,
-    NR_FCHMOD,
-    NR_MEMFD_CREATE,
-    NR_EXECVE,
-    NR_WAIT4,
-    NR_PIPE2,
-    NR_DUP3,
-    NR_CHDIR,
-    NR_PPOLL,
-    NR_UTIMENSAT,
-    NR_GETTID,
-    NR_TGKILL,
-];
-
 // Offset of the interrupted PC inside the kernel's `ucontext_t` passed to an SA_SIGINFO handler
 // (uc_mcontext.gregs[REG_RIP]: 40 + 16 * 8).
 pub const UCONTEXT_PC: usize = 168;
@@ -145,86 +68,26 @@ pub const UCONTEXT_PC: usize = 168;
 pub const ARCH_SET_GS: usize = 0x1001;
 pub const ARCH_SET_FS: usize = 0x1002;
 
-// The system calls sc0..sc6: call `id` with untyped words. Each caller (runtime.os) states the
-// memory its call touches and changes.
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc0(id: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall0(NR[id]);
+pub unsafe("nr is a system call number of this arch; every address among a1.. is valid for the accesses of the call nr names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
+fn sc(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
+    return unsafe("syscall: nr is a number of this arch, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall6(nr, a1, a2, a3, a4, a5, a6);
 }
 
-// exit_group, sched_yield, and futex_wait name their number directly, so no trapping operation
-// (the NR lookup) is on runtime.panic.begin's path, where a trap would start the report again.
 pub fn exit_group(code: usize) -> isize {
-    return unsafe("exit_group takes no memory") syscall1(NR_EXIT_GROUP, code);
+    return unsafe("syscall: exit_group takes no memory") syscall6(NR_EXIT_GROUP, code, 0, 0, 0, 0, 0);
 }
 
-pub fn sched_yield() -> isize {
-    return unsafe("sched_yield takes no memory") syscall0(NR_SCHED_YIELD);
-}
-
-// futex(uaddr, op, val) without a timeout.
-pub unsafe("uaddr is a 4-byte aligned u32 that stays mapped while the call waits; op is FUTEX_WAIT, maybe with FUTEX_PRIVATE")
-fn futex_wait(uaddr: usize, op: usize, val: usize) -> isize {
-    return unsafe("a FUTEX_WAIT without a timeout reads only the u32 at uaddr, mapped while it waits (this fn's obligation)") syscall4(NR_FUTEX, uaddr, op, val, 0);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc1(id: usize, a1: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall1(NR[id], a1);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc2(id: usize, a1: usize, a2: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall2(NR[id], a1, a2);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc3(id: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall3(NR[id], a1, a2, a3);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc4(id: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall4(NR[id], a1, a2, a3, a4);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc5(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall5(NR[id], a1, a2, a3, a4, a5);
-}
-
-pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
-fn sc6(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
-    return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall6(NR[id], a1, a2, a3, a4, a5, a6);
-}
-
-pub unsafe("nr is a system call number of this arch; every address among a1.. is valid for the accesses of that call; and the call's other effects on memory (unmapping, protection or content changes) reach no memory that a live Stave object or running code uses")
-fn direct(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
-    return unsafe("nr is a number of this arch, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall6(nr, a1, a2, a3, a4, a5, a6);
-}
-
-// PC of the interrupted instruction, read from a signal handler's ucontext.
-pub unsafe("uctx is the ucontext_t the kernel passed to the running SA_SIGINFO handler")
-fn ucontext_pc(uctx: usize) -> usize {
-    return unsafe("uctx is the ucontext_t the kernel passed to the running SA_SIGINFO handler (this fn's obligation)") *((uctx + UCONTEXT_PC) as *const usize);
-}
-
-// A new thread with clone3 (`args` = `struct clone_args`, `size` bytes); its entry is
-// runtime.thread.entry(arg).
-pub unsafe("args is a struct clone_args of size bytes whose stack is valid; arg is what runtime.thread.entry expects")
-fn clone3_thread(args: usize, size: usize, arg: usize) -> isize {
-    return unsafe("args is the struct clone_args of size bytes whose stack is valid (this fn's obligation); the child starts runtime.thread.entry(arg) on that stack and returns into the exit system call") thread_clone(NR_CLONE3, args, size, 0, 0, 0, arg);
-}
-
-// A new thread with the older `clone` (clone(flags, newsp, parent_tid, child_tid, tls) on x86-64), for kernels and emulators without clone3.
-pub unsafe("sp is the 16-byte aligned top of a fresh stack; ptid and ctid are valid u32 words; tls is the thread's block; arg is what runtime.thread.entry expects")
-fn clone_thread(flags: usize, sp: usize, ptid: usize, ctid: usize, tls: usize, arg: usize) -> isize {
-    return unsafe("sp is the 16-byte aligned top of the fresh stack, ptid and ctid are valid u32 words and tls the thread's block (this fn's obligation); the child starts runtime.thread.entry(arg) on that stack") thread_clone(NR_CLONE, flags, sp, ptid, ctid, tls, arg);
+pub unsafe("args is a struct clone_args of 64 bytes for a new thread: its stack is fresh and ends at a multiple of 16, its id words are valid u32 words, and its tls is the thread's block; arg is what runtime.thread.entry expects")
+fn thread(args: &[u64; 8], newer: bool, arg: usize) -> isize {
+    let top = (args[5] +% args[6]) as usize;
+    let nr = if newer then NR_CLONE3 else NR_CLONE;
+    let a: [usize; 5] = if newer then [args as *const [u64; 8] as usize, 64, 0, 0, 0] else [args[0] as usize, top, args[3] as usize, args[2] as usize, args[7] as usize];
+    return unsafe("syscall: clone3 reads args and clone gets its words in the order of this arch; they name a fresh stack, valid id words and the thread's block (this fn's obligation); the child starts runtime.thread.entry(arg) on that stack and returns into the exit system call") thread_clone(nr, a[0], a[1], a[2], a[3], a[4], arg);
 }
 
 // The calling thread's thread pointer (FS base in static builds, GS base in dynamic builds) := p.
 pub unsafe("p is a runtime.state Block of this thread that outlives it")
 fn set_thread_pointer(p: usize) -> isize {
     let op = if unsafe("link_dynamic has no precondition") link_dynamic() != 0 then ARCH_SET_GS else ARCH_SET_FS;
-    return unsafe("ARCH_SET_FS/ARCH_SET_GS takes no memory; p is the caller's block") syscall2(NR_ARCH_PRCTL, op, p);
+    return unsafe("syscall: ARCH_SET_FS and ARCH_SET_GS take no memory, and p is the block of this thread (this fn's obligation)") syscall6(NR_ARCH_PRCTL, op, p, 0, 0, 0, 0);
 }

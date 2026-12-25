@@ -7,8 +7,9 @@
 //     +0 code: u64 (the code address of a fn value a thread starts with)   +8 bytes: u64 (0: none)
 // A stack whose calls reach no call cycle gets its computed bound (plus the compiler's margin),
 // whatever `[run] stack` says; one whose calls reach a cycle gets `[run] stack` plus the bound
-// outside the cycles (the compiler adds them); a stack without bytes gets `[run] stack`. Without a
-// table (address 0) every stack gets RUN_STACK.
+// outside the cycles (the compiler adds them); a stack without bytes gets `[run] stack`.
+
+import std.tables;
 
 extern "stave-intrinsic" {
     fn stack_table() -> usize;
@@ -32,46 +33,32 @@ pub const REPORT_STACK: usize = 65536;
 pub const ALTSTACK: usize = 32768;
 pub const CTX_PAGE: usize = 4096;
 
-unsafe("a is 8-byte aligned and readable") fn ld64(a: usize) -> u64 {
-    return unsafe("a is 8-byte aligned and readable (caller)") *(a as *const u64);
+const HEAD: usize = 3;
+
+fn table() -> &[u64] {
+    return unsafe("tables: stack_table is the address of the stack table, which every image has, aligned to 8 bytes: two words and a count, then rows of 16 bytes") tables.words(stack_table(), 16, 0, HEAD, 2);
 }
 
-// `[run] stack` of the stack table (RUN_STACK without one).
-fn default_stack() -> usize {
-    let t = unsafe("intrinsic: address of the compiler-emitted stack table") stack_table();
-    if t == 0 { return RUN_STACK; }
-    let d = unsafe("t is the compiler-emitted stack table, 8-byte aligned") ld64(t);
-    if d == 0 { return RUN_STACK; }
-    return d as usize;
-}
-
-// Whether the image has a stack table (every built image has one).
-pub fn has_stack_table() -> bool {
-    return unsafe("intrinsic: address of the compiler-emitted stack table") stack_table() != 0;
+fn bytes_at(i: usize) -> usize {
+    let t = table();
+    if i < t.len() && t[i] != 0 { return t[i] as usize; }
+    if t.len() != 0 && t[0] != 0 { return t[0] as usize; }
+    return RUN_STACK;
 }
 
 // Stack bytes of main (before rounding up to the page size).
 pub fn main_stack() -> usize {
-    let t = unsafe("intrinsic: address of the compiler-emitted stack table") stack_table();
-    if t == 0 { return RUN_STACK; }
-    let b = unsafe("t is the stack table: its main word") ld64(t + 8);
-    if b == 0 { return default_stack(); }
-    return b as usize;
+    return bytes_at(1);
 }
 
 // Stack bytes of a thread started with the fn value whose code address is `code` (before
 // rounding up to the page size).
 pub fn thread_stack(code: usize) -> usize {
-    let t = unsafe("intrinsic: address of the compiler-emitted stack table") stack_table();
-    if t == 0 { return RUN_STACK; }
-    let n = unsafe("t is the stack table: its count word") ld64(t + 16) as usize;
-    for i in 0..n {
-        let row = t + 24 + i * 16;
-        let c = unsafe("i < count: inside the stack table") ld64(row) as usize;
-        if c == code {
-            let b = unsafe("i < count: inside the stack table") ld64(row + 8);
-            if b != 0 { return b as usize; }
-        }
+    let t = table();
+    let mut i = HEAD;
+    while i + 1 < t.len() {
+        if t[i] as usize == code && t[i + 1] != 0 { return t[i + 1] as usize; }
+        i = i + 2;
     }
-    return default_stack();
+    return bytes_at(0);
 }

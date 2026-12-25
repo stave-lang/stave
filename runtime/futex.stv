@@ -1,0 +1,18 @@
+import runtime.os;
+import runtime.word;
+
+pub fn wait(w: &word.Word32, seen: u32) {
+    let _ = unsafe("lock: a wait without a timeout compares the word and never writes it; w is an aligned word that lives through the call and that only atomic steps touch") os.futex(w.v.get(), os.FUTEX_WAIT | os.FUTEX_PRIVATE, seen, 0, 0, 0);
+}
+
+pub fn wait_shared(w: &word.Word32, seen: u32) {
+    let _ = unsafe("lock: a wait without a timeout compares the word and never writes it; w is an aligned word that lives through the call and that only atomic steps touch") os.futex(w.v.get(), os.FUTEX_WAIT, seen, 0, 0, 0);
+}
+
+pub fn wait_until(w: &word.Word32, seen: u32, ts: &[u64; 2]) {
+    let _ = unsafe("lock: w is an aligned word and ts a timespec, and both live through the call; the kernel only reads them") os.futex(w.v.get(), os.FUTEX_WAIT | os.FUTEX_PRIVATE, seen, ts as *const [u64; 2] as usize, 0, 0);
+}
+
+pub fn wake(w: &word.Word32, n: u32) {
+    let _ = unsafe("lock: a wake uses the address of w alone and touches no memory there") os.futex(w.v.get(), os.FUTEX_WAKE | os.FUTEX_PRIVATE, n, 0, 0, 0);
+}

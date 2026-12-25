@@ -1,0 +1,89 @@
+//~ STDOUT thread_many_joins.stdout
+import std.atomic;
+import std.io;
+import std.string;
+import std.thread;
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct Loud {
+    s: string.String,
+    n: u64,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(self.n);
+    }
+}
+
+fn loud(s: &str, n: u64) -> Loud {
+    return Loud.{ s: string.String.from_str(s), n: n };
+}
+
+fn mappings() -> usize {
+    let t = io.read_file("/proc/self/maps").unwrap();
+    let mut n: usize = 0;
+    for i in 0..t.len() {
+        if t[i] == 10u8 { n = n + 1; }
+    }
+    return n;
+}
+
+fn work(d: u64) -> u64 {
+    let s = atomic.U64.new(0);
+    thread.par_for(0, 20, fn(i: usize) { let _ = s.fetch_add(i as u64 + d); });
+    return s.load();
+}
+
+fn one_after_the_other() {
+    let before = mappings();
+    let mut sum: u64 = 0;
+    for i in 0u64..1000 {
+        let (x, y) = thread.join(fn() -> u64 { return i; }, fn() -> Loud { return loud("z", 100); });
+        sum = sum + x + y.n;
+    }
+    let grown = mappings() > before + 8;
+    io.print(f"{sum} {grown}\n");
+}
+
+fn early(n: u64) -> u64 {
+    let s = atomic.U64.new(0);
+    scope {
+        for i in 0..n {
+            spawn { let _ = s.fetch_add(n); }
+            if i == 40 { break; }
+        }
+        if n == 7 { return 7; }
+    }
+    return s.load();
+}
+
+fn main() {
+    {
+        let (a, b) = thread.join(fn() -> Loud { return loud("here", 1); }, fn() -> Loud { return loud("there", 10); });
+        io.print(f"{a.s} {b.s}\n");
+    }
+    one_after_the_other();
+    let d = DROPS.load();
+    io.print(f"{d}\n");
+    let (p, q) = thread.join(fn() -> u64 {
+        let (r, s) = thread.join(fn() -> u64 { return work(1); }, fn() -> u64 { return work(2); });
+        return r * 1000 + s;
+    }, fn() -> u64 { return work(3); });
+    io.print(f"{p} {q}\n");
+    let mut t0: u64 = 0;
+    let mut t1: u64 = 0;
+    let mut t2: u64 = 0;
+    scope {
+        spawn { t0 = work(4); }
+        spawn { t1 = work(5); }
+        spawn { t2 = work(6); }
+    }
+    io.print(f"{t0} {t1} {t2}\n");
+    let e0 = early(0);
+    let e1 = early(1);
+    let e7 = early(7);
+    let e50 = early(50);
+    io.print(f"{e0} {e1} {e7} {e50}\n");
+}

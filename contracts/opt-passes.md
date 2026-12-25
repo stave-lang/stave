@@ -91,7 +91,7 @@ phase module and the output may hold one.
 | `CHEAP` | `limits.cheap` | 3 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
-| inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
+| inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`), `AtomicLockWord`, `AtomicUnlockWord` (`runtime.atomic.lock_word`, `unlock_word`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
 `T`, `LOOP_SCALE`, `CAP`, `CHEAP`, and the slot limits are tunable data: changing them changes no

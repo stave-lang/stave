@@ -1,0 +1,14 @@
+import runtime.atomic;
+import word;
+
+pub fn lock_word(w: &word.Word32) {
+    unsafe("lock: the address is that of a live aligned word") { atomic.lock(w.v.get()); }
+}
+
+pub fn try_lock_word(w: &word.Word32) -> bool {
+    return unsafe("lock: the address is that of a live aligned word") atomic.try_lock(w.v.get());
+}
+
+pub fn unlock_word(w: &word.Word32) {
+    unsafe("lock: the address is that of a live aligned word") { atomic.unlock(w.v.get()); }
+}

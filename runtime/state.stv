@@ -1,234 +1,108 @@
-// runtime.state: the process-wide runtime state block.
-//
-// One `static mut`: zero-initialized program data (.bss), so it exists before
-// runtime.start.entry runs and needs no mapping. Every runtime module reaches it through `get()`,
-// the only place that names STATE; each use of the raw pointer is an `unsafe` operation whose
-// obligation is the field rules below.
-//
-// Threads (runtime.thread) share this block.
-// `main_block` is main's thread block (below), written only by main.
-//
-// Thread blocks: each thread has one `Block`, reached through the thread pointer (`block()`, the
-// `thread_block` intrinsic): main's is `STATE.main_block`, set by runtime.start.entry; another
-// thread's lies in its record page (runtime.thread) and is set by CLONE_SETTLS on static builds or
-// by runtime.thread.entry via ARCH_SET_GS on dynamic x86-64 builds (where glibc owns FS). Only
-// its own thread reads or writes a block, so its fields need no lock. The first word is the
-// block's own address: x86-64 reads the thread pointer as `fs:[0]` (static) or `gs:[0]` (dynamic).
+import own.blocks;
+import runtime.block as tb;
+import std.atomic;
+import std.cell;
 
-pub const NCLASS: usize = 23;
-
-pub const NMEDIUM: usize = 6;
-
-// Thread registry (runtime.thread): MAX_THREADS live entries of REG_WORDS words each:
-// [lo, hi) address range of a stack mapping (its guard region at the bottom: [lo, guard_hi)),
-// guard_hi, generation (odd while live, even while free). lo == 0: a free entry.
+pub const NCLASS: usize = blocks.NCLASS;
 pub const MAX_THREADS: usize = 1024;
 pub const REG_WORDS: usize = 4;
-pub const REG_LEN: usize = 4096; // MAX_THREADS * REG_WORDS
+pub const REG_LEN: usize = 4096;
+pub const NRING: usize = tb.NRING;
+pub const NO_SITE: u32 = tb.NO_SITE;
 
-// Entries of a thread's error-trace ring (runtime.errtrace).
-pub const NRING: usize = 32;
+pub type Block = tb.Block;
 
-// A site-table row that names no site (runtime.panic SITE_NONE).
-pub const NO_SITE: u32 = 0xFFFF_FFFF;
-
-// 400 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
-// 160 and 168 (contracts/intrinsics.md "Alternate stack").
-pub struct Block {
-    // this block's address
-    pub this: usize,
-    // 0 for main, then creation order (runtime.thread)
-    pub thread_id: u64,
-    // the last user site this thread stored (runtime.panic set_user_site)
-    pub user_site: u32,
-    pub requires_site: u32,
-    // the error trace (runtime.errtrace): restarting site (NO_SITE: none), via sites pushed since
-    // (wrapping), and the last NRING of them at index count % NRING
-    pub origin: u32,
-    pub count: u32,
-    pub ring: [u32; NRING],
-    // the thread's panic-report stack, [alt_top - alt_size, alt_top) (runtime.panic.alt_len);
-    // alt_size 0 while there is none. Main's is written by runtime.panic.install before
-    // main, a thread's by runtime.thread.start before the thread exists.
-    pub alt_top: usize,
-    pub alt_size: usize,
-    // 1 once runtime.panic.on_signal runs on this thread (it never returns)
-    pub in_signal: u32,
-    // 1 while this thread's allocator cache is enabled; 0 before init or after teardown
-    pub use_tls_cache: u32,
-    // per-thread small-bin free-list heads (0 = empty) and cached counts (runtime.alloc)
-    pub tls_bins: [usize; NCLASS],
-    pub tls_counts: [u8; NCLASS],
-    // runtime.gpu_driver context id cached on this thread (0: none bound through Stave)
-    pub gpu_ctx_id: u64,
+pub struct Boot {
+    argc: atomic.Usize,
+    argv: atomic.Usize,
+    envp: atomic.Usize,
+    page_size: atomic.Usize,
 }
 
-pub const NHELD: usize = 16;
-pub const NTEXT: usize = 3512;
+const NO_BOOT: Boot = Boot.{ argc: atomic.Usize.new(0), argv: atomic.Usize.new(0), envp: atomic.Usize.new(0), page_size: atomic.Usize.new(0) };
 
-pub struct Ctx {
-    pub block: Block,
-    pub host_sp: usize,
-    pub resume_pc: usize,
-    pub pool_next: u64,
-    pub held_n: u32,
-    pub rt_depth: u32,
-    pub held: [usize; NHELD],
-    pub in_report: u32,
-    pub held_lost: u32,
-    pub ssp: usize,
-    pub text_n: u32,
-    pub kind: u32,
-    pub text: [u8; NTEXT],
+impl Boot {
+    pub unsafe("entry: argv is the address of argc addresses of C strings, envp that of addresses of C strings up to a 0; all of it stays mapped and unwritten for the whole run; page is the page size of the kernel")
+    fn keep(&self, argc: usize, argv: usize, envp: usize, page: usize) {
+        self.argc.store(argc);
+        self.argv.store(argv);
+        self.envp.store(envp);
+        self.page_size.store(page);
+    }
+
+    pub fn argc(&self) -> usize {
+        return self.argc.load();
+    }
+
+    pub fn arg(&self, i: usize) -> usize {
+        if i >= self.argc.load() { return 0; }
+        return unsafe("entry: i < argc, so word i of argv is there (kept by keep)") *((self.argv.load() +% i *% 8) as *const usize);
+    }
+
+    pub fn envs(&self) -> Envs {
+        return Envs.{ at: self.envp.load() };
+    }
 }
 
-extern "stave-intrinsic" {
-    // The calling thread's thread pointer (contracts/intrinsics.md "Thread pointer").
-    fn thread_block() -> usize;
+pub struct Envs {
+    at: usize,
+}
+
+impl Envs {
+    pub fn next(&mut self) -> usize {
+        if self.at == 0 { return 0; }
+        let e = unsafe("entry: at is a word of envp at or before its 0, and next stays on the 0 (kept by keep)") *(self.at as *const usize);
+        if e != 0 { self.at = self.at +% 8; }
+        return e;
+    }
 }
 
 pub struct State {
-    // process start (runtime.start)
-    pub argc: usize,
-    pub argv: usize,
-    pub envp: usize,
-    pub auxv: usize,
-    pub page_size: usize,
-    pub hwcap: u64,
-    pub hwcap2: u64,
-    pub at_random: usize,
-    // main stack: [stack_lo, stack_hi) usable, [guard_lo, guard_hi) PROT_NONE below it
-    pub stack_lo: usize,
-    pub stack_hi: usize,
-    pub guard_lo: usize,
-    pub guard_hi: usize,
-    pub altstack: usize,
-    pub altstack_size: usize,
-    // panics (runtime.panic): the reporting thread's id + 1, 0 while none reports
-    pub panicking: u64,
-    pub main_block: Block,
-    // allocator (runtime.alloc): free-list heads (0 = empty) and the current arena chunk
-    pub free: [usize; NCLASS],
-    pub arena_cur: usize,
-    pub arena_end: usize,
-    pub small_mapped: usize,
-    pub large_mapped: usize,
-    // 1 once runtime.start.entry has set main's thread pointer (read-only afterwards)
-    pub tls_ready: u32,
-    // threads (runtime.thread, runtime.atomic locks)
-    pub alloc_lock: u32,
-    pub reg_lock: u32,
-    // bit fd (fd < 32) set once runtime.panic waited for room on fd in vain (wait_writable)
-    pub stalled_fds: u32,
-    pub next_thread: u64,
-    pub ncpu: u64,
-    pub reg: [usize; REG_LEN],
-    pub medium: [usize; NMEDIUM],
-    pub medium_free: usize,
-    pub medium_lock: u32,
+    pub boot: Boot,
+    pub hwcap: atomic.U64,
+    pub hwcap2: atomic.U64,
+    pub guard_lo: atomic.Usize,
+    pub guard_hi: atomic.Usize,
+    pub panicking: atomic.U64,
+    pub main: tb.Main,
+    pub large_mapped: atomic.U64,
+    pub tls_ready: atomic.U32,
+    pub stalled_fds: atomic.U32,
+    pub next_thread: atomic.U64,
+    pub ncpu: atomic.U64,
+    pub reg: atomic.U64s<REG_LEN>,
 }
 
-// The one process-wide block. Who may read and write which field, and under what:
-// - start-up fields (argc .. altstack_size, `guard_*`, `stack_*`, `page_size`, `hwcap*`, `tls_ready`):
-//   written by runtime.start (and runtime.panic.install) before main, while no other thread exists;
-//   read-only afterwards, so reads take no lock;
-// - registry (`reg`): written only with `reg_lock` held; all four words of an entry are stored by
-//   atomic swaps and read lock-free by the signal handler with atomic loads;
-// - `alloc_lock`, `reg_lock`, `stalled_fds`, `next_thread`, `ncpu`, `panicking`: accessed only
-//   through runtime.atomic;
-// - `main_block`: read and written only by the main thread.
-// Every access goes through the pointer `get()` returns, in an `unsafe(..)` site that names the
-// rule it relies on.
-static mut STATE: State = State.{
-    argc: 0,
-    argv: 0,
-    envp: 0,
-    auxv: 0,
-    page_size: 0,
-    hwcap: 0,
-    hwcap2: 0,
-    at_random: 0,
-    stack_lo: 0,
-    stack_hi: 0,
-    guard_lo: 0,
-    guard_hi: 0,
-    altstack: 0,
-    altstack_size: 0,
-    panicking: 0,
-    main_block: Block.{
-        this: 0,
-        thread_id: 0,
-        user_site: 0,
-        requires_site: 0,
-        origin: 0,
-        count: 0,
-        ring: [0; NRING],
-        alt_top: 0,
-        alt_size: 0,
-        in_signal: 0,
-        use_tls_cache: 0,
-        tls_bins: [0; NCLASS],
-        tls_counts: [0; NCLASS],
-        gpu_ctx_id: 0,
-    },
-    free: [0; NCLASS],
-    arena_cur: 0,
-    arena_end: 0,
-    small_mapped: 0,
-    large_mapped: 0,
-    tls_ready: 0,
-    alloc_lock: 0,
-    reg_lock: 0,
-    stalled_fds: 0,
-    next_thread: 0,
-    ncpu: 0,
-    reg: [0; REG_LEN],
-    medium: [0; NMEDIUM],
-    medium_free: 0,
-    medium_lock: 0,
+pub static STATE: State = State.{
+    boot: NO_BOOT,
+    hwcap: atomic.U64.new(0),
+    hwcap2: atomic.U64.new(0),
+    guard_lo: atomic.Usize.new(0),
+    guard_hi: atomic.Usize.new(0),
+    panicking: atomic.U64.new(0),
+    main: tb.MAIN,
+    large_mapped: atomic.U64.new(0),
+    tls_ready: atomic.U32.new(0),
+    stalled_fds: atomic.U32.new(0),
+    next_thread: atomic.U64.new(0),
+    ncpu: atomic.U64.new(0),
+    reg: atomic.U64s::<REG_LEN>.{ v: cell.UnsafeCell::<[u64; REG_LEN]>.new([0; REG_LEN]) },
 };
 
-pub fn get() -> *mut State {
-    return unsafe("only the address is taken; callers dereference it inside their own unsafe(..) under the field rules of the header") &mut STATE as *mut State;
+pub fn reg(e: usize, k: usize) -> &atomic.U64 {
+    return &STATE.reg.cells()[(e *% REG_WORDS +% k) & (REG_LEN - 1)];
 }
 
-// The calling thread's block. Never null once runtime.start.entry has set main's thread pointer,
-// which it does before anything else runs.
 pub fn block() -> *mut Block {
-    return unsafe("reads the thread pointer register; no memory is touched") thread_block() as *mut Block;
+    return tb.raw();
 }
 
-pub fn ctx() -> *mut Ctx {
-    return block() as *mut Ctx;
+pub fn tls() -> Option<&Block> {
+    if STATE.tls_ready.load() == 0 { return Option.None; }
+    return Option.Some(tb.me());
 }
 
-pub fn deepen(by: u32) {
-    let c = ctx();
-    unsafe("a library's block is the start of the context this call runs in, and only this call uses it") { (*c).rt_depth = (*c).rt_depth +% by; }
-}
-
-// The calling thread's block once TLS is initialized, or null before runtime.start.entry sets it.
-pub fn tls_block() -> *mut Block {
-    let st = get();
-    if unsafe("st is runtime.state.STATE; tls_ready is written only at start-up, before any other thread") (*st).tls_ready == 0 {
-        return 0usize as *mut Block;
-    }
-    return block();
-}
-
-// The calling thread's block when TLS and per-thread caching are active, else null.
-pub fn this_thread() -> *mut Block {
-    let b = tls_block();
-    if (b as usize) == 0 { return b; }
-    if unsafe("b is this thread's block; only this thread uses it") (*b).use_tls_cache == 0 {
-        return 0usize as *mut Block;
-    }
-    return b;
-}
-
-// Page size from AT_PAGESZ (4096 until runtime.start has read the auxiliary vector).
 pub fn page_size() -> usize {
-    let st = get();
-    let p = unsafe("st is runtime.state.STATE; page_size is written only at start-up, before any other thread") (*st).page_size;
+    let p = STATE.boot.page_size.load();
     return if p == 0 then 4096 else p;
 }
