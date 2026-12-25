@@ -479,7 +479,7 @@ fn lost(m: &mir.Mir, roles: &[u8], cur: &[Cell], loc: usize, st: usize, evs: &mu
     evs.push(Ev.{ loc: loc as% u32, sa: m.stm.sa.as_slice()[st], sb: m.stm.sb.as_slice()[st], node: m.stm.node.as_slice()[st], cause: cur[loc] });
 }
 
-fn step_mc_block(m: &mir.Mir, b: usize, blk: usize, roles: &[u8], fresh: &[u8], cur: &mut [Cell], report: bool, evs: &mut vec.Vec<Ev>) {
+fn step_mc_block(m: &mir.Mir, b: usize, blk: usize, roles: &[u8], lflags: &[u16], fresh: &[u8], cur: &mut [Cell], report: bool, evs: &mut vec.Vec<Ev>) {
     let nl = fresh.len();
     let o0 = m.lo(b, mir.P_OPND);
     let j0 = m.lo(b, mir.P_PROJ);
@@ -503,7 +503,7 @@ fn step_mc_block(m: &mir.Mir, b: usize, blk: usize, roles: &[u8], fresh: &[u8], 
         if sk == mir.K_RETURN {
             move_out(m, oo, oe, cur);
             for l in 0..nl {
-                if fresh[l] != MC_NONE && roles[l] != mir.R_RESULT && cur[l].st != MC_NONE {
+                if fresh[l] != MC_NONE && roles[l] != mir.R_RESULT && (lflags[l] & mir.LF_GUARD) == 0 && cur[l].st != MC_NONE {
                     let mut dead_later = false;
                     for ns in st + 1..s1 {
                         let nsk = m.stm.kind.as_slice()[ns];
@@ -562,6 +562,7 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
     let l0 = m.lo(b, mir.P_LOCAL);
     let nl = m.hi(b, mir.P_LOCAL) - l0;
     let roles = &m.l_role.as_slice()[l0..l0 + nl];
+    let lflags = &m.l_flags.as_slice()[l0..l0 + nl];
     let mut self_adt = NONE;
     if td != NONE && (td as usize) < s.ds.decls() && s.ds.kind.as_slice()[td as usize] == decls.DK_METHOD {
         let par = s.ds.parent.as_slice()[td as usize];
@@ -600,7 +601,7 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
             let c = cur[l];
             if o.st > c.st || (o.st == c.st && o.sa != NONE && (c.sa == NONE || o.sa < c.sa)) { cur[l] = o; }
         }
-    }, fn(blk: usize, cur: &mut [Cell], report: bool) { step_mc_block(m, b, blk, roles, fresh, cur, report, &mut evs); });
+    }, fn(blk: usize, cur: &mut [Cell], report: bool) { step_mc_block(m, b, blk, roles, lflags, fresh, cur, report, &mut evs); });
 
     let told = in_order(evs.as_slice());
     let mut nbuf = vec.Vec::<u8>.new();
@@ -610,7 +611,7 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
         let dsp = diag_borrow_sub.span_of(s, e.sa, e.sb, NONE, 0, e.node);
         let lsp = if e.cause.sa != NONE then diag_borrow_sub.span_of(s, e.cause.sa, e.cause.sb, NONE, 0, NONE) else diag_borrow_sub.local_span(s, b, e.loc);
         let ty = m.l_ty.as_slice()[l0 + e.loc as usize];
-        let is_ln = is_launch_ty(s.tab, gt, ty) || gt.launch != NONE && ty != NONE && ty != ERR && ty != UNK && !tc_rows.is_lit(ty) && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT && (is_option_adt(s, s.tab.a_of(ty)) || is_result_adt(s, s.tab.a_of(ty))) && s.tab.x(ty).len() > 0 && is_launch_ty(s.tab, gt, s.tab.x(ty)[0]);
+        let is_ln = is_launch_ty(s.tab, gt, ty) || gt.launch != NONE && ty != NONE && ty != ERR && ty != UNK && !tc_rows.is_lit(ty) && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT && (is_option_adt(s, s.tab.a_of(ty)) || is_result_adt(s, s.tab.a_of(ty))) && s.tab.x(ty).len() >= 3 && s.tab.x(ty)[0] == types.GA_TYPE && is_launch_ty(s.tab, gt, s.tab.x(ty)[1]);
         d.begin(1104, if is_ln then "" else "must-consume");
         d.arg("name", nbuf.as_slice());
         d.role("launch", lsp.0, lsp.1, lsp.2);

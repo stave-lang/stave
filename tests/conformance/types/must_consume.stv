@@ -44,8 +44,8 @@ fn bad_try(p: *mut u8, ok: bool) -> Result<(), u32> {
 
 fn bad_discard(p: *mut u8) {
     let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
-    let _ = b; //~ ERROR E1104
-}
+    let _ = b;
+} //~ ERROR E1104
 
 fn bad_overwrite(p: *mut u8) {
     let mut b = DmaBuf::<u8, 1u32>.new(p, 4usize);

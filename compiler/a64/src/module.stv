@@ -92,7 +92,7 @@ fn sym_of(syms: &[u32], f: u32) -> u32 {
     return syms[f as usize];
 }
 
-fn find_start_export(m: &model.Module) -> u32 {
+pub fn find_start_export(m: &model.Module) -> u32 {
     for f in 0..m.fns() {
         if m.has_body(f) && (m.fn_flags.as_slice()[f] & model.F_SYMBOL) != 0 && m.fn_sym.row(f).eq(mem.str_bytes("_start")) {
             return f as% u32;

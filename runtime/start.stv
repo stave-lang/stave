@@ -55,7 +55,7 @@ fn entry(sp: *const usize) -> never {
     let mut page: usize = 4096;
     let mut hwcap: u64 = 0;
     let mut hwcap2: u64 = 0;
-    let mut minsigstksz: usize = 0;
+    let mut minsigstksz: u64 = 0;
     let mut a = p + 8;
     loop {
         let pair = unsafe("entry: auxv is an array of (key, value) pairs that ends in key AT_NULL, and a is at or before that pair") *(a as *const [usize; 2]);
@@ -63,7 +63,7 @@ fn entry(sp: *const usize) -> never {
         if pair[0] == os.AT_PAGESZ { page = pair[1]; }
         if pair[0] == os.AT_HWCAP { hwcap = pair[1] as u64; }
         if pair[0] == os.AT_HWCAP2 { hwcap2 = pair[1] as u64; }
-        if pair[0] == os.AT_MINSIGSTKSZ { minsigstksz = pair[1]; }
+        if pair[0] == 51 { minsigstksz = pair[1] as u64; }
         a = a + 16;
     }
     unsafe("entry: the kernel laid out argv, envp and auxv on the initial stack, which stays mapped") { st.boot.keep(argc, argv, envp, page); }

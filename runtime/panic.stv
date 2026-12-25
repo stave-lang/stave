@@ -460,19 +460,15 @@ fn code_site(pc: usize) -> u32 {
     return site_for_pc(pc);
 }
 
-const SIGSTACK_MARGIN: usize = 16384;
-
-pub fn signal_stack(page: usize) -> usize {
-    let base = round_up(config.ALTSTACK, page);
-    let ms = state.STATE.minsigstksz.load();
-    if ms == 0 { return base; }
-    if ms > 0xFFFF_FFFF_FFFF_FFFF - SIGSTACK_MARGIN { return base; }
-    let need = round_up(ms + SIGSTACK_MARGIN, page);
-    return if need > base then need else base;
-}
-
 pub fn alt_len(page: usize) -> usize {
-    return page + round_up(config.REPORT_STACK, page) + page + signal_stack(page);
+    let base = round_up(config.ALTSTACK, page);
+    let ms = state.STATE.minsigstksz.load() as usize;
+    let mut sig = base;
+    if ms != 0 && ms <= 0xFFFF_FFFF_FFFF_FFFF - 16384 {
+        let need = round_up(ms + 16384, page);
+        if need > sig { sig = need; }
+    }
+    return page + round_up(config.REPORT_STACK, page) + page + sig;
 }
 
 // The top of the report stack of the region at base.
@@ -500,7 +496,7 @@ pub fn install() {
         Result.Err(r) => install_failed(errno_kind(r), "cannot map the signal stacks", r),
     };
     let sig = signal_base(base, page);
-    let size = signal_stack(page);
+    let size = len - signal_base(0, page);
     let a = unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is at least config.ALTSTACK and AT_MINSIGSTKSZ plus margin rounded up") set_altstack(sig, size);
     // sigaltstack's ENOMEM is a size below the kernel's minimum, which grows with the CPU's
     // signal frame: no shortage of memory

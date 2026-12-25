@@ -190,11 +190,11 @@ assumes = ["The kernel compares a futex word and never writes it."]
 [[primitive]]
 name = "pages"
 contract = "A Pages is the only name of its mapping."
-files = ["runtime/alloc.stv", "runtime/pages.stv", "runtime/thread.stv"]
-default = ["runtime/pages.stv"]
+files = ["runtime/alloc.stv", "runtime/none/pages.stv", "runtime/pages.stv", "runtime/thread.stv"]
+default = ["runtime/none/pages.stv", "runtime/pages.stv"]
 core = ["runtime/pages.stv"]
-sites = 8
-lines = 8
+sites = 11
+lines = 11
 outside = false
 basis = "assumption"
 theorems = []
@@ -309,6 +309,8 @@ files = [
     "runtime/hosted/x86_64/sys.stv",
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
+    "runtime/none/aarch64/sys.stv",
+    "runtime/none/os.stv",
     "runtime/os.stv",
     "runtime/pages.stv",
     "runtime/panic.stv",
@@ -318,10 +320,10 @@ files = [
     "std/plat-gpu/os.stv",
     "std/process.stv",
 ]
-default = ["runtime/os.stv", "std/plat-gpu/os.stv"]
+default = ["runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 84
-lines = 93
+sites = 97
+lines = 106
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -333,6 +335,7 @@ contract = "The first stack of a process, its environment, and the CPU are as th
 files = [
     "runtime/block.stv",
     "runtime/cpu.stv",
+    "runtime/none/start.stv",
     "runtime/start.stv",
     "runtime/state.stv",
     "runtime/x86_64/cpu.stv",
@@ -340,10 +343,10 @@ files = [
     "runtime-wasm/start.stv",
     "std/plat-gpu/start.stv",
 ]
-default = ["runtime/cpu.stv", "runtime/start.stv"]
+default = ["runtime/cpu.stv", "runtime/none/start.stv", "runtime/start.stv"]
 core = []
-sites = 25
-lines = 27
+sites = 29
+lines = 33
 outside = true
 basis = "assumption"
 theorems = []
