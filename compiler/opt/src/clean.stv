@@ -120,15 +120,8 @@ const PARTS: [u16; 3] = [term.IR_T_ENUM_DOT_TAG, term.IR_T_ENUM_DOT_GET, term.IR
 const BITS: [u16; 5] = [term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_NOT, term.IR_T_KW_SELECT];
 const COMPARES: [u16; 6] = [term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE];
 
-fn listed(xs: &[u16], op: u16) -> bool {
-    for k in 0..xs.len() {
-        if xs[k] == op { return true; }
-    }
-    return false;
-}
-
 fn walked(op: u16) -> u8 {
-    return (if listed(&REPEATS, op) then W_REPEAT else 0u8) | (if listed(&PARTS, op) then W_PART else 0u8) | (if listed(&BITS, op) then W_BITS else 0u8) | (if listed(&COMPARES, op) then W_COMPARE else 0u8) | (if op == term.IR_T_KW_MAKE || op == term.IR_T_ENUM_DOT_MAKE then W_MAKE else 0u8);
+    return (if edits.listed(&REPEATS, op) then W_REPEAT else 0u8) | (if edits.listed(&PARTS, op) then W_PART else 0u8) | (if edits.listed(&BITS, op) then W_BITS else 0u8) | (if edits.listed(&COMPARES, op) then W_COMPARE else 0u8) | (if op == term.IR_T_KW_MAKE || op == term.IR_T_ENUM_DOT_MAKE then W_MAKE else 0u8);
 }
 
 const REDUCED: [u16; 7] = [term.IR_T_KW_GET, term.IR_T_VEC_DOT_SUB_DOT_WRAP, term.IR_T_VEC_DOT_SUB_DOT_SAT, term.IR_T_VEC_DOT_MUL_DOT_WRAP, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT];
