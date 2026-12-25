@@ -80,6 +80,13 @@ pub fn chunks(weight: &[u32]) -> vec.Vec<u32> {
     return ends;
 }
 
+pub fn has_must_consume(tc: &tc_rows.Typeck) -> bool {
+    let mc = tc.tq.tr.lang.must_consume;
+    if mc == decls.NONE { return false; }
+    let k = tc.tq.tr.im.trait_pos(mc);
+    return k != decls.NONE && tc.tq.tr.im.of(k).len() > 0;
+}
+
 pub fn reads_every_body(sg: &sigs.Sigs, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, tc: &tc_rows.Typeck) -> bool {
-    return sg.gpu.gt.checked() || ranks.has_lock_calls(ds, nm, &cg_meta_st.find_locks(fl, md, ds, nm), tc);
+    return sg.gpu.gt.checked() || has_must_consume(tc) || ranks.has_lock_calls(ds, nm, &cg_meta_st.find_locks(fl, md, ds, nm), tc);
 }

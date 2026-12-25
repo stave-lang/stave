@@ -58,6 +58,7 @@ const W_PATH: u8 = 8;
 const W_PATH_ROWS: u8 = 9;
 const W_ORIGIN: u8 = 10;
 const W_ALLOCATOR: u8 = 11;
+const W_CONST_SHADOW: u8 = 12;
 
 const V_PLAIN: u8 = 0;
 const V_LEAF: u8 = 1;
@@ -596,17 +597,17 @@ impl Walk {
             self.skip(ap);
             let ks = self.row(ap as usize);
             for j in 0..ks.len() {
-                self.pattern(ks[j] as usize, j == 0, ap as usize + 1, r, r, f.fnl);
+                self.pattern(ks[j] as usize, j == 0, ap as usize + 1, r, r, f.fnl, j == 0);
             }
         } else if v == V_FOR {
             let p = self.row(r)[0];
             let blk = self.child(r, node_kinds.KIND_BLOCK) as usize;
             self.skip(p);
-            self.pattern(p as usize, true, self.first(blk), blk + 1, r, f.fnl);
+            self.pattern(p as usize, true, self.first(blk), blk + 1, r, f.fnl, false);
         } else if self.x.tk(self.tok[r] as usize) == terminals.T_KW_LET {
             let p = self.row(r)[0];
             self.skip(p);
-            self.pattern(p as usize, true, r + 1, self.par[r] as usize, r, f.fnl);
+            self.pattern(p as usize, true, r + 1, self.par[r] as usize, r, f.fnl, false);
         }
     }
 
@@ -696,7 +697,7 @@ impl Walk {
         self.end_group();
     }
 
-    fn pattern(&mut self, root: usize, bind: bool, lo: usize, end: usize, turn: usize, fnode: u32) {
+    fn pattern(&mut self, root: usize, bind: bool, lo: usize, end: usize, turn: usize, fnode: u32, in_match: bool) {
         self.begin_group();
         let first = self.first(root);
         let mut n = root + 1;
@@ -706,6 +707,7 @@ impl Walk {
             let k = self.x.tk(a);
             let next = self.x.tk(a + 1);
             let mut name = false;
+            let mut bare_arm = false;
             let mut g = a;
             if self.kind[n] == node_kinds.KIND_PATTERN {
                 if k == terminals.T_KW_MUT {
@@ -713,6 +715,7 @@ impl Walk {
                     g = a + 1;
                 } else if k == terminals.T_IDENT {
                     name = next != terminals.T_L_PAREN && next != terminals.T_DOT_L_BRACE && !self.x.dotted(a);
+                    if name && in_match && bind { bare_arm = true; }
                     if !name {
                         self.work[n] = self.work[n] | W_PATH;
                         self.at[n] = turn as% u32;
@@ -722,6 +725,7 @@ impl Walk {
                 name = k == terminals.T_IDENT && next != terminals.T_COLON;
             }
             if !name { continue; }
+            if bare_arm { self.work[n] = self.work[n] | W_CONST_SHADOW; }
             let s = self.group_name(root, g, n, fnode);
             if bind { self.bind(C_LOCAL, s, lo, end, n); }
         }
@@ -807,6 +811,8 @@ impl Walk {
             self.path_rows(r);
         } else if code == W_ORIGIN {
             self.origin(r, a);
+        } else if code == W_CONST_SHADOW {
+            self.match_const_shadow(r, a);
         } else {
             self.allocator_path(r);
         }
@@ -1068,6 +1074,19 @@ impl Walk {
         }
         self.out.mode = ALL_ROWS;
         self.held.truncate(lo);
+    }
+
+    fn match_const_shadow(&mut self, r: usize, a: usize) {
+        if self.out.holds() { return; }
+        let s = self.x.tstr[a];
+        if self.local_at(s, r) != NONE { return; }
+        let (tag, id) = self.global(s);
+        if tag != decls.G_DECL { return; }
+        let dk = self.x.ds.kind.as_slice()[id as usize];
+        if dk != decls.DK_CONST && dk != decls.DK_STATIC { return; }
+        let (df, doff, dl) = decls.span(self.x.ds, self.x.md, self.x.lx, self.x.set, self.x.t, id);
+        self.out.chains.related(df, doff, dl);
+        self.out.chains.add(resdiag.E0109, self.file, self.x.tstart[a], self.x.name_len(s), s, if dk == decls.DK_CONST then 0u32 else 1u32, NONE);
     }
 
     fn origin(&mut self, r: usize, a: usize) {

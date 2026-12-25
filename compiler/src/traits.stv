@@ -126,6 +126,7 @@ const N_OPS: usize = 20;
 
 pub struct Lang {
     pub copy_tr: u32,
+    pub must_consume: u32,
     pub send: u32,
     pub sync: u32,
     pub flat: u32,
@@ -163,6 +164,7 @@ pub fn lang_items(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, n
     }
     return Lang.{
         copy_tr: known(fl, md, ds, nm, "std.core", mem.str_bytes("Copy")),
+        must_consume: known(fl, md, ds, nm, "std.core", mem.str_bytes("MustConsume")),
         send: known(fl, md, ds, nm, "std.core", mem.str_bytes("Send")),
         sync: known(fl, md, ds, nm, "std.core", mem.str_bytes("Sync")),
         flat: known(fl, md, ds, nm, "std.core", mem.str_bytes("Flat")),

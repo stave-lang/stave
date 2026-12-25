@@ -290,6 +290,20 @@ fn is_option_adt(s: &diag_borrow_sub.Src, adt: u32) -> bool {
     return sn != NONE && ss != NONE && s.ds.member_kind(adt, sn, decls.DK_VARIANT) != NONE && s.ds.member_kind(adt, ss, decls.DK_VARIANT) != NONE;
 }
 
+fn is_result_adt(s: &diag_borrow_sub.Src, adt: u32) -> bool {
+    let so = modules.lookup(&s.nm.tab, mem.str_bytes("Ok"));
+    let se = modules.lookup(&s.nm.tab, mem.str_bytes("Err"));
+    return so != NONE && se != NONE && s.ds.member_kind(adt, so, decls.DK_VARIANT) != NONE && s.ds.member_kind(adt, se, decls.DK_VARIANT) != NONE;
+}
+
+fn is_direct_mc(s: &diag_borrow_sub.Src, gt: &gpu_types.GpuTypes, ty: u32) -> bool {
+    if is_launch_ty(s.tab, gt, ty) { return true; }
+    if ty == NONE || ty == ERR || ty == UNK || tc_rows.is_lit(ty) || (ty as usize) >= s.tab.len() { return false; }
+    if s.tab.tag_of(ty) != types.TK_ADT { return true; }
+    let adt = s.tab.a_of(ty);
+    return !is_option_adt(s, adt) && !is_result_adt(s, adt);
+}
+
 fn variant_clears_launch(is_opt: bool, vi: u32) -> bool {
     return if is_opt then vi == 0 else vi != 0;
 }
@@ -482,8 +496,28 @@ fn step_mc_block(m: &mir.Mir, b: usize, blk: usize, roles: &[u8], fresh: &[u8], 
             continue;
         }
         let (oo, oe) = opnds(m, o0, st);
-        if sk == mir.K_READ || sk == mir.K_RETURN {
+        if sk == mir.K_READ {
             move_out(m, oo, oe, cur);
+            continue;
+        }
+        if sk == mir.K_RETURN {
+            move_out(m, oo, oe, cur);
+            for l in 0..nl {
+                if fresh[l] != MC_NONE && roles[l] != mir.R_RESULT && cur[l].st != MC_NONE {
+                    let mut dead_later = false;
+                    for ns in st + 1..s1 {
+                        let nsk = m.stm.kind.as_slice()[ns];
+                        if (nsk == mir.K_DEAD || (nsk == mir.K_DROP && m.stm.pn.as_slice()[ns] == 0)) && m.stm.local.as_slice()[ns] as usize == l {
+                            dead_later = true;
+                            break;
+                        }
+                    }
+                    if !dead_later {
+                        if report { lost(m, roles, cur, l, st, evs); }
+                        cur[l] = NO_CELL;
+                    }
+                }
+            }
             continue;
         }
         if sk != mir.K_ASSIGN { continue; }
@@ -523,19 +557,33 @@ fn step_mc_block(m: &mir.Mir, b: usize, blk: usize, roles: &[u8], fresh: &[u8], 
     }
 }
 
-fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu_types.GpuTypes, bk: &bkinds.BKinds, b: usize, env: u32, cfg: &mir_set.Cfg) -> bool {
+fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu_types.GpuTypes, bk: &bkinds.BKinds, b: usize, td: u32, env: u32, cfg: &mir_set.Cfg) -> bool {
     let m = s.m;
     let l0 = m.lo(b, mir.P_LOCAL);
     let nl = m.hi(b, mir.P_LOCAL) - l0;
     let roles = &m.l_role.as_slice()[l0..l0 + nl];
+    let mut self_adt = NONE;
+    if td != NONE && (td as usize) < s.ds.decls() && s.ds.kind.as_slice()[td as usize] == decls.DK_METHOD {
+        let par = s.ds.parent.as_slice()[td as usize];
+        if par != NONE && (par as usize) < s.ds.decls() && s.ds.kind.as_slice()[par as usize] == decls.DK_IMPL && s.ds.impl_trait.as_slice()[par as usize] == NONE {
+            self_adt = s.ds.impl_head.as_slice()[par as usize];
+        }
+    }
     let mut fresh_st = col.filled(nl, MC_NONE);
     let mut ins = col.filled(cfg.blocks() * nl, NO_CELL);
+    let mut param_idx: usize = 0;
     for l in 0..nl {
+        let is_param = roles[l] == mir.R_PARAM;
+        let this_param = param_idx;
+        if is_param { param_idx = param_idx + 1; }
         let ty = m.l_ty.as_slice()[l0 + l];
         if !has_bit(bk, env, ty, bkinds.B_MUST_CONSUME) { continue; }
-        let st = if is_launch_ty(s.tab, gt, ty) then MC_LIVE else MC_RESULT_LAUNCH;
+        if is_param && this_param == 0 && self_adt != NONE && ty != NONE && ty != ERR && ty != UNK && !tc_rows.is_lit(ty) && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT && s.tab.a_of(ty) == self_adt {
+            continue;
+        }
+        let st = if is_direct_mc(s, gt, ty) then MC_LIVE else MC_RESULT_LAUNCH;
         fresh_st.as_mut_slice()[l] = st;
-        if roles[l] == mir.R_PARAM {
+        if is_param {
             let (sa, sb) = s.md.local_span_of(b, l as% u32);
             ins.as_mut_slice()[l] = Cell.{ st: st, sa: sa, sb: sb };
         }
@@ -561,7 +609,9 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
         mc_name(s, b, e.loc, &mut nbuf);
         let dsp = diag_borrow_sub.span_of(s, e.sa, e.sb, NONE, 0, e.node);
         let lsp = if e.cause.sa != NONE then diag_borrow_sub.span_of(s, e.cause.sa, e.cause.sb, NONE, 0, NONE) else diag_borrow_sub.local_span(s, b, e.loc);
-        d.begin(1104, "");
+        let ty = m.l_ty.as_slice()[l0 + e.loc as usize];
+        let is_ln = is_launch_ty(s.tab, gt, ty) || gt.launch != NONE && ty != NONE && ty != ERR && ty != UNK && !tc_rows.is_lit(ty) && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT && (is_option_adt(s, s.tab.a_of(ty)) || is_result_adt(s, s.tab.a_of(ty))) && s.tab.x(ty).len() > 0 && is_launch_ty(s.tab, gt, s.tab.x(ty)[0]);
+        d.begin(1104, if is_ln then "" else "must-consume");
         d.arg("name", nbuf.as_slice());
         d.role("launch", lsp.0, lsp.1, lsp.2);
         d.end(dsp.0, dsp.1, dsp.2);
@@ -569,7 +619,6 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
     return told.len() > 0;
 }
 
-// Collects top-level decls with MIR-level `E1107` or `E1104` errors without marking `B_ERROR`.
 pub fn collect_mir_rules(
     d: &mut diag.Diags,
     m: &mir.Mir,
@@ -587,7 +636,11 @@ pub fn collect_mir_rules(
     bk: &bkinds.BKinds,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.checked() { return err; }
+    let gpu_on = sg.gpu.gt.checked();
+    let mc_tr = tc.tq.tr.lang.must_consume;
+    let mc_k = if mc_tr != NONE then tc.tq.tr.im.trait_pos(mc_tr) else NONE;
+    let mc_on = mc_k != NONE && tc.tq.tr.im.of(mc_k).len() > 0;
+    if !gpu_on && !mc_on { return err; }
     m.assert_whole();
     let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
     let gt = &sg.gpu.gt;
@@ -601,13 +654,13 @@ pub fn collect_mir_rules(
         let mut mc = false;
         for l in m.lo(b, mir.P_LOCAL)..m.hi(b, mir.P_LOCAL) {
             let ty = m.l_ty.as_slice()[l];
-            wit = wit || gt.witness_kind(bsrc.tab, ty) != gpu_types.WIT_NONE;
+            if gpu_on { wit = wit || gt.witness_kind(bsrc.tab, ty) != gpu_types.WIT_NONE; }
             mc = mc || (!skip_mc && has_bit(bk, env, ty, bkinds.B_MUST_CONSUME));
         }
         if !wit && !mc { continue; }
         let cfg = mir_set.of_body(m, b);
         wit = wit && check_witness_body(d, &bsrc, gt, &tc.fx, b, &cfg);
-        mc = mc && check_must_consume_body(d, &bsrc, gt, bk, b, env, &cfg);
+        mc = mc && check_must_consume_body(d, &bsrc, gt, bk, b, td, env, &cfg);
         if wit || mc { err.push(td); }
     }
     return err;

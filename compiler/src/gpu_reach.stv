@@ -265,8 +265,8 @@ fn build_gpu_mod_meta(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md:
         if hi == lo { continue; }
         let m = md.alloc_seg_mod.as_slice()[hi as usize - 1];
         if m == NONE { continue; }
-        let names = ["alloc", "free", "realloc"];
-        for j in 0..3usize {
+        let names = ["try_alloc", "try_realloc", "free", "alloc", "realloc"];
+        for j in 0..names.len() {
             let s = modules.lookup(&nm.tab, mem.str_bytes(names[j]));
             let ad = if s != NONE then ds.module_item(m, s) else NONE;
             if ad != NONE && (ad as usize) < nd { feat.as_mut_slice()[ad as usize] = FEAT_ALLOC; }

@@ -89,14 +89,27 @@ impl lw.Lower {
         return self.s_place.req_at.insert(k, i);
     }
 
-    // The request of instance (decl, args: three words each): its index in the job, with
-    // the requests it implies.
     pub fn req_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
+        let mut target = decl;
+        if args.len() == 0 && x.kn.user_alloc_mod != NONE {
+            let mut in_user_alloc = false;
+            if self.job != NONE && (self.job as usize) < self.jobs.kind.len() && self.jobs.kind.as_slice()[self.job as usize] == lw_job_st.J_INST {
+                let jd = self.jobs.decl.as_slice()[self.job as usize];
+                in_user_alloc = jd != NONE && (jd as usize) < x.ds.module.len() && x.ds.module.as_slice()[jd as usize] == x.kn.user_alloc_mod;
+            }
+            if !in_user_alloc {
+                if decl == x.kn.alloc_try_alloc && x.kn.user_try_alloc != NONE {
+                    target = x.kn.user_try_alloc;
+                } else if decl == x.kn.alloc_try_realloc && x.kn.user_try_realloc != NONE {
+                    target = x.kn.user_try_realloc;
+                } else if decl == x.kn.alloc_free && x.kn.user_free != NONE {
+                    target = x.kn.user_free;
+                }
+            }
+        }
         let known = self.jobs.rq_kind.len();
-        let i = self.request(lw_job_st.R_INST, decl, args);
-        // only start code calls `runtime.cpu.init`: a program gets it exactly when it can
-        // read the feature word
-        if self.jobs.rq_kind.len() != known && decl == x.kn.cpu_features && x.kn.cpu_init != NONE {
+        let i = self.request(lw_job_st.R_INST, target, args);
+        if self.jobs.rq_kind.len() != known && target == x.kn.cpu_features && x.kn.cpu_init != NONE {
             let none = vec.Vec::<u32>.new();
             let _ = self.request(lw_job_st.R_INST, x.kn.cpu_init, none.as_slice());
         }

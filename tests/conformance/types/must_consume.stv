@@ -1,0 +1,77 @@
+//~ CHECK-ONLY
+struct DmaBuf<T, const DOM: u32> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T, const DOM: u32> MustConsume for DmaBuf<T, DOM> {}
+
+impl<T, const DOM: u32> DmaBuf<T, DOM> {
+    pub fn new(ptr: *mut T, len: usize) -> DmaBuf<T, DOM> {
+        return DmaBuf::<T, DOM>.{ ptr: ptr, len: len };
+    }
+
+    pub fn submit(self) {
+        let _ = self.ptr;
+        let _ = self.len;
+    }
+}
+
+fn take_dom2(b: DmaBuf<u8, 2u32>) {
+    b.submit();
+}
+
+fn may_err(ok: bool) -> Result<u32, u32> {
+    if !ok { return Result.Err(1u32); }
+    return Result.Ok(0u32);
+}
+
+fn ok_consume(p: *mut u8) {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    b.submit();
+}
+
+fn bad_scope_end(p: *mut u8) {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+} //~ ERROR E1104
+
+fn bad_try(p: *mut u8, ok: bool) -> Result<(), u32> {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    let _ = may_err(ok)?; //~ ERROR E1104
+    b.submit();
+    return Result.Ok(());
+}
+
+fn bad_discard(p: *mut u8) {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    let _ = b; //~ ERROR E1104
+}
+
+fn bad_overwrite(p: *mut u8) {
+    let mut b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    b = DmaBuf::<u8, 1u32>.new(p, 8usize); //~ ERROR E1104
+    b.submit();
+}
+
+fn bad_break(p: *mut u8) {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    for _ in 0usize..2usize {
+        break;
+    }
+} //~ ERROR E1104
+
+fn bad_continue(p: *mut u8) {
+    for _ in 0usize..2usize {
+        let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+        continue; //~ ERROR E1104
+    }
+}
+
+fn bad_domain(p: *mut u8) {
+    let b = DmaBuf::<u8, 1u32>.new(p, 4usize);
+    take_dom2(b); //~ ERROR E0201
+}
+
+fn main() {
+    let _ = (ok_consume, bad_scope_end, bad_try, bad_discard, bad_overwrite, bad_break, bad_continue, bad_domain);
+}

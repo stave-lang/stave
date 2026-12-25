@@ -362,11 +362,10 @@ list):
   `runtime.alloc.{try_alloc, try_realloc, free}` (`try_alloc(size, alignment) -> *mut u8`,
   `unsafe try_realloc(p, old_size, alignment, new_size) -> *mut u8`, both null on failure, a
   failed `try_realloc` leaving `p` unchanged; `unsafe free(p, size, alignment)`); the trapping
-  `runtime.alloc.alloc` is derived from `try_alloc` (`OutOfMemory` on null). Planned: an
-  `allocator` declaration's module provides `try_alloc`, `try_realloc`, and `free` in their place,
-  and `alloc` stays derived and is never replaced. Today the declaration is only
-  checked: the compiler keeps the module's `alloc`, `free`, and `realloc` as roots (entry points,
-  E0709) and std's calls go to `runtime.alloc`;
+  `runtime.alloc.alloc` is derived from `try_alloc` (`OutOfMemory` on null). When an
+  `allocator` declaration is present, the compiler redirects `runtime.alloc.{try_alloc, try_realloc, free}`
+  calls to that module's `try_alloc`, `try_realloc`, and `free` (keeping legacy `alloc`/`realloc`/`free`
+  rooted for compatibility); `runtime.alloc.alloc` remains derived and is never replaced;
   `std.slice.copy_raw(dst: *mut u8, src: *const u8, n: usize)`, the native code of
   `copy_bytes`; `std.slice.fill_raw(dst: *mut u8, val: u8, n: usize)`, that of `fill_bytes`;
 - the slice parts of `std.mem`, whose calls lowering emits as the IR ops their bodies stand
@@ -391,8 +390,10 @@ list):
   `lock_pair`. The rank check (E1405, E1406) knows only these; `try_lock` acquires nothing;
 - `std.thread.join`, `std.thread.par_for`, `std.thread.par_for_mut`, whose fn-value arguments get
   the thread capture checks (E0802, E0806);
-- the pending-operation types of std, which are must-consume (LANG.md §3: consumed only by a
-  `self` method, no implicit drop on any path): `std.gpu.Launch` (designed; E1104);
+- the pending-operation and linear types, which are must-consume (LANG.md §3: consumed only by a
+  `self` method or moved out, no implicit drop on any path): `std.gpu.Launch` and any ADT
+  implementing the prelude marker trait `std.core.MustConsume` (E1104; conflicting `impl Copy` or
+  `impl Drop` is E0416);
 - `std.soa.Soa<T>` with fields `ptr: *mut u8`, `len: usize`, `cap: usize`: outside `std.soa`
   its fields are the columns, one per field of the struct T (E0910 for another T): column k
   is the `[F]` place of `len` values of field k's type F at byte `cap * (sizes of fields 0..k)`

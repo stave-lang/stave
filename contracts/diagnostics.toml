@@ -526,6 +526,17 @@ labels = [{ at = "primary", text = "library without exports" }]
 fix = { description = "write each fn the host calls as `pub extern \"C\" fn name(..) {{ .. }}`" }
 
 [[diag]]
+code = "E0109"
+severity = "warning"
+area = "resolve"
+rule = "a bare unqualified identifier binding in a `match` arm pattern matches an in-scope `const` or `static` and shadows it as a catch-all binding"
+holes = { name = "name", kind = "text-literal" }
+choices = { kind = ["const", "static"] }
+message = "`match` arm binding `{name}` shadows {kind} `{name}`"
+labels = [{ at = "primary", text = "fresh catch-all binding shadows `{name}`" }, { at = "decl", text = "{kind} `{name}` declared here" }]
+fix = { description = "rename the binding, or compare against `{name}` in an `if` check" }
+
+[[diag]]
 code = "E0201"
 severity = "error"
 area = "types"
@@ -1281,11 +1292,21 @@ fix = { description = "remove `impl Copy for {type}`, or give `{field}` a Copy t
 code = "E0416"
 severity = "error"
 area = "kinds"
-rule = "an `impl Drop` whose head overlaps the head of an `impl Copy`: the two self types unify, the params of both impls as variables, bounds not consulted (`impl<T: Copy> Copy for W<T>` with `impl<U> Drop for W<vec.Vec<U>>` too)"
+rule = "an `impl Drop` whose head overlaps the head of an `impl Copy`: the two self types unify, the params of both impls as variables, bounds not consulted (`impl<T: Copy> Copy for W<T>` with `impl<U> Drop for W<vec.Vec<U>>` too); cases `must-consume-copy` and `must-consume-drop`: `impl MustConsume` overlapping `impl Copy` or `impl Drop`"
 holes = { type = "type" }
 message = "`impl Drop for {type}` overlaps an `impl Copy`: a type with a destructor cannot be Copy"
 labels = [{ at = "primary", text = "`impl Drop` here" }, { at = "copy", text = "`impl Copy` whose head overlaps it" }]
 fix = { description = "remove the `impl Copy` or this `impl Drop`, or make their heads disjoint (no type an instance of both)" }
+
+[diag.cases.must-consume-copy]
+message = "`impl MustConsume for {type}` overlaps an `impl Copy`: a linear type cannot be Copy"
+labels = [{ at = "primary", text = "`impl MustConsume` here" }, { at = "copy", text = "`impl Copy` whose head overlaps it" }]
+fix = { description = "remove the `impl Copy` or this `impl MustConsume`, or make their heads disjoint" }
+
+[diag.cases.must-consume-drop]
+message = "`impl Drop for {type}` overlaps an `impl MustConsume`: a linear type cannot implement Drop"
+labels = [{ at = "primary", text = "`impl Drop` here" }, { at = "copy", text = "`impl MustConsume` whose head overlaps it" }]
+fix = { description = "remove the `impl Drop` or the `impl MustConsume`, or make their heads disjoint" }
 
 [[diag]]
 code = "E0417"
@@ -2753,11 +2774,16 @@ fix = { description = "write through `out.at(t)`, use an atomic operation, or wr
 code = "E1104"
 severity = "error"
 area = "gpu-kernel"
-rule = "a `gpu.Launch` goes out of scope without `wait()`"
+rule = "a `gpu.Launch` goes out of scope without `wait()`; case `must-consume`: a `MustConsume` value goes out of scope, is overwritten, or discarded without being consumed"
 holes = { name = "name" }
 message = "`gpu.Launch` `{name}` goes out of scope without `wait()`"
 labels = [{ at = "primary", text = "scope ends here" }, { at = "launch", text = "`{name}` launched here" }]
 fix = { description = "call `{name}.wait()?` before the end of the scope" }
+
+[diag.cases.must-consume]
+message = "`MustConsume` value `{name}` goes out of scope without being consumed"
+labels = [{ at = "primary", text = "scope ends here" }, { at = "launch", text = "`{name}` created here" }]
+fix = { description = "consume `{name}` by value before the end of the scope" }
 
 [[diag]]
 code = "E1105"
