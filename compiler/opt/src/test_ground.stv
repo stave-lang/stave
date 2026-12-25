@@ -95,10 +95,8 @@ fn makes(src: &[&str], want: &[&str], f: fn(&mut clean.Body, &mut phase.Work) ->
     return same(got.as_slice(), lines(want).as_slice());
 }
 
-static LOOP: [&str; 12] = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
-
-fn the_loop() -> &[&str] {
-    return &LOOP;
+fn the_loop() -> [&str; 12] {
+    return ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
 }
 
 fn target_of(b: &clean.Body, x: u32, k: u32) -> u32 {
@@ -107,7 +105,8 @@ fn target_of(b: &clean.Body, x: u32, k: u32) -> u32 {
 
 test fn an_edge_is_split_with_its_arguments() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3() b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3():", "  br b1(%0)", "}"];
-    debug.assert(makes(the_loop(), &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let src = the_loop();
+    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
         let t = target_of(&*b, 0, 0);
         let _ = b.split_edge(t);
         return true;
@@ -116,7 +115,8 @@ test fn an_edge_is_split_with_its_arguments() {
 
 test fn a_block_gets_a_param_and_its_edges_an_argument() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0, 3)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3, %3)", "b2(%5: t0, %6: t0):", "  %7 = add.wrap t0 %5 %6", "  ret %7", "}"];
-    debug.assert(makes(the_loop(), &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let src = the_loop();
+    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
         let p = b.pv.as_slice()[b.p_lo.as_slice()[2] as usize];
         let v = b.i_res.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize];
         let ty = b.vty(p);
@@ -137,7 +137,8 @@ test fn a_block_gets_a_param_and_its_edges_an_argument() {
 test fn copied_blocks_have_values_of_their_own() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
     let peeled = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3(%6: t0):", "  %7 = mul.wrap t0 %6 3", "  %8 = lt t1 %7 100", "  cbr %8 b1(%7) b2(%7)", "}"];
-    debug.assert(makes(the_loop(), &peeled, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    let src = the_loop();
+    debug.assert(makes(&src, &peeled, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
         b.copy_blocks(&[1u32], &mut w.map);
         let c = w.map.block(1);
         let into = target_of(&*b, 0, 0);
@@ -146,7 +147,7 @@ test fn copied_blocks_have_values_of_their_own() {
         b.t_blk.as_mut_slice()[again as usize] = 1;
         return true;
     }), "the first trip in front of the loop");
-    debug.assert(makes(the_loop(), &want, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
         b.copy_blocks(&[1u32], &mut w.map);
         let c = w.map.block(1);
         for k in 0..2u32 {
