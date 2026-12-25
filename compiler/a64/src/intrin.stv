@@ -1,8 +1,3 @@
-// AArch64 lowering for compiler intrinsics (`IR_T_INTR`): Linux syscalls (`syscall0`..`syscall6`),
-// AAPCS64 C calls (`ccall0`..`ccall12`), stack-switching `call_on_stack`, compiler-emitted table
-// and stub addresses, `thread_clone`, `tpidr_el0` thread-pointer accessors, sequentially consistent
-// atomics, `cpu_init`, `copy_bytes`, `fill_bytes`, `link_dynamic`, and x86-64 / PTX /
-// `cpu_baseline` rejections.
 import abi;
 import analysis;
 import asm;
@@ -19,6 +14,13 @@ const ATOMIC_LOAD: u8 = 0;
 const ATOMIC_XCHG: u8 = 1;
 const ATOMIC_ADD: u8 = 2;
 const ATOMIC_CAS: u8 = 3;
+
+const LSE_ADD: u32 = 0;
+const LSE_CLR: u32 = 1;
+const LSE_EOR: u32 = 2;
+const LSE_SET: u32 = 3;
+const LSE_SWP: u32 = 4;
+const LSE_CAS: u32 = 5;
 
 const SYS_EXIT: u64 = 93;
 
@@ -43,6 +45,66 @@ enum Intr {
         op: u8,
         wide: bool,
     },
+    PlainLoad {
+        sz: inst.MemSize,
+    },
+    PlainStore {
+        sz: inst.MemSize,
+    },
+    Ldar {
+        sz: inst.MemSize,
+    },
+    Stlr {
+        sz: inst.MemSize,
+    },
+    Lse {
+        op: u32,
+        wide: bool,
+        acq: bool,
+        rel: bool,
+    },
+    CompilerFence,
+    Dmb(u8),
+    Dsb(u8),
+    Isb,
+    Csdb,
+    Sb,
+    Ssbb,
+    Pssbb,
+    Clrbhb,
+    SpecIndexMask {
+        wide: bool,
+    },
+    MrsSys,
+    MsrSys,
+    DaifGet,
+    DaifSet,
+    DaifClr,
+    SetPan,
+    SetSpsel,
+    SysNoArg {
+        op1: u8,
+        crn: u8,
+        crm: u8,
+        op2: u8,
+    },
+    SysOneArg {
+        op1: u8,
+        crn: u8,
+        crm: u8,
+        op2: u8,
+    },
+    Eret,
+    SvcImm,
+    HvcImm,
+    SmcImm,
+    BrkImm,
+    Wfi,
+    Wfe,
+    Sev,
+    Sevl,
+    YieldHint,
+    Xpaci,
     CopyBytes,
     FillBytes,
     StaticAddr,
@@ -102,8 +164,127 @@ fn classify_intr(name: &[u8]) -> Intr {
     if name.eq(mem.str_bytes("atomic_add_u64")) { return Intr.Atomic.{ op: ATOMIC_ADD, wide: true }; }
     if name.eq(mem.str_bytes("atomic_cas_u32")) { return Intr.Atomic.{ op: ATOMIC_CAS, wide: false }; }
     if name.eq(mem.str_bytes("atomic_cas_u64")) { return Intr.Atomic.{ op: ATOMIC_CAS, wide: true }; }
+    if name.eq(mem.str_bytes("mmio_read_u8")) || name.eq(mem.str_bytes("read_once_u8")) { return Intr.PlainLoad.{ sz: inst.MemSize.B }; }
+    if name.eq(mem.str_bytes("mmio_read_u16")) || name.eq(mem.str_bytes("read_once_u16")) { return Intr.PlainLoad.{ sz: inst.MemSize.H }; }
+    if name.eq(mem.str_bytes("mmio_read_u32")) || name.eq(mem.str_bytes("read_once_u32")) || name.eq(mem.str_bytes("atomic_load_relaxed_u32")) { return Intr.PlainLoad.{ sz: inst.MemSize.W }; }
+    if name.eq(mem.str_bytes("mmio_read_u64")) || name.eq(mem.str_bytes("read_once_u64")) || name.eq(mem.str_bytes("atomic_load_relaxed_u64")) { return Intr.PlainLoad.{ sz: inst.MemSize.X }; }
+    if name.eq(mem.str_bytes("mmio_write_u8")) || name.eq(mem.str_bytes("write_once_u8")) { return Intr.PlainStore.{ sz: inst.MemSize.B }; }
+    if name.eq(mem.str_bytes("mmio_write_u16")) || name.eq(mem.str_bytes("write_once_u16")) { return Intr.PlainStore.{ sz: inst.MemSize.H }; }
+    if name.eq(mem.str_bytes("mmio_write_u32")) || name.eq(mem.str_bytes("write_once_u32")) || name.eq(mem.str_bytes("atomic_store_relaxed_u32")) { return Intr.PlainStore.{ sz: inst.MemSize.W }; }
+    if name.eq(mem.str_bytes("mmio_write_u64")) || name.eq(mem.str_bytes("write_once_u64")) || name.eq(mem.str_bytes("atomic_store_relaxed_u64")) { return Intr.PlainStore.{ sz: inst.MemSize.X }; }
+    if name.eq(mem.str_bytes("ldar_u8")) { return Intr.Ldar.{ sz: inst.MemSize.B }; }
+    if name.eq(mem.str_bytes("ldar_u16")) { return Intr.Ldar.{ sz: inst.MemSize.H }; }
+    if name.eq(mem.str_bytes("ldar_u32")) { return Intr.Ldar.{ sz: inst.MemSize.W }; }
+    if name.eq(mem.str_bytes("ldar_u64")) { return Intr.Ldar.{ sz: inst.MemSize.X }; }
+    if name.eq(mem.str_bytes("stlr_u8")) { return Intr.Stlr.{ sz: inst.MemSize.B }; }
+    if name.eq(mem.str_bytes("stlr_u16")) { return Intr.Stlr.{ sz: inst.MemSize.H }; }
+    if name.eq(mem.str_bytes("stlr_u32")) { return Intr.Stlr.{ sz: inst.MemSize.W }; }
+    if name.eq(mem.str_bytes("stlr_u64")) { return Intr.Stlr.{ sz: inst.MemSize.X }; }
+    if name.eq(mem.str_bytes("lse_add_relaxed_u32")) { return Intr.Lse.{ op: LSE_ADD, wide: false, acq: false, rel: false }; }
+    if name.eq(mem.str_bytes("lse_add_relaxed_u64")) { return Intr.Lse.{ op: LSE_ADD, wide: true, acq: false, rel: false }; }
+    if name.eq(mem.str_bytes("lse_add_acq_u64")) { return Intr.Lse.{ op: LSE_ADD, wide: true, acq: true, rel: false }; }
+    if name.eq(mem.str_bytes("lse_add_rel_u64")) { return Intr.Lse.{ op: LSE_ADD, wide: true, acq: false, rel: true }; }
+    if name.eq(mem.str_bytes("lse_add_acqrel_u64")) { return Intr.Lse.{ op: LSE_ADD, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_clr_acqrel_u64")) { return Intr.Lse.{ op: LSE_CLR, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_set_acqrel_u64")) { return Intr.Lse.{ op: LSE_SET, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_eor_acqrel_u64")) { return Intr.Lse.{ op: LSE_EOR, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_swp_acqrel_u32")) { return Intr.Lse.{ op: LSE_SWP, wide: false, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_swp_acqrel_u64")) { return Intr.Lse.{ op: LSE_SWP, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_cas_relaxed_u64")) { return Intr.Lse.{ op: LSE_CAS, wide: true, acq: false, rel: false }; }
+    if name.eq(mem.str_bytes("lse_cas_acq_u64")) { return Intr.Lse.{ op: LSE_CAS, wide: true, acq: true, rel: false }; }
+    if name.eq(mem.str_bytes("lse_cas_rel_u64")) { return Intr.Lse.{ op: LSE_CAS, wide: true, acq: false, rel: true }; }
+    if name.eq(mem.str_bytes("lse_cas_acqrel_u32")) { return Intr.Lse.{ op: LSE_CAS, wide: false, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("lse_cas_acqrel_u64")) { return Intr.Lse.{ op: LSE_CAS, wide: true, acq: true, rel: true }; }
+    if name.eq(mem.str_bytes("compiler_fence")) { return Intr.CompilerFence; }
+    if name.eq(mem.str_bytes("dmb_oshld")) { return Intr.Dmb(1u8); }
+    if name.eq(mem.str_bytes("dmb_oshst")) { return Intr.Dmb(2u8); }
+    if name.eq(mem.str_bytes("dmb_osh")) { return Intr.Dmb(3u8); }
+    if name.eq(mem.str_bytes("dmb_ishld")) { return Intr.Dmb(9u8); }
+    if name.eq(mem.str_bytes("dmb_ishst")) { return Intr.Dmb(10u8); }
+    if name.eq(mem.str_bytes("dmb_ish")) { return Intr.Dmb(11u8); }
+    if name.eq(mem.str_bytes("dmb_sy")) { return Intr.Dmb(15u8); }
+    if name.eq(mem.str_bytes("dsb_oshld")) { return Intr.Dsb(1u8); }
+    if name.eq(mem.str_bytes("dsb_oshst")) { return Intr.Dsb(2u8); }
+    if name.eq(mem.str_bytes("dsb_osh")) { return Intr.Dsb(3u8); }
+    if name.eq(mem.str_bytes("dsb_ishld")) { return Intr.Dsb(9u8); }
+    if name.eq(mem.str_bytes("dsb_ishst")) { return Intr.Dsb(10u8); }
+    if name.eq(mem.str_bytes("dsb_ish")) { return Intr.Dsb(11u8); }
+    if name.eq(mem.str_bytes("dsb_sy")) { return Intr.Dsb(15u8); }
+    if name.eq(mem.str_bytes("isb")) { return Intr.Isb; }
+    if name.eq(mem.str_bytes("csdb")) { return Intr.Csdb; }
+    if name.eq(mem.str_bytes("sb")) { return Intr.Sb; }
+    if name.eq(mem.str_bytes("ssbb")) { return Intr.Ssbb; }
+    if name.eq(mem.str_bytes("pssbb")) { return Intr.Pssbb; }
+    if name.eq(mem.str_bytes("clrbhb")) { return Intr.Clrbhb; }
+    if name.eq(mem.str_bytes("spec_index_mask_u32")) { return Intr.SpecIndexMask.{ wide: false }; }
+    if name.eq(mem.str_bytes("spec_index_mask_u64")) { return Intr.SpecIndexMask.{ wide: true }; }
+    if name.eq(mem.str_bytes("mrs_sys_reg")) { return Intr.MrsSys; }
+    if name.eq(mem.str_bytes("msr_sys_reg")) { return Intr.MsrSys; }
+    if name.eq(mem.str_bytes("daif_get")) { return Intr.DaifGet; }
+    if name.eq(mem.str_bytes("daif_set_mask")) { return Intr.DaifSet; }
+    if name.eq(mem.str_bytes("daif_clr_mask")) { return Intr.DaifClr; }
+    if name.eq(mem.str_bytes("set_pan_val")) { return Intr.SetPan; }
+    if name.eq(mem.str_bytes("set_spsel_val")) { return Intr.SetSpsel; }
+    if name.eq(mem.str_bytes("tlbi_vmalle1")) { return Intr.SysNoArg.{ op1: 0, crn: 8, crm: 7, op2: 0 }; }
+    if name.eq(mem.str_bytes("tlbi_vmalle1is")) { return Intr.SysNoArg.{ op1: 0, crn: 8, crm: 3, op2: 0 }; }
+    if name.eq(mem.str_bytes("tlbi_vae1")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 7, op2: 1 }; }
+    if name.eq(mem.str_bytes("tlbi_vae1is")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 3, op2: 1 }; }
+    if name.eq(mem.str_bytes("tlbi_vale1")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 7, op2: 5 }; }
+    if name.eq(mem.str_bytes("tlbi_vale1is")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 3, op2: 5 }; }
+    if name.eq(mem.str_bytes("tlbi_vaae1is")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 3, op2: 3 }; }
+    if name.eq(mem.str_bytes("tlbi_aside1")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 7, op2: 2 }; }
+    if name.eq(mem.str_bytes("tlbi_aside1is")) { return Intr.SysOneArg.{ op1: 0, crn: 8, crm: 3, op2: 2 }; }
+    if name.eq(mem.str_bytes("dc_cvac")) { return Intr.SysOneArg.{ op1: 3, crn: 7, crm: 10, op2: 1 }; }
+    if name.eq(mem.str_bytes("dc_cvau")) { return Intr.SysOneArg.{ op1: 3, crn: 7, crm: 11, op2: 1 }; }
+    if name.eq(mem.str_bytes("dc_civac")) { return Intr.SysOneArg.{ op1: 3, crn: 7, crm: 14, op2: 1 }; }
+    if name.eq(mem.str_bytes("dc_ivac")) { return Intr.SysOneArg.{ op1: 0, crn: 7, crm: 6, op2: 1 }; }
+    if name.eq(mem.str_bytes("dc_zva")) { return Intr.SysOneArg.{ op1: 3, crn: 7, crm: 4, op2: 1 }; }
+    if name.eq(mem.str_bytes("ic_ivau")) { return Intr.SysOneArg.{ op1: 3, crn: 7, crm: 5, op2: 1 }; }
+    if name.eq(mem.str_bytes("ic_iallu")) { return Intr.SysNoArg.{ op1: 0, crn: 7, crm: 5, op2: 0 }; }
+    if name.eq(mem.str_bytes("ic_ialluis")) { return Intr.SysNoArg.{ op1: 0, crn: 7, crm: 1, op2: 0 }; }
+    if name.eq(mem.str_bytes("eret_trap")) { return Intr.Eret; }
+    if name.eq(mem.str_bytes("svc_imm")) { return Intr.SvcImm; }
+    if name.eq(mem.str_bytes("hvc_imm")) { return Intr.HvcImm; }
+    if name.eq(mem.str_bytes("smc_imm")) { return Intr.SmcImm; }
+    if name.eq(mem.str_bytes("brk_imm")) { return Intr.BrkImm; }
+    if name.eq(mem.str_bytes("wfi")) { return Intr.Wfi; }
+    if name.eq(mem.str_bytes("wfe")) { return Intr.Wfe; }
+    if name.eq(mem.str_bytes("sev")) { return Intr.Sev; }
+    if name.eq(mem.str_bytes("sevl")) { return Intr.Sevl; }
+    if name.eq(mem.str_bytes("yield_hint")) { return Intr.YieldHint; }
+    if name.eq(mem.str_bytes("xpaci")) { return Intr.Xpaci; }
     if name.eq(mem.str_bytes("ptx")) || intrinsics.is_ptx(name) { return Intr.Ptx; }
     return Intr.Unknown;
+}
+
+fn is_allowed_sysreg(reg: u32) -> bool {
+    return match reg {
+        0xc080u32 | 0xe080u32 | 0xc082u32 | 0xe088u32 |
+            0xc100u32 | 0xc101u32 | 0xc102u32 |
+            0xe100u32 | 0xe101u32 | 0xe102u32 | 0xe108u32 | 0xe10au32 |
+            0xc288u32 | 0xc289u32 | 0xc290u32 | 0xe290u32 |
+            0xc300u32 | 0xe300u32 | 0xc510u32 | 0xe510u32 |
+            0xc600u32 | 0xe600u32 | 0xc681u32 |
+            0xde82u32 | 0xde83u32 | 0xc684u32 |
+            0xc200u32 | 0xc201u32 | 0xe200u32 | 0xe201u32 |
+            0xc208u32 | 0xe208u32 | 0xc212u32 |
+            0xdf00u32 | 0xdf01u32 | 0xdf02u32 |
+            0xe703u32 | 0xc708u32 | 0xe708u32 |
+            0xdf10u32 | 0xdf11u32 | 0xdf12u32 |
+            0xdf18u32 | 0xdf19u32 | 0xdf1au32 |
+            0xdce0u32 | 0xdce1u32 | 0xdce8u32 | 0xdcf0u32 | 0xdf60u32 |
+            0xc230u32 | 0xc640u32 | 0xc641u32 | 0xc643u32 |
+            0xc659u32 | 0xc65bu32 | 0xc65du32 |
+            0xc660u32 | 0xc661u32 | 0xc663u32 | 0xc664u32 | 0xc665u32 | 0xc666u32 | 0xc667u32 | 0xe64du32 |
+            0xc000u32 | 0xc005u32 | 0xd801u32 | 0xc800u32 | 0xc801u32 | 0xd000u32 |
+            0xc020u32 | 0xc021u32 | 0xc028u32 |
+            0xc030u32 | 0xc031u32 | 0xc032u32 |
+            0xc038u32 | 0xc039u32 | 0xc03au32 |
+            0xc108u32 | 0xc109u32 | 0xc10au32 | 0xc10bu32 |
+            0xc110u32 | 0xc111u32 | 0xc112u32 | 0xc113u32 |
+            0xc118u32 | 0xc119u32 => true,
+        _ => false,
+    };
 }
 
 fn unsup_not_emitted(what: &str) -> cg.Fault {
@@ -113,7 +294,6 @@ fn unsup_not_emitted(what: &str) -> cg.Fault {
     return cg.fault_bytes(cg.FK_UNSUPPORTED, msg);
 }
 
-// Loads operand `args[idx]` into GPR `rd` without importing `func` (acyclic dependency edge).
 fn load_arg_x(g: &mut cg.Cg, args: cg.Args, idx: u32, rd: asm.Reg) -> Result<(), cg.Fault> {
     let o = g.arg(args, idx)?;
     if o.kind == model.O_CONST {
@@ -154,13 +334,24 @@ fn load_arg_x(g: &mut cg.Cg, args: cg.Args, idx: u32, rd: asm.Reg) -> Result<(),
     return Result.Err(cg.bad("string or type operand into a GPR"));
 }
 
-fn bind_x0(g: &mut cg.Cg, res: u32) -> Result<(), cg.Fault> {
-    if res == cg.NONE { return Result.Ok(()); }
-    let is_dead = match g.vkind(res) {
+fn const_u32_arg(g: &cg.Cg, args: cg.Args, idx: u32, what: &str) -> Result<u32, cg.Fault> {
+    let o = g.arg(args, idx)?;
+    return match g.int_const(o) {
+        Option.Some(c) if c.hi == 0 && c.lo <= 0xffff_ffffu64 => Result.Ok(c.lo as% u32),
+        _ => Result.Err(cg.bad(what)),
+    };
+}
+
+fn is_dead_res(g: &cg.Cg, res: u32) -> bool {
+    if res == cg.NONE { return true; }
+    return match g.vkind(res) {
         analysis.Vk.Dead => true,
         _ => false,
     };
-    if is_dead { return Result.Ok(()); }
+}
+
+fn bind_x0(g: &mut cg.Cg, res: u32) -> Result<(), cg.Fault> {
+    if is_dead_res(g, res) { return Result.Ok(()); }
     match g.owned(res) {
         Option.Some(own) => { return cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0))); }
         Option.None => {
@@ -177,8 +368,6 @@ fn addr_of(g: &mut cg.Cg, sym: u32, what: &str, res: u32) -> Result<(), cg.Fault
     return cg.ck(g.a.addr_of_sym(rd, sym, 0));
 }
 
-// AAPCS64 integer/pointer call marshal shared by `ccallN` (`has_sym == false`, target at `args[0]`)
-// and `copy_bytes` / `fill_bytes` (`has_sym == true`).
 fn emit_gpr_call(
     g: &mut cg.Cg,
     args: cg.Args,
@@ -222,7 +411,6 @@ fn emit_syscall(g: &mut cg.Cg, n: usize, args: cg.Args, res: u32) -> Result<(), 
 fn emit_call_on_stack(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
     g.flush_all()?;
     if args.n != 3 { return Result.Err(cg.bad("call_on_stack argument count")); }
-    // Load operands before `stp x19, x30` so values held in `x19` are read before `x19` saves `sp`.
     load_arg_x(g, args, 0, cg.s16())?;
     load_arg_x(g, args, 1, cg.xr(0))?;
     load_arg_x(g, args, 2, cg.s17())?;
@@ -250,7 +438,6 @@ fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fa
     g.a.svc(0);
     let parent = g.a.new_label();
     cg.ck(g.a.cbnz(cg.X, cg.xr(0), parent))?;
-    // Align child `sp` down to 16 so frame/sp-relative accesses cannot fault on an unaligned stack top.
     cg.ck(g.a.mov(cg.X, cg.s16(), cg.SP))?;
     cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s16(), cg.s16(), ~15u64))?;
     cg.ck(g.a.mov(cg.X, cg.SP, cg.s16()))?;
@@ -265,8 +452,6 @@ fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fa
     return bind_x0(g, res);
 }
 
-// `copy_bytes` / `fill_bytes`: a `bl` to the std fn gf (`copy_raw` / `fill_raw`) with the three
-// operands as its register arguments.
 fn emit_raw_call(g: &mut cg.Cg, args: cg.Args, gf: u32, missing: &str, what: &str) -> Result<(), cg.Fault> {
     if gf == cg.NONE { return Result.Err(cg.bad(missing)); }
     let sym = g.cx.func_sym(gf)?;
@@ -294,20 +479,67 @@ fn emit_raw_call(g: &mut cg.Cg, args: cg.Args, gf: u32, missing: &str, what: &st
     return emit_gpr_call(g, args, 0, np, sym, true, cg.NONE);
 }
 
+fn res_unused(g: &cg.Cg, res: u32) -> bool {
+    if is_dead_res(g, res) { return true; }
+    let fi = g.f as usize;
+    let blo = g.m.fn_blk_lo.as_slice()[fi] as usize;
+    let bn = g.m.fn_blk_n.as_slice()[fi] as usize;
+    for b in blo..blo + bn {
+        let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+        for k in il..il + in_n {
+            let ol = g.m.ins_opnd_lo.as_slice()[k] as usize;
+            let on = g.m.ins_opnd_n.as_slice()[k] as usize;
+            for oi in ol..ol + on {
+                if g.m.opnd_kind.as_slice()[oi] == model.O_VALUE && g.m.opnd_id.as_slice()[oi] == res {
+                    return false;
+                }
+            }
+        }
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top != cg.NONE && g.m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && g.m.opnd_id.as_slice()[top as usize] == res {
+            return false;
+        }
+        let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
+        for t in tl..tl + tn {
+            let ol = g.m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = g.m.tgt_opnd_n.as_slice()[t] as usize;
+            for oi in ol..ol + on {
+                if g.m.opnd_kind.as_slice()[oi] == model.O_VALUE && g.m.opnd_id.as_slice()[oi] == res {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 fn emit_atomic(g: &mut cg.Cg, op: u8, wide: bool, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
-    g.flush_all()?;
     let n: usize = if op == ATOMIC_LOAD then 1 else if op == ATOMIC_CAS then 3 else 2;
     if (args.n as usize) != n { return Result.Err(cg.bad("atomic argument count")); }
-    load_arg_x(g, args, 0, cg.xr(1))?;
-    if n >= 2 { load_arg_x(g, args, 1, cg.xr(2))?; }
-    if n == 3 {
-        load_arg_x(g, args, 1, cg.xr(3))?;
-        load_arg_x(g, args, 2, cg.xr(2))?;
-    }
     let w = if wide then cg.X else cg.W;
     if op == ATOMIC_LOAD {
-        cg.ck(g.a.ldar(w, cg.xr(0), cg.xr(1)))?;
-        return bind_x0(g, res);
+        load_arg_x(g, args, 0, cg.s16())?;
+        if res_unused(g, res) {
+            return cg.ck(g.a.ldar(w, cg.s15(), cg.s16()));
+        }
+        let rd = g.def_g(res)?;
+        return cg.ck(g.a.ldar(w, rd, cg.s16()));
+    }
+    if op == ATOMIC_XCHG && res_unused(g, res) {
+        let sz = if wide then inst.MemSize.X else inst.MemSize.W;
+        load_arg_x(g, args, 0, cg.s16())?;
+        load_arg_x(g, args, 1, cg.s15())?;
+        return cg.ck(g.a.stlr_sz(sz, cg.s15(), cg.s16()));
+    }
+    g.flush_all()?;
+    load_arg_x(g, args, 0, cg.xr(1))?;
+    if n == 2 {
+        load_arg_x(g, args, 1, cg.xr(2))?;
+    } else {
+        load_arg_x(g, args, 1, cg.xr(3))?;
+        load_arg_x(g, args, 2, cg.xr(2))?;
     }
     let top = g.a.new_label();
     let fail = g.a.new_label();
@@ -331,6 +563,28 @@ fn emit_atomic(g: &mut cg.Cg, op: u8, wide: bool, args: cg.Args, res: u32) -> Re
     return bind_x0(g, res);
 }
 
+fn emit_lse(g: &mut cg.Cg, op: u32, wide: bool, acq: bool, rel: bool, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+    let n: u32 = if op == LSE_CAS then 3 else 2;
+    if args.n != n { return Result.Err(cg.bad("lse atomic argument count")); }
+    let sz = if wide then inst.MemSize.X else inst.MemSize.W;
+    if op == LSE_CAS {
+        load_arg_x(g, args, 0, cg.s16())?;
+        load_arg_x(g, args, 1, cg.s15())?;
+        load_arg_x(g, args, 2, cg.s17())?;
+        cg.ck(g.a.lse_cas(sz, acq, rel, cg.s15(), cg.s17(), cg.s16()))?;
+        if is_dead_res(g, res) { return Result.Ok(()); }
+        let rd = g.def_g(res)?;
+        return cg.ck(g.a.mov(if wide then cg.X else cg.W, rd, cg.s15()));
+    }
+    load_arg_x(g, args, 0, cg.s16())?;
+    load_arg_x(g, args, 1, cg.s15())?;
+    let rt = if is_dead_res(g, res) then cg.ZR else g.def_g(res)?;
+    if op == LSE_SWP {
+        return cg.ck(g.a.lse_swp(sz, acq, rel, cg.s15(), rt, cg.s16()));
+    }
+    return cg.ck(g.a.lse_ldop(sz, acq, rel, op, cg.s15(), rt, cg.s16()));
+}
+
 fn emit_static_addr(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
     if args.n == 0 { return Result.Err(cg.bad("static_addr index")); }
     if args.n != 1 { return Result.Err(cg.bad("static_addr argument count")); }
@@ -347,7 +601,6 @@ fn emit_static_addr(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fau
     return addr_of(g, sym, "static", res);
 }
 
-// Lowers an `IR_T_INTR` instruction `i` for AArch64.
 pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if (i as usize) >= g.m.ins_intr.len() { return Result.Err(cg.bad("intrinsic out of range")); }
     let intr_id = g.m.ins_intr.as_slice()[i as usize];
@@ -424,6 +677,208 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return emit_raw_call(g, args, gf, "intrinsic.fill_bytes without `std.slice.fill_raw`", "fill_bytes callee parameter layout");
         }
         Intr.Atomic.{ op, wide } => { return emit_atomic(g, op, wide, args, res); }
+        Intr.PlainLoad.{ sz } => {
+            if args.n != 1 { return Result.Err(cg.bad("load intrinsic argument count")); }
+            load_arg_x(g, args, 0, cg.s16())?;
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            return cg.ck(g.a.ldr(sz, rd, inst.Addr.Off(cg.s16(), 0)));
+        }
+        Intr.PlainStore.{ sz } => {
+            if args.n != 2 { return Result.Err(cg.bad("store intrinsic argument count")); }
+            load_arg_x(g, args, 0, cg.s16())?;
+            load_arg_x(g, args, 1, cg.s15())?;
+            return cg.ck(g.a.str(sz, cg.s15(), inst.Addr.Off(cg.s16(), 0)));
+        }
+        Intr.Ldar.{ sz } => {
+            if args.n != 1 { return Result.Err(cg.bad("ldar argument count")); }
+            load_arg_x(g, args, 0, cg.s16())?;
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            return cg.ck(g.a.ldar_sz(sz, rd, cg.s16()));
+        }
+        Intr.Stlr.{ sz } => {
+            if args.n != 2 { return Result.Err(cg.bad("stlr argument count")); }
+            load_arg_x(g, args, 0, cg.s16())?;
+            load_arg_x(g, args, 1, cg.s15())?;
+            return cg.ck(g.a.stlr_sz(sz, cg.s15(), cg.s16()));
+        }
+        Intr.Lse.{ op, wide, acq, rel } => { return emit_lse(g, op, wide, acq, rel, args, res); }
+        Intr.CompilerFence => {
+            if args.n != 0 { return Result.Err(cg.bad("compiler_fence argument count")); }
+            return Result.Ok(());
+        }
+        Intr.Dmb(crm) => {
+            if args.n != 0 { return Result.Err(cg.bad("dmb argument count")); }
+            g.a.dmb(crm);
+            return Result.Ok(());
+        }
+        Intr.Dsb(crm) => {
+            if args.n != 0 { return Result.Err(cg.bad("dsb argument count")); }
+            g.a.dsb(crm);
+            return Result.Ok(());
+        }
+        Intr.Isb => {
+            if args.n != 0 { return Result.Err(cg.bad("isb argument count")); }
+            g.a.isb();
+            return Result.Ok(());
+        }
+        Intr.Csdb => {
+            if args.n != 0 { return Result.Err(cg.bad("csdb argument count")); }
+            g.a.csdb();
+            return Result.Ok(());
+        }
+        Intr.Sb => {
+            if args.n != 0 { return Result.Err(cg.bad("sb argument count")); }
+            g.a.sb();
+            return Result.Ok(());
+        }
+        Intr.Ssbb => {
+            if args.n != 0 { return Result.Err(cg.bad("ssbb argument count")); }
+            g.a.ssbb();
+            return Result.Ok(());
+        }
+        Intr.Pssbb => {
+            if args.n != 0 { return Result.Err(cg.bad("pssbb argument count")); }
+            g.a.pssbb();
+            return Result.Ok(());
+        }
+        Intr.Clrbhb => {
+            if args.n != 0 { return Result.Err(cg.bad("clrbhb argument count")); }
+            g.a.clrbhb();
+            return Result.Ok(());
+        }
+        Intr.SpecIndexMask.{ wide } => {
+            if args.n != 2 { return Result.Err(cg.bad("spec_index_mask argument count")); }
+            let w = if wide then cg.X else cg.W;
+            load_arg_x(g, args, 0, cg.s15())?;
+            load_arg_x(g, args, 1, cg.s16())?;
+            cg.ck(g.a.cmp(w, cg.s15(), cg.s16()))?;
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            cg.ck(g.a.csel(w, rd, cg.s15(), cg.s16(), asm.Cond.Ls))?;
+            g.a.csdb();
+            return Result.Ok(());
+        }
+        Intr.MrsSys => {
+            if args.n != 1 { return Result.Err(cg.bad("mrs_sys_reg argument count")); }
+            let reg = const_u32_arg(g, args, 0, "mrs_sys_reg requires a constant sysreg encoding")?;
+            if !is_allowed_sysreg(reg) { return Result.Err(cg.bad("disallowed or unknown AArch64 system register encoding")); }
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            return cg.ck(g.a.mrs_sys(reg, rd));
+        }
+        Intr.MsrSys => {
+            if args.n != 2 { return Result.Err(cg.bad("msr_sys_reg argument count")); }
+            let reg = const_u32_arg(g, args, 0, "msr_sys_reg requires a constant sysreg encoding")?;
+            if !is_allowed_sysreg(reg) { return Result.Err(cg.bad("disallowed or unknown AArch64 system register encoding")); }
+            load_arg_x(g, args, 1, cg.s15())?;
+            return cg.ck(g.a.msr_sys(reg, cg.s15()));
+        }
+        Intr.DaifGet => {
+            if args.n != 0 { return Result.Err(cg.bad("daif_get argument count")); }
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            return cg.ck(g.a.mrs_daif(rd));
+        }
+        Intr.DaifSet => {
+            if args.n != 1 { return Result.Err(cg.bad("daif_set_mask argument count")); }
+            let mask = const_u32_arg(g, args, 0, "daif_set_mask requires a constant mask")?;
+            if mask >= 16u32 { return Result.Err(cg.bad("daif_set_mask out of range (0..16)")); }
+            g.a.msr_daifset(mask as% u8);
+            return Result.Ok(());
+        }
+        Intr.DaifClr => {
+            if args.n != 1 { return Result.Err(cg.bad("daif_clr_mask argument count")); }
+            let mask = const_u32_arg(g, args, 0, "daif_clr_mask requires a constant mask")?;
+            if mask >= 16u32 { return Result.Err(cg.bad("daif_clr_mask out of range (0..16)")); }
+            g.a.msr_daifclr(mask as% u8);
+            return Result.Ok(());
+        }
+        Intr.SetPan => {
+            if args.n != 1 { return Result.Err(cg.bad("set_pan_val argument count")); }
+            let b = const_u32_arg(g, args, 0, "set_pan_val requires a constant 0 or 1")?;
+            if b >= 2u32 { return Result.Err(cg.bad("set_pan_val out of range (0..2)")); }
+            g.a.msr_pan(b as% u8);
+            return Result.Ok(());
+        }
+        Intr.SetSpsel => {
+            if args.n != 1 { return Result.Err(cg.bad("set_spsel_val argument count")); }
+            let b = const_u32_arg(g, args, 0, "set_spsel_val requires a constant 0 or 1")?;
+            if b >= 2u32 { return Result.Err(cg.bad("set_spsel_val out of range (0..2)")); }
+            g.a.msr_spsel(b as% u8);
+            return Result.Ok(());
+        }
+        Intr.SysNoArg.{ op1, crn, crm, op2 } => {
+            if args.n != 0 { return Result.Err(cg.bad("sys maintenance argument count")); }
+            return cg.ck(g.a.sys_op(op1, crn, crm, op2, cg.ZR));
+        }
+        Intr.SysOneArg.{ op1, crn, crm, op2 } => {
+            if args.n != 1 { return Result.Err(cg.bad("sys maintenance argument count")); }
+            load_arg_x(g, args, 0, cg.s16())?;
+            return cg.ck(g.a.sys_op(op1, crn, crm, op2, cg.s16()));
+        }
+        Intr.Eret => {
+            if args.n != 0 { return Result.Err(cg.bad("eret_trap argument count")); }
+            g.a.eret();
+            return Result.Ok(());
+        }
+        Intr.SvcImm => {
+            if args.n != 1 { return Result.Err(cg.bad("svc_imm argument count")); }
+            let imm = const_u32_arg(g, args, 0, "svc_imm requires a constant u16 immediate")?;
+            if imm >= 65536u32 { return Result.Err(cg.bad("svc_imm out of range (0..65536)")); }
+            g.a.svc(imm as% u16);
+            return Result.Ok(());
+        }
+        Intr.HvcImm => {
+            if args.n != 1 { return Result.Err(cg.bad("hvc_imm argument count")); }
+            let imm = const_u32_arg(g, args, 0, "hvc_imm requires a constant u16 immediate")?;
+            if imm >= 65536u32 { return Result.Err(cg.bad("hvc_imm out of range (0..65536)")); }
+            g.a.hvc(imm as% u16);
+            return Result.Ok(());
+        }
+        Intr.SmcImm => {
+            if args.n != 1 { return Result.Err(cg.bad("smc_imm argument count")); }
+            let imm = const_u32_arg(g, args, 0, "smc_imm requires a constant u16 immediate")?;
+            if imm >= 65536u32 { return Result.Err(cg.bad("smc_imm out of range (0..65536)")); }
+            g.a.smc(imm as% u16);
+            return Result.Ok(());
+        }
+        Intr.BrkImm => {
+            if args.n != 1 { return Result.Err(cg.bad("brk_imm argument count")); }
+            let imm = const_u32_arg(g, args, 0, "brk_imm requires a constant u16 immediate")?;
+            if imm >= 65536u32 { return Result.Err(cg.bad("brk_imm out of range (0..65536)")); }
+            g.a.brk(imm as% u16);
+            return Result.Ok(());
+        }
+        Intr.Wfi => {
+            if args.n != 0 { return Result.Err(cg.bad("wfi argument count")); }
+            g.a.wfi();
+            return Result.Ok(());
+        }
+        Intr.Wfe => {
+            if args.n != 0 { return Result.Err(cg.bad("wfe argument count")); }
+            g.a.wfe();
+            return Result.Ok(());
+        }
+        Intr.Sev => {
+            if args.n != 0 { return Result.Err(cg.bad("sev argument count")); }
+            g.a.sev();
+            return Result.Ok(());
+        }
+        Intr.Sevl => {
+            if args.n != 0 { return Result.Err(cg.bad("sevl argument count")); }
+            g.a.sevl();
+            return Result.Ok(());
+        }
+        Intr.YieldHint => {
+            if args.n != 0 { return Result.Err(cg.bad("yield_hint argument count")); }
+            g.a.yield_hint();
+            return Result.Ok(());
+        }
+        Intr.Xpaci => {
+            if args.n != 1 { return Result.Err(cg.bad("xpaci argument count")); }
+            load_arg_x(g, args, 0, cg.s15())?;
+            cg.ck(g.a.xpaci(cg.s15()))?;
+            if is_dead_res(g, res) { return Result.Ok(()); }
+            let rd = g.def_g(res)?;
+            return cg.ck(g.a.mov(cg.X, rd, cg.s15()));
+        }
         Intr.LinkDynamic => {
             g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("link_dynamic argument count")); }

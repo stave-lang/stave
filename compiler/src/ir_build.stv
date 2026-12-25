@@ -318,7 +318,6 @@ pub fn promote_and_opt(
 ) -> i32 {
     if release { m.mode = model.MODE_RELEASE; }
     canon.canon(m);
-    // A lowered module the verifier rejects is refused, not built (`lw.VERIFY_STAGE`).
     let mut why = vec.Vec::<u8>.new();
     if want_lir {
         let lir_txt = print.print(&*m);
@@ -328,8 +327,8 @@ pub fn promote_and_opt(
         why = cg_drops.verify_msg(m);
     }
     if why.len() > 0 {
-        fmt_cmd.push_refusal(err, lw.VERIFY_STAGE, why.as_slice());
-        return EXIT_USAGE;
+        push_lower_bug(why.as_slice(), err);
+        return EXIT_BUG;
     }
     match bfindings.remove_proven_checks(m, true) {
         Result.Err(msg) => {
@@ -645,6 +644,8 @@ pub fn emit_and_link_gpu_ex(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut v
 
 pub struct BareMetalOpts {
     pub no_fp: bool,
+    pub bti: bool,
+    pub pac_ret: bool,
     pub has_base_addr: bool,
     pub base_addr: u64,
     pub has_phys_addr: bool,
@@ -656,6 +657,8 @@ impl BareMetalOpts {
     pub fn default() -> BareMetalOpts {
         return BareMetalOpts.{
             no_fp: false,
+            bti: false,
+            pac_ret: false,
             has_base_addr: false,
             base_addr: 0,
             has_phys_addr: false,
@@ -933,7 +936,7 @@ fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &Ba
     }
     let mut img = image.Image.new(mach, opts);
     let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
-    let (made, graph) = native.emit_with_opts(rm, release, bare.no_fp, features.baseline(rm.target), &mut img);
+    let (made, graph) = native.emit_with_bare(rm, release, bare.no_fp, bare.bti, bare.pac_ret, features.baseline(rm.target), &mut img);
     match &made {
         Result.Ok(_) => {}
         Result.Err(f) => { return Result.Err(refused(f, "codegen", err)); }

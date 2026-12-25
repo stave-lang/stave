@@ -2,6 +2,7 @@ import analysis;
 import asm;
 import cg;
 import func;
+import inst;
 import module;
 import profile;
 import ir.bytes;
@@ -170,4 +171,157 @@ test fn target_none_module_start_export_omits_hosted_stubs_and_fmod() {
     debug.assert(img.lookup(mem.str_bytes("__stave_pc_table")) != image.NONE, "emits pc table");
     debug.assert(img.lookup(mem.str_bytes("__stave_stack_table")) != image.NONE, "emits stack table");
     debug.assert(img.lookup(mem.str_bytes("__stave_reserve_table")) != image.NONE, "emits reserve table");
+}
+
+test fn hal_barrier_hint_trap_pac_and_sysreg_encoders() {
+    let mut a = asm.Asm.new();
+    a.dmb(11u8);
+    a.dmb(9u8);
+    a.dmb(10u8);
+    a.dmb(3u8);
+    a.dmb(1u8);
+    a.dmb(2u8);
+    a.dmb(15u8);
+    a.dsb(11u8);
+    a.dsb(9u8);
+    a.dsb(10u8);
+    a.dsb(3u8);
+    a.dsb(1u8);
+    a.dsb(2u8);
+    a.dsb(15u8);
+    a.isb();
+    a.csdb();
+    a.sb();
+    a.ssbb();
+    a.pssbb();
+    a.clrbhb();
+    a.eret();
+    a.hvc(1u16);
+    a.smc(2u16);
+    a.wfi();
+    a.wfe();
+    a.sev();
+    a.sevl();
+    a.yield_hint();
+    a.bti_c();
+    a.bti_j();
+    a.bti_jc();
+    a.paciasp();
+    a.autiasp();
+    a.xpaci(asm.Reg.xn(0)).unwrap();
+    a.mrs_sys(0xc080u32, asm.Reg.xn(0)).unwrap();
+    a.msr_sys(0xc080u32, asm.Reg.xn(1)).unwrap();
+    a.mrs_daif(asm.Reg.xn(0)).unwrap();
+    a.msr_daifset(2u8);
+    a.msr_daifclr(2u8);
+    a.msr_pan(1u8);
+    a.msr_spsel(1u8);
+    a.sys_op(0, 8, 7, 0, asm.ZR).unwrap();
+    a.sys_op(3, 7, 14, 1, asm.Reg.xn(1)).unwrap();
+    a.ldar_sz(inst.MemSize.B, asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.ldar_sz(inst.MemSize.H, asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.B, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.H, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.W, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.X, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.W, false, false, 0, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 0, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 1, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 2, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 3, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_swp(inst.MemSize.W, true, true, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_swp(inst.MemSize.X, true, true, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_cas(inst.MemSize.W, true, true, asm.Reg.xn(0), asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.lse_cas(inst.MemSize.X, true, true, asm.Reg.xn(0), asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    let code = a.finish().unwrap();
+    let b = code.code.as_slice();
+    debug.assert(has_word(b, 0xd503_3bbf), "dmb ish");
+    debug.assert(has_word(b, 0xd503_329f), "dsb oshst");
+    debug.assert(has_word(b, 0xd503_3fdf), "isb");
+    debug.assert(has_word(b, 0xd503_229f), "csdb");
+    debug.assert(has_word(b, 0xd503_30ff), "sb");
+    debug.assert(has_word(b, 0xd503_309f), "ssbb");
+    debug.assert(has_word(b, 0xd503_349f), "pssbb");
+    debug.assert(has_word(b, 0xd503_22df), "clrbhb");
+    debug.assert(has_word(b, 0xd69f_03e0), "eret");
+    debug.assert(has_word(b, 0xd400_0022), "hvc #1");
+    debug.assert(has_word(b, 0xd400_0043), "smc #2");
+    debug.assert(has_word(b, 0xd503_207f), "wfi");
+    debug.assert(has_word(b, 0xd503_205f), "wfe");
+    debug.assert(has_word(b, 0xd503_209f), "sev");
+    debug.assert(has_word(b, 0xd503_20bf), "sevl");
+    debug.assert(has_word(b, 0xd503_203f), "yield");
+    debug.assert(has_word(b, 0xd503_245f), "bti c");
+    debug.assert(has_word(b, 0xd503_249f), "bti j");
+    debug.assert(has_word(b, 0xd503_233f), "paciasp");
+    debug.assert(has_word(b, 0xd503_23bf), "autiasp");
+    debug.assert(has_word(b, 0xdac1_43e0), "xpaci x0");
+    debug.assert(has_word(b, 0xd538_1000), "mrs x0, sctlr_el1");
+    debug.assert(has_word(b, 0xd518_1001), "msr sctlr_el1, x1");
+    debug.assert(has_word(b, 0xd53b_4220), "mrs x0, daif");
+    debug.assert(has_word(b, 0xd503_42df), "msr daifset, #2");
+    debug.assert(has_word(b, 0xd503_42ff), "msr daifclr, #2");
+    debug.assert(has_word(b, 0xd500_419f), "msr pan, #1");
+    debug.assert(has_word(b, 0xd500_41bf), "msr spsel, #1");
+    debug.assert(has_word(b, 0xd508_871f), "tlbi vmalle1");
+    debug.assert(has_word(b, 0xd50b_7e21), "dc civac, x1");
+    debug.assert(has_word(b, 0x08df_fc20), "ldarb w0, [x1]");
+    debug.assert(has_word(b, 0x48df_fc20), "ldarh w0, [x1]");
+    debug.assert(has_word(b, 0x089f_fc22), "stlrb w2, [x1]");
+    debug.assert(has_word(b, 0x489f_fc22), "stlrh w2, [x1]");
+    debug.assert(has_word(b, 0x889f_fc22), "stlr w2, [x1]");
+    debug.assert(has_word(b, 0xc89f_fc22), "stlr x2, [x1]");
+}
+
+test fn bti_pac_ret_and_dead_xchg_stlr() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int u 32",
+        "fn @0 k.store(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = intrinsic.atomic_xchg_u32 t1 %0 %1",
+        "  %3 = intrinsic.mmio_read_u32 t1 %0",
+        "  intrinsic.dsb_oshst ()",
+        "  intrinsic.mmio_write_u32 () %0 %3",
+        "  ret %3",
+        "}",
+    ];
+    let m = load_ir(&lines, false);
+    let mut cx = cg.Ctx.new(&m, false, 0);
+    cx.bti = true;
+    cx.pac_ret = true;
+    let c = func.compile(&m, &cx, 0).unwrap();
+    let b = c.code.code.as_slice();
+    debug.assert(has_word(b, 0xd503_245f), "bti c emitted at entry");
+    debug.assert(has_word(b, 0xd503_233f), "paciasp emitted in prologue");
+    debug.assert(has_word(b, 0xd503_23bf), "autiasp emitted in epilogue");
+    debug.assert(has_word(b, 0x889f_fe0f), "dead atomic_xchg_u32 emits stlr w15, [x16]");
+    debug.assert(has_word(b, 0xd503_329f), "dsb oshst emitted");
+}
+
+test fn sysreg_and_imm_validation_rejects_bad_args() {
+    let bad_sys = [
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "fn @0 k.bad() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.mrs_sys_reg t1 57005",
+        "  ret %0",
+        "}",
+    ];
+    let m = load_ir(&bad_sys, false);
+    let cx = cg.Ctx.new(&m, false, 0);
+    debug.assert(func.compile(&m, &cx, 0).is_err(), "disallowed sysreg rejected");
+
+    let bad_daif = [
+        "type t0 int u 32",
+        "fn @0 k.bad() {",
+        "b0():",
+        "  intrinsic.daif_set_mask () 16",
+        "  ret",
+        "}",
+    ];
+    let m2 = load_ir(&bad_daif, false);
+    let cx2 = cg.Ctx.new(&m2, false, 0);
+    debug.assert(func.compile(&m2, &cx2, 0).is_err(), "out-of-range daif mask rejected");
 }

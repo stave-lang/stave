@@ -1203,9 +1203,182 @@ impl asm.Asm {
         return Result.Ok(());
     }
 
-    // `clrex #0` (clears the local exclusive monitor).
     pub fn clrex(&mut self) {
         self.word(0xd503_305f);
+    }
+
+    pub fn hvc(&mut self, imm16: u16) {
+        self.word(0xd400_0002 | ((imm16 as u32) << 5));
+    }
+
+    pub fn smc(&mut self, imm16: u16) {
+        self.word(0xd400_0003 | ((imm16 as u32) << 5));
+    }
+
+    pub fn eret(&mut self) {
+        self.word(0xd69f_03e0);
+    }
+
+    pub fn wfi(&mut self) {
+        self.word(0xd503_207f);
+    }
+
+    pub fn wfe(&mut self) {
+        self.word(0xd503_205f);
+    }
+
+    pub fn sev(&mut self) {
+        self.word(0xd503_209f);
+    }
+
+    pub fn sevl(&mut self) {
+        self.word(0xd503_20bf);
+    }
+
+    pub fn yield_hint(&mut self) {
+        self.word(0xd503_203f);
+    }
+
+    pub fn bti_c(&mut self) {
+        self.word(0xd503_245f);
+    }
+
+    pub fn bti_j(&mut self) {
+        self.word(0xd503_249f);
+    }
+
+    pub fn bti_jc(&mut self) {
+        self.word(0xd503_24df);
+    }
+
+    pub fn paciasp(&mut self) {
+        self.word(0xd503_233f);
+    }
+
+    pub fn autiasp(&mut self) {
+        self.word(0xd503_23bf);
+    }
+
+    pub fn xpaci(&mut self, rd: asm.Reg) -> Result<(), asm.EncError> {
+        let d = zr(rd)?;
+        self.word(0xdac1_43e0 | d);
+        return Result.Ok(());
+    }
+
+    pub fn csdb(&mut self) {
+        self.word(0xd503_229f);
+    }
+
+    pub fn sb(&mut self) {
+        self.word(0xd503_30ff);
+    }
+
+    pub fn ssbb(&mut self) {
+        self.word(0xd503_309f);
+    }
+
+    pub fn pssbb(&mut self) {
+        self.word(0xd503_349f);
+    }
+
+    pub fn clrbhb(&mut self) {
+        self.word(0xd503_22df);
+    }
+
+    pub fn isb(&mut self) {
+        self.word(0xd503_3fdf);
+    }
+
+    pub fn dmb(&mut self, crm: u8) {
+        self.word(0xd503_30bf | (((crm & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn dsb(&mut self, crm: u8) {
+        self.word(0xd503_309f | (((crm & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn mrs_sys(&mut self, reg: u32, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd520_0000 | ((reg & 0xffffu32) << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn msr_sys(&mut self, reg: u32, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd500_0000 | ((reg & 0xffffu32) << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn mrs_daif(&mut self, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd53b_4220 | t);
+        return Result.Ok(());
+    }
+
+    pub fn msr_daifset(&mut self, mask: u8) {
+        self.word(0xd503_40df | (((mask & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn msr_daifclr(&mut self, mask: u8) {
+        self.word(0xd503_40ff | (((mask & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn msr_pan(&mut self, b: u8) {
+        self.word(0xd500_409f | (((b & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn msr_spsel(&mut self, b: u8) {
+        self.word(0xd500_40bf | (((b & 0x0fu8) as u32) << 8));
+    }
+
+    pub fn sys_op(&mut self, op1: u8, crn: u8, crm: u8, op2: u8, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd508_0000 | (((op1 & 7u8) as u32) << 16) | (((crn & 15u8) as u32) << 12) | (((crm & 15u8) as u32) << 8) | (((op2 & 7u8) as u32) << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn ldar_sz(&mut self, sz: MemSize, rt: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        let n = sp(rn)?;
+        self.word((sz.scale() << 30) | 0x08df_fc00 | (n << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn stlr_sz(&mut self, sz: MemSize, rt: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        let n = sp(rn)?;
+        self.word((sz.scale() << 30) | 0x089f_fc00 | (n << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn lse_ldop(&mut self, sz: MemSize, acq: bool, rel: bool, opc: u32, rs: asm.Reg, rt: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        let s = zr(rs)?;
+        let t = zr(rt)?;
+        let n = sp(rn)?;
+        let a: u32 = if acq then 1u32 << 23 else 0u32;
+        let r: u32 = if rel then 1u32 << 22 else 0u32;
+        self.word((sz.scale() << 30) | 0x3820_0000 | a | r | (s << 16) | ((opc & 7u32) << 12) | (n << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn lse_swp(&mut self, sz: MemSize, acq: bool, rel: bool, rs: asm.Reg, rt: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        let s = zr(rs)?;
+        let t = zr(rt)?;
+        let n = sp(rn)?;
+        let a: u32 = if acq then 1u32 << 23 else 0u32;
+        let r: u32 = if rel then 1u32 << 22 else 0u32;
+        self.word((sz.scale() << 30) | 0x3820_8000 | a | r | (s << 16) | (n << 5) | t);
+        return Result.Ok(());
+    }
+
+    pub fn lse_cas(&mut self, sz: MemSize, acq: bool, rel: bool, rs: asm.Reg, rt: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        let s = zr(rs)?;
+        let t = zr(rt)?;
+        let n = sp(rn)?;
+        let a: u32 = if acq then 1u32 << 22 else 0u32;
+        let r: u32 = if rel then 1u32 << 15 else 0u32;
+        self.word((sz.scale() << 30) | 0x08a0_7c00 | a | (s << 16) | r | (n << 5) | t);
+        return Result.Ok(());
     }
 
     // ---- scalar floating point ----

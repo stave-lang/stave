@@ -253,7 +253,6 @@ fn in_table(sg: &sigs.Sigs, c: u32, name: &[u8]) -> bool {
     return is_ity(tab, sg.cx.ty.as_slice()[c as usize], intrinsics.ret_of(r));
 }
 
-// Whether type t is the intrinsic table type w (`known_items.ITY_*` or `intrinsics.ITY_NEVER`).
 fn is_ity(tab: &types.Table, t: u32, w: u8) -> bool {
     if w == intrinsics.ITY_NEVER { return tab.tag_of(t) == types.TK_NEVER; }
     if w == known_items.ITY_USIZE { return is_int(tab, t, 0, types.W_SIZE); }
@@ -261,6 +260,7 @@ fn is_ity(tab: &types.Table, t: u32, w: u8) -> bool {
     if w == known_items.ITY_U32 { return is_int(tab, t, 0, types.W_32); }
     if w == known_items.ITY_U64 { return is_int(tab, t, 0, types.W_64); }
     if w == known_items.ITY_U8 { return is_int(tab, t, 0, types.W_8); }
+    if w == known_items.ITY_U16 { return is_int(tab, t, 0, types.W_16); }
     if w == known_items.ITY_UNIT { return tab.tag_of(t) == types.TK_TUPLE && tab.x(t).len() == 0; }
     if w == known_items.ITY_U32X4 {
         if tab.tag_of(t) != types.TK_TUPLE { return false; }
@@ -275,6 +275,12 @@ fn is_ity(tab: &types.Table, t: u32, w: u8) -> bool {
     if w == known_items.ITY_MUT_PTR_U8 { return tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_8); }
     if w == known_items.ITY_CONST_PTR_U8 { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_8); }
     if w == known_items.ITY_CONST_PTR_USIZE { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_SIZE); }
+    if w == known_items.ITY_MUT_PTR_U16 { return tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_16); }
+    if w == known_items.ITY_CONST_PTR_U16 { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_16); }
+    if w == known_items.ITY_MUT_PTR_U32 { return tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_32); }
+    if w == known_items.ITY_CONST_PTR_U32 { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_32); }
+    if w == known_items.ITY_MUT_PTR_U64 { return tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_64); }
+    if w == known_items.ITY_CONST_PTR_U64 { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_64); }
     return false;
 }
 

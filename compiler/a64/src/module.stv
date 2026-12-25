@@ -130,6 +130,10 @@ pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[
 }
 
 pub fn emit_with_opts(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return emit_with_bare(orig, release, baseline, no_fp, false, false, reserve_slots, img);
+}
+
+pub fn emit_with_bare(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, bti: bool, pac_ret: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_AARCH64 {
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
@@ -245,6 +249,8 @@ pub fn emit_with_opts(orig: &model.Module, release: bool, baseline: u64, no_fp: 
     let mut cx = cg.Ctx.{
         release: release,
         no_fp: no_fp,
+        bti: bti,
+        pac_ret: pac_ret,
         fx: profile.Feats.of(baseline),
         layouts: layouts,
         tys: tys,

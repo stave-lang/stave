@@ -826,6 +826,10 @@ pub struct BareConfig {
     pub phys_addr: u64,
     pub has_fp: bool,
     pub fp: bool,
+    pub has_bti: bool,
+    pub bti: bool,
+    pub has_pac_ret: bool,
+    pub pac_ret: bool,
     pub hal: Option<string.String>,
     pub objects: vec.Vec<string.String>,
 }
@@ -839,6 +843,10 @@ impl BareConfig {
             phys_addr: 0,
             has_fp: false,
             fp: true,
+            has_bti: false,
+            bti: false,
+            has_pac_ret: false,
+            pac_ret: false,
             hal: Option.None,
             objects: vec.Vec::<string.String>.new(),
         };
@@ -969,6 +977,24 @@ pub fn read_bare_config(src: &[u8]) -> BareConfig {
             } else if text.eq_str(raw, "true") {
                 cfg.has_fp = true;
                 cfg.fp = true;
+            }
+        } else if text.eq_str(key, "bti") && kind == V_OTHER && (hi as usize) <= src.len() && lo < hi {
+            let raw = &src[(lo as usize)..(hi as usize)];
+            if text.eq_str(raw, "true") {
+                cfg.has_bti = true;
+                cfg.bti = true;
+            } else if text.eq_str(raw, "false") {
+                cfg.has_bti = true;
+                cfg.bti = false;
+            }
+        } else if text.eq_str(key, "pac_ret") && kind == V_OTHER && (hi as usize) <= src.len() && lo < hi {
+            let raw = &src[(lo as usize)..(hi as usize)];
+            if text.eq_str(raw, "true") {
+                cfg.has_pac_ret = true;
+                cfg.pac_ret = true;
+            } else if text.eq_str(raw, "false") {
+                cfg.has_pac_ret = true;
+                cfg.pac_ret = false;
             }
         } else if text.eq_str(key, "hal") && kind == V_STR {
             cfg.hal = Option.Some(text.string_of(doc.e_str.get_ref(e).as_slice()));

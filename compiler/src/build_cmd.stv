@@ -139,7 +139,7 @@ pub const REPORT_LOOPS: u8 = 1;
 // `stave dup` (`BuildOut.dup`)
 pub const REPORT_DUP: u8 = 2;
 
-const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
+const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--bti] [--pac-ret] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
 const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, unsafe-report, and ir";
@@ -200,6 +200,8 @@ pub struct Cli {
     pub report_all: bool,
     pub min_size: u32,
     pub no_fp: bool,
+    pub bti: bool,
+    pub pac_ret: bool,
     pub hal_package: Option<string.String>,
     pub has_base_addr: bool,
     pub base_addr: u64,
@@ -210,7 +212,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, bti: false, pac_ret: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -387,6 +389,18 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             if inline.is_some() { return Result.Err(string.String.from_str("--no-fp takes no value")); }
             if cli.no_fp { return Result.Err(string.String.from_str("--no-fp given twice")); }
             cli.no_fp = true;
+            continue;
+        }
+        if text.eq_str(fb, "--bti") {
+            if inline.is_some() { return Result.Err(string.String.from_str("--bti takes no value")); }
+            if cli.bti { return Result.Err(string.String.from_str("--bti given twice")); }
+            cli.bti = true;
+            continue;
+        }
+        if text.eq_str(fb, "--pac-ret") {
+            if inline.is_some() { return Result.Err(string.String.from_str("--pac-ret takes no value")); }
+            if cli.pac_ret { return Result.Err(string.String.from_str("--pac-ret given twice")); }
+            cli.pac_ret = true;
             continue;
         }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stave {cmd}` does not take {flag}"); }
@@ -1219,9 +1233,14 @@ fn lower_and_emit(
         let txt = if want_txt then dump_lir.lir_txt(&module, &lo) else vec.Vec::<u8>.new();
         let (why, msg) = if part then partial_refusal(&lo, true) else if want_txt then (lw.U_ERROR, ir_build.verify_why(txt.as_slice())) else (lw.U_ERROR, cg_drops.verify_msg(&mut module));
         if msg.len() > 0 {
-            *lir_state = lw.S_REFUSED;
-            *lir_stage = string.String.from_str(if part then lw.why_stage(why) else lw.VERIFY_STAGE);
-            *lir_msg = msg;
+            if part {
+                *lir_state = lw.S_REFUSED;
+                *lir_stage = string.String.from_str(lw.why_stage(why));
+                *lir_msg = msg;
+            } else {
+                *lir_state = lw.S_INTERNAL;
+                *lir_msg = msg;
+            }
             return;
         }
         if want_txt { *lir_out = Option.Some(txt); }
@@ -1311,6 +1330,8 @@ fn lower_and_emit(
             }
             let bare = ir_build.BareMetalOpts.{
                 no_fp: cli.no_fp || (m_bare.has_fp && !m_bare.fp),
+                bti: cli.bti || (m_bare.has_bti && m_bare.bti),
+                pac_ret: cli.pac_ret || (m_bare.has_pac_ret && m_bare.pac_ret),
                 has_base_addr: cli.has_base_addr || m_bare.has_base_addr,
                 base_addr: if cli.has_base_addr then cli.base_addr else m_bare.base_addr,
                 has_phys_addr: cli.has_phys_addr || m_bare.has_phys_addr,
@@ -2021,7 +2042,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                     Option.None => {}
                 }
                 kn_opt = Option.Some(kn0);
-                if st_fx == effects_ir.ST_INTERNAL {
+                if st_fx == effects_ir.ST_INTERNAL || (st_fx == effects_ir.ST_VERIFY && !err_now && !d.has_errors(d.order(ft.rank.as_slice()).as_slice())) {
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
                 } else if effects_ir.refused(st_fx) && !d.has_errors(d.order(ft.rank.as_slice()).as_slice()) {
@@ -2207,7 +2228,11 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     }
     let t_read = time.now_ns();
     let root_bytes = if cli.raw_root.len() > 0 then cli.raw_root.as_slice() else mem.str_bytes(cli.root.as_str());
-    let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), &lib_target(cli, target));
+    let mut fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), &lib_target(cli, target));
+    match &cli.hal_package {
+        Option.Some(h) => { files.set_hal_package(&mut fl, h.as_bytes()); }
+        Option.None => {}
+    }
     let set = source.read_all(&fl);
     cli.read_ns = time.now_ns() - t_read;
     cli.lib = fl.link & files.LINK_LIB != 0;

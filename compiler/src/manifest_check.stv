@@ -599,7 +599,7 @@ fn targets(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
                         if manifest.parse_u64_addr(raw).is_none() {
                             wrong_type(d, c, out, de, "integer");
                         }
-                    } else if is_none_t && text.eq_str(dk, "fp") {
+                    } else if is_none_t && (text.eq_str(dk, "fp") || text.eq_str(dk, "bti") || text.eq_str(dk, "pac_ret")) {
                         let (lo, hi) = d.value_span(de);
                         let v = src_text(c, lo, hi);
                         if !text.eq_str(v.as_slice(), "true") && !text.eq_str(v.as_slice(), "false") {

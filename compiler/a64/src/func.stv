@@ -828,7 +828,9 @@ fn can_elide_frame(g: &cg.Cg) -> bool {
 
 pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let fi = g.f as usize;
+    if g.bti { g.a.bti_c(); }
     if !g.frameless {
+        if g.pac_ret { g.a.paciasp(); }
         if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
             alt_entry(g)?;
         }
@@ -1063,6 +1065,7 @@ pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     if !g.frameless {
         cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
         cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+        if g.pac_ret { g.a.autiasp(); }
     }
     g.a.ret();
     return Result.Ok(());
