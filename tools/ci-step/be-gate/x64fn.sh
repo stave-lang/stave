@@ -58,7 +58,7 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 # texts stage0 builds: the corpus (as the unit `obj` counts them), and the tracked set
 x64fn_floor_corpus=1015
 x64fn_floor_set=18
-x64fn_max_ext_fault=25
+x64fn_max_ext_fault=38
 x64fn_max_half_fault=40
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"

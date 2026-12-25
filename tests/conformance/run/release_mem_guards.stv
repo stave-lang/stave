@@ -1,0 +1,91 @@
+//~ ARGS --release
+//~ STDOUT release_mem_guards.stdout
+import std.io;
+import std.vec;
+
+view struct Maybe { p: *const u32, on: bool }
+
+fn element(xs: &[u32], i: usize, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for k in 0..n {
+        if i < xs.len() { s = s +% xs[i]; }
+        s = s *% 3 +% k;
+    }
+    return s;
+}
+
+fn pointer(p: *const u32, on: bool, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for k in 0..n {
+        if on { s = s +% unsafe("on says that p is valid") *p; }
+        s = s *% 3 +% k;
+    }
+    return s;
+}
+
+fn field(m: &Maybe, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for k in 0..n {
+        if m.on { s = s +% unsafe("on says that p is valid") *m.p; }
+        s = s *% 3 +% k;
+    }
+    return s;
+}
+
+fn in_vec(v: &vec.Vec<u32>, i: usize, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for k in 0..n {
+        if i < v.len() { s = s +% v[i]; }
+        s = s *% 3 +% k;
+    }
+    return s;
+}
+
+fn first(v: &vec.Vec<vec.Vec<u32>>, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for k in 0..n {
+        if v.len() > 0 && v[0].len() > 1 { s = s +% v[0][1]; }
+        s = s *% 3 +% k;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let f1: fn(&[u32], usize, u32) -> u32 = element;
+    let f2: fn(*const u32, bool, u32) -> u32 = pointer;
+    let f3: fn(&Maybe, u32) -> u32 = field;
+    let f4: fn(&vec.Vec<u32>, usize, u32) -> u32 = in_vec;
+    let f5: fn(&vec.Vec<vec.Vec<u32>>, u32) -> u32 = first;
+    let h1 = f1(&a, 2, 5);
+    let h2 = f1(&a, 0x1000_0000_0000, 5);
+    io.print(f"{h1} {h2}\n");
+    let bad = 8usize as *const u32;
+    let h3 = f2(&a[1] as *const u32, true, 5);
+    let h4 = f2(bad, false, 5);
+    io.print(f"{h3} {h4}\n");
+    let good = Maybe.{ p: &a[3] as *const u32, on: true };
+    let none = Maybe.{ p: bad, on: false };
+    let h5 = f3(&good, 5);
+    let h6 = f3(&none, 5);
+    io.print(f"{h5} {h6}\n");
+    let mut v = vec.Vec::<u32>.new();
+    let h7 = f4(&v, 0, 5);
+    io.print(f"{h7} ");
+    v.push(11);
+    v.push(12);
+    let h8 = f4(&v, 1, 5);
+    let h9 = f4(&v, 0x1000_0000_0000, 5);
+    io.print(f"{h8} {h9}\n");
+    let mut w = vec.Vec::<vec.Vec<u32>>.new();
+    let h10 = f5(&w, 5);
+    io.print(f"{h10} ");
+    w.push(vec.Vec::<u32>.new());
+    let h11 = f5(&w, 5);
+    io.print(f"{h11} ");
+    w[0].push(1);
+    w[0].push(20);
+    let h12 = f5(&w, 5);
+    io.print(f"{h12}\n");
+    return 0;
+}

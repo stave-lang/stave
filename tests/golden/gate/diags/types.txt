@@ -93,6 +93,48 @@ src/sub/child.stv:1:36: error[E1004]: cannot embed `"../../../outside.bin"`: esc
 src/sub/child.stv:4:24: error[E1004]: cannot embed `"../../outside.bin"`: not found
   src/sub/child.stv:4:24: cannot embed this file
   fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+=== conformance/types/ffi_symbols_kinds_pkg
+src/main.stv:5:8: error[E0812]: C symbol `width` is declared with two different signatures
+  src/main.stv:5:8: this signature
+  src/a.stv:2:8: differs from this one
+  fix: declare `width` with one signature everywhere (the one of its C definition)
+src/main.stv:6:8: error[E0812]: C symbol `sign` is declared with two different signatures
+  src/main.stv:6:8: this signature
+  src/a.stv:3:8: differs from this one
+  fix: declare `sign` with one signature everywhere (the one of its C definition)
+src/main.stv:7:8: error[E0812]: C symbol `small_sign` is declared with two different signatures
+  src/main.stv:7:8: this signature
+  src/a.stv:4:8: differs from this one
+  fix: declare `small_sign` with one signature everywhere (the one of its C definition)
+src/main.stv:8:8: error[E0812]: C symbol `float_width` is declared with two different signatures
+  src/main.stv:8:8: this signature
+  src/a.stv:5:8: differs from this one
+  fix: declare `float_width` with one signature everywhere (the one of its C definition)
+src/main.stv:9:8: error[E0812]: C symbol `int_or_float` is declared with two different signatures
+  src/main.stv:9:8: this signature
+  src/a.stv:6:8: differs from this one
+  fix: declare `int_or_float` with one signature everywhere (the one of its C definition)
+src/main.stv:10:8: error[E0812]: C symbol `int_or_pointer` is declared with two different signatures
+  src/main.stv:10:8: this signature
+  src/a.stv:7:8: differs from this one
+  fix: declare `int_or_pointer` with one signature everywhere (the one of its C definition)
+src/main.stv:11:8: error[E0812]: C symbol `bool_or_int` is declared with two different signatures
+  src/main.stv:11:8: this signature
+  src/a.stv:8:8: differs from this one
+  fix: declare `bool_or_int` with one signature everywhere (the one of its C definition)
+src/main.stv:12:8: error[E0812]: C symbol `result_or_none` is declared with two different signatures
+  src/main.stv:12:8: this signature
+  src/a.stv:9:8: differs from this one
+  fix: declare `result_or_none` with one signature everywhere (the one of its C definition)
+src/main.stv:13:8: error[E0812]: C symbol `count` is declared with two different signatures
+  src/main.stv:13:8: this signature
+  src/a.stv:10:8: differs from this one
+  fix: declare `count` with one signature everywhere (the one of its C definition)
+=== conformance/types/ffi_symbols_libraries_pkg
+src/main.stv:6:8: error[E0812]: C symbol `crc32` is imported from two libraries, `libc.so.6` and `libz.so.1`
+  src/main.stv:6:8: from `libc.so.6`
+  src/a.stv:2:8: from `libz.so.1`
+  fix: import `crc32` in modules of one library: `[target.<T>.link]` in `stave.toml` gives each module its library
 === conformance/types/ffi_symbols_pkg
 src/main.stv:8:8: error[E0812]: C symbol `strlen` is declared with two different signatures
   src/main.stv:8:8: this signature

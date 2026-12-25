@@ -67,6 +67,44 @@ pub fn switch_bit(name: &[u8]) -> u8 {
     return 0;
 }
 
+pub struct Links {
+    pub man: vec.Vec<u32>,
+    pub pkg: vec.Vec<u32>,
+    pub on: vec.Vec<bool>,
+    pub module: vec.Vec<string.String>,
+    pub library: vec.Vec<string.String>,
+    pub key_lo: vec.Vec<u32>,
+    pub key_hi: vec.Vec<u32>,
+}
+
+impl Links {
+    fn new() -> Links {
+        return Links.{
+            man: vec.Vec::<u32>.new(),
+            pkg: vec.Vec::<u32>.new(),
+            on: vec.Vec::<bool>.new(),
+            module: vec.Vec::<string.String>.new(),
+            library: vec.Vec::<string.String>.new(),
+            key_lo: vec.Vec::<u32>.new(),
+            key_hi: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.man.len();
+    }
+
+    fn add(&mut self, man: u32, pkg: u32, on: bool, l: &manifest.Link) {
+        self.man.push(man);
+        self.pkg.push(pkg);
+        self.on.push(on);
+        self.module.push(dup(&l.module));
+        self.library.push(dup(&l.library));
+        self.key_lo.push(l.key_lo);
+        self.key_hi.push(l.key_hi);
+    }
+}
+
 // The files of a build in F order.
 pub struct FileList {
     pub package: vec.Vec<string.String>,
@@ -103,6 +141,9 @@ pub struct FileList {
     pub man_gpu: vec.Vec<Option<manifest_check.GpuConfig>>,
     // the E1002 and E1203 rows of the manifests
     pub issues: manifest_check.Issues,
+    pub links: Links,
+    pub link_of_file: vec.Vec<u32>,
+    pub system_library: string.String,
     pub link: u8,
     pub lib_stack: u64,
 }
@@ -135,10 +176,34 @@ impl FileList {
             man_off: moff,
             man_gpu: vec.Vec::<Option<manifest_check.GpuConfig>>.new(),
             issues: manifest_check.Issues.new(),
+            links: Links.new(),
+            link_of_file: vec.Vec::<u32>.new(),
+            system_library: string.String.new(),
             link: LINK_EXE,
             lib_stack: manifest_check.LibConfig.default().stack,
         };
     }
+
+    pub fn library_of(&self, file: u32) -> &[u8] from self {
+        let r = if (file as usize) < self.link_of_file.len() then self.link_of_file.as_slice()[file as usize] else NONE;
+        return if r != NONE then self.links.library.get_ref(r as usize).as_bytes() else self.system_library.as_bytes();
+    }
+
+    pub fn linked_file(&self, r: usize) -> u32 {
+        for f in 0..self.file_pkg.len() {
+            if self.file_pkg.as_slice()[f] == self.links.pkg.as_slice()[r] && names_module(self.links.module.get_ref(r).as_bytes(), self.module.get_ref(f).as_bytes()) { return f as% u32; }
+        }
+        return NONE;
+    }
+}
+
+fn names_module(key: &[u8], path: &[u8]) -> bool {
+    if key.len() != path.len() { return false; }
+    for k in 0..key.len() {
+        let want = if path[k] == SLASH then 46u8 else path[k];
+        if key[k] != want { return false; }
+    }
+    return true;
 }
 
 struct Loader {
@@ -172,6 +237,7 @@ struct Loader {
     name_lo: vec.Vec<u32>,
     name_hi: vec.Vec<u32>,
     iss: manifest_check.Issues,
+    links: Links,
 }
 
 pub fn is_file_bytes(p: &[u8]) -> bool {
@@ -546,6 +612,7 @@ impl Loader {
             name_lo: vec.Vec::<u32>.new(),
             name_hi: vec.Vec::<u32>.new(),
             iss: manifest_check.Issues.new(),
+            links: Links.new(),
         };
     }
 
@@ -599,6 +666,8 @@ impl Loader {
         self.name_lo.push(m.name_lo);
         self.name_hi.push(m.name_hi);
         let mut deps = manifest.effective_deps(&m, t.name.as_str(), t.alias.as_str());
+        let on = manifest.effective_links(&m, t.name.as_str(), t.alias.as_str());
+        for k in 0..on.len() { self.links.add(mi, id, on.as_slice()[k], m.links.get_ref(k)); }
         let name = match mem.replace(&mut m.name, Option.None) {
             Option.Some(n) => n,
             Option.None => match paths.file_name_bytes(dir) {
@@ -798,7 +867,8 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     for p in 0..l.name.len() {
         if !*l.builtin.get_ref(p) { l.bind(p as% u32, "std", s); }
     }
-    let mut out = ordered(&l);
+    let mut out = ordered(&mut l);
+    out.system_library = string.String.from_str(manifest.system_library(t.name.as_bytes()));
     out.link = link;
     out.lib_stack = l.root_lib.stack;
     if root_is_shim {
@@ -823,7 +893,7 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
 
 // The files in F order: packages ranked by (name, directory), files by (package name, path,
 // package rank).
-fn ordered(l: &Loader) -> FileList {
+fn ordered(l: &mut Loader) -> FileList {
     let porder = text.sorted(l.name.len(), fn(a: u32, b: u32) -> bool {
         let (x, y) = (a as usize, b as usize);
         let c = text.cmp(l.name.get_ref(x).as_bytes(), l.name.get_ref(y).as_bytes());
@@ -888,6 +958,15 @@ fn ordered(l: &Loader) -> FileList {
         out.abs_path.push(dup(l.f_abs.get_ref(f)));
         out.raw_abs.push_row(l.f_abs_raw.row(f));
         out.module.push(dup(l.f_mod.get_ref(f)));
+    }
+    out.link_of_file = col.filled(forder.len(), NONE);
+    out.links = mem.replace(&mut l.links, Links.new());
+    for r in 0..out.links.len() {
+        let p = rank.as_slice()[out.links.pkg.as_slice()[r] as usize];
+        out.links.pkg.as_mut_slice()[r] = p;
+        if !out.links.on.as_slice()[r] { continue; }
+        let f = out.linked_file(r);
+        if f != NONE { out.link_of_file.as_mut_slice()[f as usize] = r as% u32; }
     }
     return out;
 }

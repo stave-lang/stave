@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import codec;
+import db.sqlite;
+import zlib;
+
+unsafe("math.h") extern "C" {
+    fn cbrt(x: f64) -> f64 without(alloc, io, lock, block, trap, unsafe);
+}
+
+fn main() -> i32 {
+    let three = cbrt(27.0);
+    return if zlib.empty_sum() == 0 && sqlite.version() > codec.level() && three > 2.0 then 0 else 1;
+}

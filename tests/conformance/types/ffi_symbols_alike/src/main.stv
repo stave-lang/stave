@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+import a;
+import b;
+
+unsafe("unistd.h, stdlib.h, stdio.h; twice as exported by module b") extern "C" {
+    fn write(fd: i32, p: *const u8, n: usize) -> isize;
+    fn exit(code: i32) -> never;
+    fn printf(f: *const u8, ...) -> i32;
+    fn twice(n: u32) -> u32;
+}
+
+fn main() -> i32 {
+    return 0;
+}

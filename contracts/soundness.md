@@ -879,17 +879,22 @@ does not model as borrowed.
 
 ## Memory facts: which accesses a pass may tell apart
 
-**Status.** Planned, but for one use: the removal of checks reads an int field behind a `&`
-param as fixed ("Removed checks", by LB below). No other pass uses a fact of this section, the
-analysis below has no implementation, and none of it has been run against seeded faults. A pass
-that uses it enters opt-passes.md "Memory passes" with its own argument here and with the gates
-named there.
+**Status.** Two uses are built: the removal of checks reads an int field behind a `&` param as
+fixed ("Removed checks", by LB below), and the phase `mem` of release builds reuses, moves, and
+narrows loads (opt-memory.md: uses 1 and 3 below by LB, LC, LR, and O3; LA and LD only behind the
+switch `mem = 2`, which is off; uses 2 and 4 not at all). Its walk is coarser than the analysis
+below: a slot that escapes anywhere has escaped everywhere, a slot whose address is stored or is a
+block argument has escaped, and D5, D7, and D8 end a path instead of following it. One unit test per
+row D1 to D10 and per exception of the protected params fails when the row is dropped. A further
+pass that uses a fact of this section enters opt-passes.md "Memory passes" with its own argument
+here and with the gates named there.
 
 **Assumptions.** The execution has no undefined behaviour, so the facts O1 to O7 of
 borrow-model.md "What a pass may assume" hold, with its terms: a call C of a fn F, a protected
 param `p` (`r` or `w`), its bytes ρ(p). A pass knows the protected params of F from the `prot`
-rows of the IR and from nothing else: not from a type, since the environment param of a closure
-body has a reference type and is not protected. An address is *inside* ρ(p) when it is `p`
+rows of the IR, or, while the IR has none, from the reference type of the param less the four
+exceptions of opt-memory.md "Protected params": a type alone does not do, since the environment
+param of a closure body has a reference type and is not protected. An address is *inside* ρ(p) when it is `p`
 moved by field steps of the pointee's type and by element steps whose index is proved below
 the length `p` had at the entry. Nothing below holds for an access through a word made from
 `p` that is not proved inside ρ(p): it may be to other bytes of the same allocation.

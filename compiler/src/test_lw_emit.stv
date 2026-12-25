@@ -109,6 +109,7 @@ fn finish_header(lo: &lw.Lower, m: &mut model.Module, f: usize, name: &str, para
     m.fn_targ = ragged.Ragged::<u32>.new();
     m.fn_params = ragged.Ragged::<u32>.new();
     m.fn_sym = ragged.Ragged::<u8>.new();
+    m.fn_lib = ragged.Ragged::<u8>.new();
     for k in 0..m.fns() {
         m.fn_inst.push(k as% u32);
         m.fn_inst.end_row();
@@ -117,6 +118,7 @@ fn finish_header(lo: &lw.Lower, m: &mut model.Module, f: usize, name: &str, para
         if k == f { m.fn_params.push_row(params); } else { m.fn_params.end_row(); }
         m.fn_ret.as_mut_slice()[k] = if k == f then ret else NONE;
         m.fn_sym.end_row();
+        m.fn_lib.end_row();
     }
 }
 

@@ -1,0 +1,23 @@
+name = "manifest_link_neg"
+kind = "bin"
+
+[target.x86_64-linux.link]
+zlib = "libz.so.1"
+main = "" #~ ERROR E1002
+archive = "libfoo.a" #~ ERROR E1002
+object = "c/fast.o" #~ ERROR E1002
+number = 3 #~ ERROR E1002
+db.sqlite = "libsqlite3.so.0" #~ ERROR E1002
+plain = "libz.so.1" #~ ERROR E1002
+missing = "libz.so.1" #~ ERROR E1002
+"manifest_link_neg.zlib" = "libz.so.1" #~ ERROR E1002
+
+[target.aarch64-linux.link]
+zlib = "libz.so.1"
+mising = "libz.so.1" #~ ERROR E1002
+
+[target.gpu-sm86.link] #~ ERROR E1002
+zlib = "libz.so.1"
+
+[target.wasm32.link] #~ ERROR E1002
+zlib = "libz.so.1"

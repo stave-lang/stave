@@ -92,10 +92,47 @@ stave.toml:2:8: error[E1002]: `kind` in `stave.toml` must be `"bin"` or `"lib"`,
 stave.toml:6:17: error[E1002]: dependency `gone`: its `path` holds no `stave.toml`
   stave.toml:6:17: no package at this path
   fix: point `path` at a package directory (one with `stave.toml`), relative to this `stave.toml`
-=== conformance/resolve/manifest_link_reserved
-stave.toml:5:22: error[E1002]: unknown key `link` in `stave.toml`
-  stave.toml:5:22: unknown key
-  fix: remove `link`, or correct its spelling
+=== conformance/resolve/manifest_link_broken
+src/main.stv:5:8: error[E0812]: C symbol `_start` is reserved for the compiler
+  src/main.stv:5:8: reserved symbol
+  fix: rename the fn: `_start` and names starting `__stave` are defined by the compiler
+src/zlib.stv:2:16: error[E0004]: unexpected Ident, expected one of: :
+  src/zlib.stv:2:16: unexpected Ident
+  fix: write one of : here, or remove Ident
+=== conformance/resolve/manifest_link_neg
+stave.toml:6:8: error[E1002]: "" in a `link` table is not the name of a shared library
+  stave.toml:6:8: not a shared library
+  fix: write the file name the system loads, such as `"libz.so.1"`; static libraries and object files cannot be linked
+stave.toml:7:11: error[E1002]: "libfoo.a" in a `link` table is not the name of a shared library
+  stave.toml:7:11: not a shared library
+  fix: write the file name the system loads, such as `"libz.so.1"`; static libraries and object files cannot be linked
+stave.toml:8:10: error[E1002]: "c/fast.o" in a `link` table is not the name of a shared library
+  stave.toml:8:10: not a shared library
+  fix: write the file name the system loads, such as `"libz.so.1"`; static libraries and object files cannot be linked
+stave.toml:9:10: error[E1002]: `number` in `stave.toml` must be a string
+  stave.toml:9:10: not a string
+  fix: write the value of `number` as a TOML string
+stave.toml:10:1: error[E1002]: `db` in a `link` table holds a table, not the name of a library
+  stave.toml:10:1: no library name
+  fix: write a module path with a dot as one key, in quotes: `"db.sqlite" = "libsqlite3.so.0"`
+stave.toml:11:1: error[E1002]: `plain` in a `link` table is no module of this package with an `extern "C"` import
+  stave.toml:11:1: no module imports C functions under this path
+  fix: write the path of the module that holds the `extern "C"` block, without the package name: `zlib` for `src/zlib.stv`, `"db.sqlite"` for `src/db/sqlite.stv`
+stave.toml:12:1: error[E1002]: `missing` in a `link` table is no module of this package with an `extern "C"` import
+  stave.toml:12:1: no module imports C functions under this path
+  fix: write the path of the module that holds the `extern "C"` block, without the package name: `zlib` for `src/zlib.stv`, `"db.sqlite"` for `src/db/sqlite.stv`
+stave.toml:13:1: error[E1002]: `manifest_link_neg.zlib` in a `link` table is no module of this package with an `extern "C"` import
+  stave.toml:13:1: no module imports C functions under this path
+  fix: write the path of the module that holds the `extern "C"` block, without the package name: `zlib` for `src/zlib.stv`, `"db.sqlite"` for `src/db/sqlite.stv`
+stave.toml:17:1: error[E1002]: `mising` in a `link` table is no module of this package with an `extern "C"` import
+  stave.toml:17:1: no module imports C functions under this path
+  fix: write the path of the module that holds the `extern "C"` block, without the package name: `zlib` for `src/zlib.stv`, `"db.sqlite"` for `src/db/sqlite.stv`
+stave.toml:19:18: error[E1002]: target `gpu-sm86` has no C libraries
+  stave.toml:19:18: nothing can be linked for this target
+  fix: remove `[target.gpu-sm86.link]`
+stave.toml:22:16: error[E1002]: target `wasm32` has no C libraries
+  stave.toml:22:16: nothing can be linked for this target
+  fix: remove `[target.wasm32.link]`
 === conformance/resolve/manifest_noname
 stave.toml:1:1: error[E1002]: `stave.toml` has no `name`
   stave.toml:1:1: package without a name

@@ -1,0 +1,16 @@
+name = "manifest_link"
+kind = "bin"
+
+[dependencies]
+codec = { path = "codec" }
+
+[target.x86_64-linux.link]
+zlib = "libz.so.1"
+"db.sqlite" = "$ORIGIN/../lib/libsqlite3.so.0"
+main = "libm.so.6"
+
+[target.x86_64-linux-v3.link]
+zlib = "libz-ng.so.2"
+
+[target.aarch64-linux.link]
+zlib = "/opt/zlib/libz.so"

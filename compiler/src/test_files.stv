@@ -6,6 +6,7 @@ import paths;
 import test_kit;
 import text;
 import std.debug;
+import std.idx;
 import std.io;
 import std.mem;
 import std.string;
@@ -448,6 +449,47 @@ fn root_of(dir: &str, manifest: &str, module: &str, asked: u8) -> files.FileList
     io.write_file(f"{src}/{module}.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
     let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: asked };
     return files.discover(dir, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &t);
+}
+
+test fn a_module_takes_c_functions_from_its_own_package_s_library() {
+    let dir = test_kit.scratch_dir("link-tables");
+    let app = "name = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n[target.x86_64-linux.link]\nz = \"libz.so.1\"\n\"db.z\" = \"libdb.so.5\"\ngone = \"libgone.so.1\"\n[target.x86_64-linux-v3.link]\nz = \"libz3.so.1\"\n";
+    let dep = "name = \"dep\"\nkind = \"lib\"\n[target.x86_64-linux.link]\nz = \"libdepz.so.1\"\n";
+    let put = [("app/stave.toml", app), ("app/src/main.stv", "fn main() {}\n"), ("app/src/z.stv", ""), ("app/src/db/z.stv", ""), ("dep/stave.toml", dep), ("dep/src/lib.stv", ""), ("dep/src/z.stv", "")];
+    io.create_dir_all(f"{dir}/app/src/db".as_str()).unwrap();
+    io.create_dir_all(f"{dir}/dep/src".as_str()).unwrap();
+    for k in 0..put.len() {
+        let (p, s) = put[k];
+        io.write_file(f"{dir}/{p}".as_str(), mem.str_bytes(s)).unwrap();
+    }
+    let root = f"{dir}/app";
+    let mut got = string.String.new();
+    let targets = [("x86_64-linux", "x86_64-linux"), ("x86_64-linux-v3", "x86_64-linux"), ("aarch64-linux", "aarch64-linux"), ("wasm32", "wasm32")];
+    let mut gone = 0usize;
+    for k in 0..targets.len() {
+        let (name, alias) = targets[k];
+        let t = files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias), link: files.LINK_EXE };
+        let fl = files.discover(root.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &t);
+        for f in 0..fl.module.len() {
+            let pkg = fl.package.get_ref(f).as_str();
+            if text.eq_str(mem.str_bytes(pkg), "app") || text.eq_str(mem.str_bytes(pkg), "dep") {
+                let module = fl.module.get_ref(f).as_str();
+                let library = text.string_of(fl.library_of(f as% u32));
+                got.push_str(f"{pkg}:{module}={library} ".as_str());
+            }
+        }
+        for r in 0..fl.links.len() {
+            if fl.linked_file(r) == idx.NONE { gone = gone + 1; }
+        }
+        got.push_str("| ");
+    }
+    test_kit.remove_tree(dir.as_str());
+    let x86 = "app:db/z=libdb.so.5 app:main=libc.so.6 app:z=libz.so.1 dep:lib=libc.so.6 dep:z=libdepz.so.1 | ";
+    let v3 = "app:db/z=libdb.so.5 app:main=libc.so.6 app:z=libz3.so.1 dep:lib=libc.so.6 dep:z=libdepz.so.1 | ";
+    let arm = "app:db/z=libc.so.6 app:main=libc.so.6 app:z=libc.so.6 dep:lib=libc.so.6 dep:z=libc.so.6 | ";
+    let wasm = "app:db/z= app:main= app:z= dep:lib= dep:z= | ";
+    debug.assert(text.eq(got.as_bytes(), f"{x86}{v3}{arm}{wasm}".as_bytes()), got.as_str());
+    debug.assert(gone == 4, "one entry of each run names no module");
 }
 
 test fn the_root_package_decides_the_link_mode() {

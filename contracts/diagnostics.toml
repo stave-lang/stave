@@ -2208,8 +2208,8 @@ fix = { description = "remove the `unsafe(\"..\")`" }
 code = "E0812"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol with different signatures (`signature`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
-holes = { name = "name" }
+rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol that C would not call the same way (`signature`: the count of params, `...`, and per param and result an int of another width, or below 64 bits another signedness, a float of another width, or an int, a float, a `bool`, a pointer, and no result against each other; all pointers are alike), two imports of one symbol from different libraries when no export has the name (`two-libraries`: `[target.<T>.link]`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
+holes = { name = "name", library = "source", other = "source" }
 message = "C symbol `{name}` is exported twice"
 labels = [{ at = "primary", text = "second export" }, { at = "first", text = "first export" }]
 fix = { description = "rename one of the `extern \"C\"` fns: C symbols are the fn names, global across the program" }
@@ -2218,6 +2218,11 @@ fix = { description = "rename one of the `extern \"C\"` fns: C symbols are the f
 message = "C symbol `{name}` is declared with two different signatures"
 labels = [{ at = "primary", text = "this signature" }, { at = "first", text = "differs from this one" }]
 fix = { description = "declare `{name}` with one signature everywhere (the one of its C definition)" }
+
+[diag.cases.two-libraries]
+message = "C symbol `{name}` is imported from two libraries, `{library}` and `{other}`"
+labels = [{ at = "primary", text = "from `{library}`" }, { at = "first", text = "from `{other}`" }]
+fix = { description = "import `{name}` in modules of one library: `[target.<T>.link]` in `stave.toml` gives each module its library" }
 
 [diag.cases.reserved]
 message = "C symbol `{name}` is reserved for the compiler"
@@ -2558,7 +2563,7 @@ fix = { description = "run on a `{target}` host, or pass a `--target` this host 
 code = "E1002"
 severity = "error"
 area = "driver"
-rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; in `[lib]`, a `host`, `panic`, or `stack` value the key does not take, or `stderr = true` with `host = \"hooks\"`; a `[run]` table in a library that `stave build` writes for C; located in `stave.toml`"
+rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; in `[lib]`, a `host`, `panic`, or `stack` value the key does not take, or `stderr = true` with `host = \"hooks\"`; a `[run]` table in a library that `stave build` writes for C; in `[target.<T>.link]`, the table for a target without C libraries (`link-target`), a value that names no shared library: empty, with a control character, or ending in `.a`, `.o`, `.lib`, `.obj` (`link-library`), a table where a library name belongs (`link-path`), a key that is no module of the package with an `extern \"C\"` import (`link-module`: checked for every target, not for a module with an error); located in `stave.toml`"
 holes = { key = "source", expected = "text-literal", root = "text-literal" }
 choices = { expected = ["string", "integer", "boolean", "array", "table"], root = ["src/main.stv", "src/lib.stv"] }
 message = "unknown key `{key}` in `stave.toml`"
@@ -2654,6 +2659,26 @@ fix = { description = "remove `[run]`: the stack of a library's calls is `stack`
 message = "`stderr` in `[lib]` needs `host = \"linux\"`"
 labels = [{ at = "primary", text = "a library with `host = \"hooks\"` writes nothing" }]
 fix = { description = "remove `stderr`: the `panic` hook gets the report" }
+
+[diag.cases.link-target]
+message = "target `{key}` has no C libraries"
+labels = [{ at = "primary", text = "nothing can be linked for this target" }]
+fix = { description = "remove `[target.{key}.link]`" }
+
+[diag.cases.link-library]
+message = "{key} in a `link` table is not the name of a shared library"
+labels = [{ at = "primary", text = "not a shared library" }]
+fix = { description = "write the file name the system loads, such as `\"libz.so.1\"`; static libraries and object files cannot be linked" }
+
+[diag.cases.link-path]
+message = "`{key}` in a `link` table holds a table, not the name of a library"
+labels = [{ at = "primary", text = "no library name" }]
+fix = { description = "write a module path with a dot as one key, in quotes: `\"db.sqlite\" = \"libsqlite3.so.0\"`" }
+
+[diag.cases.link-module]
+message = "`{key}` in a `link` table is no module of this package with an `extern \"C\"` import"
+labels = [{ at = "primary", text = "no module imports C functions under this path" }]
+fix = { description = "write the path of the module that holds the `extern \"C\"` block, without the package name: `zlib` for `src/zlib.stv`, `\"db.sqlite\"` for `src/db/sqlite.stv`" }
 
 [[diag]]
 code = "E1003"

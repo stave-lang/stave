@@ -1,0 +1,94 @@
+//~ ARGS --release
+//~ STDOUT release_mem_drop.stdout
+import std.atomic;
+import std.io;
+import std.mem;
+import std.vec;
+
+static LOG: atomic.U64 = atomic.U64.new(0);
+
+struct Note { id: u32, twin: u32 }
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        self.twin = self.twin +% self.id;
+        LOG.store(LOG.load() *% 31 +% (self.twin as u64));
+        self.id = 0;
+    }
+}
+
+struct Two { a: Note, b: Note, n: u32 }
+
+fn overwritten(k: u32) -> u32 {
+    let mut x = Note.{ id: 1, twin: 10 };
+    for i in 0..k {
+        let old = x.id;
+        x = Note.{ id: old +% i, twin: x.twin +% 1 };
+    }
+    return x.id *% 100 +% x.twin;
+}
+
+fn replaced(t: &mut Two, k: u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..k {
+        let old = mem.replace(&mut t.a, Note.{ id: t.b.id +% i, twin: t.n });
+        s = s *% 7 +% old.id +% t.a.id;
+        t.n = t.n +% old.twin;
+        mem.swap(&mut t.a, &mut t.b);
+        s = s +% t.a.id *% 3;
+    }
+    return s;
+}
+
+fn taken(k: u32) -> u32 {
+    let mut o: Option<Note> = Option.Some(Note.{ id: 5, twin: 6 });
+    let mut s: u32 = 0;
+    for i in 0..k {
+        match mem.replace(&mut o, Option.None) {
+            Option.Some(n) => { s = s *% 5 +% n.id +% n.twin; }
+            Option.None => { o = Option.Some(Note.{ id: i, twin: s }); }
+        }
+    }
+    return s;
+}
+
+fn listed(k: u32) -> u32 {
+    let mut v = vec.Vec::<Note>.new();
+    for i in 0..k {
+        v.push(Note.{ id: i, twin: i *% i });
+        if i % 3 == 2 {
+            match v.pop() {
+                Option.Some(n) => { v[0].twin = v[0].twin +% n.twin; }
+                Option.None => {}
+            }
+        }
+    }
+    let mut s: u32 = 0;
+    for i in 0..v.len() { s = s *% 3 +% v[i].twin; }
+    return s;
+}
+
+fn main() -> i32 {
+    let f1: fn(u32) -> u32 = overwritten;
+    let f2: fn(&mut Two, u32) -> u32 = replaced;
+    let f3: fn(u32) -> u32 = taken;
+    let f4: fn(u32) -> u32 = listed;
+    let h1 = f1(6);
+    let h2 = LOG.load();
+    io.print(f"{h1} {h2}\n");
+    {
+        let mut t = Two.{ a: Note.{ id: 1, twin: 2 }, b: Note.{ id: 3, twin: 4 }, n: 5 };
+        let h3 = f2(&mut t, 7);
+        let h4 = LOG.load();
+        io.print(f"{h3} {t.a.id} {t.b.twin} {t.n} {h4}\n");
+    }
+    let h5 = LOG.load();
+    io.print(f"{h5}\n");
+    let h6 = f3(8);
+    let h7 = LOG.load();
+    io.print(f"{h6} {h7}\n");
+    let h8 = f4(10);
+    let h9 = LOG.load();
+    io.print(f"{h8} {h9}\n");
+    return 0;
+}
