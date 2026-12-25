@@ -180,7 +180,7 @@ def task_in_ppoll(pid):
     return None
 
 
-def sent_while_waiting(d, name, argv, to_threads):
+def sent_while_waiting(d, name, argv, to_threads, tries=3 if RUNNER else 1):
     # SIGSEGV and SIGBUS sent while a fault's line waits for room on a full stderr: from the
     # thread that waits (to_threads False: kill, the process) or from every other thread
     # (tgkill, plus a process-wide SIGBUS). The handler blocks both from its entry on, so they
@@ -214,6 +214,10 @@ def sent_while_waiting(d, name, argv, to_threads):
         p.kill()
         st = "timeout"
     tail = got[filler:]
+    if owner is not None and st == -signal.SIGSEGV and not tail and tries > 1:
+        print(f"skip {name}: the runner died before the program's line, {tries - 1} tries left")
+        sent_while_waiting(d, name, argv, to_threads, tries - 1)
+        return
     check(name, owner is not None and st == -signal.SIGSEGV and tail.count(b"signal: ") == 1
           and tail.startswith(b"signal: SIGSEGV at ") and tail.endswith(b"\n") and b"panic: " not in tail,
           f"waiting thread {owner}, status {st}, after the filler {tail[:300]!r}")

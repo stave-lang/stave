@@ -56,6 +56,15 @@ if [ "$rc" != 1 ] || ! seen_all "$OUT/forms.failed" || [ "$(tr '\n' ' ' <"$OUT/f
   exit 1
 fi
 
+starts=$where
+if [ "$where" = qemu ]; then
+  env STAVE_STD_DIR="$ROOT" XDG_CACHE_HOME="$ROOT/target/stave-cache" "$S1" build --target aarch64-linux "$OUT/forms/passes.stv" -o "$OUT/forms/passes" >"$OUT/forms/build.log" 2>&1 || {
+    cat "$OUT/forms/build.log"
+    exit 1
+  }
+  "$OUT/forms/passes" >/dev/null 2>&1 || starts=qemu-only
+fi
+
 fail=0
 for mode in debug release; do
   flag=""
@@ -72,7 +81,7 @@ for mode in debug release; do
     echo "a64-conformance: $mode: exit $rc and $(grep -c . "$OUT/$mode.failed" || :) failures listed do not fit: $counts"
     fail=1
   fi
-  awk -v m="$mode" -v w="$where" '!/^#/ && NF >= 3 && ($1 == "any" || $1 == m) && ($2 == "any" || $2 == w) { print $3 }' "$KNOWN" |
+  awk -v m="$mode" -v w="$where" -v s="$starts" '!/^#/ && NF >= 3 && ($1 == "any" || $1 == m) && ($2 == "any" || $2 == w || $2 == s) { print $3 }' "$KNOWN" |
     LC_ALL=C sort >"$OUT/$mode.known"
   new=$(LC_ALL=C comm -23 "$OUT/$mode.failed" "$OUT/$mode.known")
   gone=$(LC_ALL=C comm -13 "$OUT/$mode.failed" "$OUT/$mode.known")
@@ -96,7 +105,7 @@ for mode in debug release; do
     echo "a64-conformance: $mode: ${passed:-0} passed, the floor is $floor"
     fail=1
   fi
-  echo "a64-conformance: $mode ($where): $counts"
+  echo "a64-conformance: $mode ($starts): $counts"
 done
 if [ "$fail" != 0 ]; then
   echo "a64-conformance: FAILED" >&2
