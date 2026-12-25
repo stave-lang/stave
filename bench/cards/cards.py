@@ -158,7 +158,7 @@ def pick_tracer(target, tracer_opt, work_dir):
         return "qemu", None
     if tracer_opt == "ptrace":
         return "ptrace", build_icount(work_dir, target)
-    if target == host_target() and target == "x86_64-linux":
+    if target == host_target():
         try:
             p = build_icount(work_dir, target)
             return "ptrace", p
@@ -295,11 +295,15 @@ def is_cold_sym(name):
     return ("panic" in low) or ("trap" in low) or ("bounds" in low) or ("overflow" in low) or ("fail" in low) or ("abort" in low) or ("unwrap" in low)
 
 
-def run_and_trace(exe_path, target, tracer_mode, icount_bin, trace_file):
+def run_and_trace(exe_path, target, tracer_mode, icount_bin, trace_file, pin_cpu=None):
     clean_env = {}
     if tracer_mode == "ptrace":
+        cmd = [icount_bin, "-o", str(trace_file)]
+        if pin_cpu is not None:
+            cmd += ["-c", str(pin_cpu)]
+        cmd += ["--", str(exe_path)]
         r = subprocess.run(
-            [icount_bin, "-o", str(trace_file), "--", str(exe_path)],
+            cmd,
             capture_output=True,
             text=True,
             timeout=120,
@@ -530,7 +534,7 @@ def addr2line_map(tool, exe_path, addrs):
     return out
 
 
-def eval_card(card_dir, target, cc_cmd, no_vec, tracer_mode, icount_bin, stave_bin, betool_bin, base_tmp):
+def eval_card(card_dir, target, cc_cmd, no_vec, tracer_mode, icount_bin, stave_bin, betool_bin, base_tmp, pin_cpu=None):
     name = card_dir.name
     with open(card_dir / "card.toml", "rb") as f:
         cfg = tomllib.load(f)
@@ -542,8 +546,8 @@ def eval_card(card_dir, target, cc_cmd, no_vec, tracer_mode, icount_bin, stave_b
         objdump_tool = resolve_tool(target, "objdump")
         stv_elf = build_stave(card_dir, work_dir, target, stave_bin, betool_bin)
         c_elf = build_c(card_dir, work_dir, target, cc_cmd, no_vec)
-        stv_out, stv_total, stv_counts = run_and_trace(stv_elf, target, tracer_mode, icount_bin, work_dir / "stv.trace")
-        c_out, c_total, c_counts = run_and_trace(c_elf, target, tracer_mode, icount_bin, work_dir / "c.trace")
+        stv_out, stv_total, stv_counts = run_and_trace(stv_elf, target, tracer_mode, icount_bin, work_dir / "stv.trace", pin_cpu=pin_cpu)
+        c_out, c_total, c_counts = run_and_trace(c_elf, target, tracer_mode, icount_bin, work_dir / "c.trace", pin_cpu=pin_cpu)
         stv_hot = analyze_hot(target, objdump_tool, nm_tool, stv_elf, stv_counts, ("main.hot", "hot", "card.hot"), is_stave=True)
         c_hot = analyze_hot(target, objdump_tool, nm_tool, c_elf, c_counts, ("hot",), is_stave=False)
         reasons = []
@@ -726,10 +730,12 @@ def main():
             return 0 if res["status"] == "PASS" else 1
 
         cards = load_cards(args.names)
+        allowed_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
         results = []
         if args.jobs <= 1 or len(cards) <= 1:
-            for c in cards:
-                r = eval_card(c, target, cc_cmd, args.no_vec, tracer_mode, icount_bin, stave_bin, betool_bin, base_tmp)
+            for i, c in enumerate(cards):
+                pin_cpu = allowed_cpus[i % len(allowed_cpus)] if allowed_cpus else None
+                r = eval_card(c, target, cc_cmd, args.no_vec, tracer_mode, icount_bin, stave_bin, betool_bin, base_tmp, pin_cpu=pin_cpu)
                 cleanup_dir(r.pop("work_dir", None))
                 r.pop("stave_rows", None)
                 r.pop("c_rows", None)
@@ -739,8 +745,20 @@ def main():
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
                 futs = [
-                    ex.submit(eval_card, c, target, cc_cmd, args.no_vec, tracer_mode, icount_bin, stave_bin, betool_bin, base_tmp)
-                    for c in cards
+                    ex.submit(
+                        eval_card,
+                        c,
+                        target,
+                        cc_cmd,
+                        args.no_vec,
+                        tracer_mode,
+                        icount_bin,
+                        stave_bin,
+                        betool_bin,
+                        base_tmp,
+                        allowed_cpus[i % len(allowed_cpus)] if allowed_cpus else None,
+                    )
+                    for i, c in enumerate(cards)
                 ]
                 for fut in futs:
                     r = fut.result()
