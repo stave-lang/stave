@@ -619,7 +619,17 @@ merge by exact triple and arch table (`x86_64-linux` / `aarch64-linux`), level-s
 precedence. `[run] stack` (default `"8MiB"`, min `"4KiB"`, E1203 otherwise) sets stack size for
 unbounded/cyclic call stacks; a build that writes a C library refuses `[run]` in its root package
 (E1002 `lib-run`). `[lib]` (`host`, `panic`,
-`stderr`, `stack`) describes the C library of a `kind = "lib"` package ([native-lib.md](native-lib.md)). `[target.<T>.link]` is reserved for C-link inputs (E1002 until read).
+`stderr`, `stack`) describes the C library of a `kind = "lib"` package ([native-lib.md](native-lib.md)).
+
+**C libraries**: `[target.<T>.link]` gives a module of the package the shared library its
+`extern "C"` imports come from: `zlib = "libz.so.1"` for `src/zlib.stv`, `"db.sqlite" = ".."` for
+`src/db/sqlite.stv`. The key is the module path without the package name, quoted when it has a dot;
+the value is the name the system's loader gets, unchanged. One module takes C functions from one
+library. A module without an entry takes them from the system library, `libc.so.6` on Linux; so does
+a program without a manifest. The tables merge as `[target.T.dependencies]` do, and each package has
+its own. Only the Linux targets have C libraries. Invalid entries are E1002 `link-*`, and one symbol
+from two libraries is E0812 `two-libraries`. A Linux build of a program that calls an import is
+still refused (exit 2).
 
 ## Bootstrap and pinned seed
 

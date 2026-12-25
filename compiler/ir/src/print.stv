@@ -335,6 +335,11 @@ fn func(m: &model.Module, g: &grammar.Grammar, f: usize, o: &mut vec.Vec<u8>) {
     if flags & model.F_SYMBOL != 0 {
         bytes.push_str(o, " symbol ");
         bytes.quote(o, m.fn_sym.row(f));
+        let library = m.fn_lib.row(f);
+        if library.len() > 0 {
+            bytes.push_str(o, " library ");
+            bytes.quote(o, library);
+        }
     }
     if flags & model.F_VARIADIC != 0 { bytes.push_str(o, " variadic"); }
     if flags & model.F_KNOWN != 0 { bytes.push_str(o, " known"); }

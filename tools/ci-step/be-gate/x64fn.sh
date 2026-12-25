@@ -58,7 +58,7 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 # texts stage0 builds: the corpus (as the unit `obj` counts them), and the tracked set
 x64fn_floor_corpus=1015
 x64fn_floor_set=18
-x64fn_max_ext_fault=25
+x64fn_max_ext_fault=38
 # corpus fns with f16 / bf16 lanes (x86-64 has none: a CHECK-ONLY root builds them only for wasm32)
 x64fn_max_half_fault=32
 x64fn_dir="$OUT/x64fn"

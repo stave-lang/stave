@@ -234,6 +234,7 @@ fn finish_ir(lo: &mut lw.Lower, m_in: model.Module, params: &[u32], ret: u32) ->
     m.fn_targ = ragged.Ragged::<u32>.new();
     m.fn_params = ragged.Ragged::<u32>.new();
     m.fn_sym = ragged.Ragged::<u8>.new();
+    m.fn_lib = ragged.Ragged::<u8>.new();
     let nf = if lo.jobs.rq_kind.len() > m.fns() then lo.jobs.rq_kind.len() else m.fns();
     for fi in 0..nf {
         m.fn_inst.push(fi as% u32);
@@ -242,6 +243,7 @@ fn finish_ir(lo: &mut lw.Lower, m_in: model.Module, params: &[u32], ret: u32) ->
         m.fn_targ.end_row();
         m.fn_params.push_row(params);
         m.fn_sym.end_row();
+        m.fn_lib.end_row();
     }
     if m.fn_ret.len() > 0 { m.fn_ret.as_mut_slice()[0] = ret; }
     return print.print(&m);

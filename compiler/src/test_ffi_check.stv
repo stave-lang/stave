@@ -6,7 +6,6 @@ import diag;
 import diag_tc;
 import dump;
 import ffi_check;
-import files;
 import kinds;
 import sigs;
 import tc_facts;
@@ -32,7 +31,7 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let o = k.run();
     let mut d = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
-    ffi_check.sig_diags(&mut d, &sg, &o.ds, &o.md, files.LINK_EXE, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    ffi_check.sig_diags(&mut d, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));

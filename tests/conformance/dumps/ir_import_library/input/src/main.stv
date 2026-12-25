@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+import zlib;
+
+unsafe("stdlib.h, stdio.h") extern "C" {
+    fn abs(n: i32) -> i32 without(alloc, io, lock, block, unsafe);
+    fn printf(f: *const u8, ...) -> i32;
+}
+
+extern "C" fn exported(x: i32) -> i32 {
+    return abs(x);
+}
+
+fn main() -> i32 {
+    let z = 0u8;
+    let n = unsafe("the format is empty") printf(&z as *const u8, 7u64);
+    return if zlib.empty_sum(&z as *const u8) == 0 then exported(n) else 1;
+}

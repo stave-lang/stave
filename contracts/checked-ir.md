@@ -60,7 +60,7 @@ Spellings, `<x>` a field, `[..]` present only with its datum, `{..}` repeated ze
 | call-graph node | `node <n>[ rec]` |
 | call-graph edge | `edge <from> <to> call\|indirect\|spawn` |
 | fn nodes | `nodes @<inst> <n>{ <n>}` |
-| fn header | `fn @<inst> <path>[<<arg>{,<arg>}>](<t>{, <t>})[ -> t<R>][ needs(<f>{, <f>})][ symbol "<sym>"][ variadic][ known][ altstack][ unbuilt][ site <row>][ {]` |
+| fn header | `fn @<inst> <path>[<<arg>{,<arg>}>](<t>{, <t>})[ -> t<R>][ needs(<f>{, <f>})][ symbol "<sym>"[ library "<name>"]][ variadic][ known][ altstack][ unbuilt][ site <row>][ {]` |
 | block header | `b<N>(<param>{, <param>}):`, a param `%<v>: t<T>` |
 | instruction | `  [%<v> = ]<op> t<T>\|()[ <operand>]..[ !<row>]` |
 | terminator | `  br <target>`, `  cbr <o> <target> <target>`, `  switch <o>{ <int>:<target>} _:<target>`, `  ret[ <o>]`, `  unreachable`; a target `b<N>(<o>{, <o>})` |
@@ -179,6 +179,11 @@ its `checked` body lacks: the bound stays sound when a caller holds a callee's c
   without an operand). A fn that returns a value of the unit type prints `-> t<unit>`.
 - `needs(..)`: the fn's own features ("Types and fntype").
 - `symbol "<sym>"`: the link symbol of an `extern "C"` import or export, unmangled.
+- `library "<name>"`: on an import for a target with C libraries (Linux), the shared library its
+  module takes C functions from, as the loader names it: the module's entry in
+  `[target.<T>.link]`, else the system library `libc.so.6` ([cli.md](cli.md)). Never empty, never on
+  a fn with a body. When a fn with a body has the same symbol, the import is that fn, and no library
+  is needed for it.
 - `variadic`: an `extern "C"` import declared with `...` (`call`, below).
 - `known`: the fn is an instance of the compiler-known item (stave-ir `Known`; intrinsics.md
   "Paths fixed by the compiler") whose path is the fn's path. Stages find known fns by this

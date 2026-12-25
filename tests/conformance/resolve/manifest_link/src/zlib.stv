@@ -1,0 +1,8 @@
+unsafe("zlib.h 1.3") extern "C" {
+    fn crc32(c: u64, p: *const u8, n: u32) -> u64 without(alloc, io, lock, block);
+}
+
+pub fn empty_sum() -> u64 {
+    let b = 0u8;
+    return unsafe("no byte is read") crc32(0, &b as *const u8, 0);
+}

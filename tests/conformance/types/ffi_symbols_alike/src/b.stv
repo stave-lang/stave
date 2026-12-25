@@ -1,0 +1,13 @@
+struct Buf {
+    len: u32,
+}
+
+unsafe("unistd.h, stdlib.h, stdio.h") extern "C" {
+    fn write(fd: i32, p: *mut Buf, n: u64) -> i64;
+    fn exit(code: i32);
+    fn printf(f: *mut Buf, ...) -> i32;
+}
+
+extern "C" fn twice(n: u32) -> u32 {
+    return n * 2;
+}

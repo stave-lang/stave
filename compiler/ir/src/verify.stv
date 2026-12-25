@@ -679,6 +679,7 @@ impl V {
             self.msg = e;
             er.add(errs.K_VERIFY, ln_f[f], 0, self.msg.as_slice());
         }
+        if flags & model.F_BODY != 0 && m.fn_lib.row(f).len() > 0 { er.add_str(errs.K_VERIFY, ln_f[f], 0, "a fn with a body comes from no library"); }
         if kn != NONE && (kn == self.tb.kn_req || kn == self.tb.kn_ens) && fret != NONE {
             let mut e = vec.Vec::<u8>.new();
             e.push(96);
