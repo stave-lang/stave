@@ -296,12 +296,14 @@ def is_cold_sym(name):
 
 
 def run_and_trace(exe_path, target, tracer_mode, icount_bin, trace_file):
+    clean_env = {}
     if tracer_mode == "ptrace":
         r = subprocess.run(
             [icount_bin, "-o", str(trace_file), "--", str(exe_path)],
             capture_output=True,
             text=True,
             timeout=120,
+            env=clean_env,
         )
         if r.returncode != 0:
             raise RuntimeError(f"exec failed ({r.returncode}) for {exe_path}: {r.stderr}")
@@ -316,16 +318,20 @@ def run_and_trace(exe_path, target, tracer_mode, icount_bin, trace_file):
                     pc = int(parts[0], 16)
                     counts[pc] = int(parts[1])
         return r.stdout, total, counts
-    qemu = "qemu-aarch64" if target == "aarch64-linux" else "qemu-x86_64"
+    qemu_name = "qemu-aarch64" if target == "aarch64-linux" else "qemu-x86_64"
+    qemu = shutil.which(qemu_name)
+    if not qemu:
+        raise RuntimeError(f"missing emulator {qemu_name} for {target}")
     with open(trace_file, "wb") as tf:
         r = subprocess.run(
             [qemu, "-one-insn-per-tb", "-d", "exec,nochain", str(exe_path)],
             stdout=subprocess.PIPE,
             stderr=tf,
             timeout=180,
+            env=clean_env,
         )
     if r.returncode != 0:
-        raise RuntimeError(f"{qemu} failed ({r.returncode}) for {exe_path}")
+        raise RuntimeError(f"{qemu_name} failed ({r.returncode}) for {exe_path}")
     counts = {}
     total = 0
     with open(trace_file, "r", encoding="utf-8", errors="replace") as f:
@@ -350,6 +356,47 @@ def analyze_hot(target, objdump_tool, nm_tool, exe_path, counts, hot_names, is_s
                 hot_hit = True
                 break
     ranges = sym_ranges(syms, is_stave, include_main=(not hot_hit))
+    disasm_cache = {}
+
+    def get_disasm(start, end):
+        key = (start, end)
+        if key not in disasm_cache:
+            disasm_cache[key] = parse_disasm(objdump_tool, target, exe_path, start, end)
+        return disasm_cache[key]
+
+    if is_stave and (sym_name is not None or ranges):
+        sym_map = {}
+        for i, (addr, name) in enumerate(syms):
+            end = syms[i + 1][0] if i + 1 < len(syms) else addr + 0x10000
+            if end > addr:
+                sym_map[name] = (addr, end)
+        included = {r[0] for r in ranges}
+        roots = [sym_name] if (hot_hit and sym_name in sym_map) else [r[0] for r in ranges]
+        visited = set(roots)
+        queue = list(roots)
+        while queue:
+            cur = queue.pop()
+            bounds = sym_map.get(cur)
+            if bounds is None:
+                continue
+            s, e = bounds
+            for _, op, ops in get_disasm(s, e):
+                if is_call(target, op):
+                    tgt = branch_target(target, ops, s, e)
+                    if tgt is None:
+                        continue
+                    tsym = addr_to_sym(syms, addrs, tgt)
+                    if not tsym or tsym in visited:
+                        continue
+                    if tsym == "main.main" and hot_hit:
+                        continue
+                    if tsym.startswith("main.") or tsym.startswith("std."):
+                        visited.add(tsym)
+                        queue.append(tsym)
+                        if tsym not in included and tsym in sym_map:
+                            ts, te = sym_map[tsym]
+                            ranges.append((tsym, ts, te))
+                            included.add(tsym)
     if sym_name is None and not ranges:
         return {
             "sym": None,
@@ -363,7 +410,7 @@ def analyze_hot(target, objdump_tool, nm_tool, exe_path, counts, hot_names, is_s
         }
     all_insns = []
     for rname, start, end in ranges:
-        for addr, op, ops in parse_disasm(objdump_tool, target, exe_path, start, end):
+        for addr, op, ops in get_disasm(start, end):
             all_insns.append((addr, op, ops, rname, start, end))
     max_cnt = 0
     for addr, _, _, _, _, _ in all_insns:

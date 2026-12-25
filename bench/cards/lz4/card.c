@@ -21,12 +21,19 @@ static size_t hash4(uint32_t v) {
     return (size_t)((v * 2654435761u) >> 22) & HASH_MASK;
 }
 
+static inline void buf_push(Buf *dst, uint8_t b) {
+    if (dst->len >= dst->cap) {
+        sys_exit(1);
+    }
+    dst->ptr[dst->len++] = b;
+}
+
 static void write_ext_len(Buf *dst, size_t extra) {
     while (extra >= 255u) {
-        dst->ptr[dst->len++] = 255u;
+        buf_push(dst, 255u);
         extra -= 255u;
     }
-    dst->ptr[dst->len++] = (uint8_t)extra;
+    buf_push(dst, (uint8_t)extra);
 }
 
 CARD_HOT static uint64_t hot(const uint8_t *src, size_t n, Buf *dst, uint32_t *table, uint32_t reps) {
@@ -63,16 +70,16 @@ CARD_HOT static uint64_t hot(const uint8_t *src, size_t n, Buf *dst, uint32_t *t
             size_t lit_tok = lit_len < 15u ? lit_len : 15u;
             size_t m_extra = mlen - MIN_MATCH;
             size_t m_tok = m_extra < 15u ? m_extra : 15u;
-            dst->ptr[dst->len++] = (uint8_t)((lit_tok << 4) | m_tok);
+            buf_push(dst, (uint8_t)((lit_tok << 4) | m_tok));
             if (lit_len >= 15u) {
                 write_ext_len(dst, lit_len - 15u);
             }
             for (size_t k = 0; k < lit_len; k++) {
-                dst->ptr[dst->len++] = src[anchor + k];
+                buf_push(dst, src[anchor + k]);
             }
             size_t off = ip - ref_pos;
-            dst->ptr[dst->len++] = (uint8_t)off;
-            dst->ptr[dst->len++] = (uint8_t)(off >> 8);
+            buf_push(dst, (uint8_t)off);
+            buf_push(dst, (uint8_t)(off >> 8));
             if (m_extra >= 15u) {
                 write_ext_len(dst, m_extra - 15u);
             }
@@ -81,12 +88,12 @@ CARD_HOT static uint64_t hot(const uint8_t *src, size_t n, Buf *dst, uint32_t *t
         }
         size_t rem = n - anchor;
         size_t r_tok = rem < 15u ? rem : 15u;
-        dst->ptr[dst->len++] = (uint8_t)(r_tok << 4);
+        buf_push(dst, (uint8_t)(r_tok << 4));
         if (rem >= 15u) {
             write_ext_len(dst, rem - 15u);
         }
         for (size_t k = 0; k < rem; k++) {
-            dst->ptr[dst->len++] = src[anchor + k];
+            buf_push(dst, src[anchor + k]);
         }
         for (size_t i = 0; i < dst->len; i++) {
             h = (h ^ (uint64_t)dst->ptr[i]) * 1099511628211ull;
