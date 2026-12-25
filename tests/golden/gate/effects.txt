@@ -155,6 +155,13 @@ src/main.stv: main.main: none
 === conformance/dumps/ir_if_stmt/input exit 0
 src/main.stv: main.clamp: trap
 src/main.stv: main.main: trap
+=== conformance/dumps/ir_import_library/input exit 0
+src/main.stv: main.abs: trap rec
+src/main.stv: main.printf: alloc trap rec lock unsafe io block
+src/main.stv: main.exported: trap rec
+src/main.stv: main.main: alloc trap rec lock unsafe io block
+src/zlib.stv: zlib.crc32: trap rec
+src/zlib.stv: zlib.empty_sum: trap rec
 === conformance/dumps/ir_loop/input exit 0
 src/main.stv: main.first_pow: trap
 src/main.stv: main.main: trap
@@ -306,7 +313,18 @@ src/lib.stv: lib.triple_works: trap
 -- codes: E1002
 === conformance/resolve/manifest_kind exit 1
 -- codes: E1002
-=== conformance/resolve/manifest_link_reserved exit 1
+=== conformance/resolve/manifest_link exit 0
+codec/src/lib.stv: codec.ZSTD_minCLevel: trap rec
+codec/src/lib.stv: codec.level: trap rec
+src/db/sqlite.stv: db.sqlite.sqlite3_libversion_number: trap rec
+src/db/sqlite.stv: db.sqlite.version: trap rec
+src/main.stv: main.cbrt: rec
+src/main.stv: main.main: trap rec unsafe
+src/zlib.stv: zlib.crc32: trap rec unsafe
+src/zlib.stv: zlib.empty_sum: trap rec unsafe
+=== conformance/resolve/manifest_link_broken exit 1
+-- codes: E0004 E0812
+=== conformance/resolve/manifest_link_neg exit 1
 -- codes: E1002
 === conformance/resolve/manifest_noname exit 1
 -- codes: E1002
@@ -569,6 +587,13 @@ dep/src/lib.stv: dep.call: none
 -- codes: E0107
 === conformance/types/embed_bytes_neg_pkg exit 1
 -- codes: E1004
+=== conformance/types/ffi_symbols_alike exit 0
+src/b.stv: b.twice: trap
+src/main.stv: main.main: none
+=== conformance/types/ffi_symbols_kinds_pkg exit 1
+-- codes: E0812
+=== conformance/types/ffi_symbols_libraries_pkg exit 1
+-- codes: E0812
 === conformance/types/ffi_symbols_ok exit 0
 src/b.stv: b.strlen: alloc trap rec lock unsafe io block
 src/b.stv: b.len_of: alloc trap rec lock unsafe io block

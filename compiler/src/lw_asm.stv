@@ -712,11 +712,12 @@ impl lw.Lower {
         }
         if rf != NONE { self.site_consts(m, f as usize, fs, i); }
         let mut sym = vec.Vec::<u8>.new();
-        let (flags, kn) = if own then self.own_flags(x, j, &mut sym) else (0u8, NONE);
+        let mut library = vec.Vec::<u8>.new();
+        let (flags, kn) = if own then self.own_flags(x, j, &mut sym, &mut library) else (0u8, NONE);
         o.fn_inst.push(fs.rank.as_slice()[i]);
         if !own { o.fn_inst.push(k); }
         o.fn_inst.end_row();
-        fn_row(m, o, a, j, own, ps.as_slice(), a.final_ty(ret), sym.as_slice(), flags, kn, fs.name.as_slice()[i], rf);
+        fn_row(m, o, a, j, own, ps.as_slice(), a.final_ty(ret), sym.as_slice(), library.as_slice(), flags, kn, fs.name.as_slice()[i], rf);
         self.jobs.m_job.push(j as% u32);
         self.jobs.m_fo.push(f);
     }
@@ -732,10 +733,7 @@ impl lw.Lower {
         }
     }
 
-    // The flags of job j's own fn, its symbol into sym, its row of the known items (NONE):
-    // an `extern "C"` import or export, variadic, known (an alt-stack report), not built by the
-    // target.
-    fn own_flags(&mut self, x: &lw.In, j: usize, sym: &mut vec.Vec<u8>) -> (u8, u32) {
+    fn own_flags(&mut self, x: &lw.In, j: usize, sym: &mut vec.Vec<u8>, library: &mut vec.Vec<u8>) -> (u8, u32) {
         let mut flags: u8 = 0;
         if self.jobs.unbuilt.as_slice()[j] { flags = flags | model.F_UNBUILT; }
         if self.jobs.kind.as_slice()[j] != lw_job_st.J_INST { return (flags, NONE); }
@@ -745,6 +743,7 @@ impl lw.Lower {
         if df & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) != 0 && sf & sigs.SF_ABI_C != 0 {
             flags = flags | model.F_SYMBOL;
             sym.extend_from_slice(x.nm.tab.text(x.ds.name.as_slice()[d] as usize));
+            if df & decls.F_EXTERN_IMPORT != 0 { library.extend_from_slice(x.fl.library_of(x.md.mod_file.as_slice()[x.ds.module.as_slice()[d] as usize])); }
         }
         if sf & sigs.SF_VARIADIC != 0 { flags = flags | model.F_VARIADIC; }
         let kn0 = x.kn.row_of(d as% u32);
@@ -788,7 +787,7 @@ impl lw.Lower {
 
 // Appends the fn row (after its `fn_inst` row) of job j to o: its own fn (with the job's
 // generic arguments) or a closure body; rf the raw fn with its body (NONE: none).
-fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bool, ps: &[u32], ret: u32, sym: &[u8], flags: u8, kn: u32, site: u32, rf: u32) {
+fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bool, ps: &[u32], ret: u32, sym: &[u8], library: &[u8], flags: u8, kn: u32, site: u32, rf: u32) {
     o.fn_path.push_row(a.path.row(j));
     if own {
         for q in a.ta_lo.as_slice()[j] as usize..a.ta_lo.as_slice()[j + 1] as usize {
@@ -807,7 +806,7 @@ fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bo
     o.fn_ret.push(ret);
     o.fn_feat.push(a.feat.as_slice()[j]);
     o.fn_sym.push_row(sym);
-    o.fn_lib.end_row();
+    o.fn_lib.push_row(library);
     o.fn_known.push(kn);
     o.fn_site.push(site);
     o.fn_claim_lo.push(m.claim_kind.len() as% u32);

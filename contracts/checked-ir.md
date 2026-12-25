@@ -179,8 +179,11 @@ its `checked` body lacks: the bound stays sound when a caller holds a callee's c
   without an operand). A fn that returns a value of the unit type prints `-> t<unit>`.
 - `needs(..)`: the fn's own features ("Types and fntype").
 - `symbol "<sym>"`: the link symbol of an `extern "C"` import or export, unmangled.
-- `library "<name>"`: on an import, the shared library it comes from, as the loader names it. Never
-  empty, never on a fn with a body.
+- `library "<name>"`: on an import for a target with C libraries (Linux), the shared library its
+  module takes C functions from, as the loader names it: the module's entry in
+  `[target.<T>.link]`, else the system library `libc.so.6` ([cli.md](cli.md)). Never empty, never on
+  a fn with a body. When a fn with a body has the same symbol, the import is that fn, and no library
+  is needed for it.
 - `variadic`: an `extern "C"` import declared with `...` (`call`, below).
 - `known`: the fn is an instance of the compiler-known item (stave-ir `Known`; intrinsics.md
   "Paths fixed by the compiler") whose path is the fn's path. Stages find known fns by this
