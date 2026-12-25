@@ -128,6 +128,24 @@ b0(%0: t0, %1: t0):
 }
 """
 
+FIXTURE_IR_DYN_LOOP = """stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 64
+type t1 bool
+fn @0 main.p_0(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t1 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = add.wrap t0 %2 %1
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+"""
+
 
 class TestNet(unittest.TestCase):
     def test_determinism_all_kinds(self):
@@ -202,6 +220,52 @@ class TestNet(unittest.TestCase):
         self.assertEqual(randprog.compare_opt_results(ok1, t1, 1)["type"], "ok_vs_trap")
         self.assertEqual(randprog.compare_opt_results(t1, ok1, 1)["type"], "trap_vs_ok")
 
+        ok_two_bad = {"status": "ok", "rc": 0, "digests": {0: 888, 1: 222, 2: 999}}
+        ok_three = {"status": "ok", "rc": 0, "digests": {0: 111, 1: 222, 2: 333}}
+        self.assertEqual(randprog.find_opt_diff_indices(ok_three, ok_three, 3), [])
+        self.assertEqual(randprog.find_opt_diff_indices(ok_three, ok_two_bad, 3), [0, 2])
+        self.assertIsNone(randprog.find_opt_diff_indices(ok_three, t1, 3))
+        self.assertIsNone(randprog.find_opt_diff_indices(t1, ok_three, 3))
+
+    def test_opt_switch_batch_reports_all_failing_seeds(self):
+        import tempfile
+
+        class FakeRunner:
+            def __init__(self):
+                self.single_calls = 0
+
+            def run_leg(self, leg, npath, sdir, tag):
+                if sdir.endswith("_3"):
+                    return {"status": "ok", "rc": 0, "digests": {0: 10, 1: 20, 2: 30}}
+                seed = int(os.path.basename(sdir).split("_")[1])
+                return {"status": "ok", "rc": 0, "digests": {0: seed}}
+
+            def dump_release_ir(self, npath, sdir, tag):
+                return os.path.join(sdir, f"{tag}.ir"), None
+
+            def run_ir_opt(self, ir_path, cfg):
+                return os.path.basename(ir_path), None
+
+            def emit_link_run_ir(self, opt_text, sdir, tag):
+                if opt_text.startswith("b"):
+                    return {"status": "ok", "rc": 0, "digests": {0: 99, 1: 20, 2: 88}}
+                self.single_calls += 1
+                seed = int(os.path.basename(sdir).split("_")[1])
+                if seed in (100, 102):
+                    return {"status": "ok", "rc": 0, "digests": {0: seed + 1}}
+                return {"status": "ok", "rc": 0, "digests": {0: seed}}
+
+        runner = FakeRunner()
+        with tempfile.TemporaryDirectory() as td:
+            res = randprog.eval_opt_switch_batch(
+                runner, [100, 101, 102], "int_edges", ["debug", "opt-full"], td
+            )
+        self.assertEqual([r["seed"] for r in res], [100, 101, 102])
+        self.assertEqual(len(res[0]["diffs"]), 1)
+        self.assertEqual(len(res[1]["diffs"]), 0)
+        self.assertEqual(len(res[2]["diffs"]), 1)
+        self.assertEqual(runner.single_calls, 2)
+
     def test_plant_faults_inventory(self):
         self.assertEqual(len(plant_faults.FAULTS), 15)
         counts = {}
@@ -263,6 +327,11 @@ class TestNet(unittest.TestCase):
         out_lp, ch = plant_faults.apply_fault(FIXTURE_IR_MEM, "loops_drop_last_iter")
         self.assertTrue(ch)
         self.assertIn("lt t4 %7 7", out_lp)
+
+        out_dyn_lp, ch = plant_faults.apply_fault(FIXTURE_IR_DYN_LOOP, "loops_drop_last_iter")
+        self.assertTrue(ch)
+        self.assertIn("= sub.sat t0 %0 1", out_dyn_lp)
+        self.assertNotIn("sub.wrap", out_dyn_lp)
 
         out_mb, ch = plant_faults.apply_fault(FIXTURE_IR_MULTI_BACK, "loops_bad_ind_step")
         self.assertTrue(ch)

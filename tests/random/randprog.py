@@ -3420,6 +3420,20 @@ def compare_opt_results(ref_res, got_res, count):
     return {"type": f"{rst}_vs_{gst}", "index": 0 if count == 1 else None, "ref": format_result(ref_res), "leg": format_result(got_res)}
 
 
+def find_opt_diff_indices(ref_res, got_res, count):
+    if ref_res["status"] == "ok" and got_res["status"] == "ok":
+        return [
+            i for i in range(count)
+            if ref_res["digests"].get(i) != got_res["digests"].get(i)
+        ]
+    d = compare_opt_results(ref_res, got_res, count)
+    if d is None:
+        return []
+    if d["index"] is None:
+        return None
+    return [d["index"]]
+
+
 def resolve_opt_configs(runner, raw_configs):
     all_valid = set(DEFAULT_OPT_CONFIGS) | {"opt-all-off"} | {f"opt-no-{p}" for p in OPT_PHASE_SWITCHES}
     if raw_configs:
@@ -3538,12 +3552,12 @@ def eval_opt_switch_batch(runner, seeds, kind, opt_configs, work_dir, plant_faul
                             if pf is not None and cfg == "opt-full":
                                 opt_text, _ = pf.apply_fault(opt_text, plant_fault)
                             got_res = runner.emit_link_run_ir(opt_text, bdir, cfg.replace("-", "_"))
-                        d = compare_opt_results(ref_res, got_res, len(seeds))
-                        if d is not None:
-                            if d["index"] is not None:
-                                suspect_indices.add(d["index"])
-                            else:
-                                need_full_fallback = True
+                        diff_indices = find_opt_diff_indices(ref_res, got_res, len(seeds))
+                        if diff_indices is None:
+                            need_full_fallback = True
+                            break
+                        if diff_indices:
+                            suspect_indices.update(diff_indices)
     finally:
         shutil.rmtree(bdir, ignore_errors=True)
     if need_full_fallback:

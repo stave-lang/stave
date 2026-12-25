@@ -495,7 +495,7 @@ def fault_loops_drop_last_iter(fn_lines, ints, refs):
                     tmp = "%999999"
                     out = list(fn_lines)
                     out[li] = f"{dm.group(1)}{dm.group(2)} = lt {dm.group(4)} {args[0]} {tmp}"
-                    out.insert(li, f"  {tmp} = sub.wrap {bt} {args[1]} 1")
+                    out.insert(li, f"  {tmp} = sub.sat {bt} {args[1]} 1")
                     return renumber_fn_values(out), True
             if op == "le" and (args[0] in pnames or args[1] in pnames):
                 out = list(fn_lines)
