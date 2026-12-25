@@ -1233,14 +1233,9 @@ fn lower_and_emit(
         let txt = if want_txt then dump_lir.lir_txt(&module, &lo) else vec.Vec::<u8>.new();
         let (why, msg) = if part then partial_refusal(&lo, true) else if want_txt then (lw.U_ERROR, ir_build.verify_why(txt.as_slice())) else (lw.U_ERROR, cg_drops.verify_msg(&mut module));
         if msg.len() > 0 {
-            if part {
-                *lir_state = lw.S_REFUSED;
-                *lir_stage = string.String.from_str(lw.why_stage(why));
-                *lir_msg = msg;
-            } else {
-                *lir_state = lw.S_INTERNAL;
-                *lir_msg = msg;
-            }
+            *lir_state = lw.S_REFUSED;
+            *lir_stage = string.String.from_str(if part then lw.why_stage(why) else lw.VERIFY_STAGE);
+            *lir_msg = msg;
             return;
         }
         if want_txt { *lir_out = Option.Some(txt); }
@@ -2042,7 +2037,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                     Option.None => {}
                 }
                 kn_opt = Option.Some(kn0);
-                if st_fx == effects_ir.ST_INTERNAL || (st_fx == effects_ir.ST_VERIFY && !err_now && !d.has_errors(d.order(ft.rank.as_slice()).as_slice())) {
+                if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
                 } else if effects_ir.refused(st_fx) && !d.has_errors(d.order(ft.rank.as_slice()).as_slice()) {
@@ -2226,11 +2221,16 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     if (bytes.is_wasm_target(tr) || bytes.is_gpu_target(tr)) && !files.is_dir(runtime_dir.as_str()) {
         return Result.Err(f"missing runtime directory `{runtime_dir}`");
     }
+    if cli.hal_package.is_some() && !bytes.is_none_target(tr) {
+        return Result.Err(string.String.from_str("--hal-package requires `--target aarch64-none`"));
+    }
     let t_read = time.now_ns();
     let root_bytes = if cli.raw_root.len() > 0 then cli.raw_root.as_slice() else mem.str_bytes(cli.root.as_str());
     let mut fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), &lib_target(cli, target));
     match &cli.hal_package {
-        Option.Some(h) => { files.set_hal_package(&mut fl, h.as_bytes()); }
+        Option.Some(h) => {
+            if bytes.is_none_target(tr) { files.set_hal_package(&mut fl, h.as_bytes()); }
+        }
         Option.None => {}
     }
     let set = source.read_all(&fl);

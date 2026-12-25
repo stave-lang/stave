@@ -2691,6 +2691,40 @@ missing_field_unbound_neg.stv:9:14: error[E0208]: missing field `xs` in a litera
 missing_field_unbound_neg.stv:10:23: error[E0208]: missing field `xs` in a literal of `A<u8, 2>`
   missing_field_unbound_neg.stv:10:23: `xs` not given
   fix: give every field: `xs: <value>`
+=== conformance/types/must_consume.stv
+must_consume.stv:19:9: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:19:9: scope ends here
+  must_consume.stv:19:27: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:40:1: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:40:1: scope ends here
+  must_consume.stv:39:13: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:44:24: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:44:24: scope ends here
+  must_consume.stv:43:13: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:52:1: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:52:1: scope ends here
+  must_consume.stv:50:13: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:56:5: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:56:5: scope ends here
+  must_consume.stv:55:17: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:65:1: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:65:1: scope ends here
+  must_consume.stv:61:13: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:70:9: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:70:9: scope ends here
+  must_consume.stv:69:17: `b` created here
+  fix: consume `b` by value before the end of the scope
+must_consume.stv:76:15: error[E0201]: mismatched types: expected `DmaBuf<u8, 2>`, found `DmaBuf<u8, 1>`
+  must_consume.stv:76:15: this is `DmaBuf<u8, 1>`
+  must_consume.stv:24:17: `DmaBuf<u8, 2>` required by this
+  fix: write a value of type `DmaBuf<u8, 2>` here, or change what requires `DmaBuf<u8, 2>`
+  help: `main.take_dom2` is declared `fn take_dom2(b: DmaBuf<u8, 2u32>)`
 === conformance/types/neg_alias_adt_bounds.stv
 neg_alias_adt_bounds.stv:52:8: error[E0105]: duplicate declaration of `clash` in `main.P`
   neg_alias_adt_bounds.stv:52:8: `clash` declared again here

@@ -148,3 +148,7 @@ Under `[target.aarch64-none]` in `stave.toml` or on the CLI (`stave build` / `st
 | PAC keys | `APDBKeyHi_EL1` | `(3, 0, 2, 2, 3)` | `0xc113` |
 | PAC keys | `APGAKeyLo_EL1` | `(3, 0, 2, 3, 0)` | `0xc118` |
 | PAC keys | `APGAKeyHi_EL1` | `(3, 0, 2, 3, 1)` | `0xc119` |
+
+## Device Registers and Shared Memory in the HAL
+
+In the HAL package (and freestanding kernel code), device registers and memory shared with interrupts or other cores must be accessed through `mmio_read_*` / `mmio_write_*`, `read_once_*` / `write_once_*`, or atomic intrinsics (`ldar_*`, `stlr_*`, `atomic_*`, `lse_*`), never through plain pointer loads or stores (which the release memory phase may reuse, hoist out of polling loops, or eliminate).

@@ -15,6 +15,10 @@ impl<T, const DOM: u32> DmaBuf<T, DOM> {
         let _ = self.ptr;
         let _ = self.len;
     }
+
+    pub fn bad_assoc_drop(b: DmaBuf<T, DOM>) { //~ ERROR E1104
+        let _ = b;
+    }
 }
 
 fn take_dom2(b: DmaBuf<u8, 2u32>) {

@@ -830,10 +830,10 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let fi = g.f as usize;
     if g.bti { g.a.bti_c(); }
     if !g.frameless {
-        if g.pac_ret { g.a.paciasp(); }
         if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
             alt_entry(g)?;
         }
+        if g.pac_ret { g.a.paciasp(); }
         cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
         cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
     }

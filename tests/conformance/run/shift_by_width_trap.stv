@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at shift_by_width_trap.stv:5:41 in main.sh (thread 0)"
+import std.io;
+
+fn sh(x: u32, n: u32) -> u32 { return x << (n & 32); }
+
+fn main() -> i32 {
+    let a = sh(1, 31);
+    io.print(f"{a}\n");
+    let b = sh(1, 32);
+    io.print(f"{b}\n");
+    return 0;
+}

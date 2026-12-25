@@ -3192,6 +3192,8 @@ vec_index_fact_neg.stv: main.main: none
 === conformance/effects/vec_index_fact_ok.stv exit 0
 vec_index_fact_ok.stv: main.total: none
 vec_index_fact_ok.stv: main.main: none
+=== conformance/kinds/must_consume_conflict.stv exit 1
+-- codes: E0416
 === conformance/langmd/block_0.stv exit 0
 block_0.stv: main.Shape.area: none
 block_0.stv: main.Counter.bump: none
@@ -3240,6 +3242,12 @@ generics_self.stv: main.Wrap.new<Tri>: none
 generics_self.stv: main.Wrap.count<Tri>: none
 generics_self.stv: main.sum<2>: trap
 generics_self.stv: main.main: trap
+=== conformance/resolve/match_const_shadow.stv exit 0
+match_const_shadow.stv: main.classify: none
+match_const_shadow.stv: main.classify_static: none
+match_const_shadow.stv: main.shadowed_by_param: none
+match_const_shadow.stv: main.let_ok: none
+match_const_shadow.stv: main.main: none
 === conformance/resolve/pattern_step_after_value.stv exit 1
 -- codes: E0101 E0908
 === conformance/resolve/pattern_step_after_value_build.stv exit 1
@@ -6659,6 +6667,9 @@ for_generic_kinds.stv: main.in_closure<[u64; 2]>.0: trap
 for_generic_kinds.stv: main.elems<u64>: trap
 for_generic_kinds.stv: main.S.run<[u64; 2]>: trap
 for_generic_kinds.stv: main.main: alloc trap io block
+=== conformance/run/for_inclusive_one.stv exit 0
+for_inclusive_one.stv: main.s: trap
+for_inclusive_one.stv: main.main: alloc trap io block
 === conformance/run/for_iter_drop.stv exit 0
 for_iter_drop.stv: main.It.next: trap
 for_iter_drop.stv: main.It.drop: alloc trap io block
@@ -6828,6 +6839,9 @@ lock_pair_guards.stv: main.order: trap lock
 lock_pair_guards.stv: main.main: trap lock
 === conformance/run/lock_pair_same.stv exit 0
 lock_pair_same.stv: main.main: trap lock
+=== conformance/run/match_signed_many.stv exit 0
+match_signed_many.stv: main.pick: none
+match_signed_many.stv: main.main: alloc trap io block
 === conformance/run/mem_forget.stv exit 0
 mem_forget.stv: main.Loud.drop: alloc trap io block
 mem_forget.stv: main.main: alloc trap io block
@@ -7044,6 +7058,11 @@ opt_index_past_length_loop.stv: main.main: trap io block
 === conformance/run/opt_index_past_length_untaken.stv exit 0
 opt_index_past_length_untaken.stv: main.at: trap
 opt_index_past_length_untaken.stv: main.main: alloc trap io block
+=== conformance/run/or_pattern_two_payloads.stv exit 0
+or_pattern_two_payloads.stv: main.Loud.drop: alloc trap io block
+or_pattern_two_payloads.stv: main.mk: alloc trap io block
+or_pattern_two_payloads.stv: main.f: alloc trap io block
+or_pattern_two_payloads.stv: main.main: alloc trap io block
 === conformance/run/orpat_arms.stv exit 0
 orpat_arms.stv: main.prec: trap
 orpat_arms.stv: main.class: none
@@ -7252,6 +7271,9 @@ release_float_folds.stv: main.main: alloc trap io block
 release_mask_across_call_v4.stv: main.h: trap rec
 release_mask_across_call_v4.stv: main.mk: trap rec
 release_mask_across_call_v4.stv: main.main: alloc trap rec io block
+=== conformance/run/release_match_signed_many.stv exit 0
+release_match_signed_many.stv: main.pick: none
+release_match_signed_many.stv: main.main: alloc trap io block
 === conformance/run/release_mem_casts.stv exit 0
 release_mem_casts.stv: main.bytes_of_a_word: trap unsafe
 release_mem_casts.stv: main.word_of_a_pair: trap unsafe
@@ -7374,6 +7396,34 @@ release_mul_pow2_bound_trap.stv: main.main: alloc trap
 release_mul_pow2_trap.stv: main.load: alloc trap
 release_mul_pow2_trap.stv: main.scale: trap
 release_mul_pow2_trap.stv: main.main: alloc trap
+=== conformance/run/release_scalar_shapes.stv exit 0
+release_scalar_shapes.stv: main.shape: none
+release_scalar_shapes.stv: main.area: none
+release_scalar_shapes.stv: main.order<i32>: trap
+release_scalar_shapes.stv: main.order<i8>: trap
+release_scalar_shapes.stv: main.order<u32>: trap
+release_scalar_shapes.stv: main.order<u8>: trap
+release_scalar_shapes.stv: main.twice: none
+release_scalar_shapes.stv: main.floats: none
+release_scalar_shapes.stv: main.zero: none
+release_scalar_shapes.stv: main.both: none
+release_scalar_shapes.stv: main.state: trap
+release_scalar_shapes.stv: main.keep<f64>: trap rec
+release_scalar_shapes.stv: main.keep<i32>: trap rec
+release_scalar_shapes.stv: main.keep<u32>: trap rec
+release_scalar_shapes.stv: main.main: alloc trap rec io block
+=== conformance/run/release_scalar_trap_order.stv exit 0
+release_scalar_trap_order.stv: main.step: none
+release_scalar_trap_order.stv: main.read: trap
+release_scalar_trap_order.stv: main.keep<usize>: trap rec
+release_scalar_trap_order.stv: main.main: alloc trap rec io block
+=== conformance/run/release_scalar_trap_sum.stv exit 0
+release_scalar_trap_sum.stv: main.sum: trap
+release_scalar_trap_sum.stv: main.keep<bool>: trap rec
+release_scalar_trap_sum.stv: main.keep<u8>: trap rec
+release_scalar_trap_sum.stv: main.main: alloc trap rec io block
+=== conformance/run/release_sub_product.stv exit 0
+release_sub_product.stv: main.main: alloc trap io block
 === conformance/run/release_vector_param_call.stv exit 0
 release_vector_param_call.stv: main.vscr: trap rec
 release_vector_param_call.stv: main.vc: trap rec
@@ -7701,6 +7751,9 @@ select_words.stv: main.dec: trap
 select_words.stv: main.main: alloc trap io block
 === conformance/run/shebang.stv exit 0
 shebang.stv: main.main: trap io block
+=== conformance/run/shift_by_width_trap.stv exit 0
+shift_by_width_trap.stv: main.sh: trap
+shift_by_width_trap.stv: main.main: alloc trap io block
 === conformance/run/short_circuit_reused.stv exit 0
 short_circuit_reused.stv: main.window: none
 short_circuit_reused.stv: main.either: trap
@@ -10083,6 +10136,8 @@ method_value_args_run.stv: main.main: alloc trap io block
 -- codes: E0201
 === conformance/types/missing_field_unbound_neg.stv exit 1
 -- codes: E0208
+=== conformance/types/must_consume.stv exit 1
+-- codes: E0201 E1104
 === conformance/types/neg_alias_adt_bounds.stv exit 1
 -- codes: E0105 E0201 E0414 E0420 E0901 E0910
 === conformance/types/neg_align_to_arg.stv exit 1

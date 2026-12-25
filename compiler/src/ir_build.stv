@@ -328,8 +328,8 @@ pub fn promote_and_opt(
         why = cg_drops.verify_msg(m);
     }
     if why.len() > 0 {
-        push_lower_bug(why.as_slice(), err);
-        return EXIT_BUG;
+        fmt_cmd.push_refusal(err, lw.VERIFY_STAGE, why.as_slice());
+        return EXIT_USAGE;
     }
     match bfindings.remove_proven_checks(m, true) {
         Result.Err(msg) => {

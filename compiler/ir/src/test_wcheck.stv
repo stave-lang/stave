@@ -1337,3 +1337,68 @@ test fn wcheck_shr_const_bound_mutations() {
     push_rm(&mut w_oob, 9, 0, 1, 0, 0);
     debug.assert(err_why(&ld.m, &w_oob) == witness.RJ_OPERAND, "shr with const lhs above type max rejected");
 }
+
+test fn wcheck_refuses_facts_that_only_look_true() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "decl d0 struct app.S",
+        "decl d1 struct std.cell.UnsafeCell",
+        "type t0 int u 64",
+        "type t1 int s 64",
+        "type t2 bool",
+        "type t3 adt d0",
+        "type t4 ref mut t3",
+        "type t5 ref mut t0",
+        "shape t3 struct t0 t0",
+        "cell d1",
+        "fn @0 app.s(t0, t0, t4) {",
+        "b0(%0: t0, %1: t0, %2: t4):",
+        "  %3 = cast.wrap t1 %0",
+        "  %4 = sub.sat t0 %0 4",
+        "  %5 = addr.field t5 %2 1",
+        "  %6 = load t0 %5",
+        "  %7 = ne t2 %0 %1",
+        "  cbr %7 b1() b3()",
+        "b1():",
+        "  %8 = le t2 %4 %1",
+        "  cbr %8 b2() b3()",
+        "b2():",
+        "  check.bounds () %0 %1",
+        "  ret",
+        "b3():",
+        "  ret",
+        "}",
+    ];
+    let m = loaded_mod(&lines);
+    let top = 0xffff_ffff_ffff_ffffu64;
+
+    let mut w_sign = empty_witness(0, 4);
+    w_sign.dom.as_mut_slice()[2] = 1;
+    push_edge(&mut w_sign, witness.ND_VAL, 3, 0, witness.ND_VAL, 0, 0, 0, 0, witness.SRC_CAST, 0, 0, 1);
+    push_rm(&mut w_sign, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&m, &w_sign) == witness.RJ_SOURCE, "u64 to i64 is not known to keep the value");
+
+    let mut w_mut = empty_witness(0, 4);
+    w_mut.dom.as_mut_slice()[2] = 1;
+    push_edge(&mut w_mut, witness.ND_VAL, 6, 0, witness.ND_FIELD, 2, 1, 0, 0, witness.SRC_FIELD_LOAD, 3, 0, 1);
+    push_rm(&mut w_mut, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&m, &w_mut) == witness.RJ_SOURCE, "a field behind `&mut` may change");
+
+    let mut w_ne = empty_witness(0, 4);
+    w_ne.dom.as_mut_slice()[2] = 1;
+    push_edge(&mut w_ne, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, top, top, witness.SRC_BRANCH, 1, 0, 1);
+    push_rm(&mut w_ne, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&m, &w_ne) == witness.RJ_EDGE, "`x != y` does not state `x < y`");
+
+    let mut w_sat = empty_witness(0, 4);
+    w_sat.dom.as_mut_slice()[2] = 1;
+    push_edge(&mut w_sat, witness.ND_VAL, 4, 0, witness.ND_VAL, 0, 0, top, top - 4, witness.SRC_BRANCH, 2, 0, 1);
+    push_rm(&mut w_sat, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&m, &w_sat) == witness.RJ_EDGE, "`sat(x - 4) <= y` does not state `sat(x - 4) < x - 4`");
+
+    let mut w_true = empty_witness(0, 4);
+    w_true.dom.as_mut_slice()[2] = 1;
+    push_edge(&mut w_true, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0, 4, witness.SRC_BRANCH, 2, 0, 1);
+    push_rm(&mut w_true, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&m, &w_true) == witness.RJ_WEAK, "`sat(x - 4) <= y` states `x <= y + 4`, which is too weak");
+}

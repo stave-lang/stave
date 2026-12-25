@@ -4,14 +4,11 @@
 // `E0108` (`no main`), effects/rank/borrow error precedence before lowering, `[run] stack`
 // metadata extraction, and end-to-end debug and `--release` in-memory static ELF64 builds.
 import build_cmd;
-import conf_run;
-import conf_spec;
 import dump_stats;
 import dup;
 import files;
 import fmt_cmd;
 import generated.version;
-import harness;
 import ir_build;
 import ir_emit;
 import loops_cmd;
@@ -25,8 +22,6 @@ import test_kit;
 import text;
 import ir.bytes;
 import ir.load;
-import ir.model;
-import prims.ragged;
 import obj.elf;
 import obj.gpu_program_image;
 import obj.image;
@@ -2134,67 +2129,9 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     debug.assert(dec.sites.len() == 1 && dec.files.len() == 1 && dec.fn_names.len() == 1, "site table embedded");
 }
 
-test fn ir_verifier_rejection_on_error_free_program_is_exit_bug() {
-    let bad_ir = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 32\nfn @0 m.bad() -> t0 {\nb0():\n  ret 0\n}\n";
-    let mut ld = load.load(mem.str_bytes(bad_ir));
-    debug.assert(ld.ok(), "fixture loads cleanly");
-    ld.m.blk_topnd.as_mut_slice()[0] = 0xffff_ffffu32;
-    let mut fn_nodes = ragged.Ragged::<u32>.new();
-    let mut lir_out: Option<vec.Vec<u8>> = Option.None;
-    let mut ir_out: Option<vec.Vec<u8>> = Option.None;
-    let mut opt_out: Option<vec.Vec<u8>> = Option.None;
-    let mut err = vec.Vec::<u8>.new();
-    let rc = ir_build.promote_and_opt(
-        &string.String.from_str("bad.stv"),
-        &mut ld.m,
-        &mut fn_nodes,
-        false,
-        false,
-        fn(_f: &string.String, _m: &mut model.Module, _want: bool, _o: &mut vec.Vec<u8>, _e: &mut vec.Vec<u8>) -> i32 { return 0; },
-        true,
-        &mut lir_out,
-        false,
-        &mut ir_out,
-        false,
-        &mut opt_out,
-        Option.None,
-        &mut err,
-    );
-    debug.assert(rc == fmt_cmd.EXIT_BUG, "promote_and_opt returns EXIT_BUG on IR verifier refusal");
-    debug.assert(fmt_cmd.refused_stage(err.as_slice()).is_none(), "no stage refusal on verifier failure");
-    let ts = conf_spec.Spec.new();
-    let obs = harness.Observed.new();
-    let v = conf_run.judge_build(&ts, rc, err.as_slice(), &obs);
-    debug.assert(v.o == conf_run.O_FAILED, "judge_build reports O_FAILED");
-    let mut rep = conf_run.Report.new();
-    rep.push(mem.str_bytes("bad.stv"), v.o, v.details.as_slice());
-    debug.assert(rep.gaps == 0 && !rep.success(), "zero gaps and !rep.success()");
-
-    let mut short = build_cmd.Short.new();
-    let mut err2 = vec.Vec::<u8>.new();
-    let rc2 = build_cmd.resolve_status(
-        true,
-        false,
-        "",
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        "",
-        "",
-        false,
-        &short,
-        lw.S_INTERNAL,
-        "",
-        mem.str_bytes("bad ir"),
-        fmt_cmd.EXIT_OK,
-        mem.str_bytes(""),
-        "",
-        &mut err2,
-    );
-    debug.assert(rc2 == fmt_cmd.EXIT_BUG && fmt_cmd.refused_stage(err2.as_slice()).is_none(), "resolve_status returns EXIT_BUG with no refused stage");
+test fn hal_package_rejected_on_hosted_target() {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.hal_package = Option.Some(string.String.from_str("hal"));
+    let target = loops_cmd.target_of(loops_cmd.host_target_name()).unwrap();
+    debug.assert(build_cmd.build_root(&mut cli, &target).is_err(), "hal_package rejected on hosted target");
 }

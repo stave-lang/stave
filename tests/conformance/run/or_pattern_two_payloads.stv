@@ -1,0 +1,31 @@
+//~ STDOUT or_pattern_two_payloads.stdout
+//~ EXIT 0
+import std.io;
+
+struct Loud { pub id: u32 }
+
+impl Drop for Loud {
+    fn drop(&mut self) { io.print(f"drop {self.id}\n"); }
+}
+
+enum Two { A(Loud, u32, Loud), B(Loud, Loud, u32) }
+
+fn mk(k: bool, n: u32) -> Two {
+    if k { return Two.A(Loud.{ id: n }, 7, Loud.{ id: n + 1 }); }
+    return Two.B(Loud.{ id: n }, Loud.{ id: n + 1 }, 7);
+}
+
+fn f(k: bool, n: u32) -> u32 {
+    let t = mk(k, n);
+    match t {
+        Two.A(l, _, _) | Two.B(_, l, _) if l.id > 0 => { return l.id; }
+        _ => { return 0; }
+    }
+}
+
+fn main() -> i32 {
+    let a = f(true, 1);
+    let b = f(false, 3);
+    io.print(f"{a} {b}\n");
+    return 0;
+}

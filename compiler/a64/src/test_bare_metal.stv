@@ -52,6 +52,17 @@ fn has_word(code: &[u8], w: u32) -> bool {
     return false;
 }
 
+fn word_pos(code: &[u8], w: u32) -> usize {
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let got = (code[i] as u32) | ((code[i + 1] as u32) << 8) | ((code[i + 2] as u32) << 16) | ((code[i + 3] as u32) << 24);
+        if got == w { return i / 4; }
+        i = i + 4;
+    }
+    debug.assert(false, "expected word not found");
+    return 0;
+}
+
 fn is_fp_or_simd_insn(w: u32) -> bool {
     let op0 = (w >> 25) & 0xf;
     if op0 == 0b0111 || op0 == 0b1111 { return true; }
@@ -297,6 +308,20 @@ test fn bti_pac_ret_and_dead_xchg_stlr() {
     debug.assert(has_word(b, 0xd503_23bf), "autiasp emitted in epilogue");
     debug.assert(has_word(b, 0x889f_fe0f), "dead atomic_xchg_u32 emits stlr w15, [x16]");
     debug.assert(has_word(b, 0xd503_329f), "dsb oshst emitted");
+
+    let mut m_alt = load_ir(&lines, false);
+    let f0 = m_alt.fn_flags.as_slice()[0];
+    m_alt.fn_flags.as_mut_slice()[0] = f0 | model.F_ALTSTACK;
+    let mut cx_alt = cg.Ctx.new(&m_alt, false, 0);
+    cx_alt.bti = true;
+    cx_alt.pac_ret = true;
+    let c_alt = func.compile(&m_alt, &cx_alt, 0).unwrap();
+    let ba = c_alt.code.code.as_slice();
+    let p_mrs = word_pos(ba, 0xd538_d090);
+    let p_mov_sp = word_pos(ba, 0x9100_021f);
+    let p_pac = word_pos(ba, 0xd503_233f);
+    let p_stp = word_pos(ba, 0xa9bf_7bfd);
+    debug.assert(p_mrs < p_mov_sp && p_mov_sp < p_pac && p_pac + 1 == p_stp, "paciasp follows alt_entry and precedes stp fp, lr");
 }
 
 test fn sysreg_and_imm_validation_rejects_bad_args() {

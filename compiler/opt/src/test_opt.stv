@@ -6,6 +6,7 @@ import clean;
 import decide;
 import expand;
 import facts;
+import fused;
 import ir.bytes;
 import ir.canon;
 import ir.cfg;
@@ -14,6 +15,7 @@ import ir.load;
 import ir.model;
 import ir.print;
 import ir.read;
+import phases;
 import prims.ragged;
 import std.debug;
 import std.mem;
@@ -852,38 +854,107 @@ test fn runs_of_fns_make_what_one_run_makes() {
 test fn hal_mmio_and_dsb_survive_opt_distinct_and_ordered() {
     let lines = [
         "stave.ir 4 \"aarch64-none\" release checked",
+        "decl d0 struct std.cell.UnsafeCell",
         "type t0 int u size",
         "type t1 int u 32",
+        "type t2 ptr const t1",
+        "type t3 bool",
+        "type t4 ref mut t1",
+        "cell d0",
         "fn @0 k.mmio(t0) -> t1 {",
         "b0(%0: t0):",
-        "  %1 = intrinsic.mmio_read_u32 t1 %0",
+        "  %1 = slot t4",
+        "  store () %1 7",
         "  %2 = intrinsic.mmio_read_u32 t1 %0",
+        "  %3 = intrinsic.mmio_read_u32 t1 %0",
+        "  %4 = intrinsic.mmio_read_u32 t1 %0",
         "  intrinsic.dsb_oshst ()",
         "  intrinsic.mmio_write_u32 () %0 1",
         "  intrinsic.mmio_write_u32 () %0 1",
-        "  %3 = add.wrap t1 %1 %2",
-        "  ret %3",
+        "  %5 = load t1 %1",
+        "  %6 = add.wrap t1 %3 %4",
+        "  %7 = add.wrap t1 %6 %5",
+        "  ret %7",
+        "}",
+        "fn @1 k.poll_mmio(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = slot t4",
+        "  store () %1 0",
+        "  br b1()",
+        "b1():",
+        "  %2 = load t1 %1",
+        "  %3 = add.wrap t1 %2 1",
+        "  store () %1 %3",
+        "  %4 = intrinsic.mmio_read_u32 t1 %0",
+        "  %5 = eq t3 %4 0",
+        "  cbr %5 b1() b2()",
+        "b2():",
+        "  %6 = load t1 %1",
+        "  ret %6",
+        "}",
+        "fn @2 k.poll_once(t2) -> t1 {",
+        "b0(%0: t2):",
+        "  %1 = slot t4",
+        "  store () %1 0",
+        "  br b1()",
+        "b1():",
+        "  %2 = load t1 %1",
+        "  %3 = add.wrap t1 %2 1",
+        "  store () %1 %3",
+        "  %4 = intrinsic.read_once_u32 t1 %0",
+        "  %5 = eq t3 %4 0",
+        "  cbr %5 b1() b2()",
+        "b2():",
+        "  %6 = load t1 %1",
+        "  ret %6",
         "}",
     ];
     let mut ld = loaded(&lines);
+    let lim = decide.Limits.table();
+    debug.assert(lim.mem > 0 && lim.scalars > 0 && decide.phased(&ld.m), "mem and scalar phases on for aarch64-none");
     canon.canon(&mut ld.m);
-    let _ = clean.run(&mut ld.m);
-    base.run(&mut ld.m);
-    let _ = clean.run(&mut ld.m);
-    canon.canon(&mut ld.m);
+    let done = fused.release::<phases.Nothing>(&mut ld.m, &lim, &phases.Nothing.{}, fn(_x: &mut model.Module) -> bool { return true; });
+    debug.assert(done.sound && done.v.ok() && done.again == 0, "full release optimizer succeeds");
     let out = print.print(&ld.m);
+    debug.assert(load.load(out.as_slice()).ok(), "optimized output loads and verifies");
     let s = out.as_slice();
+    debug.assert(bytes.find_bytes(s, mem.str_bytes("= slot ")) == s.len(), "mem phase eliminates private slots");
+    let f1 = bytes.find_bytes(s, mem.str_bytes("fn @1 "));
+    let f2 = bytes.find_bytes(s, mem.str_bytes("fn @2 "));
+    debug.assert(f1 < f2 && f2 < s.len(), "all three functions present");
+    let s0 = &s[0..f1];
+    let s1 = &s[f1..f2];
+    let s2 = &s[f2..s.len()];
     let r_pat = mem.str_bytes("intrinsic.mmio_read_u32");
+    let ro_pat = mem.str_bytes("intrinsic.read_once_u32");
     let b_pat = mem.str_bytes("intrinsic.dsb_oshst");
     let w_pat = mem.str_bytes("intrinsic.mmio_write_u32");
-    let r1 = bytes.find_bytes(s, r_pat);
-    debug.assert(r1 < s.len(), "first mmio_read_u32 survives");
-    let r2 = r1 + r_pat.len() + bytes.find_bytes(&s[r1 + r_pat.len()..s.len()], r_pat);
-    debug.assert(r2 < s.len(), "second mmio_read_u32 survives");
-    let bp = bytes.find_bytes(s, b_pat);
-    debug.assert(bp < s.len() && r2 < bp, "dsb_oshst stays after both mmio reads");
-    let w1 = bytes.find_bytes(s, w_pat);
-    debug.assert(w1 < s.len() && bp < w1, "first mmio_write_u32 stays after dsb_oshst");
-    let w2 = w1 + w_pat.len() + bytes.find_bytes(&s[w1 + w_pat.len()..s.len()], w_pat);
-    debug.assert(w2 < s.len(), "second mmio_write_u32 survives");
+    let r1 = bytes.find_bytes(s0, r_pat);
+    debug.assert(r1 < s0.len(), "unused mmio_read_u32 survives");
+    let r2_off = bytes.find_bytes(&s0[r1 + r_pat.len()..s0.len()], r_pat);
+    debug.assert(r2_off < s0.len() - (r1 + r_pat.len()), "second mmio_read_u32 survives");
+    let r2 = r1 + r_pat.len() + r2_off;
+    let r3_off = bytes.find_bytes(&s0[r2 + r_pat.len()..s0.len()], r_pat);
+    debug.assert(r3_off < s0.len() - (r2 + r_pat.len()), "third mmio_read_u32 survives");
+    let r3 = r2 + r_pat.len() + r3_off;
+    let bp = bytes.find_bytes(s0, b_pat);
+    debug.assert(bp < s0.len() && r3 < bp, "dsb_oshst stays after all three mmio reads");
+    let w1 = bytes.find_bytes(s0, w_pat);
+    debug.assert(w1 < s0.len() && bp < w1, "first mmio_write_u32 stays after dsb_oshst");
+    let w2_off = bytes.find_bytes(&s0[w1 + w_pat.len()..s0.len()], w_pat);
+    debug.assert(w2_off < s0.len() - (w1 + w_pat.len()), "second mmio_write_u32 survives");
+    let b1_m = bytes.find_bytes(s1, mem.str_bytes("\nb1"));
+    let b2_m = bytes.find_bytes(s1, mem.str_bytes("\nb2"));
+    let cbr_m = bytes.find_bytes(s1, mem.str_bytes("cbr "));
+    let rm = bytes.find_bytes(s1, r_pat);
+    debug.assert(b1_m < rm && rm < cbr_m && cbr_m < b2_m && b2_m < s1.len(), "mmio_read_u32 stays inside polling loop");
+    let back_m = bytes.find_bytes(&s1[cbr_m..b2_m], mem.str_bytes("b1("));
+    debug.assert(back_m < b2_m - cbr_m, "mmio polling loop still branches back to b1");
+    let b1_o = bytes.find_bytes(s2, mem.str_bytes("\nb1"));
+    let b2_o = bytes.find_bytes(s2, mem.str_bytes("\nb2"));
+    let cbr_o = bytes.find_bytes(s2, mem.str_bytes("cbr "));
+    let ro = bytes.find_bytes(s2, ro_pat);
+    debug.assert(b1_o < ro && ro < cbr_o && cbr_o < b2_o && b2_o < s2.len(), "read_once_u32 stays inside polling loop");
+    let back_o = bytes.find_bytes(&s2[cbr_o..b2_o], mem.str_bytes("b1("));
+    debug.assert(back_o < b2_o - cbr_o, "read_once polling loop still branches back to b1");
 }

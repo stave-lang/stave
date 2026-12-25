@@ -564,9 +564,9 @@ fn check_must_consume_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, gt: &gpu
     let roles = &m.l_role.as_slice()[l0..l0 + nl];
     let lflags = &m.l_flags.as_slice()[l0..l0 + nl];
     let mut self_adt = NONE;
-    if td != NONE && (td as usize) < s.ds.decls() && s.ds.kind.as_slice()[td as usize] == decls.DK_METHOD {
+    if td != NONE && (td as usize) < s.ds.decls() && s.ds.kind.as_slice()[td as usize] == decls.DK_METHOD && (s.ds.flags.as_slice()[td as usize] & decls.F_HAS_SELF) != 0 {
         let par = s.ds.parent.as_slice()[td as usize];
-        if par != NONE && (par as usize) < s.ds.decls() && s.ds.kind.as_slice()[par as usize] == decls.DK_IMPL && s.ds.impl_trait.as_slice()[par as usize] == NONE {
+        if par != NONE && (par as usize) < s.ds.decls() && s.ds.kind.as_slice()[par as usize] == decls.DK_IMPL {
             self_adt = s.ds.impl_head.as_slice()[par as usize];
         }
     }

@@ -1,0 +1,10 @@
+# diags kinds
+=== conformance/kinds/must_consume_conflict.stv
+must_consume_conflict.stv:7:1: error[E0416]: `impl MustConsume for BadCopy` overlaps an `impl Copy`: a linear type cannot be Copy
+  must_consume_conflict.stv:7:1: `impl MustConsume` here
+  must_consume_conflict.stv:6:1: `impl Copy` whose head overlaps it
+  fix: remove the `impl Copy` or this `impl MustConsume`, or make their heads disjoint
+must_consume_conflict.stv:14:1: error[E0416]: `impl Drop for BadDrop` overlaps an `impl MustConsume`: a linear type cannot implement Drop
+  must_consume_conflict.stv:14:1: `impl Drop` here
+  must_consume_conflict.stv:13:1: `impl MustConsume` whose head overlaps it
+  fix: remove the `impl Drop` or the `impl MustConsume`, or make their heads disjoint
