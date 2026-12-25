@@ -14,11 +14,10 @@ pub fn run(b: &mut clean.Body, cx: &phase.Cx, _f: u32, w: &mut phase.Work, _agai
     let mut parts = false;
     for _ in 0..TURNS {
         let tests = thread.tests(b, cx.m);
-        let walked = look && w.walk.wanted(&*b, cx.cl);
-        if walked { w.walk.run(b, &e); } else if parts { w.walk.take(b, &e); }
-        let read = walked || parts;
+        if look { w.walk.run(b, &e); } else if parts { w.walk.take(b, &e); }
+        let read = look || parts;
         let folded = read && w.walk.folded;
-        let threads = w.threads.run(b, &e, &mut w.walk, walked);
+        let threads = w.threads.run(b, &e, &mut w.walk, look);
         if threads { let _ = thread.skip(b, &w.walk); }
         if threads || tests || (read && w.walk.changed) { changed = true; }
         if !folded && !threads && !tests { break; }

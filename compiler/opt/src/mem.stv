@@ -34,7 +34,7 @@ fn loads_in_loops(w: &phase.Work) -> bool {
 pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again: bool) -> bool {
     w.flow.fill(&*b);
     let e = memfacts.Env.{ m: cx.m, ty: cx.ty, sum: cx.sum, sites: cx.sites, f: f };
-    w.facts.scan(&*b, &e, &w.flow);
+    w.facts.scan(&*b, &e, &w.flow, cx.lim.mem > 1);
     let mut plan = mem.replace(&mut w.facts.plan, memfacts.Plan.new());
     let mut changed = false;
     if w.facts.vars() > 0 {

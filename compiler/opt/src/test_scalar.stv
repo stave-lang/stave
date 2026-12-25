@@ -869,3 +869,51 @@ test fn random_bodies_with_loops_do_the_same() {
     }
     debug.assert(done > 2 * TEXTS && moved > TEXTS / 8, "many runs end, and many bodies change");
 }
+
+fn crowded(before: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 int u 64\ntype t2 bool\nfn @0 m.first(t0) -> t0 {\nb0(%0: t0):\n");
+    for k in 0..before {
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, k + 1);
+        bytes.push_str(&mut o, " = mul.wrap t0 %");
+        bytes.push_u32(&mut o, k);
+        o.push(32);
+        bytes.push_u32(&mut o, 2 * k + 5001);
+        o.push(10);
+    }
+    bytes.push_str(&mut o, "  ret %");
+    bytes.push_u32(&mut o, before);
+    bytes.push_str(&mut o, "\n}\nfn @1 m.f(t0) -> t1 {\nb0(%0: t0):\n  %1 = cast t1 %0\n  %2 = eq t2 %0 100\n  cbr %2 b1() b2()\nb1():\n  ret %1\n");
+    for k in 0..9u32 {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, 2 * k + 2);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, k + 3);
+        bytes.push_str(&mut o, " = eq t2 %0 ");
+        bytes.push_u32(&mut o, k + 101);
+        bytes.push_str(&mut o, "\n  cbr %");
+        bytes.push_u32(&mut o, k + 3);
+        bytes.push_str(&mut o, " b");
+        bytes.push_u32(&mut o, 2 * k + 3);
+        bytes.push_str(&mut o, "() b");
+        bytes.push_u32(&mut o, 2 * k + 4);
+        bytes.push_str(&mut o, "()\nb");
+        bytes.push_u32(&mut o, 2 * k + 3);
+        bytes.push_str(&mut o, "():\n  ret ");
+        bytes.push_u32(&mut o, k);
+        o.push(10);
+    }
+    bytes.push_str(&mut o, "b20():\n  %12 = cast t1 %0\n  %13 = add.wrap t1 %12 7\n  ret %13\n}\n");
+    return o;
+}
+
+test fn the_text_of_a_body_does_not_depend_on_the_numbers_of_its_constants() {
+    for k in 0..40u32 {
+        let out = after(crowded(k).as_slice(), 1);
+        let at = bytes.find_bytes(out.as_slice(), mem.str_bytes("fn @1 "));
+        debug.assert(at < out.len(), "the second fn is there");
+        debug.assert(count(&out.as_slice()[at..out.len()], " = cast ") == 1, "the repeated cast is gone whatever stands before the fn");
+    }
+}

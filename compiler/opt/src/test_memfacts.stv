@@ -219,6 +219,13 @@ test fn protected_params_and_the_four_exceptions() {
     debug.assert(twice_of("drop_glue<t0>(t7) -> t0 {\n", 7, 2) == 2, "drop glue at level 2");
 }
 
+test fn an_exclusive_param_that_escapes_before_its_first_use_is_written_by_calls() {
+    let xs = ["b0(%0: t7):", "  call () @1 %0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+    debug.assert(body("m.f(t7) -> t0 {\n", &xs, 2).loads == 2, "the callee may keep the address");
+    let ys = ["b0(%0: t7):", "  call () @3 %0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+    debug.assert(body("m.f(t7) -> t0 {\n", &ys, 2).loads == 1, "a callee that does not keep it");
+}
+
 fn env_loads(name: &str, more: &str) -> u32 {
     return body(name, &["b0(%0: t29):", "  %1 = addr.field t7 %0 1", "  %2 = load t0 %1", "  call () @0", "  %3 = load t0 %1", "  %4 = xor t0 %2 5", "  %5 = add.wrap t0 %4 %3", "  ret %5", more], 2).loads;
 }

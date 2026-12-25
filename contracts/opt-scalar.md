@@ -9,11 +9,10 @@ opt-passes.md section 0. An *int word* is a value of an int type, `bool`, or `ch
 
     V2 ; V3 to V6 ; V7 ; C*
 
-V3 to V6 run in the first turn and in a turn behind one in which they made a rule of `C*` applicable,
-and only when two compares of the body read one pair of operands, two terminators test one value, an
-`and`, `or`, `xor`, `not`, or `select` reads a value a terminator tests, or the body holds both a
-`make` or `enum.make` and a `get`, `enum.tag`, or `enum.get` (filters of 512 bits answer: they may say
-yes too often, never no wrongly). In another turn behind one with V7 only the last sentence of V5
+V3 to V6 run in the first turn and in a turn behind one in which they made a rule of `C*` applicable.
+Nothing else decides it: V6 can change any body, so a look at the body beforehand that can say yes by
+accident would make the output depend on the numbers of values and constants, which H1 of
+opt-passes.md forbids. In another turn behind one with V7 only the last sentence of V5
 applies, to every block in stored order. A turn in which V2, V4, V5, and V7 changed nothing and V6 made
 no two operands of an instruction equal is the last, and its `C*` is left out. [N: a fixed sequential
 procedure on one body.]
