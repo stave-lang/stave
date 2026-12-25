@@ -1,0 +1,73 @@
+import std.env;
+import std.io;
+
+fn ray_walk(sq: usize, dr: i32, df: i32, occ: u64) -> u64 {
+    let mut r = (sq / 8) as% i32 + dr;
+    let mut f = (sq % 8) as% i32 + df;
+    let mut att: u64 = 0;
+    while r >= 0 && r < 8 && f >= 0 && f < 8 {
+        let s = (r * 8 + f) as% u64;
+        let bit = 1u64 << s;
+        att = att | bit;
+        if (occ & bit) != 0 {
+            break;
+        }
+        r = r + dr;
+        f = f + df;
+    }
+    return att;
+}
+
+fn rook_att(sq: usize, occ: u64) -> u64 {
+    return ray_walk(sq, 1, 0, occ)
+        | ray_walk(sq, -1, 0, occ)
+        | ray_walk(sq, 0, 1, occ)
+        | ray_walk(sq, 0, -1, occ);
+}
+
+fn bishop_att(sq: usize, occ: u64) -> u64 {
+    return ray_walk(sq, 1, 1, occ)
+        | ray_walk(sq, 1, -1, occ)
+        | ray_walk(sq, -1, 1, occ)
+        | ray_walk(sq, -1, -1, occ);
+}
+
+fn knight_att(sq: usize) -> u64 {
+    let b = 1u64 << (sq as% u64);
+    let na: u64 = 0xfefefefefefefefe;
+    let nb: u64 = 0xfcfcfcfcfcfcfcfc;
+    let ng: u64 = 0x7f7f7f7f7f7f7f7f;
+    let nh: u64 = 0x3f3f3f3f3f3f3f3f;
+    return ((b & na) << 15) | ((b & ng) << 17)
+        | ((b & nb) << 6) | ((b & nh) << 10)
+        | ((b & ng) >> 15) | ((b & na) >> 17)
+        | ((b & nh) >> 6) | ((b & nb) >> 10);
+}
+
+fn hot(occ0: u64, reps: u32) -> u64 {
+    let mut occ = occ0;
+    let mut total: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        let mut s: u64 = 0;
+        let mut sq: usize = 0;
+        while sq < 64 {
+            let rk = rook_att(sq, occ);
+            let bs = bishop_att(sq, occ);
+            let kn = knight_att(sq);
+            s = s +% (((rk | bs | kn).popcount()) as u64);
+            sq = sq + 3;
+        }
+        occ = occ.rotl(7) ^ (s +% 0x9e3779b97f4a7c15);
+        total = total *% 31 +% s;
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    let occ: u64 = 0x00ff00001800ff00;
+    let reps: u32 = if env.count() > 1 then 1 else 20;
+    let h = hot(occ, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

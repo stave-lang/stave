@@ -1,0 +1,35 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn hot(c: &mut [f64], a: &[f64], b: &[f64], n: usize, reps: u32) -> i64 {
+    let mut h: f64 = 0.0;
+    for r in 0..reps {
+        for i in 0..n {
+            for j in 0..n {
+                let mut s: f64 = 0.0;
+                for k in 0..n {
+                    s = s + a[i * n + k] * b[k * n + j];
+                }
+                c[i * n + j] = s;
+            }
+        }
+        h = h + c[(r as usize) & (n * n - 1)];
+    }
+    return h as| i64;
+}
+
+fn main() -> i32 {
+    let n: usize = 16;
+    let mut a = vec.Vec::<f64>.new();
+    let mut b = vec.Vec::<f64>.new();
+    let mut c = vec.Vec::<f64>.zeroed(n * n);
+    for i in 0..n * n {
+        a.push(((i * 7) % 13) as~ f64);
+        b.push(((i * 5) % 11) as~ f64);
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 2;
+    let h = hot(c.as_mut_slice(), a.as_slice(), b.as_slice(), n, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

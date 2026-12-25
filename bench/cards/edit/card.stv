@@ -1,0 +1,55 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn min3(a: u32, b: u32, c: u32) -> u32 {
+    let m = if a < b then a else b;
+    return if m < c then m else c;
+}
+
+fn hot(a: &[u8], b: &[u8], row: &mut [u32], reps: u32) -> u64 {
+    let mut h: u64 = 0;
+    for r in 0..reps {
+        let _ = r;
+        for j in 0..row.len() {
+            row[j] = j as% u32;
+        }
+        for i in 0..a.len() {
+            let mut diag = row[0];
+            row[0] = (i + 1) as% u32;
+            for j in 0..b.len() {
+                let up = row[j + 1];
+                let cost: u32 = if a[i] == b[j] then 0 else 1;
+                row[j + 1] = min3(up + 1, row[j] + 1, diag + cost);
+                diag = up;
+            }
+        }
+        h = h *% 31 +% (row[b.len()] as u64);
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut a = vec.Vec::<u8>.new();
+    let mut b = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..64u32 {
+        let _ = i;
+        s = next(s);
+        a.push(((s >> 40) & 3) as% u8);
+        b.push(((s >> 20) & 3) as% u8);
+    }
+    let mut row = vec.Vec::<u32>.zeroed(65);
+    let reps: u32 = if env.count() > 1 then 1 else 2;
+    let h = hot(a.as_slice(), b.as_slice(), row.as_mut_slice(), reps);
+    io.print(f"{h}\n");
+    return 0;
+}

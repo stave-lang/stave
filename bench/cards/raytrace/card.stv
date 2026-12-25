@@ -1,0 +1,63 @@
+import std.env;
+import std.io;
+import std.math;
+
+const NS: usize = 24;
+
+fn hot(
+    cx: &[f32],
+    cy: &[f32],
+    cz: &[f32],
+    rad: &[f32],
+    reps: u32,
+) -> i64 {
+    let mut sum: f32 = 0.0f32;
+    for r in 0..reps {
+        let ox = ((r as% i32) - 4) as~ f32 * 0.25f32;
+        let oy = 0.5f32;
+        let oz = -5.0f32;
+        for ry in 0usize..4 {
+            for rx in 0usize..4 {
+                let dx = ((rx as~ f32) - 1.5f32) * 0.4f32;
+                let dy = ((ry as~ f32) - 1.5f32) * 0.3f32;
+                let dz = 1.0f32;
+                let a = dx * dx + dy * dy + dz * dz;
+                let mut best_t: f32 = 1000.0f32;
+                for i in 0usize..NS {
+                    let ocx = ox - cx[i];
+                    let ocy = oy - cy[i];
+                    let ocz = oz - cz[i];
+                    let half_b = ocx * dx + ocy * dy + ocz * dz;
+                    let c = ocx * ocx + ocy * ocy + ocz * ocz - rad[i] * rad[i];
+                    let disc = half_b * half_b - a * c;
+                    if disc > 0.0f32 {
+                        let root = math.sqrt_f32(disc);
+                        let t = (-half_b - root) / a;
+                        if t > 0.001f32 && t < best_t {
+                            best_t = t;
+                        }
+                    }
+                }
+                sum = sum + best_t;
+            }
+        }
+    }
+    return (sum * 1000.0f32) as| i64;
+}
+
+fn main() -> i32 {
+    let mut cx: [f32; NS] = [0.0f32; NS];
+    let mut cy: [f32; NS] = [0.0f32; NS];
+    let mut cz: [f32; NS] = [0.0f32; NS];
+    let mut rad: [f32; NS] = [0.0f32; NS];
+    for i in 0usize..NS {
+        cx[i] = (((i % 6) as~ f32) - 2.5f32) * 1.1f32;
+        cy[i] = (((i / 6) as~ f32) - 1.5f32) * 0.9f32;
+        cz[i] = ((i % 3) as~ f32) * 0.8f32;
+        rad[i] = 0.35f32 + ((i % 4) as~ f32) * 0.1f32;
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 6;
+    let h = hot(&cx[0..NS], &cy[0..NS], &cz[0..NS], &rad[0..NS], reps);
+    io.print(f"{h}\n");
+    return 0;
+}

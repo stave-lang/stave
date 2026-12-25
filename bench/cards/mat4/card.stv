@@ -1,0 +1,40 @@
+import std.env;
+import std.io;
+
+struct M4 {
+    m: [f32; 16],
+}
+
+impl Copy for M4 {}
+
+fn mul(a: M4, b: M4) -> M4 {
+    let mut r = M4.{ m: [0.0f32; 16] };
+    for i in 0..4usize {
+        for j in 0..4usize {
+            let mut s: f32 = 0.0;
+            for k in 0..4usize {
+                s = s + a.m[i * 4 + k] * b.m[k * 4 + j];
+            }
+            r.m[i * 4 + j] = s;
+        }
+    }
+    return r;
+}
+
+fn hot(x0: M4, y: M4, reps: u32) -> i64 {
+    let mut x = x0;
+    for r in 0..reps {
+        let _ = r;
+        x = mul(x, y);
+    }
+    return (x.m[5] * 1000000.0) as| i64;
+}
+
+fn main() -> i32 {
+    let x = M4.{ m: [0.5f32, 0.1, 0.2, 0.0, 0.0, 0.6, 0.1, 0.1, 0.2, 0.0, 0.7, 0.0, 0.1, 0.1, 0.0, 0.5] };
+    let y = M4.{ m: [0.4f32, 0.2, 0.1, 0.3, 0.3, 0.5, 0.1, 0.1, 0.2, 0.2, 0.4, 0.2, 0.1, 0.1, 0.4, 0.4] };
+    let reps: u32 = if env.count() > 1 then 4 else 120;
+    let h = hot(x, y, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

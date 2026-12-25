@@ -1,0 +1,56 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn step(a: &[u8], b: &mut [u8], w: usize, h: usize) {
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let n = a[(y - 1) * w + (x - 1)]
+                + a[(y - 1) * w + x]
+                + a[(y - 1) * w + (x + 1)]
+                + a[y * w + (x - 1)]
+                + a[y * w + (x + 1)]
+                + a[(y + 1) * w + (x - 1)]
+                + a[(y + 1) * w + x]
+                + a[(y + 1) * w + (x + 1)];
+            b[y * w + x] = if n == 3 || (n == 2 && a[y * w + x] == 1) then 1 else 0;
+        }
+    }
+}
+
+fn hot(a: &mut [u8], b: &mut [u8], w: usize, h: usize, reps: u32) -> u64 {
+    for r in 0..reps {
+        let _ = r;
+        step(a, b, w, h);
+        step(b, a, w, h);
+    }
+    let mut sum: u64 = 0;
+    for i in 0..w * h {
+        sum = sum *% 31 +% (a[i] as u64);
+    }
+    return sum;
+}
+
+fn main() -> i32 {
+    let w: usize = 32;
+    let mut a = vec.Vec::<u8>.new();
+    let mut b = vec.Vec::<u8>.zeroed(w * w);
+    let mut s: u64 = 88172645463325252;
+    for i in 0..w * w {
+        let _ = i;
+        s = next(s);
+        a.push(((s >> 40) & 1) as% u8);
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 4;
+    let h = hot(a.as_mut_slice(), b.as_mut_slice(), w, w, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

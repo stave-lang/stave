@@ -1,0 +1,117 @@
+import std.endian;
+import std.env;
+import std.io;
+
+const PAGE_SIZE: usize = 256;
+const NUM_KEYS: usize = 16;
+
+fn make_crc_table() -> [u32; 256] {
+    let mut tbl: [u32; 256] = [0u32; 256];
+    for i in 0usize..256 {
+        let mut c = i as% u32;
+        for b in 0usize..8 {
+            let _ = b;
+            if (c & 1) != 0 {
+                c = 0xedb88320u32 ^ (c >> 1);
+            } else {
+                c = c >> 1;
+            }
+        }
+        tbl[i] = c;
+    }
+    return tbl;
+}
+
+fn crc32_update(tbl: &[u32; 256], data: &[u8]) -> u32 {
+    let mut c: u32 = 0xffff_ffffu32;
+    for i in 0..data.len() {
+        c = tbl[((c ^ (data[i] as u32)) & 0xff) as usize] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
+    let n = if a.len() < b.len() then a.len() else b.len();
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] then -1 else 1;
+        }
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+fn leaf_find_slot(page: &[u8], key: &[u8]) -> (bool, usize) {
+    let count = endian.load_u16_le(page, 2) as usize;
+    let mut lo: usize = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = endian.load_u16_le(page, 16 + mid * 2) as usize;
+        let kl = endian.load_u16_le(page, off) as usize;
+        let c = cmp_bytes(&page[off + 4..off + 4 + kl], key);
+        if c == 0 {
+            return (true, mid);
+        } else if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return (false, lo);
+}
+
+fn hot(page: &[u8], tbl: &[u32; 256], reps: u32) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let mut q: [u8; 4] = [0u8; 4];
+    for r in 0..reps {
+        let crc = crc32_update(tbl, page);
+        h = (h ^ (crc as u64)) *% 1099511628211;
+        for k in 0usize..NUM_KEYS {
+            let v = ((k as% u32) +% (r & 3u32)) *% 2u32;
+            q[0] = 107u8;
+            q[1] = 48u8 + ((v / 10) as% u8);
+            q[2] = 48u8 + ((v % 10) as% u8);
+            q[3] = 0u8;
+            let res = leaf_find_slot(page, &q[0..4]);
+            let f: u64 = if res.0 then 1 else 0;
+            h = (h ^ ((res.1 as u64) *% 2 +% f)) *% 1099511628211;
+        }
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let tbl = make_crc_table();
+    let mut page: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
+    page[0] = 1u8;
+    page[2] = NUM_KEYS as% u8;
+    let mut pos: usize = 64;
+    for k in 0usize..NUM_KEYS {
+        let v = (k as% u32) *% 2u32;
+        page[16 + k * 2] = pos as% u8;
+        page[17 + k * 2] = (pos >> 8) as% u8;
+        page[pos] = 4u8;
+        page[pos + 1] = 0u8;
+        page[pos + 2] = 4u8;
+        page[pos + 3] = 0u8;
+        page[pos + 4] = 107u8;
+        page[pos + 5] = 48u8 + ((v / 10) as% u8);
+        page[pos + 6] = 48u8 + ((v % 10) as% u8);
+        page[pos + 7] = 0u8;
+        page[pos + 8] = 118u8;
+        page[pos + 9] = (k + 1) as% u8;
+        page[pos + 10] = (k * 3) as% u8;
+        page[pos + 11] = 90u8;
+        pos = pos + 12;
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 8;
+    let h = hot(&page[0..PAGE_SIZE], &tbl, reps);
+    io.print(f"{h}\n");
+    return 0;
+}

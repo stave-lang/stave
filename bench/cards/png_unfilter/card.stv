@@ -1,0 +1,95 @@
+import std.env;
+import std.io;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+const ROWS: usize = 16;
+const ROW_BYTES: usize = 32;
+const BPP: usize = 4;
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a as i32;
+    let bi = b as i32;
+    let ci = c as i32;
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        return a;
+    }
+    if pb <= pc {
+        return b;
+    }
+    return c;
+}
+
+fn hot(src: &[u8], out: &mut [u8], reps: u32) -> u64 {
+    let stride = ROW_BYTES + 1;
+    let mut h: u64 = 14695981039346656037;
+    for r in 0..reps {
+        let _ = r;
+        for y in 0usize..ROWS {
+            let srow = y * stride;
+            let drow = y * ROW_BYTES;
+            let ftype = src[srow];
+            if ftype == 0 {
+                for x in 0usize..ROW_BYTES {
+                    out[drow + x] = src[srow + 1 + x];
+                }
+            } else if ftype == 1 {
+                for x in 0usize..ROW_BYTES {
+                    let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                    out[drow + x] = src[srow + 1 + x] +% a;
+                }
+            } else if ftype == 2 {
+                for x in 0usize..ROW_BYTES {
+                    let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                    out[drow + x] = src[srow + 1 + x] +% b;
+                }
+            } else if ftype == 3 {
+                for x in 0usize..ROW_BYTES {
+                    let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                    let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                    let avg = (((a as u32) + (b as u32)) >> 1) as% u8;
+                    out[drow + x] = src[srow + 1 + x] +% avg;
+                }
+            } else {
+                for x in 0usize..ROW_BYTES {
+                    let a = if x >= BPP then out[drow + x - BPP] else 0u8;
+                    let b = if y > 0 then out[drow - ROW_BYTES + x] else 0u8;
+                    let c = if y > 0 && x >= BPP then out[drow - ROW_BYTES + x - BPP] else 0u8;
+                    out[drow + x] = src[srow + 1 + x] +% paeth(a, b, c);
+                }
+            }
+        }
+        for i in 0..out.len() {
+            h = (h ^ (out[i] as u64)) *% 1099511628211;
+        }
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut src: [u8; 528] = [0u8; 528];
+    let mut out: [u8; 512] = [0u8; 512];
+    let mut s: u64 = 88172645463325252;
+    let stride = ROW_BYTES + 1;
+    for y in 0usize..ROWS {
+        src[y * stride] = (y % 5) as% u8;
+        for x in 0usize..ROW_BYTES {
+            s = next(s);
+            src[y * stride + 1 + x] = (s >> 40) as% u8;
+        }
+    }
+    let reps: u32 = if env.count() > 1 then 1 else 10;
+    let h = hot(&src[0..528], &mut out[0..512], reps);
+    io.print(f"{h}\n");
+    return 0;
+}

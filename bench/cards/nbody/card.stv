@@ -1,0 +1,105 @@
+import std.env;
+import std.io;
+import std.vec;
+
+const N: usize = 24;
+const DT: f64 = 0.001;
+const EPS: f64 = 0.01;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn unit(s: u64) -> f64 {
+    let hi: u32 = (s >> 32) as% u32;
+    return (hi as f64) / 4294967296.0;
+}
+
+fn hot(
+    x: &mut [f64],
+    y: &mut [f64],
+    z: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    m: &[f64],
+    steps: u32,
+) -> i64 {
+    for k in 0..steps {
+        let _ = k;
+        for i in 0..N {
+            let mut ax: f64 = 0.0;
+            let mut ay: f64 = 0.0;
+            let mut az: f64 = 0.0;
+            for j in 0..N {
+                if j != i {
+                    let dx = x[j] - x[i];
+                    let dy = y[j] - y[i];
+                    let dz = z[j] - z[i];
+                    let r2 = dx * dx + dy * dy + dz * dz + EPS;
+                    let f = m[j] / (r2 * r2);
+                    ax = ax + f * dx;
+                    ay = ay + f * dy;
+                    az = az + f * dz;
+                }
+            }
+            vx[i] = vx[i] + DT * ax;
+            vy[i] = vy[i] + DT * ay;
+            vz[i] = vz[i] + DT * az;
+        }
+        for i in 0..N {
+            x[i] = x[i] + DT * vx[i];
+            y[i] = y[i] + DT * vy[i];
+            z[i] = z[i] + DT * vz[i];
+        }
+    }
+    let mut s: f64 = 0.0;
+    for i in 0..N {
+        s = s + x[i] * 3.0 + y[i] * 5.0 + z[i] * 7.0;
+    }
+    return (s * 1000000000000.0) as| i64;
+}
+
+fn main() -> i32 {
+    let mut x = vec.Vec::<f64>.zeroed(N);
+    let mut y = vec.Vec::<f64>.zeroed(N);
+    let mut z = vec.Vec::<f64>.zeroed(N);
+    let mut vx = vec.Vec::<f64>.zeroed(N);
+    let mut vy = vec.Vec::<f64>.zeroed(N);
+    let mut vz = vec.Vec::<f64>.zeroed(N);
+    let mut m = vec.Vec::<f64>.zeroed(N);
+    let mut s: u64 = 88172645463325252;
+    for i in 0..N {
+        s = next(s);
+        x[i] = 2.0 * unit(s) - 1.0;
+        s = next(s);
+        y[i] = 2.0 * unit(s) - 1.0;
+        s = next(s);
+        z[i] = 2.0 * unit(s) - 1.0;
+        s = next(s);
+        vx[i] = 0.1 * (unit(s) - 0.5);
+        s = next(s);
+        vy[i] = 0.1 * (unit(s) - 0.5);
+        s = next(s);
+        vz[i] = 0.1 * (unit(s) - 0.5);
+        s = next(s);
+        m[i] = (0.5 + unit(s)) / 256.0;
+    }
+    let steps: u32 = if env.count() > 1 then 1 else 6;
+    let h = hot(
+        x.as_mut_slice(),
+        y.as_mut_slice(),
+        z.as_mut_slice(),
+        vx.as_mut_slice(),
+        vy.as_mut_slice(),
+        vz.as_mut_slice(),
+        m.as_slice(),
+        steps,
+    );
+    io.print(f"{h}\n");
+    return 0;
+}
