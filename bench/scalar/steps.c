@@ -6,11 +6,30 @@
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <elf.h>
+#include <sys/uio.h>
+#endif
 
 #define BASE 0x400000u
 #define SPAN (1u << 23)
 
 static uint32_t at[SPAN];
+
+static int read_pc(pid_t p, uint64_t *pc) {
+#if defined(__aarch64__)
+  struct user_regs_struct r;
+  struct iovec iov = { .iov_base = &r, .iov_len = sizeof(r) };
+  if (ptrace(PTRACE_GETREGSET, p, (void *)(uintptr_t)NT_PRSTATUS, &iov)) return -1;
+  *pc = r.pc;
+  return 0;
+#else
+  struct user_regs_struct r;
+  if (ptrace(PTRACE_GETREGS, p, 0, &r)) return -1;
+  *pc = r.rip;
+  return 0;
+#endif
+}
 
 int main(int c, char **v) {
   if (c < 2) {
@@ -26,9 +45,9 @@ int main(int c, char **v) {
   }
   int st;
   waitpid(p, &st, 0);
-  struct user_regs_struct r;
-  while (!ptrace(PTRACE_GETREGS, p, 0, &r)) {
-    uint64_t o = r.rip - BASE;
+  uint64_t pc = 0;
+  while (!read_pc(p, &pc)) {
+    uint64_t o = pc - BASE;
     if (o < SPAN) at[o]++;
     else outside++;
     n++;
