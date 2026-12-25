@@ -62,6 +62,7 @@ import lw_job_st;
 import lw_known;
 import lw_stack;
 import lw_sub;
+import manifest;
 import manifest_check;
 import mb;
 import mir;
@@ -138,7 +139,7 @@ pub const REPORT_LOOPS: u8 = 1;
 // `stave dup` (`BuildOut.dup`)
 pub const REPORT_DUP: u8 = 2;
 
-const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
+const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
 const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, unsafe-report, and ir";
@@ -196,15 +197,20 @@ pub struct Cli {
     pub refuse_wide: bool,
     // `REPORT_*`: a check that makes that report when it exits 0
     pub report: u8,
-    // `--all` of `stave loops` and `stave dup`
     pub report_all: bool,
-    // `--min-size` of `stave dup`
     pub min_size: u32,
+    pub no_fp: bool,
+    pub hal_package: Option<string.String>,
+    pub has_base_addr: bool,
+    pub base_addr: u64,
+    pub has_phys_addr: bool,
+    pub phys_addr: u64,
+    pub objects: vec.Vec<string.String>,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -377,8 +383,14 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             suggest.parse_selection(sel.as_bytes(), &mut cli.suggest_codes)?;
             continue;
         }
+        if text.eq_str(fb, "--no-fp") {
+            if inline.is_some() { return Result.Err(string.String.from_str("--no-fp takes no value")); }
+            if cli.no_fp { return Result.Err(string.String.from_str("--no-fp given twice")); }
+            cli.no_fp = true;
+            continue;
+        }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stave {cmd}` does not take {flag}"); }
-        let known = text.eq_str(fb, "--dump") || text.eq_str(fb, "--dump-dir") || text.eq_str(fb, "--target") || text.eq_str(fb, "-o") || text.eq_str(fb, "--diagnostics");
+        let known = text.eq_str(fb, "--dump") || text.eq_str(fb, "--dump-dir") || text.eq_str(fb, "--target") || text.eq_str(fb, "-o") || text.eq_str(fb, "--diagnostics") || text.eq_str(fb, "--hal-package") || text.eq_str(fb, "--base-addr") || text.eq_str(fb, "--phys-addr") || text.eq_str(fb, "--object");
         if !known { return Result.Err(f"unknown or unsupported flag `{flag}`"); }
         if text.eq_str(fb, "-o") && !cli.is_build { return Result.Err(string.String.from_str("`stave check` does not take -o")); }
         let mut value = string.String.new();
@@ -403,6 +415,29 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             if seen_target { return Result.Err(string.String.from_str("--target given twice")); }
             seen_target = true;
             cli.target = value;
+        } else if text.eq_str(fb, "--hal-package") {
+            if cli.hal_package.is_some() { return Result.Err(string.String.from_str("--hal-package given twice")); }
+            cli.hal_package = Option.Some(value);
+        } else if text.eq_str(fb, "--base-addr") {
+            if cli.has_base_addr { return Result.Err(string.String.from_str("--base-addr given twice")); }
+            match manifest.parse_u64_addr(value.as_bytes()) {
+                Option.Some(v) => {
+                    cli.has_base_addr = true;
+                    cli.base_addr = v;
+                }
+                Option.None => { return Result.Err(f"--base-addr takes an integer address, not `{value}`"); }
+            }
+        } else if text.eq_str(fb, "--phys-addr") {
+            if cli.has_phys_addr { return Result.Err(string.String.from_str("--phys-addr given twice")); }
+            match manifest.parse_u64_addr(value.as_bytes()) {
+                Option.Some(v) => {
+                    cli.has_phys_addr = true;
+                    cli.phys_addr = v;
+                }
+                Option.None => { return Result.Err(f"--phys-addr takes an integer address, not `{value}`"); }
+            }
+        } else if text.eq_str(fb, "--object") {
+            cli.objects.push(value);
         } else if text.eq_str(fb, "-o") {
             if cli.out.is_some() { return Result.Err(string.String.from_str("-o given twice")); }
             cli.out = Option.Some(value);
@@ -979,7 +1014,20 @@ fn resolve_out_path(cli: &Cli, single: bool, lib: bool, pkg_name: &str) -> Resul
     return Result.Ok(string.String.from_str(pkg_name));
 }
 
-fn emit_no_main(d: &mut diag.Diags, s: &lib_check.Src, is_wasm: bool) {
+fn has_start_export(s: &lib_check.Src) -> bool {
+    let rp = files.root_pkg_idx(s.fl);
+    let sym = modules.lookup(&s.nm.tab, mem.str_bytes("_start"));
+    if sym == modules.NONE { return false; }
+    for d in 0..s.ds.decls() {
+        if !sigs.is_c_export(s.sg, s.ds, d) { continue; }
+        let m = s.ds.module.as_slice()[d] as usize;
+        if m >= s.md.mod_pkg.len() { continue; }
+        if (s.md.mod_pkg.as_slice()[m] as usize) == rp && s.ds.name.as_slice()[d] == sym { return true; }
+    }
+    return false;
+}
+
+fn emit_no_main(d: &mut diag.Diags, s: &lib_check.Src, is_wasm: bool, is_none: bool) {
     let (fl, md, ds) = (s.fl, s.md, s.ds);
     let rp = files.root_pkg_idx(fl);
     if rp >= fl.pkg_lib.len() || rp >= md.pkg_root_mod.len() { return; }
@@ -997,6 +1045,7 @@ fn emit_no_main(d: &mut diag.Diags, s: &lib_check.Src, is_wasm: bool) {
     let dm = if sym == modules.NONE then decls.NONE else ds.module_item(rmod, sym);
     if dm == decls.NONE || ds.kind.as_slice()[dm as usize] != decls.DK_FN {
         if is_wasm && lib_check.has_export(s, true) { return; }
+        if is_none && has_start_export(s) { return; }
         d.begin(108, "");
         d.end(f, 0, 0);
     }
@@ -1248,6 +1297,26 @@ fn lower_and_emit(
                     }
                 }
             }
+            let m_bare = files.root_bare_config(fl, single, pkg_name);
+            let mut objs = vec.Vec::<string.String>.new();
+            let rdir = cli_root_dir(cli);
+            for oi in 0..m_bare.objects.len() {
+                let raw_o = m_bare.objects.get_ref(oi);
+                let ob = raw_o.as_bytes();
+                let resolved = if ob.len() > 0 && ob[0] == 47 then string.String.from_str(raw_o.as_str()) else paths.join(rdir.as_str(), raw_o.as_str());
+                objs.push(resolved);
+            }
+            for oi in 0..cli.objects.len() {
+                objs.push(string.String.from_str(cli.objects.get_ref(oi).as_str()));
+            }
+            let bare = ir_build.BareMetalOpts.{
+                no_fp: cli.no_fp || (m_bare.has_fp && !m_bare.fp),
+                has_base_addr: cli.has_base_addr || m_bare.has_base_addr,
+                base_addr: if cli.has_base_addr then cli.base_addr else m_bare.base_addr,
+                has_phys_addr: cli.has_phys_addr || m_bare.has_phys_addr,
+                phys_addr: if cli.has_phys_addr then cli.phys_addr else m_bare.phys_addr,
+                objects: objs,
+            };
             let gpu_opts = ir_build.GpuBuildOpts.{
                 cfg: cfg,
                 has_run: has_run,
@@ -1257,6 +1326,7 @@ fn lower_and_emit(
                 shim_path: Option.None,
                 image_only: cli.gpu_image_only,
                 names: cli.names,
+                bare: bare,
             };
             let mark = ir_err.len();
             let built = if lib then ir_build.emit_lib(&mut module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
@@ -1645,6 +1715,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let target_row = bytes.target_row(target.name.as_bytes());
     let x86 = target.alias.as_bytes()[0] == 120;
     let is_wasm = bytes.is_wasm_target(target_row);
+    let is_none = bytes.is_none_target(target_row);
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
     let (wasm_init, wasm_max) = files.root_wasm_pages(fl, single, pkg_name.as_str());
     let gpu_cfg = files.manifest_gpu_config(fl, single, pkg_name.as_str());
@@ -1695,7 +1766,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
         ffi_check.intrinsic_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
-        ffi_check.sig_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
+        ffi_check.sig_diags_for(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, is_none);
         ffi_check.link_diags(&mut d, &sg, &ds, &md, fl, set.files());
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;
@@ -1903,7 +1974,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             d.close_stage(diag.AT_INHERITED);
             let pre_main = d.order(ft.rank.as_slice());
             by_graph = in_graph_order(&d, before_graph);
-            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, is_wasm); }
+            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, is_wasm, is_none); }
             before_graph = d.len();
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());

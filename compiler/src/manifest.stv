@@ -815,9 +815,171 @@ pub struct Manifest {
     pub has_lib: bool,
 }
 
-// The names a `[target.<t>]` table may use.
 pub fn known_target(t: &[u8]) -> bool {
-    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
+    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "aarch64-none") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
+}
+
+pub struct BareConfig {
+    pub has_base_addr: bool,
+    pub base_addr: u64,
+    pub has_phys_addr: bool,
+    pub phys_addr: u64,
+    pub has_fp: bool,
+    pub fp: bool,
+    pub hal: Option<string.String>,
+    pub objects: vec.Vec<string.String>,
+}
+
+impl BareConfig {
+    pub fn default() -> BareConfig {
+        return BareConfig.{
+            has_base_addr: false,
+            base_addr: 0,
+            has_phys_addr: false,
+            phys_addr: 0,
+            has_fp: false,
+            fp: true,
+            hal: Option.None,
+            objects: vec.Vec::<string.String>.new(),
+        };
+    }
+}
+
+pub fn parse_u64_addr(raw: &[u8]) -> Option<u64> {
+    let (a, b) = text.trim_range(raw);
+    let t = &raw[a..b];
+    if t.len() == 0 { return Option.None; }
+    let mut radix: u64 = 10;
+    let mut digits = t;
+    if t.len() >= 2 && t[0] == 48 && (t[1] == 120 || t[1] == 88) {
+        radix = 16;
+        digits = &t[2..t.len()];
+    }
+    if digits.len() == 0 || digits[0] == 95 || digits[digits.len() - 1] == 95 { return Option.None; }
+    let max: u64 = 0xffff_ffff_ffff_ffff;
+    let mut v: u64 = 0;
+    let mut seen = false;
+    for k in 0..digits.len() {
+        let c = digits[k];
+        if c == 95 { continue; }
+        let dv = digit_value(c) as u64;
+        if dv >= radix { return Option.None; }
+        if v > (max - dv) / radix { return Option.None; }
+        v = v * radix + dv;
+        seen = true;
+    }
+    return if seen then Option.Some(v) else Option.None;
+}
+
+pub fn parse_str_array(raw: &[u8]) -> Option<vec.Vec<string.String>> {
+    let mut p = P.{ s: raw, i: 0 };
+    p.ws_nl();
+    if p.peek() != 91 { return Option.None; }
+    p.i = p.i + 1;
+    let mut out = vec.Vec::<string.String>.new();
+    loop {
+        p.ws_nl();
+        if p.peek() == 93 {
+            p.i = p.i + 1;
+            p.ws_nl();
+            return if p.at_end() then Option.Some(out) else Option.None;
+        }
+        let c = p.peek();
+        let mut s = vec.Vec::<u8>.new();
+        if c == 34 {
+            match p.basic_string() {
+                Result.Ok(b) => { s = b; }
+                Result.Err(_) => { return Option.None; }
+            }
+        } else if c == 39 {
+            match p.literal_string() {
+                Result.Ok(b) => { s = b; }
+                Result.Err(_) => { return Option.None; }
+            }
+        } else {
+            return Option.None;
+        }
+        out.push(text.string_of(s.as_slice()));
+        p.ws_nl();
+        if p.peek() == 44 {
+            p.i = p.i + 1;
+            continue;
+        }
+        if p.peek() == 93 {
+            p.i = p.i + 1;
+            p.ws_nl();
+            return if p.at_end() then Option.Some(out) else Option.None;
+        }
+        return Option.None;
+    }
+}
+
+pub fn read_bare_config(src: &[u8]) -> BareConfig {
+    let mut cfg = BareConfig.default();
+    let (doc, _) = read(src);
+    let mut te: usize = 0;
+    match doc.find(0, mem.str_bytes("target")) {
+        Option.Some(x) => { te = x; }
+        Option.None => { return cfg; }
+    }
+    let mut tt: u32 = 0;
+    match doc.sub_table(te) {
+        Option.Some(x) => { tt = x; }
+        Option.None => { return cfg; }
+    }
+    let mut ne: usize = 0;
+    match doc.find(tt, mem.str_bytes("aarch64-none")) {
+        Option.Some(x) => { ne = x; }
+        Option.None => { return cfg; }
+    }
+    let mut nt: u32 = 0;
+    match doc.sub_table(ne) {
+        Option.Some(x) => { nt = x; }
+        Option.None => { return cfg; }
+    }
+    let es = doc.entries(nt);
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        let key = doc.e_key.get_ref(e).as_slice();
+        let kind = doc.e_kind.as_slice()[e];
+        let (lo, hi) = doc.value_span(e);
+        if text.eq_str(key, "base_addr") {
+            let raw = if kind == V_STR then doc.e_str.get_ref(e).as_slice() else if (hi as usize) <= src.len() && lo < hi then &src[(lo as usize)..(hi as usize)] else mem.str_bytes("");
+            match parse_u64_addr(raw) {
+                Option.Some(v) => {
+                    cfg.has_base_addr = true;
+                    cfg.base_addr = v;
+                }
+                Option.None => {}
+            }
+        } else if text.eq_str(key, "phys_addr") {
+            let raw = if kind == V_STR then doc.e_str.get_ref(e).as_slice() else if (hi as usize) <= src.len() && lo < hi then &src[(lo as usize)..(hi as usize)] else mem.str_bytes("");
+            match parse_u64_addr(raw) {
+                Option.Some(v) => {
+                    cfg.has_phys_addr = true;
+                    cfg.phys_addr = v;
+                }
+                Option.None => {}
+            }
+        } else if text.eq_str(key, "fp") && kind == V_OTHER && (hi as usize) <= src.len() && lo < hi {
+            let raw = &src[(lo as usize)..(hi as usize)];
+            if text.eq_str(raw, "false") {
+                cfg.has_fp = true;
+                cfg.fp = false;
+            } else if text.eq_str(raw, "true") {
+                cfg.has_fp = true;
+                cfg.fp = true;
+            }
+        } else if text.eq_str(key, "hal") && kind == V_STR {
+            cfg.hal = Option.Some(text.string_of(doc.e_str.get_ref(e).as_slice()));
+        } else if text.eq_str(key, "objects") && kind == V_OTHER && (hi as usize) <= src.len() && lo < hi {
+            match parse_str_array(&src[(lo as usize)..(hi as usize)]) {
+                Option.Some(arr) => { cfg.objects = arr; }
+                Option.None => {}
+            }
+        }
+    }
+    return cfg;
 }
 
 pub fn system_library(target: &[u8]) -> &str {

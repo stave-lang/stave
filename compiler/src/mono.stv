@@ -432,11 +432,10 @@ impl lw.Lower {
                 fixed.push(d as% u32);
                 taken.as_mut_slice()[d] = true;
             }
-            // the runtime fns the compiler's own start, trap, and signal code calls
-            // (contracts/intrinsics.md "Paths fixed by the compiler")
             let rt = ["runtime.panic.trap", "runtime.panic.trap_msg", "runtime.start.entry", "runtime.panic.on_signal"];
             let lib = x.fl.link & files.LINK_LIB != 0;
-            for k in 0..(if lib then 2 else rt.len()) { add_root(x, &ii, x.kn.find(rt[k]), &mut fixed, &mut taken); }
+            let is_none = bytes.is_none_target(x.target);
+            for k in 0..(if lib || is_none then 2 else rt.len()) { add_root(x, &ii, x.kn.find(rt[k]), &mut fixed, &mut taken); }
             if lib {
                 let names = ["acquire", "enter", "release", "refused", "set_hooks", "panic_count", "last_panic_copy", "last_panic_ptr", "last_panic_len"];
                 for k in 0..names.len() { add_root(x, &ii, built_in(x, "runtime.lib", names[k]), &mut fixed, &mut taken); }

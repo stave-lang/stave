@@ -27,6 +27,7 @@ import ir.print;
 import ir.read;
 import obj.archive;
 import obj.elf;
+import obj.elfin;
 import obj.gpu_program_image;
 import obj.image;
 import obj.relobj;
@@ -642,23 +643,38 @@ pub fn emit_and_link_gpu_ex(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut v
     return emit_and_link_full(rm, gpu, Option.None, Option.None, err, out);
 }
 
-// Options of `stave build` for codegen and link: `.stave.gpu` RuntimeConfig and host shim linking
-// on `--target gpu-sm86`, and `--names`.
+pub struct BareMetalOpts {
+    pub no_fp: bool,
+    pub has_base_addr: bool,
+    pub base_addr: u64,
+    pub has_phys_addr: bool,
+    pub phys_addr: u64,
+    pub objects: vec.Vec<string.String>,
+}
+
+impl BareMetalOpts {
+    pub fn default() -> BareMetalOpts {
+        return BareMetalOpts.{
+            no_fp: false,
+            has_base_addr: false,
+            base_addr: 0,
+            has_phys_addr: false,
+            phys_addr: 0,
+            objects: vec.Vec::<string.String>.new(),
+        };
+    }
+}
+
 pub struct GpuBuildOpts {
     pub cfg: manifest_check.GpuConfig,
     pub has_run: bool,
     pub run_stack: u64,
     pub timings: bool,
     pub alloc_check: bool,
-    // The host shim to link into; None: `image_only` decides.
     pub shim_path: Option<string.String>,
-    // With no `shim_path`: return the bare `.stave.gpu` image for the caller to link
-    // (`build_cmd.build_root`). Unset, a gpu build without a shim is an internal error: the bare
-    // image is no executable.
     pub image_only: bool,
-    // `--names`: function names in a `--release` image (wasm32: the `name` section). A debug image
-    // has them anyway; native targets ignore it.
     pub names: bool,
+    pub bare: BareMetalOpts,
 }
 
 impl GpuBuildOpts {
@@ -672,6 +688,7 @@ impl GpuBuildOpts {
             shim_path: Option.None,
             image_only: false,
             names: false,
+            bare: BareMetalOpts.default(),
         };
     }
 }
@@ -880,7 +897,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     if bytes.is_gpu_target(rm.target) {
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
-    let (img, _) = emit_native(rm, gpu, release, t_start, err, out)?;
+    let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, err, out)?;
     let t_emitted = t_start + out.codegen_ns;
     match elf.link(&img) {
         Result.Ok(b) => {
@@ -903,12 +920,20 @@ fn native_machine(target: u32, err: &mut vec.Vec<u8>) -> Result<u8, i32> {
     }
 }
 
-fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
+fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &BareMetalOpts, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
     let mach = native_machine(rm.target, err)?;
-    let opts = if release then image.Options.release(mach) else image.Options.debug(mach);
+    let mut opts = if release then image.Options.release(mach) else image.Options.debug(mach);
+    if bytes.is_none_target(rm.target) {
+        opts.gnu_stack = false;
+        if bare.has_base_addr { opts.base_addr = bare.base_addr; }
+        if bare.has_phys_addr {
+            opts.has_phys_addr = true;
+            opts.phys_addr = bare.phys_addr;
+        }
+    }
     let mut img = image.Image.new(mach, opts);
     let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
-    let (made, graph) = native.emit(rm, release, features.baseline(rm.target), &mut img);
+    let (made, graph) = native.emit_with_opts(rm, release, bare.no_fp, features.baseline(rm.target), &mut img);
     match &made {
         Result.Ok(_) => {}
         Result.Err(f) => { return Result.Err(refused(f, "codegen", err)); }
@@ -930,7 +955,8 @@ fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: 
                 traps.push(tr);
                 sym.push(fs[f] != cg.NONE);
             }
-            let rep = stack.compute(g, rm, frame.as_slice(), traps.as_slice(), rm.main);
+            let entry_fn = if rm.main != model.NONE then rm.main else if bytes.is_none_target(rm.target) then find_start_export(rm) else model.NONE;
+            let rep = stack.compute(g, rm, frame.as_slice(), traps.as_slice(), entry_fn);
             let mut rf = vec.Vec::<u32>.new();
             let mut rn = vec.Vec::<u64>.new();
             let (def, main_b) = rep.table(sym.as_slice(), &mut rf, &mut rn);
@@ -960,6 +986,23 @@ fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: 
     match emitted.finish(&mut img) {
         Result.Ok(_) => {}
         Result.Err(f) => { return Result.Err(refused(&f, "link", err)); }
+    }
+    for oi in 0..bare.objects.len() {
+        let op = bare.objects.get_ref(oi).as_str();
+        match io.read_file(op) {
+            Result.Ok(ob) => {
+                match elfin.merge_elf_rel(&mut img, ob.as_slice()) {
+                    Result.Ok(()) => {}
+                    Result.Err(msg) => { return Result.Err(link_failed(msg.as_slice(), err)); }
+                }
+            }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                let s = f"stave: cannot read object {op}: {m}\n";
+                err.extend_from_slice(s.as_bytes());
+                return Result.Err(EXIT_USAGE);
+            }
+        }
     }
     return Result.Ok((img, emitted.into_syms()));
 }
@@ -1063,7 +1106,8 @@ pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32)
     let mut out = Emit.new();
     let release = rm.mode == model.MODE_RELEASE;
     let ret = rm.fn_ret.as_slice()[main as usize];
-    match emit_native(&*rm, gpu, release, time.now_ns(), &mut err, &mut out) {
+    let empty_bare = BareMetalOpts.default();
+    match emit_native(&*rm, gpu, release, &empty_bare, time.now_ns(), &mut err, &mut out) {
         Result.Ok((img, syms)) => {
             let id = img.lookup(mem.str_bytes(stubs.MAIN));
             if id == image.NONE { return Option.None; }
@@ -1101,8 +1145,15 @@ fn has_symbol_export(m: &model.Module) -> bool {
     return false;
 }
 
-// Compiles a loaded IR module `m` (`base_pass` runs the base release passes on `release checked`
-// text), writing errors into `err` and returning the linked static ELF64 or `.wasm` image bytes.
+fn find_start_export(m: &model.Module) -> u32 {
+    for f in 0..m.fns() {
+        if m.has_body(f) && (m.fn_flags.as_slice()[f] & model.F_SYMBOL) != 0 && m.fn_sym.row(f).eq(mem.str_bytes("_start")) {
+            return f as% u32;
+        }
+    }
+    return model.NONE;
+}
+
 pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     if m.level == model.LEVEL_LOWERED {
         canon.canon(m);
@@ -1114,7 +1165,8 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
     }
     let is_wasm = bytes.is_wasm_target(m.target);
     let is_gpu = bytes.is_gpu_target(m.target);
-    if m.main == model.NONE && !(is_wasm && has_symbol_export(&*m)) {
+    let is_none = bytes.is_none_target(m.target);
+    if m.main == model.NONE && !(is_wasm && has_symbol_export(&*m)) && !(is_none && find_start_export(&*m) != model.NONE) {
         let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
         err.extend_from_slice(s.as_bytes());
         return Result.Err(EXIT_USER);

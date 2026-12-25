@@ -167,6 +167,6 @@ test fn dup_unknown_target_names_wasm32() {
     let mut args = dup_cmd.default_args();
     match dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--target", "nope"]).as_slice(), &mut args) {
         Result.Ok(_) => { debug.assert(false, "unknown target must fail"); }
-        Result.Err(msg) => { debug.assert(text.eq_str(msg.as_bytes(), "unknown target `nope` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86, wasm32[+simd128])"), msg.as_str()); }
+        Result.Err(msg) => { debug.assert(text.eq_str(msg.as_bytes(), "unknown target `nope` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], aarch64-none, gpu-sm86, wasm32[+simd128])"), msg.as_str()); }
     }
 }

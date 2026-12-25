@@ -89,6 +89,10 @@ fn is_linker_symbol(name: &[u8]) -> bool {
 }
 
 pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    sig_diags_for(d, sg, ds, md, fl, nm, lx, set, t, tree, false);
+}
+
+pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, allow_start: bool) {
     let mut first = umap.Map.new();
     let mut fd = vec.Vec::<u32>.new();
     let mut fe = vec.Vec::<u32>.new();
@@ -108,7 +112,8 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
             d.arg("name", name);
             d.end(nf, ns, nz);
         }
-        let taken = if lib && is_lib_symbol(name) then "library" else if lib && is_linker_symbol(name) then "linker" else if text.eq_str(name, "_start") || text.starts_with(name, mem.str_bytes("__stave")) then "reserved" else "";
+        let is_start = text.eq_str(name, "_start");
+        let taken = if lib && is_lib_symbol(name) then "library" else if lib && is_linker_symbol(name) then "linker" else if (is_start && !allow_start) || text.starts_with(name, mem.str_bytes("__stave")) then "reserved" else "";
         if mem.str_bytes(taken).len() > 0 {
             d.begin(812, taken);
             d.arg("name", name);

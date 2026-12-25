@@ -9,6 +9,7 @@ import cg;
 import inst;
 import intrin;
 import isel;
+import profile;
 import simd;
 import be.blocks;
 import be.layout;
@@ -182,6 +183,7 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
     }
     let mut walk = layout.MaskWalk.new();
     let mut an = analysis.Analysis.new();
+    an.no_fp = cx.no_fp;
     an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
     // Long branch veneers start off and turn on once, when a conditional or 14-bit branch is out
     // of range; that round goes through the same home checks as every other.
@@ -428,15 +430,17 @@ fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.H
                     cg.bump_cand_g(cand_g, ic.lo, w * cg.mov_imm_cost(ic.lo, 64u32));
                 }
                 Option.None => {
-                    match g.float_bits(o) {
-                        Option.Some(bits) => {
-                            let is_s = g.konst(o).0 == model.C_F32;
-                            let fb = if is_s then (bits & 0xffff_ffffu64) else bits;
-                            let fv = if is_s then (mem.f32_from_bits(fb as% u32) as f64) else mem.f64_from_bits(fb);
-                            let fcost = if fb == 0u64 || (fv == fv && asm.encode_fp8(fv).is_some()) then 2u32 else (cg.mov_imm_cost(fb, if is_s then 32u32 else 64u32) + 1u32);
-                            cg.bump_cand_f(cand_f, if is_s then cg.CK_F32 else cg.CK_F64, fb, 0u64, w * fcost);
+                    if !g.no_fp {
+                        match g.float_bits(o) {
+                            Option.Some(bits) => {
+                                let is_s = g.konst(o).0 == model.C_F32;
+                                let fb = if is_s then (bits & 0xffff_ffffu64) else bits;
+                                let fv = if is_s then (mem.f32_from_bits(fb as% u32) as f64) else mem.f64_from_bits(fb);
+                                let fcost = if fb == 0u64 || (fv == fv && asm.encode_fp8(fv).is_some()) then 2u32 else (cg.mov_imm_cost(fb, if is_s then 32u32 else 64u32) + 1u32);
+                                cg.bump_cand_f(cand_f, if is_s then cg.CK_F32 else cg.CK_F64, fb, 0u64, w * fcost);
+                            }
+                            Option.None => {}
                         }
-                        Option.None => {}
                     }
                 }
             }
@@ -688,6 +692,8 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             cg.ck(g.a.mov_imm(cg.W, cg.xr(1), tr.site as u64))?;
             g.a.bl_sym(g.cx.trap_sym);
             g.a.brk(0);
+        } else if g.m.target == profile.TARGET_NONE {
+            g.a.udf(0);
         } else {
             g.a.brk((0x100u32 + (tr.kind as u32)) as% u16);
         }
@@ -717,7 +723,11 @@ fn alt_entry(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         }
     }
     let skip = g.a.new_label();
-    cg.ck(g.a.mrs_tpidr_el0(cg.s16()))?;
+    if g.m.target == profile.TARGET_NONE {
+        cg.ck(g.a.mrs_tpidr_el1(cg.s16()))?;
+    } else {
+        cg.ck(g.a.mrs_tpidr_el0(cg.s16()))?;
+    }
     cg.ck(g.a.ldr(inst.MemSize.X, cg.s17(), inst.Addr.Off(cg.s16(), stub.BLOCK_ALT_SIZE as i64)))?;
     cg.ck(g.a.cbz(cg.X, cg.s17(), skip))?;
     cg.ck(g.a.ldr(inst.MemSize.X, cg.s16(), inst.Addr.Off(cg.s16(), stub.BLOCK_ALT_TOP as i64)))?;

@@ -1154,10 +1154,21 @@ impl asm.Asm {
         return Result.Ok(());
     }
 
-    // `msr tpidr_el0, xt` (`rt` is `x0..x30` or `xzr`).
     pub fn msr_tpidr_el0(&mut self, rt: asm.Reg) -> Result<(), asm.EncError> {
         let t = zr(rt)?;
         self.word(0xd51b_d040 | t);
+        return Result.Ok(());
+    }
+
+    pub fn mrs_tpidr_el1(&mut self, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd538_d080 | t);
+        return Result.Ok(());
+    }
+
+    pub fn msr_tpidr_el1(&mut self, rt: asm.Reg) -> Result<(), asm.EncError> {
+        let t = zr(rt)?;
+        self.word(0xd518_d080 | t);
         return Result.Ok(());
     }
 

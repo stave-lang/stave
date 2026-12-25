@@ -1,0 +1,296 @@
+import oscall.sys;
+import std.bytes;
+
+pub const EPERM: isize = 1;
+pub const ENOENT: isize = 2;
+pub const EINTR: isize = 4;
+pub const EACCES: isize = 13;
+pub const ENOMEM: isize = 12;
+pub const EEXIST: isize = 17;
+pub const EISDIR: isize = 21;
+pub const EINVAL: isize = 22;
+pub const ENOSYS: isize = 38;
+pub const ENAMETOOLONG: isize = 36;
+pub const EAGAIN: isize = 11;
+
+pub const STDIN: i32 = 0;
+pub const STDOUT: i32 = 1;
+pub const STDERR: i32 = 2;
+pub const AT_FDCWD: i32 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
+pub const O_TRUNC: u32 = 512;
+pub const O_CLOEXEC: u32 = 524288;
+pub const O_PATH: u32 = 2097152;
+pub const AT_REMOVEDIR: u32 = 512;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 256;
+pub const O_NONBLOCK: u32 = 2048;
+pub const O_NOFOLLOW: u32 = sys.O_NOFOLLOW;
+
+pub const STAT_SIZE: usize = 144;
+pub const STAT_MODE_OFF: usize = sys.STAT_MODE_OFF;
+pub const STAT_UID_OFF: usize = sys.STAT_UID_OFF;
+pub const STAT_GID_OFF: usize = sys.STAT_GID_OFF;
+pub const STAT_NLINK_OFF: usize = sys.STAT_NLINK_OFF;
+pub const STAT_NLINK_LEN: usize = sys.STAT_NLINK_LEN;
+pub const STAT_DEV_OFF: usize = 0;
+pub const STAT_INO_OFF: usize = 8;
+pub const STAT_SIZE_OFF: usize = 48;
+pub const STAT_MTIME_OFF: usize = 88;
+pub const STAT_CTIME_OFF: usize = 104;
+pub const S_IFMT: u32 = 61440;
+pub const S_IFDIR: u32 = 16384;
+pub const S_IFREG: u32 = 32768;
+
+pub const DIRENT_RECLEN_OFF: usize = 16;
+pub const DIRENT_TYPE_OFF: usize = 18;
+pub const DIRENT_NAME_OFF: usize = 19;
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+pub const PROT_NONE: u32 = 0;
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const MAP_PRIVATE: u32 = 2;
+pub const MAP_FIXED: u32 = 16;
+pub const MAP_ANONYMOUS: u32 = 32;
+pub const MAP_NORESERVE: u32 = 16384;
+pub const MAP_STACK: u32 = 131072;
+pub const MAP_FIXED_NOREPLACE: u32 = 1048576;
+pub const MREMAP_MAYMOVE: u32 = 1;
+
+pub const SIGABRT: i32 = 6;
+pub const SIGBUS: i32 = 7;
+pub const SIGSEGV: i32 = 11;
+pub const SIG_DFL: usize = 0;
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIGPIPE_SET: u64 = 1u64 << 12;
+pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 6);
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+
+pub const CLONE_THREAD_FLAGS: u64 = 0x003D_0F00;
+pub const FUTEX_WAIT: i32 = 0;
+pub const FUTEX_WAKE: i32 = 1;
+pub const FUTEX_PRIVATE: i32 = 128;
+
+pub const SIGKILL: i32 = 9;
+pub const SIGCHLD: usize = 17;
+pub const WNOHANG: i32 = 1;
+pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_EXEC: u32 = 16;
+pub const EBADF: isize = 9;
+pub const EPIPE: isize = 32;
+pub const POLLIN: u16 = 1;
+pub const POLLOUT: u16 = 4;
+pub const POLLERR: u16 = 8;
+pub const POLLHUP: u16 = 16;
+
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+pub const AT_NULL: usize = 0;
+pub const AT_PAGESZ: usize = 6;
+pub const AT_HWCAP: usize = 16;
+pub const AT_RANDOM: usize = 25;
+pub const AT_HWCAP2: usize = 26;
+
+pub unsafe("uctx is the interrupted exception frame pointer")
+fn signal_pc(_uctx: usize) -> usize {
+    return 0;
+}
+
+pub fn close(_fd: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn stat_time_ns(_st: &[u8], _off: usize) -> u64 {
+    return 0;
+}
+
+pub fn fsync(_fd: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn fchmod(_fd: i32, _mode: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn map_pages(_len: usize, _hints: u32) -> isize {
+    return -ENOMEM;
+}
+
+pub unsafe("freestanding stub")
+fn munmap(_addr: usize, _len: usize) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn mremap(_old_addr: usize, _old_len: usize, _new_len: usize, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn mprotect(_addr: usize, _len: usize, _prot: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn futex(_uaddr: *mut u32, _op: i32, _val: u32, _timeout: usize, _uaddr2: usize, _val3: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn sched_getaffinity(_pid: i32, _mask: &mut [u64]) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn spawn_thread(_stack: usize, _size: usize, _tid: *mut u32, _tls: usize, _arg: usize) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("p is a runtime.state Block of this thread that outlives it")
+fn set_thread_pointer(p: usize) -> isize {
+    return unsafe("p is a runtime.state Block of this thread that outlives it") sys.set_thread_pointer(p);
+}
+
+pub fn sched_yield() -> isize {
+    return 0;
+}
+
+pub fn mask_set(_how: i32, _set: u64) -> u64 {
+    return 0;
+}
+
+pub fn write_report(_b: &[u8]) {}
+
+pub fn default_action(_sig: i32) {}
+
+pub fn abort() -> never {
+    let _ = sys.exit_group(134);
+    loop {}
+}
+
+pub fn abort_with(_b: &[u8]) -> never {
+    abort();
+}
+
+pub fn exit_group(code: i32) -> never {
+    let _ = sys.exit_group(code as% usize);
+    loop {}
+}
+
+pub fn getpid() -> i32 {
+    return 1;
+}
+
+pub fn kill(_pid: i32, _sig: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn gettid() -> i32 {
+    return 1;
+}
+
+pub fn tgkill(_tgid: i32, _tid: i32, _sig: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn fork() -> isize {
+    return -ENOSYS;
+}
+
+pub fn execve(_path: &bytes.CStr, _argv: &bytes.CList, _envp: &bytes.CList) -> isize {
+    return -ENOSYS;
+}
+
+pub fn wait4(_pid: i32, _status: &mut [i32; 1], _options: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn pipe2(_fds: &mut [i32; 2], _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn dup3(_oldfd: i32, _newfd: i32, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn dup_min(_fd: i32, _min: i32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn clock_gettime(_clock: i32, _ts: &mut [i64; 2]) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("freestanding stub")
+fn rt_sigaction(_sig: i32, _act: *const u64, _old: *mut u64) -> isize {
+    return 0;
+}
+
+pub unsafe("freestanding stub")
+fn sigaltstack(_ss: *const u64, _old: *mut u64) -> isize {
+    return 0;
+}
+
+pub fn read(_fd: i32, _to: &mut bytes.Room) -> isize {
+    return -ENOSYS;
+}
+
+pub fn getdents64(_fd: i32, _to: &mut bytes.Room) -> isize {
+    return -ENOSYS;
+}
+
+pub fn readlinkat(_dirfd: i32, _path: &bytes.CStr, _to: &mut bytes.Room) -> isize {
+    return -ENOSYS;
+}
+
+pub fn write(_fd: i32, _b: &[u8]) -> isize {
+    return -ENOSYS;
+}
+
+pub fn openat(_dirfd: i32, _path: &bytes.CStr, _flags: u32, _mode: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn fstat(_fd: i32, _st: &mut [u8; 144]) -> isize {
+    return -ENOSYS;
+}
+
+pub fn renameat2(_olddir: i32, _old: &bytes.CStr, _newdir: i32, _new: &bytes.CStr, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn mkdirat(_dirfd: i32, _path: &bytes.CStr, _mode: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn unlinkat(_dirfd: i32, _path: &bytes.CStr, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn utimensat_now(_dirfd: i32, _path: &bytes.CStr, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn chdir(_path: &bytes.CStr) -> isize {
+    return -ENOSYS;
+}
+
+pub fn memfd_create(_name: &bytes.CStr, _flags: u32) -> isize {
+    return -ENOSYS;
+}
+
+pub fn ppoll(_fds: &mut [u32], _ts: Option<&mut [i64; 2]>) -> isize {
+    return -ENOSYS;
+}

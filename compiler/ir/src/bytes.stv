@@ -4,9 +4,8 @@ import std.idx;
 import std.mem;
 import std.vec;
 
-// The canonical target names (`x86_64-linux` is written `x86_64-linux-v2`), by row.
-pub const TARGETS: &str = "x86_64-linux-v2 x86_64-linux-v3 x86_64-linux-v4 aarch64-linux aarch64-linux+sve aarch64-linux+sve2 gpu-sm86 wasm32 wasm32+simd128";
-pub const N_TARGETS: u32 = 9;
+pub const TARGETS: &str = "x86_64-linux-v2 x86_64-linux-v3 x86_64-linux-v4 aarch64-linux aarch64-linux+sve aarch64-linux+sve2 gpu-sm86 wasm32 wasm32+simd128 aarch64-none";
+pub const N_TARGETS: u32 = 10;
 
 pub fn is_wasm_target(t: u32) -> bool {
     return t == 7 || t == 8;
@@ -14,6 +13,10 @@ pub fn is_wasm_target(t: u32) -> bool {
 
 pub fn is_gpu_target(t: u32) -> bool {
     return t == 6;
+}
+
+pub fn is_none_target(t: u32) -> bool {
+    return t == 9;
 }
 
 const NONE: u32 = idx.NONE;

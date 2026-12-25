@@ -23,7 +23,7 @@ pub enum Emitted {
 
 pub fn machine(target_row: u32) -> Option<u8> {
     if target_row <= 2 { return Option.Some(image.M_X86_64); }
-    if target_row == profile.TARGET_BASE { return Option.Some(image.M_AARCH64); }
+    if target_row == profile.TARGET_BASE || target_row == profile.TARGET_NONE { return Option.Some(image.M_AARCH64); }
     return Option.None;
 }
 
@@ -80,14 +80,14 @@ fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Imag
     return (res, graph);
 }
 
-fn emit_a64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+fn emit_a64(m: &model.Module, release: bool, no_fp: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
     let graph = if m.has_stack then Option.Some(stack.graph(m)) else Option.None;
     let none = [0u32; 0];
     let slots = match &graph {
         Option.Some(g) => g.slots.as_slice(),
         Option.None => &none[0..0],
     };
-    let res: Result<Emitted, Fault> = match a64_module.emit(m, release, baseline, slots, img) {
+    let res: Result<Emitted, Fault> = match a64_module.emit_with_opts(m, release, baseline, no_fp, slots, img) {
         Result.Ok(e) => Result.Ok(Emitted.A64(e)),
         Result.Err(f) => Result.Err(a64_fault(&f)),
     };
@@ -95,8 +95,12 @@ fn emit_a64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Imag
 }
 
 pub fn emit(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+    return emit_with_opts(m, release, false, baseline, img);
+}
+
+pub fn emit_with_opts(m: &model.Module, release: bool, no_fp: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
     if img.machine == image.M_X86_64 { return emit_x64(m, release, baseline, img); }
-    if img.machine == image.M_AARCH64 { return emit_a64(m, release, baseline, img); }
+    if img.machine == image.M_AARCH64 { return emit_a64(m, release, no_fp, baseline, img); }
     let mut t = vec.Vec::<u8>.new();
     bytes.push_str(&mut t, "no code generator for machine ");
     bytes.push_u32(&mut t, img.machine as u32);

@@ -1,0 +1,97 @@
+import own.blocks;
+import runtime.os;
+
+pub struct Pages {
+    lo: usize,
+    len: usize,
+}
+
+pub fn map(_len: usize, _hints: u32) -> Result<Pages, isize> {
+    return Result.Err(-os.ENOMEM);
+}
+
+impl Pages {
+    pub unsafe("pages: lo..lo+len is caller-owned writable memory")
+    fn from_raw(lo: usize, len: usize) -> Pages {
+        return Pages.{ lo: lo, len: len };
+    }
+
+    pub fn addr(&self) -> usize {
+        return self.lo;
+    }
+
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn into_raw(self) -> usize {
+        return self.lo;
+    }
+
+    pub fn into_region(self) -> blocks.Region {
+        return unsafe("a Pages is the only name of its pages, and it ends here") blocks.Region.from_raw(self.lo, self.len);
+    }
+
+    pub fn unmap(self) -> bool {
+        return true;
+    }
+
+    pub fn resize(self, _len: usize) -> Result<Pages, Pages> {
+        return Result.Err(self);
+    }
+
+    pub fn split(self, _at: usize) -> Result<(Pages, Pages), isize> {
+        return Result.Err(-os.EINVAL);
+    }
+
+    pub fn fence(self, _holes: &[(usize, usize)]) -> Result<Fenced, isize> {
+        return Result.Err(-os.EINVAL);
+    }
+
+    pub fn words(&mut self) -> &mut [u64] from self {
+        let mut w: [usize; 2] = [self.lo, self.len / 8];
+        let q = &mut w as *mut [usize; 2] as *mut &mut [u64];
+        return unsafe("w is the slice of the whole words of pages that only self names") q.read();
+    }
+}
+
+pub struct Fenced {
+    p: Pages,
+    top: usize,
+}
+
+impl Fenced {
+    pub fn place<T>(&mut self, _at: usize, _v: T) -> Option<*mut T> {
+        return Option.None;
+    }
+
+    pub fn into_raw(self) -> usize {
+        let Fenced.{ p, top: _ } = self;
+        return p.lo;
+    }
+
+    pub fn unmap(self) -> bool {
+        return true;
+    }
+}
+
+pub struct Stack {
+    head: usize,
+    len: usize,
+}
+
+pub const EMPTY: Stack = Stack.{ head: 0, len: 0 };
+
+impl Stack {
+    pub fn push(&mut self, _p: Pages) -> bool {
+        return false;
+    }
+
+    pub fn pop(&mut self) -> *mut u8 {
+        return 0usize as *mut u8;
+    }
+
+    pub fn next(&mut self) -> Option<Pages> {
+        return Option.None;
+    }
+}

@@ -249,9 +249,8 @@ pub struct Analysis {
     pub loop_end: vec.Vec<u32>,
     pub loop_parent: vec.Vec<u32>,
     pub irreducible: bool,
-    // Frame policy of `run`: `full` gives every value of a register class a home, even one a
-    // register owns; `force` lists values that get one in any case.
     pub full: bool,
+    pub no_fp: bool,
     pub force: vec.Vec<u32>,
 
     ins_lo: usize,
@@ -325,6 +324,7 @@ impl Analysis {
             loop_parent: vec.Vec::<u32>.new(),
             irreducible: false,
             full: false,
+            no_fp: false,
             force: vec.Vec::<u32>.new(),
             ins_lo: 0,
             scratch_need: 0,
@@ -626,6 +626,35 @@ impl Analysis {
                 }
             }
         }
+        if self.no_fp {
+            let fi = bd.f;
+            let p0 = m.blk_val_lo.as_slice()[bd.blo] as usize;
+            let np = m.blk_param_n.as_slice()[bd.blo] as usize;
+            for pi in 0..np {
+                let t = m.val_ty.as_slice()[p0 + pi] as usize;
+                if t < tys.len() {
+                    let bad_fp = match tys[t] {
+                        abi.Ty.Sc(s) => s.is_fp(),
+                        abi.Ty.Vec(_) => true,
+                        _ => false,
+                    };
+                    if bad_fp {
+                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, fi, "floating-point and SIMD types are disabled under --no-fp"));
+                    }
+                }
+            }
+            let rt = m.fn_ret.as_slice()[fi];
+            if rt != NONE && (rt as usize) < tys.len() {
+                let bad_fp = match tys[rt as usize] {
+                    abi.Ty.Sc(s) => s.is_fp(),
+                    abi.Ty.Vec(_) => true,
+                    _ => false,
+                };
+                if bad_fp {
+                    return Result.Err(fault_at(profile.FK_UNSUPPORTED, fi, "floating-point and SIMD types are disabled under --no-fp"));
+                }
+            }
+        }
         for v in 0..nv {
             if self.def_rpo.as_slice()[v] == NONE { continue; }
             let t = m.val_ty.as_slice()[vlo + v] as usize;
@@ -636,9 +665,18 @@ impl Analysis {
             let ty = tys[t];
             match ty {
                 abi.Ty.Sc(s) => {
+                    if self.no_fp && s.is_fp() {
+                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "floating-point and SIMD types are disabled under --no-fp"));
+                    }
                     self.kind.as_mut_slice()[v] = if s.is_fp() then Vk.Fpr(s) else Vk.Gpr(s);
                 }
-                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
+                abi.Ty.Vec(_) => {
+                    if self.no_fp {
+                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "floating-point and SIMD types are disabled under --no-fp"));
+                    }
+                    self.kind.as_mut_slice()[v] = Vk.Mem(ty);
+                }
+                abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
                     self.kind.as_mut_slice()[v] = Vk.Mem(ty);
                 }
                 abi.Ty.Bad(code) => {
@@ -1284,18 +1322,20 @@ impl Analysis {
     }
 
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
-        let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(true, true));
+        let base_pools = if self.no_fp then regalloc.Pools.{ int_saved: INTS, int_scratch: profile.OWN_G_SCRATCH_COUNT, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(true, true);
+        let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), base_pools);
         let (retry_g, retry_f) = self.scratch_param_stored(m, bd, asg.reg.as_slice());
         let cls = self.class.as_slice();
         let mut use_g = true;
         if retry_g {
-            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(false, true));
+            let g_pools = if self.no_fp then regalloc.Pools.{ int_saved: INTS, int_scratch: 0u8, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(false, true);
+            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), g_pools);
             if self.accept_retry(m, bd, &asg, &alt, false) {
                 asg = alt;
                 use_g = false;
             }
         }
-        if retry_f {
+        if retry_f && !self.no_fp {
             let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(use_g, false));
             if self.accept_retry(m, bd, &asg, &alt, true) {
                 asg = alt;
@@ -1451,9 +1491,11 @@ impl Analysis {
                 self.saved.push(SavedReg.{ fp: false, reg: 19u8 + r });
             }
         }
-        for r in 0..FLOATS {
-            if (asg.float_used & (1u32 << (r as u32))) != 0 {
-                self.saved.push(SavedReg.{ fp: true, reg: 8u8 + r });
+        if !self.no_fp {
+            for r in 0..FLOATS {
+                if (asg.float_used & (1u32 << (r as u32))) != 0 {
+                    self.saved.push(SavedReg.{ fp: true, reg: 8u8 + r });
+                }
             }
         }
         self.saves_at.extend_from_slice(asg.saves_at.as_slice());

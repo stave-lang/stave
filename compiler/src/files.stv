@@ -28,6 +28,7 @@ import prims.col;
 import prims.ragged;
 import prims.scan;
 import text;
+import ir.bytes;
 import ir.umap;
 import std.idx;
 import std.io;
@@ -688,6 +689,7 @@ impl Loader {
             for k in 0..fs.len() { mods.push(module_of(fs.get_ref(k).as_str())); }
             if link & LINK_LIB != 0 { overlay(dir_lossy.as_str(), "lib", t, &mut fs, &mut mods, &mut deps); }
             if link & LINK_HOSTED != 0 { overlay(dir_lossy.as_str(), "hosted", t, &mut fs, &mut mods, &mut deps); }
+            if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) { overlay(dir_lossy.as_str(), "none", t, &mut fs, &mut mods, &mut deps); }
             self.specs.push(deps);
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
@@ -815,6 +817,9 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
+    if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) {
+        l.bind(s, "plat", r);
+    }
     loop {
         if queue.len() == 0 { break; }
         let p = match queue.pop() {
@@ -1033,11 +1038,17 @@ pub fn root_meta(fl: &FileList, root: &str) -> (bool, bool, string.String, bool,
     return (is_lib, single, pkg_name, has_run, run_stack);
 }
 
-// Returns optional `(initial_pages, max_pages)` from `[wasm]` of the root package's manifest.
 pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u32>, Option<u32>) {
     return match root_manifest_bytes(fl, single, pkg_name) {
         Option.Some(src) => manifest.read_wasm_pages(src),
         Option.None => (Option.None, Option.None),
+    };
+}
+
+pub fn root_bare_config(fl: &FileList, single: bool, pkg_name: &str) -> manifest.BareConfig {
+    return match root_manifest_bytes(fl, single, pkg_name) {
+        Option.Some(src) => manifest.read_bare_config(src),
+        Option.None => manifest.BareConfig.default(),
     };
 }
 

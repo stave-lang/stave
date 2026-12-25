@@ -162,6 +162,7 @@ pub fn target_name(t: &[u8]) -> &str {
     if text.eq_str(t, "aarch64-linux") { return "aarch64-linux"; }
     if text.eq_str(t, "aarch64-linux+sve") { return "aarch64-linux+sve"; }
     if text.eq_str(t, "aarch64-linux+sve2") { return "aarch64-linux+sve2"; }
+    if text.eq_str(t, "aarch64-none") { return "aarch64-none"; }
     if text.eq_str(t, "gpu-sm86") { return "gpu-sm86"; }
     return "";
 }
@@ -246,7 +247,7 @@ fn directive(w: u8, kw: &[u8], args: &[u8]) -> Result<One, string.String> {
         }
     } else if w == A_TARGET {
         let t = target_name(args);
-        if mem.str_bytes(t).len() == 0 { return Result.Err(f"TARGET: unknown target `{a}` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86)"); }
+        if mem.str_bytes(t).len() == 0 { return Result.Err(f"TARGET: unknown target `{a}` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], aarch64-none, gpu-sm86)"); }
         o.arg.extend_from_slice(mem.str_bytes(t));
     } else if w == A_ARGS {
         let ws = words(args);

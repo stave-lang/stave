@@ -11,6 +11,7 @@ import inst;
 import ir.arith;
 import ir.intrinsics;
 import ir.model;
+import profile;
 import std.mem;
 import std.vec;
 
@@ -390,13 +391,20 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.ThreadBlock => {
             g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("thread_block argument count")); }
-            cg.ck(g.a.mrs_tpidr_el0(cg.xr(0)))?;
+            if g.m.target == profile.TARGET_NONE {
+                cg.ck(g.a.mrs_tpidr_el1(cg.xr(0)))?;
+            } else {
+                cg.ck(g.a.mrs_tpidr_el0(cg.xr(0)))?;
+            }
             return bind_x0(g, res);
         }
         Intr.SetThreadBlock => {
             g.flush_all()?;
             if args.n != 1 { return Result.Err(cg.bad("set_thread_block argument count")); }
             load_arg_x(g, args, 0, cg.xr(0))?;
+            if g.m.target == profile.TARGET_NONE {
+                return cg.ck(g.a.msr_tpidr_el1(cg.xr(0)));
+            }
             return cg.ck(g.a.msr_tpidr_el0(cg.xr(0)));
         }
         Intr.CpuInit => {

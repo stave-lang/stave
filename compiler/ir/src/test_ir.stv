@@ -738,11 +738,12 @@ test fn variadic_int_consts_and_vec_fma_lanes() {
 }
 
 test fn wasm32_targets_simd128_and_intrinsics() {
-    debug.assert(bytes.N_TARGETS == 9, "9 target rows including wasm32 and wasm32+simd128");
+    debug.assert(bytes.N_TARGETS == 10, "10 target rows including wasm32, wasm32+simd128, and aarch64-none");
     debug.assert(bytes.target_row(mem.str_bytes("wasm32")) == 7 && bytes.target_row(mem.str_bytes("wasm32+simd128")) == 8, "wasm32 target rows");
+    debug.assert(bytes.target_row(mem.str_bytes("aarch64-none")) == 9 && bytes.is_none_target(9) && !bytes.is_none_target(3), "aarch64-none target row");
     debug.assert(bytes.is_wasm_target(7) && bytes.is_wasm_target(8) && !bytes.is_wasm_target(6) && !bytes.is_wasm_target(0), "is_wasm_target");
     debug.assert(features.COUNT == 27 && features.index(mem.str_bytes("simd128")) == 24, "simd128 feature index 24");
-    debug.assert(features.baseline(7) == 0 && features.baseline(8) == 0x100_0000, "wasm32 baselines");
+    debug.assert(features.baseline(7) == 0 && features.baseline(8) == 0x100_0000 && features.baseline(9) == 0, "wasm32 and aarch64-none baselines");
     debug.assert(intrinsics.ARCH_WASM == 4, "ARCH_WASM constant");
     debug.assert(intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32"))) == intrinsics.ARCH_WASM && intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32+simd128"))) == intrinsics.ARCH_WASM, "wasm32 target_arch");
 
