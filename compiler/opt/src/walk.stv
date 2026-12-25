@@ -27,7 +27,6 @@ const L_FACT: u8 = 3;
 const L_MASK: u8 = 4;
 
 const TREE: u32 = 32;
-const SEEN: usize = 8;
 const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 pub view struct With {
@@ -74,8 +73,6 @@ pub struct Walk {
     todo: vec.Vec<(u32, bool)>,
     path: vec.Vec<Step>,
     mask: usize,
-    seen: [u64; SEEN],
-    bool_at: [u64; 2 * SEEN],
     zero: u32,
     one: u32,
     pub changed: bool,
@@ -178,8 +175,6 @@ impl Walk {
             todo: vec.Vec::<(u32, bool)>.new(),
             path: vec.Vec::<Step>.new(),
             mask: 0,
-            seen: [0; SEEN],
-            bool_at: [0; 2 * SEEN],
             zero: NONE,
             one: NONE,
             changed: false,
@@ -490,68 +485,6 @@ impl Walk {
         self.g.doms(&mut self.gw);
         self.g.tree(&mut self.gw);
         self.steps = self.steps + b.live.len() as u64;
-    }
-
-    fn mark(&mut self, v: u32, side: usize) {
-        let h = umap.mix(v as u64);
-        let k = side * SEEN + (h & (SEEN - 1) as u64) as usize;
-        self.bool_at[k] = self.bool_at[k] | 1u64 << ((h >> 32) & 63);
-    }
-
-    fn met(&self) -> bool {
-        for k in 0..SEEN {
-            if self.bool_at[k] & self.bool_at[SEEN + k] != 0 { return true; }
-        }
-        return false;
-    }
-
-    fn twice(&mut self, h: u64) -> bool {
-        let k = (h & (SEEN - 1) as u64) as usize;
-        let bit = 1u64 << ((h >> 32) & 63);
-        let was = self.seen[k];
-        self.seen[k] = was | bit;
-        return was & bit != 0;
-    }
-
-    pub fn wanted(&mut self, b: &clean.Body, cl: &clean.Classes) -> bool {
-        self.seen = [0; SEEN];
-        self.bool_at = [0; 2 * SEEN];
-        let mut makes = false;
-        let mut takes = false;
-        let mut again = false;
-        let il = b.il.as_slice();
-        let live = b.i_live.as_slice();
-        let ops = b.i_op.as_slice();
-        for x in 0..b.live.len() {
-            if !b.live.as_slice()[x] { continue; }
-            let lo = b.l_lo.as_slice()[x] as usize;
-            let n = b.l_n.as_slice()[x] as usize;
-            self.steps = self.steps + 1 + n as u64;
-            for j in lo..lo + n {
-                let i = il[j] as usize;
-                if !live[i] { continue; }
-                let how = cl.walk_of(ops[i]);
-                if how & clean.W_MAKE != 0 { makes = true; }
-                if how & clean.W_PART != 0 { takes = true; }
-                if how & clean.W_BITS != 0 {
-                    let at = b.i_lo.as_slice()[i] as usize;
-                    for x in at..at + b.i_n.as_slice()[i] as usize {
-                        if b.ok.as_slice()[x] == model.O_VALUE { self.mark(b.oi.as_slice()[x], 0); }
-                    }
-                }
-                if how & clean.W_COMPARE != 0 {
-                    let at = b.i_lo.as_slice()[i] as usize;
-                    let (p, q) = (word_of(b, at), word_of(b, at + 1));
-                    again = self.twice(if p > q then umap.mix(q ^ umap.mix(p)) else umap.mix(p ^ umap.mix(q))) || again;
-                }
-            }
-            let top = b.top.as_slice()[x];
-            let k = b.tk.as_slice()[x];
-            if top == NONE || (k != model.TM_CBR && k != model.TM_SWITCH) || b.ok.as_slice()[top as usize] != model.O_VALUE { continue; }
-            self.mark(b.oi.as_slice()[top as usize], 1);
-            again = self.twice(umap.mix(b.oi.as_slice()[top as usize] as u64 | 1 << 32)) || again;
-        }
-        return again || (makes && takes) || self.met();
     }
 
     pub fn run(&mut self, b: &mut clean.Body, e: &With) {

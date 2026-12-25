@@ -588,7 +588,7 @@ impl MemFacts {
         self.leaks(b, lo, hi);
     }
 
-    pub fn scan(&mut self, b: &clean.Body, e: &Env, fl: &flow.Flow) {
+    pub fn scan(&mut self, b: &clean.Body, e: &Env, fl: &flow.Flow, own: bool) {
         self.clear(b.rk.len(), b.i_op.len());
         let order = fl.rpo();
         for k in 0..order.len() {
@@ -596,6 +596,11 @@ impl MemFacts {
             let plo = b.p_lo.as_slice()[x] as usize;
             for j in plo..plo + b.p_n.as_slice()[x] as usize {
                 self.at.as_mut_slice()[b.pv.as_slice()[j] as usize] = x as% u32;
+            }
+            if k == 0 && own {
+                for j in 0..b.p_n.as_slice()[x] {
+                    if e.sum.exclusive(e.f, j) { let _ = self.node_of(b, e, b.pv.as_slice()[plo + j as usize]); }
+                }
             }
             let lo = b.l_lo.as_slice()[x] as usize;
             for j in lo..lo + b.l_n.as_slice()[x] as usize {
