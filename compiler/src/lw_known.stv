@@ -74,10 +74,13 @@ pub struct Known {
     pub panic_abort: u32,
     pub gpu_rt_launch: u32,
     pub gpu_available: u32,
-    // the `std.mem` slice parts, lowered as the IR ops they are, not called (`lw_call`):
-    // `slice`, `slice_mut`, `str_from` (`slice.make`), `slice_ptr`, `slice_ptr_mut`, `str_ptr`
-    // (`slice.ptr` through an int), `str_bytes` of a string constant (`slice.make` of its
-    // pointer and length)
+    pub alloc_try_alloc: u32,
+    pub alloc_try_realloc: u32,
+    pub alloc_free: u32,
+    pub user_alloc_mod: u32,
+    pub user_try_alloc: u32,
+    pub user_try_realloc: u32,
+    pub user_free: u32,
     pub mem_slice: u32,
     pub mem_slice_mut: u32,
     pub mem_str_from: u32,
@@ -163,6 +166,13 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         panic_abort: NONE,
         gpu_rt_launch: NONE,
         gpu_available: NONE,
+        alloc_try_alloc: NONE,
+        alloc_try_realloc: NONE,
+        alloc_free: NONE,
+        user_alloc_mod: NONE,
+        user_try_alloc: NONE,
+        user_try_realloc: NONE,
+        user_free: NONE,
         mem_slice: NONE,
         mem_slice_mut: NONE,
         mem_str_from: NONE,
@@ -214,6 +224,33 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.panic_abort = kn.find("runtime.panic.abort");
     kn.gpu_rt_launch = lookup_builtin_item(fl, md, ds, nm, "std.gpu", "rt_launch");
     kn.gpu_available = lookup_builtin_item(fl, md, ds, nm, "runtime.gpu_probe", "available");
+    kn.alloc_try_alloc = kn.find("runtime.alloc.try_alloc");
+    kn.alloc_try_realloc = kn.find("runtime.alloc.try_realloc");
+    kn.alloc_free = kn.find("runtime.alloc.free");
+    for a in 0..md.alloc_item.len() {
+        let lo = md.alloc_seg_off.as_slice()[a];
+        let hi = md.alloc_seg_off.as_slice()[a + 1];
+        if hi == lo { continue; }
+        let m = md.alloc_seg_mod.as_slice()[hi as usize - 1];
+        if m == NONE { continue; }
+        kn.user_alloc_mod = m;
+        let s_ta = modules.lookup(&nm.tab, mem.str_bytes("try_alloc"));
+        let s_tr = modules.lookup(&nm.tab, mem.str_bytes("try_realloc"));
+        let s_fr = modules.lookup(&nm.tab, mem.str_bytes("free"));
+        if s_ta != NONE {
+            let d = ds.module_item(m, s_ta);
+            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_try_alloc = d; }
+        }
+        if s_tr != NONE {
+            let d = ds.module_item(m, s_tr);
+            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_try_realloc = d; }
+        }
+        if s_fr != NONE {
+            let d = ds.module_item(m, s_fr);
+            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_free = d; }
+        }
+        break;
+    }
     kn.mem_slice = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice");
     kn.mem_slice_mut = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice_mut");
     kn.mem_str_from = lookup_builtin_item(fl, md, ds, nm, "std.mem", "str_from");

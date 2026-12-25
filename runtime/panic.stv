@@ -460,13 +460,15 @@ fn code_site(pc: usize) -> u32 {
     return site_for_pc(pc);
 }
 
-// ---- signals ----
-// A thread's alternate stacks: alt_len(page) bytes, bottom to top
-//     [guard page][report: config.REPORT_STACK][guard page][signal: config.ALTSTACK]
-// (sizes rounded up to the page). A report or a signal handler that runs too deep faults in a
-// guard instead of writing past its stack; on_signal ends the process then.
 pub fn alt_len(page: usize) -> usize {
-    return page + round_up(config.REPORT_STACK, page) + page + round_up(config.ALTSTACK, page);
+    let base = round_up(config.ALTSTACK, page);
+    let ms = state.STATE.minsigstksz.load() as usize;
+    let mut sig = base;
+    if ms != 0 && ms <= 0x1000_0000 {
+        let need = round_up(ms + 16384, page);
+        if need > sig { sig = need; }
+    }
+    return page + round_up(config.REPORT_STACK, page) + page + sig;
 }
 
 // The top of the report stack of the region at base.
@@ -494,8 +496,8 @@ pub fn install() {
         Result.Err(r) => install_failed(errno_kind(r), "cannot map the signal stacks", r),
     };
     let sig = signal_base(base, page);
-    let size = round_up(config.ALTSTACK, page);
-    let a = unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is config.ALTSTACK rounded up") set_altstack(sig, size);
+    let size = len - signal_base(0, page);
+    let a = unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is at least config.ALTSTACK and AT_MINSIGSTKSZ plus margin rounded up") set_altstack(sig, size);
     // sigaltstack's ENOMEM is a size below the kernel's minimum, which grows with the CPU's
     // signal frame: no shortage of memory
     if a < 0 { install_failed(KIND_ASSERT, "cannot set the signal stack", a); }

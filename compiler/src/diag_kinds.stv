@@ -1017,6 +1017,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
     let lang = traits.lang_items(fl, md, ds, nm);
     let im = traits.impls(sg, tab, ds);
     let copy_k = im.trait_pos(lang.copy_tr);
+    let mc_k = im.trait_pos(lang.must_consume);
     let mut cache = OccurCache.new(tab.len());
     let mut copy_cs = vec.Vec::<u32>.new();
     let mut copy_next = vec.Vec::<u32>.new();
@@ -1042,6 +1043,33 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
                 }
             } else {
                 copy_hb.append(0, chk, idx, copy_next.as_mut_slice());
+            }
+        }
+    }
+    let mut mc_cs = vec.Vec::<u32>.new();
+    let mut mc_next = vec.Vec::<u32>.new();
+    let mut mc_hb = HeadBuckets.new();
+    let mut mc_wild_head = NONE;
+    let mut mc_wild_tail = NONE;
+    if mc_k != NONE {
+        mc_cs.extend_from_slice(im.of(mc_k));
+        mc_next = col.filled(mc_cs.len(), NONE);
+        for j in 0..mc_cs.len() {
+            let ci = mc_cs.as_slice()[j];
+            let cst = sg.cx.ty.as_slice()[ci as usize];
+            if cst == ERR { continue; }
+            let (cw, chk) = impl_head_key(tab, cst);
+            let idx = j as% u32;
+            if cw {
+                if mc_wild_head == NONE {
+                    mc_wild_head = idx;
+                    mc_wild_tail = idx;
+                } else {
+                    mc_next.as_mut_slice()[mc_wild_tail as usize] = idx;
+                    mc_wild_tail = idx;
+                }
+            } else {
+                mc_hb.append(0, chk, idx, mc_next.as_mut_slice());
             }
         }
     }
@@ -1203,8 +1231,6 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
                 d.end(mf, mst, mz);
             }
         }
-        // E0419: a `Drop` impl's self type is a struct or enum of its package; E0416: no
-        // instance of its head may be Copy (a Copy impl whose head unifies with it)
         if tr == lang.drop && lang.drop != NONE && st != ERR {
             let own = tab.tag_of(st) == types.TK_ADT && pkg_of(ds, md, tab.a_of(st)) == pkg_of(ds, md, i);
             if !own {
@@ -1229,6 +1255,40 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
                     d.end(f, s, z);
                     break;
                 }
+            }
+            if mc_k != NONE {
+                let (_, dhk) = impl_head_key(tab, st);
+                let mut c_cur = mc_hb.head_of(0, dhk);
+                let mut w_cur = mc_wild_head;
+                while c_cur != NONE || w_cur != NONE {
+                    let j = if w_cur == NONE || (c_cur != NONE && c_cur < w_cur) then c_cur else w_cur;
+                    if j == c_cur { c_cur = mc_next.as_slice()[c_cur as usize]; } else { w_cur = mc_next.as_slice()[w_cur as usize]; }
+                    let ci = mc_cs.as_slice()[j as usize];
+                    if !heads_unify(tab, sg, &mut cache, i, ci, false) { continue; }
+                    d.begin(416, "must-consume-drop");
+                    d.arg("type", self_text);
+                    let (cf, cst, cz) = span_of(ds, md, lx, set, t, ci);
+                    d.role("copy", cf, cst, cz);
+                    d.end(f, s, z);
+                    break;
+                }
+            }
+        }
+        if tr == lang.must_consume && lang.must_consume != NONE && st != ERR && copy_k != NONE {
+            let (_, dhk) = impl_head_key(tab, st);
+            let mut c_cur = copy_hb.head_of(0, dhk);
+            let mut w_cur = copy_wild_head;
+            while c_cur != NONE || w_cur != NONE {
+                let j = if w_cur == NONE || (c_cur != NONE && c_cur < w_cur) then c_cur else w_cur;
+                if j == c_cur { c_cur = copy_next.as_slice()[c_cur as usize]; } else { w_cur = copy_next.as_slice()[w_cur as usize]; }
+                let ci = copy_cs.as_slice()[j as usize];
+                if !heads_unify(tab, sg, &mut cache, i, ci, false) { continue; }
+                d.begin(416, "must-consume-copy");
+                d.arg("type", self_text);
+                let (cf, cst, cz) = span_of(ds, md, lx, set, t, ci);
+                d.role("copy", cf, cst, cz);
+                d.end(f, s, z);
+                break;
             }
         }
         // E0414 case `drop`: the impl takes a view wherever its ADT does

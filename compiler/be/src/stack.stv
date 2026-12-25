@@ -1071,11 +1071,11 @@ pub fn compute_split(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool],
     let on_signal = link.known_body(m, &kt, "runtime.panic.on_signal");
     let signal = if on_signal == NONE then bounded(0) else c.over(g, m, g.ids.row(on_signal as usize), false);
 
-    let mut main_d = unbounded(W_INCOMPLETE, NONE);
-    if !g.incomplete { main_d = add_d(MAIN_STUB, c.over(g, m, g.ids.row(main as usize), false)); }
+    let mut main_d = if main == NONE then bounded(0) else unbounded(W_INCOMPLETE, NONE);
+    if !g.incomplete && main != NONE { main_d = add_d(MAIN_STUB, c.over(g, m, g.ids.row(main as usize), false)); }
     let mut main_has_acyclic = false;
     let mut main_acyclic: u64 = 0;
-    if main_d.why == W_REC || main_d.why == W_CYCLE {
+    if main != NONE && (main_d.why == W_REC || main_d.why == W_CYCLE) {
         let a = add_d(MAIN_STUB, c.over(g, m, g.ids.row(main as usize), true));
         if a.why == W_OK {
             main_has_acyclic = true;
@@ -1083,15 +1083,16 @@ pub fn compute_split(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool],
         }
     }
 
-    // what can run: reachable from main over the call graph's own edges, spawns included
     let mut live = col.filled(n, false);
     let mut wl = vec.Vec::<u32>.new();
-    let mr = g.ids.row(main as usize);
-    for k in 0..mr.len() {
-        let y = mr[k];
-        if (y as usize) < n && !live[y as usize] {
-            live[y as usize] = true;
-            wl.push(y);
+    if main != NONE {
+        let mr = g.ids.row(main as usize);
+        for k in 0..mr.len() {
+            let y = mr[k];
+            if (y as usize) < n && !live[y as usize] {
+                live[y as usize] = true;
+                wl.push(y);
+            }
         }
     }
     while wl.len() > 0 {

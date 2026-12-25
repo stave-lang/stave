@@ -232,7 +232,7 @@ fn check_macho(img: &image.Image) -> vec.Vec<u8> {
                     if rk == image.R_A64_LDST_LO12 + 3 && (ins & 0xffc0_0000u32) != 0xf940_0000u32 {
                         return reloc_err(img, i, roff, "import ldst_lo12_3 relocation requires 64-bit unsigned-offset LDR in Mach-O object in ", rk);
                     }
-                } else if rk >= image.R_A64_BRANCH26 {
+                } else if rk >= image.R_A64_BRANCH26 && rk <= image.R_A64_LDST_LO12 + 4 {
                     if roff % 4 != 0 { return reloc_err(img, i, roff, "unaligned arm64 relocation in Mach-O object in ", rk); }
                     let a = img.reloc_addend(r);
                     if rk == image.R_A64_BRANCH26 && tk == image.S_UNDEF && a != 0 {
@@ -420,7 +420,7 @@ fn emit_symbol(img: &image.Image, p: &Plan, sym_idx: &[u32], id: usize, out: &mu
             r_type = ARM64_RELOC_PAGE21;
             r_pcrel = 1;
             ins = ins & ~((3u32 << 29) | (0x7ffffu32 << 5));
-        } else if k == image.R_A64_ADD_LO12 || k >= image.R_A64_LDST_LO12 {
+        } else if k == image.R_A64_ADD_LO12 || (k >= image.R_A64_LDST_LO12 && k <= image.R_A64_LDST_LO12 + 4) {
             ins = ins & ~(0xfffu32 << 10);
         } else {
             return reloc_err(img, id, off, "unsupported relocation in Mach-O object in ", k);

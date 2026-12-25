@@ -11,6 +11,7 @@ import be.layout;
 import be.link;
 import be.vsplit;
 import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.known;
 import ir.model;
 import ir.vtypes;
@@ -91,12 +92,53 @@ fn sym_of(syms: &[u32], f: u32) -> u32 {
     return syms[f as usize];
 }
 
-// Emits `m`'s AArch64 image sections, stubs, tables, and function bodies into `img`.
+pub fn find_start_export(m: &model.Module) -> u32 {
+    for f in 0..m.fns() {
+        if m.has_body(f) && (m.fn_flags.as_slice()[f] & model.F_SYMBOL) != 0 && m.fn_sym.row(f).eq(mem.str_bytes("_start")) {
+            return f as% u32;
+        }
+    }
+    return cg.NONE;
+}
+
+fn uses_fp_rem(m: &model.Module, tys: &[abi.Ty]) -> bool {
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bn = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + bn {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let inn = m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..il + inn {
+                if m.ins_op.as_slice()[i] != tk.IR_T_KW_REM { continue; }
+                let rt = m.ins_ty.as_slice()[i];
+                if rt != cg.NONE && (rt as usize) < tys.len() {
+                    let fp = match tys[rt as usize] {
+                        abi.Ty.Sc(s) => s.is_fp(),
+                        _ => false,
+                    };
+                    if fp { return true; }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return emit_with_opts(orig, release, baseline, false, reserve_slots, img);
+}
+
+pub fn emit_with_opts(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return emit_with_bare(orig, release, baseline, no_fp, false, false, reserve_slots, img);
+}
+
+pub fn emit_with_bare(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, bti: bool, pac_ret: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_AARCH64 {
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
-    let split_opt = vsplit.legalize(orig, baseline, false);
+    let is_none = orig.target == profile.TARGET_NONE;
+    let split_opt: Option<model.Module> = if no_fp then Option.None else vsplit.legalize(orig, baseline, false);
     let m = match &split_opt {
         Option.Some(x) => x,
         Option.None => orig,
@@ -142,6 +184,7 @@ pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
     let layouts = layout.Layouts.compute(m);
+    let tys = abi.classify_all(m, &layouts);
     let static_sym = stubs.statics(m, &layouts, strings_sym, str_off.as_slice(), img)?;
     let (site_table_sym, line_file, line_line, line_col) = stubs.site_table(m, img)?;
 
@@ -158,17 +201,26 @@ pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[
     let stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
     let reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
 
+    let start_export_fn = if is_none && m.main == cg.NONE then find_start_export(m) else cg.NONE;
+    if is_none { img.opts.gnu_stack = false; }
+
     let mut main_sym = cg.NONE;
     if m.main != cg.NONE {
         let ms = sym_of(func_syms.as_slice(), m.main);
         main_sym = stubs.stave_main(m, img, m.main, ms)?;
     }
     let mut signal_sym = cg.NONE;
-    if sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
+    if !is_none && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
     let mut thread_sym = cg.NONE;
-    if thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
-    let fmod_sym = stubs.fmod(img)?;
-    if start_fn != cg.NONE {
+    if !is_none && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
+    let fmod_sym = if no_fp || (is_none && !uses_fp_rem(m, tys.as_slice())) then cg.NONE else stubs.fmod(img)?;
+    if start_export_fn != cg.NONE {
+        let _ = img.set_entry(sym_of(func_syms.as_slice(), start_export_fn));
+    } else if !is_none && start_fn != cg.NONE {
+        let ss = sym_of(func_syms.as_slice(), start_fn);
+        let r = stub.add_start(img, ss);
+        stubs.defined(img, r, img.lookup(mem.str_bytes(stub.START)))?;
+    } else if is_none && start_fn != cg.NONE && m.main != cg.NONE {
         let ss = sym_of(func_syms.as_slice(), start_fn);
         let r = stub.add_start(img, ss);
         stubs.defined(img, r, img.lookup(mem.str_bytes(stub.START)))?;
@@ -191,12 +243,14 @@ pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[
 
     let trap_sym = sym_of(func_syms.as_slice(), trap_fn);
     let cpu_init_sym = sym_of(func_syms.as_slice(), cpu_fn);
-    let tys = abi.classify_all(m, &layouts);
     let mut res_copy = vec.Vec::<u32>.with_capacity(nf);
     res_copy.extend_from_slice(func_syms.as_slice());
 
     let mut cx = cg.Ctx.{
         release: release,
+        no_fp: no_fp,
+        bti: bti,
+        pac_ret: pac_ret,
         fx: profile.Feats.of(baseline),
         layouts: layouts,
         tys: tys,

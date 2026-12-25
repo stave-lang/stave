@@ -1,0 +1,352 @@
+import analysis;
+import asm;
+import cg;
+import func;
+import inst;
+import module;
+import profile;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import obj.image;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(lines: &[&str], release: bool) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    let hdr = if release then "stave.ir 4 \"aarch64-none\" release checked\n" else "stave.ir 4 \"aarch64-none\" debug checked\n";
+    bytes.push_str(&mut src, hdr);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "bare metal IR fixture must verify");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn load_ir_linux(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"aarch64-linux\" debug checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "linux IR fixture must verify");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn has_word(code: &[u8], w: u32) -> bool {
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let got = (code[i] as u32) | ((code[i + 1] as u32) << 8) | ((code[i + 2] as u32) << 16) | ((code[i + 3] as u32) << 24);
+        if got == w { return true; }
+        i = i + 4;
+    }
+    return false;
+}
+
+fn word_pos(code: &[u8], w: u32) -> usize {
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let got = (code[i] as u32) | ((code[i + 1] as u32) << 8) | ((code[i + 2] as u32) << 16) | ((code[i + 3] as u32) << 24);
+        if got == w { return i / 4; }
+        i = i + 4;
+    }
+    debug.assert(false, "expected word not found");
+    return 0;
+}
+
+fn is_fp_or_simd_insn(w: u32) -> bool {
+    let op0 = (w >> 25) & 0xf;
+    if op0 == 0b0111 || op0 == 0b1111 { return true; }
+    if (w & 0x3b00_0000) == 0x0c00_0000 { return true; }
+    if (w & 0x3b00_0000) == 0x2d00_0000 { return true; }
+    if (w & 0x3b00_0000) == 0x3d00_0000 { return true; }
+    if (w & 0x3b00_0000) == 0x3c00_0000 { return true; }
+    if (w & 0x3f00_0000) == 0x1e00_0000 { return true; }
+    if (w & 0x1e00_0000) == 0x0e00_0000 { return true; }
+    return false;
+}
+
+test fn bare_metal_target_profile_and_tpidr_el1_encoding() {
+    debug.assert(profile.TARGET_NONE == 9, "TARGET_NONE row 9");
+    debug.assert(profile.is_a64_target(profile.TARGET_NONE), "TARGET_NONE is a64 target");
+    debug.assert(bytes.is_none_target(9) && !bytes.is_none_target(3), "is_none_target");
+    debug.assert(features.baseline(9) == 0, "aarch64-none baseline is 0");
+
+    let mut a = asm.Asm.new();
+    a.mrs_tpidr_el1(asm.Reg.xn(0)).unwrap();
+    a.mrs_tpidr_el1(asm.Reg.xn(16)).unwrap();
+    a.msr_tpidr_el1(asm.Reg.xn(0)).unwrap();
+    let code = a.finish().unwrap();
+    debug.assert(has_word(code.code.as_slice(), 0xd538_d080), "mrs x0, tpidr_el1");
+    debug.assert(has_word(code.code.as_slice(), 0xd538_d090), "mrs x16, tpidr_el1");
+    debug.assert(has_word(code.code.as_slice(), 0xd518_d080), "msr tpidr_el1, x0");
+
+    let mut bad = asm.Asm.new();
+    debug.assert(bad.mrs_tpidr_el1(asm.SP).is_err(), "mrs_tpidr_el1 rejects sp");
+    debug.assert(bad.msr_tpidr_el1(asm.SP).is_err(), "msr_tpidr_el1 rejects sp");
+}
+
+test fn tpidr_el1_on_target_none_and_tpidr_el0_on_linux() {
+    let lines = [
+        "type t0 int u size",
+        "fn @0 t.tp(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  intrinsic.set_thread_block () %0",
+        "  %1 = intrinsic.thread_block t0",
+        "  ret %1",
+        "}",
+    ];
+    let m_none = load_ir(&lines, false);
+    let mut cx_none = cg.Ctx.new(&m_none, false, features.baseline(m_none.target));
+    cx_none.no_fp = true;
+    let c_none = func.compile(&m_none, &cx_none, 0).unwrap();
+    debug.assert(has_word(c_none.code.code.as_slice(), 0xd518_d080), "none set_thread_block uses tpidr_el1");
+    debug.assert(has_word(c_none.code.code.as_slice(), 0xd538_d080), "none thread_block uses tpidr_el1");
+    debug.assert(!has_word(c_none.code.code.as_slice(), 0xd51b_d040), "none omits tpidr_el0 write");
+    debug.assert(!has_word(c_none.code.code.as_slice(), 0xd53b_d040), "none omits tpidr_el0 read");
+
+    let m_linux = load_ir_linux(&lines);
+    let cx_linux = cg.Ctx.new(&m_linux, false, features.baseline(m_linux.target));
+    let c_linux = func.compile(&m_linux, &cx_linux, 0).unwrap();
+    debug.assert(has_word(c_linux.code.code.as_slice(), 0xd51b_d040), "linux set_thread_block keeps tpidr_el0");
+    debug.assert(has_word(c_linux.code.code.as_slice(), 0xd53b_d040), "linux thread_block keeps tpidr_el0");
+}
+
+test fn no_fp_rejects_float_and_keeps_integer_copy_gpr_only() {
+    let fp_lines = [
+        "type t0 float 64",
+        "fn @0 t.bad(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let m_fp = load_ir(&fp_lines, true);
+    let mut cx_fp = cg.Ctx.new(&m_fp, true, 0);
+    cx_fp.no_fp = true;
+    debug.assert(func.compile(&m_fp, &cx_fp, 0).is_err(), "no_fp rejects f64 function");
+
+    let int_lines = [
+        "type t0 int u 64",
+        "type t1 array t0 32",
+        "fn @0 t.copy_big(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ];
+    let m_int = load_ir(&int_lines, true);
+    let mut cx_int = cg.Ctx.new(&m_int, true, 0);
+    cx_int.no_fp = true;
+    let c_int = func.compile(&m_int, &cx_int, 0).unwrap();
+    let code = c_int.code.code.as_slice();
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let w = (code[i] as u32) | ((code[i + 1] as u32) << 8) | ((code[i + 2] as u32) << 16) | ((code[i + 3] as u32) << 24);
+        debug.assert(!is_fp_or_simd_insn(w), "no_fp emits zero FP/NEON instructions in large copy");
+        i = i + 4;
+    }
+
+    let mut g = cg.Cg.with_analysis(&m_int, &cx_int, 0, analysis.Analysis.new(), false);
+    debug.assert(g.fpool() == 0u32, "fpool is 0 under no_fp");
+}
+
+test fn target_none_module_start_export_omits_hosted_stubs_and_fmod() {
+    let lines = [
+        "type t0 int u size",
+        "fn @0 kernel._start(t0, t0) symbol \"_start\" {",
+        "b0(%0: t0, %1: t0):",
+        "  unreachable",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    let none = [0u32; 0];
+    let em = module.emit_with_opts(&m, true, 0, true, &none, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    debug.assert(!img.opts.gnu_stack, "aarch64-none disables PT_GNU_STACK");
+    debug.assert(img.entry == img.lookup(mem.str_bytes("_start")), "entry points directly to _start");
+    debug.assert(img.lookup(mem.str_bytes("__stave_fmod")) == image.NONE, "no_fp omits __stave_fmod");
+    debug.assert(img.lookup(mem.str_bytes("__stave_main")) == image.NONE, "no __stave_main");
+    debug.assert(img.lookup(mem.str_bytes("__stave_signal")) == image.NONE, "no __stave_signal");
+    debug.assert(img.lookup(mem.str_bytes("__stave_thread_start")) == image.NONE, "no __stave_thread_start");
+    debug.assert(img.lookup(mem.str_bytes("__stave_site_table")) != image.NONE, "emits site table");
+    debug.assert(img.lookup(mem.str_bytes("__stave_pc_table")) != image.NONE, "emits pc table");
+    debug.assert(img.lookup(mem.str_bytes("__stave_stack_table")) != image.NONE, "emits stack table");
+    debug.assert(img.lookup(mem.str_bytes("__stave_reserve_table")) != image.NONE, "emits reserve table");
+}
+
+test fn hal_barrier_hint_trap_pac_and_sysreg_encoders() {
+    let mut a = asm.Asm.new();
+    a.dmb(11u8);
+    a.dmb(9u8);
+    a.dmb(10u8);
+    a.dmb(3u8);
+    a.dmb(1u8);
+    a.dmb(2u8);
+    a.dmb(15u8);
+    a.dsb(11u8);
+    a.dsb(9u8);
+    a.dsb(10u8);
+    a.dsb(3u8);
+    a.dsb(1u8);
+    a.dsb(2u8);
+    a.dsb(15u8);
+    a.isb();
+    a.csdb();
+    a.sb();
+    a.ssbb();
+    a.pssbb();
+    a.clrbhb();
+    a.eret();
+    a.hvc(1u16);
+    a.smc(2u16);
+    a.wfi();
+    a.wfe();
+    a.sev();
+    a.sevl();
+    a.yield_hint();
+    a.bti_c();
+    a.bti_j();
+    a.bti_jc();
+    a.paciasp();
+    a.autiasp();
+    a.xpaci(asm.Reg.xn(0)).unwrap();
+    a.mrs_sys(0xc080u32, asm.Reg.xn(0)).unwrap();
+    a.msr_sys(0xc080u32, asm.Reg.xn(1)).unwrap();
+    a.mrs_daif(asm.Reg.xn(0)).unwrap();
+    a.msr_daifset(2u8);
+    a.msr_daifclr(2u8);
+    a.msr_pan(1u8);
+    a.msr_spsel(1u8);
+    a.sys_op(0, 8, 7, 0, asm.ZR).unwrap();
+    a.sys_op(3, 7, 14, 1, asm.Reg.xn(1)).unwrap();
+    a.ldar_sz(inst.MemSize.B, asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.ldar_sz(inst.MemSize.H, asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.B, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.H, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.W, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.stlr_sz(inst.MemSize.X, asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.W, false, false, 0, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 0, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 1, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 2, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_ldop(inst.MemSize.X, true, true, 3, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_swp(inst.MemSize.W, true, true, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_swp(inst.MemSize.X, true, true, asm.Reg.xn(2), asm.Reg.xn(0), asm.Reg.xn(1)).unwrap();
+    a.lse_cas(inst.MemSize.W, true, true, asm.Reg.xn(0), asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    a.lse_cas(inst.MemSize.X, true, true, asm.Reg.xn(0), asm.Reg.xn(2), asm.Reg.xn(1)).unwrap();
+    let code = a.finish().unwrap();
+    let b = code.code.as_slice();
+    debug.assert(has_word(b, 0xd503_3bbf), "dmb ish");
+    debug.assert(has_word(b, 0xd503_329f), "dsb oshst");
+    debug.assert(has_word(b, 0xd503_3fdf), "isb");
+    debug.assert(has_word(b, 0xd503_229f), "csdb");
+    debug.assert(has_word(b, 0xd503_30ff), "sb");
+    debug.assert(has_word(b, 0xd503_309f), "ssbb");
+    debug.assert(has_word(b, 0xd503_349f), "pssbb");
+    debug.assert(has_word(b, 0xd503_22df), "clrbhb");
+    debug.assert(has_word(b, 0xd69f_03e0), "eret");
+    debug.assert(has_word(b, 0xd400_0022), "hvc #1");
+    debug.assert(has_word(b, 0xd400_0043), "smc #2");
+    debug.assert(has_word(b, 0xd503_207f), "wfi");
+    debug.assert(has_word(b, 0xd503_205f), "wfe");
+    debug.assert(has_word(b, 0xd503_209f), "sev");
+    debug.assert(has_word(b, 0xd503_20bf), "sevl");
+    debug.assert(has_word(b, 0xd503_203f), "yield");
+    debug.assert(has_word(b, 0xd503_245f), "bti c");
+    debug.assert(has_word(b, 0xd503_249f), "bti j");
+    debug.assert(has_word(b, 0xd503_233f), "paciasp");
+    debug.assert(has_word(b, 0xd503_23bf), "autiasp");
+    debug.assert(has_word(b, 0xdac1_43e0), "xpaci x0");
+    debug.assert(has_word(b, 0xd538_1000), "mrs x0, sctlr_el1");
+    debug.assert(has_word(b, 0xd518_1001), "msr sctlr_el1, x1");
+    debug.assert(has_word(b, 0xd53b_4220), "mrs x0, daif");
+    debug.assert(has_word(b, 0xd503_42df), "msr daifset, #2");
+    debug.assert(has_word(b, 0xd503_42ff), "msr daifclr, #2");
+    debug.assert(has_word(b, 0xd500_419f), "msr pan, #1");
+    debug.assert(has_word(b, 0xd500_41bf), "msr spsel, #1");
+    debug.assert(has_word(b, 0xd508_871f), "tlbi vmalle1");
+    debug.assert(has_word(b, 0xd50b_7e21), "dc civac, x1");
+    debug.assert(has_word(b, 0x08df_fc20), "ldarb w0, [x1]");
+    debug.assert(has_word(b, 0x48df_fc20), "ldarh w0, [x1]");
+    debug.assert(has_word(b, 0x089f_fc22), "stlrb w2, [x1]");
+    debug.assert(has_word(b, 0x489f_fc22), "stlrh w2, [x1]");
+    debug.assert(has_word(b, 0x889f_fc22), "stlr w2, [x1]");
+    debug.assert(has_word(b, 0xc89f_fc22), "stlr x2, [x1]");
+}
+
+test fn bti_pac_ret_and_dead_xchg_stlr() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int u 32",
+        "fn @0 k.store(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = intrinsic.atomic_xchg_u32 t1 %0 %1",
+        "  %3 = intrinsic.mmio_read_u32 t1 %0",
+        "  intrinsic.dsb_oshst ()",
+        "  intrinsic.mmio_write_u32 () %0 %3",
+        "  ret %3",
+        "}",
+    ];
+    let m = load_ir(&lines, false);
+    let mut cx = cg.Ctx.new(&m, false, 0);
+    cx.bti = true;
+    cx.pac_ret = true;
+    let c = func.compile(&m, &cx, 0).unwrap();
+    let b = c.code.code.as_slice();
+    debug.assert(has_word(b, 0xd503_245f), "bti c emitted at entry");
+    debug.assert(has_word(b, 0xd503_233f), "paciasp emitted in prologue");
+    debug.assert(has_word(b, 0xd503_23bf), "autiasp emitted in epilogue");
+    debug.assert(has_word(b, 0x889f_fe0f), "dead atomic_xchg_u32 emits stlr w15, [x16]");
+    debug.assert(has_word(b, 0xd503_329f), "dsb oshst emitted");
+
+    let mut m_alt = load_ir(&lines, false);
+    let f0 = m_alt.fn_flags.as_slice()[0];
+    m_alt.fn_flags.as_mut_slice()[0] = f0 | model.F_ALTSTACK;
+    let mut cx_alt = cg.Ctx.new(&m_alt, false, 0);
+    cx_alt.bti = true;
+    cx_alt.pac_ret = true;
+    let c_alt = func.compile(&m_alt, &cx_alt, 0).unwrap();
+    let ba = c_alt.code.code.as_slice();
+    let p_mrs = word_pos(ba, 0xd538_d090);
+    let p_mov_sp = word_pos(ba, 0x9100_021f);
+    let p_pac = word_pos(ba, 0xd503_233f);
+    let p_stp = word_pos(ba, 0xa9bf_7bfd);
+    debug.assert(p_mrs < p_mov_sp && p_mov_sp < p_pac && p_pac + 1 == p_stp, "paciasp follows alt_entry and precedes stp fp, lr");
+}
+
+test fn sysreg_and_imm_validation_rejects_bad_args() {
+    let bad_sys = [
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "fn @0 k.bad() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.mrs_sys_reg t1 57005",
+        "  ret %0",
+        "}",
+    ];
+    let m = load_ir(&bad_sys, false);
+    let cx = cg.Ctx.new(&m, false, 0);
+    debug.assert(func.compile(&m, &cx, 0).is_err(), "disallowed sysreg rejected");
+
+    let bad_daif = [
+        "type t0 int u 32",
+        "fn @0 k.bad() {",
+        "b0():",
+        "  intrinsic.daif_set_mask () 16",
+        "  ret",
+        "}",
+    ];
+    let m2 = load_ir(&bad_daif, false);
+    let cx2 = cg.Ctx.new(&m2, false, 0);
+    debug.assert(func.compile(&m2, &cx2, 0).is_err(), "out-of-range daif mask rejected");
+}

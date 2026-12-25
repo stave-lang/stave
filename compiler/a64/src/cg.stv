@@ -211,9 +211,11 @@ pub fn half_to_f64(bits: u16, is_bf16: bool) -> f64 {
     return sign * (mant as f64) * link.pow2_f64(exp);
 }
 
-// Module-wide symbols, layouts, classified types, and per-fn reserve slots.
 pub struct Ctx {
     pub release: bool,
+    pub no_fp: bool,
+    pub bti: bool,
+    pub pac_ret: bool,
     pub fx: profile.Feats,
     pub layouts: layout.Layouts,
     pub tys: vec.Vec<abi.Ty>,
@@ -276,6 +278,9 @@ impl Ctx {
         } = r;
         return Ctx.{
             release: release,
+            no_fp: false,
+            bti: false,
+            pac_ret: false,
             fx: profile.Feats.of(baseline),
             layouts: layouts,
             tys: tys,
@@ -499,6 +504,9 @@ pub view struct Cg {
     pub val_lo: u32,
     pub const_lo: u32,
     pub rel: bool,
+    pub no_fp: bool,
+    pub bti: bool,
+    pub pac_ret: bool,
     pub fx: profile.Feats,
     pub an: analysis.Analysis,
     pub walk: layout.MaskWalk,
@@ -602,6 +610,9 @@ impl Cg {
             val_lo: m.fn_val_lo.as_slice()[fi],
             const_lo: m.fn_const_lo.as_slice()[fi],
             rel: cx.release,
+            no_fp: cx.no_fp,
+            bti: cx.bti,
+            pac_ret: cx.pac_ret,
             fx: cx.fx,
             an: an,
             walk: layout.MaskWalk.new(),
@@ -966,7 +977,7 @@ impl Cg {
                     let ad = (doff as% u64) +% ((k - 32) as% u64);
                     let as_o = (soff as% u64) +% ((k - 32) as% u64);
                     let bits = ad | as_o | 16u64;
-                    if bits.ctz() >= 4 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
+                    if !self.no_fp && bits.ctz() >= 4 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
                         ck(self.a.ldp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(osb, sp)))?;
                         ck(self.a.stp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(odb, dp)))?;
                         k = k - 32;
@@ -980,25 +991,27 @@ impl Cg {
                     let as_o = (soff as% u64) +% ((k - 16) as% u64);
                     let bits = ad | as_o | 16u64;
                     let al = bits.ctz();
-                    if al >= 4 {
+                    if !self.no_fp && al >= 4 {
                         ck(self.a.ldr_fp(inst.VecSize.Q, v31(), inst.Addr.Off(osb, sp)))?;
                         ck(self.a.str_fp(inst.VecSize.Q, v31(), inst.Addr.Off(odb, dp)))?;
                         k = k - 16;
                         continue;
                     }
-                    if al == 3 && dp >= -512 && dp <= 504 && (dp % 8) == 0 && sp >= -512 && sp <= 504 && (sp % 8) == 0 {
+                    if al >= 3 && dp >= -512 && dp <= 504 && (dp % 8) == 0 && sp >= -512 && sp <= 504 && (sp % 8) == 0 {
                         if gpr_pair_ok {
                             ck(self.a.ldp(X, s15(), s16(), inst.Addr.Off(osb, sp)))?;
                             ck(self.a.stp(X, s15(), s16(), inst.Addr.Off(odb, dp)))?;
-                        } else {
+                            k = k - 16;
+                            continue;
+                        } else if !self.no_fp {
                             ck(self.a.ldp_fp(inst.VecSize.D, vr(30), v31(), inst.Addr.Off(osb, sp)))?;
                             ck(self.a.stp_fp(inst.VecSize.D, vr(30), v31(), inst.Addr.Off(odb, dp)))?;
+                            k = k - 16;
+                            continue;
                         }
-                        k = k - 16;
-                        continue;
                     }
                 }
-                let mut c: i64 = 16;
+                let mut c: i64 = if self.no_fp then 8 else 16;
                 while c > k {
                     c = c >> 1;
                 }
@@ -1012,7 +1025,7 @@ impl Cg {
                 }
                 let d = inst.Addr.Off(odb, odoff + k - c);
                 let s = inst.Addr.Off(osb, osoff + k - c);
-                if c == 16 {
+                if c == 16 && !self.no_fp {
                     ck(self.a.ldr_fp(inst.VecSize.Q, v31(), s))?;
                     ck(self.a.str_fp(inst.VecSize.Q, v31(), d))?;
                 } else {
@@ -1023,6 +1036,58 @@ impl Cg {
                 k = k - c;
             }
             return Result.Ok(());
+        }
+        if self.no_fp {
+            let iters16 = n / 16;
+            let rem16 = n % 16;
+            if overlap_fwd {
+                self.add_imm(s17(), db, doff + n)?;
+                self.add_imm(s16(), sb, soff + n)?;
+                ck(self.a.stp(X, xr(9), xr(10), inst.Addr.Pre(SP, -16)))?;
+                ck(self.a.mov_imm(X, s15(), iters16 as% u64))?;
+                let l = self.a.new_label();
+                ck(self.a.bind(l))?;
+                ck(self.a.ldp(X, xr(9), xr(10), inst.Addr.Pre(s16(), -16)))?;
+                ck(self.a.stp(X, xr(9), xr(10), inst.Addr.Pre(s17(), -16)))?;
+                ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+                ck(self.a.b_cond(asm.Cond.Ne, l))?;
+                ck(self.a.ldp(X, xr(9), xr(10), inst.Addr.Post(SP, 16)))?;
+                let mut k = rem16;
+                while k > 0 {
+                    let mut c: i64 = 8;
+                    while c > k {
+                        c = c >> 1;
+                    }
+                    while c > 1 {
+                        let ad = doff + k - c;
+                        let as_o = soff + k - c;
+                        let bits = (ad as% u64) | (as_o as% u64) | 8u64;
+                        if (1i64 << (bits.ctz() as% i64)) >= c { break; }
+                        c = c >> 1;
+                    }
+                    let off_at = k - rem16 - c;
+                    let d = inst.Addr.Off(s17(), off_at);
+                    let s = inst.Addr.Off(s16(), off_at);
+                    let sz = if c == 8 then inst.MemSize.X else if c == 4 then inst.MemSize.W else if c == 2 then inst.MemSize.H else inst.MemSize.B;
+                    ck(self.a.ldr(sz, s15(), s))?;
+                    ck(self.a.str(sz, s15(), d))?;
+                    k = k - c;
+                }
+                return Result.Ok(());
+            }
+            self.add_imm(s17(), db, doff)?;
+            self.add_imm(s16(), sb, soff)?;
+            ck(self.a.stp(X, xr(9), xr(10), inst.Addr.Pre(SP, -16)))?;
+            ck(self.a.mov_imm(X, s15(), iters16 as% u64))?;
+            let l = self.a.new_label();
+            ck(self.a.bind(l))?;
+            ck(self.a.ldp(X, xr(9), xr(10), inst.Addr.Post(s16(), 16)))?;
+            ck(self.a.stp(X, xr(9), xr(10), inst.Addr.Post(s17(), 16)))?;
+            ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+            ck(self.a.b_cond(asm.Cond.Ne, l))?;
+            ck(self.a.ldp(X, xr(9), xr(10), inst.Addr.Post(SP, 16)))?;
+            let step = (iters16 * 16) as% u64;
+            return self.copy_chunks(s17(), 0, s16(), 0, rem16, (doff as% u64) +% step, (soff as% u64) +% step);
         }
         let iters = n / 32;
         let rem = n % 32;
@@ -1088,7 +1153,7 @@ impl Cg {
             let bits = (dbias +% ku) | (sbias +% ku) | 16u64;
             let mut al = bits.ctz();
             if al > 4 { al = 4; }
-            if al == 4 && rem >= 32 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
+            if !self.no_fp && al == 4 && rem >= 32 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
                 ck(self.a.ldp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(sb, sp)))?;
                 ck(self.a.stp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(db, dp)))?;
                 k = k + 32;
@@ -1098,28 +1163,33 @@ impl Cg {
                 if gpr_pair_ok {
                     ck(self.a.ldp(X, s15(), s16(), inst.Addr.Off(sb, sp)))?;
                     ck(self.a.stp(X, s15(), s16(), inst.Addr.Off(db, dp)))?;
-                } else {
+                    k = k + 16;
+                    continue;
+                } else if !self.no_fp {
                     ck(self.a.ldp_fp(inst.VecSize.D, vr(30), v31(), inst.Addr.Off(sb, sp)))?;
                     ck(self.a.stp_fp(inst.VecSize.D, vr(30), v31(), inst.Addr.Off(db, dp)))?;
+                    k = k + 16;
+                    continue;
                 }
-                k = k + 16;
-                continue;
             }
             if al == 2 && rem >= 8 && dp >= -256 && dp <= 252 && (dp % 4) == 0 && sp >= -256 && sp <= 252 && (sp % 4) == 0 {
                 if gpr_pair_ok {
                     ck(self.a.ldp(W, s15(), s16(), inst.Addr.Off(sb, sp)))?;
                     ck(self.a.stp(W, s15(), s16(), inst.Addr.Off(db, dp)))?;
-                } else {
+                    k = k + 8;
+                    continue;
+                } else if !self.no_fp {
                     ck(self.a.ldp_fp(inst.VecSize.S, vr(30), v31(), inst.Addr.Off(sb, sp)))?;
                     ck(self.a.stp_fp(inst.VecSize.S, vr(30), v31(), inst.Addr.Off(db, dp)))?;
+                    k = k + 8;
+                    continue;
                 }
-                k = k + 8;
-                continue;
             }
             let mut c = 1i64 << (al as% i64);
             while c > rem {
                 c = c >> 1;
             }
+            if self.no_fp && c > 8 { c = 8; }
             let d = inst.Addr.Off(db, dp);
             let s = inst.Addr.Off(sb, sp);
             if c == 16 {
@@ -1141,23 +1211,35 @@ impl Cg {
         let mut obase = base;
         let mut ooff = off;
         let mut on = n;
+        let mut chunk_zero: i64 = 32;
         let need_base = if n > 128 then true else if n >= 32 then !(off >= 0 && off + n <= 512) else !(off >= 0 && off + n <= 4095);
         if need_base {
             self.add_imm(s17(), base, off)?;
             if n > 128 {
-                ck(self.a.movi_2d(v31(), 0))?;
-                ck(self.a.mov_imm(X, s15(), (n / 32) as% u64))?;
-                let l = self.a.new_label();
-                ck(self.a.bind(l))?;
-                ck(self.a.stp_fp(inst.VecSize.Q, v31(), v31(), inst.Addr.Post(s17(), 32)))?;
-                ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
-                ck(self.a.b_cond(asm.Cond.Ne, l))?;
-                on = n % 32;
+                if self.no_fp {
+                    chunk_zero = 16;
+                    ck(self.a.mov_imm(X, s15(), (n / 16) as% u64))?;
+                    let l = self.a.new_label();
+                    ck(self.a.bind(l))?;
+                    ck(self.a.stp(X, ZR, ZR, inst.Addr.Post(s17(), 16)))?;
+                    ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+                    ck(self.a.b_cond(asm.Cond.Ne, l))?;
+                    on = n % 16;
+                } else {
+                    ck(self.a.movi_2d(v31(), 0))?;
+                    ck(self.a.mov_imm(X, s15(), (n / 32) as% u64))?;
+                    let l = self.a.new_label();
+                    ck(self.a.bind(l))?;
+                    ck(self.a.stp_fp(inst.VecSize.Q, v31(), v31(), inst.Addr.Post(s17(), 32)))?;
+                    ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+                    ck(self.a.b_cond(asm.Cond.Ne, l))?;
+                    on = n % 32;
+                }
             }
             obase = s17();
             ooff = 0;
         }
-        let base_bias = if need_base && n > 128 then (off as% u64) +% (((n / 32) * 32) as% u64) else (off as% u64);
+        let base_bias = if need_base && n > 128 then (off as% u64) +% (((n / chunk_zero) * chunk_zero) as% u64) else (off as% u64);
         let mut k: i64 = 0;
         while k < on {
             let rem = on - k;
@@ -1303,6 +1385,7 @@ impl Cg {
     }
 
     pub fn fpool(&self) -> u32 {
+        if self.no_fp { return 0u32; }
         let kmask = self.hoist_f_mask | self.blk_kf_mask;
         if !self.rel { return FPOOL & ~kmask; }
         let own = self.an.blk_own_f(self.cur_blk as usize) | self.extra_own_f;

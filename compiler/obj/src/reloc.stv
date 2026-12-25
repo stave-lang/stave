@@ -12,8 +12,7 @@ pub const OK: u8 = 0;
 pub const FAIL_BOUNDS: u8 = 1;
 pub const FAIL_OVERFLOW: u8 = 2;
 
-// The names of the kinds, by kind, space-separated.
-const NAMES: &str = "x86_pc32 abs64 abs64_body a64_branch26 a64_adr_page21 a64_add_lo12 a64_ldst_lo12_0 a64_ldst_lo12_1 a64_ldst_lo12_2 a64_ldst_lo12_3 a64_ldst_lo12_4";
+const NAMES: &str = "x86_pc32 abs64 abs64_body a64_branch26 a64_adr_page21 a64_add_lo12 a64_ldst_lo12_0 a64_ldst_lo12_1 a64_ldst_lo12_2 a64_ldst_lo12_3 a64_ldst_lo12_4 a64_prel32";
 
 // The i-th word of the space-separated list w (empty past the last).
 pub fn nth_word(w: &[u8], i: usize) -> &[u8] from w {
@@ -77,57 +76,79 @@ pub fn wr_words(buf: &mut [u8], at: usize, w: [u32; 4]) {
     u32x4.load(&w[0..4], 0).bitcast::<u8x16>().store(buf, at);
 }
 
-// Patches the field at buf[at..] of kind k for target s + a seen from field address p.
+fn target_u64(s: u64, a: i64) -> (bool, u64) {
+    if a >= 0 {
+        let t = s +% (a as% u64);
+        if t < s { return (false, 0); }
+        return (true, t);
+    }
+    let mag = 0u64 -% (a as% u64);
+    if mag > s { return (false, 0); }
+    return (true, s - mag);
+}
+
+fn delta_i64(t_u: u64, p: u64) -> (bool, i64) {
+    if t_u >= p {
+        let mag = t_u - p;
+        if mag > 0x7fff_ffff_ffff_ffff { return (false, 0); }
+        return (true, mag as% i64);
+    }
+    let mag = p - t_u;
+    if mag > 0x8000_0000_0000_0000 { return (false, 0); }
+    return (true, (0u64 -% mag) as% i64);
+}
+
+pub fn add_i64_checked(a: i64, b: i64) -> (bool, i64) {
+    if b > 0 && a > 0x7fff_ffff_ffff_ffff - b { return (false, 0); }
+    if b < 0 && a < -0x8000_0000_0000_0000 - b { return (false, 0); }
+    return (true, a + b);
+}
+
 pub fn apply(k: u8, buf: &mut [u8], at: usize, p: u64, s: u64, a: i64) -> u8 {
     if at > buf.len() || buf.len() - at < width(k) { return FAIL_BOUNDS; }
-    if k == image.R_ABS64 || k == image.R_ABS64_BODY {
-        // s + a in 0..2^64
-        let mut t: u64 = 0;
-        if a >= 0 {
-            t = s +% (a as% u64);
-            if t < s { return FAIL_OVERFLOW; }
-        } else {
-            let mag = 0u64 -% (a as% u64);
-            if mag > s { return FAIL_OVERFLOW; }
-            t = s - mag;
-        }
-        wr64(buf, at, t);
+    if k >= image.N_RELOC_KINDS { return FAIL_OVERFLOW; }
+    if k == image.R_X86_PC32 {
+        let (ok_sp, sp) = delta_i64(s, p);
+        if !ok_sp { return FAIL_OVERFLOW; }
+        let (ok_d, d) = add_i64_checked(sp, a);
+        if !ok_d || d < -0x8000_0000 || d > 0x7fff_ffff { return FAIL_OVERFLOW; }
+        wr32(buf, at, (d as% u64) as% u32);
         return OK;
     }
-    if k >= image.N_RELOC_KINDS { return FAIL_OVERFLOW; }
-    // the low 12 bits of s + a
-    let lo = ((s +% (a as% u64)) & 0xfff) as% u32;
+    let (ok_t, t_u) = target_u64(s, a);
+    if !ok_t { return FAIL_OVERFLOW; }
+    if k == image.R_ABS64 || k == image.R_ABS64_BODY {
+        wr64(buf, at, t_u);
+        return OK;
+    }
+    let lo = (t_u & 0xfff) as% u32;
     if k == image.R_A64_ADD_LO12 {
         let ins = rd32(buf, at) & ~(0xfffu32 << 10);
         wr32(buf, at, ins | (lo << 10));
         return OK;
     }
-    if k >= image.R_A64_LDST_LO12 {
+    if k >= image.R_A64_LDST_LO12 && k <= image.R_A64_LDST_LO12 + 4 {
         let shift = (k - image.R_A64_LDST_LO12) as u32;
         if (lo & ((1u32 << shift) - 1)) != 0 { return FAIL_OVERFLOW; }
         let ins = rd32(buf, at) & ~(0xfffu32 << 10);
         wr32(buf, at, ins | ((lo >> shift) << 10));
         return OK;
     }
-    if a > 0x4000_0000_0000_0000 || a < -0x4000_0000_0000_0000 { return FAIL_OVERFLOW; }
-    let t = (s as% i64) + a;
-    let pc = p as% i64;
-    if k == image.R_X86_PC32 {
-        let d = t - pc;
-        if d < -0x8000_0000 || d > 0x7fff_ffff { return FAIL_OVERFLOW; }
+    if k == image.R_A64_PREL32 {
+        let (ok_d, d) = delta_i64(t_u, p);
+        if !ok_d || d < -0x8000_0000 || d > 0x7fff_ffff { return FAIL_OVERFLOW; }
         wr32(buf, at, (d as% u64) as% u32);
         return OK;
     }
     if k == image.R_A64_BRANCH26 {
-        let d = t - pc;
-        if (d & 3) != 0 || d < -0x800_0000 || d >= 0x800_0000 { return FAIL_OVERFLOW; }
+        let (ok_d, d) = delta_i64(t_u, p);
+        if !ok_d || (d & 3) != 0 || d < -0x800_0000 || d >= 0x800_0000 { return FAIL_OVERFLOW; }
         let imm = ((d >> 2) as% u64) as% u32;
         let ins = rd32(buf, at) & ~0x03ff_ffffu32;
         wr32(buf, at, ins | (imm & 0x03ff_ffff));
         return OK;
     }
-    // ADRP: the 4 KiB page of the target less the page of the field
-    let pages = (t >> 12) - (pc >> 12);
+    let pages: i64 = ((t_u >> 12) as% i64) - ((p >> 12) as% i64);
     if pages < -0x10_0000 || pages >= 0x10_0000 { return FAIL_OVERFLOW; }
     let imm = ((pages as% u64) as% u32) & 0x1f_ffff;
     let ins = rd32(buf, at) & ~((3u32 << 29) | (0x7ffffu32 << 5));

@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+struct BadCopy {
+    x: u32,
+}
+
+impl Copy for BadCopy {}
+impl MustConsume for BadCopy {} //~ ERROR E0416
+
+struct BadDrop {
+    x: u32,
+}
+
+impl MustConsume for BadDrop {}
+impl Drop for BadDrop { //~ ERROR E0416
+    fn drop(&mut self) {}
+}
+
+fn main() {}

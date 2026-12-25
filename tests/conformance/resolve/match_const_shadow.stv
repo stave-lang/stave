@@ -1,0 +1,35 @@
+//~ CHECK-ONLY
+const PT_LOAD: u32 = 1u32;
+static FLAG: u32 = 2u32;
+
+fn classify(kind: u32) -> u32 {
+    return match kind {
+        PT_LOAD => 10u32, //~ WARNING E0109
+    };
+}
+
+fn classify_static(kind: u32) -> u32 {
+    return match kind {
+        FLAG => 20u32, //~ WARNING E0109
+    };
+}
+
+fn shadowed_by_param(PT_LOAD: u32, kind: u32) -> u32 {
+    let _ = PT_LOAD;
+    return match kind {
+        PT_LOAD => 1u32,
+    };
+}
+
+fn let_ok() -> u32 {
+    let PT_LOAD: u32 = 3u32;
+    return PT_LOAD;
+}
+
+fn main() -> i32 {
+    let _ = classify(1u32);
+    let _ = classify_static(2u32);
+    let _ = shadowed_by_param(1u32, 2u32);
+    let _ = let_ok();
+    return 0;
+}

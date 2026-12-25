@@ -134,6 +134,16 @@ fn has_word(code: &[u8], w: u32) -> bool {
     return has_words(code, &one);
 }
 
+fn has_ldar_base(code: &[u8], wide: bool, rn: u32) -> bool {
+    let base: u32 = (if wide then 0xc8df_fc00u32 else 0x88df_fc00u32) | (rn << 5);
+    let mut off: usize = 0;
+    while off + 4 <= code.len() {
+        if (reloc.rd32(code, off) & 0xffff_ffe0u32) == base { return true; }
+        off = off + 4;
+    }
+    return false;
+}
+
 fn count_word(code: &[u8], w: u32) -> usize {
     let mut n: usize = 0;
     let mut off: usize = 0;
@@ -509,9 +519,9 @@ test fn atomics_u32_u64_exact_words_and_labels() {
     let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
 
     let c1 = emit_ok(&ld, &cx, 1, false);
-    debug.assert(has_word(c1.code.as_slice(), 0x88df_fc20), "atomic_load_u32 emits ldar w0, [x1]");
+    debug.assert(has_ldar_base(c1.code.as_slice(), false, 16u32), "atomic_load_u32 emits ldar w*, [x16]");
     let c2 = emit_ok(&ld, &cx, 2, false);
-    debug.assert(has_word(c2.code.as_slice(), 0xc8df_fc20), "atomic_load_u64 emits ldar x0, [x1]");
+    debug.assert(has_ldar_base(c2.code.as_slice(), true, 16u32), "atomic_load_u64 emits ldar x*, [x16]");
 
     let xchg32: [u32; 5] = [0x885f_fc20, 0x8804_fc22, 0x35ff_ffc4, 0x1400_0002, 0xd503_305f];
     let xchg64: [u32; 5] = [0xc85f_fc20, 0xc804_fc22, 0x35ff_ffc4, 0x1400_0002, 0xd503_305f];

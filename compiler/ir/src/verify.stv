@@ -77,17 +77,26 @@ view struct V {
 
 fn ity_type(m: &model.Module, x: u8) -> u32 {
     let u8_t = m.types.find(types.TK_INT, 0, types.W_8, &NO_WORDS);
+    let u16_t = m.types.find(types.TK_INT, 0, types.W_16, &NO_WORDS);
     let u32_t = m.types.find(types.TK_INT, 0, types.W_32, &NO_WORDS);
+    let u64_t = m.types.find(types.TK_INT, 0, types.W_64, &NO_WORDS);
     let usize_t = m.types.find(types.TK_INT, 0, types.W_SIZE, &NO_WORDS);
     if x == known_items.ITY_USIZE { return usize_t; }
     if x == known_items.ITY_ISIZE { return m.types.find(types.TK_INT, 1, types.W_SIZE, &NO_WORDS); }
     if x == known_items.ITY_U32 { return u32_t; }
-    if x == known_items.ITY_U64 { return m.types.find(types.TK_INT, 0, types.W_64, &NO_WORDS); }
+    if x == known_items.ITY_U64 { return u64_t; }
     if x == known_items.ITY_U8 { return u8_t; }
+    if x == known_items.ITY_U16 { return u16_t; }
     if x == known_items.ITY_U32X4 && u32_t != NONE { return m.types.find(types.TK_TUPLE, 0, 0, &[u32_t, u32_t, u32_t, u32_t]); }
     if x == known_items.ITY_MUT_PTR_U8 && u8_t != NONE { return m.types.find(types.TK_PTR, 1, u8_t, &NO_WORDS); }
     if x == known_items.ITY_CONST_PTR_U8 && u8_t != NONE { return m.types.find(types.TK_PTR, 0, u8_t, &NO_WORDS); }
     if x == known_items.ITY_CONST_PTR_USIZE && usize_t != NONE { return m.types.find(types.TK_PTR, 0, usize_t, &NO_WORDS); }
+    if x == known_items.ITY_MUT_PTR_U16 && u16_t != NONE { return m.types.find(types.TK_PTR, 1, u16_t, &NO_WORDS); }
+    if x == known_items.ITY_CONST_PTR_U16 && u16_t != NONE { return m.types.find(types.TK_PTR, 0, u16_t, &NO_WORDS); }
+    if x == known_items.ITY_MUT_PTR_U32 && u32_t != NONE { return m.types.find(types.TK_PTR, 1, u32_t, &NO_WORDS); }
+    if x == known_items.ITY_CONST_PTR_U32 && u32_t != NONE { return m.types.find(types.TK_PTR, 0, u32_t, &NO_WORDS); }
+    if x == known_items.ITY_MUT_PTR_U64 && u64_t != NONE { return m.types.find(types.TK_PTR, 1, u64_t, &NO_WORDS); }
+    if x == known_items.ITY_CONST_PTR_U64 && u64_t != NONE { return m.types.find(types.TK_PTR, 0, u64_t, &NO_WORDS); }
     return NONE;
 }
 

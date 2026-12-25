@@ -571,17 +571,19 @@ fn targets(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
             out.e1002(c.man, C_UNKNOWN_TARGET, lo, hi, trim_quotes(raw.as_slice()), mem.str_bytes(""));
             continue;
         }
+        let is_none_t = text.eq_str(d.e_key.get_ref(te).as_slice(), "aarch64-none");
         match expect_table(d, c, out, te) {
             Option.Some(tt) => {
                 let ds = d.entries(tt);
                 for j in 0..ds.len() {
                     let de = ds.as_slice()[j];
-                    if text.eq_str(d.e_key.get_ref(de).as_slice(), "dependencies") {
+                    let dk = d.e_key.get_ref(de).as_slice();
+                    if text.eq_str(dk, "dependencies") {
                         match expect_table(d, c, out, de) {
                             Option.Some(dt) => { deps(d, c, out, dt); }
                             Option.None => {}
                         }
-                    } else if text.eq_str(d.e_key.get_ref(de).as_slice(), "link") {
+                    } else if text.eq_str(dk, "link") {
                         if mem.str_bytes(manifest.system_library(d.e_key.get_ref(te).as_slice())).len() == 0 {
                             out.e1002(c.man, C_LINK_TARGET, d.e_klo.as_slice()[de], d.e_khi.as_slice()[de], d.e_key.get_ref(te).as_slice(), mem.str_bytes(""));
                             continue;
@@ -589,6 +591,28 @@ fn targets(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
                         match expect_table(d, c, out, de) {
                             Option.Some(lt) => { links(d, c, out, lt); }
                             Option.None => {}
+                        }
+                    } else if is_none_t && (text.eq_str(dk, "base_addr") || text.eq_str(dk, "phys_addr")) {
+                        let kind = d.e_kind.as_slice()[de];
+                        let (lo, hi) = d.value_span(de);
+                        let raw = if kind == manifest.V_STR then d.e_str.get_ref(de).as_slice() else if (hi as usize) <= c.src.len() && lo < hi then &c.src[(lo as usize)..(hi as usize)] else mem.str_bytes("");
+                        if manifest.parse_u64_addr(raw).is_none() {
+                            wrong_type(d, c, out, de, "integer");
+                        }
+                    } else if is_none_t && (text.eq_str(dk, "fp") || text.eq_str(dk, "bti") || text.eq_str(dk, "pac_ret")) {
+                        let (lo, hi) = d.value_span(de);
+                        let v = src_text(c, lo, hi);
+                        if !text.eq_str(v.as_slice(), "true") && !text.eq_str(v.as_slice(), "false") {
+                            wrong_type(d, c, out, de, "boolean");
+                        }
+                    } else if is_none_t && text.eq_str(dk, "hal") {
+                        let _ = expect_string(d, c, out, de);
+                    } else if is_none_t && text.eq_str(dk, "objects") {
+                        let kind = d.e_kind.as_slice()[de];
+                        let (lo, hi) = d.value_span(de);
+                        let ok = kind == manifest.V_OTHER && (hi as usize) <= c.src.len() && lo < hi && manifest.parse_str_array(&c.src[(lo as usize)..(hi as usize)]).is_some();
+                        if !ok {
+                            wrong_type(d, c, out, de, "array");
                         }
                     } else {
                         unknown(d, c, out, de);

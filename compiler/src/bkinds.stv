@@ -431,14 +431,16 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
             ps.edge(i, j, E_FN | E_DROP);
         }
     }
-    // the questions of the new pairs: Copy per pair; the `Drop` impls of each ADT type without
-    // generic params
     let n = ps.ty.len();
     let copy_tr = tq.tr.lang.copy_tr;
+    let mc_tr = tq.tr.lang.must_consume;
     let none = vec.Vec::<u32>.new();
     let mut cg = vec.Vec::<u32>.with_capacity(n);
+    let mut mg = vec.Vec::<u32>.with_capacity(n);
     for i in 0..n {
-        cg.push(if ps.have.as_slice()[i] != NONE then NONE else tq.tr.goal_env(tab, ps.env.as_slice()[i], ps.ty.as_slice()[i], copy_tr, none.as_slice()));
+        let hv = ps.have.as_slice()[i] != NONE;
+        cg.push(if hv then NONE else tq.tr.goal_env(tab, ps.env.as_slice()[i], ps.ty.as_slice()[i], copy_tr, none.as_slice()));
+        mg.push(if hv || mc_tr == NONE || tab.tag_of(ps.ty.as_slice()[i]) != types.TK_ADT then NONE else tq.tr.goal_env(tab, ps.env.as_slice()[i], ps.ty.as_slice()[i], mc_tr, none.as_slice()));
     }
     let drop_k = tq.tr.im.trait_pos(tq.tr.lang.drop);
     let mut dq_lo = col.filled(n + 1, 0u32);
@@ -494,7 +496,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         if tag == types.TK_ADT {
             let a = tab.a_of(t);
             if (th1 != NONE && a == th1) || (th2 != NONE && a == th2) { m_wit.as_mut_slice()[i] = true; }
-            if lnch != NONE && a == lnch { m_mc.as_mut_slice()[i] = true; }
+            if (lnch != NONE && a == lnch) || (mc_tr != NONE && mg.as_slice()[i] != NONE && tq.tr.is(mg.as_slice()[i])) { m_mc.as_mut_slice()[i] = true; }
             let mut di = false;
             if tq.tr.comp.hasp.as_slice()[t as usize] {
                 di = tq.tr.adt_drop.as_slice()[a as usize];

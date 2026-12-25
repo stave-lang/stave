@@ -58,16 +58,16 @@ pub fn host_target_name() -> &str {
     return if (cpu.features() & cpu.NEON) != 0 then "aarch64-linux" else "x86_64-linux";
 }
 
-// The target's name and arch table, or None if stage1 cannot build it.
 pub fn target_of(t: &str) -> Option<files.Target> {
     let b = mem.str_bytes(t);
     let x86 = "x86_64-linux";
     let a64 = "aarch64-linux";
+    let none = "aarch64-none";
     let gpu = "gpu-sm86";
-    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else if text.eq_str(b, "gpu-sm86") then "gpu-sm86" else if text.eq_str(b, "wasm32") then "wasm32" else if text.eq_str(b, "wasm32+simd128") then "wasm32+simd128" else "";
+    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else if text.eq_str(b, "aarch64-none") then "aarch64-none" else if text.eq_str(b, "gpu-sm86") then "gpu-sm86" else if text.eq_str(b, "wasm32") then "wasm32" else if text.eq_str(b, "wasm32+simd128") then "wasm32+simd128" else "";
     let nb = mem.str_bytes(name);
     if nb.len() == 0 { return Option.None; }
-    let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else if nb[0] == 103 then gpu else a64;
+    let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else if nb[0] == 103 then gpu else if text.eq_str(nb, "aarch64-none") then none else a64;
     return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias), link: files.LINK_EXE });
 }
 

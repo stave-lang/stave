@@ -26,10 +26,8 @@ pub const EXIT_USER: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_BUG: i32 = 3;
 
-// Whether f is a flag of some subcommand: another is "unknown", one of these that the
-// subcommand lacks is one it "does not take".
 pub fn known_flag(f: &[u8]) -> bool {
-    let known = ["--release", "--target", "--features", "-o", "--compiler", "--dump", "--dump-dir", "--diagnostics", "--timings", "--cache", "--runner", "--filter", "--exact", "--input", "--timeout", "--watch", "--alloc-check", "--json", "--dry-run", "--check", "--op", "--help", "--all", "--min-size", "--baseline", "--write-baseline", "--interp", "--names", "--passes", "--dump-phase", "--verify-phases", "--limit", "--suggest", "--class"];
+    let known = ["--release", "--target", "--features", "-o", "--compiler", "--dump", "--dump-dir", "--diagnostics", "--timings", "--cache", "--runner", "--filter", "--exact", "--input", "--timeout", "--watch", "--alloc-check", "--json", "--dry-run", "--check", "--op", "--help", "--all", "--min-size", "--baseline", "--write-baseline", "--interp", "--names", "--passes", "--dump-phase", "--verify-phases", "--limit", "--suggest", "--class", "--no-fp", "--bti", "--pac-ret", "--hal-package", "--base-addr", "--phys-addr", "--object"];
     for k in 0..known.len() {
         if text.eq_str(f, known[k]) { return true; }
     }

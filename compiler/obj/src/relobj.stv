@@ -25,6 +25,16 @@ const FILE_ALIGN: u64 = 4096;
 const R_X86_64_NONE: u64 = 0;
 const R_X86_64_64: u64 = 1;
 const R_X86_64_PC32: u64 = 2;
+const R_AARCH64_ABS64: u64 = 257;
+const R_AARCH64_PREL32: u64 = 261;
+const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u64 = 278;
+const R_AARCH64_CALL26: u64 = 283;
+const R_AARCH64_LDST16_ABS_LO12_NC: u64 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u64 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u64 = 286;
+const R_AARCH64_LDST128_ABS_LO12_NC: u64 = 299;
 const REFUSED: u64 = 0xffff_ffff;
 
 struct Plan {
@@ -60,15 +70,27 @@ fn class_of(img: &image.Image, id: usize) -> u8 {
     return NO_CLASS;
 }
 
-fn rela_type(k: u8, holder: u8, target: u8) -> u64 {
-    if holder == TEXT && k == image.R_X86_PC32 { return if target == TEXT then R_X86_64_NONE else R_X86_64_PC32; }
-    if holder != TEXT && (k == image.R_ABS64 || k == image.R_ABS64_BODY) { return R_X86_64_64; }
+fn rela_type(machine: u8, k: u8, holder: u8, target: u8) -> u64 {
+    if machine == image.M_X86_64 {
+        if holder == TEXT && k == image.R_X86_PC32 { return if target == TEXT then R_X86_64_NONE else R_X86_64_PC32; }
+        if holder != TEXT && (k == image.R_ABS64 || k == image.R_ABS64_BODY) { return R_X86_64_64; }
+        return REFUSED;
+    }
+    if k == image.R_ABS64 || k == image.R_ABS64_BODY { return R_AARCH64_ABS64; }
+    if k == image.R_A64_PREL32 { return R_AARCH64_PREL32; }
+    if k == image.R_A64_ADR_PAGE21 { return R_AARCH64_ADR_PREL_PG_HI21; }
+    if k == image.R_A64_ADD_LO12 { return R_AARCH64_ADD_ABS_LO12_NC; }
+    if k == image.R_A64_LDST_LO12 { return R_AARCH64_LDST8_ABS_LO12_NC; }
+    if k == image.R_A64_LDST_LO12 + 1 { return R_AARCH64_LDST16_ABS_LO12_NC; }
+    if k == image.R_A64_LDST_LO12 + 2 { return R_AARCH64_LDST32_ABS_LO12_NC; }
+    if k == image.R_A64_LDST_LO12 + 3 { return R_AARCH64_LDST64_ABS_LO12_NC; }
+    if k == image.R_A64_LDST_LO12 + 4 { return R_AARCH64_LDST128_ABS_LO12_NC; }
+    if k == image.R_A64_BRANCH26 { return R_AARCH64_CALL26; }
     return REFUSED;
 }
 
 fn check(img: &image.Image) -> vec.Vec<u8> {
     let o = &img.opts;
-    if img.machine != image.M_X86_64 { return elf.fault("an object file is made for x86_64 only"); }
     if o.slack || o.jump_table || o.text_reserve != 0 { return elf.fault("invalid option: an object file has no slack, no jump table, and no text reserve"); }
     if o.debug_info || !o.symtab { return elf.fault("invalid option: an object file has symbols and no debug info"); }
     let e = elf.check_opts(img);
@@ -87,14 +109,14 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         index: [0; 5],
         offset: [0; 5],
         size: [0; 5],
-        alignment: [16, 1, 1, 1, 1],
+        alignment: [if img.machine == image.M_X86_64 then 16 else 4, 1, 1, 1, 1],
         end: 0,
     };
     for i in 0..n {
         let c = class_of(img, i);
         if c == NO_CLASS { return Result.Err(elf.fault_at(img, "an object file holds only functions, data, and bss: ", i)); }
         let k = c as usize;
-        let al = if c == TEXT then img.opts.func_align as u64 else img.alignment(i) as u64;
+        let al = if c == TEXT then elf.max64(img.opts.func_align as u64, img.alignment(i) as u64) else img.alignment(i) as u64;
         let len = if c == TEXT then elf.slot_cap(&img.opts, img.size(i)) else img.size(i);
         let at = elf.align_up(p.size[k], al);
         p.class.push(c);
@@ -134,7 +156,7 @@ fn place(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rela: &mut vec.
         let a = img.reloc_addend(r);
         let off = img.reloc_off(r) as u64;
         let field = (base + off) as usize;
-        let ty = rela_type(k, c, to);
+        let ty = rela_type(img.machine, k, c, to);
         if ty == REFUSED {
             let mut v = elf.fault_at(img, "a relocation not valid in an object file in ", id);
             bytes.push_str(&mut v, " at offset ");
@@ -143,14 +165,25 @@ fn place(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rela: &mut vec.
             v.extend_from_slice(reloc.name(k));
             return v;
         }
-        if ty == R_X86_64_NONE {
+        if img.machine == image.M_X86_64 && ty == R_X86_64_NONE {
             let st = reloc.apply(k, out, field, at + off, s, a);
             if st != reloc.OK { return elf.reloc_fault(img, id, r, st); }
             continue;
         }
         if a > 0x7fff_ffff_ffff_ffff - (s as% i64) { return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW); }
-        for j in 0..reloc.width(k) {
-            out[field + j] = 0;
+        if k == image.R_A64_ADR_PAGE21 {
+            let ins = reloc.rd32(out, field) & ~((3u32 << 29) | (0x7ffffu32 << 5));
+            reloc.wr32(out, field, ins);
+        } else if k == image.R_A64_ADD_LO12 || (k >= image.R_A64_LDST_LO12 && k <= image.R_A64_LDST_LO12 + 4) {
+            let ins = reloc.rd32(out, field) & ~(0xfffu32 << 10);
+            reloc.wr32(out, field, ins);
+        } else if k == image.R_A64_BRANCH26 {
+            let ins = reloc.rd32(out, field) & ~0x03ff_ffffu32;
+            reloc.wr32(out, field, ins);
+        } else {
+            for j in 0..reloc.width(k) {
+                out[field + j] = 0;
+            }
         }
         stub.push64(rela, at + off);
         stub.push64(rela, (p.index[to as usize] << 32) | ty);
@@ -171,8 +204,10 @@ pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     let p = plan(img)?;
     let n = img.len();
     let mut out = col.filled(p.end as usize, 0u8);
-    let text = p.offset[TEXT as usize] as usize;
-    (&mut out.as_mut_slice()[text..text + (p.size[TEXT as usize] as usize)]).fill(0xcc);
+    if p.on[TEXT as usize] {
+        let text = p.offset[TEXT as usize] as usize;
+        (&mut out.as_mut_slice()[text..text + (p.size[TEXT as usize] as usize)]).fill(if img.machine == image.M_X86_64 then 0xcc else 0);
+    }
     let mut rela = [vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new()];
     for i in 0..n {
         let c = p.class.as_slice()[i] as usize;

@@ -2128,3 +2128,10 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     debug.assert(test_kit.has(dec.ptx.as_slice(), ".visible .entry __stave_rt"), "PTX payload embedded");
     debug.assert(dec.sites.len() == 1 && dec.files.len() == 1 && dec.fn_names.len() == 1, "site table embedded");
 }
+
+test fn hal_package_rejected_on_hosted_target() {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.hal_package = Option.Some(string.String.from_str("hal"));
+    let target = loops_cmd.target_of(loops_cmd.host_target_name()).unwrap();
+    debug.assert(build_cmd.build_root(&mut cli, &target).is_err(), "hal_package rejected on hosted target");
+}

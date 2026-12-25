@@ -343,6 +343,7 @@ pub view struct In {
     pub ds: &decls.Decls,
     pub mod_pkg: &[u32],
     pub builtin: &[bool],
+    pub shim_pkg: u32,
     pub tree: &ast.Ast,
     pub t: &lex.Tokens,
     pub fx: &tc_facts.Facts,
@@ -446,15 +447,14 @@ impl In {
         return In.make(sg, ds, md, fl, tree, t, &tc.fx, bk, nm, cut, lang_drop, drop_name);
     }
 
-    // The tables, with the checker's target rows and the two words of `drop_words` given.
     pub fn make(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast, t: &lex.Tokens, fx: &tc_facts.Facts, bk: &bkinds.BKinds, nm: &intern.Interned, cut: &items.Items, lang_drop: u32, drop_name: u32) -> In from sg + ds + md + fl + tree + t + fx + bk + nm + cut {
-        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name, link_mod: md.link_mod, link: fl.link };
+        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), shim_pkg: fl.shim_intrinsic_pkg, tree: tree, t: t, fx: fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name, link_mod: md.link_mod, link: fl.link };
     }
 
     pub fn pkg_kind(&self, d: u32) -> u8 {
         let p = traits.decl_pkg(self.ds, self.mod_pkg, d);
         if p == NONE || p as usize >= self.builtin.len() { return PK_NONE; }
-        return if self.builtin[p as usize] then PK_BUILTIN else PK_USER;
+        return if self.builtin[p as usize] || (self.shim_pkg != NONE && p == self.shim_pkg) then PK_BUILTIN else PK_USER;
     }
 
     pub fn is_link_fn(&self, d: u32) -> bool {

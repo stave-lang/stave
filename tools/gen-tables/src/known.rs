@@ -10,8 +10,7 @@ use serde::Deserialize;
 pub const TABLE: &str = "contracts/tables/known.toml";
 pub const STAVE_OUT: &str = "compiler/ir/src/generated/known_items.stv";
 
-/// The ABI types, in their Stave code order (`ITY_*`), with their type names.
-pub const ITYS: [(&str, &str); 10] = [
+pub const ITYS: [(&str, &str); 18] = [
     ("usize", "Usize"),
     ("isize", "Isize"),
     ("u32", "U32"),
@@ -22,6 +21,14 @@ pub const ITYS: [(&str, &str); 10] = [
     ("const_ptr_u8", "ConstPtrU8"),
     ("const_ptr_usize", "ConstPtrUsize"),
     ("u8", "U8"),
+    ("u16", "U16"),
+    ("never", "Never"),
+    ("mut_ptr_u16", "MutPtrU16"),
+    ("const_ptr_u16", "ConstPtrU16"),
+    ("mut_ptr_u32", "MutPtrU32"),
+    ("const_ptr_u32", "ConstPtrU32"),
+    ("mut_ptr_u64", "MutPtrU64"),
+    ("const_ptr_u64", "ConstPtrU64"),
 ];
 
 #[derive(Deserialize)]

@@ -1,0 +1,60 @@
+import std.bytes;
+import runtime.os;
+import runtime.state;
+
+extern "stave-intrinsic" {
+    fn cpu_init();
+}
+
+pub unsafe("sp is unused in freestanding start")
+fn entry(_sp: *const usize) -> never {
+    let st = &state.STATE;
+    let mb = unsafe("entry runs once on boot before any other thread exists") st.main.own();
+    let at = mb as *const state.Block as usize;
+    mb.settle();
+    mb.thread_id.set(0);
+    mb.trail.renew(state.NO_SITE);
+    mb.use_tls_cache.set(1);
+    let _ = unsafe("mb is boot block and outlives kernel execution") os.set_thread_pointer(at);
+    st.tls_ready.store(1);
+    unsafe("once before any other thread exists") {
+        cpu_init();
+    }
+    os.abort();
+}
+
+pub fn argc() -> usize {
+    return 0;
+}
+
+pub fn arg(_i: usize) -> usize {
+    return 0;
+}
+
+pub fn env_at(_i: usize) -> usize {
+    return 0;
+}
+
+pub fn hwcap() -> (u64, u64) {
+    return (0, 0);
+}
+
+pub fn arg_c(_i: usize) -> Option<bytes.Cs> {
+    return Option.None;
+}
+
+pub fn env_c(_i: usize) -> Option<bytes.Cs> {
+    return Option.None;
+}
+
+pub struct Env {}
+
+pub fn envs() -> Env {
+    return Env.{};
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        return Option.None;
+    }
+}

@@ -362,11 +362,10 @@ list):
   `runtime.alloc.{try_alloc, try_realloc, free}` (`try_alloc(size, alignment) -> *mut u8`,
   `unsafe try_realloc(p, old_size, alignment, new_size) -> *mut u8`, both null on failure, a
   failed `try_realloc` leaving `p` unchanged; `unsafe free(p, size, alignment)`); the trapping
-  `runtime.alloc.alloc` is derived from `try_alloc` (`OutOfMemory` on null). Planned: an
-  `allocator` declaration's module provides `try_alloc`, `try_realloc`, and `free` in their place,
-  and `alloc` stays derived and is never replaced. Today the declaration is only
-  checked: the compiler keeps the module's `alloc`, `free`, and `realloc` as roots (entry points,
-  E0709) and std's calls go to `runtime.alloc`;
+  `runtime.alloc.alloc` is derived from `try_alloc` (`OutOfMemory` on null). When an
+  `allocator` declaration is present, the compiler redirects `runtime.alloc.{try_alloc, try_realloc, free}`
+  calls to that module's `try_alloc`, `try_realloc`, and `free` (keeping legacy `alloc`/`realloc`/`free`
+  rooted for compatibility); `runtime.alloc.alloc` remains derived and is never replaced;
   `std.slice.copy_raw(dst: *mut u8, src: *const u8, n: usize)`, the native code of
   `copy_bytes`; `std.slice.fill_raw(dst: *mut u8, val: u8, n: usize)`, that of `fill_bytes`;
 - the slice parts of `std.mem`, whose calls lowering emits as the IR ops their bodies stand
@@ -391,8 +390,10 @@ list):
   `lock_pair`. The rank check (E1405, E1406) knows only these; `try_lock` acquires nothing;
 - `std.thread.join`, `std.thread.par_for`, `std.thread.par_for_mut`, whose fn-value arguments get
   the thread capture checks (E0802, E0806);
-- the pending-operation types of std, which are must-consume (LANG.md §3: consumed only by a
-  `self` method, no implicit drop on any path): `std.gpu.Launch` (designed; E1104);
+- the pending-operation and linear types, which are must-consume (LANG.md §3: consumed only by a
+  `self` method or moved out, no implicit drop on any path): `std.gpu.Launch` and any ADT
+  implementing the prelude marker trait `std.core.MustConsume` (E1104; conflicting `impl Copy` or
+  `impl Drop` is E0416);
 - `std.soa.Soa<T>` with fields `ptr: *mut u8`, `len: usize`, `cap: usize`: outside `std.soa`
   its fields are the columns, one per field of the struct T (E0910 for another T): column k
   is the `[F]` place of `len` values of field k's type F at byte `cap * (sizes of fields 0..k)`
@@ -507,3 +508,109 @@ PTX `trap` has no intrinsic: it poisons the CUDA context. The PTX entry `__stave
 emitted by the compiler, takes one parameter `.param .u64 ctl` (the control block,
 contracts/host-channel.md) and calls `runtime.gpu.start.entry(ctl: *mut u8)` on every thread, the
 GPU counterpart of `runtime.start.entry`.
+
+**Bare-metal AArch64 HAL intrinsics** (arch `a64`, permitted in `std`, `runtime`, `runtime-gpu`, or the single package named by `--hal-package <name>` / `[target.aarch64-none] hal = "<name>"`). Every operation keeps its own distinct `intrinsic.<name>` line in checked and optimized IR text (`stave.ir 4`) through to the AArch64 backend, and the optimizer treats all of them as opaque side-effecting scheduling barriers (never eliminated, CSE'd, reused, folded, hoisted, or reordered). In the HAL package (and freestanding kernel code), device registers and memory shared with interrupts or other cores must be accessed through `mmio_read_*` / `mmio_write_*`, `read_once_*` / `write_once_*`, or atomic intrinsics (`ldar_*`, `stlr_*`, `atomic_*`, `lse_*`), never through plain pointer loads or stores (which the release memory phase may reuse, hoist out of polling loops, or eliminate). Sysreg encodings are specified in `contracts/bare-metal.md`.
+
+| Intrinsic | Arch | Effects | Lowering |
+|---|---|---|---|
+| `mmio_read_u8(addr: usize) -> u8` | AArch64 | reads | `ldrb wt, [xn]` |
+| `mmio_read_u16(addr: usize) -> u16` | AArch64 | reads | `ldrh wt, [xn]` |
+| `mmio_read_u32(addr: usize) -> u32` | AArch64 | reads | `ldr wt, [xn]` |
+| `mmio_read_u64(addr: usize) -> u64` | AArch64 | reads | `ldr xt, [xn]` |
+| `mmio_write_u8(addr: usize, val: u8)` | AArch64 | writes | `strb wt, [xn]` |
+| `mmio_write_u16(addr: usize, val: u16)` | AArch64 | writes | `strh wt, [xn]` |
+| `mmio_write_u32(addr: usize, val: u32)` | AArch64 | writes | `str wt, [xn]` |
+| `mmio_write_u64(addr: usize, val: u64)` | AArch64 | writes | `str xt, [xn]` |
+| `read_once_u8(p: *const u8) -> u8` | AArch64 | reads | `ldrb wt, [xn]` |
+| `read_once_u16(p: *const u16) -> u16` | AArch64 | reads | `ldrh wt, [xn]` |
+| `read_once_u32(p: *const u32) -> u32` | AArch64 | reads | `ldr wt, [xn]` |
+| `read_once_u64(p: *const u64) -> u64` | AArch64 | reads | `ldr xt, [xn]` |
+| `write_once_u8(p: *mut u8, val: u8)` | AArch64 | writes | `strb wt, [xn]` |
+| `write_once_u16(p: *mut u16, val: u16)` | AArch64 | writes | `strh wt, [xn]` |
+| `write_once_u32(p: *mut u32, val: u32)` | AArch64 | writes | `str wt, [xn]` |
+| `write_once_u64(p: *mut u64, val: u64)` | AArch64 | writes | `str xt, [xn]` |
+| `ldar_u8(p: usize) -> u8` | AArch64 | reads, orders | `ldarb wt, [xn]` |
+| `ldar_u16(p: usize) -> u16` | AArch64 | reads, orders | `ldarh wt, [xn]` |
+| `ldar_u32(p: usize) -> u32` | AArch64 | reads, orders | `ldar wt, [xn]` |
+| `ldar_u64(p: usize) -> u64` | AArch64 | reads, orders | `ldar xt, [xn]` |
+| `stlr_u8(p: usize, v: u8)` | AArch64 | writes, orders | `stlrb wt, [xn]` |
+| `stlr_u16(p: usize, v: u16)` | AArch64 | writes, orders | `stlrh wt, [xn]` |
+| `stlr_u32(p: usize, v: u32)` | AArch64 | writes, orders | `stlr wt, [xn]` |
+| `stlr_u64(p: usize, v: u64)` | AArch64 | writes, orders | `stlr xt, [xn]` |
+| `atomic_load_relaxed_u32(p: usize) -> u32` | AArch64 | reads | `ldr wt, [xn]` |
+| `atomic_load_relaxed_u64(p: usize) -> u64` | AArch64 | reads | `ldr xt, [xn]` |
+| `atomic_store_relaxed_u32(p: usize, v: u32)` | AArch64 | writes | `str wt, [xn]` |
+| `atomic_store_relaxed_u64(p: usize, v: u64)` | AArch64 | writes | `str xt, [xn]` |
+| `lse_add_relaxed_u32(p: usize, v: u32) -> u32` | AArch64 | reads, writes | `ldadd ws, wt, [xn]` |
+| `lse_add_relaxed_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes | `ldadd xs, xt, [xn]` |
+| `lse_add_acq_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldadda xs, xt, [xn]` |
+| `lse_add_rel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldaddl xs, xt, [xn]` |
+| `lse_add_acqrel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldaddal xs, xt, [xn]` |
+| `lse_clr_acqrel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldclral xs, xt, [xn]` |
+| `lse_set_acqrel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldsetal xs, xt, [xn]` |
+| `lse_eor_acqrel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `ldeoral xs, xt, [xn]` |
+| `lse_swp_acqrel_u32(p: usize, v: u32) -> u32` | AArch64 | reads, writes, orders | `swpal ws, wt, [xn]` |
+| `lse_swp_acqrel_u64(p: usize, v: u64) -> u64` | AArch64 | reads, writes, orders | `swpal xs, xt, [xn]` |
+| `lse_cas_relaxed_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes | `cas xs, xt, [xn]` |
+| `lse_cas_acq_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes, orders | `casa xs, xt, [xn]` |
+| `lse_cas_rel_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes, orders | `casl xs, xt, [xn]` |
+| `lse_cas_acqrel_u32(p: usize, expected: u32, desired: u32) -> u32` | AArch64 | reads, writes, orders | `casal ws, wt, [xn]` |
+| `lse_cas_acqrel_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes, orders | `casal xs, xt, [xn]` |
+| `compiler_fence()` | AArch64 | orders | no instruction (compiler barrier only) |
+| `dmb_ish()` | AArch64 | orders | `dmb ish` |
+| `dmb_ishld()` | AArch64 | orders | `dmb ishld` |
+| `dmb_ishst()` | AArch64 | orders | `dmb ishst` |
+| `dmb_osh()` | AArch64 | orders | `dmb osh` |
+| `dmb_oshld()` | AArch64 | orders | `dmb oshld` |
+| `dmb_oshst()` | AArch64 | orders | `dmb oshst` |
+| `dmb_sy()` | AArch64 | orders | `dmb sy` |
+| `dsb_ish()` | AArch64 | orders | `dsb ish` |
+| `dsb_ishld()` | AArch64 | orders | `dsb ishld` |
+| `dsb_ishst()` | AArch64 | orders | `dsb ishst` |
+| `dsb_osh()` | AArch64 | orders | `dsb osh` |
+| `dsb_oshld()` | AArch64 | orders | `dsb oshld` |
+| `dsb_oshst()` | AArch64 | orders | `dsb oshst` |
+| `dsb_sy()` | AArch64 | orders | `dsb sy` |
+| `isb()` | AArch64 | orders | `isb` |
+| `csdb()` | AArch64 | orders | `csdb` |
+| `sb()` | AArch64 | orders | `sb` |
+| `ssbb()` | AArch64 | orders | `ssbb` |
+| `pssbb()` | AArch64 | orders | `pssbb` |
+| `clrbhb()` | AArch64 | orders | `clrbhb` |
+| `spec_index_mask_u32(idx: u32, cap_pow2_mask: u32) -> u32` | AArch64 | orders | `cmp; csel ls; csdb` |
+| `spec_index_mask_u64(idx: u64, cap_pow2_mask: u64) -> u64` | AArch64 | orders | `cmp; csel ls; csdb` |
+| `mrs_sys_reg(reg: u32) -> u64` | AArch64 | reads, orders | `mrs xt, <reg>` (constant `reg` in closed table) |
+| `msr_sys_reg(reg: u32, val: u64)` | AArch64 | writes, orders | `msr <reg>, xt` (constant `reg` in closed table) |
+| `daif_get() -> u64` | AArch64 | reads | `mrs xt, daif` |
+| `daif_set_mask(mask: u32)` | AArch64 | writes, orders | `msr daifset, #imm4` (constant `0..16`) |
+| `daif_clr_mask(mask: u32)` | AArch64 | writes, orders | `msr daifclr, #imm4` (constant `0..16`) |
+| `set_pan_val(b: u32)` | AArch64 | writes, orders | `msr pan, #b` (constant `0..2`) |
+| `set_spsel_val(b: u32)` | AArch64 | writes, orders | `msr spsel, #b` (constant `0..2`) |
+| `tlbi_vmalle1()` | AArch64 | writes, orders | `tlbi vmalle1` |
+| `tlbi_vmalle1is()` | AArch64 | writes, orders | `tlbi vmalle1is` |
+| `tlbi_vae1(arg: u64)` | AArch64 | writes, orders | `tlbi vae1, xt` |
+| `tlbi_vae1is(arg: u64)` | AArch64 | writes, orders | `tlbi vae1is, xt` |
+| `tlbi_vale1(arg: u64)` | AArch64 | writes, orders | `tlbi vale1, xt` |
+| `tlbi_vale1is(arg: u64)` | AArch64 | writes, orders | `tlbi vale1is, xt` |
+| `tlbi_vaae1is(arg: u64)` | AArch64 | writes, orders | `tlbi vaae1is, xt` |
+| `tlbi_aside1(arg: u64)` | AArch64 | writes, orders | `tlbi aside1, xt` |
+| `tlbi_aside1is(arg: u64)` | AArch64 | writes, orders | `tlbi aside1is, xt` |
+| `dc_cvac(va: usize)` | AArch64 | writes, orders | `dc cvac, xt` |
+| `dc_cvau(va: usize)` | AArch64 | writes, orders | `dc cvau, xt` |
+| `dc_civac(va: usize)` | AArch64 | writes, orders | `dc civac, xt` |
+| `dc_ivac(va: usize)` | AArch64 | writes, orders | `dc ivac, xt` |
+| `dc_zva(va: usize)` | AArch64 | writes, orders | `dc zva, xt` |
+| `ic_ivau(va: usize)` | AArch64 | writes, orders | `ic ivau, xt` |
+| `ic_iallu()` | AArch64 | writes, orders | `ic iallu` |
+| `ic_ialluis()` | AArch64 | writes, orders | `ic ialluis` |
+| `eret_trap()` | AArch64 | orders, does not return | `eret` |
+| `svc_imm(imm: u16)` | AArch64 | reads, writes, orders | `svc #imm16` (constant `0..65536`) |
+| `hvc_imm(imm: u16)` | AArch64 | reads, writes, orders | `hvc #imm16` (constant `0..65536`) |
+| `smc_imm(imm: u16)` | AArch64 | reads, writes, orders | `smc #imm16` (constant `0..65536`) |
+| `brk_imm(imm: u16)` | AArch64 | orders, does not return | `brk #imm16` (constant `0..65536`) |
+| `wfi()` | AArch64 | orders | `wfi` |
+| `wfe()` | AArch64 | orders | `wfe` |
+| `sev()` | AArch64 | orders | `sev` |
+| `sevl()` | AArch64 | orders | `sevl` |
+| `yield_hint()` | AArch64 | orders | `yield` |
+| `xpaci(ptr: usize) -> usize` | AArch64 | orders | `xpaci rd` |

@@ -1,0 +1,21 @@
+extern "stave-intrinsic" {
+    fn set_thread_block(p: usize);
+}
+
+pub const STAT_MODE_OFF: usize = 16;
+pub const STAT_NLINK_OFF: usize = 20;
+pub const STAT_NLINK_LEN: usize = 4;
+pub const STAT_UID_OFF: usize = 24;
+pub const STAT_GID_OFF: usize = 28;
+pub const O_NOFOLLOW: u32 = 32768;
+pub const UCONTEXT_PC: usize = 440;
+
+pub fn exit_group(_code: usize) -> isize {
+    loop {}
+}
+
+pub unsafe("p is a runtime.state Block of this thread that outlives it")
+fn set_thread_pointer(p: usize) -> isize {
+    unsafe("p is a runtime.state Block of this thread that outlives it; the intrinsic writes TPIDR_EL1") { set_thread_block(p); }
+    return 0;
+}

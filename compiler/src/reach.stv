@@ -412,7 +412,7 @@ pub fn skipped(bodies: &Bodies, fl: &files.FileList, md: &modules.Modules, ds: &
         Bodies.ReachedBut(p) => (false, *p),
     };
     if all || md.alloc_item.len() > 0 { return vec.Vec::<bool>.new(); }
-    let mut on = closure(fl, md, ds, nm, t, tree, res, target != 0 && target != 3 && !bytes.is_wasm_target(target));
+    let mut on = closure(fl, md, ds, nm, t, tree, res, target != 0 && target != 3 && !bytes.is_wasm_target(target) && !bytes.is_none_target(target));
     for d in 0..ds.decls() {
         let k = ds.kind.as_slice()[d];
         let std = built_in(fl, md, ds, d);

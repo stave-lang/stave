@@ -7,7 +7,7 @@ import std.idx;
 import std.mem;
 
 pub const ARCH_WASM: u8 = 4;
-pub const ITY_NEVER: u8 = 10;
+pub const ITY_NEVER: u8 = 11;
 pub const WASM_BASE: u32 = 0x1000;
 pub const WASM_N: usize = 4;
 
@@ -104,7 +104,7 @@ pub fn sort_rank(id: u32) -> u32 {
 
 pub fn target_arch(t: u32) -> u8 {
     if t <= 2 { return intrinsic_table.ARCH_X86; }
-    if t <= 5 { return intrinsic_table.ARCH_A64; }
+    if t <= 5 || bytes.is_none_target(t) { return intrinsic_table.ARCH_A64; }
     if t == 6 { return intrinsic_table.ARCH_PTX; }
     if bytes.is_wasm_target(t) { return ARCH_WASM; }
     return 255;

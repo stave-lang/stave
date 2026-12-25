@@ -28,6 +28,7 @@ import prims.col;
 import prims.ragged;
 import prims.scan;
 import text;
+import ir.bytes;
 import ir.umap;
 import std.idx;
 import std.io;
@@ -688,6 +689,7 @@ impl Loader {
             for k in 0..fs.len() { mods.push(module_of(fs.get_ref(k).as_str())); }
             if link & LINK_LIB != 0 { overlay(dir_lossy.as_str(), "lib", t, &mut fs, &mut mods, &mut deps); }
             if link & LINK_HOSTED != 0 { overlay(dir_lossy.as_str(), "hosted", t, &mut fs, &mut mods, &mut deps); }
+            if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) { overlay(dir_lossy.as_str(), "none", t, &mut fs, &mut mods, &mut deps); }
             self.specs.push(deps);
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
@@ -815,6 +817,9 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
+    if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) {
+        l.bind(s, "plat", r);
+    }
     loop {
         if queue.len() == 0 { break; }
         let p = match queue.pop() {
@@ -871,10 +876,6 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     out.system_library = string.String.from_str(manifest.system_library(t.name.as_bytes()));
     out.link = link;
     out.lib_stack = l.root_lib.stack;
-    if root_is_shim {
-        let rp = root_pkg_idx(&out);
-        if rp < out.pkg_name.len() { out.shim_intrinsic_pkg = rp as% u32; }
-    }
     for m in 0..l.m_pkg.len() {
         out.man_pkg.push(dup(l.name.get_ref(*l.m_pkg.get_ref(m) as usize)));
         out.man_abs.push(dup(l.m_abs.get_ref(m)));
@@ -883,10 +884,33 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     }
     out.man_bytes = mem.replace(&mut l.m_bytes, vec.Vec::<u8>.new());
     out.issues = mem.replace(&mut l.iss, manifest_check.Issues.new());
+    if root_is_shim {
+        let rp = root_pkg_idx(&out);
+        if rp < out.pkg_name.len() { out.shim_intrinsic_pkg = rp as% u32; }
+    } else if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) {
+        let single = paths.has_extension_bytes(root, "stv") && is_file_bytes(root);
+        if !single && out.man_off.len() > 1 {
+            let lo = out.man_off.as_slice()[0] as usize;
+            let hi = out.man_off.as_slice()[1] as usize;
+            let cfg = manifest.read_bare_config(&out.man_bytes.as_slice()[lo..hi]);
+            match &cfg.hal {
+                Option.Some(h) => { set_hal_package(&mut out, h.as_bytes()); }
+                Option.None => {}
+            }
+        }
+    }
     return out;
 }
 
-// The files of the build of root with the built-in packages in std_dir and runtime_dir.
+pub fn set_hal_package(fl: &mut FileList, name: &[u8]) {
+    for p in 0..fl.pkg_name.len() {
+        if !fl.pkg_builtin.as_slice()[p] && text.eq(fl.pkg_name.get_ref(p).as_bytes(), name) {
+            fl.shim_intrinsic_pkg = p as% u32;
+            return;
+        }
+    }
+}
+
 pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> FileList {
     return discover_bytes(mem.str_bytes(root), std_dir, runtime_dir, t);
 }
@@ -1033,11 +1057,17 @@ pub fn root_meta(fl: &FileList, root: &str) -> (bool, bool, string.String, bool,
     return (is_lib, single, pkg_name, has_run, run_stack);
 }
 
-// Returns optional `(initial_pages, max_pages)` from `[wasm]` of the root package's manifest.
 pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u32>, Option<u32>) {
     return match root_manifest_bytes(fl, single, pkg_name) {
         Option.Some(src) => manifest.read_wasm_pages(src),
         Option.None => (Option.None, Option.None),
+    };
+}
+
+pub fn root_bare_config(fl: &FileList, single: bool, pkg_name: &str) -> manifest.BareConfig {
+    return match root_manifest_bytes(fl, single, pkg_name) {
+        Option.Some(src) => manifest.read_bare_config(src),
+        Option.None => manifest.BareConfig.default(),
     };
 }
 

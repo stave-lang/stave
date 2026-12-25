@@ -202,6 +202,11 @@ pub fn names(d: &mut diag.Diags, rows: &resdiag.Rows, md: &modules.Modules, ds: 
             roles(d, rows, r, "decl");
         } else if code == resdiag.E0107 {
             module_path(d, rows, md, nm, r);
+        } else if code == resdiag.E0109 {
+            d.begin(109, "");
+            d.arg("name", string_text(nm, a).as_slice());
+            d.arg("kind", mem.str_bytes(if rows.b.as_slice()[r] == 0 then "const" else "static"));
+            roles(d, rows, r, "decl");
         } else if code == resdiag.E0224 {
             d.begin(224, "");
             d.arg("name", string_text(nm, a).as_slice());

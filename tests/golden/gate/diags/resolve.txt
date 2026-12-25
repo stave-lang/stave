@@ -349,6 +349,15 @@ duplicates.stv:45:18: error[E0105]: duplicate declaration of `x` in `main.patter
   duplicates.stv:45:18: `x` declared again here
   duplicates.stv:45:15: first declaration of `x`
   fix: rename this `x`, or remove one of the two declarations
+=== conformance/resolve/match_const_shadow.stv
+match_const_shadow.stv:7:9: warning[E0109]: `match` arm binding `PT_LOAD` shadows const `PT_LOAD`
+  match_const_shadow.stv:7:9: fresh catch-all binding shadows `PT_LOAD`
+  match_const_shadow.stv:2:7: const `PT_LOAD` declared here
+  fix: rename the binding, or compare against `PT_LOAD` in an `if` check
+match_const_shadow.stv:13:9: warning[E0109]: `match` arm binding `FLAG` shadows static `FLAG`
+  match_const_shadow.stv:13:9: fresh catch-all binding shadows `FLAG`
+  match_const_shadow.stv:3:8: static `FLAG` declared here
+  fix: rename the binding, or compare against `FLAG` in an `if` check
 === conformance/resolve/pattern_step_after_value.stv
 pattern_step_after_value.stv:26:21: error[E0101]: cannot find `x` in this scope
   pattern_step_after_value.stv:26:21: not found
