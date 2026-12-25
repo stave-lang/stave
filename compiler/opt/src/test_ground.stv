@@ -19,7 +19,6 @@ import ir.read;
 import prims.col;
 import prims.test_util;
 import std.atomic;
-import std.core;
 import std.debug;
 import std.idx;
 import std.io;
@@ -28,11 +27,66 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-view struct Edit {
-    f: fn(&mut clean.Body, &mut phase.Work) -> bool,
+struct Edit {
+    kind: u8,
 }
 
-unsafe("the edits of these tests are fn literals that capture nothing") impl core.Sync for Edit {}
+fn edit_split_edge0(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let t = target_of(&*b, 0, 0);
+    let _ = b.split_edge(t);
+    return true;
+}
+
+fn edit_add_param_and_args(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let p = b.pv.as_slice()[b.p_lo.as_slice()[2] as usize];
+    let v = b.i_res.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize];
+    let ty = b.vty(p);
+    let q = b.add_param(2, ty);
+    let three = b.oi.as_slice()[b.i_lo.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize] as usize + 1];
+    let from0 = target_of(&*b, 0, 1);
+    b.add_arg(from0, model.O_CONST, three);
+    let from1 = target_of(&*b, 1, 1);
+    b.add_arg(from1, model.O_VALUE, v);
+    let (i, r) = b.add_ins(term.IR_T_ADD_DOT_WRAP, NONE, ty, &[(model.O_VALUE, p), (model.O_VALUE, q)], NONE);
+    b.set_code(2, &[i]);
+    let x = b.push_row(model.O_VALUE, r);
+    b.top.as_mut_slice()[2] = x;
+    return true;
+}
+
+fn edit_peel_first_trip(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    b.copy_blocks(&[1u32], &mut w.map);
+    let c = w.map.block(1);
+    let into = target_of(&*b, 0, 0);
+    b.t_blk.as_mut_slice()[into as usize] = c;
+    let again = target_of(&*b, c, 0);
+    b.t_blk.as_mut_slice()[again as usize] = 1;
+    return true;
+}
+
+fn edit_dead_copies(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    b.copy_blocks(&[1u32], &mut w.map);
+    let c = w.map.block(1);
+    for k in 0..2u32 {
+        b.copy_blocks(&[1u32, 2], &mut w.map);
+        debug.assert(w.map.block(1) == c + 1 + 2 * k && w.map.block(2) == c + 2 + 2 * k && w.map.block(c) == NONE, "the map holds the last copy only");
+    }
+    w.map.clear();
+    debug.assert(w.map.block(1) == NONE && w.map.block(2) == NONE, "an empty map");
+    return true;
+}
+
+fn edit_split_switch_arm(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let t = target_of(&*b, 0, 1);
+    let _ = b.split_edge(t);
+    return true;
+}
+
+fn edit_ready_preheader(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    let made = w.flow.ready(b);
+    debug.assert(made && w.flow.loops() == 1 && w.flow.pre.as_slice()[0] == col.ids(b.live.len()) - 1, "a block of its own");
+    return made;
+}
 
 impl clean.BodyPhase<phase.Work> for Edit {
     fn work(&self) -> phase.Work {
@@ -40,7 +94,14 @@ impl clean.BodyPhase<phase.Work> for Edit {
     }
 
     fn run(&self, b: &mut clean.Body, _m: &model.Module, _f: u32, w: &mut phase.Work) -> bool {
-        return (self.f)(b, w);
+        return match self.kind {
+            0 => edit_split_edge0(b, w),
+            1 => edit_add_param_and_args(b, w),
+            2 => edit_peel_first_trip(b, w),
+            3 => edit_dead_copies(b, w),
+            4 => edit_split_switch_arm(b, w),
+            _ => edit_ready_preheader(b, w),
+        };
     }
 }
 
@@ -76,12 +137,12 @@ fn lines(xs: &[&str]) -> vec.Vec<u8> {
     return o;
 }
 
-fn edited(src: &[u8], f: fn(&mut clean.Body, &mut phase.Work) -> bool) -> vec.Vec<u8> {
+fn edited(src: &[u8], kind: u8) -> vec.Vec<u8> {
     let mut m = loaded(src);
     let cl = clean.classes(&m);
     let ix = wides.index(&m.wide);
     let cuts = [0usize, m.fns()];
-    let outs = clean.over::<phase.Work, Edit>(&m, &expand.Plan.none(), &cl, &ix, &cuts, &clean.WAKES, &Edit.{ f: f });
+    let outs = clean.over::<phase.Work, Edit>(&m, &expand.Plan.none(), &cl, &ix, &cuts, &clean.WAKES, &Edit.{ kind: kind });
     let (parts, _) = clean.commit(&mut m, outs);
     m.put_bodies(parts);
     canon.canon(&mut m);
@@ -90,8 +151,8 @@ fn edited(src: &[u8], f: fn(&mut clean.Body, &mut phase.Work) -> bool) -> vec.Ve
     return out;
 }
 
-fn makes(src: &[&str], want: &[&str], f: fn(&mut clean.Body, &mut phase.Work) -> bool) -> bool {
-    let got = edited(lines(src).as_slice(), f);
+fn makes(src: &[&str], want: &[&str], kind: u8) -> bool {
+    let got = edited(lines(src).as_slice(), kind);
     return same(got.as_slice(), lines(want).as_slice());
 }
 
@@ -106,58 +167,21 @@ fn target_of(b: &clean.Body, x: u32, k: u32) -> u32 {
 test fn an_edge_is_split_with_its_arguments() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3() b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3():", "  br b1(%0)", "}"];
     let src = the_loop();
-    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
-        let t = target_of(&*b, 0, 0);
-        let _ = b.split_edge(t);
-        return true;
-    }), "one new block on the edge");
+    debug.assert(makes(&src, &want, 0), "one new block on the edge");
 }
 
 test fn a_block_gets_a_param_and_its_edges_an_argument() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0, 3)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3, %3)", "b2(%5: t0, %6: t0):", "  %7 = add.wrap t0 %5 %6", "  ret %7", "}"];
     let src = the_loop();
-    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
-        let p = b.pv.as_slice()[b.p_lo.as_slice()[2] as usize];
-        let v = b.i_res.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize];
-        let ty = b.vty(p);
-        let q = b.add_param(2, ty);
-        let three = b.oi.as_slice()[b.i_lo.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize] as usize + 1];
-        let from0 = target_of(&*b, 0, 1);
-        b.add_arg(from0, model.O_CONST, three);
-        let from1 = target_of(&*b, 1, 1);
-        b.add_arg(from1, model.O_VALUE, v);
-        let (i, r) = b.add_ins(term.IR_T_ADD_DOT_WRAP, NONE, ty, &[(model.O_VALUE, p), (model.O_VALUE, q)], NONE);
-        b.set_code(2, &[i]);
-        let x = b.push_row(model.O_VALUE, r);
-        b.top.as_mut_slice()[2] = x;
-        return true;
-    }), "a param, two arguments, an instruction, and a new result");
+    debug.assert(makes(&src, &want, 1), "a param, two arguments, an instruction, and a new result");
 }
 
 test fn copied_blocks_have_values_of_their_own() {
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
     let peeled = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3(%6: t0):", "  %7 = mul.wrap t0 %6 3", "  %8 = lt t1 %7 100", "  cbr %8 b1(%7) b2(%7)", "}"];
     let src = the_loop();
-    debug.assert(makes(&src, &peeled, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
-        b.copy_blocks(&[1u32], &mut w.map);
-        let c = w.map.block(1);
-        let into = target_of(&*b, 0, 0);
-        b.t_blk.as_mut_slice()[into as usize] = c;
-        let again = target_of(&*b, c, 0);
-        b.t_blk.as_mut_slice()[again as usize] = 1;
-        return true;
-    }), "the first trip in front of the loop");
-    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
-        b.copy_blocks(&[1u32], &mut w.map);
-        let c = w.map.block(1);
-        for k in 0..2u32 {
-            b.copy_blocks(&[1u32, 2], &mut w.map);
-            debug.assert(w.map.block(1) == c + 1 + 2 * k && w.map.block(2) == c + 2 + 2 * k && w.map.block(c) == NONE, "the map holds the last copy only");
-        }
-        w.map.clear();
-        debug.assert(w.map.block(1) == NONE && w.map.block(2) == NONE, "an empty map");
-        return true;
-    }), "copies nobody reaches change nothing");
+    debug.assert(makes(&src, &peeled, 2), "the first trip in front of the loop");
+    debug.assert(makes(&src, &want, 3), "copies nobody reaches change nothing");
 }
 
 struct Graph {
@@ -352,11 +376,7 @@ test fn a_region_with_two_entries_is_no_loop() {
 test fn one_of_two_equal_edges_is_split() {
     let src = ["type t0 int u 64", "fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  switch %0 0:b1(4) 1:b1(3) _:b1(%0)", "b1(%1: t0):", "  ret %1", "}"];
     let want = ["type t0 int u 64", "fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  switch %0 0:b1(4) 1:b2() _:b1(%0)", "b1(%1: t0):", "  ret %1", "b2():", "  br b1(3)", "}"];
-    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
-        let t = target_of(&*b, 0, 1);
-        let _ = b.split_edge(t);
-        return true;
-    }), "the other edges stay");
+    debug.assert(makes(&src, &want, 4), "the other edges stay");
 }
 
 test fn parts_of_types_moved_whole_get_pointer_types() {
@@ -373,11 +393,7 @@ test fn parts_of_types_moved_whole_get_pointer_types() {
 test fn preheaders_take_the_arguments_of_every_entry() {
     let src = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  switch %0 0:b1(4) 1:b1(3) _:b1(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "}"];
     let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  switch %0 0:b3(4) 1:b3(3) _:b3(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "b3(%5: t0):", "  br b1(%5)", "}"];
-    debug.assert(makes(&src, &want, fn(b: &mut clean.Body, w: &mut phase.Work) -> bool {
-        let made = w.flow.ready(b);
-        debug.assert(made && w.flow.loops() == 1 && w.flow.pre.as_slice()[0] == col.ids(b.live.len()) - 1, "a block of its own");
-        return made;
-    }), "three edges of one switch meet in front of the loop");
+    debug.assert(makes(&src, &want, 5), "three edges of one switch meet in front of the loop");
 }
 
 struct Fault {
