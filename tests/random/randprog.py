@@ -85,7 +85,13 @@ KINDS = [
     "narrow",
     "fma",
     "minmax",
+    "alias_mut",
+    "struct_ret",
+    "early_exit",
+    "nested_loops",
+    "int_edges",
     "traps",
+    "loop_traps",
     "all",
 ]
 
@@ -100,7 +106,15 @@ NON_TRAP_KINDS = [
     "narrow",
     "fma",
     "minmax",
+    "alias_mut",
+    "struct_ret",
+    "early_exit",
+    "nested_loops",
+    "int_edges",
 ]
+
+DEFAULT_OPT_CONFIGS = ["debug", "opt-base", "opt-noinline", "opt-full"]
+OPT_PHASE_SWITCHES = ["mem", "scalar", "loops", "site", "late"]
 
 ALL_LEGS = [
     "x64-debug",
@@ -2092,23 +2106,575 @@ class TrapsGen(BaseGen):
         return ProgBundle(self.seed, self.kind, self.ns, decls, en, is_trapping=True)
 
 
+class AliasMutGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        sn = f"{self.ns}_AM"
+        fn_bump = f"{self.ns}_am_bump"
+        fn_fill = f"{self.ns}_am_fill"
+        fn_sum = f"{self.ns}_am_sum"
+        fn_mut = f"{self.ns}_am_mut"
+        en = f"{self.ns}_entry"
+        n = r.choice([8, 12, 16])
+        k1 = r.randint(1, 31)
+        k2 = r.randint(3, 97)
+        lo = r.randint(0, n // 2 - 1)
+        hi = r.randint(lo + 2, n)
+        mid = r.randint(1, n - 2)
+        decls = f"""struct {sn} {{
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    xs: [u64; {n}],
+}}
+impl Copy for {sn} {{}}
+
+fn {fn_bump}(p: &mut u64, delta: u64) {{
+    let v = *p;
+    *p = (v *% {k2}u64) +% delta;
+    let w = *p;
+    *p = w ^ (v >> 3u64);
+}}
+
+fn {fn_fill}(sl: &mut [u64], seed: u64) {{
+    let mut i: usize = 0usize;
+    while i < sl.len() {{
+        sl[i] = sl[i] +% seed +% ((i as u64) *% {k1}u64);
+        i = i + 1usize;
+    }}
+}}
+
+fn {fn_sum}(sl: &[u64], init: u64) -> u64 {{
+    let mut h: u64 = init;
+    let mut i: usize = 0usize;
+    while i < sl.len() {{
+        h = rp_mix(h, sl[i]);
+        i = i + 1usize;
+    }}
+    return h;
+}}
+
+rec fn {fn_mut}(s: &mut {sn}, n: usize, seed: u64, dd: u64) -> u64 {{
+    if dd > 0 {{ return {fn_mut}(s, n, seed, dd - 1); }}
+    let mut h: u64 = seed ^ s.b;
+    {fn_bump}(&mut s.a, s.b +% seed);
+    h = rp_mix(h, s.b);
+    h = rp_mix(h, s.a);
+    let mut i: usize = 0usize;
+    while i < n {{
+        let idx = (i + (seed as% usize)) % {n}usize;
+        let prev = s.xs[idx];
+        s.xs[idx] = prev +% s.a +% ((i as u64) *% {k1}u64);
+        let after = s.xs[idx];
+        if (after & 1u64) == 0u64 {{
+            s.c = s.c ^ after;
+        }} else {{
+            s.d = s.d +% after;
+        }}
+        h = rp_mix(h, after ^ s.c);
+        i = i + 1usize;
+    }}
+    {{
+        let s1 = &mut s.xs[0..{mid}];
+        {fn_fill}(s1, seed +% s.c);
+    }}
+    {{
+        let s2 = &mut s.xs[{lo}..{hi}];
+        {fn_fill}(s2, seed ^ s.d);
+    }}
+    {{
+        let r1 = &s.xs[{lo}..{n}];
+        h = {fn_sum}(r1, h);
+    }}
+    let mut j: usize = 0usize;
+    while j < {n}usize {{
+        let p = &mut s.xs[j];
+        *p = (*p) +% s.d;
+        j = j + 1usize;
+    }}
+    {fn_bump}(&mut s.b, s.c ^ s.d);
+    return rp_mix(h, {fn_sum}(&s.xs[0..{n}], s.a ^ s.b));
+}}
+
+rec fn {en}(dd: u64) -> u64 {{
+    if dd > 0 {{ return {en}(dd - 1); }}
+    let mut s = {sn}.{{
+        a: {r.randint(1, 999)}u64,
+        b: {r.randint(1, 999)}u64,
+        c: {r.randint(1, 999)}u64,
+        d: {r.randint(1, 999)}u64,
+        xs: [{r.randint(1, 97)}u64; {n}],
+    }};
+    let mut h: u64 = {self.seed & 0xFFFFFFFF}u64;
+    for it in 0..{r.randint(3, 5)}u64 {{
+        let r = {fn_mut}(&mut s, {r.randint(2, n)}usize, h +% it, 0u64);
+        h = rp_mix(h, r);
+        h = rp_mix(h, s.a ^ s.b);
+        h = rp_mix(h, s.xs[(it as% usize) % {n}usize]);
+    }}
+    return h;
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en)
+
+
+class LoopTrapsGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        en = f"{self.ns}_entry"
+        fnm = f"{self.ns}_lt"
+        pos = r.choice(["first", "mid", "last"])
+        trap_cat = r.choice(["bounds", "overflow", "div_zero", "shift"])
+        n = r.choice([4, 5, 6, 8])
+        if pos == "first":
+            target = 0
+        elif pos == "last":
+            target = n - 1
+        else:
+            target = n // 2
+        if trap_cat == "bounds":
+            decls = f"""fn {fnm}(n: usize, hit: usize) -> u64 {{
+    let mut arr: [u64; {n}] = [{r.randint(1, 50)}u64; {n}];
+    let mut h: u64 = {r.randint(1, 99)}u64;
+    let mut i: usize = 0usize;
+    while i < n {{
+        h = rp_mix(h, i as u64);
+        let idx = if i == hit then {n}usize else i;
+        let v = arr[idx];
+        arr[i] = v +% h;
+        h = rp_mix(h, arr[i]);
+        i = i + 1usize;
+    }}
+    return h;
+}}
+
+fn {en}(_dd: u64) -> u64 {{
+    return {fnm}({n}usize, {target}usize);
+}}
+"""
+        elif trap_cat == "overflow":
+            t = self.pick(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"])
+            op = self.pick(["+", "-", "*"])
+            if op == "+":
+                a_lit, b_lit = signed_max_lit(t), f"1{t}"
+            elif op == "-":
+                a_lit, b_lit = signed_min_lit(t), f"1{t}"
+            else:
+                a_lit, b_lit = signed_max_lit(t), f"2{t}"
+            decls = f"""fn {fnm}(n: usize, hit: usize) -> u64 {{
+    let mut h: u64 = {r.randint(1, 99)}u64;
+    let mut acc: {t} = 0{t};
+    let mut i: usize = 0usize;
+    while i < n {{
+        h = rp_mix(h, i as u64);
+        let a: {t} = if i == hit then {a_lit} else 1{t};
+        let b: {t} = if i == hit then {b_lit} else 1{t};
+        let c: {t} = a {op} b;
+        acc = acc +% c;
+        h = rp_mix(h, acc as% u64);
+        i = i + 1usize;
+    }}
+    return h;
+}}
+
+fn {en}(_dd: u64) -> u64 {{
+    return {fnm}({n}usize, {target}usize);
+}}
+"""
+        elif trap_cat == "div_zero":
+            t = self.pick(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"])
+            op = self.pick(["/", "%"])
+            if t[0] == "i" and r.random() < 0.35:
+                a_lit = signed_min_lit(t)
+                b_lit = f"-1{t}"
+            else:
+                a_lit = f"17{t}"
+                b_lit = f"0{t}"
+            decls = f"""fn {fnm}(n: usize, hit: usize) -> u64 {{
+    let mut h: u64 = {r.randint(1, 99)}u64;
+    let mut i: usize = 0usize;
+    while i < n {{
+        h = rp_mix(h, i as u64);
+        let a: {t} = if i == hit then {a_lit} else 17{t};
+        let d: {t} = if i == hit then {b_lit} else 3{t};
+        let q: {t} = a {op} d;
+        h = rp_mix(h, q as% u64);
+        i = i + 1usize;
+    }}
+    return h;
+}}
+
+fn {en}(_dd: u64) -> u64 {{
+    return {fnm}({n}usize, {target}usize);
+}}
+"""
+        else:
+            t = self.pick(["u8", "u16", "u32", "u64", "i32", "i64"])
+            op = self.pick(["<<", ">>"])
+            w = BITS[t]
+            decls = f"""fn {fnm}(n: usize, hit: usize) -> u64 {{
+    let mut h: u64 = {r.randint(1, 99)}u64;
+    let mut i: usize = 0usize;
+    while i < n {{
+        h = rp_mix(h, i as u64);
+        let amt: {t} = if i == hit then {w}{t} else 1{t};
+        let v: {t} = 5{t} {op} amt;
+        h = rp_mix(h, v as% u64);
+        i = i + 1usize;
+    }}
+    return h;
+}}
+
+fn {en}(_dd: u64) -> u64 {{
+    return {fnm}({n}usize, {target}usize);
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en, is_trapping=True)
+
+
+class StructRetGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        sn = f"{self.ns}_Big"
+        en = f"{self.ns}_entry"
+        f_mk = f"{self.ns}_sr_mk"
+        f_opt = f"{self.ns}_sr_opt"
+        f_pair = f"{self.ns}_sr_pair"
+        words = r.choice([2, 4, 6, 8, 12, 16, 24, 32, 48, 60])
+        k1 = r.randint(3, 97)
+        k2 = r.randint(1, 63)
+        decls = f"""struct {sn} {{
+    tag: u64,
+    lo: u32,
+    hi: u32,
+    flag: bool,
+    data: [u64; {words}],
+}}
+impl Copy for {sn} {{}}
+
+rec fn {f_mk}(seed: u64, n: usize, dd: u64) -> {sn} {{
+    if dd > 0 {{ return {f_mk}(seed, n, dd - 1); }}
+    let mut s = {sn}.{{
+        tag: seed,
+        lo: (seed as% u32),
+        hi: ((seed >> 8u64) as% u32),
+        flag: (seed & 1u64) == 0u64,
+        data: [0u64; {words}],
+    }};
+    let mut i: usize = 0usize;
+    while i < n {{
+        let idx = i % {words}usize;
+        s.data[idx] = (seed *% {k1}u64) +% (i as u64);
+        if (s.data[idx] & 7u64) == 5u64 && i > 1usize {{
+            s.tag = s.tag ^ s.data[idx];
+            return s;
+        }}
+        s.lo = s.lo +% (s.data[idx] as% u32);
+        s.hi = s.hi ^ ((i as% u32) *% 3u32);
+        i = i + 1usize;
+    }}
+    s.flag = (s.lo ^ s.hi) > {k2}u32;
+    return s;
+}}
+
+rec fn {f_opt}(x: {sn}, seed: u64, dd: u64) -> Option<{sn}> {{
+    if dd > 0 {{ return {f_opt}(x, seed, dd - 1); }}
+    if (seed & 3u64) == 2u64 {{
+        return Option.None;
+    }}
+    let mut s = x;
+    s.tag = s.tag +% seed;
+    s.data[(seed as% usize) % {words}usize] = s.tag ^ {k1}u64;
+    if s.flag {{
+        s.lo = s.lo +% 11u32;
+        return Option.Some(s);
+    }}
+    s.hi = s.hi +% 17u32;
+    return Option.Some(s);
+}}
+
+rec fn {f_pair}(x: {sn}, seed: u64, dd: u64) -> ({sn}, u64) {{
+    if dd > 0 {{ return {f_pair}(x, seed, dd - 1); }}
+    let mut s = x;
+    let mut acc: u64 = seed;
+    for i in 0..{words}usize {{
+        if (i & 1usize) == 0usize {{
+            s.data[i] = s.data[i] ^ (seed +% (i as u64));
+        }}
+        acc = rp_mix(acc, s.data[i]);
+    }}
+    s.tag = acc;
+    return (s, acc +% (s.lo as u64));
+}}
+
+rec fn {en}(dd: u64) -> u64 {{
+    if dd > 0 {{ return {en}(dd - 1); }}
+    let mut h: u64 = {self.seed & 0xFFFFFFFF}u64;
+    for it in 0..{r.randint(2, 4)}u64 {{
+        let s0 = {f_mk}(h +% it, {r.randint(2, words + 2)}usize, 0u64);
+        let s1 = match {f_opt}(s0, h ^ (it *% 3u64), 0u64) {{
+            Option.Some(v) => v,
+            Option.None => s0,
+        }};
+        let (s2, extra) = {f_pair}(s1, h +% it, 0u64);
+        h = rp_mix(h, s2.tag);
+        h = rp_mix(h, extra);
+        h = rp_mix(h, (s2.lo as u64) ^ ((s2.hi as u64) << 16u64));
+        h = rp_mix_bool(h, s2.flag);
+        for i in 0..{words}usize {{
+            h = rp_mix(h, s2.data[i]);
+        }}
+    }}
+    return h;
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en)
+
+
+class EarlyExitGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        en = f"{self.ns}_entry"
+        fnm = f"{self.ns}_ee"
+        n_outer = r.randint(3, 6)
+        n_inner = r.randint(3, 6)
+        m1 = r.randint(3, 97)
+        m2 = r.randint(5, 89)
+        ret_hit = r.randint(5, 19)
+        brk_hit = r.randint(2, 7)
+        decls = f"""rec fn {fnm}(lim_o: usize, lim_i: usize, xs: &mut [u64; 8], out_acc: &mut u64, seed: u64, dd: u64) -> u64 {{
+    if dd > 0 {{ return {fnm}(lim_o, lim_i, xs, out_acc, seed, dd - 1); }}
+    let mut a: u64 = seed;
+    let mut b: u64 = seed ^ 0x9e37u64;
+    let mut i: usize = 0usize;
+    while i < lim_o {{
+        let cur_i = i;
+        i = i + 1usize;
+        xs[cur_i & 7usize] = xs[cur_i & 7usize] +% a;
+        if ((a +% (cur_i as u64)) % 5u64) == 0u64 {{
+            *out_acc = (*out_acc) ^ a;
+            continue;
+        }}
+        let mut j: usize = 0usize;
+        while j < lim_i {{
+            let cur_j = j;
+            j = j + 1usize;
+            let idx = (cur_i + cur_j) & 7usize;
+            let v = xs[idx] *% {m1}u64 +% (cur_j as u64);
+            xs[idx] = v;
+            a = rp_mix(a, v);
+            if (v % 7u64) == 1u64 {{
+                b = b +% {m2}u64;
+                continue;
+            }}
+            if (v % 11u64) == {brk_hit}u64 {{
+                *out_acc = (*out_acc) +% b;
+                break;
+            }}
+            if (a % 23u64) == {ret_hit}u64 {{
+                *out_acc = (*out_acc) ^ (a +% b);
+                return rp_mix(a, b);
+            }}
+            b = b ^ (v >> 2u64);
+        }}
+        if (b % 9u64) == 3u64 {{
+            a = a +% 13u64;
+            break;
+        }}
+        a = a +% b;
+    }}
+    *out_acc = (*out_acc) +% a ^ b;
+    return rp_mix(a, b);
+}}
+
+rec fn {en}(dd: u64) -> u64 {{
+    if dd > 0 {{ return {en}(dd - 1); }}
+    let mut xs: [u64; 8] = [1u64, 3u64, 5u64, 7u64, 11u64, 13u64, 17u64, 19u64];
+    let mut acc: u64 = 17u64;
+    let mut h: u64 = {self.seed & 0xFFFFFFFF}u64;
+    for it in 0..4u64 {{
+        let r = {fnm}({n_outer}usize + ((it & 1u64) as% usize), {n_inner}usize, &mut xs, &mut acc, h ^ it, 0u64);
+        h = rp_mix(h, r);
+        h = rp_mix(h, acc);
+    }}
+    for k in 0..8usize {{
+        h = rp_mix(h, xs[k]);
+    }}
+    return h;
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en)
+
+
+class NestedLoopsGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        en = f"{self.ns}_entry"
+        fn_inner = f"{self.ns}_nl_in"
+        fnm = f"{self.ns}_nl"
+        c_mid = r.randint(1, 3)
+        m1 = r.randint(3, 97)
+        depth3 = r.random() < 0.65
+        if depth3:
+            body_mid = f"""        for j in 0..{c_mid}usize {{
+            let mut k: usize = 0usize;
+            while k < n2 {{
+                let idx = (i + j + k) & 7usize;
+                let step = {fn_inner}(acc, (xs[idx] +% (k as u64)), (i ^ j) as u64);
+                xs[idx] = step;
+                acc = rp_mix(acc, step);
+                k = k + 1usize;
+            }}
+        }}"""
+        else:
+            body_mid = f"""        let mut j: usize = 0usize;
+        while j < n2 {{
+            let idx = (i + j) & 7usize;
+            let step = {fn_inner}(acc, xs[idx], (i + j) as u64);
+            xs[idx] = step ^ (j as u64);
+            acc = rp_mix(acc, step);
+            j = j + 1usize;
+        }}"""
+        decls = f"""fn {fn_inner}(a: u64, b: u64, c: u64) -> u64 {{
+    let t = (a ^ (b *% {m1}u64)) +% c;
+    return t ^ (t >> 7u64);
+}}
+
+rec fn {fnm}(n1: usize, n2: usize, xs: &mut [u64; 8], seed: u64, dd: u64) -> u64 {{
+    if dd > 0 {{ return {fnm}(n1, n2, xs, seed, dd - 1); }}
+    let mut acc: u64 = seed;
+    let mut i: usize = 0usize;
+    while i < n1 {{
+        acc = acc +% ((i as u64) *% 3u64);
+{body_mid}
+        acc = rp_mix(acc, xs[i & 7usize]);
+        i = i + 1usize;
+    }}
+    return acc;
+}}
+
+rec fn {en}(dd: u64) -> u64 {{
+    if dd > 0 {{ return {en}(dd - 1); }}
+    let mut xs: [u64; 8] = [2u64, 4u64, 6u64, 8u64, 10u64, 12u64, 14u64, 16u64];
+    let mut h: u64 = {self.seed & 0xFFFFFFFF}u64;
+    let b1s: [usize; 5] = [0usize, 1usize, 2usize, 3usize, {r.randint(1, 4)}usize];
+    let b2s: [usize; 5] = [0usize, 1usize, 3usize, 1usize, {r.randint(0, 4)}usize];
+    for t in 0..5usize {{
+        h = rp_mix(h, {fnm}(b1s[t], b2s[t], &mut xs, h ^ (t as u64), 0u64));
+    }}
+    for k in 0..8usize {{
+        h = rp_mix(h, xs[k]);
+    }}
+    return h;
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en)
+
+
+class IntEdgesGen(BaseGen):
+    def bundle(self):
+        r = self.r
+        en = f"{self.ns}_entry"
+        fnm = f"{self.ns}_ie"
+        t = self.pick(["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "usize", "isize"])
+        b = BITS[t]
+        if t[0] == "i":
+            min_v = -(1 << (b - 1))
+            max_v = (1 << (b - 1)) - 1
+            vals = [0, 1, -1, min_v, max_v, min_v + 1, max_v - 1, 1 << (b - 2)]
+        else:
+            max_v = (1 << b) - 1
+            vals = [0, 1, 2, max_v, max_v - 1, 1 << (b - 1), (1 << (b - 1)) - 1, 1 << (b - 2)]
+        val_lits = [typed_int(t, v) for v in vals]
+        k_guard = r.choice([1, 2, 3, 4])
+        lo_v = -10 if t[0] == "i" else 2
+        hi_v = 10 if t[0] == "i" else 20
+        decls = f"""fn {fnm}(xs: &[u64], k: usize, seed: u64) -> u64 {{
+    let vals: [{t}; {len(val_lits)}] = [{', '.join(val_lits)}];
+    let mut h: u64 = seed;
+    let lo: {t} = {typed_int(t, lo_v)};
+    let hi: {t} = {typed_int(t, hi_v)};
+    let mut i: usize = 0usize;
+    while i < {len(val_lits)}usize {{
+        let x = vals[i];
+        let y = vals[(i + 1usize) % {len(val_lits)}usize];
+        let s0: {t} = x << 0{t};
+        let s1: {t} = x << {b - 1}{t};
+        let s2: {t} = x >> 0{t};
+        let s3: {t} = x >> {b - 1}{t};
+        let sw1: {t} = x <<% {b}{t};
+        let sw2: {t} = x >>% {b + 1}{t};
+        let cl: {t} = x.clamp(lo, hi);
+        let mn: {t} = x.min(y);
+        let mx: {t} = x.max(y);
+        h = rp_mix(h, s0 as% u64);
+        h = rp_mix(h, s1 as% u64);
+        h = rp_mix(h, s2 as% u64);
+        h = rp_mix(h, s3 as% u64);
+        h = rp_mix(h, sw1 as% u64);
+        h = rp_mix(h, sw2 as% u64);
+        h = rp_mix(h, cl as% u64);
+        h = rp_mix(h, mn as% u64);
+        h = rp_mix(h, mx as% u64);
+        h = rp_mix_bool(h, x < y);
+        h = rp_mix_bool(h, x <= y);
+        h = rp_mix_bool(h, x == y);
+        let wi: i64 = x as% i64;
+        h = rp_mix(h, wi as% u64);
+        i = i + 1usize;
+    }}
+    let mut j: usize = 0usize;
+    while j <= xs.len() {{
+        if xs.len() - j >= k {{
+            let mut m: usize = 0usize;
+            while m < k {{
+                h = rp_mix(h, xs[j + m]);
+                m = m + 1usize;
+            }}
+        }} else {{
+            h = rp_mix(h, (xs.len() - j) as u64);
+        }}
+        j = j + 1usize;
+    }}
+    return h;
+}}
+
+rec fn {en}(dd: u64) -> u64 {{
+    if dd > 0 {{ return {en}(dd - 1); }}
+    let xs: [u64; 6] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64];
+    let mut h: u64 = {self.seed & 0xFFFFFFFF}u64;
+    h = rp_mix(h, {fnm}(&xs[0..6], {k_guard}usize, h));
+    h = rp_mix(h, {fnm}(&xs[0..0], 1usize, h));
+    h = rp_mix(h, {fnm}(&xs[0..{k_guard}], {k_guard}usize, h));
+    return h;
+}}
+"""
+        return ProgBundle(self.seed, self.kind, self.ns, decls, en)
+
+
 def pick_effective_kind(seed, kind, allow_traps):
     if kind != "all":
         return kind
     r = random.Random(seed ^ 0x5A5A5A5A)
-    if allow_traps and r.random() < 0.08:
-        return "traps"
+    if allow_traps and r.random() < 0.12:
+        return "loop_traps" if r.random() < 0.5 else "traps"
     pool = [
-        ("scalar", 12),
-        ("bools", 14),
-        ("loops", 20),
-        ("aggregates", 10),
-        ("calls", 10),
-        ("vec128", 12),
-        ("vecwide", 8),
-        ("narrow", 6),
-        ("fma", 4),
-        ("minmax", 4),
+        ("scalar", 9),
+        ("bools", 10),
+        ("loops", 14),
+        ("aggregates", 7),
+        ("calls", 7),
+        ("vec128", 8),
+        ("vecwide", 5),
+        ("narrow", 4),
+        ("fma", 3),
+        ("minmax", 3),
+        ("alias_mut", 7),
+        ("struct_ret", 6),
+        ("early_exit", 6),
+        ("nested_loops", 5),
+        ("int_edges", 6),
     ]
     names = [p[0] for p in pool]
     weights = [p[1] for p in pool]
@@ -2133,6 +2699,18 @@ def gen_bundle(seed, kind, ns, allow_traps):
         return FmaGen(seed, ns, ek).bundle()
     if ek == "minmax":
         return MinMaxGen(seed, ns, ek).bundle()
+    if ek == "alias_mut":
+        return AliasMutGen(seed, ns, ek).bundle()
+    if ek == "loop_traps":
+        return LoopTrapsGen(seed, ns, ek).bundle()
+    if ek == "struct_ret":
+        return StructRetGen(seed, ns, ek).bundle()
+    if ek == "early_exit":
+        return EarlyExitGen(seed, ns, ek).bundle()
+    if ek == "nested_loops":
+        return NestedLoopsGen(seed, ns, ek).bundle()
+    if ek == "int_edges":
+        return IntEdgesGen(seed, ns, ek).bundle()
     if ek == "traps":
         return TrapsGen(seed, ns, ek).bundle()
     raise ValueError(f"unknown kind {ek}")
@@ -2223,11 +2801,12 @@ class Runner:
         self.a64_direct = {}
         self.a64_lock = threading.Lock()
 
-    def _run(self, cmd, cwd=None, timeout=60):
+    def _run(self, cmd, cwd=None, timeout=60, env=None):
         try:
             r = subprocess.run(
                 cmd,
                 cwd=cwd,
+                env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=timeout,
@@ -2237,6 +2816,108 @@ class Runner:
             return 124, "", "timeout"
         except FileNotFoundError as e:
             return 127, "", str(e)
+
+    def dump_release_ir(self, src_path, out_dir, tag, target="x86_64-linux"):
+        ddir = os.path.join(out_dir, f"{tag}_ir_d")
+        shutil.rmtree(ddir, ignore_errors=True)
+        os.makedirs(ddir, exist_ok=True)
+        cmd = [self.stave, "check", "--release", "--dump=ir", "--dump-dir", ddir, "--target", target, src_path]
+        rc, so, se = self._run(cmd, cwd=os.path.dirname(src_path), timeout=self.compile_timeout)
+        if rc != 0:
+            shutil.rmtree(ddir, ignore_errors=True)
+            return None, {"status": "build_error", "rc": rc, "detail": (so + se)[:500]}
+        ir_path = None
+        for dp, dirs, fns in os.walk(ddir):
+            dirs.sort()
+            for fn in sorted(fns):
+                if fn.startswith("ir") and fn.endswith(".txt"):
+                    ir_path = os.path.join(dp, fn)
+                    break
+            if ir_path:
+                break
+        if not ir_path:
+            shutil.rmtree(ddir, ignore_errors=True)
+            return None, {"status": "build_error", "rc": 1, "detail": "missing ir.txt dump"}
+        return ir_path, None
+
+    def probe_opt_limits(self):
+        pdir = os.path.join(self.work_dir, "probe_opt_limits")
+        shutil.rmtree(pdir, ignore_errors=True)
+        os.makedirs(pdir, exist_ok=True)
+        try:
+            src = os.path.join(pdir, "p.stv")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("fn main() -> i32 { return 0; }\n")
+            ir_path, err = self.dump_release_ir(src, pdir, "p")
+            if err is not None:
+                return False
+            env_good = dict(os.environ)
+            env_good["STAVE_OPT_LIMITS"] = "mem=0"
+            rc_good, _, _ = self._run(
+                [self.stave, "ir", "opt", "--passes=full", ir_path],
+                timeout=self.compile_timeout,
+                env=env_good,
+            )
+            env_bad = dict(os.environ)
+            env_bad["STAVE_OPT_LIMITS"] = "__stave_probe_invalid__=0"
+            rc_bad, _, _ = self._run(
+                [self.stave, "ir", "opt", "--passes=full", ir_path],
+                timeout=self.compile_timeout,
+                env=env_bad,
+            )
+            return rc_good == 0 and rc_bad == 2
+        finally:
+            shutil.rmtree(pdir, ignore_errors=True)
+
+    def run_ir_opt(self, ir_path, cfg):
+        cmd = [self.stave, "ir", "opt"]
+        env = None
+        if cfg == "opt-base":
+            cmd.append("--passes=base")
+        elif cfg == "opt-noinline":
+            cmd += ["--passes=full", "--limit", "threshold=0"]
+        elif cfg == "opt-full":
+            cmd.append("--passes=full")
+        elif cfg == "opt-all-off":
+            cmd.append("--passes=full")
+            env = dict(os.environ)
+            env["STAVE_OPT_LIMITS"] = ",".join(f"{p}=0" for p in OPT_PHASE_SWITCHES)
+        elif cfg.startswith("opt-no-") and cfg[7:] in OPT_PHASE_SWITCHES:
+            cmd.append("--passes=full")
+            env = dict(os.environ)
+            env["STAVE_OPT_LIMITS"] = f"{cfg[7:]}=0"
+        else:
+            return None, {"status": "build_error", "rc": 2, "detail": f"unknown opt config {cfg}"}
+        cmd.append(ir_path)
+        rc, so, se = self._run(cmd, timeout=self.compile_timeout, env=env)
+        if rc != 0:
+            return None, {"status": "opt_error", "rc": rc, "detail": (so + se)[:500]}
+        return so, None
+
+    def emit_link_run_ir(self, ir_text, out_dir, tag):
+        os.makedirs(out_dir, exist_ok=True)
+        ir_file = os.path.join(out_dir, f"{tag}.ir")
+        l_file = os.path.join(out_dir, f"{tag}.l")
+        exe_file = os.path.join(out_dir, f"{tag}.elf")
+        try:
+            with open(ir_file, "w", encoding="utf-8") as f:
+                f.write(ir_text)
+            rc, so, se = self._run([self.betool, "emit", ir_file], timeout=self.compile_timeout)
+            if rc != 0:
+                return {"status": "emit_error", "rc": rc, "detail": (so + se)[:500]}
+            with open(l_file, "w", encoding="utf-8") as f:
+                f.write(so)
+            rc2, so2, se2 = self._run([self.betool, "link", l_file, "-o", exe_file], timeout=self.compile_timeout)
+            if rc2 != 0:
+                return {"status": "link_error", "rc": rc2, "detail": (so2 + se2)[:500]}
+            rc3, so3, se3 = self._run([exe_file], timeout=self.run_timeout)
+            return self._classify_native(rc3, so3, se3)
+        finally:
+            for p in (ir_file, l_file, exe_file):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     def _has_a64_build(self, release):
         with self.a64_lock:
@@ -2705,6 +3386,365 @@ def eval_batch(runner, seeds, kind, legs, work_dir, do_shrink):
     return results
 
 
+def load_plant_faults():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import plant_faults
+    return plant_faults
+
+
+def is_compile_diff(diff_type):
+    for sfx in ("_vs_build_error", "_vs_opt_error", "_vs_emit_error", "_vs_link_error", "_vs_invalid"):
+        if diff_type.endswith(sfx):
+            return True
+    return False
+
+
+def compare_opt_results(ref_res, got_res, count):
+    rst = ref_res["status"]
+    gst = got_res["status"]
+    if rst == "ok" and gst == "ok":
+        for i in range(count):
+            rv = ref_res["digests"].get(i)
+            gv = got_res["digests"].get(i)
+            if rv != gv:
+                return {"type": "value", "index": i, "ref": rv, "leg": gv}
+        return None
+    if rst == "trap" and gst == "trap":
+        if ref_res["kind"] != got_res["kind"]:
+            return {"type": "trap_kind", "index": 0 if count == 1 else None, "ref": format_result(ref_res), "leg": format_result(got_res)}
+        if ref_res["file"] != got_res["file"] or ref_res["line"] != got_res["line"]:
+            return {"type": "trap_site", "index": 0 if count == 1 else None, "ref": format_result(ref_res), "leg": format_result(got_res)}
+        return None
+    return {"type": f"{rst}_vs_{gst}", "index": 0 if count == 1 else None, "ref": format_result(ref_res), "leg": format_result(got_res)}
+
+
+def resolve_opt_configs(runner, raw_configs):
+    all_valid = set(DEFAULT_OPT_CONFIGS) | {"opt-all-off"} | {f"opt-no-{p}" for p in OPT_PHASE_SWITCHES}
+    if raw_configs:
+        cfgs = [x.strip() for x in raw_configs.split(",") if x.strip()]
+        for c in cfgs:
+            if c not in all_valid:
+                raise ValueError(f"unknown opt config: {c}")
+        if "debug" not in cfgs:
+            cfgs = ["debug"] + cfgs
+        return cfgs, False
+    cfgs = list(DEFAULT_OPT_CONFIGS)
+    has_switches = runner.probe_opt_limits()
+    if has_switches:
+        cfgs.append("opt-all-off")
+        for p in OPT_PHASE_SWITCHES:
+            cfgs.append(f"opt-no-{p}")
+    return cfgs, has_switches
+
+
+def eval_opt_switch_single(runner, seed, kind, opt_configs, work_dir, plant_fault=None):
+    pf = load_plant_faults() if plant_fault else None
+    b = gen_bundle(seed, kind, "p_0", allow_traps=True)
+    ek = pick_effective_kind(seed, kind, True)
+    src = assemble_source([b], "native")
+    sdir = os.path.join(work_dir, f"os_{seed}")
+    shutil.rmtree(sdir, ignore_errors=True)
+    os.makedirs(sdir, exist_ok=True)
+    try:
+        npath = os.path.join(sdir, "p.stv")
+        with open(npath, "w", encoding="utf-8") as f:
+            f.write(src)
+        ref_res = runner.run_leg("x64-debug", npath, sdir, "debug")
+        if ref_res["status"] not in ("ok", "trap") or (ref_res["status"] == "ok" and 0 not in ref_res.get("digests", {})):
+            return {
+                "seed": seed,
+                "kind": ek,
+                "compile_fail": True,
+                "detail": format_result(ref_res),
+                "diffs": [],
+                "traps": 0,
+            }
+        ir_cfgs = [c for c in opt_configs if c != "debug"]
+        diffs = []
+        if ir_cfgs:
+            ir_path, ir_err = runner.dump_release_ir(npath, sdir, "s")
+            if ir_err is not None:
+                return {
+                    "seed": seed,
+                    "kind": ek,
+                    "compile_fail": True,
+                    "detail": format_result(ir_err),
+                    "diffs": [],
+                    "traps": 1 if ref_res["status"] == "trap" else 0,
+                }
+            for cfg in ir_cfgs:
+                opt_text, opt_err = runner.run_ir_opt(ir_path, cfg)
+                if opt_err is not None:
+                    got_res = opt_err
+                else:
+                    if pf is not None and cfg == "opt-full":
+                        opt_text, _ = pf.apply_fault(opt_text, plant_fault)
+                    got_res = runner.emit_link_run_ir(opt_text, sdir, cfg.replace("-", "_"))
+                d = compare_opt_results(ref_res, got_res, 1)
+                if d is not None:
+                    diffs.append({
+                        "seed": seed,
+                        "kind": ek,
+                        "leg": cfg,
+                        "diff_type": d["type"],
+                        "ref": format_result(ref_res),
+                        "got": format_result(got_res),
+                        "detail": d,
+                    })
+        return {
+            "seed": seed,
+            "kind": ek,
+            "compile_fail": False,
+            "detail": "",
+            "diffs": diffs,
+            "traps": 1 if ref_res["status"] == "trap" else 0,
+        }
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
+
+
+def eval_opt_switch_batch(runner, seeds, kind, opt_configs, work_dir, plant_fault=None):
+    if len(seeds) == 1:
+        return [eval_opt_switch_single(runner, seeds[0], kind, opt_configs, work_dir, plant_fault=plant_fault)]
+    pf = load_plant_faults() if plant_fault else None
+    bundles = [gen_bundle(sd, kind, f"p_{i}", allow_traps=False) for i, sd in enumerate(seeds)]
+    src = assemble_source(bundles, "native")
+    bdir = os.path.join(work_dir, f"ob_{seeds[0]}_{len(seeds)}")
+    shutil.rmtree(bdir, ignore_errors=True)
+    os.makedirs(bdir, exist_ok=True)
+    suspect_indices = set()
+    need_full_fallback = False
+    try:
+        npath = os.path.join(bdir, "p.stv")
+        with open(npath, "w", encoding="utf-8") as f:
+            f.write(src)
+        ref_res = runner.run_leg("x64-debug", npath, bdir, "debug")
+        if ref_res["status"] != "ok" or set(ref_res.get("digests", {}).keys()) != set(range(len(seeds))):
+            need_full_fallback = True
+        else:
+            ir_cfgs = [c for c in opt_configs if c != "debug"]
+            if ir_cfgs:
+                ir_path, ir_err = runner.dump_release_ir(npath, bdir, "b")
+                if ir_err is not None:
+                    need_full_fallback = True
+                else:
+                    for cfg in ir_cfgs:
+                        opt_text, opt_err = runner.run_ir_opt(ir_path, cfg)
+                        if opt_err is not None:
+                            got_res = opt_err
+                        else:
+                            if pf is not None and cfg == "opt-full":
+                                opt_text, _ = pf.apply_fault(opt_text, plant_fault)
+                            got_res = runner.emit_link_run_ir(opt_text, bdir, cfg.replace("-", "_"))
+                        d = compare_opt_results(ref_res, got_res, len(seeds))
+                        if d is not None:
+                            if d["index"] is not None:
+                                suspect_indices.add(d["index"])
+                            else:
+                                need_full_fallback = True
+    finally:
+        shutil.rmtree(bdir, ignore_errors=True)
+    if need_full_fallback:
+        return [eval_opt_switch_single(runner, sd, kind, opt_configs, work_dir, plant_fault=plant_fault) for sd in seeds]
+    if not suspect_indices:
+        return [
+            {
+                "seed": sd,
+                "kind": pick_effective_kind(sd, kind, False),
+                "compile_fail": False,
+                "detail": "",
+                "diffs": [],
+                "traps": 0,
+            }
+            for sd in seeds
+        ]
+    results = []
+    for i, sd in enumerate(seeds):
+        if i in suspect_indices:
+            results.append(eval_opt_switch_single(runner, sd, kind, opt_configs, work_dir, plant_fault=plant_fault))
+        else:
+            results.append({
+                "seed": sd,
+                "kind": pick_effective_kind(sd, kind, False),
+                "compile_fail": False,
+                "detail": "",
+                "diffs": [],
+                "traps": 0,
+            })
+    return results
+
+
+def eval_plant_seed(runner, pf, seed, kind, pending_fids, work_dir):
+    b = gen_bundle(seed, kind, "p_0", allow_traps=True)
+    ek = pick_effective_kind(seed, kind, True)
+    src = assemble_source([b], "native")
+    sdir = os.path.join(work_dir, f"pf_{seed}")
+    shutil.rmtree(sdir, ignore_errors=True)
+    os.makedirs(sdir, exist_ok=True)
+    caught = {}
+    emit_errs = {}
+    try:
+        npath = os.path.join(sdir, "p.stv")
+        with open(npath, "w", encoding="utf-8") as f:
+            f.write(src)
+        ref_res = runner.run_leg("x64-debug", npath, sdir, "debug")
+        if ref_res["status"] not in ("ok", "trap") or (ref_res["status"] == "ok" and 0 not in ref_res.get("digests", {})):
+            return seed, ek, caught, emit_errs
+        ir_path, ir_err = runner.dump_release_ir(npath, sdir, "p")
+        if ir_err is not None:
+            return seed, ek, caught, emit_errs
+        opt_text, opt_err = runner.run_ir_opt(ir_path, "opt-full")
+        if opt_err is not None:
+            return seed, ek, caught, emit_errs
+        for fid in pending_fids:
+            mut_text, changed = pf.apply_fault(opt_text, fid)
+            if not changed:
+                continue
+            got_res = runner.emit_link_run_ir(mut_text, sdir, f"m_{fid}")
+            d = compare_opt_results(ref_res, got_res, 1)
+            if d is not None:
+                if is_compile_diff(d["type"]):
+                    emit_errs[fid] = f"seed={seed} kind={ek} {d['type']} {format_result(got_res)}"
+                else:
+                    caught[fid] = {
+                        "seed": seed,
+                        "kind": ek,
+                        "diff_type": d["type"],
+                        "ref": format_result(ref_res),
+                        "got": format_result(got_res),
+                    }
+        return seed, ek, caught, emit_errs
+    finally:
+        shutil.rmtree(sdir, ignore_errors=True)
+
+
+def run_verify_plants(runner, args, work_dir):
+    pf = load_plant_faults()
+    t0 = time.time()
+    all_faults = list(pf.FAULTS)
+    caught = {}
+    emit_errs = {}
+    l1_limit = args.plant_l1
+    l2_limit = args.plant_l2
+    total_checked = 0
+    for level_name, start_off, limit in (("L1", 0, l1_limit), ("L2", l1_limit, l2_limit)):
+        pending = [fid for _, fid, _ in all_faults if fid not in caught]
+        if not pending or limit <= 0:
+            break
+        chunk = max(4, args.jobs * 4)
+        idx = 0
+        while idx < limit and pending:
+            end = min(limit, idx + chunk)
+            seeds = [args.seed + start_off + k for k in range(idx, end)]
+            idx = end
+            if args.jobs <= 1 or len(seeds) == 1:
+                for sd in seeds:
+                    if not pending:
+                        break
+                    total_checked += 1
+                    _, _, c_map, e_map = eval_plant_seed(runner, pf, sd, args.kind, list(pending), work_dir)
+                    for fid, msg in e_map.items():
+                        emit_errs.setdefault(fid, []).append(msg)
+                    for fid, info in c_map.items():
+                        if fid not in caught:
+                            elapsed = round(time.time() - t0, 3)
+                            caught[fid] = {
+                                "phase": pf.FAULT_MAP[fid]["phase"],
+                                "fault_id": fid,
+                                "description": pf.FAULT_MAP[fid]["description"],
+                                "level": level_name,
+                                "first_seed": info["seed"],
+                                "kind": info["kind"],
+                                "diff_type": info["diff_type"],
+                                "ref": info["ref"],
+                                "got": info["got"],
+                                "elapsed_s": elapsed,
+                            }
+                            print(
+                                f"CAUGHT [{len(caught)}/{len(all_faults)}] {level_name} {fid} seed={info['seed']} kind={info['kind']} type={info['diff_type']} elapsed={elapsed:.2f}s",
+                                flush=True,
+                            )
+                    pending = [fid for _, fid, _ in all_faults if fid not in caught]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                    futs = [ex.submit(eval_plant_seed, runner, pf, sd, args.kind, list(pending), work_dir) for sd in seeds]
+                    for fut in concurrent.futures.as_completed(futs):
+                        total_checked += 1
+                        _, _, c_map, e_map = fut.result()
+                        for fid, msg in e_map.items():
+                            emit_errs.setdefault(fid, []).append(msg)
+                        for fid, info in c_map.items():
+                            if fid not in caught or info["seed"] < caught[fid]["first_seed"]:
+                                elapsed = round(time.time() - t0, 3)
+                                is_new = fid not in caught
+                                caught[fid] = {
+                                    "phase": pf.FAULT_MAP[fid]["phase"],
+                                    "fault_id": fid,
+                                    "description": pf.FAULT_MAP[fid]["description"],
+                                    "level": level_name,
+                                    "first_seed": info["seed"],
+                                    "kind": info["kind"],
+                                    "diff_type": info["diff_type"],
+                                    "ref": info["ref"],
+                                    "got": info["got"],
+                                    "elapsed_s": elapsed,
+                                }
+                                if is_new:
+                                    print(
+                                        f"CAUGHT [{len(caught)}/{len(all_faults)}] {level_name} {fid} seed={info['seed']} kind={info['kind']} type={info['diff_type']} elapsed={elapsed:.2f}s",
+                                        flush=True,
+                                    )
+                pending = [fid for _, fid, _ in all_faults if fid not in caught]
+    elapsed_total = round(time.time() - t0, 3)
+    missed = [fid for _, fid, _ in all_faults if fid not in caught]
+    for fid in missed:
+        print(f"MISSED {fid} emit_errors={len(emit_errs.get(fid, []))}", flush=True)
+    rows = []
+    for phase, fid, desc in all_faults:
+        if fid in caught:
+            r = dict(caught[fid])
+            r["emit_errors"] = len(emit_errs.get(fid, []))
+            rows.append(r)
+        else:
+            rows.append({
+                "phase": phase,
+                "fault_id": fid,
+                "description": desc,
+                "level": "MISSED",
+                "first_seed": None,
+                "kind": None,
+                "diff_type": None,
+                "ref": None,
+                "got": None,
+                "elapsed_s": elapsed_total,
+                "emit_errors": len(emit_errs.get(fid, [])),
+                "emit_error_samples": emit_errs.get(fid, [])[:3],
+            })
+    summary = {
+        "seed": args.seed,
+        "kind": args.kind,
+        "l1_limit": l1_limit,
+        "l2_limit": l2_limit,
+        "checked": total_checked,
+        "caught": len(caught),
+        "total_faults": len(all_faults),
+        "elapsed_s": elapsed_total,
+        "results": rows,
+    }
+    print(
+        f"PLANTS_SUMMARY caught={len(caught)}/{len(all_faults)} checked={total_checked} elapsed={elapsed_total:.2f}s",
+        flush=True,
+    )
+    if args.json:
+        jpath = os.path.abspath(os.path.expanduser(args.json))
+        os.makedirs(os.path.dirname(jpath), exist_ok=True)
+        with open(jpath, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, sort_keys=True)
+    return 0 if not missed else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="Differential random program tester for Stave.")
     ap.add_argument("--seed", type=int, default=1)
@@ -2713,6 +3753,12 @@ def main():
     ap.add_argument("--legs", type=str, default=",".join(DEFAULT_COMPARE_LEGS))
     ap.add_argument("--shrink", action="store_true")
     ap.add_argument("--batch", type=int, default=1)
+    ap.add_argument("--opt-switches", action="store_true")
+    ap.add_argument("--opt-configs", type=str, default=None)
+    ap.add_argument("--plant", type=str, default=None)
+    ap.add_argument("--verify-plants", action="store_true")
+    ap.add_argument("--plant-l1", type=int, default=200)
+    ap.add_argument("--plant-l2", type=int, default=5000)
     ap.add_argument("--stave", type=str, default=None)
     ap.add_argument("--betool", type=str, default=None)
     ap.add_argument("--sde", type=str, default=None)
@@ -2726,19 +3772,11 @@ def main():
     ap.add_argument("--run-timeout", type=int, default=30)
     args = ap.parse_args()
 
-    req_legs = [x.strip() for x in args.legs.split(",") if x.strip()]
-    for lg in req_legs:
-        if lg not in LEG_CONFIGS:
-            print(f"unknown leg: {lg}", file=sys.stderr)
+    if args.plant:
+        pf = load_plant_faults()
+        if args.plant not in pf.FAULT_MAP:
+            print(f"unknown fault id: {args.plant}", file=sys.stderr)
             return 2
-    legs = [lg for lg in req_legs if lg != "x64-debug"]
-    if not legs:
-        print("no comparison legs requested (x64-debug is the reference)", file=sys.stderr)
-        return 2
-
-    eff_batch = max(1, args.batch)
-    if args.count <= 1 or args.kind == "traps":
-        eff_batch = 1
 
     tmp_ctx = None
     if args.work:
@@ -2750,6 +3788,121 @@ def main():
 
     try:
         runner = Runner(args, work_dir)
+        if args.verify_plants:
+            return run_verify_plants(runner, args, work_dir)
+
+        if args.opt_switches or args.plant:
+            if args.opt_switches:
+                try:
+                    opt_configs, has_switches = resolve_opt_configs(runner, args.opt_configs)
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    return 2
+            else:
+                opt_configs, has_switches = ["debug", "opt-full"], False
+            eff_batch = max(1, args.batch)
+            if args.count <= 1 or args.kind in ("traps", "loop_traps"):
+                eff_batch = 1
+            seeds = [args.seed + i for i in range(args.count)]
+            batches = [seeds[i : i + eff_batch] for i in range(0, len(seeds), eff_batch)]
+            t0 = time.time()
+            compile_fails = []
+            diffs = []
+            traps = 0
+            checked = 0
+            stopped_early = False
+            if args.jobs <= 1 or len(batches) == 1:
+                for bs in batches:
+                    res_list = eval_opt_switch_batch(runner, bs, args.kind, opt_configs, work_dir, plant_fault=args.plant)
+                    for res in res_list:
+                        checked += 1
+                        traps += res["traps"]
+                        if res["compile_fail"]:
+                            compile_fails.append(res)
+                            print(f"COMPILE_FAIL seed={res['seed']} kind={res['kind']} {res['detail']}", flush=True)
+                            if args.max_compile_fail > 0 and len(compile_fails) >= args.max_compile_fail:
+                                stopped_early = True
+                                break
+                        for d in res["diffs"]:
+                            diffs.append(d)
+                            print(
+                                f"DIFF seed={d['seed']} kind={d['kind']} leg={d['leg']} type={d['diff_type']} ref={d['ref']} got={d['got']}",
+                                flush=True,
+                            )
+                    if stopped_early:
+                        break
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                    futs = [
+                        ex.submit(eval_opt_switch_batch, runner, bs, args.kind, opt_configs, work_dir, args.plant)
+                        for bs in batches
+                    ]
+                    for fut in concurrent.futures.as_completed(futs):
+                        res_list = fut.result()
+                        for res in res_list:
+                            checked += 1
+                            traps += res["traps"]
+                            if res["compile_fail"]:
+                                compile_fails.append(res)
+                                print(f"COMPILE_FAIL seed={res['seed']} kind={res['kind']} {res['detail']}", flush=True)
+                                if args.max_compile_fail > 0 and len(compile_fails) >= args.max_compile_fail:
+                                    stopped_early = True
+                            for d in res["diffs"]:
+                                diffs.append(d)
+                                print(
+                                    f"DIFF seed={d['seed']} kind={d['kind']} leg={d['leg']} type={d['diff_type']} ref={d['ref']} got={d['got']}",
+                                    flush=True,
+                                )
+                        if stopped_early:
+                            for pending in futs:
+                                pending.cancel()
+                            break
+            diffs.sort(key=lambda d: (d["seed"], d["leg"]))
+            compile_fails.sort(key=lambda c: c["seed"])
+            elapsed = time.time() - t0
+            summary = {
+                "seed": args.seed,
+                "count": args.count,
+                "checked": checked,
+                "kind": args.kind,
+                "batch": eff_batch,
+                "opt_switches": True,
+                "opt_configs": opt_configs,
+                "opt_limits_probed": has_switches,
+                "plant": args.plant,
+                "traps": traps,
+                "compile_fails": len(compile_fails),
+                "diffs": len(diffs),
+                "elapsed_s": round(elapsed, 3),
+                "stopped_early": stopped_early,
+                "diff_items": diffs,
+                "compile_fail_items": compile_fails,
+            }
+            print(
+                f"OPT_SUMMARY checked={checked} traps={traps} compile_fails={len(compile_fails)} diffs={len(diffs)} elapsed={elapsed:.2f}s configs={','.join(opt_configs)} limits_probed={int(has_switches)}",
+                flush=True,
+            )
+            if args.json:
+                jpath = os.path.abspath(os.path.expanduser(args.json))
+                os.makedirs(os.path.dirname(jpath), exist_ok=True)
+                with open(jpath, "w", encoding="utf-8") as f:
+                    json.dump(summary, f, indent=2, sort_keys=True)
+            return 1 if (compile_fails or diffs) else 0
+
+        req_legs = [x.strip() for x in args.legs.split(",") if x.strip()]
+        for lg in req_legs:
+            if lg not in LEG_CONFIGS:
+                print(f"unknown leg: {lg}", file=sys.stderr)
+                return 2
+        legs = [lg for lg in req_legs if lg != "x64-debug"]
+        if not legs:
+            print("no comparison legs requested (x64-debug is the reference)", file=sys.stderr)
+            return 2
+
+        eff_batch = max(1, args.batch)
+        if args.count <= 1 or args.kind in ("traps", "loop_traps"):
+            eff_batch = 1
+
         seeds = [args.seed + i for i in range(args.count)]
         batches = [seeds[i : i + eff_batch] for i in range(0, len(seeds), eff_batch)]
         t0 = time.time()
