@@ -233,9 +233,11 @@ impl Cfg {
     pub fn flow(&mut self, m: &model.Module, f: usize, w: &mut Work) {
         let lo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb = m.fn_blk_n.as_slice()[f] as usize;
-        let tlo = &m.blk_tgt_lo.as_slice()[lo..lo + nb];
-        let tn = &m.blk_tgt_n.as_slice()[lo..lo + nb];
-        let tgt = m.tgt_blk.as_slice();
+        self.flow_rows(&m.blk_tgt_lo.as_slice()[lo..lo + nb], &m.blk_tgt_n.as_slice()[lo..lo + nb], m.tgt_blk.as_slice(), w);
+    }
+
+    pub fn flow_rows(&mut self, tlo: &[u32], tn: &[u32], tgt: &[u32], w: &mut Work) {
+        let nb = tlo.len();
         self.nb = nb;
         self.back_from.clear();
         self.back_to.clear();

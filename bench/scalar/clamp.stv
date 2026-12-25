@@ -1,0 +1,39 @@
+import std.env;
+import std.io;
+import std.vec;
+import std.cmp;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(out: &mut [u8], xs: &[i32]) {
+    for i in 0..xs.len() {
+        out[i] = cmp.clamp(xs[i] +% 128, 0, 255) as% u8;
+    }
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<i32>.new();
+    let mut out = vec.Vec::<u8>.zeroed(4096);
+    let mut s: u64 = 88172645463325252;
+    for i in 0..4096usize {
+        s = next(s);
+        xs.push(((s >> 40) as% i32 & 1023) - 512);
+    }
+    let mut h: u64 = 0;
+    for r in 0..reps(6000) {
+        run(out.as_mut_slice(), xs.as_slice());
+        h = h *% 31 +% (out[(r as usize) & 4095] as u64);
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

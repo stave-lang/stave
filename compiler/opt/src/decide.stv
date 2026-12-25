@@ -38,17 +38,67 @@ pub struct Limits {
     // whatever the budget (D4)
     pub cheap: u64,
     pub unbounded: bool,
+    pub mem: u64,
+    pub scalars: u64,
+    pub loops: u64,
+    pub site: u64,
+    pub late: u64,
+    pub hard: u64,
+    pub unroll_trip: u64,
+    pub unroll_weight: u64,
+    pub unswitch: u64,
+    pub thread_weight: u64,
+    pub slot_discount: u64,
+    pub const_discount: u64,
 }
 
 impl Limits {
     pub fn table() -> Limits {
-        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, loop_scale: opt_table.OPT_LOOP_SCALE as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, cheap: opt_table.OPT_CHEAP as u64, unbounded: false };
+        return Limits.{
+            threshold: opt_table.OPT_THRESHOLD as u64,
+            loop_scale: opt_table.OPT_LOOP_SCALE as u64,
+            cap: opt_table.OPT_CAP as u64,
+            call_saved: opt_table.OPT_CALL_SAVED as u64,
+            slot_callee: opt_table.OPT_SLOT_CALLEE,
+            slot_caller: opt_table.OPT_SLOT_CALLER,
+            rounds: opt_table.OPT_ROUNDS as u64,
+            cheap: opt_table.OPT_CHEAP as u64,
+            unbounded: false,
+            mem: opt_table.OPT_MEM as u64,
+            scalars: opt_table.OPT_SCALAR as u64,
+            loops: opt_table.OPT_LOOPS as u64,
+            site: opt_table.OPT_SITE as u64,
+            late: opt_table.OPT_LATE as u64,
+            hard: opt_table.OPT_STRICT as u64,
+            unroll_trip: opt_table.OPT_UNROLL_TRIP as u64,
+            unroll_weight: opt_table.OPT_UNROLL_WEIGHT as u64,
+            unswitch: opt_table.OPT_UNSWITCH as u64,
+            thread_weight: opt_table.OPT_THREAD_WEIGHT as u64,
+            slot_discount: opt_table.OPT_SLOT_DISCOUNT as u64,
+            const_discount: opt_table.OPT_CONST_DISCOUNT as u64,
+        };
     }
 
-    // `--limit NAME=N`: false for a name that is no limit, `rounds` or `loop_scale` 0, or a
-    // `call_saved` above the weight of `call` (K3).
     pub fn set(&mut self, name: &[u8], n: u64) -> bool {
-        if name.eq(mem.str_bytes("threshold")) {
+        if name.eq(mem.str_bytes("mem")) {
+            if n > 2 { return false; }
+            self.mem = n;
+        } else if name.eq(mem.str_bytes("scalar")) {
+            if n > 1 { return false; }
+            self.scalars = n;
+        } else if name.eq(mem.str_bytes("loops")) {
+            if n > 1 { return false; }
+            self.loops = n;
+        } else if name.eq(mem.str_bytes("site")) {
+            if n > 1 { return false; }
+            self.site = n;
+        } else if name.eq(mem.str_bytes("late")) {
+            if n > 1 { return false; }
+            self.late = n;
+        } else if name.eq(mem.str_bytes("strict")) {
+            if n > 1 { return false; }
+            self.hard = n;
+        } else if name.eq(mem.str_bytes("threshold")) {
             self.threshold = n;
         } else if name.eq(mem.str_bytes("loop_scale")) {
             if n == 0 { return false; }
@@ -65,10 +115,48 @@ impl Limits {
         } else if name.eq(mem.str_bytes("rounds")) {
             if n == 0 { return false; }
             self.rounds = n;
+        } else if name.eq(mem.str_bytes("unroll_trip")) {
+            self.unroll_trip = n;
+        } else if name.eq(mem.str_bytes("unroll_weight")) {
+            self.unroll_weight = n;
+        } else if name.eq(mem.str_bytes("unswitch")) {
+            self.unswitch = n;
+        } else if name.eq(mem.str_bytes("thread_weight")) {
+            self.thread_weight = n;
+        } else if name.eq(mem.str_bytes("slot_discount")) {
+            self.slot_discount = n;
+        } else if name.eq(mem.str_bytes("const_discount")) {
+            self.const_discount = n;
         } else {
             return false;
         }
         return true;
+    }
+
+    pub fn read(&mut self, text: &[u8]) -> bool {
+        let mut lo: usize = 0;
+        while lo <= text.len() {
+            let mut hi = lo;
+            while hi < text.len() && text[hi] != 44 { hi = hi + 1; }
+            if !self.pair(&text[lo..hi]) { return false; }
+            lo = hi + 1;
+        }
+        return true;
+    }
+
+    pub fn pair(&mut self, text: &[u8]) -> bool {
+        let mut at: usize = 0;
+        while at < text.len() && text[at] != 61 { at = at + 1; }
+        if at + 1 >= text.len() { return false; }
+        let mut n: u64 = 0;
+        for i in at + 1..text.len() {
+            let c = text[i];
+            if c < 48 || c > 57 { return false; }
+            let d = (c - 48) as u64;
+            if n > (0xffff_ffff_ffff_ffff - d) / 10 { return false; }
+            n = n * 10 + d;
+        }
+        return self.set(&text[0..at], n);
     }
 }
 
@@ -78,6 +166,7 @@ pub struct Decision {
     pub slots: vec.Vec<u64>,
     // per site row of the facts: its verdict (`facts.V_*`)
     pub verdict: vec.Vec<u8>,
+    pub site: u32,
 }
 
 // The first of two first-failed tests (`V_INLINE`: none failed).
@@ -142,7 +231,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
 
 pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize) -> Decision {
     let nf = m.fns();
-    let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
+    let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE), site: facts.NONE };
     let order = sort.sort_perm(fx.level.as_slice());
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
@@ -184,7 +273,36 @@ pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize) -> 
         }
         j0 = j1;
     }
+    d.keep_sites(m, fx);
     return d;
+}
+
+impl Decision {
+    fn straight(&self, m: &model.Module, fx: &facts.Facts, g: u32) -> bool {
+        let b0 = m.fn_blk_lo.as_slice()[g as usize] as usize;
+        if self.slots.as_slice()[g as usize] != 0 || m.blk_tkind.as_slice()[b0] != model.TM_RET || m.blk_topnd.as_slice()[b0] != facts.NONE { return false; }
+        let mut work = vec.Vec::<u32>.new();
+        work.push(g);
+        while work.len() > 0 {
+            let f = work.as_slice()[work.len() - 1] as usize;
+            work.truncate(work.len() - 1);
+            if m.fn_blk_n.as_slice()[f] != 1 { return false; }
+            for r in fx.site_off.as_slice()[f] as usize..fx.site_off.as_slice()[f + 1] as usize {
+                if self.verdict.as_slice()[r] != facts.V_INLINE { return false; }
+                work.push(fx.site_g.as_slice()[r]);
+            }
+        }
+        return true;
+    }
+
+    fn keep_sites(&mut self, m: &model.Module, fx: &facts.Facts) {
+        let g = fx.site;
+        if g == facts.NONE || !self.straight(m, fx, g) { return; }
+        self.site = g;
+        for r in 0..fx.site_g.len() {
+            if fx.site_g.as_slice()[r] == g && self.verdict.as_slice()[r] == facts.V_INLINE { self.verdict.as_mut_slice()[r] = facts.V_SITE; }
+        }
+    }
 }
 
 const MIN_PAR_WEIGHT: usize = 2 * model.MIN_PAR_INS;
@@ -388,7 +506,7 @@ impl DecideRun {
 }
 
 fn push_verdict(o: &mut vec.Vec<u8>, v: u8) {
-    let s = if v == facts.V_INLINE then "inline" else if v == facts.V_NOBODY then "nobody" else if v == facts.V_NORET then "noret" else if v == facts.V_CYCLIC then "cyclic" else if v == facts.V_ALTSTACK then "altstack" else if v == facts.V_SYMBOL then "symbol" else if v == facts.V_KNOWN then "known" else if v == facts.V_INDIRECT then "indirect" else if v == facts.V_GPU then "gpu" else if v == facts.V_FEATURES then "features" else if v == facts.V_COLD then "cold" else if v == facts.V_SIZE then "size" else if v == facts.V_SLOTS then "slots" else if v == facts.V_AUDIT then "audit" else "budget";
+    let s = if v == facts.V_INLINE then "inline" else if v == facts.V_NOBODY then "nobody" else if v == facts.V_NORET then "noret" else if v == facts.V_CYCLIC then "cyclic" else if v == facts.V_ALTSTACK then "altstack" else if v == facts.V_SYMBOL then "symbol" else if v == facts.V_KNOWN then "known" else if v == facts.V_INDIRECT then "indirect" else if v == facts.V_GPU then "gpu" else if v == facts.V_FEATURES then "features" else if v == facts.V_COLD then "cold" else if v == facts.V_SIZE then "size" else if v == facts.V_SLOTS then "slots" else if v == facts.V_AUDIT then "audit" else if v == facts.V_SITE then "site" else "budget";
     bytes.push_str(o, s);
 }
 

@@ -1,0 +1,60 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+view struct Bits { buf: &[u8], pos: usize, acc: u64, n: u32 }
+
+impl Bits {
+    fn refill(&mut self) {
+        while self.n <= 56 && self.pos < self.buf.len() {
+            self.acc = self.acc | ((self.buf[self.pos] as u64) << (self.n as u64));
+            self.pos = self.pos + 1;
+            self.n = self.n + 8;
+        }
+    }
+    fn take(&mut self, k: u32) -> u32 {
+        if self.n < k { self.refill(); }
+        let v = (self.acc & ((1u64 <<% (k as u64)) -% 1)) as% u32;
+        self.acc = self.acc >> ((k & 63) as u64);
+        self.n = self.n -% k;
+        return v;
+    }
+}
+
+fn run(b: &mut Bits, count: u32) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..count {
+        let k = b.take(4);
+        let v = b.take(k + 1);
+        h = (h ^ (v as u64)) *% 1099511628211;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..65536usize {
+        s = next(s);
+        xs.push((s >> 40) as% u8);
+    }
+    let mut h: u64 = 0;
+    for r in 0..reps(1500) {
+        let mut b = Bits.{ buf: xs.as_slice(), pos: 0, acc: 0, n: 0 };
+        h = h *% 31 +% run(&mut b, 40000);
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

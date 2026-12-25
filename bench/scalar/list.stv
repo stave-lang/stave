@@ -1,0 +1,56 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+struct Node { key: u64, next: u32, hits: u32 }
+
+struct Table { heads: vec.Vec<u32>, nodes: vec.Vec<Node> }
+
+const NONE: u32 = 0xffff_ffff;
+
+impl Table {
+    fn new(n: usize) -> Table {
+        return Table.{ heads: vec.Vec::<u32>.filled(n, NONE), nodes: vec.Vec::<Node>.new() };
+    }
+    fn touch(&mut self, key: u64) -> u32 {
+        let h = ((key *% 0x9E3779B97F4A7C15) >> 32) as usize & (self.heads.len() - 1);
+        let mut i = self.heads[h];
+        while i != NONE {
+            if self.nodes[i as usize].key == key {
+                self.nodes[i as usize].hits = self.nodes[i as usize].hits + 1;
+                return self.nodes[i as usize].hits;
+            }
+            i = self.nodes[i as usize].next;
+        }
+        let at = self.nodes.len() as% u32;
+        self.nodes.push(Node.{ key: key, next: self.heads[h], hits: 1 });
+        self.heads[h] = at;
+        return 1;
+    }
+}
+
+fn main() -> i32 {
+    let mut t = Table.new(1024);
+    let mut s: u64 = 88172645463325252;
+    let mut h: u64 = 0;
+    for r in 0..reps(100) {
+        for i in 0..20000u32 {
+            s = next(s);
+            h = h *% 31 +% (t.touch((s >> 40) & 4095) as u64);
+        }
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

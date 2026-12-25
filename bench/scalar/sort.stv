@@ -1,0 +1,81 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn sift(xs: &mut [u32], start: usize, end: usize) {
+    let mut root = start;
+    while root * 2 + 1 < end {
+        let mut child = root * 2 + 1;
+        if child + 1 < end && xs[child] < xs[child + 1] { child = child + 1; }
+        if xs[root] >= xs[child] { return; }
+        let t = xs[root];
+        xs[root] = xs[child];
+        xs[child] = t;
+        root = child;
+    }
+}
+
+fn heap(xs: &mut [u32]) {
+    let n = xs.len();
+    let mut i = n / 2;
+    while i > 0 {
+        i = i - 1;
+        sift(xs, i, n);
+    }
+    let mut e = n;
+    while e > 1 {
+        e = e - 1;
+        let t = xs[0];
+        xs[0] = xs[e];
+        xs[e] = t;
+        sift(xs, 0, e);
+    }
+}
+
+fn insertion(xs: &mut [u32]) {
+    for i in 1..xs.len() {
+        let x = xs[i];
+        let mut j = i;
+        while j > 0 && xs[j - 1] > x {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = x;
+    }
+}
+
+fn main() -> i32 {
+    let mut h: u64 = 0;
+    let mut s: u64 = 88172645463325252;
+    let mut xs = vec.Vec::<u32>.zeroed(16384);
+    let mut ys = vec.Vec::<u32>.zeroed(1024);
+    for r in 0..reps(60) {
+        let a = xs.as_mut_slice();
+        for i in 0..a.len() {
+            s = next(s);
+            a[i] = (s >> 32) as% u32;
+        }
+        heap(a);
+        let b = ys.as_mut_slice();
+        for i in 0..b.len() {
+            s = next(s);
+            b[i] = (s >> 32) as% u32;
+        }
+        insertion(b);
+        h = h *% 31 +% (a[77] as u64) +% (b[78] as u64);
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

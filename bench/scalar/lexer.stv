@@ -1,0 +1,64 @@
+import std.env;
+import std.io;
+import std.vec;
+import std.mem;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn class(b: u8) -> u8 {
+    return match b {
+        32 | 10 | 9 => 0,
+        40 | 41 | 123 | 125 | 59 | 44 => 3,
+        43 | 45 | 42 | 47 | 61 | 60 | 62 => 4,
+        x if x >= 48 && x <= 57 => 1,
+        x if (x >= 97 && x <= 122) || (x >= 65 && x <= 90) || x == 95 => 2,
+        _ => 5,
+    };
+}
+
+fn run(src: &[u8], counts: &mut [u32; 8]) -> u64 {
+    let mut i: usize = 0;
+    let mut h: u64 = 0;
+    while i < src.len() {
+        let c = class(src[i]);
+        let start = i;
+        i = i + 1;
+        if c == 1 || c == 2 {
+            while i < src.len() {
+                let d = class(src[i]);
+                if d != 1 && d != 2 { break; }
+                i = i + 1;
+            }
+        }
+        counts[c as usize] = counts[c as usize] +% 1;
+        h = h *% 31 +% ((i - start) as u64);
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let pat = "let abc_1 = foo(x, 42) + bar{y; z} * 1337 - q / 9;\n";
+    let mut src = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    let pb = mem.str_bytes(pat);
+    for i in 0..65536usize {
+        s = next(s);
+        src.push(pb[((s >> 40) % (pb.len() as u64)) as usize]);
+    }
+    let mut counts: [u32; 8] = [0; 8];
+    let mut h: u64 = 0;
+    for r in 0..reps(500) { h = h *% 31 +% run(src.as_slice(), &mut counts); }
+    let k = counts[2];
+    io.print(f"{h} {k}\n");
+    return 0;
+}

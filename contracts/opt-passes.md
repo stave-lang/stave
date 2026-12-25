@@ -47,8 +47,9 @@ the level order can change the output.
 **P1.** `opt(M) = canon(B(R^n(M)))`: `n = ROUNDS` rounds `R(M') = canon(C*(X(D(M'))))`, then
 the base passes on the canonical result. `M` is the loaded `checked` module of a `release` file,
 canonical. `D` decides (section 3), `X` expands (section 4), `C*` cleans up (section 5), `B` is
-the base passes (section 6), `canon` is checked-ir.md "Canonical module". Each phase reads only
-the module the previous one wrote. With `n` rounds, `--dump-phase=inline` and
+the base passes (section 6), `canon` is checked-ir.md "Canonical module". In the last round `C*`
+also runs the phases on the merged body and, on every target, writes the call-site stores
+(section 12). Each phase reads only the module the previous one wrote. With `n` rounds, `--dump-phase=inline` and
 `--dump-phase=clean` print the canonical module after `X` and after `C*` of round `n`. [N: a
 composition of functions.]
 
@@ -61,7 +62,8 @@ the type table and decls that `canon` derives from the bodies.
 **P4.** After each phase, and always on the output, the module satisfies the IR verifier and the
 invariants of section 7. A violation is a compiler bug. `stave ir opt` checks it on the module it
 prints (the output, or the module of `--dump-phase`) and, with `--verify-phases`, on the canonical
-module after every phase of every round (cli.md). A `switch` whose scrutinee is an int
+module after every phase of every round (cli.md). It also runs the bounds audit on the output it
+prints: a fn the audit refuses is exit 3. A `switch` whose scrutinee is an int
 constant is legal at level `opt` (checked-ir.md "Loading" step 3): X writes one when it
 substitutes a constant argument for a param a callee switches on, and C1 when it substitutes a
 constant for a param. C3 of the same clean-up round turns every such `switch` into a `br`, and
@@ -91,7 +93,18 @@ phase module and the output may hold one.
 | `CHEAP` | `limits.cheap` | 3 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
-| inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`), `AtomicLockWord`, `AtomicUnlockWord` (`runtime.atomic.lock_word`, `unlock_word`) | rule F8 |
+| `mem` | `limits.mem` | 1 | the memory phase runs (section 12); 2: stores may also pass a `&mut` param |
+| `scalar` | `limits.scalar` | 1 | the scalar phase runs |
+| `loops` | `limits.loops` | 1 | the loop phase runs |
+| `site` | `limits.site` | 1 | the call-site phase runs |
+| `late` | `limits.late` | 1 | the late step runs |
+| `strict` | `limits.strict` | 0 | 1: a fn the bounds audit refuses is an error (section 12, H5) |
+| `UNROLL_TRIP` | `limits.unroll_trip` | 8 | the most trips of a loop that is unrolled whole |
+| `UNROLL_WEIGHT` | `limits.unroll_weight` | 64 | the most weight of all its copies |
+| `UNSWITCH` | `limits.unswitch` | 40 | the most weight of a loop copied for an invariant test |
+| `THREAD_WEIGHT` | `limits.thread_weight` | 6 | the most weight of a block copied to thread a jump through it |
+| `SLOT_DISCOUNT`, `CONST_DISCOUNT` | `limits.slot_discount`, `limits.const_discount` | 0 | what an argument that is a slot address, or a constant, takes off `S(g)` |
+| inlined known items | `inline` column of `known.toml` | `AtomicLockWord`, `AtomicUnlockWord` (`runtime.atomic.lock_word`, `unlock_word`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
 `T`, `LOOP_SCALE`, `CAP`, `CHEAP`, and the slot limits are tunable data: changing them changes no
@@ -104,12 +117,19 @@ below `T`, and `T = 0` inlines nothing in a loop either.
 root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of them; an address
 with more has no reload.
 
-A limit override `NAME=N` (`stave ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` other than `if_arm`, `if_plain`, `if_select`, and `cheap`, which only the table sets (`threshold`,
-`loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
-`slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
-`rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
-table's value.
+A limit override `NAME=N` (`stave ir opt --limit`, a golden's `limits` file, `STAVE_OPT_LIMITS`)
+names a key of `[limits]` other than `if_arm`, `if_plain`, `if_select`, and `cheap`, which only the
+table sets, and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
+`slot_callee`, `slot_caller`, `unroll_trip`, `unroll_weight`, `unswitch`, `thread_weight`,
+`slot_discount`, `const_discount` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
+`rounds` `N >= 1`; `mem` `0 <= N <= 2`; `scalar`, `loops`, `site`, `late`, `strict` 0 or 1. An
+unknown `NAME` or an `N` outside its range is an error, never replaced by the table's value.
+
+The environment variable `STAVE_OPT_LIMITS` holds overrides for one run of the compiler, separated
+by commas without spaces: `STAVE_OPT_LIMITS=mem=0,loops=0,strict=1`. `stave build`, `stave test`,
+and `stave ir build` read it where they optimize; an empty value is no override, a wrong one is a
+usage error (exit 2). It is a tool for work on the optimizer, not a build option of a package. A
+cache of build results takes its value into the key.
 
 **K2.** An op row's `removable`: `yes`; `no`; `float` (yes iff the result type is a float type);
 `const-index` (yes iff operand 1 is an int constant that fixes the element: any field index of a
@@ -161,7 +181,8 @@ edges, join = max.]
 3. **`cyclic`**: `cyc(g)`.
 4. **`symbol`**: `g` has a `symbol`.
 5. **`known`**: `g` has the `known` mark and its known item is not marked `inline` (K1; an
-   item with an ABI signature, or a panic report entry, is never marked).
+   item with an ABI signature, or a panic report entry, is never marked). The call-site store
+   `SetUserSite` is exempt from this test: H3 of section 12 says what becomes of its rows.
 6. **`indirect`**: `g`'s body holds a `call.ind` whose operand 0 is a value.
 7. **`gpu`**: `g`'s body holds an `intrinsic.<name>` whose row has arch `ptx`. No body holds one
    today (the verifier refuses such a name on a CPU target); the test becomes reachable when a
@@ -237,7 +258,8 @@ cyclic component decide like other callers; their callees inside the component f
 `cyclic`, `altstack` (caller), `symbol`, `known`, `indirect`, `gpu`, `features`, `cold`, then
 **`size`** (`S(g) > T`, unless `S(g) <= T_LOOP` and `loop(f, b)`), **`slots`**
 (`SB(g) > SLOT_CALLEE`), **`audit`** (D2), **`budget`** (a candidate D4 does not accept); else
-**`inline`**. [N: the first failing test of a fixed list.]
+**`inline`**, or **`site`** when the callee is the call-site store and H3 keeps its call. [N: the
+first failing test of a fixed list.]
 
 **D7. Decisions read the input only.** No fact is read from an expanded or cleaned body: `S` is
 arithmetic on the tables of `M'`.
@@ -245,7 +267,8 @@ arithmetic on the tables of `M'`.
 ## 4. Expansion `X`
 
 **X1. Expanded bodies.** `F(f)` is `f`'s body with every accepted row of `f` expanded by X2-X7,
-each callee copied from `F(g)` (the callee expanded, not cleaned up). Fns by level, ascending;
+each callee copied from `F(g)` (the callee expanded, not cleaned up). An accepted row with the
+verdict `site` is not expanded here: its call is copied like any other instruction (H3). Fns by level, ascending;
 fns of one level are independent. [N: each `F(f)` is a function of `f` and of `F(g)` for its
 accepted callees.]
 
@@ -598,7 +621,8 @@ site @<inst> b<b> <k> @<callee> <S(callee)> <verdict>
 `<S(callee)>` is `-` for a callee without a body; `b<b>` and `<k>` are in the round's input
 numbering; `cyclic` is printed when `cyc(f)`. A round's lines are printed after every level of
 that round has decided, so `<S(callee)>` is the callee's final `S`, also for a callee of the
-caller's own level. Each line ends with one `\n`; nothing else is printed.
+caller's own level. A row with the verdict `site` is accepted: the sums `closed` and `slots` count
+it as they count an `inline` row. Each line ends with one `\n`; nothing else is printed.
 
 ## 9. Gates
 
@@ -1187,7 +1211,7 @@ fn @10 size 1 closed 1 slots 0 level 0
 fn @11 size 33 closed 33 slots 0 level 0
 fn @12 size 0 closed 0 slots 72 level 0
 fn @13 size 46 closed 41 slots 0 level 2
-site @13 b0 0 @7 0 inline
+site @13 b0 0 @7 0 site
 site @13 b0 1 @0 1 inline
 site @13 b0 2 @1 3 cyclic
 site @13 b0 3 @2 3 cyclic
@@ -1939,11 +1963,12 @@ conclude less than the analysis there, never more.
 `slot` instructions, the `cell` line, and, with lane loops, their marker. No instruction carries
 alias data. P2 keeps the rows of every fn through every phase.
 
-**A3. Place.** A memory phase runs on each fn before `X` of a round. `X` drops the facts of an
-expanded callee: its rows say nothing about the merged body, and no marker is left where the
-call was. The caller's rows still cover everything that runs during its call, the expanded code
-included. A scope marker for an expanded call is added only when a measurement shows what the
-loss costs.
+**A3. Place.** A memory phase runs after `X`, on the merged and cleaned body (H1 of section 12). It
+uses the facts of the fn's own params and slots only. The rows of an expanded callee say nothing
+about the merged body, and no marker is left where the call was, so its facts are lost. The
+caller's rows still cover everything that runs during its call, the expanded code included. The
+phase sees the bodies as they will be compiled. A scope marker for an expanded call is added only
+when a measurement shows what the loss costs.
 
 **A4. Primitives.** No pass expands `intrinsic.copy_bytes` / `intrinsic.fill_bytes` or inlines
 an allocator fn (`runtime.alloc`, or the module an `allocator` declaration names) into a fn
@@ -2001,3 +2026,57 @@ of checks already rests on. A pass that uses O2 (a `w` param: stores, bytes kept
 summaries) is added only after a measurement on the bench programs shows its gain: counts of
 executed loads and stores, and the C twins of the kernels with `restrict` against without.
 The lane-loop expander rests on M25, not on this order.
+
+## 12. The phases on the merged body
+
+Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem`),
+[opt-scalar.md](opt-scalar.md) (`scalar`), [opt-loops.md](opt-loops.md) (`loops`, `site`), and
+[opt-late.md](opt-late.md) (`late`). A phase without rules there changes nothing. This section holds
+what they share.
+
+**H1. Order.** On `x86_64-linux`, `aarch64-linux`, and their feature levels, in the last round, per body `f`:
+
+    C* ; mem ; scalar ; loops ; (when loops changed the body: mem ; scalar) ; site ; H3
+
+`C*` runs again after `mem`, after `scalar`, and after `loops`, each time only when the phase changed
+the body, with the rules of section 5. Then `B` and `canon`, the bounds audit, and the late step (H6).
+On other targets the order is `C* ; H3 ; B ; canon`. A phase is skipped when its switch is 0, when
+the body cannot hold anything for it (`mem`: no `load` and no `slot`; `scalar`: no `cbr` and no
+`switch`; `loops`: no edge to a block that is not stored later; `site`: no kept store call), or when
+the body is switched off (H5). [N: a composition of functions of one body, of the input module, and
+of the limits.] The run that keeps bodies in memory and the run that writes a canonical module after
+every phase print the same text. So a phase orders what it reads by the place in the body, never by
+the number of a value, a block, or a type; it reads no other body of the module; and what it knows of
+callees was computed on the module `X` read.
+
+**H2. Growth.** Before the first phase a body gets a budget of a quarter of its instructions plus 200.
+Every phase that copies instructions takes what it copies from the budget and copies nothing that
+no longer fits. The budget is not refilled.
+
+**H3. The call-site store.** `runtime.panic.set_user_site` stands before calls that report the
+place of their caller. The decision counts its rows as rows of an inlined fn, so `S`, `size0`, and
+every other verdict are what they are when `X` expands it. When its own body, with its accepted rows
+expanded, is one block without slots and ends in `ret`, an accepted row gets the verdict `site`: the
+call stays through `X` and all phases, and after the last phase each one that is left is replaced by
+the cleaned body of the store, its param by the argument, on every target and whatever the switches
+say. Else (the store of a GPU target has several blocks) the row is an `inline` row. A row that is
+not accepted stays a call.
+
+**H4. Types.** A phase adds no type while bodies are worked on. Before the first body the type table
+gets, in type order, `ptr const T` and `ptr mut T` for each element type `T` of a slice type, then for
+each field or element type `T` of every struct, tuple, and array type that is the type of a value.
+`canon` drops what no body uses.
+
+**H5. A refused fn.** The bounds audit reads the module after `canon`. When it refuses fns, the
+optimizer runs again on the input module with every switch of H1 off for these fns only. Inline
+decisions do not depend on the switches, and after `X` bodies are independent, so no other body
+changes. When the audit refuses again, all bodies run with the switches off; when it refuses that
+module too, the compiler stops with an internal error (exit 3). `--timings` then has a line
+`opt again` with the number of fns whose switches were off in the last run. With `strict=1` the first refusal is the error, and
+the IR verifier reads the module before the audit does. `stave ir opt` runs once and refuses what the
+audit refuses. With `rounds` other than 1 there is no second run either.
+
+**H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, and their feature levels: it applies what the
+audit proved, then splits and combines (`split` and `combine` are currently empty stubs). `--dump=opt` and `stave ir opt` print the module before it,
+the form the audit accepts. The IR verifier reads the module after it. `stave ir build` on a text of
+level `opt` runs the late step too, without proofs when the audit does not accept the text.

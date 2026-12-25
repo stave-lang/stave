@@ -16,6 +16,7 @@
 // `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt|elide FILE`, `opt ... FILE`, and
 // `build FILE [-o OUT]`; `emit`, which compiles a program, is `ir_emit`'s.
 import ir_build;
+import ir.baudit;
 import ir.canon;
 import ir.errs;
 import ir.load;
@@ -29,12 +30,16 @@ import opt.decide;
 import opt.expand;
 import opt.facts;
 import opt.fused;
+import opt.late;
+import opt.phase;
+import opt.phases;
+import opt.summary;
 import prims.col;
 import text;
+import std.core;
 import std.env;
 import std.io;
 import std.mem;
-import std.num;
 import std.string;
 import std.vec;
 
@@ -90,12 +95,39 @@ pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u
     return optimize_direct(file, m, &lim, 0, SHOW_OUTPUT, false, false, &mut out, err);
 }
 
-// Runs the full release optimizer (`--passes=full`) on canonical `release checked` module `m`,
-// writing the verified canonical `LEVEL_OPT` IR text into `out` when `want_text` (exit 3 on
-// verifier failure; the result is verified either way).
-pub fn full_pass(file: &string.String, m: &mut model.Module, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    let lim = decide.Limits.table();
-    return optimize_in(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, want_text, true, no_after, out, err);
+pub fn full_pass(file: &string.String, m: &mut model.Module, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, again: &mut Again) -> i32 {
+    let mut lim = decide.Limits.table();
+    if !ir_build.env_limits(&mut lim, err) { return ir_build.EXIT_USAGE; }
+    return release_pass::<phases.Nothing>(file, m, &lim, &phases.Nothing.{}, want_text, out, err, again);
+}
+
+pub struct Again {
+    pub fns: u64,
+    pub ns: u64,
+}
+
+pub fn release_pass<T: clean.BodyPhase<phase.Work> + core.Sync + view>(file: &string.String, m: &mut model.Module, lim: &decide.Limits, extra: &T, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, again: &mut Again) -> i32 {
+    let mut v = late.Verdict.none();
+    if lim.rounds == 1 {
+        let fused.Done.{ v: got, sound, again: fns, again_ns } = fused.release::<T>(m, lim, extra, fn(x: &mut model.Module) -> bool { return verify_module(file, "base", x, false, err); });
+        if !sound { return ir_build.EXIT_BUG; }
+        again.fns = fns as u64;
+        again.ns = again_ns;
+        v = got;
+    } else {
+        let rc = optimize_in(file, m, lim, lim.rounds, SHOW_OUTPUT, false, false, true, no_after, out, err);
+        if rc != 0 { return rc; }
+        v = late.audit(&*m, lim.late > 0);
+    }
+    if !v.ok() {
+        ir_build.push_refused(&*m, &v.bad, "opt", err);
+        return ir_build.EXIT_BUG;
+    }
+    if want_text { *out = print.print(&*m); }
+    let on = lim.late > 0 && phase.on(&*m);
+    if on { late.run(m, &v); }
+    if !verify_module(file, if on then "late" else "base", m, false, err) { return ir_build.EXIT_BUG; }
+    return 0;
 }
 
 // What `ir opt` prints: the `inline` dump, the module after X or after C* of the last round, or
@@ -133,9 +165,9 @@ fn opt_run(a: &[string.String]) -> i32 {
             verify = true;
         } else if text.eq_str(f, "--limit") && k + 2 < a.len() {
             k = k + 1;
-            if !set_limit(&mut lim, a[k].as_bytes()) {
+            if !lim.pair(a[k].as_bytes()) {
                 let s = &a[k];
-                io.eprint(f"stave: ir opt: bad --limit `{s}` (NAME=N, NAME one of threshold loop_scale cap call_saved slot_callee slot_caller rounds, within opt-passes.md K3)\n");
+                io.eprint(f"stave: ir opt: bad --limit `{s}` (NAME=N, NAME one of threshold loop_scale cap call_saved slot_callee slot_caller rounds mem scalar loops site late strict unroll_trip unroll_weight unswitch thread_weight slot_discount const_discount, within opt-passes.md K1 and K3)\n");
                 return 2;
             }
         } else {
@@ -180,9 +212,16 @@ fn opt_run(a: &[string.String]) -> i32 {
     return code;
 }
 
-fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>) -> bool {
+struct Kept {
+    site: u32,
+    sum: summary.Sums,
+}
+
+fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>, kept: &mut Kept) -> bool {
     let fx = facts.build(&*m);
     let d = decide.decide(&*m, &fx, lim);
+    kept.site = d.site;
+    if last && phase.on(&*m) { kept.sum = summary.build(&*m); }
     if show == SHOW_DUMP {
         decide.dump(&*m, &fx, &d, r as% u32, out);
         if last { return true; }
@@ -192,8 +231,9 @@ fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, sh
     return false;
 }
 
-fn clean_step(m: &mut model.Module) {
-    let _ = clean.run(m);
+fn clean_step(m: &mut model.Module, lim: &decide.Limits, kept: &Kept, last: bool) {
+    let n = m.run_count();
+    fused.tidy(m, kept.site, n, lim, &kept.sum, last);
     canon.canon(m);
 }
 
@@ -206,7 +246,8 @@ fn base_step(m: &mut model.Module) {
 fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: bool, verify: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     if !verify && !want_out { return 0; }
     let txt = if want_out then print.print(&*m) else vec.Vec::<u8>.new();
-    if !verify_module(file, ph, m, err) { return 3; }
+    let audit = want_out && text.eq_str(mem.str_bytes(ph), "base");
+    if !verify_module(file, ph, m, audit, err) { return 3; }
     if want_out { out.extend_from_slice(txt.as_slice()); }
     return 0;
 }
@@ -235,15 +276,16 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         return finish_phase(file, "base", m, want_text, true, out, err);
     }
     let mut r: u64 = 1;
+    let mut kept = Kept.{ site: facts.NONE, sum: summary.none() };
     while r <= n {
         let last = r == n;
-        if expand_step(m, lim, r, last, show, out) { return 0; }
+        if expand_step(m, lim, r, last, show, out, &mut kept) { return 0; }
         after(m, r, SHOW_INLINE);
         let want_in = last && show == SHOW_INLINE && want_text;
         let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
         if rc_in != 0 { return rc_in; }
         if want_in { return 0; }
-        clean_step(m);
+        clean_step(m, lim, &kept, last);
         after(m, r, SHOW_CLEAN);
         let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
         if rc_cl != 0 { return rc_cl; }
@@ -257,7 +299,7 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
     return 0;
 }
 
-fn faults(m: model.Module, lines: bool) -> read.Loaded {
+fn faults(m: model.Module, lines: bool, audit: bool) -> read.Loaded {
     let nb = m.blk_tkind.len();
     let mut ld = read.Loaded.{
         errs: errs.Errs.new(),
@@ -274,7 +316,19 @@ fn faults(m: model.Module, lines: bool) -> read.Loaded {
     if lines { fn_lines(&mut ld); }
     verify.verify(&mut ld);
     if ld.ok() && ld.m.level != model.LEVEL_OPT { load.audit_loaded(&mut ld); }
+    if ld.ok() && audit && ld.m.level == model.LEVEL_OPT { refused_rows(&mut ld); }
     return ld;
+}
+
+fn refused_rows(ld: &mut read.Loaded) {
+    let v = late.audit(&ld.m, false);
+    for k in 0..v.bad.inst.len() {
+        if ld.errs.full() { break; }
+        let mut msg = vec.Vec.from_slice(mem.str_bytes("bounds audit: "));
+        let row = baudit.format_unguarded(&ld.m, &v.bad, k);
+        msg.extend_from_slice(row.as_slice());
+        ld.errs.add(errs.K_VERIFY, 1, 0, msg.as_slice());
+    }
 }
 
 fn fn_lines(ld: &mut read.Loaded) {
@@ -293,11 +347,11 @@ fn fn_lines(ld: &mut read.Loaded) {
     }
 }
 
-fn verify_module(file: &string.String, ph: &str, m: &mut model.Module, err: &mut vec.Vec<u8>) -> bool {
-    let mut ld = faults(mem.replace(m, model.Module.new()), false);
+fn verify_module(file: &string.String, ph: &str, m: &mut model.Module, audit: bool, err: &mut vec.Vec<u8>) -> bool {
+    let mut ld = faults(mem.replace(m, model.Module.new()), false, audit);
     let ok = ld.ok();
     if !ok {
-        ld = faults(mem.replace(&mut ld.m, model.Module.new()), true);
+        ld = faults(mem.replace(&mut ld.m, model.Module.new()), true, audit);
         for j in 0..ld.errs.len() {
             err.extend_from_slice(file.as_bytes());
             err.extend_from_slice(mem.str_bytes(": internal error: "));
@@ -315,17 +369,4 @@ fn verify_module(file: &string.String, ph: &str, m: &mut model.Module, err: &mut
     }
     *m = mem.replace(&mut ld.m, model.Module.new());
     return ok;
-}
-
-// `NAME=N` into lim.
-fn set_limit(lim: &mut decide.Limits, b: &[u8]) -> bool {
-    for i in 0..b.len() {
-        if b[i] != 61 { continue; }
-        let v = text.string_of(&b[i + 1..b.len()]);
-        return match num.parse_u64(v.as_str()) {
-            Option.Some(x) => lim.set(&b[0..i], x),
-            Option.None => false,
-        };
-    }
-    return false;
 }

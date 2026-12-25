@@ -1,0 +1,53 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+struct Grid { cells: vec.Vec<u8>, w: usize, h: usize }
+
+impl Grid {
+    fn at(&self, x: usize, y: usize) -> u8 { return self.cells[y * self.w + x]; }
+    fn set(&mut self, x: usize, y: usize, v: u8) {
+        let w = self.w;
+        self.cells[y * w + x] = v;
+    }
+}
+
+fn step(a: &Grid, b: &mut Grid) {
+    for y in 1..a.h - 1 {
+        for x in 1..a.w - 1 {
+            let n = a.at(x - 1, y - 1) + a.at(x, y - 1) + a.at(x + 1, y - 1) + a.at(x - 1, y) + a.at(x + 1, y) + a.at(x - 1, y + 1) + a.at(x, y + 1) + a.at(x + 1, y + 1);
+            b.set(x, y, if n == 3 || (n == 2 && a.at(x, y) == 1) then 1 else 0);
+        }
+    }
+}
+
+fn main() -> i32 {
+    let w: usize = 128;
+    let mut a = Grid.{ cells: vec.Vec::<u8>.new(), w: w, h: w };
+    let mut b = Grid.{ cells: vec.Vec::<u8>.zeroed(w * w), w: w, h: w };
+    let mut s: u64 = 88172645463325252;
+    for i in 0..w * w {
+        s = next(s);
+        a.cells.push(((s >> 40) & 1) as% u8);
+    }
+    for r in 0..reps(300) {
+        step(&a, &mut b);
+        step(&b, &mut a);
+    }
+    let mut h: u64 = 0;
+    for i in 0..w * w { h = h *% 31 +% (a.cells[i] as u64); }
+    io.print(f"{h}\n");
+    return 0;
+}

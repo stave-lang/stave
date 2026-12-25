@@ -258,14 +258,11 @@ test fn the_opt_table_keeps_the_closed_size_rules() {
         }
     }
     debug.assert(call, "a row for call");
-    let mut inlined: u32 = 0;
     for k in 0..known_items.KNOWN_N {
         if known_items.KNOWN_INLINE[k] {
-            inlined += 1;
             debug.assert(!known_items.KNOWN_REPORT[k] && known_items.KNOWN_ABI_RET[k] == known_items.ITY_NONE, "an inlined known item has no report and no ABI");
         }
     }
-    debug.assert(inlined >= 1, "set_user_site is inlined");
 }
 
 test fn an_intrinsic_is_built_for_the_header_target() {

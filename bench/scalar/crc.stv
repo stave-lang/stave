@@ -1,0 +1,45 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn table() -> [u32; 256] {
+    let mut t: [u32; 256] = [0; 256];
+    for i in 0..256usize {
+        let mut c: u32 = i as% u32;
+        for k in 0..8u32 { c = if (c & 1) != 0 then (c >> 1) ^ 0xEDB88320 else c >> 1; }
+        t[i] = c;
+    }
+    return t;
+}
+
+fn run(t: &[u32; 256], xs: &[u8]) -> u32 {
+    let mut c: u32 = 0xffff_ffff;
+    for i in 0..xs.len() { c = t[((c ^ (xs[i] as u32)) & 255) as usize] ^ (c >> 8); }
+    return ~c;
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..65536usize {
+        s = next(s);
+        xs.push((s >> 40) as% u8);
+    }
+    let t = table();
+    let mut h: u64 = 0;
+    for r in 0..reps(1000) { h = h *% 31 +% (run(&t, xs.as_slice()) as u64); }
+    io.print(f"{h}\n");
+    return 0;
+}

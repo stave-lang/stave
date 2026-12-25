@@ -115,7 +115,7 @@ test fn every_callee_and_caller_verdict() {
     let ld = load.load(verdict_module("x86_64-linux-v2").as_slice());
     debug.assert(ld.ok(), "loads");
     let out = decide.inline_dump(&ld.m, &decide.Limits.table());
-    let want = "round 1\nfn @0 size 0 closed 0 slots 0 level 0\nfn @1 size 1 closed 1 slots 0 level 0\nfn @3 size 0 closed 0 slots 0 level 0\nfn @4 size 0 closed 0 slots 0 level 0\nfn @5 size 3 closed 3 slots 0 level 0\nfn @6 size 2 closed 2 slots 0 level 0\nfn @7 size 0 closed 0 slots 0 level 0\nfn @8 size 3 closed 0 slots 0 level 1\nsite @8 b0 0 @7 0 inline\nfn @9 size 24 closed 17 slots 0 level 1\nsite @9 b0 0 @3 0 inline\nsite @9 b0 1 @0 0 inline\nsite @9 b0 2 @1 1 noret\nsite @9 b0 3 @2 - nobody\nsite @9 b0 4 @4 0 known\nsite @9 b0 5 @5 3 indirect\nsite @9 b0 6 @6 2 inline\nsite @9 b0 7 @7 0 features\nfn @10 size 4 closed 4 slots 0 level 1\nsite @10 b0 0 @0 0 altstack\n";
+    let want = "round 1\nfn @0 size 0 closed 0 slots 0 level 0\nfn @1 size 1 closed 1 slots 0 level 0\nfn @3 size 0 closed 0 slots 0 level 0\nfn @4 size 0 closed 0 slots 0 level 0\nfn @5 size 3 closed 3 slots 0 level 0\nfn @6 size 2 closed 2 slots 0 level 0\nfn @7 size 0 closed 0 slots 0 level 0\nfn @8 size 3 closed 0 slots 0 level 1\nsite @8 b0 0 @7 0 inline\nfn @9 size 24 closed 17 slots 0 level 1\nsite @9 b0 0 @3 0 site\nsite @9 b0 1 @0 0 inline\nsite @9 b0 2 @1 1 noret\nsite @9 b0 3 @2 - nobody\nsite @9 b0 4 @4 0 known\nsite @9 b0 5 @5 3 indirect\nsite @9 b0 6 @6 2 inline\nsite @9 b0 7 @7 0 features\nfn @10 size 4 closed 4 slots 0 level 1\nsite @10 b0 0 @0 0 altstack\n";
     debug.assert(out.as_slice().eq(mem.str_bytes(want)), "the dump");
     let l3 = load.load(verdict_module("x86_64-linux-v3").as_slice());
     debug.assert(l3.ok(), "loads on v3");

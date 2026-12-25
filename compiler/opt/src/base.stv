@@ -119,8 +119,7 @@ fn int_const(sh: &model.Module, m: &model.Module, f: usize, x: usize) -> (bool, 
     return (true, sh.wide.hi.as_slice()[w], sh.wide.lo.as_slice()[w]);
 }
 
-// Interns `ptr const T` and `ptr mut T` for the element T of every slice type, in type order.
-fn elem_pointers(m: &mut model.Module) {
+pub fn elem_pointers(m: &mut model.Module) {
     let n = m.types.len();
     for t in 0..n {
         let id = t as% u32;

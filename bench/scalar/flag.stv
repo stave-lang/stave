@@ -1,0 +1,38 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(xs: &mut [u32], k: u32, add: bool, lim: &[u32; 4]) -> u32 {
+    let mut c: u32 = 0;
+    for i in 0..xs.len() {
+        if add { xs[i] = xs[i] +% k; } else { xs[i] = xs[i] ^ k; }
+        if xs[i] > lim[2] { c = c + 1; }
+    }
+    return c;
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<u32>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..8192usize {
+        s = next(s);
+        xs.push((s >> 32) as% u32);
+    }
+    let lim: [u32; 4] = [1, 2, 3000000000, 4];
+    let mut h: u64 = 0;
+    for r in 0..reps(6000) { h = h *% 31 +% (run(xs.as_mut_slice(), r *% 77, (r & 1) == 0, &lim) as u64); }
+    io.print(f"{h}\n");
+    return 0;
+}

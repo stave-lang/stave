@@ -51,6 +51,42 @@ pub struct Limits {
     pub if_plain: u32,
     pub if_select: u32,
     pub cheap: u32,
+    pub mem: u32,
+    pub scalar: u32,
+    pub loops: u32,
+    pub site: u32,
+    pub late: u32,
+    pub strict: u32,
+    pub unroll_trip: u32,
+    pub unroll_weight: u32,
+    pub unswitch: u32,
+    pub thread_weight: u32,
+    pub slot_discount: u32,
+    pub const_discount: u32,
+}
+
+impl Limits {
+    fn switches(&self) -> [(&'static str, u32, u32); 6] {
+        [
+            ("mem", self.mem, 2),
+            ("scalar", self.scalar, 1),
+            ("loops", self.loops, 1),
+            ("site", self.site, 1),
+            ("late", self.late, 1),
+            ("strict", self.strict, 1),
+        ]
+    }
+
+    fn sizes(&self) -> [(&'static str, u32); 6] {
+        [
+            ("unroll_trip", self.unroll_trip),
+            ("unroll_weight", self.unroll_weight),
+            ("unswitch", self.unswitch),
+            ("thread_weight", self.thread_weight),
+            ("slot_discount", self.slot_discount),
+            ("const_discount", self.const_discount),
+        ]
+    }
 }
 
 #[derive(Deserialize)]
@@ -106,6 +142,11 @@ pub fn parse(text: &str) -> Result<Table, String> {
     }
     if raw.limits.loop_scale == 0 {
         return Err(format!("{TABLE}: limits.loop_scale must be at least 1"));
+    }
+    for (name, value, most) in raw.limits.switches() {
+        if value > most {
+            return Err(format!("{TABLE}: limits.{name} must be at most {most}"));
+        }
     }
     let t = &raw.term;
     let term = [t.br, t.cbr, t.switch, t.ret, t.unreachable];
@@ -169,6 +210,9 @@ pub fn emit_stave(t: &Table) -> String {
     let _ = writeln!(o, "pub const OPT_IF_PLAIN: u32 = {};", l.if_plain);
     let _ = writeln!(o, "pub const OPT_IF_SELECT: u32 = {};", l.if_select);
     let _ = writeln!(o, "pub const OPT_CHEAP: u32 = {};", l.cheap);
+    for (name, value) in l.switches().iter().map(|x| (x.0, x.1)).chain(l.sizes()) {
+        let _ = writeln!(o, "pub const OPT_{}: u32 = {value};", name.to_ascii_uppercase());
+    }
     o += "\n";
     for (name, w) in TERMS.iter().zip(t.term) {
         let _ = writeln!(o, "pub const OPT_TERM_{}: u32 = {w};", name.to_ascii_uppercase());
@@ -237,6 +281,18 @@ if_arm = 3
 if_plain = 0
 if_select = 1
 cheap = 2
+mem = 1
+scalar = 1
+loops = 1
+site = 1
+late = 1
+strict = 0
+unroll_trip = 8
+unroll_weight = 64
+unswitch = 40
+thread_weight = 6
+slot_discount = 0
+const_discount = 0
 
 [term]
 br = 0
@@ -279,6 +335,8 @@ fold = "no"
         let bad = |from: &str, to: &str| parse(&SMALL.replacen(from, to, 1)).unwrap_err();
         assert!(bad("rounds = 1", "rounds = 0").contains("rounds"));
         assert!(bad("loop_scale = 2", "loop_scale = 0").contains("loop_scale"));
+        assert!(bad("mem = 1", "mem = 3").contains("limits.mem must be at most 2"));
+        assert!(bad("strict = 0", "strict = 2").contains("limits.strict must be at most 1"));
         assert!(bad("removable = \"float\"", "removable = \"maybe\"").contains("removable `maybe`"));
         assert!(bad("fold = \"int\"", "fold = \"float\"").contains("fold `float`"));
         assert!(bad("name = \"add\"", "name = \"intrinsic.x\"").contains("family `intrinsic.*`"));

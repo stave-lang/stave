@@ -3,17 +3,25 @@ import clean;
 import decide;
 import expand;
 import facts;
+import late;
+import phase;
+import phases;
+import sites;
+import summary;
+import wides;
 import ir.canon;
 import ir.model;
+import prims.col;
+import prims.ragged;
+import std.core;
+import std.idx;
+import std.mem;
+import std.time;
+import std.vec;
 
 pub fn run(m: &mut model.Module, lim: &decide.Limits) {
     let p = plan(&*m, lim);
-    let mut n: usize = 0;
-    let w = p.weights();
-    for f in 0..w.len() {
-        n = n + w.as_slice()[f] as usize;
-    }
-    run_in(m, &p, model.run_count(n));
+    run_in(m, &p, p.runs(), lim);
 }
 
 pub fn plan(m: &model.Module, lim: &decide.Limits) -> expand.Plan {
@@ -22,13 +30,132 @@ pub fn plan(m: &model.Module, lim: &decide.Limits) -> expand.Plan {
     return expand.plan(m, &fx, &d);
 }
 
-pub fn run_in(m: &mut model.Module, p: &expand.Plan, n: usize) {
+pub fn run_in(m: &mut model.Module, p: &expand.Plan, n: usize, lim: &decide.Limits) {
+    let none = vec.Vec::<bool>.new();
+    let _ = whole::<phases.Nothing>(m, p, n, lim, none.as_slice(), false, &phases.Nothing.{});
+}
+
+pub fn tidy(m: &mut model.Module, site: u32, n: usize, lim: &decide.Limits, sum: &summary.Sums, last: bool) {
+    let mut p = expand.Plan.none();
+    p.site = site;
+    let none = vec.Vec::<bool>.new();
+    let cuts = m.fn_runs(n);
+    let on = last && phase.on(&*m);
+    let parts = bodies::<phases.Nothing>(m, &p, cuts.as_slice(), lim, sum, on, none.as_slice(), &phases.Nothing.{});
+    m.put_bodies(parts);
+}
+
+fn bodies<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, p: &expand.Plan, cuts: &[usize], lim: &decide.Limits, sum: &summary.Sums, on: bool, off: &[bool], extra: &T) -> vec.Vec<model.Module> {
+    if on { phases.types(m); }
+    let cl = clean.classes(&*m);
+    let at = sites.build(m, p, &cl);
+    if at.site != idx.NONE { p.mark(m); }
+    let ix = wides.index(&m.wide);
+    let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: sum, sites: &at, lim: lim, off: off }, on: on, extra: extra };
+    let outs = clean.over::<phase.Work, phases.Phases<T>>(&*m, p, &cl, &ix, cuts, &clean.WAKES, &ph);
+    let (parts, _) = clean.commit(m, outs);
+    return parts;
+}
+
+fn whole<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, p: &expand.Plan, n: usize, lim: &decide.Limits, off: &[bool], keep: bool, extra: &T) -> model.Module {
     let w = p.weights();
     let cuts = model.cuts_by(w.as_slice(), n);
-    let (parts, _) = clean.over(m, p, cuts.as_slice(), &clean.WAKES);
-    let mut bodies = parts;
-    m.take_bodies(&mut model.Module.new());
-    base.over(m, bodies.as_mut_slice());
-    canon.settle(m, bodies);
+    let on = phase.on(&*m);
+    let sum = if on then summary.build(&*m) else summary.none();
+    let mut was = model.Module.new();
+    if keep { copy_tables(&*m, &mut was); }
+    let mut parts = bodies::<T>(m, p, cuts.as_slice(), lim, &sum, on, off, extra);
+    if keep {
+        m.take_bodies(&mut was);
+    } else {
+        let mut gone = model.Module.new();
+        m.take_bodies(&mut gone);
+    }
+    base.over(m, parts.as_mut_slice());
+    canon.settle(m, parts);
     m.level = model.LEVEL_OPT;
+    return was;
+}
+
+fn planned<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, lim: &decide.Limits, off: &[bool], keep: bool, extra: &T) -> model.Module {
+    let p = plan(&*m, lim);
+    return whole::<T>(m, &p, p.runs(), lim, off, keep, extra);
+}
+
+fn same_rows<T: Copy>(r: &ragged.Ragged<T>) -> ragged.Ragged<T> {
+    let mut o = ragged.Ragged::<T>.new();
+    o.append_rows(&r.offsets()[1..r.offsets().len()], r.data());
+    return o;
+}
+
+fn copy_tables(m: &model.Module, o: &mut model.Module) {
+    o.level = m.level;
+    o.types = m.types.cloned();
+    o.decl_id = vec.Vec.from_slice(m.decl_id.as_slice());
+    o.decl_kind = vec.Vec.from_slice(m.decl_kind.as_slice());
+    o.decl_path = same_rows(&m.decl_path);
+    o.shape_ty = vec.Vec.from_slice(m.shape_ty.as_slice());
+    o.shape_kind = vec.Vec.from_slice(m.shape_kind.as_slice());
+    o.shape_vars = same_rows(&m.shape_vars);
+    o.var_fields = same_rows(&m.var_fields);
+    o.st_ty = vec.Vec.from_slice(m.st_ty.as_slice());
+    o.fn_targ = same_rows(&m.fn_targ);
+    o.fn_params = same_rows(&m.fn_params);
+    o.fn_ret = vec.Vec.from_slice(m.fn_ret.as_slice());
+    o.intr = same_rows(&m.intr);
+}
+
+fn put_back(m: &mut model.Module, was: model.Module) {
+    let mut o = was;
+    m.take_bodies(&mut o);
+    m.level = o.level;
+    mem.swap(&mut m.types, &mut o.types);
+    mem.swap(&mut m.decl_id, &mut o.decl_id);
+    mem.swap(&mut m.decl_kind, &mut o.decl_kind);
+    mem.swap(&mut m.decl_path, &mut o.decl_path);
+    mem.swap(&mut m.shape_ty, &mut o.shape_ty);
+    mem.swap(&mut m.shape_kind, &mut o.shape_kind);
+    mem.swap(&mut m.shape_vars, &mut o.shape_vars);
+    mem.swap(&mut m.var_fields, &mut o.var_fields);
+    mem.swap(&mut m.st_ty, &mut o.st_ty);
+    mem.swap(&mut m.fn_targ, &mut o.fn_targ);
+    mem.swap(&mut m.fn_params, &mut o.fn_params);
+    mem.swap(&mut m.fn_ret, &mut o.fn_ret);
+    mem.swap(&mut m.intr, &mut o.intr);
+}
+
+pub struct Done {
+    pub v: late.Verdict,
+    pub sound: bool,
+    pub again: u32,
+    pub again_ns: u64,
+}
+
+pub fn release<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, lim: &decide.Limits, extra: &T, sound: fn(&mut model.Module) -> bool) -> Done {
+    let retry = lim.hard == 0 && phase.on(&*m);
+    let mut off = vec.Vec::<bool>.new();
+    let mut d = Done.{ v: late.Verdict.none(), sound: true, again: 0, again_ns: 0 };
+    let mut t0: u64 = 0;
+    for tries in 0..3u32 {
+        let last = !retry || tries == 2;
+        let was = planned::<T>(m, lim, off.as_slice(), !last, extra);
+        if lim.hard > 0 && !sound(m) {
+            d.sound = false;
+            return d;
+        }
+        d.v = late.audit(&*m, lim.late > 0);
+        if d.v.ok() || last { break; }
+        put_back(m, was);
+        if tries == 0 { t0 = time.now_ns(); }
+        off = col.filled(m.fns(), tries > 0);
+        for k in 0..d.v.bad.func.len() {
+            off.as_mut_slice()[d.v.bad.func.as_slice()[k] as usize] = true;
+        }
+        d.again = 0;
+        for f in 0..off.len() {
+            if off.as_slice()[f] { d.again = d.again + 1; }
+        }
+    }
+    if d.again > 0 { d.again_ns = time.now_ns() - t0; }
+    return d;
 }

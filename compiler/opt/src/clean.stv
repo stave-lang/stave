@@ -21,6 +21,7 @@ import ir.grammar;
 import ir.model;
 import ir.vtypes;
 import prims.col;
+import std.core;
 import std.debug;
 import std.idx;
 import std.mem;
@@ -96,15 +97,12 @@ fn id_flags(op: u16) -> u8 {
     return 0;
 }
 
-// K2 per op: its `removable` class (a `lanes` row resolved to yes or no) and its `fold` class, by
-// terminal id and by row of the module's intrinsic table.
-struct Classes {
+pub struct Classes {
     rm: vec.Vec<u8>,
     fold: vec.Vec<u8>,
     intr_rm: vec.Vec<u8>,
     intr_fold: vec.Vec<u8>,
-    // the op's weight by terminal id (C3b; an op without a row weighs NONE)
-    w: vec.Vec<u32>,
+    pub w: vec.Vec<u32>,
     c2: vec.Vec<bool>,
     intr_c2: vec.Vec<bool>,
 }
@@ -132,7 +130,7 @@ fn row_fold(r: u32) -> u8 {
     return fd[r as usize];
 }
 
-fn classes(m: &model.Module) -> Classes {
+pub fn classes(m: &model.Module) -> Classes {
     let g = grammar.Grammar.new();
     let mut c = Classes.{ rm: vec.Vec::<u8>.new(), fold: vec.Vec::<u8>.new(), intr_rm: vec.Vec::<u8>.new(), intr_fold: vec.Vec::<u8>.new(), w: vec.Vec::<u32>.new(), c2: vec.Vec::<bool>.new(), intr_c2: vec.Vec::<bool>.new() };
     for t in 0..g.nterm() {
@@ -163,7 +161,7 @@ impl Classes {
         return if (op as usize) < ops.len() then ops[op as usize] else 0u8;
     }
 
-    fn removable_of(&self, op: u16, intr: u32) -> u8 {
+    pub fn removable_of(&self, op: u16, intr: u32) -> u8 {
         return Classes.of(op, intr, self.rm.as_slice(), self.intr_rm.as_slice());
     }
 
@@ -172,57 +170,48 @@ impl Classes {
         return (op as usize) < self.c2.len() && self.c2.as_slice()[op as usize];
     }
 
-    fn fold_of(&self, op: u16, intr: u32) -> u8 {
+    pub fn fold_of(&self, op: u16, intr: u32) -> u8 {
         return Classes.of(op, intr, self.fold.as_slice(), self.intr_fold.as_slice());
     }
 }
 
-// One body under clean-up.
-view struct Body {
-    // operand rows: kind and id (a value of the fn, a row of `ck`/`cb`, or the model's id)
-    ok: vec.Vec<u8>,
-    oi: vec.Vec<u32>,
-    // the constant pool: the fn's, then the fold results (an int's bits are its wide-int row)
-    ck: vec.Vec<u8>,
-    cb: vec.Vec<u64>,
-    // instructions: as the model, their operands rows `i_lo .. i_lo + i_n`; `i_live` false once
-    // deleted
-    i_op: vec.Vec<u16>,
-    i_intr: vec.Vec<u32>,
-    i_ty: vec.Vec<u32>,
-    i_res: vec.Vec<u32>,
-    i_lo: vec.Vec<u32>,
-    i_n: vec.Vec<u32>,
-    i_site: vec.Vec<u32>,
-    i_live: vec.Vec<bool>,
-    // blocks: params `pv[p_lo ..]`, instructions `il[l_lo ..]`, terminator kind, its tested or
-    // returned operand row (NONE: none), targets `g_lo .. g_lo + g_n`; `live` false once deleted
-    p_lo: vec.Vec<u32>,
-    p_n: vec.Vec<u32>,
-    pv: vec.Vec<u32>,
-    l_lo: vec.Vec<u32>,
-    l_n: vec.Vec<u32>,
-    il: vec.Vec<u32>,
-    tk: vec.Vec<u8>,
-    top: vec.Vec<u32>,
-    g_lo: vec.Vec<u32>,
-    g_n: vec.Vec<u32>,
-    live: vec.Vec<bool>,
-    // targets: block, argument rows, the switch case's wide-int row (NONE: none)
-    t_blk: vec.Vec<u32>,
-    t_lo: vec.Vec<u32>,
-    t_n: vec.Vec<u32>,
-    t_case: vec.Vec<u32>,
-    // per value: the operand that replaces it (`rk` NO_REP: none)
-    rk: vec.Vec<u8>,
-    ri: vec.Vec<u32>,
-    ty: vec.Vec<u32>,
+pub view struct Body {
+    pub ok: vec.Vec<u8>,
+    pub oi: vec.Vec<u32>,
+    pub ck: vec.Vec<u8>,
+    pub cb: vec.Vec<u64>,
+    pub i_op: vec.Vec<u16>,
+    pub i_intr: vec.Vec<u32>,
+    pub i_ty: vec.Vec<u32>,
+    pub i_res: vec.Vec<u32>,
+    pub i_lo: vec.Vec<u32>,
+    pub i_n: vec.Vec<u32>,
+    pub i_site: vec.Vec<u32>,
+    pub i_live: vec.Vec<bool>,
+    pub p_lo: vec.Vec<u32>,
+    pub p_n: vec.Vec<u32>,
+    pub pv: vec.Vec<u32>,
+    pub l_lo: vec.Vec<u32>,
+    pub l_n: vec.Vec<u32>,
+    pub il: vec.Vec<u32>,
+    pub tk: vec.Vec<u8>,
+    pub top: vec.Vec<u32>,
+    pub g_lo: vec.Vec<u32>,
+    pub g_n: vec.Vec<u32>,
+    pub live: vec.Vec<bool>,
+    pub t_blk: vec.Vec<u32>,
+    pub t_lo: vec.Vec<u32>,
+    pub t_n: vec.Vec<u32>,
+    pub t_case: vec.Vec<u32>,
+    pub rk: vec.Vec<u8>,
+    pub ri: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
     stale: bool,
-    has_not: bool,
+    pub has_not: bool,
     again: vec.Vec<bool>,
-    edges_ok: bool,
-    e_off: vec.Vec<u32>,
-    e_rows: vec.Vec<u32>,
+    pub edges_ok: bool,
+    pub e_off: vec.Vec<u32>,
+    pub e_rows: vec.Vec<u32>,
     s_uses: vec.Vec<u32>,
     s_def: vec.Vec<u32>,
     s_blk: vec.Vec<u32>,
@@ -234,11 +223,10 @@ view struct Body {
     vnum: vec.Vec<u32>,
     cnum: vec.Vec<u32>,
     consts: canon.Consts,
-    // the wide-int rows of the run that cleans the body
-    w: &mut wides.Pool,
+    pub w: &mut wides.Pool,
 }
 
-fn body_new(w: &mut wides.Pool) -> Body from w {
+pub fn body_new(w: &mut wides.Pool) -> Body from w {
     return Body.{
         ok: vec.Vec::<u8>.new(),
         oi: vec.Vec::<u32>.new(),
@@ -401,7 +389,7 @@ fn evaluate(m: &model.Module, op: u16, ty: u32, a: arith.I128, b: arith.I128, n:
 }
 
 impl Body {
-    fn take(&mut self, m: &model.Module, lo: &model.Mark, hi: &model.Mark) {
+    pub fn take(&mut self, m: &model.Module, lo: &model.Mark, hi: &model.Mark) {
         let (x0, x1) = (lo.n[model.G_OPND], hi.n[model.G_OPND]);
         refresh(&mut self.ok, &m.opnd_kind.as_slice()[x0..x1]);
         refresh(&mut self.oi, &m.opnd_id.as_slice()[x0..x1]);
@@ -459,13 +447,11 @@ impl Body {
         }
     }
 
-    // The type of value v.
-    fn vty(&self, v: u32) -> u32 {
+    pub fn vty(&self, v: u32) -> u32 {
         return self.ty.as_slice()[v as usize];
     }
 
-    // A new value of type t, without a replacement.
-    fn new_value(&mut self, t: u32) -> u32 {
+    pub fn new_value(&mut self, t: u32) -> u32 {
         let v = col.ids(self.rk.len());
         self.rk.push(NO_REP);
         self.ri.push(0);
@@ -473,8 +459,7 @@ impl Body {
         return v;
     }
 
-    // A new operand row (k, i); returns it.
-    fn push_row(&mut self, k: u8, i: u32) -> u32 {
+    pub fn push_row(&mut self, k: u8, i: u32) -> u32 {
         let at = col.ids(self.ok.len());
         self.ok.push(k);
         self.oi.push(i);
@@ -498,9 +483,7 @@ impl Body {
         return i;
     }
 
-    // Operand (k, i) through the replacements, followed to their end. No chain is a cycle; one
-    // longer than the values is cut there.
-    fn resolve(&self, k: u8, i: u32) -> (u8, u32) {
+    pub fn resolve(&self, k: u8, i: u32) -> (u8, u32) {
         let mut rk = k;
         let mut ri = i;
         let mut steps: usize = 0;
@@ -529,32 +512,30 @@ impl Body {
         return changed;
     }
 
-    fn rewrite_all(&mut self) {
+    pub fn rewrite_all(&mut self) {
         let n = self.ok.len();
         let _ = self.rewrite(0, n);
         self.stale = false;
     }
 
-    fn replace(&mut self, v: u32, k: u8, i: u32) {
+    pub fn replace(&mut self, v: u32, k: u8, i: u32) {
         self.rk.as_mut_slice()[v as usize] = k;
         self.ri.as_mut_slice()[v as usize] = i;
         self.stale = true;
     }
 
-    fn is_int_const(&self, x: usize) -> bool {
+    pub fn is_int_const(&self, x: usize) -> bool {
         return self.ok.as_slice()[x] == model.O_CONST && self.ck.as_slice()[self.oi.as_slice()[x] as usize] == model.C_INT;
     }
 
-    // Operand row x as an int constant: (is one, hi, lo).
-    fn int_const(&self, m: &model.Module, x: usize) -> (bool, u64, u64) {
+    pub fn int_const(&self, m: &model.Module, x: usize) -> (bool, u64, u64) {
         if !self.is_int_const(x) { return (false, 0, 0); }
         let w = self.cb.as_slice()[self.oi.as_slice()[x] as usize] as% u32;
         let (hi, lo) = self.w.value(&m.wide, w);
         return (true, hi, lo);
     }
 
-    // The same operand (opt-passes.md section 0) in rows x and y.
-    fn same_operand(&self, x: usize, y: usize) -> bool {
+    pub fn same_operand(&self, x: usize, y: usize) -> bool {
         let k = self.ok.as_slice()[x];
         if k != self.ok.as_slice()[y] { return false; }
         let a = self.oi.as_slice()[x] as usize;
@@ -563,7 +544,7 @@ impl Body {
         return self.ck.as_slice()[a] == self.ck.as_slice()[b] && self.cb.as_slice()[a] == self.cb.as_slice()[b];
     }
 
-    fn edges_into(&mut self) {
+    pub fn edges_into(&mut self) {
         if self.edges_ok { return; }
         self.edges_ok = true;
         let nb = self.live.len();
@@ -624,8 +605,7 @@ impl Body {
         return changed;
     }
 
-    // Whether resolved operands (k, i) and (l, j) are the same operand (section 0).
-    fn same_ki(&self, k: u8, i: u32, l: u8, j: u32) -> bool {
+    pub fn same_ki(&self, k: u8, i: u32, l: u8, j: u32) -> bool {
         if k != l { return false; }
         if k != model.O_CONST { return i == j; }
         return self.ck.as_slice()[i as usize] == self.ck.as_slice()[j as usize] && self.cb.as_slice()[i as usize] == self.cb.as_slice()[j as usize];
@@ -869,8 +849,7 @@ impl Body {
         return (true, model.O_CONST, self.new_int(&*m, ix, v.hi, v.lo));
     }
 
-    // A new int constant (hi, lo) of the pool; returns its row.
-    fn new_int(&mut self, m: &model.Module, ix: &wides.Index, hi: u64, lo: u64) -> u32 {
+    pub fn new_int(&mut self, m: &model.Module, ix: &wides.Index, hi: u64, lo: u64) -> u32 {
         let w = self.w.intern(&m.wide, ix, hi, lo);
         let at = col.ids(self.ck.len());
         self.ck.push(model.C_INT);
@@ -1614,8 +1593,7 @@ impl Body {
         return changed;
     }
 
-    // C4: the blocks not reachable from b0 go.
-    fn drop_unreachable(&mut self) -> bool {
+    pub fn drop_unreachable(&mut self) -> bool {
         let nb = self.live.len();
         let mut seen = mem.replace(&mut self.s_seen, vec.Vec::<bool>.new());
         let mut work = mem.replace(&mut self.s_list, vec.Vec::<u32>.new());
@@ -1693,8 +1671,7 @@ impl Body {
         return changed;
     }
 
-    // Whether instruction i may go when its result is not live (K2).
-    fn removable(&self, m: &model.Module, cl: &Classes, i: usize) -> bool {
+    pub fn removable(&self, m: &model.Module, cl: &Classes, i: usize) -> bool {
         let r = cl.removable_of(self.i_op.as_slice()[i], self.i_intr.as_slice()[i]);
         if r == opt_table.REMOVABLE_YES { return true; }
         if r == opt_table.REMOVABLE_FLOAT { return vtypes.classify(m, self.i_ty.as_slice()[i]).k == vtypes.K_FLOAT; }
@@ -1837,7 +1814,7 @@ impl Body {
         return changed;
     }
 
-    fn put(&mut self, m: &mut model.Module) {
+    pub fn put(&mut self, m: &mut model.Module) {
         let at = m.mark();
         let nb = self.live.len();
         col.refill(&mut self.bnum, nb, NONE);
@@ -1964,7 +1941,7 @@ impl Body {
         }
     }
 
-    fn rounds(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index, wakes: &[u32]) -> u32 {
+    pub fn rounds(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index, wakes: &[u32]) -> u32 {
         let on = if self.live.len() == 1 then C2 | C2N | C3 | C6 else ALL;
         let mut due = on;
         let mut n: u32 = 0;
@@ -2010,18 +1987,36 @@ pub fn run_in(m: &mut model.Module, n: usize) -> u32 {
 
 pub fn run_with(m: &mut model.Module, n: usize, wakes: &[u32]) -> u32 {
     let cuts = m.fn_runs(n);
-    let (parts, most) = over(m, &expand.Plan.none(), cuts.as_slice(), wakes);
+    let outs = over::<(), Idle>(&*m, &expand.Plan.none(), &classes(&*m), &wides.index(&m.wide), cuts.as_slice(), wakes, &Idle.{});
+    let (parts, most) = commit(m, outs);
     m.put_bodies(parts);
     return most;
 }
 
-pub fn over(m: &mut model.Module, p: &expand.Plan, cuts: &[usize], wakes: &[u32]) -> (vec.Vec<model.Module>, u32) {
-    let cl = classes(&*m);
-    let ix = wides.index(&m.wide);
-    let mut outs = model.in_runs::<Cleaned, Cleaner>(&Cleaner.{ m: &*m, p: p, cl: &cl, ix: &ix, wakes: wakes }, cuts);
-    let mut parts = vec.Vec::<model.Module>.with_capacity(outs.len());
+pub trait BodyPhase<W> {
+    fn work(&self) -> W;
+    fn run(&self, b: &mut Body, m: &model.Module, f: u32, w: &mut W) -> bool;
+}
+
+pub struct Idle {}
+
+impl BodyPhase<()> for Idle {
+    fn work(&self) -> () {}
+
+    fn run(&self, _b: &mut Body, _m: &model.Module, _f: u32, _w: &mut ()) -> bool {
+        return false;
+    }
+}
+
+pub fn over<W, P: BodyPhase<W> + core.Sync + view>(m: &model.Module, p: &expand.Plan, cl: &Classes, ix: &wides.Index, cuts: &[usize], wakes: &[u32], ph: &P) -> vec.Vec<Cleaned> {
+    return model.in_runs::<Cleaned, Cleaner<W, P>>(&Cleaner::<W, P>.{ m: m, p: p, cl: cl, ix: ix, wakes: wakes, ph: ph }, cuts);
+}
+
+pub fn commit(m: &mut model.Module, outs: vec.Vec<Cleaned>) -> (vec.Vec<model.Module>, u32) {
+    let mut runs = outs;
+    let mut parts = vec.Vec::<model.Module>.with_capacity(runs.len());
     let mut most: u32 = 0;
-    for r in &mut outs {
+    for r in &mut runs {
         let mut o = mem.replace(&mut r.o, model.Module.new());
         r.w.commit(&mut m.wide, &mut o);
         parts.push(o);
@@ -2030,21 +2025,22 @@ pub fn over(m: &mut model.Module, p: &expand.Plan, cuts: &[usize], wakes: &[u32]
     return (parts, most);
 }
 
-struct Cleaned {
+pub struct Cleaned {
     o: model.Module,
     w: wides.Pool,
     most: u32,
 }
 
-view struct Cleaner {
+view struct Cleaner<W, P: view> {
     m: &model.Module,
     p: &expand.Plan,
     cl: &Classes,
     ix: &wides.Index,
     wakes: &[u32],
+    ph: &P,
 }
 
-impl Cleaner {
+impl<W, P: BodyPhase<W> + view> Cleaner<W, P> {
     fn settled(&self, f: usize) -> bool {
         let m = self.m;
         let nb = m.fn_blk_n.as_slice()[f];
@@ -2055,12 +2051,13 @@ impl Cleaner {
     }
 }
 
-impl model.BodyPass<Cleaned> for Cleaner {
+impl<W, P: BodyPhase<W> + view> model.BodyPass<Cleaned> for Cleaner<W, P> {
     fn run(&self, lo: usize, hi: usize) -> Cleaned {
         let m = self.m;
         let mut o = model.Module.new();
         let mut w = wides.pool(m.wide.hi.len());
         let mut most: u32 = 0;
+        let mut work = self.ph.work();
         {
             let mut b = body_new(&mut w);
             let mut x = expand.Writer.new();
@@ -2087,8 +2084,9 @@ impl model.BodyPass<Cleaned> for Cleaner {
                 }
                 let n = b.rounds(m, self.cl, self.ix, self.wakes);
                 if n > most { most = n; }
+                let changed = self.ph.run(&mut b, m, f as% u32, &mut work);
                 match &rows {
-                    Option.Some((lo, hi)) => { if n > 0 { b.put(&mut o); } else { o.add_rows(m, lo, hi); } }
+                    Option.Some((lo, hi)) => { if n > 0 || changed { b.put(&mut o); } else { o.add_rows(m, lo, hi); } }
                     Option.None => { b.put(&mut o); }
                 }
             }

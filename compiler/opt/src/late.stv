@@ -1,0 +1,33 @@
+import combine;
+import split;
+import ir.baudit;
+import ir.bsummary;
+import ir.known;
+import ir.model;
+import std.vec;
+
+pub struct Verdict {
+    pub bad: baudit.Unguardeds,
+    pub proofs: vec.Vec<u32>,
+}
+
+impl Verdict {
+    pub fn none() -> Verdict {
+        return Verdict.{ bad: baudit.unguardeds_new(), proofs: vec.Vec::<u32>.new() };
+    }
+
+    pub fn ok(&self) -> bool {
+        return self.bad.inst.len() == 0;
+    }
+}
+
+pub fn audit(m: &model.Module, _prove: bool) -> Verdict {
+    let pids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+    return Verdict.{ bad: baudit.unguarded(m, &cl), proofs: vec.Vec::<u32>.new() };
+}
+
+pub fn run(m: &mut model.Module, _v: &Verdict) {
+    split.run(m);
+    combine.run(m);
+}

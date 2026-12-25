@@ -1,0 +1,68 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(n: usize) -> (i32, u32) {
+    let mut p: [u8; 16] = [0; 16];
+    let mut q: [u8; 16] = [0; 16];
+    let mut c: [u8; 16] = [0; 16];
+    for i in 0..n { p[i] = i as% u8; }
+    let mut sum: i32 = 0;
+    let mut best: u32 = 0;
+    let mut r = n;
+    let mut odd = false;
+    loop {
+        while r != 1 {
+            c[r - 1] = r as% u8;
+            r = r - 1;
+        }
+        for i in 0..n { q[i] = p[i]; }
+        let mut flips: u32 = 0;
+        let mut k = q[0] as usize;
+        while k != 0 {
+            let mut i: usize = 0;
+            let mut j = k;
+            while i < j {
+                let t = q[i];
+                q[i] = q[j];
+                q[j] = t;
+                i = i + 1;
+                j = j - 1;
+            }
+            flips = flips + 1;
+            k = q[0] as usize;
+        }
+        if flips > best { best = flips; }
+        if odd { sum = sum - (flips as% i32); } else { sum = sum + (flips as% i32); }
+        loop {
+            if r == n { return (sum, best); }
+            let first = p[0];
+            for i in 0..r { p[i] = p[i + 1]; }
+            p[r] = first;
+            c[r] = c[r] - 1;
+            if c[r] > 0 { break; }
+            r = r + 1;
+        }
+        odd = !odd;
+    }
+}
+
+fn main() -> i32 {
+    let r = run(if env.count() > 1 then 6 else 9);
+    let a = r.0;
+    let b = r.1;
+    io.print(f"{a} {b}\n");
+    return 0;
+}

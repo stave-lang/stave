@@ -1,0 +1,138 @@
+import base;
+import clean;
+import loops;
+import mem;
+import phase;
+import scalars;
+import site;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.types as ty;
+import ir.vtypes;
+import prims.col;
+import std.vec;
+
+const GROW_PART: u32 = 4;
+const GROW_MORE: u32 = 200;
+
+pub struct Nothing {}
+
+impl clean.BodyPhase<phase.Work> for Nothing {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, _b: &mut clean.Body, _m: &model.Module, _f: u32, _w: &mut phase.Work) -> bool {
+        return false;
+    }
+}
+
+struct Seen {
+    ins: u32,
+    memory: bool,
+    tests: bool,
+    turns: bool,
+    site: bool,
+}
+
+fn seen(b: &clean.Body, cx: &phase.Cx) -> Seen {
+    let mut s = Seen.{ ins: 0, memory: false, tests: false, turns: false, site: false };
+    let ops = b.i_op.as_slice();
+    let il = b.il.as_slice();
+    for x in 0..b.live.len() {
+        if !b.live.as_slice()[x] { continue; }
+        let lo = b.l_lo.as_slice()[x] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x] as usize {
+            let i = il[j] as usize;
+            if !b.i_live.as_slice()[i] { continue; }
+            s.ins = s.ins + 1;
+            let op = ops[i];
+            if op == term.IR_T_KW_LOAD || op == term.IR_T_KW_SLOT { s.memory = true; }
+            if op == term.IR_T_KW_CALL && cx.sites.is_site(b, i) { s.site = true; }
+        }
+        let k = b.tk.as_slice()[x];
+        if k == model.TM_CBR || k == model.TM_SWITCH { s.tests = true; }
+        let glo = b.g_lo.as_slice()[x] as usize;
+        for g in glo..glo + b.g_n.as_slice()[x] as usize {
+            if b.t_blk.as_slice()[g] as usize <= x { s.turns = true; }
+        }
+    }
+    return s;
+}
+
+pub view struct Phases<T: view> {
+    pub cx: phase.Cx,
+    pub on: bool,
+    pub extra: &T,
+}
+
+impl<T: clean.BodyPhase<phase.Work> + view> Phases<T> {
+    fn tidy(&self, b: &mut clean.Body, m: &model.Module) {
+        let _ = b.rounds(m, self.cx.cl, self.cx.ix, &clean.WAKES);
+    }
+
+    fn values(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work, s: &Seen, again: bool) -> bool {
+        let mut changed = false;
+        if self.cx.lim.mem > 0 && s.memory && mem.run(b, &self.cx, f, w, again) {
+            self.tidy(b, m);
+            changed = true;
+        }
+        if self.cx.lim.scalars > 0 && s.tests && scalars.run(b, &self.cx, f, w, again) {
+            self.tidy(b, m);
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn all(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work, s: &Seen) -> bool {
+        w.grow_left = s.ins / GROW_PART + GROW_MORE;
+        let mut changed = self.values(b, m, f, w, s, false);
+        if self.cx.lim.loops > 0 && s.turns && loops.run(b, &self.cx, f, w, false) {
+            self.tidy(b, m);
+            let _ = self.values(b, m, f, w, s, true);
+            changed = true;
+        }
+        if self.cx.lim.site > 0 && s.site && site.run(b, &self.cx, f, w, false) { changed = true; }
+        return self.extra.run(b, m, f, w) || changed;
+    }
+}
+
+impl<T: clean.BodyPhase<phase.Work> + view> clean.BodyPhase<phase.Work> for Phases<T> {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work) -> bool {
+        let s = seen(&*b, &self.cx);
+        let off = (f as usize) < self.cx.off.len() && self.cx.off[f as usize];
+        let changed = self.on && !off && self.all(b, m, f, w, &s);
+        let more = s.site && self.cx.sites.expand(b);
+        return more || changed;
+    }
+}
+
+pub fn types(m: &mut model.Module) {
+    base.elem_pointers(m);
+    let n = m.types.len();
+    let mut whole = col.filled(n, false);
+    for v in 0..m.val_ty.len() {
+        whole.as_mut_slice()[m.val_ty.as_slice()[v] as usize] = true;
+    }
+    let shape_of = vtypes.shape_rows(&*m);
+    let mut parts = vec.Vec::<u32>.new();
+    for k in 0..n {
+        if !whole.as_slice()[k] { continue; }
+        let t = k as% u32;
+        let tag = m.types.tag_of(t);
+        parts.clear();
+        if tag == ty.TK_ARRAY {
+            parts.push(m.types.a_of(t));
+        } else if !vtypes.record_fields(m, shape_of.as_slice(), t, &mut parts) {
+            continue;
+        }
+        for j in 0..parts.len() {
+            let _ = m.types.mk_ptr(false, parts.as_slice()[j]);
+            let _ = m.types.mk_ptr(true, parts.as_slice()[j]);
+        }
+    }
+}

@@ -1186,12 +1186,14 @@ fn lower_and_emit(
     let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
     let mut half_hint = vec.Vec::<u8>.new();
     let t_opt = time.now_ns();
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
+    let mut again = ir_cmd.Again.{ fns: 0, ns: 0 };
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, fn(f: &string.String, m: &mut model.Module, want: bool, o: &mut vec.Vec<u8>, e: &mut vec.Vec<u8>) -> i32 { return ir_cmd.full_pass(f, m, want, o, e, &mut again); }, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
     }
     stats.add_timed(dump_stats.S_OPT, time.now_ns() - t_opt, module.fns() as u64);
+    if again.fns > 0 { stats.add_timed(dump_stats.S_AGAIN, again.ns, again.fns); }
     if !cli.is_build && !cli.tests { return; }
     let is_wasm = bytes.is_wasm_target(target_row);
     let is_gpu = bytes.is_gpu_target(target_row);

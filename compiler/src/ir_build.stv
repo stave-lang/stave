@@ -32,6 +32,9 @@ import obj.image;
 import obj.relobj;
 import obj.shim_embed;
 import obj.stub;
+import opt.decide;
+import opt.late;
+import opt.phase;
 import prims.col;
 import prims.ragged;
 import std.env;
@@ -201,11 +204,29 @@ pub fn check_audit(m: &model.Module, stage: &str, err: &mut vec.Vec<u8>) -> bool
     let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
     let bad = baudit.unguarded(m, &cl);
     if bad.inst.len() > 0 {
-        let msg = bfindings.format_audit_err(m, &bad);
-        push_stage_bug(stage, msg.as_slice(), err);
+        push_refused(m, &bad, stage, err);
         return false;
     }
     return true;
+}
+
+pub fn push_refused(m: &model.Module, bad: &baudit.Unguardeds, stage: &str, err: &mut vec.Vec<u8>) {
+    let msg = bfindings.format_audit_err(m, bad);
+    push_stage_bug(stage, msg.as_slice(), err);
+}
+
+pub const LIMITS_VAR: &str = "STAVE_OPT_LIMITS";
+
+pub fn env_limits(lim: &mut decide.Limits, err: &mut vec.Vec<u8>) -> bool {
+    match env.var(LIMITS_VAR) {
+        Option.Some(s) => {
+            if s.len() == 0 || lim.read(s.as_bytes()) { return true; }
+            let t = f"stave: bad {LIMITS_VAR} `{s}` (NAME=N,NAME=N with the names and numbers of `stave ir opt --limit`)\n";
+            err.extend_from_slice(t.as_bytes());
+            return false;
+        }
+        Option.None => { return true; }
+    }
 }
 
 fn verify_final_module(m: &mut model.Module, run_audit: bool, err: &mut vec.Vec<u8>) -> bool {
@@ -316,7 +337,6 @@ pub fn promote_and_opt(
         }
         Result.Ok(rem) => {
             *fn_nodes = lw_stack.extend_and_permute_nodes(&*fn_nodes, &rem.removal, rem.remap.as_slice());
-            // When `release && run_opt` is set, the `"opt"` audit runs right after `full_pass`.
             let audit_lower = !(release && run_opt);
             if want_ir {
                 let ir_txt = print.print(&*m);
@@ -337,7 +357,6 @@ pub fn promote_and_opt(
                 let mut o_txt = vec.Vec::<u8>.new();
                 let rc = full_pass(file, m, want_opt, &mut o_txt, err);
                 if rc != EXIT_OK { return rc; }
-                if !check_audit(&*m, "opt", err) { return EXIT_BUG; }
                 if want_opt { *opt_out = Option.Some(o_txt); }
             }
             return EXIT_OK;
@@ -1115,8 +1134,19 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         if rc != 0 { return Result.Err(rc); }
     } else {
         canon.canon(m);
+        if m.level == model.LEVEL_OPT && !late_text(m, err) { return Result.Err(EXIT_USAGE); }
     }
     return emit_and_link(&*m, err);
+}
+
+fn late_text(m: &mut model.Module, err: &mut vec.Vec<u8>) -> bool {
+    let mut lim = decide.Limits.table();
+    if !env_limits(&mut lim, err) { return false; }
+    if lim.late == 0 || !phase.on(&*m) { return true; }
+    let mut v = late.audit(&*m, true);
+    if !v.ok() { v = late.Verdict.none(); }
+    late.run(m, &v);
+    return true;
 }
 
 // Loads `src` and compiles it to an executable ELF64 image.

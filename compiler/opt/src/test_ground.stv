@@ -1,0 +1,588 @@
+import clean;
+import decide;
+import expand;
+import flow;
+import fused;
+import grow;
+import late;
+import phase;
+import phases;
+import test_big;
+import wides;
+import ir.bytes;
+import ir.canon;
+import ir.generated.ir_text_terminals as term;
+import ir.load;
+import ir.model;
+import ir.print;
+import ir.read;
+import prims.col;
+import prims.test_util;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+struct Edit {
+    kind: u8,
+}
+
+fn edit_split_edge0(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let t = target_of(&*b, 0, 0);
+    let _ = b.split_edge(t);
+    return true;
+}
+
+fn edit_add_param_and_args(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let p = b.pv.as_slice()[b.p_lo.as_slice()[2] as usize];
+    let v = b.i_res.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize];
+    let ty = b.vty(p);
+    let q = b.add_param(2, ty);
+    let three = b.oi.as_slice()[b.i_lo.as_slice()[b.il.as_slice()[b.l_lo.as_slice()[1] as usize] as usize] as usize + 1];
+    let from0 = target_of(&*b, 0, 1);
+    b.add_arg(from0, model.O_CONST, three);
+    let from1 = target_of(&*b, 1, 1);
+    b.add_arg(from1, model.O_VALUE, v);
+    let (i, r) = b.add_ins(term.IR_T_ADD_DOT_WRAP, NONE, ty, &[(model.O_VALUE, p), (model.O_VALUE, q)], NONE);
+    b.set_code(2, &[i]);
+    let x = b.push_row(model.O_VALUE, r);
+    b.top.as_mut_slice()[2] = x;
+    return true;
+}
+
+fn edit_peel_first_trip(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    b.copy_blocks(&[1u32], &mut w.map);
+    let c = w.map.block(1);
+    let into = target_of(&*b, 0, 0);
+    b.t_blk.as_mut_slice()[into as usize] = c;
+    let again = target_of(&*b, c, 0);
+    b.t_blk.as_mut_slice()[again as usize] = 1;
+    return true;
+}
+
+fn edit_dead_copies(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    b.copy_blocks(&[1u32], &mut w.map);
+    let c = w.map.block(1);
+    for k in 0..2u32 {
+        b.copy_blocks(&[1u32, 2], &mut w.map);
+        debug.assert(w.map.block(1) == c + 1 + 2 * k && w.map.block(2) == c + 2 + 2 * k && w.map.block(c) == NONE, "the map holds the last copy only");
+    }
+    w.map.clear();
+    debug.assert(w.map.block(1) == NONE && w.map.block(2) == NONE, "an empty map");
+    return true;
+}
+
+fn edit_split_switch_arm(b: &mut clean.Body, _w: &mut phase.Work) -> bool {
+    let t = target_of(&*b, 0, 1);
+    let _ = b.split_edge(t);
+    return true;
+}
+
+fn edit_ready_preheader(b: &mut clean.Body, w: &mut phase.Work) -> bool {
+    let made = w.flow.ready(b);
+    debug.assert(made && w.flow.loops() == 1 && w.flow.pre.as_slice()[0] == col.ids(b.live.len()) - 1, "a block of its own");
+    return made;
+}
+
+impl clean.BodyPhase<phase.Work> for Edit {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, _m: &model.Module, _f: u32, w: &mut phase.Work) -> bool {
+        return match self.kind {
+            0 => edit_split_edge0(b, w),
+            1 => edit_add_param_and_args(b, w),
+            2 => edit_peel_first_trip(b, w),
+            3 => edit_dead_copies(b, w),
+            4 => edit_split_switch_arm(b, w),
+            _ => edit_ready_preheader(b, w),
+        };
+    }
+}
+
+fn loaded(src: &[u8]) -> model.Module {
+    let mut ld = load.load(src);
+    debug.assert(ld.ok(), "the module loads");
+    canon.canon(&mut ld.m);
+    return mem.replace(&mut ld.m, model.Module.new());
+}
+
+fn loads(src: &[u8]) -> bool {
+    let ld = load.load(src);
+    if !ld.ok() {
+        let why = ld.errs.render(mem.str_bytes("text"));
+        let _ = io.write_all(2, why.as_slice());
+    }
+    return ld.ok();
+}
+
+fn same(got: &[u8], want: &[u8]) -> bool {
+    let equal = got.eq(want);
+    if !equal { let _ = io.write_all(2, got); }
+    return equal;
+}
+
+fn lines(xs: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
+    for k in 0..xs.len() {
+        bytes.push_str(&mut o, xs[k]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn edited(src: &[u8], kind: u8) -> vec.Vec<u8> {
+    let mut m = loaded(src);
+    let cl = clean.classes(&m);
+    let ix = wides.index(&m.wide);
+    let cuts = [0usize, m.fns()];
+    let outs = clean.over::<phase.Work, Edit>(&m, &expand.Plan.none(), &cl, &ix, &cuts, &clean.WAKES, &Edit.{ kind: kind });
+    let (parts, _) = clean.commit(&mut m, outs);
+    m.put_bodies(parts);
+    canon.canon(&mut m);
+    let out = print.print(&m);
+    debug.assert(loads(out.as_slice()), "the edited module loads");
+    return out;
+}
+
+fn makes(src: &[&str], want: &[&str], kind: u8) -> bool {
+    let got = edited(lines(src).as_slice(), kind);
+    return same(got.as_slice(), lines(want).as_slice());
+}
+
+fn the_loop() -> [&str; 12] {
+    return ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
+}
+
+fn target_of(b: &clean.Body, x: u32, k: u32) -> u32 {
+    return b.g_lo.as_slice()[x as usize] + k;
+}
+
+test fn an_edge_is_split_with_its_arguments() {
+    let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3() b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3():", "  br b1(%0)", "}"];
+    let src = the_loop();
+    debug.assert(makes(&src, &want, 0), "one new block on the edge");
+}
+
+test fn a_block_gets_a_param_and_its_edges_an_argument() {
+    let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0, 3)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3, %3)", "b2(%5: t0, %6: t0):", "  %7 = add.wrap t0 %5 %6", "  ret %7", "}"];
+    let src = the_loop();
+    debug.assert(makes(&src, &want, 1), "a param, two arguments, an instruction, and a new result");
+}
+
+test fn copied_blocks_have_values_of_their_own() {
+    let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "}"];
+    let peeled = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b3(%0) b2(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2(%3)", "b2(%5: t0):", "  ret %5", "b3(%6: t0):", "  %7 = mul.wrap t0 %6 3", "  %8 = lt t1 %7 100", "  cbr %8 b1(%7) b2(%7)", "}"];
+    let src = the_loop();
+    debug.assert(makes(&src, &peeled, 2), "the first trip in front of the loop");
+    debug.assert(makes(&src, &want, 3), "copies nobody reaches change nothing");
+}
+
+struct Graph {
+    n: usize,
+    to: vec.Vec<vec.Vec<u32>>,
+}
+
+fn random_graph(r: &mut test_util.Rng) -> Graph {
+    let n = 2 + r.below(11) as usize;
+    let mut to = vec.Vec::<vec.Vec<u32>>.new();
+    for _ in 0..n {
+        let mut row = vec.Vec::<u32>.new();
+        for _ in 0..r.below(4) {
+            row.push(1 + r.below(n as u64 - 1) as% u32);
+        }
+        to.push(row);
+    }
+    return Graph.{ n: n, to: to };
+}
+
+fn reach(g: &Graph, at: usize, cut: usize) -> vec.Vec<bool> {
+    let mut seen = col.filled(g.n, false);
+    if at == cut { return seen; }
+    let mut todo = vec.Vec::<usize>.new();
+    todo.push(at);
+    seen.as_mut_slice()[at] = true;
+    while todo.len() > 0 {
+        let x = todo.pop().unwrap();
+        let ys = g.to.as_slice()[x].as_slice();
+        for k in 0..ys.len() {
+            let y = ys[k] as usize;
+            if y != cut && !seen.as_slice()[y] {
+                seen.as_mut_slice()[y] = true;
+                todo.push(y);
+            }
+        }
+    }
+    return seen;
+}
+
+fn put_graph(b: &mut clean.Body, g: &Graph) {
+    for x in 0..g.n {
+        let _ = b.add_block();
+        let ys = g.to.as_slice()[x].as_slice();
+        b.g_lo.as_mut_slice()[x] = col.ids(b.t_blk.len());
+        b.g_n.as_mut_slice()[x] = col.ids(ys.len());
+        for k in 0..ys.len() {
+            b.t_blk.push(ys[k]);
+            b.t_lo.push(0);
+            b.t_n.push(0);
+            b.t_case.push(NONE);
+        }
+    }
+}
+
+fn graph_of(b: &clean.Body) -> Graph {
+    let mut to = vec.Vec::<vec.Vec<u32>>.new();
+    for x in 0..b.live.len() {
+        let lo = b.g_lo.as_slice()[x] as usize;
+        to.push(vec.Vec.from_slice(&b.t_blk.as_slice()[lo..lo + b.g_n.as_slice()[x] as usize]));
+    }
+    return Graph.{ n: b.live.len(), to: to };
+}
+
+fn agrees(b: &clean.Body, fl: &flow.Flow, g: &Graph) -> u32 {
+    let live = reach(g, 0, g.n);
+    let mut avoid = vec.Vec::<vec.Vec<bool>>.new();
+    for x in 0..g.n {
+        avoid.push(reach(g, 0, x));
+    }
+    let dom = fn(x: usize, y: usize) -> bool { return live.as_slice()[y] && !avoid.as_slice()[x].as_slice()[y]; };
+    let mut heads: u32 = 0;
+    let mut inner = col.filled(g.n, NONE);
+    let mut size = col.filled(g.n, 0usize);
+    let mut deep = col.filled(g.n, 0u32);
+    for h in 0..g.n {
+        debug.assert(fl.reached(h as% u32) == live.as_slice()[h], "reached blocks");
+        let mut in_it = col.filled(g.n, false);
+        let mut any = false;
+        for x in 0..g.n {
+            let ys = g.to.as_slice()[x].as_slice();
+            for k in 0..ys.len() {
+                if live.as_slice()[x] && ys[k] as usize == h && dom(h, x) {
+                    any = true;
+                    in_it.as_mut_slice()[h] = true;
+                    for y in 0..g.n {
+                        if live.as_slice()[y] && y != h && (y == x || reach(g, y, h).as_slice()[x]) { in_it.as_mut_slice()[y] = true; }
+                    }
+                }
+            }
+        }
+        if !any { continue; }
+        heads = heads + 1;
+        let mut l = NONE;
+        for j in 0..fl.loops() {
+            if fl.head.as_slice()[j as usize] as usize == h { l = j; }
+        }
+        debug.assert(l != NONE, "a loop for each head");
+        let bs = fl.blocks(l);
+        debug.assert(bs[0] as usize == h, "the head stands first");
+        let mut n: usize = 0;
+        for y in 0..g.n {
+            if in_it.as_slice()[y] {
+                n = n + 1;
+                deep.as_mut_slice()[y] += 1;
+            }
+        }
+        debug.assert(bs.len() == n, "as many blocks");
+        for y in 0..g.n {
+            if live.as_slice()[y] { debug.assert(fl.inside(l, y as% u32) == in_it.as_slice()[y], "the blocks of a natural loop"); }
+            if in_it.as_slice()[y] && (inner.as_slice()[y] == NONE || size.as_slice()[y] > n) {
+                inner.as_mut_slice()[y] = l;
+                size.as_mut_slice()[y] = n;
+            }
+        }
+        for k in 0..bs.len() {
+            debug.assert(in_it.as_slice()[bs[k] as usize], "a listed block is in the loop");
+        }
+        let mut turns: usize = 0;
+        let mut leaves: usize = 0;
+        for x in 0..g.n {
+            let ys = g.to.as_slice()[x].as_slice();
+            for k in 0..ys.len() {
+                if in_it.as_slice()[x] && ys[k] as usize == h { turns = turns + 1; }
+                if in_it.as_slice()[x] && !in_it.as_slice()[ys[k] as usize] { leaves = leaves + 1; }
+            }
+        }
+        let (la, ex) = (fl.latches(l), fl.exits(l));
+        debug.assert(la.len() == turns && ex.len() == leaves, "as many latches and exits, each edge on its own");
+        for k in 0..la.len() {
+            let t = la[k] as usize;
+            debug.assert(b.t_blk.as_slice()[t] as usize == h && in_it.as_slice()[fl.src.as_slice()[t] as usize], "a latch goes to the head from inside");
+        }
+        for k in 0..ex.len() {
+            let t = ex[k] as usize;
+            debug.assert(in_it.as_slice()[fl.src.as_slice()[t] as usize] && !in_it.as_slice()[b.t_blk.as_slice()[t] as usize], "an exit leaves");
+        }
+    }
+    debug.assert(heads == fl.loops(), "no loop avoid a back edge to a dominating head");
+    for y in 0..g.n {
+        if !live.as_slice()[y] { continue; }
+        let l = fl.of.as_slice()[y];
+        debug.assert(l == inner.as_slice()[y], "the innermost loop of a block");
+        debug.assert(deep.as_slice()[y] == (if l == NONE then 0 else fl.depth.as_slice()[l as usize]), "its depth");
+        for x in 0..g.n {
+            if live.as_slice()[x] { debug.assert(fl.dominates(x as% u32, y as% u32) == dom(x, y), "dominators"); }
+        }
+    }
+    return heads;
+}
+
+test fn loops_of_random_graphs_are_the_natural_loops() {
+    let mut r = test_util.Rng.new(11);
+    let mut fl = flow.Flow.new();
+    let mut total: u32 = 0;
+    for _ in 0..600u32 {
+        let g = random_graph(&mut r);
+        let mut w = wides.pool(0);
+        let mut b = clean.body_new(&mut w);
+        put_graph(&mut b, &g);
+        fl.fill(&b);
+        total = total + agrees(&b, &fl, &g);
+        let before = b.live.len();
+        let made = fl.ready(&mut b);
+        debug.assert(made == (b.live.len() > before), "new blocks only for loops avoid a preheader");
+        let h = graph_of(&b);
+        let _ = agrees(&b, &fl, &h);
+        for l in 0..fl.loops() {
+            let p = fl.pre.as_slice()[l as usize];
+            debug.assert(p != NONE && !fl.inside(l, p) && h.to.as_slice()[p as usize].len() == 1, "a preheader outside, with one way on");
+        }
+        debug.assert(!fl.ready(&mut b), "nothing is left to do");
+    }
+    debug.assert(total > 300, "loops were seen");
+}
+
+test fn a_region_with_two_entries_is_no_loop() {
+    let mut w = wides.pool(0);
+    let mut b = clean.body_new(&mut w);
+    let mut to = vec.Vec::<vec.Vec<u32>>.new();
+    to.push(vec.Vec.from_slice(&[1u32, 2]));
+    to.push(vec.Vec.from_slice(&[2u32]));
+    to.push(vec.Vec.from_slice(&[1u32, 3]));
+    to.push(vec.Vec::<u32>.new());
+    let g = Graph.{ n: 4, to: to };
+    put_graph(&mut b, &g);
+    let mut fl = flow.Flow.new();
+    fl.fill(&b);
+    debug.assert(fl.loops() == 0 && fl.of.as_slice().eq(&[NONE, NONE, NONE, NONE]), "neither block dominates the other");
+}
+
+test fn one_of_two_equal_edges_is_split() {
+    let src = ["type t0 int u 64", "fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  switch %0 0:b1(4) 1:b1(3) _:b1(%0)", "b1(%1: t0):", "  ret %1", "}"];
+    let want = ["type t0 int u 64", "fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  switch %0 0:b1(4) 1:b2() _:b1(%0)", "b1(%1: t0):", "  ret %1", "b2():", "  br b1(3)", "}"];
+    debug.assert(makes(&src, &want, 4), "the other edges stay");
+}
+
+test fn parts_of_types_moved_whole_get_pointer_types() {
+    let src = ["type t0 int u 64", "type t1 int u 8", "type t2 tuple t1 t0", "type t3 ref mut t2", "type t4 array t1 4", "type t5 ref mut t4", "type t6 tuple t0 t0 t0", "type t7 ref mut t6", "fn @0 m.f(t3, t5, t7) {", "b0(%0: t3, %1: t5, %2: t7):", "  %3 = load t2 %0", "  store () %0 %3", "  %4 = load t4 %1", "  store () %1 %4", "  ret", "}"];
+    let mut m = loaded(lines(&src).as_slice());
+    let mut n = m.types.len();
+    phases.types(&mut m);
+    debug.assert(m.types.len() == n + 4, "const and mut pointers to u8 and u64, nothing for the type behind the last param");
+    n = m.types.len();
+    phases.types(&mut m);
+    debug.assert(m.types.len() == n, "each once");
+}
+
+test fn preheaders_take_the_arguments_of_every_entry() {
+    let src = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  switch %0 0:b1(4) 1:b1(3) _:b1(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "}"];
+    let want = ["type t0 int u 64", "type t1 bool", "fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  switch %0 0:b3(4) 1:b3(3) _:b3(%0)", "b1(%2: t0):", "  %3 = mul.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "b3(%5: t0):", "  br b1(%5)", "}"];
+    debug.assert(makes(&src, &want, 5), "three edges of one switch meet in front of the loop");
+}
+
+struct Fault {
+    runs: atomic.U32,
+    first: u32,
+    second: u32,
+}
+
+impl clean.BodyPhase<phase.Work> for Fault {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, _m: &model.Module, f: u32, _w: &mut phase.Work) -> bool {
+        if f == 0 { let _ = self.runs.fetch_add(1); }
+        let bad = if self.runs.load() == 1 then self.first else self.second;
+        if bad >> f & 1 == 0 || b.tk.as_slice()[0] != model.TM_CBR { return false; }
+        let to = b.t_blk.as_slice()[b.g_lo.as_slice()[0] as usize];
+        let _ = b.set_br(0, to);
+        return true;
+    }
+}
+
+const GUARDED: u32 = 6;
+
+fn guarded(plain: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 bool\ntype t2 ref t3\ntype t3 slice t0\ntype t4 int u size\ntype t5 ref t0\ntype t6 int u 8\ntype t7 tuple t6 t0\ntype t8 int s size\n");
+    for f in 0..GUARDED {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u32(&mut o, f);
+        bytes.push_str(&mut o, " m.get");
+        bytes.push_u32(&mut o, f);
+        bytes.push_str(&mut o, "(t2, t4) -> t0 {\nb0(%0: t2, %1: t4):\n  %2 = slice.len t4 %0\n  %3 = lt t1 %1 %2\n  cbr %3 b1() b2()\nb1():\n  %4 = addr.elem t5 %0 %1\n  %5 = load t0 %4\n  %6 = intrinsic.syscall0 t8 %1\n  %7 = add.wrap t0 %5 ");
+        bytes.push_u32(&mut o, f);
+        bytes.push_str(&mut o, "\n  %8 = cast.wrap t0 %6\n  %9 = add.wrap t0 %7 %8\n  ret %9\nb2():\n  ret 0\n}\n");
+    }
+    if plain > 0 { bytes.push_str(&mut o, "fn @6 m.raw(t2, t4) -> t0 {\nb0(%0: t2, %1: t4):\n  %4 = addr.elem t5 %0 %1\n  %5 = load t0 %4\n  ret %5\n}\n"); }
+    return o;
+}
+
+fn unread(src: &[u8]) -> model.Module {
+    let mut ld = load.load_no_audit(src);
+    if !ld.ok() { let _ = loads(src); }
+    debug.assert(ld.ok(), "the module loads");
+    canon.canon(&mut ld.m);
+    return mem.replace(&mut ld.m, model.Module.new());
+}
+
+fn released(src: &[u8], first: u32, second: u32, lim: &decide.Limits) -> (fused.Done, vec.Vec<u8>, u32) {
+    let mut m = unread(src);
+    let fault = Fault.{ runs: atomic.U32.new(0), first: first, second: second };
+    let d = fused.release::<Fault>(&mut m, lim, &fault, fn(_m: &mut model.Module) -> bool { return true; });
+    let text = print.print(&m);
+    canon.canon(&mut m);
+    debug.assert(print.print(&m).as_slice().eq(text.as_slice()), "the output is canonical");
+    return (d, text, fault.runs.load());
+}
+
+test fn a_refused_fn_is_optimized_again_without_the_phases() {
+    let src = guarded(0);
+    let lim = decide.Limits.table();
+    let (good, want, runs) = released(src.as_slice(), 0, 0, &lim);
+    debug.assert(good.v.ok() && good.again == 0 && good.again_ns == 0 && runs == 1, "nothing refused, one run");
+    debug.assert(loads(want.as_slice()), "the output loads");
+    let (one, text, runs) = released(src.as_slice(), 4, 0, &lim);
+    debug.assert(one.v.ok() && one.again == 1 && runs == 2, "one fn again");
+    debug.assert(text.as_slice().eq(want.as_slice()), "the output of a sound phase");
+    let (two, text, _) = released(src.as_slice(), 18, 0, &lim);
+    debug.assert(two.v.ok() && two.again == 2 && text.as_slice().eq(want.as_slice()), "two fns again");
+}
+
+test fn a_second_refusal_turns_every_phase_off() {
+    let src = guarded(0);
+    let lim = decide.Limits.table();
+    let (_, want, _) = released(src.as_slice(), 0, 0, &lim);
+    let (d, text, runs) = released(src.as_slice(), 4, 8, &lim);
+    debug.assert(d.v.ok() && d.again == GUARDED && runs == 2, "the third run has no phase on");
+    debug.assert(text.as_slice().eq(want.as_slice()), "the output of a sound phase");
+    let raw = guarded(1);
+    let (d, _, _) = released(raw.as_slice(), 0, 0, &lim);
+    debug.assert(!d.v.ok() && d.v.bad.func.as_slice().eq(&[6u32]), "a fault of the input stays refused");
+}
+
+test fn a_refusal_is_final_under_strict() {
+    let src = guarded(0);
+    let mut lim = decide.Limits.table();
+    debug.assert(lim.read(mem.str_bytes("strict=1,unroll_trip=4")) && lim.hard == 1 && lim.unroll_trip == 4, "two pairs");
+    let (d, _, runs) = released(src.as_slice(), 18, 0, &lim);
+    debug.assert(!d.v.ok() && d.sound && d.again == 0 && runs == 1, "no second run");
+    debug.assert(d.v.bad.func.as_slice().eq(&[1u32, 4]), "both fns are named");
+    let mut m = unread(src.as_slice());
+    let d = fused.release::<phases.Nothing>(&mut m, &lim, &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return false; });
+    debug.assert(!d.sound, "the verifier speaks first");
+}
+
+test fn limits_come_as_pairs() {
+    let good = ["mem=0", "mem=2,scalar=0,loops=0,site=0,late=0", "threshold=1,threshold=2", "rounds=1"];
+    let bad = ["", ",", "mem", "mem=", "=1", "mem=3", "scalar=2", "strict=2", "mem=1,", "mem=1 ,site=1", "mem=-1", "mem=0x1", "nothing=1", "rounds=0", "cap=18446744073709551616"];
+    for k in 0..good.len() {
+        debug.assert(decide.Limits.table().read(mem.str_bytes(good[k])), "names and numbers");
+    }
+    for k in 0..bad.len() {
+        debug.assert(!decide.Limits.table().read(mem.str_bytes(bad[k])), "neither");
+    }
+}
+
+test fn the_big_text_has_its_size_and_flow_is_linear_on_it() {
+    let src = test_big.big();
+    let m = loaded(src.as_slice());
+    let n = m.ins_op.len();
+    debug.assert(n >= 100000 && n < 120000 && m.fns() == 1, "100,000 instructions in one fn");
+    let ops = m.ins_op.as_slice();
+    let mut loads: u32 = 0;
+    for i in 0..n {
+        if ops[i] == term.IR_T_KW_LOAD { loads = loads + 1; }
+    }
+    debug.assert(loads >= test_big.LOADS, "its loads");
+    let mut w = wides.pool(0);
+    let mut b = clean.body_new(&mut w);
+    b.take(&m, &model.Mark.{ n: [0; 7] }, &m.mark());
+    let mut fl = flow.Flow.new();
+    let _ = fl.ready(&mut b);
+    debug.assert(fl.loops() > 100 && fl.depth.as_slice()[1] == 2, "nested loops");
+    debug.assert(fl.steps < 4 * n as u64, "a few steps per instruction");
+    let mut all = col.iota(b.live.len());
+    let mut map = grow.CopyMap.new();
+    b.copy_blocks(all.as_slice(), &mut map);
+    debug.assert(map.steps < 6 * n as u64, "copies cost what they write");
+    let before = map.steps;
+    b.copy_blocks(&[1u32], &mut map);
+    let _ = all.pop();
+    map.clear();
+    let cleared = map.steps;
+    b.copy_blocks(&[1u32], &mut map);
+    map.clear();
+    debug.assert(map.steps - cleared < 200 && cleared > before, "an emptied map costs nothing");
+}
+
+fn sited(target: &str) -> vec.Vec<u8> {
+    let xs = ["type t0 int u 32", "type t1 ptr mut t0", "type t2 bool", "static 0 t0 m.WHERE", "fn @0 runtime.panic.set_user_site(t0) known {", "b0(%0: t0):", "  %1 = intrinsic.static_addr t1 0", "  store () %1 %0", "  ret", "}", "fn @1 m.a(t0, t2) -> t0 {", "b0(%0: t0, %1: t2):", "  call () @0 %0", "  %2 = add t0 %0 5", "  call () @0 7", "  cbr %1 b1() b2()", "b1():", "  call () @0 9", "  panic.assert ()", "  unreachable", "b2():", "  call () @0 %2", "  ret %2", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"");
+    bytes.push_str(&mut o, target);
+    bytes.push_str(&mut o, "\" release checked\n");
+    for k in 0..xs.len() {
+        bytes.push_str(&mut o, xs[k]);
+        o.push(10);
+    }
+    return o;
+}
+
+test fn call_sites_are_calls_until_the_end_and_then_the_store() {
+    let targets = ["x86_64-linux-v2", "aarch64-linux"];
+    let limits = ["site=1", "site=0", "mem=0,scalar=0,loops=0,site=0,late=0"];
+    let want = "fn @1 m.a(t0, t1) -> t0 {\nb0(%0: t0, %1: t1):\n  %2 = intrinsic.static_addr t2 0\n  store () %2 %0\n  %3 = add t0 %0 5\n  %4 = intrinsic.static_addr t2 0\n  store () %4 7\n  cbr %1 b1() b2()\nb1():\n  call () @0 9\n  panic.assert ()\n  unreachable\nb2():\n  %5 = intrinsic.static_addr t2 0\n  store () %5 %3\n  ret %3\n}\n";
+    for t in 0..targets.len() {
+        let src = sited(targets[t]);
+        let mut first = vec.Vec::<u8>.new();
+        for k in 0..limits.len() {
+            let mut lim = decide.Limits.table();
+            debug.assert(lim.read(mem.str_bytes(limits[k])), "limits");
+            let mut m = loaded(src.as_slice());
+            let p = fused.plan(&m, &lim);
+            debug.assert(p.site == 0, "the store is one block");
+            fused.run_in(&mut m, &p, 2, &lim);
+            let out = print.print(&m);
+            debug.assert(loads(out.as_slice()), "the output loads");
+            if k == 0 { first = out; } else { debug.assert(out.as_slice().eq(first.as_slice()), "the switches change nothing in it"); }
+        }
+        let at = first.len() - want.len();
+        debug.assert(same(&first.as_slice()[at..first.len()], mem.str_bytes(want)), "the store at each hot site, a call at the cold one");
+    }
+}
+
+test fn phase_on_covers_native_release_targets() {
+    let mut m = model.Module.new();
+    m.mode = model.MODE_RELEASE;
+    for t in 0u32..6 {
+        m.target = t;
+        debug.assert(phase.on(&m), "x86-64 and aarch64 release targets are on");
+    }
+    for t in 6u32..9 {
+        m.target = t;
+        debug.assert(!phase.on(&m), "gpu and wasm32 targets are off");
+    }
+    m.mode = model.MODE_DEBUG;
+    for t in 0u32..9 {
+        m.target = t;
+        debug.assert(!phase.on(&m), "debug mode is off");
+    }
+}
