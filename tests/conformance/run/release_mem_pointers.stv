@@ -1,0 +1,94 @@
+//~ ARGS --release
+//~ STDOUT release_mem_pointers.stdout
+import std.io;
+import std.mem;
+
+struct Wide { a: u64, b: u64, c: u64, d: u64 }
+struct Keep { p: *mut u32, n: u32 }
+
+fn both(p: *mut u32, q: *mut u32, k: u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..k {
+        unsafe("both point at one u32 the caller owns") {
+            *p = *p +% i;
+            s = s *% 3 +% *q;
+            *q = *q *% 2;
+            s = s *% 3 +% *p;
+        }
+    }
+    return s;
+}
+
+fn one_tag_twice(x: &mut u32, k: u32) -> u32 {
+    let p = x as *mut u32;
+    let f: fn(*mut u32, *mut u32, u32) -> u32 = both;
+    let r = f(p, p, k);
+    return r +% unsafe("x outlives the call") *p;
+}
+
+fn keep(k: &mut Keep, p: *mut u32) {
+    k.p = p;
+    k.n = k.n +% 1;
+}
+
+fn used_after_it_was_kept(n: u32) -> u32 {
+    let mut x: u32 = 5;
+    let mut k = Keep.{ p: mem.dangling::<u32>(), n: 0 };
+    keep(&mut k, &mut x as *mut u32);
+    let mut s: u32 = 0;
+    for i in 0..n {
+        unsafe("k.p points at x, which lives") { *k.p = *k.p +% i; }
+        s = s *% 5 +% unsafe("the same place") *k.p +% k.n;
+    }
+    return s;
+}
+
+fn away_and_back(n: usize) -> u32 {
+    let mut xs: [u32; 4] = [1, 2, 3, 4];
+    let p = &mut xs[0] as *mut u32;
+    let far = mem.add_mut(p, n);
+    let bits = far as usize;
+    let near = (bits -% n *% 4 +% 4) as *mut u32;
+    unsafe("near is the address of xs[1], made from the bits of a pointer to xs") { *near = 60; }
+    return xs[0] *% 1000 +% xs[1] *% 10 +% xs[2];
+}
+
+fn aligned(n: u64) -> u64 {
+    let mut w = Wide.{ a: 1, b: 2, c: 3, d: n };
+    let bits = (&mut w.b as *mut u64) as usize;
+    let q = ((bits | 3) & ~3usize) as *mut u64;
+    let before = w.b;
+    unsafe("the low bits of an aligned address were clear") { *q = w.d +% before; }
+    return before *% 100 +% w.b;
+}
+
+fn beside_the_reference(xs: &mut [u32; 4], k: u32) -> u32 {
+    let all = &mut xs[0] as *mut u32;
+    let mut s: u32 = 0;
+    for i in 0..k {
+        let one = unsafe("the first element") &*(all as *const u32);
+        let first = *one;
+        unsafe("the second element, which one does not cover") { *mem.add_mut(all, 1) = first +% i; }
+        s = s *% 7 +% *one +% unsafe("the second element") *mem.add_mut(all, 1);
+        unsafe("one is not used any more") { *all = s; }
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let f1: fn(&mut u32, u32) -> u32 = one_tag_twice;
+    let f2: fn(u32) -> u32 = used_after_it_was_kept;
+    let f3: fn(usize) -> u32 = away_and_back;
+    let f4: fn(u64) -> u64 = aligned;
+    let f5: fn(&mut [u32; 4], u32) -> u32 = beside_the_reference;
+    let mut x: u32 = 4;
+    let r1 = f1(&mut x, 5);
+    let r2 = f2(6);
+    let r3 = f3(3);
+    let r4 = f4(9);
+    let mut xs: [u32; 4] = [1, 2, 3, 4];
+    let r5 = f5(&mut xs, 5);
+    let (a, b, c) = (xs[0], xs[1], xs[2]);
+    io.print(f"{r1} {x}\n{r2}\n{r3}\n{r4}\n{r5} {a} {b} {c}\n");
+    return 0;
+}

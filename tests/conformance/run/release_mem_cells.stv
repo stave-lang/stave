@@ -1,0 +1,76 @@
+//~ ARGS --release
+//~ STDOUT release_mem_cells.stdout
+import std.atomic;
+import std.cell;
+import std.io;
+import std.sync;
+
+enum Slot { Empty, Full(cell.Cell<u32>) }
+struct Node { tag: u32, s: Slot }
+struct Meter { name: u32, hits: cell.Cell<u32>, total: atomic.U32 }
+
+static SEEN: atomic.U32 = atomic.U32.new(0);
+static TABLE: sync.Mutex<[u32; 4], 0> = sync.Mutex::<[u32; 4], 0>.new([1u32, 2, 3, 4]);
+
+fn bump(n: &Node) {
+    match &n.s {
+        Slot.Full(c) => { c.set(c.get() +% 1); }
+        Slot.Empty => {}
+    }
+}
+
+fn read_and_bump(n: &Node, k: u32) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..k {
+        match &n.s {
+            Slot.Full(c) => { t = t *% 10 +% c.get(); }
+            Slot.Empty => { t = t +% 1; }
+        }
+        bump(n);
+        t = t +% n.tag;
+    }
+    return t;
+}
+
+fn beside(m: &Meter, k: u32) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..k {
+        m.hits.set(m.hits.get() +% m.name);
+        let _ = m.total.fetch_add(m.hits.get());
+        t = t *% 3 +% m.hits.get() +% m.total.load() +% m.name;
+        let _ = SEEN.fetch_add(1);
+    }
+    return t +% SEEN.load();
+}
+
+fn locked(k: u32) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..k {
+        {
+            let mut g = TABLE.lock();
+            let xs = g.get_mut();
+            xs[(i % 4) as usize] = xs[((i +% 1) % 4) as usize] +% 5;
+        }
+        let g = TABLE.lock();
+        t = t *% 7 +% g.get()[0];
+    }
+    return t;
+}
+
+fn main() -> i32 {
+    let f1: fn(&Node, u32) -> u32 = read_and_bump;
+    let f2: fn(&Meter, u32) -> u32 = beside;
+    let f3: fn(u32) -> u32 = locked;
+    let n = Node.{ tag: 0, s: Slot.Full(cell.Cell::<u32>.new(1)) };
+    let h1 = f1(&n, 3);
+    io.print(f"{h1}\n");
+    let e = Node.{ tag: 2, s: Slot.Empty };
+    let h2 = f1(&e, 3);
+    io.print(f"{h2}\n");
+    let m = Meter.{ name: 3, hits: cell.Cell::<u32>.new(1), total: atomic.U32.new(10) };
+    let h3 = f2(&m, 6);
+    io.print(f"{h3}\n");
+    let h4 = f3(9);
+    io.print(f"{h4}\n");
+    return 0;
+}

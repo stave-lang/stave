@@ -1,0 +1,65 @@
+//~ ARGS --release
+//~ STDOUT release_mem_casts.stdout
+import std.io;
+import std.mem;
+
+struct Word { lo: u32, hi: u32 }
+
+fn bytes_of_a_word(x: u64, k: usize) -> u64 {
+    let mut w: u64 = x;
+    let before = w;
+    unsafe("eight bytes of w") {
+        let p = &mut w as *mut u64 as *mut u8;
+        *mem.add_mut(p, k & 7) = 0xAB;
+    }
+    return before ^ w;
+}
+
+fn word_of_a_pair(p: &mut Word) -> u64 {
+    let lo = p.lo;
+    unsafe("two u32 at one address are eight bytes, read and written unaligned") {
+        let q = p as *mut Word as *mut u32;
+        *mem.add_mut(q, 1) = lo +% 9;
+        *q = 77;
+    }
+    return ((p.hi as u64) << 32) | (p.lo +% lo) as u64;
+}
+
+fn pair_in_an_array(xs: &mut [u32; 4], i: usize) -> u32 {
+    let a = xs[2];
+    unsafe("two of the four elements") {
+        let q = &mut xs[2] as *mut u32 as *mut Word;
+        (*q).lo = 5;
+        (*q).hi = xs_len(i);
+    }
+    return a *% 100 +% xs[2] *% 10 +% xs[3];
+}
+
+fn xs_len(i: usize) -> u32 { return (i as% u32) +% 3; }
+
+fn float_bits(x: f32) -> u32 {
+    let mut y = x;
+    unsafe("same size") { *(&mut y as *mut f32 as *mut u32) = (mem.f32_bits(x) ^ 0x8000_0000) +% 1; }
+    return mem.f32_bits(y + 0.0);
+}
+
+fn main() -> i32 {
+    let f1: fn(u64, usize) -> u64 = bytes_of_a_word;
+    let f2: fn(&mut Word) -> u64 = word_of_a_pair;
+    let f3: fn(&mut [u32; 4], usize) -> u32 = pair_in_an_array;
+    let h1 = f1(0x1122334455667788, 3);
+    let h2 = f1(1, 7);
+    io.print(f"{h1} {h2}\n");
+    let mut w = Word.{ lo: 1, hi: 2 };
+    let h3 = f2(&mut w);
+    io.print(f"{h3} {w.lo} {w.hi}\n");
+    let mut xs: [u32; 4] = [1, 2, 3, 4];
+    let f4: fn(f32) -> u32 = float_bits;
+    let h4 = f4(1.5);
+    io.print(f"{h4}\n");
+    let h5 = f3(&mut xs, 1);
+    let h6 = xs[2];
+    let h7 = xs[3];
+    io.print(f"{h5} {h6} {h7}\n");
+    return 0;
+}

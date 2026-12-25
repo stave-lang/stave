@@ -1,0 +1,31 @@
+//~ ARGS --release
+//~ STDOUT release_mem_trap.stdout
+//~ EXIT 101
+//~ STDERR-CONTAINS "release_mem_trap.stv:16:23"
+import std.io;
+import std.vec;
+
+struct Tape { cells: vec.Vec<u32>, at: usize, sum: u8 }
+
+fn play(t: &mut Tape, gain: &u32, n: usize) {
+    for i in 0..n {
+        t.at = i * 2;
+        io.print(f"{i} {t.at} {t.sum}\n");
+        let x = t.cells[t.at];
+        t.cells[t.at] = x +% *gain;
+        t.sum = t.sum + (x as% u8);
+    }
+}
+
+fn main() -> i32 {
+    let f: fn(&mut Tape, &u32, usize) = play;
+    let mut t = Tape.{ cells: vec.Vec::<u32>.new(), at: 0, sum: 1 };
+    for i in 0..32u32 { t.cells.push(i *% 13); }
+    let gain: u32 = 3;
+    f(&mut t, &gain, 3);
+    let h1 = t.cells[0];
+    let h2 = t.cells[4];
+    io.print(f"{h1} {h2} {t.sum}\n");
+    f(&mut t, &gain, 30);
+    return 0;
+}

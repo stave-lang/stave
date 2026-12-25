@@ -1,0 +1,75 @@
+//~ ARGS --release
+//~ STDOUT release_mem_generic.stdout
+import std.io;
+import std.mem;
+import std.vec;
+
+view struct Held { p: &mut u32, n: u32 }
+
+fn same<T: Copy + view>(x: T, y: T, pick: bool) -> T from x + y { return if pick then x else y; }
+
+fn exchanged<T: Copy>(x: &mut T, y: &mut T, k: u32) {
+    for i in 0..k {
+        let t = *x;
+        *x = *y;
+        *y = t;
+    }
+}
+
+fn folded<T: Copy>(xs: &[T], z: T, f: fn(T, &T) -> T) -> T {
+    let mut s = z;
+    for i in 0..xs.len() { s = f(s, &xs[i]); }
+    return s;
+}
+
+fn hold(x: &mut u32) -> Held from x { return Held.{ p: x, n: 0 }; }
+
+fn later(x: &mut u32, k: u32) -> u32 {
+    let before = *x;
+    {
+        let mut h = hold(x);
+        for i in 0..k {
+            *h.p = *h.p +% i;
+            h.n = h.n +% *h.p;
+        }
+        *h.p = h.n;
+    }
+    return before *% 1000 +% *x;
+}
+
+fn read_twice(x: &u32, y: &mut u32, k: u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..k {
+        *y = *y +% *x;
+        s = s *% 3 +% *x +% *y;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let f1: fn(&mut (u32, u64), &mut (u32, u64), u32) = exchanged::<(u32, u64)>;
+    let f2: fn(&mut u32, u32) -> u32 = later;
+    let f3: fn(&u32, &mut u32, u32) -> u32 = read_twice;
+    let mut a: (u32, u64) = (1, 2);
+    let mut b: (u32, u64) = (3, 4);
+    f1(&mut a, &mut b, 3);
+    let h1 = a.0;
+    let h2 = a.1;
+    let h3 = b.0;
+    let h4 = b.1;
+    io.print(f"{h1} {h2} {h3} {h4}\n");
+    let u: u32 = 8;
+    let v: u32 = 9;
+    let r: &u32 = same::<&u32>(&u, &v, a.0 == 3);
+    let h5 = *r;
+    io.print(f"{h5}\n");
+    let xs: [u64; 5] = [1, 2, 3, 4, 5];
+    let t = folded::<u64>(&xs, 7, fn(s: u64, x: &u64) -> u64 { return s *% 31 +% *x; });
+    io.print(f"{t}\n");
+    let mut n: u32 = 6;
+    let h6 = f2(&mut n, 5);
+    io.print(f"{h6} {n}\n");
+    let h7 = f3(&u, &mut n, 5);
+    io.print(f"{h7} {n}\n");
+    return 0;
+}
