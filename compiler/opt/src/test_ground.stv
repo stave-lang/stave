@@ -551,3 +551,21 @@ test fn call_sites_are_calls_until_the_end_and_then_the_store() {
         debug.assert(same(&first.as_slice()[at..first.len()], mem.str_bytes(want)), "the store at each hot site, a call at the cold one");
     }
 }
+
+test fn phase_on_covers_native_release_targets() {
+    let mut m = model.Module.new();
+    m.mode = model.MODE_RELEASE;
+    for t in 0u32..6 {
+        m.target = t;
+        debug.assert(phase.on(&m), "x86-64 and aarch64 release targets are on");
+    }
+    for t in 6u32..9 {
+        m.target = t;
+        debug.assert(!phase.on(&m), "gpu and wasm32 targets are off");
+    }
+    m.mode = model.MODE_DEBUG;
+    for t in 0u32..9 {
+        m.target = t;
+        debug.assert(!phase.on(&m), "debug mode is off");
+    }
+}

@@ -2034,7 +2034,7 @@ Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem
 [opt-late.md](opt-late.md) (`late`). A phase without rules there changes nothing. This section holds
 what they share.
 
-**H1. Order.** On `x86_64-linux` and its levels, in the last round, per body `f`:
+**H1. Order.** On `x86_64-linux`, `aarch64-linux`, and their feature levels, in the last round, per body `f`:
 
     C* ; mem ; scalar ; loops ; (when loops changed the body: mem ; scalar) ; site ; H3
 
@@ -2076,7 +2076,7 @@ module too, the compiler stops with an internal error (exit 3). `--timings` then
 the IR verifier reads the module before the audit does. `stave ir opt` runs once and refuses what the
 audit refuses. With `rounds` other than 1 there is no second run either.
 
-**H6. The late step** runs behind the audit, on `x86_64-linux` and its levels: it applies what the
-audit proved, then splits and combines. `--dump=opt` and `stave ir opt` print the module before it,
+**H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, and their feature levels: it applies what the
+audit proved, then splits and combines (`split` and `combine` are currently empty stubs). `--dump=opt` and `stave ir opt` print the module before it,
 the form the audit accepts. The IR verifier reads the module after it. `stave ir build` on a text of
 level `opt` runs the late step too, without proofs when the audit does not accept the text.
