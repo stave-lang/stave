@@ -1,0 +1,173 @@
+%IMPORTS%
+
+const NONE: u32 = idx.NONE;
+
+fn put_n(o: &mut vec.Vec<u8>, n: u64) {
+    bytes.push_u64(o, n);
+    o.push(32);
+}
+fn opt(o: &mut vec.Vec<u8>, x: u32) { put_n(o, if x == NONE then 0 else (x as u64) + 1); }
+struct Nums { b: vec.Vec<u8>, at: usize }
+impl Nums {
+    fn next(&mut self) -> u64 {
+        let mut v: u64 = 0;
+        while self.at < self.b.len() && !bytes.is_digit(self.b.as_slice()[self.at]) { self.at = self.at + 1; }
+        while self.at < self.b.len() && bytes.is_digit(self.b.as_slice()[self.at]) {
+            v = v *% 10 +% ((self.b.as_slice()[self.at] - 48) as u64);
+            self.at = self.at + 1;
+        }
+        return v;
+    }
+}
+fn op_code(op: u16) -> u64 {
+%OPS%
+    return 100 + (op as u64);
+}
+fn put_witness(o: &mut vec.Vec<u8>, w: &witness.FnWitness) {
+    bytes.push_str(o, "W ");
+    put_n(o, w.func as u64);
+%PUT%
+    o.push(10);
+}
+fn get_witness(r: &mut Nums) -> witness.FnWitness {
+    let func = r.next() as% u32;
+    let bprove.Proved.{ w: w0, pkind: _, pa: _, pb: _, phas_base: _, pbase: _, ref_clause: _ } = bprove.empty_proved(func);
+    let mut w = w0;
+%GET%
+    return w;
+}
+fn put_opnd(o: &mut vec.Vec<u8>, m: &model.Module, i: usize) {
+    let k = m.opnd_kind.as_slice()[i];
+    let id = m.opnd_id.as_slice()[i];
+    put_n(o, k as u64);
+    put_n(o, if k == model.O_STR then m.strs.row_len(id as usize) as u64 else id as u64);
+}
+fn put_module(o: &mut vec.Vec<u8>, m: &model.Module) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    bytes.push_str(o, "M ");
+    opt(o, m.cell);
+    put_n(o, m.types.len() as u64);
+    for t in 0..m.types.len() {
+        let u = t as% u32;
+        put_n(o, m.types.tag_of(u) as u64);
+        put_n(o, m.types.a_of(u) as u64);
+        put_n(o, m.types.b_of(u) as u64);
+    }
+    put_n(o, m.fns() as u64);
+    for f in 0..m.fns() {
+        let ps = m.fn_params.row(f);
+        put_n(o, ps.len() as u64);
+        for i in 0..ps.len() { put_n(o, ps[i] as u64); }
+        opt(o, m.fn_ret.as_slice()[f]);
+        let kn = m.fn_known.as_slice()[f];
+        put_n(o, if kn == NONE then 0 else if known.is_requires_failed(pids, kn) then 1 else if known.is_contract_failed(pids, kn) then 2 else 3);
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let vn = m.fn_val_n.as_slice()[f] as usize;
+        put_n(o, vn as u64);
+        for i in 0..vn { put_n(o, m.val_ty.as_slice()[vlo + i] as u64); }
+        let clo = m.fn_const_lo.as_slice()[f] as usize;
+        let cn = m.fn_const_n.as_slice()[f] as usize;
+        put_n(o, cn as u64);
+        for i in 0..cn {
+            if m.const_kind.as_slice()[clo + i] == model.C_INT {
+                let wi = m.const_bits.as_slice()[clo + i] as usize;
+                put_n(o, 0);
+                put_n(o, m.wide.hi.as_slice()[wi]);
+                put_n(o, m.wide.lo.as_slice()[wi]);
+            } else { put_n(o, 1); }
+        }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bn = m.fn_blk_n.as_slice()[f] as usize;
+        put_n(o, if m.has_body(f) then 1 else 0);
+        put_n(o, if m.has_body(f) then bn as u64 else 0);
+        if !m.has_body(f) { continue; }
+        for b in blo..blo + bn {
+            put_n(o, m.blk_param_n.as_slice()[b] as u64);
+            for i in 0..m.blk_param_n.as_slice()[b] { put_n(o, (m.blk_val_lo.as_slice()[b] + i) as u64); }
+            let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+            put_n(o, m.blk_ins_n.as_slice()[b] as u64);
+            for q in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
+                put_n(o, op_code(m.ins_op.as_slice()[q]));
+                opt(o, m.ins_res.as_slice()[q]);
+                opt(o, m.ins_ty.as_slice()[q]);
+                let ol = m.ins_opnd_lo.as_slice()[q] as usize;
+                put_n(o, m.ins_opnd_n.as_slice()[q] as u64);
+                for i in ol..ol + (m.ins_opnd_n.as_slice()[q] as usize) { put_opnd(o, m, i); }
+            }
+            put_n(o, m.blk_tkind.as_slice()[b] as u64);
+            let top = m.blk_topnd.as_slice()[b];
+            put_n(o, if top == NONE then 0 else 1);
+            if top != NONE { put_opnd(o, m, top as usize); }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            put_n(o, m.blk_tgt_n.as_slice()[b] as u64);
+            for t in tl..tl + (m.blk_tgt_n.as_slice()[b] as usize) {
+                put_n(o, m.tgt_blk.as_slice()[t] as u64);
+                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                put_n(o, m.tgt_opnd_n.as_slice()[t] as u64);
+                for i in ol..ol + (m.tgt_opnd_n.as_slice()[t] as usize) { put_opnd(o, m, i); }
+            }
+        }
+    }
+    o.push(10);
+}
+fn put_verdict(o: &mut vec.Vec<u8>, m: &model.Module, w: &witness.FnWitness) {
+    match wcheck.check_func(m, w) {
+        Result.Ok(c) => {
+            bytes.push_str(o, "ok ");
+            put_n(o, c.func as u64);
+            put_n(o, if c.has_sum then 1 else 0);
+%VERDICT%
+        }
+        Result.Err(r) => {
+            bytes.push_str(o, "no ");
+            put_n(o, r.why.as_slice()[0] as u64);
+        }
+    }
+    o.push(10);
+}
+fn recorded(m: &model.Module, w: &witness.FnWitness) -> Result<witness.Checked, wcheck.Rejected> {
+    let mut o = vec.Vec::<u8>.new();
+    put_module(&mut o, m);
+    put_witness(&mut o, w);
+    put_verdict(&mut o, m, w);
+    io.write_all(1, o.as_slice()).unwrap();
+    return wcheck.check_func(m, w);
+}
+fn recorded_all(m: &model.Module, ws: &[witness.FnWitness]) -> Result<vec.Vec<witness.Checked>, wcheck.Rejected> {
+    for i in 0..ws.len() { let _ = recorded(m, &ws[i]); }
+    return wcheck.check_module(m, ws);
+}
+fn unasked(_ok: bool, _what: &str) {}
+%TESTS%
+fn main() -> i32 {
+    let argc = env.count();
+    if argc != 4 { return 2; }
+    let mode = env.arg(1).unwrap();
+    if mode.as_bytes()[0] == 104 {
+        let which = env.arg(2).unwrap();
+%HAND%
+        return 3;
+    }
+    let text = io.read_file(env.arg(2).unwrap().as_str()).unwrap();
+    let ld = load.load_no_audit(text.as_slice());
+    if !ld.ok() { return 3; }
+    let m = &ld.m;
+    let mut o = vec.Vec::<u8>.new();
+    let path = env.arg(3).unwrap();
+    if mode.as_bytes()[0] == 103 {
+        put_module(&mut o, m);
+        let (ps, _) = bprove.analyze_module(m);
+        for i in 0..ps.len() { put_witness(&mut o, &ps.as_slice()[i].w); }
+        io.write_file(path.as_str(), o.as_slice()).unwrap();
+        return 0;
+    }
+    let mut r = Nums.{ b: io.read_file(path.as_str()).unwrap(), at: 0 };
+    let n = r.next();
+    for _ in 0..n {
+        let w = get_witness(&mut r);
+        put_verdict(&mut o, m, &w);
+    }
+    io.write_all(1, o.as_slice()).unwrap();
+    return 0;
+}

@@ -336,6 +336,51 @@ theorem stSubSat_sound (H : Here M w cx σ0 blk inst i σ) {q v : Nat} {I : Inst
 
 /-! ## BITS -/
 
+theorem shr_toInt {top c : W128} {bits : Nat} (h1 : c.hi = 0) (h2 : c.lo.toNat < bits) (h3 : top.hi = 0) (h4 : bits ≤ 64)
+    (h5 : top.toInt < 2 ^ 64) : (⟨0, top.lo >>> c.lo⟩ : W128).toInt = top.toInt / 2 ^ c.toInt.toNat ∧ c.toInt = c.lo.toNat := by
+  have e1 : top.toInt = top.lo.toNat := by rw [toInt_hilo, h3]; simp [sgn64]
+  have e2 : c.toInt = c.lo.toNat := by rw [toInt_hilo, h1]; simp [sgn64]
+  refine ⟨?_, e2⟩
+  rw [e1, e2, toInt_hilo]
+  have : (top.lo >>> c.lo).toNat = top.lo.toNat / 2 ^ c.lo.toNat := by
+    rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow, Nat.mod_eq_of_lt (by omega)]
+  simp [sgn64, this]
+
+theorem stShift_ok (H : Here M w cx σ0 blk inst i σ) {v : Nat} {o0 o1 : Opnd} {top : W128} {st : List Triple} {a k : Int}
+    (ht : cx.topOf v = some top) (h0 : evalO cx.fn σ o0 = some (.int a)) (h1 : evalO cx.fn σ o1 = some (.int k))
+    (hv : nodeInt σ (nodeVal v) = a / 2 ^ k.toNat) (h : StOk σ st) : StOk σ (cx.stShift v o0 o1 top st) := by
+  unfold Cx.stShift
+  split
+  · rename_i cy p hk hp
+    split
+    · rename_i hc
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+      have ⟨t1, _⟩ := topOf_some ht
+      have hw := intTyOf_width v t1
+      have et : top = (intRange false (cx.intTyOf v).2.2).2 := by
+        unfold Cx.topOf at ht
+        simp only at ht
+        split at ht
+        · cases ht
+        · cases ht; rfl
+      have r := (intRange_toInt false _ hw).2
+      rw [← et] at r
+      have ⟨_, d, _⟩ := tOp_spec H.inv.typed hw hp
+      obtain ⟨z, e, _, _, hz⟩ := d _ h0
+      cases e
+      rw [evalO_konst hk] at h1
+      cases h1
+      have hs : hiZ false (cx.intTyOf v).2.2 < 2 ^ 64 := by
+        rcases hw with e | e | e | e <;> rw [e] <;> decide
+      obtain ⟨e1, _⟩ := shr_toInt (top := top) hc.1.1 hc.1.2 hc.2 (by omega) (by omega)
+      refine h.push ?_
+      rw [e1, hv, r]
+      have : nodeInt σ NZERO = 0 := rfl
+      rw [this, Int.sub_zero]
+      exact Int.ediv_le_ediv (Int.pow_pos (by decide)) hz
+    · exact h
+  · exact h
+
 theorem stBits_sound (H : Here M w cx σ0 blk inst i σ) {q v : Nat} {I : Inst}
     (hsp : cx.definedSpan q blk inst = .ok (v, I)) {st : List Triple} (h : cx.stBits v I = .ok st) :
     StOk σ st := by
@@ -379,7 +424,7 @@ theorem stBits_sound (H : Here M w cx σ0 blk inst i σ) {q v : Nat} {I : Inst}
           by_cases hk : 0 ≤ k ∧ k < ((cx.intTyOf v).2.2 : Int)
           · rw [ite_eq_left hk, ite_eq_left ha0] at hs
             have hv := nodeInt_val σ (hpf.val hxs hs hres)
-            exact (StOk.nil σ).push (le_fact hv ea (Int.ediv_le_self _ ha0))
+            exact stShift_ok H htop h0 h1 hv ((StOk.nil σ).push (le_fact hv ea (Int.ediv_le_self _ ha0)))
           · rw [ite_eq_right hk] at hs; exact absurd hs (hpf.notTrap hxs _)
         | _ =>
           refine absurd (instSem_shr_other (M := cx.prog.M) (fn := cx.prog.fn) hshr' ?_) (hpf.notStuck hxs)

@@ -1,0 +1,599 @@
+stave.ir 4 "x86_64-linux-v2" release lowered
+decl d0 struct planted.Box
+type t0 int u 8
+type t1 int u 32
+type t2 int u size
+type t3 int s 32
+type t4 bool
+type t5 ref t1
+type t6 ref t14
+type t7 ref t15
+type t8 ref t16
+type t9 ref t17
+type t10 ref mut t1
+type t11 ref mut t2
+type t12 ref mut t17
+type t13 ref mut t18
+type t14 array t1 4
+type t15 array t1 255
+type t16 array t1 256
+type t17 slice t1
+type t18 adt d0
+shape t18 struct t2
+site 0 "planted.stv" 1 1 bad.off_by_one
+site 1 "planted.stv" 2 1 bad.other_branch
+site 2 "planted.stv" 3 1 bad.not_dominating
+site 3 "planted.stv" 3 2 bad.not_dominating
+site 4 "planted.stv" 4 1 bad.old_loop_value
+site 5 "planted.stv" 5 1 bad.next_value
+site 6 "planted.stv" 5 2 bad.next_value
+site 7 "planted.stv" 6 1 bad.mixed_widths
+site 8 "planted.stv" 7 1 bad.signed_index
+site 9 "planted.stv" 7 2 bad.signed_index
+site 10 "planted.stv" 8 1 bad.other_slice
+site 11 "planted.stv" 9 1 bad.other_assert
+site 12 "planted.stv" 9 2 bad.other_assert
+site 13 "planted.stv" 10 2 bad.wrapping_sum
+site 14 "planted.stv" 10 1 good.wrapping_sum
+site 15 "planted.stv" 11 1 bad.part_of_slice
+site 16 "planted.stv" 11 2 bad.part_of_slice
+site 17 "planted.stv" 12 1 bad.empty_difference
+site 18 "planted.stv" 13 1 bad.range_of_type
+site 19 "planted.stv" 14 1 bad.mask_too_wide
+site 20 "planted.stv" 15 1 bad.remainder_of_more
+site 21 "planted.stv" 15 2 bad.remainder_of_more
+site 22 "planted.stv" 15 3 bad.remainder_of_more
+site 23 "planted.stv" 16 1 bad.shift_too_short
+site 24 "planted.stv" 16 2 bad.shift_too_short
+site 25 "planted.stv" 17 1 bad.read_again
+site 26 "planted.stv" 18 1 bad.later_check
+site 27 "planted.stv" 18 2 bad.later_check
+site 28 "planted.stv" 19 1 bad.lost_sum
+site 29 "planted.stv" 19 3 bad.lost_sum
+site 30 "planted.stv" 19 2 bad.lost_sum
+fn @0 bad.off_by_one(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = le t4 %1 %2
+  cbr %3 b1() b2()
+b1():
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !0
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  ret %6
+b2():
+  ret 0
+}
+fn @1 good.off_by_one(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = lt t4 %1 %2
+  cbr %3 b1() b2()
+b1():
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !0
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  ret %6
+b2():
+  ret 0
+}
+fn @2 bad.other_branch(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = lt t4 %1 %2
+  cbr %3 b1() b2()
+b1():
+  ret 0
+b2():
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !1
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  ret %6
+}
+fn @3 good.other_branch(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = lt t4 %1 %2
+  %4 = not t4 %3
+  cbr %4 b1() b2()
+b1():
+  ret 0
+b2():
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !1
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+}
+fn @4 bad.not_dominating(t9, t2, t4) -> t1 {
+b0(%0: t9, %1: t2, %2: t4):
+  cbr %2 b1() b2()
+b1():
+  %3 = slice.len t2 %0
+  check.bounds () %1 %3 !2
+  br b3()
+b2():
+  br b3()
+b3():
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !3
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  ret %6
+}
+fn @5 good.not_dominating(t9, t2, t4) -> t1 {
+b0(%0: t9, %1: t2, %2: t4):
+  %3 = slice.len t2 %0
+  check.bounds () %1 %3 !2
+  cbr %2 b1() b2()
+b1():
+  br b3()
+b2():
+  br b3()
+b3():
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !3
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  ret %6
+}
+fn @6 bad.old_loop_value(t9, t2, t2) -> t1 {
+b0(%0: t9, %1: t2, %2: t2):
+  %3 = slice.len t2 %0
+  %4 = lt t4 %1 %3
+  cbr %4 b1(%1, 0) b4(0)
+b1(%5: t2, %6: t1):
+  %7 = lt t4 %5 %2
+  cbr %7 b2() b3()
+b2():
+  %8 = slice.len t2 %0
+  check.bounds () %5 %8 !4
+  %9 = addr.elem t5 %0 %5
+  %10 = load t1 %9
+  %11 = add.wrap t1 %6 %10
+  %12 = add.wrap t2 %5 1
+  br b1(%12, %11)
+b3():
+  br b4(%6)
+b4(%13: t1):
+  ret %13
+}
+fn @7 good.old_loop_value(t9, t2, t2) -> t1 {
+b0(%0: t9, %1: t2, %2: t2):
+  %3 = slice.len t2 %0
+  %4 = lt t4 %1 %3
+  cbr %4 b1() b5(0)
+b1():
+  br b2(%1, 0)
+b2(%5: t2, %6: t1):
+  %7 = lt t4 %5 %2
+  cbr %7 b3() b4()
+b3():
+  %8 = slice.len t2 %0
+  check.bounds () %1 %8 !4
+  %9 = addr.elem t5 %0 %1
+  %10 = load t1 %9
+  %11 = add.wrap t1 %6 %10
+  %12 = add.wrap t2 %5 1
+  br b2(%12, %11)
+b4():
+  br b5(%6)
+b5(%13: t1):
+  ret %13
+}
+fn @8 bad.next_value(t9) -> t1 {
+b0(%0: t9):
+  br b1(0, 0)
+b1(%1: t2, %2: t1):
+  %3 = slice.len t2 %0
+  %4 = lt t4 %1 %3
+  cbr %4 b2() b3()
+b2():
+  %5 = add t2 %1 1 !5
+  %6 = slice.len t2 %0
+  check.bounds () %5 %6 !6
+  %7 = addr.elem t5 %0 %5
+  %8 = load t1 %7
+  %9 = add.wrap t1 %2 %8
+  br b1(%5, %9)
+b3():
+  ret %2
+}
+fn @9 good.next_value(t9) -> t1 {
+b0(%0: t9):
+  br b1(0, 0)
+b1(%1: t2, %2: t1):
+  %3 = slice.len t2 %0
+  %4 = lt t4 %1 %3
+  cbr %4 b2() b3()
+b2():
+  %5 = add t2 %1 1 !5
+  %6 = slice.len t2 %0
+  check.bounds () %1 %6 !6
+  %7 = addr.elem t5 %0 %1
+  %8 = load t1 %7
+  %9 = add.wrap t1 %2 %8
+  br b1(%5, %9)
+b3():
+  ret %2
+}
+fn @10 bad.mixed_widths(t9, t1) -> t1 {
+b0(%0: t9, %1: t1):
+  %2 = cast t2 %1
+  %3 = cast.wrap t0 %1
+  %4 = cast t2 %3
+  %5 = slice.len t2 %0
+  %6 = lt t4 %4 %5
+  cbr %6 b1() b2()
+b1():
+  %7 = slice.len t2 %0
+  check.bounds () %2 %7 !7
+  %8 = addr.elem t5 %0 %2
+  %9 = load t1 %8
+  ret %9
+b2():
+  ret 0
+}
+fn @11 good.mixed_widths(t9, t1) -> t1 {
+b0(%0: t9, %1: t1):
+  %2 = cast t2 %1
+  %3 = slice.len t2 %0
+  %4 = lt t4 %2 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = cast t2 %1
+  %6 = slice.len t2 %0
+  check.bounds () %5 %6 !7
+  %7 = addr.elem t5 %0 %5
+  %8 = load t1 %7
+  ret %8
+b2():
+  ret 0
+}
+fn @12 bad.signed_index(t9, t3) -> t1 {
+b0(%0: t9, %1: t3):
+  %2 = slice.len t2 %0
+  check.bounds () 3 %2 !8
+  %3 = lt t4 %1 4
+  cbr %3 b1() b2()
+b1():
+  %4 = cast.wrap t2 %1
+  %5 = slice.len t2 %0
+  check.bounds () %4 %5 !9
+  %6 = addr.elem t5 %0 %4
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @13 good.signed_index(t9, t3) -> t1 {
+b0(%0: t9, %1: t3):
+  %2 = slice.len t2 %0
+  check.bounds () 3 %2 !8
+  %3 = cast.wrap t2 %1
+  %4 = lt t4 %3 %2
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %3 %5 !9
+  %6 = addr.elem t5 %0 %3
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @14 bad.other_slice(t9, t9, t2) -> t1 {
+b0(%0: t9, %1: t9, %2: t2):
+  %3 = slice.len t2 %1
+  %4 = lt t4 %2 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %2 %5 !10
+  %6 = addr.elem t5 %0 %2
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @15 good.other_slice(t9, t9, t2) -> t1 {
+b0(%0: t9, %1: t9, %2: t2):
+  %3 = slice.len t2 %1
+  %4 = slice.len t2 %0
+  %5 = eq t4 %3 %4
+  cbr %5 b1() b3()
+b1():
+  %6 = lt t4 %2 %3
+  cbr %6 b2() b3()
+b2():
+  %7 = slice.len t2 %0
+  check.bounds () %2 %7 !10
+  %8 = addr.elem t5 %0 %2
+  %9 = load t1 %8
+  ret %9
+b3():
+  ret 0
+}
+fn @16 bad.other_assert(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = lt t4 %1 %2
+  %4 = le t4 %1 %2
+  call () @18 %3 %4 !11
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !12
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+}
+fn @17 good.other_assert(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = lt t4 %1 %2
+  %4 = le t4 %1 %2
+  call () @18 %4 %3 !11
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !12
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+}
+fn @18 help.second(t4, t4) {
+b0(%0: t4, %1: t4):
+  cbr %1 b1() b2()
+b1():
+  ret
+b2():
+  panic.assert () !11
+  unreachable
+}
+fn @19 bad.wrapping_sum(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = add.wrap t2 %1 1
+  %3 = slice.len t2 %0
+  %4 = lt t4 %2 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !13
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @20 good.wrapping_sum(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = add t2 %1 1 !14
+  %3 = slice.len t2 %0
+  %4 = lt t4 %2 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !13
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @21 bad.part_of_slice(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  check.bounds () 1 %2 !15
+  %3 = addr.elem t5 %0 0
+  %4 = slice.make t9 %3 2
+  %5 = lt t4 %1 %2
+  cbr %5 b1() b2()
+b1():
+  %6 = slice.len t2 %4
+  check.bounds () %1 %6 !16
+  %7 = addr.elem t5 %4 %1
+  %8 = load t1 %7
+  ret %8
+b2():
+  ret 0
+}
+fn @22 good.part_of_slice(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  check.bounds () 1 %2 !15
+  %3 = addr.elem t5 %0 0
+  %4 = slice.make t9 %3 2
+  %5 = lt t4 %1 2
+  cbr %5 b1() b2()
+b1():
+  %6 = slice.len t2 %4
+  check.bounds () %1 %6 !16
+  %7 = addr.elem t5 %4 %1
+  %8 = load t1 %7
+  ret %8
+b2():
+  ret 0
+}
+fn @23 bad.empty_difference(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = sub.sat t2 %2 1
+  %4 = le t4 %1 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !17
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @24 good.empty_difference(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = sub.sat t2 %2 1
+  %4 = lt t4 %1 %3
+  cbr %4 b1() b2()
+b1():
+  %5 = slice.len t2 %0
+  check.bounds () %1 %5 !17
+  %6 = addr.elem t5 %0 %1
+  %7 = load t1 %6
+  ret %7
+b2():
+  ret 0
+}
+fn @25 bad.range_of_type(t7, t8, t0) -> t1 {
+b0(%0: t7, %1: t8, %2: t0):
+  %3 = cast t2 %2
+  check.bounds () %3 255 !18
+  %4 = addr.elem t5 %0 %3
+  %5 = load t1 %4
+  ret %5
+}
+fn @26 good.range_of_type(t7, t8, t0) -> t1 {
+b0(%0: t7, %1: t8, %2: t0):
+  %3 = cast t2 %2
+  check.bounds () %3 256 !18
+  %4 = addr.elem t5 %1 %3
+  %5 = load t1 %4
+  ret %5
+}
+fn @27 bad.mask_too_wide(t6, t2) -> t1 {
+b0(%0: t6, %1: t2):
+  %2 = and t2 %1 4
+  check.bounds () %2 4 !19
+  %3 = addr.elem t5 %0 %2
+  %4 = load t1 %3
+  ret %4
+}
+fn @28 good.mask_too_wide(t6, t2) -> t1 {
+b0(%0: t6, %1: t2):
+  %2 = and t2 %1 3
+  check.bounds () %2 4 !19
+  %3 = addr.elem t5 %0 %2
+  %4 = load t1 %3
+  ret %4
+}
+fn @29 bad.remainder_of_more(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = add t2 %2 1 !20
+  %4 = rem t2 %1 %3 !21
+  %5 = slice.len t2 %0
+  check.bounds () %4 %5 !22
+  %6 = addr.elem t5 %0 %4
+  %7 = load t1 %6
+  ret %7
+}
+fn @30 good.remainder_of_more(t9, t2) -> t1 {
+b0(%0: t9, %1: t2):
+  %2 = slice.len t2 %0
+  %3 = rem t2 %1 %2 !21
+  %4 = slice.len t2 %0
+  check.bounds () %3 %4 !22
+  %5 = addr.elem t5 %0 %3
+  %6 = load t1 %5
+  ret %6
+}
+fn @31 bad.shift_too_short(t6, t1) -> t1 {
+b0(%0: t6, %1: t1):
+  %2 = shr t1 %1 29 !23
+  %3 = cast t2 %2
+  check.bounds () %3 4 !24
+  %4 = addr.elem t5 %0 %3
+  %5 = load t1 %4
+  ret %5
+}
+fn @32 good.shift_too_short(t6, t1) -> t1 {
+b0(%0: t6, %1: t1):
+  %2 = shr t1 %1 30 !23
+  %3 = cast t2 %2
+  check.bounds () %3 4 !24
+  %4 = addr.elem t5 %0 %3
+  %5 = load t1 %4
+  ret %5
+}
+fn @33 bad.read_again(t9, t13, t2) -> t1 {
+b0(%0: t9, %1: t13, %2: t2):
+  %3 = addr.field t11 %1 0
+  %4 = load t2 %3
+  %5 = slice.len t2 %0
+  %6 = lt t4 %4 %5
+  cbr %6 b1() b2()
+b1():
+  store () %3 %2
+  %7 = load t2 %3
+  %8 = slice.len t2 %0
+  check.bounds () %7 %8 !25
+  %9 = addr.elem t5 %0 %7
+  %10 = load t1 %9
+  ret %10
+b2():
+  ret 0
+}
+fn @34 good.read_again(t9, t13, t2) -> t1 {
+b0(%0: t9, %1: t13, %2: t2):
+  %3 = addr.field t11 %1 0
+  %4 = load t2 %3
+  %5 = slice.len t2 %0
+  %6 = lt t4 %4 %5
+  cbr %6 b1() b2()
+b1():
+  store () %3 %2
+  %7 = load t2 %3
+  %8 = slice.len t2 %0
+  check.bounds () %4 %8 !25
+  %9 = addr.elem t5 %0 %4
+  %10 = load t1 %9
+  ret %10
+b2():
+  ret 0
+}
+fn @35 bad.later_check(t12, t2) -> t1 {
+b0(%0: t12, %1: t2):
+  %2 = slice.len t2 %0
+  check.bounds () %1 %2 !26
+  %3 = addr.elem t10 %0 %1
+  store () %3 7
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !27
+  %5 = addr.elem t10 %0 %1
+  %6 = load t1 %5
+  ret %6
+}
+fn @36 good.later_check(t12, t2) -> t1 {
+b0(%0: t12, %1: t2):
+  %2 = slice.len t2 %0
+  check.bounds () %1 %2 !26
+  %3 = addr.elem t10 %0 %1
+  store () %3 7
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !27
+  %5 = addr.elem t10 %0 %1
+  %6 = load t1 %5
+  ret %6
+}
+fn @37 bad.lost_sum(t9, t2, t1) -> t1 {
+b0(%0: t9, %1: t2, %2: t1):
+  %3 = slice.len t2 %0
+  check.bounds () %1 %3 !28
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !29
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  %7 = add t1 %2 1 !30
+  ret %6
+}
+fn @38 good.lost_sum(t9, t2, t1) -> t1 {
+b0(%0: t9, %1: t2, %2: t1):
+  %3 = slice.len t2 %0
+  check.bounds () %1 %3 !28
+  %4 = slice.len t2 %0
+  check.bounds () %1 %4 !29
+  %5 = addr.elem t5 %0 %1
+  %6 = load t1 %5
+  %7 = add t1 %2 1 !30
+  ret %6
+}

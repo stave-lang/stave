@@ -22,4 +22,6 @@ import Checked.Rows
 import Checked.Main
 import Checked.Delete
 import Checked.Retarget
+import Checked.Fast
+import Checked.FastOk
 import Checked.Examples

@@ -114,8 +114,7 @@ theorem CxOk.fl_get (hcx : CxOk M w cx) {q d j : Nat} {I : Inst} (h : cx.fl[q]? 
 
 theorem CxOk.defInst_def (hcx : CxOk M w cx) {v q d j : Nat} {I : Inst} (h : cx.defInst v = some q)
     (hq : cx.fl[q]? = some (d, j, I)) : I.res = some v ∧ IsDef cx.bs v (.inst d j) := by
-  rw [hcx.hdefInst] at h
-  obtain ⟨b', j', I', h1, h2⟩ := defInstOf_some h
+  obtain ⟨b', j', I', h1, h2⟩ := hcx.hdefInst h
   rw [← hcx.hfl, hq] at h1
   cases h1
   have ⟨hd, hI, _⟩ := hcx.fl_get hq

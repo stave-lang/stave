@@ -664,7 +664,12 @@ def stSubSat (v : Nat) (I : Inst) : E (List Triple) :=
     | none => .error RJ_SOURCE
   | _ => .error RJ_SOURCE
 
--- BITS: `and`, `rem`, `shr` of unsigned values are at most their operands
+def stShift (v : Nat) (o0 o1 : Opnd) (top : W128) (st : List Triple) : List Triple :=
+  match cx.kst o1, cx.tOp o0 false (cx.intTyOf v).2.2 with
+  | some cy, .ok _ =>
+    if cy.hi == 0 && cy.lo.toNat < (cx.intTyOf v).2.2 && top.hi == 0 then push st (nodeVal v) NZERO ⟨0, top.lo >>> cy.lo⟩ else st
+  | _, _ => st
+
 def stBits (v : Nat) (I : Inst) : E (List Triple) :=
   match cx.topOf v with
   | none => .error RJ_OPERAND
@@ -673,7 +678,7 @@ def stBits (v : Nat) (I : Inst) : E (List Triple) :=
     | [o0, o1] =>
       if !(I.op == .and || I.op == .rem || I.op == .shr) then .error RJ_SOURCE else do
       let px ← cx.typedOp o0 top
-      if I.op == .shr then .ok (push [] (nodeVal v) px.n px.k) else do
+      if I.op == .shr then .ok (cx.stShift v o0 o1 top (push [] (nodeVal v) px.n px.k)) else do
       let py ← cx.typedOp o1 top
       if I.op == .rem && py.n.k == ND_ZERO && lt py.k one then .error RJ_SOURCE
       else .ok (push (push [] (nodeVal v) px.n px.k) (nodeVal v) py.n (if I.op == .and then py.k else addRaw py.k neg1))

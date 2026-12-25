@@ -1,0 +1,120 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+decl d0 struct held.Pair
+decl d1 struct held.Cell
+type t0 int u 32
+type t1 int u size
+type t2 int s size
+type t3 adt d1
+type t4 adt d0
+type t5 array t0 4
+type t6 ref t4
+type t7 ref mut t4
+type t8 ref t5
+type t9 ptr mut t0
+type t10 ref t0
+type t11 ref mut t0
+type t12 ref mut t5
+type t13 ref t3
+type t14 ptr mut t4
+type t15 ref mut t3
+shape t3 struct t0
+shape t4 struct t0 t3
+cell d1
+fn @0 held.get(t6) -> t0 {
+b0(%0: t6):
+  %1 = addr.field t10 %0 0
+  %2 = load t0 %1
+  ret %2
+}
+fn @1 held.put(t9, t0) {
+b0(%0: t9, %1: t0):
+  store () %0 %1
+  ret
+}
+fn @2 changed.direct(t6, t9) -> t0 {
+b0(%0: t6, %1: t9):
+  %2 = addr.field t10 %0 0
+  %3 = load t0 %2
+  store () %1 11
+  %4 = load t0 %2
+  %5 = add.wrap t0 %3 %4
+  ret %5
+}
+fn @3 changed.through_calls(t6, t9) -> t0 {
+b0(%0: t6, %1: t9):
+  %2 = call t0 @0 %0
+  call () @1 %1 12
+  %3 = call t0 @0 %0
+  %4 = add.wrap t0 %2 %3
+  ret %4
+}
+fn @4 changed.element(t8, t9) -> t0 {
+b0(%0: t8, %1: t9):
+  %2 = addr.elem t10 %0 0
+  %3 = load t0 %2
+  store () %1 13
+  %4 = load t0 %2
+  %5 = add.wrap t0 %3 %4
+  ret %5
+}
+fn @5 same.in_cell(t6, t9) -> t0 {
+b0(%0: t6, %1: t9):
+  %2 = addr.field t13 %0 1
+  %3 = addr.field t10 %2 0
+  %4 = load t0 %3
+  store () %1 14
+  %5 = load t0 %3
+  %6 = add.wrap t0 %4 %5
+  ret %6
+}
+fn @6 same.unique(t7) -> t0 {
+b0(%0: t7):
+  %1 = addr.field t11 %0 0
+  %2 = load t0 %1
+  store () %1 15
+  %3 = load t0 %1
+  %4 = add.wrap t0 %2 %3
+  ret %4
+}
+fn @7 same.value(t6, t9) -> t0 {
+b0(%0: t6, %1: t9):
+  %2 = addr.field t10 %0 0
+  %3 = load t0 %2
+  store () %1 %3
+  %4 = load t0 %2
+  %5 = add.wrap t0 %3 %4
+  ret %5
+}
+fn @8 held.all() {
+b0():
+  %0 = slot t7
+  %1 = slot t12
+  %2 = addr.field t11 %0 0
+  %3 = addr.field t15 %0 1
+  %4 = addr.field t11 %3 0
+  %5 = addr.elem t11 %1 0
+  store () %2 1
+  store () %4 2
+  store () %5 3
+  %6 = cast t9 %2
+  %7 = cast t9 %4
+  %8 = cast t9 %5
+  %9 = cast t6 %0
+  %10 = cast t8 %1
+  %11 = call t0 @0 %9
+  store () %2 4
+  %12 = call t0 @0 %9
+  %13 = call t0 @2 %9 %6
+  %14 = call t0 @3 %9 %6
+  %15 = call t0 @4 %10 %8
+  %16 = call t0 @5 %9 %7
+  %17 = call t0 @6 %0
+  %18 = call t0 @7 %9 %6
+  ret
+}
+fn @9 runtime.start.entry(t1) {
+b0(%0: t1):
+  call () @8
+  %1 = intrinsic.syscall1 t2 231 0
+  unreachable
+}

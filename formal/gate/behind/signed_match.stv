@@ -1,0 +1,19 @@
+import std.io;
+
+fn pick(x: i32) -> u32 {
+    return match x {
+        -40 => 1, -30 => 2, -20 => 3, -10 => 4, 0 => 5, 10 => 6, 20 => 7, 30 => 8, 40 => 9,
+        _ => 0,
+    };
+}
+
+fn main() -> i32 {
+    let mut x: i32 = -40;
+    let mut n: u32 = 0;
+    while x <= 40 {
+        n = n * 3 + pick(x);
+        x = x + 10;
+    }
+    io.print(f"{n}\n");
+    return 0;
+}

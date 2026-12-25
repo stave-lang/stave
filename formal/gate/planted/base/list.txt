@@ -1,0 +1,13 @@
+step_of_rows | [1,2,3,4,5,6] 1 1 ; [1,2,3,4,5,6] 0 1 ; [1,2,3,4,5,6] 2 0 | - | The elements of this slice are arrays of two. The address steps by one number instead of one array.
+ran_in_one_arm | 0 4294967295 1 ; 1 4294967295 1 ; 0 2 3 | - | The equal sum before it ran in one arm only. On the other way nothing traps any more.
+load_over_store | [1,2,3,4] 7 | - | Between two loads of one place there is a store to it.
+length_of_other | [1,2] [1,2,3] ; [] [1] | - | The length of the other slice is reused.
+other_chunk | 20 ; 6 ; 3 | - | n - 4 and n - 8 are taken for one value.
+swapped_operands | 5 3 ; 4 4 | - | x - y and y - x are taken for one value.
+wrapped_for_checked | 4294967295 1 ; 5 6 | - | The sum that wraps is taken for the sum that traps.
+lost_store | [1,2,3,4] 7 | - | The last store before the return is gone. The caller can read it.
+early_trap | 0 7 0 ; 3 7 2 ; 2 7 0 | - | A division moved out of a loop that may run no round at all.
+one_question | none | - | Two questions to the outside became one. The second answer may be another one.
+load_before_store | [1,2,3,4] 7 | - | A load moved over a store to the same place.
+second_masked_store | [0,0,0,0] [1,2,3,4] 3 | - | Two equal masked stores with a store between them. The second one is gone.
+stale_masked_load | [1,2,3,4] 3 | - | Two equal masked loads with a store between them are taken for one value.

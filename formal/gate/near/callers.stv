@@ -1,0 +1,35 @@
+import std.io;
+
+fn item<T: Copy + Frozen>(xs: &[T], i: usize) -> T requires(i < xs.len()) {
+    return xs[i];
+}
+
+fn twice(xs: &[u32]) -> u32 {
+    if 1 < xs.len() {
+        return item(xs, 0) + item(xs, 1);
+    }
+    return 0;
+}
+
+rec fn down<const K: u32>(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) {
+    if i == 0 {
+        return xs[0];
+    }
+    return xs[i] + down::<K>(xs, i - 1);
+}
+
+fn start(xs: &[u32]) -> u32 {
+    if 2 < xs.len() {
+        return down::<3>(xs, 2);
+    }
+    return 7;
+}
+
+fn main() -> i32 {
+    let v: [u32; 3] = [1, 2, 3];
+    let a = twice(&v);
+    let b = start(&v);
+    let c = start(&v[0..1]);
+    io.print(f"{a} {b} {c}\n");
+    return 0;
+}
