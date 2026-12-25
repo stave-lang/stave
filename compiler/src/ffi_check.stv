@@ -26,6 +26,7 @@ import callgraph;
 import consteval;
 import decls;
 import diag;
+import diag_reg;
 import diag_sigs;
 import diag_tc;
 import files;
@@ -144,6 +145,27 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
             d.role("first", ff, fs, fz);
             d.end(nf, ns, nz);
         }
+    }
+}
+
+pub fn link_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nsrc: usize) {
+    if fl.links.len() == 0 { return; }
+    let mut known = col.filled(nsrc, false);
+    for k in 0..ds.decls() {
+        if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & decls.F_EXTERN_IMPORT == 0 || sg.sflags.as_slice()[k] & sigs.SF_ABI_C == 0 { continue; }
+        known.as_mut_slice()[md.mod_file.as_slice()[ds.module.as_slice()[k] as usize] as usize] = true;
+    }
+    for k in 0..d.len() {
+        let f = d.file.as_slice()[k];
+        if (f as usize) < nsrc && d.severity(k) == diag_reg.SEV_ERROR { known.as_mut_slice()[f as usize] = true; }
+    }
+    for r in 0..fl.links.len() {
+        let f = fl.linked_file(r);
+        if f != NONE && known.as_slice()[f as usize] { continue; }
+        let lo = fl.links.key_lo.as_slice()[r];
+        d.begin(1002, "link-module");
+        d.arg("key", fl.links.module.get_ref(r).as_bytes());
+        d.end(nsrc as% u32 + fl.links.man.as_slice()[r], lo, fl.links.key_hi.as_slice()[r] - lo);
     }
 }
 

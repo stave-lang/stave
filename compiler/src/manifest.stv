@@ -792,9 +792,14 @@ pub struct Dep {
     pub path_hi: u32,
 }
 
-// What discovery reads from a manifest: `name` and `kind` (strings) with their value spans
-// (`NO_SPAN` when the key is absent; a `kind` that is no string has none), and the dependency
-// tables in manifest order, each with the target it applies to ("" for `[dependencies]`).
+pub struct Link {
+    pub target: string.String,
+    pub module: string.String,
+    pub library: string.String,
+    pub key_lo: u32,
+    pub key_hi: u32,
+}
+
 pub struct Manifest {
     pub name: Option<string.String>,
     pub name_lo: u32,
@@ -804,6 +809,7 @@ pub struct Manifest {
     pub kind_hi: u32,
     pub dep_target: vec.Vec<string.String>,
     pub deps: vec.Vec<Dep>,
+    pub links: vec.Vec<Link>,
     pub run_lo: u32,
     pub run_hi: u32,
     pub has_lib: bool,
@@ -812,6 +818,23 @@ pub struct Manifest {
 // The names a `[target.<t>]` table may use.
 pub fn known_target(t: &[u8]) -> bool {
     return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
+}
+
+pub fn system_library(target: &[u8]) -> &str {
+    if text.starts_with(target, mem.str_bytes("x86_64-linux")) || text.starts_with(target, mem.str_bytes("aarch64-linux")) { return "libc.so.6"; }
+    return "";
+}
+
+pub fn is_shared_library(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for k in 0..name.len() {
+        if name[k] < 32 || name[k] == 127 { return false; }
+    }
+    let linked_in = [".a", ".o", ".lib", ".obj"];
+    for k in 0..linked_in.len() {
+        if text.ends_with(name, mem.str_bytes(linked_in[k])) { return false; }
+    }
+    return true;
 }
 
 // The tables and entries of src, and the error that stopped the parse, if any.
@@ -864,9 +887,18 @@ fn read_deps(d: &Doc, t: u32, target: &[u8], m: &mut Manifest) {
     }
 }
 
+fn read_links(d: &Doc, t: u32, target: &[u8], m: &mut Manifest) {
+    for e in 0..d.e_table.len() {
+        if d.e_table.as_slice()[e] != t || d.e_kind.as_slice()[e] != V_STR { continue; }
+        let library = d.e_str.get_ref(e).as_slice();
+        if !is_shared_library(library) { continue; }
+        m.links.push(Link.{ target: text.string_of(target), module: text.string_of(d.e_key.get_ref(e).as_slice()), library: text.string_of(library), key_lo: d.e_klo.as_slice()[e], key_hi: d.e_khi.as_slice()[e] });
+    }
+}
+
 // The manifest as discovery reads it: the keys of the tables that parsed.
 pub fn read_back(d: &Doc) -> Manifest {
-    let mut m = Manifest.{ name: Option.None, name_lo: NO_SPAN, name_hi: NO_SPAN, kind: Option.None, kind_lo: NO_SPAN, kind_hi: NO_SPAN, dep_target: vec.Vec::<string.String>.new(), deps: vec.Vec::<Dep>.new(), run_lo: NO_SPAN, run_hi: NO_SPAN, has_lib: false };
+    let mut m = Manifest.{ name: Option.None, name_lo: NO_SPAN, name_hi: NO_SPAN, kind: Option.None, kind_lo: NO_SPAN, kind_hi: NO_SPAN, dep_target: vec.Vec::<string.String>.new(), deps: vec.Vec::<Dep>.new(), links: vec.Vec::<Link>.new(), run_lo: NO_SPAN, run_hi: NO_SPAN, has_lib: false };
     for e in 0..d.e_table.len() {
         if d.e_table.as_slice()[e] != 0 { continue; }
         let key = d.e_key.get_ref(e).as_slice();
@@ -902,11 +934,15 @@ pub fn read_back(d: &Doc) -> Manifest {
                         match d.sub_table(te) {
                             Option.Some(tt) => {
                                 for de in 0..d.e_table.len() {
-                                    if d.e_table.as_slice()[de] == tt && text.eq_str(d.e_key.get_ref(de).as_slice(), "dependencies") {
-                                        match d.sub_table(de) {
-                                            Option.Some(dt) => { read_deps(d, dt, tkey, &mut m); }
-                                            Option.None => {}
+                                    if d.e_table.as_slice()[de] != tt { continue; }
+                                    let has_deps = text.eq_str(d.e_key.get_ref(de).as_slice(), "dependencies");
+                                    let has_links = text.eq_str(d.e_key.get_ref(de).as_slice(), "link");
+                                    match d.sub_table(de) {
+                                        Option.Some(dt) => {
+                                            if has_deps { read_deps(d, dt, tkey, &mut m); }
+                                            if has_links && mem.str_bytes(system_library(tkey)).len() > 0 { read_links(d, dt, tkey, &mut m); }
                                         }
+                                        Option.None => {}
                                     }
                                 }
                             }
@@ -930,6 +966,23 @@ pub fn effective_deps(m: &Manifest, name: &str, alias: &str) -> vec.Vec<Dep> {
     if mem.str_bytes(alias).len() > 0 { apply(m, mem.str_bytes(alias), &mut out); }
     if !text.eq_str(mem.str_bytes(name), alias) { apply(m, mem.str_bytes(name), &mut out); }
     return out;
+}
+
+pub fn effective_links(m: &Manifest, name: &str, alias: &str) -> vec.Vec<bool> {
+    let mut on = vec.Vec::<bool>.with_capacity(m.links.len());
+    for k in 0..m.links.len() {
+        let l = m.links.get_ref(k);
+        let own = text.eq_str(l.target.as_bytes(), name);
+        let mut used = own || text.eq_str(l.target.as_bytes(), alias);
+        if used && !own {
+            for j in 0..m.links.len() {
+                let o = m.links.get_ref(j);
+                if text.eq_str(o.target.as_bytes(), name) && text.eq(o.module.as_bytes(), l.module.as_bytes()) { used = false; }
+            }
+        }
+        on.push(used);
+    }
+    return on;
 }
 
 pub fn overlay_deps(m: &Manifest, name: &str, alias: &str, sub: &str, out: &mut vec.Vec<Dep>) {

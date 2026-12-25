@@ -2418,7 +2418,7 @@ fix = { description = "run on a `{target}` host, or pass a `--target` this host 
 code = "E1002"
 severity = "error"
 area = "driver"
-rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; in `[lib]`, a `host`, `panic`, or `stack` value the key does not take, or `stderr = true` with `host = \"hooks\"`; a `[run]` table in a library that `stave build` writes for C; located in `stave.toml`"
+rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; in `[lib]`, a `host`, `panic`, or `stack` value the key does not take, or `stderr = true` with `host = \"hooks\"`; a `[run]` table in a library that `stave build` writes for C; in `[target.<T>.link]`, the table for a target without C libraries (`link-target`), a value that names no shared library: empty, with a control character, or ending in `.a`, `.o`, `.lib`, `.obj` (`link-library`), a table where a library name belongs (`link-path`), a key that is no module of the package with an `extern \"C\"` import (`link-module`: checked for every target, not for a module with an error); located in `stave.toml`"
 holes = { key = "source", expected = "text-literal", root = "text-literal" }
 choices = { expected = ["string", "integer", "boolean", "array", "table"], root = ["src/main.stv", "src/lib.stv"] }
 message = "unknown key `{key}` in `stave.toml`"
@@ -2514,6 +2514,26 @@ fix = { description = "remove `[run]`: the stack of a library's calls is `stack`
 message = "`stderr` in `[lib]` needs `host = \"linux\"`"
 labels = [{ at = "primary", text = "a library with `host = \"hooks\"` writes nothing" }]
 fix = { description = "remove `stderr`: the `panic` hook gets the report" }
+
+[diag.cases.link-target]
+message = "target `{key}` has no C libraries"
+labels = [{ at = "primary", text = "nothing can be linked for this target" }]
+fix = { description = "remove `[target.{key}.link]`" }
+
+[diag.cases.link-library]
+message = "{key} in a `link` table is not the name of a shared library"
+labels = [{ at = "primary", text = "not a shared library" }]
+fix = { description = "write the file name the system loads, such as `\"libz.so.1\"`; static libraries and object files cannot be linked" }
+
+[diag.cases.link-path]
+message = "`{key}` in a `link` table holds a table, not the name of a library"
+labels = [{ at = "primary", text = "no library name" }]
+fix = { description = "write a module path with a dot as one key, in quotes: `\"db.sqlite\" = \"libsqlite3.so.0\"`" }
+
+[diag.cases.link-module]
+message = "`{key}` in a `link` table is no module of this package with an `extern \"C\"` import"
+labels = [{ at = "primary", text = "no module imports C functions under this path" }]
+fix = { description = "write the path of the module that holds the `extern \"C\"` block, without the package name: `zlib` for `src/zlib.stv`, `\"db.sqlite\"` for `src/db/sqlite.stv`" }
 
 [[diag]]
 code = "E1003"

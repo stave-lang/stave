@@ -36,6 +36,10 @@ pub const C_LIB_PANIC: u8 = 20;
 pub const C_LIB_STACK: u8 = 21;
 pub const C_LIB_RUN: u8 = 22;
 pub const C_LIB_STDERR: u8 = 23;
+pub const C_LINK_TARGET: u8 = 24;
+pub const C_LINK_LIBRARY: u8 = 25;
+pub const C_LINK_PATH: u8 = 26;
+pub const C_LINK_MODULE: u8 = 27;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -64,6 +68,10 @@ pub fn case_name(c: u8) -> &str {
     if c == C_LIB_STACK { return "lib-stack"; }
     if c == C_LIB_RUN { return "lib-run"; }
     if c == C_LIB_STDERR { return "lib-stderr"; }
+    if c == C_LINK_TARGET { return "link-target"; }
+    if c == C_LINK_LIBRARY { return "link-library"; }
+    if c == C_LINK_PATH { return "link-path"; }
+    if c == C_LINK_MODULE { return "link-module"; }
     return "no such case";
 }
 
@@ -539,7 +547,20 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues, gpu: &mut Option<GpuConfig>
     }
 }
 
-// The `[target.<t>]` tables: each names a target and may hold `dependencies`.
+fn links(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
+    let es = d.entries(t);
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        if d.sub_table(e).is_some() {
+            let (lo, hi) = (d.e_klo.as_slice()[e], d.e_khi.as_slice()[e]);
+            let key = src_text(c, lo, hi);
+            out.e1002(c.man, C_LINK_PATH, lo, hi, key.as_slice(), mem.str_bytes(""));
+        } else if expect_string(d, c, out, e) && !manifest.is_shared_library(d.e_str.get_ref(e).as_slice()) {
+            bad_value(d, c, out, e, C_LINK_LIBRARY);
+        }
+    }
+}
+
 fn targets(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     let es = d.entries(t);
     for i in 0..es.len() {
@@ -558,6 +579,15 @@ fn targets(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
                     if text.eq_str(d.e_key.get_ref(de).as_slice(), "dependencies") {
                         match expect_table(d, c, out, de) {
                             Option.Some(dt) => { deps(d, c, out, dt); }
+                            Option.None => {}
+                        }
+                    } else if text.eq_str(d.e_key.get_ref(de).as_slice(), "link") {
+                        if mem.str_bytes(manifest.system_library(d.e_key.get_ref(te).as_slice())).len() == 0 {
+                            out.e1002(c.man, C_LINK_TARGET, d.e_klo.as_slice()[de], d.e_khi.as_slice()[de], d.e_key.get_ref(te).as_slice(), mem.str_bytes(""));
+                            continue;
+                        }
+                        match expect_table(d, c, out, de) {
+                            Option.Some(lt) => { links(d, c, out, lt); }
                             Option.None => {}
                         }
                     } else {
