@@ -52,7 +52,7 @@ code owes:
 | `Joined` | a program and its imports in one machine, over one heap: where the libraries above meet |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
 | `A64` | pure Lean decoder, state, step semantics, and core theorems for the integer, branch, load/store, pair, atomic, barrier, hint, PAC/BTI, exception, and system-register subset of AArch64 (FP/NEON/SVE excluded); exe `a64test` |
-| `Arm64` | full 246-constructor AArch64 ISA (including `SimdFp`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system architecture, and `A64Bridge` refinement from `A64`; exe `arm64oracle` |
+| `Arm64` | full 246-constructor AArch64 ISA (including `SimdFp`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system architecture, and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exe `arm64oracle` |
 | `Axioms` | no theorems; its build fails if a theorem of any library rests on an axiom outside the three below or on an opaque definition |
 
 "Certificate" below means data that the search for a proof leaves behind and a small checker reads.

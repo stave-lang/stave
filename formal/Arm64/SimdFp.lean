@@ -1809,7 +1809,7 @@ def decodeSimdFp (w : BitVec 32) : Option SimdFpInst :=
         else if !u && bits15_10 == 0x02 then
           if sh.elemBits <= 32 then some (.rev64 sh rd rn) else none
         else none
-    else if bits21_16 == 0x31 || bits21_16 == 0x30 then
+    else if (bits21_16 == 0x31 || bits21_16 == 0x30) && (bits15_10 == 0x2e || bits15_10 == 0x2a) then
       match VecShape.fromQSize q size with
       | none => none
       | some sh =>

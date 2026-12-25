@@ -317,5 +317,76 @@ theorem a64_step_eret_asks_eret (s : A64.State)
   have hdec : A64.decode 0xd69f03e0#32 = some .eret := by decide
   simp [A64.step, hpc, hmem, hdec, A64.execInstr]
 
+theorem stepPe_nop_matches_a64 (a : A64.State) (st : Arm64.SystemState)
+    (hmatch : stateMatches a st.pe)
+    (ha_align : A64.isAligned a.pc 4 = true)
+    (ha_mem : a.readU32 a.pc = some 0xd503201f#32)
+    (hirq : Arm64.pendingIrqFiring st = none)
+    (hil : st.pe.pstate.il = false)
+    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hbtype : st.pe.pstate.btype = 0#2)
+    (hcode : Arm64.fetchWord32 st.caches st.vmsaCfg.coreId st.pe.pc = 0xd503201f#32) :
+    ∃ a', A64.step a = .next a' ∧ stateMatches a' (Arm64.stepPe st).pe := by
+  have ha_dec : A64.decode 0xd503201f#32 = some (.hint .nop) := by decide
+  have hp_dec : Arm64.decodeInst 0xd503201f#32 = some (.branchSys .nop) := by decide
+  have hp_align : Arm64.isAligned st.pe.pc 4 = true := by
+    rw [hmatch.2.2.1]
+    exact ha_align
+  refine ⟨A64.advance a, ?_, ?_⟩
+  · simp [A64.step, ha_align, ha_mem, ha_dec, A64.execInstr]
+  · have hstep : (Arm64.stepPe st).pe = Arm64.advancePc st.pe := by
+      simp [Arm64.stepPe, hirq, hil, hp_align, Arm64.translateVa, hno_mmu, hcode, hp_dec, hbtype,
+        Arm64.execBranchSys, Arm64.checkIllegalState, Arm64.advancePc]
+      cases hpe_eq : st.pe with
+      | mk gprs sp0 sp1 sp2 sp3 pc ps v z svl pr ffr fpcr fpsr sr excl mem halt wait =>
+        cases hps_eq : ps with
+        | mk n zv c v el spsel d a i f pan uao dit tco ssbs il ss btype =>
+          rw [hpe_eq, hps_eq] at hbtype hil
+          simp_all
+    rw [hstep]
+    exact stateMatches_advance a st.pe hmatch
+
+theorem stepPe_movz_x0_42_matches_a64 (a : A64.State) (st : Arm64.SystemState)
+    (hmatch : stateMatches a st.pe)
+    (ha_align : A64.isAligned a.pc 4 = true)
+    (ha_mem : a.readU32 a.pc = some 0xd2800540#32)
+    (hirq : Arm64.pendingIrqFiring st = none)
+    (hil : st.pe.pstate.il = false)
+    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hbtype : st.pe.pstate.btype = 0#2)
+    (hcode : Arm64.fetchWord32 st.caches st.vmsaCfg.coreId st.pe.pc = 0xd2800540#32) :
+    ∃ a', A64.step a = .next a' ∧ stateMatches a' (Arm64.stepPe st).pe := by
+  have ha_dec : A64.decode 0xd2800540#32 = some (.movWide .movz .x 0#5 42#16 0#2) := by decide
+  have hp_dec : Arm64.decodeInst 0xd2800540#32 = some (.dataProcImm (.movz true 0#2 42#16 0#5)) := by decide
+  have hp_align : Arm64.isAligned st.pe.pc 4 = true := by
+    rw [hmatch.2.2.1]
+    exact ha_align
+  refine ⟨A64.advance (a.writeGpr 0#5 .x 42#64), ?_, ?_⟩
+  · simp [A64.step, ha_align, ha_mem, ha_dec, A64.execInstr]
+    rfl
+  · have hstep : (Arm64.stepPe st).pe = Arm64.advancePc (Arm64.writeGpr64 st.pe 0#5 42#64) := by
+      simp [Arm64.stepPe, hirq, hil, hp_align, Arm64.translateVa, hno_mmu, hcode, hp_dec, hbtype,
+        Arm64.execDataProcImm, Arm64.validMoveWideHw]
+      congr 1
+      cases hpe_eq : st.pe with
+      | mk gprs sp0 sp1 sp2 sp3 pc ps v z svl pr ffr fpcr fpsr sr excl mem halt wait =>
+        cases hps_eq : ps with
+        | mk n zv c v el spsel d a i f pan uao dit tco ssbs il ss btype =>
+          rw [hpe_eq, hps_eq] at hbtype hil
+          simp_all
+    rw [hstep]
+    exact stateMatches_advance _ _ (stateMatches_writeGpr64 a st.pe 0#5 42#64 hmatch)
+
+theorem neon_addV_v16_v17_decode_regression :
+    Option.bind (Arm64.encodeSimdFp (.addV .b16 0#5 1#5 16#5)) Arm64.decodeInst =
+      some (.simdFp (.addV .b16 0#5 1#5 16#5)) ∧
+    Option.bind (Arm64.encodeSimdFp (.addV .b16 0#5 1#5 17#5)) Arm64.decodeInst =
+      some (.simdFp (.addV .b16 0#5 1#5 17#5)) ∧
+    Option.bind (Arm64.encodeSimdFp (.andV true 0#5 1#5 16#5)) Arm64.decodeInst =
+      some (.simdFp (.andV true 0#5 1#5 16#5)) ∧
+    Option.bind (Arm64.encodeSimdFp (.cmeq .s4 0#5 1#5 17#5)) Arm64.decodeInst =
+      some (.simdFp (.cmeq .s4 0#5 1#5 17#5)) := by
+  decide
+
 end A64Bridge
 end Arm64

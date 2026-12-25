@@ -242,27 +242,27 @@ def CanonicalSimdFp : SimdFpInst → Bool
   | .rev16 sh _ _ => sh.elemBits == 8
   | .rev32 sh _ _ => sh.elemBits ≤ 16
   | .rev64 sh _ _ => sh.elemBits ≤ 32
-  | .addV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .subV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .mulV sh _ _ rm => sh.elemBits ≤ 32 && rm != 16#5 && rm != 17#5
-  | .sqadd _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .uqadd _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .sqsub _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .uqsub _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .andV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .bicV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .orrV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .ornV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .eorV _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .bsl _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .bit _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .bif _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmeq _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmhi _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmhs _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmgt _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmge _ _ _ rm => rm != 16#5 && rm != 17#5
-  | .cmtst _ _ _ rm => rm != 16#5 && rm != 17#5
+  | .addV _ _ _ _ => true
+  | .subV _ _ _ _ => true
+  | .mulV sh _ _ _ => sh.elemBits ≤ 32
+  | .sqadd _ _ _ _ => true
+  | .uqadd _ _ _ _ => true
+  | .sqsub _ _ _ _ => true
+  | .uqsub _ _ _ _ => true
+  | .andV _ _ _ _ => true
+  | .bicV _ _ _ _ => true
+  | .orrV _ _ _ _ => true
+  | .ornV _ _ _ _ => true
+  | .eorV _ _ _ _ => true
+  | .bsl _ _ _ _ => true
+  | .bit _ _ _ _ => true
+  | .bif _ _ _ _ => true
+  | .cmeq _ _ _ _ => true
+  | .cmhi _ _ _ _ => true
+  | .cmhs _ _ _ _ => true
+  | .cmgt _ _ _ _ => true
+  | .cmge _ _ _ _ => true
+  | .cmtst _ _ _ _ => true
   | .shlV sh _ _ shift => (encodeShiftImm sh false shift).isSome
   | .ushrV sh _ _ shift => (encodeShiftImm sh true shift).isSome
   | .sshrV sh _ _ shift => (encodeShiftImm sh true shift).isSome
@@ -4236,7 +4236,7 @@ private theorem sf_rt_neon_0e_enter {w : BitVec 32}
           else if !u && bits15_10 == 0x02 then
             if sh.elemBits <= 32 then some (.rev64 sh rd rn) else none
           else none
-      else if bits21_16 == 0x31 || bits21_16 == 0x30 then
+      else if (bits21_16 == 0x31 || bits21_16 == 0x30) && (bits15_10 == 0x2e || bits15_10 == 0x2a) then
         match VecShape.fromQSize q size with
         | none => none
         | some sh =>
@@ -4597,31 +4597,10 @@ private theorem sf_rt_uzp_trn_zip (isQ : Bool) (sh : VecShape) (op : BitVec 6) (
     simp only [hne0, Bool.false_eq_true, ↓reduceIte, vecShape_rt]
     exact hi
 
-private theorem sf_b21_16_ne_30_31 {rm : BitVec 5} (h16 : rm ≠ 16#5) (h17 : rm ≠ 17#5) :
-    (1#1 ++ rm == 0x31#6) = false ∧ (1#1 ++ rm == 0x30#6) = false := by
-  constructor
-  · apply beq_eq_false_iff_ne.mpr; intro heq; apply h17
-    apply BitVec.eq_of_getLsbD_eq; intro k hk
-    have hbit : (1#1 ++ rm).getLsbD k = (0x31#6 : BitVec 6).getLsbD k :=
-      congrArg (fun v => v.getLsbD k) heq
-    rw [bv_lsb_append_right _ _ hk] at hbit
-    exact hbit.trans (by
-      have hkr : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
-      rcases hkr with rfl | rfl | rfl | rfl | rfl <;> decide)
-  · apply beq_eq_false_iff_ne.mpr; intro heq; apply h16
-    apply BitVec.eq_of_getLsbD_eq; intro k hk
-    have hbit : (1#1 ++ rm).getLsbD k = (0x30#6 : BitVec 6).getLsbD k :=
-      congrArg (fun v => v.getLsbD k) heq
-    rw [bv_lsb_append_right _ _ hk] at hbit
-    exact hbit.trans (by
-      have hkr : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 := by omega
-      rcases hkr with rfl | rfl | rfl | rfl | rfl <;> decide)
-
 private theorem sf_rt_bin_arith (op6 : BitVec 6) (sh : VecShape) (b15_10 : BitVec 6)
     (rd rn rm : BitVec 5) (i : SimdFpInst)
     (hop : op6 = 0x0e#6 ∨ op6 = 0x2e#6)
     (h14 : b15_10.getLsbD 4 = false)
-    (hrm16 : rm ≠ 16#5) (hrm17 : rm ≠ 17#5)
     (hi : (match (op6 == 0x2e#6), b15_10.toNat with
       | false, 0x21 => some (.addV sh rd rn rm)
       | true,  0x21 => some (.subV sh rd rn rm)
@@ -4647,29 +4626,29 @@ private theorem sf_rt_bin_arith (op6 : BitVec 6) (sh : VecShape) (b15_10 : BitVe
     have hbit := bv_lsb_eq_of_ext heq (show 0 < 3 by omega)
     rw [show 21 + 0 = 21 by omega, hb21] at hbit; exact absurd hbit (by decide)
   have h21_16 := sf_b21_16_eq_of_parts hb21 hrm
-  have ⟨hn31, hn30⟩ := sf_b21_16_ne_30_31 hrm16 hrm17
   have hne16 : b15_10 ≠ 0x16#6 := by intro heq; rw [heq] at h14; cases h14
   have hne02 : b15_10 ≠ 0x02#6 := by intro heq; subst heq; cases hop with | inl h0 => subst h0; simp at hi | inr h0 => subst h0; simp at hi
   have hne06 : b15_10 ≠ 0x06#6 := by intro heq; subst heq; cases hop with | inl h0 => subst h0; simp at hi | inr h0 => subst h0; simp at hi
   have hne07 : b15_10 ≠ 0x07#6 := by intro heq; subst heq; cases hop with | inl h0 => subst h0; simp at hi | inr h0 => subst h0; simp at hi
+  have hne2e : b15_10 ≠ 0x2e#6 := by intro heq; subst heq; cases hop with | inl h0 => subst h0; simp at hi | inr h0 => subst h0; simp at hi
+  have hne2a : b15_10 ≠ 0x2a#6 := by intro heq; subst heq; cases hop with | inl h0 => subst h0; simp at hi | inr h0 => subst h0; simp at hi
   have hq' : (encBit sh.isQ == 1#1) = sh.isQ := by cases sh.isQ <;> decide
   apply sf_rt_neon_0e_enter hsf hg nc1 nc2 nc3 nc4 nc5
   dsimp only
-  have h21_ne31 : (1#1 ++ rm == 0x31) = false := hn31
-  have h21_ne30 : (1#1 ++ rm == 0x30) = false := hn30
   have hb15_ne16 : (b15_10 == 0x16) = false := beq_eq_false_iff_ne.mpr hne16
   have hb15_ne02 : (b15_10 == 0x02) = false := beq_eq_false_iff_ne.mpr hne02
   have hb15_ne06 : (b15_10 == 0x06) = false := beq_eq_false_iff_ne.mpr hne06
   have hb15_ne07 : (b15_10 == 0x07) = false := beq_eq_false_iff_ne.mpr hne07
-  simp only [hq, hq', hu, hsz, hb21, hrm, hb15, hrn, hrd, h21_16, h21_ne31, h21_ne30,
-    beq_eq_false_iff_ne.mpr h21_3, hb15_ne16, hb15_ne02, hb15_ne06, hb15_ne07,
+  have hb15_ne2e : (b15_10 == 0x2e) = false := beq_eq_false_iff_ne.mpr hne2e
+  have hb15_ne2a : (b15_10 == 0x2a) = false := beq_eq_false_iff_ne.mpr hne2a
+  simp only [hq, hq', hu, hsz, hb21, hrm, hb15, hrn, hrd, h21_16,
+    beq_eq_false_iff_ne.mpr h21_3, hb15_ne16, hb15_ne02, hb15_ne06, hb15_ne07, hb15_ne2e, hb15_ne2a,
     show (1#1 == 1#1) = true from by decide,
     Bool.not_true, Bool.and_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte, vecShape_rt]
   exact hi
 
 private theorem sf_rt_logic (op6 : BitVec 6) (isQ : Bool) (sz : BitVec 2) (rd rn rm : BitVec 5)
     (i : SimdFpInst) (hop : op6 = 0x0e#6 ∨ op6 = 0x2e#6)
-    (hrm16 : rm ≠ 16#5) (hrm17 : rm ≠ 17#5)
     (hi : (match (op6 == 0x2e#6), sz.toNat with
       | false, 0 => some (.andV isQ rd rn rm)
       | false, 1 => some (.bicV isQ rd rn rm)
@@ -4690,17 +4669,16 @@ private theorem sf_rt_logic (op6 : BitVec 6) (isQ : Bool) (sz : BitVec 2) (rd rn
     have hbit := bv_lsb_eq_of_ext heq (show 0 < 3 by omega)
     rw [show 21 + 0 = 21 by omega, hb21] at hbit; exact absurd hbit (by decide)
   have h21_16 := sf_b21_16_eq_of_parts hb21 hrm
-  have ⟨hn31, hn30⟩ := sf_b21_16_ne_30_31 hrm16 hrm17
   have hq' : (encBit isQ == 1#1) = isQ := by cases isQ <;> decide
   apply sf_rt_neon_0e_enter hsf hg nc1 nc2 nc3 nc4 nc5
   dsimp only
-  have h21_ne31 : (1#1 ++ rm == 0x31) = false := hn31
-  have h21_ne30 : (1#1 ++ rm == 0x30) = false := hn30
-  simp only [hq, hq', hu, hsz, hb21, hrm, hb15, hrn, hrd, h21_16, h21_ne31, h21_ne30,
+  simp only [hq, hq', hu, hsz, hb21, hrm, hb15, hrn, hrd, h21_16,
     beq_eq_false_iff_ne.mpr h21_3,
     show (0x07#6 == 0x16) = false from by decide,
     show (0x07#6 == 0x02) = false from by decide,
     show (0x07#6 == 0x06) = false from by decide,
+    show (0x07#6 == 0x2e) = false from by decide,
+    show (0x07#6 == 0x2a) = false from by decide,
     show (0x07#6 == 0x07) = true from by decide,
     show (1#1 == 1#1) = true from by decide,
     Bool.not_true, Bool.and_false, Bool.and_true, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
@@ -5470,90 +5448,70 @@ theorem decodeInst_encodeInst_simdFp_canonical (i : SimdFpInst) (w : BitVec 32)
     simp only [encodeInst, encodeSimdFp, hgt, ↓reduceIte, Option.some.injEq] at h; subst h
     exact sf_rt_rev 0x0e#6 sh 0x02#6 rd rn _ (Or.inl rfl) (Or.inl rfl) (by simp [hc])
   | addV sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x21#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x21#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | subV sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x21#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x21#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | mulV sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hc
+    simp only [CanonicalSimdFp, decide_eq_true_eq] at hc
     have hgt : ¬(sh.elemBits > 32) := by omega
     simp only [encodeInst, encodeSimdFp, hgt, ↓reduceIte, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x27#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1.2 hc.2 (by simp [hc.1.1])
+    exact sf_rt_bin_arith 0x0e#6 sh 0x27#6 rd rn rm _ (Or.inl rfl) (by decide) (by simp [hc])
   | sqadd sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x03#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x03#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | uqadd sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x03#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x03#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | sqsub sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x0b#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x0b#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | uqsub sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x0b#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x0b#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | andV isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x0e#6 isQ 0#2 rd rn rm _ (Or.inl rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x0e#6 isQ 0#2 rd rn rm _ (Or.inl rfl) rfl
   | bicV isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x0e#6 isQ 1#2 rd rn rm _ (Or.inl rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x0e#6 isQ 1#2 rd rn rm _ (Or.inl rfl) rfl
   | orrV isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x0e#6 isQ 2#2 rd rn rm _ (Or.inl rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x0e#6 isQ 2#2 rd rn rm _ (Or.inl rfl) rfl
   | ornV isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x0e#6 isQ 3#2 rd rn rm _ (Or.inl rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x0e#6 isQ 3#2 rd rn rm _ (Or.inl rfl) rfl
   | eorV isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x2e#6 isQ 0#2 rd rn rm _ (Or.inr rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x2e#6 isQ 0#2 rd rn rm _ (Or.inr rfl) rfl
   | bsl isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x2e#6 isQ 1#2 rd rn rm _ (Or.inr rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x2e#6 isQ 1#2 rd rn rm _ (Or.inr rfl) rfl
   | bit isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x2e#6 isQ 2#2 rd rn rm _ (Or.inr rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x2e#6 isQ 2#2 rd rn rm _ (Or.inr rfl) rfl
   | «bif» isQ rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_logic 0x2e#6 isQ 3#2 rd rn rm _ (Or.inr rfl) hc.1 hc.2 rfl
+    exact sf_rt_logic 0x2e#6 isQ 3#2 rd rn rm _ (Or.inr rfl) rfl
   | cmeq sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x23#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x23#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | cmhi sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x0d#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x0d#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | cmhs sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x2e#6 sh 0x0f#6 rd rn rm _ (Or.inr rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x2e#6 sh 0x0f#6 rd rn rm _ (Or.inr rfl) (by decide) rfl
   | cmgt sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x0d#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x0d#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | cmge sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x0f#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x0f#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | cmtst sh rd rn rm =>
-    simp only [CanonicalSimdFp, Bool.and_eq_true, bne_iff_ne] at hc
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
-    exact sf_rt_bin_arith 0x0e#6 sh 0x23#6 rd rn rm _ (Or.inl rfl) (by decide) hc.1 hc.2 rfl
+    exact sf_rt_bin_arith 0x0e#6 sh 0x23#6 rd rn rm _ (Or.inl rfl) (by decide) rfl
   | shlV sh rd rn shift =>
     simp only [CanonicalSimdFp] at hc
     simp only [encodeInst, encodeSimdFp] at h
