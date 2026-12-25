@@ -17,6 +17,7 @@ import std.debug;
 import std.idx;
 import std.io;
 import std.mem;
+import std.time;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -916,4 +917,281 @@ test fn the_text_of_a_body_does_not_depend_on_the_numbers_of_its_constants() {
         debug.assert(at < out.len(), "the second fn is there");
         debug.assert(count(&out.as_slice()[at..out.len()], " = cast ") == 1, "the repeated cast is gone whatever stands before the fn");
     }
+}
+
+fn ladder_text(rungs: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @0 m.lad(t0) -> t0 {\nb0(%0: t0):\n  br b1(1, 0)\n");
+    for k in 0..rungs {
+        let h = k * 4 + 1;
+        let t = h + 1;
+        let a = h + 2;
+        let e = h + 3;
+        let n = h + 4;
+        let v = k * 7 + 1;
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, h);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, v);
+        bytes.push_str(&mut o, ": t1, %");
+        bytes.push_u32(&mut o, v + 1);
+        bytes.push_str(&mut o, ": t0):\n  cbr %");
+        bytes.push_u32(&mut o, v);
+        bytes.push_str(&mut o, " b");
+        bytes.push_u32(&mut o, t);
+        bytes.push_str(&mut o, "() b");
+        bytes.push_u32(&mut o, n);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, v);
+        bytes.push_str(&mut o, ", %");
+        bytes.push_u32(&mut o, v + 1);
+        bytes.push_str(&mut o, ")\nb");
+        bytes.push_u32(&mut o, t);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, v + 2);
+        bytes.push_str(&mut o, " = eq t1 %0 ");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "\n  cbr %");
+        bytes.push_u32(&mut o, v + 2);
+        bytes.push_str(&mut o, " b");
+        bytes.push_u32(&mut o, a);
+        bytes.push_str(&mut o, "() b");
+        bytes.push_u32(&mut o, e);
+        bytes.push_str(&mut o, "()\nb");
+        bytes.push_u32(&mut o, a);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, v + 3);
+        bytes.push_str(&mut o, " = add.wrap t0 %");
+        bytes.push_u32(&mut o, v + 1);
+        bytes.push_str(&mut o, " ");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "\n  br b");
+        bytes.push_u32(&mut o, n);
+        bytes.push_str(&mut o, "(0, %");
+        bytes.push_u32(&mut o, v + 3);
+        bytes.push_str(&mut o, ")\nb");
+        bytes.push_u32(&mut o, e);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, v + 4);
+        bytes.push_str(&mut o, " = eq t1 %0 ");
+        bytes.push_u32(&mut o, 1000 + k);
+        bytes.push_str(&mut o, "\n  %");
+        bytes.push_u32(&mut o, v + 5);
+        bytes.push_str(&mut o, " = gt t1 %");
+        bytes.push_u32(&mut o, v + 1);
+        bytes.push_str(&mut o, " ");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "\n  %");
+        bytes.push_u32(&mut o, v + 6);
+        bytes.push_str(&mut o, " = select t1 %");
+        bytes.push_u32(&mut o, v + 4);
+        bytes.push_str(&mut o, " %");
+        bytes.push_u32(&mut o, v + 5);
+        bytes.push_str(&mut o, " %");
+        bytes.push_u32(&mut o, v);
+        bytes.push_str(&mut o, "\n  br b");
+        bytes.push_u32(&mut o, n);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, v + 6);
+        bytes.push_str(&mut o, ", %");
+        bytes.push_u32(&mut o, v + 1);
+        bytes.push_str(&mut o, ")\n");
+    }
+    let end_b = rungs * 4 + 1;
+    let end_v = rungs * 7 + 1;
+    bytes.push_str(&mut o, "b");
+    bytes.push_u32(&mut o, end_b);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, end_v);
+    bytes.push_str(&mut o, ": t1, %");
+    bytes.push_u32(&mut o, end_v + 1);
+    bytes.push_str(&mut o, ": t0):\n  ret %");
+    bytes.push_u32(&mut o, end_v + 1);
+    bytes.push_str(&mut o, "\n}\n");
+    return o;
+}
+
+test fn cleaning_a_long_if_ladder_is_linear() {
+    let src = ladder_text(1000);
+    let mut ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let why = ld.errs.render(mem.str_bytes("ladder"));
+        let _ = io.write_all(2, why.as_slice());
+    }
+    debug.assert(ld.ok(), "ladder loads");
+    let t0 = time.now_ns();
+    canon.canon(&mut ld.m);
+    let lim = limits(1);
+    fused.run(&mut ld.m, &lim);
+    let ms = (time.now_ns() - t0) / 1_000_000;
+    let out = print.print(&ld.m);
+    debug.assert(load.load(out.as_slice()).ok(), "optimized ladder loads");
+    debug.assert(bytes.find_bytes(out.as_slice(), mem.str_bytes("999 0")) < out.len(), "last rung folds to select 999 0");
+    debug.assert(ms < 1000, f"ladder took {ms} ms");
+}
+
+fn dead_padding_text(dead_blocks: u32, edges: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @0 m.pad(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  cbr 1 b1() b");
+    let first_dead = 2u32;
+    bytes.push_u32(&mut o, first_dead);
+    bytes.push_str(&mut o, "()\n");
+    let live_base = first_dead + dead_blocks;
+    bytes.push_str(&mut o, "b1():\n  switch %0");
+    for k in 0..edges {
+        bytes.push_str(&mut o, " ");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, ":b");
+        bytes.push_u32(&mut o, live_base + k);
+        bytes.push_str(&mut o, "()");
+    }
+    bytes.push_str(&mut o, " _:b");
+    bytes.push_u32(&mut o, live_base + edges);
+    bytes.push_str(&mut o, "()\n");
+    let mut nv: u32 = 2;
+    for d in 0..dead_blocks {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, first_dead + d);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, nv);
+        bytes.push_str(&mut o, " = add.wrap t0 %0 %1\n  %");
+        bytes.push_u32(&mut o, nv + 1);
+        bytes.push_str(&mut o, " = mul.wrap t0 %");
+        bytes.push_u32(&mut o, nv);
+        bytes.push_str(&mut o, " 3\n");
+        if d + 1 < dead_blocks {
+            bytes.push_str(&mut o, "  br b");
+            bytes.push_u32(&mut o, first_dead + d + 1);
+            bytes.push_str(&mut o, "()\n");
+        } else {
+            bytes.push_str(&mut o, "  ret %");
+            bytes.push_u32(&mut o, nv + 1);
+            bytes.push_str(&mut o, "\n");
+        }
+        nv = nv + 2;
+    }
+    let test_b = live_base + edges + 1;
+    for k in 0..edges + 1 {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, live_base + k);
+        bytes.push_str(&mut o, "():\n  br b");
+        bytes.push_u32(&mut o, test_b);
+        bytes.push_str(&mut o, "(");
+        bytes.push_u32(&mut o, k % 3);
+        bytes.push_str(&mut o, ")\n");
+    }
+    bytes.push_str(&mut o, "b");
+    bytes.push_u32(&mut o, test_b);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, nv);
+    bytes.push_str(&mut o, ": t0):\n  switch %");
+    bytes.push_u32(&mut o, nv);
+    bytes.push_str(&mut o, " 0:b");
+    bytes.push_u32(&mut o, test_b + 1);
+    bytes.push_str(&mut o, "() 1:b");
+    bytes.push_u32(&mut o, test_b + 2);
+    bytes.push_str(&mut o, "() _:b");
+    bytes.push_u32(&mut o, test_b + 3);
+    bytes.push_str(&mut o, "()\nb");
+    bytes.push_u32(&mut o, test_b + 1);
+    bytes.push_str(&mut o, "():\n  ret 10\nb");
+    bytes.push_u32(&mut o, test_b + 2);
+    bytes.push_str(&mut o, "():\n  ret 20\nb");
+    bytes.push_u32(&mut o, test_b + 3);
+    bytes.push_str(&mut o, "():\n  ret 30\n}\n");
+    return o;
+}
+
+test fn threading_work_limit_does_not_count_dead_rows() {
+    let a = after(dead_padding_text(600, 64).as_slice(), 1);
+    let b = after(dead_padding_text(0, 64).as_slice(), 1);
+    let at_a = bytes.find_bytes(a.as_slice(), mem.str_bytes("fn @0 "));
+    let at_b = bytes.find_bytes(b.as_slice(), mem.str_bytes("fn @0 "));
+    debug.assert(at_a < a.len() && at_b < b.len(), "fn present");
+    debug.assert((&a.as_slice()[at_a..a.len()]).eq(&b.as_slice()[at_b..b.len()]), "dead rows never shift the threading stop point");
+}
+
+fn cleaned_text(src: &[u8]) -> vec.Vec<u8> {
+    let mut m = loaded(src);
+    let _ = clean.run(&mut m);
+    let out = print.print(&m);
+    let mut ld = load.load(out.as_slice());
+    if !ld.ok() {
+        let why = ld.errs.render(mem.str_bytes("cleaned"));
+        let _ = io.write_all(2, why.as_slice());
+        let _ = io.write_all(2, out.as_slice());
+    }
+    debug.assert(ld.ok(), "cleaned module loads");
+    return out;
+}
+
+test fn incremental_cleaning_handles_late_not_swap_reduce_and_equal_targets() {
+    let swap_src = joined(
+        "type t0 int u 32\ntype t1 bool\n",
+        &[
+            "fn @0 m.swap_and_drop(t1, t0) -> t0 {",
+            "b0(%0: t1, %1: t0):",
+            "  cbr 1 b1(0) b2(1)",
+            "b1(%2: t1):",
+            "  br b3(%2)",
+            "b2(%3: t1):",
+            "  br b3(%3)",
+            "b3(%4: t1):",
+            "  %5 = select t1 %0 %4 1",
+            "  cbr %5 b4(1, 9, %4) b5()",
+            "b4(%6: t0, %7: t0, %8: t1):",
+            "  %9 = select t0 %8 %6 %7",
+            "  ret %9",
+            "b5():",
+            "  cbr %0 b4(2, 8, 0) b6()",
+            "b6():",
+            "  ret 0",
+            "}",
+        ],
+    );
+    let swap_out = cleaned_text(swap_src.as_slice());
+    debug.assert(count(swap_out.as_slice(), " = select ") == 0, "late select folded");
+    debug.assert(count(swap_out.as_slice(), " = not ") == 0, "late not unwrapped onto cbr");
+    let vec_src = joined(
+        "type t0 int u 32\ntype t1 vec t0 4\n",
+        &[
+            "fn @0 m.vec_late(t1) -> t1 {",
+            "b0(%0: t1):",
+            "  cbr 1 b1(2) b2(3)",
+            "b1(%1: t0):",
+            "  br b3(%1)",
+            "b2(%2: t0):",
+            "  br b3(%2)",
+            "b3(%3: t0):",
+            "  %4 = vec.splat t1 %3",
+            "  %5 = vec.mul.wrap t1 %0 %4",
+            "  ret %5",
+            "}",
+        ],
+    );
+    let vec_out = cleaned_text(vec_src.as_slice());
+    debug.assert(count(vec_out.as_slice(), "vec.shl.wrap") == 1, "late vec mul reduced to shl");
+    debug.assert(count(vec_out.as_slice(), "vec.splat") == 0, "dead vec splat removed");
+    let eq_src = joined(
+        "type t0 int u 32\ntype t1 bool\n",
+        &[
+            "fn @0 m.eq_after_c6(t1, t0) -> t0 {",
+            "b0(%0: t1, %1: t0):",
+            "  cbr 1 b1(0) b2(1)",
+            "b1(%2: t1):",
+            "  br b3(%2)",
+            "b2(%3: t1):",
+            "  br b3(%3)",
+            "b3(%4: t1):",
+            "  cbr %0 b4(10, %1, %4) b4(20, %1, 0)",
+            "b4(%5: t0, %6: t0, %7: t1):",
+            "  %8 = select t0 %7 %5 %6",
+            "  ret %8",
+            "}",
+        ],
+    );
+    let eq_out = cleaned_text(eq_src.as_slice());
+    debug.assert(count(eq_out.as_slice(), "  cbr ") == 0, "equal targets after late C6 fold to br");
 }

@@ -100,6 +100,25 @@ fn sort_of(b: &clean.Body, e: &walk.With, x: usize) -> u8 {
     return if b.ok.as_slice()[top] == model.O_VALUE && own(b, x, b.oi.as_slice()[top]) then TEST else 0;
 }
 
+fn live_size(b: &clean.Body) -> u64 {
+    let mut n: u64 = 0;
+    for x in 0..b.live.len() {
+        if !b.live.as_slice()[x] { continue; }
+        n = n + 1;
+        let lo = b.l_lo.as_slice()[x] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if b.i_live.as_slice()[i] { n = n + 1 + b.i_n.as_slice()[i] as u64; }
+        }
+        if b.top.as_slice()[x] != NONE { n = n + 1; }
+        let glo = b.g_lo.as_slice()[x] as usize;
+        for g in glo..glo + b.g_n.as_slice()[x] as usize {
+            n = n + b.t_n.as_slice()[g] as u64;
+        }
+    }
+    return n;
+}
+
 impl Threads {
     pub fn new() -> Threads {
         return Threads.{
@@ -138,10 +157,12 @@ impl Threads {
     fn sorts(&mut self, b: &clean.Body, e: &walk.With) -> bool {
         let nb = b.live.len();
         walk.fit(&mut self.kind, nb, 0u8);
-        self.steps = self.steps + nb as u64;
+        if nb > 0 && b.live.as_slice()[0] { self.steps = self.steps + 1; }
         let mut any = false;
         for x in 1..nb {
-            if !b.live.as_slice()[x] || b.e_off.as_slice()[x + 1] < b.e_off.as_slice()[x] + 2 { continue; }
+            if !b.live.as_slice()[x] { continue; }
+            self.steps = self.steps + 1;
+            if b.e_off.as_slice()[x + 1] < b.e_off.as_slice()[x] + 2 { continue; }
             let k = sort_of(b, e, x);
             if k == 0 { continue; }
             self.kind.as_mut_slice()[x] = k;
@@ -328,13 +349,16 @@ impl Threads {
                 self.home.as_mut_slice()[b.pv.as_slice()[j] as usize] = x as% u32;
             }
             let lo = b.l_lo.as_slice()[x] as usize;
+            let mut live_n: u64 = 0;
             for j in lo..lo + b.l_n.as_slice()[x] as usize {
                 let i = b.il.as_slice()[j] as usize;
+                if !b.i_live.as_slice()[i] { continue; }
+                live_n = live_n + 1;
                 let r = b.i_res.as_slice()[i];
-                if r == NONE || !b.i_live.as_slice()[i] { continue; }
+                if r == NONE { continue; }
                 self.home.as_mut_slice()[r as usize] = if self.kind.as_slice()[x] == TEST && fixed(b, m, i) then x as% u32 | STAYS else x as% u32;
             }
-            self.steps = self.steps + 1 + b.l_n.as_slice()[x] as u64;
+            self.steps = self.steps + 1 + live_n;
         }
     }
 
@@ -576,13 +600,14 @@ impl Threads {
         if !walked { let _ = w.defs(&*b, e.cl); }
         walk.fit(&mut self.mk, nv, walk.OPEN);
         walk.fit(&mut self.mi, nv, 0u32);
-        self.stop = before + STEPS * (b.live.len() + b.i_op.len() + b.ok.len()) as u64;
+        let size = live_size(&*b);
+        self.stop = before + STEPS * size;
         let mut changed = false;
         if self.found(b, e, &*w) {
             if !walked { w.flow(&*b); }
             if self.heads(&*w) {
                 self.uses(&*b, e.m, &*w);
-                self.stop = self.steps + STEPS * (b.live.len() + b.i_op.len() + b.ok.len()) as u64;
+                self.stop = self.steps + STEPS * size;
                 changed = self.edges(b, e, w);
             }
         }
