@@ -1,0 +1,256 @@
+stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 32
+type t1 int u size
+type t2 int s size
+type t3 bool
+type t4 ref t0
+type t5 ref t11
+type t6 ref t12
+type t7 ref t13
+type t8 ref mut t12
+type t9 ptr const t11
+type t10 ptr mut t0
+type t11 array t0 2
+type t12 slice t0
+type t13 slice t11
+type t14 vec t0 4
+type t15 mask 32 4
+site 0 "planted.stv" 1 1 bad.step_of_rows
+site 1 "planted.stv" 1 2 bad.step_of_rows
+site 2 "planted.stv" 2 1 bad.ran_in_one_arm
+site 3 "planted.stv" 2 2 bad.ran_in_one_arm
+site 4 "planted.stv" 7 1 bad.wrapped_for_checked
+site 5 "planted.stv" 7 2 good.wrapped_for_checked
+site 6 "planted.stv" 9 1 bad.early_trap
+site 7 "planted.stv" 9 2 good.early_trap
+site 8 "planted.stv" 12 1 bad.second_masked_store
+site 9 "planted.stv" 12 2 bad.second_masked_store
+site 10 "planted.stv" 13 1 bad.stale_masked_load
+site 11 "planted.stv" 13 2 bad.stale_masked_load
+fn @0 bad.step_of_rows(t7, t1, t1) -> t0 {
+b0(%0: t7, %1: t1, %2: t1):
+  %3 = slice.len t1 %0
+  check.bounds () %1 %3 !0
+  %4 = slice.ptr t9 %0
+  %5 = addr.elem t4 %4 %1
+  %6 = cast t5 %5
+  check.bounds () %2 2 !1
+  %7 = addr.elem t4 %6 %2
+  %8 = load t0 %7
+  ret %8
+}
+fn @1 good.step_of_rows(t7, t1, t1) -> t0 {
+b0(%0: t7, %1: t1, %2: t1):
+  %3 = slice.len t1 %0
+  check.bounds () %1 %3 !0
+  %4 = addr.elem t5 %0 %1
+  check.bounds () %2 2 !1
+  %5 = addr.elem t4 %4 %2
+  %6 = load t0 %5
+  %7 = cast.wrap t0 %3
+  %8 = add.wrap t0 %6 %7
+  ret %8
+}
+fn @2 bad.ran_in_one_arm(t3, t0, t0) -> t0 {
+b0(%0: t3, %1: t0, %2: t0):
+  cbr %0 b1() b2()
+b1():
+  %3 = add t0 %1 %2 !2
+  br b3(%3)
+b2():
+  br b3(0)
+b3(%4: t0):
+  ret %4
+}
+fn @3 good.ran_in_one_arm(t3, t0, t0) -> t0 {
+b0(%0: t3, %1: t0, %2: t0):
+  %3 = add t0 %1 %2 !2
+  cbr %0 b1() b2()
+b1():
+  br b3(%3)
+b2():
+  br b3(0)
+b3(%4: t0):
+  ret %4
+}
+fn @4 bad.load_over_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.ptr t10 %0
+  %3 = load t0 %2
+  store () %2 %1
+  %4 = sub.wrap t0 %3 %3
+  ret %4
+}
+fn @5 good.load_over_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.ptr t10 %0
+  %3 = load t0 %2
+  %4 = add.wrap t0 %3 %1
+  store () %2 %1
+  %5 = load t0 %2
+  %6 = sub.wrap t0 %5 %4
+  %7 = xor t0 %6 %4
+  ret %7
+}
+fn @6 bad.length_of_other(t6, t6) -> t1 {
+b0(%0: t6, %1: t6):
+  %2 = slice.len t1 %0
+  %3 = mul.wrap t1 %2 %2
+  ret %3
+}
+fn @7 good.length_of_other(t6, t6) -> t1 {
+b0(%0: t6, %1: t6):
+  %2 = slice.len t1 %0
+  %3 = mul.wrap t1 %2 %2
+  ret %3
+}
+fn @8 bad.other_chunk(t1) -> t1 {
+b0(%0: t1):
+  %1 = sub.sat t1 %0 4
+  %2 = xor t1 %1 %1
+  ret %2
+}
+fn @9 good.other_chunk(t1) -> t1 {
+b0(%0: t1):
+  %1 = sub.sat t1 %0 4
+  %2 = xor t1 %1 %1
+  ret %2
+}
+fn @10 bad.swapped_operands(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = sub.wrap t0 %0 %1
+  %3 = xor t0 %2 %2
+  ret %3
+}
+fn @11 good.swapped_operands(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = sub.wrap t0 %0 %1
+  %3 = xor t0 %2 %2
+  ret %3
+}
+fn @12 bad.wrapped_for_checked(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = add.wrap t0 %0 %1
+  %3 = xor t0 %2 %2
+  ret %3
+}
+fn @13 good.wrapped_for_checked(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = add t0 %0 %1 !4
+  %3 = xor t0 %2 %2
+  ret %3
+}
+fn @14 bad.lost_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.ptr t10 %0
+  store () %2 %1
+  ret %1
+}
+fn @15 good.lost_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.ptr t10 %0
+  store () %2 %1
+  store () %2 9
+  ret %1
+}
+fn @16 bad.early_trap(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  %3 = div t0 %1 %2 !6
+  br b1(0, 0)
+b1(%4: t0, %5: t0):
+  %6 = lt t3 %4 %0
+  cbr %6 b2() b3()
+b2():
+  %7 = add.wrap t0 %5 %3
+  %8 = add.wrap t0 %4 1
+  br b1(%8, %7)
+b3():
+  ret %5
+}
+fn @17 good.early_trap(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %0
+  cbr %5 b2() b3()
+b2():
+  %6 = div t0 %1 %2 !6
+  %7 = add.wrap t0 %6 %6
+  %8 = add.wrap t0 %4 %7
+  %9 = add.wrap t0 %3 1
+  br b1(%9, %8)
+b3():
+  ret %4
+}
+fn @18 bad.one_question() -> t2 {
+b0():
+  %0 = intrinsic.syscall0 t2 39
+  %1 = sub.wrap t2 %0 %0
+  ret %1
+}
+fn @19 good.one_question() -> t2 {
+b0():
+  %0 = intrinsic.syscall0 t2 39
+  %1 = intrinsic.syscall0 t2 39
+  %2 = sub.wrap t2 %0 %1
+  %3 = xor t2 %2 %2
+  ret %3
+}
+fn @20 bad.load_before_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.ptr t10 %0
+  %3 = load t0 %2
+  store () %2 %1
+  ret %3
+}
+fn @21 good.load_before_store(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slice.len t1 %0
+  %3 = slice.ptr t10 %0
+  store () %3 %1
+  %4 = load t0 %3
+  %5 = cast.wrap t0 %2
+  %6 = xor t0 %4 %5
+  ret %6
+}
+fn @22 bad.second_masked_store(t8, t6, t1) {
+b0(%0: t8, %1: t6, %2: t1):
+  %3 = mask.first_n t15 %2
+  %4 = vec.load t14 %1 0
+  vec.store_masked () %0 0 %4 %3 !8
+  %5 = slice.ptr t10 %0
+  store () %5 9
+  ret
+}
+fn @23 good.second_masked_store(t8, t6, t1) {
+b0(%0: t8, %1: t6, %2: t1):
+  %3 = mask.first_n t15 %2
+  %4 = vec.load t14 %1 0
+  vec.store_masked () %0 0 %4 %3 !8
+  %5 = slice.ptr t10 %0
+  store () %5 9
+  vec.store_masked () %0 0 %4 %3 !9
+  ret
+}
+fn @24 bad.stale_masked_load(t8, t1) -> t0 {
+b0(%0: t8, %1: t1):
+  %2 = mask.first_n t15 %1
+  %3 = vec.load_masked t14 %0 0 %2 !10
+  %4 = slice.ptr t10 %0
+  store () %4 9
+  %5 = vec.reduce_max t0 %3
+  %6 = xor t0 %5 %5
+  ret %6
+}
+fn @25 good.stale_masked_load(t8, t1) -> t0 {
+b0(%0: t8, %1: t1):
+  %2 = mask.first_n t15 %1
+  %3 = vec.load_masked t14 %0 0 %2 !10
+  %4 = slice.ptr t10 %0
+  store () %4 9
+  %5 = vec.load_masked t14 %0 0 %2 !11
+  %6 = vec.reduce_max t0 %3
+  %7 = vec.reduce_max t0 %5
+  %8 = xor t0 %6 %7
+  ret %8
+}

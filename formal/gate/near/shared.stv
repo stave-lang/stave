@@ -1,0 +1,43 @@
+import std.io;
+
+struct Grid {
+    n: u32,
+    w: u32,
+}
+
+static G: Grid = Grid.{ n: 4, w: 2 };
+
+fn cell(g: &Grid, xs: &[u32; 8], i: u32) -> u32 requires(i < g.n && g.n <= 8) {
+    return xs[i as usize] +% g.w;
+}
+
+fn both(g: &Grid, xs: &[u32; 8], i: u32) -> u32 {
+    if i < g.n && g.n <= 8 {
+        return cell(g, xs, i);
+    }
+    return 100;
+}
+
+fn half(g: &Grid) -> u32 {
+    return g.n / 2;
+}
+
+fn again(g: &Grid, xs: &[u32; 8], i: u32) -> u32 {
+    if g.n <= 8 && i < g.n {
+        let h = half(g);
+        if i < g.n {
+            return xs[i as usize] + h;
+        }
+    }
+    return 50;
+}
+
+fn main() -> i32 {
+    let v: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let mut s: u32 = 0;
+    for i in 0..10u32 {
+        s += both(&G, &v, i) + again(&G, &v, i);
+    }
+    io.print(f"{s}\n");
+    return 0;
+}

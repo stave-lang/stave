@@ -1,0 +1,19 @@
+off_by_one | [1,2,3,4] 4 ; [1,2,3,4] 1 | - | The branch says i <= len. The check needs i < len.
+other_branch | [1,2,3,4] 4 ; [1,2,3,4] 1 | - | The test i < len holds on the other side of the branch.
+not_dominating | [1,2,3,4] 4 0 ; [1,2,3,4] 4 1 ; [1,2,3,4] 2 0 | - | An earlier check of the same index stands in one arm only, so it did not run on every path.
+old_loop_value | [1,2,3,4] 2 7 ; [1,2,3,4] 1 2 ; [1,2,3,4] 9 0 | - | The test before the loop is about the first value of the loop variable. Later rounds have another one.
+next_value | [1,2,3,4] ; [] | - | The test at the loop head is about i. The access reads i + 1.
+mixed_widths | [1,2,3,4] 257 ; [1,2,3,4] 2 ; [1,2,3,4] 5 | - | The test is about the low 8 bits of the index. The access uses all of them.
+signed_index | [1,2,3,4] -1 ; [1,2,3,4] 3 ; [1,2,3,4] 4 | - | A signed index below 4 may be negative, and then the cast makes it a very large one.
+other_slice | [1,2] [1,2,3,4] 3 ; [1,2] [1,2,3,4] 1 | - | The test compares the index with the length of the other slice.
+other_assert | [1,2,3,4] 4 ; [1,2,3,4] 1 | - | The function that is called tests its second argument. The fact about the index is the first one.
+wrapping_sum | [1,2,3,4] 18446744073709551615 ; [1,2,3,4] 2 ; [1,2,3,4] 3 | - | The test is about i + 1, and that sum wraps: the largest i gives 0.
+part_of_slice | [1,2,3,4] 3 ; [1,2,3,4] 1 | - | The slice that is read has two elements. The test is about the slice it was cut from.
+empty_difference | [] 0 ; [1,2,3,4] 3 ; [1,2,3,4] 2 | - | From i <= n - 1 follows i < n, but this difference stops at 0, and then n may be 0 too.
+range_of_type | [1*255] [1*256] 255 ; [1*255] [1*256] 7 | - | A u8 is at most 255. An array of 255 elements ends at 254.
+mask_too_wide | [1,2,3,4] 4 ; [1,2,3,4] 3 | - | i & 4 is at most 4, not below 4.
+remainder_of_more | [1,2,3,4] 4 ; [1,2,3,4] 6 ; [] 1 | - | The remainder is below the divisor, and the divisor is one more than the length.
+shift_too_short | [1,2,3,4] 4294967295 ; [1,2,3,4] 5 | - | A u32 shifted right by 29 is at most 7. The array has 4 elements.
+read_again | [1,2,3,4] [1] 9 ; [1,2,3,4] [7] 2 | - | The field behind the pointer is written between the test and the access, and the access reads it again.
+later_check | [1,2,3,4] 4 ; [1,2,3,4] 1 | - | The first of two equal checks is gone. The access between them runs before the second one.
+lost_sum | [1,2,3,4] 1 4294967295 ; [1,2,3,4] 1 1 | - | Together with a check that needs no test, a sum that can overflow is gone.

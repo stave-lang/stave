@@ -281,6 +281,140 @@ jobs:
             fi
           done
           exit "$fail"
+  proof-gate:
+    name: proof of the IR steps, reports only, blocks nothing (${{ matrix.shard }})
+    needs: [scope, seed]
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true' && needs.seed.result == 'success'"
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'push' && '["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]' || '["1/4", "2/4", "3/4", "4/4"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore elan cache
+        id: cache-elan
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.elan
+          key: formal-lean-${{ runner.os }}-${{ runner.arch }}-elan-v4.5.0-${{ hashFiles('formal/lean-toolchain') }}
+      - name: Install elan and Lean toolchain
+        id: install-elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            elan_url="https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz"
+            elan_sha="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$tmp/elan.tar.gz" "$elan_url"
+            printf '%s  %s\n' "$elan_sha" "$tmp/elan.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/elan.tar.gz" -C "$tmp" elan-init
+            chmod u+x "$tmp/elan-init"
+            "$tmp/elan-init" -y --default-toolchain none --no-modify-path
+            rm -rf "$tmp"
+            trap - EXIT
+          fi
+          [ -x "$HOME/.elan/bin/elan" ]
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          toolchain=$(tr -d '[:space:]' < formal/lean-toolchain)
+          if ! "$HOME/.elan/bin/elan" toolchain list | awk -v t="$toolchain" '$1 == t { found = 1 } END { exit !found }'; then
+            "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+          fi
+      - name: Restore formal/.lake cache
+        uses: actions/cache/restore@v4
+        with:
+          path: formal/.lake
+          key: formal-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}-${{ hashFiles('formal/**/*.lean') }}
+          restore-keys: |
+            formal-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}-
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage1-bin
+          path: target/seed-bin
+      - run: chmod +x target/seed-bin/B
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
+      - run: sh tools/ci-step/proof-gate.sh ${{ github.event_name == 'push' && '--all' || '' }} ${{ matrix.shard }}
+        env:
+          STAVE_STAGE1_BIN: target/seed-bin/B
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-report-part-${{ strategy.job-index }}
+          path: target/proof-report
+          if-no-files-found: ignore
+          retention-days: 1
+  proof-report:
+    needs: [scope, proof-gate]
+    if: always() && needs.proof-gate.result != 'skipped' && needs.proof-gate.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PROOF_STRICT: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: proof-report-part-*
+          path: target/proof-head
+          merge-multiple: true
+      - id: base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          p=$(git rev-parse --verify -q HEAD^1) || p=""
+          echo "sha=${p:-$BASE}" >> "$GITHUB_OUTPUT"
+      - id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: target/proof-base
+          key: proof-report-${{ steps.base.outputs.sha }}
+          restore-keys: proof-report-
+      - env:
+          WANT: ${{ steps.base.outputs.sha }}
+          GOT: ${{ steps.restore.outputs.cache-matched-key }}
+        run: |
+          mkdir -p target/proof-base target/proof-lists
+          rc=0
+          python3 formal/scripts/irproof/report.py ${PROOF_STRICT:+--strict} --lists target/proof-lists target/proof-base target/proof-head > target/proof-lists/report.md || rc=$?
+          {
+            echo "## Proof of the IR steps (report only)"
+            echo
+            if [ -z "$GOT" ]; then
+              echo "No run of main is cached."
+            elif [ "$GOT" != "proof-report-$WANT" ]; then
+              echo "No run of main at $WANT is cached; compared with the newest one, ${GOT#proof-report-}, so some differences may come from main."
+            else
+              echo "Compared with main at $WANT."
+            fi
+            echo
+            head -c 900000 target/proof-lists/report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$rc" = 0 ] || echo "::error::the proof report ends with exit $rc: see the job summary"
+          exit "$rc"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-report
+          path: target/proof-lists
+          if-no-files-found: ignore
+          retention-days: 30
+      - id: whole
+        if: always() && github.event_name == 'push'
+        run: |
+          if python3 formal/scripts/irproof/report.py --whole target/proof-head; then
+            rm -rf target/proof-base
+            cp -R target/proof-head target/proof-base
+            echo whole=true >> "$GITHUB_OUTPUT"
+          fi
+      - if: always() && steps.whole.outputs.whole == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/proof-base
+          key: proof-report-${{ github.sha }}
   # Merges the legs' hash manifests and reports how they differ from main's in the job summary.
   # It never fails on a difference, and the required `check` job does not wait for it; a report
   # that cannot be made fails this job, with an error annotation. A push to main whose gates all

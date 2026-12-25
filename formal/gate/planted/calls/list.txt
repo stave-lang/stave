@@ -1,0 +1,13 @@
+stale_slot | 3 4 ; 7 7 | - | Two expanded calls have a slot each. The second call reads the slot of the first one.
+shared_slot | 3 ; 0 | - | A call and the call inside it are open at the same time and share one slot.
+more_features | 5 | not seen by running | The expanded function may use AVX2. The caller promises less, so it can run on a CPU without AVX2.
+exit_status | 3 ; 0 | - | The program ends with another status.
+lost_masked_store | [0,0,0,0] [1,2,3,4] 3 | - | The function that is called stores twice with a mask. After the expansion the second store is gone.
+old_masked_load | [1,2,3,4] 3 | - | The function that is called loads twice with a mask and stores in between. After the expansion the first value counts for both.
+swapped_arguments | 5 3 ; 4 4 | - | The two arguments arrive in the wrong order.
+other_return | 5 ; 0 | - | The function that is called returns from two places. The values of the two returns are exchanged.
+lost_call | 4294967295 ; 3 | - | Nobody uses the result of the call, but the function that is called can trap.
+place_of_call | 4294967295 ; 3 | - | The trap names the place of the call instead of the place inside the function that is called.
+calls_changed_places | 4294967295 4294967295 ; 1 2 | - | Two calls that can trap run in the wrong order.
+only_first_round | 3 ; 0 | - | The call stands in a loop. After the expansion it is done once, before the loop.
+slot_of_last_round | 1 1 ; 0 5 | - | The slot keeps the value of the round before, and the expanded code reads it before it writes.

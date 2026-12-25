@@ -1,0 +1,16 @@
+import std.debug;
+import std.vec;
+
+fn main() -> i32 {
+    let mut v: vec.Vec<u8> = vec.Vec.new();
+    for i in 0u32..8 { v.push(i as% u8); }
+    for _i in 0u32..14 {
+        let mut t: vec.Vec<u8> = vec.Vec.new();
+        t.extend_from_slice(v.as_slice());
+        v.extend_from_slice(t.as_slice());
+    }
+    let b = v.as_slice();
+    debug.assert(b.len() == 131072, "a block across the first end of the memory has its length");
+    debug.assert(b[65535] == 7 && b[65536] == 0 && b[131071] == 7, "and its bytes");
+    return 0;
+}

@@ -1,0 +1,235 @@
+stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 8
+type t1 int u 32
+type t2 int u size
+type t3 int s 32
+type t4 float 32
+type t5 bool
+type t6 ref t9
+type t7 ptr const t1
+type t8 array t1 4
+type t9 slice t1
+site 0 "planted.stv" 1 1 bad.order_of_sums
+site 1 "planted.stv" 1 2 bad.order_of_sums
+site 2 "planted.stv" 2 1 bad.lost_index_trap
+site 3 "planted.stv" 3 1 bad.lost_overflow
+site 4 "planted.stv" 4 1 bad.early_division
+site 5 "planted.stv" 7 1 bad.wrong_neutral
+site 6 "planted.stv" 8 1 bad.shift_without_sign
+site 7 "planted.stv" 10 1 bad.itself_over_itself
+site 8 "planted.stv" 11 1 bad.product_as_shift
+site 9 "planted.stv" 13 1 bad.not_of_condition
+site 10 "planted.stv" 13 2 bad.not_of_condition
+site 11 "planted.stv" 16 1 bad.other_place
+site 12 "planted.stv" 16 2 bad.other_place
+fn @0 bad.order_of_sums(t5, t3, t3, t3, t3) -> t3 {
+b0(%0: t5, %1: t3, %2: t3, %3: t3, %4: t3):
+  %5 = select t3 %0 %3 0
+  %6 = add t3 %1 %5 !1
+  %7 = select t3 %0 %4 0
+  %8 = add t3 %2 %7 !0
+  %9 = sub.wrap t3 %6 %8
+  ret %9
+}
+fn @1 good.order_of_sums(t5, t3, t3, t3, t3) -> t3 {
+b0(%0: t5, %1: t3, %2: t3, %3: t3, %4: t3):
+  %5 = select t3 %0 %4 0
+  %6 = add t3 %2 %5 !0
+  %7 = select t3 %0 %3 0
+  %8 = add t3 %1 %7 !1
+  %9 = sub.wrap t3 %8 %6
+  ret %9
+}
+fn @2 bad.lost_index_trap(t8, t2) -> t1 {
+b0(%0: t8, %1: t2):
+  ret 5
+}
+fn @3 good.lost_index_trap(t8, t2) -> t1 {
+b0(%0: t8, %1: t2):
+  ret 5
+}
+fn @4 bad.lost_overflow(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  ret %0
+}
+fn @5 good.lost_overflow(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  ret %0
+}
+fn @6 bad.early_division(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = div t1 %1 %2 !4
+  %4 = select t1 %0 %3 %1
+  ret %4
+}
+fn @7 good.early_division(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = xor t1 %1 %2
+  %4 = select t1 %0 %3 %1
+  ret %4
+}
+fn @8 bad.early_load(t5, t6) -> t1 {
+b0(%0: t5, %1: t6):
+  %2 = slice.ptr t7 %1
+  %3 = load t1 %2
+  %4 = select t1 %0 %3 0
+  ret %4
+}
+fn @9 good.early_load(t5, t6) -> t1 {
+b0(%0: t5, %1: t6):
+  cbr %0 b1() b2()
+b1():
+  %2 = slice.ptr t7 %1
+  %3 = load t1 %2
+  br b3(%3)
+b2():
+  br b3(0)
+b3(%4: t1):
+  ret %4
+}
+fn @10 bad.arms_changed_places(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = select t1 %0 %2 %1
+  ret %3
+}
+fn @11 good.arms_changed_places(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = select t1 %0 %1 %2
+  ret %3
+}
+fn @12 bad.wrong_neutral(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = select t1 %0 %2 0
+  %4 = mul t1 %1 %3 !5
+  ret %4
+}
+fn @13 good.wrong_neutral(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  %3 = select t1 %0 %2 1
+  %4 = mul t1 %1 %3 !5
+  ret %4
+}
+fn @14 bad.shift_without_sign(t3) -> t3 {
+b0(%0: t3):
+  %1 = add.wrap t3 2147483644 %0
+  ret %1
+}
+fn @15 good.shift_without_sign(t3) -> t3 {
+b0(%0: t3):
+  %1 = add.wrap t3 -4 %0
+  ret %1
+}
+fn @16 bad.zero_minus(t1) -> t1 {
+b0(%0: t1):
+  ret %0
+}
+fn @17 good.zero_minus(t1) -> t1 {
+b0(%0: t1):
+  ret %0
+}
+fn @18 bad.itself_over_itself(t1) -> t1 {
+b0(%0: t1):
+  ret 1
+}
+fn @19 good.itself_over_itself(t1) -> t1 {
+b0(%0: t1):
+  ret 0
+}
+fn @20 bad.product_as_shift(t1, t0) -> t1 {
+b0(%0: t1, %1: t0):
+  %2 = shl.wrap t1 %0 3
+  ret %2
+}
+fn @21 good.product_as_shift(t1, t0) -> t1 {
+b0(%0: t1, %1: t0):
+  %2 = cast t1 %1
+  %3 = shl.wrap t1 %2 3
+  ret %3
+}
+fn @22 bad.not_of_float_less(t4, t4, t1, t1) -> t5 {
+b0(%0: t4, %1: t4, %2: t1, %3: t1):
+  %4 = ge t5 %0 %1
+  ret %4
+}
+fn @23 good.not_of_float_less(t4, t4, t1, t1) -> t5 {
+b0(%0: t4, %1: t4, %2: t1, %3: t1):
+  %4 = ge t5 %2 %3
+  ret %4
+}
+fn @24 bad.not_of_condition(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  cbr %0 b1() b2()
+b1():
+  %3 = div t1 %1 3 !9
+  ret %3
+b2():
+  %4 = div t1 %2 5 !10
+  ret %4
+}
+fn @25 good.not_of_condition(t5, t1, t1) -> t1 {
+b0(%0: t5, %1: t1, %2: t1):
+  cbr %0 b2() b1()
+b1():
+  %3 = div t1 %1 3 !9
+  ret %3
+b2():
+  %4 = div t1 %2 5 !10
+  ret %4
+}
+fn @26 bad.value_of_first_round(t1) -> t1 {
+b0(%0: t1):
+  br b1(0)
+b1(%1: t1):
+  %2 = lt t5 %1 %0
+  cbr %2 b2() b3()
+b2():
+  %3 = add.wrap t1 %1 1
+  br b1(%3)
+b3():
+  ret 5
+}
+fn @27 good.value_of_first_round(t1) -> t1 {
+b0(%0: t1):
+  br b1(0)
+b1(%1: t1):
+  %2 = lt t5 %1 %0
+  cbr %2 b2() b3()
+b2():
+  %3 = add.wrap t1 %1 1
+  br b1(%3)
+b3():
+  ret 5
+}
+fn @28 bad.wrong_case(t1) -> t1 {
+b0(%0: t1):
+  ret 20
+}
+fn @29 good.wrong_case(t1) -> t1 {
+b0(%0: t1):
+  ret 30
+}
+fn @30 bad.other_place(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  %2 = add t1 %0 %1 !12
+  %3 = add t1 %2 %1 !11
+  ret %3
+}
+fn @31 good.other_place(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  %2 = add t1 %0 %1 !11
+  %3 = add t1 %2 %1 !12
+  ret %3
+}
+fn @32 bad.end_of_endless_loop(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  ret %1
+}
+fn @33 good.end_of_endless_loop(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  br b1(%0)
+b1(%2: t1):
+  %3 = eq t5 %2 0
+  cbr %3 b1(%2) b2()
+b2():
+  ret %1
+}

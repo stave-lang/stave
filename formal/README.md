@@ -50,6 +50,14 @@ code owes:
 | `Boundary` | system calls, imports, devices and hosts: which test makes an outside answer safe |
 | `Threads` | chunks, parallel loops, locks, scopes, joins |
 | `Joined` | a program and its imports in one machine, over one heap: where the libraries above meet |
+| `Ir` | the meaning of the compiler's checked IR text for one thread: values, memory in bytes, steps, "means the same" (`Refines`) and the shared shape of its proofs |
+| `IrText` | reader and printer of that text; exe `irtext` |
+| `IrRun` | runs a program by that meaning, with exact floats and vectors and a tested rule for Linux; exe `irrun` |
+| `IrKit` | a checker for one function before and after a pass: search, certificate, verifier, and the theorem about the verifier; exe `irkit` |
+| `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the four checkers share |
+| `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
+| `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says; exe `ircode` |
+| `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
 | `A64` | pure Lean decoder, state, step semantics, and core theorems for the integer, branch, load/store, pair, atomic, barrier, hint, PAC/BTI, exception, and system-register subset of AArch64 (FP/NEON/SVE excluded); exe `a64test` |
 | `Arm64` | full 246-constructor AArch64 ISA (including `SimdFp`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system architecture, and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exe `arm64oracle` |
@@ -303,8 +311,156 @@ All together (`Joined`):
 - `feed_is_safe`, `raw_load_is_reached`: an example with a tested read, a raw load and a growing
   array, and a run that reaches the raw load in the copy without the check.
 
+The IR text (`Ir`, `IrText`, `IrKit`). `Refines W I O` says that whatever the output module `O` does, the
+input module `I` can do too, in the world `W`, or `I` had gone wrong before:
+
+- `Refines.refl`, `Refines.trans`, `Refines.boot`: it composes, and it covers a start from memory that
+  holds the statics and strings.
+- `Refines.of_walk`: comparing the two programs from cut to cut is enough, endless runs included.
+- `act_less`, `act_live`, `act_ok`, `step_has_choice`: about every instruction and every state.
+- `no_start`, `Module.starts_of_flaw`: an output that can not start does not refine an input that can;
+  in a module without a flaw each function starts wherever its slots fit.
+- `texts_flawless`, `texts_print`: what the reader accepts has no flaw and prints back to the same bytes.
+- `Kit.sound`: when the verifier accepts every changed function, the output refines the input. It assumes
+  `Fine` of both modules: each name that is read holds a value of its declared type.
+- `Wf.fine`: a module that `Wf.check` accepts is `Fine`. `Wf.never_stuck`: it never stops for want of a
+  meaning. That is about types and names only; an enum read as another variant, or a `char` out of range,
+  is still a wrong step.
+- `no_return`: `wasm_unreachable` does not return. The meaning has it as a question to the outside; in a
+  module that `Wf.check` accepts nothing follows it, so whatever the outside answers, the next step goes
+  wrong.
+- `Pair.sound`: two texts that are read, that `Wf.check` accepts, and whose functions all are the same or
+  accepted by the checker: the second refines the first. This is what `irelide`, `ircalls`, `irarms` and
+  `irbase` compute without `--wide` and `--exact`.
+- `RefinesFrom Z W I O`: the same for the starts in `Z` only, each a function with its arguments and a
+  memory. `RefinesFrom.session`: calls one after another, each in the memory that the last one left, as a host
+  enters a library or a wasm program. Every call in it returns; `RefinesFrom.next` is one more call after them, which may
+  trap or run for ever. The result is not joined with what the host does in between: the memory
+  between two calls is the one the text left.
+- `row_refines`, `moved_refines`, `find_closed`, `list_closed`, `Arms.closed`, `set_proved`, `pair_proved`:
+  functions of the compiler and of test programs before and after a step, evaluated by the kernel,
+  without a condition.
+
+### Functions of the compiler (`IrCode`)
+
+Nineteen functions of `compiler/ir/src/wcheck.stv` have a theorem in `IrCode.Final`: the arithmetic on 128
+bits, the ranges of the integer types, the nodes, the texts of the reasons, the two sides of a goal
+(`le_goal_code`), and the list of stated inequalities (`push_code`, `push_eq_k_code`, `push_pair_eq_code`,
+`has_code`). Each says that the function always ends, with the result that `Checked` computes or by an
+overflow of the stack, and which memory it changes: none, the list it was given, or the error trace of the
+thread when it refuses. They are about the checked release IR for `x86_64-linux-v2`: not about another
+target, a debug build, the steps after that IR, or the callers `check_func` and `check_module`, of which
+these functions are parts.
+
+`Extract` takes the functions out of the compiler's text and `Wf.check` has to accept what it takes.
+`scripts/ircode/verdicts.py` compares all of `check_func` with `Checked.checkFunc` by running both.
+
+### A checked program (`IrGate`)
+
+The compiler prints a program as text after each step: lowered, checks removed, calls expanded,
+cleaned up, optimized. `irproof all` reads the five texts of one program and gives each function of
+each step to the checker of that step. `Gate.sound` is about the function `irproof` runs
+(`Gate.full`, `Gate.run` is its report):
+
+- If the run gives a report, the texts were read as modules `I, M1, ..`, and `Refines W I (r.last I Ms)`
+  holds: whatever `r.last` does, the lowered program can do too. It ends with the same result, or
+  the same trap at the same place, with the same calls to the outside in the same order.
+- `r.last` is the optimized program in which each refused function has the body of the last step that
+  was still accepted. With no refused function it is the optimized text itself (`Gate.whole`).
+- Each step is settled by itself. A refused function gets its old body in the output of that step, and
+  the step is checked again until nothing is refused. The proof is about the last of these rounds.
+- The theorem holds for every list of stages. A `Stage` is a checker with the proof that what it
+  accepts means the same, so a checker without a proof cannot be put into the list. `irproof_sound` and
+  `irproof_whole` are the theorem for the four checkers and `Wf.check`. They assume nothing.
+- `irproof` runs this list first. Only where it refuses a function does it try the wide form of the step
+  (`wide` in `IrGate.Stages`), and only the steps in which that helps change to it. The wide form of the removed
+  checks and the one of the clean-up step rest on an assumption for some functions, and a stage has to name
+  it for a pair of texts and a function (`given`). `irproof` prints those names and no others.
+- `irproof_mixed` and `irproof_mixed_whole` are the theorem for such a run: for every set of starts for which the
+  named assumptions hold, the last text refines the first one from those starts. The assumptions speak about the texts in
+  which refused functions have their old bodies back. `irproof_loaded` is the case of a loaded program: it asks for the
+  assumptions only for runs from the one start it speaks about, and `irproof` names that start. `irproof_booted` is
+  the case of a wasm32 program: the start, and then `main` in the memory that the start left. `irproof_session` is the
+  case of calls one after another.
+- `Small.apart_sound` is the theorem of a small stage with an assumption, and `Small.put_back` a case in which the
+  assumption holds of the text with the old body and not of the text as it was given.
+
+There are three assumptions. None is proved for a program of the corpus.
+
+| Name | What it says | Which functions | What tests it |
+|---|---|---|---|
+| `Held` | in a run from a start of the program, an integer field behind a parameter `&T` that is read twice during one call has the same value both times | a check was removed because the field was tested before | `irrun --held` on the programs of `gate/runs.txt` and on random ones |
+| `Aimed` | in such a run no indirect call enters a function whose address the text never takes | the function's own `requires` test was removed because every caller proves it | `irrun --aimed` on the same programs |
+| `Exact` | an operation on floats whose result is not a NaN gives the result that IEEE 754 fixes, as `Soft` computes it | the clean-up step computed a float operation on constants | `scripts/irrun/floats.py`: each such operation on edge values and random pairs, compared with the machine |
+
+`Held` and `Aimed` speak about runs from a start of the program. For a start in any memory `Held` is false even
+for right programs: `Trial.unwritten_breaks` shows it for a small made-up program that reads a static twice, with a memory in
+which the static was never written, and `Trial.loaded_holds` shows it true of that one program once it is loaded. For a real program
+it matters where the run begins too. On Linux `main` is called by the entry, which sets the thread word first; a run that begins at
+`main` with another thread word can write to a field in between, so nothing is promised for such a run.
+`Exact` holds in the machine of `irrun` (`Exact.running`).
+
+One function under `Held` takes the promise about their own entry from almost all functions of that program: only its starts
+keep one, and the other functions are covered as the start calls them, on the first thread. What a new thread enters
+(`runtime.thread.entry`) is covered by no theorem in such a program, and the meaning has no second thread in any program:
+`thread_clone` is a question to the outside. The compiler is such a program (`parse.ret_fn_clause` rests on `Held`), and it
+runs parts of its optimizer and its back ends on worker threads.
+
+A program has one of three states: `whole`, `whole under NAMES`, `in parts`. For each function that rests on an
+assumption `irproof` prints a line `under`, and for each step a line `rests` with the names, the number of such functions,
+the number of functions without a promise about their own entry, and the starts that have one.
+
+What `whole` means depends on how the text is entered. A Linux program has one start, `runtime.start.entry`. A
+wasm32 program has two: the host calls `_start`, which is `runtime.start.entry_wasm` and then `main` in the memory the first
+one left. Each is promised, and `irproof_booted` joins them. A library is entered by its host any number of
+times. A built release program for wasm32 does not carry the table of source places that its text has, so its report of a
+trap says `<unknown>`; the theorem is about the text, where the place stands.
+
+A refusal is not a fault: the checker did not understand the change, and nothing is said about that
+step of that function. The steps after it are still checked on the real texts, so a fault there shows,
+but no theorem joins them to the steps before. `irproof` prints the function, the step, a class, and a
+fingerprint of the two bodies. For a removed check the bodies of the functions around it count too,
+because the reason may lie there. A text with an instruction that the reader does not know, which only
+programs for the GPU have, gets one line for all of its functions, with the fingerprint `none`: nothing is
+checked there.
+
+The texts are those of x86-64, AArch64 (with SVE too) and wasm32 (with and without `simd128`), programs and
+libraries. The operations of a wasm program (`wasm_heap_base`, `wasm_memory_grow`, `wasm_memory_size`,
+`wasm_unreachable`) and of a library (`lib_abort`, `lib_region`, `lib_relocated`, `lib_resume`,
+`call_on_host`) are questions to the outside, like a system call: a step has to keep them, their order and
+their operands. `contracts/intrinsics.md` says that `lib_abort` and
+`lib_resume` do not return and that `lib_region` always gives the same number; the meaning does not, so a step
+that used it would be refused. `thread_block` reads the first word of the block on x86-64; a library
+computes the address from the stack pointer, and `runtime.ctx.init` puts the same address into that word.
+
+No program has shown the classes `differs`, `noReason` and `text` so far, and the report puts them first. The other classes do not mean that all is
+well: most planted faults in the later steps end as `search`, as does a change the search has no rule
+for. The search of the clean-up step tries 24 orders, each on a whole function, so a large function can be refused
+although each part of it would be accepted. So a new refusal has to be read by a person before it is taken for a gap of the checker.
+
+The theorem does not say that the compiler is right. It says nothing about the steps before the
+lowered text (parser, types, borrow check, lowering, drops) and after the optimized one (machine code),
+about a program that nobody checked, about work the program did after it went wrong, or about speed.
+
 ## Trusted
 
+- `IrGate`: the script that calls `irproof`, and that the five texts are the ones the compiler goes on
+  with. `formal/gate/text-is-program.sh` tests the last one for the programs of `gate/runs.txt` and the compiler: a program built from its
+  printed text is the same file, for each of its targets, release and debug. After the optimized text the compiler still splits wide vectors, and a library drops
+  functions; the test covers the first and not the second. CPU features are a condition of the checker
+  for expanded calls, and no theorem speaks of them.
+- `IrCode`: the theorems are about Lean definitions made from the compiler's text by the reader,
+  `Extract` and `Write`, which have no theorem. `ircode --compare` tests that the text of today gives the
+  same definitions, and `scripts/ircode/same.py`, which shares no code with them, compares the
+  definitions with the text once more. Calls of `runtime.errtrace` are cut to their sites in both.
+- `Ir`: that it describes the compiled programs. `irrun` compares it with them; it is not proved. The
+  result of a float or vector operation is a fixed function of the bits of its operands, also for the
+  sign and payload of a NaN, where a CPU may choose. A byte copy is one step, where the back end may
+  call a copy function of `std`.
+- `IrText`: nothing but the reader says what a text means. It is tested by printing back, by planted
+  errors, and against the grammar and the compiler's own layouts.
+- `IrRun`: `Soft` (floats, vectors), `Host` and `Linear` (the host of a wasm program), the table of system call numbers in `Numbers`, and
+  the two watches, which only observe a run. Each answer of `Host` is tested against the rule in `Linux`.
 - The Lean kernel.
 - The definitions in `Syntax`, `Ops`, `Typing`, `Semantics`, `ValTyping` and every theorem
   statement. Proofs are checked; statements must be read.
@@ -321,9 +477,11 @@ All together (`Joined`):
   argument replaced by `((env.count() as% u64) -% 1u64)`, which is `0` when the binary runs
   without arguments and which the optimizer cannot fold. The map from trap sites to lines
   (`Oracle/Site`) is tested against the printer's tokens, not proved.
-- `Checked`: the mirror follows `wcheck.stv` one function per function, by hand; this
-  correspondence is not proved or differentially tested. Its sort is trusted to be a
-  permutation.
+- `Checked`: the mirror follows `wcheck.stv` one function per function, by hand. For the functions in
+  `IrCode.Final` the correspondence is proved; for the rest `scripts/ircode/verdicts.py` tests it. Its
+  sort is trusted to be a permutation. The mirror has no `RJ_ENTRY`, no ASSERT, GETTER, ENSURES and ARG
+  sources and no facts of a shifted constant: there the script expects a refusal of the mirror and
+  counts it as `beyond the model`.
 - `Core`: that its models are the types of `std` and `runtime` they are named after. They were
   matched by reading. The heap is `runtime-wasm/heap.stv`; of the allocator of `runtime` only
   the free lists, the cutting of a region and the page stock have a model (`Blocks`).
@@ -334,8 +492,8 @@ All together (`Joined`):
 - What the outside does: it writes only inside the buffer it was given (`Boundary.Tidy`), fills
   what it reports unless the buffer was filled before, keeps no pointer, and a device stops after
   a successful wait. A count can be tested; these can not.
-- An integer field behind a `&` parameter does not change during the call, no step makes a fn
-  value of an unchecked copy, and an answer has its declared type. The machine has no step for
+- In `Checked`, not in `IrElide`: an integer field behind a `&` parameter does not change during the call, no step makes a fn
+  value of an unchecked copy, and an answer has its declared type. The machine of `Checked` has no step for
   the other cases.
 - An allocation is a new block that overlaps nothing. `Core.Blocks` and `Core.HeapRuns` prove
   this for their models of an allocator; the other libraries assume it.
@@ -369,15 +527,157 @@ checks `checkProg` on the corpus, then writes `N` programs, each with the model'
 and compares exit code, output and trap site with the model; it fails on any difference and
 when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 
+```
+lake exe irtext check TEXT..
+lake exe irtext plant STEP TEXT..
+lake exe irrun [--types] [--held] [--aimed] TEXT
+lake exe irkit pair [--open] INPUT OUTPUT
+lake exe irkit plant [--open] STEP INPUT OUTPUT
+```
+
+read IR texts of one program and print them back; plant errors in the text and count what the reader lets
+through; run a program by the meaning; check one pass over a whole program (`--open` where it expands
+calls, `--part K N` for a share of the functions); plant faults in the output of a pass. `scripts/irtext/check.sh` does the first for a directory
+of programs. `scripts/irrun/compare.py --compiler STAVE --irrun IRRUN ROOT..` (Linux) compiles programs,
+runs them both ways and exits with 1 when one differs or goes wrong, with 3 when too few give a result on both sides. With `--target` it runs AArch64
+programs in `qemu-aarch64` and wasm32 programs in `node`. `irrun` knows only the system calls of x86-64: the host
+translates the number of each call that an AArch64 program makes. A wasm32 program has no output and its host does not see what `main` returns, so it tells its
+result by a trap; one whose `main` returns another value than 0 counts as `unseen` and not as equal.
+The meaning has no end of the stack, so a program that uses its stack up differs. The bits of a NaN are open in the language: a program
+that tests them can differ too. On AArch64 `irrun` tells a program of no CPU feature, so one that asks for the features stops with `UnsupportedCpu`.
+
+`irrun --held` watches the assumption about integers behind a `&` parameter: from the entry of each function
+with a parameter `&T` (`T` not `UnsafeCell`, no slice, no `str`) until it returns, two reads of the same
+integer of that `T` outside an `UnsafeCell`, by whatever pointer and in whatever function, have to give the same bytes. It
+prints each pair that differs and how many reads it compared. It sees only the runs it is given, one
+thread, and only reads. `scripts/irrun/shared.py` writes random programs with many such reads, and
+`gate/planted-runs/held.ir` has three writes that it must report and three that it must not.
+
+`irrun --aimed` watches the other assumption: no call through a fn value enters a function that the text gives no
+address of. `gate/planted-runs/aimed.ir` computes such an address from another one. Functions that rest on an assumption and that
+no watched run reaches are untested. The compiler itself is too large to be run by the
+meaning, so its five functions that rest on one are untested: `parse.ret_fn_clause` under `Held`, and `cast_core`,
+`convert_int_const`, `float_to_int` and `float_to_int_exact` of `a64.cast` under `Exact`.
+
+```
+lake exe irproof all LIR IR INLINE CLEAN OPT
+lake exe irproof planted gate/planted
+lake exe irproof spoil STEP STAGE INPUT OUTPUT
+```
+
+check all steps of one program; run the planted faults; change one operand, constant, place, target or
+instruction after the other in the output of a step and run each change that is still accepted
+against the input. `tools/ci-step/proof-gate.sh K/N` (Linux) does this for all test programs, 60
+random ones and the compiler, and `--faults` runs only the tests of the checkers and of the
+script itself. Every program is checked for the target its header names, debug and release; a tenth of them
+also for `wasm32+simd128` and a tenth for `aarch64-linux`, chosen by the name, and `--all` takes all of them. A chain of
+texts is named by program, target and build.
+
+The script reports and does not judge the compiler: what is refused, what rests on an assumption, what was counted and what
+differs goes to `target/proof-report/K-of-N.txt`, and nobody edits a list when the optimizer changes. It fails only
+when it is broken itself:
+
+- a checker is killed, ends without a verdict or runs into its time limit,
+- a text is missing, empty, unreadable or of another step,
+- far fewer programs or chains are found than `gate/least.txt` says (a shard owes its part of the chains; where that part is below 20 it is not counted),
+- a planted fault is accepted, or a changed text is accepted that runs in another way,
+- fewer than nine of ten runs give a result by the meaning and as a built file. A text that `irrun` cannot start or cannot answer has
+  no result, so a change of the runtime that it does not know shows here.
+
+It reads these files in `formal/gate`:
+
+| File | Content |
+|---|---|
+| `planted/` | pairs of small texts for each step, one with a fault and one without, written before the checkers; `list.txt` says what is wrong and with which arguments it shows; `open.txt` names the pairs without a fault that are still refused |
+| `near/` | `checks.stv`: index tests that each stop one step short of a rule for removing checks, so that a compiler that oversteps the rule loses a check here. `shared.stv` rests on `Held`, `callers.stv` on `Aimed` too. `variant.stv` matches on an enum with one variant |
+| `behind/` | programs that are also run for x86-64, AArch64 and wasm32, debug and release, each with something that only a back end can get wrong: a signed `match` with nine cases, a shift by the width, a product that is subtracted, a remainder by infinity. `memory_grows.stv` has a block across the first end of a wasm memory |
+| `least.txt` | how many programs, and how many chains for a target, a run finds at least; the third column is for a run without `--all`. Far below today's numbers, so it need not follow them |
+| `printed/` | texts that the compiler's printer has to give back as they are, beside those in `tests/ir/print_golden` that its loader takes. No program reaches a constant of type `bf16`, so one stands here |
+| `planted-runs/` | texts that `irrun` runs, with something in them that a watch must report, and a text for the small stage with an assumption |
+| `runs.txt` | the programs that also run by the meaning of the IR and as built files |
+| `targets.txt` | program, target, and `tenth` or `all` where not every run takes it. `*` is every program that has no line of its own; `none` is a program without a text |
+| `removable.txt` | golden texts that a checker could replace. State `copy`: the text beside it has the same lines; `scripts/irproof/copies.py` shows it and that the compiler makes that text with the other first line. `waits`: every function is accepted and every fault that shows is refused. `alone`: no text of the step before is there, so it also guards lowering. `choice`: it guards where something is put, which no checker sees. `refused`: a function in it is refused. `scripts/irproof/candidates.py --write` measures the numbers and the refusals again; the other states are a judgement |
+
+```
+scripts/irproof/report.py [--strict] [--lists DIR] BASE HEAD
+scripts/irproof/report.py --whole DIR
+```
+
+The first says in markdown how the results in `HEAD` differ from those in `BASE`: new refusals by function and reason, new functions
+under an assumption, programs that lost a text, changed instruction counts, and new differences (a file that is not the
+one its text gives, a run that differs, a function of the compiler that no longer is the one with a theorem). A refusal is
+the same one when program, target, build, function, step and class are; the fingerprint is not part of it, because a change of the library
+changes it. The report says which known refusals are about another body than before, as a second fault in such a function
+would not show. `--lists` writes `refused.txt`, `rests.txt`, `notext.txt`, `counts.txt` and `found.txt`. The second form
+exits 0 when `DIR` has every shard and each passed.
+
+`--strict` makes the report fail when a refusal or a difference is new, when there is nothing to compare with, or when a shard is
+missing or failed. It is off. Once a
+test or a golden text is removed because the checkers replace it, it has to be on: set `PROOF_STRICT` in the job `proof-report` and
+make the job `check` wait for that job.
+
+The jobs `proof-gate` and `proof-report` in `.github/workflows/check.yml` do this. A pull request is checked in four shards, with a tenth of
+the programs for wasm32 and AArch64; a push to main in eight shards with `--all`. The report compares with main's last
+run, which each whole push to main leaves in the cache, and stands in the job summary. The required `check` job waits for neither.
+
 The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake exe oracle selftest`
 on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skipped), and when
 `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
 `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
 that compiler. The required `check` job does not wait on `formal`.
 
+```
+irwf check TEXT..
+irelide pair [--wide] LIR IR
+irelide rest LIR IR
+ircalls pair IR INLINE
+irarms pair [--exact] INLINE CLEAN
+irbase pair CLEAN OPT
+```
+
+test that texts are well formed; check one step of a program and print a line for each refused
+function. `dirs DIR..` does it for directories with the texts of a program, `plant STEP A B` plants faults
+in the second text, `--only FN` and `--part K N` take a part of the functions. `irelide wf TEXT` asks only
+for the dominance tables, `irarms why --only FN INLINE CLEAN` prints where the search stops. `--wide` and
+`--exact` take the wide form and print `under NAMES: FN` for each function that rests on an assumption. `irelide rest` prints for each
+such function whether it rests on fields (`Held`) or on its callers (`Held` and `Aimed`). Exit 0: nothing refused.
+Exit 1: refusals. Exit 2: a text that can not be read, is of another level or is not well formed, or a
+wrong command line. `irproof` exits 3 when the texts have an instruction that the reader does not know.
+
+```
+ircode --compare IR IrCode/Wcheck.lean
+python3 scripts/ircode/same.py IR IrCode/Wcheck.lean
+python3 scripts/ircode/verdicts.py --compiler STAVE --tree .. --ircode .lake/build/bin/ircode --out DIR
+```
+
+compare the functions with a theorem with the text of `stave check compiler --release --dump=ir`, and
+`check_func` with its model. When the first one reports a difference, `wcheck.stv` or the optimizer
+changed what the theorems are about: `ircode IR > IrCode/Wcheck.lean`, read the difference, and run `lake build`.
+If a proof breaks, the function computes something else or in another way, and the proof has to follow.
+The last one replays the witnesses of `compiler/ir/src/test_wcheck.stv`, asks for every single edge over
+the texts in `scripts/ircode/modules.txt`, and changes rows of real witnesses; it fails on a difference or
+when a reason to refuse never occurs. Given `lir` texts of programs, it changes their witnesses and texts too. `--faults scripts/ircode/faults.txt` plants faults in `wcheck.stv` and
+fails if one is not found. These three run in `proof-gate.sh`, the faults do not.
+
 ## Not covered
 
-- The compiler itself: front end, lowering, optimizer, backends, the machine.
+- More than one round of call expansion. With `--limit rounds=2` the text of the phase `inline` already holds clean-up from
+  between the rounds, and the checker of that step knows only expansion: it refuses a quarter of the functions. `limits.rounds`
+  is 1 today. To raise it the compiler has to print a text for each round.
+- The memory phase and the scalar phase of the optimizer (slots that become values, loads that are used again, stores that nobody reads; tests
+  that are joined or known on a path, jumps past them). They run inside the clean-up step, between two texts. `IrArms` has no rule for memory
+  and only some for the scalar phase: it refuses a function in which it does not follow the change, and the refusal hides what the clean-up
+  itself did to that function. The phases change functions of the runtime, so a release program for x86-64 or AArch64 is `in parts` as long as
+  they are on. `stave ir opt --limit mem=0 --limit scalar=0` leaves them out, and then the texts are accepted.
+- The compiler's own release build as it is shipped. With both phases on, `irproof` does not end on it within half an hour. `proof-gate.sh`
+  checks it with both phases off, and the report names that run `with mem=0,scalar=0`. So the report says nothing about what
+  the two phases do to the compiler.
+- The audit of the removed bounds checks (`compiler/ir/src/baudit.stv`). The checkers compare texts; that a text has no access
+  without a proof is what the audit says, and only its own tests and `stage1-irmut.sh` test it.
+- What a `requires` clause, lowering, drops, or a decision about which calls to expand should be: the first text is taken as the meaning of the program,
+  and each right text is accepted, also a slow one.
+- The compiler itself: front end, lowering, optimizer, backends, the machine. `IrGate` checks what the
+  optimizer made of a program, `IrCode` has theorems about nineteen functions of one file.
 - Stack overflow: a compiled program may trap `StackOverflow` at any call; the model has no
   stack.
 - Removed checks: the compiler drops bounds and contract checks it proves never fail. The model

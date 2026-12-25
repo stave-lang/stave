@@ -10,6 +10,18 @@ import Buffers
 import Boundary
 import Threads
 import Joined
+import Ir
+import IrText
+import IrRun
+import IrRun.HelloInit
+import IrKit
+import IrWf
+import IrElide
+import IrCalls
+import IrArms
+import IrBase
+import IrCode
+import IrGate
 import Core
 import A64
 import Arm64
@@ -22,7 +34,9 @@ namespace Axioms
 def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
-  [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined, `Core, `A64, `Arm64, `Arm64Test]
+  [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
+   `Core, `A64, `Arm64, `Arm64Test,
+   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate]
 
 structure Seen where
   names : NameSet := {}

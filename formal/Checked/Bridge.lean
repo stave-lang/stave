@@ -228,8 +228,8 @@ structure CxOk (M : Module) (w : FnWitness) (cx : Cx) : Prop where
   hpos : 0 < cx.nb
   hnv : cx.nv = cx.fn.valTy.length
   hfl : cx.fl = flat cx.bs
-  hdefInst : cx.defInst = defInstOf cx.bs cx.nv
-  hdefBlk : cx.defBlk = defBlkOf cx.bs cx.nv
+  hdefInst : ∀ {v q}, cx.defInst v = some q → ∃ b j I, (flat cx.bs)[q]? = some (b, j, I) ∧ I.res = some v
+  hdefBlk : ∀ {v b}, cx.defBlk v = some b → b < cx.bs.length ∧ v ∈ (blockAt cx.bs b).params
   hinCount : ∀ v, cx.inCount v = (inEdges cx.bs cx.reach v).length
   hinFrom : ∀ v, cx.inFrom v = ((inEdges cx.bs cx.reach v).head?).map (·.1)
   hinThen : ∀ v, cx.inThen v = (((inEdges cx.bs cx.reach v).head?).map (·.2)).getD false
@@ -352,8 +352,8 @@ theorem newCx_ok {M : Module} {w : FnWitness} {cx : Cx} (h : newCx M w = .ok cx)
         have ⟨k1, k2, k3, k4⟩ := cert u hu.1 hu.2 v he.2
         have ⟨_, k5, k6⟩ := ancEnc a (dom v) hanc (hall _ k2 k1)
         exact List.mem_cons_of_mem _ (ih a ⟨hab.1, hab.2.1, by omega, by omega⟩)
-  refine ⟨⟨rfl, rfl, hfn, hbs, rfl, hnb0, rfl, rfl, rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl,
-    reachS, ?_⟩, rfl⟩
+  refine ⟨⟨rfl, rfl, hfn, hbs, rfl, hnb0, rfl, rfl, defInstOf_some, defBlkOf_some, fun _ => rfl, fun _ => rfl,
+    fun _ => rfl, rfl, reachS, ?_⟩, rfl⟩
   intro a b hab
   simp only [Cx.encloses, Bool.and_eq_true, decide_eq_true_eq] at hab
   exact enc a b ⟨hab.1.1.1.1.1, hab.1.1.1.2, hab.1.2, hab.2⟩

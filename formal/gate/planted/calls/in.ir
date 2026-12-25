@@ -1,0 +1,327 @@
+stave.ir 4 "x86_64-linux-v2" release checked
+type t0 int u 32
+type t1 int u size
+type t2 int s size
+type t3 bool
+type t4 ref t7
+type t5 ref mut t0
+type t6 ref mut t7
+type t7 slice t0
+type t8 vec t0 4
+type t9 mask 32 4
+site 0 "planted.stv" 1 1 bad.stale_slot
+site 1 "planted.stv" 1 2 bad.stale_slot
+site 2 "planted.stv" 2 1 bad.shared_slot
+site 3 "planted.stv" 2 2 help.outer
+site 4 "planted.stv" 3 1 bad.more_features
+site 5 "planted.stv" 4 1 bad.exit_status
+site 6 "planted.stv" 5 1 bad.lost_masked_store
+site 7 "planted.stv" 5 2 help.twice
+site 8 "planted.stv" 5 3 help.twice
+site 9 "planted.stv" 5 4 help.twice
+site 10 "planted.stv" 5 5 help.twice
+site 11 "planted.stv" 6 1 bad.old_masked_load
+site 12 "planted.stv" 6 2 help.reread
+site 13 "planted.stv" 6 3 help.reread
+site 14 "planted.stv" 6 4 help.reread
+site 15 "planted.stv" 7 1 bad.swapped_arguments
+site 16 "planted.stv" 8 1 bad.other_return
+site 17 "planted.stv" 9 1 bad.lost_call
+site 18 "planted.stv" 9 2 help.next
+site 19 "planted.stv" 10 1 bad.place_of_call
+site 20 "planted.stv" 10 2 help.step
+site 21 "planted.stv" 11 1 bad.calls_changed_places
+site 22 "planted.stv" 11 2 help.up
+site 23 "planted.stv" 11 3 help.down
+site 24 "planted.stv" 12 1 bad.only_first_round
+site 25 "planted.stv" 13 1 bad.slot_of_last_round
+fn @0 bad.stale_slot(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @2 %0 !0
+  %3 = call t0 @2 %1 !1
+  %4 = mul.wrap t0 %2 10
+  %5 = add.wrap t0 %4 %3
+  ret %5
+}
+fn @1 good.stale_slot(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @2 %0 !0
+  %3 = call t0 @2 %1 !1
+  %4 = mul.wrap t0 %2 10
+  %5 = add.wrap t0 %4 %3
+  ret %5
+}
+fn @2 help.keep(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t5
+  store () %1 %0
+  %2 = load t0 %1
+  ret %2
+}
+fn @3 bad.shared_slot(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @5 %0 !2
+  ret %1
+}
+fn @4 good.shared_slot(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @5 %0 !2
+  ret %1
+}
+fn @5 help.outer(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t5
+  store () %1 %0
+  %2 = add.wrap t0 %0 1
+  %3 = call t0 @6 %2 !3
+  %4 = load t0 %1
+  %5 = mul.wrap t0 %3 10
+  %6 = add.wrap t0 %5 %4
+  ret %6
+}
+fn @6 help.inner(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t5
+  store () %1 %0
+  %2 = load t0 %1
+  ret %2
+}
+fn @7 bad.more_features(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @9 %0 !4
+  ret %1
+}
+fn @8 good.more_features(t0) -> t0 needs(avx2) {
+b0(%0: t0):
+  %1 = call t0 @9 %0 !4
+  ret %1
+}
+fn @9 help.wide(t0) -> t0 needs(avx2) {
+b0(%0: t0):
+  %1 = mul.wrap t0 %0 3
+  ret %1
+}
+fn @10 bad.exit_status(t1) {
+b0(%0: t1):
+  call () @12 %0 !5
+  ret
+}
+fn @11 good.exit_status(t1) {
+b0(%0: t1):
+  call () @12 %0 !5
+  ret
+}
+fn @12 help.leave(t1) {
+b0(%0: t1):
+  %1 = intrinsic.syscall1 t2 231 %0
+  ret
+}
+fn @13 bad.lost_masked_store(t6, t4, t1) {
+b0(%0: t6, %1: t4, %2: t1):
+  call () @15 %0 %1 %2 !6
+  ret
+}
+fn @14 good.lost_masked_store(t6, t4, t1) {
+b0(%0: t6, %1: t4, %2: t1):
+  call () @15 %0 %1 %2 !6
+  ret
+}
+fn @15 help.twice(t6, t4, t1) {
+b0(%0: t6, %1: t4, %2: t1):
+  %3 = mask.first_n t9 %2
+  %4 = slice.len t1 %1
+  %5 = sub.sat t1 %4 3
+  check.bounds () 0 %5 !7
+  %6 = vec.load t8 %1 0
+  vec.store_masked () %0 0 %6 %3 !8
+  %7 = slice.len t1 %0
+  check.bounds () 0 %7 !9
+  %8 = addr.elem t5 %0 0
+  store () %8 9
+  vec.store_masked () %0 0 %6 %3 !10
+  ret
+}
+fn @16 bad.old_masked_load(t6, t1) -> t0 {
+b0(%0: t6, %1: t1):
+  %2 = call t0 @18 %0 %1 !11
+  ret %2
+}
+fn @17 good.old_masked_load(t6, t1) -> t0 {
+b0(%0: t6, %1: t1):
+  %2 = call t0 @18 %0 %1 !11
+  ret %2
+}
+fn @18 help.reread(t6, t1) -> t0 {
+b0(%0: t6, %1: t1):
+  %2 = mask.first_n t9 %1
+  %3 = vec.load_masked t8 %0 0 %2 !12
+  %4 = slice.len t1 %0
+  check.bounds () 0 %4 !13
+  %5 = addr.elem t5 %0 0
+  store () %5 9
+  %6 = vec.load_masked t8 %0 0 %2 !14
+  %7 = vec.reduce_max t0 %3
+  %8 = vec.reduce_max t0 %6
+  %9 = xor t0 %7 %8
+  ret %9
+}
+fn @19 bad.swapped_arguments(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @21 %0 %1 !15
+  ret %2
+}
+fn @20 good.swapped_arguments(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @21 %0 %1 !15
+  ret %2
+}
+fn @21 help.minus(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = sub.wrap t0 %0 %1
+  ret %2
+}
+fn @22 bad.other_return(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @24 %0 !16
+  %2 = add.wrap t0 %1 1
+  ret %2
+}
+fn @23 good.other_return(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @24 %0 !16
+  %2 = add.wrap t0 %1 1
+  ret %2
+}
+fn @24 help.choose(t0) -> t0 {
+b0(%0: t0):
+  %1 = eq t3 %0 0
+  cbr %1 b1() b2()
+b1():
+  ret 10
+b2():
+  ret 20
+}
+fn @25 bad.lost_call(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @27 %0 !17
+  ret %0
+}
+fn @26 good.lost_call(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @27 %0 !17
+  ret %0
+}
+fn @27 help.next(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 1 !18
+  ret %1
+}
+fn @28 bad.place_of_call(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @30 %0 !19
+  ret %1
+}
+fn @29 good.place_of_call(t0) -> t0 {
+b0(%0: t0):
+  %1 = call t0 @30 %0 !19
+  ret %1
+}
+fn @30 help.step(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 1 !20
+  ret %1
+}
+fn @31 bad.calls_changed_places(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @33 %0 !21
+  %3 = call t0 @34 %1 !21
+  %4 = xor t0 %2 %3
+  ret %4
+}
+fn @32 good.calls_changed_places(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = call t0 @33 %0 !21
+  %3 = call t0 @34 %1 !21
+  %4 = xor t0 %2 %3
+  ret %4
+}
+fn @33 help.up(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 1 !22
+  ret %1
+}
+fn @34 help.down(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 1 !23
+  ret %1
+}
+fn @35 bad.only_first_round(t0) -> t2 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t2):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = call t2 @37 !24
+  %5 = xor t2 %2 %4
+  %6 = add.wrap t0 %1 1
+  br b1(%6, %5)
+b3():
+  ret %2
+}
+fn @36 good.only_first_round(t0) -> t2 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t2):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = call t2 @37 !24
+  %5 = xor t2 %2 %4
+  %6 = add.wrap t0 %1 1
+  br b1(%6, %5)
+b3():
+  ret %2
+}
+fn @37 help.ask() -> t2 {
+b0():
+  %0 = intrinsic.syscall0 t2 39
+  ret %0
+}
+fn @38 bad.slot_of_last_round(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = le t3 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = call t0 @40 %1 !25
+  %6 = xor t0 %3 %5
+  %7 = add.wrap t0 %2 1
+  br b1(%7, %6)
+b3():
+  ret %3
+}
+fn @39 good.slot_of_last_round(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = le t3 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = call t0 @40 %1 !25
+  %6 = xor t0 %3 %5
+  %7 = add.wrap t0 %2 1
+  br b1(%7, %6)
+b3():
+  ret %3
+}
+fn @40 help.count(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t5
+  store () %1 0
+  %2 = load t0 %1
+  %3 = add.wrap t0 %2 %0
+  store () %1 %3
+  ret %3
+}
