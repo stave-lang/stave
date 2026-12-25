@@ -130,6 +130,21 @@ fn reloc_err(img: &image.Image, id: usize, r: usize, msg: &str) -> vec.Vec<u8> {
     return v;
 }
 
+fn ldst_lo12_shift(ins: u32) -> u32 {
+    if (ins & 0x3b00_0000u32) != 0x3900_0000u32 { return 0xff; }
+    let size = ins >> 30;
+    let is_vec = ((ins >> 26) & 1u32) != 0;
+    let opc = (ins >> 22) & 3u32;
+    if is_vec {
+        if (opc & 2u32) != 0 {
+            return if size == 0 then 4 else 0xff;
+        }
+        return size;
+    }
+    if size >= 2 && opc == 3 { return 0xff; }
+    return size;
+}
+
 fn check_a64_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
     let k = img.kind(id);
     let rk = img.reloc_kind(r);
@@ -140,6 +155,9 @@ fn check_a64_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
     if rk == image.R_ABS64 {
         if k == image.S_FUNC {
             return reloc_err(img, id, r, "absolute relocation not allowed in text section of ARM64 COFF object in ");
+        }
+        if tk == image.S_IMPORT && a != 0 {
+            return reloc_err(img, id, r, "non-zero addend to import symbol in ARM64 COFF object in ");
         }
         return vec.Vec::<u8>.new();
     }
@@ -175,14 +193,11 @@ fn check_a64_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
         return vec.Vec::<u8>.new();
     }
     if rk == image.R_A64_BRANCH26 {
-        if (a & 3) != 0 {
-            return reloc_err(img, id, r, "misaligned branch addend in ARM64 COFF object in ");
+        if a != 0 {
+            return reloc_err(img, id, r, "non-zero branch addend in ARM64 COFF object in ");
         }
-        if a < -0x800_0000 || a > 0x7ff_fffc {
-            return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
-        }
-        if tk == image.S_UNDEF && a != 0 {
-            return reloc_err(img, id, r, "non-zero branch addend to undefined symbol in ARM64 COFF object in ");
+        if (ins & 0x7c00_0000u32) != 0x1400_0000u32 {
+            return reloc_err(img, id, r, "branch26 relocation requires B or BL instruction in ARM64 COFF object in ");
         }
         return vec.Vec::<u8>.new();
     }
@@ -196,16 +211,22 @@ fn check_a64_reloc(img: &image.Image, id: usize, r: usize) -> vec.Vec<u8> {
         return vec.Vec::<u8>.new();
     }
     if rk == image.R_A64_ADD_LO12 {
+        if (ins & 0x7fc0_0000u32) != 0x1100_0000u32 {
+            return reloc_err(img, id, r, "add_lo12 relocation requires ADD immediate instruction in ARM64 COFF object in ");
+        }
         if a < -0x10_0000 || a > 0x0f_ffff {
             return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
         }
         return vec.Vec::<u8>.new();
     }
     if rk >= image.R_A64_LDST_LO12 && rk <= image.R_A64_LDST_LO12 + 4 {
+        let shift = (rk - image.R_A64_LDST_LO12) as u32;
+        if ldst_lo12_shift(ins) != shift {
+            return reloc_err(img, id, r, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in ");
+        }
         if a < -0x10_0000 || a > 0x0f_ffff {
             return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW);
         }
-        let shift = (rk - image.R_A64_LDST_LO12) as u32;
         if ((a as% u64) & (((1u32 << shift) as u64) - 1)) != 0 {
             return reloc_err(img, id, r, "misaligned load/store addend in ARM64 COFF object in ");
         }
@@ -411,6 +432,9 @@ fn place_a64_reloc(img: &image.Image, id: usize, r: usize, field: usize, va: u64
         if rk == image.R_ABS64_BODY && (tk == image.S_UNDEF || tk == image.S_IMPORT) {
             return reloc_err(img, id, r, "abs64_body relocation cannot target undefined or import symbol in ARM64 COFF object in ");
         }
+        if rk == image.R_ABS64 && tk == image.S_IMPORT && a != 0 {
+            return reloc_err(img, id, r, "non-zero addend to import symbol in ARM64 COFF object in ");
+        }
         reloc.wr64(out, field, a as% u64);
         push_reloc(rbuf, va as% u32, sym, REL_ARM64_ADDR64);
         return vec.Vec::<u8>.new();
@@ -430,8 +454,7 @@ fn place_a64_reloc(img: &image.Image, id: usize, r: usize, field: usize, va: u64
         return reloc_err(img, id, r, "unsupported relocation to import symbol in ARM64 COFF object in ");
     }
     if rk == image.R_A64_BRANCH26 {
-        let imm = ((a >> 2) as% u32) & 0x03ff_ffffu32;
-        reloc.wr32(out, field, (ins & ~0x03ff_ffffu32) | imm);
+        reloc.wr32(out, field, ins & ~0x03ff_ffffu32);
         push_reloc(rbuf, va as% u32, sym, REL_ARM64_BRANCH26);
         return vec.Vec::<u8>.new();
     }

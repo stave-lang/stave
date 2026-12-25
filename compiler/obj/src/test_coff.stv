@@ -472,8 +472,8 @@ test fn arm64_header_brk_padding_func_align4_and_relocs() {
     debug.assert(img.define_import(i_api) == image.DEF_OK, "define import");
 
     let code_main = [
-        0x00u8, 0x00, 0x00, 0x94,
-        0x00, 0x00, 0x00, 0x94,
+        0x05u8, 0x00, 0x00, 0x94,
+        0x03, 0x00, 0x00, 0x14,
         0x00, 0x00, 0x00, 0x94,
         0x10, 0x00, 0x00, 0x90,
         0x10, 0x02, 0x40, 0xf9,
@@ -486,8 +486,8 @@ test fn arm64_header_brk_padding_func_align4_and_relocs() {
         0xc0, 0x03, 0x5f, 0xd6,
     ];
     debug.assert(img.define_func(f_main, &code_main) == image.DEF_OK, "define f_main");
-    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, f_hlp, 4), "branch +4");
-    debug.assert(img.add_reloc(4, image.R_A64_BRANCH26, f_hlp, -4), "branch -4");
+    debug.assert(img.add_reloc(0, image.R_A64_BRANCH26, f_hlp, 0), "bl cleared");
+    debug.assert(img.add_reloc(4, image.R_A64_BRANCH26, f_hlp, 0), "b cleared");
     debug.assert(img.add_reloc(8, image.R_A64_BRANCH26, f_ext, 0), "branch ext 0");
     debug.assert(img.add_reloc(12, image.R_A64_ADR_PAGE21, i_api, 0), "adrp imp");
     debug.assert(img.add_reloc(16, image.R_A64_LDST_LO12 + 3, i_api, 0), "ldr imp");
@@ -520,8 +520,8 @@ test fn arm64_header_brk_padding_func_align4_and_relocs() {
     let tr = reloc.rd32(b, s0 + 24) as usize;
     debug.assert(rd16(b, s0 + 32) == 11, "11 text relocs");
 
-    debug.assert(reloc.rd32(b, text_raw + 0) == 0x9400_0001, "bl +4");
-    debug.assert(reloc.rd32(b, text_raw + 4) == 0x97ff_ffff, "bl -4");
+    debug.assert(reloc.rd32(b, text_raw + 0) == 0x9400_0000, "bl imm26 cleared");
+    debug.assert(reloc.rd32(b, text_raw + 4) == 0x1400_0000, "b imm26 cleared");
     debug.assert(reloc.rd32(b, text_raw + 8) == 0x9400_0000, "bl ext 0");
     debug.assert(reloc.rd32(b, text_raw + 12) == 0x9000_0010, "adrp imp cleared");
     debug.assert(reloc.rd32(b, text_raw + 16) == 0xf940_0210, "ldr imp cleared");
@@ -561,6 +561,30 @@ test fn arm64_header_brk_padding_func_align4_and_relocs() {
     debug.assert(reloc.rd32(pb, pt + 4) == 0xd420_0000, "brk pad word 1");
     debug.assert(reloc.rd32(pb, pt + 8) == 0xd420_0000, "brk pad word 2");
     debug.assert(reloc.rd32(pb, pt + 12) == 0xd420_0000, "brk pad word 3");
+
+    let mut op_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let op_f = op_img.declare(mem.str_bytes("ops"));
+    let op_d = op_img.declare(mem.str_bytes("buf"));
+    let op_code = [
+        0x21u8, 0x00, 0x00, 0x11,
+        0x21, 0x00, 0x00, 0xf9,
+        0x21, 0x00, 0xc0, 0x3d,
+        0x21, 0x00, 0x80, 0x3d,
+        0x21, 0x00, 0x40, 0x79,
+        0x21, 0x00, 0x40, 0xb9,
+        0x21, 0x00, 0x40, 0xbd,
+        0xc0, 0x03, 0x5f, 0xd6,
+    ];
+    debug.assert(op_img.define_data(op_d, &[0u8; 32], 16) == image.DEF_OK, "define op_d");
+    debug.assert(op_img.define_func(op_f, &op_code) == image.DEF_OK, "define op_f");
+    debug.assert(op_img.add_reloc(0, image.R_A64_ADD_LO12, op_d, 1), "add w");
+    debug.assert(op_img.add_reloc(4, image.R_A64_LDST_LO12 + 3, op_d, 8), "str x");
+    debug.assert(op_img.add_reloc(8, image.R_A64_LDST_LO12 + 4, op_d, 16), "ldr q");
+    debug.assert(op_img.add_reloc(12, image.R_A64_LDST_LO12 + 4, op_d, 16), "str q");
+    debug.assert(op_img.add_reloc(16, image.R_A64_LDST_LO12 + 1, op_d, 2), "ldrh");
+    debug.assert(op_img.add_reloc(20, image.R_A64_LDST_LO12 + 2, op_d, 4), "ldr w");
+    debug.assert(op_img.add_reloc(24, image.R_A64_LDST_LO12 + 2, op_d, 4), "ldr s");
+    let _ = coff.link_object(&op_img).unwrap();
 }
 
 test fn arm64_refusals_cover_align_sizes_imports_opcodes_and_ranges() {
@@ -646,24 +670,98 @@ test fn arm64_refusals_cover_align_sizes_imports_opcodes_and_ranges() {
     debug.assert(bad_adrp.add_reloc(0, image.R_A64_ADR_PAGE21, ba_f, 0), "page21 on adr");
     refused_with(&bad_adrp, "page21 relocation requires ADRP instruction in ARM64 COFF object in \"f\" at offset 0: a64_adr_page21");
 
+    let mut abs_imp_nz = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let ain_i = abs_imp_nz.declare(mem.str_bytes("imp"));
+    let ain_r = abs_imp_nz.declare(mem.str_bytes("r"));
+    debug.assert(abs_imp_nz.define_import(ain_i) == image.DEF_OK, "ain_i");
+    debug.assert(abs_imp_nz.define_rodata(ain_r, &[0u8; 8], 8) == image.DEF_OK, "ain_r");
+    debug.assert(abs_imp_nz.add_reloc(0, image.R_ABS64, ain_i, 8), "abs64 imp nz");
+    refused_with(&abs_imp_nz, "non-zero addend to import symbol in ARM64 COFF object in \"r\" at offset 0: abs64");
+
     let mut br_undef_nz = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
     let bu_u = br_undef_nz.declare(mem.str_bytes("u"));
     let bu_f = br_undef_nz.declare(mem.str_bytes("f"));
     debug.assert(br_undef_nz.define_func(bu_f, &[0u8, 0, 0, 0x94]) == image.DEF_OK, "bu_f");
     debug.assert(br_undef_nz.add_reloc(0, image.R_A64_BRANCH26, bu_u, 4), "br undef nz");
-    refused_with(&br_undef_nz, "non-zero branch addend to undefined symbol in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+    refused_with(&br_undef_nz, "non-zero branch addend in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+
+    let mut br_def_pos = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let bdp_f = br_def_pos.declare(mem.str_bytes("f"));
+    debug.assert(br_def_pos.define_func(bdp_f, &[0u8, 0, 0, 0x94]) == image.DEF_OK, "bdp_f");
+    debug.assert(br_def_pos.add_reloc(0, image.R_A64_BRANCH26, bdp_f, 4), "br def +4");
+    refused_with(&br_def_pos, "non-zero branch addend in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+
+    let mut br_def_neg = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let bdn_f = br_def_neg.declare(mem.str_bytes("f"));
+    debug.assert(br_def_neg.define_func(bdn_f, &[0u8, 0, 0, 0x14]) == image.DEF_OK, "bdn_f");
+    debug.assert(br_def_neg.add_reloc(0, image.R_A64_BRANCH26, bdn_f, -4), "br def -4");
+    refused_with(&br_def_neg, "non-zero branch addend in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+
+    let mut br_nop = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let bn_f = br_nop.declare(mem.str_bytes("f"));
+    debug.assert(br_nop.define_func(bn_f, &[0x1fu8, 0x20, 0x03, 0xd5]) == image.DEF_OK, "bn_f");
+    debug.assert(br_nop.add_reloc(0, image.R_A64_BRANCH26, bn_f, 0), "br on nop");
+    refused_with(&br_nop, "branch26 relocation requires B or BL instruction in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+
+    let mut br_cond = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let bc_f = br_cond.declare(mem.str_bytes("f"));
+    debug.assert(br_cond.define_func(bc_f, &[0x00u8, 0x00, 0x00, 0x54]) == image.DEF_OK, "bc_f");
+    debug.assert(br_cond.add_reloc(0, image.R_A64_BRANCH26, bc_f, 0), "br on b.cond");
+    refused_with(&br_cond, "branch26 relocation requires B or BL instruction in ARM64 COFF object in \"f\" at offset 0: a64_branch26");
+
+    let mut add_nop = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let an_f = add_nop.declare(mem.str_bytes("f"));
+    debug.assert(add_nop.define_func(an_f, &[0x1fu8, 0x20, 0x03, 0xd5]) == image.DEF_OK, "an_f");
+    debug.assert(add_nop.add_reloc(0, image.R_A64_ADD_LO12, an_f, 0), "add_lo12 on nop");
+    refused_with(&add_nop, "add_lo12 relocation requires ADD immediate instruction in ARM64 COFF object in \"f\" at offset 0: a64_add_lo12");
+
+    let mut add_sub = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let as_f = add_sub.declare(mem.str_bytes("f"));
+    debug.assert(add_sub.define_func(as_f, &[0x21u8, 0x00, 0x00, 0xd1]) == image.DEF_OK, "as_f");
+    debug.assert(add_sub.add_reloc(0, image.R_A64_ADD_LO12, as_f, 0), "add_lo12 on sub");
+    refused_with(&add_sub, "add_lo12 relocation requires ADD immediate instruction in ARM64 COFF object in \"f\" at offset 0: a64_add_lo12");
+
+    let mut add_sh = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let ash_f = add_sh.declare(mem.str_bytes("f"));
+    debug.assert(add_sh.define_func(ash_f, &[0x21u8, 0x00, 0x40, 0x91]) == image.DEF_OK, "ash_f");
+    debug.assert(add_sh.add_reloc(0, image.R_A64_ADD_LO12, ash_f, 0), "add_lo12 on sh=1");
+    refused_with(&add_sh, "add_lo12 relocation requires ADD immediate instruction in ARM64 COFF object in \"f\" at offset 0: a64_add_lo12");
+
+    let mut ldst_nop = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let ln_f = ldst_nop.declare(mem.str_bytes("f"));
+    debug.assert(ldst_nop.define_func(ln_f, &[0x1fu8, 0x20, 0x03, 0xd5]) == image.DEF_OK, "ln_f");
+    debug.assert(ldst_nop.add_reloc(0, image.R_A64_LDST_LO12 + 3, ln_f, 0), "ldst_lo12 on nop");
+    refused_with(&ldst_nop, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_3");
+
+    let mut ldst_wrong = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let lw_f = ldst_wrong.declare(mem.str_bytes("f"));
+    debug.assert(ldst_wrong.define_func(lw_f, &[0x00u8, 0x00, 0x40, 0xb9]) == image.DEF_OK, "lw_f");
+    debug.assert(ldst_wrong.add_reloc(0, image.R_A64_LDST_LO12 + 3, lw_f, 0), "ldst3 on ldr w");
+    refused_with(&ldst_wrong, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_3");
+
+    let mut ldst_unalloc = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let lu_f = ldst_unalloc.declare(mem.str_bytes("f"));
+    debug.assert(ldst_unalloc.define_func(lu_f, &[0x00u8, 0x00, 0xc0, 0xf9]) == image.DEF_OK, "lu_f");
+    debug.assert(ldst_unalloc.add_reloc(0, image.R_A64_LDST_LO12 + 3, lu_f, 0), "ldst3 unalloc");
+    refused_with(&ldst_unalloc, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_3");
+
+    let mut ldst_q_bad = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let lq_f = ldst_q_bad.declare(mem.str_bytes("f"));
+    debug.assert(ldst_q_bad.define_func(lq_f, &[0x00u8, 0x00, 0x40, 0xf9]) == image.DEF_OK, "lq_f");
+    debug.assert(ldst_q_bad.add_reloc(0, image.R_A64_LDST_LO12 + 4, lq_f, 0), "ldst4 on ldr x");
+    refused_with(&ldst_q_bad, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_4");
+
+    let mut ldst_v_unalloc = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let lv_f = ldst_v_unalloc.declare(mem.str_bytes("f"));
+    debug.assert(ldst_v_unalloc.define_func(lv_f, &[0x00u8, 0x00, 0xc0, 0x7d]) == image.DEF_OK, "lv_f");
+    debug.assert(ldst_v_unalloc.add_reloc(0, image.R_A64_LDST_LO12 + 4, lv_f, 0), "ldst4 unalloc vec");
+    refused_with(&ldst_v_unalloc, "ldst_lo12 relocation requires matching unsigned-offset load/store in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_4");
 
     let mut ldst_mis = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
     let lm_f = ldst_mis.declare(mem.str_bytes("f"));
     debug.assert(ldst_mis.define_func(lm_f, &[0x00u8, 0, 0x40, 0xf9]) == image.DEF_OK, "lm_f");
     debug.assert(ldst_mis.add_reloc(0, image.R_A64_LDST_LO12 + 3, lm_f, 4), "ldst misalign");
     refused_with(&ldst_mis, "misaligned load/store addend in ARM64 COFF object in \"f\" at offset 0: a64_ldst_lo12_3");
-
-    let mut br_ovf = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
-    let bo_f = br_ovf.declare(mem.str_bytes("f"));
-    debug.assert(br_ovf.define_func(bo_f, &[0u8, 0, 0, 0x94]) == image.DEF_OK, "bo_f");
-    debug.assert(br_ovf.add_reloc(0, image.R_A64_BRANCH26, bo_f, 0x800_0000), "br ovf");
-    refused_with(&br_ovf, "relocation \"f\" a64_branch26 to \"f\" out of range");
 
     let mut p21_ovf = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
     let po_f = p21_ovf.declare(mem.str_bytes("f"));
