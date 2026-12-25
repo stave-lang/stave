@@ -45,11 +45,6 @@ fn drop_bit(xs: &mut [u64], x: u32) {
     xs[k] = xs[k] & ~(1u64 << ((x % 64) as u64));
 }
 
-fn same(to: &mut vec.Vec<u64>, xs: &[u64]) {
-    to.clear();
-    to.extend_from_slice(xs);
-}
-
 fn next_bit(xs: &[u64], base: u32) -> u32 {
     let mut k = (base / 64) as usize;
     if k >= xs.len() { return NONE; }
@@ -283,7 +278,7 @@ impl Job {
         col.refill(&mut self.p.soon, nb * w, 0u64);
         col.refill(&mut self.p.new, nb * w, 0u64);
         self.defs();
-        same(&mut self.p.hit, self.p.new.as_slice());
+        clean.refresh(&mut self.p.hit, self.p.new.as_slice());
         let fl = self.fl;
         let order = fl.rpo();
         for k in 0..order.len() {
@@ -537,14 +532,14 @@ impl Job {
         self.read_blocks();
         self.loop_rows();
         self.frontiers();
-        same(&mut self.p.row, self.p.gen.as_slice());
+        clean.refresh(&mut self.p.row, self.p.gen.as_slice());
         let mut tries: u32 = 0;
         loop {
             self.known();
             self.wanted();
             if !self.joins() { return; }
             tries = tries + 1;
-            same(&mut self.p.gen, self.p.row.as_slice());
+            clean.refresh(&mut self.p.gen, self.p.row.as_slice());
             if tries < TRIES { continue; }
             for x in 0..nb {
                 for j in 0..w {

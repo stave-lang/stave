@@ -190,12 +190,21 @@ test fn d10_the_holder_escapes() {
     debug.assert(o.loads == 1 && has(&o, "= load t"), "a callee reaches the slot through its holder");
 }
 
-const TWICE: [&str; 7] = ["b0(%0: t6):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
-const TWICE_RAW: [&str; 7] = ["b0(%0: t9):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
-const TWICE_MUT: [&str; 7] = ["b0(%0: t7):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+fn twice_of(name: &str, pt: u32, level: u64) -> u32 {
+    if pt == 6 {
+        let xs = ["b0(%0: t6):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+        return body(name, &xs, level).loads;
+    }
+    if pt == 9 {
+        let xs = ["b0(%0: t9):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+        return body(name, &xs, level).loads;
+    }
+    let xs = ["b0(%0: t7):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+    return body(name, &xs, level).loads;
+}
 
 fn twice(name: &str) -> u32 {
-    return body(name, &TWICE, 1).loads;
+    return twice_of(name, 6, 1);
 }
 
 test fn protected_params_and_the_four_exceptions() {
@@ -204,10 +213,10 @@ test fn protected_params_and_the_four_exceptions() {
     debug.assert(twice("m.f<t6>(t6) -> t0 {\n") == 2, "a param whose type is a generic argument");
     debug.assert(twice("drop_glue<t0>(t6) -> t0 {\n") == 2, "drop glue");
     debug.assert(twice("runtime.alloc.f(t6) -> t0 {\n") == 2, "the allocator");
-    debug.assert(body("m.f(t9) -> t0 {\n", &TWICE_RAW, 1).loads == 2, "a raw pointer");
-    debug.assert(body("m.f(t7) -> t0 {\n", &TWICE_MUT, 1).loads == 2, "an exclusive param by default");
-    debug.assert(body("m.f(t7) -> t0 {\n", &TWICE_MUT, 2).loads == 1, "an exclusive param at level 2");
-    debug.assert(body("drop_glue<t0>(t7) -> t0 {\n", &TWICE_MUT, 2).loads == 2, "drop glue at level 2");
+    debug.assert(twice_of("m.f(t9) -> t0 {\n", 9, 1) == 2, "a raw pointer");
+    debug.assert(twice_of("m.f(t7) -> t0 {\n", 7, 1) == 2, "an exclusive param by default");
+    debug.assert(twice_of("m.f(t7) -> t0 {\n", 7, 2) == 1, "an exclusive param at level 2");
+    debug.assert(twice_of("drop_glue<t0>(t7) -> t0 {\n", 7, 2) == 2, "drop glue at level 2");
 }
 
 fn env_loads(name: &str, more: &str) -> u32 {
