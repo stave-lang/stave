@@ -21,6 +21,8 @@ usage() {
   exit 2
 }
 
+OWN_LIMITS=mem=0,scalar=0
+
 judge_texts() {
   _name=$1
   _steps=$2
@@ -113,13 +115,18 @@ if [ "${1:-}" = "--one" ]; then
       p=$d/$t-$m
       mkdir -p "$p"
       status=0
+      limits=
       if [ -n "${PROOF_TEXTS:-}" ] && [ -d "$PROOF_TEXTS/w/$n/$t-$m" ]; then
         from=$PROOF_TEXTS/w/$n/$t-$m
         [ -s "$from/ir.txt" ] || status=1
       else
         from=$p
         if [ $m = release ]; then set -- --release --dump=lir,ir,opt; else set -- --dump=lir,ir; fi
-        "$STAVE_STAGE1_BIN" check "$root" --target "$t" "$@" --dump-dir "$p" > /dev/null 2> "$p/err" || status=$?
+        if [ "$name $m" = "compiler release" ]; then
+          limits=$OWN_LIMITS
+          chain="$chain with $limits"
+        fi
+        env ${limits:+"STAVE_OPT_LIMITS=$limits"} "$STAVE_STAGE1_BIN" check "$root" --target "$t" "$@" --dump-dir "$p" > /dev/null 2> "$p/err" || status=$?
       fi
       case $status in
         0) ;;
@@ -135,8 +142,10 @@ if [ "${1:-}" = "--one" ]; then
           ;;
       esac
       if [ $m = release ]; then
+        set --
+        for limit in $(echo "$limits" | tr ',' ' '); do set -- "$@" --limit "$limit"; done
         for phase in inline clean; do
-          print_phase "$chain" "$phase" "$p/$phase.txt" "$p/err" "$d/out" "$from/ir.txt"
+          print_phase "$chain" "$phase" "$p/$phase.txt" "$p/err" "$d/out" "$@" "$from/ir.txt"
         done
         judge_texts "$chain" all "$d/out" "$from/lir.txt" "$from/ir.txt" "$p/inline.txt" "$p/clean.txt" "$from/opt.txt"
         count_dump "$name" release "$from/ir.txt" "$d/out" "$t"

@@ -664,10 +664,14 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
 - More than one round of call expansion. With `--limit rounds=2` the text of the phase `inline` already holds clean-up from
   between the rounds, and the checker of that step knows only expansion: it refuses a quarter of the functions. `limits.rounds`
   is 1 today. To raise it the compiler has to print a text for each round.
-- The memory phase of the optimizer (slots that become values, loads that are used again, stores that nobody reads). It runs inside the
-  clean-up step, between two texts, and `IrArms` has no rule for memory: it refuses a function in which the phase changes a load, a store
-  or a slot. The refusal hides what the clean-up itself did to that function. The phase changes functions of the runtime, so a release program for x86-64 or
-  AArch64 is `in parts` as long as the phase is on. `stave ir opt --limit mem=0` leaves it out, and then the texts are accepted.
+- The memory phase and the scalar phase of the optimizer (slots that become values, loads that are used again, stores that nobody reads; tests
+  that are joined or known on a path, jumps past them). They run inside the clean-up step, between two texts. `IrArms` has no rule for memory
+  and only some for the scalar phase: it refuses a function in which it does not follow the change, and the refusal hides what the clean-up
+  itself did to that function. The phases change functions of the runtime, so a release program for x86-64 or AArch64 is `in parts` as long as
+  they are on. `stave ir opt --limit mem=0 --limit scalar=0` leaves them out, and then the texts are accepted.
+- The compiler's own release build as it is shipped. With both phases on, `irproof` does not end on it within half an hour. `proof-gate.sh`
+  checks it with both phases off, and the report names that run `with mem=0,scalar=0`. So the report says nothing about what
+  the two phases do to the compiler.
 - The audit of the removed bounds checks (`compiler/ir/src/baudit.stv`). The checkers compare texts; that a text has no access
   without a proof is what the audit says, and only its own tests and `stage1-irmut.sh` test it.
 - What a `requires` clause, lowering, drops, or a decision about which calls to expand should be: the first text is taken as the meaning of the program,

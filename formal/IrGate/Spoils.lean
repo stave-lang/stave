@@ -50,6 +50,10 @@ def samples (T : Types) : List Ty → Nat → Given → Option Given
   | [], _, g => some g
   | t :: ts, seed, g => (sample T g t (turn seed)).bind (samples T ts (turn seed))
 
+def beside (A B : Module) (f : FnId) (g : Given) (steps : Nat) : Seen :=
+  let b := runs B f g (2 * steps)
+  compared (runs A f g (if b.ended == "no end" then steps else 4 * steps)) b
+
 def probe (A B : Module) (f : FnId) (n : Nat) : Nat × Option String :=
   match A.head? f with
   | none => (0, none)
@@ -57,7 +61,7 @@ def probe (A B : Module) (f : FnId) (n : Nat) : Nat × Option String :=
       | some _ => r
       | none => match samples A.tab.types h.params (turn (k + 7919 * f)) {} with
         | none => r
-        | some g => match compared (runs A f g 3000) (runs B f g 3000) with
+        | some g => match beside A B f g 3000 with
           | .same => (r.1 + 1, none)
           | .differs w => (r.1 + 1, some w)
           | .unclear _ => r) (0, none)
