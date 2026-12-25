@@ -8,31 +8,31 @@
 // which has `trap`, and never in the chain, which has not.
 fn f0(x: u64) -> u64 without(trap) {
     let mut buf: [u64; 131072] = [0u64; 131072];
-    buf[7] = x;
+    buf[(x & 131071u64) as usize] = x;
     return buf[7];
 }
 
 fn f1(x: u64) -> u64 without(trap) {
     let mut buf: [u64; 131072] = [0u64; 131072];
-    buf[7] = f0(x);
+    buf[(x & 131071u64) as usize] = f0(x);
     return buf[7];
 }
 
 fn f2(x: u64) -> u64 without(trap) {
     let mut buf: [u64; 131072] = [0u64; 131072];
-    buf[7] = f1(x);
+    buf[(x & 131071u64) as usize] = f1(x);
     return buf[7];
 }
 
 fn f3(x: u64) -> u64 without(trap) {
     let mut buf: [u64; 131072] = [0u64; 131072];
-    buf[7] = f2(x);
+    buf[(x & 131071u64) as usize] = f2(x);
     return buf[7];
 }
 
 rec fn f4(x: u64, n: u32) -> u64 {
     let mut buf: [u64; 64] = [0u64; 64];
-    buf[3] = x;
+    buf[(x & 63u64) as usize] = x;
     if n > 0u32 {
         return f4(buf[3], n - 1u32);
     }
