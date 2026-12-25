@@ -15,6 +15,7 @@ if [ "$(uname -m)" != aarch64 ]; then
     runner=qemu-aarch64
     export QEMU_RESERVED_VA=0x4000000000
     ulimit -c 0
+    echo 0 >/proc/self/coredump_filter
   else
     case ",${STAVE_REQUIRE_LEGS:-}," in
       *,a64,*)
