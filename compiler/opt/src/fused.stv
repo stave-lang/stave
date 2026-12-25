@@ -14,6 +14,7 @@ import ir.model;
 import prims.col;
 import prims.ragged;
 import std.core;
+import std.idx;
 import std.mem;
 import std.time;
 import std.vec;
@@ -48,7 +49,7 @@ fn bodies<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Modul
     if on { phases.types(m); }
     let cl = clean.classes(&*m);
     let at = sites.build(m, p, &cl);
-    p.mark(m);
+    if at.site != idx.NONE { p.mark(m); }
     let ix = wides.index(&m.wide);
     let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: sum, sites: &at, lim: lim, off: off }, on: on, extra: extra };
     let outs = clean.over::<phase.Work, phases.Phases<T>>(&*m, p, &cl, &ix, cuts, &clean.WAKES, &ph);
@@ -61,10 +62,15 @@ fn whole<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module
     let cuts = model.cuts_by(w.as_slice(), n);
     let on = phase.on(&*m);
     let sum = if on then summary.build(&*m) else summary.none();
-    let mut parts = bodies::<T>(m, p, cuts.as_slice(), lim, &sum, on, off, extra);
     let mut was = model.Module.new();
-    m.take_bodies(&mut was);
-    if keep { copy_tables(&*m, &mut was); } else { was = model.Module.new(); }
+    if keep { copy_tables(&*m, &mut was); }
+    let mut parts = bodies::<T>(m, p, cuts.as_slice(), lim, &sum, on, off, extra);
+    if keep {
+        m.take_bodies(&mut was);
+    } else {
+        let mut gone = model.Module.new();
+        m.take_bodies(&mut gone);
+    }
     base.over(m, parts.as_mut_slice());
     canon.settle(m, parts);
     m.level = model.LEVEL_OPT;

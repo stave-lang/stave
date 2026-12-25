@@ -362,13 +362,14 @@ impl Flow {
         let mut into = vec.Vec::<u32>.new();
         for l in 0..self.head.len() {
             if self.pre.as_slice()[l] != NONE { continue; }
-            made = true;
             let h = self.head.as_slice()[l];
             let ps = self.preds.row(h);
             into.clear();
             for e in 0..ps.len() {
                 if !self.back.as_slice()[ps[e] as usize] { into.push(ps[e]); }
             }
+            if into.len() == 0 { continue; }
+            made = true;
             if into.len() == 1 {
                 let _ = b.split_edge(into.as_slice()[0]);
                 continue;

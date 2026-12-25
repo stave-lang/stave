@@ -280,7 +280,7 @@ pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize) -> 
 impl Decision {
     fn straight(&self, m: &model.Module, fx: &facts.Facts, g: u32) -> bool {
         let b0 = m.fn_blk_lo.as_slice()[g as usize] as usize;
-        if self.slots.as_slice()[g as usize] != 0 || m.blk_topnd.as_slice()[b0] != facts.NONE { return false; }
+        if self.slots.as_slice()[g as usize] != 0 || m.blk_tkind.as_slice()[b0] != model.TM_RET || m.blk_topnd.as_slice()[b0] != facts.NONE { return false; }
         let mut work = vec.Vec::<u32>.new();
         work.push(g);
         while work.len() > 0 {
