@@ -626,6 +626,10 @@ impl Trace {
         let _ = self.open.pop();
     }
 
+    pub fn read(&self, tok: usize) -> bool {
+        return tok >= self.producer.len() || self.producer[tok] != NONE16;
+    }
+
     fn term(&mut self, tok: usize, e: u32) {
         if tok < self.first || tok - self.first >= self.producer.len() { return; }
         let k = tok - self.first;

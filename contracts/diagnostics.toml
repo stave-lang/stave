@@ -304,6 +304,11 @@ message = "`::` is not a path separator: write `.`"
 labels = [{ at = "primary", text = "`::` in a path" }]
 fix = { description = "replace `::` with `.`", applicability = "exact", edits = [{ at = "primary", replacement = "." }] }
 
+[diag.cases.name]
+message = "`::` cannot stand here: it comes only before generic arguments"
+labels = [{ at = "primary", text = "`::` where no path goes on" }]
+fix = { description = "a path is written `a.b`; a declared name is one identifier" }
+
 [[diag]]
 code = "E0024"
 severity = "error"

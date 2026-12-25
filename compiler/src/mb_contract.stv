@@ -429,6 +429,7 @@ impl mb.Builder {
             self.unknown(mir.Q_STATIC);
             return;
         }
+        let _ = self.bits(x, ty);
         let root = x.ds.flags.as_slice()[d as usize] & decls.F_MUT == 0;
         let l = m.local(ty, mir.R_STATIC, NONE, if root then mir.LF_STATIC_ROOT else 0u16);
         self.diag.push_local_span(tok, tok);

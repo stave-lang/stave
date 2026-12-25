@@ -20,6 +20,7 @@ import generated.node_kinds;
 import generated.terminals;
 import items;
 import lex;
+import parse;
 import source;
 import text;
 import std.mem;
@@ -278,8 +279,20 @@ fn e0004(d: &mut diag.Diags, file: u32, case_name: &str, found: &[u8], expected:
     d.end(file, span.0, span.1);
 }
 
-// The diagnostic of a dropped item whose parse failed.
-fn parse_failure(d: &mut diag.Diags, lx: &lex.Lexer, tb: &Tabs, s: &Site, file: u32, f: ast.Fail, fbase: i64) {
+fn reads_with_dot(again: &mut Option<parse.Tables>, s: &Site, at: i64, is_import: bool) -> bool {
+    if again.is_none() { *again = Option.Some(parse.tables()); }
+    let mut ks = vec.Vec::<u8>.new();
+    ks.extend_from_slice(&s.kinds[(s.lo as% usize)..(s.hi as% usize)]);
+    let k = (at - s.lo) as% usize;
+    ks.as_mut_slice()[k] = terminals.T_DOT;
+    let mut tr = parse.Trace.new();
+    match again {
+        Option.Some(t) => { return parse.trace_item(t, &mut parse.scratch(), ks.as_slice(), 0, ks.len(), is_import, &mut tr) || tr.read(k + 1); }
+        Option.None => { return false; }
+    }
+}
+
+fn parse_failure(d: &mut diag.Diags, lx: &lex.Lexer, tb: &Tabs, again: &mut Option<parse.Tables>, s: &Site, file: u32, f: ast.Fail, fbase: i64) {
     let v = classify(lx, s, tb, f, fbase);
     let span = s.span(v.at, v.shift);
     let code = v.code;
@@ -306,6 +319,9 @@ fn parse_failure(d: &mut diag.Diags, lx: &lex.Lexer, tb: &Tabs, s: &Site, file: 
         let kw = if code == 19 then (if v.flag then "while" else "if") else (if v.flag then "dyn" else "impl");
         d.begin(code, "");
         d.arg("kw", mem.str_bytes(kw));
+        d.end(file, span.0, span.1);
+    } else if code == 23 {
+        d.begin(23, if reads_with_dot(again, s, v.at, s.kind(s.lo) == terminals.T_KW_IMPORT) then "" else "name");
         d.end(file, span.0, span.1);
     } else if code == 26 {
         d.begin(26, if v.flag then "unit" else "");
@@ -400,6 +416,7 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
     }
     if !any { return; }
     let tb = tabs();
+    let mut again: Option<parse.Tables> = Option.None;
     let kinds = toks.kind.as_slice();
     let starts = toks.start.as_slice();
     for r in 0..tree.items() {
@@ -414,7 +431,7 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
         let s = site(lx, &kinds[base..end], &starts[base..end], set.file(f), lo, hi);
         let fl = tree.fail.get(r);
         if status == ast.DROP_SYNTAX {
-            parse_failure(d, lx, &tb, &s, f as% u32, fl, fbase);
+            parse_failure(d, lx, &tb, &mut again, &s, f as% u32, fl, fbase);
         } else if status == ast.DROP_EMPTY_OBLIGATION {
             let span = s.span(fl.tok as i64 - fbase, 0);
             d.begin(13, "empty");

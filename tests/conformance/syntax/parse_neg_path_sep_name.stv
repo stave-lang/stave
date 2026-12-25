@@ -1,0 +1,21 @@
+//~ PARSE-ONLY
+struct Relay {
+    on: bool,
+}
+
+fn relay::switch(on: bool) -> bool { //~ ERROR E0023
+    return on;
+}
+
+fn listed(r: &Relay) -> bool {
+    let at::first = r.on; //~ ERROR E0023
+    return at;
+}
+
+fn started() -> bool {
+    return ::relay(true); //~ ERROR E0023
+}
+
+fn path(r: &Relay) -> bool {
+    return r::on; //~ ERROR E0023
+}
