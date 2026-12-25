@@ -113,6 +113,7 @@ pub struct Stage {
     pub fn_ret: vec.Vec<u32>,
     pub fn_feat: vec.Vec<u64>,
     pub fn_sym: ragged.Ragged<u8>,
+    pub fn_lib: ragged.Ragged<u8>,
     pub fn_flags: vec.Vec<u8>,
     pub fn_known_col: vec.Vec<u32>,
     pub fn_site: vec.Vec<u32>,
@@ -223,6 +224,7 @@ impl Stage {
             fn_ret: vec.Vec::<u32>.new(),
             fn_feat: vec.Vec::<u64>.new(),
             fn_sym: ragged.Ragged::<u8>.new(),
+            fn_lib: ragged.Ragged::<u8>.new(),
             fn_flags: vec.Vec::<u8>.new(),
             fn_known_col: vec.Vec::<u32>.new(),
             fn_site: vec.Vec::<u32>.new(),
@@ -1031,10 +1033,16 @@ impl Stage {
         }
         let mut flags: u8 = 0;
         let mut sym = vec.Vec::<u8>.new();
+        let mut library = vec.Vec::<u8>.new();
         if c.k < c.n && lx.term.as_slice()[c.k] == ir_text_terminals.IR_T_KW_SYMBOL {
             if !self.utf8(src, lx, c.k + 1, "a symbol", &mut sym) { return false; }
             flags = flags | model.F_SYMBOL;
             c.k = c.k + 2;
+            if c.k < c.n && lx.term.as_slice()[c.k] == ir_text_terminals.IR_T_KW_LIBRARY {
+                if !self.utf8(src, lx, c.k + 1, "a library name", &mut library) { return false; }
+                if library.len() == 0 { return self.fail(lx.start.as_slice()[c.k + 1] + 1, "a library name is not empty"); }
+                c.k = c.k + 2;
+            }
         }
         if c.k < c.n && lx.term.as_slice()[c.k] == ir_text_terminals.IR_T_KW_VARIADIC {
             flags = flags | model.F_VARIADIC;
@@ -1073,6 +1081,7 @@ impl Stage {
         self.fn_ret.push(ret);
         self.fn_feat.push(feat);
         self.fn_sym.push_row(sym.as_slice());
+        self.fn_lib.push_row(library.as_slice());
         self.fn_flags.push(flags);
         self.fn_known_col.push(known_col);
         self.fn_site.push(site);

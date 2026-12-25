@@ -807,6 +807,7 @@ fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bo
     o.fn_ret.push(ret);
     o.fn_feat.push(a.feat.as_slice()[j]);
     o.fn_sym.push_row(sym);
+    o.fn_lib.end_row();
     o.fn_known.push(kn);
     o.fn_site.push(site);
     o.fn_claim_lo.push(m.claim_kind.len() as% u32);
@@ -840,6 +841,7 @@ pub fn swap_fns(m: &mut model.Module, o: &mut model.Module) {
     mem.swap(&mut m.fn_ret, &mut o.fn_ret);
     mem.swap(&mut m.fn_feat, &mut o.fn_feat);
     mem.swap(&mut m.fn_sym, &mut o.fn_sym);
+    mem.swap(&mut m.fn_lib, &mut o.fn_lib);
     mem.swap(&mut m.fn_flags, &mut o.fn_flags);
     mem.swap(&mut m.fn_known, &mut o.fn_known);
     mem.swap(&mut m.fn_site, &mut o.fn_site);
