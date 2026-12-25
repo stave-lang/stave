@@ -71,6 +71,48 @@ def decodeAddSubExt (w : BitVec 32) : Option Instr :=
   if imm3.toNat > 4 then none
   else some (.addSubExt op sf rd rn rm opt imm3)
 
+private def highestSetBit : Nat → Nat → Option Nat
+  | _, 0 => none
+  | x, i + 1 => if (x >>> i) &&& 1 == 1 then some i else highestSetBit x i
+
+private def rorNat (x : Nat) (width r : Nat) : Nat :=
+  let mask := 2 ^ width - 1
+  let v := x &&& mask
+  let k := r % width
+  if k == 0 then v
+  else ((v >>> k) ||| (v <<< (width - k))) &&& mask
+
+private def replicateNat (elem : Nat) (esize total : Nat) : Nat :=
+  let count := total / esize
+  let rec go : Nat → Nat → Nat
+    | 0, acc => acc
+    | k + 1, acc => go k ((acc <<< esize) ||| elem)
+  go count 0
+
+def decodeBitMasks (n : BitVec 1) (imms immr : BitVec 6) (immediate : Bool) (wd : Width)
+    : Option (BitVec 64 × BitVec 64) :=
+  let datasize := wd.bits
+  let combined := (n.toNat <<< 6) ||| ((~~~imms).toNat &&& 0x3f)
+  match highestSetBit combined 7 with
+  | none => none
+  | some len =>
+    if len < 1 then none
+    else
+      let esize := 1 <<< len
+      if esize > datasize then none
+      else
+        let levels := esize - 1
+        let s := imms.toNat &&& levels
+        let r := immr.toNat &&& levels
+        if immediate && s == levels then none
+        else
+          let diff := (s + esize - r) &&& levels
+          let welem := (1 <<< (s + 1)) - 1
+          let telem := (1 <<< (diff + 1)) - 1
+          let wmask := replicateNat (rorNat welem esize r) esize datasize
+          let tmask := replicateNat telem esize datasize
+          some (BitVec.ofNat 64 wmask, BitVec.ofNat 64 tmask)
+
 def decodeLogicImm (w : BitVec 32) : Option Instr :=
   let sf := Width.ofSf (bits w 31 31)
   let opc := bits w 30 29
@@ -80,6 +122,7 @@ def decodeLogicImm (w : BitVec 32) : Option Instr :=
   let rn := bits w 9 5
   let rd := bits w 4 0
   if sf == .w && n == 1#1 then none
+  else if (decodeBitMasks n imms immr true sf).isNone then none
   else some (.logicImm (LogicOp.ofBits opc 0#1) sf rd rn n immr imms)
 
 def decodeLogicReg (w : BitVec 32) : Option Instr :=
@@ -103,6 +146,7 @@ def decodeBitfield (w : BitVec 32) : Option Instr :=
   let rn := bits w 9 5
   let rd := bits w 4 0
   if n != sf.sf then none
+  else if sf == .w && (immr.getLsbD 5 || imms.getLsbD 5) then none
   else
     match opc with
     | 0#2 => some (.bitfield .sbfm sf rd rn n immr imms)
@@ -377,7 +421,7 @@ def decodeLse (w : BitVec 32) : Option Instr :=
 def decode (w : BitVec 32) : Option Instr :=
   if bits w 31 16 == 0#16 then
     some (.udf (bits w 15 0))
-  else if (w &&& 0xffe0_ffe0#32) == 0xd400_0000#32 then
+  else if (w &&& 0xffe0_0000#32) == 0xd400_0000#32 then
     let imm16 := bits w 20 5
     match bits w 4 0 with
     | 1#5 => some (.svc imm16)
@@ -523,6 +567,7 @@ def encode : Instr → Option (BitVec 32)
     let (opc, inv) := op.bits
     if inv != 0#1 then none
     else if wd == .w && n == 1#1 then none
+    else if (decodeBitMasks n imms immr true wd).isNone then none
     else
       some ((wd.sf.setWidth 32 <<< 31) ||| (opc.setWidth 32 <<< 29) ||| 0x1200_0000#32 |||
             (n.setWidth 32 <<< 22) ||| (immr.setWidth 32 <<< 16) |||
@@ -537,6 +582,7 @@ def encode : Instr → Option (BitVec 32)
             (rn.setWidth 32 <<< 5) ||| rd.setWidth 32)
   | .bitfield op wd rd rn n immr imms =>
     if n != wd.sf then none
+    else if wd == .w && (immr.getLsbD 5 || imms.getLsbD 5) then none
     else
       let opc : BitVec 32 := match op with | .sbfm => 0#32 | .bfm => 1#32 | .ubfm => 2#32
       some ((wd.sf.setWidth 32 <<< 31) ||| (opc <<< 29) ||| 0x1300_0000#32 |||

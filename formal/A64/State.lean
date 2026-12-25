@@ -179,7 +179,7 @@ inductive OutsideQ where
       (addr : BitVec 64) (val : BitVec 64) (cmp : BitVec 64)
       (rt : Reg) (rs : Reg) (rn : Reg)
   | sysRead (reg : SysReg) (rt : Reg)
-  | sysWrite (reg : SysReg) (rt : Reg)
+  | sysWrite (reg : SysReg) (rt : Reg) (val : BitVec 64)
   | pstateWrite (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3)
   | cacheOp (kind : CacheOpKind) (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) (val : BitVec 64)
   | tlbOp (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) (val : BitVec 64)

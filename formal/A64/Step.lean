@@ -97,48 +97,6 @@ private def evalLogic (op : LogicOp) (wd : Width) (a b : BitVec 64) : BitVec 64 
     none
   (res, flags)
 
-private def highestSetBit : Nat → Nat → Option Nat
-  | _, 0 => none
-  | x, i + 1 => if (x >>> i) &&& 1 == 1 then some i else highestSetBit x i
-
-private def rorNat (x : Nat) (width r : Nat) : Nat :=
-  let mask := 2 ^ width - 1
-  let v := x &&& mask
-  let k := r % width
-  if k == 0 then v
-  else ((v >>> k) ||| (v <<< (width - k))) &&& mask
-
-private def replicateNat (elem : Nat) (esize total : Nat) : Nat :=
-  let count := total / esize
-  let rec go : Nat → Nat → Nat
-    | 0, acc => acc
-    | k + 1, acc => go k ((acc <<< esize) ||| elem)
-  go count 0
-
-def decodeBitMasks (n : BitVec 1) (imms immr : BitVec 6) (immediate : Bool) (wd : Width)
-    : Option (BitVec 64 × BitVec 64) :=
-  let datasize := wd.bits
-  let combined := (n.toNat <<< 6) ||| ((~~~imms).toNat &&& 0x3f)
-  match highestSetBit combined 7 with
-  | none => none
-  | some len =>
-    if len < 1 then none
-    else
-      let esize := 1 <<< len
-      if esize > datasize then none
-      else
-        let levels := esize - 1
-        let s := imms.toNat &&& levels
-        let r := immr.toNat &&& levels
-        if immediate && s == levels then none
-        else
-          let diff := (s + esize - r) &&& levels
-          let welem := (1 <<< (s + 1)) - 1
-          let telem := (1 <<< (diff + 1)) - 1
-          let wmask := replicateNat (rorNat welem esize r) esize datasize
-          let tmask := replicateNat telem esize datasize
-          some (BitVec.ofNat 64 wmask, BitVec.ofNat 64 tmask)
-
 private def rbitLoop (v : BitVec 64) (bits : Nat) : BitVec 64 :=
   let rec go (i : Nat) (acc : BitVec 64) : BitVec 64 :=
     if i >= bits then acc
@@ -364,25 +322,28 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     let s2 := match fl with | some f => s1.setNzcv f | none => s1
     .next (advance s2)
   | .bitfield op wd rd rn n immr imms =>
-    match decodeBitMasks n imms immr false wd with
-    | none => .fault (.illegalInsn rawWord) s
-    | some (wmask, tmask) =>
-      let src := s.readGpr rn wd
-      let dst := match op with
-        | .bfm => s.readGpr rd wd
-        | _    => 0#64
-      let bot := (dst &&& ~~~wmask) ||| (applyShift wd .ror src immr.toNat &&& wmask)
-      let res := match op with
-        | .ubfm => State.maskWidth wd (bot &&& tmask)
-        | .bfm  => State.maskWidth wd ((dst &&& ~~~tmask) ||| (bot &&& tmask))
-        | .sbfm =>
-          let st := imms.toNat
-          let topBit := match wd with
-            | .w => (src.setWidth 32).getLsbD st
-            | .x => src.getLsbD st
-          let top := if topBit then State.maskWidth wd (~~~0#64) else 0#64
-          State.maskWidth wd ((top &&& ~~~tmask) ||| (bot &&& tmask))
-      .next (advance (s.writeGpr rd wd res))
+    if wd == .w && (immr.getLsbD 5 || imms.getLsbD 5) then
+      .fault (.illegalInsn rawWord) s
+    else
+      match decodeBitMasks n imms immr false wd with
+      | none => .fault (.illegalInsn rawWord) s
+      | some (wmask, tmask) =>
+        let src := s.readGpr rn wd
+        let dst := match op with
+          | .bfm => s.readGpr rd wd
+          | _    => 0#64
+        let bot := (dst &&& ~~~wmask) ||| (applyShift wd .ror src immr.toNat &&& wmask)
+        let res := match op with
+          | .ubfm => State.maskWidth wd (bot &&& tmask)
+          | .bfm  => State.maskWidth wd ((dst &&& ~~~tmask) ||| (bot &&& tmask))
+          | .sbfm =>
+            let st := imms.toNat
+            let topBit := match wd with
+              | .w => (src.setWidth 32).getLsbD st
+              | .x => src.getLsbD st
+            let top := if topBit then State.maskWidth wd (~~~0#64) else 0#64
+            State.maskWidth wd ((top &&& ~~~tmask) ||| (bot &&& tmask))
+        .next (advance (s.writeGpr rd wd res))
   | .extr wd rd rn rm _ imms =>
     let res := evalExtr wd (s.readGpr rn wd) (s.readGpr rm wd) imms.toNat
     .next (advance (s.writeGpr rd wd res))
@@ -577,35 +538,53 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     | .ok (eff, _)  => .ask (.prefetch op eff) s
   | .ldar mw rt rn =>
     let addr := s.readGprSp rn .x
-    .ask (.atomic .load mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      .ask (.atomic .load mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
   | .stlr mw rt rn =>
     let addr := s.readGprSp rn .x
-    let val := s.readGpr rt mw.toWidth
-    .ask (.atomic .store mw .release addr val 0#64 rt Reg.zr rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      let val := s.readGpr rt mw.toWidth
+      .ask (.atomic .store mw .release addr val 0#64 rt Reg.zr rn) s
   | .ldaxr mw rt rn =>
     let addr := s.readGprSp rn .x
-    .ask (.atomic .ldaxr mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      .ask (.atomic .ldaxr mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
   | .stlxr mw rs rt rn =>
     let addr := s.readGprSp rn .x
-    let val := s.readGpr rt mw.toWidth
-    .ask (.atomic .stlxr mw .release addr val 0#64 rt rs rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      let val := s.readGpr rt mw.toWidth
+      .ask (.atomic .stlxr mw .release addr val 0#64 rt rs rn) s
   | .clrex imm4 =>
     .ask (.clrex imm4) s
   | .lse op mw ord rs rt rn =>
     let addr := s.readGprSp rn .x
-    let val := s.readGpr rs mw.toWidth
-    let aop := match op with
-      | .ldadd => AtomicOp.ldadd
-      | .ldclr => AtomicOp.ldclr
-      | .ldeor => AtomicOp.ldeor
-      | .ldset => AtomicOp.ldset
-      | .swp   => AtomicOp.swp
-    .ask (.atomic aop mw ord addr val 0#64 rt rs rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      let val := s.readGpr rs mw.toWidth
+      let aop := match op with
+        | .ldadd => AtomicOp.ldadd
+        | .ldclr => AtomicOp.ldclr
+        | .ldeor => AtomicOp.ldeor
+        | .ldset => AtomicOp.ldset
+        | .swp   => AtomicOp.swp
+      .ask (.atomic aop mw ord addr val 0#64 rt rs rn) s
   | .cas mw ord rs rt rn =>
     let addr := s.readGprSp rn .x
-    let cmp := s.readGpr rs mw.toWidth
-    let val := s.readGpr rt mw.toWidth
-    .ask (.atomic .cas mw ord addr val cmp rt rs rn) s
+    if rn == Reg.sp && !isAligned addr 16 then
+      .fault .spAlign s
+    else
+      let cmp := s.readGpr rs mw.toWidth
+      let val := s.readGpr rt mw.toWidth
+      .ask (.atomic .cas mw ord addr val cmp rt rs rn) s
   | .barrier kind =>
     .ask (.barrier kind) s
   | .hint .nop =>
@@ -617,7 +596,7 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
   | .mrs rt sr =>
     .ask (.sysRead sr rt) s
   | .msr sr rt =>
-    .ask (.sysWrite sr rt) s
+    .ask (.sysWrite sr rt (s.readGpr rt .x)) s
   | .msrImm op1 crm op2 =>
     .ask (.pstateWrite op1 crm op2) s
   | .cacheOp kind op1 crm op2 rt =>
