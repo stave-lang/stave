@@ -63,7 +63,7 @@ that error arose (a field whose reported error took the layout of a type the con
 | E0020 | retired: `let P = e else { .. };` is valid syntax |
 | E0021 | expression statement without `;` directly before `}` (Rust tail expression, no assignment): blocks are not values; write `return e;`, or end it with `;`. Parse rule 7 |
 | E0022 | `where` clause (Rust): bounds go inline, `<T: A + B>`. Parse rule 8 |
-| E0023 | `::` as a path separator (`a::b`, `Vec::new()`, `Option::Some`): write `.`; `::` only before generic args. Exact fix. Parse rule 9 |
+| E0023 | `::` as a path separator (`a::b`, `Vec::new()`, `Option::Some`): write `.`; `::` only before generic args. Exact fix where the item reads on with `.` in its place (else case `name`, no edit). Parse rule 9 |
 | E0024 | lifetime `'a`: a `'` followed by an identifier with no closing `'` is one lexical error token (like E0018, no E0004); Stave has no lifetimes. Case `ref`: directly after `&` (`&'a T`), where removing it is an exact fix |
 | E0025 | `mut x: T` parameter (Rust): params are immutable; write `x: T` and `let mut y = x;`. Parse rule 10 |
 | E0026 | tuple struct `struct S(T);` or (case `unit`) unit struct `struct S;`: structs have named fields, `struct S { v: T }`, `struct S {}`. Exact fix for case `unit`. Parse rule 11 |

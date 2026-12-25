@@ -33,7 +33,7 @@ are not keywords). "The open node" is the innermost named rule being parsed at t
 | 6 | E0020 | *(retired — `let P = e else { .. };` is valid syntax)* | — |
 | 7 | E0021 | la is `}` and top is a nonterminal whose origin rule is `ExprStmt` (its `(AssignOp Expr)?` helper: the statement has no `AssignOp` and no `;`) | the open node's (the statement's) first token |
 | 8 | E0022 | la is Ident `where` and la lies before the item's first depth-0 `{` (the item header) | la |
-| 9 | E0023 | (a) prev is `::` and la is not `<`; or (b) la is `::` and the token after la is not `<` | the `::` |
+| 9 | E0023 | (a) prev is `::` and la is not `<`; or (b) la is `::` and the token after la is not `<` (case `name`: with `.` in place of the `::` the item still does not read past the token after it) | the `::` |
 | 10 | E0025 | la is `mut`, the token after la is an `Ident` or `self`, and top's origin rule is `Param`, `Params`, `XParams`, or a rule holding the parameter list (`FnDecl`, `TraitFn`, `KernelDecl`, `DispatchDecl`, `ExternItem`, `ExternFn`; `Primary` when prev is `(` after `fn`: a closure) | la |
 | 11 | E0026 | la is `(` (case: tuple) or `;` (case `unit`), prev is the `Ident` after `struct`, and top's origin rule is `AdtDecl` | la |
 | 12 | E0027 | la is `!` and top's origin rule is `Type`, `TypeBase`, or `RetClause` (case `ret`: prev is `->`) | la |
