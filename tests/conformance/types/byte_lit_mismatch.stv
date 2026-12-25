@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+const WORD: u16 = b'a'; //~ ERROR E0201
+const SUM: u8 = b'a' + 200; //~ ERROR E0203
+
+fn takes_char(c: char) {}
+fn takes_str(s: &str) {}
+fn takes_byte(b: u8) {}
+
+fn main() {
+    takes_char(b'a'); //~ ERROR E0201
+    takes_str(b"a"); //~ ERROR E0201
+    takes_byte('a'); //~ ERROR E0201
+    let a: [u8; 3] = b"abc"; //~ ERROR E0201
+    let b: i32 = b'a'; //~ ERROR E0201
+    let c = -b'a'; //~ ERROR E0206
+    let d: &mut [u8] = b"abc"; //~ ERROR E0201
+    match 'a' {
+        b'a' => {} //~ ERROR E0201
+        _ => {}
+    }
+    match b"xy" {
+        "xy" => {} //~ ERROR E0201
+        _ => {}
+    }
+    match "xy" {
+        b"xy" => {} //~ ERROR E0201
+        _ => {}
+    }
+}

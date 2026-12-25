@@ -1327,6 +1327,21 @@ test fn try_step_option_result_env_and_ensures() {
     debug.assert(test_kit.has(out_opt.as_slice(), "enum.make ") && !test_kit.has(out_opt.as_slice(), "enum.get ") && !test_kit.has(out_opt.as_slice(), "  call "), "Option<()> emits enum.make without enum.get or errtrace_push");
 }
 
+test fn a_conversion_that_runs_no_code_needs_no_trace_bracket() {
+    let src = "import std.core;\nstruct P { n: u32 }\nstruct D { n: u32 }\nenum E { One(P), Two }\nimpl core.Drop for D { fn drop(&mut self) {} }\nfn helper() {}\nfn packs(e: P) -> E { return E.One(e); }\nfn reads(e: P) -> P { return P.{ n: e.n +% 1 }; }\nfn calls(e: P) -> P {\n    helper();\n    return e;\n}\nfn fails(e: P) -> P {\n    let r: core.Result<u32, u32> = core.Result.Err(1);\n    return e;\n}\nfn drops(e: D) -> P { return P.{ n: 1 }; }\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    c.kn.t_result = find_decl(&c, decls.DK_ENUM, "Result");
+    start_fn(&c, &mut lo, "packs");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    debug.assert(!lo.makes_or_drops(&x, find_fn(&c, "packs")), "a variant around the error");
+    debug.assert(!lo.makes_or_drops(&x, find_fn(&c, "reads")), "a struct of its fields");
+    debug.assert(lo.makes_or_drops(&x, find_fn(&c, "calls")), "a call may make an error");
+    debug.assert(lo.makes_or_drops(&x, find_fn(&c, "fails")), "an error made in the body");
+    debug.assert(lo.makes_or_drops(&x, find_fn(&c, "drops")), "an unused param is dropped");
+    debug.assert(lo.going(), "nothing is refused");
+}
+
 test fn builtins_scalar_ptr_soa_prefetch_and_vector_refusals() {
     let src = "fn f(a: u32, p: *mut u32, sl: &[u32], mut_sl: &mut [u32], c: bool, f4: f32x4) {\n    let _ = f32x4.splat(1.0);\n}\n";
     let (c, mut lo) = build_cx(src);

@@ -1,0 +1,23 @@
+//~ STDOUT refusal_static_pair_picked.stdout
+import std.io;
+
+trait Mk<T> { fn make(a: T) -> u32; }
+struct S {}
+
+impl Mk<u32> for S { fn make(a: u32) -> u32 { return a; } }
+impl Mk<u64> for S { fn make(a: u64) -> u32 { return 2; } }
+
+fn pick<X: Mk<u32>>(a: u32) -> u32 {
+    return X.make(a);
+}
+
+fn by_bound<X: Mk<u32> + Mk<u64>>() -> u32 {
+    return pick::<X>(5);
+}
+
+fn main() -> i32 {
+    let a = by_bound::<S>();
+    let b = pick::<S>(7);
+    io.print(f"{a} {b}\n");
+    return 0;
+}

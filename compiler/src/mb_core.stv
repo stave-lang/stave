@@ -974,7 +974,9 @@ impl mb.Builder {
             }
         }
         let by_value = self.ref_like(x, ty) || !self.is_copy(x, ty);
-        if !self.operand(x, m, first, true) {
+        let st = self.v.as_slice()[i].ty;
+        let reads = is_ty(st) && tab.tag_of(st) == types.TK_ADT && decls.is_fieldless_enum(x.ds, tab.a_of(st));
+        if !self.operand(x, m, first, !reads) {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return;
         }
@@ -1029,7 +1031,7 @@ impl mb.Builder {
         let a = x.tree.tok.as_slice()[n];
         let k = consteval.tk(x.t, a);
         let ks = x.tree.kids.row(n);
-        if k == terminals.T_INT_LIT || k == terminals.T_FLOAT_LIT || k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE || k == terminals.T_CHAR_LIT || k == terminals.T_STR_LIT {
+        if k == terminals.T_INT_LIT || k == terminals.T_FLOAT_LIT || k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE || k == terminals.T_CHAR_LIT || k == terminals.T_STR_LIT || k == terminals.T_BYTE_LIT || k == terminals.T_BYTE_STR_LIT {
             self.value(mb.V_CONST, 0, 0, 0, NONE);
         } else if k == terminals.T_FMT_LIT {
             self.enter_fstring(x, m, n);

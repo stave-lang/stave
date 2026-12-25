@@ -1,0 +1,30 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "derive_lines.stv:25:14 in main.at"
+import std.clone;
+import std.cmp;
+import std.hash;
+
+struct Key { a: u32, b: u32 } impl cmp.Eq for Key {} impl cmp.Ord for Key {}
+impl
+    hash.Hash
+    for
+    Key
+{
+
+
+}
+impl clone.Clone for Key {
+}
+
+fn at(xs: &[Key], i: usize) -> u32 {
+    let k = xs[0].clone();
+    if k.eq(&xs[0]) && k.cmp(&xs[1]).is_less() {
+        let mut h = hash.Hasher.new();
+        k.hash(&mut h);
+    }
+    return xs[i].a;
+}
+
+fn main() {
+    let _ = at(&[Key.{ a: 1, b: 2 }, Key.{ a: 1, b: 3 }], 2);
+}

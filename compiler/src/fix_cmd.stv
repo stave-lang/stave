@@ -265,7 +265,7 @@ fn pick(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_cl
 
 // The sources with the taken edits applied (no two overlap, so their order by start is total).
 fn apply(set: &source.SourceSet, fx: &diag_out.Fixes, taken: &[u32]) -> source.SourceSet {
-    let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let mut out = source.empty();
     out.file_off.push(0);
     let order = text.sorted(taken.len(), fn(a: u32, b: u32) -> bool { return fx.start.as_slice()[taken[a as usize] as usize] < fx.start.as_slice()[taken[b as usize] as usize]; });
     for f in 0..set.files() {
@@ -459,7 +459,7 @@ fn first_stage(e: &Errs) -> u8 {
 }
 
 fn copy_set(set: &source.SourceSet) -> source.SourceSet {
-    let mut s = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let mut s = source.empty();
     s.bytes.extend_from_slice(set.bytes.as_slice());
     s.file_off.extend_from_slice(set.file_off.as_slice());
     s.read_err.extend_from_slice(set.read_err.as_slice());
@@ -471,7 +471,7 @@ fn copy_set(set: &source.SourceSet) -> source.SourceSet {
 // failure. The bool: some file changed.
 fn reformat(set0: &source.SourceSet, cur: &source.SourceSet) -> Result<(source.SourceSet, bool), string.String> {
     let mut pr = pretty.printer();
-    let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let mut out = source.empty();
     out.file_off.push(0);
     let mut fmt = vec.Vec::<u8>.new();
     let mut any = false;

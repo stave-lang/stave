@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+fn make<T>() -> T { //~ ERROR E0911
+    loop {}
+}
+
+fn swap<T>(a: *mut T, b: *mut T) { //~ ERROR E0911
+    unsafe("two places") {
+        let t = a.read();
+        a.write(b.read());
+        b.write(t);
+    }
+}
+
+fn same<T>(x: &T) -> &T from x {
+    return x;
+}
+
+fn main() {
+    let a = make::<str>();
+    let b = make::<u32>();
+    let c = same::<str>("abc");
+}
+
+fn both(a: *mut [u8], b: *mut [u8]) {
+    swap::<[u8]>(a, b);
+}

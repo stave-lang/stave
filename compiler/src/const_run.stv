@@ -1,0 +1,491 @@
+import const_code;
+import generated.terminals;
+import ir.arith as iarith;
+import ir.generated.ir_text_terminals as irt;
+import std.vec;
+
+pub const A_OK: u8 = 0;
+pub const A_OVER: u8 = 1;
+pub const A_SHIFT: u8 = 2;
+pub const A_NONE: u8 = 3;
+
+pub const STOP_NONE: u8 = 0;
+pub const STOP_TRAP: u8 = 1;
+pub const STOP_STEPS: u8 = 2;
+pub const STOP_TOTAL: u8 = 3;
+pub const STOP_CELLS: u8 = 4;
+pub const STOP_FRAMES: u8 = 5;
+
+pub fn range(signed: bool, bits: u32) -> (bool, u64, u64) {
+    if signed {
+        let half: u64 = 1u64 << (bits - 1) as u64;
+        return (true, half, half - 1);
+    }
+    let hi: u64 = if bits == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << bits as u64) - 1;
+    return (false, 0, hi);
+}
+
+pub fn within(r: (bool, u64, u64), neg: bool, mag: u64) -> bool {
+    if neg { return mag == 0 || (r.0 && mag <= r.1); }
+    return mag <= r.2;
+}
+
+pub fn word(neg: bool, mag: u64) -> u64 {
+    return if neg then 0u64 -% mag else mag;
+}
+
+pub fn wrap(w: u64, signed: bool, bits: u32) -> (bool, u64) {
+    let mut v = w;
+    if bits < 64 {
+        let m: u64 = (1u64 << bits as u64) - 1;
+        v = v & m;
+        if signed && (v >> (bits - 1) as u64) & 1 == 1 {
+            return (true, (m - v) + 1);
+        }
+        return (false, v);
+    }
+    if signed && (v >> 63) == 1 { return (true, 0u64 -% v); }
+    return (false, v);
+}
+
+fn add_exact(an: bool, am: u64, bn: bool, bm: u64) -> (bool, u64, bool) {
+    if an == bn {
+        let s = am +% bm;
+        let over = s < am;
+        return (an && (over || s != 0), s, over);
+    }
+    if am >= bm { return (an && am != bm, am - bm, false); }
+    return (bn, bm - am, false);
+}
+
+pub fn cmp_vals(an: bool, am: u64, bn: bool, bm: u64) -> i32 {
+    if an != bn { return if an then -1i32 else 1i32; }
+    if am == bm { return 0i32; }
+    let less = if an then am > bm else am < bm;
+    return if less then -1i32 else 1i32;
+}
+
+pub fn holds(op: u8, c: i32) -> bool {
+    return if op == terminals.T_EQ_EQ then c == 0 else if op == terminals.T_BANG_EQ then c != 0 else if op == terminals.T_LT then c < 0 else if op == terminals.T_LT_EQ then c <= 0 else if op == terminals.T_GT then c > 0 else c >= 0;
+}
+
+pub fn bool_op(op: u8, a: u64, b: u64) -> u64 {
+    if op == terminals.T_AMP { return a & b; }
+    if op == terminals.T_PIPE { return a | b; }
+    return a ^ b;
+}
+
+fn clamp(signed: bool, bits: u32, neg: bool, mag: u64, exact_over: bool) -> (bool, u64) {
+    if !exact_over && mag == 0 { return (false, 0); }
+    let (_, lo, hi) = range(signed, bits);
+    if neg {
+        if !signed { return (false, 0); }
+        if exact_over || mag > lo { return (true, lo); }
+        return (true, mag);
+    }
+    if exact_over || mag > hi { return (false, hi); }
+    return (false, mag);
+}
+
+pub fn arith(signed: bool, bits: u32, op: u8, an: bool, am: u64, bn: bool, bm: u64) -> (u8, bool, u64) {
+    if op == terminals.T_PLUS || op == terminals.T_MINUS || op == terminals.T_PLUS_PIPE || op == terminals.T_MINUS_PIPE {
+        let sub = op == terminals.T_MINUS || op == terminals.T_MINUS_PIPE;
+        let (rn, rm, over) = add_exact(an, am, if sub then !bn && bm != 0 else bn, bm);
+        if op == terminals.T_PLUS_PIPE || op == terminals.T_MINUS_PIPE {
+            let (cn, cm) = clamp(signed, bits, rn, rm, over);
+            return (A_OK, cn, cm);
+        }
+        if over || !within(range(signed, bits), rn, rm) { return (A_OVER, false, 0); }
+        return (A_OK, rn, rm);
+    }
+    if op == terminals.T_STAR || op == terminals.T_STAR_PIPE {
+        let over = am.mul_hi(bm) != 0;
+        let rm = am *% bm;
+        let rn = (an != bn) && (over || rm != 0);
+        if op == terminals.T_STAR_PIPE {
+            let (cn, cm) = clamp(signed, bits, rn, rm, over);
+            return (A_OK, cn, cm);
+        }
+        if over || !within(range(signed, bits), rn, rm) { return (A_OVER, false, 0); }
+        return (A_OK, rn, rm);
+    }
+    if op == terminals.T_SLASH || op == terminals.T_PERCENT {
+        let (_, lo, _) = range(signed, bits);
+        if bm == 0 || (signed && an && am == lo && bn && bm == 1) { return (A_OVER, false, 0); }
+        if op == terminals.T_SLASH {
+            let q = am / bm;
+            return (A_OK, (an != bn) && q != 0, q);
+        }
+        let r = am % bm;
+        return (A_OK, an && r != 0, r);
+    }
+    if op == terminals.T_PLUS_PERCENT || op == terminals.T_MINUS_PERCENT || op == terminals.T_STAR_PERCENT {
+        let x = word(an, am);
+        let y = word(bn, bm);
+        let w = if op == terminals.T_PLUS_PERCENT then x +% y else if op == terminals.T_MINUS_PERCENT then x -% y else x *% y;
+        let (rn, rm) = wrap(w, signed, bits);
+        return (A_OK, rn, rm);
+    }
+    if op == terminals.T_AMP || op == terminals.T_PIPE || op == terminals.T_CARET {
+        let x = word(an, am);
+        let y = word(bn, bm);
+        let w = if op == terminals.T_AMP then x & y else if op == terminals.T_PIPE then x | y else x ^ y;
+        let (rn, rm) = wrap(w, signed, bits);
+        return (A_OK, rn, rm);
+    }
+    if op == terminals.T_LT_LT || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT || op == terminals.T_GT_GT_PERCENT {
+        let mut amt_neg = bn && bm != 0;
+        let mut amt = bm;
+        if op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT_PERCENT {
+            amt = word(bn, bm) & (bits as u64 - 1);
+            amt_neg = false;
+        }
+        if amt_neg || amt >= bits as u64 { return (A_SHIFT, false, 0); }
+        let x = word(an, am);
+        if op == terminals.T_GT_GT || op == terminals.T_GT_GT_PERCENT {
+            if signed {
+                let (vn, vm) = wrap(x, true, bits);
+                if vn {
+                    let q = (vm - 1) >> amt;
+                    return (A_OK, true, q + 1);
+                }
+                return (A_OK, false, vm >> amt);
+            }
+            let (_, vm) = wrap(x, false, bits);
+            return (A_OK, false, vm >> amt);
+        }
+        let (rn, rm) = wrap(x << amt, signed, bits);
+        return (A_OK, rn, rm);
+    }
+    return (A_NONE, false, 0);
+}
+
+fn is_int(w: u8) -> bool {
+    return w != const_code.W_BOOL && w != const_code.W_CHAR;
+}
+
+fn bits_of(w: u8) -> u32 {
+    return (w & 0x7f) as u32;
+}
+
+fn signed_of(w: u8) -> bool {
+    return w & const_code.W_SIGNED != 0;
+}
+
+fn cast_class(w: u8) -> iarith.CastTy {
+    if w == const_code.W_BOOL { return iarith.CastTy.of_class(iarith.CT_BOOL); }
+    if w == const_code.W_CHAR { return iarith.CastTy.of_class(iarith.CT_CHAR); }
+    return iarith.CastTy.int(iarith.IntTy.new(w & 0x7f, signed_of(w)));
+}
+
+pub fn cast(op: u8, src: u8, to: u8, neg: bool, mag: u64) -> Result<u64, u8> {
+    let w = word(neg, mag);
+    let dst = cast_class(to);
+    let code = if op == terminals.T_AS_PERCENT then irt.IR_T_CAST_DOT_WRAP else if op == terminals.T_AS_PIPE then irt.IR_T_CAST_DOT_SAT else irt.IR_T_KW_CAST;
+    if !is_int(src) || !is_int(to) { return iarith.int_cast(code, cast_class(src), dst, w); }
+    if code == irt.IR_T_KW_CAST { return iarith.int_cast(code, dst, dst, w); }
+    return iarith.int_cast(code, iarith.CastTy.int(iarith.IntTy.new(64, neg)), dst, w);
+}
+
+pub struct Limits {
+    pub left: u64,
+    pub total: u64,
+}
+
+pub struct Stop {
+    pub why: u8,
+    pub trap: u8,
+    pub op: u32,
+}
+
+impl Copy for Stop {}
+
+pub struct Machine {
+    pub cells: vec.Vec<u64>,
+    pub fp: vec.Vec<u32>,
+    pub pc: vec.Vec<u32>,
+}
+
+impl Machine {
+    pub fn new() -> Machine {
+        return Machine.{ cells: vec.Vec::<u64>.new(), fp: vec.Vec::<u32>.new(), pc: vec.Vec::<u32>.new() };
+    }
+
+    pub fn enter(&mut self, frame: u32, fp: u32, pc: u32) -> u8 {
+        let top = fp as u64 + frame as u64;
+        if top > const_code.CELL_LIMIT as u64 { return STOP_CELLS; }
+        if self.fp.len() >= const_code.FRAME_LIMIT as usize { return STOP_FRAMES; }
+        if self.cells.len() < top as usize { self.cells.resize(top as usize, 0); }
+        self.fp.push(fp);
+        self.pc.push(pc);
+        return STOP_NONE;
+    }
+}
+
+fn split(w: u8, v: u64) -> (bool, u64) {
+    if signed_of(w) && (v >> 63) == 1 { return (true, 0u64 -% v); }
+    return (false, v);
+}
+
+fn at(cells: &[u64], k: &[u64], fp: usize, a: u32) -> u64 {
+    if a & const_code.KONST != 0 { return k[(a & ~const_code.KONST) as usize]; }
+    return cells[fp + a as usize];
+}
+
+fn move_cells(cells: &mut [u64], k: &[u64], fp: usize, d: usize, a: u32, off: usize, n: usize) {
+    if a & const_code.KONST != 0 {
+        let s = (a & ~const_code.KONST) as usize + off;
+        for i in 0..n { cells[d + i] = k[s + i]; }
+        return;
+    }
+    let s = fp + a as usize + off;
+    for i in 0..n { cells[d + i] = cells[s + i]; }
+}
+
+fn over(op: u8, bn: bool, bm: u64) -> u8 {
+    return if (op == terminals.T_SLASH || op == terminals.T_PERCENT) && bm == 0 && !bn then const_code.TR_DIV_ZERO else const_code.TR_OVERFLOW;
+}
+
+fn reversed(a: u64) -> u64 {
+    let mut v = ((a >> 1) & 0x5555_5555_5555_5555) | ((a & 0x5555_5555_5555_5555) << 1);
+    v = ((v >> 2) & 0x3333_3333_3333_3333) | ((v & 0x3333_3333_3333_3333) << 2);
+    v = ((v >> 4) & 0x0f0f_0f0f_0f0f_0f0f) | ((v & 0x0f0f_0f0f_0f0f_0f0f) << 4);
+    v = ((v >> 8) & 0x00ff_00ff_00ff_00ff) | ((v & 0x00ff_00ff_00ff_00ff) << 8);
+    v = ((v >> 16) & 0x0000_ffff_0000_ffff) | ((v & 0x0000_ffff_0000_ffff) << 16);
+    return (v >> 32) | (v << 32);
+}
+
+fn clmul_low(a: u64, b: u64) -> u64 {
+    let every4: u64 = 0x1111_1111_1111_1111;
+    let mut r: u64 = 0;
+    for i in 0..4u64 {
+        let mut z: u64 = 0;
+        for j in 0..4u64 {
+            z = z ^ ((a & (every4 << j)) *% (b & (every4 << ((4 + i - j) & 3))));
+        }
+        r = r | (z & (every4 << i));
+    }
+    return r;
+}
+
+fn method(m: u8, w: u8, a: u64, b: u64, c: u64) -> (u8, u64) {
+    let ty = iarith.IntTy.new(w & 0x7f, signed_of(w));
+    let bits = bits_of(w);
+    let signed = signed_of(w);
+    let (an, am) = split(w, a);
+    let (bn, bm) = split(w, b);
+    if m == const_code.ME_MIN { return (0, if cmp_vals(an, am, bn, bm) < 0 then a else b); }
+    if m == const_code.ME_MAX { return (0, if cmp_vals(an, am, bn, bm) > 0 then a else b); }
+    if m == const_code.ME_CLAMP {
+        let (cn, cm) = split(w, c);
+        if cmp_vals(bn, bm, cn, cm) > 0 { return (const_code.TR_ASSERT, 0); }
+        let lo = if cmp_vals(an, am, bn, bm) < 0 then b else a;
+        let (ln, lm) = split(w, lo);
+        return (0, if cmp_vals(ln, lm, cn, cm) > 0 then c else lo);
+    }
+    if m == const_code.ME_ABS {
+        if !an { return (0, a); }
+        let (st, rn, rm) = arith(signed, bits, terminals.T_MINUS, false, 0, an, am);
+        return (if st == A_OK then 0u8 else const_code.TR_OVERFLOW, word(rn, rm));
+    }
+    if m == const_code.ME_DIV_CEIL {
+        let (st, qn, qm) = arith(signed, bits, terminals.T_SLASH, an, am, bn, bm);
+        if st != A_OK { return (over(terminals.T_SLASH, bn, bm), 0); }
+        let (_, rn, rm) = arith(signed, bits, terminals.T_PERCENT, an, am, bn, bm);
+        if rm == 0 || rn != bn { return (0, word(qn, qm)); }
+        let (_, un, um) = arith(signed, bits, terminals.T_PLUS_PERCENT, qn, qm, false, 1);
+        return (0, word(un, um));
+    }
+    if m == const_code.ME_MUL_HI {
+        if bits == 64 { return (0, if signed then (a as% i64).mul_hi(b as% i64) as% u64 else a.mul_hi(b)); }
+        return (0, ty.norm((a *% b) >> bits as u64));
+    }
+    if m == const_code.ME_CLMUL || m == const_code.ME_CLMUL_HI {
+        if m == const_code.ME_CLMUL_HI && bits == 64 {
+            return (0, reversed(clmul_low(reversed(a), reversed(b))) >> 1);
+        }
+        let lo = clmul_low(a, b);
+        return (0, ty.norm(if m == const_code.ME_CLMUL then lo else lo >> bits as u64));
+    }
+    if m == const_code.ME_REVERSE_BITS { return (0, ty.norm(reversed(a) >> (64 - bits) as u64)); }
+    let r = if m == const_code.ME_ROTL then iarith.int_rotate(irt.IR_T_KW_ROTL, ty, a, b) else if m == const_code.ME_ROTR then iarith.int_rotate(irt.IR_T_KW_ROTR, ty, a, b) else if m == const_code.ME_BSWAP then iarith.int_reorder(irt.IR_T_KW_BSWAP, ty, a) else iarith.int_count(if m == const_code.ME_POPCOUNT then irt.IR_T_KW_POPCOUNT else if m == const_code.ME_CLZ then irt.IR_T_KW_CLZ else irt.IR_T_KW_CTZ, ty, a);
+    return match r {
+        Result.Ok(v) => (0u8, v),
+        Result.Err(_) => (const_code.TR_OVERFLOW, 0),
+    };
+}
+
+pub fn run(st: &const_code.Store, f: u32, m: &mut Machine, lim: &mut Limits) -> Stop {
+    let ops = st.ops.as_slice();
+    let k = st.k.as_slice();
+    let fns = st.fns.as_slice();
+    m.fp.clear();
+    m.pc.clear();
+    let budget = if lim.left < lim.total then lim.left else lim.total;
+    let nargs = fns[f as usize].nargs as u64;
+    let mut left = if nargs > budget then 0 else budget - nargs;
+    let mut why = m.enter(fns[f as usize].frame, 0, 0);
+    let mut trap: u8 = 0;
+    let mut fp: usize = 0;
+    let mut pc = fns[f as usize].lo as usize;
+    while why == STOP_NONE {
+        let o = ops[pc];
+        if left == 0 {
+            why = if lim.total < lim.left then STOP_TOTAL else STOP_STEPS;
+            break;
+        }
+        left = left - 1;
+        let d = fp + o.d as usize;
+        if o.op == const_code.OP_CALL {
+            let g = fns[o.a as usize];
+            why = m.enter(g.frame, d as% u32, pc as% u32);
+            if why != STOP_NONE { break; }
+            fp = d;
+            pc = g.lo as usize;
+            continue;
+        }
+        let cells = m.cells.as_mut_slice();
+        if o.op == const_code.OP_BIN {
+            let (an, am) = split(o.w, at(cells, k, fp, o.a));
+            let (bn, bm) = split(o.w, at(cells, k, fp, o.b));
+            let (s, rn, rm) = arith(signed_of(o.w), bits_of(o.w), o.t, an, am, bn, bm);
+            if s != A_OK {
+                trap = over(o.t, bn, bm);
+                why = STOP_TRAP;
+                break;
+            }
+            cells[d] = word(rn, rm);
+        } else if o.op == const_code.OP_CMP {
+            let (an, am) = split(o.w, at(cells, k, fp, o.a));
+            let (bn, bm) = split(o.w, at(cells, k, fp, o.b));
+            cells[d] = if holds(o.t, cmp_vals(an, am, bn, bm)) then 1 else 0;
+        } else if o.op == const_code.OP_MOV {
+            cells[d] = at(cells, k, fp, o.a);
+        } else if o.op == const_code.OP_JUMP_NOT {
+            if at(cells, k, fp, o.a) == 0 {
+                pc = o.d as usize;
+                continue;
+            }
+        } else if o.op == const_code.OP_JUMP_IF {
+            if at(cells, k, fp, o.a) != 0 {
+                pc = o.d as usize;
+                continue;
+            }
+        } else if o.op == const_code.OP_JUMP {
+            pc = o.d as usize;
+            continue;
+        } else if o.op == const_code.OP_INDEX {
+            let i = at(cells, k, fp, o.a);
+            if i >= o.n as u64 {
+                trap = const_code.TR_BOUNDS;
+                why = STOP_TRAP;
+                break;
+            }
+            cells[d] = i * o.m as u64 + (if o.b == vec_none() then 0 else cells[fp + o.b as usize]);
+        } else if o.op == const_code.OP_LOAD && o.n == 1 {
+            let i = cells[fp + o.b as usize] as usize;
+            cells[d] = if o.a & const_code.KONST != 0 then k[(o.a & ~const_code.KONST) as usize + i] else cells[fp + o.a as usize + i];
+        } else if o.op == const_code.OP_STORE && o.n == 1 {
+            let i = cells[fp + o.b as usize] as usize;
+            cells[d + i] = at(cells, k, fp, o.a);
+        } else if o.op == const_code.OP_NEXT {
+            let c = fp + o.a as usize;
+            let (cn, cm) = split(o.w, cells[c]);
+            let (en, em) = split(o.w, cells[c + 1]);
+            let q = cmp_vals(cn, cm, en, em);
+            if q > 0 || (q == 0 && (o.t == 0 || cells[c + 3] != 0)) {
+                pc = o.d as usize;
+                continue;
+            }
+            cells[c + 2] = cells[c];
+            if q == 0 { cells[c + 3] = 1; } else { cells[c] = cells[c] +% 1; }
+        } else if o.op == const_code.OP_CAST {
+            let (an, am) = split(o.s, at(cells, k, fp, o.a));
+            match cast(o.t, o.s, o.w, an, am) {
+                Result.Ok(v) => { cells[d] = v; }
+                Result.Err(_) => {
+                    trap = const_code.TR_OVERFLOW;
+                    why = STOP_TRAP;
+                }
+            }
+            if why != STOP_NONE { break; }
+        } else if o.op == const_code.OP_RETURN {
+            let n = o.n as usize;
+            if n > 0 {
+                if n as u64 > left {
+                    left = 0;
+                    continue;
+                }
+                left = left - n as u64;
+                move_cells(cells, k, fp, fp, o.a, 0, n);
+            }
+            let back = pop(&mut m.pc);
+            let _ = pop(&mut m.fp);
+            if m.fp.len() == 0 { break; }
+            fp = m.fp.as_slice()[m.fp.len() - 1] as usize;
+            pc = back as usize;
+        } else if o.op == const_code.OP_BOOL {
+            cells[d] = bool_op(o.t, at(cells, k, fp, o.a), at(cells, k, fp, o.b));
+        } else if o.op == const_code.OP_INV {
+            cells[d] = 1 - at(cells, k, fp, o.a);
+        } else if o.op == const_code.OP_NEG {
+            let (an, am) = split(o.w, at(cells, k, fp, o.a));
+            let (s, rn, rm) = arith(signed_of(o.w), bits_of(o.w), terminals.T_MINUS, false, 0, an, am);
+            if s != A_OK {
+                trap = const_code.TR_OVERFLOW;
+                why = STOP_TRAP;
+                break;
+            }
+            cells[d] = word(rn, rm);
+        } else if o.op == const_code.OP_NOT {
+            let (rn, rm) = wrap(~at(cells, k, fp, o.a), signed_of(o.w), bits_of(o.w));
+            cells[d] = word(rn, rm);
+        } else if o.op == const_code.OP_GUARD {
+            if at(cells, k, fp, o.a) == 0 {
+                trap = o.t;
+                why = STOP_TRAP;
+                break;
+            }
+        } else if o.op == const_code.OP_METHOD {
+            let (s, v) = method(o.t, o.w, at(cells, k, fp, o.a), if o.b == vec_none() then 0 else at(cells, k, fp, o.b), if o.t == const_code.ME_CLAMP then at(cells, k, fp, o.n) else 0);
+            if s != 0 {
+                trap = s;
+                why = STOP_TRAP;
+                break;
+            }
+            cells[d] = v;
+        } else {
+            let n = o.n as u64 * o.m as u64;
+            if n > left {
+                left = 0;
+                continue;
+            }
+            left = left - n;
+            if o.op == const_code.OP_FILL {
+                for i in 0..o.n as usize { move_cells(cells, k, fp, d + i * o.m as usize, o.a, 0, o.m as usize); }
+            } else if o.op == const_code.OP_STORE {
+                let off = cells[fp + o.b as usize] as usize;
+                move_cells(cells, k, fp, d + off, o.a, 0, o.n as usize);
+            } else {
+                let off = if o.b == vec_none() then 0usize else cells[fp + o.b as usize] as usize;
+                move_cells(cells, k, fp, d, o.a, off, o.n as usize);
+            }
+        }
+        pc = pc + 1;
+    }
+    let used = budget - left;
+    lim.left = lim.left - used;
+    lim.total = lim.total - used;
+    return Stop.{ why: why, trap: trap, op: pc as% u32 };
+}
+
+fn vec_none() -> u32 {
+    return 0xffff_ffff;
+}
+
+fn pop(v: &mut vec.Vec<u32>) -> u32 {
+    return match v.pop() {
+        Option.Some(x) => x,
+        Option.None => 0,
+    };
+}

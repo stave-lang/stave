@@ -1,0 +1,828 @@
+import ast;
+import diag;
+import diag_reg;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import parse;
+import source;
+import text;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub const D_EQ: u8 = 0;
+pub const D_ORD: u8 = 1;
+pub const D_HASH: u8 = 2;
+pub const D_CLONE: u8 = 3;
+const D_NONE: u8 = 4;
+
+const KW_LEN: u32 = 4;
+const UNTERMINATED: u16 = 3;
+
+pub fn trait_path(what: u8) -> &str {
+    if what == D_EQ { return "std.cmp.Eq"; }
+    if what == D_ORD { return "std.cmp.Ord"; }
+    return if what == D_HASH then "std.hash.Hash" else "std.clone.Clone";
+}
+
+fn trait_module(what: u8) -> &str {
+    return if what == D_HASH then "hash" else if what == D_CLONE then "clone" else "cmp";
+}
+
+fn trait_named(name: &[u8]) -> u8 {
+    if text.eq_str(name, "Eq") { return D_EQ; }
+    if text.eq_str(name, "Ord") { return D_ORD; }
+    if text.eq_str(name, "Hash") { return D_HASH; }
+    return if text.eq_str(name, "Clone") then D_CLONE else D_NONE;
+}
+
+pub fn shared_refs(kinds: &[u8], tok: usize) -> u32 {
+    let mut n: u32 = 0;
+    let mut g = tok;
+    loop {
+        let two = kinds[g] == terminals.T_AMP_AMP;
+        if !two && kinds[g] != terminals.T_AMP { return n; }
+        if kinds[g + 1] == terminals.T_KW_MUT { return if two then n + 1 else n; }
+        n = if two then n + 2 else n + 1;
+        g = g + 1;
+    }
+}
+
+fn text_of(lx: &lex.Lexer, src: &[u8], t: &lex.Tokens, base: usize, g: usize) -> &[u8] from src {
+    let kinds = &t.kind.as_slice()[base..t.kind.len()];
+    let start = &t.start.as_slice()[base..t.start.len()];
+    return &src[start[g - base] as usize..lx.token_end(src, kinds, start, g - base)];
+}
+
+fn may_derive(lx: &lex.Lexer, src: &[u8], t: &lex.Tokens, base: usize, open: usize) -> bool {
+    let k = t.kind.as_slice();
+    if open < base + 6 { return false; }
+    if k[open - 1] == terminals.T_IDENT {
+        return k[open - 2] == terminals.T_KW_FOR && k[open - 3] == terminals.T_IDENT && trait_named(text_of(lx, src, t, base, open - 3)) != D_NONE;
+    }
+    if k[open - 1] != terminals.T_GT && k[open - 1] != terminals.T_GT_GT { return false; }
+    let mut i = open - 1;
+    let mut named = false;
+    while i > base {
+        i = i - 1;
+        let c = k[i];
+        if c == terminals.T_KW_FOR && i > base { named = k[i - 1] == terminals.T_IDENT && trait_named(text_of(lx, src, t, base, i - 1)) != D_NONE; }
+        if c == terminals.T_KW_IMPL { return named; }
+        if (c == terminals.T_KW_FN && k[i + 1] == terminals.T_IDENT) || c == terminals.T_KW_STRUCT || c == terminals.T_KW_ENUM || c == terminals.T_KW_TRAIT || c == terminals.T_KW_LET || c == terminals.T_EQ_GT { return false; }
+    }
+    return false;
+}
+
+fn cut_off(t: &lex.Tokens, f: usize) -> bool {
+    let lo = t.file_err.as_slice()[f] as usize;
+    let hi = t.file_err.as_slice()[f + 1] as usize;
+    return t.stop.as_slice()[f] != lex.STOP_NONE || t.err_code.as_slice()[lo..hi].find(UNTERMINATED).is_some();
+}
+
+pub fn candidates(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let k = t.kind.as_slice();
+    let ft = t.file_tok.as_slice();
+    let mut f: usize = 0;
+    let mut i: usize = 0;
+    while i < k.len() {
+        let rest = &k[i..k.len()];
+        let at = rest.find_byte(terminals.T_L_BRACE).unwrap_or(rest.len());
+        i = i + at + 1;
+        if i >= k.len() { break; }
+        if k[i] != terminals.T_R_BRACE { continue; }
+        while ft[f + 1] as usize <= i { f = f + 1; }
+        if cut_off(t, f) { continue; }
+        if !may_derive(lx, set.file(f), t, ft[f] as usize, i - 1) { continue; }
+        out.push(f as% u32);
+        i = ft[f + 1] as usize;
+    }
+    return out;
+}
+
+struct Field {
+    name: u32,
+    ty: u32,
+    ty_end: u32,
+}
+
+impl Copy for Field {}
+
+struct Variant {
+    name: u32,
+    tuple: bool,
+    lo: usize,
+    hi: usize,
+}
+
+impl Copy for Variant {}
+
+struct Adt {
+    is_enum: bool,
+    variants: vec.Vec<Variant>,
+    fields: vec.Vec<Field>,
+}
+
+impl Adt {
+    fn fieldless(&self) -> bool {
+        return self.fields.len() == 0;
+    }
+}
+
+struct Impl {
+    first: u32,
+    kw: u32,
+    ty: u32,
+    open: u32,
+    prefix: u32,
+    adt: u32,
+    what: u8,
+}
+
+impl Copy for Impl {}
+
+view struct File {
+    lx: &lex.Lexer,
+    src: &[u8],
+    t: &lex.Tokens,
+    tree: &ast.Ast,
+    cut: &items.Items,
+    base: usize,
+}
+
+impl File {
+    fn kind(&self, g: u32) -> u8 {
+        return self.t.kind.as_slice()[g as usize];
+    }
+
+    fn start(&self, g: u32) -> u32 {
+        return self.t.start.as_slice()[g as usize];
+    }
+
+    fn end(&self, g: u32) -> u32 {
+        let kinds = &self.t.kind.as_slice()[self.base..self.t.kind.len()];
+        let start = &self.t.start.as_slice()[self.base..self.t.start.len()];
+        return self.lx.token_end(self.src, kinds, start, g as usize - self.base) as% u32;
+    }
+
+    fn text(&self, g: u32) -> &[u8] from copy self {
+        return &self.src[self.start(g) as usize..self.end(g) as usize];
+    }
+
+    fn child(&self, root: usize, g: usize, k: u8) -> u32 {
+        let ks = self.tree.kids.row(g);
+        for j in 0..ks.len() {
+            let c = root + ks[j] as usize;
+            if self.tree.kind.as_slice()[c] == k { return c as% u32; }
+        }
+        return NONE;
+    }
+
+    fn decl(&self, it: usize, k: u8) -> u32 {
+        if !self.tree.ok(it) || self.cut.kind.as_slice()[it] != items.ITEM_ITEM { return NONE; }
+        let root = self.tree.item_node.as_slice()[it] as usize;
+        let b = self.child(root, self.tree.item_node.as_slice()[it + 1] as usize - 1, node_kinds.KIND_ITEM_BODY);
+        return if b == NONE then NONE else self.child(root, b as usize, k);
+    }
+
+    fn fields(&self, root: usize, g: u32, out: &mut vec.Vec<Field>) {
+        let ks = self.tree.kids.row(g as usize);
+        for j in 0..ks.len() {
+            let c = root + ks[j] as usize;
+            if self.tree.kind.as_slice()[c] != node_kinds.KIND_FIELD { continue; }
+            let a = self.tree.tok.as_slice()[c];
+            let name = if self.kind(a) == terminals.T_KW_PUB then a + 1 else a;
+            let y = self.child(root, c, node_kinds.KIND_TYPE) as usize;
+            out.push(Field.{ name: name, ty: self.tree.tok.as_slice()[y], ty_end: self.tree.tok_end.as_slice()[y] });
+        }
+    }
+
+    fn adt(&self, it: usize, g: u32) -> Adt {
+        let root = self.tree.item_node.as_slice()[it] as usize;
+        let a = self.tree.tok.as_slice()[g as usize];
+        let kw = if self.kind(a) == terminals.T_KW_VIEW then a + 1 else a;
+        let mut out = Adt.{ is_enum: self.kind(kw) == terminals.T_KW_ENUM, variants: vec.Vec::<Variant>.new(), fields: vec.Vec::<Field>.new() };
+        if !out.is_enum {
+            let f = self.child(root, g as usize, node_kinds.KIND_FIELDS);
+            if f != NONE { self.fields(root, f, &mut out.fields); }
+            out.variants.push(Variant.{ name: NONE, tuple: false, lo: 0, hi: out.fields.len() });
+            return out;
+        }
+        let ks = self.tree.kids.row(g as usize);
+        for j in 0..ks.len() {
+            let v = root + ks[j] as usize;
+            if self.tree.kind.as_slice()[v] != node_kinds.KIND_VARIANT { continue; }
+            let lo = out.fields.len();
+            let f = self.child(root, v, node_kinds.KIND_FIELDS);
+            if f != NONE { self.fields(root, f, &mut out.fields); }
+            let vs = self.tree.kids.row(v);
+            for x in 0..vs.len() {
+                let y = root + vs[x] as usize;
+                if self.tree.kind.as_slice()[y] == node_kinds.KIND_TYPE { out.fields.push(Field.{ name: NONE, ty: self.tree.tok.as_slice()[y], ty_end: self.tree.tok_end.as_slice()[y] }); }
+            }
+            out.variants.push(Variant.{ name: self.tree.tok.as_slice()[v], tuple: f == NONE && out.fields.len() > lo, lo: lo, hi: out.fields.len() });
+        }
+        return out;
+    }
+
+    fn std_import(&self, it: usize) -> (u8, u32) {
+        if !self.tree.ok(it) || self.cut.kind.as_slice()[it] != items.ITEM_IMPORT { return (D_NONE, NONE); }
+        let lo = self.cut.tok_lo.as_slice()[it];
+        let n = self.cut.tok_hi.as_slice()[it] - lo;
+        if n != 5 && n != 7 { return (D_NONE, NONE); }
+        if !text.eq_str(self.text(lo + 1), "std") { return (D_NONE, NONE); }
+        if n == 7 && self.kind(lo + 4) != terminals.T_KW_AS { return (D_NONE, NONE); }
+        let m = self.text(lo + 3);
+        let w = if text.eq_str(m, "cmp") then D_EQ else if text.eq_str(m, "hash") then D_HASH else if text.eq_str(m, "clone") then D_CLONE else D_NONE;
+        return (w, if n == 7 then lo + 5 else lo + 3);
+    }
+
+    fn has_param(&self, root: usize, g: u32, name: &[u8]) -> bool {
+        let gs = self.child(root, g as usize, node_kinds.KIND_GENERICS);
+        if gs == NONE { return false; }
+        let ks = self.tree.kids.row(gs as usize);
+        for j in 0..ks.len() {
+            let c = root + ks[j] as usize;
+            if self.tree.kind.as_slice()[c] != node_kinds.KIND_GENERIC_PARAM { continue; }
+            let a = self.tree.tok.as_slice()[c];
+            if self.text(if self.kind(a) == terminals.T_KW_CONST then a + 1 else a).eq(name) { return true; }
+        }
+        return false;
+    }
+
+    fn derives(&self, it: usize, g: u32) -> Impl {
+        let mut out = Impl.{ first: self.cut.tok_lo.as_slice()[it], kw: self.tree.tok.as_slice()[g as usize], ty: NONE, open: NONE, prefix: NONE, adt: NONE, what: D_NONE };
+        let end = self.cut.tok_hi.as_slice()[it];
+        if self.kind(end - 1) != terminals.T_R_BRACE || self.kind(end - 2) != terminals.T_L_BRACE { return out; }
+        out.open = end - 2;
+        let root = self.tree.item_node.as_slice()[it] as usize;
+        let ks = self.tree.kids.row(g as usize);
+        let mut tr = NONE;
+        for j in 0..ks.len() {
+            let c = root + ks[j] as usize;
+            if self.tree.kind.as_slice()[c] != node_kinds.KIND_TYPE { continue; }
+            if tr == NONE { tr = c as% u32; } else { out.ty = self.tree.tok.as_slice()[c]; }
+        }
+        if out.ty == NONE || self.tree.tok_end.as_slice()[tr as usize] - self.tree.tok.as_slice()[tr as usize] != 3 { return out; }
+        let p = self.tree.tok.as_slice()[tr as usize];
+        if self.kind(p) != terminals.T_IDENT || self.kind(p + 1) != terminals.T_DOT || self.kind(out.ty) != terminals.T_IDENT { return out; }
+        if self.kind(out.ty + 1) != terminals.T_LT && out.ty + 1 != out.open { return out; }
+        if self.has_param(root, g, self.text(p)) || self.has_param(root, g, self.text(out.ty)) { return out; }
+        out.prefix = p;
+        out.what = trait_named(self.text(p + 2));
+        return out;
+    }
+}
+
+fn fresh(f: &File) -> u32 {
+    let mut seen = vec.Vec::<u32>.new();
+    let mut g = f.base as% u32;
+    while f.kind(g) != terminals.T_EOF {
+        if f.kind(g) == terminals.T_IDENT && f.src[f.start(g) as usize] == 118 {
+            let s = f.text(g);
+            let mut k: u32 = 0;
+            let mut j: usize = 1;
+            while j < s.len() && j < 10 && s[j] >= 48 && s[j] <= 57 {
+                k = k * 10 + (s[j] - 48) as u32;
+                j = j + 1;
+            }
+            if j > 1 && j < s.len() && s[j] == 95 { seen.push(k); }
+        }
+        g = g + 1;
+    }
+    let mut used = col.filled(seen.len() + 1, false);
+    for i in 0..seen.len() {
+        let k = seen.as_slice()[i] as usize;
+        if k < used.len() { used.as_mut_slice()[k] = true; }
+    }
+    let mut n: u32 = 0;
+    while used.as_slice()[n as usize] { n = n + 1; }
+    return n;
+}
+
+view struct Writer {
+    f: &File,
+    a: &Adt,
+    out: &mut vec.Vec<u8>,
+    gen: &mut source.Gen,
+    file: u32,
+    base: usize,
+    n: u32,
+    prefix: u32,
+    ty: u32,
+}
+
+impl Writer {
+    fn put(&mut self, s: &str) {
+        self.out.extend_from_slice(mem.str_bytes(s));
+    }
+
+    fn token(&mut self, g: u32) {
+        self.out.extend_from_slice(self.f.text(g));
+    }
+
+    fn via(&mut self, s: &str) {
+        self.token(self.prefix);
+        self.put(".");
+        self.put(s);
+    }
+
+    fn name(&mut self, s: &str) {
+        self.put("v");
+        text.push_u32(self.out, self.n);
+        self.put("_");
+        self.put(s);
+    }
+
+    fn part(&mut self, k: usize) {
+        let x = self.a.fields.as_slice()[k];
+        let g = if x.name == NONE then x.ty else x.name;
+        let end = self.f.end(if x.name == NONE then x.ty_end - 1 else x.name);
+        self.gen.push_part(self.file, (self.out.len() - self.base) as% u32, self.f.start(g), end - self.f.start(g));
+    }
+
+    fn bound(&mut self, side: &str, k: usize) {
+        self.name(side);
+        text.push_u32(self.out, k as% u32);
+    }
+
+    fn operand(&mut self, k: usize, side: &str, whole: &str) {
+        let x = self.a.fields.as_slice()[k];
+        let refs = shared_refs(self.f.t.kind.as_slice(), x.ty as usize);
+        for _ in (if self.a.is_enum then 0u32 else 1)..refs { self.put("*"); }
+        if self.a.is_enum {
+            self.bound(side, k);
+            return;
+        }
+        if refs == 0 { self.put("&"); }
+        if whole.len() == 0 { self.put("self"); } else { self.name(whole); }
+        self.put(".");
+        self.token(x.name);
+    }
+
+    fn pattern(&mut self, v: Variant, side: &str) {
+        self.token(self.ty);
+        self.put(".");
+        self.token(v.name);
+        if v.lo == v.hi { return; }
+        self.put(if v.tuple then "(" else ".{ ");
+        for k in v.lo..v.hi {
+            if k > v.lo { self.put(", "); }
+            if !v.tuple {
+                self.token(self.a.fields.as_slice()[k].name);
+                self.put(": ");
+            }
+            if side.len() == 0 { self.put("_"); } else { self.bound(side, k); }
+        }
+        self.put(if v.tuple then ")" else " }");
+    }
+
+    fn eq_fields(&mut self, v: Variant) {
+        for k in v.lo..v.hi {
+            self.put(" if !");
+            self.part(k);
+            self.via("Eq.eq(");
+            self.operand(k, "a", "");
+            self.put(", ");
+            self.operand(k, "b", "o");
+            self.put(") { return false; }");
+        }
+    }
+
+    fn cmp_fields(&mut self, v: Variant) {
+        for k in v.lo..v.hi {
+            self.put(" match ");
+            self.part(k);
+            self.via("Ord.cmp(");
+            self.operand(k, "a", "");
+            self.put(", ");
+            self.operand(k, "b", "o");
+            self.put(") { ");
+            self.via("Ordering.Equal => {} ");
+            self.name("c");
+            self.put(" => { return ");
+            self.name("c");
+            self.put("; } }");
+        }
+    }
+
+    fn hash_fields(&mut self, v: Variant) {
+        for k in v.lo..v.hi {
+            self.put(" ");
+            self.part(k);
+            self.via("Hash.hash(");
+            self.operand(k, "a", "");
+            self.put(", ");
+            self.name("h");
+            self.put(");");
+        }
+    }
+
+    fn clone_fields(&mut self, v: Variant) {
+        for k in v.lo..v.hi {
+            if k > v.lo { self.put(", "); }
+            if !v.tuple {
+                self.token(self.a.fields.as_slice()[k].name);
+                self.put(": ");
+            }
+            self.part(k);
+            self.via("Clone.clone(");
+            self.operand(k, "a", "");
+            self.put(")");
+        }
+    }
+
+    fn on_other(&mut self, v: Variant, miss: &str) {
+        self.put(" match ");
+        self.name("o");
+        self.put(" { ");
+        self.pattern(v, "b");
+        self.put(" => {");
+        if miss.len() > 0 { self.eq_fields(v); } else { self.cmp_fields(v); }
+        self.put(" }");
+        if self.a.variants.len() > 1 {
+            self.put(" _ => {");
+            self.put(miss);
+            self.put("}");
+        }
+        self.put(" }");
+    }
+
+    fn arm(&mut self, v: Variant) {
+        self.put(" ");
+        self.pattern(v, "a");
+        self.put(" => {");
+    }
+
+    fn position(&mut self, local: &str, of: &str) {
+        self.put(" let ");
+        self.name(local);
+        self.put(": u32 = ");
+        let whole = of.len() == 0;
+        if self.a.fieldless() {
+            self.put("*");
+            if whole { self.put("self"); } else { self.name(of); }
+            self.put(" as u32;");
+            return;
+        }
+        self.put("match ");
+        if whole { self.put("self"); } else { self.name(of); }
+        self.put(" {");
+        for i in 0..self.a.variants.len() {
+            self.put(" ");
+            self.pattern(self.a.variants.as_slice()[i], "");
+            self.put(" => ");
+            text.push_u32(self.out, i as% u32);
+            self.put("u32,");
+        }
+        self.put(" };");
+    }
+
+    fn eq(&mut self) {
+        self.put(" fn eq(&self, ");
+        self.name("o");
+        self.put(": &Self) -> bool {");
+        if !self.a.is_enum {
+            self.eq_fields(self.a.variants.as_slice()[0]);
+        } else if self.a.fieldless() {
+            self.put(" return *self == *");
+            self.name("o");
+            self.put("; }");
+            return;
+        } else {
+            self.put(" match self {");
+            for i in 0..self.a.variants.len() {
+                let v = self.a.variants.as_slice()[i];
+                self.arm(v);
+                self.on_other(v, " return false; ");
+                self.put(" }");
+            }
+            self.put(" }");
+        }
+        self.put(" return true; }");
+    }
+
+    fn cmp(&mut self) {
+        self.put(" fn cmp(&self, ");
+        self.name("o");
+        self.put(": &Self) -> ");
+        self.via("Ordering {");
+        if !self.a.is_enum {
+            self.cmp_fields(self.a.variants.as_slice()[0]);
+        } else {
+            if self.a.variants.len() > 1 {
+                self.position("p", "");
+                self.position("q", "o");
+                self.put(" if ");
+                self.name("p");
+                self.put(" != ");
+                self.name("q");
+                self.put(" { return if ");
+                self.name("p");
+                self.put(" < ");
+                self.name("q");
+                self.put(" then ");
+                self.via("Ordering.Less else ");
+                self.via("Ordering.Greater; }");
+            }
+            if !self.a.fieldless() { self.cmp_payloads(); }
+        }
+        self.put(" return ");
+        self.via("Ordering.Equal; }");
+    }
+
+    fn cmp_payloads(&mut self) {
+        self.put(" match self {");
+        let mut unit = false;
+        for i in 0..self.a.variants.len() {
+            let v = self.a.variants.as_slice()[i];
+            if v.lo == v.hi {
+                unit = true;
+                continue;
+            }
+            self.arm(v);
+            self.on_other(v, "");
+            self.put(" }");
+        }
+        self.put(if unit then " _ => {} }" else " }");
+    }
+
+    fn hash(&mut self) {
+        self.put(" fn hash(&self, ");
+        self.name("h");
+        self.put(": &mut ");
+        self.via("Hasher) {");
+        let many = self.a.variants.len() > 1;
+        if !self.a.is_enum {
+            self.hash_fields(self.a.variants.as_slice()[0]);
+        } else if self.a.fieldless() {
+            if many {
+                self.put(" ");
+                self.name("h");
+                self.put(".write_u32(*self as u32);");
+            }
+        } else {
+            self.put(" match self {");
+            for i in 0..self.a.variants.len() {
+                let v = self.a.variants.as_slice()[i];
+                self.arm(v);
+                if many {
+                    self.put(" ");
+                    self.name("h");
+                    self.put(".write_u32(");
+                    text.push_u32(self.out, i as% u32);
+                    self.put(");");
+                }
+                self.hash_fields(v);
+                self.put(" }");
+            }
+            self.put(" }");
+        }
+        self.put(" }");
+    }
+
+    fn clone(&mut self) {
+        self.put(" fn clone(&self) -> Self {");
+        if !self.a.is_enum {
+            self.put(" return Self.{ ");
+            self.clone_fields(self.a.variants.as_slice()[0]);
+            self.put(" }; }");
+            return;
+        }
+        self.put(" match self {");
+        for i in 0..self.a.variants.len() {
+            let v = self.a.variants.as_slice()[i];
+            self.arm(v);
+            self.put(" return ");
+            self.token(self.ty);
+            self.put(".");
+            self.token(v.name);
+            if v.lo < v.hi {
+                self.put(if v.tuple then "(" else ".{ ");
+                self.clone_fields(v);
+                self.put(if v.tuple then ")" else " }");
+            }
+            self.put("; }");
+        }
+        self.put(" } }");
+    }
+}
+
+fn some_files(set: &source.SourceSet, t: &lex.Tokens, fs: &[u32]) -> (source.SourceSet, lex.Tokens) {
+    let mut s = source.empty();
+    let mut o = lex.Tokens.new();
+    s.file_off.push(0);
+    for i in 0..fs.len() {
+        let f = fs[i] as usize;
+        let lo = t.file_tok.as_slice()[f] as usize;
+        let hi = t.file_tok.as_slice()[f + 1] as usize;
+        s.bytes.extend_from_slice(set.file(f));
+        s.file_off.push(s.bytes.len() as u64);
+        s.read_err.push(source.READ_OK);
+        o.kind.extend_from_slice(&t.kind.as_slice()[lo..hi]);
+        o.start.extend_from_slice(&t.start.as_slice()[lo..hi]);
+        o.file_tok.push(o.kind.len() as% u32);
+        o.stop.push(lex.STOP_NONE);
+        o.file_err.push(0);
+    }
+    return (s, o);
+}
+
+fn names_sorted(f: &File, decl: &[u32]) -> vec.Vec<u32> {
+    return text.sorted(decl.len(), fn(a: u32, b: u32) -> bool { return text.cmp(f.text(decl[a as usize]), f.text(decl[b as usize])) < 0; });
+}
+
+fn find_name(f: &File, decl: &[u32], order: &[u32], name: &[u8]) -> u32 {
+    let mut lo: usize = 0;
+    let mut hi = order.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if text.cmp(f.text(decl[order[mid] as usize]), name) < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return if lo < order.len() && f.text(decl[order[lo] as usize]).eq(name) then order[lo] else NONE;
+}
+
+fn impls_of(f: &File, items_of: (usize, usize), adts: &mut vec.Vec<Adt>) -> vec.Vec<Impl> {
+    let mut out = vec.Vec::<Impl>.new();
+    let mut imp_what = vec.Vec::<u8>.new();
+    let mut imp_name = vec.Vec::<u32>.new();
+    let mut decl = vec.Vec::<u32>.new();
+    let mut decl_item = vec.Vec::<u32>.new();
+    let mut decl_node = vec.Vec::<u32>.new();
+    let mut open_end = false;
+    for it in items_of.0..items_of.1 {
+        let (w, name) = f.std_import(it);
+        if w != D_NONE {
+            imp_what.push(w);
+            imp_name.push(name);
+            continue;
+        }
+        let last = f.kind(f.cut.tok_hi.as_slice()[it] - 1);
+        open_end = last != terminals.T_SEMI && last != terminals.T_R_BRACE;
+        let a = f.decl(it, node_kinds.KIND_ADT_DECL);
+        if a != NONE {
+            let t0 = f.tree.tok.as_slice()[a as usize];
+            decl.push(if f.kind(t0) == terminals.T_KW_VIEW then t0 + 2 else t0 + 1);
+            decl_item.push(it as% u32);
+            decl_node.push(a);
+            continue;
+        }
+        let g = f.decl(it, node_kinds.KIND_IMPL_DECL);
+        if g == NONE { continue; }
+        let p = f.derives(it, g);
+        if p.what != D_NONE { out.push(p); }
+    }
+    if open_end || out.len() == 0 { return vec.Vec::<Impl>.new(); }
+    let order = names_sorted(f, decl.as_slice());
+    let mut made = col.filled(decl.len(), NONE);
+    let mut n: usize = 0;
+    for i in 0..out.len() {
+        let mut p = out.as_slice()[i];
+        let mut bound = false;
+        for j in 0..imp_what.len() {
+            let same = text.eq_str(mem.str_bytes(trait_module(p.what)), trait_module(imp_what.as_slice()[j]));
+            if same && f.text(imp_name.as_slice()[j]).eq(f.text(p.prefix)) { bound = true; }
+        }
+        let d = find_name(f, decl.as_slice(), order.as_slice(), f.text(p.ty));
+        if !bound || d == NONE { continue; }
+        if made.as_slice()[d as usize] == NONE {
+            made.as_mut_slice()[d as usize] = adts.len() as% u32;
+            adts.push(f.adt(decl_item.as_slice()[d as usize] as usize, decl_node.as_slice()[d as usize]));
+        }
+        p.adt = made.as_slice()[d as usize];
+        out.as_mut_slice()[n] = p;
+        n = n + 1;
+    }
+    out.truncate(n);
+    return out;
+}
+
+fn write_header(f: &File, p: Impl, out: &mut vec.Vec<u8>) {
+    let mut at = f.start(p.first);
+    for g in p.first..p.open {
+        for _ in at..f.start(g) { out.push(32); }
+        out.extend_from_slice(f.text(g));
+        at = f.end(g);
+    }
+}
+
+fn write_file(f: &File, items_of: (usize, usize), file: u32, out: &mut source.SourceSet) {
+    let mut adts = vec.Vec::<Adt>.new();
+    let impls = impls_of(f, items_of, &mut adts);
+    let base = out.bytes.len() - f.src.len();
+    let n = if impls.len() == 0 then 0 else fresh(f);
+    for i in 0..impls.len() {
+        let p = impls.as_slice()[i];
+        let head = f.start(p.first);
+        for q in base + head as usize..base + f.end(p.open + 1) as usize {
+            if out.bytes.as_slice()[q] != 10 { out.bytes.as_mut_slice()[q] = 32; }
+        }
+        out.bytes.push(10);
+        let lo = (out.bytes.len() - base) as% u32;
+        write_header(f, p, &mut out.bytes);
+        let head_len = (out.bytes.len() - base) as% u32 - lo;
+        let mut w = Writer.{ f: f, a: adts.get_ref(p.adt as usize), out: &mut out.bytes, gen: &mut out.gen, file: file, base: base, n: n, prefix: p.prefix, ty: p.ty };
+        w.put(" {");
+        if p.what == D_EQ { w.eq(); } else if p.what == D_ORD { w.cmp(); } else if p.what == D_HASH { w.hash(); } else { w.clone(); }
+        w.put(" }");
+        let hi = (out.bytes.len() - base) as% u32;
+        out.gen.push(source.GenLine.{ file: file, lo: lo, hi: hi, head: head, head_len: head_len, kw: f.start(p.kw), ty: lo + (f.start(p.ty) - head), what: p.what });
+    }
+}
+
+pub fn expand(lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<source.SourceSet> {
+    let fs = candidates(lx, set, toks);
+    if fs.len() == 0 { return Option.None; }
+    let (s, t) = some_files(set, toks, fs.as_slice());
+    let cut = items.build(lx, &s, &t);
+    let tree = parse.build(&s, &t, &cut);
+    let mut out = source.empty();
+    out.file_off.push(0);
+    let mut k: usize = 0;
+    for f in 0..set.files() {
+        let lo = out.bytes.len();
+        out.bytes.extend_from_slice(set.file(f));
+        if k < fs.len() && fs.as_slice()[k] as usize == f {
+            let one = File.{ lx: lx, src: s.file(k), t: &t, tree: &tree, cut: &cut, base: t.file_tok.as_slice()[k] as usize };
+            write_file(&one, (cut.file_item.as_slice()[k] as usize, cut.file_item.as_slice()[k + 1] as usize), f as% u32, &mut out);
+            k = k + 1;
+        }
+        out.read_err.push(set.read_err.as_slice()[f]);
+        out.file_off.push(out.bytes.len() as u64);
+    }
+    return if out.gen.is_empty() then Option.None else Option.Some(out);
+}
+
+fn keyword(g: &source.Gen, r: usize) -> u32 {
+    return g.lo.as_slice()[r] + (g.kw.as_slice()[r] - g.head.as_slice()[r]);
+}
+
+fn recursive(d: &mut diag.Diags, set: &source.SourceSet, i: usize, refused: &mut [bool]) -> bool {
+    let lo = d.rel_lo.as_slice()[i] as usize;
+    let hi = d.rel_hi.as_slice()[i] as usize;
+    let mut rows = vec.Vec::<u32>.new();
+    let mut parts = vec.Vec::<u32>.new();
+    for x in lo..hi + 1 {
+        let (f, off) = if x == hi then (d.file.as_slice()[i], d.start.as_slice()[i]) else (d.rel_file.as_slice()[x], d.rel_start.as_slice()[x]);
+        let r = set.gen.row_at(f, off);
+        if r == NONE { continue; }
+        let p = set.gen.part_at(r, off);
+        match rows.as_slice().find(r) {
+            Option.Some(k) => { if parts.as_slice()[k] == NONE { parts.as_mut_slice()[k] = p; } }
+            Option.None => {
+                rows.push(r);
+                parts.push(p);
+            }
+        }
+    }
+    for k in 0..rows.len() {
+        let r = rows.as_slice()[k];
+        if refused[r as usize] { continue; }
+        refused[r as usize] = true;
+        refuse_recursive(d, set, r as usize, parts.as_slice()[k]);
+    }
+    return rows.len() > 0;
+}
+
+fn refuse_recursive(d: &mut diag.Diags, set: &source.SourceSet, r: usize, part: u32) {
+    let g = &set.gen;
+    let f = g.file.as_slice()[r];
+    let src = set.file(f as usize);
+    let mut ty = vec.Vec::<u8>.new();
+    diag.push_collapsed(&mut ty, &src[g.ty.as_slice()[r] as usize..(g.lo.as_slice()[r] + g.head_len.as_slice()[r]) as usize]);
+    d.begin(222, "recursive");
+    d.arg("type", ty.as_slice());
+    d.arg("trait", mem.str_bytes(trait_path(g.what.as_slice()[r])));
+    if part != NONE { d.role("field", f, g.part_off.as_slice()[part as usize], g.part_len.as_slice()[part as usize]); }
+    d.end(f, keyword(g, r), KW_LEN);
+}
+
+pub fn settle(d: &mut diag.Diags, set: &source.SourceSet) {
+    if set.gen.is_empty() || d.len() == 0 { return; }
+    let n = d.len();
+    let mut refused = col.filled(set.gen.file.len(), false);
+    let mut broken = col.filled(set.gen.file.len(), false);
+    for i in 0..n {
+        let r = set.gen.row_at(d.file.as_slice()[i], d.start.as_slice()[i]);
+        if r == NONE || set.gen.in_body(r, d.start.as_slice()[i]) { continue; }
+        if d.code.as_slice()[i] == 222 { refused.as_mut_slice()[r as usize] = true; } else if d.start.as_slice()[i] != keyword(&set.gen, r as usize) { broken.as_mut_slice()[r as usize] = true; }
+    }
+    let mut gone = col.filled(n, false);
+    for i in 0..n {
+        if d.code.as_slice()[i] == 1402 && recursive(d, set, i, refused.as_mut_slice()) { gone.as_mut_slice()[i] = true; }
+    }
+    gone.resize(d.len(), false);
+    for i in 0..n {
+        let r = set.gen.row_at(d.file.as_slice()[i], d.start.as_slice()[i]);
+        if r == NONE { continue; }
+        let drop = if set.gen.in_body(r, d.start.as_slice()[i]) then refused.as_slice()[r as usize] || d.severity(i) == diag_reg.SEV_SUGGESTION else broken.as_slice()[r as usize] && d.code.as_slice()[i] == 222;
+        if drop { gone.as_mut_slice()[i] = true; }
+    }
+    d.hide(gone);
+    d.move_places(set, KW_LEN);
+}

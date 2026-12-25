@@ -21,6 +21,7 @@
 import ast;
 import consteval;
 import decls;
+import generated.node_kinds;
 import generated.terminals;
 import gpu_types;
 import items;
@@ -303,6 +304,7 @@ pub struct Typeck {
     // this stage does not (`tc_silent`), so its checker diagnostics are stage0's but the
     // evaluation's (`typeck.const_ends`).
     pub init_quiet: vec.Vec<bool>,
+    pub unsized: Unsized,
 }
 
 pub struct Sizes {
@@ -394,6 +396,7 @@ pub const C_INDEX: u8 = 4;
 // of type a that is no reference or pointer; b the type's read accessor, x its write accessor
 // (NONE: none).
 pub const C_DEREF_OP: u8 = 5;
+pub const C_PATTERN_BYTES: u8 = 6;
 // E0202 cases: an int literal (0), a float literal, a generic value whose arguments no context
 // gives (`infer`).
 pub const C_FLOAT: u8 = 1;
@@ -402,6 +405,8 @@ pub const C_INFER: u8 = 2;
 // type a holds no finite value of).
 pub const C_MALFORMED: u8 = 1;
 pub const C_FLOAT_RANGE: u8 = 2;
+pub const C_MALFORMED_BYTE: u8 = 3;
+pub const C_BYTE: u8 = 4;
 // E0208 cases `column` (a = the `Soa` type), `scalar-order` (a = the receiver type),
 // `dependency` (a = the receiver type, b = the package); E0208 (case 0) at a member step: a = the
 // type. E0908 at a step (cases 0, `impls`, `impls-static`): x = the pair's start in `amb`.
@@ -494,6 +499,30 @@ pub const C_UNSATISFIED: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 
+pub const U_NONE: u8 = 0;
+pub const U_PARAM: u8 = 1;
+pub const U_RESULT: u8 = 2;
+pub const U_FIELD: u8 = 3;
+pub const U_PAYLOAD: u8 = 4;
+pub const U_ELEMENT: u8 = 5;
+pub const U_LOCAL: u8 = 6;
+pub const U_STATIC: u8 = 7;
+pub const U_CONST: u8 = 8;
+pub const U_EDIT: u8 = 0x80;
+
+pub struct Unsized {
+    pub node: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
+    pub use: vec.Vec<u8>,
+    pub decl: vec.Vec<u32>,
+}
+
+impl Unsized {
+    pub fn new() -> Unsized {
+        return Unsized.{ node: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), use: vec.Vec::<u8>.new(), decl: vec.Vec::<u32>.new() };
+    }
+}
+
 pub struct Rows {
     pub code: vec.Vec<u16>,
     pub case: vec.Vec<u8>,
@@ -571,6 +600,10 @@ pub fn dv_and(a: u8, b: u8) -> u8 {
 // Whether binding v is a const binding.
 pub fn is_cb(v: u32) -> bool {
     return v & 0xc000_0000 == CB;
+}
+
+pub fn byte_case(st: u8) -> u8 {
+    return if st == consteval.BY_WIDE then C_BYTE else C_MALFORMED_BYTE;
 }
 
 // Whether value v is a literal group's.
@@ -1082,7 +1115,7 @@ impl Typeck {
     // row rn (the right operand, the later arm or element). `ERR` where stage0's value is the
     // error type: an operand of it (a pending group of the other operand takes it), a mismatch,
     // vectors with E0602 / E0603, a literal against a vector.
-    pub fn unify(&mut self, tab: &types.Table, lt: u32, rt: u32, rn: u32) -> u32 {
+    pub fn unify(&mut self, tab: &types.Table, lt: u32, rt: u32, left: (u32, u32), rn: u32) -> u32 {
         if lt == ERR || rt == ERR {
             self.fix_err(lt);
             self.fix_err(rt);
@@ -1101,7 +1134,13 @@ impl Typeck {
             if consteval.has_error(tab, lt) || consteval.has_error(tab, rt) { return ERR; }
             if lt == NONE || rt == NONE { return UNK; }
             if tab.tag_of(lt) == types.TK_VECTOR || tab.tag_of(rt) == types.TK_VECTOR {
-                self.vector_operands(tab, lt, rt, rn);
+                if tab.tag_of(lt) != types.TK_VECTOR {
+                    self.mixed(tab, lt, rt, left, rn);
+                } else if tab.tag_of(rt) != types.TK_VECTOR {
+                    self.mixed(tab, rt, lt, (NONE, NONE), rn);
+                } else {
+                    self.vector_operands(tab, lt, rt, rn);
+                }
                 return ERR;
             }
             self.mismatch_tab(tab, rn as usize, rt, lt, NONE);
@@ -1121,7 +1160,7 @@ impl Typeck {
         let ty = if ll then rt else lt;
         if ty == self.t_never { return g; }
         if tab.tag_of(ty) == types.TK_VECTOR {
-            self.literal_vector(g, ty, rn);
+            self.mixed_literal(tab, g, ty, if ll then left else (NONE, NONE), rn);
             return ERR;
         }
         if !self.fix(tab, g, ty) {
@@ -1140,12 +1179,78 @@ impl Typeck {
         return ty;
     }
 
+    pub fn mixed(&mut self, tab: &types.Table, sv: u32, vector: u32, at: (u32, u32), n: u32) {
+        let (lo, hi) = at;
+        let fits = splat_op(tab, sv, tab.a_of(vector)) != SP_NONE;
+        if fits {
+            self.report_span(602, 0, lo, hi, n, sv, vector, NONE);
+        } else {
+            self.report_span(201, C_NO_CAST, lo, hi, n, vector, sv, NONE);
+        }
+    }
+
+    pub fn mixed_value(&mut self, tab: &types.Table, e: usize, vector: u32) -> bool {
+        if vector == NONE || vector == UNK || vector == ERR || is_lit(vector) || tab.tag_of(vector) != types.TK_VECTOR { return false; }
+        let v = self.resolve_at(e);
+        if v == NONE || v == UNK || v == ERR || v == self.t_never { return false; }
+        if !is_lit(v) && (consteval.has_error(tab, v) || tab.tag_of(v) == types.TK_VECTOR) { return false; }
+        let k = if is_lit(v) then self.lit_kind(v) else v;
+        if splat_op(tab, k, tab.a_of(vector)) == SP_NONE { return false; }
+        if is_lit(v) { self.fix_err(v); }
+        self.mixed(tab, k, vector, (NONE, NONE), e as% u32);
+        return true;
+    }
+
+    pub fn mixed_literal(&mut self, tab: &types.Table, g: u32, vector: u32, at: (u32, u32), n: u32) {
+        let k = self.lit_kind(g);
+        self.fix_err(g);
+        self.mixed(tab, k, vector, at, n);
+    }
+
     pub fn err(&mut self) -> u32 {
         return UNK;
     }
 }
 
 // Whether v is a `&mut` reference type.
+pub fn tok_span(tree: &ast.Ast, n: u32) -> (u32, u32) {
+    if n == NONE { return (NONE, NONE); }
+    return (tree.tok.as_slice()[n as usize], tree.tok_end.as_slice()[n as usize] - 1);
+}
+
+pub const SP_NONE: u8 = 0;
+pub const SP_SAME: u8 = 1;
+const SP_OPS: [u8; 4] = [terminals.T_KW_AS, terminals.T_AS_PERCENT, terminals.T_AS_PIPE, terminals.T_AS_TILDE];
+
+pub fn splat_text(o: u8) -> &str {
+    if o == 2 { return "as"; }
+    if o == 3 { return "as%"; }
+    if o == 4 { return "as|"; }
+    return "as~";
+}
+
+pub fn splat_scalar(tab: &types.Table, sv: u32) -> u32 {
+    let mut s = sv;
+    while !is_lit(s) && tab.tag_of(s) == types.TK_REF {
+        s = tab.b_of(s);
+    }
+    return s;
+}
+
+pub fn splat_op(tab: &types.Table, sv: u32, lane: u32) -> u8 {
+    let s = splat_scalar(tab, sv);
+    let float = tab.tag_of(lane) == types.TK_FLOAT;
+    if s == LIT_INT || (s == LIT_FLOAT && float) { return SP_SAME; }
+    if is_lit(s) { return SP_NONE; }
+    if s == lane { return SP_SAME; }
+    let tag = tab.tag_of(s);
+    if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR { return SP_NONE; }
+    for k in 0..SP_OPS.len() {
+        if consteval.cast_ok(tab, SP_OPS[k], s, lane) { return 2 + k as% u8; }
+    }
+    return SP_NONE;
+}
+
 fn is_mut_ref(tab: &types.Table, v: u32) -> bool {
     return v != NONE && v != UNK && v != ERR && !is_lit(v) && tab.tag_of(v) == types.TK_REF && tab.a_of(v) == 1;
 }
@@ -1226,7 +1331,10 @@ impl Typeck {
                 self.dc_vec.push(c);
             }
         }
-        if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_SEL { return self.unify(tab, x, y, self.base as% u32 + tree.kids.row(args as usize)[1]); }
+        if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_SEL {
+            let ks = tree.kids.row(args as usize);
+            return self.unify(tab, x, y, tok_span(tree, self.base as% u32 + ks[0]), self.base as% u32 + ks[1]);
+        }
         if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_FREE {
             if x == UNK || y == UNK { return UNK; }
             let ks = tree.kids.row(args as usize);
@@ -1273,9 +1381,16 @@ impl Typeck {
         return self.bt.param(tab, callee, c, j);
     }
 
-    // A built-in method m on c called with generic arguments (`GenericArgs` row ga) and the `()`
-    // right after them: its value; NONE when m is no built-in or the call is not that form (then
-    // an error if m is one); `ERR` after an error in the indices of a `permute` call.
+    pub fn no_args(&mut self, tree: &ast.Ast, ga: usize, head: u32, paren: u32) -> u32 {
+        let mut x = ga + 1;
+        while x < tree.tok.len() && (tree.kind.as_slice()[x] != node_kinds.KIND_ARGS || tree.tok.as_slice()[x] != paren + 1) { x = x + 1; }
+        let n = if x < tree.tok.len() then tree.kids.row(x).len() else 0usize;
+        self.report_span(201, C_ARITY, paren, paren, NONE, 0, n as% u32, NONE);
+        let k = self.dg.x.len() - 1;
+        self.dg.x.as_mut_slice()[k] = head;
+        return ERR;
+    }
+
     pub fn bi_targs(&mut self, tab: &mut types.Table, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, tree: &ast.Ast, m: u32, c: u32, ga: u32, seg: u32, xs: &[u32]) -> u32 {
         if !tc_builtins.is_builtin(m) { return NONE; }
         let lo = tree.tok.as_slice()[ga as usize];
@@ -1289,21 +1404,19 @@ impl Typeck {
         }
         let q = hi + 1;
         let unit = consteval.tk(t, q) == terminals.T_L_PAREN && consteval.tk(t, q + 1) == terminals.T_R_PAREN;
+        if consteval.tk(t, q) != terminals.T_L_PAREN {
+            self.report_span(201, C_NOT_VALUE, seg, hi, NONE, NONE, NONE, NONE);
+            return ERR;
+        }
         if self.bt.shaped_targs(m) {
-            if !unit { return NONE; }
+            if !unit { return self.no_args(tree, ga as usize, seg, q); }
             let v = self.bt.targs_ret(tab, m, c, xs);
             return v;
         }
-        // `permute::<[i0, ..]>` or `extract::<K>` on a vector called (a `(` follows, whatever its
-        // arguments): its lane indices are decided before the arguments (`permute_indices`,
-        // `extract_index`); an error makes the call of the error type. Not followed by `(` it is
-        // no call: nothing is decided here.
         if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
-        if consteval.tk(t, q) == terminals.T_L_PAREN {
-            let bad = if tc_builtins.is_extract(m) then self.extract_index(t, set, cut, tree, ga as usize, tab.b_of(c)) else self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c));
-            if bad { return ERR; }
-        }
-        if !unit { return NONE; }
+        let bad = if tc_builtins.is_extract(m) then self.extract_index(t, set, cut, tree, ga as usize, tab.b_of(c)) else self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c));
+        if bad { return ERR; }
+        if !unit { return self.no_args(tree, ga as usize, seg, q); }
         let v = self.bt.ret(tab, m, c);
         self.gate_named(tab, tree, seg, m, c, NONE, v);
         return v;

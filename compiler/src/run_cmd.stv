@@ -152,7 +152,7 @@ pub fn not_runnable_text(t: &files.Target, json: bool) -> Option<vec.Vec<u8>> {
     let ft = diag_out.FileTable.sources();
     let mut off = vec.Vec::<u64>.new();
     off.push(0);
-    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new() };
+    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new(), gen: source.Gen.none() };
     let rows = d.order(ft.rank.as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, json);
     if d.bad.get() { return Option.None; }

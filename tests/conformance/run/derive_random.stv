@@ -1,0 +1,950 @@
+//~ STDOUT derive_random.stdout
+import std.clone;
+import std.cmp;
+import std.hash;
+import std.io;
+import std.string;
+
+struct Rng { s: u64 }
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        return self.s >> 33;
+    }
+
+    fn word(&mut self) -> string.String {
+        let n = self.next() % 4;
+        return f"w{n}";
+    }
+}
+
+fn clone_of<T: clone.Clone>(x: &T) -> T { return clone.Clone.clone(x); }
+
+fn hash_of<T: hash.Hash>(x: &T) -> u64 {
+    let mut h = hash.Hasher.new();
+    hash.Hash.hash(x, &mut h);
+    return h.finish();
+}
+
+fn code(o: cmp.Ordering) -> u8 { return match o { cmp.Ordering.Less => 0, cmp.Ordering.Equal => 1, cmp.Ordering.Greater => 2 }; }
+
+struct Seen { equal: u32, less: u32, wrong: u32 }
+
+fn same<D: cmp.Eq + cmp.Ord + hash.Hash + clone.Clone, H: cmp.Eq + cmp.Ord + hash.Hash>(s: &mut Seen, seed: u64, derived: fn(&mut Rng) -> D, hand: fn(&mut Rng) -> H) {
+    let mut g = Rng.{ s: seed };
+    let mut k = Rng.{ s: seed };
+    for _ in 0..300u32 {
+        let (a, b) = (derived(&mut g), derived(&mut g));
+        let (x, y) = (hand(&mut k), hand(&mut k));
+        let c = clone_of(&a);
+        let o = code(cmp.Ord.cmp(&a, &b));
+        let e = cmp.Eq.eq(&a, &b);
+        let alike = o == code(cmp.Ord.cmp(&x, &y)) && e == cmp.Eq.eq(&x, &y) && hash_of(&a) == hash_of(&x) && hash_of(&b) == hash_of(&y);
+        let agree = e == (o == 1) && (!e || hash_of(&a) == hash_of(&b)) && o + code(cmp.Ord.cmp(&b, &a)) == 2;
+        let cloned = cmp.Eq.eq(&a, &c) && hash_of(&c) == hash_of(&a) && cmp.Ord.cmp(&c, &a).is_eq();
+        if e { s.equal = s.equal + 1; }
+        if o == 0 { s.less = s.less + 1; }
+        if !(alike && agree && cloned) { s.wrong = s.wrong + 1; }
+    }
+}
+
+fn made_2(g: &mut Rng) -> [i16; 1] { return [((g.next() % 3) as% i16) - 1]; }
+fn made_1(g: &mut Rng) -> Option<[i16; 1]> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(made_2(g));
+}
+fn made_3(g: &mut Rng) -> Option<u64> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(g.next() % 3);
+}
+fn made_4(g: &mut Rng) -> [u8; 1] { return [(g.next() % 3) as% u8]; }
+fn made_5(g: &mut Rng) -> [u8; 2] { return [(g.next() % 3) as% u8, (g.next() % 3) as% u8]; }
+fn made_6(g: &mut Rng) -> [usize; 1] { return [(g.next() % 3) as usize]; }
+fn made_7(g: &mut Rng) -> Option<char> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some((if g.next() % 2 == 0 then 'a' else 'b'));
+}
+fn made_8(g: &mut Rng) -> Option<u32> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some((g.next() % 3) as% u32);
+}
+fn made_10(g: &mut Rng) -> [char; 1] { return [(if g.next() % 2 == 0 then 'a' else 'b')]; }
+fn made_9(g: &mut Rng) -> Option<[char; 1]> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(made_10(g));
+}
+fn made_11(g: &mut Rng) -> [u16; 2] { return [(g.next() % 3) as% u16, (g.next() % 3) as% u16]; }
+fn made_12(g: &mut Rng) -> [u32; 1] { return [(g.next() % 3) as% u32]; }
+fn made_13(g: &mut Rng) -> Option<u16> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some((g.next() % 3) as% u16);
+}
+fn made_14(g: &mut Rng) -> Option<Option<u32>> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(made_8(g));
+}
+fn made_15(g: &mut Rng) -> Option<usize> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some((g.next() % 3) as usize);
+}
+fn made_16(g: &mut Rng) -> [i64; 3] { return [((g.next() % 3) as% i64) - 1, ((g.next() % 3) as% i64) - 1, ((g.next() % 3) as% i64) - 1]; }
+fn made_17(g: &mut Rng) -> [Option<u16>; 3] { return [made_13(g), made_13(g), made_13(g)]; }
+fn made_19(g: &mut Rng) -> Option<u8> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some((g.next() % 3) as% u8);
+}
+fn made_18(g: &mut Rng) -> Option<Option<u8>> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(made_19(g));
+}
+fn made_20(g: &mut Rng) -> Option<bool> {
+    if g.next() % 3 == 0 { return Option.None; }
+    return Option.Some(g.next() % 2 == 0);
+}
+
+struct D0 { f0: char, f1: i8 }
+impl cmp.Eq for D0 {}
+impl cmp.Ord for D0 {}
+impl hash.Hash for D0 {}
+impl clone.Clone for D0 {}
+struct H0 { f0: char, f1: i8 }
+impl cmp.Eq for H0 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1); } }
+impl cmp.Ord for H0 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H0 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+    }
+}
+impl clone.Clone for H0 { fn clone(&self) -> Self { return H0.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1) }; } }
+fn new_d0(g: &mut Rng) -> D0 { return D0.{ f0: (if g.next() % 2 == 0 then 'a' else 'b'), f1: ((g.next() % 3) as% i8) - 1 }; }
+fn new_h0(g: &mut Rng) -> H0 { return H0.{ f0: (if g.next() % 2 == 0 then 'a' else 'b'), f1: ((g.next() % 3) as% i8) - 1 }; }
+
+enum D1 { V0, V1(u32) }
+impl cmp.Eq for D1 {}
+impl cmp.Ord for D1 {}
+impl hash.Hash for D1 {}
+impl clone.Clone for D1 {}
+enum H1 { V0, V1(u32) }
+fn rank_h1(x: &H1) -> u32 { return match x { H1.V0 => 0, H1.V1(_) => 1 }; }
+impl cmp.Ord for H1 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h1(self), &rank_h1(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H1.V1(a0) => {
+                match y {
+                    H1.V1(b0) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H1 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H1 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h1(self));
+        match self {
+            H1.V1(a0) => { hash.Hash.hash(a0, h); }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H1 { fn clone(&self) -> Self { return match self { H1.V0 => H1.V0, H1.V1(a0) => H1.V1(clone_of(a0)) }; } }
+fn new_d1(g: &mut Rng) -> D1 {
+    let k = g.next() % 2;
+    if k == 0 { return D1.V0; }
+    return D1.V1((g.next() % 3) as% u32);
+}
+fn new_h1(g: &mut Rng) -> H1 {
+    let k = g.next() % 2;
+    if k == 0 { return H1.V0; }
+    return H1.V1((g.next() % 3) as% u32);
+}
+
+struct D2 { f0: Option<[i16; 1]>, f1: i8, f2: i8 }
+impl cmp.Eq for D2 {}
+impl cmp.Ord for D2 {}
+impl hash.Hash for D2 {}
+impl clone.Clone for D2 {}
+struct H2 { f0: Option<[i16; 1]>, f1: i8, f2: i8 }
+impl cmp.Eq for H2 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1) && cmp.Eq.eq(&self.f2, &y.f2); } }
+impl cmp.Ord for H2 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        let c2 = cmp.Ord.cmp(&self.f2, &y.f2);
+        if !c2.is_eq() { return c2; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H2 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+        hash.Hash.hash(&self.f2, h);
+    }
+}
+impl clone.Clone for H2 { fn clone(&self) -> Self { return H2.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1), f2: clone_of(&self.f2) }; } }
+fn new_d2(g: &mut Rng) -> D2 { return D2.{ f0: made_1(g), f1: ((g.next() % 3) as% i8) - 1, f2: ((g.next() % 3) as% i8) - 1 }; }
+fn new_h2(g: &mut Rng) -> H2 { return H2.{ f0: made_1(g), f1: ((g.next() % 3) as% i8) - 1, f2: ((g.next() % 3) as% i8) - 1 }; }
+
+enum D3 { V0, V1 { f0: Option<u64>, f1: [u8; 1] }, V2, V3 }
+impl cmp.Eq for D3 {}
+impl cmp.Ord for D3 {}
+impl hash.Hash for D3 {}
+impl clone.Clone for D3 {}
+enum H3 { V0, V1 { f0: Option<u64>, f1: [u8; 1] }, V2, V3 }
+fn rank_h3(x: &H3) -> u32 { return match x { H3.V0 => 0, H3.V1.{ f0: _, f1: _ } => 1, H3.V2 => 2, H3.V3 => 3 }; }
+impl cmp.Ord for H3 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h3(self), &rank_h3(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H3.V1.{ f0: a0, f1: a1 } => {
+                match y {
+                    H3.V1.{ f0: b0, f1: b1 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H3 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H3 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h3(self));
+        match self {
+            H3.V1.{ f0: a0, f1: a1 } => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+            }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H3 { fn clone(&self) -> Self { return match self { H3.V0 => H3.V0, H3.V1.{ f0: a0, f1: a1 } => H3.V1.{ f0: clone_of(a0), f1: clone_of(a1) }, H3.V2 => H3.V2, H3.V3 => H3.V3 }; } }
+fn new_d3(g: &mut Rng) -> D3 {
+    let k = g.next() % 4;
+    if k == 0 { return D3.V0; }
+    if k == 1 { return D3.V1.{ f0: made_3(g), f1: made_4(g) }; }
+    if k == 2 { return D3.V2; }
+    return D3.V3;
+}
+fn new_h3(g: &mut Rng) -> H3 {
+    let k = g.next() % 4;
+    if k == 0 { return H3.V0; }
+    if k == 1 { return H3.V1.{ f0: made_3(g), f1: made_4(g) }; }
+    if k == 2 { return H3.V2; }
+    return H3.V3;
+}
+
+struct D4 { f0: string.String, f1: u32, f2: [u8; 2] }
+impl cmp.Eq for D4 {}
+impl cmp.Ord for D4 {}
+impl hash.Hash for D4 {}
+impl clone.Clone for D4 {}
+struct H4 { f0: string.String, f1: u32, f2: [u8; 2] }
+impl cmp.Eq for H4 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1) && cmp.Eq.eq(&self.f2, &y.f2); } }
+impl cmp.Ord for H4 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        let c2 = cmp.Ord.cmp(&self.f2, &y.f2);
+        if !c2.is_eq() { return c2; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H4 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+        hash.Hash.hash(&self.f2, h);
+    }
+}
+impl clone.Clone for H4 { fn clone(&self) -> Self { return H4.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1), f2: clone_of(&self.f2) }; } }
+fn new_d4(g: &mut Rng) -> D4 { return D4.{ f0: g.word(), f1: (g.next() % 3) as% u32, f2: made_5(g) }; }
+fn new_h4(g: &mut Rng) -> H4 { return H4.{ f0: g.word(), f1: (g.next() % 3) as% u32, f2: made_5(g) }; }
+
+enum D5 { V0, V1 }
+impl cmp.Eq for D5 {}
+impl cmp.Ord for D5 {}
+impl hash.Hash for D5 {}
+impl clone.Clone for D5 {}
+enum H5 { V0, V1 }
+fn rank_h5(x: &H5) -> u32 { return match x { H5.V0 => 0, H5.V1 => 1 }; }
+impl cmp.Ord for H5 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h5(self), &rank_h5(y));
+        if !r.is_eq() { return r; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H5 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H5 { fn hash(&self, h: &mut hash.Hasher) { h.write_u32(rank_h5(self)); } }
+impl clone.Clone for H5 { fn clone(&self) -> Self { return match self { H5.V0 => H5.V0, H5.V1 => H5.V1 }; } }
+fn new_d5(g: &mut Rng) -> D5 {
+    let k = g.next() % 2;
+    if k == 0 { return D5.V0; }
+    return D5.V1;
+}
+fn new_h5(g: &mut Rng) -> H5 {
+    let k = g.next() % 2;
+    if k == 0 { return H5.V0; }
+    return H5.V1;
+}
+
+struct D6 { f0: [usize; 1] }
+impl cmp.Eq for D6 {}
+impl cmp.Ord for D6 {}
+impl hash.Hash for D6 {}
+impl clone.Clone for D6 {}
+struct H6 { f0: [usize; 1] }
+impl cmp.Eq for H6 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0); } }
+impl cmp.Ord for H6 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H6 { fn hash(&self, h: &mut hash.Hasher) { hash.Hash.hash(&self.f0, h); } }
+impl clone.Clone for H6 { fn clone(&self) -> Self { return H6.{ f0: clone_of(&self.f0) }; } }
+fn new_d6(g: &mut Rng) -> D6 { return D6.{ f0: made_6(g) }; }
+fn new_h6(g: &mut Rng) -> H6 { return H6.{ f0: made_6(g) }; }
+
+enum D7 { V0 { f0: Option<char>, f1: i64, f2: Option<u32> }, V1(string.String, bool, Option<u64>), V2 }
+impl cmp.Eq for D7 {}
+impl cmp.Ord for D7 {}
+impl hash.Hash for D7 {}
+impl clone.Clone for D7 {}
+enum H7 { V0 { f0: Option<char>, f1: i64, f2: Option<u32> }, V1(string.String, bool, Option<u64>), V2 }
+fn rank_h7(x: &H7) -> u32 { return match x { H7.V0.{ f0: _, f1: _, f2: _ } => 0, H7.V1(_, _, _) => 1, H7.V2 => 2 }; }
+impl cmp.Ord for H7 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h7(self), &rank_h7(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H7.V0.{ f0: a0, f1: a1, f2: a2 } => {
+                match y {
+                    H7.V0.{ f0: b0, f1: b1, f2: b2 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                        let c2 = cmp.Ord.cmp(a2, b2);
+                        if !c2.is_eq() { return c2; }
+                    }
+                    _ => {}
+                }
+            }
+            H7.V1(a0, a1, a2) => {
+                match y {
+                    H7.V1(b0, b1, b2) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                        let c2 = cmp.Ord.cmp(a2, b2);
+                        if !c2.is_eq() { return c2; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H7 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H7 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h7(self));
+        match self {
+            H7.V0.{ f0: a0, f1: a1, f2: a2 } => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+                hash.Hash.hash(a2, h);
+            }
+            H7.V1(a0, a1, a2) => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+                hash.Hash.hash(a2, h);
+            }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H7 { fn clone(&self) -> Self { return match self { H7.V0.{ f0: a0, f1: a1, f2: a2 } => H7.V0.{ f0: clone_of(a0), f1: clone_of(a1), f2: clone_of(a2) }, H7.V1(a0, a1, a2) => H7.V1(clone_of(a0), clone_of(a1), clone_of(a2)), H7.V2 => H7.V2 }; } }
+fn new_d7(g: &mut Rng) -> D7 {
+    let k = g.next() % 3;
+    if k == 0 { return D7.V0.{ f0: made_7(g), f1: ((g.next() % 3) as% i64) - 1, f2: made_8(g) }; }
+    if k == 1 { return D7.V1(g.word(), g.next() % 2 == 0, made_3(g)); }
+    return D7.V2;
+}
+fn new_h7(g: &mut Rng) -> H7 {
+    let k = g.next() % 3;
+    if k == 0 { return H7.V0.{ f0: made_7(g), f1: ((g.next() % 3) as% i64) - 1, f2: made_8(g) }; }
+    if k == 1 { return H7.V1(g.word(), g.next() % 2 == 0, made_3(g)); }
+    return H7.V2;
+}
+
+struct D8 { f0: [i16; 1] }
+impl cmp.Eq for D8 {}
+impl cmp.Ord for D8 {}
+impl hash.Hash for D8 {}
+impl clone.Clone for D8 {}
+struct H8 { f0: [i16; 1] }
+impl cmp.Eq for H8 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0); } }
+impl cmp.Ord for H8 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H8 { fn hash(&self, h: &mut hash.Hasher) { hash.Hash.hash(&self.f0, h); } }
+impl clone.Clone for H8 { fn clone(&self) -> Self { return H8.{ f0: clone_of(&self.f0) }; } }
+fn new_d8(g: &mut Rng) -> D8 { return D8.{ f0: made_2(g) }; }
+fn new_h8(g: &mut Rng) -> H8 { return H8.{ f0: made_2(g) }; }
+
+enum D9 { V0, V1(char) }
+impl cmp.Eq for D9 {}
+impl cmp.Ord for D9 {}
+impl hash.Hash for D9 {}
+impl clone.Clone for D9 {}
+enum H9 { V0, V1(char) }
+fn rank_h9(x: &H9) -> u32 { return match x { H9.V0 => 0, H9.V1(_) => 1 }; }
+impl cmp.Ord for H9 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h9(self), &rank_h9(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H9.V1(a0) => {
+                match y {
+                    H9.V1(b0) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H9 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H9 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h9(self));
+        match self {
+            H9.V1(a0) => { hash.Hash.hash(a0, h); }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H9 { fn clone(&self) -> Self { return match self { H9.V0 => H9.V0, H9.V1(a0) => H9.V1(clone_of(a0)) }; } }
+fn new_d9(g: &mut Rng) -> D9 {
+    let k = g.next() % 2;
+    if k == 0 { return D9.V0; }
+    return D9.V1((if g.next() % 2 == 0 then 'a' else 'b'));
+}
+fn new_h9(g: &mut Rng) -> H9 {
+    let k = g.next() % 2;
+    if k == 0 { return H9.V0; }
+    return H9.V1((if g.next() % 2 == 0 then 'a' else 'b'));
+}
+
+struct D10 { f0: Option<[char; 1]>, f1: i32, f2: [u8; 1], f3: [u16; 2] }
+impl cmp.Eq for D10 {}
+impl cmp.Ord for D10 {}
+impl hash.Hash for D10 {}
+impl clone.Clone for D10 {}
+struct H10 { f0: Option<[char; 1]>, f1: i32, f2: [u8; 1], f3: [u16; 2] }
+impl cmp.Eq for H10 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1) && cmp.Eq.eq(&self.f2, &y.f2) && cmp.Eq.eq(&self.f3, &y.f3); } }
+impl cmp.Ord for H10 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        let c2 = cmp.Ord.cmp(&self.f2, &y.f2);
+        if !c2.is_eq() { return c2; }
+        let c3 = cmp.Ord.cmp(&self.f3, &y.f3);
+        if !c3.is_eq() { return c3; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H10 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+        hash.Hash.hash(&self.f2, h);
+        hash.Hash.hash(&self.f3, h);
+    }
+}
+impl clone.Clone for H10 { fn clone(&self) -> Self { return H10.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1), f2: clone_of(&self.f2), f3: clone_of(&self.f3) }; } }
+fn new_d10(g: &mut Rng) -> D10 { return D10.{ f0: made_9(g), f1: ((g.next() % 3) as% i32) - 1, f2: made_4(g), f3: made_11(g) }; }
+fn new_h10(g: &mut Rng) -> H10 { return H10.{ f0: made_9(g), f1: ((g.next() % 3) as% i32) - 1, f2: made_4(g), f3: made_11(g) }; }
+
+enum D11 { V0 { f0: char }, V1, V2 }
+impl cmp.Eq for D11 {}
+impl cmp.Ord for D11 {}
+impl hash.Hash for D11 {}
+impl clone.Clone for D11 {}
+enum H11 { V0 { f0: char }, V1, V2 }
+fn rank_h11(x: &H11) -> u32 { return match x { H11.V0.{ f0: _ } => 0, H11.V1 => 1, H11.V2 => 2 }; }
+impl cmp.Ord for H11 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h11(self), &rank_h11(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H11.V0.{ f0: a0 } => {
+                match y {
+                    H11.V0.{ f0: b0 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H11 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H11 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h11(self));
+        match self {
+            H11.V0.{ f0: a0 } => { hash.Hash.hash(a0, h); }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H11 { fn clone(&self) -> Self { return match self { H11.V0.{ f0: a0 } => H11.V0.{ f0: clone_of(a0) }, H11.V1 => H11.V1, H11.V2 => H11.V2 }; } }
+fn new_d11(g: &mut Rng) -> D11 {
+    let k = g.next() % 3;
+    if k == 0 { return D11.V0.{ f0: (if g.next() % 2 == 0 then 'a' else 'b') }; }
+    if k == 1 { return D11.V1; }
+    return D11.V2;
+}
+fn new_h11(g: &mut Rng) -> H11 {
+    let k = g.next() % 3;
+    if k == 0 { return H11.V0.{ f0: (if g.next() % 2 == 0 then 'a' else 'b') }; }
+    if k == 1 { return H11.V1; }
+    return H11.V2;
+}
+
+struct D12 { f0: [u32; 1], f1: [usize; 1], f2: Option<u16>, f3: Option<u64>, f4: u64 }
+impl cmp.Eq for D12 {}
+impl cmp.Ord for D12 {}
+impl hash.Hash for D12 {}
+impl clone.Clone for D12 {}
+struct H12 { f0: [u32; 1], f1: [usize; 1], f2: Option<u16>, f3: Option<u64>, f4: u64 }
+impl cmp.Eq for H12 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1) && cmp.Eq.eq(&self.f2, &y.f2) && cmp.Eq.eq(&self.f3, &y.f3) && cmp.Eq.eq(&self.f4, &y.f4); } }
+impl cmp.Ord for H12 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        let c2 = cmp.Ord.cmp(&self.f2, &y.f2);
+        if !c2.is_eq() { return c2; }
+        let c3 = cmp.Ord.cmp(&self.f3, &y.f3);
+        if !c3.is_eq() { return c3; }
+        let c4 = cmp.Ord.cmp(&self.f4, &y.f4);
+        if !c4.is_eq() { return c4; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H12 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+        hash.Hash.hash(&self.f2, h);
+        hash.Hash.hash(&self.f3, h);
+        hash.Hash.hash(&self.f4, h);
+    }
+}
+impl clone.Clone for H12 { fn clone(&self) -> Self { return H12.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1), f2: clone_of(&self.f2), f3: clone_of(&self.f3), f4: clone_of(&self.f4) }; } }
+fn new_d12(g: &mut Rng) -> D12 { return D12.{ f0: made_12(g), f1: made_6(g), f2: made_13(g), f3: made_3(g), f4: g.next() % 3 }; }
+fn new_h12(g: &mut Rng) -> H12 { return H12.{ f0: made_12(g), f1: made_6(g), f2: made_13(g), f3: made_3(g), f4: g.next() % 3 }; }
+
+enum D13 { V0(Option<char>), V1 }
+impl cmp.Eq for D13 {}
+impl cmp.Ord for D13 {}
+impl hash.Hash for D13 {}
+impl clone.Clone for D13 {}
+enum H13 { V0(Option<char>), V1 }
+fn rank_h13(x: &H13) -> u32 { return match x { H13.V0(_) => 0, H13.V1 => 1 }; }
+impl cmp.Ord for H13 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h13(self), &rank_h13(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H13.V0(a0) => {
+                match y {
+                    H13.V0(b0) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H13 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H13 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h13(self));
+        match self {
+            H13.V0(a0) => { hash.Hash.hash(a0, h); }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H13 { fn clone(&self) -> Self { return match self { H13.V0(a0) => H13.V0(clone_of(a0)), H13.V1 => H13.V1 }; } }
+fn new_d13(g: &mut Rng) -> D13 {
+    let k = g.next() % 2;
+    if k == 0 { return D13.V0(made_7(g)); }
+    return D13.V1;
+}
+fn new_h13(g: &mut Rng) -> H13 {
+    let k = g.next() % 2;
+    if k == 0 { return H13.V0(made_7(g)); }
+    return H13.V1;
+}
+
+struct D14 { f0: Option<Option<u32>> }
+impl cmp.Eq for D14 {}
+impl cmp.Ord for D14 {}
+impl hash.Hash for D14 {}
+impl clone.Clone for D14 {}
+struct H14 { f0: Option<Option<u32>> }
+impl cmp.Eq for H14 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0); } }
+impl cmp.Ord for H14 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H14 { fn hash(&self, h: &mut hash.Hasher) { hash.Hash.hash(&self.f0, h); } }
+impl clone.Clone for H14 { fn clone(&self) -> Self { return H14.{ f0: clone_of(&self.f0) }; } }
+fn new_d14(g: &mut Rng) -> D14 { return D14.{ f0: made_14(g) }; }
+fn new_h14(g: &mut Rng) -> H14 { return H14.{ f0: made_14(g) }; }
+
+enum D15 { V0 { f0: Option<usize>, f1: i8 }, V1 { f0: char, f1: u8 } }
+impl cmp.Eq for D15 {}
+impl cmp.Ord for D15 {}
+impl hash.Hash for D15 {}
+impl clone.Clone for D15 {}
+enum H15 { V0 { f0: Option<usize>, f1: i8 }, V1 { f0: char, f1: u8 } }
+fn rank_h15(x: &H15) -> u32 { return match x { H15.V0.{ f0: _, f1: _ } => 0, H15.V1.{ f0: _, f1: _ } => 1 }; }
+impl cmp.Ord for H15 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h15(self), &rank_h15(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H15.V0.{ f0: a0, f1: a1 } => {
+                match y {
+                    H15.V0.{ f0: b0, f1: b1 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                    }
+                    _ => {}
+                }
+            }
+            H15.V1.{ f0: a0, f1: a1 } => {
+                match y {
+                    H15.V1.{ f0: b0, f1: b1 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H15 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H15 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h15(self));
+        match self {
+            H15.V0.{ f0: a0, f1: a1 } => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+            }
+            H15.V1.{ f0: a0, f1: a1 } => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+            }
+        }
+    }
+}
+impl clone.Clone for H15 { fn clone(&self) -> Self { return match self { H15.V0.{ f0: a0, f1: a1 } => H15.V0.{ f0: clone_of(a0), f1: clone_of(a1) }, H15.V1.{ f0: a0, f1: a1 } => H15.V1.{ f0: clone_of(a0), f1: clone_of(a1) } }; } }
+fn new_d15(g: &mut Rng) -> D15 {
+    let k = g.next() % 2;
+    if k == 0 { return D15.V0.{ f0: made_15(g), f1: ((g.next() % 3) as% i8) - 1 }; }
+    return D15.V1.{ f0: (if g.next() % 2 == 0 then 'a' else 'b'), f1: (g.next() % 3) as% u8 };
+}
+fn new_h15(g: &mut Rng) -> H15 {
+    let k = g.next() % 2;
+    if k == 0 { return H15.V0.{ f0: made_15(g), f1: ((g.next() % 3) as% i8) - 1 }; }
+    return H15.V1.{ f0: (if g.next() % 2 == 0 then 'a' else 'b'), f1: (g.next() % 3) as% u8 };
+}
+
+struct D16 { f0: i16, f1: string.String, f2: i16 }
+impl cmp.Eq for D16 {}
+impl cmp.Ord for D16 {}
+impl hash.Hash for D16 {}
+impl clone.Clone for D16 {}
+struct H16 { f0: i16, f1: string.String, f2: i16 }
+impl cmp.Eq for H16 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1) && cmp.Eq.eq(&self.f2, &y.f2); } }
+impl cmp.Ord for H16 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        let c2 = cmp.Ord.cmp(&self.f2, &y.f2);
+        if !c2.is_eq() { return c2; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H16 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+        hash.Hash.hash(&self.f2, h);
+    }
+}
+impl clone.Clone for H16 { fn clone(&self) -> Self { return H16.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1), f2: clone_of(&self.f2) }; } }
+fn new_d16(g: &mut Rng) -> D16 { return D16.{ f0: ((g.next() % 3) as% i16) - 1, f1: g.word(), f2: ((g.next() % 3) as% i16) - 1 }; }
+fn new_h16(g: &mut Rng) -> H16 { return H16.{ f0: ((g.next() % 3) as% i16) - 1, f1: g.word(), f2: ((g.next() % 3) as% i16) - 1 }; }
+
+enum D17 { V0, V1 { f0: u8, f1: [i64; 3] }, V2(u32, usize, [u8; 1]), V3 }
+impl cmp.Eq for D17 {}
+impl cmp.Ord for D17 {}
+impl hash.Hash for D17 {}
+impl clone.Clone for D17 {}
+enum H17 { V0, V1 { f0: u8, f1: [i64; 3] }, V2(u32, usize, [u8; 1]), V3 }
+fn rank_h17(x: &H17) -> u32 { return match x { H17.V0 => 0, H17.V1.{ f0: _, f1: _ } => 1, H17.V2(_, _, _) => 2, H17.V3 => 3 }; }
+impl cmp.Ord for H17 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h17(self), &rank_h17(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H17.V1.{ f0: a0, f1: a1 } => {
+                match y {
+                    H17.V1.{ f0: b0, f1: b1 } => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                    }
+                    _ => {}
+                }
+            }
+            H17.V2(a0, a1, a2) => {
+                match y {
+                    H17.V2(b0, b1, b2) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                        let c2 = cmp.Ord.cmp(a2, b2);
+                        if !c2.is_eq() { return c2; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H17 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H17 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h17(self));
+        match self {
+            H17.V1.{ f0: a0, f1: a1 } => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+            }
+            H17.V2(a0, a1, a2) => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+                hash.Hash.hash(a2, h);
+            }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H17 { fn clone(&self) -> Self { return match self { H17.V0 => H17.V0, H17.V1.{ f0: a0, f1: a1 } => H17.V1.{ f0: clone_of(a0), f1: clone_of(a1) }, H17.V2(a0, a1, a2) => H17.V2(clone_of(a0), clone_of(a1), clone_of(a2)), H17.V3 => H17.V3 }; } }
+fn new_d17(g: &mut Rng) -> D17 {
+    let k = g.next() % 4;
+    if k == 0 { return D17.V0; }
+    if k == 1 { return D17.V1.{ f0: (g.next() % 3) as% u8, f1: made_16(g) }; }
+    if k == 2 { return D17.V2((g.next() % 3) as% u32, (g.next() % 3) as usize, made_4(g)); }
+    return D17.V3;
+}
+fn new_h17(g: &mut Rng) -> H17 {
+    let k = g.next() % 4;
+    if k == 0 { return H17.V0; }
+    if k == 1 { return H17.V1.{ f0: (g.next() % 3) as% u8, f1: made_16(g) }; }
+    if k == 2 { return H17.V2((g.next() % 3) as% u32, (g.next() % 3) as usize, made_4(g)); }
+    return H17.V3;
+}
+
+struct D18 { f0: [Option<u16>; 3], f1: usize }
+impl cmp.Eq for D18 {}
+impl cmp.Ord for D18 {}
+impl hash.Hash for D18 {}
+impl clone.Clone for D18 {}
+struct H18 { f0: [Option<u16>; 3], f1: usize }
+impl cmp.Eq for H18 { fn eq(&self, y: &Self) -> bool { return cmp.Eq.eq(&self.f0, &y.f0) && cmp.Eq.eq(&self.f1, &y.f1); } }
+impl cmp.Ord for H18 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let c0 = cmp.Ord.cmp(&self.f0, &y.f0);
+        if !c0.is_eq() { return c0; }
+        let c1 = cmp.Ord.cmp(&self.f1, &y.f1);
+        if !c1.is_eq() { return c1; }
+        return cmp.Ordering.Equal;
+    }
+}
+impl hash.Hash for H18 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        hash.Hash.hash(&self.f0, h);
+        hash.Hash.hash(&self.f1, h);
+    }
+}
+impl clone.Clone for H18 { fn clone(&self) -> Self { return H18.{ f0: clone_of(&self.f0), f1: clone_of(&self.f1) }; } }
+fn new_d18(g: &mut Rng) -> D18 { return D18.{ f0: made_17(g), f1: (g.next() % 3) as usize }; }
+fn new_h18(g: &mut Rng) -> H18 { return H18.{ f0: made_17(g), f1: (g.next() % 3) as usize }; }
+
+enum D19 { V0, V1, V2(Option<Option<u8>>, Option<bool>, Option<u64>), V3 }
+impl cmp.Eq for D19 {}
+impl cmp.Ord for D19 {}
+impl hash.Hash for D19 {}
+impl clone.Clone for D19 {}
+enum H19 { V0, V1, V2(Option<Option<u8>>, Option<bool>, Option<u64>), V3 }
+fn rank_h19(x: &H19) -> u32 { return match x { H19.V0 => 0, H19.V1 => 1, H19.V2(_, _, _) => 2, H19.V3 => 3 }; }
+impl cmp.Ord for H19 {
+    fn cmp(&self, y: &Self) -> cmp.Ordering {
+        let r = cmp.Ord.cmp(&rank_h19(self), &rank_h19(y));
+        if !r.is_eq() { return r; }
+        match self {
+            H19.V2(a0, a1, a2) => {
+                match y {
+                    H19.V2(b0, b1, b2) => {
+                        let c0 = cmp.Ord.cmp(a0, b0);
+                        if !c0.is_eq() { return c0; }
+                        let c1 = cmp.Ord.cmp(a1, b1);
+                        if !c1.is_eq() { return c1; }
+                        let c2 = cmp.Ord.cmp(a2, b2);
+                        if !c2.is_eq() { return c2; }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return cmp.Ordering.Equal;
+    }
+}
+impl cmp.Eq for H19 { fn eq(&self, y: &Self) -> bool { return cmp.Ord.cmp(self, y).is_eq(); } }
+impl hash.Hash for H19 {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(rank_h19(self));
+        match self {
+            H19.V2(a0, a1, a2) => {
+                hash.Hash.hash(a0, h);
+                hash.Hash.hash(a1, h);
+                hash.Hash.hash(a2, h);
+            }
+            _ => {}
+        }
+    }
+}
+impl clone.Clone for H19 { fn clone(&self) -> Self { return match self { H19.V0 => H19.V0, H19.V1 => H19.V1, H19.V2(a0, a1, a2) => H19.V2(clone_of(a0), clone_of(a1), clone_of(a2)), H19.V3 => H19.V3 }; } }
+fn new_d19(g: &mut Rng) -> D19 {
+    let k = g.next() % 4;
+    if k == 0 { return D19.V0; }
+    if k == 1 { return D19.V1; }
+    if k == 2 { return D19.V2(made_18(g), made_20(g), made_3(g)); }
+    return D19.V3;
+}
+fn new_h19(g: &mut Rng) -> H19 {
+    let k = g.next() % 4;
+    if k == 0 { return H19.V0; }
+    if k == 1 { return H19.V1; }
+    if k == 2 { return H19.V2(made_18(g), made_20(g), made_3(g)); }
+    return H19.V3;
+}
+
+fn main() {
+    let mut s = Seen.{ equal: 0, less: 0, wrong: 0 };
+    same(&mut s, 1, new_d0, new_h0);
+    same(&mut s, 8, new_d1, new_h1);
+    same(&mut s, 15, new_d2, new_h2);
+    same(&mut s, 22, new_d3, new_h3);
+    same(&mut s, 29, new_d4, new_h4);
+    same(&mut s, 36, new_d5, new_h5);
+    same(&mut s, 43, new_d6, new_h6);
+    same(&mut s, 50, new_d7, new_h7);
+    same(&mut s, 57, new_d8, new_h8);
+    same(&mut s, 64, new_d9, new_h9);
+    same(&mut s, 71, new_d10, new_h10);
+    same(&mut s, 78, new_d11, new_h11);
+    same(&mut s, 85, new_d12, new_h12);
+    same(&mut s, 92, new_d13, new_h13);
+    same(&mut s, 99, new_d14, new_h14);
+    same(&mut s, 106, new_d15, new_h15);
+    same(&mut s, 113, new_d16, new_h16);
+    same(&mut s, 120, new_d17, new_h17);
+    same(&mut s, 127, new_d18, new_h18);
+    same(&mut s, 134, new_d19, new_h19);
+    io.print(f"wrong {s.wrong}\n");
+    let both = s.equal > 300 && s.less > 1000;
+    io.print(f"equal and less seen {both}\n");
+}

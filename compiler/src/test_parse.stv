@@ -124,10 +124,44 @@ test fn operands() {
         "x >> y >= z",
         "true && false || self",
         "Self.new(-1, 'c', \"s\", f\"{x}\", 1.5)",
+        "Self.new(b'c', b\"s\", b + b'\\'')",
+        "match x { b'a'..=b'z' => b\"l\", b\"\" | b'\"' => b, }",
     ];
-    for i in 0usize..25 { debug.assert(p.expr(good[i]), good[i]); }
-    let bad = ["a..", "x +", "x + * +", "a < b < c", "x..y..z", "1 + if a then b else c", "x as u8 < y", "x as w.T<u8 y", "x ? y", "(a, , b)", "S { a: 1 }", "x.", "& mut", "f(a b)", "[a; b; c]", "x ::", "match x { 1 }", "- ", "x &&", "a.b::<", "x as as", "!"];
-    for i in 0usize..22 { debug.assert(!p.expr(bad[i]), bad[i]); }
+    for i in 0usize..27 { debug.assert(p.expr(good[i]), good[i]); }
+    let bad = ["a..", "x +", "x + * +", "a < b < c", "x..y..z", "1 + if a then b else c", "x as u8 < y", "x as w.T<u8 y", "x ? y", "(a, , b)", "S { a: 1 }", "x.", "& mut", "f(a b)", "[a; b; c]", "x ::", "match x { 1 }", "- ", "x &&", "a.b::<", "x as as", "!", "b 'a'", "b'a' b", "b\"a\" \"b\""];
+    for i in 0usize..25 { debug.assert(!p.expr(bad[i]), bad[i]); }
+}
+
+const FORMS: &str = "const A: u8 = b'a';\nconst Q: [u8; 4] = [b'\\'', b'\"', b'\\\\', b'\\xff'];\nstatic S: &[u8] = b\"a\\\"b\\x00'\";\nconst N: u8 = Color.Blue as u8;\nenum Color { Red, Green, Blue }\nstruct Buf { at: [u8; b'\\x10' as usize] }\nimpl Color { fn code(&self) -> u32 { return *self as u8 as u32; } }\nfn class(c: u8) -> bool { return match c { b'0'..=b'9' | b'_' => true, b'a' => c == b'a', _ => false, }; }\nfn verb(s: &[u8]) -> u32 { match s { b\"GET\" | b\"PUT\" => { return b\"x\".len() as% u32; } b\"\" => { return 1; } _ => { return 0; } } }\nfn names(b: u8, b1: u8) -> u8 { return b + b1 + b'b' - b'a'; }\nimpl Eq for Color {}\nfn main() { names(b'a', b\"ab\"[1]); }\n";
+
+test fn an_item_parses_alone_as_it_does_in_its_file() {
+    let mut p = front();
+    let mut srcs = vec.Vec::<vec.Vec<u8>>.new();
+    srcs.push(test_items.bytes_of(FORMS));
+    let whole = p.check(srcs.as_slice(), true);
+    let set = test_items.set_of(srcs.as_slice());
+    let mut t = lex.Tokens.new();
+    p.lx.lex_file(set.file(0), &mut t);
+    let cut = items.build(&p.lx, &set, &t);
+    debug.assert(whole.items() == 12 && cut.len() == 12, "every item of the file");
+    for i in 0..whole.items() {
+        debug.assert(whole.ok(i), "the item parses");
+        let (n0, n1) = (whole.item_node.as_slice()[i] as usize, whole.item_node.as_slice()[i + 1] as usize);
+        let t0 = whole.tok.as_slice()[n1 - 1] as usize;
+        let t1 = whole.tok_end.as_slice()[n1 - 1] as usize;
+        let lo = t.start.as_slice()[t0] as usize;
+        let hi = t.start.as_slice()[t1] as usize;
+        let mut one = vec.Vec::<vec.Vec<u8>>.new();
+        one.push(vec.Vec::<u8>.from_slice(&set.file(0)[lo..hi]));
+        let alone = p.check(one.as_slice(), false);
+        debug.assert(alone.items() == 1 && alone.ok(0) && alone.nodes() == n1 - n0, "alone it is one item with as many nodes");
+        for v in 0..n1 - n0 {
+            let w = n0 + v;
+            debug.assert(alone.kind.as_slice()[v] == whole.kind.as_slice()[w] && alone.size.as_slice()[v] == whole.size.as_slice()[w] && alone.parent.as_slice()[v] == whole.parent.as_slice()[w], "the same tree");
+            debug.assert(alone.tok.as_slice()[v] as usize + t0 == whole.tok.as_slice()[w] as usize && alone.tok_end.as_slice()[v] as usize + t0 == whole.tok_end.as_slice()[w] as usize, "over the same tokens");
+            debug.assert(alone.kids.row(v).eq(whole.kids.row(w)), "with the same children");
+        }
+    }
 }
 
 const LONG: &str = "pub unsafe(\"why\") fn f<T: a.B, const N: usize>(self, x: &mut [T; N]) -> Option<vec.Vec<T>> needs(avx2) requires(x.len() > 0 && N < 4) { let mut a: u32 = (x[0] as? w.C<w.D<u8>>).y * -2 + g(1, z.0)?.h::<4>() || !b && c & d == e | f ^ h << 1; if a >= 1 { return a..=b; } else if q { loop { break; } } while i +% 1 < n { i += 1; } for v: u8x16 in xs { } tail masked (v, m) { } match k { S.A(p, _) | S.B.{ q, r: 1 } if t => { } _ => { } } x.y = fn(a: u8) { }; scope { spawn { } } unsafe(\"r\") { *p = S::<u8>.{ a: [0; 2], b: (1, 2,) }; } let S.{ a } = s else { return; }; }";
@@ -161,7 +195,7 @@ test fn an_error_after_every_prefix() {
 }
 
 test fn random_token_strings() {
-    let words = ["x", "y", "1", "(", ")", "[", "]", "+", "-", "*", "&", "&&", "|", "||", "<", ">", ">>", ">=", ">>=", "as", "u8", ".", "..", "::<", ",", "!", "if", "then", "else", "?", "\"s\"", "unsafe", "mut", "fn", "->", "=="];
+    let words = ["x", "y", "1", "b'a'", "b\"s\"", "b", "(", ")", "[", "]", "+", "-", "*", "&", "&&", "|", "||", "<", ">", ">>", ">=", ">>=", "as", "u8", ".", "..", "::<", ",", "!", "if", "then", "else", "?", "\"s\"", "unsafe", "mut", "fn", "->", "=="];
     let mut p = front();
     let mut srcs = vec.Vec::<vec.Vec<u8>>.new();
     for k in 0..4000usize {

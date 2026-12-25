@@ -1,0 +1,28 @@
+//~ CHECK-ONLY
+import std.vec;
+
+struct S { n: u32, a: str } //~ ERROR E0221
+struct T { a: [u8], b: S } //~ ERROR E0221
+enum E {
+    A(str), //~ ERROR E0221
+    B { x: [u8] }, //~ ERROR E0221
+    C(u32),
+}
+struct Nested { t: (u8, (str, u8)) } //~ ERROR E0221
+view struct V { a: &str, b: str } //~ ERROR E0221
+struct Wrap<T> { v: T }
+struct Deep<T> { w: Wrap<T> }
+struct Far<T> { p: *const T, v: vec.Vec<T> }
+struct Uses { a: Wrap<str>, b: Far<str> } //~ ERROR E0221
+
+type Pair = (u8, str); //~ ERROR E0221
+type Text = str;
+type With<T> = (u8, T);
+
+static TEXT: str = "abc"; //~ ERROR E0221
+const BYTES: [u8] = [1, 2]; //~ ERROR E0221
+
+fn f(a: &Deep<str>, b: &Far<[u8]>) {} //~ ERROR E0221
+fn g(a: Text, b: &Text) {} //~ ERROR E0221
+fn h(a: &With<str>) {} //~ ERROR E0221
+fn main() {}

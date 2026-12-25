@@ -1,0 +1,32 @@
+//~ STDOUT const_run_count.stdout
+//~ EXIT 0
+import std.io;
+
+fn one_more(n: usize) -> usize { return n + 1; }
+fn twice(n: usize) -> usize { return n * 2; }
+
+fn lengths() -> usize without(trap) {
+    let inner = fn(i: usize) -> usize { return [0u8; one_more(3)].len() ^ i; };
+    return inner(1) ^ [[0u16; twice(2)]; one_more(one_more(1))].len();
+}
+
+fn arm<const N: usize>(x: usize) -> usize {
+    if N == 3 { return [0u8; twice(4)].len(); }
+    return one_more(x);
+}
+
+fn main() {
+    let kept = [7u8; one_more(4)];
+    scope {
+        spawn {
+            let n = [1u8; twice(3)].len();
+            io.print(f"{n}\n");
+        }
+    }
+    let a = lengths();
+    let b = kept.len();
+    let c = arm::<3>(1);
+    let d = arm::<4>(1);
+    let e = one_more(9);
+    io.print(f"{a} {b} {c} {d} {e}\n");
+}

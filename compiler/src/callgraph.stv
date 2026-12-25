@@ -2452,6 +2452,9 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, r
             g.exit.as_mut_slice()[o as usize] = true;
         }
     }
+    for i in 0..st.marks.arrays.len() {
+        st.ranges.kill_count(tree, x.t, n, base, st.marks.arrays.as_slice()[i] as usize);
+    }
     for i in 0..st.marks.ifs.len() {
         let r = st.marks.ifs.as_slice()[i] as usize;
         let decide = x.whole_builtins || st.ix.current().len() > 0;

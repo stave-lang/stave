@@ -1,0 +1,27 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+import std.hash;
+import std.idx;
+import std.vec;
+
+struct Node { next: idx.Id<Node>, v: u32 }
+impl cmp.Eq for Node {}
+impl cmp.Ord for Node {}
+impl hash.Hash for Node {}
+impl clone.Clone for Node {}
+
+struct Kids { v: vec.Vec<Tree> }
+impl cmp.Eq for Kids {
+    fn eq(&self, other: &Self) -> bool {
+        if self.v.len() != other.v.len() { return false; }
+        for i in 0..self.v.len() {
+            if !self.v[i].eq(&other.v[i]) { return false; }
+        }
+        return true;
+    }
+}
+struct Tree { n: u32, kids: Kids }
+impl cmp.Eq for Tree {} //~ ERROR E0222
+
+fn main() {}

@@ -1,0 +1,63 @@
+//~ CHECK-ONLY
+
+unsafe("the C library of the test") extern "C" { fn out(n: u32) -> u32; }
+
+dispatch fn chosen(n: u32) -> u32 { _ => plain, }
+
+fn plain(n: u32) -> u32 { return n; }
+
+fn pointer(p: *const u8) -> u32 { return 1; }
+
+fn points(n: u32) -> u32 { return pointer(&n as *const u32 as *const u8); }
+
+fn tuple_local(n: u32) -> u32 {
+    let t = (n, 1u32);
+    return n;
+}
+
+fn tuple_result(n: u32) -> (u32, u32) { return (n, n); }
+
+fn vector_local(n: u32) -> u32 {
+    let v: u32x4 = u32x4.splat(n);
+    return n;
+}
+
+fn vector_param(v: u32x4) -> u32 { return 1; }
+
+fn perhaps(n: u32) -> Option<u32> { return Option.Some(n); }
+
+fn asks(n: u32) -> Option<u32> {
+    let x = perhaps(n)?;
+    return Option.Some(x);
+}
+
+fn words(n: u32) -> u32 {
+    let s = f"{n}";
+    return n;
+}
+
+fn threads(n: u32) -> u32 {
+    scope { spawn { let m = plain(n); } }
+    return n;
+}
+
+fn untyped(n: u32) -> u32 {
+    let d = needs_drop::<u32>();
+    return n;
+}
+
+const A: u32 = tuple_local(1); //~ ERROR E0904
+const B: u32 = tuple_result(1).0; //~ ERROR E0904
+const C: u32 = vector_local(1); //~ ERROR E0904
+const D: u32 = vector_param(u32x4.splat(1)); //~ ERROR E0904
+const E: u32 = words(1); //~ ERROR E0904
+const F: u32 = points(1); //~ ERROR E0904
+const G: u32 = threads(1); //~ ERROR E0904
+const H: u32 = untyped(1); //~ ERROR E0904
+const I: u32 = chosen(1); //~ ERROR E0904
+const J: bool = asks(1).is_some(); //~ ERROR E0904
+const K: u32 = out(1);
+//~^ ERROR E0904
+//~^^ ERROR E0803
+
+fn main() {}

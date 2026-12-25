@@ -1230,6 +1230,20 @@ v3 = { class = "N", recipe = "vmovdqu" }
 v4 = { class = "N", recipe = "vmovdqu64" }
 
 [[op]]
+op = "vec.load_ptr"
+ty = ["any"]
+v2 = { class = "N", recipe = "movdqu" }
+v3 = { class = "N", recipe = "vmovdqu" }
+v4 = { class = "N", recipe = "vmovdqu64" }
+
+[[op]]
+op = "vec.store_ptr"
+ty = ["any"]
+v2 = { class = "N", recipe = "movdqu" }
+v3 = { class = "N", recipe = "vmovdqu" }
+v4 = { class = "N", recipe = "vmovdqu64" }
+
+[[op]]
 op = "vec.load_aligned"
 ty = ["any"]
 v2 = { class = "N", recipe = "movdqu" }
@@ -1720,6 +1734,105 @@ ty = ["any64"]
 v2 = { class = "N", recipe = "pshufb", note = "a byte shuffle with a constant control" }
 v3 = { class = "N", recipe = "vpermd", note = "one cross-lane instruction, on pairs of dword indices" }
 v4 = { class = "N", recipe = "vpermi2q" }
+
+[[op]]
+op = "vec.zip_lo"
+ty = ["any8", "any16"]
+v2 = { class = "M", recipe = "movq x4; punpcklqdq; pshufb", note = "the low halves joined, then a byte shuffle with a constant control" }
+v3 = { class = "M", recipe = "vinserti128; vpermq; vpshufb", note = "128 bits: as v2" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2q; vpshufb", note = "16-bit lanes: vpermi2w for the last two" }
+
+[[op]]
+op = "vec.zip_lo"
+ty = ["any32"]
+v2 = { class = "M", recipe = "movq x4; punpcklqdq; pshufd" }
+v3 = { class = "M", recipe = "vmovq x4; vpunpcklqdq; vpshufd", note = "the worst width, 128 bits; 256 bits: vinserti128; vpermd" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2d" }
+
+[[op]]
+op = "vec.zip_lo"
+ty = ["any64"]
+v2 = { class = "M", recipe = "movq x4; punpcklqdq" }
+v3 = { class = "M", recipe = "vmovq x4; vpunpcklqdq", note = "the worst width, 128 bits; 256 bits: vinserti128; vpermq (vpermpd on f64 lanes)" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2q" }
+
+[[op]]
+op = "vec.zip_hi"
+ty = ["any8", "any16"]
+v2 = { class = "M", recipe = "psrldq x2; punpcklqdq; pshufb", note = "the high halves joined, then a byte shuffle with a constant control" }
+v3 = { class = "M", recipe = "vextracti128 x2; vinserti128; vpermq; vpshufb" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2q; vpshufb", note = "16-bit lanes: vpermi2w for the last two" }
+
+[[op]]
+op = "vec.zip_hi"
+ty = ["any32"]
+v2 = { class = "M", recipe = "psrldq x2; punpcklqdq; pshufd" }
+v3 = { class = "M", recipe = "vextracti128 x2; vinserti128; vpermd" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2d" }
+
+[[op]]
+op = "vec.zip_hi"
+ty = ["any64"]
+v2 = { class = "M", recipe = "psrldq x2; punpcklqdq" }
+v3 = { class = "M", recipe = "vextracti128 x2; vinserti128; vpermq", note = "vpermpd on f64 lanes" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vinserti64x4; vpermi2q" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any8"]
+v2 = { class = "M", recipe = "pand x2; packuswb", note = "a truncating narrow of lanes twice as wide" }
+v3 = { class = "M", recipe = "vpand x2; vpackuswb; vpermq" }
+v4 = { class = "M", recipe = "vpmovwb x2; vinserti64x4" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any16"]
+v2 = { class = "M", recipe = "pand x2; packusdw" }
+v3 = { class = "M", recipe = "vpand x2; vpackusdw; vpermq" }
+v4 = { class = "N", recipe = "vpermt2w" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any32"]
+v2 = { class = "N", recipe = "shufps" }
+v3 = { class = "N", recipe = "vshufps; vpermq" }
+v4 = { class = "N", recipe = "vpermt2d" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any64"]
+v2 = { class = "M", recipe = "movq x4; punpcklqdq" }
+v3 = { class = "M", recipe = "vpermq x2; vinserti128", note = "vpermpd on f64 lanes" }
+v4 = { class = "M", recipe = "vpermi2q x2; vextracti64x4 x2; vinserti64x4" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any8", "any16", "any32"]
+form = "narrow"
+v2 = { class = "M", recipe = "movd x2; mov x4; movq; pshufb; movq; mov x4; movd", note = "32-bit vectors: the halves are joined and split in the frame; 64 bits: movq x4; punpcklqdq; pshufb" }
+v3 = { class = "M", recipe = "vmovd x2; mov x4; vmovq; vpshufb; vmovq; mov x4; vmovd" }
+v4 = { class = "M", recipe = "vmovd x2; mov x4; vmovq; vpermi2w; vmovq; mov x4; vmovd" }
+
+[[op]]
+op = "vec.unzip_odd"
+ty = ["any8", "any16"]
+v2 = { class = "M", recipe = "pshufb x2; punpcklqdq" }
+v3 = { class = "M", recipe = "vpshufb x2; vpermq x2; vinserti128" }
+v4 = { class = "M", recipe = "vpshufb x2; vpermi2q x2; vextracti64x4 x2; vinserti64x4", note = "16-bit lanes: vpermi2w for the shuffle and the permute" }
+
+[[op]]
+op = "vec.unzip_odd"
+ty = ["any32"]
+v2 = { class = "M", recipe = "pshufd x2; punpcklqdq" }
+v3 = { class = "M", recipe = "vpermd x2; vinserti128" }
+v4 = { class = "M", recipe = "vpermi2d x2; vextracti64x4 x2; vinserti64x4" }
+
+[[op]]
+op = "vec.unzip_odd"
+ty = ["any64"]
+v2 = { class = "M", recipe = "psrldq x2; punpcklqdq" }
+v3 = { class = "M", recipe = "vpermq x2; vinserti128", note = "vpermpd on f64 lanes" }
+v4 = { class = "M", recipe = "vpermi2q x2; vextracti64x4 x2; vinserti64x4" }
 
 [[op]]
 op = "vec.lookup"
@@ -2258,6 +2371,27 @@ ty = ["u64"]
 v2 = { class = "M", recipe = "pxor x2; pcmpgtq; pxor; pand; pxor x3; pcmpgtq; pxor; pand; pxor; shufps", note = "no 64-bit pack below AVX-512: each operand is clamped with xor, xor, compare, xor, and, xor, then shufps picks the low halves" }
 v3 = { class = "M", recipe = "vpxor x2; vpcmpgtq; vpxor; vpand; vpxor x3; vpcmpgtq; vpxor; vpand; vpxor; vshufps; vpermq", note = "no 64-bit pack below AVX-512: each operand is clamped with xor, xor, compare, xor, and, xor, then shufps picks the low halves" }
 v4 = { class = "M", recipe = "vpmovusqd x2; vinserti64x4" }
+
+[[op]]
+op = "vec.narrow_sat_unsigned"
+ty = ["i16"]
+v2 = { class = "M", recipe = "pmaxsw x2; pminuw x2; packuswb", note = "the maximum with 0, then the unsigned saturating narrow; the key is the source lane type" }
+v3 = { class = "M", recipe = "vpmaxsw x2; vpminuw x2; vpackuswb; vpermq" }
+v4 = { class = "M", recipe = "vpmaxsw x2; vpmovuswb x2; vinserti64x4" }
+
+[[op]]
+op = "vec.narrow_sat_unsigned"
+ty = ["i32"]
+v2 = { class = "M", recipe = "pmaxsd x2; pminud x2; packusdw" }
+v3 = { class = "M", recipe = "vpmaxsd x2; vpminud x2; vpackusdw; vpermq" }
+v4 = { class = "M", recipe = "vpmaxsd x2; vpmovusdw x2; vinserti64x4" }
+
+[[op]]
+op = "vec.narrow_sat_unsigned"
+ty = ["i64"]
+v2 = { class = "M", recipe = "pcmpgtq; pxor; pandn; pxor; pcmpgtq; pxor; pandn; pxor; pxor x2; pcmpgtq; pxor; pand; pxor x3; pcmpgtq; pxor; pand; pxor; shufps", note = "no 64-bit maximum, minimum or pack below AVX-512" }
+v3 = { class = "M", recipe = "vpcmpgtq; vpxor; vpandn; vpxor; vpcmpgtq; vpxor; vpandn; vpxor; vpxor x2; vpcmpgtq; vpxor; vpand; vpxor x3; vpcmpgtq; vpxor; vpand; vpxor; vshufps; vpermq" }
+v4 = { class = "M", recipe = "vpmaxsq x2; vpmovusqd x2; vinserti64x4" }
 
 # conversions
 
@@ -3434,6 +3568,63 @@ ty = ["f64"]
 v2 = { class = "N", recipe = "punpcklqdq" }
 v3 = { class = "N", recipe = "vpbroadcastq" }
 v4 = { class = "N", recipe = "vbroadcastsd" }
+
+[[op]]
+op = "vec.of"
+ty = ["any"]
+form = "const"
+v2 = { class = "N", recipe = "movdqu" }
+v3 = { class = "N", recipe = "vmovdqu" }
+v4 = { class = "N", recipe = "vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["any8"]
+v2 = { class = "M", recipe = "mov x16; movdqu", note = "every lane is stored to a stack slot, then one load" }
+v3 = { class = "M", recipe = "mov x32; vmovdqu" }
+v4 = { class = "M", recipe = "mov x64; vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["any16"]
+v2 = { class = "M", recipe = "mov x8; movdqu" }
+v3 = { class = "M", recipe = "mov x16; vmovdqu" }
+v4 = { class = "M", recipe = "mov x32; vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["int32"]
+v2 = { class = "M", recipe = "mov x4; movdqu" }
+v3 = { class = "M", recipe = "mov x8; vmovdqu" }
+v4 = { class = "M", recipe = "mov x16; vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["int64"]
+v2 = { class = "M", recipe = "mov x2; movdqu" }
+v3 = { class = "M", recipe = "mov x4; vmovdqu" }
+v4 = { class = "M", recipe = "mov x8; vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["f32"]
+v2 = { class = "M", recipe = "movss x4; movdqu" }
+v3 = { class = "M", recipe = "vmovss x8; vmovdqu" }
+v4 = { class = "M", recipe = "vmovss x16; vmovdqu64" }
+
+[[op]]
+op = "vec.of"
+ty = ["f64"]
+v2 = { class = "M", recipe = "movsd x2; movdqu" }
+v3 = { class = "M", recipe = "vmovsd x4; vmovdqu" }
+v4 = { class = "M", recipe = "vmovsd x8; vmovdqu64" }
+
+[[op]]
+op = "vec.iota"
+ty = ["any"]
+v2 = { class = "N", recipe = "movdqu", note = "a load of constant data" }
+v3 = { class = "N", recipe = "vmovdqu" }
+v4 = { class = "N", recipe = "vmovdqu64" }
 
 [[op]]
 op = "vec.bitcast"

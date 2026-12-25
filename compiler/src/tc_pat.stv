@@ -78,6 +78,7 @@ const L_FLOAT: u8 = 1;
 const L_STR: u8 = 2;
 const L_CHAR: u8 = 3;
 const L_BOOL: u8 = 4;
+const L_BYTES: u8 = 5;
 
 // Match row flags.
 const R_GUARDED: u8 = 1;
@@ -325,7 +326,7 @@ impl tc_rows.Typeck {
             return;
         }
         if found != tc_rows.LK_FOUND {
-            self.stage0_only();
+            self.unworded();
             return;
         }
         self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
@@ -405,7 +406,6 @@ impl tc_rows.Typeck {
                 let site = self.lw.sites.len();
                 self.lw.sites.add(self.it, utok, utok, alias_d, true, self.cur_d, false, self.args.as_slice());
                 self.lw.sites.set_defer(site, true);
-                self.lw.push_dsc_al(alias_d, self.args.as_slice());
             }
             self.binds.truncate(b);
         }
@@ -608,6 +608,7 @@ impl tc_rows.Typeck {
             neg[j] = ng;
             ltok[j] = tok;
             let mut ok = true;
+            let mut why = tc_rows.C_MALFORMED;
             if lt == terminals.T_INT_LIT {
                 let b = consteval.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
@@ -659,6 +660,22 @@ impl tc_rows.Typeck {
                 kind[j] = L_CHAR;
                 vh[j] = tc_useful.SIGN;
                 vl[j] = cp as u64;
+            } else if lt == terminals.T_BYTE_LIT {
+                let (st, v) = consteval.byte_value(consteval.quoted_text(t, set, cut, self.it, tok));
+                ok = st == consteval.BY_OK;
+                why = tc_rows.byte_case(st);
+                kind[j] = L_INT;
+                suf_ty[j] = tab.int(false, types.W_8);
+                mag[j] = v as u64;
+                let (h, l2) = tc_useful.signed(false, 0, v as u64);
+                vh[j] = h;
+                vl[j] = l2;
+            } else if lt == terminals.T_BYTE_STR_LIT {
+                let st = consteval.byte_check(consteval.quoted_text(t, set, cut, self.it, tok));
+                ok = st == consteval.BY_OK;
+                why = tc_rows.byte_case(st);
+                kind[j] = L_BYTES;
+                vh[j] = tc_useful.SIGN;
             } else if lt == terminals.T_KW_TRUE || lt == terminals.T_KW_FALSE {
                 ok = !ng;
                 kind[j] = L_BOOL;
@@ -668,19 +685,19 @@ impl tc_rows.Typeck {
                 ok = false;
             }
             if !ok {
-                self.report(203, tc_rows.C_MALFORMED, l as% u32, NONE, NONE, NONE);
+                self.report(203, why, l as% u32, NONE, NONE, NONE);
                 self.rejected(slot);
                 return;
             }
         }
         let l0 = self.base + ks[0] as usize;
         let mut pt = ty;
-        if kind[0] == L_STR {
+        if kind[0] == L_STR || kind[0] == L_BYTES {
             let mut cur = ty;
             while tab.tag_of(cur) == types.TK_REF && tab.tag_of(tab.b_of(cur)) == types.TK_REF {
                 cur = tab.b_of(cur);
             }
-            if tab.tag_of(cur) == types.TK_REF && tab.a_of(cur) == 0 && tab.tag_of(tab.b_of(cur)) == types.TK_STR {
+            if tab.tag_of(cur) == types.TK_REF && tab.a_of(cur) == 0 && holds_text(tab, kind[0], tab.b_of(cur)) {
                 pt = cur;
             }
         } else {
@@ -712,6 +729,13 @@ impl tc_rows.Typeck {
             } else if kj == L_STR {
                 let str = tag == types.TK_STR || (tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR);
                 if !str { found = self.t_ref_str; }
+            } else if kj == L_BYTES {
+                let bytes = holds_text(tab, L_BYTES, pt) || (tag == types.TK_REF && tab.a_of(pt) == 0 && holds_text(tab, L_BYTES, tab.b_of(pt)));
+                if !bytes {
+                    let u8t = tab.int(false, types.W_8);
+                    let sl = tab.key(types.TK_SLICE, u8t, 0);
+                    found = tab.mk_ref(false, sl);
+                }
             } else if kj == L_CHAR {
                 if tag != types.TK_CHAR { found = self.t_char; }
             } else if tag != types.TK_BOOL {
@@ -724,7 +748,7 @@ impl tc_rows.Typeck {
                 return;
             }
         }
-        let str_lit = nl == 1 && kind[0] == L_STR && tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR;
+        let str_lit = nl == 1 && (kind[0] == L_STR || kind[0] == L_BYTES) && tag == types.TK_REF && tab.a_of(pt) == 0 && holds_text(tab, kind[0], tab.b_of(pt));
         if !str_lit && !scalar_eq(tab, pt) {
             self.no_eq_pattern(tab, n, pt);
             self.rejected(slot);
@@ -767,10 +791,11 @@ impl tc_rows.Typeck {
         }
         let mut h: u64 = 0;
         let mut known = false;
-        if nl == 1 && kind[0] == L_STR {
+        if nl == 1 && (kind[0] == L_STR || kind[0] == L_BYTES) {
             let q = consteval.quoted_text(t, set, cut, self.it, tree.tok.as_slice()[l0]);
             let mut bs = vec.Vec::<u8>.new();
-            if q.len() >= 2 && consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+            let read = if kind[0] == L_BYTES then consteval.byte_str(q, &mut bs) == consteval.BY_OK else q.len() >= 2 && consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs);
+            if read {
                 h = 14695981039346656037u64;
                 for b in bs.as_slice() {
                     h = (h ^ (*b as u64)) *% 1099511628211u64;
@@ -797,7 +822,7 @@ impl tc_rows.Typeck {
         while tab.tag_of(x) == types.TK_REF {
             x = tab.b_of(x);
         }
-        let case = if tab.tag_of(x) == types.TK_STR then tc_rows.C_PATTERN_STR else tc_rows.C_PATTERN;
+        let case = if tab.tag_of(x) == types.TK_STR then tc_rows.C_PATTERN_STR else if holds_text(tab, L_BYTES, x) then tc_rows.C_PATTERN_BYTES else tc_rows.C_PATTERN;
         self.report(206, case, n as% u32, ty, NONE, NONE);
     }
 
@@ -1277,6 +1302,13 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
     return (x, mode);
 }
 
+fn holds_text(tab: &types.Table, lit: u8, ty: u32) -> bool {
+    if lit == L_STR { return tab.tag_of(ty) == types.TK_STR; }
+    if tab.tag_of(ty) != types.TK_SLICE { return false; }
+    let e = tab.a_of(ty);
+    return e != ERR && tab.tag_of(e) == types.TK_INT && tab.a_of(e) == 0 && tab.b_of(e) == types.W_8;
+}
+
 // Whether type ty has the built-in `==` a pattern tests: ints, floats, `bool`, `char`, raw
 // pointers, fn types.
 fn scalar_eq(tab: &types.Table, ty: u32) -> bool {
@@ -1295,7 +1327,7 @@ fn node_hash(set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, it: u32,
     let zs = t.start.as_slice()[z as usize] as usize;
     let k = consteval.tk(t, z);
     let mut e = zs;
-    if k == terminals.T_STR_LIT || k == terminals.T_CHAR_LIT {
+    if k == terminals.T_STR_LIT || k == terminals.T_CHAR_LIT || k == terminals.T_BYTE_LIT || k == terminals.T_BYTE_STR_LIT {
         e = zs + consteval.quoted_text(t, set, cut, it, z).len();
     } else if k == terminals.T_R_PAREN || k == terminals.T_R_BRACE {
         e = zs + 1;

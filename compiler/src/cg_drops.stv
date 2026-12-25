@@ -93,7 +93,6 @@ pub struct BodyDrops {
     d_own: vec.Vec<u32>,
     d_ty: vec.Vec<u32>,
     d_site: vec.Vec<u32>,
-    d_gty: vec.Vec<u32>,
     d_dead: vec.Vec<bool>,
     pub grp_own: vec.Vec<u32>,
     pub grp_ty: vec.Vec<u32>,
@@ -110,7 +109,6 @@ impl BodyDrops {
             d_own: vec.Vec::<u32>.new(),
             d_ty: vec.Vec::<u32>.new(),
             d_site: vec.Vec::<u32>.new(),
-            d_gty: vec.Vec::<u32>.new(),
             d_dead: vec.Vec::<bool>.new(),
             grp_own: vec.Vec::<u32>.new(),
             grp_ty: vec.Vec::<u32>.new(),
@@ -256,7 +254,6 @@ pub fn collect_body_drops(x: &In, ds: &mut BodyDrops, st_ix: &mut inst.St, range
     ds.d_own.clear();
     ds.d_ty.clear();
     ds.d_site.clear();
-    ds.d_gty.clear();
     ds.d_dead.clear();
     ds.missing.clear();
     let mut unk = false;
@@ -276,19 +273,11 @@ pub fn collect_body_drops(x: &In, ds: &mut BodyDrops, st_ix: &mut inst.St, range
         let dead = cg_whole.is_dead(ranges, o, if site == SITE_UNKNOWN then tok else site);
         if !owned(x, ds, st_ix, open, o, ty, site, dead) { unk = true; }
     }
-    group_drops(ds.d_own.as_slice(), ds.d_ty.as_slice(), ds.d_site.as_slice(), ds.d_gty.as_slice(), ds.d_dead.as_slice(), &mut ds.grp_own, &mut ds.grp_ty, &mut ds.grp_site, &mut ds.grp_first);
+    group_drops(ds.d_own.as_slice(), ds.d_ty.as_slice(), ds.d_site.as_slice(), ds.d_dead.as_slice(), &mut ds.grp_own, &mut ds.grp_ty, &mut ds.grp_site, &mut ds.grp_first);
     return unk;
 }
 
-// The drops of a body, each by an owner of a type (in the instance) at a site, of a type as
-// written, in an arm the instance never runs or not, by (owner, type): the owner, the type, its
-// first live site (NONE: none), and its first site, each `SITE_UNKNOWN` when not known. Groups are
-// in (owner, type) order, so an owner's first site of a type and the first owner of each type (the
-// fn before its closures, which are numbered in source order) come first. An unknown site sorts
-// last, so it leaves the first site unknown; two types as written that the instance makes one
-// leave it unknown too: stage0's first site is that of the written type it numbers first, an order
-// not known here.
-pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], gty: &[u32], dead: &[bool], g_own: &mut vec.Vec<u32>, g_ty: &mut vec.Vec<u32>, g_site: &mut vec.Vec<u32>, g_first: &mut vec.Vec<u32>) {
+pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], dead: &[bool], g_own: &mut vec.Vec<u32>, g_ty: &mut vec.Vec<u32>, g_site: &mut vec.Vec<u32>, g_first: &mut vec.Vec<u32>) {
     g_own.clear();
     g_ty.clear();
     g_site.clear();
@@ -307,17 +296,15 @@ pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], gty: &[u32], dead: &[b
     while j < m {
         let i0 = ord[j] as usize;
         let mut live = NONE;
-        let mut live_gty = NONE;
         let mut first = site[i0];
         let mut k = j;
         while k < m {
             let i = ord[k] as usize;
             if own[i] != own[i0] || ty[i] != ty[i0] { break; }
-            if site[i] == SITE_UNKNOWN || gty[i] != gty[i0] { first = SITE_UNKNOWN; }
+            if site[i] == SITE_UNKNOWN { first = SITE_UNKNOWN; }
             if !dead[i] {
                 if live == NONE { live = site[i]; }
-                if site[i] == SITE_UNKNOWN || (live_gty != NONE && gty[i] != live_gty) { live = SITE_UNKNOWN; }
-                live_gty = gty[i];
+                if site[i] == SITE_UNKNOWN { live = SITE_UNKNOWN; }
             }
             k = k + 1;
         }
@@ -373,7 +360,6 @@ fn owned(x: &In, ds: &mut BodyDrops, st_ix: &mut inst.St, open: &mut [bool], o: 
     ds.d_own.push(o);
     ds.d_ty.push(ty);
     ds.d_site.push(site);
-    ds.d_gty.push(gty);
     ds.d_dead.push(dead);
     return true;
 }

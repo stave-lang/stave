@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+fn again<T: Copy>(x: T, n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return right(x, n - 1) //~ ERROR E1402
+        + left(x, n - 1);
+}
+
+fn left<T>(x: T, n: u32) -> u32 { return top(n); }
+
+fn right<T>(x: T, n: u32) -> u32 { return top(n); }
+
+fn top(n: u32) -> u32 { return again(1u8, n) + again(1u16, n); }
+
+fn main() { let r = top(2); }

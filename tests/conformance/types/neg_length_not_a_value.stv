@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+fn one(a: usize) -> usize { return a; }
+enum E { A, B(usize), C { x: usize } }
+
+struct Given0 { a: [u8; one()] } //~ ERROR E0201
+struct Given2 { a: [u8; one(1, 2)] } //~ ERROR E0201
+struct Inner { a: [u8; one(one())] } //~ ERROR E0201
+struct Args { a: [u8; one::<u8>(1)] } //~ ERROR E0201
+struct Size0 { a: [u8; size_of()] } //~ ERROR E0201
+struct Size1 { a: [u8; size_of::<u32>(1)] } //~ ERROR E0201
+struct Bare { a: [u8; size_of] } //~ ERROR E0201
+struct BareArgs { a: [u8; size_of::<u8>] } //~ ERROR E0201
+struct Tuple { a: [u8; E.B] } //~ ERROR E0201
+struct Record { a: [u8; E.C] } //~ ERROR E0201
+struct Called { a: [u8; E.A()] } //~ ERROR E0201
+struct Payload { a: [u8; E.B()] } //~ ERROR E0201
+type Alias = [u8; size_of::<u32, u32>()]; //~ ERROR E0201
+
+fn param(a: [u8; align_of::<u32, u8>()]) {} //~ ERROR E0201
+
+fn held<const N: usize>() -> usize { return N; }
+
+fn locals() {
+    let a: [u8; one()] = [0u8; 1]; //~ ERROR E0201
+    let b = [0u8; one()]; //~ ERROR E0201
+    let c = held::<{ one() }>(); //~ ERROR E0201
+    let d: [u8; size_of()] = [0u8; 1]; //~ ERROR E0201
+}
+
+fn main() {}

@@ -165,7 +165,8 @@ pub struct Config<'a> {
 }
 
 /// Lexical classes of the language grammar (besides `EOF`).
-pub const LANGUAGE_CLASSES: [&str; 6] = ["Ident", "IntLit", "FloatLit", "StrLit", "FmtLit", "CharLit"];
+pub const LANGUAGE_CLASSES: [&str; 8] =
+    ["Ident", "IntLit", "FloatLit", "StrLit", "FmtLit", "CharLit", "ByteLit", "ByteStrLit"];
 
 impl Config<'static> {
     /// The configuration for `contracts/grammar.ebnf`.

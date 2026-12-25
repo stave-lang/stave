@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+import std.hash;
+
+struct P { a: u32 b: u32 } //~ ERROR E0004
+impl cmp.Eq for P {}
+impl clone.Clone for P {}
+
+struct Q { a: [u32; 1 +] } //~ ERROR E0004
+impl hash.Hash for Q {}
+
+struct R { a: Missing } //~ ERROR E0101
+impl cmp.Eq for R {}
+
+impl cmp.Eq for Gone {} //~ ERROR E0101
+
+struct S { a: u32 }
+impl<T: > cmp.Ord for S {} //~ ERROR E0004
+impl<T: cmp.Wrong> cmp.Eq for G<T> {} //~ ERROR E0101
+struct G<T> { t: T }
+
+fn main() {}

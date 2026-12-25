@@ -1,0 +1,73 @@
+//~ STDOUT byte_lit_values.stdout
+import std.io;
+
+const NL: u8 = b'\n';
+const MAGIC: &[u8] = b"\x7fELF";
+const TABLE: [u8; 4] = [b'0', b'\x00', b'\xff', b'\''];
+const DIFF: u8 = b'a' - b'A';
+static GREET: &[u8] = b"hey\"\\";
+const PAIR: (u8, &[u8]) = (b'"', b"");
+
+fn class(c: u8) -> u8 {
+    return match c {
+        b'0'..=b'9' => b'd',
+        b'a'..=b'z' | b'A'..=b'Z' => b'l',
+        b'_' => b'u',
+        b' ' | b'\t' | b'\n' => b's',
+        _ => b'?',
+    };
+}
+
+fn method(s: &[u8]) -> u32 {
+    return match s {
+        b"GET" => 1,
+        b"PUT" => 2,
+        b"" => 3,
+        b"\x00\xff" => 4,
+        _ => 0,
+    };
+}
+
+fn stmt(c: u8) -> u32 {
+    match c {
+        b'\'' => { return 1; }
+        b'"' => { return 2; }
+        b'\\' => { return 3; }
+        10 => { return 4; }
+        _ => { return 5; }
+    }
+}
+
+fn pick() -> &[u8] {
+    return b"static";
+}
+
+fn main() {
+    let v = [class(b'5'), class(b'q'), class(b'Q'), class(b'_'), class(b' '), class(b'\n'), class(b'%'), NL];
+    for x in &v { let y = *x; io.print(f"{y} "); }
+    io.print("\n");
+    let a = method(b"GET");
+    let b = method(&[80u8, 85, 84]);
+    let c = method(b"");
+    let d = method(b"\0\xff");
+    let e = method(b"GETS");
+    io.print(f"{a} {b} {c} {d} {e}\n");
+    let g = stmt(b'\'');
+    let h = stmt(b'"');
+    let i = stmt(b'\\');
+    let j = stmt(NL);
+    let k = stmt(b'z');
+    io.print(f"{g} {h} {i} {j} {k}\n");
+    let l = MAGIC.len();
+    let m = MAGIC[0];
+    let n = TABLE[3];
+    let o = GREET.len();
+    let p = PAIR.1.len();
+    let q = PAIR.0;
+    io.print(f"{l} {m} {n} {DIFF} {o} {p} {q}\n");
+    let s = pick();
+    let t = s.len();
+    let b1 = b'b' +% 200;
+    let r = b"abc".eq(&[97u8, 98, 99]);
+    io.print(f"{t} {b1} {r}\n");
+}

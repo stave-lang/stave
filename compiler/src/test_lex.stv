@@ -182,7 +182,7 @@ test fn stave_sample() {
 
 // A set of one file holding src, with the read status of the file as given.
 fn one_file(src: &[u8], read_err: u8) -> source.SourceSet {
-    let mut s = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let mut s = source.empty();
     s.file_off.push(0);
     s.bytes.extend_from_slice(src);
     s.file_off.push(src.len() as u64);
@@ -248,9 +248,9 @@ test fn unreadable_source_files() {
 // A literal that reaches the end of the file is E0003 over the literal, from its first byte (an
 // f-string's `f`); a raw newline ends it first (E0015) at the same start.
 test fn a_literal_open_at_the_end_of_the_file() {
-    let lits: [&str; 7] = ["\"", "\"abc", "\"abc\\", "f\"", "f\"abc {x}", "'", "'\\n"];
-    let what: [&str; 7] = ["string", "string", "string", "f-string", "f-string", "char", "char"];
-    for k in 0..7usize {
+    let lits: [&str; 15] = ["\"", "\"abc", "\"abc\\", "f\"", "f\"abc {x}", "'", "'\\n", "b'", "b'\\", "b'\\'", "b'a", "b\"", "b\"a'", "b\"a\\", "b\"\\\""];
+    let what: [&str; 15] = ["string", "string", "string", "f-string", "f-string", "char", "char", "byte", "byte", "byte", "byte", "byte string", "byte string", "byte string", "byte string"];
+    for k in 0..15usize {
         let mut src = vec.Vec::<u8>.new();
         src.extend_from_slice(mem.str_bytes("let s = "));
         src.extend_from_slice(mem.str_bytes(lits[k]));
@@ -292,10 +292,10 @@ fn check_lex(lx: &lex.Lexer, src: &[u8]) {
 
 test fn blocks_against_the_scan() {
     let lx = lex.Lexer.new();
-    let pieces = ["as", "as%", "as~", "f\"{a.b}\"", "f", "_", "_x", "struct", "structs", "a_name_that_is_longer_than_sixteen", "1.5e+3", "1.0", ".", "0", "0x1f_u8", "'a'", "'a ", "\"s\\\"t\"", "// c \"", "/", "/* x */", "<<%=", "..=", ".{", "(", ")", "@#", "\n", "    ", "\t", "\"open", "\r\n", "é", "\"é\""];
+    let pieces = ["as", "as%", "as~", "f\"{a.b}\"", "f", "_", "_x", "struct", "structs", "a_name_that_is_longer_than_sixteen", "1.5e+3", "1.0", ".", "0", "0x1f_u8", "'a'", "'a ", "\"s\\\"t\"", "// c \"", "/", "/* x */", "<<%=", "..=", ".{", "(", ")", "@#", "\n", "    ", "\t", "\"open", "\r\n", "é", "\"é\"", "b", "b1", "b'a'", "b'\\''", "b'\"'", "b\"\"", "b\"a\\\"b'\"", "b'", "b\"open", "ab"];
     for k in 0..3000usize {
         let mut v = vec.Vec::<u8>.new();
-        let picks = random_bytes(0x77 + k as u64 * 31, 1 + k % 90, &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]);
+        let picks = random_bytes(0x77 + k as u64 * 31, 1 + k % 90, &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]);
         for i in 0..picks.len() {
             v.extend_from_slice(mem.str_bytes(pieces[picks.as_slice()[i] as usize]));
             if (k + i) % 3 != 0 { v.push(32); }
@@ -314,6 +314,37 @@ test fn blocks_against_the_scan() {
         let r = random_bytes(0x4141 + k as u64, k % 200, any.as_slice());
         check_lex(&lx, r.as_slice());
     }
+}
+
+fn tokens_of(src: &[u8]) -> lex.Tokens {
+    let mut t = lex.Tokens.new();
+    lex.Lexer.new().lex_file(src, &mut t);
+    debug.assert(t.err_start.len() == 0, "no lexical error");
+    return t;
+}
+
+test fn a_byte_literal_is_b_directly_before_a_quote() {
+    let one: [&str; 12] = ["b'a'", "b'\\''", "b'\"'", "b'\\\\'", "b'\\xff'", "b''", "b'ab'", "b\"\"", "b\"a\"", "b\"\\\"\"", "b\"'\"", "b\"\\\\\""];
+    for k in 0..one.len() {
+        let t = tokens_of(mem.str_bytes(one[k]));
+        let want = if k < 7 then terminals.T_BYTE_LIT else terminals.T_BYTE_STR_LIT;
+        debug.assert(t.kind.as_slice().eq(&[want, terminals.T_EOF]) && t.start.as_slice()[0] == 0, "one token");
+        for pad in 1..70usize {
+            let mut v = vec.Vec::<u8>.new();
+            for _ in 0..pad { v.push(32); }
+            v.extend_from_slice(mem.str_bytes(one[k]));
+            v.push(59);
+            let p = tokens_of(v.as_slice());
+            debug.assert(p.kind.as_slice().eq(&[want, terminals.T_SEMI, terminals.T_EOF]) && p.start.as_slice()[0] as usize == pad, "at every place of a block");
+        }
+    }
+    let id = terminals.T_IDENT;
+    let ch = terminals.T_CHAR_LIT;
+    let st = terminals.T_STR_LIT;
+    let a = tokens_of(mem.str_bytes("b 'a' b1 'a' b1'a' ab'a' _b\"a\" b \"a\" b"));
+    debug.assert(a.kind.as_slice().eq(&[id, ch, id, ch, id, ch, id, ch, id, st, id, st, id, terminals.T_EOF]), "`b` alone or in a longer name is a name");
+    let c = tokens_of(mem.str_bytes("b'a'b'c'b\"d\"b+b'e'"));
+    debug.assert(c.kind.as_slice().eq(&[terminals.T_BYTE_LIT, terminals.T_BYTE_LIT, terminals.T_BYTE_STR_LIT, id, terminals.T_PLUS, terminals.T_BYTE_LIT, terminals.T_EOF]), "literals side by side");
 }
 
 test fn utf8_check_at_every_offset() {

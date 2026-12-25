@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+fn f(x: u32, a: u32x4, b: f32x4, c: bool, y: u64, i: i32, r: &u32, h: u8, d: f64, xs: &[u32]) {
+    let r1 = u32x4.splat(x) +% a;
+    let r2 = a +% u32x4.splat(x);
+    let r3 = u32x4.splat(x +% x) +% a;
+    let r4 = u32x4.splat(1 +% 2) +% a;
+    let r5 = u32x4.splat(y as% u32) +% a;
+    let r6 = u32x4.splat(h as u32) +% a;
+    let r7 = u32x4.splat(i as% u32) +% a;
+    let r8 = u32x4.splat(*r) +% a;
+    let r9 = u32x4.splat(c as u32) +% a;
+    let r10 = f32x4.splat(d as~ f32) + b;
+    let r11 = f32x4.splat(1.0) + b;
+    let r12 = f32x4.splat(x as~ f32) + b;
+    let r13 = u32x4.splat(xs.len() as% u32) +% a;
+    let r14 = u32x4.splat((y +% 1) as% u32) +% a;
+    let mut v = a;
+    v +%= u32x4.splat(x);
+    v +%= u32x4.splat(1);
+    v &= u32x4.splat(y as% u32);
+    let r16 = u32x4.splat((y+%1) as% u32) +% a;
+    let r17 = f32x4.splat(-1.0) + b;
+    let r18 = u32x4.splat((~y) as% u32) +% a;
+    let r19 = u32x4.splat((y ^ 1) as% u32) +% a;
+    let r15 = if c then u32x4.splat(x) else a;
+}

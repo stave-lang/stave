@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+struct Wrap<T> { v: T }
+struct Pair<A, B> { a: A, b: B }
+type Swap<A, B> = Pair<B, A>;
+enum Tree<T> { Leaf(T), End }
+trait Mark<T> { fn mark(&self); }
+impl Mark<u8> for u32 { fn mark(&self) {} }
+
+fn make<T>() {}
+
+fn variants() {
+    let a = Option::<str>.None; //~ ERROR E0221
+    let b = Tree::<str>.End; //~ ERROR E0221
+    let c = Tree.End::<[u8]>; //~ ERROR E0221
+    let d = Option::<Wrap<str>>.None; //~ ERROR E0221
+}
+
+fn generic<T>() {
+    let a = Option::<[T]>.None; //~ ERROR E0221
+}
+
+fn others(x: u32, p: *const u8) {
+    let a = Swap::<str, u32>.{ a: 1, b: 2 }; //~ ERROR E0221
+    let b = p as *const Wrap<str>; //~ ERROR E0221
+    make::<Option<str>>(); //~ ERROR E0221
+    Mark::<Wrap<str>>.mark(&x); //~ ERROR E0221
+}
+
+fn main() {}

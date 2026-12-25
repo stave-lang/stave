@@ -243,12 +243,13 @@ test fn self_row_reset_step_recv_not_val_blanket_and_alias_bounds() {
     // 3. Blanket impls on aliases (`BoxA`, `M`, `S`), own alias bounds & discarded nested aliases,
     // and valid generic bounds with type args (`bound_holds` when `ba.len() > 0`).
     let src = "import std.soa;\nimport std.sync;\nimport std.vec;\nstruct Owns { v: vec.Vec<u8> }\nstruct FlatRow { v: u32 }\nimpl Copy for FlatRow {}\nstruct Boxed<T: Copy> { v: T }\nimpl<T: Copy> Boxed<T> { fn make() -> u32 { return 1; } }\ntype BoxA<T> = Boxed<T>;\ntype M<T> = sync.Mutex<T, 0>;\ntype S<T> = soa.Soa<T>;\ntrait Ping { fn ping() -> u32; }\nimpl<X: view> Ping for X { fn ping() -> u32 { return 1; } }\ntype DropBound<T: Copy> = u32;\ntype DropPlain<T> = u32;\ntype WrapOpt<T: Copy> = Option<T>;\ntype Weird<T> = DropPlain<Boxed<T>>;\ntype WeirdA<T> = DropPlain<BoxA<T>>;\ntype P2<T> = (T, T);\ntype P4<T> = P2<P2<T>>;\ntype P8<T> = P4<P4<T>>;\ntype P12<T> = P8<P4<T>>;\ntrait Tr<A> {}\nstruct Ok {}\nimpl Tr<u32> for Ok {}\nstruct BoxTr<T: Tr<u32>> { v: T }\ntype WrapTr<T: Tr<u32>> = T;\nfn b_box_ping() { let _ = BoxA::<Owns>.ping(); }\nfn b_mut_ping() { let _ = M::<&u32>.ping(); }\nfn b_soa_ping() { let _ = S::<u32>.ping(); }\nfn b_box_make() { let _ = BoxA::<Owns>.make(); }\nfn b_drop_bound() { let _x: DropBound<Owns> = 0u32; }\nfn b_drop_view() { let _x: DropPlain<&u32> = 0u32; }\nfn b_wrap_opt() { let _x: WrapOpt<Owns> = Option.None; }\nfn b_weird() { let _x: Weird<Owns> = 0u32; }\nfn b_weird_a() { let _x: WeirdA<Owns> = 0u32; }\nfn b_vec_bound() { let _x = vec.Vec::<DropBound<Owns>>.new(); }\nfn ok_ping() { let _a = BoxA::<u32>.ping(); let _b = M::<u32>.ping(); let _c = S::<FlatRow>.ping(); }\nfn ok_deep() { let _x: DropPlain<P12<u32>> = 0u32; let _y: WrapTr<Ok> = Ok.{}; let _z = BoxTr::<Ok>.{ v: Ok.{} }; }\nfn ok_wrap<U: Copy>(x: WrapOpt<U>) { let _y: WrapOpt<U> = x; }\nfn main() {}\n";
-    let (o, _, tc, _) = check_tc_full(src);
+    let (o, mut sg, mut tc, mut d) = check_tc_full(src);
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
     let bad_fns = ["b_box_ping", "b_mut_ping", "b_soa_ping", "b_box_make", "b_drop_bound", "b_drop_view", "b_wrap_opt", "b_weird", "b_weird_a", "b_vec_bound"];
     for i in 0..bad_fns.len() {
         let d = fn_named(&o, bad_fns[i]);
         debug.assert(d != tc_rows.NONE, "bad fn exists");
-        debug.assert(tc.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR_UNK != 0, "bad blanket/alias bound sets B_ERROR_UNK");
+        debug.assert(tc.fx.body.as_slice()[d as usize] & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == tc_facts.B_ERROR, "a bad blanket or alias bound is a known error");
     }
     let ok_fns = ["ok_ping", "ok_deep", "ok_wrap"];
     for i in 0..ok_fns.len() {
@@ -316,7 +317,7 @@ test fn struct_lit_and_method_over_type_depth_limit() {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    holds.body_depths(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    holds.body_depths(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     debug.assert(!d.bad.get(), "valid diagnostic rows");
     debug.assert(test_ffi_check.count(&d, 5) > 0, "E0005 reported when generic literal or field exceeds type depth limit");
 }
@@ -436,8 +437,6 @@ test fn dag_view_in_refused_view_and_match_ty() {
     debug.assert(d3.len() == 0, "D15 match_ty impl specialization finishes without blowup");
 }
 
-// Contract checking (`typeck.ensures_reach`, `sizes_undecided`, and `clauses.check`) reuses
-// the shared shapes cache across functions and reports `mut-result` and valid clauses accurately.
 test fn contract_clauses_reuse_shapes_across_many_fns() {
     let mut src = vec.Vec::<u8>.new();
     src.extend_from_slice(mem.str_bytes("struct Pair { pub a: u32, pub b: u32 }\n"));
@@ -505,7 +504,7 @@ test fn a_long_chain_of_dependent_bounds() {
     src.extend_from_slice(mem.str_bytes("}\nfn main() {}\n"));
     let (o, _, tc, d) = check_tc_full(text.string_of(src.as_slice()).as_str());
     let x = fn_named(&o, "long") as usize;
-    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "every step is decided");
+    debug.assert(d.len() == 0 && !tc.fx.any_open(tc.last_pass.as_slice()), "every step is decided");
     debug.assert(tc.fx.body.as_slice()[x] & tc_facts.B_CHECKED != 0 && tc.fx.body.as_slice()[x] & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "the body has no error and no unknown type");
 }
 

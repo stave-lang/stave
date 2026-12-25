@@ -1,0 +1,12 @@
+import runtime.errtrace;
+
+pub trait FromErr<E> {
+    fn from_err(e: E) -> Self;
+}
+
+fn kept<E, F: FromErr<E>>(e: E) -> F {
+    let saved = errtrace.save();
+    let made: F = FromErr.from_err(e);
+    errtrace.restore(&saved);
+    return made;
+}

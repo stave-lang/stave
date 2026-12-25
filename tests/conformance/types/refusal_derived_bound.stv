@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+import std.vec;
+
+struct Owner { x: u32 }
+impl Drop for Owner { fn drop(&mut self) {} }
+struct Cell<T> { v: T }
+impl<T: Flat> Cell<T> { fn flat(&self) -> u32 { return 1; } }
+impl<T: Frozen> Cell<T> { fn frozen(&self) -> u32 { return 1; } }
+impl<T> Cell<T> { fn any(&self) -> u32 { return 1; } }
+
+fn calls(a: Cell<Owner>, b: Cell<vec.Vec<u8>>, c: Cell<u32>, d: Cell<*const u8>) -> u32 {
+    let w = a.flat(); //~ ERROR E1407
+    let x = b.flat(); //~ ERROR E1407
+    let y = d.flat(); //~ ERROR E1407
+    return c.flat() + a.any() + c.frozen() + d.frozen();
+}
+
+fn open<T>(a: Cell<T>) -> u32 {
+    return a.frozen(); //~ ERROR E1410
+}

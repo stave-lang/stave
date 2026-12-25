@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v3
+fn f(a: u32x8, b: u64x4, c: u8x32, d: u32x4, e: u32x2) {
+    strict {
+        let k = u64x4.of(1, 2, 3, 4);
+        let i = c.zip_lo(c); //~ ERROR E0701
+        let z = a.zip_lo(a); //~ ERROR E0701
+        let y = b.zip_lo(b); //~ ERROR E0701
+        let q = d.zip_lo(d); //~ ERROR E0701
+        let n = e.unzip_even(e); //~ ERROR E0701
+        let m = d.unzip_even(d);
+        let u = a.unzip_even(a);
+        let v = b.unzip_even(b); //~ ERROR E0701
+        let w = a.zip_hi(a);     //~ ERROR E0701
+    }
+}
+
+fn main() {}

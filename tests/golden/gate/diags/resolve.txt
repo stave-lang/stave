@@ -192,6 +192,21 @@ src/main.stv:17:14: error[E0106]: `next` is private to module `iters`
   src/main.stv:17:14: private `next` used here
   src/iters.stv:4:7: `next` declared here without `pub`
   fix: mark `next` `pub` in `iters`, or use it only inside `iters`
+=== conformance/resolve/shadow_type_error
+src/main.stv:2:8: warning[E0224]: module `u64` has the name of the built-in type `u64`
+  src/main.stv:2:8: `u64` means the module from here on, not the type
+  fix: rename the module, or import it under another name: `import u64 as other;`
+src/main.stv:5:12: error[E0101]: `u64` is not a type
+  src/main.stv:5:12: expected a type here
+  fix: name a struct, enum, type alias, generic parameter, or built-in type
+=== conformance/resolve/shadow_type_name
+src/main.stv:3:8: warning[E0224]: module `u64` has the name of the built-in type `u64`
+  src/main.stv:3:8: `u64` means the module from here on, not the type
+  fix: rename the module, or import it under another name: `import u64 as other;`
+=== conformance/resolve/shadow_type_unimported
+src/u64.stv:1:1: warning[E0224]: module `u64` has the name of the built-in type `u64`
+  src/u64.stv:1:1: `u64` means the module from here on, not the type
+  fix: rename the module, or import it under another name: `import u64 as other;`
 === conformance/resolve/two_allocators
 src/main.stv:4:1: error[E0104]: more than one `allocator` declaration in this binary
   src/main.stv:4:1: another `allocator` declaration
@@ -243,9 +258,9 @@ dropped.stv:5:24: error[E0004]: unexpected Ident, expected one of: !=, %, %=, &,
 dropped.stv:7:18: error[E0004]: unexpected Ident, expected one of: !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, }
   dropped.stv:7:18: unexpected Ident
   fix: write one of !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, } here, or remove Ident
-dropped.stv:9:33: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
+dropped.stv:9:33: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
   dropped.stv:9:33: unexpected ;
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ;
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ;
 dropped.stv:13:31: error[E0004]: unexpected {, expected one of: &, (, *, Ident, Self, [, fn
   dropped.stv:13:31: unexpected {
   fix: write one of &, (, *, Ident, Self, [, fn here, or remove {

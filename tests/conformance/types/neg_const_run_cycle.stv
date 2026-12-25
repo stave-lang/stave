@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+fn uses_a() -> u32 { return A; }
+const A: u32 = uses_a() + 1; //~ ERROR E0904
+
+fn uses_b(x: bool) -> u32 {
+    if x { return B; }
+    return 1;
+}
+const B: u32 = uses_b(false); //~ ERROR E0904
+
+fn to_c() -> u32 { return D; }
+const C: u32 = to_c(); //~ ERROR E0904
+const D: u32 = C;
+
+fn even(n: usize) -> usize {
+    let a: [u8; LEN] = [0; LEN];
+    return a.len() + n;
+}
+const LEN: usize = even(1); //~ ERROR E0904
+
+struct S { pub a: [u8; count()] }
+fn count() -> usize { return SIZE; }
+const SIZE: usize = size_of::<S>(); //~ ERROR E0904
+//~^ ERROR E0911
+
+fn main() {}

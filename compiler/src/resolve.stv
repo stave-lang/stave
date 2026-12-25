@@ -1164,7 +1164,7 @@ fn hole_spans(src: &[u8], start: usize, spans: &mut vec.Vec<u32>) -> (usize, boo
     }
 }
 
-fn is_idcont(b: u8) -> bool {
+pub fn is_idcont(b: u8) -> bool {
     return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
 }
 
@@ -1300,7 +1300,47 @@ pub fn build_in(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx
     thread.par_for_mut(parts.as_mut_slice(), fn(_j: usize, p: &mut Part) { p.out = run_items(&x, &mut Scratch.new(), p.items.0, p.items.1); });
     let names = joined(&x, parts.as_mut_slice(), rows);
     alias_inherent_dups(&names, ds, md, nm, lx, set, t, tree, rows);
+    type_named_modules(md, ds, nm, lx, set, t, rows);
     return names;
+}
+
+fn type_name_of(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: usize) -> u32 {
+    let path = md.path(m);
+    if path.len() == 0 { return NONE; }
+    let s = path[path.len() - 1];
+    if s == NONE || !ds.is_prim.as_slice()[s as usize] { return NONE; }
+    let b = nm.tab.text(s as usize);
+    if b.eq(mem.str_bytes("vec")) || b.eq(mem.str_bytes("mask")) { return NONE; }
+    return s;
+}
+
+fn type_named_modules(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, rows: &mut resdiag.Rows) {
+    let mut named = vec.Vec::<u32>.new();
+    let mut some = false;
+    for m in 0..md.modules() {
+        let s = type_name_of(md, ds, nm, m);
+        some = some || s != NONE;
+        named.push(s);
+    }
+    if !some { return; }
+    let mut imported = vec.Vec::<bool>.new();
+    for _ in 0..md.modules() { imported.push(false); }
+    for k in 0..md.imp_target.len() {
+        let m = md.imp_target.as_slice()[k];
+        if m == NONE { continue; }
+        imported.as_mut_slice()[m as usize] = true;
+        let s = named.as_slice()[m as usize];
+        if s == NONE || md.imp_bound.as_slice()[k] != s { continue; }
+        let (f, off, len) = modules.tok_span(lx, set, t, md.imp_bound_tok.as_slice()[k]);
+        rows.add(resdiag.E0224, f, off, len, s, m, NONE);
+    }
+    for m in 0..md.modules() {
+        let s = named.as_slice()[m];
+        if s == NONE || imported.as_slice()[m] { continue; }
+        let f = md.mod_file.as_slice()[m];
+        let (_, off, len) = modules.tok_span(lx, set, t, t.file_tok.as_slice()[f as usize]);
+        rows.add(resdiag.E0224, f, off, len, s, m as% u32, NONE);
+    }
 }
 
 fn joined(x: &In, parts: &mut [Part], rows: &mut resdiag.Rows) -> Names {

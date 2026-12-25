@@ -480,8 +480,15 @@ impl lw.Lower {
         self.pop_frame();
         let e = self.values() - 1;
         let mut src_ty = self.ty_of(x, e);
-        let mut acc = self.operand_of(x, e);
-        self.pop_value();
+        let is_enum = src_ty != NONE && self.tab.tag_of(src_ty) == types.TK_ADT;
+        let mut acc: u64 = 0;
+        if is_enum {
+            acc = self.enum_cmp_tag(x, (self.base + ks[0] as usize) as% u32);
+            src_ty = self.t_u32();
+        } else {
+            acc = self.operand_of(x, e);
+            self.pop_value();
+        }
         if acc == lw.NO {
             self.never_value();
             return;
@@ -492,7 +499,7 @@ impl lw.Lower {
             let tt = x.tree.tok.as_slice()[tn as usize];
             let optok = if tt > 0 then tt - 1 else 0;
             let op = consteval.tk(x.t, optok);
-            let ir_op: u16 = if op == terminals.T_AS_PERCENT then ir_text_terminals.IR_T_CAST_DOT_WRAP else if op == terminals.T_AS_PIPE then ir_text_terminals.IR_T_CAST_DOT_SAT else if op == terminals.T_AS_TILDE then ir_text_terminals.IR_T_CAST_DOT_ROUND else if op == terminals.T_AS_QUESTION then ir_text_terminals.IR_T_CAST_DOT_TRY else ir_text_terminals.IR_T_KW_CAST;
+            let mut ir_op: u16 = if op == terminals.T_AS_PERCENT then ir_text_terminals.IR_T_CAST_DOT_WRAP else if op == terminals.T_AS_PIPE then ir_text_terminals.IR_T_CAST_DOT_SAT else if op == terminals.T_AS_TILDE then ir_text_terminals.IR_T_CAST_DOT_ROUND else if op == terminals.T_AS_QUESTION then ir_text_terminals.IR_T_CAST_DOT_TRY else ir_text_terminals.IR_T_KW_CAST;
             let mut rt = NONE;
             if k == last {
                 rt = self.nty(x, n);
@@ -522,6 +529,11 @@ impl lw.Lower {
                 }
                 src_ty = rt;
                 continue;
+            }
+            if is_enum && k == 1 {
+                if src_ty == rt { continue; }
+                let wide = self.tab.int_bits(rt) == 64;
+                ir_op = if wide then ir_text_terminals.IR_T_KW_CAST else ir_text_terminals.IR_T_CAST_DOT_WRAP;
             }
             let (pi, _, _) = self.pointee(src_ty);
             let fat_from = pi != NONE && (self.tab.tag_of(pi) == types.TK_SLICE || self.tab.tag_of(pi) == types.TK_STR);

@@ -139,6 +139,11 @@ pub struct Lang {
     pub thread_join: u32,
     pub par_for: u32,
     pub par_for_mut: u32,
+    pub from_err: u32,
+    pub eq: u32,
+    pub ord: u32,
+    pub hash: u32,
+    pub clone: u32,
 }
 
 fn known(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: &str, name: &[u8]) -> u32 {
@@ -170,6 +175,11 @@ pub fn lang_items(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, n
         thread_join: known(fl, md, ds, nm, "std.thread", mem.str_bytes("join")),
         par_for: known(fl, md, ds, nm, "std.thread", mem.str_bytes("par_for")),
         par_for_mut: known(fl, md, ds, nm, "std.thread", mem.str_bytes("par_for_mut")),
+        from_err: known(fl, md, ds, nm, "std.convert", mem.str_bytes("FromErr")),
+        eq: known(fl, md, ds, nm, "std.cmp", mem.str_bytes("Eq")),
+        ord: known(fl, md, ds, nm, "std.cmp", mem.str_bytes("Ord")),
+        hash: known(fl, md, ds, nm, "std.hash", mem.str_bytes("Hash")),
+        clone: known(fl, md, ds, nm, "std.clone", mem.str_bytes("Clone")),
     };
 }
 

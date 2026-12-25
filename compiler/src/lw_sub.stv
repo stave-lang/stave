@@ -101,7 +101,7 @@ pub fn format_err(lo: &mut lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, fl: &file
         let (llo, lhi) = lo.s_emit.lines(file as usize, set.files(), set.file(file as usize));
         let starts = &lo.s_emit.ln.as_slice()[llo..lhi];
         if starts.len() > 0 {
-            let (line, col) = lw_emit_st.place(starts, off);
+            let (line, col) = lw_emit_st.place(starts, source.origin(set, file, off));
             out.extend_from_slice(disp.as_bytes());
             out.push(58);
             text.push_u32(&mut out, line);

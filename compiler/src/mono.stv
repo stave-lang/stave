@@ -77,9 +77,6 @@ pub const EV_CALL: u8 = 0;
 pub const EV_DROP: u8 = 1;
 pub const EV_MADE: u8 = 2;
 
-// `fg_wty` of a node whose own values or edges bring two different vectors no feature holds.
-pub const WIDE_MANY: u32 = 0xffff_fffe;
-
 pub fn is_checked_fn(x: &lw.In, d: u32) -> bool {
     let du = d as usize;
     if du >= x.ds.decls() { return false; }
@@ -956,19 +953,9 @@ impl lw.Lower {
         return (ok, v, best);
     }
 
-    // Notes on node vu the widest vector of its own value type t. Stage0's `Need.join` keeps the
-    // first of the values in its order (every binding, then every expression, then chain steps,
-    // then `?` operands), which `walk_body_values` does not follow: two different vectors make the
-    // node `WIDE_MANY` (not decided).
     fn note_wide(&mut self, vu: usize, t: u32) {
-        let cur = self.s_mono.fg_wty.as_slice()[vu];
-        if cur == WIDE_MANY { return; }
         let (_, v, bits) = self.widest_held(t);
-        if cur == v { return; }
-        if cur != NONE {
-            self.s_mono.fg_wty.as_mut_slice()[vu] = WIDE_MANY;
-            return;
-        }
+        if v == NONE || (self.s_mono.fg_wty.as_slice()[vu] != NONE && bits <= self.s_mono.fg_wbits.as_slice()[vu]) { return; }
         self.s_mono.fg_wty.as_mut_slice()[vu] = v;
         self.s_mono.fg_wbits.as_mut_slice()[vu] = bits;
     }

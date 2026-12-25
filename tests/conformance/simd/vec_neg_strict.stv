@@ -1,0 +1,28 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+fn f(x: u32, a: u32x4, b: u64x2, h: u16x8, c: i32x4, d: u8x4, e2: u32x2, g2: f32x2, p: *const u32, q: *mut u32) {
+    strict {
+        let k = u32x4.of(1, 2, 3, 0xffff);
+        let e = f32x4.of(1.0, -2.0, 3.5, 4.0);
+        let i = u32x4.iota();
+        let l = unsafe("p holds 4 lanes") u32x4.load_ptr(p);
+        unsafe("q holds 4 lanes") { l.store_ptr(q); }
+        let z = a.zip_lo(a); //~ ERROR E0701
+        let zd = b.zip_lo(b); //~ ERROR E0701
+        let ud = b.unzip_even(b); //~ ERROR E0701
+        let nz = d.zip_lo(d); //~ ERROR E0701
+        let nu = e2.unzip_even(e2); //~ ERROR E0701
+        let nf = g2.unzip_even(g2); //~ ERROR E0701
+        let no = u32x2.of(1, 2);
+        let ni = u8x4.iota();
+        let u = a.unzip_even(u32x4.of(5, 6, 7, 8));
+        let m = u32x4.of(1, x, 3, 4);     //~ ERROR E0701
+        let n = b.zip_hi(b);              //~ ERROR E0701
+        let o = h.unzip_even(h);          //~ ERROR E0701
+        let r = a.unzip_odd(a);           //~ ERROR E0701
+        let s = c.narrow_sat_unsigned(c); //~ ERROR E0701
+    }
+    let y = u32x4.of(x, x, x, x);
+}
+
+fn main() {}

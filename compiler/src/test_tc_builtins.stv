@@ -12,7 +12,7 @@ const NONE: u32 = idx.NONE;
 // The decl of `Option` the tests give the table.
 const OPT: u32 = 7;
 
-const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite rotl rotr bswap reverse_bits checked_mul div_ceil mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap";
+const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite rotl rotr bswap reverse_bits checked_mul div_ceil mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap of iota zip_lo zip_hi unzip_even unzip_odd narrow_sat_unsigned load_ptr store_ptr";
 
 // The strings of a program that uses every name of ALL once.
 fn strings() -> intern.Table {
@@ -435,4 +435,66 @@ test fn widening_pair_ops_sigs() {
     debug.assert(n8 == UNK, "u16x8 has no dot_pairs_wrap");
     let (n9, _) = sig(&st, &mut tab, vi32x4, "dot_pairs_wrap", &mut a);
     debug.assert(n9 == UNK, "i32x4 has no dot_pairs_wrap");
+}
+
+test fn vectors_from_lanes_and_pointers() {
+    let st = strings();
+    let bt = tc_builtins.table(&st, OPT);
+    let mut tab = types.Table.new();
+    let i32_ = tab.int(true, types.W_32);
+    let u16_ = tab.int(false, types.W_16);
+    let bf = tab.key(types.TK_FLOAT, 3, 0);
+    let unit = tab.unit();
+    let lanes = [i32_, bf];
+    let mut a: [u32; 64] = [0; 64];
+    for l in 0..2usize {
+        let lane = lanes[l];
+        let rp = tab.mk_ptr(false, lane);
+        let wp = tab.mk_ptr(true, lane);
+        let mut k: u32 = 2;
+        while k <= 64 {
+            let v = tab.key(types.TK_VECTOR, lane, k);
+            let (n, r) = rel(&st, &mut tab, v, "of", &mut a);
+            debug.assert(n == k && r == v, "of takes one argument per lane");
+            for j in 0..k as usize { debug.assert(a[j] == lane, "every argument of `of` is a lane"); }
+            let (n, r) = rel(&st, &mut tab, v, "iota", &mut a);
+            debug.assert(n == 0 && r == v, "iota");
+            let (n, r) = rel(&st, &mut tab, v, "load_ptr", &mut a);
+            debug.assert(n == 1 && a[0] == rp && r == v, "load_ptr takes a pointer to a lane");
+            let (n, r) = sig(&st, &mut tab, v, "store_ptr", &mut a);
+            debug.assert(n == 1 && a[0] == wp && r == unit, "store_ptr takes a mutable pointer to a lane");
+            let (n, r) = sig(&st, &mut tab, v, "zip_lo", &mut a);
+            debug.assert(n == 1 && a[0] == v && r == v, "zip_lo");
+            let (n, r) = sig(&st, &mut tab, v, "unzip_odd", &mut a);
+            debug.assert(n == 1 && a[0] == v && r == v, "unzip_odd");
+            k = k * 2;
+        }
+    }
+    let v = tab.key(types.TK_VECTOR, i32_, 4);
+    let ofs = bt.type_rel(&tab, v, sid(&st, "of"));
+    let lp = bt.type_rel(&tab, v, sid(&st, "load_ptr"));
+    let sp = bt.method(&tab, v, sid(&st, "store_ptr"));
+    let zl = bt.method(&tab, v, sid(&st, "zip_lo"));
+    debug.assert(tc_builtins.is_builtin(ofs) && tc_builtins.is_of(ofs) && tc_builtins.name(ofs).eq(mem.str_bytes("of")), "`of` keeps its name for every lane count");
+    debug.assert(tc_builtins.is_unsafe_method(lp) && tc_builtins.is_unsafe_method(sp), "pointer forms are unsafe");
+    debug.assert(!tc_builtins.is_unsafe_method(ofs) && !tc_builtins.is_unsafe_method(zl), "the others are not");
+    let h = tab.key(types.TK_VECTOR, u16_, 8);
+    let (n, r) = sig(&st, &mut tab, v, "narrow_sat_unsigned", &mut a);
+    debug.assert(n == 1 && a[0] == v && r == h, "narrow_sat_unsigned gives unsigned lanes of half the width");
+    let (n, _) = sig(&st, &mut tab, h, "narrow_sat_unsigned", &mut a);
+    debug.assert(n == UNK, "its operands have signed lanes");
+    let i8_ = tab.int(true, types.W_8);
+    let b = tab.key(types.TK_VECTOR, i8_, 16);
+    let (n, _) = sig(&st, &mut tab, b, "narrow_sat_unsigned", &mut a);
+    debug.assert(n == UNK, "8-bit lanes have no half");
+    let w = tab.key(types.TK_VECTOR, i32_, 64);
+    let (n, _) = sig(&st, &mut tab, w, "narrow_sat_unsigned", &mut a);
+    debug.assert(n == UNK, "128 lanes are too many");
+    let m = tab.key(types.TK_MASK, 32, 4);
+    let (n, _) = sig(&st, &mut tab, m, "zip_lo", &mut a);
+    debug.assert(n == UNK, "a mask has no zip_lo");
+    let (n, _) = rel(&st, &mut tab, m, "of", &mut a);
+    debug.assert(n == UNK, "a mask has no `of`");
+    let (n, _) = rel(&st, &mut tab, v, "zip_lo", &mut a);
+    debug.assert(n == UNK, "zip_lo needs a receiver");
 }

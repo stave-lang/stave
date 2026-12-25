@@ -1,0 +1,50 @@
+//~ STDOUT enum_as_values.stdout
+import std.io;
+import std.vec;
+
+enum Color { Red, Green, Blue }
+enum One { Only }
+enum Tag<T> { A, B, C }
+enum Held { A, B }
+
+impl Drop for Held {
+    fn drop(&mut self) { io.print("drop\n"); }
+}
+
+struct Tok { kind: Color, at: u32 }
+
+impl Tok {
+    fn code(&self) -> u8 { return self.kind as u8; }
+}
+
+const G: u8 = Color.Green as u8;
+const WIDE: u32 = Color.Blue as u8 as u32;
+const LEN: [u8; Color.Blue as usize] = [7, 8];
+const C: Color = Color.Blue;
+const CC: i64 = C as i64;
+
+fn make() -> Color { return Color.Blue; }
+fn held() -> Held { return Held.B; }
+fn tag<T>(t: &Tag<T>) -> u32 { return *t as u32; }
+fn arr() -> [u8; Color.Blue as usize] { return [1, 2]; }
+
+fn main() {
+    let t = Tok.{ kind: Color.Green, at: 3 };
+    let a = t.code();
+    let b = t.kind as i8;
+    let c = make() as u64;
+    let d = held() as u8;
+    io.print("after\n");
+    let h = held();
+    let e = h as u16;
+    let e2 = h as u8 as u32;
+    let f = tag(&Tag::<u32>.C);
+    let g = One.Only as u8;
+    let i = Color.Blue as u8 as f32;
+    let j = LEN[0];
+    let k = arr().len();
+    let xs = [t];
+    let l = xs[0].kind as i32;
+    let m = Color.Blue as usize;
+    io.print(f"{a} {b} {c} {d} {e} {e2} {f} {g} {i} {j} {k} {l} {m} {G} {WIDE} {CC}\n");
+}

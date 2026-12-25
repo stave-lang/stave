@@ -1,0 +1,335 @@
+import build_cmd;
+import derived;
+import diag;
+import dup;
+import files;
+import fix_cmd;
+import fmt_cmd;
+import lex;
+import loops_cmd;
+import source;
+import test_build_cmd;
+import test_kit;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn set_of(srcs: &[&str]) -> source.SourceSet {
+    let mut s = source.empty();
+    s.file_off.push(0);
+    for k in 0..srcs.len() {
+        s.bytes.extend_from_slice(mem.str_bytes(srcs[k]));
+        s.file_off.push(s.bytes.len() as u64);
+        s.read_err.push(source.READ_OK);
+    }
+    return s;
+}
+
+fn expanded(srcs: &[&str]) -> Option<source.SourceSet> {
+    let lx = lex.Lexer.new();
+    let set = set_of(srcs);
+    let toks = lex.build(&lx, &set);
+    return derived.expand(&lx, &set, &toks);
+}
+
+fn added(src: &str) -> string.String {
+    let s = expanded(&[src]).unwrap();
+    let f = s.file(0);
+    let n = src.len();
+    debug.assert(f.len() > n && f[n] == 10, "the text stands on lines of its own after the end of the file");
+    let u = mem.str_bytes(src);
+    for i in 0..n { debug.assert(f[i] == u[i] || (f[i] == 32 && u[i] != 10), "a byte of the user stays or is a space, a newline stays"); }
+    return text.lossy_str(&f[n..f.len()]);
+}
+
+fn plain(src: &str, why: &str) {
+    debug.assert(expanded(&[src]).is_none(), why);
+}
+
+test fn files_without_a_derived_impl_stay_as_they_are() {
+    plain("", "no text");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P { fn eq(&self, o: &Self) -> bool { return true; } }\n", "an impl with a method");
+    plain("import std.cmp;\nstruct P { a: u32 }\n// impl cmp.Eq for P {}\nfn f() -> &str { return \"impl cmp.Eq for P {}\"; }\n", "a comment and a string");
+    plain("trait Eq { fn eq(&self, o: &Self) -> bool; }\nstruct P { a: u32 }\nimpl Eq for P {}\n", "a trait of the file");
+    plain("import my.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\n", "a trait of another module");
+    plain("import std.cmp as c;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\n", "a name the import does not bind");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Hash for P {}\nimpl cmp.Clone for P {}\n", "a trait the module does not have");
+    plain("struct P { a: u32 }\nimpl Copy for P {}\nimpl P {}\nfn f() {}\nfn g() -> Option<u32> {}\n", "other empty blocks");
+    plain("import std.cmp;\nimport shape;\ntype A = u32;\nimpl cmp.Eq for A {}\nimpl cmp.Eq for shape.P {}\nimpl cmp.Eq for Q {}\nimpl cmp.Eq for u32 {}\n", "no struct or enum of the file");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl<P> cmp.Eq for P {}\nimpl<cmp> cmp.Eq for P {}\n", "a parameter of the impl hides the type or the module");
+}
+
+test fn only_a_trait_that_can_be_derived_makes_a_file_a_candidate() {
+    let lx = lex.Lexer.new();
+    let set = set_of(&[
+        "impl<T: Copy> Copy for P<T> {}\n",
+        "impl<T> Send for P<fn(T) -> T> {}\nstruct Q { a: Vec<Vec<u32>> }\n",
+        "import std.cmp;\nimpl<T: cmp.Eq> cmp.Eq for P<T> {}\n",
+        "impl<T: Copy> Copy for P<T> {}\nimpl<T> clone.Clone for P<Vec<T>> {}\n",
+        "impl hash.Hash for P {}\n",
+        "impl Copy for P {}\n",
+    ]);
+    let toks = lex.build(&lx, &set);
+    let got = derived.candidates(&lx, &set, &toks);
+    debug.assert(got.as_slice().eq(&[2u32, 3, 4]), "Copy and Send are not derived");
+}
+
+test fn files_with_new_text_are_lexed_again_and_the_others_kept() {
+    let lx = lex.Lexer.new();
+    let set = set_of(&[
+        "fn a() { $ }\n",
+        "import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\nimpl cmp.Ord for P {}\n",
+        "",
+        "fn b() -> &str { return \"x\"; }\nfn c() { 'ab }\n",
+        "import std.hash;\nenum E { A, B(u32) }\nimpl hash.Hash for E {}\nfn d() { $ }\n",
+    ]);
+    let toks = lex.build(&lx, &set);
+    let wide = derived.expand(&lx, &set, &toks).unwrap();
+    let got = lex.build_again(&lx, &wide, &toks, wide.gen.file.as_slice());
+    let want = lex.build(&lx, &wide);
+    debug.assert(want.kind.len() > toks.kind.len(), "the impls got text");
+    debug.assert(got.kind.as_slice().eq(want.kind.as_slice()), "kind");
+    debug.assert(got.start.as_slice().eq(want.start.as_slice()), "start");
+    debug.assert(got.file_tok.as_slice().eq(want.file_tok.as_slice()), "file_tok");
+    debug.assert(got.stop.as_slice().eq(want.stop.as_slice()), "stop");
+    debug.assert(got.err_code.as_slice().eq(want.err_code.as_slice()), "err_code");
+    debug.assert(got.err_start.as_slice().eq(want.err_start.as_slice()), "err_start");
+    debug.assert(got.err_end.as_slice().eq(want.err_end.as_slice()), "err_end");
+    debug.assert(got.file_err.as_slice().eq(want.file_err.as_slice()), "file_err");
+}
+
+test fn a_file_with_an_error_in_reach_stays_as_it_is() {
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\nfn f() -> &str { return \"ab", "a literal that is open at the end of the file");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\nfn f() { (] }\n", "unbalanced brackets");
+    plain("import std.cmp;\nstruct P { a: u32 b: u32 }\nimpl cmp.Eq for P {}\n", "a type that does not parse");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl<T: > cmp.Eq for P {}\n", "a header that does not parse");
+    plain("import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\nconst X: u32 = 1", "a last item that is still open");
+    debug.assert(expanded(&["import std.cmp;\nstruct P { a: u32 }\nimpl cmp.Eq for P {}\nfn f() { let = 1; }\n"]).is_some(), "an error in another item does not matter");
+    let errs = ["fn f() { $ }", "fn f() { let s = \"ab\n; }", "fn f() { let c = 'a; }", "fn f() {\n /* x\n}", "fn f() { let s = f\"{x + 1}\"; }"];
+    for i in 0..errs.len() {
+        let e = errs[i];
+        debug.assert(expanded(&[f"import std.cmp;\nstruct P \{ a: u32 \}\nimpl cmp.Eq for P \{\}\n{e}".as_str()]).is_some(), e);
+    }
+    debug.assert(expanded(&["import std.cmp;\nstruct T<F: view> { a: u32 }\nimpl cmp.Eq for T<fn(u32) -> u32> {}\n"]).is_some(), "a fn type in the arguments");
+}
+
+test fn the_text_of_a_struct() {
+    let head = "import std.cmp as c;\nimport std.hash;\nimport std.clone;\nview struct P<T> { pub a: T, s: &str, q: &&u32, m: &mut u32 }\n";
+    let eq = added(f"{head}impl<\n  T: c.Eq // why\n> c.Eq for\n  P<T> \{\n\}".as_str());
+    let want = "\nimpl<   T: c.Eq        > c.Eq for   P<T> { fn eq(&self, v0_o: &Self) -> bool { if !c.Eq.eq(&self.a, &v0_o.a) { return false; } if !c.Eq.eq(self.s, v0_o.s) { return false; } if !c.Eq.eq(*self.q, *v0_o.q) { return false; } if !c.Eq.eq(&self.m, &v0_o.m) { return false; } return true; } }";
+    debug.assert(text.eq_str(eq.as_bytes(), want), eq.as_str());
+    let ord = added("import std.cmp;\nstruct P { a: u8 }\npub impl cmp.Ord for P {} // end");
+    debug.assert(text.eq_str(ord.as_bytes(), "\npub impl cmp.Ord for P { fn cmp(&self, v0_o: &Self) -> cmp.Ordering { match cmp.Ord.cmp(&self.a, &v0_o.a) { cmp.Ordering.Equal => {} v0_c => { return v0_c; } } return cmp.Ordering.Equal; } }"), ord.as_str());
+    let hash = added("import std.hash as h;\nstruct P { h: u8, v0_h: u8, v1_x: u8 }\nimpl h.Hash for P {}");
+    debug.assert(text.eq_str(hash.as_bytes(), "\nimpl h.Hash for P { fn hash(&self, v2_h: &mut h.Hasher) { h.Hash.hash(&self.h, v2_h); h.Hash.hash(&self.v0_h, v2_h); h.Hash.hash(&self.v1_x, v2_h); } }"), hash.as_str());
+    let clone = added("import std.clone;\nstruct P { a: u8, b: u8 }\nstruct Q {}\nimpl clone.Clone for P {}\nimpl clone.Clone for Q {}\n");
+    debug.assert(text.eq_str(clone.as_bytes(), "\nimpl clone.Clone for P { fn clone(&self) -> Self { return Self.{ a: clone.Clone.clone(&self.a), b: clone.Clone.clone(&self.b) }; } }\nimpl clone.Clone for Q { fn clone(&self) -> Self { return Self.{  }; } }"), clone.as_str());
+}
+
+test fn the_text_of_an_enum() {
+    let e = "enum E { A, B(u8, u8), C { x: u8 } }\n";
+    let eq = added(f"import std.cmp;\n{e}impl cmp.Eq for E \{\}".as_str());
+    debug.assert(text.eq_str(eq.as_bytes(), "\nimpl cmp.Eq for E { fn eq(&self, v0_o: &Self) -> bool { match self { E.A => { match v0_o { E.A => { } _ => { return false; } } } E.B(v0_a0, v0_a1) => { match v0_o { E.B(v0_b0, v0_b1) => { if !cmp.Eq.eq(v0_a0, v0_b0) { return false; } if !cmp.Eq.eq(v0_a1, v0_b1) { return false; } } _ => { return false; } } } E.C.{ x: v0_a2 } => { match v0_o { E.C.{ x: v0_b2 } => { if !cmp.Eq.eq(v0_a2, v0_b2) { return false; } } _ => { return false; } } } } return true; } }"), eq.as_str());
+    let hash = added(f"import std.hash;\n{e}impl hash.Hash for E \{\}".as_str());
+    debug.assert(text.eq_str(hash.as_bytes(), "\nimpl hash.Hash for E { fn hash(&self, v0_h: &mut hash.Hasher) { match self { E.A => { v0_h.write_u32(0); } E.B(v0_a0, v0_a1) => { v0_h.write_u32(1); hash.Hash.hash(v0_a0, v0_h); hash.Hash.hash(v0_a1, v0_h); } E.C.{ x: v0_a2 } => { v0_h.write_u32(2); hash.Hash.hash(v0_a2, v0_h); } } } }"), hash.as_str());
+    let one = added("import std.cmp;\nenum E { A(u8) }\nimpl cmp.Eq for E {}");
+    debug.assert(!test_kit.has(one.as_bytes(), "_ =>"), "one variant has no other");
+    let units = added("import std.hash;\nenum E { A, B }\nimpl hash.Hash for E {}");
+    debug.assert(test_kit.has(units.as_bytes(), "{ v0_h.write_u32(*self as u32); }"), units.as_str());
+    let lone = added("import std.hash;\nenum E { A }\nimpl hash.Hash for E {}");
+    debug.assert(!test_kit.has(lone.as_bytes(), "write_u32"), "one variant has no position");
+}
+
+test fn offsets_and_lines_of_the_user_stay() {
+    let a = "import std.cmp;\nfn a() {}\n";
+    let b = "import std.cmp;\nstruct P { x: u8, yy: u8 }\nimpl\n  cmp.Eq\n  for P\n{\n}\nimpl cmp.Ord for P {} fn last() {}\n";
+    let s = expanded(&[a, b, a]).unwrap();
+    debug.assert(s.files() == 3 && s.file(0).eq(mem.str_bytes(a)) && s.file(2).eq(mem.str_bytes(a)), "the other files are the same");
+    let f = s.file(1);
+    let u = mem.str_bytes(b);
+    debug.assert(s.gen.file.as_slice().eq(&[1u32, 1]) && test_kit.count(&f[0..u.len()], "\n") == test_kit.count(u, "\n") && !test_kit.has(&f[0..u.len()], "impl"), "the impls are gone, their newlines are not");
+    for r in 0..2usize {
+        let lo = s.gen.lo.as_slice()[r];
+        let head = s.gen.head.as_slice()[r];
+        for k in 0..s.gen.head_len.as_slice()[r] {
+            let c = u[(head + k) as usize];
+            debug.assert(source.origin(&s, 1, lo + k) == head + k && (f[(lo + k) as usize] == c || c == 10), "a header is read where it was written");
+        }
+        for k in s.gen.head_len.as_slice()[r]..s.gen.hi.as_slice()[r] - lo { debug.assert(source.origin(&s, 1, lo + k) == s.gen.kw.as_slice()[r], "the rest is at the keyword"); }
+        debug.assert(u[s.gen.kw.as_slice()[r] as usize..s.gen.kw.as_slice()[r] as usize + 4].eq(mem.str_bytes("impl")), "the keyword");
+    }
+    debug.assert(s.gen.part_off.as_slice().eq(&[27u32, 34, 27, 34]) && s.gen.part_len.as_slice().eq(&[1u32, 2, 1, 2]), "each call stands for a field");
+}
+
+fn row(d: &mut diag.Diags, number: u16, at: u32) {
+    d.begin(number, "");
+    d.arg("name", mem.str_bytes("x"));
+    if number == 1402 { d.arg("cycle", mem.str_bytes("x -> x")); }
+    if number == 1402 { d.role("call", 0, at, 2); }
+    d.end(0, if number == 1402 then 0 else at, 2);
+}
+
+fn refusal(d: &mut diag.Diags, at: u32) {
+    d.begin(222, "");
+    d.arg("type", mem.str_bytes("P"));
+    d.arg("trait", mem.str_bytes("std.cmp.Eq"));
+    d.arg("field", mem.str_bytes("x"));
+    d.arg("field_type", mem.str_bytes("f32"));
+    d.end(0, at, 4);
+}
+
+fn codes(d: &diag.Diags) -> string.String {
+    let mut o = string.String.new();
+    for i in 0..d.len() {
+        if d.is_hidden(i) { continue; }
+        let (c, s, z) = (d.code.as_slice()[i], d.start.as_slice()[i], d.size.as_slice()[i]);
+        o.push_str(f"{c}@{s}+{z} ".as_str());
+    }
+    return o;
+}
+
+test fn places_in_generated_text_are_told_at_the_impl() {
+    let src = "import std.cmp;\nstruct P { x: u8 }\nimpl cmp.Eq for P {}\nimpl cmp.Ord for P {}\n";
+    let s = expanded(&[src]).unwrap();
+    let (lo, two) = (s.gen.lo.as_slice()[0], s.gen.lo.as_slice()[1]);
+    let body = lo + s.gen.head_len.as_slice()[0] + 9;
+    let call = s.gen.part_key.as_slice()[0] as% u32;
+    let mut d = diag.Diags.new();
+    row(&mut d, 101, 3);
+    row(&mut d, 101, body);
+    row(&mut d, 101, lo + 5);
+    derived.settle(&mut d, &s);
+    let got = codes(&d);
+    debug.assert(text.eq_str(got.as_bytes(), "101@3+2 101@35+4 101@40+2 "), got.as_str());
+    debug.assert(d.has_edits(0) && !d.has_edits(1) && d.has_edits(2), "no edit from generated text");
+
+    let mut r = diag.Diags.new();
+    refusal(&mut r, lo);
+    row(&mut r, 101, body);
+    row(&mut r, 101, two + s.gen.head_len.as_slice()[1] + 9);
+    derived.settle(&mut r, &s);
+    let kept = codes(&r);
+    debug.assert(text.eq_str(kept.as_bytes(), "222@35+4 101@56+4 "), kept.as_str());
+
+    let mut h = diag.Diags.new();
+    refusal(&mut h, lo);
+    row(&mut h, 101, lo + 5);
+    derived.settle(&mut h, &s);
+    let header = codes(&h);
+    debug.assert(text.eq_str(header.as_bytes(), "101@40+2 "), header.as_str());
+
+    let mut c = diag.Diags.new();
+    row(&mut c, 1402, call + 2);
+    row(&mut c, 101, 3);
+    derived.settle(&mut c, &s);
+    let cycle = codes(&c);
+    debug.assert(text.eq_str(cycle.as_bytes(), "101@3+2 222@35+4 ") && c.rel_start.as_slice()[c.rel_lo.as_slice()[2] as usize] == 27, cycle.as_str());
+    let m = test_kit.messages(&c);
+    debug.assert(test_kit.has(m.as_slice(), "`P` cannot derive `std.cmp.Eq`: the derived fn would call itself"), text.lossy_str(m.as_slice()).as_str());
+
+    let mut o = diag.Diags.new();
+    row(&mut o, 1402, 5);
+    derived.settle(&mut o, &s);
+    debug.assert(o.len() == 1 && o.code.as_slice()[0] == 1402, "a cycle of written fns stays");
+}
+
+const PROGRAM: &str = "import std.clone;\nimport std.cmp;\nimport std.hash;\n\nstruct P { a: u32, b: [u8; 4] }\nimpl cmp.Eq for P {} impl cmp.Ord for P {}\nimpl\n    hash.Hash\n    for P\n{\n}\nimpl clone.Clone for P {}\nstruct Q { a: u32, b: [u8; 4] }\nimpl cmp.Eq for Q {} impl cmp.Ord for Q {} impl hash.Hash for Q {} impl clone.Clone for Q {}\n\nfn total(xs: &[u32]) -> u32 {\n    let mut s: u32 = 0;\n    for x in xs { s = s +% *x; }\n    return s;\n}\n\nfn main() {\n    let p = P.{ a: 1, b: [0; 4] };\n    let q = Q.{ a: total(&[1u32, 2]), b: [0; 4] };\n    let mut h = hash.Hasher.new();\n    p.hash(&mut h);\n    q.hash(&mut h);\n    let _ = p.eq(&p.clone()) && q.eq(&q.clone()) && p.cmp(&p).is_eq() && q.cmp(&q).is_eq();\n}\n";
+
+fn inside(out: &[u8], what: &str) {
+    let lines = test_kit.count(mem.str_bytes(PROGRAM), "\n");
+    let words = ["main.stv:", "main.stv\",\"line\":"];
+    let mut seen: usize = 0;
+    for w in 0..2usize {
+        let word = mem.str_bytes(words[w]);
+        let mut i: usize = 0;
+        while i + word.len() < out.len() {
+            if !out[i..i + word.len()].eq(word) {
+                i = i + 1;
+                continue;
+            }
+            i = i + word.len();
+            let mut n: usize = 0;
+            while out[i] >= 48 && out[i] <= 57 {
+                n = n * 10 + (out[i] - 48) as usize;
+                i = i + 1;
+            }
+            debug.assert(n >= 1 && n <= lines, f"{what}: line {n} of {lines}".as_str());
+            seen = seen + 1;
+        }
+    }
+    debug.assert(seen > 0, f"{what}: no place".as_str());
+}
+
+fn report(src: &str, set: fn(&mut build_cmd.Cli)) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(false);
+    set(&mut cli);
+    return test_build_cmd.run_disk_cli(src, &mut cli);
+}
+
+test fn no_report_names_a_line_past_the_end() {
+    for json in 0..2u32 {
+        let j = json == 1;
+        let mut fx = report(PROGRAM, fn(c: &mut build_cmd.Cli) {
+            c.effects = true;
+            c.json = j;
+        });
+        let e = mem.replace(&mut fx.effects, Option.None).unwrap();
+        inside(e.as_slice(), "effects");
+        debug.assert(test_kit.has(e.as_slice(), "main.P.hash") && (j || test_kit.has(e.as_slice(), "main.stv:7:1: main.P.hash")), text.lossy_str(e.as_slice()).as_str());
+        let mut lp = report(PROGRAM, fn(c: &mut build_cmd.Cli) {
+            c.report = build_cmd.REPORT_LOOPS;
+            c.json = j;
+        });
+        let l = mem.replace(&mut lp.loops, Option.None).unwrap();
+        inside(l.as_slice(), "loops");
+    }
+    let mut dp = report(PROGRAM, fn(c: &mut build_cmd.Cli) {
+        c.report = build_cmd.REPORT_DUP;
+        c.min_size = 1;
+    });
+    let outcome = mem.replace(&mut dp.dup, Option.None).unwrap();
+    debug.assert(outcome.status == dup.REP_OK && outcome.report.compared > 0 && outcome.report.classes.len() == 0, "two equal derived impls are no duplicate");
+}
+
+test fn errors_of_a_derived_impl_name_the_impl() {
+    let src = "import std.cmp;\nimport std.hash;\n\nstruct P { a: u32, x: f32 }\nimpl\n    cmp.Eq for P {\n}\nimpl hash.Hash for P {}\n\nfn f() -> u32 { return zz; }\n\nfn main() {}\n";
+    let r = report(src, fn(c: &mut build_cmd.Cli) {});
+    let m = text.lossy_str(&r.err.as_slice()[0..r.shown]);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.count(m.as_bytes(), "error[") == 3, m.as_str());
+    debug.assert(test_kit.has(m.as_bytes(), "main.stv:5:1: error[E0222]: `P` cannot derive `std.cmp.Eq`: field `x` has type `f32`") && test_kit.has(m.as_bytes(), "main.stv:4:20: `x` declared here"), m.as_str());
+    debug.assert(test_kit.has(m.as_bytes(), "main.stv:8:1: error[E0222]: `P` cannot derive `std.hash.Hash`") && test_kit.has(m.as_bytes(), "main.stv:10:24: error[E0101]"), m.as_str());
+    let js = report(src, fn(c: &mut build_cmd.Cli) { c.json = true; });
+    debug.assert(test_kit.has(js.err.as_slice(), "\"line\":5,\"col\":1,\"len\":4,\"offset\":62}"), text.lossy_str(js.err.as_slice()).as_str());
+}
+
+test fn the_fix_offers_only_an_impl_this_package_may_write() {
+    let src = "import std.cmp;\nimport std.vec;\n\nstruct Plain { n: u32 }\nstruct A { v: vec.Vec<Plain> }\nimpl cmp.Eq for A {}\nstruct B { v: [Plain; 2] }\nimpl cmp.Eq for B {}\nstruct C { v: Plain }\nimpl cmp.Eq for C {}\nview struct D { v: &[u32] }\nimpl cmp.Ord for D {}\n\nfn main() {}\n";
+    let r = report(src, fn(c: &mut build_cmd.Cli) {});
+    let m = text.lossy_str(&r.err.as_slice()[0..r.shown]);
+    debug.assert(test_kit.count(m.as_bytes(), "error[E0222]") == 4, m.as_str());
+    debug.assert(test_kit.count(m.as_bytes(), "this package cannot implement it for") == 3, m.as_str());
+    debug.assert(test_kit.count(m.as_bytes(), "fix: implement `std.cmp.Eq` for `Plain`, or write") == 1, m.as_str());
+}
+
+test fn a_fix_edits_the_text_of_the_user() {
+    let src = "import std.clone;\nimport std.cmp;\n\nstruct P { a: u32 }\n\nimpl cmp.Eq for P {}\n\nimpl clone.Clone for P {}\n\nfn get() -> u32 {\n    return 1;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    p.eq(&p.clone());\n    get();\n}\n";
+    let dir = test_kit.scratch_dir("derived");
+    let path = f"{dir}/main.stv";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, &tgt, false, &[0u16][0..0]);
+    test_kit.remove_tree(dir.as_str());
+    let want = "import std.clone;\nimport std.cmp;\n\nstruct P { a: u32 }\n\nimpl cmp.Eq for P {}\n\nimpl clone.Clone for P {}\n\nfn get() -> u32 {\n    return 1;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = p.eq(&p.clone());\n    let _ = get();\n}\n";
+    let mut got = string.String.new();
+    for f in 0..fx.set.files() {
+        if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.push_str(text.lossy_str(fx.set.file(f)).as_str()); }
+    }
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 2 && text.eq_str(got.as_bytes(), want), got.as_str());
+}

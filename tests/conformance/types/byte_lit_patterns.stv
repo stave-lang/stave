@@ -1,0 +1,40 @@
+//~ CHECK-ONLY
+fn f(x: u8, s: &[u8]) {
+    match x {
+        b'a' => {}
+        97 => {} //~ ERROR E0301
+        _ => {}
+    }
+    match s {
+        b"a" => {}
+        b"\x61" => {} //~ ERROR E0301
+        _ => {}
+    }
+    match x {
+        b'z'..=b'a' => {} //~ ERROR E0301
+        _ => {}
+    }
+    match x { //~ ERROR E0300
+        b'a' => {}
+    }
+    match s { //~ ERROR E0300
+        b"a" => {}
+    }
+    match *s {
+        b"a" => {} //~ ERROR E0206
+        _ => {}
+    }
+    match s {
+        b"a"..=b"b" => {} //~ ERROR E0206
+        _ => {}
+    }
+}
+
+fn all(x: u8) {
+    match x {
+        b'\x00'..=b'\x7f' => {}
+        b'\x80'..=b'\xff' => {}
+    }
+}
+
+fn main() {}

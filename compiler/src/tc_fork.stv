@@ -88,6 +88,8 @@ fn gens(g: &consteval.Gens) -> consteval.Gens {
         is_const: col(&g.is_const),
         cty: col(&g.cty),
         is_view: col(&g.is_view),
+        stand: col(&g.stand),
+        way: rows(&g.way),
     };
 }
 
@@ -132,6 +134,13 @@ fn embeds(e: &consteval.EmbedCache) -> consteval.EmbedCache {
         data: rows(&e.data),
         asked: e.asked,
     };
+}
+
+fn runs(c: &consteval.Cx) -> consteval.Runs {
+    let mut r = consteval.Runs.new(0, consteval.Trail.new(), c.run.assert_d);
+    r.kept.take(&c.run.kept);
+    r.fails.take(&c.run.fails);
+    return r;
 }
 
 fn eval_ctx(c: &consteval.Cx, uses: consteval.Uses, parent: vec.Vec<u32>) -> consteval.Cx {
@@ -194,6 +203,7 @@ fn eval_ctx(c: &consteval.Cx, uses: consteval.Uses, parent: vec.Vec<u32>) -> con
         lay_err: col(&c.lay_err),
         ty_said: col(&c.ty_said),
         emb: embeds(&c.emb),
+        run: runs(c),
     };
 }
 

@@ -1,0 +1,73 @@
+//~ STDOUT try_convert_layers.stdout
+//~ EXIT 0
+import std.atomic;
+import std.convert;
+import std.io;
+import std.string;
+
+static MADE: atomic.U64 = atomic.U64.new(0);
+static GONE: atomic.U64 = atomic.U64.new(0);
+
+struct Tok { pub id: u32 }
+impl Drop for Tok {
+    fn drop(&mut self) {
+        let _ = GONE.fetch_add(1);
+        io.print(f"drop {self.id}\n");
+    }
+}
+fn tok(id: u32) -> Tok {
+    let _ = MADE.fetch_add(1);
+    return Tok.{ id: id };
+}
+
+struct Low { t: Tok, msg: string.String }
+struct Mid { t: Tok, msg: string.String, extra: Tok }
+enum Top { Mid(Mid), Low(Low), Other }
+
+impl convert.FromErr<Low> for Mid {
+    fn from_err(e: Low) -> Self {
+        let Low.{ t, msg } = e;
+        return Mid.{ t: t, msg: msg, extra: tok(100) };
+    }
+}
+impl convert.FromErr<Mid> for Top { fn from_err(e: Mid) -> Self { return Top.Mid(e); } }
+impl convert.FromErr<Low> for Top { fn from_err(e: Low) -> Self { return if e.t.id == 9 then Top.Other else Top.Low(e); } }
+
+fn low(n: u32) -> Result<Tok, Low> {
+    if n % 2 == 1 { return Result.Err(Low.{ t: tok(n), msg: f"low {n}" }); }
+    return Result.Ok(tok(n));
+}
+
+fn mid(n: u32) -> Result<Tok, Mid> {
+    let keep = tok(1000 + n);
+    let v = low(n)?;
+    return Result.Ok(v);
+}
+
+fn top(n: u32) -> Result<u32, Top> {
+    let a = mid(n)?;
+    let mut sum = a.id;
+    for i in 0..3u32 {
+        let k = tok(2000 + i);
+        sum = sum + low(n + i * 9)?.id + mid(i * 2)?.id;
+    }
+    return Result.Ok(sum);
+}
+
+fn show(n: u32) {
+    io.print(f"-- {n}\n");
+    match top(n) {
+        Result.Ok(v) => { io.print(f"ok {v}\n"); }
+        Result.Err(Top.Mid(m)) => { io.print(f"mid {m.t.id} {m.msg} {m.extra.id}\n"); }
+        Result.Err(Top.Low(l)) => { io.print(f"low {l.t.id} {l.msg}\n"); }
+        Result.Err(Top.Other) => { io.print("other\n"); }
+    }
+    let (a, b) = (MADE.load(), GONE.load());
+    io.print(f"made {a} gone {b}\n");
+}
+
+fn main() {
+    show(1);
+    show(0);
+    show(2);
+}

@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v4
+fn f(a: u16x8, b: u32x4, c: u16x4, d: u32x2, e: u16x32) {
+    strict {
+        let k = a.unzip_even(a);
+        let l = b.unzip_even(b);
+        let m = e.unzip_even(e);
+        let n = c.unzip_even(c); //~ ERROR E0701
+        let o = d.unzip_even(d); //~ ERROR E0701
+        let p = b.zip_lo(b);     //~ ERROR E0701
+    }
+}
+
+fn main() {}

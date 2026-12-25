@@ -266,6 +266,5 @@ test fn recursion_errors_stop_loops() {
 
     let partial = "struct Box<T> { x: T }\nfn f(n: u32) -> u32 {\n    for i in 0..n {}\n    if n == 0 { return 0; }\n    return f(n - 1);\n}\nfn main() { let b = Box.{ x: 1u32 }; let _ = f(b.x); }\n";
     let r4 = test_build_cmd.run_report(partial, build_cmd.REPORT_LOOPS, false);
-    debug.assert(r4.code == fmt_cmd.EXIT_USAGE && r4.loops.is_none(), "unworded cycle exits 2 in loops");
-    debug.assert(test_kit.has(r4.err.as_slice(), "`recursion` is not implemented yet"), "recursion refusal on stderr, no report");
+    debug.assert(r4.code == fmt_cmd.EXIT_USER && r4.loops.is_none() && test_kit.has(r4.err.as_slice(), "error[E1402]"), "a cycle beside an inferred struct literal exits 1 in loops, no report");
 }

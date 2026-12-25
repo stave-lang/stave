@@ -1,0 +1,41 @@
+//~ STDOUT cycle_marked_run.stdout
+//~ EXIT 0
+import std.io;
+
+struct W<T> { g: T, k: u32 }
+
+impl Drop for W<u8> {
+    rec fn drop(&mut self) {
+        io.print(f"u8 {self.k}\n");
+        if self.k > 0 { both(self.k - 1); }
+    }
+}
+
+impl Drop for W<u16> {
+    rec fn drop(&mut self) {
+        io.print(f"u16 {self.k}\n");
+        if self.k > 1 { both(self.k - 2); }
+    }
+}
+
+rec fn both(k: u32) {
+    let a = W::<u16>.{ g: 1, k: k };
+    let b = W::<u8>.{ g: 1, k: k };
+}
+
+rec fn walk<T: Copy>(x: T, n: u32) -> u32 {
+    if n == 0 { return 1; }
+    return right(x, n - 1) + left(x, n - 1);
+}
+
+rec fn left<T>(x: T, n: u32) -> u32 { return top(n); }
+
+rec fn right<T>(x: T, n: u32) -> u32 { return top(n); }
+
+rec fn top(n: u32) -> u32 { return walk(1u8, n) + walk(1u16, n); }
+
+fn main() {
+    both(2);
+    let r = top(3);
+    io.print(f"{r}\n");
+}

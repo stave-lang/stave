@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+import std.fmt;
+
+struct B<U: view> { u: U }
+struct S<T: view> { v: T }
+
+trait Show {
+    fn show(&self) -> u32;
+}
+
+impl<U> Show for B<U> {
+    fn show(&self) -> u32 { return 0; }
+}
+
+impl<T: Show> Display for S<T> {
+    fn fmt<X: Write>(&self, w: &mut X) {}
+}
+
+fn f(s: &S<B<&u32>>) {
+    let t = f"{s}"; //~ ERROR E0208
+}
+
+fn main() {}

@@ -3,6 +3,7 @@
 // (`display`): an ADT by its declared name, a generic param by its name in the signature's
 // generics (`T<i>` past them), at most 64 levels deep and about 4096 bytes long, `..` past that.
 import ast;
+import const_code;
 import consteval;
 import decls;
 import diag;
@@ -405,13 +406,13 @@ pub fn float_case(tab: &types.Table, ty: u32, lit: &[u8]) -> &str {
 // none.
 pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER { return 202; }
-    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG || code == consteval.EV_NOT_VALUE || code == consteval.EV_TYPE_ARGS { return 201; }
+    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG || code == consteval.EV_NOT_VALUE || code == consteval.EV_TYPE_ARGS || code == consteval.EV_ARITY { return 201; }
     if code == consteval.EV_NO_OP { return 206; }
     if code == consteval.EV_MALFORMED || code == consteval.EV_FLOAT || code == consteval.EV_RANGE || code == consteval.EV_INDEX { return 203; }
     if code == consteval.EV_LOSSY { return 204; }
     if code == consteval.EV_ALIGN_POWER || code == consteval.EV_ALIGN_MAX { return 606; }
     if code == consteval.EV_SHIFT { return 205; }
-    if code == consteval.EV_DATA_SIZE || code == consteval.EV_DATA_OVER || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_GENERIC { return 904; }
+    if code == consteval.EV_DATA_SIZE || code == consteval.EV_DATA_OVER || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_CYCLE || code == consteval.EV_GENERIC || consteval.is_run(code) { return 904; }
     if code == consteval.EV_NO_LAYOUT { return 911; }
     if code == consteval.EV_NOT_TYPE || code == consteval.EV_NOT_TRAIT { return 101; }
     if code == consteval.EV_NEVER { return 209; }
@@ -421,6 +422,65 @@ pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_EMBED { return 1004; }
     if code == consteval.EV_NO_FIELD || code == consteval.EV_MISSING_FIELD { return 208; }
     return 0;
+}
+
+fn malformed_case(src: &[u8]) -> &str {
+    if src.len() == 0 || src[0] != 98 { return "malformed"; }
+    return if consteval.byte_check(src) == consteval.BY_WIDE then "byte" else "malformed-byte";
+}
+
+pub fn lossy(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], src: u32, dst: u32) {
+    let tab = &sg.cx.tab;
+    let adt = if tab.tag_of(src) == types.TK_ADT then tab.a_of(src) else NONE;
+    let of_enum = adt != NONE && ds.kind.as_slice()[adt as usize] == decls.DK_ENUM;
+    let plain = of_enum && decls.is_fieldless_enum(ds, adt);
+    d.begin(204, if plain then "enum" else if of_enum then "enum-payload" else "");
+    buf.clear();
+    display(buf, sg, ds, nm, sc, src);
+    d.arg("from", buf.as_slice());
+    buf.clear();
+    display(buf, sg, ds, nm, sc, dst);
+    d.arg("to", buf.as_slice());
+    if plain {
+        let n = decls.variant_count(ds, adt);
+        buf.clear();
+        text.push_u32(buf, n);
+        d.arg("count", buf.as_slice());
+        let last = if n > 0 then n - 1 else 0;
+        buf.clear();
+        text.push_u32(buf, last);
+        d.arg("last", buf.as_slice());
+        d.arg("least", mem.str_bytes(if last < 256 then "u8" else if last < 65536 then "u16" else "u32"));
+    }
+}
+
+fn run_diag(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, k: usize) {
+    let r = &sg.cx.rep;
+    let code = r.code.as_slice()[k];
+    let y = r.y.as_slice()[k];
+    let sub = (y & 0xff) as% u8;
+    d.begin(904, if code == consteval.EV_OUTSIDE then "outside" else if code == consteval.EV_STEPS then "steps" else if code == consteval.EV_CELLS then "cells" else if code == consteval.EV_FRAMES then "frames" else if code == consteval.EV_TOTAL_STEPS then "total-steps" else "trap");
+    if code == consteval.EV_OUTSIDE {
+        let n = ds.name.as_slice()[r.ty.as_slice()[k] as usize];
+        d.arg("name", if n == NONE then mem.str_bytes("") else nm.tab.text(n as usize));
+        d.arg("form", mem.str_bytes(const_code.form_text(sub)));
+    } else if code == consteval.EV_TRAP {
+        d.arg("trap", mem.str_bytes(const_code.trap_text(sub)));
+    } else {
+        buf.clear();
+        text.push_u64(buf, if code == consteval.EV_STEPS then (if sub == 1 then const_code.BODY_STEPS else const_code.ITEM_STEPS) else if code == consteval.EV_CELLS then const_code.CELL_LIMIT as u64 else if code == consteval.EV_FRAMES then const_code.FRAME_LIMIT as u64 else const_code.TOTAL_STEPS);
+        d.arg("limit", buf.as_slice());
+    }
+    let tr = &sg.cx.run.trail;
+    let lo = r.x.as_slice()[k] as usize;
+    for i in lo..lo + (y >> 8) as usize {
+        let f = cut.file.as_slice()[tr.item.as_slice()[i] as usize] as usize;
+        let s = t.start.as_slice()[tr.lo.as_slice()[i] as usize];
+        let e = tok_end(lx, set, t, f, tr.hi.as_slice()[i]);
+        let role = tr.role.as_slice()[i];
+        if role == consteval.AT_CALL && code == consteval.EV_FRAMES { continue; }
+        d.role(if role == consteval.AT_CALL then "call" else if role == consteval.AT_FORM then "form" else "operation", f as% u32, s, e - s);
+    }
 }
 
 // Each row const evaluation reported (`consteval.Reports`) as a diagnostic; an operand is its
@@ -470,7 +530,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_MALFORMED {
-            d.begin(eval_code(code), "malformed");
+            d.begin(eval_code(code), malformed_case(src));
             d.arg("literal", src);
         } else if code == consteval.EV_FLOAT {
             d.begin(eval_code(code), float_case(&sg.cx.tab, ty, src));
@@ -479,13 +539,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_LOSSY {
-            d.begin(eval_code(code), "");
-            buf.clear();
-            display(&mut buf, sg, ds, nm, &sc, ty);
-            d.arg("from", buf.as_slice());
-            buf.clear();
-            display(&mut buf, sg, ds, nm, &sc, x);
-            d.arg("to", buf.as_slice());
+            lossy(d, &mut buf, sg, ds, nm, &sc, ty, x);
         } else if code == consteval.EV_RANGE || code == consteval.EV_INDEX {
             d.begin(eval_code(code), if code == consteval.EV_RANGE then "" else if x == 0 then "index-empty" else "index");
             d.arg("literal", src);
@@ -546,11 +600,18 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 text.push_u64(&mut buf, bytes);
                 d.arg("bytes", buf.as_slice());
             }
+        } else if code == consteval.EV_FORM && x == consteval.W_PARAM {
+            d.begin(eval_code(code), "const-param");
+            buf.clear();
+            diag.push_collapsed(&mut buf, src);
+            d.arg("name", buf.as_slice());
         } else if code == consteval.EV_FORM {
             d.begin(eval_code(code), "");
             d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_OUTSIDE then "an expression outside the const-expr forms" else "a non-const item"));
         } else if code == consteval.EV_DEPTH {
             d.begin(eval_code(code), "depth");
+        } else if code == consteval.EV_CYCLE {
+            d.begin(eval_code(code), "own-value");
         } else if code == consteval.EV_GENERIC {
             d.begin(eval_code(code), "generic");
             d.arg("name", mem.str_bytes(if x == 1 then "size_of" else "align_of"));
@@ -558,6 +619,8 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             buf.clear();
             diag.push_collapsed(&mut buf, &set.file(f)[t.start.as_slice()[ty as usize] as usize..ae as usize]);
             d.arg("type", buf.as_slice());
+        } else if consteval.is_run(code) {
+            run_diag(d, &mut buf, sg, ds, nm, lx, set, t, cut, k);
         } else if code == consteval.EV_NO_LAYOUT {
             d.begin(eval_code(code), "");
             buf.clear();
@@ -583,6 +646,16 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         } else if code == consteval.EV_NOT_VALUE {
             d.begin(eval_code(code), "not-value");
             d.arg("operand", src);
+        } else if code == consteval.EV_ARITY {
+            d.begin(eval_code(code), "arity");
+            let head = t.start.as_slice()[r.y.as_slice()[k] as usize] as usize;
+            d.arg("operand", &set.file(f)[head..t.start.as_slice()[r.lo.as_slice()[k] as usize] as usize]);
+            buf.clear();
+            text.push_u64(&mut buf, ty as u64);
+            d.arg("count", buf.as_slice());
+            buf.clear();
+            text.push_u64(&mut buf, x as u64);
+            d.arg("given", buf.as_slice());
         } else if code == consteval.EV_TYPE_ARGS {
             d.begin(eval_code(code), "type-args");
             d.arg("operand", src);
@@ -760,13 +833,15 @@ pub fn sigs_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
             buf.clear();
             display(&mut buf, sg, ds, nm, sc, r.ty.as_slice()[k]);
             d.arg("type", buf.as_slice());
-        } else if code == sigs.D_E0904_CYCLE || code == sigs.D_E0904_TOTAL {
+        } else if code == sigs.D_E0904_CYCLE || code == sigs.D_E0904_OWN || code == sigs.D_E0904_TOTAL {
             let total = code == sigs.D_E0904_TOTAL;
             let nb = r.b.as_slice()[k] as usize;
-            d.begin(904, if total then "total" else "cycle");
-            buf.clear();
-            tok_text(&mut buf, lx, set, t, f, lo);
-            d.arg("name", buf.as_slice());
+            d.begin(904, if total then "total" else if code == sigs.D_E0904_OWN then "own-value" else "cycle");
+            if code != sigs.D_E0904_OWN {
+                buf.clear();
+                tok_text(&mut buf, lx, set, t, f, lo);
+                d.arg("name", buf.as_slice());
+            }
             if total {
                 let hw = r.pool.as_slice()[a as usize + 2 * nb] as u64;
                 let lw = r.pool.as_slice()[a as usize + 2 * nb + 1] as u64;

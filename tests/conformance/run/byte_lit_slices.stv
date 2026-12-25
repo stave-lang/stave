@@ -1,0 +1,19 @@
+//~ ARGS --release
+//~ STDOUT byte_lit_slices.stdout
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at byte_lit_slices.stv:17:"
+import std.io;
+fn main() {
+    let h = b"hello";
+    let a = h.len();
+    let n = &h[1..a];
+    let m = &b""[0..];
+    let k = &b"abc"[3..];
+    let mut t = 0u32;
+    for i in 0..n.len() { t = t + n[i] as u32; }
+    let q = m.len() + k.len();
+    io.print(f"{t} {q}\n");
+    let j = a + 3;
+    let z = h[j];
+    io.print(f"{z}\n");
+}

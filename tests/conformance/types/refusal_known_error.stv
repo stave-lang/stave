@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+trait Mk<T> { fn get(&self) -> u32; }
+trait A { fn next(&mut self) -> Nope; } //~ ERROR E0101
+trait B { fn next(&mut self) -> Option<u32>; }
+struct S {}
+
+impl Mk<Nope> for S { fn get(&self) -> u32 { return 1; } } //~ ERROR E0101
+impl Mk<u64> for S { fn get(&self) -> u32 { return 2; } }
+
+fn on_impls(s: S) -> u32 {
+    return s.get();
+}
+
+fn on_bounds<X: Mk<u32> + Mk<Nope>>(x: X) -> u32 { //~ ERROR E0101
+    return x.get();
+}
+
+fn in_loop<X: A + B>(x: X) {
+    let mut s = x;
+    for v in &mut s {} //~ ERROR E0908
+}

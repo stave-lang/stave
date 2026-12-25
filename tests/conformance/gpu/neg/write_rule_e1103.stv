@@ -1,5 +1,6 @@
 //~ CHECK-ONLY
 // E1103: direct writes and `&mut` borrows on Out, AtomicOut, Shared; E0803 on safe Shared indexing read.
+import std.convert;
 import std.gpu;
 
 kernel fn bad_global_writes(t: gpu.Thread1, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>) {
@@ -16,6 +17,34 @@ fn bad_shared(sh: gpu.Shared<[f32; 4]>) {
     let _r = &mut sh[2]; //~ ERROR E1103
 }
 
+struct Low { n: u32 }
+struct App { n: u32 }
+impl convert.FromErr<Low> for App {
+    fn from_err(e: Low) -> Self { return App.{ n: e.n }; }
+}
+
+fn some(sh: gpu.Shared<[f32; 4]>) -> Option<gpu.Shared<[f32; 4]>> from sh { return Option.Some(sh); }
+fn low(sh: gpu.Shared<[f32; 4]>) -> Result<gpu.Shared<[f32; 4]>, Low> from sh { return Result.Ok(sh); }
+
+fn bad_after_try(sh: gpu.Shared<[f32; 4]>) -> Option<u32> {
+    let _r = &mut some(sh)?[1]; //~ ERROR E1103
+    return Option.Some(0);
+}
+
+fn bad_after_conversion(sh: gpu.Shared<[f32; 4]>) -> Result<u32, App> {
+    let _r = &mut low(sh)?[1]; //~ ERROR E1103
+    return Result.Ok(0);
+}
+
+fn bad_write_after_try(sh: gpu.Shared<[f32; 4]>) -> Option<u32> {
+    some(sh)?[0] = 1.0f32; //~ ERROR E1103
+    //~^ ERROR E0503
+    return Option.Some(0);
+}
+
 fn main() {
     let _ = bad_shared;
+    let _ = bad_after_try;
+    let _ = bad_after_conversion;
+    let _ = bad_write_after_try;
 }

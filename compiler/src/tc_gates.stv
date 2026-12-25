@@ -38,10 +38,10 @@ import std.vec;
 const NONE: u32 = idx.NONE;
 const UNK: u32 = tc_rows.UNK;
 
-// Shift amount forms (`CL_E_FORM`).
 pub const F_NONE: u8 = 0;
 pub const F_CONST: u8 = 1;
 pub const F_VECTOR: u8 = 2;
+const F_NARROW: u8 = 3;
 
 // Classes (`CL_C_CLASS`); `C_NONE`: the table lists no cell.
 const C_N: u8 = 0;
@@ -70,6 +70,7 @@ const OP_TAIL_EXACT: u32 = 41;
 
 // A `blk` entry of an `emulate` statement (its keyword token, this bit set).
 const EMULATE: u32 = 0x8000_0000;
+const LITERALS: u32 = 0x4000_0000;
 
 // The tier floors (feature bits): x86-64 v3 `avx2`, v4 the AVX-512 members of `v4` (`avx512f`,
 // `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`), the register widths 256 and 512 bits; AArch64
@@ -80,27 +81,42 @@ pub const V3_FLOOR: u64 = 0x4;
 pub const V4_FLOOR: u64 = 0x7c0;
 const SVE_FLOOR: u64 = 0x20_0000;
 
-const TOK_OP_LUT: [u8; 256] = [
-    255, 21, 255, 255, 14, 255, 255, 255, 255, 2, 6, 255, 255, 9, 255, 0,
-    4, 255, 255, 7, 255, 255, 1, 5, 255, 255, 255, 8, 255, 255, 255, 255,
-    255, 255, 3, 255, 255, 255, 255, 22, 10, 12, 255, 255, 23, 255, 20, 255,
-    24, 25, 11, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 16, 255, 255, 255, 255, 26, 27, 30, 255, 28, 29, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-];
+fn tok_op(op: u8) -> u8 {
+    return match op {
+        terminals.T_PLUS => 0,
+        terminals.T_MINUS => 1,
+        terminals.T_STAR => 2,
+        terminals.T_SLASH => 3,
+        terminals.T_PLUS_PERCENT => 4,
+        terminals.T_MINUS_PERCENT => 5,
+        terminals.T_STAR_PERCENT => 6,
+        terminals.T_PLUS_PIPE => 7,
+        terminals.T_MINUS_PIPE => 8,
+        terminals.T_STAR_PIPE => 9,
+        terminals.T_LT_LT => 10,
+        terminals.T_GT_GT => 11,
+        terminals.T_LT_LT_PERCENT => 12,
+        terminals.T_GT_GT_PERCENT => 13,
+        terminals.T_AMP => 14,
+        terminals.T_PIPE => 15,
+        terminals.T_CARET => 16,
+        terminals.T_EQ_EQ => 20,
+        terminals.T_BANG_EQ => 21,
+        terminals.T_LT => 22,
+        terminals.T_LT_EQ => 23,
+        terminals.T_GT => 24,
+        terminals.T_GT_EQ => 25,
+        terminals.T_KW_AS => 26,
+        terminals.T_AS_PERCENT => 27,
+        terminals.T_AS_PIPE => 28,
+        terminals.T_AS_TILDE => 29,
+        terminals.T_AS_QUESTION => 30,
+        _ => 255,
+    };
+}
 
 fn binop_op(op: u8, mask: bool) -> u32 {
-    let v = TOK_OP_LUT[op as usize];
+    let v = tok_op(op);
     if mask {
         return if v >= 14 && v <= 16 then (v + 3) as u32 else NONE;
     }
@@ -108,12 +124,24 @@ fn binop_op(op: u8, mask: bool) -> u32 {
 }
 
 fn compare_op(op: u8) -> u32 {
-    let v = TOK_OP_LUT[op as usize];
+    let v = tok_op(op);
     return if v >= OP_EQ as% u8 && v < OP_CAST as% u8 then v as u32 else NONE;
 }
 
+fn literal_args(t: &lex.Tokens, tree: &ast.Ast, base: usize, args: usize) -> bool {
+    let ks = tree.kids.row(args);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        let mut a = tree.tok.as_slice()[c];
+        if t.kind.as_slice()[a as usize] == terminals.T_MINUS { a = a + 1; }
+        let k = t.kind.as_slice()[a as usize];
+        if tree.tok_end.as_slice()[c] != a + 1 || (k != terminals.T_INT_LIT && k != terminals.T_FLOAT_LIT && k != terminals.T_BYTE_LIT) { return false; }
+    }
+    return true;
+}
+
 fn cast_op(op: u8) -> u32 {
-    let v = TOK_OP_LUT[op as usize];
+    let v = tok_op(op);
     return if v >= OP_CAST as% u8 && v <= (OP_CAST + 4) as% u8 then v as u32 else NONE;
 }
 
@@ -209,8 +237,11 @@ fn worse(a: u8, b: u8) -> u8 {
 }
 
 impl tc_rows.Typeck {
-    // Before the walk enters row r: a `strict` or `emulate` statement opens its block.
     pub fn gate_enter(&mut self, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
+        if tree.kind.as_slice()[r] == node_kinds.KIND_ARGS {
+            if self.blk.len() > 0 && tc_builtins.is_of(self.acc.as_slice()[r - self.org]) && literal_args(t, tree, self.base, r) { self.blk.push(tree.tok.as_slice()[r] | LITERALS); }
+            return;
+        }
         if tree.kind.as_slice()[r] != node_kinds.KIND_STMT { return; }
         let a = tree.tok.as_slice()[r];
         let k = t.kind.as_slice()[a as usize];
@@ -218,10 +249,10 @@ impl tc_rows.Typeck {
         if k == terminals.T_KW_EMULATE { self.blk.push(a | EMULATE); }
     }
 
-    // After the walk finishes row r: the block it opened closes.
     pub fn gate_leave(&mut self, tree: &ast.Ast, r: usize) {
-        let n = self.blk.len();
+        let mut n = self.blk.len();
         if n == 0 || tree.kind.as_slice()[r] != node_kinds.KIND_STMT { return; }
+        while self.blk.as_slice()[n - 1] & LITERALS != 0 { n = n - 1; }
         if self.blk.as_slice()[n - 1] & ~EMULATE == tree.tok.as_slice()[r] { self.blk.truncate(n - 1); }
     }
 
@@ -251,6 +282,7 @@ impl tc_rows.Typeck {
         let mut em = false;
         for i in 0..self.blk.len() {
             let w = self.blk.as_slice()[i];
+            if w & LITERALS != 0 { continue; }
             if w & EMULATE != 0 { em = true; } else { st = w; }
         }
         if st != NONE {
@@ -278,7 +310,9 @@ impl tc_rows.Typeck {
         if hi == 0 { return; }
         let mut key = vec.Vec::<u8>.new();
         if !key_of(&mut key, tab, ty) { return; }
-        let mut class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        let narrow = form == F_NONE && tab.tag_of(ty) == types.TK_VECTOR && tc_builtins.lane_bits(tab, tab.a_of(ty)) * tab.b_of(ty) < 128;
+        let mut class = if narrow then self.gate_cell(tab, b, ty, key.as_slice(), F_NARROW) else C_NONE;
+        if class == C_NONE { class = self.gate_cell(tab, b, ty, key.as_slice(), form); }
         if force_m || vec_bits(tab, ty) > self.max_native_bits() { class = worse(class, C_M); }
         self.gate_class(tok, b, class, ty);
     }
@@ -389,8 +423,16 @@ impl tc_rows.Typeck {
             self.gate(tab, tok, OP_MASK_SELECT, v, F_NONE);
             return;
         }
+        let form = if tc_builtins.is_of(callee) && self.of_literals(tree, args) then F_CONST else F_NONE;
         let wide_res = v != NONE && !tc_rows.is_lit(v) && vec_bits(tab, v) > self.max_native_bits();
-        self.gate_at(tab, tok, callee, c, F_NONE, wide_res);
+        self.gate_at(tab, tok, callee, c, form, wide_res);
+    }
+
+    fn of_literals(&mut self, tree: &ast.Ast, args: u32) -> bool {
+        let n = self.blk.len();
+        if args == NONE || n == 0 || self.blk.as_slice()[n - 1] != tree.tok.as_slice()[args as usize] | LITERALS { return false; }
+        self.blk.truncate(n - 1);
+        return true;
     }
 }
 

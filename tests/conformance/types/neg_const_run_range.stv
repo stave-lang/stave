@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+fn local(n: u32) -> u32 {
+    let r = 0u32..3;
+    let s = r;
+    return n;
+}
+fn element() -> u32 {
+    let a = [0u32..3];
+    return 1;
+}
+fn set() -> u32 {
+    let mut r = 0u32..3;
+    r = 1u32..2;
+    return 1;
+}
+fn head(n: u32) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..n { t = t + i; }
+    return t;
+}
+
+const A: u32 = local(3);  //~ ERROR E0904
+const B: u32 = element(); //~ ERROR E0904
+const C: u32 = set();     //~ ERROR E0904
+const D: u32 = head(4);
+
+fn main() {
+    let a = [0u8; local(2) as usize]; //~ ERROR E0904
+    let b: [u8; 6] = [0u8; D];        //~ ERROR E0201
+}

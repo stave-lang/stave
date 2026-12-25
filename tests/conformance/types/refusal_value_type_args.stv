@@ -1,0 +1,16 @@
+//~ CHECK-ONLY
+const K: u32 = 3;
+fn take(a: usize) {}
+
+fn values(x: u32) {
+    let b = x::<u32>; //~ ERROR E0201
+    let d = K::<u8>; //~ ERROR E0201
+}
+
+fn built_in() {
+    unsafe("a fence has no operand") {
+        let e = fence_stream::<u8>; //~ ERROR E0201
+        let f = fence_stream; //~ ERROR E0201
+    }
+    take(size_of::<u32>); //~ ERROR E0201
+}

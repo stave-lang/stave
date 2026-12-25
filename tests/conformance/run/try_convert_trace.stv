@@ -1,0 +1,86 @@
+//~ STDOUT try_convert_trace.stdout
+//~ EXIT 0
+import std.convert;
+import std.debug;
+import std.io;
+
+struct Low { n: u32 }
+struct Noisy { n: u32 }
+struct Plain { n: u32 }
+struct Calls { n: u32 }
+struct Passes { n: u32 }
+struct Wide<T> { n: u32, x: Option<T> }
+
+fn other(n: u32) -> Result<u32, u32> { return Result.Err(n +% 1); }
+fn passes(n: u32) -> Result<u32, u32> { return Result.Ok(other(n)? + 1); }
+
+impl Drop for Noisy {
+    fn drop(&mut self) { let r = other(self.n); }
+}
+impl convert.FromErr<Low> for Plain {
+    fn from_err(e: Low) -> Self { return Plain.{ n: e.n }; }
+}
+impl convert.FromErr<Noisy> for Plain {
+    fn from_err(e: Noisy) -> Self { return Plain.{ n: e.n }; }
+}
+impl convert.FromErr<Low> for Calls {
+    fn from_err(e: Low) -> Self {
+        let r = other(e.n);
+        return Calls.{ n: e.n };
+    }
+}
+impl convert.FromErr<Low> for Passes {
+    fn from_err(e: Low) -> Self {
+        return Passes.{ n: match passes(e.n) { Result.Ok(v) => v, Result.Err(k) => k } };
+    }
+}
+impl<T> convert.FromErr<Low> for Wide<T> {
+    fn from_err(e: Low) -> Self {
+        let r: Result<u32, u32> = Result.Err(e.n);
+        return Wide::<T>.{ n: e.n, x: Option.None };
+    }
+}
+
+fn low(n: u32) -> Result<u32, Low> { return Result.Err(Low.{ n: n }); }
+fn noisy(n: u32) -> Result<u32, Noisy> { return Result.Err(Noisy.{ n: n }); }
+
+fn plain(n: u32) -> Result<u32, Plain> { return Result.Ok(low(n)?); }
+fn drops(n: u32) -> Result<u32, Plain> { return Result.Ok(noisy(n)?); }
+fn calls(n: u32) -> Result<u32, Calls> { return Result.Ok(low(n)?); }
+fn inner(n: u32) -> Result<u32, Passes> { return Result.Ok(low(n)?); }
+fn wide(n: u32) -> Result<u32, Wide<u8>> { return Result.Ok(low(n)?); }
+fn outer(n: u32) -> Result<u32, Passes> { return Result.Ok(inner(n)? + 1); }
+
+fn show(what: &str) {
+    let t = debug.err_trace();
+    let n = t.len();
+    match t.origin() {
+        Option.Some(s) => {
+            let line = s.line();
+            let func = s.func();
+            io.print(f"{what}: from line {line} in {func}");
+        }
+        Option.None => { io.print(f"{what}: none"); }
+    }
+    for i in 0..n {
+        let v = t.via(i);
+        let line = v.line();
+        io.print(f", via line {line}");
+    }
+    io.print("\n");
+}
+
+fn main() {
+    let a = plain(1);
+    show("plain");
+    let b = drops(2);
+    show("drops");
+    let c = calls(3);
+    show("calls");
+    let d = inner(4);
+    show("inner");
+    let e = wide(5);
+    show("wide");
+    let f = outer(6);
+    show("outer");
+}

@@ -1,0 +1,29 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "ensures(code(&result) != 107)"
+import std.convert;
+
+struct Low { pub n: u32 }
+struct App { pub n: u32 }
+
+impl convert.FromErr<Low> for App {
+    fn from_err(e: Low) -> Self { return App.{ n: e.n + 100 }; }
+}
+
+fn low(n: u32) -> Result<u32, Low> {
+    if n > 5 { return Result.Err(Low.{ n: n }); }
+    return Result.Ok(n);
+}
+
+fn code(r: &Result<u32, App>) -> u32 {
+    return match r { Result.Ok(v) => *v, Result.Err(e) => e.n };
+}
+
+fn checked(n: u32) -> Result<u32, App> ensures(code(&result) != 107) {
+    let v = low(n)?;
+    return Result.Ok(v);
+}
+
+fn main() {
+    let _ = checked(3);
+    let _ = checked(7);
+}

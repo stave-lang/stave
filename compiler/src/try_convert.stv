@@ -1,0 +1,61 @@
+import ast;
+import decls;
+import diag;
+import diag_tc;
+import generated.node_kinds;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import unsafety;
+import ir.types;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let mut bad = vec.Vec::<u32>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    let fx = &tc.fx;
+    for r in 0..fx.rows() {
+        let want = fx.meth.as_slice()[r];
+        if fx.kind.as_slice()[r] != tc_facts.T_TRY || want == NONE { continue; }
+        let tok = fx.tok.as_slice()[r];
+        let body = fx.d.as_slice()[r];
+        let found = sg.cx.tab.x(fx.ty.as_slice()[r])[4];
+        let sc = sigs.scope_of(&sg.cx, ds, body, NONE);
+        let gens = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
+        d.begin(201, if fx.adj.as_slice()[r] == tc_facts.TRY_VIEW then "try-view" else "try-error");
+        diag_tc.ty_text(&mut buf, sg, ds, nm, &gens, want);
+        d.arg("expected", buf.as_slice());
+        diag_tc.ty_text(&mut buf, sg, ds, nm, &gens, found);
+        d.arg("found", buf.as_slice());
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, operand_start(ds, tree, body, tok), tok - 1);
+        d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
+        let why = fx.idx.as_slice()[r];
+        if why != NONE {
+            let (wf, ws, wz) = if why & tc_rows.WHY_DECL != 0 then decls.span(ds, md, lx, set, t, why & ~tc_rows.WHY_DECL) else diag_tc.node_span(tree, lx, set, t, why);
+            d.role("expected", wf, ws, wz);
+        }
+        let (qf, qs, qz) = modules.tok_span(lx, set, t, tok);
+        d.end(qf, qs, qz);
+        bad.push(body);
+    }
+    unsafety.mark(tc, bad.as_slice(), tc_facts.B_ERROR);
+}
+
+fn operand_start(ds: &decls.Decls, tree: &ast.Ast, d: u32, tok: u32) -> u32 {
+    let g = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
+    let mut best = tok - 1;
+    for r in g - tree.size.as_slice()[g] as usize..g {
+        let a = tree.tok.as_slice()[r];
+        if tree.kind.as_slice()[r] != node_kinds.KIND_POSTFIX || a >= tok || tree.tok_end.as_slice()[r] <= tok { continue; }
+        best = a;
+        break;
+    }
+    return best;
+}

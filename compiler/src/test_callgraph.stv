@@ -57,10 +57,7 @@ struct Run {
     d: diag.Diags,
     // what the recursion answers leave the effect pass (`recursion.FX_*`)
     fx: u8,
-    // an error stage0 may print is not printed: the run is refused
     short: bool,
-    // an E1411 stage0 may print is not printed
-    lone: bool,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
 }
@@ -138,22 +135,21 @@ fn run_way(main_src: &str, module: &str, extra: &str, whole: bool, way: callgrap
     let mut deep_short = false;
     if deep {
         let dp = inst_depth.check(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, true);
-        if dp.answered() { inst_depth.report(&mut d, &dp, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
+        inst_depth.report(&mut d, &dp, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
         fired = dp.fired();
-        deep_short = !dp.answered();
+        deep_short = !fired && !dp.answered();
     }
     let g = if fired then callgraph.Graph.deep(o.ds.decls(), true) else if whole then callgraph.build_all_by(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, way) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
-    if deep && g.cut_is_stage0s() { inst_depth.report_cut(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
-    let (fx, rec_short, lone) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
-    let short = if deep then deep_short else rec_short;
+    if deep && !fired && g.capped { let _ = inst_depth.report_cut(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
+    let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
     for n in 0..g.nodes() {
         let t = g.gty.as_slice()[n];
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    if !g.capped && !fired { cg_sizes.check(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &tc, &g); }
-    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname };
+    if !g.capped && !fired { cg_sizes.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &tc, &g); }
+    return Run.{ o: o, g: g, d: d, fx: fx, short: deep_short, gname: gname };
 }
 
 impl Run {
@@ -280,6 +276,17 @@ test fn sizes_e0911_instances() {
     debug.assert(soa.count(911) == 1 && has(&sm, "in `std.soa.rows::<[u8]>`, `[u8]` has no layout for `size_of` / `align_of` / `needs_drop`"), "soa row type without a layout");
 }
 
+const TWO_CALLS: &str = "import std.boxes;\nfn main() {\n    let n = boxes.both::<str>();\n}\n";
+const BOXES: &str = "fn size<T>() -> usize {\n    return size_of::<T>();\n}\nfn grid<T>() -> usize {\n    return align_of::<T>();\n}\npub fn both<T>() -> usize {\n    return size::<T>() + grid::<T>();\n}\n";
+
+test fn sizes_e0911_name_the_call() {
+    let r = run_mod(TWO_CALLS, "boxes", BOXES, true, callgraph.NODE_BUDGET, false, "", 0u8);
+    debug.assert(r.count(911) == 1, "one error for one type in the built-in packages");
+    debug.assert(r.role(911, 0) == r.o.at(0, "boxes.both::<str>", 0), "the call in the user's file is the related place");
+    let own = run("fn size<T>() -> usize {\n    return size_of::<T>();\n}\nfn far<T>() -> usize {\n    return size::<T>();\n}\nfn main() {\n    let a = far::<str>();\n    let b = size::<[u8]>();\n}\n");
+    debug.assert(own.count(911) == 2 && own.role(911, 0) != NONE, "each instance of a fn of the package has its own error, with its call");
+}
+
 test fn cycles() {
     let r = run(CYCLES);
     debug.assert(r.g.whole, "a program of plain calls: decided");
@@ -304,22 +311,22 @@ test fn a_rec_fn_with_an_error_body_warns_only_when_reached() {
     // stage0's graph has a fn whose body has an error only as a node an edge makes
     let r = run(REC_ERROR_BODY);
     let w = r.messages(1411);
-    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.called` is on no call cycle") && !r.lone, "E1411 for the called one only");
+    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.called` is on no call cycle"), "E1411 for the called one only");
     let ra = run_all(REC_ERROR_BODY);
     let wa = ra.messages(1411);
-    debug.assert(ra.count(1411) == 1 && has(&wa, "`rec fn main.called` is on no call cycle") && !ra.lone, "the same over the whole graph");
+    debug.assert(ra.count(1411) == 1 && has(&wa, "`rec fn main.called` is on no call cycle"), "the same over the whole graph");
 }
 
 test fn a_rec_fn_with_an_error_body_taken_as_a_value() {
     // stage0 walks only bodies without an error: a value taken there joins a table, a node
     let clean = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn main() {\n    let f = walk;\n}\n");
-    debug.assert(clean.count(1411) == 1 && !clean.lone, "taken in a body without an error: E1411");
+    debug.assert(clean.count(1411) == 1, "taken in a body without an error: E1411");
     let in_err = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn g() -> u32 {\n    let f = walk;\n    let y: u32 = true;\n    return 0;\n}\nfn main() {}\n");
-    debug.assert(in_err.count(1411) == 0 && !in_err.lone, "taken in another body with an error: no node");
+    debug.assert(in_err.count(1411) == 0, "taken in another body with an error: no node");
     let own = run_all("rec fn walk(n: u32) -> u32 {\n    let f = walk;\n    let x: u32 = true;\n    return n;\n}\nfn main() {}\n");
-    debug.assert(own.count(1411) == 0 && !own.lone, "taken in its own body: no node");
+    debug.assert(own.count(1411) == 0, "taken in its own body: no node");
     let generic = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn g<T>(t: T) -> u32 {\n    let f = walk;\n    return 0;\n}\nfn main() {}\n");
-    debug.assert(generic.count(1411) == 0 && generic.lone, "taken in a generic body: stage0's node not known, short");
+    debug.assert(generic.count(1411) == 0, "taken in a generic body: no node, no warning");
 }
 
 const UNMARKED: &str = "fn a1(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return a2(n - 1);\n}\nfn a2(n: u32) -> u32 {\n    return a3(n);\n}\nfn a3(n: u32) -> u32 {\n    return a1(n);\n}\nfn main() {\n    let x = a1(3);\n}\n";
@@ -402,7 +409,7 @@ const GENERIC_STRUCT: &str = "struct W<T> { v: T }\nfn alone(n: u32) -> u32 {\n 
 test fn generics() {
     let r = run(GENERIC_STRUCT);
     debug.assert(!r.g.whole && r.g.why == callgraph.W_GENERIC, "a user generic type: no answer for the program");
-    debug.assert(r.d.len() == 0, "no diagnostic");
+    debug.assert(r.count(1402) == 1, "the cycle of the known edges is reported all the same");
 }
 
 const TWO_INSTANCES: &str = "fn deep<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return deep(x, n - 1);\n}\nfn main() {\n    let b = deep(true, 2);\n    let a = deep(1u8, 2);\n    let c = deep(1u16, 2);\n}\n";
@@ -415,16 +422,17 @@ test fn instance_dedup() {
 
 const NESTED_INSTANCES: &str = "fn deep<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return deep(x, n - 1);\n}\nfn outer<T>(x: T) -> u32 {\n    return deep(x, 2);\n}\nfn main() {\n    let a = outer(1u8) + outer(true);\n}\n";
 
-test fn instance_order_unknown() {
+test fn instances_asked_for_by_instances() {
     let r = run(NESTED_INSTANCES);
-    debug.assert(r.g.whole && r.count(1402) == 0, "instances asked for by instances: their numbering against stage0's is not known, the message not fixed");
+    let m = r.messages(1402);
+    debug.assert(r.g.whole && r.count(1402) == 1 && has(&m, "recursive call cycle `main.deep<u8> -> main.deep<u8>`: `main.deep` is not a `rec fn`"), "one message for the call both repeat, the one whose instance was asked for first");
 }
 
 const POLY: &str = "fn p<T>(x: T, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    let y = (x, 1u8);\n    return p(y, n - 1);\n}\nfn alone(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nfn main() {\n    let a = p(1u8, 2) + alone(2);\n}\n";
 
 test fn instance_chain() {
     let r = run(POLY);
-    debug.assert(!r.g.whole && r.g.why == callgraph.W_DEEP && r.d.len() == 0, "an instance on a chain of growing types: stage0 may cut its graph, no answer");
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_DEEP && r.count(1402) == 1, "an instance on a chain of growing types: the cycle beside it is reported");
 }
 
 const NEEDS_DROP_ARM: &str = "struct D {\n    k: u64,\n}\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nfn f<T>(x: T, n: u32) -> u32 {\n    if needs_drop::<T>() { return g(n); }\n    return 0;\n}\nfn g(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f(1u8, n - 1) + f(D.{ k: 1u64 }, n - 1);\n}\nfn main() {\n    let r = g(3);\n}\n";
@@ -450,7 +458,7 @@ fn fan(k: u32) -> string.String {
 test fn instance_cap() {
     let s = fan(64);
     let r = run(s.as_str());
-    debug.assert(!r.g.whole && r.g.why == callgraph.W_DEEP && r.d.len() == 0, "65 instances of one generic: stage0's depth check may put them on one chain (E0902, no graph): no answer");
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_DEEP && r.count(1402) == 1, "65 instances of one generic: the cycle beside them is reported");
     let t = fan(63);
     let q = run(t.as_str());
     debug.assert(q.g.whole && q.count(1402) == 1, "64 instances: decided");
@@ -543,7 +551,9 @@ test fn const_conditions() {
     let r = run(CONST_IF);
     debug.assert(r.g.open.as_slice()[r.node("up") as usize] && r.g.open.as_slice()[r.node("down") as usize], "a constant condition, after `!`s: open");
     debug.assert(!r.g.open.as_slice()[r.node("plain") as usize], "a condition in parentheses is no constant one");
-    debug.assert(r.count(1402) == 1, "only the decided cycle");
+    let a = run_all(CONST_IF);
+    let m = a.messages(1402);
+    debug.assert(a.count(1402) == 2 && has(&m, "recursive call cycle `main.down -> main.down`: `main.down` is not a `rec fn`") && has(&m, "recursive call cycle `main.plain -> main.plain`: `main.plain` is not a `rec fn`"), "an arm that never runs makes no cycle: none for `up`");
 }
 
 const ERRORS: &str = "rec fn broken() -> u32 {\n    let x: u32 = true;\n    return broken();\n}\nfn calls() -> u32 {\n    return broken();\n}\nfn main() {\n    let a = calls();\n}\n";
@@ -705,7 +715,7 @@ test fn deep_paths() {
     for i in 0..n {
         all.push(i as% u32);
     }
-    let path = recursion.unique_cycle(&closed, comp2.as_slice(), all.as_slice(), 0, &mut sc);
+    let path = recursion.shortest_cycle(&closed, comp2.as_slice(), all.as_slice(), 0, &mut sc);
     debug.assert(path.len() == n && path.as_slice()[n - 1] == (n - 1) as% u32, "the one cycle, listed from its start");
 }
 
@@ -811,7 +821,7 @@ test fn generic_drop_cycle() {
     let w = r.glue("W");
     let dr = r.node("drop");
     debug.assert(!r.g.whole && w != NONE && dr != NONE && r.g.args(dr).len() > 0 && r.edge(w, dr) && !r.g.open.as_slice()[w as usize], "a user generic `Drop` impl: an instance's glue calls the impl's `drop` instance for its arguments");
-    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a cycle through it with an unmarked fn in a graph that answers nothing: stage0 surely reports it, no effect code (refused unless worded)");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "a cycle through it with an unmarked fn: reported, no effect code after it");
     let s = run_all(GENERIC_REMAKE_REC);
     debug.assert(s.d.len() == 0 && s.fx == recursion.FX_REPORT, "every fn on it marked: no recursion error, the effect codes are reported");
     let t = run_all(INSTANCE_IMPLS);
@@ -826,9 +836,9 @@ const MIXED_NO_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl Dro
 
 test fn mixed_drop_impls() {
     let r = run_all(MIXED_GENERIC_CYCLE);
-    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a plain impl next to a generic one: the generic impl's instance glue calls its own `drop`, the cycle through it is in the graph");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "a plain impl next to a generic one: the generic impl's instance glue calls its own `drop`, the cycle through it is in the graph");
     let s = run_all(MIXED_PLAIN_CYCLE);
-    debug.assert(s.d.len() == 0 && s.fx == recursion.FX_STOP, "the cycle through the plain impl's `drop` is in the graph");
+    debug.assert(s.count(1402) == 1 && s.fx == recursion.FX_STOP, "the cycle through the plain impl's `drop` is in the graph");
     let t = run_all(MIXED_NO_CYCLE);
     debug.assert(t.d.len() == 0 && t.fx == recursion.FX_REPORT, "the generic impl's instance glue does not call the plain impl's `drop`: no cycle, the effect codes are reported");
 }
@@ -845,7 +855,7 @@ test fn made_instance_types() {
     let s = run_all(MADE_ARGS_NO_CYCLE);
     debug.assert(s.g.whole && s.d.len() == 0, "no cycle through it: no error");
     let t = run_all(MADE_LOCAL);
-    debug.assert(t.d.len() == 0 && t.fx == recursion.FX_STOP, "a local of an instance whose type no type of the table names: made with its kinds and parts, its glue calls the `drop` instance, the cycle through it is in the graph");
+    debug.assert(t.count(1402) == 1 && t.fx == recursion.FX_STOP, "a local of an instance whose type no type of the table names: made with its kinds and parts, its glue calls the `drop` instance, the cycle through it is in the graph");
     debug.assert(t.site(t.glue("W")) == t.o.at(0, "w = W::<U>", 0), "a glue an instance body asks for first: its site the drop's in that body");
 }
 
@@ -862,12 +872,16 @@ const MERGED: &str = "struct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop
 test fn merged_written_types_glue_site() {
     let r = run_all(MERGED);
     let s = r.o.sym("O");
-    let mut unknown = false;
+    let first = r.o.at(0, "b: O<", 0);
+    let mut found = false;
     for v in 0..r.g.nodes() {
-        if r.gname.as_slice()[v] == s && r.g.tok.as_slice()[v] == callgraph.SITE_UNKNOWN { unknown = true; }
+        if r.gname.as_slice()[v] != s { continue; }
+        let t = r.g.tok.as_slice()[v];
+        debug.assert(t != callgraph.SITE_UNKNOWN, "the glue has a place");
+        if t != NONE && r.o.toks.start.as_slice()[t as usize] == first { found = true; }
     }
-    debug.assert(unknown, "two types as written an instance makes one, first asked for there: the glue's site is not known");
-    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "a cycle through it: no diagnostic, refused");
+    debug.assert(found, "two types as written an instance makes one: the glue's site is the first value of either");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "a cycle through it: reported");
 }
 
 const ALIAS_GENERIC_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\ntype WP<T> = W<(T, u16)>;\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nimpl<T> Drop for WP<T> {\n    fn drop(&mut self) {\n        if self.k > 0u32 { mk(self.k - 1u32); }\n    }\n}\nfn mk(k: u32) {\n    let c = W::<(u32, u16)>.{ g: (1u32, 2u16), k: k };\n}\nfn main() {\n    let a = W::<u8>.{ g: 1u8, k: 0u32 };\n    mk(2u32);\n}\n";
@@ -878,9 +892,9 @@ const ALIAS_NO_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\ntype WP<
 
 test fn alias_drop_impls() {
     let r = run_all(ALIAS_GENERIC_CYCLE);
-    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a generic impl written on an alias next to a plain impl: its instance's glue calls its own `drop`, the cycle through it is in the graph");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "a generic impl written on an alias next to a plain impl: its instance's glue calls its own `drop`, the cycle through it is in the graph");
     let s = run_all(ALIAS_PLAIN_CYCLE);
-    debug.assert(s.d.len() == 0 && s.fx == recursion.FX_STOP, "a plain impl written on an alias next to one written on the type: each instance's glue calls its own");
+    debug.assert(s.count(1402) == 1 && s.fx == recursion.FX_STOP, "a plain impl written on an alias next to one written on the type: each instance's glue calls its own");
     let t = run_all(ALIAS_NO_CYCLE);
     debug.assert(t.d.len() == 0 && t.fx == recursion.FX_REPORT, "no edge to the other impl's `drop`: no cycle");
 }
@@ -939,9 +953,9 @@ test fn generic_type_graph_without_a_lacking_node() {
 
 test fn lone_rec_beside_generic_type() {
     let r = run_all(LONE_REC_GENERIC);
-    debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short && !r.lone, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
+    debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
     let s = run(LONE_REC_GENERIC);
-    debug.assert(s.g.unplaced && s.count(1411) == 0 && !s.short && s.lone, "without the instances' types an edge may lack anywhere: no E1411, the run is short");
+    debug.assert(s.g.unplaced && s.count(1411) == 0 && !s.short, "without the instances' types an edge may lack anywhere: no E1411");
     let u = run_all(REC_THROUGH_GENERIC_DROP);
     let w = u.messages(1411);
     debug.assert(!u.g.unplaced && u.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle"), "a `rec fn` on a cycle through a generic type's drop: no E1411; one on none beside it: E1411");
@@ -951,7 +965,7 @@ const LONE_REACHES_OPEN: &str = "fn far() -> u32 {\n    return 0;\n}\nrec fn lon
 
 test fn lone_rec_reaching_an_open_node() {
     let r = run_with(LONE_REACHES_OPEN, "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
-    debug.assert(r.g.whole && r.count(1411) == 0 && r.lone && !r.short, "a whole graph, a `rec fn` that reaches an open node: its cycle may lack, so no E1411 and the run is short of a warning");
+    debug.assert(r.g.whole && r.count(1411) == 0 && !r.short, "a whole graph, a `rec fn` that reaches an open node: its cycle may lack, so no E1411");
 }
 
 test fn lacking_graph_near_its_budget() {
@@ -983,7 +997,7 @@ fn with(base: &str, more: &str) -> string.String {
 test fn generic_rec_on_no_cycle() {
     let r = run_all(GENERIC_REC_LONE);
     let w = r.messages(1411);
-    debug.assert(r.count(1411) == 2 && has(&w, "`rec fn main.deep` is on no call cycle") && has(&w, "`rec fn main.W.get` is on no call cycle") && !r.lone, "a generic `rec fn` whose instances are on no cycle: one E1411 for its declaration; one on a cycle: none");
+    debug.assert(r.count(1411) == 2 && has(&w, "`rec fn main.deep` is on no call cycle") && has(&w, "`rec fn main.W.get` is on no call cycle"), "a generic `rec fn` whose instances are on no cycle: one E1411 for its declaration; one on a cycle: none");
 }
 
 test fn generic_rec_without_an_instance() {
@@ -992,16 +1006,16 @@ test fn generic_rec_without_an_instance() {
     for v in 0..b.g.nodes() {
         open = open || b.g.open.as_slice()[v];
     }
-    debug.assert(!b.g.whole && open && !b.lone, "the base: a partial graph with an open node");
+    debug.assert(!b.g.whole && open, "the base: a partial graph with an open node");
     let u_src = with(UNSEEN_BASE, UNSEEN_UNNAMED);
     let u = run_with(u_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
-    debug.assert(u.count(1411) == 0 && !u.lone, "a generic fn and an inherent method named only in their own bodies have no instance: no E1411, not short");
+    debug.assert(u.count(1411) == 0, "a generic fn and an inherent method named only in their own bodies have no instance: no E1411");
     let n_src = with(UNSEEN_BASE, UNSEEN_NAMED);
     let n = run_with(n_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
-    debug.assert(n.count(1411) == 0 && n.lone, "its name written elsewhere: an instance may be behind the open node, short");
+    debug.assert(n.count(1411) == 0, "its name written elsewhere: an instance may be behind the open node");
     let t_src = with(UNSEEN_BASE, UNSEEN_TRAIT);
     let t = run_with(t_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
-    debug.assert(t.count(1411) == 0 && t.lone, "a method of a trait impl may be called with no name written: short");
+    debug.assert(t.count(1411) == 0, "a method of a trait impl may be called with no name written");
 }
 
 const REC_BODY_ERROR: &str = "rec fn lone(n: u32) -> u32 {\n    let b: u32 = 1u8;\n    if n == 0 { return 0; }\n    return lone(n - 1);\n}\nfn main() {\n    let r = lone(1);\n}\n";
@@ -1009,12 +1023,12 @@ const REC_BODY_ERROR: &str = "rec fn lone(n: u32) -> u32 {\n    let b: u32 = 1u8
 test fn rec_with_a_body_error() {
     let r = run_all(REC_BODY_ERROR);
     let w = r.messages(1411);
-    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle") && !r.lone, "a body with an error has no out-edges in stage0's graph either: its `rec fn` is on no cycle");
+    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle"), "a body with an error has no out-edges in stage0's graph either: its `rec fn` is on no cycle");
 }
 
 test fn partial_graph_answers() {
     let r = run_all(GENERIC_STRUCT);
-    debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "a graph that answers nothing with an unmarked fn's cycle: stage0 surely reports it, no effect code");
+    debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "an unmarked fn's cycle in a graph that is not whole: no effect code");
     let s = run_all(GENERIC_TYPE);
     debug.assert(!s.g.whole && s.fx == recursion.FX_REPORT, "no cycle: the effect codes are reported");
 }
@@ -1064,7 +1078,7 @@ test fn glue_site_of_parts() {
     src.push_str(BIG_FIRST);
     let s = run_with(src.as_str(), "", false, callgraph.NODE_BUDGET, false, "aaa", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     let sn = s.glue("N");
-    debug.assert(sn != NONE && s.g.tok.as_slice()[sn as usize] == callgraph.SITE_UNKNOWN && s.count(1402) == 0, "the first fn asking for a glue may have an error stage0 reports: no known site");
+    debug.assert(sn != NONE && s.g.tok.as_slice()[sn as usize] == callgraph.SITE_UNKNOWN && s.count(1402) == 1 && s.role(1402, 0) == s.o.at(0, "impl Drop for N", 0), "a glue without a known site: listed at the `impl Drop` of its type");
 }
 
 const BAG: &str = "import std.core;\npub struct Bag<T> {\n    v: T,\n}\nimpl<T> core.Drop for Bag<T> {\n    fn drop(&mut self) {\n    }\n}\npub fn bag<T>(v: T) -> Bag<T> {\n    return Bag.{ v: v };\n}\n";
@@ -1088,7 +1102,7 @@ const FREE_REMAKE: &str = "import std.extra;\nstruct N {\n    k: u64,\n}\nimpl D
 
 test fn held_glue_entry() {
     let r = run_std(BAG_REMAKE, HOLD_STD);
-    debug.assert(r.g.entry.as_slice()[r.glue("N") as usize] && r.count(1402) == 0, "a cycle with an exit through the glue of a type an instance not followed (a fn-typed param) may hold: reached from an entry, not reported");
+    debug.assert(r.g.entry.as_slice()[r.glue("N") as usize] && r.count(1402) == 1, "a cycle with an exit, reached from an entry: reported");
     let s = run_std(FREE_REMAKE, HOLD_STD);
     debug.assert(!s.g.entry.as_slice()[s.glue("N") as usize] && s.count(1402) == 1, "held by no code not followed: reported");
 }
@@ -1149,7 +1163,7 @@ const HOOK_USE: &str = "import std.extra;\nstruct D {\n    k: u64,\n}\nimpl extr
 test fn std_drop_hook_cycle() {
     let r = run_in(HOOK_USE, HOOK_MAKER, true);
     debug.assert(!r.g.whole && r.g.why == callgraph.W_STD, "a std `Drop` impl bounded by a trait with methods: no answer");
-    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "its instance read: the cycle through the user method it calls is in the graph, stage0 surely reports it");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "its instance read: the cycle through the user method it calls is in the graph");
 }
 
 const POISON_FIRST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn aaa(b: Bad) {\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
@@ -1161,7 +1175,7 @@ test fn drop_of_unknown_kinds() {
     // decls of one module are ordered by their names' ids, which rank by hash
     debug.assert(r.node("aaa") < r.node("main"), "`aaa` is before `main` in decl order");
     debug.assert(r.g.open.as_slice()[r.node("aaa") as usize], "a body that may drop a type whose kinds are not known: open");
-    debug.assert(r.count(1402) == 0, "a glue first asked for after it: its site is not known, no diagnostic");
+    debug.assert(r.count(1402) == 1 && r.role(1402, 0) == r.o.at(0, "impl Drop for N", 0), "a glue first asked for after it: its site is not known, so the call is shown at the `impl Drop`");
     let s = run(POISON_LAST);
     debug.assert(s.node("main") < s.node("zz"), "`zz` is after `main` in decl order");
     debug.assert(s.count(1402) == 1, "a glue first asked for before it: its site is known");
@@ -1264,7 +1278,7 @@ const VALUE_EXIT: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n =
 test fn value_cycle_with_std_call() {
     let r = run(VALUE_EXIT);
     debug.assert(r.g.exit.as_slice()[r.node("down") as usize], "a call into std's code: an exit (std may call a fn value back)");
-    debug.assert(r.count(1402) == 0, "a component reached from an entry (a fn made a value) that reaches an exit: not decided");
+    debug.assert(r.count(1402) == 1, "a component reached from an entry (a fn made a value) that reaches an exit: its known edges close the cycle");
 }
 
 const UNK_STD: &str = "pub fn hook() {\n}\n";
@@ -1274,24 +1288,24 @@ const UNK_USE: &str = "import std.extra;\nfn helper() {\n}\nfn down(n: u64) -> u
 test fn builtin_body_of_unknown_state() {
     let r = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "hook", tc_facts.B_ERROR_UNK);
     debug.assert(!r.g.open.as_slice()[r.node("hook") as usize], "a built-in package's non-generic body is clean in every program: not open");
-    debug.assert(r.count(1402) == 1 && !r.short, "the cycle reaching it is decided");
+    debug.assert(r.count(1402) == 1, "the cycle reaching it is reported");
     let q = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "hook", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(q.g.open.as_slice()[q.node("hook") as usize], "marked while the checker read it, its rows may lack a target: open");
-    debug.assert(q.count(1402) == 0 && q.short, "the cycle reaching it is not decided: refused, never accepted");
+    debug.assert(q.count(1402) == 1, "the cycle reaching it is made of known edges");
     let s = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "helper", tc_facts.B_ERROR_UNK);
     debug.assert(s.g.open.as_slice()[s.node("helper") as usize], "a user body of an error state not known: open");
-    debug.assert(s.count(1402) == 0 && s.short, "the cycle reaching it is not decided: refused, never accepted");
+    debug.assert(s.count(1402) == 1, "the cycle reaching it is made of known edges");
 }
 
 const VALUE_EXIT_REC: &str = "import std.util;\nrec fn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn main() {\n    let a = down(3u64);\n}\n";
 
 test fn effect_pass_by_recursion_answers() {
     debug.assert(run(VALUE_PRECISE).fx == recursion.FX_REPORT, "no cycle: the effect codes are reported");
-    debug.assert(run(VALUE_LOCAL).fx == recursion.FX_STOP, "a decided cycle with an unmarked fn: stage0 stops at E1402");
+    debug.assert(run(VALUE_LOCAL).fx == recursion.FX_STOP, "a cycle with an unmarked fn: nothing after E1402");
     let r = run(VALUE_EXIT);
-    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "not decided, but an unmarked user fn on the cycle: stage0 reports it whatever else its component holds (refused unless worded)");
+    debug.assert(r.count(1402) == 1 && r.fx == recursion.FX_STOP, "an unmarked user fn on the cycle: reported whatever else its component holds");
     let s = run(VALUE_EXIT_REC);
-    debug.assert(s.count(1402) == 0 && s.fx == recursion.FX_REPORT, "not decided and every fn on it marked: the answer is not known, its effect codes are reported");
+    debug.assert(s.count(1402) == 0 && s.fx == recursion.FX_REPORT, "every fn on it marked: its effect codes are reported");
 }
 
 const STD_MAKER: &str = "pub fn half(n: u64) -> u64 {\n    return n / 2;\n}\npub fn mk() -> fn(u64) -> u64 {\n    return half;\n}\n";
@@ -1512,7 +1526,7 @@ test fn graph_limit() {
 test fn graph_budget_cut() {
     let r = run_deep(MADE_ARGS, 3);
     debug.assert(r.g.capped && r.g.cut_decl != NONE && r.g.cut_from != NONE, "an instance past the node budget: the first cut noted with the node asking and its generic");
-    debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 0, "a cut at a node budget: no E0902 (the program is refused)");
+    debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 1, "a cut at a node budget: E0902 case `graph`");
 }
 
 test fn node_budget_stage0s() {
@@ -1827,4 +1841,23 @@ test fn scans_on_many_threads_make_the_same_graph() {
     }
     let big = body_list(40, 1200);
     same_ways("one body holds most rows", big.as_str(), "", callgraph.NODE_BUDGET);
+}
+
+const SAME_NAMES: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nfn both(k: u32) {\n    let a = W::<u16>.{ g: 1u16, k: k };\n    let b = W::<u8>.{ g: 1u8, k: k };\n}\nimpl Drop for W<u16> {\n    fn drop(&mut self) {\n        if self.k > 0 { both(self.k - 1); }\n    }\n}\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        if self.k > 1 { both(self.k - 2); }\n    }\n}\nfn main() {\n    both(2u32);\n}\n";
+
+test fn two_fns_of_one_name_start_in_source_order() {
+    let r = run_all(SAME_NAMES);
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.W.drop -> main.both -> drop of W<u16> -> main.W.drop`: `main.W.drop` is not a `rec fn`"), "the first written starts the cycle");
+    debug.assert(r.primary(1402, "main.W.drop ->") == r.o.at(0, "both(self.k - 1)", 0), "at its call");
+    debug.assert(r.role(1402, 2) == r.o.at(0, "drop(&mut self)", 1) && r.role(1402, 3) == r.o.at(0, "both(k: u32)", 0), "the other of that name is listed beside every other unmarked fn, by name");
+}
+
+const TWO_WAYS_GENERIC: &str = "fn a<T>(x: T, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return c(x, n - 1) + b(x, n - 1);\n}\nfn b<T>(x: T, n: u32) -> u32 {\n    return top(n);\n}\nfn c<T>(x: T, n: u32) -> u32 {\n    return top(n);\n}\nfn top(n: u32) -> u32 {\n    return a(1u8, n) + a(1u16, n);\n}\nfn main() {\n    let x = top(3);\n}\n";
+
+test fn two_shortest_through_instances_go_by_the_first_call() {
+    let r = run_all(TWO_WAYS_GENERIC);
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && r.primary(1402, "main.a<") == r.o.at(0, "c(x, n - 1)", 0), "of two shortest cycles the one whose call is written first");
+    debug.assert(has(&m, "recursive call cycle `main.a<u16> -> main.c<u16> -> main.top -> main.a<u16>`: `main.a` is not a `rec fn`"), "listed through that call, the smallest name first");
 }

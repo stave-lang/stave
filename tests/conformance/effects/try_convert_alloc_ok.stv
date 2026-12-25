@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+import std.convert;
+
+enum Low { Short, Long(u32) }
+struct App { pub code: u32 }
+
+impl convert.FromErr<Low> for App {
+    fn from_err(e: Low) -> Self {
+        return App.{ code: match e { Low.Short => 1, Low.Long(n) => n } };
+    }
+}
+
+fn low(n: u32) -> Result<u32, Low> {
+    if n == 0 { return Result.Err(Low.Short); }
+    if n > 9 { return Result.Err(Low.Long(n)); }
+    return Result.Ok(n);
+}
+
+fn app(n: u32) -> Result<u32, App> without(alloc, block, io, lock, trap, rec) {
+    return Result.Ok(low(n)? +% low(n +% 1)?);
+}
+
+fn main() {
+    let _ = app(1);
+}

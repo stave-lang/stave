@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+struct W<T> { g: T, k: u32 }
+
+impl<T> Drop for W<T> {
+    fn drop(&mut self) {
+        let again = fn(k: u32) { let w = W::<u8>.{ g: 1, k: k }; }; //~ ERROR E1409
+        if self.k > 0 { again(self.k - 1); }
+    }
+}
+
+fn main() { let v = W::<u8>.{ g: 1, k: 2 }; }

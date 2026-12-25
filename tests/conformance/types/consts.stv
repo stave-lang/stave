@@ -1,7 +1,4 @@
 //~ CHECK-ONLY
-// const-exprs: literals, consts, arithmetic, comparisons, `as`, `size_of`/`align_of`,
-// `if then else`, aggregate literals. Calls, loops, and non-const items are E0904; a const that
-// depends on itself is E0904 case `cycle`.
 struct Pair { pub a: u8, pub b: u64 }
 
 const N: usize = 4;
@@ -15,7 +12,7 @@ const CAST: u8 = 300u32 as% u8;
 const ARR: [u8; N] = [0u8; N];
 const FIRST: u16 = TABLE[0];
 
-fn f() -> u32 { return 1; }
+fn f() -> u32 { return match 1u8 { _ => 1 }; }
 
 const CALLS: u32 = f(); //~ ERROR E0904
 const LOOPS: u32 = fn() -> u32 { loop { } }; //~ ERROR E0904

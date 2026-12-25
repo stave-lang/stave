@@ -1,0 +1,120 @@
+//~ STDOUT const_run_places.stdout
+import std.atomic;
+import std.endian;
+import std.io;
+
+fn cells(rows: usize) -> usize requires(rows > 0) {
+    let mut n: usize = 0;
+    for i in 0usize..rows { n += i + 1; }
+    return n;
+}
+
+fn held<T: Copy>(x: T) -> usize {
+    let a = [x; cells(3)];
+    let b: [T; cells(4)] = [x; cells(4)];
+    return a.len() * 100 + b.len();
+}
+
+struct Grid { pub at: [u8; cells(5)] }
+
+fn sized<const K: usize>() -> usize {
+    return K;
+}
+
+fn found(want: u32) -> u32 {
+    let mut step: u32 = 0;
+    for i in 0u32..10 {
+        let mut j: u32 = 0;
+        loop {
+            step += 1;
+            if i * j == want { return i * 1000 + j * 100 + step; }
+            j += 1;
+            if j > 10 { break; }
+        }
+    }
+    return 0;
+}
+
+fn shadow(x: i32) -> i32 {
+    let y = x + 1;
+    let y = y * 2;
+    let mut out: i32 = 0;
+    {
+        let y = y + 100;
+        out += y;
+    }
+    for y in 0i32..3 { out += y; }
+    return out * 1000 + y;
+}
+
+fn sides(n: u32) -> u32 {
+    let mut out: u32 = 0;
+    for i in (0u32..4) { out += i; }
+    for i in ((1u32..=n)) { out += i; }
+    let x: u32;
+    let y: [u32; 2];
+    if out > 6 { x = 5; } else { x = 6; }
+    y = [x, out];
+    return y[0] * 100 + y[1];
+}
+
+fn grid() -> [[u16; 3]; 2] {
+    let mut g: [[u16; 3]; 2] = [[0; 3]; 2];
+    for r in 0usize..2 {
+        for c in 0usize..3 { g[r][c] = (r * 10 + c) as% u16; }
+    }
+    let row = g[1];
+    g[0] = row;
+    g[0][1] += 5;
+    return g;
+}
+
+fn first_of(g: [[u16; 3]; 2], r: usize) -> [u16; 3] {
+    return g[r];
+}
+
+fn letter(k: u8) -> char {
+    return (b'a' + k) as char;
+}
+
+fn methods(x: u32) -> u32 {
+    return x.popcount() + x.rotl(3) + x.min(7).max(2) + x.bswap() + x.clz() + x.ctz();
+}
+
+static STARTED: atomic.U32 = atomic.U32.new(found(4) + found(6));
+const BYTES: u32 = endian.u32_from_be_bytes([1, 2, 3, 4]);
+const FOUND: u32 = found(12);
+const SHADOW: i32 = shadow(4);
+const GRID: [[u16; 3]; 2] = grid();
+const ROW: [u16; 3] = first_of(GRID, 0);
+const PART: u16 = first_of(GRID, 1)[2];
+const SIDES: u32 = sides(3);
+const LETTER: char = letter(4);
+const BITS: u32 = methods(0x1234);
+const NESTED: usize = cells(cells(cells(2)));
+
+fn main() {
+    let a = held::<u8>(1);
+    let b = held::<u64>(2);
+    let g = Grid.{ at: [3; cells(5)] };
+    let n = g.at.len();
+    let k = sized::<{cells(6)}>();
+    io.print(f"{a} {b} {n} {k} {NESTED}\n");
+    let f = found(12);
+    let s = shadow(4);
+    io.print(f"{FOUND} {f} {SHADOW} {s}\n");
+    let r = first_of(grid(), 0);
+    let (r0, r1, r2) = (r[0], r[1], r[2]);
+    let (c0, c1, c2) = (ROW[0], ROW[1], ROW[2]);
+    io.print(f"{c0} {c1} {c2} {r0} {r1} {r2} {PART}\n");
+    let d = i32x4.splat(-100).div_const(shadow(-1) - 102990).reduce_add_wrap();
+    let at = STARTED.load();
+    let sum = found(4) + found(6);
+    io.print(f"{d} {at} {sum} {BYTES}\n");
+    let w = sides(3);
+    io.print(f"{SIDES} {w}\n");
+    let l = letter(4);
+    let m = methods(0x1234);
+    let same = m == BITS;
+    io.print(f"{LETTER} {l} {same}\n");
+}

@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+const BAD: usize = 1 / 0; //~ ERROR E0203
+const K: u32 = 80;
+
+fn long(n: usize) -> usize {
+    return 1 << n;
+}
+
+fn body() -> usize {
+    let a: [u8; BAD] = [0; BAD];
+    let b: [u8; 1 / 0] = [0; 1 / 0]; //~ ERROR E0203
+    //~^ ERROR E0203
+    let c: [u8; 4] = [0; 1 / 0]; //~ ERROR E0203
+    let d: [u8; BAD] = [1, 2];
+    let e: [u8; long(64)] = [1, 2]; //~ ERROR E0904
+    let f: [[u8; BAD]; 2] = [[1, 2], [3, 4]];
+    let g: [u8; BAD] = [];
+    return a.len() + b.len();
+}
+
+fn gives() -> [u8; long(65)] { //~ ERROR E0904
+    return [1, 2, 3];
+}
+
+const X: [u8; BAD] = [0; BAD];
+const Y: [u8; 4] = [0; BAD];
+const Z: [u8; 4] = [0; 1 << (40 + 40)]; //~ ERROR E0205
+static V: [u8; 4] = [0; 1 << (40 + 40)]; //~ ERROR E0205
+const W: usize = 1 << (40 + 40); //~ ERROR E0205
+
+fn main() {}

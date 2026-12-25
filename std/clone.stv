@@ -1,0 +1,71 @@
+import std.idx;
+import std.string;
+import std.vec;
+
+pub trait Clone {
+    fn clone(&self) -> Self;
+}
+
+impl Clone for i8 { fn clone(&self) -> Self { return *self; } }
+impl Clone for i16 { fn clone(&self) -> Self { return *self; } }
+impl Clone for i32 { fn clone(&self) -> Self { return *self; } }
+impl Clone for i64 { fn clone(&self) -> Self { return *self; } }
+impl Clone for isize { fn clone(&self) -> Self { return *self; } }
+
+impl Clone for u8 { fn clone(&self) -> Self { return *self; } }
+impl Clone for u16 { fn clone(&self) -> Self { return *self; } }
+impl Clone for u32 { fn clone(&self) -> Self { return *self; } }
+impl Clone for u64 { fn clone(&self) -> Self { return *self; } }
+impl Clone for usize { fn clone(&self) -> Self { return *self; } }
+
+impl Clone for f32 { fn clone(&self) -> Self { return *self; } }
+impl Clone for f64 { fn clone(&self) -> Self { return *self; } }
+impl Clone for bool { fn clone(&self) -> Self { return *self; } }
+impl Clone for char { fn clone(&self) -> Self { return *self; } }
+
+impl Clone for string.String {
+    fn clone(&self) -> Self {
+        return string.String.from_str(self.as_str());
+    }
+}
+
+impl<T> Clone for idx.Id<T> {
+    fn clone(&self) -> Self {
+        return *self;
+    }
+}
+
+impl<T: Clone> Clone for Option<T> {
+    fn clone(&self) -> Self {
+        return match self {
+            Option.Some(x) => Option.Some(Clone.clone(x)),
+            Option.None => Option.None,
+        };
+    }
+}
+
+impl<T: Clone> Clone for vec.Vec<T> {
+    fn clone(&self) -> Self {
+        let mut out = vec.Vec::<T>.with_capacity(self.len());
+        for x in self { out.push(Clone.clone(x)); }
+        return out;
+    }
+}
+
+impl<T: Copy, const N: usize> Clone for [T; N] {
+    fn clone(&self) -> Self {
+        return *self;
+    }
+}
+
+impl<A: Clone, B: Clone> Clone for (A, B) {
+    fn clone(&self) -> Self {
+        return (Clone.clone(&self.0), Clone.clone(&self.1));
+    }
+}
+
+impl<A: Clone, B: Clone, C: Clone> Clone for (A, B, C) {
+    fn clone(&self) -> Self {
+        return (Clone.clone(&self.0), Clone.clone(&self.1), Clone.clone(&self.2));
+    }
+}

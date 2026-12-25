@@ -1,0 +1,42 @@
+//~ CHECK-ONLY
+import std.debug;
+
+fn sum(n: u32) -> u32 requires(n < 100) {
+    let mut s: u32 = 0;
+    for i in 0u32..=n { s += i; }
+    debug.assert(s >= n, "a sum");
+    return s;
+}
+
+fn twice(a: [u8; 4]) -> [u8; 4] {
+    let mut b = a;
+    let mut i: usize = 0;
+    while i < b.len() {
+        b[i] *= 2;
+        i += 1;
+    }
+    return b;
+}
+
+fn nothing() {}
+
+fn calls() -> bool {
+    nothing();
+    return sum(3) == 6 && twice([1, 2, 3, 4])[3] == 8;
+}
+
+const S: u32 = sum(10);
+const T: [u8; 4] = twice([1, 2, 3, 4]);
+static ST: bool = calls();
+type A = [u8; sum(4) as usize];
+
+struct H { pub a: [u8; sum(2) as usize] }
+
+fn f(a: [u8; sum(2) as usize]) -> usize {
+    let b = [0u8; sum(5) as usize];
+    return a.len() + b.len();
+}
+
+const MIXED: [u32; 2] = [sum(1) + S, if calls() then sum(2) else 0];
+
+fn main() {}

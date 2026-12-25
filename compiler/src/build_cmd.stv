@@ -12,6 +12,7 @@ import checker_diags;
 import clauses;
 import consteval;
 import decls;
+import derived;
 import diag;
 import diag_borrow;
 import diag_effects;
@@ -87,6 +88,7 @@ import tc_traits;
 import testgen;
 import text;
 import threads;
+import try_convert;
 import typeck;
 import typedepth;
 import unsafety;
@@ -908,7 +910,7 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, sg: &si
     let mut reach = vec.Vec::<Reach>.new();
     let cx = &sg.cx;
     for k in 0..c.fx.body.len() {
-        if !effects_ir.decl_has_error(c, k as% u32) { continue; }
+        if !effects_ir.decl_has_error(c, k as% u32) || (ef.len() > 0 && sg.cx.run.hides(k as% u32)) { continue; }
         let dk = ds.kind.as_slice()[k];
         let fn_decl = dk == decls.DK_FN || dk == decls.DK_METHOD;
         let is_val = dk == decls.DK_CONST || dk == decls.DK_STATIC;
@@ -946,12 +948,13 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, sg: &si
 // Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
 // indices (`mir.NONE` if absent). Of the unknown bodies, the first the checker left a gap in
 // (`mir.checker_gap`) comes before the rest: its refusal names the earlier stage.
-pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
+pub fn mir_scan(m: &mir.Mir, no_kind: bool) -> (u32, u32, u32) {
     let mut ice = mir.NONE;
     let mut unsup = mir.NONE;
     let mut unk = mir.NONE;
     for b in 0..m.bodies() {
         let st = m.state.as_slice()[b];
+        if no_kind && st == mir.S_UNKNOWN && m.why.as_slice()[b] == mir.Q_KIND { continue; }
         if st == mir.S_INTERNAL && ice == mir.NONE {
             ice = b as% u32;
         } else if st == mir.S_UNSUPPORTED && unsup == mir.NONE {
@@ -1652,7 +1655,13 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let lines = dump_stats.lines(set);
     stats.add(dump_stats.S_READ, cli.read_ns, lines);
     let lx = lex.Lexer.new();
-    let toks = lex.build(&lx, set);
+    let mut toks = lex.build(&lx, set);
+    let wide: Option<source.SourceSet> = if cli.parse_only || !set.gen.is_empty() then Option.None else derived.expand(&lx, set, &toks);
+    let set = match &wide {
+        Option.Some(s) => s,
+        Option.None => set,
+    };
+    if wide.is_some() { toks = lex.build_again(&lx, set, &toks, set.gen.file.as_slice()); }
     stats.mark(dump_stats.S_LEX, &mut clock, lines);
     let mut d = diag.Diags.new();
     if cli.suggest { d.target.extend_from_slice(target.name.as_bytes()); }
@@ -1699,8 +1708,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let mut sig_gap = false;
     // a contract clause without an answer (`clauses.check`)
     let mut clause_open = false;
-    // why the checker left a check undecided where stage0 reports (`tc_facts.Facts.open_why`)
-    let mut value_open: u8 = 0;
+    let mut value_open = false;
     let mut gpu_err = vec.Vec::<u32>.new();
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
@@ -1713,10 +1721,11 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build_for(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, target_row, base);
         let (gap, open, g_err) = checker_diags.report_with(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes(), false);
+        try_convert.check(&mut d, &mut c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
         gpu_err = g_err;
         sig_gap = gap;
         clause_open = open;
-        value_open = c.fx.open_reasons(c.last_pass.as_slice());
+        value_open = c.fx.any_open(c.last_pass.as_slice());
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies_for(&sg, &ds, &tree, target_row));
@@ -1758,6 +1767,10 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let mut lir_msg = vec.Vec::<u8>.new();
     let mut ir_err = vec.Vec::<u8>.new();
     let mut ir_err_code: i32 = fmt_cmd.EXIT_OK;
+    if sg.cx.run.clash.len() > 0 {
+        ir_err_code = fmt_cmd.EXIT_BUG;
+        ir_err.extend_from_slice(sg.cx.run.clash.as_slice());
+    }
     let mut borrow_unsolved = false;
     let mut mir_ice = false;
     let mut mir_unsup = false;
@@ -1768,12 +1781,8 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     // what the recursion answers leave the run (`recursion.FX_*`)
     let mut rec_fx = recursion.FX_REPORT;
     let mut short = Short.new();
-    if clause_open {
+    if clause_open && !d.has_errors(d.order(ft.rank.as_slice()).as_slice()) {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
-    }
-    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL, tc_facts.O_LITERAL_ARG, tc_facts.O_SHIFT];
-    for k in 0..reasons.len() {
-        if value_open & reasons[k] != 0 { short.add("typeck", mem.str_bytes(tc_facts.open_refusal(reasons[k]))); }
     }
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
@@ -1797,7 +1806,8 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             let whole = cli.wants(D_MIR) || cli.wants(D_FLOW) || cli.wants(D_BORROW) || mir_run.reads_every_body(&sg, fl, &md, &ds, &nm, c);
             let mir_run.Out.{ m: mut m, dg, found, found_dg, bad } = mb.build_run_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set, if cli.wants(D_FLOW) || cli.wants(D_BORROW) then Option::<mir_run.Judge>.None else Option.Some(mir_run.Judge.{ ek: &ek, whole: whole }));
-            let (ice_b, unsup_b, unk_b) = mir_scan(&m);
+            let no_kind = typedepth.reported(&d, &sg);
+            let (ice_b, unsup_b, unk_b) = mir_scan(&m, no_kind);
             mir_ice = ice_b != mir.NONE;
             mir_unsup = unsup_b != mir.NONE;
             mir_unk = unk_b != mir.NONE;
@@ -1824,27 +1834,11 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             // only when it found no instance past the depth
             before_graph = d.len();
             let dp = inst_depth.check_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, target_row);
-            // its E0902s are printed only where they are stage0's (`answered`), else the program is
-            // refused
-            if dp.fired() {
-                if dp.answered() {
-                    inst_depth.report(&mut d, &dp, &ds, &md, &nm, &lx, set, &toks);
-                } else {
-                    short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
-                }
-            }
+            if dp.fired() { inst_depth.report(&mut d, &dp, &ds, &md, &nm, &lx, set, &toks); }
             let cg = if dp.fired() then callgraph.Graph.deep_for(ds.decls(), target_row) else callgraph.build_all_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row);
-            if part && (dp.fired() || cg.capped || reach.missed(&ds, &c.fx, &cg)) { return Option.None; }
-            // a graph that cut an instance: no check of it has an answer, and none runs on it;
-            // stage0 rejects the program at its first cut (E0902 case `graph`), worded when this
-            // cut is stage0's first and the depth check answered (else stage0 may have found an
-            // instance past the depth instead)
-            if cg.capped && !dp.fired() {
-                if dp.answered() && cg.cut_is_stage0s() {
-                    inst_depth.report_cut(&mut d, &cg, &ds, &md, &nm, &lx, set, &toks);
-                } else {
-                    short.add(effects_report.CAPPED_STAGE, mem.str_bytes(effects_report.refusal_capped(&cg)));
-                }
+            if part && (dp.fired() || cg.capped || sg.cx.run.unchecked || reach.missed(&ds, &c.fx, &cg)) { return Option.None; }
+            if cg.capped && !dp.fired() && !inst_depth.report_cut(&mut d, &cg, &ds, &md, &nm, &lx, set, &toks) {
+                short.add(effects_report.CAPPED_STAGE, mem.str_bytes(effects_report.refusal_capped(&cg)));
             }
             // a graph not cut, near the node budget, that may lack nodes stage0's has: stage0's
             // may pass the budget (E0902 case `graph`)
@@ -1852,10 +1846,11 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 short.add(effects_report.CAPPED_STAGE, mem.str_bytes(callgraph.NEAR_BUDGET));
             }
             // an instance, a drop glue, or a graph node expansion whose types are too deep
+            let mut inst_open = false;
             if !cg.capped && !dp.fired() {
                 let deep_at = holds.inst_depths(&mut sg, &ds, &md, &tree, c, &cg);
                 if deep_at == holds.INST_OPEN {
-                    short.add(holds.INST_STAGE, mem.str_bytes(holds.INST_REFUSAL));
+                    inst_open = true;
                 } else if deep_at != holds.INST_NONE {
                     let (f, s, z) = diag_forget.site_span(&lx, set, &toks, &cut, deep_at);
                     typedepth.report(&mut d, f, s, z);
@@ -1875,17 +1870,12 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                         let (f, s, z) = modules.tok_span(&lx, set, &toks, rv);
                         typedepth.report(&mut d, f, s, z);
                     } else {
-                        short.add(holds.INST_STAGE, mem.str_bytes(holds.INST_REFUSAL));
+                        inst_open = true;
                     }
                 }
             }
-            if !cg.capped && !dp.fired() { cg_sizes.check(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, c, &cg); }
-            // a chain the depth check did not follow may hold an instance past the depth where
-            // the graph has more instances of one generic than the depth; and where the order it
-            // reads sites in may decide, its 'none' is not stage0's
-            if !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered())) {
-                short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
-            }
+            if !cg.capped && !dp.fired() { cg_sizes.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, c, &cg); }
+            let depth_open = !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered()));
             let kr = if sg.gpu.gt.present() && !dp.fired() && !cg.capped then gpu_reach.check(&mut d, &cg, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice()) else gpu_reach.KernelReach.empty(0);
             if sg.gpu.gt.present() && !dp.fired() && !cg.capped {
                 gpu_err.extend_from_slice(gpu_space.collect_shared_limit(&mut d, &cg, &kr, &sg, &ds, &md, &lx, set, &toks).as_slice());
@@ -1901,14 +1891,9 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 }
             }
             if lib && !dp.fired() && !cg.capped { lib_check.check(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, &cg); }
-            let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
-            rec_fx = fx;
+            rec_fx = recursion.check_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_CALLGRAPH);
-            // stage0 may report a recursion error this run does not word
-            if rec_short {
-                short.add("recursion", mem.str_bytes(recursion.REFUSAL));
-            }
             let mut lo_opt: Option<lw.Lower> = Option.None;
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
             let base = sigs.baseline(target.name.as_bytes());
@@ -1951,10 +1936,6 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                                 lir_state = lw.S_REFUSED;
                                 lir_stage = string.String.from_str(effects_report.REPORT_STAGE);
                                 lir_msg.extend_from_slice(why);
-                            } else if rec_fx != recursion.FX_REPORT {
-                                lir_state = lw.S_REFUSED;
-                                lir_stage = string.String.from_str("recursion");
-                                lir_msg.extend_from_slice(mem.str_bytes(recursion.REFUSAL));
                             } else {
                                 effects_out = Option.Some(effects_report.render_for(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, target_row, cli.json));
                             }
@@ -1971,7 +1952,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
-                } else if effects_ir.refused(st_fx) {
+                } else if effects_ir.refused(st_fx) && !d.has_errors(d.order(ft.rank.as_slice()).as_slice()) {
                     let fx_stage = effects_ir.refusal_stage(st_fx, why_fx);
                     short.add(fx_stage, msg_fx.as_slice());
                     lir_state = lw.S_REFUSED;
@@ -1997,8 +1978,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 d.close_stage(diag.AT_RANKS);
             }
             let after_ranks = d.order(ft.rank.as_slice());
-            // a lock-rank diagnostic left out for a note at a site not known, or every one
-            if rank_lost != ranks.LOST_NONE {
+            if rank_lost != ranks.LOST_NONE && !d.has_errors(after_ranks.as_slice()) {
                 let why = ranks.refusal(rank_lost);
                 let rank_stage = ranks.refusal_stage(rank_lost);
                 short.add(rank_stage, mem.str_bytes(why));
@@ -2008,12 +1988,12 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                     lir_msg.extend_from_slice(mem.str_bytes(why));
                 }
             }
-            // a call with no edge to its callee: the deny, contract, and recursion checks read a
-            // graph that may lack what that callee reaches (the rank check resolves calls itself
-            // and has run)
-            if cg.unresolved {
+            if value_open && !d.has_errors(after_ranks.as_slice()) { short.add("typeck", mem.str_bytes(tc_facts.OPEN_REFUSAL)); }
+            if inst_open && !d.has_errors(after_ranks.as_slice()) { short.add(holds.INST_STAGE, mem.str_bytes(holds.INST_REFUSAL)); }
+            if depth_open && !d.has_errors(after_ranks.as_slice()) { short.add("typeck", mem.str_bytes(inst_depth.REFUSAL)); }
+            if cg.unresolved && !d.has_errors(after_ranks.as_slice()) {
                 short.add(effects_report.CALL_STAGE, mem.str_bytes(effects_report.refusal_call()));
-                if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                if lir_state == lw.S_OK {
                     lir_state = lw.S_REFUSED;
                     lir_stage = string.String.from_str(effects_report.CALL_STAGE);
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
@@ -2032,11 +2012,6 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             // graph short themselves
             if inh_short {
                 short.add("inherited", mem.str_bytes(inherited.REFUSAL));
-            }
-            // an E1411 stage0 may print and this run does not: a warning, which a report command
-            // prints only next to an error
-            if lone_short && (!cli.reports() || d.has_errors(after_ranks.as_slice())) {
-                short.add("recursion", mem.str_bytes(recursion.LONE_REFUSAL));
             }
             // `check` lowers too: lowering decides checks stage0's checker makes
             // (`lower_and_emit`); `effects` lowers in its own pass
@@ -2058,6 +2033,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             }
         }
     }
+    derived.settle(&mut d, set);
     let rows = suggest.shown_rows(&d, d.order(ft.rank.as_slice()).as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {

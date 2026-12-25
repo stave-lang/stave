@@ -94,3 +94,17 @@ test fn loops_and_turbofish_inside_strict() {
     debug.assert(!test_kit.has(ms, "loop.chunk"), "the chunk loops are native");
     debug.assert(n == 3, "two tails and the permute");
 }
+
+const LANES: &str = "fn f(x: u32, a: u32x4, b: u64x2, c: i32x4, d: u32x2, p: *const u32, q: *mut u32) {\n    strict {\n        let k = u32x4.of(1, 2, 3, 0xffff);\n        let e = f32x4.of(1.0, -2.0, 3.5, 4.0);\n        let i = u32x4.iota();\n        let l = unsafe(\"p holds 4 lanes\") u32x4.load_ptr(p);\n        unsafe(\"q holds 4 lanes\") { l.store_ptr(q); }\n        let z = a.zip_lo(a);\n        let u = a.unzip_even(u32x4.of(5, 6, 7, 8));\n        let m = u32x4.of(1, x, 3, 4);\n        let n = u32x4.of(1, u32x4.of(1, 2, 3, 4).extract::<0>(), 3, 4);\n        let h = b.zip_hi(b);\n        let w = d.unzip_even(d);\n        let s = c.narrow_sat_unsigned(c);\n    }\n    let y = u32x4.of(x, x, x, x);\n}\nfn main() {}\n";
+
+test fn vectors_from_lanes_inside_strict() {
+    let (n, m) = gate_messages(LANES, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`vec.of` on `u32x4`"), "`of` with a variable lane");
+    debug.assert(test_kit.has(ms, "`vec.zip_hi` on `u64x2`") && test_kit.has(ms, "`vec.narrow_sat_unsigned` on `i32x4`"), "zip_hi and narrow_sat_unsigned on v2");
+    debug.assert(test_kit.has(ms, "`vec.zip_lo` on `u32x4`") && test_kit.has(ms, "`vec.unzip_even` on `u32x2`"), "the halves of zip_lo are copied, a vector below 128 bits is joined and split");
+    debug.assert(n == 6, "literal lanes, iota, the pointer forms and unzip_even of 128 bits are native on v2");
+    let (na, a) = gate_messages(LANES, "aarch64-linux");
+    debug.assert(test_kit.has(a.as_slice(), "`vec.zip_lo` on `u32x4`") && test_kit.has(a.as_slice(), "`vec.unzip_even` on `u32x4`"), "zip and unzip on neon");
+    debug.assert(na == 7, "literal lanes, iota and the pointer forms are native on neon");
+}

@@ -105,7 +105,8 @@ fn step_postfix_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.Gpu
     while i < tc.fx.rows() && tc.fx.tok.as_slice()[i] == p {
         if tc.fx.d.as_slice()[i] == d && tc.fx.pass.as_slice()[i] == lp_d {
             let fk = tc.fx.kind.as_slice()[i];
-            if fk == tc_facts.T_UNK || fk == tc_facts.T_TRY {
+            if fk == tc_facts.T_TRY { return direct_write_memory(tab, gt, tc.fx.val.as_slice()[i]); }
+            if fk == tc_facts.T_UNK {
                 i = i + 1;
                 continue;
             }

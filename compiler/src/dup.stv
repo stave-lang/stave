@@ -410,6 +410,10 @@ fn forms_differ(kind: u8, ex: &ragged.Ragged<u8>, up_has: &[bool], up: &ragged.R
     return !up.row(i).eq(up.row(j));
 }
 
+fn generated(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, d: u32) -> bool {
+    return !set.gen.is_empty() && set.gen.row_at(dup_consts.decl_file(ds, md, d), ds.off.as_slice()[d as usize]) != NONE;
+}
+
 pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &diag_out.FileTable, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, opts: Options) -> Outcome {
     let kn = lw_known.build(fl, md, ds, nm, tc);
     let spare = tc_traits.new(sg, ds, fl, md, nm);
@@ -546,7 +550,7 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
 
     let mut kept = vec.Vec::<u32>.new();
     for i in 0..nu {
-        if !u_test.as_slice()[i] && ex_size.as_slice()[i] >= opts.min_size {
+        if !u_test.as_slice()[i] && ex_size.as_slice()[i] >= opts.min_size && !generated(ds, md, set, u_decl.as_slice()[i]) {
             kept.push(i as% u32);
         }
     }

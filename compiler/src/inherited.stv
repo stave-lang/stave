@@ -24,10 +24,6 @@
 //   instance: stage0 reports its body's error or this call rule;
 // - whose body holds a vector wider than its features where the body gate (`gate_bodies`, E0702
 //   on every target) did not decide it (its reports stand, as stage0's after that gate);
-// - with a node, request, or site the walk does not decide, or reaching a generic body whose error
-//   state is not known (stage0's graph gives it no edges where it has an error);
-// - with an edge to an instance or glue that two vectors no feature holds reach (stage0 names the
-//   first its worklist meets).
 // The reports of the other callers are printed, each one of stage0's; a refused caller's are
 // where they are known. The run's diagnostics may then be short of stage0's: `check` says so
 // (one reason of `build_cmd.Short`).
@@ -188,9 +184,17 @@ pub fn check(
     *bk_opt = Option.Some(mem.replace(&mut lo.bk, none));
     report_gate(d, held.as_slice(), sg, ds, nm, lx, set, t, tc);
     report(d, f.as_slice(), sg, ds, md, nm, lx, set, t, tc, target, base);
+    if any_error(d) { return false; }
     unsafety.mark(tc, unworded.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, refused.as_slice(), tc_facts.B_ERROR);
     return refused.len() > 0 || unworded.len() > 0;
+}
+
+fn any_error(d: &diag.Diags) -> bool {
+    for i in 0..d.len() {
+        if d.severity(i) == 0 { return true; }
+    }
+    return false;
 }
 
 fn any_of(xs: &[bool]) -> bool {
@@ -322,13 +326,6 @@ fn id_order(lo: &lw.Lower, cnode: &[u32]) -> vec.Vec<u32> {
     return rank;
 }
 
-// Two vectors no feature holds reach a node (`wide_nodes`, `mono.note_wide`).
-const W_MANY: u32 = mono.WIDE_MANY;
-
-// Per node of the feature graph, the vector or mask no feature holds that it passes on (stage0's
-// `Need.wide`) and its bits: its own values' one, else the one a node it has an edge to passes on
-// (instances and glues only); W_MANY where its own values hold two, or two reach it through its
-// edges (stage0 keeps the first in an order not followed here: its value order, its worklist).
 fn wide_nodes(lo: &lw.Lower, rlo: &[u32], rto: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
     let s = &lo.s_mono;
     let n = s.fg_decl.len();
@@ -351,9 +348,10 @@ fn wide_nodes(lo: &lw.Lower, rlo: &[u32], rto: &[u32]) -> (vec.Vec<u32>, vec.Vec
             let uu = u as usize;
             if !inherits(lo, u) || s.fg_wty.as_slice()[uu] != NONE { continue; }
             let tu = wty.as_slice()[uu];
-            if tu == tw || tu == W_MANY { continue; }
-            wty.as_mut_slice()[uu] = if tu == NONE then tw else W_MANY;
             let bw = wb.as_slice()[w];
+            let bu = wb.as_slice()[uu];
+            if tu != NONE && (bw < bu || (bw == bu && tw >= tu)) { continue; }
+            wty.as_mut_slice()[uu] = tw;
             wb.as_mut_slice()[uu] = bw;
             stack.push(u);
         }
@@ -539,7 +537,6 @@ fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, v: u32, e0: usize, e1: usize, rank
         if missing == 0 && w == NONE { continue; }
         // a caller that holds such values itself: its body's or signature's E0702 is the report
         if held != H_NONE && missing & ~g_need == 0 && (w == NONE || g_wide) { continue; }
-        if w == W_MANY { return R_UNKNOWN; }
         let (b, drops, sure) = blame(lo, x, m, rank, wty, sc);
         if !sure { return R_UNKNOWN; }
         let (site, end) = first_site(lo, x, e0, e1, v, m);

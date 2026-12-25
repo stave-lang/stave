@@ -200,6 +200,7 @@ pub struct Run {
     pub goals: ragged.Ragged<u32>,
     pub refused: bool,
     pub map: Map,
+    pub ran: consteval.Runs,
 }
 
 pub fn runners(workers: usize, chunks: usize, nodes: usize, types: usize) -> usize {
@@ -209,7 +210,7 @@ pub fn runners(workers: usize, chunks: usize, nodes: usize, types: usize) -> usi
 }
 
 pub fn run() -> Run {
-    return Run.{ parts: vec.Vec::<Part>.new(), tab: types.Table.new(), made: vec.Vec::<u32>.new(), fields: vec.Vec::<u32>.new(), envs: ragged.Ragged::<u32>.new(), goals: ragged.Ragged::<u32>.new(), refused: false, map: no_map() };
+    return Run.{ parts: vec.Vec::<Part>.new(), tab: types.Table.new(), made: vec.Vec::<u32>.new(), fields: vec.Vec::<u32>.new(), envs: ragged.Ragged::<u32>.new(), goals: ragged.Ragged::<u32>.new(), refused: false, map: no_map(), ran: consteval.Runs.new(0, consteval.Trail.new(), NONE) };
 }
 
 pub struct Map {
@@ -293,6 +294,7 @@ pub fn carry(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, runs
     let mut fields = col.filled(ds.decls(), false);
     for r in 0..runs.len() {
         let run = &runs[r];
+        sg.cx.run.take(&run.ran);
         for i in 0..run.made.len() {
             made.as_mut_slice()[run.map.of(run.made.as_slice()[i]) as usize] = true;
         }
@@ -565,6 +567,7 @@ pub fn join(tc: &mut tc_rows.Typeck, parts: &[Part], maps: &[Map], n: usize) {
 
 pub fn leave(r: &mut Run, main: &sigs.Sigs, fork: &mut sigs.Sigs, tc: &tc_rows.Typeck) {
     r.refused = fork.cx.tab.refused != main.cx.tab.refused;
+    r.ran = mem.replace(&mut fork.cx.run, consteval.Runs.new(0, consteval.Trail.new(), NONE));
     for t in 0..fork.cx.tab.len() as% u32 {
         if tc.tq.pa.made(t) { r.made.push(t); }
     }

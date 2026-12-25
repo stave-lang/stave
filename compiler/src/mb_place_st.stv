@@ -2,26 +2,59 @@
 import generated.terminals;
 import std.vec;
 
-// Per token kind: an expression made of such tokens only reads (`may_write`).
-// `,` and `;` occur in an expression only in array literals and generic arguments; `(`, `{`,
-// and every keyword except `self`/`Self`/`true`/`false`/`as*` are not read-only.
-const RO_READS: [bool; 256] = [
-    true, true, true, false, true, true, false, false, false, true, true, false, false, true, false, true,
-    true, false, false, true, false, true, true, true, false, false, false, true, false, true, true, false,
-    true, false, true, false, false, true, true, true, true, true, false, false, true, false, true, false,
-    true, true, true, true, false, false, false, true, false, true, false, true, true, true, true, true,
-    true, true, false, false, false, false, true, true, true, false, true, true, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, true,
-    false, false, false, false, false, false, false, true, false, true, false, true, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+const RO_READS: [u8; 52] = [
+    terminals.T_BANG,
+    terminals.T_BANG_EQ,
+    terminals.T_PERCENT,
+    terminals.T_AMP,
+    terminals.T_AMP_AMP,
+    terminals.T_STAR,
+    terminals.T_STAR_PERCENT,
+    terminals.T_STAR_PIPE,
+    terminals.T_PLUS,
+    terminals.T_PLUS_PERCENT,
+    terminals.T_PLUS_PIPE,
+    terminals.T_COMMA,
+    terminals.T_MINUS,
+    terminals.T_MINUS_PERCENT,
+    terminals.T_MINUS_PIPE,
+    terminals.T_DOT,
+    terminals.T_DOT_DOT,
+    terminals.T_DOT_DOT_EQ,
+    terminals.T_SLASH,
+    terminals.T_COLON_COLON,
+    terminals.T_SEMI,
+    terminals.T_LT,
+    terminals.T_LT_LT,
+    terminals.T_LT_LT_PERCENT,
+    terminals.T_LT_EQ,
+    terminals.T_EQ_EQ,
+    terminals.T_GT,
+    terminals.T_GT_EQ,
+    terminals.T_GT_GT,
+    terminals.T_GT_GT_PERCENT,
+    terminals.T_BYTE_LIT,
+    terminals.T_BYTE_STR_LIT,
+    terminals.T_CHAR_LIT,
+    terminals.T_FLOAT_LIT,
+    terminals.T_IDENT,
+    terminals.T_INT_LIT,
+    terminals.T_KW_SELF_TYPE,
+    terminals.T_STR_LIT,
+    terminals.T_L_BRACKET,
+    terminals.T_R_BRACKET,
+    terminals.T_CARET,
+    terminals.T_KW_AS,
+    terminals.T_AS_PERCENT,
+    terminals.T_AS_QUESTION,
+    terminals.T_AS_PIPE,
+    terminals.T_AS_TILDE,
+    terminals.T_KW_FALSE,
+    terminals.T_KW_SELF,
+    terminals.T_KW_TRUE,
+    terminals.T_PIPE,
+    terminals.T_PIPE_PIPE,
+    terminals.T_TILDE,
 ];
 
 pub struct PlaceSt {
@@ -38,7 +71,8 @@ pub struct PlaceSt {
 
 pub fn new() -> PlaceSt {
     let mut reads = vec.Vec::<bool>.with_capacity(256);
-    reads.extend_from_slice(&RO_READS);
+    reads.resize(256, false);
+    for k in RO_READS { reads.as_mut_slice()[k as usize] = true; }
     return PlaceSt.{ jty: vec.Vec::<u32>.new(), holds: vec.Vec::<u32>.new(), cs: vec.Vec::<u32>.new(), reads: reads };
 }
 
