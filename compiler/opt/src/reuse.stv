@@ -631,6 +631,13 @@ impl Job {
         if x != NONE { self.put(x, model.O_VALUE, r); }
     }
 
+    fn maker(&self, v: u32) -> u32 {
+        let old = self.fc.df.len();
+        if (v as usize) < old { return self.fc.df.as_slice()[v as usize]; }
+        let k = v as usize - old;
+        return if k < self.p.rows.len() then self.p.rows.as_slice()[k] else NONE;
+    }
+
     fn see_get(&mut self, i: usize) {
         let (base, to) = self.get_vars(i);
         if base == NONE || !has(self.p.now.as_slice(), base) { return; }
@@ -638,12 +645,14 @@ impl Job {
         let (k, id) = self.b.resolve(model.O_VALUE, self.b.oi.as_slice()[lo]);
         if k != self.p.ck.as_slice()[base as usize] || id != self.p.ci.as_slice()[base as usize] { return; }
         let r = self.b.i_res.as_slice()[i];
+        let d = if k == model.O_VALUE then self.maker(id) else NONE;
+        let known = has(self.p.now.as_slice(), to);
+        if !known && (d == NONE || self.b.i_op.as_slice()[d as usize] != term.IR_T_KW_LOAD) { return; }
         self.b.i_live.as_mut_slice()[i] = false;
         self.changed = true;
-        let d = if (id as usize) < self.fc.df.len() then self.fc.df.as_slice()[id as usize] else self.p.rows.as_slice()[id as usize - self.fc.df.len()];
         self.p.wide.push(id);
         self.p.wide.push(d);
-        if has(self.p.now.as_slice(), to) {
+        if known {
             self.b.replace(r, self.p.ck.as_slice()[to as usize], self.p.ci.as_slice()[to as usize]);
             return;
         }

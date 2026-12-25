@@ -577,7 +577,7 @@ impl MemFacts {
             if hi == lo { return; }
             self.walks(b, lo);
             if b.ok.as_slice()[lo] == model.O_VALUE { let _ = self.node_of(b, e, b.oi.as_slice()[lo]); }
-            if a == summary.A_LOAD { self.reads(b, lo); }
+            self.reads(b, lo);
             self.leaks(b, lo + 1, hi);
             return;
         }

@@ -11,7 +11,7 @@ import std.io;
 import std.mem;
 import std.vec;
 
-const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\ndecl d0 struct std.cell.UnsafeCell\ndecl d1 struct m.S\ndecl d2 enum m.E\ndecl d3 struct m.C\ndecl d4 enum m.F\ntype t0 int u 64\ntype t1 bool\ntype t2 int u size\ntype t3 adt d1\ntype t4 ref t3\ntype t5 ref mut t3\ntype t6 ref t0\ntype t7 ref mut t0\ntype t8 ptr mut t0\ntype t9 ptr const t0\ntype t10 array t0 4\ntype t11 ref t10\ntype t12 ref mut t10\ntype t13 slice t0\ntype t14 ref t13\ntype t15 ref mut t13\ntype t16 adt d0\ntype t17 adt d3\ntype t18 ref t17\ntype t19 adt d2\ntype t20 ref t19\ntype t21 ref mut t19\ntype t22 ref mut t6\ntype t23 ref t16\ntype t24 int u 8\ntype t25 ptr mut t24\ntype t26 ptr const t24\ntype t27 fntype -> t0\ntype t28 tuple t6 t0\ntype t29 ref mut t28\ntype t30 ref t28\ntype t31 adt d4\ntype t32 ref t31\ntype t33 ref mut t7\ntype t34 ptr mut t3\ntype t35 array t3 4\ntype t36 ref mut t35\ntype t37 ref t35\ntype t38 int u 32\ntype t39 ptr mut t38\ntype t40 tuple t0 t0\ntype t41 tuple t0\ntype t42 ptr const t41\ntype t43 array t0 5\ntype t44 tuple t10\ntype t45 ref mut t8\nshape t3 struct t0 t0\nshape t16 struct t0\nshape t17 struct t0 t16\nshape t19 enum | | t0 | t16\nshape t31 enum | | t0\nsite 0 \"m.stv\" 1 1 m.f\nstatic 0 t0 m.WORD\ncell d0\n";
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\ndecl d0 struct std.cell.UnsafeCell\ndecl d1 struct m.S\ndecl d2 enum m.E\ndecl d3 struct m.C\ndecl d4 enum m.F\ntype t0 int u 64\ntype t1 bool\ntype t2 int u size\ntype t3 adt d1\ntype t4 ref t3\ntype t5 ref mut t3\ntype t6 ref t0\ntype t7 ref mut t0\ntype t8 ptr mut t0\ntype t9 ptr const t0\ntype t10 array t0 4\ntype t11 ref t10\ntype t12 ref mut t10\ntype t13 slice t0\ntype t14 ref t13\ntype t15 ref mut t13\ntype t16 adt d0\ntype t17 adt d3\ntype t18 ref t17\ntype t19 adt d2\ntype t20 ref t19\ntype t21 ref mut t19\ntype t22 ref mut t6\ntype t23 ref t16\ntype t24 int u 8\ntype t25 ptr mut t24\ntype t26 ptr const t24\ntype t27 fntype -> t0\ntype t28 tuple t6 t0\ntype t29 ref mut t28\ntype t30 ref t28\ntype t31 adt d4\ntype t32 ref t31\ntype t33 ref mut t7\ntype t34 ptr mut t3\ntype t35 array t3 4\ntype t36 ref mut t35\ntype t37 ref t35\ntype t38 int u 32\ntype t39 ptr mut t38\ntype t40 tuple t0 t0\ntype t41 tuple t0\ntype t42 ptr const t41\ntype t43 array t0 5\ntype t44 tuple t10\ntype t45 ref mut t8\ntype t46 vec t0 2\ntype t47 fntype t7 -> t0\nshape t3 struct t0 t0\nshape t16 struct t0\nshape t17 struct t0 t16\nshape t19 enum | | t0 | t16\nshape t31 enum | | t0\nsite 0 \"m.stv\" 1 1 m.f\nstatic 0 t0 m.WORD\ncell d0\n";
 const FNS: &str = "fn @0 m.any() symbol \"any\"\nfn @1 m.keep(t7) symbol \"keep\"\nfn @2 m.look(t6) -> t0 {\nb0(%0: t6):\n  %1 = load t0 %0\n  ret %1\n}\nfn @3 m.bump(t7) {\nb0(%0: t7):\n  %1 = load t0 %0\n  %2 = add.wrap t0 %1 1\n  store () %0 %2\n  ret\n}\nfn @4 m.give(t7) -> t7 {\nb0(%0: t7):\n  call () @0\n  ret %0\n}\nfn @5 m.pass(t7) {\nb0(%0: t7):\n  call () @1 %0\n  ret\n}\nfn @6 m.both(t6, t7) {\nb0(%0: t6, %1: t7):\n  %2 = load t0 %0\n  store () %1 %2\n  call () @0\n  ret\n}\n";
 
 pub struct Out {
@@ -61,6 +61,10 @@ fn limits(level: u64) -> decide.Limits {
 }
 
 pub fn body(name: &str, xs: &[&str], level: u64) -> Out {
+    return under(name, xs, &limits(level));
+}
+
+fn under(name: &str, xs: &[&str], lim: &decide.Limits) -> Out {
     let mut src = vec.Vec::<u8>.new();
     bytes.push_str(&mut src, HEAD);
     bytes.push_str(&mut src, FNS);
@@ -78,7 +82,7 @@ pub fn body(name: &str, xs: &[&str], level: u64) -> Out {
     }
     debug.assert(ld.ok(), "the text loads");
     canon.canon(&mut ld.m);
-    let d = fused.release::<phases.Nothing>(&mut ld.m, &limits(level), &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
+    let d = fused.release::<phases.Nothing>(&mut ld.m, lim, &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
     debug.assert(d.sound && d.v.ok() && d.again == 0, "the audit accepts the output");
     let all = print.print(&ld.m);
     let again = load.load(all.as_slice());
@@ -135,6 +139,8 @@ test fn d3_a_word_made_by_address_steps_and_casts() {
 test fn d4_an_address_through_an_edge() {
     let o = body("m.f(t1, t7) -> t0 {\n", &["b0(%0: t1, %1: t7):", "  %2 = slot t7", "  store () %2 1", "  cbr %0 b1(%2) b1(%1)", "b1(%3: t7):", "  store () %3 2", "  %4 = load t0 %2", "  ret %4"], 1);
     debug.assert(o.loads == 1 && o.stores == 2, "a block param may be the slot");
+    let o = body("m.f(t1, t7) -> t0 {\n", &["b0(%0: t1, %1: t7):", "  %2 = slot t7", "  store () %2 1", "  cbr %0 b1() b2()", "b1():", "  call () @0", "  br b3(%2)", "b2():", "  br b3(%1)", "b3(%3: t7):", "  store () %3 2", "  %4 = load t0 %2", "  ret %4"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "also where the join stays a join");
 }
 
 test fn d5_a_word_after_other_arithmetic() {
@@ -163,14 +169,20 @@ test fn d9_calls() {
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @1 %0", "  store () %0 2", "  call () @0", "  %1 = load t0 %0", "  ret %1"], 1, 2), "a callee without a body keeps the address");
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @5 %0", "  store () %0 2", "  call () @0", "  %1 = load t0 %0", "  ret %1"], 1, 2), "so does one that passes it on");
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = call t7 @4 %0", "  store () %1 2", "  %2 = load t0 %0", "  ret %2"], 1, 2), "a result may be the address");
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  %1 = call t7 @4 %0", "  store () %0 1", "  store () %1 2", "  %2 = load t0 %0", "  ret %2"], 1, 2), "also for stores behind the call");
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @3 %0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = add.wrap t0 %1 %2", "  ret %3"], 1, 1), "a callee that writes and does not keep");
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = cast t6 %0", "  %2 = call t0 @2 %1", "  %3 = load t0 %0", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 0, 1), "a callee that only reads");
     debug.assert(gives("m.f(t8) -> t0 {\n", &["b0(%0: t8):", "  %2 = slot t7", "  %1 = load t0 %0", "  store () %2 1", "  %3 = cast t6 %2", "  %4 = call t0 @2 %3", "  %5 = load t0 %0", "  %6 = add.wrap t0 %4 %5", "  %7 = add.wrap t0 %1 %6", "  ret %7"], 1, 1), "nor does it write anything else");
     debug.assert(gives("m.f(t27, t8) -> t0 {\n", &["b0(%0: t27, %1: t8):", "  %2 = load t0 %1", "  %3 = call.ind t0 %0", "  %4 = load t0 %1", "  %5 = add.wrap t0 %2 %4", "  %6 = add.wrap t0 %3 %5", "  ret %6"], 2, 0), "a call through a value writes");
+    debug.assert(gives("m.f(t47) -> t0 {\n", &["b0(%0: t47):", "  %1 = slot t7", "  store () %1 1", "  %2 = call.ind t0 %0 %1", "  store () %1 2", "  call () @0", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 1, 2), "and keeps what it gets");
+    debug.assert(gives("m.f(t7, t8) -> t0 {\n", &["b0(%0: t7, %1: t8):", "  %2 = load t0 %1", "  %3 = call t7 @4 %0", "  %4 = load t0 %1", "  %5 = shl.wrap t0 %2 8", "  %6 = add.wrap t0 %4 %5", "  ret %6"], 2, 0), "a callee writes what its callees write");
+    let put = "}\nfn @8 m.put(t33, t7) {\nb0(%0: t33, %1: t7):\n  store () %0 %1\n  ret";
+    debug.assert(body("m.f(t33) -> t0 {\n", &["b0(%0: t33):", "  %1 = slot t7", "  store () %1 1", "  call () @8 %0 %1", "  store () %1 2", "  call () @0", "  %2 = load t0 %1", "  ret %2", put], 1).loads == 1, "a callee that stores the address keeps it");
 }
 
 test fn d9_a_shared_argument_is_not_written() {
     debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t5", "  %1 = addr.field t7 %0 0", "  %2 = addr.field t7 %0 1", "  store () %1 1", "  store () %2 2", "  %3 = cast t6 %1", "  call () @6 %3 %2", "  %4 = load t0 %1", "  %5 = load t0 %2", "  %6 = add.wrap t0 %4 %5", "  ret %6"], 1, 2), "the field given as shared is known, the other is not");
+    debug.assert(gives("m.f(t45, t7) -> t0 {\n", &["b0(%0: t45, %1: t7):", "  %2 = load t8 %0", "  %3 = load t0 %2", "  %4 = addr.elem t8 %2 1", "  %5 = load t0 %4", "  %6 = cast t6 %2", "  call () @6 %6 %1", "  %7 = load t0 %2", "  %8 = load t0 %4", "  %9 = shl.wrap t0 %3 8", "  %10 = shl.wrap t0 %5 4", "  %11 = add.wrap t0 %7 %8", "  %12 = add.wrap t0 %9 %10", "  %13 = add.wrap t0 %11 %12", "  ret %13"], 4, 0), "the element beside the one it covers is not known");
 }
 
 test fn d10_the_holder_escapes() {
@@ -227,6 +239,10 @@ test fn elements_of_slices_and_sub_slices() {
     debug.assert(gives("m.f(t15) -> t0 {\n", &sub, 2, 1), "element 1 of xs[2..6] is element 3 of xs");
     let any = ["b0(%0: t12, %1: t2):", "  %2 = addr.elem t7 %0 3", "  %3 = load t0 %2", "  check.bounds () %1 4", "  %4 = addr.elem t7 %0 %1", "  store () %4 7", "  %5 = load t0 %2", "  %6 = shl.wrap t0 %3 8", "  %7 = add.wrap t0 %6 %5", "  ret %7"];
     debug.assert(gives("m.f(t12, t2) -> t0 {\n", &any, 2, 1), "an unknown element is any element");
+    let back = ["b0(%0: t12, %1: t2):", "  check.bounds () %1 4", "  %2 = addr.elem t7 %0 %1", "  %3 = load t0 %2", "  %4 = addr.elem t7 %0 3", "  store () %4 7", "  %5 = load t0 %2", "  %6 = shl.wrap t0 %3 8", "  %7 = add.wrap t0 %6 %5", "  ret %7"];
+    debug.assert(gives("m.f(t12, t2) -> t0 {\n", &back, 2, 1), "and a known one may be the unknown one");
+    let part = ["b0(%0: t15):", "  %1 = slice.len t2 %0", "  %2 = lt t1 7 %1", "  cbr %2 b1() b2()", "b1():", "  %3 = addr.elem t7 %0 2", "  %4 = cast t8 %3", "  %5 = slice.make t15 %4 4", "  %6 = addr.elem t7 %5 1", "  %7 = load t0 %6", "  %8 = addr.elem t7 %0 3", "  store () %8 7", "  %9 = load t0 %6", "  %10 = shl.wrap t0 %7 8", "  %11 = add.wrap t0 %10 %9", "  ret %11", "b2():", "  ret 0"];
+    debug.assert(gives("m.f(t15) -> t0 {\n", &part, 2, 1), "a store to xs[3] writes element 1 of xs[2..6]");
 }
 
 test fn a_store_to_a_whole_hits_its_parts_and_a_part_its_whole() {
@@ -241,6 +257,24 @@ test fn other_threads_and_statics() {
     debug.assert(gives("m.f() -> t0 {\n", &two, 1, 0), "one static by two addresses");
     let call = ["b0():", "  %0 = intrinsic.static_addr t9 0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = add.wrap t0 %1 %2", "  ret %3"];
     debug.assert(gives("m.f() -> t0 {\n", &call, 2, 0), "a static after a call");
+}
+
+fn site_loads(name: &str, call: &str, want: u32) -> bool {
+    let mut lim = limits(1);
+    lim.threshold = 5;
+    let more = "}\nfn @8 runtime.panic.set_user_site(t38) known {\nb0(%0: t38):\n  %1 = intrinsic.thread_block t2\n  %2 = cast t39 %1\n  store () %2 %0\n  ret\n}\nfn @9 m.at(t0) -> t0 {\nb0(%0: t0):\n  call () @8 3\n  %1 = mul.wrap t0 %0 %0\n  %2 = mul.wrap t0 %1 %0\n  %3 = mul.wrap t0 %2 %1\n  %4 = xor t0 %3 %0\n  %5 = mul.wrap t0 %4 %3\n  %6 = mul.wrap t0 %5 %4\n  %7 = mul.wrap t0 %6 %5\n  %8 = mul.wrap t0 %7 %6\n  %9 = mul.wrap t0 %8 %7\n  ret %9\n}\nfn @10 m.over(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @9 %0\n  %2 = mul.wrap t0 %1 %0\n  %3 = mul.wrap t0 %2 %1\n  %4 = xor t0 %3 %0\n  %5 = mul.wrap t0 %4 %3\n  %6 = mul.wrap t0 %5 %4\n  ret %6";
+    let o = under(name, &["b0(%0: t8):", "  %1 = load t0 %0", "  %2 = intrinsic.thread_block t2", "  %3 = cast t39 %2", "  %4 = load t38 %3", call, "  %6 = load t0 %0", "  %7 = load t38 %3", "  %8 = shl.wrap t0 %1 8", "  %9 = add.wrap t0 %8 %6", "  %10 = shl.wrap t38 %4 8", "  %11 = add.wrap t38 %10 %7", "  %12 = cast t0 %11", "  %13 = add.wrap t0 %9 %12", "  %14 = xor t0 %13 %5", "  ret %14", more], &lim);
+    if o.loads != want { let _ = io.write_all(2, o.text.as_slice()); }
+    return o.loads == want;
+}
+
+test fn a_call_site_writes_below_the_thread_block() {
+    debug.assert(site_loads("m.f(t8) -> t0 {\n", "  call () @8 7\n  %5 = mul.wrap t0 %1 3", 3), "only the word of the block is read again");
+    debug.assert(site_loads("m.f(t8) -> t0 {\n", "  %5 = call t0 @9 %1", 3), "the same in a callee");
+    debug.assert(site_loads("m.f(t8) -> t0 {\n", "  %5 = call t0 @10 %1", 3), "and in a callee of a callee");
+    debug.assert(site_loads("m.f(t8) -> t0 {\n", "  call () @0\n  %5 = mul.wrap t0 %1 3", 4), "a callee without a body writes all");
+    debug.assert(site_loads("runtime.f(t8) -> t0 {\n", "  call () @8 7\n  %5 = mul.wrap t0 %1 3", 4), "the runtime reaches the block by other addresses");
+    debug.assert(site_loads("runtime.f(t8) -> t0 {\n", "  %5 = call t0 @9 %1", 4), "also behind a call");
 }
 
 test fn a_text_without_places_stays_as_it_is() {
