@@ -390,11 +390,6 @@ fn cast_value(m: &model.Module, op: u16, ty: u32, a: arith.I128) -> Option<arith
     return Option.None;
 }
 
-// The C2 value of `fold` `int` op `op` with result type ty on the n int constants a (and b), or
-// None: undefined (the op would trap), or an op, a type, or an operand outside C2's list.
-// - Compares: on the two mathematical values (a constant of a compare has no type of its own).
-// - The others: in the result type (`bool` one bit), whose range holds every operand but a shift
-//   amount (any value: one outside 0 .. bits is the trap or the mask of `arith`).
 pub fn evaluate(m: &model.Module, op: u16, ty: u32, a: arith.I128, b: arith.I128, n: usize) -> Option<arith.I128> {
     if vtypes.cast_kind(op) != 255 {
         if n != 1 { return Option.None; }
@@ -1170,8 +1165,6 @@ impl Body {
         return inverse(self.i_op.as_slice()[d as usize], self.is_float(m, lo) || self.is_float(m, lo + 1));
     }
 
-    // The target a `switch` on int constant (hi, lo) takes: the first case of that value, else the
-    // default (NONE: no default).
     pub fn case_of(&self, m: &model.Module, glo: usize, gn: usize, hi: u64, lo: u64) -> u32 {
         let mut dflt = NONE;
         for g in glo..glo + gn {
