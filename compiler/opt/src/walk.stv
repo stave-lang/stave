@@ -1,0 +1,593 @@
+import clean;
+import wides;
+import ir.cfg;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.umap;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+pub const OPEN: u8 = 255;
+
+const LESS: u8 = 1;
+const SAME: u8 = 2;
+const MORE: u8 = 4;
+pub const ANY: u8 = 7;
+
+const FALSE: u8 = 1;
+const TRUE: u8 = 2;
+
+const L_ROW: u8 = 0;
+const L_KNOWN: u8 = 1;
+const L_CASE: u8 = 2;
+const L_FACT: u8 = 3;
+const L_MASK: u8 = 4;
+
+const TREE: u32 = 32;
+const SEEN: usize = 8;
+const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+
+pub view struct With {
+    pub m: &model.Module,
+    pub cl: &clean.Classes,
+    pub ix: &wides.Index,
+    pub weight: u64,
+}
+
+struct Fact {
+    a: u64,
+    b: u64,
+    mask: u8,
+}
+
+impl Copy for Fact {}
+
+struct Undo {
+    kind: u8,
+    at: u32,
+    old: u32,
+}
+
+impl Copy for Undo {}
+
+struct Step {
+    block: u32,
+    kid: u32,
+    log: u32,
+}
+
+impl Copy for Step {}
+
+pub struct Walk {
+    pub g: cfg.Cfg,
+    gw: cfg.Work,
+    pub def: vec.Vec<u32>,
+    known: vec.Vec<u8>,
+    case: vec.Vec<u32>,
+    rows: vec.Vec<u32>,
+    slots: vec.Vec<u32>,
+    facts: vec.Vec<Fact>,
+    log: vec.Vec<Undo>,
+    todo: vec.Vec<(u32, bool)>,
+    path: vec.Vec<Step>,
+    mask: usize,
+    seen: [u64; SEEN],
+    bool_at: [u64; 2 * SEEN],
+    zero: u32,
+    one: u32,
+    pub changed: bool,
+    pub folded: bool,
+    pub steps: u64,
+}
+
+pub fn relation(op: u16) -> u8 {
+    if op == term.IR_T_KW_LT { return LESS; }
+    if op == term.IR_T_KW_LE { return LESS | SAME; }
+    if op == term.IR_T_KW_EQ { return SAME; }
+    if op == term.IR_T_KW_NE { return LESS | MORE; }
+    if op == term.IR_T_KW_GT { return MORE; }
+    if op == term.IR_T_KW_GE { return SAME | MORE; }
+    return 0;
+}
+
+pub fn turned(r: u8) -> u8 {
+    return (r & SAME) | (if r & LESS != 0 then MORE else 0u8) | (if r & MORE != 0 then LESS else 0u8);
+}
+
+pub fn fit<T: Copy>(v: &mut vec.Vec<T>, n: usize, x: T) {
+    if v.len() < n { v.resize(n, x); }
+}
+
+fn key_of(b: &clean.Body, x: usize) -> u64 {
+    let k = b.ok.as_slice()[x];
+    let i = b.oi.as_slice()[x];
+    if k != model.O_CONST { return ((k as u64 + 1) << 32) | i as u64; }
+    return b.cb.as_slice()[i as usize] ^ ((b.ck.as_slice()[i as usize] as u64 + 1) << 40);
+}
+
+fn word_of(b: &clean.Body, x: usize) -> u64 {
+    let k = b.ok.as_slice()[x];
+    let i = b.oi.as_slice()[x];
+    return if k == model.O_CONST then (1u64 << 63) | b.cb.as_slice()[i as usize] else ((k as u64) << 32) | i as u64;
+}
+
+pub fn ordered(m: &model.Module, b: &clean.Body, lo: usize) -> bool {
+    let mut any = false;
+    for x in lo..lo + 2 {
+        let k = b.ok.as_slice()[x];
+        let i = b.oi.as_slice()[x];
+        if k == model.O_CONST {
+            if b.ck.as_slice()[i as usize] != model.C_INT { return false; }
+            continue;
+        }
+        if k != model.O_VALUE { return false; }
+        let c = vtypes.classify(m, b.vty(i)).k;
+        if c != vtypes.K_INT && c != vtypes.K_BOOL && c != vtypes.K_CHAR { return false; }
+        any = true;
+    }
+    return any;
+}
+
+fn equal(b: &clean.Body, i: usize, r: usize) -> bool {
+    let n = b.i_n.as_slice()[i];
+    if b.i_op.as_slice()[i] != b.i_op.as_slice()[r] || b.i_ty.as_slice()[i] != b.i_ty.as_slice()[r] || b.i_n.as_slice()[r] != n { return false; }
+    let x = b.i_lo.as_slice()[i] as usize;
+    let y = b.i_lo.as_slice()[r] as usize;
+    for k in 0..n as usize {
+        if !b.same_operand(x + k, y + k) { return false; }
+    }
+    return true;
+}
+
+pub fn parts(b: &clean.Body, m: &model.Module, i: usize, d: usize) -> (u8, u32) {
+    let none = (OPEN, 0u32);
+    if !b.i_live.as_slice()[d] { return none; }
+    let op = b.i_op.as_slice()[i];
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let dlo = b.i_lo.as_slice()[d] as usize;
+    let dn = b.i_n.as_slice()[d] as u64;
+    let made = b.i_op.as_slice()[d];
+    if op == term.IR_T_KW_GET {
+        let (c, hi, k) = b.int_const(m, lo + 1);
+        if made != term.IR_T_KW_MAKE || !c || hi != 0 || k >= dn { return none; }
+        return (b.ok.as_slice()[dlo + k as usize], b.oi.as_slice()[dlo + k as usize]);
+    }
+    if made != term.IR_T_ENUM_DOT_MAKE || dn == 0 { return none; }
+    if op == term.IR_T_ENUM_DOT_TAG { return (b.ok.as_slice()[dlo], b.oi.as_slice()[dlo]); }
+    if op != term.IR_T_ENUM_DOT_GET || b.i_n.as_slice()[i] != 3 || !b.same_operand(lo + 1, dlo) { return none; }
+    let (c, hi, k) = b.int_const(m, lo + 2);
+    if !c || hi != 0 || k >= dn - 1 { return none; }
+    return (b.ok.as_slice()[dlo + 1 + k as usize], b.oi.as_slice()[dlo + 1 + k as usize]);
+}
+
+impl Walk {
+    pub fn new() -> Walk {
+        return Walk.{
+            g: cfg.Cfg.new(),
+            gw: cfg.Work.new(),
+            def: vec.Vec::<u32>.new(),
+            known: vec.Vec::<u8>.new(),
+            case: vec.Vec::<u32>.new(),
+            rows: vec.Vec::<u32>.new(),
+            slots: vec.Vec::<u32>.new(),
+            facts: vec.Vec::<Fact>.new(),
+            log: vec.Vec::<Undo>.new(),
+            todo: vec.Vec::<(u32, bool)>.new(),
+            path: vec.Vec::<Step>.new(),
+            mask: 0,
+            seen: [0; SEEN],
+            bool_at: [0; 2 * SEEN],
+            zero: NONE,
+            one: NONE,
+            changed: false,
+            folded: false,
+            steps: 0,
+        };
+    }
+
+    fn note(&mut self, kind: u8, at: u32, old: u32) {
+        self.log.push(Undo.{ kind: kind, at: at, old: old });
+    }
+
+    fn back(&mut self, n: usize) {
+        let top = self.log.len();
+        self.steps = self.steps + (top - n) as u64;
+        let mut k = top;
+        while k > n {
+            k = k - 1;
+            let u = self.log.as_slice()[k];
+            let at = u.at as usize;
+            if u.kind == L_ROW {
+                self.rows.as_mut_slice()[at] = NONE;
+            } else if u.kind == L_KNOWN {
+                self.known.as_mut_slice()[at] = 0;
+            } else if u.kind == L_CASE {
+                self.case.as_mut_slice()[at] = u.old;
+            } else if u.kind == L_FACT {
+                self.slots.as_mut_slice()[at] = NONE;
+                self.facts.truncate(self.facts.len() - 1);
+            } else {
+                self.facts.as_mut_slice()[at].mask = u.old as% u8;
+            }
+        }
+        self.log.truncate(n);
+    }
+
+    fn find(&self, a: u64, b: u64) -> (usize, u32) {
+        let mask = self.mask;
+        let mut at = (umap.mix(a ^ umap.mix(b)) as usize) & mask;
+        loop {
+            let f = self.slots.as_slice()[at];
+            if f == NONE { return (at, NONE); }
+            let x = self.facts.as_slice()[f as usize];
+            if x.a == a && x.b == b { return (at, f); }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn compared(&mut self, b: &clean.Body, m: &model.Module, r: u8, lo: usize, yes: bool) {
+        if !ordered(m, b, lo) { return; }
+        let (p, q) = (word_of(b, lo), word_of(b, lo + 1));
+        let held = if yes then r else ANY & ~r;
+        let mask = if p > q then turned(held) else held;
+        let (x, y) = if p > q then (q, p) else (p, q);
+        let (at, f) = self.find(x, y);
+        if f == NONE {
+            self.slots.as_mut_slice()[at] = col.ids(self.facts.len());
+            self.facts.push(Fact.{ a: x, b: y, mask: mask });
+            self.note(L_FACT, col.ids(at), 0);
+        } else {
+            let was = self.facts.as_slice()[f as usize].mask;
+            self.note(L_MASK, f, was as u32);
+            self.facts.as_mut_slice()[f as usize].mask = was & mask;
+        }
+    }
+
+    fn learn(&mut self, b: &clean.Body, m: &model.Module, c: u32, truth: bool) {
+        self.todo.clear();
+        self.todo.push((c, truth));
+        for _ in 0..TREE {
+            if self.todo.len() == 0 { return; }
+            let (v, yes) = self.todo.as_slice()[self.todo.len() - 1];
+            self.todo.truncate(self.todo.len() - 1);
+            self.steps = self.steps + 1;
+            if self.known.as_slice()[v as usize] != 0 { continue; }
+            self.note(L_KNOWN, v, 0);
+            self.known.as_mut_slice()[v as usize] = if yes then TRUE else FALSE;
+            let d = self.def.as_slice()[v as usize];
+            if d == NONE || !b.i_live.as_slice()[d as usize] { continue; }
+            let op = b.i_op.as_slice()[d as usize];
+            let lo = b.i_lo.as_slice()[d as usize] as usize;
+            if op == term.IR_T_KW_NOT || (op == term.IR_T_KW_AND && yes) || (op == term.IR_T_KW_OR && !yes) {
+                for x in lo..lo + b.i_n.as_slice()[d as usize] as usize {
+                    if b.ok.as_slice()[x] == model.O_VALUE { self.todo.push((b.oi.as_slice()[x], yes != (op == term.IR_T_KW_NOT))); }
+                }
+                continue;
+            }
+            let r = relation(op);
+            if r != 0 { self.compared(b, m, r, lo, yes); }
+        }
+    }
+
+    fn enter(&mut self, b: &clean.Body, m: &model.Module, x: usize) {
+        let e = b.e_off.as_slice()[x];
+        if x == 0 || b.e_off.as_slice()[x + 1] != e + 1 { return; }
+        let t = b.e_rows.as_slice()[e as usize];
+        let p = self.g.preds(x)[0] as usize;
+        let top = b.top.as_slice()[p];
+        if top == NONE || b.ok.as_slice()[top as usize] != model.O_VALUE { return; }
+        let v = b.oi.as_slice()[top as usize];
+        if b.tk.as_slice()[p] == model.TM_CBR {
+            self.learn(b, m, v, t == b.g_lo.as_slice()[p]);
+        } else if b.tk.as_slice()[p] == model.TM_SWITCH && b.t_case.as_slice()[t as usize] != NONE {
+            self.note(L_CASE, v, self.case.as_slice()[v as usize]);
+            self.case.as_mut_slice()[v as usize] = b.t_case.as_slice()[t as usize];
+        }
+    }
+
+    fn decided(&self, m: &model.Module, b: &clean.Body, op: u16, lo: usize) -> u32 {
+        let r = relation(op);
+        let (p, q) = (word_of(b, lo), word_of(b, lo + 1));
+        if p == q && ordered(m, b, lo) { return if r & SAME != 0 then self.one else self.zero; }
+        if self.facts.len() == 0 { return NONE; }
+        let want = if p > q then turned(r) else r;
+        let (_, f) = if p > q then self.find(q, p) else self.find(p, q);
+        if f == NONE || !ordered(m, b, lo) { return NONE; }
+        let mask = self.facts.as_slice()[f as usize].mask;
+        if mask == 0 { return NONE; }
+        return if mask & want == 0 then self.zero else if mask & ~want == 0 then self.one else NONE;
+    }
+
+    fn bits(&mut self, b: &mut clean.Body, lo: u32, n: u32) {
+        for x in lo as usize..(lo + n) as usize {
+            if b.ok.as_slice()[x] != model.O_VALUE { continue; }
+            let k = self.known.as_slice()[b.oi.as_slice()[x] as usize];
+            if k == 0 { continue; }
+            b.ok.as_mut_slice()[x] = model.O_CONST;
+            b.oi.as_mut_slice()[x] = if k == TRUE then self.one else self.zero;
+            self.folded = true;
+        }
+    }
+
+    fn gone(&mut self, b: &mut clean.Body, i: usize, k: u8, id: u32) {
+        b.i_live.as_mut_slice()[i] = false;
+        if b.i_res.as_slice()[i] != NONE { b.replace(b.i_res.as_slice()[i], k, id); }
+        self.changed = true;
+    }
+
+    fn repeated(&mut self, b: &clean.Body, i: usize) -> u32 {
+        let lo = b.i_lo.as_slice()[i] as usize;
+        let n = b.i_n.as_slice()[i] as usize;
+        let mut h = ((b.i_op.as_slice()[i] as u64) << 32) | b.i_ty.as_slice()[i] as u64;
+        for x in lo..lo + n {
+            h = umap.mix(h *% ODD ^ key_of(b, x));
+        }
+        let mask = self.mask;
+        let mut at = (h as usize) & mask;
+        loop {
+            self.steps = self.steps + 1;
+            let r = self.rows.as_slice()[at];
+            if r == NONE {
+                self.rows.as_mut_slice()[at] = i as% u32;
+                self.note(L_ROW, col.ids(at), 0);
+                return NONE;
+            }
+            if equal(b, i, r as usize) { return r; }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn next(&mut self, b: &clean.Body, cl: &clean.Classes, from_j: usize, end: usize) -> usize {
+        let il = &b.il.as_slice()[from_j..end];
+        let live = b.i_live.as_slice();
+        let ops = b.i_op.as_slice();
+        for k in 0..il.len() {
+            let i = il[k] as usize;
+            if !live[i] { continue; }
+            let how = cl.walk_of(ops[i]);
+            if how == 0 { continue; }
+            if how & (clean.W_REPEAT | clean.W_PART | clean.W_BITS | clean.W_COMPARE) != 0 { return from_j + k; }
+            self.def.as_mut_slice()[b.i_res.as_slice()[i] as usize] = i as% u32;
+        }
+        return end;
+    }
+
+    fn row(&mut self, b: &mut clean.Body, e: &With, i: usize) {
+        let m = e.m;
+        let lo = b.i_lo.as_slice()[i];
+        let n = b.i_n.as_slice()[i];
+        let op = b.i_op.as_slice()[i];
+        let r = b.i_res.as_slice()[i];
+        let how = e.cl.walk_of(op);
+        self.steps = self.steps + 1 + n as u64;
+        if b.rewrite(lo as usize, n as usize) && n > 1 && b.same_operand((lo + n) as usize - 2, (lo + n) as usize - 1) {
+            self.folded = true;
+            if op == term.IR_T_KW_AND || op == term.IR_T_KW_OR {
+                let (k, v) = (b.ok.as_slice()[lo as usize], b.oi.as_slice()[lo as usize]);
+                self.gone(b, i, k, v);
+                return;
+            }
+        }
+        if r != NONE { self.def.as_mut_slice()[r as usize] = i as% u32; }
+        if how & clean.W_PART != 0 {
+            if self.part(b, m, i) { return; }
+        } else if how & clean.W_BITS != 0 {
+            self.bits(b, lo, n);
+        } else if how & clean.W_COMPARE != 0 {
+            let c = self.decided(m, &*b, op, lo as usize);
+            if c != NONE {
+                self.gone(b, i, model.O_CONST, c);
+                self.folded = true;
+                return;
+            }
+        }
+        if how & clean.W_REPEAT == 0 { return; }
+        let p = self.repeated(&*b, i);
+        if p == NONE { return; }
+        let v = b.i_res.as_slice()[p as usize];
+        self.gone(b, i, model.O_VALUE, v);
+    }
+
+    fn part(&mut self, b: &mut clean.Body, m: &model.Module, i: usize) -> bool {
+        let lo = b.i_lo.as_slice()[i] as usize;
+        if b.ok.as_slice()[lo] != model.O_VALUE { return false; }
+        let d = self.def.as_slice()[b.oi.as_slice()[lo] as usize];
+        if d == NONE { return false; }
+        let (k, id) = parts(&*b, m, i, d as usize);
+        if k == OPEN { return false; }
+        let (rk, ri) = b.resolve(k, id);
+        self.gone(b, i, rk, ri);
+        self.folded = true;
+        return true;
+    }
+
+    fn visit(&mut self, b: &mut clean.Body, e: &With, x: usize) {
+        let lo = b.l_lo.as_slice()[x] as usize;
+        let end = lo + b.l_n.as_slice()[x] as usize;
+        self.steps = self.steps + 1 + (end - lo) as u64;
+        let mut j = self.next(&*b, e.cl, lo, end);
+        while j < end {
+            let i = b.il.as_slice()[j] as usize;
+            self.row(b, e, i);
+            j = self.next(&*b, e.cl, j + 1, end);
+        }
+        self.leave(b, x);
+    }
+
+    fn leave(&mut self, b: &mut clean.Body, x: usize) {
+        let k = b.tk.as_slice()[x];
+        let top = b.top.as_slice()[x];
+        if top != NONE {
+            let _ = b.rewrite(top as usize, 1);
+            self.bits(b, top, 1);
+            if k == model.TM_SWITCH && b.ok.as_slice()[top as usize] == model.O_VALUE {
+                let w = self.case.as_slice()[b.oi.as_slice()[top as usize] as usize];
+                if w != NONE {
+                    let at = col.ids(b.ck.len());
+                    b.ck.push(model.C_INT);
+                    b.cb.push(w as u64);
+                    b.ok.as_mut_slice()[top as usize] = model.O_CONST;
+                    b.oi.as_mut_slice()[top as usize] = at;
+                    self.folded = true;
+                }
+            }
+        }
+        if self.log.len() == 0 { return; }
+        let glo = b.g_lo.as_slice()[x] as usize;
+        for t in glo..glo + b.g_n.as_slice()[x] as usize {
+            let lo = b.t_lo.as_slice()[t];
+            let n = b.t_n.as_slice()[t];
+            self.steps = self.steps + 1 + n as u64;
+            let _ = b.rewrite(lo as usize, n as usize);
+            self.bits(b, lo, n);
+        }
+    }
+
+    pub fn defs(&mut self, b: &clean.Body, cl: &clean.Classes) -> bool {
+        let mut any = false;
+        col.refill(&mut self.def, b.rk.len(), NONE);
+        let il = b.il.as_slice();
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let n = b.l_n.as_slice()[x] as usize;
+            self.steps = self.steps + 1 + n as u64;
+            for j in lo..lo + n {
+                let i = il[j] as usize;
+                if b.i_live.as_slice()[i] && cl.walk_of(b.i_op.as_slice()[i]) & clean.W_MAKE != 0 {
+                    self.def.as_mut_slice()[b.i_res.as_slice()[i] as usize] = i as% u32;
+                    any = true;
+                }
+            }
+        }
+        return any;
+    }
+
+    pub fn take(&mut self, b: &mut clean.Body, e: &With) {
+        self.changed = false;
+        self.folded = false;
+        if !self.defs(&*b, e.cl) { return; }
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let n = b.l_n.as_slice()[x] as usize;
+            self.steps = self.steps + 1 + n as u64;
+            for j in lo..lo + n {
+                let i = b.il.as_slice()[j] as usize;
+                if !b.i_live.as_slice()[i] || e.cl.walk_of(b.i_op.as_slice()[i]) & clean.W_PART == 0 { continue; }
+                let _ = b.rewrite(b.i_lo.as_slice()[i] as usize, 1);
+                let _ = self.part(b, e.m, i);
+            }
+        }
+        if self.changed { b.rewrite_all(); }
+    }
+
+    pub fn flow(&mut self, b: &clean.Body) {
+        self.g.flow_rows(b.g_lo.as_slice(), b.g_n.as_slice(), b.t_blk.as_slice(), &mut self.gw);
+        self.g.doms(&mut self.gw);
+        self.g.tree(&mut self.gw);
+        self.steps = self.steps + b.live.len() as u64;
+    }
+
+    fn mark(&mut self, v: u32, side: usize) {
+        let h = umap.mix(v as u64);
+        let k = side * SEEN + (h & (SEEN - 1) as u64) as usize;
+        self.bool_at[k] = self.bool_at[k] | 1u64 << ((h >> 32) & 63);
+    }
+
+    fn met(&self) -> bool {
+        for k in 0..SEEN {
+            if self.bool_at[k] & self.bool_at[SEEN + k] != 0 { return true; }
+        }
+        return false;
+    }
+
+    fn twice(&mut self, h: u64) -> bool {
+        let k = (h & (SEEN - 1) as u64) as usize;
+        let bit = 1u64 << ((h >> 32) & 63);
+        let was = self.seen[k];
+        self.seen[k] = was | bit;
+        return was & bit != 0;
+    }
+
+    pub fn wanted(&mut self, b: &clean.Body, cl: &clean.Classes) -> bool {
+        self.seen = [0; SEEN];
+        self.bool_at = [0; 2 * SEEN];
+        let mut makes = false;
+        let mut takes = false;
+        let mut again = false;
+        let il = b.il.as_slice();
+        let live = b.i_live.as_slice();
+        let ops = b.i_op.as_slice();
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let n = b.l_n.as_slice()[x] as usize;
+            self.steps = self.steps + 1 + n as u64;
+            for j in lo..lo + n {
+                let i = il[j] as usize;
+                if !live[i] { continue; }
+                let how = cl.walk_of(ops[i]);
+                if how & clean.W_MAKE != 0 { makes = true; }
+                if how & clean.W_PART != 0 { takes = true; }
+                if how & clean.W_BITS != 0 {
+                    let at = b.i_lo.as_slice()[i] as usize;
+                    for x in at..at + b.i_n.as_slice()[i] as usize {
+                        if b.ok.as_slice()[x] == model.O_VALUE { self.mark(b.oi.as_slice()[x], 0); }
+                    }
+                }
+                if how & clean.W_COMPARE != 0 {
+                    let at = b.i_lo.as_slice()[i] as usize;
+                    let (p, q) = (word_of(b, at), word_of(b, at + 1));
+                    again = self.twice(if p > q then umap.mix(q ^ umap.mix(p)) else umap.mix(p ^ umap.mix(q))) || again;
+                }
+            }
+            let top = b.top.as_slice()[x];
+            let k = b.tk.as_slice()[x];
+            if top == NONE || (k != model.TM_CBR && k != model.TM_SWITCH) || b.ok.as_slice()[top as usize] != model.O_VALUE { continue; }
+            self.mark(b.oi.as_slice()[top as usize], 1);
+            again = self.twice(umap.mix(b.oi.as_slice()[top as usize] as u64 | 1 << 32)) || again;
+        }
+        return again || (makes && takes) || self.met();
+    }
+
+    pub fn run(&mut self, b: &mut clean.Body, e: &With) {
+        self.flow(&*b);
+        b.edges_into();
+        self.changed = false;
+        self.folded = false;
+        let nv = b.rk.len();
+        col.refill(&mut self.def, nv, NONE);
+        fit(&mut self.known, nv, 0u8);
+        fit(&mut self.case, nv, NONE);
+        let mut size: usize = 16;
+        while size < 2 * b.i_op.len() + 2 { size = size * 2; }
+        fit(&mut self.rows, size, NONE);
+        fit(&mut self.slots, size, NONE);
+        self.mask = size - 1;
+        self.zero = b.new_int(e.m, e.ix, 0, 0);
+        self.one = b.new_int(e.m, e.ix, 0, 1);
+        self.path.clear();
+        self.path.push(Step.{ block: 0, kid: self.g.kid_off.as_slice()[0], log: 0 });
+        self.visit(b, e, 0);
+        while self.path.len() > 0 {
+            let top = self.path.len() - 1;
+            let s = self.path.as_slice()[top];
+            if s.kid == self.g.kid_off.as_slice()[s.block as usize + 1] {
+                self.back(s.log as usize);
+                self.path.truncate(top);
+                continue;
+            }
+            self.path.as_mut_slice()[top].kid = s.kid + 1;
+            let x = self.g.kid.as_slice()[s.kid as usize];
+            self.path.push(Step.{ block: x, kid: self.g.kid_off.as_slice()[x as usize], log: col.ids(self.log.len()) });
+            self.enter(&*b, e.m, x as usize);
+            self.visit(b, e, x as usize);
+        }
+        if self.changed { b.rewrite_all(); }
+        self.changed = self.changed || self.folded;
+    }
+}

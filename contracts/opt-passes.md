@@ -103,7 +103,8 @@ phase module and the output may hold one.
 | `UNROLL_WEIGHT` | `limits.unroll_weight` | 64 | the most weight of all its copies |
 | `UNSWITCH` | `limits.unswitch` | 40 | the most weight of a loop copied for an invariant test |
 | `THREAD_WEIGHT` | `limits.thread_weight` | 6 | the most weight of a block copied to thread a jump through it |
-| `SLOT_DISCOUNT`, `CONST_DISCOUNT` | `limits.slot_discount`, `limits.const_discount` | 0 | what an argument that is a slot address, or a constant, takes off `S(g)` |
+| `SLOT_DISCOUNT` | `limits.slot_discount` | 0 | what an argument that is the address of a slot takes off `S(g)` in the size test (F12) |
+| `CONST_DISCOUNT` | `limits.const_discount` | 2 | what a constant argument takes off `S(g)` in the size test (F12) |
 | inlined known items | `inline` column of `known.toml` | `AtomicLockWord`, `AtomicUnlockWord` (`runtime.atomic.lock_word`, `unlock_word`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
@@ -204,9 +205,10 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 [N: pointwise.]
 
 **F10. `loop(f, b)`**: block `b` of `f` has loop depth (B7) at least 1. Only rows whose callee
-has `T < S(g) <= T_LOOP` read it. [F: as B7.]
+has `T < S(g, r) <= T_LOOP` (F12) read it. [F: as B7.]
 
-**F11. `kept(g)`, `RS(g, i)`, `writes(g)`**: for a fn `g` with `S(g) <= T_LOOP`, whether every
+**F11. `kept(g)`, `RS(g, i)`, `writes(g)`**: for a fn `g` with `S(g) <= T_LOOP`, or `S(g) <= T_LOOP + T`
+where F12 can take something off, whether every
 access of its body keeps a guard under the post-opt bounds audit (cli.md) when the body is read
 as a copy in a caller, its rows `A(g)` expanded (D4). Each param stands for an argument, so no
 field of a `&` param is one value (fact O1 of borrow-model.md holds only while `g`'s own call
@@ -219,6 +221,12 @@ reload, rooted at param `i` of `g`'s entry block: in `g`'s body, or through an a
 argument rooted at param `i` (D4). The audit decides all three, on the body of `M'` and the
 verdicts of `g`'s rows. [F: one audit of the body per fn, in level order, after D4 of `g`.]
 
+**F12. `R(r)`**: what the arguments of row `r` say a copy would lose: `CONST_DISCOUNT` for each argument
+that is a constant, and `SLOT_DISCOUNT` for each that the bounds audit roots at a `slot`, in sum at most
+`T`. It is 0 on a target or in a mode where the phases of section 12 do not run: a constant argument
+pays when they take apart what it decides. `S(g, r) = max(S(g) - R(r), 0)`. Only the size test of D2
+and D6 reads it: order, budget, and the closed sizes of callers use `S(g)`. [N: a sum over one row.]
+
 **D1. Closed size and slots.** For a fn `f` with a body, with `A(f)` its accepted rows (D4):
 
     S(f)  = size0(f) + sum over (f, b, k, g) in A(f) of (S(g) - W_CALL)
@@ -229,8 +237,8 @@ verdicts of `g`'s rows. [F: one audit of the body per fn, in level order, after 
 defined by recursion on `level`: an accepted callee lies in a lower level (D5). [N: sums over a
 well-founded recursion.]
 
-**D2. Candidates** of `f`: its rows that pass F8 and F9 and whose callee has `S(g) <= T`, or
-`S(g) <= T_LOOP` with `loop(f, b)`, and `SB(g) <= SLOT_CALLEE`, and that pass `audit`: `kept(g)`,
+**D2. Candidates** of `f`: its rows `r` that pass F8 and F9 and whose callee has `S(g, r) <= T`, or
+`S(g, r) <= T_LOOP` with `loop(f, b)`, and `SB(g) <= SLOT_CALLEE`, and that pass `audit`: `kept(g)`,
 and for every param `i` with `RS(g, i)` the row's argument `a_i` is rooted, as the audit roots a
 reload address, at a `slot`, a cast of one, or a shared `&` param of `f` whose pointee is not an
 `UnsafeCell` (never a `&mut` param), in `s` field steps with `RS(g, i) + s <= DEPTH - 1`. A call in a loop runs once per iteration, and the registers it
@@ -256,7 +264,7 @@ cyclic component decide like other callers; their callees inside the component f
 
 **D6. Verdict** of a row: the name of the first test it fails, in the order `nobody`, `noret`,
 `cyclic`, `altstack` (caller), `symbol`, `known`, `indirect`, `gpu`, `features`, `cold`, then
-**`size`** (`S(g) > T`, unless `S(g) <= T_LOOP` and `loop(f, b)`), **`slots`**
+**`size`** (`S(g, r) > T`, unless `S(g, r) <= T_LOOP` and `loop(f, b)`), **`slots`**
 (`SB(g) > SLOT_CALLEE`), **`audit`** (D2), **`budget`** (a candidate D4 does not accept); else
 **`inline`**, or **`site`** when the callee is the call-site store and H3 keeps its call. [N: the
 first failing test of a fixed list.]
@@ -2038,8 +2046,8 @@ what they share.
 
     C* ; mem ; scalar ; loops ; (when loops changed the body: mem ; scalar) ; site ; H3
 
-`C*` runs again after `mem`, after `scalar`, and after `loops`, each time only when the phase changed
-the body, with the rules of section 5. Then `B` and `canon`, the bounds audit, and the late step (H6).
+`C*` runs again after `mem` and after `loops`, each time only when the phase changed the body, with the
+rules of section 5; `scalar` runs it itself, between its turns and at its end. Then `B` and `canon`, the bounds audit, and the late step (H6).
 On other targets the order is `C* ; H3 ; B ; canon`. A phase is skipped when its switch is 0, when
 the body cannot hold anything for it (`mem`: no `load` and no `slot`; `scalar`: no `cbr` and no
 `switch`; `loops`: no edge to a block that is not stored later; `site`: no kept store call), or when

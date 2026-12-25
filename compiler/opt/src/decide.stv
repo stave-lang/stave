@@ -225,6 +225,33 @@ fn audit_row(m: &model.Module, fx: &facts.Facts, kp: &Kept, bm: &mut Option<bfac
     }
 }
 
+const LAST_NATIVE: u32 = 5;
+
+pub fn phased(m: &model.Module) -> bool {
+    return m.target <= LAST_NATIVE && m.mode == model.MODE_RELEASE;
+}
+
+fn rebate(m: &model.Module, fx: &facts.Facts, lim: &Limits, bm: &mut Option<bfacts_fold.BodyMap>, f: usize, r: usize) -> u64 {
+    let b = m.fn_blk_lo.as_slice()[f] as usize + fx.site_b.as_slice()[r] as usize;
+    let row = m.blk_ins_lo.as_slice()[b] as usize + fx.site_k.as_slice()[r] as usize;
+    let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+    let mut sum: u64 = 0;
+    for x in lo + 1..lo + m.ins_opnd_n.as_slice()[row] as usize {
+        let k = m.opnd_kind.as_slice()[x];
+        if k == model.O_CONST { sum = sum +| lim.const_discount; }
+        if k != model.O_VALUE || lim.slot_discount == 0 { continue; }
+        if bm.is_none() { *bm = Option.Some(bfacts_fold.body_map(m, f)); }
+        match &*bm {
+            Option.None => {}
+            Option.Some(map) => {
+                let (ok, j, _) = baudit.arg_root(m, map, bfacts_fold.opnd_at(m, x));
+                if ok && j == facts.NONE { sum = sum +| lim.slot_discount; }
+            }
+        }
+    }
+    return if sum > lim.threshold then lim.threshold else sum;
+}
+
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
     return decide_in(m, fx, lim, 0);
 }
@@ -365,6 +392,7 @@ impl DecideRun {
     fn decide_fn(&mut self, m: &model.Module, fx: &facts.Facts, lim: &Limits, d: &Decision, kp: &Kept, cl: &witness.Claims, f: usize) {
         let nf = m.fns();
         let t_loop = lim.threshold *| lim.loop_scale;
+        let t_most = if lim.const_discount +| lim.slot_discount > 0 && phased(m) then t_loop +| lim.threshold else t_loop;
         self.cand.clear();
         self.key.clear();
         self.cand_lo.clear();
@@ -381,8 +409,12 @@ impl DecideRun {
             let mut v = first(fx.callee.as_slice()[g], fx.caller.as_slice()[r]);
             if v == facts.V_INLINE {
                 debug.assert(fx.level.as_slice()[g] < fx.level.as_slice()[f], "a callee that passes F8 lies in a lower level");
-                let s = d.closed.as_slice()[g];
+                let mut s = d.closed.as_slice()[g];
                 let mut big = !lim.unbounded && s > lim.threshold;
+                if big && s <= t_most && t_most > t_loop {
+                    s = s -| rebate(m, fx, lim, &mut bm, f, r);
+                    big = s > lim.threshold;
+                }
                 if big && s <= t_loop {
                     if !asked {
                         in_loop = facts.in_loop(m, fx, f);
@@ -450,7 +482,7 @@ impl DecideRun {
         let closed = up - calls * lim.call_saved;
         self.closed.push(closed);
         self.slots.push(sb);
-        if lim.unbounded || closed > t_loop {
+        if lim.unbounded || closed > t_most {
             self.kept.push(KEPT_UNKNOWN);
             self.writes.push(true);
             self.steps_n.push(0);

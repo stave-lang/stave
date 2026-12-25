@@ -1,6 +1,32 @@
 import clean;
 import phase;
+import thread;
+import walk;
 
-pub fn run(_b: &mut clean.Body, _cx: &phase.Cx, _f: u32, _w: &mut phase.Work, _again: bool) -> bool {
-    return false;
+const TURNS: u32 = 3;
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, _f: u32, w: &mut phase.Work, _again: bool) -> bool {
+    let e = walk.With.{ m: cx.m, cl: cx.cl, ix: cx.ix, weight: cx.lim.thread_weight };
+    let before = w.walk.steps + w.threads.steps;
+    w.threads.left = w.grow_left;
+    let mut changed = false;
+    let mut look = true;
+    let mut parts = false;
+    for _ in 0..TURNS {
+        let tests = thread.tests(b, cx.m);
+        let walked = look && w.walk.wanted(&*b, cx.cl);
+        if walked { w.walk.run(b, &e); } else if parts { w.walk.take(b, &e); }
+        let read = walked || parts;
+        let folded = read && w.walk.folded;
+        let threads = w.threads.run(b, &e, &mut w.walk, walked);
+        if threads { let _ = thread.skip(b, &w.walk); }
+        if threads || tests || (read && w.walk.changed) { changed = true; }
+        if !folded && !threads && !tests { break; }
+        look = folded;
+        parts = threads;
+        let _ = b.rounds_from(cx.m, cx.cl, cx.ix, &clean.WAKES, if threads then clean.THREADED else if folded then clean.FOLDED | clean.TESTED else clean.TESTED);
+    }
+    w.grow_left = w.threads.left;
+    w.steps = w.steps + w.walk.steps + w.threads.steps - before;
+    return changed;
 }

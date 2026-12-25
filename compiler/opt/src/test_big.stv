@@ -18,14 +18,18 @@ struct Gen {
     root: vec.Vec<u32>,
 }
 
+pub fn put_num(o: &mut vec.Vec<u8>, s: &str, n: u32) {
+    bytes.push_str(o, s);
+    bytes.push_u32(o, n);
+}
+
 impl Gen {
     fn put(&mut self, s: &str) {
         bytes.push_str(&mut self.o, s);
     }
 
     fn num(&mut self, s: &str, n: u32) {
-        bytes.push_str(&mut self.o, s);
-        bytes.push_u32(&mut self.o, n);
+        put_num(&mut self.o, s, n);
     }
 
     fn def(&mut self, op: &str) -> u32 {

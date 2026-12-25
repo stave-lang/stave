@@ -51,19 +51,12 @@ struct Ops {
     intr_rm: vec.Vec<u8>,
 }
 
-fn listed(xs: &[u16], op: u16) -> bool {
-    for k in 0..xs.len() {
-        if xs[k] == op { return true; }
-    }
-    return false;
-}
-
 fn ops(m: &model.Module) -> Ops {
     let g = grammar.Grammar.new();
     let mut o = Ops.{ cand: vec.Vec::<bool>.new(), rm: vec.Vec::<u8>.new(), intr_rm: vec.Vec::<u8>.new() };
     for t in 0..g.nterm() {
         let op = t as% u16;
-        o.cand.push(listed(&CANDIDATES, op));
+        o.cand.push(edits.listed(&CANDIDATES, op));
         o.rm.push(facts.removable_class(facts.op_row(g.spell(t as% u32)), op));
     }
     let mut name = vec.Vec::<u8>.new();
