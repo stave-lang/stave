@@ -890,7 +890,7 @@ test fn an_object_refuses_what_it_cannot_hold() {
     let entry = read_ok(object_text(32, "entry \"app.leaf\"").as_slice());
     refused_with(&entry, "an object file has no entry point: \"app.leaf\"");
     let a64 = read_ok(object_text(2, "machine aarch64").as_slice());
-    refused_with(&a64, "an object file is made for x86_64 only");
+    refused_with(&a64, "a relocation not valid for this machine in \"nl_call\": x86_pc32");
     let layout = "invalid option: an object file has no slack, no jump table, and no text reserve";
     refused_with(&read_ok(object_text(6, "slack 32 25").as_slice()), layout);
     refused_with(&read_ok(object_text(7, "jump_table 1").as_slice()), layout);

@@ -1,0 +1,543 @@
+import elf;
+import image;
+import reloc;
+import ir.bytes;
+import prims.col;
+import std.mem;
+import std.vec;
+
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_REL: u64 = 1;
+const EM_AARCH64: u64 = 183;
+
+const SHT_NULL: u64 = 0;
+const SHT_PROGBITS: u64 = 1;
+const SHT_SYMTAB: u64 = 2;
+const SHT_STRTAB: u64 = 3;
+const SHT_RELA: u64 = 4;
+const SHT_NOBITS: u64 = 8;
+
+const SHF_ALLOC: u64 = 2;
+
+const SHN_UNDEF: u64 = 0;
+const SHN_LORESERVE: u64 = 0xff00;
+const SHN_ABS: u64 = 0xfff1;
+
+const STB_LOCAL: u8 = 0;
+const STB_GLOBAL: u8 = 1;
+
+const STT_SECTION: u8 = 3;
+const STT_FILE: u8 = 4;
+
+const R_AARCH64_ABS64: u64 = 257;
+const R_AARCH64_PREL32: u64 = 261;
+const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u64 = 278;
+const R_AARCH64_JUMP26: u64 = 282;
+const R_AARCH64_CALL26: u64 = 283;
+const R_AARCH64_LDST16_ABS_LO12_NC: u64 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u64 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u64 = 286;
+const R_AARCH64_LDST128_ABS_LO12_NC: u64 = 299;
+
+const MAX_ALIGN: u64 = 4096;
+const SYM_ENT: u64 = 24;
+const RELA_ENT: u64 = 24;
+
+struct Shdr {
+    name_off: u64,
+    sh_type: u64,
+    sh_flags: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u64,
+    sh_info: u64,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+impl Copy for Shdr {}
+
+struct Sym {
+    name_off: u64,
+    bind: u8,
+    stt: u8,
+    shndx: u64,
+    value: u64,
+    size: u64,
+}
+
+impl Copy for Sym {}
+
+struct PendingReloc {
+    sec_idx: usize,
+    off: u32,
+    kind: u8,
+    sym_idx: usize,
+    addend: i64,
+}
+
+impl Copy for PendingReloc {}
+
+fn err_named(prefix: &str, name: &[u8]) -> vec.Vec<u8> {
+    let mut v = elf.fault(prefix);
+    bytes.quote(&mut v, name);
+    return v;
+}
+
+fn range_ok(off: u64, sz: u64, total: usize) -> bool {
+    let t = total as u64;
+    return off <= t && sz <= t - off;
+}
+
+pub fn rd16(b: &[u8], at: usize) -> u64 {
+    return (b[at] as u64) | ((b[at + 1] as u64) << 8);
+}
+
+fn rd32(b: &[u8], at: usize) -> u64 {
+    return (b[at] as u64) | ((b[at + 1] as u64) << 8) | ((b[at + 2] as u64) << 16) | ((b[at + 3] as u64) << 24);
+}
+
+pub fn rd64(b: &[u8], at: usize) -> u64 {
+    return rd32(b, at) | (rd32(b, at + 4) << 32);
+}
+
+fn cstr_at(tab: &[u8], off: u64) -> Result<&[u8], vec.Vec<u8>> from tab {
+    if off >= (tab.len() as u64) {
+        return Result.Err(elf.fault("ELF string table offset out of bounds"));
+    }
+    let start = off as usize;
+    let mut end = start;
+    while end < tab.len() && tab[end] != 0 {
+        end = end + 1;
+    }
+    if end == tab.len() {
+        return Result.Err(elf.fault("unterminated string in ELF string table"));
+    }
+    return Result.Ok(&tab[start..end]);
+}
+
+fn sec_matches(name: &[u8], base: &str) -> bool {
+    let pb = mem.str_bytes(base);
+    if name.len() < pb.len() || !name[0..pb.len()].eq(pb) { return false; }
+    return name.len() == pb.len() || name[pb.len()] == 46;
+}
+
+fn sec_kind(name: &[u8]) -> u8 {
+    if sec_matches(name, ".text") { return image.S_FUNC; }
+    if sec_matches(name, ".rodata") { return image.S_RODATA; }
+    if sec_matches(name, ".data") { return image.S_DATA; }
+    if sec_matches(name, ".bss") { return image.S_BSS; }
+    return 255;
+}
+
+fn is_mapping_sym(name: &[u8]) -> bool {
+    if name.len() < 2 || name[0] != 36 { return false; }
+    if name[1] != 120 && name[1] != 100 { return false; }
+    return name.len() == 2 || name[2] == 46;
+}
+
+fn map_rela_kind(r_type: u64) -> Result<u8, vec.Vec<u8>> {
+    if r_type == R_AARCH64_ABS64 { return Result.Ok(image.R_ABS64); }
+    if r_type == R_AARCH64_PREL32 { return Result.Ok(image.R_A64_PREL32); }
+    if r_type == R_AARCH64_ADR_PREL_PG_HI21 { return Result.Ok(image.R_A64_ADR_PAGE21); }
+    if r_type == R_AARCH64_ADD_ABS_LO12_NC { return Result.Ok(image.R_A64_ADD_LO12); }
+    if r_type == R_AARCH64_LDST8_ABS_LO12_NC { return Result.Ok(image.R_A64_LDST_LO12); }
+    if r_type == R_AARCH64_LDST16_ABS_LO12_NC { return Result.Ok(image.R_A64_LDST_LO12 + 1); }
+    if r_type == R_AARCH64_LDST32_ABS_LO12_NC { return Result.Ok(image.R_A64_LDST_LO12 + 2); }
+    if r_type == R_AARCH64_LDST64_ABS_LO12_NC { return Result.Ok(image.R_A64_LDST_LO12 + 3); }
+    if r_type == R_AARCH64_LDST128_ABS_LO12_NC { return Result.Ok(image.R_A64_LDST_LO12 + 4); }
+    if r_type == R_AARCH64_JUMP26 || r_type == R_AARCH64_CALL26 { return Result.Ok(image.R_A64_BRANCH26); }
+    let mut v = elf.fault("unsupported AArch64 relocation type ");
+    bytes.push_u64(&mut v, r_type);
+    return Result.Err(v);
+}
+
+fn scoped_sec_name(ns: u64, sec_idx: usize, sec_name: &[u8]) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, ".__elfin_");
+    bytes.push_u64(&mut v, ns);
+    bytes.push_str(&mut v, "_sec_");
+    bytes.push_u64(&mut v, sec_idx as u64);
+    v.push(95);
+    v.extend_from_slice(sec_name);
+    return v;
+}
+
+fn scoped_local_name(ns: u64, sym_idx: usize, sym_name: &[u8]) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, ".__elfin_");
+    bytes.push_u64(&mut v, ns);
+    bytes.push_str(&mut v, "_loc_");
+    bytes.push_u64(&mut v, sym_idx as u64);
+    v.push(95);
+    v.extend_from_slice(sym_name);
+    return v;
+}
+
+fn is_defined_in_img(img: &image.Image, name: &[u8]) -> bool {
+    let id = img.lookup(name);
+    if id == image.NONE { return false; }
+    let idx = id as usize;
+    return img.kind(idx) != image.S_UNDEF || img.is_alias(idx);
+}
+
+fn read_shdr(obj_bytes: &[u8], at: usize) -> Shdr {
+    return Shdr.{
+        name_off: rd32(obj_bytes, at),
+        sh_type: rd32(obj_bytes, at + 4),
+        sh_flags: rd64(obj_bytes, at + 8),
+        sh_offset: rd64(obj_bytes, at + 24),
+        sh_size: rd64(obj_bytes, at + 32),
+        sh_link: rd32(obj_bytes, at + 40),
+        sh_info: rd32(obj_bytes, at + 44),
+        sh_addralign: rd64(obj_bytes, at + 48),
+        sh_entsize: rd64(obj_bytes, at + 56),
+    };
+}
+
+fn read_sym(obj_bytes: &[u8], at: usize) -> Sym {
+    let info = obj_bytes[at + 4];
+    return Sym.{
+        name_off: rd32(obj_bytes, at),
+        bind: info >> 4,
+        stt: info & 0x0f,
+        shndx: rd16(obj_bytes, at + 6),
+        value: rd64(obj_bytes, at + 8),
+        size: rd64(obj_bytes, at + 16),
+    };
+}
+
+fn has_dup_name(seen: &vec.Vec<vec.Vec<u8>>, name: &[u8]) -> bool {
+    for i in 0..seen.len() {
+        if seen[i].as_slice().eq(name) { return true; }
+    }
+    return false;
+}
+
+pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.Vec<u8>> {
+    if obj_bytes.len() < 64 {
+        return Result.Err(elf.fault("ELF object truncated before header"));
+    }
+    if obj_bytes[0] != 0x7f || obj_bytes[1] != 69 || obj_bytes[2] != 76 || obj_bytes[3] != 70 {
+        return Result.Err(elf.fault("ELF object missing magic header"));
+    }
+    if obj_bytes[4] != ELFCLASS64 || obj_bytes[5] != ELFDATA2LSB {
+        return Result.Err(elf.fault("ELF object must be 64-bit little-endian"));
+    }
+    if rd16(obj_bytes, 16) != ET_REL {
+        return Result.Err(elf.fault("ELF object must be ET_REL"));
+    }
+    if rd16(obj_bytes, 18) != EM_AARCH64 {
+        return Result.Err(elf.fault("ELF object must be EM_AARCH64"));
+    }
+    if rd16(obj_bytes, 52) < 64 {
+        return Result.Err(elf.fault("ELF object has invalid header size"));
+    }
+    let shoff = rd64(obj_bytes, 40);
+    let shentsize = rd16(obj_bytes, 58);
+    let shnum = rd16(obj_bytes, 60);
+    let shstrndx = rd16(obj_bytes, 62);
+    if shnum == 0 {
+        if shoff != 0 { return Result.Err(elf.fault("ELF object has non-zero shoff with zero sections")); }
+        return Result.Ok(());
+    }
+    if shentsize < 64 {
+        return Result.Err(elf.fault("ELF object has invalid section header entry size"));
+    }
+    if shnum > 0xffff_ffff_ffff_ffff / shentsize {
+        return Result.Err(elf.fault("ELF object section table size overflows"));
+    }
+    let shtab_size = shnum * shentsize;
+    if !range_ok(shoff, shtab_size, obj_bytes.len()) {
+        return Result.Err(elf.fault("ELF object section header table out of bounds"));
+    }
+    if shstrndx >= shnum {
+        return Result.Err(elf.fault("ELF object shstrndx out of bounds"));
+    }
+
+    let nsec = shnum as usize;
+    let mut shdrs = vec.Vec::<Shdr>.with_capacity(nsec);
+    for i in 0..nsec {
+        let sh = read_shdr(obj_bytes, (shoff + (i as u64) * shentsize) as usize);
+        if sh.sh_type != SHT_NULL && sh.sh_type != SHT_NOBITS && !range_ok(sh.sh_offset, sh.sh_size, obj_bytes.len()) {
+            return Result.Err(elf.fault("ELF object section data out of bounds"));
+        }
+        shdrs.push(sh);
+    }
+
+    let shstr_sh = shdrs[shstrndx as usize];
+    if shstr_sh.sh_type != SHT_STRTAB {
+        return Result.Err(elf.fault("ELF object shstrtab is not SHT_STRTAB"));
+    }
+    let shstr = &obj_bytes[shstr_sh.sh_offset as usize..(shstr_sh.sh_offset + shstr_sh.sh_size) as usize];
+
+    let mut sec_kinds = col.filled(nsec, 255u8);
+    let mut sec_aligns = col.filled(nsec, 1u32);
+    let mut symtab_idx: usize = nsec;
+    for i in 1..nsec {
+        let sh = shdrs[i];
+        let name = cstr_at(shstr, sh.name_off)?;
+        if sh.sh_type == SHT_SYMTAB {
+            if symtab_idx != nsec {
+                return Result.Err(elf.fault("ELF object has multiple symbol tables"));
+            }
+            symtab_idx = i;
+        }
+        if (sh.sh_flags & SHF_ALLOC) != 0 && (sh.sh_type == SHT_PROGBITS || sh.sh_type == SHT_NOBITS) {
+            let k = sec_kind(name);
+            if k != 255 {
+                let al = if sh.sh_addralign == 0 then 1u64 else sh.sh_addralign;
+                if !image.is_pow2(al) {
+                    return Result.Err(err_named("section alignment is not a power of two: ", name));
+                }
+                if al > MAX_ALIGN {
+                    return Result.Err(err_named("section alignment exceeds 4096: ", name));
+                }
+                if sh.sh_size > elf.MAX_SIZE {
+                    return Result.Err(elf.too_large());
+                }
+                sec_kinds[i] = k;
+                sec_aligns[i] = al as% u32;
+            }
+        }
+    }
+
+    let mut syms = vec.Vec::<Sym>.new();
+    let mut strtab: &[u8] = &obj_bytes[0..0];
+    if symtab_idx != nsec {
+        let st_sh = shdrs[symtab_idx];
+        if st_sh.sh_entsize < SYM_ENT || st_sh.sh_size % st_sh.sh_entsize != 0 {
+            return Result.Err(elf.fault("ELF object has invalid symbol table entry size"));
+        }
+        if st_sh.sh_link >= shnum {
+            return Result.Err(elf.fault("ELF object symbol table string link out of bounds"));
+        }
+        let str_sh = shdrs[st_sh.sh_link as usize];
+        if str_sh.sh_type != SHT_STRTAB {
+            return Result.Err(elf.fault("ELF object symbol string table is not SHT_STRTAB"));
+        }
+        strtab = &obj_bytes[str_sh.sh_offset as usize..(str_sh.sh_offset + str_sh.sh_size) as usize];
+        let nsym = (st_sh.sh_size / st_sh.sh_entsize) as usize;
+        syms = vec.Vec::<Sym>.with_capacity(nsym);
+        for i in 0..nsym {
+            let sym = read_sym(obj_bytes, (st_sh.sh_offset + (i as u64) * st_sh.sh_entsize) as usize);
+            let _ = cstr_at(strtab, sym.name_off)?;
+            syms.push(sym);
+        }
+    }
+
+    let mut sec_primary_sym = col.filled(nsec, syms.len());
+    let mut seen_globals = vec.Vec::<vec.Vec<u8>>.new();
+    for s in 1..syms.len() {
+        let sym = syms[s];
+        if sym.stt == STT_FILE || sym.stt == STT_SECTION { continue; }
+        let name = cstr_at(strtab, sym.name_off)?;
+        if is_mapping_sym(name) { continue; }
+        if sym.shndx == SHN_UNDEF { continue; }
+        if sym.shndx >= SHN_LORESERVE { continue; }
+        if sym.shndx >= shnum {
+            return Result.Err(elf.fault("ELF symbol section index out of bounds"));
+        }
+        let si = sym.shndx as usize;
+        if sec_kinds[si] == 255 { continue; }
+        if sym.value > shdrs[si].sh_size {
+            return Result.Err(err_named("ELF symbol value past section end: ", name));
+        }
+        if sym.bind == STB_GLOBAL {
+            if name.len() == 0 {
+                return Result.Err(elf.fault("ELF object has unnamed global symbol"));
+            }
+            if is_defined_in_img(img, name) || has_dup_name(&seen_globals, name) {
+                return Result.Err(err_named("duplicate global symbol ", name));
+            }
+            let mut nm_copy = vec.Vec::<u8>.new();
+            nm_copy.extend_from_slice(name);
+            seen_globals.push(nm_copy);
+            if sym.value == 0 && sec_primary_sym[si] == syms.len() {
+                sec_primary_sym[si] = s;
+            }
+        }
+    }
+
+    let mut pending = vec.Vec::<PendingReloc>.new();
+    for i in 1..nsec {
+        let sh = shdrs[i];
+        if sh.sh_type != SHT_RELA { continue; }
+        if sh.sh_entsize < RELA_ENT || sh.sh_size % sh.sh_entsize != 0 {
+            return Result.Err(elf.fault("ELF object has invalid RELA entry size"));
+        }
+        if sh.sh_info == 0 { continue; }
+        if sh.sh_info >= shnum {
+            return Result.Err(elf.fault("ELF RELA target section out of bounds"));
+        }
+        let target_sec = sh.sh_info as usize;
+        if sec_kinds[target_sec] == 255 { continue; }
+        if shdrs[target_sec].sh_type == SHT_NOBITS {
+            return Result.Err(elf.fault("ELF RELA targets SHT_NOBITS section"));
+        }
+        if sh.sh_link as usize != symtab_idx || symtab_idx == nsec {
+            return Result.Err(elf.fault("ELF RELA links to invalid symbol table"));
+        }
+        let t_sz = shdrs[target_sec].sh_size;
+        let nrel = (sh.sh_size / sh.sh_entsize) as usize;
+        for r in 0..nrel {
+            let at = (sh.sh_offset + (r as u64) * sh.sh_entsize) as usize;
+            let r_off = rd64(obj_bytes, at);
+            let r_info = rd64(obj_bytes, at + 8);
+            let r_add = rd64(obj_bytes, at + 16) as% i64;
+            let r_type = r_info & 0xffff_ffff;
+            let r_sym = (r_info >> 32) as usize;
+            if r_sym >= syms.len() {
+                return Result.Err(elf.fault("ELF RELA symbol index out of bounds"));
+            }
+            let kind = map_rela_kind(r_type)?;
+            let w = reloc.width(kind) as u64;
+            if r_off > t_sz || t_sz - r_off < w {
+                return Result.Err(elf.fault("ELF RELA offset out of section bounds"));
+            }
+            let sym = syms[r_sym];
+            let mut eff_add = r_add;
+            if sym.shndx == SHN_UNDEF {
+                let sname = cstr_at(strtab, sym.name_off)?;
+                if sname.len() == 0 {
+                    return Result.Err(elf.fault("ELF RELA references null symbol"));
+                }
+            } else if sym.shndx == SHN_ABS || sym.shndx >= SHN_LORESERVE {
+                return Result.Err(elf.fault("ELF RELA references unsupported special symbol"));
+            } else {
+                if sym.shndx >= shnum {
+                    return Result.Err(elf.fault("ELF RELA symbol section index out of bounds"));
+                }
+                let def_sec = sym.shndx as usize;
+                if sec_kinds[def_sec] == 255 {
+                    return Result.Err(elf.fault("ELF RELA references unloaded section"));
+                }
+                if sym.stt != STT_SECTION {
+                    if sym.value > 0x7fff_ffff_ffff_ffff {
+                        return Result.Err(elf.fault("ELF symbol offset overflows i64"));
+                    }
+                    let (ok, sum) = reloc.add_i64_checked(sym.value as% i64, r_add);
+                    if !ok {
+                        return Result.Err(elf.fault("ELF relocation addend overflows i64"));
+                    }
+                    eff_add = sum;
+                }
+            }
+            pending.push(PendingReloc.{ sec_idx: target_sec, off: r_off as% u32, kind: kind, sym_idx: r_sym, addend: eff_add });
+        }
+    }
+
+    let mut ns: u64 = 0;
+    loop {
+        let mut collide = false;
+        for i in 1..nsec {
+            if sec_kinds[i] == 255 || sec_primary_sym[i] != syms.len() { continue; }
+            let nm = cstr_at(shstr, shdrs[i].name_off)?;
+            let cand = scoped_sec_name(ns, i, nm);
+            if img.lookup(cand.as_slice()) != image.NONE {
+                collide = true;
+                break;
+            }
+        }
+        if !collide {
+            for s in 1..syms.len() {
+                let sym = syms[s];
+                if sym.bind != STB_LOCAL || sym.stt == STT_FILE || sym.stt == STT_SECTION { continue; }
+                if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE || sym.shndx >= shnum { continue; }
+                if sec_kinds[sym.shndx as usize] == 255 { continue; }
+                let nm = cstr_at(strtab, sym.name_off)?;
+                if is_mapping_sym(nm) { continue; }
+                let cand = scoped_local_name(ns, s, nm);
+                if img.lookup(cand.as_slice()) != image.NONE {
+                    collide = true;
+                    break;
+                }
+            }
+        }
+        if !collide { break; }
+        ns = ns + 1;
+    }
+
+    let mut sec_img_sym = col.filled(nsec, image.NONE);
+    for i in 1..nsec {
+        if sec_kinds[i] == 255 { continue; }
+        let ps = sec_primary_sym[i];
+        if ps != syms.len() {
+            let nm = cstr_at(strtab, syms[ps].name_off)?;
+            sec_img_sym[i] = img.declare(nm);
+        } else {
+            let nm = cstr_at(shstr, shdrs[i].name_off)?;
+            let cand = scoped_sec_name(ns, i, nm);
+            sec_img_sym[i] = img.declare(cand.as_slice());
+        }
+    }
+
+    for i in 1..nsec {
+        let k = sec_kinds[i];
+        if k == 255 { continue; }
+        let sh = shdrs[i];
+        let id = sec_img_sym[i];
+        let al = sec_aligns[i];
+        let mut r: u8 = image.DEF_OK;
+        if k == image.S_BSS {
+            r = img.define_bss(id, sh.sh_size, al);
+        } else {
+            let body = &obj_bytes[sh.sh_offset as usize..(sh.sh_offset + sh.sh_size) as usize];
+            if k == image.S_FUNC {
+                r = img.define_func_aligned(id, body, al);
+            } else if k == image.S_RODATA {
+                r = img.define_rodata(id, body, al);
+            } else {
+                r = img.define_data(id, body, al);
+            }
+        }
+        if r != image.DEF_OK {
+            return Result.Err(elf.fault("failed to define ELF section symbol"));
+        }
+        if k != image.S_BSS {
+            for p in 0..pending.len() {
+                let pr = pending[p];
+                if pr.sec_idx != i { continue; }
+                let sym = syms[pr.sym_idx];
+                let mut target_id: u32 = image.NONE;
+                if sym.shndx == SHN_UNDEF {
+                    let sname = cstr_at(strtab, sym.name_off)?;
+                    target_id = img.declare(sname);
+                } else {
+                    target_id = sec_img_sym[sym.shndx as usize];
+                }
+                if !img.add_reloc(pr.off, pr.kind, target_id, pr.addend) {
+                    return Result.Err(elf.fault("failed to add ELF relocation"));
+                }
+            }
+        }
+    }
+
+    for s in 1..syms.len() {
+        let sym = syms[s];
+        if sym.stt == STT_FILE || sym.stt == STT_SECTION { continue; }
+        if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE || sym.shndx >= shnum { continue; }
+        let si = sym.shndx as usize;
+        if sec_kinds[si] == 255 { continue; }
+        let nm = cstr_at(strtab, sym.name_off)?;
+        if is_mapping_sym(nm) { continue; }
+        if sym.bind == STB_GLOBAL {
+            if sec_primary_sym[si] == s { continue; }
+            let id = img.declare(nm);
+            if img.define_alias(id, sec_img_sym[si], sym.value, sym.size) != image.DEF_OK {
+                return Result.Err(err_named("duplicate global symbol ", nm));
+            }
+        } else if sym.bind == STB_LOCAL {
+            let cand = scoped_local_name(ns, s, nm);
+            let id = img.declare(cand.as_slice());
+            if img.define_alias(id, sec_img_sym[si], sym.value, sym.size) != image.DEF_OK {
+                return Result.Err(err_named("failed to define local symbol ", nm));
+            }
+        }
+    }
+
+    return Result.Ok(());
+}

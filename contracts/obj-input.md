@@ -43,6 +43,8 @@ debug_info BOOL
 symtab BOOL
 cu_name STR
 comp_dir STR
+phys_addr U64           (optional)
+gnu_stack BOOL          (optional)
 file STR STR            (0 or more)
 needed STR              (0 or more)
 SYMBOL                  (0 or more)
@@ -57,6 +59,9 @@ function slot: a power of two, at least 16 on x86-64 and 4 on AArch64, at most `
 (`none`, or the slot padding `min percent`), `jump_table`, `text_reserve`, `debug_info`, `symtab`,
 `cu_name`, `comp_dir`. stage0 writes the preset of the build (`Options::debug` or `Options::release`
 of the machine); the text carries every field, so a reader never infers one from the mode.
+Two optional trailing option lines follow `comp_dir` in order: `phys_addr U64` (written only when
+a physical load base is set; defaults to unset, so `p_paddr` matches `p_vaddr`) and `gnu_stack BOOL`
+(written only as `gnu_stack 0` when `PT_GNU_STACK` is omitted; defaults to `1`).
 
 `file DIR NAME`: the source files of the line table in `FileId` order (`FileId(n)` is the n-th
 `file` line, from 0). No two `file` lines are equal (the builder adds a file once).
@@ -105,6 +110,7 @@ import STR
   | `a64_adr_page21` | `A64AdrPage21` | AArch64 | `ADRP` imm21, `Page(S + A) - Page(P)` |
   | `a64_add_lo12` | `A64AddLo12` | AArch64 | `ADD` imm12, `(S + A) & 0xfff` |
   | `a64_ldst_lo12_N`, N in 0..4 | `A64LdstLo12 { shift: N }` | AArch64 | load/store imm12, `((S + A) & 0xfff) >> N` |
+  | `a64_prel32` | `A64Prel32` | AArch64 | 4 bytes, `S + A - P` as i32 |
 
   A kind of the other machine is well-formed text: the link refuses it.
 - `row OFFSET FILE LINE COLUMN` (all U32): one per line row of a function, in the order the
@@ -170,8 +176,8 @@ through an `R_X86_64_GLOB_DAT`). x86-64 only. Beside the static layout:
 ## Relocatable file
 
 `obj.relobj.link_object` (`betool link --object`) writes the same image as one ELF64 `ET_REL` file
-for x86-64, for a C linker to put in a shared library or an executable. Its bytes are a function of
-the text alone. `base_addr` and `page_size` do not change them.
+for x86-64 or AArch64, for a linker to put in a shared library or an executable. Its bytes are a
+function of the text alone. `base_addr` and `page_size` do not change them.
 
 It refuses, beside what the link of an executable refuses: another machine; `slack`, `jump_table`,
 or a `text_reserve` that is not 0; `debug_info 1` or `symtab 0`; an entry; a `needed` line; an

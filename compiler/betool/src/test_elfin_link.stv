@@ -1,0 +1,94 @@
+import cmd_link;
+import obj.elfin;
+import obj.image;
+import obj.objin;
+import obj.relobj;
+import obj.reloc;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+fn vec_strs(xs: &[&str]) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    for i in 0..xs.len() {
+        let mut s = string.String.new();
+        s.push_str(xs[i]);
+        v.push(s);
+    }
+    return v;
+}
+
+test fn parse_args_supports_bare_metal_flags_and_objects() {
+    let p = cmd_link.parse_args(vec_strs(&[
+        "betool", "link", "in.objin",
+        "--object", "a.o",
+        "--object", "b.o",
+        "--base-addr", "0xffff800040080000",
+        "--phys-addr", "0x40080000",
+        "--no-gnu-stack",
+        "-o", "kernel.elf",
+    ]).as_slice()).unwrap();
+    debug.assert(p.input == 2 && p.output == 13 && p.mode == cmd_link.OUT_ELF, "mode and paths");
+    debug.assert(p.objects.len() == 2 && p.objects[0] == 4 && p.objects[1] == 6, "repeatable objects");
+    debug.assert(p.has_base_addr && p.base_addr == 0xffff_8000_4008_0000, "base_addr");
+    debug.assert(p.has_phys_addr && p.phys_addr == 0x4008_0000, "phys_addr");
+    debug.assert(p.no_gnu_stack, "no_gnu_stack");
+    debug.assert(cmd_link.parse_u64_arg(mem.str_bytes("4096")).unwrap() == 4096, "dec");
+    debug.assert(cmd_link.parse_u64_arg(mem.str_bytes("0x1000")).unwrap() == 0x1000, "hex");
+    debug.assert(cmd_link.parse_u64_arg(mem.str_bytes("0x")).is_none(), "empty hex");
+    debug.assert(cmd_link.parse_args(vec_strs(&["betool", "link", "in.objin", "-o", "k.elf", "--base-addr"]).as_slice()).is_none(), "missing base");
+    debug.assert(cmd_link.parse_args(vec_strs(&["betool", "link", "in.objin", "-o", "k.elf", "--no-gnu-stack", "--no-gnu-stack"]).as_slice()).is_none(), "dup flag");
+}
+
+test fn link_command_merges_object_with_split_paddr_and_no_gnu_stack() {
+    let stamp = time.now_ns();
+    let d = f"/tmp/stave-betool-elfin-{stamp}";
+    io.create_dir_all(d.as_str()).unwrap();
+    let in_path = f"{d}/in.objin";
+    let obj_path = f"{d}/vec.o";
+    let out_path = f"{d}/out.elf";
+
+    let mut obj_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let hv = obj_img.declare(mem.str_bytes("helper_vec"));
+    debug.assert(obj_img.define_func_aligned(hv, &[0xc0u8, 0x03, 0x5f, 0xd6], 2048) == image.DEF_OK, "define hv");
+    debug.assert(obj_img.set_export(hv), "export hv");
+    let obj_bytes = relobj.link_object(&obj_img).unwrap();
+    io.write_file(obj_path.as_str(), obj_bytes.as_slice()).unwrap();
+
+    let mut base_img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    base_img.opts.page_size = 0x1000;
+    base_img.opts.func_align = 4;
+    let hv_decl = base_img.declare(mem.str_bytes("helper_vec"));
+    let st = base_img.declare(mem.str_bytes("_start"));
+    let mut code = [0u8; 4];
+    reloc.wr32(&mut code, 0, 0x9400_0000);
+    debug.assert(base_img.define_func(st, &code) == image.DEF_OK, "define _start");
+    debug.assert(base_img.add_reloc(0, image.R_A64_BRANCH26, hv_decl, 0), "call hv");
+    debug.assert(base_img.set_entry(st), "entry");
+    io.write_file(in_path.as_str(), objin.write(&base_img).as_slice()).unwrap();
+
+    let rc = cmd_link.run(vec_strs(&[
+        "betool", "link", in_path.as_str(),
+        "--object", obj_path.as_str(),
+        "--base-addr", "0xffff800040080000",
+        "--phys-addr", "0x40080000",
+        "--no-gnu-stack",
+        "-o", out_path.as_str(),
+    ]).as_slice());
+    debug.assert(rc == 0, "link exit 0");
+    let out = io.read_file(out_path.as_str()).unwrap();
+    let e = out.as_slice();
+    debug.assert(elfin.rd16(e, 56) == 2, "2 PT_LOAD, no PT_GNU_STACK");
+    debug.assert(elfin.rd64(e, 64 + 16) == 0xffff_8000_4008_0000, "seg0 va");
+    debug.assert(elfin.rd64(e, 64 + 24) == 0x4008_0000, "seg0 pa");
+    debug.assert(elfin.rd64(e, 120 + 16) == 0xffff_8000_4008_1800, "text va");
+    debug.assert(elfin.rd64(e, 120 + 24) == 0x4008_1800, "text pa");
+
+    let _ = io.remove_file(in_path.as_str());
+    let _ = io.remove_file(obj_path.as_str());
+    let _ = io.remove_file(out_path.as_str());
+    let _ = io.remove_dir(d.as_str());
+}

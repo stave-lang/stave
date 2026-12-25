@@ -1,0 +1,418 @@
+import dwarf;
+import elf;
+import elfin;
+import image;
+import objin;
+import relobj;
+import reloc;
+import stub;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn rd_shdr(e: &[u8], i: u64) -> usize {
+    return (elfin.rd64(e, 40) as usize) + (i as usize) * 64;
+}
+
+fn c_str_eq(b: &[u8], at: usize, want: &str) -> bool {
+    let w = mem.str_bytes(want);
+    return at + w.len() < b.len() && b[at..at + w.len()].eq(w) && b[at + w.len()] == 0;
+}
+
+fn find_sec(e: &[u8], name: &str) -> u64 {
+    let n = elfin.rd16(e, 60);
+    let strs = elfin.rd64(e, rd_shdr(e, n - 1) + 24) as usize;
+    for i in 1..n {
+        if c_str_eq(e, strs + (reloc.rd32(e, rd_shdr(e, i)) as usize), name) { return i; }
+    }
+    return 0;
+}
+
+fn find_sym_value(e: &[u8], name: &str) -> Option<u64> {
+    let si = find_sec(e, ".symtab");
+    let sti = find_sec(e, ".strtab");
+    if si == 0 || sti == 0 { return Option.None; }
+    let sym_off = elfin.rd64(e, rd_shdr(e, si) + 24) as usize;
+    let sym_sz = elfin.rd64(e, rd_shdr(e, si) + 32) as usize;
+    let str_off = elfin.rd64(e, rd_shdr(e, sti) + 24) as usize;
+    let n = sym_sz / 24;
+    for i in 1..n {
+        let at = sym_off + 24 * i;
+        if c_str_eq(e, str_off + (reloc.rd32(e, at) as usize), name) {
+            return Option.Some(elfin.rd64(e, at + 8));
+        }
+    }
+    return Option.None;
+}
+
+fn vec_zero(n: usize) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    for _ in 0..n {
+        v.push(0);
+    }
+    return v;
+}
+
+fn put_sym_raw(syms: &mut vec.Vec<u8>, name: u32, info: u8, shndx: u64, value: u64, size: u64) {
+    elf.put_sym(syms, name, info, shndx, value, size);
+}
+
+fn put_rela_raw(rela: &mut vec.Vec<u8>, off: u64, sym: u64, rtype: u64, addend: i64) {
+    stub.push64(rela, off);
+    stub.push64(rela, (sym << 32) | rtype);
+    stub.push64(rela, addend as% u64);
+}
+
+fn put_shdr_raw(out: &mut vec.Vec<u8>, name: u64, ty: u64, flags: u64, off: u64, sz: u64, link: u64, info: u64, al: u64, entsz: u64) {
+    dwarf.push32(out, name as% u32);
+    dwarf.push32(out, ty as% u32);
+    stub.push64(out, flags);
+    stub.push64(out, 0);
+    stub.push64(out, off);
+    stub.push64(out, sz);
+    dwarf.push32(out, link as% u32);
+    dwarf.push32(out, info as% u32);
+    stub.push64(out, al);
+    stub.push64(out, entsz);
+}
+
+test fn higher_half_split_paddr_no_gnu_stack_and_align_2048() {
+    let mut opts = image.Options.release(image.M_AARCH64);
+    opts.base_addr = 0xffff_8000_4008_0000;
+    opts.page_size = 0x1000;
+    opts.func_align = 4;
+    opts.has_phys_addr = true;
+    opts.phys_addr = 0x4008_0000;
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let vec_id = img.declare(mem.str_bytes("vectors"));
+    let ro_id = img.declare(mem.str_bytes("ro_val"));
+    let d_id = img.declare(mem.str_bytes("d_val"));
+    let b_id = img.declare(mem.str_bytes("b_val"));
+    let mut code = [0u8; 24];
+    reloc.wr32(&mut code, 0, 0x9000_0000);
+    reloc.wr32(&mut code, 4, 0x9100_0000);
+    reloc.wr32(&mut code, 8, 0xf940_0000);
+    reloc.wr32(&mut code, 12, 0x9400_0000);
+    reloc.wr32(&mut code, 16, 0);
+    reloc.wr32(&mut code, 20, 0xd65f_03c0);
+    debug.assert(img.define_func_aligned(vec_id, &code, 2048) == image.DEF_OK, "define vectors");
+    debug.assert(img.add_reloc(0, image.R_A64_ADR_PAGE21, d_id, 0), "adrp");
+    debug.assert(img.add_reloc(4, image.R_A64_ADD_LO12, d_id, 0), "add");
+    debug.assert(img.add_reloc(8, image.R_A64_LDST_LO12 + 3, d_id, 0), "ldr");
+    debug.assert(img.add_reloc(12, image.R_A64_BRANCH26, vec_id, 0), "bl");
+    debug.assert(img.add_reloc(16, image.R_A64_PREL32, ro_id, 0), "prel32");
+    debug.assert(img.define_rodata(ro_id, &[1u8, 2, 3, 4], 2048) == image.DEF_OK, "ro");
+    debug.assert(img.define_data(d_id, &[0u8; 8], 2048) == image.DEF_OK, "data");
+    debug.assert(img.add_reloc(0, image.R_ABS64, b_id, 0), "abs64");
+    debug.assert(img.define_bss(b_id, 64, 2048) == image.DEF_OK, "bss");
+    debug.assert(img.set_entry(vec_id), "entry");
+
+    let text = objin.write(&img);
+    let back = objin.read(text.as_slice()).unwrap();
+    debug.assert(back.opts.base_addr == 0xffff_8000_4008_0000, "base_addr roundtrip");
+    debug.assert(back.opts.has_phys_addr && back.opts.phys_addr == 0x4008_0000, "phys_addr roundtrip");
+    debug.assert(!back.opts.gnu_stack, "gnu_stack roundtrip");
+    let text2 = objin.write(&back);
+    debug.assert(text.as_slice().eq(text2.as_slice()), "objin canonical spelling");
+
+    let out = elf.link(&img).unwrap();
+    let e = out.as_slice();
+    let nphdr = elfin.rd16(e, 56);
+    debug.assert(nphdr == 3, "3 PT_LOAD, no PT_GNU_STACK");
+    for i in 0..nphdr {
+        let ph = (64 + 56 * i) as usize;
+        let ty = reloc.rd32(e, ph);
+        let fl = reloc.rd32(e, ph + 4);
+        let va = elfin.rd64(e, ph + 16);
+        let pa = elfin.rd64(e, ph + 24);
+        debug.assert(ty == 1, "only PT_LOAD");
+        debug.assert((fl & 3) != 3, "strict W^X");
+        debug.assert(pa == 0x4008_0000 + (va - 0xffff_8000_4008_0000), "split p_paddr");
+    }
+    debug.assert(elfin.rd64(e, 64 + 16) == 0xffff_8000_4008_0000, "seg0 va");
+    debug.assert(elfin.rd64(e, 64 + 24) == 0x4008_0000, "seg0 pa");
+    let v_va = find_sym_value(e, "vectors").unwrap();
+    let ro_va = find_sym_value(e, "ro_val").unwrap();
+    let d_va = find_sym_value(e, "d_val").unwrap();
+    let b_va = find_sym_value(e, "b_val").unwrap();
+    debug.assert((v_va & 0x7ff) == 0, "vectors 2048-aligned");
+    debug.assert((ro_va & 0x7ff) == 0, "rodata 2048-aligned");
+    debug.assert((d_va & 0x7ff) == 0, "data 2048-aligned");
+    debug.assert((b_va & 0x7ff) == 0, "bss 2048-aligned");
+    debug.assert(elfin.rd64(e, 24) == v_va, "entry is vectors");
+}
+
+test fn higher_half_wrap_and_invalid_options_rejected() {
+    let mut o1 = image.Options.release(image.M_AARCH64);
+    o1.base_addr = 0xffff_ffff_ffff_f000;
+    o1.page_size = 0x1000;
+    let mut img1 = image.Image.new(image.M_AARCH64, o1);
+    let f1 = img1.declare(mem.str_bytes("_start"));
+    debug.assert(img1.define_func(f1, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "f1");
+    debug.assert(img1.set_entry(f1), "entry1");
+    debug.assert(elf.link(&img1).is_err(), "higher-half wrap rejected");
+
+    let mut o2 = image.Options.release(image.M_AARCH64);
+    o2.base_addr = 0x8000_0000_0000_0000;
+    o2.page_size = 0x1000;
+    let mut img2 = image.Image.new(image.M_AARCH64, o2);
+    let f2 = img2.declare(mem.str_bytes("_start"));
+    debug.assert(img2.define_func(f2, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "f2");
+    debug.assert(img2.set_entry(f2), "entry2");
+    debug.assert(elf.link(&img2).is_err(), "non-canonical base rejected");
+
+    let mut o3 = image.Options.release(image.M_AARCH64);
+    o3.base_addr = 0xffff_8000_4008_0000;
+    o3.page_size = 0x1000;
+    o3.has_phys_addr = true;
+    o3.phys_addr = 0x4008_0001;
+    let mut img3 = image.Image.new(image.M_AARCH64, o3);
+    let f3 = img3.declare(mem.str_bytes("_start"));
+    debug.assert(img3.define_func(f3, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "f3");
+    debug.assert(img3.set_entry(f3), "entry3");
+    debug.assert(elf.link(&img3).is_err(), "unaligned phys_addr rejected");
+
+    let mut o4 = image.Options.release(image.M_AARCH64);
+    o4.base_addr = 0xffff_8000_4008_0000;
+    o4.page_size = 0x1000;
+    o4.has_phys_addr = true;
+    o4.phys_addr = 0xffff_ffff_ffff_f000;
+    let mut img4 = image.Image.new(image.M_AARCH64, o4);
+    let f4 = img4.declare(mem.str_bytes("_start"));
+    debug.assert(img4.define_func(f4, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "f4");
+    debug.assert(img4.set_entry(f4), "entry4");
+    debug.assert(elf.link(&img4).is_err(), "phys_addr wrap rejected");
+}
+
+test fn prel32_and_higher_half_reloc_arithmetic() {
+    let mut b = [0u8; 4];
+    let hi_p = 0xffff_8000_4008_1000u64;
+    let hi_s = 0xffff_8000_4008_0800u64;
+    debug.assert(reloc.apply(image.R_A64_PREL32, &mut b, 0, hi_p, hi_s, 0) == reloc.OK, "prel32 neg");
+    debug.assert(reloc.rd32(&b, 0) == 0xffff_f800, "prel32 value");
+    debug.assert(reloc.apply(image.R_A64_PREL32, &mut b, 0, hi_p, 0xffff_8000_c008_1000, 0) == reloc.FAIL_OVERFLOW, "prel32 overflow");
+    debug.assert(reloc.apply(image.R_A64_PREL32, &mut b, 0, 0x4000_0000, hi_p, 0) == reloc.FAIL_OVERFLOW, "prel32 cross-half");
+    reloc.wr32(&mut b, 0, 0x9000_0000);
+    debug.assert(reloc.apply(image.R_A64_ADR_PAGE21, &mut b, 0, 0xffff_8000_4008_1234, 0xffff_8000_4008_4000, 0) == reloc.OK, "adrp hi");
+    debug.assert(reloc.rd32(&b, 0) == (0x9000_0000 | (3u32 << 29)), "adrp hi +3");
+    debug.assert(reloc.apply(image.R_A64_ADR_PAGE21, &mut b, 0, 0x4000_0000, hi_p, 0) == reloc.FAIL_OVERFLOW, "adrp cross-half");
+    reloc.wr32(&mut b, 0, 0x9400_0000);
+    debug.assert(reloc.apply(image.R_A64_BRANCH26, &mut b, 0, 0xffff_8000_4008_1000, 0xffff_8000_4008_0ff8, 0) == reloc.OK, "bl hi");
+    debug.assert(reloc.rd32(&b, 0) == 0x97ff_fffe, "bl hi -8");
+    debug.assert(reloc.apply(image.R_A64_BRANCH26, &mut b, 0, hi_p, 0x1000, 0) == reloc.FAIL_OVERFLOW, "bl cross-half");
+    debug.assert(reloc.kind_of(mem.str_bytes("a64_prel32")) == image.R_A64_PREL32, "prel32 name");
+    debug.assert(reloc.fits(image.R_A64_PREL32, image.M_AARCH64) && !reloc.fits(image.R_A64_PREL32, image.M_X86_64), "prel32 machine");
+    debug.assert(reloc.width(image.R_A64_PREL32) == 4, "prel32 width");
+}
+
+test fn aarch64_relobj_roundtrip_all_reloc_kinds() {
+    let mut obj_img = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let f_vec = obj_img.declare(mem.str_bytes("vec_entry"));
+    let f_sub = obj_img.declare(mem.str_bytes("sub_fn"));
+    let r_tab = obj_img.declare(mem.str_bytes("ro_tab"));
+    let d_buf = obj_img.declare(mem.str_bytes("dat_buf"));
+    let b_buf = obj_img.declare(mem.str_bytes("bss_buf"));
+
+    let mut code = [0u8; 40];
+    reloc.wr32(&mut code, 0, 0x9000_0000);
+    reloc.wr32(&mut code, 4, 0x9100_0000);
+    reloc.wr32(&mut code, 8, 0x3940_0000);
+    reloc.wr32(&mut code, 12, 0x7940_0000);
+    reloc.wr32(&mut code, 16, 0xb940_0000);
+    reloc.wr32(&mut code, 20, 0xf940_0000);
+    reloc.wr32(&mut code, 24, 0x3dc0_0000);
+    reloc.wr32(&mut code, 28, 0x9400_0000);
+    reloc.wr32(&mut code, 32, 0);
+    reloc.wr32(&mut code, 36, 0xd65f_03c0);
+    debug.assert(obj_img.define_func_aligned(f_vec, &code, 2048) == image.DEF_OK, "vec_entry");
+    debug.assert(obj_img.add_reloc(0, image.R_A64_ADR_PAGE21, d_buf, 0), "adrp");
+    debug.assert(obj_img.add_reloc(4, image.R_A64_ADD_LO12, d_buf, 0), "add");
+    debug.assert(obj_img.add_reloc(8, image.R_A64_LDST_LO12 + 0, d_buf, 0), "ldrb");
+    debug.assert(obj_img.add_reloc(12, image.R_A64_LDST_LO12 + 1, d_buf, 0), "ldrh");
+    debug.assert(obj_img.add_reloc(16, image.R_A64_LDST_LO12 + 2, d_buf, 0), "ldrw");
+    debug.assert(obj_img.add_reloc(20, image.R_A64_LDST_LO12 + 3, d_buf, 0), "ldrx");
+    debug.assert(obj_img.add_reloc(24, image.R_A64_LDST_LO12 + 4, d_buf, 0), "ldrq");
+    debug.assert(obj_img.add_reloc(28, image.R_A64_BRANCH26, f_sub, 0), "bl");
+    debug.assert(obj_img.add_reloc(32, image.R_A64_PREL32, r_tab, 0), "prel32");
+    debug.assert(obj_img.define_func(f_sub, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "sub_fn");
+    debug.assert(obj_img.define_rodata(r_tab, &[0u8; 8], 8) == image.DEF_OK, "ro_tab");
+    debug.assert(obj_img.add_reloc(0, image.R_ABS64, b_buf, 0), "abs64");
+    debug.assert(obj_img.define_data(d_buf, &[0u8; 16], 16) == image.DEF_OK, "dat_buf");
+    debug.assert(obj_img.define_bss(b_buf, 32, 32) == image.DEF_OK, "bss_buf");
+    debug.assert(obj_img.set_export(f_vec), "export vec_entry");
+
+    let et_rel = relobj.link_object(&obj_img).unwrap();
+    let re = et_rel.as_slice();
+    debug.assert(elfin.rd16(re, 16) == 1 && elfin.rd16(re, 18) == 183, "ELF64 ET_REL EM_AARCH64");
+    debug.assert(elfin.rd64(re, rd_shdr(re, find_sec(re, ".text")) + 48) == 2048, ".text align 2048");
+
+    let rela_text = find_sec(re, ".rela.text");
+    let rt_off = elfin.rd64(re, rd_shdr(re, rela_text) + 24) as usize;
+    let want_types = [275u64, 277, 278, 284, 285, 286, 299, 283, 261];
+    for i in 0..want_types.len() {
+        let info = elfin.rd64(re, rt_off + 24 * i + 8);
+        debug.assert((info & 0xffff_ffff) == want_types[i], "rela type code");
+    }
+    let rela_ro = find_sec(re, ".rela.data.rel.ro");
+    let rro_off = elfin.rd64(re, rd_shdr(re, rela_ro) + 24) as usize;
+    debug.assert((elfin.rd64(re, rro_off + 8) & 0xffff_ffff) == 257, "abs64 type code");
+
+    let mut exe_opts = image.Options.release(image.M_AARCH64);
+    exe_opts.base_addr = 0xffff_8000_4008_0000;
+    exe_opts.page_size = 0x1000;
+    exe_opts.func_align = 4;
+    exe_opts.has_phys_addr = true;
+    exe_opts.phys_addr = 0x4008_0000;
+    exe_opts.gnu_stack = false;
+    let mut exe_img = image.Image.new(image.M_AARCH64, exe_opts);
+    let _ = exe_img.declare(mem.str_bytes("vec_entry"));
+    let st = exe_img.declare(mem.str_bytes("_start"));
+    let mut st_code = [0u8; 4];
+    reloc.wr32(&mut st_code, 0, 0x9400_0000);
+    debug.assert(exe_img.define_func(st, &st_code) == image.DEF_OK, "_start");
+    debug.assert(exe_img.add_reloc(0, image.R_A64_BRANCH26, 0, 0), "call vec_entry");
+    debug.assert(exe_img.set_entry(st), "entry");
+    elfin.merge_elf_rel(&mut exe_img, et_rel.as_slice()).unwrap();
+    let linked = elf.link(&exe_img).unwrap();
+    let le = linked.as_slice();
+    let vec_va = find_sym_value(le, "vec_entry").unwrap();
+    debug.assert((vec_va & 0x7ff) == 0, "merged vec_entry 2048-aligned");
+}
+
+fn synth_elf_rel(text: &[u8], text_align: u64, syms_spec: &[(&str, u8, u8, u64, u64, u64)], relas: &[(u64, u64, u64, i64)]) -> vec.Vec<u8> {
+    let mut out = vec_zero(64);
+    let mut shstr = vec.Vec::<u8>.new();
+    shstr.push(0);
+    let s_text_nm = elf.sh_name(&mut shstr, ".text");
+    let s_rela_nm = elf.sh_name(&mut shstr, ".rela.text");
+    let s_sym_nm = elf.sh_name(&mut shstr, ".symtab");
+    let s_str_nm = elf.sh_name(&mut shstr, ".strtab");
+    let s_shstr_nm = elf.sh_name(&mut shstr, ".shstrtab");
+
+    let text_off = elf.align_up(64, text_align);
+    elf.pad_to(&mut out, text_off);
+    out.extend_from_slice(text);
+
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut symtab = vec_zero(24);
+    let mut nlocal: u64 = 1;
+    for i in 0..syms_spec.len() {
+        let (nm, bind, stt, shndx, val, sz) = syms_spec[i];
+        let off = if nm.len() == 0 then 0u32 else elf.sym_name(&mut strtab, mem.str_bytes(nm));
+        put_sym_raw(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
+        if bind == 0 { nlocal = nlocal + 1; }
+    }
+    let sym_off = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, sym_off);
+    out.extend_from_slice(symtab.as_slice());
+
+    let str_off = out.len() as u64;
+    out.extend_from_slice(strtab.as_slice());
+
+    let mut rela = vec.Vec::<u8>.new();
+    for i in 0..relas.len() {
+        let (r_off, r_sym, r_ty, r_add) = relas[i];
+        put_rela_raw(&mut rela, r_off, r_sym, r_ty, r_add);
+    }
+    let rela_off = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, rela_off);
+    out.extend_from_slice(rela.as_slice());
+
+    let shstr_off = out.len() as u64;
+    out.extend_from_slice(shstr.as_slice());
+
+    let shoff = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, shoff);
+    put_shdr_raw(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    put_shdr_raw(&mut out, s_text_nm, 1, 6, text_off, text.len() as u64, 0, 0, text_align, 0);
+    put_shdr_raw(&mut out, s_sym_nm, 2, 0, sym_off, symtab.len() as u64, 3, nlocal, 8, 24);
+    put_shdr_raw(&mut out, s_str_nm, 3, 0, str_off, strtab.len() as u64, 0, 0, 1, 0);
+    put_shdr_raw(&mut out, s_rela_nm, 4, 0x40, rela_off, rela.len() as u64, 2, 1, 8, 24);
+    put_shdr_raw(&mut out, s_shstr_nm, 3, 0, shstr_off, shstr.len() as u64, 0, 0, 1, 0);
+
+    let mut hdr = vec.Vec::<u8>.new();
+    elf.ehdr(&mut hdr, 1, image.M_AARCH64, 0, 0, shoff, 6);
+    elf.copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+    return out;
+}
+
+fn hi_opts() -> image.Options {
+    let mut opts = image.Options.release(image.M_AARCH64);
+    opts.base_addr = 0xffff_8000_4008_0000;
+    opts.page_size = 0x1000;
+    opts.func_align = 4;
+    opts.gnu_stack = false;
+    return opts;
+}
+
+test fn elfin_locals_multi_globals_mapping_jump26_dups_and_malformed() {
+    let mut t1 = [0u8; 16];
+    reloc.wr32(&mut t1, 0, 0x1400_0000);
+    reloc.wr32(&mut t1, 4, 0xd65f_03c0);
+    reloc.wr32(&mut t1, 8, 0xd65f_03c0);
+    reloc.wr32(&mut t1, 12, 0xd65f_03c0);
+    let o1 = synth_elf_rel(&t1, 2048, &[
+        ("", 0u8, 3u8, 1u64, 0u64, 0u64),
+        ("$x", 0u8, 0u8, 1u64, 0u64, 0u64),
+        ("$d.0", 0u8, 0u8, 1u64, 8u64, 0u64),
+        (".Lfoo", 0u8, 0u8, 1u64, 8u64, 4u64),
+        ("g_a", 1u8, 2u8, 1u64, 0u64, 8u64),
+        ("g_b", 1u8, 2u8, 1u64, 12u64, 4u64),
+    ], &[
+        (0u64, 4u64, 282u64, 0i64),
+    ]);
+
+    let mut t2 = [0u8; 12];
+    reloc.wr32(&mut t2, 0, 0x1400_0000);
+    reloc.wr32(&mut t2, 4, 0x9400_0000);
+    reloc.wr32(&mut t2, 8, 0xd65f_03c0);
+    let o2 = synth_elf_rel(&t2, 4, &[
+        (".Lfoo", 0u8, 0u8, 1u64, 8u64, 4u64),
+        ("g_c", 1u8, 2u8, 1u64, 0u64, 12u64),
+        ("g_b", 1u8, 2u8, 0u64, 0u64, 0u64),
+    ], &[
+        (0u64, 1u64, 282u64, 0i64),
+        (4u64, 3u64, 283u64, 0i64),
+    ]);
+
+    let mut img = image.Image.new(image.M_AARCH64, hi_opts());
+    elfin.merge_elf_rel(&mut img, o1.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img, o2.as_slice()).unwrap();
+    let gc = img.lookup(mem.str_bytes("g_c"));
+    debug.assert(gc != image.NONE && img.set_entry(gc), "entry g_c");
+    let linked = elf.link(&img).unwrap();
+    let e = linked.as_slice();
+    let va_a = find_sym_value(e, "g_a").unwrap();
+    let va_b = find_sym_value(e, "g_b").unwrap();
+    debug.assert((va_a & 0x7ff) == 0 && va_b == va_a + 12, "multi-global offset preserved");
+    let va_c = find_sym_value(e, "g_c").unwrap();
+    debug.assert(elfin.rd64(e, 24) == va_c, "entry is g_c");
+
+    let mut dup_img = image.Image.new(image.M_AARCH64, hi_opts());
+    elfin.merge_elf_rel(&mut dup_img, o1.as_slice()).unwrap();
+    debug.assert(elfin.merge_elf_rel(&mut dup_img, o1.as_slice()).is_err(), "duplicate global rejected");
+
+    let bad_rel = synth_elf_rel(&t2, 4, &[("", 0u8, 3u8, 1u64, 0u64, 0u64)], &[(0u64, 1u64, 260u64, 0i64)]);
+    let mut bad_img = image.Image.new(image.M_AARCH64, hi_opts());
+    match elfin.merge_elf_rel(&mut bad_img, bad_rel.as_slice()) {
+        Result.Ok(_) => { debug.assert(false, "unsupported reloc must fail"); }
+        Result.Err(m) => { debug.assert(m.as_slice().eq(mem.str_bytes("unsupported AArch64 relocation type 260")), "names type"); }
+    }
+
+    let mut trunc_img = image.Image.new(image.M_AARCH64, hi_opts());
+    debug.assert(elfin.merge_elf_rel(&mut trunc_img, &o1.as_slice()[0..16]).is_err(), "truncated rejected");
+    debug.assert(elfin.merge_elf_rel(&mut trunc_img, &o1.as_slice()[0..o1.len() - 4]).is_err(), "truncated tail rejected");
+    let mut bad_magic = vec.Vec::<u8>.new();
+    bad_magic.extend_from_slice(o1.as_slice());
+    bad_magic[0] = 0;
+    debug.assert(elfin.merge_elf_rel(&mut trunc_img, bad_magic.as_slice()).is_err(), "bad magic rejected");
+    let mut bad_mach = vec.Vec::<u8>.new();
+    bad_mach.extend_from_slice(o1.as_slice());
+    bad_mach[18] = 62;
+    debug.assert(elfin.merge_elf_rel(&mut trunc_img, bad_mach.as_slice()).is_err(), "wrong machine rejected");
+    let no_relas: [(u64, u64, u64, i64); 0] = [];
+    let bad_align = synth_elf_rel(&t2, 3, &[("", 0u8, 3u8, 1u64, 0u64, 0u64)], &no_relas);
+    debug.assert(elfin.merge_elf_rel(&mut trunc_img, bad_align.as_slice()).is_err(), "non-pow2 align rejected");
+}

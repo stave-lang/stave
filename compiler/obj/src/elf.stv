@@ -117,6 +117,14 @@ pub fn align_up(v: u64, a: u64) -> u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
+fn add_fits(a: u64, b: u64) -> bool {
+    return a <= 0xffff_ffff_ffff_ffff - b;
+}
+
+fn align_fits(v: u64, a: u64) -> bool {
+    return v <= 0xffff_ffff_ffff_ffff - (a - 1);
+}
+
 pub fn max64(a: u64, b: u64) -> u64 {
     return if a > b then a else b;
 }
@@ -143,8 +151,13 @@ pub fn check_opts(img: &image.Image) -> vec.Vec<u8> {
     if !image.is_pow2(o.page_size) || o.page_size < 0x1000 || o.page_size > 0x4000_0000 {
         return fault("invalid option: page_size must be a power of two in 4 KiB..=1 GiB");
     }
-    if o.base_addr % o.page_size != 0 || o.base_addr > 0x4000_0000_0000 {
-        return fault("invalid option: base_addr must be page aligned and below 2^46");
+    let low_ok = o.base_addr <= 0x4000_0000_0000;
+    let hi_ok = o.base_addr >= 0xffff_0000_0000_0000;
+    if o.base_addr % o.page_size != 0 || (!low_ok && !hi_ok) {
+        return fault("invalid option: base_addr must be page aligned and in low half (<= 2^46) or canonical higher half (>= 0xffff000000000000)");
+    }
+    if o.has_phys_addr && o.phys_addr % o.page_size != 0 {
+        return fault("invalid option: phys_addr must be page aligned");
     }
     // x86-64 code puts 16-byte constants at multiples of 16 from its fn's start and reads them
     // with legacy SSE operands, which fault unless the slot is 16-aligned.
@@ -254,11 +267,15 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let mut data_align: u64 = 0;
     let mut bss_align: u64 = 0;
     let mut funcs = vec.Vec::<u32>.new();
+    let mut text_align = max64(falign, 16);
     for i in 0..n {
         let k = img.kind(i);
         let a = img.alignment(i) as u64;
-        if k == image.S_FUNC {
+        if k == image.S_UNDEF {
+            continue;
+        } else if k == image.S_FUNC {
             funcs.push(i as% u32);
+            text_align = max64(text_align, a);
         } else if k == image.S_RODATA {
             has_ro = true;
             ro_align = max64(ro_align, a);
@@ -276,7 +293,8 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         }
     }
     let dy = img.needed_count() > 0;
-    let nphdr: u64 = if dy then 6 else if has_rw then 4 else 3;
+    let mut nphdr: u64 = if dy then 6 else if has_rw then 4 else 3;
+    if !o.gnu_stack { nphdr = nphdr - 1; }
     has_rw = has_rw || dy;
     let imps = dynamic.imports(img);
     let names = dynamic.names(img, imps.as_slice());
@@ -313,7 +331,6 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     };
     let nimp = p.imps.len() as u64;
 
-    // Segment 0: headers, the dynamic tables, and .rodata, at the base.
     let mut off = EHDR + PHDR * nphdr;
     if dy {
         p.interp = place(&mut off, base, dynamic.interp(img.machine).len() as u64, 1);
@@ -321,62 +338,78 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         p.dynstr = place(&mut off, base, p.names.dynstr.len() as u64, 1);
         if nimp > 0 { p.rela = place(&mut off, base, dynamic.RELA_SIZE * nimp, 8); }
     }
+    if off > 0xffff_ffff_ffff_ffff - base { return Result.Err(too_large()); }
     if has_ro {
+        if !add_fits(base, off) || !align_fits(base + off, ro_align) { return Result.Err(too_large()); }
         off = align_up(base + off, ro_align) - base;
         if off > MAX_SIZE { return Result.Err(too_large()); }
         let start = off;
         for i in 0..n {
             if img.kind(i) != image.S_RODATA { continue; }
-            off = align_up(base + off, img.alignment(i) as u64) - base;
+            let ia = img.alignment(i) as u64;
+            if !add_fits(base, off) || !align_fits(base + off, ia) { return Result.Err(too_large()); }
+            let baa = align_up(base + off, ia);
+            off = baa - base;
             if off > MAX_SIZE { return Result.Err(too_large()); }
-            addr.as_mut_slice()[i] = base + off;
+            addr.as_mut_slice()[i] = baa;
             off = off + img.size(i);
-            if off > MAX_SIZE { return Result.Err(too_large()); }
+            if off > MAX_SIZE || !add_fits(base, off) { return Result.Err(too_large()); }
         }
         p.ro = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: ro_align };
     }
     if has_gpu {
+        if !add_fits(base, off) || !align_fits(base + off, gpu_align) { return Result.Err(too_large()); }
         off = align_up(base + off, gpu_align) - base;
         if off > MAX_SIZE { return Result.Err(too_large()); }
         let start = off;
         for i in 0..n {
             if img.kind(i) != image.S_GPU { continue; }
-            off = align_up(base + off, img.alignment(i) as u64) - base;
+            let ia = img.alignment(i) as u64;
+            if !add_fits(base, off) || !align_fits(base + off, ia) { return Result.Err(too_large()); }
+            let baa = align_up(base + off, ia);
+            off = baa - base;
             if off > MAX_SIZE { return Result.Err(too_large()); }
-            addr.as_mut_slice()[i] = base + off;
+            addr.as_mut_slice()[i] = baa;
             off = off + img.size(i);
-            if off > MAX_SIZE { return Result.Err(too_large()); }
+            if off > MAX_SIZE || !add_fits(base, off) { return Result.Err(too_large()); }
         }
         p.gpu = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: gpu_align };
     }
     let seg0_end = off;
     p.seg0_end = off;
 
-    // Segment 1: .text.
-    let text_align = max64(falign, 16);
     off = align_up(off, text_align);
     if off > MAX_SIZE { return Result.Err(too_large()); }
     let text_off = off;
-    let text_addr = align_up(base + seg0_end, page) + text_off % page;
+    if !add_fits(base, seg0_end) || !align_fits(base + seg0_end, page) { return Result.Err(too_large()); }
+    let text_page = align_up(base + seg0_end, page);
+    if !add_fits(text_page, text_off % page) { return Result.Err(too_large()); }
+    let text_addr = text_page + text_off % page;
     let mut cur = text_addr;
     if o.jump_table {
         p.jt_addr = cur;
         p.stub = stub.jump_stub_size(img.machine) as u64;
-        cur = cur + p.stub * (funcs.len() as u64);
+        let jt_sz = p.stub * (funcs.len() as u64);
+        if !add_fits(cur, jt_sz) || cur + jt_sz - text_addr > MAX_SIZE { return Result.Err(too_large()); }
+        cur = cur + jt_sz;
     }
     for s in 0..funcs.len() {
         let id = funcs.as_slice()[s] as usize;
-        cur = align_up(cur, falign);
+        let s_al = max64(falign, img.alignment(id) as u64);
+        if !align_fits(cur, s_al) { return Result.Err(too_large()); }
+        cur = align_up(cur, s_al);
         p.slot_addr.push(cur);
         addr.as_mut_slice()[id] = cur;
         let cap = slot_cap(o, img.size(id));
-        if cap > 0xffff_ffff { return Result.Err(too_large()); }
+        if cap > 0xffff_ffff || !add_fits(cur, cap) || cur + cap - text_addr > MAX_SIZE { return Result.Err(too_large()); }
         cur = cur + cap;
-        if cur - text_addr > MAX_SIZE { return Result.Err(too_large()); }
     }
     let mut text_end = cur;
     if o.jump_table {
-        text_end = max64(align_up(cur, falign) + (o.text_reserve as u64), cur);
+        if !align_fits(cur, falign) { return Result.Err(too_large()); }
+        let res_base = align_up(cur, falign);
+        if !add_fits(res_base, o.text_reserve as u64) { return Result.Err(too_large()); }
+        text_end = max64(res_base + (o.text_reserve as u64), cur);
     }
     if text_end - text_addr > MAX_SIZE || text_off + (text_end - text_addr) > MAX_SIZE {
         return Result.Err(too_large());
@@ -384,7 +417,6 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     p.text = Sec.{ on: true, offset: text_off, addr: text_addr, size: text_end - text_addr, alignment: text_align };
     off = text_off + p.text.size;
 
-    // Segment 2: .data, then .bss.
     if has_rw {
         let mut al = max64(max64(data_align, bss_align), 1);
         if dy { al = max64(al, 8); }
@@ -392,46 +424,59 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         off = align_up(off, al);
         if off > MAX_SIZE { return Result.Err(too_large()); }
         let seg_off = off;
-        // File offsets stay aligned to at most a page; alignment beyond a page shifts `seg_addr`.
         let va_al = max64(if data_align != 0 then data_align else bss_align, page);
-        let seg_addr = align_up(text_addr + p.text.size, va_al) + seg_off % page;
+        if !add_fits(text_addr, p.text.size) || !align_fits(text_addr + p.text.size, va_al) { return Result.Err(too_large()); }
+        let seg_page = align_up(text_addr + p.text.size, va_al);
+        if !add_fits(seg_page, seg_off % page) { return Result.Err(too_large()); }
+        let seg_addr = seg_page + seg_off % page;
         let mut a = seg_addr;
         if dy {
             let dsize = dynamic.DYN_SIZE * dynamic.dynamic_entries(img.needed_count(), p.imps.len());
             p.dynsec = Sec.{ on: true, offset: seg_off, addr: a, size: dsize, alignment: 8 };
+            if !add_fits(a, dsize) { return Result.Err(too_large()); }
             a = a + dsize;
             if nimp > 0 { p.got = Sec.{ on: true, offset: seg_off + (a - seg_addr), addr: a, size: dynamic.SLOT_SIZE * nimp, alignment: 8 }; }
             let is = p.imps.as_slice();
             for k in 0..is.len() {
+                if !add_fits(a, dynamic.SLOT_SIZE * (k as u64)) { return Result.Err(too_large()); }
                 addr.as_mut_slice()[is[k] as usize] = a + dynamic.SLOT_SIZE * (k as u64);
             }
+            if !add_fits(a, dynamic.SLOT_SIZE * nimp) { return Result.Err(too_large()); }
             a = a + dynamic.SLOT_SIZE * nimp;
         }
         if data_align != 0 {
+            if !align_fits(a, data_align) { return Result.Err(too_large()); }
             let dstart = align_up(a, data_align);
             for i in 0..n {
                 if img.kind(i) != image.S_DATA { continue; }
-                a = align_up(a, img.alignment(i) as u64);
+                let ia = img.alignment(i) as u64;
+                if !align_fits(a, ia) { return Result.Err(too_large()); }
+                a = align_up(a, ia);
                 if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
                 addr.as_mut_slice()[i] = a;
-                a = a + img.size(i);
-                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
+                let sz = img.size(i);
+                if !add_fits(a, sz) || a + sz - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
+                a = a + sz;
             }
             p.data = Sec.{ on: true, offset: seg_off + (dstart - seg_addr), addr: dstart, size: a - dstart, alignment: data_align };
         }
         let filesz = a - seg_addr;
         if seg_off + filesz > MAX_SIZE { return Result.Err(too_large()); }
         if bss_align != 0 {
+            if !align_fits(a, bss_align) { return Result.Err(too_large()); }
             a = align_up(a, bss_align);
             if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
             let bstart = a;
             for i in 0..n {
                 if img.kind(i) != image.S_BSS { continue; }
-                a = align_up(a, img.alignment(i) as u64);
+                let ia = img.alignment(i) as u64;
+                if !align_fits(a, ia) { return Result.Err(too_large()); }
+                a = align_up(a, ia);
                 if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
                 addr.as_mut_slice()[i] = a;
-                a = a + img.size(i);
-                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
+                let sz = img.size(i);
+                if !add_fits(a, sz) || a + sz - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
+                a = a + sz;
             }
             p.bss = Sec.{ on: true, offset: seg_off + filesz, addr: bstart, size: a - bstart, alignment: bss_align };
         }
@@ -440,6 +485,18 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         p.rw_filesz = filesz;
         p.rw_memsz = a - seg_addr;
         off = seg_off + filesz;
+    }
+    if o.has_phys_addr {
+        let max_va_end = if has_rw then p.rw_addr + p.rw_memsz else p.text.addr + p.text.size;
+        let span = max_va_end - base;
+        if !add_fits(o.phys_addr, span) { return Result.Err(too_large()); }
+    }
+    let na = img.alias_count();
+    for a in 0..na {
+        let (sym_id, base_id, aoff) = img.alias_at(a);
+        let baddr = addr.as_slice()[base_id as usize];
+        if !add_fits(baddr, aoff) { return Result.Err(too_large()); }
+        addr.as_mut_slice()[sym_id as usize] = baddr + aoff;
     }
     p.loaded_end = off;
     if p.stub != 0 {
@@ -461,12 +518,11 @@ fn place(off: &mut u64, base: u64, size: u64, al: u64) -> Sec {
     return Sec.{ on: true, offset: o, addr: base + o, size: size, alignment: al };
 }
 
-// The file offset of a loaded address (text, rodata, data; not bss).
 fn file_off(p: &Plan, base: u64, a: u64) -> u64 {
     let t = p.text;
     let tsize = if t.size == 0 then 1 else t.size;
-    if a >= t.addr && a < t.addr + tsize { return t.offset + (a - t.addr); }
-    if p.rw && a >= p.rw_addr && a <= p.rw_addr + p.rw_filesz { return p.rw_off + (a - p.rw_addr); }
+    if a >= t.addr && a - t.addr < tsize { return t.offset + (a - t.addr); }
+    if p.rw && a >= p.rw_addr && a - p.rw_addr <= p.rw_filesz { return p.rw_off + (a - p.rw_addr); }
     return if a > base then a - base else 0;
 }
 
@@ -624,7 +680,10 @@ fn check_split(img: &image.Image, min_par: usize) -> vec.Vec<u8> {
     let mut total: u64 = 0;
     for i in 0..n {
         let k = img.kind(i);
-        if k == image.S_UNDEF { return fault_at(img, "undefined symbol ", i); }
+        if k == image.S_UNDEF {
+            if !img.is_alias(i) { return fault_at(img, "undefined symbol ", i); }
+            continue;
+        }
         if k == image.S_IMPORT && img.needed_count() == 0 { return fault_at(img, "an import without a needed library: ", i); }
         if k == image.S_BSS {
             if img.size(i) > MAX_SIZE { return too_large(); }
@@ -646,7 +705,9 @@ fn link_planned(img: &image.Image, min_par: usize, runs: usize) -> Result<(vec.V
     let n = img.len();
     let e2 = check_split(img, min_par);
     if e2.len() > 0 { return Result.Err(e2); }
-    if img.kind(img.entry as usize) != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", img.entry as usize)); }
+    let entry_id = img.entry as usize;
+    let entry_kind = if img.kind(entry_id) == image.S_UNDEF && img.is_alias(entry_id) then img.kind(img.alias_base(entry_id) as usize) else img.kind(entry_id);
+    if entry_kind != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", entry_id)); }
     if img.needed_count() > 0 && img.machine != image.M_X86_64 { return Result.Err(fault("needed libraries: a dynamic file is made for x86_64 only")); }
     let p = plan(img)?;
     let mut shstr = vec.Vec::<u8>.new();
@@ -796,8 +857,8 @@ impl Made {
         for i in 0..img.len() {
             let name = sym_name(&mut self.names, img.name(i));
             let k = img.kind(i);
-            // an import is undefined here (`SHN_UNDEF`, value 0)
-            put_sym(&mut self.bytes, name, GLOBAL | sym_type(k), shndx[k as usize], if k == image.S_IMPORT then 0 else p.addr[i], img.size(i));
+            let eff_k = if k == image.S_UNDEF && img.is_alias(i) then img.kind(img.alias_base(i) as usize) else k;
+            put_sym(&mut self.bytes, name, GLOBAL | sym_type(eff_k), shndx[eff_k as usize], if k == image.S_IMPORT then 0 else p.addr[i], img.size(i));
         }
     }
 }
@@ -966,34 +1027,37 @@ pub fn ehdr(h: &mut vec.Vec<u8>, ty: u64, machine: u8, entry: u64, nphdr: u64, s
     put16(h, shnum - 1);
 }
 
-fn phdr(h: &mut vec.Vec<u8>, ty: u32, fl: u32, off: u64, va: u64, fs: u64, ms: u64, al: u64) {
+fn phdr(h: &mut vec.Vec<u8>, ty: u32, fl: u32, off: u64, va: u64, pa: u64, fs: u64, ms: u64, al: u64) {
     dwarf.push32(h, ty);
     dwarf.push32(h, fl);
     stub.push64(h, off);
     stub.push64(h, va);
-    stub.push64(h, va);
+    stub.push64(h, pa);
     stub.push64(h, fs);
     stub.push64(h, ms);
     stub.push64(h, al);
 }
 
-// The ELF header and the program headers.
+fn seg_pa(o: &image.Options, va: u64) -> u64 {
+    return if o.has_phys_addr then o.phys_addr + (va - o.base_addr) else va;
+}
+
 fn headers(img: &image.Image, p: &Plan, shoff: u64, shnum: u64) -> vec.Vec<u8> {
     let mut h = vec.Vec::<u8>.with_capacity((EHDR + PHDR * p.nphdr) as usize);
     ehdr(&mut h, ET_EXEC, img.machine, p.addr.as_slice()[img.entry as usize], p.nphdr, shoff, shnum);
     let page = img.opts.page_size;
     if p.dy {
         let i = p.interp;
-        phdr(&mut h, dynamic.PT_INTERP, PF_R, i.offset, i.addr, i.size, i.size, 1);
+        phdr(&mut h, dynamic.PT_INTERP, PF_R, i.offset, i.addr, i.addr, i.size, i.size, 1);
     }
-    phdr(&mut h, PT_LOAD, PF_R, 0, img.opts.base_addr, p.seg0_end, p.seg0_end, page);
+    phdr(&mut h, PT_LOAD, PF_R, 0, img.opts.base_addr, seg_pa(&img.opts, img.opts.base_addr), p.seg0_end, p.seg0_end, page);
     let t = p.text;
-    phdr(&mut h, PT_LOAD, PF_R | PF_X, t.offset, t.addr, t.size, t.size, page);
-    if p.rw { phdr(&mut h, PT_LOAD, PF_R | PF_W, p.rw_off, p.rw_addr, p.rw_filesz, p.rw_memsz, page); }
+    phdr(&mut h, PT_LOAD, PF_R | PF_X, t.offset, t.addr, seg_pa(&img.opts, t.addr), t.size, t.size, page);
+    if p.rw { phdr(&mut h, PT_LOAD, PF_R | PF_W, p.rw_off, p.rw_addr, seg_pa(&img.opts, p.rw_addr), p.rw_filesz, p.rw_memsz, page); }
     if p.dy {
         let d = p.dynsec;
-        phdr(&mut h, dynamic.PT_DYNAMIC, PF_R | PF_W, d.offset, d.addr, d.size, d.size, 8);
+        phdr(&mut h, dynamic.PT_DYNAMIC, PF_R | PF_W, d.offset, d.addr, d.addr, d.size, d.size, 8);
     }
-    phdr(&mut h, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+    if img.opts.gnu_stack { phdr(&mut h, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0, 16); }
     return h;
 }

@@ -282,6 +282,9 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
     let mut buf = vec.Vec::<u8>.new();
     let mut entry_seen = false;
     let mut needed_seen = false;
+    let mut file_seen = false;
+    let mut phys_seen = false;
+    let mut gnu_stack_seen = false;
     let mut export_lo: u32 = 0;
     let mut ended = false;
     lo = 0;
@@ -454,11 +457,35 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
             }
             continue;
         }
+        if kw(ks, "phys_addr") {
+            if phys_seen || gnu_stack_seen || file_seen || needed_seen || nsym != 0 || entry_seen {
+                let _ = rd.fail("a `phys_addr` line repeated or out of order (it follows `comp_dir`, before `gnu_stack`, `file`, `needed`, symbols, and `entry`)");
+                return refuse(&rd);
+            }
+            phys_seen = true;
+            let (ok, v) = rd.num(0xffff_ffff_ffff_ffff);
+            if !ok || !rd.done() { return refuse(&rd); }
+            img.opts.has_phys_addr = true;
+            img.opts.phys_addr = v;
+            continue;
+        }
+        if kw(ks, "gnu_stack") {
+            if gnu_stack_seen || file_seen || needed_seen || nsym != 0 || entry_seen {
+                let _ = rd.fail("a `gnu_stack` line repeated or out of order (it follows `comp_dir` and optional `phys_addr`, before `file`, `needed`, symbols, and `entry`)");
+                return refuse(&rd);
+            }
+            gnu_stack_seen = true;
+            let (ok, v) = rd.flag();
+            if !ok || !rd.done() { return refuse(&rd); }
+            img.opts.gnu_stack = v;
+            continue;
+        }
         if kw(ks, "file") {
             if nsym != 0 || entry_seen || needed_seen {
                 let _ = rd.fail("a `file` line after a `needed` line, a symbol, or the `entry` line");
                 return refuse(&rd);
             }
+            file_seen = true;
             let mut dir = vec.Vec::<u8>.new();
             let mut name = vec.Vec::<u8>.new();
             if !rd.string(&mut dir) || !rd.string(&mut name) || !rd.done() { return refuse(&rd); }
@@ -656,6 +683,14 @@ pub fn write(img: &image.Image) -> vec.Vec<u8> {
     bytes.push_str(&mut out, "\ncomp_dir");
     push_name(&mut out, o.comp_dir.as_slice());
     out.push(10);
+    if o.has_phys_addr {
+        bytes.push_str(&mut out, "phys_addr");
+        push_dec(&mut out, o.phys_addr);
+        out.push(10);
+    }
+    if !o.gnu_stack {
+        bytes.push_str(&mut out, "gnu_stack 0\n");
+    }
     for f in 0..img.files() {
         bytes.push_str(&mut out, "file");
         push_name(&mut out, img.file_dir(f));

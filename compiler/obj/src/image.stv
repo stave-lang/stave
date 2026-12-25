@@ -41,7 +41,8 @@ pub const R_A64_BRANCH26: u8 = 3;
 pub const R_A64_ADR_PAGE21: u8 = 4;
 pub const R_A64_ADD_LO12: u8 = 5;
 pub const R_A64_LDST_LO12: u8 = 6;
-pub const N_RELOC_KINDS: u8 = 11;
+pub const R_A64_PREL32: u8 = 11;
+pub const N_RELOC_KINDS: u8 = 12;
 
 // The results of a definition.
 pub const DEF_OK: u8 = 0;
@@ -71,6 +72,9 @@ pub struct Options {
     pub symtab: bool,
     pub cu_name: vec.Vec<u8>,
     pub comp_dir: vec.Vec<u8>,
+    pub has_phys_addr: bool,
+    pub phys_addr: u64,
+    pub gnu_stack: bool,
 }
 
 impl Options {
@@ -93,6 +97,9 @@ impl Options {
             symtab: true,
             cu_name: cu,
             comp_dir: dir,
+            has_phys_addr: false,
+            phys_addr: 0,
+            gnu_stack: true,
         };
     }
 
@@ -219,7 +226,10 @@ pub struct Image {
     file_next: vec.Vec<u32>,
     // the shared libraries of `DT_NEEDED`, in order; none: a static image
     needed: ragged.Ragged<u8>,
-    // the symbol defined last: relocations and rows go to it
+    alias_sym: vec.Vec<u32>,
+    alias_base: vec.Vec<u32>,
+    alias_off: vec.Vec<u64>,
+    alias_slot: vec.Vec<u32>,
     open: u32,
 }
 
@@ -251,6 +261,10 @@ impl Image {
             file_heads: vec.Vec::<u32>.new(),
             file_next: vec.Vec::<u32>.new(),
             needed: ragged.Ragged::<u8>.new(),
+            alias_sym: vec.Vec::<u32>.new(),
+            alias_base: vec.Vec::<u32>.new(),
+            alias_off: vec.Vec::<u64>.new(),
+            alias_slot: col.filled(16, NONE),
             open: NONE,
         };
     }
@@ -492,6 +506,81 @@ impl Image {
 
     pub fn define_func(&mut self, id: u32, code: &[u8]) -> u8 {
         return self.define(id, S_FUNC, code, code.len() as u64, 1);
+    }
+
+    pub fn define_func_aligned(&mut self, id: u32, code: &[u8], alignment: u32) -> u8 {
+        if !is_pow2(alignment as u64) { return DEF_ALIGN; }
+        return self.define(id, S_FUNC, code, code.len() as u64, alignment);
+    }
+
+    pub fn alias_count(&self) -> usize {
+        return self.alias_sym.len();
+    }
+
+    pub fn alias_at(&self, a: usize) -> (u32, u32, u64) {
+        return (self.alias_sym[a], self.alias_base[a], self.alias_off[a]);
+    }
+
+    fn find_alias(&self, id: u32) -> u32 {
+        if self.alias_sym.len() == 0 { return NONE; }
+        let s = self.alias_slot.as_slice();
+        let mask = s.len() - 1;
+        let mut at = (id as usize) & mask;
+        while s[at] != NONE {
+            let idx = s[at] as usize;
+            if self.alias_sym[idx] == id { return s[at]; }
+            at = (at + 1) & mask;
+        }
+        return NONE;
+    }
+
+    pub fn is_alias(&self, id: usize) -> bool {
+        return self.find_alias(id as% u32) != NONE;
+    }
+
+    pub fn alias_base(&self, id: usize) -> u32 {
+        let idx = self.find_alias(id as% u32);
+        return if idx == NONE then NONE else self.alias_base[idx as usize];
+    }
+
+    pub fn alias_off(&self, id: usize) -> u64 {
+        let idx = self.find_alias(id as% u32);
+        return if idx == NONE then 0 else self.alias_off[idx as usize];
+    }
+
+    pub fn define_alias(&mut self, id: u32, base: u32, off: u64, size: u64) -> u8 {
+        if (id as usize) >= self.kind.len() || (base as usize) >= self.kind.len() { return DEF_UNKNOWN; }
+        if self.kind[id as usize] != S_UNDEF || self.find_alias(id) != NONE { return DEF_TWICE; }
+        let idx = col.ids(self.alias_sym.len());
+        self.alias_sym.push(id);
+        self.alias_base.push(base);
+        self.alias_off.push(off);
+        self.size.as_mut_slice()[id as usize] = size;
+        if self.alias_sym.len() * 2 > self.alias_slot.len() {
+            let cap = self.alias_slot.len() * 2;
+            let mut slots = col.filled(cap, NONE);
+            {
+                let s = slots.as_mut_slice();
+                let syms = self.alias_sym.as_slice();
+                for k in 0..syms.len() {
+                    let mut at = (syms[k] as usize) & (cap - 1);
+                    while s[at] != NONE {
+                        at = (at + 1) & (cap - 1);
+                    }
+                    s[at] = k as% u32;
+                }
+            }
+            self.alias_slot = slots;
+        } else {
+            let s = self.alias_slot.as_mut_slice();
+            let mask = s.len() - 1;
+            let mut at = (id as usize) & mask;
+            while s[at] != NONE {
+                at = (at + 1) & mask;
+            }
+            s[at] = idx;
+        }
+        return DEF_OK;
     }
 
     pub fn define_rodata(&mut self, id: u32, b: &[u8], alignment: u32) -> u8 {
