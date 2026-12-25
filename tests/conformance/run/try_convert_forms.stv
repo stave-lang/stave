@@ -1,0 +1,74 @@
+//~ STDOUT try_convert_forms.stdout
+//~ EXIT 0
+import std.convert;
+import std.io;
+
+struct Low { pub n: u32 }
+impl Copy for Low {}
+struct App { pub n: u32 }
+struct Two { pub n: u32 }
+impl convert.FromErr<Low> for App { fn from_err(e: Low) -> Self { return App.{ n: e.n + 100 }; } }
+impl convert.FromErr<App> for Two { fn from_err(e: App) -> Self { return Two.{ n: e.n + 1000 }; } }
+
+fn low(n: u32) -> Result<u32, Low> {
+    if n > 5 { return Result.Err(Low.{ n: n }); }
+    return Result.Ok(n);
+}
+
+fn code(r: &Result<u32, App>) -> u32 {
+    return match r { Result.Ok(v) => *v, Result.Err(e) => e.n };
+}
+
+fn checked(n: u32) -> Result<u32, App> ensures(code(&result) != 107) {
+    let v = low(n)?;
+    return Result.Ok(v);
+}
+
+fn gen<E: convert.FromErr<Low>>(n: u32) -> Result<u32, E> {
+    return Result.Ok(low(n)? + 1);
+}
+
+fn gen2<L, E: convert.FromErr<L>>(r: Result<u32, L>) -> Result<u32, E> {
+    return Result.Ok(r? + 1);
+}
+
+fn inner(n: u32) -> u8 {
+    let f = fn(k: u32) -> Result<u32, App> { return Result.Ok(low(k)? * 2); };
+    match f(n) {
+        Result.Ok(v) => { return v as% u8; }
+        Result.Err(e) => { return e.n as% u8; }
+    }
+}
+
+fn unit(n: u32) -> Result<(), App> {
+    let _ = low(n)?;
+    return Result.Ok(());
+}
+
+fn chain(n: u32) -> Result<u32, Two> {
+    unit(n)?;
+    return Result.Ok(checked(n)? + gen::<App>(n)?);
+}
+
+fn main() -> i32 {
+    match gen::<App>(7) {
+        Result.Ok(_) => { return 1; }
+        Result.Err(e) => { io.print(f"gen {e.n}\n"); }
+    }
+    match gen2::<Low, App>(low(8)) {
+        Result.Ok(_) => { return 2; }
+        Result.Err(e) => { io.print(f"gen2 {e.n}\n"); }
+    }
+    let a = inner(3);
+    let b = inner(6);
+    io.print(f"inner {a} {b}\n");
+    match chain(2) {
+        Result.Ok(v) => { io.print(f"chain {v}\n"); }
+        Result.Err(_) => { return 3; }
+    }
+    match chain(9) {
+        Result.Ok(_) => { return 4; }
+        Result.Err(e) => { io.print(f"chain err {e.n}\n"); }
+    }
+    return 0;
+}

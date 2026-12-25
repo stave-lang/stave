@@ -85,6 +85,7 @@ fn newlines(src: &[u8]) -> vec.Vec<bool> {
 pub struct Lines {
     first: vec.Vec<usize>,
     nl: vec.Vec<u32>,
+    gen: source.Gen,
 }
 
 impl Lines {
@@ -102,7 +103,7 @@ impl Lines {
     }
 
     pub fn of_needed(set: &source.SourceSet, ft: &FileTable, need: &[bool]) -> Lines {
-        let mut l = Lines.{ first: vec.Vec::<usize>.new(), nl: vec.Vec::<u32>.new() };
+        let mut l = Lines.{ first: vec.Vec::<usize>.new(), nl: vec.Vec::<u32>.new(), gen: set.gen.clone() };
         for f in 0..need.len() {
             l.first.push(l.nl.len());
             if !need[f] { continue; }
@@ -120,11 +121,12 @@ impl Lines {
         let mut first = vec.Vec::<usize>.with_capacity(2);
         first.push(0);
         first.push(nl.len());
-        return Lines.{ first: first, nl: nl };
+        return Lines.{ first: first, nl: nl, gen: source.Gen.none() };
     }
 
     // The 1-based (line, column) of a byte offset of file f.
-    pub fn line_col(&self, f: usize, off: u32) -> (u64, u64) {
+    pub fn line_col(&self, f: usize, at: u32) -> (u64, u64) {
+        let off = if self.gen.is_empty() then at else self.gen.origin(f as% u32, at);
         let lo = self.first.as_slice()[f];
         let hi = self.first.as_slice()[f + 1];
         let nl = &self.nl.as_slice()[lo..hi];
@@ -249,7 +251,7 @@ impl Parts {
         }
         d.expand(i, reg.shape_fix.get(shape), true, &mut self.fix_text);
         let elo = reg.edit_first.as_slice()[shape] as usize;
-        let ehi = reg.edit_first.as_slice()[shape + 1] as usize;
+        let ehi = if d.has_edits(i) then reg.edit_first.as_slice()[shape + 1] as usize else elo;
         for k in elo..ehi {
             buf.clear();
             d.expand(i, reg.edit_replacement.get(k), false, &mut buf);

@@ -3,6 +3,7 @@
 // Copy in the body's environment, at `e`.
 import ast;
 import consteval;
+import generated.node_kinds;
 import generated.terminals;
 import lex;
 import sigs;
@@ -16,6 +17,17 @@ const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
 impl tc_rows.Typeck {
+    pub fn failed_hint(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize, c: usize, h: u32) {
+        let mut n = consteval.child(tree, self.base, r, node_kinds.KIND_TYPE);
+        if n == NONE {
+            let rc = consteval.child(tree, self.base, r, node_kinds.KIND_RET_CLAUSE);
+            if rc != NONE { n = consteval.child(tree, self.base, rc as usize, node_kinds.KIND_TYPE); }
+        }
+        let list = consteval.kind(tree, c) == node_kinds.KIND_PRIMARY && consteval.tk(t, tree.tok.as_slice()[c]) == terminals.T_L_BRACKET;
+        let at = if n == NONE || !list then NONE else sg.cx.run.failed(n);
+        if at == NONE { self.set_err_hint(c, h); } else { self.set_hint(c, at); }
+    }
+
     pub fn repeat_ends(&mut self, sg: &mut sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast) {
         for i in 0..self.ends.reps.len() {
             let r = self.ends.reps.as_slice()[i] as usize;
@@ -25,8 +37,6 @@ impl tc_rows.Typeck {
             let (a, et) = self.repeat_copy(sg, r);
             if a == tc_traits.A_NO {
                 self.report(418, 0u8, e as% u32, et, NONE, NONE);
-            } else if a == tc_traits.A_WAIT {
-                self.stage0_only();
             }
         }
     }
@@ -45,7 +55,7 @@ impl tc_rows.Typeck {
         if traits.copy_by_form(tag) { return (tc_traits.A_YES, et); }
         if tag == types.TK_REF && tab.a_of(et) == 0 { return (tc_traits.A_YES, et); }
         let cp = self.tq.tr.lang.copy_tr;
-        if cp == NONE { return (tc_traits.A_WAIT, et); }
+        if cp == NONE { return (tc_traits.A_YES, et); }
         let env = self.tq.env_of(sg, self.sc);
         return (self.tq.holds_now(sg, env, et, cp), et);
     }

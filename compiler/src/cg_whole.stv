@@ -446,6 +446,19 @@ impl BodyRanges {
     pub fn kill(&mut self, o: u32, lo: u32, hi: u32) {
         self.dead.push(Dead.{ o: o, lo: lo, hi: hi });
     }
+
+    pub fn kill_count(&mut self, tree: &ast.Ast, t: &lex.Tokens, n: u32, base: usize, r: usize) {
+        let ks = tree.kids.row(r);
+        if ks.len() != 2 || t.kind.as_slice()[tree.tok_end.as_slice()[base + ks[0] as usize] as usize] != terminals.T_SEMI { return; }
+        let c = base + ks[1] as usize;
+        let (lo, hi) = (tree.tok.as_slice()[c], tree.tok_end.as_slice()[c]);
+        for p in lo..hi {
+            if t.kind.as_slice()[p as usize] == terminals.T_L_PAREN {
+                self.kill(owner_of(self, n, tree.tok.as_slice()[r]), lo, hi);
+                return;
+            }
+        }
+    }
 }
 
 // The node owning token tok of the body of fn node fnode: the innermost closure or `spawn`

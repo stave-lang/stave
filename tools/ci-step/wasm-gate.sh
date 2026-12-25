@@ -818,6 +818,18 @@ cp "$ROOT/tests/conformance/run/simd_half_lanes.stv" "$OUT/half/src/main.stv"
 "$S1" build "$OUT/half" --target wasm32+simd128 -o "$OUT/half-simd128.wasm"
 "$S1" build "$OUT/half" --release --target wasm32+simd128 -o "$OUT/half-simd128-rel.wasm"
 
+for vname in vec_shuffle vec_build vec_half_shuffle vec_half_build vec_narrow_sat_unsigned; do
+  mkdir -p "$OUT/$vname/src"
+  cat > "$OUT/$vname/stave.toml" <<EOF
+name = "wasm_$vname"
+kind = "bin"
+EOF
+  cp "$ROOT/tests/conformance/simd/$vname.stv" "$OUT/$vname/src/main.stv"
+  "$S1" build "$OUT/$vname" --target wasm32 -o "$OUT/$vname-dbg.wasm"
+  "$S1" build "$OUT/$vname" --target wasm32+simd128 -o "$OUT/$vname-simd128.wasm"
+  "$S1" build "$OUT/$vname" --release --target wasm32+simd128 -o "$OUT/$vname-simd128-rel.wasm"
+done
+
 # 5. f16/bf16 lane arithmetic is refused with a source position (the op's, else its fn's: the IR gives
 #    sites to calls and trapping ops only) and the fn it is written in, on every wasm32 build, also
 #    where simd128 would inline the op into its single use and where `--release` inlines its fn into
@@ -1300,7 +1312,15 @@ for (const rName of [
   passed++;
 }
 
-for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm', 'half-dbg.wasm', 'half-simd128.wasm', 'half-simd128-rel.wasm']) {
+for (const nName of [
+  'narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm',
+  'half-dbg.wasm', 'half-simd128.wasm', 'half-simd128-rel.wasm',
+  'vec_shuffle-dbg.wasm', 'vec_shuffle-simd128.wasm', 'vec_shuffle-simd128-rel.wasm',
+  'vec_build-dbg.wasm', 'vec_build-simd128.wasm', 'vec_build-simd128-rel.wasm',
+  'vec_half_shuffle-dbg.wasm', 'vec_half_shuffle-simd128.wasm', 'vec_half_shuffle-simd128-rel.wasm',
+  'vec_half_build-dbg.wasm', 'vec_half_build-simd128.wasm', 'vec_half_build-simd128-rel.wasm',
+  'vec_narrow_sat_unsigned-dbg.wasm', 'vec_narrow_sat_unsigned-simd128.wasm', 'vec_narrow_sat_unsigned-simd128-rel.wasm',
+]) {
   const nBytes = fs.readFileSync(`${dir}/${nName}`);
   assert.equal(hasSimd128InCode(nBytes), !nName.endsWith('-dbg.wasm'), `${nName}: 0xFD instructions iff simd128`);
   const nInst = new WebAssembly.Instance(loadWasm(nName), { env: {} });

@@ -203,7 +203,7 @@ fn groups(sg: &sigs.Sigs, ds: &decls.Decls, k: u8, c: u32, out: &mut vec.Vec<Gro
 fn step_span(s: &Src, k: u8, x: u32) -> (u32, u32, u32) {
     let tx = consteval.tk(s.t, x);
     if k == tc_facts.T_METHOD || k == tc_facts.T_STRUCT { return modules.tok_span(s.lx, s.set, s.t, x); }
-    if k == tc_facts.T_VARIANT && (tx == terminals.T_DOT_L_BRACE || tx == terminals.T_IDENT) { return modules.tok_span(s.lx, s.set, s.t, x); }
+    if k == tc_facts.T_VARIANT && tx != terminals.T_L_PAREN { return modules.tok_span(s.lx, s.set, s.t, diag_forget.before_turbofish(s.t, s.cut, x)); }
     return diag_forget.site_span(s.lx, s.set, s.t, s.cut, x);
 }
 

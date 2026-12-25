@@ -634,3 +634,275 @@ run_gather_trap_pow2.stv:10:18: error[E0700]: `vec.gather` on `u32x8` is not ava
 run_gather_trap_pow2.stv:20:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_trap_pow2.stv:20:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+=== conformance/simd/vec_build_wide.stv
+vec_build_wide.stv:304:5: error[E0704]: `main.build_i8x32` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:304:5: call needs `avx2`
+  vec_build_wide.stv:26:4: `main.build_i8x32` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_i8x32` through a `dispatch` function
+vec_build_wide.stv:305:5: error[E0704]: `main.build_u8x32` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:305:5: call needs `avx2`
+  vec_build_wide.stv:52:4: `main.build_u8x32` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_u8x32` through a `dispatch` function
+vec_build_wide.stv:306:5: error[E0704]: `main.build_i16x16` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:306:5: call needs `avx2`
+  vec_build_wide.stv:78:4: `main.build_i16x16` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_i16x16` through a `dispatch` function
+vec_build_wide.stv:307:5: error[E0704]: `main.build_u16x16` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:307:5: call needs `avx2`
+  vec_build_wide.stv:104:4: `main.build_u16x16` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_u16x16` through a `dispatch` function
+vec_build_wide.stv:308:5: error[E0704]: `main.build_i32x8` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:308:5: call needs `avx2`
+  vec_build_wide.stv:130:4: `main.build_i32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_i32x8` through a `dispatch` function
+vec_build_wide.stv:309:5: error[E0704]: `main.build_u32x8` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:309:5: call needs `avx2`
+  vec_build_wide.stv:156:4: `main.build_u32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_u32x8` through a `dispatch` function
+vec_build_wide.stv:310:5: error[E0704]: `main.build_i64x4` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:310:5: call needs `avx2`
+  vec_build_wide.stv:182:4: `main.build_i64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_i64x4` through a `dispatch` function
+vec_build_wide.stv:311:5: error[E0704]: `main.build_u64x4` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:311:5: call needs `avx2`
+  vec_build_wide.stv:208:4: `main.build_u64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_u64x4` through a `dispatch` function
+vec_build_wide.stv:312:5: error[E0704]: `main.build_f32x8` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:312:5: call needs `avx2`
+  vec_build_wide.stv:234:4: `main.build_f32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_f32x8` through a `dispatch` function
+vec_build_wide.stv:313:5: error[E0704]: `main.build_f64x4` needs `avx2`, which the caller does not have
+  vec_build_wide.stv:313:5: call needs `avx2`
+  vec_build_wide.stv:268:4: `main.build_f64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.build_f64x4` through a `dispatch` function
+=== conformance/simd/vec_narrow_sat_unsigned_wide.stv
+vec_narrow_sat_unsigned_wide.stv:76:5: error[E0704]: `main.sat_i16x16` needs `avx2`, which the caller does not have
+  vec_narrow_sat_unsigned_wide.stv:76:5: call needs `avx2`
+  vec_narrow_sat_unsigned_wide.stv:26:4: `main.sat_i16x16` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.sat_i16x16` through a `dispatch` function
+vec_narrow_sat_unsigned_wide.stv:77:5: error[E0704]: `main.sat_i32x8` needs `avx2`, which the caller does not have
+  vec_narrow_sat_unsigned_wide.stv:77:5: call needs `avx2`
+  vec_narrow_sat_unsigned_wide.stv:42:4: `main.sat_i32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.sat_i32x8` through a `dispatch` function
+vec_narrow_sat_unsigned_wide.stv:78:5: error[E0704]: `main.sat_i64x4` needs `avx2`, which the caller does not have
+  vec_narrow_sat_unsigned_wide.stv:78:5: call needs `avx2`
+  vec_narrow_sat_unsigned_wide.stv:58:4: `main.sat_i64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.sat_i64x4` through a `dispatch` function
+=== conformance/simd/vec_neg_effect.stv
+vec_neg_effect.stv:2:38: error[E1401]: `main.f` denies `unsafe`, but it has an `unsafe` block
+  vec_neg_effect.stv:2:38: `main.f` must not have `unsafe`
+  vec_neg_effect.stv:3:12: `main.f` has an `unsafe` block here
+  fix: remove `unsafe` from the deny clause, or remove what has it
+vec_neg_effect.stv:6:27: error[E1401]: `main.g` denies `unsafe`, but it has an `unsafe` block
+  vec_neg_effect.stv:6:27: `main.g` must not have `unsafe`
+  vec_neg_effect.stv:7:5: `main.g` has an `unsafe` block here
+  fix: remove `unsafe` from the deny clause, or remove what has it
+=== conformance/simd/vec_neg_strict.stv
+vec_neg_strict.stv:10:19: error[E0701]: `vec.zip_lo` on `u32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:10:19: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict.stv:11:20: error[E0701]: `vec.zip_lo` on `u64x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:11:20: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict.stv:12:20: error[E0701]: `vec.unzip_even` on `u64x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:12:20: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict.stv:13:20: error[E0701]: `vec.zip_lo` on `u8x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:13:20: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict.stv:14:21: error[E0701]: `vec.unzip_even` on `u32x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:14:21: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict.stv:15:21: error[E0701]: `vec.unzip_even` on `f32x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:15:21: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict.stv:19:23: error[E0701]: `vec.of` on `u32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:19:23: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.of` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.of`)
+vec_neg_strict.stv:20:19: error[E0701]: `vec.zip_hi` on `u64x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:20:19: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.zip_hi` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_hi`)
+vec_neg_strict.stv:21:19: error[E0701]: `vec.unzip_even` on `u16x8` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:21:19: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict.stv:22:19: error[E0701]: `vec.unzip_odd` on `u32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:22:19: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.unzip_odd` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_odd`)
+vec_neg_strict.stv:23:19: error[E0701]: `vec.narrow_sat_unsigned` on `i32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict.stv:23:19: class M operation
+  vec_neg_strict.stv:4:5: `strict` block here
+  fix: move `vec.narrow_sat_unsigned` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.narrow_sat_unsigned`)
+=== conformance/simd/vec_neg_strict_v3.stv
+vec_neg_strict_v3.stv:5:23: error[E0701]: `vec.of` on `u64x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:5:23: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.of` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.of`)
+vec_neg_strict_v3.stv:6:19: error[E0701]: `vec.zip_lo` on `u8x32` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:6:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict_v3.stv:7:19: error[E0701]: `vec.zip_lo` on `u32x8` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:7:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict_v3.stv:8:19: error[E0701]: `vec.zip_lo` on `u64x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:8:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict_v3.stv:9:19: error[E0701]: `vec.zip_lo` on `u32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:9:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+vec_neg_strict_v3.stv:10:19: error[E0701]: `vec.unzip_even` on `u32x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:10:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v3.stv:12:19: error[E0701]: `vec.unzip_even` on `u32x8` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:12:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v3.stv:13:19: error[E0701]: `vec.unzip_even` on `u64x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:13:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v3.stv:14:19: error[E0701]: `vec.zip_hi` on `u32x8` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v3.stv:14:19: class M operation
+  vec_neg_strict_v3.stv:4:5: `strict` block here
+  fix: move `vec.zip_hi` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_hi`)
+=== conformance/simd/vec_neg_strict_v4.stv
+vec_neg_strict_v4.stv:5:19: error[E0701]: `vec.unzip_even` on `u16x8` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v4.stv:5:19: class M operation
+  vec_neg_strict_v4.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v4.stv:7:19: error[E0701]: `vec.unzip_even` on `u16x32` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v4.stv:7:19: class M operation
+  vec_neg_strict_v4.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v4.stv:8:19: error[E0701]: `vec.unzip_even` on `u16x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v4.stv:8:19: class M operation
+  vec_neg_strict_v4.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v4.stv:9:19: error[E0701]: `vec.unzip_even` on `u32x2` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v4.stv:9:19: class M operation
+  vec_neg_strict_v4.stv:4:5: `strict` block here
+  fix: move `vec.unzip_even` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.unzip_even`)
+vec_neg_strict_v4.stv:10:19: error[E0701]: `vec.zip_lo` on `u32x4` is class M on this target, not allowed in `strict`
+  vec_neg_strict_v4.stv:10:19: class M operation
+  vec_neg_strict_v4.stv:4:5: `strict` block here
+  fix: move `vec.zip_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.zip_lo`)
+=== conformance/simd/vec_neg_types.stv
+vec_neg_types.stv:3:22: error[E0201]: `u32x4.of` takes 4 arguments, found 3
+  vec_neg_types.stv:3:22: wrong number of arguments
+  fix: pass exactly 4 arguments
+vec_neg_types.stv:4:22: error[E0201]: `u32x4.of` takes 4 arguments, found 5
+  vec_neg_types.stv:4:22: wrong number of arguments
+  fix: pass exactly 4 arguments
+vec_neg_types.stv:5:29: error[E0201]: mismatched types: expected `u32`, found `i32`
+  vec_neg_types.stv:5:29: this is `i32`
+  fix: convert explicitly: `x as% u32` (plain `as` from `i32` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit vec_neg_types.stv:5:29 (1 byte): "x as% u32"
+vec_neg_types.stv:6:26: error[E0201]: mismatched types: expected `u32`, found `{float}`
+  vec_neg_types.stv:6:26: this is `{float}`
+  fix: write a value of type `u32` here, or change what requires `u32`
+vec_neg_types.stv:7:25: error[E0203]: literal `256` is out of range for `u8`
+  vec_neg_types.stv:7:25: does not fit in `u8`
+  fix: write a value from 0 to 255, or use a wider type than `u8`
+vec_neg_types.stv:8:26: error[E0203]: literal `-2` is out of range for `u32`
+  vec_neg_types.stv:8:26: does not fit in `u32`
+  fix: write a value from 0 to 4294967295, or use a wider type than `u32`
+vec_neg_types.stv:9:24: error[E0201]: `u32x4.iota` takes 0 arguments, found 1
+  vec_neg_types.stv:9:24: wrong number of arguments
+  fix: pass exactly 0 arguments
+vec_neg_types.stv:10:23: error[E0201]: mismatched types: expected `u32x4`, found `i32x4`
+  vec_neg_types.stv:10:23: this is `i32x4`
+  fix: convert explicitly: `i as% u32x4` (plain `as` from `i32x4` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit vec_neg_types.stv:10:23 (1 byte): "i as% u32x4"
+vec_neg_types.stv:11:22: error[E0201]: `a.zip_hi` takes 1 arguments, found 0
+  vec_neg_types.stv:11:22: wrong number of arguments
+  fix: pass exactly 1 arguments
+vec_neg_types.stv:12:27: error[E0201]: mismatched types: expected `f32x4`, found `u32x4`
+  vec_neg_types.stv:12:27: this is `u32x4`
+  fix: convert explicitly: `a as~ f32x4` (plain `as` from `u32x4` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit vec_neg_types.stv:12:27 (1 byte): "a as~ f32x4"
+vec_neg_types.stv:13:16: error[E0208]: no method or field `narrow_sat_unsigned` on type `u32x4`
+  vec_neg_types.stv:13:16: `u32x4` has no `narrow_sat_unsigned`
+  fix: correct the spelling, or convert the value to a type that has `narrow_sat_unsigned` (`stave explain E0208`)
+vec_neg_types.stv:14:16: error[E0208]: no method or field `narrow_sat_unsigned` on type `f32x4`
+  vec_neg_types.stv:14:16: `f32x4` has no `narrow_sat_unsigned`
+  fix: correct the spelling, or convert the value to a type that has `narrow_sat_unsigned` (`stave explain E0208`)
+vec_neg_types.stv:15:36: error[E0201]: mismatched types: expected `i32x4`, found `u32x4`
+  vec_neg_types.stv:15:36: this is `u32x4`
+  fix: convert explicitly: `a as% i32x4` (plain `as` from `u32x4` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit vec_neg_types.stv:15:36 (1 byte): "a as% i32x4"
+vec_neg_types.stv:16:55: error[E0201]: mismatched types: expected `*const u32`, found `*const f32`
+  vec_neg_types.stv:16:55: this is `*const f32`
+  fix: convert explicitly: `g as *const u32` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit vec_neg_types.stv:16:55 (1 byte): "g as *const u32"
+vec_neg_types.stv:17:45: error[E0201]: mismatched types: expected `*mut u32`, found `*const f32`
+  vec_neg_types.stv:17:45: this is `*const f32`
+  fix: convert explicitly: `g as *mut u32` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit vec_neg_types.stv:17:45 (1 byte): "g as *mut u32"
+vec_neg_types.stv:18:23: error[E0208]: no method or field `of` on type `mask32x4`
+  vec_neg_types.stv:18:23: `mask32x4` has no `of`
+  fix: correct the spelling, or convert the value to a type that has `of` (`stave explain E0208`)
+vec_neg_types.stv:19:16: error[E0208]: no method or field `of` on type `u32x4`
+  vec_neg_types.stv:19:16: `u32x4` has no `of`
+  fix: correct the spelling, or convert the value to a type that has `of` (`stave explain E0208`)
+=== conformance/simd/vec_neg_unsafe.stv
+vec_neg_unsafe.stv:3:19: error[E0803]: unsafe operation outside `unsafe(..)`
+  vec_neg_unsafe.stv:3:19: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+vec_neg_unsafe.stv:4:7: error[E0803]: unsafe operation outside `unsafe(..)`
+  vec_neg_unsafe.stv:4:7: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+=== conformance/simd/vec_shuffle_wide.stv
+vec_shuffle_wide.stv:414:5: error[E0704]: `main.shuffle_i8x32` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:414:5: call needs `avx2`
+  vec_shuffle_wide.stv:42:4: `main.shuffle_i8x32` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_i8x32` through a `dispatch` function
+vec_shuffle_wide.stv:415:5: error[E0704]: `main.shuffle_u8x32` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:415:5: call needs `avx2`
+  vec_shuffle_wide.stv:79:4: `main.shuffle_u8x32` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_u8x32` through a `dispatch` function
+vec_shuffle_wide.stv:416:5: error[E0704]: `main.shuffle_i16x16` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:416:5: call needs `avx2`
+  vec_shuffle_wide.stv:116:4: `main.shuffle_i16x16` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_i16x16` through a `dispatch` function
+vec_shuffle_wide.stv:417:5: error[E0704]: `main.shuffle_u16x16` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:417:5: call needs `avx2`
+  vec_shuffle_wide.stv:153:4: `main.shuffle_u16x16` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_u16x16` through a `dispatch` function
+vec_shuffle_wide.stv:418:5: error[E0704]: `main.shuffle_i32x8` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:418:5: call needs `avx2`
+  vec_shuffle_wide.stv:190:4: `main.shuffle_i32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_i32x8` through a `dispatch` function
+vec_shuffle_wide.stv:419:5: error[E0704]: `main.shuffle_u32x8` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:419:5: call needs `avx2`
+  vec_shuffle_wide.stv:227:4: `main.shuffle_u32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_u32x8` through a `dispatch` function
+vec_shuffle_wide.stv:420:5: error[E0704]: `main.shuffle_i64x4` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:420:5: call needs `avx2`
+  vec_shuffle_wide.stv:264:4: `main.shuffle_i64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_i64x4` through a `dispatch` function
+vec_shuffle_wide.stv:421:5: error[E0704]: `main.shuffle_u64x4` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:421:5: call needs `avx2`
+  vec_shuffle_wide.stv:301:4: `main.shuffle_u64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_u64x4` through a `dispatch` function
+vec_shuffle_wide.stv:422:5: error[E0704]: `main.shuffle_f32x8` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:422:5: call needs `avx2`
+  vec_shuffle_wide.stv:338:4: `main.shuffle_f32x8` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_f32x8` through a `dispatch` function
+vec_shuffle_wide.stv:423:5: error[E0704]: `main.shuffle_f64x4` needs `avx2`, which the caller does not have
+  vec_shuffle_wide.stv:423:5: call needs `avx2`
+  vec_shuffle_wide.stv:375:4: `main.shuffle_f64x4` declares `needs(avx2)` here
+  fix: add `needs(avx2)` to the caller, or call `main.shuffle_f64x4` through a `dispatch` function

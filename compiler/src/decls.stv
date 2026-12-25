@@ -260,6 +260,16 @@ pub fn is_fieldless_enum(ds: &Decls, d: u32) -> bool {
     return true;
 }
 
+pub fn variant_count(ds: &Decls, d: u32) -> u32 {
+    let mut n: u32 = 0;
+    let mut j = search.lower_bound(ds.mem_key.as_slice(), search.pair(d, 0));
+    while j < ds.mem_key.len() && (ds.mem_key.as_slice()[j] >> 32) == (d as u64) {
+        if ds.kind.as_slice()[ds.mem_decl.as_slice()[j] as usize] == DK_VARIANT { n = n + 1; }
+        j = j + 1;
+    }
+    return n;
+}
+
 // The position of key in the sorted keys, or keys.len().
 fn find(keys: &[u64], key: u64) -> usize {
     let k = search.lower_bound(keys, key);

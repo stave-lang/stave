@@ -216,13 +216,13 @@ test fn literal_of_a_head_without_fields_is_no_value() {
 
 test fn literal_with_an_error_type_argument_is_closed() {
     let (d1, tc, ty1) = run("struct W<T> { t: T }\nfn main() {\n    let w = W::<(u32, Nope)>.{ t: (1u32, 1) };\n}\n");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) & tc_facts.O_LITERAL_ARG == 0, "error type arguments on a struct literal stay decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "error type arguments on a struct literal stay decided");
     debug.assert(d1.len() == 1 && d1.code.as_slice()[0] == 202 && decided(ty1.as_slice()), "E0202 on inner untyped int literal");
     let (d_sc, tc_sc, ty_sc) = run("struct W<T> { t: T }\nfn main() {\n    let w = W::<Nope>.{ t: 1 };\n}\n");
-    debug.assert(tc_sc.fx.open_reasons(tc_sc.last_pass.as_slice()) & tc_facts.O_LITERAL_ARG == 0, "direct scalar literal under error type arg stays decided");
+    debug.assert(!tc_sc.fx.any_open(tc_sc.last_pass.as_slice()), "direct scalar literal under error type arg stays decided");
     debug.assert(d_sc.len() == 0 && decided(ty_sc.as_slice()), "scalar literal coerces silently to error type");
     let (_, tc2) = check("struct W<T> { t: T }\nfn main() {\n    let w = W::<(u32, u8)>.{ t: (1u32, 1) };\n}\n");
-    debug.assert(tc2.fx.open_reasons(tc2.last_pass.as_slice()) & tc_facts.O_LITERAL_ARG == 0, "arguments without the error type: decided");
+    debug.assert(!tc2.fx.any_open(tc2.last_pass.as_slice()), "arguments without the error type: decided");
     let forms = [
         "enum E<T> {\n    R { a: T },\n}\nfn main() {\n    let e = E::<(u32, Nope)>.R.{ a: (1u32, 1) };\n}\n",
         "fn main() {\n    let w = Option::<(u32, Nope)>.Some((1u32, 1));\n}\n",
@@ -237,7 +237,7 @@ test fn literal_with_an_error_type_argument_is_closed() {
     ];
     for k in 0..forms.len() {
         let (_, tf, tyf) = run(forms[k]);
-        debug.assert(tf.fx.open_reasons(tf.last_pass.as_slice()) & tc_facts.O_LITERAL_ARG == 0, "a variant, a variant call, an alias, a context, mixed args: decided");
+        debug.assert(!tf.fx.any_open(tf.last_pass.as_slice()), "a variant, a variant call, an alias, a context, mixed args: decided");
         debug.assert(decided(tyf.as_slice()), "decided types across error-arg forms");
     }
     let (dm, _, tym) = run(forms[8]);
@@ -245,7 +245,7 @@ test fn literal_with_an_error_type_argument_is_closed() {
     let (de, _, tye) = run(forms[9]);
     debug.assert(de.len() == 1 && de.code.as_slice()[0] == 202 && decided(tye.as_slice()), "bare generic struct literal with unbound literal error is ERR, not UNK");
     let (_, tc3) = check("struct S { a: u32 }\nfn main() {\n    let w: Nope = S.{ a: 1 };\n}\n");
-    debug.assert(tc3.fx.open_reasons(tc3.last_pass.as_slice()) & tc_facts.O_LITERAL_ARG == 0, "a struct without params under the error type: decided");
+    debug.assert(!tc3.fx.any_open(tc3.last_pass.as_slice()), "a struct without params under the error type: decided");
 }
 
 test fn vector_fn_not_called_is_no_value() {
@@ -322,25 +322,6 @@ test fn built_type_past_the_height_limit() {
     let ms = m.as_slice();
     debug.assert(occurrences(ms, "type nested deeper than 1000 levels\n") == 2, "E0005 case `type` at each expression that builds a type past the limit");
     debug.assert(d.len() == 2, "the tallest type itself is accepted");
-}
-
-test fn held_field_past_the_height_limit_refuses_the_body() {
-    let mut src = vec.Vec::<u8>.new();
-    src.extend_from_slice(mem.str_bytes("struct W<T> {\n    pub v: T,\n}\nstruct S<T> {\n    pub f: W<W<T>>,\n}\ntype A0<T> = W<T>;\n"));
-    for i in 1..10u32 {
-        src.extend_from_slice(mem.str_bytes("type A"));
-        text.push_u32(&mut src, i);
-        src.extend_from_slice(mem.str_bytes("<T> = A"));
-        text.push_u32(&mut src, i - 1);
-        src.extend_from_slice(mem.str_bytes("<A"));
-        text.push_u32(&mut src, i - 1);
-        src.extend_from_slice(mem.str_bytes("<T>>;\n"));
-    }
-    // `S<K>` is 1000 high, its field 1001: stage0 sizes the held param before the body claims
-    // its refusals, so the field's refusal is an E0005 at `f`; this checker does not size values
-    src.extend_from_slice(mem.str_bytes("fn f(x: S<A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>>) -> u8 {\n    return 0;\n}\nfn main() {}\n"));
-    let (_, tc, _) = run(text.string_of(src.as_slice()).as_str());
-    debug.assert(tc.fx.op_d.len() > 0, "`f` refused");
 }
 
 test fn ensures_walks_a_borrowed_result_past_the_height_limit() {
@@ -912,47 +893,44 @@ test fn view_refused_loop_source() {
     debug.assert(d.start.as_slice()[0] == pos(src, "it { }"), "at the source");
 }
 
-// An impl matched at a level holding a view whose `Copy` bound fails on a part no impl the `view`
-// rule refuses decides (a struct without views): stage0's answer with views allowed is the same,
-// so the call is E0208, not open.
 test fn view_level_copy_bound_fails() {
     let (d, tc) = check("struct S<T: view> { v: T }\nimpl<T: Copy> S<T> {\n    fn m(&self) -> u32 { return 0; }\n}\nstruct NC { n: u32 }\nfn f(b: S<(&u32, NC)>) -> u32 {\n    return b.m();\n}\nfn main() {}\n");
     let m = test_kit.messages(&d);
-    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "no method or field `m` on type `S<(&u32, NC)>`\n") == 1, "E0208");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "`(&u32, NC)` does not implement `Copy`\n") == 1, "E0901 names the bound");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
-// The same bound behind a raw pointer: the level holds no view, the impl's argument does; E0208.
 test fn pointer_level_bound_fails() {
     let (d, tc) = check("struct S<T> { p: T }\nimpl<T: Copy> S<*const T> {\n    fn m(&self) -> u32 { return 0; }\n}\nstruct NC { n: u32 }\nfn f(s: S<*const (&u32, NC)>) -> u32 {\n    return s.m();\n}\nfn main() {}\n");
     let m = test_kit.messages(&d);
-    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "no method or field `m` on type `S<*const (&u32, NC)>`\n") == 1, "E0208");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "`(&u32, NC)` does not implement `Copy`\n") == 1, "E0901 names the bound");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
-// A bound another impl the `view` rule refuses may answer (stage0 asks it with views allowed
-// inside): the method call and a `for` source are open checks, with no row.
 const NESTED: &str = "trait Show {\n    fn show(&self) -> u32;\n}\nstruct B<U: view> { u: U }\nimpl<U> Show for B<U> {\n    fn show(&self) -> u32 { return 0; }\n}\nstruct S<T: view> { v: T }\nimpl<T: Show> S<T> {\n    fn m(&self) -> u32 { return 0; }\n    fn next(&mut self) -> Option<u32> { return Option.None; }\n}\n";
 
-test fn nested_view_bound_is_open() {
+test fn nested_view_bound_is_unsatisfied() {
     let mut src = string.String.from_str(NESTED);
     src.push_str("fn f(s: &S<B<&u32>>) -> u32 {\n    return s.m();\n}\nfn main() {}\n");
     let (d, tc) = check(src.as_str());
-    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == tc_facts.O_LOOKUP, "method call: open, no row");
+    let m = test_kit.messages(&d);
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "`B<&u32>` does not implement `Show`\n") == 1, "method call: E0901");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
-test fn nested_view_bound_loop_is_open() {
+test fn nested_view_bound_loop_is_no_source() {
     let mut src = string.String.from_str(NESTED);
     src.push_str("fn f(s: S<B<&u32>>) {\n    for x in s { }\n}\nfn main() {}\n");
     let (d, tc) = check(src.as_str());
-    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == tc_facts.O_LOOKUP, "`for` source: open, no row");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 219, "`for` source: E0219");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 // `self` bound to a param without `view` is typed as the impl's self type: `&P` is a view (its
 // E0414 is `flat_bounds`'s, the check decided), `P` of a struct without views is none.
 test fn self_binding_is_decided() {
     let (_, tc) = check("fn keep<T>(x: T) -> u32 { return 0; }\nstruct P { n: u32 }\nimpl P {\n    fn d(&self) -> u32 { return keep(self); }\n    fn e(self) -> u32 { return keep(self); }\n}\nfn main() {}\n");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 // An impl whose trait path names no trait (an unknown name, a struct, a trait given arguments it
@@ -988,6 +966,19 @@ test fn simd_operand_rules() {
     debug.assert(decided(ty.as_slice()), "every rejected form is of the error type, the accepted ones typed");
 }
 
+test fn splat_edits_keep_the_meaning_of_the_operand() {
+    let (d, _, _) = run("struct S { n: u64 }\nfn f(a: u32x4, b: f32x4, y: u64, r: &u64, s: S, xs: &[u64]) {\n    let c = y+%1 +% a;\n    let e = -1 + b;\n    let g = (1) + b;\n    let h = b + 0x10;\n    let i = 1 + 2 + b;\n    let j = r +% a;\n    let k = s.n +% a;\n    let l = xs[0 + 1] +% a;\n    let m = (y ^ 1) +% a;\n    let n = a +% ~y;\n}\nfn main() {}\n");
+    let m = test_kit.fixes(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 10, "one error per operand");
+    debug.assert(occurrences(ms, "`u32x4.splat((y+%1) as% u32)`") == 1, "an operator without spaces is wrapped");
+    debug.assert(occurrences(ms, "`f32x4.splat(-1.0)`") == 1, "a decimal literal becomes a float literal");
+    debug.assert(occurrences(ms, "write the operand with float literals (`1.0`), then broadcast it with `f32x4.splat(..)`") == 3, "any other integer literal has no edit");
+    debug.assert(occurrences(ms, "`u32x4.splat((*r) as% u32)`") == 1 || occurrences(ms, "`u32x4.splat(*r as% u32)`") == 1, "a reference is read");
+    debug.assert(occurrences(ms, "`u32x4.splat(s.n as% u32)`") == 1 && occurrences(ms, "`u32x4.splat(xs[0 + 1] as% u32)`") == 1 && occurrences(ms, "`u32x4.splat((y ^ 1) as% u32)`") == 1, "a path, an index and parentheses stand as they are");
+    debug.assert(occurrences(ms, "`u32x4.splat((~y) as% u32)`") == 1, "a unary operator is wrapped");
+}
+
 test fn generic_vector_spellings() {
     let (d, _) = check("struct P { a: u32 }\nfn a(x: vec<u32, 4>, m: mask<32, 4>) {}\nfn b<T, const M: usize>(x: vec<T, 4>, y: vec<u32, M>, z: mask<32, 3>) {}\nfn c(x: vec<P, 4>, y: vec<bool, 2>) {}\nfn d(v: u32x4) {\n    let w: vec<u32, 4> = v;\n}\nfn main() {}\n");
     let m = test_kit.messages(&d);
@@ -1005,10 +996,13 @@ test fn generic_vector_spellings() {
 
 test fn permute_not_called_decides_no_index() {
     let (d, tc) = check("fn f(a: u32x4) {\n    let x = a.permute::<[9, 1, 2, 3]>;\n    let y = a.permute::<[0, 1]>;\n}\nfn main() {}\n");
+    let mut n = 0u32;
     for k in 0..tc.dg.len() {
         let c = tc.dg.code.as_slice()[k];
-        debug.assert(c != 608 && c != 201, "a `permute` not followed by `(` is no call: its indices are not checked");
+        debug.assert(c != 608, "a `permute` not followed by `(` is no call: its indices are not checked");
+        if c == 201 { n = n + 1; }
     }
+    debug.assert(n == 2, "each is E0201, no value");
     for i in 0..d.len() {
         debug.assert(d.code.as_slice()[i] != 608, "no E0608 without a call");
     }
@@ -1216,7 +1210,7 @@ test fn align_to_argument_with_its_own_error() {
     let ms = m.as_slice();
     debug.assert(!test_kit.has(ms, "is not an integer literal or a braced const-expr"), "an argument that is a literal or a const-expr is not told it is none");
     debug.assert(!test_kit.has(ms, "no method or field"), "the method exists: the argument's own error stands alone");
-    debug.assert(test_kit.has(ms, "const-expr contains a non-const item\n"), "a const generic parameter inside braces is the const-expr's error");
+    debug.assert(test_kit.has(ms, "const-expr computes with the const parameter `A`\n"), "a const generic parameter inside braces is the const-expr's error");
     debug.assert(d.len() == 4, "one error per call, each the argument's own");
 }
 
@@ -1307,7 +1301,7 @@ test fn aligned_access_slices() {
         if d.code.as_slice()[i] == 606 { n606 = n606 + 1; }
     }
     debug.assert(n606 == 4, "E0606 at the slice argument only");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 const SHAPES: &str = "pub struct P {\n    pub a: u32,\n    b: u32,\n}\npub enum E {\n    V { x: u32 },\n}\npub fn own(p: &P) -> u32 {\n    return p.b;\n}\n";
@@ -1319,7 +1313,7 @@ test fn private_fields_columns_literals() {
     debug.assert(occurrences(ms, "`b` is private to module `shapes`\n") == 2, "a field step and a literal's first naming of the field");
     debug.assert(occurrences(ms, "column `b` is private to module `shapes`: its field of the row struct is not `pub`\n") == 1, "a column");
     debug.assert(d.len() == 4, "and E0105 at the field named again; none in the struct's module, none for a variant's field");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 test fn error_step_ends_private_field_reports() {
@@ -1336,7 +1330,7 @@ test fn for_two_nexts_ambiguous() {
     debug.assert(occurrences(ms, "`for` over `It` is ambiguous: both `main.Next` and `main.Back` supply `next`\n") == 2, "two impls, by value and through `&mut`");
     debug.assert(occurrences(ms, "`for` over `T` is ambiguous: both `main.Odd` and `main.Next` supply `next`\n") == 1, "the second of the iterator shape");
     debug.assert(d.len() == 4, "one E0908 per loop");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 test fn literal_missing_fields_and_generic_columns() {
@@ -1349,7 +1343,7 @@ test fn literal_missing_fields_and_generic_columns() {
     debug.assert(occurrences(ms, "missing field `x` in a literal of `E`\n") == 1, "a record variant: its enum");
     debug.assert(occurrences(ms, "`Soa<T>` has no column `x`: its columns are the fields of its row struct\n") == 1, "a generic row type has no fields");
     debug.assert(d.len() == 8, "and E0105 at the field named again");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 // E0911 `size` once per type at its first value (a param before its uses), `overflow` naming the
@@ -1362,25 +1356,25 @@ test fn sizes_e0911_values_reported() {
     debug.assert(occurrences(ms, "in `main.ov`, the size of type `[[u8; 4611686018427387904]; 8]` does not fit in 64 bits\n") == 1, "overflow");
     debug.assert(occurrences(ms, "a value of type `[u8; 300000001]` takes 300000001 bytes, more than 268,435,456\n") == 1, "size of a returned fill");
     debug.assert(d.len() == 3, "nothing else");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
 // Values within the limit: a frame sum the forms keep under the limit at most is decided, one past
 // it at least and exactly counted is `frame`; one a method call's values may pass is open.
 test fn sizes_e0911_frame_bound_open() {
     let (d, tc) = check("fn f() -> u8 {\n    let a = [1u8; 100000000];\n    return a[0];\n}\nfn main() {}\n");
-    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "under: decided, no row");
+    debug.assert(d.len() == 0 && !tc.fx.any_open(tc.last_pass.as_slice()), "under: decided, no row");
     let (d2, tc2) = check("fn f() -> u8 {\n    let a = [1u8; 200000000];\n    let b = [2u8; 200000000];\n    return 0u8;\n}\nfn main() {}\n");
     let m = test_kit.messages(&d2);
     debug.assert(d2.len() == 1 && occurrences(m.as_slice(), "the values `main.f` holds take 8000000") == 1, "over: frame");
-    debug.assert(tc2.fx.open_reasons(tc2.last_pass.as_slice()) == 0, "over: decided");
+    debug.assert(!tc2.fx.any_open(tc2.last_pass.as_slice()), "over: decided");
     let (d3, tc3) = check("fn g(x: [u8; 200000000]) -> u8 {\n    return 0u8;\n}\nfn f() -> u8 {\n    let a = [1u8; 200000000];\n    let b = g(a);\n    return b;\n}\nfn main() {}\n");
-    debug.assert(d3.len() == 0 && tc3.fx.open_reasons(tc3.last_pass.as_slice()) == 0, "a direct call: counted, under the limit");
+    debug.assert(d3.len() == 0 && !tc3.fx.any_open(tc3.last_pass.as_slice()), "a direct call: counted, under the limit");
     // a local read in place (`c`, `a` at the head of `a[0]`) takes no slot
     let (d4, tc4) = check("fn h(c: bool) -> u8 {\n    let a = if c then [1u8; 140928615] else [2u8; 140928615];\n    return a[0];\n}\nfn main() {}\n");
     let m4 = test_kit.messages(&d4);
     debug.assert(d4.len() == 1 && occurrences(m4.as_slice(), "the values `main.h` holds take 704643103 bytes together") == 1, "places: exact frame");
-    debug.assert(tc4.fx.open_reasons(tc4.last_pass.as_slice()) == 0, "places: decided");
+    debug.assert(!tc4.fx.any_open(tc4.last_pass.as_slice()), "places: decided");
 }
 
 // The `frame_values` shapes stage0 decides by per-call values and dereference places: a direct
@@ -1393,32 +1387,32 @@ test fn sizes_e0911_frame_calls() {
     debug.assert(occurrences(m.as_slice(), "the values `main.fn_value_args` holds take 800000044 bytes together") == 1, "two fn-value calls");
     debug.assert(occurrences(m.as_slice(), "the values `main.assign_deref` holds take 720000026 bytes together") == 1, "assigned dereferences");
     debug.assert(d.len() == 2, "one call under the limit");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "calls: decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "calls: decided");
     let (d2, tc2) = check("fn in_place(p: &[u8; 300000000]) -> u8 {\n    let r = &*p;\n    return (*p)[0] + p[1] + r[2] + (*p)[3];\n}\nfn let_deref(p: &[u8; 250000000]) -> u8 {\n    let a = *p;\n    return a[0];\n}\nfn match16(k: u8) -> u8 {\n    let a = [1u8; 40000000];\n    let b = [2u8; 40000000];\n    let x = match k { 0u8 => a, 1u8 => b, 2u8 => a, 3u8 => b, 4u8 => a, 5u8 => b, 6u8 => a, 7u8 => b, 8u8 => a, 9u8 => b, 10u8 => a, 11u8 => b, 12u8 => a, 13u8 => b, 14u8 => a, _ => b };\n    return x[39999999];\n}\nfn main() {}\n");
-    debug.assert(d2.len() == 0 && tc2.fx.open_reasons(tc2.last_pass.as_slice()) == 0, "in place: decided, no row");
+    debug.assert(d2.len() == 0 && !tc2.fx.any_open(tc2.last_pass.as_slice()), "in place: decided, no row");
     // a call inside a chain (closure result): frame reported, decided
     let (d3, tc3) = check("fn closure_results() -> u8 {\n    let mk = fn() -> [u8; 250000000] { return [1u8; 250000000]; };\n    return mk()[0] + mk()[1] + mk()[2];\n}\nfn main() {}\n");
     let m3 = test_kit.messages(&d3);
     debug.assert(d3.len() == 1 && occurrences(m3.as_slice(), "the values `main.closure_results` holds take 1000000070 bytes together") == 1, "closure results");
-    debug.assert(tc3.fx.open_reasons(tc3.last_pass.as_slice()) == 0, "closure results: decided");
+    debug.assert(!tc3.fx.any_open(tc3.last_pass.as_slice()), "closure results: decided");
     // a user operator passes its operands and result through temps: frame reported, decided
     let (d4, tc4, _) = run_with("struct B { v: [u8; 150000000] }\nimpl Copy for B {}\nimpl Add for B {\n    fn add(self, rhs: Self) -> Self {\n        return rhs;\n    }\n}\nfn f(x: B, y: B) -> u8 {\n    let z = x + y;\n    return 0u8;\n}\nfn main() {}\n", CORE_OPS);
     let m4 = test_kit.messages(&d4);
     debug.assert(d4.len() == 1 && occurrences(m4.as_slice(), "the values `main.f` holds take 1050000002 bytes together") == 1, "user operator");
-    debug.assert(tc4.fx.open_reasons(tc4.last_pass.as_slice()) == 0, "user operator: decided");
+    debug.assert(!tc4.fx.any_open(tc4.last_pass.as_slice()), "user operator: decided");
     // a by-value `self` through a reference: receiver temp on each call, decided
     let (d5, tc5, _) = run_with("struct Big { v: [u8; 250000000] }\nimpl Copy for Big {}\nimpl Big {\n    fn get(self) -> u8 {\n        return 0u8;\n    }\n}\nfn f(p: &Big) -> u8 {\n    return p.get() +% p.get() +% p.get();\n}\nfn main() {}\n", CORE_OPS);
     let m5 = test_kit.messages(&d5);
     debug.assert(d5.len() == 1 && occurrences(m5.as_slice(), "the values `main.f` holds take 750000013 bytes together") == 1, "by-value self through a reference");
-    debug.assert(tc5.fx.open_reasons(tc5.last_pass.as_slice()) == 0, "by-value self: decided");
+    debug.assert(!tc5.fx.any_open(tc5.last_pass.as_slice()), "by-value self: decided");
     // a parenthesized local at a chain's head is read in place (stage0: 660000034 bytes, under)
     let (d6, tc6) = check("fn paren_head() -> u8 {\n    let a = [[1u8; 110000000]; 2];\n    let b = (a)[0];\n    return b[1];\n}\nfn main() {}\n");
-    debug.assert(d6.len() == 0 && tc6.fx.open_reasons(tc6.last_pass.as_slice()) == 0, "parenthesized place: decided, no row");
+    debug.assert(d6.len() == 0 && !tc6.fx.any_open(tc6.last_pass.as_slice()), "parenthesized place: decided, no row");
     // a by-value `self` through a reference held in a field: receiver temp on each call, decided
     let (d7, tc7, _) = run_with("struct Big { v: [u8; 250000000] }\nimpl Copy for Big {}\nimpl Big {\n    fn get(self) -> u8 {\n        return 0u8;\n    }\n}\nview struct H { r: &Big }\nfn f(h: H) -> u8 {\n    return h.r.get() +% h.r.get() +% h.r.get();\n}\nfn main() {}\n", CORE_OPS);
     let m7 = test_kit.messages(&d7);
     debug.assert(d7.len() == 1 && occurrences(m7.as_slice(), "the values `main.f` holds take 750000013 bytes together") == 1, "by-value self through a field's reference");
-    debug.assert(tc7.fx.open_reasons(tc7.last_pass.as_slice()) == 0, "field reference self: decided");
+    debug.assert(!tc7.fx.any_open(tc7.last_pass.as_slice()), "field reference self: decided");
     // `bool.select`, `&self` (pointer temp only), `self` body slot, and near-limit types
     let (d8, tc8, _) = run_with("struct Big { v: [u8; 250000000] }\nimpl Copy for Big {}\nimpl Big {\n    fn by_ref(&self) -> u8 {\n        return self.v[0];\n    }\n    fn by_val(self) -> u8 {\n        return self.v[0];\n    }\n}\nfn selects(c: bool, p: &[u8; 250000000]) -> u8 {\n    return c.select(*p, [1u8; 250000000])[0];\n}\nfn ref_only(p: &Big) -> u8 {\n    return p.by_ref() +% p.by_ref() +% p.by_ref();\n}\nfn near_ok() -> u8 {\n    let a = [0u8; 268435456];\n    return a[0];\n}\nfn frame_ok() -> u8 {\n    let a = [0u8; 117440507];\n    let b = [0u8; 117440507];\n    let c = [0u8; 117440507];\n    return 0u8;\n}\nfn main() {}\n", CORE_OPS);
     let m8 = test_kit.messages(&d8);
@@ -1427,7 +1421,7 @@ test fn sizes_e0911_frame_calls() {
     debug.assert(!test_kit.has(m8.as_slice(), "main.ref_only"), "&self does not count pointee as temp");
     debug.assert(!test_kit.has(m8.as_slice(), "main.near_ok"), "exact 2^28 value stays under limit");
     debug.assert(!test_kit.has(m8.as_slice(), "main.frame_ok"), "near-limit frame stays under limit");
-    debug.assert(d8.len() == 2 && tc8.fx.open_reasons(tc8.last_pass.as_slice()) == 0, "selects + by_val decided");
+    debug.assert(d8.len() == 2 && !tc8.fx.any_open(tc8.last_pass.as_slice()), "selects + by_val decided");
 }
 
 // A call with another number of arguments than its callee takes is E0201 `arity`, of the error
@@ -1555,18 +1549,16 @@ test fn for_two_bound_instances_ambiguous() {
     debug.assert(occurrences(ms, "`for` over `T` is ambiguous: both `main.Nx<u8>` and `main.Nx<u16>` supply `next`\n") == 2, "two instances, by value and through `&mut`");
     debug.assert(occurrences(ms, "`for` over `T` is ambiguous: both `main.GNext` and `main.Next` supply `next`\n") == 1, "one of the loop's shape");
     debug.assert(d.len() == 3, "none where both bounds are one instance");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
-// Two bounds of one trait supplying a method without `self` through `T.mk`: open (`O_LOOKUP`).
-test fn bound_static_two_instances_is_open() {
+test fn bound_static_two_instances_ambiguous() {
     let (d, tc) = check("trait Mk<X> {\n    fn mk() -> u32;\n}\nfn f<T: Mk<u8> + Mk<u16>>() -> u32 {\n    return T.mk();\n}\nfn main() {}\n");
-    debug.assert(d.len() == 0 && (tc.fx.open_reasons(tc.last_pass.as_slice()) & tc_facts.O_LOOKUP) != 0, "bound static pair: open");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 908, "bound static pair: E0908");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "decided");
 }
 
-// A literal group fixed to the error type from a broken return type does not mark the body
-// `B_ERROR`, whereas assigning to an error-typed field does.
-test fn literal_group_fixed_to_error_does_not_mark_body_error() {
+test fn error_return_type_and_error_field_mark_the_body() {
     let (_, tc) = check("struct S {\n    pub v: u32,\n}\nfn r() -> Nope {\n    return 0;\n}\nfn f(q: &mut S) {\n    q.nofield = 1;\n}\nfn main() {}\n");
     let mut b_r = false;
     let mut b_f = false;
@@ -1577,7 +1569,7 @@ test fn literal_group_fixed_to_error_does_not_mark_body_error() {
         if seen == 1 { b_r = err; } else if seen == 2 { b_f = err; }
         seen = seen + 1;
     }
-    debug.assert(seen == 4 && !b_r && b_f, "return 0 into Nope stays ok; field error marks f");
+    debug.assert(seen == 4 && b_r && b_f, "a return into an unknown type and an unknown field both mark the body");
 }
 
 // A body whose written type exceeds the type depth limit marks the body `B_ERROR`.
@@ -1607,7 +1599,7 @@ test fn body_written_type_over_depth_marks_body_error() {
 
 test fn overlapping_trait_impls_decide_lookup_without_ambiguity() {
     let (d, tc, ty) = run("trait TA {\n    fn m(&self) -> u32;\n}\nimpl<T> TA for T {\n    fn m(&self) -> u32 {\n        return 1;\n    }\n}\nstruct L {\n    n: u32,\n}\nimpl TA for L {\n    fn m(&self) -> u32 {\n        return 2;\n    }\n}\ntrait Other {\n    fn m(&self) -> u32;\n}\nimpl Other for L {\n    fn m(&self) -> u32 {\n        return 3;\n    }\n}\nstruct K {\n    n: u32,\n}\nimpl TA for K {\n    fn m(&self) -> u32 {\n        return 4;\n    }\n}\nfn main() {\n    let k = K.{ n: 1 };\n    let a: u32 = k.m();\n    let b: u32 = K.m(&k);\n    let l = L.{ n: 1 };\n    let c: u32 = l.m();\n}\n");
-    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) & tc_facts.O_LOOKUP == 0, "overlapping impls keep lookup closed");
+    debug.assert(!tc.fx.any_open(tc.last_pass.as_slice()), "overlapping impls keep lookup closed");
     debug.assert(decided(ty.as_slice()), "every expression typed");
     let mut e908: usize = 0;
     for i in 0..d.len() {

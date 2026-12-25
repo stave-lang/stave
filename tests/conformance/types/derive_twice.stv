@@ -1,0 +1,12 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.hash;
+
+struct P { a: u32 }
+impl cmp.Eq for P {}
+impl cmp.Eq for P {} //~ ERROR E0903
+
+struct Q { a: u32 }
+impl hash.Hash for Q {} impl hash.Hash for Q { fn hash(&self, h: &mut hash.Hasher) {} } //~ ERROR E0903
+
+fn main() {}

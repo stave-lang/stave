@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+enum Plain { A, B, C }
+struct Held { e: Plain }
+
+fn field(s: &Held) -> u8 { return s.e as u8; }
+
+fn twice(e: Plain) -> (u8, Plain) {
+    let n = e as u8;
+    return (n, e);
+}
+
+fn moved(e: Plain) -> u8 {
+    let f = e;
+    return e as u8; //~ ERROR E0502
+}
+
+fn lent(e: Plain) -> u8 {
+    let mut x = e;
+    let r = &mut x;
+    let y = x as u8; //~ ERROR E0501
+    *r = Plain.B;
+    return y;
+}
+
+fn unset() -> u8 {
+    let x: Plain;
+    return x as u8; //~ ERROR E0502
+}
+
+fn main() {}

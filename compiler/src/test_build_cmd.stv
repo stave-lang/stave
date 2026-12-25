@@ -308,13 +308,11 @@ test fn builds_for_aarch64_and_refuses_sve_non_x86_lib_invalid_default_out_and_e
     let ffi_c = run_pkg("app", false, "", ffi_src, false, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(ffi_c.code == fmt_cmd.EXIT_OK, "extern C check succeeds");
 
-    // a const reaching a type alias whose array length fails without a diagnostic is an error
-    // stage1 reports no diagnostic for yet.
     let gap_src = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
-    debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stave: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
+    debug.assert(gap_c.code == fmt_cmd.EXIT_USER && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "takes 1 generic arguments, found 2"), "check of a const that reaches a bad alias lowers nothing");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
-    debug.assert(gap_b.code == fmt_cmd.EXIT_USAGE && !gap_b.has_elf && test_kit.has(gap_b.err.as_slice(), "`typeck` is not implemented yet"), "build of an undiagnosed body error refuses with exit 2");
+    debug.assert(gap_b.code == fmt_cmd.EXIT_USER && !gap_b.has_elf && test_kit.has(gap_b.err.as_slice(), "takes 1 generic arguments, found 2"), "build of a const that reaches a bad alias writes nothing");
 }
 
 test fn signature_bounds_report_or_refuse() {
@@ -434,7 +432,7 @@ test fn release_roots_status_precedence_and_dump_errors() {
     m.refuse(mir.S_UNSUPPORTED, mir.U_NESTED);
     let _ = m.begin(2, mir.NONE, mir.NONE, 2);
     m.refuse(mir.S_INTERNAL, mir.I_TEMP);
-    let (ib, ub, qb) = build_cmd.mir_scan(&m);
+    let (ib, ub, qb) = build_cmd.mir_scan(&m, false);
     debug.assert(ib == 2 && ub == 1 && qb == 0, "mir_scan finds internal, unsupported, and unknown bodies");
     let mut mk = mir.new(3);
     let _ = mk.begin(0, mir.NONE, mir.NONE, 0);
@@ -443,8 +441,18 @@ test fn release_roots_status_precedence_and_dump_errors() {
     mk.refuse(mir.S_UNKNOWN, mir.Q_TYPE);
     let _ = mk.begin(2, mir.NONE, mir.NONE, 2);
     mk.refuse(mir.S_UNKNOWN, mir.Q_NOT_CHECKED);
-    let (_, _, kb) = build_cmd.mir_scan(&mk);
+    let (_, _, kb) = build_cmd.mir_scan(&mk, false);
     debug.assert(kb == 1, "mir_scan: the first body the checker left a gap in comes before the builder's");
+    let mut deep = mir.new(2);
+    let _ = deep.begin(0, mir.NONE, mir.NONE, 0);
+    deep.refuse(mir.S_UNKNOWN, mir.Q_KIND);
+    let (_, _, d0) = build_cmd.mir_scan(&deep, false);
+    let (_, _, d1) = build_cmd.mir_scan(&deep, true);
+    debug.assert(d0 == 0 && d1 == mir.NONE, "a body with a type of unknown kind is no gap when the error of such a type is reported");
+    let _ = deep.begin(1, mir.NONE, mir.NONE, 1);
+    deep.refuse(mir.S_UNKNOWN, mir.Q_TYPE);
+    let (_, _, d2) = build_cmd.mir_scan(&deep, true);
+    debug.assert(d2 == 1, "a body unknown for another reason stays a gap");
     debug.assert(text.eq_str(mem.str_bytes(build_cmd.unknown_stage("not-checked")), "typeck") && text.eq_str(mem.str_bytes(build_cmd.unknown_stage("type")), "typeck") && text.eq_str(mem.str_bytes(build_cmd.unknown_stage("kind")), "typeck"), "a checker gap names `typeck`");
     debug.assert(text.eq_str(mem.str_bytes(build_cmd.unknown_stage("match")), "mir") && text.eq_str(mem.str_bytes(build_cmd.unknown_stage("for")), "mir"), "a builder gap names `mir`");
 
@@ -546,9 +554,7 @@ fn run_root_in(rel: &str, is_build: bool, effects: bool, report: u8) -> build_cm
 test fn recursion_error_never_accepted() {
     for k in 0u32..2u32 {
         let r = run_pkg("app", false, "", CYCLE_UNMARKED, k == 1u32, false, "x86_64-linux", Option.None, 0, false);
-        let worded = r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E1402");
-        let refused = r.code == fmt_cmd.EXIT_USAGE && test_kit.has(r.err.as_slice(), "`recursion` is not implemented yet");
-        debug.assert(worded || refused, "stage0 stops at a recursion error: worded (exit 1) or refused (exit 2), never accepted");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E1402"), "E1402, exit 1");
         debug.assert(!r.has_elf && !test_kit.has(r.err.as_slice(), "E1401"), "no effect code and no executable after a recursion error");
     }
 }
@@ -649,21 +655,6 @@ test fn ir_emit_refuses_as_build_and_prints_nothing() {
 }
 
 test fn check_refuses_the_gaps_build_refuses() {
-    // a const whose failure stems from an unworded type alias keeps the initializer bad without a
-    // diagnostic on the alias: check refuses as build does
-    let mut unworded_src = string.String.from_str(ALIAS_HEAD);
-    unworded_src.push_str("const K: usize = size_of::<A>();\n");
-    unworded_src.push_str(MAIN_ZERO);
-    let src = unworded_src.as_str();
-    let mut cli = build_cmd.Cli.defaults(false);
-    cli.root = string.String.from_str("app");
-    let plain = run_cli("app", false, "", "", src, &cli);
-    let sp = fmt_cmd.refused_stage(plain.err.as_slice());
-    debug.assert(plain.code == fmt_cmd.EXIT_USAGE && sp.is_some() && text.eq_str(sp.unwrap().as_bytes(), "typeck"), "check refuses as build does: never exit 0");
-    cli.conformance = true;
-    let conf = run_cli("app", false, "", "", src, &cli);
-    let st = fmt_cmd.refused_stage(conf.err.as_slice());
-    debug.assert(conf.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), "the runner's check refuses: needs typeck");
     let empty_u8: [u8; 0] = [];
     let none = build_cmd.Short.new();
     let mut eb = vec.Vec::<u8>.new();
@@ -674,13 +665,10 @@ test fn check_refuses_the_gaps_build_refuses() {
     debug.assert(build_cmd.resolve_status(false, false, "", true, false, true, true, false, false, false, true, "", "match", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
 }
 
-// A const or static whose flag may stand for an alias's error stage1 does not word (a layout
-// query with the wrong number of type arguments in an array length): its own worded error, at its
-// type, its name, or in its value, words only itself, so the runner's check refuses.
 const ALIAS_HEAD: &str = "type A = [u8; size_of::<u32, u32>()];\n";
 const MAIN_ZERO: &str = "fn main() -> i32 {\n    return 0;\n}\n";
 
-test fn a_const_reaching_a_failed_declaration_is_a_gap() {
+test fn a_const_reaching_a_failed_declaration_has_the_error_of_the_declaration() {
     let tails = [
         "static K: (usize, &u32) = (size_of::<A>(), &1u32);\n",
         "static K: usize = size_of::<A>() + nope;\n",
@@ -696,8 +684,7 @@ test fn a_const_reaching_a_failed_declaration_is_a_gap() {
         src.push_str(tails[k]);
         src.push_str(MAIN_ZERO);
         let w = run_cli("app", false, "", "", src.as_str(), &cli);
-        let st = fmt_cmd.refused_stage(w.err.as_slice());
-        debug.assert(w.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), tails[k]);
+        debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none() && test_kit.has(w.err.as_slice(), "takes 1 generic arguments, found 2"), tails[k]);
     }
     // its own error and nothing failed it reaches: worded, judged in full
     let own = "const N: usize = 4;\nconst K: u8 = 255 + 1;\nconst L: [u8; N] = [0u8; 4];\nfn main() -> i32 {\n    return 0;\n}\n";
@@ -705,8 +692,7 @@ test fn a_const_reaching_a_failed_declaration_is_a_gap() {
     debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none() && test_kit.has(w.err.as_slice(), "E0203"), "a const's own worded error");
 }
 
-test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
-    // `K` reaches an unworded failed alias (`A` has no diagnostic); `main` has a worded error
+test fn a_failed_alias_beside_other_errors_is_told() {
     let mut hidden_s = string.String.from_str(ALIAS_HEAD);
     hidden_s.push_str("const K: usize = size_of::<A>();\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n");
     let hidden = hidden_s.as_str();
@@ -716,22 +702,16 @@ test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     debug.assert(plain.code == fmt_cmd.EXIT_USER && test_kit.has(plain.err.as_slice(), "E0201"), "check: exit 1 on the errors it words");
     cli.conformance = true;
     let conf = run_cli("app", false, "", "", hidden, &cli);
-    let st = fmt_cmd.refused_stage(conf.err.as_slice());
-    debug.assert(conf.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck") && conf.observed.len() == 1, "the runner's check: its errors observed, refused for the unworded body");
-    // every bad body has its own error: no gap
+    debug.assert(conf.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(conf.err.as_slice()).is_none() && conf.observed.len() == 2, "the runner's check: the alias's error and the body's");
     let worded = "fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n";
     let w = run_cli("app", false, "", "", worded, &cli);
     debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none(), "worded errors: exit 1, no refusal");
-    // an error outside every body leaves the unworded `K` a gap
     let mut outside_s = string.String.from_str("struct Broken { a: i32 b: i32 }\n");
     outside_s.push_str(ALIAS_HEAD);
     outside_s.push_str("const K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n");
     let outside = outside_s.as_str();
     let o = run_cli("app", false, "", "", outside, &cli);
-    let so = fmt_cmd.refused_stage(o.err.as_slice());
-    debug.assert(o.code == fmt_cmd.EXIT_USAGE && so.is_some() && text.eq_str(so.unwrap().as_bytes(), "typeck"), "an error outside the body: still refused");
-    // a fn body using an item dropped for a syntax error cascades silently, so check accepts it;
-    // an unexplained body error with no diagnostic is still refused
+    debug.assert(o.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(o.err.as_slice()).is_none() && test_kit.has(o.err.as_slice(), "takes 1 generic arguments, found 2"), "beside a syntax error");
     let cascade = "struct Broken { a: i32 b: i32 }\nfn main() -> i32 {\n    let s: Broken = Broken.{ a: 1, b: 2 };\n    return 0;\n}\n";
     let k = run_cli("app", false, "", "", cascade, &cli);
     debug.assert(k.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(k.err.as_slice()).is_none(), "the cascade: exit 1, no refusal");
@@ -739,13 +719,9 @@ test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     let kp = run_cli("app", false, "", "", cascade, &cli);
     debug.assert(kp.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(kp.err.as_slice()).is_none(), "check: exit 1, no refusal");
     cli.conformance = true;
-    let unworded = "struct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nfn bad() {\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n";
-    let ku = run_cli("app", false, "", "", unworded, &cli);
-    let sku = fmt_cmd.refused_stage(ku.err.as_slice());
-    debug.assert(ku.code == fmt_cmd.EXIT_USAGE, "ku code not usage");
-    debug.assert(sku.is_some(), "ku sku is none");
-    let sks = sku.unwrap();
-    debug.assert(text.eq_str(sks.as_bytes(), "typeck"), sks.as_str());
+    let counted = "struct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nfn bad() {\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let ku = run_cli("app", false, "", "", counted, &cli);
+    debug.assert(ku.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(ku.err.as_slice()).is_none() && test_kit.has(ku.err.as_slice(), "takes 1 generic arguments, found 2"), "a count of generic arguments in an array length has its error");
 }
 
 test fn with_errors_the_runner_still_refuses_every_gap() {
@@ -779,13 +755,6 @@ test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     debug.assert(eo.code == fmt_cmd.EXIT_USER && !eo.has_elf && eo.elf.len() == 0 && fmt_cmd.refused_stage(eo.err.as_slice()).is_none() && test_kit.has(eo.err.as_slice(), "E0911"), "ir emit: exit 1 on E0911, no text");
     let bo = run_with("app", false, "", "", over, true, false, false, "x86_64-linux", Option.None, 0, "", false);
     debug.assert(bo.code == fmt_cmd.EXIT_USER && !bo.has_elf && fmt_cmd.refused_stage(bo.err.as_slice()).is_none() && test_kit.has(bo.err.as_slice(), "E0911"), "build: exit 1 on E0911, no ELF");
-    // an unworded body error (`typeck`): refused cleanly on both ir emit and build
-    let gap = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
-    let want = "stave: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
-    let e = emit_pkg(gap, "", false, false, "x86_64-linux", 0);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
-    let b = run_with("app", false, "", "", gap, true, false, false, "x86_64-linux", Option.None, 0, "", false);
-    debug.assert(b.code == fmt_cmd.EXIT_USAGE && !b.has_elf && test_kit.has(b.err.as_slice(), want), "build: exit 2, the not-lowered line, no ELF");
 }
 
 test fn check_refuses_what_only_lowering_finds() {
@@ -871,7 +840,7 @@ fn take_stats(dir: &str) -> vec.Vec<u8> {
     return got;
 }
 
-test fn stats_dump_names_the_line_it_leaves_out() {
+test fn stats_dump_has_every_line_of_a_check_with_std() {
     // a program with the real std where the type error state of a body is not decided here
     let std_p = test_kit.repo("std");
     let rt_p = test_kit.repo("runtime");
@@ -896,8 +865,8 @@ test fn stats_dump_names_the_line_it_leaves_out() {
             if i + 1 < b.len() { last = i + 1; }
         }
     }
-    debug.assert(n == 7 && b.len() >= last + 7 && b[last..last + 7].eq(mem.str_bytes("typeck ")), "the lines read .. typeck, no borrowck line");
-    debug.assert(text.eq_str(r.err.as_slice(), dump_stats.NO_BORROWCK), "stderr has the one note naming the borrowck line and why");
+    debug.assert(n == 8 && b.len() >= last + 9 && b[last..last + 9].eq(mem.str_bytes("borrowck ")), "the lines read .. borrowck");
+    debug.assert(r.err.len() == 0, "no line is left out");
 }
 
 // `check` (or `effects`) of single-file program src with the real std, written to a directory of
@@ -957,15 +926,13 @@ test fn a_call_of_a_made_instance_is_followed() {
     debug.assert(e.code == fmt_cmd.EXIT_OK && e.effects.is_some(), "effects reports");
 }
 
-test fn an_undecided_cycle_refuses_check_and_effects() {
-    // an unmarked recursion in a program with a user generic type: a graph without an answer,
-    // where the cycle stage0 reports gets no diagnostic of its own
+test fn a_cycle_beside_a_generic_type_is_reported() {
     let src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
-    let line = "stave: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
-    let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
-    let e = run_disk(src, true);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.eq_str(e.err.as_slice(), line), "effects refuses: no report");
+    for k in 0..2usize {
+        let r = run_disk(src, k == 1);
+        let e = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none() && test_kit.has(e, "error[E1402]: recursive call cycle `main.walk -> main.walk`") && !test_kit.has(e, "is not implemented yet"), "check and effects: E1402, exit 1, no report");
+    }
 }
 
 // b with each line's leading path up to and including `main.stv` left out.
@@ -992,19 +959,16 @@ fn without_file(b: &[u8], name: &str) -> vec.Vec<u8> {
     return out;
 }
 
-test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
-    // a type error beside a recursion reason: each command prints the error, then the reason,
-    // and exits 2; beside an instance past stage0's depth: both errors, exit 1 (stage0's)
+test fn a_type_error_beside_a_cycle_or_a_deep_instance() {
     let rec_src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
-    let rec_line = "stave: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
     for k in 0u32..4u32 {
         let src = if k < 2u32 then rec_src else cut_src;
         let r = run_disk(src, k % 2u32 == 1u32);
         let err = r.err.as_slice();
         if k < 2u32 {
-            debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
-            debug.assert(end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(rec_line)), "the error printed, the reason said after it");
+            debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none(), "rejected: exit 1, no report");
+            debug.assert(end_of(err, "error[E0201]") <= err.len() && end_of(err, "error[E1402]") <= err.len() && end_of(err, "stave:") > err.len(), "both errors printed, no reason");
         } else {
             debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none(), "rejected: exit 1, no report");
             debug.assert(end_of(err, "error[E0201]") <= err.len() && end_of(err, "error[E0902]") <= err.len() && end_of(err, "stave:") > err.len(), "both errors printed, no reason");
@@ -1049,20 +1013,16 @@ fn times(b: &[u8], w: &str) -> usize {
     return k;
 }
 
-test fn the_clause_and_cut_reasons_are_said_once_after_the_errors() {
-    // a clause calling a generic with an argument of no type: an error, and a clause with no
-    // answer; beside it, an instance past stage0's depth. Each command prints the errors, then the
-    // clause's reason, once
+test fn a_clause_without_an_answer_beside_an_error_says_no_reason() {
     let clause_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn main() {\n    let r = f(1u32);\n}\n";
     let both_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn g<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return g((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u32) + g(1u8, 3u32);\n}\n";
-    let clause_line = "stave: `typeck` is not implemented yet for this program: a contract clause stage0 may reject, without its diagnostic\n";
     for k in 0u32..4u32 {
         let src = if k < 2u32 then clause_src else both_src;
         let r = run_disk(src, k % 2u32 == 1u32);
         let err = r.err.as_slice();
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
-        debug.assert(times(err, "error[E0101]") == 1 && text.ends_with(err, mem.str_bytes(clause_line)), "the error printed, the reason said after it");
-        debug.assert(times(err, "stave: ") == 1, "one reason, once");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none(), "rejected: exit 1, no report");
+        debug.assert(times(err, "error[E0101]") == 1 && times(err, "error[E0902]") == (k / 2u32) as usize, "each error once");
+        debug.assert(times(err, "stave: ") == 0, "no reason beside the errors");
     }
 }
 
@@ -1224,33 +1184,25 @@ test fn a_chain_of_distinct_generics_is_checked() {
     debug.assert(dc.code == fmt_cmd.EXIT_OK && dc.err.len() == 0, "a chain of 70 distinct drops: check accepts it");
 }
 
-test fn a_rank_note_at_an_unknown_site_refuses() {
-    // two types as written that the instance makes one: the drop's site on the lock-rank path is
-    // stage0's numbering
+test fn a_drop_of_two_spellings_of_one_type_has_a_place_on_a_rank_path() {
     let src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n}\n";
-    let line = "stave: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n";
     let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1405 with a note stage0 does not print");
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "error[E1405]") && test_kit.has(c.err.as_slice(), "main.stv:13:"), text.lossy_str(c.err.as_slice()).as_str());
 }
 
-test fn a_left_out_diagnostic_refuses_next_to_printed_ones() {
-    // a rank path with a note at a site not known, and a direct inversion stage1 words: the
-    // printed E1405 is not all of stage0's
+test fn a_left_out_diagnostic_gives_way_to_a_printed_one() {
     let ranks_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn direct() {\n    let h = HI.lock();\n    let g = LO.lock();\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n    direct();\n}\n";
     let c = run_disk(ranks_src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && test_kit.has(c.err.as_slice(), "error[E1405]") && test_kit.has(c.err.as_slice(), "stave: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n"), "check refuses after the E1405 it words");
-    // the same with a deny path and a direct E1401
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "error[E1405]") && !test_kit.has(c.err.as_slice(), "is not implemented yet"), "E1405, exit 1");
     let deny_src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn hot() without(alloc) {\n    hold::<N>();\n}\nfn hot2() without(alloc) {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(1u32);\n}\nfn main() {\n    hot();\n    hot2();\n}\n";
     let e = run_disk(deny_src, false);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && test_kit.has(e.err.as_slice(), "error[E1401]") && test_kit.has(e.err.as_slice(), "stave: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n"), "check refuses after the E1401 it words");
+    debug.assert(e.code == fmt_cmd.EXIT_USER && test_kit.has(e.err.as_slice(), "error[E1401]") && !test_kit.has(e.err.as_slice(), "is not implemented yet"), "E1401, exit 1");
 }
 
-test fn a_deny_path_through_an_unknown_site_refuses() {
-    // two types as written that the instance makes one: the glue's site is stage0's numbering
+test fn a_drop_of_two_spellings_of_one_type_has_a_place_on_a_deny_path() {
     let src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn take() -> u32 without(alloc) {\n    hold::<N>();\n    return 1u32;\n}\nfn main() {\n    let r = take();\n}\n";
-    let line = "stave: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n";
     let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1401 with notes stage0 does not print");
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "error[E1401]") && test_kit.has(c.err.as_slice(), "main.stv:12:9: drop on the way"), text.lossy_str(c.err.as_slice()).as_str());
 }
 
 test fn a_call_no_impl_answers_is_reported() {
@@ -1381,18 +1333,13 @@ test fn inherited_wide_type_not_held_builds() {
     debug.assert(r.code == 0 && r.has_elf, "built");
 }
 
-// A caller refused (an instance it reaches holds two vectors wider than its features) next to
-// one with a worded report and an error elsewhere: the lines known are printed, and `check` and
-// `build` both refuse the program (exit 2, no ELF), never exit 1 with a part of stage0's lines.
-test fn inherited_refusal_whatever_else_is_printed() {
+test fn inherited_two_wide_vectors_beside_other_errors() {
     let held = with_holds("fn holds2<A, B>() -> usize {\n    let a: Option<A> = Option.None;\n    let b: Option<B> = Option.None;\n    return 1;\n}\nfn c1() -> usize needs(fma) {\n    return holds2::<f32x32, i32x32>();\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn bad() -> u32 {\n    let x: u32 = 1u64;\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
-    let line = "stave: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic\n";
     for i in 0..2usize {
         let r = run_disk_as(held.as_str(), false, true, i == 1);
         let e = r.err.as_slice();
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf, "refused, exit 2");
-        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 0, "the mismatch is printed and split vectors need no E0704");
-        debug.assert(text.ends_with(e, mem.str_bytes(line)), "the refusal line follows the diagnostics");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && !test_kit.has(e, "is not implemented yet"), "rejected, exit 1");
+        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 0 && code_lines(e, "E0702\"") == 1, "the mismatch and one vector of `c1`'s instance; split vectors need no E0704");
     }
 }
 
@@ -1469,15 +1416,11 @@ test fn inherited_narrow_on_aarch64_not_refused() {
     debug.assert(!test_kit.has(e, "`inherited` is not implemented yet") && code_lines(e, "E0702\"") == 0, "no refusal of the rule, no E0702");
 }
 
-// An instance whose own values hold two different vectors no feature holds (`i32x32` in a binding,
-// `f32x32` in an expression before it): stage0 names the first in its value order, which this
-// stage does not follow, so the caller is refused, never given the other type.
-test fn inherited_two_own_wide_vectors_refused() {
+test fn inherited_two_own_wide_vectors_name_one() {
     let src = "fn take<T>(x: T) {}\nfn g<A: Copy, B: Copy>(a: &A, b: &B) {\n    take((*a, 0u8));\n    let q = *b;\n}\nfn h() needs(avx2) {\n    let f = g::<f32x32, i32x32>;\n}\nfn main() {}\n";
     let r = run_disk_with(src, false, true);
     let e = r.err.as_slice();
-    debug.assert(r.code == fmt_cmd.EXIT_USAGE && typeck_ranked(e), "refused, exit 2");
-    debug.assert(code_lines(e, "E0702\"") == 0, "no E0702 naming either vector");
+    debug.assert(r.code == fmt_cmd.EXIT_USER && code_lines(e, "E0702\"") == 1 && !test_kit.has(e, "is not implemented yet"), "one E0702, exit 1");
 }
 
 // A `needs(avx2)` body with a class U op (`fma`, which `avx2` alone does not make native) and a
@@ -1559,15 +1502,6 @@ test fn contract_operands_allowed_build() {
         let r = run_disk_as(srcs[i], false, true, true);
         debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, "built");
     }
-}
-
-// Whether err's refusal names a stage that ranks with `typeck`: the inherited-feature check's
-// reason, or the body it marks bad without a diagnostic, said first on a tie.
-fn typeck_ranked(err: &[u8]) -> bool {
-    return match fmt_cmd.refused_stage(err) {
-        Option.Some(st) => fmt_cmd.final_below(st.as_bytes()) == fmt_cmd.ST_TYPECK,
-        Option.None => false,
-    };
 }
 
 // Where stage0 rejects by a diagnostic (a caller with a `requires` clause, a fn type with
@@ -1780,10 +1714,7 @@ test fn holds_itself_alias_cascade_not_refused() {
     debug.assert(test_kit.has(r.err.as_slice(), "\"code\":\"E0423\""), "E0423 emitted");
 }
 
-// Negative controls: an unworded body error in a fn that does not trace back to a failed signature
-// or dropped/error declaration stays refused (`typeck`), even next to unrelated errors or inside an
-// impl block whose sibling method or unrelated field failed.
-test fn unworded_non_cascade_still_refused() {
+test fn a_bad_body_beside_unrelated_errors_has_its_own_error() {
     let cases = [
         "struct Broken {\n    a: i32 b: i32\n}\nstruct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nfn bug() {\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n",
         "fn other() -> u32 {\n    return true;\n}\nfn dup() -> u32 {\n    return 1;\n}\nfn dup() -> u32 {\n    return 2;\n}\nstruct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nfn bug() {\n    let _ = other();\n    let _ = dup();\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n",
@@ -1793,8 +1724,7 @@ test fn unworded_non_cascade_still_refused() {
     cli.conformance = true;
     for i in 0..cases.len() {
         let r = run_cli("app", false, "", "", cases[i], &cli);
-        let st = fmt_cmd.refused_stage(r.err.as_slice());
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), f"case {i} stays refused");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(r.err.as_slice()).is_none() && test_kit.has(r.err.as_slice(), "takes 1 generic arguments, found 2"), f"case {i}: the body's error is told");
     }
 }
 
@@ -1813,7 +1743,7 @@ test fn conformance_const_cover_and_span_rules() {
 
     let fn_call = "fn f() -> u8 { return 1i32; }\nconst K: usize = f();\nfn main() -> i32 { return 0; }\n";
     let fc = run_cli("app", false, "", "", fn_call, &cli);
-    debug.assert(fc.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(fc.err.as_slice()).is_none() && test_kit.has(fc.err.as_slice(), "E0904") && test_kit.has(fc.err.as_slice(), "E0201"), "const calling failing fn");
+    debug.assert(fc.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(fc.err.as_slice()).is_none() && !test_kit.has(fc.err.as_slice(), "E0904") && test_kit.has(fc.err.as_slice(), "E0201"), "const calling failing fn");
 
     let cycle_ty = "const A: usize = B.len();\nconst B: [u8; A] = [0u8; 3];\nconst C: [u8; C[0] as usize] = [1u8];\nconst D: usize = E[0] as usize;\nconst E: [u8; D] = [0u8; 2];\nfn main() -> i32 { return 0; }\n";
     let ct = run_cli("app", false, "", "", cycle_ty, &cli);
@@ -1846,8 +1776,7 @@ test fn conformance_const_cover_and_span_rules() {
     mixed.push_str(ALIAS_HEAD);
     mixed.push_str("const K: usize = (W as usize) + size_of::<A>();\nfn main() -> i32 { return 0; }\n");
     let mx = run_cli("app", false, "", "", mixed.as_str(), &cli);
-    let ms = fmt_cmd.refused_stage(mx.err.as_slice());
-    debug.assert(mx.code == fmt_cmd.EXIT_USAGE && ms.is_some() && text.eq_str(ms.unwrap().as_bytes(), "typeck"), "worded dependency does not mask unworded reached alias");
+    debug.assert(mx.code == fmt_cmd.EXIT_USER && test_kit.has(mx.err.as_slice(), "E0203") && test_kit.has(mx.err.as_slice(), "takes 1 generic arguments, found 2"), "a const with two bad dependencies: each has its error");
 }
 
 // Layout-dependent cycles through types and pointer `size_of` match stage0 diagnostics and build
@@ -1901,9 +1830,6 @@ test fn release_inlined_const_cond_bounds_builds() {
     debug.assert(is_x64_elf(rel.elf.as_slice()), "release build emits ELF");
 }
 
-// Body errors reported at the fn name token (`E0911` frame/return-value limits and `E0005` `type`)
-// satisfy `unworded_body_error`, while non-body errors at the same offset still refuse unworded
-// body errors.
 test fn body_diags_at_fn_name_cover_body_error_without_hiding_other_decl_errors() {
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str("app");
@@ -1923,8 +1849,7 @@ test fn body_diags_at_fn_name_cover_body_error_without_hiding_other_decl_errors(
 
     let non_body = "struct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nextern \"C\" fn __stave_bug() {\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let nb = run_cli("app", false, "", "", non_body, &cli);
-    let st = fmt_cmd.refused_stage(nb.err.as_slice());
-    debug.assert(nb.code == fmt_cmd.EXIT_USAGE && test_kit.has(nb.err.as_slice(), "E0812") && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), "non-body error at fn name does not mask unworded body error");
+    debug.assert(nb.code == fmt_cmd.EXIT_USER && test_kit.has(nb.err.as_slice(), "E0812") && test_kit.has(nb.err.as_slice(), "takes 1 generic arguments, found 2"), "an error at the fn name does not hide the body's own");
 }
 
 test fn wasm32_targets_reactor_roots_and_emit() {

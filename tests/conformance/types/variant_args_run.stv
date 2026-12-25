@@ -1,0 +1,45 @@
+//~ STDOUT variant_args_run.stdout
+//~ EXIT 0
+import std.io;
+enum G<T> { U(T), N, R { v: T } }
+enum K<const N: usize, T> { X([T; N]), Y }
+impl<T: Copy> G<T> {
+    fn mk(x: T) -> G<T> { return G.U::<T>(x); }
+    fn none() -> G<T> { return G.N::<T>; }
+    fn mkr(x: T) -> G<T> { return G.R::<T>.{ v: x }; }
+}
+fn show(g: G<u8>) {
+    match g {
+        G.U(x) => { io.print(f"U {x}\n"); }
+        G.N => { io.print("N\n"); }
+        G.R.{ v } => { io.print(f"R {v}\n"); }
+    }
+}
+fn size<T>(g: G<T>) -> usize { return size_of::<G<T>>(); }
+fn main() {
+    show(G.U::<u8>(255));
+    show(G.N::<u8>);
+    show(G.R::<u8>.{ v: 7 });
+    show(G::<u8>.mk(3));
+    show(G::<u8>.none());
+    show(G::<u8>.mkr(9));
+    let a = size(G.U::<u64>(1));
+    let b = size(G.N::<u16>);
+    io.print(f"{a} {b}\n");
+    let k = K.X::<3, u16>([1, 2, 3]);
+    match k {
+        K.X(xs) => {
+            let s = xs[0] + xs[2];
+            io.print(f"{s}\n");
+        }
+        K.Y => {}
+    }
+    let o = Option.None::<u32>;
+    let r = Result.Err::<u8, u32>(5);
+    match r {
+        Result.Ok(v) => { io.print(f"ok {v}\n"); }
+        Result.Err(e) => { io.print(f"err {e}\n"); }
+    }
+    let n = o.is_none();
+    io.print(f"{n}\n");
+}

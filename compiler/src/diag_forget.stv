@@ -71,17 +71,19 @@ fn turbofish_start(t: &lex.Tokens, cut: &items.Items, e: u32) -> u32 {
     return p - 1;
 }
 
+pub fn before_turbofish(t: &lex.Tokens, cut: &items.Items, x: u32) -> u32 {
+    let k = consteval.tk(t, x);
+    if k != terminals.T_GT && k != terminals.T_GT_GT { return x; }
+    let c = turbofish_start(t, cut, x);
+    return if c != NONE && c > 0 then c - 1 else x;
+}
+
 // The span of target row token x: for a call (`(`), its callee name; for a fn item value (its
 // last token), its path from the first segment.
 pub fn site_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, x: u32) -> (u32, u32, u32) {
     let k = consteval.tk(t, x);
     let call = k == terminals.T_L_PAREN;
-    let mut name = if call then x - 1 else x;
-    let nk = consteval.tk(t, name);
-    if nk == terminals.T_GT || nk == terminals.T_GT_GT {
-        let c = turbofish_start(t, cut, name);
-        if c != NONE && c > 0 { name = c - 1; }
-    }
+    let name = before_turbofish(t, cut, if call then x - 1 else x);
     if call { return modules.tok_span(lx, set, t, name); }
     // back over `.seg` and `.seg::<..>` to the path's first segment
     let mut a = name;

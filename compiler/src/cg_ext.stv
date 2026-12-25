@@ -140,6 +140,7 @@ struct Scan {
     statics: umap.Map,
     closures: vec.Vec<u32>,
     ifs: vec.Vec<u32>,
+    arrays: vec.Vec<u32>,
     items: vec.Vec<u32>,
     wants: vec.Vec<u32>,
     texts: vec.Vec<u32>,
@@ -186,6 +187,7 @@ fn new_scan(ds: &decls.Decls) -> Scan {
         statics: umap.Map.new(),
         closures: vec.Vec::<u32>.new(),
         ifs: vec.Vec::<u32>.new(),
+        arrays: vec.Vec::<u32>.new(),
         items: vec.Vec::<u32>.new(),
         wants: vec.Vec::<u32>.new(),
         texts: vec.Vec::<u32>.new(),
@@ -217,6 +219,7 @@ fn sort_nodes(x: &Src, s: &mut Scan, n: u32, lo: usize, top: usize) {
     s.closure_at.reset();
     s.closures.clear();
     s.ifs.clear();
+    s.arrays.clear();
     s.items.clear();
     s.wants.clear();
     s.texts.clear();
@@ -239,12 +242,19 @@ fn sort_nodes(x: &Src, s: &mut Scan, n: u32, lo: usize, top: usize) {
         if k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_STMT {
             let tk = x.ix.tk(toks[i]);
             if k == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT { text = true; }
+            if k == node_kinds.KIND_PRIMARY && tk == terminals.T_L_BRACKET { s.arrays.push(r); }
             if tk == (if k == node_kinds.KIND_PRIMARY then terminals.T_KW_FN else terminals.T_KW_SPAWN) && s.closure_at.get(toks[i] as u64) != NONE { s.closures.push(r); }
         } else if k == node_kinds.KIND_IF_STMT || k == node_kinds.KIND_IF_EXPR {
             s.ifs.push(r);
         }
         if text { s.texts.push(r); }
         if cws[i] != NONE && may_be_fn(tab, cws[i]) { s.wants.push(r); }
+    }
+}
+
+fn kill_counts(x: &Src, s: &mut Scan, n: u32, base: usize) {
+    for i in 0..s.arrays.len() {
+        s.ranges.kill_count(x.ix.tree, x.ix.t, n, base, s.arrays.as_slice()[i] as usize);
     }
 }
 
@@ -255,6 +265,7 @@ fn read_ranges(x: &Src, s: &mut Scan, n: u32, base: usize) {
         s.ranges.r_node.push(s.closure_at.get(s.ranges.r_lo.as_slice()[j] as u64));
     }
     s.taken.clear();
+    kill_counts(x, s, n, base);
     for i in 0..s.ifs.len() {
         let r = s.ifs.as_slice()[i] as usize;
         let ks = tree.kids.row(r);
@@ -266,6 +277,7 @@ fn read_ranges(x: &Src, s: &mut Scan, n: u32, base: usize) {
             s.rd.settled = false;
             s.taken.clear();
             s.ranges.live();
+            kill_counts(x, s, n, base);
             return;
         }
         s.taken.push(v == 1);

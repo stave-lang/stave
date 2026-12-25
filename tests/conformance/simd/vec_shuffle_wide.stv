@@ -1,0 +1,428 @@
+//~ STDOUT vec_shuffle_wide.stdout
+//~ TARGET x86_64-linux-v3
+import std.cmp;
+import std.debug;
+import std.io;
+
+fn zip_ref<T: Copy>(a: &[T], b: &[T], hi: bool, out: &mut [T]) {
+    let n = a.len();
+    let at = if hi then n / 2 else 0;
+    for i in 0..n {
+        out[i] = if i % 2 == 0 then a[at + i / 2] else b[at + i / 2];
+    }
+}
+
+fn unzip_ref<T: Copy>(a: &[T], b: &[T], odd: bool, out: &mut [T]) {
+    let n = a.len();
+    let first = if odd then 1usize else 0usize;
+    for i in 0..n {
+        out[i] = if i < n / 2 then a[2 * i + first] else b[2 * i - n + first];
+    }
+}
+
+struct Tally {
+    checks: u32,
+    bad: u32,
+}
+
+impl Tally {
+    fn same<T: Copy + cmp.Eq>(&mut self, name: &str, step: u32, got: &[T], want: &[T]) {
+        self.checks = self.checks + 1;
+        let mut ok = got.len() == want.len();
+        for i in 0..got.len() {
+            if i < want.len() && !got[i].eq(&want[i]) { ok = false; }
+        }
+        if !ok {
+            self.bad = self.bad + 1;
+            io.print(f"{name} step {step} differs\n");
+        }
+    }
+}
+
+fn shuffle_i8x32(r: &mut Tally) needs(avx2) {
+    let mut a: [i8; 32] = [0; 32];
+    let mut b: [i8; 32] = [0; 32];
+    let mut got: [i8; 32] = [0; 32];
+    let mut want: [i8; 32] = [0; 32];
+    for i in 0..32usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% i8;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% i8;
+    }
+    let va = i8x32.load(&a, 0);
+    let vb = i8x32.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("i8x32", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("i8x32", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("i8x32", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("i8x32", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("i8x32", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("i8x32", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("i8x32", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("i8x32", 8, &got, &b);
+}
+
+fn shuffle_u8x32(r: &mut Tally) needs(avx2) {
+    let mut a: [u8; 32] = [0; 32];
+    let mut b: [u8; 32] = [0; 32];
+    let mut got: [u8; 32] = [0; 32];
+    let mut want: [u8; 32] = [0; 32];
+    for i in 0..32usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u8;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u8;
+    }
+    let va = u8x32.load(&a, 0);
+    let vb = u8x32.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("u8x32", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("u8x32", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("u8x32", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("u8x32", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("u8x32", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("u8x32", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("u8x32", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("u8x32", 8, &got, &b);
+}
+
+fn shuffle_i16x16(r: &mut Tally) needs(avx2) {
+    let mut a: [i16; 16] = [0; 16];
+    let mut b: [i16; 16] = [0; 16];
+    let mut got: [i16; 16] = [0; 16];
+    let mut want: [i16; 16] = [0; 16];
+    for i in 0..16usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% i16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% i16;
+    }
+    let va = i16x16.load(&a, 0);
+    let vb = i16x16.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("i16x16", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("i16x16", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("i16x16", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("i16x16", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("i16x16", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("i16x16", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("i16x16", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("i16x16", 8, &got, &b);
+}
+
+fn shuffle_u16x16(r: &mut Tally) needs(avx2) {
+    let mut a: [u16; 16] = [0; 16];
+    let mut b: [u16; 16] = [0; 16];
+    let mut got: [u16; 16] = [0; 16];
+    let mut want: [u16; 16] = [0; 16];
+    for i in 0..16usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x16.load(&a, 0);
+    let vb = u16x16.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("u16x16", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("u16x16", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("u16x16", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("u16x16", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("u16x16", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("u16x16", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("u16x16", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("u16x16", 8, &got, &b);
+}
+
+fn shuffle_i32x8(r: &mut Tally) needs(avx2) {
+    let mut a: [i32; 8] = [0; 8];
+    let mut b: [i32; 8] = [0; 8];
+    let mut got: [i32; 8] = [0; 8];
+    let mut want: [i32; 8] = [0; 8];
+    for i in 0..8usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% i32;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% i32;
+    }
+    let va = i32x8.load(&a, 0);
+    let vb = i32x8.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("i32x8", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("i32x8", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("i32x8", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("i32x8", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("i32x8", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("i32x8", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("i32x8", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("i32x8", 8, &got, &b);
+}
+
+fn shuffle_u32x8(r: &mut Tally) needs(avx2) {
+    let mut a: [u32; 8] = [0; 8];
+    let mut b: [u32; 8] = [0; 8];
+    let mut got: [u32; 8] = [0; 8];
+    let mut want: [u32; 8] = [0; 8];
+    for i in 0..8usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u32;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u32;
+    }
+    let va = u32x8.load(&a, 0);
+    let vb = u32x8.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("u32x8", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("u32x8", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("u32x8", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("u32x8", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("u32x8", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("u32x8", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("u32x8", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("u32x8", 8, &got, &b);
+}
+
+fn shuffle_i64x4(r: &mut Tally) needs(avx2) {
+    let mut a: [i64; 4] = [0; 4];
+    let mut b: [i64; 4] = [0; 4];
+    let mut got: [i64; 4] = [0; 4];
+    let mut want: [i64; 4] = [0; 4];
+    for i in 0..4usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% i64;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% i64;
+    }
+    let va = i64x4.load(&a, 0);
+    let vb = i64x4.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("i64x4", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("i64x4", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("i64x4", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("i64x4", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("i64x4", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("i64x4", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("i64x4", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("i64x4", 8, &got, &b);
+}
+
+fn shuffle_u64x4(r: &mut Tally) needs(avx2) {
+    let mut a: [u64; 4] = [0; 4];
+    let mut b: [u64; 4] = [0; 4];
+    let mut got: [u64; 4] = [0; 4];
+    let mut want: [u64; 4] = [0; 4];
+    for i in 0..4usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u64;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u64;
+    }
+    let va = u64x4.load(&a, 0);
+    let vb = u64x4.load(&b, 0);
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.store(&mut got, 0);
+    r.same("u64x4", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.store(&mut got, 0);
+    r.same("u64x4", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.store(&mut got, 0);
+    r.same("u64x4", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.store(&mut got, 0);
+    r.same("u64x4", 4, &got, &want);
+    lo.unzip_even(hi).store(&mut got, 0);
+    r.same("u64x4", 5, &got, &a);
+    lo.unzip_odd(hi).store(&mut got, 0);
+    r.same("u64x4", 6, &got, &b);
+    even.zip_lo(odd).store(&mut got, 0);
+    r.same("u64x4", 7, &got, &a);
+    even.zip_hi(odd).store(&mut got, 0);
+    r.same("u64x4", 8, &got, &b);
+}
+
+fn shuffle_f32x8(r: &mut Tally) needs(avx2) {
+    let mut a: [u32; 8] = [0; 8];
+    let mut b: [u32; 8] = [0; 8];
+    let mut got: [u32; 8] = [0; 8];
+    let mut want: [u32; 8] = [0; 8];
+    for i in 0..8usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u32;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u32;
+    }
+    let va = u32x8.load(&a, 0).bitcast::<f32x8>();
+    let vb = u32x8.load(&b, 0).bitcast::<f32x8>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u32x8>().store(&mut got, 0);
+    r.same("f32x8", 8, &got, &b);
+}
+
+fn shuffle_f64x4(r: &mut Tally) needs(avx2) {
+    let mut a: [u64; 4] = [0; 4];
+    let mut b: [u64; 4] = [0; 4];
+    let mut got: [u64; 4] = [0; 4];
+    let mut want: [u64; 4] = [0; 4];
+    for i in 0..4usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u64;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u64;
+    }
+    let va = u64x4.load(&a, 0).bitcast::<f64x4>();
+    let vb = u64x4.load(&b, 0).bitcast::<f64x4>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u64x4>().store(&mut got, 0);
+    r.same("f64x4", 8, &got, &b);
+}
+
+fn main() {
+    let mut r = Tally.{ checks: 0, bad: 0 };
+    shuffle_i8x32(&mut r);
+    shuffle_u8x32(&mut r);
+    shuffle_i16x16(&mut r);
+    shuffle_u16x16(&mut r);
+    shuffle_i32x8(&mut r);
+    shuffle_u32x8(&mut r);
+    shuffle_i64x4(&mut r);
+    shuffle_u64x4(&mut r);
+    shuffle_f32x8(&mut r);
+    shuffle_f64x4(&mut r);
+    let n = r.checks;
+    let bad = r.bad;
+    io.print(f"{n} checks, {bad} differ\n");
+    debug.assert(n > 0 && bad == 0, "every lane agrees with the scalar reference");
+}

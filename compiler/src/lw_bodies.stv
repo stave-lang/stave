@@ -1,6 +1,7 @@
 import lw;
 import lw_emit_st;
 import lw_job_st;
+import source;
 import ir.model;
 import ir.generated.ir_text_terminals as irt;
 import prims.ragged;
@@ -293,7 +294,7 @@ impl Sites {
             if !shared {
                 let _ = self.own.lines(file, nf, x.set.file(file));
             }
-            let (line, col) = lw_emit_st.place(if shared then st.starts(file) else self.own.starts(file), off);
+            let (line, col) = lw_emit_st.place(if shared then st.starts(file) else self.own.starts(file), source.origin(x.set, file as% u32, off));
             self.file.push(file as% u32);
             self.line.push(line);
             self.col.push(col);

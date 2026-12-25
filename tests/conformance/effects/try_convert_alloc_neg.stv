@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+import std.convert;
+import std.string;
+
+enum Low { Short }
+struct App { pub text: string.String }
+impl convert.FromErr<Low> for App {
+    fn from_err(e: Low) -> Self { return App.{ text: string.String.from_str("short") }; }
+}
+fn low(n: u32) -> Result<u32, Low> {
+    if n == 0 { return Result.Err(Low.Short); }
+    return Result.Ok(n);
+}
+fn app(n: u32) -> Result<u32, App> without(alloc) { //~ ERROR E1401
+    return Result.Ok(low(n)?);
+}
+fn main() { let _ = app(1); }

@@ -280,5 +280,5 @@ test fn reports_do_not_depend_on_which_callers_are_asked() {
     let many = f"import aside;\n{TOOLS}fn first() -> usize \{ return holds::<f32x32>(); }\nfn second() -> usize \{ return holds::<f32x32>() + first(); }\nfn value() -> usize \{ let f = twice::<f32x32>; return 1; }\nfn drops() -> usize \{ let w = own::<f32x32>(); return w.n; }\nfn body() -> usize \{ let v = f32x32.splat(1.0); return 1; }\nfn main() -> i32 \{ let n = aside.away(); return 0; }\n";
     same_both_ways(many.as_str(), side, 6, false);
     let two = f"{TOOLS}fn main() -> i32 \{ let n = pair::<f32x32, f64x16>(); return 0; }\n";
-    same_both_ways(two.as_str(), "", 0, true);
+    same_both_ways(two.as_str(), "", 1, false);
 }

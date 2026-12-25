@@ -1,0 +1,75 @@
+//~ STDOUT derive_names.stdout
+import std.clone as other;
+import std.cmp as o;
+import std.hash as h;
+import std.io;
+import std.string;
+
+// impl o.Eq for Plain {}
+struct Plain { n: u32 }
+
+struct V0 { other: u32, h: u32, o: u32, v0_a0: u32, v0_o: u32, v1_h: u32, eq: u32, v007_: u32 }
+impl o.Eq for V0 {} impl o.Ord for V0 {} impl h.Hash for V0 { }
+impl other.Clone for V0 { }
+
+trait Eq { fn eq(&self, other: &Self) -> bool; }
+struct Mine { n: u32 }
+impl Eq for Mine { fn eq(&self, other: &Self) -> bool { return self.n > other.n; } }
+
+view struct View { s: &str, p: &u32, n: Option<u8> }
+impl o.Eq for View {}
+impl o.Ord for View {}
+impl h.Hash for View {}
+
+view enum Views { S(&str), R { r: &u32, q: &&u32 }, N }
+impl o.Eq for Views {}
+impl o.Ord for Views {}
+impl h.Hash for Views {}
+
+struct Holds<T> { v: T }
+impl<
+    V: o.Eq
+>
+    o.Eq for
+    Holds<V> {}
+pub impl o.Ord for Holds<u32> {}
+
+struct Tag<F: view, const N: usize> { n: u32, b: [u8; N] }
+impl<const N: usize> o.Eq for Tag<fn(u32) -> u32, N> {}
+
+fn hash_of<T: h.Hash + view>(x: &T) -> u64 {
+    let mut s = h.Hasher.new();
+    x.hash(&mut s);
+    return s.finish();
+}
+
+fn main() {
+    let a = V0.{ other: 1, h: 2, o: 3, v0_a0: 4, v0_o: 5, v1_h: 6, eq: 7, v007_: 8 };
+    let mut b = a.clone();
+    let same = o.Eq.eq(&a, &b);
+    b.v007_ = 9;
+    let less = a.cmp(&b).is_less();
+    io.print(f"{same} {less}\n");
+
+    let text = "impl o.Eq for Plain {}";
+    let mine = Mine.{ n: 2 }.eq(&Mine.{ n: 1 });
+    io.print(f"{text} {mine}\n");
+
+    let (x, y) = (5u32, 5u32);
+    let one = string.String.from_str("one");
+    let u = View.{ s: "one", p: &x, n: Option.Some(1) };
+    let w = View.{ s: one.as_str(), p: &y, n: Option.Some(1) };
+    let z = View.{ s: "one", p: &y, n: Option.None };
+    let v1 = u.eq(&w) && !u.eq(&z) && u.cmp(&z).is_greater() && hash_of(&u) == hash_of(&w);
+    let (rx, ry) = (&x, &y);
+    let r = Views.R.{ r: &x, q: &rx };
+    let q = Views.R.{ r: &y, q: &ry };
+    let v2 = r.eq(&q) && r.cmp(&q).is_eq() && hash_of(&r) == hash_of(&q) && Views.S("b").cmp(&Views.S("a")).is_greater() && !r.eq(&Views.N) && r.cmp(&Views.N).is_less();
+    io.print(f"{v1} {v2}\n");
+
+    let g = Holds::<string.String>.{ v: string.String.from_str("g") }.eq(&Holds::<string.String>.{ v: string.String.from_str("g") });
+    let k = Holds::<u32>.{ v: 1 }.cmp(&Holds::<u32>.{ v: 2 }).is_less();
+    let t = Tag::<fn(u32) -> u32, 2>.{ n: 1, b: [2, 3] };
+    let c = t.eq(&t) && !t.eq(&Tag::<fn(u32) -> u32, 2>.{ n: 1, b: [2, 4] });
+    io.print(f"{g} {k} {c}\n");
+}

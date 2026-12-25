@@ -1,0 +1,35 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.hash;
+import std.map;
+struct W<T> { v: T }
+struct K { a: u32 }
+struct N { a: u32 }
+trait Conv<X> { fn cv(&self) -> X; }
+trait Sh { fn sh(&self) -> u32; }
+trait Has<const N: usize> { fn has(&self) -> usize; }
+
+impl<T: Conv<u32>> Sh for W<T> { fn sh(&self) -> u32 { return self.v.cv(); } }
+impl<T: Conv<Self>> W<T> { fn own(&self) -> u32 { return 1; } }
+impl<T: Has<4>> W<T> { fn four(&self) -> usize { return self.v.has(); } }
+impl Conv<u64> for u8 { fn cv(&self) -> u64 { return 1; } }
+impl Has<3> for u8 { fn has(&self) -> usize { return 3; } }
+
+fn args(a: W<u8>, b: &W<u8>) {
+    let x = a.sh(); //~ ERROR E0901
+    let y = b.sh(); //~ ERROR E0901
+    let z = a.own(); //~ ERROR E0901
+    let w = a.four(); //~ ERROR E0901
+}
+
+impl cmp.Eq for K { fn eq(&self, o: &K) -> bool { return self.a == o.a; } }
+
+struct Bag<K: view> { k: K }
+impl<K: hash.Hash + view> Bag<K> { fn put(&self) -> u32 { return 1; } }
+
+fn keys(k: K, n: &N) {
+    let mut m = map.HashMap::<K, u32>.new();
+    let a = m.contains_key(&k); //~ ERROR E0901
+    let b = Bag.{ k: n };
+    let c = b.put(); //~ ERROR E0901
+}

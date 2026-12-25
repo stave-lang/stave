@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+struct W<T> { v: T }
+type A0<T> = W<T>;
+type A1<T> = A0<A0<T>>;
+type A2<T> = A1<A1<T>>;
+type A3<T> = A2<A2<T>>;
+type A4<T> = A3<A3<T>>;
+type A5<T> = A4<A4<T>>;
+type A6<T> = A5<A5<T>>;
+type A7<T> = A6<A6<T>>;
+type A8<T> = A7<A7<T>>;
+type A9<T> = A8<A8<T>>;
+
+fn step() { let x = A9::<A9<u8>>.v; }           //~ ERROR E0005
+fn literal() { let x = A9::<A9<u8>>.{ v: 1 }; } //~ ERROR E0005
+fn value() { let x = A9::<A9<u8>>; }            //~ ERROR E0005
+fn within() { let x = A9::<A8<A7<u8>>>; }       //~ ERROR E0201
+
+fn main() {}

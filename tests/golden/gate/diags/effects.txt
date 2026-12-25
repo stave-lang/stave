@@ -470,6 +470,48 @@ contract_unsafe_fn_fails.stv:9:36: error[E0218]: this call of `main.first` alway
   contract_unsafe_fn_fails.stv:9:36: called here
   contract_unsafe_fn_fails.stv:4:91: false whenever this call is reached
   fix: correct the arguments, or call only where the clause holds
+=== conformance/effects/cycle_closure_neg.stv
+cycle_closure_neg.stv:6:21: error[E1409]: recursive call cycle `closure in main.W.drop -> drop of W<u8> -> main.W.drop<u8> -> closure in main.W.drop` goes through a closure literal in `main.W.drop`
+  cycle_closure_neg.stv:6:21: this closure literal is part of the cycle
+  cycle_closure_neg.stv:6:38: next call of the cycle
+  cycle_closure_neg.stv:11:17: next call of the cycle
+  cycle_closure_neg.stv:7:25: next call of the cycle
+  fix: write the recursive part as a `rec fn` item and call it from the closure
+=== conformance/effects/cycle_generic_drop_neg.stv
+cycle_generic_drop_neg.stv:6:25: error[E1402]: recursive call cycle `main.W.drop<u16> -> main.make -> drop of W<u16> -> main.W.drop<u16>`: `main.W.drop` is not a `rec fn`
+  cycle_generic_drop_neg.stv:6:25: `main.W.drop` calls the next fn of the cycle here
+  cycle_generic_drop_neg.stv:10:23: next call of the cycle
+  cycle_generic_drop_neg.stv:10:23: next call of the cycle
+  cycle_generic_drop_neg.stv:10:4: also in this recursion, not a `rec fn`
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/cycle_glue_site_neg.stv
+cycle_glue_site_neg.stv:6:25: error[E1402]: recursive call cycle `main.N.drop -> main.make -> main.hold_one<N> -> drop of O<(N, u8)> -> drop of (N, u8) -> drop of N -> main.N.drop`: `main.N.drop` is not a `rec fn`
+  cycle_glue_site_neg.stv:6:25: `main.N.drop` calls the next fn of the cycle here
+  cycle_glue_site_neg.stv:21:19: next call of the cycle
+  cycle_glue_site_neg.stv:17:24: next call of the cycle
+  cycle_glue_site_neg.stv:13:9: next call of the cycle
+  cycle_glue_site_neg.stv:13:9: next call of the cycle
+  cycle_glue_site_neg.stv:13:9: next call of the cycle
+  cycle_glue_site_neg.stv:17:4: also in this recursion, not a `rec fn`
+  cycle_glue_site_neg.stv:21:4: also in this recursion, not a `rec fn`
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/cycle_same_name_neg.stv
+cycle_same_name_neg.stv:6:25: error[E1402]: recursive call cycle `main.W.drop -> main.both -> drop of W<u8> -> main.W.drop`: `main.W.drop` is not a `rec fn`
+  cycle_same_name_neg.stv:6:25: `main.W.drop` calls the next fn of the cycle here
+  cycle_same_name_neg.stv:18:9: next call of the cycle
+  cycle_same_name_neg.stv:18:9: next call of the cycle
+  cycle_same_name_neg.stv:11:8: also in this recursion, not a `rec fn`
+  cycle_same_name_neg.stv:16:4: also in this recursion, not a `rec fn`
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/cycle_two_shortest_neg.stv
+cycle_two_shortest_neg.stv:4:12: error[E1402]: recursive call cycle `main.again<u16> -> main.right<u16> -> main.top -> main.again<u16>`: `main.again` is not a `rec fn`
+  cycle_two_shortest_neg.stv:4:12: `main.again` calls the next fn of the cycle here
+  cycle_two_shortest_neg.stv:10:43: next call of the cycle
+  cycle_two_shortest_neg.stv:12:48: next call of the cycle
+  cycle_two_shortest_neg.stv:8:4: also in this recursion, not a `rec fn`
+  cycle_two_shortest_neg.stv:10:4: also in this recursion, not a `rec fn`
+  cycle_two_shortest_neg.stv:12:4: also in this recursion, not a `rec fn`
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 === conformance/effects/dead_closure_neg.stv
 dead_closure_neg.stv:25:46: error[E1401]: `main.live` denies `trap`, but it reaches `main.live.0`, which may trap
   dead_closure_neg.stv:25:46: `main.live` must not have `trap`
@@ -1607,6 +1649,27 @@ trap_neg.stv:7:29: error[E1401]: `main.g` denies `trap`, but it reaches `main.h`
   trap_neg.stv:8:12: call on the way
   trap_neg.stv:4:14: `main.h` may trap here
   fix: remove `trap` from the deny clause, or change the calls so that `main.h` is not reached
+=== conformance/effects/try_convert_alloc_neg.stv
+try_convert_alloc_neg.stv:14:44: error[E1401]: `main.app` denies `alloc`, but it reaches `runtime.alloc.free`, which frees memory
+  try_convert_alloc_neg.stv:14:44: `main.app` must not have `alloc`
+  try_convert_alloc_neg.stv:15:28: call on the way
+  <ROOT>/std/vec.stv:LL:CC: call on the way
+  try_convert_alloc_neg.stv:8:68: drop on the way
+  <ROOT>/std/path.stv:LL:CC: drop on the way
+  <ROOT>/std/path.stv:LL:CC: drop on the way
+  fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
+=== conformance/effects/try_convert_cycle_neg.stv
+try_convert_cycle_neg.stv:7:15: error[E1402]: recursive call cycle `main.App.from_err -> main.app -> main.App.from_err`: `main.App.from_err` is not a `rec fn`
+  try_convert_cycle_neg.stv:7:15: `main.App.from_err` calls the next fn of the cycle here
+  try_convert_cycle_neg.stv:17:61: next call of the cycle
+  try_convert_cycle_neg.stv:17:4: also in this recursion, not a `rec fn`
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/try_convert_rank_neg.stv
+try_convert_rank_neg.stv:22:19: error[E1405]: `main.bad` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 5>` (rank 5): locks are taken in increasing rank order
+  try_convert_rank_neg.stv:22:19: acquires rank 1 here
+  try_convert_rank_neg.stv:21:9: `MutexGuard<u32, 5>` held from here
+  try_convert_rank_neg.stv:10:27: call on the way
+  fix: release the guard before this call, give `Mutex<u32, 1>` a rank above 5, or take two mutexes of one rank together with `sync.lock_pair`
 === conformance/effects/turbofish_fn_args.stv
 turbofish_fn_args.stv:47:34: error[E1401]: `main.many_literal` denies `io`, but it reaches `runtime_x86_64.sys.sc`, which makes a system call
   turbofish_fn_args.stv:47:34: `main.many_literal` must not have `io`

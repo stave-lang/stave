@@ -94,6 +94,33 @@ impl lw.Lower {
             self.value(lw.opnd(model.O_STR, s), rt);
             return;
         }
+        if tk == terminals.T_BYTE_LIT {
+            let (st, b) = consteval.byte_value(consteval.quoted_text(x.t, x.set, x.cut, self.it, a));
+            if st != consteval.BY_OK {
+                self.internal(a, "malformed byte");
+                self.never_value();
+                return;
+            }
+            let u8t = self.t_int(false, types.W_8);
+            let v = self.int(b as u64);
+            self.value(v, u8t);
+            return;
+        }
+        if tk == terminals.T_BYTE_STR_LIT {
+            let mut bytes = vec.Vec::<u8>.new();
+            if consteval.byte_str(consteval.quoted_text(x.t, x.set, x.cut, self.it, a), &mut bytes) != consteval.BY_OK {
+                self.internal(a, "malformed byte string");
+                self.never_value();
+                return;
+            }
+            let s = self.string(x, bytes.as_slice());
+            let u8t = self.t_int(false, types.W_8);
+            let sl = self.tab.key(types.TK_SLICE, u8t, 0);
+            let rt = self.t_ref(false, sl);
+            let v = self.emit_u8_slice_of_str(s);
+            self.value(v, rt);
+            return;
+        }
         if tk == terminals.T_FMT_LIT {
             self.enter_fstring(x, n);
             return;

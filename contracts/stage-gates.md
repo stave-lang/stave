@@ -32,7 +32,7 @@ names them.
 
 **Field rules** (both compilers):
 - `tokens` `KIND`: a named terminal of grammar.ebnf by its name (`Ident`, `IntLit`, `FloatLit`,
-  `StrLit`, `FmtLit`, `CharLit`); a keyword or punctuation terminal by its text (`fn`, `.{`, `as%`,
+  `StrLit`, `FmtLit`, `CharLit`, `ByteLit`, `ByteStrLit`); a keyword or punctuation terminal by its text (`fn`, `.{`, `as%`,
   `...`); a lexical error token is `ERROR`. An f-string is one `FmtLit` token. Comments,
   whitespace, and EOF have no line. A file with E0001 or E0002 lists only the tokens before the
   stop point.

@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+
+struct Handle { fd: i32 }
+impl Drop for Handle { fn drop(&mut self) {} }
+impl cmp.Eq for Handle {}
+impl clone.Clone for Handle {} //~ ERROR E0222
+
+struct Own { fd: i32 }
+impl Drop for Own { fn drop(&mut self) {} }
+impl clone.Clone for Own { fn clone(&self) -> Self { return Own.{ fd: self.fd + 1 }; } }
+
+struct Holds { a: Own, b: u32 }
+impl clone.Clone for Holds {}
+
+struct Tried { a: Handle }
+impl clone.Clone for Tried {}
+
+fn main() {}

@@ -58,6 +58,7 @@ pub struct Known {
     pub errtrace_restart: u32,
     pub errtrace_save: u32,
     pub errtrace_restore: u32,
+    pub convert_kept: u32,
     // `runtime.thread.entry` (requested by a body that starts a thread)
     pub thread_entry: u32,
     // `runtime.cpu`: `features`, the static `WORD`, `init`, `trace`
@@ -148,6 +149,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         errtrace_restart: NONE,
         errtrace_save: NONE,
         errtrace_restore: NONE,
+        convert_kept: NONE,
         thread_entry: NONE,
         cpu_features: NONE,
         cpu_word: NONE,
@@ -198,6 +200,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.errtrace_restart = kn.find("runtime.errtrace.restart");
     kn.errtrace_save = kn.find("runtime.errtrace.save");
     kn.errtrace_restore = kn.find("runtime.errtrace.restore");
+    kn.convert_kept = kn.find("std.convert.kept");
     kn.thread_entry = kn.find("runtime.thread.entry");
     kn.cpu_features = kn.find("runtime.cpu.features");
     kn.cpu_word = kn.find("runtime.cpu.WORD");

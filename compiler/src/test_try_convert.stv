@@ -1,0 +1,88 @@
+import dump;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import ir.types;
+import std.debug;
+import std.mem;
+
+const NONE: u32 = tc_facts.NONE;
+
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub enum Result<T: view, E: view> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+const CONVERT: &str = "pub trait FromErr<E> {\n    fn from_err(e: E) -> Self;\n}\n";
+
+const HEAD: &str = "import std.convert;\nstruct A { pub n: u32 }\nstruct B { pub n: u32 }\nstruct C { pub n: u32 }\nimpl convert.FromErr<A> for C {\n    fn from_err(e: A) -> Self { return C.{ n: e.n }; }\n}\nimpl convert.FromErr<B> for C {\n    fn from_err(e: B) -> Self { return C.{ n: e.n }; }\n}\nfn a(n: u32) -> Result<u32, A> { return Result.Err(A.{ n: n }); }\n";
+
+fn check(body: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
+    let src = f"{HEAD}{body}";
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", &src);
+    k.file(s, "core", CORE);
+    k.file(s, "convert", CONVERT);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    return (o, sg, tc);
+}
+
+fn tok(o: &test_kit.Out, pat: &str, k: usize) -> u32 {
+    let off = o.at(0, pat, k);
+    let ft = o.toks.file_tok.as_slice();
+    for g in ft[0]..ft[1] {
+        if o.toks.start.as_slice()[g as usize] == off { return g; }
+    }
+    return NONE;
+}
+
+fn same_call(fx: &tc_facts.Facts, a: usize, b: usize) {
+    debug.assert(fx.decl.as_slice()[a] == fx.decl.as_slice()[b], "one trait method");
+    debug.assert(fx.ty.as_slice()[a] == fx.ty.as_slice()[b], "one `Self`");
+    debug.assert(fx.val.as_slice()[a] == fx.val.as_slice()[b], "one value");
+    debug.assert(fx.idx.as_slice()[a] == fx.idx.as_slice()[b] && fx.meth.as_slice()[a] == fx.meth.as_slice()[b], "the columns a call leaves alone");
+    debug.assert(fx.derefs.as_slice()[a] == fx.derefs.as_slice()[b] && fx.adj.as_slice()[a] == fx.adj.as_slice()[b], "no receiver");
+    for i in 0..2usize {
+        let (k, x, y) = fx.binding(a, i);
+        let (k2, x2, y2) = fx.binding(b, i);
+        debug.assert(k == types.GA_TYPE && k == k2 && x == x2 && y == y2, "the trait's argument, then `Self`");
+    }
+}
+
+test fn the_row_of_a_converting_try_is_the_row_of_the_call_with_the_trait_named() {
+    let (o, sg, tc) = check("fn f() -> Result<u32, C> { return Result.Ok(a(1)?); }\nfn g(e: A) -> C { return convert.FromErr::<A>.from_err(e); }\nfn main() {}\n");
+    let fx = &tc.fx;
+    debug.assert(tc.dg.len() == 0, "no error");
+    let q = tok(&o, "?);", 0);
+    let t = fx.find_kind(q, tc_facts.T_TRAIT);
+    let y = fx.find_kind(q, tc_facts.T_TRY);
+    debug.assert(y != NONE, "the row of the `?`");
+    debug.assert(t != NONE, "the row of the call beside it");
+    let e = fx.find_kind(tok(&o, "(e); }\nfn main", 0), tc_facts.T_TRAIT);
+    debug.assert(e != NONE, "the explicit call");
+    same_call(fx, t as usize, e as usize);
+}
+
+test fn a_try_between_equal_errors_asks_nothing() {
+    let (o, _, tc) = check("fn f() -> Result<u32, A> { return Result.Ok(a(1)?); }\nfn main() {}\n");
+    let q = tok(&o, "?);", 0);
+    let y = tc.fx.find_kind(q, tc_facts.T_TRY);
+    debug.assert(tc.dg.len() == 0 && y != NONE, "no error, the row of the `?`");
+    debug.assert(tc.fx.find(q) == y && tc.fx.meth.as_slice()[y as usize] == NONE, "no call, no missing impl");
+}
+
+test fn a_missing_impl_is_kept_on_the_row() {
+    let (o, sg, tc) = check("fn f() -> Result<u32, B> { return Result.Ok(a(1)?); }\nfn main() {}\n");
+    let q = tok(&o, "?);", 0);
+    let y = tc.fx.find_kind(q, tc_facts.T_TRY) as usize;
+    let want = tc.fx.meth.as_slice()[y];
+    debug.assert(tc.dg.len() == 0, "worded after the bodies");
+    debug.assert(want != NONE && sg.cx.tab.tag_of(want) == types.TK_ADT && sg.cx.tab.a_of(want) == o.item(o.module("main"), "B"), "the error type the fn returns");
+    debug.assert(tc.fx.find_kind(q, tc_facts.T_TRAIT) == NONE, "no call");
+}

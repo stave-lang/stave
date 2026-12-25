@@ -1,0 +1,49 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+import std.hash;
+import std.vec;
+
+struct Float { ok: u32, x: f32, y: f64 }
+impl cmp.Eq for Float {} //~ ERROR E0222
+impl cmp.Ord for Float {} //~ ERROR E0222
+impl hash.Hash for Float {} //~ ERROR E0222
+impl clone.Clone for Float {}
+
+struct Inside { a: [f32; 4], b: Option<f64> }
+impl cmp.Eq for Inside {} //~ ERROR E0222
+impl cmp.Ord for Inside {} //~ ERROR E0222
+impl hash.Hash for Inside {} //~ ERROR E0222
+
+struct Maybe { b: Option<f64> }
+impl cmp.Eq for Maybe {} //~ ERROR E0222
+
+struct Free<T> { n: u32, t: T }
+impl<T> cmp.Eq for Free<T> {} //~ ERROR E0222
+impl<T: cmp.Eq> cmp.Ord for Free<T> {} //~ ERROR E0222
+impl<T: cmp.Ord> hash.Hash for Free<T> {} //~ ERROR E0222
+impl<T: hash.Hash> clone.Clone for Free<T> {} //~ ERROR E0222
+
+struct Rows<T> { t: [T; 2] }
+impl<T> cmp.Eq for Rows<T> {} //~ ERROR E0222
+
+enum Mixed { A, B(u32, *const u8), C { p: *mut u32 } }
+impl cmp.Eq for Mixed {} //~ ERROR E0222
+impl clone.Clone for Mixed {} //~ ERROR E0222
+
+struct Plain { n: u32 }
+struct Holder { p: Plain }
+impl cmp.Eq for Holder {} //~ ERROR E0222
+
+view struct Lent { m: &mut u32 }
+impl cmp.Eq for Lent {} //~ ERROR E0222
+
+view struct Calls { f: fn(u32) -> u32 }
+impl hash.Hash for Calls {} //~ ERROR E0222
+
+struct Many { v: [Plain; 3], n: u32 }
+impl clone.Clone for Many {} //~ ERROR E0222
+
+fn uses(a: &Holder, b: &Holder) -> bool { return a.eq(b); }
+
+fn main() {}

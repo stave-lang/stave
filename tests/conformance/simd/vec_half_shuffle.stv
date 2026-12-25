@@ -1,0 +1,275 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.debug;
+import std.io;
+
+fn zip_ref<T: Copy>(a: &[T], b: &[T], hi: bool, out: &mut [T]) {
+    let n = a.len();
+    let at = if hi then n / 2 else 0;
+    for i in 0..n {
+        out[i] = if i % 2 == 0 then a[at + i / 2] else b[at + i / 2];
+    }
+}
+
+fn unzip_ref<T: Copy>(a: &[T], b: &[T], odd: bool, out: &mut [T]) {
+    let n = a.len();
+    let first = if odd then 1usize else 0usize;
+    for i in 0..n {
+        out[i] = if i < n / 2 then a[2 * i + first] else b[2 * i - n + first];
+    }
+}
+
+struct Tally {
+    checks: u32,
+    bad: u32,
+}
+
+impl Tally {
+    fn same<T: Copy + cmp.Eq>(&mut self, name: &str, step: u32, got: &[T], want: &[T]) {
+        self.checks = self.checks + 1;
+        let mut ok = got.len() == want.len();
+        for i in 0..got.len() {
+            if i < want.len() && !got[i].eq(&want[i]) { ok = false; }
+        }
+        if !ok {
+            self.bad = self.bad + 1;
+            io.print(f"{name} step {step} differs\n");
+        }
+    }
+}
+
+fn shuffle_f16x2(r: &mut Tally) {
+    let mut a: [u16; 2] = [0; 2];
+    let mut b: [u16; 2] = [0; 2];
+    let mut got: [u16; 2] = [0; 2];
+    let mut want: [u16; 2] = [0; 2];
+    for i in 0..2usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x2.load(&a, 0).bitcast::<f16x2>();
+    let vb = u16x2.load(&b, 0).bitcast::<f16x2>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("f16x2", 8, &got, &b);
+}
+
+fn shuffle_f16x4(r: &mut Tally) {
+    let mut a: [u16; 4] = [0; 4];
+    let mut b: [u16; 4] = [0; 4];
+    let mut got: [u16; 4] = [0; 4];
+    let mut want: [u16; 4] = [0; 4];
+    for i in 0..4usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x4.load(&a, 0).bitcast::<f16x4>();
+    let vb = u16x4.load(&b, 0).bitcast::<f16x4>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("f16x4", 8, &got, &b);
+}
+
+fn shuffle_f16x8(r: &mut Tally) {
+    let mut a: [u16; 8] = [0; 8];
+    let mut b: [u16; 8] = [0; 8];
+    let mut got: [u16; 8] = [0; 8];
+    let mut want: [u16; 8] = [0; 8];
+    for i in 0..8usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x8.load(&a, 0).bitcast::<f16x8>();
+    let vb = u16x8.load(&b, 0).bitcast::<f16x8>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("f16x8", 8, &got, &b);
+}
+
+fn shuffle_bf16x2(r: &mut Tally) {
+    let mut a: [u16; 2] = [0; 2];
+    let mut b: [u16; 2] = [0; 2];
+    let mut got: [u16; 2] = [0; 2];
+    let mut want: [u16; 2] = [0; 2];
+    for i in 0..2usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x2.load(&a, 0).bitcast::<bf16x2>();
+    let vb = u16x2.load(&b, 0).bitcast::<bf16x2>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x2>().store(&mut got, 0);
+    r.same("bf16x2", 8, &got, &b);
+}
+
+fn shuffle_bf16x4(r: &mut Tally) {
+    let mut a: [u16; 4] = [0; 4];
+    let mut b: [u16; 4] = [0; 4];
+    let mut got: [u16; 4] = [0; 4];
+    let mut want: [u16; 4] = [0; 4];
+    for i in 0..4usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x4.load(&a, 0).bitcast::<bf16x4>();
+    let vb = u16x4.load(&b, 0).bitcast::<bf16x4>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x4>().store(&mut got, 0);
+    r.same("bf16x4", 8, &got, &b);
+}
+
+fn shuffle_bf16x8(r: &mut Tally) {
+    let mut a: [u16; 8] = [0; 8];
+    let mut b: [u16; 8] = [0; 8];
+    let mut got: [u16; 8] = [0; 8];
+    let mut want: [u16; 8] = [0; 8];
+    for i in 0..8usize {
+        a[i] = ((i + 1) *% 0x0101010101010101) as% u16;
+        b[i] = ((i + 129) *% 0x0101010101010101) as% u16;
+    }
+    let va = u16x8.load(&a, 0).bitcast::<bf16x8>();
+    let vb = u16x8.load(&b, 0).bitcast::<bf16x8>();
+    let lo = va.zip_lo(vb);
+    let hi = va.zip_hi(vb);
+    let even = va.unzip_even(vb);
+    let odd = va.unzip_odd(vb);
+    zip_ref(&a, &b, false, &mut want);
+    lo.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 1, &got, &want);
+    zip_ref(&a, &b, true, &mut want);
+    hi.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 2, &got, &want);
+    unzip_ref(&a, &b, false, &mut want);
+    even.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 3, &got, &want);
+    unzip_ref(&a, &b, true, &mut want);
+    odd.bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 4, &got, &want);
+    lo.unzip_even(hi).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 5, &got, &a);
+    lo.unzip_odd(hi).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 6, &got, &b);
+    even.zip_lo(odd).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 7, &got, &a);
+    even.zip_hi(odd).bitcast::<u16x8>().store(&mut got, 0);
+    r.same("bf16x8", 8, &got, &b);
+}
+
+fn main() {
+    let mut r = Tally.{ checks: 0, bad: 0 };
+    shuffle_f16x2(&mut r);
+    shuffle_f16x4(&mut r);
+    shuffle_f16x8(&mut r);
+    shuffle_bf16x2(&mut r);
+    shuffle_bf16x4(&mut r);
+    shuffle_bf16x8(&mut r);
+    let n = r.checks;
+    let bad = r.bad;
+    io.print(f"{n} checks, {bad} differ\n");
+    debug.assert(n > 0 && bad == 0, "every lane agrees with the scalar reference");
+}

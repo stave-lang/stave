@@ -5,9 +5,13 @@ import callgraph;
 import consteval;
 import decls;
 import diag;
+import diag_forget;
 import diag_sigs;
 import diag_tc;
+import dup_consts;
+import files;
 import intern;
+import items;
 import layout;
 import lex;
 import modules;
@@ -17,7 +21,9 @@ import tc_facts;
 import tc_rows;
 import tc_sizes;
 import text;
+import unsized_check;
 import ir.types;
+import prims.col;
 import std.mem;
 import std.vec;
 
@@ -26,7 +32,7 @@ const ERR: u32 = types.ERR;
 
 // Emits E0911 diagnostics for instantiated generic fns in `cg` whose held values, temporaries, or
 // type/row layout queries depend on generic parameters.
-pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &tc_rows.Typeck, cg: &callgraph.Graph) {
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tc: &tc_rows.Typeck, cg: &callgraph.Graph) {
     let nd = ds.decls();
     let (tqp_lo, tqp_idx) = tc_sizes.bucket_by_decl(nd, tc.tqp_d.as_slice(), tc.tqp_pass.as_slice(), tc.last_pass.as_slice());
     let mut args = vec.Vec::<u32>.new();
@@ -34,6 +40,11 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modu
     let mut ty_buf = vec.Vec::<u8>.new();
     let mut b_buf = vec.Vec::<u8>.new();
     let sc0 = [0u32, 0u32, 0u32, 0u32];
+    let mut endless = false;
+    let pk = Pack.{ cg: cg, ds: ds, fl: fl, md: md };
+    let mut back = Back.{ lo: vec.Vec::<u32>.new(), src: vec.Vec::<u32>.new(), site: vec.Vec::<u32>.new(), mark: vec.Vec::<u32>.new(), epoch: 0 };
+    let mut lib_types = vec.Vec::<u32>.new();
+    for k in 0..d.len() { endless = endless || d.code.as_slice()[k] == 423 || d.code.as_slice()[k] == 5; }
     for n in 0..cg.nodes() {
         if cg.kind.as_slice()[n] != callgraph.NK_FN { continue; }
         let decl = cg.decl.as_slice()[n];
@@ -68,6 +79,7 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modu
                 d.arg("bytes", b_buf.as_slice());
                 d.arg("instance", name.as_slice());
             }
+            back.call_place(d, &pk, lx, set, t, cut, n as% u32);
             d.end(f, s, z);
         } else if sum > tc_facts.MAX_FRAME_BYTES {
             inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
@@ -77,8 +89,10 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modu
             d.begin(911, "frame");
             d.arg("fn", name.as_slice());
             d.arg("bytes", b_buf.as_slice());
+            back.call_place(d, &pk, lx, set, t, cut, n as% u32);
             d.end(f, s, z);
         } else {
+            let mut said = false;
             for j in 0..tqp_rows.len() {
                 let qt = tc.tqp_ty.as_slice()[tqp_rows[j] as usize];
                 if !sigs.has_params(&sg.cx.tab, qt) { continue; }
@@ -86,6 +100,8 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modu
                 if it == NONE || it == ERR || sigs.has_params(&sg.cx.tab, it) || consteval.has_error(&sg.cx.tab, it) { continue; }
                 let (st, _, _) = consteval.type_layout(&mut sg.cx, ds, it, 0);
                 if st == layout.LS_OK { continue; }
+                said = true;
+                if st != layout.LS_OVER && repeated(&pk, n, it, &mut lib_types) { break; }
                 inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
                 ty_buf.clear();
                 diag_sigs.display(&mut ty_buf, sg, ds, nm, &sc0, it);
@@ -93,10 +109,116 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modu
                 d.begin(911, if st == layout.LS_OVER then "overflow" else "instance-layout");
                 d.arg("type", ty_buf.as_slice());
                 d.arg("fn", name.as_slice());
+                back.call_place(d, &pk, lx, set, t, cut, n as% u32);
                 d.end(f, s, z);
                 break;
             }
+            let ut = if said || endless then NONE else unsized_check.instance_value(sg, ds, held, temps, args.as_slice());
+            if ut != NONE && !repeated(&pk, n, ut, &mut lib_types) {
+                inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
+                ty_buf.clear();
+                diag_sigs.display(&mut ty_buf, sg, ds, nm, &sc0, ut);
+                let (f, s, z) = decls.span(ds, md, lx, set, t, decl);
+                d.begin(911, "instance-layout");
+                d.arg("type", ty_buf.as_slice());
+                d.arg("fn", name.as_slice());
+                back.call_place(d, &pk, lx, set, t, cut, n as% u32);
+                d.end(f, s, z);
+            }
         }
+    }
+}
+
+view struct Pack {
+    cg: &callgraph.Graph,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+}
+
+impl Pack {
+    fn is_users(&self, n: u32) -> bool {
+        let mut m = n as usize;
+        while self.cg.up.as_slice()[m] != NONE { m = self.cg.up.as_slice()[m] as usize; }
+        let c = self.cg.decl.as_slice()[m];
+        return c != NONE && !dup_consts.is_builtin_decl(self.ds, self.md, self.fl, c);
+    }
+}
+
+fn repeated(pk: &Pack, n: usize, ty: u32, seen: &mut vec.Vec<u32>) -> bool {
+    if pk.is_users(n as% u32) { return false; }
+    for i in 0..seen.len() {
+        if seen.as_slice()[i] == ty { return true; }
+    }
+    seen.push(ty);
+    return false;
+}
+
+struct Back {
+    lo: vec.Vec<u32>,
+    src: vec.Vec<u32>,
+    site: vec.Vec<u32>,
+    mark: vec.Vec<u32>,
+    epoch: u32,
+}
+
+impl Back {
+    fn fill(&mut self, cg: &callgraph.Graph) {
+        let nn = cg.nodes();
+        let ne = cg.to.len();
+        self.mark = col.filled(nn, 0u32);
+        let mut lo = col.filled(nn + 1, 0u32);
+        for e in 0..ne {
+            let m = cg.to.as_slice()[e] as usize + 1;
+            let v = lo.as_slice()[m] + 1;
+            lo.as_mut_slice()[m] = v;
+        }
+        for m in 0..nn {
+            let v = lo.as_slice()[m + 1] + lo.as_slice()[m];
+            lo.as_mut_slice()[m + 1] = v;
+        }
+        let mut at = vec.Vec::<u32>.from_slice(lo.as_slice());
+        self.src = col.filled(ne, NONE);
+        self.site = col.filled(ne, NONE);
+        for n in 0..nn {
+            for e in cg.lo.as_slice()[n] as usize..cg.lo.as_slice()[n + 1] as usize {
+                let m = cg.to.as_slice()[e] as usize;
+                let k = at.as_slice()[m] as usize;
+                at.as_mut_slice()[m] = k as% u32 + 1;
+                self.src.as_mut_slice()[k] = n as% u32;
+                self.site.as_mut_slice()[k] = cg.site.as_slice()[e];
+            }
+        }
+        self.lo = lo;
+    }
+
+    fn user_call(&mut self, pk: &Pack, n: u32) -> u32 {
+        if self.lo.len() == 0 { self.fill(pk.cg); }
+        self.epoch = self.epoch + 1;
+        let mut q = vec.Vec::<u32>.new();
+        q.push(n);
+        self.mark.as_mut_slice()[n as usize] = self.epoch;
+        let mut i: usize = 0;
+        while i < q.len() {
+            let m = q.as_slice()[i] as usize;
+            for k in self.lo.as_slice()[m] as usize..self.lo.as_slice()[m + 1] as usize {
+                let c = self.src.as_slice()[k];
+                let x = self.site.as_slice()[k];
+                if x != NONE && x != callgraph.SITE_UNKNOWN && pk.is_users(c) { return x; }
+                if self.mark.as_slice()[c as usize] == self.epoch { continue; }
+                self.mark.as_mut_slice()[c as usize] = self.epoch;
+                q.push(c);
+            }
+            i = i + 1;
+        }
+        return NONE;
+    }
+
+    fn call_place(&mut self, d: &mut diag.Diags, pk: &Pack, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: u32) {
+        let x = self.user_call(pk, n);
+        if x == NONE { return; }
+        let (f, s, z) = diag_forget.site_span(lx, set, t, cut, x);
+        d.role("call", f, s, z);
     }
 }
 

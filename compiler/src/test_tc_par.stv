@@ -1,3 +1,4 @@
+import const_settle;
 import consteval;
 import diag_sigs;
 import dump;
@@ -168,7 +169,7 @@ fn same_at(dir: &str, src: &str, unknown: &str, chunk: usize) -> (Res, Res) {
     same_reports(&x.dg, &y.dg);
     same_reports(&x.em, &y.em);
     debug.assert(x.amb.len() == y.amb.len() && x.miss.as_slice().eq(y.miss.as_slice()), "what the reports name");
-    debug.assert(fx.op_d.as_slice().eq(fy.op_d.as_slice()) && fx.op_why.as_slice().eq(fy.op_why.as_slice()), "why each check is open");
+    debug.assert(fx.op_d.as_slice().eq(fy.op_d.as_slice()), "the open checks");
     return (a, b);
 }
 
@@ -226,7 +227,7 @@ const RARE: &str = "import std.core;\nstruct P { a: u32, b: u16 }\nstruct Q { a:
 test fn rare_rows_of_several_chunks() {
     for k in 0..CUTS.len() {
         let (a, _) = same_at("", RARE, "K", CUTS[k]);
-        debug.assert(a.tc.em.len() == 1 && a.tc.amb.len() > 0 && a.tc.miss.len() == 2 && a.tc.fx.op_d.len() == 1, "a row of each kind");
+        debug.assert(a.tc.em.len() == 1 && a.tc.amb.len() > 0 && a.tc.miss.len() == 2, "a row of each kind");
     }
 }
 
@@ -315,4 +316,27 @@ test fn the_copied_tables_hold_no_more_types_than_the_program_has_nodes() {
     debug.assert(tc_par.runners(16, 200, 120_000, 20_000) == 6, "as many copies as nodes allow");
     debug.assert(tc_par.runners(16, 200, 120_000, 900_000) == 1, "one large table is copied once");
     debug.assert(tc_par.runners(16, 3, 120_000, 0) == 3 && tc_par.runners(16, 0, 10, 5) == 0, "no more runners than chunks");
+}
+
+test fn a_type_that_differs_from_the_checkers_is_an_internal_error() {
+    let src = "fn add(a: u32) -> u32 { return a + 1; }\nfn used(a: u32) -> u32 { return add(a) + 2; }\nconst K: u32 = used(1);\nfn main() {}\n";
+    let mut r = check(src, 100000);
+    debug.assert(r.sg.cx.run.clash.len() == 0 && r.sg.cx.rep.len() == 0, "the same types");
+    let node = r.o.ds.node.as_slice()[r.o.item(r.o.module("main"), "add") as usize];
+    let mut at: usize = 0;
+    for n in 0..r.o.tree.nodes() {
+        if r.o.tree.kind.as_slice()[n] == node_kinds.KIND_ADD && at == 0 { at = n; }
+    }
+    debug.assert(node != NONE && at != 0, "the sum in `add`");
+    let was = r.tc.nty.as_slice()[at];
+    r.tc.nty.as_mut_slice()[at] = r.tc.t_bool;
+    let p = tc_par.Prog.{ ds: &r.o.ds, fl: &r.o.fl, md: &r.o.md, nm: &r.o.nm, set: &r.o.set, t: &r.o.toks, cut: &r.o.cut, tree: &r.o.tree, base_feats: 0 };
+    r.sg.cx.run.ran.push(r.o.item(r.o.module("main"), "used"));
+    const_settle.settle(&r.tc, &mut r.sg, &p);
+    debug.assert(test_kit.has(r.sg.cx.run.clash.as_slice(), "internal compiler error: const-expr: the code of `add`"), "the fn reached through a call is compared too");
+    r.sg.cx.run.clash.clear();
+    r.tc.nty.as_mut_slice()[at] = was;
+    r.sg.cx.run.ran.push(r.o.item(r.o.module("main"), "used"));
+    const_settle.settle(&r.tc, &mut r.sg, &p);
+    debug.assert(r.sg.cx.run.clash.len() == 0, "the types agree again");
 }

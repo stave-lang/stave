@@ -1,0 +1,83 @@
+//~ STDOUT vec_narrow_sat_unsigned_wide.stdout
+//~ TARGET x86_64-linux-v3
+import std.cmp;
+import std.debug;
+import std.io;
+
+struct Tally {
+    checks: u32,
+    bad: u32,
+}
+
+impl Tally {
+    fn same<T: Copy + cmp.Eq>(&mut self, name: &str, step: u32, got: &[T], want: &[T]) {
+        self.checks = self.checks + 1;
+        let mut ok = got.len() == want.len();
+        for i in 0..got.len() {
+            if i < want.len() && !got[i].eq(&want[i]) { ok = false; }
+        }
+        if !ok {
+            self.bad = self.bad + 1;
+            io.print(f"{name} step {step} differs\n");
+        }
+    }
+}
+
+fn sat_i16x16(r: &mut Tally) needs(avx2) {
+    let src: [i16; 32] = [-2, -1, 0, 1, 2, 125, 126, 127, 128, 129, 253, 254, 255, 256, 257, 32765, 32766, 32767, -32768, -32767, -32766, -257, -256, -255, -254, -253, -129, -128, -127, -126, -125, 1];
+    let mut at: usize = 0;
+    while at < 32 {
+        let mut got: [u8; 32] = [0; 32];
+        let mut want: [u8; 32] = [0; 32];
+        for i in 0..32usize {
+            let v = src[at + i];
+            want[i] = if v < 0 then 0 else if v > 255 then 255 else v as% u8;
+        }
+        i16x16.load(&src, at).narrow_sat_unsigned(i16x16.load(&src, at + 16)).store(&mut got, 0);
+        r.same("i16x16", at as% u32, &got, &want);
+        at = at + 32;
+    }
+}
+
+fn sat_i32x8(r: &mut Tally) needs(avx2) {
+    let src: [i32; 32] = [-2, -1, 0, 1, 2, 32765, 32766, 32767, 32768, 32769, 65533, 65534, 65535, 65536, 65537, 2147483645, 2147483646, 2147483647, -2147483648, -2147483647, -2147483646, -65537, -65536, -65535, -65534, -65533, -32769, -32768, -32767, -32766, -32765, 1];
+    let mut at: usize = 0;
+    while at < 32 {
+        let mut got: [u16; 16] = [0; 16];
+        let mut want: [u16; 16] = [0; 16];
+        for i in 0..16usize {
+            let v = src[at + i];
+            want[i] = if v < 0 then 0 else if v > 65535 then 65535 else v as% u16;
+        }
+        i32x8.load(&src, at).narrow_sat_unsigned(i32x8.load(&src, at + 8)).store(&mut got, 0);
+        r.same("i32x8", at as% u32, &got, &want);
+        at = at + 16;
+    }
+}
+
+fn sat_i64x4(r: &mut Tally) needs(avx2) {
+    let src: [i64; 32] = [-2, -1, 0, 1, 2, 2147483645, 2147483646, 2147483647, 2147483648, 2147483649, 4294967293, 4294967294, 4294967295, 4294967296, 4294967297, 9223372036854775805, 9223372036854775806, 9223372036854775807, -9223372036854775808, -9223372036854775807, -9223372036854775806, -4294967297, -4294967296, -4294967295, -4294967294, -4294967293, -2147483649, -2147483648, -2147483647, -2147483646, -2147483645, 1];
+    let mut at: usize = 0;
+    while at < 32 {
+        let mut got: [u32; 8] = [0; 8];
+        let mut want: [u32; 8] = [0; 8];
+        for i in 0..8usize {
+            let v = src[at + i];
+            want[i] = if v < 0 then 0 else if v > 4294967295 then 4294967295 else v as% u32;
+        }
+        i64x4.load(&src, at).narrow_sat_unsigned(i64x4.load(&src, at + 4)).store(&mut got, 0);
+        r.same("i64x4", at as% u32, &got, &want);
+        at = at + 8;
+    }
+}
+
+fn main() {
+    let mut r = Tally.{ checks: 0, bad: 0 };
+    sat_i16x16(&mut r);
+    sat_i32x8(&mut r);
+    sat_i64x4(&mut r);
+    let n = r.checks;
+    let bad = r.bad;
+    io.print(f"{n} checks, {bad} differ\n");
+    debug.assert(n > 0 && bad == 0, "every lane agrees with the scalar reference");
+}

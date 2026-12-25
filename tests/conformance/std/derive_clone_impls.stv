@@ -1,0 +1,49 @@
+//~ STDOUT derive_clone_impls.stdout
+import std.clone;
+import std.idx;
+import std.io;
+import std.string;
+import std.vec;
+
+struct Own { n: u32 }
+impl Drop for Own { fn drop(&mut self) { io.print(f"drop {self.n}\n"); } }
+impl clone.Clone for Own { fn clone(&self) -> Self { return Own.{ n: self.n + 10 }; } }
+
+fn twin<T: clone.Clone>(x: &T) -> T { return clone.Clone.clone(x); }
+
+fn main() {
+    let n = twin(&7u8) as u64 + twin(&7u16) as u64 + twin(&7u32) as u64 + twin(&7u64) + twin(&7usize) as u64;
+    let s = twin(&-7i8) as i64 + twin(&-7i16) as i64 + twin(&-7i32) as i64 + twin(&-7i64);
+    let f = twin(&1.5f32) == 1.5 && twin(&2.5f64) == 2.5 && twin(&true) && twin(&'x') == 'x';
+    io.print(f"scalars {n} {s} {f}\n");
+
+    let mut text = string.String.from_str("one");
+    let dup = twin(&text);
+    text.push_str(" more");
+    io.print(f"string {text} {dup}\n");
+
+    let mut v = vec.Vec::<vec.Vec<string.String>>.new();
+    for i in 0..3u32 {
+        let mut w = vec.Vec::<string.String>.new();
+        w.push(f"w{i}");
+        v.push(w);
+    }
+    let z = twin(&v);
+    v[1][0].push_str("!");
+    let (l, r) = (v[1][0].as_str(), z[1][0].as_str());
+    let len = z.len();
+    io.print(f"vec {l} {r} {len}\n");
+
+    let (left, name, bytes) = twin(&(1u32, dup, Option.Some([1u8, 2])));
+    let (last, id) = twin(&(name, idx.Id::<u32>.new(4)));
+    let at = id.index();
+    let mid = bytes.unwrap()[1];
+    io.print(f"tuples {left} {last} {mid} {at}\n");
+
+    let own = Option.Some(Own.{ n: 1 });
+    let other = twin(&own);
+    let none: Option<Own> = Option.None;
+    let empty = twin(&none).is_none();
+    io.print(f"option {empty}\n");
+    let _ = &other;
+}

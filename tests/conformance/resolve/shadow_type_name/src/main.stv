@@ -1,0 +1,15 @@
+//~ STDOUT main.stdout
+import std.io;
+import u64; //~ WARNING E0224
+import wide.f32x4 as lanes;
+import wide.vec;
+import never as gone;
+
+fn main() -> i32 {
+    let a: u32 = u64.low();
+    let b: f32x4 = f32x4.splat(1.0);
+    let c = b.reduce_add();
+    let n = lanes.count() + vec.len() + gone.none();
+    io.print(f"{a} {n} {c}\n");
+    return 0;
+}

@@ -16,6 +16,7 @@ import diag_reg;
 import prims.col;
 import prims.perm;
 import prims.sort;
+import source;
 import std.cell;
 import std.debug;
 import std.idx;
@@ -49,6 +50,8 @@ pub struct Diags {
     // per row, once a stage boundary after it is closed (`close_stage`): the stage that reported
     // it (`AT_*`)
     pub stage: vec.Vec<u8>,
+    pub no_edit: vec.Vec<bool>,
+    pub hidden: vec.Vec<bool>,
 }
 
 // The stages of a check in pipeline order, each a boundary `close_stage` marks: a row belongs to
@@ -240,6 +243,15 @@ pub fn ranks(strs: &diag_reg.Strs) -> vec.Vec<u32> {
     return perm.invert(p.as_slice());
 }
 
+fn move_place(set: &source.SourceSet, file: u32, start: &mut u32, size: &mut u32, made_size: u32) -> bool {
+    let r = set.gen.row_at(file, *start);
+    if r == idx.NONE { return false; }
+    let made = set.gen.in_body(r, *start);
+    *start = set.gen.origin(file, *start);
+    if made { *size = made_size; }
+    return made;
+}
+
 impl Diags {
     pub fn new() -> Diags {
         return Diags.{
@@ -263,6 +275,8 @@ impl Diags {
             bad: cell.Cell::<bool>.new(false),
             target: vec.Vec::<u8>.new(),
             stage: vec.Vec::<u8>.new(),
+            no_edit: vec.Vec::<bool>.new(),
+            hidden: vec.Vec::<bool>.new(),
         };
     }
 
@@ -273,6 +287,30 @@ impl Diags {
 
     pub fn len(&self) -> usize {
         return self.code.len();
+    }
+
+    pub fn hide(&mut self, rows: vec.Vec<bool>) {
+        self.hidden = rows;
+    }
+
+    pub fn is_hidden(&self, i: usize) -> bool {
+        return i < self.hidden.len() && self.hidden.as_slice()[i];
+    }
+
+    pub fn move_places(&mut self, set: &source.SourceSet, size: u32) {
+        self.no_edit = col.filled(self.len(), false);
+        for i in 0..self.len() {
+            if self.is_hidden(i) { continue; }
+            let mut made = move_place(set, self.file.as_slice()[i], &mut self.start.as_mut_slice()[i], &mut self.size.as_mut_slice()[i], size);
+            for r in self.rel_lo.as_slice()[i] as usize..self.rel_hi.as_slice()[i] as usize {
+                if move_place(set, self.rel_file.as_slice()[r], &mut self.rel_start.as_mut_slice()[r], &mut self.rel_size.as_mut_slice()[r], size) { made = true; }
+            }
+            self.no_edit.as_mut_slice()[i] = made;
+        }
+    }
+
+    pub fn has_edits(&self, i: usize) -> bool {
+        return i >= self.no_edit.len() || !self.no_edit.as_slice()[i];
     }
 
     // Opens a diagnostic of code number `number` (`E0018` is 18) in shape `case` ("" is the
@@ -429,7 +467,7 @@ impl Diags {
 
     // The rows in canonical order, duplicates dropped. `rank[f]` is file f's rank by (package
     // name, display path).
-    pub fn order(&self, rank: &[u32]) -> vec.Vec<u32> {
+    fn order_all(&self, rank: &[u32]) -> vec.Vec<u32> {
         let n = self.len();
         let mut fk = vec.Vec::<u32>.with_capacity(n);
         let mut off = vec.Vec::<u32>.with_capacity(n);
@@ -450,6 +488,14 @@ impl Diags {
             }
         }
         return p;
+    }
+
+    pub fn order(&self, rank: &[u32]) -> vec.Vec<u32> {
+        let p = self.order_all(rank);
+        if self.hidden.len() == 0 { return p; }
+        let mut out = vec.Vec::<u32>.with_capacity(p.len());
+        for r in &p { if !self.is_hidden(*r as usize) { out.push(*r); } }
+        return out;
     }
 
     // `order` when two rows tie on (file key, offset, code): the full key, least significant

@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+enum Plain { A, B, C }
+enum Pay { A(u8), B }
+enum Rec { A { x: u8 }, B }
+struct Held { e: Plain }
+
+const PAYLOAD: u32 = Option.Some(1u8) as u32; //~ ERROR E0204
+const WRAP: i32 = Plain.A as% i32; //~ ERROR E0204
+const TRUTH: bool = Plain.A as bool; //~ ERROR E0204
+
+fn f(e: Plain, p: Pay, r: Rec, s: &Held, o: Option<u8>) {
+    let a = p as u8; //~ ERROR E0204
+    let b = r as u32; //~ ERROR E0204
+    let c = o as u32; //~ ERROR E0204
+    let d = e as% u8; //~ ERROR E0204
+    let g = e as| u8; //~ ERROR E0204
+    let h = e as? u8; //~ ERROR E0204
+    let i = e as~ f32; //~ ERROR E0204
+    let j = e as bool; //~ ERROR E0204
+    let k = e as char; //~ ERROR E0204
+    let l = e as f32; //~ ERROR E0204
+    let m = 1u8 as Plain; //~ ERROR E0204
+    let n = &e as u8; //~ ERROR E0204
+    let q = s.e as u8 as i8; //~ ERROR E0204
+}
+
+fn generic<T>(t: T) -> u8 {
+    return t as u8; //~ ERROR E0204
+}
+
+fn main() {}

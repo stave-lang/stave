@@ -1,0 +1,26 @@
+//~ STDOUT method_value_args_run.stdout
+//~ EXIT 0
+import std.io;
+import std.vec;
+
+struct W<T> { n: T }
+
+impl<T> W<T> {
+    fn id(x: T) -> T { return x; }
+    fn own<U>(x: U) -> U { return x; }
+}
+
+fn twice(f: fn(u8) -> u8, x: u8) -> u8 { return f(f(x)); }
+
+fn main() {
+    let f: fn(u8) -> u8 = W.id;
+    let g: fn(u16) -> u16 = W::<u32>.own;
+    let a = f(3);
+    let b = g(700);
+    let c = twice(W.id, 5);
+    let made: fn() -> vec.Vec<u8> = vec.Vec.new;
+    let mut v = made();
+    v.push(9);
+    let d = v.len();
+    io.print(f"{a} {b} {c} {d}\n");
+}

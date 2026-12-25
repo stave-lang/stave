@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+fn f(p: *const str, s: &str) {
+    let a: str; //~ ERROR E0221
+    let b: str = "x"; //~ ERROR E0221
+    let c: (u8, [u8]) = (1, "x"); //~ ERROR E0221
+    let d: &[str; 2] = s; //~ ERROR E0221
+    let e = fn(s: str) -> usize { return s.len(); }; //~ ERROR E0221
+    let g = fn() -> [u8] { return "a"; }; //~ ERROR E0221
+    let h = unsafe("reads it") p.read(); //~ ERROR E0221
+    for x: str in 0u32..3 {} //~ ERROR E0221
+    let i = e("abc");
+}
+
+fn moved(s: &str) {
+    let a = *s; //~ ERROR E0504
+}
+
+fn main() {}

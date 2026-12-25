@@ -692,6 +692,18 @@ neon = { class = "N", recipe = "str q" }
 sve = { class = "N", recipe = "st1*" }
 
 [[op]]
+op = "vec.load_ptr"
+ty = ["any"]
+neon = { class = "N", recipe = "ldr q" }
+sve = { class = "N", recipe = "ld1*" }
+
+[[op]]
+op = "vec.store_ptr"
+ty = ["any"]
+neon = { class = "N", recipe = "str q" }
+sve = { class = "N", recipe = "st1*" }
+
+[[op]]
 op = "vec.load_aligned"
 ty = ["any"]
 neon = { class = "N", recipe = "ldr q" }
@@ -1015,6 +1027,61 @@ neon = { class = "N", recipe = "tbl" }
 sve = { class = "N", recipe = "tbl" }
 
 [[op]]
+op = "vec.zip_lo"
+ty = ["any8", "any16", "any32"]
+neon = { class = "M", recipe = "ext x2; ins; tbl" }
+sve = { class = "M", recipe = "ext x2; splice; tbl" }
+
+[[op]]
+op = "vec.zip_lo"
+ty = ["any64"]
+neon = { class = "M", recipe = "ext x2; ins" }
+sve = { class = "M", recipe = "ext x2; splice" }
+
+[[op]]
+op = "vec.zip_hi"
+ty = ["any8", "any16", "any32"]
+neon = { class = "M", recipe = "ext x2; ins; tbl" }
+sve = { class = "M", recipe = "ext x2; splice; tbl" }
+
+[[op]]
+op = "vec.zip_hi"
+ty = ["any64"]
+neon = { class = "M", recipe = "ext x2; ins" }
+sve = { class = "M", recipe = "ext x2; splice" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any8", "any16", "any32"]
+neon = { class = "M", recipe = "xtn x2; ins", note = "a truncating narrow of lanes twice as wide" }
+sve = { class = "N", recipe = "uzp1" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any64"]
+neon = { class = "M", recipe = "ext x2; ins" }
+sve = { class = "M", recipe = "ext x2; splice" }
+
+[[op]]
+op = "vec.unzip_even"
+ty = ["any8", "any16", "any32"]
+form = "narrow"
+neon = { class = "M", recipe = "ins; tbl; ext" }
+sve = { class = "M", recipe = "ins; tbl; ext", note = "NEON" }
+
+[[op]]
+op = "vec.unzip_odd"
+ty = ["any8", "any16", "any32"]
+neon = { class = "M", recipe = "tbl x2; ext x2; ins" }
+sve = { class = "M", recipe = "tbl x2; ext x2; splice" }
+
+[[op]]
+op = "vec.unzip_odd"
+ty = ["any64"]
+neon = { class = "M", recipe = "ext x2; ins" }
+sve = { class = "M", recipe = "ext x2; splice" }
+
+[[op]]
 op = "vec.lookup"
 ty = ["int8"]
 neon = { class = "N", recipe = "tbl" }
@@ -1223,6 +1290,18 @@ op = "vec.narrow_sat"
 ty = ["u16", "u32", "u64"]
 neon = { class = "M", recipe = "uqxtn; uqxtn; ins", note = "the key is the source lane type" }
 sve = { class = "M", recipe = "umin x2; uzp1" }
+
+[[op]]
+op = "vec.narrow_sat_unsigned"
+ty = ["i16", "i32"]
+neon = { class = "M", recipe = "smax x2; uqxtn x2; ins", note = "the maximum with 0, then the unsigned saturating narrow; the key is the source lane type" }
+sve = { class = "M", recipe = "smax x2; umin x2; uzp1" }
+
+[[op]]
+op = "vec.narrow_sat_unsigned"
+ty = ["i64"]
+neon = { class = "M", recipe = "cmgt; bsl; cmgt; bsl; uqxtn x2; ins" }
+sve = { class = "M", recipe = "smax x2; umin x2; uzp1" }
 
 # conversions
 
@@ -1875,6 +1954,43 @@ op = "vec.splat"
 ty = ["any"]
 neon = { class = "N", recipe = "dup" }
 sve = { class = "N", recipe = "dup" }
+
+[[op]]
+op = "vec.of"
+ty = ["any"]
+form = "const"
+neon = { class = "N", recipe = "ldr q" }
+sve = { class = "N", recipe = "ld1*" }
+
+[[op]]
+op = "vec.of"
+ty = ["any8"]
+neon = { class = "M", recipe = "strb x16; ldr q", note = "every lane is stored to a stack slot, then one load" }
+sve = { class = "M", recipe = "strb x16; ld1*" }
+
+[[op]]
+op = "vec.of"
+ty = ["any16"]
+neon = { class = "M", recipe = "strh x8; ldr q" }
+sve = { class = "M", recipe = "strh x8; ld1*" }
+
+[[op]]
+op = "vec.of"
+ty = ["any32"]
+neon = { class = "M", recipe = "str x4; ldr q" }
+sve = { class = "M", recipe = "str x4; ld1*" }
+
+[[op]]
+op = "vec.of"
+ty = ["any64"]
+neon = { class = "M", recipe = "str x2; ldr q" }
+sve = { class = "M", recipe = "str x2; ld1*" }
+
+[[op]]
+op = "vec.iota"
+ty = ["any"]
+neon = { class = "N", recipe = "ldr q", note = "a load of constant data" }
+sve = { class = "N", recipe = "ld1*" }
 
 [[op]]
 op = "vec.bitcast"

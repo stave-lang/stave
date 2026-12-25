@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+
+struct Held {
+    s: str, //~ ERROR E0221
+}
+impl clone.Clone for Held {}
+impl cmp.Eq for Held {}
+
+struct Raw {
+    a: u32,
+    s: [u8], //~ ERROR E0221
+}
+impl Copy for Raw {}
+
+struct Both {
+    s: str, //~ ERROR E0221
+    f: f32,
+}
+impl cmp.Eq for Both {} //~ ERROR E0222
+
+fn main() {}

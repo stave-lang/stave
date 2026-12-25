@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+fn spin() -> u32 {
+    let mut i: u32 = 0;
+    loop { i = i +% 1; }
+    return i;
+}
+fn wide(n: usize) -> u64 {
+    let a = [1u64; 1 << 20];
+    return a[n];
+}
+fn copies() -> u8 {
+    let a = [1u8; 1000000];
+    let mut b = a;
+    let mut i: usize = 0;
+    while i < 100 {
+        b = a;
+        i += 1;
+    }
+    return b[0];
+}
+
+const A: u32 = spin(); //~ ERROR E0904
+const B: u64 = wide(1); //~ ERROR E0904
+const C: u8 = copies(); //~ ERROR E0904
+
+fn body() -> usize {
+    let a = [0u8; spin() as usize]; //~ ERROR E0904
+    return a.len();
+}
+
+fn main() {}

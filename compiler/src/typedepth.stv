@@ -16,9 +16,6 @@
 //   expression, block, or statement around the refusal that no node inside reported, else the
 //   body's decl);
 // - a closure's environment the table cannot hold (`closure_envs`);
-// - a type too deep through fields that a body's node or binding has, after the declarations'
-//   walk (`holds.body_depths`); an instance's or a drop glue's (`holds.inst_depths`) is refused,
-//   not worded.
 import ast;
 import captures;
 import consteval;
@@ -34,6 +31,7 @@ import sigs;
 import source;
 import tc_facts;
 import tc_rows;
+import text;
 import ir.types;
 import std.idx;
 
@@ -54,6 +52,20 @@ pub const S_NAME: u32 = 0x4000_0000;
 pub fn report(d: &mut diag.Diags, f: u32, s: u32, z: u32) {
     d.begin(5, "type");
     d.end(f, s, z);
+}
+
+pub fn reported(d: &diag.Diags, sg: &sigs.Sigs) -> bool {
+    let mut any = false;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 5 && text.eq_str(d.reg.shape_case.get(d.shape.as_slice()[i] as usize), "type") { return true; }
+        if d.severity(i) == 0 { any = true; }
+    }
+    if !any { return false; }
+    let fields = sg.cx.fld_ty.as_slice();
+    for i in 0..fields.len() {
+        if consteval.has_error(&sg.cx.tab, fields[i]) { return true; }
+    }
+    return false;
 }
 
 // The span of root `site` of decl dj but a field's: a param's type (a `self` param's whole), the

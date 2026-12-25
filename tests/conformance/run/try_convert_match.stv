@@ -1,0 +1,54 @@
+//~ STDOUT try_convert_match.stdout
+//~ EXIT 0
+import std.convert;
+import std.io;
+import std.string;
+
+enum Low { Short, Bad(u8) }
+enum Mid { Low(Low), Range(u32) }
+struct App { pub text: string.String, pub code: i32 }
+
+impl convert.FromErr<Low> for Mid {
+    fn from_err(e: Low) -> Self { return Mid.Low(e); }
+}
+
+impl convert.FromErr<Mid> for App {
+    fn from_err(e: Mid) -> Self {
+        return match e {
+            Mid.Low(Low.Short) => App.{ text: string.String.from_str("short"), code: 1 },
+            Mid.Low(Low.Bad(b)) => App.{ text: f"bad {b}", code: 2 },
+            Mid.Range(n) => App.{ text: f"range {n}", code: 3 },
+        };
+    }
+}
+
+fn low(s: &[u8]) -> Result<u32, Low> {
+    if s.len() < 2 { return Result.Err(Low.Short); }
+    if s[0] < 48 || s[0] > 57 { return Result.Err(Low.Bad(s[0])); }
+    return Result.Ok((s[0] - 48) as u32);
+}
+
+fn mid(s: &[u8]) -> Result<u32, Mid> {
+    let v = low(s)?;
+    if v > 5 { return Result.Err(Mid.Range(v)); }
+    return Result.Ok(v * 2);
+}
+
+fn app(s: &[u8]) -> Result<u64, App> {
+    let v = mid(s)?;
+    return Result.Ok(v as u64 + mid(s)? as u64);
+}
+
+fn show(s: &[u8]) {
+    match app(s) {
+        Result.Ok(v) => { io.print(f"ok {v}\n"); }
+        Result.Err(e) => { io.print(f"err {e.code} {e.text}\n"); }
+    }
+}
+
+fn main() {
+    show(b"4x");
+    show(b"1");
+    show(b"zz");
+    show(b"9z");
+}

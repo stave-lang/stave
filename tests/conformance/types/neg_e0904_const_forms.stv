@@ -1,12 +1,7 @@
 //~ CHECK-ONLY
-// A form outside the const-expr list is E0904 where const evaluation meets it, in an arm that is
-// not taken too: a call (also of a name with its own error), a static, a fn, a local, a `match`,
-// `&` / `*`, a closure (a `match`, `&` / `*`, and a closure are "an expression outside the
-// const-expr forms"); in a const, a static, an array length, a const argument, and a `[e; n]`
-// count. Evaluation stops there: a later form gets no second report.
 import std.mem;
 
-fn f() -> usize { return 1; }
+fn f() -> usize { return match 1u8 { _ => 1 }; }
 static S: usize = 2;
 struct P { pub a: usize }
 
@@ -23,8 +18,7 @@ const CLOSURE: u32 = fn() -> u32 { return 1; }; //~ ERROR E0904
 const IN_STRUCT: P = P.{ a: f() }; //~ ERROR E0904
 const IN_SOME: Option<usize> = Option.Some(S); //~ ERROR E0904
 const FIRST_ONLY: usize = f() + S; //~ ERROR E0904
-const UNRESOLVED: usize = mem.nope(); //~ ERROR E0904
-//~^ ERROR E0101
+const UNRESOLVED: usize = mem.nope(); //~ ERROR E0101
 const LEN: [u8; S] = [0u8; 2]; //~ ERROR E0904
 
 fn sig(a: [u8; f()]) -> u8 { //~ ERROR E0904

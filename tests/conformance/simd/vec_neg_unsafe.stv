@@ -1,0 +1,8 @@
+//~ CHECK-ONLY
+fn f(p: *const u32, q: *mut u32) -> u32x4 {
+    let v = u32x4.load_ptr(p); //~ ERROR E0803
+    v.store_ptr(q);            //~ ERROR E0803
+    return unsafe("p holds 4 lanes") u32x4.load_ptr(p);
+}
+
+fn main() {}

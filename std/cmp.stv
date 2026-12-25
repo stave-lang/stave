@@ -119,6 +119,24 @@ impl<T> Eq for idx.Id<T> {
     }
 }
 
+impl<T: Eq + view> Eq for Option<T> {
+    fn eq(&self, other: &Self) -> bool {
+        return match self {
+            Option.Some(a) => match other { Option.Some(b) => Eq.eq(a, b), Option.None => false },
+            Option.None => other.is_none(),
+        };
+    }
+}
+
+impl<T: Eq + view, const N: usize> Eq for [T; N] {
+    fn eq(&self, other: &Self) -> bool {
+        for i in 0..N {
+            if !Eq.eq(&self[i], &other[i]) { return false; }
+        }
+        return true;
+    }
+}
+
 impl Ord for i8 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i8(*self, *other); } }
 impl Ord for i16 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i16(*self, *other); } }
 impl Ord for i32 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i32(*self, *other); } }
@@ -159,6 +177,25 @@ impl Ord for string.String {
 impl<T> Ord for idx.Id<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         return cmp_u64(self.raw() as u64, other.raw() as u64);
+    }
+}
+
+impl<T: Ord + view> Ord for Option<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return match self {
+            Option.Some(a) => match other { Option.Some(b) => Ord.cmp(a, b), Option.None => Ordering.Greater },
+            Option.None => if other.is_none() then Ordering.Equal else Ordering.Less,
+        };
+    }
+}
+
+impl<T: Ord + view, const N: usize> Ord for [T; N] {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for i in 0..N {
+            let o = Ord.cmp(&self[i], &other[i]);
+            if !o.is_eq() { return o; }
+        }
+        return Ordering.Equal;
     }
 }
 

@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+fn uncalled(v: f32x4) {
+    let a = v.permute::<[0, 1, 2, 3]>; //~ ERROR E0201
+    let b = v.extract::<1>; //~ ERROR E0201
+}
+
+fn surplus(v: f32x4) {
+    let a = v.permute::<[0, 1, 2, 3]>(1); //~ ERROR E0201
+    let b = v.extract::<1>(2, 3); //~ ERROR E0201
+}
+
+fn called(v: f32x4) -> f32 {
+    return v.permute::<[3, 2, 1, 0]>().extract::<1>();
+}

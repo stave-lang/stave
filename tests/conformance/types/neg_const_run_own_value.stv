@@ -1,0 +1,41 @@
+//~ CHECK-ONLY
+type T = [u8; own()]; //~ ERROR E0904
+fn own() -> usize {
+    let a: T;
+    return 1;
+}
+
+type P = [u8; param([1])]; //~ ERROR E0904
+fn param(a: P) -> usize { return 1; }
+
+type U = [u8; two()]; //~ ERROR E0904
+fn two() -> usize {
+    let s = "a";
+    let a: U;
+    return 1;
+}
+
+type K = [u8; cast()]; //~ ERROR E0904
+fn cast() -> usize {
+    let a = [0u8; 1];
+    let b = &a as *const K;
+    return 1;
+}
+
+fn left() -> usize {
+    let a = [0u8; right()]; //~ ERROR E0904
+    return a.len();
+}
+fn right() -> usize {
+    let a = [0u8; left()]; //~ ERROR E0904
+    return a.len();
+}
+
+struct S { a: [u8; N] }
+const N: usize = held(); //~ ERROR E0904
+fn held() -> usize {
+    let s: *const S;
+    return 1;
+}
+
+fn main() {}

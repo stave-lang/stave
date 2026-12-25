@@ -188,6 +188,11 @@ impl lw.Lower {
                 if cnt != 1 { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
                 return (lw_pat_st.TOP_VAL, 0, cp as u64);
             }
+            if tk == terminals.T_BYTE_LIT {
+                let (st, b) = consteval.byte_value(consteval.quoted_text(x.t, x.set, x.cut, self.it, tok));
+                if st != consteval.BY_OK { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
+                return (lw_pat_st.TOP_VAL, 0, b as u64);
+            }
             if tk == terminals.T_KW_TRUE { return (lw_pat_st.TOP_VAL, 0, 1); }
             if tk == terminals.T_KW_FALSE { return (lw_pat_st.TOP_VAL, 0, 0); }
             return (lw_pat_st.TOP_COMPLEX, 0, 0);

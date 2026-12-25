@@ -16,6 +16,7 @@
 import ast;
 import consteval;
 import decls;
+import derived;
 import diag;
 import diag_sigs;
 import diag_tc;
@@ -32,15 +33,19 @@ import tc_builtins;
 import tc_traits;
 import text;
 import traits;
+import unsized_check;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.perm;
+import prims.sort;
 import std.idx;
 import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
 const ERR: u32 = types.ERR;
+const LAST_SYNTAX_CODE: u16 = 31;
 
 fn tk(t: &lex.Tokens, tok: u32) -> u8 {
     return t.kind.as_slice()[tok as usize] as% u8;
@@ -370,6 +375,18 @@ fn args_apart(tab: &types.Table, sg: &sigs.Sigs, ra: u32, rb: u32) -> bool {
     return false;
 }
 
+fn args_err(tab: &types.Table, sg: &sigs.Sigs, i: u32) -> bool {
+    let r = sg.trait_ref.as_slice()[i as usize];
+    if r == NONE { return false; }
+    let xs = sg.b_args.row(r as usize);
+    let mut k: usize = 0;
+    while k + 2 < xs.len() {
+        if xs[k] == types.GA_ERROR || (xs[k] == types.GA_TYPE && tab.has_err(xs[k + 1])) { return true; }
+        k = k + 3;
+    }
+    return false;
+}
+
 // Whether the heads of impls a and b (and their trait arguments, when `args`) unify.
 fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, cache: &mut OccurCache, a: u32, b: u32, args: bool) -> bool {
     let gl = &sg.cx.gens.lo;
@@ -650,23 +667,104 @@ pub fn impl_diags(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
     copy_checks(d, sg, ds, md, nm, fl, lx, set, t, tree, texts.as_slice(), t_lo.as_slice(), p_lo.as_slice(), p_ids.as_slice(), ok.as_slice());
 }
 
-// E0415 and E0422 for the impls of list ok (they passed the checks that skip an impl), as stage0
-// raises them: Copy is asked of each field type of a Copy impl's struct or enum (substituted by
-// its self type's arguments; an erroneous one is skipped) and of an operator impl's self type,
-// in the environment of the impl's own generics; the questions are solved in one round.
+fn derives(set: &source.SourceSet, ds: &decls.Decls, md: &modules.Modules, i: usize) -> bool {
+    if set.gen.is_empty() { return false; }
+    let f = md.mod_file.as_slice()[ds.module.as_slice()[i] as usize];
+    return set.gen.row_at(f, ds.off.as_slice()[i]) != NONE;
+}
+
+fn children(ds: &decls.Decls, p_lo: &[u32], p_ids: &[u32], p: u32, declared: bool) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    out.extend_from_slice(&p_ids[p_lo[p as usize] as usize..p_lo[p as usize + 1] as usize]);
+    if !declared { return out; }
+    let at = perm.gather(ds.index.as_slice(), out.as_slice());
+    out.permute(sort.sort_perm(at.as_slice()).as_slice());
+    return out;
+}
+
+struct Asks {
+    imp: vec.Vec<u32>,
+    goal: vec.Vec<u32>,
+    f: vec.Vec<u32>,
+    k: vec.Vec<u32>,
+    ty: vec.Vec<u32>,
+    got: vec.Vec<u32>,
+}
+
+impl Asks {
+    fn new() -> Asks {
+        return Asks.{ imp: vec.Vec::<u32>.new(), goal: vec.Vec::<u32>.new(), f: vec.Vec::<u32>.new(), k: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), got: vec.Vec::<u32>.new() };
+    }
+
+    fn push(&mut self, tq: &mut tc_traits.Tq, tab: &types.Table, i: usize, e: u32, tr: u32, f: u32, k: u32, ty: u32, refs: u32) {
+        let mut got = ty;
+        for _ in 0..refs { if tab.tag_of(got) == types.TK_REF { got = tab.b_of(got); } }
+        let none = vec.Vec::<u32>.new();
+        self.imp.push(i as% u32);
+        self.goal.push(tq.tr.goal_env(tab, e, got, tr, none.as_slice()));
+        self.f.push(f);
+        self.k.push(k);
+        self.ty.push(ty);
+        self.got.push(got);
+    }
+}
+
+fn has_float(tab: &types.Table, ds: &decls.Decls, md: &modules.Modules, std_pkg: u32, t: u32) -> bool {
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(t);
+    loop {
+        let x = match todo.pop() {
+            Option.Some(v) => v,
+            Option.None => NONE,
+        };
+        if x == NONE { return false; }
+        if x == ERR { continue; }
+        let k = tab.tag_of(x);
+        if k == types.TK_FLOAT { return true; }
+        if k == types.TK_ARRAY { todo.push(tab.a_of(x)); }
+        if k == types.TK_TUPLE { todo.extend_from_slice(tab.x(x)); }
+        if k == types.TK_ADT && pkg_of(ds, md, tab.a_of(x)) == std_pkg {
+            let args = tab.x(x);
+            for j in 0..args.len() / 3 {
+                if args[3 * j] == types.GA_TYPE { todo.push(args[3 * j + 1]); }
+            }
+        }
+    }
+}
+
+fn drop_impl(tq: &tc_traits.Tq, sg: &sigs.Sigs, adt: u32) -> u32 {
+    let k = tq.tr.im.trait_pos(tq.tr.lang.drop);
+    if k == NONE { return NONE; }
+    let xs = tq.tr.im.of(k);
+    for j in 0..xs.len() {
+        let st = sg.cx.ty.as_slice()[xs[j] as usize];
+        if st != ERR && st != NONE && sg.cx.tab.tag_of(st) == types.TK_ADT && sg.cx.tab.a_of(st) == adt { return xs[j]; }
+    }
+    return NONE;
+}
+
+fn no_clone(d: &mut diag.Diags, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, self_text: &[u8], i: u32, adt: u32) -> bool {
+    let is_view = ds.flags.as_slice()[adt as usize] & decls.F_VIEW != 0;
+    let dr = if is_view then NONE else drop_impl(tq, sg, adt);
+    if !is_view && dr == NONE { return false; }
+    d.begin(222, if is_view then "view" else "drop");
+    d.arg("type", self_text);
+    d.arg("trait", mem.str_bytes(derived.trait_path(derived.D_CLONE)));
+    if !is_view {
+        let (df, ds_, dz) = span_of(ds, md, lx, set, t, dr);
+        d.role("drop", df, ds_, dz);
+    }
+    let (f, s, z) = span_of(ds, md, lx, set, t, i);
+    d.end(f, s, z);
+    return true;
+}
+
 fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, texts: &[u8], t_lo: &[u32], p_lo: &[u32], p_ids: &[u32], ok: &[u32]) {
     let mut tq = tc_traits.new(sg, ds, fl, md, nm);
     let cp = tq.tr.lang.copy_tr;
     if cp == NONE { return; }
-    // per question: impl, goal, field decl (NONE: the self type; a tuple payload: its variant),
-    // its index in its variant, the type asked
-    let mut q_imp = vec.Vec::<u32>.new();
-    let mut q_goal = vec.Vec::<u32>.new();
-    let mut q_f = vec.Vec::<u32>.new();
-    let mut q_k = vec.Vec::<u32>.new();
-    let mut q_ty = vec.Vec::<u32>.new();
+    let mut q = Asks.new();
     let mut args = vec.Vec::<u32>.new();
-    let none = vec.Vec::<u32>.new();
     for j in 0..ok.len() {
         let i = ok[j] as usize;
         let tr = tq.tr.im.trait_of.as_slice()[i];
@@ -675,81 +773,54 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
         let lo = sg.cx.gens.lo.as_slice()[i];
         let hi = sg.cx.gens.lo.as_slice()[i + 1];
         let e = tq.tr.env_of(sg, lo, lo, lo, hi);
-        if tr == cp && sg.cx.tab.tag_of(st) == types.TK_ADT {
+        let made = derives(set, ds, md, i);
+        if (tr == cp || made) && sg.cx.tab.tag_of(st) == types.TK_ADT {
             let def = sg.cx.tab.a_of(st);
             args.clear();
             args.extend_from_slice(sg.cx.tab.x(st));
+            if made && tr == tq.tr.lang.clone && no_clone(d, &tq, sg, ds, md, lx, set, t, &texts[t_lo[i] as usize..t_lo[i + 1] as usize], i as% u32, def) { continue; }
             // the struct's fields, or each variant's in order
             if def != NONE && (def as usize) + 1 < p_lo.len() {
-                let vlo = p_lo[def as usize] as usize;
-                let vhi = p_lo[def as usize + 1] as usize;
-                for vi in vlo..vhi {
-                    let v = p_ids[vi] as usize;
+                let vs = children(ds, p_lo, p_ids, def, made);
+                for vi in 0..vs.len() {
+                    let v = vs.as_slice()[vi] as usize;
                     let vk = ds.kind.as_slice()[v];
                     if vk != decls.DK_FIELD && vk != decls.DK_VARIANT { continue; }
-                    if vk == decls.DK_FIELD {
-                        let ft = sg.cx.tab.subst(sg.cx.ty.as_slice()[v], args.as_slice());
-                        if ft == ERR || ft == NONE { continue; }
-                        q_imp.push(i as% u32);
-                        q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
-                        q_f.push(v as% u32);
-                        q_k.push(NONE);
-                        q_ty.push(ft);
-                        continue;
-                    }
-                    let fl_v = ds.flags.as_slice()[v];
-                    if fl_v & decls.F_TUPLE != 0 {
-                        let ps = sg.params.row(v);
-                        for k in 0..ps.len() {
-                            let ft = sg.cx.tab.subst(ps[k], args.as_slice());
-                            if ft == ERR || ft == NONE { continue; }
-                            q_imp.push(i as% u32);
-                            q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
-                            q_f.push(v as% u32);
-                            q_k.push(k as% u32);
-                            q_ty.push(ft);
-                        }
-                        continue;
-                    }
-                    let flo = p_lo[v] as usize;
-                    let fhi = p_lo[v + 1] as usize;
-                    for fi in flo..fhi {
-                        let fd = p_ids[fi] as usize;
-                        if ds.kind.as_slice()[fd] != decls.DK_FIELD { continue; }
-                        let ft = sg.cx.tab.subst(sg.cx.ty.as_slice()[fd], args.as_slice());
-                        if ft == ERR || ft == NONE { continue; }
-                        q_imp.push(i as% u32);
-                        q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
-                        q_f.push(fd as% u32);
-                        q_k.push(NONE);
-                        q_ty.push(ft);
+                    let tuple = vk == decls.DK_VARIANT && ds.flags.as_slice()[v] & decls.F_TUPLE != 0;
+                    let fs = if vk == decls.DK_FIELD || tuple then vec.Vec::<u32>.new() else children(ds, p_lo, p_ids, v as% u32, made);
+                    let n = if vk == decls.DK_FIELD then 1 else if tuple then sg.params.row(v).len() else fs.len();
+                    for k in 0..n {
+                        let f = if vk == decls.DK_FIELD || tuple then v else fs.as_slice()[k] as usize;
+                        if !tuple && ds.kind.as_slice()[f] != decls.DK_FIELD { continue; }
+                        let ft = sg.cx.tab.subst(if tuple then sg.params.row(v)[k] else sg.cx.ty.as_slice()[f], args.as_slice());
+                        if ft == ERR || ft == NONE || unsized_check.is_unsized(&sg.cx.tab, ft) { continue; }
+                        let x = if tuple then k as% u32 else NONE;
+                        let refs = if made then derived.shared_refs(t.kind.as_slice(), tree.tok.as_slice()[payload_type(tree, ds, f as% u32, if tuple then k else 0) as usize] as usize) else 0u32;
+                        q.push(&mut tq, &sg.cx.tab, i, e, tr, f as% u32, x, ft, refs);
                     }
                 }
             }
         }
         for k in 0..tq.tr.lang.ops.len() {
             if tq.tr.lang.ops.as_slice()[k] != tr { continue; }
-            q_imp.push(i as% u32);
-            q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, st, cp, none.as_slice()));
-            q_f.push(NONE);
-            q_k.push(k as% u32);
-            q_ty.push(st);
+            q.push(&mut tq, &sg.cx.tab, i, e, cp, NONE, k as% u32, st, 0);
         }
     }
-    if q_imp.len() == 0 { return; }
+    if q.imp.len() == 0 { return; }
     tq.solve(sg);
+    let std_pkg = pkg_of(ds, md, cp);
     let mut buf = vec.Vec::<u8>.new();
     let mut done = NONE;
-    for x in 0..q_imp.len() {
-        let i = q_imp.as_slice()[x];
-        let g = q_goal.as_slice()[x];
+    for x in 0..q.imp.len() {
+        let i = q.imp.as_slice()[x];
+        let g = q.goal.as_slice()[x];
         if !tq.tr.decided(g) || tq.tr.is(g) { continue; }
-        let f = q_f.as_slice()[x];
+        let f = q.f.as_slice()[x];
         let self_text = &texts[t_lo[i as usize] as usize..t_lo[i as usize + 1] as usize];
         let (sf, ss, sz) = span_of(ds, md, lx, set, t, i);
         if f == NONE {
             // E0422 with the borrowing method that stands in for the operator
-            let k = q_k.as_slice()[x] as usize;
+            let k = q.k.as_slice()[x] as usize;
             let tr = tq.tr.lang.ops.as_slice()[k];
             d.begin(422, "");
             buf.clear();
@@ -763,14 +834,25 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
             d.end(sf, ss, sz);
             continue;
         }
-        // E0415 for the first field that is not Copy
         if done == i { continue; }
         done = i;
-        let k = q_k.as_slice()[x];
+        let k = q.k.as_slice()[x];
         let lo = sg.cx.gens.lo.as_slice()[i as usize];
         let hi = sg.cx.gens.lo.as_slice()[i as usize + 1];
         let sc = [0u32, 0u32, lo, hi];
-        d.begin(415, "");
+        let tr = tq.tr.im.trait_of.as_slice()[i as usize];
+        let got = q.got.as_slice()[x];
+        let param = tr != cp && sg.cx.tab.tag_of(got) == types.TK_PARAM;
+        if tr == cp {
+            d.begin(415, "");
+        } else {
+            let float = tr != tq.tr.lang.clone && has_float(&sg.cx.tab, ds, md, std_pkg, got);
+            let own = sg.cx.tab.tag_of(got) == types.TK_ADT && pkg_of(ds, md, sg.cx.tab.a_of(got)) == pkg_of(ds, md, i);
+            d.begin(222, if float then "float" else if param then "param" else if own then "" else "foreign");
+            buf.clear();
+            decls.decl_path(&mut buf, ds, md, nm, tr);
+            d.arg("trait", buf.as_slice());
+        }
         d.arg("type", self_text);
         buf.clear();
         if k == NONE {
@@ -780,7 +862,7 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
         }
         d.arg("field", buf.as_slice());
         buf.clear();
-        diag_sigs.display(&mut buf, sg, ds, nm, &sc, q_ty.as_slice()[x]);
+        diag_sigs.display(&mut buf, sg, ds, nm, &sc, if param then got else q.ty.as_slice()[x]);
         d.arg("field_type", buf.as_slice());
         if k == NONE {
             let (ff, fs, fz) = span_of(ds, md, lx, set, t, f);
@@ -806,6 +888,13 @@ pub fn payload_type(tree: &ast.Ast, ds: &decls.Decls, v: u32, k: usize) -> u32 {
         j = j + 1;
     }
     return g as% u32;
+}
+
+fn unparsed(d: &diag.Diags, f: u32) -> bool {
+    for i in 0..d.len() {
+        if d.file.as_slice()[i] == f && d.code.as_slice()[i] <= LAST_SYNTAX_CODE { return true; }
+    }
+    return false;
 }
 
 // Bucketed index from `(tid, concrete_head_key)` to ordered linked-list of impls/entries.
@@ -1067,7 +1156,10 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
                 }
                 continue;
             }
-            d.begin(906, "");
+            let listed = ms.len() == 0 && (tr == lang.eq || tr == lang.ord || tr == lang.hash || tr == lang.clone);
+            if listed && (st == ERR || unparsed(d, f)) { continue; }
+            d.begin(906, if listed then "derive" else "");
+            if listed { d.arg("type", self_text); }
             d.arg("name", name_of(nm, ds, tm));
             d.arg("trait", tpath);
             let (rf, rs, rz) = span_of(ds, md, lx, set, t, tm);
@@ -1155,7 +1247,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
             d.end(f, s, z);
             continue;
         }
-        if st != ERR {
+        if !tab.has_err(st) && !args_err(tab, sg, i) {
             let new_tid = trait_all_head.len() as% u32;
             let tid = trait_map.insert(tr as u64, new_tid);
             if tid == new_tid {

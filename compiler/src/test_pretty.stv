@@ -119,6 +119,15 @@ test fn a_separator_that_would_join_tokens_is_a_space() {
     golden("fn f(t: ((i32, i32), i32)) { let _ = t.0 .5e1; let _ = 1 .5.0; }\n", "fn f(t: ((i32, i32), i32)) {\n    let _ = t.0.5e1;\n    let _ = 1. 5. 0;\n}\n");
 }
 
+test fn byte_literals_stay_as_written() {
+    fixed("const A: u8 = b'a';\nconst Q: [u8; 3] = [b'\\'', b'\"', b'\\\\'];\nconst S: &[u8] = b\"\";\nconst T: &[u8] = b\"a\\\"b \\x00\\xff'\";\n");
+    fixed("fn f(x: u8, s: &[u8]) {\n    match x {\n        b'0'..=b'9' | b'_' => {}\n        _ => {}\n    }\n    match s {\n        b\"GET\" => {}\n        _ => {}\n    }\n}\n");
+    golden("fn f(b:u8)->u8{return b+b'a'+b1;}", "fn f(b: u8) -> u8 { return b + b'a' + b1; }\n");
+    golden("fn f(b:u8)->bool{return b==b'\\n'||b=='a';}", "fn f(b: u8) -> bool { return b == b'\\n' || b == 'a'; }\n");
+    refused(mem.str_bytes("fn f() { let x = b 'a'; }"));
+    refused(mem.str_bytes("fn f() { let x = b'a; }"));
+}
+
 test fn files_with_diagnostics_are_refused() {
     refused(mem.str_bytes("fn f( {"));
     refused(mem.str_bytes("fn f() { let = 1; }\n"));

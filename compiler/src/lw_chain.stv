@@ -1248,7 +1248,20 @@ impl lw.Lower {
         } else {
             let a = self.int(err_idx as u64);
             let b = self.int(0);
-            let err_v = self.opn(irt.IR_T_ENUM_DOT_GET, et, &[v, a, b]);
+            let mut err_v = self.opn(irt.IR_T_ENUM_DOT_GET, et, &[v, a, b]);
+            let want = self.err_type(rt);
+            let by = x.fx.find_kind(tok, tc_facts.T_TRAIT);
+            if by != NONE {
+                err_v = self.convert_err(x, tok, by, err_v, et, want);
+                if err_v == lw.NO {
+                    self.restore_try_env(sv_lo, ss_lo);
+                    return false;
+                }
+            } else if want != NONE && want != et {
+                self.internal(tok, "`?` between two error types without a conversion");
+                self.restore_try_env(sv_lo, ss_lo);
+                return false;
+            }
             let ri = if self.tab.tag_of(rt) == types.TK_ADT then x.kn.res_err else err_idx;
             let i = self.int(ri as u64);
             r_val = self.opn(irt.IR_T_ENUM_DOT_MAKE, rt, &[i, err_v]);
@@ -1274,6 +1287,56 @@ impl lw.Lower {
         }
         if self.open() { self.ret(r_val); }
         let _ = self.finish_try_cont(cid, e);
+        return false;
+    }
+
+    fn err_type(&self, rt: u32) -> u32 {
+        if self.tab.tag_of(rt) != types.TK_ADT { return NONE; }
+        let xs = self.tab.x(rt);
+        return if xs.len() >= 6 && xs[3] == types.GA_TYPE then xs[4] else NONE;
+    }
+
+    fn convert_err(&mut self, x: &lw.In, tok: u32, r: u32, err: u64, et: u32, want: u32) -> u64 {
+        let (rk, m) = self.resolve_row(x, r);
+        if !self.going() { return lw.NO; }
+        if rk != lw.RS_INST {
+            self.internal(tok, "the conversion of a `?`");
+            return lw.NO;
+        }
+        let mut args = vec.Vec::<u32>.new();
+        args.extend_from_slice(self.cargs.as_slice());
+        if !self.kernel_only && (args.len() > 0 || self.makes_or_drops(x, m)) {
+            if x.kn.convert_kept == NONE || want == NONE {
+                self.internal(tok, "the conversion of a `?`");
+                return lw.NO;
+            }
+            self.call_inst(x, x.kn.convert_kept, &[types.GA_TYPE, et, 0, types.GA_TYPE, want, 0], &[err], tok);
+        } else {
+            self.call_inst(x, m, args.as_slice(), &[err], tok);
+        }
+        if !self.going() { return lw.NO; }
+        let top = self.values() - 1;
+        let v = self.operand_of(x, top);
+        self.pop_value();
+        return if self.going() then v else lw.NO;
+    }
+
+    pub fn makes_or_drops(&mut self, x: &lw.In, m: u32) -> bool {
+        let g = (x.tree.item_node.as_slice()[x.ds.item.as_slice()[m as usize] as usize] + x.ds.node.as_slice()[m as usize]) as usize;
+        let ft = x.fx.tok.as_slice();
+        for r in search.lower_bound(ft, x.tree.tok.as_slice()[g])..search.lower_bound(ft, x.tree.tok_end.as_slice()[g]) {
+            let k = x.fx.kind.as_slice()[r];
+            let made = k == tc_facts.T_STRUCT || k == tc_facts.T_VARIANT && x.ds.parent.as_slice()[x.fx.decl.as_slice()[r] as usize] != x.kn.t_result;
+            if !made && k != tc_facts.T_FIELD && k != tc_facts.T_TUPLE && k != tc_facts.T_BUILTIN && k != tc_facts.T_INDEX { return true; }
+        }
+        let ps = x.sg.params.row(m as usize);
+        for i in 0..ps.len() {
+            if self.needs_drop(x, ps[i]) { return true; }
+        }
+        for n in g - x.tree.size.as_slice()[g] as usize..g {
+            let t = self.nty(x, n as% u32);
+            if !self.going() || (t != NONE && self.needs_drop(x, t)) { return true; }
+        }
         return false;
     }
 

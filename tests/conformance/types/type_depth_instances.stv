@@ -1,0 +1,36 @@
+//~ CHECK-ONLY
+struct W<T> {
+    pub v: T,
+}
+type A0<T> = W<T>;
+type A1<T> = A0<A0<T>>;
+type A2<T> = A1<A1<T>>;
+type A3<T> = A2<A2<T>>;
+type A4<T> = A3<A3<T>>;
+type A5<T> = A4<A4<T>>;
+type A6<T> = A5<A5<T>>;
+type A7<T> = A6<A6<T>>;
+type A8<T> = A7<A7<T>>;
+type A9<T> = A8<A8<T>>;
+type K = A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>;
+type J = A9<A8<A7<A6<A5<A2<A0<u8>>>>>>>;
+fn mk<T>() -> u8 {
+    let x: Option<W<T>> = Option.None;
+    return 0;
+}
+fn pair<T>() -> u8 {
+    let x: (u8, Option<W<T>>) = (1, Option.None);
+    return 0;
+}
+fn fits() -> u8 {
+    return mk::<J>();
+}
+fn first() -> u8 {
+    return mk::<K>(); //~ ERROR E0005
+}
+fn second() -> u8 {
+    return mk::<K>() + pair::<K>();
+}
+fn main() {
+    let x = fits() + first() + second();
+}

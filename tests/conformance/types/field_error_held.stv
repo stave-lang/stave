@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+struct Named { a: Nope }       //~ ERROR E0101
+struct Listed { a: [Nope; 2] } //~ ERROR E0101
+struct Long { a: [u8; 1 / 0] } //~ ERROR E0203
+struct ByConst { a: [u8; N] }
+const N: usize = 1 / 0;           //~ ERROR E0203
+struct ByCall { a: [u8; past()] } //~ ERROR E0904
+type T = [u8; past()];            //~ ERROR E0904
+struct ByAlias { a: T }
+enum Paid { A(Nope), B } //~ ERROR E0101
+struct Outer { a: ByCall, b: u8 }
+
+fn past() -> usize {
+    let z = [1usize];
+    return z[3];
+}
+
+fn named(s: Named) { let t = s; }
+fn listed(s: &Listed) { let t = &s.a; }
+fn long() { let s: Long; }
+fn by_const() { let s: ByConst; }
+fn by_call(s: ByCall) -> ByCall { return s; }
+fn by_alias() { let f = fn(s: ByAlias) -> u8 { return 1; }; }
+fn paid(p: Paid) -> u8 { return match p { Paid.A(x) => 1, Paid.B => 2 }; }
+fn outer(o: Outer) -> u8 { return o.b; }
+
+fn main() {
+    let x: u8 = 1;
+}

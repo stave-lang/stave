@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+import std.hash;
+
+view struct Slice { s: &str, n: &u32 }
+impl cmp.Eq for Slice {}
+impl cmp.Ord for Slice {}
+impl hash.Hash for Slice {}
+impl clone.Clone for Slice {} //~ ERROR E0222
+
+view enum Either { A(&str), B }
+impl clone.Clone for Either {} //~ ERROR E0222
+
+view struct Copied { s: &str }
+impl Copy for Copied {}
+
+struct Wide<T: view> { t: T }
+impl<T: cmp.Eq + view> cmp.Eq for Wide<T> {}
+
+fn main() {}

@@ -51,6 +51,8 @@
 //   other modules decide them.
 import ast;
 import clauses;
+import const_code;
+import const_settle;
 import consteval;
 import decls;
 import diag_sigs;
@@ -59,7 +61,6 @@ import generated.node_kinds;
 import generated.terminals;
 import intern;
 import items;
-import layout;
 import lex;
 import modules;
 import resolve;
@@ -88,6 +89,7 @@ import tc_silent;
 import tc_sizes;
 import tc_traits;
 import tc_useful;
+import unsized_check;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -160,7 +162,6 @@ impl tc_rows.Typeck {
         self.base = base;
         self.module = ds.module.as_slice()[d as usize];
         self.self_row = NONE;
-        self.lw.clear_dsc();
         self.lg_parent.clear();
         self.lg_fixed.clear();
         self.lg_float.clear();
@@ -267,6 +268,10 @@ impl tc_rows.Typeck {
         for x in self.fx_lo..self.fx.rows() {
             if self.fx.kind.as_slice()[x] == tc_facts.T_BUILTIN {
                 let v = self.fx.val.as_slice()[x];
+                if unsized_check.is_unsized(&sg.cx.tab, v) {
+                    let at = self.fx.tok.as_slice()[x];
+                    self.report_span(221, tc_rows.U_RESULT, at, at, NONE, v, NONE, NONE);
+                }
                 if is_lit(v) {
                     let rx = self.resolve_e(v);
                     self.fx.val.as_mut_slice()[x] = if is_lit(rx) then UNK else rx;
@@ -307,23 +312,19 @@ impl tc_rows.Typeck {
                 self.report(607, 0u8, drow as% u32, dvec, NONE, NONE);
             }
         }
-        self.count_ends(sg, tree, d);
-        self.silent_adt_types(sg, ds);
+        self.count_ends(sg, tree, d, k != decls.DK_FN && k != decls.DK_METHOD);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
         if k == decls.DK_FN || k == decls.DK_METHOD { self.body_sizes(sg, ds, md, t, cut, tree, d, lo, g); }
         self.body_flags(d);
     }
 
-    // An `[e; n]` count without a value: the evaluation's deferred diagnostic, unless the check
-    // reported a diagnostic inside the count, left a node of it without a type, or met a form
-    // where stage0 may report one there; the body has an error either way.
-    fn count_ends(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, d: u32) {
+    fn count_ends(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, d: u32, init: bool) {
         for j in 0..self.rc_row.len() {
             let c = self.rc_row.as_slice()[j] as usize;
             let df = self.rc_dfr.as_slice()[j];
             let lo = tree.tok.as_slice()[c];
             let hi = tree.tok_end.as_slice()[c];
-            let mut typed = !self.fx.is_silent(d, self.pass);
+            let mut typed = init || !self.fx.is_silent(d, self.pass);
             for x in c - tree.size.as_slice()[c] as usize..c + 1 {
                 if self.nty.as_slice()[x - self.org] == UNK { typed = false; }
             }
@@ -338,182 +339,6 @@ impl tc_rows.Typeck {
             let o = self.fx.body.as_slice()[d as usize];
             self.fx.body.as_mut_slice()[d as usize] = o | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
         }
-    }
-
-    fn prepare_sad(&mut self, n: usize) -> u32 {
-        if self.lw.sad_d != self.cur_d || self.lw.sad_pass != self.pass || self.lw.sad_epoch == 0 {
-            self.lw.sad_d = self.cur_d;
-            self.lw.sad_pass = self.pass;
-            self.lw.sad_epoch = self.lw.sad_epoch + 1;
-            if self.lw.sad_epoch == 0 {
-                let m = self.lw.sad_mark.as_mut_slice();
-                for i in 0..m.len() {
-                    m[i] = 0;
-                }
-                self.lw.sad_epoch = 1;
-            }
-        }
-        while self.lw.sad_mark.len() < n {
-            self.lw.sad_mark.push(0);
-        }
-        return self.lw.sad_epoch;
-    }
-
-    fn push_sad(&mut self, ty: u32, ep: u32, st: &mut vec.Vec<u32>) {
-        if ty == NONE || ty == UNK || ty == ERR || is_lit(ty) { return; }
-        let ti = ty as usize;
-        if ti < self.lw.has_adt.len() && self.lw.has_adt.as_slice()[ti] && self.lw.sad_mark.as_slice()[ti] != ep {
-            self.lw.sad_mark.as_mut_slice()[ti] = ep;
-            st.push(ty);
-        }
-    }
-
-    // Marks the body `stage0_only` when any type or type alias reached by its nodes,
-    // bindings, or step facts holds an application that stage0's bound, `view`, or `Soa` checks
-    // reject.
-    pub fn silent_adt_ty(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, root: u32) {
-        let h0 = self.walk_silent_aliases(sg, ds);
-        let has_root = root != NONE && root != UNK && root != ERR && !is_lit(root);
-        let has_dsc = self.lw.dsc_tys.len() > 0;
-        let mut h1 = false;
-        if has_root || has_dsc {
-            ensure_has_adt(&mut self.lw.has_adt, &sg.cx.tab);
-            let ep = self.prepare_sad(sg.cx.tab.len());
-            let mut st = mem.replace(&mut self.lw.sad_st, vec.Vec::<u32>.new());
-            st.clear();
-            if has_root { self.push_sad(root, ep, &mut st); }
-            if has_dsc {
-                for i in 0..self.lw.dsc_tys.len() {
-                    let ty = self.lw.dsc_tys.as_slice()[i];
-                    self.push_sad(ty, ep, &mut st);
-                }
-                self.lw.dsc_tys.clear();
-            }
-            if st.len() > 0 { h1 = self.walk_silent_adts(sg, ds, ep, &mut st); }
-            self.lw.sad_st = st;
-        }
-        if h0 || h1 { self.stage0_only(); }
-    }
-
-    fn silent_adt_types(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) {
-        let dk = ds.kind.as_slice()[self.cur_d as usize];
-        if dk != decls.DK_FN && dk != decls.DK_METHOD { return; }
-        let h0 = self.walk_silent_aliases(sg, ds);
-        ensure_has_adt(&mut self.lw.has_adt, &sg.cx.tab);
-        let ep = self.prepare_sad(sg.cx.tab.len());
-        let mut st = mem.replace(&mut self.lw.sad_st, vec.Vec::<u32>.new());
-        st.clear();
-        if self.lw.dsc_tys.len() > 0 {
-            for i in 0..self.lw.dsc_tys.len() {
-                let ty = self.lw.dsc_tys.as_slice()[i];
-                self.push_sad(ty, ep, &mut st);
-            }
-            self.lw.dsc_tys.clear();
-        }
-        for i in 0..self.ends.types.len() {
-            let ty = self.ends.types.as_slice()[i];
-            self.push_sad(ty, ep, &mut st);
-        }
-        for r in self.fx_lo..self.fx.rows() {
-            let vt = self.fx.val.as_slice()[r];
-            self.push_sad(vt, ep, &mut st);
-            let ft = self.fx.ty.as_slice()[r];
-            self.push_sad(ft, ep, &mut st);
-        }
-        let h1 = if st.len() > 0 then self.walk_silent_adts(sg, ds, ep, &mut st) else false;
-        self.lw.sad_st = st;
-        if h0 || h1 { self.stage0_only(); }
-    }
-
-    fn silent_decl_args(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, d: u32, args: &[u32], mask: &[u8]) -> bool {
-        let glo = sg.cx.gens.lo.as_slice()[d as usize] as usize;
-        let ghi = sg.cx.gens.lo.as_slice()[d as usize + 1] as usize;
-        let n = ghi - glo;
-        let mut hit = false;
-        let soa_mod = self.soa_mod;
-        if soa_mod != NONE && ds.module.as_slice()[d as usize] == soa_mod && n > 0 && args.len() >= 2 && args[0] == types.GA_TYPE && (mask.len() == 0 || mask[0] != 0) {
-            let a0 = args[1];
-            let ok = a0 == ERR || sg.cx.tab.tag_of(a0) == types.TK_PARAM || (sg.cx.tab.tag_of(a0) == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(a0) as usize] == decls.DK_STRUCT);
-            if !ok { hit = true; }
-        }
-        let env = self.tq.env_of(sg, self.sc);
-        for i in 0..n {
-            if mask.len() > 0 && (i >= mask.len() || mask[i] == 0) { continue; }
-            if 3 * i + 1 >= args.len() || args[3 * i] != types.GA_TYPE { continue; }
-            let v = args[3 * i + 1];
-            if v == NONE || v == UNK || v == ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
-            let gp = glo + i;
-            if !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, self.sc) { hit = true; }
-            let nbs = sg.gp_bounds.row(gp).len();
-            for q in 0..nbs {
-                let bx = sg.gp_bounds.row(gp)[q] as usize;
-                let h = self.tq.bound_holds(sg, env, v, bx, args, NONE);
-                if h != tc_traits.A_YES { hit = true; }
-            }
-        }
-        return hit;
-    }
-
-    fn walk_silent_aliases(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) -> bool {
-        let count = self.lw.dsc_al_d.len();
-        if count == 0 { return false; }
-        let mut hit = false;
-        let mut call_args = vec.Vec::<u32>.new();
-        let mut site_ids = vec.Vec::<u32>.new();
-        let mut raw_s = vec.Vec::<u32>.new();
-        let mut sub_args = vec.Vec::<u32>.new();
-        let mut smask = vec.Vec::<u8>.new();
-        let empty_mask = vec.Vec::<u8>.new();
-        for j in 0..count {
-            let (al, lo, hi) = self.lw.dsc_al_range(j);
-            call_args.clear();
-            call_args.extend_from_slice(&self.lw.dsc_al_args.as_slice()[lo..hi]);
-            if self.silent_decl_args(sg, ds, al, call_args.as_slice(), empty_mask.as_slice()) { hit = true; }
-            site_ids.clear();
-            let mut sk = sg.al_head.as_slice()[al as usize];
-            while sk != NONE {
-                site_ids.push(sk);
-                sk = sg.al_next.as_slice()[sk as usize];
-            }
-            for si in 0..site_ids.len() {
-                let s = site_ids.as_slice()[site_ids.len() - 1 - si] as usize;
-                let sub = sg.al_decl.as_slice()[s];
-                raw_s.clear();
-                raw_s.extend_from_slice(sg.al_sargs.row(s));
-                sub_args.clear();
-                sigs.subst_args(&mut sg.cx.tab, raw_s.as_slice(), call_args.as_slice(), &mut sub_args);
-                smask.clear();
-                smask.extend_from_slice(sg.al_mask.row(s));
-                if self.silent_decl_args(sg, ds, sub, sub_args.as_slice(), smask.as_slice()) { hit = true; }
-            }
-        }
-        self.lw.clear_dsc_al();
-        return hit;
-    }
-
-    fn walk_silent_adts(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, ep: u32, st: &mut vec.Vec<u32>) -> bool {
-        let mut hit = false;
-        let mut kids = mem.replace(&mut self.lw.sad_kids, vec.Vec::<u32>.new());
-        let mut adt_args = mem.replace(&mut self.lw.sad_args, vec.Vec::<u32>.new());
-        let empty_mask: [u8; 0] = [];
-        while st.len() > 0 {
-            let x = st.as_slice()[st.len() - 1];
-            st.truncate(st.len() - 1);
-            if sg.cx.tab.tag_of(x) == types.TK_ADT {
-                let d = sg.cx.tab.a_of(x);
-                adt_args.clear();
-                adt_args.extend_from_slice(sg.cx.tab.x(x));
-                if self.silent_decl_args(sg, ds, d, adt_args.as_slice(), &empty_mask) { hit = true; }
-            }
-            sg.cx.tab.kids(x, &mut kids);
-            for k in 0..kids.len() {
-                let c = kids.as_slice()[k];
-                self.push_sad(c, ep, st);
-            }
-        }
-        self.lw.sad_kids = kids;
-        self.lw.sad_args = adt_args;
-        return hit;
     }
 
     // Whether this check of the current body reported a diagnostic of code `code` at tokens
@@ -728,7 +553,6 @@ impl tc_rows.Typeck {
             if r == g {
                 let tall = self.tall_receiver(sg);
                 self.ensures_reach(sg, tree, g);
-                if self.sizes_undecided(sg, tree, g, self.lw.claimed > r0) { self.fx.open(self.cur_d, self.pass); }
                 if self.lw.claim(sg.cx.tab.refused, r0) || tall { self.report_span(5, tc_rows.C_TYPE_DECL, NONE, NONE, r as% u32, NONE, NONE, NONE); }
             } else if kf & tc_rows.KF_OWNS_REFUSALS != 0 && self.lw.claim(sg.cx.tab.refused, r0) {
                 let rk = kind(tree, r);
@@ -749,74 +573,12 @@ impl tc_rows.Typeck {
         }
     }
 
-    // An `ensures` on a result that borrows from a param (`from p`) makes the checker walk the
-    // result type for a `&mut` once the body is typed: the substitutions that walk makes belong to
-    // the body (E0005 at the decl when one is refused). A `&mut` in that reach ends stage0's walk
-    // at a point that depends on its order, so a refusal anywhere in the reach is then undecided
-    // (`Facts.open`).
     fn ensures_reach(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, g: usize) {
         let d = self.cur_d as usize;
         if kind(tree, g) != node_kinds.KIND_FN_DECL || consteval.child(tree, self.base, g, node_kinds.KIND_ENSURES) == NONE { return; }
         if d >= sg.rfrom.rows() || sg.rfrom.row_len(d) == 0 { return; }
-        let r0 = sg.cx.tab.refused;
         let ret = sg.cx.ty.as_slice()[d];
-        if clauses.mut_ref_reach(&mut sg.cx.tab, &self.tq.sh, ret) && sg.cx.tab.refused > r0 { self.fx.open(self.cur_d, self.pass); }
-    }
-
-    // stage0 sizes a fn body's values before the body claims its refusals: it substitutes every
-    // call's return type again (a return refused at its call is refused again: E0005 at the decl
-    // too) and each held type's by-value fields (a field taller than the table holds: E0005 at
-    // the decl). Not ported: true when either may refuse here. A refusal inside the body with a
-    // call of no decided result, or a held type at least half the height limit with a field too
-    // tall to build (by-value, through tuples and arrays).
-    fn sizes_undecided(&self, sg: &mut sigs.Sigs, tree: &ast.Ast, g: usize, inner: bool) -> bool {
-        if kind(tree, g) != node_kinds.KIND_FN_DECL { return false; }
-        if inner {
-            for i in self.fx_lo..self.fx.tok.len() {
-                if self.fx.d.as_slice()[i] != self.cur_d || self.fx.pass.as_slice()[i] != self.pass { continue; }
-                let k = self.fx.kind.as_slice()[i];
-                if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_OP { continue; }
-                let v = self.fx.val.as_slice()[i];
-                if v == ERR || v == UNK { return true; }
-            }
-        }
-        let lo = g - tree.size.as_slice()[g] as usize;
-        let half = types.MAX_HEIGHT / 2;
-        // most bodies hold no type at least half the limit tall: the rows are tested in place
-        // before the list is built
-        let nty = &self.nty.as_slice()[lo - self.org..g + 1 - self.org];
-        let loc = &self.loc.as_slice()[lo - self.org..g + 1 - self.org];
-        let mut big = false;
-        for r in 0..nty.len() {
-            if tall(&sg.cx.tab, nty[r], half) || tall(&sg.cx.tab, loc[r], half) { big = true; }
-        }
-        if !big { return false; }
-        let mut work = vec.Vec::<u32>.with_capacity(2 * nty.len());
-        for r in 0..nty.len() {
-            work.push(nty[r]);
-            work.push(loc[r]);
-        }
-        let mut pa = layout.Parts.new();
-        let mut kids = vec.Vec::<u32>.new();
-        while work.len() > 0 {
-            let ty = work.as_slice()[work.len() - 1];
-            work.truncate(work.len() - 1);
-            if !kinds_real(&sg.cx.tab, ty) || sg.cx.tab.height.as_slice()[ty as usize] < half || pa.made(ty) { continue; }
-            let tag = sg.cx.tab.tag_of(ty);
-            pa.make(&mut sg.cx.tab, &self.tq.sh, ty);
-            if tag == types.TK_ADT {
-                let fs = pa.fields(ty);
-                for k in 0..fs.len() {
-                    if fs[k] == layout.TALL { return true; }
-                    work.push(fs[k]);
-                }
-            } else if tag == types.TK_TUPLE || tag == types.TK_ARRAY {
-                kids.clear();
-                sg.cx.tab.kids(ty, &mut kids);
-                work.extend_from_slice(kids.as_slice());
-            }
-        }
-        return false;
+        let _ = clauses.mut_ref_reach(&mut sg.cx.tab, &self.tq.sh, ret);
     }
 
     // Whether a method call of this check takes its receiver by reference to a `Self` already as
@@ -873,7 +635,7 @@ impl tc_rows.Typeck {
         if pk == K_CONST_DECL || pk == K_STATIC_DECL {
             if !is_expr(ck) { return false; }
             let ct = self.acc.as_slice()[r - self.org];
-            if ct == ERR { self.set_err_hint(c, err_hint(t, tree, c)); } else { self.set_hint(c, ct); }
+            if ct == ERR { self.failed_hint(sg, t, tree, r, c, err_hint(t, tree, c)); } else { self.set_hint(c, ct); }
             return true;
         }
         if pk == K_STMT { return self.enter_stmt(sg, ds, nm, set, t, cut, tree, r, k, c); }
@@ -1027,6 +789,43 @@ impl tc_rows.Typeck {
         return true;
     }
 
+    fn unsized_type(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, n: u32, ty: u32, use: u8) -> bool {
+        if unsized_check.quiet(&sg.cx.tab, ty) { return false; }
+        let out = unsized_check.written(sg, ds, t, tree, self.it, n, ty, use);
+        for i in 0..out.node.len() {
+            self.report(221, out.use.as_slice()[i], out.node.as_slice()[i], out.ty.as_slice()[i], NONE, n);
+        }
+        return out.node.len() > 0;
+    }
+
+    pub fn unsized_args(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, d: u32, ga: u32, args: &mut vec.Vec<u32>) {
+        let lo = sg.cx.gens.lo.as_slice()[d as usize];
+        let ks = tree.kids.row(ga as usize);
+        for j in 0..args.len() / 3 {
+            let ty = args.as_slice()[3 * j + 1];
+            if args.as_slice()[3 * j] != types.GA_TYPE || unsized_check.quiet(&sg.cx.tab, ty) { continue; }
+            let n = self.base as% u32 + ks[j];
+            let out = unsized_check.given(sg, ds, t, tree, self.it, n, ty, lo + j as% u32);
+            for i in 0..out.node.len() {
+                self.report(221, out.use.as_slice()[i], out.node.as_slice()[i], out.ty.as_slice()[i], NONE, n);
+            }
+            if out.node.len() > 0 { args.as_mut_slice()[3 * j + 1] = ERR; }
+        }
+    }
+
+    fn unsized_closure(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
+        let ps = consteval.child(tree, self.base, r, K_PARAMS);
+        if ps != NONE {
+            for j in 0..tree.kids.row_len(ps as usize) {
+                let p = self.base + tree.kids.row(ps as usize)[j] as usize;
+                let n = consteval.child(tree, self.base, p, K_TYPE);
+                if n != NONE { let _ = self.unsized_type(sg, ds, t, tree, n, self.loc.as_slice()[p - self.org], tc_rows.U_PARAM); }
+            }
+        }
+        let n = consteval.child(tree, self.base, r, K_TYPE);
+        if n != NONE { let _ = self.unsized_type(sg, ds, t, tree, n, self.acc.as_slice()[r - self.org], tc_rows.U_RESULT); }
+    }
+
     fn range_elem_hint(&self, tab: &types.Table, h: u32) -> u32 {
         if h == UNK { return UNK; }
         if h == NONE || tab.tag_of(h) != types.TK_RANGE { return NONE; }
@@ -1040,7 +839,7 @@ impl tc_rows.Typeck {
             if ck == K_TYPE {
                 // a type that lowers to the error type is the binding's (stage0's `let_stmt`)
                 let ty = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, false, self.sc);
-                self.silent_adt_ty(sg, ds, ty);
+                let _ = self.unsized_type(sg, ds, t, tree, c as% u32, ty, tc_rows.U_LOCAL);
                 let lk = if ty == ERR then ERR else self.known(ty);
                 self.acc.as_mut_slice()[r - self.org] = lk;
                 return false;
@@ -1049,7 +848,7 @@ impl tc_rows.Typeck {
                 let typed = consteval.child(tree, self.base, r, K_TYPE) != NONE;
                 let lt = self.acc.as_slice()[r - self.org];
                 if typed && lt == ERR {
-                    self.set_err_hint(c, err_hint(t, tree, c));
+                    self.failed_hint(sg, t, tree, r, c, err_hint(t, tree, c));
                 } else {
                     self.set_hint(c, if typed then lt else NONE);
                 }
@@ -1070,7 +869,7 @@ impl tc_rows.Typeck {
             let ret = self.rets.as_slice()[self.rets.len() - 1];
             // the body's own return type is the error type
             if ret == UNK && self.rets.len() == 1 && sg.cx.ty.as_slice()[self.cur_d as usize] == ERR {
-                self.set_err_hint(c, err_hint(t, tree, c));
+                self.failed_hint(sg, t, tree, self.base + ds.node.as_slice()[self.cur_d as usize] as usize, c, err_hint(t, tree, c));
                 return true;
             }
             self.set_hint(c, if ret == self.t_never then NONE else ret);
@@ -1169,6 +968,7 @@ impl tc_rows.Typeck {
             if h != NONE && h != ERR && tab.tag_of(h) == types.TK_ARRAY {
                 let xs = tab.x(h);
                 if xs[0] == types.GA_VALUE && xs[1] == 0 && xs[2] == 0 { return h; }
+                if xs[0] == types.GA_ERROR { return ERR; }
             }
             self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
             return ERR;
@@ -1214,7 +1014,7 @@ impl tc_rows.Typeck {
             let mut u = self.resolve_at(self.base + ks[0] as usize);
             for j in 1..n {
                 let v = self.resolve_at(self.base + ks[j] as usize);
-                u = self.unify(&sg.cx.tab, u, v, self.base as% u32 + ks[j]);
+                u = self.unify(&sg.cx.tab, u, v, tc_rows.tok_span(tree, self.base as% u32 + ks[0]), self.base as% u32 + ks[j]);
             }
             elem = self.force_e(u);
             if elem == UNK { return self.unknown(tree, r); }
@@ -1306,7 +1106,7 @@ impl tc_rows.Typeck {
                 // literal takes it (stage0's `check_expr`)
                 if op == terminals.T_EQ && self.acc.as_slice()[r - self.org] == UNK && self.resolve_e_at(lhs) == ERR {
                     self.coerce(&sg.cx.tab, rhs, ERR, lhs as% u32);
-                } else {
+                } else if op == terminals.T_EQ || op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ || !self.mixed_value(&sg.cx.tab, rhs, self.acc.as_slice()[r - self.org]) {
                     self.coerce_acc(&sg.cx.tab, rhs, r, lhs as% u32);
                 }
                 let lt = self.acc.as_slice()[r - self.org];
@@ -1374,7 +1174,7 @@ impl tc_rows.Typeck {
                     let close = tree.tok_end.as_slice()[els as usize] - 1;
                     self.report_span(207, tc_rows.C_LET_ELSE, close, close, NONE, NONE, NONE, NONE);
                 } else if edv == tc_rows.DV_UNK {
-                    self.stage0_only();
+                    self.follows();
                 }
             } else {
                 self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
@@ -1536,10 +1336,6 @@ impl tc_rows.Typeck {
         return v;
     }
 
-    // E0207 case `never` at `return` row r when the innermost body returns `never` and the
-    // `return` is reached: no statement before it in an enclosing block of that body ends the
-    // path. Where that or the return type is not known, nothing is reported and the body's error
-    // state is unknown (`stage0_only`).
     fn never_return(&mut self, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
         if self.rets.len() == 0 { return; }
         let ret = self.rets.as_slice()[self.rets.len() - 1];
@@ -1555,23 +1351,19 @@ impl tc_rows.Typeck {
         }
         if dead == tc_rows.DV_YES { return; }
         if dead == tc_rows.DV_UNK || ret == UNK {
-            self.stage0_only();
+            self.follows();
             return;
         }
         let at = first_tok(tree, r);
         self.report_span(207, tc_rows.C_NEVER_RETURN, at, at, NONE, NONE, NONE, NONE);
     }
 
-    // E0207 at the `}` of body block b (NONE: none) of a fn or closure returning ret when its end
-    // is reached (case `never` for a `-> never` one); a `()` body ends in an implicit `return;`.
-    // Where whether the end is reached or the return type is not known, nothing is reported and
-    // the body's error state is unknown (`stage0_only`).
     fn body_end(&mut self, tree: &ast.Ast, b: u32, ret: u32) {
         if b == NONE || ret == self.t_unit || ret == ERR || ret == NONE { return; }
         let v = self.dv_at(b as usize);
         if v == tc_rows.DV_YES { return; }
         if v == tc_rows.DV_UNK || ret == UNK {
-            self.stage0_only();
+            self.follows();
             return;
         }
         let close = tree.tok_end.as_slice()[b as usize] - 1;
@@ -1658,6 +1450,18 @@ impl tc_rows.Typeck {
             }
             return self.t_ref_str;
         }
+        if ft == terminals.T_BYTE_LIT || ft == terminals.T_BYTE_STR_LIT {
+            let q = consteval.quoted_text(t, set, cut, self.it, a);
+            let st = consteval.byte_check(q);
+            if st != consteval.BY_OK {
+                self.report(203, tc_rows.byte_case(st), r as% u32, NONE, NONE, NONE);
+                return ERR;
+            }
+            let u8t = sg.cx.tab.int(false, types.W_8);
+            if ft == terminals.T_BYTE_LIT { return u8t; }
+            let sl = sg.cx.tab.key(types.TK_SLICE, u8t, 0);
+            return sg.cx.tab.mk_ref(false, sl);
+        }
         if ft == terminals.T_KW_SELF {
             if self.self_row == NONE { return UNK; }
             return self.loc.as_slice()[self.self_row as usize - self.org];
@@ -1673,9 +1477,20 @@ impl tc_rows.Typeck {
         if ft == terminals.T_IDENT { return self.path_head(sg, ds, nm, set, t, cut, tree, r); }
         if ft == terminals.T_L_PAREN { return self.paren(sg, t, tree, r); }
         if ft == terminals.T_L_BRACKET { return self.array_lit(sg, ds, nm, set, t, cut, tree, r, h); }
-        if ft == terminals.T_KW_FN { return self.closure_value(sg, tree, r); }
+        if ft == terminals.T_KW_FN {
+            self.unsized_closure(sg, ds, t, tree, r);
+            return self.closure_value(sg, tree, r);
+        }
         if ft == terminals.T_FMT_LIT { return self.fstring_value(sg, ds, nm, set, t, cut, tree, r); }
         return self.unknown(tree, r);
+    }
+
+    fn value_targs(&mut self, tree: &ast.Ast, r: usize) -> bool {
+        let ks = tree.kids.row(r);
+        if ks.len() == 0 || kind(tree, self.base + ks[0] as usize) != node_kinds.KIND_GENERIC_ARGS { return false; }
+        let ga = self.base + ks[0] as usize;
+        self.report_span(201, tc_rows.C_TYPE_ARGS, tree.tok.as_slice()[ga], tree.tok_end.as_slice()[ga] - 1, NONE, 0, tree.kids.row(ga).len() as% u32, NONE);
+        return true;
     }
 
     // An identifier Primary: a bare name, or the head of a postfix chain. A local, a const, or a
@@ -1701,7 +1516,7 @@ impl tc_rows.Typeck {
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
             }
-            if named && s != self.old_s && ds.builtin_fn(s, self.module == self.soa_mod) && !sg.cx.uses.unresolved(self.it, n) && (ks.len() == 0 || !self.bt.is_plain_fn(s)) {
+            if named && s != self.old_s && ds.builtin_fn(s, self.module == self.soa_mod) && !sg.cx.uses.unresolved(self.it, n) {
                 // a built-in fn is called, never a value (E0201)
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
@@ -1724,6 +1539,7 @@ impl tc_rows.Typeck {
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
             }
+            if !head && self.value_targs(tree, r) { return ERR; }
             return self.loc.as_slice()[b - self.org];
         }
         let dk = ds.kind.as_slice()[target as usize];
@@ -1738,6 +1554,7 @@ impl tc_rows.Typeck {
             let v = if ty == NONE then UNK else ty;
             // a chain's head has its target from the chain
             if !head {
+                if self.value_targs(tree, r) { return ERR; }
                 let x = self.fact(first_tok(tree, r), tc_facts.T_GLOBAL, target, 0, 0, 0, NONE, NONE);
                 self.fx.set_val(x, v);
             }
@@ -1771,15 +1588,19 @@ impl tc_rows.Typeck {
         let n = ks.len();
         let tab = &mut sg.cx.tab;
         let hinted = h != NONE && tab.tag_of(h) == types.TK_TUPLE;
-        // a tuple context of another length: E0201
-        if hinted && tab.x(h).len() != n { return self.err(); }
+        let wanted = if hinted then tab.x(h).len() else 0;
+        if hinted && wanted == 0 { return self.not_unit(tab, r, ks, h); }
         let mut elems = vec.Vec::<u32>.new();
         let mut unk = false;
         let mut err = false;
         for j in 0..n {
             let c = self.base + ks[j] as usize;
             let mut e = UNK;
-            if hinted {
+            if hinted && wanted != n {
+                let want = tab.x(h)[if j < wanted then j else wanted - 1];
+                let v = self.resolve_e_at(c);
+                e = if !is_lit(v) then v else if self.fix(tab, v, want) then want else self.force_e_at(c);
+            } else if hinted {
                 // an element with a context: a pending group takes it (one of another kind is of
                 // the error type), a type stays as it is
                 let eh = tab.x(h)[j];
@@ -1806,6 +1627,24 @@ impl tc_rows.Typeck {
             tab.push(elems.as_slice()[j]);
         }
         return tab.intern(types.TK_TUPLE, 0, 0);
+    }
+
+    fn not_unit(&mut self, tab: &mut types.Table, r: usize, ks: &[u32], unit: u32) -> u32 {
+        let mut elems = vec.Vec::<u32>.new();
+        let mut errors: usize = 0;
+        for j in 0..ks.len() {
+            let v = self.resolve_e_at(self.base + ks[j] as usize);
+            if v == UNK || v == NONE { return self.err(); }
+            if is_lit(v) { self.fix_err(v); }
+            if v == ERR { errors = errors + 1; }
+            elems.push(if is_lit(v) then ERR else v);
+        }
+        if errors > 0 { return ERR; }
+        tab.begin();
+        for j in 0..elems.len() { tab.push(elems.as_slice()[j]); }
+        let found = tab.intern(types.TK_TUPLE, 0, 0);
+        self.report(201, tc_rows.C_NO_CAST, r as% u32, unit, found, NONE);
+        return ERR;
     }
 
     // An int or float literal at token tok (`neg`: a folded minus) with context type h.
@@ -1925,19 +1764,19 @@ impl tc_rows.Typeck {
     fn binop(&mut self, sg: &mut sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, c: usize, lv: u32) -> u32 {
         let optok = first_tok(tree, c) - 1;
         let op = tk(t, optok);
-        let ln = self.left_operand(sg, tree, c);
+        let left = (first_tok(tree, self.left_operand(sg, tree, c) as usize), optok - 1);
         let tab = &mut sg.cx.tab;
         let lt = self.resolve_e(lv);
         let rt = self.resolve_e_at(c);
         // an operand of the error type: the value is of it (stage0's `unify_operands`, `op_on`)
-        if lt == ERR || rt == ERR { return self.unify(tab, lt, rt, c as% u32); }
+        if lt == ERR || rt == ERR { return self.unify(tab, lt, rt, left, c as% u32); }
         if lt == UNK || rt == UNK {
             self.poison(lt);
             self.poison(rt);
             return UNK;
         }
         if is_lit(lt) && !is_lit(rt) && rt != NONE && tab.tag_of(rt) == types.TK_VECTOR {
-            self.literal_vector(lt, rt, ln);
+            self.mixed_literal(tab, lt, rt, left, c as% u32);
             return ERR;
         }
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
@@ -1945,7 +1784,7 @@ impl tc_rows.Typeck {
             if op != terminals.T_LT_LT_PERCENT && op != terminals.T_GT_GT_PERCENT { self.note_shift(c, lt); }
             return self.op_gated(tab, op, lt, optok, tc_gates.F_CONST);
         }
-        let u = self.unify(tab, lt, rt, c as% u32);
+        let u = self.unify(tab, lt, rt, left, c as% u32);
         if u == UNK || u == ERR { return u; }
         if op == terminals.T_LT_LT || op == terminals.T_GT_GT { self.note_shift(c, u); }
         if is_lit(u) {
@@ -1965,7 +1804,7 @@ impl tc_rows.Typeck {
     // operator's rule on two operands of type lt; the operator token optok.
     fn compound(&mut self, sg: &mut sigs.Sigs, op: u8, lt: u32, optok: u32) {
         if lt == UNK || lt == NONE || consteval.has_error(&sg.cx.tab, lt) { return; }
-        let bin = compound_op(op);
+        let bin = const_code.compound_op(op);
         if tc_ops.user_ty(&sg.cx.tab, lt) {
             let _ = self.user_op(sg, tc_ops.binop_trait(bin), lt, optok);
             return;
@@ -2030,7 +1869,7 @@ impl tc_rows.Typeck {
         self.coerce_bool(&sg.cx.tab, self.base + ks[0] as usize);
         let a = self.nty.as_slice()[self.base + ks[1] as usize - self.org];
         let b = self.nty.as_slice()[self.base + ks[2] as usize - self.org];
-        let v = self.arms_join(sg, a, b, h, self.base as% u32 + ks[1], self.base + ks[2] as usize);
+        let v = self.arms_join(sg, tree, a, b, h, self.base as% u32 + ks[1], self.base + ks[2] as usize);
         let arms = [(self.base + ks[1] as usize) as% u32, (self.base + ks[2] as usize) as% u32];
         self.convert_arms(&sg.cx.tab, &arms, v);
         return v;
@@ -2109,20 +1948,20 @@ impl tc_rows.Typeck {
         }
         let h = self.hint.as_slice()[m - self.org];
         let an = self.first_arm_of(tree, m, r, so_far);
-        let j = self.arms_join(sg, so_far, v, h, an, self.base + ks[ks.len() - 1] as usize);
+        let j = self.arms_join(sg, tree, so_far, v, h, an, self.base + ks[ks.len() - 1] as usize);
         self.arm.as_mut_slice()[m - self.org] = j;
     }
 
     // stage0's `arms_unify`: the type of two arms' values a and b (of node rows an, NONE for
     // none, and bn) under context type h.
-    fn arms_join(&mut self, sg: &mut sigs.Sigs, a: u32, b: u32, h: u32, an: u32, bn: usize) -> u32 {
+    fn arms_join(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, a: u32, b: u32, h: u32, an: u32, bn: usize) -> u32 {
         let at = self.resolve_e(a);
         let bt = self.resolve_e(b);
         // an arm of the error type: the value is of it unless the other arm is `never` (no
         // context type takes the error type)
         if at == ERR || bt == ERR || consteval.has_error(&sg.cx.tab, at) || consteval.has_error(&sg.cx.tab, bt) {
             if at == self.t_never || bt == self.t_never { return ERR; }
-            return self.unify(&sg.cx.tab, at, bt, bn as% u32);
+            return self.unify(&sg.cx.tab, at, bt, tc_rows.tok_span(tree, an), bn as% u32);
         }
         if at == UNK || bt == UNK {
             self.poison(at);
@@ -2142,7 +1981,7 @@ impl tc_rows.Typeck {
             self.fn_arms(&mut sg.cx.tab, at, bt, h, an, bn);
             return ERR;
         }
-        return self.unify(&sg.cx.tab, at, bt, bn as% u32);
+        return self.unify(&sg.cx.tab, at, bt, tc_rows.tok_span(tree, an), bn as% u32);
     }
 
     // E0201 for value arms of fn types x (arm row an, NONE: none) and y (arm row bn) that differ
@@ -2191,7 +2030,7 @@ impl tc_rows.Typeck {
         let tab = &mut sg.cx.tab;
         let lt = self.resolve_e_at(l);
         let rt = self.resolve_e_at(rr);
-        let u = self.unify(tab, lt, rt, rr as% u32);
+        let u = self.unify(tab, lt, rt, tc_rows.tok_span(tree, l as% u32), rr as% u32);
         if u == UNK { return UNK; }
         // operands of the error type, or none in common: `bool`, as stage0's `compare`
         if is_lit(u) || u == ERR || consteval.has_error(tab, u) { return self.t_bool; }
@@ -2223,7 +2062,7 @@ impl tc_rows.Typeck {
         // an open end (`a..`, a sub-slice index only) takes the start's type
         let open = kind(tree, rr) == node_kinds.KIND_RANGE_OPEN;
         let rt = if open then lt else self.resolve_e_at(rr);
-        let u = if open then lt else self.unify(tab, lt, rt, rr as% u32);
+        let u = if open then lt else self.unify(tab, lt, rt, tc_rows.tok_span(tree, l as% u32), rr as% u32);
         if u == UNK { return UNK; }
         let e = self.force_e(u);
         if e == UNK || e == ERR { return e; }
@@ -2240,9 +2079,9 @@ impl tc_rows.Typeck {
         for j in 1..ks.len() {
             let tn = self.base + ks[j] as usize;
             let op = tk(t, first_tok(tree, tn) - 1);
-            let to = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, tn, false, self.sc);
-            self.silent_adt_ty(sg, ds, to);
+            let mut to = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, tn, false, self.sc);
             if to == NONE { return UNK; }
+            if self.unsized_type(sg, ds, t, tree, tn as% u32, to, tc_rows.U_NONE) { to = ERR; }
             if op != terminals.T_KW_AS && op != terminals.T_AS_PERCENT && op != terminals.T_AS_PIPE && op != terminals.T_AS_TILDE && op != terminals.T_AS_QUESTION { return UNK; }
             // stage0's `cast_chain`: a cast of or to the error type is the type cast to (the
             // error type for an error type written)
@@ -2251,7 +2090,12 @@ impl tc_rows.Typeck {
                 continue;
             }
             if acc == UNK || acc == NONE { return UNK; }
-            if !consteval.cast_ok(&sg.cx.tab, op, acc, to) {
+            let ec = consteval.enum_cast(&sg.cx.tab, ds, op, acc, to);
+            if ec == consteval.EC_YES {
+                acc = to;
+                continue;
+            }
+            if ec == consteval.EC_NO || !consteval.cast_ok(&sg.cx.tab, op, acc, to) {
                 // E0204 from the operator through the type
                 let e = tree.tok_end.as_slice()[tn];
                 self.report_span(204, 0, first_tok(tree, tn) - 1, e - 1, NONE, acc, to, NONE);
@@ -2280,7 +2124,11 @@ impl tc_rows.Typeck {
         if ck == K_PATTERN { return false; }
         if ck == K_TYPE {
             let ty = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, false, self.sc);
-            self.silent_adt_ty(sg, ds, ty);
+            if self.unsized_type(sg, ds, t, tree, c as% u32, ty, tc_rows.U_LOCAL) {
+                self.acc.as_mut_slice()[r - self.org] = ERR;
+                self.nty.as_mut_slice()[c - self.org] = ERR;
+                return false;
+            }
             let b = self.known(ty);
             // an annotation of the error type is the binding's (stage0's `for_stmt`): an element
             // loop whose element is not looked at
@@ -2305,16 +2153,13 @@ impl tc_rows.Typeck {
             let tcl = consteval.child(tree, self.base, r, node_kinds.KIND_TAIL_CLAUSE);
             if chunk { self.gate_chunk(&sg.cx.tab, t, tree, first_tok(tree, r), b, tcl); }
             let (cls, place) = self.for_rules(sg, ds, nm, t, tree, it, src_e, b, chunk, tcl);
-            if cls == tc_for.FS_UNKNOWN { self.stage0_only_rows(); }
+            if cls == tc_for.FS_UNKNOWN { self.follows(); }
             let n0 = self.fx.rows();
             // a chunk loop binds its vector annotation whatever the source's element
             if !chunk {
                 // a source that is none binds the error type (its E0219 reported)
-                // the rules not decided: no element is looked at (the loop is `stage0_only`)
                 let e = if tc_for.no_source(cls) || b == ERR then ERR else if cls == tc_for.FS_UNKNOWN then UNK else self.element(sg, ds, nm, src, first_tok(tree, r), it);
-                // an element not decided: an iterator whose `next` lookup is not (E0219, E0908,
-                // E0414 at the element), or an annotation's E0201
-                if e == UNK { self.stage0_only_rows(); }
+                if e == UNK { self.follows(); }
                 if b == NONE {
                     b = e;
                 } else if b != ERR && b != UNK && e != UNK && e != ERR && e != b && !consteval.has_error(&sg.cx.tab, e) {
@@ -2394,12 +2239,30 @@ impl tc_rows.Typeck {
     fn next_refused(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, next: u32, it: u32, m: u32, w: u32) -> u32 {
         let rv = self.refused_view(sg, ds, src, next, NONE, NONE, it, NONE, NONE);
         if rv == tc_method.RV_HIT { return ERR; }
-        if rv == tc_method.RV_OPEN {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return UNK;
-        }
+        if rv == tc_method.RV_OPEN { return UNK; }
         if m == NONE { return self.no_next(sg, ds, nm, it, src); }
         return self.next_shape(it, m, w);
+    }
+
+    fn pair_next_why(&self, sg: &sigs.Sigs, ds: &decls.Decls, next: u32, j: usize) -> u32 {
+        let c = self.amb_c.as_slice();
+        let w = self.next_why_of(sg, c[2 + j]);
+        if w != tc_for.W_OPEN { return w; }
+        let tab = &sg.cx.tab;
+        let m = ds.step_member(c[j], next);
+        let ret = if m == NONE then ERR else sg.cx.ty.as_slice()[m as usize];
+        if ret == ERR || ret == NONE || ret == UNK { return w; }
+        let mut v = c[8];
+        if tab.tag_of(ret) == types.TK_PARAM {
+            let xs = tab.x(c[4 + j]);
+            let k = 3 * tab.a_of(ret) as usize;
+            if k + 2 >= xs.len() || xs[k] != types.GA_TYPE { return w; }
+            v = xs[k + 1];
+        } else if tab.tag_of(ret) != types.TK_SELF {
+            return w;
+        }
+        if v == ERR || v == NONE || v == UNK { return w; }
+        return if tab.tag_of(v) == types.TK_ADT && self.opt != NONE && tab.a_of(v) == self.opt then tc_for.W_OK else tc_for.W_RESULT;
     }
 
     // The element a `for` loop over a source of type src binds (stage0 `element_type`): an int
@@ -2439,24 +2302,19 @@ impl tc_rows.Typeck {
         // stage0 asks before it reports the source
         if m == tc_rows.NOT_FOUND && (self.lk == tc_rows.LK_NOBOUND || self.lk == tc_rows.LK_ABSENT) { return self.next_refused(sg, ds, nm, src, next, it, NONE, tc_for.W_OK); }
         if m == NONE && self.lk == tc_rows.LK_NOSELF && self.nsm != NONE { return self.next_refused(sg, ds, nm, src, next, it, self.nsm, tc_for.W_RECEIVER); }
-        // two `next`s: stage0's E0908 when one has the loop's shape (its fix advances the source
-        // through the first such), else the first's shape; a shape not decided where it picks:
-        // the check is open
         if m == tc_rows.NOT_FOUND && self.lk == tc_rows.LK_AMBIG {
             let m0 = self.amb_c.as_slice()[2];
-            let w0 = self.next_why_of(sg, m0);
-            let w1 = self.next_why_of(sg, self.amb_c.as_slice()[3]);
-            if it == NONE || w0 == tc_for.W_OPEN || (w0 != tc_for.W_OK && w1 == tc_for.W_OPEN) {
-                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-                return UNK;
-            }
-            if w0 == tc_for.W_OK || w1 == tc_for.W_OK {
-                self.report_amb_for(it, if w0 == tc_for.W_OK then 0u32 else 1u32, sg.cx.tab.tag_of(src) == types.TK_REF);
+            if m0 == ERR { return ERR; }
+            let w0 = self.pair_next_why(sg, ds, next, 0);
+            let w1 = self.pair_next_why(sg, ds, next, 1);
+            if it == NONE { return ERR; }
+            let open = w0 == tc_for.W_OPEN || w1 == tc_for.W_OPEN;
+            if open || w0 == tc_for.W_OK || w1 == tc_for.W_OK {
+                self.report_amb_for(it, if w0 == tc_for.W_OK || (w1 != tc_for.W_OK && w0 == tc_for.W_OPEN) then 0u32 else 1u32, sg.cx.tab.tag_of(src) == types.TK_REF);
                 return ERR;
             }
             return self.next_refused(sg, ds, nm, src, next, it, m0, w0);
         }
-        if m == NONE && next != NONE && self.lk == tc_rows.LK_OPEN { self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP); }
         if m == NONE || m == tc_rows.NOT_FOUND || tc_builtins.is_builtin(m) { return UNK; }
         let lo = sg.cx.gens.lo.as_slice()[m as usize];
         let hi = sg.cx.gens.lo.as_slice()[m as usize + 1];
@@ -2492,69 +2350,6 @@ fn first_tok(tree: &ast.Ast, g: usize) -> u32 {
 
 fn is_expr(k: u8) -> bool {
     return consteval.is_expr_kind(k);
-}
-
-// Populates per-`TypeId` ADT-presence cache up to `tab.len()` (component ids < holder id).
-fn ensure_has_adt(has_adt: &mut vec.Vec<bool>, tab: &types.Table) {
-    let n = tab.len();
-    while has_adt.len() < n {
-        let t = has_adt.len() as% u32;
-        let tag = tab.tag_of(t);
-        let mut v = tag == types.TK_ADT;
-        if !v {
-            if tag == types.TK_REF || tag == types.TK_PTR {
-                let c = tab.b_of(t);
-                if c < t { v = has_adt.as_slice()[c as usize]; }
-            } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
-                let c = tab.a_of(t);
-                if c < t { v = has_adt.as_slice()[c as usize]; }
-            } else if tag == types.TK_TUPLE {
-                let xs = tab.x(t);
-                for k in 0..xs.len() {
-                    let c = xs[k];
-                    if c < t && has_adt.as_slice()[c as usize] {
-                        v = true;
-                        break;
-                    }
-                }
-            } else if tag == types.TK_FN {
-                let np = tab.a_of(t) as usize;
-                let xs = tab.x(t);
-                for k in 0..np + 1 {
-                    let c = xs[k];
-                    if c < t && has_adt.as_slice()[c as usize] {
-                        v = true;
-                        break;
-                    }
-                }
-            }
-        }
-        has_adt.push(v);
-    }
-}
-
-const COMPOUND_OP: [u8; 256] = [
-    41, 41, 41, 2, 41, 41, 4, 41, 41, 41, 41, 10, 9, 41, 13, 41,
-    41, 16, 15, 41, 19, 41, 41, 41, 23, 22, 41, 41, 27, 41, 41, 41,
-    41, 41, 41, 34, 41, 41, 41, 41, 41, 41, 41, 40, 41, 41, 41, 41,
-    41, 41, 41, 41, 51, 50, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 65, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 135, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-];
-
-// The binary operator of compound assignment operator op.
-fn compound_op(op: u8) -> u8 {
-    return COMPOUND_OP[op as usize];
 }
 
 // Whether child k of row r is the first of its children of kind want.
@@ -2867,6 +2662,7 @@ fn checker(sg: &mut sigs.Sigs, p: &tc_par.Prog) -> tc_rows.Typeck {
         amb_c: vec.Vec::<u32>.new(),
         amb: vec.Vec::<u32>.new(),
         init_quiet: col.filled(ds.decls(), false),
+        unsized: tc_rows.Unsized.new(),
     };
     let (op_tm, op_imp, op_im) = tc_ops.op_methods(ds, tc.tq.tr.lang.ops.as_slice());
     tc.op_tm = op_tm;
@@ -2977,7 +2773,9 @@ impl tc_rows.Typeck {
 fn build_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base_feats: u64, chunk: usize) -> tc_rows.Typeck {
     sg.cx.sigs_done = true;
     let p = tc_par.Prog.{ ds: ds, fl: fl, md: md, nm: nm, set: set, t: t, cut: cut, tree: tree, base_feats: base_feats };
+    let bad = unsized_check.check(sg, ds, t, tree);
     let mut tc = checker(sg, &p);
+    tc.unsized = bad;
     let mut bodies = vec.Vec::<u32>.new();
     for d in 0..ds.decls() {
         let keep = if has_target then is_body_for(sg, ds, tree, d, target) else is_body(sg, ds, tree, d, x86);
@@ -2989,8 +2787,10 @@ fn build_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modu
         let plan = tc_par.plan(ds, tree, bodies, chunk);
         tc.parallel(sg, &p, &plan);
     }
+    tc.mark_unsized(ds);
     static_mut.mark(&mut tc, ds, md, fl, tree);
     static_sync.mark(&mut tc, sg, ds, tree);
+    const_settle.settle(&tc, sg, &p);
     let mut has_dg = col.filled(ds.decls(), false);
     for i in 0..tc.dg.len() {
         let dd = tc.dg.d.as_slice()[i];
@@ -3015,6 +2815,16 @@ fn build_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modu
 }
 
 impl tc_rows.Typeck {
+    fn mark_unsized(&mut self, ds: &decls.Decls) {
+        for i in 0..self.unsized.decl.len() {
+            let d = self.unsized.decl.as_slice()[i] as usize;
+            let k = ds.kind.as_slice()[d];
+            if k != decls.DK_FN && k != decls.DK_METHOD && k != decls.DK_CONST && k != decls.DK_STATIC { continue; }
+            let o = self.fx.body.as_slice()[d];
+            self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
+        }
+    }
+
     // Every checked const or static initializer without a value has an error, as stage0's checker
     // gives one: the evaluation's deferred diagnostic is reported unless the body has an error,
     // where this stage decides that stage0's checker reports nothing else there (its check met
@@ -3096,14 +2906,4 @@ fn err_hint(t: &lex.Tokens, tree: &ast.Ast, c: usize) -> u32 {
 
 fn is_lit(v: u32) -> bool {
     return tc_rows.is_lit(v);
-}
-
-// Whether ty is a type of the table (not the error, unknown, or no type).
-fn kinds_real(tab: &types.Table, ty: u32) -> bool {
-    return ty != NONE && ty != ERR && ty != UNK && (ty as usize) < tab.len();
-}
-
-// Whether ty is a type of the table at least h tall.
-fn tall(tab: &types.Table, ty: u32, h: u32) -> bool {
-    return kinds_real(tab, ty) && tab.height.as_slice()[ty as usize] >= h;
 }

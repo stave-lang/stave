@@ -1,0 +1,33 @@
+//~ CHECK-ONLY
+import std.cmp;
+import std.vec;
+
+trait Go {
+    fn go(&self) -> u32;
+}
+
+fn stop() -> never { loop {} }
+
+fn field() { stop().foo; }                      //~ ERROR E0208
+fn method() { stop().foo(); }                   //~ ERROR E0208
+fn method_args() { stop().foo(1, 2).bar; }      //~ ERROR E0208
+fn method_targs() { let y = stop().n::<u8>(); } //~ ERROR E0208
+fn bound() { stop().go(); }                     //~ ERROR E0208
+fn element() { stop().0; }                      //~ ERROR E0208
+fn index() { stop()[0]; }                       //~ ERROR E0206
+fn question() { stop()?; }                      //~ ERROR E0206
+fn called() { stop()(); }                       //~ ERROR E0201
+fn literal() { stop().{ n: 1 }; }               //~ ERROR E0201
+fn in_return() -> u32 { return stop().foo; }    //~ ERROR E0208
+fn in_operand() { let y = stop().foo + 1; }     //~ ERROR E0208
+fn local() {
+    let x = stop();
+    x.foo(); //~ ERROR E0208
+}
+
+fn a_type() { vec.Vec; }                              //~ ERROR E0201
+fn a_type_in_a_let() { let x = vec.Vec; }             //~ ERROR E0201
+fn a_type_with_arguments() { let x = vec.Vec::<u8>; } //~ ERROR E0201
+fn a_trait() { let x = cmp.Eq; }                      //~ ERROR E0201
+
+fn main() {}

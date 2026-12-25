@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+const EMPTY: u8 = b'';              //~ ERROR E0203
+const TWO: u8 = b'ab';              //~ ERROR E0203
+const ESCAPE: u8 = b'\q';           //~ ERROR E0203
+const HEX: u8 = b'\x4';             //~ ERROR E0203
+const BRACE: u8 = b'\{';            //~ ERROR E0203
+const WIDE: u8 = b'é';              //~ ERROR E0203
+const WIDE_STR: &[u8] = b"é";       //~ ERROR E0203
+const UNICODE: &[u8] = b"\u{41}";   //~ ERROR E0203
+
+struct Sized { a: [u8; b'\q' as usize] } //~ ERROR E0203
+struct Chars { a: [u8; '\q' as usize] }  //~ ERROR E0203
+
+fn f(x: u8) {
+    let a = b'\xg0'; //~ ERROR E0203
+    let b = b"\x";   //~ ERROR E0203
+    match x {
+        b'a'..=b'\q' => {} //~ ERROR E0203
+        _ => {}
+    }
+}
+
+fn main() {}

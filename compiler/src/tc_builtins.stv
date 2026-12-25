@@ -50,7 +50,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil lookup16 extract clmul clmul_hi mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil lookup16 extract clmul clmul_hi mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap of iota zip_lo zip_hi unzip_even unzip_odd narrow_sat_unsigned load_ptr store_ptr";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -146,6 +146,15 @@ const K_MUL_WIDE_LO: u32 = 88;
 const K_MUL_WIDE_HI: u32 = 89;
 const K_ADD_PAIRS: u32 = 90;
 const K_DOT_PAIRS_WRAP: u32 = 91;
+const K_OF: u32 = 92;
+const K_IOTA: u32 = 93;
+const K_ZIP_LO: u32 = 94;
+const K_UNZIP_ODD: u32 = 97;
+const K_NARROW_SATU: u32 = 98;
+const K_LOAD_PTR: u32 = 99;
+const K_STORE_PTR: u32 = 100;
+const K_OF2: u32 = 160;
+const K_OF64: u32 = 165;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -157,9 +166,12 @@ pub fn is_div_const(b: u32) -> bool {
     return b == B_BASE + K_DIV_CONST;
 }
 
-// Whether callee b is a raw pointer's `read`, `write`, or `write_stream`: an unsafe operation.
 pub fn is_unsafe_method(b: u32) -> bool {
-    return b == B_BASE + K_READ || b == B_BASE + K_WRITE || b == B_BASE + K_WRITE_STREAM;
+    return b == B_BASE + K_READ || b == B_BASE + K_WRITE || b == B_BASE + K_WRITE_STREAM || b == B_BASE + K_LOAD_PTR || b == B_BASE + K_STORE_PTR;
+}
+
+pub fn is_of(b: u32) -> bool {
+    return b >= B_BASE + K_OF2 && b <= B_BASE + K_OF64;
 }
 
 pub fn is_len(b: u32) -> bool {
@@ -191,6 +203,7 @@ pub fn name(b: u32) -> &[u8] {
     if !is_builtin(b) { return mem.str_bytes(""); }
     let mut k = b - B_BASE;
     if k >= K_PF0 + K_SPF && k <= K_PF1 + K_SPF { k = k - K_SPF; }
+    if is_of(b) { k = K_OF; }
     let w = mem.str_bytes(NAMES);
     let mut at: usize = 0;
     let mut seen: u32 = 0;
@@ -434,6 +447,8 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_MUL_WIDE_LO || k == K_MUL_WIDE_HI || k == K_ADD_PAIRS { return !float && half_ok(n) && widen_ok(tab, lane); }
     if k == K_DOT_PAIRS_WRAP { return !float && tab.is_signed(lane) && tab.b_of(lane) == types.W_16 && half_ok(n); }
     if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }
+    if k == K_NARROW_SATU { return n <= 32 && narrow_ok(tab, lane) && tab.is_signed(lane); }
+    if (k >= K_ZIP_LO && k <= K_UNZIP_ODD) || k == K_STORE_PTR { return true; }
     return k == K_COMPRESS || k == K_EXPAND || k == K_STORE || k == K_STORE_MASKED || k == K_SCATTER || k == K_STORE_STREAM || k == K_STORE_ALIGNED || k == K_PERMUTE || k == K_BITCAST;
 }
 
@@ -536,7 +551,8 @@ impl Builtins {
         if tag == types.TK_VECTOR {
             let lane = tab.a_of(ty);
             if !lane_ok(tab, lane) || !lanes_ok(tab.b_of(ty)) { return UNK; }
-            if k == K_SPLAT || k == K_LOAD || k == K_LOAD_MASKED || k == K_GATHER || k == K_LOAD_ALIGNED { return B_BASE + k; }
+            if k == K_SPLAT || k == K_LOAD || k == K_LOAD_MASKED || k == K_GATHER || k == K_LOAD_ALIGNED || k == K_IOTA || k == K_LOAD_PTR { return B_BASE + k; }
+            if k == K_OF { return B_BASE + K_OF2 + tab.b_of(ty).ctz() - 1; }
             if k == K_JOIN && half_ok(tab.b_of(ty)) { return B_BASE + k; }
         } else if tag == types.TK_MASK {
             if k >= K_FIRST_N && k <= K_NONE && lanes_ok(tab.b_of(ty)) { return B_BASE + k; }
@@ -578,6 +594,9 @@ impl Builtins {
         if k == K_LOOKUP16 || k == K_CLMUL || k == K_CLMUL_HI { return 1; }
         if k == K_ADD_PAIRS { return 0; }
         if k == K_MUL_WIDE_LO || k == K_MUL_WIDE_HI || k == K_DOT_PAIRS_WRAP { return 1; }
+        if is_of(b) { return 2 << (k - K_OF2); }
+        if k == K_IOTA { return 0; }
+        if k >= K_ZIP_LO && k <= K_STORE_PTR { return 1; }
         return UNK;
     }
 
@@ -680,7 +699,8 @@ impl Builtins {
         if k == K_FIRST_N { return tab.usize_t(); }
         if tag != types.TK_VECTOR { return UNK; }
         let lane = tab.a_of(c);
-        if k == K_SPLAT || k == K_REDUCE_ADD_ORDERED || k == K_DIV_CONST { return lane; }
+        if k == K_SPLAT || k == K_REDUCE_ADD_ORDERED || k == K_DIV_CONST || is_of(b) { return lane; }
+        if k == K_LOAD_PTR || k == K_STORE_PTR { return tab.mk_ptr(k == K_STORE_PTR, lane); }
         if k == K_LOAD_ALIGNED || k == K_STORE_ALIGNED || k == K_STORE_STREAM {
             if j == 0 { return aligned_slice(tab, c, k != K_LOAD_ALIGNED); }
             return tab.usize_t();
@@ -733,7 +753,7 @@ impl Builtins {
             tab.push_garg(types.GA_TYPE, c, 0);
             return tab.intern(types.TK_ADT, self.opt, 0);
         }
-        if k == K_STORE_ALIGNED { return tab.unit(); }
+        if k == K_STORE_ALIGNED || k == K_STORE_PTR { return tab.unit(); }
         if (k >= K_FIRST_N && k <= K_NONE) || k == K_SPLAT || k == K_LOAD || k == K_LOAD_MASKED || k == K_GATHER || k == K_JOIN { return c; }
         let lane = tab.a_of(c);
         let n = tab.b_of(c);
@@ -752,6 +772,10 @@ impl Builtins {
         }
         if k == K_NARROW_WRAP || k == K_NARROW_SAT {
             let l = narrow_lane(tab, lane);
+            return tab.key(types.TK_VECTOR, l, n * 2);
+        }
+        if k == K_NARROW_SATU {
+            let l = tab.int(false, tab.b_of(lane) - 1);
             return tab.key(types.TK_VECTOR, l, n * 2);
         }
         return c;

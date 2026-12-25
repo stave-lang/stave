@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+type Stop = never;
+struct S { n: u32 }
+impl S { fn stop() -> never { loop {} } }
+
+fn stop() -> never { loop {} }
+fn by_alias() -> Stop { loop {} }
+fn reads() -> u32 { return A; }
+fn calls() -> u32 { return stop(); }
+
+const A: u32 = stop();                //~ ERROR E0904
+const N: usize = stop();              //~ ERROR E0904
+const LIST: [u8; 2] = [1, stop()];    //~ ERROR E0904
+static KEPT: u32 = stop();            //~ ERROR E0904
+const B: u32 = by_alias();            //~ ERROR E0904
+const C: u32 = S.stop();              //~ ERROR E0904
+const E: u32 = calls();               //~ ERROR E0904
+
+fn main() {
+    let y = [0u8; N];
+    let z = [0u8; stop()];            //~ ERROR E0904
+    let w = reads();
+}

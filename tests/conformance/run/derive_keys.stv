@@ -1,0 +1,107 @@
+//~ STDOUT derive_keys.stdout
+import std.clone;
+import std.cmp;
+import std.hash;
+import std.io;
+import std.map;
+import std.slice;
+import std.string;
+import std.vec;
+
+struct Point { x: i32, y: i32 }
+impl cmp.Eq for Point {}
+impl cmp.Ord for Point {}
+impl hash.Hash for Point {}
+impl clone.Clone for Point {}
+
+struct Pair<A, B> { a: A, b: B }
+impl<A: cmp.Eq, B: cmp.Eq> cmp.Eq for Pair<A, B> {}
+impl<A: cmp.Ord, B: cmp.Ord> cmp.Ord for Pair<A, B> {}
+impl<A: hash.Hash, B: hash.Hash> hash.Hash for Pair<A, B> {}
+impl<A: clone.Clone, B: clone.Clone> clone.Clone for Pair<A, B> {}
+
+enum Token { End, Num(u64), Name { text: string.String, at: Point }, Two(Point, Option<u8>) }
+impl cmp.Eq for Token {}
+impl cmp.Ord for Token {}
+impl hash.Hash for Token {}
+impl clone.Clone for Token {}
+
+enum Color { Red, Green, Blue }
+impl cmp.Eq for Color {}
+impl cmp.Ord for Color {}
+impl hash.Hash for Color {}
+impl clone.Clone for Color {}
+
+enum Only { One(u32) }
+impl cmp.Eq for Only {}
+impl cmp.Ord for Only {}
+impl hash.Hash for Only {}
+
+enum Lone { One }
+impl cmp.Eq for Lone {}
+impl cmp.Ord for Lone {}
+impl hash.Hash for Lone {}
+
+struct Nothing {}
+impl cmp.Eq for Nothing {}
+impl cmp.Ord for Nothing {}
+impl hash.Hash for Nothing {}
+impl clone.Clone for Nothing {}
+
+fn name(s: &str, x: i32) -> Token {
+    return Token.Name.{ text: string.String.from_str(s), at: Point.{ x: x, y: 0 } };
+}
+
+fn show(t: &Token) -> string.String {
+    return match t {
+        Token.End => string.String.from_str("end"),
+        Token.Num(n) => f"num {n}",
+        Token.Name.{ text, at } => f"name {text} {at.x}",
+        Token.Two(p, _) => f"two {p.x}",
+    };
+}
+
+fn hash_of<T: hash.Hash>(x: &T) -> u64 {
+    let mut h = hash.Hasher.new();
+    x.hash(&mut h);
+    return h.finish();
+}
+
+fn main() {
+    let mut points = map.HashMap::<Point, u32>.new();
+    for i in 0..100i32 { let _ = points.insert(Point.{ x: i, y: -i }, i as% u32); }
+    let at = Point.{ x: 41, y: -41 };
+    let p = *points.get(&at).unwrap();
+    let miss = points.contains_key(&Point.{ x: 41, y: 41 });
+    let n = points.len();
+    io.print(f"{n} {p} {miss}\n");
+
+    let mut pairs = map.HashMap::<Pair<string.String, Color>, u32>.new();
+    let _ = pairs.insert(Pair::<string.String, Color>.{ a: string.String.from_str("k"), b: Color.Green }, 7);
+    let hit = pairs.contains_key(&Pair::<string.String, Color>.{ a: string.String.from_str("k"), b: Color.Green });
+    let other = pairs.contains_key(&Pair::<string.String, Color>.{ a: string.String.from_str("k"), b: Color.Blue });
+    io.print(f"{hit} {other}\n");
+
+    let mut tokens = map.BTreeMap::<Token, u32>.new();
+    let mut list = vec.Vec::<Token>.new();
+    list.push(Token.Two(Point.{ x: 1, y: 2 }, Option.Some(3)));
+    list.push(name("b", 1));
+    list.push(Token.Num(9));
+    list.push(name("a", 5));
+    list.push(name("a", 4));
+    list.push(Token.End);
+    list.push(Token.Num(3));
+    let twin = list.clone();
+    for i in 0..twin.len() { let _ = tokens.insert(clone.Clone.clone(&twin[i]), i as% u32); }
+    slice.sort_by(list.as_mut_slice(), fn(a: &Token, b: &Token) -> bool { return a.cmp(b).is_less(); });
+    for t in &list {
+        let s = show(t);
+        let at = tokens.get(t).unwrap();
+        io.print(f"{s} {at}\n");
+    }
+
+    let same = Only.One(3).eq(&Only.One(3)) && !Only.One(3).eq(&Only.One(4)) && Only.One(3).cmp(&Only.One(4)).is_less();
+    let lone = Lone.One.eq(&Lone.One) && Lone.One.cmp(&Lone.One).is_eq() && hash_of(&Lone.One) == hash.Hasher.new().finish();
+    let nothing = Nothing.{}.eq(&Nothing.{}.clone()) && Nothing.{}.cmp(&Nothing.{}).is_eq() && hash_of(&Nothing.{}) == hash.Hasher.new().finish();
+    io.print(f"{same} {lone} {nothing}\n");
+}

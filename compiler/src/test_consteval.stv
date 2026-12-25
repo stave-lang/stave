@@ -12,6 +12,7 @@ import diag_sigs;
 import diag_tc;
 import dump;
 import files;
+import generated.node_kinds;
 import generated.terminals;
 import kinds;
 import resolve;
@@ -324,6 +325,42 @@ test fn strings_units_variants_and_generic_projections() {
     debug.assert(int_is(&o, &sg, "CHAIN", false, 20), "chained tuple + array index + generic struct field projection");
 }
 
+test fn byte_literals_and_enum_positions() {
+    let src = "enum E { A, B, C }\nenum G<T> { X, Y }\nenum One { Only }\nconst B0: u8 = b'a';\nconst B1: u8 = b'\\xff';\nconst B2: u8 = b'\\'' + 1;\nconst B3: u32 = b'\"' as u32 * 256;\nconst B4: bool = b'a' < b'b';\nconst S0: &[u8] = b\"a\\n\\x00\\xff\\\"'\";\nconst S1: &[u8] = b\"\";\nconst P: (u8, &[u8]) = (b'0', b\"xy\");\nconst E0: u8 = E.A as u8;\nconst E2: i64 = E.C as i64;\nconst K: E = E.B;\nconst E1: usize = K as usize;\nconst G1: u16 = G::<u32>.Y as u16;\nconst O: u8 = One.Only as u8;\nconst CH: u32 = E.C as u8 as u32 + 1;\nconst IF: u8 = (if E.C as u8 == 2 then E.B else E.A) as u8;\nconst L: [u8; E.C as usize] = [b'0', b'1'];\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build_single(src);
+    let pool = &sg.cx.consts;
+    debug.assert(int_is(&o, &sg, "B0", false, 97) && int_is(&o, &sg, "B1", false, 255) && int_is(&o, &sg, "B2", false, 40) && int_is(&o, &sg, "B3", false, 34 * 256) && int_is(&o, &sg, "B4", false, 1), "a byte is its number");
+    let s0 = consteval.const_val_id(&sg.cx, decl_of(&o, "S0"));
+    let want = [97u8, 10, 0, 255, 34, 39];
+    debug.assert(pool.kind_of(s0) == consteval.VK_STR && pool.str_bytes(s0).eq(&want), "the bytes of a byte string");
+    debug.assert(pool.str_bytes(consteval.const_val_id(&sg.cx, decl_of(&o, "S1"))).len() == 0, "an empty one");
+    let p = pool.agg_kids(consteval.const_val_id(&sg.cx, decl_of(&o, "P")));
+    debug.assert(pool.scalar_of(p[0]).1 == 48 && pool.str_bytes(p[1]).eq(&want_xy()), "in a tuple");
+    debug.assert(int_is(&o, &sg, "E0", false, 0) && int_is(&o, &sg, "E1", false, 1) && int_is(&o, &sg, "E2", false, 2), "a variant is its position");
+    debug.assert(int_is(&o, &sg, "G1", false, 1) && int_is(&o, &sg, "O", false, 0) && int_is(&o, &sg, "CH", false, 3) && int_is(&o, &sg, "IF", false, 1), "generic, alone, in a chain, of a choice");
+    debug.assert(pool.agg_kids(consteval.const_val_id(&sg.cx, decl_of(&o, "L"))).len() == 2, "as a length");
+}
+
+fn want_xy() -> [u8; 2] { return [120, 121]; }
+
+test fn enum_cast_asks_for_a_plain_cast_to_an_integer_that_holds_the_last_position() {
+    let mut src = string.String.from_str("enum Few { A, B }\nenum Pay { A(u8), B }\nstruct S { a: u8 }\nenum Most { ");
+    for i in 0..129u32 { src.push_str(f"V{i}, ".as_str()); }
+    src.push_str("}\nconst F: Few = Few.A;\nconst P: Pay = Pay.B;\nconst M: Most = Most.V0;\nconst X: S = S.{ a: 1 };\nfn main() -> i32 { return 0; }\n");
+    let (o, mut sg) = build_single(src.as_str());
+    let ty = [sg.cx.ty.as_slice()[decl_of(&o, "F") as usize], sg.cx.ty.as_slice()[decl_of(&o, "P") as usize], sg.cx.ty.as_slice()[decl_of(&o, "M") as usize], sg.cx.ty.as_slice()[decl_of(&o, "X") as usize]];
+    let (i8t, u8t, f32t) = (sg.cx.tab.int(true, types.W_8), sg.cx.tab.int(false, types.W_8), sg.cx.tab.key(types.TK_FLOAT, 1, 0));
+    let (boolt, chart) = (sg.cx.tab.key(types.TK_BOOL, 0, 0), sg.cx.tab.key(types.TK_CHAR, 0, 0));
+    let tab = &sg.cx.tab;
+    let plain = terminals.T_KW_AS;
+    debug.assert(consteval.enum_cast(tab, &o.ds, plain, ty[0], i8t) == consteval.EC_YES && consteval.enum_cast(tab, &o.ds, plain, ty[2], u8t) == consteval.EC_YES, "yes");
+    debug.assert(consteval.enum_cast(tab, &o.ds, plain, ty[2], i8t) == consteval.EC_NO, "128 is no i8");
+    debug.assert(consteval.enum_cast(tab, &o.ds, plain, ty[1], u8t) == consteval.EC_NO, "a variant with fields");
+    for op in [terminals.T_AS_PERCENT, terminals.T_AS_PIPE, terminals.T_AS_QUESTION, terminals.T_AS_TILDE] { debug.assert(consteval.enum_cast(tab, &o.ds, op, ty[0], u8t) == consteval.EC_NO, "no other cast"); }
+    for to in [f32t, boolt, chart, ty[0], ty[3]] { debug.assert(consteval.enum_cast(tab, &o.ds, plain, ty[0], to) == consteval.EC_NO, "no other type"); }
+    debug.assert(consteval.enum_cast(tab, &o.ds, plain, ty[3], u8t) == consteval.EC_NOT_ENUM && consteval.enum_cast(tab, &o.ds, plain, u8t, ty[0]) == consteval.EC_NOT_ENUM && consteval.enum_cast(tab, &o.ds, plain, NONE, u8t) == consteval.EC_NOT_ENUM, "not asked about anything else");
+}
+
 test fn small_floats_and_checked_casts() {
     let src = "const H1: f16 = 1.5;\nconst H2: f16 = H1 + 2.25;\nconst HN: f16 = -H1;\nconst HT_EVEN: f16 = 2049u32 as~ f16;\nconst HT_UP: f16 = 2051u32 as~ f16;\nconst B1: bf16 = 1.5;\nconst B2: bf16 = B1 * 2.0;\nconst CMP_H: bool = H2 == 3.75f16;\nconst RT_H: f32 = H2 as f32;\nconst RT_B: f64 = B2 as f64;\nconst TRY_OK_U64: Option<u64> = 9223372036854775808.0f64 as? u64;\nconst TRY_BAD_U64: Option<u64> = 18446744073709551616.0f64 as? u64;\nconst TRY_BAD_I64: Option<i64> = 9223372036854775808.0f64 as? i64;\nconst TRY_OK_I64: Option<i64> = -9223372036854775808.0f64 as? i64;\nconst TRY_FRAC: Option<i32> = 1.5f64 as? i32;\nconst TRY_NZERO: Option<u32> = -0.0f64 as? u32;\nconst TRY_CH_OK: Option<char> = 0x1f600u32 as? char;\nconst TRY_CH_MAX: Option<char> = 0x10_ffffu32 as? char;\nconst TRY_CH_HI: Option<char> = 0x11_0000u32 as? char;\nconst TRY_CH_SUR: Option<char> = 0xd800u32 as? char;\nconst TRY_IF_OK: Option<f32> = 16777216u32 as? f32;\nconst TRY_IF_BAD: Option<f32> = 16777217u32 as? f32;\nconst TRY_ID: Option<i16> = -7i16 as? i16;\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build_single(src);
@@ -632,14 +669,14 @@ test fn e0904_size_past_64_bits() {
 }
 
 test fn e0904_forms_and_cycles() {
-    let src = "fn f() -> u32 { return 1; }\nstatic S: u32 = 1;\nconst A: u32 = if true then 1 else f();\nconst B: u32 = S;\nconst C: u32 = D + 1;\nconst D: u32 = C;\nconst E: u32 = match 1u32 { _ => 2 };\nconst F: u32 = fn() -> u32 { return 1; };\nconst G: u32 = 7;\nfn main() -> i32 { return 0; }\n";
+    let src = "fn f() -> u32 { return match 1u8 { _ => 1 }; }\nstatic S: u32 = 1;\nconst A: u32 = if true then 1 else f();\nconst B: u32 = S;\nconst C: u32 = D + 1;\nconst D: u32 = C;\nconst E: u32 = match 1u32 { _ => 2 };\nconst F: u32 = fn() -> u32 { return 1; };\nconst G: u32 = 7;\nfn main() -> i32 { return 0; }\n";
     let (o, sg, d, msg) = eval_src(src);
     let mut n904: usize = 0;
     for i in 0..d.len() {
         if d.code.as_slice()[i] == 904 { n904 = n904 + 1; }
     }
     debug.assert(n904 == 5, "one E0904 per form and one per cycle");
-    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a call\n"), "a call in an arm not taken");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr calls `f`, which holds a `match`\n"), "a call in an arm not taken");
     debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a non-const item\n"), "a static");
     debug.assert(test_kit.count(msg.as_slice(), "const-expr contains an expression outside the const-expr forms\n") == 2, "a `match` and a closure");
     debug.assert(test_kit.has(msg.as_slice(), "depends on itself\n"), "the cycle of C and D");
@@ -652,6 +689,128 @@ test fn e0904_forms_and_cycles() {
 // A type length whose innermost node has no value and reports nothing (a generic unit variant
 // without arguments, `[]` on a value that is no array) is E0904 "outside the const-expr forms"
 // there.
+fn run_rows(src: &str) -> (vec.Vec<vec.Vec<u8>>, vec.Vec<vec.Vec<u8>>) {
+    let (o, sg, d, _) = eval_src(src);
+    let mut msg = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0..d.len() {
+        let mut m = vec.Vec::<u8>.new();
+        d.message(i, &mut m);
+        msg.push(m);
+    }
+    let r = &sg.cx.rep;
+    let tr = &sg.cx.run.trail;
+    let mut at = vec.Vec::<vec.Vec<u8>>.new();
+    for k in 0..r.len() {
+        if !consteval.is_run(r.code.as_slice()[k]) { continue; }
+        let mut p = vec.Vec::<u8>.new();
+        push_place(&mut p, mem.str_bytes(src), o.toks.start.as_slice()[r.lo.as_slice()[k] as usize]);
+        let lo = r.x.as_slice()[k] as usize;
+        for i in lo..lo + (r.y.as_slice()[k] >> 8) as usize {
+            let role = tr.role.as_slice()[i];
+            p.extend_from_slice(mem.str_bytes(if role == consteval.AT_CALL then " call " else if role == consteval.AT_FORM then " form " else " operation "));
+            push_place(&mut p, mem.str_bytes(src), o.toks.start.as_slice()[tr.lo.as_slice()[i] as usize]);
+        }
+        at.push(p);
+    }
+    return (msg, at);
+}
+
+fn push_place(out: &mut vec.Vec<u8>, src: &[u8], off: u32) {
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
+    for i in 0..off as usize {
+        col = if src[i] == 10 then 1 else col + 1;
+        if src[i] == 10 { line = line + 1; }
+    }
+    text.push_u32(out, line);
+    out.push(58);
+    text.push_u32(out, col);
+}
+
+test fn what_a_const_expr_cannot_run_is_named_with_its_place() {
+    let src = "struct P { pub a: u8 }\nenum E { A, B }\nstatic COUNT: u32 = 3;\nfn float(a: u32) -> bool { return (a as f64) > 1.0; }\nfn borrow(a: u32) -> u32 { let r = &a; return *r; }\nfn slice(a: &[u8]) -> usize { return a.len(); }\nfn takes(p: P) -> u8 { return 1; }\nfn choice() -> bool { let e = E.A; return true; }\nfn pair() -> u8 { let (a, b) = (1u8, 2u8); return a + b; }\nfn cases(a: u8) -> u8 { return match a { 0 => 1, _ => 2 }; }\nfn closure() -> u8 { let f = fn(x: u8) -> u8 { return x; }; return f(1); }\nfn value() -> u8 { let f = pair; return 1; }\nfn text() -> usize { return \"abc\".len(); }\nfn any<T: Copy>(x: T) -> T { return x; }\nrec fn down(n: u32) -> u32 { if n == 0 { return 0; } return down(n - 1); }\nfn sure(n: u32) -> u32 ensures(result >= n) { return n; }\nfn global() -> u32 { return COUNT; }\nfn raw() -> u8 { unsafe(\"a local\") { return 1; } }\nfn items() -> u32 { for x in [1u32, 2] { return x; } return 0; }\nfn quiet(a: u8) -> u8 { if a > 200 { return cases(a); } return a; }\nfn twice(a: u8) -> u8 { return quiet(a) + quiet(a); }\nconst C0: bool = float(1);\nconst C1: u32 = borrow(1);\nconst C2: usize = slice(&[1, 2]);\nconst C3: u8 = takes(P.{ a: 1 });\nconst C4: bool = choice();\nconst C5: u8 = pair();\nconst C6: u8 = cases(1);\nconst C7: u8 = closure();\nconst C8: u8 = value();\nconst C9: usize = text();\nconst C10: u8 = any(1u8);\nconst C11: u32 = down(3);\nconst C12: u32 = sure(3);\nconst C13: u32 = global();\nconst C14: u8 = raw();\nconst C15: u32 = items();\nconst C16: u8 = quiet(1);\nconst C17: u8 = twice(1);\nfn main() {}\n";
+    let want: [(&str, &str); 18] = [
+        ("calls `float`, which holds a float", "22:18 form 4:41"),
+        ("calls `borrow`, which holds a reference", "23:17 form 5:36"),
+        ("calls `slice`, which holds a slice or `str`", "24:19 form 6:13"),
+        ("calls `takes`, which holds a struct", "25:16 form 7:13"),
+        ("calls `choice`, which holds an enum", "26:18 form 8:31"),
+        ("calls `pair`, which holds a `let` pattern", "27:16 form 9:23"),
+        ("calls `cases`, which holds a `match`", "28:16 form 10:32"),
+        ("calls `closure`, which holds a closure", "29:16 form 11:30"),
+        ("calls `value`, which holds a fn value", "30:16 form 12:28"),
+        ("calls `text`, which holds a method call", "31:19 form 13:29"),
+        ("calls `any`, which holds generic parameters", "32:17 form 14:7"),
+        ("calls `down`, which holds the word `rec`", "33:18 form 15:1"),
+        ("calls `sure`, which holds an `ensures` clause", "34:18 form 16:24"),
+        ("calls `global`, which holds a `static`", "35:18 form 17:29"),
+        ("calls `raw`, which holds an `unsafe` block", "36:17 form 18:18"),
+        ("calls `items`, which holds a `for` over something other than an integer range", "37:18 form 19:21"),
+        ("calls `quiet`, which holds a `match`", "38:17 call 20:45 form 10:32"),
+        ("calls `twice`, which holds a `match`", "39:17 call 21:32 call 20:45 form 10:32"),
+    ];
+    let (msg, at) = run_rows(src);
+    debug.assert(msg.len() == want.len() && at.len() == want.len(), "one error a const");
+    for i in 0..want.len() {
+        let mut k: usize = 0;
+        while k < at.len() && !at.as_slice()[k].as_slice().eq(mem.str_bytes(want[i].1)) { k = k + 1; }
+        debug.assert(k < at.len(), want[i].1);
+        debug.assert(test_kit.has(msg.as_slice()[k].as_slice(), want[i].0), want[i].0);
+    }
+}
+
+test fn a_stop_names_the_operation_and_the_calls() {
+    let src = "fn add(a: u8, b: u8) -> u8 { return a + b; }\nfn neg(a: i8) -> i8 { return -a; }\nfn div(a: i64, b: i64) -> i64 { return a / b; }\nfn rem(a: u32, b: u32) -> u32 { return a % b; }\nfn at(i: usize) -> u8 { let a: [u8; 2] = [1, 2]; return a[i]; }\nfn shift(a: u32, n: u32) -> u32 { return a << n; }\nfn abs(a: i32) -> i32 { return a.abs(); }\nfn half(a: u32) -> u32 requires(a % 2 == 0) { return a / 2; }\nfn outer(a: u32) -> u32 { return 1 + half(a); }\nfn top(a: u32) -> u32 { return outer(a + 2); }\nfn spin() -> u32 { loop { } return 1; }\nfn wide(n: usize) -> u64 { let a = [1u64; 1 << 20]; return a[n]; }\nconst C0: u8 = add(200, 100);\nconst C1: i8 = neg(-128);\nconst C2: i64 = div(-9223372036854775808, -1);\nconst C3: u32 = rem(1, 0);\nconst C4: u8 = at(2);\nconst C5: u32 = shift(1, 32);\nconst C6: i32 = abs(-2147483648);\nconst C7: u32 = half(3);\nconst C8: u32 = outer(5);\nconst C9: u32 = top(5);\nconst C10: u32 = spin();\nconst C11: u64 = wide(1);\nfn main() {}\n";
+    let want: [(&str, &str); 12] = [
+        ("traps `Overflow`", "13:16 operation 1:37"),
+        ("traps `Overflow`", "14:16 operation 2:30"),
+        ("traps `Overflow`", "15:17 operation 3:40"),
+        ("traps `DivByZero`", "16:17 operation 4:40"),
+        ("traps `Bounds`", "17:16 operation 5:58"),
+        ("traps `Overflow`", "18:17 operation 6:42"),
+        ("traps `Overflow`", "19:17 operation 7:32"),
+        ("traps `Contract`", "20:17 operation 8:33"),
+        ("traps `Contract`", "21:17 call 9:38 operation 8:33"),
+        ("traps `Contract`", "22:17 call 10:32 call 9:38 operation 8:33"),
+        ("takes more than 16777216 steps", "23:18 operation 11:20"),
+        ("holds more than 1048576 values", "24:18 operation 12:36"),
+    ];
+    let (msg, at) = run_rows(src);
+    debug.assert(msg.len() == want.len() && at.len() == want.len(), "one error a const");
+    for i in 0..want.len() {
+        let mut k: usize = 0;
+        while k < at.len() && !at.as_slice()[k].as_slice().eq(mem.str_bytes(want[i].1)) { k = k + 1; }
+        debug.assert(k < at.len(), want[i].1);
+        debug.assert(test_kit.has(msg.as_slice()[k].as_slice(), want[i].0), want[i].0);
+    }
+}
+
+test fn a_value_the_checker_did_not_leave_is_no_second_run() {
+    let src = "fn two() -> usize { return 2; }\nfn body() -> usize {\n    let a = [0u8; two()];\n    return a.len();\n}\nfn main() {}\n";
+    let (o, sg0, d, _) = eval_src(src);
+    let mut sg = sg0;
+    debug.assert(d.len() == 0, "no error");
+    let mut g = NONE;
+    for n in 0..o.tree.nodes() {
+        if o.tree.kind.as_slice()[n] == node_kinds.KIND_POSTFIX && consteval.tk(&o.toks, o.tree.tok_end.as_slice()[n]) == terminals.T_R_BRACKET { g = n as% u32; }
+    }
+    debug.assert(g != NONE, "the count of the repeat");
+    let it = o.ds.item.as_slice()[decl_of(&o, "body") as usize];
+    let us = sg.cx.tab.usize_t();
+    sg.cx.sigs_done = true;
+    sg.cx.run.only_kept = true;
+    let (k, _, _) = consteval.eval_u64(&mut sg.cx, &o.tree, &o.toks, &o.nm, &o.set, &o.cut, &o.ds, it, g as usize, us, consteval.no_scope(), true);
+    debug.assert(k == types.GA_ERROR && sg.cx.run.missed && sg.cx.run.ran.len() == 0, "no value, and nothing ran");
+    sg.cx.run.only_kept = false;
+    sg.cx.run.missed = false;
+    let (k1, _, n1) = consteval.eval_u64(&mut sg.cx, &o.tree, &o.toks, &o.nm, &o.set, &o.cut, &o.ds, it, g as usize, us, consteval.no_scope(), true);
+    debug.assert(k1 == types.GA_VALUE && n1 == 2 && sg.cx.run.kept.len() == 1, "the value is kept");
+    let left = sg.cx.run.ran.len();
+    sg.cx.run.only_kept = true;
+    let (k2, _, n2) = consteval.eval_u64(&mut sg.cx, &o.tree, &o.toks, &o.nm, &o.set, &o.cut, &o.ds, it, g as usize, us, consteval.no_scope(), true);
+    debug.assert(k2 == types.GA_VALUE && n2 == 2 && !sg.cx.run.missed && sg.cx.run.ran.len() == left, "the kept value is the answer");
+}
+
 test fn length_without_a_value_is_outside_the_forms() {
     let (_, _, d, msg) = eval_src("struct S { pub a: [u8; Option.None] }\nfn f(a: [u8; Option::<usize>.None[0]]) {}\nfn g(a: [u8; 5usize[0]]) {}\nfn main() -> i32 { return 0; }\n");
     let mut n: usize = 0;
@@ -896,7 +1055,7 @@ test fn sk_index_nested_deep_and_ctor_resume() {
     k.dep(m, "std", s);
     k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\npub trait Send {}\npub trait Sync {}\n");
     k.file(s, "cell", "pub struct UnsafeCell<T> { pub value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n");
-    k.file(m, "main", "import std.cell;\nstatic IDX_SINGLE_CTOR: u32 = [10u32, 20u32][cell.UnsafeCell.new(1usize).value];\nstatic IDX_NESTED_CTOR: u32 = [100u32, 200u32][[0usize, 1usize][cell.UnsafeCell.new(1usize).value]];\nstatic IDX_BASE_AND_IDX_CTOR: u32 = cell.UnsafeCell.new([11u32, 22u32]).value[cell.UnsafeCell.new(1usize).value];\nstatic IDX_MULTI_STEP_CTOR: u32 = [[5u32, 6u32], [7u32, 8u32]][cell.UnsafeCell.new(1usize).value][cell.UnsafeCell.new(0usize).value];\nstatic IDX_SC_CTOR: u32 = [30u32, 40u32][if false then [0usize][99] else cell.UnsafeCell.new(1usize).value];\nstatic IDX_REP_CTOR: u32 = [99u32; 3][cell.UnsafeCell.new(2usize).value];\nconst LEN_CTOR: [u8; [1usize, 3usize][cell.UnsafeCell.new(1usize).value]] = [0u8; 3];\nfn main() -> i32 { return 0; }\n");
+    k.file(m, "main", "import std.cell;\nstatic IDX_SINGLE_CTOR: u32 = [10u32, 20u32][cell.UnsafeCell.new(1usize).value];\nstatic IDX_NESTED_CTOR: u32 = [100u32, 200u32][[0usize, 1usize][cell.UnsafeCell.new(1usize).value]];\nstatic IDX_BASE_AND_IDX_CTOR: u32 = cell.UnsafeCell.new([11u32, 22u32]).value[cell.UnsafeCell.new(1usize).value];\nstatic IDX_MULTI_STEP_CTOR: u32 = [[5u32, 6u32], [7u32, 8u32]][cell.UnsafeCell.new(1usize).value][cell.UnsafeCell.new(0usize).value];\nstatic IDX_SC_CTOR: u32 = [30u32, 40u32][if false then [0usize][99] else cell.UnsafeCell.new(1usize).value];\nstatic IDX_REP_CTOR: u32 = [99u32; 3][cell.UnsafeCell.new(2usize).value];\nfn next(n: usize) -> usize { return n + 1; }\nstatic CTOR_OF_INDEX: u32 = [1u32, 2][cell.UnsafeCell.new([1usize, 0][0]).value];\nstatic CTOR_OF_CALL: u32 = [1u32, 2, 3][cell.UnsafeCell.new(next(0) + next(0)).value];\nstatic CTOR_OF_CTOR: u32 = [4u32, 5][cell.UnsafeCell.new(cell.UnsafeCell.new([0usize, 1][next(0)]).value).value];\nconst LEN_CTOR: [u8; [1usize, 3usize][cell.UnsafeCell.new(1usize).value]] = [0u8; 3];\nfn main() -> i32 { return 0; }\n");
     let ok_out = k.run();
     let mut d_ok = diag.Diags.new();
     let mut sg_ok = sigs.build(&ok_out.fl, &ok_out.md, &ok_out.ds, &ok_out.nm, &ok_out.set, &ok_out.toks, &ok_out.cut, &ok_out.tree, &ok_out.res);
@@ -913,6 +1072,9 @@ test fn sk_index_nested_deep_and_ctor_resume() {
     debug.assert(int_is(&ok_out, &sg_ok, "IDX_MULTI_STEP_CTOR", false, 7), "chained SK_INDEX steps with CV_CTOR evaluate to 7");
     debug.assert(int_is(&ok_out, &sg_ok, "IDX_SC_CTOR", false, 40), "short-circuit skip inside SK_INDEX survives CV_CTOR resume");
     debug.assert(int_is(&ok_out, &sg_ok, "IDX_REP_CTOR", false, 99), "repeat array SK_INDEX with CV_CTOR evaluates to 99");
+    debug.assert(int_is(&ok_out, &sg_ok, "CTOR_OF_INDEX", false, 2), "a constructor infers its type from an indexed argument");
+    debug.assert(int_is(&ok_out, &sg_ok, "CTOR_OF_CALL", false, 3), "a constructor infers its type from called fns");
+    debug.assert(int_is(&ok_out, &sg_ok, "CTOR_OF_CTOR", false, 5), "a constructor infers its type from another constructor");
     let d_len_ct = decl_of(&ok_out, "LEN_CTOR") as usize;
     debug.assert(sg_ok.cx.consts.state.as_slice()[d_len_ct] == consteval.CV_OK && sg_ok.cx.tab.x(sg_ok.cx.ty.as_slice()[d_len_ct])[2] == 3, "type-level SK_INDEX with CV_CTOR evaluates repeat array length to 3");
 }

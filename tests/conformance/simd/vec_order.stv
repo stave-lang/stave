@@ -1,0 +1,47 @@
+//~ STDOUT vec_order.stdout
+import std.io;
+
+fn step(n: &mut u32) -> u32 {
+    *n = *n + 1;
+    let v = *n;
+    io.print(f"{v} ");
+    return v;
+}
+
+fn first(v: Option<u32>) -> Option<u32> {
+    let w = u32x4.of(1, v?, 3, 4);
+    return Option.Some(w.extract::<1>());
+}
+
+const K: u32 = 9;
+static S: u32 = 11;
+
+fn sum(xs: &[u32], n: usize) -> u32 {
+    let mut s = u32x4.splat(0);
+    let mut i: usize = 0;
+    while i < n {
+        s = s +% unsafe("xs holds i + 4 words") u32x4.load_ptr(&xs[i] as *const u32);
+        i = i + 4;
+    }
+    return s.reduce_add_wrap();
+}
+
+fn main() {
+    let mut n: u32 = 0;
+    let v = u32x4.of(step(&mut n), step(&mut n), step(&mut n), step(&mut n));
+    let a = v.extract::<0>();
+    let d = v.extract::<3>();
+    io.print(f"{a} {d}\n");
+    let t = first(Option.None).is_none();
+    let u = first(Option.Some(5)).unwrap();
+    io.print(f"{t} {u}\n");
+    let k = u32x4.of(K, S, K + 1, 'a' as u32);
+    let (k0, k1, k2, k3) = (k.extract::<0>(), k.extract::<1>(), k.extract::<2>(), k.extract::<3>());
+    io.print(f"{k0} {k1} {k2} {k3}\n");
+    let mut xs: [u32; 64] = [0; 64];
+    for i in 0..64usize { xs[i] = i as% u32; }
+    let t = sum(&xs[1..61], 60);
+    io.print(f"{t}\n");
+    let _ = u32x4.of(step(&mut n), 0, 0, 0);
+    io.print("\n");
+}

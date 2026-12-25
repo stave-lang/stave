@@ -80,10 +80,15 @@ Escape       = "\" ("n" | "t" | "r" | "0" | "\" | "'" | '"' | "{" | "}")
              | "\x" [0-7] Hex                          (* at most 7F, so a `str` literal is UTF-8 *)
              | "\u{" Hex Hex? Hex? Hex? Hex? Hex? "}" ; (* a Unicode scalar value: at most 10FFFF, not D800-DFFF.
                                                          Escapes take digits only: no sign, no `_` *)
+ByteLit      = "b'" (~("'" | "\" | "\n") | ByteEscape) "'" ;   (* one ASCII character or one escape: a `u8` *)
+ByteStrLit   = 'b"' (~('"' | "\" | "\n") | ByteEscape)* '"' ;  (* any number of them: a static `&[u8]`. The `b` and
+                                                         its quote are one token; `b`, `b1`, `b 'a'` are an Ident *)
+ByteEscape   = "\" ("n" | "t" | "r" | "0" | "\" | "'" | '"') | "\x" Hex Hex ;   (* the byte 00 to FF *)
 Hex          = [0-9A-Fa-f] ;
                (* The lexer only pairs `\` with the next byte and runs a char literal to its closing `'`,
                   so a literal whose `\` starts no Escape, or a char literal of other than one Char, is
-                  one token; the checker reports it, E0203 case `malformed` *)
+                  one token; the checker reports it, E0203 case `malformed` (`malformed-byte`, `byte` for the two
+                  byte literals) *)
 LineComment  = "//" ~"\n"* ;                           (* no block comments: no nesting state. `/*` is an error
                                                          token through the first `*/` on its line, else the
                                                          end of the line (E0029) *)
@@ -261,7 +266,7 @@ Postfix      = Primary ( "." (Ident ("::" GenericArgs)? | IntLit) | StructLit | 
                   step may carry "::" GenericArgs (`Cell::<u32>.{ v: 1u32 }`), or `Self` inside an impl
                   (`Self.{ v: v }`). Checked by name resolution (D4), not by the parser *)
 Args         = Expr ("," Expr)* ","? ;
-Primary      = IntLit | FloatLit | StrLit | FmtLit | CharLit | "true" | "false" | "self" | "Self"
+Primary      = IntLit | FloatLit | StrLit | FmtLit | CharLit | ByteLit | ByteStrLit | "true" | "false" | "self" | "Self"
              | Ident ("::" GenericArgs)?
              | "(" (Expr ("," (Expr ("," Expr)* ","?)?)?)? ")"     (* (e) grouping, (e,) 1-tuple *)
              | "[" (Expr (";" Expr | ("," (Expr ("," Expr)* ","?)?)?))? "]"
@@ -277,7 +282,7 @@ Pattern      = "_"
                   qualified: Shape.Circle(r) *)
              | "(" (Pattern ("," (Pattern ("," Pattern)* ","?)?)?)? ")" ;
 FieldPat     = Ident (":" Pattern)? ;
-Literal      = "-"? (IntLit | FloatLit) | StrLit | CharLit | "true" | "false" ;
+Literal      = "-"? (IntLit | FloatLit) | StrLit | CharLit | ByteLit | ByteStrLit | "true" | "false" ;
 
 (* ---------- reserved ---------- *)
 (* Keywords without a meaning: no rule reaches Reserved, so each is a syntax error wherever it

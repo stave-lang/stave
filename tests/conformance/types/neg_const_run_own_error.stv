@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+fn bad() -> u32 { return true; } //~ ERROR E0201
+const A: u32 = bad();
+const B: u32 = A + 1;
+
+fn unknown() -> u32 { return nope; } //~ ERROR E0101
+const C: u32 = unknown();
+
+fn over() -> bad_type { return 1; } //~ ERROR E0101
+const D: u32 = over();
+
+fn through() -> u32 { return bad() + 1; }
+const E: u32 = through();
+
+fn body() -> usize {
+    let a = [0u8; bad() as usize];
+    return a.len();
+}
+
+fn args(a: u32) -> u32 { return a; }
+const F: u32 = args(true); //~ ERROR E0201
+const G: u32 = args(); //~ ERROR E0201
+const H: u32 = args(1, 2); //~ ERROR E0201
+const I: u8 = args(1); //~ ERROR E0201
+
+fn first(n: u32) -> u32 { return second(n); } //~ ERROR E1402
+fn second(n: u32) -> u32 { return first(n + 1); }
+const J: u32 = first(1);
+
+fn main() {}

@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+import shape;
+import std.clone;
+import std.cmp;
+import std.hash;
+
+impl hash.Hash for shape.Shape {} //~ ERROR E0906
+
+struct Local<T> { t: T }
+type Alias = Local<u32>;
+impl cmp.Eq for Alias {} //~ ERROR E0906
+impl cmp.Ord for (Local<u32>) {} //~ ERROR E0906
+
+impl clone.Clone for shape.Shape { fn clone(&self) -> Self { return shape.unit(); } }
+
+trait Eq { fn eq(&self, other: &Self) -> bool; }
+impl Eq for Local<u32> {} //~ ERROR E0906
+
+trait Tag { fn tag(&self) -> u32; }
+impl Tag for Local<u8> {} //~ ERROR E0906
+
+fn main() {}

@@ -948,7 +948,7 @@ impl Builder {
 // The MIR of every body the borrow checker builds a CFG for (`typeck.is_cfg_body`), in decl
 // order: built, or refused with its reason.
 pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool) -> mir.Mir {
-    let none = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    let none = source.empty();
     return build_src(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, &none);
 }
 

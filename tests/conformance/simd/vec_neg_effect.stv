@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+fn f(p: *const u32) -> u32x4 without(unsafe) { //~ ERROR E1401
+    return unsafe("p holds 4 lanes") u32x4.load_ptr(p);
+}
+
+fn g(q: *mut u32) without(unsafe) { //~ ERROR E1401
+    unsafe("q holds 4 lanes") { u32x4.iota().store_ptr(q); }
+}
+
+fn h() -> u32x4 without(unsafe, io, alloc) {
+    return u32x4.of(1, 2, 3, 4).zip_lo(u32x4.iota());
+}
+
+fn main() {}
