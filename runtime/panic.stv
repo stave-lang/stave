@@ -464,7 +464,7 @@ pub fn alt_len(page: usize) -> usize {
     let base = round_up(config.ALTSTACK, page);
     let ms = state.STATE.minsigstksz.load() as usize;
     let mut sig = base;
-    if ms != 0 && ms <= 0xFFFF_FFFF_FFFF_FFFF - 16384 {
+    if ms != 0 && ms <= 0x1000_0000 {
         let need = round_up(ms + 16384, page);
         if need > sig { sig = need; }
     }
