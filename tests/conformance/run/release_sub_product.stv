@@ -1,0 +1,18 @@
+//~ ARGS --release
+//~ STDOUT release_sub_product.stdout
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+import std.io;
+
+fn main() -> i32 {
+    let mut n: u64 = 1;
+    let mut c: u64 = 3;
+    for i in 1u64..9 {
+        let p = n *% c -% i;
+        c = n +% 7;
+        n = p;
+    }
+    io.print(f"{n}\n");
+    return 0;
+}
