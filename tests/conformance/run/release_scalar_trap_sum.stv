@@ -1,0 +1,31 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_scalar_trap_sum.stdout
+//~ STDERR-CONTAINS "panic: Overflow at release_scalar_trap_sum.stv:10:36"
+import std.io;
+
+fn sum(a: u8, b: u8, grow: bool) -> u8 {
+    let up = a > b;
+    if grow {
+        return if up then 9 else a + b;
+    }
+    return if !up then a - (b - b) else a - b;
+}
+
+rec fn keep<T: Copy>(x: T, n: u32) -> T {
+    return if n == 0 then x else keep(x, n - 1);
+}
+
+fn main() -> i32 {
+    let xs = [(255u8, 0u8), (0u8, 255u8), (127u8, 128u8), (128u8, 128u8), (1u8, 1u8)];
+    for i in 0..5usize {
+        let (a, b) = xs[i];
+        let x = keep(a, 3);
+        let y = keep(b, 3);
+        let p = sum(x, y, keep(false, 3));
+        io.print(f"{p}\n");
+        let q = sum(x, y, keep(true, 3));
+        io.print(f"{q}\n");
+    }
+    return 0;
+}
