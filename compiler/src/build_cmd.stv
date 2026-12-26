@@ -615,6 +615,7 @@ fn resolve_cover(cx: &consteval.Cx, d: u32) -> u32 {
 }
 
 fn decl_worded(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, ef: &[u32], es: &[u32]) -> bool {
+    if k < ds.decls() && ds.kind.as_slice()[k] == decls.DK_ERROR { return ef.len() > 0; }
     match decl_bytes(k, ds, tree, lx, set, toks) {
         Option.None => { return false; }
         Option.Some(b) => {
@@ -1798,6 +1799,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
         ffi_check.intrinsic_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
+        ffi_check.allocator_diags(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         ffi_check.sig_diags_for(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, is_none);
         ffi_check.link_diags(&mut d, &sg, &ds, &md, fl, set.files());
     }
@@ -1906,6 +1908,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
             callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, callrules.target_arch(target.name.as_bytes()));
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
+            ffi_check.hal_arg_diags(&mut d, c, &mut sg, &ds, &nm, &lx, set, &toks, &tree, &cut);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
             gpu_err.extend_from_slice(gpu_borrow.collect_witness_captures(&mut d, c, &sg, &ds, &lx, set, &toks, &cp, &bk).as_slice());
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);

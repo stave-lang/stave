@@ -832,6 +832,26 @@ impl lw.Lower {
                 }
                 continue;
             }
+            if vk == consteval.VK_PACKED {
+                if self.tab.tag_of(ty) != types.TK_ARRAY {
+                    self.internal(tok, "const packed array type");
+                    return (false, lw.NO);
+                }
+                let elem = self.tab.a_of(ty);
+                let (_, plen, _) = pool.packed_parts(vid);
+                let n = plen as usize;
+                for j in 0..n {
+                    let (_, _, neg, mag) = pool.packed_elem_scalar(vid, j);
+                    let (ok, op) = self.const_scalar_opnd(x, tok, elem, neg, mag, true);
+                    if !ok { return (false, lw.NO); }
+                    vals.push(op);
+                }
+                act.push(CU_MAKE);
+                wty.push(ty);
+                wvid.push(n as% u32);
+                waux.push(0);
+                continue;
+            }
             if vk == consteval.VK_REP {
                 let (elem_vid, len) = pool.rep_parts(vid);
                 if self.tab.tag_of(ty) != types.TK_ARRAY {

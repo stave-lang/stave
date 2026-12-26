@@ -2963,6 +2963,10 @@ neg_const_arg_unresolved_step.stv:24:19: error[E0101]: cannot find `Q` in this s
 neg_const_arg_unresolved_step.stv:26:19: error[E0201]: `E` is not a const generic argument
   neg_const_arg_unresolved_step.stv:26:19: expected an int literal, a const, or `{ const-expr }`
   fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
+=== conformance/types/neg_const_call_syntax_err.stv
+neg_const_call_syntax_err.stv:2:31: error[E0004]: unexpected ;, expected one of: !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
+  neg_const_call_syntax_err.stv:2:31: unexpected ;
+  fix: write one of !, &, (, *, -, ByteLit, ByteStrLit, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ;
 === conformance/types/neg_const_call_unresolved.stv
 neg_const_call_unresolved.stv:3:21: error[E0101]: cannot find `tabel` in this scope
   neg_const_call_unresolved.stv:3:21: not found
@@ -3463,6 +3467,38 @@ neg_const_run_trap.stv:45:19: error[E0904]: const-expr traps `Bounds`
   neg_const_run_trap.stv:45:19: in the value of this
   neg_const_run_trap.stv:10:13: traps `Bounds` here
   fix: change the values so that this step does not trap, or use a form that does not (`+%`, `+|`, `checked_add`)
+=== conformance/types/neg_const_size_cycle.stv
+neg_const_size_cycle.stv:2:26: error[E0911]: `S` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_const_size_cycle.stv:2:26: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_const_size_cycle.stv:3:24: error[E0904]: this const-expr needs its own value
+  neg_const_size_cycle.stv:3:24: to compute this, the fns it calls need it themselves
+  neg_const_size_cycle.stv:2:4: part of the cycle
+  neg_const_size_cycle.stv:3:8: part of the cycle
+  fix: break the cycle: in the fns this const-expr calls, use no type or length that comes from it
+=== conformance/types/neg_derive_drop_same_inst.stv
+neg_derive_drop_same_inst.stv:6:1: error[E0222]: `G<u32>` cannot derive `std.clone.Clone`: it has an `impl Drop`, and a copy field by field would release one resource twice
+  neg_derive_drop_same_inst.stv:6:1: empty impl of `std.clone.Clone` here
+  neg_derive_drop_same_inst.stv:5:1: `impl Drop` here
+  fix: write `clone` by hand so that the new value owns a resource of its own
+=== conformance/types/neg_derive_dup_field.stv
+neg_derive_dup_field.stv:5:20: error[E0105]: duplicate declaration of `n` in `main.Q`
+  neg_derive_dup_field.stv:5:20: `n` declared again here
+  neg_derive_dup_field.stv:5:12: first declaration of `n`
+  fix: rename this `n`, or remove one of the two declarations
+neg_derive_dup_field.stv:10:17: error[E0105]: duplicate declaration of `x` in `main.R.B`
+  neg_derive_dup_field.stv:10:17: `x` declared again here
+  neg_derive_dup_field.stv:10:9: first declaration of `x`
+  fix: rename this `x`, or remove one of the two declarations
+neg_derive_dup_field.stv:11:5: error[E0105]: duplicate declaration of `A` in `main.R`
+  neg_derive_dup_field.stv:11:5: `A` declared again here
+  neg_derive_dup_field.stv:9:5: first declaration of `A`
+  fix: rename this `A`, or remove one of the two declarations
+=== conformance/types/neg_derive_rec_wrap.stv
+neg_derive_rec_wrap.stv:6:1: error[E0222]: `Wrap<Vec<Tree>>` cannot derive `std.clone.Clone`: the derived fn would call itself through the fields of `Wrap<Vec<Tree>>`
+  neg_derive_rec_wrap.stv:6:1: empty impl of `std.clone.Clone` here
+  neg_derive_rec_wrap.stv:5:18: leads back to `Wrap<Vec<Tree>>`
+  fix: write the method by hand as a `rec fn`: its depth follows the data, which the source has to show
 === conformance/types/neg_e0101_pattern_path.stv
 neg_e0101_pattern_path.stv:10:11: error[E0101]: cannot find `Zz` in this scope
   neg_e0101_pattern_path.stv:10:11: not found

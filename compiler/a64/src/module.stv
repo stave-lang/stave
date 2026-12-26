@@ -142,17 +142,154 @@ pub fn emit_with_map(orig: &model.Module, release: bool, baseline: u64, reserve_
     return emit_with_bare_map(orig, release, baseline, false, false, false, reserve_slots, img, map_out);
 }
 
+fn has_direct_fn_ref(m: &model.Module, target: u32) -> bool {
+    if target == cg.NONE { return false; }
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bn = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + bn {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let in_n = m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..il + in_n {
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                for oi in ol..ol + on {
+                    if m.opnd_kind.as_slice()[oi] == model.O_FUNC && m.opnd_id.as_slice()[oi] == target {
+                        return true;
+                    }
+                }
+            }
+            let top = m.blk_topnd.as_slice()[b];
+            if top != cg.NONE && m.opnd_kind.as_slice()[top as usize] == model.O_FUNC && m.opnd_id.as_slice()[top as usize] == target {
+                return true;
+            }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            let tn = m.blk_tgt_n.as_slice()[b] as usize;
+            for t in tl..tl + tn {
+                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let on = m.tgt_opnd_n.as_slice()[t] as usize;
+                for oi in ol..ol + on {
+                    if m.opnd_kind.as_slice()[oi] == model.O_FUNC && m.opnd_id.as_slice()[oi] == target {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn push_fn_refs(m: &model.Module, f: usize, nf: usize, skip_a: u32, skip_b: u32, seen: &mut [bool], q: &mut vec.Vec<u32>) {
+    if !m.has_body(f) { return; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let bn = m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + bn {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = m.blk_ins_n.as_slice()[b] as usize;
+        for i in il..il + in_n {
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for oi in ol..ol + on {
+                if m.opnd_kind.as_slice()[oi] == model.O_FUNC {
+                    let g = m.opnd_id.as_slice()[oi];
+                    if (g as usize) < nf && g != skip_a && g != skip_b && !seen[g as usize] {
+                        seen[g as usize] = true;
+                        q.push(g);
+                    }
+                }
+            }
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != cg.NONE && m.opnd_kind.as_slice()[top as usize] == model.O_FUNC {
+            let g = m.opnd_id.as_slice()[top as usize];
+            if (g as usize) < nf && g != skip_a && g != skip_b && !seen[g as usize] {
+                seen[g as usize] = true;
+                q.push(g);
+            }
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for t in tl..tl + tn {
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t] as usize;
+            for oi in ol..ol + on {
+                if m.opnd_kind.as_slice()[oi] == model.O_FUNC {
+                    let g = m.opnd_id.as_slice()[oi];
+                    if (g as usize) < nf && g != skip_a && g != skip_b && !seen[g as usize] {
+                        seen[g as usize] = true;
+                        q.push(g);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn filter_no_fp_order(m: &model.Module, order: &vec.Vec<u32>, skip_a: u32, skip_b: u32) -> vec.Vec<u32> {
+    if skip_a == cg.NONE && skip_b == cg.NONE {
+        let mut out = vec.Vec::<u32>.with_capacity(order.len());
+        out.extend_from_slice(order.as_slice());
+        return out;
+    }
+    let nf = m.fns();
+    let mut from_skip = col.filled(nf, false);
+    let mut q = vec.Vec::<u32>.new();
+    if skip_a != cg.NONE {
+        from_skip.as_mut_slice()[skip_a as usize] = true;
+        q.push(skip_a);
+    }
+    if skip_b != cg.NONE {
+        from_skip.as_mut_slice()[skip_b as usize] = true;
+        q.push(skip_b);
+    }
+    let mut head: usize = 0;
+    while head < q.len() {
+        let f = q.as_slice()[head] as usize;
+        head = head + 1;
+        push_fn_refs(m, f, nf, cg.NONE, cg.NONE, from_skip.as_mut_slice(), &mut q);
+    }
+    let mut rooted = col.filled(nf, false);
+    q.clear();
+    for idx in 0..order.len() {
+        let f = order.as_slice()[idx];
+        if !from_skip.as_slice()[f as usize] {
+            rooted.as_mut_slice()[f as usize] = true;
+            q.push(f);
+        }
+    }
+    head = 0;
+    while head < q.len() {
+        let f = q.as_slice()[head] as usize;
+        head = head + 1;
+        push_fn_refs(m, f, nf, skip_a, skip_b, rooted.as_mut_slice(), &mut q);
+    }
+    let mut out = vec.Vec::<u32>.with_capacity(order.len());
+    for idx in 0..order.len() {
+        let f = order.as_slice()[idx];
+        if rooted.as_slice()[f as usize] { out.push(f); }
+    }
+    return out;
+}
+
 pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, bti: bool, pac_ret: bool, reserve_slots: &[u32], img: &mut image.Image, map_out: Option<&mut map.Map>) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_AARCH64 {
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
+    img.opts.bti = bti;
     let is_none = orig.target == profile.TARGET_NONE;
     let split_opt: Option<model.Module> = if no_fp then Option.None else vsplit.legalize(orig, baseline, false);
     let m = match &split_opt {
         Option.Some(x) => x,
         Option.None => orig,
     };
-    let order = link.text_order(m);
+    let kt = known.Table.new();
+    let copy_raw_fn = known_body(m, &kt, "std.slice.copy_raw");
+    let fill_raw_fn = known_body(m, &kt, "std.slice.fill_raw");
+    let raw_order = link.text_order(m);
+    let skip_copy = if no_fp && copy_raw_fn != cg.NONE && !has_direct_fn_ref(m, copy_raw_fn) then copy_raw_fn else cg.NONE;
+    let skip_fill = if no_fp && fill_raw_fn != cg.NONE && !has_direct_fn_ref(m, fill_raw_fn) then fill_raw_fn else cg.NONE;
+    let order = if no_fp then filter_no_fp_order(m, &raw_order, skip_copy, skip_fill) else raw_order;
     let nf = m.fns();
     for idx in 0..order.len() {
         let f = order.as_slice()[idx];
@@ -182,14 +319,11 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
         func_syms.as_mut_slice()[f] = img.declare(nm);
     }
 
-    let kt = known.Table.new();
     let trap_fn = known_body(m, &kt, "runtime.panic.trap");
     let sig_fn = known_body(m, &kt, "runtime.panic.on_signal");
     let thr_fn = known_body(m, &kt, "runtime.thread.entry");
     let cpu_fn = known_body(m, &kt, "runtime.cpu.init");
     let start_fn = known_body(m, &kt, "runtime.start.entry");
-    let copy_raw_fn = known_body(m, &kt, "std.slice.copy_raw");
-    let fill_raw_fn = known_body(m, &kt, "std.slice.fill_raw");
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
     let layouts = layout.Layouts.compute(m);
@@ -210,7 +344,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
     let reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
 
-    let start_export_fn = if is_none && m.main == cg.NONE then find_start_export(m) else cg.NONE;
+    let start_export_fn = if is_none then find_start_export(m) else cg.NONE;
     if is_none { img.opts.gnu_stack = false; }
 
     let mut main_sym = cg.NONE;

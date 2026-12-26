@@ -75,6 +75,66 @@ pub const VK_STR: u8 = 5;
 pub const VK_AGG: u8 = 6;
 pub const VK_REP: u8 = 7;
 pub const VK_VARIANT: u8 = 8;
+pub const VK_PACKED: u8 = 9;
+
+pub const PK_U8: u8 = 0;
+pub const PK_I8: u8 = 1;
+pub const PK_U16: u8 = 2;
+pub const PK_I16: u8 = 3;
+pub const PK_U32: u8 = 4;
+pub const PK_I32: u8 = 5;
+pub const PK_U64: u8 = 6;
+pub const PK_I64: u8 = 7;
+pub const PK_F16: u8 = 8;
+pub const PK_F32: u8 = 9;
+pub const PK_F64: u8 = 10;
+pub const PK_BF16: u8 = 11;
+pub const PK_BOOL: u8 = 12;
+pub const PK_CHAR: u8 = 13;
+
+pub fn packed_width(tag: u8) -> usize {
+    if tag == PK_U8 || tag == PK_I8 || tag == PK_BOOL { return 1; }
+    if tag == PK_U16 || tag == PK_I16 || tag == PK_F16 || tag == PK_BF16 { return 2; }
+    if tag == PK_U32 || tag == PK_I32 || tag == PK_F32 || tag == PK_CHAR { return 4; }
+    return 8;
+}
+
+pub fn packed_is_signed(tag: u8) -> bool {
+    return tag == PK_I8 || tag == PK_I16 || tag == PK_I32 || tag == PK_I64;
+}
+
+pub fn packed_is_float(tag: u8) -> bool {
+    return tag >= PK_F16 && tag <= PK_BF16;
+}
+
+pub fn packed_float_fmt(tag: u8) -> u32 {
+    if tag == PK_F16 { return 0; }
+    if tag == PK_F32 { return 1; }
+    if tag == PK_F64 { return 2; }
+    return 3;
+}
+
+fn packed_tag_of_type(tab: &types.Table, t: u32) -> u8 {
+    let tg = tab.tag_of(t);
+    if tg == types.TK_BOOL { return PK_BOOL; }
+    if tg == types.TK_CHAR { return PK_CHAR; }
+    if tg == types.TK_FLOAT {
+        let f = tab.a_of(t);
+        if f == 0 { return PK_F16; }
+        if f == 1 { return PK_F32; }
+        if f == 2 { return PK_F64; }
+        return PK_BF16;
+    }
+    if tg == types.TK_INT {
+        let s = tab.is_signed(t);
+        let b = tab.int_bits(t);
+        if b == 8 { return if s then PK_I8 else PK_U8; }
+        if b == 16 { return if s then PK_I16 else PK_U16; }
+        if b == 32 { return if s then PK_I32 else PK_U32; }
+        return if s then PK_I64 else PK_U64;
+    }
+    return 255;
+}
 
 // Variant shapes in `Cx`.
 pub const VS_UNIT: u8 = 0;
@@ -337,6 +397,13 @@ pub struct Consts {
     pub v_bytes: vec.Vec<u64>,
     pub v_kids: vec.Vec<u32>,
     pub v_str: vec.Vec<u8>,
+    pub shared: bool,
+    pub own_v_kind: vec.Vec<u8>,
+    pub own_v_a: vec.Vec<u32>,
+    pub own_v_b: vec.Vec<u64>,
+    pub own_v_bytes: vec.Vec<u64>,
+    pub own_v_kids: vec.Vec<u32>,
+    pub own_v_str: vec.Vec<u8>,
     pub last_val: u32,
 }
 
@@ -370,16 +437,76 @@ impl Consts {
             v_bytes: vec.Vec::<u64>.new(),
             v_kids: vec.Vec::<u32>.new(),
             v_str: vec.Vec::<u8>.new(),
+            shared: false,
+            own_v_kind: vec.Vec::<u8>.new(),
+            own_v_a: vec.Vec::<u32>.new(),
+            own_v_b: vec.Vec::<u64>.new(),
+            own_v_bytes: vec.Vec::<u64>.new(),
+            own_v_kids: vec.Vec::<u32>.new(),
+            own_v_str: vec.Vec::<u8>.new(),
             last_val: NONE,
         };
     }
 
+    pub fn total_v_len(&self) -> usize {
+        return self.v_kind.len() + self.own_v_kind.len();
+    }
+
+    pub fn total_kids_len(&self) -> usize {
+        return self.v_kids.len() + self.own_v_kids.len();
+    }
+
+    pub fn total_str_len(&self) -> usize {
+        return self.v_str.len() + self.own_v_str.len();
+    }
+
+    fn v_kind_at(&self, i: usize) -> u8 {
+        if i < self.v_kind.len() { return self.v_kind.as_slice()[i]; }
+        return self.own_v_kind.as_slice()[i - self.v_kind.len()];
+    }
+
+    fn v_a_at(&self, i: usize) -> u32 {
+        if i < self.v_a.len() { return self.v_a.as_slice()[i]; }
+        return self.own_v_a.as_slice()[i - self.v_a.len()];
+    }
+
+    fn v_b_at(&self, i: usize) -> u64 {
+        if i < self.v_b.len() { return self.v_b.as_slice()[i]; }
+        return self.own_v_b.as_slice()[i - self.v_b.len()];
+    }
+
+    fn v_bytes_at(&self, i: usize) -> u64 {
+        if i < self.v_bytes.len() { return self.v_bytes.as_slice()[i]; }
+        return self.own_v_bytes.as_slice()[i - self.v_bytes.len()];
+    }
+
+    fn str_slice(&self, lo: usize, n: usize) -> &[u8] from self {
+        if lo < self.v_str.len() { return &self.v_str.as_slice()[lo..lo + n]; }
+        let o = lo - self.v_str.len();
+        return &self.own_v_str.as_slice()[o..o + n];
+    }
+
+    fn kids_slice(&self, lo: usize, n: usize) -> &[u32] from self {
+        if lo < self.v_kids.len() { return &self.v_kids.as_slice()[lo..lo + n]; }
+        let o = lo - self.v_kids.len();
+        return &self.own_v_kids.as_slice()[o..o + n];
+    }
+
     pub fn push_raw(&mut self, k: u8, a: u32, b: u64, bytes: u64) -> u32 {
+        let clamped = if bytes > SAT_DATA_BYTES then SAT_DATA_BYTES else bytes;
+        if self.shared {
+            let id = (self.v_kind.len() + self.own_v_kind.len()) as% u32;
+            self.own_v_kind.push(k);
+            self.own_v_a.push(a);
+            self.own_v_b.push(b);
+            self.own_v_bytes.push(clamped);
+            return id;
+        }
         let id = self.v_kind.len() as% u32;
         self.v_kind.push(k);
         self.v_a.push(a);
         self.v_b.push(b);
-        self.v_bytes.push(if bytes > SAT_DATA_BYTES then SAT_DATA_BYTES else bytes);
+        self.v_bytes.push(clamped);
         return id;
     }
 
@@ -402,9 +529,28 @@ impl Consts {
     }
 
     pub fn push_str(&mut self, bytes: &[u8]) -> u32 {
-        let lo = self.v_str.len() as% u32;
-        self.v_str.extend_from_slice(bytes);
+        let mut lo: u32 = 0;
+        if self.shared {
+            lo = (self.v_str.len() + self.own_v_str.len()) as% u32;
+            self.own_v_str.extend_from_slice(bytes);
+        } else {
+            lo = self.v_str.len() as% u32;
+            self.v_str.extend_from_slice(bytes);
+        }
         return self.push_raw(VK_STR, lo, bytes.len() as u64, 16);
+    }
+
+    pub fn push_packed(&mut self, tag: u8, len: u64, raw: &[u8]) -> u32 {
+        let mut lo: u32 = 0;
+        if self.shared {
+            lo = (self.v_str.len() + self.own_v_str.len()) as% u32;
+            self.own_v_str.extend_from_slice(raw);
+        } else {
+            lo = self.v_str.len() as% u32;
+            self.v_str.extend_from_slice(raw);
+        }
+        let sz = sat_data_mul(packed_width(tag) as u64, len);
+        return self.push_raw(VK_PACKED, lo, (len << 8) | (tag as u64), sz);
     }
 
     pub fn push_agg(&mut self, kids: &[u32]) -> u32 {
@@ -412,8 +558,14 @@ impl Consts {
         for i in 0..kids.len() {
             sum = sat_data_add(sum, self.byte_size(kids[i]));
         }
-        let lo = self.v_kids.len() as% u32;
-        self.v_kids.extend_from_slice(kids);
+        let mut lo: u32 = 0;
+        if self.shared {
+            lo = (self.v_kids.len() + self.own_v_kids.len()) as% u32;
+            self.own_v_kids.extend_from_slice(kids);
+        } else {
+            lo = self.v_kids.len() as% u32;
+            self.v_kids.extend_from_slice(kids);
+        }
         return self.push_raw(VK_AGG, lo, kids.len() as u64, sum);
     }
 
@@ -427,20 +579,26 @@ impl Consts {
         for i in 0..kids.len() {
             sum = sat_data_add(sum, self.byte_size(kids[i]));
         }
-        let lo = self.v_kids.len() as% u32;
-        self.v_kids.extend_from_slice(kids);
+        let mut lo: u32 = 0;
+        if self.shared {
+            lo = (self.v_kids.len() + self.own_v_kids.len()) as% u32;
+            self.own_v_kids.extend_from_slice(kids);
+        } else {
+            lo = self.v_kids.len() as% u32;
+            self.v_kids.extend_from_slice(kids);
+        }
         let packed = ((lo as u64) << 32) | (kids.len() as u64);
         return self.push_raw(VK_VARIANT, idx, packed, sum);
     }
 
     pub fn byte_size(&self, v: u32) -> u64 {
-        if v == NONE || (v as usize) >= self.v_bytes.len() { return 0; }
-        return self.v_bytes.as_slice()[v as usize];
+        if v == NONE || (v as usize) >= self.total_v_len() { return 0; }
+        return self.v_bytes_at(v as usize);
     }
 
     pub fn kind_of(&self, v: u32) -> u8 {
-        if v == NONE || (v as usize) >= self.v_kind.len() { return VK_NONE; }
-        return self.v_kind.as_slice()[v as usize];
+        if v == NONE || (v as usize) >= self.total_v_len() { return VK_NONE; }
+        return self.v_kind_at(v as usize);
     }
 
     pub fn is_scalar(&self, v: u32) -> bool {
@@ -451,40 +609,93 @@ impl Consts {
     pub fn scalar_of(&self, v: u32) -> (bool, u64) {
         let k = self.kind_of(v);
         if k == VK_INT {
-            let m = self.v_b.as_slice()[v as usize];
-            return (self.v_a.as_slice()[v as usize] != 0 && m != 0, m);
+            let m = self.v_b_at(v as usize);
+            return (self.v_a_at(v as usize) != 0 && m != 0, m);
         }
         if k == VK_FLOAT || k == VK_BOOL || k == VK_CHAR {
-            return (false, self.v_b.as_slice()[v as usize]);
+            return (false, self.v_b_at(v as usize));
         }
         return (false, 0);
     }
 
     pub fn str_bytes(&self, v: u32) -> &[u8] from self {
-        let lo = self.v_a.as_slice()[v as usize] as usize;
-        let n = self.v_b.as_slice()[v as usize] as usize;
-        return &self.v_str.as_slice()[lo..lo + n];
+        let lo = self.v_a_at(v as usize) as usize;
+        let n = self.v_b_at(v as usize) as usize;
+        return self.str_slice(lo, n);
+    }
+
+    pub fn packed_parts(&self, v: u32) -> (u8, u64, &[u8]) from self {
+        let lo = self.v_a_at(v as usize) as usize;
+        let b = self.v_b_at(v as usize);
+        let tag = (b & 0xff) as% u8;
+        let len = b >> 8;
+        let n = (len as usize) * packed_width(tag);
+        return (tag, len, self.str_slice(lo, n));
+    }
+
+    pub fn packed_elem_scalar(&self, v: u32, idx: usize) -> (u8, u32, bool, u64) {
+        let (tag, _, raw) = self.packed_parts(v);
+        let w = packed_width(tag);
+        let off = idx * w;
+        let mut bits: u64 = 0;
+        for k in 0..w {
+            bits = bits | ((raw[off + k] as u64) << ((k * 8) as u64));
+        }
+        if tag == PK_BOOL { return (VK_BOOL, 0, false, bits & 1); }
+        if tag == PK_CHAR { return (VK_CHAR, 0, false, bits); }
+        if packed_is_float(tag) { return (VK_FLOAT, packed_float_fmt(tag), false, bits); }
+        if packed_is_signed(tag) {
+            let sbit = 1u64 << ((w * 8 - 1) as u64);
+            if (bits & sbit) != 0 {
+                let mask = if w == 8 then 0xffff_ffff_ffff_ffffu64 else ((1u64 << ((w * 8) as u64)) - 1);
+                let signed_val = bits | (~mask);
+                return (VK_INT, 0, true, 0u64 -% signed_val);
+            }
+        }
+        return (VK_INT, 0, false, bits);
     }
 
     pub fn agg_kids(&self, v: u32) -> &[u32] from self {
-        let lo = self.v_a.as_slice()[v as usize] as usize;
-        let n = self.v_b.as_slice()[v as usize] as usize;
-        return &self.v_kids.as_slice()[lo..lo + n];
+        let lo = self.v_a_at(v as usize) as usize;
+        let n = self.v_b_at(v as usize) as usize;
+        return self.kids_slice(lo, n);
     }
 
     pub fn rep_parts(&self, v: u32) -> (u32, u64) {
-        return (self.v_a.as_slice()[v as usize], self.v_b.as_slice()[v as usize]);
+        return (self.v_a_at(v as usize), self.v_b_at(v as usize));
     }
 
     pub fn variant_parts(&self, v: u32) -> (u32, &[u32]) from self {
-        let idx = self.v_a.as_slice()[v as usize];
-        let b = self.v_b.as_slice()[v as usize];
+        let idx = self.v_a_at(v as usize);
+        let b = self.v_b_at(v as usize);
         let lo = (b >> 32) as usize;
         let n = (b & 0xffff_ffff) as usize;
-        return (idx, &self.v_kids.as_slice()[lo..lo + n]);
+        return (idx, self.kids_slice(lo, n));
     }
 
     pub fn truncate_pool(&mut self, vk0: usize, kids0: usize, str0: usize) {
+        if self.shared {
+            let bv = self.v_kind.len();
+            if vk0 < bv {
+                self.own_v_kind.clear();
+                self.own_v_a.clear();
+                self.own_v_b.clear();
+                self.own_v_bytes.clear();
+            } else {
+                let ov = vk0 - bv;
+                if self.own_v_kind.len() > ov {
+                    self.own_v_kind.truncate(ov);
+                    self.own_v_a.truncate(ov);
+                    self.own_v_b.truncate(ov);
+                    self.own_v_bytes.truncate(ov);
+                }
+            }
+            let bk = self.v_kids.len();
+            if kids0 < bk { self.own_v_kids.clear(); } else if self.own_v_kids.len() > kids0 - bk { self.own_v_kids.truncate(kids0 - bk); }
+            let bs = self.v_str.len();
+            if str0 < bs { self.own_v_str.clear(); } else if self.own_v_str.len() > str0 - bs { self.own_v_str.truncate(str0 - bs); }
+            return;
+        }
         if self.v_kind.len() > vk0 {
             self.v_kind.truncate(vk0);
             self.v_a.truncate(vk0);
@@ -508,11 +719,11 @@ impl Consts {
         }
         if self.is_scalar(root) {
             let i = root as usize;
-            let (k, a, b, bytes) = (self.v_kind.as_slice()[i], self.v_a.as_slice()[i], self.v_b.as_slice()[i], self.v_bytes.as_slice()[i]);
+            let (k, a, b, bytes) = (self.v_kind_at(i), self.v_a_at(i), self.v_b_at(i), self.v_bytes_at(i));
             self.truncate_pool(vk0, kids0, str0);
             return self.push_raw(k, a, b, bytes);
         }
-        let span = self.v_kind.len() - vk0;
+        let span = self.total_v_len() - vk0;
         let mut remap = col.filled(span, NONE);
         let mut seen = col.filled(span, false);
         let mut stk = vec.Vec::<u32>.new();
@@ -538,20 +749,21 @@ impl Consts {
                 }
                 seen.as_mut_slice()[rel] = true;
                 exp.as_mut_slice()[top] = true;
-                let k = self.v_kind.as_slice()[u as usize];
+                let k = self.v_kind_at(u as usize);
                 if k == VK_REP {
-                    let el = self.v_a.as_slice()[u as usize];
+                    let el = self.v_a_at(u as usize);
                     if el != NONE && (el as usize) >= vk0 && !seen.as_slice()[el as usize - vk0] {
                         stk.push(el);
                         exp.push(false);
                     }
                 } else if k == VK_AGG || k == VK_VARIANT {
-                    let lo = if k == VK_AGG then self.v_a.as_slice()[u as usize] as usize else (self.v_b.as_slice()[u as usize] >> 32) as usize;
-                    let cnt = if k == VK_AGG then self.v_b.as_slice()[u as usize] as usize else (self.v_b.as_slice()[u as usize] & 0xffff_ffff) as usize;
+                    let lo = if k == VK_AGG then self.v_a_at(u as usize) as usize else (self.v_b_at(u as usize) >> 32) as usize;
+                    let cnt = if k == VK_AGG then self.v_b_at(u as usize) as usize else (self.v_b_at(u as usize) & 0xffff_ffff) as usize;
+                    let kids = self.kids_slice(lo, cnt);
                     let mut j = cnt;
                     while j > 0 {
                         j = j - 1;
-                        let c = self.v_kids.as_slice()[lo + j];
+                        let c = kids[j];
                         if c != NONE && (c as usize) >= vk0 && !seen.as_slice()[c as usize - vk0] {
                             stk.push(c);
                             exp.push(false);
@@ -573,15 +785,22 @@ impl Consts {
         let mut nstr = vec.Vec::<u8>.new();
         for idx in 0..order.len() {
             let old = order.as_slice()[idx] as usize;
-            let k = self.v_kind.as_slice()[old];
-            let oa = self.v_a.as_slice()[old];
-            let ob = self.v_b.as_slice()[old];
+            let k = self.v_kind_at(old);
+            let oa = self.v_a_at(old);
+            let ob = self.v_b_at(old);
             nk.push(k);
-            nbytes.push(self.v_bytes.as_slice()[old]);
+            nbytes.push(self.v_bytes_at(old));
             if k == VK_STR {
                 let nlo = (str0 + nstr.len()) as% u32;
                 let slen = ob as usize;
-                nstr.extend_from_slice(&self.v_str.as_slice()[oa as usize..oa as usize + slen]);
+                nstr.extend_from_slice(self.str_slice(oa as usize, slen));
+                na.push(nlo);
+                nb.push(ob);
+            } else if k == VK_PACKED {
+                let nlo = (str0 + nstr.len()) as% u32;
+                let tag = (ob & 0xff) as% u8;
+                let slen = ((ob >> 8) as usize) * packed_width(tag);
+                nstr.extend_from_slice(self.str_slice(oa as usize, slen));
                 na.push(nlo);
                 nb.push(ob);
             } else if k == VK_REP {
@@ -592,8 +811,9 @@ impl Consts {
                 let klo = if k == VK_AGG then oa as usize else (ob >> 32) as usize;
                 let kcnt = if k == VK_AGG then ob as usize else (ob & 0xffff_ffff) as usize;
                 let new_klo = (kids0 + nkids.len()) as% u32;
+                let kids = self.kids_slice(klo, kcnt);
                 for q in 0..kcnt {
-                    let c = self.v_kids.as_slice()[klo + q];
+                    let c = kids[q];
                     let nc = if c != NONE && (c as usize) >= vk0 then remap.as_slice()[c as usize - vk0] else c;
                     nkids.push(nc);
                 }
@@ -610,12 +830,21 @@ impl Consts {
             }
         }
         self.truncate_pool(vk0, kids0, str0);
-        self.v_kind.extend_from_slice(nk.as_slice());
-        self.v_a.extend_from_slice(na.as_slice());
-        self.v_b.extend_from_slice(nb.as_slice());
-        self.v_bytes.extend_from_slice(nbytes.as_slice());
-        self.v_kids.extend_from_slice(nkids.as_slice());
-        self.v_str.extend_from_slice(nstr.as_slice());
+        if self.shared {
+            self.own_v_kind.extend_from_slice(nk.as_slice());
+            self.own_v_a.extend_from_slice(na.as_slice());
+            self.own_v_b.extend_from_slice(nb.as_slice());
+            self.own_v_bytes.extend_from_slice(nbytes.as_slice());
+            self.own_v_kids.extend_from_slice(nkids.as_slice());
+            self.own_v_str.extend_from_slice(nstr.as_slice());
+        } else {
+            self.v_kind.extend_from_slice(nk.as_slice());
+            self.v_a.extend_from_slice(na.as_slice());
+            self.v_b.extend_from_slice(nb.as_slice());
+            self.v_bytes.extend_from_slice(nbytes.as_slice());
+            self.v_kids.extend_from_slice(nkids.as_slice());
+            self.v_str.extend_from_slice(nstr.as_slice());
+        }
         return remap.as_slice()[root as usize - vk0];
     }
 }
@@ -5232,6 +5461,10 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                     if cur == NONE { return (NONE, 0, 0); }
                     p = close + 1;
                     continue;
+                } else if ds.kind.as_slice()[d as usize] == decls.DK_ERROR {
+                    if cx.cur_decl != NONE && !cx.typing_only { cx.note_cover(cx.cur_decl, d); }
+                    ev.fail(CV_FAIL);
+                    return (NONE, 0, 0);
                 } else if ev.code && ds.kind.as_slice()[d as usize] == decls.DK_METHOD {
                     ev.refuse(const_code.FM_METHOD, g);
                 }
@@ -5252,6 +5485,10 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 cur = vt;
                 p = close + 1;
                 continue;
+            }
+            if cur == NONE && cx.uses.lost(ev.it, (prim - base) as% u32) {
+                ev.fail(CV_FAIL);
+                return (NONE, 0, 0);
             }
             ev.form(cx, tree, g, W_CALL);
             return (NONE, 0, 0);
@@ -5418,9 +5655,9 @@ fn is_e0904(c: u8) -> bool {
 }
 
 fn eval_value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, it: u32, g: usize, want: u32) -> (u8, u32, bool, u64) {
-    let vk0 = cx.consts.v_kind.len();
-    let kids0 = cx.consts.v_kids.len();
-    let str0 = cx.consts.v_str.len();
+    let vk0 = cx.consts.total_v_len();
+    let kids0 = cx.consts.total_kids_len();
+    let str0 = cx.consts.total_str_len();
     cx.dfr = no_defer();
     cx.consts.last_val = NONE;
     cx.stop = NONE;
@@ -5433,9 +5670,9 @@ fn eval_value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned,
 }
 
 pub fn eval_keep(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, it: u32, g: usize, want: u32) -> (u8, u32, bool, u64, u32) {
-    let vk0 = cx.consts.v_kind.len();
-    let kids0 = cx.consts.v_kids.len();
-    let str0 = cx.consts.v_str.len();
+    let vk0 = cx.consts.total_v_len();
+    let kids0 = cx.consts.total_kids_len();
+    let str0 = cx.consts.total_str_len();
     cx.dfr = no_defer();
     cx.consts.last_val = NONE;
     cx.stop = NONE;
@@ -6066,7 +6303,7 @@ fn compile_fn(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned,
     let r = cx.run.code.fns.as_slice()[f as usize];
     let base = tree.item_node.as_slice()[r.it as usize] as usize;
     let g = r.node as usize;
-    let (rep0, dfr0, sc0, typing0, tp0, vk0, kids0, str0) = (cx.rep.len(), cx.dfr, cx.sc, cx.typing_only, cx.type_pos, cx.consts.v_kind.len(), cx.consts.v_kids.len(), cx.consts.v_str.len());
+    let (rep0, dfr0, sc0, typing0, tp0, vk0, kids0, str0) = (cx.rep.len(), cx.dfr, cx.sc, cx.typing_only, cx.type_pos, cx.consts.total_v_len(), cx.consts.total_kids_len(), cx.consts.total_str_len());
     cx.sc = no_scope();
     cx.typing_only = false;
     cx.type_pos = false;
@@ -6267,6 +6504,12 @@ fn cells_in(consts: &Consts, vid: u32, out: &mut vec.Vec<u64>) {
             let (e, len) = consts.rep_parts(v);
             todo.push(e);
             times.push(len);
+        } else if k == VK_PACKED {
+            let (_, len, _) = consts.packed_parts(v);
+            for j in 0..len as usize {
+                let (_, _, neg, mag) = consts.packed_elem_scalar(v, j);
+                out.push(const_run.word(neg, mag));
+            }
         } else {
             let (neg, mag) = consts.scalar_of(v);
             out.push(const_run.word(neg, mag));
@@ -6284,8 +6527,41 @@ fn value_of_cells(cx: &mut Cx, ty: u32) -> u32 {
         n = n * len;
         t = cx.tab.a_of(t);
     }
-    let mut ids = vec.Vec::<u32>.with_capacity(n as usize);
     let unit = cx.tab.tag_of(t) == types.TK_TUPLE;
+    let ptag = if unit then 255u8 else packed_tag_of_type(&cx.tab, t);
+    if dims.len() > 0 && ptag != 255 && n > 0 {
+        let inner = dims.as_slice()[dims.len() - 1] as usize;
+        let w = packed_width(ptag);
+        let rows = (n as usize) / (if inner == 0 then 1 else inner);
+        let mut ids = vec.Vec::<u32>.with_capacity(rows);
+        let mut raw = vec.Vec::<u8>.with_capacity(inner * w);
+        let cells = cx.run.mach.cells.as_slice();
+        for r in 0..rows {
+            raw.clear();
+            let base_i = r * inner;
+            for j in 0..inner {
+                let word = cells[base_i + j];
+                for b in 0..w {
+                    raw.push((word >> ((b * 8) as u64)) as% u8);
+                }
+            }
+            ids.push(cx.consts.push_packed(ptag, inner as u64, raw.as_slice()));
+        }
+        let mut i = dims.len() - 1;
+        while i > 0 {
+            i = i - 1;
+            let len = dims.as_slice()[i] as usize;
+            let mut up_rows: usize = 1;
+            for j in 0..i { up_rows = up_rows * dims.as_slice()[j] as usize; }
+            let mut up = vec.Vec::<u32>.with_capacity(up_rows);
+            for r in 0..up_rows {
+                up.push(cx.consts.push_agg(&ids.as_slice()[r * len..(r + 1) * len]));
+            }
+            ids = up;
+        }
+        return ids.as_slice()[0];
+    }
+    let mut ids = vec.Vec::<u32>.with_capacity(n as usize);
     for i in 0..n as usize {
         if unit {
             ids.push(cx.consts.push_agg(vec.Vec::<u32>.new().as_slice()));
@@ -6612,6 +6888,11 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 }
                                 let (lst, lsz, lal) = type_layout(cx, ds, q_ty, 0);
                                 if lst != layout.LS_OK {
+                                    if ev.code {
+                                        cx.run.waits = true;
+                                        ev.fail(CV_FAIL);
+                                        continue;
+                                    }
                                     let ef = layout_error_field(cx, ds, q_ty);
                                     if ef != NONE {
                                         let d = cx.cur_decl;
@@ -6681,6 +6962,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                     }
                                 }
                             }
+                            if ev.code { cx.run.waits = true; }
                             ev.fail(st);
                             continue;
                         }
@@ -7432,6 +7714,16 @@ fn value_index_step(cx: &mut Cx, tree: &ast.Ast, ev: &Ev, s: usize, cur_v: u32) 
             return (false, NONE);
         }
         return (true, elem_v);
+    }
+    if vk == VK_PACKED {
+        let (_, len, _) = cx.consts.packed_parts(cur_v);
+        if ineg || imag >= len {
+            cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, len as% u32);
+            return (false, NONE);
+        }
+        let (evk, ffmt, neg, mag) = cx.consts.packed_elem_scalar(cur_v, imag as usize);
+        let id = if evk == VK_BOOL then cx.consts.push_bool(mag != 0) else if evk == VK_CHAR then cx.consts.push_char(mag as% u32) else if evk == VK_FLOAT then cx.consts.push_float(ffmt, mag) else cx.consts.push_int(neg, mag);
+        return (true, id);
     }
     return (false, NONE);
 }

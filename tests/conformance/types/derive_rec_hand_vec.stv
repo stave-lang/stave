@@ -1,0 +1,20 @@
+//~ STDOUT derive_rec_hand_vec.stdout
+import std.clone;
+import std.io;
+import std.vec;
+
+struct Wrap<T> { t: T }
+impl<T: clone.Clone> clone.Clone for Wrap<T> {
+    rec fn clone(&self) -> Self { return Wrap::<T>.{ t: clone.Clone.clone(&self.t) }; }
+}
+
+struct Tree { kids: Wrap<vec.Vec<Tree>>, n: u32 }
+impl clone.Clone for Tree {
+    rec fn clone(&self) -> Self { return Tree.{ kids: self.kids.clone(), n: self.n }; }
+}
+
+fn main() {
+    let t = Tree.{ kids: Wrap::<vec.Vec<Tree>>.{ t: vec.Vec::<Tree>.new() }, n: 9 };
+    let u = t.clone();
+    io.print(f"{u.n}\n");
+}

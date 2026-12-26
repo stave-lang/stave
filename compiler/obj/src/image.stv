@@ -75,6 +75,7 @@ pub struct Options {
     pub has_phys_addr: bool,
     pub phys_addr: u64,
     pub gnu_stack: bool,
+    pub bti: bool,
 }
 
 impl Options {
@@ -100,6 +101,7 @@ impl Options {
             has_phys_addr: false,
             phys_addr: 0,
             gnu_stack: true,
+            bti: false,
         };
     }
 
@@ -208,6 +210,8 @@ pub struct Image {
     slots: vec.Vec<u32>,
     kind: vec.Vec<u8>,
     exported: vec.Vec<bool>,
+    raw_func: vec.Vec<bool>,
+    sym_weak: vec.Vec<bool>,
     // data and bss: the alignment; a function: 1
     alignment: vec.Vec<u32>,
     // bss: the size; else the length of the bytes
@@ -246,6 +250,8 @@ impl Image {
             slots: col.filled(16, NONE),
             kind: vec.Vec::<u8>.new(),
             exported: vec.Vec::<bool>.new(),
+            raw_func: vec.Vec::<bool>.new(),
+            sym_weak: vec.Vec::<bool>.new(),
             alignment: vec.Vec::<u32>.new(),
             size: vec.Vec::<u64>.new(),
             body_at: vec.Vec::<usize>.new(),
@@ -301,6 +307,8 @@ impl Image {
         self.hash.push(h);
         self.kind.push(S_UNDEF);
         self.exported.push(false);
+        self.raw_func.push(false);
+        self.sym_weak.push(false);
         self.alignment.push(1);
         self.size.push(0);
         self.body_at.push(0);
@@ -513,6 +521,21 @@ impl Image {
         return self.define(id, S_FUNC, code, code.len() as u64, alignment);
     }
 
+    pub fn define_func_raw(&mut self, id: u32, code: &[u8], alignment: u32) -> u8 {
+        if !is_pow2(alignment as u64) { return DEF_ALIGN; }
+        let r = self.define(id, S_FUNC, code, code.len() as u64, alignment);
+        if r == DEF_OK { self.raw_func.as_mut_slice()[id as usize] = true; }
+        return r;
+    }
+
+    pub fn is_raw_func(&self, id: usize) -> bool {
+        return self.raw_func.as_slice()[id];
+    }
+
+    pub fn is_weak(&self, id: usize) -> bool {
+        return self.sym_weak.as_slice()[id];
+    }
+
     pub fn alias_count(&self) -> usize {
         return self.alias_sym.len();
     }
@@ -556,6 +579,7 @@ impl Image {
         self.alias_base.push(base);
         self.alias_off.push(off);
         self.size.as_mut_slice()[id as usize] = size;
+        self.sym_weak.as_mut_slice()[id as usize] = false;
         if self.alias_sym.len() * 2 > self.alias_slot.len() {
             let cap = self.alias_slot.len() * 2;
             let mut slots = col.filled(cap, NONE);
@@ -580,6 +604,25 @@ impl Image {
             }
             s[at] = idx;
         }
+        return DEF_OK;
+    }
+
+    pub fn define_weak_alias(&mut self, id: u32, base: u32, off: u64, size: u64) -> u8 {
+        let r = self.define_alias(id, base, off, size);
+        if r == DEF_OK { self.sym_weak.as_mut_slice()[id as usize] = true; }
+        return r;
+    }
+
+    pub fn override_weak_alias(&mut self, id: u32, base: u32, off: u64, size: u64) -> u8 {
+        if (id as usize) >= self.kind.len() || (base as usize) >= self.kind.len() { return DEF_UNKNOWN; }
+        if self.kind[id as usize] != S_UNDEF { return DEF_TWICE; }
+        let idx = self.find_alias(id);
+        if idx == NONE { return self.define_alias(id, base, off, size); }
+        if !self.sym_weak[id as usize] { return DEF_TWICE; }
+        self.alias_base.as_mut_slice()[idx as usize] = base;
+        self.alias_off.as_mut_slice()[idx as usize] = off;
+        self.size.as_mut_slice()[id as usize] = size;
+        self.sym_weak.as_mut_slice()[id as usize] = false;
         return DEF_OK;
     }
 

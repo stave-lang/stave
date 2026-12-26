@@ -123,6 +123,8 @@ struct Variant {
 impl Copy for Variant {}
 
 struct Adt {
+    adt_lo: u32,
+    adt_hi: u32,
     is_enum: bool,
     variants: vec.Vec<Variant>,
     fields: vec.Vec<Field>,
@@ -206,7 +208,9 @@ impl File {
         let root = self.tree.item_node.as_slice()[it] as usize;
         let a = self.tree.tok.as_slice()[g as usize];
         let kw = if self.kind(a) == terminals.T_KW_VIEW then a + 1 else a;
-        let mut out = Adt.{ is_enum: self.kind(kw) == terminals.T_KW_ENUM, variants: vec.Vec::<Variant>.new(), fields: vec.Vec::<Field>.new() };
+        let adt_lo = self.start(self.cut.tok_lo.as_slice()[it]);
+        let adt_hi = self.end(self.cut.tok_hi.as_slice()[it] - 1);
+        let mut out = Adt.{ adt_lo: adt_lo, adt_hi: adt_hi, is_enum: self.kind(kw) == terminals.T_KW_ENUM, variants: vec.Vec::<Variant>.new(), fields: vec.Vec::<Field>.new() };
         if !out.is_enum {
             let f = self.child(root, g as usize, node_kinds.KIND_FIELDS);
             if f != NONE { self.fields(root, f, &mut out.fields); }
@@ -726,12 +730,13 @@ fn write_file(f: &File, items_of: (usize, usize), file: u32, out: &mut source.So
         let lo = (out.bytes.len() - base) as% u32;
         write_header(f, p, &mut out.bytes);
         let head_len = (out.bytes.len() - base) as% u32 - lo;
-        let mut w = Writer.{ f: f, a: adts.get_ref(p.adt as usize), out: &mut out.bytes, gen: &mut out.gen, file: file, base: base, n: n, prefix: p.prefix, ty: p.ty };
+        let adt = adts.get_ref(p.adt as usize);
+        let mut w = Writer.{ f: f, a: adt, out: &mut out.bytes, gen: &mut out.gen, file: file, base: base, n: n, prefix: p.prefix, ty: p.ty };
         w.put(" {");
         if p.what == D_EQ { w.eq(); } else if p.what == D_ORD { w.cmp(); } else if p.what == D_HASH { w.hash(); } else { w.clone(); }
         w.put(" }");
         let hi = (out.bytes.len() - base) as% u32;
-        out.gen.push(source.GenLine.{ file: file, lo: lo, hi: hi, head: head, head_len: head_len, kw: f.start(p.kw), ty: lo + (f.start(p.ty) - head), what: p.what });
+        out.gen.push(source.GenLine.{ file: file, lo: lo, hi: hi, head: head, head_len: head_len, kw: f.start(p.kw), ty: lo + (f.start(p.ty) - head), adt_lo: adt.adt_lo, adt_hi: adt.adt_hi, what: p.what });
     }
 }
 
@@ -784,17 +789,104 @@ fn recursive(d: &mut diag.Diags, set: &source.SourceSet, i: usize, refused: &mut
         let r = rows.as_slice()[k];
         if refused[r as usize] { continue; }
         refused[r as usize] = true;
-        refuse_recursive(d, set, r as usize, parts.as_slice()[k]);
+        refuse_recursive(d, set, i, r as usize, parts.as_slice()[k]);
     }
     return rows.len() > 0;
 }
 
-fn refuse_recursive(d: &mut diag.Diags, set: &source.SourceSet, r: usize, part: u32) {
+fn instantiated_from_cycle(cycle: &[u8], base_ty: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut name = base_ty;
+    for j in 0..name.len() {
+        if name[j] == 60 {
+            name = &name[0..j];
+            break;
+        }
+    }
+    if name.len() == 0 { return Option.None; }
+    let mut pos: usize = 0;
+    while pos + name.len() < cycle.len() {
+        let matched = cycle[pos..pos + name.len()].eq(name);
+        let prev_ok = pos == 0 || cycle[pos - 1] == 46 || cycle[pos - 1] == 32 || cycle[pos - 1] == 60 || cycle[pos - 1] == 44;
+        if matched && prev_ok && (cycle[pos + name.len()] == 60 || cycle[pos + name.len()] == 46) {
+            let mut m = pos + name.len();
+            let mut first_end: usize = 0;
+            let mut has_first = false;
+            if cycle[m] == 60 {
+                let start = pos;
+                let mut depth: usize = 0;
+                while m < cycle.len() {
+                    let ch = cycle[m];
+                    if ch == 60 {
+                        depth = depth + 1;
+                    } else if ch == 62 {
+                        depth = depth - 1;
+                        if depth == 0 { break; }
+                    }
+                    m = m + 1;
+                }
+                if depth == 0 {
+                    let next = m + 1;
+                    if next < cycle.len() && cycle[next] == 46 {
+                        first_end = next;
+                        has_first = true;
+                        m = next;
+                    } else {
+                        let mut out = vec.Vec::<u8>.new();
+                        out.extend_from_slice(&cycle[start..m + 1]);
+                        return Option.Some(out);
+                    }
+                }
+            }
+            if m < cycle.len() && cycle[m] == 46 {
+                m = m + 1;
+                while m < cycle.len() && cycle[m] != 60 && cycle[m] != 32 && cycle[m] != 45 {
+                    m = m + 1;
+                }
+                if m < cycle.len() && cycle[m] == 60 {
+                    let a_start = m;
+                    let mut ad: usize = 0;
+                    let mut a_end = m;
+                    while a_end < cycle.len() {
+                        let c2 = cycle[a_end];
+                        if c2 == 60 {
+                            ad = ad + 1;
+                        } else if c2 == 62 {
+                            ad = ad - 1;
+                            if ad == 0 {
+                                let mut out = vec.Vec::<u8>.new();
+                                out.extend_from_slice(name);
+                                out.extend_from_slice(&cycle[a_start..a_end + 1]);
+                                return Option.Some(out);
+                            }
+                        }
+                        a_end = a_end + 1;
+                    }
+                }
+                if has_first {
+                    let mut out = vec.Vec::<u8>.new();
+                    out.extend_from_slice(&cycle[pos..first_end]);
+                    return Option.Some(out);
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return Option.None;
+}
+
+fn refuse_recursive(d: &mut diag.Diags, set: &source.SourceSet, diag_idx: usize, r: usize, part: u32) {
     let g = &set.gen;
     let f = g.file.as_slice()[r];
     let src = set.file(f as usize);
     let mut ty = vec.Vec::<u8>.new();
     diag.push_collapsed(&mut ty, &src[g.ty.as_slice()[r] as usize..(g.lo.as_slice()[r] + g.head_len.as_slice()[r]) as usize]);
+    let ca = d.lookup_arg(diag_idx, mem.str_bytes("cycle"));
+    if ca != diag.NO_ARG {
+        match instantiated_from_cycle(d.arg_value(ca), ty.as_slice()) {
+            Option.Some(inst_ty) => { ty = inst_ty; }
+            Option.None => {}
+        }
+    }
     d.begin(222, "recursive");
     d.arg("type", ty.as_slice());
     d.arg("trait", mem.str_bytes(trait_path(g.what.as_slice()[r])));
@@ -808,9 +900,19 @@ pub fn settle(d: &mut diag.Diags, set: &source.SourceSet) {
     let mut refused = col.filled(set.gen.file.len(), false);
     let mut broken = col.filled(set.gen.file.len(), false);
     for i in 0..n {
-        let r = set.gen.row_at(d.file.as_slice()[i], d.start.as_slice()[i]);
-        if r == NONE || set.gen.in_body(r, d.start.as_slice()[i]) { continue; }
-        if d.code.as_slice()[i] == 222 { refused.as_mut_slice()[r as usize] = true; } else if d.start.as_slice()[i] != keyword(&set.gen, r as usize) { broken.as_mut_slice()[r as usize] = true; }
+        let code = d.code.as_slice()[i];
+        let df = d.file.as_slice()[i];
+        let ds_ = d.start.as_slice()[i];
+        if code == 105 || code < 100 {
+            for r in 0..set.gen.file.len() {
+                if set.gen.file.as_slice()[r] == df && ds_ >= set.gen.adt_lo.as_slice()[r] && ds_ < set.gen.adt_hi.as_slice()[r] {
+                    refused.as_mut_slice()[r] = true;
+                }
+            }
+        }
+        let r = set.gen.row_at(df, ds_);
+        if r == NONE || set.gen.in_body(r, ds_) { continue; }
+        if code == 222 { refused.as_mut_slice()[r as usize] = true; } else if ds_ != keyword(&set.gen, r as usize) { broken.as_mut_slice()[r as usize] = true; }
     }
     let mut gone = col.filled(n, false);
     for i in 0..n {

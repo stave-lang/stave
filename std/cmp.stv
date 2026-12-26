@@ -120,7 +120,7 @@ impl<T> Eq for idx.Id<T> {
 }
 
 impl<T: Eq + view> Eq for Option<T> {
-    fn eq(&self, other: &Self) -> bool {
+    rec fn eq(&self, other: &Self) -> bool {
         return match self {
             Option.Some(a) => match other { Option.Some(b) => Eq.eq(a, b), Option.None => false },
             Option.None => other.is_none(),
@@ -181,7 +181,7 @@ impl<T> Ord for idx.Id<T> {
 }
 
 impl<T: Ord + view> Ord for Option<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
+    rec fn cmp(&self, other: &Self) -> Ordering {
         return match self {
             Option.Some(a) => match other { Option.Some(b) => Ord.cmp(a, b), Option.None => Ordering.Greater },
             Option.None => if other.is_none() then Ordering.Equal else Ordering.Less,

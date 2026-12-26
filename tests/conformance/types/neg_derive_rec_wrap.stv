@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.vec;
+
+struct Wrap<T> { t: T }
+impl<T: clone.Clone> clone.Clone for Wrap<T> {} //~ ERROR E0222
+
+struct Tree { kids: Wrap<vec.Vec<Tree>>, n: u32 }
+impl clone.Clone for Tree {
+    rec fn clone(&self) -> Self { return Tree.{ kids: self.kids.clone(), n: self.n }; }
+}
+
+fn main() {}

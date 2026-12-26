@@ -732,20 +732,24 @@ fn has_float(tab: &types.Table, ds: &decls.Decls, md: &modules.Modules, std_pkg:
     }
 }
 
-fn drop_impl(tq: &tc_traits.Tq, sg: &sigs.Sigs, adt: u32) -> u32 {
+fn drop_impl(tq: &tc_traits.Tq, sg: &mut sigs.Sigs, i: u32, adt: u32) -> u32 {
     let k = tq.tr.im.trait_pos(tq.tr.lang.drop);
     if k == NONE { return NONE; }
     let xs = tq.tr.im.of(k);
+    let mut cache = OccurCache.new(sg.cx.tab.len());
     for j in 0..xs.len() {
         let st = sg.cx.ty.as_slice()[xs[j] as usize];
-        if st != ERR && st != NONE && sg.cx.tab.tag_of(st) == types.TK_ADT && sg.cx.tab.a_of(st) == adt { return xs[j]; }
+        if st != ERR && st != NONE && sg.cx.tab.tag_of(st) == types.TK_ADT && sg.cx.tab.a_of(st) == adt {
+            let mut tab = sg.cx.tab.cloned();
+            if heads_unify(&mut tab, sg, &mut cache, i, xs[j], false) { return xs[j]; }
+        }
     }
     return NONE;
 }
 
-fn no_clone(d: &mut diag.Diags, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, self_text: &[u8], i: u32, adt: u32) -> bool {
+fn no_clone(d: &mut diag.Diags, tq: &tc_traits.Tq, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, self_text: &[u8], i: u32, adt: u32) -> bool {
     let is_view = ds.flags.as_slice()[adt as usize] & decls.F_VIEW != 0;
-    let dr = if is_view then NONE else drop_impl(tq, sg, adt);
+    let dr = if is_view then NONE else drop_impl(tq, sg, i, adt);
     if !is_view && dr == NONE { return false; }
     d.begin(222, if is_view then "view" else "drop");
     d.arg("type", self_text);

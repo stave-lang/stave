@@ -3,6 +3,8 @@ import runtime.os;
 import runtime.state;
 
 extern "stave-intrinsic" {
+    fn main_addr() -> usize;
+    fn call_on_stack(f: usize, arg: usize, top: usize) -> usize;
     fn cpu_init();
 }
 
@@ -20,7 +22,11 @@ fn entry(_sp: *const usize) -> never {
     unsafe("once before any other thread exists") {
         cpu_init();
     }
-    os.abort();
+    let anchor: u64 = 0;
+    let top = ((&anchor as *const u64 as usize) - 512) & ~15usize;
+    let f = unsafe("intrinsic: address of the compiler-emitted __stave_main stub") main_addr();
+    let code = unsafe("top is 16-byte aligned below entry's frame; f is the __stave_main stub") call_on_stack(f, 0, top);
+    os.exit_group(code as% i32);
 }
 
 pub fn argc() -> usize {

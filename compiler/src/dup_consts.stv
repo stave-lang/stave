@@ -200,6 +200,16 @@ fn value_text(pool: &consteval.Consts, root: u32, out: &mut vec.Vec<u8>) {
         } else if vk == consteval.VK_STR {
             let s = text.lossy(pool.str_bytes(v));
             diag_out.push_json_string(out, s.as_slice());
+        } else if vk == consteval.VK_PACKED {
+            let (tag, len, raw) = pool.packed_parts(v);
+            bytes.push_str(out, "packed#");
+            bytes.push_u32(out, tag as u32);
+            out.push(58);
+            bytes.push_u64(out, len);
+            out.push(58);
+            for b in 0..raw.len() {
+                bytes.push_hex(out, raw[b] as u64, 2);
+            }
         } else if vk == consteval.VK_REP {
             let (el, n) = pool.rep_parts(v);
             out.push(91);

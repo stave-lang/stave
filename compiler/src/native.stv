@@ -32,6 +32,61 @@ pub fn refusal(target: &str) -> string.String {
     return f"target `{target}` is not supported for codegen";
 }
 
+pub fn x64_fault_in(m: &model.Module, f: &cg.Fault) -> Fault {
+    let mut t = vec.Vec::<u8>.new();
+    cg.push_fault(&mut t, f, cg.NONE);
+    name_fn_in(m, f.func, &mut t);
+    return Fault.{ unsupported: f.kind == cg.FK_UNSUPPORTED, text: t };
+}
+
+fn a64_fault_in(m: &model.Module, f: &a64_cg.Fault) -> Fault {
+    let mut t = vec.Vec::<u8>.new();
+    a64_cg.push_fault(&mut t, f, a64_cg.NONE);
+    name_fn_in(m, f.func, &mut t);
+    return Fault.{ unsupported: f.kind == a64_cg.FK_UNSUPPORTED, text: t };
+}
+
+fn name_fn_in(m: &model.Module, func: u32, t: &mut vec.Vec<u8>) {
+    if func == model.NONE || (func as usize) >= m.fns() { return; }
+    let mut pat = vec.Vec::<u8>.new();
+    bytes.push_str(&mut pat, "in fn #");
+    bytes.push_u32(&mut pat, func);
+    let pb = pat.as_slice();
+    let tb = t.as_slice();
+    if tb.len() < pb.len() { return; }
+    let mut at = tb.len();
+    for i in 0..tb.len() - pb.len() + 1 {
+        if tb[i..i + pb.len()].eq(pb) {
+            at = i;
+            break;
+        }
+    }
+    if at == tb.len() { return; }
+    let mut rep = vec.Vec::<u8>.new();
+    rep.extend_from_slice(&tb[0..at]);
+    bytes.push_str(&mut rep, "in fn `");
+    rep.extend_from_slice(m.fn_path.row(func as usize));
+    rep.push(96);
+    let site = m.fn_site.as_slice()[func as usize];
+    if site != model.NONE && (site as usize) < m.site_line.len() && m.site_line.as_slice()[site as usize] > 0 {
+        let sf = m.site_file.row(site as usize);
+        if sf.len() > 0 {
+            bytes.push_str(&mut rep, " (");
+            rep.extend_from_slice(sf);
+            rep.push(58);
+            bytes.push_u32(&mut rep, m.site_line.as_slice()[site as usize]);
+            let col = m.site_col.as_slice()[site as usize];
+            if col > 0 {
+                rep.push(58);
+                bytes.push_u32(&mut rep, col);
+            }
+            rep.push(41);
+        }
+    }
+    rep.extend_from_slice(&tb[at + pb.len()..tb.len()]);
+    *t = rep;
+}
+
 pub fn x64_fault(f: &cg.Fault) -> Fault {
     let mut t = vec.Vec::<u8>.new();
     cg.push_fault(&mut t, f, cg.NONE);
@@ -76,7 +131,7 @@ fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Imag
     };
     let res: Result<Emitted, Fault> = match made {
         Result.Ok(e) => Result.Ok(Emitted.X64(e)),
-        Result.Err(f) => Result.Err(x64_fault(&f)),
+        Result.Err(f) => Result.Err(x64_fault_in(m, &f)),
     };
     return (res, graph);
 }
@@ -90,7 +145,7 @@ fn emit_a64(m: &model.Module, release: bool, no_fp: bool, bti: bool, pac_ret: bo
     };
     let res: Result<Emitted, Fault> = match a64_module.emit_with_bare_map(m, release, baseline, no_fp, bti, pac_ret, slots, img, map_out) {
         Result.Ok(e) => Result.Ok(Emitted.A64(e)),
-        Result.Err(f) => Result.Err(a64_fault(&f)),
+        Result.Err(f) => Result.Err(a64_fault_in(m, &f)),
     };
     return (res, graph);
 }

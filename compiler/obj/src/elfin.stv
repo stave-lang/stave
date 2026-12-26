@@ -16,9 +16,15 @@ const SHT_PROGBITS: u64 = 1;
 const SHT_SYMTAB: u64 = 2;
 const SHT_STRTAB: u64 = 3;
 const SHT_RELA: u64 = 4;
+const SHT_NOTE: u64 = 7;
 const SHT_NOBITS: u64 = 8;
+const SHT_INIT_ARRAY: u64 = 14;
+const SHT_FINI_ARRAY: u64 = 15;
+const SHT_PREINIT_ARRAY: u64 = 16;
 
+const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
 
 const SHN_UNDEF: u64 = 0;
 const SHN_LORESERVE: u64 = 0xff00;
@@ -26,6 +32,7 @@ const SHN_ABS: u64 = 0xfff1;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
 
 const STT_SECTION: u8 = 3;
 const STT_FILE: u8 = 4;
@@ -119,20 +126,6 @@ fn cstr_at(tab: &[u8], off: u64) -> Result<&[u8], vec.Vec<u8>> from tab {
     return Result.Ok(&tab[start..end]);
 }
 
-fn sec_matches(name: &[u8], base: &str) -> bool {
-    let pb = mem.str_bytes(base);
-    if name.len() < pb.len() || !name[0..pb.len()].eq(pb) { return false; }
-    return name.len() == pb.len() || name[pb.len()] == 46;
-}
-
-fn sec_kind(name: &[u8]) -> u8 {
-    if sec_matches(name, ".text") { return image.S_FUNC; }
-    if sec_matches(name, ".rodata") { return image.S_RODATA; }
-    if sec_matches(name, ".data") { return image.S_DATA; }
-    if sec_matches(name, ".bss") { return image.S_BSS; }
-    return 255;
-}
-
 fn is_mapping_sym(name: &[u8]) -> bool {
     if name.len() < 2 || name[0] != 36 { return false; }
     if name[1] != 120 && name[1] != 100 { return false; }
@@ -175,6 +168,13 @@ fn scoped_local_name(ns: u64, sym_idx: usize, sym_name: &[u8]) -> vec.Vec<u8> {
     v.push(95);
     v.extend_from_slice(sym_name);
     return v;
+}
+
+fn is_strong_defined_in_img(img: &image.Image, name: &[u8]) -> bool {
+    let id = img.lookup(name);
+    if id == image.NONE { return false; }
+    let idx = id as usize;
+    return img.kind(idx) != image.S_UNDEF || (img.is_alias(idx) && !img.is_weak(idx));
 }
 
 fn is_defined_in_img(img: &image.Image, name: &[u8]) -> bool {
@@ -286,22 +286,39 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
             }
             symtab_idx = i;
         }
-        if (sh.sh_flags & SHF_ALLOC) != 0 && (sh.sh_type == SHT_PROGBITS || sh.sh_type == SHT_NOBITS) {
-            let k = sec_kind(name);
-            if k != 255 {
-                let al = if sh.sh_addralign == 0 then 1u64 else sh.sh_addralign;
-                if !image.is_pow2(al) {
-                    return Result.Err(err_named("section alignment is not a power of two: ", name));
+        if (sh.sh_flags & SHF_ALLOC) != 0 && sh.sh_type != SHT_NULL && sh.sh_type != SHT_NOTE {
+            let mut k: u8 = 255;
+            if sh.sh_type == SHT_NOBITS {
+                if (sh.sh_flags & SHF_EXECINSTR) != 0 {
+                    return Result.Err(err_named("executable SHT_NOBITS section is unsupported: ", name));
                 }
-                if al > MAX_ALIGN {
-                    return Result.Err(err_named("section alignment exceeds 4096: ", name));
+                k = image.S_BSS;
+            } else if sh.sh_type == SHT_PROGBITS || sh.sh_type == SHT_INIT_ARRAY || sh.sh_type == SHT_FINI_ARRAY || sh.sh_type == SHT_PREINIT_ARRAY {
+                if (sh.sh_flags & SHF_EXECINSTR) != 0 {
+                    if (sh.sh_flags & SHF_WRITE) != 0 {
+                        return Result.Err(err_named("writable executable section is unsupported: ", name));
+                    }
+                    k = image.S_FUNC;
+                } else if (sh.sh_flags & SHF_WRITE) != 0 {
+                    k = image.S_DATA;
+                } else {
+                    k = image.S_RODATA;
                 }
-                if sh.sh_size > elf.MAX_SIZE {
-                    return Result.Err(elf.too_large());
-                }
-                sec_kinds[i] = k;
-                sec_aligns[i] = al as% u32;
+            } else {
+                return Result.Err(err_named("unsupported allocated section ", name));
             }
+            let al = if sh.sh_addralign == 0 then 1u64 else sh.sh_addralign;
+            if !image.is_pow2(al) {
+                return Result.Err(err_named("section alignment is not a power of two: ", name));
+            }
+            if al > MAX_ALIGN {
+                return Result.Err(err_named("section alignment exceeds 4096: ", name));
+            }
+            if sh.sh_size > elf.MAX_SIZE {
+                return Result.Err(elf.too_large());
+            }
+            sec_kinds[i] = k;
+            sec_aligns[i] = al as% u32;
         }
     }
 
@@ -329,7 +346,6 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
         }
     }
 
-    let mut sec_primary_sym = col.filled(nsec, syms.len());
     let mut seen_globals = vec.Vec::<vec.Vec<u8>>.new();
     for s in 1..syms.len() {
         let sym = syms[s];
@@ -350,14 +366,15 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
             if name.len() == 0 {
                 return Result.Err(elf.fault("ELF object has unnamed global symbol"));
             }
-            if is_defined_in_img(img, name) || has_dup_name(&seen_globals, name) {
+            if is_strong_defined_in_img(img, name) || has_dup_name(&seen_globals, name) {
                 return Result.Err(err_named("duplicate global symbol ", name));
             }
             let mut nm_copy = vec.Vec::<u8>.new();
             nm_copy.extend_from_slice(name);
             seen_globals.push(nm_copy);
-            if sym.value == 0 && sec_primary_sym[si] == syms.len() {
-                sec_primary_sym[si] = s;
+        } else if sym.bind == STB_WEAK {
+            if name.len() == 0 {
+                return Result.Err(elf.fault("ELF object has unnamed weak symbol"));
             }
         }
     }
@@ -434,7 +451,7 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
     loop {
         let mut collide = false;
         for i in 1..nsec {
-            if sec_kinds[i] == 255 || sec_primary_sym[i] != syms.len() { continue; }
+            if sec_kinds[i] == 255 { continue; }
             let nm = cstr_at(shstr, shdrs[i].name_off)?;
             let cand = scoped_sec_name(ns, i, nm);
             if img.lookup(cand.as_slice()) != image.NONE {
@@ -464,15 +481,9 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
     let mut sec_img_sym = col.filled(nsec, image.NONE);
     for i in 1..nsec {
         if sec_kinds[i] == 255 { continue; }
-        let ps = sec_primary_sym[i];
-        if ps != syms.len() {
-            let nm = cstr_at(strtab, syms[ps].name_off)?;
-            sec_img_sym[i] = img.declare(nm);
-        } else {
-            let nm = cstr_at(shstr, shdrs[i].name_off)?;
-            let cand = scoped_sec_name(ns, i, nm);
-            sec_img_sym[i] = img.declare(cand.as_slice());
-        }
+        let nm = cstr_at(shstr, shdrs[i].name_off)?;
+        let cand = scoped_sec_name(ns, i, nm);
+        sec_img_sym[i] = img.declare(cand.as_slice());
     }
 
     for i in 1..nsec {
@@ -487,7 +498,7 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
         } else {
             let body = &obj_bytes[sh.sh_offset as usize..(sh.sh_offset + sh.sh_size) as usize];
             if k == image.S_FUNC {
-                r = img.define_func_aligned(id, body, al);
+                r = img.define_func_raw(id, body, al);
             } else if k == image.S_RODATA {
                 r = img.define_rodata(id, body, al);
             } else {
@@ -525,10 +536,16 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
         let nm = cstr_at(strtab, sym.name_off)?;
         if is_mapping_sym(nm) { continue; }
         if sym.bind == STB_GLOBAL {
-            if sec_primary_sym[si] == s { continue; }
             let id = img.declare(nm);
-            if img.define_alias(id, sec_img_sym[si], sym.value, sym.size) != image.DEF_OK {
+            if img.override_weak_alias(id, sec_img_sym[si], sym.value, sym.size) != image.DEF_OK {
                 return Result.Err(err_named("duplicate global symbol ", nm));
+            }
+        } else if sym.bind == STB_WEAK {
+            if !is_defined_in_img(img, nm) {
+                let id = img.declare(nm);
+                if img.define_weak_alias(id, sec_img_sym[si], sym.value, sym.size) != image.DEF_OK {
+                    return Result.Err(err_named("failed to define weak symbol ", nm));
+                }
             }
         } else if sym.bind == STB_LOCAL {
             let cand = scoped_local_name(ns, s, nm);

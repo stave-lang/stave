@@ -1,0 +1,16 @@
+//~ CHECK-ONLY
+import std.clone;
+import std.cmp;
+
+struct Q { n: u32, n: u32 } //~ ERROR E0105
+impl clone.Clone for Q {}
+
+enum R {
+    A,
+    B { x: u32, x: u32 }, //~ ERROR E0105
+    A, //~ ERROR E0105
+}
+impl cmp.Eq for R {}
+impl cmp.Ord for R {}
+
+fn main() {}

@@ -10,6 +10,7 @@ import ir.features;
 import ir.load;
 import ir.model;
 import ir.read;
+import obj.elf;
 import obj.image;
 import std.debug;
 import std.mem;
@@ -349,4 +350,31 @@ test fn sysreg_and_imm_validation_rejects_bad_args() {
     let m2 = load_ir(&bad_daif, false);
     let cx2 = cg.Ctx.new(&m2, false, 0);
     debug.assert(func.compile(&m2, &cx2, 0).is_err(), "out-of-range daif mask rejected");
+}
+
+test fn bti_debug_jump_stub_emits_bti_c_and_branch() {
+    let lines = [
+        "type t0 int u 64",
+        "fn @0 k.entry() -> t0 {",
+        "b0():",
+        "  ret 21",
+        "}",
+    ];
+    let m = load_ir(&lines, false);
+    let mut opts = image.Options.debug(image.M_AARCH64);
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let none = [0u32; 0];
+    let em = module.emit_with_bare(&m, false, 0, false, true, false, &none, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    let _ = img.set_entry(em.func_syms.as_slice()[0]);
+    let linked = elf.link_with_layout(&img).unwrap();
+    let (elf_bytes, lay) = linked;
+    let eb = elf_bytes.as_slice();
+    debug.assert(lay.stub_size == 8, "bti debug jump stub is 8 bytes");
+    let toff = lay.text_off as usize;
+    let w0 = (eb[toff] as u32) | ((eb[toff + 1] as u32) << 8) | ((eb[toff + 2] as u32) << 16) | ((eb[toff + 3] as u32) << 24);
+    let w1 = (eb[toff + 4] as u32) | ((eb[toff + 5] as u32) << 8) | ((eb[toff + 6] as u32) << 16) | ((eb[toff + 7] as u32) << 24);
+    debug.assert(w0 == 0xd503_245f, "jump stub starts with bti c");
+    debug.assert((w1 & 0xfc00_0000) == 0x1400_0000, "jump stub branches to body");
 }

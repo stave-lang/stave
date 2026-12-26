@@ -83,21 +83,31 @@ pub fn add_start(img: &mut image.Image, entry: u32) -> u8 {
     return image.DEF_OK;
 }
 
-// Size of one jump-table stub.
 pub fn jump_stub_size(m: u8) -> u32 {
     return if m == image.M_X86_64 then 8 else 4;
 }
 
-// Writes the jump-table stub of machine m at buf[at..] (x86-64 `jmp rel32` and three `int3`;
-// AArch64 `b imm26`), its branch field unresolved. Returns the field's offset in the stub, its
-// kind, and its addend.
+pub fn jump_stub_size_opts(m: u8, bti: bool) -> u32 {
+    if m == image.M_AARCH64 && bti { return 8; }
+    return jump_stub_size(m);
+}
+
 pub fn jump_stub(m: u8, buf: &mut [u8], at: usize) -> (u32, u8, i64) {
+    return jump_stub_opts(m, false, buf, at);
+}
+
+pub fn jump_stub_opts(m: u8, bti: bool, buf: &mut [u8], at: usize) -> (u32, u8, i64) {
     if m == image.M_X86_64 {
         let code = [0xe9u8, 0, 0, 0, 0, 0xcc, 0xcc, 0xcc];
         for i in 0..8usize {
             buf[at + i] = code[i];
         }
         return (1u32, image.R_X86_PC32, -4i64);
+    }
+    if bti {
+        reloc.wr32(buf, at, 0xd503_245f);
+        reloc.wr32(buf, at + 4, 0x1400_0000);
+        return (4u32, image.R_A64_BRANCH26, 0i64);
     }
     reloc.wr32(buf, at, 0x1400_0000);
     return (0u32, image.R_A64_BRANCH26, 0i64);

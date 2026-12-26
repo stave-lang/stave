@@ -341,6 +341,33 @@ test fn byte_literals_and_enum_positions() {
     debug.assert(pool.agg_kids(consteval.const_val_id(&sg.cx, decl_of(&o, "L"))).len() == 2, "as a length");
 }
 
+test fn packed_scalar_array_and_shared_pool_delta() {
+    let mut pool = consteval.Consts.new(0);
+    let raw = [1u8, 2, 3, 4];
+    let p = pool.push_packed(consteval.PK_U8, 4, &raw);
+    debug.assert(pool.kind_of(p) == consteval.VK_PACKED, "kind is VK_PACKED");
+    let (tag, len, bytes) = pool.packed_parts(p);
+    debug.assert(tag == consteval.PK_U8 && len == 4 && bytes.eq(&raw), "packed bytes roundtrip");
+    let (evk, _, neg, mag) = pool.packed_elem_scalar(p, 2);
+    debug.assert(evk == consteval.VK_INT && !neg && mag == 3, "packed elem decode");
+
+    pool.shared = true;
+    let raw2 = [0xfdu8, 0xff];
+    let p2 = pool.push_packed(consteval.PK_I16, 1, &raw2);
+    debug.assert(p2 == p + 1 && pool.total_v_len() == 2 && pool.v_kind.len() == 1, "shared delta appends to own");
+    let (evk2, _, neg2, mag2) = pool.packed_elem_scalar(p2, 0);
+    debug.assert(evk2 == consteval.VK_INT && neg2 && mag2 == 3, "signed packed elem decode");
+    let (evk0, _, _, mag0) = pool.packed_elem_scalar(p, 3);
+    debug.assert(evk0 == consteval.VK_INT && mag0 == 4, "base pool still readable while shared");
+    pool.truncate_pool(1, 0, 0);
+    debug.assert(pool.total_v_len() == 1 && pool.own_v_kind.len() == 0, "truncate clears shared delta");
+
+    let (o, sg, d, _) = eval_src("fn mk_empty() -> [[u8; 0]; 3] { let a: [[u8; 0]; 3] = [[]; 3]; return a; }\nconst E: [[u8; 0]; 3] = mk_empty();\nfn main() {}\n");
+    debug.assert(d.len() == 0, "empty inner scalar array const fn produces no diagnostics");
+    let de = decl_of(&o, "E");
+    debug.assert(sg.cx.consts.state.as_slice()[de as usize] == consteval.CV_OK && sg.cx.consts.agg_kids(consteval.const_val_id(&sg.cx, de)).len() == 3, "empty inner scalar array evaluates to 3 empty rows");
+}
+
 fn want_xy() -> [u8; 2] { return [120, 121]; }
 
 test fn enum_cast_asks_for_a_plain_cast_to_an_integer_that_holds_the_last_position() {

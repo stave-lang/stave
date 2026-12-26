@@ -28,6 +28,7 @@ import files;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
+import items;
 import lex;
 import lw_callx;
 import modules;
@@ -490,6 +491,172 @@ pub fn gpu_c_decl_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md
 
 // E1201 over `extern "C"` calls reachable from `main` (with call chain) and any remaining
 // non-builtin `extern "C"` declarations when targeting `gpu-sm86`.
+fn is_allowed_sysreg(reg: u64) -> bool {
+    return match reg {
+        0xc080u64 | 0xe080u64 | 0xc082u64 | 0xe088u64 |
+            0xc100u64 | 0xc101u64 | 0xc102u64 |
+            0xe100u64 | 0xe101u64 | 0xe102u64 | 0xe108u64 | 0xe10au64 |
+            0xc288u64 | 0xc289u64 | 0xc290u64 | 0xe290u64 |
+            0xc300u64 | 0xe300u64 | 0xc510u64 | 0xe510u64 |
+            0xc600u64 | 0xe600u64 | 0xc681u64 |
+            0xde82u64 | 0xde83u64 | 0xc684u64 |
+            0xc200u64 | 0xc201u64 | 0xe200u64 | 0xe201u64 |
+            0xc208u64 | 0xe208u64 | 0xc212u64 |
+            0xdf00u64 | 0xdf01u64 | 0xdf02u64 |
+            0xe703u64 | 0xc708u64 | 0xe708u64 |
+            0xdf10u64 | 0xdf11u64 | 0xdf12u64 |
+            0xdf18u64 | 0xdf19u64 | 0xdf1au64 |
+            0xdce0u64 | 0xdce1u64 | 0xdce8u64 | 0xdcf0u64 | 0xdf60u64 |
+            0xc230u64 | 0xc640u64 | 0xc641u64 | 0xc643u64 |
+            0xc659u64 | 0xc65bu64 | 0xc65du64 |
+            0xc660u64 | 0xc661u64 | 0xc663u64 | 0xc664u64 | 0xc665u64 | 0xc666u64 | 0xc667u64 | 0xe64du64 |
+            0xc000u64 | 0xc005u64 | 0xd801u64 | 0xc800u64 | 0xc801u64 | 0xd000u64 |
+            0xc020u64 | 0xc021u64 | 0xc028u64 |
+            0xc030u64 | 0xc031u64 | 0xc032u64 |
+            0xc038u64 | 0xc039u64 | 0xc03au64 |
+            0xc108u64 | 0xc109u64 | 0xc10au64 | 0xc10bu64 |
+            0xc110u64 | 0xc111u64 | 0xc112u64 | 0xc113u64 |
+            0xc118u64 | 0xc119u64 => true,
+        _ => false,
+    };
+}
+
+fn hal_intr_limit(name: &[u8]) -> u64 {
+    if text.eq_str(name, "mrs_sys_reg") || text.eq_str(name, "msr_sys_reg") { return 0x1_0000_0000u64; }
+    if text.eq_str(name, "daif_set_mask") || text.eq_str(name, "daif_clr_mask") { return 16u64; }
+    if text.eq_str(name, "set_pan_val") || text.eq_str(name, "set_spsel_val") { return 2u64; }
+    if text.eq_str(name, "svc_imm") || text.eq_str(name, "hvc_imm") || text.eq_str(name, "smc_imm") || text.eq_str(name, "brk_imm") { return 65536u64; }
+    return 0u64;
+}
+
+pub fn hal_arg_diags(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, cut: &items.Items) {
+    let refused = unsafety.refused_calls(tc);
+    let mut err = vec.Vec::<u32>.new();
+    let ks = tc.fx.kind.as_slice();
+    let cs = tc.fx.decl.as_slice();
+    let sflags = sg.sflags.as_slice();
+    for x in 0..tc.fx.rows() {
+        if ks[x] != tc_facts.T_FN { continue; }
+        let c = cs[x];
+        if (c as usize) >= ds.decls() || (sflags[c as usize] & sigs.SF_ABI_INTRINSIC) == 0 { continue; }
+        let name = nm.tab.text(ds.name.as_slice()[c as usize] as usize);
+        let lim = hal_intr_limit(name);
+        if lim == 0 { continue; }
+        let tok = tc.fx.tok.as_slice()[x];
+        if consteval.tk(t, tok) != terminals.T_L_PAREN || search.contains(refused.as_slice(), tok) { continue; }
+        let b = unsafety.row_body(tc, ds, tree, x);
+        if b.d == NONE { continue; }
+        let args = unsafety.args_at(tree, b, tok);
+        if args == NONE { continue; }
+        let given = tree.kids.row(args as usize);
+        if given.len() == 0 { continue; }
+        let a = b.base + given[0] as usize;
+        let ps = sg.params.row(c as usize);
+        if ps.len() == 0 { continue; }
+        let want = ps[0];
+        let v = tc.nty.as_slice()[a];
+        if v == ERR || v == NONE || v == UNK { continue; }
+        let rep0 = sg.cx.rep.len();
+        let sc0 = sg.cx.sc;
+        sg.cx.sc = sigs.scope_of(&sg.cx, ds, b.d, NONE);
+        let (cst, _, neg, mag) = consteval.eval(&mut sg.cx, tree, t, nm, set, cut, ds, ds.item.as_slice()[b.d as usize], a, want);
+        sg.cx.rep.truncate(rep0);
+        sg.cx.sc = sc0;
+        let (af, as_, az) = diag_tc.node_span(tree, lx, set, t, a as% u32);
+        if cst != consteval.CV_OK {
+            d.begin(805, "const-arg");
+            d.arg("name", name);
+            d.end(af, as_, az);
+            err.push(b.d);
+        } else if lim == 0x1_0000_0000u64 {
+            if neg || !is_allowed_sysreg(mag) {
+                d.begin(805, "sysreg");
+                d.arg("name", name);
+                d.end(af, as_, az);
+                err.push(b.d);
+            }
+        } else if neg || mag >= lim {
+            d.begin(805, "arg-range");
+            d.arg("name", name);
+            d.end(af, as_, az);
+            err.push(b.d);
+        }
+    }
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}
+
+fn is_mut_ptr_u8(tab: &types.Table, t: u32) -> bool {
+    return t != ERR && t != NONE && tab.tag_of(t) == types.TK_PTR && tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_8);
+}
+
+fn is_unit_ty(tab: &types.Table, t: u32) -> bool {
+    return t != ERR && t != NONE && tab.tag_of(t) == types.TK_TUPLE && tab.x(t).len() == 0;
+}
+
+fn alloc_sig_ok(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, which: usize) -> bool {
+    let di = d as usize;
+    if ds.kind.as_slice()[di] != decls.DK_FN || ds.require_body(d) { return false; }
+    if sg.sflags.as_slice()[di] & sigs.SF_VARIADIC != 0 { return false; }
+    if di + 1 < sg.cx.gens.lo.len() && sg.cx.gens.lo.as_slice()[di + 1] != sg.cx.gens.lo.as_slice()[di] { return false; }
+    let tab = &sg.cx.tab;
+    let ps = sg.params.row(di);
+    let ret = sg.cx.ty.as_slice()[di];
+    if which == 0 {
+        return ps.len() == 2 && is_int(tab, ps[0], 0, types.W_SIZE) && is_int(tab, ps[1], 0, types.W_SIZE) && is_mut_ptr_u8(tab, ret);
+    }
+    if which == 1 {
+        return ps.len() == 4 && is_mut_ptr_u8(tab, ps[0]) && is_int(tab, ps[1], 0, types.W_SIZE) && is_int(tab, ps[2], 0, types.W_SIZE) && is_int(tab, ps[3], 0, types.W_SIZE) && is_mut_ptr_u8(tab, ret);
+    }
+    return ps.len() == 3 && is_mut_ptr_u8(tab, ps[0]) && is_int(tab, ps[1], 0, types.W_SIZE) && is_int(tab, ps[2], 0, types.W_SIZE) && is_unit_ty(tab, ret);
+}
+
+pub fn allocator_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) {
+    if md.alloc_item.len() == 0 { return; }
+    let lo = md.alloc_seg_off.as_slice()[0];
+    let hi = md.alloc_seg_off.as_slice()[1];
+    if hi == lo { return; }
+    let m = md.alloc_seg_mod.as_slice()[hi as usize - 1];
+    if m == NONE || (m as usize) >= md.mod_file.len() { return; }
+    let mf = md.mod_file.as_slice()[m as usize];
+    for i in 0..d.len() {
+        let code = d.code.as_slice()[i];
+        if d.file.as_slice()[i] == mf && (code < 100 || code == 101 || code == 102) { return; }
+    }
+    let ait = md.alloc_item.as_slice()[0] as usize;
+    let (af, as_, az) = modules.tok_span(lx, set, t, cut.tok_lo.as_slice()[ait]);
+    let mut mod_path = vec.Vec::<u8>.new();
+    for s in lo..hi {
+        if s > lo { mod_path.push(46); }
+        let tk_i = md.alloc_seg_tok.as_slice()[s as usize];
+        let (tf, ts, tz) = modules.tok_span(lx, set, t, tk_i);
+        let src = set.file(tf as usize);
+        mod_path.extend_from_slice(&src[ts as usize..(ts + tz) as usize]);
+    }
+    let names = ["try_alloc", "try_realloc", "free"];
+    let sigs_txt = ["`fn(usize, usize) -> *mut u8`", "`fn(*mut u8, usize, usize, usize) -> *mut u8`", "`fn(*mut u8, usize, usize)`"];
+    for k in 0..3usize {
+        let sym = modules.lookup(&nm.tab, mem.str_bytes(names[k]));
+        let fd = if sym == NONE then NONE else ds.module_item(m, sym);
+        if fd == NONE {
+            d.begin(104, "missing");
+            d.arg("module", mod_path.as_slice());
+            d.arg("name", mem.str_bytes(names[k]));
+            d.arg("sig", mem.str_bytes(sigs_txt[k]));
+            d.end(af, as_, az);
+            continue;
+        }
+        if !alloc_sig_ok(sg, ds, fd, k) {
+            let (ff, fs, fz) = decls.span(ds, md, lx, set, t, fd);
+            d.begin(104, "signature");
+            d.arg("module", mod_path.as_slice());
+            d.arg("name", mem.str_bytes(names[k]));
+            d.arg("sig", mem.str_bytes(sigs_txt[k]));
+            d.role("allocator", af, as_, az);
+            d.end(ff, fs, fz);
+        }
+    }
+}
+
 pub fn gpu_c_diags(d: &mut diag.Diags, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, target_row: u32) {
     if !bytes.is_gpu_target(target_row) { return; }
     let nd = ds.decls();

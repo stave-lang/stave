@@ -23,8 +23,10 @@ import text;
 import ir.bytes;
 import ir.load;
 import obj.elf;
+import obj.elfin;
 import obj.gpu_program_image;
 import obj.image;
+import obj.reloc;
 import obj.shim_embed;
 import std.debug;
 import std.env;
@@ -2134,4 +2136,192 @@ test fn hal_package_rejected_on_hosted_target() {
     cli.hal_package = Option.Some(string.String.from_str("hal"));
     let target = loops_cmd.target_of(loops_cmd.host_target_name()).unwrap();
     debug.assert(build_cmd.build_root(&mut cli, &target).is_err(), "hal_package rejected on hosted target");
+}
+
+test fn bare_metal_bad_base_and_phys_addr_exit_usage_naming_64kib() {
+    let src = "extern \"C\" fn _start() {}\n";
+    let mut cli1 = build_cmd.Cli.defaults(true);
+    cli1.root = string.String.from_str("app");
+    cli1.target = string.String.from_str("aarch64-none");
+    cli1.has_base_addr = true;
+    cli1.base_addr = 0x40_1000;
+    let r1 = run_cli("app", false, "", "", src, &cli1);
+    debug.assert(r1.code == fmt_cmd.EXIT_USAGE && test_kit.has(r1.err.as_slice(), "64 KiB") && !test_kit.has(r1.err.as_slice(), "internal compiler error"), "bad base_addr exits 2 naming 64 KiB");
+
+    let mut cli2 = build_cmd.Cli.defaults(true);
+    cli2.root = string.String.from_str("app");
+    cli2.target = string.String.from_str("aarch64-none");
+    cli2.has_phys_addr = true;
+    cli2.phys_addr = 0x40_1000;
+    let r2 = run_cli("app", false, "", "", src, &cli2);
+    debug.assert(r2.code == fmt_cmd.EXIT_USAGE && test_kit.has(r2.err.as_slice(), "64 KiB") && !test_kit.has(r2.err.as_slice(), "internal compiler error"), "bad phys_addr exits 2 naming 64 KiB");
+}
+
+fn elf_sym_va(e: &[u8], name: &str) -> Option<u64> {
+    let shoff = elfin.rd64(e, 40) as usize;
+    let shnum = elfin.rd16(e, 60) as usize;
+    let shstrndx = elfin.rd16(e, 62) as usize;
+    if shnum == 0 || shstrndx >= shnum { return Option.None; }
+    let shstr_off = elfin.rd64(e, shoff + shstrndx * 64 + 24) as usize;
+    let mut sym_off: usize = 0;
+    let mut sym_sz: usize = 0;
+    let mut str_off: usize = 0;
+    let sym_tag = mem.str_bytes(".symtab");
+    let str_tag = mem.str_bytes(".strtab");
+    for i in 1..shnum {
+        let sh = shoff + i * 64;
+        let nm = shstr_off + (reloc.rd32(e, sh) as usize);
+        if nm + sym_tag.len() < e.len() && e[nm..nm + sym_tag.len()].eq(sym_tag) && e[nm + sym_tag.len()] == 0 {
+            sym_off = elfin.rd64(e, sh + 24) as usize;
+            sym_sz = elfin.rd64(e, sh + 32) as usize;
+        } else if nm + str_tag.len() < e.len() && e[nm..nm + str_tag.len()].eq(str_tag) && e[nm + str_tag.len()] == 0 {
+            str_off = elfin.rd64(e, sh + 24) as usize;
+        }
+    }
+    if sym_sz == 0 || str_off == 0 { return Option.None; }
+    let w = mem.str_bytes(name);
+    let n = sym_sz / 24;
+    for i in 1..n {
+        let at = sym_off + i * 24;
+        let nm = str_off + (reloc.rd32(e, at) as usize);
+        if nm + w.len() < e.len() && e[nm..nm + w.len()].eq(w) && e[nm + w.len()] == 0 {
+            return Option.Some(elfin.rd64(e, at + 8));
+        }
+    }
+    return Option.None;
+}
+
+fn run_bare_pkg(dir: &str, src: &str, release: bool, no_fp: bool) -> build_cmd.BuildOut {
+    let src_dir = f"{dir}/src";
+    let man_path = f"{dir}/stave.toml";
+    let main_path = f"{dir}/src/main.stv";
+    io.create_dir_all(src_dir.as_str()).unwrap();
+    io.write_file(man_path.as_str(), mem.str_bytes("name = \"app\"\n")).unwrap();
+    io.write_file(main_path.as_str(), mem.str_bytes(src)).unwrap();
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
+    let tgt = loops_cmd.target_of("aarch64-none").unwrap();
+    let fl = files.discover(dir, std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str(dir);
+    cli.target = string.String.from_str("aarch64-none");
+    cli.release = release;
+    cli.no_fp = no_fp;
+    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+fn run_hal_cli(main_src: &str, is_build: bool) -> build_cmd.BuildOut {
+    let mut k = test_kit.kit();
+    let m = k.package("app", false, true, false);
+    let r = k.package("runtime", true, false, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "runtime", r);
+    k.dep(m, "std", s);
+    k.dep(r, "std", s);
+    k.file(m, "main", main_src);
+    k.file(r, "panic", test_kit.RT_PANIC);
+    k.file(r, "start", RT_START);
+    k.file(r, "thread", RT_THREAD);
+    k.file(s, "cell", STD_CELL);
+    k.file(s, "core", STD_CORE);
+    k.file(s, "string", STD_STRING);
+    k.file(s, "sync", STD_SYNC);
+    k.file(s, "thread", STD_THREAD);
+    k.file(s, "util", STD_UTIL);
+    let mut o = k.run();
+    o.fl.link = files.LINK_EXE;
+    files.set_hal_package(&mut o.fl, mem.str_bytes("app"));
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.root = string.String.from_str("app");
+    cli.target = string.String.from_str("aarch64-none");
+    cli.hal_package = Option.Some(string.String.from_str("app"));
+    let tgt = loops_cmd.target_of("aarch64-none").unwrap();
+    return build_cmd.execute_set(&cli, &o.fl, &o.set, &tgt);
+}
+
+test fn bare_metal_fn_main_builds_and_exported_start_wins() {
+    let dir = test_kit.scratch_dir("bare-main");
+    let cases = [
+        "fn main() {}\n",
+        "fn main() -> i32 { return 7; }\n",
+        "fn main() {}\npub extern \"C\" fn _start() -> never { loop {} }\n",
+    ];
+    for c in 0..cases.len() {
+        for rel in 0..2usize {
+            let r = run_bare_pkg(dir.as_str(), cases[c], rel == 1, false);
+            debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, "bare metal main builds");
+            if c == 2 {
+                let e = r.elf.as_slice();
+                let entry = elfin.rd64(e, 24);
+                let start_va = elf_sym_va(e, "_start").unwrap();
+                debug.assert(entry == start_va, "exported _start overrides fn main entry");
+            }
+        }
+    }
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn bare_metal_hal_bad_const_and_sysreg_args_report_e0805() {
+    let cases = [
+        ("extern \"stave-intrinsic\" {\n    fn mrs_sys_reg(reg: u32) -> u64;\n}\nfn bad(r: u32) -> u64 { return mrs_sys_reg(r); }\nfn main() {}\n", "requires a compile-time constant operand"),
+        ("extern \"stave-intrinsic\" {\n    fn mrs_sys_reg(reg: u32) -> u64;\n}\nfn bad() -> u64 { return mrs_sys_reg(0xdeadu32); }\nfn main() {}\n", "not an allowed AArch64 system register encoding"),
+        ("extern \"stave-intrinsic\" {\n    fn msr_sys_reg(reg: u32, v: u64);\n}\nfn bad() { msr_sys_reg(0xdeadu32, 0u64); }\nfn main() {}\n", "not an allowed AArch64 system register encoding"),
+        ("extern \"stave-intrinsic\" {\n    fn hvc_imm(imm: u16);\n}\nfn bad(x: u16) { hvc_imm(x); }\nfn main() {}\n", "requires a compile-time constant operand"),
+        ("extern \"stave-intrinsic\" {\n    fn daif_set_mask(m: u32);\n}\nfn bad() { daif_set_mask(16u32); }\nfn main() {}\n", "out of range"),
+        ("extern \"stave-intrinsic\" {\n    fn set_pan_val(v: u32);\n}\nfn bad() { set_pan_val(2u32); }\nfn main() {}\n", "out of range"),
+    ];
+    for i in 0..cases.len() {
+        for b in 0..2usize {
+            let r = run_hal_cli(cases[i].0, b == 1);
+            debug.assert(r.code == fmt_cmd.EXIT_USER, "bad hal arg exits 1");
+            debug.assert(test_kit.has(r.err.as_slice(), "E0805"), "reports E0805");
+            debug.assert(test_kit.has(r.err.as_slice(), cases[i].1), "reports expected E0805 reason");
+            debug.assert(!test_kit.has(r.err.as_slice(), "internal compiler error") && !test_kit.has(r.err.as_slice(), "malformed IR"), "no ICE or malformed IR");
+        }
+    }
+}
+
+test fn bare_metal_no_fp_vec_push_gpr_copy_fill_and_named_fn_refusal() {
+    let dir = test_kit.scratch_dir("bare-nofp");
+    let vec_src = "import std.vec;\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(1);\n}\n";
+    for rel in 0..2usize {
+        let r = run_bare_pkg(dir.as_str(), vec_src, rel == 1, true);
+        debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, "no_fp Vec.push builds");
+        let e = r.elf.as_slice();
+        let phoff = elfin.rd64(e, 32) as usize;
+        let phentsize = elfin.rd16(e, 54) as usize;
+        let phnum = elfin.rd16(e, 56) as usize;
+        let mut saw_exec = false;
+        for p in 0..phnum {
+            let ph = phoff + p * phentsize;
+            let p_type = reloc.rd32(e, ph);
+            let p_flags = reloc.rd32(e, ph + 4);
+            if p_type == 1 && (p_flags & 1) != 0 {
+                saw_exec = true;
+                let off = elfin.rd64(e, ph + 8) as usize;
+                let fsz = elfin.rd64(e, ph + 32) as usize;
+                let mut i: usize = 0;
+                while i + 4 <= fsz {
+                    let w = reloc.rd32(e, off + i);
+                    let op0 = (w >> 25) & 0xf;
+                    let is_fp = op0 == 0b0111 || op0 == 0b1111 || (w & 0x3b00_0000) == 0x0c00_0000 || (w & 0x3b00_0000) == 0x2d00_0000 || (w & 0x3b00_0000) == 0x3d00_0000 || (w & 0x3b00_0000) == 0x3c00_0000 || (w & 0x3f00_0000) == 0x1e00_0000 || (w & 0x1e00_0000) == 0x0e00_0000;
+                    debug.assert(!is_fp, "no_fp executable segment has no FP/SIMD instructions");
+                    i = i + 4;
+                }
+            }
+        }
+        debug.assert(saw_exec, "executable PT_LOAD segment found");
+    }
+    let fp_src = "fn main() {\n    let a: f64 = 1.0;\n    let b: f64 = a + 2.0;\n    if b < 0.0 { loop {} }\n}\n";
+    let rf = run_bare_pkg(dir.as_str(), fp_src, false, true);
+    debug.assert(rf.code == fmt_cmd.EXIT_USAGE && test_kit.has(rf.err.as_slice(), "`main.main`") && !test_kit.has(rf.err.as_slice(), "fn #"), "no_fp float refusal names main.main");
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn derive_recursive_concrete_type_and_const_size_cycle_messages() {
+    let r_rec = run_root("tests/conformance/types/neg_derive_rec_wrap.stv", false);
+    debug.assert(r_rec.code == fmt_cmd.EXIT_USER && test_kit.has(r_rec.err.as_slice(), "Wrap<") && !test_kit.has(r_rec.err.as_slice(), "Wrap<T>") && test_kit.has(r_rec.err.as_slice(), "Tree>"), "recursive derive E0222 names concrete Wrap<...Tree>");
+    let r_cyc = run_root("tests/conformance/types/neg_const_size_cycle.stv", false);
+    debug.assert(r_cyc.code == fmt_cmd.EXIT_USER && test_kit.has(r_cyc.err.as_slice(), "needs its own value"), "const size cycle reports own-value reason");
 }
