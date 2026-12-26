@@ -185,7 +185,8 @@ def Pool.base (p : Pool) : Pool × Base :=
   let at? := fun (k : Key) => p.keyAt[k]?
   let s := p.addKey (.ref false (p.keyAt.getD .str 0))
   (s.2, ⟨at? .bool, at? (.int false .size), at? (.int false .w64), at? (.int true .w64), at? (.int false .w32),
-    at? (.int false .w8), at? (.float .f16), at? (.float .bf16), at? (.float .f32), at? (.float .f64), some s.1⟩)
+    at? (.int false .w16), at? (.int false .w8), at? (.float .f16), at? (.float .bf16), at? (.float .f32),
+    at? (.float .f64), some s.1⟩)
 
 def Pool.init (p : Pool) : Option FnId := p.heads.findIdx? fun h => h.known && h.path == "runtime.cpu.init"
 

@@ -132,8 +132,17 @@ def abi (T : Types) (a : Read.Abi) (t : Option Ty) : Bool :=
   match a, t.map T.key with
   | .usize, some (.int false .size) => true
   | .u8, some (.int false .w8) => true
+  | .u16, some (.int false .w16) => true
   | .u32, some (.int false .w32) => true
   | .u64, some (.int false .w64) => true
+  | .constPtrU8, some (.ptr false u) => T.key u == .int false .w8
+  | .constPtrU16, some (.ptr false u) => T.key u == .int false .w16
+  | .constPtrU32, some (.ptr false u) => T.key u == .int false .w32
+  | .constPtrU64, some (.ptr false u) => T.key u == .int false .w64
+  | .mutPtrU8, some (.ptr true u) => T.key u == .int false .w8
+  | .mutPtrU16, some (.ptr true u) => T.key u == .int false .w16
+  | .mutPtrU32, some (.ptr true u) => T.key u == .int false .w32
+  | .mutPtrU64, some (.ptr true u) => T.key u == .int false .w64
   | _, _ => false
 
 def lanesOk (T : Types) (o : LaneOp) (t : Ty) (tys : List (Option Ty)) : Bool :=
@@ -157,9 +166,25 @@ def source (T : Types) (s : Option Ty) (t : Ty) : Bool :=
 def gives (T : Types) (o : Sys) (t : Ty) : Bool :=
   match o with
   | .syscall0 | .syscall1 | .syscall2 | .syscall3 | .syscall4 | .syscall5 | .syscall6 | .threadClone => T.key t == .int true .size
-  | .xgetbv | .cpuBaseline | .atomicLoadU64 | .atomicXchgU64 | .atomicAddU64 | .atomicCasU64 => T.key t == .int false .w64
-  | .atomicLoadU32 | .atomicXchgU32 | .atomicAddU32 | .atomicCasU32 | .wasmMemoryGrow | .wasmMemorySize => T.key t == .int false .w32
-  | .wasmUnreachable | .libAbort | .libResume => false
+  | .mmioReadU8 | .readOnceU8 | .ldarU8 => T.key t == .int false .w8
+  | .mmioReadU16 | .readOnceU16 | .ldarU16 => T.key t == .int false .w16
+  | .xgetbv | .cpuBaseline | .atomicLoadU64 | .atomicXchgU64 | .atomicAddU64 | .atomicCasU64
+  | .mmioReadU64 | .readOnceU64 | .ldarU64 | .atomicLoadRelaxedU64 | .lseAddRelaxedU64 | .lseAddAcqU64
+  | .lseAddRelU64 | .lseAddAcqrelU64 | .lseClrAcqrelU64 | .lseSetAcqrelU64 | .lseEorAcqrelU64
+  | .lseSwpAcqrelU64 | .lseCasRelaxedU64 | .lseCasAcqU64 | .lseCasRelU64 | .lseCasAcqrelU64
+  | .specIndexMaskU64 | .mrsSysReg | .daifGet => T.key t == .int false .w64
+  | .atomicLoadU32 | .atomicXchgU32 | .atomicAddU32 | .atomicCasU32 | .wasmMemoryGrow | .wasmMemorySize
+  | .mmioReadU32 | .readOnceU32 | .ldarU32 | .atomicLoadRelaxedU32 | .lseAddRelaxedU32 | .lseSwpAcqrelU32
+  | .lseCasAcqrelU32 | .specIndexMaskU32 => T.key t == .int false .w32
+  | .wasmUnreachable | .libAbort | .libResume | .mmioWriteU8 | .mmioWriteU16 | .mmioWriteU32
+  | .mmioWriteU64 | .writeOnceU8 | .writeOnceU16 | .writeOnceU32 | .writeOnceU64 | .stlrU8 | .stlrU16
+  | .stlrU32 | .stlrU64 | .atomicStoreRelaxedU32 | .atomicStoreRelaxedU64 | .compilerFence | .dmbIsh
+  | .dmbIshld | .dmbIshst | .dmbOsh | .dmbOshld | .dmbOshst | .dmbSy | .dsbIsh | .dsbIshld | .dsbIshst
+  | .dsbOsh | .dsbOshld | .dsbOshst | .dsbSy | .isb | .csdb | .sb | .ssbb | .pssbb | .clrbhb | .msrSysReg
+  | .daifSetMask | .daifClrMask | .setPanVal | .setSpselVal | .tlbiVmalle1 | .tlbiVmalle1is | .tlbiVae1
+  | .tlbiVae1is | .tlbiVale1 | .tlbiVale1is | .tlbiVaae1is | .tlbiAside1 | .tlbiAside1is | .dcCvac
+  | .dcCvau | .dcCivac | .dcIvac | .dcZva | .icIvau | .icIallu | .icIalluis | .eretTrap | .svcImm
+  | .hvcImm | .smcImm | .brkImm | .wfi | .wfe | .sev | .sevl | .yieldHint => false
   | .cpuid => match T.key t with | .tuple us => us.length == 4 && us.all (T.key · == .int false .w32) | _ => false
   | _ => T.key t == .int false .size
 

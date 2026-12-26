@@ -9,6 +9,7 @@ structure Base where
   u64 : Option Ty
   i64 : Option Ty
   u32 : Option Ty
+  u16 : Option Ty
   u8 : Option Ty
   f16 : Option Ty
   bf16 : Option Ty
@@ -17,7 +18,7 @@ structure Base where
   strRef : Option Ty
 
 def Base.keys : List Key :=
-  [.bool, .int false .size, .int false .w64, .int true .w64, .int false .w32, .int false .w8, .float .f16, .float .bf16,
+  [.bool, .int false .size, .int false .w64, .int true .w64, .int false .w32, .int false .w16, .int false .w8, .float .f16, .float .bf16,
    .float .f32, .float .f64, .str]
 
 structure Look where
@@ -35,8 +36,11 @@ def Base.float (B : Base) : FltW → Option Ty
 def Base.abi (B : Base) : Abi → Option Ty
   | .usize => B.usize
   | .u8 => B.u8
+  | .u16 => B.u16
   | .u32 => B.u32
   | .u64 => B.u64
+  | .constPtrU8 | .constPtrU16 | .constPtrU32 | .constPtrU64
+  | .mutPtrU8 | .mutPtrU16 | .mutPtrU32 | .mutPtrU64 => none
 
 def Look.def? (L : Look) : Opnd → Option Ty
   | .val v => L.vals.getD v none

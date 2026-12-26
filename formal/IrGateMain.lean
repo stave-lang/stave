@@ -166,6 +166,16 @@ def plantedIn (dir : String) : IO UInt32 := do
   IO.println s!"{n} planted faults refused, {w} on wasm32, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {bad} faults of the gate"
   return if bad == 0 && n > 0 && w > n && ill > 0 then 0 else 1
 
+def plantedOne (stageName dir : String) : IO UInt32 := do
+  let some s := stages.find? (·.name == stageName) | do IO.eprintln s!"irproof: no stage {stageName}"; return 2
+  let v := planted s (← texts [dir ++ "/in.ir", dir ++ "/out.ir"]) (← IO.FS.readFile (dir ++ "/list.txt")) []
+  for l in v.lines do IO.println s!"  {l}"
+  for l in v.opens do IO.println s!"open: {l}"
+  for l in v.faults do IO.println s!"FAULT: {l}"
+  let k := (v.lines.filter fun l => (l.splitOn ": refused, ").length > 1).length
+  IO.println s!"{k} planted faults refused, {v.opens.length} twins without a fault still refused, {v.faults.length} faults of the gate"
+  return if v.faults.isEmpty && k > 0 then 0 else 1
+
 def spoil (a : Asked) (step : Nat) (name : String) (files : List String) : IO UInt32 := do
   let some s := stages.find? (·.name == name) | do IO.eprintln s!"irproof: no stage {name}"; return 2
   match Read.texts (← texts files) with
@@ -208,6 +218,7 @@ irproof opt [--name ROOT] IR INLINE CLEAN OPT
 irproof STEP[,STEP..] [--name ROOT] TEXT TEXT..
 irproof apart [--name ROOT] TEXT TEXT
 irproof planted DIR
+irproof planted-one STAGE DIR
 irproof spoil [--quiet] [--part K N] [--only PREFIX] STEP STAGE IN OUT
 irproof counts [--name ROOT] [--only PREFIX] TEXT.."
 
@@ -216,6 +227,7 @@ def main (args : List String) : IO UInt32 := do
   | .error m => IO.eprintln s!"irproof: {m}"; return 2
   | .ok a => match a.args with
     | ["planted", dir] => plantedIn dir
+    | ["planted-one", stageName, dir] => plantedOne stageName dir
     | "spoil" :: step :: s :: files => match step.toNat? with
       | some n => spoil a (max 1 n) s files
       | none => IO.eprintln usage; return 2
