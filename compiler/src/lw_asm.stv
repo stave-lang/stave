@@ -1016,9 +1016,6 @@ pub fn root_dir(fl: &files.FileList) -> string.String {
     return text.string_of(root.as_slice());
 }
 
-// The name of each file in the site table: `<package>/<path in package>` for a built-in
-// package's file, so a binary does not depend on where the library is installed; else its
-// path as diagnostics show it (from the root package's directory).
 pub fn file_names(fl: &files.FileList) -> ragged.Ragged<u8> {
     let n = fl.abs_path.len();
     let rs = root_dir(fl);
@@ -1037,7 +1034,7 @@ pub fn file_names(fl: &files.FileList) -> ragged.Ragged<u8> {
             }
             out.end_row();
         } else {
-            let d = paths.display(rs.as_str(), fl.abs_path.get_ref(f).as_str());
+            let d = paths.from_dir(rs.as_str(), fl.abs_path.get_ref(f).as_str());
             out.push_row(d.as_bytes());
         }
     }

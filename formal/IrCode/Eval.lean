@@ -1,5 +1,4 @@
 import IrCode.Words
-import IrCode.Wcheck
 import Lean
 set_option autoImplicit false
 

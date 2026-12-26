@@ -110,6 +110,37 @@ pub fn display(root: &str, p: &str) -> string.String {
     return np;
 }
 
+pub fn from_dir(dir: &str, p: &str) -> string.String {
+    let nd = normalize(dir);
+    let np = normalize(p);
+    let d = nd.as_bytes();
+    let b = np.as_bytes();
+    if d.len() == 0 || b.len() == 0 || (d[0] == SLASH) != (b[0] == SLASH) { return np; }
+    let dc = components(d);
+    let bc = components(b);
+    let mut same: usize = 0;
+    while same < dc.len() && same < bc.len() {
+        let (ds, de) = *dc.get_ref(same);
+        let (bs, be) = *bc.get_ref(same);
+        if !d[ds..de].eq(&b[bs..be]) { break; }
+        same = same + 1;
+    }
+    let mut out = vec.Vec::<u8>.new();
+    for k in same..dc.len() {
+        let (s, e) = *dc.get_ref(k);
+        if is_dotdot(&d[s..e]) { return np; }
+        if out.len() > 0 { out.push(SLASH); }
+        out.push(DOT);
+        out.push(DOT);
+    }
+    for k in same..bc.len() {
+        let (s, e) = *bc.get_ref(k);
+        if out.len() > 0 { out.push(SLASH); }
+        out.extend_from_slice(&b[s..e]);
+    }
+    return text.string_of(out.as_slice());
+}
+
 // Everything before the last component (empty for a single relative component).
 pub fn parent_bytes(b: &[u8]) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();

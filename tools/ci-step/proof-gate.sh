@@ -632,6 +632,15 @@ own_code() {
     head -10 "$OUT/own/compare.txt"
     found own "the functions of the compiler that have a theorem" "they are not the ones in its text any more: the theorems are about older code"
   fi
+  if "$BIN/ircode" --module one "$OUT/own/ir.txt" ir.wcheck.w_lt > "$OUT/own/one.txt" 2>&1 &&
+    "$BIN/ircode" --module two "$OUT/own/ir.txt" ir.wcheck.w_lt ir.wcheck.w_fits > "$OUT/own/two.txt" 2>&1 &&
+    { echo "import IrCode.Text"; grep -hv '^import ' "$OUT/own/one.txt" "$OUT/own/two.txt"; } > "$OUT/own/Both.lean" &&
+    (cd "$ROOT/formal" && lake env lean "$OUT/own/Both.lean") > "$OUT/own/both.txt" 2>&1; then
+    say "two extracts under two names stand in one Lean file"
+  else
+    tail -5 "$OUT/own/both.txt"
+    found own "two extracts of the compiler's text" "Lean does not take them together under two names"
+  fi
   if python3 "$ROOT/formal/scripts/ircode/same.py" "$OUT/own/ir.txt" "$tracked" > "$OUT/own/same.txt" 2>&1; then
     say "a second reader of both texts agrees: $(tail -1 "$OUT/own/same.txt")"
   else

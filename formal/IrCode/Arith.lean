@@ -1,4 +1,5 @@
 import IrCode.Eval
+import IrCode.Wcheck
 set_option autoImplicit false
 
 namespace Ir.Code
