@@ -3,7 +3,11 @@ set_option autoImplicit false
 
 namespace Ir
 
-inductive Read.Abi | usize | u8 | u32 | u64 deriving DecidableEq, Repr
+inductive Read.Abi
+  | usize | u8 | u16 | u32 | u64
+  | constPtrU8 | constPtrU16 | constPtrU32 | constPtrU64
+  | mutPtrU8 | mutPtrU16 | mutPtrU32 | mutPtrU64
+deriving DecidableEq, Repr
 
 def Arith.words : List Arith :=
   [.add, .sub, .mul, .div, .rem, .neg, .shl, .shr]
@@ -269,9 +273,21 @@ def Sys.words : List Sys :=
   [.syscall0, .syscall1, .syscall2, .syscall3, .syscall4, .syscall5, .syscall6, .ccall0, .ccall1, .ccall2,
    .ccall3, .ccall4, .ccall5, .ccall6, .ccall7, .ccall8, .ccall9, .ccall10, .ccall11, .ccall12, .cpuid,
    .xgetbv, .dlError, .dlOpen, .dlSym, .linkDynamic, .cpuBaseline, .threadClone, .atomicLoadU32,
-   .atomicLoadU64, .atomicXchgU32, .atomicXchgU64, .atomicAddU32, .atomicAddU64, .atomicCasU32, .atomicCasU64,
-   .wasmHeapBase, .wasmMemoryGrow, .wasmMemorySize, .wasmUnreachable,
-   .libAbort, .libRegion, .libRelocated, .libResume, .callOnHost]
+   .atomicLoadU64, .atomicXchgU32, .atomicXchgU64, .atomicAddU32, .atomicAddU64, .atomicCasU32,
+   .atomicCasU64, .wasmHeapBase, .wasmMemoryGrow, .wasmMemorySize, .wasmUnreachable, .libAbort, .libRegion,
+   .libRelocated, .libResume, .callOnHost, .mmioReadU8, .mmioReadU16, .mmioReadU32, .mmioReadU64,
+   .mmioWriteU8, .mmioWriteU16, .mmioWriteU32, .mmioWriteU64, .readOnceU8, .readOnceU16, .readOnceU32,
+   .readOnceU64, .writeOnceU8, .writeOnceU16, .writeOnceU32, .writeOnceU64, .ldarU8, .ldarU16, .ldarU32,
+   .ldarU64, .stlrU8, .stlrU16, .stlrU32, .stlrU64, .atomicLoadRelaxedU32, .atomicLoadRelaxedU64,
+   .atomicStoreRelaxedU32, .atomicStoreRelaxedU64, .lseAddRelaxedU32, .lseAddRelaxedU64, .lseAddAcqU64,
+   .lseAddRelU64, .lseAddAcqrelU64, .lseClrAcqrelU64, .lseSetAcqrelU64, .lseEorAcqrelU64, .lseSwpAcqrelU32,
+   .lseSwpAcqrelU64, .lseCasRelaxedU64, .lseCasAcqU64, .lseCasRelU64, .lseCasAcqrelU32, .lseCasAcqrelU64,
+   .compilerFence, .dmbIsh, .dmbIshld, .dmbIshst, .dmbOsh, .dmbOshld, .dmbOshst, .dmbSy, .dsbIsh, .dsbIshld,
+   .dsbIshst, .dsbOsh, .dsbOshld, .dsbOshst, .dsbSy, .isb, .csdb, .sb, .ssbb, .pssbb, .clrbhb,
+   .specIndexMaskU32, .specIndexMaskU64, .mrsSysReg, .msrSysReg, .daifGet, .daifSetMask, .daifClrMask,
+   .setPanVal, .setSpselVal, .tlbiVmalle1, .tlbiVmalle1is, .tlbiVae1, .tlbiVae1is, .tlbiVale1, .tlbiVale1is,
+   .tlbiVaae1is, .tlbiAside1, .tlbiAside1is, .dcCvac, .dcCvau, .dcCivac, .dcIvac, .dcZva, .icIvau, .icIallu,
+   .icIalluis, .eretTrap, .svcImm, .hvcImm, .smcImm, .brkImm, .wfi, .wfe, .sev, .sevl, .yieldHint, .xpaci]
 
 def Sys.word : Sys → String
   | .syscall0 => "intrinsic.syscall0"
@@ -319,6 +335,107 @@ def Sys.word : Sys → String
   | .libRelocated => "intrinsic.lib_relocated"
   | .libResume => "intrinsic.lib_resume"
   | .callOnHost => "intrinsic.call_on_host"
+  | .mmioReadU8 => "intrinsic.mmio_read_u8"
+  | .mmioReadU16 => "intrinsic.mmio_read_u16"
+  | .mmioReadU32 => "intrinsic.mmio_read_u32"
+  | .mmioReadU64 => "intrinsic.mmio_read_u64"
+  | .mmioWriteU8 => "intrinsic.mmio_write_u8"
+  | .mmioWriteU16 => "intrinsic.mmio_write_u16"
+  | .mmioWriteU32 => "intrinsic.mmio_write_u32"
+  | .mmioWriteU64 => "intrinsic.mmio_write_u64"
+  | .readOnceU8 => "intrinsic.read_once_u8"
+  | .readOnceU16 => "intrinsic.read_once_u16"
+  | .readOnceU32 => "intrinsic.read_once_u32"
+  | .readOnceU64 => "intrinsic.read_once_u64"
+  | .writeOnceU8 => "intrinsic.write_once_u8"
+  | .writeOnceU16 => "intrinsic.write_once_u16"
+  | .writeOnceU32 => "intrinsic.write_once_u32"
+  | .writeOnceU64 => "intrinsic.write_once_u64"
+  | .ldarU8 => "intrinsic.ldar_u8"
+  | .ldarU16 => "intrinsic.ldar_u16"
+  | .ldarU32 => "intrinsic.ldar_u32"
+  | .ldarU64 => "intrinsic.ldar_u64"
+  | .stlrU8 => "intrinsic.stlr_u8"
+  | .stlrU16 => "intrinsic.stlr_u16"
+  | .stlrU32 => "intrinsic.stlr_u32"
+  | .stlrU64 => "intrinsic.stlr_u64"
+  | .atomicLoadRelaxedU32 => "intrinsic.atomic_load_relaxed_u32"
+  | .atomicLoadRelaxedU64 => "intrinsic.atomic_load_relaxed_u64"
+  | .atomicStoreRelaxedU32 => "intrinsic.atomic_store_relaxed_u32"
+  | .atomicStoreRelaxedU64 => "intrinsic.atomic_store_relaxed_u64"
+  | .lseAddRelaxedU32 => "intrinsic.lse_add_relaxed_u32"
+  | .lseAddRelaxedU64 => "intrinsic.lse_add_relaxed_u64"
+  | .lseAddAcqU64 => "intrinsic.lse_add_acq_u64"
+  | .lseAddRelU64 => "intrinsic.lse_add_rel_u64"
+  | .lseAddAcqrelU64 => "intrinsic.lse_add_acqrel_u64"
+  | .lseClrAcqrelU64 => "intrinsic.lse_clr_acqrel_u64"
+  | .lseSetAcqrelU64 => "intrinsic.lse_set_acqrel_u64"
+  | .lseEorAcqrelU64 => "intrinsic.lse_eor_acqrel_u64"
+  | .lseSwpAcqrelU32 => "intrinsic.lse_swp_acqrel_u32"
+  | .lseSwpAcqrelU64 => "intrinsic.lse_swp_acqrel_u64"
+  | .lseCasRelaxedU64 => "intrinsic.lse_cas_relaxed_u64"
+  | .lseCasAcqU64 => "intrinsic.lse_cas_acq_u64"
+  | .lseCasRelU64 => "intrinsic.lse_cas_rel_u64"
+  | .lseCasAcqrelU32 => "intrinsic.lse_cas_acqrel_u32"
+  | .lseCasAcqrelU64 => "intrinsic.lse_cas_acqrel_u64"
+  | .compilerFence => "intrinsic.compiler_fence"
+  | .dmbIsh => "intrinsic.dmb_ish"
+  | .dmbIshld => "intrinsic.dmb_ishld"
+  | .dmbIshst => "intrinsic.dmb_ishst"
+  | .dmbOsh => "intrinsic.dmb_osh"
+  | .dmbOshld => "intrinsic.dmb_oshld"
+  | .dmbOshst => "intrinsic.dmb_oshst"
+  | .dmbSy => "intrinsic.dmb_sy"
+  | .dsbIsh => "intrinsic.dsb_ish"
+  | .dsbIshld => "intrinsic.dsb_ishld"
+  | .dsbIshst => "intrinsic.dsb_ishst"
+  | .dsbOsh => "intrinsic.dsb_osh"
+  | .dsbOshld => "intrinsic.dsb_oshld"
+  | .dsbOshst => "intrinsic.dsb_oshst"
+  | .dsbSy => "intrinsic.dsb_sy"
+  | .isb => "intrinsic.isb"
+  | .csdb => "intrinsic.csdb"
+  | .sb => "intrinsic.sb"
+  | .ssbb => "intrinsic.ssbb"
+  | .pssbb => "intrinsic.pssbb"
+  | .clrbhb => "intrinsic.clrbhb"
+  | .specIndexMaskU32 => "intrinsic.spec_index_mask_u32"
+  | .specIndexMaskU64 => "intrinsic.spec_index_mask_u64"
+  | .mrsSysReg => "intrinsic.mrs_sys_reg"
+  | .msrSysReg => "intrinsic.msr_sys_reg"
+  | .daifGet => "intrinsic.daif_get"
+  | .daifSetMask => "intrinsic.daif_set_mask"
+  | .daifClrMask => "intrinsic.daif_clr_mask"
+  | .setPanVal => "intrinsic.set_pan_val"
+  | .setSpselVal => "intrinsic.set_spsel_val"
+  | .tlbiVmalle1 => "intrinsic.tlbi_vmalle1"
+  | .tlbiVmalle1is => "intrinsic.tlbi_vmalle1is"
+  | .tlbiVae1 => "intrinsic.tlbi_vae1"
+  | .tlbiVae1is => "intrinsic.tlbi_vae1is"
+  | .tlbiVale1 => "intrinsic.tlbi_vale1"
+  | .tlbiVale1is => "intrinsic.tlbi_vale1is"
+  | .tlbiVaae1is => "intrinsic.tlbi_vaae1is"
+  | .tlbiAside1 => "intrinsic.tlbi_aside1"
+  | .tlbiAside1is => "intrinsic.tlbi_aside1is"
+  | .dcCvac => "intrinsic.dc_cvac"
+  | .dcCvau => "intrinsic.dc_cvau"
+  | .dcCivac => "intrinsic.dc_civac"
+  | .dcIvac => "intrinsic.dc_ivac"
+  | .dcZva => "intrinsic.dc_zva"
+  | .icIvau => "intrinsic.ic_ivau"
+  | .icIallu => "intrinsic.ic_iallu"
+  | .icIalluis => "intrinsic.ic_ialluis"
+  | .eretTrap => "intrinsic.eret_trap"
+  | .svcImm => "intrinsic.svc_imm"
+  | .hvcImm => "intrinsic.hvc_imm"
+  | .smcImm => "intrinsic.smc_imm"
+  | .brkImm => "intrinsic.brk_imm"
+  | .wfi => "intrinsic.wfi"
+  | .wfe => "intrinsic.wfe"
+  | .sev => "intrinsic.sev"
+  | .sevl => "intrinsic.sevl"
+  | .yieldHint => "intrinsic.yield_hint"
+  | .xpaci => "intrinsic.xpaci"
 
 def Sys.params : Sys → List Read.Abi
   | .syscall0 => [.usize]
@@ -362,8 +479,135 @@ def Sys.params : Sys → List Read.Abi
   | .libAbort | .libRegion | .libRelocated => []
   | .libResume => [.usize]
   | .callOnHost => List.replicate 6 .usize
+  | .mmioReadU8 => [.usize]
+  | .mmioReadU16 => [.usize]
+  | .mmioReadU32 => [.usize]
+  | .mmioReadU64 => [.usize]
+  | .mmioWriteU8 => [.usize, .u8]
+  | .mmioWriteU16 => [.usize, .u16]
+  | .mmioWriteU32 => [.usize, .u32]
+  | .mmioWriteU64 => [.usize, .u64]
+  | .readOnceU8 => [.constPtrU8]
+  | .readOnceU16 => [.constPtrU16]
+  | .readOnceU32 => [.constPtrU32]
+  | .readOnceU64 => [.constPtrU64]
+  | .writeOnceU8 => [.mutPtrU8, .u8]
+  | .writeOnceU16 => [.mutPtrU16, .u16]
+  | .writeOnceU32 => [.mutPtrU32, .u32]
+  | .writeOnceU64 => [.mutPtrU64, .u64]
+  | .ldarU8 => [.usize]
+  | .ldarU16 => [.usize]
+  | .ldarU32 => [.usize]
+  | .ldarU64 => [.usize]
+  | .stlrU8 => [.usize, .u8]
+  | .stlrU16 => [.usize, .u16]
+  | .stlrU32 => [.usize, .u32]
+  | .stlrU64 => [.usize, .u64]
+  | .atomicLoadRelaxedU32 => [.usize]
+  | .atomicLoadRelaxedU64 => [.usize]
+  | .atomicStoreRelaxedU32 => [.usize, .u32]
+  | .atomicStoreRelaxedU64 => [.usize, .u64]
+  | .lseAddRelaxedU32 => [.usize, .u32]
+  | .lseAddRelaxedU64 => [.usize, .u64]
+  | .lseAddAcqU64 => [.usize, .u64]
+  | .lseAddRelU64 => [.usize, .u64]
+  | .lseAddAcqrelU64 => [.usize, .u64]
+  | .lseClrAcqrelU64 => [.usize, .u64]
+  | .lseSetAcqrelU64 => [.usize, .u64]
+  | .lseEorAcqrelU64 => [.usize, .u64]
+  | .lseSwpAcqrelU32 => [.usize, .u32]
+  | .lseSwpAcqrelU64 => [.usize, .u64]
+  | .lseCasRelaxedU64 => [.usize, .u64, .u64]
+  | .lseCasAcqU64 => [.usize, .u64, .u64]
+  | .lseCasRelU64 => [.usize, .u64, .u64]
+  | .lseCasAcqrelU32 => [.usize, .u32, .u32]
+  | .lseCasAcqrelU64 => [.usize, .u64, .u64]
+  | .compilerFence => []
+  | .dmbIsh => []
+  | .dmbIshld => []
+  | .dmbIshst => []
+  | .dmbOsh => []
+  | .dmbOshld => []
+  | .dmbOshst => []
+  | .dmbSy => []
+  | .dsbIsh => []
+  | .dsbIshld => []
+  | .dsbIshst => []
+  | .dsbOsh => []
+  | .dsbOshld => []
+  | .dsbOshst => []
+  | .dsbSy => []
+  | .isb => []
+  | .csdb => []
+  | .sb => []
+  | .ssbb => []
+  | .pssbb => []
+  | .clrbhb => []
+  | .specIndexMaskU32 => [.u32, .u32]
+  | .specIndexMaskU64 => [.u64, .u64]
+  | .mrsSysReg => [.u32]
+  | .msrSysReg => [.u32, .u64]
+  | .daifGet => []
+  | .daifSetMask => [.u32]
+  | .daifClrMask => [.u32]
+  | .setPanVal => [.u32]
+  | .setSpselVal => [.u32]
+  | .tlbiVmalle1 => []
+  | .tlbiVmalle1is => []
+  | .tlbiVae1 => [.u64]
+  | .tlbiVae1is => [.u64]
+  | .tlbiVale1 => [.u64]
+  | .tlbiVale1is => [.u64]
+  | .tlbiVaae1is => [.u64]
+  | .tlbiAside1 => [.u64]
+  | .tlbiAside1is => [.u64]
+  | .dcCvac => [.usize]
+  | .dcCvau => [.usize]
+  | .dcCivac => [.usize]
+  | .dcIvac => [.usize]
+  | .dcZva => [.usize]
+  | .icIvau => [.usize]
+  | .icIallu => []
+  | .icIalluis => []
+  | .eretTrap => []
+  | .svcImm => [.u16]
+  | .hvcImm => [.u16]
+  | .smcImm => [.u16]
+  | .brkImm => [.u16]
+  | .wfi => []
+  | .wfe => []
+  | .sev => []
+  | .sevl => []
+  | .yieldHint => []
+  | .xpaci => [.usize]
 
-def Sys.answers : Sys → Bool | .wasmUnreachable | .libAbort | .libResume => false | _ => true
+def Sys.answers : Sys → Bool
+  | .wasmUnreachable | .libAbort | .libResume | .mmioWriteU8 | .mmioWriteU16 | .mmioWriteU32
+  | .mmioWriteU64 | .writeOnceU8 | .writeOnceU16 | .writeOnceU32 | .writeOnceU64 | .stlrU8 | .stlrU16
+  | .stlrU32 | .stlrU64 | .atomicStoreRelaxedU32 | .atomicStoreRelaxedU64 | .compilerFence | .dmbIsh
+  | .dmbIshld | .dmbIshst | .dmbOsh | .dmbOshld | .dmbOshst | .dmbSy | .dsbIsh | .dsbIshld | .dsbIshst
+  | .dsbOsh | .dsbOshld | .dsbOshst | .dsbSy | .isb | .csdb | .sb | .ssbb | .pssbb | .clrbhb | .msrSysReg
+  | .daifSetMask | .daifClrMask | .setPanVal | .setSpselVal | .tlbiVmalle1 | .tlbiVmalle1is | .tlbiVae1
+  | .tlbiVae1is | .tlbiVale1 | .tlbiVale1is | .tlbiVaae1is | .tlbiAside1 | .tlbiAside1is | .dcCvac
+  | .dcCvau | .dcCivac | .dcIvac | .dcZva | .icIvau | .icIallu | .icIalluis | .eretTrap | .svcImm
+  | .hvcImm | .smcImm | .brkImm | .wfi | .wfe | .sev | .sevl | .yieldHint => false
+  | .syscall0 | .syscall1 | .syscall2 | .syscall3 | .syscall4 | .syscall5 | .syscall6 | .ccall0 | .ccall1
+  | .ccall2 | .ccall3 | .ccall4 | .ccall5 | .ccall6 | .ccall7 | .ccall8 | .ccall9 | .ccall10 | .ccall11
+  | .ccall12 | .cpuid | .xgetbv | .dlError | .dlOpen | .dlSym | .linkDynamic | .cpuBaseline
+  | .threadClone | .atomicLoadU32 | .atomicLoadU64 | .atomicXchgU32 | .atomicXchgU64 | .atomicAddU32
+  | .atomicAddU64 | .atomicCasU32 | .atomicCasU64 | .wasmHeapBase | .wasmMemoryGrow | .wasmMemorySize
+  | .libRegion | .libRelocated | .callOnHost | .mmioReadU8 | .mmioReadU16 | .mmioReadU32 | .mmioReadU64
+  | .readOnceU8 | .readOnceU16 | .readOnceU32 | .readOnceU64 | .ldarU8 | .ldarU16 | .ldarU32 | .ldarU64
+  | .atomicLoadRelaxedU32 | .atomicLoadRelaxedU64 | .lseAddRelaxedU32 | .lseAddRelaxedU64 | .lseAddAcqU64
+  | .lseAddRelU64 | .lseAddAcqrelU64 | .lseClrAcqrelU64 | .lseSetAcqrelU64 | .lseEorAcqrelU64
+  | .lseSwpAcqrelU32 | .lseSwpAcqrelU64 | .lseCasRelaxedU64 | .lseCasAcqU64 | .lseCasRelU64
+  | .lseCasAcqrelU32 | .lseCasAcqrelU64 | .specIndexMaskU32 | .specIndexMaskU64 | .mrsSysReg | .daifGet
+  | .xpaci => true
+
+#guard Sys.words.length == 146
+#guard (Sys.words.filter Sys.isHal).length == 101
+#guard (Sys.words.filter fun o => o.isHal && o.answers).length == 34
+#guard (Sys.words.filter fun o => o.isHal && !o.answers).length == 67
 
 def Read.prefetches : List String :=
   ["mem.prefetch_read_l1", "mem.prefetch_read_l2", "mem.prefetch_read_l3", "mem.prefetch_read_nta",

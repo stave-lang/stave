@@ -161,7 +161,8 @@ def built (target : String) (op : Op) : Bool :=
   | .sys .cpuid | .sys .xgetbv | .sys .dlError | .sys .dlOpen | .sys .dlSym | .sys .libAbort | .sys .libRegion
   | .sys .libRelocated | .sys .libResume | .sys .callOnHost => target.startsWith "x86_64"
   | .setThreadBlock => target.startsWith "aarch64"
-  | .sys _ | .cpuInit | .callOnStack | .threadBlock => !wasm
+  | .sys o => if o.isHal then target.startsWith "aarch64" else !wasm
+  | .cpuInit | .callOnStack | .threadBlock => !wasm
   | .table t => !wasm || t == .site || t == .pc
   | _ => true
 

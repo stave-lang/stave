@@ -181,6 +181,9 @@ def Host.answer (h : Host) (o : Ask) (as : List Val) (m : Mem) : IO (Option Repl
     | .cpuid => return some ⟨(cpuLeaf h.avx (a 0).toNat (a 1).toNat).flatMap (bytes 4), [], []⟩
     | .xgetbv => return some ⟨bytes 8 7, [], []⟩
     | .linkDynamic | .dlError | .dlOpen | .dlSym => return some ⟨bytes 8 0, [], []⟩
-    | o => h.note.set s!"no answer for {repr o}"; return none
+    | .eretTrap | .brkImm => h.note.set s!"non-returning bare-metal HAL operation {repr o}"; return none
+    | o =>
+      if o.isHal then h.note.set s!"unsupported bare-metal HAL operation {repr o}"; return none
+      else h.note.set s!"no answer for {repr o}"; return none
 
 end Ir

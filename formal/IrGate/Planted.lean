@@ -44,6 +44,12 @@ def drives (F : Fixed) (M : Module) (R : Chooser) (watched : List (Word × Nat))
     | .next s => drives F M R watched n (k + 1) s ev
     | .noChoice => ⟨ev.reverse, "no choice", []⟩
     | .ask (.sys .wasmUnreachable) _ _ => ⟨ev.reverse, "does not return", left s.mem⟩
+    | .ask (.sys .eretTrap) as _ =>
+      let e := s!"{shownOp M (.sys .eretTrap)}({commas (as.map (valFace 4))})"
+      ⟨(e :: ev).reverse, "does not return", left s.mem⟩
+    | .ask (.sys .brkImm) as _ =>
+      let e := s!"{shownOp M (.sys .brkImm)}({commas (as.map (valFace 4))})"
+      ⟨(e :: ev).reverse, "does not return", left s.mem⟩
     | .ask o as next =>
       let a := ev.length + 1
       let e := s!"{shownOp M o}({commas (as.map (valFace 4))})"

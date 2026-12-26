@@ -385,7 +385,7 @@ def odd (a b : Array Nat) : Nat :=
   | none, none => 0
 
 def isCpu (t : String) : Bool :=
-  t.startsWith "x86_64-linux" || t.startsWith "aarch64-linux" || t == "wasm32" || t == "wasm32+simd128"
+  t.startsWith "x86_64-linux" || t.startsWith "aarch64-linux" || t == "aarch64-none" || t == "wasm32" || t == "wasm32+simd128"
 
 def top : P Top := do
   lit "stave.ir 4 "

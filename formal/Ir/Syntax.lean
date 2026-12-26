@@ -89,7 +89,47 @@ inductive Sys
   | atomicLoadU64 | atomicXchgU32 | atomicXchgU64 | atomicAddU32 | atomicAddU64 | atomicCasU32 | atomicCasU64
   | wasmHeapBase | wasmMemoryGrow | wasmMemorySize | wasmUnreachable
   | libAbort | libRegion | libRelocated | libResume | callOnHost
+  | mmioReadU8 | mmioReadU16 | mmioReadU32 | mmioReadU64 | mmioWriteU8 | mmioWriteU16
+  | mmioWriteU32 | mmioWriteU64 | readOnceU8 | readOnceU16 | readOnceU32 | readOnceU64
+  | writeOnceU8 | writeOnceU16 | writeOnceU32 | writeOnceU64 | ldarU8 | ldarU16
+  | ldarU32 | ldarU64 | stlrU8 | stlrU16 | stlrU32 | stlrU64
+  | atomicLoadRelaxedU32 | atomicLoadRelaxedU64 | atomicStoreRelaxedU32 | atomicStoreRelaxedU64 | lseAddRelaxedU32 | lseAddRelaxedU64
+  | lseAddAcqU64 | lseAddRelU64 | lseAddAcqrelU64 | lseClrAcqrelU64 | lseSetAcqrelU64 | lseEorAcqrelU64
+  | lseSwpAcqrelU32 | lseSwpAcqrelU64 | lseCasRelaxedU64 | lseCasAcqU64 | lseCasRelU64 | lseCasAcqrelU32
+  | lseCasAcqrelU64 | compilerFence | dmbIsh | dmbIshld | dmbIshst | dmbOsh
+  | dmbOshld | dmbOshst | dmbSy | dsbIsh | dsbIshld | dsbIshst
+  | dsbOsh | dsbOshld | dsbOshst | dsbSy | isb | csdb
+  | sb | ssbb | pssbb | clrbhb | specIndexMaskU32 | specIndexMaskU64
+  | mrsSysReg | msrSysReg | daifGet | daifSetMask | daifClrMask | setPanVal
+  | setSpselVal | tlbiVmalle1 | tlbiVmalle1is | tlbiVae1 | tlbiVae1is | tlbiVale1
+  | tlbiVale1is | tlbiVaae1is | tlbiAside1 | tlbiAside1is | dcCvac | dcCvau
+  | dcCivac | dcIvac | dcZva | icIvau | icIallu | icIalluis
+  | eretTrap | svcImm | hvcImm | smcImm | brkImm | wfi
+  | wfe | sev | sevl | yieldHint | xpaci
 deriving DecidableEq, Repr
+
+def Sys.isHal : Sys → Bool
+  | .mmioReadU8 | .mmioReadU16 | .mmioReadU32 | .mmioReadU64 | .mmioWriteU8 | .mmioWriteU16
+  | .mmioWriteU32 | .mmioWriteU64 | .readOnceU8 | .readOnceU16 | .readOnceU32 | .readOnceU64
+  | .writeOnceU8 | .writeOnceU16 | .writeOnceU32 | .writeOnceU64 | .ldarU8 | .ldarU16 | .ldarU32
+  | .ldarU64 | .stlrU8 | .stlrU16 | .stlrU32 | .stlrU64 | .atomicLoadRelaxedU32 | .atomicLoadRelaxedU64
+  | .atomicStoreRelaxedU32 | .atomicStoreRelaxedU64 | .lseAddRelaxedU32 | .lseAddRelaxedU64
+  | .lseAddAcqU64 | .lseAddRelU64 | .lseAddAcqrelU64 | .lseClrAcqrelU64 | .lseSetAcqrelU64
+  | .lseEorAcqrelU64 | .lseSwpAcqrelU32 | .lseSwpAcqrelU64 | .lseCasRelaxedU64 | .lseCasAcqU64
+  | .lseCasRelU64 | .lseCasAcqrelU32 | .lseCasAcqrelU64 | .compilerFence | .dmbIsh | .dmbIshld
+  | .dmbIshst | .dmbOsh | .dmbOshld | .dmbOshst | .dmbSy | .dsbIsh | .dsbIshld | .dsbIshst | .dsbOsh
+  | .dsbOshld | .dsbOshst | .dsbSy | .isb | .csdb | .sb | .ssbb | .pssbb | .clrbhb | .specIndexMaskU32
+  | .specIndexMaskU64 | .mrsSysReg | .msrSysReg | .daifGet | .daifSetMask | .daifClrMask | .setPanVal
+  | .setSpselVal | .tlbiVmalle1 | .tlbiVmalle1is | .tlbiVae1 | .tlbiVae1is | .tlbiVale1 | .tlbiVale1is
+  | .tlbiVaae1is | .tlbiAside1 | .tlbiAside1is | .dcCvac | .dcCvau | .dcCivac | .dcIvac | .dcZva
+  | .icIvau | .icIallu | .icIalluis | .eretTrap | .svcImm | .hvcImm | .smcImm | .brkImm | .wfi | .wfe
+  | .sev | .sevl | .yieldHint | .xpaci => true
+  | .syscall0 | .syscall1 | .syscall2 | .syscall3 | .syscall4 | .syscall5 | .syscall6 | .ccall0 | .ccall1
+  | .ccall2 | .ccall3 | .ccall4 | .ccall5 | .ccall6 | .ccall7 | .ccall8 | .ccall9 | .ccall10 | .ccall11
+  | .ccall12 | .cpuid | .xgetbv | .dlError | .dlOpen | .dlSym | .linkDynamic | .cpuBaseline
+  | .threadClone | .atomicLoadU32 | .atomicLoadU64 | .atomicXchgU32 | .atomicXchgU64 | .atomicAddU32
+  | .atomicAddU64 | .atomicCasU32 | .atomicCasU64 | .wasmHeapBase | .wasmMemoryGrow | .wasmMemorySize
+  | .wasmUnreachable | .libAbort | .libRegion | .libRelocated | .libResume | .callOnHost => false
 
 inductive Op
   | arith (o : Arith) | total (o : Total) | cast (c : Cast) | flt (o : FltOp) | lane (o : LaneOp)
