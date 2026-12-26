@@ -131,6 +131,7 @@ pub const D_IR: u32 = dump.D_IR;
 pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
+pub const D_MAP: u32 = dump.D_MAP;
 
 // `Cli.report`: the report a check that passes makes over the checked program
 pub const REPORT_NONE: u8 = 0;
@@ -326,6 +327,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
     let mut seen_dir = false;
     let mut seen_target = false;
     let mut seen_diag = false;
+    let mut seen_lib = false;
     let mut i: usize = 1;
     while i < args.len() {
         let a = opt_text(&args[i]);
@@ -403,6 +405,11 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             cli.pac_ret = true;
             continue;
         }
+        if text.eq_str(fb, "--lib") && cli.is_build {
+            if inline.is_some() { return Result.Err(string.String.from_str("--lib takes no value")); }
+            seen_lib = true;
+            continue;
+        }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stave {cmd}` does not take {flag}"); }
         let known = text.eq_str(fb, "--dump") || text.eq_str(fb, "--dump-dir") || text.eq_str(fb, "--target") || text.eq_str(fb, "-o") || text.eq_str(fb, "--diagnostics") || text.eq_str(fb, "--hal-package") || text.eq_str(fb, "--base-addr") || text.eq_str(fb, "--phys-addr") || text.eq_str(fb, "--object");
         if !known { return Result.Err(f"unknown or unsupported flag `{flag}`"); }
@@ -476,6 +483,12 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
         }
     }
     if cli.wants(D_OPT) && !cli.release { return Result.Err(string.String.from_str("--dump=opt needs --release")); }
+    if cli.wants(D_MAP) {
+        if !cli.is_build { return Result.Err(string.String.from_str("--dump=map is supported for `stave build` on AArch64 targets only")); }
+        if seen_lib { return Result.Err(string.String.from_str("--dump=map is not supported with --lib")); }
+        if !text.starts_with(cli.target.as_bytes(), mem.str_bytes("aarch64-")) { return Result.Err(string.String.from_str("--dump=map is supported for AArch64 targets only")); }
+    }
+    if seen_lib { return Result.Err(string.String.from_str("unknown or unsupported flag `--lib`")); }
     if cli.alloc_check && !text.eq_str(cli.target.as_bytes(), "gpu-sm86") { return Result.Err(string.String.from_str("--alloc-check needs --target gpu-sm86")); }
     return Result.Ok(cli);
 }
@@ -1148,6 +1161,7 @@ fn lower_and_emit(
     lir_out: &mut Option<vec.Vec<u8>>,
     ir_out: &mut Option<vec.Vec<u8>>,
     opt_out: &mut Option<vec.Vec<u8>>,
+    map_out: &mut Option<vec.Vec<u8>>,
     has_elf: &mut bool,
     elf_bytes: &mut vec.Vec<u8>,
     out_path: &mut string.String,
@@ -1343,6 +1357,7 @@ fn lower_and_emit(
                 image_only: cli.gpu_image_only,
                 names: cli.names,
                 bare: bare,
+                want_map: cli.wants(D_MAP),
             };
             let mark = ir_err.len();
             let built = if lib then ir_build.emit_lib(&mut module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
@@ -1350,6 +1365,7 @@ fn lower_and_emit(
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
+                    *map_out = mem.replace(&mut em.map_out, Option.None);
                     if em.has_fallbacks {
                         stats.add_timed_fallbacks(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64, em.fallbacks);
                     } else {
@@ -1848,6 +1864,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
     let mut ir_out: Option<vec.Vec<u8>> = Option.None;
     let mut opt_out: Option<vec.Vec<u8>> = Option.None;
+    let mut map_out: Option<vec.Vec<u8>> = Option.None;
     let mut effects_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
     // the stage a refusal of `lir_state` names (`fmt_cmd.final_below`)
@@ -2106,7 +2123,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -2144,7 +2161,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
-    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
+    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &map_out, &mut not_run, &mut err_buf) {
         return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);

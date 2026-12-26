@@ -46,7 +46,7 @@ fn compile_fn(m: &model.Module, f: u32, release: bool) -> (asm.FuncCode, analysi
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
     an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f as usize).unwrap();
-    let func.Compiled.{ code, stack: _ } = func.compile(m, &cx, f).unwrap();
+    let func.Compiled.{ code, stack: _, map_rec: _ } = func.compile(m, &cx, f).unwrap();
     return (code, an);
 }
 

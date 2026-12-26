@@ -1,0 +1,807 @@
+import asm;
+import profile;
+import ir.bytes;
+import obj.image;
+import obj.reloc;
+import std.vec;
+
+pub const NONE: u32 = profile.NONE;
+
+pub const PK_REG_X: u8 = 0;
+pub const PK_REG_SP: u8 = 1;
+pub const PK_REG_V: u8 = 2;
+pub const PK_SLOT_SP: u8 = 3;
+pub const PK_SLOT_FP: u8 = 4;
+pub const PK_CONST: u8 = 5;
+
+pub const PROBE_NONE: u8 = 0;
+pub const PROBE_UNROLL: u8 = 1;
+pub const PROBE_LOOP: u8 = 2;
+
+pub struct SavedInfo {
+    pub fp: bool,
+    pub reg: u8,
+    pub off: i64,
+}
+
+impl Copy for SavedInfo {}
+
+pub struct BlockInfo {
+    pub blk: u32,
+    pub pc: u32,
+    pub bypassed: bool,
+}
+
+impl Copy for BlockInfo {}
+
+pub struct EdgeInfo {
+    pub from_blk: u32,
+    pub to_blk: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for EdgeInfo {}
+
+pub struct InstSpan {
+    pub blk: u32,
+    pub ins: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for InstSpan {}
+
+pub struct ValLoc {
+    pub val: u32,
+    pub pkind: u8,
+    pub pnum: u8,
+    pub psize: u32,
+    pub pval: u64,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for ValLoc {}
+
+pub struct OpenSlot {
+    pub val: u32,
+    pub off: u64,
+    pub size: u32,
+    pub pc: u32,
+}
+
+impl Copy for OpenSlot {}
+
+pub struct TrapInfo {
+    pub branch_pc: u32,
+    pub stub_pc: u32,
+    pub kind: u8,
+    pub site: u32,
+    pub blk: u32,
+    pub ins: u32,
+}
+
+impl Copy for TrapInfo {}
+
+pub struct RelocInfo {
+    pub off: u32,
+    pub kind: u8,
+    pub sym: u32,
+    pub addend: i64,
+}
+
+impl Copy for RelocInfo {}
+
+pub struct FuncRec {
+    pub func: u32,
+    pub sym: u32,
+    pub code_len: u32,
+    pub entry_pc: u32,
+    pub frameless: bool,
+    pub has_alt_entry: bool,
+    pub alt_lo: u32,
+    pub alt_hi: u32,
+    pub frame_total: u32,
+    pub frame_locals: u32,
+    pub frame_below: u64,
+    pub fixed_probe_kind: u8,
+    pub fixed_pages: u64,
+    pub fixed_rest: u64,
+    pub fixed_lo: u32,
+    pub fixed_hi: u32,
+    pub has_reserve: bool,
+    pub reserve_slot: u64,
+    pub reserve_off: i64,
+    pub reserve_below: u64,
+    pub reserve_stride: u64,
+    pub reserve_lo: u32,
+    pub reserve_hi: u32,
+    pub epilogues: vec.Vec<u32>,
+    pub saved: vec.Vec<SavedInfo>,
+    pub blocks: vec.Vec<BlockInfo>,
+    pub edges: vec.Vec<EdgeInfo>,
+    pub insts: vec.Vec<InstSpan>,
+    pub locs: vec.Vec<ValLoc>,
+    pub traps: vec.Vec<TrapInfo>,
+    pub relocs: vec.Vec<RelocInfo>,
+    g_open_v: [u32; 32],
+    g_open_pc: [u32; 32],
+    f_open_v: [u32; 32],
+    f_open_pc: [u32; 32],
+    slot_open: vec.Vec<OpenSlot>,
+    defer_on: bool,
+    defer_fp: bool,
+    defer_v: u32,
+    defer_r: u8,
+}
+
+impl FuncRec {
+    pub fn empty() -> FuncRec {
+        return FuncRec.{
+            func: NONE,
+            sym: NONE,
+            code_len: 0,
+            entry_pc: 0,
+            frameless: false,
+            has_alt_entry: false,
+            alt_lo: 0,
+            alt_hi: 0,
+            frame_total: 0,
+            frame_locals: 0,
+            frame_below: 0,
+            fixed_probe_kind: PROBE_NONE,
+            fixed_pages: 0,
+            fixed_rest: 0,
+            fixed_lo: 0,
+            fixed_hi: 0,
+            has_reserve: false,
+            reserve_slot: 0,
+            reserve_off: 0,
+            reserve_below: 0,
+            reserve_stride: 0,
+            reserve_lo: 0,
+            reserve_hi: 0,
+            epilogues: vec.Vec::<u32>.new(),
+            saved: vec.Vec::<SavedInfo>.new(),
+            blocks: vec.Vec::<BlockInfo>.new(),
+            edges: vec.Vec::<EdgeInfo>.new(),
+            insts: vec.Vec::<InstSpan>.new(),
+            locs: vec.Vec::<ValLoc>.new(),
+            traps: vec.Vec::<TrapInfo>.new(),
+            relocs: vec.Vec::<RelocInfo>.new(),
+            g_open_v: [NONE; 32],
+            g_open_pc: [0u32; 32],
+            f_open_v: [NONE; 32],
+            f_open_pc: [0u32; 32],
+            slot_open: vec.Vec::<OpenSlot>.new(),
+            defer_on: false,
+            defer_fp: false,
+            defer_v: NONE,
+            defer_r: 0,
+        };
+    }
+
+    pub fn init_blocks(&mut self, nb: usize) {
+        self.blocks.clear();
+        self.blocks.reserve(nb);
+        for k in 0..nb {
+            self.blocks.push(BlockInfo.{ blk: k as% u32, pc: 0, bypassed: true });
+        }
+    }
+
+    pub fn set_block(&mut self, blk: usize, pc: u32) {
+        if blk < self.blocks.len() {
+            self.blocks.as_mut_slice()[blk] = BlockInfo.{ blk: blk as% u32, pc: pc, bypassed: false };
+        }
+    }
+
+    pub fn add_edge(&mut self, from_blk: u32, to_blk: u32, lo: u32, hi: u32) {
+        if hi > lo {
+            self.edges.push(EdgeInfo.{ from_blk: from_blk, to_blk: to_blk, lo: lo, hi: hi });
+        }
+    }
+
+    pub fn add_inst_span(&mut self, blk: u32, ins: u32, lo: u32, hi: u32) {
+        if hi > lo {
+            self.insts.push(InstSpan.{ blk: blk, ins: ins, lo: lo, hi: hi });
+        }
+    }
+
+    pub fn add_epilogue(&mut self, pc: u32) {
+        self.epilogues.push(pc);
+    }
+
+    pub fn add_saved(&mut self, fp: bool, reg: u8, off: i64) {
+        self.saved.push(SavedInfo.{ fp: fp, reg: reg, off: off });
+    }
+
+    pub fn set_fixed_probe(&mut self, is_loop: bool, pages: u64, rest: u64, lo: u32, hi: u32) {
+        self.fixed_probe_kind = if is_loop then PROBE_LOOP else PROBE_UNROLL;
+        self.fixed_pages = pages;
+        self.fixed_rest = rest;
+        self.fixed_lo = lo;
+        self.fixed_hi = hi;
+    }
+
+    pub fn set_reserve_probe(&mut self, off: i64, below: u64, stride: u64, lo: u32, hi: u32) {
+        self.has_reserve = true;
+        self.reserve_off = off;
+        self.reserve_slot = if off >= 0 then (off / 8) as% u64 else 0u64;
+        self.reserve_below = below;
+        self.reserve_stride = stride;
+        self.reserve_lo = lo;
+        self.reserve_hi = hi;
+    }
+
+    pub fn add_range(&mut self, val: u32, pkind: u8, pnum: u8, psize: u32, pval: u64, lo: u32, hi: u32) {
+        if hi > lo && val != NONE {
+            self.locs.push(ValLoc.{ val: val, pkind: pkind, pnum: pnum, psize: psize, pval: pval, lo: lo, hi: hi });
+        }
+    }
+
+    pub fn open_reg(&mut self, val: u32, fp: bool, reg: u8, pc: u32) {
+        if reg >= 32 || val == NONE { return; }
+        if self.defer_on && self.defer_fp == fp && self.defer_v == val {
+            self.defer_on = false;
+        }
+        let ri = reg as usize;
+        if fp {
+            let cur = self.f_open_v[ri];
+            if cur == val { return; }
+            if cur != NONE {
+                self.add_range(cur, PK_REG_V, reg, 0, 0, self.f_open_pc[ri], pc);
+            }
+            self.f_open_v[ri] = val;
+            self.f_open_pc[ri] = pc;
+        } else {
+            let cur = self.g_open_v[ri];
+            if cur == val { return; }
+            if cur != NONE {
+                self.add_range(cur, PK_REG_X, reg, 0, 0, self.g_open_pc[ri], pc);
+            }
+            self.g_open_v[ri] = val;
+            self.g_open_pc[ri] = pc;
+        }
+    }
+
+    pub fn open_reg_defer(&mut self, val: u32, fp: bool, reg: u8) {
+        if reg >= 32 || val == NONE { return; }
+        self.defer_on = true;
+        self.defer_fp = fp;
+        self.defer_v = val;
+        self.defer_r = reg;
+    }
+
+    pub fn commit_defer(&mut self, pc: u32) -> u32 {
+        if !self.defer_on { return NONE; }
+        let fp = self.defer_fp;
+        let v = self.defer_v;
+        let r = self.defer_r;
+        self.defer_on = false;
+        self.open_reg(v, fp, r, pc);
+        return v;
+    }
+
+    pub fn close_reg(&mut self, fp: bool, reg: u8, pc: u32) {
+        if reg >= 32 { return; }
+        if self.defer_on && self.defer_fp == fp && self.defer_r == reg {
+            self.defer_on = false;
+        }
+        let ri = reg as usize;
+        if fp {
+            let cur = self.f_open_v[ri];
+            if cur != NONE {
+                self.add_range(cur, PK_REG_V, reg, 0, 0, self.f_open_pc[ri], pc);
+                self.f_open_v[ri] = NONE;
+            }
+        } else {
+            let cur = self.g_open_v[ri];
+            if cur != NONE {
+                self.add_range(cur, PK_REG_X, reg, 0, 0, self.g_open_pc[ri], pc);
+                self.g_open_v[ri] = NONE;
+            }
+        }
+    }
+
+    pub fn close_val_reg(&mut self, val: u32, fp: bool, reg: u8, pc: u32) {
+        if reg >= 32 { return; }
+        if self.defer_on && self.defer_fp == fp && self.defer_r == reg && self.defer_v == val {
+            self.defer_on = false;
+        }
+        let ri = reg as usize;
+        if fp {
+            if self.f_open_v[ri] == val {
+                self.add_range(val, PK_REG_V, reg, 0, 0, self.f_open_pc[ri], pc);
+                self.f_open_v[ri] = NONE;
+            }
+        } else {
+            if self.g_open_v[ri] == val {
+                self.add_range(val, PK_REG_X, reg, 0, 0, self.g_open_pc[ri], pc);
+                self.g_open_v[ri] = NONE;
+            }
+        }
+    }
+
+    pub fn close_all_regs(&mut self, pc: u32) {
+        self.defer_on = false;
+        for r in 0..32usize {
+            let vg = self.g_open_v[r];
+            if vg != NONE {
+                self.add_range(vg, PK_REG_X, r as% u8, 0, 0, self.g_open_pc[r], pc);
+                self.g_open_v[r] = NONE;
+            }
+            let vf = self.f_open_v[r];
+            if vf != NONE {
+                self.add_range(vf, PK_REG_V, r as% u8, 0, 0, self.f_open_pc[r], pc);
+                self.f_open_v[r] = NONE;
+            }
+        }
+    }
+
+    pub fn open_slot_sp(&mut self, val: u32, off: i64, size: u32, pc: u32) {
+        if val == NONE || off < 0 || size == 0 { return; }
+        let o = off as% u64;
+        let end = o +| (size as u64);
+        let mut keep: usize = 0;
+        let n = self.slot_open.len();
+        let mut already = false;
+        for i in 0..n {
+            let e = self.slot_open.as_slice()[i];
+            if e.val == val && e.off == o && e.size == size {
+                already = true;
+                self.slot_open.as_mut_slice()[keep] = e;
+                keep = keep + 1;
+                continue;
+            }
+            let e_end = e.off +| (e.size as u64);
+            if e.off < end && o < e_end {
+                self.add_range(e.val, PK_SLOT_SP, 0, e.size, e.off, e.pc, pc);
+                continue;
+            }
+            self.slot_open.as_mut_slice()[keep] = e;
+            keep = keep + 1;
+        }
+        while self.slot_open.len() > keep {
+            let _ = self.slot_open.pop();
+        }
+        if !already {
+            self.slot_open.push(OpenSlot.{ val: val, off: o, size: size, pc: pc });
+        }
+    }
+
+    pub fn close_all_slots(&mut self, pc: u32) {
+        for i in 0..self.slot_open.len() {
+            let e = self.slot_open.as_slice()[i];
+            self.add_range(e.val, PK_SLOT_SP, 0, e.size, e.off, e.pc, pc);
+        }
+        self.slot_open.clear();
+    }
+
+    pub fn close_all(&mut self, pc: u32) {
+        self.close_all_regs(pc);
+        self.close_all_slots(pc);
+    }
+
+    fn find_inst(&self, pc: u32) -> (u32, u32) {
+        let xs = self.insts.as_slice();
+        let mut lo: usize = 0;
+        let mut hi = xs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let sp = xs[mid];
+            if pc < sp.lo {
+                hi = mid;
+            } else if pc >= sp.hi {
+                lo = mid + 1;
+            } else {
+                return (sp.blk, sp.ins);
+            }
+        }
+        return (NONE, NONE);
+    }
+
+    pub fn finalize(&mut self, func: u32, sym: u32, frame_total: u32, a: &asm.Asm, traps: &[TrapEntry], code_len: u32, relocs: &[asm.Reloc]) {
+        self.func = func;
+        self.sym = sym;
+        self.frame_total = frame_total;
+        self.code_len = code_len;
+        let nf = a.fixup_count();
+        for fi in 0..nf {
+            let (at, lid) = a.fixup_at(fi);
+            for ti in 0..traps.len() {
+                let tr = traps[ti];
+                if tr.label_id == lid {
+                    let stub_pc = match a.label_offset(asm.Label.from_raw(lid)) {
+                        Option.Some(off) => off,
+                        Option.None => 0u32,
+                    };
+                    let (blk, ins) = self.find_inst(at);
+                    self.traps.push(TrapInfo.{
+                        branch_pc: at,
+                        stub_pc: stub_pc,
+                        kind: tr.kind,
+                        site: tr.site,
+                        blk: blk,
+                        ins: ins,
+                    });
+                    break;
+                }
+            }
+        }
+        self.relocs.clear();
+        self.relocs.reserve(relocs.len());
+        for ri in 0..relocs.len() {
+            let rc = relocs[ri];
+            self.relocs.push(RelocInfo.{
+                off: rc.offset,
+                kind: rc.kind.obj_kind(),
+                sym: rc.sym,
+                addend: rc.addend,
+            });
+        }
+        sort_by(&mut self.epilogues, u32_le);
+        sort_by(&mut self.edges, edge_le);
+        sort_and_coalesce_locs(&mut self.locs);
+        sort_by(&mut self.traps, trap_le);
+        sort_by(&mut self.relocs, reloc_le);
+    }
+}
+
+pub struct TrapEntry {
+    pub label_id: u32,
+    pub kind: u8,
+    pub site: u32,
+}
+
+impl Copy for TrapEntry {}
+
+pub struct Map {
+    pub funcs: vec.Vec<FuncRec>,
+}
+
+impl Map {
+    pub fn new() -> Map {
+        return Map.{ funcs: vec.Vec::<FuncRec>.new() };
+    }
+
+    pub fn push(&mut self, fr: FuncRec) {
+        self.funcs.push(fr);
+    }
+
+    pub fn render(&self, target: &str, release: bool, img: &image.Image, text_addr: u64, stub_size: u64, sym_addr: &[u64], sym_stub: &[u64]) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.with_capacity(self.funcs.len() * 256 + 64);
+        bytes.push_str(&mut out, "stave.map 1\ntarget ");
+        bytes.push_str(&mut out, target);
+        bytes.push_str(&mut out, "\nmode ");
+        bytes.push_str(&mut out, if release then "release" else "debug");
+        bytes.push_str(&mut out, "\ntext_vaddr ");
+        push_hex(&mut out, text_addr);
+        out.push(10);
+        for k in 0..self.funcs.len() {
+            render_func(&mut out, &self.funcs.as_slice()[k], img, text_addr, stub_size, sym_addr, sym_stub);
+        }
+        return out;
+    }
+}
+
+fn push_hex(buf: &mut vec.Vec<u8>, v: u64) {
+    bytes.push_str(buf, "0x");
+    if v == 0 {
+        buf.push(48);
+        return;
+    }
+    let mut digits: usize = 16;
+    while digits > 1 && ((v >> (((digits - 1) * 4) as u64)) & 0xf) == 0 {
+        digits = digits - 1;
+    }
+    bytes.push_hex(buf, v, digits);
+}
+
+fn push_signed(buf: &mut vec.Vec<u8>, v: i64) {
+    if v >= 0 {
+        buf.push(43);
+        bytes.push_u64(buf, v as% u64);
+    } else {
+        buf.push(45);
+        bytes.push_u64(buf, 0u64 -% (v as% u64));
+    }
+}
+
+fn trap_kind_name(k: u8) -> &str {
+    if k == profile.PK_BOUNDS { return "bounds"; }
+    if k == profile.PK_OVERFLOW { return "overflow"; }
+    if k == profile.PK_DIV_BY_ZERO { return "div_by_zero"; }
+    if k == profile.PK_ASSERT { return "assert"; }
+    if k == profile.PK_OUT_OF_MEMORY { return "out_of_memory"; }
+    if k == profile.PK_STACK_OVERFLOW { return "stack_overflow"; }
+    if k == profile.PK_UNWRAP { return "unwrap"; }
+    if k == profile.PK_UNSUPPORTED_CPU { return "unsupported_cpu"; }
+    if k == profile.PK_DEADLOCK { return "deadlock"; }
+    if k == profile.PK_CONTRACT { return "contract"; }
+    return "unknown";
+}
+
+fn render_func(out: &mut vec.Vec<u8>, f: &FuncRec, img: &image.Image, text_addr: u64, stub_size: u64, sym_addr: &[u64], sym_stub: &[u64]) {
+    let si = f.sym as usize;
+    let vaddr = if si < sym_addr.len() then sym_addr[si] else 0u64;
+    let text_lo = if vaddr >= text_addr && text_addr != 0 then vaddr - text_addr else 0u64;
+    let text_hi = text_lo + (f.code_len as u64);
+    bytes.push_str(out, "fn @");
+    bytes.push_u32(out, f.func);
+    out.push(32);
+    if si < img.len() {
+        out.extend_from_slice(img.name(si));
+    } else {
+        bytes.push_str(out, "sym#");
+        bytes.push_u32(out, f.sym);
+    }
+    bytes.push_str(out, " text [");
+    push_hex(out, text_lo);
+    bytes.push_str(out, ", ");
+    push_hex(out, text_hi);
+    bytes.push_str(out, ") vaddr ");
+    push_hex(out, vaddr);
+    bytes.push_str(out, " size ");
+    bytes.push_u32(out, f.code_len);
+    bytes.push_str(out, " entry ");
+    push_hex(out, f.entry_pc as u64);
+    bytes.push_str(out, " frameless ");
+    out.push(if f.frameless then 49u8 else 48u8);
+    if stub_size != 0 && si < sym_stub.len() && sym_stub[si] >= text_addr {
+        bytes.push_str(out, " stub ");
+        push_hex(out, sym_stub[si] - text_addr);
+    }
+    if f.has_alt_entry {
+        bytes.push_str(out, " alt_entry [");
+        push_hex(out, f.alt_lo as u64);
+        bytes.push_str(out, ", ");
+        push_hex(out, f.alt_hi as u64);
+        out.push(41);
+    }
+    out.push(10);
+    bytes.push_str(out, "epilogue");
+    if f.epilogues.len() == 0 {
+        bytes.push_str(out, " none");
+    } else {
+        for k in 0..f.epilogues.len() {
+            out.push(32);
+            push_hex(out, f.epilogues.as_slice()[k] as u64);
+        }
+    }
+    out.push(10);
+    bytes.push_str(out, "frame ");
+    bytes.push_u32(out, f.frame_total);
+    bytes.push_str(out, " locals ");
+    bytes.push_u32(out, f.frame_locals);
+    bytes.push_str(out, " below ");
+    bytes.push_u64(out, f.frame_below);
+    out.push(10);
+    for k in 0..f.saved.len() {
+        let s = f.saved.as_slice()[k];
+        bytes.push_str(out, "saved ");
+        out.push(if s.fp then 100u8 else 120u8);
+        bytes.push_u32(out, s.reg as u32);
+        bytes.push_str(out, " [x29");
+        push_signed(out, s.off);
+        bytes.push_str(out, "]\n");
+    }
+    if f.fixed_probe_kind != PROBE_NONE {
+        bytes.push_str(out, if f.fixed_probe_kind == PROBE_LOOP then "probe fixed loop pages " else "probe fixed unroll pages ");
+        bytes.push_u64(out, f.fixed_pages);
+        bytes.push_str(out, " rest ");
+        bytes.push_u64(out, f.fixed_rest);
+        bytes.push_str(out, " pc [");
+        push_hex(out, f.fixed_lo as u64);
+        bytes.push_str(out, ", ");
+        push_hex(out, f.fixed_hi as u64);
+        bytes.push_str(out, ")\n");
+    }
+    if f.has_reserve {
+        bytes.push_str(out, "probe reserve slot ");
+        bytes.push_u64(out, f.reserve_slot);
+        bytes.push_str(out, " off ");
+        push_signed(out, f.reserve_off);
+        bytes.push_str(out, " below ");
+        bytes.push_u64(out, f.reserve_below);
+        bytes.push_str(out, " stride ");
+        bytes.push_u64(out, f.reserve_stride);
+        bytes.push_str(out, " pc [");
+        push_hex(out, f.reserve_lo as u64);
+        bytes.push_str(out, ", ");
+        push_hex(out, f.reserve_hi as u64);
+        bytes.push_str(out, ")\n");
+    }
+    for k in 0..f.blocks.len() {
+        let b = f.blocks.as_slice()[k];
+        bytes.push_str(out, "block b");
+        bytes.push_u32(out, b.blk);
+        out.push(32);
+        if b.bypassed {
+            bytes.push_str(out, "bypassed\n");
+        } else {
+            push_hex(out, b.pc as u64);
+            out.push(10);
+        }
+    }
+    for k in 0..f.edges.len() {
+        let e = f.edges.as_slice()[k];
+        bytes.push_str(out, "edge b");
+        bytes.push_u32(out, e.from_blk);
+        bytes.push_str(out, " -> b");
+        bytes.push_u32(out, e.to_blk);
+        bytes.push_str(out, " [");
+        push_hex(out, e.lo as u64);
+        bytes.push_str(out, ", ");
+        push_hex(out, e.hi as u64);
+        bytes.push_str(out, ")\n");
+    }
+    for k in 0..f.locs.len() {
+        let l = f.locs.as_slice()[k];
+        bytes.push_str(out, "loc %");
+        bytes.push_u32(out, l.val);
+        out.push(32);
+        if l.pkind == PK_REG_X {
+            bytes.push_str(out, "reg x");
+            bytes.push_u32(out, l.pnum as u32);
+        } else if l.pkind == PK_REG_SP {
+            bytes.push_str(out, "reg sp");
+        } else if l.pkind == PK_REG_V {
+            bytes.push_str(out, "reg v");
+            bytes.push_u32(out, l.pnum as u32);
+        } else if l.pkind == PK_SLOT_SP {
+            bytes.push_str(out, "slot [sp+");
+            bytes.push_u64(out, l.pval);
+            bytes.push_str(out, "] ");
+            bytes.push_u32(out, l.psize);
+        } else if l.pkind == PK_SLOT_FP {
+            bytes.push_str(out, "slot [x29");
+            push_signed(out, l.pval as% i64);
+            bytes.push_str(out, "] ");
+            bytes.push_u32(out, l.psize);
+        } else {
+            bytes.push_str(out, "const ");
+            push_hex(out, l.pval);
+        }
+        bytes.push_str(out, " [");
+        push_hex(out, l.lo as u64);
+        bytes.push_str(out, ", ");
+        push_hex(out, l.hi as u64);
+        bytes.push_str(out, ")\n");
+    }
+    for k in 0..f.traps.len() {
+        let t = f.traps.as_slice()[k];
+        bytes.push_str(out, "trap ");
+        push_hex(out, t.branch_pc as u64);
+        bytes.push_str(out, " -> ");
+        push_hex(out, t.stub_pc as u64);
+        out.push(32);
+        bytes.push_str(out, trap_kind_name(t.kind));
+        bytes.push_str(out, " site ");
+        bytes.push_u32(out, t.site);
+        out.push(32);
+        if t.blk == NONE {
+            out.push(45);
+        } else {
+            out.push(98);
+            bytes.push_u32(out, t.blk);
+            bytes.push_str(out, " i");
+            bytes.push_u32(out, t.ins);
+        }
+        out.push(10);
+    }
+    for k in 0..f.relocs.len() {
+        let r = f.relocs.as_slice()[k];
+        bytes.push_str(out, "reloc ");
+        push_hex(out, r.off as u64);
+        out.push(32);
+        out.extend_from_slice(reloc.name(r.kind));
+        out.push(32);
+        let rs = r.sym as usize;
+        if rs < img.len() {
+            out.extend_from_slice(img.name(rs));
+        } else {
+            bytes.push_str(out, "sym#");
+            bytes.push_u32(out, r.sym);
+        }
+        out.push(32);
+        push_signed(out, r.addend);
+        out.push(10);
+    }
+}
+
+fn sort_by<T: Copy>(xs: &mut vec.Vec<T>, le: fn(T, T) -> bool) {
+    let n = xs.len();
+    if n < 2 { return; }
+    let mut tmp = vec.Vec::<T>.with_capacity(n);
+    for i in 0..n { tmp.push(xs.as_slice()[i]); }
+    let mut w: usize = 1;
+    while w < n {
+        let mut lo: usize = 0;
+        while lo < n {
+            let mid = if lo + w < n then lo + w else n;
+            let hi = if lo + 2 * w < n then lo + 2 * w else n;
+            let mut i = lo;
+            let mut j = mid;
+            let mut k = lo;
+            while k < hi {
+                if i < mid && (j >= hi || le(xs.as_slice()[i], xs.as_slice()[j])) {
+                    tmp.as_mut_slice()[k] = xs.as_slice()[i];
+                    i = i + 1;
+                } else {
+                    tmp.as_mut_slice()[k] = xs.as_slice()[j];
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        let s = xs.as_mut_slice();
+        let t = tmp.as_slice();
+        for i in 0..n { s[i] = t[i]; }
+        w = w * 2;
+    }
+}
+
+fn u32_le(a: u32, b: u32) -> bool {
+    return a <= b;
+}
+
+fn edge_le(a: EdgeInfo, b: EdgeInfo) -> bool {
+    if a.lo != b.lo { return a.lo < b.lo; }
+    if a.hi != b.hi { return a.hi < b.hi; }
+    if a.from_blk != b.from_blk { return a.from_blk < b.from_blk; }
+    return a.to_blk <= b.to_blk;
+}
+
+fn same_place(a: ValLoc, b: ValLoc) -> bool {
+    return a.val == b.val && a.pkind == b.pkind && a.pnum == b.pnum && a.psize == b.psize && a.pval == b.pval;
+}
+
+fn loc_le(a: ValLoc, b: ValLoc) -> bool {
+    if a.val != b.val { return a.val < b.val; }
+    if a.pkind != b.pkind { return a.pkind < b.pkind; }
+    if a.pnum != b.pnum { return a.pnum < b.pnum; }
+    if a.psize != b.psize { return a.psize < b.psize; }
+    if a.pval != b.pval { return a.pval < b.pval; }
+    if a.lo != b.lo { return a.lo < b.lo; }
+    return a.hi <= b.hi;
+}
+
+fn sort_and_coalesce_locs(xs: &mut vec.Vec<ValLoc>) {
+    if xs.len() == 0 { return; }
+    sort_by(xs, loc_le);
+    let mut keep: usize = 0;
+    for i in 0..xs.len() {
+        let cur = xs.as_slice()[i];
+        if cur.hi <= cur.lo { continue; }
+        if keep > 0 {
+            let prev = xs.as_slice()[keep - 1];
+            if same_place(prev, cur) && cur.lo <= prev.hi {
+                if cur.hi > prev.hi {
+                    xs.as_mut_slice()[keep - 1].hi = cur.hi;
+                }
+                continue;
+            }
+        }
+        xs.as_mut_slice()[keep] = cur;
+        keep = keep + 1;
+    }
+    while xs.len() > keep {
+        let _ = xs.pop();
+    }
+}
+
+fn trap_le(a: TrapInfo, b: TrapInfo) -> bool {
+    if a.branch_pc != b.branch_pc { return a.branch_pc < b.branch_pc; }
+    if a.stub_pc != b.stub_pc { return a.stub_pc < b.stub_pc; }
+    if a.kind != b.kind { return a.kind < b.kind; }
+    return a.site <= b.site;
+}
+
+fn reloc_le(a: RelocInfo, b: RelocInfo) -> bool {
+    if a.off != b.off { return a.off < b.off; }
+    if a.kind != b.kind { return a.kind < b.kind; }
+    if a.sym != b.sym { return a.sym < b.sym; }
+    return a.addend <= b.addend;
+}

@@ -47,6 +47,7 @@ import std.time;
 import std.vec;
 import ptx.callgraph as ptx_callgraph;
 import ptx.module as ptx_module;
+import a64.map as a64_map;
 import wasm.module as wasm_module;
 import wasm.simd as wasm_simd;
 import x64.cg;
@@ -602,6 +603,7 @@ pub struct Emit {
     pub rep: Option<stack.Report>,
     pub graph: Option<stack.Graph>,
     pub exports: vec.Vec<ExportStack>,
+    pub map_out: Option<vec.Vec<u8>>,
 }
 
 pub struct ExportStack {
@@ -611,7 +613,7 @@ pub struct ExportStack {
 
 impl Emit {
     pub fn new() -> Emit {
-        return Emit.{ codegen_ns: 0, link_ns: 0, has_fallbacks: false, fallbacks: 0, rep: Option.None, graph: Option.None, exports: vec.Vec::<ExportStack>.new() };
+        return Emit.{ codegen_ns: 0, link_ns: 0, has_fallbacks: false, fallbacks: 0, rep: Option.None, graph: Option.None, exports: vec.Vec::<ExportStack>.new(), map_out: Option.None };
     }
 }
 
@@ -679,6 +681,7 @@ pub struct GpuBuildOpts {
     pub image_only: bool,
     pub names: bool,
     pub bare: BareMetalOpts,
+    pub want_map: bool,
 }
 
 impl GpuBuildOpts {
@@ -693,6 +696,7 @@ impl GpuBuildOpts {
             image_only: false,
             names: false,
             bare: BareMetalOpts.default(),
+            want_map: false,
         };
     }
 }
@@ -901,8 +905,25 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     if bytes.is_gpu_target(rm.target) {
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
-    let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, err, out)?;
+    let mut map_data: Option<a64_map.Map> = if gpu_opts.want_map then Option.Some(a64_map.Map.new()) else Option.None;
+    let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut map_data, err, out)?;
     let t_emitted = t_start + out.codegen_ns;
+    match map_data {
+        Option.Some(mp) => {
+            match elf.link_with_layout(&img) {
+                Result.Ok((b, lay)) => {
+                    let mut tn = vec.Vec::<u8>.new();
+                    bytes.push_target(&mut tn, rm.target);
+                    let tname = text.string_of(tn.as_slice());
+                    out.map_out = Option.Some(mp.render(tname.as_str(), release, &img, lay.text_addr, lay.stub_size, lay.sym_addr.as_slice(), lay.sym_stub.as_slice()));
+                    out.link_ns = time.now_ns() - t_emitted;
+                    return Result.Ok(b);
+                }
+                Result.Err(msg) => { return Result.Err(link_failed(msg.as_slice(), err)); }
+            }
+        }
+        Option.None => {}
+    }
     match elf.link(&img) {
         Result.Ok(b) => {
             out.link_ns = time.now_ns() - t_emitted;
@@ -924,7 +945,7 @@ fn native_machine(target: u32, err: &mut vec.Vec<u8>) -> Result<u8, i32> {
     }
 }
 
-fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &BareMetalOpts, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
+fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &BareMetalOpts, t_start: u64, map_data: &mut Option<a64_map.Map>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
     let mach = native_machine(rm.target, err)?;
     let mut opts = if release then image.Options.release(mach) else image.Options.debug(mach);
     if bytes.is_none_target(rm.target) {
@@ -937,7 +958,11 @@ fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &Ba
     }
     let mut img = image.Image.new(mach, opts);
     let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
-    let (made, graph) = native.emit_with_bare(rm, release, bare.no_fp, bare.bti, bare.pac_ret, features.baseline(rm.target), &mut img);
+    let map_ref = match map_data {
+        Option.Some(mp) => Option.Some(mp),
+        Option.None => Option.None,
+    };
+    let (made, graph) = native.emit_with_bare_map(rm, release, bare.no_fp, bare.bti, bare.pac_ret, features.baseline(rm.target), &mut img, map_ref);
     match &made {
         Result.Ok(_) => {}
         Result.Err(f) => { return Result.Err(refused(f, "codegen", err)); }
@@ -1111,7 +1136,8 @@ pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32)
     let release = rm.mode == model.MODE_RELEASE;
     let ret = rm.fn_ret.as_slice()[main as usize];
     let empty_bare = BareMetalOpts.default();
-    match emit_native(&*rm, gpu, release, &empty_bare, time.now_ns(), &mut err, &mut out) {
+    let mut no_map: Option<a64_map.Map> = Option.None;
+    match emit_native(&*rm, gpu, release, &empty_bare, time.now_ns(), &mut no_map, &mut err, &mut out) {
         Result.Ok((img, syms)) => {
             let id = img.lookup(mem.str_bytes(stubs.MAIN));
             if id == image.NONE { return Option.None; }

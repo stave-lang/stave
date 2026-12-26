@@ -68,6 +68,7 @@ pub const D_IR: u32 = 4096;
 pub const D_OPT: u32 = 8192;
 pub const D_DIAGS: u32 = 16384;
 pub const D_STATS: u32 = 32768;
+pub const D_MAP: u32 = 65536;
 
 pub fn tokens(lx: &lex.Lexer, t: &lex.Tokens) -> vec.Vec<u8> {
     let mut buf = vec.Vec::<u8>.with_capacity(t.kind.len() * 12);
@@ -778,6 +779,7 @@ pub fn dump_bit(st: &[u8]) -> Result<u32, string.String> {
     if text.eq_str(st, "opt") { return Result.Ok(D_OPT); }
     if text.eq_str(st, "diags") { return Result.Ok(D_DIAGS); }
     if text.eq_str(st, "stats") { return Result.Ok(D_STATS); }
+    if text.eq_str(st, "map") { return Result.Ok(D_MAP); }
     let s = text.string_of(st);
     return Result.Err(f"dump `{s}` is not implemented");
 }
@@ -855,6 +857,7 @@ pub fn write_dir(
     opt_out: &Option<vec.Vec<u8>>,
     diags_dump: &Option<vec.Vec<u8>>,
     stats_dump: &Option<vec.Vec<u8>>,
+    map_out: &Option<vec.Vec<u8>>,
     not_run: &mut string.String,
     err: &mut vec.Vec<u8>,
 ) -> bool {
@@ -895,5 +898,6 @@ pub fn write_dir(
     if !put_stage(dir, "ir", (mask & D_IR) != 0, no_ir, ir_out, not_run, err) { return false; }
     if !put_stage(dir, "opt", (mask & D_OPT) != 0, no_ir, opt_out, not_run, err) { return false; }
     if !put_stage(dir, "diags", (mask & D_DIAGS) != 0, false, diags_dump, not_run, err) { return false; }
-    return put_stage(dir, "stats", (mask & D_STATS) != 0, false, stats_dump, not_run, err);
+    if !put_stage(dir, "stats", (mask & D_STATS) != 0, false, stats_dump, not_run, err) { return false; }
+    return put_stage(dir, "map", (mask & D_MAP) != 0, no_ir, map_out, not_run, err);
 }

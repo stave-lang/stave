@@ -470,6 +470,15 @@ impl Asm {
         return self.lines.as_slice();
     }
 
+    pub fn fixup_count(&self) -> usize {
+        return self.fixups.len();
+    }
+
+    pub fn fixup_at(&self, i: usize) -> (u32, u32) {
+        let f = self.fixups.as_slice()[i];
+        return (f.at, f.label.id);
+    }
+
     // Emits one 32-bit instruction word in little-endian byte order.
     pub fn word(&mut self, w: u32) {
         self.buf.push(w as% u8);

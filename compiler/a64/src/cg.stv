@@ -6,6 +6,7 @@ import analysis;
 import asm;
 import enc;
 import inst;
+import map;
 import profile;
 import roles;
 import be.blocks;
@@ -569,6 +570,8 @@ pub view struct Cg {
     pub home_miss: cell.Cell<bool>,
     pub force_frame: bool,
     pub frameless: bool,
+    pub map_on: bool,
+    pub map_rec: map.FuncRec,
 }
 
 fn bad_v_use(v: u32, k: analysis.Vk, msg_tail: &str) -> Fault {
@@ -669,6 +672,8 @@ impl Cg {
             home_miss: cell.Cell::<bool>.new(false),
             force_frame: false,
             frameless: false,
+            map_on: false,
+            map_rec: map.FuncRec.empty(),
         };
     }
 
@@ -779,6 +784,28 @@ impl Cg {
 
     pub fn vregs(&self) -> bool {
         return self.cx.release;
+    }
+
+    pub fn slot_bytes(&self, v: u32) -> u32 {
+        match self.vkind(v) {
+            analysis.Vk.Gpr(_) => { return 8u32; }
+            analysis.Vk.Fpr(s) => {
+                return match s {
+                    abi.Sc.F32 => 4u32,
+                    _ => 8u32,
+                };
+            }
+            analysis.Vk.Mem(t) => { return t.size(); }
+            analysis.Vk.Slot => {
+                let tid = self.val_tid(v);
+                if tid == NONE || (tid as usize) >= self.m.types.len() { return 0u32; }
+                let (ok_p, pt) = abi.pointee(self.m, tid);
+                if !ok_p { return 0u32; }
+                let (ok_l, sz, _, _) = abi.lay_of(&self.cx.layouts, pt);
+                return if ok_l then sz as% u32 else 0u32;
+            }
+            _ => { return 0u32; }
+        }
     }
 
     pub fn is_vec(&self, v: u32) -> bool {
@@ -1315,10 +1342,11 @@ impl Cg {
             return Result.Ok(());
         }
         let off = self.home(v);
-        if fp {
-            return self.stf(Cg.fp_home_size(self.vkind(v)), vr(r), SP, off);
+        let res = if fp then self.stf(Cg.fp_home_size(self.vkind(v)), vr(r), SP, off) else self.st(inst.MemSize.X, xr(r), SP, off);
+        if self.map_on && res.is_ok() {
+            self.map_rec.open_slot_sp(v, off, self.slot_bytes(v), self.a.offset());
         }
-        return self.st(inst.MemSize.X, xr(r), SP, off);
+        return res;
     }
 
     pub fn save_reg_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
@@ -1340,6 +1368,7 @@ impl Cg {
             if (self.gdirty & bit) != 0 { self.store_home(v, r, false)?; }
             self.vreg.as_mut_slice()[v as usize] = NOREG;
         }
+        if self.map_on { self.map_rec.close_reg(false, r, self.a.offset()); }
         self.gval[r as usize] = NONE;
         self.gocc = self.gocc & ~bit;
         self.gdirty = self.gdirty & ~bit;
@@ -1353,6 +1382,7 @@ impl Cg {
             if (self.fdirty & bit) != 0 { self.store_home(v, r, true)?; }
             self.vreg.as_mut_slice()[v as usize] = NOREG;
         }
+        if self.map_on { self.map_rec.close_reg(true, r, self.a.offset()); }
         self.fval[r as usize] = NONE;
         self.focc = self.focc & ~bit;
         self.fdirty = self.fdirty & ~bit;
@@ -1664,20 +1694,42 @@ impl Cg {
         return Result.Ok(r);
     }
 
-    pub fn bind_g(&mut self, v: u32, r: u8, dirty: bool) {
+    fn bind_g_at(&mut self, v: u32, r: u8, dirty: bool, defer: bool) {
         let bit = 1u32 << (r as u32);
         self.gval[r as usize] = v;
         self.vreg.as_mut_slice()[v as usize] = r;
         self.gocc = self.gocc | bit;
         if dirty { self.gdirty = self.gdirty | bit; }
+        if self.map_on {
+            if defer {
+                self.map_rec.open_reg_defer(v, false, r);
+            } else {
+                self.map_rec.open_reg(v, false, r, self.a.offset());
+            }
+        }
     }
 
-    pub fn bind_f(&mut self, v: u32, r: u8, dirty: bool) {
+    fn bind_f_at(&mut self, v: u32, r: u8, dirty: bool, defer: bool) {
         let bit = 1u32 << (r as u32);
         self.fval[r as usize] = v;
         self.vreg.as_mut_slice()[v as usize] = r;
         self.focc = self.focc | bit;
         if dirty { self.fdirty = self.fdirty | bit; }
+        if self.map_on {
+            if defer {
+                self.map_rec.open_reg_defer(v, true, r);
+            } else {
+                self.map_rec.open_reg(v, true, r, self.a.offset());
+            }
+        }
+    }
+
+    pub fn bind_g(&mut self, v: u32, r: u8, dirty: bool) {
+        self.bind_g_at(v, r, dirty, false);
+    }
+
+    pub fn bind_f(&mut self, v: u32, r: u8, dirty: bool) {
+        self.bind_f_at(v, r, dirty, false);
     }
 
     // Moves vector `s` into `d` matching a home load (zeros upper half when below 16 bytes).
@@ -1912,6 +1964,13 @@ impl Cg {
         self.hint = NOREG;
         if r == NOREG { return Option.None; }
         self.vreg.as_mut_slice()[v as usize] = r;
+        if self.map_on {
+            let fp = match self.vkind(v) {
+                analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => true,
+                _ => false,
+            };
+            self.map_rec.open_reg_defer(v, fp, r);
+        }
         return Option.Some(r);
     }
 
@@ -1925,7 +1984,7 @@ impl Cg {
             Option.None => {}
         }
         let r = self.alloc_g()?;
-        self.bind_g(v, r.num(), true);
+        self.bind_g_at(v, r.num(), true, true);
         return Result.Ok(r);
     }
 
@@ -1939,7 +1998,7 @@ impl Cg {
             Option.None => {}
         }
         let r = self.alloc_f()?;
-        self.bind_f(v, r.num(), true);
+        self.bind_f_at(v, r.num(), true, true);
         return Result.Ok(r);
     }
 
@@ -1970,6 +2029,7 @@ impl Cg {
             self.gocc = self.gocc & ~bit;
             self.gdirty = self.gdirty & ~bit;
         }
+        if self.map_on { self.map_rec.close_val_reg(v, fp, r, self.a.offset()); }
         self.vreg.as_mut_slice()[v as usize] = NOREG;
     }
 
@@ -2027,6 +2087,7 @@ impl Cg {
     }
 
     pub fn forget_all(&mut self) {
+        if self.map_on { self.map_rec.close_all_regs(self.a.offset()); }
         for r in 0..32usize {
             let vg = self.gval[r];
             if vg != NONE {

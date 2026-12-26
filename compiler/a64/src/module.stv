@@ -5,6 +5,7 @@
 import abi;
 import cg;
 import func;
+import map;
 import profile;
 import stubs;
 import be.layout;
@@ -126,14 +127,22 @@ fn uses_fp_rem(m: &model.Module, tys: &[abi.Ty]) -> bool {
 }
 
 pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
-    return emit_with_opts(orig, release, baseline, false, reserve_slots, img);
+    return emit_with_bare_map(orig, release, baseline, false, false, false, reserve_slots, img, Option.None);
 }
 
 pub fn emit_with_opts(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
-    return emit_with_bare(orig, release, baseline, no_fp, false, false, reserve_slots, img);
+    return emit_with_bare_map(orig, release, baseline, no_fp, false, false, reserve_slots, img, Option.None);
 }
 
 pub fn emit_with_bare(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, bti: bool, pac_ret: bool, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return emit_with_bare_map(orig, release, baseline, no_fp, bti, pac_ret, reserve_slots, img, Option.None);
+}
+
+pub fn emit_with_map(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, map_out: Option<&mut map.Map>) -> Result<Emitted, cg.Fault> {
+    return emit_with_bare_map(orig, release, baseline, false, false, false, reserve_slots, img, map_out);
+}
+
+pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_fp: bool, bti: bool, pac_ret: bool, reserve_slots: &[u32], img: &mut image.Image, map_out: Option<&mut map.Map>) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_AARCH64 {
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
@@ -284,13 +293,26 @@ pub fn emit_with_bare(orig: &model.Module, release: bool, baseline: u64, no_fp: 
     let mut stack = col.filled(nf, cg.StackUse.{ frame: 0, traps: false });
     let mut pending = vec.Vec::<u32>.new();
     let mut pending_entry = ragged.Ragged::<u8>.new();
+    let mut mp_out = map_out;
+    let want_map = mp_out.is_some();
     for idx in 0..order.len() {
         let f = order.as_slice()[idx];
         let sym = cx.func_sym(f)?;
-        match func.compile_stack(m, &cx, f) {
+        let res = if want_map then func.compile_stack_map(m, &cx, f, true, sym) else func.compile_stack(m, &cx, f);
+        match res {
             Result.Ok(c) => {
-                stubs.define_code(img, sym, &c.code)?;
-                stack.as_mut_slice()[f as usize] = c.stack;
+                let func.Compiled.{ code, stack: st, map_rec } = c;
+                stubs.define_code(img, sym, &code)?;
+                stack.as_mut_slice()[f as usize] = st;
+                match map_rec {
+                    Option.Some(fr) => {
+                        match &mut mp_out {
+                            Option.Some(mp) => { mp.push(fr); }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
             }
             Result.Err(err) => {
                 if err.kind == cg.FK_NOT_BUILT {
