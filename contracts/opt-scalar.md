@@ -85,6 +85,7 @@ The bounds audit asks which facts hold at an access from the blocks that dominat
 the end of every edge into its block. So the rule never gives a block a second way in when only the
 condition of a branch before `T`, and no param of `T`, answers the test.
 
-**V8. Work.** Each turn costs a bounded number of steps per instruction, operand row, and block: V7 stops
-at 4 steps for each of them, with the edges threaded so far. `test_scalar.stv` counts the steps on a body of
+**V8. Work.** Each turn costs a bounded number of steps per live instruction, operand row, and block:
+dead rows are stripped from test blocks before their incoming edges are walked, and V7 stops at 4 steps
+for each live item plus the edges threaded so far. `test_scalar.stv` counts the steps on a body of
 100,000 instructions and on a `switch` of 4,000 cases behind 4,000 edges.

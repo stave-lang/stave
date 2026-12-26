@@ -203,15 +203,7 @@ fn opt_run(a: &[string.String]) -> i32 {
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let n = if only_base then 0 else lim.rounds;
-    let to = if show == SHOW_LATE then SHOW_OUTPUT else show;
-    let mut code = optimize_direct(file, &mut ld.m, &lim, n, to, verify, true, &mut out, &mut err);
-    if code == 0 && show == SHOW_LATE {
-        let v = late.audit(&ld.m, lim.late > 0);
-        late.run(&mut ld.m, &v);
-        canon.canon(&mut ld.m);
-        out.truncate(0);
-        code = finish_phase(file, "late", &mut ld.m, true, true, &mut out, &mut err);
-    }
+    let mut code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
     let _ = io.write_all(2, err.as_slice());
     if code == 0 { let _ = io.write_all(1, out.as_slice()); }
     return code;
@@ -276,9 +268,17 @@ pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits,
 }
 
 fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, quiet: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    if quiet && n == 1 && show == SHOW_OUTPUT && !verify {
+    let want_out = show == SHOW_OUTPUT || show == SHOW_LATE;
+    let run_late = show == SHOW_LATE && lim.late > 0 && phase.on(m);
+    if quiet && n == 1 && want_out && !verify {
         fused.run(m, lim);
-        return finish_phase(file, "base", m, want_text, true, out, err);
+        let rc = finish_phase(file, "base", m, want_text && !run_late, true, out, err);
+        if rc != 0 || !run_late { return rc; }
+        let v = late.audit(&*m, true);
+        late.run(m, &v);
+        canon.canon(m);
+        after(m, 0, SHOW_LATE);
+        return finish_phase(file, "late", m, want_text, true, out, err);
     }
     let mut r: u64 = 1;
     let mut kept = Kept.{ site: facts.NONE, sum: summary.none() };
@@ -296,10 +296,16 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         if rc_cl != 0 { return rc_cl; }
         r = r + 1;
     }
-    if show == SHOW_OUTPUT {
+    if want_out {
         base_step(m);
         after(m, 0, SHOW_OUTPUT);
-        return finish_phase(file, "base", m, want_text, true, out, err);
+        let rc = finish_phase(file, "base", m, want_text && !run_late, true, out, err);
+        if rc != 0 || !run_late { return rc; }
+        let v = late.audit(&*m, true);
+        late.run(m, &v);
+        canon.canon(m);
+        after(m, 0, SHOW_LATE);
+        return finish_phase(file, "late", m, want_text, true, out, err);
     }
     return 0;
 }

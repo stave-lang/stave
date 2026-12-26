@@ -216,6 +216,8 @@ pub view struct Body {
     pub pv: vec.Vec<u32>,
     pub l_lo: vec.Vec<u32>,
     pub l_n: vec.Vec<u32>,
+    l_cap: vec.Vec<u32>,
+    l_cap_lo: vec.Vec<u32>,
     pub il: vec.Vec<u32>,
     pub tk: vec.Vec<u8>,
     pub top: vec.Vec<u32>,
@@ -268,6 +270,8 @@ pub fn body_new(w: &mut wides.Pool) -> Body from w {
         pv: vec.Vec::<u32>.new(),
         l_lo: vec.Vec::<u32>.new(),
         l_n: vec.Vec::<u32>.new(),
+        l_cap: vec.Vec::<u32>.new(),
+        l_cap_lo: vec.Vec::<u32>.new(),
         il: vec.Vec::<u32>.new(),
         tk: vec.Vec::<u8>.new(),
         top: vec.Vec::<u32>.new(),
@@ -440,6 +444,8 @@ impl Body {
         }
         copy_down(&mut self.l_lo, &m.blk_ins_lo.as_slice()[b0..b1], i0);
         refresh(&mut self.l_n, &m.blk_ins_n.as_slice()[b0..b1]);
+        self.l_cap.clear();
+        self.l_cap_lo.clear();
         refresh(&mut self.tk, &m.blk_tkind.as_slice()[b0..b1]);
         copy_down(&mut self.top, &m.blk_topnd.as_slice()[b0..b1], x0);
         let (g0, g1) = (lo.n[model.G_TGT], hi.n[model.G_TGT]);
@@ -1646,6 +1652,50 @@ impl Body {
     // C5: a block X other than b0 whose one edge in is `br X()` of a block P != X joins P: P takes
     // X's instructions after its own and X's terminator, and stands where it stood. Merging keeps
     // every other block's count of edges in, so the counts are taken once.
+    fn reserve_append_ins(&mut self, p: usize, xn: usize) -> usize {
+        if xn == 0 { return 0; }
+        while self.l_cap.len() <= p {
+            self.l_cap.push(0);
+            self.l_cap_lo.push(NONE);
+        }
+        let plo = self.l_lo.as_slice()[p] as usize;
+        let pn = self.l_n.as_slice()[p] as usize;
+        let cap = if self.l_cap_lo.as_slice()[p] as usize == plo && self.l_cap.as_slice()[p] as usize >= pn then self.l_cap.as_slice()[p] as usize else pn;
+        if plo + cap == self.il.len() {
+            while self.il.len() < plo + pn + xn {
+                self.il.push(NONE);
+            }
+            self.l_cap_lo.as_mut_slice()[p] = col.ids(plo);
+            self.l_cap.as_mut_slice()[p] = col.ids(self.il.len() - plo);
+            self.l_n.as_mut_slice()[p] = (pn + xn) as% u32;
+            return plo + pn;
+        }
+        if pn + xn <= cap {
+            self.l_n.as_mut_slice()[p] = (pn + xn) as% u32;
+            return plo + pn;
+        }
+        let new_lo = self.il.len();
+        let mut live_pn: usize = 0;
+        for j in plo..plo + pn {
+            let i = self.il.as_slice()[j];
+            if self.i_live.as_slice()[i as usize] {
+                self.il.push(i);
+                live_pn = live_pn + 1;
+            }
+        }
+        let need = live_pn + xn;
+        let doubled = cap * 2;
+        let new_cap = if doubled >= need then doubled else need;
+        for _ in live_pn..new_cap {
+            self.il.push(NONE);
+        }
+        self.l_lo.as_mut_slice()[p] = col.ids(new_lo);
+        self.l_n.as_mut_slice()[p] = need as% u32;
+        self.l_cap_lo.as_mut_slice()[p] = col.ids(new_lo);
+        self.l_cap.as_mut_slice()[p] = new_cap as% u32;
+        return new_lo + live_pn;
+    }
+
     fn merge_blocks(&mut self) -> bool {
         self.edges_into();
         let mut changed = false;
@@ -1657,24 +1707,15 @@ impl Body {
                 let one = self.e_off.as_slice()[x + 1] == self.e_off.as_slice()[x] + 1;
                 if x == 0 || x == p || !one || self.t_n.as_slice()[g] != 0 || self.p_n.as_slice()[x] != 0 { break; }
                 debug.assert(self.e_rows.as_slice()[self.e_off.as_slice()[x] as usize] as usize == g, "the one edge into X is P's");
-                let plo = self.l_lo.as_slice()[p] as usize;
-                let pn = self.l_n.as_slice()[p] as usize;
-                // P's rows end `il` after its first merge: X's rows then follow them in place, so a
-                // chain of k merges into P copies each row once, not k times
-                if plo + pn != self.il.len() {
-                    self.l_lo.as_mut_slice()[p] = col.ids(self.il.len());
-                    for j in plo..plo + pn {
-                        let i = self.il.as_slice()[j];
-                        self.il.push(i);
-                    }
-                }
                 let xlo = self.l_lo.as_slice()[x] as usize;
                 let xn = self.l_n.as_slice()[x] as usize;
-                for j in xlo..xlo + xn {
-                    let i = self.il.as_slice()[j];
-                    self.il.push(i);
+                if xn > 0 {
+                    let dst = self.reserve_append_ins(p, xn);
+                    for j in 0..xn {
+                        let i = self.il.as_slice()[xlo + j];
+                        self.il.as_mut_slice()[dst + j] = i;
+                    }
                 }
-                self.l_n.as_mut_slice()[p] = (pn + xn) as% u32;
                 let (k, top, glo, gn) = (self.tk.as_slice()[x], self.top.as_slice()[x], self.g_lo.as_slice()[x], self.g_n.as_slice()[x]);
                 self.tk.as_mut_slice()[p] = k;
                 self.top.as_mut_slice()[p] = top;
@@ -2418,8 +2459,7 @@ impl Body {
                     let y0 = self.t_blk.as_slice()[glo] as usize;
                     let y1 = self.t_blk.as_slice()[glo + 1] as usize;
                     if y0 != y1 {
-                        inc.swap_in_g(y0, (glo + 1) as% u32, glo as% u32);
-                        inc.swap_in_g(y1, glo as% u32, (glo + 1) as% u32);
+                        inc.swap_tgts(y0, (glo + 1) as% u32, y1, glo as% u32);
                     }
                     inc.push_c3b(b as% u32);
                     if inc.in_deg.as_slice()[b] == 1 { inc.wake_sole_pred(self, b); }
@@ -2547,7 +2587,13 @@ impl Body {
                     let pv = self.pv.as_slice()[self.p_lo.as_slice()[j] as usize + k] as usize;
                     if how.as_slice()[k] != 0 && pv < isrc.len() && isrc.as_slice()[pv] { ok = false; }
                 }
-                if !ok { continue; }
+                if !ok {
+                    if !inc.in_isrc_blocked.as_slice()[h] {
+                        inc.in_isrc_blocked.as_mut_slice()[h] = true;
+                        inc.isrc_blocked.push(h as% u32);
+                    }
+                    continue;
+                }
             }
             let c = self.top.as_slice()[h] as usize;
             let cond = (self.ok.as_slice()[c], self.oi.as_slice()[c]);
@@ -2743,12 +2789,11 @@ impl Body {
             while head < vis.len() && !abort {
                 let u = vis.as_slice()[head] as usize;
                 head = head + 1;
-                let mut q = inc.in_head.as_slice()[u];
-                while q != NONE {
-                    let eg = inc.in_g.as_slice()[q as usize] as usize;
-                    q = inc.in_next.as_slice()[q as usize];
-                    if !inc.t_live.as_slice()[eg] || self.t_blk.as_slice()[eg] as usize != u { continue; }
-                    let s = inc.t_src.as_slice()[eg] as usize;
+                let mut eg = inc.in_head.as_slice()[u];
+                while eg != NONE {
+                    let egu = eg as usize;
+                    eg = inc.in_next.as_slice()[egu];
+                    let s = inc.t_src.as_slice()[egu] as usize;
                     if !self.live.as_slice()[s] { continue; }
                     if s == 0 || !inc.in_cycle_blk.as_slice()[s] {
                         abort = true;
@@ -2789,23 +2834,16 @@ impl Body {
                 let g = self.g_lo.as_slice()[p] as usize;
                 let x = self.t_blk.as_slice()[g] as usize;
                 if x == 0 || x == p || !self.live.as_slice()[x] || inc.in_deg.as_slice()[x] != 1 || self.t_n.as_slice()[g] != 0 || self.p_n.as_slice()[x] != 0 { break; }
-                let plo = self.l_lo.as_slice()[p] as usize;
-                let pn = self.l_n.as_slice()[p] as usize;
-                if plo + pn != self.il.len() {
-                    self.l_lo.as_mut_slice()[p] = col.ids(self.il.len());
-                    for j in plo..plo + pn {
-                        let i = self.il.as_slice()[j];
-                        self.il.push(i);
-                    }
-                }
                 let xlo = self.l_lo.as_slice()[x] as usize;
                 let xn = self.l_n.as_slice()[x] as usize;
-                for j in xlo..xlo + xn {
-                    let i = self.il.as_slice()[j];
-                    self.il.push(i);
-                    if self.i_live.as_slice()[i as usize] { inc.ins_blk.as_mut_slice()[i as usize] = p as% u32; }
+                if xn > 0 {
+                    let dst = self.reserve_append_ins(p, xn);
+                    for j in 0..xn {
+                        let i = self.il.as_slice()[xlo + j];
+                        self.il.as_mut_slice()[dst + j] = i;
+                        if self.i_live.as_slice()[i as usize] { inc.ins_blk.as_mut_slice()[i as usize] = p as% u32; }
+                    }
                 }
-                self.l_n.as_mut_slice()[p] = (pn + xn) as% u32;
                 let (k, top, glo, gn) = (self.tk.as_slice()[x], self.top.as_slice()[x], self.g_lo.as_slice()[x], self.g_n.as_slice()[x]);
                 self.tk.as_mut_slice()[p] = k;
                 self.top.as_mut_slice()[p] = top;
@@ -2823,6 +2861,7 @@ impl Body {
                         }
                     }
                 }
+                inc.unlink_tgt(x, g);
                 inc.t_live.as_mut_slice()[g] = false;
                 inc.in_deg.as_mut_slice()[x] = 0;
                 if inc.in_cycle_blk.as_slice()[x] { inc.in_cycle_blk.as_mut_slice()[p] = true; }
@@ -3074,8 +3113,10 @@ struct Inc {
     t_live: vec.Vec<bool>,
     in_deg: vec.Vec<u32>,
     in_head: vec.Vec<u32>,
-    in_g: vec.Vec<u32>,
+    in_prev: vec.Vec<u32>,
     in_next: vec.Vec<u32>,
+    isrc_blocked: vec.Vec<u32>,
+    in_isrc_blocked: vec.Vec<bool>,
     has_cycle: bool,
     in_cycle_blk: vec.Vec<bool>,
     bseen: vec.Vec<bool>,
@@ -3204,8 +3245,10 @@ fn inc_build(b: &Body, _cl: &Classes) -> Inc {
         t_live: col.filled(nt, false),
         in_deg: col.filled(nb, 0u32),
         in_head: col.filled(nb, NONE),
-        in_g: vec.Vec::<u32>.new(),
-        in_next: vec.Vec::<u32>.new(),
+        in_prev: col.filled(nt, NONE),
+        in_next: col.filled(nt, NONE),
+        isrc_blocked: vec.Vec::<u32>.new(),
+        in_isrc_blocked: col.filled(nb, false),
         has_cycle: has_cycle,
         in_cycle_blk: in_cycle_blk,
         bseen: col.filled(nb, false),
@@ -3349,19 +3392,50 @@ impl Inc {
         if res != NONE { self.def_ins.as_mut_slice()[res as usize] = i; }
     }
 
+    fn link_tgt(&mut self, y: usize, g: u32) {
+        while self.in_prev.len() <= g as usize {
+            self.in_prev.push(NONE);
+            self.in_next.push(NONE);
+        }
+        let h = self.in_head.as_slice()[y];
+        self.in_prev.as_mut_slice()[g as usize] = NONE;
+        self.in_next.as_mut_slice()[g as usize] = h;
+        if h != NONE { self.in_prev.as_mut_slice()[h as usize] = g; }
+        self.in_head.as_mut_slice()[y] = g;
+    }
+
+    fn unlink_tgt(&mut self, y: usize, g: usize) {
+        let p = self.in_prev.as_slice()[g];
+        let n = self.in_next.as_slice()[g];
+        if p != NONE {
+            self.in_next.as_mut_slice()[p as usize] = n;
+        } else if self.in_head.as_slice()[y] as usize == g {
+            self.in_head.as_mut_slice()[y] = n;
+        }
+        if n != NONE { self.in_prev.as_mut_slice()[n as usize] = p; }
+        self.in_prev.as_mut_slice()[g] = NONE;
+        self.in_next.as_mut_slice()[g] = NONE;
+    }
+
+    fn swap_tgts(&mut self, y0: usize, g0: u32, y1: usize, g1: u32) {
+        self.unlink_tgt(y0, g0 as usize);
+        self.unlink_tgt(y1, g1 as usize);
+        self.link_tgt(y0, g1);
+        self.link_tgt(y1, g0);
+    }
+
     fn add_tgt(&mut self, src: u32, dst: u32, g: u32) {
         while self.t_src.len() <= g as usize {
             self.t_src.push(NONE);
             self.t_live.push(false);
+            self.in_prev.push(NONE);
+            self.in_next.push(NONE);
         }
         self.t_src.as_mut_slice()[g as usize] = src;
         self.t_live.as_mut_slice()[g as usize] = true;
         let d0 = self.in_deg.as_slice()[dst as usize];
         self.in_deg.as_mut_slice()[dst as usize] = d0 + 1;
-        let idx = col.ids(self.in_g.len());
-        self.in_g.push(g);
-        self.in_next.push(self.in_head.as_slice()[dst as usize]);
-        self.in_head.as_mut_slice()[dst as usize] = idx;
+        self.link_tgt(dst as usize, g);
     }
 
     fn push_user(&mut self, v: u32, item: u32) {
@@ -3411,6 +3485,7 @@ impl Inc {
         if !self.t_live.as_slice()[g] { return; }
         self.t_live.as_mut_slice()[g] = false;
         let y = b.t_blk.as_slice()[g] as usize;
+        self.unlink_tgt(y, g);
         let alo = b.t_lo.as_slice()[g] as usize;
         for a in alo..alo + b.t_n.as_slice()[g] as usize {
             if b.ok.as_slice()[a] == model.O_VALUE {
@@ -3422,6 +3497,16 @@ impl Inc {
             self.in_deg.as_mut_slice()[y] = d0 - 1;
         }
         if y == 0 || !b.live.as_slice()[y] { return; }
+        if self.n_index_ops > 0 && self.has_cycle && self.in_cycle_blk.as_slice()[y] && b.p_n.as_slice()[y] > 0 && b.t_n.as_slice()[g] > 0 {
+            let mut k: usize = 0;
+            while k < self.isrc_blocked.len() {
+                let h = self.isrc_blocked.as_slice()[k];
+                self.in_isrc_blocked.as_mut_slice()[h as usize] = false;
+                self.push_c3b(h);
+                k = k + 1;
+            }
+            self.isrc_blocked.clear();
+        }
         let deg = self.in_deg.as_slice()[y];
         if deg == 0 {
             self.push_c4(y as% u32);
@@ -3437,15 +3522,6 @@ impl Inc {
             if self.has_cycle && self.in_cycle_blk.as_slice()[y] { self.push_c4_cyc(y as% u32); }
         } else {
             if b.p_n.as_slice()[y] > 0 { self.push_c1b(y as% u32); }
-            let mut q = self.in_head.as_slice()[y];
-            while q != NONE {
-                let eg = self.in_g.as_slice()[q as usize] as usize;
-                q = self.in_next.as_slice()[q as usize];
-                if !self.t_live.as_slice()[eg] || b.t_blk.as_slice()[eg] as usize != y { continue; }
-                let s = self.t_src.as_slice()[eg] as usize;
-                self.push_c3b(s as% u32);
-                if self.in_deg.as_slice()[s] == 1 { self.wake_sole_pred(b, s); }
-            }
             if self.has_cycle && self.in_cycle_blk.as_slice()[y] { self.push_c4_cyc(y as% u32); }
         }
     }
@@ -3454,34 +3530,16 @@ impl Inc {
         return x != 0 && x != h && b.live.as_slice()[x] && self.in_deg.as_slice()[x] == 1 && b.p_n.as_slice()[x] == 0 && b.tk.as_slice()[x] == model.TM_BR && b.g_n.as_slice()[x] == 1;
     }
 
-    fn sole_in(&self, b: &Body, y: usize) -> u32 {
-        let mut q = self.in_head.as_slice()[y];
-        while q != NONE {
-            let g = self.in_g.as_slice()[q as usize];
-            q = self.in_next.as_slice()[q as usize];
-            if self.t_live.as_slice()[g as usize] && b.t_blk.as_slice()[g as usize] as usize == y { return g; }
-        }
-        return NONE;
+    fn sole_in(&self, _b: &Body, y: usize) -> u32 {
+        return self.in_head.as_slice()[y];
     }
 
-    fn collect_in(&self, b: &Body, y: usize, out: &mut vec.Vec<u32>) {
+    fn collect_in(&self, _b: &Body, y: usize, out: &mut vec.Vec<u32>) {
         out.clear();
-        let mut q = self.in_head.as_slice()[y];
-        while q != NONE {
-            let g = self.in_g.as_slice()[q as usize];
-            q = self.in_next.as_slice()[q as usize];
-            if self.t_live.as_slice()[g as usize] && b.t_blk.as_slice()[g as usize] as usize == y { out.push(g); }
-        }
-    }
-
-    fn swap_in_g(&mut self, y: usize, old_g: u32, new_g: u32) {
-        let mut q = self.in_head.as_slice()[y];
-        while q != NONE {
-            if self.in_g.as_slice()[q as usize] == old_g {
-                self.in_g.as_mut_slice()[q as usize] = new_g;
-                return;
-            }
-            q = self.in_next.as_slice()[q as usize];
+        let mut g = self.in_head.as_slice()[y];
+        while g != NONE {
+            out.push(g);
+            g = self.in_next.as_slice()[g as usize];
         }
     }
 

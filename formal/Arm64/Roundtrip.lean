@@ -162,8 +162,8 @@ def CanonicalBranchSys : BranchSysInst → Bool
   | .sevl => true
   | .sys (.tlbi op1 crm op2 _) => isValidTlbiOp op1 crm op2
   | .sys (.dc op1 crm op2 _) => isValidDcOp op1 crm op2
-  | .sys (.ic _ crm _ _) => isValidIcCrm crm
-  | .sys (.at _ crm _ _) => isValidAtCrm crm
+  | .sys (.ic op1 crm op2 _) => isValidIcOp op1 crm op2
+  | .sys (.at op1 crm op2 _) => isValidAtOp op1 crm op2
 
 def validAddrMode : AddrMode → Bool
   | .regOffset _ ext _ => extendOptionValid ext
@@ -1418,8 +1418,8 @@ private theorem decodeInst_bs_sys (base : BitVec 32) (op1 : BitVec 3) (crm : Bit
     (rt : GprIdx) (op : SysOp)
     (hc : (base = 0xd5088000#32 ∧ op = .tlbi op1 crm op2 rt ∧ isValidTlbiOp op1 crm op2 = true) ∨
           (base = 0xd5087000#32 ∧ op = .dc op1 crm op2 rt ∧ isValidDcOp op1 crm op2 = true) ∨
-          (base = 0xd5087000#32 ∧ op = .ic op1 crm op2 rt ∧ isValidIcCrm crm = true) ∨
-          (base = 0xd5087000#32 ∧ op = .at op1 crm op2 rt ∧ isValidAtCrm crm = true)) :
+          (base = 0xd5087000#32 ∧ op = .ic op1 crm op2 rt ∧ isValidIcOp op1 crm op2 = true) ∨
+          (base = 0xd5087000#32 ∧ op = .at op1 crm op2 rt ∧ isValidAtOp op1 crm op2 = true)) :
     decodeInst (base ||| (BitVec.zeroExtend 32 op1 <<< 16) ||| (BitVec.zeroExtend 32 crm <<< 8) |||
       (BitVec.zeroExtend 32 op2 <<< 5) ||| BitVec.zeroExtend 32 rt) =
     some (.branchSys (.sys op)) := by
@@ -1523,23 +1523,20 @@ private theorem decodeInst_bs_sys (base : BitVec 32) (op1 : BitVec 3) (crm : Bit
     hndmb, hndsb, hnmsrImm, hnmrs, hnmsr, hmask, ↓reduceIte, hop1, hcrn, hcrm, hop2, hrt]
   rcases hc with ⟨rfl, rfl, hv⟩ | ⟨rfl, rfl, hv⟩ | ⟨rfl, rfl, hv⟩ | ⟨rfl, rfl, hv⟩
   · simp [hv]
-  · have hnic : isValidIcCrm crm = false := by
+  · have hnic : isValidIcOp op1 crm op2 = false := by
       have hnot : crm.toNat ≠ 1 ∧ crm.toNat ≠ 5 := by
         unfold isValidDcOp at hv; split at hv <;> first | contradiction | omega
-      have h1 : crm ≠ 1#4 := fun h => hnot.1 (by rw [h]; rfl)
-      have h5 : crm ≠ 5#4 := fun h => hnot.2 (by rw [h]; rfl)
-      unfold isValidIcCrm; simp [beq_eq_false_iff_ne, h1, h5]
-    have hnat : isValidAtCrm crm = false := by
+      unfold isValidIcOp; split <;> first | omega | rfl
+    have hnat : isValidAtOp op1 crm op2 = false := by
       have hnot : crm.toNat ≠ 8 ∧ crm.toNat ≠ 9 := by
         unfold isValidDcOp at hv; split at hv <;> first | contradiction | omega
-      have h8 : crm ≠ 8#4 := fun h => hnot.1 (by rw [h]; rfl)
-      have h9 : crm ≠ 9#4 := fun h => hnot.2 (by rw [h]; rfl)
-      unfold isValidAtCrm; simp [beq_eq_false_iff_ne, h8, h9]
+      unfold isValidAtOp; split <;> first | omega | rfl
     simp [hnic, hnat, hv]
   · simp [hv]
-  · have hnic : isValidIcCrm crm = false := by
-      unfold isValidAtCrm at hv; simp only [Bool.or_eq_true, beq_iff_eq] at hv
-      rcases hv with rfl | rfl <;> decide
+  · have hnic : isValidIcOp op1 crm op2 = false := by
+      have hc : crm.toNat = 8 ∨ crm.toNat = 9 := by
+        unfold isValidAtOp at hv; split at hv <;> first | contradiction | omega
+      unfold isValidIcOp; split <;> first | omega | rfl
     simp [hnic, hv]
 
 theorem decodeInst_encodeInst_branchSys_canonical (i : BranchSysInst) (w : BitVec 32)

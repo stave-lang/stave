@@ -438,7 +438,7 @@ def isValidTlbiOp (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) : Bool :=
   | 0, 6, 1 | 0, 6, 3 | 0, 6, 5 | 0, 6, 7 => true
   | 0, 7, 0 | 0, 7, 1 | 0, 7, 2 | 0, 7, 3 | 0, 7, 5 | 0, 7, 7 => true
   | 4, 0, 1 | 4, 0, 5 => true
-  | 4, 1, 0 | 4, 1, 1 | 4, 1, 4 | 4, 1, 5 => true
+  | 4, 1, 0 | 4, 1, 1 | 4, 1, 4 | 4, 1, 5 | 4, 1, 6 => true
   | 4, 2, 1 | 4, 2, 5 => true
   | 4, 3, 0 | 4, 3, 1 | 4, 3, 4 | 4, 3, 5 | 4, 3, 6 => true
   | 4, 4, 1 | 4, 4, 5 => true
@@ -453,11 +453,18 @@ def isValidTlbiOp (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) : Bool :=
   | 6, 7, 0 | 6, 7, 1 | 6, 7, 5 => true
   | _, _, _ => false
 
-def isValidIcCrm (crm : BitVec 4) : Bool :=
-  crm == 1#4 || crm == 5#4
+def isValidIcOp (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) : Bool :=
+  match op1.toNat, crm.toNat, op2.toNat with
+  | 0, 1, 0 | 0, 5, 0 | 3, 5, 1 => true
+  | _, _, _ => false
 
-def isValidAtCrm (crm : BitVec 4) : Bool :=
-  crm == 8#4 || crm == 9#4
+def isValidAtOp (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) : Bool :=
+  match op1.toNat, crm.toNat, op2.toNat with
+  | 0, 8, 0 | 0, 8, 1 | 0, 8, 2 | 0, 8, 3 => true
+  | 0, 9, 0 | 0, 9, 1 => true
+  | 4, 8, 0 | 4, 8, 1 | 4, 8, 4 | 4, 8, 5 | 4, 8, 6 | 4, 8, 7 => true
+  | 6, 8, 0 | 6, 8, 1 => true
+  | _, _, _ => false
 
 def encodeBranchSys : BranchSysInst → Option (BitVec 32)
   | .b imm26 => some (0x14000000#32 ||| BitVec.zeroExtend 32 imm26)
@@ -550,11 +557,11 @@ def encodeBranchSys : BranchSysInst → Option (BitVec 32)
       some (0xd5087000#32 ||| (BitVec.zeroExtend 32 op1 <<< 16) ||| (BitVec.zeroExtend 32 crm <<< 8) ||| (BitVec.zeroExtend 32 op2 <<< 5) ||| BitVec.zeroExtend 32 rt)
     else none
   | .sys (.ic op1 crm op2 rt) =>
-    if isValidIcCrm crm then
+    if isValidIcOp op1 crm op2 then
       some (0xd5087000#32 ||| (BitVec.zeroExtend 32 op1 <<< 16) ||| (BitVec.zeroExtend 32 crm <<< 8) ||| (BitVec.zeroExtend 32 op2 <<< 5) ||| BitVec.zeroExtend 32 rt)
     else none
   | .sys (.at op1 crm op2 rt) =>
-    if isValidAtCrm crm then
+    if isValidAtOp op1 crm op2 then
       some (0xd5087000#32 ||| (BitVec.zeroExtend 32 op1 <<< 16) ||| (BitVec.zeroExtend 32 crm <<< 8) ||| (BitVec.zeroExtend 32 op2 <<< 5) ||| BitVec.zeroExtend 32 rt)
     else none
 
@@ -611,8 +618,8 @@ def decodeSysGroup (w : BitVec 32) : Option BranchSysInst :=
     if crn == 8#4 then
       if isValidTlbiOp op1 crm op2 then some (.sys (.tlbi op1 crm op2 rt)) else none
     else if crn == 7#4 then
-      if isValidIcCrm crm then some (.sys (.ic op1 crm op2 rt))
-      else if isValidAtCrm crm then some (.sys (.at op1 crm op2 rt))
+      if isValidIcOp op1 crm op2 then some (.sys (.ic op1 crm op2 rt))
+      else if isValidAtOp op1 crm op2 then some (.sys (.at op1 crm op2 rt))
       else if isValidDcOp op1 crm op2 then some (.sys (.dc op1 crm op2 rt))
       else none
     else none

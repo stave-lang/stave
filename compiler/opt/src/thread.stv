@@ -154,7 +154,7 @@ impl Threads {
         return if (x as usize) < self.kind.len() then self.kind.as_slice()[x as usize] else 0;
     }
 
-    fn sorts(&mut self, b: &clean.Body, e: &walk.With) -> bool {
+    fn sorts(&mut self, b: &mut clean.Body, e: &walk.With) -> bool {
         let nb = b.live.len();
         walk.fit(&mut self.kind, nb, 0u8);
         if nb > 0 && b.live.as_slice()[0] { self.steps = self.steps + 1; }
@@ -163,11 +163,24 @@ impl Threads {
             if !b.live.as_slice()[x] { continue; }
             self.steps = self.steps + 1;
             if b.e_off.as_slice()[x + 1] < b.e_off.as_slice()[x] + 2 { continue; }
-            let k = sort_of(b, e, x);
+            let k = sort_of(&*b, e, x);
             if k == 0 { continue; }
             self.kind.as_mut_slice()[x] = k;
             self.marked.push(x as% u32);
-            any = any || k == TEST;
+            if k == TEST {
+                let lo = b.l_lo.as_slice()[x] as usize;
+                let hi = lo + b.l_n.as_slice()[x] as usize;
+                let mut w = lo;
+                for j in lo..hi {
+                    let i = b.il.as_slice()[j];
+                    if b.i_live.as_slice()[i as usize] {
+                        b.il.as_mut_slice()[w] = i;
+                        w = w + 1;
+                    }
+                }
+                b.l_n.as_mut_slice()[x] = (w - lo) as% u32;
+                any = true;
+            }
         }
         return any;
     }
@@ -592,7 +605,7 @@ impl Threads {
         let nv = b.rk.len();
         let before = self.steps;
         b.edges_into();
-        if !self.sorts(&*b, e) {
+        if !self.sorts(b, e) {
             self.reset();
             return false;
         }

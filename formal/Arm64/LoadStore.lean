@@ -800,23 +800,51 @@ def clearExclOnStore (s : ArchState) (addr : BitVec 64) (sizeBytes : Nat) : Arch
   else
     s
 
+def spAlignCheckEnabled (s : ArchState) : Bool :=
+  match s.pstate.el with
+  | .el0 => (readSysReg s SysRegId.SCTLR_EL1).getLsbD 4
+  | .el1 => (readSysReg s SysRegId.SCTLR_EL1).getLsbD 3
+  | .el2 => (readSysReg s SysRegId.SCTLR_EL2).getLsbD 3
+  | .el3 => (readSysReg s (SysRegId.ofNats 3 6 1 0 0)).getLsbD 3
+
+def checkSpAlign (s : ArchState) (rn : GprIdx) : Option Fault :=
+  if rn == 31#5 && spAlignCheckEnabled s && !isAligned (readSp s) 16 then
+    some (mkFault .ecSpAlign 0#25 0#64 s.pc)
+  else
+    none
+
+def checkNaturalAlign (s : ArchState) (addr : BitVec 64) (bytes : Nat) (isWrite : Bool) : Option Fault :=
+  if bytes > 1 && !isAligned addr bytes then
+    some (dataAbortFault s addr (if isWrite then 0x61#25 else 0x21#25))
+  else
+    none
+
+def checkLse2Align (s : ArchState) (addr : BitVec 64) (bytes : Nat) (isWrite : Bool) : Option Fault :=
+  if bytes > 1 && (addr.toNat % 16) + bytes > 16 then
+    some (dataAbortFault s addr (if isWrite then 0x61#25 else 0x21#25))
+  else
+    none
+
 def execLoadStore (bus : MemBus) (i : LoadStoreInst) (s : ArchState) : Except Fault ArchState :=
   match i with
   | .ldstReg isLoad signed target64 size rt rn mode =>
-    let (addr, wb) := calcAddr s rn size.scale mode
-    if isLoad then
-      match bus.read s addr size.bytes bus.isUnpriv bus.isAcquire with
-      | Except.error f => Except.error f
-      | Except.ok (val, s1) =>
-        let res := loadResultToGpr signed target64 size val
-        let s2 := writeGpr64 s1 rt res
-        Except.ok (applyWriteback s2 rn wb)
-    else
-      let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
-      match bus.write s addr size.bytes v bus.isUnpriv bus.isRelease with
-      | Except.error f => Except.error f
-      | Except.ok s1 =>
-        Except.ok (applyWriteback (clearExclOnStore s1 addr size.bytes) rn wb)
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let (addr, wb) := calcAddr s rn size.scale mode
+      if isLoad then
+        match bus.read s addr size.bytes bus.isUnpriv bus.isAcquire with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let res := loadResultToGpr signed target64 size val
+          let s2 := writeGpr64 s1 rt res
+          Except.ok (applyWriteback s2 rn wb)
+      else
+        let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
+        match bus.write s addr size.bytes v bus.isUnpriv bus.isRelease with
+        | Except.error f => Except.error f
+        | Except.ok s1 =>
+          Except.ok (applyWriteback (clearExclOnStore s1 addr size.bytes) rn wb)
   | .ldrLit kind rt imm19 =>
     let addr := s.pc + (BitVec.signExtend 64 imm19 <<< 2)
     match kind with
@@ -861,53 +889,33 @@ def execLoadStore (bus : MemBus) (i : LoadStoreInst) (s : ArchState) : Except Fa
         | Except.ok (val, s1) =>
           Except.ok (writeVreg s1 rt val)
   | .ldtr signed target64 size rt rn imm9 =>
-    let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
-    let unpriv := if s.pstate.el == .el0 then true else !s.pstate.uao
-    match bus.read s addr size.bytes unpriv false with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let res := loadResultToGpr signed target64 size val
-      Except.ok (writeGpr64 s1 rt res)
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
+      let unpriv := if s.pstate.el == .el0 then true else !s.pstate.uao
+      match bus.read s addr size.bytes unpriv false with
+      | Except.error f => Except.error f
+      | Except.ok (val, s1) =>
+        let res := loadResultToGpr signed target64 size val
+        Except.ok (writeGpr64 s1 rt res)
   | .sttr size rt rn imm9 =>
-    let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
-    let unpriv := if s.pstate.el == .el0 then true else !s.pstate.uao
-    let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
-    match bus.write s addr size.bytes v unpriv false with
-    | Except.error f => Except.error f
-    | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
+      let unpriv := if s.pstate.el == .el0 then true else !s.pstate.uao
+      let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
+      match bus.write s addr size.bytes v unpriv false with
+      | Except.error f => Except.error f
+      | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
   | .ldnp width rt rt2 rn imm7 =>
     if rt == rt2 then
       Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
     else
-      let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
-      let eb := width.elemBytes
-      match bus.read s addr eb bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok (v1, s1) =>
-        match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
-        | Except.error f => Except.error f
-        | Except.ok (v2, s2) =>
-          let r1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
-          let r2 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v2)
-          Except.ok (writeGpr64 (writeGpr64 s2 rt r1) rt2 r2)
-  | .stnp width rt rt2 rn imm7 =>
-    let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
-    let eb := width.elemBytes
-    let v1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt))
-    let v2 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt2))
-    match bus.write s addr eb v1 bus.isUnpriv false with
-    | Except.error f => Except.error f
-    | Except.ok s1 =>
-      match bus.write s1 (addr + BitVec.ofNat 64 eb) eb v2 bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok s2 => Except.ok (clearExclOnStore s2 addr (2 * eb))
-  | .ldnpFp width rt rt2 rn imm7 =>
-    match fpSimdLoadStoreTrap? s with
-    | some f => Except.error f
-    | none =>
-      if rt == rt2 then
-        Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
-      else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
         let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
         let eb := width.elemBytes
         match bus.read s addr eb bus.isUnpriv false with
@@ -916,50 +924,14 @@ def execLoadStore (bus : MemBus) (i : LoadStoreInst) (s : ArchState) : Except Fa
           match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
           | Except.error f => Except.error f
           | Except.ok (v2, s2) =>
-            Except.ok (writeVreg (writeVreg s2 rt v1) rt2 v2)
-  | .stnpFp width rt rt2 rn imm7 =>
-    match fpSimdLoadStoreTrap? s with
+            let r1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
+            let r2 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v2)
+            Except.ok (writeGpr64 (writeGpr64 s2 rt r1) rt2 r2)
+  | .stnp width rt rt2 rn imm7 =>
+    match checkSpAlign s rn with
     | some f => Except.error f
     | none =>
       let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
-      let eb := width.elemBytes
-      match bus.write s addr eb (readVreg s rt) bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok s1 =>
-        match bus.write s1 (addr + BitVec.ofNat 64 eb) eb (readVreg s rt2) bus.isUnpriv false with
-        | Except.error f => Except.error f
-        | Except.ok s2 => Except.ok (clearExclOnStore s2 addr (2 * eb))
-  | .ldp width rt rt2 rn mode =>
-    let hasWb := match mode with | .signedOffset _ => false | _ => true
-    if rt == rt2 || (hasWb && rn != 31#5 && (rn == rt || rn == rt2)) then
-      Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
-    else
-      let (addr, wb) := calcPairAddr s rn width.scale mode
-      let eb := width.elemBytes
-      match bus.read s addr eb bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok (v1, s1) =>
-        match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
-        | Except.error f => Except.error f
-        | Except.ok (v2, s2) =>
-          let (r1, r2) :=
-            match width with
-            | .sw64 =>
-              (signExtendFromWidth 32 (BitVec.extractLsb' 0 64 v1),
-               signExtendFromWidth 32 (BitVec.extractLsb' 0 64 v2))
-            | .w32 =>
-              (maskToWidth 32 (BitVec.extractLsb' 0 64 v1),
-               maskToWidth 32 (BitVec.extractLsb' 0 64 v2))
-            | .x64 =>
-              (BitVec.extractLsb' 0 64 v1, BitVec.extractLsb' 0 64 v2)
-          let s3 := writeGpr64 (writeGpr64 s2 rt r1) rt2 r2
-          Except.ok (applyWriteback s3 rn wb)
-  | .stp width rt rt2 rn mode =>
-    let hasWb := match mode with | .signedOffset _ => false | _ => true
-    if hasWb && rn != 31#5 && (rn == rt || rn == rt2) then
-      Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
-    else
-      let (addr, wb) := calcPairAddr s rn width.scale mode
       let eb := width.elemBytes
       let v1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt))
       let v2 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt2))
@@ -968,192 +940,49 @@ def execLoadStore (bus : MemBus) (i : LoadStoreInst) (s : ArchState) : Except Fa
       | Except.ok s1 =>
         match bus.write s1 (addr + BitVec.ofNat 64 eb) eb v2 bus.isUnpriv false with
         | Except.error f => Except.error f
-        | Except.ok s2 =>
-          Except.ok (applyWriteback (clearExclOnStore s2 addr (2 * eb)) rn wb)
-  | .ldar size rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv true with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      Except.ok (writeGpr64 s1 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
-  | .stlr size rt rn =>
-    let addr := readGprOrSp64 s rn
-    let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
-    match bus.write s addr size.bytes v bus.isUnpriv true with
-    | Except.error f => Except.error f
-    | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
-  | .ldapr size rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv true with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      Except.ok (writeGpr64 s1 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
-  | .ldapur signed target64 size rt rn imm9 =>
-    let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
-    match bus.read s addr size.bytes bus.isUnpriv true with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let res := loadResultToGpr signed target64 size val
-      Except.ok (writeGpr64 s1 rt res)
-  | .stlur size rt rn imm9 =>
-    let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
-    let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
-    match bus.write s addr size.bytes v bus.isUnpriv true with
-    | Except.error f => Except.error f
-    | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
-  | .ldxr acq size rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv acq with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let s2 := { s1 with excl := { valid := true, addr := addr, sizeBytes := size.bytes } }
-      Except.ok (writeGpr64 s2 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
-  | .stxr rel size ws wt rn =>
-    let addr := readGprOrSp64 s rn
-    if ws != 31#5 && (ws == wt || ws == rn) then
-      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
-    else if s.excl.valid && s.excl.addr == addr && s.excl.sizeBytes == size.bytes then
-      let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s wt))
-      match bus.write s addr size.bytes v bus.isUnpriv rel with
-      | Except.error f => Except.error f
-      | Except.ok s1 =>
-        let s2 := { s1 with excl := ExclusiveMonitor.clear }
-        Except.ok (writeGpr32 s2 ws 0#32)
-    else
-      let s1 := { s with excl := ExclusiveMonitor.clear }
-      Except.ok (writeGpr32 s1 ws 1#32)
-  | .ldxp acq is64 rt rt2 rn =>
-    let addr := readGprOrSp64 s rn
-    if rt == rt2 then
-      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
-    else
-      let eb := if is64 then 8 else 4
-      match bus.read s addr eb bus.isUnpriv acq with
-      | Except.error f => Except.error f
-      | Except.ok (v1, s1) =>
-        match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv acq with
-        | Except.error f => Except.error f
-        | Except.ok (v2, s2) =>
-          let r1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
-          let r2 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v2)
-          let s3 := { s2 with excl := { valid := true, addr := addr, sizeBytes := 2 * eb } }
-          Except.ok (writeGpr64 (writeGpr64 s3 rt r1) rt2 r2)
-  | .stxp rel is64 ws wt wt2 rn =>
-    let addr := readGprOrSp64 s rn
-    if ws != 31#5 && (ws == wt || ws == wt2 || ws == rn) then
-      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
-    else
-      let eb := if is64 then 8 else 4
-      if s.excl.valid && s.excl.addr == addr && s.excl.sizeBytes == 2 * eb then
-        let v1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s wt))
-        let v2 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s wt2))
-        match bus.write s addr eb v1 bus.isUnpriv rel with
-        | Except.error f => Except.error f
-        | Except.ok s1 =>
-          match bus.write s1 (addr + BitVec.ofNat 64 eb) eb v2 bus.isUnpriv rel with
-          | Except.error f => Except.error f
-          | Except.ok s2 =>
-            let s3 := { s2 with excl := ExclusiveMonitor.clear }
-            Except.ok (writeGpr32 s3 ws 0#32)
-      else
-        let s1 := { s with excl := ExclusiveMonitor.clear }
-        Except.ok (writeGpr32 s1 ws 1#32)
-  | .clrex _ =>
-    Except.ok { s with excl := ExclusiveMonitor.clear }
-  | .ldAtomic op ord size rs rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
-      let argVal := readGpr64 s rs
-      let newVal := computeAtomic op size.bits oldVal argVal
-      match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 newVal) bus.isUnpriv ord.isRelease with
-      | Except.error f => Except.error f
-      | Except.ok s2 =>
-        Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rt oldVal)
-  | .swp ord size rs rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
-      let newVal := maskToWidth size.bits (readGpr64 s rs)
-      match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 newVal) bus.isUnpriv ord.isRelease with
-      | Except.error f => Except.error f
-      | Except.ok s2 =>
-        Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rt oldVal)
-  | .cas ord size rs rt rn =>
-    let addr := readGprOrSp64 s rn
-    match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
-    | Except.error f => Except.error f
-    | Except.ok (val, s1) =>
-      let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
-      let expected := maskToWidth size.bits (readGpr64 s rs)
-      if oldVal == expected then
-        let desired := maskToWidth size.bits (readGpr64 s rt)
-        match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 desired) bus.isUnpriv ord.isRelease with
-        | Except.error f => Except.error f
-        | Except.ok s2 =>
-          Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rs oldVal)
-      else
-        Except.ok (writeGpr64 s1 rs oldVal)
-  | .casp ord is64 rs rt rn =>
-    let addr := readGprOrSp64 s rn
-    if rs.getLsbD 0 || rt.getLsbD 0 then
-      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
-    else
-      let eb := if is64 then 8 else 4
-      let rs1 := rs + 1#5
-      let rt1 := rt + 1#5
-      match bus.read s addr eb bus.isUnpriv ord.isAcquire with
-      | Except.error f => Except.error f
-      | Except.ok (v0, s1) =>
-        match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv ord.isAcquire with
-        | Except.error f => Except.error f
-        | Except.ok (v1, s2) =>
-          let old0 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v0)
-          let old1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
-          let exp0 := maskToWidth (eb * 8) (readGpr64 s rs)
-          let exp1 := maskToWidth (eb * 8) (readGpr64 s rs1)
-          if old0 == exp0 && old1 == exp1 then
-            let des0 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt))
-            let des1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt1))
-            match bus.write s2 addr eb des0 bus.isUnpriv ord.isRelease with
-            | Except.error f => Except.error f
-            | Except.ok s3 =>
-              match bus.write s3 (addr + BitVec.ofNat 64 eb) eb des1 bus.isUnpriv ord.isRelease with
-              | Except.error f => Except.error f
-              | Except.ok s4 =>
-                Except.ok (writeGpr64 (writeGpr64 (clearExclOnStore s4 addr (2 * eb)) rs old0) rs1 old1)
-          else
-            Except.ok (writeGpr64 (writeGpr64 s2 rs old0) rs1 old1)
-  | .ldrFp size rt rn mode =>
-    match fpSimdLoadStoreTrap? s with
-    | some f => Except.error f
-    | none =>
-      let (addr, wb) := calcAddr s rn size.scale mode
-      match bus.read s addr size.bytes bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok (val, s1) =>
-        let s2 := writeVreg s1 rt val
-        Except.ok (applyWriteback s2 rn wb)
-  | .strFp size rt rn mode =>
-    match fpSimdLoadStoreTrap? s with
-    | some f => Except.error f
-    | none =>
-      let (addr, wb) := calcAddr s rn size.scale mode
-      match bus.write s addr size.bytes (readVreg s rt) bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok s1 =>
-        Except.ok (applyWriteback (clearExclOnStore s1 addr size.bytes) rn wb)
-  | .ldpFp width rt rt2 rn mode =>
+        | Except.ok s2 => Except.ok (clearExclOnStore s2 addr (2 * eb))
+  | .ldnpFp width rt rt2 rn imm7 =>
     match fpSimdLoadStoreTrap? s with
     | some f => Except.error f
     | none =>
       if rt == rt2 then
         Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
       else
+        match checkSpAlign s rn with
+        | some f => Except.error f
+        | none =>
+          let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
+          let eb := width.elemBytes
+          match bus.read s addr eb bus.isUnpriv false with
+          | Except.error f => Except.error f
+          | Except.ok (v1, s1) =>
+            match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
+            | Except.error f => Except.error f
+            | Except.ok (v2, s2) =>
+              Except.ok (writeVreg (writeVreg s2 rt v1) rt2 v2)
+  | .stnpFp width rt rt2 rn imm7 =>
+    match fpSimdLoadStoreTrap? s with
+    | some f => Except.error f
+    | none =>
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< width.scale)
+        let eb := width.elemBytes
+        match bus.write s addr eb (readVreg s rt) bus.isUnpriv false with
+        | Except.error f => Except.error f
+        | Except.ok s1 =>
+          match bus.write s1 (addr + BitVec.ofNat 64 eb) eb (readVreg s rt2) bus.isUnpriv false with
+          | Except.error f => Except.error f
+          | Except.ok s2 => Except.ok (clearExclOnStore s2 addr (2 * eb))
+  | .ldp width rt rt2 rn mode =>
+    let hasWb := match mode with | .signedOffset _ => false | _ => true
+    if rt == rt2 || (hasWb && rn != 31#5 && (rn == rt || rn == rt2)) then
+      Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
         let (addr, wb) := calcPairAddr s rn width.scale mode
         let eb := width.elemBytes
         match bus.read s addr eb bus.isUnpriv false with
@@ -1162,21 +991,335 @@ def execLoadStore (bus : MemBus) (i : LoadStoreInst) (s : ArchState) : Except Fa
           match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
           | Except.error f => Except.error f
           | Except.ok (v2, s2) =>
-            let s3 := writeVreg (writeVreg s2 rt v1) rt2 v2
+            let (r1, r2) :=
+              match width with
+              | .sw64 =>
+                (signExtendFromWidth 32 (BitVec.extractLsb' 0 64 v1),
+                 signExtendFromWidth 32 (BitVec.extractLsb' 0 64 v2))
+              | .w32 =>
+                (maskToWidth 32 (BitVec.extractLsb' 0 64 v1),
+                 maskToWidth 32 (BitVec.extractLsb' 0 64 v2))
+              | .x64 =>
+                (BitVec.extractLsb' 0 64 v1, BitVec.extractLsb' 0 64 v2)
+            let s3 := writeGpr64 (writeGpr64 s2 rt r1) rt2 r2
             Except.ok (applyWriteback s3 rn wb)
+  | .stp width rt rt2 rn mode =>
+    let hasWb := match mode with | .signedOffset _ => false | _ => true
+    if hasWb && rn != 31#5 && (rn == rt || rn == rt2) then
+      Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let (addr, wb) := calcPairAddr s rn width.scale mode
+        let eb := width.elemBytes
+        let v1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt))
+        let v2 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt2))
+        match bus.write s addr eb v1 bus.isUnpriv false with
+        | Except.error f => Except.error f
+        | Except.ok s1 =>
+          match bus.write s1 (addr + BitVec.ofNat 64 eb) eb v2 bus.isUnpriv false with
+          | Except.error f => Except.error f
+          | Except.ok s2 =>
+            Except.ok (applyWriteback (clearExclOnStore s2 addr (2 * eb)) rn wb)
+  | .ldar size rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes false with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv true with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          Except.ok (writeGpr64 s1 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
+  | .stlr size rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes true with
+      | some f => Except.error f
+      | none =>
+        let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
+        match bus.write s addr size.bytes v bus.isUnpriv true with
+        | Except.error f => Except.error f
+        | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
+  | .ldapr size rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes false with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv true with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          Except.ok (writeGpr64 s1 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
+  | .ldapur signed target64 size rt rn imm9 =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
+      match checkLse2Align s addr size.bytes false with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv true with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let res := loadResultToGpr signed target64 size val
+          Except.ok (writeGpr64 s1 rt res)
+  | .stlur size rt rn imm9 =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn + BitVec.signExtend 64 imm9
+      match checkLse2Align s addr size.bytes true with
+      | some f => Except.error f
+      | none =>
+        let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s rt))
+        match bus.write s addr size.bytes v bus.isUnpriv true with
+        | Except.error f => Except.error f
+        | Except.ok s1 => Except.ok (clearExclOnStore s1 addr size.bytes)
+  | .ldxr acq size rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkNaturalAlign s addr size.bytes false with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv acq with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let s2 := { s1 with excl := { valid := true, addr := addr, sizeBytes := size.bytes } }
+          Except.ok (writeGpr64 s2 rt (maskToWidth size.bits (BitVec.extractLsb' 0 64 val)))
+  | .stxr rel size ws wt rn =>
+    let addr := readGprOrSp64 s rn
+    if ws != 31#5 && (ws == wt || ws == rn) then
+      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        match checkNaturalAlign s addr size.bytes true with
+        | some f => Except.error f
+        | none =>
+          if s.excl.valid && s.excl.addr == addr && s.excl.sizeBytes == size.bytes then
+            let v := BitVec.zeroExtend 128 (maskToWidth size.bits (readGpr64 s wt))
+            match bus.write s addr size.bytes v bus.isUnpriv rel with
+            | Except.error f => Except.error f
+            | Except.ok s1 =>
+              let s2 := { s1 with excl := ExclusiveMonitor.clear }
+              Except.ok (writeGpr32 s2 ws 0#32)
+          else
+            let s1 := { s with excl := ExclusiveMonitor.clear }
+            Except.ok (writeGpr32 s1 ws 1#32)
+  | .ldxp acq is64 rt rt2 rn =>
+    let addr := readGprOrSp64 s rn
+    if rt == rt2 then
+      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let eb := if is64 then 8 else 4
+        match checkNaturalAlign s addr (2 * eb) false with
+        | some f => Except.error f
+        | none =>
+          match bus.read s addr eb bus.isUnpriv acq with
+          | Except.error f => Except.error f
+          | Except.ok (v1, s1) =>
+            match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv acq with
+            | Except.error f => Except.error f
+            | Except.ok (v2, s2) =>
+              let r1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
+              let r2 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v2)
+              let s3 := { s2 with excl := { valid := true, addr := addr, sizeBytes := 2 * eb } }
+              Except.ok (writeGpr64 (writeGpr64 s3 rt r1) rt2 r2)
+  | .stxp rel is64 ws wt wt2 rn =>
+    let addr := readGprOrSp64 s rn
+    if ws != 31#5 && (ws == wt || ws == wt2 || ws == rn) then
+      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let eb := if is64 then 8 else 4
+        match checkNaturalAlign s addr (2 * eb) true with
+        | some f => Except.error f
+        | none =>
+          if s.excl.valid && s.excl.addr == addr && s.excl.sizeBytes == 2 * eb then
+            let v1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s wt))
+            let v2 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s wt2))
+            match bus.write s addr eb v1 bus.isUnpriv rel with
+            | Except.error f => Except.error f
+            | Except.ok s1 =>
+              match bus.write s1 (addr + BitVec.ofNat 64 eb) eb v2 bus.isUnpriv rel with
+              | Except.error f => Except.error f
+              | Except.ok s2 =>
+                let s3 := { s2 with excl := ExclusiveMonitor.clear }
+                Except.ok (writeGpr32 s3 ws 0#32)
+          else
+            let s1 := { s with excl := ExclusiveMonitor.clear }
+            Except.ok (writeGpr32 s1 ws 1#32)
+  | .clrex _ =>
+    Except.ok { s with excl := ExclusiveMonitor.clear }
+  | .ldAtomic op ord size rs rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes true with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
+          let argVal := readGpr64 s rs
+          let newVal := computeAtomic op size.bits oldVal argVal
+          match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 newVal) bus.isUnpriv ord.isRelease with
+          | Except.error f => Except.error f
+          | Except.ok s2 =>
+            Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rt oldVal)
+  | .swp ord size rs rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes true with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
+          let newVal := maskToWidth size.bits (readGpr64 s rs)
+          match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 newVal) bus.isUnpriv ord.isRelease with
+          | Except.error f => Except.error f
+          | Except.ok s2 =>
+            Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rt oldVal)
+  | .cas ord size rs rt rn =>
+    match checkSpAlign s rn with
+    | some f => Except.error f
+    | none =>
+      let addr := readGprOrSp64 s rn
+      match checkLse2Align s addr size.bytes true with
+      | some f => Except.error f
+      | none =>
+        match bus.read s addr size.bytes bus.isUnpriv ord.isAcquire with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let oldVal := maskToWidth size.bits (BitVec.extractLsb' 0 64 val)
+          let expected := maskToWidth size.bits (readGpr64 s rs)
+          if oldVal == expected then
+            let desired := maskToWidth size.bits (readGpr64 s rt)
+            match bus.write s1 addr size.bytes (BitVec.zeroExtend 128 desired) bus.isUnpriv ord.isRelease with
+            | Except.error f => Except.error f
+            | Except.ok s2 =>
+              Except.ok (writeGpr64 (clearExclOnStore s2 addr size.bytes) rs oldVal)
+          else
+            Except.ok (writeGpr64 s1 rs oldVal)
+  | .casp ord is64 rs rt rn =>
+    let addr := readGprOrSp64 s rn
+    if rs.getLsbD 0 || rt.getLsbD 0 then
+      Except.error (mkFault .ecUnknown 0#25 addr s.pc)
+    else
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let eb := if is64 then 8 else 4
+        match checkNaturalAlign s addr (2 * eb) true with
+        | some f => Except.error f
+        | none =>
+          let rs1 := rs + 1#5
+          let rt1 := rt + 1#5
+          match bus.read s addr eb bus.isUnpriv ord.isAcquire with
+          | Except.error f => Except.error f
+          | Except.ok (v0, s1) =>
+            match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv ord.isAcquire with
+            | Except.error f => Except.error f
+            | Except.ok (v1, s2) =>
+              let old0 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v0)
+              let old1 := maskToWidth (eb * 8) (BitVec.extractLsb' 0 64 v1)
+              let exp0 := maskToWidth (eb * 8) (readGpr64 s rs)
+              let exp1 := maskToWidth (eb * 8) (readGpr64 s rs1)
+              if old0 == exp0 && old1 == exp1 then
+                let des0 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt))
+                let des1 := BitVec.zeroExtend 128 (maskToWidth (eb * 8) (readGpr64 s rt1))
+                match bus.write s2 addr eb des0 bus.isUnpriv ord.isRelease with
+                | Except.error f => Except.error f
+                | Except.ok s3 =>
+                  match bus.write s3 (addr + BitVec.ofNat 64 eb) eb des1 bus.isUnpriv ord.isRelease with
+                  | Except.error f => Except.error f
+                  | Except.ok s4 =>
+                    Except.ok (writeGpr64 (writeGpr64 (clearExclOnStore s4 addr (2 * eb)) rs old0) rs1 old1)
+              else
+                Except.ok (writeGpr64 (writeGpr64 s2 rs old0) rs1 old1)
+  | .ldrFp size rt rn mode =>
+    match fpSimdLoadStoreTrap? s with
+    | some f => Except.error f
+    | none =>
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let (addr, wb) := calcAddr s rn size.scale mode
+        match bus.read s addr size.bytes bus.isUnpriv false with
+        | Except.error f => Except.error f
+        | Except.ok (val, s1) =>
+          let s2 := writeVreg s1 rt val
+          Except.ok (applyWriteback s2 rn wb)
+  | .strFp size rt rn mode =>
+    match fpSimdLoadStoreTrap? s with
+    | some f => Except.error f
+    | none =>
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let (addr, wb) := calcAddr s rn size.scale mode
+        match bus.write s addr size.bytes (readVreg s rt) bus.isUnpriv false with
+        | Except.error f => Except.error f
+        | Except.ok s1 =>
+          Except.ok (applyWriteback (clearExclOnStore s1 addr size.bytes) rn wb)
+  | .ldpFp width rt rt2 rn mode =>
+    match fpSimdLoadStoreTrap? s with
+    | some f => Except.error f
+    | none =>
+      if rt == rt2 then
+        Except.error (mkFault .ecUnknown 0#25 (readGprOrSp64 s rn) s.pc)
+      else
+        match checkSpAlign s rn with
+        | some f => Except.error f
+        | none =>
+          let (addr, wb) := calcPairAddr s rn width.scale mode
+          let eb := width.elemBytes
+          match bus.read s addr eb bus.isUnpriv false with
+          | Except.error f => Except.error f
+          | Except.ok (v1, s1) =>
+            match bus.read s1 (addr + BitVec.ofNat 64 eb) eb bus.isUnpriv false with
+            | Except.error f => Except.error f
+            | Except.ok (v2, s2) =>
+              let s3 := writeVreg (writeVreg s2 rt v1) rt2 v2
+              Except.ok (applyWriteback s3 rn wb)
   | .stpFp width rt rt2 rn mode =>
     match fpSimdLoadStoreTrap? s with
     | some f => Except.error f
     | none =>
-      let (addr, wb) := calcPairAddr s rn width.scale mode
-      let eb := width.elemBytes
-      match bus.write s addr eb (readVreg s rt) bus.isUnpriv false with
-      | Except.error f => Except.error f
-      | Except.ok s1 =>
-        match bus.write s1 (addr + BitVec.ofNat 64 eb) eb (readVreg s rt2) bus.isUnpriv false with
+      match checkSpAlign s rn with
+      | some f => Except.error f
+      | none =>
+        let (addr, wb) := calcPairAddr s rn width.scale mode
+        let eb := width.elemBytes
+        match bus.write s addr eb (readVreg s rt) bus.isUnpriv false with
         | Except.error f => Except.error f
-        | Except.ok s2 =>
-          Except.ok (applyWriteback (clearExclOnStore s2 addr (2 * eb)) rn wb)
+        | Except.ok s1 =>
+          match bus.write s1 (addr + BitVec.ofNat 64 eb) eb (readVreg s rt2) bus.isUnpriv false with
+          | Except.error f => Except.error f
+          | Except.ok s2 =>
+            Except.ok (applyWriteback (clearExclOnStore s2 addr (2 * eb)) rn wb)
 
 def readOk (res : Except Fault ArchState) : Option ArchState :=
   match res with
@@ -1416,16 +1559,20 @@ theorem fpAccessSize_roundtrip (sz : FpAccessSize) :
   cases sz <;> rfl
 
 theorem ldxr_sets_exclusive_monitor (s : ArchState) (size : AccessSize) (rt rn : GprIdx)
-    (acq : Bool) (h : rt.toNat < 31) :
+    (acq : Bool) (h : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkNaturalAlign s (readGprOrSp64 s rn) size.bytes false = none) :
     match execLoadStore (flatMemBus) (.ldxr acq size rt rn) s with
     | Except.ok s' =>
       s'.excl.valid = true ∧ s'.excl.addr = readGprOrSp64 s rn ∧ s'.excl.sizeBytes = size.bytes
     | Except.error _ => False := by
-  simp [execLoadStore, flatMemBus, writeGpr64, h]
+  simp [execLoadStore, hsp, hal, flatMemBus, writeGpr64, h]
 
 theorem stxr_succeeds_writes_zero (s : ArchState) (size : AccessSize) (ws wt rn : GprIdx)
     (rel : Bool) (hws : ws.toNat < 31)
     (hguard : ws ≠ wt ∧ ws ≠ rn)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkNaturalAlign s (readGprOrSp64 s rn) size.bytes true = none)
     (hvalid : s.excl.valid = true)
     (haddr : s.excl.addr = readGprOrSp64 s rn)
     (hsize : s.excl.sizeBytes = size.bytes) :
@@ -1435,12 +1582,14 @@ theorem stxr_succeeds_writes_zero (s : ArchState) (size : AccessSize) (ws wt rn 
     | Except.error _ => False := by
   have hg1 : ¬(ws != 31#5 && (ws == wt || ws == rn)) = true := by
     simp [hguard.1, hguard.2]
-  simp [execLoadStore, flatMemBus, hg1, hvalid, haddr, hsize,
+  simp [execLoadStore, flatMemBus, hg1, hsp, hal, hvalid, haddr, hsize,
     writeGpr32, writeGpr64, readGpr32, readGpr64, hws]
 
 theorem stxr_fails_without_monitor_writes_one (s : ArchState) (size : AccessSize)
     (ws wt rn : GprIdx) (rel : Bool) (hws : ws.toNat < 31)
     (hguard : ws ≠ wt ∧ ws ≠ rn)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkNaturalAlign s (readGprOrSp64 s rn) size.bytes true = none)
     (hinvalid : s.excl.valid = false) :
     match execLoadStore (flatMemBus) (.stxr rel size ws wt rn) s with
     | Except.ok s' =>
@@ -1448,12 +1597,14 @@ theorem stxr_fails_without_monitor_writes_one (s : ArchState) (size : AccessSize
     | Except.error _ => False := by
   have hg1 : ¬(ws != 31#5 && (ws == wt || ws == rn)) = true := by
     simp [hguard.1, hguard.2]
-  simp [execLoadStore, hg1, hinvalid,
+  simp [execLoadStore, hg1, hsp, hal, hinvalid,
     writeGpr32, writeGpr64, readGpr32, readGpr64, hws]
 
 theorem stxr_fails_addr_mismatch_writes_one (s : ArchState) (size : AccessSize)
     (ws wt rn : GprIdx) (rel : Bool) (hws : ws.toNat < 31)
     (hguard : ws ≠ wt ∧ ws ≠ rn)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkNaturalAlign s (readGprOrSp64 s rn) size.bytes true = none)
     (hvalid : s.excl.valid = true)
     (hmismatch : s.excl.addr ≠ readGprOrSp64 s rn) :
     match execLoadStore (flatMemBus) (.stxr rel size ws wt rn) s with
@@ -1462,7 +1613,7 @@ theorem stxr_fails_addr_mismatch_writes_one (s : ArchState) (size : AccessSize)
     | Except.error _ => False := by
   have hg1 : ¬(ws != 31#5 && (ws == wt || ws == rn)) = true := by
     simp [hguard.1, hguard.2]
-  simp [execLoadStore, hg1, hvalid, hmismatch,
+  simp [execLoadStore, hg1, hsp, hal, hvalid, hmismatch,
     writeGpr32, writeGpr64, readGpr32, readGpr64, hws]
 
 theorem stxr_overlap_rejected (s : ArchState) (size : AccessSize) (ws rn : GprIdx) (rel : Bool)
@@ -1478,18 +1629,22 @@ theorem clrex_clears_exclusive_monitor (s : ArchState) (crm : BitVec 4) :
 
 theorem cas_match_swaps_and_returns_old (s : ArchState) (ord : MemOrdering)
     (rs rt rn : GprIdx) (hrs : rs.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none)
     (hmatch : s.mem.readLe64 (readGprOrSp64 s rn) = readGpr64 s rs) :
     match execLoadStore (flatMemBus) (.cas ord .x64 rs rt rn) s with
     | Except.ok s' =>
       s'.mem.readLe64 (readGprOrSp64 s rn) = readGpr64 s rt ∧
       readGpr64 s' rs = readGpr64 s rs
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, hmatch]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, hmatch]
   simp [writeGpr64, readGpr64, hrs, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem cas_mismatch_preserves_mem_and_returns_old (s : ArchState) (ord : MemOrdering)
     (rs rt rn : GprIdx) (hrs : rs.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none)
     (hmismatch : s.mem.readLe64 (readGprOrSp64 s rn) ≠ readGpr64 s rs) :
     match execLoadStore (flatMemBus) (.cas ord .x64 rs rt rn) s with
     | Except.ok s' =>
@@ -1498,87 +1653,98 @@ theorem cas_mismatch_preserves_mem_and_returns_old (s : ArchState) (ord : MemOrd
     | Except.error _ => False := by
   have hne : (s.mem.readLe64 (readGprOrSp64 s rn) == readGpr64 s rs) = false :=
     beq_eq_false_iff_ne.mpr hmismatch
-  simp only [execLoadStore, flatMemBus, readMemLe, maskToWidth_64,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128,
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, maskToWidth_64,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128,
     hne, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrs]
 
 theorem ldadd_returns_old_and_adds (s : ArchState) (ord : MemOrdering)
-    (rs rt rn : GprIdx) (hrt : rt.toNat < 31) :
+    (rs rt rn : GprIdx) (hrt : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none) :
     match execLoadStore (flatMemBus) (.ldAtomic .add ord .x64 rs rt rn) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readGprOrSp64 s rn) ∧
       s'.mem.readLe64 (readGprOrSp64 s rn) =
         s.mem.readLe64 (readGprOrSp64 s rn) + readGpr64 s rs
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem ldclr_clears_bits (s : ArchState) (ord : MemOrdering)
-    (rs rt rn : GprIdx) (hrt : rt.toNat < 31) :
+    (rs rt rn : GprIdx) (hrt : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none) :
     match execLoadStore (flatMemBus) (.ldAtomic .clr ord .x64 rs rt rn) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readGprOrSp64 s rn) ∧
       s'.mem.readLe64 (readGprOrSp64 s rn) =
         s.mem.readLe64 (readGprOrSp64 s rn) &&& (~~~(readGpr64 s rs))
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem ldeor_xors_bits (s : ArchState) (ord : MemOrdering)
-    (rs rt rn : GprIdx) (hrt : rt.toNat < 31) :
+    (rs rt rn : GprIdx) (hrt : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none) :
     match execLoadStore (flatMemBus) (.ldAtomic .eor ord .x64 rs rt rn) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readGprOrSp64 s rn) ∧
       s'.mem.readLe64 (readGprOrSp64 s rn) =
         s.mem.readLe64 (readGprOrSp64 s rn) ^^^ readGpr64 s rs
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem ldset_sets_bits (s : ArchState) (ord : MemOrdering)
-    (rs rt rn : GprIdx) (hrt : rt.toNat < 31) :
+    (rs rt rn : GprIdx) (hrt : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none) :
     match execLoadStore (flatMemBus) (.ldAtomic .set ord .x64 rs rt rn) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readGprOrSp64 s rn) ∧
       s'.mem.readLe64 (readGprOrSp64 s rn) =
         s.mem.readLe64 (readGprOrSp64 s rn) ||| readGpr64 s rs
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64, computeAtomic,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem swp_exchanges (s : ArchState) (ord : MemOrdering)
-    (rs rt rn : GprIdx) (hrt : rt.toNat < 31) :
+    (rs rt rn : GprIdx) (hrt : rt.toNat < 31)
+    (hsp : checkSpAlign s rn = none)
+    (hal : checkLse2Align s (readGprOrSp64 s rn) 8 true = none) :
     match execLoadStore (flatMemBus) (.swp ord .x64 rs rt rn) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readGprOrSp64 s rn) ∧
       s'.mem.readLe64 (readGprOrSp64 s rn) = readGpr64 s rs
     | Except.error _ => False := by
-  simp only [execLoadStore, flatMemBus, readMemLe, writeMemLe, maskToWidth_64,
-    AccessSize.bytes, AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
+  simp only [execLoadStore, hsp, AccessSize.bytes, hal, flatMemBus, readMemLe, writeMemLe, maskToWidth_64,
+    AccessSize.bits, extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt, clearExclOnStore_mem, mem_readLe64_writeLe64]
 
 theorem ldr_base_31_reads_sp (s : ArchState) (rt : GprIdx) (imm12 : BitVec 12)
-    (hrt : rt.toNat < 31) :
+    (hrt : rt.toNat < 31) (hsp : checkSpAlign s 31#5 = none) :
     match execLoadStore (flatMemBus) (.ldstReg true false false .x64 rt 31#5 (.uimm imm12)) s with
     | Except.ok s' =>
       readGpr64 s' rt = s.mem.readLe64 (readSp s + (BitVec.zeroExtend 64 imm12 <<< 3))
     | Except.error _ => False := by
-  simp only [execLoadStore, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth_64,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth_64,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, readGprOrSp64, applyWriteback,
     extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [writeGpr64, readGpr64, hrt]
 
-theorem str_rt_31_stores_zero (s : ArchState) (rn : GprIdx) (imm12 : BitVec 12) :
+theorem str_rt_31_stores_zero (s : ArchState) (rn : GprIdx) (imm12 : BitVec 12)
+    (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldstReg false false false .x64 31#5 rn (.uimm imm12)) s with
     | Except.ok s' =>
       s'.mem.readLe64 (readGprOrSp64 s rn + (BitVec.zeroExtend 64 imm12 <<< 3)) = 0#64
     | Except.error _ => False := by
-  simp only [execLoadStore, calcAddr, flatMemBus, writeMemLe, maskToWidth_64,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, writeMemLe, maskToWidth_64,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, readGpr64_xzr, applyWriteback,
     extractLsb'_zeroExtend_64_128, Bool.false_eq_true, Bool.false_and, ↓reduceIte]
   simp [clearExclOnStore_mem, mem_readLe64_writeLe64]
@@ -1594,9 +1760,9 @@ theorem ldp_writeback_overlap_rejected (s : ArchState) (pw : PairWidth) (rt rt2 
     isFault (execLoadStore (flatMemBus) (.ldp pw rt rt2 rt2 (.postIndex imm7)) s) = true := by
   simp [execLoadStore, isFault, hrt, hrt2]
 
-theorem stp_xzr_sp_preindex_succeeds (s : ArchState) :
+theorem stp_xzr_sp_preindex_succeeds (s : ArchState) (hsp : checkSpAlign s 31#5 = none) :
     isFault (execLoadStore (flatMemBus) (.stp .x64 31#5 31#5 31#5 (.preIndex 0x7e#7)) s) = false := by
-  simp [execLoadStore, flatMemBus, isFault]
+  simp [execLoadStore, hsp, flatMemBus, isFault]
 
 theorem ldpFp_same_index_as_base_succeeds (s : ArchState) :
     isFault (execLoadStore
@@ -1606,7 +1772,7 @@ theorem ldpFp_same_index_as_base_succeeds (s : ArchState) :
   have htrap : fpSimdLoadStoreTrap? (writeSysReg s SysRegId.CPACR_EL1 3145728#64) = none := by
     unfold fpSimdLoadStoreTrap?
     cases hel : s.pstate.el <;> simp [readSysReg, writeSysReg, hel]
-  simp [execLoadStore, htrap, flatMemBus, isFault]
+  simp [execLoadStore, htrap, checkSpAlign, flatMemBus, isFault]
 
 theorem ldrFp_fpen_traps (s : ArchState)
     (hel : s.pstate.el = .el0)
@@ -1626,31 +1792,34 @@ theorem ldrLit_sw64_reads_4_bytes (s : ArchState) (rt : GprIdx)
   simp [execLoadStore, flatMemBus, hpc, isFault, hal]
 
 theorem str_overlapping_clears_excl (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
+    (hsp : checkSpAlign s rn = none)
     (hvalid : s.excl.valid = true)
     (haddr : s.excl.addr = readGprOrSp64 s rn + (BitVec.zeroExtend 64 imm12 <<< 3))
     (hsize : s.excl.sizeBytes = 8) :
     match execLoadStore (flatMemBus) (.ldstReg false false false .x64 rt rn (.uimm imm12)) s with
     | Except.ok s' => s'.excl = ExclusiveMonitor.clear
     | Except.error _ => False := by
-  simp only [execLoadStore, calcAddr, flatMemBus, writeMemLe, maskToWidth_64,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, writeMemLe, maskToWidth_64,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, applyWriteback,
     Bool.false_eq_true, Bool.false_and, ↓reduceIte, clearExclOnStore,
     hvalid, haddr, hsize, Bool.true_and]
   simp
 
-theorem stp_pair_stores_both (s : ArchState) (rt rt2 rn : GprIdx) (imm7 : BitVec 7) :
+theorem stp_pair_stores_both (s : ArchState) (rt rt2 rn : GprIdx) (imm7 : BitVec 7)
+    (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.stp .x64 rt rt2 rn (.signedOffset imm7)) s with
     | Except.ok s' =>
       let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< 3)
       s'.mem.readLe64 (addr + 8#64) = readGpr64 s rt2
     | Except.error _ => False := by
-  simp only [execLoadStore, calcPairAddr, flatMemBus, writeMemLe, PairWidth.elemBytes,
+  simp only [execLoadStore, hsp, calcPairAddr, flatMemBus, writeMemLe, PairWidth.elemBytes,
     PairWidth.scale, applyWriteback, extractLsb'_zeroExtend_64_128,
     Bool.false_eq_true, Bool.false_and, Bool.and_self, ↓reduceIte]
   simp [clearExclOnStore_mem, mem_readLe64_writeLe64, maskToWidth]
 
 theorem ldp_pair_loads_both (s : ArchState) (rt rt2 rn : GprIdx) (imm7 : BitVec 7)
-    (hrt : rt.toNat < 31) (hrt2 : rt2.toNat < 31) (hne : rt ≠ rt2) :
+    (hrt : rt.toNat < 31) (hrt2 : rt2.toNat < 31) (hne : rt ≠ rt2)
+    (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldp .x64 rt rt2 rn (.signedOffset imm7)) s with
     | Except.ok s' =>
       let addr := readGprOrSp64 s rn + (BitVec.signExtend 64 imm7 <<< 3)
@@ -1658,19 +1827,19 @@ theorem ldp_pair_loads_both (s : ArchState) (rt rt2 rn : GprIdx) (imm7 : BitVec 
       readGpr64 s' rt2 = s.mem.readLe64 (addr + 8#64)
     | Except.error _ => False := by
   have hbeq : (rt == rt2) = false := beq_eq_false_iff_ne.mpr hne
-  simp only [execLoadStore, calcPairAddr, flatMemBus, readMemLe, PairWidth.elemBytes,
+  simp only [execLoadStore, hsp, calcPairAddr, flatMemBus, readMemLe, PairWidth.elemBytes,
     PairWidth.scale, applyWriteback, hbeq, Bool.false_eq_true, Bool.false_and, Bool.false_or,
     ↓reduceIte, extractLsb'_zeroExtend_64_128]
   exact ⟨by rw [readGpr64_write_other _ _ _ _ hne.symm, readGpr64_write_same _ _ _ hrt],
          by rw [readGpr64_write_same _ _ _ hrt2]⟩
 
 theorem ldr32_zero_extends_upper (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
-    (hrt : rt.toNat < 31) :
+    (hrt : rt.toNat < 31) (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldstReg true false false .w32 rt rn (.uimm imm12)) s with
     | Except.ok s' =>
       BitVec.extractLsb' 32 32 (readGpr64 s' rt) = 0#32
     | Except.error _ => False := by
-  simp only [execLoadStore, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, applyWriteback,
     writeGpr64, readGpr64, hrt, ↓reduceDIte, ↓reduceIte, Bool.false_eq_true, Bool.false_and, Bool.and_self]
   apply BitVec.eq_of_getLsbD_eq
@@ -1679,7 +1848,7 @@ theorem ldr32_zero_extends_upper (s : ArchState) (rt rn : GprIdx) (imm12 : BitVe
   simp [hi]
 
 theorem ldrsw_sign_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
-    (hrt : rt.toNat < 31) :
+    (hrt : rt.toNat < 31) (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldstReg true true true .w32 rt rn (.uimm imm12)) s with
     | Except.ok s' =>
       readGpr64 s' rt =
@@ -1694,18 +1863,18 @@ theorem ldrsw_sign_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
     have h64 : i < 64 := by omega
     have h128 : i < 128 := by omega
     simp [hi, h64, h128]
-  simp only [execLoadStore, calcAddr, flatMemBus, readMemLe, loadResultToGpr, signExtendFromWidth,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, readMemLe, loadResultToGpr, signExtendFromWidth,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, applyWriteback,
     Bool.false_eq_true, Bool.false_and, Bool.and_self, ↓reduceIte, hext]
   exact readGpr64_write_same _ _ _ hrt
 
 theorem ldrb_zero_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
-    (hrt : rt.toNat < 31) :
+    (hrt : rt.toNat < 31) (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldstReg true false false .b8 rt rn (.uimm imm12)) s with
     | Except.ok s' =>
       BitVec.extractLsb' 8 56 (readGpr64 s' rt) = 0#56
     | Except.error _ => False := by
-  simp only [execLoadStore, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, readMemLe, loadResultToGpr, maskToWidth,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, applyWriteback,
     writeGpr64, readGpr64, hrt, ↓reduceDIte, ↓reduceIte, Bool.false_eq_true, Bool.false_and, Bool.and_self]
   apply BitVec.eq_of_getLsbD_eq
@@ -1714,7 +1883,7 @@ theorem ldrb_zero_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
   simp [hi]
 
 theorem ldrsb_sign_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
-    (hrt : rt.toNat < 31) :
+    (hrt : rt.toNat < 31) (hsp : checkSpAlign s rn = none) :
     match execLoadStore (flatMemBus) (.ldstReg true true true .b8 rt rn (.uimm imm12)) s with
     | Except.ok s' =>
       readGpr64 s' rt =
@@ -1729,7 +1898,7 @@ theorem ldrsb_sign_extends (s : ArchState) (rt rn : GprIdx) (imm12 : BitVec 12)
     have h64 : i < 64 := by omega
     have h128 : i < 128 := by omega
     simp [hi, h64, h128]
-  simp only [execLoadStore, calcAddr, flatMemBus, readMemLe, loadResultToGpr, signExtendFromWidth,
+  simp only [execLoadStore, hsp, calcAddr, flatMemBus, readMemLe, loadResultToGpr, signExtendFromWidth,
     AccessSize.bytes, AccessSize.bits, AccessSize.scale, applyWriteback,
     Bool.false_eq_true, Bool.false_and, Bool.and_self, ↓reduceIte, hext]
   exact readGpr64_write_same _ _ _ hrt
@@ -1748,16 +1917,18 @@ theorem flatMemBus_device_misaligned_faults (s : ArchState) :
   simp [flatMemBus, isFault, isAligned]
 
 theorem ldtr_honors_uao (s : ArchState) (rt rn : GprIdx) (imm9 : BitVec 9)
+    (hsp : checkSpAlign s rn = none)
     (hpan : s.pstate.pan = true) (hel : s.pstate.el = .el1) (huao : s.pstate.uao = true) :
     isFault (execLoadStore (flatMemBus (fun _ => false) true (fun _ => true))
       (.ldtr false false .x64 rt rn imm9) s) = true := by
-  simp [execLoadStore, flatMemBus, isFault, hpan, hel, huao]
+  simp [execLoadStore, hsp, flatMemBus, isFault, hpan, hel, huao]
 
 theorem ldtr_unpriv_bypasses_pan (s : ArchState) (rt rn : GprIdx) (imm9 : BitVec 9)
+    (hsp : checkSpAlign s rn = none)
     (hpan : s.pstate.pan = true) (hel : s.pstate.el = .el1) (huao : s.pstate.uao = false) :
     isFault (execLoadStore (flatMemBus (fun _ => false) true (fun _ => true))
       (.ldtr false false .x64 rt rn imm9) s) = false := by
-  simp [execLoadStore, flatMemBus, isFault, hpan, hel, huao]
+  simp [execLoadStore, hsp, flatMemBus, isFault, hpan, hel, huao]
 
 theorem ldrLit_loads_pc_relative (s : ArchState) (rt : GprIdx) (imm19 : BitVec 19)
     (hrt : rt.toNat < 31) :

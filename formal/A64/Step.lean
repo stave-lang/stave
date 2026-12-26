@@ -174,11 +174,18 @@ private def evalExtr (wd : Width) (vn vm : BitVec 64) (lsb : Nat) : BitVec 64 :=
     let concat := (vn.setWidth 128 <<< 64) ||| vm.setWidth 128
     (concat >>> (lsb % 64)).setWidth 64
 
-private def evalAddr (s : State) (mw : MemWidth) (addr : AddrMode)
+def maskMemWidth (mw : MemWidth) (v : BitVec 64) : BitVec 64 :=
+  match mw with
+  | .b => (v.setWidth 8).setWidth 64
+  | .h => (v.setWidth 16).setWidth 64
+  | .w => (v.setWidth 32).setWidth 64
+  | .x => v
+
+private def evalAddr (s : State) (mw : MemWidth) (addr : AddrMode) (checkSpAlign : Bool := true)
     : Except FaultKind (BitVec 64 × Option (Reg × BitVec 64)) :=
   let checkSp (base : Reg) : Except FaultKind (BitVec 64) :=
     let bv := s.readGprSp base .x
-    if base == Reg.sp && !isAligned bv 16 then
+    if checkSpAlign && base == Reg.sp && !isAligned bv 16 then
       Except.error .spAlign
     else
       Except.ok bv
@@ -499,7 +506,7 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
         let val := s.readGpr rt mw.toWidth
         .next (advance (writeMem (applyWb s wb) mw eff val))
   | .ldp wd rt1 rt2 addr =>
-    if rt1 == rt2 && rt1 != Reg.zr then .unmodeled rawWord s
+    if rt1 == rt2 then .unmodeled rawWord s
     else
       match evalPairAddr s wd addr with
       | .error e => .fault e s
@@ -533,34 +540,44 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
           let s1 := writeMem (applyWb s wb) mw eff v1
           .next (advance (writeMem s1 mw (eff + off2) v2))
   | .prfm op addr =>
-    match evalAddr s .x addr with
+    match evalAddr s .x addr false with
     | .error e      => .fault e s
     | .ok (eff, _)  => .ask (.prefetch op eff) s
   | .ldar mw rt rn =>
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
       .ask (.atomic .load mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
   | .stlr mw rt rn =>
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
-      let val := s.readGpr rt mw.toWidth
+      let val := maskMemWidth mw (s.readGpr rt .x)
       .ask (.atomic .store mw .release addr val 0#64 rt Reg.zr rn) s
   | .ldaxr mw rt rn =>
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
       .ask (.atomic .ldaxr mw .acquire addr 0#64 0#64 rt Reg.zr rn) s
   | .stlxr mw rs rt rn =>
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if rs == rt || (rs == rn && rn != Reg.sp) then
+      .unmodeled rawWord s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
-      let val := s.readGpr rt mw.toWidth
+      let val := maskMemWidth mw (s.readGpr rt .x)
       .ask (.atomic .stlxr mw .release addr val 0#64 rt rs rn) s
   | .clrex imm4 =>
     .ask (.clrex imm4) s
@@ -568,8 +585,10 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
-      let val := s.readGpr rs mw.toWidth
+      let val := maskMemWidth mw (s.readGpr rs .x)
       let aop := match op with
         | .ldadd => AtomicOp.ldadd
         | .ldclr => AtomicOp.ldclr
@@ -581,9 +600,11 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     let addr := s.readGprSp rn .x
     if rn == Reg.sp && !isAligned addr 16 then
       .fault .spAlign s
+    else if !isAligned addr mw.bytes then
+      .fault (.memAlign addr) s
     else
-      let cmp := s.readGpr rs mw.toWidth
-      let val := s.readGpr rt mw.toWidth
+      let cmp := maskMemWidth mw (s.readGpr rs .x)
+      let val := maskMemWidth mw (s.readGpr rt .x)
       .ask (.atomic .cas mw ord addr val cmp rt rs rn) s
   | .barrier kind =>
     .ask (.barrier kind) s
@@ -593,8 +614,12 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     .ask (.hint kind) s
   | .pac kind =>
     .ask (.pac kind) s
+  | .mrs rt .nzcv =>
+    .next (advance (s.writeGpr rt .x (s.readSysReg .nzcv)))
   | .mrs rt sr =>
     .ask (.sysRead sr rt) s
+  | .msr .nzcv rt =>
+    .next (advance (s.writeSysReg .nzcv (s.readGpr rt .x)))
   | .msr sr rt =>
     .ask (.sysWrite sr rt (s.readGpr rt .x)) s
   | .msrImm op1 crm op2 =>
@@ -626,5 +651,91 @@ def step (s : State) : StepOut :=
       match decode rawWord with
       | none       => .fault (.illegalInsn rawWord) s
       | some instr => execInstr s rawWord instr
+
+def applyOutside (q : OutsideQ) (a : OutsideA) (s : State) : StepOut :=
+  match a with
+  | .fault k => .fault k s
+  | _ =>
+    match q, a with
+    | .barrier _, .ok => .next (advance s)
+    | .clrex _, .ok => .next (advance s)
+    | .pstateWrite _ _ _, .ok => .next (advance s)
+    | .cacheOp _ _ _ _ _, .ok => .next (advance s)
+    | .tlbOp _ _ _ _, .ok => .next (advance s)
+    | .prefetch _ _, .ok => .next (advance s)
+    | .hint _, .ok => .next (advance s)
+    | .pac (.bti _), .ok => .next (advance s)
+    | .pac .paciasp, .val v => .next (advance (s.writeGpr 30#5 .x v))
+    | .pac .paciasp, .ok => .next (advance s)
+    | .pac .autiasp, .val v => .next (advance (s.writeGpr 30#5 .x v))
+    | .pac .autiasp, .ok => .next (advance s)
+    | .pac (.xpaci rd), .val v => .next (advance (s.writeGpr rd .x v))
+    | .pac (.xpaci _), .ok => .next (advance s)
+    | .sysRead sr rt, .val v => .next (advance ((s.writeSysReg sr v).writeGpr rt .x v))
+    | .sysRead sr rt, .ok => .next (advance (s.writeGpr rt .x (s.readSysReg sr)))
+    | .sysWrite sr _ val, .ok => .next (advance (s.writeSysReg sr val))
+    | .eret, .val npc => .next (s.setPc npc)
+    | .atomic op mw _ addr val cmp rt rs _, ans =>
+      match op, ans with
+      | .load, .val v | .ldaxr, .val v =>
+        .next (advance (s.writeGpr rt mw.toWidth (maskMemWidth mw v)))
+      | .store, .ok =>
+        .next (advance (writeMem s mw addr (maskMemWidth mw val)))
+      | .stlxr, .val st =>
+        let ok := (st.setWidth 32) == 0#32
+        let s1 := if ok then writeMem s mw addr (maskMemWidth mw val) else s
+        .next (advance (s1.writeGpr rs .w st))
+      | .stlxr, .pair _ st =>
+        let s1 := if st == 0#32 then writeMem s mw addr (maskMemWidth mw val) else s
+        .next (advance (s1.writeGpr rs .w (st.setWidth 64)))
+      | .ldadd, .val old =>
+        let mOld := maskMemWidth mw old
+        let nv := maskMemWidth mw (mOld + maskMemWidth mw val)
+        .next (advance ((writeMem s mw addr nv).writeGpr rt mw.toWidth mOld))
+      | .ldclr, .val old =>
+        let mOld := maskMemWidth mw old
+        let nv := maskMemWidth mw (mOld &&& ~~~(maskMemWidth mw val))
+        .next (advance ((writeMem s mw addr nv).writeGpr rt mw.toWidth mOld))
+      | .ldeor, .val old =>
+        let mOld := maskMemWidth mw old
+        let nv := maskMemWidth mw (mOld ^^^ maskMemWidth mw val)
+        .next (advance ((writeMem s mw addr nv).writeGpr rt mw.toWidth mOld))
+      | .ldset, .val old =>
+        let mOld := maskMemWidth mw old
+        let nv := maskMemWidth mw (mOld ||| maskMemWidth mw val)
+        .next (advance ((writeMem s mw addr nv).writeGpr rt mw.toWidth mOld))
+      | .swp, .val old =>
+        let mOld := maskMemWidth mw old
+        let nv := maskMemWidth mw val
+        .next (advance ((writeMem s mw addr nv).writeGpr rt mw.toWidth mOld))
+      | .cas, .val old =>
+        let mOld := maskMemWidth mw old
+        let s1 := if mOld == maskMemWidth mw cmp then writeMem s mw addr (maskMemWidth mw val) else s
+        .next (advance (s1.writeGpr rs mw.toWidth mOld))
+      | _, _ => .unmodeled 0#32 s
+    | _, _ => .unmodeled 0#32 s
+
+def localOutside (q : OutsideQ) (s : State) : OutsideA :=
+  match q with
+  | .sysRead sr _ => .val (s.readSysReg sr)
+  | .sysWrite _ _ _ => .ok
+  | .barrier _ | .clrex _ | .hint _ | .prefetch _ _ | .cacheOp _ _ _ _ _ | .tlbOp _ _ _ _ | .pstateWrite _ _ _ => .ok
+  | .pac _ => .ok
+  | .atomic op mw _ addr _ _ _ _ _ =>
+    match op with
+    | .load | .ldaxr | .ldadd | .ldclr | .ldeor | .ldset | .swp | .cas =>
+      match readMem s mw addr with
+      | some v => .val v
+      | none => .fault (.memUnmapped addr)
+    | .store =>
+      if checkMapped s addr mw.bytes then .ok else .fault (.memUnmapped addr)
+    | .stlxr =>
+      if checkMapped s addr mw.bytes then .val 0#64 else .fault (.memUnmapped addr)
+  | .eret => .val (s.readSysReg .elr_el1)
+
+def stepWith (oracle : OutsideQ → State → OutsideA) (s : State) : StepOut :=
+  match step s with
+  | .ask q s' => applyOutside q (oracle q s') s'
+  | other => other
 
 end A64

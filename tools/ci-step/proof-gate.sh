@@ -338,6 +338,10 @@ faults() {
     wrong "planted faults"
   }
   say "$(tail -1 "$OUT/planted.txt")"
+  sh "$ROOT/formal/scripts/irhal/check.sh" "$BIN/irproof" > "$OUT/irhal.txt" 2>&1 || {
+    cat "$OUT/irhal.txt"
+    wrong "hal parity"
+  }
   "$BIN/irrun" --held "$GATE/planted-runs/held.ir" > "$OUT/held.txt" 2>&1
   if [ "$(grep -c '^irrun: changed behind a shared reference: changed\.' "$OUT/held.txt")" -ne 3 ] || ! grep -q '^irrun: held: .* 3 changed$' "$OUT/held.txt"; then
     cat "$OUT/held.txt"

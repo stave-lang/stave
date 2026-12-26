@@ -144,6 +144,7 @@ pub struct FileList {
     pub issues: manifest_check.Issues,
     pub links: Links,
     pub link_of_file: vec.Vec<u32>,
+    link_file: vec.Vec<u32>,
     pub system_library: string.String,
     pub link: u8,
     pub lib_stack: u64,
@@ -179,6 +180,7 @@ impl FileList {
             issues: manifest_check.Issues.new(),
             links: Links.new(),
             link_of_file: vec.Vec::<u32>.new(),
+            link_file: vec.Vec::<u32>.new(),
             system_library: string.String.new(),
             link: LINK_EXE,
             lib_stack: manifest_check.LibConfig.default().stack,
@@ -191,11 +193,33 @@ impl FileList {
     }
 
     pub fn linked_file(&self, r: usize) -> u32 {
+        if r < self.link_file.len() { return self.link_file.as_slice()[r]; }
         for f in 0..self.file_pkg.len() {
             if self.file_pkg.as_slice()[f] == self.links.pkg.as_slice()[r] && names_module(self.links.module.get_ref(r).as_bytes(), self.module.get_ref(f).as_bytes()) { return f as% u32; }
         }
         return NONE;
     }
+}
+
+fn same_norm_module(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for k in 0..a.len() {
+        let ak = if a[k] == SLASH then 46u8 else a[k];
+        let bk = if b[k] == SLASH then 46u8 else b[k];
+        if ak != bk { return false; }
+    }
+    return true;
+}
+
+fn mod_hash(pkg: u32, path: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = (h ^ (pkg as u64)) *% 0x0000_0100_0000_01b3;
+    h = (h ^ 0xff) *% 0x0000_0100_0000_01b3;
+    for k in 0..path.len() {
+        let b = if path[k] == SLASH then 46u8 else path[k];
+        h = (h ^ (b as u64)) *% 0x0000_0100_0000_01b3;
+    }
+    return h;
 }
 
 fn names_module(key: &[u8], path: &[u8]) -> bool {
@@ -985,12 +1009,53 @@ fn ordered(l: &mut Loader) -> FileList {
     }
     out.link_of_file = col.filled(forder.len(), NONE);
     out.links = mem.replace(&mut l.links, Links.new());
-    for r in 0..out.links.len() {
-        let p = rank.as_slice()[out.links.pkg.as_slice()[r] as usize];
-        out.links.pkg.as_mut_slice()[r] = p;
-        if !out.links.on.as_slice()[r] { continue; }
-        let f = out.linked_file(r);
-        if f != NONE { out.link_of_file.as_mut_slice()[f as usize] = r as% u32; }
+    let nf = out.file_pkg.len();
+    let nl = out.links.len();
+    out.link_file = col.filled(nl, NONE);
+    if nl > 0 && nf > 0 {
+        let mut cap: usize = 16;
+        while cap < nf * 2 + 2 {
+            cap = cap * 2;
+        }
+        let mask = cap - 1;
+        let mut slots = col.filled(cap, NONE);
+        for f in 0..nf {
+            let pkg = out.file_pkg.as_slice()[f];
+            let mpath = out.module.get_ref(f).as_bytes();
+            let mut pos = (mod_hash(pkg, mpath) as usize) & mask;
+            while slots.as_slice()[pos] != NONE {
+                let ef = slots.as_slice()[pos] as usize;
+                if out.file_pkg.as_slice()[ef] == pkg && same_norm_module(mpath, out.module.get_ref(ef).as_bytes()) { break; }
+                pos = (pos + 1) & mask;
+            }
+            if slots.as_slice()[pos] == NONE {
+                slots.as_mut_slice()[pos] = f as% u32;
+            }
+        }
+        for r in 0..nl {
+            let p = rank.as_slice()[out.links.pkg.as_slice()[r] as usize];
+            out.links.pkg.as_mut_slice()[r] = p;
+            let key = out.links.module.get_ref(r).as_bytes();
+            let mut pos = (mod_hash(p, key) as usize) & mask;
+            let mut found = NONE;
+            while slots.as_slice()[pos] != NONE {
+                let f = slots.as_slice()[pos] as usize;
+                if out.file_pkg.as_slice()[f] == p && names_module(key, out.module.get_ref(f).as_bytes()) {
+                    found = f as% u32;
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+            out.link_file.as_mut_slice()[r] = found;
+            if out.links.on.as_slice()[r] && found != NONE {
+                out.link_of_file.as_mut_slice()[found as usize] = r as% u32;
+            }
+        }
+    } else {
+        for r in 0..nl {
+            let p = rank.as_slice()[out.links.pkg.as_slice()[r] as usize];
+            out.links.pkg.as_mut_slice()[r] = p;
+        }
     }
     return out;
 }

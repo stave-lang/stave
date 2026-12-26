@@ -138,7 +138,7 @@ theorem execInstr_nonbranch_advances_pc (s s' : State) (raw : BitVec 32) (instr 
     repeat (first | split at h | contradiction)
   all_goals
     cases h
-    try simp [advance, setPc_pc, setNzcv_pc, writeGpr_preserves_pc, writeGprSp_pc, writeMem_pc, applyWb_pc]
+    try simp [advance, setPc_pc, setNzcv_pc, writeGpr_preserves_pc, writeGprSp_pc, writeMem_pc, applyWb_pc, State.writeSysReg]
     repeat (first | split | rfl | simp [writeGpr_preserves_pc, writeGprSp_pc])
 
 theorem step_nonbranch_advances_pc (s s' : State) (w : BitVec 32) (instr : Instr)
@@ -156,11 +156,12 @@ theorem barrier_never_next (s : State) (raw : BitVec 32) (k : BarrierKind) :
     (execInstr s raw (.barrier k)).isNext = false := rfl
 
 theorem ldar_asks (s : State) (raw : BitVec 32) (mw : MemWidth) (rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
     execInstr s raw (.ldar mw rt rn) =
       .ask (.atomic .load mw .acquire (s.readGprSp rn .x) 0#64 0#64 rt Reg.zr rn) s := by
   unfold execInstr
-  rcases hsp with h | h <;> simp [h]
+  rcases hsp with h | h <;> simp [h, hal]
 
 theorem ldar_sp_unaligned_faults (s : State) (raw : BitVec 32) (mw : MemWidth) (rt : Reg)
     (hsp : isAligned s.sp 16 = false) :
@@ -168,33 +169,50 @@ theorem ldar_sp_unaligned_faults (s : State) (raw : BitVec 32) (mw : MemWidth) (
   unfold execInstr State.readGprSp Reg.sp State.maskWidth
   simp [hsp]
 
-theorem stlr_asks (s : State) (raw : BitVec 32) (mw : MemWidth) (rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
-    execInstr s raw (.stlr mw rt rn) =
-      .ask (.atomic .store mw .release (s.readGprSp rn .x) (s.readGpr rt mw.toWidth) 0#64 rt Reg.zr rn) s := by
+theorem ldar_unaligned_faults (s : State) (raw : BitVec 32) (mw : MemWidth) (rt rn : Reg)
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = false) :
+    execInstr s raw (.ldar mw rt rn) = .fault (.memAlign (s.readGprSp rn .x)) s := by
   unfold execInstr
-  rcases hsp with h | h <;> simp [h]
+  rcases hsp with h | h <;> simp [h, hal]
+
+theorem stlr_asks (s : State) (raw : BitVec 32) (mw : MemWidth) (rt rn : Reg)
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
+    execInstr s raw (.stlr mw rt rn) =
+      .ask (.atomic .store mw .release (s.readGprSp rn .x) (maskMemWidth mw (s.readGpr rt .x)) 0#64 rt Reg.zr rn) s := by
+  unfold execInstr
+  rcases hsp with h | h <;> simp [h, hal]
 
 theorem ldaxr_asks (s : State) (raw : BitVec 32) (mw : MemWidth) (rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
     execInstr s raw (.ldaxr mw rt rn) =
       .ask (.atomic .ldaxr mw .acquire (s.readGprSp rn .x) 0#64 0#64 rt Reg.zr rn) s := by
   unfold execInstr
-  rcases hsp with h | h <;> simp [h]
+  rcases hsp with h | h <;> simp [h, hal]
 
 theorem stlxr_asks (s : State) (raw : BitVec 32) (mw : MemWidth) (rs rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hcu1 : rs ≠ rt) (hcu2 : rs ≠ rn ∨ rn = Reg.sp)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
     execInstr s raw (.stlxr mw rs rt rn) =
-      .ask (.atomic .stlxr mw .release (s.readGprSp rn .x) (s.readGpr rt mw.toWidth) 0#64 rt rs rn) s := by
+      .ask (.atomic .stlxr mw .release (s.readGprSp rn .x) (maskMemWidth mw (s.readGpr rt .x)) 0#64 rt rs rn) s := by
   unfold execInstr
-  rcases hsp with h | h <;> simp [h]
+  rcases hsp with h | h <;> rcases hcu2 with hc | hc
+  · simp [h, hcu1, hc, hal]
+  · exact absurd hc h
+  · simp [h, hcu1, hc, hal]
+  · subst hc
+    simp [h, hcu1, hal]
 
 theorem clrex_asks (s : State) (raw : BitVec 32) (imm4 : BitVec 4) :
     execInstr s raw (.clrex imm4) = .ask (.clrex imm4) s := rfl
 
 theorem lse_asks (s : State) (raw : BitVec 32) (op : LseOp) (mw : MemWidth)
     (ord : MemOrder) (rs rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
     execInstr s raw (.lse op mw ord rs rt rn) =
       .ask (.atomic
         (match op with
@@ -203,23 +221,62 @@ theorem lse_asks (s : State) (raw : BitVec 32) (op : LseOp) (mw : MemWidth)
          | .ldeor => AtomicOp.ldeor
          | .ldset => AtomicOp.ldset
          | .swp   => AtomicOp.swp)
-        mw ord (s.readGprSp rn .x) (s.readGpr rs mw.toWidth) 0#64 rt rs rn) s := by
+        mw ord (s.readGprSp rn .x) (maskMemWidth mw (s.readGpr rs .x)) 0#64 rt rs rn) s := by
   unfold execInstr
-  rcases hsp with h | h <;> (simp [h]; cases op <;> rfl)
+  rcases hsp with h | h <;> (simp [h, hal]; cases op <;> rfl)
 
 theorem cas_asks (s : State) (raw : BitVec 32) (mw : MemWidth)
     (ord : MemOrder) (rs rt rn : Reg)
-    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true) :
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (hal : isAligned (s.readGprSp rn .x) mw.bytes = true) :
     execInstr s raw (.cas mw ord rs rt rn) =
-      .ask (.atomic .cas mw ord (s.readGprSp rn .x) (s.readGpr rt mw.toWidth) (s.readGpr rs mw.toWidth) rt rs rn) s := by
+      .ask (.atomic .cas mw ord (s.readGprSp rn .x) (maskMemWidth mw (s.readGpr rt .x)) (maskMemWidth mw (s.readGpr rs .x)) rt rs rn) s := by
   unfold execInstr
-  rcases hsp with h | h <;> simp [h]
+  rcases hsp with h | h <;> simp [h, hal]
 
-theorem mrs_asks (s : State) (raw : BitVec 32) (rt : Reg) (sr : SysReg) :
-    execInstr s raw (.mrs rt sr) = .ask (.sysRead sr rt) s := rfl
+theorem mrs_asks (s : State) (raw : BitVec 32) (rt : Reg) (sr : SysReg)
+    (hnzcv : sr ≠ .nzcv) :
+    execInstr s raw (.mrs rt sr) = .ask (.sysRead sr rt) s := by
+  cases sr <;> first | exact absurd rfl hnzcv | rfl
 
-theorem msr_asks (s : State) (raw : BitVec 32) (sr : SysReg) (rt : Reg) :
-    execInstr s raw (.msr sr rt) = .ask (.sysWrite sr rt (s.readGpr rt .x)) s := rfl
+theorem msr_asks (s : State) (raw : BitVec 32) (sr : SysReg) (rt : Reg)
+    (hnzcv : sr ≠ .nzcv) :
+    execInstr s raw (.msr sr rt) = .ask (.sysWrite sr rt (s.readGpr rt .x)) s := by
+  cases sr <;> first | exact absurd rfl hnzcv | rfl
+
+theorem mrs_nzcv_steps (s : State) (raw : BitVec 32) (rt : Reg) :
+    execInstr s raw (.mrs rt .nzcv) = .next (advance (s.writeGpr rt .x (s.readSysReg .nzcv))) := rfl
+
+theorem msr_nzcv_steps (s : State) (raw : BitVec 32) (rt : Reg) :
+    execInstr s raw (.msr .nzcv rt) = .next (advance (s.writeSysReg .nzcv (s.readGpr rt .x))) := rfl
+
+theorem applyOutside_fault (q : OutsideQ) (k : FaultKind) (s : State) :
+    applyOutside q (.fault k) s = .fault k s := rfl
+
+theorem applyOutside_sysWrite_reads_back (s : State) (sr : SysReg) (rt : Reg) (v : BitVec 64)
+    (hnzcv : sr ≠ .nzcv) :
+    match applyOutside (.sysWrite sr rt v) .ok s with
+    | .next s' => s'.pc = s.pc + 4#64 ∧ s'.readSysReg sr = v
+    | _ => False := by
+  unfold applyOutside advance State.setPc State.writeSysReg State.readSysReg
+  cases sr <;> simp_all
+
+theorem ldp_same_reg_unmodeled (s : State) (raw : BitVec 32) (wd : Width) (rt : Reg) (addr : PairAddrMode) :
+    execInstr s raw (.ldp wd rt rt addr) = .unmodeled raw s := by
+  unfold execInstr
+  simp
+
+theorem stlxr_alias_unmodeled (s : State) (raw : BitVec 32) (mw : MemWidth) (rs rt rn : Reg)
+    (hsp : rn ≠ Reg.sp ∨ isAligned (s.readGprSp rn .x) 16 = true)
+    (halias : rs = rt ∨ (rs = rn ∧ rn ≠ Reg.sp)) :
+    execInstr s raw (.stlxr mw rs rt rn) = .unmodeled raw s := by
+  unfold execInstr
+  rcases hsp with h | h <;> rcases halias with rfl | ⟨rfl, hne⟩ <;> simp_all
+
+theorem prfm_misaligned_sp_asks :
+    ∃ s : State, s.sp = 8#64 ∧
+      execInstr s 0xf98003e0#32 (.prfm 0#5 (.unsignedOff 31#5 0#12)) = .ask (.prefetch 0#5 8#64) s :=
+  ⟨{ State.empty with sp := 8#64 }, rfl, rfl⟩
 
 theorem msrImm_asks (s : State) (raw : BitVec 32) (op1 : BitVec 3) (crm : BitVec 4) (op2 : BitVec 3) :
     execInstr s raw (.msrImm op1 crm op2) = .ask (.pstateWrite op1 crm op2) s := rfl

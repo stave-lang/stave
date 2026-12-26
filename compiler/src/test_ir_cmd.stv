@@ -97,3 +97,34 @@ test fn the_printed_module_is_checked_without_verify_phases() {
     let (code, _, err) = run(1, ir_cmd.SHOW_OUTPUT, false, 0, ir_cmd.SHOW_OUTPUT);
     debug.assert(code == 3 && says(err.as_slice(), "t.ir: internal error: base: "), "the output");
 }
+
+fn run_target_late(target: &str, late_on: u64) -> (i32, vec.Vec<u8>, vec.Vec<u8>) {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("stave.ir 4 \""));
+    src.extend_from_slice(mem.str_bytes(target));
+    src.extend_from_slice(mem.str_bytes("\" release checked\ntype t0 int s 32\nmain @0\nfn @0 main.main() -> t0 {\nb0():\n  ret 0\n}\n"));
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "target input loads");
+    let mut lim = decide.Limits.table();
+    debug.assert(lim.set(mem.str_bytes("rounds"), 1), "rounds is a limit");
+    debug.assert(lim.set(mem.str_bytes("late"), late_on), "late is a limit");
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let corrupt = fn(m: &mut model.Module, at: u64, after: u8) {
+        if at != 0 || after != ir_cmd.SHOW_LATE { return; }
+        let f = m.main as usize;
+        m.fn_ret.as_mut_slice()[f] = 99u32;
+    };
+    let code = ir_cmd.optimize(&file, &mut ld.m, &lim, lim.rounds, ir_cmd.SHOW_LATE, false, corrupt, &mut out, &mut err);
+    return (code, out, err);
+}
+
+test fn dump_phase_late_follows_late_limit_and_target_phases() {
+    let (c_on, _, e_on) = run_target_late("x86_64-linux-v2", 1);
+    debug.assert(c_on == 3 && says(e_on.as_slice(), "t.ir: internal error: late: "), "late runs on phased target with late=1");
+    let (c_off, o_off, e_off) = run_target_late("x86_64-linux-v2", 0);
+    debug.assert(c_off == 0 && e_off.len() == 0 && o_off.len() > 0, "late skipped when late=0");
+    let (c_wasm, o_wasm, e_wasm) = run_target_late("wasm32", 1);
+    debug.assert(c_wasm == 0 && e_wasm.len() == 0 && o_wasm.len() > 0, "late skipped on target without phases");
+}

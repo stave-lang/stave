@@ -145,6 +145,7 @@ def plantedIn (dir : String) : IO UInt32 := do
   let mut bad := 0
   let mut n := 0
   let mut w := 0
+  let mut h := 0
   let mut opens := 0
   for s in stages do
     for (d, on, change) in [(s!"{dir}/{s.name}", "", id), (s!"{dir}/{s.name}", "on wasm32: ", onWasm), (s!"{dir}/wasm/{s.name}", "wasm32: ", id)] do
@@ -156,15 +157,22 @@ def plantedIn (dir : String) : IO UInt32 := do
       if on == "" then n := n + k else w := w + k
       opens := opens + v.opens.length
       bad := bad + v.faults.length
+  let vh := planted Arms.stage (← texts [s!"{dir}/hal/in.ir", s!"{dir}/hal/out.ir"]) (← IO.FS.readFile s!"{dir}/hal/list.txt") open_
+  for l in vh.lines do IO.println s!"  aarch64-none: {l}"
+  for l in vh.opens do IO.println s!"open: aarch64-none: {l}"
+  for l in vh.faults do IO.println s!"FAULT: aarch64-none: {l}"
+  h := (vh.lines.filter fun l => (l.splitOn ": refused, ").length > 1).length
+  opens := opens + vh.opens.length
+  bad := bad + vh.faults.length
   for l in open_ do
     unless stages.any fun s => l.startsWith (s.name ++ " ") do
       IO.println s!"FAULT: open.txt names no stage: {l}"
       bad := bad + 1
   let (ill, worse) ← wellIn s!"{dir}/wf.txt"
   bad := bad + worse
-  if n == 0 || w <= n || ill == 0 then IO.println "FAULT: no planted fault was refused"
-  IO.println s!"{n} planted faults refused, {w} on wasm32, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {bad} faults of the gate"
-  return if bad == 0 && n > 0 && w > n && ill > 0 then 0 else 1
+  if n == 0 || w <= n || h == 0 || ill == 0 then IO.println "FAULT: no planted fault was refused"
+  IO.println s!"{n} planted faults refused, {w} on wasm32, {h} on aarch64-none, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {bad} faults of the gate"
+  return if bad == 0 && n > 0 && w > n && h > 0 && ill > 0 then 0 else 1
 
 def plantedOne (stageName dir : String) : IO UInt32 := do
   let some s := stages.find? (·.name == stageName) | do IO.eprintln s!"irproof: no stage {stageName}"; return 2

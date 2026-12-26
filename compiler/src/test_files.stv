@@ -514,3 +514,28 @@ test fn the_root_package_decides_the_link_mode() {
     debug.assert(run.issues.len() == 1 && run.issues.case.as_slice()[0] == manifest_check.C_LIB_RUN && run.link == files.LINK_LIB, "`[run]` in a library written for C");
     debug.assert(read.issues.len() == 0 && other.issues.len() == 0, "`[run]` in a library nobody writes for C");
 }
+
+test fn large_link_table_matches_slash_modules_in_linear_time() {
+    let dir = test_kit.scratch_dir("link-table-scale");
+    let root = f"{dir}/app";
+    io.create_dir_all(f"{root}/src/sub".as_str()).unwrap();
+    let mut toml = string.String.from_str("name = \"app\"\n[target.x86_64-linux.link]\n");
+    let n: usize = 400;
+    for i in 0..n {
+        toml.push_str(f"\"sub.m{i}\" = \"libm{i}.so.1\"\n".as_str());
+        io.write_file(f"{root}/src/sub/m{i}.stv".as_str(), mem.str_bytes("pub fn f() {}\n")).unwrap();
+    }
+    io.write_file(f"{root}/src/main.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
+    io.write_file(f"{root}/stave.toml".as_str(), toml.as_bytes()).unwrap();
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: files.LINK_EXE };
+    let fl = files.discover(root.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &t);
+    let mut matched: usize = 0;
+    for r in 0..fl.links.len() {
+        let f = fl.linked_file(r);
+        debug.assert(f != idx.NONE, "every link entry matches its slash module");
+        debug.assert(text.eq(fl.library_of(f), fl.links.library.get_ref(r).as_bytes()), "library matches");
+        matched = matched + 1;
+    }
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(matched == n, "all link entries matched");
+}
