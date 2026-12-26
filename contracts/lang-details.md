@@ -657,12 +657,31 @@ not past it.
 
 ## §3 Must-consume
 
-A pending-operation type of std stands for work that is still running (device work, a queued
-operation). Dropping it would lose its result or error and free what the work still uses, so it
-has no implicit drop: a value is consumed only by passing it to a method that takes it by `self`,
-and an implicit drop on any path is an error, also the early return of `?`. The types are a closed
-list of fixed paths in contracts/intrinsics.md; each has its own diagnostic (`gpu.Launch`: E1104).
-No syntax marks such a type.
+A must-consume type stands for work that is still running (device work, a queued operation) or for
+a state that must be left in order. Dropping it would lose its result or error and free what the
+work still uses, so it has no implicit drop: a value is consumed only by a method of its type that
+takes it by `self`, or moved out, and an implicit drop on any path is E1104, also the early return
+of `?`. The types are `std.gpu.Launch` and every type with `impl MustConsume for T {}`.
+
+A value that holds one (a struct, tuple, array, or enum with a part of such a type) must be taken
+apart, and each part consumed. What counts as an implicit drop:
+
+- the end of the scope, a `return`, `break`, `continue`, or `?` while the value may be held on some
+  path; also in a `self` method of a type that only holds one. In a `self` method of the
+  must-consume type itself the value counts as consumed, its must-consume parts do not;
+- an assignment over it. Over a local that holds none on every path (moved out, or still
+  `Option.None`) it is no drop. Over a field or an element it is one when the whole value may hold
+  one, and through a reference always: take the old value out with `mem.replace`;
+- a part a pattern does not bind (`_`), an array element a `for` does not bind or does not reach;
+- a call that gives it to a type parameter whose value the callee drops, directly or through its
+  own calls (`mem.drop`, `unwrap_or`, `Vec.clear`; as a fn value too: `mem.drop::<T>`). A type whose
+  `Drop` impl drops values of a type parameter (`Vec<T>`) holds one for this rule, empty or not.
+
+A `match`, a `let .. else`, and `?` tell the variants apart: where the variant matched has no
+must-consume part (`Option.None`, `Result.Err(_)` of a `Result<Launch, Error>`) nothing is left to
+consume. A test such as `is_some()` does not. `mem.forget` is a move (a view cannot be forgotten:
+E0412, `gpu.Launch` included). After `&mut` of an `Option` local, or of any value that holds must-consume
+parts, the value may hold them again.
 
 ## §3 Locks and completion waits
 

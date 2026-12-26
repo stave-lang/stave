@@ -2692,8 +2692,8 @@ missing_field_unbound_neg.stv:10:23: error[E0208]: missing field `xs` in a liter
   missing_field_unbound_neg.stv:10:23: `xs` not given
   fix: give every field: `xs: <value>`
 === conformance/types/must_consume.stv
-must_consume.stv:19:9: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
-  must_consume.stv:19:9: scope ends here
+must_consume.stv:21:5: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
+  must_consume.stv:21:5: scope ends here
   must_consume.stv:19:27: `b` created here
   fix: consume `b` by value before the end of the scope
 must_consume.stv:40:1: error[E1104]: `MustConsume` value `b` goes out of scope without being consumed
@@ -2725,6 +2725,123 @@ must_consume.stv:76:15: error[E0201]: mismatched types: expected `DmaBuf<u8, 2>`
   must_consume.stv:24:17: `DmaBuf<u8, 2>` required by this
   fix: write a value of type `DmaBuf<u8, 2>` here, or change what requires `DmaBuf<u8, 2>`
   help: `main.take_dom2` is declared `fn take_dom2(b: DmaBuf<u8, 2u32>)`
+=== conformance/types/must_consume_lost.stv
+must_consume_lost.stv:54:19: error[E1104]: `MustConsume` value `self` goes out of scope without being consumed
+  must_consume_lost.stv:54:19: scope ends here
+  must_consume_lost.stv:54:12: `self` created here
+  fix: consume `self` by value before the end of the scope
+must_consume_lost.stv:93:1: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:93:1: scope ends here
+  must_consume_lost.stv:91:13: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_lost.stv:100:1: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:100:1: scope ends here
+  must_consume_lost.stv:96:13: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_lost.stv:104:1: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:104:1: scope ends here
+  must_consume_lost.stv:103:9: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_lost.stv:108:1: error[E1104]: `MustConsume` value `e` goes out of scope without being consumed
+  must_consume_lost.stv:108:1: scope ends here
+  must_consume_lost.stv:107:9: `e` created here
+  fix: consume `e` by value before the end of the scope
+must_consume_lost.stv:112:1: error[E1104]: `MustConsume` value `a` goes out of scope without being consumed
+  must_consume_lost.stv:112:1: scope ends here
+  must_consume_lost.stv:111:9: `a` created here
+  fix: consume `a` by value before the end of the scope
+must_consume_lost.stv:116:1: error[E1104]: `MustConsume` value `h` goes out of scope without being consumed
+  must_consume_lost.stv:116:1: scope ends here
+  must_consume_lost.stv:115:9: `h` created here
+  fix: consume `h` by value before the end of the scope
+must_consume_lost.stv:120:9: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:120:9: scope ends here
+  must_consume_lost.stv:118:19: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_lost.stv:127:9: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:127:9: scope ends here
+  must_consume_lost.stv:125:11: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_lost.stv:139:1: error[E1104]: `MustConsume` value `e` goes out of scope without being consumed
+  must_consume_lost.stv:139:1: scope ends here
+  must_consume_lost.stv:133:16: `e` created here
+  fix: consume `e` by value before the end of the scope
+must_consume_lost.stv:143:9: error[E1104]: `MustConsume` value `o` goes out of scope without being consumed
+  must_consume_lost.stv:143:9: scope ends here
+  must_consume_lost.stv:141:15: `o` created here
+  fix: consume `o` by value before the end of the scope
+must_consume_lost.stv:225:1: error[E1104]: `MustConsume` value `e` goes out of scope without being consumed
+  must_consume_lost.stv:225:1: scope ends here
+  must_consume_lost.stv:220:14: `e` created here
+  fix: consume `e` by value before the end of the scope
+must_consume_lost.stv:229:9: error[E1104]: `MustConsume` value `e` goes out of scope without being consumed
+  must_consume_lost.stv:229:9: scope ends here
+  must_consume_lost.stv:227:14: `e` created here
+  fix: consume `e` by value before the end of the scope
+must_consume_lost.stv:236:5: error[E1104]: this assignment drops a `Lin` that must be consumed
+  must_consume_lost.stv:236:5: the old value is lost here
+  fix: take the old value out with `mem.replace` and consume it
+must_consume_lost.stv:243:5: error[E1104]: this assignment drops a `Lin` that must be consumed
+  must_consume_lost.stv:243:5: the old value is lost here
+  fix: take the old value out with `mem.replace` and consume it
+must_consume_lost.stv:248:5: error[E1104]: this assignment drops a `Lin` that must be consumed
+  must_consume_lost.stv:248:5: the old value is lost here
+  fix: take the old value out with `mem.replace` and consume it
+must_consume_lost.stv:253:5: error[E1104]: this assignment drops a `Option<Lin>` that must be consumed
+  must_consume_lost.stv:253:5: the old value is lost here
+  fix: take the old value out with `mem.replace` and consume it
+must_consume_lost.stv:258:9: error[E1104]: this pattern drops a `Lin` that must be consumed
+  must_consume_lost.stv:258:9: a part is not bound here
+  fix: bind the part to a name and consume it
+must_consume_lost.stv:263:9: error[E1104]: this pattern drops a `Lin` that must be consumed
+  must_consume_lost.stv:263:9: a part is not bound here
+  fix: bind the part to a name and consume it
+must_consume_lost.stv:269:14: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_lost.stv:269:14: scope ends here
+  must_consume_lost.stv:269:14: `_` created here
+  fix: consume `_` by value before the end of the scope
+must_consume_lost.stv:276:31: error[E1104]: `main.Cover.gone` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:276:31: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:280:5: error[E1104]: `main.finish_it` drops the `Cover<Lin>` it is given, which must be consumed
+  must_consume_lost.stv:280:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:284:5: error[E1104]: `main.eat` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:284:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:288:5: error[E1104]: `main.through` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:288:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:300:5: error[E1104]: `main.Eat.eat_one` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:300:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:312:5: error[E1104]: `main.Sink.put` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:312:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:316:9: error[E1104]: `std.mem.drop` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:316:9: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:324:13: error[E1104]: `std.mem.drop` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:324:13: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:328:5: error[E1104]: `std.core.Result.unwrap_or` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:328:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:334:1: error[E1104]: `MustConsume` value `v` goes out of scope without being consumed
+  must_consume_lost.stv:334:1: scope ends here
+  must_consume_lost.stv:332:17: `v` created here
+  fix: consume `v` by value before the end of the scope
+must_consume_lost.stv:337:5: error[E1104]: `std.vec.Vec.clear` drops the `Lin` it is given, which must be consumed
+  must_consume_lost.stv:337:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_lost.stv:340:35: error[E1104]: `MustConsume` value `v` goes out of scope without being consumed
+  must_consume_lost.stv:340:35: scope ends here
+  must_consume_lost.stv:340:21: `v` created here
+  fix: consume `v` by value before the end of the scope
+must_consume_lost.stv:345:1: error[E1104]: `MustConsume` value `o` goes out of scope without being consumed
+  must_consume_lost.stv:345:1: scope ends here
+  must_consume_lost.stv:343:13: `o` created here
+  fix: consume `o` by value before the end of the scope
 === conformance/types/neg_alias_adt_bounds.stv
 neg_alias_adt_bounds.stv:52:8: error[E0105]: duplicate declaration of `clash` in `main.P`
   neg_alias_adt_bounds.stv:52:8: `clash` declared again here

@@ -1,0 +1,774 @@
+import bkinds;
+import decls;
+import diag;
+import diag_borrow_sub;
+import diag_forget;
+import diag_sigs;
+import gpu_types;
+import items;
+import layout;
+import mir;
+import mir_ext;
+import mir_set;
+import modules;
+import recursion;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+
+const ALL: u64 = 0xffff_ffff_ffff_ffff;
+const OWN: u64 = 0x8000_0000_0000_0000;
+const MANY: u64 = 0x4000_0000_0000_0000;
+const MANY_AT: u32 = 62;
+
+const HOW_END: u8 = 0;
+const HOW_REPLACED: u8 = 1;
+const HOW_IGNORED: u8 = 2;
+
+struct Cell {
+    vs: u64,
+    held: u64,
+    sa: u32,
+    sb: u32,
+}
+
+impl Copy for Cell {}
+
+const EMPTY: Cell = Cell.{ vs: 0, held: 0, sa: NONE, sb: NONE };
+
+struct Loss {
+    how: u8,
+    loc: u32,
+    ty: u32,
+    held: u64,
+    sa: u32,
+    sb: u32,
+    node: u32,
+    cause: Cell,
+}
+
+impl Copy for Loss {}
+
+struct Kinds {
+    own: vec.Vec<bool>,
+    lost_args: vec.Vec<u64>,
+    held: vec.Vec<u64>,
+}
+
+struct Slots {
+    at: vec.Vec<u32>,
+    loc: vec.Vec<u32>,
+    full: vec.Vec<u64>,
+    own: vec.Vec<bool>,
+    entry: vec.Vec<Cell>,
+}
+
+pub view struct In {
+    pub src: &diag_borrow_sub.Src,
+    pub sg: &sigs.Sigs,
+    pub tc: &tc_rows.Typeck,
+    pub md: &modules.Modules,
+    pub cut: &items.Items,
+    pub bk: &bkinds.BKinds,
+}
+
+struct Calls {
+    row: vec.Vec<u32>,
+    callee: vec.Vec<u32>,
+    by_self: vec.Vec<bool>,
+}
+
+struct Sums {
+    lost: vec.Vec<u64>,
+    by_self: vec.Vec<u64>,
+}
+
+fn is_ty(t: u32) -> bool {
+    return t != NONE && t != ERR && t != UNK && !tc_rows.is_lit(t);
+}
+
+fn param_bit(i: u32) -> u64 {
+    return if i < MANY_AT then 1u64 << (i as u64) else MANY;
+}
+
+impl Kinds {
+    fn of(&self, t: u32) -> u64 {
+        return if is_ty(t) && (t as usize) < self.held.len() then self.held.as_slice()[t as usize] else 0u64;
+    }
+
+    fn is_own(&self, t: u32) -> bool {
+        return is_ty(t) && (t as usize) < self.own.len() && self.own.as_slice()[t as usize];
+    }
+
+    fn parts(&self, tab: &types.Table, pa: &layout.Parts, t: u32, vs: u64) -> u64 {
+        if !is_ty(t) || (t as usize) >= self.held.len() { return 0; }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_PARAM { return param_bit(tab.a_of(t)); }
+        if tag == types.TK_ARRAY { return self.of(tab.a_of(t)); }
+        let mut w: u64 = 0;
+        if tag == types.TK_TUPLE {
+            let es = tab.x(t);
+            for i in 0..es.len() { w = w | self.of(es[i]); }
+            return w;
+        }
+        if tag != types.TK_ADT { return 0; }
+        let lost = self.lost_args.as_slice()[tab.a_of(t) as usize];
+        if lost != 0 {
+            let xs = tab.x(t);
+            for i in 0..xs.len() / 3 {
+                if xs[3 * i] == types.GA_TYPE && lost & param_bit(i as% u32) != 0 { w = w | self.of(xs[3 * i + 1]); }
+            }
+        }
+        let ls = pa.variants(t);
+        let fs = pa.fields(t);
+        let mut at: usize = 0;
+        for v in 0..ls.len() {
+            let n = ls[v] as usize;
+            if vs & mir_ext.variant_bit(v as% u32) != 0 {
+                for k in at..at + n { w = w | self.of(fs[k]); }
+            }
+            at = at + n;
+        }
+        return w;
+    }
+
+    fn settle(&mut self, tab: &types.Table, pa: &layout.Parts) {
+        loop {
+            let mut grew = false;
+            for t in 0..self.held.len() {
+                let was = self.held.as_slice()[t];
+                let now = was | self.parts(tab, pa, t as% u32, ALL) | (if self.own.as_slice()[t] then OWN else 0u64);
+                if now != was {
+                    self.held.as_mut_slice()[t] = now;
+                    grew = true;
+                }
+            }
+            if !grew { return; }
+        }
+    }
+}
+
+fn path(m: &mir.Mir, j0: usize, plo: u32, pn: u32) -> (bool, bool) {
+    let mut behind = false;
+    let mut many = false;
+    for i in 0..pn as usize {
+        let k = m.j_kind.as_slice()[j0 + plo as usize + i];
+        if k == mir.PJ_DEREF || k == mir.PJ_DEREF_MUT || k == mir.PJ_DEREF_RAW { behind = true; }
+        if k == mir.PJ_INDEX || k == mir.PJ_COLUMN || k == mir.PJ_ELEMS { many = true; }
+    }
+    return (behind, many);
+}
+
+fn slots_of(x: &In, kd: &Kinds, b: usize, td: u32) -> Slots {
+    let s = x.src;
+    let m = s.m;
+    let tab = &x.sg.cx.tab;
+    let pa = &x.tc.tq.pa;
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let nl = m.hi(b, mir.P_LOCAL) - l0;
+    let mut sl = Slots.{ at: col.filled(nl, NONE), loc: vec.Vec::<u32>.new(), full: vec.Vec::<u64>.new(), own: vec.Vec::<bool>.new(), entry: vec.Vec::<Cell>.new() };
+    let mut self_adt = NONE;
+    if m.k.as_slice()[b] == NONE && s.ds.kind.as_slice()[td as usize] == decls.DK_METHOD && x.sg.sflags.as_slice()[td as usize] & sigs.SF_SELF_MASK == sigs.SF_SELF_VALUE {
+        let par = s.ds.parent.as_slice()[td as usize];
+        let head = if par == NONE then NONE else x.sg.cx.ty.as_slice()[par as usize];
+        if is_ty(head) && tab.tag_of(head) == types.TK_ADT { self_adt = tab.a_of(head); }
+    }
+    let gt = &x.sg.gpu.gt;
+    if self_adt != NONE && self_adt == gt.launch && td != gt.launch_wait { self_adt = NONE; }
+    let entry = m.k.as_slice()[b] == NONE && s.ds.flags.as_slice()[td as usize] & decls.F_KERNEL != 0;
+    let mut first = true;
+    for l in 0..nl {
+        let role = m.l_role.as_slice()[l0 + l];
+        let is_self = first && role == mir.R_PARAM;
+        if role == mir.R_PARAM { first = false; }
+        let ty = m.l_ty.as_slice()[l0 + l];
+        let mut full = kd.of(ty);
+        if full == 0 || role == mir.R_RESULT || role == mir.R_STATIC || role == mir.R_CAPTURE { continue; }
+        if m.l_flags.as_slice()[l0 + l] & (mir.LF_GUARD | mir.LF_STATIC_ROOT) != 0 { continue; }
+        let mut own = kd.is_own(ty);
+        if is_self && own && self_adt != NONE && tab.a_of(ty) == self_adt {
+            own = false;
+            full = kd.parts(tab, pa, ty, ALL);
+        }
+        sl.at.as_mut_slice()[l] = sl.loc.len() as% u32;
+        sl.loc.push(l as% u32);
+        sl.full.push(full);
+        sl.own.push(own);
+        let (sa, sb) = s.md.local_span_of(b, l as% u32);
+        sl.entry.push(if role == mir.R_PARAM && full != 0 && !entry then Cell.{ vs: ALL, held: full, sa: sa, sb: sb } else EMPTY);
+    }
+    return sl;
+}
+
+fn of_const(x: &In, kd: &Kinds, node: u32, want: u32) -> u64 {
+    if node == NONE { return if kd.is_own(want) then kd.of(want) else 0u64; }
+    let t = if want != NONE then want else x.tc.nty.as_slice()[node as usize];
+    let named = x.tc.fx.find_kind(x.src.tree.tok_end.as_slice()[node as usize] - 1, tc_facts.T_GLOBAL) != NONE;
+    return if named || kd.is_own(t) then kd.of(t) else 0u64;
+}
+
+fn take(x: &In, kd: &Kinds, b: usize, sl: &Slots, oi: usize, want: u32, cur: &mut [Cell]) -> Cell {
+    let m = x.src.m;
+    let mode = m.o_mode.as_slice()[oi];
+    if mode == mir.O_CONST { return Cell.{ vs: ALL, held: of_const(x, kd, m.o_node.as_slice()[oi], want), sa: NONE, sb: NONE }; }
+    let ol = m.o_local.as_slice()[oi] as usize;
+    if ol >= sl.at.len() || sl.at.as_slice()[ol] == NONE { return EMPTY; }
+    let i = sl.at.as_slice()[ol] as usize;
+    let pn = m.o_pn.as_slice()[oi];
+    let (behind, many) = path(m, m.lo(b, mir.P_PROJ), m.o_plo.as_slice()[oi], pn);
+    if behind { return EMPTY; }
+    let mut c = cur[i];
+    if mode == mir.O_MOVE && !many { cur[i] = EMPTY; }
+    if want != NONE && (pn != 0 || want != m.l_ty.as_slice()[m.lo(b, mir.P_LOCAL) + ol]) {
+        c.vs = ALL;
+        c.held = c.held & kd.of(want);
+    }
+    return if c.held != 0 then c else EMPTY;
+}
+
+fn end_slot(x: &In, sl: &Slots, i: usize, st: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+    let m = x.src.m;
+    let c = cur[i];
+    cur[i] = EMPTY;
+    if c.held == 0 { return; }
+    out.push(Loss.{ how: HOW_END, loc: sl.loc.as_slice()[i], ty: NONE, held: c.held, sa: m.stm.sa.as_slice()[st], sb: m.stm.sb.as_slice()[st], node: m.stm.node.as_slice()[st], cause: c });
+}
+
+fn left_parts(x: &In, kd: &Kinds, b: usize, sl: &Slots, blk: usize, node: u32, cur: &[Cell], out: &mut vec.Vec<Loss>) {
+    let g = x.src.md;
+    for r in g.lo(b, mir_ext.DP_LEFT)..g.hi(b, mir_ext.DP_LEFT) {
+        if g.lf_blk.as_slice()[r] as usize != blk || g.lf_node.as_slice()[r] != node { continue; }
+        let l = g.lf_local.as_slice()[r];
+        let i = sl.at.as_slice()[l as usize];
+        if i == NONE { continue; }
+        let c = cur[i as usize];
+        let ty = g.lf_ty.as_slice()[r];
+        let held = c.held & kd.of(ty);
+        if held != 0 { out.push(Loss.{ how: HOW_IGNORED, loc: l, ty: ty, held: held, sa: g.lf_sa.as_slice()[r], sb: g.lf_sb.as_slice()[r], node: NONE, cause: c }); }
+    }
+}
+
+fn ends_later(m: &mir.Mir, l: u32, st: usize, s1: usize) -> bool {
+    for n in st + 1..s1 {
+        let k = m.stm.kind.as_slice()[n];
+        if m.stm.local.as_slice()[n] == l && (k == mir.K_DEAD || (k == mir.K_DROP && m.stm.pn.as_slice()[n] == 0)) { return true; }
+    }
+    return false;
+}
+
+fn assign(x: &In, kd: &Kinds, b: usize, sl: &Slots, st: usize, oo: usize, oe: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+    let m = x.src.m;
+    let ty = m.stm.ty.as_slice()[st];
+    let rv = m.stm.rv.as_slice()[st];
+    let here = Cell.{ vs: ALL, held: 0, sa: m.stm.sa.as_slice()[st], sb: m.stm.sb.as_slice()[st] };
+    let mut v = EMPTY;
+    if rv == mir.RV_USE && oo < oe {
+        v = take(x, kd, b, sl, oo, ty, cur);
+    } else {
+        let mut got = here;
+        for oi in oo..oe {
+            let c = take(x, kd, b, sl, oi, NONE, cur);
+            got.held = got.held | c.held;
+        }
+        if rv == mir.RV_CALL {
+            got.held = kd.of(ty);
+            v = got;
+        } else if rv == mir.RV_AGG {
+            got.held = (got.held & kd.of(ty)) | (if kd.is_own(ty) then OWN else 0u64);
+            v = got;
+        }
+    }
+    let dst = m.stm.local.as_slice()[st] as usize;
+    if rv == mir.RV_REF_MUT && oo < oe {
+        let ol = m.o_local.as_slice()[oo] as usize;
+        let (behind, _) = path(m, m.lo(b, mir.P_PROJ), m.o_plo.as_slice()[oo], m.o_pn.as_slice()[oo]);
+        if !behind && ol < sl.at.len() && sl.at.as_slice()[ol] != NONE && !sl.own.as_slice()[sl.at.as_slice()[ol] as usize] {
+            let i = sl.at.as_slice()[ol] as usize;
+            let c = cur[i];
+            cur[i] = Cell.{ vs: ALL, held: sl.full.as_slice()[i], sa: if c.sa != NONE then c.sa else here.sa, sb: if c.sa != NONE then c.sb else here.sb };
+        }
+    }
+    let pn = m.stm.pn.as_slice()[st];
+    let (behind, _) = path(m, m.lo(b, mir.P_PROJ), m.stm.plo.as_slice()[st], pn);
+    let role = m.l_role.as_slice()[m.lo(b, mir.P_LOCAL) + dst];
+    let outer = behind || role == mir.R_STATIC || role == mir.R_CAPTURE;
+    let slot = sl.at.as_slice()[dst];
+    if outer || pn != 0 {
+        if m.stm.flags.as_slice()[st] & mir.SF_INIT != 0 { return; }
+        let c = if outer || slot == NONE then EMPTY else cur[slot as usize];
+        let old = if outer then kd.of(ty) else c.held & kd.of(ty);
+        if old != 0 { out.push(Loss.{ how: HOW_REPLACED, loc: dst as% u32, ty: ty, held: old, sa: here.sa, sb: here.sb, node: m.stm.node.as_slice()[st], cause: c }); }
+        if !outer && slot != NONE && v.held != 0 {
+            let at = if c.sa != NONE then c else if v.sa != NONE then v else here;
+            cur[slot as usize] = Cell.{ vs: ALL, held: c.held | v.held, sa: at.sa, sb: at.sb };
+        }
+        return;
+    }
+    if slot == NONE { return; }
+    end_slot(x, sl, slot as usize, st, cur, out);
+    if v.held != 0 {
+        let at = if v.sa != NONE then v else here;
+        cur[slot as usize] = Cell.{ vs: v.vs, held: v.held, sa: at.sa, sb: at.sb };
+    }
+}
+
+fn step(x: &In, kd: &Kinds, b: usize, sl: &Slots, blk: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+    let m = x.src.m;
+    let o0 = m.lo(b, mir.P_OPND);
+    let k = m.lo(b, mir.P_BLOCK) + blk;
+    let s0 = m.lo(b, mir.P_STMT) + m.b_stm.as_slice()[k] as usize;
+    let s1 = s0 + m.b_nstm.as_slice()[k] as usize;
+    left_parts(x, kd, b, sl, blk, NONE, cur, out);
+    for st in s0..s1 {
+        let sk = m.stm.kind.as_slice()[st];
+        let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+        let oe = oo + m.stm.opd_n.as_slice()[st] as usize;
+        if sk == mir.K_DEAD || (sk == mir.K_DROP && m.stm.pn.as_slice()[st] == 0) {
+            let i = sl.at.as_slice()[m.stm.local.as_slice()[st] as usize];
+            if i != NONE { end_slot(x, sl, i as usize, st, cur, out); }
+        } else if sk == mir.K_READ {
+            if m.stm.node.as_slice()[st] != NONE { left_parts(x, kd, b, sl, blk, m.stm.node.as_slice()[st], cur, out); }
+            for oi in oo..oe { let _ = take(x, kd, b, sl, oi, NONE, cur); }
+        } else if sk == mir.K_RETURN {
+            for oi in oo..oe { let _ = take(x, kd, b, sl, oi, NONE, cur); }
+            for i in 0..sl.loc.len() {
+                if cur[i].held != 0 && !ends_later(m, sl.loc.as_slice()[i], st, s1) { end_slot(x, sl, i, st, cur, out); }
+            }
+        } else if sk == mir.K_ASSIGN {
+            assign(x, kd, b, sl, st, oo, oe, cur, out);
+        }
+    }
+}
+
+fn narrowed(x: &In, kd: &Kinds, b: usize, sl: &Slots, i: usize, r: usize, c: Cell) -> Cell {
+    let g = x.src.md;
+    let mut n = c;
+    n.vs = c.vs & g.eg_vs.as_slice()[r];
+    if n.vs == 0 { return EMPTY; }
+    if sl.own.as_slice()[i] { return n; }
+    let ty = x.src.m.l_ty.as_slice()[x.src.m.lo(b, mir.P_LOCAL) + sl.loc.as_slice()[i] as usize];
+    n.held = c.held & kd.parts(&x.sg.cx.tab, &x.tc.tq.pa, ty, n.vs);
+    let k = g.eg_n.as_slice()[r];
+    if k != NONE {
+        let lo = g.eg_lo.as_slice()[r] as usize;
+        let mut left: u64 = 0;
+        for j in lo..lo + k as usize { left = left | kd.of(g.eg_leaf.as_slice()[j]); }
+        n.held = n.held & left;
+    }
+    return if n.held != 0 then n else EMPTY;
+}
+
+fn enter(x: &In, kd: &Kinds, b: usize, sl: &Slots, p: usize, blk: usize, prev: &[Cell], cur: &mut [Cell], tmp: &mut [Cell]) {
+    let g = x.src.md;
+    tmp.copy_from(prev);
+    for r in g.lo(b, mir_ext.DP_EDGE)..g.hi(b, mir_ext.DP_EDGE) {
+        if g.eg_src.as_slice()[r] as usize != p || g.eg_dst.as_slice()[r] as usize != blk { continue; }
+        let i = sl.at.as_slice()[g.eg_local.as_slice()[r] as usize];
+        if i == NONE || tmp[i as usize].held == 0 { continue; }
+        tmp[i as usize] = narrowed(x, kd, b, sl, i as usize, r, tmp[i as usize]);
+    }
+    for i in 0..tmp.len() {
+        let o = tmp[i];
+        if o.held == 0 { continue; }
+        let c = cur[i];
+        let at = if c.sa == NONE || (o.sa != NONE && o.sa < c.sa) then o else c;
+        cur[i] = Cell.{ vs: c.vs | o.vs, held: c.held | o.held, sa: at.sa, sb: at.sb };
+    }
+}
+
+fn losses(x: &In, kd: &Kinds, b: usize, td: u32) -> vec.Vec<Loss> {
+    let mut out = vec.Vec::<Loss>.new();
+    let sl = slots_of(x, kd, b, td);
+    let n = sl.loc.len();
+    let g = x.src.md;
+    let m = x.src.m;
+    let mut outer = false;
+    if n == 0 {
+        let s0 = m.lo(b, mir.P_STMT);
+        for st in s0..m.hi(b, mir.P_STMT) { outer = outer || (m.stm.kind.as_slice()[st] == mir.K_ASSIGN && kd.of(m.stm.ty.as_slice()[st]) != 0); }
+        if !outer { return out; }
+    }
+    let cfg = mir_set.of_body(m, b);
+    let nb = cfg.blocks();
+    let mut outs = col.filled(nb * n, EMPTY);
+    let mut seen = col.filled(nb, false);
+    let mut row = col.filled(n, EMPTY);
+    let mut spare = col.filled(n, EMPTY);
+    let mut last = false;
+    loop {
+        let mut changed = false;
+        for oi in 0..cfg.order.len() {
+            let blk = cfg.order.as_slice()[oi] as usize;
+            let cur = row.as_mut_slice();
+            for i in 0..n { cur[i] = if blk == 0 then sl.entry.as_slice()[i] else EMPTY; }
+            let preds = cfg.preds(blk as% u32);
+            for pi in 0..preds.len() {
+                let p = preds[pi] as usize;
+                if seen.as_slice()[p] { enter(x, kd, b, &sl, p, blk, &outs.as_slice()[p * n..p * n + n], cur, spare.as_mut_slice()); }
+            }
+            if !last { out.clear(); }
+            step(x, kd, b, &sl, blk, cur, &mut out);
+            for i in 0..n {
+                let was = outs.as_slice()[blk * n + i];
+                if was.vs != cur[i].vs || was.held != cur[i].held || was.sa != cur[i].sa {
+                    outs.as_mut_slice()[blk * n + i] = cur[i];
+                    changed = true;
+                }
+            }
+            if !seen.as_slice()[blk] {
+                seen.as_mut_slice()[blk] = true;
+                changed = true;
+            }
+        }
+        if last { break; }
+        if !changed {
+            last = true;
+            out.clear();
+        }
+    }
+    return out;
+}
+
+fn n_generics(x: &In, d: u32) -> u32 {
+    let sc = sigs.scope_of(&x.sg.cx, x.src.ds, d, NONE);
+    return (sc.par_hi - sc.par_lo) + (sc.own_hi - sc.own_lo);
+}
+
+fn bound_ty(x: &In, r: usize, g: u32, i: u32) -> u32 {
+    let fx = &x.tc.fx;
+    if fx.blo.as_slice()[r] != NONE {
+        let (k, t, _) = fx.binding(r, i as usize);
+        return if k == types.GA_TYPE then t else NONE;
+    }
+    let key = fx.ty.as_slice()[r];
+    let tab = &x.sg.cx.tab;
+    if !is_ty(key) || tab.tag_of(key) != types.TK_ADT || tab.a_of(key) != x.src.ds.parent.as_slice()[g as usize] { return NONE; }
+    let xs = tab.x(key);
+    let at = 3 * i as usize;
+    return if at + 1 < xs.len() && xs[at] == types.GA_TYPE then xs[at + 1] else NONE;
+}
+
+fn calls_of(x: &In) -> Calls {
+    let fx = &x.tc.fx;
+    let ds = x.src.ds;
+    let mut cs = Calls.{ row: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), by_self: vec.Vec::<bool>.new() };
+    for r in 0..fx.rows() {
+        let k = fx.kind.as_slice()[r];
+        if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_NEXT && k != tc_facts.T_OP { continue; }
+        let d = fx.d.as_slice()[r] as usize;
+        if d >= ds.decls() || fx.pass.as_slice()[r] != x.tc.last_pass.as_slice()[d] { continue; }
+        let g = if k == tc_facts.T_OP then fx.meth.as_slice()[r] else fx.decl.as_slice()[r];
+        if g == NONE || (g as usize) >= ds.decls() { continue; }
+        let dk = ds.kind.as_slice()[g as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_TRAIT_METHOD { continue; }
+        let by_self = dk == decls.DK_TRAIT_METHOD && x.sg.sflags.as_slice()[g as usize] & sigs.SF_SELF_MASK == sigs.SF_SELF_VALUE;
+        if !by_self && n_generics(x, g) == 0 { continue; }
+        cs.row.push(r as% u32);
+        cs.callee.push(g);
+        cs.by_self.push(by_self);
+    }
+    return cs;
+}
+
+fn self_loss(x: &In, kd: &Kinds, t: u32) -> (u64, u64) {
+    if !is_ty(t) || kd.is_own(t) { return (0, 0); }
+    if x.sg.cx.tab.tag_of(t) == types.TK_PARAM { return (0, kd.of(t)); }
+    return (kd.of(t), 0);
+}
+
+fn call_loss(x: &In, kd: &Kinds, su: &Sums, cs: &Calls, c: usize) -> (u64, u64, u32) {
+    let r = cs.row.as_slice()[c] as usize;
+    let g = cs.callee.as_slice()[c];
+    let mut lost: u64 = 0;
+    let mut by_self: u64 = 0;
+    let mut what = NONE;
+    if cs.by_self.as_slice()[c] {
+        let t = x.tc.fx.ty.as_slice()[r];
+        let (a, z) = self_loss(x, kd, t);
+        lost = lost | a;
+        by_self = by_self | z;
+        if a & OWN != 0 { what = t; }
+    }
+    let gone = su.lost.as_slice()[g as usize];
+    let passed = su.by_self.as_slice()[g as usize];
+    if gone | passed == 0 { return (lost, by_self, what); }
+    for i in 0..n_generics(x, g) {
+        let bit = param_bit(i);
+        if (gone | passed) & bit == 0 { continue; }
+        let t = bound_ty(x, r, g, i);
+        if gone & bit != 0 {
+            lost = lost | kd.of(t);
+            if what == NONE && kd.of(t) & OWN != 0 { what = t; }
+        }
+        if passed & bit != 0 {
+            let (a, z) = self_loss(x, kd, t);
+            lost = lost | a;
+            by_self = by_self | z;
+            if what == NONE && a & OWN != 0 { what = t; }
+        }
+    }
+    return (lost, by_self, what);
+}
+
+fn drop_impls(x: &In) -> &[u32] from x {
+    let tr = &x.tc.tq.tr;
+    let k = tr.im.trait_pos(tr.lang.drop);
+    return if k == NONE then &tr.im.line.as_slice()[0..0] else tr.im.of(k);
+}
+
+fn drop_losses(x: &In, su: &Sums, methods: &[u32], kd: &mut Kinds) -> bool {
+    let tab = &x.sg.cx.tab;
+    let mut grew = false;
+    for i in 0..methods.len() {
+        let lost = su.lost.as_slice()[methods[i] as usize];
+        if lost == 0 { continue; }
+        let head = x.sg.cx.ty.as_slice()[x.src.ds.parent.as_slice()[methods[i] as usize] as usize];
+        if !is_ty(head) || tab.tag_of(head) != types.TK_ADT { continue; }
+        let xs = tab.x(head);
+        let a = tab.a_of(head) as usize;
+        let mut w = kd.lost_args.as_slice()[a];
+        for j in 0..xs.len() / 3 {
+            if xs[3 * j] != types.GA_TYPE || !is_ty(xs[3 * j + 1]) || tab.tag_of(xs[3 * j + 1]) != types.TK_PARAM { continue; }
+            if lost & param_bit(tab.a_of(xs[3 * j + 1])) != 0 { w = w | param_bit(j as% u32); }
+        }
+        if w != kd.lost_args.as_slice()[a] {
+            kd.lost_args.as_mut_slice()[a] = w;
+            grew = true;
+        }
+    }
+    return grew;
+}
+
+fn meets_generic(x: &In, kd: &Kinds, cs: &Calls) -> bool {
+    let tab = &x.sg.cx.tab;
+    for c in 0..cs.row.len() {
+        let g = cs.callee.as_slice()[c];
+        for i in 0..n_generics(x, g) {
+            if kd.of(bound_ty(x, cs.row.as_slice()[c] as usize, g, i)) & OWN != 0 { return true; }
+        }
+    }
+    let im = drop_impls(x);
+    let mut dropped = col.filled(x.src.ds.decls(), false);
+    for i in 0..im.len() {
+        let head = x.sg.cx.ty.as_slice()[im[i] as usize];
+        if is_ty(head) && tab.tag_of(head) == types.TK_ADT { dropped.as_mut_slice()[tab.a_of(head) as usize] = true; }
+    }
+    for t in 0..kd.held.len() {
+        if tab.tag_of(t as% u32) != types.TK_ADT || !dropped.as_slice()[tab.a_of(t as% u32) as usize] { continue; }
+        let xs = tab.x(t as% u32);
+        for j in 0..xs.len() / 3 {
+            if xs[3 * j] == types.GA_TYPE && kd.of(xs[3 * j + 1]) & OWN != 0 { return true; }
+        }
+    }
+    return false;
+}
+
+fn body_decl(x: &In, b: usize) -> u32 {
+    let m = x.src.m;
+    if m.state.as_slice()[b] != mir.S_OK { return NONE; }
+    return m.decl.as_slice()[diag_borrow_sub.top_body(m, b)];
+}
+
+fn trait_method_of(ds: &decls.Decls, tr: u32, name: u32) -> u32 {
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[d] == tr && ds.name.as_slice()[d] == name { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn lift(x: &In, kd: &Kinds, su: &mut Sums, over: &mut [u32], m: usize) -> bool {
+    let ds = x.src.ds;
+    let lost = su.lost.as_slice()[m];
+    if lost == 0 || ds.kind.as_slice()[m] != decls.DK_METHOD { return false; }
+    let p = ds.parent.as_slice()[m];
+    let r = if p == NONE then NONE else x.sg.trait_ref.as_slice()[p as usize];
+    if r == NONE || r as usize >= x.sg.b_args.rows() { return false; }
+    if over[m] == NONE { over[m] = trait_method_of(ds, x.sg.b_trait.as_slice()[r as usize], ds.name.as_slice()[m]); }
+    let t = over[m];
+    if t == NONE { return false; }
+    let sm = sigs.scope_of(&x.sg.cx, ds, m as% u32, NONE);
+    let st = sigs.scope_of(&x.sg.cx, ds, t, NONE);
+    let mut w = su.lost.as_slice()[t as usize];
+    for i in 0..sm.own_hi - sm.own_lo {
+        if lost & param_bit(sm.par_hi - sm.par_lo + i) != 0 { w = w | param_bit(st.par_hi - st.par_lo + i); }
+    }
+    let xs = x.sg.b_args.row(r as usize);
+    for j in 0..xs.len() / 3 {
+        if xs[3 * j] == types.GA_TYPE && kd.of(xs[3 * j + 1]) & lost != 0 { w = w | param_bit(j as% u32); }
+    }
+    if w == su.lost.as_slice()[t as usize] { return false; }
+    su.lost.as_mut_slice()[t as usize] = w;
+    return true;
+}
+
+fn summaries(x: &In, kd: &mut Kinds, cs: &Calls) -> Sums {
+    let ds = x.src.ds;
+    let nd = ds.decls();
+    let mut su = Sums.{ lost: col.filled(nd, 0u64), by_self: col.filled(nd, 0u64) };
+    if !meets_generic(x, kd, cs) { return su; }
+    let im = drop_impls(x);
+    let mut is_drop = col.filled(nd, false);
+    for i in 0..im.len() { is_drop.as_mut_slice()[im[i] as usize] = true; }
+    let mut methods = vec.Vec::<u32>.new();
+    for d in 0..nd {
+        let p = ds.parent.as_slice()[d];
+        if ds.kind.as_slice()[d] == decls.DK_METHOD && p != NONE && is_drop.as_slice()[p as usize] { methods.push(d as% u32); }
+    }
+    let mut over = col.filled(nd, NONE);
+    loop {
+        for b in 0..x.src.m.bodies() {
+            let td = body_decl(x, b);
+            if td == NONE || n_generics(x, td) == 0 { continue; }
+            let ls = losses(x, kd, b, td);
+            for i in 0..ls.len() {
+                let w = su.lost.as_slice()[td as usize] | (ls.as_slice()[i].held & ~OWN);
+                su.lost.as_mut_slice()[td as usize] = w;
+            }
+        }
+        loop {
+            let mut grew = false;
+            for c in 0..cs.row.len() {
+                let d = x.tc.fx.d.as_slice()[cs.row.as_slice()[c] as usize] as usize;
+                let (a, z, _) = call_loss(x, kd, &su, cs, c);
+                let wa = su.lost.as_slice()[d] | (a & ~OWN);
+                let wz = su.by_self.as_slice()[d] | (z & ~OWN);
+                if wa != su.lost.as_slice()[d] || wz != su.by_self.as_slice()[d] {
+                    su.lost.as_mut_slice()[d] = wa;
+                    su.by_self.as_mut_slice()[d] = wz;
+                    grew = true;
+                }
+            }
+            for m in 0..nd { grew = lift(x, kd, &mut su, over.as_mut_slice(), m) || grew; }
+            if !grew { break; }
+        }
+        if !drop_losses(x, &su, methods.as_slice(), kd) { return su; }
+        kd.settle(&x.sg.cx.tab, &x.tc.tq.pa);
+    }
+}
+
+fn holds_launch(x: &In, kd: &Kinds, t: u32) -> bool {
+    let tab = &x.sg.cx.tab;
+    let gt = &x.sg.gpu.gt;
+    if gt.launch == NONE || !is_ty(t) || tab.tag_of(t) != types.TK_ADT { return false; }
+    if tab.a_of(t) == gt.launch { return true; }
+    let xs = tab.x(t);
+    return !kd.is_own(t) && xs.len() >= 3 && xs[0] == types.GA_TYPE && is_ty(xs[1]) && tab.tag_of(xs[1]) == types.TK_ADT && tab.a_of(xs[1]) == gt.launch;
+}
+
+fn show_ty(x: &In, d: u32, t: u32, buf: &mut vec.Vec<u8>) {
+    let sc = sigs.scope_of(&x.sg.cx, x.src.ds, d, NONE);
+    buf.clear();
+    diag_sigs.display(buf, x.sg, x.src.ds, x.src.nm, &[sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi], t);
+}
+
+fn show_local(x: &In, b: usize, l: u32, buf: &mut vec.Vec<u8>) -> bool {
+    let role = x.src.m.l_role.as_slice()[x.src.m.lo(b, mir.P_LOCAL) + l as usize];
+    buf.clear();
+    if role == mir.R_BIND || role == mir.R_PARAM || role == mir.R_CAPTURE {
+        diag_borrow_sub.local_name(x.src, b, l, buf);
+        return true;
+    }
+    buf.push(95);
+    return false;
+}
+
+fn part_moved(x: &In, b: usize, l: u32) -> bool {
+    let g = x.src.md;
+    for r in g.lo(b, mir_ext.DP_BAD_MOVE)..g.hi(b, mir_ext.DP_BAD_MOVE) {
+        if g.bm_local.as_slice()[r] == l { return true; }
+    }
+    return false;
+}
+
+fn report_body(d: &mut diag.Diags, x: &In, kd: &Kinds, b: usize, td: u32) -> bool {
+    let ls = losses(x, kd, b, td);
+    let mut keys = vec.Vec::<u64>.with_capacity(ls.len());
+    for i in 0..ls.len() {
+        let e = ls.as_slice()[i];
+        keys.push((if e.sa != NONE then (e.sa as u64) << 32 else 0u64) | e.loc as u64);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut prev = ALL;
+    let mut told = false;
+    let mut buf = vec.Vec::<u8>.new();
+    for pi in 0..perm.len() {
+        let i = perm.as_slice()[pi] as usize;
+        let e = ls.as_slice()[i];
+        if e.held & OWN == 0 || keys.as_slice()[i] == prev { continue; }
+        prev = keys.as_slice()[i];
+        told = true;
+        let named = show_local(x, b, e.loc, &mut buf);
+        let ty = x.src.m.l_ty.as_slice()[x.src.m.lo(b, mir.P_LOCAL) + e.loc as usize];
+        let end = if e.how == HOW_END && e.sa == NONE && e.node != NONE then stmts.end_tok(x.src.tree, x.src.t, x.src.mate, e.node) else e.sa;
+        let at = diag_borrow_sub.span_of(x.src, end, if end == e.sa then e.sb else NONE, NONE, 0, e.node);
+        let made = if e.cause.sa != NONE then diag_borrow_sub.span_of(x.src, e.cause.sa, e.cause.sb, NONE, 0, NONE) else diag_borrow_sub.local_span(x.src, b, e.loc);
+        if e.how == HOW_END {
+            if part_moved(x, b, e.loc) { continue; }
+            d.begin(1104, if holds_launch(x, kd, ty) then "" else "must-consume");
+            d.arg("name", buf.as_slice());
+            d.role("launch", made.0, made.1, made.2);
+            let sp = if named then at else made;
+            d.end(sp.0, sp.1, sp.2);
+            continue;
+        }
+        show_ty(x, td, e.ty, &mut buf);
+        d.begin(1104, if e.how == HOW_REPLACED then "replaced" else "ignored");
+        d.arg("type", buf.as_slice());
+        d.end(at.0, at.1, at.2);
+    }
+    return told;
+}
+
+fn report_calls(d: &mut diag.Diags, x: &In, kd: &Kinds, su: &Sums, cs: &Calls, err: &mut vec.Vec<u32>) {
+    let mut buf = vec.Vec::<u8>.new();
+    for c in 0..cs.row.len() {
+        let (lost, _, what) = call_loss(x, kd, su, cs, c);
+        if lost & OWN == 0 || what == NONE { continue; }
+        let r = cs.row.as_slice()[c] as usize;
+        let td = x.tc.fx.d.as_slice()[r];
+        d.begin(1104, "generic");
+        show_ty(x, td, what, &mut buf);
+        d.arg("type", buf.as_slice());
+        buf.clear();
+        let g = cs.callee.as_slice()[c];
+        if !recursion.fn_path(&mut buf, x.sg, x.src.ds, x.md, x.src.nm, g) { decls.decl_path(&mut buf, x.src.ds, x.md, x.src.nm, g); }
+        d.arg("callee", buf.as_slice());
+        let (f, s, z) = diag_forget.site_span(x.src.lx, x.src.set, x.src.t, x.cut, x.tc.fx.tok.as_slice()[r]);
+        d.end(f, s, z);
+        err.push(td);
+    }
+}
+
+pub fn check(d: &mut diag.Diags, x: &In, err: &mut vec.Vec<u32>) {
+    let tab = &x.sg.cx.tab;
+    let mut own = col.filled(tab.len(), false);
+    let mut some = false;
+    for r in 0..x.bk.rows() {
+        if x.bk.bits_of(r) & (bkinds.B_MUST_CONSUME | bkinds.B_COPY) != bkinds.B_MUST_CONSUME { continue; }
+        let t = (x.bk.key_of(r) & 0xffff_ffff) as usize;
+        if t < own.len() {
+            own.as_mut_slice()[t] = true;
+            some = true;
+        }
+    }
+    if !some { return; }
+    let mut kd = Kinds.{ own: own, lost_args: col.filled(x.src.ds.decls(), 0u64), held: col.filled(tab.len(), 0u64) };
+    kd.settle(tab, &x.tc.tq.pa);
+    let cs = calls_of(x);
+    let su = summaries(x, &mut kd, &cs);
+    for b in 0..x.src.m.bodies() {
+        let td = body_decl(x, b);
+        if td != NONE && report_body(d, x, &kd, b, td) { err.push(td); }
+    }
+    report_calls(d, x, &kd, &su, &cs, err);
+}

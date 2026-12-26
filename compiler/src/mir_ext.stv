@@ -2,6 +2,7 @@
 // `mir.Mir` lifecycle (`begin`, `keep`, `refuse`) so refused bodies drop their rows cleanly and
 // statement pruning (`cut_stmts`) never invalidates stored indices.
 import mir;
+import std.debug;
 import std.idx;
 import std.vec;
 
@@ -60,7 +61,10 @@ pub const DP_EXIT: usize = 9;
 pub const DP_STMT_WORD: usize = 10;
 pub const DP_LOCAL_SPAN: usize = 11;
 pub const DP_LOAN_SPAN: usize = 12;
-const DIAG_POOLS: usize = 13;
+pub const DP_EDGE: usize = 13;
+pub const DP_LEAF: usize = 14;
+pub const DP_LEFT: usize = 15;
+const DIAG_POOLS: usize = 16;
 
 pub struct MirDiag {
     pub decl: vec.Vec<u32>,
@@ -138,6 +142,19 @@ pub struct MirDiag {
     // DP_LOAN_SPAN
     pub ln_sa: vec.Vec<u32>,
     pub ln_sb: vec.Vec<u32>,
+    pub eg_src: vec.Vec<u32>,
+    pub eg_dst: vec.Vec<u32>,
+    pub eg_local: vec.Vec<u32>,
+    pub eg_vs: vec.Vec<u64>,
+    pub eg_lo: vec.Vec<u32>,
+    pub eg_n: vec.Vec<u32>,
+    pub eg_leaf: vec.Vec<u32>,
+    pub lf_blk: vec.Vec<u32>,
+    pub lf_node: vec.Vec<u32>,
+    pub lf_local: vec.Vec<u32>,
+    pub lf_ty: vec.Vec<u32>,
+    pub lf_sa: vec.Vec<u32>,
+    pub lf_sb: vec.Vec<u32>,
     // Transient state while building the open body
     pub in_guard: u32,
     pub owned_elem: u32,
@@ -152,6 +169,12 @@ pub struct MirDiag {
     pub last_ge_row: u32,
     pub ens_sa: vec.Vec<u32>,
     pub ens_sb: vec.Vec<u32>,
+}
+
+pub const VARIANTS_REST: u64 = 0x8000_0000_0000_0000;
+
+pub fn variant_bit(v: u32) -> u64 {
+    return if v < 63 then 1u64 << v as u64 else VARIANTS_REST;
 }
 
 pub fn new() -> MirDiag {
@@ -220,6 +243,19 @@ pub fn new() -> MirDiag {
         loc_sb: vec.Vec::<u32>.new(),
         ln_sa: vec.Vec::<u32>.new(),
         ln_sb: vec.Vec::<u32>.new(),
+        eg_src: vec.Vec::<u32>.new(),
+        eg_dst: vec.Vec::<u32>.new(),
+        eg_local: vec.Vec::<u32>.new(),
+        eg_vs: vec.Vec::<u64>.new(),
+        eg_lo: vec.Vec::<u32>.new(),
+        eg_n: vec.Vec::<u32>.new(),
+        eg_leaf: vec.Vec::<u32>.new(),
+        lf_blk: vec.Vec::<u32>.new(),
+        lf_node: vec.Vec::<u32>.new(),
+        lf_local: vec.Vec::<u32>.new(),
+        lf_ty: vec.Vec::<u32>.new(),
+        lf_sa: vec.Vec::<u32>.new(),
+        lf_sb: vec.Vec::<u32>.new(),
         in_guard: 0,
         owned_elem: NONE,
         guard_scruts: vec.Vec::<u32>.new(),
@@ -254,6 +290,9 @@ impl MirDiag {
         if p == DP_EXIT { return self.ex_sa.len(); }
         if p == DP_STMT_WORD { return self.sw_node.len(); }
         if p == DP_LOCAL_SPAN { return self.loc_sa.len(); }
+        if p == DP_EDGE { return self.eg_src.len(); }
+        if p == DP_LEAF { return self.eg_leaf.len(); }
+        if p == DP_LEFT { return self.lf_blk.len(); }
         return self.ln_sa.len();
     }
 
@@ -379,6 +418,19 @@ impl MirDiag {
         self.loc_sb.truncate(at[DP_LOCAL_SPAN] as usize);
         self.ln_sa.truncate(at[DP_LOAN_SPAN] as usize);
         self.ln_sb.truncate(at[DP_LOAN_SPAN] as usize);
+        self.eg_src.truncate(at[DP_EDGE] as usize);
+        self.eg_dst.truncate(at[DP_EDGE] as usize);
+        self.eg_local.truncate(at[DP_EDGE] as usize);
+        self.eg_vs.truncate(at[DP_EDGE] as usize);
+        self.eg_lo.truncate(at[DP_EDGE] as usize);
+        self.eg_n.truncate(at[DP_EDGE] as usize);
+        self.eg_leaf.truncate(at[DP_LEAF] as usize);
+        self.lf_blk.truncate(at[DP_LEFT] as usize);
+        self.lf_node.truncate(at[DP_LEFT] as usize);
+        self.lf_local.truncate(at[DP_LEFT] as usize);
+        self.lf_ty.truncate(at[DP_LEFT] as usize);
+        self.lf_sa.truncate(at[DP_LEFT] as usize);
+        self.lf_sb.truncate(at[DP_LEFT] as usize);
         self.reset_scratch();
     }
 
@@ -452,6 +504,19 @@ impl MirDiag {
         mir.extend(&mut self.loc_sb, &s.loc_sb);
         mir.extend(&mut self.ln_sa, &s.ln_sa);
         mir.extend(&mut self.ln_sb, &s.ln_sb);
+        mir.extend(&mut self.eg_src, &s.eg_src);
+        mir.extend(&mut self.eg_dst, &s.eg_dst);
+        mir.extend(&mut self.eg_local, &s.eg_local);
+        mir.extend(&mut self.eg_vs, &s.eg_vs);
+        extend_from(&mut self.eg_lo, &s.eg_lo, base[DP_LEAF]);
+        mir.extend(&mut self.eg_n, &s.eg_n);
+        mir.extend(&mut self.eg_leaf, &s.eg_leaf);
+        mir.extend(&mut self.lf_blk, &s.lf_blk);
+        mir.extend(&mut self.lf_node, &s.lf_node);
+        mir.extend(&mut self.lf_local, &s.lf_local);
+        mir.extend(&mut self.lf_ty, &s.lf_ty);
+        mir.extend(&mut self.lf_sa, &s.lf_sa);
+        mir.extend(&mut self.lf_sb, &s.lf_sb);
     }
 
     pub fn ge_truncate(&mut self, n: usize) {
@@ -508,6 +573,25 @@ impl MirDiag {
         let r = self.lo(b, DP_LOCAL_SPAN) + l as usize;
         if r >= self.hi(b, DP_LOCAL_SPAN) { return (NONE, NONE); }
         return (self.loc_sa.as_slice()[r], self.loc_sb.as_slice()[r]);
+    }
+    pub fn push_edge(&mut self, src: u32, dst: u32, local: u32, vs: u64, lo: usize, whole: bool) {
+        if whole { self.eg_leaf.truncate(lo); }
+        let first = self.off.as_slice()[(self.decl.len() - 1) * DIAG_POOLS + DP_LEAF] as usize;
+        debug.assert(lo >= first, "leaves of an edge lie in its body");
+        self.eg_src.push(src);
+        self.eg_dst.push(dst);
+        self.eg_local.push(local);
+        self.eg_vs.push(vs);
+        self.eg_lo.push(lo as% u32);
+        self.eg_n.push(if whole then NONE else (self.eg_leaf.len() - lo) as% u32);
+    }
+    pub fn push_left(&mut self, blk: u32, node: u32, local: u32, ty: u32, sa: u32, sb: u32) {
+        self.lf_blk.push(blk);
+        self.lf_node.push(node);
+        self.lf_local.push(local);
+        self.lf_ty.push(ty);
+        self.lf_sa.push(sa);
+        self.lf_sb.push(sb);
     }
     pub fn push_loan_span(&mut self, sa: u32, sb: u32) {
         self.ln_sa.push(sa);

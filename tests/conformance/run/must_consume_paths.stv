@@ -1,0 +1,216 @@
+//~ STDOUT must_consume_paths.stdout
+import std.io;
+import std.mem;
+import std.vec;
+
+struct Lin {
+    id: u32,
+}
+
+impl MustConsume for Lin {}
+
+impl Lin {
+    pub fn end(self) {
+        let n = self.id;
+        io.print(f"end {n}\n");
+    }
+}
+
+fn mk(n: u32) -> Lin {
+    return Lin.{ id: n };
+}
+
+struct Pair {
+    a: Lin,
+    b: Lin,
+}
+
+enum E {
+    A(Lin),
+    B(Lin),
+    C,
+    D(u32),
+}
+
+struct Steps {
+    n: u32,
+}
+
+impl Steps {
+    fn next(&mut self) -> Option<Lin> {
+        if self.n == 0 { return Option.None; }
+        self.n = self.n - 1;
+        return Option.Some(mk(self.n));
+    }
+}
+
+struct Outer {
+    l: Lin,
+}
+
+impl MustConsume for Outer {}
+
+impl Outer {
+    fn end(self) {
+        let Outer.{ l } = self;
+        l.end();
+    }
+}
+
+trait Finish {
+    fn finish(self);
+}
+
+impl Finish for Lin {
+    fn finish(self) {
+        self.end();
+    }
+}
+
+fn finish_it<T: Finish>(x: T) {
+    x.finish();
+}
+
+trait Pass<T> {
+    fn pass(&self, x: T) -> T;
+    fn pass_any<U>(&self, x: U) -> U;
+}
+
+struct Gate<T> {
+    at: *mut T,
+}
+
+impl<T> Pass<T> for Gate<T> {
+    fn pass(&self, x: T) -> T {
+        return x;
+    }
+
+    fn pass_any<U>(&self, x: U) -> U {
+        return x;
+    }
+}
+
+fn pass_both<P: Pass<Lin>>(p: &P, x: Lin) -> Lin {
+    return p.pass_any(p.pass(x));
+}
+
+fn low(n: u32) -> Result<Lin, u32> {
+    if n == 0 { return Result.Err(1); }
+    return Result.Ok(mk(n));
+}
+
+fn try_ok(n: u32) -> Result<u32, u32> {
+    let l = low(n)?;
+    l.end();
+    return Result.Ok(n);
+}
+
+fn try_pass(n: u32) -> Result<Lin, u32> {
+    let l = low(n)?;
+    return Result.Ok(l);
+}
+
+fn try_err(ok: bool) -> Result<u32, Lin> {
+    let r: Result<u32, Lin> = if ok then Result.Ok(1) else Result.Err(mk(20));
+    let n = r?;
+    return Result.Ok(n + 1);
+}
+
+fn try_none(o: Option<Lin>) -> Option<u32> {
+    let l = o?;
+    l.end();
+    return Option.Some(1);
+}
+
+fn nested(r: Result<Option<Lin>, u32>) {
+    match r {
+        Result.Ok(Option.Some(l)) => { l.end(); }
+        Result.Ok(Option.None) => { io.print("none\n"); }
+        Result.Err(_) => { io.print("err\n"); }
+    }
+}
+
+fn variants(e: E, c: bool) {
+    match e {
+        E.A(l) if c => { l.end(); }
+        E.A(l) | E.B(l) => {
+            io.print("late ");
+            l.end();
+        }
+        _ => { io.print("rest\n"); }
+    }
+}
+
+fn name_rest(o: Option<Lin>) {
+    match o {
+        Option.Some(l) => { l.end(); }
+        rest => { io.print("rest\n"); }
+    }
+}
+
+fn or_return(o: Option<Lin>) {
+    let Option.Some(l) = o else { return; };
+    l.end();
+}
+
+fn swap_out(o: &mut Option<Lin>, l: Lin) {
+    match mem.replace(o, Option.Some(l)) {
+        Option.Some(old) => { old.end(); }
+        Option.None => {}
+    }
+}
+
+fn main() {
+    let o: Option<Lin> = Option.Some(mk(1));
+    match o {
+        Option.Some(l) => { l.end(); }
+        Option.None => {}
+    }
+    let _ = try_ok(2);
+    let _ = try_ok(0);
+    match try_pass(3) {
+        Result.Ok(l) => { l.end(); }
+        Result.Err(_) => {}
+    }
+    match try_err(false) {
+        Result.Ok(_) => {}
+        Result.Err(l) => { l.end(); }
+    }
+    let _ = try_none(Option.Some(mk(4)));
+    let _ = try_none(Option.None);
+    nested(Result.Ok(Option.Some(mk(5))));
+    nested(Result.Ok(Option.None));
+    nested(Result.Err(1));
+    variants(E.A(mk(6)), true);
+    variants(E.A(mk(7)), false);
+    variants(E.D(1), false);
+    name_rest(Option.Some(mk(8)));
+    name_rest(Option.None);
+    or_return(Option.Some(mk(9)));
+    or_return(Option.None);
+    for l in [mk(10), mk(11)] { l.end(); }
+    let mut s = Steps.{ n: 2 };
+    loop {
+        let Option.Some(l) = s.next() else { break; };
+        l.end();
+    }
+    let mut p: Option<Lin> = Option.None;
+    for i in 30u32..33u32 { swap_out(&mut p, mk(i)); }
+    or_return(p);
+    Outer.{ l: mk(12) }.end();
+    finish_it(mk(13));
+    Option.Some(mk(14)).unwrap().end();
+    let mut one = mk(18);
+    let g = Gate::<Lin>.{ at: &mut one as *mut Lin };
+    pass_both(&g, mk(19)).end();
+    one.end();
+    let mut a = mk(15);
+    let mut b = mk(16);
+    mem.swap(&mut a, &mut b);
+    a.end();
+    b.end();
+    let mut v = vec.Vec::<Lin>.new();
+    v.push(mk(17));
+    or_return(v.pop());
+    mem.forget(v);
+}

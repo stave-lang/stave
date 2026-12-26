@@ -102,6 +102,10 @@ program that does not run it.
 - A call that cannot run still counts. Each of these is E1401, `noisy` being a fn that prints:
   `fn f(n: u32) -> u32 without(io) { return n; noisy(); }`; the same after a call to a `-> never`
   fn, after `break` in a loop, and `if false { noisy(); }`. Delete the dead call.
+- A must-consume value (E1104) that a trait method taking `&self` or `&mut self` drops is not seen
+  when the method is called through a bound: with `impl<T> Reset for Bag<T>` whose `reset(&mut self)`
+  clears a `vec.Vec<T>`, `fn f<R: Reset>(r: &mut R) { r.reset(); }` accepts a `Bag<Launch>`. A direct
+  call `bag.reset()` is checked.
 
 ## 2. Valid programs the checker rejects
 
@@ -122,6 +126,14 @@ program that does not run it.
 - A closure that returns what an inner closure returns is E0512 when that is a reference to a
   function value or a view struct with a function-valued field (even a closure without captures):
   the type may hold a function value, so the inner closure's environment loan rides on the result.
+- Whether a local may hold a must-consume value (E1104) is judged for the whole local, not per
+  field or element: with `a` an array of two `Option.None`, the second of `a[0] = Option.Some(l);
+  a[1] = Option.Some(m);` is E1104. Build the array whole, or use `mem.replace`.
+- In an enum with 64 or more variants, those from the 64th on count as one for E1104: a `_` arm
+  after arms that consume each of them still counts as holding one. Name the other variants.
+- A `vec.Vec` of a must-consume type is E1104 at the end of its scope also when it is empty. Pop
+  every element, then `mem.forget` the empty `Vec` (its buffer leaks). A `vec.Vec<gpu.Launch>` is a
+  view, which `mem.forget` refuses (E0412): keep launches in locals, a struct, or an array.
 - A view keeps every loan stored into it, also after the field that held it is overwritten:
   `h.r = &z; h.r = &x; z = 4; ok(h.r);` is E0501 (`cannot assign to z`), and
   `put(&mut h, &f()); h.r = &x; ok(h.r);` is E0501 `temporary` (`put` stores its second

@@ -1,0 +1,347 @@
+//~ CHECK-ONLY
+import std.io;
+import std.mem;
+import std.vec;
+
+struct Lin {
+    id: u32,
+}
+
+impl MustConsume for Lin {}
+
+impl Lin {
+    pub fn end(self) {
+        let n = self.id;
+        io.print(f"end {n}\n");
+    }
+}
+
+fn mk(n: u32) -> Lin {
+    return Lin.{ id: n };
+}
+
+struct Pair {
+    a: Lin,
+    b: Lin,
+}
+
+enum E {
+    A(Lin),
+    B(Lin),
+    C,
+    D(u32),
+}
+
+struct Slot {
+    o: Option<Lin>,
+}
+
+struct Cover<T> {
+    x: T,
+}
+
+impl<T> Cover<T> {
+    fn gone(self) {}
+}
+
+struct Outer {
+    l: Lin,
+}
+
+impl MustConsume for Outer {}
+
+impl Outer {
+    fn end(self) {} //~ ERROR E1104
+}
+
+trait Finish {
+    fn finish(self);
+}
+
+impl<T> Finish for Cover<T> {
+    fn finish(self) {}
+}
+
+struct One<T> {
+    p: *mut T,
+    n: usize,
+}
+
+impl<T> Drop for One<T> {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            let _x = unsafe("one value at p") self.p.read();
+        }
+    }
+}
+
+const HELD: Outer = Outer.{ l: Lin.{ id: 7u32 } };
+
+fn eat<T>(x: T) {}
+
+fn through<T>(x: T) {
+    eat(Option.Some(x));
+}
+
+fn finish_it<T: Finish>(x: T) {
+    x.finish();
+}
+
+fn if_ends(c: bool) {
+    let l = mk(1);
+    if c { l.end(); }
+} //~ ERROR E1104
+
+fn loop_after(n: u32) {
+    let l = mk(1);
+    for _ in 0u32..n {
+        io.print("x\n");
+    }
+} //~ ERROR E1104
+
+fn struct_literal() {
+    let l = Lin.{ id: 1 };
+} //~ ERROR E1104
+
+fn enum_literal() {
+    let e = E.A(mk(1));
+} //~ ERROR E1104
+
+fn array_literal() {
+    let a = [mk(1), mk(2)];
+} //~ ERROR E1104
+
+fn const_value() {
+    let h = HELD;
+} //~ ERROR E1104
+
+fn second_variant(o: Option<Lin>) {
+    match o {
+        Option.Some(l) => {} //~ ERROR E1104
+        Option.None => {}
+    }
+}
+
+fn or_arm(e: E) {
+    match e {
+        E.A(l) | E.B(l) => {} //~ ERROR E1104
+        E.C => {}
+        E.D(_) => {}
+    }
+}
+
+fn guard_falls(e: E, c: bool) {
+    match e {
+        E.A(l) if c => { l.end(); }
+        E.B(l) => { l.end(); }
+        _ => {}
+    }
+} //~ ERROR E1104
+
+fn else_holds(o: Option<Lin>) {
+    let Option.None = o else {
+        return; //~ ERROR E1104
+    };
+}
+
+enum Many {
+    V0,
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
+    V11,
+    V12,
+    V13,
+    V14,
+    V15,
+    V16,
+    V17,
+    V18,
+    V19,
+    V20,
+    V21,
+    V22,
+    V23,
+    V24,
+    V25,
+    V26,
+    V27,
+    V28,
+    V29,
+    V30,
+    V31,
+    V32,
+    V33,
+    V34,
+    V35,
+    V36,
+    V37,
+    V38,
+    V39,
+    V40,
+    V41,
+    V42,
+    V43,
+    V44,
+    V45,
+    V46,
+    V47,
+    V48,
+    V49,
+    V50,
+    V51,
+    V52,
+    V53,
+    V54,
+    V55,
+    V56,
+    V57,
+    V58,
+    V59,
+    V60,
+    V61,
+    V62,
+    V63,
+    V64,
+    V65(Lin),
+    V66(Lin),
+    V67,
+    V68,
+    V69,
+}
+
+fn many_rest(e: Many) {
+    match e {
+        Many.V65(l) => { l.end(); }
+        _ => {}
+    }
+} //~ ERROR E1104
+
+fn many_else(e: Many) {
+    let Many.V65(l) = e else {
+        return; //~ ERROR E1104
+    };
+    l.end();
+}
+
+fn set_field() {
+    let mut p = Pair.{ a: mk(1), b: mk(2) };
+    p.a = mk(3); //~ ERROR E1104
+    let Pair.{ a, b } = p;
+    a.end();
+    b.end();
+}
+
+fn set_behind(p: &mut Lin) {
+    *p = mk(2); //~ ERROR E1104
+}
+
+fn set_element() {
+    let mut a = [mk(1), mk(2)];
+    a[0] = mk(3); //~ ERROR E1104
+    mem.forget(a);
+}
+
+fn clear_slot(s: &mut Slot) {
+    s.o = Option.None; //~ ERROR E1104
+}
+
+fn part_ignored() {
+    let p = Pair.{ a: mk(1), b: mk(2) };
+    let Pair.{ a, b: _ } = p; //~ ERROR E1104
+    a.end();
+}
+
+fn items_ignored() {
+    for _ in [mk(1), mk(2)] { //~ ERROR E1104
+        io.print("x\n");
+    }
+}
+
+fn items_left() {
+    for l in [mk(1), mk(2)] { //~ ERROR E1104
+        l.end();
+        break;
+    }
+}
+
+fn holder_method() {
+    Cover::<Lin>.{ x: mk(1) }.gone(); //~ ERROR E1104
+}
+
+fn holder_bound() {
+    finish_it(Cover::<Lin>.{ x: mk(1) }); //~ ERROR E1104
+}
+
+fn generic_call() {
+    eat(mk(1)); //~ ERROR E1104
+}
+
+fn generic_chain() {
+    through(mk(1)); //~ ERROR E1104
+}
+
+trait Eat {
+    fn eat_one<T>(&self, x: T);
+}
+
+impl Eat for Slot {
+    fn eat_one<T>(&self, x: T) {}
+}
+
+fn trait_generic<X: Eat>(a: &X) {
+    a.eat_one(mk(1)); //~ ERROR E1104
+}
+
+trait Sink<T> {
+    fn put(&self, x: T);
+}
+
+impl<T> Sink<T> for Cover<T> {
+    fn put(&self, x: T) {}
+}
+
+fn trait_argument<S: Sink<Lin>>(s: &S) {
+    s.put(mk(1)); //~ ERROR E1104
+}
+
+fn std_drop() {
+    mem.drop(mk(1)); //~ ERROR E1104
+}
+
+fn fn_item(f: fn(Lin)) {
+    f(mk(1));
+}
+
+fn passes_item() {
+    fn_item(mem.drop::<Lin>); //~ ERROR E1104
+}
+
+fn default_lost(r: Result<Lin, u32>) {
+    r.unwrap_or(mk(2)).end(); //~ ERROR E1104
+}
+
+fn in_vec() {
+    let mut v = vec.Vec::<Lin>.new();
+    v.push(mk(1));
+} //~ ERROR E1104
+
+fn vec_clear(v: &mut vec.Vec<Lin>) {
+    v.clear(); //~ ERROR E1104
+}
+
+fn in_own_container(v: One<Lin>) {} //~ ERROR E1104
+
+fn filled_by_ref(fill: fn(&mut Option<Lin>)) {
+    let mut o: Option<Lin> = Option.None;
+    fill(&mut o);
+} //~ ERROR E1104
+
+fn main() {}

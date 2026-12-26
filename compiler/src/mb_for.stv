@@ -16,6 +16,7 @@ import mb_core;
 import mb_pat;
 import mb_place;
 import mir;
+import mir_ext;
 import tc_facts;
 import ir.types;
 import std.vec;
@@ -386,6 +387,13 @@ impl mb.Builder {
         } else if kind as% u8 != tc_facts.FK_RANGE {
             if !self.next_item(x, m, top, iter) { return; }
         }
+        if kind as% u8 == tc_facts.FK_ARRAY {
+            self.note_split(x, self.fw(top, W_SRC), exit, 0);
+        } else if !is_elems(kind) && kind as% u8 != tc_facts.FK_RANGE {
+            let some = mir_ext.variant_bit(some_index(x, x.fx.val.as_slice()[self.fw(top, W_NEXT) as usize]));
+            self.note_split(x, self.fw(top, W_EL), bb, some);
+            self.note_split(x, self.fw(top, W_EL), exit, ~some);
+        }
         self.terminate(mir.T_BRANCH, bb, exit);
         self.switch_to(bb);
         self.push_loop(head, exit);
@@ -468,7 +476,13 @@ impl mb.Builder {
             self.bind_top(x, m, pat, iter, true, false);
             self.diag.owned_elem = prev_oe;
             let et = self.fw(top, W_EL + 3);
-            if self.open() && self.needs_drop(x, et) && !self.pattern_moves(x, pat) { let _ = self.own_item(x, m, top, et, n, false); }
+            if self.open() && !self.pattern_moves(x, pat) {
+                if self.needs_drop(x, et) {
+                    let _ = self.own_item(x, m, top, et, n, false);
+                } else {
+                    self.note_unbound(x, self.fw(top, W_EL), et, pat);
+                }
+            }
         } else {
             // the item `next` returned, a value of its own taken out of its `Option`
             let item = self.fw(top, W_ITEM);

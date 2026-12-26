@@ -369,6 +369,7 @@ impl mb.Builder {
             self.test_pattern(x, m, pat, local, plo, pn, ty);
             let b_match = self.new_block();
             let b_else = self.new_block();
+            self.note_let_else(x, pat, local, pn, ty, b_match, b_else);
             self.terminate(mir.T_BRANCH, b_match, b_else);
             self.switch_to(b_else);
             let i = self.os_node.len() - 1;
