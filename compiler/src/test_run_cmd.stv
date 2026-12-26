@@ -251,6 +251,18 @@ test fn a_runner_executes_captures_times_out_and_cleans_its_temp_file() {
     debug.assert(io.kind(to_path.as_str()).is_err(), "temp .wasm cleaned up after timeout");
 }
 
+test fn a_runner_gets_a_temp_file_named_after_the_test_process() {
+    let ns = time.now_ns();
+    let script = f"/tmp/stave-test-sh-name-{ns}.sh";
+    io.write_file(script.as_str(), mem.str_bytes("#!/bin/sh\ncase \"$1\" in *.tmp.$PPID.*) printf 'own-pid\\n' ;; esac\ntest -x \"$1\" && cat \"$1\"\n")).unwrap();
+    let payload = [112u8, 97, 121, 10];
+    let plain = run_under.run(f"/bin/sh {script}".as_str(), &payload, "", "", 5000).unwrap();
+    let wasm = run_under.run(f"/bin/sh {script}".as_str(), &payload, ".wasm", "", 5000).unwrap();
+    let _ = io.remove_file(script.as_str());
+    debug.assert(plain.exit == 0 && text.eq_str(plain.stdout.as_slice(), "own-pid\npay\n"), "without a suffix");
+    debug.assert(wasm.exit == 0 && text.eq_str(wasm.stdout.as_slice(), "own-pid\npay\n"), "with a suffix");
+}
+
 test fn a_relative_temp_directory_is_below_the_working_directory() {
     let cwd = files.working_dir();
     debug.assert(cwd.len() > 0 && cwd.as_bytes()[0] == 47, "the working directory is absolute");
