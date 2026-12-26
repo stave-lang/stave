@@ -3694,9 +3694,9 @@ private theorem sf_rt_addSve (es : SveElemSize) (pg : BitVec 3) (zdn zm : BitVec
     hmask, hsz, hpg, hzm, hzdn, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, sveElemSize_rt]
 
 private theorem sf_rt_movSve (es : SveElemSize) (pg : BitVec 3) (zd zn : BitVec 5) :
-    decodeInst (0x05#8 ++ es.sizeCode ++ 1#1 ++ 0#5 ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd) =
+    decodeInst (0x05#8 ++ es.sizeCode ++ 1#1 ++ zd ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd) =
     some (.simdFp (.movSve es pg zd zn)) := by
-  let w : BitVec 32 := 0x05#8 ++ es.sizeCode ++ 1#1 ++ 0#5 ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd
+  let w : BitVec 32 := 0x05#8 ++ es.sizeCode ++ 1#1 ++ zd ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd
   have h25 : BitVec.extractLsb' 25 4 w = 0b0010#4 := by
     rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
         bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
@@ -3705,6 +3705,9 @@ private theorem sf_rt_movSve (es : SveElemSize) (pg : BitVec 3) (zd zn : BitVec 
     rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
         bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
         bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  have hrm : BitVec.extractLsb' 16 5 w = zd := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
+        bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
   have hpg : BitVec.extractLsb' 10 3 w = pg := by
     rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
   have hzn : BitVec.extractLsb' 5 5 w = zn := by
@@ -3731,7 +3734,7 @@ private theorem sf_rt_movSve (es : SveElemSize) (pg : BitVec 3) (zd zn : BitVec 
     rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
         bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
         bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega)]; decide
-  have hmask : (w &&& 0xff3fe000#32) = 0x0520c000#32 := by
+  have hmask : (w &&& 0xff20e000#32) = 0x0520c000#32 := by
     apply sf_and_eq_of_bits
     · intro k hk hmk
       by_cases h1 : k = 13
@@ -3740,34 +3743,34 @@ private theorem sf_rt_movSve (es : SveElemSize) (pg : BitVec 3) (zd zn : BitVec 
         · rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_right _ _ (by omega)]
           have hkr : k = 14 ∨ k = 15 := by omega
           rcases hkr with rfl | rfl <;> decide
-        · by_cases h3 : 16 ≤ k ∧ k < 21
-          · rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_right _ _ (by omega)]
-            have hkr : k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 := by omega
-            rcases hkr with rfl | rfl | rfl | rfl | rfl <;> decide
-          · by_cases h4 : k = 21
-            · subst h4; rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_right _ _ (by omega)]; decide
-            · by_cases h5 : 24 ≤ k
-              · rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
-                    bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
-                    bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega)]
-                have hkr : k = 24 ∨ k = 25 ∨ k = 26 ∨ k = 27 ∨ k = 28 ∨ k = 29 ∨ k = 30 ∨ k = 31 := by omega
-                rcases hkr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-              · have hkr : k < 13 ∨ k = 22 ∨ k = 23 := by omega
-                rcases hkr with hlt | rfl | rfl
-                · exact absurd (bv_lsb_eq_of_ext_zero (c := 0xff3fe000#32) (s := 0) (n := 13) (by decide) (Nat.zero_le k) (by omega)) (by rw [hmk]; decide)
-                · exact absurd hmk (by decide)
-                · exact absurd hmk (by decide)
+        · by_cases h4 : k = 21
+          · subst h4; rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_right _ _ (by omega)]; decide
+          · by_cases h5 : 24 ≤ k
+            · rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
+                  bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
+                  bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega)]
+              have hkr : k = 24 ∨ k = 25 ∨ k = 26 ∨ k = 27 ∨ k = 28 ∨ k = 29 ∨ k = 30 ∨ k = 31 := by omega
+              rcases hkr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+            · have hkr : k < 13 ∨ (16 ≤ k ∧ k < 21) ∨ k = 22 ∨ k = 23 := by omega
+              rcases hkr with hlt | hrm' | rfl | rfl
+              · exact absurd (bv_lsb_eq_of_ext_zero (c := 0xff20e000#32) (s := 0) (n := 13) (by decide) (Nat.zero_le k) (by omega)) (by rw [hmk]; decide)
+              · exact absurd (bv_lsb_eq_of_ext_zero (c := 0xff20e000#32) (s := 16) (n := 5) (by decide) hrm'.1 hrm'.2) (by rw [hmk]; decide)
+              · exact absurd hmk (by decide)
+              · exact absurd hmk (by decide)
     · intro k hk hmk
-      have hkr : k < 13 ∨ k = 22 ∨ k = 23 := by
-        by_cases hc : k < 13 ∨ k = 22 ∨ k = 23
+      have hkr : k < 13 ∨ (16 ≤ k ∧ k < 21) ∨ k = 22 ∨ k = 23 := by
+        by_cases hc : k < 13 ∨ (16 ≤ k ∧ k < 21) ∨ k = 22 ∨ k = 23
         · exact hc
-        · have hkc : k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨ k = 21 ∨
+        · have hkc : k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 21 ∨
                    k = 24 ∨ k = 25 ∨ k = 26 ∨ k = 27 ∨ k = 28 ∨ k = 29 ∨ k = 30 ∨ k = 31 := by omega
-          rcases hkc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact absurd hmk (by decide)
-      rcases hkr with hlt | rfl | rfl
+          rcases hkc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact absurd hmk (by decide)
+      rcases hkr with hlt | hrm' | rfl | rfl
       · exact bv_lsb_eq_of_ext_zero (c := 0x0520c000#32) (s := 0) (n := 13) (by decide) (Nat.zero_le k) (by omega)
+      · exact bv_lsb_eq_of_ext_zero (c := 0x0520c000#32) (s := 16) (n := 5) (by decide) hrm'.1 hrm'.2
       · decide
       · decide
+  have hnotadd : (w &&& 0xff3fe000#32) ≠ 0x04000000#32 :=
+    sf_ne_mask_of_bit 24 (by decide) (by rw [h24]; decide)
   apply decodeInst_sf_op0 w _ (Or.inl h25); unfold decodeSimdFp
   simp only [beq_eq_false_iff_ne.mpr (sf_ne_mask_of_bit (w := w) (mask := 0xfffffc00#32) (target := 0x4e284800#32) 27 (by decide) (by rw [h27]; decide)),
     beq_eq_false_iff_ne.mpr (sf_ne_mask_of_bit (w := w) (mask := 0xfffffc00#32) (target := 0x4e285800#32) 27 (by decide) (by rw [h27]; decide)),
@@ -3776,8 +3779,8 @@ private theorem sf_rt_movSve (es : SveElemSize) (pg : BitVec 3) (zd zn : BitVec 
     beq_eq_false_iff_ne.mpr (sf_ne_mask_of_bit (w := w) (mask := 0xbfe0fc00#32) (target := 0x0ee0e000#32) 27 (by decide) (by rw [h27]; decide)),
     beq_eq_false_iff_ne.mpr (sf_ne_mask_of_bit (w := w) (mask := 0xff3ffc10#32) (target := 0x2518e000#32) 29 (by decide) (by rw [h29]; decide)),
     beq_eq_false_iff_ne.mpr (sf_ne_mask_of_bit (w := w) (mask := 0xff20ec10#32) (target := 0x25200400#32) 29 (by decide) (by rw [h29]; decide)),
-    hmask, show (0x0520c000#32 == 0x04000000#32) = false from by decide,
-    hsz, hpg, hzn, hzd, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, sveElemSize_rt]
+    beq_eq_false_iff_ne.mpr hnotadd,
+    hmask, hrm, hsz, hpg, hzn, hzd, beq_self_eq_true, Bool.false_eq_true, Bool.true_and, ↓reduceIte, sveElemSize_rt]
 
 private theorem sf_ne_9_fp {w : BitVec 32} (h : BitVec.extractLsb' 24 8 w = 0x1e#8 ∨ BitVec.extractLsb' 24 8 w = 0x9e#8 ∨ BitVec.extractLsb' 24 8 w = 0x1f#8) :
     (w &&& 0xfffffc00#32) ≠ 0x4e284800#32 ∧
@@ -3788,7 +3791,7 @@ private theorem sf_ne_9_fp {w : BitVec 32} (h : BitVec.extractLsb' 24 8 w = 0x1e
     (w &&& 0xff3ffc10#32) ≠ 0x2518e000#32 ∧
     (w &&& 0xff20ec10#32) ≠ 0x25200400#32 ∧
     (w &&& 0xff3fe000#32) ≠ 0x04000000#32 ∧
-    (w &&& 0xff3fe000#32) ≠ 0x0520c000#32 := by
+    (w &&& 0xff20e000#32) ≠ 0x0520c000#32 := by
   have hb28 : w.getLsbD 28 = true := by
     rcases h with hh | hh | hh <;> exact (bv_lsb_eq_of_ext hh (show 4 < 8 by omega)).trans (by decide)
   have hb27 : w.getLsbD 27 = true := by
@@ -3808,7 +3811,7 @@ private theorem sf_ne_sve_of_g24 {w : BitVec 32}
     (w &&& 0xff3ffc10#32) ≠ 0x2518e000#32 ∧
     (w &&& 0xff20ec10#32) ≠ 0x25200400#32 ∧
     (w &&& 0xff3fe000#32) ≠ 0x04000000#32 ∧
-    (w &&& 0xff3fe000#32) ≠ 0x0520c000#32 := by
+    (w &&& 0xff20e000#32) ≠ 0x0520c000#32 := by
   have hb25 : w.getLsbD 25 = true := by
     rcases h with hh | hh <;> exact (bv_lsb_eq_of_ext hh (show 1 < 5 by omega)).trans (by decide)
   refine ⟨sf_ne_mask_of_bit 25 (by decide) (by rw [hb25]; decide),

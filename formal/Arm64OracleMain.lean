@@ -253,7 +253,8 @@ def selftestWords : List (String × BitVec 32) :=
     ("aesmc_v0_v1", 0x4e286820#32),
     ("pmull_1q_v0_v1_v2", 0x0ee2e020#32),
     ("ptrue_p0_b", 0x2518e3e0#32),
-    ("whilelt_p0_s_x1_x2", 0x25a21420#32)
+    ("whilelt_p0_s_x1_x2", 0x25a21420#32),
+    ("mov_z1_p0_m_z2", 0x0521c041#32)
   ]
 
 def runSelftest : List (String × BitVec 32) → Nat → Nat → IO UInt32

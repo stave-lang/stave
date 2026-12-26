@@ -101,8 +101,11 @@ structure TcrFields where
   deriving DecidableEq, Repr
 
 def decodeTcrFields (tcr : BitVec 64) : Option TcrFields :=
-  match Granule.decodeTg0 (BitVec.extractLsb' 14 2 tcr),
-        Granule.decodeTg1 (BitVec.extractLsb' 30 2 tcr) with
+  let epd0 := tcr.getLsbD 7
+  let epd1 := tcr.getLsbD 23
+  let tg0Opt := if epd0 then some .g4k else Granule.decodeTg0 (BitVec.extractLsb' 14 2 tcr)
+  let tg1Opt := if epd1 then some .g4k else Granule.decodeTg1 (BitVec.extractLsb' 30 2 tcr)
+  match tg0Opt, tg1Opt with
   | some tg0, some tg1 =>
     some {
       t0sz := BitVec.extractLsb' 0 6 tcr
@@ -110,14 +113,34 @@ def decodeTcrFields (tcr : BitVec 64) : Option TcrFields :=
       tg0  := tg0
       tg1  := tg1
       ips  := BitVec.extractLsb' 32 3 tcr
-      epd0 := tcr.getLsbD 7
-      epd1 := tcr.getLsbD 23
+      epd0 := epd0
+      epd1 := epd1
       a1   := tcr.getLsbD 22
       tbi0 := tcr.getLsbD 37
       tbi1 := tcr.getLsbD 38
       lpa2 := false
     }
   | _, _ => none
+
+def decodeTcrEl23Fields (tcr : BitVec 64) : Option TcrFields :=
+  match Granule.decodeTg0 (BitVec.extractLsb' 14 2 tcr) with
+  | some tg0 =>
+    let ps := BitVec.extractLsb' 16 3 tcr
+    let hi := BitVec.extractLsb' 32 3 tcr
+    some {
+      t0sz := BitVec.extractLsb' 0 6 tcr
+      t1sz := 16#6
+      tg0  := tg0
+      tg1  := .g4k
+      ips  := if ps == 0#3 && hi != 0#3 then hi else ps
+      epd0 := false
+      epd1 := true
+      a1   := false
+      tbi0 := tcr.getLsbD 20
+      tbi1 := false
+      lpa2 := false
+    }
+  | none => none
 
 def ipsBits (ips : BitVec 3) : Nat :=
   match ips.toNat with
@@ -232,6 +255,7 @@ structure BlockPageAttrs where
   pxn        : Bool
   contiguous : Bool
   dbm        : Bool
+  gp         : Bool := false
   deriving DecidableEq, Repr
 
 def decodeTableAttrs (desc : BitVec 64) : TableAttrs :=
@@ -245,6 +269,7 @@ def decodeBlockPageAttrs (desc : BitVec 64) : BlockPageAttrs :=
     pxn        := desc.getLsbD 53
     contiguous := desc.getLsbD 52
     dbm        := desc.getLsbD 51
+    gp         := desc.getLsbD 50
     ng         := desc.getLsbD 11
     af         := desc.getLsbD 10
     sh         := BitVec.extractLsb' 8 2 desc
@@ -352,6 +377,7 @@ structure TranslationResult where
   ng       : Bool
   level    : Nat
   pageSize : Nat
+  gp       : Bool := false
   deriving DecidableEq, Repr
 
 def checkStage1Permissions (ctx : AccessCtx) (effAp : BitVec 2) (effUxn effPxn : Bool)
@@ -510,6 +536,7 @@ def walkStage1Aux (readDesc : BitVec 64 → BitVec 64) (g : Granule) (maxPaBits 
                 ng       := bAttrs.ng
                 level    := level
                 pageSize := 1 <<< g.blockShift level
+                gp       := bAttrs.gp
               }
       else if level == 3 && isTableOrPage then
         let bAttrs := decodeBlockPageAttrs desc
@@ -534,6 +561,7 @@ def walkStage1Aux (readDesc : BitVec 64 → BitVec 64) (g : Granule) (maxPaBits 
               ng       := bAttrs.ng
               level    := 3
               pageSize := g.pageSizeBytes
+              gp       := bAttrs.gp
             }
       else
         Except.error { kind := .translation, level := level, stage := 1, isWrite := isWrite, far := va }
@@ -598,6 +626,7 @@ def walkStage1AuxS2 (readDescS1 : BitVec 64 → Except VmsaFault (BitVec 64))
                   ng       := bAttrs.ng
                   level    := level
                   pageSize := 1 <<< g.blockShift level
+                  gp       := bAttrs.gp
                 }
         else if level == 3 && isTableOrPage then
           let bAttrs := decodeBlockPageAttrs desc
@@ -624,6 +653,7 @@ def walkStage1AuxS2 (readDescS1 : BitVec 64 → Except VmsaFault (BitVec 64))
                 ng       := bAttrs.ng
                 level    := 3
                 pageSize := g.pageSizeBytes
+                gp       := bAttrs.gp
               }
         else
           Except.error { kind := .translation, level := level, stage := 1,
@@ -767,6 +797,7 @@ def translateStage1And2 (readDesc : BitVec 64 → BitVec 64) (tcr : TcrFields)
             ng       := s1Res.ng
             level    := s1Res.level
             pageSize := min s1Res.pageSize s2Res.pageSize
+            gp       := s1Res.gp
           }
 
 structure TlbEntry where
@@ -783,6 +814,7 @@ structure TlbEntry where
   pxn         : Bool
   attr        : MemAttr
   el          : ExceptionLevel := .el1
+  gp          : Bool := false
   deriving DecidableEq, Repr
 
 structure TlbState where
@@ -811,7 +843,7 @@ def tlbEntriesConflict (a b : TlbEntry) : Bool :=
   (a.global || b.global || a.asid == b.asid) &&
   vaRangesOverlap a.vaBase a.sizeBytes b.vaBase b.sizeBytes &&
   (a.paBase != b.paBase || a.sizeBytes != b.sizeBytes ||
-   a.ap != b.ap || a.uxn != b.uxn || a.pxn != b.pxn || a.attr != b.attr)
+   a.ap != b.ap || a.uxn != b.uxn || a.pxn != b.pxn || a.attr != b.attr || a.gp != b.gp)
 
 def tlbInsert (s : TlbState) (e : TlbEntry) : TlbState :=
   let hasConflict := e.valid && s.entries.any (fun cur => tlbEntriesConflict cur e)
@@ -1140,15 +1172,27 @@ structure SmmuState where
   atcInvEpoch    : Nat
   syncEpoch      : Nat
   currentEpoch   : Nat
+  sidCfgiEpoch   : BitVec 32 → Nat := fun _ => 0
+  sidTlbiEpoch   : BitVec 32 → Nat := fun _ => 0
+  sidAtcInvEpoch : BitVec 32 → Nat := fun _ => 0
 
 def smmuSubmitCmd (s : SmmuState) (cmd : SmmuCmd) : SmmuState :=
   let nextEpoch := s.currentEpoch + 1
   let base := { s with cmdq := s.cmdq ++ [cmd], currentEpoch := nextEpoch }
   match cmd with
-  | .cfgiSte _    => { base with cfgiEpoch := nextEpoch }
-  | .tlbiNhVa _ _ => { base with tlbiEpoch := nextEpoch }
-  | .atcInv _     => { base with atcInvEpoch := nextEpoch }
-  | .sync         => { base with syncEpoch := nextEpoch }
+  | .cfgiSte sid    =>
+    { base with
+      cfgiEpoch := nextEpoch
+      sidCfgiEpoch := fun k => if k == sid then nextEpoch else s.sidCfgiEpoch k }
+  | .tlbiNhVa sid _ =>
+    { base with
+      tlbiEpoch := nextEpoch
+      sidTlbiEpoch := fun k => if k == sid then nextEpoch else s.sidTlbiEpoch k }
+  | .atcInv sid     =>
+    { base with
+      atcInvEpoch := nextEpoch
+      sidAtcInvEpoch := fun k => if k == sid then nextEpoch else s.sidAtcInvEpoch k }
+  | .sync           => { base with syncEpoch := nextEpoch }
 
 def smmuTranslateDma (s : SmmuState) (sid : BitVec 32) (iova : BitVec 64) :
     Option (BitVec 64) × SmmuState :=
@@ -1217,12 +1261,19 @@ def dmaReclaimSafe (s : SmmuState) (hasAts : Bool) (grantEpoch : Nat) : Bool :=
 
 def dmaReclaimSafeForSid (s : SmmuState) (sid : BitVec 32) (hasAts : Bool)
     (grantEpoch : Nat) : Bool :=
+  let ce := s.sidCfgiEpoch sid
+  let te := s.sidTlbiEpoch sid
+  let ae := s.sidAtcInvEpoch sid
+  let maxInv := max ce (max te (if hasAts then ae else 0))
   (s.gerror == 0#32) &&
   !s.cmdq.isEmpty &&
-  (s.cfgiEpoch >= grantEpoch) &&
-  (s.tlbiEpoch >= grantEpoch) &&
-  (!hasAts || s.atcInvEpoch >= grantEpoch) &&
-  (s.syncEpoch > max s.cfgiEpoch (max s.tlbiEpoch s.atcInvEpoch)) &&
+  (ce > 0) &&
+  (te > 0) &&
+  (!hasAts || ae > 0) &&
+  (ce >= grantEpoch) &&
+  (te >= grantEpoch) &&
+  (!hasAts || ae >= grantEpoch) &&
+  (s.syncEpoch > maxInv) &&
   cmdqScanSidAccum sid hasAts s.cmdq false false false
 
 def cacheLineSize : Nat := 64

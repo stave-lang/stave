@@ -179,6 +179,7 @@ def isReadOnlySysReg (reg : SysRegId) : Bool :=
   reg == SysRegId.MIDR_EL1 ||
   reg == SysRegId.MPIDR_EL1 ||
   reg == SysRegId.CTR_EL0 ||
+  reg == SysRegId.DCZID_EL0 ||
   reg == SysRegId.ID_AA64PFR0_EL1 ||
   reg == SysRegId.ID_AA64PFR1_EL1 ||
   reg == SysRegId.ID_AA64ISAR0_EL1 ||
@@ -187,9 +188,118 @@ def isReadOnlySysReg (reg : SysRegId) : Bool :=
   reg == SysRegId.ID_AA64MMFR1_EL1 ||
   reg == SysRegId.CNTPCT_EL0 ||
   reg == SysRegId.CNTVCT_EL0 ||
-  reg == SysRegId.TPIDRRO_EL0 ||
   reg == SysRegId.ICC_IAR1_EL1 ||
   reg == SysRegId.ICC_RPR_EL1
+
+def isWriteOnlySysReg (reg : SysRegId) : Bool :=
+  reg == SysRegId.ICC_SGI1R_EL1 ||
+  reg == SysRegId.ICC_EOIR1_EL1 ||
+  reg == SysRegId.ICC_DIR_EL1
+
+def canWriteSysRegAtEl (el : ExceptionLevel) (reg : SysRegId) : Bool :=
+  if isReadOnlySysReg reg then false
+  else if reg == SysRegId.TPIDRRO_EL0 && el == .el0 then false
+  else if reg == SysRegId.CNTFRQ_EL0 && el != .el3 then false
+  else true
+
+def isAllocatedSysReg (reg : SysRegId) : Bool :=
+  reg == SysRegId.SCTLR_EL1 ||
+  reg == SysRegId.SCTLR_EL2 ||
+  reg == SysRegId.ofNats 3 6 1 0 0 ||
+  reg == SysRegId.TCR_EL1 ||
+  reg == SysRegId.TCR_EL2 ||
+  reg == SysRegId.ofNats 3 6 2 0 2 ||
+  reg == SysRegId.TTBR0_EL1 ||
+  reg == SysRegId.TTBR1_EL1 ||
+  reg == SysRegId.TTBR0_EL2 ||
+  reg == SysRegId.TTBR1_EL2 ||
+  reg == SysRegId.ofNats 3 6 2 0 0 ||
+  reg == SysRegId.VTTBR_EL2 ||
+  reg == SysRegId.VTCR_EL2 ||
+  reg == SysRegId.MAIR_EL1 ||
+  reg == SysRegId.MAIR_EL2 ||
+  reg == SysRegId.ofNats 3 6 10 2 0 ||
+  reg == SysRegId.VBAR_EL1 ||
+  reg == SysRegId.VBAR_EL2 ||
+  reg == SysRegId.ofNats 3 6 12 0 0 ||
+  reg == SysRegId.ESR_EL1 ||
+  reg == SysRegId.ESR_EL2 ||
+  reg == SysRegId.ofNats 3 6 5 2 0 ||
+  reg == SysRegId.FAR_EL1 ||
+  reg == SysRegId.FAR_EL2 ||
+  reg == SysRegId.ofNats 3 6 6 0 0 ||
+  reg == SysRegId.ELR_EL1 ||
+  reg == SysRegId.ELR_EL2 ||
+  reg == elrEl3Id ||
+  reg == SysRegId.SPSR_EL1 ||
+  reg == SysRegId.SPSR_EL2 ||
+  reg == spsrEl3Id ||
+  reg == SysRegId.SP_EL0 ||
+  reg == SysRegId.SP_EL1 ||
+  reg == spEl2Id ||
+  reg == SysRegId.CurrentEL ||
+  reg == SysRegId.DAIF ||
+  reg == SysRegId.NZCV ||
+  reg == SysRegId.SPSel ||
+  reg == SysRegId.PAN ||
+  reg == SysRegId.UAO ||
+  reg == SysRegId.DIT ||
+  reg == SysRegId.TCO ||
+  reg == SysRegId.SSBS ||
+  reg == SysRegId.TPIDR_EL0 ||
+  reg == SysRegId.TPIDRRO_EL0 ||
+  reg == SysRegId.TPIDR_EL1 ||
+  reg == SysRegId.CPACR_EL1 ||
+  reg == SysRegId.HCR_EL2 ||
+  reg == SysRegId.SCR_EL3 ||
+  reg == SysRegId.CONTEXTIDR_EL1 ||
+  reg == SysRegId.PAR_EL1 ||
+  reg == SysRegId.CNTFRQ_EL0 ||
+  reg == SysRegId.CNTPCT_EL0 ||
+  reg == SysRegId.CNTVCT_EL0 ||
+  reg == SysRegId.CNTHCTL_EL2 ||
+  reg == SysRegId.CNTVOFF_EL2 ||
+  reg == SysRegId.CNTKCTL_EL1 ||
+  reg == SysRegId.CNTP_TVAL_EL0 ||
+  reg == SysRegId.CNTP_CTL_EL0 ||
+  reg == SysRegId.CNTP_CVAL_EL0 ||
+  reg == SysRegId.CNTV_TVAL_EL0 ||
+  reg == SysRegId.CNTV_CTL_EL0 ||
+  reg == SysRegId.CNTV_CVAL_EL0 ||
+  reg == SysRegId.ICC_PMR_EL1 ||
+  reg == SysRegId.ICC_IAR1_EL1 ||
+  reg == SysRegId.ICC_EOIR1_EL1 ||
+  reg == SysRegId.ICC_DIR_EL1 ||
+  reg == SysRegId.ICC_RPR_EL1 ||
+  reg == SysRegId.ICC_BPR1_EL1 ||
+  reg == SysRegId.ICC_CTLR_EL1 ||
+  reg == SysRegId.ICC_SRE_EL1 ||
+  reg == SysRegId.ICC_IGRPEN1_EL1 ||
+  reg == SysRegId.ICC_SGI1R_EL1 ||
+  reg == SysRegId.CTR_EL0 ||
+  reg == SysRegId.DCZID_EL0 ||
+  reg == SysRegId.MIDR_EL1 ||
+  reg == SysRegId.MPIDR_EL1 ||
+  reg == SysRegId.FPCR ||
+  reg == SysRegId.FPSR ||
+  reg == SysRegId.ID_AA64PFR0_EL1 ||
+  reg == SysRegId.ID_AA64PFR1_EL1 ||
+  reg == SysRegId.ID_AA64ISAR0_EL1 ||
+  reg == SysRegId.ID_AA64ISAR1_EL1 ||
+  reg == SysRegId.ID_AA64MMFR0_EL1 ||
+  reg == SysRegId.ID_AA64MMFR1_EL1 ||
+  reg == SysRegId.APIAKeyLo_EL1 ||
+  reg == SysRegId.APIAKeyHi_EL1 ||
+  reg == SysRegId.APIBKeyLo_EL1 ||
+  reg == SysRegId.APIBKeyHi_EL1 ||
+  reg == SysRegId.APDAKeyLo_EL1 ||
+  reg == SysRegId.APDAKeyHi_EL1 ||
+  reg == SysRegId.APDBKeyLo_EL1 ||
+  reg == SysRegId.APDBKeyHi_EL1 ||
+  reg == SysRegId.APGAKeyLo_EL1 ||
+  reg == SysRegId.APGAKeyHi_EL1 ||
+  reg == SysRegId.PMCCNTR_EL0 ||
+  reg == SysRegId.PMCR_EL0
 
 def domainToBits : ShareDomain → BitVec 2
   | .osh => 0#2
@@ -236,7 +346,8 @@ def brTargetBtype (rn : GprIdx) : BitVec 2 :=
   if rn == 16#5 || rn == 17#5 then 1#2 else 3#2
 
 def stripPac (ptr : BitVec 64) : BitVec 64 :=
-  BitVec.signExtend 64 (BitVec.extractLsb' 0 48 ptr)
+  let fill : BitVec 16 := if ptr.getLsbD 55 then 0xffff#16 else 0x0000#16
+  fill ++ BitVec.extractLsb' 0 48 ptr
 
 def pacMix (x : BitVec 64) : BitVec 64 :=
   let y := x ^^^ (x >>> 17)
@@ -249,7 +360,8 @@ def computePacTag (keyLo keyHi modifier ptr : BitVec 64) : BitVec 16 :=
   let h0 := pacMix (keyLo ^^^ s)
   let h1 := pacMix (keyHi ^^^ modifier ^^^ h0)
   let h2 := h1 ^^^ (h1 >>> 16) ^^^ (h1 >>> 32) ^^^ (h1 >>> 48)
-  BitVec.extractLsb' 0 16 h2
+  let sel : BitVec 1 := if s.getLsbD 55 then 1#1 else 0#1
+  BitVec.extractLsb' 8 8 h2 ++ sel ++ BitVec.extractLsb' 0 7 h2
 
 def pacErrCode : PacKey → BitVec 2
   | .ia => 1#2
@@ -879,22 +991,32 @@ def execBranchSys (inst : BranchSysInst) (s : ArchState) :
       else
         Except.error (mkFault .ecBti (BitVec.zeroExtend 25 s.pstate.btype) s.pc s.pc)
     | .mrs rt reg =>
-      if s.pstate.el.toNat ≥ reg.minEL.toNat then
+      if s.pstate.el.toNat < reg.minEL.toNat then
+        Except.error (mkFault .ecSysReg (sysRegIss true reg rt) 0#64 s.pc)
+      else if !isAllocatedSysReg reg || isWriteOnlySysReg reg then
+        Except.error (mkFault .ecSysReg (sysRegIss true reg rt) 0#64 s.pc)
+      else
         let val := readSysRegArch s reg
         Except.ok ({ writeGpr64 s rt val with pc := pc4 }, none)
-      else
-        Except.error (mkFault .ecSysReg (sysRegIss true reg rt) 0#64 s.pc)
     | .msrReg reg rt =>
-      if s.pstate.el.toNat ≥ reg.minEL.toNat && !isReadOnlySysReg reg then
+      if s.pstate.el.toNat < reg.minEL.toNat then
+        Except.error (mkFault .ecSysReg (sysRegIss false reg rt) 0#64 s.pc)
+      else if !isAllocatedSysReg reg || !canWriteSysRegAtEl s.pstate.el reg then
+        Except.error (mkFault .ecSysReg (sysRegIss false reg rt) 0#64 s.pc)
+      else
         let val := readGpr64 s rt
         Except.ok ({ writeSysRegArch s reg val with pc := pc4 }, none)
-      else
-        Except.error (mkFault .ecSysReg (sysRegIss false reg rt) 0#64 s.pc)
     | .msrImm field imm4 =>
-      if s.pstate.el.toNat ≥ field.minEL.toNat then
+      let uma := (readSysReg s SysRegId.SCTLR_EL1).getLsbD 9
+      let allowed :=
+        s.pstate.el.toNat ≥ field.minEL.toNat ||
+        (uma && (field == .daifSet || field == .daifClr))
+      if allowed then
         Except.ok ({ s with pc := pc4, pstate := applyMsrImm s.pstate field imm4 }, none)
       else
-        Except.error (mkFault .ecSysReg 0#25 0#64 s.pc)
+        let (op1, op2) := field.toOp1Op2
+        let iss := sysRegIss false { op0 := 0#2, op1 := op1, crn := 4#4, crm := imm4, op2 := op2 } 31#5
+        Except.error (mkFault .ecSysReg iss 0#64 s.pc)
     | .dmb domain kind =>
       Except.ok ({ s with pc := pc4 }, some (.barrier false domain kind))
     | .dsb domain kind =>
@@ -1178,14 +1300,32 @@ theorem br_ret_clears_btype (s : ArchState) (rn : GprIdx)
 
 theorem stripPac_signPac (keyLo keyHi modifier ptr : BitVec 64) :
     stripPac (signPac keyLo keyHi modifier ptr) = stripPac ptr := by
-  unfold signPac stripPac
-  apply congrArg (BitVec.signExtend 64)
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_append, BitVec.getLsbD_signExtend,
-    show decide (i < 48) = true from by simp [hi], Bool.true_and, Nat.zero_add,
-    show decide (i < 64) = true from by simp; omega]
-  rw [ite_eq_left hi, ite_eq_left hi]
+  have hbit55 : (signPac keyLo keyHi modifier ptr).getLsbD 55 = ptr.getLsbD 55 := by
+    have hsp : ∀ p : BitVec 64, (stripPac p).getLsbD 55 = p.getLsbD 55 := by
+      intro p
+      unfold stripPac
+      cases hb : p.getLsbD 55
+      · rw [ite_eq_right (by decide), BitVec.getLsbD_append, ite_eq_right (by omega)]; decide
+      · rw [ite_eq_left rfl, BitVec.getLsbD_append, ite_eq_right (by omega)]; decide
+    unfold signPac computePacTag
+    simp only [BitVec.getLsbD_append, show ¬(55 < 48) by omega, ↓reduceIte,
+      show 55 - 48 = 7 by omega, show ¬(7 < 7) by omega, show 7 - 7 = 0 by omega,
+      show (0 : Nat) < 1 by omega]
+    have hss : (stripPac (stripPac ptr)).getLsbD 55 = ptr.getLsbD 55 := by
+      rw [hsp, hsp]
+    change (if (stripPac (stripPac ptr)).getLsbD 55 then 1#1 else 0#1).getLsbD 0 = ptr.getLsbD 55
+    rw [hss]
+    cases ptr.getLsbD 55 <;> decide
+  have hlo : BitVec.extractLsb' 0 48 (signPac keyLo keyHi modifier ptr) =
+      BitVec.extractLsb' 0 48 ptr := by
+    unfold signPac stripPac
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_append,
+      show decide (i < 48) = true from by simp [hi], Bool.true_and, Nat.zero_add]
+    rw [ite_eq_left hi, ite_eq_left hi]
+  unfold stripPac
+  rw [hbit55, hlo]
 
 theorem pac_auth_roundtrip_ia (keyLo keyHi modifier ptr : BitVec 64) :
     authPac .ia keyLo keyHi modifier (signPac keyLo keyHi modifier ptr) = stripPac ptr := by
@@ -1233,29 +1373,25 @@ theorem corruptPac_ne_stripPac (key : PacKey) (ptr : BitVec 64) :
       show ¬(53 + i < 53) by omega, ↓reduceIte,
       show 53 + i - 53 = i by omega, hi, decide_true, Bool.true_and]
   have hstr : BitVec.extractLsb' 53 2 (stripPac ptr) =
-      if ptr.getLsbD 47 then 3#2 else 0#2 := by
+      if ptr.getLsbD 55 then 3#2 else 0#2 := by
     unfold stripPac
-    cases hb : ptr.getLsbD 47
+    cases hb : ptr.getLsbD 55
     · apply BitVec.eq_of_getLsbD_eq
       intro i hi
-      simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_signExtend,
-        BitVec.msb_eq_getLsbD_last, hi, decide_true, Bool.true_and,
-        show decide (53 + i < 64) = true from by simp; omega,
-        show ¬(53 + i < 48) by omega, ↓reduceIte, Bool.false_eq_true,
-        show (48 - 1 : Nat) = 47 by rfl, show decide (47 < 48) = true from rfl,
-        Nat.zero_add, hb]
-      simp [show (0#2 : BitVec 2).getLsbD i = false from by cases (show i = 0 ∨ i = 1 by omega) with | inl h => subst h; decide | inr h => subst h; decide]
+      simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_append,
+        hi, decide_true, Bool.true_and,
+        show ¬(53 + i < 48) by omega, ↓reduceIte, Bool.false_eq_true]
+      have hc : i = 0 ∨ i = 1 := by omega
+      rcases hc with rfl | rfl <;> decide
     · apply BitVec.eq_of_getLsbD_eq
       intro i hi
-      simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_signExtend,
-        BitVec.msb_eq_getLsbD_last, hi, decide_true, Bool.true_and,
-        show decide (53 + i < 64) = true from by simp; omega,
-        show ¬(53 + i < 48) by omega, ↓reduceIte,
-        show (48 - 1 : Nat) = 47 by rfl, show decide (47 < 48) = true from rfl,
-        Nat.zero_add, hb]
-      simp [show (3#2 : BitVec 2).getLsbD i = true from by cases (show i = 0 ∨ i = 1 by omega) with | inl h => subst h; decide | inr h => subst h; decide]
+      simp only [BitVec.getLsbD_extractLsb', BitVec.getLsbD_append,
+        hi, decide_true, Bool.true_and,
+        show ¬(53 + i < 48) by omega, ↓reduceIte]
+      have hc : i = 0 ∨ i = 1 := by omega
+      rcases hc with rfl | rfl <;> decide
   rw [hcor, hstr] at hslice
-  cases key <;> cases h : ptr.getLsbD 47 <;>
+  cases key <;> cases h : ptr.getLsbD 55 <;>
     simp only [pacErrCode, h, Bool.false_eq_true, ↓reduceIte] at hslice <;>
     cases hslice
 
@@ -1825,7 +1961,7 @@ theorem msr_currentEL_faults_and_noop (s : ArchState) (rt : GprIdx)
       Except.error (mkFault .ecSysReg (sysRegIss false SysRegId.CurrentEL rt) 0#64 s.pc) ∧
     writeSysRegArch s SysRegId.CurrentEL 0x0c#64 = s := by
   constructor
-  · simp [execBranchSys, checkIllegalState, hil, hel, isReadOnlySysReg]
+  · simp [execBranchSys, checkIllegalState, hil, hel, canWriteSysRegAtEl, isReadOnlySysReg]
   · simp [writeSysRegArch, isReadOnlySysReg]
 
 theorem spEl2_read_write_roundtrip (s : ArchState) (val : BitVec 64) :

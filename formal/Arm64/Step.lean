@@ -87,9 +87,37 @@ def stripTagIfTbi (tcr : TcrFields) (va : BitVec 64) : BitVec 64 :=
     else va &&& 0x00ffffffffffffff#64
   else va
 
-def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
-    (access : AccessType) (unpriv : Bool) : Except Fault TranslationResult :=
-  if !st.vmsaCfg.mmuEnabled then
+def regimeSctlr : ExceptionLevel → SysRegId
+  | .el3 => SysRegId.SCTLR_EL3
+  | .el2 => SysRegId.SCTLR_EL2
+  | _    => SysRegId.SCTLR_EL1
+
+def isMmuActiveForEl (st : SystemState) (s : ArchState) (regimeEl : ExceptionLevel) : Bool :=
+  st.vmsaCfg.mmuEnabled || (readSysReg s (regimeSctlr regimeEl)).getLsbD 0
+
+def isMmuActive (st : SystemState) (s : ArchState) : Bool :=
+  isMmuActiveForEl st s s.pstate.el
+
+def encodeParOk (tr : TranslationResult) : BitVec 64 :=
+  let attrByte : BitVec 64 :=
+    match tr.attr with
+    | .deviceNGnRnE => 0x00#64
+    | .deviceNGnRE  => 0x04#64
+    | .deviceNGRE   => 0x08#64
+    | .deviceGRE    => 0x0c#64
+    | .normalNC     => 0x44#64
+    | .normalWT     => 0xbb#64
+    | .normalWB     => 0xff#64
+  (attrByte <<< 56) ||| (tr.pa &&& 0x000ffffffffff000#64)
+
+def encodeParFault (f : Fault) : BitVec 64 :=
+  let fst := BitVec.zeroExtend 64 (BitVec.extractLsb' 0 6 f.iss)
+  (fst <<< 1) ||| 1#64
+
+def translateVaAt (st : SystemState) (s : ArchState) (targetEl : ExceptionLevel)
+    (va : BitVec 64) (access : AccessType) (unpriv : Bool) (useStage2 : Bool)
+    (ignorePan : Bool := false) : Except Fault TranslationResult :=
+  if !isMmuActiveForEl st s targetEl then
     Except.ok
       { pa := va
         attr := if st.vmsaCfg.isDevice va then .deviceNGnRnE else .normalWB
@@ -98,7 +126,8 @@ def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
         pxn := false
         ng := false
         level := 3
-        pageSize := 4096 }
+        pageSize := 4096
+        gp := false }
   else if st.tlb.conflictFault then
     let ec :=
       if access == .exec then
@@ -108,29 +137,49 @@ def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
     let wnr : BitVec 25 := if access == .write then 0x40#25 else 0#25
     Except.error (mkFault ec (wnr ||| 0x30#25) va s.pc)
   else
-    let tcrRaw := readSysReg s SysRegId.TCR_EL1
-    match decodeTcrFields tcrRaw with
+    let (tcrOpt, ttbr0, ttbr1, mair, sctlr) :=
+      match targetEl with
+      | .el3 =>
+        (decodeTcrEl23Fields (readSysReg s SysRegId.TCR_EL3),
+         readSysReg s SysRegId.TTBR0_EL3,
+         0#64,
+         readSysReg s SysRegId.MAIR_EL3,
+         readSysReg s SysRegId.SCTLR_EL3)
+      | .el2 =>
+        let e2h := (readSysReg s SysRegId.HCR_EL2).getLsbD 34
+        let tcrO :=
+          if e2h then decodeTcrFields (readSysReg s SysRegId.TCR_EL2)
+          else decodeTcrEl23Fields (readSysReg s SysRegId.TCR_EL2)
+        let t1 := if e2h then readSysReg s SysRegId.TTBR1_EL2 else 0#64
+        (tcrO,
+         readSysReg s SysRegId.TTBR0_EL2,
+         t1,
+         readSysReg s SysRegId.MAIR_EL2,
+         readSysReg s SysRegId.SCTLR_EL2)
+      | _ =>
+        (decodeTcrFields (readSysReg s SysRegId.TCR_EL1),
+         readSysReg s SysRegId.TTBR0_EL1,
+         readSysReg s SysRegId.TTBR1_EL1,
+         readSysReg s SysRegId.MAIR_EL1,
+         readSysReg s SysRegId.SCTLR_EL1)
+    match tcrOpt with
     | none =>
       Except.error (vmsaToFault s (access == .exec)
         { kind := .translation, level := 0, stage := 1, isWrite := access == .write, far := va })
     | some tcr =>
-      let ttbr0 := readSysReg s SysRegId.TTBR0_EL1
-      let ttbr1 := readSysReg s SysRegId.TTBR1_EL1
-      let mair := readSysReg s SysRegId.MAIR_EL1
-      let sctlr := readSysReg s SysRegId.SCTLR_EL1
       let wxn := sctlr.getLsbD 19
       let ctx : AccessCtx :=
-        { el := s.pstate.el
+        { el := targetEl
           access := access
           unprivileged := unpriv
-          pan := s.pstate.pan
+          pan := if ignorePan then false else s.pstate.pan
           uao := s.pstate.uao
           wxn := wxn
           mair := mair }
       let curAsid :=
         if tcr.a1 then BitVec.extractLsb' 48 16 ttbr1 else BitVec.extractLsb' 48 16 ttbr0
       let cleanVa := stripTagIfTbi tcr va
-      match tlbLookup st.tlb st.vmsaCfg.vmid curAsid cleanVa s.pstate.el with
+      match tlbLookup st.tlb st.vmsaCfg.vmid curAsid cleanVa targetEl with
       | some e =>
         match checkStage1Permissions ctx e.ap e.uxn e.pxn 3 va with
         | some vf => Except.error (vmsaToFault s (access == .exec) vf)
@@ -143,10 +192,11 @@ def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
               pxn := e.pxn
               ng := !e.global
               level := 3
-              pageSize := e.sizeBytes }
+              pageSize := e.sizeBytes
+              gp := e.gp }
       | none =>
         let res :=
-          if st.vmsaCfg.stage2Enabled then
+          if useStage2 then
             match decodeVtcrFields (readSysReg s SysRegId.VTCR_EL2) with
             | none =>
               Except.error
@@ -160,6 +210,11 @@ def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
         | Except.ok tr => Except.ok tr
         | Except.error vf => Except.error (vmsaToFault s (access == .exec) vf)
 
+def translateVa (st : SystemState) (s : ArchState) (va : BitVec 64)
+    (access : AccessType) (unpriv : Bool) : Except Fault TranslationResult :=
+  translateVaAt st s s.pstate.el va access unpriv
+    (st.vmsaCfg.stage2Enabled && (s.pstate.el == .el0 || s.pstate.el == .el1))
+
 def readCacheLeAux (caches : LineState) (core : Nat) (pa : BitVec 64) : Nat → Nat → BitVec 128
   | 0, _ => 0#128
   | n + 1, k =>
@@ -169,36 +224,110 @@ def readCacheLeAux (caches : LineState) (core : Nat) (pa : BitVec 64) : Nat → 
 def readCacheLe (caches : LineState) (core : Nat) (pa : BitVec 64) (sizeBytes : Nat) : BitVec 128 :=
   readCacheLeAux caches core pa sizeBytes 0
 
+def readMemBytesLeAux (m : MemMap) (pa : BitVec 64) : Nat → Nat → BitVec 128
+  | 0, _ => 0#128
+  | n + 1, k =>
+    let b := BitVec.zeroExtend 128 (m.readByte (pa + BitVec.ofNat 64 k))
+    (b <<< (k * 8)) ||| readMemBytesLeAux m pa n (k + 1)
+
+def readMemBytesLe (m : MemMap) (pa : BitVec 64) (len : Nat) : BitVec 128 :=
+  readMemBytesLeAux m pa len 0
+
+def writeMemBytesLeAux (m : MemMap) (pa : BitVec 64) (val : BitVec 128) : Nat → Nat → MemMap
+  | 0, _ => m
+  | n + 1, k =>
+    let b := BitVec.extractLsb' 0 8 (val >>> (k * 8))
+    writeMemBytesLeAux (m.writeByte (pa + BitVec.ofNat 64 k) b) pa val n (k + 1)
+
+def writeMemBytesLe (m : MemMap) (pa : BitVec 64) (len : Nat) (val : BitVec 128) : MemMap :=
+  writeMemBytesLeAux m pa val len 0
+
 def systemMemBus (st : SystemState) : MemBus :=
   { read := fun s addr sizeBytes unpriv _ =>
-      if !st.vmsaCfg.mmuEnabled && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
-          s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
-        Except.error (dataAbortFault s addr 0x0f#25)
+      if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
+        if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
+          Except.error (dataAbortFault s addr 0x0f#25)
+        else
+          match translateVa st s addr .read unpriv with
+          | Except.error f => Except.error f
+          | Except.ok tr =>
+            if isDeviceAttr tr.attr && !isAligned tr.pa sizeBytes then
+              Except.error (dataAbortFault s addr 0x21#25)
+            else
+              let val :=
+                if st.vmsaCfg.useCacheReads then
+                  readCacheLe st.caches st.vmsaCfg.coreId tr.pa sizeBytes
+                else
+                  readMemLe s.mem tr.pa sizeBytes
+              Except.ok (val, s)
       else
-        match translateVa st s addr .read unpriv with
-        | Except.error f => Except.error f
-        | Except.ok tr =>
-          if isDeviceAttr tr.attr && !isAligned tr.pa sizeBytes then
-            Except.error (dataAbortFault s addr 0x21#25)
-          else
-            let val :=
-              if st.vmsaCfg.useCacheReads then
-                readCacheLe st.caches st.vmsaCfg.coreId tr.pa sizeBytes
+        let firstLen := 4096 - (addr.toNat % 4096)
+        let restLen := sizeBytes - firstLen
+        let addr2 := addr + BitVec.ofNat 64 firstLen
+        if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
+          Except.error (dataAbortFault s addr 0x0f#25)
+        else if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr2 then
+          Except.error (dataAbortFault s addr2 0x0f#25)
+        else
+          match translateVa st s addr .read unpriv with
+          | Except.error f => Except.error f
+          | Except.ok tr1 =>
+            match translateVa st s addr2 .read unpriv with
+            | Except.error f => Except.error f
+            | Except.ok tr2 =>
+              if isDeviceAttr tr1.attr || isDeviceAttr tr2.attr then
+                Except.error (dataAbortFault s addr 0x21#25)
               else
-                readMemLe s.mem tr.pa sizeBytes
-            Except.ok (val, s)
+                let lo :=
+                  if st.vmsaCfg.useCacheReads then
+                    readCacheLe st.caches st.vmsaCfg.coreId tr1.pa firstLen
+                  else
+                    readMemBytesLe s.mem tr1.pa firstLen
+                let hi :=
+                  if st.vmsaCfg.useCacheReads then
+                    readCacheLe st.caches st.vmsaCfg.coreId tr2.pa restLen
+                  else
+                    readMemBytesLe s.mem tr2.pa restLen
+                Except.ok (lo ||| (hi <<< (firstLen * 8)), s)
     write := fun s addr sizeBytes val unpriv _ =>
-      if !st.vmsaCfg.mmuEnabled && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
-          s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
-        Except.error (dataAbortFault s addr 0x4f#25)
+      if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
+        if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
+          Except.error (dataAbortFault s addr 0x4f#25)
+        else
+          match translateVa st s addr .write unpriv with
+          | Except.error f => Except.error f
+          | Except.ok tr =>
+            if isDeviceAttr tr.attr && !isAligned tr.pa sizeBytes then
+              Except.error (dataAbortFault s addr 0x61#25)
+            else
+              Except.ok { s with mem := writeMemLe s.mem tr.pa sizeBytes val }
       else
-        match translateVa st s addr .write unpriv with
-        | Except.error f => Except.error f
-        | Except.ok tr =>
-          if isDeviceAttr tr.attr && !isAligned tr.pa sizeBytes then
-            Except.error (dataAbortFault s addr 0x61#25)
-          else
-            Except.ok { s with mem := writeMemLe s.mem tr.pa sizeBytes val } }
+        let firstLen := 4096 - (addr.toNat % 4096)
+        let restLen := sizeBytes - firstLen
+        let addr2 := addr + BitVec.ofNat 64 firstLen
+        if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
+          Except.error (dataAbortFault s addr 0x4f#25)
+        else if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
+            s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr2 then
+          Except.error (dataAbortFault s addr2 0x4f#25)
+        else
+          match translateVa st s addr .write unpriv with
+          | Except.error f => Except.error f
+          | Except.ok tr1 =>
+            match translateVa st s addr2 .write unpriv with
+            | Except.error f => Except.error f
+            | Except.ok tr2 =>
+              if isDeviceAttr tr1.attr || isDeviceAttr tr2.attr then
+                Except.error (dataAbortFault s addr 0x61#25)
+              else
+                let m1 := writeMemBytesLe s.mem tr1.pa firstLen val
+                let m2 := writeMemBytesLe m1 tr2.pa restLen (val >>> (firstLen * 8))
+                Except.ok { s with mem := m2 } }
 
 def fetchWord32 (caches : LineState) (core : Nat) (pa : BitVec 64) : BitVec 32 :=
   cpuFetchIcache caches core (pa + 3#64) ++
@@ -418,12 +547,23 @@ def applySysEvent (st : SystemState) (ev : SysEvent) : SystemState :=
       else st
     else st
   | .dcOp op1 crm op2 addr =>
+    let unpriv := st.pe.pstate.el == .el0
     if op1 == 3#3 && crm == 10#4 && op2 == 1#3 then
-      { st with caches := dcCvac st.caches core addr }
+      match translateVa st st.pe addr .read unpriv with
+      | Except.ok tr => { st with caches := dcCvac st.caches core tr.pa }
+      | Except.error f => { st with pe := takeException st.pe f .sync }
     else if op1 == 3#3 && crm == 11#4 && op2 == 1#3 then
-      { st with caches := dcCvau st.caches core addr }
+      match translateVa st st.pe addr .read unpriv with
+      | Except.ok tr => { st with caches := dcCvau st.caches core tr.pa }
+      | Except.error f => { st with pe := takeException st.pe f .sync }
     else if op1 == 3#3 && crm == 14#4 && op2 == 1#3 then
-      { st with caches := dcCivac st.caches core addr }
+      match translateVa st st.pe addr .read unpriv with
+      | Except.ok tr => { st with caches := dcCivac st.caches core tr.pa }
+      | Except.error f => { st with pe := takeException st.pe f .sync }
+    else if op1 == 0#3 && crm == 6#4 && op2 == 1#3 then
+      match translateVa st st.pe addr .write false with
+      | Except.ok tr => { st with caches := dcCivac st.caches core tr.pa }
+      | Except.error f => { st with pe := takeException st.pe f .sync }
     else if op1 == 3#3 && crm == 4#4 && op2 == 1#3 then
       match translateVa st st.pe addr .write false with
       | Except.ok tr =>
@@ -437,13 +577,42 @@ def applySysEvent (st : SystemState) (ev : SysEvent) : SystemState :=
         { st with pe := takeException st.pe f .sync }
     else st
   | .icOp op1 crm op2 addr =>
+    let unpriv := st.pe.pstate.el == .el0
     if op1 == 3#3 && crm == 5#4 && op2 == 1#3 then
-      { st with caches := icIvau st.caches core addr }
+      match translateVa st st.pe addr .read unpriv with
+      | Except.ok tr => { st with caches := icIvau st.caches core tr.pa }
+      | Except.error f => { st with pe := takeException st.pe f .sync }
     else if op1 == 0#3 && crm == 5#4 && op2 == 0#3 then
       { st with caches := { st.caches with icache := fun c a => if c == core then none else st.caches.icache c a } }
     else if op1 == 0#3 && crm == 1#4 && op2 == 0#3 then
       { st with caches := { st.caches with icache := fun _ _ => none } }
     else st
+  | .atOp op1 crm op2 va =>
+    let spec : Option (ExceptionLevel × AccessType × Bool × Bool × Bool) :=
+      match op1.toNat, crm.toNat, op2.toNat with
+      | 0, 8, 0 => some (.el1, .read, false, false, false)
+      | 0, 8, 1 => some (.el1, .write, false, false, false)
+      | 0, 8, 2 => some (.el0, .read, true, false, false)
+      | 0, 8, 3 => some (.el0, .write, true, false, false)
+      | 0, 8, 4 => some (.el1, .read, false, false, true)
+      | 0, 8, 5 => some (.el1, .write, false, false, true)
+      | 4, 8, 0 => some (.el2, .read, false, false, false)
+      | 4, 8, 1 => some (.el2, .write, false, false, false)
+      | 4, 8, 4 => some (.el1, .read, false, st.vmsaCfg.stage2Enabled, false)
+      | 4, 8, 5 => some (.el1, .write, false, st.vmsaCfg.stage2Enabled, false)
+      | 4, 8, 6 => some (.el0, .read, true, st.vmsaCfg.stage2Enabled, false)
+      | 4, 8, 7 => some (.el0, .write, true, st.vmsaCfg.stage2Enabled, false)
+      | 6, 8, 0 => some (.el3, .read, false, false, false)
+      | 6, 8, 1 => some (.el3, .write, false, false, false)
+      | _, _, _ => none
+    match spec with
+    | some (targetEl, access, unpriv, useS2, ignorePan) =>
+      let par :=
+        match translateVaAt st st.pe targetEl va access unpriv useS2 ignorePan with
+        | Except.ok tr => encodeParOk tr
+        | Except.error f => encodeParFault f
+      { st with pe := writeSysReg st.pe SysRegId.PAR_EL1 par }
+    | none => st
   | _ => st
 
 def takeAsyncException (s : ArchState) (kind : IrqKind) : ArchState :=
@@ -500,7 +669,7 @@ def stepPe (st : SystemState) : SystemState :=
           { st with pe := takeException st.pe f .sync }
         | some inst =>
           let btype := st.pe.pstate.btype
-          if btype != 0#2 && !isBtiCompatibleInst btype inst then
+          if tr.gp && btype != 0#2 && !isBtiCompatibleInst btype inst then
             let f := mkFault .ecBti (BitVec.zeroExtend 25 btype) st.pe.pc st.pe.pc
             { st with pe := takeException st.pe f .sync }
           else
@@ -518,6 +687,7 @@ def stepPe (st : SystemState) : SystemState :=
               match execBranchSys i peCleared with
               | Except.ok (pe', none) => { st with pe := pe' }
               | Except.ok (pe', some ev) =>
+                let unpriv := peCleared.pstate.el == .el0
                 match ev with
                 | .dcOp 3#3 4#4 1#3 addr =>
                   match translateVa st peCleared addr .write false with
@@ -528,6 +698,36 @@ def stepPe (st : SystemState) : SystemState :=
                       { st with
                         pe := { pe' with mem := zeroLineInMem pe'.mem tr.pa }
                         caches := zeroLineInCache st.caches st.vmsaCfg.coreId tr.pa }
+                  | Except.error f =>
+                    { st with pe := takeException st.pe f .sync }
+                | .dcOp 3#3 10#4 1#3 addr =>
+                  match translateVa st peCleared addr .read unpriv with
+                  | Except.ok tr =>
+                    { st with pe := pe', caches := dcCvac st.caches st.vmsaCfg.coreId tr.pa }
+                  | Except.error f =>
+                    { st with pe := takeException st.pe f .sync }
+                | .dcOp 3#3 11#4 1#3 addr =>
+                  match translateVa st peCleared addr .read unpriv with
+                  | Except.ok tr =>
+                    { st with pe := pe', caches := dcCvau st.caches st.vmsaCfg.coreId tr.pa }
+                  | Except.error f =>
+                    { st with pe := takeException st.pe f .sync }
+                | .dcOp 3#3 14#4 1#3 addr =>
+                  match translateVa st peCleared addr .read unpriv with
+                  | Except.ok tr =>
+                    { st with pe := pe', caches := dcCivac st.caches st.vmsaCfg.coreId tr.pa }
+                  | Except.error f =>
+                    { st with pe := takeException st.pe f .sync }
+                | .dcOp 0#3 6#4 1#3 addr =>
+                  match translateVa st peCleared addr .write false with
+                  | Except.ok tr =>
+                    { st with pe := pe', caches := dcCivac st.caches st.vmsaCfg.coreId tr.pa }
+                  | Except.error f =>
+                    { st with pe := takeException st.pe f .sync }
+                | .icOp 3#3 5#4 1#3 addr =>
+                  match translateVa st peCleared addr .read unpriv with
+                  | Except.ok tr =>
+                    { st with pe := pe', caches := icIvau st.caches st.vmsaCfg.coreId tr.pa }
                   | Except.error f =>
                     { st with pe := takeException st.pe f .sync }
                 | _ => applySysEvent { st with pe := pe' } ev
@@ -578,73 +778,94 @@ theorem stepPe_pc_misaligned_traps (st : SystemState)
       { st with pe := takeException st.pe (mkFault .ecPcAlign 0#25 st.pe.pc st.pe.pc) .sync } := by
   simp [stepPe, hirq, hil, halign]
 
-theorem stepPe_bti_violation_traps (st : SystemState)
+theorem stepPe_bti_violation_traps (st : SystemState) (tr : TranslationResult)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (htr : translateVa st st.pe 0#64 .exec false = Except.ok tr)
+    (hgp : tr.gp = true)
     (hbtype : st.pe.pstate.btype = 2#2)
-    (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503201f#32) :
+    (hcode : fetchWord32 st.caches st.vmsaCfg.coreId tr.pa = 0xd503201f#32) :
     stepPe st =
       { st with pe := takeException st.pe (mkFault .ecBti 2#25 0#64 0#64) .sync } := by
   have hdec : decodeInst 0xd503201f#32 = some (.branchSys .nop) := decodeInst_nop
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hgp, hcode, hdec, hbtype,
     isBtiCompatibleInst]
+
+theorem translateVa_of_no_mmu (st : SystemState) (s : ArchState) (va : BitVec 64)
+    (access : AccessType) (unpriv : Bool) (h : isMmuActive st s = false) :
+    translateVa st s va access unpriv =
+      Except.ok
+        { pa := va
+          attr := if st.vmsaCfg.isDevice va then .deviceNGnRnE else .normalWB
+          ap := 0b01#2
+          uxn := false
+          pxn := false
+          ng := false
+          level := 3
+          pageSize := 4096
+          gp := false } := by
+  unfold isMmuActive at h
+  simp [translateVa, translateVaAt, h]
 
 theorem stepPe_bti_c_accepts_blr (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 2#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503245f#32) :
     (stepPe st).pe.pstate.btype = 0#2 ∧ (stepPe st).pe.pc = 4#64 := by
   have hdec : decodeInst 0xd503245f#32 = some (.branchSys (.bti .c)) := decodeInst_bti_c
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     isBtiCompatibleInst, btiCompatible, execBranchSys, checkIllegalState]
 
 theorem stepPe_paciasp_implicit_bti_c (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 2#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503233f#32) :
     (stepPe st).pe.pstate.btype = 0#2 ∧ (stepPe st).pe.pc = 4#64 := by
   have hdec : decodeInst 0xd503233f#32 = some (.branchSys .paciasp) := decodeInst_paciasp
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     isBtiCompatibleInst, btiCompatible, execBranchSys, checkIllegalState, writeGpr64]
 
-theorem stepPe_bti_j_rejects_blr (st : SystemState)
+theorem stepPe_bti_j_rejects_blr (st : SystemState) (tr : TranslationResult)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (htr : translateVa st st.pe 0#64 .exec false = Except.ok tr)
+    (hgp : tr.gp = true)
     (hbtype : st.pe.pstate.btype = 2#2)
-    (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503249f#32) :
+    (hcode : fetchWord32 st.caches st.vmsaCfg.coreId tr.pa = 0xd503249f#32) :
     stepPe st =
       { st with pe := takeException st.pe (mkFault .ecBti 2#25 0#64 0#64) .sync } := by
   have hdec : decodeInst 0xd503249f#32 = some (.branchSys (.bti .j)) := by decide
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hgp, hcode, hdec, hbtype,
     isBtiCompatibleInst, btiCompatible]
 
 theorem stepPe_unknown_opcode_traps (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0x00000000#32) :
     stepPe st =
       { st with pe := takeException st.pe (mkFault .ecUnknown 0#25 0#64 0#64) .sync } := by
   have hdec : decodeInst 0x00000000#32 = none := decodeInst_unknown_udf
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec]
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec]
 
 theorem stepPe_el0_mrs_traps (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hel : st.pe.pstate.el = .el0)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd5381000#32) :
     stepPe st =
@@ -653,9 +874,10 @@ theorem stepPe_el0_mrs_traps (st : SystemState)
           (mkFault .ecSysReg (sysRegIss true SysRegId.SCTLR_EL1 0#5) 0#64 0#64) .sync } := by
   have hdec : decodeInst 0xd5381000#32 = some (.branchSys (.mrs 0#5 SysRegId.SCTLR_EL1)) :=
     decodeInst_mrs_sctlr
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
-    execBranchSys, checkIllegalState, hel, SysRegId.minEL, SysRegId.SCTLR_EL1, SysRegId.ofNats,
-    ExceptionLevel.toNat]
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  have hmin : SysRegId.SCTLR_EL1.minEL = .el1 := by decide
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
+    execBranchSys, checkIllegalState, hel, hmin, ExceptionLevel.toNat]
 
 theorem stepPe_fpen_disabled_traps (st : SystemState)
     (hirq : pendingIrqFiring st = none)
@@ -663,7 +885,7 @@ theorem stepPe_fpen_disabled_traps (st : SystemState)
     (hel : st.pe.pstate.el = .el1)
     (hcpacr : readSysReg st.pe SysRegId.CPACR_EL1 = 0#64)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0x1e222820#32) :
     stepPe st =
@@ -671,7 +893,8 @@ theorem stepPe_fpen_disabled_traps (st : SystemState)
         pe := takeException st.pe (mkFault .ecFpSimd 0x1e00000#25 0#64 0#64) .sync } := by
   have hdec : decodeInst 0x1e222820#32 = some (.simdFp (.fadd .f32 0#5 1#5 2#5)) :=
     decodeInst_fadd_s0_s1_s2
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     execSimdFp, isSveInst, fpSimdTrap?, cpacrFpen, readSysReg, hel] at hcpacr ⊢
   simp [hcpacr]
 
@@ -715,13 +938,14 @@ theorem stepPe_bti_exempts_brk (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 2#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd4200000#32) :
     stepPe st =
       { st with pe := takeException st.pe (mkFault .ecBrk64 0#25 0#64 0#64) .sync } := by
   have hdec : decodeInst 0xd4200000#32 = some (.branchSys (.brk 0#16)) := by decide
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     isBtiCompatibleInst, execBranchSys, checkIllegalState, mkFault]
 
 theorem stepPe_masked_irq_executes_nop (st : SystemState)
@@ -729,7 +953,7 @@ theorem stepPe_masked_irq_executes_nop (st : SystemState)
     (hfiq : st.pendingFiq = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503201f#32) :
     (stepPe st).pe.pc = 4#64 := by
@@ -737,14 +961,15 @@ theorem stepPe_masked_irq_executes_nop (st : SystemState)
     unfold pendingIrqFiring
     cases st.pendingIrq <;> simp [hi, hfiq]
   have hdec : decodeInst 0xd503201f#32 = some (.branchSys .nop) := decodeInst_nop
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     execBranchSys, checkIllegalState]
 
 theorem stepPe_addShifted32_zero_extends (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0x0b020020#32) :
     BitVec.extractLsb' 32 32 (readGpr64 (stepPe st).pe 0#5) = 0#32 := by
@@ -752,10 +977,9 @@ theorem stepPe_addShifted32_zero_extends (st : SystemState)
       some (.dataProcReg (.addShifted false 0#5 1#5 2#5 .lsl 0#6)) := by decide
   let peCleared := { st.pe with pstate := { st.pe.pstate with btype := 0#2 } }
   obtain ⟨s', hok, hzero⟩ := addShifted32_zero_extends peCleared 0#5 1#5 2#5 .lsl 0#6 (by decide)
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
   have hstep : stepPe st = { st with pe := { s' with pc := s'.pc + 4#64 } } := by
-    have hpc0 : st.pe.pc = 0#64 := hpc
-    have hil0 : st.pe.pstate.il = false := hil
-    simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype]
+    simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype]
     have hpe : ({ st.pe with pc := 0#64, pstate := { st.pe.pstate with il := false, btype := 0#2 } } : ArchState) =
         peCleared := by
       cases hp : st.pe
@@ -769,20 +993,21 @@ theorem stepPe_movz_x0_42 (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd2800540#32) :
     readGpr64 (stepPe st).pe 0#5 = 42#64 ∧ (stepPe st).pe.pc = 4#64 := by
   have hdec : decodeInst 0xd2800540#32 =
       some (.dataProcImm (.movz true 0#2 42#16 0#5)) := by decide
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     execDataProcImm, validMoveWideHw, advancePc, readGpr64, writeGpr64]
 
 theorem stepPe_madd_zero_mul (st : SystemState)
     (hirq : pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0x9b020c20#32)
     (hzero : readGpr64 st.pe 2#5 = 0#64) :
@@ -790,7 +1015,8 @@ theorem stepPe_madd_zero_mul (st : SystemState)
     (stepPe st).pe.pc = 4#64 := by
   have hdec : decodeInst 0x9b020c20#32 =
       some (.dataProcReg (.madd true 0#5 1#5 2#5 3#5)) := by decide
-  simp [stepPe, hirq, hil, hpc, isAligned, translateVa, hno_mmu, hcode, hdec, hbtype,
+  have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
+  simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
     execDataProcReg, readGpr64, writeGpr64] at hzero ⊢
   simp [hzero]
 
@@ -918,21 +1144,23 @@ theorem systemMemBus_read_useCacheReads_store_to_load_coherence :
       Except.ok (0x0102030405060708#128, stStaleMem.pe) ∧
     (systemMemBus stFlat).read stFlat.pe 0x2000#64 8 false false =
       Except.ok (0#128, stFlat.pe) := by
-  dsimp only
-  refine ⟨?_, ?_⟩
-  · have hstep :
-        (stepPe (({ pe := writeGpr64 (writeGpr64 ArchState.init 0#5 0x0102030405060708#64) 1#5 0x2000#64
-                    vmsaCfg := { useCacheReads := true }
-                    caches := LineState.empty } : SystemState).withCodeWord 0#64 0xf9000020#32)).vmsaCfg =
-        { useCacheReads := true } := by rfl
-    have hval :
-        readCacheLe
-          (stepPe (({ pe := writeGpr64 (writeGpr64 ArchState.init 0#5 0x0102030405060708#64) 1#5 0x2000#64
-                      vmsaCfg := { useCacheReads := true }
-                      caches := LineState.empty } : SystemState).withCodeWord 0#64 0xf9000020#32)).caches
-          0 0x2000#64 8 = 0x0102030405060708#128 := by decide
-    simp [systemMemBus, translateVa, hstep, hval, isDeviceAttr]
-  · simp [systemMemBus, translateVa, isDeviceAttr, readMemLe, MemMap.readLe64, MemMap.empty]
+  have hread : ∀ (st : SystemState) (p : ArchState),
+      isMmuActive st p = false →
+      st.vmsaCfg.isDevice 0x2000#64 = false →
+      st.vmsaCfg.isUserPage 0x2000#64 = false →
+      (systemMemBus st).read p 0x2000#64 8 false false =
+        Except.ok (if st.vmsaCfg.useCacheReads then readCacheLe st.caches st.vmsaCfg.coreId 0x2000#64 8
+                   else readMemLe p.mem 0x2000#64 8, p) := by
+    intro st p hm hd hu
+    have htr := translateVa_of_no_mmu st p 0x2000#64 .read false hm
+    simp [systemMemBus, hm, htr, hd, hu, isDeviceAttr]
+  constructor
+  · rw [hread _ _ (by decide) rfl rfl]
+    refine congrArg Except.ok (Prod.ext ?_ rfl)
+    decide
+  · rw [hread _ _ (by decide) rfl rfl]
+    refine congrArg Except.ok (Prod.ext ?_ rfl)
+    decide
 
 theorem systemMemBus_read_useCacheReads_dma_dcCivac_visibility :
     let c0 : LineState :=

@@ -323,7 +323,7 @@ theorem stepPe_nop_matches_a64 (a : A64.State) (st : Arm64.SystemState)
     (ha_mem : a.readU32 a.pc = some 0xd503201f#32)
     (hirq : Arm64.pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : Arm64.isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : Arm64.fetchWord32 st.caches st.vmsaCfg.coreId st.pe.pc = 0xd503201f#32) :
     ∃ a', A64.step a = .next a' ∧ stateMatches a' (Arm64.stepPe st).pe := by
@@ -335,7 +335,8 @@ theorem stepPe_nop_matches_a64 (a : A64.State) (st : Arm64.SystemState)
   refine ⟨A64.advance a, ?_, ?_⟩
   · simp [A64.step, ha_align, ha_mem, ha_dec, A64.execInstr]
   · have hstep : (Arm64.stepPe st).pe = Arm64.advancePc st.pe := by
-      simp [Arm64.stepPe, hirq, hil, hp_align, Arm64.translateVa, hno_mmu, hcode, hp_dec, hbtype,
+      have htr := Arm64.translateVa_of_no_mmu st st.pe st.pe.pc .exec false hno_mmu
+      simp [Arm64.stepPe, hirq, hil, hp_align, htr, hcode, hp_dec, hbtype,
         Arm64.execBranchSys, Arm64.checkIllegalState, Arm64.advancePc]
       cases hpe_eq : st.pe with
       | mk gprs sp0 sp1 sp2 sp3 pc ps v z svl pr ffr fpcr fpsr sr excl mem halt wait =>
@@ -352,7 +353,7 @@ theorem stepPe_movz_x0_42_matches_a64 (a : A64.State) (st : Arm64.SystemState)
     (ha_mem : a.readU32 a.pc = some 0xd2800540#32)
     (hirq : Arm64.pendingIrqFiring st = none)
     (hil : st.pe.pstate.il = false)
-    (hno_mmu : st.vmsaCfg.mmuEnabled = false)
+    (hno_mmu : Arm64.isMmuActive st st.pe = false)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : Arm64.fetchWord32 st.caches st.vmsaCfg.coreId st.pe.pc = 0xd2800540#32) :
     ∃ a', A64.step a = .next a' ∧ stateMatches a' (Arm64.stepPe st).pe := by
@@ -365,7 +366,8 @@ theorem stepPe_movz_x0_42_matches_a64 (a : A64.State) (st : Arm64.SystemState)
   · simp [A64.step, ha_align, ha_mem, ha_dec, A64.execInstr]
     rfl
   · have hstep : (Arm64.stepPe st).pe = Arm64.advancePc (Arm64.writeGpr64 st.pe 0#5 42#64) := by
-      simp [Arm64.stepPe, hirq, hil, hp_align, Arm64.translateVa, hno_mmu, hcode, hp_dec, hbtype,
+      have htr := Arm64.translateVa_of_no_mmu st st.pe st.pe.pc .exec false hno_mmu
+      simp [Arm64.stepPe, hirq, hil, hp_align, htr, hcode, hp_dec, hbtype,
         Arm64.execDataProcImm, Arm64.validMoveWideHw]
       congr 1
       cases hpe_eq : st.pe with

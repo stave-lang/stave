@@ -933,7 +933,16 @@ theorem test_step_il_traps_concrete :
 
 theorem test_step_bti_violation_concrete :
     let p := { PState.default with btype := 2#2 }
-    let st0 : SystemState := { pe := { ArchState.init with pstate := p, pc := 0#64 } }
+    let eGp : TlbEntry :=
+      { valid := true, vmid := 0#16, asid := 0#16, global := true, isLastLevel := true,
+        vaBase := 0#64, sizeBytes := 4096, paBase := 0#64,
+        ap := 0b10#2, uxn := false, pxn := false, attr := .normalWB, el := .el1, gp := true }
+    let p0 := writeSysReg { ArchState.init with pstate := p, pc := 0#64 }
+      SysRegId.TCR_EL1 (16#64 ||| (16#64 <<< 16) ||| (2#64 <<< 30))
+    let st0 : SystemState :=
+      { pe := p0
+        vmsaCfg := { mmuEnabled := true }
+        tlb := { entries := [eGp], conflictFault := false } }
     let st1 := stepPe (st0.withCodeWord 0#64 0xd503201f#32)
     BitVec.extractLsb' 26 6 (readSysReg st1.pe SysRegId.ESR_EL1) = 0x0d#6 := by
   decide
@@ -1197,5 +1206,235 @@ theorem test_msr_currentel_faults_and_sp_el2_rw :
     (match rRo with | Except.error _ => true | Except.ok _ => false) = true ∧
     (match rSp2 with | Except.ok (s, _) => readSysRegArch s spEl2Id == 0x2220#64 | Except.error _ => false) = true := by
   decide
+
+theorem test_sshrV_negative_odd_lanes :
+    sshrV .b16 0xff#128 1 = 0xff#128 ∧
+    sshrV .s4 0xffffffff_fffffffd_00000003_80000001#128 1 = 0xffffffff_fffffffe_00000001_c0000000#128 := by
+  decide
+
+theorem test_pac_bit47_and_kernel_bit55 :
+    let kLo := 0x0123456789abcdef#64
+    let kHi := 0xfedcba9876543210#64
+    let user47 := 0x0000ffffabcd1000#64
+    let kern55 := 0xffff0000abcd1000#64
+    stripPac user47 = user47 ∧
+    stripPac kern55 = kern55 ∧
+    authPac .ia kLo kHi 0x4000#64 (signPac kLo kHi 0x4000#64 user47) = user47 ∧
+    authPac .ia kLo kHi 0x4000#64 (signPac kLo kHi 0x4000#64 kern55) = kern55 := by
+  decide
+
+theorem test_step_bti_unguarded_mmu_off_allows_nop :
+    let p := { PState.default with btype := 2#2 }
+    let st0 : SystemState := { pe := { ArchState.init with pstate := p, pc := 0#64 } }
+    let st1 := stepPe (st0.withCodeWord 0#64 0xd503201f#32)
+    st1.pe.pc = 4#64 ∧ st1.pe.pstate.btype = 0#2 := by
+  decide
+
+theorem test_systemMemBus_cross_page_rw_and_fault_atomic :
+    let e0 : TlbEntry :=
+      { valid := true, vmid := 0#16, asid := 0#16, global := true, isLastLevel := true,
+        vaBase := 0x2000#64, sizeBytes := 4096, paBase := 0x80000#64,
+        ap := 0b01#2, uxn := false, pxn := false, attr := .normalWB, el := .el1 }
+    let e1 : TlbEntry := { e0 with vaBase := 0x3000#64, paBase := 0x90000#64 }
+    let e1Ro : TlbEntry := { e1 with ap := 0b10#2 }
+    let pe0 := writeSysReg ArchState.init SysRegId.TCR_EL1 (16#64 ||| (16#64 <<< 16) ||| (2#64 <<< 30))
+    let st : SystemState :=
+      { pe := pe0
+        vmsaCfg := { mmuEnabled := true }
+        tlb := { entries := [e0, e1], conflictFault := false } }
+    let stRo : SystemState :=
+      { pe := pe0
+        vmsaCfg := { mmuEnabled := true }
+        tlb := { entries := [e0, e1Ro], conflictFault := false } }
+    let v : BitVec 128 := 0x1122334455667788#128
+    (match (systemMemBus st).write pe0 0x2ffc#64 8 v false false with
+     | Except.ok pe1 =>
+       pe1.mem.readLe32 0x80ffc#64 == 0x55667788#32 &&
+       pe1.mem.readLe32 0x81000#64 == 0#32 &&
+       pe1.mem.readLe32 0x90000#64 == 0x11223344#32 &&
+       (match (systemMemBus st).read pe1 0x2ffc#64 8 false false with
+        | Except.ok (r, _) => r == v
+        | Except.error _ => false)
+     | Except.error _ => false) = true ∧
+    (match (systemMemBus stRo).write pe0 0x2ffc#64 8 v false false with
+     | Except.error _ => true
+     | Except.ok _ => false) = true := by
+  decide
+
+theorem test_smmu_reclaim_per_sid_isolation :
+    let s0 : SmmuState :=
+      { bypassDisabled := true, gerror := 0#32, steTable := fun _ => none,
+        cmdq := [], eventq := [], cfgiEpoch := 0, tlbiEpoch := 0, atcInvEpoch := 0,
+        syncEpoch := 0, currentEpoch := 0 }
+    let s1 := smmuSubmitCmd (smmuSubmitCmd (smmuSubmitCmd (smmuSubmitCmd s0 (.cfgiSte 7#32)) (.tlbiNhVa 7#32 0x1000#64)) (.atcInv 7#32)) .sync
+    let grant := s1.currentEpoch + 1
+    let s2 := smmuSubmitCmd (smmuSubmitCmd (smmuSubmitCmd (smmuSubmitCmd s1 (.cfgiSte 9#32)) (.tlbiNhVa 9#32 0x1000#64)) (.atcInv 9#32)) .sync
+    dmaReclaimSafeForSid s2 7#32 true grant = false ∧
+    dmaReclaimSafeForSid s2 9#32 true grant = true := by
+  decide
+
+theorem test_fp_div_nan_rmode_fz_ufc_and_qc :
+    let (rSub, _) := fpDiv .f64 false 1#64 0x0018000000000000#64
+    let (rInf0, exInf0) := fpDiv .f64 false 0x7ff0000000000000#64 0#64
+    let (rNan, _) := fpSub .f64 false 0x3ff0000000000000#64 0x7ff8000000000000#64
+    let (rRp, _) := fpAdd .f64 false 0x3ff0000000000000#64 0x3ca0000000000000#64 1#2 false
+    let (rFz, exFz) := fpAdd .f64 false 0x0000000000000002#64 0x0000000000000004#64 0#2 true
+    let (rTiny, exTiny) := fpMul .f32 false 0x00800000#64 0x3f7fffff#64 0#2 false
+    let s0 := writeSysReg ArchState.init SysRegId.CPACR_EL1 0x300000#64
+    let s1 := writeVreg (writeVreg s0 1#5 0x7fffffff#128) 2#5 1#128
+    rSub = 0x3ca5555555555555#64 ∧
+    rInf0 = 0x7ff0000000000000#64 ∧
+    exInf0.dzc = false ∧
+    rNan = 0x7ff8000000000000#64 ∧
+    rRp = 0x3ff0000000000001#64 ∧
+    rFz = 0#64 ∧
+    exFz.idc = true ∧
+    rTiny = 0x00800000#64 ∧
+    exTiny.ufc = true ∧
+    exTiny.ixc = true ∧
+    (match execSimdFp (.sqadd .s4 0#5 1#5 2#5) s1 with
+     | Except.ok s => (s.fpsr &&& 0x08000000#32) == 0x08000000#32
+     | Except.error _ => false) = true := by
+  decide
+
+theorem test_sysreg_access_rights_el0_el1 :
+    let el0 := { ArchState.init with pstate := { PState.default with el := .el0 } }
+    let el0Uma := writeSysReg el0 SysRegId.SCTLR_EL1 0x200#64
+    let el1 := writeGpr64 { ArchState.init with pstate := { PState.default with el := .el1 } } 0#5 7#64
+    (match execBranchSys (.msrReg SysRegId.DAIF 0#5) el0 with | Except.error _ => true | _ => false) = true ∧
+    (match execBranchSys (.mrs 0#5 SysRegId.DAIF) el0 with | Except.error _ => true | _ => false) = true ∧
+    (match execBranchSys (.msrReg SysRegId.CNTFRQ_EL0 0#5) el0 with | Except.error _ => true | _ => false) = true ∧
+    (match execBranchSys (.msrReg SysRegId.TPIDRRO_EL0 0#5) el0 with | Except.error _ => true | _ => false) = true ∧
+    (match execBranchSys (.mrs 0#5 (SysRegId.ofNats 3 3 3 7 5)) el0 with | Except.error _ => true | _ => false) = true ∧
+    (match execBranchSys (.msrImm .daifSet 15#4) el0 with
+     | Except.error f => f.iss != 0#25
+     | _ => false) = true ∧
+    (match execBranchSys (.msrImm .daifSet 15#4) el0Uma with | Except.ok _ => true | _ => false) = true ∧
+    (match execBranchSys (.msrReg SysRegId.TPIDRRO_EL0 0#5) el1 with
+     | Except.ok (s, _) => readSysRegArch s SysRegId.TPIDRRO_EL0 == 7#64
+     | _ => false) = true := by
+  decide
+
+theorem test_movSve_encoding_and_decode :
+    encodeInst (.simdFp (.movSve .b 0#3 1#5 2#5)) = some 0x0521c041#32 ∧
+    decodeInst 0x0521c041#32 = some (.simdFp (.movSve .b 0#3 1#5 2#5)) ∧
+    decodeInst 0x0520c041#32 = none := by
+  decide
+
+theorem test_translation_sctlr_m_epd1_el2_dci_and_at :
+    let eEl1 : TlbEntry :=
+      { valid := true, vmid := 0#16, asid := 0#16, global := true, isLastLevel := true,
+        vaBase := 0x4000#64, sizeBytes := 4096, paBase := 0x80000#64,
+        ap := 0b01#2, uxn := false, pxn := false, attr := .normalWB, el := .el1 }
+    let tcrEpd1 := 0x500800010#64
+    let pSctlr := writeSysReg (writeSysReg { ArchState.init with pstate := { PState.default with el := .el1 } }
+      SysRegId.SCTLR_EL1 1#64) SysRegId.TCR_EL1 tcrEpd1
+    let stM : SystemState := { pe := pSctlr }
+    let stEpd : SystemState :=
+      { pe := writeSysReg pSctlr SysRegId.TCR_EL1 tcrEpd1
+        vmsaCfg := { mmuEnabled := true }
+        tlb := { entries := [eEl1], conflictFault := false } }
+    let stAt := applySysEvent stEpd (.atOp 0#3 8#4 0#3 0x4000#64)
+    let stEl2 : SystemState :=
+      { pe := { writeSysReg pSctlr SysRegId.SCTLR_EL2 1#64 with pstate := { PState.default with el := .el2 } }
+        vmsaCfg := { mmuEnabled := true }
+        tlb := { entries := [eEl1], conflictFault := false } }
+    let stDc := applySysEvent { stEpd with caches := stlrByte LineState.empty 0 0x80000#64 0x5a#8 }
+      (.dcOp 3#3 11#4 1#3 0x4000#64)
+    isMmuActive stM pSctlr = true ∧
+    (decodeTcrFields tcrEpd1).isSome = true ∧
+    (match translateVa stEpd pSctlr 0x4000#64 .read false with
+     | Except.ok tr => tr.pa == 0x80000#64
+     | Except.error _ => false) = true ∧
+    (match translateVa stEl2 stEl2.pe 0x4000#64 .read false with
+     | Except.error _ => true
+     | Except.ok _ => false) = true ∧
+    (readSysReg stAt.pe SysRegId.PAR_EL1 &&& 1#64) = 0#64 ∧
+    (readSysReg stAt.pe SysRegId.PAR_EL1 &&& 0x000ffffffffff000#64) = 0x80000#64 ∧
+    fetchWord32 (icIvau stDc.caches 0 0x80000#64) 0 0x80000#64 = 0x5a#32 := by
+  decide
+
+theorem test_vz_register_aliasing_and_zeroing (hi : BitVec 1920) (lo1 lo2 : BitVec 128) :
+    let s0 := writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64
+    let sFmov := writeFpScalar s0 .f64 0#5 7#64
+    let sAdd := writeZreg sFmov 0#5 (addSve 16 .d (ptrue 16 .d 31#5) (readZreg sFmov 0#5) (readZreg sFmov 0#5))
+    let sWide := writeZreg s0 0#5 (hi ++ lo1)
+    let sNarrow := writeVreg sWide 0#5 lo2
+    getZLane .d (readZreg sFmov 0#5) 0 = 7#64 ∧
+    (readFpScalar sAdd .f64 0#5).toNat = 14 ∧
+    readVreg sWide 0#5 = lo1 ∧
+    readVreg sNarrow 0#5 = lo2 ∧
+    BitVec.extractLsb' 128 1920 (readZreg sWide 0#5) = hi ∧
+    readZreg sNarrow 0#5 = BitVec.zeroExtend 2048 lo2 := by
+  dsimp only
+  have hm64 : ∀ i, i < 64 → (0xffffffffffffffff#64 : BitVec 64).getLsbD i = true := by
+    intro i hi_lt
+    exact (by decide : ∀ k : Fin 64, (0xffffffffffffffff#64 : BitVec 64).getLsbD k.val = true) ⟨i, hi_lt⟩
+  have hlane : getZLane .d (readZreg (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64) 0#5) 0 = 7#64 := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi_lt
+    simp only [getZLane, readZreg, writeFpScalar, writeVreg, SveElemSize.elemMask64,
+      FpPrec.widthMask, beq_self_eq_true, ↓reduceIte, Nat.zero_mul, BitVec.ushiftRight_zero,
+      BitVec.getLsbD_and, BitVec.getLsbD_extractLsb', BitVec.getLsbD_append,
+      BitVec.getLsbD_setWidth, hi_lt, decide_true, Bool.true_and, Nat.zero_add,
+      show i < 128 by omega, hm64 i hi_lt, Bool.and_true]
+  refine ⟨hlane, ?_, ?_, rfl, ?_, ?_⟩
+  · have hpt0 : (ptrue 16 .d 31#5).getLsbD 0 = true := by decide
+    have hpt8 : (ptrue 16 .d 31#5).getLsbD 8 = true := by decide
+    have hbits : ∀ i, i < 64 →
+        (readFpScalar
+          (writeZreg
+            (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64)
+            0#5
+            (addSve 16 .d (ptrue 16 .d 31#5)
+              (readZreg (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64) 0#5)
+              (readZreg (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64) 0#5)))
+          .f64 0#5).getLsbD i = (14#64 : BitVec 64).getLsbD i := by
+      intro i hi_lt
+      simp only [readFpScalar, readVreg, writeZreg, FpPrec.widthMask, beq_self_eq_true, ↓reduceIte,
+        BitVec.getLsbD_and, BitVec.getLsbD_extractLsb', hi_lt, decide_true, Bool.true_and,
+        Nat.zero_add, show i < 128 by omega, hm64 i hi_lt, Bool.and_true]
+      unfold addSve
+      rw [show sveElemCount 16 .d = 2 by decide]
+      unfold buildZLanesAux buildZLanesAux buildZLanesAux
+      simp only [SveElemSize.bits, SveElemSize.bytes, SveElemSize.elemMask64,
+        show (1 * 8 : Nat) = 8 by omega, show (0 * 8 : Nat) = 0 by omega,
+        show (1 * 64 : Nat) = 64 by omega,
+        hpt0, hpt8, hlane, ↓reduceIte, BitVec.shiftLeft_zero, BitVec.zero_or,
+        BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+        show i < 2048 by omega,
+        BitVec.getLsbD_and, BitVec.getLsbD_setWidth, hi_lt, decide_true, Bool.true_and,
+        hm64 i hi_lt, Bool.and_true]
+      rw [show (7#64 : BitVec 64) + 7#64 = 14#64 by decide]
+      simp [hi_lt]
+    have heq64 :
+        readFpScalar
+          (writeZreg
+            (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64)
+            0#5
+            (addSve 16 .d (ptrue 16 .d 31#5)
+              (readZreg (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64) 0#5)
+              (readZreg (writeFpScalar (writeSysReg (writeGpr64 ArchState.init 0#5 7#64) SysRegId.CPACR_EL1 0x330000#64) .f64 0#5 7#64) 0#5)))
+          .f64 0#5 = 14#64 :=
+      BitVec.eq_of_getLsbD_eq hbits
+    rw [heq64]
+    rfl
+  · apply BitVec.eq_of_getLsbD_eq
+    intro i hi_lt
+    simp only [readVreg, writeZreg, beq_self_eq_true, ↓reduceIte,
+      BitVec.getLsbD_extractLsb', BitVec.getLsbD_append, hi_lt, decide_true, Bool.true_and, Nat.zero_add]
+  · apply BitVec.eq_of_getLsbD_eq
+    intro i hi_lt
+    simp only [readZreg, writeZreg, beq_self_eq_true, ↓reduceIte,
+      BitVec.getLsbD_extractLsb', BitVec.getLsbD_append, hi_lt, decide_true, Bool.true_and,
+      show ¬(128 + i < 128) by omega, ↓reduceIte, show 128 + i - 128 = i by omega]
+  · apply BitVec.eq_of_getLsbD_eq
+    intro i hi_lt
+    simp only [readZreg, writeVreg, writeZreg, beq_self_eq_true, ↓reduceIte,
+      BitVec.getLsbD_append, BitVec.getLsbD_extractLsb', BitVec.getLsbD_setWidth]
+    by_cases h128 : i < 128
+    · simp [h128, hi_lt]
+    · simp [h128, hi_lt, show i - 128 < 1920 by omega, show 128 + (i - 128) < 2048 by omega,
+        BitVec.getLsbD_of_ge lo2 i (by omega)]
 
 end Arm64Test

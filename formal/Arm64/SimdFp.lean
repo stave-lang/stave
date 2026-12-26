@@ -40,6 +40,9 @@ def sveTrap? (s : ArchState) : Option Fault :=
 def fpcrDn (s : ArchState) : Bool :=
   s.fpcr.getLsbD 25
 
+def fpcrRMode (s : ArchState) : BitVec 2 :=
+  BitVec.extractLsb' 22 2 s.fpcr
+
 structure FpExceptions where
   ioc : Bool := false
   dzc : Bool := false
@@ -167,6 +170,10 @@ def inf (p : FpPrec) (sign : Bool) : BitVec 64 :=
 def zero (p : FpPrec) (sign : Bool) : BitVec 64 :=
   if sign then p.negZero else p.posZero
 
+def maxFinite (p : FpPrec) (sign : Bool) : BitVec 64 :=
+  (if sign then p.signBitMask else 0#64) |||
+    BitVec.ofNat 64 (((p.maxExpField - 1) <<< p.fracBits) ||| p.fracMaskNat)
+
 def ftypeBits : FpPrec → BitVec 2
   | .f32 => 0#2
   | .f64 => 1#2
@@ -180,6 +187,11 @@ def fromFtypeBits (b : BitVec 2) : Option FpPrec :=
   | _ => none
 
 end FpPrec
+
+def fpcrFz (s : ArchState) (p : FpPrec) : Bool :=
+  match p with
+  | .f16 => s.fpcr.getLsbD 19
+  | _ => s.fpcr.getLsbD 24
 
 inductive FpClass where
   | posZero
@@ -312,161 +324,223 @@ def shiftRightSticky (val : Nat) (shift : Nat) : Nat × Bool :=
     let mask := (1 <<< shift) - 1
     (val >>> shift, (val &&& mask) != 0)
 
+def fpFlushInput (p : FpPrec) (fz : Bool) (bits : BitVec 64) : BitVec 64 × FpExceptions :=
+  if fz && fpClassify p bits == .subnormal then
+    (p.zero (fpSign p bits), { idc := p != .f16 })
+  else
+    (bits, {})
+
 def fpPackFinite (p : FpPrec) (sign : Bool) (expLsb : Int) (sig : Nat) (stickyIn : Bool)
-    : BitVec 64 × FpExceptions :=
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
   if sig == 0 && !stickyIn then
     (p.zero sign, {})
   else if sig == 0 then
-    (p.zero sign, { ufc := true, ixc := true })
+    if fz then
+      (p.zero sign, { ufc := true })
+    else if (rmode == 1#2 && !sign) || (rmode == 2#2 && sign) then
+      ((if sign then p.signBitMask else 0#64) ||| 1#64, { ufc := true, ixc := true })
+    else
+      (p.zero sign, { ufc := true, ixc := true })
   else
     let bl := natBitLen sig
     let targetLen := p.fracBits + 1
     let minExpLsb := p.minNormalExp - (p.fracBits : Int)
     let rawTopExp := expLsb + (bl : Int) - 1
-    let shiftRightTotal : Int :=
-      if rawTopExp < p.minNormalExp then
-        minExpLsb - expLsb
-      else
-        (bl : Int) - (targetLen : Int)
-    let (sigScaled, guard, roundBit, sticky, finalExpLsb) : Nat × Bool × Bool × Bool × Int :=
-      if shiftRightTotal <= 0 then
-        let sl := (-shiftRightTotal).toNat
-        (sig <<< sl, false, false, stickyIn, expLsb - (sl : Int))
-      else
-        let sr := shiftRightTotal.toNat
-        if sr > bl then
-          (0, false, false, true, expLsb + (sr : Int))
-        else if sr == 1 then
-          (sig >>> 1, (sig &&& 1) != 0, false, stickyIn, expLsb + 1)
+    let tinyBefore := rawTopExp < p.minNormalExp
+    if fz && tinyBefore then
+      (p.zero sign, { ufc := true })
+    else
+      let shiftRightTotal : Int :=
+        if tinyBefore then
+          minExpLsb - expLsb
         else
-          let mainSig := sig >>> sr
-          let g := ((sig >>> (sr - 1)) &&& 1) != 0
-          let restMask := (1 <<< (sr - 1)) - 1
-          let st := ((sig &&& restMask) != 0) || stickyIn
-          (mainSig, g, false, st, expLsb + (sr : Int))
-    let roundUp := guard && (roundBit || sticky || ((sigScaled &&& 1) != 0))
-    let inexact := guard || roundBit || sticky
-    let rounded := if roundUp then sigScaled + 1 else sigScaled
-    let hidden := 1 <<< p.fracBits
-    let (normSig, normExpLsb) :=
-      if rounded >= (hidden <<< 1) then
-        (rounded >>> 1, finalExpLsb + 1)
-      else
-        (rounded, finalExpLsb)
-    let topExp := normExpLsb + (p.fracBits : Int)
-    if topExp > p.maxNormalExp then
-      (p.inf sign, { ofc := true, ixc := true })
-    else if normSig < hidden then
-      let signBits := if sign then p.signBitMask else 0#64
-      let res := signBits ||| BitVec.ofNat 64 (normSig &&& p.fracMaskNat)
-      (res, { ufc := inexact, ixc := inexact })
-    else
-      let expField := (topExp + p.bias).toNat &&& p.expFieldMaskNat
-      let fracField := normSig &&& p.fracMaskNat
-      let signBits := if sign then p.signBitMask else 0#64
-      let res := signBits ||| BitVec.ofNat 64 ((expField <<< p.fracBits) ||| fracField)
-      (res, { ixc := inexact })
-
-def fpAdd (p : FpPrec) (dn : Bool) (a b : BitVec 64) : BitVec 64 × FpExceptions :=
-  let ca := fpClassify p a
-  let cb := fpClassify p b
-  if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
-    fpPropagateNan2 p dn a b
-  else
-    let sa := fpSign p a
-    let sb := fpSign p b
-    match ca, cb with
-    | .posInf, .negInf | .negInf, .posInf => (p.defaultNan, { ioc := true })
-    | .posInf, _ | _, .posInf => (p.posInf, {})
-    | .negInf, _ | _, .negInf => (p.negInf, {})
-    | .posZero, .posZero => (p.posZero, {})
-    | .negZero, .negZero => (p.negZero, {})
-    | .posZero, .negZero | .negZero, .posZero => (p.posZero, {})
-    | .posZero, _ | .negZero, _ => (fpMask p b, {})
-    | _, .posZero | _, .negZero => (fpMask p a, {})
-    | _, _ =>
-      let (_, ea, ma) := fpUnpackFinite p a
-      let (_, eb, mb) := fpUnpackFinite p b
-      let (ea', ma', eb', mb', stA, stB) :=
-        if ea >= eb then
-          let diff := (ea - eb).toNat
-          if diff > 128 then
-            (ea - 128, ma <<< 128, ea - 128, 0, false, mb != 0)
-          else
-            (eb, ma <<< diff, eb, mb, false, false)
+          (bl : Int) - (targetLen : Int)
+      let (sigScaled, guard, roundBit, sticky, finalExpLsb) : Nat × Bool × Bool × Bool × Int :=
+        if shiftRightTotal <= 0 then
+          let sl := (-shiftRightTotal).toNat
+          (sig <<< sl, false, false, stickyIn, expLsb - (sl : Int))
         else
-          let diff := (eb - ea).toNat
-          if diff > 128 then
-            (eb - 128, 0, eb - 128, mb <<< 128, ma != 0, false)
+          let sr := shiftRightTotal.toNat
+          if sr > bl then
+            (0, false, false, true, expLsb + (sr : Int))
+          else if sr == 1 then
+            (sig >>> 1, (sig &&& 1) != 0, false, stickyIn, expLsb + 1)
           else
-            (ea, ma, ea, mb <<< diff, false, false)
-      let _ := eb'
-      let sigA := (ma' <<< 3) ||| (if stA then 1 else 0)
-      let sigB := (mb' <<< 3) ||| (if stB then 1 else 0)
-      let baseExp := ea' - 3
-      if sa == sb then
-        fpPackFinite p sa baseExp (sigA + sigB) false
-      else if sigA == sigB then
-        (p.posZero, {})
-      else if sigA > sigB then
-        fpPackFinite p sa baseExp (sigA - sigB) false
+            let mainSig := sig >>> sr
+            let g := ((sig >>> (sr - 1)) &&& 1) != 0
+            let restMask := (1 <<< (sr - 1)) - 1
+            let st := ((sig &&& restMask) != 0) || stickyIn
+            (mainSig, g, false, st, expLsb + (sr : Int))
+      let inexact := guard || roundBit || sticky
+      let roundUp :=
+        match rmode.toNat with
+        | 0 => guard && (roundBit || sticky || ((sigScaled &&& 1) != 0))
+        | 1 => !sign && inexact
+        | 2 => sign && inexact
+        | _ => false
+      let rounded := if roundUp then sigScaled + 1 else sigScaled
+      let hidden := 1 <<< p.fracBits
+      let (normSig, normExpLsb) :=
+        if rounded >= (hidden <<< 1) then
+          (rounded >>> 1, finalExpLsb + 1)
+        else
+          (rounded, finalExpLsb)
+      let topExp := normExpLsb + (p.fracBits : Int)
+      if topExp > p.maxNormalExp then
+        let resOverflow :=
+          match rmode.toNat with
+          | 0 => p.inf sign
+          | 1 => if !sign then p.posInf else p.maxFinite true
+          | 2 => if sign then p.negInf else p.maxFinite false
+          | _ => p.maxFinite sign
+        (resOverflow, { ofc := true, ixc := true })
+      else if normSig < hidden then
+        let signBits := if sign then p.signBitMask else 0#64
+        let res := signBits ||| BitVec.ofNat 64 (normSig &&& p.fracMaskNat)
+        (res, { ufc := tinyBefore && inexact, ixc := inexact })
       else
-        fpPackFinite p sb baseExp (sigB - sigA) false
+        let expField := (topExp + p.bias).toNat &&& p.expFieldMaskNat
+        let fracField := normSig &&& p.fracMaskNat
+        let signBits := if sign then p.signBitMask else 0#64
+        let res := signBits ||| BitVec.ofNat 64 ((expField <<< p.fracBits) ||| fracField)
+        (res, { ufc := tinyBefore && inexact, ixc := inexact })
 
-def fpSub (p : FpPrec) (dn : Bool) (a b : BitVec 64) : BitVec 64 × FpExceptions :=
-  fpAdd p dn a (fpNeg p b)
+def fpAdd (p : FpPrec) (dn : Bool) (a b : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (a, exA) := fpFlushInput p fz a
+  let (b, exB) := fpFlushInput p fz b
+  let exIn := FpExceptions.or exA exB
+  let ca := fpClassify p a
+  let cb := fpClassify p b
+  let (res, ex) :=
+    if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
+      fpPropagateNan2 p dn a b
+    else
+      let sa := fpSign p a
+      let sb := fpSign p b
+      match ca, cb with
+      | .posInf, .negInf | .negInf, .posInf => (p.defaultNan, { ioc := true })
+      | .posInf, _ | _, .posInf => (p.posInf, {})
+      | .negInf, _ | _, .negInf => (p.negInf, {})
+      | .posZero, .posZero => (p.posZero, {})
+      | .negZero, .negZero => (p.negZero, {})
+      | .posZero, .negZero | .negZero, .posZero =>
+        (if rmode == 2#2 then p.negZero else p.posZero, {})
+      | .posZero, _ | .negZero, _ => (fpMask p b, {})
+      | _, .posZero | _, .negZero => (fpMask p a, {})
+      | _, _ =>
+        let (_, ea, ma) := fpUnpackFinite p a
+        let (_, eb, mb) := fpUnpackFinite p b
+        let (ea', ma', eb', mb', stA, stB) :=
+          if ea >= eb then
+            let diff := (ea - eb).toNat
+            if diff > 128 then
+              (ea - 128, ma <<< 128, ea - 128, 0, false, mb != 0)
+            else
+              (eb, ma <<< diff, eb, mb, false, false)
+          else
+            let diff := (eb - ea).toNat
+            if diff > 128 then
+              (eb - 128, 0, eb - 128, mb <<< 128, ma != 0, false)
+            else
+              (ea, ma, ea, mb <<< diff, false, false)
+        let _ := eb'
+        let sigA := (ma' <<< 3) ||| (if stA then 1 else 0)
+        let sigB := (mb' <<< 3) ||| (if stB then 1 else 0)
+        let baseExp := ea' - 3
+        if sa == sb then
+          fpPackFinite p sa baseExp (sigA + sigB) false rmode fz
+        else if sigA == sigB then
+          (if rmode == 2#2 then p.negZero else p.posZero, {})
+        else if sigA > sigB then
+          fpPackFinite p sa baseExp (sigA - sigB) false rmode fz
+        else
+          fpPackFinite p sb baseExp (sigB - sigA) false rmode fz
+  (res, FpExceptions.or exIn ex)
 
-def fpMul (p : FpPrec) (dn : Bool) (a b : BitVec 64) : BitVec 64 × FpExceptions :=
+def fpSub (p : FpPrec) (dn : Bool) (a b : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (a, exA) := fpFlushInput p fz a
+  let (b, exB) := fpFlushInput p fz b
+  let exIn := FpExceptions.or exA exB
   let ca := fpClassify p a
   let cb := fpClassify p b
   if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
-    fpPropagateNan2 p dn a b
+    let (res, ex) := fpPropagateNan2 p dn a b
+    (res, FpExceptions.or exIn ex)
   else
-    let sign := fpSign p a != fpSign p b
-    let aInf := fpIsInf p a
-    let bInf := fpIsInf p b
-    let aZero := fpIsZero p a
-    let bZero := fpIsZero p b
-    if (aInf && bZero) || (aZero && bInf) then
-      (p.defaultNan, { ioc := true })
-    else if aInf || bInf then
-      (p.inf sign, {})
-    else if aZero || bZero then
-      (p.zero sign, {})
-    else
-      let (_, ea, ma) := fpUnpackFinite p a
-      let (_, eb, mb) := fpUnpackFinite p b
-      fpPackFinite p sign (ea + eb) (ma * mb) false
+    let (res, ex) := fpAdd p dn a (fpNeg p b) rmode fz
+    (res, FpExceptions.or exIn ex)
 
-def fpDiv (p : FpPrec) (dn : Bool) (a b : BitVec 64) : BitVec 64 × FpExceptions :=
+def fpMul (p : FpPrec) (dn : Bool) (a b : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (a, exA) := fpFlushInput p fz a
+  let (b, exB) := fpFlushInput p fz b
+  let exIn := FpExceptions.or exA exB
   let ca := fpClassify p a
   let cb := fpClassify p b
-  if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
-    fpPropagateNan2 p dn a b
-  else
-    let sign := fpSign p a != fpSign p b
-    let aInf := fpIsInf p a
-    let bInf := fpIsInf p b
-    let aZero := fpIsZero p a
-    let bZero := fpIsZero p b
-    if (aZero && bZero) || (aInf && bInf) then
-      (p.defaultNan, { ioc := true })
-    else if bZero then
-      (p.inf sign, { dzc := true })
-    else if aInf then
-      (p.inf sign, {})
-    else if bInf || aZero then
-      (p.zero sign, {})
+  let (res, ex) :=
+    if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
+      fpPropagateNan2 p dn a b
     else
-      let (_, ea, ma) := fpUnpackFinite p a
-      let (_, eb, mb) := fpUnpackFinite p b
-      let extra := p.fracBits + 4
-      let num := ma <<< extra
-      let q := num / mb
-      let rem := num % mb
-      fpPackFinite p sign (ea - eb - (extra : Int)) q (rem != 0)
+      let sign := fpSign p a != fpSign p b
+      let aInf := fpIsInf p a
+      let bInf := fpIsInf p b
+      let aZero := fpIsZero p a
+      let bZero := fpIsZero p b
+      if (aInf && bZero) || (aZero && bInf) then
+        (p.defaultNan, { ioc := true })
+      else if aInf || bInf then
+        (p.inf sign, {})
+      else if aZero || bZero then
+        (p.zero sign, {})
+      else
+        let (_, ea, ma) := fpUnpackFinite p a
+        let (_, eb, mb) := fpUnpackFinite p b
+        fpPackFinite p sign (ea + eb) (ma * mb) false rmode fz
+  (res, FpExceptions.or exIn ex)
 
-def fpMadd (p : FpPrec) (dn : Bool) (ra rn rm : BitVec 64) : BitVec 64 × FpExceptions :=
+def fpDiv (p : FpPrec) (dn : Bool) (a b : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (a, exA) := fpFlushInput p fz a
+  let (b, exB) := fpFlushInput p fz b
+  let exIn := FpExceptions.or exA exB
+  let ca := fpClassify p a
+  let cb := fpClassify p b
+  let (res, ex) :=
+    if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
+      fpPropagateNan2 p dn a b
+    else
+      let sign := fpSign p a != fpSign p b
+      let aInf := fpIsInf p a
+      let bInf := fpIsInf p b
+      let aZero := fpIsZero p a
+      let bZero := fpIsZero p b
+      if (aZero && bZero) || (aInf && bInf) then
+        (p.defaultNan, { ioc := true })
+      else if aInf then
+        (p.inf sign, {})
+      else if bZero then
+        (p.inf sign, { dzc := true })
+      else if bInf || aZero then
+        (p.zero sign, {})
+      else
+        let (_, ea, ma) := fpUnpackFinite p a
+        let (_, eb, mb) := fpUnpackFinite p b
+        let leadDiff := if natBitLen mb > natBitLen ma then natBitLen mb - natBitLen ma else 0
+        let extra := p.fracBits + 4 + leadDiff
+        let num := ma <<< extra
+        let q := num / mb
+        let rem := num % mb
+        fpPackFinite p sign (ea - eb - (extra : Int)) q (rem != 0) rmode fz
+  (res, FpExceptions.or exIn ex)
+
+def fpMadd (p : FpPrec) (dn : Bool) (ra rn rm : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (ra, exA) := fpFlushInput p fz ra
+  let (rn, exN) := fpFlushInput p fz rn
+  let (rm, exM) := fpFlushInput p fz rm
+  let exIn := FpExceptions.or exA (FpExceptions.or exN exM)
   let ca := fpClassify p ra
   let cn := fpClassify p rn
   let cm := fpClassify p rm
@@ -475,60 +549,63 @@ def fpMadd (p : FpPrec) (dn : Bool) (ra rn rm : BitVec 64) : BitVec 64 × FpExce
   let nZero := fpIsZero p rn
   let mZero := fpIsZero p rm
   let infTimesZero := (nInf && mZero) || (nZero && mInf)
-  if ca == .snan || cn == .snan || cm == .snan then
-    fpPropagateNan3 p dn ra rn rm
-  else if infTimesZero then
-    (p.defaultNan, { ioc := true })
-  else if ca == .qnan || cn == .qnan || cm == .qnan then
-    fpPropagateNan3 p dn ra rn rm
-  else
-    let prodSign := fpSign p rn != fpSign p rm
-    let raSign := fpSign p ra
-    let aInf := fpIsInf p ra
-    let aZero := fpIsZero p ra
-    if nInf || mInf then
-      if aInf && (raSign != prodSign) then
-        (p.defaultNan, { ioc := true })
-      else
-        (p.inf prodSign, {})
-    else if aInf then
-      (p.inf raSign, {})
-    else if nZero || mZero then
-      if aZero then
-        (p.zero (raSign && prodSign), {})
-      else
-        (fpMask p ra, {})
-    else if aZero then
-      let (_, en, mn) := fpUnpackFinite p rn
-      let (_, em, mm) := fpUnpackFinite p rm
-      fpPackFinite p prodSign (en + em) (mn * mm) false
+  let (res, ex) :=
+    if ca == .snan || cn == .snan || cm == .snan then
+      fpPropagateNan3 p dn ra rn rm
+    else if infTimesZero then
+      (p.defaultNan, { ioc := true })
+    else if ca == .qnan || cn == .qnan || cm == .qnan then
+      fpPropagateNan3 p dn ra rn rm
     else
-      let (_, ea, ma) := fpUnpackFinite p ra
-      let (_, en, mn) := fpUnpackFinite p rn
-      let (_, em, mm) := fpUnpackFinite p rm
-      let ep := en + em
-      let mp := mn * mm
-      let (baseExp, sigA, sigP) :=
-        if ea >= ep then
-          let diff := (ea - ep).toNat
-          if diff > 192 then
-            (ea - 192 - 3, ma <<< 195, if mp != 0 then 1 else 0)
-          else
-            (ep - 3, ma <<< (diff + 3), mp <<< 3)
+      let prodSign := fpSign p rn != fpSign p rm
+      let raSign := fpSign p ra
+      let aInf := fpIsInf p ra
+      let aZero := fpIsZero p ra
+      if nInf || mInf then
+        if aInf && (raSign != prodSign) then
+          (p.defaultNan, { ioc := true })
         else
-          let diff := (ep - ea).toNat
-          if diff > 192 then
-            (ep - 192 - 3, if ma != 0 then 1 else 0, mp <<< 195)
-          else
-            (ea - 3, ma <<< 3, mp <<< (diff + 3))
-      if raSign == prodSign then
-        fpPackFinite p raSign baseExp (sigA + sigP) false
-      else if sigA == sigP then
-        (p.posZero, {})
-      else if sigA > sigP then
-        fpPackFinite p raSign baseExp (sigA - sigP) false
+          (p.inf prodSign, {})
+      else if aInf then
+        (p.inf raSign, {})
+      else if nZero || mZero then
+        if aZero then
+          if raSign == prodSign then (p.zero raSign, {})
+          else (if rmode == 2#2 then p.negZero else p.posZero, {})
+        else
+          (fpMask p ra, {})
+      else if aZero then
+        let (_, en, mn) := fpUnpackFinite p rn
+        let (_, em, mm) := fpUnpackFinite p rm
+        fpPackFinite p prodSign (en + em) (mn * mm) false rmode fz
       else
-        fpPackFinite p prodSign baseExp (sigP - sigA) false
+        let (_, ea, ma) := fpUnpackFinite p ra
+        let (_, en, mn) := fpUnpackFinite p rn
+        let (_, em, mm) := fpUnpackFinite p rm
+        let ep := en + em
+        let mp := mn * mm
+        let (baseExp, sigA, sigP) :=
+          if ea >= ep then
+            let diff := (ea - ep).toNat
+            if diff > 192 then
+              (ea - 192 - 3, ma <<< 195, if mp != 0 then 1 else 0)
+            else
+              (ep - 3, ma <<< (diff + 3), mp <<< 3)
+          else
+            let diff := (ep - ea).toNat
+            if diff > 192 then
+              (ep - 192 - 3, if ma != 0 then 1 else 0, mp <<< 195)
+            else
+              (ea - 3, ma <<< 3, mp <<< (diff + 3))
+        if raSign == prodSign then
+          fpPackFinite p raSign baseExp (sigA + sigP) false rmode fz
+        else if sigA == sigP then
+          (if rmode == 2#2 then p.negZero else p.posZero, {})
+        else if sigA > sigP then
+          fpPackFinite p raSign baseExp (sigA - sigP) false rmode fz
+        else
+          fpPackFinite p prodSign baseExp (sigP - sigA) false rmode fz
+  (res, FpExceptions.or exIn ex)
 
 def fpCompareFiniteMag (p : FpPrec) (a b : BitVec 64) : Ordering :=
   let ea := fpExpNat p a
@@ -542,52 +619,61 @@ def fpCompareFiniteMag (p : FpPrec) (a b : BitVec 64) : Ordering :=
     else if fa > fb then .gt
     else .eq
 
-def fpCompare (p : FpPrec) (signal : Bool) (a b : BitVec 64) : Nzcv × FpExceptions :=
+def fpCompare (p : FpPrec) (signal : Bool) (a b : BitVec 64)
+    (fz : Bool := false) : Nzcv × FpExceptions :=
+  let (a, exA) := fpFlushInput p fz a
+  let (b, exB) := fpFlushInput p fz b
+  let exIn := FpExceptions.or exA exB
   let ca := fpClassify p a
   let cb := fpClassify p b
-  if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
-    let ioc := signal || ca == .snan || cb == .snan
-    ({ n := false, z := false, c := true, v := true }, { ioc := ioc })
-  else if fpIsZero p a && fpIsZero p b then
-    ({ n := false, z := true, c := true, v := false }, {})
-  else
-    let ord : Ordering :=
-      match ca, cb with
-      | .negInf, .negInf => .eq
-      | .negInf, _ => .lt
-      | _, .negInf => .gt
-      | .posInf, .posInf => .eq
-      | .posInf, _ => .gt
-      | _, .posInf => .lt
-      | _, _ =>
-        let sa := fpSign p a
-        let sb := fpSign p b
-        if sa && !sb then .lt
-        else if !sa && sb then .gt
-        else
-          let mag := fpCompareFiniteMag p a b
-          if !sa then mag
+  let (flags, ex) :=
+    if ca == .qnan || ca == .snan || cb == .qnan || cb == .snan then
+      let ioc := signal || ca == .snan || cb == .snan
+      ({ n := false, z := false, c := true, v := true }, { ioc := ioc })
+    else if fpIsZero p a && fpIsZero p b then
+      ({ n := false, z := true, c := true, v := false }, {})
+    else
+      let ord : Ordering :=
+        match ca, cb with
+        | .negInf, .negInf => .eq
+        | .negInf, _ => .lt
+        | _, .negInf => .gt
+        | .posInf, .posInf => .eq
+        | .posInf, _ => .gt
+        | _, .posInf => .lt
+        | _, _ =>
+          let sa := fpSign p a
+          let sb := fpSign p b
+          if sa && !sb then .lt
+          else if !sa && sb then .gt
           else
-            match mag with
-            | .lt => .gt
-            | .gt => .lt
-            | .eq => .eq
-    match ord with
-    | .lt => ({ n := true, z := false, c := false, v := false }, {})
-    | .eq => ({ n := false, z := true, c := true, v := false }, {})
-    | .gt => ({ n := false, z := false, c := true, v := false }, {})
+            let mag := fpCompareFiniteMag p a b
+            if !sa then mag
+            else
+              match mag with
+              | .lt => .gt
+              | .gt => .lt
+              | .eq => .eq
+      match ord with
+      | .lt => ({ n := true, z := false, c := false, v := false }, {})
+      | .eq => ({ n := false, z := true, c := true, v := false }, {})
+      | .gt => ({ n := false, z := false, c := true, v := false }, {})
+  (flags, FpExceptions.or exIn ex)
 
-def fpFromUnsigned (p : FpPrec) (val : Nat) : BitVec 64 × FpExceptions :=
+def fpFromUnsigned (p : FpPrec) (val : Nat) (rmode : BitVec 2 := 0#2)
+    (fz : Bool := false) : BitVec 64 × FpExceptions :=
   if val == 0 then (p.posZero, {})
-  else fpPackFinite p false 0 val false
+  else fpPackFinite p false 0 val false rmode fz
 
-def fpFromSigned (p : FpPrec) (val : Int) : BitVec 64 × FpExceptions :=
+def fpFromSigned (p : FpPrec) (val : Int) (rmode : BitVec 2 := 0#2)
+    (fz : Bool := false) : BitVec 64 × FpExceptions :=
   if val == 0 then (p.posZero, {})
-  else if val > 0 then fpPackFinite p false 0 val.toNat false
-  else fpPackFinite p true 0 (-val).toNat false
+  else if val > 0 then fpPackFinite p false 0 val.toNat false rmode fz
+  else fpPackFinite p true 0 (-val).toNat false rmode fz
 
 def fpToIntTrunc (p : FpPrec) (bits : BitVec 64) (intBits : Nat) (signed : Bool)
-    : BitVec 64 × FpExceptions :=
+    (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (bits, exIn) := fpFlushInput p fz bits
   let mask := if intBits == 32 then 0xffffffff#64 else 0xffffffffffffffff#64
   let maxVal : Int :=
     if signed then
@@ -600,28 +686,30 @@ def fpToIntTrunc (p : FpPrec) (bits : BitVec 64) (intBits : Nat) (signed : Bool)
     else
       0
   let c := fpClassify p bits
-  match c with
-  | .qnan | .snan => (0#64, { ioc := true })
-  | .posZero | .negZero => (0#64, {})
-  | .posInf => (BitVec.ofInt 64 maxVal &&& mask, { ioc := true })
-  | .negInf => (BitVec.ofInt 64 minVal &&& mask, { ioc := true })
-  | .normal | .subnormal =>
-    let (sign, expLsb, sig) := fpUnpackFinite p bits
-    let (mag, fracNonZero) : Nat × Bool :=
-      if expLsb >= 0 then
-        let sl := expLsb.toNat
-        if sl > 70 then (1 <<< 70, false)
-        else (sig <<< sl, false)
+  let (res, ex) :=
+    match c with
+    | .qnan | .snan => (0#64, { ioc := true })
+    | .posZero | .negZero => (0#64, {})
+    | .posInf => (BitVec.ofInt 64 maxVal &&& mask, { ioc := true })
+    | .negInf => (BitVec.ofInt 64 minVal &&& mask, { ioc := true })
+    | .normal | .subnormal =>
+      let (sign, expLsb, sig) := fpUnpackFinite p bits
+      let (mag, fracNonZero) : Nat × Bool :=
+        if expLsb >= 0 then
+          let sl := expLsb.toNat
+          if sl > 70 then (1 <<< 70, false)
+          else (sig <<< sl, false)
+        else
+          let sr := (-expLsb).toNat
+          shiftRightSticky sig sr
+      let valInt : Int := if sign then -(mag : Int) else (mag : Int)
+      if valInt > maxVal then
+        (BitVec.ofInt 64 maxVal &&& mask, { ioc := true })
+      else if valInt < minVal then
+        (BitVec.ofInt 64 minVal &&& mask, { ioc := true })
       else
-        let sr := (-expLsb).toNat
-        shiftRightSticky sig sr
-    let valInt : Int := if sign then -(mag : Int) else (mag : Int)
-    if valInt > maxVal then
-      (BitVec.ofInt 64 maxVal &&& mask, { ioc := true })
-    else if valInt < minVal then
-      (BitVec.ofInt 64 minVal &&& mask, { ioc := true })
-    else
-      (BitVec.ofInt 64 valInt &&& mask, { ixc := fracNonZero })
+        (BitVec.ofInt 64 valInt &&& mask, { ixc := fracNonZero })
+  (res, FpExceptions.or exIn ex)
 
 def readFpScalar (s : ArchState) (p : FpPrec) (idx : VecIdx) : BitVec 64 :=
   BitVec.extractLsb' 0 64 (readVreg s idx) &&& p.widthMask
@@ -892,6 +980,32 @@ def uqsubV (sh : VecShape) (vn vm : BitVec 128) : BitVec 128 :=
   buildLanes sh (fun i =>
     clampUnsigned sh (((getLane sh vn i).toNat : Int) - ((getLane sh vm i).toNat : Int)))
 
+def anyLaneSat (sh : VecShape) (f : Nat → Bool) : Bool :=
+  let rec go : Nat → Bool
+    | 0 => false
+    | k + 1 => f k || go k
+  go sh.laneCount
+
+def sqaddSat (sh : VecShape) (vn vm : BitVec 128) : Bool :=
+  anyLaneSat sh (fun i =>
+    let x := sh.toSignedInt (getLane sh vn i) + sh.toSignedInt (getLane sh vm i)
+    x > sh.maxSigned || x < sh.minSigned)
+
+def uqaddSat (sh : VecShape) (vn vm : BitVec 128) : Bool :=
+  anyLaneSat sh (fun i =>
+    let x := ((getLane sh vn i).toNat : Int) + ((getLane sh vm i).toNat : Int)
+    x > (sh.maxUnsigned : Int))
+
+def sqsubSat (sh : VecShape) (vn vm : BitVec 128) : Bool :=
+  anyLaneSat sh (fun i =>
+    let x := sh.toSignedInt (getLane sh vn i) - sh.toSignedInt (getLane sh vm i)
+    x > sh.maxSigned || x < sh.minSigned)
+
+def uqsubSat (sh : VecShape) (vn vm : BitVec 128) : Bool :=
+  anyLaneSat sh (fun i =>
+    let x := ((getLane sh vn i).toNat : Int) - ((getLane sh vm i).toNat : Int)
+    x < 0)
+
 def andV (isQ : Bool) (vn vm : BitVec 128) : BitVec 128 := neonMask isQ (vn &&& vm)
 def bicV (isQ : Bool) (vn vm : BitVec 128) : BitVec 128 := neonMask isQ (vn &&& (~~~vm))
 def orrV (isQ : Bool) (vn vm : BitVec 128) : BitVec 128 := neonMask isQ (vn ||| vm)
@@ -947,8 +1061,7 @@ def sshrV (sh : VecShape) (vn : BitVec 128) (shift : Nat) : BitVec 128 :=
       if s < 0 then sh.elemMask64 else 0#64
     else
       let d := s / ((1 <<< shift) : Int)
-      let adj := if s < 0 && s % ((1 <<< shift) : Int) != 0 then d - 1 else d
-      BitVec.ofInt 64 adj &&& sh.elemMask64)
+      BitVec.ofInt 64 d &&& sh.elemMask64)
 
 def foldLanesAux (sh : VecShape) (vn : BitVec 128) (f : BitVec 64 → BitVec 64 → BitVec 64)
     : Nat → BitVec 64 → BitVec 64
@@ -1261,11 +1374,14 @@ def movSve (vlBytes : Nat) (es : SveElemSize) (pg : BitVec 256) (zd zn : BitVec 
     if pg.getLsbD (i * es.bytes) then getZLane es zn i else getZLane es zd i) n 0#2048
 
 def readZreg (s : ArchState) (idx : VecIdx) : BitVec 2048 :=
-  s.zregs ⟨idx.toNat, idx.isLt⟩
+  let target : Fin 32 := ⟨idx.toNat, idx.isLt⟩
+  BitVec.extractLsb' 128 1920 (s.zregs target) ++ s.vregs target
 
 def writeZreg (s : ArchState) (idx : VecIdx) (val : BitVec 2048) : ArchState :=
   let target : Fin 32 := ⟨idx.toNat, idx.isLt⟩
-  { s with zregs := fun i => if i == target then val else s.zregs i }
+  { s with
+    vregs := fun i => if i == target then BitVec.extractLsb' 0 128 val else s.vregs i
+    zregs := fun i => if i == target then val else s.zregs i }
 
 def readPreg (s : ArchState) (idx : PredIdx) : BitVec 256 :=
   s.pregs ⟨idx.toNat, idx.isLt⟩
@@ -1631,7 +1747,7 @@ def encodeSimdFp : SimdFpInst → Option (BitVec 32)
   | .addSve es pg zdn zm =>
     some (0x04#8 ++ es.sizeCode ++ 0#6 ++ 0#3 ++ pg ++ zm ++ zdn)
   | .movSve es pg zd zn =>
-    some (0x05#8 ++ es.sizeCode ++ 1#1 ++ 0#5 ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd)
+    some (0x05#8 ++ es.sizeCode ++ 1#1 ++ zd ++ 3#2 ++ 0#1 ++ pg ++ zn ++ zd)
 
 def decodeSimdFp (w : BitVec 32) : Option SimdFpInst :=
   let rd := BitVec.extractLsb' 0 5 w
@@ -1659,7 +1775,7 @@ def decodeSimdFp (w : BitVec 32) : Option SimdFpInst :=
     some (.whilelt (SveElemSize.fromSizeCode size) (w.getLsbD 12) (BitVec.extractLsb' 0 4 w) rn rm)
   else if (w &&& 0xff3fe000#32) == 0x04000000#32 then
     some (.addSve (SveElemSize.fromSizeCode size) (BitVec.extractLsb' 10 3 w) rd rn)
-  else if (w &&& 0xff3fe000#32) == 0x0520c000#32 then
+  else if (w &&& 0xff20e000#32) == 0x0520c000#32 && rm == rd then
     some (.movSve (SveElemSize.fromSizeCode size) (BitVec.extractLsb' 10 3 w) rd rn)
   else if top8 == 0x1e && w.getLsbD 21 then
     match FpPrec.fromFtypeBits ftype with
@@ -1882,18 +1998,19 @@ def execSimdFp (inst : SimdFpInst) (s : ArchState) : Except Fault ArchState :=
   | some f => .error f
   | none =>
     let dn := fpcrDn s
+    let rmode := fpcrRMode s
     let s1 :=
       match inst with
       | .fcmp p rn rm isZero signal =>
         let a := readFpScalar s p rn
         let b := if isZero then p.posZero else readFpScalar s p rm
-        let (flags, ex) := fpCompare p signal a b
+        let (flags, ex) := fpCompare p signal a b (fpcrFz s p)
         { setNzcv s flags with fpsr := mergeFpsr s.fpsr ex }
       | .fccmp p rn rm nzcv cond signal =>
         if Cond.conditionHolds cond (getNzcv s) then
           let a := readFpScalar s p rn
           let b := readFpScalar s p rm
-          let (flags, ex) := fpCompare p signal a b
+          let (flags, ex) := fpCompare p signal a b (fpcrFz s p)
           { setNzcv s flags with fpsr := mergeFpsr s.fpsr ex }
         else
           setNzcv s (Nzcv.fromBitVec4 nzcv)
@@ -1921,34 +2038,34 @@ def execSimdFp (inst : SimdFpInst) (s : ArchState) : Except Fault ArchState :=
         | .xFromD1 => writeGpr64 s rd (BitVec.extractLsb' 64 64 (readVreg s rn))
         | .d1FromX => writeVreg s rd (setLane .d2 (readVreg s rd) 1 (readGpr64 s rn))
       | .fadd p rd rn rm =>
-        let (res, ex) := fpAdd p dn (readFpScalar s p rn) (readFpScalar s p rm)
+        let (res, ex) := fpAdd p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .fsub p rd rn rm =>
-        let (res, ex) := fpSub p dn (readFpScalar s p rn) (readFpScalar s p rm)
+        let (res, ex) := fpSub p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .fmul p rd rn rm =>
-        let (res, ex) := fpMul p dn (readFpScalar s p rn) (readFpScalar s p rm)
+        let (res, ex) := fpMul p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .fdiv p rd rn rm =>
-        let (res, ex) := fpDiv p dn (readFpScalar s p rn) (readFpScalar s p rm)
+        let (res, ex) := fpDiv p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .fmadd p rd rn rm ra =>
-        let (res, ex) := fpMadd p dn (readFpScalar s p ra) (readFpScalar s p rn) (readFpScalar s p rm)
+        let (res, ex) := fpMadd p dn (readFpScalar s p ra) (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .scvtf is64 p rd rn =>
         let iv := if is64 then (readGpr64 s rn).toInt else (readGpr32 s rn).toInt
-        let (res, ex) := fpFromSigned p iv
+        let (res, ex) := fpFromSigned p iv rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .ucvtf is64 p rd rn =>
         let uv := if is64 then (readGpr64 s rn).toNat else (readGpr32 s rn).toNat
-        let (res, ex) := fpFromUnsigned p uv
+        let (res, ex) := fpFromUnsigned p uv rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
       | .fcvtzs is64 p rd rn =>
-        let (res, ex) := fpToIntTrunc p (readFpScalar s p rn) (if is64 then 64 else 32) true
+        let (res, ex) := fpToIntTrunc p (readFpScalar s p rn) (if is64 then 64 else 32) true (fpcrFz s p)
         let s' := if is64 then writeGpr64 s rd res else writeGpr32 s rd (BitVec.extractLsb' 0 32 res)
         { s' with fpsr := mergeFpsr s.fpsr ex }
       | .fcvtzu is64 p rd rn =>
-        let (res, ex) := fpToIntTrunc p (readFpScalar s p rn) (if is64 then 64 else 32) false
+        let (res, ex) := fpToIntTrunc p (readFpScalar s p rn) (if is64 then 64 else 32) false (fpcrFz s p)
         let s' := if is64 then writeGpr64 s rd res else writeGpr32 s rd (BitVec.extractLsb' 0 32 res)
         { s' with fpsr := mergeFpsr s.fpsr ex }
       | .dupGpr sh rd rn => writeNeon s sh.isQ rd (dupGpr sh (readGpr64 s rn))
@@ -1980,10 +2097,26 @@ def execSimdFp (inst : SimdFpInst) (s : ArchState) : Except Fault ArchState :=
       | .addV sh rd rn rm => writeNeon s sh.isQ rd (addV sh (readVreg s rn) (readVreg s rm))
       | .subV sh rd rn rm => writeNeon s sh.isQ rd (subV sh (readVreg s rn) (readVreg s rm))
       | .mulV sh rd rn rm => writeNeon s sh.isQ rd (mulV sh (readVreg s rn) (readVreg s rm))
-      | .sqadd sh rd rn rm => writeNeon s sh.isQ rd (sqaddV sh (readVreg s rn) (readVreg s rm))
-      | .uqadd sh rd rn rm => writeNeon s sh.isQ rd (uqaddV sh (readVreg s rn) (readVreg s rm))
-      | .sqsub sh rd rn rm => writeNeon s sh.isQ rd (sqsubV sh (readVreg s rn) (readVreg s rm))
-      | .uqsub sh rd rn rm => writeNeon s sh.isQ rd (uqsubV sh (readVreg s rn) (readVreg s rm))
+      | .sqadd sh rd rn rm =>
+        let a := readVreg s rn
+        let b := readVreg s rm
+        let qc := if sqaddSat sh a b then 0x08000000#32 else 0#32
+        { writeNeon s sh.isQ rd (sqaddV sh a b) with fpsr := s.fpsr ||| qc }
+      | .uqadd sh rd rn rm =>
+        let a := readVreg s rn
+        let b := readVreg s rm
+        let qc := if uqaddSat sh a b then 0x08000000#32 else 0#32
+        { writeNeon s sh.isQ rd (uqaddV sh a b) with fpsr := s.fpsr ||| qc }
+      | .sqsub sh rd rn rm =>
+        let a := readVreg s rn
+        let b := readVreg s rm
+        let qc := if sqsubSat sh a b then 0x08000000#32 else 0#32
+        { writeNeon s sh.isQ rd (sqsubV sh a b) with fpsr := s.fpsr ||| qc }
+      | .uqsub sh rd rn rm =>
+        let a := readVreg s rn
+        let b := readVreg s rm
+        let qc := if uqsubSat sh a b then 0x08000000#32 else 0#32
+        { writeNeon s sh.isQ rd (uqsubV sh a b) with fpsr := s.fpsr ||| qc }
       | .andV isQ rd rn rm => writeNeon s isQ rd (andV isQ (readVreg s rn) (readVreg s rm))
       | .bicV isQ rd rn rm => writeNeon s isQ rd (bicV isQ (readVreg s rn) (readVreg s rm))
       | .orrV isQ rd rn rm => writeNeon s isQ rd (orrV isQ (readVreg s rn) (readVreg s rm))
@@ -2120,8 +2253,8 @@ theorem fcmp_nan_sets_unordered_0011 (p : FpPrec) (signal : Bool) (a b : BitVec 
     (ha : fpClassify p a = .qnan ∨ fpClassify p a = .snan) :
     (fpCompare p signal a b).1.toBitVec4 = 0x3#4 := by
   cases ha with
-  | inl h => simp [fpCompare, h, Nzcv.toBitVec4]
-  | inr h => simp [fpCompare, h, Nzcv.toBitVec4]
+  | inl h => simp [fpCompare, fpFlushInput, h, Nzcv.toBitVec4]
+  | inr h => simp [fpCompare, fpFlushInput, h, Nzcv.toBitVec4]
 
 theorem fcmp_eq_sets_0110 :
     (fpCompare .f32 false 0x3f800000#64 0x3f800000#64).1.toBitVec4 = 0x6#4 ∧
@@ -2168,9 +2301,9 @@ theorem default_nan_canonical (p : FpPrec) (a b : BitVec 64)
     (fpDiv p true a b).1 = p.defaultNan := by
   cases ha with
   | inl h =>
-    simp [fpAdd, fpSub, fpMul, fpDiv, fpPropagateNan2, h]
+    simp [fpAdd, fpSub, fpMul, fpDiv, fpFlushInput, fpPropagateNan2, h]
   | inr h =>
-    simp [fpAdd, fpSub, fpMul, fpDiv, fpPropagateNan2, h]
+    simp [fpAdd, fpSub, fpMul, fpDiv, fpFlushInput, fpPropagateNan2, h]
 
 theorem neon_64_write_zeroes_upper (s : ArchState) (rd : VecIdx) (val : BitVec 128) :
     BitVec.extractLsb' 64 64 (readVreg (writeNeon s false rd val) rd) = 0#64 := by
