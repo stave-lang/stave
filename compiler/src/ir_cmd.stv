@@ -26,6 +26,7 @@ import opt.fused;
 import opt.late;
 import opt.phase;
 import opt.phases;
+import opt.sitesum;
 import opt.summary;
 import prims.col;
 import text;
@@ -118,6 +119,13 @@ pub fn release_pass<T: clean.BodyPhase<phase.Work> + core.Sync + view>(file: &st
     }
     if want_text { *out = print.print(&*m); }
     let on = lim.late > 0 && phase.on(&*m);
+    if on && lim.hard > 0 {
+        late.recheck(m, &mut v);
+        if !v.ok() {
+            ir_build.push_refused(&*m, &v.bad, "late", err);
+            return ir_build.EXIT_BUG;
+        }
+    }
     if on { late.run(m, &v); }
     if !verify_module(file, if on then "late" else "base", m, false, err) { return ir_build.EXIT_BUG; }
     return 0;
@@ -203,21 +211,21 @@ fn opt_run(a: &[string.String]) -> i32 {
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let n = if only_base then 0 else lim.rounds;
-    let mut code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
+    let code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
     let _ = io.write_all(2, err.as_slice());
     if code == 0 { let _ = io.write_all(1, out.as_slice()); }
     return code;
 }
 
 struct Kept {
-    site: u32,
+    ends: sitesum.Sums,
     sum: summary.Sums,
 }
 
 fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>, kept: &mut Kept) -> bool {
     let fx = facts.build(&*m);
     let d = decide.decide(&*m, &fx, lim);
-    kept.site = d.site;
+    kept.ends = if last && phase.on(&*m) && lim.site > 0 then sitesum.Sums.build(&*m, d.site) else sitesum.Sums.only(d.site);
     if last && phase.on(&*m) { kept.sum = summary.build(&*m); }
     if show == SHOW_DUMP {
         decide.dump(&*m, &fx, &d, r as% u32, out);
@@ -228,9 +236,10 @@ fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, sh
     return false;
 }
 
-fn clean_step(m: &mut model.Module, lim: &decide.Limits, kept: &Kept, last: bool) {
+fn clean_step(m: &mut model.Module, lim: &decide.Limits, kept: &mut Kept, last: bool) {
     let n = m.run_count();
-    fused.tidy(m, kept.site, n, lim, &kept.sum, last);
+    let ends = mem.replace(&mut kept.ends, sitesum.Sums.only(facts.NONE));
+    fused.tidy(m, ends, n, lim, &kept.sum, last);
     canon.canon(m);
 }
 
@@ -274,14 +283,25 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         fused.run(m, lim);
         let rc = finish_phase(file, "base", m, want_text && !run_late, true, out, err);
         if rc != 0 || !run_late { return rc; }
-        let v = late.audit(&*m, true);
+        let mut v = late.audit(&*m, true);
+        if !v.ok() {
+            ir_build.push_refused(&*m, &v.bad, "opt", err);
+            return ir_build.EXIT_BUG;
+        }
+        if lim.hard > 0 {
+            late.recheck(m, &mut v);
+            if !v.ok() {
+                ir_build.push_refused(&*m, &v.bad, "late", err);
+                return ir_build.EXIT_BUG;
+            }
+        }
         late.run(m, &v);
         canon.canon(m);
         after(m, 0, SHOW_LATE);
         return finish_phase(file, "late", m, want_text, true, out, err);
     }
     let mut r: u64 = 1;
-    let mut kept = Kept.{ site: facts.NONE, sum: summary.none() };
+    let mut kept = Kept.{ ends: sitesum.Sums.only(facts.NONE), sum: summary.none() };
     while r <= n {
         let last = r == n;
         if expand_step(m, lim, r, last, show, out, &mut kept) { return 0; }
@@ -290,7 +310,7 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
         if rc_in != 0 { return rc_in; }
         if want_in { return 0; }
-        clean_step(m, lim, &kept, last);
+        clean_step(m, lim, &mut kept, last);
         after(m, r, SHOW_CLEAN);
         let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
         if rc_cl != 0 { return rc_cl; }
@@ -301,7 +321,18 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         after(m, 0, SHOW_OUTPUT);
         let rc = finish_phase(file, "base", m, want_text && !run_late, true, out, err);
         if rc != 0 || !run_late { return rc; }
-        let v = late.audit(&*m, true);
+        let mut v = late.audit(&*m, true);
+        if !v.ok() {
+            ir_build.push_refused(&*m, &v.bad, "opt", err);
+            return ir_build.EXIT_BUG;
+        }
+        if lim.hard > 0 {
+            late.recheck(m, &mut v);
+            if !v.ok() {
+                ir_build.push_refused(&*m, &v.bad, "late", err);
+                return ir_build.EXIT_BUG;
+            }
+        }
         late.run(m, &v);
         canon.canon(m);
         after(m, 0, SHOW_LATE);

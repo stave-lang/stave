@@ -189,7 +189,7 @@ jobs:
     needs: [scope, seed]
     if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true'"
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Restore elan cache
@@ -258,6 +258,32 @@ jobs:
       - name: A64 selftest
         working-directory: formal
         run: sh scripts/a64/check.sh
+      - name: A64Leaf planted selftest
+        working-directory: formal
+        run: python3 scripts/a64leaf/planted.py .lake/build/bin/a64leaf
+      - name: Check lean-package regeneration and example project
+        if: needs.seed.result == 'success'
+        env:
+          STAVE: ${{ github.workspace }}/target/seed-bin/B
+          STAVE_STD_DIR: ${{ github.workspace }}
+        run: |
+          sh formal/scripts/irlean/check.sh \
+            "$GITHUB_WORKSPACE/formal/.lake/build/bin/irlean" \
+            "$STAVE" \
+            "$STAVE_STD_DIR" \
+            "$GITHUB_WORKSPACE/tests/lean-package/StdNum.lean" \
+            "$GITHUB_WORKSPACE/tests/lean-package"
+      - name: Check extracted StaveStdIr regeneration
+        if: needs.seed.result == 'success'
+        env:
+          STAVE: ${{ github.workspace }}/target/seed-bin/B
+          STAVE_STD_DIR: ${{ github.workspace }}
+        run: |
+          sh formal/scripts/extracted/check.sh \
+            "$GITHUB_WORKSPACE/formal/.lake/build/bin/ircode" \
+            "$STAVE" \
+            "$STAVE_STD_DIR" \
+            "$GITHUB_WORKSPACE/formal/Extracted/StaveStdIr.lean"
       - name: Check syntax samples
         if: needs.seed.result == 'success'
         working-directory: formal

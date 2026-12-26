@@ -5,6 +5,7 @@
 import arith;
 import bfacts;
 import bfacts_fold;
+import bopt;
 import bytes;
 import cfg;
 import generated.ir_text_terminals as ops;
@@ -44,6 +45,7 @@ pub const PK_OFFSET: u8 = 7;
 pub const PK_CLAUSE: u8 = 8;
 pub const PK_RELOAD: u8 = 9;
 pub const PK_PARAM_JOIN: u8 = 10;
+pub const PK_OPT: u8 = 11;
 const PK_NONE: u8 = 255;
 
 const EB_OBJECT: u8 = 0;
@@ -94,7 +96,7 @@ pub struct Accesses {
     keep: bool,
 }
 
-fn accesses_kept(keep: bool) -> Accesses {
+pub fn accesses_kept(keep: bool) -> Accesses {
     return Accesses.{
         keep: keep,
         func: vec.Vec::<u32>.new(),
@@ -601,7 +603,10 @@ fn compute_elem_ptr_misuse(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut U
 
 fn unsafe_root(m: &model.Module, bm: &bfacts_fold.BodyMap, memo: &mut vec.Vec<u8>, p: bfacts_fold.Opnd) -> bool {
     if p.kind != model.O_VALUE || (p.id as usize) >= bm.nv { return false; }
-    if memo.len() == 0 { *memo = col.filled(bm.nv, UR_UNKNOWN); }
+    if memo.len() == 0 {
+        *memo = col.filled(bm.nv, UR_UNKNOWN);
+        if opt_rules(m, bm) { bopt.raw_params(m, bm, UR_YES, memo.as_mut_slice()); }
+    }
     let mut v = p.id;
     let mut chain = vec.Vec::<u32>.new();
     let mut answer = false;
@@ -677,10 +682,7 @@ fn opt_rules(m: &model.Module, bm: &bfacts_fold.BodyMap) -> bool {
     return m.level == model.LEVEL_OPT || bm.inlined;
 }
 
-// Whether `op` never writes memory: int arithmetic, compares, casts, address arithmetic, `load`,
-// slice and SSA aggregate ops, `slot`, and `check.bounds` (its trap ends the run). Any other op
-// (a store, a call, an intrinsic, a vector or stream memory op, ...) may write.
-fn never_writes(op: u16) -> bool {
+pub fn never_writes(op: u16) -> bool {
     if vtypes.cast_kind(op) != 255 { return true; }
     return op == ops.IR_T_KW_ADD || op == ops.IR_T_ADD_DOT_SAT || op == ops.IR_T_ADD_DOT_WRAP
         || op == ops.IR_T_KW_SUB || op == ops.IR_T_SUB_DOT_SAT || op == ops.IR_T_SUB_DOT_WRAP
@@ -1203,11 +1205,25 @@ fn addr_map_intern(map: &mut AddrMap, k: PlainAddrKey, grp_cnt: &mut vec.Vec<u32
     }
 }
 
-struct ReloadInfo {
+pub struct ReloadInfo {
     ready: bool,
     reload_of: vec.Vec<u32>,
     // per instruction: a proof read the value of this load as that of its `reload_of` (empty: none)
     used: vec.Vec<bool>,
+    pub rules: bopt.Rules,
+}
+
+impl ReloadInfo {
+    pub fn new() -> ReloadInfo {
+        return ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new(), rules: bopt.Rules.new() };
+    }
+
+    pub fn clear(&mut self) {
+        self.ready = false;
+        self.reload_of.clear();
+        self.used.clear();
+        self.rules.clear();
+    }
 }
 
 struct ReloadFrame {
@@ -1546,7 +1562,7 @@ fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut
     let (nk, v, _) = bfacts_fold.node_of(t.node);
     if nk != witness.ND_VAL || (v as usize) >= bm.nv { return t; }
     let l2 = bm.def_inst.as_slice()[v as usize];
-    if l2 == NONE || (l2 as usize) >= bm.ni { return t; }
+    if l2 == NONE || (l2 as usize) >= bm.ni || (!bm.inlined && m.ins_op.as_slice()[bm.inst_row.as_slice()[l2 as usize] as usize] != ops.IR_T_KW_LOAD) { return t; }
     ensure_reload(m, bm, g, rl);
     if (l2 as usize) >= rl.reload_of.len() { return t; }
     let l1 = rl.reload_of.as_slice()[l2 as usize];
@@ -1591,6 +1607,7 @@ fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut 
             if (m.tgt_opnd_n.as_slice()[e] as usize) <= j { return false; }
             let (ok_a, ta) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, m.tgt_opnd_lo.as_slice()[e] as usize + j));
             if !ok_a { return false; }
+            if bopt.falls(g, b, *s, t.node, ta) { continue; }
             let (ok_e, te) = bfacts_fold.term_plus(ta, bfacts_fold.term_k(t));
             if !ok_e || fx.at(*s, NONE, te, n).kind == bfacts.PR_NONE { return false; }
         }
@@ -1606,7 +1623,6 @@ fn mark_used(bm: &bfacts_fold.BodyMap, rl: &mut ReloadInfo, t: bfacts_fold.Term)
     rl.used.as_mut_slice()[l2] = true;
 }
 
-// The level-`opt` proof of `t < n` right before access `i`, by a reload or a block param join.
 fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
     let t2 = reload_term(m, bm, g, rl, t);
     let n2 = reload_term(m, bm, g, rl, n);
@@ -1617,7 +1633,15 @@ fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut b
             return PK_RELOAD;
         }
     }
-    return if param_join(m, bm, g, fx, t, n) then PK_PARAM_JOIN else PK_NONE;
+    if param_join(m, bm, g, fx, t, n) { return PK_PARAM_JOIN; }
+    if rl.rules.by_peer(m, bm, g, fx, rl.reload_of.as_slice(), i, t, n) { return PK_RELOAD; }
+    return if rl.rules.below(m, bm, g, fx, i, t, n) then PK_OPT else PK_NONE;
+}
+
+pub fn proved_opt(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+    if !opt_rules(m, bm) { return false; }
+    if !rl.ready { return param_join(m, bm, g, fx, t, n) || rl.rules.below(m, bm, g, fx, i, t, n); }
+    return opt_proof(m, bm, g, fx, rl, i, t, n) != PK_NONE;
 }
 
 fn target_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> bool {
@@ -2024,11 +2048,11 @@ pub fn unguarded_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg
 }
 
 pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
+    let mut rl = ReloadInfo.new();
     audit_body(m, bm, g, fx, out_ok, out_bad, &mut rl);
 }
 
-fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
+pub fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
     let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), slice_base: vec.Vec::<u8>.new() };
     let mut memo = vec.Vec::<u8>.new();
     let mut misuse = vec.Vec::<bool>.new();
@@ -2152,7 +2176,7 @@ pub fn kept_inlined(m: &model.Module, bm: &bfacts_fold.BodyMap, cl: &witness.Cla
     let mut fx = bfacts.facts(m, bm, &g, cl, ca);
     let mut ok = accesses_kept(false);
     let mut bad = unguardeds_new();
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
+    let mut rl = ReloadInfo.new();
     audit_body(m, bm, &g, &mut fx, &mut ok, &mut bad, &mut rl);
     if bad.inst.len() > 0 { return (false, steps, writes); }
     let pv = m.blk_val_lo.as_slice()[bm.blo];

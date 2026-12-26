@@ -1,0 +1,95 @@
+import clean;
+import phase;
+import shape;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn pick(b: &clean.Body, w: &phase.Work, l: u32) -> u32 {
+    let fl = &w.flow;
+    let bs = fl.blocks(l);
+    for k in 0..bs.len() {
+        let x = bs[k];
+        if b.tk.as_slice()[x as usize] != model.TM_CBR { continue; }
+        let top = b.top.as_slice()[x as usize] as usize;
+        if b.ok.as_slice()[top] != model.O_VALUE || w.uses.varies(fl, l, b.oi.as_slice()[top]) { continue; }
+        let g = b.g_lo.as_slice()[x as usize] as usize;
+        if b.t_blk.as_slice()[g] == b.t_blk.as_slice()[g + 1] { continue; }
+        return x;
+    }
+    return NONE;
+}
+
+fn split(b: &mut clean.Body, w: &mut phase.Work, l: u32, x: u32) {
+    let fl = &w.flow;
+    let h = fl.head.as_slice()[l as usize];
+    let p = fl.pre.as_slice()[l as usize];
+    let way = shape.way_in(&*b, fl, l);
+    let top = b.top.as_slice()[x as usize];
+    let c = b.push_row(b.ok.as_slice()[top as usize], b.oi.as_slice()[top as usize]);
+    b.copy_blocks(fl.blocks(l), &mut w.map);
+    let h2 = w.map.block(h);
+    let x2 = w.map.block(x);
+    let g = b.g_lo.as_slice()[x as usize];
+    let g2 = b.g_lo.as_slice()[x2 as usize];
+    shape.twin_exits(&*b, fl, &w.map, &mut w.uses, l);
+    shape.go(b, x, g);
+    shape.go(b, x2, g2 + 1);
+    let yes = b.add_block();
+    let no = b.add_block();
+    let from_yes = b.set_br(yes, h);
+    let from_no = b.set_br(no, h2);
+    let lo = b.t_lo.as_slice()[way as usize];
+    for j in lo..lo + b.t_n.as_slice()[way as usize] {
+        let k = b.ok.as_slice()[j as usize];
+        let i = b.oi.as_slice()[j as usize];
+        b.add_arg(from_yes, k, i);
+    }
+    for j in lo..lo + b.t_n.as_slice()[way as usize] {
+        let k = b.ok.as_slice()[j as usize];
+        let i = b.oi.as_slice()[j as usize];
+        b.add_arg(from_no, k, i);
+    }
+    let _ = b.set_cbr(p, c, yes, no);
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, w: &mut phase.Work) -> bool {
+    w.list.clear();
+    w.uses.homes(&*b, &w.flow);
+    col.refill(&mut w.uses.want, w.flow.loops() as usize, false);
+    col.refill(&mut w.marks, w.flow.loops() as usize, false);
+    for l in 0..w.flow.loops() {
+        let up = w.flow.parent.as_slice()[l as usize];
+        if up != NONE && w.marks.as_slice()[up as usize] {
+            w.marks.as_mut_slice()[l as usize] = true;
+            continue;
+        }
+        if w.flow.pre.as_slice()[l as usize] == NONE { continue; }
+        let bs = w.flow.blocks(l);
+        if bs.len() as u64 > cx.lim.unswitch { continue; }
+        w.steps = w.steps + bs.len() as u64;
+        let n = b.count(bs);
+        if n > w.grow_left || shape.weight(&*b, cx.cl, bs) > cx.lim.unswitch { continue; }
+        let x = pick(&*b, w, l);
+        if x == NONE { continue; }
+        w.grow_left = w.grow_left - n;
+        w.uses.want.as_mut_slice()[l as usize] = true;
+        w.marks.as_mut_slice()[l as usize] = true;
+        w.list.push(l);
+        w.list.push(x);
+    }
+    if w.list.len() == 0 { return false; }
+    w.uses.outside(&*b, &w.flow);
+    let mut changed = false;
+    for k in 0..w.list.len() / 2 {
+        let l = w.list.as_slice()[2 * k];
+        let x = w.list.as_slice()[2 * k + 1];
+        if !w.uses.close(b, &w.flow, l) { continue; }
+        split(b, w, l, x);
+        changed = true;
+    }
+    return changed;
+}

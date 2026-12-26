@@ -56,8 +56,10 @@ code owes:
 | `IrKit` | a checker for one function before and after a pass: search, certificate, verifier, and the theorem about the verifier; exe `irkit` |
 | `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the four checkers share |
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
-| `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says; exe `ircode` |
+| `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
+| `Extracted`, `Specs`, `Proofs` | 22 extracted `std` and `compiler/ir` functions under `Ir.Code.staveStdIr` (`ircode --module staveStdIr`), their specifications, and 45 Lean 4 specification and `Gives` theorems checked by `scripts/extracted/check.sh` |
+| `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
 | `A64` | pure Lean decoder, state, direct step semantics for the integer, branch, load/store, pair, exception-generating, and `NZCV` subset of AArch64, and `OutsideQ`/`OutsideA` query/resumption semantics (`applyOutside`, `localOutside`, `stepWith`) for atomics, barriers, hints, PAC/BTI, cache/TLB maintenance, `eret`, and general system registers (FP/NEON/SVE excluded); exe `a64test` |
 | `Arm64` | 246-constructor AArch64 subset (including selected `SimdFp` operations; unmodeled encodings such as `fsqrt`, `fmsub`, `fcvt`, `movi`, `ld1`, `prfm`, and vector FP decode as `none` and trap as `Undefined`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system model (not validated against hardware, unused by the compiler), and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exe `arm64oracle` |
@@ -707,3 +709,46 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
   (E1402). Such programs run in the model.
 - In the core language: `ensures`, compound assignment, references, structs, enums, `match`,
   slices, generics, `for`, floats, SIMD, threads, GPU.
+
+## `A64Leaf`
+
+`A64Leaf` is the executable translation-validation checker and soundness proof library for
+AArch64 leaf functions (`formal/A64Leaf/`), with CLI executable `a64leaf`
+(`lake exe a64leaf`). It validates compiled AArch64 machine code against the shared IR
+semantics (`Ir`) using `A64.decode` and `A64.step`, treating `stave.map 1` as an untrusted hint.
+
+- `A64Leaf/Map.lean`: parser for `stave.map 1` and refusal diagnostics.
+- `A64Leaf/Spec.lean`: leaf subset predicates, stopped execution relations
+  (`A64StepsUntil`, `A64ReachStop`, `A64ForeverStop`), and trap-stub decoding/execution
+  (`brk`, `udf`, and `callHandler` via `movz`/`movn`/`movk`/`orr` + `bl`).
+- `A64Leaf/Rel.lean`: `Layout`, `FrameMode` (`frameless` and `leafFrame locals`),
+  `DisjointMem`, `CodeLoaded`, `CodeMatchesText`, `FrameMapped`, `MemAgree`, `ValRep`,
+  `ValRepAt`, `CutRel`, `EntryRel`, `ExitRel`, `TrapRel`, and initialized-load IR execution
+  (`IrEndsInit`).
+- `A64Leaf/Sym.lean`: symbolic expressions, flags, conditions, normalization, entailment, and
+  unsatisfiability with soundness proofs.
+- `A64Leaf/Check.lean`: executable block-by-block symbolic checker `checkLeaf`.
+- `A64Leaf/A64Sound.lean`: register/memory/flag/shift/extend/bit/logic soundness lemmas.
+- `A64Leaf/IrSound.lean`: IR operand, `ValRep`, and disjoint-memory frame-write lemmas.
+- `A64Leaf/PrologueSound.lean`: code-fetch, trap-stub (`brk`/`udf`), and pair-matching lemmas.
+- `A64Leaf/Sound.lean`: prologue soundness (`checkPrologue_frameless_nop_step`,
+  `checkPrologueFrameless_sound`, `checkPrologue_leafFrame_stp_mov`,
+  `checkPrologue_leafFrame_sub_sound`), pair-matching soundness (`checkMatchPair_ret_sound`,
+  `checkMatchPair_trap_sound`, `checkMatchPair_trap_call_sound`), frameless entry soundness
+  (`checkLeaf_sound_frameless_entry`, `checkLeaf_sound_frameless_entry_any_hint`), and
+  kernel-checked witnesses.
+- `A64LeafMain.lean`: CLI executable `lake exe a64leaf`.
+- `scripts/a64leaf/leaf_suite.stv`: 33 leaf functions for exercising the checker.
+- `scripts/a64leaf/planted.py`: planted-fault regression suite.
+
+## `Ir.Eval`, `IrCode.Rules`, and `irlean`
+
+- `Ir/Eval.lean`: fuel-indexed evaluator `Ir.eval` with soundness, completeness, and monotonicity theorems against `Ir.Runs`.
+- `IrCode/Rules.lean`: compositional execution rules for memory equivalence, steps, calls, loops, and `Gives` specifications.
+- `IrLeanMain.lean`: CLI executable `lake exe irlean` exporting standalone Lean packages from IR text (`scripts/irlean/check.sh` checks `tests/lean-package/StdNum.lean` and builds `tests/lean-package`).
+
+## `Extracted`, `Specs`, and `Proofs`
+
+- `Extracted/StaveStdIr.lean`: 22 functions from `std` and `compiler/ir` generated by `ircode --module staveStdIr`.
+- `Specs/{StdNumSpec,StdBytesSpec,IrTypesSpec,IrFormSpec}.lean` and `Proofs/{StdNumProof,StdBytesProof,IrTypesProof,IrFormProof}.lean`: 45 specification and `Gives` theorems checked by `Axioms`.
+- `scripts/extracted/check.sh`: regenerates `Extracted/StaveStdIr.lean` from a fixed-depth probe directory and fails on drift.

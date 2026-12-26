@@ -931,3 +931,76 @@ test fn scalar_float_math_v2_and_v3() {
     let vfmadd_sd_opc: [u8; 1] = [0xa9];
     debug.assert(has_bytes(c2.code.code.as_slice(), &vfmadd_sd_opc), "needs(fma) scalar f64 fma encodes vfmadd213sd");
 }
+
+fn moves_to_itself(code: &[u8]) -> bool {
+    for i in 0..code.len() - 1 {
+        let b = code[i + 1];
+        if (code[i] == 0x89 || code[i] == 0x8b) && b >= 0xc0 && (b >> 3) & 7 == b & 7 && (i == 0 || (code[i - 1] & 5) == 0 || (code[i - 1] & 5) == 5 || code[i - 1] < 0x40 || code[i - 1] > 0x4f) { return true; }
+    }
+    return false;
+}
+
+fn one_op(t: &str, body: &str) -> func.Compiled {
+    let head = f"fn @0 t.f(t1, t1) -> t1 \{";
+    let ty = f"type t1 int {t}";
+    let ld = load_release_ir(&["type t0 bool", ty.as_str(), "site 0 \"a.stv\" 1 1 t.f", head.as_str(), "b0(%0: t1, %1: t1):", body, "  ret %2", "}"]);
+    return compile_release(&ld, 0);
+}
+
+fn has(c: &func.Compiled, pat: &[u8]) -> bool {
+    return has_bytes(c.code.code.as_slice(), pat);
+}
+
+const MOVZX8: [u8; 2] = [0x0f, 0xb6];
+const MOVZX16: [u8; 2] = [0x0f, 0xb7];
+const CC_O: u8 = 0;
+const CC_B: u8 = 2;
+const CC_A: u8 = 7;
+
+fn then_jump(c: &func.Compiled, before: &[u8], cc: u8) -> bool {
+    let code = c.code.code.as_slice();
+    let n = before.len();
+    for i in 0..code.len() {
+        if code.len() - i < n + 2 { return false; }
+        let is_short = code[i + n] == 0x70 + cc;
+        let is_long = code[i + n] == 0x0f && code[i + n + 1] == 0x80 + cc;
+        if (is_short || is_long) && has_bytes(&code[i..i + n], before) { return true; }
+    }
+    return false;
+}
+
+test fn narrow_sums_read_the_flags_of_the_operation() {
+    let a = one_op("u 8", "  %2 = add t1 %0 %1 !0");
+    debug.assert(then_jump(&a, &[0xffu8, 0, 0, 0], CC_A) && !has(&a, &MOVZX8), "u8 add: cmp r32, 255; ja");
+    let b = one_op("u 16", "  %2 = add t1 %0 %1 !0");
+    debug.assert(then_jump(&b, &[0xffu8, 0xff, 0, 0], CC_A) && !has(&b, &MOVZX16), "u16 add: cmp r32, 65535; ja");
+    let c = one_op("u 8", "  %2 = sub t1 %0 %1 !0");
+    debug.assert(then_jump(&c, &[0x29u8, 0xf7], CC_B) && !has(&c, &MOVZX8), "u8 sub: sub edi, esi; jb");
+    let d = one_op("s 8", "  %2 = add t1 %0 100 !0");
+    debug.assert(then_jump(&d, &[0x40u8, 0x80, 0xc7, 100], CC_O), "i8 add: add dil, 100; jo");
+    let e = one_op("s 16", "  %2 = sub t1 %0 %1 !0");
+    debug.assert(then_jump(&e, &[0x66u8, 0x29, 0xf7], CC_O), "i16 sub: sub di, si; jo");
+    let f = one_op("s 16", "  %2 = add t1 %0 300 !0");
+    debug.assert(!then_jump(&f, &[0x2cu8, 1, 0, 0], CC_O) && has(&f, &[0x2cu8, 1, 0, 0]), "i16 add of a long constant compares the 64-bit sum");
+}
+
+test fn products_by_a_constant_compare_the_operand() {
+    let a = one_op("u 32", "  %2 = mul t1 %0 7 !0");
+    debug.assert(then_jump(&a, &[0x24u8, 0x49, 0x92, 0x24], CC_A) && has(&a, &[0x6bu8]), "u32 mul 7: cmp r32, 613566756; ja; imul r32, r32, 7");
+    let b = one_op("u 32", "  %2 = mul t1 %0 8 !0");
+    debug.assert(then_jump(&b, &[0xffu8, 0xff, 0xff, 0x1f], CC_A) && has(&b, &[0xc1u8]) && !has(&b, &[0x6bu8]), "u32 mul 8: cmp r32, 536870911; ja; shl r32, 3");
+    let c = one_op("u 16", "  %2 = mul t1 %0 %1 !0");
+    debug.assert(then_jump(&c, &[0xffu8, 0xff, 0, 0], CC_A) && !has(&c, &MOVZX16), "u16 mul: the product and one comparison");
+}
+
+test fn results_of_32_bits_are_not_extended_again() {
+    for body in &["rotr t1 %0 7", "rotl t1 %0 %1", "not t1 %0", "bswap t1 %0", "shl.wrap t1 %0 %1", "shl.wrap t1 %0 5"] {
+        let line = f"  %2 = {body}";
+        let c = one_op("u 32", line.as_str());
+        debug.assert(!moves_to_itself(c.code.code.as_slice()), line.as_str());
+    }
+    let w = one_op("u 32", "  %2 = shl.wrap t1 %0 %1");
+    debug.assert(has(&w, &[0xd3u8]) && !has(&w, &[0x83u8]) && !has(&w, &[0x81u8]), "the shift itself masks a 32-bit amount");
+    let n = one_op("u 16", "  %2 = shl.wrap t1 %0 %1");
+    debug.assert(has(&n, &[0x83u8, 0xe1, 15]), "a 16-bit amount is masked: and ecx, 15");
+}

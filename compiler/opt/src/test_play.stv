@@ -1,0 +1,934 @@
+import clean;
+import decide;
+import expand;
+import late;
+import loops;
+import memfacts;
+import phase;
+import site;
+import sites;
+import sitesum;
+import summary;
+import test_ground;
+import wides;
+import ir.bytes;
+import ir.canon;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.print;
+import ir.vtypes;
+import prims.col;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const LOOPS: u32 = 1;
+const SITE: u32 = 2;
+
+const SET: u32 = 0;
+const GET: u32 = 2;
+const STOP: u32 = 3;
+const CALM: u32 = 4;
+const SETS: u32 = 5;
+const MAIN: u32 = 6;
+const BY_SETS: u64 = 77;
+
+fn mix(a: u64, b: u64) -> u64 {
+    let mut x = (a ^ (b *% 0x9e37_79b9_7f4a_7c15)) *% 0xbf58_476d_1ce4_e5b9;
+    x = x ^ (x >> 29);
+    x = x *% 0x94d0_49bb_1331_11eb;
+    return x ^ (x >> 32);
+}
+
+struct Level {
+    head: u32,
+    leave: u32,
+    i: u32,
+    ct: u32,
+    step: u32,
+    op: u32,
+    early: bool,
+    in_u: usize,
+    in_w: usize,
+    in_b: usize,
+    acc: u32,
+}
+
+impl Copy for Level {}
+
+struct Gen {
+    o: vec.Vec<u8>,
+    seed: u64,
+    v: u32,
+    b: u32,
+    sites: u32,
+    us: vec.Vec<u32>,
+    ws: vec.Vec<u32>,
+    bs: vec.Vec<u32>,
+    acc: u32,
+    ls: vec.Vec<Level>,
+    words: bool,
+}
+
+impl Gen {
+    fn put(&mut self, s: &str) {
+        bytes.push_str(&mut self.o, s);
+    }
+
+    fn num(&mut self, s: &str, n: u32) {
+        bytes.push_str(&mut self.o, s);
+        bytes.push_u32(&mut self.o, n);
+    }
+
+    fn any(&mut self, n: u32) -> u32 {
+        self.seed = mix(self.seed, 0x51);
+        return ((self.seed >> 7) % n as u64) as% u32;
+    }
+
+    fn one_in(&mut self, n: u32) -> bool {
+        return self.any(n) == 0;
+    }
+
+    fn def(&mut self, op: &str) -> u32 {
+        let v = self.v;
+        self.v = v + 1;
+        self.num("  %", v);
+        self.put(" = ");
+        self.put(op);
+        return v;
+    }
+
+    fn at(&mut self) {
+        self.sites = self.sites + 1;
+        self.num(" !", self.sites);
+        self.put("\n");
+    }
+
+    fn block(&mut self) -> u32 {
+        self.b = self.b + 1;
+        return self.b - 1;
+    }
+
+    fn label(&mut self, b: u32) {
+        self.num("b", b);
+        self.put("():\n");
+    }
+
+    fn joins(&mut self, b: u32) -> u32 {
+        let v = self.v;
+        self.v = v + 1;
+        self.num("b", b);
+        self.num("(%", v);
+        self.put(": t0):\n");
+        return v;
+    }
+
+    fn wide(&mut self) {
+        let n = self.us.len() as% u32;
+        if n == 0 || self.one_in(4) {
+            let k = self.any(8);
+            self.num(" ", k);
+            return;
+        }
+        let k = self.any(n) as usize;
+        self.num(" %", self.us.as_slice()[k]);
+    }
+
+    fn word(&mut self) {
+        let n = self.ws.len() as% u32;
+        let r = self.any(12);
+        if r == 0 {
+            self.put(" 4294967295");
+            return;
+        }
+        if r < 3 {
+            let k = self.any(6);
+            self.num(" ", k);
+            return;
+        }
+        if r < 5 {
+            self.num(" %", self.acc);
+            return;
+        }
+        let k = self.any(n) as usize;
+        self.num(" %", self.ws.as_slice()[k]);
+    }
+
+    fn cond(&mut self) -> u32 {
+        if self.one_in(3) {
+            let k = self.any(self.bs.len() as% u32) as usize;
+            return self.bs.as_slice()[k];
+        }
+        let ops = ["lt t1", "le t1", "gt t1", "ge t1", "eq t1", "ne t1"];
+        let k = self.any(6) as usize;
+        let v = self.def(ops[k]);
+        if self.one_in(2) {
+            let x = self.any(self.us.len() as% u32) as usize;
+            self.num(" %", self.us.as_slice()[x]);
+            self.wide();
+        } else {
+            let x = self.any(self.ws.len() as% u32) as usize;
+            self.num(" %", self.ws.as_slice()[x]);
+            self.word();
+        }
+        self.put("\n");
+        self.bs.push(v);
+        return v;
+    }
+
+    fn event(&mut self) {
+        let r = self.any(10);
+        if r < 5 {
+            let k = self.any(4) + 1;
+            self.num("  call () @0 ", k);
+            self.put("\n");
+        } else if r < 7 {
+            let v = self.def("call t0 @3");
+            self.word();
+            self.put("\n");
+            self.ws.push(v);
+        } else if r == 7 {
+            let v = if self.one_in(3) then self.def("call t0 @5") else self.def("call t0 @4");
+            self.word();
+            self.put("\n");
+            self.ws.push(v);
+        } else if r == 8 {
+            let v = self.def("call t0 @2\n");
+            self.ws.push(v);
+        } else if self.one_in(3) {
+            let v = self.def("call.ind t0 %5\n");
+            self.ws.push(v);
+        } else {
+            let p = self.def("intrinsic.thread_block t2\n");
+            let q = self.def("cast t4");
+            self.num(" %", p);
+            self.put("\n");
+            let a = self.def("addr.field t5");
+            self.num(" %", q);
+            self.put(" 2\n");
+            if self.one_in(2) {
+                self.num("  store () %", a);
+                self.word();
+                self.put("\n");
+                return;
+            }
+            let v = self.def("load t0");
+            self.num(" %", a);
+            self.put("\n");
+            self.ws.push(v);
+        }
+    }
+
+    fn plain(&mut self) {
+        if self.words && !self.one_in(3) {
+            self.event();
+            return;
+        }
+        let traps = ["add", "sub", "mul"];
+        let wraps = ["add.wrap", "sub.wrap", "mul.wrap", "xor", "and", "or"];
+        let r = self.any(16);
+        if r < 2 {
+            let k = self.any(3) as usize;
+            let v = self.def(traps[k]);
+            self.put(" t2");
+            self.wide();
+            self.wide();
+            self.at();
+            self.us.push(v);
+        } else if r < 4 {
+            let k = self.any(3) as usize;
+            let v = self.def(traps[k]);
+            self.put(" t0");
+            self.word();
+            self.word();
+            self.at();
+            self.ws.push(v);
+        } else if r < 6 {
+            let k = self.any(6) as usize;
+            let v = self.def(wraps[k]);
+            self.put(" t2");
+            self.wide();
+            self.wide();
+            self.put("\n");
+            self.us.push(v);
+        } else if r < 8 {
+            let k = self.any(6) as usize;
+            let v = self.def(wraps[k]);
+            self.put(" t0");
+            self.word();
+            self.word();
+            self.put("\n");
+            self.ws.push(v);
+        } else if r == 8 {
+            let v = self.def("and t2");
+            self.wide();
+            self.put(" 3\n");
+            self.us.push(v);
+        } else if r == 9 {
+            let _ = self.cond();
+        } else if r == 10 {
+            let c = self.cond();
+            let v = self.def("select t0");
+            self.num(" %", c);
+            self.word();
+            self.word();
+            self.put("\n");
+            self.ws.push(v);
+        } else if r < 13 {
+            let x = self.any(self.us.len() as% u32) as usize;
+            let i = self.us.as_slice()[x];
+            self.num("  check.bounds () %", i);
+            self.put(" %7");
+            self.at();
+            let a = self.def("addr.elem t9 %6");
+            self.num(" %", i);
+            self.put("\n");
+            let v = self.def("load t0");
+            self.num(" %", a);
+            self.put("\n");
+            self.ws.push(v);
+        } else if r == 13 {
+            let v = self.def("call t0 @4");
+            self.word();
+            self.put("\n");
+            self.ws.push(v);
+        } else {
+            let k = self.any(6) as usize;
+            let v = self.def(wraps[k]);
+            self.num(" t0 %", self.acc);
+            self.word();
+            self.put("\n");
+            self.acc = v;
+        }
+    }
+
+    fn some(&mut self, most: u32) {
+        let n = self.any(most + 1);
+        for _ in 0..n {
+            self.plain();
+        }
+    }
+
+    fn marks(&self) -> (usize, usize, usize) {
+        return (self.us.len(), self.ws.len(), self.bs.len());
+    }
+
+    fn back(&mut self, to: (usize, usize, usize)) {
+        self.us.truncate(to.0);
+        self.ws.truncate(to.1);
+        self.bs.truncate(to.2);
+    }
+
+    fn way_out(&mut self, end: u32) -> u32 {
+        let k = self.any(self.ls.len() as% u32 + 1) as usize;
+        if k == self.ls.len() { return end; }
+        let l = self.ls.as_slice()[k];
+        return if l.early then l.leave else end;
+    }
+
+    fn jump(&mut self, to: u32, with: u32) {
+        self.num("b", to);
+        self.num("(%", with);
+        self.put(")");
+    }
+
+    fn fork(&mut self, end: u32) {
+        let c = self.cond();
+        let kind = self.any(4);
+        self.num("  cbr %", c);
+        self.put(" ");
+        if kind == 0 {
+            let out = self.way_out(end);
+            let on = self.block();
+            if self.one_in(2) {
+                self.jump(out, self.acc);
+                self.num(" b", on);
+                self.put("()\n");
+            } else {
+                self.num("b", on);
+                self.put("() ");
+                self.jump(out, self.acc);
+                self.put("\n");
+            }
+            self.label(on);
+            return;
+        }
+        let bare = kind == 1;
+        let t = self.block();
+        let e = if bare then t else self.block();
+        let j = self.block();
+        let was = self.acc;
+        self.num("b", t);
+        self.put("() ");
+        if bare {
+            self.jump(j, was);
+        } else {
+            self.num("b", e);
+            self.put("()");
+        }
+        self.put("\n");
+        self.label(t);
+        let m = self.marks();
+        self.some(3);
+        self.put("  br ");
+        self.jump(j, self.acc);
+        self.put("\n");
+        self.back(m);
+        self.acc = was;
+        if !bare {
+            self.label(e);
+            self.some(3);
+            self.put("  br ");
+            self.jump(j, self.acc);
+            self.put("\n");
+            self.back(m);
+        }
+        self.acc = self.joins(j);
+    }
+
+    fn stmts(&mut self, most: u32, end: u32) {
+        let n = self.any(most + 1);
+        for _ in 0..n {
+            if self.one_in(5) { self.fork(end); } else { self.plain(); }
+        }
+    }
+
+    fn open(&mut self) {
+        let up = !self.one_in(3);
+        let small = self.one_in(6);
+        let ct: u32 = if small then 10 else 2;
+        let h = self.block();
+        let on = self.block();
+        let out = self.block();
+        self.num("  br b", h);
+        self.put("(");
+        if small {
+            let k = if up then 246 + self.any(9) else self.any(9);
+            self.num("", k);
+        } else if self.one_in(3) {
+            let k = self.any(self.us.len() as% u32) as usize;
+            self.num("%", self.us.as_slice()[k]);
+        } else {
+            let k = if up then self.any(3) else self.any(10);
+            self.num("", k);
+        }
+        self.num(", %", self.acc);
+        self.put(")\n");
+        let i = self.v;
+        self.v = i + 2;
+        self.num("b", h);
+        self.num("(%", i);
+        self.num(": t", ct);
+        self.num(", %", i + 1);
+        self.put(": t0):\n");
+        self.acc = i + 1;
+        if self.one_in(5) { self.plain(); }
+        let ups = ["lt", "le", "ne"];
+        let downs = ["gt", "ge", "ne"];
+        let k = self.any(3) as usize;
+        let c = self.def(if up then ups[k] else downs[k]);
+        self.num(" t1 %", i);
+        if small {
+            let x = if up then 247 + self.any(9) else self.any(3);
+            self.num(" ", x);
+        } else if self.one_in(3) {
+            self.put(" %7");
+        } else if self.one_in(2) {
+            let x = self.any(self.us.len() as% u32) as usize;
+            self.num(" %", self.us.as_slice()[x]);
+        } else {
+            let x = if up then self.any(11) else self.any(3);
+            self.num(" ", x);
+        }
+        self.put("\n");
+        let early = self.one_in(2);
+        let mut l = Level.{ head: h, leave: out, i: i, ct: ct, step: 1, op: self.any(2), early: early, in_u: self.us.len(), in_w: self.ws.len(), in_b: self.bs.len(), acc: self.acc };
+        if self.one_in(3) { l.step = 1 + self.any(3); }
+        if !up { l.op = l.op + 2; }
+        self.num("  cbr %", c);
+        self.num(" b", on);
+        self.put("() ");
+        if early {
+            self.jump(out, self.acc);
+        } else {
+            self.num("b", out);
+            self.put("()");
+        }
+        self.put("\n");
+        self.label(on);
+        self.ls.push(l);
+        if small {
+            let x = self.def("cast t2");
+            self.num(" %", i);
+            self.put("\n");
+            self.us.push(x);
+        } else {
+            self.us.push(i);
+        }
+    }
+
+    fn close(&mut self) {
+        let l = self.ls.as_slice()[self.ls.len() - 1];
+        self.ls.truncate(self.ls.len() - 1);
+        let ops = ["add", "add.wrap", "sub", "sub.wrap"];
+        let v = self.def(ops[l.op as usize]);
+        self.num(" t", l.ct);
+        self.num(" %", l.i);
+        self.num(" ", l.step);
+        if l.op % 2 == 0 { self.at(); } else { self.put("\n"); }
+        self.num("  br b", l.head);
+        self.num("(%", v);
+        self.num(", %", self.acc);
+        self.put(")\n");
+        self.back((l.in_u, l.in_w, l.in_b));
+        if l.early {
+            self.acc = self.joins(l.leave);
+        } else {
+            self.label(l.leave);
+            self.acc = l.acc;
+        }
+        if l.ct == 2 && self.one_in(2) { self.us.push(l.i); }
+    }
+
+    fn body(&mut self) {
+        self.put("b0(%0: t8, %1: t2, %2: t2, %3: t1, %4: t0, %5: t6):\n  %6 = slice.ptr t9 %0\n  %7 = slice.len t2 %0\n");
+        self.v = 8;
+        let _ = self.block();
+        let end = self.block();
+        self.us.push(1);
+        self.us.push(2);
+        self.us.push(7);
+        self.ws.push(4);
+        self.bs.push(3);
+        self.acc = 4;
+        self.some(3);
+        let nests = 1 + self.any(3);
+        for _ in 0..nests {
+            let deep = 1 + self.any(3);
+            for _ in 0..deep {
+                self.open();
+                self.stmts(3, end);
+            }
+            while self.ls.len() > 0 {
+                self.close();
+                self.stmts(3, end);
+            }
+        }
+        self.put("  br ");
+        self.jump(end, self.acc);
+        self.put("\n");
+        let r = self.joins(end);
+        self.num("  ret %", r);
+        self.put("\n}\n");
+    }
+}
+
+fn program(lo: u64, hi: u64, words: bool) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    let mut sites: u32 = 0;
+    for seed in lo..hi {
+        let mut g = Gen.{ o: o, seed: mix(seed, 7), v: 0, b: 0, sites: sites, us: vec.Vec::<u32>.new(), ws: vec.Vec::<u32>.new(), bs: vec.Vec::<u32>.new(), acc: 0, ls: vec.Vec::<Level>.new(), words: words };
+        let k = (seed - lo) as% u32;
+        g.num("fn @", MAIN + k);
+        g.num(" main.f", 1000 + k);
+        g.put("(t8, t2, t2, t1, t0, t6) -> t0 {\n");
+        g.body();
+        sites = g.sites;
+        o = mem.replace(&mut g.o, vec.Vec::<u8>.new());
+    }
+    let hs: [&str; 46] = [
+        "decl d9 struct runtime.state.Block",
+        "type t0 int u 32",
+        "type t1 bool",
+        "type t2 int u size",
+        "type t3 adt d9",
+        "type t4 ptr mut t3",
+        "type t5 ptr mut t0",
+        "type t6 fntype -> t0",
+        "type t7 slice t0",
+        "type t8 ref t7",
+        "type t9 ptr const t0",
+        "type t10 int u 8",
+        "shape t3 struct t2 t2 t0",
+        "site 0 \"a.stv\" 1 1 m.f",
+        "fn @0 runtime.panic.set_user_site(t0) known {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.thread_block t2",
+        "  %2 = cast t4 %1",
+        "  %3 = addr.field t5 %2 2",
+        "  store () %3 %0",
+        "  ret",
+        "}",
+        "fn @1 runtime.state.block() -> t4 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t2",
+        "  %1 = cast t4 %0",
+        "  ret %1",
+        "}",
+        "fn @2 runtime.panic.user_site() -> t0 {",
+        "b0():",
+        "  %0 = call t4 @1",
+        "  %1 = addr.field t5 %0 2",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 std.stop(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @2",
+        "  %2 = add.wrap t0 %1 %0",
+        "  ret %2",
+        "}",
+        "fn @4 std.calm(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @5 std.sets(t0) -> t0 {",
+    ];
+    let mut out = test_ground.lines(&hs[0..13]);
+    for k in 0..sites + 1 {
+        bytes.push_str(&mut out, "site ");
+        bytes.push_u32(&mut out, k);
+        bytes.push_str(&mut out, " \"a.stv\" ");
+        bytes.push_u32(&mut out, k + 1);
+        bytes.push_str(&mut out, " 1 m.f\n");
+    }
+    test_ground.put(&mut out, &hs[14..hs.len()]);
+    let ms: [&str; 5] = [
+        "b0(%0: t0):",
+        "  call () @0 77",
+        "  %1 = call t0 @3 %0",
+        "  ret %1",
+        "}",
+    ];
+    test_ground.put(&mut out, &ms);
+    out.extend_from_slice(o.as_slice());
+    return out;
+}
+
+view struct Some {
+    cx: phase.Cx,
+    what: u32,
+}
+
+impl clean.BodyPhase<phase.Work> for Some {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work) -> bool {
+        w.grow_left = 1000;
+        let cx = &self.cx;
+        let mut changed = false;
+        if self.what & LOOPS != 0 && loops.run(b, cx, f, w, false) {
+            let _ = b.rounds(m, cx.cl, cx.ix, &clean.WAKES);
+            changed = true;
+        }
+        if self.what & SITE != 0 && site.run(b, cx, f, w, false) {
+            if w.folds { let _ = b.rounds(m, cx.cl, cx.ix, &clean.WAKES); }
+            changed = true;
+        }
+        return changed;
+    }
+}
+
+fn after(src: &[u8], what: u32) -> model.Module {
+    let mut m = test_ground.loaded(src);
+    let cl = clean.classes(&m);
+    let sum = summary.none();
+    let mut p = expand.Plan.none();
+    p.site = 0;
+    let ends = sitesum.Sums.build(&m, 0);
+    let at = sites.build(&mut m, &p, &cl, ends);
+    for i in 0..m.ins_op.len() {
+        let x = m.ins_opnd_lo.as_slice()[i] as usize;
+        if m.ins_op.as_slice()[i] == term.IR_T_KW_CALL && m.opnd_id.as_slice()[x] == 0 { m.ins_intr.as_mut_slice()[i] = expand.SITE; }
+    }
+    let ix = wides.index(&m.wide);
+    let ty = memfacts.no_types();
+    let cuts = [0usize, m.fns()];
+    let none = vec.Vec::<bool>.new();
+    let mut lim = decide.Limits.table();
+    lim.unroll_trip = 8;
+    lim.unroll_weight = 64;
+    lim.unswitch = 40;
+    let outs = clean.over::<phase.Work, Some>(&m, &p, &cl, &ix, &cuts, &clean.WAKES, &Some.{ cx: phase.Cx.{ m: &m, cl: &cl, ix: &ix, sum: &sum, sites: &at, ty: &ty, lim: &lim, off: none.as_slice() }, what: what });
+    let (parts, _) = clean.commit(&mut m, outs);
+    m.put_bodies(parts);
+    canon.canon(&mut m);
+    return m;
+}
+
+const T_CALL: u64 = 1;
+const T_TRAP: u64 = 2;
+const T_RET: u64 = 3;
+const T_END: u64 = 4;
+
+const WORD_AT: u64 = 1u64 << 40;
+const LIMIT: u64 = 1500;
+
+struct Run {
+    v: vec.Vec<u64>,
+    known: vec.Vec<bool>,
+    trace: vec.Vec<u64>,
+    word: u64,
+    calls: u64,
+    sets: u64,
+    wrong: bool,
+    turns: u64,
+}
+
+struct Input {
+    len: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    k: u64,
+}
+
+fn most(m: &model.Module, t: u32) -> u64 {
+    let c = vtypes.classify(m, t);
+    if c.k != vtypes.K_INT || c.bits >= 64 { return 0xffff_ffff_ffff_ffff; }
+    return (1u64 << c.bits as u64) - 1;
+}
+
+fn yes(b: bool) -> u64 {
+    return if b then 1 else 0;
+}
+
+impl Run {
+    fn get(&mut self, m: &model.Module, f: usize, x: usize) -> u64 {
+        let id = m.opnd_id.as_slice()[x];
+        if m.opnd_kind.as_slice()[x] == model.O_CONST {
+            let (_, k) = m.wide.as_u64(m.const_bits.as_slice()[(m.fn_const_lo.as_slice()[f] + id) as usize] as% u32);
+            return k;
+        }
+        if m.opnd_kind.as_slice()[x] != model.O_VALUE || !self.known.as_slice()[id as usize] {
+            self.wrong = true;
+            return 0;
+        }
+        return self.v.as_slice()[id as usize];
+    }
+
+    fn set(&mut self, id: u32, x: u64) {
+        self.v.as_mut_slice()[id as usize] = x;
+        self.known.as_mut_slice()[id as usize] = true;
+    }
+
+    fn call(&mut self, g: u32, x: u64) -> u64 {
+        if g == SET {
+            self.word = x;
+            self.sets = self.sets + 1;
+            return 0;
+        }
+        if g == GET { return self.word; }
+        self.calls = self.calls + 1;
+        if g == SETS { self.word = BY_SETS; }
+        self.trace.push(T_CALL);
+        self.trace.push(g as u64);
+        self.trace.push(x);
+        if g != CALM { self.trace.push(self.word); }
+        let r = mix(mix(self.calls, g as u64), x);
+        if g == NONE { self.word = 100 + (r >> 60); }
+        return (r >> 8) & 7;
+    }
+
+    fn value(&mut self, m: &model.Module, f: usize, i: usize, x: &Input) -> (bool, u64) {
+        let op = m.ins_op.as_slice()[i];
+        let at = m.ins_opnd_lo.as_slice()[i] as usize;
+        let n = m.ins_opnd_n.as_slice()[i];
+        if op == term.IR_T_KW_CALL {
+            let y = if n > 1 then self.get(m, f, at + 1) else 0;
+            return (true, self.call(m.opnd_id.as_slice()[at], y));
+        }
+        if op == term.IR_T_CALL_DOT_IND { return (true, self.call(NONE, 0)); }
+        if op == term.IR_T_INTR { return (true, WORD_AT); }
+        let a = self.get(m, f, at);
+        if op == term.IR_T_SLICE_DOT_PTR { return (true, 0); }
+        if op == term.IR_T_SLICE_DOT_LEN { return (true, x.len); }
+        if op == term.IR_T_KW_LOAD {
+            if a == WORD_AT + 2 { return (true, self.word); }
+            if a >= x.len { self.wrong = true; }
+            return (true, mix(a, 99) & 15);
+        }
+        if op == term.IR_T_KW_CAST { return (true, a); }
+        let b = self.get(m, f, at + 1);
+        if op == term.IR_T_KW_STORE {
+            if a != WORD_AT + 2 { self.wrong = true; }
+            self.word = b;
+            return (true, 0);
+        }
+        if op == term.IR_T_ADDR_DOT_FIELD || op == term.IR_T_ADDR_DOT_ELEM { return (true, a +% b); }
+        if op == term.IR_T_CHECK_DOT_BOUNDS { return (a < b, 0); }
+        if op == term.IR_T_KW_SELECT { return (true, if a == 1 then b else self.get(m, f, at + 2)); }
+        if op == term.IR_T_KW_LT { return (true, yes(a < b)); }
+        if op == term.IR_T_KW_LE { return (true, yes(a <= b)); }
+        if op == term.IR_T_KW_GT { return (true, yes(a > b)); }
+        if op == term.IR_T_KW_GE { return (true, yes(a >= b)); }
+        if op == term.IR_T_KW_EQ { return (true, yes(a == b)); }
+        if op == term.IR_T_KW_NE { return (true, yes(a != b)); }
+        if op == term.IR_T_KW_AND { return (true, a & b); }
+        if op == term.IR_T_KW_OR { return (true, a | b); }
+        if op == term.IR_T_KW_XOR { return (true, a ^ b); }
+        let top = most(m, m.ins_ty.as_slice()[i]);
+        if op == term.IR_T_SHL_DOT_WRAP { return (true, (a <<% b) & top); }
+        if op == term.IR_T_KW_SHR { return if b < 64 then (true, a >> b) else (false, 0u64); }
+        if op == term.IR_T_ADD_DOT_WRAP { return (true, (a +% b) & top); }
+        if op == term.IR_T_SUB_DOT_WRAP { return (true, (a -% b) & top); }
+        if op == term.IR_T_MUL_DOT_WRAP { return (true, (a *% b) & top); }
+        if op == term.IR_T_KW_ADD { return (a <= top - b, a +% b); }
+        if op == term.IR_T_KW_SUB { return (a >= b, a -% b); }
+        if op == term.IR_T_KW_MUL { return (b == 0 || a <= top / b, a *% b); }
+        io.eprint("an op that nobody plays\n");
+        self.wrong = true;
+        return (true, 0);
+    }
+
+    fn step(&mut self, m: &model.Module, f: usize, i: usize, x: &Input) -> bool {
+        let (fine, r) = self.value(m, f, i, x);
+        if !fine {
+            let s = m.ins_site.as_slice()[i];
+            self.trace.push(T_TRAP);
+            self.trace.push(m.site_line.as_slice()[s as usize] as u64);
+            return false;
+        }
+        if m.ins_res.as_slice()[i] != NONE { self.set(m.ins_res.as_slice()[i], r); }
+        return true;
+    }
+
+    fn all(&mut self, m: &model.Module, f: usize, x: &Input) {
+        let start = [0, x.a, x.b, x.c, x.k, 0u64];
+        for j in 0..start.len() {
+            self.set(j as% u32, start[j]);
+        }
+        let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+        let mut b = b0;
+        let mut args = vec.Vec::<u64>.new();
+        loop {
+            self.turns = self.turns + 1;
+            if self.turns > LIMIT { return; }
+            let i0 = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in i0..i0 + m.blk_ins_n.as_slice()[b] as usize {
+                if !self.step(m, f, i, x) { return; }
+            }
+            let kind = m.blk_tkind.as_slice()[b];
+            let top = m.blk_topnd.as_slice()[b] as usize;
+            if kind == model.TM_RET {
+                let r = self.get(m, f, top);
+                self.trace.push(T_RET);
+                self.trace.push(r);
+                self.trace.push(self.word);
+                return;
+            }
+            if kind == model.TM_UNREACHABLE || kind == model.TM_SWITCH {
+                self.wrong = true;
+                return;
+            }
+            let mut g = m.blk_tgt_lo.as_slice()[b] as usize;
+            if kind == model.TM_CBR && self.get(m, f, top) != 1 { g = g + 1; }
+            args.clear();
+            let at = m.tgt_opnd_lo.as_slice()[g] as usize;
+            for y in at..at + m.tgt_opnd_n.as_slice()[g] as usize {
+                let v = self.get(m, f, y);
+                args.push(v);
+            }
+            b = b0 + m.tgt_blk.as_slice()[g] as usize;
+            let p0 = m.blk_val_lo.as_slice()[b];
+            for j in 0..args.len() {
+                self.set(p0 + j as% u32, args.as_slice()[j]);
+            }
+        }
+    }
+}
+
+fn play(m: &model.Module, f: usize, x: &Input) -> Run {
+    let n = m.fn_val_n.as_slice()[f] as usize;
+    let mut r = Run.{ v: col.filled(n, 0u64), known: col.filled(n, false), trace: vec.Vec::<u64>.new(), word: 55, calls: 0, sets: 0, wrong: false, turns: 0 };
+    r.all(m, f, x);
+    return r;
+}
+
+fn agree(p: &Run, q: &Run) -> bool {
+    if p.wrong || q.wrong { return false; }
+    let whole = p.turns <= LIMIT && q.turns <= LIMIT;
+    let a = p.trace.as_slice();
+    let b = q.trace.as_slice();
+    if whole { return a.eq(b) && q.sets <= p.sets; }
+    let n = if a.len() < b.len() then a.len() else b.len();
+    return a[0..n].eq(&b[0..n]);
+}
+
+fn show(m: &model.Module, f: usize) {
+    let o = print.print(m);
+    let mut mark = vec.Vec::<u8>.new();
+    bytes.push_str(&mut mark, "fn @");
+    bytes.push_u32(&mut mark, f as% u32);
+    bytes.push_str(&mut mark, " ");
+    let at = bytes.find_bytes(o.as_slice(), mark.as_slice());
+    let to = at + bytes.find_bytes(&o.as_slice()[at..o.len()], mem.str_bytes("\n}\n"));
+    let _ = io.write_all(2, &o.as_slice()[at..to]);
+    io.eprint("\n}\n");
+}
+
+fn trial(was: &model.Module, now: &model.Module, f: usize, seed: u64) -> bool {
+    let ends: [u64; 8] = [0, 1, 2, 3, 5, 8, 9, 0xffff_ffff_ffff_fff0];
+    for j in 0u64..12 {
+        let r = mix(seed, 1000 + j);
+        let x = Input.{ len: (r >> 3) % 9, a: ends[(r >> 11) as usize % 8], b: ends[(r >> 19) as usize % 7], c: (r >> 27) & 1, k: (r >> 35) % 6 };
+        let p = play(was, f, &x);
+        let q = play(now, f, &x);
+        if agree(&p, &q) { continue; }
+        io.eprint(f"seed {seed} input {j}\n");
+        show(was, f);
+        show(now, f);
+        return false;
+    }
+    return true;
+}
+
+fn code_of(m: &model.Module, f: usize) -> vec.Vec<u16> {
+    let mut o = vec.Vec::<u16>.new();
+    for b in m.fn_blk_lo.as_slice()[f]..m.fn_blk_lo.as_slice()[f] + m.fn_blk_n.as_slice()[f] {
+        let lo = m.blk_ins_lo.as_slice()[b as usize] as usize;
+        o.push(m.blk_tkind.as_slice()[b as usize] as u16);
+        o.extend_from_slice(&m.ins_op.as_slice()[lo..lo + m.blk_ins_n.as_slice()[b as usize] as usize]);
+    }
+    return o;
+}
+
+fn many(lo: u64, hi: u64, what: u32) {
+    let src = program(lo, hi, what & SITE != 0);
+    if !test_ground.loads(src.as_slice()) {
+        let _ = io.write_all(2, src.as_slice());
+        debug.assert(false, "the text loads");
+    }
+    let was = after(src.as_slice(), 0);
+    let now = after(src.as_slice(), what);
+    let mut changed: u64 = 0;
+    for seed in lo..hi {
+        let f = MAIN as usize + (seed - lo) as usize;
+        if !code_of(&was, f).as_slice().eq(code_of(&now, f).as_slice()) { changed = changed + 1; }
+        debug.assert(trial(&was, &now, f, seed), "both texts do the same");
+    }
+    debug.assert(changed * 3 > hi - lo, "the phases change a third of the texts");
+    debug.assert(late.audit(&was, false).ok(), "the audit accepts the text");
+    debug.assert(late.audit(&now, false).ok(), "the audit accepts the result");
+}
+
+const PART: u64 = 400;
+const BASE: u64 = 0;
+
+test fn loops_of_any_shape_do_the_same() {
+    many(BASE, BASE + PART, LOOPS);
+}
+
+test fn a_word_in_any_shape_is_read_the_same() {
+    many(BASE + PART, BASE + 2 * PART, SITE);
+}
+
+test fn both_phases_do_the_same() {
+    many(BASE + 2 * PART, BASE + 3 * PART, LOOPS | SITE);
+}

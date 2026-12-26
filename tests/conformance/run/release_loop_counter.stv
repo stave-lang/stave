@@ -1,0 +1,22 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_loop_counter.stdout
+//~ STDERR-CONTAINS "panic: Overflow at release_loop_counter.stv:11:15 in main.climb (thread 0)"
+import std.io;
+
+fn climb(from_n: u8, by: u8) -> u32 {
+    let mut n: u32 = 0;
+    let mut i = from_n;
+    while i > 3 {
+        i = i + by;
+        n = n + 1;
+        if n == 1 || n == 4 { io.print(f"{i} {n}\n"); }
+    }
+    return n;
+}
+
+fn main() {
+    let a = climb(3, 9);
+    let b = climb(251, 1);
+    io.print(f"{a} {b}\n");
+}

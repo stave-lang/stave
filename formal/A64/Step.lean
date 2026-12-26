@@ -37,7 +37,7 @@ private def addWithCarry (wd : Width) (a b : BitVec 64) (carryIn : Bool) : BitVe
         v := r.toInt != sSum }
     (r, flags)
 
-private def evalAddSub (op : AddSubOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Option Nzcv :=
+def evalAddSub (op : AddSubOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Option Nzcv :=
   match op with
   | .add  => ((addWithCarry wd a b false).1, none)
   | .adds =>
@@ -181,7 +181,7 @@ def maskMemWidth (mw : MemWidth) (v : BitVec 64) : BitVec 64 :=
   | .w => (v.setWidth 32).setWidth 64
   | .x => v
 
-private def evalAddr (s : State) (mw : MemWidth) (addr : AddrMode) (checkSpAlign : Bool := true)
+def evalAddr (s : State) (mw : MemWidth) (addr : AddrMode) (checkSpAlign : Bool := true)
     : Except FaultKind (BitVec 64 × Option (Reg × BitVec 64)) :=
   let checkSp (base : Reg) : Except FaultKind (BitVec 64) :=
     let bv := s.readGprSp base .x
@@ -217,7 +217,7 @@ private def evalAddr (s : State) (mw : MemWidth) (addr : AddrMode) (checkSpAlign
       let off := applyExtend (s.readGpr idx .x) ext (if scaled then mw.scale else 0)
       .ok (bv + off, none)
 
-private def evalPairAddr (s : State) (wd : Width) (addr : PairAddrMode)
+def evalPairAddr (s : State) (wd : Width) (addr : PairAddrMode)
     : Except FaultKind (BitVec 64 × Option (Reg × BitVec 64)) :=
   let scale := match wd with | .w => 2 | .x => 3
   let checkSp (base : Reg) : Except FaultKind (BitVec 64) :=
@@ -244,7 +244,7 @@ private def evalPairAddr (s : State) (wd : Width) (addr : PairAddrMode)
       let wb := bv + (imm7.signExtend 64 <<< scale)
       .ok (bv, some (base, wb))
 
-private def wbHasAlias (rt : Reg) (wb : Option (Reg × BitVec 64)) : Bool :=
+def wbHasAlias (rt : Reg) (wb : Option (Reg × BitVec 64)) : Bool :=
   match wb with
   | some (base, _) => base != Reg.sp && rt == base
   | none           => false
@@ -254,21 +254,21 @@ def applyWb (s : State) (wb : Option (Reg × BitVec 64)) : State :=
   | some (base, val) => s.writeGprSp base .x val
   | none             => s
 
-private def readMem (s : State) (mw : MemWidth) (addr : BitVec 64) : Option (BitVec 64) :=
+def readMem (s : State) (mw : MemWidth) (addr : BitVec 64) : Option (BitVec 64) :=
   match mw with
   | .b => (s.readU8 addr).map (fun v => v.setWidth 64)
   | .h => (s.readU16 addr).map (fun v => v.setWidth 64)
   | .w => (s.readU32 addr).map (fun v => v.setWidth 64)
   | .x => s.readU64 addr
 
-private def readMemSigned (s : State) (mw : MemWidth) (wd : Width) (addr : BitVec 64) : Option (BitVec 64) :=
+def readMemSigned (s : State) (mw : MemWidth) (wd : Width) (addr : BitVec 64) : Option (BitVec 64) :=
   match mw with
   | .b => (s.readU8 addr).map (fun v => State.maskWidth wd (v.signExtend 64))
   | .h => (s.readU16 addr).map (fun v => State.maskWidth wd (v.signExtend 64))
   | .w => (s.readU32 addr).map (fun v => State.maskWidth wd (v.signExtend 64))
   | .x => s.readU64 addr
 
-private def checkMapped (s : State) (addr : BitVec 64) : Nat → Bool
+def checkMapped (s : State) (addr : BitVec 64) : Nat → Bool
   | 0     => true
   | n + 1 => (s.mem addr).isSome && checkMapped s (addr + 1#64) n
 

@@ -452,7 +452,7 @@ pub fn build(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cl: &witne
     return fg;
 }
 
-fn holds(g: &cfg.Cfg, f_blk: u32, f_after: u32, blk: u32, at: u32) -> bool {
+pub fn holds(g: &cfg.Cfg, f_blk: u32, f_after: u32, blk: u32, at: u32) -> bool {
     if f_blk == blk {
         return (blk as usize) < g.nb && g.reach.as_slice()[blk as usize] && (f_after == NONE || f_after < at);
     }
@@ -654,6 +654,11 @@ impl Facts {
         if self.made { return; }
         self.made = true;
         self.fg = build(self.m, self.bm, self.g, self.cl, &mut *self.ca);
+    }
+
+    pub fn graph(&mut self) -> &FuncGraph from self {
+        self.make();
+        return &self.fg;
     }
 
     pub fn into_graph(self) -> FuncGraph {

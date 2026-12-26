@@ -1,0 +1,713 @@
+//~ ARGS --release
+//~ STDOUT release_check_edges.stdout
+//~ TARGET x86_64-linux
+import std.env;
+import std.io;
+import std.num;
+import std.process;
+import std.string;
+import std.vec;
+
+fn u8_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return Option.Some((x + y) as i64);
+}
+fn u8_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return Option.Some((x - y) as i64);
+}
+fn u8_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return Option.Some((x * y) as i64);
+}
+fn u8_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u8;
+    return Option.Some((x * 7) as i64);
+}
+fn u8_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u8;
+    return Option.Some((x * 8) as i64);
+}
+fn u8_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u8;
+    return Option.Some((x + 9) as i64);
+}
+fn u8_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u8;
+    return Option.Some((x - 9) as i64);
+}
+fn u8_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return Option.Some((x << y) as i64);
+}
+fn u8_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return Option.Some((x >> y) as i64);
+}
+fn u16_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return Option.Some((x + y) as i64);
+}
+fn u16_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return Option.Some((x - y) as i64);
+}
+fn u16_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return Option.Some((x * y) as i64);
+}
+fn u16_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x * 7) as i64);
+}
+fn u16_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x * 8) as i64);
+}
+fn u16_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x + 9) as i64);
+}
+fn u16_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x - 9) as i64);
+}
+fn u16_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x + 300) as i64);
+}
+fn u16_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u16;
+    return Option.Some((x - 300) as i64);
+}
+fn u16_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return Option.Some((x << y) as i64);
+}
+fn u16_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return Option.Some((x >> y) as i64);
+}
+fn u32_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return Option.Some((x + y) as i64);
+}
+fn u32_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return Option.Some((x - y) as i64);
+}
+fn u32_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return Option.Some((x * y) as i64);
+}
+fn u32_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x * 7) as i64);
+}
+fn u32_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x * 8) as i64);
+}
+fn u32_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x + 9) as i64);
+}
+fn u32_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x - 9) as i64);
+}
+fn u32_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x + 300) as i64);
+}
+fn u32_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u32;
+    return Option.Some((x - 300) as i64);
+}
+fn u32_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return Option.Some((x << y) as i64);
+}
+fn u32_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return Option.Some((x >> y) as i64);
+}
+fn u64_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return Option.Some((x + y) as% i64);
+}
+fn u64_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return Option.Some((x - y) as% i64);
+}
+fn u64_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return Option.Some((x * y) as% i64);
+}
+fn u64_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x * 7) as% i64);
+}
+fn u64_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x * 8) as% i64);
+}
+fn u64_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x + 9) as% i64);
+}
+fn u64_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x - 9) as% i64);
+}
+fn u64_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x + 300) as% i64);
+}
+fn u64_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% u64;
+    return Option.Some((x - 300) as% i64);
+}
+fn u64_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return Option.Some((x << y) as% i64);
+}
+fn u64_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return Option.Some((x >> y) as% i64);
+}
+fn i8_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return Option.Some((x + y) as i64);
+}
+fn i8_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return Option.Some((x - y) as i64);
+}
+fn i8_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return Option.Some((x * y) as i64);
+}
+fn i8_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i8;
+    return Option.Some((x * 7) as i64);
+}
+fn i8_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i8;
+    return Option.Some((x * 8) as i64);
+}
+fn i8_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i8;
+    return Option.Some((x + 9) as i64);
+}
+fn i8_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i8;
+    return Option.Some((x - 9) as i64);
+}
+fn i8_neg(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i8;
+    return Option.Some((-x) as i64);
+}
+fn i8_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return Option.Some((x << y) as i64);
+}
+fn i8_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return Option.Some((x >> y) as i64);
+}
+fn i16_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return Option.Some((x + y) as i64);
+}
+fn i16_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return Option.Some((x - y) as i64);
+}
+fn i16_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return Option.Some((x * y) as i64);
+}
+fn i16_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x * 7) as i64);
+}
+fn i16_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x * 8) as i64);
+}
+fn i16_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x + 9) as i64);
+}
+fn i16_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x - 9) as i64);
+}
+fn i16_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x + 300) as i64);
+}
+fn i16_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((x - 300) as i64);
+}
+fn i16_neg(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i16;
+    return Option.Some((-x) as i64);
+}
+fn i16_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return Option.Some((x << y) as i64);
+}
+fn i16_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return Option.Some((x >> y) as i64);
+}
+fn i32_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return Option.Some((x + y) as i64);
+}
+fn i32_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return Option.Some((x - y) as i64);
+}
+fn i32_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return Option.Some((x * y) as i64);
+}
+fn i32_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x * 7) as i64);
+}
+fn i32_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x * 8) as i64);
+}
+fn i32_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x + 9) as i64);
+}
+fn i32_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x - 9) as i64);
+}
+fn i32_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x + 300) as i64);
+}
+fn i32_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((x - 300) as i64);
+}
+fn i32_neg(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i32;
+    return Option.Some((-x) as i64);
+}
+fn i32_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return Option.Some((x << y) as i64);
+}
+fn i32_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return Option.Some((x >> y) as i64);
+}
+fn i64_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return Option.Some(x + y);
+}
+fn i64_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return Option.Some(x - y);
+}
+fn i64_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return Option.Some(x * y);
+}
+fn i64_mul7(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x * 7);
+}
+fn i64_mul8(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x * 8);
+}
+fn i64_add9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x + 9);
+}
+fn i64_sub9(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x - 9);
+}
+fn i64_add300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x + 300);
+}
+fn i64_sub300(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(x - 300);
+}
+fn i64_neg(a: i64, _b: i64) -> Option<i64> {
+    let x = a as% i64;
+    return Option.Some(-x);
+}
+fn i64_shl(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return Option.Some(x << y);
+}
+fn i64_shr(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return Option.Some(x >> y);
+}
+fn u8_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return as_u8(x.checked_add(y));
+}
+fn u16_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return as_u16(x.checked_add(y));
+}
+fn u32_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return as_u32(x.checked_add(y));
+}
+fn u64_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return as_u64(x.checked_add(y));
+}
+fn i8_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return as_i8(x.checked_add(y));
+}
+fn i16_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return as_i16(x.checked_add(y));
+}
+fn i32_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return as_i32(x.checked_add(y));
+}
+fn i64_may_add(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return as_i64(x.checked_add(y));
+}
+fn u8_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return as_u8(x.checked_sub(y));
+}
+fn u16_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return as_u16(x.checked_sub(y));
+}
+fn u32_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return as_u32(x.checked_sub(y));
+}
+fn u64_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return as_u64(x.checked_sub(y));
+}
+fn i8_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return as_i8(x.checked_sub(y));
+}
+fn i16_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return as_i16(x.checked_sub(y));
+}
+fn i32_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return as_i32(x.checked_sub(y));
+}
+fn i64_may_sub(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return as_i64(x.checked_sub(y));
+}
+fn u8_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u8;
+    let y = b as% u8;
+    return as_u8(x.checked_mul(y));
+}
+fn u16_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u16;
+    let y = b as% u16;
+    return as_u16(x.checked_mul(y));
+}
+fn u32_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u32;
+    let y = b as% u32;
+    return as_u32(x.checked_mul(y));
+}
+fn u64_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% u64;
+    let y = b as% u64;
+    return as_u64(x.checked_mul(y));
+}
+fn i8_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i8;
+    let y = b as% i8;
+    return as_i8(x.checked_mul(y));
+}
+fn i16_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i16;
+    let y = b as% i16;
+    return as_i16(x.checked_mul(y));
+}
+fn i32_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i32;
+    let y = b as% i32;
+    return as_i32(x.checked_mul(y));
+}
+fn i64_may_mul(a: i64, b: i64) -> Option<i64> {
+    let x = a as% i64;
+    let y = b as% i64;
+    return as_i64(x.checked_mul(y));
+}
+fn as_u8(o: Option<u8>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_u16(o: Option<u16>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_u32(o: Option<u32>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_u64(o: Option<u64>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as% i64), Option.None => Option.None, }; }
+fn as_i8(o: Option<i8>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_i16(o: Option<i16>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_i32(o: Option<i32>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v as i64), Option.None => Option.None, }; }
+fn as_i64(o: Option<i64>) -> Option<i64> { return match o { Option.Some(v) => Option.Some(v), Option.None => Option.None, }; }
+
+fn run(op: u8, a: i64, b: i64) -> Option<i64> {
+    return match op {
+        0 => u8_add(a, b),
+        1 => u8_sub(a, b),
+        2 => u8_mul(a, b),
+        3 => u8_mul7(a, b),
+        4 => u8_mul8(a, b),
+        5 => u8_add9(a, b),
+        6 => u8_sub9(a, b),
+        7 => u8_shl(a, b),
+        8 => u8_shr(a, b),
+        9 => u16_add(a, b),
+        10 => u16_sub(a, b),
+        11 => u16_mul(a, b),
+        12 => u16_mul7(a, b),
+        13 => u16_mul8(a, b),
+        14 => u16_add9(a, b),
+        15 => u16_sub9(a, b),
+        16 => u16_add300(a, b),
+        17 => u16_sub300(a, b),
+        18 => u16_shl(a, b),
+        19 => u16_shr(a, b),
+        20 => u32_add(a, b),
+        21 => u32_sub(a, b),
+        22 => u32_mul(a, b),
+        23 => u32_mul7(a, b),
+        24 => u32_mul8(a, b),
+        25 => u32_add9(a, b),
+        26 => u32_sub9(a, b),
+        27 => u32_add300(a, b),
+        28 => u32_sub300(a, b),
+        29 => u32_shl(a, b),
+        30 => u32_shr(a, b),
+        31 => u64_add(a, b),
+        32 => u64_sub(a, b),
+        33 => u64_mul(a, b),
+        34 => u64_mul7(a, b),
+        35 => u64_mul8(a, b),
+        36 => u64_add9(a, b),
+        37 => u64_sub9(a, b),
+        38 => u64_add300(a, b),
+        39 => u64_sub300(a, b),
+        40 => u64_shl(a, b),
+        41 => u64_shr(a, b),
+        42 => i8_add(a, b),
+        43 => i8_sub(a, b),
+        44 => i8_mul(a, b),
+        45 => i8_mul7(a, b),
+        46 => i8_mul8(a, b),
+        47 => i8_add9(a, b),
+        48 => i8_sub9(a, b),
+        49 => i8_neg(a, b),
+        50 => i8_shl(a, b),
+        51 => i8_shr(a, b),
+        52 => i16_add(a, b),
+        53 => i16_sub(a, b),
+        54 => i16_mul(a, b),
+        55 => i16_mul7(a, b),
+        56 => i16_mul8(a, b),
+        57 => i16_add9(a, b),
+        58 => i16_sub9(a, b),
+        59 => i16_add300(a, b),
+        60 => i16_sub300(a, b),
+        61 => i16_neg(a, b),
+        62 => i16_shl(a, b),
+        63 => i16_shr(a, b),
+        64 => i32_add(a, b),
+        65 => i32_sub(a, b),
+        66 => i32_mul(a, b),
+        67 => i32_mul7(a, b),
+        68 => i32_mul8(a, b),
+        69 => i32_add9(a, b),
+        70 => i32_sub9(a, b),
+        71 => i32_add300(a, b),
+        72 => i32_sub300(a, b),
+        73 => i32_neg(a, b),
+        74 => i32_shl(a, b),
+        75 => i32_shr(a, b),
+        76 => i64_add(a, b),
+        77 => i64_sub(a, b),
+        78 => i64_mul(a, b),
+        79 => i64_mul7(a, b),
+        80 => i64_mul8(a, b),
+        81 => i64_add9(a, b),
+        82 => i64_sub9(a, b),
+        83 => i64_add300(a, b),
+        84 => i64_sub300(a, b),
+        85 => i64_neg(a, b),
+        86 => i64_shl(a, b),
+        87 => i64_shr(a, b),
+        88 => u8_may_add(a, b),
+        89 => u16_may_add(a, b),
+        90 => u32_may_add(a, b),
+        91 => u64_may_add(a, b),
+        92 => i8_may_add(a, b),
+        93 => i16_may_add(a, b),
+        94 => i32_may_add(a, b),
+        95 => i64_may_add(a, b),
+        96 => u8_may_sub(a, b),
+        97 => u16_may_sub(a, b),
+        98 => u32_may_sub(a, b),
+        99 => u64_may_sub(a, b),
+        100 => i8_may_sub(a, b),
+        101 => i16_may_sub(a, b),
+        102 => i32_may_sub(a, b),
+        103 => i64_may_sub(a, b),
+        104 => u8_may_mul(a, b),
+        105 => u16_may_mul(a, b),
+        106 => u32_may_mul(a, b),
+        107 => u64_may_mul(a, b),
+        108 => i8_may_mul(a, b),
+        109 => i16_may_mul(a, b),
+        110 => i32_may_mul(a, b),
+        _ => i64_may_mul(a, b),
+    };
+}
+
+const CASES: usize = 464;
+
+const ROWS: [(u8, i64, i64); 464] = [(0, 254, 1), (0, 255, 0), (0, 255, 1), (0, 255, 255), (0, 1, 255), (1, 0, 0), (1, 0, 1), (1, 1, 1), (1, 255, 255), (1, 0, 255), (1, 5, 6), (2, 85, 3), (2, 86, 3), (2, 255, 1), (2, 255, 2), (2, 16, 16), (2, 16, 15), (2, 255, 255), (2, 0, 255), (3, 36, 0), (3, 37, 0), (3, 0, 0), (4, 31, 0), (4, 32, 0), (4, 0, 0), (5, 246, 0), (5, 247, 0), (6, 9, 0), (6, 8, 0), (7, 1, 0), (7, 1, 7), (7, 1, 8), (7, 255, 7), (7, 1, 255), (8, 255, 0), (8, 255, 7), (8, 255, 8), (9, 65534, 1), (9, 65535, 0), (9, 65535, 1), (9, 65535, 65535), (9, 1, 65535), (10, 0, 0), (10, 0, 1), (10, 1, 1), (10, 65535, 65535), (10, 0, 65535), (10, 5, 6), (11, 21845, 3), (11, 21846, 3), (11, 65535, 1), (11, 65535, 2), (11, 256, 256), (11, 256, 255), (11, 65535, 65535), (11, 0, 65535), (12, 9362, 0), (12, 9363, 0), (12, 0, 0), (13, 8191, 0), (13, 8192, 0), (13, 0, 0), (14, 65526, 0), (14, 65527, 0), (15, 9, 0), (15, 8, 0), (16, 65235, 0), (16, 65236, 0), (17, 300, 0), (17, 299, 0), (18, 1, 0), (18, 1, 15), (18, 1, 16), (18, 65535, 15), (18, 1, 65535), (19, 65535, 0), (19, 65535, 15), (19, 65535, 16), (20, 4294967294, 1), (20, 4294967295, 0), (20, 4294967295, 1), (20, 4294967295, 4294967295), (20, 1, 4294967295), (21, 0, 0), (21, 0, 1), (21, 1, 1), (21, 4294967295, 4294967295), (21, 0, 4294967295), (21, 5, 6), (22, 1431655765, 3), (22, 1431655766, 3), (22, 4294967295, 1), (22, 4294967295, 2), (22, 65536, 65536), (22, 65536, 65535), (22, 4294967295, 4294967295), (22, 0, 4294967295), (23, 613566756, 0), (23, 613566757, 0), (23, 0, 0), (24, 536870911, 0), (24, 536870912, 0), (24, 0, 0), (25, 4294967286, 0), (25, 4294967287, 0), (26, 9, 0), (26, 8, 0), (27, 4294966995, 0), (27, 4294966996, 0), (28, 300, 0), (28, 299, 0), (29, 1, 0), (29, 1, 31), (29, 1, 32), (29, 4294967295, 31), (29, 1, 4294967295), (30, 4294967295, 0), (30, 4294967295, 31), (30, 4294967295, 32), (31, -2, 1), (31, -1, 0), (31, -1, 1), (31, -1, -1), (31, 1, -1), (32, 0, 0), (32, 0, 1), (32, 1, 1), (32, -1, -1), (32, 0, -1), (32, 5, 6), (33, 6148914691236517205, 3), (33, 6148914691236517206, 3), (33, -1, 1), (33, -1, 2), (33, 4294967296, 4294967296), (33, 4294967296, 4294967295), (33, -1, -1), (33, 0, -1), (34, 2635249153387078802, 0), (34, 2635249153387078803, 0), (34, 0, 0), (35, 2305843009213693951, 0), (35, 2305843009213693952, 0), (35, 0, 0), (36, -10, 0), (36, -9, 0), (37, 9, 0), (37, 8, 0), (38, -301, 0), (38, -300, 0), (39, 300, 0), (39, 299, 0), (40, 1, 0), (40, 1, 63), (40, 1, 64), (40, -1, 63), (40, 1, -1), (41, -1, 0), (41, -1, 63), (41, -1, 64), (42, 126, 1), (42, 127, 0), (42, 127, 1), (42, 127, 127), (42, 1, 127), (42, -128, -1), (42, -127, -1), (42, -128, -128), (43, -128, 0), (43, -128, 1), (43, -127, 1), (43, 127, 127), (43, 0, 127), (43, 0, -128), (43, -1, -128), (43, 127, -1), (44, 42, 3), (44, 43, 3), (44, 127, 1), (44, 127, 2), (44, 8, 16), (44, 8, 15), (44, 127, 127), (44, 0, 127), (44, -128, -1), (44, -128, 1), (44, -1, -128), (44, -64, 2), (44, -65, 2), (45, 18, 0), (45, 19, 0), (45, 0, 0), (45, -18, 0), (45, -19, 0), (46, 15, 0), (46, 16, 0), (46, 0, 0), (46, -16, 0), (46, -17, 0), (47, 118, 0), (47, 119, 0), (48, -119, 0), (48, -120, 0), (49, -128, 0), (49, -127, 0), (49, 127, 0), (49, 0, 0), (50, 1, 0), (50, 1, 7), (50, 1, 8), (50, 127, 7), (50, 1, 127), (50, 1, -1), (51, 127, 0), (51, 127, 7), (51, 127, 8), (51, -128, 7), (51, -128, -1), (52, 32766, 1), (52, 32767, 0), (52, 32767, 1), (52, 32767, 32767), (52, 1, 32767), (52, -32768, -1), (52, -32767, -1), (52, -32768, -32768), (53, -32768, 0), (53, -32768, 1), (53, -32767, 1), (53, 32767, 32767), (53, 0, 32767), (53, 0, -32768), (53, -1, -32768), (53, 32767, -1), (54, 10922, 3), (54, 10923, 3), (54, 32767, 1), (54, 32767, 2), (54, 128, 256), (54, 128, 255), (54, 32767, 32767), (54, 0, 32767), (54, -32768, -1), (54, -32768, 1), (54, -1, -32768), (54, -16384, 2), (54, -16385, 2), (55, 4681, 0), (55, 4682, 0), (55, 0, 0), (55, -4681, 0), (55, -4682, 0), (56, 4095, 0), (56, 4096, 0), (56, 0, 0), (56, -4096, 0), (56, -4097, 0), (57, 32758, 0), (57, 32759, 0), (58, -32759, 0), (58, -32760, 0), (59, 32467, 0), (59, 32468, 0), (60, -32468, 0), (60, -32469, 0), (61, -32768, 0), (61, -32767, 0), (61, 32767, 0), (61, 0, 0), (62, 1, 0), (62, 1, 15), (62, 1, 16), (62, 32767, 15), (62, 1, 32767), (62, 1, -1), (63, 32767, 0), (63, 32767, 15), (63, 32767, 16), (63, -32768, 15), (63, -32768, -1), (64, 2147483646, 1), (64, 2147483647, 0), (64, 2147483647, 1), (64, 2147483647, 2147483647), (64, 1, 2147483647), (64, -2147483648, -1), (64, -2147483647, -1), (64, -2147483648, -2147483648), (65, -2147483648, 0), (65, -2147483648, 1), (65, -2147483647, 1), (65, 2147483647, 2147483647), (65, 0, 2147483647), (65, 0, -2147483648), (65, -1, -2147483648), (65, 2147483647, -1), (66, 715827882, 3), (66, 715827883, 3), (66, 2147483647, 1), (66, 2147483647, 2), (66, 32768, 65536), (66, 32768, 65535), (66, 2147483647, 2147483647), (66, 0, 2147483647), (66, -2147483648, -1), (66, -2147483648, 1), (66, -1, -2147483648), (66, -1073741824, 2), (66, -1073741825, 2), (67, 306783378, 0), (67, 306783379, 0), (67, 0, 0), (67, -306783378, 0), (67, -306783379, 0), (68, 268435455, 0), (68, 268435456, 0), (68, 0, 0), (68, -268435456, 0), (68, -268435457, 0), (69, 2147483638, 0), (69, 2147483639, 0), (70, -2147483639, 0), (70, -2147483640, 0), (71, 2147483347, 0), (71, 2147483348, 0), (72, -2147483348, 0), (72, -2147483349, 0), (73, -2147483648, 0), (73, -2147483647, 0), (73, 2147483647, 0), (73, 0, 0), (74, 1, 0), (74, 1, 31), (74, 1, 32), (74, 2147483647, 31), (74, 1, 2147483647), (74, 1, -1), (75, 2147483647, 0), (75, 2147483647, 31), (75, 2147483647, 32), (75, -2147483648, 31), (75, -2147483648, -1), (76, 9223372036854775806, 1), (76, 9223372036854775807, 0), (76, 9223372036854775807, 1), (76, 9223372036854775807, 9223372036854775807), (76, 1, 9223372036854775807), (76, -9223372036854775808, -1), (76, -9223372036854775807, -1), (76, -9223372036854775808, -9223372036854775808), (77, -9223372036854775808, 0), (77, -9223372036854775808, 1), (77, -9223372036854775807, 1), (77, 9223372036854775807, 9223372036854775807), (77, 0, 9223372036854775807), (77, 0, -9223372036854775808), (77, -1, -9223372036854775808), (77, 9223372036854775807, -1), (78, 3074457345618258602, 3), (78, 3074457345618258603, 3), (78, 9223372036854775807, 1), (78, 9223372036854775807, 2), (78, 2147483648, 4294967296), (78, 2147483648, 4294967295), (78, 9223372036854775807, 9223372036854775807), (78, 0, 9223372036854775807), (78, -9223372036854775808, -1), (78, -9223372036854775808, 1), (78, -1, -9223372036854775808), (78, -4611686018427387904, 2), (78, -4611686018427387905, 2), (79, 1317624576693539401, 0), (79, 1317624576693539402, 0), (79, 0, 0), (79, -1317624576693539401, 0), (79, -1317624576693539402, 0), (80, 1152921504606846975, 0), (80, 1152921504606846976, 0), (80, 0, 0), (80, -1152921504606846976, 0), (80, -1152921504606846977, 0), (81, 9223372036854775798, 0), (81, 9223372036854775799, 0), (82, -9223372036854775799, 0), (82, -9223372036854775800, 0), (83, 9223372036854775507, 0), (83, 9223372036854775508, 0), (84, -9223372036854775508, 0), (84, -9223372036854775509, 0), (85, -9223372036854775808, 0), (85, -9223372036854775807, 0), (85, 9223372036854775807, 0), (85, 0, 0), (86, 1, 0), (86, 1, 63), (86, 1, 64), (86, 9223372036854775807, 63), (86, 1, 9223372036854775807), (86, 1, -1), (87, 9223372036854775807, 0), (87, 9223372036854775807, 63), (87, 9223372036854775807, 64), (87, -9223372036854775808, 63), (87, -9223372036854775808, -1), (88, 254, 1), (88, 255, 1), (89, 65534, 1), (89, 65535, 1), (90, 4294967294, 1), (90, 4294967295, 1), (91, -2, 1), (91, -1, 1), (92, 126, 1), (92, 127, 1), (92, -128, -1), (93, 32766, 1), (93, 32767, 1), (93, -32768, -1), (94, 2147483646, 1), (94, 2147483647, 1), (94, -2147483648, -1), (95, 9223372036854775806, 1), (95, 9223372036854775807, 1), (95, -9223372036854775808, -1), (96, 1, 1), (96, 0, 1), (97, 1, 1), (97, 0, 1), (98, 1, 1), (98, 0, 1), (99, 1, 1), (99, 0, 1), (100, -127, 1), (100, -128, 1), (100, 127, -1), (101, -32767, 1), (101, -32768, 1), (101, 32767, -1), (102, -2147483647, 1), (102, -2147483648, 1), (102, 2147483647, -1), (103, -9223372036854775807, 1), (103, -9223372036854775808, 1), (103, 9223372036854775807, -1), (104, 127, 2), (104, 128, 2), (105, 32767, 2), (105, 32768, 2), (106, 2147483647, 2), (106, 2147483648, 2), (107, 9223372036854775807, 2), (107, -9223372036854775808, 2), (108, 63, 2), (108, 64, 2), (108, -128, -1), (109, 16383, 2), (109, 16384, 2), (109, -32768, -1), (110, 1073741823, 2), (110, 1073741824, 2), (110, -2147483648, -1), (111, 4611686018427387903, 2), (111, 4611686018427387904, 2), (111, -9223372036854775808, -1)];
+
+const NAMES: [&str; 112] = ["u8_add", "u8_sub", "u8_mul", "u8_mul7", "u8_mul8", "u8_add9", "u8_sub9", "u8_shl", "u8_shr", "u16_add", "u16_sub", "u16_mul", "u16_mul7", "u16_mul8", "u16_add9", "u16_sub9", "u16_add300", "u16_sub300", "u16_shl", "u16_shr", "u32_add", "u32_sub", "u32_mul", "u32_mul7", "u32_mul8", "u32_add9", "u32_sub9", "u32_add300", "u32_sub300", "u32_shl", "u32_shr", "u64_add", "u64_sub", "u64_mul", "u64_mul7", "u64_mul8", "u64_add9", "u64_sub9", "u64_add300", "u64_sub300", "u64_shl", "u64_shr", "i8_add", "i8_sub", "i8_mul", "i8_mul7", "i8_mul8", "i8_add9", "i8_sub9", "i8_neg", "i8_shl", "i8_shr", "i16_add", "i16_sub", "i16_mul", "i16_mul7", "i16_mul8", "i16_add9", "i16_sub9", "i16_add300", "i16_sub300", "i16_neg", "i16_shl", "i16_shr", "i32_add", "i32_sub", "i32_mul", "i32_mul7", "i32_mul8", "i32_add9", "i32_sub9", "i32_add300", "i32_sub300", "i32_neg", "i32_shl", "i32_shr", "i64_add", "i64_sub", "i64_mul", "i64_mul7", "i64_mul8", "i64_add9", "i64_sub9", "i64_add300", "i64_sub300", "i64_neg", "i64_shl", "i64_shr", "u8_may_add", "u16_may_add", "u32_may_add", "u64_may_add", "i8_may_add", "i16_may_add", "i32_may_add", "i64_may_add", "u8_may_sub", "u16_may_sub", "u32_may_sub", "u64_may_sub", "i8_may_sub", "i16_may_sub", "i32_may_sub", "i64_may_sub", "u8_may_mul", "u16_may_mul", "u32_may_mul", "u64_may_mul", "i8_may_mul", "i16_may_mul", "i32_may_mul", "i64_may_mul"];
+
+fn one(k: usize, z: i64) {
+    let (op, a, b) = ROWS[k];
+    let name = NAMES[op as usize];
+    io.print(f"{k}: {name} {a} {b} = ");
+    match run(op, a ^ z, b ^ z) {
+        Option.Some(v) => { io.print(f"{v}\n"); }
+        Option.None => { io.print("none\n"); }
+    }
+}
+
+fn number(i: usize) -> usize {
+    let s = env.arg(i).unwrap();
+    return num.parse_usize(s.as_str()).unwrap();
+}
+
+fn show(b: &[u8]) {
+    let s = string.String.from_utf8(vec.Vec.from_slice(b));
+    match s {
+        Result.Ok(t) => { io.print(t.as_str()); }
+        Result.Err(_) => { io.print("not UTF-8\n"); }
+    }
+}
+
+fn main() -> i32 {
+    if env.count() == 2 {
+        for k in number(1)..CASES {
+            one(k, env.count() as% i64 - 2);
+        }
+        return 0;
+    }
+    let image = io.read_file("/proc/self/exe").unwrap();
+    let mut k: usize = 0;
+    while k < CASES {
+        let args = [f"{k}"];
+        let r = process.run_image("edges", image.as_slice(), &args, ".", true, 0).unwrap();
+        show(r.stdout.as_slice());
+        if r.exit == 0 { break; }
+        let mut end: usize = 0;
+        while end < r.stderr.len() && r.stderr.as_slice()[end] != 10 { end = end + 1; }
+        show(&r.stderr.as_slice()[0..end]);
+        io.print(f" (exit {r.exit})\n");
+        k = next(r.stdout.as_slice());
+    }
+    return 0;
+}
+
+fn next(b: &[u8]) -> usize {
+    let mut start: usize = 0;
+    for i in 0..b.len() {
+        if b[i] == 10 && i + 1 < b.len() { start = i + 1; }
+    }
+    let mut k: usize = 0;
+    let mut i = start;
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        k = k * 10 + (b[i] - 48) as usize;
+        i = i + 1;
+    }
+    return k + 1;
+}

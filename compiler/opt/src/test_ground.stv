@@ -105,14 +105,14 @@ impl clean.BodyPhase<phase.Work> for Edit {
     }
 }
 
-fn loaded(src: &[u8]) -> model.Module {
+pub fn loaded(src: &[u8]) -> model.Module {
     let mut ld = load.load(src);
     debug.assert(ld.ok(), "the module loads");
     canon.canon(&mut ld.m);
     return mem.replace(&mut ld.m, model.Module.new());
 }
 
-fn loads(src: &[u8]) -> bool {
+pub fn loads(src: &[u8]) -> bool {
     let ld = load.load(src);
     if !ld.ok() {
         let why = ld.errs.render(mem.str_bytes("text"));
@@ -121,20 +121,22 @@ fn loads(src: &[u8]) -> bool {
     return ld.ok();
 }
 
-fn same(got: &[u8], want: &[u8]) -> bool {
+pub fn same(got: &[u8], want: &[u8]) -> bool {
     let equal = got.eq(want);
     if !equal { let _ = io.write_all(2, got); }
     return equal;
 }
 
-fn lines(xs: &[&str]) -> vec.Vec<u8> {
+pub fn lines(xs: &[&str]) -> vec.Vec<u8> {
     let mut o = vec.Vec::<u8>.new();
     bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
-    for k in 0..xs.len() {
-        bytes.push_str(&mut o, xs[k]);
-        o.push(10);
-    }
+    put(&mut o, xs);
     return o;
+}
+
+pub fn put(o: &mut vec.Vec<u8>, xs: &[&str]) {
+    let joined = bytes.join_lines(xs);
+    o.extend_from_slice(joined.as_slice());
 }
 
 fn edited(src: &[u8], kind: u8) -> vec.Vec<u8> {

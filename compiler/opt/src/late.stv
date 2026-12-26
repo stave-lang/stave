@@ -1,9 +1,14 @@
 import combine;
+import prove;
 import split;
 import ir.baudit;
+import ir.bfacts;
 import ir.bsummary;
+import ir.generated.ir_text_terminals as ops;
 import ir.known;
 import ir.model;
+import ir.witness;
+import std.thread;
 import std.vec;
 
 pub struct Verdict {
@@ -21,13 +26,94 @@ impl Verdict {
     }
 }
 
-pub fn audit(m: &model.Module, _prove: bool) -> Verdict {
-    let pids = known.panic_ids(&known.Table.new());
-    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
-    return Verdict.{ bad: baudit.unguarded(m, &cl), proofs: vec.Vec::<u32>.new() };
+struct Part {
+    lo: usize,
+    hi: usize,
+    v: Verdict,
 }
 
-pub fn run(m: &mut model.Module, _v: &Verdict) {
+fn audit_part(m: &model.Module, cl: &witness.Claims, prove_too: bool, p: &mut Part) {
+    let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
+    let mut rl = baudit.ReloadInfo.new();
+    for f in p.lo..p.hi {
+        let opens = baudit.has_access(m, f);
+        let traps = prove_too && prove.has_work(m, f);
+        if !opens && !traps { continue; }
+        bo.set(m, f);
+        let mut fx = bfacts.facts(m, &bo.bm, &bo.g, cl, &mut ca);
+        rl.clear();
+        if opens { baudit.audit_body(m, &bo.bm, &bo.g, &mut fx, &mut baudit.accesses_kept(false), &mut p.v.bad, &mut rl); }
+        if traps { let _ = prove.body(m, &bo.bm, &bo.g, &mut fx, &mut rl, &mut p.v.proofs); }
+    }
+}
+
+pub fn audit(m: &model.Module, prove_too: bool) -> Verdict {
+    let pids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+    let cuts = m.fn_runs(m.run_count());
+    let mut parts = vec.Vec::<Part>.with_capacity(cuts.len() - 1);
+    for k in 0..cuts.len() - 1 {
+        parts.push(Part.{ lo: cuts.as_slice()[k], hi: cuts.as_slice()[k + 1], v: Verdict.none() });
+    }
+    thread.par_for_mut(parts.as_mut_slice(), fn(_k: usize, p: &mut Part) {
+        audit_part(m, &cl, prove_too, p);
+    });
+    let mut v = Verdict.none();
+    for k in 0..parts.len() {
+        let p = &parts.as_slice()[k];
+        baudit.append_unguardeds(&mut v.bad, &p.v.bad);
+        v.proofs.extend_from_slice(p.v.proofs.as_slice());
+    }
+    return v;
+}
+
+pub fn drop_checks(m: &mut model.Module, v: &mut Verdict) {
+    let mut left = vec.Vec::<u32>.new();
+    let mut next: usize = 0;
+    let n = v.proofs.len();
+    for f in 0..m.fns() {
+        if next == n { break; }
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bhi = blo + m.fn_blk_n.as_slice()[f] as usize;
+        if blo == bhi { continue; }
+        let end = m.blk_ins_lo.as_slice()[bhi - 1] + m.blk_ins_n.as_slice()[bhi - 1];
+        if v.proofs.as_slice()[next] >= end { continue; }
+        let mut to = m.blk_ins_lo.as_slice()[blo] as usize;
+        for b in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            let start = to;
+            for row in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                let hit = next < n && v.proofs.as_slice()[next] as usize == row;
+                if hit { next = next + 1; }
+                if hit && m.ins_op.as_slice()[row] == ops.IR_T_CHECK_DOT_BOUNDS { continue; }
+                if hit { left.push(to as% u32); }
+                if to != row { combine.move_row(m, to, row); }
+                to = to + 1;
+            }
+            m.blk_ins_lo.as_mut_slice()[b] = start as% u32;
+            m.blk_ins_n.as_mut_slice()[b] = (to - start) as% u32;
+        }
+    }
+    v.proofs = left;
+}
+
+pub fn recheck(m: &mut model.Module, v: &mut Verdict) {
+    drop_checks(m, v);
+    let Verdict.{ bad, proofs: _ } = audit(&*m, false);
+    v.bad = bad;
+}
+
+pub fn run(m: &mut model.Module, v: &Verdict) {
+    let mut w = Verdict.{ bad: baudit.unguardeds_new(), proofs: vec.Vec.from_slice(v.proofs.as_slice()) };
+    drop_checks(m, &mut w);
+    for k in 0..w.proofs.len() {
+        let row = w.proofs.as_slice()[k] as usize;
+        let op = prove.wrapped(m.ins_op.as_slice()[row]);
+        m.ins_op.as_mut_slice()[row] = op;
+        m.ins_site.as_mut_slice()[row] = prove.NONE;
+    }
     split.run(m);
-    combine.run(m);
+    let _ = combine.run(m);
 }

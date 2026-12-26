@@ -1156,6 +1156,7 @@ impl Cg {
 
     pub fn str_sym(&self, s: u32) -> Result<u32, Fault> {
         if (s as usize) >= self.cx.str_sym.len() { return Result.Err(bad("string out of range")); }
+        if self.cx.str_sym[s as usize] == NONE { return Result.Err(bad("string that no live body or data item uses")); }
         return Result.Ok(self.cx.str_sym[s as usize]);
     }
 

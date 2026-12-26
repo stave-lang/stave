@@ -144,15 +144,30 @@ impl Flow {
         return lo <= at && at < lo + self.b_n.as_slice()[l as usize];
     }
 
-    pub fn fill(&mut self, b: &clean.Body) {
+    pub fn froms(&self, b: u32) -> &[u32] from self {
+        return self.g.preds(b as usize);
+    }
+
+    pub fn order(&mut self, b: &clean.Body) {
         self.g.flow_rows(b.g_lo.as_slice(), b.g_n.as_slice(), b.t_blk.as_slice(), &mut self.w);
-        self.g.doms(&mut self.w);
-        self.g.tree(&mut self.w);
-        let nb = b.live.len();
-        col.refill(&mut self.num, nb, NONE);
+        col.refill(&mut self.num, b.live.len(), NONE);
         for k in 0..self.g.rpo.len() {
             self.num.as_mut_slice()[self.g.rpo.as_slice()[k] as usize] = k as% u32;
         }
+        self.steps = self.steps + self.g.rpo.len() as u64;
+    }
+
+    pub fn within(&self, l: u32, k: u32) -> bool {
+        let at = self.b_lo.as_slice()[k as usize];
+        let lo = self.b_lo.as_slice()[l as usize];
+        return lo <= at && at < lo + self.b_n.as_slice()[l as usize];
+    }
+
+    pub fn fill(&mut self, b: &clean.Body) {
+        self.order(b);
+        self.g.doms(&mut self.w);
+        self.g.tree(&mut self.w);
+        let nb = b.live.len();
         self.edges(b);
         self.heads(nb);
         self.bodies(nb);

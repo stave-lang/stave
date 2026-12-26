@@ -1,0 +1,517 @@
+import clean;
+import edits;
+import flow;
+import grow;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Uses {
+    pub want: vec.Vec<bool>,
+    pub blk: vec.Vec<u32>,
+    pub home: vec.Vec<u32>,
+    first: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    row: vec.Vec<u32>,
+    tgt: vec.Vec<u32>,
+    at: vec.Vec<u32>,
+    more: vec.Vec<(u32, u32, u32)>,
+    pairs: vec.Vec<(u32, u32, u32)>,
+    fixes: vec.Vec<(u32, u32, u32)>,
+    edges: vec.Vec<(u32, u32)>,
+    pub steps: u64,
+}
+
+impl Uses {
+    pub fn new() -> Uses {
+        return Uses.{
+            want: vec.Vec::<bool>.new(),
+            blk: vec.Vec::<u32>.new(),
+            home: vec.Vec::<u32>.new(),
+            first: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
+            row: vec.Vec::<u32>.new(),
+            tgt: vec.Vec::<u32>.new(),
+            at: vec.Vec::<u32>.new(),
+            more: vec.Vec::<(u32, u32, u32)>.new(),
+            pairs: vec.Vec::<(u32, u32, u32)>.new(),
+            fixes: vec.Vec::<(u32, u32, u32)>.new(),
+            edges: vec.Vec::<(u32, u32)>.new(),
+            steps: 0,
+        };
+    }
+
+    pub fn homes(&mut self, b: &clean.Body, fl: &flow.Flow) {
+        col.refill(&mut self.blk, b.rk.len(), NONE);
+        col.refill(&mut self.home, b.rk.len(), NONE);
+        let rpo = fl.rpo();
+        for k in 0..rpo.len() {
+            let x = rpo[k];
+            let l = fl.of.as_slice()[x as usize];
+            let plo = b.p_lo.as_slice()[x as usize] as usize;
+            for j in plo..plo + b.p_n.as_slice()[x as usize] as usize {
+                self.set(b.pv.as_slice()[j], x, l);
+            }
+            let lo = b.l_lo.as_slice()[x as usize] as usize;
+            for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+                let i = b.il.as_slice()[j] as usize;
+                self.steps = self.steps + 1;
+                if b.i_live.as_slice()[i] && b.i_res.as_slice()[i] != NONE { self.set(b.i_res.as_slice()[i], x, l); }
+            }
+        }
+    }
+
+    fn set(&mut self, v: u32, x: u32, l: u32) {
+        self.blk.as_mut_slice()[v as usize] = x;
+        self.home.as_mut_slice()[v as usize] = l;
+    }
+
+    pub fn made(&mut self, v: u32, x: u32, l: u32) {
+        if self.blk.len() <= v as usize {
+            self.blk.resize(v as usize + 1, NONE);
+            self.home.resize(v as usize + 1, NONE);
+        }
+        self.set(v, x, l);
+    }
+
+    pub fn varies(&self, fl: &flow.Flow, l: u32, v: u32) -> bool {
+        if v as usize >= self.home.len() { return true; }
+        let h = self.home.as_slice()[v as usize];
+        return h != NONE && fl.within(l, h);
+    }
+
+    pub fn note(&mut self, b: &clean.Body, fl: &flow.Flow, row: u32, x: u32, l: u32) {
+        self.use_at(b, fl, row, NONE, x, l);
+    }
+
+    fn use_at(&mut self, b: &clean.Body, fl: &flow.Flow, row: u32, t: u32, x: u32, l: u32) {
+        self.steps = self.steps + 1;
+        if b.ok.as_slice()[row as usize] != model.O_VALUE { return; }
+        let v = b.oi.as_slice()[row as usize] as usize;
+        let mut h = if v < self.home.len() then self.home.as_slice()[v] else NONE;
+        while h != NONE && (l == NONE || !fl.within(h, l)) {
+            if self.want.as_slice()[h as usize] {
+                self.next.push(self.first.as_slice()[h as usize]);
+                self.first.as_mut_slice()[h as usize] = col.ids(self.row.len());
+                self.row.push(if t == NONE then row else row - b.t_lo.as_slice()[t as usize]);
+                self.tgt.push(t);
+                self.at.push(x);
+            }
+            self.steps = self.steps + 1;
+            h = fl.parent.as_slice()[h as usize];
+        }
+    }
+
+    pub fn args(&mut self, b: &clean.Body, fl: &flow.Flow, t: u32, x: u32, l: u32) {
+        let lo = b.t_lo.as_slice()[t as usize];
+        for j in lo..lo + b.t_n.as_slice()[t as usize] {
+            self.use_at(b, fl, j, t, x, l);
+        }
+    }
+
+    fn row_of(&self, b: &clean.Body, k: u32) -> u32 {
+        let t = self.tgt.as_slice()[k as usize];
+        let row = self.row.as_slice()[k as usize];
+        return if t == NONE then row else b.t_lo.as_slice()[t as usize] + row;
+    }
+
+    pub fn outside(&mut self, b: &clean.Body, fl: &flow.Flow) {
+        col.refill(&mut self.first, fl.loops() as usize, NONE);
+        self.next.clear();
+        self.row.clear();
+        self.tgt.clear();
+        self.at.clear();
+        self.more.clear();
+        let rpo = fl.rpo();
+        for k in 0..rpo.len() {
+            let x = rpo[k];
+            let l = fl.of.as_slice()[x as usize];
+            let lo = b.l_lo.as_slice()[x as usize] as usize;
+            for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+                let i = b.il.as_slice()[j] as usize;
+                if !b.i_live.as_slice()[i] { continue; }
+                let at = b.i_lo.as_slice()[i];
+                for y in at..at + b.i_n.as_slice()[i] {
+                    self.note(b, fl, y, x, l);
+                }
+            }
+            let top = b.top.as_slice()[x as usize];
+            if top != NONE { self.note(b, fl, top, x, l); }
+            let glo = b.g_lo.as_slice()[x as usize] as usize;
+            for g in glo..glo + b.g_n.as_slice()[x as usize] as usize {
+                self.args(b, fl, g as% u32, x, l);
+            }
+        }
+    }
+
+    pub fn edge(&mut self, x: u32, t: u32, from_b: u32) {
+        self.more.push((x, t, from_b));
+    }
+
+    fn door(&mut self, fl: &flow.Flow, l: u32, u: u32) -> u32 {
+        let mut z = u;
+        for _ in 0..CLIMB {
+            let up = fl.idom(z);
+            self.steps = self.steps + 1;
+            if up == NONE || up == z { return NONE; }
+            if fl.inside(l, up) { return z; }
+            z = up;
+        }
+        return NONE;
+    }
+
+    fn param_at(&self, z: u32, v: u32) -> u32 {
+        for j in 0..self.pairs.len() {
+            let (y, u, p) = self.pairs.as_slice()[j];
+            if y == z && u == v { return p; }
+        }
+        return NONE;
+    }
+
+    fn wants(&mut self, fl: &flow.Flow, l: u32, v: u32, u: u32) -> bool {
+        let z = self.door(fl, l, u);
+        if z == NONE { return false; }
+        for j in 0..self.pairs.len() {
+            let (y, w, _) = self.pairs.as_slice()[j];
+            if y == z && w == v { return true; }
+        }
+        self.pairs.push((z, v, NONE));
+        return self.pairs.len() <= MOST;
+    }
+
+    fn ways(&mut self, fl: &flow.Flow, z: u32) -> bool {
+        self.edges.clear();
+        let ps = fl.preds(z);
+        for e in 0..ps.len() {
+            self.edges.push((ps[e], fl.src.as_slice()[ps[e] as usize]));
+        }
+        for e in 0..self.more.len() {
+            let (y, t, from_b) = self.more.as_slice()[e];
+            if y == z { self.edges.push((t, from_b)); }
+        }
+        self.steps = self.steps + (ps.len() + self.more.len()) as u64;
+        return self.edges.len() <= WAYS;
+    }
+
+    fn plan(&mut self, b: &clean.Body, fl: &flow.Flow, l: u32) -> bool {
+        self.pairs.clear();
+        self.fixes.clear();
+        let mut k = self.first.as_slice()[l as usize];
+        while k != NONE {
+            let row = self.row_of(b, k) as usize;
+            let v = b.oi.as_slice()[row];
+            self.steps = self.steps + 1;
+            if b.ok.as_slice()[row] == model.O_VALUE && self.varies(fl, l, v) {
+                let u = self.at.as_slice()[k as usize];
+                if self.fixes.len() >= MOST || !self.wants(fl, l, v, u) { return false; }
+                self.fixes.push((k, v, u));
+            }
+            k = self.next.as_slice()[k as usize];
+        }
+        let mut j: usize = 0;
+        while j < self.pairs.len() {
+            let (z, v, _) = self.pairs.as_slice()[j];
+            if !self.ways(fl, z) { return false; }
+            for e in 0..self.edges.len() {
+                let (_, from_b) = self.edges.as_slice()[e];
+                if !fl.inside(l, from_b) && !self.wants(fl, l, v, from_b) { return false; }
+            }
+            j = j + 1;
+        }
+        return true;
+    }
+
+    pub fn params(&self) -> &[(u32, u32, u32)] from self {
+        return self.pairs.as_slice();
+    }
+
+    pub fn close(&mut self, b: &mut clean.Body, fl: &flow.Flow, l: u32) -> bool {
+        if !self.plan(&*b, fl, l) { return false; }
+        for j in 0..self.pairs.len() {
+            let (z, v, _) = self.pairs.as_slice()[j];
+            let p = b.add_param(z, b.vty(v));
+            self.made(p, z, fl.of.as_slice()[z as usize]);
+            self.pairs.as_mut_slice()[j] = (z, v, p);
+        }
+        for j in 0..self.pairs.len() {
+            let (z, v, _) = self.pairs.as_slice()[j];
+            let _ = self.ways(fl, z);
+            for e in 0..self.edges.len() {
+                let (t, from_b) = self.edges.as_slice()[e];
+                let mut with = v;
+                if !fl.inside(l, from_b) {
+                    let y = self.door(fl, l, from_b);
+                    with = self.param_at(y, v);
+                }
+                b.add_arg(t, model.O_VALUE, with);
+                let row = b.t_lo.as_slice()[t as usize] + b.t_n.as_slice()[t as usize] - 1;
+                self.use_at(&*b, fl, row, t, from_b, fl.of.as_slice()[from_b as usize]);
+            }
+        }
+        for j in 0..self.fixes.len() {
+            let (k, v, u) = self.fixes.as_slice()[j];
+            let z = self.door(fl, l, u);
+            let row = self.row_of(&*b, k);
+            b.oi.as_mut_slice()[row as usize] = self.param_at(z, v);
+        }
+        return true;
+    }
+}
+
+const CLIMB: usize = 100;
+const MOST: usize = 24;
+const WAYS: usize = 64;
+
+pub fn inner(fl: &flow.Flow, leaf: &mut vec.Vec<bool>) {
+    col.refill(leaf, fl.loops() as usize, true);
+    for l in 0..fl.loops() {
+        let p = fl.parent.as_slice()[l as usize];
+        if p != NONE { leaf.as_mut_slice()[p as usize] = false; }
+    }
+}
+
+pub fn weight(b: &clean.Body, cl: &clean.Classes, bs: &[u32]) -> u64 {
+    let mut n: u64 = 0;
+    for k in 0..bs.len() {
+        let lo = b.l_lo.as_slice()[bs[k] as usize] as usize;
+        for j in lo..lo + b.l_n.as_slice()[bs[k] as usize] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if !b.i_live.as_slice()[i] { continue; }
+            let w = cl.w.as_slice()[b.i_op.as_slice()[i] as usize];
+            n = n + (if w == NONE then 1 else w as u64);
+        }
+    }
+    return n;
+}
+
+pub fn way_in(b: &clean.Body, fl: &flow.Flow, l: u32) -> u32 {
+    let p = fl.pre.as_slice()[l as usize];
+    return if p == NONE then NONE else b.g_lo.as_slice()[p as usize];
+}
+
+pub fn sides(b: &clean.Body, fl: &flow.Flow, l: u32, x: u32) -> (u32, u32) {
+    if b.tk.as_slice()[x as usize] != model.TM_CBR { return (NONE, NONE); }
+    let g = b.g_lo.as_slice()[x as usize];
+    let most = fl.num.len();
+    if b.t_blk.as_slice()[g as usize] as usize >= most || b.t_blk.as_slice()[g as usize + 1] as usize >= most { return (NONE, NONE); }
+    let t0 = fl.inside(l, b.t_blk.as_slice()[g as usize]);
+    let t1 = fl.inside(l, b.t_blk.as_slice()[g as usize + 1]);
+    if t0 == t1 { return (NONE, NONE); }
+    return if t0 then (g, g + 1) else (g + 1, g);
+}
+
+pub fn aim(b: &mut clean.Body, t: u32, to: u32) {
+    b.t_blk.as_mut_slice()[t as usize] = to;
+    b.edges_ok = false;
+}
+
+pub fn go(b: &mut clean.Body, x: u32, t: u32) {
+    b.tk.as_mut_slice()[x as usize] = model.TM_BR;
+    b.top.as_mut_slice()[x as usize] = NONE;
+    b.g_lo.as_mut_slice()[x as usize] = t;
+    b.g_n.as_mut_slice()[x as usize] = 1;
+    b.edges_ok = false;
+}
+
+pub fn twin_exits(b: &clean.Body, fl: &flow.Flow, map: &grow.CopyMap, us: &mut Uses, l: u32) {
+    let es = fl.exits(l);
+    for e in 0..es.len() {
+        let from_b = fl.src.as_slice()[es[e] as usize];
+        if b.g_n.as_slice()[from_b as usize] > 1 { us.edge(b.t_blk.as_slice()[es[e] as usize], twin_edge(b, map, from_b, es[e]), from_b); }
+    }
+}
+
+pub fn twin_edge(b: &clean.Body, map: &grow.CopyMap, x: u32, t: u32) -> u32 {
+    let c = map.block(x);
+    return b.g_lo.as_slice()[c as usize] + (t - b.g_lo.as_slice()[x as usize]);
+}
+
+pub struct Moves {
+    pub level: vec.Vec<u32>,
+    pub home: vec.Vec<u32>,
+    pub def: vec.Vec<u32>,
+    gone: vec.Vec<bool>,
+    to: vec.Vec<u32>,
+    pub into: vec.Vec<u32>,
+    pub busy: vec.Vec<u32>,
+    first: vec.Vec<u32>,
+    last: vec.Vec<u32>,
+    pub next: vec.Vec<u32>,
+    pub row: vec.Vec<u32>,
+    list: vec.Vec<u32>,
+    seen: vec.Vec<u32>,
+    pub steps: u64,
+}
+
+impl Moves {
+    pub fn new() -> Moves {
+        return Moves.{
+            level: vec.Vec::<u32>.new(),
+            home: vec.Vec::<u32>.new(),
+            def: vec.Vec::<u32>.new(),
+            gone: vec.Vec::<bool>.new(),
+            to: vec.Vec::<u32>.new(),
+            into: vec.Vec::<u32>.new(),
+            busy: vec.Vec::<u32>.new(),
+            first: vec.Vec::<u32>.new(),
+            last: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
+            row: vec.Vec::<u32>.new(),
+            list: vec.Vec::<u32>.new(),
+            seen: vec.Vec::<u32>.new(),
+            steps: 0,
+        };
+    }
+
+    pub fn begin(&mut self, b: &clean.Body, fl: &flow.Flow) {
+        col.refill(&mut self.level, b.rk.len(), NONE);
+        col.refill(&mut self.def, b.rk.len(), NONE);
+        col.refill(&mut self.gone, b.i_op.len(), false);
+        col.refill(&mut self.to, b.i_op.len(), NONE);
+        col.refill(&mut self.first, b.live.len(), NONE);
+        col.refill(&mut self.last, b.live.len(), NONE);
+        col.refill(&mut self.busy, fl.loops() as usize, 0u32);
+        col.refill(&mut self.seen, b.rk.len(), NONE);
+        self.next.clear();
+        self.row.clear();
+        self.into.clear();
+        self.into.extend_from_slice(fl.pre.as_slice());
+        self.steps = 0;
+        let rpo = fl.rpo();
+        for k in 0..rpo.len() {
+            let x = rpo[k] as usize;
+            let l = fl.of.as_slice()[x];
+            let plo = b.p_lo.as_slice()[x] as usize;
+            for j in plo..plo + b.p_n.as_slice()[x] as usize {
+                self.level.as_mut_slice()[b.pv.as_slice()[j] as usize] = l;
+                if l != NONE { self.more_busy(l); }
+            }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            for j in lo..lo + b.l_n.as_slice()[x] as usize {
+                let i = b.il.as_slice()[j];
+                if !b.i_live.as_slice()[i as usize] { continue; }
+                self.steps = self.steps + 1;
+                let r = b.i_res.as_slice()[i as usize];
+                if r != NONE {
+                    self.level.as_mut_slice()[r as usize] = l;
+                    self.def.as_mut_slice()[r as usize] = i;
+                }
+                if l == NONE { continue; }
+                let at = b.i_lo.as_slice()[i as usize] as usize;
+                for y in at..at + b.i_n.as_slice()[i as usize] as usize {
+                    if b.ok.as_slice()[y] != model.O_VALUE { continue; }
+                    let v = b.oi.as_slice()[y] as usize;
+                    let h = self.level.as_slice()[v];
+                    if self.seen.as_slice()[v] == l || (h != NONE && fl.within(l, h)) { continue; }
+                    self.seen.as_mut_slice()[v] = l;
+                    self.more_busy(l);
+                }
+            }
+        }
+        self.home.clear();
+        self.home.extend_from_slice(self.level.as_slice());
+    }
+
+    pub fn is_gone(&self, i: u32) -> bool {
+        return edits.is_flag(self.gone.as_slice(), i);
+    }
+
+    pub fn moved_to(&self, i: u32) -> u32 {
+        return if (i as usize) < self.to.len() then self.to.as_slice()[i as usize] else NONE;
+    }
+
+    pub fn first_at(&self, x: u32) -> u32 {
+        return if (x as usize) < self.first.len() then self.first.as_slice()[x as usize] else NONE;
+    }
+
+    pub fn more_busy(&mut self, l: u32) {
+        self.busy.as_mut_slice()[l as usize] += 1;
+    }
+
+    pub fn set_level(&mut self, v: u32, l: u32) {
+        self.level.as_mut_slice()[v as usize] = l;
+    }
+
+    pub fn put_into(&mut self, l: u32, x: u32) {
+        self.into.as_mut_slice()[l as usize] = x;
+    }
+
+    pub fn fresh(&mut self, v: u32, l: u32, i: u32) {
+        if self.level.len() <= v as usize {
+            self.level.resize(v as usize + 1, NONE);
+            self.home.resize(v as usize + 1, NONE);
+            self.def.resize(v as usize + 1, NONE);
+        }
+        self.level.as_mut_slice()[v as usize] = l;
+        self.home.as_mut_slice()[v as usize] = l;
+        self.def.as_mut_slice()[v as usize] = i;
+    }
+
+    pub fn append(&mut self, x: u32, i: u32) {
+        while self.first.len() <= x as usize {
+            self.first.push(NONE);
+            self.last.push(NONE);
+        }
+        while self.gone.len() <= i as usize {
+            self.gone.push(false);
+            self.to.push(NONE);
+        }
+        let k = col.ids(self.row.len());
+        self.row.push(i);
+        self.next.push(NONE);
+        let last = self.last.as_slice()[x as usize];
+        if last == NONE { self.first.as_mut_slice()[x as usize] = k; } else { self.next.as_mut_slice()[last as usize] = k; }
+        self.last.as_mut_slice()[x as usize] = k;
+        self.to.as_mut_slice()[i as usize] = x;
+    }
+
+    pub fn shift(&mut self, b: &clean.Body, i: u32, x: u32, l: u32) {
+        let was = self.moved_to(i);
+        if was != NONE { self.unlink(was, i); }
+        self.append(x, i);
+        self.gone.as_mut_slice()[i as usize] = true;
+        let r = b.i_res.as_slice()[i as usize];
+        if r != NONE { self.home.as_mut_slice()[r as usize] = l; }
+    }
+
+    fn unlink(&mut self, x: u32, i: u32) {
+        let mut prev = NONE;
+        let mut k = self.first.as_slice()[x as usize];
+        while k != NONE && self.row.as_slice()[k as usize] != i {
+            prev = k;
+            k = self.next.as_slice()[k as usize];
+        }
+        if k == NONE { return; }
+        let after = self.next.as_slice()[k as usize];
+        if prev == NONE { self.first.as_mut_slice()[x as usize] = after; } else { self.next.as_mut_slice()[prev as usize] = after; }
+        if self.last.as_slice()[x as usize] == k { self.last.as_mut_slice()[x as usize] = prev; }
+    }
+
+    pub fn finish(&mut self, b: &mut clean.Body) {
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let mut k = self.first_at(x as% u32);
+            let mut out = k != NONE;
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let hi = lo + b.l_n.as_slice()[x] as usize;
+            for j in lo..hi {
+                if self.is_gone(b.il.as_slice()[j]) { out = true; }
+            }
+            if !out { continue; }
+            self.list.clear();
+            self.steps = self.steps + (hi - lo) as u64;
+            for j in lo..hi {
+                let i = b.il.as_slice()[j];
+                if !self.is_gone(i) { self.list.push(i); }
+            }
+            while k != NONE {
+                self.list.push(self.row.as_slice()[k as usize]);
+                k = self.next.as_slice()[k as usize];
+            }
+            b.set_code(x as% u32, self.list.as_slice());
+        }
+    }
+}
