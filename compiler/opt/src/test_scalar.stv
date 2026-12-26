@@ -922,44 +922,32 @@ test fn the_text_of_a_body_does_not_depend_on_the_numbers_of_its_constants() {
 fn ladder_text(rungs: u32) -> vec.Vec<u8> {
     let mut o = vec.Vec::<u8>.new();
     bytes.push_str(&mut o, HEAD);
-    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @0 m.lad(t0) -> t0 {\nb0(%0: t0):\n  br b1(1, 0)\n");
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @1 m.side(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 3\n  %2 = add.wrap t0 %1 1\n  ret %2\n}\n");
+    bytes.push_str(&mut o, "fn @0 m.lad(t0) -> t0 {\nb0(%0: t0):\n  br b1(%0)\nb1(%1: t0):\n  %2 = gt t1 %1 1000\n  cbr %2 b2() b3(1, %1)\nb2():\n  %3 = sub.wrap t0 %1 1\n  br b1(%3)\n");
     for k in 0..rungs {
-        let h = k * 4 + 1;
+        let h = 3 + k * 3;
         let t = h + 1;
-        let a = h + 2;
-        let e = h + 3;
-        let n = h + 4;
-        let v = k * 7 + 1;
+        let e = h + 2;
+        let n = h + 3;
+        let v = 4 + k * 5;
         bytes.push_str(&mut o, "b");
         bytes.push_u32(&mut o, h);
         bytes.push_str(&mut o, "(%");
         bytes.push_u32(&mut o, v);
-        bytes.push_str(&mut o, ": t1, %");
+        bytes.push_str(&mut o, ": t0, %");
         bytes.push_u32(&mut o, v + 1);
-        bytes.push_str(&mut o, ": t0):\n  cbr %");
-        bytes.push_u32(&mut o, v);
-        bytes.push_str(&mut o, " b");
-        bytes.push_u32(&mut o, t);
-        bytes.push_str(&mut o, "() b");
-        bytes.push_u32(&mut o, n);
-        bytes.push_str(&mut o, "(%");
-        bytes.push_u32(&mut o, v);
-        bytes.push_str(&mut o, ", %");
-        bytes.push_u32(&mut o, v + 1);
-        bytes.push_str(&mut o, ")\nb");
-        bytes.push_u32(&mut o, t);
-        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_str(&mut o, ": t0):\n  %");
         bytes.push_u32(&mut o, v + 2);
-        bytes.push_str(&mut o, " = eq t1 %0 ");
-        bytes.push_u32(&mut o, k);
-        bytes.push_str(&mut o, "\n  cbr %");
+        bytes.push_str(&mut o, " = eq t1 %");
+        bytes.push_u32(&mut o, v);
+        bytes.push_str(&mut o, " 1\n  cbr %");
         bytes.push_u32(&mut o, v + 2);
         bytes.push_str(&mut o, " b");
-        bytes.push_u32(&mut o, a);
+        bytes.push_u32(&mut o, t);
         bytes.push_str(&mut o, "() b");
         bytes.push_u32(&mut o, e);
         bytes.push_str(&mut o, "()\nb");
-        bytes.push_u32(&mut o, a);
+        bytes.push_u32(&mut o, t);
         bytes.push_str(&mut o, "():\n  %");
         bytes.push_u32(&mut o, v + 3);
         bytes.push_str(&mut o, " = add.wrap t0 %");
@@ -968,52 +956,98 @@ fn ladder_text(rungs: u32) -> vec.Vec<u8> {
         bytes.push_u32(&mut o, k);
         bytes.push_str(&mut o, "\n  br b");
         bytes.push_u32(&mut o, n);
-        bytes.push_str(&mut o, "(0, %");
+        bytes.push_str(&mut o, "(1, %");
         bytes.push_u32(&mut o, v + 3);
         bytes.push_str(&mut o, ")\nb");
         bytes.push_u32(&mut o, e);
         bytes.push_str(&mut o, "():\n  %");
         bytes.push_u32(&mut o, v + 4);
-        bytes.push_str(&mut o, " = eq t1 %0 ");
-        bytes.push_u32(&mut o, 1000 + k);
-        bytes.push_str(&mut o, "\n  %");
-        bytes.push_u32(&mut o, v + 5);
-        bytes.push_str(&mut o, " = gt t1 %");
+        bytes.push_str(&mut o, " = call t0 @1 %");
         bytes.push_u32(&mut o, v + 1);
-        bytes.push_str(&mut o, " ");
-        bytes.push_u32(&mut o, k);
-        bytes.push_str(&mut o, "\n  %");
-        bytes.push_u32(&mut o, v + 6);
-        bytes.push_str(&mut o, " = select t1 %");
-        bytes.push_u32(&mut o, v + 4);
-        bytes.push_str(&mut o, " %");
-        bytes.push_u32(&mut o, v + 5);
-        bytes.push_str(&mut o, " %");
-        bytes.push_u32(&mut o, v);
         bytes.push_str(&mut o, "\n  br b");
         bytes.push_u32(&mut o, n);
         bytes.push_str(&mut o, "(%");
-        bytes.push_u32(&mut o, v + 6);
+        bytes.push_u32(&mut o, v + 4);
         bytes.push_str(&mut o, ", %");
         bytes.push_u32(&mut o, v + 1);
         bytes.push_str(&mut o, ")\n");
     }
-    let end_b = rungs * 4 + 1;
-    let end_v = rungs * 7 + 1;
+    let jb = 3 + rungs * 3;
+    let jv = 4 + rungs * 5;
     bytes.push_str(&mut o, "b");
-    bytes.push_u32(&mut o, end_b);
+    bytes.push_u32(&mut o, jb);
     bytes.push_str(&mut o, "(%");
-    bytes.push_u32(&mut o, end_v);
-    bytes.push_str(&mut o, ": t1, %");
-    bytes.push_u32(&mut o, end_v + 1);
-    bytes.push_str(&mut o, ": t0):\n  ret %");
-    bytes.push_u32(&mut o, end_v + 1);
+    bytes.push_u32(&mut o, jv);
+    bytes.push_str(&mut o, ": t0, %");
+    bytes.push_u32(&mut o, jv + 1);
+    bytes.push_str(&mut o, ": t0):\n  %");
+    bytes.push_u32(&mut o, jv + 2);
+    bytes.push_str(&mut o, " = sub.wrap t0 %0 %0\n  %");
+    bytes.push_u32(&mut o, jv + 3);
+    bytes.push_str(&mut o, " = eq t1 %");
+    bytes.push_u32(&mut o, jv + 2);
+    bytes.push_str(&mut o, " 0\n  br b");
+    bytes.push_u32(&mut o, jb + 1);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, jv + 1);
+    bytes.push_str(&mut o, ")\n");
+    let zvar = jv + 3;
+    for k in 0..rungs {
+        let h = jb + 1 + k * 2;
+        let e = h + 1;
+        let n = h + 2;
+        let sv = jv + 4 + k * 2;
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, h);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, sv);
+        bytes.push_str(&mut o, ": t0):\n  cbr %");
+        bytes.push_u32(&mut o, zvar);
+        bytes.push_str(&mut o, " b");
+        bytes.push_u32(&mut o, n);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, sv);
+        bytes.push_str(&mut o, ") b");
+        bytes.push_u32(&mut o, e);
+        bytes.push_str(&mut o, "()\nb");
+        bytes.push_u32(&mut o, e);
+        bytes.push_str(&mut o, "():\n  %");
+        bytes.push_u32(&mut o, sv + 1);
+        bytes.push_str(&mut o, " = call t0 @1 %");
+        bytes.push_u32(&mut o, sv);
+        bytes.push_str(&mut o, "\n  br b");
+        bytes.push_u32(&mut o, n);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, sv + 1);
+        bytes.push_str(&mut o, ")\n");
+    }
+    let fb = jb + 1 + rungs * 2;
+    let fv = jv + 4 + rungs * 2;
+    bytes.push_str(&mut o, "b");
+    bytes.push_u32(&mut o, fb);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, fv);
+    bytes.push_str(&mut o, ": t0):\n");
+    let mut acc = jv + 1;
+    for k in 0..rungs {
+        let nv = fv + 1 + k;
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, nv);
+        bytes.push_str(&mut o, " = add.wrap t0 %");
+        bytes.push_u32(&mut o, acc);
+        bytes.push_str(&mut o, " %");
+        bytes.push_u32(&mut o, fv);
+        bytes.push_str(&mut o, "\n");
+        acc = nv;
+    }
+    bytes.push_str(&mut o, "  ret %");
+    bytes.push_u32(&mut o, acc);
     bytes.push_str(&mut o, "\n}\n");
     return o;
 }
 
-test fn cleaning_a_long_if_ladder_is_linear() {
-    let src = ladder_text(1000);
+fn time_ladder(rungs: u32) -> (u64, u32, vec.Vec<u8>) {
+    let src = ladder_text(rungs);
     let mut ld = load.load(src.as_slice());
     if !ld.ok() {
         let why = ld.errs.render(mem.str_bytes("ladder"));
@@ -1022,13 +1056,22 @@ test fn cleaning_a_long_if_ladder_is_linear() {
     debug.assert(ld.ok(), "ladder loads");
     let t0 = time.now_ns();
     canon.canon(&mut ld.m);
-    let lim = limits(1);
-    fused.run(&mut ld.m, &lim);
+    let rounds = clean.run(&mut ld.m);
     let ms = (time.now_ns() - t0) / 1_000_000;
     let out = print.print(&ld.m);
     debug.assert(load.load(out.as_slice()).ok(), "optimized ladder loads");
-    debug.assert(bytes.find_bytes(out.as_slice(), mem.str_bytes("999 0")) < out.len(), "last rung folds to select 999 0");
-    debug.assert(ms < 1000, f"ladder took {ms} ms");
+    return (ms, rounds, out);
+}
+
+test fn cleaning_a_long_if_ladder_is_linear() {
+    let (ms_small, _, _) = time_ladder(300);
+    let (ms_big, rounds_big, out) = time_ladder(2400);
+    let at_lad = bytes.find_bytes(out.as_slice(), mem.str_bytes("fn @0 "));
+    debug.assert(at_lad < out.len(), "m.lad present");
+    debug.assert(rounds_big >= 2400, f"expected >= 2400 rounds, got {rounds_big}");
+    debug.assert(count(&out.as_slice()[at_lad..out.len()], "call ") == 0, "all cascade and chain calls removed");
+    debug.assert(ms_big < 1000, f"ladder 2400 took {ms_big} ms (300 took {ms_small} ms)");
+    debug.assert(ms_big < 400 || ms_big <= ms_small * 20, f"ladder grew superlinearly: 300={ms_small} ms, 2400={ms_big} ms");
 }
 
 fn dead_padding_text(dead_blocks: u32, edges: u32) -> vec.Vec<u8> {
@@ -1079,7 +1122,7 @@ fn dead_padding_text(dead_blocks: u32, edges: u32) -> vec.Vec<u8> {
         bytes.push_str(&mut o, "():\n  br b");
         bytes.push_u32(&mut o, test_b);
         bytes.push_str(&mut o, "(");
-        bytes.push_u32(&mut o, k % 3);
+        bytes.push_u32(&mut o, k % 40);
         bytes.push_str(&mut o, ")\n");
     }
     bytes.push_str(&mut o, "b");
@@ -1088,29 +1131,38 @@ fn dead_padding_text(dead_blocks: u32, edges: u32) -> vec.Vec<u8> {
     bytes.push_u32(&mut o, nv);
     bytes.push_str(&mut o, ": t0):\n  switch %");
     bytes.push_u32(&mut o, nv);
-    bytes.push_str(&mut o, " 0:b");
-    bytes.push_u32(&mut o, test_b + 1);
-    bytes.push_str(&mut o, "() 1:b");
-    bytes.push_u32(&mut o, test_b + 2);
-    bytes.push_str(&mut o, "() _:b");
-    bytes.push_u32(&mut o, test_b + 3);
-    bytes.push_str(&mut o, "()\nb");
-    bytes.push_u32(&mut o, test_b + 1);
-    bytes.push_str(&mut o, "():\n  ret 10\nb");
-    bytes.push_u32(&mut o, test_b + 2);
-    bytes.push_str(&mut o, "():\n  ret 20\nb");
-    bytes.push_u32(&mut o, test_b + 3);
-    bytes.push_str(&mut o, "():\n  ret 30\n}\n");
+    for c in 0..40u32 {
+        bytes.push_str(&mut o, " ");
+        bytes.push_u32(&mut o, c);
+        bytes.push_str(&mut o, ":b");
+        bytes.push_u32(&mut o, test_b + 1 + c);
+        bytes.push_str(&mut o, "()");
+    }
+    bytes.push_str(&mut o, " _:b");
+    bytes.push_u32(&mut o, test_b + 41);
+    bytes.push_str(&mut o, "()\n");
+    for c in 0..41u32 {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, test_b + 1 + c);
+        bytes.push_str(&mut o, "():\n  ret ");
+        bytes.push_u32(&mut o, (c + 1) * 10);
+        bytes.push_str(&mut o, "\n");
+    }
+    bytes.push_str(&mut o, "}\n");
     return o;
 }
 
 test fn threading_work_limit_does_not_count_dead_rows() {
-    let a = after(dead_padding_text(600, 64).as_slice(), 1);
-    let b = after(dead_padding_text(0, 64).as_slice(), 1);
+    let a = after(dead_padding_text(1200, 120).as_slice(), 1);
+    let b = after(dead_padding_text(0, 120).as_slice(), 1);
     let at_a = bytes.find_bytes(a.as_slice(), mem.str_bytes("fn @0 "));
     let at_b = bytes.find_bytes(b.as_slice(), mem.str_bytes("fn @0 "));
     debug.assert(at_a < a.len() && at_b < b.len(), "fn present");
-    debug.assert((&a.as_slice()[at_a..a.len()]).eq(&b.as_slice()[at_b..b.len()]), "dead rows never shift the threading stop point");
+    let body_a = &a.as_slice()[at_a..a.len()];
+    let body_b = &b.as_slice()[at_b..b.len()];
+    debug.assert(body_a.eq(body_b), "dead rows never shift the threading stop point");
+    debug.assert(count(body_b, "switch %") >= 2, "threading stopped before finishing the join");
+    debug.assert(count(body_b, "br b") < 121, "threading ran on part of the join");
 }
 
 fn cleaned_text(src: &[u8]) -> vec.Vec<u8> {
