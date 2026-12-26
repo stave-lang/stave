@@ -102,10 +102,9 @@ program that does not run it.
 - A call that cannot run still counts. Each of these is E1401, `noisy` being a fn that prints:
   `fn f(n: u32) -> u32 without(io) { return n; noisy(); }`; the same after a call to a `-> never`
   fn, after `break` in a loop, and `if false { noisy(); }`. Delete the dead call.
-- A must-consume value (E1104) that a trait method taking `&self` or `&mut self` drops is not seen
-  when the method is called through a bound: with `impl<T> Reset for Bag<T>` whose `reset(&mut self)`
-  clears a `vec.Vec<T>`, `fn f<R: Reset>(r: &mut R) { r.reset(); }` accepts a `Bag<Launch>`. A direct
-  call `bag.reset()` is checked.
+- What a call through a bound does to a must-consume value (E1104) is known only where a call fixes
+  the types: `fn f<S: Sink<Launch>>(s: &S, l: Launch) { s.put(l); }` is accepted while no call of `f`
+  gives it an `S` whose `put` drops its argument. That call is the error.
 
 ## 2. Valid programs the checker rejects
 
@@ -129,8 +128,16 @@ program that does not run it.
 - Whether a local may hold a must-consume value (E1104) is judged for the whole local, not per
   field or element: with `a` an array of two `Option.None`, the second of `a[0] = Option.Some(l);
   a[1] = Option.Some(m);` is E1104. Build the array whole, or use `mem.replace`.
-- In an enum with 64 or more variants, those from the 64th on count as one for E1104: a `_` arm
-  after arms that consume each of them still counts as holding one. Name the other variants.
+- `map.BTreeMap.insert` and `remove` are E1104 when the value type is must-consume: the map drops
+  empty tree nodes, and a node counts as holding values. Use a `map.HashMap`, or key the values
+  into a `vec.Vec<Option<T>>`.
+- An operand made in place counts as a must-consume value of its own (E1104): `j == J.Done` for a
+  must-consume enum `J` drops the `J.Done`, and `H.id` of `const H: Lin` drops a copy of `H`. Use a
+  `match`, and a const for the field.
+- Two match arms that test the same number, string, or named constant are not tied together for
+  E1104: after `(Option.Some(l), 0) => ..`, the `_` of `(_, 0) => ..` still counts as holding a
+  value, though only `Option.None` can reach it. Write `Option.None` there. `true` and `false` are
+  tied.
 - A `vec.Vec` of a must-consume type is E1104 at the end of its scope also when it is empty. Pop
   every element, then `mem.forget` the empty `Vec` (its buffer leaks). A `vec.Vec<gpu.Launch>` is a
   view, which `mem.forget` refuses (E0412): keep launches in locals, a struct, or an array.

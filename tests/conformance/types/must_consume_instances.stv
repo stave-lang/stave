@@ -1,0 +1,288 @@
+//~ CHECK-ONLY
+import std.io;
+import std.mem;
+import std.vec;
+
+struct Lin {
+    id: u32,
+}
+
+impl MustConsume for Lin {}
+
+impl Lin {
+    pub fn end(self) {
+        let n = self.id;
+        io.print(f"end {n}\n");
+    }
+}
+
+fn mk(n: u32) -> Lin {
+    return Lin.{ id: n };
+}
+
+fn low(n: u32) -> Result<u32, u32> {
+    if n == 0 { return Result.Err(1); }
+    return Result.Ok(n);
+}
+
+struct Cover<T> {
+    x: T,
+}
+
+struct Pair {
+    a: Lin,
+    b: Lin,
+}
+
+enum J {
+    Idle,
+    Busy(u32),
+}
+
+impl MustConsume for J {}
+
+impl J {
+    fn end(self) {}
+
+    fn kick(&mut self) {
+        mem.replace(self, J.Busy(5)).end();
+    }
+}
+
+fn known_variant_after_mut(j0: J) {
+    let mut j = j0;
+    let J.Idle = j else {
+        j.end();
+        return;
+    };
+    j.kick();
+    let J.Busy(n) = j else {
+        j.end();
+        return;
+    };
+    io.print(f"{n}\n");
+} //~ ERROR E1104
+
+struct One<T> {
+    x: T,
+}
+
+impl MustConsume for One<u32> {}
+
+impl One<u32> {
+    fn end(self) {}
+}
+
+fn keep_one<T>(w: One<T>) {}
+
+fn keep_ones<T>(w: vec.Vec<One<T>>) {}
+
+fn make_one<T>(x: T) {
+    let _w = One::<T>.{ x: x };
+}
+
+fn impl_for_one_instance() {
+    keep_one(One::<u32>.{ x: 1u32 }); //~ ERROR E1104
+    keep_one(One::<u64>.{ x: 1u64 });
+    make_one(1u32); //~ ERROR E1104
+    make_one(1u64);
+    let mut v = vec.Vec::<One<u32>>.new();
+    v.push(One::<u32>.{ x: 1u32 });
+    keep_ones(v); //~ ERROR E1104
+}
+
+trait Fin {
+    fn fin(self);
+}
+
+impl<T> Fin for T {
+    fn fin(self) {}
+}
+
+fn run_fin<X: Fin>(x: X) {
+    x.fin();
+}
+
+fn blanket_self() {
+    run_fin(mk(1)); //~ ERROR E1104
+    Fin.fin(mk(1)); //~ ERROR E1104
+    run_fin(1u32);
+}
+
+trait Stop {
+    fn stop(self);
+}
+
+struct Holder<T> {
+    x: T,
+}
+
+impl<T> MustConsume for Holder<T> {}
+
+impl<T> Stop for Holder<T> {
+    fn stop(self) {}
+}
+
+fn run_stop<X: Stop>(x: X) {
+    x.stop();
+}
+
+fn parts_of_own_self() {
+    run_stop(Holder::<Lin>.{ x: mk(1) }); //~ ERROR E1104
+    run_stop(Holder::<u32>.{ x: 1u32 });
+}
+
+trait Go {
+    fn go(x: Self);
+}
+
+impl<T> Go for Cover<T> {
+    fn go(x: Cover<T>) {}
+}
+
+fn run_go<X: Go>(x: X) {
+    X.go(x);
+}
+
+fn without_receiver() {
+    run_go(Cover::<Lin>.{ x: mk(1) }); //~ ERROR E1104
+    Go.go(Cover::<Lin>.{ x: mk(1) }); //~ ERROR E1104
+    run_go(Cover::<u32>.{ x: 1u32 });
+}
+
+trait Reset {
+    fn reset(&mut self);
+}
+
+struct Bag<T> {
+    v: vec.Vec<T>,
+}
+
+impl<T> Reset for Bag<T> {
+    fn reset(&mut self) {
+        self.v.clear();
+    }
+}
+
+fn through_mut_self(b: &mut Bag<Lin>, c: &mut Bag<u32>) {
+    Reset.reset(b); //~ ERROR E1104
+    Reset.reset(c);
+}
+
+trait Sink<T> {
+    fn put(&self, x: T);
+}
+
+struct Null<T> {
+    n: *mut T,
+}
+
+impl<T> Sink<T> for Null<T> {
+    fn put(&self, x: T) {}
+}
+
+fn put_one<S: Sink<Lin>>(s: &S) {
+    s.put(mk(1));
+}
+
+fn through_ref_self(s: &Null<Lin>) {
+    put_one(s); //~ ERROR E1104
+}
+
+fn unpicked(c: bool) {
+    c.select(mk(1), mk(2)).end(); //~ ERROR E1104
+    let Pair.{ a, b } = c.select(Pair.{ a: mk(1), b: mk(2) }, Pair.{ a: mk(3), b: mk(4) }); //~ ERROR E1104
+    a.end();
+    b.end();
+}
+
+struct Eats<A> {
+    a: *mut A,
+}
+
+impl<T: Fin> Drop for Eats<T> {
+    fn drop(&mut self) {
+        unsafe("one value at a") { self.a.read().fin(); }
+    }
+}
+
+fn drop_impl_calls_self(p: *mut Cover<Lin>) {
+    let _e = Eats::<Cover<Lin>>.{ a: p };
+} //~ ERROR E1104
+
+struct Takes<A> {
+    a: *mut A,
+}
+
+impl<T> Drop for Takes<Option<T>> {
+    fn drop(&mut self) {
+        let _x = unsafe("one value at a") self.a.read();
+    }
+}
+
+fn drop_impl_for_one_head(p: *mut Option<Lin>) {
+    let _t = Takes::<Option<Lin>>.{ a: p };
+} //~ ERROR E1104
+
+fn never_returns(c: bool) -> never {
+    let _ = mk(1); //~ ERROR E1104
+    let _ = if c then mk(2) else mk(3); //~ ERROR E1104
+    loop {}
+}
+
+struct Steps {
+    n: u32,
+}
+
+impl Steps {
+    fn next(&mut self) -> Option<(u32, Lin)> {
+        return Option.None;
+    }
+}
+
+fn never_leaves_the_body() -> never {
+    for (n, _) in Steps.{ n: 3 } { //~ ERROR E1104
+        loop {}
+    }
+    loop {}
+}
+
+fn two(l: Lin, n: u32) {
+    l.end();
+}
+
+fn at_the_question_mark(k: u32) -> Result<(), u32> {
+    let l = mk(1);
+    two(
+        l,
+        low(k)?, //~ ERROR E1104
+    );
+    return Result.Ok(());
+}
+
+fn every_return(n: u32) -> u32 {
+    let l = mk(1);
+    if n == 1 { return 1; } //~ ERROR E1104
+    if n == 2 { return 2; } //~ ERROR E1104
+    l.end();
+    return 0;
+}
+
+fn told_once<T>(x: T) {
+    let _l = mk(1);
+} //~ ERROR E1104
+
+fn calls_told() {
+    told_once(1u32);
+    told_once(1u64);
+}
+
+fn wild_after_wild(p: (Option<Lin>, Option<Lin>)) {
+    match p {
+        (Option.Some(x), _) => { x.end(); } //~ ERROR E1104
+        (Option.None, Option.Some(y)) => { y.end(); }
+        _ => {}
+    }
+}
+
+fn main() {}

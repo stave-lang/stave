@@ -487,8 +487,14 @@ impl mb.Builder {
             // the item `next` returned, a value of its own taken out of its `Option`
             let item = self.fw(top, W_ITEM);
             let it = self.own_item(x, m, top, item, n, true);
+            if self.may_hold(x, item) { self.diag.it_local.push(self.fw(top, W_EL)); }
             self.value(mb.V_PLACE, it, 0, 0, item);
             self.bind_top(x, m, pat, iter, false, false);
+            if self.open() && self.may_hold(x, item) && !self.needs_drop(x, item) && !self.pattern_moves(x, pat) {
+                self.note_whole(x, it, item, n, pat);
+                self.pending(mir.O_COPY, it, 0, 0, item, n);
+                self.use_stmt(mir.K_READ, n);
+            }
         }
     }
 

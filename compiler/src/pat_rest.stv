@@ -1,0 +1,308 @@
+import ast;
+import bkinds;
+import consteval;
+import decls;
+import generated.terminals;
+import intern;
+import layout;
+import lex;
+import mir_ext;
+import pat_shape;
+import tc_traits;
+import ir.types;
+import ir.umap;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+pub const WILD: u32 = idx.NONE;
+const NAMED: u32 = 0xffff_fffe;
+
+const H_ANY: u8 = 0;
+const H_PARTS: u8 = 1;
+const H_VARIANT: u8 = 2;
+const H_BOOL: u8 = 3;
+const H_TEST: u8 = 4;
+const H_LENT: u8 = 5;
+
+const ALL: u64 = 0xffff_ffff_ffff_ffff;
+
+const MAX_WORK: usize = 200_000;
+
+pub view struct In {
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub mate: &[u32],
+    pub nm: &intern.Interned,
+    pub uses: &consteval.Uses,
+    pub ds: &decls.Decls,
+    pub tab: &types.Table,
+    pub tq: &tc_traits.Tq,
+    pub bk: &bkinds.BKinds,
+    pub env: u32,
+    pub it: u32,
+    pub base: usize,
+}
+
+pub struct Leaf {
+    pub ty: u32,
+    pub at: u32,
+    pub shell: bool,
+    pub bound: bool,
+}
+
+impl Copy for Leaf {}
+
+struct Head {
+    kind: u8,
+    cell: u32,
+    ty: u32,
+    variant: u32,
+    lo: u32,
+    n: u32,
+    takes: bool,
+}
+
+impl Copy for Head {}
+
+pub struct Steps {
+    at: umap.Map,
+    head: vec.Vec<Head>,
+    sub: vec.Vec<u32>,
+    sub_ty: vec.Vec<u32>,
+    out: pat_shape.StepOut,
+}
+
+struct State {
+    ty: vec.Vec<u32>,
+    q: vec.Vec<u32>,
+    rows: vec.Vec<u32>,
+    n: usize,
+    vs: u64,
+    got: vec.Vec<Leaf>,
+}
+
+impl Steps {
+    pub fn new() -> Steps {
+        return Steps.{ at: umap.Map.new(), head: vec.Vec::<Head>.new(), sub: vec.Vec::<u32>.new(), sub_ty: vec.Vec::<u32>.new(), out: pat_shape.new_step() };
+    }
+
+    fn of(&mut self, x: &In, cell: u32, ty: u32) -> Head {
+        if cell == WILD || cell == NAMED { return Head.{ kind: H_ANY, cell: cell, ty: ty, variant: 0, lo: 0, n: 0, takes: false }; }
+        let have = self.at.get(cell as u64);
+        if have != NONE { return self.head.as_slice()[have as usize]; }
+        pat_shape.pat_step(&mut self.out, x.tree, x.t, x.mate, x.nm, x.uses, x.ds, x.tab, x.tq, x.it, x.base, cell as usize, ty, pat_shape.PM_MOVE);
+        let o = &self.out;
+        let lo = self.sub.len() as% u32;
+        let mut h = Head.{ kind: H_TEST, cell: cell, ty: o.ty, variant: 0, lo: lo, n: 0, takes: false };
+        if o.shape == pat_shape.SH_WILD {
+            h.kind = H_ANY;
+            h.cell = WILD;
+        } else if o.shape == pat_shape.SH_NAME {
+            h.kind = H_ANY;
+            h.cell = NAMED;
+        } else if o.mode != pat_shape.PM_MOVE {
+            h.kind = H_LENT;
+        } else if o.shape == pat_shape.SH_PARTS {
+            h.kind = if o.is_variant then H_VARIANT else H_PARTS;
+            h.variant = o.variant;
+            h.n = o.sub_row.len() as% u32;
+            for i in 0..o.sub_row.len() {
+                self.sub.push(if o.sub_kind.as_slice()[i] == pat_shape.SUB_PAT then o.sub_row.as_slice()[i] else NAMED);
+                self.sub_ty.push(o.sub_ty.as_slice()[i]);
+            }
+        } else if o.shape == pat_shape.SH_TEST {
+            let k = consteval.tk(x.t, x.tree.tok.as_slice()[o.node as usize]);
+            if k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE {
+                h.kind = H_BOOL;
+                h.variant = if k == terminals.T_KW_TRUE then 1u32 else 0u32;
+            }
+        }
+        let i = self.head.len() as% u32;
+        let _ = self.at.insert(cell as u64, i);
+        self.head.push(h);
+        return h;
+    }
+
+    fn takes(&mut self, x: &In, cell: u32, ty: u32) -> bool {
+        let mut st = vec.Vec::<(u32, u32)>.new();
+        st.push((cell, ty));
+        while st.len() > 0 {
+            let (c, t) = st.as_slice()[st.len() - 1];
+            st.truncate(st.len() - 1);
+            let h = self.of(x, c, t);
+            if h.cell == NAMED {
+                if x.bk.at(x.env, t) & bkinds.B_COPY == 0 { return true; }
+                continue;
+            }
+            for i in h.lo as usize..(h.lo + h.n) as usize { st.push((self.sub.as_slice()[i], self.sub_ty.as_slice()[i])); }
+        }
+        return false;
+    }
+}
+
+fn leaf(ty: u32, cell: u32, at: u32, shell: bool) -> Leaf {
+    return Leaf.{ ty: ty, at: at, shell: shell, bound: cell == NAMED };
+}
+
+fn less(s: &State, c: usize, keep: &[bool]) -> State {
+    let w = s.q.len();
+    let mut o = State.{ ty: vec.Vec::<u32>.with_capacity(w), q: vec.Vec::<u32>.with_capacity(w), rows: vec.Vec::<u32>.new(), n: 0, vs: s.vs, got: vec.Vec::<Leaf>.with_capacity(s.got.len() + 1) };
+    for i in 0..w {
+        if i == c { continue; }
+        o.ty.push(s.ty.as_slice()[i]);
+        o.q.push(s.q.as_slice()[i]);
+    }
+    for r in 0..s.n {
+        if !keep[r] { continue; }
+        for i in 0..w { if i != c { o.rows.push(s.rows.as_slice()[r * w + i]); } }
+        o.n = o.n + 1;
+    }
+    o.got.extend_from_slice(s.got.as_slice());
+    return o;
+}
+
+fn split(k: &mut Steps, x: &In, s: &State, c: usize, qh: Head, v: u32, tys: &[u32]) -> State {
+    let w = s.q.len();
+    let n = tys.len();
+    let mut o = State.{ ty: vec.Vec::<u32>.with_capacity(w + n), q: vec.Vec::<u32>.with_capacity(w + n), rows: vec.Vec::<u32>.new(), n: 0, vs: s.vs, got: vec.Vec::<Leaf>.with_capacity(s.got.len() + 1) };
+    for i in 0..w {
+        if i == c { continue; }
+        o.ty.push(s.ty.as_slice()[i]);
+        o.q.push(s.q.as_slice()[i]);
+    }
+    for i in 0..n {
+        o.ty.push(tys[i]);
+        o.q.push(if qh.kind == H_ANY then qh.cell else k.sub.as_slice()[qh.lo as usize + i]);
+    }
+    for r in 0..s.n {
+        let h = k.of(x, s.rows.as_slice()[r * w + c], s.ty.as_slice()[c]);
+        if h.kind != H_ANY && (h.kind == H_TEST || h.kind == H_LENT || h.variant != v || h.n as usize != n) { continue; }
+        for i in 0..w { if i != c { o.rows.push(s.rows.as_slice()[r * w + i]); } }
+        for i in 0..n { o.rows.push(if h.kind == H_ANY then WILD else k.sub.as_slice()[h.lo as usize + i]); }
+        o.n = o.n + 1;
+    }
+    o.got.extend_from_slice(s.got.as_slice());
+    return o;
+}
+
+fn covered(k: &mut Steps, x: &In, s: &State) -> bool {
+    let w = s.q.len();
+    for r in 0..s.n {
+        let mut all = true;
+        for i in 0..w {
+            if !all { break; }
+            all = k.of(x, s.rows.as_slice()[r * w + i], s.ty.as_slice()[i]).kind == H_ANY;
+        }
+        if all { return true; }
+    }
+    return false;
+}
+
+fn walk(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<Leaf>) -> (bool, u64) {
+    let mut st = vec.Vec::<State>.new();
+    let mut first = State.{ ty: vec.Vec::<u32>.new(), q: vec.Vec::<u32>.new(), rows: vec.Vec::<u32>.new(), n: rows.len(), vs: ALL, got: vec.Vec::<Leaf>.new() };
+    first.ty.push(ty);
+    first.q.push(q);
+    first.rows.extend_from_slice(rows);
+    st.push(first);
+    let mut work: usize = 0;
+    let mut vs: u64 = 0;
+    let mut top = true;
+    let mut seen = umap.Map.new();
+    loop {
+        if st.is_empty() { return (true, vs); }
+        let mut s = st.pop().unwrap();
+        work = work + 1 + s.rows.len() + s.q.len();
+        if work > MAX_WORK && rows.len() > 0 { return (false, vs); }
+        if covered(k, x, &s) { continue; }
+        if s.q.len() == 0 {
+            vs = vs | s.vs;
+            for i in 0..s.got.len() {
+                let e = s.got.as_slice()[i];
+                let key = (e.ty as u64) << 32 ^ (e.at as u64) << 2 ^ (if e.shell then 1u64 else 0u64) ^ (if e.bound then 2u64 else 0u64);
+                if seen.get(key) != NONE { continue; }
+                let _ = seen.insert(key, 0);
+                out.push(e);
+            }
+            continue;
+        }
+        let inner = !top;
+        top = false;
+        let c = s.q.len() - 1;
+        let ct = s.ty.as_slice()[c];
+        let qh = k.of(x, s.q.as_slice()[c], ct);
+        let at = if qh.kind == H_ANY && s.q.as_slice()[c] >= NAMED then NONE else s.q.as_slice()[c];
+        let w = s.q.len();
+        let mut any = vec.Vec::<bool>.with_capacity(s.n);
+        let mut ctor = NONE;
+        for r in 0..s.n {
+            let h = k.of(x, s.rows.as_slice()[r * w + c], ct);
+            any.push(h.kind == H_ANY);
+            if ctor == NONE && (h.kind == H_PARTS || h.kind == H_VARIANT || h.kind == H_BOOL) { ctor = r as% u32; }
+        }
+        if qh.kind == H_TEST || qh.kind == H_LENT || (qh.kind == H_ANY && ctor == NONE) || (qh.kind == H_BOOL && ctor == NONE) {
+            let mut o = less(&s, c, any.as_slice());
+            if qh.kind == H_ANY || qh.kind == H_TEST { o.got.push(leaf(ct, qh.cell, at, false)); }
+            st.push(o);
+            continue;
+        }
+        let lead = if qh.kind == H_ANY then k.of(x, s.rows.as_slice()[ctor as usize * w + c], ct) else qh;
+        if lead.kind == H_PARTS || qh.kind != H_ANY {
+            let mut tys = vec.Vec::<u32>.new();
+            for i in lead.lo as usize..(lead.lo + lead.n) as usize { tys.push(k.sub_ty.as_slice()[i]); }
+            let mut o = split(k, x, &s, c, qh, lead.variant, tys.as_slice());
+            let mut e = leaf(lead.ty, qh.cell, at, true);
+            if qh.kind != H_ANY { e.bound = k.takes(x, qh.cell, ct); }
+            if inner {
+                o.got.push(e);
+            } else if lead.kind == H_VARIANT {
+                o.vs = mir_ext.variant_bit(lead.variant);
+            }
+            st.push(o);
+            continue;
+        }
+        let total = if lead.kind == H_BOOL then 2usize else x.tq.pa.variants(lead.ty).len();
+        let mut had = vec.Vec::<bool>.with_capacity(total);
+        for _v in 0..total { had.push(false); }
+        let mut left = total;
+        for r in 0..s.n {
+            let h = k.of(x, s.rows.as_slice()[r * w + c], ct);
+            if h.kind != lead.kind || h.variant as usize >= total || had.as_slice()[h.variant as usize] { continue; }
+            had.as_mut_slice()[h.variant as usize] = true;
+            left = left - 1;
+            let mut tys = vec.Vec::<u32>.new();
+            for i in h.lo as usize..(h.lo + h.n) as usize { tys.push(k.sub_ty.as_slice()[i]); }
+            let mut o = split(k, x, &s, c, qh, h.variant, tys.as_slice());
+            if inner {
+                o.got.push(leaf(lead.ty, qh.cell, at, true));
+            } else if lead.kind == H_VARIANT {
+                o.vs = mir_ext.variant_bit(h.variant);
+            }
+            st.push(o);
+        }
+        if left == 0 { continue; }
+        let mut o = less(&s, c, any.as_slice());
+        if inner { o.got.push(leaf(lead.ty, qh.cell, at, true)); }
+        if lead.kind == H_VARIANT {
+            if !inner { o.vs = 0; }
+            for v in 0..total {
+                if had.as_slice()[v] { continue; }
+                if !inner { o.vs = o.vs | mir_ext.variant_bit(v as% u32); }
+                let nf = pat_shape.field_count(x.tab, &x.tq.pa, lead.ty, v as% u32);
+                if nf == NONE { continue; }
+                for f in 0..nf { o.got.push(leaf(pat_shape.field_ty(x.tab, &x.tq.pa, lead.ty, v as% u32, f), qh.cell, at, false)); }
+            }
+        }
+        st.push(o);
+    }
+}
+
+pub fn leaves(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<Leaf>) -> u64 {
+    let n = out.len();
+    let (done, vs) = walk(k, x, rows, q, ty, out);
+    if done { return vs; }
+    out.truncate(n);
+    let (_, all) = walk(k, x, &rows[0..0], q, ty, out);
+    return all;
+}

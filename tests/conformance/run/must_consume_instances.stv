@@ -1,0 +1,308 @@
+//~ STDOUT must_consume_instances.stdout
+import std.io;
+import std.map;
+import std.iter;
+import std.mem;
+import std.sync;
+import std.thread;
+
+struct Lin {
+    id: u32,
+}
+
+impl MustConsume for Lin {}
+
+impl Lin {
+    pub fn end(self) {
+        let n = self.id;
+        io.print(f"end {n}\n");
+    }
+}
+
+fn mk(n: u32) -> Lin {
+    return Lin.{ id: n };
+}
+
+struct Cover<T> {
+    x: T,
+}
+
+struct Steps {
+    n: u32,
+}
+
+impl Steps {
+    fn next(&mut self) -> Option<Lin> {
+        if self.n == 0 { return Option.None; }
+        self.n = self.n - 1;
+        return Option.Some(mk(self.n));
+    }
+}
+
+struct Src<T> {
+    o: Option<T>,
+}
+
+impl<T> Src<T> {
+    fn next(&mut self) -> Option<T> {
+        return mem.replace(&mut self.o, Option.None);
+    }
+}
+
+fn each<T>(s: &mut Src<T>, g: fn(T)) {
+    for x in s { g(x); }
+}
+
+fn items(a: &[u32]) {
+    for l in Steps.{ n: 2 } { l.end(); }
+    for l in iter.iter(a).map(fn(x: &u32) -> Lin { return mk(*x); }) { l.end(); }
+    let mut s = Src::<Lin>.{ o: Option.Some(mk(12)) };
+    each(&mut s, fn(l: Lin) { l.end(); });
+    let Src.{ o } = s;
+    match o {
+        Option.Some(l) => { l.end(); }
+        Option.None => {}
+    }
+}
+
+trait Finish {
+    fn finish(self);
+}
+
+struct Job {
+    l: Lin,
+    n: u32,
+}
+
+impl Finish for Job {
+    fn finish(self) {
+        let Job.{ l, n: _ } = self;
+        l.end();
+    }
+}
+
+impl Finish for Cover<Lin> {
+    fn finish(self) {
+        let Cover.{ x } = self;
+        x.end();
+    }
+}
+
+impl Finish for Lin {
+    fn finish(self) {
+        self.end();
+    }
+}
+
+impl<T: Finish> Finish for Option<T> {
+    fn finish(self) {
+        match self {
+            Option.Some(x) => { x.finish(); }
+            Option.None => {}
+        }
+    }
+}
+
+fn run_all<J: Finish>(a: J, b: J) {
+    a.finish();
+    b.finish();
+}
+
+fn holders() {
+    run_all(Job.{ l: mk(20), n: 1 }, Job.{ l: mk(21), n: 2 });
+    Finish.finish(Cover::<Lin>.{ x: mk(22) });
+    run_all(Option.Some(mk(23)), Option.None);
+    Option.Some(Option.Some(mk(24))).finish();
+}
+
+struct Wide {
+    a: Lin,
+    b: Option<Lin>,
+}
+
+enum E {
+    X(Lin, Option<Lin>),
+    Y,
+}
+
+fn tuple(a: Option<Lin>, b: Option<Lin>) {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => {
+            x.end();
+            y.end();
+        }
+        (Option.Some(x), _) => { x.end(); }
+        (Option.None, Option.Some(y)) => { y.end(); }
+        (Option.None, Option.None) => {}
+    }
+}
+
+fn fields(s: Wide) {
+    match s {
+        Wide.{ a, b: Option.None } => { a.end(); }
+        Wide.{ a, b: Option.Some(l) } => {
+            a.end();
+            l.end();
+        }
+    }
+}
+
+fn variant(e: E) {
+    match e {
+        E.X(a, Option.Some(l)) => {
+            a.end();
+            l.end();
+        }
+        E.X(a, _) => { a.end(); }
+        E.Y => {}
+    }
+}
+
+fn nested(r: Result<Option<Lin>, u32>) {
+    match r {
+        Result.Ok(Option.Some(l)) => { l.end(); }
+        _ => {}
+    }
+}
+
+fn nested_else(r: Result<Option<Lin>, u32>) {
+    let Result.Ok(Option.Some(l)) = r else { return; };
+    l.end();
+}
+
+fn flat<T>(o: Option<Option<T>>) -> Option<T> {
+    match o {
+        Option.Some(Option.Some(x)) => { return Option.Some(x); }
+        _ => { return Option.None; }
+    }
+}
+
+fn patterns() {
+    tuple(Option.Some(mk(30)), Option.Some(mk(31)));
+    tuple(Option.Some(mk(32)), Option.None);
+    tuple(Option.None, Option.Some(mk(33)));
+    fields(Wide.{ a: mk(34), b: Option.None });
+    fields(Wide.{ a: mk(35), b: Option.Some(mk(36)) });
+    variant(E.X(mk(37), Option.None));
+    variant(E.Y);
+    nested(Result.Ok(Option.Some(mk(38))));
+    nested(Result.Err(1));
+    nested_else(Result.Ok(Option.Some(mk(39))));
+    nested_else(Result.Ok(Option.None));
+    nested(Result.Ok(flat(Option.Some(Option.Some(mk(40))))));
+}
+
+enum Run {
+    A(Lin),
+    B(Option<Lin>),
+    C,
+}
+
+impl MustConsume for Run {}
+
+impl Run {
+    fn end(self) {
+        let mut s = self;
+        match s {
+            Run.A(l) => { l.end(); }
+            Run.B(Option.Some(l)) => { l.end(); }
+            Run.B(Option.None) => {}
+            Run.C => {}
+        }
+    }
+}
+
+trait Eat {
+    fn eat_one<T>(&self, x: T) -> Option<T>;
+}
+
+struct Bad {}
+
+struct Good {}
+
+impl Eat for Bad {
+    fn eat_one<T>(&self, x: T) -> Option<T> {
+        return Option.None;
+    }
+}
+
+impl Eat for Good {
+    fn eat_one<T>(&self, x: T) -> Option<T> {
+        return Option.Some(x);
+    }
+}
+
+fn use_it<E: Eat>(e: &E) {
+    match e.eat_one(mk(50)) {
+        Option.Some(l) => { l.end(); }
+        Option.None => {}
+    }
+}
+
+trait Foo {
+    fn foo(&self);
+}
+
+impl Foo for u32 {
+    fn foo(&self) {}
+}
+
+impl<T: Foo> MustConsume for Cover<T> {}
+
+fn keep<T>(w: Cover<T>) {}
+
+const NO_LIN: Option<Lin> = Option.None;
+
+fn none_of(a: [Lin; 0]) {}
+
+static ONCE: sync.Once<Lin, 1> = sync.Once.new();
+
+fn table() {
+    let mut m = map.HashMap::<u32, Lin>.new();
+    let mut held = 0u32;
+    for i in 0u32..100 {
+        match m.insert(i, Lin.{ id: i + 1000 }) {
+            Option.Some(l) => { l.end(); }
+            Option.None => { held += 1; }
+        }
+    }
+    match m.insert(7, mk(70)) {
+        Option.Some(l) => { l.end(); }
+        Option.None => {}
+    }
+    let mut sum = 0u32;
+    for i in 0u32..100 {
+        match m.remove(&i) {
+            Option.Some(l) => {
+                sum += l.id;
+                mem.forget(l);
+            }
+            Option.None => {}
+        }
+    }
+    let left = m.len();
+    io.print(f"table {held} {sum} {left}\n");
+    mem.forget(m);
+}
+
+fn main() {
+    items(&[10u32, 11]);
+    holders();
+    patterns();
+    Run.A(mk(41)).end();
+    Run.B(Option.Some(mk(42))).end();
+    Run.B(Option.None).end();
+    Run.C.end();
+    use_it(&Good.{});
+    let _ = Bad.{}.eat_one(1u32);
+    keep(Cover::<u64>.{ x: 1u64 });
+    let _a = NO_LIN;
+    let _b: [Option<Lin>; 2] = [NO_LIN, NO_LIN];
+    none_of([]);
+    let (a, b) = thread.join(fn() -> Lin { return mk(60); }, fn() -> Lin { return mk(61); });
+    a.end();
+    b.end();
+    let n = ONCE.get_or_init(fn() -> Lin { return mk(62); }).id;
+    io.print(f"once {n}\n");
+    table();
+}

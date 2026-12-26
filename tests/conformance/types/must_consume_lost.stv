@@ -297,7 +297,11 @@ impl Eat for Slot {
 }
 
 fn trait_generic<X: Eat>(a: &X) {
-    a.eat_one(mk(1)); //~ ERROR E1104
+    a.eat_one(mk(1));
+}
+
+fn trait_generic_used(a: &Slot) {
+    trait_generic(a); //~ ERROR E1104
 }
 
 trait Sink<T> {
@@ -309,7 +313,11 @@ impl<T> Sink<T> for Cover<T> {
 }
 
 fn trait_argument<S: Sink<Lin>>(s: &S) {
-    s.put(mk(1)); //~ ERROR E1104
+    s.put(mk(1));
+}
+
+fn trait_argument_used(c: &Cover<Lin>) {
+    trait_argument(c); //~ ERROR E1104
 }
 
 fn std_drop() {

@@ -165,7 +165,7 @@ impl<T, const R: u32> Once<T, R> {
                         let me = panic.thread_id() + 1;
                         let _ = self.owner.swap(me);
                         let val = f();
-                        unsafe("lock: once_begin took the word from 0 to 1 for this thread, so nobody else touches the slot until the word is 3") { *p = Option.Some(val); }
+                        unsafe("lock: once_begin took the word from 0 to 1 for this thread, so nobody else touches the slot until the word is 3") { p.write(Option.Some(val)); }
                         mem.drop(running);
                         if w.swap(3) == 2 { wake_all(w); }
                         break;

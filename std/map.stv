@@ -210,23 +210,27 @@ impl<K: view, V: view> HashMap<K, V> {
         for i in 0..new_cap {
             unsafe("hash: i < new_cap: the fresh block starts with room for new_cap hashes") { mem.at(hashes, i).write(0u64); }
         }
-        let new_mask = new_cap -% 1;
-        let mut new = HashMap::<K, V>.{ buf: p as *mut Entry<K, V>, mask: new_mask, len: 0 };
-        let (olds, news) = (self.entry_ptr(0), new.entry_ptr(0));
+        let (old, old_mask) = (self.buf, self.mask);
+        let (new, new_mask) = (p as *mut Entry<K, V>, new_cap -% 1);
+        let olds = self.entry_ptr(0);
+        let news = ((p as usize) +% entries_off::<K, V>(new_mask)) as *mut Entry<K, V>;
         for i in 0..self.cap() {
             let h = self.hash_at(i);
             if h != 0 {
-                let at = new.find_empty(h) & new_mask;
+                self.buf = new;
+                self.mask = new_mask;
+                let at = self.find_empty(h) & new_mask;
+                self.buf = old;
+                self.mask = old_mask;
                 let (hp, ep) = (mem.at(hashes, at), mem.at(news, at));
-                unsafe("hash: slot i is occupied and slot at of the new table is empty; the entry moves over, and the map that frees the old table has len 0, so its drop reads no entry") {
+                unsafe("hash: slot i is occupied and slot at of the new table is empty; the entry moves over, and free_table below frees the old table without a read of its entries") {
                     ep.write(mem.at(olds, i).read());
                     hp.write(h);
                 }
             }
         }
-        new.buf = self.buf;
-        new.mask = self.mask;
-        self.buf = p as *mut Entry<K, V>;
+        self.free_table();
+        self.buf = new;
         self.mask = new_mask;
         return Result.Ok(());
     }

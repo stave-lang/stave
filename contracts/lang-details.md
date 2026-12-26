@@ -672,16 +672,21 @@ apart, and each part consumed. What counts as an implicit drop:
 - an assignment over it. Over a local that holds none on every path (moved out, or still
   `Option.None`) it is no drop. Over a field or an element it is one when the whole value may hold
   one, and through a reference always: take the old value out with `mem.replace`;
-- a part a pattern does not bind (`_`), an array element a `for` does not bind or does not reach;
-- a call that gives it to a type parameter whose value the callee drops, directly or through its
-  own calls (`mem.drop`, `unwrap_or`, `Vec.clear`; as a fn value too: `mem.drop::<T>`). A type whose
-  `Drop` impl drops values of a type parameter (`Vec<T>`) holds one for this rule, empty or not.
+- a part a pattern does not bind (`_`), an array element a `for` does not bind or does not reach,
+  a value no name takes (`let _ = make();`), and the value `c.select(a, b)` does not pick;
+- a call of a generic fn or method that drops one, directly or through its own calls (`mem.drop`,
+  `unwrap_or`, `Vec.clear`; as a fn value too: `mem.drop::<T>`). A generic body is judged once for
+  each set of types it is called with: the impl a bound reaches is the one those types pick, and
+  `impl MustConsume for W<u32>` counts in `fn g<T>(w: W<T>)` where `T` is `u32`. The error is at the
+  call that fixes the types, or in the body when it drops one whatever the types are. A type whose
+  `Drop` impl drops such a value (`Vec<T>`) holds one for this rule, empty or not.
 
-A `match`, a `let .. else`, and `?` tell the variants apart: where the variant matched has no
-must-consume part (`Option.None`, `Result.Err(_)` of a `Result<Launch, Error>`) nothing is left to
-consume. A test such as `is_some()` does not. `mem.forget` is a move (a view cannot be forgotten:
-E0412, `gpu.Launch` included). After `&mut` of an `Option` local, or of any value that holds must-consume
-parts, the value may hold them again.
+A `match`, a `let .. else`, and `?` tell the variants apart, in nested patterns too: where what is
+matched has no must-consume part (`Option.None`, `Result.Err(_)` of a `Result<Launch, Error>`), or
+earlier arms without a guard took every value that has one, nothing is left to consume. A test such
+as `is_some()` does not. `mem.forget` is a move (a view cannot be forgotten: E0412, `gpu.Launch`
+included). After `&mut` of a local its variant is unknown again, and it may hold must-consume parts
+again.
 
 ## §3 Locks and completion waits
 
