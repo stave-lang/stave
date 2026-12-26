@@ -433,14 +433,6 @@ def toInstrBits (s : SysRegId) : BitVec 15 := s.toBits15
 
 def fromInstrBits (b : BitVec 15) : SysRegId := fromBits15 b
 
-def minEL (s : SysRegId) : ExceptionLevel :=
-  match s.op1.toNat with
-  | 3 => .el0
-  | 4 => .el2
-  | 5 => .el2
-  | 6 => .el3
-  | _ => .el1
-
 def ofNats (op0 op1 crn crm op2 : Nat) : SysRegId :=
   { op0 := BitVec.ofNat 2 op0
     op1 := BitVec.ofNat 3 op1
@@ -455,6 +447,7 @@ def TCR_EL2         : SysRegId := ofNats 3 4 2 0 2
 def TTBR0_EL1       : SysRegId := ofNats 3 0 2 0 0
 def TTBR1_EL1       : SysRegId := ofNats 3 0 2 0 1
 def TTBR0_EL2       : SysRegId := ofNats 3 4 2 0 0
+def TTBR1_EL2       : SysRegId := ofNats 3 4 2 0 1
 def VTTBR_EL2       : SysRegId := ofNats 3 4 2 1 0
 def VTCR_EL2        : SysRegId := ofNats 3 4 2 1 2
 def MAIR_EL1        : SysRegId := ofNats 3 0 10 2 0
@@ -510,6 +503,8 @@ def ICC_SRE_EL1     : SysRegId := ofNats 3 0 12 12 5
 def ICC_IGRPEN1_EL1 : SysRegId := ofNats 3 0 12 12 7
 def ICC_SGI1R_EL1   : SysRegId := ofNats 3 0 12 11 5
 def CTR_EL0         : SysRegId := ofNats 3 3 0 0 1
+def DCZID_EL0       : SysRegId := ofNats 3 3 0 0 7
+def PAR_EL1         : SysRegId := ofNats 3 0 7 4 0
 def MIDR_EL1        : SysRegId := ofNats 3 0 0 0 0
 def MPIDR_EL1       : SysRegId := ofNats 3 0 0 0 5
 def FPCR            : SysRegId := ofNats 3 3 4 4 0
@@ -532,6 +527,20 @@ def APGAKeyLo_EL1   : SysRegId := ofNats 3 0 2 3 0
 def APGAKeyHi_EL1   : SysRegId := ofNats 3 0 2 3 1
 def PMCCNTR_EL0     : SysRegId := ofNats 3 3 9 13 0
 def PMCR_EL0        : SysRegId := ofNats 3 3 9 12 0
+
+def minEL (s : SysRegId) : ExceptionLevel :=
+  if s == NZCV || s == DIT || s == TCO || s == SSBS || s == FPCR || s == FPSR ||
+     s == CTR_EL0 || s == DCZID_EL0 || s == TPIDR_EL0 || s == TPIDRRO_EL0 ||
+     s == CNTFRQ_EL0 || s == CNTPCT_EL0 || s == CNTVCT_EL0 ||
+     s == CNTP_TVAL_EL0 || s == CNTP_CTL_EL0 || s == CNTP_CVAL_EL0 ||
+     s == CNTV_TVAL_EL0 || s == CNTV_CTL_EL0 || s == CNTV_CVAL_EL0 then
+    .el0
+  else if s.op0 == 3#2 && (s.op1 == 4#3 || s.op1 == 5#3) then
+    .el2
+  else if s.op0 == 3#2 && s.op1 == 6#3 then
+    .el3
+  else
+    .el1
 
 end SysRegId
 
@@ -754,7 +763,9 @@ def readVreg (s : ArchState) (idx : VecIdx) : BitVec 128 :=
 
 def writeVreg (s : ArchState) (idx : VecIdx) (val : BitVec 128) : ArchState :=
   let target : Fin 32 := ⟨idx.toNat, idx.isLt⟩
-  { s with vregs := fun i => if i == target then val else s.vregs i }
+  { s with
+    vregs := fun i => if i == target then val else s.vregs i
+    zregs := fun i => if i == target then BitVec.zeroExtend 2048 val else s.zregs i }
 
 def getNzcv (s : ArchState) : Nzcv :=
   { n := s.pstate.n, z := s.pstate.z, c := s.pstate.c, v := s.pstate.v }
