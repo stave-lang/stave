@@ -372,3 +372,40 @@ test fn an_edit_in_skipped_text_owns_its_text() {
     let made = fix_cmd.made_of(&now, &[0u32, 1, 2], diag.AT_PARSE, &sk);
     debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 1, "made: the errors in the replacement and in the insertion");
 }
+
+test fn fix_applies_more_than_eight_colon_colon_in_one_fn() {
+    let dir = test_kit.scratch_dir("fix-many-cc");
+    let path = f"{dir}/main.stv";
+    let src = "enum E {\n    A,\n    B,\n}\n\nfn v(e: E) -> i32 {\n    return match e { E.A => 1, E.B => 2 };\n}\n\nfn main() -> i32 {\n    let mut s = 0i32;\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    s = s + v(E::A);\n    return s - 10;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, fx.bug.as_str());
+    debug.assert(fx.applied == 10 && fx.rounds == 10, "ten sequential syntax fixes converge in ten rounds");
+    debug.assert(!test_kit.has(got.as_slice(), "::"), text.lossy_str(got.as_slice()).as_str());
+}
+
+test fn fix_e0023_handles_struct_literals_and_patterns() {
+    let dir = test_kit.scratch_dir("fix-e0023-lit");
+    let path = f"{dir}/main.stv";
+    let srcs = [
+        "struct P {\n    x: i32,\n}\n\nfn main() -> i32 {\n    let p = P::{ x: 4 };\n    return p.x;\n}\n",
+        "struct P<T> {\n    x: T,\n}\n\nfn main() -> i32 {\n    let p = P::<i32>::{ x: 4 };\n    return p.x;\n}\n",
+        "struct P {}\n\nfn main() -> i32 {\n    let _p = P::{};\n    return 0;\n}\n",
+        "struct P {}\n\nstruct Q {\n    x: i32,\n}\n\nfn main() -> i32 {\n    let _p = P::{};\n    let q = Q::{ x: 4 };\n    return q.x;\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn main() -> i32 {\n    let p = P.{ x: 4 };\n    let P::{ x } = p;\n    return x;\n}\n",
+        "struct P {\n    x: i32,\n}\n\nfn main() -> i32 {\n    let p = P.{ x: 4 };\n    return match p { P::{ x } => x };\n}\n",
+        "enum E {\n    V { a: i32 },\n}\n\nfn main() -> i32 {\n    let e = E::V::{ a: 4 };\n    return match e { E.V.{ a } => a };\n}\n",
+    ];
+    for k in 0..srcs.len() {
+        debug.assert(io.write_file(path.as_str(), mem.str_bytes(srcs[k])).is_ok(), "write the scratch file");
+        let (fx, got) = fix_at(path.as_str());
+        debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, text.lossy_str(fx.res.err.as_slice()).as_str());
+        debug.assert(test_kit.has(got.as_slice(), ".{"), text.lossy_str(got.as_slice()).as_str());
+    }
+    let spaced = "struct P {\n    x: i32,\n}\n\nfn main() -> i32 {\n    let p = P:: { x: 4 };\n    return p.x;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(spaced)).is_ok(), "write spaced file");
+    let (fxs, gots) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fxs.applied == 0 && test_kit.has(gots.as_slice(), "P:: {"), "spaced :: { keeps no broken fix");
+}

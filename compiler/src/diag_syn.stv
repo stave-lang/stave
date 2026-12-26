@@ -282,9 +282,17 @@ fn e0004(d: &mut diag.Diags, file: u32, case_name: &str, found: &[u8], expected:
 fn reads_with_dot(again: &mut Option<parse.Tables>, s: &Site, at: i64, is_import: bool) -> bool {
     if again.is_none() { *again = Option.Some(parse.tables()); }
     let mut ks = vec.Vec::<u8>.new();
-    ks.extend_from_slice(&s.kinds[(s.lo as% usize)..(s.hi as% usize)]);
+    let lo = s.lo as% usize;
+    let hi = s.hi as% usize;
     let k = (at - s.lo) as% usize;
-    ks.as_mut_slice()[k] = terminals.T_DOT;
+    if at + 1 < s.hi && s.kind(at + 1) == terminals.T_L_BRACE && s.end(at) == s.starts[(at + 1) as% usize] {
+        ks.extend_from_slice(&s.kinds[lo..(lo + k)]);
+        ks.push(terminals.T_DOT_L_BRACE);
+        ks.extend_from_slice(&s.kinds[(lo + k + 2)..hi]);
+    } else {
+        ks.extend_from_slice(&s.kinds[lo..hi]);
+        ks.as_mut_slice()[k] = terminals.T_DOT;
+    }
     let mut tr = parse.Trace.new();
     match again {
         Option.Some(t) => { return parse.trace_item(t, &mut parse.scratch(), ks.as_slice(), 0, ks.len(), is_import, &mut tr) || tr.read(k + 1); }
