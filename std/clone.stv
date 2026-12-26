@@ -36,7 +36,7 @@ impl<T> Clone for idx.Id<T> {
 }
 
 impl<T: Clone> Clone for Option<T> {
-    fn clone(&self) -> Self {
+    rec fn clone(&self) -> Self {
         return match self {
             Option.Some(x) => Option.Some(Clone.clone(x)),
             Option.None => Option.None,
@@ -45,7 +45,7 @@ impl<T: Clone> Clone for Option<T> {
 }
 
 impl<T: Clone> Clone for vec.Vec<T> {
-    fn clone(&self) -> Self {
+    rec fn clone(&self) -> Self {
         let mut out = vec.Vec::<T>.with_capacity(self.len());
         for x in self { out.push(Clone.clone(x)); }
         return out;
@@ -59,13 +59,13 @@ impl<T: Copy, const N: usize> Clone for [T; N] {
 }
 
 impl<A: Clone, B: Clone> Clone for (A, B) {
-    fn clone(&self) -> Self {
+    rec fn clone(&self) -> Self {
         return (Clone.clone(&self.0), Clone.clone(&self.1));
     }
 }
 
 impl<A: Clone, B: Clone, C: Clone> Clone for (A, B, C) {
-    fn clone(&self) -> Self {
+    rec fn clone(&self) -> Self {
         return (Clone.clone(&self.0), Clone.clone(&self.1), Clone.clone(&self.2));
     }
 }

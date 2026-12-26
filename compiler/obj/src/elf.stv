@@ -46,6 +46,7 @@ pub const SHF_ALLOC: u64 = 2;
 pub const SHF_EXECINSTR: u64 = 4;
 const ET_EXEC: u64 = 2;
 pub const GLOBAL: u8 = 0x10;
+pub const WEAK: u8 = 0x20;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 // Limit on any single size and on the sum of all sizes, so address arithmetic cannot overflow.
@@ -151,13 +152,19 @@ pub fn check_opts(img: &image.Image) -> vec.Vec<u8> {
     if !image.is_pow2(o.page_size) || o.page_size < 0x1000 || o.page_size > 0x4000_0000 {
         return fault("invalid option: page_size must be a power of two in 4 KiB..=1 GiB");
     }
+    let page_msg = if o.page_size == 0x1_0000 then "64 KiB (0x10000)" else if o.page_size == 0x1000 then "4 KiB (0x1000)" else "page size";
     let low_ok = o.base_addr <= 0x4000_0000_0000;
     let hi_ok = o.base_addr >= 0xffff_0000_0000_0000;
     if o.base_addr % o.page_size != 0 || (!low_ok && !hi_ok) {
-        return fault("invalid option: base_addr must be page aligned and in low half (<= 2^46) or canonical higher half (>= 0xffff000000000000)");
+        let mut v = fault("invalid option: base_addr must be aligned to ");
+        bytes.push_str(&mut v, page_msg);
+        bytes.push_str(&mut v, " and in low half (<= 2^46) or canonical higher half (>= 0xffff000000000000)");
+        return v;
     }
     if o.has_phys_addr && o.phys_addr % o.page_size != 0 {
-        return fault("invalid option: phys_addr must be page aligned");
+        let mut v = fault("invalid option: phys_addr must be aligned to ");
+        bytes.push_str(&mut v, page_msg);
+        return v;
     }
     // x86-64 code puts 16-byte constants at multiples of 16 from its fn's start and reads them
     // with legacy SSE operands, which fault unless the slot is 16-aligned.
@@ -388,7 +395,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let mut cur = text_addr;
     if o.jump_table {
         p.jt_addr = cur;
-        p.stub = stub.jump_stub_size(img.machine) as u64;
+        p.stub = stub.jump_stub_size_opts(img.machine, o.bti) as u64;
         let jt_sz = p.stub * (funcs.len() as u64);
         if !add_fits(cur, jt_sz) || cur + jt_sz - text_addr > MAX_SIZE { return Result.Err(too_large()); }
         cur = cur + jt_sz;
@@ -502,7 +509,10 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     if p.stub != 0 {
         p.stub_addr.extend_from_slice(addr.as_slice());
         for s in 0..funcs.len() {
-            p.stub_addr[funcs[s] as usize] = p.jt_addr + (s as u64) * p.stub;
+            let fid = funcs[s] as usize;
+            if !img.is_raw_func(fid) {
+                p.stub_addr[fid] = p.jt_addr + (s as u64) * p.stub;
+            }
         }
     }
     p.addr = addr;
@@ -547,7 +557,8 @@ fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], at: usiz
             reloc.wr64(out, at + off, refs[syms[r] as usize]);
             continue;
         }
-        let st = reloc.apply(k, out, at + off, base + (off as u64), reloc_target(p, k, syms[r] as usize), adds[r]);
+        let target = if img.kind(syms[r] as usize) == image.S_FUNC && adds[r] != 0 && !(img.machine == image.M_X86_64 && k == image.R_X86_PC32 && adds[r] == -4) then p.addr[syms[r] as usize] else reloc_target(p, k, syms[r] as usize);
+        let st = reloc.apply(k, out, at + off, base + (off as u64), target, adds[r]);
         if st != reloc.OK { return reloc_fault(img, id, img.relocs(id).0 + r, st); }
     }
     return vec.Vec::<u8>.new();
@@ -773,7 +784,7 @@ fn write_jumps(img: &image.Image, p: &Plan, b: &mut [u8]) -> vec.Vec<u8> {
     for s in 0..p.funcs.len() {
         let sa = p.jt_addr + (s as u64) * p.stub;
         let fo = file_off(p, img.opts.base_addr, sa) as usize;
-        let (at, kind, addend) = stub.jump_stub(img.machine, b, fo);
+        let (at, kind, addend) = stub.jump_stub_opts(img.machine, img.opts.bti, b, fo);
         let st = reloc.apply(kind, b, fo + (at as usize), sa + (at as u64), p.slot_addr[s], addend);
         if st != reloc.OK {
             let mut v = fault("jump table: relocation to ");
@@ -878,7 +889,8 @@ impl Made {
             let name = sym_name(&mut self.names, img.name(i));
             let k = img.kind(i);
             let eff_k = if k == image.S_UNDEF && img.is_alias(i) then img.kind(img.alias_base(i) as usize) else k;
-            put_sym(&mut self.bytes, name, GLOBAL | sym_type(eff_k), shndx[eff_k as usize], if k == image.S_IMPORT then 0 else p.addr[i], img.size(i));
+            let bind = if img.is_weak(i) then WEAK else GLOBAL;
+            put_sym(&mut self.bytes, name, bind | sym_type(eff_k), shndx[eff_k as usize], if k == image.S_IMPORT then 0 else p.addr[i], img.size(i));
         }
     }
 }

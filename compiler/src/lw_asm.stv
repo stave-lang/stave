@@ -912,6 +912,9 @@ fn string_table(m: &mut model.Module, jobs: &lw_job_st.Jobs, x: &lw.In, st_decl:
                 static_vids.push(v);
                 continue;
             }
+            if k == consteval.VK_PACKED {
+                continue;
+            }
             if seen.as_slice()[v as usize] { continue; }
             seen.as_mut_slice()[v as usize] = true;
             if k == consteval.VK_REP {

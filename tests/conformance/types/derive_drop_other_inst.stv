@@ -1,0 +1,13 @@
+//~ STDOUT derive_drop_other_inst.stdout
+import std.clone;
+import std.io;
+
+struct G<T> { n: u32, t: Option<T> }
+impl Drop for G<u32> { fn drop(&mut self) {} }
+impl clone.Clone for G<u8> {}
+
+fn main() {
+    let g = G::<u8>.{ n: 7, t: Option.None };
+    let h = g.clone();
+    io.print(f"{h.n}\n");
+}

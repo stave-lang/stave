@@ -1025,8 +1025,8 @@ generics that only borrow one.
 
 An entry point runs where no call written in the program names it, so on any CPU of the target:
 the start code calls `main` of the root package, `stave test` each `test fn` (with parameters:
-once per generated input), foreign code an `extern "C"` export, the `alloc` / `free` / `realloc`
-of the `allocator` declaration's module (roots of a release build; no call binds to them yet), and
+once per generated input), foreign code an `extern "C"` export, the `try_alloc` / `try_realloc` / `free` of the `allocator` declaration's module (which replace
+`runtime.alloc`'s three functions; all three must be present with exact signatures, E0104), and
 start code, the backend's stubs (signal handler, thread start), and code lowering inserts the fns
 the compiler knows by path (contracts/intrinsics.md "Paths fixed by the compiler"). None declares `needs` (E0709; a `test fn`:
 case `test`), and neither does a trait method (a call through a bound names no impl). Every other

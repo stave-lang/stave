@@ -436,6 +436,28 @@ impl lw.Lower {
             let lib = x.fl.link & files.LINK_LIB != 0;
             let is_none = bytes.is_none_target(x.target);
             for k in 0..(if lib || is_none then 2 else rt.len()) { add_root(x, &ii, x.kn.find(rt[k]), &mut fixed, &mut taken); }
+            if is_none && !lib {
+                let mut has_main = false;
+                let mut has_start = false;
+                let main_sym = lookup(x, "main");
+                let start_sym = lookup(x, "_start");
+                for p in 0..x.fl.pkg_root.len() {
+                    if !x.fl.pkg_root.as_slice()[p] || p >= x.md.pkg_root_mod.len() { continue; }
+                    let rm = x.md.pkg_root_mod.as_slice()[p];
+                    if rm == NONE { continue; }
+                    if main_sym != NONE {
+                        let dm = x.ds.module_item(rm, main_sym);
+                        if dm != NONE && x.ds.kind.as_slice()[dm as usize] == decls.DK_FN { has_main = true; }
+                    }
+                    if start_sym != NONE {
+                        let ds_ = x.ds.module_item(rm, start_sym);
+                        if ds_ != NONE && (x.ds.flags.as_slice()[ds_ as usize] & decls.F_EXTERN_EXPORT) != 0 { has_start = true; }
+                    }
+                }
+                if has_main && !has_start {
+                    add_root(x, &ii, x.kn.find("runtime.start.entry"), &mut fixed, &mut taken);
+                }
+            }
             if lib {
                 let names = ["acquire", "enter", "release", "refused", "set_hooks", "panic_count", "last_panic_copy", "last_panic_ptr", "last_panic_len"];
                 for k in 0..names.len() { add_root(x, &ii, built_in(x, "runtime.lib", names[k]), &mut fixed, &mut taken); }

@@ -4362,7 +4362,7 @@ fn fn_cycles(sg: &mut Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items,
         let d = pend[j];
         let k = ds.kind.as_slice()[d as usize];
         if node.as_slice()[d as usize] { continue; }
-        let bad = if has_value(k) then sg.cx.consts.state.as_slice()[d as usize] != consteval.CV_OK else k == decls.DK_TYPE_ALIAS && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[d as usize]);
+        let bad = if has_value(k) then sg.cx.consts.state.as_slice()[d as usize] != consteval.CV_OK else if k == decls.DK_TYPE_ALIAS then consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[d as usize]) else (k == decls.DK_STRUCT || k == decls.DK_ENUM);
         if !bad { continue; }
         node.as_mut_slice()[d as usize] = true;
         failed.push(d);

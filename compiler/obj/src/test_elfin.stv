@@ -416,3 +416,210 @@ test fn elfin_locals_multi_globals_mapping_jump26_dups_and_malformed() {
     let bad_align = synth_elf_rel(&t2, 3, &[("", 0u8, 3u8, 1u64, 0u64, 0u64)], &no_relas);
     debug.assert(elfin.merge_elf_rel(&mut trunc_img, bad_align.as_slice()).is_err(), "non-pow2 align rejected");
 }
+
+fn synth_elf_section(sec_name: &str, sh_type: u64, sh_flags: u64, sec_bytes: &[u8], sec_align: u64, syms_spec: &[(&str, u8, u8, u64, u64, u64)], relas: &[(u64, u64, u64, i64)]) -> vec.Vec<u8> {
+    let mut out = vec_zero(64);
+    let mut shstr = vec.Vec::<u8>.new();
+    shstr.push(0);
+    let s_sec_nm = elf.sh_name(&mut shstr, sec_name);
+    let rela_nm_s = f".rela{sec_name}";
+    let s_rela_nm = elf.sh_name(&mut shstr, rela_nm_s.as_str());
+    let s_sym_nm = elf.sh_name(&mut shstr, ".symtab");
+    let s_str_nm = elf.sh_name(&mut shstr, ".strtab");
+    let s_shstr_nm = elf.sh_name(&mut shstr, ".shstrtab");
+
+    let sec_off = elf.align_up(64, if sec_align == 0 then 1 else sec_align);
+    elf.pad_to(&mut out, sec_off);
+    out.extend_from_slice(sec_bytes);
+
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut symtab = vec_zero(24);
+    let mut nlocal: u64 = 1;
+    for i in 0..syms_spec.len() {
+        let (nm, bind, stt, shndx, val, sz) = syms_spec[i];
+        let off = if nm.len() == 0 then 0u32 else elf.sym_name(&mut strtab, mem.str_bytes(nm));
+        put_sym_raw(&mut symtab, off, (bind << 4) | stt, shndx, val, sz);
+        if bind == 0 { nlocal = nlocal + 1; }
+    }
+    let sym_off = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, sym_off);
+    out.extend_from_slice(symtab.as_slice());
+
+    let str_off = out.len() as u64;
+    out.extend_from_slice(strtab.as_slice());
+
+    let mut rela = vec.Vec::<u8>.new();
+    for i in 0..relas.len() {
+        let (r_off, r_sym, r_ty, r_add) = relas[i];
+        put_rela_raw(&mut rela, r_off, r_sym, r_ty, r_add);
+    }
+    let rela_off = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, rela_off);
+    out.extend_from_slice(rela.as_slice());
+
+    let shstr_off = out.len() as u64;
+    out.extend_from_slice(shstr.as_slice());
+
+    let shoff = elf.align_up(out.len() as u64, 8);
+    elf.pad_to(&mut out, shoff);
+    put_shdr_raw(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    put_shdr_raw(&mut out, s_sec_nm, sh_type, sh_flags, sec_off, sec_bytes.len() as u64, 0, 0, sec_align, 0);
+    put_shdr_raw(&mut out, s_sym_nm, 2, 0, sym_off, symtab.len() as u64, 3, nlocal, 8, 24);
+    put_shdr_raw(&mut out, s_str_nm, 3, 0, str_off, strtab.len() as u64, 0, 0, 1, 0);
+    put_shdr_raw(&mut out, s_rela_nm, 4, 0x40, rela_off, rela.len() as u64, 2, 1, 8, 24);
+    put_shdr_raw(&mut out, s_shstr_nm, 3, 0, shstr_off, shstr.len() as u64, 0, 0, 1, 0);
+
+    let mut hdr = vec.Vec::<u8>.new();
+    elf.ehdr(&mut hdr, 1, image.M_AARCH64, 0, 0, shoff, 6);
+    elf.copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+    return out;
+}
+
+fn find_sym_info(e: &[u8], name: &str) -> Option<(u8, u64)> {
+    let si = find_sec(e, ".symtab");
+    let sti = find_sec(e, ".strtab");
+    if si == 0 || sti == 0 { return Option.None; }
+    let sym_off = elfin.rd64(e, rd_shdr(e, si) + 24) as usize;
+    let sym_sz = elfin.rd64(e, rd_shdr(e, si) + 32) as usize;
+    let str_off = elfin.rd64(e, rd_shdr(e, sti) + 24) as usize;
+    let n = sym_sz / 24;
+    for i in 1..n {
+        let at = sym_off + 24 * i;
+        if c_str_eq(e, str_off + (reloc.rd32(e, at) as usize), name) {
+            return Option.Some((e[at + 4], elfin.rd64(e, at + 8)));
+        }
+    }
+    return Option.None;
+}
+
+test fn debug_intrasection_text_reloc_targets_body() {
+    let mut t = [0u8; 20];
+    reloc.wr32(&mut t, 0, 0xd280_00e0);
+    reloc.wr32(&mut t, 4, 0x9400_0000);
+    reloc.wr32(&mut t, 8, 0xd65f_03c0);
+    reloc.wr32(&mut t, 12, 0x9100_7800);
+    reloc.wr32(&mut t, 16, 0xd65f_03c0);
+    let obj = synth_elf_rel(&t, 4, &[
+        ("", 0u8, 3u8, 1u64, 0u64, 0u64),
+        ("boot", 1u8, 2u8, 1u64, 0u64, 12u64),
+        ("second", 1u8, 2u8, 1u64, 12u64, 8u64),
+    ], &[
+        (4u64, 1u64, 283u64, 12i64),
+    ]);
+    let mut opts = image.Options.debug(image.M_AARCH64);
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let dummy = img.declare(mem.str_bytes("stave_fn"));
+    debug.assert(img.define_func(dummy, &[0xc0u8, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "dummy");
+    elfin.merge_elf_rel(&mut img, obj.as_slice()).unwrap();
+    let boot = img.lookup(mem.str_bytes("boot"));
+    debug.assert(boot != image.NONE && img.set_entry(boot), "entry boot");
+    let linked = elf.link(&img).unwrap();
+    let e = linked.as_slice();
+    let boot_va = find_sym_value(e, "boot").unwrap();
+    let sec_va = find_sym_value(e, "second").unwrap();
+    debug.assert(sec_va == boot_va + 12, "second follows boot");
+    let ti = find_sec(e, ".text");
+    let t_va = elfin.rd64(e, rd_shdr(e, ti) + 16);
+    let t_off = elfin.rd64(e, rd_shdr(e, ti) + 24);
+    let bl_off = (t_off + (boot_va + 4 - t_va)) as usize;
+    let word = reloc.rd32(e, bl_off);
+    debug.assert((word & 0xfc00_0000) == 0x9400_0000, "bl instruction");
+    let mut imm = (word & 0x03ff_ffff) as i64;
+    if (imm & 0x0200_0000) != 0 { imm = imm - 0x0400_0000; }
+    let tgt = ((boot_va + 4) as% i64 + imm * 4) as% u64;
+    debug.assert(tgt == sec_va, "bl targets second body, not jump table");
+}
+
+test fn custom_vectors_section_and_unsupported_alloc_section() {
+    let mut code = [0u8; 8];
+    reloc.wr32(&mut code, 0, 0xd280_0520);
+    reloc.wr32(&mut code, 4, 0xd65f_03c0);
+    let no_relas: [(u64, u64, u64, i64); 0] = [];
+    let vecs = synth_elf_section(".vectors", 1u64, 6u64, &code, 2048u64, &[
+        ("", 0u8, 3u8, 1u64, 0u64, 0u64),
+        ("vectors", 1u8, 2u8, 1u64, 0u64, 8u64),
+    ], &no_relas);
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    elfin.merge_elf_rel(&mut img, vecs.as_slice()).unwrap();
+    let vid = img.lookup(mem.str_bytes("vectors"));
+    debug.assert(vid != image.NONE && img.set_entry(vid), "vectors present");
+    let linked = elf.link(&img).unwrap();
+    let v_va = find_sym_value(linked.as_slice(), "vectors").unwrap();
+    debug.assert((v_va & 0x7ff) == 0, "vectors 2048-aligned");
+
+    let bad = synth_elf_section(".weird", 99u64, 2u64, &code, 4u64, &[("", 0u8, 3u8, 1u64, 0u64, 0u64)], &no_relas);
+    let mut bad_img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    debug.assert(elfin.merge_elf_rel(&mut bad_img, bad.as_slice()).is_err(), "unsupported sh_type rejected");
+}
+
+test fn weak_symbols_and_strong_override_both_orders() {
+    let mut use_code = [0u8; 4];
+    reloc.wr32(&mut use_code, 0, 0x9400_0000);
+    let use_obj = synth_elf_rel(&use_code, 4, &[
+        ("boot", 1u8, 2u8, 1u64, 0u64, 4u64),
+        ("get", 1u8, 2u8, 0u64, 0u64, 0u64),
+    ], &[(0u64, 2u64, 283u64, 0i64)]);
+    let mut wk_code = [0u8; 8];
+    reloc.wr32(&mut wk_code, 0, 0xd280_0520);
+    reloc.wr32(&mut wk_code, 4, 0xd65f_03c0);
+    let no_relas: [(u64, u64, u64, i64); 0] = [];
+    let wk_obj = synth_elf_rel(&wk_code, 4, &[
+        ("get", 2u8, 2u8, 1u64, 0u64, 8u64),
+    ], &no_relas);
+    let mut st_code = [0u8; 8];
+    reloc.wr32(&mut st_code, 0, 0xd280_0540);
+    reloc.wr32(&mut st_code, 4, 0xd65f_03c0);
+    let st_obj = synth_elf_rel(&st_code, 4, &[
+        ("get", 1u8, 2u8, 1u64, 0u64, 8u64),
+    ], &no_relas);
+
+    let mut img_w = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    elfin.merge_elf_rel(&mut img_w, use_obj.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img_w, wk_obj.as_slice()).unwrap();
+    let _ = img_w.set_entry(img_w.lookup(mem.str_bytes("boot")));
+    let ew = elf.link(&img_w).unwrap();
+    let (wb, _) = find_sym_info(ew.as_slice(), "get").unwrap();
+    debug.assert((wb >> 4) == 2, "weak binding emitted");
+
+    let mut img_ws = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    elfin.merge_elf_rel(&mut img_ws, use_obj.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img_ws, wk_obj.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img_ws, st_obj.as_slice()).unwrap();
+    let _ = img_ws.set_entry(img_ws.lookup(mem.str_bytes("boot")));
+    let ews_v = elf.link(&img_ws).unwrap();
+    let ews = ews_v.as_slice();
+    let (wsb, get_ws_va) = find_sym_info(ews, "get").unwrap();
+    debug.assert((wsb >> 4) == 1, "strong overrides weak");
+    let boot_ws_va = find_sym_value(ews, "boot").unwrap();
+    let ti_ws = find_sec(ews, ".text");
+    let t_ws_va = elfin.rd64(ews, rd_shdr(ews, ti_ws) + 16);
+    let t_ws_off = elfin.rd64(ews, rd_shdr(ews, ti_ws) + 24);
+    debug.assert(reloc.rd32(ews, (t_ws_off + (get_ws_va - t_ws_va)) as usize) == 0xd280_0540, "strong body wins after weak");
+    let bl_ws = reloc.rd32(ews, (t_ws_off + (boot_ws_va - t_ws_va)) as usize);
+    debug.assert((bl_ws & 0xfc00_0000) == 0x9400_0000, "bl emitted");
+    let mut imm_ws = (bl_ws & 0x03ff_ffff) as i64;
+    if (imm_ws & 0x0200_0000) != 0 { imm_ws = imm_ws - 0x0400_0000; }
+    debug.assert(((boot_ws_va as% i64) + imm_ws * 4) as% u64 == get_ws_va, "bl targets strong get");
+
+    let mut img_sw = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    elfin.merge_elf_rel(&mut img_sw, use_obj.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img_sw, st_obj.as_slice()).unwrap();
+    elfin.merge_elf_rel(&mut img_sw, wk_obj.as_slice()).unwrap();
+    let _ = img_sw.set_entry(img_sw.lookup(mem.str_bytes("boot")));
+    let esw_v = elf.link(&img_sw).unwrap();
+    let esw = esw_v.as_slice();
+    let (swb, get_sw_va) = find_sym_info(esw, "get").unwrap();
+    debug.assert((swb >> 4) == 1, "weak ignored after strong");
+    let boot_sw_va = find_sym_value(esw, "boot").unwrap();
+    let ti_sw = find_sec(esw, ".text");
+    let t_sw_va = elfin.rd64(esw, rd_shdr(esw, ti_sw) + 16);
+    let t_sw_off = elfin.rd64(esw, rd_shdr(esw, ti_sw) + 24);
+    debug.assert(reloc.rd32(esw, (t_sw_off + (get_sw_va - t_sw_va)) as usize) == 0xd280_0540, "strong body preserved before weak");
+    let bl_sw = reloc.rd32(esw, (t_sw_off + (boot_sw_va - t_sw_va)) as usize);
+    debug.assert((bl_sw & 0xfc00_0000) == 0x9400_0000, "bl emitted");
+    let mut imm_sw = (bl_sw & 0x03ff_ffff) as i64;
+    if (imm_sw & 0x0200_0000) != 0 { imm_sw = imm_sw - 0x0400_0000; }
+    debug.assert(((boot_sw_va as% i64) + imm_sw * 4) as% u64 == get_sw_va, "bl targets strong get");
+}

@@ -446,10 +446,22 @@ fix = { description = "write `{enum}.{name}`", edits = [{ at = "primary", replac
 code = "E0104"
 severity = "error"
 area = "resolve"
-rule = "more than one `allocator` declaration in a binary"
+rule = "more than one `allocator` declaration in a binary, or an `allocator` module missing one of `try_alloc`, `try_realloc`, `free` (case `missing`) or defining one with the wrong signature or as generic/variadic/bodiless (case `signature`)"
+holes = { module = "path", name = "name", sig = "text-literal" }
+choices = { sig = ["`fn(usize, usize) -> *mut u8`", "`fn(*mut u8, usize, usize, usize) -> *mut u8`", "`fn(*mut u8, usize, usize)`"] }
 message = "more than one `allocator` declaration in this binary"
 labels = [{ at = "primary", text = "another `allocator` declaration" }, { at = "first", text = "first `allocator` declaration here" }]
 fix = { description = "keep one `allocator` declaration in the binary and remove the others" }
+
+[diag.cases.missing]
+message = "allocator module `{module}` is missing `{name}`"
+labels = [{ at = "primary", text = "`allocator` declaration here" }]
+fix = { description = "define `fn {name}` in `{module}` with signature {sig}" }
+
+[diag.cases.signature]
+message = "allocator function `{name}` in `{module}` must have signature {sig}"
+labels = [{ at = "primary", text = "wrong signature for `{name}`" }, { at = "allocator", text = "`allocator` declaration here" }]
+fix = { description = "change `{name}` to be a non-generic, non-variadic `fn` with signature {sig}" }
 
 [[diag]]
 code = "E0105"
@@ -2124,7 +2136,7 @@ fix = { description = "pass `*const {type}` (or `*mut {type}`) instead" }
 code = "E0805"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "`extern \"stave-intrinsic\"` outside the shipped `std`, `runtime`, and `runtime-gpu` packages, or a name or signature not in `contracts/intrinsics.md`"
+rule = "`extern \"stave-intrinsic\"` outside the shipped `std`, `runtime`, and `runtime-gpu` packages, a name or signature not in `contracts/intrinsics.md`, or a bare-metal intrinsic operand that is not constant, out of range, or not an allowed system register encoding"
 holes = { name = "name" }
 message = "`extern \"stave-intrinsic\"` is only allowed in the `std`, `runtime`, and `runtime-gpu` packages"
 labels = [{ at = "primary", text = "intrinsic import outside the shipped packages" }]
@@ -2134,6 +2146,21 @@ fix = { description = "remove the intrinsic import and call the `std` function t
 message = "`{name}` is not a Stave intrinsic with this signature"
 labels = [{ at = "primary", text = "not in the intrinsic table" }]
 fix = { description = "use the name and signature exactly as listed in contracts/intrinsics.md" }
+
+[diag.cases.const-arg]
+message = "`{name}` requires a compile-time constant operand"
+labels = [{ at = "primary", text = "expected a constant operand" }]
+fix = { description = "pass a compile-time constant expression to `{name}`" }
+
+[diag.cases.arg-range]
+message = "operand to `{name}` is out of range"
+labels = [{ at = "primary", text = "operand out of range" }]
+fix = { description = "use an immediate value within the range allowed by `{name}`" }
+
+[diag.cases.sysreg]
+message = "`{name}` operand is not an allowed AArch64 system register encoding"
+labels = [{ at = "primary", text = "disallowed or unknown system register encoding" }]
+fix = { description = "use an encoding from the system register table in contracts/bare-metal.md" }
 
 [[diag]]
 code = "E0806"

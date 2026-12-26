@@ -452,6 +452,41 @@ fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fa
     return bind_x0(g, res);
 }
 
+fn emit_copy_bytes_gpr(g: &mut cg.Cg, args: cg.Args) -> Result<(), cg.Fault> {
+    if args.n != 3 { return Result.Err(cg.bad("copy_bytes argument count")); }
+    g.flush_all()?;
+    load_arg_x(g, args, 0, cg.xr(0))?;
+    load_arg_x(g, args, 1, cg.xr(1))?;
+    load_arg_x(g, args, 2, cg.xr(2))?;
+    let done = g.a.new_label();
+    let loop_l = g.a.new_label();
+    cg.ck(g.a.cbz(cg.X, cg.xr(2), done))?;
+    cg.ck(g.a.bind(loop_l))?;
+    cg.ck(g.a.ldr(inst.MemSize.B, cg.xr(3), inst.Addr.Post(cg.xr(1), 1)))?;
+    cg.ck(g.a.str(inst.MemSize.B, cg.xr(3), inst.Addr.Post(cg.xr(0), 1)))?;
+    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.xr(2), cg.xr(2), 1))?;
+    cg.ck(g.a.cbnz(cg.X, cg.xr(2), loop_l))?;
+    cg.ck(g.a.bind(done))?;
+    return Result.Ok(());
+}
+
+fn emit_fill_bytes_gpr(g: &mut cg.Cg, args: cg.Args) -> Result<(), cg.Fault> {
+    if args.n != 3 { return Result.Err(cg.bad("fill_bytes argument count")); }
+    g.flush_all()?;
+    load_arg_x(g, args, 0, cg.xr(0))?;
+    load_arg_x(g, args, 1, cg.xr(1))?;
+    load_arg_x(g, args, 2, cg.xr(2))?;
+    let done = g.a.new_label();
+    let loop_l = g.a.new_label();
+    cg.ck(g.a.cbz(cg.X, cg.xr(2), done))?;
+    cg.ck(g.a.bind(loop_l))?;
+    cg.ck(g.a.str(inst.MemSize.B, cg.xr(1), inst.Addr.Post(cg.xr(0), 1)))?;
+    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.xr(2), cg.xr(2), 1))?;
+    cg.ck(g.a.cbnz(cg.X, cg.xr(2), loop_l))?;
+    cg.ck(g.a.bind(done))?;
+    return Result.Ok(());
+}
+
 fn emit_raw_call(g: &mut cg.Cg, args: cg.Args, gf: u32, missing: &str, what: &str) -> Result<(), cg.Fault> {
     if gf == cg.NONE { return Result.Err(cg.bad(missing)); }
     let sym = g.cx.func_sym(gf)?;
@@ -669,10 +704,12 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return Result.Ok(());
         }
         Intr.CopyBytes => {
+            if g.cx.no_fp { return emit_copy_bytes_gpr(g, args); }
             let gf = g.cx.copy_raw_fn;
             return emit_raw_call(g, args, gf, "intrinsic.copy_bytes without `std.slice.copy_raw`", "copy_bytes callee parameter layout");
         }
         Intr.FillBytes => {
+            if g.cx.no_fp { return emit_fill_bytes_gpr(g, args); }
             let gf = g.cx.fill_raw_fn;
             return emit_raw_call(g, args, gf, "intrinsic.fill_bytes without `std.slice.fill_raw`", "fill_bytes callee parameter layout");
         }

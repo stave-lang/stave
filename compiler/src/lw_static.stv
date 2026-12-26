@@ -186,7 +186,7 @@ impl lw.Lower {
                 self.internal(NONE, "a const value that does not have the shape of its type");
                 return false;
             }
-            if vk == consteval.VK_AGG || vk == consteval.VK_REP || vk == consteval.VK_VARIANT {
+            if vk == consteval.VK_AGG || vk == consteval.VK_REP || vk == consteval.VK_VARIANT || vk == consteval.VK_PACKED {
                 let key = ((u as u64) << 32) | (vid as u64);
                 let mid = memo.get(key);
                 if mid != NONE {
@@ -252,6 +252,27 @@ impl lw.Lower {
                 let xs = self.tab.x(u);
                 let len = ((xs[1] as u64) << 32) | (xs[2] as u64);
                 let stride = self.tq.lay.ly.size.as_slice()[elem as usize];
+                if vk == consteval.VK_PACKED {
+                    let (tag, plen, raw) = pool.packed_parts(vid);
+                    if plen != len || (consteval.packed_width(tag) as u64) != stride {
+                        self.internal(NONE, "a const value that does not have the shape of its type");
+                        return false;
+                    }
+                    let img = image.as_mut_slice();
+                    let dst = off as usize;
+                    if dst + raw.len() > img.len() {
+                        self.internal(NONE, "a const value that does not fit a static's image");
+                        return false;
+                    }
+                    if raw.len() > 0 { (&mut img[dst..dst + raw.len()]).copy_from(raw); }
+                    let refs0 = r_off.len() as u64;
+                    s_act.push(WI_DAG_FIN);
+                    s_ty.push(u);
+                    s_vid.push(vid);
+                    s_off.push(off);
+                    s_aux.push(refs0);
+                    continue;
+                }
                 if vk == consteval.VK_AGG {
                     let kids = pool.agg_kids(vid);
                     if kids.len() as u64 != len {

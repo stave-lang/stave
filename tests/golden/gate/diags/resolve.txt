@@ -1,4 +1,28 @@
 # diags resolve
+=== conformance/resolve/alloc_bad_sig
+src/alloc_mod.stv:1:8: error[E0104]: allocator function `try_alloc` in `alloc_mod` must have signature `fn(usize, usize) -> *mut u8`
+  src/alloc_mod.stv:1:8: wrong signature for `try_alloc`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: change `try_alloc` to be a non-generic, non-variadic `fn` with signature `fn(usize, usize) -> *mut u8`
+=== conformance/resolve/alloc_empty
+src/main.stv:3:1: error[E0104]: allocator module `alloc_mod` is missing `free`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: define `fn free` in `alloc_mod` with signature `fn(*mut u8, usize, usize)`
+src/main.stv:3:1: error[E0104]: allocator module `alloc_mod` is missing `try_alloc`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: define `fn try_alloc` in `alloc_mod` with signature `fn(usize, usize) -> *mut u8`
+src/main.stv:3:1: error[E0104]: allocator module `alloc_mod` is missing `try_realloc`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: define `fn try_realloc` in `alloc_mod` with signature `fn(*mut u8, usize, usize, usize) -> *mut u8`
+=== conformance/resolve/alloc_generic
+src/alloc_mod.stv:1:8: error[E0104]: allocator function `try_alloc` in `alloc_mod` must have signature `fn(usize, usize) -> *mut u8`
+  src/alloc_mod.stv:1:8: wrong signature for `try_alloc`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: change `try_alloc` to be a non-generic, non-variadic `fn` with signature `fn(usize, usize) -> *mut u8`
+=== conformance/resolve/alloc_missing
+src/main.stv:3:1: error[E0104]: allocator module `alloc_mod` is missing `try_realloc`
+  src/main.stv:3:1: `allocator` declaration here
+  fix: define `fn try_realloc` in `alloc_mod` with signature `fn(*mut u8, usize, usize, usize) -> *mut u8`
 === conformance/resolve/cycle
 src/a.stv:1:1: error[E0102]: import cycle through module `a`
   src/a.stv:1:1: `a` starts the cycle here

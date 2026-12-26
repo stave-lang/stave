@@ -237,17 +237,13 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         let s_ta = modules.lookup(&nm.tab, mem.str_bytes("try_alloc"));
         let s_tr = modules.lookup(&nm.tab, mem.str_bytes("try_realloc"));
         let s_fr = modules.lookup(&nm.tab, mem.str_bytes("free"));
-        if s_ta != NONE {
-            let d = ds.module_item(m, s_ta);
-            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_try_alloc = d; }
-        }
-        if s_tr != NONE {
-            let d = ds.module_item(m, s_tr);
-            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_try_realloc = d; }
-        }
-        if s_fr != NONE {
-            let d = ds.module_item(m, s_fr);
-            if d != NONE && ds.kind.as_slice()[d as usize] == decls.DK_FN { kn.user_free = d; }
+        let d_ta = if s_ta != NONE then ds.module_item(m, s_ta) else NONE;
+        let d_tr = if s_tr != NONE then ds.module_item(m, s_tr) else NONE;
+        let d_fr = if s_fr != NONE then ds.module_item(m, s_fr) else NONE;
+        if d_ta != NONE && d_tr != NONE && d_fr != NONE && ds.kind.as_slice()[d_ta as usize] == decls.DK_FN && ds.kind.as_slice()[d_tr as usize] == decls.DK_FN && ds.kind.as_slice()[d_fr as usize] == decls.DK_FN && !ds.require_body(d_ta) && !ds.require_body(d_tr) && !ds.require_body(d_fr) {
+            kn.user_try_alloc = d_ta;
+            kn.user_try_realloc = d_tr;
+            kn.user_free = d_fr;
         }
         break;
     }

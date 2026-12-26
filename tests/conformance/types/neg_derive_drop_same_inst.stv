@@ -1,0 +1,8 @@
+//~ CHECK-ONLY
+import std.clone;
+
+struct G<T> { n: u32, t: Option<T> }
+impl Drop for G<u32> { fn drop(&mut self) {} }
+impl clone.Clone for G<u32> {} //~ ERROR E0222
+
+fn main() {}

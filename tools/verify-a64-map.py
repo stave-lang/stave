@@ -212,8 +212,14 @@ def verify(map_path, elf_path, objdump_bin):
             stub_off = fn["stub"]
             assert stub_off + 4 <= len(sec_bytes), f"{fn['sym']}: stub out of .text"
             sw = struct.unpack_from("<I", sec_bytes, stub_off)[0]
-            assert (sw & 0xFC000000) == 0x14000000, f"{fn['sym']}: stub is not B"
-            stgt = decode_branch_target(sw, stub_off)
+            if sw == 0xD503245F:
+                assert stub_off + 8 <= len(sec_bytes), f"{fn['sym']}: bti stub out of .text"
+                bw = struct.unpack_from("<I", sec_bytes, stub_off + 4)[0]
+                assert (bw & 0xFC000000) == 0x14000000, f"{fn['sym']}: bti stub is not B"
+                stgt = decode_branch_target(bw, stub_off + 4)
+            else:
+                assert (sw & 0xFC000000) == 0x14000000, f"{fn['sym']}: stub is not B"
+                stgt = decode_branch_target(sw, stub_off)
             assert stgt == lo, f"{fn['sym']}: stub targets {hex(stgt)} != {hex(lo)}"
 
         if fn["frame"] is None:

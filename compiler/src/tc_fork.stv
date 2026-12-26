@@ -29,6 +29,12 @@ impl core.Drop for Fork {
         give_back(&mut a.uses.item_lo, &b.uses.item_lo);
         give_back(&mut a.uses.node_at, &b.uses.node_at);
         give_back(&mut a.uses.node_lo, &b.uses.node_lo);
+        give_back(&mut a.consts.v_kind, &b.consts.v_kind);
+        give_back(&mut a.consts.v_a, &b.consts.v_a);
+        give_back(&mut a.consts.v_b, &b.consts.v_b);
+        give_back(&mut a.consts.v_bytes, &b.consts.v_bytes);
+        give_back(&mut a.consts.v_kids, &b.consts.v_kids);
+        give_back(&mut a.consts.v_str, &b.consts.v_str);
     }
 }
 
@@ -94,21 +100,30 @@ fn gens(g: &consteval.Gens) -> consteval.Gens {
 }
 
 fn consts(c: &consteval.Consts) -> consteval.Consts {
-    return consteval.Consts.{
-        state: col(&c.state),
-        ty: col(&c.ty),
-        neg: col(&c.neg),
-        mag: col(&c.mag),
-        val: col(&c.val),
-        dfr: col(&c.dfr),
-        v_kind: col(&c.v_kind),
-        v_a: col(&c.v_a),
-        v_b: col(&c.v_b),
-        v_bytes: col(&c.v_bytes),
-        v_kids: col(&c.v_kids),
-        v_str: col(&c.v_str),
-        last_val: c.last_val,
-    };
+    unsafe("the pool vectors are read-only while forked, and Fork.drop returns them before main changes or ends") {
+        return consteval.Consts.{
+            state: col(&c.state),
+            ty: col(&c.ty),
+            neg: col(&c.neg),
+            mag: col(&c.mag),
+            val: col(&c.val),
+            dfr: col(&c.dfr),
+            v_kind: lent(&c.v_kind),
+            v_a: lent(&c.v_a),
+            v_b: lent(&c.v_b),
+            v_bytes: lent(&c.v_bytes),
+            v_kids: lent(&c.v_kids),
+            v_str: lent(&c.v_str),
+            shared: true,
+            own_v_kind: vec.Vec::<u8>.new(),
+            own_v_a: vec.Vec::<u32>.new(),
+            own_v_b: vec.Vec::<u64>.new(),
+            own_v_bytes: vec.Vec::<u64>.new(),
+            own_v_kids: vec.Vec::<u32>.new(),
+            own_v_str: vec.Vec::<u8>.new(),
+            last_val: c.last_val,
+        };
+    }
 }
 
 fn lay(l: &consteval.Lay) -> consteval.Lay {

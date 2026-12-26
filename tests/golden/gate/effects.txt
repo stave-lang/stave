@@ -283,6 +283,14 @@ src/main.stv: main.id<u32>: none
 src/main.stv: main.apply: none
 src/main.stv: main.main: trap rec unsafe
 src/main.stv: main.main.0: none
+=== conformance/resolve/alloc_bad_sig exit 1
+-- codes: E0104
+=== conformance/resolve/alloc_empty exit 1
+-- codes: E0104
+=== conformance/resolve/alloc_generic exit 1
+-- codes: E0104
+=== conformance/resolve/alloc_missing exit 1
+-- codes: E0104
 === conformance/resolve/cycle exit 1
 -- codes: E0102
 === conformance/resolve/import_ambiguous exit 1
@@ -9891,8 +9899,16 @@ contracts_unsafe_fn.stv: main.main: trap unsafe
 -- codes: E0004 E0101
 === conformance/types/derive_drop.stv exit 1
 -- codes: E0222
+=== conformance/types/derive_drop_other_inst.stv exit 0
+derive_drop_other_inst.stv: main.G.drop: none
+derive_drop_other_inst.stv: main.main: alloc trap io block
+derive_drop_other_inst.stv: main.G.clone: none
 === conformance/types/derive_fields_neg.stv exit 1
 -- codes: E0222
+=== conformance/types/derive_rec_hand_vec.stv exit 0
+derive_rec_hand_vec.stv: main.Wrap.clone<Vec<Tree>>: alloc trap rec
+derive_rec_hand_vec.stv: main.Tree.clone: alloc trap rec
+derive_rec_hand_vec.stv: main.main: alloc trap rec io block
 === conformance/types/derive_recursive.stv exit 1
 -- codes: E0222
 === conformance/types/derive_recursive_clone.stv exit 1
@@ -10169,6 +10185,8 @@ method_value_args_run.stv: main.main: alloc trap io block
 -- codes: E0101 E0201
 === conformance/types/neg_const_arg_unresolved_step.stv exit 1
 -- codes: E0101 E0201
+=== conformance/types/neg_const_call_syntax_err.stv exit 1
+-- codes: E0004
 === conformance/types/neg_const_call_unresolved.stv exit 1
 -- codes: E0101
 === conformance/types/neg_const_cond_dead_arm.stv exit 1
@@ -10201,6 +10219,14 @@ method_value_args_run.stv: main.main: alloc trap io block
 -- codes: E0904
 === conformance/types/neg_const_run_trap.stv exit 1
 -- codes: E0904
+=== conformance/types/neg_const_size_cycle.stv exit 1
+-- codes: E0904 E0911
+=== conformance/types/neg_derive_drop_same_inst.stv exit 1
+-- codes: E0222
+=== conformance/types/neg_derive_dup_field.stv exit 1
+-- codes: E0105
+=== conformance/types/neg_derive_rec_wrap.stv exit 1
+-- codes: E0222
 === conformance/types/neg_e0101_pattern_path.stv exit 1
 -- codes: E0101
 === conformance/types/neg_e0101_unimported_vec.stv exit 1

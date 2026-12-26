@@ -956,7 +956,17 @@ fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &Ba
             opts.phys_addr = bare.phys_addr;
         }
     }
+    opts.bti = bare.bti;
     let mut img = image.Image.new(mach, opts);
+    if bytes.is_none_target(rm.target) {
+        let opt_err = elf.check_opts(&img);
+        if opt_err.len() > 0 {
+            bytes.push_str(err, "stave: ");
+            err.extend_from_slice(opt_err.as_slice());
+            err.push(10);
+            return Result.Err(EXIT_USAGE);
+        }
+    }
     let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
     let map_ref = match map_data {
         Option.Some(mp) => Option.Some(mp),
