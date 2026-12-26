@@ -1,6 +1,8 @@
 //~ CHECK-ONLY
 import std.io;
 import std.mem;
+import std.string;
+import std.sync;
 import std.vec;
 
 struct Lin {
@@ -284,5 +286,144 @@ fn wild_after_wild(p: (Option<Lin>, Option<Lin>)) {
         _ => {}
     }
 }
+
+struct Slip {
+    name: string.String,
+    n: u32,
+}
+
+impl MustConsume for Slip {}
+
+impl Slip {
+    fn end(self) {}
+
+    fn parts(self) -> string.String {
+        let Slip.{ name, n: _ } = self;
+        return name;
+    }
+}
+
+fn slip() -> Slip {
+    return Slip.{ name: string.String.new(), n: 1 };
+}
+
+fn apart_outside(s: Slip) {
+    let Slip.{ name, n: _ } = s; //~ ERROR E1104
+    let _n = name;
+}
+
+fn apart_inside(o: Option<Slip>) {
+    match o {
+        Option.Some(Slip.{ name, n: _ }) => { let _n = name; } //~ ERROR E1104
+        Option.None => {}
+    }
+}
+
+impl Lin {
+    fn swapped(self, slot: &mut Lin) {
+        let mut s = self;
+        mem.swap(&mut s, slot);
+    } //~ ERROR E1104
+
+    fn swapped_back(self, slot: &mut Lin) {
+        let mut s = self;
+        mem.swap(&mut s, slot);
+        s.end();
+    }
+
+    fn touched(self) {
+        let mut s = self;
+        s.touch();
+    }
+
+    fn touch(&mut self) {
+        self.id = self.id + 1;
+    }
+}
+
+enum Job {
+    Busy(Lin),
+    Idle,
+}
+
+impl MustConsume for Job {}
+
+impl Job {
+    fn start(&mut self) {
+        mem.forget(mem.replace(self, Job.Busy(mk(1))));
+    }
+
+    fn end(self) {
+        let mut s = self;
+        match s {
+            Job.Busy(l) => { l.end(); }
+            Job.Idle => { s.start(); }
+        }
+    } //~ ERROR E1104
+}
+
+struct Shown<T> {
+    m: sync.Mutex<Option<T>, 1>,
+}
+
+impl<T> Display for Shown<T> {
+    fn fmt<W: Write>(&self, w: &mut W) {
+        let mut g = self.m.lock();
+        let _ = mem.replace(g.get_mut(), Option::<T>.None);
+        w.write_str("shown");
+    }
+}
+
+fn hole(b: &Shown<Lin>, c: &Shown<u32>) -> string.String {
+    let _ok = f"{c}";
+    return f"{b}"; //~ ERROR E1104
+}
+
+const HELD: Option<Lin> = Option.Some(Lin.{ id: 1 });
+
+fn const_in_parens() {
+    let _a = ((HELD));
+} //~ ERROR E1104
+
+struct Refill {
+    o: Option<Lin>,
+}
+
+impl Drop for Refill {
+    fn drop(&mut self) {
+        mem.forget(mem.replace(&mut self.o, Option.Some(mk(1))));
+    }
+}
+
+fn refilled() {
+    let _r = Refill.{ o: Option.None };
+} //~ ERROR E1104
+
+fn arm_of_lines(o: Option<Lin>) {
+    match o {
+        Option.Some(l) => {
+            let _n = l.id;
+        } //~ ERROR E1104
+        Option.None => {}
+    }
+}
+
+fn other_number(p: (Option<Lin>, u32)) {
+    match p {
+        (Option.Some(l), 0..9) => { l.end(); }
+        (_, 5..=9) => {}
+        (Option.Some(l), _) => { l.end(); }
+        (Option.None, _) => {}
+    }
+} //~ ERROR E1104
+
+fn arm_before_by_guard(p: (Option<Lin>, u32), c: bool) {
+    match p {
+        (Option.Some(l), 0) if c => { l.end(); }
+        (_, 0) => {}
+        (Option.Some(l), _) => { l.end(); }
+        (Option.None, _) => {}
+    }
+} //~ ERROR E1104
 
 fn main() {}

@@ -664,7 +664,9 @@ takes it by `self`, or moved out, and an implicit drop on any path is E1104, als
 of `?`. The types are `std.gpu.Launch` and every type with `impl MustConsume for T {}`.
 
 A value that holds one (a struct, tuple, array, or enum with a part of such a type) must be taken
-apart, and each part consumed. What counts as an implicit drop:
+apart, and each part consumed. The must-consume value itself is taken apart by a pattern only in a
+`self` method of its type; anywhere else a pattern that moves a part out of it is E1104. A
+must-consume type is not `Flat` (E1407). What counts as an implicit drop:
 
 - the end of the scope, a `return`, `break`, `continue`, or `?` while the value may be held on some
   path; also in a `self` method of a type that only holds one. In a `self` method of the
@@ -675,18 +677,22 @@ apart, and each part consumed. What counts as an implicit drop:
 - a part a pattern does not bind (`_`), an array element a `for` does not bind or does not reach,
   a value no name takes (`let _ = make();`), and the value `c.select(a, b)` does not pick;
 - a call of a generic fn or method that drops one, directly or through its own calls (`mem.drop`,
-  `unwrap_or`, `Vec.clear`; as a fn value too: `mem.drop::<T>`). A generic body is judged once for
+  `unwrap_or`, `Vec.clear`; as a fn value too: `mem.drop::<T>`; the `Display.fmt` an f-string hole
+  calls). A generic body is judged once for
   each set of types it is called with: the impl a bound reaches is the one those types pick, and
   `impl MustConsume for W<u32>` counts in `fn g<T>(w: W<T>)` where `T` is `u32`. The error is at the
-  call that fixes the types, or in the body when it drops one whatever the types are. A type whose
-  `Drop` impl drops such a value (`Vec<T>`) holds one for this rule, empty or not.
+  call that fixes the types, or in the body when the type of what it drops does not depend on them;
+  a loss that depends on them in a generic fn that no call reaches is not reported. A type whose
+  `Drop` impl drops such a value (`Vec<T>`), or that has a `Drop` impl and a part of a must-consume
+  type, holds one for this rule, empty or not.
 
 A `match`, a `let .. else`, and `?` tell the variants apart, in nested patterns too: where what is
 matched has no must-consume part (`Option.None`, `Result.Err(_)` of a `Result<Launch, Error>`), or
 earlier arms without a guard took every value that has one, nothing is left to consume. A test such
 as `is_some()` does not. `mem.forget` is a move (a view cannot be forgotten: E0412, `gpu.Launch`
 included). After `&mut` of a local its variant is unknown again, and it may hold must-consume parts
-again.
+again; in a `self` method, `&mut` of the value itself passed to a generic fn (`mem.swap`,
+`mem.replace`) puts a new value there, to be consumed like any other.
 
 ## §3 Locks and completion waits
 

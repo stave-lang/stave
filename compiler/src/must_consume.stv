@@ -9,6 +9,7 @@ import diag_borrow_sub;
 import diag_forget;
 import diag_sigs;
 import files;
+import generated.terminals;
 import gpu_types;
 import inst;
 import items;
@@ -23,11 +24,14 @@ import stmts;
 import tc_facts;
 import tc_rows;
 import tc_traits;
+import traits;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.search;
 import prims.sort;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -40,6 +44,7 @@ const MAX_NODES: usize = 200_000;
 const HOW_END: u8 = 0;
 const HOW_REPLACED: u8 = 1;
 const HOW_IGNORED: u8 = 2;
+const HOW_APART: u8 = 3;
 
 struct Cell {
     vs: u64,
@@ -72,14 +77,86 @@ struct Loss {
 
 impl Copy for Loss {}
 
+struct Held {
+    slot: u32,
+    cell: Cell,
+}
+
+impl Copy for Held {}
+
+struct Now {
+    cell: vec.Vec<Cell>,
+    on: vec.Vec<bool>,
+    slots: vec.Vec<u32>,
+}
+
+impl Now {
+    fn new(n: usize) -> Now {
+        return Now.{ cell: col.filled(n, EMPTY), on: col.filled(n, false), slots: vec.Vec::<u32>.new() };
+    }
+
+    fn at(&self, i: usize) -> Cell {
+        return self.cell.as_slice()[i];
+    }
+
+    fn set(&mut self, i: usize, c: Cell) {
+        self.cell.as_mut_slice()[i] = c;
+        if self.on.as_slice()[i] || !c.held() { return; }
+        self.on.as_mut_slice()[i] = true;
+        self.slots.push(i as% u32);
+    }
+
+    fn sorted(&mut self) {
+        let perm = sort.sort_perm(self.slots.as_slice());
+        let mut o = vec.Vec::<u32>.with_capacity(perm.len());
+        for i in 0..perm.len() { o.push(self.slots.as_slice()[perm.as_slice()[i] as usize]); }
+        self.slots = o;
+    }
+
+    fn reset(&mut self) {
+        for i in 0..self.slots.len() {
+            let k = self.slots.as_slice()[i] as usize;
+            self.cell.as_mut_slice()[k] = EMPTY;
+            self.on.as_mut_slice()[k] = false;
+        }
+        self.slots.clear();
+    }
+
+    fn save(&mut self, into: &mut vec.Vec<Held>) -> bool {
+        self.sorted();
+        let mut n: usize = 0;
+        let mut same = true;
+        for i in 0..self.slots.len() {
+            let k = self.slots.as_slice()[i];
+            let c = self.cell.as_slice()[k as usize];
+            if !c.held() { continue; }
+            if n < into.len() {
+                let was = into.as_slice()[n];
+                same = same && was.slot == k && was.cell.vs == c.vs && was.cell.own == c.own && was.cell.parts == c.parts && was.cell.sa == c.sa;
+                into.as_mut_slice()[n] = Held.{ slot: k, cell: c };
+            } else {
+                same = false;
+                into.push(Held.{ slot: k, cell: c });
+            }
+            n = n + 1;
+        }
+        if n < into.len() {
+            same = false;
+            into.truncate(n);
+        }
+        return same;
+    }
+}
+
 struct Slots {
     at: vec.Vec<u32>,
     loc: vec.Vec<u32>,
     row: vec.Vec<u32>,
     item: vec.Vec<bool>,
     entry: vec.Vec<Cell>,
+    lent: vec.Vec<u32>,
+    edge_key: vec.Vec<u64>,
     edge: vec.Vec<u32>,
-    edge_next: vec.Vec<u32>,
     left: vec.Vec<u32>,
     left_next: vec.Vec<u32>,
 }
@@ -91,6 +168,7 @@ struct Rows {
     own: vec.Vec<bool>,
     lost: vec.Vec<bool>,
     holds: vec.Vec<bool>,
+    fin: vec.Vec<bool>,
     drop: vec.Vec<u32>,
     lo: vec.Vec<u32>,
     p_variant: vec.Vec<u32>,
@@ -120,6 +198,7 @@ struct World {
     bodies: cg_flow.Callers,
     calls: cg_flow.Callers,
     memo: umap.Map,
+    text_ty: u32,
     cur_env: u32,
     cur_open: bool,
 }
@@ -147,6 +226,7 @@ impl Rows {
             own: vec.Vec::<bool>.new(),
             lost: vec.Vec::<bool>.new(),
             holds: vec.Vec::<bool>.new(),
+            fin: vec.Vec::<bool>.new(),
             drop: vec.Vec::<u32>.new(),
             lo: vec.Vec::<u32>.new(),
             p_variant: vec.Vec::<u32>.new(),
@@ -169,6 +249,7 @@ impl Rows {
         self.own.push(false);
         self.lost.push(false);
         self.holds.push(false);
+        self.fin.push(false);
         self.drop.push(NONE);
         return r;
     }
@@ -313,6 +394,7 @@ impl World {
                     for k in lo.as_slice()[v] as usize..lo.as_slice()[v + 1] as usize { self.part(e, v as% u32, fs.as_slice()[k]); }
                 }
             }
+            self.rows.fin.as_mut_slice()[i] = b & bkinds.B_DROP_IMPL != 0;
             if open || b & bkinds.B_DROP_IMPL == 0 { return; }
             let mut args = vec.Vec::<u32>.new();
             let (known, m) = cg_meta_st.drop_method_of(ix, &self.tab, &mut self.st, &self.bk, t, &mut args);
@@ -371,7 +453,12 @@ impl World {
         let g = if k == tc_facts.T_OP then ix.fx.meth.as_slice()[r] else ix.fx.decl.as_slice()[r];
         let (par, own) = ix.gens(g);
         let mut to = g;
-        if ix.ds.kind.as_slice()[g as usize] == decls.DK_TRAIT_METHOD {
+        if k == tc_facts.T_DISPLAY {
+            let self_t = self.concrete(ix, ix.fx.ty.as_slice()[r]);
+            let (how, m) = inst.trait_method_display(ix, &self.tab, &mut self.st, g, ix.ds.parent.as_slice()[g as usize], self_t, self.text_ty);
+            if how != inst.TM_FOUND { return; }
+            to = m;
+        } else if ix.ds.kind.as_slice()[g as usize] == decls.DK_TRAIT_METHOD {
             let mut how = inst.TM_OPEN;
             if self.cur_open {
                 self.make_args(ix, r, g);
@@ -515,7 +602,6 @@ fn slots_of(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, nb: usize) -
     let g = s.md;
     let l0 = m.lo(b, mir.P_LOCAL);
     let nl = m.hi(b, mir.P_LOCAL) - l0;
-    let e0 = g.lo(b, mir_ext.DP_EDGE);
     let f0 = g.lo(b, mir_ext.DP_LEFT);
     let mut sl = Slots.{
         at: col.filled(nl, NONE),
@@ -523,19 +609,22 @@ fn slots_of(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, nb: usize) -
         row: vec.Vec::<u32>.new(),
         item: vec.Vec::<bool>.new(),
         entry: vec.Vec::<Cell>.new(),
-        edge: col.filled(nb, NONE),
-        edge_next: col.filled(g.hi(b, mir_ext.DP_EDGE) - e0, NONE),
+        lent: col.filled(nl, NONE),
+        edge_key: vec.Vec::<u64>.new(),
+        edge: vec.Vec::<u32>.new(),
         left: col.filled(nb, NONE),
         left_next: col.filled(g.hi(b, mir_ext.DP_LEFT) - f0, NONE),
     };
-    let mut r = g.hi(b, mir_ext.DP_EDGE);
-    while r > e0 {
-        r = r - 1;
-        let k = g.eg_dst.as_slice()[r] as usize;
-        sl.edge_next.as_mut_slice()[r - e0] = sl.edge.as_slice()[k];
-        sl.edge.as_mut_slice()[k] = r as% u32;
+    let e0 = g.lo(b, mir_ext.DP_EDGE);
+    let mut keys = vec.Vec::<u64>.new();
+    for e in e0..g.hi(b, mir_ext.DP_EDGE) { keys.push(search.pair(g.eg_dst.as_slice()[e], g.eg_src.as_slice()[e])); }
+    let perm = sort.sort_perm(keys.as_slice());
+    for i in 0..perm.len() {
+        let e = perm.as_slice()[i];
+        sl.edge_key.push(keys.as_slice()[e as usize]);
+        sl.edge.push(e0 as% u32 + e);
     }
-    r = g.hi(b, mir_ext.DP_LEFT);
+    let mut r = g.hi(b, mir_ext.DP_LEFT);
     while r > f0 {
         r = r - 1;
         let k = g.lf_blk.as_slice()[r] as usize;
@@ -563,8 +652,7 @@ fn slots_of(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, nb: usize) -
         let mut c = EMPTY;
         if role == mir.R_PARAM && !entry {
             c = w.rows.full(t);
-            let ty = w.rows.ty.as_slice()[t as usize];
-            if is_self && c.own && self_adt != NONE && w.tab.tag_of(ty) == types.TK_ADT && w.tab.a_of(ty) == self_adt { c.own = false; }
+            if is_self && self_adt != NONE && of_adt(w, t, self_adt) { c.own = false; }
             let (sa, sb) = s.md.local_span_of(b, l as% u32);
             c.sa = sa;
             c.sb = sb;
@@ -579,7 +667,44 @@ fn slots_of(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, nb: usize) -
         let k = sl.at.as_slice()[g.it_local.as_slice()[i] as usize];
         if k != NONE { sl.item.as_mut_slice()[k as usize] = true; }
     }
+    if self_adt != NONE { lend(w, m, b, self_adt, &mut sl); }
     return sl;
+}
+
+fn of_adt(w: &World, r: u32, adt: u32) -> bool {
+    let t = w.rows.ty.as_slice()[r as usize];
+    return w.rows.own.as_slice()[r as usize] && w.tab.tag_of(t) == types.TK_ADT && w.tab.a_of(t) == adt;
+}
+
+fn lend(w: &World, m: &mir.Mir, b: usize, adt: u32, sl: &mut Slots) {
+    let o0 = m.lo(b, mir.P_OPND);
+    let pj = m.lo(b, mir.P_PROJ);
+    for st in m.lo(b, mir.P_STMT)..m.hi(b, mir.P_STMT) {
+        let rv = m.stm.rv.as_slice()[st];
+        if m.stm.kind.as_slice()[st] != mir.K_ASSIGN || (rv != mir.RV_REF_MUT && rv != mir.RV_USE) || m.stm.opd_n.as_slice()[st] == 0 || m.stm.pn.as_slice()[st] != 0 { continue; }
+        let oi = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+        if m.o_mode.as_slice()[oi] == mir.O_CONST { continue; }
+        let base = m.o_local.as_slice()[oi] as usize;
+        let pn = m.o_pn.as_slice()[oi] as usize;
+        let mut slot = NONE;
+        if rv == mir.RV_REF_MUT && pn == 0 {
+            slot = sl.at.as_slice()[base];
+            if slot != NONE && !of_adt(w, sl.row.as_slice()[slot as usize], adt) { slot = NONE; }
+        } else if (rv == mir.RV_USE && pn == 0) || (pn == 1 && m.j_kind.as_slice()[pj + m.o_plo.as_slice()[oi] as usize] <= mir.PJ_DEREF_MUT) {
+            slot = sl.lent.as_slice()[base];
+        }
+        if slot != NONE { sl.lent.as_mut_slice()[m.stm.local.as_slice()[st] as usize] = slot; }
+    }
+}
+
+fn swaps(x: &In, row: usize, j: usize) -> bool {
+    let fx = &x.tc.fx;
+    if row >= fx.rows() { return false; }
+    let g = if fx.kind.as_slice()[row] == tc_facts.T_OP then fx.meth.as_slice()[row] else fx.decl.as_slice()[row];
+    if g == NONE || g as usize >= x.src.ds.decls() { return false; }
+    let ps = x.sg.params.row(g as usize);
+    let tab = &x.sg.cx.tab;
+    return j < ps.len() && is_ty(ps[j]) && tab.tag_of(ps[j]) == types.TK_REF && tab.tag_of(tab.b_of(ps[j])) == types.TK_PARAM;
 }
 
 fn const_holds(w: &World, cs: &consteval.Consts, r0: u32, v0: u32) -> bool {
@@ -619,20 +744,42 @@ fn const_holds(w: &World, cs: &consteval.Consts, r0: u32, v0: u32) -> bool {
     return false;
 }
 
+fn inner_tok(x: &In, node: u32) -> u32 {
+    let t = x.src.t;
+    let mut lo = x.src.tree.tok.as_slice()[node as usize];
+    let mut hi = x.src.tree.tok_end.as_slice()[node as usize] - 1;
+    while lo < hi && consteval.tk(t, lo) == terminals.T_L_PAREN && x.src.mate[lo as usize] == hi {
+        let mut k = lo + 1;
+        while k < hi {
+            if consteval.tk(t, k) == terminals.T_COMMA { return hi; }
+            let m = x.src.mate[k as usize];
+            k = if m != NONE && m > k && m < hi then m + 1 else k + 1;
+        }
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return hi;
+}
+
 fn of_const(w: &mut World, x: &In, ix: &inst.In, node: u32, want: u32) -> Cell {
     let t = if want != NONE || node == NONE then want else x.tc.nty.as_slice()[node as usize];
     let r = w.row(ix, t);
     if !w.rows.holding(r) { return EMPTY; }
     let c = w.rows.full(r);
-    let g = if node == NONE then NONE else x.tc.fx.find_kind(x.src.tree.tok_end.as_slice()[node as usize] - 1, tc_facts.T_GLOBAL);
-    if g == NONE { return if c.own then c else EMPTY; }
+    if node == NONE { return if c.own then c else EMPTY; }
+    let tok = inner_tok(x, node);
+    let g = x.tc.fx.find_kind(tok, tc_facts.T_GLOBAL);
+    if g == NONE {
+        if x.tc.fx.find_kind(tok, tc_facts.T_VARIANT) == NONE { return c; }
+        return if c.own then Cell.{ vs: ALL, own: true, parts: false, sa: NONE, sb: NONE } else EMPTY;
+    }
     let d = x.tc.fx.decl.as_slice()[g as usize] as usize;
     let cs = &x.sg.cx.consts;
     if d < cs.val.len() && cs.val.as_slice()[d] != NONE && !const_holds(w, cs, r, cs.val.as_slice()[d]) { return EMPTY; }
     return c;
 }
 
-fn take(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, oi: usize, want: u32, cur: &mut [Cell]) -> Cell {
+fn take(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, oi: usize, want: u32, cur: &mut Now) -> Cell {
     let m = x.src.m;
     let mode = m.o_mode.as_slice()[oi];
     if mode == mir.O_CONST { return of_const(w, x, ix, m.o_node.as_slice()[oi], want); }
@@ -642,8 +789,8 @@ fn take(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, oi: usize, wa
     let pn = m.o_pn.as_slice()[oi];
     let (behind, many) = path(m, m.lo(b, mir.P_PROJ), m.o_plo.as_slice()[oi], pn);
     if behind { return EMPTY; }
-    let c = cur[i];
-    if (mode == mir.O_MOVE && !many) || (pn != 0 && sl.item.as_slice()[i]) { cur[i] = EMPTY; }
+    let c = cur.at(i);
+    if (mode == mir.O_MOVE && !many) || (pn != 0 && sl.item.as_slice()[i]) { cur.set(i, EMPTY); }
     if !c.held() { return EMPTY; }
     if want == NONE || (pn == 0 && want == m.l_ty.as_slice()[m.lo(b, mir.P_LOCAL) + ol]) { return c; }
     if pn != 0 && !c.parts { return EMPTY; }
@@ -655,16 +802,16 @@ fn take(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, oi: usize, wa
     return n;
 }
 
-fn end_slot(x: &In, b: usize, sl: &Slots, i: usize, st: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+fn end_slot(x: &In, b: usize, sl: &Slots, i: usize, st: usize, cur: &mut Now, out: &mut vec.Vec<Loss>) {
     let m = x.src.m;
-    let c = cur[i];
-    cur[i] = EMPTY;
+    let c = cur.at(i);
+    cur.set(i, EMPTY);
     if !c.held() { return; }
     let l = sl.loc.as_slice()[i];
     out.push(Loss.{ how: HOW_END, body: b as% u32, loc: l, ty: m.l_ty.as_slice()[m.lo(b, mir.P_LOCAL) + l as usize], sa: m.stm.sa.as_slice()[st], sb: m.stm.sb.as_slice()[st], node: m.stm.node.as_slice()[st], cause: c });
 }
 
-fn left_parts(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: usize, node: u32, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+fn left_parts(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: usize, node: u32, cur: &mut Now, out: &mut vec.Vec<Loss>) {
     let g = x.src.md;
     let mut n = sl.left.as_slice()[blk];
     while n != NONE {
@@ -675,12 +822,14 @@ fn left_parts(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: us
         let i = sl.at.as_slice()[l as usize];
         if i == NONE { continue; }
         let ty = g.lf_ty.as_slice()[r];
-        let whole = !g.lf_shell.as_slice()[r] && ty == x.src.m.l_ty.as_slice()[x.src.m.lo(b, mir.P_LOCAL) + l as usize];
-        if !(if whole then cur[i as usize].held() else cur[i as usize].parts) { continue; }
+        let shell = g.lf_shell.as_slice()[r];
+        let top = ty == x.src.m.l_ty.as_slice()[x.src.m.lo(b, mir.P_LOCAL) + l as usize];
+        let c = cur.at(i as usize);
+        if !(if !top then c.parts else if shell then c.own else c.held()) { continue; }
         let t = w.row(ix, ty);
-        if !(if g.lf_shell.as_slice()[r] then w.rows.whole(t) else w.rows.holding(t)) { continue; }
-        out.push(Loss.{ how: HOW_IGNORED, body: b as% u32, loc: l, ty: ty, sa: g.lf_sa.as_slice()[r], sb: g.lf_sb.as_slice()[r], node: NONE, cause: cur[i as usize] });
-        if whole { cur[i as usize] = EMPTY; }
+        if !(if shell then w.rows.whole(t) else w.rows.holding(t)) { continue; }
+        out.push(Loss.{ how: if shell then HOW_APART else HOW_IGNORED, body: b as% u32, loc: l, ty: ty, sa: g.lf_sa.as_slice()[r], sb: g.lf_sb.as_slice()[r], node: NONE, cause: c });
+        if top && !shell { cur.set(i as usize, EMPTY); }
     }
 }
 
@@ -692,7 +841,7 @@ fn ends_later(m: &mir.Mir, l: u32, st: usize, s1: usize) -> bool {
     return false;
 }
 
-fn assign(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, st: usize, oo: usize, oe: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+fn assign(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, st: usize, oo: usize, oe: usize, cur: &mut Now, out: &mut vec.Vec<Loss>) {
     let m = x.src.m;
     let ty = m.stm.ty.as_slice()[st];
     let rv = m.stm.rv.as_slice()[st];
@@ -708,12 +857,18 @@ fn assign(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, st: usize, 
         for oi in oo..oe {
             let c = take(w, x, ix, b, sl, oi, NONE, cur);
             any = any || c.held();
+            if rv != mir.RV_CALL || m.o_mode.as_slice()[oi] == mir.O_CONST || m.o_pn.as_slice()[oi] != 0 { continue; }
+            let s = sl.lent.as_slice()[m.o_local.as_slice()[oi] as usize];
+            if s != NONE && !cur.at(s as usize).own && swaps(x, m.stm.aux.as_slice()[st] as usize, oi - oo) {
+                let p = cur.at(s as usize);
+                cur.set(s as usize, Cell.{ vs: ALL, own: true, parts: p.parts, sa: sa, sb: sb });
+            }
         }
         if holds && rv == mir.RV_CALL {
             v = w.rows.full(tr);
         } else if holds && rv == mir.RV_AGG {
             v = w.rows.full(tr);
-            v.parts = v.parts && (any || w.rows.lost.as_slice()[tr as usize]);
+            v.parts = v.parts && (any || w.rows.lost.as_slice()[tr as usize] || w.rows.fin.as_slice()[tr as usize]);
         }
     }
     if v.sa == NONE {
@@ -726,12 +881,10 @@ fn assign(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, st: usize, 
         let (behind, _) = path(m, m.lo(b, mir.P_PROJ), m.o_plo.as_slice()[oo], m.o_pn.as_slice()[oo]);
         if !behind && ol < sl.at.len() && sl.at.as_slice()[ol] != NONE {
             let i = sl.at.as_slice()[ol] as usize;
-            let c = cur[i];
-            let r = sl.row.as_slice()[i];
-            if c.held() || !w.rows.own.as_slice()[r as usize] {
-                let kept = c.sa != NONE;
-                cur[i] = Cell.{ vs: ALL, own: c.own, parts: w.rows.inner(r, ALL), sa: if kept then c.sa else sa, sb: if kept then c.sb else sb };
-            }
+            let c = cur.at(i);
+            let kept = c.sa != NONE;
+            let n = Cell.{ vs: ALL, own: c.own, parts: w.rows.inner(sl.row.as_slice()[i], ALL), sa: if kept then c.sa else sa, sb: if kept then c.sb else sb };
+            cur.set(i, if n.held() then n else EMPTY);
         }
     }
     let pn = m.stm.pn.as_slice()[st];
@@ -741,20 +894,20 @@ fn assign(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, st: usize, 
     let slot = sl.at.as_slice()[dst];
     if outer || pn != 0 {
         if m.stm.flags.as_slice()[st] & mir.SF_INIT != 0 || !holds { return; }
-        let c = if outer || slot == NONE then EMPTY else cur[slot as usize];
+        let c = if outer || slot == NONE then EMPTY else cur.at(slot as usize);
         if outer || c.parts { out.push(Loss.{ how: HOW_REPLACED, body: b as% u32, loc: dst as% u32, ty: ty, sa: sa, sb: sb, node: m.stm.node.as_slice()[st], cause: c }); }
         if !outer && slot != NONE && v.held() {
             let at = if c.sa != NONE then c else v;
-            cur[slot as usize] = Cell.{ vs: ALL, own: c.own, parts: true, sa: at.sa, sb: at.sb };
+            cur.set(slot as usize, Cell.{ vs: ALL, own: c.own, parts: true, sa: at.sa, sb: at.sb });
         }
         return;
     }
     if slot == NONE { return; }
     end_slot(x, b, sl, slot as usize, st, cur, out);
-    if v.held() { cur[slot as usize] = v; }
+    if v.held() { cur.set(slot as usize, v); }
 }
 
-fn step(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: usize, cur: &mut [Cell], out: &mut vec.Vec<Loss>) {
+fn step(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: usize, cur: &mut Now, out: &mut vec.Vec<Loss>) {
     let m = x.src.m;
     let o0 = m.lo(b, mir.P_OPND);
     let k = m.lo(b, mir.P_BLOCK) + blk;
@@ -773,8 +926,10 @@ fn step(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, blk: usize, c
             for oi in oo..oe { let _ = take(w, x, ix, b, sl, oi, NONE, cur); }
         } else if sk == mir.K_RETURN {
             for oi in oo..oe { let _ = take(w, x, ix, b, sl, oi, NONE, cur); }
-            for i in 0..sl.loc.len() {
-                if cur[i].held() && !ends_later(m, sl.loc.as_slice()[i], st, s1) { end_slot(x, b, sl, i, st, cur, out); }
+            cur.sorted();
+            for k in 0..cur.slots.len() {
+                let i = cur.slots.as_slice()[k] as usize;
+                if cur.at(i).held() && !ends_later(m, sl.loc.as_slice()[i], st, s1) { end_slot(x, b, sl, i, st, cur, out); }
             }
         } else if sk == mir.K_ASSIGN {
             assign(w, x, ix, b, sl, st, oo, oe, cur, out);
@@ -802,25 +957,27 @@ fn narrowed(w: &mut World, x: &In, ix: &inst.In, sl: &Slots, i: usize, r: usize,
     return if n.held() then n else EMPTY;
 }
 
-fn enter(w: &mut World, x: &In, ix: &inst.In, b: usize, sl: &Slots, p: usize, blk: usize, prev: &[Cell], cur: &mut [Cell], tmp: &mut [Cell]) {
+fn enter(w: &mut World, x: &In, ix: &inst.In, sl: &Slots, p: usize, blk: usize, prev: &[Held], cur: &mut Now, tmp: &mut Now) {
     let g = x.src.md;
-    tmp.copy_from(prev);
-    let mut n = sl.edge.as_slice()[blk];
-    while n != NONE {
-        let r = n as usize;
-        n = sl.edge_next.as_slice()[r - g.lo(b, mir_ext.DP_EDGE)];
-        if g.eg_src.as_slice()[r] as usize != p { continue; }
+    let key = search.pair(blk as% u32, p as% u32);
+    for i in 0..prev.len() { tmp.set(prev[i].slot as usize, prev[i].cell); }
+    let mut n = search.lower_bound(sl.edge_key.as_slice(), key);
+    while n < sl.edge_key.len() && sl.edge_key.as_slice()[n] == key {
+        let r = sl.edge.as_slice()[n] as usize;
+        n = n + 1;
         let i = sl.at.as_slice()[g.eg_local.as_slice()[r] as usize];
-        if i == NONE || !tmp[i as usize].held() { continue; }
-        tmp[i as usize] = narrowed(w, x, ix, sl, i as usize, r, tmp[i as usize]);
+        if i == NONE || !tmp.at(i as usize).held() { continue; }
+        tmp.set(i as usize, narrowed(w, x, ix, sl, i as usize, r, tmp.at(i as usize)));
     }
-    for i in 0..tmp.len() {
-        let o = tmp[i];
+    for k in 0..prev.len() {
+        let i = prev[k].slot as usize;
+        let o = tmp.at(i);
         if !o.held() { continue; }
-        let c = cur[i];
+        let c = cur.at(i);
         let at = if c.sa == NONE || (o.sa != NONE && o.sa < c.sa) then o else c;
-        cur[i] = Cell.{ vs: c.vs | o.vs, own: c.own || o.own, parts: c.parts || o.parts, sa: at.sa, sb: at.sb };
+        cur.set(i, Cell.{ vs: c.vs | o.vs, own: c.own || o.own, parts: c.parts || o.parts, sa: at.sa, sb: at.sb });
     }
+    tmp.reset();
 }
 
 fn body_losses(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, all: &mut vec.Vec<Loss>) {
@@ -829,31 +986,26 @@ fn body_losses(w: &mut World, x: &In, ix: &inst.In, b: usize, td: u32, all: &mut
     let sl = slots_of(w, x, ix, b, td, nb);
     let n = sl.loc.len();
     let mut out = vec.Vec::<Loss>.new();
-    let mut outs = col.filled(nb * n, EMPTY);
+    let mut outs = vec.Vec::<vec.Vec<Held>>.with_capacity(nb);
+    for _i in 0..nb { outs.push(vec.Vec::<Held>.new()); }
     let mut seen = col.filled(nb, false);
-    let mut row = col.filled(n, EMPTY);
-    let mut spare = col.filled(n, EMPTY);
+    let mut cur = Now.new(n);
+    let mut tmp = Now.new(n);
     let mut last = n == 0;
     loop {
         let mut changed = false;
         for oi in 0..cfg.order.len() {
             let blk = cfg.order.as_slice()[oi] as usize;
-            let cur = row.as_mut_slice();
-            for i in 0..n { cur[i] = if blk == 0 then sl.entry.as_slice()[i] else EMPTY; }
+            cur.reset();
+            if blk == 0 { for i in 0..n { cur.set(i, sl.entry.as_slice()[i]); } }
             let preds = cfg.preds(blk as% u32);
             for pi in 0..preds.len() {
                 let p = preds[pi] as usize;
-                if seen.as_slice()[p] { enter(w, x, ix, b, &sl, p, blk, &outs.as_slice()[p * n..p * n + n], cur, spare.as_mut_slice()); }
+                if seen.as_slice()[p] { enter(w, x, ix, &sl, p, blk, outs.as_slice()[p].as_slice(), &mut cur, &mut tmp); }
             }
             if !last { out.clear(); }
-            step(w, x, ix, b, &sl, blk, cur, &mut out);
-            for i in 0..n {
-                let was = outs.as_slice()[blk * n + i];
-                if was.vs != cur[i].vs || was.own != cur[i].own || was.parts != cur[i].parts || was.sa != cur[i].sa {
-                    outs.as_mut_slice()[blk * n + i] = cur[i];
-                    changed = true;
-                }
-            }
+            step(w, x, ix, b, &sl, blk, &mut cur, &mut out);
+            if !cur.save(&mut outs.as_mut_slice()[blk]) { changed = true; }
             if !seen.as_slice()[blk] {
                 seen.as_mut_slice()[blk] = true;
                 changed = true;
@@ -897,7 +1049,7 @@ fn call_rows(x: &In) -> cg_flow.Callers {
     let mut of = col.filled(fx.rows(), NONE);
     for r in 0..fx.rows() {
         let k = fx.kind.as_slice()[r];
-        if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_NEXT && k != tc_facts.T_OP { continue; }
+        if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_NEXT && k != tc_facts.T_OP && k != tc_facts.T_DISPLAY { continue; }
         let d = fx.d.as_slice()[r];
         if d as usize >= ds.decls() || fx.pass.as_slice()[r] != x.tc.last_pass.as_slice()[d as usize] { continue; }
         let g = if k == tc_facts.T_OP then fx.meth.as_slice()[r] else fx.decl.as_slice()[r];
@@ -914,21 +1066,17 @@ fn body_decl(x: &In, b: usize) -> u32 {
     return m.decl.as_slice()[diag_borrow_sub.top_body(m, b)];
 }
 
-fn holds_launch(w: &mut World, x: &In, ix: &inst.In, t: u32) -> bool {
+fn is_launch(x: &In, t: u32) -> bool {
     let tab = &x.sg.cx.tab;
     let gt = &x.sg.gpu.gt;
     if gt.launch == NONE || !is_ty(t) || tab.tag_of(t) != types.TK_ADT { return false; }
-    if tab.a_of(t) == gt.launch { return true; }
-    let xs = tab.x(t);
-    if xs.len() < 3 || xs[0] != types.GA_TYPE || !is_ty(xs[1]) || tab.tag_of(xs[1]) != types.TK_ADT || tab.a_of(xs[1]) != gt.launch { return false; }
-    let r = w.row(ix, t);
-    return r != NONE && !w.rows.own.as_slice()[r as usize];
+    return tab.a_of(t) == gt.launch;
 }
 
-fn show_ty(x: &In, d: u32, t: u32, buf: &mut vec.Vec<u8>) {
+fn show_ty(w: &World, x: &In, d: u32, t: u32, buf: &mut vec.Vec<u8>) {
     let sc = sigs.scope_of(&x.sg.cx, x.src.ds, d, NONE);
     buf.clear();
-    diag_sigs.display(buf, x.sg, x.src.ds, x.src.nm, &[sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi], t);
+    diag_sigs.display_in(buf, &w.tab, x.sg, x.src.ds, x.src.nm, &[sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi], t);
 }
 
 fn show_local(x: &In, b: usize, l: u32, buf: &mut vec.Vec<u8>) -> bool {
@@ -979,15 +1127,15 @@ fn report_body(d: &mut diag.Diags, w: &mut World, x: &In, ix: &inst.In, td: u32)
             if noisy { continue; }
             let named = show_local(x, b, e.loc, &mut buf);
             let made = if e.cause.sa != NONE then diag_borrow_sub.span_of(x.src, e.cause.sa, e.cause.sb, NONE, 0, NONE) else diag_borrow_sub.local_span(x.src, b, e.loc);
-            d.begin(1104, if holds_launch(w, x, ix, e.ty) then "" else "must-consume");
+            d.begin(1104, if is_launch(x, e.ty) then "" else "must-consume");
             d.arg("name", buf.as_slice());
             d.role("launch", made.0, made.1, made.2);
             let sp = if named || e.sa != NONE then at else made;
             d.end(sp.0, sp.1, sp.2);
             continue;
         }
-        show_ty(x, td, e.ty, &mut buf);
-        d.begin(1104, if e.how == HOW_REPLACED then "replaced" else "ignored");
+        show_ty(w, x, td, e.ty, &mut buf);
+        d.begin(1104, if e.how == HOW_REPLACED then "replaced" else if e.how == HOW_APART then "apart" else "ignored");
         d.arg("type", buf.as_slice());
         d.end(at.0, at.1, at.2);
     }
@@ -1000,7 +1148,7 @@ fn n_generics(x: &In, d: u32) -> u32 {
 }
 
 fn lost_ty(w: &mut World, x: &In, ix: &inst.In, r: usize, g: u32, what: u32) -> u32 {
-    if is_ty(what) && (what as usize) < x.sg.cx.tab.len() { return what; }
+    if is_ty(what) && (what as usize) < w.tab.len() { return what; }
     for i in 0..n_generics(x, g) {
         let t = bound_ty(x, r, g, i);
         if w.holds_ty(ix, t) { return t; }
@@ -1022,7 +1170,7 @@ fn report_calls(d: &mut diag.Diags, w: &mut World, x: &In, ix: &inst.In, v: u32,
         let g = if x.tc.fx.kind.as_slice()[r as usize] == tc_facts.T_OP then x.tc.fx.meth.as_slice()[r as usize] else x.tc.fx.decl.as_slice()[r as usize];
         let t = lost_ty(w, x, ix, r as usize, g, what);
         d.begin(1104, "generic");
-        show_ty(x, td, t, &mut buf);
+        show_ty(w, x, td, t, &mut buf);
         d.arg("type", buf.as_slice());
         buf.clear();
         if !recursion.fn_path(&mut buf, x.sg, x.src.ds, x.md, x.src.nm, g) { decls.decl_path(&mut buf, x.src.ds, x.md, x.src.nm, g); }
@@ -1075,9 +1223,15 @@ pub fn check(d: &mut diag.Diags, x: &In, err: &mut vec.Vec<u32>) {
         bodies: cg_flow.Callers.by_key(nd, of.as_slice()),
         calls: call_rows(x),
         memo: umap.Map.new(),
+        text_ty: NONE,
         cur_env: 0,
         cur_open: false,
     };
+    let text = traits.known(x.fl, x.md, ds, x.src.nm, "std.string", mem.str_bytes("String"));
+    if text != NONE {
+        w.tab.begin();
+        w.text_ty = w.tab.intern(types.TK_ADT, text, 0);
+    }
     for i in 0..nd {
         if w.bodies.of(i as% u32).len() == 0 { continue; }
         let (par, own) = ix.gens(i as% u32);

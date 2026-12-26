@@ -323,7 +323,7 @@ src/main.stv:24:5: error[E1410]: `fn()` is not `Frozen`: it is a fn value (its c
 src/main.stv:25:5: error[E1407]: `&u32` is not `Flat`: it is a reference
   src/main.stv:25:5: `Flat` required here
   src/main.stv:19:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 src/std/core.stv:1:1: error[E0107]: module `std.core` of package `user_std_core` is spelled like the built-in package `std`
   src/std/core.stv:1:1: this module is never `std`'s
   fix: rename the directory or file so the module path does not start with `std`: compiler-known items come from the built-in packages only
@@ -1095,11 +1095,11 @@ derived_one_rule.stv:146:9: error[E0505]: a match guard only reads: `y` is bound
 derived_one_rule.stv:157:5: error[E1407]: `F<T>` is not `Flat`: component `a` has type `T`, a generic parameter without a `Flat` bound
   derived_one_rule.stv:157:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:158:5: error[E1407]: `T` is not `Flat`: it is a generic parameter without a `Flat` bound
   derived_one_rule.stv:158:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:162:5: error[E1410]: `G<T>` is not `Frozen`: component `a` has type `T`, a generic parameter without a `Frozen` bound
   derived_one_rule.stv:162:5: `Frozen` required here
   derived_one_rule.stv:21:9: the `Frozen` bound is on this parameter
@@ -1111,7 +1111,7 @@ derived_one_rule.stv:166:5: error[E1410]: `G<T>` is not `Frozen`: component `a` 
 derived_one_rule.stv:167:5: error[E1407]: `F<T>` is not `Flat`: component `a` has type `T`, a generic parameter without a `Flat` bound
   derived_one_rule.stv:167:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:172:5: error[E1410]: `PtrCell` is not `Frozen`: component `p.*.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   derived_one_rule.stv:172:5: `Frozen` required here
   derived_one_rule.stv:21:9: the `Frozen` bound is on this parameter
@@ -1147,23 +1147,23 @@ derived_one_rule.stv:184:5: error[E1410]: `Two<Vec<u32>, *mut U64>` is not `Froz
 derived_one_rule.stv:185:5: error[E1407]: `&str` is not `Flat`: it is a reference
   derived_one_rule.stv:185:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:186:5: error[E1407]: `Option<&[u32]>` is not `Flat`: component `Some.0` has type `&[u32]`, a reference
   derived_one_rule.stv:186:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:187:5: error[E1407]: `Option<RefU>` is not `Flat`: component `Some.0` has type `RefU`, a view type
   derived_one_rule.stv:187:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:188:5: error[E1407]: `F<Vec<u8>>` is not `Flat`: component `a` has type `Vec<u8>`, a type with `Drop`
   derived_one_rule.stv:188:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 derived_one_rule.stv:189:5: error[E1407]: `F<*const Lst>` is not `Flat`: component `a` has type `*const Lst`, a raw pointer
   derived_one_rule.stv:189:5: `Flat` required here
   derived_one_rule.stv:23:14: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/discard_error_type.stv
 discard_error_type.stv:6:5: error[E0101]: cannot find `missing` in this scope
   discard_error_type.stv:6:5: not found
@@ -1589,181 +1589,189 @@ flat_impl.stv:27:38: error[E1408]: `impl Flat for Other`: `Flat` is derived by t
 flat_impl.stv:34:5: error[E1407]: `Raw` is not `Flat`: component `p` has type `*const u8`, a raw pointer
   flat_impl.stv:34:5: `Flat` required here
   flat_impl.stv:29:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_impl.stv:35:5: error[E1407]: `Wrap<*const u8>` is not `Flat`: component `v` has type `*const u8`, a raw pointer
   flat_impl.stv:35:5: `Flat` required here
   flat_impl.stv:29:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_impl.stv:36:5: error[E1407]: `Other` is not `Flat`: component `p` has type `*mut u8`, a raw pointer
   flat_impl.stv:36:5: `Flat` required here
   flat_impl.stv:29:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/flat_reject.stv
 flat_reject.stv:58:5: error[E1407]: `T` is not `Flat`: it is a generic parameter without a `Flat` bound
   flat_reject.stv:58:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_reject.stv:62:5: error[E1407]: `T` is not `Flat`: it is a generic parameter without a `Flat` bound
   flat_reject.stv:62:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:66:5: error[E1407]: `&u32` is not `Flat`: it is a reference
-  flat_reject.stv:66:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:67:5: error[E1407]: `&mut u32` is not `Flat`: it is a reference
-  flat_reject.stv:67:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:68:5: error[E1407]: `*const u8` is not `Flat`: it is a raw pointer
-  flat_reject.stv:68:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:69:5: error[E1407]: `*mut u64` is not `Flat`: it is a raw pointer
-  flat_reject.stv:69:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:70:5: error[E1407]: `fn(u32) -> u32` is not `Flat`: it is a fn value
-  flat_reject.stv:70:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:71:5: error[E1407]: `Cursor` is not `Flat`: it is a view type
-  flat_reject.stv:71:5: `Flat` required here
-  flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:72:5: error[E1407]: `Option<&u32>` is not `Flat`: component `Some.0` has type `&u32`, a reference
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:72:5: error[E1407]: `&u32` is not `Flat`: it is a reference
   flat_reject.stv:72:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:73:5: error[E1407]: `UnsafeCell<u32>` is not `Flat`: it is `UnsafeCell` (interior mutability)
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:73:5: error[E1407]: `&mut u32` is not `Flat`: it is a reference
   flat_reject.stv:73:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:74:5: error[E1407]: `Cell<u32>` is not `Flat`: component `v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:74:5: error[E1407]: `*const u8` is not `Flat`: it is a raw pointer
   flat_reject.stv:74:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:75:5: error[E1407]: `U32` is not `Flat`: component `w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:75:5: error[E1407]: `*mut u64` is not `Flat`: it is a raw pointer
   flat_reject.stv:75:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:76:5: error[E1407]: `Mutex<u32, 1>` is not `Flat`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:76:5: error[E1407]: `fn(u32) -> u32` is not `Flat`: it is a fn value
   flat_reject.stv:76:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:77:5: error[E1407]: `Handle` is not `Flat`: it is a type with `Drop`
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:77:5: error[E1407]: `Cursor` is not `Flat`: it is a view type
   flat_reject.stv:77:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:78:5: error[E1407]: `Holds` is not `Flat`: component `h[_]` has type `Handle`, a type with `Drop`
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:78:5: error[E1407]: `Option<&u32>` is not `Flat`: component `Some.0` has type `&u32`, a reference
   flat_reject.stv:78:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:79:5: error[E1407]: `Vec<u32>` is not `Flat`: it is a type with `Drop`
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:79:5: error[E1407]: `UnsafeCell<u32>` is not `Flat`: it is `UnsafeCell` (interior mutability)
   flat_reject.stv:79:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:80:5: error[E1407]: `String` is not `Flat`: component `buf` has type `Vec<u8>`, a type with `Drop`
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:80:5: error[E1407]: `Cell<u32>` is not `Flat`: component `v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_reject.stv:80:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:81:5: error[E1407]: `Raw` is not `Flat`: component `p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:81:5: error[E1407]: `U32` is not `Flat`: component `w.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_reject.stv:81:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:82:5: error[E1407]: `Outer` is not `Flat`: component `inner.p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:82:5: error[E1407]: `Mutex<u32, 1>` is not `Flat`: component `word.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_reject.stv:82:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:83:5: error[E1407]: `[[Outer; 2]; 3]` is not `Flat`: component `[_][_].inner.p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:83:5: error[E1407]: `Handle` is not `Flat`: it is a type with `Drop`
   flat_reject.stv:83:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:84:5: error[E1407]: `(u32, Raw)` is not `Flat`: component `1.p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:84:5: error[E1407]: `Holds` is not `Flat`: component `h[_]` has type `Handle`, a type with `Drop`
   flat_reject.stv:84:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:85:5: error[E1407]: `Msg` is not `Flat`: component `Data.1.p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:85:5: error[E1407]: `Vec<u32>` is not `Flat`: it is a type with `Drop`
   flat_reject.stv:85:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:86:5: error[E1407]: `(u32, fn(u32) -> u32)` is not `Flat`: component `1` has type `fn(u32) -> u32`, a fn value
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:86:5: error[E1407]: `String` is not `Flat`: component `buf` has type `Vec<u8>`, a type with `Drop`
   flat_reject.stv:86:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:87:5: error[E1407]: `Pair<u32, *const u8>` is not `Flat`: component `b` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:87:5: error[E1407]: `Raw` is not `Flat`: component `p` has type `*const u8`, a raw pointer
   flat_reject.stv:87:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:88:5: error[E1407]: `Tag<*const u8>` is not `Flat`: component `<T>` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:88:5: error[E1407]: `Lent` is not `Flat`: it is a must-consume type
   flat_reject.stv:88:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:89:5: error[E1407]: `Option<Raw>` is not `Flat`: component `Some.0.p` has type `*const u8`, a raw pointer
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:89:5: error[E1407]: `Option<Lent>` is not `Flat`: component `Some.0` has type `Lent`, a must-consume type
   flat_reject.stv:89:5: `Flat` required here
   flat_reject.stv:55:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
-flat_reject.stv:91:16: error[E1407]: `*const u32` is not `Flat`: it is a raw pointer
-  flat_reject.stv:91:16: `Flat` required here
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:90:5: error[E1407]: `Outer` is not `Flat`: component `inner.p` has type `*const u8`, a raw pointer
+  flat_reject.stv:90:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:91:5: error[E1407]: `[[Outer; 2]; 3]` is not `Flat`: component `[_][_].inner.p` has type `*const u8`, a raw pointer
+  flat_reject.stv:91:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:92:5: error[E1407]: `(u32, Raw)` is not `Flat`: component `1.p` has type `*const u8`, a raw pointer
+  flat_reject.stv:92:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:93:5: error[E1407]: `Msg` is not `Flat`: component `Data.1.p` has type `*const u8`, a raw pointer
+  flat_reject.stv:93:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:94:5: error[E1407]: `(u32, fn(u32) -> u32)` is not `Flat`: component `1` has type `fn(u32) -> u32`, a fn value
+  flat_reject.stv:94:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:95:5: error[E1407]: `Pair<u32, *const u8>` is not `Flat`: component `b` has type `*const u8`, a raw pointer
+  flat_reject.stv:95:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:96:5: error[E1407]: `Tag<*const u8>` is not `Flat`: component `<T>` has type `*const u8`, a raw pointer
+  flat_reject.stv:96:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:97:5: error[E1407]: `Option<Raw>` is not `Flat`: component `Some.0.p` has type `*const u8`, a raw pointer
+  flat_reject.stv:97:5: `Flat` required here
+  flat_reject.stv:55:9: the `Flat` bound is on this parameter
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
+flat_reject.stv:99:16: error[E1407]: `*const u32` is not `Flat`: it is a raw pointer
+  flat_reject.stv:99:16: `Flat` required here
   flat_reject.stv:51:12: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/flat_std_reject.stv
 flat_std_reject.stv:25:5: error[E1407]: `Cs` is not `Flat`: component `at` has type `*const u8`, a raw pointer
   flat_std_reject.stv:25:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:26:5: error[E1407]: `Line` is not `Flat`: component `At.0.at` has type `*const u8`, a raw pointer
   flat_std_reject.stv:26:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:27:5: error[E1407]: `CStr` is not `Flat`: it is a view type
   flat_std_reject.stv:27:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:28:5: error[E1407]: `Room` is not `Flat`: it is a view type
   flat_std_reject.stv:28:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:29:5: error[E1407]: `CList` is not `Flat`: it is a view type
   flat_std_reject.stv:29:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:30:5: error[E1407]: `Node<u8, u8>` is not `Flat`: it is a type with `Drop`
   flat_std_reject.stv:30:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:31:5: error[E1407]: `HashMap<u8, u8>` is not `Flat`: it is a type with `Drop`
   flat_std_reject.stv:31:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:32:5: error[E1407]: `BTreeMap<u8, u8>` is not `Flat`: component `root` has type `Node<u8, u8>`, a type with `Drop`
   flat_std_reject.stv:32:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:33:5: error[E1407]: `Arena` is not `Flat`: it is a type with `Drop`
   flat_std_reject.stv:33:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:34:5: error[E1407]: `Soa<Row>` is not `Flat`: it is a type with `Drop`
   flat_std_reject.stv:34:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:35:5: error[E1407]: `Once<u64, 1>` is not `Flat`: component `state.v` has type `UnsafeCell<u32>`, `UnsafeCell` (interior mutability)
   flat_std_reject.stv:35:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:36:5: error[E1407]: `PermMarks` is not `Flat`: component `words` has type `Vec<u64>`, a type with `Drop`
   flat_std_reject.stv:36:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:37:5: error[E1407]: `BitSet` is not `Flat`: component `words` has type `Vec<u64>`, a type with `Drop`
   flat_std_reject.stv:37:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 flat_std_reject.stv:38:5: error[E1407]: `ByteWriter` is not `Flat`: component `buf` has type `Vec<u8>`, a type with `Drop`
   flat_std_reject.stv:38:5: `Flat` required here
   flat_std_reject.stv:22:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/frame_size_limit.stv
 frame_size_limit.stv:27:4: error[E0911]: the values `main.over_bound` holds take 704643076 bytes together, more than 704,643,072
   frame_size_limit.stv:27:4: too large a stack frame
@@ -2210,11 +2218,11 @@ hole_view_bound_neg.stv:20:16: error[E0208]: no method or field `fmt` on type `S
 idx_flat.stv:34:5: error[E1407]: `Id<Doc>` is not `Flat`: component `<T>.text` has type `Vec<u8>`, a type with `Drop`
   idx_flat.stv:34:5: `Flat` required here
   idx_flat.stv:30:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 idx_flat.stv:37:31: error[E1407]: `Ref` is not `Flat`: component `doc<T>.text` has type `Vec<u8>`, a type with `Drop`
   idx_flat.stv:37:31: `Flat` required here
   <ROOT>/std/soa.stv:LL:CC: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/idx_mix.stv
 idx_mix.stv:22:27: error[E0201]: mismatched types: expected `Id<Item>`, found `Id<Order>`
   idx_mix.stv:22:27: this is `Id<Order>`
@@ -2726,86 +2734,123 @@ must_consume.stv:76:15: error[E0201]: mismatched types: expected `DmaBuf<u8, 2>`
   fix: write a value of type `DmaBuf<u8, 2>` here, or change what requires `DmaBuf<u8, 2>`
   help: `main.take_dom2` is declared `fn take_dom2(b: DmaBuf<u8, 2u32>)`
 === conformance/types/must_consume_instances.stv
-must_consume_instances.stv:64:1: error[E1104]: `MustConsume` value `j` goes out of scope without being consumed
-  must_consume_instances.stv:64:1: scope ends here
-  must_consume_instances.stv:52:28: `j` created here
+must_consume_instances.stv:66:1: error[E1104]: `MustConsume` value `j` goes out of scope without being consumed
+  must_consume_instances.stv:66:1: scope ends here
+  must_consume_instances.stv:54:28: `j` created here
   fix: consume `j` by value before the end of the scope
-must_consume_instances.stv:85:5: error[E1104]: `main.keep_one` drops a `One<u32>`, which must be consumed
-  must_consume_instances.stv:85:5: dropped by this call
-  fix: consume the value with one of its `self` methods
-must_consume_instances.stv:87:5: error[E1104]: `main.make_one` drops a `One<u32>`, which must be consumed
+must_consume_instances.stv:87:5: error[E1104]: `main.keep_one` drops a `One<u32>`, which must be consumed
   must_consume_instances.stv:87:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:91:5: error[E1104]: `main.keep_ones` drops a `Vec<One<u32>>`, which must be consumed
-  must_consume_instances.stv:91:5: dropped by this call
+must_consume_instances.stv:89:5: error[E1104]: `main.make_one` drops a `One<u32>`, which must be consumed
+  must_consume_instances.stv:89:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:107:5: error[E1104]: `main.run_fin` drops a `Lin`, which must be consumed
-  must_consume_instances.stv:107:5: dropped by this call
+must_consume_instances.stv:93:5: error[E1104]: `main.keep_ones` drops a `Vec<One<u32>>`, which must be consumed
+  must_consume_instances.stv:93:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:108:9: error[E1104]: `main.Fin.fin` drops a `Lin`, which must be consumed
-  must_consume_instances.stv:108:9: dropped by this call
+must_consume_instances.stv:109:5: error[E1104]: `main.run_fin` drops a `Lin`, which must be consumed
+  must_consume_instances.stv:109:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:131:5: error[E1104]: `main.run_stop` drops a `Holder<Lin>`, which must be consumed
-  must_consume_instances.stv:131:5: dropped by this call
+must_consume_instances.stv:110:9: error[E1104]: `main.Fin.fin` drops a `Lin`, which must be consumed
+  must_consume_instances.stv:110:9: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:148:5: error[E1104]: `main.run_go` drops a `Cover<Lin>`, which must be consumed
-  must_consume_instances.stv:148:5: dropped by this call
+must_consume_instances.stv:133:5: error[E1104]: `main.run_stop` drops a `Holder<Lin>`, which must be consumed
+  must_consume_instances.stv:133:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:149:8: error[E1104]: `main.Go.go` drops a `Cover<Lin>`, which must be consumed
-  must_consume_instances.stv:149:8: dropped by this call
+must_consume_instances.stv:150:5: error[E1104]: `main.run_go` drops a `Cover<Lin>`, which must be consumed
+  must_consume_instances.stv:150:5: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:168:11: error[E1104]: `main.Reset.reset` drops a `Lin`, which must be consumed
-  must_consume_instances.stv:168:11: dropped by this call
+must_consume_instances.stv:151:8: error[E1104]: `main.Go.go` drops a `Cover<Lin>`, which must be consumed
+  must_consume_instances.stv:151:8: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:189:5: error[E1104]: `main.put_one` drops a `Lin`, which must be consumed
-  must_consume_instances.stv:189:5: dropped by this call
+must_consume_instances.stv:170:11: error[E1104]: `main.Reset.reset` drops a `Lin`, which must be consumed
+  must_consume_instances.stv:170:11: dropped by this call
   fix: consume the value with one of its `self` methods
-must_consume_instances.stv:193:5: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
-  must_consume_instances.stv:193:5: scope ends here
-  must_consume_instances.stv:193:5: `_` created here
+must_consume_instances.stv:191:5: error[E1104]: `main.put_one` drops a `Lin`, which must be consumed
+  must_consume_instances.stv:191:5: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_instances.stv:195:5: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_instances.stv:195:5: scope ends here
+  must_consume_instances.stv:195:5: `_` created here
   fix: consume `_` by value before the end of the scope
-must_consume_instances.stv:194:25: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
-  must_consume_instances.stv:194:25: scope ends here
-  must_consume_instances.stv:194:25: `_` created here
+must_consume_instances.stv:196:25: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_instances.stv:196:25: scope ends here
+  must_consume_instances.stv:196:25: `_` created here
   fix: consume `_` by value before the end of the scope
-must_consume_instances.stv:211:1: error[E1104]: `MustConsume` value `_e` goes out of scope without being consumed
-  must_consume_instances.stv:211:1: scope ends here
-  must_consume_instances.stv:210:9: `_e` created here
+must_consume_instances.stv:213:1: error[E1104]: `MustConsume` value `_e` goes out of scope without being consumed
+  must_consume_instances.stv:213:1: scope ends here
+  must_consume_instances.stv:212:9: `_e` created here
   fix: consume `_e` by value before the end of the scope
-must_consume_instances.stv:225:1: error[E1104]: `MustConsume` value `_t` goes out of scope without being consumed
-  must_consume_instances.stv:225:1: scope ends here
-  must_consume_instances.stv:224:9: `_t` created here
+must_consume_instances.stv:227:1: error[E1104]: `MustConsume` value `_t` goes out of scope without being consumed
+  must_consume_instances.stv:227:1: scope ends here
+  must_consume_instances.stv:226:9: `_t` created here
   fix: consume `_t` by value before the end of the scope
-must_consume_instances.stv:228:13: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
-  must_consume_instances.stv:228:13: scope ends here
-  must_consume_instances.stv:228:13: `_` created here
+must_consume_instances.stv:230:13: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_instances.stv:230:13: scope ends here
+  must_consume_instances.stv:230:13: `_` created here
   fix: consume `_` by value before the end of the scope
-must_consume_instances.stv:229:23: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
-  must_consume_instances.stv:229:23: scope ends here
-  must_consume_instances.stv:229:23: `_` created here
+must_consume_instances.stv:231:23: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_instances.stv:231:23: scope ends here
+  must_consume_instances.stv:231:23: `_` created here
   fix: consume `_` by value before the end of the scope
-must_consume_instances.stv:244:9: error[E1104]: this pattern drops a `(u32, Lin)` that must be consumed
-  must_consume_instances.stv:244:9: a part is not bound here
+must_consume_instances.stv:246:9: error[E1104]: this pattern drops a `(u32, Lin)` that must be consumed
+  must_consume_instances.stv:246:9: a part is not bound here
   fix: bind the part to a name and consume it
-must_consume_instances.stv:258:15: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
-  must_consume_instances.stv:258:15: scope ends here
-  must_consume_instances.stv:255:13: `_` created here
+must_consume_instances.stv:260:15: error[E1104]: `MustConsume` value `_` goes out of scope without being consumed
+  must_consume_instances.stv:260:15: scope ends here
+  must_consume_instances.stv:257:13: `_` created here
   fix: consume `_` by value before the end of the scope
-must_consume_instances.stv:265:24: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
-  must_consume_instances.stv:265:24: scope ends here
-  must_consume_instances.stv:264:13: `l` created here
+must_consume_instances.stv:267:24: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_instances.stv:267:24: scope ends here
+  must_consume_instances.stv:266:13: `l` created here
   fix: consume `l` by value before the end of the scope
-must_consume_instances.stv:266:24: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
-  must_consume_instances.stv:266:24: scope ends here
-  must_consume_instances.stv:264:13: `l` created here
+must_consume_instances.stv:268:24: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_instances.stv:268:24: scope ends here
+  must_consume_instances.stv:266:13: `l` created here
   fix: consume `l` by value before the end of the scope
-must_consume_instances.stv:273:1: error[E1104]: `MustConsume` value `_l` goes out of scope without being consumed
-  must_consume_instances.stv:273:1: scope ends here
-  must_consume_instances.stv:272:14: `_l` created here
+must_consume_instances.stv:275:1: error[E1104]: `MustConsume` value `_l` goes out of scope without being consumed
+  must_consume_instances.stv:275:1: scope ends here
+  must_consume_instances.stv:274:14: `_l` created here
   fix: consume `_l` by value before the end of the scope
-must_consume_instances.stv:282:26: error[E1104]: this pattern drops a `Option<Lin>` that must be consumed
-  must_consume_instances.stv:282:26: a part is not bound here
+must_consume_instances.stv:284:26: error[E1104]: this pattern drops a `Option<Lin>` that must be consumed
+  must_consume_instances.stv:284:26: a part is not bound here
   fix: bind the part to a name and consume it
+must_consume_instances.stv:311:9: error[E1104]: this pattern takes a `Slip` apart, which must be consumed
+  must_consume_instances.stv:311:9: only a `self` method of `Slip` may take it apart
+  fix: bind the whole value to a name and call a method that takes it by `self`
+must_consume_instances.stv:317:21: error[E1104]: this pattern takes a `Slip` apart, which must be consumed
+  must_consume_instances.stv:317:21: only a `self` method of `Slip` may take it apart
+  fix: bind the whole value to a name and call a method that takes it by `self`
+must_consume_instances.stv:326:5: error[E1104]: `MustConsume` value `s` goes out of scope without being consumed
+  must_consume_instances.stv:326:5: scope ends here
+  must_consume_instances.stv:325:9: `s` created here
+  fix: consume `s` by value before the end of the scope
+must_consume_instances.stv:362:5: error[E1104]: `MustConsume` value `s` goes out of scope without being consumed
+  must_consume_instances.stv:362:5: scope ends here
+  must_consume_instances.stv:360:27: `s` created here
+  fix: consume `s` by value before the end of the scope
+must_consume_instances.stv:379:12: error[E1104]: `std.core.Display.fmt` drops a `Option<Lin>`, which must be consumed
+  must_consume_instances.stv:379:12: dropped by this call
+  fix: consume the value with one of its `self` methods
+must_consume_instances.stv:386:1: error[E1104]: `MustConsume` value `_a` goes out of scope without being consumed
+  must_consume_instances.stv:386:1: scope ends here
+  must_consume_instances.stv:385:9: `_a` created here
+  fix: consume `_a` by value before the end of the scope
+must_consume_instances.stv:400:1: error[E1104]: `MustConsume` value `_r` goes out of scope without being consumed
+  must_consume_instances.stv:400:1: scope ends here
+  must_consume_instances.stv:399:9: `_r` created here
+  fix: consume `_r` by value before the end of the scope
+must_consume_instances.stv:406:9: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_instances.stv:406:9: scope ends here
+  must_consume_instances.stv:402:17: `l` created here
+  fix: consume `l` by value before the end of the scope
+must_consume_instances.stv:418:1: error[E1104]: `MustConsume` value `p` goes out of scope without being consumed
+  must_consume_instances.stv:418:1: scope ends here
+  must_consume_instances.stv:411:17: `p` created here
+  fix: consume `p` by value before the end of the scope
+must_consume_instances.stv:427:1: error[E1104]: `MustConsume` value `p` goes out of scope without being consumed
+  must_consume_instances.stv:427:1: scope ends here
+  must_consume_instances.stv:420:24: `p` created here
+  fix: consume `p` by value before the end of the scope
 === conformance/types/must_consume_lost.stv
 must_consume_lost.stv:54:19: error[E1104]: `MustConsume` value `self` goes out of scope without being consumed
   must_consume_lost.stv:54:19: scope ends here
@@ -2835,12 +2880,12 @@ must_consume_lost.stv:116:1: error[E1104]: `MustConsume` value `h` goes out of s
   must_consume_lost.stv:116:1: scope ends here
   must_consume_lost.stv:115:9: `h` created here
   fix: consume `h` by value before the end of the scope
-must_consume_lost.stv:120:9: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
-  must_consume_lost.stv:120:9: scope ends here
+must_consume_lost.stv:120:28: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:120:28: scope ends here
   must_consume_lost.stv:118:19: `l` created here
   fix: consume `l` by value before the end of the scope
-must_consume_lost.stv:127:9: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
-  must_consume_lost.stv:127:9: scope ends here
+must_consume_lost.stv:127:29: error[E1104]: `MustConsume` value `l` goes out of scope without being consumed
+  must_consume_lost.stv:127:29: scope ends here
   must_consume_lost.stv:125:11: `l` created here
   fix: consume `l` by value before the end of the scope
 must_consume_lost.stv:139:1: error[E1104]: `MustConsume` value `e` goes out of scope without being consumed
@@ -6985,15 +7030,15 @@ refusal_cycle_instance.stv:5:8: error[E0423]: `main.Param` holds itself by value
 refusal_derived_bound.stv:12:15: error[E1407]: `Owner` is not `Flat`: it is a type with `Drop`
   refusal_derived_bound.stv:12:15: `Flat` required here
   refusal_derived_bound.stv:7:6: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 refusal_derived_bound.stv:13:15: error[E1407]: `Vec<u8>` is not `Flat`: it is a type with `Drop`
   refusal_derived_bound.stv:13:15: `Flat` required here
   refusal_derived_bound.stv:7:6: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 refusal_derived_bound.stv:14:15: error[E1407]: `*const u8` is not `Flat`: it is a raw pointer
   refusal_derived_bound.stv:14:15: `Flat` required here
   refusal_derived_bound.stv:7:6: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 refusal_derived_bound.stv:19:14: error[E1410]: `T` is not `Frozen`: it is a generic parameter without a `Frozen` bound
   refusal_derived_bound.stv:19:14: `Frozen` required here
   refusal_derived_bound.stv:8:6: the `Frozen` bound is on this parameter
@@ -7393,7 +7438,7 @@ soa_errors.stv:26:35: error[E0910]: `(u32, f32)` cannot be the row type of `soa.
 soa_errors.stv:27:29: error[E1407]: `Owns` is not `Flat`: component `v` has type `Vec<u8>`, a type with `Drop`
   soa_errors.stv:27:29: `Flat` required here
   <ROOT>/std/soa.stv:LL:CC: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 soa_errors.stv:30:16: error[E0208]: `Soa<P>` has no column `y`: its columns are the fields of its row struct
   soa_errors.stv:30:16: no field `y` in the row type
   fix: name a field of the row struct, or add field `y` to it
@@ -7411,7 +7456,7 @@ soa_errors.stv:34:16: error[E0901]: `P` does not implement `Copy`
 soa_frozen.stv:33:5: error[E1407]: `Soa<P>` is not `Flat`: it is a type with `Drop`
   soa_frozen.stv:33:5: `Flat` required here
   soa_frozen.stv:16:9: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/static_neg_e0413_refs.stv
 static_neg_e0413_refs.stv:18:15: error[E0413]: static `SLICE` has reference or view type `&[u8]`
   static_neg_e0413_refs.stv:18:15: borrowed type in a static
@@ -8050,7 +8095,7 @@ variant_args_neg.stv:42:15: error[E0901]: `*mut u8` does not implement `Send`
 variant_args_neg.stv:43:15: error[E1407]: `*const u8` is not `Flat`: it is a raw pointer
   variant_args_neg.stv:43:15: `Flat` required here
   variant_args_neg.stv:8:8: the `Flat` bound is on this parameter
-  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
+  fix: pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers
 === conformance/types/view_shared_parts.stv
 view_shared_parts.stv:29:9: error[E0410]: field `r` has reference or view type `(&u32, Option<((((((((((((((((((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))))), (((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))))), ((((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))))), (((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))))))), (((((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))))), (((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))))), ((((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0]))), ((([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])), (([u8; 0], [u8; 0]), ([u8; 0], [u8; 0])))), (((([u8; 0], [u8; 0]), ([u8; 0], ..)), ..), ..)))), ..)), ..), ..), ..), ..), ..), ..), ..), ..), ..), ..), ..), ..)>)`, but `Holder` is not a view type
   view_shared_parts.stv:29:9: borrowed type in a non-view type

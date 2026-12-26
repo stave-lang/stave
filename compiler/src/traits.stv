@@ -76,6 +76,7 @@ pub const NF_PTR: u8 = 7;
 pub const NF_VIEW: u8 = 8;
 pub const NF_DROP: u8 = 9;
 pub const NF_UNSIZED: u8 = 10;
+pub const NF_MUST_CONSUME: u8 = 11;
 
 // How a part of `DParts` is reached from its type: the pointee, an element, a range's start, a
 // tuple element (index in `sa`), a struct field (decl in `sd`, field in `sb`), an enum payload
@@ -147,7 +148,7 @@ pub struct Lang {
     pub clone: u32,
 }
 
-fn known(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: &str, name: &[u8]) -> u32 {
+pub fn known(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: &str, name: &[u8]) -> u32 {
     let mo = sigs.builtin_module(fl, md, mem.str_bytes(m));
     if mo == NONE { return NONE; }
     let s = modules.lookup(&nm.tab, name);
@@ -560,6 +561,7 @@ pub struct Traits {
     // per decl: a struct or enum with a `Drop` impl declared in its package, accepted or not
     // (some instance may run it): the `Drop` part of Flat, and `drop-impl` of a type with params
     pub adt_drop: vec.Vec<bool>,
+    adt_must: vec.Vec<bool>,
     keys: Keys,
     co: vec.Vec<bool>,
     // per goal: its clauses are the rows `cl_lo[g]..cl_hi[g]` of `cl`
@@ -606,6 +608,20 @@ pub struct Traits {
     pub matched: bool,
 }
 
+fn adts_with(im: &Impls, ds: &decls.Decls, md: &modules.Modules, tr: u32) -> vec.Vec<bool> {
+    let mut out = col.filled(ds.decls(), false);
+    let k = if tr == NONE then NONE else im.trait_pos(tr);
+    if k == NONE { return out; }
+    let is = im.of(k);
+    for j in 0..is.len() {
+        let h = im.head_of.as_slice()[is[j] as usize];
+        if (h >> 62) != 1 { continue; }
+        let d = (h & 0xffff_ffff) as% u32;
+        if own_package(ds, md, is[j], d) { out.as_mut_slice()[d as usize] = true; }
+    }
+    return out;
+}
+
 pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned) -> Traits {
     let mut adt_view = col.filled(ds.decls(), false);
     for d in 0..ds.decls() {
@@ -613,21 +629,13 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
     }
     let lang = lang_items(fl, md, ds, nm);
     let im = impls(sg, tab, ds);
-    let mut adt_drop = col.filled(ds.decls(), false);
-    let k = im.trait_pos(lang.drop);
-    if lang.drop != NONE && k != NONE {
-        let is = im.of(k);
-        for j in 0..is.len() {
-            let h = im.head_of.as_slice()[is[j] as usize];
-            if (h >> 62) != 1 { continue; }
-            let d = (h & 0xffff_ffff) as% u32;
-            if own_package(ds, md, is[j], d) { adt_drop.as_mut_slice()[d as usize] = true; }
-        }
-    }
+    let adt_drop = adts_with(&im, ds, md, lang.drop);
+    let adt_must = adts_with(&im, ds, md, lang.must_consume);
     let pk = pkgs(fl, md, ds, lang.copy_tr);
     return Traits.{
         adt_view: adt_view,
         adt_drop: adt_drop,
+        adt_must: adt_must,
         lang: lang,
         im: im,
         pk: pk,
@@ -1177,6 +1185,7 @@ impl Traits {
         if self.lang.unsafe_cell != NONE && a == self.lang.unsafe_cell { return (DR_BREAKS, NF_UNSAFE_CELL); }
         if flat && self.adt_view.as_slice()[a as usize] { return (DR_BREAKS, NF_VIEW); }
         if flat && self.adt_drop.as_slice()[a as usize] { return (DR_BREAKS, NF_DROP); }
+        if flat && self.adt_must.as_slice()[a as usize] { return (DR_BREAKS, NF_MUST_CONSUME); }
         if sh.kind_of(a) == layout.SK_NONE { return (DR_BREAKS, NF_UNKNOWN); }
         let sk = if sh.kind_of(a) == layout.SK_ENUM then SEG_VFIELD else SEG_FIELD;
         if pa.made(t) {

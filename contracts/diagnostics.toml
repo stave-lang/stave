@@ -2801,7 +2801,7 @@ fix = { description = "write through `out.at(t)`, use an atomic operation, or wr
 code = "E1104"
 severity = "error"
 area = "gpu-kernel"
-rule = "a `gpu.Launch` goes out of scope without `wait()`; case `must-consume`: a `MustConsume` value goes out of scope, is overwritten, or discarded without being consumed; case `replaced`: an assignment to a field, an element, or through a reference drops one; case `ignored`: a pattern leaves one unbound; case `generic`: the callee of a generic call drops one"
+rule = "a `gpu.Launch` goes out of scope without `wait()`; case `must-consume`: a `MustConsume` value goes out of scope, is overwritten, or discarded without being consumed; case `replaced`: an assignment to a field, an element, or through a reference drops one; case `ignored`: a pattern leaves one unbound; case `apart`: a pattern outside its `self` methods moves a part out of one; case `generic`: the callee of a generic call drops one"
 holes = { name = "name", type = "type", callee = "path" }
 message = "`gpu.Launch` `{name}` goes out of scope without `wait()`"
 labels = [{ at = "primary", text = "scope ends here" }, { at = "launch", text = "`{name}` launched here" }]
@@ -2821,6 +2821,11 @@ fix = { description = "take the old value out with `mem.replace` and consume it"
 message = "this pattern drops a `{type}` that must be consumed"
 labels = [{ at = "primary", text = "a part is not bound here" }]
 fix = { description = "bind the part to a name and consume it" }
+
+[diag.cases.apart]
+message = "this pattern takes a `{type}` apart, which must be consumed"
+labels = [{ at = "primary", text = "only a `self` method of `{type}` may take it apart" }]
+fix = { description = "bind the whole value to a name and call a method that takes it by `self`" }
 
 [diag.cases.generic]
 message = "`{callee}` drops a `{type}`, which must be consumed"
@@ -3158,10 +3163,10 @@ severity = "error"
 area = "effects"
 rule = "`Flat` demanded by a bound or by a by-value kernel parameter, type not `Flat`: names the first non-flat component and its path (field chain); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit"
 holes = { type = "type", path = "place", part = "type", reason = "text-literal", limit = "int" }
-choices = { reason = ["a reference", "a raw pointer", "a fn value", "a view type", "`UnsafeCell` (interior mutability)", "a type with `Drop`", "a generic parameter without a `Flat` bound", "unsized"] }
+choices = { reason = ["a reference", "a raw pointer", "a fn value", "a view type", "`UnsafeCell` (interior mutability)", "a type with `Drop`", "a must-consume type", "a generic parameter without a `Flat` bound", "unsized"] }
 message = "`{type}` is not `Flat`: component `{path}` has type `{part}`, {reason}"
 labels = [{ at = "primary", text = "`Flat` required here" }, { at = "param", text = "the `Flat` bound is on this parameter" }, { at = "kernel", text = "a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)" }]
-fix = { description = "pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers" }
+fix = { description = "pass a type without references, views, raw pointers, fn values, `UnsafeCell`, `Drop`, or must-consume types; store indices or offsets instead of pointers" }
 
 [diag.cases.self]
 message = "`{type}` is not `Flat`: it is {reason}"

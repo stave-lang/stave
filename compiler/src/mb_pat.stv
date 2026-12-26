@@ -290,7 +290,7 @@ impl mb.Builder {
     }
 
     fn rest_in(&self, x: &mb.In) -> pat_rest.In from x {
-        return pat_rest.In.{ tree: x.tree, t: x.t, mate: x.mate, nm: x.nm, uses: &x.sg.cx.uses, ds: x.ds, tab: &x.sg.cx.tab, tq: x.tq, bk: x.bk, env: self.env, it: self.it, base: self.base };
+        return pat_rest.In.{ tree: x.tree, t: x.t, mate: x.mate, nm: x.nm, uses: &x.sg.cx.uses, ds: x.ds, tab: &x.sg.cx.tab, tq: x.tq, set: x.set, file: x.file, it: self.it, base: self.base };
     }
 
     pub fn note_unbound(&mut self, x: &mb.In, local: u32, ty: u32, p: usize) {
@@ -321,6 +321,7 @@ impl mb.Builder {
     fn note_alt(&mut self, x: &mb.In, steps: &mut pat_rest.Steps, rows: &[u32], q: u32, ty: u32) -> u32 {
         let mut ls = vec.Vec::<pat_rest.Leaf>.new();
         let vs = pat_rest.leaves(steps, &self.rest_in(x), rows, q, ty, &mut ls);
+        let apart = pat_rest.apart(steps, &self.rest_in(x), q, ty);
         let (lo, n) = self.put_leaves(x, ls.as_slice());
         let a = self.diag.alt_lo.len() as% u32;
         if q != pat_rest.WILD { self.diag.alt_at.set(q as u64, a); }
@@ -334,6 +335,11 @@ impl mb.Builder {
             self.diag.un_ty.push(e.ty);
             self.diag.un_at.push(e.at);
             self.diag.un_shell.push(e.shell);
+        }
+        if apart && self.may_hold(x, ty) {
+            self.diag.un_ty.push(ty);
+            self.diag.un_at.push(q);
+            self.diag.un_shell.push(true);
         }
         return a;
     }
@@ -835,7 +841,8 @@ impl mb.Builder {
         }
         // the arm ends: its scope, on a path that is open
         if self.open() {
-            self.pop_scope_span(x, m, x.tree.tok.as_slice()[arm], self.last_tok(x, arm));
+            let close = self.last_tok(x, arm);
+            self.pop_scope_span(x, m, close, close);
             let w1 = self.f.as_slice()[top].ph;
             self.f.as_mut_slice()[top].ph = w1 | M_REACHED;
         } else {

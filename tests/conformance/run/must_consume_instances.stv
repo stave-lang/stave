@@ -285,6 +285,29 @@ fn table() {
     mem.forget(m);
 }
 
+fn numbers(p: (Option<Lin>, u32)) -> u32 {
+    match p {
+        (Option.Some(l), 0) => { l.end(); }
+        (_, 0x0) => { return 1; }
+        (Option.Some(l), 10..=19) => { l.end(); }
+        (_, 12) => { return 2; }
+        (_, 10..20) => { return 3; }
+        (Option.Some(l), _) => { l.end(); }
+        (Option.None, _) => { return 4; }
+    }
+    return 0;
+}
+
+fn letters(p: (Option<Lin>, char, &str, i32)) -> u32 {
+    match p {
+        (Option.Some(l), 'a'..='z', "go", -5..=-1) => { l.end(); }
+        (_, 'q', "go", -3) => { return 1; }
+        (Option.Some(l), _, _, _) => { l.end(); }
+        (Option.None, _, _, _) => { return 2; }
+    }
+    return 0;
+}
+
 fn main() {
     items(&[10u32, 11]);
     holders();
@@ -305,4 +328,14 @@ fn main() {
     let n = ONCE.get_or_init(fn() -> Lin { return mk(62); }).id;
     io.print(f"once {n}\n");
     table();
+    let n0 = numbers((Option.Some(mk(70)), 0)) + numbers((Option.Some(mk(71)), 12)) + numbers((Option.Some(mk(72)), 30));
+    let n1 = numbers((Option.None, 0));
+    let n2 = numbers((Option.None, 12));
+    let n3 = numbers((Option.None, 15));
+    let n4 = numbers((Option.None, 30));
+    io.print(f"numbers {n0} {n1} {n2} {n3} {n4}\n");
+    let c0 = letters((Option.Some(mk(73)), 'q', "go", -3)) + letters((Option.Some(mk(74)), 'q', "no", -3));
+    let c1 = letters((Option.None, 'q', "go", -3));
+    let c2 = letters((Option.None, 'q', "go", 3));
+    io.print(f"letters {c0} {c1} {c2}\n");
 }

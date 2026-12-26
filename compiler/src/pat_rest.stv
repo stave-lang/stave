@@ -1,14 +1,16 @@
 import ast;
-import bkinds;
 import consteval;
 import decls;
+import generated.node_kinds;
 import generated.terminals;
 import intern;
 import layout;
 import lex;
 import mir_ext;
 import pat_shape;
+import source;
 import tc_traits;
+import tc_useful;
 import ir.types;
 import ir.umap;
 import std.idx;
@@ -38,8 +40,8 @@ pub view struct In {
     pub ds: &decls.Decls,
     pub tab: &types.Table,
     pub tq: &tc_traits.Tq,
-    pub bk: &bkinds.BKinds,
-    pub env: u32,
+    pub set: &source.SourceSet,
+    pub file: &[u32],
     pub it: u32,
     pub base: usize,
 }
@@ -60,16 +62,27 @@ struct Head {
     variant: u32,
     lo: u32,
     n: u32,
-    takes: bool,
+    node: u32,
+    at: u32,
 }
 
 impl Copy for Head {}
+
+struct Span {
+    lh: u64,
+    ll: u64,
+    hh: u64,
+    hl: u64,
+}
+
+impl Copy for Span {}
 
 pub struct Steps {
     at: umap.Map,
     head: vec.Vec<Head>,
     sub: vec.Vec<u32>,
     sub_ty: vec.Vec<u32>,
+    spans: vec.Vec<Span>,
     out: pat_shape.StepOut,
 }
 
@@ -84,17 +97,17 @@ struct State {
 
 impl Steps {
     pub fn new() -> Steps {
-        return Steps.{ at: umap.Map.new(), head: vec.Vec::<Head>.new(), sub: vec.Vec::<u32>.new(), sub_ty: vec.Vec::<u32>.new(), out: pat_shape.new_step() };
+        return Steps.{ at: umap.Map.new(), head: vec.Vec::<Head>.new(), sub: vec.Vec::<u32>.new(), sub_ty: vec.Vec::<u32>.new(), spans: vec.Vec::<Span>.new(), out: pat_shape.new_step() };
     }
 
     fn of(&mut self, x: &In, cell: u32, ty: u32) -> Head {
-        if cell == WILD || cell == NAMED { return Head.{ kind: H_ANY, cell: cell, ty: ty, variant: 0, lo: 0, n: 0, takes: false }; }
+        if cell == WILD || cell == NAMED { return Head.{ kind: H_ANY, cell: cell, ty: ty, variant: 0, lo: 0, n: 0, node: NONE, at: NONE }; }
         let have = self.at.get(cell as u64);
         if have != NONE { return self.head.as_slice()[have as usize]; }
         pat_shape.pat_step(&mut self.out, x.tree, x.t, x.mate, x.nm, x.uses, x.ds, x.tab, x.tq, x.it, x.base, cell as usize, ty, pat_shape.PM_MOVE);
         let o = &self.out;
         let lo = self.sub.len() as% u32;
-        let mut h = Head.{ kind: H_TEST, cell: cell, ty: o.ty, variant: 0, lo: lo, n: 0, takes: false };
+        let mut h = Head.{ kind: H_TEST, cell: cell, ty: o.ty, variant: 0, lo: lo, n: 0, node: NONE, at: NONE };
         if o.shape == pat_shape.SH_WILD {
             h.kind = H_ANY;
             h.cell = WILD;
@@ -112,33 +125,97 @@ impl Steps {
                 self.sub_ty.push(o.sub_ty.as_slice()[i]);
             }
         } else if o.shape == pat_shape.SH_TEST {
+            h.node = o.node;
             let k = consteval.tk(x.t, x.tree.tok.as_slice()[o.node as usize]);
             if k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE {
                 h.kind = H_BOOL;
                 h.variant = if k == terminals.T_KW_TRUE then 1u32 else 0u32;
             }
         }
+        if h.kind == H_TEST && h.node != NONE { h.at = self.span(x, h.node as usize); }
         let i = self.head.len() as% u32;
         let _ = self.at.insert(cell as u64, i);
         self.head.push(h);
         return h;
     }
 
-    fn takes(&mut self, x: &In, cell: u32, ty: u32) -> bool {
-        let mut st = vec.Vec::<(u32, u32)>.new();
-        st.push((cell, ty));
-        while st.len() > 0 {
-            let (c, t) = st.as_slice()[st.len() - 1];
-            st.truncate(st.len() - 1);
-            let h = self.of(x, c, t);
-            if h.cell == NAMED {
-                if x.bk.at(x.env, t) & bkinds.B_COPY == 0 { return true; }
-                continue;
-            }
-            for i in h.lo as usize..(h.lo + h.n) as usize { st.push((self.sub.as_slice()[i], self.sub_ty.as_slice()[i])); }
+    fn span(&mut self, x: &In, p: usize) -> u32 {
+        let ks = x.tree.kids.row(p);
+        if !readable(x) || ks.len() == 0 || consteval.kind(x.tree, x.base + ks[0] as usize) != node_kinds.KIND_LITERAL { return NONE; }
+        let l0 = x.base + ks[0] as usize;
+        let (ok, lh, ll) = point(x, l0);
+        if !ok { return NONE; }
+        let mut e = Span.{ lh: lh, ll: ll, hh: lh, hl: ll };
+        if ks.len() > 1 {
+            let (okh, hh, hl) = point(x, x.base + ks[1] as usize);
+            if !okh { return NONE; }
+            let closed = consteval.tk(x.t, x.tree.tok_end.as_slice()[l0]) == terminals.T_DOT_DOT_EQ;
+            if !closed && hh == 0 && hl == 0 { return NONE; }
+            let (zh, zl) = if closed then (hh, hl) else tc_useful.pred(hh, hl);
+            e.hh = zh;
+            e.hl = zl;
         }
-        return false;
+        self.spans.push(e);
+        return (self.spans.len() - 1) as% u32;
     }
+
+    fn includes(&self, x: &In, row: Head, q: Head) -> bool {
+        if row.at == NONE || q.at == NONE { return same_text(x, row.node, q.node); }
+        let a = self.spans.as_slice()[row.at as usize];
+        let b = self.spans.as_slice()[q.at as usize];
+        return !tc_useful.lt(b.lh, b.ll, a.lh, a.ll) && !tc_useful.lt(a.hh, a.hl, b.hh, b.hl);
+    }
+}
+
+fn text_of(x: &In, tok: u32) -> &[u8] from x {
+    let src = x.set.file(x.file[x.it as usize] as usize);
+    let s = x.t.start.as_slice()[tok as usize] as usize;
+    let z = if tok as usize + 1 < x.t.start.len() then x.t.start.as_slice()[tok as usize + 1] as usize else src.len();
+    let mut e = if z > s && z <= src.len() then z else src.len();
+    while e > s && (src[e - 1] == 32 || src[e - 1] == 10 || src[e - 1] == 9 || src[e - 1] == 13) { e = e - 1; }
+    return &src[s..e];
+}
+
+fn readable(x: &In) -> bool {
+    return (x.it as usize) < x.file.len() && (x.file[x.it as usize] as usize) < x.set.files();
+}
+
+fn point(x: &In, l: usize) -> (bool, u64, u64) {
+    let a = x.tree.tok.as_slice()[l];
+    let neg = consteval.tk(x.t, a) == terminals.T_MINUS;
+    let tok = if neg then a + 1 else a;
+    let k = consteval.tk(x.t, tok);
+    let b = text_of(x, tok);
+    if k == terminals.T_INT_LIT {
+        let word = &b[0..lex.ident_end(b, 0)];
+        let (mag, wide, suf) = consteval.parse_int(word);
+        if wide || suf == consteval.SUF_BAD || suf == consteval.SUF_FLOAT { return (false, 0, 0); }
+        let (h, l2) = tc_useful.signed(neg, 0, mag);
+        return (true, h, l2);
+    }
+    if neg || b.len() < 3 { return (false, 0, 0); }
+    if k == terminals.T_CHAR_LIT {
+        let (n, cp) = consteval.unescape(&b[1..b.len() - 1]);
+        return (n == 1, tc_useful.SIGN, cp as u64);
+    }
+    if k == terminals.T_BYTE_LIT {
+        let (st, v) = consteval.byte_value(b);
+        return (st == consteval.BY_OK, tc_useful.SIGN, v as u64);
+    }
+    return (false, 0, 0);
+}
+
+fn same_text(x: &In, a: u32, b: u32) -> bool {
+    if a == b { return true; }
+    if !readable(x) { return false; }
+    let a0 = x.tree.tok.as_slice()[a as usize];
+    let b0 = x.tree.tok.as_slice()[b as usize];
+    let n = x.tree.tok_end.as_slice()[a as usize] - a0;
+    if x.tree.tok_end.as_slice()[b as usize] - b0 != n { return false; }
+    for i in 0..n {
+        if consteval.tk(x.t, a0 + i) != consteval.tk(x.t, b0 + i) || !text_of(x, a0 + i).eq(text_of(x, b0 + i)) { return false; }
+    }
+    return true;
 }
 
 fn leaf(ty: u32, cell: u32, at: u32, shell: bool) -> Leaf {
@@ -242,6 +319,12 @@ fn walk(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<
             if ctor == NONE && (h.kind == H_PARTS || h.kind == H_VARIANT || h.kind == H_BOOL) { ctor = r as% u32; }
         }
         if qh.kind == H_TEST || qh.kind == H_LENT || (qh.kind == H_ANY && ctor == NONE) || (qh.kind == H_BOOL && ctor == NONE) {
+            if qh.kind == H_TEST {
+                for r in 0..s.n {
+                    let h = k.of(x, s.rows.as_slice()[r * w + c], ct);
+                    if h.kind == H_TEST && k.includes(x, h, qh) { any.as_mut_slice()[r] = true; }
+                }
+            }
             let mut o = less(&s, c, any.as_slice());
             if qh.kind == H_ANY || qh.kind == H_TEST { o.got.push(leaf(ct, qh.cell, at, false)); }
             st.push(o);
@@ -252,10 +335,8 @@ fn walk(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<
             let mut tys = vec.Vec::<u32>.new();
             for i in lead.lo as usize..(lead.lo + lead.n) as usize { tys.push(k.sub_ty.as_slice()[i]); }
             let mut o = split(k, x, &s, c, qh, lead.variant, tys.as_slice());
-            let mut e = leaf(lead.ty, qh.cell, at, true);
-            if qh.kind != H_ANY { e.bound = k.takes(x, qh.cell, ct); }
             if inner {
-                o.got.push(e);
+                o.got.push(leaf(lead.ty, qh.cell, at, true));
             } else if lead.kind == H_VARIANT {
                 o.vs = mir_ext.variant_bit(lead.variant);
             }
@@ -296,6 +377,11 @@ fn walk(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<
         }
         st.push(o);
     }
+}
+
+pub fn apart(k: &mut Steps, x: &In, q: u32, ty: u32) -> bool {
+    let h = k.of(x, q, ty).kind;
+    return h == H_PARTS || h == H_VARIANT;
 }
 
 pub fn leaves(k: &mut Steps, x: &In, rows: &[u32], q: u32, ty: u32, out: &mut vec.Vec<Leaf>) -> u64 {

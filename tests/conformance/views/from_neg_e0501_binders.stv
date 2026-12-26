@@ -37,11 +37,11 @@ fn arm_by_value(zero: &u32) -> u32 {
     let mut i: u32 = 0;
     while i < 2 {
         match next(i) {
-            v => { //~ ERROR E0501
+            v => {
                 if i == 0 {
                     let _ = p.take(&v);
                 }
-            }
+            } //~ ERROR E0501
         }
         i = i + 1;
     }
@@ -53,11 +53,11 @@ fn arm_struct_field(zero: &u32) -> u32 {
     let mut i: u32 = 0;
     while i < 2 {
         match mk(i) {
-            Own.{ a, b } => { //~ ERROR E0501
+            Own.{ a, b } => {
                 if i == 0 {
                     let _ = p.take(&a);
                 }
-            }
+            } //~ ERROR E0501
         }
         i = i + 1;
     }
@@ -69,11 +69,11 @@ fn arm_enum_field(zero: &u32) -> u32 {
     let mut i: u32 = 0;
     while i < 2 {
         match mke(i) {
-            E.B(a, b) => { //~ ERROR E0501
+            E.B(a, b) => {
                 if i == 0 {
                     let _ = p.take(&a);
                 }
-            }
+            } //~ ERROR E0501
             E.A(a) => {}
         }
         i = i + 1;

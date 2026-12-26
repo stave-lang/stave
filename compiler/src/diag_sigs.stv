@@ -206,8 +206,7 @@ pub fn fn_clauses(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
 }
 
 // The Stave spelling of type t (stage0's `types::display`), spelling ADTs by bare name or full path.
-fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Option<&modules.Modules>, nm: &intern.Interned, sc: &[u32], t: u32) {
-    let tab = &sg.cx.tab;
+fn display_with(out: &mut vec.Vec<u8>, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: Option<&modules.Modules>, nm: &intern.Interned, sc: &[u32], t: u32) {
     let start = out.len();
     let mut st = Disp.{ kind: vec.Vec::<u8>.new(), val: vec.Vec::<u32>.new(), depth: vec.Vec::<u32>.new() };
     st.ty(t, 0);
@@ -344,12 +343,16 @@ fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Opt
 
 // The Stave spelling of type t (stage0's `types::display`).
 pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32) {
-    display_with(out, sg, ds, Option.None, nm, sc, t);
+    display_with(out, &sg.cx.tab, sg, ds, Option.None, nm, sc, t);
+}
+
+pub fn display_in(out: &mut vec.Vec<u8>, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32) {
+    display_with(out, tab, sg, ds, Option.None, nm, sc, t);
 }
 
 // The Stave spelling of type t with ADTs spelled by their full declaration path.
 pub fn display_full(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], t: u32) {
-    display_with(out, sg, ds, Option.Some(md), nm, sc, t);
+    display_with(out, &sg.cx.tab, sg, ds, Option.Some(md), nm, sc, t);
 }
 
 // The end offset of global token x in its file f.
