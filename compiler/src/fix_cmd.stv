@@ -515,12 +515,34 @@ fn fixed(set: source.SourceSet, res: build_cmd.BuildOut, first_code: i32, first_
 // one the round made (`made_of`) stops the rounds. Any other new one is uncovered, and listed
 // (`uncovered`): it is in text that check did not read, and the round took only fixes of errors
 // (`pick`), none whose claim rests on what a later stage decided.
+fn skip_bytes(fx: &diag_out.Fixes) -> u64 {
+    let mut n: u64 = 0;
+    for k in 0..fx.skip_file.len() {
+        let lo = fx.skip_lo.as_slice()[k];
+        let hi = fx.skip_hi.as_slice()[k];
+        if hi > lo { n = n + (hi - lo) as u64; }
+    }
+    return n;
+}
+
+fn total_skip(skip: &Skips) -> u64 {
+    let mut n: u64 = 0;
+    for k in 0..skip.file.len() {
+        let lo = skip.lo.as_slice()[k];
+        let hi = skip.hi.as_slice()[k];
+        if hi > lo { n = n + (hi - lo) as u64; }
+    }
+    return n;
+}
+
 pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.SourceSet, target: &files.Target, has_class: bool, class: &[u16]) -> Fixed {
     cli.fix = true;
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut cur = copy_set(set0);
     let mut applied: u32 = 0;
     let mut rounds: u32 = 0;
+    let mut stall: u32 = 0;
+    let mut prev_skip: u64 = 0;
     let mut first_code: i32 = 0;
     let mut first_err = vec.Vec::<u8>.new();
     // the earliest error stage of the check whose fixes the last round took, and the text its
@@ -546,10 +568,15 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
                 let m = f"fix: round {rounds} of exact fixes made errors the program did not have: {list} (positions in the text after that round); nothing is written";
                 return fixed(cur, res, first_code, first_err, applied, rounds, false, m);
             }
+            if skip_bytes(&res.fixes) < prev_skip {
+                stall = 0;
+            } else {
+                stall = stall + 1;
+            }
         }
         let mut groups: u32 = 0;
         let taken = pick(&res.fixes, fl, &cur, has_class, class, &mut groups);
-        if !checked || taken.len() == 0 || rounds == ROUNDS {
+        if !checked || taken.len() == 0 || stall >= ROUNDS {
             if !checked || taken.len() > 0 || rounds == 0 { return fixed(cur, res, first_code, first_err, applied, rounds, !checked || taken.len() == 0, string.String.new()); }
             let new_ones = fresh(&now, &base, true);
             if new_ones.len() > 0 {
@@ -572,6 +599,7 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
         }
         reached = first_stage(&now);
         skip = moved_skips(&res.fixes, taken.as_slice());
+        prev_skip = total_skip(&skip);
         was = moved_errs(&now, &res.fixes, taken.as_slice());
         base = moved_errs(&base, &res.fixes, taken.as_slice());
         cur = apply(&cur, &res.fixes, taken.as_slice());
@@ -800,7 +828,7 @@ pub fn run() -> i32 {
     let _ = io.write_all(2, if written then fx.res.err.as_slice() else fx.first_err.as_slice());
     if fx.bug.len() > 0 { return fmt_cmd.internal_error(fx.bug.as_str()); }
     if !fx.converged {
-        let n = ROUNDS;
+        let n = fx.rounds;
         let m = f"fix: exact fixes still apply after {n} rounds; nothing is written";
         return fmt_cmd.internal_error(m.as_str());
     }

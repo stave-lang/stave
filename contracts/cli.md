@@ -421,7 +421,8 @@ Outputs and statuses of the code-generating commands:
   suggestions on. When the last check has errors and fixes of warnings or suggestions (of those
   codes) wait for a check without them, stderr says so (human): `stave: not applied while the
   program has errors: E1411 (2 fixes), ...`. The rounds stop at a check with no fix left to apply; one still left after 8
-  rounds is an internal error (a fix that does not remove its diagnostic). Then each changed
+  rounds without shrinking the text skipped after a syntax error is an internal error (a fix that
+  does not remove its diagnostic). Then each changed
   file whose text was in the `stave fmt` layout before is formatted again (another keeps its
   layout and line endings), and the program is checked once more if that changed a file (unless
   the fixes uncovered errors: then the files keep the rounds' text). Before anything is written,
