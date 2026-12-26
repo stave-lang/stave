@@ -2850,3 +2850,25 @@ test fn widening_pair_ops_wasm() {
         debug.assert(fds0.len() == 0, "plain wasm32 pair ops emit zero 0xFD");
     }
 }
+
+test fn same_symbol_import_resolves_to_exported_definition() {
+    let lines = [
+        "type t0 int s 32",
+        "main @2",
+        "fn @0 z.zf() -> t0 symbol \"zf\"",
+        "fn @1 main.zf() -> t0 symbol \"zf\" {",
+        "b0():",
+        "  ret 7",
+        "}",
+        "fn @2 main.probe() -> t0 symbol \"probe\" {",
+        "b0():",
+        "  %0 = call t0 @0",
+        "  ret %0",
+        "}",
+    ];
+    let w = emit_ir_target(&lines, false, 7);
+    let (ids, offs, lens) = parse_sections(w.as_slice());
+    let (has_imp, _, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_IMPORT);
+    debug.assert(!has_imp, "same-symbol import resolved locally emits no Import section");
+    assert_valid_local_indices(w.as_slice());
+}

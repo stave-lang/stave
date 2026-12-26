@@ -2037,10 +2037,10 @@ The lane-loop expander rests on M25, not on this order.
 
 ## 12. The phases on the merged body
 
-Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem`),
-[opt-scalar.md](opt-scalar.md) (`scalar`), [opt-loops.md](opt-loops.md) (`loops`, `site`), and
-[opt-late.md](opt-late.md) (`late`). A phase without rules there changes nothing. This section holds
-what they share.
+Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem`) and
+[opt-scalar.md](opt-scalar.md) (`scalar`). `site` is specified in H3 below; `loops` and `late`
+(`split`, `combine`) currently have no separate contract files (`late` applies H6 below). A phase
+without rules there changes nothing. This section holds what they share.
 
 **H1. Order.** On `x86_64-linux`, `aarch64-linux`, their feature levels, and `aarch64-none`, in the last round, per body `f`:
 

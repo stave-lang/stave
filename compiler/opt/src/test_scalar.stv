@@ -4,6 +4,9 @@ import fused;
 import phase;
 import phases;
 import test_big;
+import thread;
+import walk;
+import wides;
 import ir.bytes;
 import ir.canon;
 import ir.generated.ir_text_terminals as term;
@@ -1246,4 +1249,185 @@ test fn incremental_cleaning_handles_late_not_swap_reduce_and_equal_targets() {
     );
     let eq_out = cleaned_text(eq_src.as_slice());
     debug.assert(count(eq_out.as_slice(), "  cbr ") == 0, "equal targets after late C6 fold to br");
+}
+
+fn alternating_merge_text(n: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @1 m.side(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 3\n  %2 = add.wrap t0 %1 1\n  ret %2\n}\n");
+    let b_start = 3 + n * 3 + 1;
+    bytes.push_str(&mut o, "fn @0 m.alt(t0) -> t0 {\nb0(%0: t0):\n  %1 = eq t1 %0 0\n  cbr %1 b1() b2()\nb1():\n  br b3(1, %0)\nb2():\n  br b");
+    bytes.push_u32(&mut o, b_start);
+    bytes.push_str(&mut o, "(1, %0)\n");
+    let mut base_b: u32 = 3;
+    let mut base_v: u32 = 2;
+    let mut q: u32 = 0;
+    while q < 2 {
+        let mut k: u32 = 0;
+        while k < n {
+            let h = base_b + k * 3;
+            let t = h + 1;
+            let e = h + 2;
+            let nx = h + 3;
+            let v = base_v + k * 7;
+            bytes.push_str(&mut o, "b");
+            bytes.push_u32(&mut o, h);
+            bytes.push_str(&mut o, "(%");
+            bytes.push_u32(&mut o, v);
+            bytes.push_str(&mut o, ": t0, %");
+            bytes.push_u32(&mut o, v + 1);
+            bytes.push_str(&mut o, ": t0):\n  %");
+            bytes.push_u32(&mut o, v + 2);
+            bytes.push_str(&mut o, " = eq t1 %");
+            bytes.push_u32(&mut o, v);
+            bytes.push_str(&mut o, " 1\n  cbr %");
+            bytes.push_u32(&mut o, v + 2);
+            bytes.push_str(&mut o, " b");
+            bytes.push_u32(&mut o, t);
+            bytes.push_str(&mut o, "() b");
+            bytes.push_u32(&mut o, e);
+            bytes.push_str(&mut o, "()\nb");
+            bytes.push_u32(&mut o, t);
+            bytes.push_str(&mut o, "():\n  %");
+            bytes.push_u32(&mut o, v + 3);
+            bytes.push_str(&mut o, " = add.wrap t0 %");
+            bytes.push_u32(&mut o, v + 1);
+            bytes.push_str(&mut o, " ");
+            bytes.push_u32(&mut o, k + 1);
+            bytes.push_str(&mut o, "\n  %");
+            bytes.push_u32(&mut o, v + 4);
+            bytes.push_str(&mut o, " = mul.wrap t0 %");
+            bytes.push_u32(&mut o, v + 3);
+            bytes.push_str(&mut o, " 7\n  %");
+            bytes.push_u32(&mut o, v + 5);
+            bytes.push_str(&mut o, " = xor t0 %");
+            bytes.push_u32(&mut o, v + 4);
+            bytes.push_str(&mut o, " 5\n  br b");
+            bytes.push_u32(&mut o, nx);
+            bytes.push_str(&mut o, "(1, %");
+            bytes.push_u32(&mut o, v + 5);
+            bytes.push_str(&mut o, ")\nb");
+            bytes.push_u32(&mut o, e);
+            bytes.push_str(&mut o, "():\n  %");
+            bytes.push_u32(&mut o, v + 6);
+            bytes.push_str(&mut o, " = call t0 @1 %");
+            bytes.push_u32(&mut o, v + 1);
+            bytes.push_str(&mut o, "\n  br b");
+            bytes.push_u32(&mut o, nx);
+            bytes.push_str(&mut o, "(%");
+            bytes.push_u32(&mut o, v + 6);
+            bytes.push_str(&mut o, ", %");
+            bytes.push_u32(&mut o, v + 1);
+            bytes.push_str(&mut o, ")\n");
+            k = k + 1;
+        }
+        let end_b = base_b + n * 3;
+        let end_v = base_v + n * 7;
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, end_b);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, end_v);
+        bytes.push_str(&mut o, ": t0, %");
+        bytes.push_u32(&mut o, end_v + 1);
+        bytes.push_str(&mut o, ": t0):\n  ret %");
+        bytes.push_u32(&mut o, end_v + 1);
+        bytes.push_str(&mut o, "\n");
+        base_b = end_b + 1;
+        base_v = end_v + 2;
+        q = q + 1;
+    }
+    bytes.push_str(&mut o, "}\n");
+    return o;
+}
+
+test fn alternating_block_merges_stay_linear_in_instruction_list() {
+    let n: u32 = 300;
+    let mut m = loaded(alternating_merge_text(n).as_slice());
+    canon.canon(&mut m);
+    let cl = clean.classes(&m);
+    let ix = wides.index(&m.wide);
+    let mut wp = wides.pool(m.wide.hi.len());
+    let mut body = clean.body_new(&mut wp);
+    let (lo, hi) = m.rows_of(0).expect("body rows");
+    body.take(&m, &lo, &hi);
+    let _ = body.rounds(&m, &cl, &ix, &clean.WAKES);
+    let il_len = body.il.len();
+    debug.assert(il_len <= (n as usize) * 64, f"il grew too large: {il_len}");
+}
+
+test fn threading_strips_dead_rows_from_test_join_blocks() {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @0 m.deadjoin(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  switch %0 0:b1() 1:b2() _:b3()\nb1():\n  br b4(0)\nb2():\n  br b4(1)\nb3():\n  br b4(2)\nb4(%2: t0):\n");
+    let mut nv: u32 = 3;
+    for _ in 0usize..80 {
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, nv);
+        bytes.push_str(&mut o, " = add.wrap t0 %1 1\n");
+        nv = nv + 1;
+    }
+    bytes.push_str(&mut o, "  %");
+    bytes.push_u32(&mut o, nv);
+    bytes.push_str(&mut o, " = eq t1 %2 1\n  cbr %");
+    bytes.push_u32(&mut o, nv);
+    bytes.push_str(&mut o, " b5() b6()\nb5():\n  ret 10\nb6():\n  ret 20\n}\n");
+    let m = loaded(o.as_slice());
+    let cl = clean.classes(&m);
+    let ix = wides.index(&m.wide);
+    let mut wp = wides.pool(m.wide.hi.len());
+    let mut body = clean.body_new(&mut wp);
+    let (lo, hi) = m.rows_of(0).expect("body rows");
+    body.take(&m, &lo, &hi);
+    for i in 0..80usize {
+        body.i_live.as_mut_slice()[i] = false;
+    }
+    let e = walk.With.{ m: &m, cl: &cl, ix: &ix, weight: 4u64 };
+    let mut wk = walk.Walk.new();
+    let mut th = thread.Threads.new();
+    let _ = th.run(&mut body, &e, &mut wk, false);
+    let dead_n = body.l_n.as_slice()[4];
+    debug.assert(dead_n <= 1, f"dead rows left in test join block: {dead_n}");
+}
+
+fn cascade_breaks_text(n: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, HEAD);
+    bytes.push_str(&mut o, "type t0 int u 32\ntype t1 bool\nfn @0 m.cb(t0) -> t0 {\nb0(%0: t0):\n  br b1(0)\n");
+    for k in 0..n {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, k + 1);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, k + 1);
+        bytes.push_str(&mut o, ": t0):\n  cbr 1 b");
+        bytes.push_u32(&mut o, k + 2);
+        bytes.push_str(&mut o, "(0) b");
+        bytes.push_u32(&mut o, n + 2);
+        bytes.push_str(&mut o, "(%");
+        bytes.push_u32(&mut o, k + 1);
+        bytes.push_str(&mut o, ")\n");
+    }
+    bytes.push_str(&mut o, "b");
+    bytes.push_u32(&mut o, n + 1);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, n + 1);
+    bytes.push_str(&mut o, ": t0):\n  br b");
+    bytes.push_u32(&mut o, n + 2);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, n + 1);
+    bytes.push_str(&mut o, ")\nb");
+    bytes.push_u32(&mut o, n + 2);
+    bytes.push_str(&mut o, "(%");
+    bytes.push_u32(&mut o, n + 2);
+    bytes.push_str(&mut o, ": t0):\n  ret %");
+    bytes.push_u32(&mut o, n + 2);
+    bytes.push_str(&mut o, "\n}\n");
+    return o;
+}
+
+test fn dropping_many_edges_to_one_exit_stays_linear() {
+    let t0 = time.now_ns();
+    let out = cleaned_text(cascade_breaks_text(1000).as_slice());
+    let ms = (time.now_ns() - t0) / 1_000_000;
+    debug.assert(count(out.as_slice(), "ret 0") == 1, "cascade breaks collapsed to ret 0");
+    debug.assert(ms < 1000, f"cascade breaks took {ms} ms");
 }

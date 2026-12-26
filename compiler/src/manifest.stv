@@ -65,6 +65,7 @@ pub struct Doc {
     pub e_sub: vec.Vec<u32>,
     pub e_vlo: vec.Vec<u32>,
     pub e_vhi: vec.Vec<u32>,
+    idx_slot: vec.Vec<u32>,
 }
 
 // A parsed value: a string's bytes, a table id, or another value (array, number, boolean), and
@@ -89,6 +90,25 @@ fn empty_key() -> KeyPath {
     return KeyPath.{ names: vec.Vec::<vec.Vec<u8>>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
 }
 
+fn hash_bytes_with(seed: u64, bs: &[u8]) -> u64 {
+    let mut h = seed;
+    for i in 0..bs.len() {
+        h = (h ^ (bs[i] as u64)) *% 0x0000_0100_0000_01b3;
+    }
+    return h;
+}
+
+fn hash_table_key(t: u32, key: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = (h ^ (t as u64)) *% 0x0000_0100_0000_01b3;
+    h = (h ^ 0xff) *% 0x0000_0100_0000_01b3;
+    return hash_bytes_with(h, key);
+}
+
+fn hash_key(key: &[u8]) -> u64 {
+    return hash_bytes_with(0xcbf2_9ce4_8422_2325, key);
+}
+
 impl Doc {
     fn new() -> Doc {
         let mut k = vec.Vec::<u8>.new();
@@ -110,6 +130,7 @@ impl Doc {
             e_sub: vec.Vec::<u32>.new(),
             e_vlo: vec.Vec::<u32>.new(),
             e_vhi: vec.Vec::<u32>.new(),
+            idx_slot: vec.Vec::<u32>.new(),
         };
     }
 
@@ -120,12 +141,38 @@ impl Doc {
         return (self.table_kind.len() - 1) as% u32;
     }
 
+    fn rehash(&mut self, cap: usize) {
+        let mut slots = vec.Vec::<u32>.with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(NO_SPAN);
+        }
+        let mask = cap - 1;
+        for i in 0..self.e_table.len() {
+            let t = self.e_table.as_slice()[i];
+            let key = self.e_key.get_ref(i).as_slice();
+            let mut pos = (hash_table_key(t, key) as usize) & mask;
+            while slots.as_slice()[pos] != NO_SPAN {
+                pos = (pos + 1) & mask;
+            }
+            slots.as_mut_slice()[pos] = i as% u32;
+        }
+        self.idx_slot = slots;
+    }
+
     // The entry of table t named key.
     pub fn find(&self, t: u32, key: &[u8]) -> Option<usize> {
-        for i in 0..self.e_table.len() {
+        let cap = self.idx_slot.len();
+        if cap == 0 { return Option.None; }
+        let mask = cap - 1;
+        let mut pos = (hash_table_key(t, key) as usize) & mask;
+        loop {
+            let s = self.idx_slot.as_slice()[pos];
+            if s == NO_SPAN { return Option.None; }
+            let i = s as usize;
             if self.e_table.as_slice()[i] == t && text.eq(self.e_key.get_ref(i).as_slice(), key) {
                 return Option.Some(i);
             }
+            pos = (pos + 1) & mask;
         }
         return Option.None;
     }
@@ -134,6 +181,7 @@ impl Doc {
         let mut k = vec.Vec::<u8>.new();
         k.extend_from_slice(key);
         let Val.{ kind, s, sub, lo, hi } = v;
+        let idx = self.e_table.len();
         self.e_table.push(t);
         self.e_key.push(k);
         self.e_klo.push(klo);
@@ -143,6 +191,21 @@ impl Doc {
         self.e_sub.push(sub);
         self.e_vlo.push(lo);
         self.e_vhi.push(hi);
+        let cap = self.idx_slot.len();
+        if cap == 0 {
+            self.rehash(16);
+            return;
+        }
+        if (idx + 1) * 2 > cap {
+            self.rehash(cap * 2);
+            return;
+        }
+        let mask = cap - 1;
+        let mut pos = (hash_table_key(t, key) as usize) & mask;
+        while self.idx_slot.as_slice()[pos] != NO_SPAN {
+            pos = (pos + 1) & mask;
+        }
+        self.idx_slot.as_mut_slice()[pos] = idx as% u32;
     }
 
     // The table an entry holds, if it holds one.
@@ -1157,15 +1220,45 @@ pub fn effective_deps(m: &Manifest, name: &str, alias: &str) -> vec.Vec<Dep> {
 }
 
 pub fn effective_links(m: &Manifest, name: &str, alias: &str) -> vec.Vec<bool> {
-    let mut on = vec.Vec::<bool>.with_capacity(m.links.len());
-    for k in 0..m.links.len() {
+    let n = m.links.len();
+    let mut cap: usize = 16;
+    while cap < n * 2 + 2 {
+        cap = cap * 2;
+    }
+    let mask = cap - 1;
+    let mut own_slots = vec.Vec::<u32>.with_capacity(cap);
+    for _ in 0..cap {
+        own_slots.push(NO_SPAN);
+    }
+    for k in 0..n {
+        let l = m.links.get_ref(k);
+        if !text.eq_str(l.target.as_bytes(), name) { continue; }
+        let mod_b = l.module.as_bytes();
+        let mut pos = (hash_key(mod_b) as usize) & mask;
+        while own_slots.as_slice()[pos] != NO_SPAN {
+            let o = m.links.get_ref(own_slots.as_slice()[pos] as usize);
+            if text.eq(o.module.as_bytes(), mod_b) { break; }
+            pos = (pos + 1) & mask;
+        }
+        if own_slots.as_slice()[pos] == NO_SPAN {
+            own_slots.as_mut_slice()[pos] = k as% u32;
+        }
+    }
+    let mut on = vec.Vec::<bool>.with_capacity(n);
+    for k in 0..n {
         let l = m.links.get_ref(k);
         let own = text.eq_str(l.target.as_bytes(), name);
         let mut used = own || text.eq_str(l.target.as_bytes(), alias);
         if used && !own {
-            for j in 0..m.links.len() {
-                let o = m.links.get_ref(j);
-                if text.eq_str(o.target.as_bytes(), name) && text.eq(o.module.as_bytes(), l.module.as_bytes()) { used = false; }
+            let mod_b = l.module.as_bytes();
+            let mut pos = (hash_key(mod_b) as usize) & mask;
+            while own_slots.as_slice()[pos] != NO_SPAN {
+                let o = m.links.get_ref(own_slots.as_slice()[pos] as usize);
+                if text.eq(o.module.as_bytes(), mod_b) {
+                    used = false;
+                    break;
+                }
+                pos = (pos + 1) & mask;
             }
         }
         on.push(used);

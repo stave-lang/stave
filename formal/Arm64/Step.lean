@@ -242,9 +242,17 @@ def writeMemBytesLeAux (m : MemMap) (pa : BitVec 64) (val : BitVec 128) : Nat �
 def writeMemBytesLe (m : MemMap) (pa : BitVec 64) (len : Nat) (val : BitVec 128) : MemMap :=
   writeMemBytesLeAux m pa val len 0
 
+def sctlrAlignCheckEnabled (s : ArchState) : Bool :=
+  match s.pstate.el with
+  | .el0 | .el1 => (readSysReg s SysRegId.SCTLR_EL1).getLsbD 1
+  | .el2 => (readSysReg s SysRegId.SCTLR_EL2).getLsbD 1
+  | .el3 => (readSysReg s SysRegId.SCTLR_EL3).getLsbD 1
+
 def systemMemBus (st : SystemState) : MemBus :=
   { read := fun s addr sizeBytes unpriv _ =>
-      if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
+      if sctlrAlignCheckEnabled s && sizeBytes > 0 && !isAligned addr sizeBytes then
+        Except.error (dataAbortFault s addr 0x21#25)
+      else if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
         if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
             s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
           Except.error (dataAbortFault s addr 0x0f#25)
@@ -293,7 +301,9 @@ def systemMemBus (st : SystemState) : MemBus :=
                     readMemBytesLe s.mem tr2.pa restLen
                 Except.ok (lo ||| (hi <<< (firstLen * 8)), s)
     write := fun s addr sizeBytes val unpriv _ =>
-      if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
+      if sctlrAlignCheckEnabled s && sizeBytes > 0 && !isAligned addr sizeBytes then
+        Except.error (dataAbortFault s addr 0x61#25)
+      else if sizeBytes == 0 || (addr.toNat % 4096) + sizeBytes <= 4096 then
         if !isMmuActive st s && st.vmsaCfg.checkPan && s.pstate.pan && !unpriv &&
             s.pstate.el != .el0 && st.vmsaCfg.isUserPage addr then
           Except.error (dataAbortFault s addr 0x4f#25)
@@ -499,51 +509,63 @@ def applySysEvent (st : SystemState) (ev : SysEvent) : SystemState :=
     if op1 == 0#3 then
       if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 0#3 then
         { st with tlb := tlbiOp st.tlb vmid .vmalle1is }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 1#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 1#3 then
         let asid := BitVec.extractLsb' 48 16 val
         { st with tlb := tlbiOp st.tlb vmid (.vae1is asid (tlbiVaFromXt val)) }
       else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 2#3 then
         let asid := BitVec.extractLsb' 48 16 val
         { st with tlb := tlbiOp st.tlb vmid (.aside1is asid) }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 3#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 3#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vaae1is (tlbiVaFromXt val)) }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 5#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 5#3 then
         let asid := BitVec.extractLsb' 48 16 val
         { st with tlb := tlbiOp st.tlb vmid (.vale1is asid (tlbiVaFromXt val)) }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 7#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 7#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vaale1is (tlbiVaFromXt val)) }
-      else if (crm == 2#4 || crm == 6#4) && op2 == 1#3 then
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 1#3 then
         let (asid, baseVa, rangeBytes) := decodeTlbiRange val
         { st with tlb := tlbiOp st.tlb vmid (.rvae1is asid baseVa rangeBytes) }
-      else if (crm == 2#4 || crm == 6#4) && op2 == 3#3 then
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 3#3 then
         let (_, baseVa, rangeBytes) := decodeTlbiRange val
         { st with tlb := tlbiOp st.tlb vmid (.rvaae1is baseVa rangeBytes) }
-      else if (crm == 2#4 || crm == 6#4) && op2 == 5#3 then
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 5#3 then
         let (asid, baseVa, rangeBytes) := decodeTlbiRange val
         { st with tlb := tlbiOp st.tlb vmid (.rvale1is asid baseVa rangeBytes) }
-      else if (crm == 2#4 || crm == 6#4) && op2 == 7#3 then
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 7#3 then
         let (_, baseVa, rangeBytes) := decodeTlbiRange val
         { st with tlb := tlbiOp st.tlb vmid (.rvaale1is baseVa rangeBytes) }
       else st
     else if op1 == 4#3 then
       if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 0#3 then
         { st with tlb := tlbiOp st.tlb vmid .alle2is }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 1#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 1#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vae2is (tlbiVaFromXt val)) }
       else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 4#3 then
         { st with tlb := tlbiOp st.tlb vmid .alle1is }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 5#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 5#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vale2is (tlbiVaFromXt val)) }
-      else if (crm == 3#4 || crm == 7#4) && op2 == 6#3 then
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 1#3 then
+        let (_, baseVa, rangeBytes) := decodeTlbiRange val
+        { st with tlb := tlbiOp st.tlb vmid (.rvae2is baseVa rangeBytes) }
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 5#3 then
+        let (_, baseVa, rangeBytes) := decodeTlbiRange val
+        { st with tlb := tlbiOp st.tlb vmid (.rvale2is baseVa rangeBytes) }
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 6#3 then
         { st with tlb := tlbiOp st.tlb vmid .vmalls12e1is }
       else st
     else if op1 == 6#3 then
       if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 0#3 then
         { st with tlb := tlbiOp st.tlb vmid .alle3is }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 1#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 1#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vae3is (tlbiVaFromXt val)) }
-      else if (crm == 1#4 || crm == 3#4 || crm == 5#4 || crm == 7#4) && op2 == 5#3 then
+      else if (crm == 1#4 || crm == 3#4 || crm == 7#4) && op2 == 5#3 then
         { st with tlb := tlbiOp st.tlb vmid (.vale3is (tlbiVaFromXt val)) }
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 1#3 then
+        let (_, baseVa, rangeBytes) := decodeTlbiRange val
+        { st with tlb := tlbiOp st.tlb vmid (.rvae3is baseVa rangeBytes) }
+      else if (crm == 2#4 || crm == 5#4 || crm == 6#4) && op2 == 5#3 then
+        let (_, baseVa, rangeBytes) := decodeTlbiRange val
+        { st with tlb := tlbiOp st.tlb vmid (.rvale3is baseVa rangeBytes) }
       else st
     else st
   | .dcOp op1 crm op2 addr =>
@@ -590,12 +612,12 @@ def applySysEvent (st : SystemState) (ev : SysEvent) : SystemState :=
   | .atOp op1 crm op2 va =>
     let spec : Option (ExceptionLevel × AccessType × Bool × Bool × Bool) :=
       match op1.toNat, crm.toNat, op2.toNat with
-      | 0, 8, 0 => some (.el1, .read, false, false, false)
-      | 0, 8, 1 => some (.el1, .write, false, false, false)
+      | 0, 8, 0 => some (.el1, .read, false, false, true)
+      | 0, 8, 1 => some (.el1, .write, false, false, true)
       | 0, 8, 2 => some (.el0, .read, true, false, false)
       | 0, 8, 3 => some (.el0, .write, true, false, false)
-      | 0, 8, 4 => some (.el1, .read, false, false, true)
-      | 0, 8, 5 => some (.el1, .write, false, false, true)
+      | 0, 9, 0 => some (.el1, .read, false, false, false)
+      | 0, 9, 1 => some (.el1, .write, false, false, false)
       | 4, 8, 0 => some (.el2, .read, false, false, false)
       | 4, 8, 1 => some (.el2, .write, false, false, false)
       | 4, 8, 4 => some (.el1, .read, false, st.vmsaCfg.stage2Enabled, false)
@@ -628,19 +650,24 @@ def takeAsyncException (s : ArchState) (kind : IrqKind) : ArchState :=
   writeSysReg (writeSysReg s1 esrReg oldEsr) farReg oldFar
 
 def pendingIrqFiring (st : SystemState) : Option (IrqKind × Nat) :=
+  let curEl := st.pe.pstate.el
+  let irqTarget := targetExceptionLevel st.pe curEl .irq .ecUnknown
+  let fiqTarget := targetExceptionLevel st.pe curEl .fiq .ecUnknown
+  let irqUnmasked := !st.pe.pstate.i || irqTarget.toNat > curEl.toNat
+  let fiqUnmasked := !st.pe.pstate.f || fiqTarget.toNat > curEl.toNat
   match st.pendingIrq with
   | some id =>
-    if !st.pe.pstate.i && gicCanAck st.gic id then some (.irq, id)
+    if irqUnmasked && gicCanAck st.gic id then some (.irq, id)
     else
       match st.pendingFiq with
       | some fid =>
-        if !st.pe.pstate.f && gicCanAck st.gic fid then some (.fiq, fid)
+        if fiqUnmasked && gicCanAck st.gic fid then some (.fiq, fid)
         else none
       | none => none
   | none =>
     match st.pendingFiq with
     | some fid =>
-      if !st.pe.pstate.f && gicCanAck st.gic fid then some (.fiq, fid)
+      if fiqUnmasked && gicCanAck st.gic fid then some (.fiq, fid)
       else none
     | none => none
 
@@ -685,7 +712,36 @@ def stepPe (st : SystemState) : SystemState :=
               | Except.error f => { st with pe := takeException st.pe f .sync }
             | .branchSys i =>
               match execBranchSys i peCleared with
-              | Except.ok (pe', none) => { st with pe := pe' }
+              | Except.ok (pe', none) =>
+                match i with
+                | .mrs rt sr =>
+                  if sr == SysRegId.ICC_IAR1_EL1 then
+                    let (iar, gic') := gicAckIar1 st.gic st.pendingIrq
+                    let pend' := if st.pendingIrq == some iar then none else st.pendingIrq
+                    { st with pe := writeGpr64 pe' rt (BitVec.ofNat 64 iar), gic := gic', pendingIrq := pend' }
+                  else if sr == SysRegId.ICC_RPR_EL1 then
+                    { st with pe := writeGpr64 pe' rt (BitVec.ofNat 64 (gicRunningPriority st.gic)) }
+                  else if sr == SysRegId.ICC_PMR_EL1 then
+                    { st with pe := writeGpr64 pe' rt (BitVec.zeroExtend 64 st.gic.pmr) }
+                  else if sr == SysRegId.ICC_CTLR_EL1 then
+                    let base := readGpr64 pe' rt
+                    let bit1 := if st.gic.eoimode then 2#64 else 0#64
+                    { st with pe := writeGpr64 pe' rt ((base &&& ~~~2#64) ||| bit1) }
+                  else
+                    { st with pe := pe' }
+                | .msrReg sr rt =>
+                  let val := readGpr64 peCleared rt
+                  if sr == SysRegId.ICC_EOIR1_EL1 then
+                    { st with pe := pe', gic := gicWriteEoir1 st.gic val.toNat }
+                  else if sr == SysRegId.ICC_DIR_EL1 then
+                    { st with pe := pe', gic := gicWriteDir st.gic val.toNat }
+                  else if sr == SysRegId.ICC_PMR_EL1 then
+                    { st with pe := pe', gic := { st.gic with pmr := BitVec.extractLsb' 0 8 val } }
+                  else if sr == SysRegId.ICC_CTLR_EL1 then
+                    { st with pe := pe', gic := { st.gic with eoimode := val.getLsbD 1 } }
+                  else
+                    { st with pe := pe' }
+                | _ => { st with pe := pe' }
               | Except.ok (pe', some ev) =>
                 let unpriv := peCleared.pstate.el == .el0
                 match ev with
@@ -950,6 +1006,7 @@ theorem stepPe_bti_exempts_brk (st : SystemState)
 
 theorem stepPe_masked_irq_executes_nop (st : SystemState)
     (hi : st.pe.pstate.i = true)
+    (hroute : (targetExceptionLevel st.pe st.pe.pstate.el .irq .ecUnknown).toNat ≤ st.pe.pstate.el.toNat)
     (hfiq : st.pendingFiq = none)
     (hil : st.pe.pstate.il = false)
     (hpc : st.pe.pc = 0#64)
@@ -957,9 +1014,11 @@ theorem stepPe_masked_irq_executes_nop (st : SystemState)
     (hbtype : st.pe.pstate.btype = 0#2)
     (hcode : fetchWord32 st.caches st.vmsaCfg.coreId 0#64 = 0xd503201f#32) :
     (stepPe st).pe.pc = 4#64 := by
+  have hnotGt : ¬((targetExceptionLevel st.pe st.pe.pstate.el .irq .ecUnknown).toNat > st.pe.pstate.el.toNat) := by
+    omega
   have hirq : pendingIrqFiring st = none := by
     unfold pendingIrqFiring
-    cases st.pendingIrq <;> simp [hi, hfiq]
+    cases st.pendingIrq <;> simp [hi, hnotGt, hfiq]
   have hdec : decodeInst 0xd503201f#32 = some (.branchSys .nop) := decodeInst_nop
   have htr := translateVa_of_no_mmu st st.pe 0#64 .exec false hno_mmu
   simp [stepPe, hirq, hil, hpc, isAligned, htr, hcode, hdec, hbtype,
@@ -1153,7 +1212,7 @@ theorem systemMemBus_read_useCacheReads_store_to_load_coherence :
                    else readMemLe p.mem 0x2000#64 8, p) := by
     intro st p hm hd hu
     have htr := translateVa_of_no_mmu st p 0x2000#64 .read false hm
-    simp [systemMemBus, hm, htr, hd, hu, isDeviceAttr]
+    simp [systemMemBus, hm, htr, hd, hu, isDeviceAttr, show isAligned 0x2000#64 8 = true by decide]
   constructor
   · rw [hread _ _ (by decide) rfl rfl]
     refine congrArg Except.ok (Prod.ext ?_ rfl)
@@ -1261,23 +1320,19 @@ theorem syncStoreToCaches_cross_page_stp_coherent :
   dsimp only
   refine ⟨_, rfl, by decide, by decide, by decide⟩
 
-theorem syncStoreToCaches_cross_page_stxp_coherent :
+theorem syncStoreToCaches_cross_page_stxp_unaligned_faults :
     let pe0 := { crossPagePe with excl := { valid := true, addr := 0x2ff8#64, sizeBytes := 16 } }
     let st : SystemState :=
       { pe := pe0
         vmsaCfg := { mmuEnabled := true, useCacheReads := true }
         tlb := crossPageTlb }
     let inst := LoadStoreInst.stxp true true 31#5 2#5 3#5 1#5
-    ∃ peAfter,
-      execLoadStore (systemMemBus st) inst pe0 = Except.ok peAfter ∧
-      let c := syncStoreToCaches st pe0 peAfter inst
-      readCacheLe c 0 0x80ff8#64 8 = 0x1111#128 ∧
-      readCacheLe c 0 0x81000#64 8 = 0#128 ∧
-      readCacheLe c 0 0x90000#64 8 = 0x2222#128 := by
-  dsimp only
-  refine ⟨_, rfl, by decide, by decide, by decide⟩
+    (match execLoadStore (systemMemBus st) inst pe0 with
+    | Except.error f => f.ec == .ecDabtSame && f.iss == 0x61#25
+    | Except.ok _ => false) = true := by
+  decide
 
-theorem syncStoreToCaches_cross_page_casp_coherent :
+theorem syncStoreToCaches_cross_page_casp_unaligned_faults :
     let mem0 := (MemMap.empty.writeLe64 0x80ff8#64 0x1111#64).writeLe64 0x90000#64 0x2222#64
     let p0 := { crossPagePe with mem := mem0 }
     let p1 := writeGpr64 (writeGpr64 p0 4#5 0xaaaa#64) 5#5 0xbbbb#64
@@ -1286,13 +1341,37 @@ theorem syncStoreToCaches_cross_page_casp_coherent :
         vmsaCfg := { mmuEnabled := true, useCacheReads := false }
         tlb := crossPageTlb }
     let inst := LoadStoreInst.casp .acqrel true 2#5 4#5 1#5
-    ∃ peAfter,
-      execLoadStore (systemMemBus st) inst p1 = Except.ok peAfter ∧
-      let c := syncStoreToCaches st p1 peAfter inst
-      readCacheLe c 0 0x80ff8#64 8 = 0xaaaa#128 ∧
-      readCacheLe c 0 0x90000#64 8 = 0xbbbb#128 := by
-  dsimp only
-  refine ⟨_, rfl, by decide, by decide⟩
+    (match execLoadStore (systemMemBus st) inst p1 with
+    | Except.error f => f.ec == .ecDabtSame && f.iss == 0x61#25
+    | Except.ok _ => false) = true := by
+  decide
+
+theorem syncStoreToCaches_aligned_stxp_and_casp_coherent :
+    let p0 := writeGpr64 crossPagePe 1#5 0x2ff0#64
+    let peStxp := { p0 with excl := { valid := true, addr := 0x2ff0#64, sizeBytes := 16 } }
+    let stStxp : SystemState :=
+      { pe := peStxp
+        vmsaCfg := { mmuEnabled := true, useCacheReads := true }
+        tlb := crossPageTlb }
+    let instStxp := LoadStoreInst.stxp true true 31#5 2#5 3#5 1#5
+    let mem0 := (MemMap.empty.writeLe64 0x80ff0#64 0x1111#64).writeLe64 0x80ff8#64 0x2222#64
+    let pCasp := writeGpr64 (writeGpr64 { p0 with mem := mem0 } 4#5 0xaaaa#64) 5#5 0xbbbb#64
+    let stCasp : SystemState :=
+      { pe := pCasp
+        vmsaCfg := { mmuEnabled := true, useCacheReads := false }
+        tlb := crossPageTlb }
+    let instCasp := LoadStoreInst.casp .acqrel true 2#5 4#5 1#5
+    (match execLoadStore (systemMemBus stStxp) instStxp peStxp with
+     | Except.ok peAfter =>
+       let c := syncStoreToCaches stStxp peStxp peAfter instStxp
+       readCacheLe c 0 0x80ff0#64 8 == 0x1111#128 && readCacheLe c 0 0x80ff8#64 8 == 0x2222#128
+     | Except.error _ => false) = true ∧
+    (match execLoadStore (systemMemBus stCasp) instCasp pCasp with
+     | Except.ok peAfter =>
+       let c := syncStoreToCaches stCasp pCasp peAfter instCasp
+       readCacheLe c 0 0x80ff0#64 8 == 0xaaaa#128 && readCacheLe c 0 0x80ff8#64 8 == 0xbbbb#128
+     | Except.error _ => false) = true := by
+  decide
 
 theorem stepPe_dc_zva_permission_fault_traps :
     let eCode : TlbEntry :=

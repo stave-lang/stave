@@ -1437,4 +1437,92 @@ theorem test_vz_register_aliasing_and_zeroing (hi : BitVec 1920) (lo1 lo2 : BitV
     · simp [h128, hi_lt, show i - 128 < 1920 by omega, show 128 + (i - 128) < 2048 by omega,
         BitVec.getLsbD_of_ge lo2 i (by omega)]
 
+theorem test_tlbi_os_el2_el3_ranges_and_vmalls12e1os :
+    let eEl1 : TlbEntry :=
+      { valid := true, vmid := 0#16, asid := 0#16, global := true, isLastLevel := true,
+        vaBase := 0x2000#64, sizeBytes := 4096, paBase := 0x50000#64,
+        ap := 0b01#2, uxn := false, pxn := false, attr := .normalWB, el := .el1 }
+    let eEl2 : TlbEntry := { eEl1 with el := .el2 }
+    let eEl3 : TlbEntry := { eEl1 with el := .el3 }
+    let rVal := (1#64 <<< 46) ||| 2#64
+    let st1 : SystemState := { pe := ArchState.init, tlb := { entries := [eEl1], conflictFault := false } }
+    let st2 : SystemState := { pe := ArchState.init, tlb := { entries := [eEl2], conflictFault := false } }
+    let st3 : SystemState := { pe := ArchState.init, tlb := { entries := [eEl3], conflictFault := false } }
+    (applySysEvent st1 (.tlbiOp 0#3 5#4 3#3 rVal)).tlb.entries.isEmpty = true ∧
+    (applySysEvent st2 (.tlbiOp 4#3 2#4 1#3 rVal)).tlb.entries.isEmpty = true ∧
+    (applySysEvent st2 (.tlbiOp 4#3 5#4 5#3 rVal)).tlb.entries.isEmpty = true ∧
+    (applySysEvent st3 (.tlbiOp 6#3 2#4 1#3 rVal)).tlb.entries.isEmpty = true ∧
+    (applySysEvent st3 (.tlbiOp 6#3 5#4 5#3 rVal)).tlb.entries.isEmpty = true ∧
+    (decodeBranchSys 0xd50c81c0#32).isSome = true ∧
+    (applySysEvent st1 (.tlbiOp 4#3 1#4 6#3 0#64)).tlb.entries.isEmpty = true := by
+  decide
+
+theorem test_irq_routed_higher_unmasked_and_icc_gic_wiring :
+    let g0 : GicState := { GicState.init with
+      enabled := fun k => k == 32
+      pending := fun k => k == 32
+      priority := fun k => if k == 32 then 0x40#8 else 0xff#8
+      pmr := 0xf0#8
+      eoimode := true }
+    let peEl1 := writeSysReg
+      { ArchState.init with pstate := { PState.default with el := .el1, i := true } }
+      SysRegId.HCR_EL2 (1#64 <<< 4)
+    let stIrq : SystemState := { pe := peEl1, gic := g0, pendingIrq := some 32 }
+    let peEl1Un := { ArchState.init with pstate := { PState.default with el := .el1, i := true } }
+    let stMrsIar := stepPe (({ pe := peEl1Un, gic := g0, pendingIrq := some 32 } : SystemState).withCodeWord 0#64 0xd538cc00#32)
+    let stEoir := stepPe (({ pe := writeGpr64 peEl1Un 0#5 32#64, gic := stMrsIar.gic } : SystemState).withCodeWord 0#64 0xd518cc20#32)
+    let stDir := stepPe (({ pe := writeGpr64 peEl1Un 0#5 32#64, gic := stEoir.gic } : SystemState).withCodeWord 0#64 0xd518cb20#32)
+    pendingIrqFiring stIrq = some (.irq, 32) ∧
+    readGpr64 stMrsIar.pe 0#5 = 32#64 ∧
+    stMrsIar.gic.active 32 = true ∧
+    stEoir.gic.active 32 = true ∧
+    gicRunningPriority stEoir.gic = 255 ∧
+    stDir.gic.active 32 = false := by
+  decide
+
+theorem test_alignment_faults_exclusives_lse2_sp_and_sctlr_a :
+    let peUnal := writeGpr64 ArchState.init 1#5 0x2009#64
+    let peCross := writeGpr64 ArchState.init 1#5 0x200c#64
+    let peSa := writeSysReg (writeSp { ArchState.init with pstate := { PState.default with el := .el1, spSel := true } } 0x2008#64) SysRegId.SCTLR_EL1 (1#64 <<< 3)
+    let peA := writeSysReg (writeGpr64 ArchState.init 1#5 0x5001#64) SysRegId.SCTLR_EL1 (1#64 <<< 1)
+    let stA : SystemState := { pe := peA }
+    (match execLoadStore flatMemBus (.ldxr false .x64 0#5 1#5) peUnal with | Except.error f => f.iss == 0x21#25 | _ => false) = true ∧
+    (match execLoadStore flatMemBus (.ldar .x64 0#5 1#5) peCross with | Except.error f => f.iss == 0x21#25 | _ => false) = true ∧
+    (match execLoadStore flatMemBus (.ldAtomic .add .acqrel .x64 2#5 0#5 1#5) peCross with | Except.error f => f.iss == 0x61#25 | _ => false) = true ∧
+    (match execLoadStore flatMemBus (.ldstReg true false false .x64 0#5 31#5 (.uimm 0#12)) peSa with | Except.error f => f.ec == .ecSpAlign | _ => false) = true ∧
+    (match (systemMemBus stA).read peA 0x5001#64 8 false false with | Except.error f => f.iss == 0x21#25 | _ => false) = true := by
+  decide
+
+theorem test_smmu_sfm_err_and_explicit_bypass_ste :
+    let bypassSte : SteEntry := { valid := true, config := 0b100#3, hasAts := false, iovaToPa := fun _ => none }
+    let baseSmmu : SmmuState :=
+      { bypassDisabled := true, gerror := 0#32, steTable := fun _ => some bypassSte,
+        cmdq := [], eventq := [], cfgiEpoch := 0, tlbiEpoch := 0, atcInvEpoch := 0,
+        syncEpoch := 0, currentEpoch := 0 }
+    let sCmdqErr : SmmuState := { baseSmmu with gerror := 1#32 }
+    let sSfmErr : SmmuState := { baseSmmu with gerror := 0x100#32 }
+    (smmuTranslateDma sCmdqErr 1#32 0x1000#64).1 = some 0x1000#64 ∧
+    (smmuTranslateDma sSfmErr 1#32 0x1000#64).1 = none := by
+  decide
+
+theorem test_ic_at_allocated_encodings_and_pan :
+    let eUser : TlbEntry :=
+      { valid := true, vmid := 0#16, asid := 0#16, global := true, isLastLevel := true,
+        vaBase := 0x4000#64, sizeBytes := 4096, paBase := 0x80000#64,
+        ap := 0b01#2, uxn := false, pxn := false, attr := .normalWB, el := .el1 }
+    let pPan := writeSysReg
+      { ArchState.init with pstate := { PState.default with el := .el1, pan := true } }
+      SysRegId.TCR_EL1 0x500800010#64
+    let stPan : SystemState :=
+      { pe := pPan, vmsaCfg := { mmuEnabled := true }, tlb := { entries := [eUser], conflictFault := false } }
+    let stAtR := applySysEvent stPan (.atOp 0#3 8#4 0#3 0x4000#64)
+    let stAtRp := applySysEvent stPan (.atOp 0#3 9#4 0#3 0x4000#64)
+    decodeBranchSys 0xd50f71e0#32 = none ∧
+    decodeBranchSys 0xd50f78e0#32 = none ∧
+    (decodeBranchSys 0xd50b7520#32).isSome = true ∧
+    (decodeBranchSys 0xd5087900#32).isSome = true ∧
+    (readSysReg stAtR.pe SysRegId.PAR_EL1 &&& 1#64) = 0#64 ∧
+    (readSysReg stAtRp.pe SysRegId.PAR_EL1 &&& 1#64) = 1#64 := by
+  decide
+
 end Arm64Test

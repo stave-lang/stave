@@ -863,11 +863,15 @@ inductive TlbiOp where
   | alle2is
   | vae2is (va : BitVec 64)
   | vale2is (va : BitVec 64)
+  | rvae2is (baseVa : BitVec 64) (rangeBytes : Nat)
+  | rvale2is (baseVa : BitVec 64) (rangeBytes : Nat)
   | alle1is
   | vmalls12e1is
   | alle3is
   | vae3is (va : BitVec 64)
   | vale3is (va : BitVec 64)
+  | rvae3is (baseVa : BitVec 64) (rangeBytes : Nat)
+  | rvale3is (baseVa : BitVec 64) (rangeBytes : Nat)
   deriving DecidableEq, Repr
 
 def decodeTlbiRange (val : BitVec 64) : BitVec 16 × BitVec 64 × Nat :=
@@ -913,11 +917,15 @@ def tlbiMatches (vmid : BitVec 16) (op : TlbiOp) (e : TlbEntry) : Bool :=
   | .alle2is => e.el == .el2
   | .vae2is va => e.el == .el2 && vaInEntry va e
   | .vale2is va => e.el == .el2 && e.isLastLevel && vaInEntry va e
+  | .rvae2is baseVa rangeBytes => e.el == .el2 && vaRangesOverlap baseVa rangeBytes e.vaBase e.sizeBytes
+  | .rvale2is baseVa rangeBytes => e.el == .el2 && e.isLastLevel && vaRangesOverlap baseVa rangeBytes e.vaBase e.sizeBytes
   | .alle1is => e.el == .el1
   | .vmalls12e1is => e.el == .el1 && e.vmid == vmid
   | .alle3is => e.el == .el3
   | .vae3is va => e.el == .el3 && vaInEntry va e
   | .vale3is va => e.el == .el3 && e.isLastLevel && vaInEntry va e
+  | .rvae3is baseVa rangeBytes => e.el == .el3 && vaRangesOverlap baseVa rangeBytes e.vaBase e.sizeBytes
+  | .rvale3is baseVa rangeBytes => e.el == .el3 && e.isLastLevel && vaRangesOverlap baseVa rangeBytes e.vaBase e.sizeBytes
 
 def tlbiOp (s : TlbState) (vmid : BitVec 16) (op : TlbiOp) : TlbState :=
   { s with entries := s.entries.filter (fun e => !tlbiMatches vmid op e) }
@@ -1061,6 +1069,7 @@ structure GicState where
   enabled      : Nat → Bool
   pending      : Nat → Bool
   active       : Nat → Bool
+  prioDropped  : Nat → Bool := fun _ => false
   priority     : Nat → BitVec 8
   rwpPending   : Bool
   pmr          : BitVec 8
@@ -1073,6 +1082,7 @@ def init : GicState :=
   { enabled      := fun _ => false
     pending      := fun _ => false
     active       := fun _ => false
+    prioDropped  := fun _ => false
     priority     := fun _ => 0xff#8
     rwpPending   := false
     pmr          := 0xff#8
@@ -1101,7 +1111,7 @@ def gicMinActivePrioRange (g : GicState) (lo len : Nat) : Nat → Nat
   | fuel + 1 =>
     if len == 0 then 255
     else if len == 1 then
-      if g.active lo then (g.priority lo).toNat else 255
+      if g.active lo && !g.prioDropped lo then (g.priority lo).toNat else 255
     else
       let half := len / 2
       min (gicMinActivePrioRange g lo half fuel)
@@ -1124,8 +1134,9 @@ def gicAckIar1 (g : GicState) (candidate : Option Nat) : Nat × GicState :=
     if gicCanAck g id then
       let g' : GicState := {
         g with
-        active  := fun k => if k == id then true else g.active k
-        pending := fun k => if k == id then false else g.pending k
+        active      := fun k => if k == id then true else g.active k
+        prioDropped := fun k => if k == id then false else g.prioDropped k
+        pending     := fun k => if k == id then false else g.pending k
       }
       (id, g')
     else
@@ -1135,12 +1146,19 @@ def gicAckIar1 (g : GicState) (candidate : Option Nat) : Nat × GicState :=
 
 def gicWriteEoir1 (g : GicState) (intId : Nat) : GicState :=
   if intId >= 1020 then g
-  else if g.eoimode then g
-  else { g with active := fun k => if k == intId then false else g.active k }
+  else if g.eoimode then
+    { g with prioDropped := fun k => if k == intId then true else g.prioDropped k }
+  else
+    { g with
+      active := fun k => if k == intId then false else g.active k
+      prioDropped := fun k => if k == intId then false else g.prioDropped k }
 
 def gicWriteDir (g : GicState) (intId : Nat) : GicState :=
   if intId >= 1020 then g
-  else { g with active := fun k => if k == intId then false else g.active k }
+  else
+    { g with
+      active := fun k => if k == intId then false else g.active k
+      prioDropped := fun k => if k == intId then false else g.prioDropped k }
 
 structure SteEntry where
   valid    : Bool
@@ -1196,7 +1214,7 @@ def smmuSubmitCmd (s : SmmuState) (cmd : SmmuCmd) : SmmuState :=
 
 def smmuTranslateDma (s : SmmuState) (sid : BitVec 32) (iova : BitVec 64) :
     Option (BitVec 64) × SmmuState :=
-  if s.gerror != 0#32 then
+  if s.gerror.getLsbD 8 then
     (none, { s with eventq := .gerrorHalt sid :: s.eventq })
   else
     match s.steTable sid with
@@ -1211,10 +1229,7 @@ def smmuTranslateDma (s : SmmuState) (sid : BitVec 32) (iova : BitVec 64) :
       else if ste.config == 0b000#3 then
         (none, s)
       else if ste.config == 0b100#3 then
-        if s.bypassDisabled then
-          (none, { s with eventq := .cBadSte sid :: s.eventq })
-        else
-          (some iova, s)
+        (some iova, s)
       else if ste.config == 0b101#3 || ste.config == 0b110#3 || ste.config == 0b111#3 then
         match ste.iovaToPa iova with
         | none =>
@@ -2278,15 +2293,16 @@ theorem targetEL_tge_routes_el0_irq_to_el2 (s : ArchState)
 
 private theorem gicMinActivePrioRange_le_active (g : GicState) :
     ∀ (fuel lo len id : Nat),
-      len ≤ 2 ^ fuel → lo ≤ id → id < lo + len → g.active id = true →
+      len ≤ 2 ^ fuel → lo ≤ id → id < lo + len →
+      g.active id = true → g.prioDropped id = false →
       gicMinActivePrioRange g lo len (fuel + 1) ≤ (g.priority id).toNat
-  | 0, lo, len, id, hpow, hlo, hhi, hact => by
+  | 0, lo, len, id, hpow, hlo, hhi, hact, hnd => by
     have hle1 : len ≤ 1 := by simpa using hpow
     have hlen1 : len = 1 := by omega
     have hid : id = lo := by omega
     subst hid
-    simp [gicMinActivePrioRange, hlen1, hact]
-  | fuel + 1, lo, len, id, hpow, hlo, hhi, hact => by
+    simp [gicMinActivePrioRange, hlen1, hact, hnd]
+  | fuel + 1, lo, len, id, hpow, hlo, hhi, hact, hnd => by
     unfold gicMinActivePrioRange
     by_cases h0 : len = 0
     · omega
@@ -2295,7 +2311,7 @@ private theorem gicMinActivePrioRange_le_active (g : GicState) :
       by_cases h1 : len = 1
       · have hid : id = lo := by omega
         subst hid
-        simp [h1, hact]
+        simp [h1, hact, hnd]
       · have h1b : (len == 1) = false := by simp [h1]
         simp only [h1b, Bool.false_eq_true, ↓reduceIte]
         have hpow2 : len ≤ 2 ^ fuel + 2 ^ fuel := by
@@ -2305,17 +2321,18 @@ private theorem gicMinActivePrioRange_le_active (g : GicState) :
         have hrestLe : len - len / 2 ≤ 2 ^ fuel := by omega
         by_cases hleft : id < lo + len / 2
         · exact Nat.le_trans (Nat.min_le_left _ _)
-            (gicMinActivePrioRange_le_active g fuel lo (len / 2) id hhalfLe hlo hleft hact)
+            (gicMinActivePrioRange_le_active g fuel lo (len / 2) id hhalfLe hlo hleft hact hnd)
         · exact Nat.le_trans (Nat.min_le_right _ _)
             (gicMinActivePrioRange_le_active g fuel (lo + len / 2) (len - len / 2) id
-              hrestLe (by omega) (by omega) hact)
+              hrestLe (by omega) (by omega) hact hnd)
 
 theorem gic_rpr_blocks_lower_priority_preemption (g : GicState) (actId candId : Nat)
     (hactLt : actId < 1020) (hact : g.active actId = true)
-    (hprio : (g.priority actId).toNat ≤ (g.priority candId).toNat) :
+    (hprio : (g.priority actId).toNat ≤ (g.priority candId).toNat)
+    (hnd : g.prioDropped actId = false := by rfl) :
     gicCanAck g candId = false := by
   have hrpr : gicRunningPriority g ≤ (g.priority actId).toNat :=
-    gicMinActivePrioRange_le_active g 10 0 1020 actId (by decide) (Nat.zero_le _) (by omega) hact
+    gicMinActivePrioRange_le_active g 10 0 1020 actId (by decide) (Nat.zero_le _) (by omega) hact hnd
   have hnotLt : ¬((g.priority candId).toNat < gicRunningPriority g) := by omega
   simp [gicCanAck, hnotLt]
 
@@ -2407,16 +2424,16 @@ theorem smmu_bypass_disabled_witness :
 
 theorem smmu_gerror_halts_dma (s : SmmuState)
     (sid : BitVec 32) (iova : BitVec 64)
-    (hge : s.gerror ≠ 0#32) :
+    (hge : s.gerror.getLsbD 8 = true) :
     smmuTranslateDma s sid iova =
       (none, { s with eventq := .gerrorHalt sid :: s.eventq }) := by
   simp [smmuTranslateDma, hge]
 
 theorem smmu_gerror_halts_dma_witness :
     ∃ s : SmmuState,
-      s.gerror ≠ 0#32 ∧
+      s.gerror.getLsbD 8 = true ∧
       (smmuTranslateDma s 1#32 0x1000#64).1 = none := by
-  exact ⟨{ emptySmmuState with gerror := 1#32 }, by decide, by decide⟩
+  exact ⟨{ emptySmmuState with gerror := 0x100#32 }, by decide, by decide⟩
 
 theorem smmu_ste_config_abort_blocks_dma (s : SmmuState)
     (sid : BitVec 32) (iova : BitVec 64) (ste : SteEntry)

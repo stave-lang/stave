@@ -142,11 +142,22 @@ def writeU64 (s : State) (addr : BitVec 64) (v : BitVec 64) : State :=
   let s := s.writeU32 addr (v.setWidth 32)
   s.writeU32 (addr + 4#64) ((v >>> 32).setWidth 32)
 
+def readSysReg (s : State) (sr : SysReg) : BitVec 64 :=
+  match sr with
+  | .nzcv => (s.nzcv.toBitVec.setWidth 64) <<< 28
+  | _     => s.sysregs sr
+
+def writeSysReg (s : State) (sr : SysReg) (v : BitVec 64) : State :=
+  match sr with
+  | .nzcv => s.setNzcv (Nzcv.ofBitVec ((v >>> 28).setWidth 4))
+  | _     => { s with sysregs := fun r => if r == sr then v else s.sysregs r }
+
 end State
 
 inductive FaultKind where
   | pcAlign
   | spAlign
+  | memAlign (addr : BitVec 64)
   | memUnmapped (addr : BitVec 64)
   | illegalInsn (word : BitVec 32)
   | udf (imm : BitVec 16)
@@ -193,6 +204,7 @@ inductive OutsideA where
   | ok
   | val (v : BitVec 64)
   | pair (v : BitVec 64) (status : BitVec 32)
+  | fault (kind : FaultKind)
   deriving DecidableEq, Repr
 
 inductive StepOut where
