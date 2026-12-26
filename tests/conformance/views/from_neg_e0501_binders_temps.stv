@@ -128,11 +128,11 @@ fn arm_closure_capture(zero: &u32) -> u32 {
     let mut i: u32 = 0;
     while i < 2 {
         match next(i) {
-            v => { //~ ERROR E0501
+            v => {
                 if i == 0 {
                     let _ = c.keep(fn() -> u32 { return v; });
                 }
-            }
+            } //~ ERROR E0501
         }
         i = i + 1;
     }

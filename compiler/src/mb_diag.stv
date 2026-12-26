@@ -528,14 +528,14 @@ impl mb.Builder {
         return (false, mir.RV_PURE, NONE);
     }
 
-    // Handles `bool.select(a, b)` when return type needs drop glue: preserves a unpicked-clone
-    // temporary inserted before the call result on `self.temps`.
     pub fn select_drop_copy(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, row: usize, ret: u32, close: u32) {
         if x.fx.kind.as_slice()[row] != tc_facts.T_BUILTIN { return; }
         let seg = x.fx.tok.as_slice()[row];
         let s = x.nm.tok_str.as_slice()[seg as usize];
         if s == NONE || !text.eq_str(x.nm.tab.text(s as usize), "select") { return; }
-        if !self.open() || !mb_core.is_ty(ret) || !self.needs_drop(x, ret) { return; }
+        if !self.open() || !mb_core.is_ty(ret) { return; }
+        let glue = self.needs_drop(x, ret);
+        if !glue && !self.may_hold(x, ret) { return; }
         let i = self.v.len() - 1;
         if self.v.as_slice()[i].tag != mb.V_PLACE { return; }
         let rp = self.v.as_slice()[i].local;
@@ -549,6 +549,7 @@ impl mb.Builder {
         self.pending_span(sa, close);
         let st = self.assign(n as% u32, u, 0, 0, ret, true, mir.RV_USE, 1);
         self.stmt_span(st, sa, close);
+        if !glue { return; }
         let mut at = self.temps.len();
         while at > 0 && self.temps.as_slice()[at - 1] != rp { at = at - 1; }
         let pos = if at > 0 then at - 1 else self.temps.len();
@@ -779,11 +780,12 @@ impl mb.Builder {
         while j > m0 {
             j = j - 1;
             let t = self.made.as_slice()[j];
-            if !self.lent.as_slice()[t as usize] { continue; }
+            let tr = m.lo(self.body, mir.P_LOCAL) + t as usize;
+            if !self.lent.as_slice()[t as usize] && !self.may_hold(x, m.l_ty.as_slice()[tr]) { continue; }
             let mut dropped = false;
             for q in d0..d1 { if self.temps.as_slice()[q] == t { dropped = true; } }
             if dropped { continue; }
-            let node = m.l_node.as_slice()[m.lo(self.body, mir.P_LOCAL) + t as usize];
+            let node = m.l_node.as_slice()[tr];
             let (mut ksa, mut ksb) = (sa, sb);
             if ksa == NONE {
                 let (lsa, lsb) = self.diag.local_span_of(self.body, t);

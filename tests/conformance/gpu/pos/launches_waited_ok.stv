@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+import std.gpu;
+
+kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {
+    match y.at(t) {
+        Option.Some(p) => { *p = 1u32; }
+        Option.None => {}
+    }
+}
+
+fn start(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<gpu.Launch, gpu.Error> from s + y {
+    return k.launch(s, gpu.Grid1.cover(4, 32), y);
+}
+
+view struct Jobs {
+    s: &gpu.Stream,
+    y: &mut gpu.Buf<u32>,
+    n: u32,
+}
+
+impl Jobs {
+    fn next(&mut self) -> Option<gpu.Launch> from self {
+        if self.n == 0 { return Option.None; }
+        self.n = self.n - 1;
+        return start(self.s, self.y).ok();
+    }
+}
+
+fn in_a_loop(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {
+    let mut j = Jobs.{ s: s, y: y, n: 3 };
+    for l in &mut j { let _ = l.wait(); }
+}
+
+fn two_at_once(s: &gpu.Stream, y: &mut gpu.Buf<u32>, z: &mut gpu.Buf<u32>) {
+    match (start(s, y), start(s, z)) {
+        (Result.Ok(a), Result.Ok(b)) => {
+            let _ = a.wait();
+            let _ = b.wait();
+        }
+        (Result.Ok(a), Result.Err(_)) => { let _ = a.wait(); }
+        (Result.Err(_), Result.Ok(b)) => { let _ = b.wait(); }
+        (Result.Err(_), Result.Err(_)) => {}
+    }
+}
+
+fn main() {
+    let _ = (in_a_loop, two_at_once);
+}

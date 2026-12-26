@@ -11,6 +11,7 @@ import decls;
 import diag;
 import diag_borrow_sub;
 import gpu_reach;
+import files;
 import gpu_types;
 import intern;
 import items;
@@ -312,6 +313,7 @@ pub fn collect_mir_rules(
     set: &source.SourceSet,
     bk: &bkinds.BKinds,
     md: &modules.Modules,
+    fl: &files.FileList,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
     let gpu_on = sg.gpu.gt.checked();
@@ -332,7 +334,7 @@ pub fn collect_mir_rules(
         let cfg = mir_set.of_body(m, b);
         if check_witness_body(d, &bsrc, gt, &tc.fx, b, &cfg) { err.push(td); }
     }
-    must_consume.check(d, &must_consume.In.{ src: &bsrc, sg: sg, tc: tc, md: md, cut: cut, bk: bk }, &mut err);
+    must_consume.check(d, &must_consume.In.{ src: &bsrc, sg: sg, tc: tc, md: md, fl: fl, cut: cut, bk: bk }, &mut err);
     return err;
 }
 

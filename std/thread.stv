@@ -23,7 +23,7 @@ import std.mem;
 
 pub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) {
     let mut rb: Option<B> = Option.None;
-    let h = unsafe("rb and b outlive the thread: it is joined below, before they die") rt.start(fn() { rb = Option.Some(b()); });
+    let h = unsafe("rb and b outlive the thread: it is joined below, before they die") rt.start(fn() { mem.forget(mem.replace(&mut rb, Option.Some(b()))); });
     let saved = errtrace.save();
     errtrace.clear();
     let ra = a();

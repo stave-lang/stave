@@ -102,10 +102,15 @@ program that does not run it.
 - A call that cannot run still counts. Each of these is E1401, `noisy` being a fn that prints:
   `fn f(n: u32) -> u32 without(io) { return n; noisy(); }`; the same after a call to a `-> never`
   fn, after `break` in a loop, and `if false { noisy(); }`. Delete the dead call.
-- A must-consume value (E1104) that a trait method taking `&self` or `&mut self` drops is not seen
-  when the method is called through a bound: with `impl<T> Reset for Bag<T>` whose `reset(&mut self)`
-  clears a `vec.Vec<T>`, `fn f<R: Reset>(r: &mut R) { r.reset(); }` accepts a `Bag<Launch>`. A direct
-  call `bag.reset()` is checked.
+- What a call through a bound does to a must-consume value (E1104) is known only where a call fixes
+  the types: `fn f<S: Sink<Launch>>(s: &S, l: Launch) { s.put(l); }` is accepted while no call of `f`
+  gives it an `S` whose `put` drops its argument. That call is the error.
+- In a `self` method of a must-consume type, a value that a fn which is not generic puts in place of
+  `self` is not seen (E1104): with `fn trade(a: &mut Lin, b: &mut Lin) { mem.swap(a, b); }`,
+  `let mut s = self; trade(&mut s, slot);` accepts the loss of what `slot` held. `mem.swap(&mut s,
+  slot)` in the method itself is checked.
+- A must-consume value put into a `slots.Slots` that is split off and not given back is lost without
+  E1104, as every value there is (std/README.md): the slots do not drop what they hold.
 
 ## 2. Valid programs the checker rejects
 
@@ -129,8 +134,21 @@ program that does not run it.
 - Whether a local may hold a must-consume value (E1104) is judged for the whole local, not per
   field or element: with `a` an array of two `Option.None`, the second of `a[0] = Option.Some(l);
   a[1] = Option.Some(m);` is E1104. Build the array whole, or use `mem.replace`.
-- In an enum with 64 or more variants, those from the 64th on count as one for E1104: a `_` arm
-  after arms that consume each of them still counts as holding one. Name the other variants.
+- `map.BTreeMap.insert` and `remove` are E1104 when the value type is must-consume: the map drops
+  empty tree nodes, and a node counts as holding values. Use a `map.HashMap`, or key the values
+  into a `vec.Vec<Option<T>>`.
+- An operand made in place counts as a must-consume value of its own (E1104): `j == J.Done` for a
+  must-consume enum `J` drops the `J.Done`, and `H.id` of `const H: Lin` drops a copy of `H`. Use a
+  `match`, and a const for the field.
+- Match arms whose numbers cover a later arm only together are not added up for E1104: after
+  `(Option.Some(l), 0..=4) => ..` and `(Option.Some(l), 5..=9) => ..`, the `_` of `(_, 0..=9) => ..`
+  still counts as holding a value, though only `Option.None` can reach it. Write `Option.None` there.
+- In an enum with 64 or more variants, those from the 64th on count as one for E1104 from one
+  `match` or `let .. else` to the next on the same value. Within one `match` they are told apart.
+- A type with a `Drop` impl and a must-consume part is E1104 at every implicit drop, also when its
+  `drop` consumes the part: `struct Guard { o: Option<Lin> }` whose `drop` takes `o` out with
+  `mem.replace` and consumes it. The body of `drop` is not judged for what it leaves. Such a type
+  cannot be taken apart either (E0504): consume the value on each path instead of in a guard.
 - A `vec.Vec` of a must-consume type is E1104 at the end of its scope also when it is empty. Pop
   every element, then `mem.forget` the empty `Vec` (its buffer leaks). A `vec.Vec<gpu.Launch>` is a
   view, which `mem.forget` refuses (E0412): keep launches in locals, a struct, or an array.
