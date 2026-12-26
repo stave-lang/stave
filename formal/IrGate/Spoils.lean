@@ -54,7 +54,7 @@ def beside (A B : Module) (f : FnId) (g : Given) (steps : Nat) : Seen :=
   let b := runs B f g (2 * steps)
   compared (runs A f g (if b.ended == "no end" then steps else 4 * steps)) b
 
-def probe (A B : Module) (f : FnId) (n : Nat) : Nat × Option String :=
+def probe (A right B : Module) (f : FnId) (n : Nat) : Nat × Option String :=
   match A.head? f with
   | none => (0, none)
   | some h => (List.range n).foldl (fun r k => match r.2 with
@@ -63,7 +63,9 @@ def probe (A B : Module) (f : FnId) (n : Nat) : Nat × Option String :=
         | none => r
         | some g => match beside A B f g 3000 with
           | .same => (r.1 + 1, none)
-          | .differs w => (r.1 + 1, some w)
+          | .differs w => match beside right B f g 3000 with
+            | .same => (r.1 + 1, none)
+            | _ => (r.1 + 1, some w)
           | .unclear _ => r) (0, none)
 
 def change (B N : Module) (f : FnId) : String :=
@@ -98,7 +100,7 @@ def spoilOne (s : Stage) (A B : Module) (step : Nat) (f : FnId) (r : Spoiled) : 
       | .ok _ => match wellCheck N with
         | .error _ => { r with unwell := r.unwell + 1 }
         | .ok _ =>
-          let (n, seen) := probe A N f 24
+          let (n, seen) := probe A B N f 24
           let line := s!"{m.kind} at b{m.place} of {pathOf B f}, {change B N f}"
           let r := { r with through := bump r.through m.kind }
           match seen with
