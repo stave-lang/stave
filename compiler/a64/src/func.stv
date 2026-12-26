@@ -9,6 +9,7 @@ import cg;
 import inst;
 import intrin;
 import isel;
+import map;
 import profile;
 import simd;
 import be.blocks;
@@ -25,6 +26,7 @@ import std.vec;
 pub struct Compiled {
     pub code: asm.FuncCode,
     pub stack: cg.StackUse,
+    pub map_rec: Option<map.FuncRec>,
 }
 
 enum PLoc {
@@ -129,8 +131,11 @@ fn is_branch_range(e: &asm.EncError) -> bool {
     };
 }
 
-// Compiles `f` (including reserve probing if configured on `cx`) and returns its stack usage.
 pub fn compile_stack(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    return compile_stack_map(m, cx, f, false, cg.NONE);
+}
+
+pub fn compile_stack_map(m: &model.Module, cx: &cg.Ctx, f: u32, want_map: bool, sym: u32) -> Result<Compiled, cg.Fault> {
     if (f as usize) >= m.fns() {
         let mut e = cg.bad("unknown function");
         e.func = f;
@@ -141,7 +146,7 @@ pub fn compile_stack(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, 
         e.func = f;
         return Result.Err(e);
     }
-    let res = compile_inner(m, cx, f);
+    let res = compile_inner(m, cx, f, want_map, sym);
     return match res {
         Result.Ok(c) => Result.Ok(c),
         Result.Err(e) => Result.Err(with_func(e, f)),
@@ -172,7 +177,7 @@ fn below_frame(m: &model.Module, f: u32) -> u64 {
     return 0u64;
 }
 
-fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32, want_map: bool, sym: u32) -> Result<Compiled, cg.Fault> {
     let below = below_frame(m, f);
     let mut has_reserve = false;
     let mut reserve_off: i64 = 0;
@@ -196,6 +201,10 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
         g.reserve_off = reserve_off;
         g.reserve_below = below;
         g.force_frame = force_frame;
+        g.map_on = want_map;
+        if want_map {
+            g.map_rec.init_blocks(m.fn_blk_n.as_slice()[f as usize] as usize);
+        }
         let traps = run_body(&mut g)?;
         // A value the cache had to store without a home (evicted under register pressure) gets
         // one, and the body is emitted again: no choice of the generator reads a home offset or
@@ -219,10 +228,21 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
         }
         let mut a = asm.Asm.new();
         mem.swap(&mut a, &mut g.a);
+        let total = if g.frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+        let mut map_out: Option<map.FuncRec> = Option.None;
+        if want_map {
+            let mut t_entries = vec.Vec::<map.TrapEntry>.with_capacity(g.traps.len());
+            for ti in 0..g.traps.len() {
+                let tr = g.traps.as_slice()[ti];
+                t_entries.push(map.TrapEntry.{ label_id: tr.label.id(), kind: tr.kind, site: tr.site });
+            }
+            let mut fr = mem.replace(&mut g.map_rec, map.FuncRec.empty());
+            fr.finalize(f, sym, total, &a, t_entries.as_slice(), a.offset(), a.relocs());
+            map_out = Option.Some(fr);
+        }
         match a.finish() {
             Result.Ok(code) => {
-                let total = if g.frameless then 0u32 else saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
-                return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps } });
+                return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps }, map_rec: map_out });
             }
             Result.Err(e) => {
                 if veneers || !is_branch_range(&e) { return Result.Err(enc_to_fault(&e, f)); }
@@ -640,6 +660,11 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
         g.forget_all();
         let bl = g.labels.as_slice()[blk];
         cg.ck(g.a.bind(bl))?;
+        if g.map_on {
+            let b_pc = g.a.offset();
+            g.map_rec.set_block(blk, b_pc);
+            map_block_params(g, blk, b_pc);
+        }
         let b = (g.blk_lo as usize) + blk;
         let il = g.m.blk_ins_lo.as_slice()[b] as usize;
         let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
@@ -650,6 +675,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             let s = g.site(ku);
             g.line(s);
             let s1 = saves_end(g, s0, ku);
+            let i_lo = if g.map_on then g.a.offset() else 0u32;
             if ku != fused {
                 if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
                 g.row = ku;
@@ -666,6 +692,14 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             }
             s0 = s1;
             let res = g.ins_res(ku);
+            if g.map_on {
+                let i_hi = g.a.offset();
+                g.map_rec.add_inst_span(blk as% u32, (k - il) as% u32, i_lo, i_hi);
+                let deferred_v = g.map_rec.commit_defer(i_hi);
+                if ku != fused && !g.an.is_fused_skip(ku) && res != cg.NONE && res != deferred_v {
+                    map_def_result(g, res, i_hi);
+                }
+            }
             g.end_inst(ku, res);
             flush_lits_far(g)?;
         }
@@ -681,6 +715,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             flush_lits_far(g)?;
         }
     }
+    if g.map_on { g.map_rec.close_all(g.a.offset()); }
     g.flush_lits()?;
     let ntraps = g.traps.len();
     let calls_trap = ntraps > 0 && g.cx.trap_sym != cg.NONE;
@@ -826,19 +861,88 @@ fn can_elide_frame(g: &cg.Cg) -> bool {
     return true;
 }
 
+fn map_is_fp(k: analysis.Vk) -> bool {
+    return match k {
+        analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => true,
+        _ => false,
+    };
+}
+
+fn map_def_result(g: &mut cg.Cg, v: u32, pc: u32) {
+    let vk = g.vkind(v);
+    let is_dead = match vk {
+        analysis.Vk.Dead => true,
+        _ => false,
+    };
+    if is_dead { return; }
+    match g.owned(v) {
+        Option.Some(r) => {
+            g.map_rec.open_reg(v, map_is_fp(vk), r, pc);
+            return;
+        }
+        Option.None => {}
+    }
+    let is_mem = match vk {
+        analysis.Vk.Mem(_) => true,
+        _ => false,
+    };
+    if is_mem && g.has_home(v) {
+        g.map_rec.open_slot_sp(v, g.home(v), g.slot_bytes(v), pc);
+    }
+}
+
+fn map_block_params(g: &mut cg.Cg, blk: usize, pc: u32) {
+    let brow = (g.blk_lo as usize) + blk;
+    let p0 = g.m.blk_val_lo.as_slice()[brow];
+    let np = g.m.blk_param_n.as_slice()[brow] as usize;
+    for k in 0..np {
+        let p = p0 + (k as% u32);
+        let vk = g.vkind(p);
+        let is_dead = match vk {
+            analysis.Vk.Dead => true,
+            _ => false,
+        };
+        if is_dead { continue; }
+        match g.owned(p) {
+            Option.Some(r) => { g.map_rec.open_reg(p, map_is_fp(vk), r, pc); }
+            Option.None => {
+                if g.has_home(p) {
+                    g.map_rec.open_slot_sp(p, g.home(p), g.slot_bytes(p), pc);
+                }
+            }
+        }
+    }
+}
+
 pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let fi = g.f as usize;
     if g.bti { g.a.bti_c(); }
+    if g.map_on {
+        g.map_rec.frameless = g.frameless;
+        g.map_rec.frame_locals = g.an.frame;
+        g.map_rec.frame_below = g.reserve_below;
+    }
     if !g.frameless {
         if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
+            let alt_lo = if g.map_on then g.a.offset() else 0u32;
             alt_entry(g)?;
+            if g.map_on {
+                g.map_rec.has_alt_entry = true;
+                g.map_rec.alt_lo = alt_lo;
+                g.map_rec.alt_hi = g.a.offset();
+            }
         }
         if g.pac_ret { g.a.paciasp(); }
         cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
         cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+        if g.map_on {
+            g.map_rec.add_saved(false, 29, 0);
+            g.map_rec.add_saved(false, 30, 8);
+        }
     }
     let frame = g.an.frame as i64;
     if frame > 4096 {
+        let p_lo = if g.map_on then g.a.offset() else 0u32;
         let pages = frame / 4096;
         if pages <= 16 {
             for _ in 0..pages {
@@ -858,10 +962,14 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         if rest != 0 {
             cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, rest))?;
         }
+        if g.map_on {
+            g.map_rec.set_fixed_probe(pages > 16, pages as% u64, rest, p_lo, g.a.offset());
+        }
     } else if frame > 0 {
         cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, frame as% u64))?;
     }
     if g.has_reserve {
+        let r_lo = if g.map_on then g.a.offset() else 0u32;
         let sym = g.cx.reserve_sym;
         let off = g.reserve_off;
         let below = g.reserve_below;
@@ -882,6 +990,9 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         cg.ck(g.a.cmp(cg.X, cg.s17(), cg.s16()))?;
         cg.ck(g.a.b_cond(asm.Cond.Hi, top))?;
         cg.ck(g.a.ldr(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.s16(), 0)))?;
+        if g.map_on {
+            g.map_rec.set_reserve_probe(off, below, stub.PROBE_STRIDE, r_lo, g.a.offset());
+        }
     }
     let ret_tid = g.m.fn_ret.as_slice()[fi];
     if ret_tid != cg.NONE {
@@ -893,6 +1004,12 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         }
     }
     let nsaved = g.an.saved.len();
+    if g.map_on {
+        for si in 0..nsaved {
+            let sr = g.an.saved.as_slice()[si];
+            g.map_rec.add_saved(sr.fp, sr.reg, -8i64 * ((si as% i64) + 1));
+        }
+    }
     let mut k: usize = 0;
     while k < nsaved {
         let sr0 = g.an.saved.as_slice()[k];
@@ -1033,10 +1150,22 @@ pub fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             _ => {}
         }
     }
+    if g.map_on {
+        let entry_pc = g.a.offset();
+        g.map_rec.entry_pc = entry_pc;
+        map_block_params(g, 0, entry_pc);
+        let nv = g.m.fn_val_n.as_slice()[fi] as usize;
+        for v in 0..nv {
+            if g.an.kind.as_slice()[v].is_slot() && g.has_home(v as% u32) {
+                g.map_rec.open_slot_sp(v as% u32, g.home(v as% u32), g.slot_bytes(v as% u32), entry_pc);
+            }
+        }
+    }
     return Result.Ok(());
 }
 
 pub fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    if g.map_on { g.map_rec.add_epilogue(g.a.offset()); }
     let nsaved = g.an.saved.len();
     let mut k: usize = 0;
     while k < nsaved {
@@ -1128,9 +1257,12 @@ fn cross_save(g: &mut cg.Cg, v: u32, out: bool) -> Result<(), cg.Fault> {
     };
     if out {
         if vi < g.saved_in.len() { g.saved_in.as_mut_slice()[vi] = stamp; }
+        if g.map_on { g.map_rec.close_val_reg(v, fp, r, g.a.offset()); }
         return g.save_reg_home(v, r, fp);
     }
-    return g.load_reg_home(v, r, fp);
+    let res = g.load_reg_home(v, r, fp);
+    if g.map_on && res.is_ok() { g.map_rec.open_reg(v, fp, r, g.a.offset()); }
+    return res;
 }
 
 fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
@@ -1286,6 +1418,7 @@ fn home_sc(s: abi.Sc) -> abi.Sc {
 fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
     let ta = g.tgt_args(t);
     if ta.n == 0 { return Result.Ok(()); }
+    let e_lo = if g.map_on then g.a.offset() else 0u32;
     let tb = g.m.tgt_blk.as_slice()[t];
     let tb_row = (g.blk_lo as usize) + (tb as usize);
     let np = g.m.blk_param_n.as_slice()[tb_row];
@@ -1399,7 +1532,9 @@ fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
             }
         }
     }
-    return par_moves(g, &mut moves);
+    par_moves(g, &mut moves)?;
+    if g.map_on { g.map_rec.add_edge(g.cur_blk, tb, e_lo, g.a.offset()); }
+    return Result.Ok(());
 }
 
 fn par_moves(g: &mut cg.Cg, ms: &mut vec.Vec<PMove>) -> Result<(), cg.Fault> {
@@ -2339,7 +2474,13 @@ pub fn result_regs(g: &mut cg.Cg, rk: abi.Ret, res: u32) -> Result<(), cg.Fault>
     };
     if is_dead { return Result.Ok(()); }
     match rk {
-        abi.Ret.None | abi.Ret.Indirect => { return Result.Ok(()); }
+        abi.Ret.None => { return Result.Ok(()); }
+        abi.Ret.Indirect => {
+            if g.map_on && g.has_home(res) {
+                g.map_rec.open_slot_sp(res, g.home(res), g.slot_bytes(res), g.a.offset());
+            }
+            return Result.Ok(());
+        }
         abi.Ret.X0 => {
             match g.owned(res) {
                 Option.Some(own) => {
@@ -2372,7 +2513,11 @@ pub fn result_regs(g: &mut cg.Cg, rk: abi.Ret, res: u32) -> Result<(), cg.Fault>
         abi.Ret.X0X1 => {
             let h = g.home(res);
             g.st(inst.MemSize.X, cg.xr(0), cg.SP, h)?;
-            return g.st(inst.MemSize.X, cg.xr(1), cg.SP, h + 8);
+            g.st(inst.MemSize.X, cg.xr(1), cg.SP, h + 8)?;
+            if g.map_on {
+                g.map_rec.open_slot_sp(res, h, g.slot_bytes(res), g.a.offset());
+            }
+            return Result.Ok(());
         }
         abi.Ret.Q0 => {
             match g.vty(res) {

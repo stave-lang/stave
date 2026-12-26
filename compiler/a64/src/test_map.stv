@@ -1,0 +1,325 @@
+import cg;
+import map;
+import module;
+import test_intrin;
+import test_module;
+import ir.features;
+import ir.read;
+import obj.image;
+import std.debug;
+import std.vec;
+
+fn read_mod(lines: &[&str]) -> read.Loaded {
+    return test_module.read_mod(lines);
+}
+
+fn has_sub(hay: &[u8], needle: &str) -> bool {
+    return test_intrin.msg_has(hay, needle);
+}
+
+fn rd32(b: &[u8], off: u32) -> u32 {
+    let i = off as usize;
+    return (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24);
+}
+
+fn branch_target(b: &[u8], pc: u32) -> Option<u32> {
+    let w = rd32(b, pc);
+    if (w & 0x7c00_0000u32) == 0x1400_0000u32 {
+        let imm = w & 0x03ff_ffffu32;
+        let simm = if (imm & 0x0200_0000u32) != 0 then (imm as% i32) - 0x0400_0000i32 else (imm as% i32);
+        return Option.Some(((pc as% i64) + ((simm as i64) * 4i64)) as% u32);
+    }
+    if (w & 0xff00_0010u32) == 0x5400_0000u32 || (w & 0x7e00_0000u32) == 0x3400_0000u32 {
+        let imm = (w >> 5) & 0x7ffffu32;
+        let simm = if (imm & 0x40000u32) != 0 then (imm as% i32) - 0x80000i32 else (imm as% i32);
+        return Option.Some(((pc as% i64) + ((simm as i64) * 4i64)) as% u32);
+    }
+    if (w & 0x7e00_0000u32) == 0x3600_0000u32 {
+        let imm = (w >> 5) & 0x3fffu32;
+        let simm = if (imm & 0x2000u32) != 0 then (imm as% i32) - 0x4000i32 else (imm as% i32);
+        return Option.Some(((pc as% i64) + ((simm as i64) * 4i64)) as% u32);
+    }
+    return Option.None;
+}
+
+fn find_rec(mp: &map.Map, f: u32) -> &map.FuncRec from mp {
+    for i in 0..mp.funcs.len() {
+        if mp.funcs.as_slice()[i].func == f {
+            return &mp.funcs.as_slice()[i];
+        }
+    }
+    debug.assert(false, "func record present");
+    return &mp.funcs.as_slice()[0];
+}
+
+fn check_basic_invariants(img: &image.Image, mp: &map.Map) {
+    for i in 0..mp.funcs.len() {
+        let fr = &mp.funcs.as_slice()[i];
+        let code = img.body(fr.sym as usize);
+        debug.assert(code.len() == (fr.code_len as usize), "code len matches image");
+        debug.assert((fr.entry_pc & 3u32) == 0u32 && fr.entry_pc <= fr.code_len, "entry aligned and in range");
+        for e in 0..fr.epilogues.len() {
+            let ep = fr.epilogues.as_slice()[e];
+            debug.assert((ep & 3u32) == 0u32 && ep < fr.code_len, "epilogue aligned and in range");
+        }
+        for b in 0..fr.blocks.len() {
+            let bi = fr.blocks.as_slice()[b];
+            if !bi.bypassed {
+                debug.assert((bi.pc & 3u32) == 0u32 && bi.pc <= fr.code_len, "block pc aligned and in range");
+            }
+        }
+        for l in 0..fr.locs.len() {
+            let lc = fr.locs.as_slice()[l];
+            debug.assert(lc.lo < lc.hi && lc.hi <= fr.code_len, "loc range valid");
+        }
+        for t in 0..fr.traps.len() {
+            let tr = fr.traps.as_slice()[t];
+            debug.assert((tr.branch_pc & 3u32) == 0u32 && tr.branch_pc < fr.code_len, "trap branch pc valid");
+            debug.assert((tr.stub_pc & 3u32) == 0u32 && tr.stub_pc < fr.code_len, "trap stub pc valid");
+            match branch_target(code, tr.branch_pc) {
+                Option.Some(tgt) => {
+                    debug.assert(tgt == tr.stub_pc, "trap branch target matches stub pc");
+                }
+                Option.None => {
+                    debug.assert(false, "trap branch instruction decodes as branch");
+                }
+            }
+        }
+        for r in 0..fr.relocs.len() {
+            let rc = fr.relocs.as_slice()[r];
+            debug.assert((rc.off & 3u32) == 0u32 && rc.off < fr.code_len, "reloc offset aligned and in range");
+        }
+    }
+}
+
+fn has_loc(fr: &map.FuncRec, val: u32) -> bool {
+    for i in 0..fr.locs.len() {
+        if fr.locs.as_slice()[i].val == val { return true; }
+    }
+    return false;
+}
+
+fn has_slot_loc(fr: &map.FuncRec, val: u32, size: u32) -> bool {
+    for i in 0..fr.locs.len() {
+        let lc = fr.locs.as_slice()[i];
+        if lc.val == val && lc.pkind == map.PK_SLOT_SP && lc.psize == size { return true; }
+    }
+    return false;
+}
+
+fn has_reg_loc(fr: &map.FuncRec, val: u32) -> bool {
+    for i in 0..fr.locs.len() {
+        let lc = fr.locs.as_slice()[i];
+        if lc.val == val && lc.pkind == map.PK_REG_X { return true; }
+    }
+    return false;
+}
+
+fn rich_module() -> read.Loaded {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 int s 64",
+        "type t2 int u 8",
+        "type t3 array t2 10000",
+        "type t4 array t2 80000",
+        "type t5 tuple t0 t0",
+        "type t6 ptr mut t3",
+        "type t7 ptr mut t4",
+        "type t8 bool",
+        "type t9 int s 32",
+        "type t10 ptr mut t2",
+        "type t11 int u 32",
+        "type t12 tuple t0 t0 t0",
+        "site 0 \"src/main.stv\" 10 5 main.trap_fn",
+        "site 1 \"src/main.stv\" 20 5 main.trap_fn",
+        "main @5",
+        "fn @0 runtime.panic.trap(t11, t11) known {",
+        "b0(%0: t11, %1: t11):",
+        "  unreachable",
+        "}",
+        "fn @1 main.leaf(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add.wrap t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 main.loop_call(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t1):",
+        "  %4 = gt t8 %3 0",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = call t1 @1 %2 %3",
+        "  %6 = sub.wrap t1 %3 1",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %2",
+        "}",
+        "fn @3 main.big_unroll(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = slot t6",
+        "  %2 = addr.elem t10 %1 0",
+        "  store () %2 %0",
+        "  %3 = load t2 %2",
+        "  ret %3",
+        "}",
+        "fn @4 main.big_loop(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = slot t7",
+        "  %2 = addr.elem t10 %1 0",
+        "  store () %2 %0",
+        "  %3 = load t2 %2",
+        "  ret %3",
+        "}",
+        "fn @5 main.main() -> t9 {",
+        "b0():",
+        "  %0 = call t1 @2 1 3",
+        "  %1 = call t2 @3 7",
+        "  %2 = call t2 @4 9",
+        "  %3 = call t1 @6 10 2",
+        "  %4 = call t1 @7 2",
+        "  %5 = call t5 @8 3 4",
+        "  %6 = call t12 @10 1 2 3",
+        "  %7 = call t1 @11 1 3",
+        "  ret 0",
+        "}",
+        "fn @6 main.trap_fn(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add t1 %0 %1 !0",
+        "  %3 = div t1 %2 %1 !1",
+        "  ret %3",
+        "}",
+        "fn @7 main.sw_fn(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  switch %0 0:b1(10) 1:b1(20) _:b1(30)",
+        "b1(%1: t1):",
+        "  %2 = add.wrap t1 %1 1",
+        "  ret %2",
+        "}",
+        "fn @8 main.agg_fn(t0, t0) -> t5 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = make t5 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @9 main.const_leaf() -> t1 {",
+        "b0():",
+        "  ret 42",
+        "}",
+        "fn @10 main.big_agg(t0, t0, t0) -> t12 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = make t12 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @11 main.hint_fn(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t1):",
+        "  %4 = gt t8 %3 0",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = add.wrap t1 %2 1",
+        "  %6 = sub.wrap t1 %3 1",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %2",
+        "}",
+    ];
+    return read_mod(&lines);
+}
+
+fn run_mode(release: bool) {
+    let ld = rich_module();
+    let base = features.baseline(ld.m.target);
+    let slots = [cg.NONE, cg.NONE, 0u32, cg.NONE, cg.NONE, cg.NONE, cg.NONE, cg.NONE, cg.NONE, cg.NONE, cg.NONE, cg.NONE];
+
+    let opts0 = if release then image.Options.release(image.M_AARCH64) else image.Options.debug(image.M_AARCH64);
+    let mut img0 = image.Image.new(image.M_AARCH64, opts0);
+    let e0 = module.emit(&ld.m, release, base, &slots, &mut img0).unwrap();
+
+    let opts1 = if release then image.Options.release(image.M_AARCH64) else image.Options.debug(image.M_AARCH64);
+    let mut img1 = image.Image.new(image.M_AARCH64, opts1);
+    let mut mp1 = map.Map.new();
+    let e1 = module.emit_with_map(&ld.m, release, base, &slots, &mut img1, Option.Some(&mut mp1)).unwrap();
+
+    let opts2 = if release then image.Options.release(image.M_AARCH64) else image.Options.debug(image.M_AARCH64);
+    let mut img2 = image.Image.new(image.M_AARCH64, opts2);
+    let mut mp2 = map.Map.new();
+    let _ = module.emit_with_map(&ld.m, release, base, &slots, &mut img2, Option.Some(&mut mp2)).unwrap();
+
+    for f in 0..ld.m.fns() {
+        let s0 = e0.func_syms.as_slice()[f] as usize;
+        let s1 = e1.func_syms.as_slice()[f] as usize;
+        debug.assert(img0.body(s0).eq(img1.body(s1)), "emit and emit_with_map produce identical code bytes");
+    }
+
+    check_basic_invariants(&img1, &mp1);
+
+    let none64 = [0u64; 0];
+    let t1 = mp1.render("aarch64-linux", release, &img1, 0u64, 0u64, &none64, &none64);
+    let t2 = mp2.render("aarch64-linux", release, &img2, 0u64, 0u64, &none64, &none64);
+    debug.assert(t1.as_slice().eq(t2.as_slice()), "map text deterministic across runs");
+
+    let tb = t1.as_slice();
+    debug.assert(has_sub(tb, "stave.map 1\ntarget aarch64-linux\nmode "), "header present");
+    debug.assert(has_sub(tb, if release then "mode release\n" else "mode debug\n"), "mode matches");
+    debug.assert(has_sub(tb, "probe fixed unroll pages "), "unroll probe recorded");
+    debug.assert(has_sub(tb, "probe fixed loop pages "), "loop probe recorded");
+    debug.assert(has_sub(tb, "probe reserve slot 0 off +0 below 0 stride 61440 pc ["), "reserve probe recorded");
+    debug.assert(has_sub(tb, "overflow site 0 b0 i0"), "overflow trap recorded");
+    debug.assert(has_sub(tb, "div_by_zero site 1 b0 i1"), "div_by_zero trap recorded");
+    debug.assert(has_sub(tb, "a64_branch26"), "branch relocation recorded");
+    debug.assert(has_sub(tb, "a64_adr_page21"), "adrp relocation recorded");
+    debug.assert(has_sub(tb, "loc %"), "value locations recorded");
+
+    let cleaf = find_rec(&mp1, 9);
+    debug.assert(cleaf.frameless == release, "const_leaf frameless in release only");
+
+    let lp = find_rec(&mp1, 2);
+    debug.assert(lp.has_reserve, "loop_call has reserve probe");
+    debug.assert(lp.blocks.len() == 4, "loop_call has 4 blocks");
+    debug.assert(lp.epilogues.len() == 1, "loop_call has 1 epilogue");
+    debug.assert(lp.relocs.len() >= 3, "loop_call has reserve + call relocs");
+    if release {
+        debug.assert(lp.saved.len() >= 2, "loop_call saves x29 and x30");
+    }
+
+    let bu = find_rec(&mp1, 3);
+    debug.assert(bu.fixed_probe_kind == map.PROBE_UNROLL, "big_unroll probe kind");
+    debug.assert(bu.frame_locals >= 10000, "big_unroll frame size");
+
+    let bl = find_rec(&mp1, 4);
+    debug.assert(bl.fixed_probe_kind == map.PROBE_LOOP, "big_loop probe kind");
+    debug.assert(bl.frame_locals >= 80000, "big_loop frame size");
+
+    let tr = find_rec(&mp1, 6);
+    debug.assert(tr.traps.len() >= 2, "trap_fn records traps");
+
+    let sw = find_rec(&mp1, 7);
+    debug.assert(sw.blocks.len() == 2, "sw_fn has 2 blocks");
+    debug.assert(sw.edges.len() >= 1, "sw_fn records edge stubs");
+
+    let ag = find_rec(&mp1, 8);
+    debug.assert(ag.blocks.len() == 1, "agg_fn has 1 block");
+    debug.assert(ag.locs.len() >= 1, "agg_fn records value locations");
+
+    let main_rec = find_rec(&mp1, 5);
+    debug.assert(has_slot_loc(main_rec, 5u32, 16u32), "X0X1 call result records 16-byte stack slot");
+    debug.assert(has_slot_loc(main_rec, 6u32, 24u32), "Indirect call result records 24-byte stack slot");
+
+    let hf = find_rec(&mp1, 11);
+    if release {
+        debug.assert(!has_loc(hf, 4u32), "fused compare result has no loc");
+        debug.assert(has_reg_loc(hf, 5u32), "take_hint result records register loc");
+    } else {
+        debug.assert(has_loc(hf, 4u32), "unfused debug compare result records loc");
+    }
+}
+
+test fn map_debug_covers_all_features_and_matches_bytes() {
+    run_mode(false);
+}
+
+test fn map_release_covers_all_features_and_matches_bytes() {
+    run_mode(true);
+}

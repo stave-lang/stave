@@ -30,7 +30,7 @@ fn compile_fn(m: &model.Module, release: bool, f: u32) -> asm.FuncCode {
     let cx = cg.Ctx.new(m, release, features.baseline(m.target));
     match func.compile(m, &cx, f) {
         Result.Ok(c) => {
-            let func.Compiled.{ code, stack: _ } = c;
+            let func.Compiled.{ code, stack: _, map_rec: _ } = c;
             return code;
         }
         Result.Err(_) => {

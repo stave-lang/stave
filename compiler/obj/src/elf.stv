@@ -603,6 +603,26 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     return link_split(img, MIN_PAR_SYMS, thread.workers() * RUNS_PER_WORKER);
 }
 
+pub struct TextLayout {
+    pub text_addr: u64,
+    pub text_off: u64,
+    pub stub_size: u64,
+    pub sym_addr: vec.Vec<u64>,
+    pub sym_stub: vec.Vec<u64>,
+}
+
+pub fn link_with_layout(img: &image.Image) -> Result<(vec.Vec<u8>, TextLayout), vec.Vec<u8>> {
+    let (out, p) = link_planned(img, MIN_PAR_SYMS, thread.workers() * RUNS_PER_WORKER)?;
+    let Plan.{ nphdr: _, addr, funcs: _, slot_addr: _, ro: _, gpu: _, text, data: _, bss: _, rw: _, rw_off: _, rw_addr: _, rw_filesz: _, rw_memsz: _, jt_addr: _, stub, loaded_end: _, seg0_end: _, dy: _, imps: _, names: _, interp: _, dynsym: _, dynstr: _, rela: _, dynsec: _, got: _, stub_addr } = p;
+    return Result.Ok((out, TextLayout.{
+        text_addr: text.addr,
+        text_off: text.offset,
+        stub_size: stub,
+        sym_addr: addr,
+        sym_stub: stub_addr,
+    }));
+}
+
 pub fn link_split(img: &image.Image, min_par: usize, runs: usize) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     let (out, _) = link_planned(img, min_par, runs)?;
     return Result.Ok(out);

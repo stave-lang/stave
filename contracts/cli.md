@@ -560,9 +560,11 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
-  strings names sigs kinds types mir flow borrow lir ir opt diags stats`). `--dump` without `--dump-dir`,
+  strings names sigs kinds types mir flow borrow lir ir opt diags stats map`). `--dump` without `--dump-dir`,
   or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt` without
-  `--release`. Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
+  `--release`. `map` requires `stave build` on an AArch64 target without `--lib` (exit 2 otherwise;
+  with `--lib`: `stave: --dump=map is not supported with --lib`) and writes
+  `DIR/map.txt` in `stave.map 1` format ([a64-map.md](a64-map.md)). Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
   IR text at levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). Missing/unrun
   requested dump stages fail with exit 2.
 - `--diagnostics human|json`: JSON emits one object per line following `diagnostics.schema.json`.
