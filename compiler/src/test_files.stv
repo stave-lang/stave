@@ -539,3 +539,27 @@ test fn large_link_table_matches_slash_modules_in_linear_time() {
     test_kit.remove_tree(dir.as_str());
     debug.assert(matched == n, "all link entries matched");
 }
+
+test fn a_file_outside_the_root_package_is_named_from_it() {
+    let rows: [(&str, &str, &str); 14] = [
+        ("/w/app", "/w/app/src/main.stv", "src/main.stv"),
+        ("/w/app/", "/w/lib/src/a.stv", "../lib/src/a.stv"),
+        ("/w/app", "/w/application/src/a.stv", "../application/src/a.stv"),
+        ("/w/x/app", "/w/x/app/../../lib/a.stv", "../../lib/a.stv"),
+        ("/w", "/v/a.stv", "../v/a.stv"),
+        ("/", "/v/a.stv", "v/a.stv"),
+        ("", "/v/a.stv", "/v/a.stv"),
+        ("w/app", "w/app/a.stv", "a.stv"),
+        ("w/app", "w/lib/src/a.stv", "../lib/src/a.stv"),
+        ("app", "../lib/a.stv", "../../lib/a.stv"),
+        ("../app", "../lib/a.stv", "../lib/a.stv"),
+        ("../../app", "../lib/a.stv", "../lib/a.stv"),
+        ("w/app", "/w/lib/a.stv", "/w/lib/a.stv"),
+        ("/w/app", "w/a.stv", "w/a.stv"),
+    ];
+    for k in 0..rows.len() {
+        let (dir, file, want) = rows[k];
+        let got = paths.from_dir(dir, file);
+        debug.assert(text.eq_str(got.as_bytes(), want), want);
+    }
+}

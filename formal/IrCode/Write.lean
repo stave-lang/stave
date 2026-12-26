@@ -96,13 +96,13 @@ def short (T : Types) (h : Head) : Except String String := do
   let path := if h.path.startsWith "ir.wcheck." then (h.path.drop 10).toString else h.path
   return "_".intercalate (path :: (← h.gargs.mapM (GArg.short T)))
 
-def Fn.said (T : Types) (f : FnId) (x : Fn) : Except String String := do
+def Fn.said (name : String) (T : Types) (f : FnId) (x : Fn) : Except String String := do
   let h := x.head
   let plain : Head := (Code.made f h.path h.gargs h.params h.ret h.known (h.site.getD 0) #[]).head
   unless plain = h ∧ x.claims.isEmpty do throw s!"{h.path} has a head with something special"
   let bs ← (x.body.getD #[]).toList.mapM Block.said
   let start := if h.gargs.isEmpty then s!"fn {f} {h.path.quote}" else s!"made {f} {h.path.quote} {list GArg.said h.gargs}"
-  return s!"def wcheck.{← short T h} : Fn :=\n  {start} {list toString h.params} {paren (option toString h.ret)} {h.known} {h.site.getD 0} #[\n{",\n".intercalate bs}]\n"
+  return s!"def {name}.{← short T h} : Fn :=\n  {start} {list toString h.params} {paren (option toString h.ret)} {h.known} {h.site.getD 0} #[\n{",\n".intercalate bs}]\n"
 
 def Site.said (s : Site) : Except String String := do
   let file := String.ofList (s.file.map fun c => Char.ofNat c.toNat)
@@ -117,31 +117,31 @@ def Str.said (s : List UInt8) : Except String String := do
 def rows (what : String) (xs : List String) : String :=
   if xs.isEmpty then s!"  {what} := #[]\n" else s!"  {what} := #[\n    {",\n    ".intercalate xs}]\n"
 
-def write (M : Module) : Except String String := do
+def write (M : Module) (name : String := "wcheck") : Except String String := do
   let T := M.tab
   unless M.level = .checked do throw "another text than the one after the removal of checks (--dump=ir)"
   unless T.main.isNone && T.init.isNone && T.cell.isNone && T.statics.isEmpty do
     throw "a module with a main function, a cell or a static"
   let fs ← M.fns.toList.zipIdx.mapM fun (x, f) => match x with
-    | some x => return (← short T.types x.head, ← Fn.said T.types f x)
+    | some x => return (← short T.types x.head, ← Fn.said name T.types f x)
     | none => throw "a function is missing"
   unless (fs.map (·.1)).eraseDups.length = fs.length do throw "two functions of one name"
   let decls := T.decls.map fun (d, e, p) => s!"({d}, {e}, {p.quote})"
   return "import IrCode.Text\nset_option autoImplicit false\n\nnamespace Ir.Code\n\n"
-    ++ "def wcheck.types : Types where\n"
+    ++ s!"def {name}.types : Types where\n"
     ++ rows "keys" (T.types.keys.toList.map Key.said)
     ++ rows "shapes" (T.types.shapes.toList.map (option Shape.said))
     ++ rows "lays" (T.types.lays.toList.map Lay.said)
-    ++ "\ndef wcheck.tables : Tables where\n"
-    ++ s!"  target := {T.target.quote}\n  release := {T.release}\n  types := wcheck.types\n"
+    ++ s!"\ndef {name}.tables : Tables where\n"
+    ++ s!"  target := {T.target.quote}\n  release := {T.release}\n  types := {name}.types\n"
     ++ s!"  decls := [\n    {",\n    ".intercalate decls}]\n"
     ++ rows "strs" (← T.strs.toList.mapM Str.said)
     ++ rows "sites" (← T.sites.toList.mapM Site.said)
     ++ "  statics := #[]\n  main := none\n  init := none\n  cell := none\n\n"
     ++ "\n".intercalate (fs.map (·.2))
-    ++ "\ndef wcheck : Module := ⟨wcheck.tables, .checked, #[\n    "
-    ++ ",\n    ".intercalate (fs.map fun x => s!"some wcheck.{x.1}") ++ "]⟩\n\n"
-    ++ "\n".intercalate (fs.zipIdx.map fun (x, f) => s!"abbrev wcheck.at.{x.1} : FnId := {f}")
+    ++ s!"\ndef {name} : Module := ⟨{name}.tables, .checked, #[\n    "
+    ++ ",\n    ".intercalate (fs.map fun x => s!"some {name}.{x.1}") ++ "]⟩\n\n"
+    ++ "\n".intercalate (fs.zipIdx.map fun (x, f) => s!"abbrev {name}.at.{x.1} : FnId := {f}")
     ++ "\n\nend Ir.Code\n"
 
 def firstOther (a b : List String) (k : Nat := 1) : Option (Nat × String × String) :=

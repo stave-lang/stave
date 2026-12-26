@@ -653,6 +653,8 @@ python3 scripts/ircode/verdicts.py --compiler STAVE --tree .. --ircode .lake/bui
 compare the functions with a theorem with the text of `stave check compiler --release --dump=ir`, and
 `check_func` with its model. When the first one reports a difference, `wcheck.stv` or the optimizer
 changed what the theorems are about: `ircode IR > IrCode/Wcheck.lean`, read the difference, and run `lake build`.
+For another program, `ircode --module NAME IR FN..` writes the functions under `Ir.Code.NAME`, so files with
+different names can be imported together, next to `IrCode.Eval` and `IrCode.Wcheck`.
 If a proof breaks, the function computes something else or in another way, and the proof has to follow.
 The last one replays the witnesses of `compiler/ir/src/test_wcheck.stv`, asks for every single edge over
 the texts in `scripts/ircode/modules.txt`, and changes rows of real witnesses; it fails on a difference or
