@@ -1,6 +1,5 @@
 import files;
 import text;
-import std.atomic;
 import std.env;
 import std.io;
 import std.mem;
@@ -8,8 +7,6 @@ import std.process;
 import std.string;
 import std.time;
 import std.vec;
-
-static TEMP_SEQ: atomic.U32 = atomic.U32.new(0);
 
 // Splits a command string at whitespace, matching `str::split_whitespace`.
 pub fn split_words(cmd: &str) -> vec.Vec<string.String> {
@@ -56,13 +53,16 @@ fn create_temp(image: &[u8], suffix: &str) -> Result<string.String, io.Error> {
         Option.None => {}
     }
     let base = temp_base(dir.as_str())?;
-    loop {
-        let ts = time.now_ns();
-        let seq = TEMP_SEQ.fetch_add(1);
-        let path = f"{base}/stave-test-{ts}-{seq}{suffix}";
-        if io.kind(path.as_str()).is_ok() { continue; }
-        io.write_file_mode(path.as_str(), image, 448)?;
-        return Result.Ok(path);
+    let ts = time.now_ns();
+    let tmp = io.write_temp(f"{base}/stave-test-{ts}".as_str(), image, 448)?;
+    if suffix.len() == 0 { return Result.Ok(tmp); }
+    let path = f"{tmp}{suffix}";
+    match io.rename(tmp.as_str(), path.as_str()) {
+        Result.Ok(_) => { return Result.Ok(path); }
+        Result.Err(e) => {
+            let _ = io.remove_file(tmp.as_str());
+            return Result.Err(e);
+        }
     }
 }
 
