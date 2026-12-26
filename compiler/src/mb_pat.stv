@@ -48,6 +48,8 @@ import std.vec;
 
 const NONE: u32 = mb.NONE;
 
+const ALL: u64 = 0xffff_ffff_ffff_ffff;
+
 const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
 const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
 const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
@@ -275,6 +277,104 @@ impl mb.Builder {
         return empty;
     }
 
+    pub fn tracks_linear(&self, x: &mb.In) -> bool {
+        if x.sg.gpu.gt.checked() { return true; }
+        let im = &x.tq.tr.im;
+        let k = im.trait_pos(x.tq.tr.lang.must_consume);
+        return k != NONE && im.of(k).len() > 0;
+    }
+
+    fn linear_place(&mut self, x: &mb.In, local: u32, pn: u32, ty: u32) -> bool {
+        return self.open() && pn == 0 && mb_core.is_ty(ty) && self.tracks_linear(x) && !self.is_copy(x, ty) && x.sg.cx.tab.tag_of(ty) != types.TK_REF && local != NONE;
+    }
+
+    fn note_left(&mut self, x: &mb.In, local: u32, ty: u32, node: u32, p: usize) {
+        if !self.open() || !self.tracks_linear(x) || self.is_copy(x, ty) { return; }
+        self.diag.push_left(self.cur, node, local, ty, x.tree.tok.as_slice()[p], self.last_tok(x, p));
+    }
+
+    pub fn note_unbound(&mut self, x: &mb.In, local: u32, ty: u32, p: usize) {
+        self.note_left(x, local, ty, NONE, p);
+    }
+
+    fn pat_admits(&mut self, x: &mb.In, p: usize, t: u32) -> (u64, u64, bool) {
+        let mut step = pat_shape.new_step();
+        pat_shape.pat_step(&mut step, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &x.sg.cx.tab, x.tq, self.it, self.base, p, t, pat_shape.PM_MOVE);
+        if step.shape == pat_shape.SH_WILD || step.shape == pat_shape.SH_NAME { return (ALL, ALL, true); }
+        if step.shape != pat_shape.SH_PARTS || step.mode != pat_shape.PM_MOVE { return (ALL, 0, true); }
+        let closed = bkinds.B_DROP_IMPL | bkinds.B_MUST_CONSUME;
+        let whole = self.bits(x, step.ty) & closed != 0;
+        let step_variant = step.is_variant;
+        let vs = if step_variant then mir_ext.variant_bit(step.variant) else ALL;
+        let mut sure = true;
+        let mut st_q = vec.Vec::<u32>.new();
+        let mut st_t = vec.Vec::<u32>.new();
+        loop {
+            for i in 0..step.sub_row.len() {
+                if step.sub_kind.as_slice()[i] == pat_shape.SUB_PAT {
+                    st_q.push(step.sub_row.as_slice()[i]);
+                    st_t.push(step.sub_ty.as_slice()[i]);
+                } else {
+                    self.diag.eg_leaf.push(step.sub_ty.as_slice()[i]);
+                }
+            }
+            step.sub_row.clear();
+            if st_q.len() == 0 { break; }
+            let top = st_q.len() - 1;
+            let q = st_q.as_slice()[top] as usize;
+            let ct = st_t.as_slice()[top];
+            st_q.truncate(top);
+            st_t.truncate(top);
+            pat_shape.pat_step(&mut step, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &x.sg.cx.tab, x.tq, self.it, self.base, q, ct, pat_shape.PM_MOVE);
+            let named = step.shape == pat_shape.SH_WILD || step.shape == pat_shape.SH_NAME;
+            let parts = step.shape == pat_shape.SH_PARTS && step.mode == pat_shape.PM_MOVE;
+            if !named && (!parts || step.is_variant) { sure = false; }
+            if !parts || self.bits(x, step.ty) & closed != 0 { self.diag.eg_leaf.push(ct); }
+            if !parts { step.sub_row.clear(); }
+        }
+        let all = if step_variant then vs & ~mir_ext.VARIANTS_REST else vs;
+        return (vs, if sure then all else 0u64, whole);
+    }
+
+    fn note_arms(&mut self, x: &mb.In, ks: &[u32], join: u32, sp: Place, first: usize) {
+        if !self.linear_place(x, sp.local, sp.pn, sp.ty) { return; }
+        let mut gone: u64 = 0;
+        for k in 1..ks.len() {
+            let ak = x.tree.kids.row(self.base + ks[k] as usize);
+            if ak.len() < 2 { return; }
+            let alts = x.tree.kids.row(self.base + ak[0] as usize);
+            let at = self.diag.eg_leaf.len();
+            let mut vs: u64 = 0;
+            let mut sure: u64 = 0;
+            let mut whole = false;
+            for j in 0..alts.len() {
+                let (a, c, w) = self.pat_admits(x, self.base + alts[j] as usize, sp.ty);
+                vs = vs | a;
+                sure = sure | c;
+                whole = whole || w;
+            }
+            if k > first {
+                self.diag.push_edge(self.cur, join + k as% u32, sp.local, vs & ~gone, at, whole);
+            } else {
+                self.diag.eg_leaf.truncate(at);
+            }
+            if ak.len() < 3 { gone = gone | sure; }
+        }
+    }
+
+    pub fn note_let_else(&mut self, x: &mb.In, pat: usize, local: u32, pn: u32, ty: u32, b_match: u32, b_else: u32) {
+        if !self.linear_place(x, local, pn, ty) { return; }
+        let at = self.diag.eg_leaf.len();
+        let (vs, sure, whole) = self.pat_admits(x, pat, ty);
+        self.diag.push_edge(self.cur, b_match, local, vs, at, whole);
+        self.diag.push_edge(self.cur, b_else, local, ~sure, self.diag.eg_leaf.len(), true);
+    }
+
+    pub fn note_split(&mut self, x: &mb.In, local: u32, dst: u32, vs: u64) {
+        if !self.open() || !self.tracks_linear(x) { return; }
+        self.diag.push_edge(self.cur, dst, local, vs, self.diag.eg_leaf.len(), true);
+    }
+
     // Binds the pattern of `let P = e else { ... };` on the matching branch, ending empty-payload
     // temporary scrutinees (`reads_empty`) so `mir_init` and `lw_pat.commit` agree on `DP_END`.
     pub fn bind_let_else_pat(&mut self, x: &mb.In, m: &mut mir.Mir, pat: usize, local: u32, plo: u32, pn: u32, ty: u32, init: usize) {
@@ -307,7 +407,7 @@ impl mb.Builder {
         }
         let took = self.bind_walk(x, m, p, src, mode, src.pn, flags);
         if took && self.open() {
-            if mode == PM_MOVE { self.drop_ignored(x, m, p, src); }
+            if mode == PM_MOVE { self.drop_ignored(x, m, p, src, n as% u32); }
             self.take_whole(x, m, src, n as% u32, flags);
             self.use_stmt(mir.K_READ, n as% u32);
         }
@@ -545,7 +645,7 @@ impl mb.Builder {
     // The parts of src that pattern row p, which moves it, does not bind by value are dropped,
     // in field order, a nested part in place of its field; each part has its number, with drop
     // glue or not.
-    fn drop_ignored(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place) {
+    fn drop_ignored(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place, n: u32) {
         let mut parts = pat_shape.new_parts();
         let st = pat_shape.ignored_parts(&mut parts, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &x.sg.cx.tab, x.tq, x.bk, x.fx, x.loc, self.it, self.base, self.env, self.env, p, src.ty);
         if st == pat_shape.PS_TYPE {
@@ -578,6 +678,7 @@ impl mb.Builder {
                 let ft = parts.ty.as_slice()[k];
                 pl = if v != NONE then self.sub_place(m, pl, mir.PJ_ENUM_FIELD, v, f, ft) else self.sub_place(m, pl, mir.PJ_FIELD, f, 0, ft);
             }
+            self.note_left(x, src.local, pl.ty, n, p);
             if self.needs_drop(x, pl.ty) {
                 self.drop_at(x, m, pl.local, pl.plo, pl.pn, pl.ty, mir.DP_BIND, p as% u32, mir.DO_PART, part as% u32, p as% u32);
             }
@@ -652,6 +753,8 @@ impl mb.Builder {
             if arms == 0 {
                 self.terminate(mir.T_UNREACHABLE, NONE, NONE);
             } else {
+                let sp = self.scrutinee();
+                self.note_arms(x, ks, join, sp, 0);
                 self.branch(lo);
             }
             self.f.as_mut_slice()[top].a = join;
@@ -689,6 +792,8 @@ impl mb.Builder {
             for j in k + 1..arms {
                 self.k_wide.push(join + 1 + j as% u32);
             }
+            let sp = self.scrutinee();
+            self.note_arms(x, ks, join, sp, k + 1);
             self.branch(lo);
             self.switch_to(ok);
             self.arm_bind(x, m, top, k);
@@ -879,6 +984,13 @@ impl mb.Builder {
         }
         let first = self.k_wide.as_slice()[lo];
         let meet = self.new_block();
+        if mode == PM_MOVE && self.linear_place(x, sp.local, sp.pn, sp.ty) {
+            for i in 0..alts.len() {
+                let at = self.diag.eg_leaf.len();
+                let (vs, _, whole) = self.pat_admits(x, self.base + alts[i] as usize, sp.ty);
+                self.diag.push_edge(self.cur, first + i as% u32, sp.local, vs, at, whole);
+            }
+        }
         self.branch(lo);
         for i in 0..alts.len() {
             self.switch_to(first + i as% u32);

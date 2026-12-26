@@ -1,0 +1,46 @@
+//~ CHECK-ONLY
+import std.gpu;
+import std.mem;
+import std.vec;
+
+kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {
+    match y.at(t) {
+        Option.Some(p) => { *p = 1u32; }
+        Option.None => {}
+    }
+}
+
+fn start(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<gpu.Launch, gpu.Error> from s + y {
+    return k.launch(s, gpu.Grid1.cover(4, 32), y);
+}
+
+fn by_drop(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let l = start(s, y)?;
+    mem.drop(l); //~ ERROR E1104
+    return Result.Ok(());
+}
+
+fn by_vec(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let mut v = vec.Vec::<gpu.Launch>.new();
+    v.push(start(s, y)?); //~ ERROR E1104
+    return Result.Ok(()); //~ ERROR E1104
+}
+
+fn by_ok(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {
+    match start(s, y).ok() {
+        Option.Some(l) => {} //~ ERROR E1104
+        Option.None => {}
+    }
+}
+
+fn waits(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    match start(s, y).ok() {
+        Option.Some(l) => { l.wait()?; }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = (by_drop, by_vec, by_ok, waits);
+}

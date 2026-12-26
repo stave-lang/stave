@@ -26,6 +26,7 @@ import generated.terminals;
 import mb;
 import mb_core;
 import mir;
+import mir_ext;
 import resolve;
 import tc_facts;
 import ir.types;
@@ -900,6 +901,12 @@ impl mb.Builder {
         if self.state == mir.S_UNKNOWN { return false; }
         let err = self.new_block();
         let cont = self.new_block();
+        let good = if err_idx == NONE then x.q_some else x.q_ok;
+        let kept = x.ds.step_member(x.sg.cx.tab.a_of(bt), good);
+        if kept != NONE {
+            self.note_split(x, hold, cont, mir_ext.variant_bit(x.ds.index.as_slice()[kept as usize]));
+            self.note_split(x, hold, err, 0);
+        }
         self.terminate(mir.T_BRANCH, cont, err);
         self.switch_to(err);
         let top = self.f.len() - 1;

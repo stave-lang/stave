@@ -2774,8 +2774,8 @@ fix = { description = "write through `out.at(t)`, use an atomic operation, or wr
 code = "E1104"
 severity = "error"
 area = "gpu-kernel"
-rule = "a `gpu.Launch` goes out of scope without `wait()`; case `must-consume`: a `MustConsume` value goes out of scope, is overwritten, or discarded without being consumed"
-holes = { name = "name" }
+rule = "a `gpu.Launch` goes out of scope without `wait()`; case `must-consume`: a `MustConsume` value goes out of scope, is overwritten, or discarded without being consumed; case `replaced`: an assignment to a field, an element, or through a reference drops one; case `ignored`: a pattern leaves one unbound; case `generic`: a call gives one to a type parameter whose value the callee drops"
+holes = { name = "name", type = "type", callee = "path" }
 message = "`gpu.Launch` `{name}` goes out of scope without `wait()`"
 labels = [{ at = "primary", text = "scope ends here" }, { at = "launch", text = "`{name}` launched here" }]
 fix = { description = "call `{name}.wait()?` before the end of the scope" }
@@ -2784,6 +2784,21 @@ fix = { description = "call `{name}.wait()?` before the end of the scope" }
 message = "`MustConsume` value `{name}` goes out of scope without being consumed"
 labels = [{ at = "primary", text = "scope ends here" }, { at = "launch", text = "`{name}` created here" }]
 fix = { description = "consume `{name}` by value before the end of the scope" }
+
+[diag.cases.replaced]
+message = "this assignment drops a `{type}` that must be consumed"
+labels = [{ at = "primary", text = "the old value is lost here" }]
+fix = { description = "take the old value out with `mem.replace` and consume it" }
+
+[diag.cases.ignored]
+message = "this pattern drops a `{type}` that must be consumed"
+labels = [{ at = "primary", text = "a part is not bound here" }]
+fix = { description = "bind the part to a name and consume it" }
+
+[diag.cases.generic]
+message = "`{callee}` drops the `{type}` it is given, which must be consumed"
+labels = [{ at = "primary", text = "dropped by this call" }]
+fix = { description = "consume the value with one of its `self` methods" }
 
 [[diag]]
 code = "E1105"

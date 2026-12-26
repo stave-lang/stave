@@ -1922,7 +1922,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let (full, full_dg) = if m.whole then (&m, &dg) else (&found, &found_dg);
             borrow_unsolved = diag_borrow.run_pass(&mut d, full, full_dg, bad.as_slice(), &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
-            gpu_err.extend_from_slice(gpu_borrow.collect_mir_rules(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, &bk).as_slice());
+            gpu_err.extend_from_slice(gpu_borrow.collect_mir_rules(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, &bk, &md).as_slice());
             let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
             let (n_checked, checked_known) = dump_stats.checked_for(&sg, &ds, &tree, c, target_row, held.as_slice());
             d.close_stage(diag.AT_BORROWCK);

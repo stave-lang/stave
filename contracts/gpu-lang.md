@@ -189,7 +189,7 @@ CUDA target list none, so CPU and GPU results are bit-identical (modulo NaN sign
 | Thread witness | View rules (`LANG.md` §3), O(1) per use | `%tid`/`%ctaid`/`%ntid` reads | 120 |
 | `gpu.In/Out/AtomicOut` | Type check O(1) per access | `ld.global.nc` (`gpu-sm86`: `ld.global`, [gpu-ops.md](gpu-ops.md) "Device memory") / `st.global` / `atom.global` | 200 |
 | Generated launcher | O(params) per kernel | `cuLaunchKernel` with a packed parameter array | 150 |
-| `gpu.Launch` view + must-consume | Existing origin analysis + one "no implicit drop" check per local | Stream event and error-record read at `wait` | 150 |
+| `gpu.Launch` view + must-consume | Existing origin analysis + one "no implicit drop" check per local and per type parameter | Stream event and error-record read at `wait` | 150 |
 | Uniformity analysis | Linear in function size (graph reachability, callee summaries) | None | 150 |
 | Checked collectives | Ordinary calls | `std.gpu` code using shared memory and `bar.sync` | 250 |
 | `cuda` feature in `dispatch` | Same as existing features | Cached device probe | 80 |
