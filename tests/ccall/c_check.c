@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     }
 
     fflush(stdout);
-    (void)write(STDOUT_FILENO, "rec:main_start\n", 15);
+    CHECK(write(STDOUT_FILENO, "rec:main_start\n", 15) == (ssize_t)15, "write main_start");
 
     CHECK(rec_ctor_ran() == 1, "ctor did not run before main");
 
@@ -191,7 +191,7 @@ int main(int argc, char **argv) {
 
     rec_dump();
     fflush(stdout);
-    (void)write(STDOUT_FILENO, "rec:main_end\n", 13);
+    CHECK(write(STDOUT_FILENO, "rec:main_end\n", 13) == (ssize_t)13, "write main_end");
 
     if (g_fails != 0) {
         fprintf(stderr, "c_check: %d failure(s)\n", g_fails);
