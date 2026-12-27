@@ -1,0 +1,131 @@
+import decide;
+import fused;
+import phases;
+import test_ground;
+import ir.bytes;
+import ir.model;
+import ir.print;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const TYPES: &str = "type t0 int u size\ntype t1 bool\ntype t2 int u 32\ntype t3 array t2 8\ntype t4 ref mut t3\ntype t5 ref t3\ntype t6 ref mut t2\ntype t7 ref t2\ntype t8 tuple t2 t2\ntype t9 array t8 8\ntype t10 ref mut t9\ntype t11 ref mut t8\ntype t12 slice t2\ntype t13 ref t12\ntype t14 ptr const t2\ntype t15 int u 8\ntype t16 ptr mut t15\n";
+const FNS: &str = "fn @0 m.drop(t6) symbol \"drop\"\nfn @1 m.any() symbol \"any\"\nfn @2 m.eat(t2) symbol \"eat\"\nfn @3 m.keep(t4) symbol \"keep\"\nfn @4 m.look(t6) -> t2 {\nb0(%0: t6):\n  %1 = load t2 %0\n  %2 = mul.wrap t2 %1 7\n  ret %2\n}\nfn @5 main.main() {\nb0():\n  ret\n}\nfn @6 m.f(t5, t2, t13, t16, t0, t8) -> t2 {\nb0(%0: t5, %1: t2, %90: t13, %91: t16, %92: t0, %93: t8):\n";
+const FILL: &str = "  %2 = slot t4\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n";
+const COPY: &str = "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n";
+const SAME: &str = "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t6 %2 %10\n  store () %14 %9\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n";
+const SUM: &str = "b20():\n  br b21(0, 0)\nb21(%80: t0, %81: t2):\n  %82 = lt t1 %80 8\n  cbr %82 b22() b23()\nb22():\n  %83 = addr.elem t6 %2 %80\n  %84 = load t2 %83\n  %85 = mul.wrap t2 %81 31\n  %86 = add.wrap t2 %85 %84\n  %87 = add.wrap t0 %80 1\n  br b21(%87, %86)\nb23():\n  ret %81\n}\n";
+const X64: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\n";
+const BARE: &str = "stave.ir 4 \"aarch64-none\" release checked\n";
+const MAIN: &str = "main @5\n";
+
+fn left(head: &str, main: &str, parts: &[&str], loops: u64) -> bool {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, head);
+    bytes.push_str(&mut src, TYPES);
+    bytes.push_str(&mut src, main);
+    bytes.push_str(&mut src, FNS);
+    for k in 0..parts.len() {
+        bytes.push_str(&mut src, parts[k]);
+    }
+    debug.assert(test_ground.loads(src.as_slice()), "the text loads");
+    let mut m = test_ground.loaded(src.as_slice());
+    let mut lim = decide.Limits.table();
+    lim.threshold = 0;
+    lim.cheap = 0;
+    lim.call_saved = 0;
+    lim.hard = 1;
+    lim.mem = 0;
+    lim.unroll_trip = 0;
+    lim.loops = loops;
+    let d = fused.release::<phases.Nothing>(&mut m, &lim, &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
+    debug.assert(d.sound && d.v.ok() && d.again == 0, "the audit accepts the output");
+    let out = print.print(&m);
+    debug.assert(test_ground.loads(out.as_slice()), "the output loads");
+    return bytes.find_bytes(out.as_slice(), mem.str_bytes(" 77\n")) < out.len();
+}
+
+fn goes(parts: &[&str]) -> bool {
+    return left(X64, MAIN, parts, 0) && !left(X64, MAIN, parts, 1) && !left(X64, "", parts, 1);
+}
+
+fn stays(parts: &[&str]) -> bool {
+    return left(X64, MAIN, parts, 1) && left(X64, "", parts, 1);
+}
+
+test fn a_fill_that_a_copy_covers_goes() {
+    debug.assert(goes(&[FILL, COPY, SUM]), "each element is written before the first read");
+}
+
+test fn a_loop_that_reads_behind_itself_covers() {
+    debug.assert(goes(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 4\n  cbr %11 b5() b6()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\nb6():\n", "  br b7(4)\nb7(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b8() b20()\nb8():\n  %22 = sub t0 %20 4\n  check.bounds () %22 8\n  %23 = addr.elem t6 %2 %22\n  %24 = load t2 %23\n  %25 = addr.elem t6 %2 %20\n  store () %25 %24\n  %26 = add.wrap t0 %20 1\n  br b7(%26)\n", SUM]), "four behind");
+    debug.assert(goes(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 4\n  cbr %11 b5() b6()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\nb6():\n", "  br b7(4)\nb7(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b8() b20()\nb8():\n  %22 = sub t0 %20 1\n  check.bounds () %22 8\n  %23 = addr.elem t6 %2 %22\n  %24 = load t2 %23\n  %25 = addr.elem t6 %2 %20\n  store () %25 %24\n  %26 = add.wrap t0 %20 1\n  br b7(%26)\n", SUM]), "one behind");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 4\n  cbr %11 b5() b6()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\nb6():\n", "  br b7(4)\nb7(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b8() b20()\nb8():\n  %23 = addr.elem t6 %2 %20\n  %24 = load t2 %23\n  store () %23 %24\n  %26 = add.wrap t0 %20 1\n  br b7(%26)\n", SUM]), "the element itself is read first");
+}
+
+test fn a_nest_that_reaches_each_element_covers() {
+    debug.assert(goes(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 2\n  cbr %11 b5() b20()\nb5():\n  br b6(0)\nb6(%12: t0):\n  %13 = lt t1 %12 4\n  cbr %13 b7() b8()\nb7():\n  %14 = mul t0 %12 2\n  %15 = add t0 %14 %10\n  check.bounds () %15 8\n  %16 = addr.elem t6 %2 %15\n  store () %16 %1\n  %17 = add.wrap t0 %12 1\n  br b6(%17)\nb8():\n  %18 = add.wrap t0 %10 1\n  br b4(%18)\n", SUM]), "two times four");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 2\n  cbr %11 b5() b20()\nb5():\n  br b6(0)\nb6(%12: t0):\n  %13 = lt t1 %12 4\n  cbr %13 b7() b8()\nb7():\n  %14 = mul t0 %12 2\n  check.bounds () %14 8\n  %16 = addr.elem t6 %2 %14\n  store () %16 %1\n  %17 = add.wrap t0 %12 1\n  br b6(%17)\nb8():\n  %18 = add.wrap t0 %10 1\n  br b4(%18)\n", SUM]), "eight stores to four elements");
+}
+
+test fn a_trap_on_the_way_ends_a_program_but_no_library() {
+    let way = [FILL, "  %8 = slice.len t0 %90\n  %9 = slice.ptr t14 %90\n  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  check.bounds () %10 %8\n  %12 = addr.elem t14 %9 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM];
+    debug.assert(left(X64, MAIN, &way, 0) && !left(X64, MAIN, &way, 1), "a panic ends the program and nothing else has the address");
+    debug.assert(left(X64, "", &way, 1), "the caller of a library goes on after a panic");
+    let sum = [FILL, "  %9 = add t2 %1 1\n", SAME, SUM];
+    debug.assert(left(X64, MAIN, &sum, 0) && !left(X64, MAIN, &sum, 1), "an overflow ends the program as well");
+    debug.assert(left(X64, "", &sum, 1), "and not the caller of a library");
+    debug.assert(left(BARE, MAIN, &sum, 1), "a bare image has a panic handler of its own");
+    let low = [FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  check.bounds () %10 4\n  %14 = addr.elem t6 %2 %10\n  store () %14 %1\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM];
+    debug.assert(!left(X64, MAIN, &low, 1) && left(X64, "", &low, 1), "the fifth check fails before the cover is whole");
+}
+
+test fn a_fill_in_a_loop_goes_when_each_turn_covers_it() {
+    debug.assert(goes(&["  %2 = slot t4\n  br b30(0, 0)\nb30(%70: t0, %71: t2):\n  %72 = lt t1 %70 %92\n  cbr %72 b31() b32()\nb31():\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", COPY, "b20():\n  %73 = addr.elem t6 %2 7\n  %74 = load t2 %73\n  %75 = add.wrap t2 %71 %74\n  %76 = add.wrap t0 %70 1\n  br b30(%76, %75)\nb32():\n  ret %71\n}\n"]), "each turn writes all of it");
+    debug.assert(stays(&["  %2 = slot t4\n  br b30(0, 0)\nb30(%70: t0, %71: t2):\n  %72 = lt t1 %70 %92\n  cbr %72 b31() b32()\nb31():\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 7\n  cbr %11 b5() b20()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", "b20():\n  %73 = addr.elem t6 %2 7\n  %74 = load t2 %73\n  %75 = add.wrap t2 %71 %74\n  %76 = add.wrap t0 %70 1\n  br b30(%76, %75)\nb32():\n  ret %71\n}\n"]), "the next turn reads what this one left");
+}
+
+test fn an_element_that_is_not_written_keeps_the_fill() {
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 7\n  cbr %11 b5() b20()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "the last element is still 77");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 %92\n  cbr %11 b5() b20()\nb5():\n  check.bounds () %10 8\n  %14 = addr.elem t6 %2 %10\n  store () %14 %1\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "an end that is not a constant");
+}
+
+test fn a_read_before_the_cover_keeps_the_fill() {
+    debug.assert(goes(&[FILL, "  %8 = addr.elem t7 %0 3\n  %9 = load t2 %8\n", SAME, SUM]), "a load of other memory");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %12 = sub t0 7 %10\n  check.bounds () %12 8\n  %13 = addr.elem t6 %2 %12\n  %16 = load t2 %13\n  %14 = addr.elem t6 %2 %10\n  store () %14 %16\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "the mirrored element is read first");
+    debug.assert(stays(&[FILL, "  %8 = load t3 %2\n  %9 = get t2 %8 7\n", SAME, SUM]), "a load of the whole array");
+    debug.assert(stays(&[FILL, "  check.bounds () %92 8\n  %8 = addr.elem t6 %2 %92\n  %9 = load t2 %8\n", SAME, SUM]), "a load at an index nobody knows");
+    debug.assert(stays(&[FILL, "  %7 = addr.elem t6 %2 0\n  %8 = cast t14 %7\n  %60 = slice.make t13 %8 8\n  %61 = slice.ptr t14 %60\n  %62 = slice.len t0 %60\n  check.bounds () 5 %62\n  %63 = addr.elem t14 %61 5\n  %9 = load t2 %63\n", SAME, SUM]), "a load through a slice of the array");
+}
+
+test fn a_cover_that_may_be_left_keeps_the_fill() {
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %16 = eq t1 %13 %1\n  cbr %16 b20() b6()\nb6():\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "a way out of the middle");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %12 = addr.elem t7 %0 %10\n  %13 = load t2 %12\n  %16 = eq t1 %13 %1\n  cbr %16 b7() b6()\nb6():\n  %14 = addr.elem t6 %2 %10\n  store () %14 %13\n  br b7()\nb7():\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "a store of one way");
+}
+
+test fn a_drop_or_a_call_before_the_cover_keeps_the_fill() {
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t6 %2 %10\n  call () @0 %14\n  store () %14 %1\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "the old element is dropped before the new one is written");
+    debug.assert(stays(&[FILL, "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t6 %2 %10\n  %16 = load t2 %14\n  call () @2 %16\n  store () %14 %1\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", SUM]), "a drop of the loaded element");
+    debug.assert(stays(&[FILL, "  %8 = addr.elem t6 %2 3\n  %9 = call t2 @4 %8\n", SAME, SUM]), "a call that only reads the element");
+    debug.assert(stays(&[FILL, "  call () @1\n", COPY, SUM]), "a call that gets nothing");
+    debug.assert(stays(&["  %2 = slot t4\n  call () @3 %2\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", COPY, SUM]), "the address was given away before");
+}
+
+test fn a_barrier_before_the_cover_keeps_the_fill() {
+    debug.assert(stays(&[FILL, "  intrinsic.fill_bytes () %91 0 8\n", COPY, SUM]), "an intrinsic that writes memory");
+    debug.assert(!left(BARE, "", &[FILL, COPY, SUM], 1), "nothing between");
+    debug.assert(left(BARE, "", &[FILL, "  intrinsic.compiler_fence ()\n", COPY, SUM], 1), "a compiler fence sees the fill");
+}
+
+test fn a_fill_that_does_more_stays() {
+    debug.assert(stays(&["  %2 = slot t4\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 9\n  cbr %4 b2() b3()\nb2():\n  check.bounds () %3 8\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", COPY, SUM]), "the ninth trip traps");
+    debug.assert(stays(&["  %2 = slot t4\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  store () %91 5\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", COPY, SUM]), "a second store to other memory");
+    debug.assert(stays(&["  %2 = slot t4\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  call () @1\n  %5 = addr.elem t6 %2 %3\n  store () %5 77\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", COPY, SUM]), "a call in the loop");
+    debug.assert(stays(&[FILL, "  %8 = cast.wrap t2 %3\n  %9 = xor t2 %8 5\n", SAME, SUM]), "the counter is read after the loop");
+}
+
+test fn a_part_of_an_element_does_not_cover_it() {
+    debug.assert(goes(&["  %2 = slot t10\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %50 = make t8 5 77\n  %5 = addr.elem t11 %2 %3\n  store () %5 %50\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t11 %2 %10\n  store () %14 %93\n  %16 = addr.field t6 %14 0\n  store () %16 %1\n  %17 = load t2 %16\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", "b20():\n  br b21(0, 0)\nb21(%80: t0, %81: t2):\n  %82 = lt t1 %80 8\n  cbr %82 b22() b23()\nb22():\n  %83 = addr.elem t11 %2 %80\n  %88 = addr.field t6 %83 1\n  %84 = load t2 %88\n  %85 = mul.wrap t2 %81 31\n  %86 = add.wrap t2 %85 %84\n  %87 = add.wrap t0 %80 1\n  br b21(%87, %86)\nb23():\n  ret %81\n}\n"]), "whole pairs");
+    debug.assert(stays(&["  %2 = slot t10\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %50 = make t8 5 77\n  %5 = addr.elem t11 %2 %3\n  store () %5 %50\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t11 %2 %10\n  %16 = addr.field t6 %14 0\n  store () %16 %1\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", "b20():\n  br b21(0, 0)\nb21(%80: t0, %81: t2):\n  %82 = lt t1 %80 8\n  cbr %82 b22() b23()\nb22():\n  %83 = addr.elem t11 %2 %80\n  %88 = addr.field t6 %83 1\n  %84 = load t2 %88\n  %85 = mul.wrap t2 %81 31\n  %86 = add.wrap t2 %85 %84\n  %87 = add.wrap t0 %80 1\n  br b21(%87, %86)\nb23():\n  ret %81\n}\n"]), "one half of each pair");
+    debug.assert(stays(&["  %2 = slot t10\n  br b1(0)\nb1(%3: t0):\n  %4 = lt t1 %3 8\n  cbr %4 b2() b3()\nb2():\n  %50 = make t8 5 77\n  %5 = addr.elem t11 %2 %3\n  store () %5 %50\n  %6 = add.wrap t0 %3 1\n  br b1(%6)\nb3():\n", "  br b4(0)\nb4(%10: t0):\n  %11 = lt t1 %10 8\n  cbr %11 b5() b20()\nb5():\n  %14 = addr.elem t11 %2 %10\n  %16 = addr.field t6 %14 1\n  %17 = load t2 %16\n  store () %14 %93\n  store () %16 %17\n  %15 = add.wrap t0 %10 1\n  br b4(%15)\n", "b20():\n  br b21(0, 0)\nb21(%80: t0, %81: t2):\n  %82 = lt t1 %80 8\n  cbr %82 b22() b23()\nb22():\n  %83 = addr.elem t11 %2 %80\n  %88 = addr.field t6 %83 1\n  %84 = load t2 %88\n  %85 = mul.wrap t2 %81 31\n  %86 = add.wrap t2 %85 %84\n  %87 = add.wrap t0 %80 1\n  br b21(%87, %86)\nb23():\n  ret %81\n}\n"]), "a half that is read first");
+}

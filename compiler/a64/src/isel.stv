@@ -311,6 +311,65 @@ fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32
     return cg.ck(g.a.msub(cg.X, rd, q, rb, ra));
 }
 
+fn only_stored(g: &cg.Cg, i: u32) -> bool {
+    let v = g.ins_res(i);
+    let uses = g.an.uses.as_slice();
+    if !g.rel || v == cg.NONE || (v as usize) >= uses.len() || uses[v as usize] != 1 { return false; }
+    let (ok, _, il, ih) = cur_block_span(g);
+    if !ok || i < il || i >= ih { return false; }
+    let lim = if ih - i > FUSE_WINDOW + 1 then i + FUSE_WINDOW + 1 else ih;
+    for k in i + 1..lim {
+        if inst_reads_val(g, k, v) {
+            let a = g.args(k);
+            if g.op(k) != tk.IR_T_KW_STORE || a.n != 2 { return false; }
+            let o = g.opnd(a.lo + 1);
+            return o.kind == model.O_VALUE && o.id == v;
+        }
+    }
+    return false;
+}
+
+fn norm_alu(g: &mut cg.Cg, i: u32, rd: asm.Reg, s: abi.Sc) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    if bits == 32 && !s.signed() { return Result.Ok(()); }
+    if (bits == 8 || bits == 16) && only_stored(g, i) { return Result.Ok(()); }
+    return cast.norm(g, rd, s);
+}
+
+fn wrap_bin(g: &mut cg.Cg, i: u32, op: u16, s: abi.Sc, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    let is_mul = op == tk.IR_T_MUL_DOT_WRAP;
+    let mut eff_add = op == tk.IR_T_ADD_DOT_WRAP;
+    let mut a = a_in;
+    let mut bo = bo_in;
+    if eff_add && g.int_const(a).is_some() && g.int_const(bo).is_none() {
+        a = bo_in;
+        bo = a_in;
+    }
+    let ra = g.use_g(a)?;
+    let mut has_imm = false;
+    let mut imm: u64 = 0;
+    if !is_mul {
+        let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
+        if is_imm {
+            has_imm = true;
+            imm = mag;
+            if is_neg { eff_add = !eff_add; }
+        }
+    }
+    let rb = if has_imm then cg.ZR else g.use_g(bo)?;
+    let rd = g.def_g(v)?;
+    let w = if s.bits() == 32 then cg.W else cg.X;
+    let aop = if eff_add then inst.AddSub.Add else inst.AddSub.Sub;
+    if is_mul {
+        cg.ck(g.a.mul(w, rd, ra, rb))?;
+    } else if has_imm {
+        cg.ck(g.a.addsub_imm(aop, w, rd, ra, imm))?;
+    } else {
+        cg.ck(g.a.addsub_reg(aop, w, rd, ra, rb, inst.Shift.Lsl, 0))?;
+    }
+    return norm_alu(g, i, rd, s);
+}
+
 // `x / d` (`x % d` when rem) by a constant d other than 0, x in ra normalized to 64 bits: the
 // be.divmagic plan for 64-bit lanes and dividends of the type's precision, so one plan serves
 // every width. Only `MIN / -1` and `MIN % -1` trap.
@@ -339,6 +398,12 @@ fn div_const(g: &mut cg.Cg, rem: bool, s: abi.Sc, ra: asm.Reg, d: i64, v: u32, s
         _ => false,
     };
     if rem && unit { return cg.ck(g.a.mov(cg.X, rd, cg.ZR)); }
+    if rem && !signed {
+        match plan {
+            divmagic.DivPlan.Shr(k) => { return cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rd, ra, (1u64 << (k as u64)) - 1)); }
+            _ => {}
+        }
+    }
     // rd is written last, by an instruction that may read ra
     let q = if rem then g.tmp_g()? else rd;
     match plan {
@@ -532,7 +597,7 @@ fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Re
     return cg.ck(g.a.csel(cg.X, rd, t, rd, asm.Cond.Hi));
 }
 
-fn shift(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
+fn shift(g: &mut cg.Cg, i: u32, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
     let bits = s.bits() as u64;
     let sw = if bits == 32 && !s.signed() then cg.W else cg.X;
     let ra = g.use_g(a)?;
@@ -575,8 +640,8 @@ fn shift(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site
             }
         }
     }
-    if op != tk.IR_T_KW_SHR && !(bits == 32 && !s.signed()) { cast.norm(g, rd, s)?; }
-    return Result.Ok(());
+    if is_shr && !(is_wrap && bits == 32 && g.int_const(n).is_none()) { return Result.Ok(()); }
+    return norm_alu(g, i, rd, s);
 }
 
 fn masked_count_src(g: &mut cg.Cg, bits: u8, ra: asm.Reg) -> Result<asm.Reg, cg.Fault> {
@@ -963,6 +1028,15 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         bo = tmp;
         op = opfam.mirror_cmp(op);
     }
+    match tst_operands(g, i, a) {
+        Option.Some((x, y)) => {
+            emit_tst(g, x, y)?;
+            release_deferred_opnd(g, i, x, 1u8);
+            release_deferred_opnd(g, i, y, 1u8);
+            return Result.Ok(icond(op, s.signed()));
+        }
+        Option.None => {}
+    }
     let ra = g.use_g(a)?;
     let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
     if is_imm && !is_neg {
@@ -974,6 +1048,18 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         cg.ck(g.a.cmp(cg.X, ra, rb))?;
     }
     return Result.Ok(icond(op, s.signed()));
+}
+
+fn emit_tst(g: &mut cg.Cg, x: cg.Opnd, y: cg.Opnd) -> Result<(), cg.Fault> {
+    let rx = g.use_g(x)?;
+    match g.int_bits(y) {
+        Option.Some(k) => {
+            if asm.encode_logical(k, 64).is_some() { return cg.ck(g.a.tst_imm(cg.X, rx, k)); }
+        }
+        Option.None => {}
+    }
+    let ry = g.use_g(y)?;
+    return cg.ck(g.a.tst(cg.X, rx, ry));
 }
 
 pub fn emit_bool_ccmp_leaf(g: &mut cg.Cg, o: cg.Opnd, flip: bool, is_or: bool, guard: asm.Cond) -> Result<asm.Cond, cg.Fault> {
@@ -1767,10 +1853,13 @@ fn elem_addr(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
 
 const FUSE_WINDOW: u32 = 64;
 
+const MAX_LINK_OFF: u64 = 0x1_0000;
+
 enum Fusion {
     Rotate { x: cg.Opnd, r_amt: u32, p1: u32, p2: u32, s: abi.Sc },
     Bitfield { x: cg.Opnd, lsb: u32, width: u32, signed: bool, p: u32, s: abi.Sc },
     ShiftedLogic { other: cg.Opnd, x: cg.Opnd, sh: inst.Shift, amt: u32, p: u32, s: abi.Sc },
+    AndNot { other: cg.Opnd, x: cg.Opnd, p: u32 },
     ShiftedAddSub { other: cg.Opnd, x: cg.Opnd, sh: inst.Shift, amt: u32, p: u32, s: abi.Sc },
     MaddSub { sub: bool, rn: cg.Opnd, rm: cg.Opnd, ra: cg.Opnd, p: u32, s: abi.Sc },
     MemIdx { base: cg.Opnd, idx: cg.Opnd, stride: u64, is_off: bool, off: i64, scaled: bool, p: u32 },
@@ -1783,6 +1872,7 @@ fn fusion_uses_producer(m: Fusion, p: u32) -> bool {
         Fusion.Rotate.{ x: _, r_amt: _, p1, p2, s: _ } => p1 == p || p2 == p,
         Fusion.Bitfield.{ x: _, lsb: _, width: _, signed: _, p: q, s: _ } => q == p,
         Fusion.ShiftedLogic.{ other: _, x: _, sh: _, amt: _, p: q, s: _ } => q == p,
+        Fusion.AndNot.{ other: _, x: _, p: q } => q == p,
         Fusion.ShiftedAddSub.{ other: _, x: _, sh: _, amt: _, p: q, s: _ } => q == p,
         Fusion.MaddSub.{ sub: _, rn: _, rm: _, ra: _, p: q, s: _ } => q == p,
         Fusion.MemIdx.{ base: _, idx: _, stride: _, is_off: _, off: _, scaled: _, p: q } => q == p,
@@ -1839,7 +1929,11 @@ fn cur_block_span(g: &cg.Cg) -> (bool, u32, u32, u32) {
 }
 
 fn is_deferrable_op(op: u16) -> bool {
-    return op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADDR_DOT_ELEM;
+    return op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD;
+}
+
+fn is_deferrable_bits(op: u16) -> bool {
+    return op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_AND;
 }
 
 fn is_outer_consumer_op(op: u16) -> bool {
@@ -1848,7 +1942,7 @@ fn is_outer_consumer_op(op: u16) -> bool {
 
 fn can_consume(g: &cg.Cg, p: u32, c: u32) -> bool {
     if !g.rel || g.an.uses.is_empty() { return false; }
-    if !is_deferrable_op(g.op(p)) { return false; }
+    if !is_deferrable_op(g.op(p)) && !is_deferrable_bits(g.op(p)) { return false; }
     let (ok, blk, il, ih) = cur_block_span(g);
     if !ok || p < il || p >= c || c >= ih || c - p > FUSE_WINDOW { return false; }
     if g.fused_of(blk as usize) == c || g.fused_of(blk as usize) == p { return false; }
@@ -1919,6 +2013,38 @@ fn shift_info(g: &cg.Cg, p: u32) -> Option<(bool, cg.Opnd, u32, abi.Sc)> {
         Option.None => { return Option.None; }
     }
     return Option.Some((is_shr, a, amt, s));
+}
+
+fn rotate_info(g: &cg.Cg, p: u32) -> Option<(cg.Opnd, u32, abi.Sc)> {
+    let op = g.op(p);
+    if op != tk.IR_T_KW_ROTL && op != tk.IR_T_KW_ROTR { return Option.None; }
+    let mut s = abi.Sc.u32_t();
+    match int_sc_of(g, g.ins_ty(p)) {
+        Option.Some(sc) => { s = sc; }
+        Option.None => { return Option.None; }
+    }
+    if s.bits() != 64 && (s.bits() != 32 || s.signed()) { return Option.None; }
+    let args = g.args(p);
+    if args.n != 2 { return Option.None; }
+    let x = g.opnd(args.lo);
+    if !is_gpr_of(g, x, s) { return Option.None; }
+    let m = (s.bits() as u64) - 1;
+    match g.int_const(g.opnd(args.lo + 1)) {
+        Option.Some(c) => {
+            let k = (if op == tk.IR_T_KW_ROTL then (0u64 -% c.lo) & m else c.lo & m) as% u32;
+            if k == 0 { return Option.None; }
+            return Option.Some((x, k, s));
+        }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn is_gpr_of(g: &cg.Cg, o: cg.Opnd, s: abi.Sc) -> bool {
+    if !is_gpr_val(g, o) { return false; }
+    return match int_sc_of(g, g.val_tid(o.id)) {
+        Option.Some(sc) => sc.eq(s),
+        Option.None => false,
+    };
 }
 
 fn match_rotate(g: &cg.Cg, c: u32) -> Option<Fusion> {
@@ -2067,7 +2193,46 @@ fn match_shifted_logic_side(g: &cg.Cg, c: u32, s: abi.Sc, sh_op: cg.Opnd, other:
             let sh = if is_shr then (if s.signed() then inst.Shift.Asr else inst.Shift.Lsr) else inst.Shift.Lsl;
             return Option.Some(Fusion.ShiftedLogic.{ other: other, x: x, sh: sh, amt: amt, p: p, s: s });
         }
+        Option.None => {}
+    }
+    match rotate_info(g, p) {
+        Option.Some((x, amt, r_s)) => {
+            if !r_s.eq(s) { return Option.None; }
+            return Option.Some(Fusion.ShiftedLogic.{ other: other, x: x, sh: inst.Shift.Ror, amt: amt, p: p, s: s });
+        }
         Option.None => { return Option.None; }
+    }
+}
+
+fn match_and_not_side(g: &cg.Cg, c: u32, s: abi.Sc, not_op: cg.Opnd, other: cg.Opnd) -> Option<Fusion> {
+    if !is_gpr_of(g, other, s) { return Option.None; }
+    let mut p: u32 = 0;
+    match def_in_block(g, not_op) {
+        Option.Some(q) => { p = q; }
+        Option.None => { return Option.None; }
+    }
+    if g.op(p) != tk.IR_T_KW_NOT || !can_consume(g, p, c) { return Option.None; }
+    let args = g.args(p);
+    if args.n != 1 { return Option.None; }
+    let x = g.opnd(args.lo);
+    if !is_gpr_of(g, x, s) { return Option.None; }
+    return Option.Some(Fusion.AndNot.{ other: other, x: x, p: p });
+}
+
+fn match_and_not(g: &cg.Cg, c: u32) -> Option<Fusion> {
+    if g.op(c) != tk.IR_T_KW_AND { return Option.None; }
+    let mut s = abi.Sc.u32_t();
+    match int_sc_of(g, g.ins_ty(c)) {
+        Option.Some(sc) => { s = sc; }
+        Option.None => { return Option.None; }
+    }
+    let args = g.args(c);
+    if args.n != 2 { return Option.None; }
+    let a0 = g.opnd(args.lo);
+    let a1 = g.opnd(args.lo + 1);
+    match match_and_not_side(g, c, s, a1, a0) {
+        Option.Some(m) => { return Option.Some(m); }
+        Option.None => { return match_and_not_side(g, c, s, a0, a1); }
     }
 }
 
@@ -2201,20 +2366,18 @@ fn mem_access_scale(g: &cg.Cg, t: abi.Ty) -> Option<u32> {
     }
 }
 
-fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
+fn is_mem_access(op: u16) -> bool {
+    return op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM;
+}
+
+fn mem_target(g: &cg.Cg, c: u32) -> Option<(abi.Ty, u32)> {
     let op = g.op(c);
+    if !is_mem_access(op) { return Option.None; }
     let is_load = op == tk.IR_T_KW_LOAD;
-    let is_store = op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM;
-    if !is_load && !is_store { return Option.None; }
     let args = g.args(c);
     if args.n != (if is_load then 1u32 else 2u32) { return Option.None; }
     let ptr_op = g.opnd(args.lo);
-    let mut p: u32 = 0;
-    match def_in_block(g, ptr_op) {
-        Option.Some(q) => { p = q; }
-        Option.None => { return Option.None; }
-    }
-    if !can_consume(g, p, c) || g.op(p) != tk.IR_T_ADDR_DOT_ELEM { return Option.None; }
+    if ptr_op.kind != model.O_VALUE { return Option.None; }
     let mut mem_tid = cg.NONE;
     if is_load {
         let v = g.ins_res(c);
@@ -2255,21 +2418,18 @@ fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
         }
     }
     if mem_tid == cg.NONE { return Option.None; }
-    let mut scale: u32 = 0;
-    match mem_access_scale(g, g.cx.ty(mem_tid)) {
-        Option.Some(sc) => { scale = sc; }
-        Option.None => { return Option.None; }
-    }
+    let t = g.cx.ty(mem_tid);
+    return match mem_access_scale(g, t) {
+        Option.Some(sc) => Option.Some((t, sc)),
+        Option.None => Option.None,
+    };
+}
+
+fn elem_stride(g: &cg.Cg, p: u32) -> Option<u64> {
     let pargs = g.args(p);
     if pargs.n != 2 { return Option.None; }
     let base = g.opnd(pargs.lo);
-    let idx = g.opnd(pargs.lo + 1);
     if base.kind != model.O_VALUE { return Option.None; }
-    let base_ok = match g.vkind(base.id) {
-        analysis.Vk.Mem(_) | analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
-        _ => false,
-    };
-    if !base_ok { return Option.None; }
     let bpt = g.val_tid(base.id);
     if bpt == cg.NONE { return Option.None; }
     let (ok_bp, inner) = abi.pointee(g.m, bpt);
@@ -2279,6 +2439,23 @@ fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
     if !ok_l { return Option.None; }
     let stride = g.cx.layouts.size(et);
     if stride == 0 { return Option.None; }
+    return Option.Some(stride);
+}
+
+fn elem_fusion(g: &cg.Cg, p: u32, scale: u32) -> Option<Fusion> {
+    let mut stride: u64 = 0;
+    match elem_stride(g, p) {
+        Option.Some(s) => { stride = s; }
+        Option.None => { return Option.None; }
+    }
+    let pargs = g.args(p);
+    let base = g.opnd(pargs.lo);
+    let idx = g.opnd(pargs.lo + 1);
+    let base_ok = match g.vkind(base.id) {
+        analysis.Vk.Mem(_) | analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+        _ => false,
+    };
+    if !base_ok { return Option.None; }
     match g.int_const(idx) {
         Option.Some(k) => {
             let off = (k.lo as% i64) *% (stride as% i64);
@@ -2299,6 +2476,260 @@ fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
     return Option.None;
 }
 
+fn local_last_read(g: &cg.Cg, p: u32) -> Option<u32> {
+    if !g.rel || g.an.uses.is_empty() { return Option.None; }
+    let (ok, blk, il, ih) = cur_block_span(g);
+    if !ok || p < il || p >= ih { return Option.None; }
+    let vp = g.ins_res(p);
+    if vp == cg.NONE || g.owned(vp).is_some() { return Option.None; }
+    let vi = vp as usize;
+    if vi >= g.an.def_param_idx.len() || g.an.def_param_idx.as_slice()[vi] != cg.NONE { return Option.None; }
+    if vi >= g.an.def_blk.len() || g.an.def_blk.as_slice()[vi] != blk { return Option.None; }
+    if vi >= g.an.end.len() || g.an.end.as_slice()[vi] != g.cur { return Option.None; }
+    if vi >= g.an.last_at.len() { return Option.None; }
+    let is_gpr = match g.vkind(vp) {
+        analysis.Vk.Gpr(_) => true,
+        _ => false,
+    };
+    if !is_gpr { return Option.None; }
+    let la = g.an.last_at.as_slice()[vi];
+    if la == cg.NONE || la == analysis.TERM_ROW || la <= p || la >= ih || la - p > FUSE_WINDOW { return Option.None; }
+    return Option.Some(la);
+}
+
+fn reads_as_pointer_only(g: &cg.Cg, k: u32, v: u32) -> bool {
+    let a = g.args(k);
+    for oi in 1..a.n {
+        let o = g.opnd(a.lo + oi);
+        if o.kind == model.O_VALUE && o.id == v { return false; }
+    }
+    return true;
+}
+
+fn is_thin_ptr(g: &cg.Cg, v: u32) -> bool {
+    return match g.vty(v) {
+        abi.Ty.Sc(s) => match s {
+            abi.Sc.Ptr => true,
+            _ => false,
+        },
+        _ => false,
+    };
+}
+
+fn addr_link(g: &cg.Cg, q: u32) -> Option<u64> {
+    let op = g.op(q);
+    let a = g.args(q);
+    if a.n == 0 { return Option.None; }
+    let src = g.opnd(a.lo);
+    if src.kind != model.O_VALUE { return Option.None; }
+    let src_ok = match g.vkind(src.id) {
+        analysis.Vk.Gpr(_) => true,
+        _ => false,
+    };
+    if !src_ok { return Option.None; }
+    let res = g.ins_res(q);
+    if res == cg.NONE || !is_thin_ptr(g, res) || !is_thin_ptr(g, src.id) { return Option.None; }
+    if op == tk.IR_T_KW_CAST { return if a.n == 1 then Option.Some(0u64) else Option.None; }
+    if a.n != 2 { return Option.None; }
+    if op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ELEM { return Option.None; }
+    let mut k: u64 = 0;
+    match g.int_const(g.opnd(a.lo + 1)) {
+        Option.Some(c) => {
+            if c.hi != 0 || c.lo >= MAX_LINK_OFF { return Option.None; }
+            k = c.lo;
+        }
+        Option.None => { return Option.None; }
+    }
+    let mut off: u64 = 0;
+    if op == tk.IR_T_ADDR_DOT_FIELD {
+        let (ok_p, inner) = abi.pointee(g.m, g.val_tid(src.id));
+        if !ok_p { return Option.None; }
+        let (ok_f, foff, _) = abi.field(&g.cx.layouts, inner, k as usize);
+        if !ok_f { return Option.None; }
+        off = foff;
+    } else {
+        match elem_stride(g, q) {
+            Option.Some(s) => {
+                if s >= MAX_LINK_OFF { return Option.None; }
+                off = k * s;
+            }
+            Option.None => { return Option.None; }
+        }
+    }
+    if off >= MAX_LINK_OFF { return Option.None; }
+    return Option.Some(off);
+}
+
+fn offset_fits(g: &cg.Cg, c: u32, off: u64, low: u64) -> bool {
+    return match mem_target(g, c) {
+        Option.Some((t, scale)) => match t {
+            abi.Ty.Sc(s) => !s.is_half() && (low & ((1u64 << (scale as u64)) - 1)) == 0 && (off >> (scale as u64)) < 4096,
+            _ => false,
+        },
+        Option.None => false,
+    };
+}
+
+fn addr_last(g: &cg.Cg, p: u32) -> Option<u32> {
+    let mut vals: [u32; 8] = [cg.NONE; 8];
+    let mut offs: [u64; 8] = [0; 8];
+    let mut lows: [u64; 8] = [0; 8];
+    match addr_link(g, p) {
+        Option.Some(o) => {
+            offs[0] = o;
+            lows[0] = o;
+        }
+        Option.None => { return Option.None; }
+    }
+    let mut last = p;
+    match local_last_read(g, p) {
+        Option.Some(la) => { last = la; }
+        Option.None => { return Option.None; }
+    }
+    vals[0] = g.ins_res(p);
+    let mut n: usize = 1;
+    let mut k = p + 1;
+    while k <= last {
+        let mut hit = n;
+        for t in 0..n {
+            if inst_reads_val(g, k, vals[t]) {
+                if hit != n || !reads_as_pointer_only(g, k, vals[t]) { return Option.None; }
+                hit = t;
+            }
+        }
+        if hit != n {
+            if is_mem_access(g.op(k)) {
+                if !offset_fits(g, k, offs[hit], lows[hit]) { return Option.None; }
+            } else {
+                let mut own: u64 = 0;
+                match addr_link(g, k) {
+                    Option.Some(o) => { own = o; }
+                    Option.None => { return Option.None; }
+                }
+                match local_last_read(g, k) {
+                    Option.Some(la) => {
+                        if la > last { last = la; }
+                    }
+                    Option.None => { return Option.None; }
+                }
+                if n >= 8 || last - p > FUSE_WINDOW { return Option.None; }
+                vals[n] = g.ins_res(k);
+                offs[n] = offs[hit] + own;
+                lows[n] = lows[hit] | own;
+                n = n + 1;
+            }
+        }
+        if k < last && is_clobber(g, k) { return Option.None; }
+        k = k + 1;
+    }
+    return Option.Some(last);
+}
+
+fn elem_last(g: &cg.Cg, p: u32) -> Option<u32> {
+    if g.op(p) != tk.IR_T_ADDR_DOT_ELEM { return Option.None; }
+    let mut last = p;
+    match local_last_read(g, p) {
+        Option.Some(la) => { last = la; }
+        Option.None => { return Option.None; }
+    }
+    let base = g.opnd(g.args(p).lo);
+    if base.kind != model.O_VALUE { return Option.None; }
+    let in_mem = match g.vkind(base.id) {
+        analysis.Vk.Mem(_) => true,
+        _ => false,
+    };
+    if in_mem { return Option.None; }
+    let vp = g.ins_res(p);
+    let mut k = p + 1;
+    while k <= last {
+        if inst_reads_val(g, k, vp) {
+            if !reads_as_pointer_only(g, k, vp) { return Option.None; }
+            match mem_target(g, k) {
+                Option.Some((_, scale)) => {
+                    if elem_fusion(g, p, scale).is_none() { return Option.None; }
+                }
+                Option.None => { return Option.None; }
+            }
+        }
+        if k < last && is_clobber(g, k) { return Option.None; }
+        k = k + 1;
+    }
+    return Option.Some(last);
+}
+
+fn shared_last(g: &cg.Cg, p: u32) -> Option<u32> {
+    return match addr_last(g, p) {
+        Option.Some(c) => Option.Some(c),
+        Option.None => elem_last(g, p),
+    };
+}
+
+fn match_addr_off(g: &cg.Cg, c: u32) -> Option<Fusion> {
+    let mut at = g.opnd(g.args(c).lo);
+    let mut base = at;
+    let mut root = cg.NONE;
+    let mut sum: u64 = 0;
+    let mut off: u64 = 0;
+    loop {
+        let mut q = cg.NONE;
+        match def_in_block(g, at) {
+            Option.Some(d) => { q = d; }
+            Option.None => { break; }
+        }
+        if addr_last(g, q).is_none() { break; }
+        match addr_link(g, q) {
+            Option.Some(o) => { sum = sum + o; }
+            Option.None => { break; }
+        }
+        at = g.opnd(g.args(q).lo);
+        if g.op(q) != tk.IR_T_KW_CAST {
+            root = q;
+            base = at;
+            off = sum;
+        }
+    }
+    if root == cg.NONE { return Option.None; }
+    return Option.Some(Fusion.MemIdx.{ base: base, idx: base, stride: 0, is_off: true, off: off as% i64, scaled: false, p: root });
+}
+
+fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
+    if !is_mem_access(g.op(c)) || g.args(c).n == 0 { return Option.None; }
+    match match_addr_off(g, c) {
+        Option.Some(m) => { return Option.Some(m); }
+        Option.None => {}
+    }
+    let mut p: u32 = 0;
+    match def_in_block(g, g.opnd(g.args(c).lo)) {
+        Option.Some(q) => { p = q; }
+        Option.None => { return Option.None; }
+    }
+    if g.op(p) != tk.IR_T_ADDR_DOT_ELEM { return Option.None; }
+    if !can_consume(g, p, c) && elem_last(g, p).is_none() { return Option.None; }
+    return match mem_target(g, c) {
+        Option.Some((_, scale)) => elem_fusion(g, p, scale),
+        Option.None => Option.None,
+    };
+}
+
+fn skip_linked_casts(g: &mut cg.Cg, p: u32, last: u32) {
+    let ins_lo = blocks.body(g.m, g.f as usize).ilo;
+    let mut k = p + 1;
+    while k < last {
+        if g.op(k) == tk.IR_T_KW_CAST && g.args(k).n == 1 {
+            match def_in_block(g, g.opnd(g.args(k).lo)) {
+                Option.Some(d) => {
+                    if d == p || (d > p && d < k && g.op(d) == tk.IR_T_KW_CAST && g.an.is_fused_skip(d)) {
+                        let idx = (k as usize) - ins_lo;
+                        if idx < g.an.fused_skip.len() { g.an.fused_skip.as_mut_slice()[idx] = true; }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        k = k + 1;
+    }
+}
+
 fn match_outer_consumer(g: &cg.Cg, c: u32) -> Option<Fusion> {
     let op = g.op(c);
     if !is_outer_consumer_op(op) { return Option.None; }
@@ -2311,7 +2742,11 @@ fn match_outer_consumer(g: &cg.Cg, c: u32) -> Option<Fusion> {
     if op == tk.IR_T_KW_AND {
         match match_bitfield_and(g, c) {
             Option.Some(m) => { return Option.Some(m); }
-            Option.None => { return match_shifted_logic(g, c); }
+            Option.None => {}
+        }
+        match match_shifted_logic(g, c) {
+            Option.Some(m) => { return Option.Some(m); }
+            Option.None => { return match_and_not(g, c); }
         }
     }
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_KW_ADD {
@@ -2407,8 +2842,106 @@ fn try_match_consumer(g: &cg.Cg, c: u32) -> Option<Fusion> {
     return match_outer_consumer(g, c);
 }
 
+fn zero_test_of(g: &cg.Cg, j: u32) -> Option<cg.Opnd> {
+    let op = g.op(j);
+    if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE { return Option.None; }
+    let args = g.args(j);
+    if args.n != 2 { return Option.None; }
+    let a0 = g.opnd(args.lo);
+    let a1 = g.opnd(args.lo + 1);
+    let v = if g.int_const(a0).is_some() then a1 else a0;
+    let k = if g.int_const(a0).is_some() then a0 else a1;
+    if v.kind != model.O_VALUE { return Option.None; }
+    match g.int_const(k) {
+        Option.Some(c) => { return if c.hi == 0 && c.lo == 0 then Option.Some(v) else Option.None; }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn flags_read_next(g: &cg.Cg, blk: u32, ih: u32, j: u32) -> bool {
+    if !g.an.is_fused_skip(j) { return false; }
+    if g.fused_of(blk as usize) == j { return j + 1 == ih; }
+    let vj = g.ins_res(j);
+    if vj == cg.NONE || j + 1 >= ih || g.op(j + 1) != tk.IR_T_KW_SELECT { return false; }
+    let vi = vj as usize;
+    if vi >= g.an.uses.len() || g.an.uses.as_slice()[vi] != 1 { return false; }
+    let sa = g.args(j + 1);
+    if sa.n != 3 { return false; }
+    return g.opnd(sa.lo).eq(cg.Opnd.{ kind: model.O_VALUE, id: vj });
+}
+
+fn tst_consumer(g: &cg.Cg, p: u32) -> Option<u32> {
+    if !g.rel || g.an.uses.is_empty() || g.op(p) != tk.IR_T_KW_AND { return Option.None; }
+    let (ok, blk, il, ih) = cur_block_span(g);
+    if !ok || p < il || p >= ih { return Option.None; }
+    let vp = g.ins_res(p);
+    if vp == cg.NONE || int_sc_of(g, g.ins_ty(p)).is_none() { return Option.None; }
+    let vi = vp as usize;
+    if vi >= g.an.uses.len() || g.an.uses.as_slice()[vi] != 1 { return Option.None; }
+    if vi >= g.an.end.len() || g.an.end.as_slice()[vi] != g.cur || g.owned(vp).is_some() { return Option.None; }
+    let args = g.args(p);
+    if args.n != 2 { return Option.None; }
+    let a0 = g.opnd(args.lo);
+    let a1 = g.opnd(args.lo + 1);
+    if !is_gpr_or_int_const(g, a0) || !is_gpr_or_int_const(g, a1) || (!is_gpr_val(g, a0) && !is_gpr_val(g, a1)) { return Option.None; }
+    let lim = if ih - p > FUSE_WINDOW + 1 then p + FUSE_WINDOW + 1 else ih;
+    let mut j = p + 1;
+    while j < lim && !inst_reads_val(g, j, vp) {
+        if is_clobber(g, j) { return Option.None; }
+        j = j + 1;
+    }
+    if j >= lim || !flags_read_next(g, blk, ih, j) { return Option.None; }
+    match zero_test_of(g, j) {
+        Option.Some(v) => { if v.id != vp { return Option.None; } }
+        Option.None => { return Option.None; }
+    }
+    if match_outer_consumer(g, p).is_some() { return Option.None; }
+    return Option.Some(j);
+}
+
+fn tst_operands(g: &cg.Cg, j: u32, v: cg.Opnd) -> Option<(cg.Opnd, cg.Opnd)> {
+    if !g.rel { return Option.None; }
+    match def_in_block(g, v) {
+        Option.Some(p) => {
+            match tst_consumer(g, p) {
+                Option.Some(c) => { if c != j { return Option.None; } }
+                Option.None => { return Option.None; }
+            }
+            let args = g.args(p);
+            let a0 = g.opnd(args.lo);
+            let a1 = g.opnd(args.lo + 1);
+            return if is_gpr_val(g, a0) then Option.Some((a0, a1)) else Option.Some((a1, a0));
+        }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn bits_consumer(g: &cg.Cg, p: u32) -> Option<u32> {
+    if g.op(p) == tk.IR_T_KW_AND { return tst_consumer(g, p); }
+    if !g.rel || g.an.uses.is_empty() { return Option.None; }
+    let (ok, blk, _, ih) = cur_block_span(g);
+    let vp = g.ins_res(p);
+    if !ok || p >= ih || vp == cg.NONE { return Option.None; }
+    let lim = if ih - p > FUSE_WINDOW + 1 then p + FUSE_WINDOW + 1 else ih;
+    let mut c = p + 1;
+    while c < lim && !inst_reads_val(g, c, vp) { c = c + 1; }
+    if c >= lim || g.fused_of(blk as usize) == c { return Option.None; }
+    return match match_outer_consumer(g, c) {
+        Option.Some(m) => if fusion_uses_producer(m, p) then Option.Some(c) else Option.None,
+        Option.None => Option.None,
+    };
+}
+
 fn fused_consumer(g: &cg.Cg, p: u32) -> Option<u32> {
+    if is_deferrable_bits(g.op(p)) { return bits_consumer(g, p); }
     if !g.rel || g.an.uses.is_empty() || !is_deferrable_op(g.op(p)) { return Option.None; }
+    if g.op(p) == tk.IR_T_ADDR_DOT_FIELD { return addr_last(g, p); }
+    if g.op(p) == tk.IR_T_ADDR_DOT_ELEM {
+        match shared_last(g, p) {
+            Option.Some(c) => { return Option.Some(c); }
+            Option.None => {}
+        }
+    }
     let (ok, blk, il, ih) = cur_block_span(g);
     if !ok || p < il || p >= ih { return Option.None; }
     let vp = g.ins_res(p);
@@ -2535,7 +3068,7 @@ fn has_use_after_consumer(g: &cg.Cg, c: u32, v: u32) -> bool {
     let q_lo = if c - il > FUSE_WINDOW then c - FUSE_WINDOW else il;
     let mut q = q_lo;
     while q < c {
-        if is_deferrable_op(g.op(q)) && inst_reads_val(g, q, v) {
+        if (is_deferrable_op(g.op(q)) || is_deferrable_bits(g.op(q))) && inst_reads_val(g, q, v) {
             match fused_consumer(g, q) {
                 Option.Some(c2) => {
                     if c2 > c { return true; }
@@ -2607,6 +3140,15 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
             release_deferred_opnd(g, i, x, 1u8);
             return Result.Ok(());
         }
+        Fusion.AndNot.{ other, x, p: _ } => {
+            let v = res_of(g, i)?;
+            let r_other = g.use_g(other)?;
+            let rx = g.use_g(x)?;
+            let rd = g.def_g(v)?;
+            cg.ck(g.a.logic_reg(inst.Logic.Bic, cg.X, rd, r_other, rx, inst.Shift.Lsl, 0))?;
+            release_deferred_opnd(g, i, x, 1u8);
+            return Result.Ok(());
+        }
         Fusion.ShiftedAddSub.{ other, x, sh, amt, p: _, s } => {
             let v = res_of(g, i)?;
             let r_other = g.use_g(other)?;
@@ -2619,7 +3161,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                 let w = if bits == 32 then cg.W else cg.X;
                 let aop = if is_add then inst.AddSub.Add else inst.AddSub.Sub;
                 cg.ck(g.a.addsub_reg(aop, w, rd, r_other, rx, sh, amt))?;
-                if !(bits == 32 && !s.signed()) { cast.norm(g, rd, s)?; }
+                norm_alu(g, i, rd, s)?;
             } else {
                 let flags = bits >= 32;
                 let ww = if flags then (if bits == 32 then cg.W else cg.X) else cg.X;
@@ -2650,12 +3192,12 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
             } else {
                 cg.ck(g.a.madd(w, rd, r_n, r_m, r_ra))?;
             }
-            if !(bits == 32 && !s.signed()) { cast.norm(g, rd, s)?; }
+            norm_alu(g, i, rd, s)?;
             release_deferred_opnd(g, i, rn, 1u8);
             release_deferred_opnd(g, i, rm, 1u8);
             return Result.Ok(());
         }
-        Fusion.MemIdx.{ base, idx, stride: _, is_off, off, scaled, p: _ } => {
+        Fusion.MemIdx.{ base, idx, stride: _, is_off, off, scaled, p } => {
             let is_load = op == tk.IR_T_KW_LOAD;
             let mut mem_tid = cg.NONE;
             if is_load {
@@ -2800,8 +3342,12 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                     _ => { return Result.Err(cg.bad("indexed store type")); }
                 }
             }
-            if !is_mem_base { release_deferred_opnd(g, i, base, 1u8); }
-            if !is_off { release_deferred_opnd(g, i, idx, 1u8); }
+            let done = match shared_last(g, p) {
+                Option.Some(last) => last == i,
+                Option.None => true,
+            };
+            if done && !is_mem_base { release_deferred_opnd(g, i, base, 1u8); }
+            if done && !is_off { release_deferred_opnd(g, i, idx, 1u8); }
             return Result.Ok(());
         }
     }
@@ -2811,6 +3357,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     match fused_consumer(g, i) {
         Option.Some(c) => {
             defer_opnd_last_uses(g, i, c);
+            skip_linked_casts(g, i, c);
             return Result.Ok(());
         }
         Option.None => {}
@@ -2834,18 +3381,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP {
         let s = sc_of(g, ty)?;
         let v = res_of(g, i)?;
-        let ra = g.use_g(g.arg(args, 0)?)?;
-        let rb = g.use_g(g.arg(args, 1)?)?;
-        let rd = g.def_g(v)?;
-        let w = if s.bits() == 32 then cg.W else cg.X;
-        if op == tk.IR_T_ADD_DOT_WRAP {
-            cg.ck(g.a.add(w, rd, ra, rb))?;
-        } else if op == tk.IR_T_SUB_DOT_WRAP {
-            cg.ck(g.a.sub(w, rd, ra, rb))?;
-        } else {
-            cg.ck(g.a.mul(w, rd, ra, rb))?;
-        }
-        return cast.norm(g, rd, s);
+        let a = g.arg(args, 0)?;
+        let b = g.arg(args, 1)?;
+        return wrap_bin(g, i, op, s, a, b, v);
     }
     if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT {
         let s = sc_of(g, ty)?;
@@ -2859,7 +3397,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let v = res_of(g, i)?;
         let a0 = g.arg(args, 0)?;
         let a1 = g.arg(args, 1)?;
-        return shift(g, op, s, a0, a1, v, site);
+        return shift(g, i, op, s, a0, a1, v, site);
     }
     if op == tk.IR_T_KW_NEG {
         let s = sc_of(g, ty)?;
@@ -2934,9 +3472,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             _ => false,
         };
         if is_bool { return cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, rd, ra, 1)); }
-        cg.ck(g.a.mvn(cg.X, rd, ra))?;
-        if !s.signed() { cast.norm(g, rd, s)?; }
-        return Result.Ok(());
+        if s.signed() { return cg.ck(g.a.mvn(cg.X, rd, ra)); }
+        cg.ck(g.a.mvn(if s.bits() == 32 then cg.W else cg.X, rd, ra))?;
+        return norm_alu(g, i, rd, s);
     }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
         let s = sc_of(g, ty)?;
@@ -3147,6 +3685,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             off = foff;
         }
         let rp = g.use_g(ptr_opnd)?;
+        if off == 0 && g.take_over_g(i, 0, v) { return Result.Ok(()); }
         let rd = g.def_g(v)?;
         return g.add_imm(rd, rp, off as% i64);
     }

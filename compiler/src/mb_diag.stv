@@ -25,6 +25,8 @@ import text;
 
 const NONE: u32 = idx.NONE;
 
+const EXIT_ENDS: usize = 64;
+
 fn push_prefix_idx(out: &mut vec.Vec<u8>, prefix: &[u8], i: u32) {
     out.extend_from_slice(prefix);
     text.push_u32(out, i);
@@ -804,13 +806,14 @@ impl mb.Builder {
         let mut i = self.os_node.len();
         let f = if first < i then first else i;
         let mut s = self.sc_lo.len();
+        let many = s > scopes && self.sc_local.len() - self.sc_lo.as_slice()[scopes] as usize > EXIT_ENDS;
         while s > scopes {
             s = s - 1;
             while i > f && self.os_depth.as_slice()[i - 1] as usize > s {
                 i = i - 1;
                 self.exit_stmt_span(x, m, i, point, at, usa, usb);
             }
-            self.exit_scope_span(x, m, s, !frame || i > f, point, at, usa, usb);
+            self.exit_scope_span(x, m, s, !frame || i > f, many, point, at, usa, usb);
         }
         while i > f {
             i = i - 1;
@@ -831,15 +834,30 @@ impl mb.Builder {
         self.end_temps_span(x, m, d0, d1, m0, m1, true, point, at, sa, sb);
     }
 
-    fn exit_scope_span(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize, dead: bool, point: u8, at: u32, sa: u32, sb: u32) {
+    fn exit_scope_span(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize, dead: bool, many: bool, point: u8, at: u32, sa: u32, sb: u32) {
         self.exit_joins_span(m, s, sa, sb);
         let lo = self.sc_lo.as_slice()[s] as usize;
         let hi = if s + 1 < self.sc_lo.len() then self.sc_lo.as_slice()[s + 1] as usize else self.sc_local.len();
+        let n = self.cycles.len();
+        let skip = many && dead && (n == 0 || s >= self.cycles.as_slice()[n - 1] as usize);
         let mut i = hi;
         while i > lo {
             i = i - 1;
-            self.end_local_span(x, m, self.sc_local.as_slice()[i], dead, point, at, sa, sb);
+            let l = self.sc_local.as_slice()[i];
+            if skip && self.silent_end(x, m, l) { continue; }
+            self.end_local_span(x, m, l, dead, point, at, sa, sb);
         }
+    }
+
+    fn silent_end(&mut self, x: &mb.In, m: &mir.Mir, l: u32) -> bool {
+        if self.lent.as_slice()[l as usize] { return false; }
+        let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
+        if m.l_role.as_slice()[row] != mir.R_BIND || m.l_flags.as_slice()[row] & (mir.LF_UNINIT | mir.LF_GUARD) != 0 { return false; }
+        let ty = m.l_ty.as_slice()[row];
+        if !mb_core.is_ty(ty) { return false; }
+        let b = self.bits(x, ty);
+        if b & (bkinds.B_KNOWN | bkinds.B_COPY) != bkinds.B_KNOWN | bkinds.B_COPY { return false; }
+        return b & (bkinds.B_DROP | bkinds.B_REF | bkinds.B_FN | bkinds.B_DEEP | bkinds.B_MUST_CONSUME) == 0;
     }
 
     // Whether `local` + `(plo, pn)` reaches its value through `&` or is a guard binding.

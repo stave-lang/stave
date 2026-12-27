@@ -926,6 +926,14 @@ pub fn option_write(g: &mut cg.Cg, v: u32, t: u32, some: u32, ok: asm.Reg, p: Pa
     return g.st(cg.mem_size(ps.msize_code()), tag, cg.SP, h + off);
 }
 
+fn is_word(s: abi.Sc) -> bool {
+    return match s {
+        abi.Sc.Ptr => true,
+        abi.Sc.Int.{ bits, signed: _ } => bits == 64,
+        _ => false,
+    };
+}
+
 pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let kind = vtypes.cast_kind(g.op(i));
     if kind == 255 { return Result.Err(cg.bad("not a cast op")); }
@@ -998,6 +1006,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         return Result.Err(cg.bad("cast operand"));
     }
     let src = if src_sc.is_fp() then Payload.F(g.use_f(x, src_sc)?, src_sc.fp()) else Payload.G(g.use_g(x)?);
+    if kind == vtypes.C_WRAP && is_word(src_sc) && is_word(to) && g.take_over_g(i, 0, v) { return Result.Ok(()); }
     if !has_opt {
         let dst = if to.is_fp() then Payload.F(g.def_f(v)?, to.fp()) else Payload.G(g.def_g(v)?);
         let _ = cast_core(g, kind, src_sc, to, src, dst)?;

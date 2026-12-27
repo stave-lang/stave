@@ -1,0 +1,155 @@
+import asm;
+import func;
+import std.debug;
+import std.string;
+import std.vec;
+import test_release;
+
+fn code_of(sig: &str, params: &str, body: &[&str]) -> vec.Vec<u8> {
+    let head = f"fn @0 t.f({sig}) -> t1 \{";
+    let blk = f"b0({params}):";
+    let types = ["type t0 bool", "type t1 int u 32", "type t2 int s 32", "type t3 int u 64", "type t4 int s 64", "type t5 int u 16", "type t6 int u 8", "site 0 \"a.stv\" 1 1 t.f"];
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &types);
+    test_release.add_lines(&mut text, &[head.as_str(), blk.as_str()]);
+    test_release.add_lines(&mut text, body);
+    test_release.add_lines(&mut text, &["}"]);
+    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", &[text.as_str()]);
+    let func.Compiled.{ code: asm.FuncCode.{ code, relocs: _, lines: _ }, stack: _ } = test_release.compile_rel(&ld.m, true, 0);
+    return code;
+}
+
+fn one(body: &[&str]) -> vec.Vec<u8> {
+    return code_of("t1", "%0: t1", body);
+}
+
+fn shifts_by(code: &[u8], ext: u8, k: u8) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() - 2 {
+        if code[i] == 0xc1 && code[i + 1] >> 3 == 0x18 + ext && code[i + 2] == k { n = n + 1; }
+    }
+    return n;
+}
+
+fn rors(code: &[u8], k: u8) -> usize {
+    return shifts_by(code, 1, k);
+}
+
+fn halves(code: &[u8], shl: u8, shr: u8) -> bool {
+    return shifts_by(code, 4, shl) == 1 && shifts_by(code, 5, shr) + shifts_by(code, 7, shr) == 1;
+}
+
+fn renorms(code: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 1..code.len() - 1 {
+        let b = code[i + 1];
+        if b < 0xc0 || (b >> 3) & 7 != b & 7 { continue; }
+        let p = code[i - 1];
+        let rex = p & 0xf0 == 0x40;
+        if rex && (p >> 2) & 1 != p & 1 { continue; }
+        if code[i] == 0x63 && rex { n = n + 1; }
+        if (code[i] == 0x89 || code[i] == 0x8b) && !(rex && p & 8 != 0) { n = n + 1; }
+    }
+    return n;
+}
+
+test fn halves_of_a_u32_rotation_are_one_ror() {
+    for body in &[["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 25", "  %3 = or t1 %1 %2"], ["  %1 = shl t1 %0 25", "  %2 = shr t1 %0 7", "  %3 = or t1 %1 %2"], ["  %1 = shr.wrap t1 %0 7", "  %2 = shl.wrap t1 %0 25", "  %3 = or t1 %2 %1"]] {
+        let c = one(&[body[0], body[1], body[2], "  ret %3"]);
+        let s = c.as_slice();
+        debug.assert(rors(s, 7) == 1 && shifts_by(s, 4, 25) == 0 && shifts_by(s, 5, 7) == 0, body[0]);
+        debug.assert(renorms(s) == 0, "ror r32 extends its own result");
+    }
+    let a = one(&["  %1 = shr t1 %0 31", "  %2 = shl t1 %0 1", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(a.as_slice(), 31) == 1, "the largest right amount");
+    let b = one(&["  %1 = shr t1 %0 1", "  %2 = shl t1 %0 31", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(b.as_slice(), 1) == 1, "the smallest right amount");
+}
+
+test fn a_rotated_operand_read_later_stays_whole() {
+    let c = one(&["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 25", "  %3 = or t1 %1 %2", "  %4 = shr t1 %0 18", "  %5 = shl t1 %0 14", "  %6 = or t1 %4 %5", "  %7 = xor t1 %3 %6", "  %8 = shr t1 %0 3", "  %9 = xor t1 %7 %8", "  ret %9"]);
+    let s = c.as_slice();
+    debug.assert(rors(s, 7) == 1 && rors(s, 18) == 1 && shifts_by(s, 5, 3) == 1, "two rotates and one shift of one value");
+    debug.assert(shifts_by(s, 4, 25) == 0 && shifts_by(s, 4, 14) == 0, "no left half is left");
+}
+
+test fn other_pairs_of_shifts_stay() {
+    let a = one(&["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 24", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(a.as_slice(), 7) == 0 && halves(a.as_slice(), 24, 7), "amounts that do not add up to 32");
+    let b = one(&["  %1 = shr.wrap t1 %0 7", "  %2 = shl.wrap t1 %0 57", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(b.as_slice(), 7) == 0 && halves(b.as_slice(), 25, 7), "an amount above 31");
+    let c = code_of("t1, t1", "%0: t1, %1: t1", &["  %2 = shr t1 %0 7", "  %3 = shl t1 %1 25", "  %4 = or t1 %2 %3", "  ret %4"]);
+    debug.assert(rors(c.as_slice(), 7) == 0 && halves(c.as_slice(), 25, 7), "halves of two values");
+    let d = one(&["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 25", "  %3 = xor t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(d.as_slice(), 7) == 0 && halves(d.as_slice(), 25, 7), "halves joined by another operation");
+    let e = one(&["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 25", "  %3 = or t1 %1 %2", "  %4 = xor t1 %3 %1", "  ret %4"]);
+    debug.assert(rors(e.as_slice(), 7) == 0 && halves(e.as_slice(), 25, 7), "a half read twice");
+    let f = one(&["  %1 = shr t1 %0 16", "  %2 = shr t1 %0 16", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(f.as_slice(), 16) == 0 && shifts_by(f.as_slice(), 5, 16) == 2, "two right halves");
+    let g = one(&["  %1 = shr.wrap t1 %0 0", "  %2 = shl.wrap t1 %0 32", "  %3 = or t1 %1 %2", "  ret %3"]);
+    debug.assert(rors(g.as_slice(), 0) == 0 && rors(g.as_slice(), 32) == 0, "amounts 0 and 32");
+}
+
+test fn halves_far_from_their_or_or_across_a_call_stay() {
+    let a = one(&["  %1 = shr t1 %0 7", "  %2 = add.wrap t1 %0 3", "  %3 = shl t1 %0 25", "  %4 = add.wrap t1 %2 %2", "  %5 = or t1 %1 %3", "  %6 = xor t1 %5 %4", "  ret %6"]);
+    debug.assert(rors(a.as_slice(), 7) == 1, "an `or` in the fourth row after the first half");
+    let b = one(&["  %1 = shr t1 %0 7", "  %2 = add.wrap t1 %0 3", "  %3 = shl t1 %0 25", "  %4 = add.wrap t1 %2 %2", "  %5 = xor t1 %4 %0", "  %6 = or t1 %1 %3", "  %7 = xor t1 %5 %6", "  ret %7"]);
+    debug.assert(rors(b.as_slice(), 7) == 0 && halves(b.as_slice(), 25, 7), "an `or` in the fifth row");
+    let c = one(&["  %1 = shr t1 %0 7", "  %2 = shl t1 %0 25", "  %3 = call t1 @0 %0", "  %4 = or t1 %1 %2", "  %5 = xor t1 %3 %4", "  ret %5"]);
+    debug.assert(rors(c.as_slice(), 7) == 0 && halves(c.as_slice(), 25, 7), "a call between the halves and the `or`");
+}
+
+test fn halves_of_other_types_stay() {
+    let a = code_of("t2", "%0: t2", &["  %1 = shr t2 %0 7", "  %2 = shl t2 %0 25", "  %3 = or t2 %1 %2", "  %4 = cast.wrap t1 %3", "  ret %4"]);
+    debug.assert(rors(a.as_slice(), 7) == 0 && halves(a.as_slice(), 25, 7), "the right half of an i32 copies its sign");
+    let b = code_of("t3", "%0: t3", &["  %1 = shr t3 %0 7", "  %2 = shl t3 %0 25", "  %3 = or t3 %1 %2", "  %4 = cast.wrap t1 %3", "  ret %4"]);
+    debug.assert(rors(b.as_slice(), 7) == 0 && halves(b.as_slice(), 25, 7), "a u64 is not rotated at 32 bits");
+    let c = code_of("t5", "%0: t5", &["  %1 = shr t5 %0 7", "  %2 = shl t5 %0 9", "  %3 = or t5 %1 %2", "  %4 = cast t1 %3", "  ret %4"]);
+    debug.assert(rors(c.as_slice(), 7) == 0 && halves(c.as_slice(), 9, 7), "a u16");
+}
+
+test fn amounts_of_wrapping_shifts_are_masked_where_the_shift_does_not() {
+    let and31: [u8; 3] = [0x83, 0xe1, 31];
+    let a = code_of("t1, t1", "%0: t1, %1: t1", &["  %2 = shr.wrap t1 %0 %1", "  ret %2"]);
+    debug.assert(test_release.count_subslice(a.as_slice(), &and31) == 0 && renorms(a.as_slice()) == 0, "shr r32, cl masks a u32 amount itself");
+    let b = code_of("t2, t2", "%0: t2, %1: t2", &["  %2 = shr.wrap t2 %0 %1", "  %3 = cast.wrap t1 %2", "  ret %3"]);
+    debug.assert(test_release.count_subslice(b.as_slice(), &and31) == 1, "sar r64, cl of an i32 needs its amount masked");
+    let c = code_of("t5, t5", "%0: t5, %1: t5", &["  %2 = shr.wrap t5 %0 %1", "  %3 = cast t1 %2", "  ret %3"]);
+    debug.assert(test_release.count_subslice(c.as_slice(), &[0x83u8, 0xe1, 15]) == 1, "a u16 amount is masked by 15");
+    let d = code_of("t1, t1", "%0: t1, %1: t1", &["  %2 = shr t1 %0 %1 !0", "  ret %2"]);
+    debug.assert(test_release.count_subslice(d.as_slice(), &[0x83u8, 0xf9, 32]) == 1, "a checked amount is compared with 32");
+    let e = code_of("t3, t3", "%0: t3, %1: t3", &["  %2 = shl t3 %0 %1 !0", "  %3 = cast.wrap t1 %2", "  ret %3"]);
+    debug.assert(test_release.count_subslice(e.as_slice(), &[0x83u8, 0xf9, 64]) == 1, "a checked u64 amount is compared with 64");
+}
+
+test fn a_value_that_fits_is_not_extended_again() {
+    for body in &["and t3 %0 15", "and t3 %0 2147483648", "and t3 %0 4294967295", "shr t3 %0 32", "shr.wrap t3 %0 40"] {
+        let line = f"  %1 = {body}";
+        let c = code_of("t3", "%0: t3", &[line.as_str(), "  %2 = cast.wrap t1 %1", "  ret %2"]);
+        debug.assert(renorms(c.as_slice()) == 0, line.as_str());
+    }
+    let h = code_of("t3", "%0: t3", &["  %1 = and t3 %0 2147483648", "  %2 = cast.wrap t1 %1", "  ret %2"]);
+    debug.assert(test_release.count_subslice(h.as_slice(), &[0xe7u8, 0, 0, 0, 0x80]) == 0 && test_release.count_subslice(h.as_slice(), &[0xe0u8, 0, 0, 0, 0x80]) == 0, "bit 31 alone is no sign-extended immediate");
+    let s = code_of("t3", "%0: t3", &["  %1 = and t3 %0 2147483647", "  %2 = cast.wrap t2 %1", "  %3 = cast t4 %2", "  %4 = shr t4 %3 5", "  %5 = cast.wrap t1 %4", "  ret %5"]);
+    debug.assert(test_release.count_subslice(s.as_slice(), &[0x48u8, 0x63]) == 0, "31 bits are an i32 already");
+}
+
+test fn a_value_that_may_not_fit_is_extended() {
+    for body in &["and t3 %0 8589934591", "shr t3 %0 31", "bswap t3 %0", "not t3 %0", "add.wrap t3 %0 %0"] {
+        let line = f"  %1 = {body}";
+        let c = code_of("t3", "%0: t3", &[line.as_str(), "  %2 = cast.wrap t1 %1", "  ret %2"]);
+        debug.assert(renorms(c.as_slice()) == 1, line.as_str());
+    }
+    for body in &["and t4 %0 -16", "shr t4 %0 40"] {
+        let line = f"  %1 = {body}";
+        let c = code_of("t4", "%0: t4", &[line.as_str(), "  %2 = cast.wrap t1 %1", "  ret %2"]);
+        debug.assert(renorms(c.as_slice()) == 1, line.as_str());
+    }
+    let i = code_of("t3", "%0: t3", &["  %1 = and t3 %0 4294967295", "  %2 = cast.wrap t2 %1", "  %3 = cast t4 %2", "  %4 = shr t4 %3 5", "  %5 = cast.wrap t1 %4", "  ret %5"]);
+    debug.assert(test_release.count_subslice(i.as_slice(), &[0x48u8, 0x63]) == 1, "bit 31 is the sign of an i32");
+}
+
+test fn not_of_an_i32_keeps_its_sign_bits() {
+    let a = code_of("t2", "%0: t2", &["  %1 = not t2 %0", "  %2 = cast t4 %1", "  %3 = shr t4 %2 1", "  %4 = cast.wrap t1 %3", "  ret %4"]);
+    debug.assert(test_release.count_subslice(a.as_slice(), &[0x48u8, 0xf7]) == 1, "not r64 of an i32");
+}

@@ -18,6 +18,8 @@ import std.vec;
 import vex;
 import vex_ops;
 
+const SPLAT_ARM_WINDOW: u32 = 64;
+
 pub fn vec_cast_kind(op: u16) -> Result<u8, cg.Fault> {
     let k = vtypes.vec_cast_kind(op);
     if k == 255 { return Result.Err(cg.bad("not a vec.cast op")); }
@@ -424,6 +426,7 @@ impl cg.Cg {
     // the vector's register, read before the half's register is allocated (`split_half`), and
     // the pair is never made.
     pub fn fold_split(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        if self.op(i) == tk.IR_T_VEC_DOT_SPLAT { return Result.Ok(self.fold_splat_arm(i, ih)); }
         if self.op(i) != tk.IR_T_VEC_DOT_SPLIT || self.fx.v4 { return Result.Ok(false); }
         let p = self.ins_res(i);
         if p == cg.NONE || (p as usize) >= self.uses.len() || (p as usize) >= self.folded.len() { return Result.Ok(false); }
@@ -451,6 +454,28 @@ impl cg.Cg {
         self.extend_use(src, self.pos + (last - i));
         self.folded[p as usize] = i;
         return Result.Ok(true);
+    }
+
+    fn fold_splat_arm(&mut self, i: u32, ih: u32) -> bool {
+        let v = self.ins_res(i);
+        if self.fx.v4 || v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return false; }
+        let c = self.args(i);
+        if c.n != 1 { return false; }
+        let (kind, bits) = self.konst(self.opnd(c.lo));
+        if kind == 255 { return false; }
+        let end = if ih - i > SPLAT_ARM_WINDOW then i + SPLAT_ARM_WINDOW else ih;
+        for k in i + 1..end {
+            let a = self.args(k);
+            for j in 0..a.n {
+                let o = self.opnd(a.lo + j);
+                if o.kind != model.O_VALUE || o.id != v { continue; }
+                if self.op(k) != tk.IR_T_MASK_DOT_SELECT || a.n != 3 || j == 0 { return false; }
+                if bits != 0 && !self.zero_splat(self.opnd(a.lo + 3 - j)) { return false; }
+                self.folded[v as usize] = i;
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether pair value e is a `vec.split` that `fold_split` left to its `get`s.
@@ -858,6 +883,70 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    fn byte_splat(&mut self, o: cg.Opnd) -> Option<u8> {
+        if o.kind != model.O_VALUE { return Option.None; }
+        let i = self.def_of(o.id);
+        if i == cg.NONE || self.op(i) != tk.IR_T_VEC_DOT_SPLAT { return Option.None; }
+        return match self.int_const(self.opnd(self.args(i).lo)) {
+            Option.Some(c) => Option.Some(c.lo as% u8),
+            Option.None => Option.None,
+        };
+    }
+
+    fn bytes_lack(&mut self, idx: cg.Opnd, bits: u8) -> Result<bool, cg.Fault> {
+        let mut need = bits;
+        let mut o = idx;
+        for _ in 0..6u32 {
+            if o.kind != model.O_VALUE { return Result.Ok(false); }
+            let sh = self.voshape(o)?;
+            if sh.w != 1 { return Result.Ok(false); }
+            match self.byte_splat(o) {
+                Option.Some(c) => { return Result.Ok(c & need == 0); }
+                Option.None => {}
+            }
+            let i = self.def_of(o.id);
+            if i == cg.NONE { return Result.Ok(false); }
+            let op = self.op(i);
+            let a = self.args(i);
+            if op == tk.IR_T_VEC_DOT_BITCAST {
+                o = self.arg(a, 0)?;
+            } else if op == tk.IR_T_VEC_DOT_SHR && !self.vint(sh)?.signed {
+                match self.int_const(self.arg(a, 1)?) {
+                    Option.Some(c) => {
+                        if c.hi != 0 || c.lo > 7 { return Result.Ok(false); }
+                        need = need <<% (c.lo as% u8);
+                    }
+                    Option.None => { return Result.Ok(false); }
+                }
+                o = self.arg(a, 0)?;
+            } else if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR {
+                let x = self.arg(a, 0)?;
+                let y = self.arg(a, 1)?;
+                let mut c: u8 = 0;
+                match self.byte_splat(y) {
+                    Option.Some(k) => {
+                        c = k;
+                        o = x;
+                    }
+                    Option.None => {
+                        match self.byte_splat(x) {
+                            Option.Some(k) => {
+                                c = k;
+                                o = y;
+                            }
+                            Option.None => { return Result.Ok(false); }
+                        }
+                    }
+                }
+                if op == tk.IR_T_VEC_DOT_AND { need = need & c; } else if c & need != 0 { return Result.Ok(false); }
+            } else {
+                return Result.Ok(false);
+            }
+            if need == 0 { return Result.Ok(true); }
+        }
+        return Result.Ok(false);
+    }
+
     // A lookup of byte lanes through byte indices with `pshufb`, which gives zero for an index byte
     // with its top bit set and else takes the low four bits: adding 0x70 with unsigned saturation
     // sets the top bit of every index from 16 on and leaves the low four bits of the others. A table
@@ -865,6 +954,13 @@ impl cg.Cg {
     // by half, the upper half with bit 4 of the indices flipped.
     fn vlookup_bytes(&mut self, tbl: cg.Opnd, idx: cg.Opnd, sh: simd.Sh, rv: u32) -> Result<(), cg.Fault> {
         let wide = sh.wide();
+        if self.bytes_lack(idx, 0x70)? {
+            let i = self.vread(idx, sh.size)?;
+            let t = self.vget(tbl, sh.size)?;
+            if wide { self.vui(vex_ops.VUnI.Permq, true, t, t, 0x44)?; }
+            self.vb(vex_ops.VBin.Pshufb, wide, t, i)?;
+            return self.vput(rv, t, sh.size);
+        }
         let t = self.vget(tbl, sh.size)?;
         let i = self.vget(idx, sh.size)?;
         self.vsplat(cg.xs0(), wide, 1, 0x70)?;
@@ -991,19 +1087,62 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
-    // `mask.select`: a where m is set, else b: a byte blend (every byte of a mask lane has the
-    // lane's value).
+    fn zero_splat(&mut self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE { return false; }
+        let i = self.def_of(o.id);
+        if i == cg.NONE || self.op(i) != tk.IR_T_VEC_DOT_SPLAT { return false; }
+        let a = self.args(i);
+        return a.n == 1 && self.zero_bits(self.opnd(a.lo));
+    }
+
+    fn voverwrites(&self, o: cg.Opnd) -> bool {
+        if !self.rel || o.kind != model.O_VALUE || !self.single_arg(o) { return false; }
+        return match self.vreg_x(o.id) {
+            Option.Some(x) => self.takeable(o.id) || self.hint == cg.code_of(cg.R.X(x)),
+            Option.None => false,
+        };
+    }
+
+    fn vmask_keep(&mut self, set: bool, m: cg.Opnd, v: cg.Opnd, sh: simd.Sh, rv: u32) -> Result<(), cg.Fault> {
+        let op = if set then vex_ops.VBin.Pand else vex_ops.VBin.Pandn;
+        let wide = sh.wide();
+        let i = if v.kind == model.O_VALUE && (v.id as usize) < self.folded.len() then self.folded[v.id as usize] else cg.NONE;
+        if i != cg.NONE {
+            let (_, bits) = self.konst(self.arg(self.args(i), 0)?);
+            let (d, x) = self.vget3(m, sh.size)?;
+            if self.vex() {
+                let c = self.vsplat_mem(wide, sh.w, bits)?;
+                self.vb3_rm(op, wide, d, x, simd.VSrc.M(c))?;
+            } else {
+                self.vsplat(cg.xs0(), wide, sh.w, bits)?;
+                self.vb(op, wide, d, cg.xs0())?;
+            }
+            return self.vput(rv, d, sh.size);
+        }
+        let swap = set && self.voverwrites(v) && !self.voverwrites(m);
+        let s = self.vread(if swap then m else v, sh.size)?;
+        let (d, x) = self.vget3(if swap then v else m, sh.size)?;
+        self.vb3_rm(op, wide, d, x, simd.VSrc.R(s))?;
+        return self.vput(rv, d, sh.size);
+    }
+
     pub fn v_select(&mut self, m: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
+        if self.zero_splat(b) { return self.vmask_keep(true, m, a, sh, rv); }
+        if self.zero_splat(a) { return self.vmask_keep(false, m, b, sh, rv); }
         if !self.vex() {
             // `pblendvb` reads its mask from `xmm0`
             let x0 = asm.Xmm.of_low(0);
-            self.reserve(cg.R.X(x0))?;
-            if self.rel {
-                self.vec_copy(m, x0)?;
+            if self.rel && self.code_in(self.vec_value(m)?) == cg.code_of(cg.R.X(x0)) {
+                self.lock(cg.R.X(x0));
             } else {
-                let mm = self.vmem(m)?;
-                self.vload(x0, mm, sh.size)?;
+                self.reserve(cg.R.X(x0))?;
+                if self.rel {
+                    self.vec_copy(m, x0)?;
+                } else {
+                    let mm = self.vmem(m)?;
+                    self.vload(x0, mm, sh.size)?;
+                }
             }
             let x = self.vread(a, sh.size)?;
             let s = self.vget(b, sh.size)?;

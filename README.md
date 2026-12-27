@@ -41,9 +41,10 @@ on one card, an RTX A6000; CI has no GPU.
 - Memory safety is the aim, not yet a guarantee: the borrow checker is young, and soundness bugs
   are expected. A safe program that corrupts memory is a compiler bug; please report it.
 - The checker is stricter than the rules need: some valid programs are rejected.
-- `--release` inlines small functions, but hoists nothing out of loops and does not vectorize scalar
-  loops: plain scalar code is slower than `gcc -O2` ([Benchmark](#benchmark)).
-- C can call Stave (libraries for x86-64 Linux); Stave cannot call C yet.
+- `--release` inlines small functions and moves arithmetic on unchanged values out of loops, but does
+  not vectorize scalar loops: plain scalar code is slower than `gcc -O2` ([Benchmark](#benchmark)).
+- C can call Stave (libraries for x86-64 Linux); Stave can call C shared libraries on x86-64 and
+  AArch64 Linux.
 - "Safe code cannot deadlock" covers ranked locks and thread joins only.
 - The compiler runs on Linux only.
 

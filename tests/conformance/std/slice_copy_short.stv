@@ -1,0 +1,76 @@
+//~ STDOUT slice_copy_short.stdout
+import std.debug;
+import std.io;
+
+const ROOM: usize = 2200;
+const EDGE: u8 = 0xEE;
+
+struct Pad { a: u8, b: u16, c: u8 }
+
+impl Copy for Pad {}
+
+fn check(src: &[u8], a: usize, b: usize, n: usize) {
+    let mut dst: [u8; ROOM] = [EDGE; ROOM];
+    (&mut dst[b..b + n]).copy_from(&src[a..a + n]);
+    for i in 0..b { debug.assert(dst[i] == EDGE, "a byte before the range is kept"); }
+    for i in 0..n { debug.assert(dst[b + i] == src[a + i], "a byte of the range is copied"); }
+    let end = if b + n + 40 < ROOM then b + n + 40 else ROOM;
+    for i in b + n..end { debug.assert(dst[i] == EDGE, "a byte after the range is kept"); }
+}
+
+fn halves(src: &[u16]) {
+    for n in 0..20usize {
+        let mut dst: [u16; 24] = [0xEEEE; 24];
+        (&mut dst[1..n + 1]).copy_from(&src[0..n]);
+        debug.assert(dst[0] == 0xEEEE && dst[n + 1] == 0xEEEE, "u16 edges are kept");
+        for i in 0..n { debug.assert(dst[i + 1] == src[i], "u16 elements are copied"); }
+    }
+}
+
+fn options() {
+    let src: [Option<u8>; 9] = [
+        Option.None, Option.Some(1), Option.None, Option.Some(3), Option.Some(4), Option.None,
+        Option.None, Option.Some(7), Option.None,
+    ];
+    for n in 0..10usize {
+        let mut dst: [Option<u8>; 10] = [Option.Some(200u8); 10];
+        (&mut dst[0..n]).copy_from(&src[0..n]);
+        for i in 0..n {
+            let same = match (dst[i], src[i]) {
+                (Option.Some(x), Option.Some(y)) => x == y,
+                (Option.None, Option.None) => true,
+                _ => false,
+            };
+            debug.assert(same, "options are copied");
+        }
+        debug.assert(match dst[n] { Option.Some(x) => x == 200, Option.None => false, }, "the next option is kept");
+    }
+}
+
+fn pads() {
+    let mut src: [Pad; 5] = [Pad.{ a: 1, b: 2, c: 3 }; 5];
+    for i in 0..5usize { src[i] = Pad.{ a: i as% u8, b: (i as% u16) *% 257, c: 250 -% (i as% u8) }; }
+    for n in 0..5usize {
+        let mut dst: [Pad; 5] = [Pad.{ a: 99, b: 99, c: 99 }; 5];
+        (&mut dst[0..n]).copy_from(&src[0..n]);
+        for i in 0..n { debug.assert(dst[i].a == src[i].a && dst[i].b == src[i].b && dst[i].c == src[i].c, "padded structs are copied"); }
+        debug.assert(dst[n].a == 99 && dst[n].b == 99 && dst[n].c == 99, "the next struct is kept");
+    }
+}
+
+fn main() -> i32 {
+    let mut src: [u8; ROOM] = [0; ROOM];
+    for i in 0..ROOM { src[i] = (i % 233) as% u8; }
+    for n in 0..140usize {
+        for k in 0..4usize { check(&src[0..ROOM], k, 3 * k % 5, n); }
+    }
+    let long: [usize; 9] = [255, 256, 257, 1023, 1024, 1025, 1500, 2048, 2111];
+    for i in 0..long.len() { check(&src[0..ROOM], 1, 2, long[i]); }
+    let mut words: [u16; 20] = [0; 20];
+    for i in 0..20usize { words[i] = (i as% u16) *% 1031; }
+    halves(&words[0..20]);
+    options();
+    pads();
+    io.print("slice_copy_short ok\n");
+    return 0;
+}

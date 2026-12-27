@@ -1,0 +1,385 @@
+import clean;
+import flow;
+import memfacts;
+import phase;
+import shape;
+import summary;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.types as ty;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const MOST: u64 = 4096;
+const WORK: u32 = 32768;
+
+const V_OPEN: u8 = 0;
+const V_INT: u8 = 1;
+const V_ELEM: u8 = 2;
+const V_PART: u8 = 3;
+
+struct Fill {
+    head: u32,
+    body: u32,
+    leave: u32,
+    turn: u32,
+    cmp: u32,
+    slot: u32,
+    n: u64,
+}
+
+impl Copy for Fill {}
+
+struct Now {
+    kind: u8,
+    hi: u64,
+    lo: u64,
+}
+
+impl Copy for Now {}
+
+const OPEN: Now = Now.{ kind: V_OPEN, hi: 0, lo: 0 };
+
+fn is_value(b: &clean.Body, x: usize, v: u32) -> bool {
+    return b.ok.as_slice()[x] == model.O_VALUE && b.oi.as_slice()[x] == v;
+}
+
+fn is_number(b: &clean.Body, m: &model.Module, x: usize, n: u64) -> bool {
+    let (known, hi, lo) = b.int_const(m, x);
+    return known && hi == 0 && lo == n;
+}
+
+fn base_of(b: &clean.Body, cx: &phase.Cx, x: u32, turn: u32, next: u32) -> u32 {
+    let lo = b.l_lo.as_slice()[x as usize] as usize;
+    let mut to = NONE;
+    for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+        let i = b.il.as_slice()[j] as usize;
+        if !b.i_live.as_slice()[i] || b.i_op.as_slice()[i] != term.IR_T_KW_STORE { continue; }
+        let at = b.i_lo.as_slice()[i] as usize;
+        if to != NONE || b.i_n.as_slice()[i] != 2 || b.ok.as_slice()[at] != model.O_VALUE { return NONE; }
+        to = b.oi.as_slice()[at];
+    }
+    if to == NONE { return NONE; }
+    let mut base = NONE;
+    let mut steps = false;
+    for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+        let i = b.il.as_slice()[j] as usize;
+        let op = b.i_op.as_slice()[i];
+        if !b.i_live.as_slice()[i] || op == term.IR_T_KW_STORE { continue; }
+        let at = b.i_lo.as_slice()[i] as usize;
+        let r = b.i_res.as_slice()[i];
+        if r != NONE && r == next {
+            if op != term.IR_T_KW_ADD && op != term.IR_T_ADD_DOT_WRAP { return NONE; }
+            if !is_value(b, at, turn) || !is_number(b, cx.m, at + 1, 1) { return NONE; }
+            steps = true;
+        } else if r != NONE && r == to {
+            if op != term.IR_T_ADDR_DOT_ELEM || b.ok.as_slice()[at] != model.O_VALUE || !is_value(b, at + 1, turn) { return NONE; }
+            base = b.oi.as_slice()[at];
+        } else if !b.removable(cx.m, cx.cl, i) {
+            return NONE;
+        }
+    }
+    return if steps then base else NONE;
+}
+
+fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fill> {
+    let h = fl.head.as_slice()[l as usize];
+    let way = shape.way_in(b, fl, l);
+    let (stay, leave) = shape.sides(b, fl, l, h);
+    if way == NONE || stay != b.g_lo.as_slice()[h as usize] || fl.blocks(l).len() != 2 || fl.latches(l).len() != 1 || fl.exits(l).len() != 1 { return Option.None; }
+    let x = b.t_blk.as_slice()[stay as usize];
+    if x == h || b.tk.as_slice()[x as usize] != model.TM_BR || b.p_n.as_slice()[h as usize] != 1 || b.p_n.as_slice()[x as usize] != 0 { return Option.None; }
+    let turn = b.pv.as_slice()[b.p_lo.as_slice()[h as usize] as usize];
+    if vtypes.classify(cx.m, b.vty(turn)).k != vtypes.K_INT || !is_number(b, cx.m, b.t_lo.as_slice()[way as usize] as usize, 0) { return Option.None; }
+    let mut c = NONE;
+    let lo = b.l_lo.as_slice()[h as usize] as usize;
+    for j in lo..lo + b.l_n.as_slice()[h as usize] as usize {
+        let i = b.il.as_slice()[j];
+        if !b.i_live.as_slice()[i as usize] { continue; }
+        if c != NONE { return Option.None; }
+        c = i;
+    }
+    if c == NONE || b.i_op.as_slice()[c as usize] != term.IR_T_KW_LT { return Option.None; }
+    let cmp = b.i_res.as_slice()[c as usize];
+    let at = b.i_lo.as_slice()[c as usize] as usize;
+    if cmp == NONE || !is_value(b, b.top.as_slice()[h as usize] as usize, cmp) || !is_value(b, at, turn) { return Option.None; }
+    let (known, hi, n) = b.int_const(cx.m, at + 1);
+    if !known || hi != 0 || n == 0 || n > MOST { return Option.None; }
+    let back = b.t_lo.as_slice()[fl.latches(l)[0] as usize] as usize;
+    if b.ok.as_slice()[back] != model.O_VALUE { return Option.None; }
+    let base = base_of(b, cx, x, turn, b.oi.as_slice()[back]);
+    if base == NONE { return Option.None; }
+    let t = vtypes.pointee(cx.m, b.vty(base));
+    if t == NONE || vtypes.array_len(cx.m, t) < n { return Option.None; }
+    return Option.Some(Fill.{ head: h, body: x, leave: leave, turn: turn, cmp: cmp, slot: base, n: n });
+}
+
+fn seen_after(b: &clean.Body, fl: &flow.Flow, fills: &[Fill], seen: &mut [bool]) {
+    let mut of = col.filled(b.rk.len(), NONE);
+    for k in 0..fills.len() {
+        of.as_mut_slice()[fills[k].turn as usize] = k as% u32;
+        of.as_mut_slice()[fills[k].cmp as usize] = k as% u32;
+    }
+    let rpo = fl.rpo();
+    for z in 0..rpo.len() {
+        let x = rpo[z];
+        let lo = b.l_lo.as_slice()[x as usize] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if !b.i_live.as_slice()[i] { continue; }
+            let at = b.i_lo.as_slice()[i] as usize;
+            for y in at..at + b.i_n.as_slice()[i] as usize {
+                note(b, fills, of.as_slice(), y, x, true, seen);
+            }
+        }
+        let top = b.top.as_slice()[x as usize];
+        if top != NONE { note(b, fills, of.as_slice(), top as usize, x, true, seen); }
+        let glo = b.g_lo.as_slice()[x as usize] as usize;
+        for g in glo..glo + b.g_n.as_slice()[x as usize] as usize {
+            let at = b.t_lo.as_slice()[g] as usize;
+            for y in at..at + b.t_n.as_slice()[g] as usize {
+                note(b, fills, of.as_slice(), y, x, false, seen);
+            }
+        }
+    }
+}
+
+fn note(b: &clean.Body, fills: &[Fill], of: &[u32], y: usize, x: u32, own: bool, seen: &mut [bool]) {
+    if b.ok.as_slice()[y] != model.O_VALUE { return; }
+    let k = of[b.oi.as_slice()[y] as usize];
+    if k == NONE || (own && (fills[k as usize].head == x || fills[k as usize].body == x)) { return; }
+    seen[k as usize] = true;
+}
+
+view struct Play {
+    cx: &phase.Cx,
+    fc: &memfacts.MemFacts,
+    now: vec.Vec<Now>,
+    set: vec.Vec<u32>,
+    args: vec.Vec<Now>,
+    full: vec.Vec<bool>,
+    root: u32,
+    top: u32,
+    elem: u32,
+    len: u64,
+    open: u32,
+    work: u32,
+    ends: bool,
+}
+
+impl Play {
+    fn mine(&self, v: u32) -> bool {
+        let n = self.fc.nd.as_slice()[v as usize];
+        return n != NONE && self.fc.root.as_slice()[n as usize] == self.root;
+    }
+
+    fn mine_at(&self, b: &clean.Body, x: usize) -> bool {
+        return b.ok.as_slice()[x] == model.O_VALUE && self.mine(b.oi.as_slice()[x]);
+    }
+
+    fn read(&self, b: &clean.Body, x: usize) -> Now {
+        if b.ok.as_slice()[x] == model.O_VALUE { return self.now.as_slice()[b.oi.as_slice()[x] as usize]; }
+        let (known, hi, lo) = b.int_const(self.cx.m, x);
+        return if known then Now.{ kind: V_INT, hi: hi, lo: lo } else OPEN;
+    }
+
+    fn put(&mut self, v: u32, to: Now) {
+        if v == NONE { return; }
+        self.now.as_mut_slice()[v as usize] = to;
+        self.set.push(v);
+    }
+
+    fn begin(&mut self, b: &clean.Body, c: &Fill) -> bool {
+        while self.set.len() > 0 {
+            let k = self.set.len() - 1;
+            self.now.as_mut_slice()[self.set.as_slice()[k] as usize] = OPEN;
+            self.set.truncate(k);
+        }
+        let n = self.fc.nd.as_slice()[c.slot as usize];
+        if n == NONE { return false; }
+        self.root = self.fc.root.as_slice()[n as usize];
+        self.top = self.fc.r_node.as_slice()[self.root as usize];
+        if n != self.top || !self.fc.alone(self.root as usize) { return false; }
+        let m = self.cx.m;
+        let t = self.fc.ty.as_slice()[n as usize];
+        if t == NONE || t != vtypes.pointee(m, b.vty(c.slot)) || m.types.tag_of(t) != ty.TK_ARRAY { return false; }
+        self.elem = m.types.a_of(t);
+        self.len = vtypes.array_len(m, t);
+        col.refill(&mut self.full, c.n as usize, false);
+        self.open = c.n as% u32;
+        return true;
+    }
+
+    fn is_open(&self, at: Now) -> bool {
+        return at.lo < self.full.len() as u64 && !self.full.as_slice()[at.lo as usize];
+    }
+
+    fn store(&mut self, b: &clean.Body, lo: usize) -> bool {
+        if b.ok.as_slice()[lo] != model.O_VALUE { return false; }
+        if !self.mine_at(b, lo) { return true; }
+        let at = self.read(b, lo);
+        if at.kind == V_ELEM && self.is_open(at) {
+            self.full.as_mut_slice()[at.lo as usize] = true;
+            self.open = self.open - 1;
+        }
+        return true;
+    }
+
+    fn load(&mut self, b: &clean.Body, lo: usize) -> bool {
+        if b.ok.as_slice()[lo] != model.O_VALUE { return false; }
+        if !self.mine_at(b, lo) { return true; }
+        let at = self.read(b, lo);
+        return (at.kind == V_ELEM || at.kind == V_PART) && !self.is_open(at);
+    }
+
+    fn step_to(&self, b: &clean.Body, i: usize, lo: usize) -> Now {
+        let op = b.i_op.as_slice()[i];
+        let m = self.cx.m;
+        let v = b.oi.as_slice()[lo];
+        let over = vtypes.pointee(m, b.vty(v));
+        if op == term.IR_T_ADDR_DOT_ELEM && self.fc.nd.as_slice()[v as usize] == self.top {
+            let at = self.read(b, lo + 1);
+            let whole = m.types.tag_of(over) == ty.TK_ARRAY && vtypes.pointee(m, b.i_ty.as_slice()[i]) == self.elem;
+            return if whole && at.kind == V_INT && at.hi == 0 && at.lo < self.len then Now.{ kind: V_ELEM, hi: 0, lo: at.lo } else OPEN;
+        }
+        let at = self.read(b, lo);
+        if at.kind != V_ELEM && at.kind != V_PART { return OPEN; }
+        let inner = op == term.IR_T_ADDR_DOT_FIELD || (op == term.IR_T_ADDR_DOT_ELEM && over != NONE && m.types.tag_of(over) == ty.TK_ARRAY);
+        return if inner then Now.{ kind: V_PART, hi: 0, lo: at.lo } else OPEN;
+    }
+
+    fn worked(&self, b: &clean.Body, i: usize, lo: usize) -> Now {
+        let n = b.i_n.as_slice()[i] as usize;
+        if n == 0 || n > 2 || b.i_op.as_slice()[i] == term.IR_T_INTR { return OPEN; }
+        let x = self.read(b, lo);
+        let y = if n == 2 then self.read(b, lo + 1) else x;
+        if x.kind != V_INT || y.kind != V_INT { return OPEN; }
+        match clean.evaluate(self.cx.m, b.i_op.as_slice()[i], b.i_ty.as_slice()[i], arith.I128.{ hi: x.hi, lo: x.lo }, arith.I128.{ hi: y.hi, lo: y.lo }, n) {
+            Option.Some(r) => { return Now.{ kind: V_INT, hi: r.hi, lo: r.lo }; }
+            Option.None => { return OPEN; }
+        }
+    }
+
+    fn quiet(&self, b: &clean.Body, i: usize) -> bool {
+        let op = b.i_op.as_slice()[i];
+        if op == term.IR_T_KW_CALL { return self.cx.sites.is_site(b, i); }
+        if op == term.IR_T_CALL_DOT_IND || op == term.IR_T_MEM_DOT_FENCE_STREAM { return false; }
+        if op == term.IR_T_INTR { return self.cx.ty.intr.as_slice()[b.i_intr.as_slice()[i] as usize] != summary.I_OTHER; }
+        return b.i_res.as_slice()[i] != NONE || summary.access(op) != summary.A_NONE;
+    }
+
+    fn calm(&self, b: &clean.Body, i: usize, lo: usize) -> bool {
+        let op = b.i_op.as_slice()[i];
+        if op == term.IR_T_KW_CALL || op == term.IR_T_INTR || b.removable(self.cx.m, self.cx.cl, i) { return true; }
+        if op != term.IR_T_CHECK_DOT_BOUNDS { return false; }
+        let x = self.read(b, lo);
+        let n = self.read(b, lo + 1);
+        return x.kind == V_INT && n.kind == V_INT && x.hi == 0 && n.hi == 0 && x.lo < n.lo;
+    }
+
+    fn step(&mut self, b: &clean.Body, i: usize) -> bool {
+        let op = b.i_op.as_slice()[i];
+        let lo = b.i_lo.as_slice()[i] as usize;
+        let hi = lo + b.i_n.as_slice()[i] as usize;
+        let v = b.i_res.as_slice()[i];
+        if op == term.IR_T_KW_STORE { return hi - lo == 2 && !self.mine_at(b, lo + 1) && self.store(b, lo); }
+        if op == term.IR_T_KW_LOAD {
+            self.put(v, OPEN);
+            return hi > lo && self.load(b, lo);
+        }
+        for x in lo..hi {
+            if !self.mine_at(b, x) { continue; }
+            if x != lo || v == NONE || !summary.same_place(op) || !self.mine(v) { return false; }
+            let to = self.step_to(b, i, lo);
+            self.put(v, to);
+            return true;
+        }
+        if !self.quiet(b, i) { return false; }
+        let to = self.worked(b, i, lo);
+        if !self.ends && to.kind != V_INT && !self.calm(b, i, lo) { return false; }
+        self.put(v, to);
+        return true;
+    }
+
+    fn enter(&mut self, b: &clean.Body, t: u32) -> bool {
+        let y = b.t_blk.as_slice()[t as usize] as usize;
+        let lo = b.t_lo.as_slice()[t as usize] as usize;
+        let plo = b.p_lo.as_slice()[y] as usize;
+        let n = b.p_n.as_slice()[y] as usize;
+        if b.t_n.as_slice()[t as usize] as usize != n { return false; }
+        self.args.clear();
+        for j in 0..n {
+            if self.mine_at(b, lo + j) { return false; }
+            let x = self.read(b, lo + j);
+            self.args.push(x);
+        }
+        for j in 0..n {
+            let x = self.args.as_slice()[j];
+            self.put(b.pv.as_slice()[plo + j], x);
+        }
+        return true;
+    }
+
+    fn next(&self, b: &clean.Body, x: usize) -> u32 {
+        let g = b.g_lo.as_slice()[x];
+        if b.tk.as_slice()[x] == model.TM_BR { return g; }
+        if b.tk.as_slice()[x] != model.TM_CBR { return NONE; }
+        let on = self.read(b, b.top.as_slice()[x] as usize);
+        return if on.kind != V_INT then NONE else if on.lo & 1 == 1 then g else g + 1;
+    }
+
+    fn dead(&mut self, b: &clean.Body, c: &Fill) -> bool {
+        if !self.begin(b, c) { return false; }
+        let mut t = c.leave;
+        while t != NONE && b.t_blk.as_slice()[t as usize] != c.head && self.enter(b, t) {
+            let x = b.t_blk.as_slice()[t as usize] as usize;
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let n = b.l_n.as_slice()[x];
+            if self.work <= n { return false; }
+            self.work = self.work - n - 1;
+            for j in lo..lo + n as usize {
+                let i = b.il.as_slice()[j] as usize;
+                if !b.i_live.as_slice()[i] { continue; }
+                if !self.step(b, i) { return false; }
+                if self.open == 0 { return true; }
+            }
+            t = self.next(b, x);
+        }
+        return false;
+    }
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work) -> bool {
+    if cx.ty.cell.len() == 0 { return false; }
+    let mut fills = vec.Vec::<Fill>.new();
+    for l in 0..w.flow.loops() {
+        match found(&*b, cx, &w.flow, l) {
+            Option.Some(c) => { fills.push(c); }
+            Option.None => {}
+        }
+    }
+    if fills.len() == 0 { return false; }
+    let mut seen = col.filled(fills.len(), false);
+    seen_after(&*b, &w.flow, fills.as_slice(), seen.as_mut_slice());
+    w.facts.scan(&*b, &memfacts.Env.{ m: cx.m, ty: cx.ty, sum: cx.sum, sites: cx.sites, f: f }, &w.flow, cx.lim.mem > 1);
+    let ends = cx.m.main != NONE && !bytes.is_none_target(cx.m.target);
+    let mut p = Play.{ cx: cx, fc: &w.facts, now: col.filled(b.rk.len(), OPEN), set: vec.Vec::<u32>.new(), args: vec.Vec::<Now>.new(), full: vec.Vec::<bool>.new(), root: NONE, top: NONE, elem: NONE, len: 0, open: 0, work: WORK, ends: ends };
+    for k in 0..fills.len() {
+        if !seen.as_slice()[k] && !p.dead(&*b, &fills.as_slice()[k]) { seen.as_mut_slice()[k] = true; }
+    }
+    let took = (WORK - p.work) as u64;
+    w.steps = w.steps + took;
+    let mut changed = false;
+    for k in 0..fills.len() {
+        if seen.as_slice()[k] { continue; }
+        let c = fills.as_slice()[k];
+        shape.go(b, c.head, c.leave);
+        changed = true;
+    }
+    return changed;
+}

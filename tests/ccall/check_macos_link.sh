@@ -211,7 +211,7 @@ for bin in hello-dbg hello-rel panic-rel ccall-dbg ccall-rel twolib-rel own-rel;
     absent -E "\bx18\b|\bw18\b" "$WORK/$bin.asm"
     grep -E "\bx28\b|\bw28\b" "$WORK/$bin.asm" > "$WORK/$bin.x28" || true
     if [ -s "$WORK/$bin.x28" ]; then
-        absent -vE "mov[[:space:]]+(x0|x16), x28|mov[[:space:]]+x28, x0|(str|ldr)[[:space:]]+x28, \[sp, #0x10\]" "$WORK/$bin.x28"
+        absent -vE "mov[[:space:]]+x[0-9]+, x28|mov[[:space:]]+x28, x0|(str|ldr)[[:space:]]+x28, \[sp, #0x10\]" "$WORK/$bin.x28"
     fi
 done
 

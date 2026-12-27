@@ -408,13 +408,20 @@ pub fn pc_table(img: &mut image.Image, row_sym: &[u32], row_site: &[u32]) -> Res
     return Result.Ok(id);
 }
 
+fn entry_asm(bti: bool) -> asm.Asm {
+    let mut a = asm.Asm.new();
+    if bti { a.bti_c(); }
+    return a;
+}
+
 // `__stave_main(arg) -> usize`: calls `main`, sign-extending `i32` or returning 0 for unit.
 pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> Result<u32, cg.Fault> {
     if sym == cg.NONE { return Result.Err(cg.bad("main has no symbol")); }
     if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown main")); }
     if m.fn_params.row_len(f as usize) != 0 { return Result.Err(cg.unsup("main with parameters")); }
     let ret = m.fn_ret.as_slice()[f as usize];
-    let mut a = asm.Asm.new();
+    let mut a = entry_asm(img.opts.bti);
+    if img.opts.pac_ret { a.paciasp(); }
     cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
     cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
     a.bl_sym(sym);
@@ -433,13 +440,14 @@ pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> 
         }
     }
     cg.ck(a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    if img.opts.pac_ret { a.autiasp(); }
     a.ret();
     let code = finish(a)?;
     return func(img, mem.str_bytes(MAIN), &code);
 }
 
 pub fn signal_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
-    let mut a = asm.Asm.new();
+    let mut a = entry_asm(img.opts.bti);
     cg.ck(a.mov(cg.W, cg.xr(0), cg.xr(0)))?;
     a.b_sym(target);
     let code = finish(a)?;
@@ -447,15 +455,15 @@ pub fn signal_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> 
 }
 
 pub fn thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
-    let mut a = asm.Asm.new();
+    let mut a = entry_asm(img.opts.bti);
     a.b_sym(target);
     let code = finish(a)?;
     return func(img, mem.str_bytes(THREAD), &code);
 }
 
 // `__stave_fmod(x: f64, y: f64) -> f64` in `d0`, clobbering `x0..x10` and `v2`.
-pub fn fmod_code() -> Result<asm.FuncCode, cg.Fault> {
-    let mut a = asm.Asm.new();
+pub fn fmod_code(bti: bool) -> Result<asm.FuncCode, cg.Fault> {
+    let mut a = entry_asm(bti);
     let ux = cg.xr(0);
     let uy = cg.xr(1);
     let ex = cg.xr(2);
@@ -575,6 +583,6 @@ pub fn fmod_code() -> Result<asm.FuncCode, cg.Fault> {
 }
 
 pub fn fmod(img: &mut image.Image) -> Result<u32, cg.Fault> {
-    let code = fmod_code()?;
+    let code = fmod_code(img.opts.bti)?;
     return func(img, mem.str_bytes(FMOD), &code);
 }

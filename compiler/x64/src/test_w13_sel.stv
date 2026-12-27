@@ -1,0 +1,269 @@
+import asm;
+import inst;
+import test_release;
+import std.debug;
+import std.string;
+import std.vec;
+
+const NOTHING: u8 = 255;
+
+struct Pick {
+    cc: u8,
+    dst: u8,
+    src: u8,
+    l: u8,
+    r: u8,
+}
+
+impl Copy for Pick {}
+
+fn sel_code(lines: &[&str], release: bool) -> vec.Vec<u8> {
+    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", lines);
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(test_release.compile_rel(&ld.m, release, 0).code.code.as_slice());
+    return out;
+}
+
+fn body(ty: &str, params: &str, ins: &[&str]) -> vec.Vec<u8> {
+    return body_in(ty, params, ins, true);
+}
+
+fn body_in(ty: &str, params: &str, ins: &[&str], release: bool) -> vec.Vec<u8> {
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &[ty, "type t1 bool", "fn @0 sel.f(t0, t0, t0, t0) -> t0 {", params]);
+    test_release.add_lines(&mut text, ins);
+    test_release.add_lines(&mut text, &["}"]);
+    return sel_code(&[text.as_str()], release);
+}
+
+fn setccs(code: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() - 2 {
+        if code[i] == 0x0f && (code[i + 1] & 0xf0) == 0x90 && code[i + 2] >= 0xc0 { n = n + 1; }
+    }
+    return n;
+}
+
+fn cmovs(code: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 1..code.len() - 2 {
+        if (code[i - 1] & 0xf8) == 0x48 && code[i] == 0x0f && (code[i + 1] & 0xf0) == 0x40 && code[i + 2] >= 0xc0 { n = n + 1; }
+    }
+    return n;
+}
+
+fn pick_at(code: &[u8], at: usize, l: u8, r: u8) -> Pick {
+    let none = Pick.{ cc: NOTHING, dst: NOTHING, src: NOTHING, l: NOTHING, r: NOTHING };
+    if at + 4 > code.len() { return none; }
+    let rex = code[at];
+    let m = code[at + 3];
+    if (rex & 0xf8) != 0x48 || code[at + 1] != 0x0f || (code[at + 2] & 0xf0) != 0x40 || m < 0xc0 { return none; }
+    return Pick.{ cc: code[at + 2] & 15, dst: (((rex >> 2) & 1) << 3) | ((m >> 3) & 7), src: ((rex & 1) << 3) | (m & 7), l: l, r: r };
+}
+
+fn after(code: &[u8], ins: &[u8], l: u8, r: u8) -> Pick {
+    if code.len() >= ins.len() {
+        for i in 0..code.len() - ins.len() + 1 {
+            if !code[i..i + ins.len()].eq(ins) { continue; }
+            let p = pick_at(code, i + ins.len(), l, r);
+            if p.cc != NOTHING { return p; }
+        }
+    }
+    return pick_at(code, code.len(), l, r);
+}
+
+fn after_test_ri(code: &[u8], s: asm.Size, imm: i64) -> Pick {
+    let mut out = pick_at(code, code.len(), 0, 0);
+    for g in 0..16u8 {
+        let mut a = asm.Asm.new();
+        debug.assert(a.test_ri(s, asm.Rm.R(asm.Gpr.of_low(g)), imm).is_ok(), "encodes");
+        let p = after(code, a.bytes(), g, NOTHING);
+        if p.cc != NOTHING { out = p; }
+    }
+    return out;
+}
+
+fn after_rr(code: &[u8], cmp: bool) -> Pick {
+    let mut out = pick_at(code, code.len(), 0, 0);
+    for g in 0..16u8 {
+        for h in 0..16u8 {
+            let mut a = asm.Asm.new();
+            if cmp { a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, asm.Gpr.of_low(g), asm.Gpr.of_low(h)); } else { a.test_rr(asm.Size.Q, asm.Gpr.of_low(g), asm.Gpr.of_low(h)); }
+            let p = after(code, a.bytes(), g, h);
+            if p.cc != NOTHING { out = p; }
+        }
+    }
+    return out;
+}
+
+fn apart(p: Pick) -> bool {
+    return p.cc != NOTHING && p.dst != p.l && p.dst != p.r && p.dst != p.src;
+}
+
+const U64: &str = "type t0 int u 64";
+const FOUR: &str = "b0(%0: t0, %1: t0, %2: t0, %3: t0):";
+
+test fn a_select_on_masked_bits_is_test_then_cmov() {
+    let ne = ["  %4 = and t0 %0 128", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 0", "  ret %6"];
+    let c = body(U64, FOUR, &ne);
+    let p = after_test_ri(c.as_slice(), asm.Size.B, 128);
+    debug.assert(p.cc == 5 && apart(p), "test x, 128 then cmovne into a register of its own");
+    debug.assert(setccs(c.as_slice()) == 0 && cmovs(c.as_slice()) == 1, "no setcc, one cmov");
+    let eq = ["  %4 = and t0 1024 %0", "  %5 = eq t1 0 %4", "  %6 = select t0 %5 %1 %2", "  ret %6"];
+    let d = body(U64, FOUR, &eq);
+    let q = after_test_ri(d.as_slice(), asm.Size.D, 1024);
+    debug.assert(q.cc == 4 && apart(q), "constants on the left: test x, 1024 then cmove");
+    debug.assert(setccs(d.as_slice()) == 0, "no setcc");
+    let rr = ["  %4 = and t0 %0 %3", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 %2", "  ret %6"];
+    let e = body(U64, FOUR, &rr);
+    let r = after_rr(e.as_slice(), false);
+    debug.assert(r.cc == 5 && apart(r) && r.l != r.r && setccs(e.as_slice()) == 0, "a mask in a register: test x, y then cmovne");
+}
+
+test fn a_wide_mask_keeps_its_upper_bits() {
+    let ins = ["  %4 = and t0 %0 18446744073709551360", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 %2", "  ret %6"];
+    let c = body(U64, FOUR, &ins);
+    let p = after_test_ri(c.as_slice(), asm.Size.Q, -256);
+    debug.assert(p.cc == 5 && apart(p), "a mask with the upper bits set is a 64-bit test");
+}
+
+test fn a_select_on_masked_bits_of_a_debug_build_stays() {
+    let ins = ["  %4 = and t0 %0 128", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 0", "  ret %6"];
+    let c = body_in(U64, FOUR, &ins, false);
+    debug.assert(setccs(c.as_slice()) == 1 && cmovs(c.as_slice()) == 1, "debug: setne, then test and cmov");
+}
+
+test fn the_select_never_writes_what_its_test_reads() {
+    let head = ["type t0 int u 64", "type t1 bool", "fn @0 sel.poly(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  br b1(0, %0)", "b1(%2: t0, %3: t0):", "  %4 = lt t1 %2 %1", "  cbr %4 b2() b3()", "b2():"];
+    let foot = ["  %8 = add.wrap t0 %2 1", "  br b1(%8, %7)", "b3():", "  ret %3", "}"];
+    let arms = [
+        "  %7 = select t0 %6 %1 0",
+        "  %7 = select t0 %6 0 %1",
+        "  %7 = select t0 %6 %1 %2",
+        "  %7 = select t0 %6 %3 %1",
+        "  %7 = select t0 %6 %1 %3",
+        "  %7 = select t0 %6 27 %3",
+    ];
+    let masks = ["  %5 = and t0 %3 1", "  %5 = and t0 %3 %1", "  %5 = and t0 %2 %3"];
+    for k in 0..masks.len() {
+        for j in 0..arms.len() {
+            let mut text = string.String.new();
+            test_release.add_lines(&mut text, &head);
+            test_release.add_lines(&mut text, &[masks[k], "  %6 = ne t1 %5 0", arms[j]]);
+            test_release.add_lines(&mut text, &foot);
+            let c = sel_code(&[text.as_str()], true);
+            let p = if k == 0 then after_test_ri(c.as_slice(), asm.Size.B, 1) else after_rr(c.as_slice(), false);
+            debug.assert(apart(p), "the next value of the tested one is built in another register than the test and the arm");
+            debug.assert(cmovs(c.as_slice()) == 1, "one cmov");
+        }
+    }
+}
+
+test fn a_condition_read_twice_keeps_its_setcc() {
+    let two = ["  %4 = and t0 %0 128", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 %2", "  %7 = select t0 %5 %2 %3", "  %8 = add.wrap t0 %6 %7", "  ret %8"];
+    let c = body(U64, FOUR, &two);
+    debug.assert(setccs(c.as_slice()) == 1 && cmovs(c.as_slice()) == 2, "one setne, read by both");
+    let bits = ["  %4 = and t0 %0 128", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %4 %2", "  ret %6"];
+    let d = body(U64, FOUR, &bits);
+    debug.assert(setccs(d.as_slice()) == 0 && cmovs(d.as_slice()) == 1, "masked bits read again are a value, compared with 0 by the select");
+    let p = after_rr(d.as_slice(), false);
+    debug.assert(p.cc == 5 && apart(p) && p.l == p.r && p.l == p.src, "the arm is the tested value");
+}
+
+test fn a_compare_reaches_its_select_over_other_instructions() {
+    let near = [
+        "  %4 = and t0 %0 1",
+        "  %5 = ne t1 %4 0",
+        "  %6 = shr.wrap t0 %0 1",
+        "  %7 = xor t0 %6 3988292384",
+        "  %8 = select t0 %5 %7 %6",
+        "  ret %8",
+    ];
+    let c = body(U64, FOUR, &near);
+    let p = after_test_ri(c.as_slice(), asm.Size.B, 1);
+    debug.assert(p.cc == 5 && apart(p) && setccs(c.as_slice()) == 0, "the test comes after both arms are computed");
+    let plain = ["  %4 = lt t1 %0 %1", "  %5 = add.wrap t0 %0 %2", "  %6 = xor t0 %1 %3", "  %7 = select t0 %4 %5 %6", "  ret %7"];
+    let d = body(U64, FOUR, &plain);
+    let q = after_rr(d.as_slice(), true);
+    debug.assert(q.cc == 2 && apart(q) && q.l != q.r && setccs(d.as_slice()) == 0, "both compared values outlive the arms computed from them");
+    let far = [
+        "  %4 = lt t1 %0 %1",
+        "  %5 = add.wrap t0 %0 1",
+        "  %6 = xor t0 %5 %2",
+        "  %7 = add.wrap t0 %6 %3",
+        "  %8 = xor t0 %7 %1",
+        "  %9 = select t0 %4 %8 %2",
+        "  ret %9",
+    ];
+    let e = body(U64, FOUR, &far);
+    debug.assert(setccs(e.as_slice()) == 1 && cmovs(e.as_slice()) == 1, "farther away the compare keeps its setcc");
+}
+
+test fn a_compare_never_crosses_a_call() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 sel.over(t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = and t0 %0 128",
+        "  %4 = ne t1 %3 0",
+        "  %5 = call t0 @1 %2",
+        "  %6 = select t0 %4 %5 %1",
+        "  ret %6",
+        "}",
+        "fn @1 sel.id(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+    ];
+    let c = sel_code(&lines, true);
+    debug.assert(setccs(c.as_slice()) == 1 && cmovs(c.as_slice()) == 1, "the condition is a value across the call");
+}
+
+test fn a_float_compare_keeps_its_own_flags() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "fn @0 sel.flt(t2, t2, t0, t0) -> t0 {",
+        "b0(%0: t2, %1: t2, %2: t0, %3: t0):",
+        "  %4 = lt t1 %0 %1",
+        "  %5 = select t0 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @1 sel.arms(t0, t2, t2) -> t2 {",
+        "b0(%0: t0, %1: t2, %2: t2):",
+        "  %3 = and t0 %0 1",
+        "  %4 = ne t1 %3 0",
+        "  %5 = select t2 %4 %1 %2",
+        "  ret %5",
+        "}",
+    ];
+    let c = sel_code(&lines, true);
+    debug.assert(setccs(c.as_slice()) >= 1, "a float compare is no integer compare");
+    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", &lines);
+    let d = test_release.compile_rel(&ld.m, true, 1);
+    debug.assert(setccs(d.code.code.as_slice()) == 1, "float arms take the condition as a value");
+}
+
+test fn narrow_values_are_picked_as_whole_registers() {
+    let tys = ["type t0 int u 8", "type t0 int s 8", "type t0 int u 16", "type t0 int s 16", "type t0 int u 32", "type t0 int s 32"];
+    let ins = ["  %4 = and t0 %0 64", "  %5 = ne t1 %4 0", "  %6 = select t0 %5 %1 %2", "  ret %6"];
+    for k in 0..tys.len() {
+        let c = body(tys[k], FOUR, &ins);
+        let p = after_test_ri(c.as_slice(), asm.Size.B, 64);
+        debug.assert(p.cc == 5 && apart(p), "test x, 64 then a 64-bit cmovne of the extended values");
+    }
+}
+
+test fn a_negation_that_can_overflow_still_traps_before_its_select() {
+    let ins = ["  %4 = neg t0 %0", "  %5 = lt t1 %0 0", "  %6 = select t0 %5 %4 %0", "  ret %6"];
+    for k in 0..2u32 {
+        let c = body(if k == 0 then "type t0 int s 64" else "type t0 int s 32", FOUR, &ins);
+        let mut traps: usize = 0;
+        for i in 0..c.len() - 1 {
+            if c[i] == 0x70 || (c[i] == 0x0f && c[i + 1] == 0x80) { traps = traps + 1; }
+        }
+        debug.assert(traps >= 1 && cmovs(c.as_slice()) == 1, "jo stays in front of the pick");
+    }
+}

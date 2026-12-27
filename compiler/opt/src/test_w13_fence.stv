@@ -1,0 +1,89 @@
+import decide;
+import fused;
+import phases;
+import test_ground;
+import ir.bytes;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.print;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn head() -> [&str; 9] {
+    return ["stave.ir 4 \"aarch64-none\" release checked", "decl d0 struct std.cell.UnsafeCell", "type t0 int u 64", "type t1 bool", "type t2 int u size", "type t3 array t0 4", "type t4 ref mut t3", "type t5 ref mut t0", "cell d0"];
+}
+
+fn times(text: &[u8], what: &str) -> u32 {
+    let w = mem.str_bytes(what);
+    let mut n: u32 = 0;
+    let mut at: usize = 0;
+    loop {
+        let k = bytes.find_bytes(&text[at..text.len()], w);
+        if at + k >= text.len() { return n; }
+        n = n + 1;
+        at = at + k + w.len();
+    }
+}
+
+fn after(xs: &[&str]) -> vec.Vec<u8> {
+    let mut src = vec.Vec::<u8>.new();
+    test_ground.put(&mut src, &head());
+    test_ground.put(&mut src, xs);
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the text loads");
+    canon.canon(&mut ld.m);
+    let mut lim = decide.Limits.table();
+    lim.threshold = 0;
+    lim.cheap = 0;
+    let done = fused.release::<phases.Nothing>(&mut ld.m, &lim, &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
+    debug.assert(done.sound && done.v.ok() && done.again == 0, "the audit accepts the output");
+    let out = print.print(&ld.m);
+    debug.assert(load.load(out.as_slice()).ok(), "the output loads");
+    return out;
+}
+
+fn keeps(xs: &[&str], stores: u32, slots: u32) -> bool {
+    let out = after(xs);
+    let text = out.as_slice();
+    let ok = times(text, " = load ") == 0 && times(text, "  store () ") == stores && times(text, " = slot ") == slots;
+    if !ok { let _ = io.write_all(2, text); }
+    return ok;
+}
+
+test fn a_wipe_in_front_of_a_fence_stays_and_goes_without_it() {
+    let with = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 0", "  store () %2 %0", "  %3 = load t0 %2", "  store () %2 0", "  intrinsic.compiler_fence ()", "  ret %3", "}"];
+    debug.assert(keeps(&with, 2, 1), "both stores stay, the load is still known");
+    let out = after(&with);
+    debug.assert(times(out.as_slice(), " 0\n  intrinsic.compiler_fence ()\n  ret %0\n") == 1, "the zero is written in front of the fence");
+    let bare = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 0", "  store () %2 %0", "  %3 = load t0 %2", "  store () %2 0", "  ret %3", "}"];
+    debug.assert(keeps(&bare, 0, 0), "nothing reads the slot");
+}
+
+test fn a_wipe_by_a_loop_stays() {
+    let xs = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 1", "  store () %2 %0", "  %3 = load t0 %2", "  br b1(0)", "b1(%4: t2):", "  %5 = lt t1 %4 4", "  cbr %5 b2() b3()", "b2():", "  %6 = addr.elem t5 %1 %4", "  store () %6 0", "  %7 = add.wrap t2 %4 1", "  br b1(%7)", "b3():", "  intrinsic.compiler_fence ()", "  ret %3", "}"];
+    let out = after(&xs);
+    let text = out.as_slice();
+    let n = times(text, "  store () ");
+    debug.assert(times(text, " = slot ") == 1 && times(text, " = load ") == 0, "the slot stays, the load is known");
+    debug.assert(n == 2 || n == 5, "the store of the loop stays, as a loop or as four turns");
+}
+
+test fn a_wipe_of_a_word_stays() {
+    let xs = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t5", "  store () %1 %0", "  %2 = load t0 %1", "  store () %1 0", "  intrinsic.compiler_fence ()", "  ret %2", "}"];
+    debug.assert(keeps(&xs, 2, 1), "a word has a slot when its address is taken");
+}
+
+test fn a_fence_in_a_called_fn_counts() {
+    let far = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 0", "  store () %2 %0", "  %3 = load t0 %2", "  store () %2 0", "  call () @1", "  ret %3", "}", "fn @1 k.outer() {", "b0():", "  call () @2", "  ret", "}", "fn @2 k.inner() {", "b0():", "  intrinsic.compiler_fence ()", "  ret", "}"];
+    debug.assert(keeps(&far, 2, 1), "the fence is two calls away");
+    let beside = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 0", "  store () %2 %0", "  %3 = load t0 %2", "  store () %2 0", "  call () @3", "  ret %3", "}", "fn @1 k.outer() -> t0 {", "b0():", "  %0 = call t0 @0 1", "  call () @2", "  ret %0", "}", "fn @2 k.inner() {", "b0():", "  intrinsic.compiler_fence ()", "  ret", "}", "fn @3 k.any() symbol \"any\""];
+    debug.assert(keeps(&beside, 0, 0), "a fence in the caller is no reader");
+}
+
+test fn a_fence_that_no_path_reaches_is_no_reader() {
+    let xs = ["fn @0 k.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t4", "  %2 = addr.elem t5 %1 0", "  store () %2 %0", "  %3 = load t0 %2", "  store () %2 0", "  %4 = lt t1 2 1", "  cbr %4 b1() b2()", "b1():", "  intrinsic.compiler_fence ()", "  br b2()", "b2():", "  ret %3", "}"];
+    debug.assert(keeps(&xs, 0, 0), "the block is gone before the slots are looked at");
+}

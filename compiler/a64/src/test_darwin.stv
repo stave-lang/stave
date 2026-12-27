@@ -99,6 +99,13 @@ test fn darwin_abi_packs_fixed_stack_args_and_spills_varargs() {
     debug.assert(loc_stack_off(out.as_slice()[3]) == 16, "vararg 2 at stack 16");
 }
 
+fn copies_x28(code: &[u8]) -> bool {
+    for r in 0u32..18 {
+        if test_bare_metal.has_word(code, 0xaa1c_03e0 | r) { return true; }
+    }
+    return false;
+}
+
 test fn darwin_thread_block_uses_x28_and_refuses_svc_and_dl() {
     let lines = [
         "type t0 int u size",
@@ -132,7 +139,7 @@ test fn darwin_thread_block_uses_x28_and_refuses_svc_and_dl() {
     let m = load_ir(&lines, false);
     let cx = cg.Ctx.new(&m, false, features.baseline(profile.TARGET_MACOS));
     let c0 = func.compile(&m, &cx, 0).unwrap();
-    debug.assert(test_bare_metal.has_word(c0.code.code.as_slice(), 0xaa1c_03e0), "thread_block reads x28");
+    debug.assert(copies_x28(c0.code.code.as_slice()), "thread_block reads x28");
     debug.assert(!has_svc_or_tpidr(c0.code.code.as_slice()), "no svc/tpidr in thread_block");
 
     let c1 = func.compile(&m, &cx, 1).unwrap();

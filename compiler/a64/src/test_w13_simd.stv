@@ -1,0 +1,311 @@
+import analysis;
+import be.layout;
+import cg;
+import func;
+import ir.features;
+import ir.load;
+import simd;
+import std.debug;
+import std.mem;
+import std.vec;
+import test_simd;
+
+const AND_V: u32 = 0x4e20_1c00u32;
+const BIC_V: u32 = 0x4e60_1c00u32;
+const ORR_V: u32 = 0x4ea0_1c00u32;
+const BSL_V: u32 = 0x6e60_1c00u32;
+const TBL_V: u32 = 0x4e00_0000u32;
+const RRR: u32 = 0xffe0_fc00u32;
+const MOVI_B0: u32 = 0x4f00_e400u32;
+const MOVI_ANY: u32 = 0x9ff8_0c00u32;
+const MOVI_KEY: u32 = 0x0f00_0400u32;
+
+fn hits(ws: &[u32], mask: u32, key: u32) -> u32 {
+    let mut total = 0u32;
+    for w in ws {
+        if (*w & mask) == key { total = total + 1u32; }
+    }
+    return total;
+}
+
+fn vmovs(ws: &[u32]) -> u32 {
+    let mut total = 0u32;
+    for w in ws {
+        if (*w & RRR) == ORR_V && ((*w >> 5) & 31u32) == ((*w >> 16) & 31u32) { total = total + 1u32; }
+    }
+    return total;
+}
+
+fn reg_of_param(ws: &[u32], k: u32) -> u32 {
+    for w in ws {
+        if (*w & 0xffc0_03ffu32) == (0x3d80_03e0u32 | k) {
+            let slot = *w & 0x003f_fc00u32;
+            for r in ws {
+                if (*r & 0xffff_ffe0u32) == (0x3dc0_03e0u32 | slot) { return *r & 31u32; }
+            }
+        }
+    }
+    return k;
+}
+
+fn logic_word_reads(ws: &[u32], key: u32, rn: u32, rm: u32) -> bool {
+    return hits(ws, RRR, key) == 1 && hits(ws, RRR | (31u32 << 5) | (31u32 << 16), key | (rn << 5) | (rm << 16)) == 1;
+}
+
+fn code_of(body: &[&str], release: bool) -> vec.Vec<u32> {
+    let head = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "type t2 mask 8 16",
+        "type t3 float 32",
+        "type t4 vec t3 4",
+        "type t5 mask 32 4",
+        "type t6 int s 32",
+        "type t7 vec t6 4",
+        "type t8 int u 64",
+        "type t9 vec t0 8",
+        "type t10 mask 8 8",
+        "type t11 bool",
+    ];
+    let mut text = vec.Vec::<u8>.new();
+    for h in &head {
+        text.extend_from_slice(mem.str_bytes(*h));
+        text.push(10u8);
+    }
+    for b in body {
+        text.extend_from_slice(mem.str_bytes(*b));
+        text.push(10u8);
+    }
+    let ld = load.load(text.as_slice());
+    debug.assert(ld.ok(), "test IR must verify");
+    let cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    let done = func.compile(&ld.m, &cx, 0u32).unwrap();
+    return test_simd.decode_words(done.code.code.as_slice());
+}
+
+test fn select_with_zero_false_arm_is_and() {
+    let ws = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ], true);
+    let s = ws.as_slice();
+    debug.assert(logic_word_reads(s, AND_V, reg_of_param(s, 1u32), reg_of_param(s, 0u32)), "one and of the value arm and the mask");
+    debug.assert(hits(s, RRR, BSL_V) == 0 && hits(s, MOVI_ANY, MOVI_KEY) == 0, "no bsl, no zero vector");
+}
+
+test fn select_with_zero_true_arm_is_bic_of_mask() {
+    let ws = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %2 %1",
+        "  ret %3",
+        "}",
+    ], true);
+    let s = ws.as_slice();
+    debug.assert(logic_word_reads(s, BIC_V, reg_of_param(s, 1u32), reg_of_param(s, 0u32)), "value arm and not mask, never mask and not value");
+    debug.assert(hits(s, RRR, BSL_V) == 0 && hits(s, MOVI_ANY, MOVI_KEY) == 0, "no bsl, no zero vector");
+}
+
+test fn select_of_two_zero_arms_is_zero() {
+    let ws = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %2 %2",
+        "  ret %3",
+        "}",
+    ], true);
+    let s = ws.as_slice();
+    debug.assert(hits(s, 0xffff_ffe0u32, MOVI_B0) == 1, "one zero vector");
+    debug.assert(hits(s, RRR, BSL_V) == 0 && hits(s, RRR, AND_V) == 0 && hits(s, RRR, BIC_V) == 0, "no select and no logic");
+}
+
+test fn select_keeps_bsl_without_a_zero_arm() {
+    let neg_zero = code_of(&[
+        "fn @0 t.f(t5, t4) -> t4 {",
+        "b0(%0: t5, %1: t4):",
+        "  %2 = vec.splat t4 0x80000000",
+        "  %3 = mask.select t4 %0 %1 %2",
+        "  %4 = mask.select t4 %0 %2 %3",
+        "  ret %4",
+        "}",
+    ], true);
+    debug.assert(hits(neg_zero.as_slice(), RRR, BSL_V) == 2, "a splat of -0.0 selects in either arm");
+    let pos_zero = code_of(&[
+        "fn @0 t.f(t5, t4) -> t4 {",
+        "b0(%0: t5, %1: t4):",
+        "  %2 = vec.splat t4 0x00000000",
+        "  %3 = mask.select t4 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ], true);
+    debug.assert(hits(pos_zero.as_slice(), RRR, AND_V) == 1 && hits(pos_zero.as_slice(), RRR, BSL_V) == 0, "a splat of +0.0 clears");
+    let one = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 1",
+        "  %3 = mask.select t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ], true);
+    debug.assert(hits(one.as_slice(), RRR, BSL_V) == 1, "a splat of one selects");
+    let dynamic = code_of(&[
+        "fn @0 t.f(t2, t1, t0) -> t1 {",
+        "b0(%0: t2, %1: t1, %2: t0):",
+        "  %3 = vec.splat t1 %2",
+        "  %4 = mask.select t1 %0 %1 %3",
+        "  ret %4",
+        "}",
+    ], true);
+    debug.assert(hits(dynamic.as_slice(), RRR, BSL_V) == 1, "a splat of a value selects");
+}
+
+test fn zero_splat_with_another_reader_stays() {
+    let same = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %1 %2",
+        "  %4 = mask.select t1 %0 %2 %3",
+        "  %5 = vec.max t1 %4 %2",
+        "  ret %5",
+        "}",
+    ], true);
+    let s = same.as_slice();
+    debug.assert(hits(s, 0xffff_ffe0u32, MOVI_B0) == 1, "the max reads the zero vector");
+    debug.assert(hits(s, RRR, AND_V) == 1 && hits(s, RRR, BIC_V) == 1 && hits(s, RRR, BSL_V) == 0, "both selects are folded");
+    let later = code_of(&[
+        "fn @0 t.f(t2, t1, t11) -> t1 {",
+        "b0(%0: t2, %1: t1, %2: t11):",
+        "  %3 = vec.splat t1 0",
+        "  %4 = mask.select t1 %0 %1 %3",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %4",
+        "b2():",
+        "  %5 = vec.sub.sat t1 %3 %4",
+        "  ret %5",
+        "}",
+    ], true);
+    debug.assert(hits(later.as_slice(), MOVI_ANY, MOVI_KEY) == 1, "a reader in another block needs the zero vector");
+    debug.assert(hits(later.as_slice(), RRR, AND_V) == 1, "the select is folded all the same");
+    let escapes = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %1 %2",
+        "  %4 = vec.xor t1 %3 %1",
+        "  br b1(%2)",
+        "b1(%5: t1):",
+        "  %6 = vec.sub.sat t1 %1 %5",
+        "  ret %6",
+        "}",
+    ], true);
+    debug.assert(hits(escapes.as_slice(), MOVI_ANY, MOVI_KEY) >= 1, "a branch argument needs the zero vector");
+}
+
+test fn debug_build_keeps_select() {
+    let ws = code_of(&[
+        "fn @0 t.f(t2, t1) -> t1 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = vec.splat t1 0",
+        "  %3 = mask.select t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ], false);
+    debug.assert(hits(ws.as_slice(), RRR, BSL_V) == 1 && hits(ws.as_slice(), 0xffff_ffe0u32, MOVI_B0) == 1, "zero vector and bsl");
+}
+
+test fn folded_select_may_write_its_operand() {
+    let text = "stave.ir 4 \"aarch64-linux\" release opt\ntype t0 int u 8\ntype t1 vec t0 16\ntype t2 mask 8 16\nfn @0 t.f(t2, t1) -> t1 {\nb0(%0: t2, %1: t1):\n  %2 = vec.splat t1 0\n  %3 = mask.select t1 %0 %1 %2\n  %4 = mask.select t1 %0 %3 %1\n  ret %4\n}\n";
+    let ld = load.load(mem.str_bytes(text));
+    debug.assert(ld.ok(), "test IR must verify");
+    let cx = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), true, 0).unwrap();
+    let g = cg.Cg.with_analysis(&ld.m, &cx, 0u32, an, false);
+    let at = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize];
+    let y = ld.m.blk_val_lo.as_slice()[0] + 1u32;
+    debug.assert(simd.in_place(&g, g.op(at + 1u32), at + 1u32, y), "one and may write the register it reads");
+    debug.assert(!simd.in_place(&g, g.op(at + 2u32), at + 2u32, y), "bsl reads its arms after it wrote the mask");
+}
+
+test fn small_select_with_zero_arm() {
+    let ws = code_of(&[
+        "fn @0 t.f(t10, t9) -> t9 {",
+        "b0(%0: t10, %1: t9):",
+        "  %2 = vec.splat t9 0",
+        "  %3 = mask.select t9 %0 %2 %1",
+        "  ret %3",
+        "}",
+    ], true);
+    let s = ws.as_slice();
+    debug.assert(hits(s, RRR, BIC_V) == 1 && hits(s, RRR, BSL_V) == 0 && hits(s, MOVI_ANY, MOVI_KEY) == 0, "8-byte vector");
+}
+
+test fn bitcast_of_a_dead_value_moves_nothing() {
+    let ws = code_of(&[
+        "fn @0 t.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.xor t1 %0 %1",
+        "  %3 = vec.bitcast t7 %2",
+        "  %4 = vec.add.wrap t7 %3 %3",
+        "  %5 = vec.bitcast t1 %4",
+        "  %6 = vec.lookup t1 %5 %1",
+        "  %7 = vec.bitcast t7 %6",
+        "  %8 = vec.add.wrap t7 %7 %7",
+        "  %9 = vec.bitcast t1 %8",
+        "  %10 = vec.xor t1 %9 %0",
+        "  ret %10",
+        "}",
+    ], true);
+    debug.assert(hits(ws.as_slice(), RRR, TBL_V) == 1 && vmovs(ws.as_slice()) == 1, "only the move into the return register");
+}
+
+test fn bitcast_of_a_live_value_keeps_it() {
+    let ws = code_of(&[
+        "fn @0 t.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.xor t1 %0 %1",
+        "  %3 = vec.bitcast t7 %2",
+        "  %4 = vec.add.wrap t7 %3 %3",
+        "  %5 = vec.bitcast t1 %4",
+        "  %6 = vec.sub.sat t1 %5 %2",
+        "  ret %6",
+        "}",
+    ], true);
+    debug.assert(vmovs(ws.as_slice()) == 2, "the first cast copies, the source is read again");
+}
+
+test fn lookup_writes_its_register() {
+    let ws = code_of(&[
+        "fn @0 t.f(t1, t1, t8) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t8):",
+        "  %3 = vec.lookup t1 %0 %1",
+        "  br b1(%1, 0)",
+        "b1(%4: t1, %5: t8):",
+        "  %6 = vec.xor t1 %4 %3",
+        "  %7 = add.wrap t8 %5 1",
+        "  %8 = lt t11 %7 %2",
+        "  cbr %8 b1(%6, %7) b2()",
+        "b2():",
+        "  %9 = vec.sub.sat t1 %6 %3",
+        "  ret %9",
+        "}",
+    ], true);
+    let s = ws.as_slice();
+    let mut from_tbl = 0u32;
+    for i in 0..s.len() {
+        if (s[i] & RRR) != TBL_V { continue; }
+        let rd = s[i] & 31u32;
+        from_tbl = from_tbl + hits(&s[i + 1..s.len()], RRR | (31u32 << 5), ORR_V | (rd << 5) | (rd << 16));
+    }
+    debug.assert(hits(s, RRR, TBL_V) == 1 && from_tbl == 0, "no copy of the table result");
+}

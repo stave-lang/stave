@@ -167,46 +167,11 @@ pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
     return min(max(x, lo), hi);
 }
 
-// IEEE-754 correctly rounded f64 square root via bit-by-bit integer root extraction.
 pub fn sqrt(x: f64) -> f64 {
-    let mut ix = mem.f64_bits(x);
-    if (ix & 0x7FFF_FFFF_FFFF_FFFF) == 0 { return x; }
-    if (ix & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 {
-        if (ix & 0x000F_FFFF_FFFF_FFFF) != 0 { return x + x; }
-        return if (ix >> 63) == 0 then x else mem.f64_from_bits(QNAN_F64_BITS);
-    }
-    if (ix >> 63) != 0 { return mem.f64_from_bits(QNAN_F64_BITS); }
-    let mut m = ((ix >> 52) & 0x7FF) as% i32;
-    ix = ix & 0x000F_FFFF_FFFF_FFFF;
-    if m == 0 {
-        let sh = (ix.clz() as% i32) - 11;
-        ix = ix << (sh as% u64);
-        m = 1 - sh;
-    } else {
-        ix = ix | 0x0010_0000_0000_0000;
-    }
-    let mut e = m - 1023;
-    if (e & 1) != 0 {
-        ix = ix << 1;
-        e = e - 1;
-    }
-    let mut q: u64 = 0;
-    let mut s0: u64 = 0;
-    let mut rem = ix << 1;
-    let mut b: u64 = 1u64 << 53;
-    while b != 0 {
-        let t = s0 + b;
-        if t <= rem {
-            rem = rem - t;
-            s0 = s0 + (b << 1);
-            q = q + b;
-        }
-        rem = rem << 1;
-        b = b >> 1;
-    }
-    let mant = ((q >> 1) + (q & 1)) & 0x000F_FFFF_FFFF_FFFF;
-    let bexp = (((e >> 1) + 1023) as% u64) << 52;
-    return mem.f64_from_bits(bexp | mant);
+    if x < 0.0 { return mem.f64_from_bits(QNAN_F64_BITS); }
+    let mut r: [f64; 2] = [0.0; 2];
+    f64x2.splat(x).sqrt().store(&mut r, 0);
+    return r[0];
 }
 
 // ---- f32 helpers ----
@@ -320,44 +285,10 @@ pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 }
 
 pub fn sqrt_f32(x: f32) -> f32 {
-    let mut ix = mem.f32_bits(x);
-    if (ix & 0x7FFF_FFFF) == 0 { return x; }
-    if (ix & 0x7F80_0000) == 0x7F80_0000 {
-        if (ix & 0x007F_FFFF) != 0 { return x + x; }
-        return if (ix >> 31) == 0 then x else mem.f32_from_bits(QNAN_F32_BITS);
-    }
-    if (ix >> 31) != 0 { return mem.f32_from_bits(QNAN_F32_BITS); }
-    let mut m = ((ix >> 23) & 0xFF) as% i32;
-    ix = ix & 0x007F_FFFF;
-    if m == 0 {
-        let sh = (ix.clz() as% i32) - 8;
-        ix = ix << (sh as% u32);
-        m = 1 - sh;
-    } else {
-        ix = ix | 0x0080_0000;
-    }
-    let mut e = m - 127;
-    if (e & 1) != 0 {
-        ix = ix << 1;
-        e = e - 1;
-    }
-    let mut q: u32 = 0;
-    let mut s0: u32 = 0;
-    let mut rem = ix << 1;
-    let mut b: u32 = 1u32 << 24;
-    while b != 0 {
-        let t = s0 + b;
-        if t <= rem {
-            rem = rem - t;
-            s0 = s0 + (b << 1);
-            q = q + b;
-        }
-        rem = rem << 1;
-        b = b >> 1;
-    }
-    let mant = ((q >> 1) + (q & 1)) & 0x007F_FFFF;
-    let bexp = (((e >> 1) + 127) as% u32) << 23;
-    return mem.f32_from_bits(bexp | mant);
+    if x < 0.0f32 { return mem.f32_from_bits(QNAN_F32_BITS); }
+    let mut r: [f32; 4] = [0.0f32; 4];
+    f32x4.splat(x).sqrt().store(&mut r, 0);
+    return r[0];
 }
 
 // ---- double-double & scaling internals ----

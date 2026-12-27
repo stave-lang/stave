@@ -1,0 +1,128 @@
+//~ STDOUT run_wasm_math_sqrt_bits.stdout
+import std.debug;
+import std.io;
+import std.math;
+import std.mem;
+
+const QNAN32: u32 = 0x7FC0_0000;
+const QNAN64: u64 = 0x7FF8_0000_0000_0000;
+
+fn root_bits(significand: u64, top: u64) -> u64 {
+    let mut q: u64 = 0;
+    let mut twice: u64 = 0;
+    let mut rem = significand << 1;
+    let mut b = top;
+    while b != 0 {
+        let t = twice + b;
+        if t <= rem {
+            rem = rem - t;
+            twice = twice + (b << 1);
+            q = q + b;
+        }
+        rem = rem << 1;
+        b = b >> 1;
+    }
+    return (q >> 1) + (q & 1);
+}
+
+fn soft32(bits: u32) -> u32 {
+    if (bits & 0x7FFF_FFFF) == 0 || bits == 0x7F80_0000 { return bits; }
+    if (bits >> 31) != 0 { return QNAN32; }
+    let mut exp = ((bits >> 23) as% i32) - 127;
+    let mut m = (bits & 0x007F_FFFF) as u64;
+    if exp == -127 {
+        exp = -126;
+        while m < 0x0080_0000 {
+            m = m << 1;
+            exp = exp - 1;
+        }
+    } else {
+        m = m | 0x0080_0000;
+    }
+    if (exp & 1) != 0 {
+        m = m << 1;
+        exp = exp - 1;
+    }
+    let r = root_bits(m, 1u64 << 24);
+    return ((((exp >> 1) + 127) as% u32) << 23) | ((r & 0x007F_FFFF) as% u32);
+}
+
+fn soft64(bits: u64) -> u64 {
+    if (bits & 0x7FFF_FFFF_FFFF_FFFF) == 0 || bits == 0x7FF0_0000_0000_0000 { return bits; }
+    if (bits >> 63) != 0 { return QNAN64; }
+    let mut exp = ((bits >> 52) as% i32) - 1023;
+    let mut m = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == -1023 {
+        exp = -1022;
+        while m < 0x0010_0000_0000_0000 {
+            m = m << 1;
+            exp = exp - 1;
+        }
+    } else {
+        m = m | 0x0010_0000_0000_0000;
+    }
+    if (exp & 1) != 0 {
+        m = m << 1;
+        exp = exp - 1;
+    }
+    let r = root_bits(m, 1u64 << 53);
+    return ((((exp >> 1) + 1023) as% u64) << 52) | (r & 0x000F_FFFF_FFFF_FFFF);
+}
+
+fn check32(bits: u32) {
+    let got = mem.f32_bits(math.sqrt_f32(mem.f32_from_bits(bits)));
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        debug.assert((got & 0x7FC0_0000) == 0x7FC0_0000, "sqrt_f32 of a NaN is a quiet NaN");
+    } else {
+        debug.assert(got == soft32(bits), "sqrt_f32 is the rounded root, bit for bit");
+    }
+}
+
+fn check64(bits: u64) {
+    let got = mem.f64_bits(math.sqrt(mem.f64_from_bits(bits)));
+    if (bits & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000 {
+        debug.assert((got & QNAN64) == QNAN64, "sqrt of a NaN is a quiet NaN");
+    } else {
+        debug.assert(got == soft64(bits), "sqrt is the rounded root, bit for bit");
+    }
+}
+
+fn next(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    *state = x;
+    return x;
+}
+
+fn main() -> i32 {
+    let edge32: [u32; 24] = [
+        0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x0000_0002, 0x0000_0003,
+        0x007F_FFFF, 0x807F_FFFF, 0x0080_0000, 0x0080_0001, 0x3F7F_FFFF, 0x3F80_0000,
+        0x3F80_0001, 0x4000_0000, 0x4040_0000, 0x407F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF,
+        0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0xFF81_2345, 0x7FC0_0000, 0xFFC1_2345,
+    ];
+    for i in 0..edge32.len() { check32(edge32[i]); }
+    let edge64: [u64; 24] = [
+        0x0000_0000_0000_0000, 0x8000_0000_0000_0000, 0x0000_0000_0000_0001, 0x8000_0000_0000_0001,
+        0x0000_0000_0000_0002, 0x0000_0000_0000_0003, 0x000F_FFFF_FFFF_FFFF, 0x800F_FFFF_FFFF_FFFF,
+        0x0010_0000_0000_0000, 0x0010_0000_0000_0001, 0x3FEF_FFFF_FFFF_FFFF, 0x3FF0_0000_0000_0000,
+        0x3FF0_0000_0000_0001, 0x4000_0000_0000_0000, 0x4008_0000_0000_0000, 0x400F_FFFF_FFFF_FFFF,
+        0x7FEF_FFFF_FFFF_FFFF, 0xFFEF_FFFF_FFFF_FFFF, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000,
+        0x7FF0_0000_0000_0001, 0xFFF1_2345_6789_ABCD, 0x7FF8_0000_0000_0000, 0xFFF8_0000_0000_0001,
+    ];
+    for i in 0..edge64.len() { check64(edge64[i]); }
+    debug.assert(mem.f32_bits(math.sqrt_f32(-1.0f32)) == QNAN32, "sqrt_f32(-1) is the positive quiet NaN");
+    debug.assert(mem.f64_bits(math.sqrt(-1.0)) == QNAN64, "sqrt(-1) is the positive quiet NaN");
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..20000u32 {
+        let r = next(&mut state);
+        check32(r as% u32);
+        check32((r >> 32) as% u32 & 0x007F_FFFF);
+        check64(r);
+        check64(r & 0x000F_FFFF_FFFF_FFFF);
+    }
+    io.print("run_wasm_math_sqrt_bits ok\n");
+    return 0;
+}

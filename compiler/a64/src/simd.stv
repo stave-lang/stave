@@ -18,6 +18,7 @@ import std.vec;
 const NO_SHIFT: enc.ImmShift = enc.ImmShift.Lsl(0u8);
 const BIT_ONES: u64 = 0x0101_0101_0101_0101u64;
 const BIT_GATHER: u64 = 0x0102_0408_1020_4080u64;
+const ZERO_ARM_WINDOW: u32 = 64u32;
 
 fn arg_is_val(g: &cg.Cg, a: cg.Args, idx: u32, p: u32) -> bool {
     if idx >= a.n { return false; }
@@ -45,6 +46,50 @@ pub fn in_place(g: &cg.Cg, op: u16, k: u32, p: u32) -> bool {
         let a = g.args(k);
         if a.n != 3u32 { return false; }
         return arg_is_val(g, a, 2u32, p) || (!arg_is_val(g, a, 0u32, p) && !arg_is_val(g, a, 1u32, p));
+    }
+    if op == tk.IR_T_MASK_DOT_SELECT {
+        let a = g.args(k);
+        return a.n == 3u32 && (is_zero_splat(g, g.opnd(a.lo + 1u32)) || is_zero_splat(g, g.opnd(a.lo + 2u32)));
+    }
+    return false;
+}
+
+fn is_zero_splat(g: &cg.Cg, o: cg.Opnd) -> bool {
+    if !g.rel || o.kind != model.O_VALUE { return false; }
+    let vi = o.id as usize;
+    if vi >= g.an.def_inst.len() { return false; }
+    let d = g.an.def_inst.as_slice()[vi];
+    if d == cg.NONE || g.op(d) != tk.IR_T_VEC_DOT_SPLAT { return false; }
+    let a = g.args(d);
+    if a.n != 1u32 { return false; }
+    return match g.scalar_const_bits(g.opnd(a.lo)) {
+        Option.Some(bits) => bits == 0u64,
+        Option.None => false,
+    };
+}
+
+fn is_zero_arm_only(g: &cg.Cg, i: u32) -> bool {
+    let v = g.ins_res(i);
+    if v == cg.NONE || !is_zero_splat(g, cg.Opnd.{ kind: model.O_VALUE, id: v }) { return false; }
+    let vi = v as usize;
+    if vi >= g.an.uses.len() || vi >= g.an.def_blk.len() { return false; }
+    let want = g.an.uses.as_slice()[vi] as u32;
+    let blk = g.an.def_blk.as_slice()[vi];
+    if want == 0u32 || want == 255u32 || blk == cg.NONE { return false; }
+    let b = (g.blk_lo as usize) + (blk as usize);
+    let ih = g.m.blk_ins_lo.as_slice()[b] + g.m.blk_ins_n.as_slice()[b];
+    let mut seen = 0u32;
+    let mut k = i + 1u32;
+    while k < ih && k - i <= ZERO_ARM_WINDOW {
+        if g.op(k) == tk.IR_T_MASK_DOT_SELECT {
+            let a = g.args(k);
+            if a.n == 3u32 {
+                if arg_is_val(g, a, 1u32, v) { seen = seen + 1u32; }
+                if arg_is_val(g, a, 2u32, v) { seen = seen + 1u32; }
+            }
+            if seen == want { return true; }
+        }
+        k = k + 1u32;
     }
     return false;
 }
@@ -468,6 +513,7 @@ fn emit_splat(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let arr = arr_of(vt);
     match g.scalar_const_bits(a0) {
         Option.Some(bits) => {
+            if is_zero_arm_only(g, i) { return Result.Ok(()); }
             let (lo, has_hi, hi) = splat_bits(arr, bits);
             if !is_movi(lo, has_hi, hi) {
                 let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
@@ -1292,6 +1338,10 @@ fn emit_bitcast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
     let (a, _) = use_v(g, a0)?;
+    let vi = a0.id as usize;
+    if g.rel && g.an.is_last_use(args.lo as usize) && vi < g.an.end.len() && g.an.end.as_slice()[vi] == g.cur {
+        g.release(a0.id);
+    }
     return set_v(g, v, a);
 }
 
@@ -1905,17 +1955,18 @@ fn emit_lookup(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let a1 = g.arg(args, 1u32)?;
     let (tbl, tt) = use_v(g, a0)?;
     let (idx, it) = use_v(g, a1)?;
-    let rd = g.tmp_f()?;
     if tt.lane == abi.LANE_B && it.lane == abi.LANE_B {
-        let clean = g.tmp_f()?;
         let mut table = tbl;
         if tt.size != 16 {
+            let clean = g.tmp_f()?;
             cg.ck(g.a.dup_scalar(cg.enc_lane(abi.lane_of(tt.size as u32)), clean, tbl, 0u32))?;
             table = clean;
         }
+        let rd = g.dst_vec(v)?;
         cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(tt.size), rd, table, 1u8, idx))?;
         return set_v(g, v, rd);
     }
+    let rd = g.tmp_f()?;
     let base = g.tmp_g()?;
     let tmp_off = g.an.vtmp_off as i64;
     g.add_imm(base, cg.SP, tmp_off)?;
@@ -2376,7 +2427,21 @@ fn emit_mask_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         let a0 = g.arg(args, 0u32)?;
         let a1 = g.arg(args, 1u32)?;
         let a2 = g.arg(args, 2u32)?;
+        let z1 = is_zero_splat(g, a1);
+        let z2 = is_zero_splat(g, a2);
+        if z1 && z2 {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.movi(enc.Arr.B16, rd, 0u8, NO_SHIFT))?;
+            return set_v(g, v, rd);
+        }
         let (m, _) = use_v(g, a0)?;
+        if z1 || z2 {
+            let (x, _) = use_v(g, if z1 then a2 else a1)?;
+            let rd = g.dst_vec(v)?;
+            let kind = if z1 then enc.VLogic.Bic else enc.VLogic.And;
+            cg.ck(g.a.vlogic(kind, enc.Arr.B16, rd, x, m))?;
+            return set_v(g, v, rd);
+        }
         let (a, _) = use_v(g, a1)?;
         let (c, _) = use_v(g, a2)?;
         let rd = g.dst_vec(v)?;

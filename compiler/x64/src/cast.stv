@@ -531,8 +531,6 @@ impl cg.Cg {
         }
     }
 
-    // v = the int a wrapped to t, narrower than 64 bits, in one move: in place when a's register
-    // dies here, else from that register or a's home into a fresh one (a stays where it is).
     fn wrap_int(&mut self, a: cg.Opnd, t: arith.IntTy, v: u32) -> Result<(), cg.Fault> {
         if a.kind == model.O_VALUE {
             let vi = a.id as usize;
@@ -553,9 +551,55 @@ impl cg.Cg {
                 _ => {}
             }
         }
+        let lim = 1u64 << ((if t.signed then t.bits - 1 else t.bits) as u64);
+        let keeps = self.rel && self.known_below(a, lim);
         let r = self.take_g(a)?;
-        self.norm(r, t)?;
+        if !keeps { self.norm(r, t)?; }
         return self.bind_g(v, r);
+    }
+
+    fn plain_below(&self, o: cg.Opnd, lim: u64) -> bool {
+        match self.int_const(o) {
+            Option.Some(c) => { return c.hi == 0 && c.lo < lim; }
+            Option.None => {}
+        }
+        if o.kind != model.O_VALUE { return false; }
+        match self.osk(o) {
+            Option.Some(k) => {
+                return match int_like(k) {
+                    Option.Some(t) => !t.signed && t.bits < 64 && (1u64 << (t.bits as u64)) <= lim,
+                    Option.None => false,
+                };
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    fn known_below(&mut self, a: cg.Opnd, lim: u64) -> bool {
+        let mut o = a;
+        for _ in 0..4u32 {
+            if self.plain_below(o, lim) { return true; }
+            if o.kind != model.O_VALUE { return false; }
+            let i = self.def_of(o.id);
+            if i == cg.NONE { return false; }
+            let op = self.op(i);
+            let ia = self.args(i);
+            if op == tk.IR_T_KW_AND && ia.n == 2 { return self.plain_below(self.opnd(ia.lo), lim) || self.plain_below(self.opnd(ia.lo + 1), lim); }
+            if (op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP) && ia.n == 2 {
+                match self.int_const(self.opnd(ia.lo + 1)) {
+                    Option.Some(c) => {
+                        return match self.sk(self.ins_ty(i)) {
+                            Option.Some(cg.Sk.Int(t)) => !t.signed && c.hi == 0 && c.lo < (t.bits as u64) && (0xffff_ffff_ffff_ffffu64 >> (64 - (t.bits as u64) + c.lo)) < lim,
+                            _ => false,
+                        };
+                    }
+                    Option.None => { return false; }
+                }
+            }
+            if op != tk.IR_T_KW_CAST || ia.n != 1 { return false; }
+            o = self.opnd(ia.lo);
+        }
+        return false;
     }
 
     // Clamps the normalized value r of source type s to the range of t.

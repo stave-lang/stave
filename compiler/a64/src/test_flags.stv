@@ -50,12 +50,12 @@ fn compile_fn(m: &model.Module, f: u32, release: bool) -> (asm.FuncCode, analysi
     return (code, an);
 }
 
-fn word_at(code: &[u8], idx: usize) -> u32 {
+pub fn word_at(code: &[u8], idx: usize) -> u32 {
     let o = idx * 4;
     return (code[o] as u32) | ((code[o + 1] as u32) << 8) | ((code[o + 2] as u32) << 16) | ((code[o + 3] as u32) << 24);
 }
 
-fn count_masked(code: &[u8], mask: u32, val: u32) -> usize {
+pub fn count_masked(code: &[u8], mask: u32, val: u32) -> usize {
     let mut c: usize = 0;
     let n = code.len() / 4;
     for i in 0..n {

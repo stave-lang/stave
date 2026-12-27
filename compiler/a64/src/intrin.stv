@@ -701,19 +701,13 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.StaticAddr => { return emit_static_addr(g, args, res); }
         Intr.ThreadClone => { return emit_thread_clone(g, args, res); }
         Intr.ThreadBlock => {
-            g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("thread_block argument count")); }
-            if profile.is_darwin(g.m.target) {
-                cg.ck(g.a.mov(cg.X, cg.xr(0), cg.xr(28)))?;
-            } else if g.m.target == profile.TARGET_NONE {
-                cg.ck(g.a.mrs_tpidr_el1(cg.xr(0)))?;
-            } else {
-                cg.ck(g.a.mrs_tpidr_el0(cg.xr(0)))?;
-                if g.cx.is_dynamic() {
-                    cg.ck(g.a.ldr(inst.MemSize.X, cg.xr(0), inst.Addr.Off(cg.xr(0), 16)))?;
-                }
-            }
-            return bind_x0(g, res);
+            let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
+            if profile.is_darwin(g.m.target) { return cg.ck(g.a.mov(cg.X, rd, cg.xr(28))); }
+            if g.m.target == profile.TARGET_NONE { return cg.ck(g.a.mrs_tpidr_el1(rd)); }
+            cg.ck(g.a.mrs_tpidr_el0(rd))?;
+            if g.cx.is_dynamic() { return cg.ck(g.a.ldr(inst.MemSize.X, rd, inst.Addr.Off(rd, 16))); }
+            return Result.Ok(());
         }
         Intr.SetThreadBlock => {
             g.flush_all()?;

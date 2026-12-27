@@ -197,6 +197,7 @@ pub struct Builder {
     pub lp_drops: vec.Vec<u32>,
     pub lp_made: vec.Vec<u32>,
     pub lp_open: vec.Vec<u32>,
+    pub cycles: vec.Vec<u32>,
     // the temporaries of the open statements with drop glue that still hold their value, and
     // every temporary they made
     pub temps: vec.Vec<u32>,
@@ -253,6 +254,7 @@ pub fn builder() -> Builder {
         lp_drops: vec.Vec::<u32>.new(),
         lp_made: vec.Vec::<u32>.new(),
         lp_open: vec.Vec::<u32>.new(),
+        cycles: vec.Vec::<u32>.new(),
         temps: vec.Vec::<u32>.new(),
         made: vec.Vec::<u32>.new(),
         os_node: vec.Vec::<u32>.new(),
@@ -900,6 +902,7 @@ impl Builder {
         self.lp_drops.clear();
         self.lp_made.clear();
         self.lp_open.clear();
+        self.cycles.clear();
         self.temps.clear();
         self.made.clear();
         self.close_stmts(0);

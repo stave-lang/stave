@@ -44,6 +44,9 @@ pub const R_A64_LDST_LO12: u8 = 6;
 pub const R_A64_PREL32: u8 = 11;
 pub const N_RELOC_KINDS: u8 = 12;
 
+pub const FEATURE_BTI: u32 = 1;
+pub const FEATURE_PAC: u32 = 2;
+
 // The results of a definition.
 pub const DEF_OK: u8 = 0;
 pub const DEF_UNKNOWN: u8 = 1;
@@ -76,6 +79,8 @@ pub struct Options {
     pub phys_addr: u64,
     pub gnu_stack: bool,
     pub bti: bool,
+    pub pac_ret: bool,
+    pub feature_1: u32,
 }
 
 impl Options {
@@ -102,6 +107,8 @@ impl Options {
             phys_addr: 0,
             gnu_stack: true,
             bti: false,
+            pac_ret: false,
+            feature_1: 0,
         };
     }
 

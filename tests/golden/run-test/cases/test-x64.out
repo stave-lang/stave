@@ -26,6 +26,10 @@ ok        test test_k.k_shr_wrap_all_widths_and_aliasing
 ok        test test_k.k_malformed_and_fault_arms
 ok        test test_k.k_feature_mode_and_encoding_checks
 ok        test test_k.two_nans_of_max_num_take_their_sum
+ok        test test_w13_xmem.a_32_bit_load_is_an_operand_of_its_reader
+ok        test test_w13_xmem.a_wrapping_update_runs_in_memory
+ok        test test_w13_xmem.an_update_that_is_not_one_write_of_one_place_keeps_its_load
+ok        test test_w13_xmem.constant_offsets_go_into_the_memory_operand
 ok        test test_func.release_code_generation_compiles_with_inline_epilogue
 ok        test test_func.a_reused_scratch_compiles_as_a_fresh_one_after_any_fn_and_after_a_fault
 ok        test test_func.a_fn_without_values_has_no_frame
@@ -55,6 +59,15 @@ ok        test test_enc_scalar.immediates_sign_extend_from_operand_size
 ok        test test_enc_scalar.rejected_forms_write_nothing
 ok        test test_enc_scalar.decimal_text_of_extremes
 ok        test test_enc_scalar.put_le_truncates_two_complement
+ok        test test_w13_xsimd.a_lookup_by_proved_indices_is_one_pshufb
+ok        test test_w13_xsimd.a_select_with_a_zero_arm_is_one_and
+ok        test test_w13_xsimd.a_mask_in_xmm0_is_blended_by_in_place
+ok        test test_w13_xsimd.a_wide_lookup_by_low_indices_reads_the_low_half
+ok        test test_w13_xsimd.the_and_overwrites_the_operand_that_dies
+ok        test test_w13_xsimd.a_select_without_a_zero_arm_stays_a_blend
+ok        test test_w13_xsimd.a_lookup_by_other_indices_saturates
+ok        test test_w13_xsimd.a_zero_with_another_reader_is_still_made
+ok        test test_w13_xsimd.a_constant_arm_beside_a_zero_arm_is_read_from_the_pool
 ok        test test_lib.the_thunk_of_an_export_with_eight_params
 ok        test test_lib.names_and_sizes_that_do_not_fit
 ok        test test_lib.a_float_export_passes_its_values_in_vector_registers
@@ -119,6 +132,15 @@ ok        test test_ops.float_constants_are_pool_operands
 ok        test test_ops.large_zst_stride_and_slot_align
 ok        test test_ops.loads_fold_into_their_one_use
 ok        test test_ops.products_by_a_constant_compare_the_operand
+ok        test test_w13_rot.other_pairs_of_shifts_stay
+ok        test test_w13_rot.not_of_an_i32_keeps_its_sign_bits
+ok        test test_w13_rot.halves_of_other_types_stay
+ok        test test_w13_rot.a_value_that_may_not_fit_is_extended
+ok        test test_w13_rot.halves_far_from_their_or_or_across_a_call_stay
+ok        test test_w13_rot.a_rotated_operand_read_later_stays_whole
+ok        test test_w13_rot.a_value_that_fits_is_not_extended_again
+ok        test test_w13_rot.halves_of_a_u32_rotation_are_one_ror
+ok        test test_w13_rot.amounts_of_wrapping_shifts_are_masked_where_the_shift_does_not
 ok        test test_cg.op_families_are_the_spellings_of_the_grammar
 ok        test test_cg.displacements_stay_in_32_bits
 ok        test test_cg.a_type_without_a_class_is_refused_in_stage0s_words
@@ -166,4 +188,14 @@ ok        test test_module.only_strings_the_module_names_are_written
 ok        test test_module.ret_of_bodiless_fn_is_unsupported
 ok        test test_map.a_release_map_names_every_place_and_changes_no_byte
 ok        test test_map.a_debug_map_names_every_place_and_changes_no_byte
-test fns: 166 passed, 0 failed, 0 not run
+ok        test test_w13_sel.a_wide_mask_keeps_its_upper_bits
+ok        test test_w13_sel.a_select_on_masked_bits_of_a_debug_build_stays
+ok        test test_w13_sel.a_negation_that_can_overflow_still_traps_before_its_select
+ok        test test_w13_sel.a_select_on_masked_bits_is_test_then_cmov
+ok        test test_w13_sel.narrow_values_are_picked_as_whole_registers
+ok        test test_w13_sel.a_condition_read_twice_keeps_its_setcc
+ok        test test_w13_sel.the_select_never_writes_what_its_test_reads
+ok        test test_w13_sel.a_compare_never_crosses_a_call
+ok        test test_w13_sel.a_float_compare_keeps_its_own_flags
+ok        test test_w13_sel.a_compare_reaches_its_select_over_other_instructions
+test fns: 198 passed, 0 failed, 0 not run

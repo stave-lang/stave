@@ -1,4 +1,5 @@
 import clean;
+import fill;
 import hoist;
 import phase;
 import unroll;
@@ -9,10 +10,14 @@ fn again(b: &mut clean.Body, cx: &phase.Cx, w: &mut phase.Work) {
     let _ = w.flow.ready(b);
 }
 
-pub fn run(b: &mut clean.Body, cx: &phase.Cx, _f: u32, w: &mut phase.Work, _again: bool) -> bool {
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again: bool) -> bool {
     let made = w.flow.ready(b);
     if w.flow.loops() == 0 { return false; }
     let mut changed = false;
+    if fill.run(b, cx, f, w) {
+        again(b, cx, w);
+        changed = true;
+    }
     if cx.lim.unroll_trip > 0 && unroll.run(b, cx, w) {
         again(b, cx, w);
         changed = true;

@@ -2058,6 +2058,26 @@ impl Cg {
         self.vreg.as_mut_slice()[v as usize] = NOREG;
     }
 
+    pub fn take_over_g(&mut self, i: u32, k: u32, v: u32) -> bool {
+        let a = self.args(i);
+        if k >= a.n || self.hint != NOREG { return false; }
+        let o = self.opnd(a.lo + k);
+        let x = o.id as usize;
+        if o.kind != model.O_VALUE || o.id == v || x >= self.vreg.len() || x >= self.an.end.len() { return false; }
+        if !self.an.is_last_use((a.lo + k) as usize) || self.an.end.as_slice()[x] != self.cur { return false; }
+        if self.owned(o.id).is_some() || self.owned(v).is_some() { return false; }
+        match self.vkind(v) {
+            analysis.Vk.Gpr(_) => {}
+            _ => { return false; }
+        }
+        let r = self.vreg.as_slice()[x];
+        if r == NOREG || (self.gocc & (1u32 << (r as u32))) == 0 || self.gval[r as usize] != o.id { return false; }
+        self.release(o.id);
+        self.touch_g(r);
+        self.bind_g_at(v, r, true, true);
+        return true;
+    }
+
     pub fn tmp_mark(&self) -> [u32; 4] {
         return [self.gtmp, self.ftmp, self.gpin, self.fpin];
     }

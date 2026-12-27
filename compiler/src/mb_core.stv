@@ -599,6 +599,15 @@ impl mb.Builder {
         self.lp_open.push(self.os_node.len() as% u32);
     }
 
+    pub fn open_cycle(&mut self) {
+        self.cycles.push(self.sc_lo.len() as% u32);
+    }
+
+    pub fn close_cycle(&mut self) {
+        let n = self.cycles.len() - 1;
+        self.cycles.truncate(n);
+    }
+
     // The innermost loop ends: its row (head, exit, the first block after its blocks).
     pub fn pop_loop(&mut self, m: &mut mir.Mir, head: u32, exit: u32) {
         let n = self.lp_head.len() - 1;
@@ -608,6 +617,7 @@ impl mb.Builder {
         self.lp_drops.truncate(n);
         self.lp_made.truncate(n);
         self.lp_open.truncate(n);
+        self.close_cycle();
         m.lp_head.push(head);
         m.lp_exit.push(exit);
         m.lp_end.push(self.k.len() as% u32);
@@ -625,6 +635,7 @@ impl mb.Builder {
             let _ = self.new_block();
             self.goto(head);
             self.switch_to(head);
+            self.open_cycle();
             let i = self.open_stmt(x, c);
             self.f.as_mut_slice()[top].ph = 1;
             self.f.as_mut_slice()[top].a = head;
@@ -657,6 +668,7 @@ impl mb.Builder {
             let exit = self.new_block();
             self.goto(body);
             self.switch_to(body);
+            self.open_cycle();
             self.push_loop(body, exit);
             self.f.as_mut_slice()[top].ph = 1;
             self.f.as_mut_slice()[top].a = body;

@@ -25,11 +25,11 @@ bounds audit reads the facts of a test from the block behind it.
 
 ## 2. Order
 
-    unroll ; C* ; unswitch ; C* ; hoist
+    fill ; C* ; unroll ; C* ; unswitch ; C* ; hoist
 
 `C*` runs only when the step in front of it changed the body, and the loops are found anew after it.
-Each step reads the loops once and collects its edits. Unrolling and unswitching go through the loops
-in the order of their heads, hoisting from the innermost loop out.
+Each step reads the loops once and collects its edits. `fill` is section 7. Unrolling and unswitching
+go through the loops in the order of their heads, hoisting from the innermost loop out.
 
 ## 3. Unrolling
 
@@ -111,3 +111,31 @@ signal handler: it reports the address of the fault.
 
 A store never moves over a call that may write and never into a loop. On no way through the fn are there
 more stores than before.
+
+## 7. Fills
+
+A loop that fills a slot goes when every element it writes is written again before anything reads it:
+its head then branches to its exit. The loop has this form:
+
+- a head with one param that starts at 0 and one instruction, `lt` of the param against a constant `n`,
+  and one more block, which stores one value to element `i` of the slot, adds 1 to the param, and holds
+  removable instructions besides;
+- the slot is of an array type with at least `n` elements, `n` at most 4096, and has not escaped;
+- nothing outside the loop reads the param or the test.
+
+To show that the elements are written again, the code behind the exit is walked along the one way that
+runs. Params and results hold their int where all operands are known ints; every other value is unknown.
+The loop goes when the walk has met a store to each whole element below `n`. It stays when, before that,
+the walk meets
+
+- a load of an element not yet written, of the whole array, or at an index that is not known, or any use
+  of an address of the slot but a step to a part, a load, and the address of a store;
+- a branch on an unknown value, a `switch`, a `return`, or the head of the loop itself;
+- a call other than the store of the call-site word, a fence, or an intrinsic other than those that only
+  give an address or a table;
+- an instruction that may trap, unless the module has a `main` and the target is not `aarch64-none`, or
+  its operands are known and it does not trap (O7);
+- the end of its work: 32768 instructions for all loops of a body.
+
+The facts are LC and O7 of [soundness.md](soundness.md) "Memory facts", use 2. Tests:
+`compiler/opt/src/test_w13_zero.stv`, one per reason to stay.

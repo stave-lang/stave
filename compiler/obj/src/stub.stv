@@ -97,6 +97,30 @@ const C_START_A64: [u8; 56] = [
     0x00, 0x00, 0x20, 0xd4,
 ];
 
+const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
+const PACIASP: [u8; 4] = [0x3f, 0x23, 0x03, 0xd5];
+const AUTIASP: [u8; 4] = [0xbf, 0x23, 0x03, 0xd5];
+
+fn start_a64(bti: bool, body: &[u8]) -> (vec.Vec<u8>, u32) {
+    let mut code = vec.Vec::<u8>.with_capacity(body.len() + BTI_C.len());
+    if bti { code.extend_from_slice(&BTI_C); }
+    let at = code.len() as% u32;
+    code.extend_from_slice(body);
+    return (code, at);
+}
+
+fn c_main_a64(pac_ret: bool) -> (vec.Vec<u8>, u32) {
+    let ret = C_MAIN_A64.len() - 4;
+    let mut code = vec.Vec::<u8>.with_capacity(C_MAIN_A64.len() + PACIASP.len() + AUTIASP.len());
+    code.extend_from_slice(&C_MAIN_A64[0..4]);
+    if pac_ret { code.extend_from_slice(&PACIASP); }
+    let at = (code.len() - 4) as% u32;
+    code.extend_from_slice(&C_MAIN_A64[4..ret]);
+    if pac_ret { code.extend_from_slice(&AUTIASP); }
+    code.extend_from_slice(&C_MAIN_A64[ret..C_MAIN_A64.len()]);
+    return (code, at);
+}
+
 pub fn add_c_start(img: &mut image.Image, c_entry: u32, c_table: u32, libc_start_main: u32) -> u8 {
     if (c_entry as usize) >= img.len() || (c_table as usize) >= img.len() || (libc_start_main as usize) >= img.len() { return image.DEF_UNKNOWN; }
     let mid = img.declare(mem.str_bytes(C_MAIN));
@@ -113,18 +137,20 @@ pub fn add_c_start(img: &mut image.Image, c_entry: u32, c_table: u32, libc_start
         let _ = img.set_entry(id);
         return image.DEF_OK;
     }
-    let rm = img.define_func(mid, &C_MAIN_A64);
+    let (main_code, ma) = c_main_a64(img.opts.pac_ret);
+    let rm = img.define_func(mid, main_code.as_slice());
     if rm != image.DEF_OK { return rm; }
-    let _ = img.add_reloc(16, image.R_A64_ADR_PAGE21, c_table, 0);
-    let _ = img.add_reloc(20, image.R_A64_ADD_LO12, c_table, 0);
-    let _ = img.add_reloc(24, image.R_A64_BRANCH26, c_entry, 0);
+    let _ = img.add_reloc(ma + 16, image.R_A64_ADR_PAGE21, c_table, 0);
+    let _ = img.add_reloc(ma + 20, image.R_A64_ADD_LO12, c_table, 0);
+    let _ = img.add_reloc(ma + 24, image.R_A64_BRANCH26, c_entry, 0);
     let id = img.declare(mem.str_bytes(START));
-    let rs = img.define_func(id, &C_START_A64);
+    let (start_code, sa) = start_a64(img.opts.bti, &C_START_A64);
+    let rs = img.define_func(id, start_code.as_slice());
     if rs != image.DEF_OK { return rs; }
-    let _ = img.add_reloc(32, image.R_A64_ADR_PAGE21, mid, 0);
-    let _ = img.add_reloc(36, image.R_A64_ADD_LO12, mid, 0);
-    let _ = img.add_reloc(40, image.R_A64_ADR_PAGE21, libc_start_main, 0);
-    let _ = img.add_reloc(44, image.R_A64_LDST_LO12 + 3, libc_start_main, 0);
+    let _ = img.add_reloc(sa + 32, image.R_A64_ADR_PAGE21, mid, 0);
+    let _ = img.add_reloc(sa + 36, image.R_A64_ADD_LO12, mid, 0);
+    let _ = img.add_reloc(sa + 40, image.R_A64_ADR_PAGE21, libc_start_main, 0);
+    let _ = img.add_reloc(sa + 44, image.R_A64_LDST_LO12 + 3, libc_start_main, 0);
     let _ = img.set_entry(id);
     return image.DEF_OK;
 }
@@ -137,9 +163,10 @@ pub fn add_start(img: &mut image.Image, entry: u32) -> u8 {
         if r != image.DEF_OK { return r; }
         let _ = img.add_reloc(10, image.R_X86_PC32, entry, -4);
     } else {
-        let r = img.define_func(id, &START_A64);
+        let (code, at) = start_a64(img.opts.bti, &START_A64);
+        let r = img.define_func(id, code.as_slice());
         if r != image.DEF_OK { return r; }
-        let _ = img.add_reloc(12, image.R_A64_BRANCH26, entry, 0);
+        let _ = img.add_reloc(at + 12, image.R_A64_BRANCH26, entry, 0);
     }
     let _ = img.set_entry(id);
     return image.DEF_OK;
