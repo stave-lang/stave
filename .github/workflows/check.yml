@@ -262,9 +262,15 @@ jobs:
       - name: A64 selftest
         working-directory: formal
         run: sh scripts/a64/check.sh
+      - name: X64 selftest
+        working-directory: formal
+        run: sh scripts/x64/check.sh
       - name: A64Leaf planted selftest
         working-directory: formal
         run: python3 scripts/a64leaf/planted.py .lake/build/bin/a64leaf
+      - name: X64Leaf planted selftest
+        working-directory: formal
+        run: python3 scripts/x64leaf/planted.py .lake/build/bin/x64leaf
       - name: A64Leaf accepted functions
         if: needs.seed.result == 'success'
         working-directory: formal
@@ -272,6 +278,13 @@ jobs:
           STAVE: ${{ github.workspace }}/target/seed-bin/B
           STAVE_STD_DIR: ${{ github.workspace }}
         run: timeout 60 python3 scripts/a64leaf/corpus.py --stave "$STAVE" --a64leaf .lake/build/bin/a64leaf --require scripts/a64leaf/accepted.txt scripts/a64leaf/leaf_suite.stv
+      - name: X64Leaf accepted functions
+        if: needs.seed.result == 'success'
+        working-directory: formal
+        env:
+          STAVE: ${{ github.workspace }}/target/seed-bin/B
+          STAVE_STD_DIR: ${{ github.workspace }}
+        run: timeout 60 python3 scripts/x64leaf/corpus.py --stave "$STAVE" --x64leaf .lake/build/bin/x64leaf --require scripts/x64leaf/accepted.txt scripts/a64leaf/leaf_suite.stv
       - name: Check lean-package regeneration and example project
         if: needs.seed.result == 'success'
         env:

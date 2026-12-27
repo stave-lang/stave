@@ -15,6 +15,7 @@ import cg;
 import compress;
 import func;
 import libstubs;
+import map;
 import softfma;
 import stubs;
 import be.libstack;
@@ -58,6 +59,7 @@ pub struct Emitted {
     pub exports: vec.Vec<u32>,
     pub export_args: vec.Vec<u32>,
     pub lib: cg.Lib,
+    pub maps: vec.Vec<map.Rec>,
 }
 
 // The symbol of the fn with a body that is the known item at `path`, or `cg.NONE`.
@@ -183,6 +185,12 @@ pub struct Ready {
     sites: stubs.Sites,
 }
 
+impl Ready {
+    pub fn record_maps(&mut self) {
+        self.cx.map_on = true;
+    }
+}
+
 struct Rec {
     job: usize,
     lo: image.Mark,
@@ -195,11 +203,12 @@ struct Seg {
     parts: image.Parts,
     recs: vec.Vec<Rec>,
     faults: vec.Vec<cg.Fault>,
+    maps: vec.Vec<map.Rec>,
 }
 
 impl Seg {
     fn new() -> Seg {
-        return Seg.{ parts: image.Parts.new(), recs: vec.Vec::<Rec>.new(), faults: vec.Vec::<cg.Fault>.new() };
+        return Seg.{ parts: image.Parts.new(), recs: vec.Vec::<Rec>.new(), faults: vec.Vec::<cg.Fault>.new(), maps: vec.Vec::<map.Rec>.new() };
     }
 
     fn work(m: &model.Module, cx: &cg.Ctx, p: &Plan, sites: &stubs.Sites, next: &atomic.Usize, fatal: &atomic.Usize) -> Seg {
@@ -218,6 +227,7 @@ impl Seg {
                     Result.Ok(c) => {
                         stubs.push_code(&mut seg.parts, &c.code);
                         stack = c.stack;
+                        if cx.map_on { seg.maps.push(mem.replace(&mut scratch.log, map.Rec.new(cg.NONE))); }
                     }
                     Result.Err(e) => {
                         if e.kind != cg.FK_NOT_BUILT { lower_to(fatal, job); }
@@ -520,6 +530,10 @@ pub fn emit_ready(orig: &model.Module, p: &Plan, ready: Ready, reserve_slots: &[
     }
     let mut pending = vec.Vec::<u32>.new();
     let mut pending_entry = ragged.Ragged::<u8>.new();
+    let mut maps = in_order(&mut segs, ord, nf);
+    if p.split.is_some() {
+        for k in 0..maps.len() { maps[k].number_as(orig, m); }
+    }
     for job in 0..of.len() {
         let (i, j) = of[job];
         let seg = &mut segs[i as usize];
@@ -587,7 +601,31 @@ pub fn emit_ready(orig: &model.Module, p: &Plan, ready: Ready, reserve_slots: &[
         exports: exports,
         export_args: export_args,
         lib: lib,
+        maps: maps,
     });
+}
+
+fn in_order(segs: &mut vec.Vec<Seg>, ord: &[u32], nf: usize) -> vec.Vec<map.Rec> {
+    let mut all = vec.Vec::<map.Rec>.new();
+    for i in 0..segs.len() {
+        loop {
+            match segs[i].maps.pop() {
+                Option.Some(r) => { all.push(r); }
+                Option.None => { break; }
+            }
+        }
+    }
+    if all.len() == 0 { return all; }
+    let mut at = col.filled(nf, cg.NONE);
+    for k in 0..all.len() {
+        at[all[k].func as usize] = k as% u32;
+    }
+    let mut out = vec.Vec::<map.Rec>.with_capacity(all.len());
+    for k in 0..ord.len() {
+        let j = at[ord[k] as usize];
+        if j != cg.NONE { out.push(mem.replace(&mut all[j as usize], map.Rec.new(cg.NONE))); }
+    }
+    return out;
 }
 
 pub fn lib_stack(m: &model.Module, g: &be_stack.Graph, e: &Emitted, img: &mut image.Image) -> Result<libstack.Report, cg.Fault> {

@@ -1,15 +1,16 @@
-# Contract: AArch64 IR-to-machine-code map (`--dump=map`)
+# Contract: IR-to-machine-code map (`--dump=map`)
 
-`stave build --target aarch64-linux --dump=map --dump-dir DIR` writes `DIR/map.txt` in the canonical
+`stave build --target TARGET --dump=map --dump-dir DIR` writes `DIR/map.txt` in the canonical
 deterministic text format `stave.map 1`. It works in both debug and release builds across `aarch64-*`
 targets (including `aarch64-none`), except `aarch64-macos`: its addresses are the linker's, and
-`--dump=map` exits with code **2** there.
+`--dump=map` exits with code **2** there. It also works for `x86_64-*` targets. The lines and tokens
+below are the same for both machines; "x86-64" at the end says what they mean there.
 
-On non-AArch64 targets (anything whose target name does not start with `aarch64-`), with
+On other targets (anything whose target name starts with neither `aarch64-` nor `x86_64-`), with
 `stave check`, or with `--lib`, `--dump=map` exits with code **2** and a usage error:
 
-- `stave: --dump=map is supported for AArch64 targets only`
-- `stave: --dump=map is supported for \`stave build\` on AArch64 targets only`
+- `stave: --dump=map is supported for AArch64 and x86-64 targets only`
+- `stave: --dump=map is supported for \`stave build\` on AArch64 and x86-64 targets only`
 - `stave: --dump=map is not supported with --lib`
 
 When `--dump=map` is not requested, code generation records nothing and allocates nothing; emitted
@@ -46,7 +47,9 @@ Functions appear in `.text` emission order (`be.link.text_order`).
 fn @<f> <sym> text [0x<lo>, 0x<hi>) vaddr 0x<addr> size <bytes> entry 0x<pc> frameless <0|1>[ stub 0x<stub_off>][ alt_entry [0x<a0>, 0x<a1>)]
 ```
 
-- `@<f>`: IR function id.
+- `@<f>`: the row of the function: its position, from 0, among the `fn` lines of the IR text of the same
+  build (`--dump=opt` for release, `--dump=ir` for debug). It is not the id printed there when a
+  function before it has parts (`@5.0` takes a row).
 - `<sym>`: linked symbol name.
 - `text [0x<lo>, 0x<hi>)`: half-open byte range of the function body within `.text` (`hi - lo == size`).
 - `vaddr 0x<addr>`: virtual address of the function body (`text_vaddr + lo` when linked).
@@ -159,6 +162,65 @@ reloc 0x<off> <kind> <sym> <+-addend>
 ```
 
 - `<kind>`: `obj.reloc` name (`a64_branch26`, `a64_adr_page21`, `a64_add_lo12`,
-  `a64_ldst_lo12_0`..`a64_ldst_lo12_4`, `abs64`, `abs64_body`).
+  `a64_ldst_lo12_0`..`a64_ldst_lo12_4`, `abs64`, `abs64_body`; on x86-64 `x86_pc32`, `abs64`).
 - `<sym>`: target symbol or section name.
 - `<+-addend>`: signed decimal addend (e.g. `+0`, `+16`, `-8`).
+
+## x86-64
+
+Offsets are bytes; instructions have 1 to 15 of them.
+
+### Names of places
+
+- `x<N>`: the general register with encoding number `N`: `x0` rax, `x1` rcx, `x2` rdx, `x3` rbx, `x4` rsp,
+  `x5` rbp, `x6` rsi, `x7` rdi, `x8`..`x15` r8..r15.
+- `v<N>`: `xmm<N>` (`N` in `0..15`), or the wider register it is the low part of.
+- `[x29<+-off>]`: memory at `rbp <+-off>`. Positive offsets are arguments the caller put on the stack.
+- `reg sp`, `slot [sp+<off>]` and `const` do not occur.
+
+A value has no `loc` line where it is in an AVX-512 mask register, where it is computed into the instruction
+that reads it, where no machine code reads it (a bounds check that needs no code), and when it or what it
+points to has no bytes.
+
+### Function
+
+- `frameless` is always `0`: every function starts with `push rbp; mov rbp, rsp`, after the `alt_entry` range if any.
+- `entry` is the start of block `b0`. In front of it are, in this order, `sub rsp, <locals>` (none for `0`; the
+  fixed probe for 4096 and more), the reserve probe, one `mov [rbp-<off>], <reg>` per `saved` line after the first,
+  and the moves that take the parameters from where the ABI puts them to where `b0` has them. A function that
+  aligns its frame copies the return address and the caller's `rbp` below the boundary before `mov rbp, rsp`.
+- `locals` is what `sub rsp` takes, saved registers included. `total` is `16 + locals + below`; a function that
+  aligns its frame to 32 or 64 bytes has that number more.
+- `saved x5 [x29+0]` is the caller's `rbp`; the others are `rbx`, `r12`..`r15` that the function uses.
+- `below` is the room for the stack arguments of the calls the function makes.
+- Fixed probe: `unroll` for `pages <= 8`, `loop` above, with `4096 * pages + rest = locals`.
+- An epilogue ends in the next `ret`. It loads the saved registers and leaves the frame.
+
+### Blocks
+
+- `bypassed`: no code was emitted for the block.
+- Two blocks have the same pc when the first has no code. A `loc` line that covers that pc may speak of a value of
+  either block: use the lines of the parameters of the block and of the values live into it.
+- A jump to a block whose code is one `jmp` goes to where that `jmp` goes.
+- A function that a vector wider than the registers of the target splits is compiled from other IR than the
+  IR text shows. It has no `block`, `edge` and `loc` lines, and its traps end in `-`.
+
+### Values
+
+`loc %<v> <place> [lo, hi)`: at each start of a block, of the code of an IR instruction, and of the code of a
+terminator in the range, `v` is in the place if the path to that point goes through the definition of `v`. Inside the code of one
+instruction or terminator the place may hold something else. Every parameter that is read and every value live into
+a block has a line that covers the pc of the block, except for the values without a line above. A value can have a
+register and a slot at the same time.
+
+- A register or an 8 byte slot holds an integer extended to 64 bits, by its sign when the type is signed.
+- `slot` for a value made by the IR operation `slot`, or by a fixed step into one: the value is the
+  address `rbp <+-off>`, in no register, and `<size>` is the size of what it points to.
+
+### Traps and relocations
+
+- The branch of a `trap` line is a `jcc` or a `jmp`. When the two offsets are equal, the jump was left out because
+  the stub follows. The branch of a terminator ends in `-`.
+- A stub is `mov edi, <kind>; mov esi, <site>`, `call runtime.panic.trap`, `ud2`, after a
+  `vzeroupper` in a function that uses 32 byte registers. The kinds are numbered from 0 in the order of the list above.
+- `x86_pc32` stands at the 4 bytes of a displacement, `abs64` at 8 bytes of an address.

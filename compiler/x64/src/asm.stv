@@ -378,6 +378,12 @@ pub struct FuncCode {
     pub lines: vec.Vec<LineRow>,
 }
 
+impl FuncCode {
+    pub fn new() -> FuncCode {
+        return FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<Reloc>.new(), lines: vec.Vec::<LineRow>.new() };
+    }
+}
+
 // A rel32 field at `at` holding `label - (at + 4) + bias`.
 struct Fixup {
     at: u32,
@@ -758,7 +764,23 @@ impl Asm {
 
     pub fn finish_at(self, mark: Option<Label>) -> Result<(FuncCode, u32), EncError> {
         let mut a = self;
-        return a.finish_after(FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<Reloc>.new(), lines: vec.Vec::<LineRow>.new() }, mark);
+        return a.finish_after(FuncCode.new(), mark);
+    }
+
+    pub fn labels(&self) -> usize {
+        return self.bound.len();
+    }
+
+    pub fn jumps(&self) -> usize {
+        return self.jumps.len();
+    }
+
+    pub fn jump(&self, k: usize) -> (u32, Label) {
+        return (self.jumps[k].at, Label.{ id: self.layout.to[k] });
+    }
+
+    pub fn placed(&self, o: u32) -> u32 {
+        return ((o as i64) + self.layout.shift_at(o)) as% u32;
     }
 
     pub fn finish_after(&mut self, before: FuncCode, mark: Option<Label>) -> Result<(FuncCode, u32), EncError> {
@@ -1092,6 +1114,17 @@ impl Layout {
         while i < key.len() && key[i] < q { i = i + 1; }
         *near = i;
         return (o as i64) + (if i == 0 then 0i64 else self.shift[i - 1]);
+    }
+
+    fn shift_at(&self, o: u32) -> i64 {
+        let q = 2 * (o as u64) + 1;
+        let mut lo: usize = 0;
+        let mut hi = self.key.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key[mid] < q { lo = mid + 1; } else { hi = mid; }
+        }
+        return if lo == 0 then 0i64 else self.shift[lo - 1];
     }
 
     // The code of `old` in this layout: each jump in its form, each pad redone.

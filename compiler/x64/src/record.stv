@@ -1,0 +1,109 @@
+import abi;
+import asm;
+import cg;
+import inst;
+import lay;
+import map;
+import ir.model;
+import std.vec;
+
+impl cg.Cg {
+    pub fn rec_start(&mut self) {
+        let nb = self.m.fn_blk_n.as_slice()[self.f as usize] as usize;
+        self.log.start(nb, self.vreg.len(), &self.an.facts, &self.an.edges);
+    }
+
+    pub fn rec_block(&mut self, b: u32) -> Result<(), cg.Fault> {
+        let row = (self.blk_lo + b) as usize;
+        let pc = self.a.offset();
+        self.log.enter(b as usize, pc, self.m.blk_val_lo[row], self.m.blk_param_n[row], self.an.edges.succs(b as usize));
+        for k in 0..self.log.live.len() {
+            self.rec_places(self.log.live[k])?;
+        }
+        self.log.settle(pc, true);
+        return Result.Ok(());
+    }
+
+    pub fn rec_inst(&mut self, b: u32, i: u32, lo: u32) -> Result<(), cg.Fault> {
+        let pc = self.a.offset();
+        self.log.span(b, self.pos, lo, pc);
+        let res = self.ins_res(i);
+        if res != cg.NONE { self.log.live.push(res); }
+        let mut keep: usize = 0;
+        for k in 0..self.log.live.len() {
+            let v = self.log.live[k];
+            if !self.needed_after(v) && !self.log.live_out(v, b) { continue; }
+            self.log.live[keep] = v;
+            keep = keep + 1;
+            self.rec_places(v)?;
+        }
+        self.log.live.truncate(keep);
+        self.log.settle(pc, false);
+        return Result.Ok(());
+    }
+
+    fn rec_places(&mut self, v: u32) -> Result<(), cg.Fault> {
+        let mut c = self.code_in(v);
+        if c == cg.NOREG && !self.in_home[v as usize] && self.log.blocks[self.an.facts.def_block[v as usize] as usize] == cg.NONE {
+            c = self.own_code(v);
+            if c == cg.NOREG { self.log.holds(v, map.Place.{ kind: map.P_HOME, at: 0, size: 0 }); }
+        }
+        if c < 16 {
+            self.log.holds(v, map.Place.{ kind: map.P_GPR, at: c as i32, size: 0 });
+        } else if c < 32 {
+            self.log.holds(v, map.Place.{ kind: map.P_XMM, at: (c - 16) as i32, size: 0 });
+        }
+        if !self.in_home[v as usize] { return Result.Ok(()); }
+        let p = self.home_place(v)?;
+        if p.size != 0 { self.log.holds(v, p); }
+        return Result.Ok(());
+    }
+
+    fn home_place(&self, v: u32) -> Result<map.Place, cg.Fault> {
+        return Result.Ok(map.Place.{ kind: map.P_RBP, at: self.home_off[v as usize], size: self.home_bytes(v)? });
+    }
+
+    fn home_bytes(&self, v: u32) -> Result<u32, cg.Fault> {
+        let t = self.vty(v)?;
+        if self.is_slot[v as usize] {
+            let (ok, size, _, _) = lay.of(&self.cx.layouts, self.pointee(t)?);
+            let room = 0 - (self.home_off[v as usize] as i64);
+            return Result.Ok(if ok && size <= room as% u64 then size as% u32 else 0u32);
+        }
+        return Result.Ok(match self.vcls(t)? {
+            abi.VCls.M.{ size, al: _ } => size,
+            abi.VCls.V.{ size } => size,
+            abi.VCls.X(inst.Prec.F32) => 4u32,
+            _ => 8u32,
+        });
+    }
+
+    pub fn rec_finish(&mut self, p: &asm.Asm, code: &asm.FuncCode, shift: u32, total: u32, first_save: u32, saved: &[asm.Gpr]) -> Result<(), cg.Fault> {
+        self.log.locals = total;
+        self.log.below = self.below;
+        self.log.total = 16u32 +| total +| (if self.realign then self.frame_align else 0u32) +| self.below;
+        self.log.saves.push(map.Save.{ reg: asm.RBP.num(), off: 0 });
+        for k in 0..saved.len() {
+            self.log.saves.push(map.Save.{ reg: saved[k].num(), off: 0 - ((first_save + 8 * (k as% u32 + 1)) as i64) });
+        }
+        let mut keep: usize = 0;
+        for k in 0..self.log.past.len() {
+            let mut h = self.log.past[k];
+            if h.place.kind == map.P_HOME {
+                if !self.in_home[h.val as usize] { continue; }
+                h.place = self.home_place(h.val)?;
+                if h.place.size == 0 { continue; }
+            }
+            self.log.past[keep] = h;
+            keep = keep + 1;
+        }
+        self.log.past.truncate(keep);
+        let mut stubs = vec.Vec::<map.Stub>.with_capacity(self.traps.len());
+        for k in 0..self.traps.len() {
+            let t = self.traps[k];
+            stubs.push(map.Stub.{ kind: t.kind, site: t.site, label: t.label });
+        }
+        self.log.finish(&self.a, p, shift, code, stubs.as_slice());
+        return Result.Ok(());
+    }
+}

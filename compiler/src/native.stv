@@ -1,3 +1,4 @@
+import a64.asm as a64_asm;
 import a64.cg as a64_cg;
 import a64.map as a64_map;
 import a64.module as a64_module;
@@ -10,7 +11,9 @@ import std.mem;
 import std.string;
 import std.vec;
 import x64.cg;
+import x64.map as x64_map;
 import x64.module;
+import x64.stubs;
 
 pub struct Fault {
     pub unsupported: bool,
@@ -117,9 +120,69 @@ fn a64_not_built(e: &a64_module.Emitted) -> Option<Fault> {
     return Option.Some(a64_fault(&f));
 }
 
-fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
+fn map_place(l: &x64_map.Loc) -> a64_map.ValLoc {
+    let p = l.place;
+    return a64_map.ValLoc.{
+        val: l.val,
+        pkind: if p.kind == x64_map.P_GPR then a64_map.PK_REG_X else if p.kind == x64_map.P_XMM then a64_map.PK_REG_V else a64_map.PK_SLOT_FP,
+        pnum: if p.kind == x64_map.P_RBP then 0u8 else p.at as% u8,
+        psize: p.size,
+        pval: if p.kind == x64_map.P_RBP then (p.at as i64) as% u64 else 0u64,
+        lo: l.lo,
+        hi: l.hi,
+    };
+}
+
+fn map_rec(r: &x64_map.Rec, sym: u32) -> a64_map.FuncRec {
+    let mut f = a64_map.FuncRec.empty();
+    f.entry_pc = r.entry;
+    f.frame_locals = r.locals;
+    f.frame_below = r.below as u64;
+    match r.alt {
+        Option.Some(at) => {
+            f.has_alt_entry = true;
+            f.alt_lo = at.0;
+            f.alt_hi = at.1;
+        }
+        Option.None => {}
+    }
+    match r.pages {
+        Option.Some(p) => { f.set_fixed_probe(!p.unrolled, p.pages as u64, p.rest as u64, p.lo, p.hi); }
+        Option.None => {}
+    }
+    match r.reserve {
+        Option.Some(p) => { f.set_reserve_probe(p.off as i64, p.below as u64, p.stride, p.lo, p.hi); }
+        Option.None => {}
+    }
+    f.epilogues.extend_from_slice(r.epilogues.as_slice());
+    for s in &r.saves { f.add_saved(false, s.reg, s.off); }
+    f.init_blocks(r.blocks.len());
+    for b in 0..r.blocks.len() {
+        if r.blocks[b] != cg.NONE { f.set_block(b, r.blocks[b]); }
+    }
+    for e in &r.edges { f.add_edge(e.from_blk, e.to_blk, e.lo, e.hi); }
+    for l in &r.locs { f.locs.push(map_place(l)); }
+    for t in &r.traps {
+        f.traps.push(a64_map.TrapInfo.{ branch_pc: t.branch_pc, stub_pc: t.stub_pc, kind: t.kind, site: t.site, blk: t.blk, ins: t.ins });
+    }
+    let no_traps: [a64_map.TrapEntry; 0] = [];
+    let no_relocs: [a64_asm.Reloc; 0] = [];
+    f.finalize(r.func, sym, r.total, &a64_asm.Asm.new(), &no_traps, r.size, &no_relocs);
+    for c in &r.relocs {
+        f.relocs.push(a64_map.RelocInfo.{ off: c.offset, kind: stubs.reloc_kind(c.kind), sym: c.sym, addend: c.addend });
+    }
+    return f;
+}
+
+fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Image, map_out: Option<&mut a64_map.Map>) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
     let p = module.plan(m, false, baseline);
-    let (ready, graph) = module.prepare_with_graph(m, &p, release, baseline, img);
+    let (mut ready, graph) = module.prepare_with_graph(m, &p, release, baseline, img);
+    if map_out.is_some() {
+        match &mut ready {
+            Result.Ok(r) => { r.record_maps(); }
+            Result.Err(_) => {}
+        }
+    }
     let none = [0u32; 0];
     let slots = match &graph {
         Option.Some(g) => g.slots.as_slice(),
@@ -129,6 +192,17 @@ fn emit_x64(m: &model.Module, release: bool, baseline: u64, img: &mut image.Imag
         Result.Ok(r) => module.emit_ready(m, &p, r, slots, img, module.MIN_PAR_FNS),
         Result.Err(f) => Result.Err(f),
     };
+    match &made {
+        Result.Ok(e) => {
+            match map_out {
+                Option.Some(mp) => {
+                    for r in &e.maps { mp.push(map_rec(r, e.func_syms[r.func as usize])); }
+                }
+                Option.None => {}
+            }
+        }
+        Result.Err(_) => {}
+    }
     let res: Result<Emitted, Fault> = match made {
         Result.Ok(e) => Result.Ok(Emitted.X64(e)),
         Result.Err(f) => Result.Err(x64_fault_in(m, &f)),
@@ -167,7 +241,7 @@ pub fn emit_with_map(m: &model.Module, release: bool, baseline: u64, img: &mut i
 }
 
 pub fn emit_with_bare_map(m: &model.Module, release: bool, no_fp: bool, bti: bool, pac_ret: bool, baseline: u64, img: &mut image.Image, map_out: Option<&mut a64_map.Map>) -> (Result<Emitted, Fault>, Option<stack.Graph>) {
-    if img.machine == image.M_X86_64 { return emit_x64(m, release, baseline, img); }
+    if img.machine == image.M_X86_64 { return emit_x64(m, release, baseline, img, map_out); }
     if img.machine == image.M_AARCH64 { return emit_a64(m, release, no_fp, bti, pac_ret, baseline, img, map_out); }
     let mut t = vec.Vec::<u8>.new();
     bytes.push_str(&mut t, "no code generator for machine ");

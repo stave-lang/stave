@@ -152,14 +152,17 @@ pub fn define_code(img: &mut image.Image, id: u32, code: &asm.FuncCode) -> Resul
     return defined(img, r, id);
 }
 
+pub fn reloc_kind(k: asm.RelocKind) -> u8 {
+    return match k {
+        asm.RelocKind.X86Pc32 => image.R_X86_PC32,
+        asm.RelocKind.Abs64 => image.R_ABS64,
+    };
+}
+
 pub fn push_code(out: &mut image.Parts, code: &asm.FuncCode) {
     out.pool.extend_from_slice(code.code.as_slice());
     for r in &code.relocs {
-        let k = match r.kind {
-            asm.RelocKind.X86Pc32 => image.R_X86_PC32,
-            asm.RelocKind.Abs64 => image.R_ABS64,
-        };
-        out.add_reloc(r.offset, k, r.sym, r.addend);
+        out.add_reloc(r.offset, reloc_kind(r.kind), r.sym, r.addend);
     }
     for l in &code.lines {
         out.add_row(l.offset, l.file, l.line, l.column);
