@@ -129,10 +129,14 @@ pointer types are a later addition.
 envp, and auxv, runs `main`, and ends with the `exit_group` system call. If it ever returns,
 `_start` executes `ud2` (x86-64) or `brk #0` (AArch64). The function name is fixed by this
 contract. It is not an attribute. The same plain `_start` (no `__libc_start_main`) is used by
-static and dynamic binaries alike: in a dynamic binary (GPU use)
-`ld.so` has already run libc's initializers and set up TLS before it jumps to `_start`.
-In dynamic ELF mode `_start` is the same: ld.so's `rdx` (`rtld_fini`) is ignored
-and the program still ends with `exit_group`; no crt1, no `__libc_start_main`.
+static and `dl_open`-only dynamic binaries alike: in a `dl_open`-only dynamic binary (GPU use)
+`ld.so` has already run libc's initializers and set up TLS before it jumps to `_start`, `rdx`
+(`rtld_fini`) is ignored, and the program still ends with `exit_group`. An x86-64 binary that
+reaches `extern "C"` imports uses a second `_start` stub that calls
+`__libc_start_main(__stave_c_main, argc, argv, 0, 0, rdx, sp)`; `__stave_c_main` calls
+`runtime.start.c_entry(argv - 8, &__stave_c_table) -> i32`, which resolves imports via `dlsym`,
+protects the slot pages read-only, runs `main`, and returns its exit status so libc flushes stdio
+and runs destructors.
 Validated: ld.so has initialised `libc.so.6` and FS before it jumps to `_start`; a loader call needs
 the 16-byte call-site alignment of `ccallN` (a misaligned `dlopen` faults inside ld.so).
 
@@ -341,7 +345,7 @@ the kernel's signal frame).
 
 **Paths fixed by the compiler** (no attributes or lang items exist; these names are the whole
 list):
-- entry points: `runtime.start.entry`, `runtime.gpu.start.entry`, `runtime.thread.entry`,
+- entry points: `runtime.start.entry`, `runtime.start.c_entry`, `runtime.gpu.start.entry`, `runtime.thread.entry`,
   `runtime.thread.scope_spawn(list: &mut usize, f: fn())` and `runtime.thread.scope_join(list:
   &mut usize)` (the `scope { spawn { } }` lowering, checked-ir.md "Closures"),
   `runtime.thread.start(f: fn()) -> usize` (every fn value it can be given gets a stack-table

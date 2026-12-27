@@ -58,6 +58,16 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
     for t in 0..cg.NTAB {
         cx.ctab[t] = b + (FIXED as% u32) + (t as% u32);
     }
+    cx.c_slot_sym = b + (FIXED as% u32) + (cg.NTAB as% u32);
+    let mut next_slot: i32 = 0;
+    for f in 0..nf {
+        if !m.has_body(f) && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 && m.fn_lib.row(f).len() > 0 {
+            cx.c_slot_off.push(next_slot);
+            next_slot = next_slot + 8;
+        } else {
+            cx.c_slot_off.push(-1i32);
+        }
+    }
     // the site files, each (directory, name) once, in first-use order
     let mut files = vec.Vec::<u32>.new();
     for s in 0..m.site_line.len() {
@@ -127,6 +137,8 @@ pub fn push_role(m: &model.Module, sym: u32, out: &mut vec.Vec<u8>) {
     } else if (k as usize) < FIXED + cg.NTAB {
         bytes.push_str(out, "ctab.");
         bytes.push_u32(out, k - (FIXED as% u32));
+    } else if (k as usize) == FIXED + cg.NTAB {
+        bytes.push_str(out, "c_slots");
     } else {
         bytes.push_str(out, "?");
         bytes.push_u32(out, sym);

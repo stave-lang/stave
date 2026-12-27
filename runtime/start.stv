@@ -8,7 +8,9 @@
 // registry. Other threads are created by runtime.thread with the same stack layout
 // (guard + stack + altstack).
 
+import arch.dl;
 import std.bytes;
+import std.mem;
 import runtime.os;
 import runtime.pages;
 import runtime.state;
@@ -16,25 +18,14 @@ import runtime.panic;
 import runtime.config;
 
 extern "stave-intrinsic" {
-    // contracts/intrinsics.md "Runtime start and traps":
-    // main_addr(): address of the compiler-emitted C-ABI stub `__stave_main(arg: usize) -> usize`,
-    //   which calls the program's `main` and returns its exit status (i32 sign-extended; 0 for a
-    //   unit main).
-    // call_on_stack(f, arg, top): calls the C-ABI function at f with arg on a stack whose top is
-    //   `top` (16-byte aligned), then restores the caller's stack pointer and returns f's result.
-    // cpu_init(): calls runtime.cpu.init if the program has it (it does exactly when it can read
-    //   the feature word, a dispatch or std.cpu, or its target baseline is above the arch's
-    //   lowest), else no code.
     fn main_addr() -> usize;
     fn call_on_stack(f: usize, arg: usize, top: usize) -> usize;
     fn cpu_init();
 }
 
-pub unsafe("sp is the initial stack pointer the kernel passed to _start; called once, by _start")
-fn entry(sp: *const usize) -> never {
+unsafe("sp is the initial stack pointer or argv - 8; called once at program start")
+fn boot_init(sp: *const usize) {
     let st = &state.STATE;
-
-    // 0. main's thread block
     let mb = unsafe("entry runs once, on the start thread, before any other thread exists (its obligation)") st.main.own();
     let at = mb as *const state.Block as usize;
     mb.settle();
@@ -70,14 +61,12 @@ fn entry(sp: *const usize) -> never {
     st.hwcap.store(hwcap);
     st.hwcap2.store(hwcap2);
     st.minsigstksz.store(minsigstksz);
-    // the feature word, from the CPU and the auxv values just stored
     unsafe("once, before main and before any other thread exists") {
         cpu_init();
     }
 
     panic.install();
 
-    // 3. main's stack: [base, base + guard) PROT_NONE, then `size` usable bytes
     let size = panic.round_up(config.main_stack(), page);
     let guard = panic.round_up(config.GUARD, page);
     let base = match pages.map(size + guard, os.MAP_NORESERVE | os.MAP_STACK) {
@@ -89,12 +78,70 @@ fn entry(sp: *const usize) -> never {
     };
     st.guard_lo.store(base);
     st.guard_hi.store(base + guard);
+}
 
-    // 4. run main, 5. exit with its status
-    let top = base + guard + size;
+fn run_main() -> i32 {
+    let st = &state.STATE;
+    let page = state.page_size();
+    let size = panic.round_up(config.main_stack(), page);
+    let top = st.guard_hi.load() + size;
     let f = unsafe("intrinsic: address of the compiler-emitted __stave_main stub") main_addr();
     let code = unsafe("top is the 16-byte aligned top of a fresh stack; f is the __stave_main stub") call_on_stack(f, 0, top);
-    os.exit_group(code as% i32);
+    return code as% i32;
+}
+
+pub unsafe("sp is the initial stack pointer the kernel passed to _start; called once, by _start")
+fn entry(sp: *const usize) -> never {
+    unsafe("sp is the initial stack pointer from _start (this fn's obligation)") { boot_init(sp); }
+    let code = run_main();
+    os.exit_group(code);
+}
+
+pub unsafe("sp is argv - 8 and table is __stave_c_table; called once, by __stave_c_main")
+fn c_entry(sp: *const usize, table: usize) -> i32 {
+    unsafe("sp is argv - 8 from __stave_c_main (this fn's obligation)") { boot_init(sp); }
+    let hdr = unsafe("tables: table points to the 24-byte header of __stave_c_table") *(table as *const [usize; 3]);
+    let count = hdr[0];
+    let slots_addr = hdr[1];
+    let slots_size = hdr[2];
+    let mut missing = false;
+    let mut buf = [0u8; 128];
+    for i in 0..count {
+        let row = unsafe("tables: i < count so table + 24 + i * 48 points to a 48-byte row of __stave_c_table") *((table +% 24 +% i *% 48) as *const [usize; 6]);
+        let _ = dl.error();
+        let sym = unsafe("c-call: row[0] is a NUL-terminated C symbol name from __stave_c_table") dl.sym(0, row[0]);
+        let err = dl.error();
+        if err != 0 {
+            for part in 0..3usize {
+                let prefix = if part == 0 then "error: C function \"" else if part == 1 then "\" not found (module " else ", library ";
+                os.write_report(mem.str_bytes(prefix));
+                let ptr = row[part * 2];
+                let len = row[part * 2 + 1];
+                let mut at: usize = 0;
+                while at < len {
+                    let mut n: usize = 0;
+                    while n < 128 && at < len {
+                        buf[n] = unsafe("tables: ptr..ptr+len points to bytes in __stave_c_table rodata") *((ptr +% at) as *const u8);
+                        n = n + 1;
+                        at = at + 1;
+                    }
+                    os.write_report(&buf[0..n]);
+                }
+            }
+            os.write_report(mem.str_bytes(")\n"));
+            missing = true;
+        } else {
+            unsafe("tables: slots_addr is the dedicated writable page-aligned C import slot array") {
+                *((slots_addr +% i *% 8) as *mut usize) = sym;
+            }
+        }
+    }
+    if missing { os.exit_group(127); }
+    if slots_size > 0 {
+        let r = unsafe("syscall: no live Stave object, code, or stack in use in the C import slot pages") os.mprotect(slots_addr, slots_size, os.PROT_READ);
+        if r < 0 { early_fail("cannot protect the C import table", r); }
+    }
+    return run_main();
 }
 
 pub fn argc() -> usize {

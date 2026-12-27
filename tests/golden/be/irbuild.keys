@@ -81,6 +81,8 @@ debug/tests/conformance/borrow/threads_scope_run.stv/ ir.elf
 debug/tests/conformance/borrow/threads_std_send_sync.stv/ ir.elf
 debug/tests/conformance/borrow/threads_strided_join.stv/ ir.elf
 debug/tests/conformance/borrow/threads_user_site.stv/ ir.elf
+debug/tests/conformance/borrow/unsafe_ok.stv/ ir.elf
+debug/tests/conformance/borrow/unsafe_report/ ir.elf
 debug/tests/conformance/dispatch/codegen_x64_regress.stv/ ir.elf
 debug/tests/conformance/dispatch/fntype_context.stv/ ir.elf
 debug/tests/conformance/dispatch/fntype_subset.stv/ ir.elf
@@ -122,6 +124,7 @@ debug/tests/conformance/dumps/ir_for_chunk_scalar/input/ ir.elf
 debug/tests/conformance/dumps/ir_for_range/input/ ir.elf
 debug/tests/conformance/dumps/ir_if_else/input/ ir.elf
 debug/tests/conformance/dumps/ir_if_stmt/input/ ir.elf
+debug/tests/conformance/dumps/ir_import_library/input/ ir.elf
 debug/tests/conformance/dumps/ir_loop/input/ ir.elf
 debug/tests/conformance/dumps/ir_match_guard/input/ ir.elf
 debug/tests/conformance/dumps/ir_match_or/input/ ir.elf
@@ -156,6 +159,7 @@ debug/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv/ ir.el
 debug/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ ir.elf
 debug/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ ir.elf
 debug/tests/conformance/effects/drop_order_rec.stv/ ir.elf
+debug/tests/conformance/effects/extern_without_ok.stv/ ir.elf
 debug/tests/conformance/effects/float_bits_without_trap.stv/ ir.elf
 debug/tests/conformance/effects/fn_value_local_closure_ok.stv/ ir.elf
 debug/tests/conformance/effects/fn_value_safe_casts_ok.stv/ ir.elf
@@ -168,13 +172,16 @@ debug/tests/conformance/effects/fn_value_writes/op_param_stack_rhs.stv/ ir.elf
 debug/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ ir.elf
 debug/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ ir.elf
 debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ ir.elf
+debug/tests/conformance/effects/import_promise.stv/ ir.elf
 debug/tests/conformance/effects/io_ok.stv/ ir.elf
 debug/tests/conformance/effects/lock_ok.stv/ ir.elf
 debug/tests/conformance/effects/lock_word_ok.stv/ ir.elf
 debug/tests/conformance/effects/map_clear_without_trap.stv/ ir.elf
+debug/tests/conformance/effects/park_ok.stv/ ir.elf
 debug/tests/conformance/effects/question_all_ok.stv/ ir.elf
 debug/tests/conformance/effects/rec_marked.stv/ ir.elf
 debug/tests/conformance/effects/recursive_ok.stv/ ir.elf
+debug/tests/conformance/effects/report/ ir.elf
 debug/tests/conformance/effects/select_fn_items.stv/ ir.elf
 debug/tests/conformance/effects/trap_ok.stv/ ir.elf
 debug/tests/conformance/effects/trap_ok_release.stv/ ir.elf
@@ -187,6 +194,7 @@ debug/tests/conformance/effects/vec_index_fact_ok.stv/ ir.elf
 debug/tests/conformance/langmd/block_0.stv/ ir.elf
 debug/tests/conformance/resolve/chains.stv/ ir.elf
 debug/tests/conformance/resolve/generics_self.stv/ ir.elf
+debug/tests/conformance/resolve/manifest_link/ ir.elf
 debug/tests/conformance/resolve/match_const_shadow.stv/ ir.elf
 debug/tests/conformance/resolve/run_path_steps_accepted.stv/ ir.elf
 debug/tests/conformance/resolve/shadow_type_name/ ir.elf
@@ -904,8 +912,11 @@ debug/tests/conformance/types/derive_drop_other_inst.stv/ ir.elf
 debug/tests/conformance/types/derive_rec_hand_vec.stv/ ir.elf
 debug/tests/conformance/types/discard_ok.stv/ ir.elf
 debug/tests/conformance/types/e0912_builtin_method_hidden.stv/ ir.elf
+debug/tests/conformance/types/ffi_form_ok.stv/ ir.elf
 debug/tests/conformance/types/ffi_sig_ok.stv/ ir.elf
 debug/tests/conformance/types/ffi_symbols_alike/ ir.elf
+debug/tests/conformance/types/ffi_symbols_ok/ ir.elf
+debug/tests/conformance/types/ffi_variadic_ok.stv/ ir.elf
 debug/tests/conformance/types/flat_accept.stv/ ir.elf
 debug/tests/conformance/types/frozen_accept.stv/ ir.elf
 debug/tests/conformance/types/fstring_str.stv/ ir.elf
@@ -964,7 +975,7 @@ lowered/compiler/betool/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/_selftest/pkg_bad_directive/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/_selftest/pkg_run/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/borrow/stack_trap_spawn/ debug.lir.elf rel.lir.elf
-lowered/tests/conformance/borrow/unsafe_report/ rel.lir.elf
+lowered/tests/conformance/borrow/unsafe_report/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/alloc_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/block_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/const_cond_bounds_ok.stv/ debug.lir.elf rel.lir.elf
@@ -982,6 +993,7 @@ lowered/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv/ deb
 lowered/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/drop_order_rec.stv/ debug.lir.elf rel.lir.elf
+lowered/tests/conformance/effects/extern_without_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/float_bits_without_trap.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/fn_value_local_closure_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/fn_value_safe_casts_ok.stv/ debug.lir.elf rel.lir.elf
@@ -994,14 +1006,16 @@ lowered/tests/conformance/effects/fn_value_writes/op_param_stack_rhs.stv/ debug.
 lowered/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ debug.lir.elf rel.lir.elf
-lowered/tests/conformance/effects/import_promise.stv/ rel.lir.elf
+lowered/tests/conformance/effects/import_promise.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/io_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/lock_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/lock_word_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/map_clear_without_trap.stv/ debug.lir.elf rel.lir.elf
+lowered/tests/conformance/effects/park_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/question_all_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/rec_marked.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/recursive_ok.stv/ debug.lir.elf rel.lir.elf
+lowered/tests/conformance/effects/report/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/select_fn_items.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/trap_ok.stv/ debug.lir.elf rel.lir.elf
 lowered/tests/conformance/effects/trap_ok_release.stv/ debug.lir.elf rel.lir.elf
@@ -1127,6 +1141,7 @@ rchecked/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv/ re
 rchecked/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/drop_order_rec.stv/ rel.checked.ir.elf
+rchecked/tests/conformance/effects/extern_without_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/float_bits_without_trap.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/fn_value_local_closure_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/fn_value_safe_casts_ok.stv/ rel.checked.ir.elf
@@ -1144,9 +1159,11 @@ rchecked/tests/conformance/effects/io_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/lock_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/lock_word_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/map_clear_without_trap.stv/ rel.checked.ir.elf
+rchecked/tests/conformance/effects/park_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/question_all_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/rec_marked.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/recursive_ok.stv/ rel.checked.ir.elf
+rchecked/tests/conformance/effects/report/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/select_fn_items.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/trap_ok.stv/ rel.checked.ir.elf
 rchecked/tests/conformance/effects/trap_ok_release.stv/ rel.checked.ir.elf
@@ -1331,6 +1348,7 @@ release/tests/conformance/borrow/threads_scope_run.stv/ opt.elf
 release/tests/conformance/borrow/threads_std_send_sync.stv/ opt.elf
 release/tests/conformance/borrow/threads_strided_join.stv/ opt.elf
 release/tests/conformance/borrow/threads_user_site.stv/ opt.elf
+release/tests/conformance/borrow/unsafe_ok.stv/ opt.elf
 release/tests/conformance/borrow/unsafe_report/ opt.elf
 release/tests/conformance/dispatch/codegen_x64_regress.stv/ opt.elf
 release/tests/conformance/dispatch/fntype_context.stv/ opt.elf
@@ -1373,6 +1391,7 @@ release/tests/conformance/dumps/ir_for_chunk_scalar/input/ opt.elf
 release/tests/conformance/dumps/ir_for_range/input/ opt.elf
 release/tests/conformance/dumps/ir_if_else/input/ opt.elf
 release/tests/conformance/dumps/ir_if_stmt/input/ opt.elf
+release/tests/conformance/dumps/ir_import_library/input/ opt.elf
 release/tests/conformance/dumps/ir_loop/input/ opt.elf
 release/tests/conformance/dumps/ir_match_guard/input/ opt.elf
 release/tests/conformance/dumps/ir_match_or/input/ opt.elf
@@ -1407,6 +1426,7 @@ release/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv/ opt
 release/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ opt.elf
 release/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ opt.elf
 release/tests/conformance/effects/drop_order_rec.stv/ opt.elf
+release/tests/conformance/effects/extern_without_ok.stv/ opt.elf
 release/tests/conformance/effects/float_bits_without_trap.stv/ opt.elf
 release/tests/conformance/effects/fn_value_local_closure_ok.stv/ opt.elf
 release/tests/conformance/effects/fn_value_safe_casts_ok.stv/ opt.elf
@@ -1424,9 +1444,11 @@ release/tests/conformance/effects/io_ok.stv/ opt.elf
 release/tests/conformance/effects/lock_ok.stv/ opt.elf
 release/tests/conformance/effects/lock_word_ok.stv/ opt.elf
 release/tests/conformance/effects/map_clear_without_trap.stv/ opt.elf
+release/tests/conformance/effects/park_ok.stv/ opt.elf
 release/tests/conformance/effects/question_all_ok.stv/ opt.elf
 release/tests/conformance/effects/rec_marked.stv/ opt.elf
 release/tests/conformance/effects/recursive_ok.stv/ opt.elf
+release/tests/conformance/effects/report/ opt.elf
 release/tests/conformance/effects/select_fn_items.stv/ opt.elf
 release/tests/conformance/effects/trap_ok.stv/ opt.elf
 release/tests/conformance/effects/trap_ok_release.stv/ opt.elf
@@ -1439,6 +1461,7 @@ release/tests/conformance/effects/vec_index_fact_ok.stv/ opt.elf
 release/tests/conformance/langmd/block_0.stv/ opt.elf
 release/tests/conformance/resolve/chains.stv/ opt.elf
 release/tests/conformance/resolve/generics_self.stv/ opt.elf
+release/tests/conformance/resolve/manifest_link/ opt.elf
 release/tests/conformance/resolve/match_const_shadow.stv/ opt.elf
 release/tests/conformance/resolve/run_path_steps_accepted.stv/ opt.elf
 release/tests/conformance/resolve/shadow_type_name/ opt.elf
@@ -2156,8 +2179,11 @@ release/tests/conformance/types/derive_drop_other_inst.stv/ opt.elf
 release/tests/conformance/types/derive_rec_hand_vec.stv/ opt.elf
 release/tests/conformance/types/discard_ok.stv/ opt.elf
 release/tests/conformance/types/e0912_builtin_method_hidden.stv/ opt.elf
+release/tests/conformance/types/ffi_form_ok.stv/ opt.elf
 release/tests/conformance/types/ffi_sig_ok.stv/ opt.elf
 release/tests/conformance/types/ffi_symbols_alike/ opt.elf
+release/tests/conformance/types/ffi_symbols_ok/ opt.elf
+release/tests/conformance/types/ffi_variadic_ok.stv/ opt.elf
 release/tests/conformance/types/flat_accept.stv/ opt.elf
 release/tests/conformance/types/frozen_accept.stv/ opt.elf
 release/tests/conformance/types/fstring_str.stv/ opt.elf
@@ -2216,7 +2242,7 @@ stack/compiler/betool/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/_selftest/pkg_bad_directive/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/_selftest/pkg_run/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/borrow/stack_trap_spawn/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
-stack/tests/conformance/borrow/unsafe_report/ emit.opt.ir.elf emit.rel.ir.elf
+stack/tests/conformance/borrow/unsafe_report/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/alloc_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/block_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/const_cond_bounds_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
@@ -2234,6 +2260,7 @@ stack/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv/ emit.
 stack/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/drop_order_rec.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
+stack/tests/conformance/effects/extern_without_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/float_bits_without_trap.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/fn_value_local_closure_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/fn_value_safe_casts_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
@@ -2246,14 +2273,16 @@ stack/tests/conformance/effects/fn_value_writes/op_param_stack_rhs.stv/ emit.deb
 stack/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
-stack/tests/conformance/effects/import_promise.stv/ emit.opt.ir.elf emit.rel.ir.elf
+stack/tests/conformance/effects/import_promise.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/io_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/lock_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/lock_word_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/map_clear_without_trap.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
+stack/tests/conformance/effects/park_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/question_all_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/rec_marked.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/recursive_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
+stack/tests/conformance/effects/report/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/select_fn_items.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/trap_ok.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf
 stack/tests/conformance/effects/trap_ok_release.stv/ emit.debug.ir.elf emit.opt.ir.elf emit.rel.ir.elf

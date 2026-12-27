@@ -474,12 +474,16 @@ impl asm.Asm {
         self.rel32_sym(sym, -4);
     }
 
-    // `call [rip + slot]` with the slot the address of sym: for an import (`image.S_IMPORT`) that
-    // address is its GOT slot, so this calls the function the dynamic loader put there.
     pub fn call_got(&mut self, sym: u32) {
         self.put(0xff);
         self.put(0x15);
         self.rel32_sym(sym, -4);
+    }
+
+    pub fn call_got_off(&mut self, sym: u32, off: i64) {
+        self.put(0xff);
+        self.put(0x15);
+        self.rel32_sym(sym, off - 4);
     }
 
     // `call r/m64` (indirect).

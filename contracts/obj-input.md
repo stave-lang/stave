@@ -155,9 +155,14 @@ or a file it cannot read or write. The executable has mode 0755, a relocatable f
 
 ## Dynamic file
 
-With `needed` lines the link writes a non-PIE `ET_EXEC` that the dynamic loader starts with the
-same plain `_start` (no PLT, no symbol hash table, no symbol versions; every import binds eagerly
-through an `R_X86_64_GLOB_DAT`). x86-64 only. Beside the static layout:
+With `needed` lines the link writes a non-PIE `ET_EXEC` that the dynamic loader starts (no PLT, no
+symbol hash table, no symbol versions; every GOT import binds eagerly through an `R_X86_64_GLOB_DAT`).
+x86-64 only. `dl_open`-only binaries keep the plain `_start` and import `dlopen`, `dlsym`, and
+`dlerror`. Binaries that reach `extern "C"` imports add `__stave_c_main`, start through
+`__libc_start_main` (importing `__libc_start_main`, `dlsym`, `dlerror`, and `dlopen` only when
+`dl_open` is also reached), emit a read-only `__stave_c_table` descriptor in `.rodata`, and reserve
+a dedicated 4096-aligned, 4096-padded `__stave_c_slots` array in `.data` that the runtime fills via
+`dlsym` and marks `PROT_READ` before `main`. Beside the static layout:
 
 - `PT_INTERP` first, `/lib64/ld-linux-x86-64.so.2`, NUL-terminated, in `.interp`.
 - The read-only segment holds, after the program headers and before `.rodata`: `.interp`,

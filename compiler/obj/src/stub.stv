@@ -8,9 +8,12 @@ import std.vec;
 
 pub const START: &str = "_start";
 
-// The symbol of the runtime entry (`runtime.start.entry(sp: *const usize)`) when its path is its
-// symbol.
 pub const RUNTIME_ENTRY: &str = "runtime.start.entry";
+pub const RUNTIME_C_ENTRY: &str = "runtime.start.c_entry";
+pub const C_MAIN: &str = "__stave_c_main";
+pub const C_TABLE: &str = "__stave_c_table";
+pub const C_SLOTS: &str = "__stave_c_slots";
+pub const LIBC_START_MAIN: &str = "__libc_start_main";
 
 pub const STACK_TABLE: &str = "__stave_stack_table";
 
@@ -64,9 +67,25 @@ const START_X86: [u8; 16] = [0x31, 0xed, 0x48, 0x89, 0xe7, 0x48, 0x83, 0xe4, 0xf
 // AArch64: `mov x29,#0; mov x30,#0; mov x0,sp; bl entry; brk #0`, little-endian words.
 const START_A64: [u8; 20] = [0x1d, 0, 0x80, 0xd2, 0x1e, 0, 0x80, 0xd2, 0xe0, 0x03, 0, 0x91, 0, 0, 0, 0x94, 0, 0, 0x20, 0xd4];
 
-// Defines `_start` (the initial stack pointer to `entry` in the first argument register, frame
-// pointer and link register cleared, a trap if `entry` returns) and makes it the entry point.
-// Returns the definition's result (`image.DEF_*`); `entry` must be a symbol.
+const C_MAIN_X86: [u8; 22] = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x7e, 0xf8, 0x48, 0x8d, 0x35, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x5d, 0xc3];
+const C_START_X86: [u8; 35] = [0x31, 0xed, 0x49, 0x89, 0xd1, 0x5e, 0x48, 0x89, 0xe2, 0x48, 0x83, 0xe4, 0xf0, 0x50, 0x54, 0x45, 0x31, 0xc0, 0x31, 0xc9, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0x0f, 0x0b];
+
+pub fn add_c_start(img: &mut image.Image, c_entry: u32, c_table: u32, libc_start_main: u32) -> u8 {
+    if (c_entry as usize) >= img.len() || (c_table as usize) >= img.len() || (libc_start_main as usize) >= img.len() { return image.DEF_UNKNOWN; }
+    let mid = img.declare(mem.str_bytes(C_MAIN));
+    let rm = img.define_func(mid, &C_MAIN_X86);
+    if rm != image.DEF_OK { return rm; }
+    let _ = img.add_reloc(11, image.R_X86_PC32, c_table, -4);
+    let _ = img.add_reloc(16, image.R_X86_PC32, c_entry, -4);
+    let id = img.declare(mem.str_bytes(START));
+    let rs = img.define_func(id, &C_START_X86);
+    if rs != image.DEF_OK { return rs; }
+    let _ = img.add_reloc(23, image.R_X86_PC32, mid, -4);
+    let _ = img.add_reloc(29, image.R_X86_PC32, libc_start_main, -4);
+    let _ = img.set_entry(id);
+    return image.DEF_OK;
+}
+
 pub fn add_start(img: &mut image.Image, entry: u32) -> u8 {
     if (entry as usize) >= img.len() { return image.DEF_UNKNOWN; }
     let id = img.declare(mem.str_bytes(START));

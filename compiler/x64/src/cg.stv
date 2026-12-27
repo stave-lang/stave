@@ -284,10 +284,14 @@ pub struct Ctx {
     pub fma64_sym: u32,
     // The `compress` / `expand` tables the module's shapes use.
     pub ctab: [u32; NTAB],
-    // GOT import symbols (`dlopen`, `dlsym`, `dlerror`) in a dynamic image (`NONE`: static).
     pub dl_open_sym: u32,
     pub dl_sym_sym: u32,
     pub dl_error_sym: u32,
+    pub libc_start_main_sym: u32,
+    pub c_table_sym: u32,
+    pub c_slot_sym: u32,
+    pub c_slot_off: vec.Vec<i32>,
+    pub c_export_sym: vec.Vec<u32>,
     pub lib: Lib,
     pub cpu_word_sym: u32,
     pub reloc_word_sym: u32,
@@ -357,6 +361,11 @@ impl Ctx {
             dl_open_sym: NONE,
             dl_sym_sym: NONE,
             dl_error_sym: NONE,
+            libc_start_main_sym: NONE,
+            c_table_sym: NONE,
+            c_slot_sym: NONE,
+            c_slot_off: vec.Vec::<i32>.new(),
+            c_export_sym: vec.Vec::<u32>.new(),
             lib: EXE,
             cpu_word_sym: NONE,
             reloc_word_sym: NONE,
@@ -364,9 +373,8 @@ impl Ctx {
         };
     }
 
-    // Whether code generation targets a dynamic ELF image.
     pub fn is_dynamic(&self) -> bool {
-        return self.dl_open_sym != NONE;
+        return self.dl_open_sym != NONE || self.dl_sym_sym != NONE;
     }
 
     // The features fn `f` is compiled for.
@@ -581,12 +589,10 @@ impl Copy for Jc {}
 
 pub enum Callee {
     Sym(u32),
-    // A code address in an integer-class operand.
     Val(Opnd),
-    // A fn value (code, environment): the environment is the last argument.
     Fn(Opnd),
-    // A dynamic import called through its GOT slot.
     Got(u32),
+    CSlot { sym: u32, off: i32, variadic: bool },
 }
 
 impl Copy for Callee {}

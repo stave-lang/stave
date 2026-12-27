@@ -1,0 +1,462 @@
+import std.mem;
+
+pub struct RecStruct {
+    pub id: i32,
+    pub tag: u8,
+    pub flags: i16,
+    pub value: f64,
+    pub count: u64,
+}
+
+unsafe("signatures match tests/ccall/librec.h") extern "C" {
+    fn rec_reset() without(alloc, io, lock, block);
+    fn rec_dump() without(alloc, lock, block);
+    fn rec_count() -> u32 without(alloc, io, lock, block, unsafe);
+    fn rec_align_bad() -> u32 without(alloc, io, lock, block, unsafe);
+    fn rec_ctor_ran() -> i32 without(alloc, io, lock, block, unsafe);
+    fn rec_last_hash() -> u64 without(alloc, io, lock, block, unsafe);
+
+    fn rec_unit() without(alloc, io, lock, block);
+    fn rec_exit(code: i32) -> never without(alloc, lock, block);
+
+    fn rec_bool(a: bool) -> bool without(alloc, io, lock, block);
+    fn rec_i8(a: i8) -> i8 without(alloc, io, lock, block);
+    fn rec_u8(a: u8) -> u8 without(alloc, io, lock, block);
+    fn rec_i16(a: i16) -> i16 without(alloc, io, lock, block);
+    fn rec_u16(a: u16) -> u16 without(alloc, io, lock, block);
+    fn rec_i32(a: i32) -> i32 without(alloc, io, lock, block);
+    fn rec_u32(a: u32) -> u32 without(alloc, io, lock, block);
+    fn rec_i64(a: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_u64(a: u64) -> u64 without(alloc, io, lock, block);
+    fn rec_isize(a: isize) -> isize without(alloc, io, lock, block);
+    fn rec_usize(a: usize) -> usize without(alloc, io, lock, block);
+    fn rec_f32(a: f32) -> f32 without(alloc, io, lock, block);
+    fn rec_f64(a: f64) -> f64 without(alloc, io, lock, block);
+
+    fn rec_all_scalars(
+        b: bool,
+        a8: i8,
+        u8v: u8,
+        a16: i16,
+        u16v: u16,
+        a32: i32,
+        u32v: u32,
+        a64: i64,
+        u64v: u64,
+        isz: isize,
+        usz: usize,
+        f32v: f32,
+        f64v: f64
+    ) -> i64 without(alloc, io, lock, block);
+
+    fn rec_ptr_const_u8(p: *const u8, n: usize) -> u64 without(alloc, io, lock, block);
+    fn rec_ptr_mut_u8(p: *mut u8, n: usize, fill: u8) -> usize without(alloc, io, lock, block);
+    fn rec_struct_read(s: *const RecStruct) -> f64 without(alloc, io, lock, block);
+    fn rec_struct_write(
+        s: *mut RecStruct,
+        id: i32,
+        tag: u8,
+        flags: i16,
+        value: f64,
+        count: u64
+    ) without(alloc, io, lock, block);
+    fn rec_ptr_roundtrip(p: *const u8) -> *const u8 without(alloc, io, lock, block);
+
+    fn rec_ai0() -> i64 without(alloc, io, lock, block);
+    fn rec_ai1(a0: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai2(a0: i64, a1: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai3(a0: i64, a1: i64, a2: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai4(a0: i64, a1: i64, a2: i64, a3: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai5(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai6(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai7(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai8(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai9(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai10(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai11(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64) -> i64 without(alloc, io, lock, block);
+    fn rec_ai12(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64 without(alloc, io, lock, block);
+
+    fn rec_af0() -> f64 without(alloc, io, lock, block);
+    fn rec_af1(a0: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af2(a0: f64, a1: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af3(a0: f64, a1: f64, a2: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af4(a0: f64, a1: f64, a2: f64, a3: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af5(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af6(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af7(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af8(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af9(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af10(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af11(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64, a10: f64) -> f64 without(alloc, io, lock, block);
+    fn rec_af12(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64, a10: f64, a11: f64) -> f64 without(alloc, io, lock, block);
+
+    fn rec_f32_12(
+        a0: f32, a1: f32, a2: f32, a3: f32, a4: f32, a5: f32,
+        a6: f32, a7: f32, a8: f32, a9: f32, a10: f32, a11: f32
+    ) -> f32 without(alloc, io, lock, block);
+
+    fn rec_mix(
+        i0: i64, f0: f64, i1: i32, f1: f32, i2: i64, f2: f64,
+        i3: i64, f3: f64, i4: i64, f4: f64, i5: i64, f5: f64,
+        i6: i64, f6: f64, i7: i64, f7: f64, i8: i64, f8: f64
+    ) -> f64 without(alloc, io, lock, block);
+
+    fn rec_mix_narrow(
+        b: bool, i8v: i8, f0: f32, u16v: u16, f1: f64, i16v: i16,
+        u8v: u8, i32v: i32, u32v: u32, f2: f32, isz: isize,
+        usz: usize, f3: f64
+    ) -> i64 without(alloc, io, lock, block);
+
+    fn rec_var_int(count: i32, ...) -> i64 without(alloc, io, lock, block);
+    fn rec_var_flt(count: i32, ...) -> f64 without(alloc, io, lock, block);
+    fn rec_var_mix(tag: *const u8, ni: i32, nf: i32, ...) -> f64 without(alloc, io, lock, block);
+    fn rec_var_types(fmt: *const u8, ...) -> f64 without(alloc, io, lock, block);
+
+    fn rec_dirty_bool(x: bool) -> bool without(alloc, io, lock, block);
+    fn rec_dirty_i8(x: i8) -> i8 without(alloc, io, lock, block);
+    fn rec_dirty_u8(x: u8) -> u8 without(alloc, io, lock, block);
+    fn rec_dirty_i16(x: i16) -> i16 without(alloc, io, lock, block);
+    fn rec_dirty_u16(x: u16) -> u16 without(alloc, io, lock, block);
+    fn rec_dirty_i32(x: i32) -> i32 without(alloc, io, lock, block);
+    fn rec_dirty_u32(x: u32) -> u32 without(alloc, io, lock, block);
+}
+
+pub fn reset() {
+    unsafe("rec_reset takes no arguments") {
+        rec_reset();
+    }
+}
+
+pub fn dump() {
+    unsafe("rec_dump takes no arguments") {
+        rec_dump();
+    }
+}
+
+pub fn count() -> u32 {
+    return rec_count();
+}
+
+pub fn align_bad() -> u32 {
+    return rec_align_bad();
+}
+
+pub fn ctor_ran() -> i32 {
+    return rec_ctor_ran();
+}
+
+pub fn last_hash() -> u64 {
+    return rec_last_hash();
+}
+
+pub fn call_unit() {
+    unsafe("rec_unit takes no arguments") {
+        rec_unit();
+    }
+}
+
+pub fn call_exit(code: i32) -> never {
+    unsafe("rec_exit terminates the process with code") {
+        rec_exit(code);
+    }
+}
+
+pub fn call_bool(a: bool) -> bool {
+    return unsafe("rec_bool takes a bool") rec_bool(a);
+}
+
+pub fn call_i8(a: i8) -> i8 {
+    return unsafe("rec_i8 takes an i8") rec_i8(a);
+}
+
+pub fn call_u8(a: u8) -> u8 {
+    return unsafe("rec_u8 takes a u8") rec_u8(a);
+}
+
+pub fn call_i16(a: i16) -> i16 {
+    return unsafe("rec_i16 takes an i16") rec_i16(a);
+}
+
+pub fn call_u16(a: u16) -> u16 {
+    return unsafe("rec_u16 takes a u16") rec_u16(a);
+}
+
+pub fn call_i32(a: i32) -> i32 {
+    return unsafe("rec_i32 takes an i32") rec_i32(a);
+}
+
+pub fn call_u32(a: u32) -> u32 {
+    return unsafe("rec_u32 takes a u32") rec_u32(a);
+}
+
+pub fn call_i64(a: i64) -> i64 {
+    return unsafe("rec_i64 takes an i64") rec_i64(a);
+}
+
+pub fn call_u64(a: u64) -> u64 {
+    return unsafe("rec_u64 takes a u64") rec_u64(a);
+}
+
+pub fn call_isize(a: isize) -> isize {
+    return unsafe("rec_isize takes an isize") rec_isize(a);
+}
+
+pub fn call_usize(a: usize) -> usize {
+    return unsafe("rec_usize takes a usize") rec_usize(a);
+}
+
+pub fn call_f32(a: f32) -> f32 {
+    return unsafe("rec_f32 takes an f32") rec_f32(a);
+}
+
+pub fn call_f64(a: f64) -> f64 {
+    return unsafe("rec_f64 takes an f64") rec_f64(a);
+}
+
+pub fn call_all_scalars(
+    b: bool, a8: i8, u8v: u8, a16: i16, u16v: u16, a32: i32, u32v: u32,
+    a64: i64, u64v: u64, isz: isize, usz: usize, f32v: f32, f64v: f64
+) -> i64 {
+    return unsafe("rec_all_scalars takes scalar values") rec_all_scalars(
+        b, a8, u8v, a16, u16v, a32, u32v, a64, u64v, isz, usz, f32v, f64v
+    );
+}
+
+pub fn call_ptr_const_u8(src: &[u8]) -> u64 {
+    return unsafe("src stays valid for the duration of the call") rec_ptr_const_u8(mem.slice_ptr(src), src.len());
+}
+
+pub fn call_ptr_mut_u8(dst: &mut [u8], fill: u8) -> usize {
+    return unsafe("dst stays exclusively valid for the duration of the call") rec_ptr_mut_u8(mem.slice_ptr_mut(dst), dst.len(), fill);
+}
+
+pub fn call_ptr_roundtrip(p: *const u8) -> *const u8 {
+    return unsafe("rec_ptr_roundtrip echoes the pointer without dereferencing it") rec_ptr_roundtrip(p);
+}
+
+pub fn call_struct_write(s: &mut RecStruct, id: i32, tag: u8, flags: i16, value: f64, count: u64) {
+    unsafe("s is valid and exclusively borrowed for the call") {
+        rec_struct_write(s as *mut RecStruct, id, tag, flags, value, count);
+    }
+}
+
+pub fn call_struct_read(s: &RecStruct) -> f64 {
+    return unsafe("s is valid and shared for the call") rec_struct_read(s as *const RecStruct);
+}
+
+pub fn call_ai0() -> i64 {
+    return unsafe("fixed integer arguments") rec_ai0();
+}
+
+pub fn call_ai1(a0: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai1(a0);
+}
+
+pub fn call_ai2(a0: i64, a1: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai2(a0, a1);
+}
+
+pub fn call_ai3(a0: i64, a1: i64, a2: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai3(a0, a1, a2);
+}
+
+pub fn call_ai4(a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai4(a0, a1, a2, a3);
+}
+
+pub fn call_ai5(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai5(a0, a1, a2, a3, a4);
+}
+
+pub fn call_ai6(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai6(a0, a1, a2, a3, a4, a5);
+}
+
+pub fn call_ai7(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai7(a0, a1, a2, a3, a4, a5, a6);
+}
+
+pub fn call_ai8(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai8(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+pub fn call_ai9(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai9(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
+pub fn call_ai10(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai10(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+pub fn call_ai11(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai11(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+}
+
+pub fn call_ai12(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64 {
+    return unsafe("fixed integer arguments") rec_ai12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+
+pub fn call_af0() -> f64 {
+    return unsafe("fixed float arguments") rec_af0();
+}
+
+pub fn call_af1(a0: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af1(a0);
+}
+
+pub fn call_af2(a0: f64, a1: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af2(a0, a1);
+}
+
+pub fn call_af3(a0: f64, a1: f64, a2: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af3(a0, a1, a2);
+}
+
+pub fn call_af4(a0: f64, a1: f64, a2: f64, a3: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af4(a0, a1, a2, a3);
+}
+
+pub fn call_af5(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af5(a0, a1, a2, a3, a4);
+}
+
+pub fn call_af6(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af6(a0, a1, a2, a3, a4, a5);
+}
+
+pub fn call_af7(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af7(a0, a1, a2, a3, a4, a5, a6);
+}
+
+pub fn call_af8(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af8(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+pub fn call_af9(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af9(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
+pub fn call_af10(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af10(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+pub fn call_af11(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64, a10: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af11(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+}
+
+pub fn call_af12(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64, a10: f64, a11: f64) -> f64 {
+    return unsafe("fixed float arguments") rec_af12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+
+pub fn call_f32_12(
+    a0: f32, a1: f32, a2: f32, a3: f32, a4: f32, a5: f32,
+    a6: f32, a7: f32, a8: f32, a9: f32, a10: f32, a11: f32
+) -> f32 {
+    return unsafe("fixed f32 arguments") rec_f32_12(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+}
+
+pub fn call_mix(
+    i0: i64, f0: f64, i1: i32, f1: f32, i2: i64, f2: f64,
+    i3: i64, f3: f64, i4: i64, f4: f64, i5: i64, f5: f64,
+    i6: i64, f6: f64, i7: i64, f7: f64, i8: i64, f8: f64
+) -> f64 {
+    return unsafe("mixed int and float arguments") rec_mix(
+        i0, f0, i1, f1, i2, f2, i3, f3, i4, f4, i5, f5, i6, f6, i7, f7, i8, f8
+    );
+}
+
+pub fn call_mix_narrow(
+    b: bool, i8v: i8, f0: f32, u16v: u16, f1: f64, i16v: i16,
+    u8v: u8, i32v: i32, u32v: u32, f2: f32, isz: isize,
+    usz: usize, f3: f64
+) -> i64 {
+    return unsafe("mixed narrow scalar arguments") rec_mix_narrow(
+        b, i8v, f0, u16v, f1, i16v, u8v, i32v, u32v, f2, isz, usz, f3
+    );
+}
+
+pub fn call_var_int_0() -> i64 {
+    return unsafe("count matches variadic argument count") rec_var_int(0i32);
+}
+
+pub fn call_var_int_3(a0: i64, a1: i64, a2: i64) -> i64 {
+    return unsafe("count matches variadic argument count") rec_var_int(3i32, a0, a1, a2);
+}
+
+pub fn call_var_int_8(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) -> i64 {
+    return unsafe("count matches variadic argument count") rec_var_int(8i32, a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+pub fn call_var_flt_0() -> f64 {
+    return unsafe("count matches variadic argument count") rec_var_flt(0i32);
+}
+
+pub fn call_var_flt_1(a0: f64) -> f64 {
+    return unsafe("count matches variadic argument count") rec_var_flt(1i32, a0);
+}
+
+pub fn call_var_flt_5(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64 {
+    return unsafe("count matches variadic argument count") rec_var_flt(5i32, a0, a1, a2, a3, a4);
+}
+
+pub fn call_var_flt_10(
+    a0: f64, a1: f64, a2: f64, a3: f64, a4: f64,
+    a5: f64, a6: f64, a7: f64, a8: f64, a9: f64
+) -> f64 {
+    return unsafe("count matches variadic argument count") rec_var_flt(10i32, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+pub fn call_var_mix_sample() -> f64 {
+    let tag = mem.str_bytes("mix\0");
+    let msg = mem.str_bytes("hello\0");
+    return unsafe("tag and msg are NUL-terminated and counts match variadic arguments") rec_var_mix(
+        mem.slice_ptr(tag), 3i32, 2i32, 10i64, 20i64, 30i64, 1.5f64, 2.5f64, mem.slice_ptr(msg)
+    );
+}
+
+pub fn call_var_mix_spill() -> f64 {
+    let tag = mem.str_bytes("spill\0");
+    let msg = mem.str_bytes("ok\0");
+    return unsafe("tag and msg are NUL-terminated and counts match variadic arguments") rec_var_mix(
+        mem.slice_ptr(tag), 9i32, 10i32,
+        1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64,
+        0.5f64, 1.0f64, 1.5f64, 2.0f64, 2.5f64, 3.0f64, 3.5f64, 4.0f64, 4.5f64, 5.0f64,
+        mem.slice_ptr(msg)
+    );
+}
+
+pub fn call_var_types_sample() -> f64 {
+    let fmt = mem.str_bytes("iulUzZds\0");
+    let msg = mem.str_bytes("abcd\0");
+    return unsafe("fmt and msg are NUL-terminated and match variadic arguments") rec_var_types(
+        mem.slice_ptr(fmt), -5i32, 10u32, -20i64, 30u64, -4isize, 9usize, 1.5f64, mem.slice_ptr(msg)
+    );
+}
+
+pub fn call_dirty_bool(x: bool) -> bool {
+    return unsafe("rec_dirty_bool takes a bool") rec_dirty_bool(x);
+}
+
+pub fn call_dirty_i8(x: i8) -> i8 {
+    return unsafe("rec_dirty_i8 takes an i8") rec_dirty_i8(x);
+}
+
+pub fn call_dirty_u8(x: u8) -> u8 {
+    return unsafe("rec_dirty_u8 takes a u8") rec_dirty_u8(x);
+}
+
+pub fn call_dirty_i16(x: i16) -> i16 {
+    return unsafe("rec_dirty_i16 takes an i16") rec_dirty_i16(x);
+}
+
+pub fn call_dirty_u16(x: u16) -> u16 {
+    return unsafe("rec_dirty_u16 takes a u16") rec_dirty_u16(x);
+}
+
+pub fn call_dirty_i32(x: i32) -> i32 {
+    return unsafe("rec_dirty_i32 takes an i32") rec_dirty_i32(x);
+}
+
+pub fn call_dirty_u32(x: u32) -> u32 {
+    return unsafe("rec_dirty_u32 takes a u32") rec_dirty_u32(x);
+}
