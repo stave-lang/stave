@@ -287,3 +287,24 @@ pub fn bodiless_reference(m: &model.Module, g: u32, out: &mut vec.Vec<u8>) {
         out.extend_from_slice(mem.str_bytes("` without a body"));
     }
 }
+
+pub fn is_c_import_fn(m: &model.Module, g: usize) -> bool {
+    return g < m.fns() && !m.has_body(g) && (m.fn_flags.as_slice()[g] & model.F_SYMBOL) != 0 && m.fn_lib.row(g).len() > 0;
+}
+
+pub fn find_export_sym(m: &model.Module, order: &[u32], func_sym: &[u32], sym: &[u8]) -> u32 {
+    for k in 0..order.len() {
+        let e = order[k] as usize;
+        if (m.fn_flags.as_slice()[e] & model.F_SYMBOL) != 0 && m.fn_sym.row(e).eq(sym) { return func_sym[e]; }
+    }
+    return idx.NONE;
+}
+
+pub fn mod_of_path(p: &[u8]) -> &[u8] from p {
+    let mut i = p.len();
+    while i > 0 {
+        i = i - 1;
+        if p[i] == 46 { return &p[0..i]; }
+    }
+    return &p[0..0];
+}

@@ -54,16 +54,38 @@ __attribute__((naked, noinline)) static int rec_sp_aligned(void) {
         "ret\n\t"
     );
 }
+#elif defined(__aarch64__) && defined(__APPLE__)
+extern int rec_sp_aligned(void);
+__asm__(
+    ".text\n\t"
+    ".private_extern _rec_sp_aligned\n\t"
+    ".globl _rec_sp_aligned\n\t"
+    ".p2align 2\n"
+    "_rec_sp_aligned:\n\t"
+    "hint 34\n\t"
+    "mov x0, sp\n\t"
+    "and x0, x0, 15\n\t"
+    "cmp x0, 0\n\t"
+    "cset w0, eq\n\t"
+    "ret\n"
+);
 #elif defined(__aarch64__)
-__attribute__((naked, noinline)) static int rec_sp_aligned(void) {
-    __asm__ volatile(
-        "mov x0, sp\n\t"
-        "and x0, x0, 15\n\t"
-        "cmp x0, 0\n\t"
-        "cset w0, eq\n\t"
-        "ret\n\t"
-    );
-}
+extern int rec_sp_aligned(void);
+__asm__(
+    ".text\n\t"
+    ".hidden rec_sp_aligned\n\t"
+    ".globl rec_sp_aligned\n\t"
+    ".type rec_sp_aligned, %function\n\t"
+    ".p2align 2\n"
+    "rec_sp_aligned:\n\t"
+    "hint 34\n\t"
+    "mov x0, sp\n\t"
+    "and x0, x0, 15\n\t"
+    "cmp x0, 0\n\t"
+    "cset w0, eq\n\t"
+    "ret\n\t"
+    ".size rec_sp_aligned, .-rec_sp_aligned\n"
+);
 #else
 __attribute__((noinline)) static int rec_sp_aligned(void) {
     uintptr_t local = 0;
@@ -739,16 +761,34 @@ uint64_t rec_impl_dirty_u32(uint32_t x) {
             "ret\n\t" \
         ); \
     }
+#elif defined(__aarch64__) && defined(__APPLE__)
+#define REC_DIRTY_WRAP(name, ctype, impl) \
+    __asm__( \
+        ".text\n\t" \
+        ".globl _" #name "\n\t" \
+        ".p2align 2\n" \
+        "_" #name ":\n\t" \
+        "hint 34\n\t" \
+        "stp x29, x30, [sp, -16]!\n\t" \
+        "bl _" #impl "\n\t" \
+        "ldp x29, x30, [sp], 16\n\t" \
+        "ret\n" \
+    );
 #elif defined(__aarch64__)
 #define REC_DIRTY_WRAP(name, ctype, impl) \
-    __attribute__((naked, noinline)) ctype name(ctype x __attribute__((unused))) { \
-        __asm__ volatile( \
-            "str x30, [sp, -16]!\n\t" \
-            "bl " #impl "\n\t" \
-            "ldr x30, [sp], 16\n\t" \
-            "ret\n\t" \
-        ); \
-    }
+    __asm__( \
+        ".text\n\t" \
+        ".globl " #name "\n\t" \
+        ".type " #name ", %function\n\t" \
+        ".p2align 2\n" \
+        #name ":\n\t" \
+        "hint 34\n\t" \
+        "stp x29, x30, [sp, -16]!\n\t" \
+        "bl " #impl "\n\t" \
+        "ldp x29, x30, [sp], 16\n\t" \
+        "ret\n\t" \
+        ".size " #name ", .-" #name "\n" \
+    );
 #else
 #define REC_DIRTY_WRAP(name, ctype, impl) \
     ctype name(ctype x) { return (ctype)impl(x); }

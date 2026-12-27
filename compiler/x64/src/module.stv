@@ -257,18 +257,6 @@ fn used_strings(m: &model.Module) -> vec.Vec<bool> {
     return used;
 }
 
-fn is_c_import_fn(m: &model.Module, g: usize) -> bool {
-    return g < m.fns() && !m.has_body(g) && m.fn_flags.as_slice()[g] & model.F_SYMBOL != 0 && m.fn_lib.row(g).len() > 0;
-}
-
-fn find_export_sym(m: &model.Module, order: &[u32], func_sym: &[u32], sym: &[u8]) -> u32 {
-    for k in 0..order.len() {
-        let e = order[k] as usize;
-        if m.fn_flags.as_slice()[e] & model.F_SYMBOL != 0 && m.fn_sym.row(e).eq(sym) { return func_sym[e]; }
-    }
-    return cg.NONE;
-}
-
 fn first_refused_bodiless(m: &model.Module, f: usize, c_slot_off: &[i32], c_export_sym: &[u32]) -> u32 {
     let ops = m.ins_op.as_slice();
     let opnd_lo = m.ins_opnd_lo.as_slice();
@@ -333,9 +321,9 @@ fn collect_c_imports(m: &model.Module, sc: &scan.Scan, order: &[u32], func_sym: 
                 let ol = opnd_lo[i] as usize;
                 if kinds[ol] != model.O_FUNC { continue; }
                 let g = ids[ol] as usize;
-                if !is_c_import_fn(m, g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE { continue; }
+                if !link.is_c_import_fn(m, g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE { continue; }
                 let sym = m.fn_sym.row(g);
-                let ex = find_export_sym(m, order, func_sym, sym);
+                let ex = link.find_export_sym(m, order, func_sym, sym);
                 if ex != cg.NONE {
                     c_export_sym[g] = ex;
                     continue;

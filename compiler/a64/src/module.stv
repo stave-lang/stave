@@ -43,18 +43,6 @@ fn bad_fn_opnd(m: &model.Module, oi: usize) -> u32 {
     return cg.NONE;
 }
 
-fn is_c_import_fn(m: &model.Module, g: usize) -> bool {
-    return g < m.fns() && !m.has_body(g) && (m.fn_flags.as_slice()[g] & model.F_SYMBOL) != 0 && m.fn_lib.row(g).len() > 0;
-}
-
-fn find_export_sym(m: &model.Module, order: &[u32], func_sym: &[u32], sym: &[u8]) -> u32 {
-    for k in 0..order.len() {
-        let e = order[k] as usize;
-        if (m.fn_flags.as_slice()[e] & model.F_SYMBOL) != 0 && m.fn_sym.row(e).eq(sym) { return func_sym[e]; }
-    }
-    return cg.NONE;
-}
-
 fn collect_c_imports(m: &model.Module, order: &[u32], func_sym: &[u32]) -> (vec.Vec<u32>, vec.Vec<i32>, vec.Vec<u32>) {
     let nf = m.fns();
     let mut c_funcs = vec.Vec::<u32>.new();
@@ -77,9 +65,9 @@ fn collect_c_imports(m: &model.Module, order: &[u32], func_sym: &[u32]) -> (vec.
                 let ol = opnd_lo[i] as usize;
                 if kinds[ol] != model.O_FUNC { continue; }
                 let g = ids[ol] as usize;
-                if !is_c_import_fn(m, g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE { continue; }
+                if !link.is_c_import_fn(m, g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE { continue; }
                 let sym = m.fn_sym.row(g);
-                let ex = find_export_sym(m, order, func_sym, sym);
+                let ex = link.find_export_sym(m, order, func_sym, sym);
                 if ex != cg.NONE {
                     c_export_sym[g] = ex;
                     continue;

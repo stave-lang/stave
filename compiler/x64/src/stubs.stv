@@ -66,15 +66,6 @@ fn push_cstr_rodata(img: &mut image.Image, prefix: &str, idx: usize, data: &[u8]
     return rodata(img, nm.as_slice(), b.as_slice(), 1);
 }
 
-fn mod_of_path(p: &[u8]) -> &[u8] from p {
-    let mut i = p.len();
-    while i > 0 {
-        i = i - 1;
-        if p[i] == 46 { return &p[0..i]; }
-    }
-    return &p[0..0];
-}
-
 pub fn c_imports(img: &mut image.Image, m: &model.Module, funcs: &[u32], want_dlopen: bool) -> Result<CImportSyms, cg.Fault> {
     let _ = img.add_needed(mem.str_bytes(LIBC));
     for k in 0..funcs.len() {
@@ -100,7 +91,7 @@ pub fn c_imports(img: &mut image.Image, m: &model.Module, funcs: &[u32], want_dl
     for k in 0..n {
         let g = funcs[k] as usize;
         let sb = m.fn_sym.row(g);
-        let mb = mod_of_path(m.fn_path.row(g));
+        let mb = link.mod_of_path(m.fn_path.row(g));
         let lb = m.fn_lib.row(g);
         sym_ids.push(push_cstr_rodata(img, "__stave_csym.", k, sb)?);
         mod_ids.push(push_cstr_rodata(img, "__stave_cmod.", k, mb)?);

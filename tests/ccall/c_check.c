@@ -33,17 +33,34 @@ __attribute__((naked, noinline)) static uint64_t call_dirty_raw(
         "jmp *%rax\n\t"
     );
 }
+#elif defined(__aarch64__) && defined(__APPLE__)
+extern uint64_t call_dirty_raw(any_fn fn, uint64_t arg);
+__asm__(
+    ".text\n\t"
+    ".private_extern _call_dirty_raw\n\t"
+    ".globl _call_dirty_raw\n\t"
+    ".p2align 2\n"
+    "_call_dirty_raw:\n\t"
+    "hint 34\n\t"
+    "mov x16, x0\n\t"
+    "mov x0, x1\n\t"
+    "br x16\n"
+);
 #elif defined(__aarch64__)
-__attribute__((naked, noinline)) static uint64_t call_dirty_raw(
-    any_fn fn __attribute__((unused)),
-    uint64_t arg __attribute__((unused))
-) {
-    __asm__ volatile(
-        "mov x16, x0\n\t"
-        "mov x0, x1\n\t"
-        "br x16\n\t"
-    );
-}
+extern uint64_t call_dirty_raw(any_fn fn, uint64_t arg);
+__asm__(
+    ".text\n\t"
+    ".hidden call_dirty_raw\n\t"
+    ".globl call_dirty_raw\n\t"
+    ".type call_dirty_raw, %function\n\t"
+    ".p2align 2\n"
+    "call_dirty_raw:\n\t"
+    "hint 34\n\t"
+    "mov x16, x0\n\t"
+    "mov x0, x1\n\t"
+    "br x16\n\t"
+    ".size call_dirty_raw, .-call_dirty_raw\n"
+);
 #endif
 
 int main(int argc, char **argv) {
