@@ -15,6 +15,7 @@ import profile;
 import be.blocks;
 import be.inplace;
 import be.layout;
+import be.link;
 import be.opfam;
 import be.regalloc;
 import ir.model;
@@ -41,10 +42,10 @@ pub fn is_saved_f(r: u8) -> bool {
     return profile.is_saved_f(r);
 }
 
-pub fn pools_ex(int_scr: bool, fp_scr: bool) -> regalloc.Pools {
+pub fn pools_ex(darwin: bool, int_scr: bool, fp_scr: bool) -> regalloc.Pools {
     return regalloc.Pools.{
-        int_saved: INTS,
-        int_scratch: if int_scr then profile.OWN_G_SCRATCH_COUNT else 0u8,
+        int_saved: profile.int_saved_count(darwin),
+        int_scratch: if int_scr then profile.own_g_scratch_count(darwin) else 0u8,
         float_saved: FLOATS,
         float_scratch: if fp_scr then profile.OWN_F_SCRATCH_COUNT else 0u8,
         vec_saved: profile.VEC_SAVED_COUNT,
@@ -52,11 +53,12 @@ pub fn pools_ex(int_scr: bool, fp_scr: bool) -> regalloc.Pools {
 }
 
 pub fn pools(scratch: bool) -> regalloc.Pools {
-    return pools_ex(scratch, true);
+    return pools_ex(false, scratch, true);
 }
 
-fn int_phys(r: u8) -> u8 {
-    return if r < INTS then 19u8 + r else profile.own_g_scratch_reg(r - INTS);
+fn int_phys(darwin: bool, r: u8) -> u8 {
+    let ints = profile.int_saved_count(darwin);
+    return if r < ints then 19u8 + r else profile.own_g_scratch_reg_for(darwin, r - ints);
 }
 
 fn fp_phys(r: u8) -> u8 {
@@ -251,6 +253,7 @@ pub struct Analysis {
     pub irreducible: bool,
     pub full: bool,
     pub no_fp: bool,
+    pub darwin: bool,
     pub force: vec.Vec<u32>,
 
     ins_lo: usize,
@@ -325,6 +328,7 @@ impl Analysis {
             irreducible: false,
             full: false,
             no_fp: false,
+            darwin: false,
             force: vec.Vec::<u32>.new(),
             ins_lo: 0,
             scratch_need: 0,
@@ -812,6 +816,7 @@ impl Analysis {
                         if g < m.fns() {
                             let fixed = m.fn_params.row(g);
                             let mut n: u32 = 0;
+                            let c_darwin = self.darwin && link.is_c_import_fn(m, g);
                             if (m.fn_flags.as_slice()[g] & model.F_VARIADIC) != 0 && on - 1 > fixed.len() {
                                 let clo = m.fn_const_lo.as_slice()[bd.f] as usize;
                                 let mut extra = vec.Vec::<abi.Ty>.with_capacity((on - 1) - fixed.len());
@@ -836,6 +841,7 @@ impl Analysis {
                                     }
                                 }
                                 n = abi.classify_param_ids_var(tys, fixed, extra.as_slice(), &mut self.args);
+                                if c_darwin { n = max_u32(n, abi.classify_param_ids_var_darwin(tys, fixed, extra.as_slice(), &mut self.args)); }
                             } else {
                                 n = abi.classify_param_ids(tys, fixed, false, &mut self.args);
                             }
@@ -1350,13 +1356,15 @@ impl Analysis {
     }
 
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
-        let base_pools = if self.no_fp then regalloc.Pools.{ int_saved: INTS, int_scratch: profile.OWN_G_SCRATCH_COUNT, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(true, true);
+        let ints = profile.int_saved_count(self.darwin);
+        let scr_g = profile.own_g_scratch_count(self.darwin);
+        let base_pools = if self.no_fp then regalloc.Pools.{ int_saved: ints, int_scratch: scr_g, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(self.darwin, true, true);
         let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), base_pools);
         let (retry_g, retry_f) = self.scratch_param_stored(m, bd, asg.reg.as_slice());
         let cls = self.class.as_slice();
         let mut use_g = true;
         if retry_g {
-            let g_pools = if self.no_fp then regalloc.Pools.{ int_saved: INTS, int_scratch: 0u8, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(false, true);
+            let g_pools = if self.no_fp then regalloc.Pools.{ int_saved: ints, int_scratch: 0u8, float_saved: 0u8, float_scratch: 0u8, vec_saved: 0u8 } else pools_ex(self.darwin, false, true);
             let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), g_pools);
             if self.accept_retry(m, bd, &asg, &alt, false) {
                 asg = alt;
@@ -1364,7 +1372,7 @@ impl Analysis {
             }
         }
         if retry_f && !self.no_fp {
-            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(use_g, false));
+            let alt = regalloc.assign_reads(m, f, self.emit.as_slice(), cls, self.clobbers.as_slice(), self.reads_first.as_slice(), pools_ex(self.darwin, use_g, false));
             if self.accept_retry(m, bd, &asg, &alt, true) {
                 asg = alt;
             }
@@ -1384,7 +1392,7 @@ impl Analysis {
         } else if spilled_class(cls, alt.reg.as_slice(), regalloc.CLASS_INT) > spilled_class(cls, base.reg.as_slice(), regalloc.CLASS_INT) {
             return false;
         }
-        let lim = if want_fp then FLOATS else INTS;
+        let lim = if want_fp then FLOATS else profile.int_saved_count(self.darwin);
         let (base_bad, promoted, budget) = self.scratch_param_stats(m, bd, base.reg.as_slice(), alt.reg.as_slice(), want_fp);
         if promoted == 0 { return false; }
         let (alt_bad, _, _) = self.scratch_param_stats(m, bd, alt.reg.as_slice(), &alt.reg.as_slice()[0..0], want_fp);
@@ -1410,7 +1418,7 @@ impl Analysis {
 
     fn scratch_param_stats(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8], alt: &[u8], want_fp: bool) -> (u32, u32, u32) {
         let target = if want_fp then regalloc.CLASS_FLOAT else regalloc.CLASS_INT;
-        let lim = if want_fp then FLOATS else INTS;
+        let lim = if want_fp then FLOATS else profile.int_saved_count(self.darwin);
         let mut bad: u32 = 0;
         let mut promoted: u32 = 0;
         let mut budget: u32 = 0;
@@ -1500,12 +1508,14 @@ impl Analysis {
         if asg.is_empty() { return; }
         self.own_first.extend_from_slice(asg.first.as_slice());
         self.own_last.extend_from_slice(asg.last.as_slice());
+        let ints = profile.int_saved_count(self.darwin);
+        let scr_g = profile.own_g_scratch_count(self.darwin);
         for v in 0..asg.reg.len() {
             let r = asg.reg.as_slice()[v];
             if r == regalloc.NO_REG {
                 self.own.push(NO_REG);
             } else if v < self.class.len() && self.class.as_slice()[v] == regalloc.CLASS_INT {
-                let phys = int_phys(r);
+                let phys = int_phys(self.darwin, r);
                 self.own.push(phys);
                 self.own_g_mask = self.own_g_mask | (1u32 << (phys as u32));
             } else {
@@ -1514,7 +1524,7 @@ impl Analysis {
                 self.own_f_mask = self.own_f_mask | (1u32 << (phys as u32));
             }
         }
-        for r in 0..INTS {
+        for r in 0..ints {
             if (asg.int_used & (1u32 << (r as u32))) != 0 {
                 self.saved.push(SavedReg.{ fp: false, reg: 19u8 + r });
             }
@@ -1536,7 +1546,7 @@ impl Analysis {
         let nb = bd.nb;
         let mut li_g = col.filled(nb, 0u32);
         let mut li_f = col.filled(nb, 0u32);
-        let g_total = (INTS as usize) + (profile.OWN_G_SCRATCH_COUNT as usize);
+        let g_total = (ints as usize) + (scr_g as usize);
         let f_total = (FLOATS as usize) + (profile.OWN_F_SCRATCH_COUNT as usize);
         for b in 0..nb {
             if b >= asg.live_in.len() { break; }
@@ -1545,7 +1555,7 @@ impl Analysis {
             let mut mf = 0u32;
             for r in 0..g_total {
                 if ((w >> (r as u64)) & 1u64) != 0u64 {
-                    mg = mg | (1u32 << (int_phys(r as% u8) as u32));
+                    mg = mg | (1u32 << (int_phys(self.darwin, r as% u8) as u32));
                 }
             }
             for r in 0..f_total {
@@ -1744,6 +1754,7 @@ impl Analysis {
         if f >= m.fns() || !m.has_body(f) {
             return Result.Err(fault_at(profile.FK_MALFORMED, f, "function has no body"));
         }
+        self.darwin = profile.is_darwin(m.target);
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb0 = m.fn_blk_n.as_slice()[f] as usize;
         if nb0 == 0 {

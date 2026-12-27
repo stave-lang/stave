@@ -1,0 +1,47 @@
+import macos_link;
+import text;
+import ir.bytes;
+import ir.load;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+test fn macos_synthesize_tbds_groups_sorts_and_prefixes_symbols() {
+    let mut src = vec.Vec::<u8>.new();
+    let lines = [
+        "stave.ir 4 \"aarch64-macos\" debug checked",
+        "type t0 int s 32",
+        "main @3",
+        "fn @0 c.write(t0) -> t0 symbol \"write\" library \"/usr/lib/libSystem.B.dylib\"",
+        "fn @1 c.exit(t0) symbol \"_exit\" library \"/usr/lib/libSystem.B.dylib\"",
+        "fn @2 c.crc32(t0) -> t0 symbol \"crc32\" library \"/usr/lib/libz.1.dylib\"",
+        "fn @3 a.main() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @2 1",
+        "  %1 = call t0 @0 %0",
+        "  call () @1 %1",
+        "  ret %1",
+        "}",
+    ];
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "macos tbd IR fixture loads");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let tbds = macos_link.synthesize_tbds(&m);
+    debug.assert(tbds.len() == 2, "two libraries produce two .tbd stubs");
+    debug.assert(text.eq_str(tbds.get_ref(0).lib.as_bytes(), "/usr/lib/libSystem.B.dylib"), "libSystem sorted first");
+    debug.assert(text.eq_str(tbds.get_ref(1).lib.as_bytes(), "/usr/lib/libz.1.dylib"), "libz sorted second");
+    let b0 = tbds.get_ref(0).body.as_slice();
+    let b1 = tbds.get_ref(1).body.as_slice();
+    debug.assert(bytes.find_bytes(b0, mem.str_bytes("symbols: [ __exit, _write ]")) < b0.len(), "libSystem symbols prefixed and sorted");
+    debug.assert(bytes.find_bytes(b1, mem.str_bytes("symbols: [ _crc32 ]")) < b1.len(), "libz symbol prefixed");
+}
+
+test fn macos_find_lld_missing_returns_none() {
+    debug.assert(macos_link.find_lld_in(Option.Some("/no/such/stave-lld-dir"), Option.Some("/no/such/path")).is_none(), "missing lld returns None");
+    debug.assert(macos_link.find_lld_in(Option.None, Option.None).is_none(), "empty env and path returns None");
+}

@@ -183,6 +183,7 @@ pub enum TargetKind {
     Aarch64LinuxSve2,
     GpuSm86,
     Aarch64None,
+    Aarch64Macos,
 }
 
 impl Copy for TargetKind {}
@@ -206,6 +207,7 @@ impl TargetKind {
             TargetKind.Aarch64LinuxSve2 => 5,
             TargetKind.GpuSm86 => 6,
             TargetKind.Aarch64None => 9,
+            TargetKind.Aarch64Macos => 10,
         };
     }
 
@@ -219,6 +221,7 @@ impl TargetKind {
             TargetKind.Aarch64LinuxSve2 => "aarch64-linux+sve2",
             TargetKind.GpuSm86 => "gpu-sm86",
             TargetKind.Aarch64None => "aarch64-none",
+            TargetKind.Aarch64Macos => "aarch64-macos",
         };
     }
 
@@ -234,6 +237,7 @@ impl TargetKind {
         if b.eq(mem.str_bytes("aarch64-linux+sve2")) { return Option.Some(TargetKind.Aarch64LinuxSve2); }
         if b.eq(mem.str_bytes("gpu-sm86")) { return Option.Some(TargetKind.GpuSm86); }
         if b.eq(mem.str_bytes("aarch64-none")) { return Option.Some(TargetKind.Aarch64None); }
+        if b.eq(mem.str_bytes("aarch64-macos")) { return Option.Some(TargetKind.Aarch64Macos); }
         return Option.None;
     }
 
@@ -243,6 +247,7 @@ impl TargetKind {
             TargetKind.Aarch64LinuxSve => true,
             TargetKind.Aarch64LinuxSve2 => true,
             TargetKind.Aarch64None => true,
+            TargetKind.Aarch64Macos => true,
             _ => false,
         };
     }

@@ -99,6 +99,7 @@ pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &
     let mut fe = vec.Vec::<u32>.new();
     let mut fi = vec.Vec::<u32>.new();
     let mut other = vec.Vec::<(u32, u32)>.new();
+    let mut runtime = vec.Vec::<u32>.new();
     let mut buf = vec.Vec::<u8>.new();
     let lib = fl.link & files.LINK_LIB != 0;
     for k in 0..ds.decls() {
@@ -122,6 +123,10 @@ pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &
             continue;
         }
         let export = ds.flags.as_slice()[k] & decls.F_EXTERN_EXPORT != 0;
+        if !export && is_builtin_decl(ds, md, fl, k) {
+            runtime.push(c);
+            continue;
+        }
         let i = first.get(s as u64);
         if i == NONE {
             let _ = first.insert(s as u64, fd.len() as% u32);
@@ -164,6 +169,25 @@ pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &
         d.arg("library", library_of(fl, md, ds, c));
         d.arg("other", library_of(fl, md, ds, f));
         d.role("first", ff, fs, fz);
+        d.end(nf, ns, nz);
+    }
+    for k in 0..runtime.len() {
+        let c = runtime.as_slice()[k];
+        let s = ds.name.as_slice()[c as usize];
+        let i = first.get(s as u64);
+        if i == NONE { continue; }
+        let x = fe.as_slice()[i as usize];
+        let u = if x != NONE then x else fi.as_slice()[i as usize];
+        if x == NONE && text.eq(library_of(fl, md, ds, c), library_of(fl, md, ds, u)) { continue; }
+        let (nf, ns, nz) = decls.span(ds, md, lx, set, t, u);
+        d.begin(812, if x != NONE then "runtime" else "two-libraries");
+        d.arg("name", nm.tab.text(s as usize));
+        if x == NONE {
+            let (ff, fs, fz) = decls.span(ds, md, lx, set, t, c);
+            d.arg("library", library_of(fl, md, ds, u));
+            d.arg("other", library_of(fl, md, ds, c));
+            d.role("first", ff, fs, fz);
+        }
         d.end(nf, ns, nz);
     }
 }

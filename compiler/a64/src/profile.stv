@@ -13,6 +13,7 @@ pub const TARGET_BASE: u32 = 3;
 pub const TARGET_SVE: u32 = 4;
 pub const TARGET_SVE2: u32 = 5;
 pub const TARGET_NONE: u32 = 9;
+pub const TARGET_MACOS: u32 = 10;
 
 // Feature bit indices in `ir.features`.
 pub const F_NEON: usize = 17;
@@ -52,6 +53,25 @@ pub const VEC_SAVED_COUNT: u8 = 0;
 
 pub fn own_g_scratch_reg(i: u8) -> u8 {
     return OWN_G_SCRATCH_REGS[(i as usize) % OWN_G_SCRATCH_REGS.len()];
+}
+
+pub fn int_saved_count(darwin: bool) -> u8 {
+    return if darwin then 9u8 else INT_SAVED_COUNT;
+}
+
+pub fn own_g_scratch_count(darwin: bool) -> u8 {
+    return if darwin then 5u8 else OWN_G_SCRATCH_COUNT;
+}
+
+pub fn own_g_scratch_reg_for(darwin: bool, i: u8) -> u8 {
+    if darwin {
+        return OWN_G_SCRATCH_REGS[1 + ((i as usize) % 5)];
+    }
+    return own_g_scratch_reg(i);
+}
+
+pub fn is_darwin(t: u32) -> bool {
+    return t == TARGET_MACOS;
 }
 
 pub fn own_f_scratch_reg(i: u8) -> u8 {
@@ -97,7 +117,7 @@ pub const PK_DEADLOCK: u8 = 8;
 pub const PK_CONTRACT: u8 = 9;
 
 pub fn is_a64_target(t: u32) -> bool {
-    return (t >= TARGET_BASE && t <= TARGET_SVE2) || t == TARGET_NONE;
+    return (t >= TARGET_BASE && t <= TARGET_SVE2) || t == TARGET_NONE || t == TARGET_MACOS;
 }
 
 // Closed AArch64 CPU feature set for a function or target profile.

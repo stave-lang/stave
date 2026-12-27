@@ -2,7 +2,8 @@
 
 `stave build --target aarch64-linux --dump=map --dump-dir DIR` writes `DIR/map.txt` in the canonical
 deterministic text format `stave.map 1`. It works in both debug and release builds across `aarch64-*`
-targets (including `aarch64-none`).
+targets (including `aarch64-none`), except `aarch64-macos`: its addresses are the linker's, and
+`--dump=map` exits with code **2** there.
 
 On non-AArch64 targets (anything whose target name does not start with `aarch64-`), with
 `stave check`, or with `--lib`, `--dump=map` exits with code **2** and a usage error:

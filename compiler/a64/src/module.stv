@@ -3,8 +3,10 @@
 // `__stave_pc_table`, runtime stubs, and `__stave_fmod`, compiles every fn body, and defines the
 // default stack and reserve tables unless supplied by the caller.
 import abi;
+import asm;
 import cg;
 import func;
+import inst;
 import map;
 import profile;
 import stubs;
@@ -149,6 +151,14 @@ fn bodiless_operand(m: &model.Module, f: usize, c_slot_off: &[i32], c_export_sym
                 if g != cg.NONE { return g; }
             }
         }
+    }
+    return cg.NONE;
+}
+
+fn path_body(m: &model.Module, path: &str) -> u32 {
+    let want = mem.str_bytes(path);
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_path.row(f).eq(want) { return f as% u32; }
     }
     return cg.NONE;
 }
@@ -352,6 +362,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     }
     img.opts.bti = bti;
     let is_none = orig.target == profile.TARGET_NONE;
+    let is_macos = profile.is_darwin(orig.target);
     let split_opt: Option<model.Module> = if no_fp then Option.None else vsplit.legalize(orig, baseline, false);
     let m = match &split_opt {
         Option.Some(x) => x,
@@ -408,6 +419,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let thr_fn = known_body(m, &kt, "runtime.thread.entry");
     let cpu_fn = known_body(m, &kt, "runtime.cpu.init");
     let start_fn = known_body(m, &kt, "runtime.start.entry");
+    let macos_entry_fn = if is_macos then path_body(m, "runtime.start.macos_entry") else cg.NONE;
     let c_entry_fn = known_body(m, &kt, stub.RUNTIME_C_ENTRY);
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
@@ -429,13 +441,34 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
     let reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
 
+    let mut c_import_sym = col.filled(nf, cg.NONE);
     let mut dl_open_sym = cg.NONE;
     let mut dl_sym_sym = cg.NONE;
     let mut dl_error_sym = cg.NONE;
     let mut libc_start_main_sym = cg.NONE;
     let mut c_table_sym = cg.NONE;
     let mut c_slot_sym = cg.NONE;
-    if !is_none && c_funcs.len() > 0 {
+    if is_macos {
+        if c_funcs.len() > 0 {
+            let mut sym_ids = vec.Vec::<u32>.with_capacity(c_funcs.len());
+            for k in 0..c_funcs.len() {
+                let g = c_funcs[k] as usize;
+                let id = img.declare(m.fn_sym.row(g));
+                if img.kind(id as usize) != image.S_IMPORT {
+                    let r = img.define_import(id);
+                    stubs.defined(img, r, id)?;
+                }
+                sym_ids.push(id);
+            }
+            for g in 0..nf {
+                let off = c_slot_off[g];
+                if off >= 0 {
+                    c_import_sym[g] = sym_ids[(off / 8) as% usize];
+                    c_slot_off[g] = -1i32;
+                }
+            }
+        }
+    } else if !is_none && c_funcs.len() > 0 {
         let cs = stubs.c_imports(img, m, c_funcs.as_slice(), has_dl_open(m, order.as_slice()))?;
         dl_open_sym = cs.dl_open;
         dl_sym_sym = cs.dl_sym;
@@ -451,7 +484,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     }
 
     let start_export_fn = if is_none then find_start_export(m) else cg.NONE;
-    if is_none { img.opts.gnu_stack = false; }
+    if is_none || is_macos { img.opts.gnu_stack = false; }
 
     let mut main_sym = cg.NONE;
     if m.main != cg.NONE {
@@ -459,11 +492,26 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
         main_sym = stubs.stave_main(m, img, m.main, ms)?;
     }
     let mut signal_sym = cg.NONE;
-    if !is_none && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
+    if !is_none && !is_macos && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
     let mut thread_sym = cg.NONE;
-    if !is_none && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
+    if !is_none && !is_macos && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
     let fmod_sym = if no_fp || (is_none && !uses_fp_rem(m, tys.as_slice())) then cg.NONE else stubs.fmod(img)?;
-    if start_export_fn != cg.NONE {
+    if is_macos {
+        let target_sym = if macos_entry_fn != cg.NONE && m.main != cg.NONE then sym_of(func_syms.as_slice(), macos_entry_fn) else main_sym;
+        if target_sym != cg.NONE {
+            let mut a = asm.Asm.new();
+            cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -32)))?;
+            cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
+            cg.ck(a.str(inst.MemSize.X, cg.xr(28), inst.Addr.Off(cg.SP, 16)))?;
+            a.bl_sym(target_sym);
+            cg.ck(a.ldr(inst.MemSize.X, cg.xr(28), inst.Addr.Off(cg.SP, 16)))?;
+            cg.ck(a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 32)))?;
+            a.ret();
+            let code = stubs.finish(a)?;
+            let mid = stubs.func(img, mem.str_bytes("main"), &code)?;
+            let _ = img.set_export(mid);
+        }
+    } else if start_export_fn != cg.NONE {
         let _ = img.set_entry(sym_of(func_syms.as_slice(), start_export_fn));
     } else if !is_none && c_table_sym != cg.NONE {
         let ce = sym_of(func_syms.as_slice(), c_entry_fn);
@@ -534,6 +582,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
         c_slot_sym: c_slot_sym,
         c_slot_off: c_slot_off,
         c_export_sym: c_export_sym,
+        c_import_sym: c_import_sym,
         copy_raw_fn: copy_raw_fn,
         fill_raw_fn: fill_raw_fn,
         shape_rows: vtypes.shape_rows(m),

@@ -310,6 +310,8 @@ files = [
     "runtime/hosted/x86_64/sys.stv",
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
+    "runtime/macos/aarch64/sys.stv",
+    "runtime/macos/os.stv",
     "runtime/none/aarch64/sys.stv",
     "runtime/none/os.stv",
     "runtime/os.stv",
@@ -322,10 +324,10 @@ files = [
     "std/plat-gpu/os.stv",
     "std/process.stv",
 ]
-default = ["runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
+default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/os.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 99
-lines = 108
+sites = 128
+lines = 142
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -337,6 +339,7 @@ contract = "The first stack of a process, its environment, and the CPU are as th
 files = [
     "runtime/block.stv",
     "runtime/cpu.stv",
+    "runtime/macos/start.stv",
     "runtime/none/start.stv",
     "runtime/start.stv",
     "runtime/state.stv",
@@ -345,10 +348,10 @@ files = [
     "runtime-wasm/start.stv",
     "std/plat-gpu/start.stv",
 ]
-default = ["runtime/cpu.stv", "runtime/none/start.stv", "runtime/start.stv"]
+default = ["runtime/cpu.stv", "runtime/macos/start.stv", "runtime/none/start.stv", "runtime/start.stv"]
 core = []
-sites = 35
-lines = 39
+sites = 46
+lines = 54
 outside = true
 basis = "assumption"
 theorems = []
@@ -675,7 +678,7 @@ assumes = []
 ]
 
 [known_paths]
-absent = []
+absent = ["runtime.start.macos_entry"]
 runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word", "runtime.start.c_entry"]
 runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [

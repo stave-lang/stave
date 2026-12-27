@@ -1,0 +1,245 @@
+import abi;
+import analysis;
+import be.layout;
+import cg;
+import func;
+import module;
+import profile;
+import test_bare_metal;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import obj.image;
+import obj.macho;
+import std.debug;
+import std.vec;
+
+fn load_ir(lines: &[&str], release: bool) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    let hdr = if release then "stave.ir 4 \"aarch64-macos\" release checked\n" else "stave.ir 4 \"aarch64-macos\" debug checked\n";
+    bytes.push_str(&mut src, hdr);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "darwin IR fixture must verify");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn has_svc_or_tpidr(code: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let w = (code[i] as u32) | ((code[i + 1] as u32) << 8) | ((code[i + 2] as u32) << 16) | ((code[i + 3] as u32) << 24);
+        if (w & 0xffe0_001f) == 0xd400_0001 { return true; }
+        if (w & 0xffdf_ffe0) == 0xd51b_d040 { return true; }
+        i = i + 4;
+    }
+    return false;
+}
+
+fn loc_stack_off(a: abi.Arg) -> u32 {
+    return match a.loc {
+        abi.Loc.Stack(off) => off,
+        _ => 0xffff_ffffu32,
+    };
+}
+
+test fn darwin_profile_excludes_x18_and_x28() {
+    debug.assert(profile.TARGET_MACOS == 10, "TARGET_MACOS row 10");
+    debug.assert(profile.is_a64_target(profile.TARGET_MACOS), "TARGET_MACOS is a64 target");
+    debug.assert(profile.is_darwin(profile.TARGET_MACOS) && !profile.is_darwin(profile.TARGET_BASE), "is_darwin");
+    debug.assert(bytes.is_macos_target(10) && !bytes.is_macos_target(3), "is_macos_target");
+    debug.assert(features.baseline(10) == 0x2_0000, "aarch64-macos baseline is neon");
+
+    debug.assert(profile.int_saved_count(false) == 10 && profile.int_saved_count(true) == 9, "darwin reserves x28");
+    debug.assert(profile.own_g_scratch_count(false) == 6 && profile.own_g_scratch_count(true) == 5, "darwin drops x18");
+    for i in 0u8..10u8 {
+        let r = profile.own_g_scratch_reg_for(true, i);
+        debug.assert(r != 18 && r != 28, "darwin scratch regs exclude x18 and x28");
+    }
+}
+
+test fn darwin_abi_packs_fixed_stack_args_and_spills_varargs() {
+    let mut tys = vec.Vec::<abi.Ty>.new();
+    tys.push(abi.Ty.Sc(abi.Sc.F32));
+    tys.push(abi.Ty.Sc(abi.Sc.Int.{ bits: 8, signed: false }));
+    tys.push(abi.Ty.Sc(abi.Sc.Int.{ bits: 16, signed: false }));
+    tys.push(abi.Ty.Sc(abi.Sc.Int.{ bits: 32, signed: true }));
+    tys.push(abi.Ty.Sc(abi.Sc.Int.{ bits: 64, signed: true }));
+    tys.push(abi.Ty.Sc(abi.Sc.F64));
+
+    let f32_12 = [0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut out = vec.Vec::<abi.Arg>.new();
+    let sz_f32 = abi.classify_param_ids_darwin(tys.as_slice(), &f32_12, &mut out);
+    debug.assert(sz_f32 == 16, "4 packed f32 stack args occupy 16 bytes");
+    debug.assert(loc_stack_off(out.as_slice()[8]) == 0, "f32[8] at 0");
+    debug.assert(loc_stack_off(out.as_slice()[9]) == 4, "f32[9] at 4");
+    debug.assert(loc_stack_off(out.as_slice()[10]) == 8, "f32[10] at 8");
+    debug.assert(loc_stack_off(out.as_slice()[11]) == 12, "f32[11] at 12");
+
+    let mixed_narrow = [4u32, 4, 4, 4, 4, 4, 4, 4, 1, 1, 2, 3, 4];
+    let sz_mix = abi.classify_param_ids_darwin(tys.as_slice(), &mixed_narrow, &mut out);
+    debug.assert(sz_mix == 16, "packed narrow stack args fit in 16 bytes");
+    debug.assert(loc_stack_off(out.as_slice()[8]) == 0, "u8 at 0");
+    debug.assert(loc_stack_off(out.as_slice()[9]) == 1, "u8 at 1");
+    debug.assert(loc_stack_off(out.as_slice()[10]) == 2, "u16 at 2");
+    debug.assert(loc_stack_off(out.as_slice()[11]) == 4, "i32 at 4");
+    debug.assert(loc_stack_off(out.as_slice()[12]) == 8, "i64 at 8");
+
+    let fixed_v = [3u32];
+    let extra_v = [abi.Ty.Sc(abi.Sc.Int.{ bits: 64, signed: true }), abi.Ty.Sc(abi.Sc.F64), abi.Ty.Sc(abi.Sc.Int.{ bits: 32, signed: true })];
+    let sz_var = abi.classify_param_ids_var_darwin(tys.as_slice(), &fixed_v, &extra_v, &mut out);
+    debug.assert(sz_var == 24, "3 varargs take 3x8 = 24 stack bytes");
+    debug.assert(loc_stack_off(out.as_slice()[1]) == 0, "vararg 0 at stack 0");
+    debug.assert(loc_stack_off(out.as_slice()[2]) == 8, "vararg 1 at stack 8");
+    debug.assert(loc_stack_off(out.as_slice()[3]) == 16, "vararg 2 at stack 16");
+}
+
+test fn darwin_thread_block_uses_x28_and_refuses_svc_and_dl() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s size",
+        "fn @0 a.get_tb() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+        "fn @1 a.set_tb(t0) {",
+        "b0(%0: t0):",
+        "  intrinsic.set_thread_block () %0",
+        "  ret",
+        "}",
+        "fn @2 a.bad_svc(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall0 t1 %0",
+        "  ret %1",
+        "}",
+        "fn @3 a.bad_dl(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = intrinsic.dl_open t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @4 a.link_dyn() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t0",
+        "  ret %0",
+        "}",
+    ];
+    let m = load_ir(&lines, false);
+    let cx = cg.Ctx.new(&m, false, features.baseline(profile.TARGET_MACOS));
+    let c0 = func.compile(&m, &cx, 0).unwrap();
+    debug.assert(test_bare_metal.has_word(c0.code.code.as_slice(), 0xaa1c_03e0), "thread_block reads x28");
+    debug.assert(!has_svc_or_tpidr(c0.code.code.as_slice()), "no svc/tpidr in thread_block");
+
+    let c1 = func.compile(&m, &cx, 1).unwrap();
+    debug.assert(test_bare_metal.has_word(c1.code.code.as_slice(), 0xaa00_03fc), "set_thread_block writes x28");
+    debug.assert(!has_svc_or_tpidr(c1.code.code.as_slice()), "no svc/tpidr in set_thread_block");
+
+    debug.assert(func.compile(&m, &cx, 2).is_err(), "syscall0 refused on darwin");
+    debug.assert(func.compile(&m, &cx, 3).is_err(), "dl_open refused on darwin");
+    let c4 = func.compile(&m, &cx, 4).unwrap();
+    debug.assert(!has_svc_or_tpidr(c4.code.code.as_slice()), "no svc/tpidr in link_dynamic");
+}
+
+test fn darwin_emits_macho_object_with_c_imports_and_narrow_ext() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int s 8",
+        "main @2",
+        "fn @0 c.narrow(t0) -> t1 symbol \"narrow\" library \"/usr/lib/libSystem.B.dylib\"",
+        "fn @1 c.varf(t0) -> t0 symbol \"varf\" library \"/usr/lib/libz.1.dylib\" variadic",
+        "fn @2 a.main() -> t0 {",
+        "b0():",
+        "  %0 = call t1 @0 7",
+        "  %1 = cast t0 %0",
+        "  %2 = call t0 @1 %1 10 20",
+        "  ret %2",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let mut opts = image.Options.object(image.M_AARCH64);
+    opts.page_size = 0x4000;
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let no_slots: [u32; 0] = [];
+    let em = module.emit(&m, true, features.baseline(profile.TARGET_MACOS), &no_slots, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    let obj = macho.link_object(&img).unwrap();
+    debug.assert(obj.len() > 32, "non-empty Mach-O object");
+    debug.assert(img.entry == image.NONE && img.needed_count() == 0, "Mach-O has no entry or needed list");
+}
+
+test fn darwin_frame_holds_the_stack_args_of_an_import_that_an_export_answers() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int s 32",
+        "fn @0 c.many(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t1 symbol \"many\" library \"/usr/lib/libSystem.B.dylib\"",
+        "fn @1 a.call() -> t1 {",
+        "b0():",
+        "  %0 = call t1 @0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
+        "  ret %0",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let cx = cg.Ctx.new(&m, true, features.baseline(profile.TARGET_MACOS));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&m, &cx.layouts, &mut walk, cx.tys.as_slice(), true, 1).unwrap();
+    let mut locs = vec.Vec::<abi.Arg>.new();
+    let packed = abi.classify_param_ids_darwin(cx.tys.as_slice(), m.fn_params.row(0), &mut locs);
+    let wide = abi.classify_param_ids(cx.tys.as_slice(), m.fn_params.row(0), false, &mut locs);
+    debug.assert(packed == 8 && wide == 64, "eight stack args: packed for C, one word each for a Stave export");
+    debug.assert(an.frame >= wide, "the frame has room for the wider of both layouts");
+}
+
+test fn darwin_regalloc_never_assigns_x18_or_x28() {
+    let lines = [
+        "type t0 int s 64",
+        "fn @0 a.helper(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 a.pressure(t0, t0, t0, t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0):",
+        "  %8 = add.wrap t0 %0 %1",
+        "  %9 = add.wrap t0 %2 %3",
+        "  %10 = add.wrap t0 %4 %5",
+        "  %11 = add.wrap t0 %6 %7",
+        "  %12 = add.wrap t0 %8 %9",
+        "  %13 = add.wrap t0 %10 %11",
+        "  %14 = call t0 @0 %12",
+        "  %15 = add.wrap t0 %14 %0",
+        "  %16 = add.wrap t0 %15 %1",
+        "  %17 = add.wrap t0 %16 %2",
+        "  %18 = add.wrap t0 %17 %3",
+        "  %19 = add.wrap t0 %18 %4",
+        "  %20 = add.wrap t0 %19 %5",
+        "  %21 = add.wrap t0 %20 %6",
+        "  %22 = add.wrap t0 %21 %7",
+        "  %23 = add.wrap t0 %22 %8",
+        "  %24 = add.wrap t0 %23 %9",
+        "  %25 = add.wrap t0 %24 %10",
+        "  %26 = add.wrap t0 %25 %11",
+        "  %27 = add.wrap t0 %26 %12",
+        "  %28 = add.wrap t0 %27 %13",
+        "  ret %28",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let cx = cg.Ctx.new(&m, true, features.baseline(profile.TARGET_MACOS));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&m, &cx.layouts, &mut walk, cx.tys.as_slice(), true, 1).unwrap();
+    for i in 0..an.own.len() {
+        let r = an.own.as_slice()[i];
+        debug.assert(r != 18 && r != 28, "owned register must not be x18 or x28");
+    }
+    for i in 0..an.saved.len() {
+        let sr = an.saved.as_slice()[i];
+        debug.assert(sr.fp || (sr.reg != 18 && sr.reg != 28), "saved register must not be x18 or x28");
+    }
+}

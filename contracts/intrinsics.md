@@ -115,6 +115,9 @@ AArch64 (Linux `arch/arm64/include/uapi/asm/hwcap.h`):
 | `sve2` | `AT_HWCAP2` bit 1 (`HWCAP2_SVE2`) |
 | `pmull` | `AT_HWCAP` bit 4 (`HWCAP_PMULL`) |
 
+`aarch64-macos` has no auxiliary vector: its probe is the constant `neon fp16 dotprod pmull`, which every
+arm64 Mac has.
+
 **`ccallN`** calls C functions whose address comes from `dl_sym` (below; e.g. the
 CUDA driver table of `std.gpu`). Only integer-class arguments and results: pointers and integers,
 passed as `usize`. No floats, vectors, or structs by value; a C function that needs them cannot be
@@ -137,6 +140,9 @@ reaches `extern "C"` imports uses a second `_start` stub that calls
 `runtime.start.c_entry(argv - 8, &__stave_c_table) -> i32`, which resolves imports via `dlsym`,
 protects the slot pages read-only, runs `main`, and returns its exit status so libc flushes stdio
 and runs destructors.
+On `aarch64-macos` there is no `_start`: dyld calls `_main(argc, argv, envp)`, which keeps the caller's `x28` and calls
+`runtime.start.macos_entry(argc: i32, argv: usize, envp: usize) -> i32`. That maps main's stack over a guard, as
+on Linux, runs `main` on it, and returns the exit status to dyld, so that libSystem runs destructors.
 Validated: ld.so has initialised `libc.so.6` and FS before it jumps to `_start`; a loader call needs
 the 16-byte call-site alignment of `ccallN` (a misaligned `dlopen` faults inside ld.so).
 
@@ -168,6 +174,9 @@ a stage0 build that would is refused as an unsupported intrinsic, as a PTX row o
 | `dl_error() -> usize` | x86-64 | `dlerror()` likewise; result the address of the message of the last failure, 0 if none |
 | `link_dynamic() -> usize` | x86-64 / AArch64 | the constant 1 in a dynamic binary, 0 in a static one (`mov eax, 1` / `xor eax, eax`; AArch64 `mov x0, #0`) |
 
+On `aarch64-macos` the code generator refuses `dl_open`, `dl_sym`, `dl_error`, `syscallN`, `svc_imm`, and
+`thread_clone` (exit 2), and `link_dynamic()` is 0: a C import there is a direct `bl` to the imported symbol.
+
 **CPU threads and atomics**. Static binaries create threads with raw `clone3`/`clone`, whose child
 resumes after the system call on a new stack, so the child path is part of the intrinsic. The
 atomics are sequentially consistent; `p` is the address (naturally aligned) as `usize`.
@@ -183,6 +192,7 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 | `thread_block() -> usize` | x86-64 | `mov rax, fs:[0]` (`64 48 8B 04 25 00 00 00 00`) in a static binary, `mov rax, fs:[-8]` (`64 48 8B 04 25 F8 FF FF FF`) in a dynamic one: the address of the calling thread's block |
 | same | AArch64 | `mrs x0, tpidr_el0` (`D53BD040`) in a static binary, followed by `ldr x0, [x0, #16]` (`F9400800`) in a dynamic one |
 | `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`) in a static binary, `mrs x16, tpidr_el0; str x0, [x16, #16]` in a dynamic one, x0 = p |
+| `thread_block`, `set_thread_block` | `aarch64-macos` | `mov x0, x28` (`AA1C03E0`); `mov x28, x0` (`AA0003FC`). No other code of the image uses `x28`, and none uses `x18` |
 
 **Thread pointer.** Each CPU thread's thread pointer holds the address of its block
 (`runtime.state.Block`, 400 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
@@ -328,7 +338,7 @@ the calling thread's report stack, one of its two alternate stacks (`runtime.pan
 `alt_size` at +168, `runtime.state.Block`: the report stack) and, unless the stack pointer is
 already in `(alt_top - alt_size, alt_top]` or `alt_size` is 0, moves it to `alt_top` (x86-64:
 `fs:[0]`, `fs:[-8]` in a dynamic binary, `r10`, `r11`; the return address is copied, so the frame looks called from there;
-AArch64: `tpidr_el0`, `[tpidr_el0 + #16]` in a dynamic binary, `x15`-`x17`). A report entry takes no stack arguments (the back ends
+AArch64: `tpidr_el0`, `[tpidr_el0 + #16]` in a dynamic binary, `x28` on `aarch64-macos`, `x15`-`x17`). A report entry takes no stack arguments (the back ends
 reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
 reports (its report past the report stack's guard, or any other) runs `on_signal` on the signal

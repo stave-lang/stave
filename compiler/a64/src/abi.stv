@@ -656,6 +656,104 @@ pub fn classify_param_ids_var(all_tys: &[Ty], params: &[u32], extra: &[Ty], out:
     return st.nsaa;
 }
 
+fn natural_size_align(t: Ty) -> (u32, u32) {
+    return match t {
+        Ty.Sc(s) => (msize_bytes(s.msize_code()) as% u32, msize_bytes(s.msize_code()) as% u32),
+        Ty.Vec(v) => (v.size as u32, if v.size >= 16 then 16u32 else v.size as u32),
+        Ty.Fat => (16u32, 8u32),
+        Ty.Mem.{ size: _, al: _ } => (8u32, 8u32),
+        Ty.Bad(_) => (8u32, 8u32),
+    };
+}
+
+fn next_arg_darwin_fixed(st: &mut AbiCounters, t: Ty) -> Arg {
+    match t {
+        Ty.Sc(s) if s.is_fp() => {
+            if st.nsrn < profile.NSRN_MAX {
+                let r = st.nsrn;
+                st.nsrn = st.nsrn + 1;
+                return Arg.{ loc: Loc.V(r), by_ref: false };
+            }
+            let (sz, al) = natural_size_align(t);
+            let off = align_up32(st.nsaa, al);
+            st.nsaa = off + sz;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        Ty.Vec(v) => {
+            if st.nsrn < profile.NSRN_MAX {
+                let r = st.nsrn;
+                st.nsrn = st.nsrn + 1;
+                return Arg.{ loc: Loc.V(r), by_ref: false };
+            }
+            let sz = if v.size == 16 then 16u32 else v.size as u32;
+            let off = align_up32(st.nsaa, sz);
+            st.nsaa = off + sz;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        Ty.Fat => {
+            if st.ngrn <= 6 {
+                let r = st.ngrn;
+                st.ngrn = st.ngrn + 2;
+                return Arg.{ loc: Loc.XPair(r), by_ref: false };
+            }
+            st.ngrn = profile.NGRN_MAX;
+            let off = align_up32(st.nsaa, 8);
+            st.nsaa = off + 16;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        _ => {
+            let by_ref = match t {
+                Ty.Mem.{ size: _, al: _ } => true,
+                _ => false,
+            };
+            if st.ngrn < profile.NGRN_MAX {
+                let r = st.ngrn;
+                st.ngrn = st.ngrn + 1;
+                return Arg.{ loc: Loc.X(r), by_ref: by_ref };
+            }
+            let (sz, al) = natural_size_align(t);
+            let off = align_up32(st.nsaa, al);
+            st.nsaa = off + sz;
+            return Arg.{ loc: Loc.Stack(off), by_ref: by_ref };
+        }
+    }
+}
+
+pub fn classify_param_ids_darwin(all_tys: &[Ty], params: &[u32], out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    let mut st = AbiCounters.{ ngrn: 0, nsrn: 0, nsaa: 0 };
+    for i in 0..params.len() {
+        let tid = params[i] as usize;
+        let t = if tid < all_tys.len() then all_tys[tid] else Ty.Bad(BAD_TYPE_ID);
+        out.push(next_arg_darwin_fixed(&mut st, t));
+    }
+    return align_up32(st.nsaa, 8);
+}
+
+pub fn classify_param_ids_var_darwin(all_tys: &[Ty], params: &[u32], extra: &[Ty], out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    let mut st = AbiCounters.{ ngrn: 0, nsrn: 0, nsaa: 0 };
+    for i in 0..params.len() {
+        let tid = params[i] as usize;
+        let t = if tid < all_tys.len() then all_tys[tid] else Ty.Bad(BAD_TYPE_ID);
+        out.push(next_arg_darwin_fixed(&mut st, t));
+    }
+    if extra.len() > 0 {
+        st.nsaa = align_up32(st.nsaa, 8);
+        for i in 0..extra.len() {
+            let off = st.nsaa;
+            let sz = match extra[i] {
+                Ty.Vec(v) if v.size == 16 => 16u32,
+                Ty.Fat => 16u32,
+                _ => 8u32,
+            };
+            st.nsaa = off + sz;
+            out.push(Arg.{ loc: Loc.Stack(off), by_ref: false });
+        }
+    }
+    return align_up32(st.nsaa, 8);
+}
+
 // Where a function result travels.
 pub enum Ret {
     None,
