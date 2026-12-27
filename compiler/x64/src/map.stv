@@ -1,0 +1,413 @@
+import asm;
+import be.blocks;
+import be.facts;
+import ir.model;
+import prims.col;
+import prims.sort;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+pub const P_GPR: u8 = 0;
+pub const P_XMM: u8 = 1;
+pub const P_RBP: u8 = 2;
+pub const P_HOME: u8 = 3;
+
+pub struct Place {
+    pub kind: u8,
+    pub at: i32,
+    pub size: u32,
+}
+
+impl Copy for Place {}
+
+pub struct Loc {
+    pub val: u32,
+    pub place: Place,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for Loc {}
+
+pub struct Edge {
+    pub from_blk: u32,
+    pub to_blk: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for Edge {}
+
+pub struct Save {
+    pub reg: u8,
+    pub off: i64,
+}
+
+impl Copy for Save {}
+
+pub struct Trap {
+    pub branch_pc: u32,
+    pub stub_pc: u32,
+    pub kind: u8,
+    pub site: u32,
+    pub blk: u32,
+    pub ins: u32,
+}
+
+impl Copy for Trap {}
+
+pub struct Stub {
+    pub kind: u8,
+    pub site: u32,
+    pub label: asm.Label,
+}
+
+impl Copy for Stub {}
+
+pub struct Pages {
+    pub unrolled: bool,
+    pub pages: u32,
+    pub rest: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for Pages {}
+
+pub struct Reserve {
+    pub off: i32,
+    pub below: u32,
+    pub stride: u64,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Copy for Reserve {}
+
+pub struct Held {
+    pub val: u32,
+    pub place: Place,
+    pub lo: u32,
+    pub hi: u32,
+    pub head: u32,
+}
+
+impl Copy for Held {}
+
+struct Span {
+    blk: u32,
+    ins: u32,
+    lo: u32,
+    hi: u32,
+}
+
+impl Copy for Span {}
+
+pub struct Rec {
+    pub func: u32,
+    pub size: u32,
+    pub split: bool,
+    pub entry: u32,
+    pub total: u32,
+    pub locals: u32,
+    pub below: u32,
+    pub alt: Option<(u32, u32)>,
+    pub pages: Option<Pages>,
+    pub reserve: Option<Reserve>,
+    pub epilogues: vec.Vec<u32>,
+    pub saves: vec.Vec<Save>,
+    pub blocks: vec.Vec<u32>,
+    pub edges: vec.Vec<Edge>,
+    pub locs: vec.Vec<Loc>,
+    pub traps: vec.Vec<Trap>,
+    pub relocs: vec.Vec<asm.Reloc>,
+    spans: vec.Vec<Span>,
+    pub past: vec.Vec<Held>,
+    open: vec.Vec<Held>,
+    now: vec.Vec<Held>,
+    pub live: vec.Vec<u32>,
+    turn: u32,
+    mark: vec.Vec<u32>,
+    first: vec.Vec<u32>,
+    out: vec.Vec<u32>,
+    in_lo: vec.Vec<u32>,
+    in_v: vec.Vec<u32>,
+}
+
+impl Rec {
+    pub fn new(f: u32) -> Rec {
+        return Rec.{
+            func: f,
+            size: 0,
+            split: false,
+            entry: 0,
+            total: 0,
+            locals: 0,
+            below: 0,
+            alt: Option.None,
+            pages: Option.None,
+            reserve: Option.None,
+            epilogues: vec.Vec::<u32>.new(),
+            saves: vec.Vec::<Save>.new(),
+            blocks: vec.Vec::<u32>.new(),
+            edges: vec.Vec::<Edge>.new(),
+            locs: vec.Vec::<Loc>.new(),
+            traps: vec.Vec::<Trap>.new(),
+            relocs: vec.Vec::<asm.Reloc>.new(),
+            spans: vec.Vec::<Span>.new(),
+            past: vec.Vec::<Held>.new(),
+            open: vec.Vec::<Held>.new(),
+            now: vec.Vec::<Held>.new(),
+            live: vec.Vec::<u32>.new(),
+            turn: 0,
+            mark: vec.Vec::<u32>.new(),
+            first: vec.Vec::<u32>.new(),
+            out: vec.Vec::<u32>.new(),
+            in_lo: vec.Vec::<u32>.new(),
+            in_v: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn start(&mut self, nb: usize, nv: usize, fa: &facts.Facts, g: &blocks.Edges) {
+        self.blocks = col.filled(nb, NONE);
+        self.mark = col.filled(nv, 0u32);
+        self.first = col.filled(nv, 0u32);
+        self.out = col.filled(nv, NONE);
+        self.live_in(nb, fa, g);
+    }
+
+    fn live_in(&mut self, nb: usize, fa: &facts.Facts, g: &blocks.Edges) {
+        let mut use_v = vec.Vec::<u32>.new();
+        let mut use_b = vec.Vec::<u32>.new();
+        for b in 0..nb {
+            let (lo, hi) = fa.block_uses(b);
+            for j in lo..hi {
+                let v = fa.use_v[j];
+                if fa.def_block[v as usize] == b as% u32 { continue; }
+                use_v.push(v);
+                use_b.push(b as% u32);
+            }
+        }
+        let by = sort.sort_perm(use_v.as_slice());
+        let mut seen = col.filled(nb, NONE);
+        let mut work = vec.Vec::<u32>.new();
+        let mut in_b = vec.Vec::<u32>.new();
+        let mut in_v = vec.Vec::<u32>.new();
+        for k in 0..by.len() {
+            let v = use_v[by[k] as usize];
+            work.push(use_b[by[k] as usize]);
+            loop {
+                match work.pop() {
+                    Option.Some(b) => {
+                        if seen[b as usize] == v || fa.def_block[v as usize] == b { continue; }
+                        seen[b as usize] = v;
+                        in_b.push(b);
+                        in_v.push(v);
+                        work.extend_from_slice(g.preds(b as usize));
+                    }
+                    Option.None => { break; }
+                }
+            }
+        }
+        let rows = sort.sort_perm(in_b.as_slice());
+        self.in_lo = vec.Vec::<u32>.with_capacity(nb + 1);
+        self.in_v = vec.Vec::<u32>.with_capacity(rows.len());
+        for b in 0..nb {
+            self.in_lo.push(col.ids(self.in_v.len()));
+            while self.in_v.len() < rows.len() && in_b[rows[self.in_v.len()] as usize] == b as% u32 {
+                let k = rows[self.in_v.len()] as usize;
+                self.in_v.push(in_v[k]);
+            }
+        }
+        self.in_lo.push(col.ids(self.in_v.len()));
+    }
+
+    pub fn enter(&mut self, b: usize, pc: u32, p0: u32, pn: u32, succs: &[u32]) {
+        self.blocks[b] = pc;
+        self.live.clear();
+        for j in 0..pn {
+            self.live.push(p0 + j);
+        }
+        for j in self.in_lo[b]..self.in_lo[b + 1] {
+            self.live.push(self.in_v[j as usize]);
+        }
+        for k in 0..succs.len() {
+            let s = succs[k] as usize;
+            for j in self.in_lo[s]..self.in_lo[s + 1] {
+                self.out[self.in_v[j as usize] as usize] = b as% u32;
+            }
+        }
+    }
+
+    pub fn live_out(&self, v: u32, b: u32) -> bool {
+        return self.out[v as usize] == b;
+    }
+
+    pub fn holds(&mut self, v: u32, p: Place) {
+        self.now.push(Held.{ val: v, place: p, lo: 0, hi: 0, head: NONE });
+    }
+
+    pub fn settle(&mut self, pc: u32, head: bool) {
+        self.turn = self.turn + 1;
+        for i in 0..self.now.len() {
+            let v = self.now[i].val as usize;
+            self.now[i].lo = pc;
+            self.now[i].head = if head then pc else NONE;
+            if self.mark[v] != self.turn {
+                self.mark[v] = self.turn;
+                self.first[v] = i as% u32;
+            }
+        }
+        for k in 0..self.open.len() {
+            let o = self.open[k];
+            let mut kept = false;
+            if self.mark[o.val as usize] == self.turn {
+                let mut i = self.first[o.val as usize] as usize;
+                while i < self.now.len() && self.now[i].val == o.val {
+                    if same_place(self.now[i].place, o.place) {
+                        self.now[i].lo = o.lo;
+                        if !head { self.now[i].head = o.head; }
+                        kept = true;
+                    }
+                    i = i + 1;
+                }
+            }
+            if kept { continue; }
+            let mut p = o;
+            p.hi = pc;
+            self.past.push(p);
+        }
+        self.open.clear();
+        self.open.extend_from_slice(self.now.as_slice());
+        self.now.clear();
+    }
+
+    pub fn span(&mut self, b: u32, ins: u32, lo: u32, hi: u32) {
+        if hi > lo { self.spans.push(Span.{ blk: b, ins: ins, lo: lo, hi: hi }); }
+    }
+
+    pub fn edge(&mut self, from_blk: u32, to_blk: u32, lo: u32, hi: u32) {
+        if hi > lo { self.edges.push(Edge.{ from_blk: from_blk, to_blk: to_blk, lo: lo, hi: hi }); }
+    }
+
+    fn inst_at(&self, pc: u32) -> (u32, u32) {
+        let mut lo: usize = 0;
+        let mut hi = self.spans.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let s = self.spans[mid];
+            if pc >= s.lo && pc < s.hi { return (s.blk, s.ins); }
+            if pc < s.lo { hi = mid; } else { lo = mid + 1; }
+        }
+        return (NONE, NONE);
+    }
+
+    pub fn finish(&mut self, a: &asm.Asm, p: &asm.Asm, shift: u32, code: &asm.FuncCode, stubs: &[Stub]) {
+        self.size = code.code.len() as% u32;
+        match self.alt {
+            Option.Some(r) => { self.alt = Option.Some((p.placed(r.0), p.placed(r.1))); }
+            Option.None => {}
+        }
+        match self.pages {
+            Option.Some(r) => { self.pages = Option.Some(Pages.{ unrolled: r.unrolled, pages: r.pages, rest: r.rest, lo: p.placed(r.lo), hi: p.placed(r.hi) }); }
+            Option.None => {}
+        }
+        match self.reserve {
+            Option.Some(r) => { self.reserve = Option.Some(Reserve.{ off: r.off, below: r.below, stride: r.stride, lo: p.placed(r.lo), hi: p.placed(r.hi) }); }
+            Option.None => {}
+        }
+        for k in 0..self.blocks.len() {
+            if self.blocks[k] != NONE { self.blocks[k] = shift + a.placed(self.blocks[k]); }
+        }
+        if self.blocks.len() > 0 { self.entry = self.blocks[0]; }
+        for k in 0..self.epilogues.len() {
+            self.epilogues[k] = shift + a.placed(self.epilogues[k]);
+        }
+        let mut keep: usize = 0;
+        for k in 0..self.edges.len() {
+            let mut e = self.edges[k];
+            e.lo = shift + a.placed(e.lo);
+            e.hi = shift + a.placed(e.hi);
+            if e.hi == e.lo { continue; }
+            self.edges[keep] = e;
+            keep = keep + 1;
+        }
+        self.edges.truncate(keep);
+        for k in 0..self.past.len() {
+            let p = self.past[k];
+            let lo = a.placed(p.lo);
+            let mut hi = a.placed(p.hi);
+            if p.head != NONE && hi <= a.placed(p.head) { hi = a.placed(p.head) + 1; }
+            if hi > lo { self.locs.push(Loc.{ val: p.val, place: p.place, lo: shift + lo, hi: shift + hi }); }
+        }
+        let mut stub_of = col.filled(a.labels(), NONE);
+        for k in 0..stubs.len() {
+            stub_of[stubs[k].label.id() as usize] = k as% u32;
+        }
+        for k in 0..a.jumps() {
+            let (at, to) = a.jump(k);
+            let j = stub_of[to.id() as usize];
+            if j == NONE { continue; }
+            let s = stubs[j as usize];
+            let (blk, ins) = self.inst_at(at);
+            self.traps.push(Trap.{
+                branch_pc: shift + a.placed(at),
+                stub_pc: shift + a.placed(a.label_offset(to).unwrap()),
+                kind: s.kind,
+                site: s.site,
+                blk: blk,
+                ins: ins,
+            });
+        }
+        self.relocs.extend_from_slice(code.relocs.as_slice());
+    }
+
+    pub fn number_as(&mut self, shown: &model.Module, built: &model.Module) {
+        match shown_ids(shown, built, self.func as usize) {
+            Option.Some(ids) => {
+                for k in 0..self.locs.len() {
+                    self.locs[k].val = ids[self.locs[k].val as usize];
+                }
+            }
+            Option.None => {
+                self.split = true;
+                self.locs.clear();
+                self.edges.clear();
+                self.blocks.clear();
+                for k in 0..self.traps.len() {
+                    self.traps[k].blk = NONE;
+                    self.traps[k].ins = NONE;
+                }
+            }
+        }
+    }
+}
+
+fn shown_ids(shown: &model.Module, built: &model.Module, f: usize) -> Option<vec.Vec<u32>> {
+    let nb = shown.fn_blk_n[f];
+    if built.fn_blk_n[f] != nb { return Option.None; }
+    let mut ids = col.filled(built.fn_val_n[f] as usize, NONE);
+    for k in 0..nb {
+        let s = (shown.fn_blk_lo[f] + k) as usize;
+        let b = (built.fn_blk_lo[f] + k) as usize;
+        let pn = shown.blk_param_n[s];
+        let n = shown.blk_ins_n[s];
+        if built.blk_param_n[b] != pn || built.blk_ins_n[b] != n { return Option.None; }
+        for j in 0..pn {
+            ids[(built.blk_val_lo[b] + j) as usize] = shown.blk_val_lo[s] + j;
+        }
+        for j in 0..n {
+            let x = (shown.blk_ins_lo[s] + j) as usize;
+            let y = (built.blk_ins_lo[b] + j) as usize;
+            let has = built.ins_res[y] != NONE;
+            if shown.ins_op[x] != built.ins_op[y] || (shown.ins_res[x] != NONE) != has { return Option.None; }
+            if has { ids[built.ins_res[y] as usize] = shown.ins_res[x]; }
+        }
+    }
+    return Option.Some(ids);
+}
+
+fn same_place(a: Place, b: Place) -> bool {
+    return a.kind == b.kind && a.at == b.at && a.size == b.size;
+}

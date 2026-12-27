@@ -573,7 +573,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
   strings names sigs kinds types mir flow borrow lir ir opt diags stats map`). `--dump` without `--dump-dir`,
   or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt` without
-  `--release`. `map` requires `stave build` on an AArch64 target without `--lib` (exit 2 otherwise;
+  `--release`. `map` requires `stave build` on an AArch64 or x86-64 target without `--lib` (exit 2 otherwise;
   with `--lib`: `stave: --dump=map is not supported with --lib`) and writes
   `DIR/map.txt` in `stave.map 1` format ([a64-map.md](a64-map.md)). Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
   IR text at levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). Missing/unrun

@@ -484,9 +484,9 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
     }
     if cli.wants(D_OPT) && !cli.release { return Result.Err(string.String.from_str("--dump=opt needs --release")); }
     if cli.wants(D_MAP) {
-        if !cli.is_build { return Result.Err(string.String.from_str("--dump=map is supported for `stave build` on AArch64 targets only")); }
+        if !cli.is_build { return Result.Err(string.String.from_str("--dump=map is supported for `stave build` on AArch64 and x86-64 targets only")); }
         if seen_lib { return Result.Err(string.String.from_str("--dump=map is not supported with --lib")); }
-        if !text.starts_with(cli.target.as_bytes(), mem.str_bytes("aarch64-")) { return Result.Err(string.String.from_str("--dump=map is supported for AArch64 targets only")); }
+        if !text.starts_with(cli.target.as_bytes(), mem.str_bytes("aarch64-")) && !text.starts_with(cli.target.as_bytes(), mem.str_bytes("x86_64-")) { return Result.Err(string.String.from_str("--dump=map is supported for AArch64 and x86-64 targets only")); }
     }
     if seen_lib { return Result.Err(string.String.from_str("unknown or unsupported flag `--lib`")); }
     if cli.alloc_check && !text.eq_str(cli.target.as_bytes(), "gpu-sm86") { return Result.Err(string.String.from_str("--alloc-check needs --target gpu-sm86")); }

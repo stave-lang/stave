@@ -60,6 +60,8 @@ code owes:
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
 | `Extracted`, `Specs`, `Proofs` | 22 extracted `std` and `compiler/ir` functions under `Ir.Code.staveStdIr` (`ircode --module staveStdIr`), their specifications, and 45 Lean 4 specification and `Gives` theorems checked by `scripts/extracted/check.sh` |
 | `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
+| `X64Leaf` | the same for x86-64 leaf functions against `Ir` and `X64`; exe `x64leaf` |
+| `X64` | pure Lean decoder, state and one-step semantics for the integer, stack, branch and small `xmm` move subset of x86-64 that the compiler emits in leaf functions; unknown encodings and undefined flags are not executable. Compared with a CPU by exe `x64test` |
 | `A64Run` | lifts the words of an AArch64 function to a Lean model of its result, with a checker and the theorem that the old bytes return what the model says; exes `a64lift` and `a64fpmem` |
 | `A64Stave` | prints the model as Stave, checks the IR of that text against the model, and joins both proofs: old bytes and IR give the same result; exes `a64print`, `a64join`, `a64refine`, `a64check`, `a64mutate` |
 | `A64Safe` | certificates that a lifted model always gives a result and that no hidden trap is reached, and a search for inputs that show the opposite; exe `a64safe` |
@@ -630,13 +632,14 @@ The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake ex
 on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skipped), and when
 `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
 `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
-that compiler. It also runs the planted faults of `a64leaf` and requires that `a64leaf` accepts the functions named in
-`scripts/a64leaf/accepted.txt`.
+that compiler. It also runs the planted faults of `a64leaf` and `x64leaf`, the recorded answers of a CPU for `x64test`
+(`scripts/x64/check.sh`), and requires that `a64leaf` and `x64leaf` accept the functions named in `scripts/a64leaf/accepted.txt`
+and `scripts/x64leaf/accepted.txt`.
 
 The required `check` job fails when `formal` failed, was cancelled or was skipped. Only for a docs-only change `formal` is
 skipped and `check` passes. So a change of the compiler alone can fail `check` here: when the machine code of a listed function has a new form that
-the checker does not know. Read the new code first. If it is right, teach `A64Leaf/Check.lean` the form, or take the name out of the
-list and say so in the pull request.
+the checker does not know. Read the new code first. If it is right, teach `A64Leaf/Check.lean` or `X64Leaf/Check.lean` the form, or take the
+name out of the list and say so in the pull request.
 
 ```
 irwf check TEXT..
@@ -810,6 +813,111 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
   on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
   checker and every known obstacle of each function.
 - `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, job `formal`).
+
+## `X64Leaf`
+
+`X64Leaf` checks the x86-64 machine code of one leaf function against its IR, and proves that the check is right. It is
+built like `A64Leaf` and uses its symbolic expressions, its symbolic run of the IR and its map parser. The machine side is
+`X64` (`X64.decode`, `X64.step`). The prologue and the epilogue are run like all other code. The map and the frame data in it are only
+hints: the theorems hold for every hint.
+
+`checkLeafX64` first adds to each block the values that live into it as parameters (`closeFn`). The theorems speak about the
+function as it was; that the step changes no run is proved in `Close.lean`.
+
+### What is proved
+
+The theorems of the first five rows share these premises: `checkLeafX64` accepted, the layout has the frame of the hint, and `EntryRelX64`
+holds for the machine state at the call. The rows name what they need besides. `EntryRelX64` says:
+
+- the code is in memory at an address that 16 divides, and `rip` is its first byte;
+- `rsp` is where the layout puts it, `rsp` mod 16 is 8, and the return address at `[rsp]` points outside the code;
+- the arguments are in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`, each extended to 64 bits, by its sign when the type is signed;
+- the frame, from `24 + locals` bytes below `rsp` to 8 above it, is mapped;
+- the IR memory is well formed (`Ir.Mem.Ok`), and the memory of the machine agrees with it;
+- code, frame, IR memory and the guard span of the layout lie apart (text in the IR memory may be the code itself), and none of the spans wraps around. The
+  guard span may be empty.
+
+Only the axioms `propext`, `Classical.choice` and `Quot.sound` are used; `Axioms.lean` checks it.
+
+| Theorem | Says |
+|---|---|
+| `checkLeafX64_sound` | an IR run that ends, and whose loads read only written bytes, is matched by a machine run. For a return (`ExitRelX64`): at the return address, same value in `rax`, same memory, `rsp` 8 above its value at the call, `rbx`, `rbp`, `r12` to `r15` as at the call. For a trap (`TrapRelX64`): same kind and place, same memory. For an IR run that goes wrong it says nothing |
+| `checkLeafX64_ret_footprint`, `checkLeafX64_trap_footprint` | the same, and every mapped byte outside the live regions of the IR and the function's own frame keeps its value |
+| `leaf_forever` | an IR run that never ends, and whose loads read only written bytes, is matched by a machine run that never reaches the return address or a trap |
+| `leaf_machine_run` | the other direction, also when the IR reads bytes nobody wrote: the IR can go wrong, or the machine reaches an end the IR can reach, or both run forever |
+| `leaf_every_run`, `leaf_forever_iff` | when no IR run reads an unwritten byte (`ReadsInit`): every IR run is wrong or is the one the machine does; and if the IR can not go wrong, it runs forever exactly when the machine does |
+| `Source.source_sound` | from the IR before the optimizer: `IrGate` ran on the texts of all stages with the report `r`, `checkLeafX64` accepts the code against `r.last`, and `Sim.Entry` holds, which is `EntryRelX64` said of the first IR. Then the first IR has a run that goes wrong or that the machine matches (return, trap or forever). `r.last` is the last text, except that a function a stage was refused for keeps its version from before that stage |
+| `Source.source_sound_mixed` | the same for `IrGate` with stages that rest on assumptions |
+| `Source.source_promise` | when every run of the first IR is right, ends without a trap and returns only what `P` allows, the machine code returns such a value and memory |
+| `checkLeafX64_entry_exists` | `EntryRelX64` can be met for every accepted function, given a stack pointer that is 8 mod 16 with room for the frame apart from the code, and a return address outside the code. The state has zero arguments and an empty IR memory, so a function that reads or writes memory goes wrong from it; `SumBytes` has a state with memory |
+
+`SumBytes` applies `checkLeafX64_sound` to 65 bytes the compiler made: a loop that adds up the bytes of a buffer, with two saved registers. The kernel
+runs the checker on it, `SumBytes.returns` gives the result 6 for the bytes 1, 2, 3, and two changed bytes (a signed for an unsigned
+compare, a register restored from the wrong slot) are refused.
+`Ends.Spin` applies `leaf_forever` to an endless loop, and `Ends.Overflow` applies `checkLeafX64_trap_footprint` to an addition that traps through the
+handler. `Source.Pick` has a function of four IR blocks and machine code for a one-block form of it. The one-block form and the certificate for the
+step between them are written by hand, so `Pick` uses `Sim.matched`, on which `source_sound` rests. The machine code of the three is written by hand too, each
+beside a changed byte that is refused. No example in the kernel goes through the other theorems of the table.
+
+### What is not proved
+
+- Only what the checker accepts: leaf functions for `x86_64-linux` with at most six integer, `bool`, `char` or thin pointer parameters.
+  Calls, floats, vector arithmetic, slices, structs and enums as parameters or results, arguments on the stack, stack slots of the IR, frames
+  over 4080 bytes, atomics and threads are refused. So are IR operations that are common in Stave: multiplication, remainder and shifts with a check,
+  saturating arithmetic and casts, `rotl`, `ctz` and `popcount`. Weak memory is not modelled.
+- The checker refuses much correct code. In a release build of the compiler for `x86_64-linux`, counted when this section was written, it
+  accepted 2141 of 17202 functions; 5841 of the 17202 have no call. 1511 of the 2141 are instances of six tiny helpers of `std`, such as
+  `mem.type_align` and `Vec.len`. 1684 have one block, 17 have a trap, none has a loop. Only 74 of the 2141 can still be reached in that program,
+  which has 9976 reachable functions. Loops that it accepts are, for example, in `SumBytes`, `Ends.Spin`, `planted.py` and `main.sum_to_u64` of the
+  leaf suite.
+- The x86-64 model itself is trusted, as are the semantics of the IR, the way from Stave source to the first IR text, the ELF file and the loader.
+  The model has no segments, no check for non-canonical addresses, and checks alignment only for `movdqa`, `movaps` and `pxor` with an operand in
+  memory. A mapped byte can be read and written: a write to a read-only page is outside. `tzcnt`, `lzcnt` and the BMI instructions are taken as present.
+- The trap environment is trusted. For a lone `ud2` the kind and the place come from the trap table alone. For a call of the trap handler the
+  statement ends at the handler's first instruction, and what the handler does is not covered. The checker does not look at the `ud2` that the compiler puts
+  after the call: that the handler does not return is trusted.
+- Signals and interrupts are not modelled. The checker refuses an access to the own frame more than 128 bytes below the current `rsp`
+  (`symLoad_not_below_red_zone`, `symStore_not_below_red_zone`), and lowering `rsp` again over slots that were released, where a handler on the same stack
+  may have written. No theorem has a handler in it, and code that runs without the 128 bytes of the System V ABI, such as a kernel, is not covered.
+- `EntryRelX64` is an assumption about the caller. Nothing proves that compiled callers meet it. A C caller does not have to extend narrow arguments.
+  The compiler extends them at the entry of an `extern "C"` function. Any other accepted function, called that way, can do something else than the
+  IR: a `u32` divisor that is 0 with a dirty upper half passes the check for zero, and the CPU faults at the `div`.
+- Nothing is said about the machine when the IR can go wrong. For a run that never ends nothing is said about memory. The flags and the `xmm`
+  registers are not mentioned in `ExitRelX64`. Stack overflow is outside: the frame is assumed to be mapped.
+- The footprint is not part of `leaf_machine_run` or the `Source` theorems.
+- No program runs the whole chain of `source_sound`. The program `x64leaf` around `checkLeafX64` is not proved: reading the files and finding the
+  bytes of a function by the map. `--base` has to be the address the code is loaded at, and `--linked` or the trap table has to name the real trap
+  handler. `corpus.py` takes the handler from the symbol table of the image and compares name, address and size of every function in the map with it.
+
+### What is only tested
+
+- `X64` against a CPU: `scripts/x64/run.sh` runs single instructions on the host and compares registers, flags, memory and faults with `X64.step`. Generated
+  cases of all families and every distinct instruction of a built compiler that `X64` knows gave no difference, on one Intel CPU. What the manual leaves undefined
+  is not compared, and the model must not give a value for it. Nor is a case compared for which the model answers `unmodeled`. `scripts/x64/check.sh`
+  repeats 1312 recorded cases without that CPU: 896 are compared and 416 are `unmodeled`, nearly all of them odd encodings made on purpose. For a large
+  binary `run.sh` takes only every n-th distinct instruction, unless `X64_ELF_CASES` is at least their number.
+- `X64.decode` against `objdump`: `scripts/x64/decode_objdump.sh` compares length, operands and constants for every distinct instruction of a program and
+  for a sweep over the opcode maps. What `X64.decode` accepts agrees; the rest is refused. What is proved about the decoder is only that a decoded length is
+  1 to 15 and that the bytes after it change nothing (`X64/DecodeTheorems.lean`).
+- `x64leaf`: `scripts/x64leaf/planted.py` changes code of the forms that the compiler writes, and each changed form must be refused.
+- The map that `stave build --dump=map` writes: `tools/verify-x64-map.py` compares it with `objdump`. No theorem depends on it.
+
+### Files
+
+- `X64Leaf/Spec.lean`, `X64Leaf/Rel.lean`: frame, trap stubs, stopped execution relations, and the relations between IR state and machine state.
+- `X64Leaf/Sym/`: the symbolic machine. `X64Leaf/{Pair,Cut}.lean`: the matching of path pairs, and the cuts from the map.
+- `X64Leaf/Close.lean`: `closeFn` and its proof. `X64Leaf/Check.lean`: `checkLeafX64`.
+- `X64Leaf/Sim/Goal.lean`: one statement per part of the proof; the other files in `X64Leaf/Sim/` prove them, `Top.lean` and `Source.lean` put them together.
+- `X64Leaf/{Sound,Footprint,EveryRun,Source}.lean`: the theorems of the table. `Source.lean` needs `IrGate`, so `X64Leaf.lean` does not import it.
+  `accept_goal` in `Sound.lean` lists common instructions that the checker accepts.
+- `X64Leaf/{Witness,SumBytes,Ends,Pick}.lean`, `X64Leaf/Sim/SumRun.lean`: concrete code. `Pick.lean` needs `IrGate` too.
+- `X64LeafMain.lean`: CLI executable `lake exe x64leaf`, with the options of `a64leaf`. Without `--linked` a function with relocations in the map is
+  refused. A map with a function that the IR does not have or calls otherwise is an error.
+- `scripts/x64leaf/planted.py`: planted faults that `x64leaf` must refuse, and the unchanged functions it must accept; with `--built DIR` also faults in
+  the accepted functions of a program that `corpus.py --out DIR` built.
+- `scripts/x64leaf/corpus.py`: as `scripts/a64leaf/corpus.py`, for `x86_64-linux`. `accepted.txt` names functions of the leaf suite of
+  `A64Leaf` that must stay accepted (`corpus.py --require`, job `formal`).
+- `X64TestMain.lean`, `scripts/x64/`: the comparison of `X64` with a CPU and with `objdump`.
 
 ## `A64Run`, `A64Stave` and `A64Safe`
 

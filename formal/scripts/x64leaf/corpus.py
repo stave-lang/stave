@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+import argparse
+import collections
+import os
+import queue
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+TARGET = "x86_64-linux"
+HANDLER = "runtime.panic.trap"
+
+
+def build(stave, src, out):
+    os.makedirs(out, exist_ok=True)
+    cmd = [stave, "build", src, "--release", "--target", TARGET, "-o", os.path.join(out, "bin"),
+           "--dump=opt,map", "--dump-dir", out]
+    started = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"corpus: build of {src} failed ({r.returncode})\n{r.stdout[-4000:]}{r.stderr[-4000:]}")
+    print(f"built {src} in {time.time() - started:.0f} s", flush=True)
+
+
+def sections(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:6] != b"\x7fELF\x02\x01":
+        sys.exit(f"corpus: {path} is not a little-endian ELF64 file")
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    headers = [struct.unpack_from("<IIQQQQII", data, shoff + i * shentsize) for i in range(shnum)]
+    names = headers[shstrndx][4]
+    return data, headers, {data[names + h[0]:data.index(b"\0", names + h[0])].decode(): h for h in headers}
+
+
+def section(path, named, name):
+    if name not in named:
+        sys.exit(f"corpus: {path} has no {name} section")
+    return named[name]
+
+
+def functions(path, data, headers, named):
+    _, _, _, _, off, size, link, _ = section(path, named, ".symtab")
+    strings = headers[link][4]
+    out = {}
+    for name, info, _, _, value, length in struct.iter_unpack("<IBBHQQ", data[off:off + size]):
+        if info & 15 == 2:
+            sym = data[strings + name:data.index(b"\0", strings + name)].decode()
+            if out.setdefault(sym, (value, length)) != (value, length):
+                sys.exit(f"corpus: {path} has two functions {sym}")
+    return out
+
+
+def prepare(out):
+    path = os.path.join(out, "bin")
+    data, headers, named = sections(path)
+    _, _, _, addr, off, size, _, _ = section(path, named, ".text")
+    syms = functions(path, data, headers, named)
+    if HANDLER not in syms:
+        sys.exit(f"corpus: {path} has no function {HANDLER}")
+    base = None
+    with open(os.path.join(out, "map.txt")) as f:
+        for line in f:
+            if line.startswith("text_vaddr "):
+                base = int(line.split()[1], 16)
+            elif line.startswith("fn @"):
+                m = re.match(r"fn @\d+ (\S+) text \[0x([0-9a-f]+), 0x([0-9a-f]+)\) ", line)
+                lo, hi = int(m[2], 16), int(m[3], 16)
+                if m[1] not in syms:
+                    sys.exit(f"corpus: {m[1]} is in the map and not in the symbol table of the image")
+                if syms[m[1]] != (base + lo, hi - lo):
+                    sys.exit(f"corpus: the map puts {m[1]} at 0x{base + lo:x} with {hi - lo} bytes, "
+                             f"the symbol table of the image at 0x{syms[m[1]][0]:x} with {syms[m[1]][1]}")
+    if base is None or not addr <= base <= addr + size:
+        sys.exit(f"corpus: text_vaddr {base} outside .text at 0x{addr:x}")
+    code = os.path.join(out, "text.bin")
+    with open(code, "wb") as f:
+        f.write(data[off + base - addr:off + size])
+    return ["--ir", os.path.join(out, "opt.txt"), "--code", code, "--base", f"0x{base:x}",
+            "--map", os.path.join(out, "map.txt"), "--linked", f"0x{syms[HANDLER][0]:x}"]
+
+
+def record(fields, seconds):
+    keys = ("id", "sym", "cand", "call", "status", "tag", "detail", "extra", "blockers")
+    rec = dict(zip(keys, fields + [""] * (len(keys) - len(fields))))
+    rec["id"] = int(rec["id"])
+    rec["cand"] = rec["cand"] == "1"
+    rec["call"] = rec["call"] == "1"
+    rec["blockers"] = [b for b in rec["blockers"].split(";") if b]
+    rec["seconds"] = seconds
+    return rec
+
+
+def check(x64leaf, inputs, idle, deadline):
+    records = []
+    start = 0
+    stopped = None
+    while True:
+        cmd = [x64leaf] + inputs + ["--records", "--from", str(start)]
+        with tempfile.TemporaryFile() as errors:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True)
+            lines = queue.Queue()
+
+            def pump(stream=p.stdout, sink=lines):
+                for line in stream:
+                    sink.put(line)
+                sink.put(None)
+
+            threading.Thread(target=pump, daemon=True).start()
+            current = None
+            began = time.time()
+            why = None
+            while True:
+                if deadline and time.time() > deadline:
+                    why = "deadline"
+                    break
+                try:
+                    line = lines.get(timeout=idle if current is not None else max(idle, 600))
+                except queue.Empty:
+                    why = "timeout"
+                    break
+                if line is None:
+                    break
+                fields = line.rstrip("\n").split("\t")
+                if fields[0] == "begin":
+                    current = int(fields[1])
+                    began = time.time()
+                elif fields[0] == "fn":
+                    records.append(record(fields[1:], time.time() - began if current is not None else 0.0))
+                    current = None
+            if why:
+                p.kill()
+            code = p.wait()
+            errors.seek(0)
+            message = errors.read().decode(errors="replace")[-2000:]
+        if why == "deadline":
+            stopped = f"deadline reached after function {records[-1]['id'] if records else -1}"
+            break
+        if why is None and code == 0:
+            break
+        if current is None:
+            sys.exit(f"corpus: x64leaf failed ({why or code}) outside a function\n{message}")
+        kind = why or ("killed" if code < 0 or code in (134, 137, 139) else f"exit{code}")
+        print(f"x64leaf: function @{current}: {kind}", flush=True)
+        records.append(record([str(current), f"@{current}", "0", "0", "crash", kind], time.time() - began))
+        start = current + 1
+    return records, stopped
+
+
+def group_of(sym):
+    head = re.split(r"[.:]", sym.lstrip("_"), maxsplit=1)[0]
+    if head in ("std", "core"):
+        return "std"
+    if head.startswith("runtime"):
+        return "runtime"
+    if sym.startswith("drop_glue"):
+        return "drop_glue"
+    return "program"
+
+
+def general(blocker):
+    if blocker.startswith("irop:"):
+        words = re.sub(r"Ir\.\w+\.", "", blocker[5:]).replace("(", " ").replace(")", " ").split()
+        return "irop:" + " ".join(words[:2])
+    for prefix in ("irtype:", "abi:param:", "abi:return:"):
+        if blocker.startswith(prefix):
+            return prefix + blocker[len(prefix):].replace("Ir.TyKey.", "").split()[0]
+    return blocker
+
+
+def reason(rec):
+    text = rec["detail"]
+    if rec["tag"] == "unsupportedIrOp":
+        return f"{rec['tag']} {general('irop:' + rec['extra'])[5:]}"
+    inner = re.sub(r"^\w+\(|\)$", "", text)
+    inner = re.sub(r"0x[0-9a-f]+", "_", inner)
+    inner = re.sub(r"%\d+|\bb\d+\b|\bi\d+\b|\d+", "_", inner)
+    return f"{rec['tag']} {inner}".strip()
+
+
+def report(records, lines):
+    emitted = [r for r in records if r["status"] != "not_emitted"]
+    lines.append(f"functions in IR {len(records)}, emitted {len(emitted)}, not emitted {len(records) - len(emitted)}")
+    lines.append("")
+    lines.append("group      emitted  no_call  ir_cand  accepted  refused  crash")
+    for g in ("std", "runtime", "drop_glue", "program", "all"):
+        rs = [r for r in emitted if g == "all" or group_of(r["sym"]) == g]
+        lines.append(f"{g:10} {len(rs):7} {sum(not r['call'] for r in rs):8} {sum(r['cand'] for r in rs):8} "
+                     f"{sum(r['status'] == 'accept' for r in rs):9} {sum(r['status'] == 'refuse' for r in rs):8} "
+                     f"{sum(r['status'] == 'crash' for r in rs):6}")
+    nocall = [r for r in emitted if not r["call"] and r["status"] != "accept"]
+    for title, rs in (("refused, all", [r for r in emitted if r["status"] == "refuse"]),
+                      ("refused, no call", [r for r in nocall if r["status"] == "refuse"])):
+        lines.append("")
+        lines.append(f"{title} ({len(rs)}), by first reason of the checker")
+        tags = collections.Counter(r["tag"] for r in rs)
+        for tag, n in tags.most_common():
+            lines.append(f"  {n:6}  {tag}")
+        lines.append(f"{title}: most common causes")
+        causes = collections.Counter(reason(r) for r in rs)
+        for cause, n in causes.most_common(8):
+            ex = min((r for r in rs if reason(r) == cause), key=lambda r: len(r["sym"]))
+            lines.append(f"  {n:6}  {cause}  e.g. {ex['sym']} (@{ex['id']}): {ex['detail'][:160]}")
+    pool = [r for r in emitted if r["status"] != "accept"]
+    sets = []
+    for r in pool:
+        s = {general(b) for b in r["blockers"]}
+        if r["call"]:
+            s.add("call")
+        sets.append((r, frozenset(s)))
+    lines.append("")
+    lines.append("static blockers of functions not accepted (a function counts under each of its own)")
+    every = collections.Counter(b for _, s in sets for b in s)
+    alone = collections.Counter(next(iter(s)) for _, s in sets if len(s) == 1)
+    lines.append("  have    only_this  blocker")
+    for b, n in every.most_common(30):
+        lines.append(f"  {n:6}  {alone[b]:9}  {b}")
+    free = [r for r, s in sets if not s]
+    lines.append("")
+    lines.append(f"not accepted with no static blocker: {len(free)}")
+    for tag, n in collections.Counter(reason(r) for r in free).most_common(10):
+        ex = min((r for r in free if reason(r) == tag), key=lambda r: len(r["sym"]))
+        lines.append(f"  {n:6}  {tag}  e.g. {ex['sym']} (@{ex['id']})")
+    lines.append("")
+    lines.append("greedy order: learn this next, functions whose static blockers are then all gone (upper bound)")
+    have = set()
+    remaining = [s for _, s in sets if s]
+    total = 0
+    for _ in range(15):
+        gain = collections.Counter()
+        for s in remaining:
+            missing = s - have
+            if len(missing) == 1:
+                gain[next(iter(missing))] += 1
+        if gain:
+            best, n = gain.most_common(1)[0]
+            step = [best]
+        else:
+            pairs = collections.Counter(frozenset(s - have) for s in remaining if len(s - have) == 2)
+            if not pairs:
+                break
+            best, n = pairs.most_common(1)[0]
+            step = sorted(best)
+        have.update(step)
+        total += n
+        remaining = [s for s in remaining if s - have]
+        lines.append(f"  +{n:5}  total {total:6}  {' with '.join(step)}")
+    return lines
+
+
+def required(path):
+    with open(path) as f:
+        return [l.strip() for l in f if l.strip()]
+
+
+def missing_required(records, names):
+    accepted = {r["sym"] for r in records if r["status"] == "accept"}
+    out = []
+    for name in names:
+        if name not in accepted:
+            found = [r for r in records if r["sym"] == name]
+            out.append(f"{name}: {found[0]['status']} {found[0]['detail']}" if found else f"{name}: no such function")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("source")
+    ap.add_argument("--stave", required=True)
+    ap.add_argument("--x64leaf", required=True)
+    ap.add_argument("--out")
+    ap.add_argument("--require")
+    ap.add_argument("--idle", type=float, default=30)
+    ap.add_argument("--budget", type=float, default=0)
+    args = ap.parse_args()
+    with tempfile.TemporaryDirectory() as td:
+        out = args.out or td
+        build(args.stave, args.source, out)
+        deadline = time.time() + args.budget if args.budget else None
+        records, stopped = check(args.x64leaf, prepare(out), args.idle, deadline)
+        if args.out:
+            with open(os.path.join(out, "records.tsv"), "w") as f:
+                for r in records:
+                    f.write("\t".join(str(v) for v in (r["id"], r["sym"], int(r["cand"]), int(r["call"]), r["status"],
+                                                       r["tag"], r["detail"], r["extra"], ";".join(r["blockers"]),
+                                                       f"{r['seconds']:.2f}")) + "\n")
+        if args.require:
+            bad = missing_required(records, required(args.require))
+            for line in bad:
+                print(f"NOT ACCEPTED {line}")
+            print(f"required {len(required(args.require))}, not accepted {len(bad)}")
+            if bad:
+                print(f"the checker must accept every function named in {args.require}: look at the new code first. "
+                      f"If it is right, teach formal/X64Leaf/Check.lean the new form, or take the name out of the list "
+                      f"and say so in the pull request")
+            sys.exit(1 if bad or stopped else 0)
+        lines = [f"stopped early: {stopped}"] if stopped else []
+        print("\n".join(report(records, lines)))
+
+
+if __name__ == "__main__":
+    main()

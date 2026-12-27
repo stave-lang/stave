@@ -19,6 +19,7 @@ import std.mem;
 import std.string;
 import std.vec;
 import x64.cg;
+import x64.map;
 import x64.module;
 
 fn refuse(file: &string.String, why: &str) -> i32 {
@@ -69,6 +70,7 @@ fn run_self(file: &string.String) -> i32 {
         exports: vec.Vec::<u32>.new(),
         export_args: vec.Vec::<u32>.new(),
         lib: cg.EXE,
+        maps: vec.Vec::<map.Rec>.new(),
     };
     match module.emit(m, release, features.baseline(m.target), g.slots.as_slice(), &mut img) {
         Result.Ok(x) => { emitted = x; }

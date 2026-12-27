@@ -30,6 +30,7 @@ import inst;
 import introps;
 import kinds;
 import lay;
+import map;
 import optable;
 import be.facts;
 import be.layout;
@@ -277,6 +278,7 @@ pub struct Ctx {
     // Per FuncId: the site of the name token.
     pub fn_sites: vec.Vec<u32>,
     pub release: bool,
+    pub map_on: bool,
     // The module baseline: the features every fn may use; a fn adds its own.
     pub baseline: u64,
     // `__stave_fma32`, `__stave_fma64`: the software `fma` of one lane.
@@ -359,6 +361,7 @@ impl Ctx {
             line_col: vec.Vec::<u32>.new(),
             fn_sites: vec.Vec::<u32>.new(),
             release: release,
+            map_on: false,
             baseline: baseline,
             fma32_sym: NONE,
             fma64_sym: NONE,
@@ -739,6 +742,7 @@ pub view struct Cg {
     // `NONE`: no probe.
     pub reserve_sym: u32,
     pub reserve_off: i32,
+    pub log: map.Rec,
 }
 
 // `m` moved by `d` bytes; a displacement outside 32 bits is unsupported.
@@ -783,6 +787,7 @@ pub struct Scratch {
     pub saved_in: vec.Vec<u32>,
     pub folded: vec.Vec<u32>,
     pub plan: regalloc.Work,
+    pub log: map.Rec,
 }
 
 impl Scratch {
@@ -804,6 +809,7 @@ impl Scratch {
             saved_in: vec.Vec::<u32>.new(),
             folded: vec.Vec::<u32>.new(),
             plan: regalloc.Work.new(),
+            log: map.Rec.new(NONE),
         };
     }
 
@@ -823,6 +829,7 @@ impl Scratch {
         mem.swap(&mut self.touched, &mut g.touched);
         mem.swap(&mut self.saved_in, &mut g.saved_in);
         mem.swap(&mut self.folded, &mut g.folded);
+        mem.swap(&mut self.log, &mut g.log);
     }
 }
 
@@ -920,6 +927,7 @@ impl Cg {
             below: 0,
             reserve_sym: NONE,
             reserve_off: 0,
+            log: map.Rec.new(f),
         };
     }
 

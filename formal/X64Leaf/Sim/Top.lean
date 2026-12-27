@@ -1,0 +1,306 @@
+import X64Leaf.Sim.Alu
+import X64Leaf.Sim.Shift
+import X64Leaf.Sim.Mem
+import X64Leaf.Sim.Flow
+import X64Leaf.Sim.Jump
+import X64Leaf.Sim.Cut
+import A64Leaf.Forever
+
+set_option autoImplicit false
+
+namespace X64Leaf.Sim
+
+open A64Leaf (Code TrapEnv CheckConfig SymExpr SymCond SymEnv IrSymOutcome evalSymExpr evalSymCond
+  IrEndsInit IrEndsInitN RunLen initLeafIrState runIrInsts checkLeafBodyOps)
+
+structure Goals : Prop where
+  jumps : JumpEnds
+  mem : MemGoal
+  paths : PathsGoal
+  pair : PairGoal
+  cut : CutGoal
+  close : CloseGoal
+
+structure Parts (X : Ctx) (cs : CutSpec) where
+  b : Ir.Block
+  st : BlockStart
+  irOuts : List IrSymOutcome
+  outs : List Outcome
+  block : X.blocks[cs.blk]? = some b
+  start : startBlock X.M X.fr cs = .ok st
+  irRun : runIrInsts X.M X.f cs.blk X.blocks st.nn b.insts.toList 0 st.env .tt [] [] 0 = .ok irOuts
+  run : runX64Paths X.c X.tenv X.fr X.cuts cs.blk X.cfg.maxBlockSteps st.ss true = .ok outs
+  pairs : ∀ ao ∈ outs, ∀ io ∈ irOuts, checkMatchPair X.M X.f X.fr st.ci cs.blk ao io = .ok ()
+
+theorem block_parts {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (hcs : cs ∈ X.cuts) : Nonempty (Parts X cs) := by
+  have h := hX.block cs hcs
+  unfold checkBlock at h
+  split at h
+  · cases h
+  · rename_i b hb
+    split at h
+    · cases h
+    · rename_i st hst
+      split at h
+      · cases h
+      · rename_i irOuts hir
+        split at h
+        · cases h
+        · rename_i outs hr
+          exact ⟨⟨b, st, irOuts, outs, hb, hst, hir, hr, fun ao hao io hio =>
+            eachOk_ok (eachOk_ok h ao hao) io hio⟩⟩
+
+theorem machine_part (G : Goals) {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (P : Parts X cs)
+    {s : Ir.State} {a : X64.State} {vars : Nat → BitVec 64} (hS : StartOk X P.st s a vars)
+    {ρ : SymEnv} (hv : ρ.vars = vars) (h0 : ρ.memAt 0 = a.mem) {io : IrSymOutcome} (hio : io ∈ P.irOuts)
+    (hc : evalSymCond ρ io.cond = true) (hne : io.end_ ≠ .unreachable) {m' : Ir.Mem} (hF : IrFacts X.L X.c ρ io m') :
+    ∃ ao a' n, 0 < n ∧ StepsUntil X.Stop n a a' ∧ EndAt X X.cuts ao a' ∧ PairEnd X ρ ao io.end_ m' a' ∧
+      (∀ tgt args, io.end_ = .jump tgt args → JumpEnd X ρ ao tgt args m' a') ∧ CodeLoaded X.c a'.mem := by
+  have R := hS.rel ρ hv h0
+  obtain ⟨ao, hao, hacond⟩ := G.paths.exist _ _ _ _ _ _ _ _ _ ρ P.run (by rw [hS.path]; rfl)
+  have hp := P.pairs ao hao io hio
+  obtain ⟨hpos, hlog⟩ := G.pair.logs X P.st.ci cs.blk ao io ρ m' hX hp hacond hc hne R.canon R.env.entry hF
+  obtain ⟨n, a', hrun, hmach, hcount, hend⟩ :=
+    G.paths.real X ρ a.mem a X.cuts cs.blk _ P.st.ss true P.outs R.env P.run (hS.ci ▸ R.canon) R.mach ao hao hacond hlog
+  have hpe := G.pair.ends X P.st.ci cs.blk ao io ρ a.mem m' a' hX hp hacond hc R.canon R.env hF hlog hmach hend
+  refine ⟨ao.end_, a', n, by have := hS.steps; omega, hrun, hend, hpe, fun tgt args he =>
+    G.jumps X P.st.ci cs.blk ao io ρ a.mem m' a' tgt args he hX hp hacond hc R.canon R.env hF hlog hmach hend, ?_⟩
+  have hw : (Outcome.last X ao).writes = ao.state.writes := by unfold Outcome.last; split <;> rfl
+  rw [hmach.mem, hw]
+  exact (G.mem.keep X ρ a.mem ao.state.writes R.env hlog.writes).code
+
+theorem Reaches.back {X : Ctx} {a a' : X64.State} {out : Ir.End} (h : ReachStop X.Stop a a')
+    (k : Reaches X.M X.f X.L X.c X.tenv X.a0 a' out) : Reaches X.M X.f X.L X.c X.tenv X.a0 a out := by
+  cases out with
+  | ret v m => obtain ⟨b, hb, he⟩ := k; exact ⟨b, h.trans hb, he⟩
+  | trap kd site m => obtain ⟨b, t, hb, he⟩ := k; exact ⟨b, t, h.trans hb, he⟩
+  | wrong w => trivial
+
+theorem trap_end (G : Goals) {X : Ctx} {ρ : SymEnv} {ae : OutcomeEnd} {k : Ir.TrapKind} {site : Option Nat}
+    {m' : Ir.Mem} {a' : X64.State} (hE : EndAt X X.cuts ae a') (hP : PairEnd X ρ ae (.trap k site) m' a')
+    (hcode : CodeLoaded X.c a'.mem) : Reaches X.M X.f X.L X.c X.tenv X.a0 a' (.trap k site m') := by
+  obtain ⟨pc, stub, rfl, hmap, ht⟩ := hP
+  obtain ⟨hpc, hdec⟩ := hE
+  obtain ⟨t, hrt, hse⟩ := G.paths.stubs X a' stub hcode (by rw [hpc]; exact hdec) hmap
+  exact ⟨a', t, .refl _, hrt, ht t hse⟩
+
+theorem forever_of_blocks {Stop : X64.State → Prop} {P : X64.State → Prop}
+    (h : ∀ a, P a → ∃ k b, 0 < k ∧ StepsUntil Stop k a b ∧ P b) {a : X64.State} (ha : P a) :
+    ForeverStop Stop a := by
+  let Q : X64.State → Prop := fun a => ∃ k b, StepsUntil Stop k a b ∧ P b
+  have start : ∀ a, P a → Q a := fun a hp => ⟨0, a, .zero, hp⟩
+  have next : ∀ a, Q a → ∃ b, (¬ Stop a ∧ X64.step a = .next b) ∧ Q b := by
+    intro a hq
+    have : ∃ k b, 0 < k ∧ StepsUntil Stop k a b ∧ P b := by
+      obtain ⟨k, b, hs, hp⟩ := hq
+      cases hs with
+      | zero => exact h a hp
+      | succ hns hst hr => exact ⟨_, b, Nat.succ_pos _, .succ hns hst hr, hp⟩
+    obtain ⟨k, b, hk, hs, hp⟩ := this
+    cases hs with
+    | zero => omega
+    | succ hns hst hr => exact ⟨_, ⟨hns, hst⟩, _, b, hr, hp⟩
+  let step : {a // Q a} → {a // Q a} := fun x =>
+    ⟨Classical.choose (next x.1 x.2), (Classical.choose_spec (next x.1 x.2)).2⟩
+  let g : Nat → {a // Q a} := fun n => Nat.rec ⟨a, start a ha⟩ (fun _ x => step x) n
+  exact ⟨fun n => (g n).1, rfl, fun i => (Classical.choose_spec (next (g i).1 (g i).2)).1⟩
+
+inductive BlockRes (X : Ctx) (n : RunLen) (E : Ir.End → Prop) (k : Nat) (a : X64.State) : Prop where
+  | stop (out : Ir.End) : E out → Reaches X.M X.f X.L X.c X.tenv X.a0 a out → BlockRes X n E k a
+  | jump (cs : CutSpec) (s : Ir.State) (a' : X64.State) (j : RunLen) : cs ∈ X.cuts → j < n →
+      StepsUntil X.Stop k a a' → CutRelX64 X.T X.L X.c X.f cs X.a0 s a' → IrEndsInitN X.W X.M j s E →
+      BlockRes X n E k a
+
+theorem block_step (G : Goals) {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (hcs : cs ∈ X.cuts)
+    {s : Ir.State} {a : X64.State} (hcut : CutRelX64 X.T X.L X.c X.f cs X.a0 s a) {n : RunLen} {E : Ir.End → Prop}
+    (hnw : ∀ w, ¬ E (.wrong w)) (hend : IrEndsInitN X.W X.M n s E) : ∃ k, 0 < k ∧ BlockRes X n E k a := by
+  obtain ⟨P⟩ := block_parts hX hcs
+  obtain ⟨vars, hS⟩ := G.cut.starts X cs s a P.st hX hcs hcut P.start
+  let ρ0 : SymEnv := ⟨vars, fun _ => a.mem, X.L.entrySp⟩
+  have R0 := hS.rel ρ0 rfl rfl
+  obtain ⟨e, hfr, _⟩ := hcut.frame
+  have hs : s = initState X.f cs.blk e s.mem := by
+    obtain ⟨frames, mem⟩ := s
+    simp only at hfr
+    rw [hfr]; rfl
+  rw [hs] at hend
+  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block hcut.layout hX.body hX.ops P.block hnw P.irRun
+    (R0.ir ⟨X.f, cs.blk, 0, e, [], .none⟩ (by rw [hfr]; exact List.mem_cons_self)) hS.envLe R0.nonNeg hcut.mem hend
+  have hne : io.end_ ≠ .unreachable := by
+    cases hout with
+    | ret _ _ hi _ => rw [hi]; exact nofun
+    | trap _ _ hi => rw [hi]; exact nofun
+    | jump _ _ _ _ hi _ _ _ => rw [hi]; exact nofun
+  obtain ⟨ae, a', k, hk, hrun, hE, hP, hJ, hcode⟩ := machine_part G hX P hS hv h0 hio hc hne hF
+  refine ⟨k, hk, ?_⟩
+  cases hout with
+  | ret val v hi hr he =>
+    rw [hi] at hP
+    exact .stop _ he (Reaches.back ⟨k, hrun⟩ ⟨a', .refl _, hP.2 v hr⟩)
+  | trap kd site hi he =>
+    rw [hi] at hP
+    exact .stop _ he (Reaches.back ⟨k, hrun⟩ (trap_end G hE hP hcode))
+  | jump tgt args e' j hi ha hj hjr =>
+    rcases hJ tgt args hi with ⟨cs', rfl, hQ⟩ | hQ
+    case inr => exact ((hQ e' ha).no_end hj hnw hjr).elim
+    obtain ⟨e'', hth, hcr⟩ := hQ e' ha
+    obtain ⟨j', hj', hjr'⟩ := hth.ends hj hjr
+    exact .jump cs' _ a' j' hE.1 hj' hrun hcr hjr'
+
+theorem run_ends (G : Goals) {X : Ctx} (hX : LeafOk X) {E : Ir.End → Prop} (hnw : ∀ w, ¬ E (.wrong w)) :
+    ∀ (n : Nat) (cs : CutSpec), cs ∈ X.cuts → ∀ (s : Ir.State) (a : X64.State),
+      CutRelX64 X.T X.L X.c X.f cs X.a0 s a → IrEndsInitN X.W X.M (.fin n) s E →
+      ∃ out, E out ∧ Reaches X.M X.f X.L X.c X.tenv X.a0 a out := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    intro cs hcs s a hcut hend
+    obtain ⟨k, _, hr⟩ := block_step G hX hcs hcut hnw hend
+    cases hr with
+    | stop out he h => exact ⟨out, he, h⟩
+    | jump cs' s' a' j hcs' hj hst hcut' hend' =>
+      obtain ⟨j, rfl, hj⟩ := RunLen.lt_fin hj
+      obtain ⟨out, he, h⟩ := ih j hj cs' hcs' s' a' hcut' hend'
+      exact ⟨out, he, Reaches.back ⟨k, hst⟩ h⟩
+
+theorem run_forever (G : Goals) {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (hcs : cs ∈ X.cuts)
+    {s : Ir.State} {a : X64.State} (hcut : CutRelX64 X.T X.L X.c X.f cs X.a0 s a)
+    (hrun : IrForeverInit X.W X.M s) : ForeverStop X.Stop a := by
+  refine forever_of_blocks (P := fun a => ∃ cs ∈ X.cuts, ∃ s, CutRelX64 X.T X.L X.c X.f cs X.a0 s a ∧
+    IrForeverInit X.W X.M s) ?_ ⟨cs, hcs, s, hcut, hrun⟩
+  intro a ⟨cs, hcs, s, hcut, hrun⟩
+  obtain ⟨k, hk, hr⟩ := block_step G hX hcs hcut (E := fun _ => False) (n := .inf) (fun _ h => h) hrun
+  cases hr with
+  | stop _ he _ => exact he.elim
+  | jump cs' s' a' j hcs' hj hst hcut' hend' =>
+    cases RunLen.lt_inf hj
+    exact ⟨k, a', hk, hst, cs', hcs', s', hcut', hend'⟩
+
+def EndReached (X : Ctx) (s : Ir.State) (a : X64.State) : Prop :=
+  ∃ e, Ir.Ends X.W X.M s [] e ∧ (∀ w, e ≠ .wrong w) ∧ Reaches X.M X.f X.L X.c X.tenv X.a0 a e
+
+theorem run_machine (G : Goals) {X : Ctx} (hX : LeafOk X) {cs : CutSpec} (hcs : cs ∈ X.cuts)
+    {s : Ir.State} {a : X64.State} (hcut : CutRelX64 X.T X.L X.c X.f cs X.a0 s a) :
+    GoesWrong X.W X.M s ∨ EndReached X s a ∨ (Ir.Forever X.W X.M s ∧ ForeverStop X.Stop a) := by
+  let D : Ir.State → X64.State → Prop := fun s a => GoesWrong X.W X.M s ∨ EndReached X s a
+  let Q : Ir.State → X64.State → Prop := fun s a => ¬ D s a ∧ ∃ cs ∈ X.cuts, CutRelX64 X.T X.L X.c X.f cs X.a0 s a
+  have next : ∀ s a, Q s a → ∃ s' a' k, Ir.Plus X.W X.M s s' ∧ 0 < k ∧ StepsUntil X.Stop k a a' ∧ Q s' a' := by
+    intro s a ⟨hn, cs, hcs, hcut⟩
+    obtain ⟨k, hk, hr⟩ := block_step G hX hcs hcut (E := fun e => Ir.Ends X.W X.M s [] e) (n := .after s 0)
+      (fun w h => hn (.inl ⟨w, h⟩)) ⟨.here, fun _ h => h⟩
+    cases hr with
+    | stop out he h =>
+      exact (hn (.inr ⟨out, he, fun w hw => hn (.inl ⟨w, hw ▸ he⟩), h⟩)).elim
+    | jump cs' s' a' j hcs' hj hst hcut' hend' =>
+      obtain ⟨i, rfl, hi⟩ := RunLen.lt_after hj
+      have hp := hend'.1.plus hi
+      refine ⟨s', a', k, hp, hk, hst, ?_, cs', hcs', hcut'⟩
+      rintro (⟨w, hw⟩ | ⟨e, he, hnw, hr⟩)
+      · exact hn (.inl ⟨w, hw.pre hp.runs⟩)
+      · exact hn (.inr ⟨e, he.pre hp.runs, hnw, Reaches.back ⟨k, hst⟩ hr⟩)
+  by_cases hd : D s a
+  · rcases hd with h | h
+    · exact .inl h
+    · exact .inr (.inl h)
+  have hq : Q s a := ⟨hd, cs, hcs, hcut⟩
+  refine .inr (.inr ⟨?_, ?_⟩)
+  · exact Ir.forever_of (P := fun s => ∃ a, Q s a) (fun s ⟨a, h⟩ => by
+      obtain ⟨s', a', _, hp, _, _, h'⟩ := next s a h
+      exact ⟨s', hp, a', h'⟩) ⟨a, hq⟩
+  · exact forever_of_blocks (P := fun a => ∃ s, Q s a) (fun a ⟨s, h⟩ => by
+      obtain ⟨s', a', k, _, hk, hst, h'⟩ := next s a h
+      exact ⟨k, a', hk, hst, s', h'⟩) ⟨s, hq⟩
+
+theorem leaf_opens {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {c : Code}
+    {hint : A64Leaf.FnHint} {tenv : TrapEnv} {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : X64.State}
+    (hfr : FrameIsHint)
+    (h : checkClosedX64 cfg M c hint tenv f = .ok ()) (hL : L.frame = frameOfHint hint)
+    (hE : EntryRelX64 M f L c args m0 a0) :
+    ∃ cuts blocks, LeafOk ⟨cfg, W, M, f, c, hint, tenv, L, a0, cuts, blocks⟩ := by
+  unfold checkClosedX64 at h
+  split at h
+  · cases h
+  · rename_i fr cuts hrc
+    split at h
+    · cases h
+    · rename_i blocks hbody
+      split at h
+      · cases h
+      · rename_i hops
+        have : fr = L.frame := (hfr M c hint tenv f fr cuts hrc).1.trans hL.symm
+        subst this
+        exact ⟨cuts, blocks, hbody, hops, hrc, eachOk_ok h, hE.layout, hE.retOut, hE.sp⟩
+
+theorem Reaches.closed {W : Ir.World} {M M' : Ir.Module} {f : Ir.FnId} (C : Closed W M M' f) {L : Layout}
+    {c : Code} {tenv : TrapEnv} {a0 a : X64.State} {out : Ir.End} (h : Reaches M' f L c tenv a0 a out) :
+    Reaches M f L c tenv a0 a out := by
+  cases out with
+  | ret v m => obtain ⟨b, hb, he⟩ := h; exact ⟨b, hb, C.exit he⟩
+  | trap k site m => exact h
+  | wrong w => trivial
+
+theorem leaf_open (G : Goals) {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {c : Code}
+    {hint : A64Leaf.FnHint} {tenv : TrapEnv} {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : X64.State}
+    (hck : checkLeafX64 cfg M c hint tenv f = .ok ()) (hL : L.frame = frameOfHint hint)
+    (hE : EntryRelX64 M f L c args m0 a0) :
+    ∃ M' cuts blocks, Closed W M M' f ∧ LeafOk ⟨cfg, W, M', f, c, hint, tenv, L, a0, cuts, blocks⟩ ∧
+      ∃ cs ∈ cuts, CutRelX64 M'.tab.types L c f cs a0 (initLeafIrState M' f args m0) a0 := by
+  obtain ⟨_, M', hM, hck'⟩ := accepted_parts hck
+  have C := G.close W M M' f hM
+  have hE' := C.entry hE
+  obtain ⟨cuts, blocks, hX⟩ := leaf_opens (W := W) G.cut.frame hck' hL hE'
+  exact ⟨M', cuts, blocks, C, hX, G.cut.entry _ args m0 hX hE'⟩
+
+theorem leaf_sound_of (G : Goals) : LeafSoundX64 := by
+  intro cfg W M f c hint tenv L args m0 a0 out hck hL hE hend
+  by_cases hnw : ∀ w, out ≠ .wrong w
+  · obtain ⟨M', cuts, blocks, C, hX, cs, hcs, hcut⟩ := leaf_open G (W := W) hck hL hE
+    obtain ⟨h, b, H⟩ := hE.head
+    obtain ⟨n, hn⟩ := A64Leaf.irEndsInit_to_N (C.ends args a0 h b m0 out H hnw hend)
+    obtain ⟨_, rfl, hr⟩ := run_ends G hX (fun w h => hnw w h.symm) n cs hcs _ _ hcut hn
+    exact Reaches.closed C hr
+  · cases out with
+    | wrong w => trivial
+    | ret v m => exact absurd (fun w h => nomatch h) hnw
+    | trap k site m => exact absurd (fun w h => nomatch h) hnw
+
+theorem leaf_forever_of (G : Goals) : LeafForeverX64 := by
+  intro cfg W M f c hint tenv L args m0 a0 hck hL hE hrun
+  obtain ⟨M', cuts, blocks, C, hX, cs, hcs, hcut⟩ := leaf_open G (W := W) hck hL hE
+  obtain ⟨h, b, H⟩ := hE.head
+  exact run_forever G hX hcs hcut (C.forever args a0 h b m0 H hrun)
+
+inductive MachineRun (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEnv)
+    (a0 : X64.State) (s : Ir.State) : Prop where
+  | wrong : GoesWrong W M s → MachineRun W M f L c tenv a0 s
+  | ends (e : Ir.End) : Ir.Ends W M s [] e → (∀ w, e ≠ .wrong w) → Reaches M f L c tenv a0 a0 e →
+      MachineRun W M f L c tenv a0 s
+  | forever : Ir.Forever W M s → ForeverStop (leafStop c tenv (retAddr L a0)) a0 → MachineRun W M f L c tenv a0 s
+
+theorem machine_run_of (G : Goals) {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {c : Code}
+    {hint : A64Leaf.FnHint} {tenv : TrapEnv} {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : X64.State}
+    (hck : checkLeafX64 cfg M c hint tenv f = .ok ()) (hL : L.frame = frameOfHint hint)
+    (hE : EntryRelX64 M f L c args m0 a0) : MachineRun W M f L c tenv a0 (initLeafIrState M f args m0) := by
+  obtain ⟨M', cuts, blocks, C, hX, cs, hcs, hcut⟩ := leaf_open G (W := W) hck hL hE
+  rcases run_machine G hX hcs hcut with ⟨w, h⟩ | ⟨e, h, hnw, hr⟩ | ⟨h, hr⟩
+  · exact .wrong ⟨w, C.back args m0 _ h⟩
+  · exact .ends e (C.back args m0 _ h) hnw (Reaches.closed C hr)
+  · exact .forever (C.backForever args m0 h) hr
+
+theorem ir_forever_goal : IrForeverGoal := by
+  intro X blk b nn e m env ρ0 outs hX hb hrun henv hle hnn hmem hend
+  obtain ⟨io, hio, ρ, m', hv, h0, hc, hF, hout⟩ := ir_block (E := fun _ => False) (n := .inf) hX.layout hX.body
+    hX.ops hb (fun _ h => h) hrun henv hle hnn hmem hend
+  cases hout with
+  | ret _ _ _ _ he => exact he.elim
+  | trap _ _ _ he => exact he.elim
+  | jump tgt args e' j hi ha hj hr =>
+    cases RunLen.lt_inf hj
+    exact ⟨io, hio, ρ, m', tgt, args, e', hv, h0, hc, hF, hi, ha, hr⟩
+
+theorem goals_of (hdec : DecodeGoal) (halu : AluGoal) (hshift : ShiftGoal) (hmem : MemGoal)
+    (hpaths : DecodeGoal → AluGoal → ShiftGoal → MemGoal → PathsGoal)
+    (hpair : MemGoal → PairGoal) (hjump : MemGoal → JumpEnds) (hcut : MemGoal → CutGoal) : Goals :=
+  ⟨hjump hmem, hmem, hpaths hdec halu hshift hmem, hpair hmem, hcut hmem, close_goal⟩
+
+end X64Leaf.Sim

@@ -31,6 +31,10 @@ import A64Leaf
 import A64Leaf.Source
 import Arm64
 import Arm64Test
+import X64
+import X64Leaf
+import X64Leaf.Source
+import X64Leaf.Pick
 import A64Run
 import A64Stave
 import A64Stave.Test.All
@@ -45,7 +49,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe,
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate,
    `Extracted, `Specs, `Proofs]
 
@@ -135,6 +139,32 @@ def requiredTheorems : List Name :=
    `A64Leaf.Source.source_promise,
    `A64Leaf.Source.Pick.returns,
    `A64Leaf.Source.Pick.spoilt,
+   `X64Leaf.checkLeafX64_sound,
+   `X64Leaf.leaf_forever,
+   `X64Leaf.leaf_machine_run,
+   `X64Leaf.leaf_every_run,
+   `X64Leaf.leaf_forever_iff,
+   `X64Leaf.checkLeafX64_ret_footprint,
+   `X64Leaf.checkLeafX64_trap_footprint,
+   `X64Leaf.checkLeafX64_entry_exists,
+   `X64Leaf.accept_goal,
+   `X64Leaf.leaf_statements,
+   `X64Leaf.Sim.symLoad_not_below_red_zone,
+   `X64Leaf.Sim.symStore_not_below_red_zone,
+   `X64Leaf.Source.source_sound,
+   `X64Leaf.Source.source_sound_mixed,
+   `X64Leaf.Source.source_promise,
+   `X64Leaf.Source.Pick.holds,
+   `X64Leaf.Source.Pick.returns,
+   `X64Leaf.Source.Pick.spoilt,
+   `X64Leaf.SumBytes.accepted,
+   `X64Leaf.SumBytes.signed_compare_refused,
+   `X64Leaf.SumBytes.wrong_restore_refused,
+   `X64Leaf.SumBytes.returns,
+   `X64Leaf.Ends.Spin.runs_forever,
+   `X64Leaf.Ends.Spin.returning_code_refused,
+   `X64Leaf.Ends.Overflow.traps,
+   `X64Leaf.Ends.Overflow.other_kind_refused,
    `A64Run.valX_sound,
    `A64Run.signI_ok,
    `A64Run.vecI_ok,

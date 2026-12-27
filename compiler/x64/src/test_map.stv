@@ -1,0 +1,359 @@
+import asm;
+import cg;
+import map;
+import module;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import ir.read;
+import obj.image;
+import obj.reloc;
+import prims.col;
+import std.debug;
+import std.vec;
+
+fn rich_module() -> read.Loaded {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 64",
+        "type t1 int s 64",
+        "type t2 int u 8",
+        "type t3 array t2 10000",
+        "type t4 array t2 80000",
+        "type t5 tuple t0 t0",
+        "type t6 ptr mut t3",
+        "type t7 ptr mut t4",
+        "type t8 bool",
+        "type t9 int s 32",
+        "type t10 ptr mut t2",
+        "type t11 int u 32",
+        "type t12 vec t11 8",
+        "type t13 vec t11 4",
+        "site 0 \"src/main.stv\" 10 5 main.trap_fn",
+        "site 1 \"src/main.stv\" 20 5 main.trap_fn",
+        "main @5",
+        "fn @0 runtime.panic.trap(t11, t11) known {",
+        "b0(%0: t11, %1: t11):",
+        "  unreachable",
+        "}",
+        "fn @1 main.leaf(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add.wrap t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 main.loop_call(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t1):",
+        "  %4 = gt t8 %3 0",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = call t1 @1 %2 %3",
+        "  %6 = sub.wrap t1 %3 1",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %2",
+        "}",
+        "fn @3 main.big_unroll(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = slot t6",
+        "  %2 = addr.elem t10 %1 0",
+        "  store () %2 %0",
+        "  %3 = load t2 %2",
+        "  ret %3",
+        "}",
+        "fn @4 main.big_loop(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = slot t7",
+        "  %2 = addr.elem t10 %1 0",
+        "  store () %2 %0",
+        "  %3 = load t2 %2",
+        "  ret %3",
+        "}",
+        "fn @5 main.main() -> t9 {",
+        "b0():",
+        "  %0 = call t1 @2 1 3",
+        "  %1 = call t2 @3 7",
+        "  %2 = call t2 @4 9",
+        "  %3 = call t1 @6 10 2",
+        "  %4 = call t1 @7 2",
+        "  %5 = call t5 @8 3 4",
+        "  %6 = call t1 @9 1 5",
+        "  %7 = call t1 @11 1 2 3 4 5 6 7 8",
+        "  ret 0",
+        "}",
+        "fn @6 main.trap_fn(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add t1 %0 %1 !0",
+        "  %3 = div t1 %2 %1 !1",
+        "  ret %3",
+        "}",
+        "fn @7 main.sw_fn(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  switch %0 0:b1(10) 1:b1(20) _:b1(30)",
+        "b1(%1: t1):",
+        "  %2 = add.wrap t1 %1 1",
+        "  ret %2",
+        "}",
+        "fn @8 main.agg_fn(t0, t0) -> t5 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = make t5 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @9 main.pass_through(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  br b1(%1, 0)",
+        "b1(%2: t1, %3: t1):",
+        "  %4 = eq t8 %2 1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = lt t8 %3 100",
+        "  cbr %5 b4() b3()",
+        "b3():",
+        "  %6 = add.wrap t1 %2 %0",
+        "  ret %6",
+        "b4():",
+        "  %7 = mul.wrap t1 %0 %3",
+        "  %8 = add.wrap t1 %3 1",
+        "  br b1(%7, %8)",
+        "}",
+        "fn @10 main.wide(t12, t12) -> t12 {",
+        "b0(%0: t12, %1: t12):",
+        "  %2 = vec.add.wrap t12 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @11 main.many(t1, t1, t1, t1, t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1):",
+        "  %8 = add.wrap t1 %6 %7",
+        "  %9 = add.wrap t1 %8 %0",
+        "  ret %9",
+        "}",
+        "fn @12 main.narrow(t13, t13) -> t13 {",
+        "b0(%0: t13, %1: t13):",
+        "  %2 = vec.add.wrap t13 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+struct Built {
+    img: image.Image,
+    e: module.Emitted,
+}
+
+fn build(ld: &read.Loaded, release: bool, record: bool, min_par: usize) -> Built {
+    let base = features.baseline(ld.m.target);
+    let mut img = image.Image.new(image.M_X86_64, if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64));
+    let slots = [cg.NONE, cg.NONE, 0u32];
+    let p = module.plan(&ld.m, false, base);
+    let (made, _) = module.prepare_with_graph(&ld.m, &p, release, base, &mut img);
+    let mut ready = made.unwrap();
+    if record { ready.record_maps(); }
+    let e = module.emit_ready(&ld.m, &p, ready, &slots, &mut img, min_par).unwrap();
+    return Built.{ img: img, e: e };
+}
+
+fn jump_target(b: &[u8], pc: usize) -> u32 {
+    let op = b[pc];
+    let short = op == 0xeb || (op & 0xf0) == 0x70;
+    if short {
+        let d = b[pc + 1] as u32;
+        return ((pc as% u32) +% 2) +% (if d >= 128 then d -% 256 else d);
+    }
+    let near = if op == 0xe9 then 5usize else 6usize;
+    debug.assert(op == 0xe9 || (op == 0x0f && (b[pc + 1] & 0xf0) == 0x80), "a jump stands at the branch pc");
+    return ((pc + near) as% u32) +% reloc.rd32(b, pc + near - 4);
+}
+
+fn covers(r: &map.Rec, v: u32, pc: u32) -> bool {
+    for l in &r.locs {
+        if l.val == v && l.lo <= pc && pc < l.hi { return true; }
+    }
+    return false;
+}
+
+fn in_xmm(r: &map.Rec, v: u32) -> bool {
+    for l in &r.locs {
+        if l.val == v && l.place.kind == map.P_XMM { return true; }
+    }
+    return false;
+}
+
+fn in_slot(r: &map.Rec, v: u32, size: u32) -> bool {
+    for l in &r.locs {
+        if l.val == v && l.place.kind == map.P_RBP && l.place.size == size { return true; }
+    }
+    return false;
+}
+
+fn uses(m: &model.Module, f: usize, b: usize, v: u32) -> bool {
+    let row = m.fn_blk_lo[f] as usize + b;
+    for i in m.blk_ins_lo[row]..m.blk_ins_lo[row] + m.blk_ins_n[row] {
+        let lo = m.ins_opnd_lo[i as usize];
+        for o in lo..lo + m.ins_opnd_n[i as usize] {
+            if m.opnd_kind[o as usize] == model.O_VALUE && m.opnd_id[o as usize] == v { return true; }
+        }
+    }
+    let top = m.blk_topnd[row];
+    if top != model.NONE && m.opnd_kind[top as usize] == model.O_VALUE && m.opnd_id[top as usize] == v { return true; }
+    for t in m.blk_tgt_lo[row]..m.blk_tgt_lo[row] + m.blk_tgt_n[row] {
+        let lo = m.tgt_opnd_lo[t as usize];
+        for o in lo..lo + m.tgt_opnd_n[t as usize] {
+            if m.opnd_kind[o as usize] == model.O_VALUE && m.opnd_id[o as usize] == v { return true; }
+        }
+    }
+    return false;
+}
+
+fn defines(m: &model.Module, f: usize, b: usize, v: u32) -> bool {
+    let row = m.fn_blk_lo[f] as usize + b;
+    let p = m.blk_val_lo[row];
+    if v >= p && v < p + m.blk_param_n[row] { return true; }
+    for i in m.blk_ins_lo[row]..m.blk_ins_lo[row] + m.blk_ins_n[row] {
+        if m.ins_res[i as usize] == v { return true; }
+    }
+    return false;
+}
+
+fn read_from(m: &model.Module, f: usize, b: usize, v: u32) -> bool {
+    let mut seen = col.filled(m.fn_blk_n[f] as usize, false);
+    let mut work = vec.Vec::<u32>.new();
+    work.push(b as% u32);
+    loop {
+        match work.pop() {
+            Option.None => { return false; }
+            Option.Some(x) => {
+                if seen[x as usize] || defines(m, f, x as usize, v) { continue; }
+                seen[x as usize] = true;
+                if uses(m, f, x as usize, v) { return true; }
+                let row = (m.fn_blk_lo[f] + x) as usize;
+                for t in m.blk_tgt_lo[row]..m.blk_tgt_lo[row] + m.blk_tgt_n[row] {
+                    work.push(m.tgt_blk[t as usize]);
+                }
+            }
+        }
+    }
+}
+
+fn check_places(m: &model.Module, r: &map.Rec) {
+    let f = r.func as usize;
+    debug.assert(r.blocks.len() == m.fn_blk_n[f] as usize, "a row per block");
+    debug.assert(r.blocks[0] == r.entry, "the entry is block 0");
+    for b in 0..r.blocks.len() {
+        let pc = r.blocks[b];
+        if pc == map.NONE { continue; }
+        debug.assert(pc < r.size, "a block starts in the fn");
+        let row = m.fn_blk_lo[f] as usize + b;
+        for j in 0..m.blk_param_n[row] {
+            let v = m.blk_val_lo[row] + j;
+            let mut read = false;
+            for x in 0..r.blocks.len() { read = read || uses(m, f, x, v); }
+            if read { debug.assert(covers(r, v, pc), "a param has a place where its block starts"); }
+        }
+        for v in 0..m.fn_val_n[f] {
+            if read_from(m, f, b, v) { debug.assert(covers(r, v, pc), "a value read later has a place where the block starts"); }
+        }
+    }
+}
+
+fn check_code(img: &image.Image, e: &module.Emitted, r: &map.Rec) {
+    let code = img.body(e.func_syms[r.func as usize] as usize);
+    debug.assert(code.len() == r.size as usize, "the size is that of the body");
+    let mut at: usize = 0;
+    match r.alt {
+        Option.Some(x) => { at = x.1 as usize; }
+        Option.None => {}
+    }
+    debug.assert(code[at] == 0x55 && code[at + 1] == 0x48 && code[at + 2] == 0x89 && code[at + 3] == 0xe5, "push rbp; mov rbp, rsp");
+    debug.assert(r.saves[0].reg == asm.RBP.num() && r.saves[0].off == 0, "rbp is saved first");
+    for x in &r.epilogues {
+        let mut end = *x as usize;
+        while end < code.len() && code[end] != 0xc3 { end = end + 1; }
+        debug.assert(end < code.len(), "an epilogue ends in ret");
+    }
+    for l in &r.locs {
+        debug.assert(l.lo < l.hi && l.hi <= r.size, "a range is not empty and ends in the fn");
+        debug.assert(l.place.kind != map.P_HOME, "every place is known at the end");
+    }
+    for x in &r.edges {
+        debug.assert(x.lo < x.hi && x.hi <= r.size, "an edge range is not empty and ends in the fn");
+    }
+    for t in &r.traps {
+        let stub = t.stub_pc as usize;
+        if t.branch_pc != t.stub_pc { debug.assert(jump_target(code, t.branch_pc as usize) == t.stub_pc, "the branch goes to its stub"); }
+        debug.assert(code[stub] == 0xbf && reloc.rd32(code, stub + 1) == (t.kind as u32), "mov edi, kind");
+        debug.assert(code[stub + 5] == 0xbe && reloc.rd32(code, stub + 6) == t.site, "mov esi, site");
+    }
+}
+
+fn run_mode(release: bool) {
+    let ld = rich_module();
+    let plain = build(&ld, release, false, 1000);
+    let one = build(&ld, release, true, 1000);
+    let many = build(&ld, release, true, 1);
+    debug.assert(plain.e.maps.len() == 0, "nothing is recorded unless asked");
+    debug.assert(one.e.maps.len() == ld.m.fns() && many.e.maps.len() == ld.m.fns(), "a record per fn");
+    for f in 0..ld.m.fns() {
+        let a = plain.img.body(plain.e.func_syms[f] as usize);
+        debug.assert(a.eq(one.img.body(one.e.func_syms[f] as usize)), "recording changes no byte");
+        debug.assert(a.eq(many.img.body(many.e.func_syms[f] as usize)), "nor with several threads");
+        let r = &one.e.maps[f];
+        let s = &many.e.maps[f];
+        debug.assert(r.func == s.func && r.locs.len() == s.locs.len() && r.traps.len() == s.traps.len() && r.entry == s.entry, "the order does not depend on the threads");
+        check_code(&one.img, &one.e, r);
+        if r.split { continue; }
+        check_places(&ld.m, r);
+    }
+    let rows = one.e.maps.as_slice();
+    let of = fn(f: u32) -> usize {
+        for i in 0..rows.len() { if rows[i].func == f { return i; } }
+        return rows.len();
+    };
+
+    let leaf = &rows[of(1)];
+    debug.assert(leaf.blocks.len() == 1 && leaf.edges.len() == 0 && leaf.traps.len() == 0 && leaf.relocs.len() == 0, "a leaf has one block and nothing else");
+
+    let lp = &rows[of(2)];
+    debug.assert(lp.reserve.is_some() && lp.epilogues.len() == 1 && lp.relocs.len() == 2, "a reserve probe, one epilogue, a reserve word and a call");
+    if release { debug.assert(lp.saves.len() >= 2, "a value kept over the call is in a saved register"); }
+
+    match rows[of(3)].pages {
+        Option.Some(p) => { debug.assert(p.unrolled && p.pages == 2 && p.pages * 4096 + p.rest == rows[of(3)].locals, "two pages"); }
+        Option.None => { debug.assert(false, "a frame of two pages is probed"); }
+    }
+    match rows[of(4)].pages {
+        Option.Some(p) => { debug.assert(!p.unrolled && p.pages == 19 && p.pages * 4096 + p.rest == rows[of(4)].locals, "a loop"); }
+        Option.None => { debug.assert(false, "a frame of nineteen pages is probed"); }
+    }
+
+    let tr = &rows[of(6)];
+    let mut over: usize = 0;
+    let mut zero: usize = 0;
+    for t in &tr.traps {
+        if t.kind == cg.PK_OVERFLOW && t.site == 0 && t.blk == 0 && t.ins == 0 { over = over + 1; }
+        if t.kind == cg.PK_DIV_BY_ZERO && t.site == 1 && t.blk == 0 && t.ins == 1 { zero = zero + 1; }
+    }
+    debug.assert(over == 1 && zero == 1 && tr.traps.len() == 3, "the add, the zero divisor, and the quotient past the type");
+
+    debug.assert(rows[of(7)].blocks.len() == 2 && rows[of(7)].edges.len() >= 1, "the copies of an edge");
+    debug.assert(in_slot(&rows[of(8)], 2, 16), "a pair is in the frame");
+    debug.assert(rows[of(10)].split && rows[of(10)].blocks.len() == 0 && rows[of(10)].locs.len() == 0, "the IR of a split fn is not the one shown");
+    let narrow = &rows[of(12)];
+    debug.assert(!narrow.split && (if release then in_xmm(narrow, 2) else in_slot(narrow, 0, 16)), "a vector is in an xmm register or has a home of 16 bytes");
+}
+
+test fn a_debug_map_names_every_place_and_changes_no_byte() {
+    run_mode(false);
+}
+
+test fn a_release_map_names_every_place_and_changes_no_byte() {
+    run_mode(true);
+}

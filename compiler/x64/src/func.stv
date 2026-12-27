@@ -16,6 +16,7 @@ import inst;
 import introps;
 import kinds;
 import lay;
+import map;
 import ops;
 import optable;
 import regs;
@@ -72,12 +73,14 @@ fn alt_entry(p: &mut asm.Asm, cx: &cg.Ctx) -> Result<(), cg.Fault> {
     return cg.ck(p.bind(skip));
 }
 
+const UNROLLED_PAGES: u32 = 8;
+
 // `sub rsp, total`, page by page from a page up so a large frame cannot jump the guard page.
 fn sub_frame(p: &mut asm.Asm, total: u32) -> Result<(), cg.Fault> {
     if total == 0 { return Result.Ok(()); }
     let pages = total / 4096;
     if pages == 0 { return cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, total as i64)); }
-    if pages <= 8 {
+    if pages <= UNROLLED_PAGES {
         for k in 0..pages {
             cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, 4096))?;
             cg.ck(p.alu_mi(inst.AluOp.Or, asm.Size.Q, asm.Mem.base(asm.RSP, 0), 0))?;
@@ -920,6 +923,7 @@ impl cg.Cg {
             if (p as usize) >= self.vreg.len() { return Result.Err(cg.bad("param out of range")); }
             entry_base = self.entry_param(p, ca.args[k], entry_base)?;
         }
+        if self.cx.map_on { self.rec_start(); }
         if !self.rel { self.vclean()?; }
         self.locks = 0;
         if self.rel {
@@ -961,6 +965,7 @@ impl cg.Cg {
                     }
                 }
             }
+            if self.cx.map_on { self.rec_block(bi)?; }
             let il = m.blk_ins_lo.as_slice()[b];
             let n = m.blk_ins_n.as_slice()[b];
             let ih = il + n;
@@ -970,6 +975,7 @@ impl cg.Cg {
                 self.pos = pos;
                 self.cur_inst = i;
                 self.line_for(i);
+                let at = self.a.offset();
                 let res = self.ins_res(i);
                 if self.rel {
                     let h = self.own_code(res);
@@ -993,10 +999,12 @@ impl cg.Cg {
                     self.cross_save(self.saves_v[k], false)?;
                 }
                 s0 = s1;
+                if self.cx.map_on { self.rec_inst(bi, i, at)?; }
             }
             self.pos = n;
             self.term(b, next)?;
         }
+        if self.cx.map_on { self.log.settle(self.a.offset(), false); }
         return Result.Ok(());
     }
 
@@ -1190,10 +1198,17 @@ impl cg.Cg {
         return false;
     }
 
+    fn edge(&mut self, t: usize) -> Result<(), cg.Fault> {
+        let lo = self.a.offset();
+        self.edge_copies(t)?;
+        if self.cx.map_on { self.log.edge(self.an.rpo[self.cur_at as usize], self.m.tgt_blk[t], lo, self.a.offset()); }
+        return Result.Ok(());
+    }
+
     // Writes the arguments of the branch to target row t into the target's param homes (a
     // parallel copy). Uses scratch registers and memory only, so the register cache is
     // unchanged.
-    fn edge(&mut self, t: usize) -> Result<(), cg.Fault> {
+    fn edge_copies(&mut self, t: usize) -> Result<(), cg.Fault> {
         let m = self.m;
         let tb = m.tgt_blk.as_slice()[t];
         if (tb as usize) >= self.labels.len() { return Result.Err(cg.bad("branch target out of range")); }
@@ -1943,6 +1958,7 @@ impl cg.Cg {
             cg.ck(self.a.bind(ep))?;
             self.epilogue_bound = true;
         }
+        if self.cx.map_on { self.log.epilogues.push(self.a.offset()); }
         let first = if self.realign then 8u32 else 0u32;
         let mut idx: u32 = 0;
         for k in 0..regs.CALLEE_SAVED.len() {
@@ -2001,6 +2017,7 @@ impl cg.Cg {
         let first_save = if self.rel then (if self.realign then 8u32 else 0u32) else locals;
         let ep = self.epilogue;
         if !self.rel {
+            if cx.map_on { self.log.epilogues.push(self.a.offset()); }
             cg.ck(self.a.bind(ep))?;
             for k in 0..saved.len() {
                 let off = 0 - ((first_save + 8 * (k as% u32 + 1)) as% i32);
@@ -2031,7 +2048,11 @@ impl cg.Cg {
         if (fn_site as usize) < cx.line_file.len() && cx.line_file[fn_site as usize] != cg.NONE {
             p.line(cx.line_file[fn_site as usize], cx.line_line[fn_site as usize], cx.line_col[fn_site as usize]);
         }
-        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p, cx)?; }
+        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 {
+            let lo = p.offset();
+            alt_entry(&mut p, cx)?;
+            if cx.map_on { self.log.alt = Option.Some((lo, p.offset())); }
+        }
         p.push(asm.RBP);
         if checked { check_stack(&mut p, cx.lib, self.reserve_sym, self.reserve_off)?; }
         if self.realign {
@@ -2046,12 +2067,17 @@ impl cg.Cg {
             cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, 0), cg.S0))?;
         }
         p.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+        let frame_at = p.offset();
         sub_frame(&mut p, total)?;
+        if cx.map_on && total >= 4096 {
+            self.log.pages = Option.Some(map.Pages.{ unrolled: total / 4096 <= UNROLLED_PAGES, pages: total / 4096, rest: total % 4096, lo: frame_at, hi: p.offset() });
+        }
         if self.realign { cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -8), cg.S1))?; }
         if self.reserve_sym != cg.NONE && !checked {
             // Read the reserve below the frame's lowest byte, from `rsp` down in steps of at
             // most `stub.PROBE_STRIDE`, so a stack too short for what runs below faults here, in
             // the guard. `cg.S0`: the lowest byte; `cg.S1`: the read address.
+            let lo = p.offset();
             cg.ck(p.mov_rm(asm.Size.Q, cg.S0, asm.Mem.rip_sym(self.reserve_sym, self.reserve_off)))?;
             if self.below > 0 { cg.ck(p.alu_ri(inst.AluOp.Add, asm.Size.Q, cg.S0, self.below as i64))?; }
             p.mov_rr(asm.Size.Q, cg.S1, asm.RSP);
@@ -2068,12 +2094,15 @@ impl cg.Cg {
             p.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S1, cg.S0);
             cg.ck(p.jcc(asm.Cond.A, top))?;
             cg.ck(p.alu_mi(inst.AluOp.Cmp, asm.Size.Q, asm.Mem.base(cg.S0, 0), 0))?;
+            if cx.map_on {
+                self.log.reserve = Option.Some(map.Reserve.{ off: self.reserve_off, below: self.below, stride: stub.PROBE_STRIDE, lo: lo, hi: p.offset() });
+            }
         }
         for k in 0..saved.len() {
             let off = 0 - ((first_save + 8 * (k as% u32 + 1)) as% i32);
             cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, off), saved[k]))?;
         }
-        let pro = finished(p.finish())?;
+        let (pro, _) = finished(p.finish_after(asm.FuncCode.new(), Option.None))?;
         let shift = pro.code.len() as% u32;
         self.emit_pool(shift)?;
         self.check_features(0)?;
@@ -2085,6 +2114,7 @@ impl cg.Cg {
         let stack = cg.StackUse.{ frame: 16u32 +| total +| realigned +| self.below, traps: ntraps > 0 };
         let mut code = whole;
         if checked { point_overflow(&mut code, checks, shift + over_at); }
+        if cx.map_on { self.rec_finish(&p, &code, shift, total, first_save, saved.as_slice())?; }
         return Result.Ok(Compiled.{ code: code, stack: stack });
     }
 }

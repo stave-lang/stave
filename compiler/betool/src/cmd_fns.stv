@@ -17,7 +17,6 @@ import ir.features;
 import ir.generated.ir_text_terminals as tk;
 import ir.load;
 import ir.model;
-import obj.image;
 import obj.reloc;
 import std.io;
 import std.mem;
@@ -27,6 +26,7 @@ import x64.asm as x64_asm;
 import x64.cg as x64_cg;
 import x64.func as x64_func;
 import x64.roles as x64_roles;
+import x64.stubs as x64_stubs;
 
 fn push_line(out: &mut vec.Vec<u8>, kw: &str, a: u32, b: u32, c: u32, d: u32) {
     bytes.push_str(out, kw);
@@ -94,13 +94,6 @@ fn push_fn_err(out: &mut vec.Vec<u8>, f: u32, kind: u8, msg: &[u8], fault_text: 
     out.push(10);
 }
 
-fn x64_reloc_kind(k: x64_asm.RelocKind) -> u8 {
-    return match k {
-        x64_asm.RelocKind.X86Pc32 => image.R_X86_PC32,
-        x64_asm.RelocKind.Abs64 => image.R_ABS64,
-    };
-}
-
 // The record of fn f for x86-64.
 fn push_fn_x64(m: &model.Module, cx: &x64_cg.Ctx, f: u32, out: &mut vec.Vec<u8>) {
     match x64_func.compile(m, cx, f) {
@@ -109,7 +102,7 @@ fn push_fn_x64(m: &model.Module, cx: &x64_cg.Ctx, f: u32, out: &mut vec.Vec<u8>)
             let rs = c.code.relocs.as_slice();
             for k in 0..rs.len() {
                 let r = rs[k];
-                push_reloc(m, false, r.offset, x64_reloc_kind(r.kind), r.sym, r.addend, out);
+                push_reloc(m, false, r.offset, x64_stubs.reloc_kind(r.kind), r.sym, r.addend, out);
             }
             let ls = c.code.lines.as_slice();
             for k in 0..ls.len() {
