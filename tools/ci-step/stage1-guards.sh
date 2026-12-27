@@ -57,11 +57,11 @@ OUT="$ROOT/target/stage1-guards"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
 DUP="$ROOT/tests/dup"
-ALL="borrowcheck langmd effects loops dup schema fix limits faults order unsafe-core"
+ALL="borrowcheck langmd effects loops dup bounds traps schema fix limits faults order unsafe-core"
 sections="${*:-$ALL}"
 
 usage() {
-  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults|order|unsafe-core]..." >&2
+  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|bounds|traps|schema|fix|limits|faults|order|unsafe-core]..." >&2
   exit 2
 }
 for s in $sections; do
@@ -438,6 +438,104 @@ sec_dup() {
   s1 "$PINNED" dup --json --write-baseline x
   expect_rc "dup --json --write-baseline" 2 || true
   echo "stage1-guards: dup: done"
+}
+
+sec_bounds() {
+  prog="$CONF/driver/bounds_report.stv"
+  s1 "$ROOT" bounds-report "$prog" --json --unknown
+  if expect_rc "bounds-report --json --unknown" 0; then same_out "bounds-report --json --unknown" "$CONF/driver/bounds_report.expected.json"; fi
+  s1 "$ROOT" bounds-report "$prog" --unknown
+  if expect_rc "bounds-report --unknown" 0; then
+    rows=$(($(wc -l <"$OUT/o") - 1))
+    last=$(tail -n 1 "$OUT/o")
+    checks=$((checks + 1))
+    case "$last" in
+      "bounds-report: always "*", proved "*)
+        total=$(printf '%s\n' "${last#bounds-report: }" | awk -F', ' '{ t = 0; for (i = 1; i <= NF; i++) { split($i, a, " "); if (a[1] != "unreached" && a[1] != "proved") t += a[2] } print t }')
+        [ "$total" = "$rows" ] || bad "bounds-report --unknown: the summary counts $total rows, the output has $rows"
+        ;;
+      *) bad "bounds-report --unknown: last line is not a \`bounds-report: ... proved\` summary: $last" ;;
+    esac
+    grep -E ': [a-z]+ (always|last-turn|weak): ' "$OUT/o" >"$OUT/bounds.few" || true
+    printf '%s\n' "$last" >>"$OUT/bounds.few"
+  fi
+  s1 "$ROOT" bounds-report "$prog"
+  if expect_rc "bounds-report" 0; then same_out "bounds-report" "$OUT/bounds.few"; fi
+  for c in unknown_effect:E1404 fn_value_writes/once_ptr_store:E1405 trap_neg:E1401; do
+    s1 "$ROOT" bounds-report "$CONF/effects/${c%%:*}.stv"
+    if expect_rc "bounds-report ${c%%:*}" 1; then
+      no_out "bounds-report ${c%%:*}" || true
+      err_has "bounds-report ${c%%:*}" "${c#*:}" || true
+    fi
+  done
+  s1 "$ROOT" bounds-report "$CONF/effects/unknown_effect.stv" --json
+  if expect_rc "bounds-report unknown_effect --json" 1; then
+    no_out "bounds-report unknown_effect --json" || true
+    err_has "bounds-report unknown_effect --json" '"code":"E1404"' || true
+  fi
+  s1 "$ROOT" bounds-report --release
+  expect_rc "bounds-report --release" 2 || true
+  s1 "$ROOT" bounds-report /no/such/package
+  expect_rc "bounds-report /no/such/package" 2 || true
+  s1 "$ROOT" loops "$prog" --unknown
+  expect_rc "loops --unknown" 2 || true
+  echo "stage1-guards: bounds: done"
+}
+
+sec_traps() {
+  prog="$CONF/driver/trap_report.stv"
+  s1 "$ROOT" trap-report "$prog" --json --unknown
+  if expect_rc "trap-report --json --unknown" 0; then
+    same_out "trap-report --json --unknown" "$CONF/driver/trap_report.expected.json"
+    cp "$OUT/o" "$OUT/traps.all"
+    rows=$(grep -vc -e '"fn_row":true' -e '"summary":true' "$OUT/traps.all")
+    checks=$((checks + 2))
+    grep -q "^{\"report\":\"trap-report\",\"summary\":true,\"rows\":$rows,\"not_printed\":0," "$OUT/traps.all" || bad "trap-report --json --unknown: the summary counts other rows than the $rows of the output"
+    places=$(grep -c -e '"entry":false,"place":"[a-z-]*","at_call":\[\],"inside":\[\]' "$OUT/traps.all")
+    total=$(grep '"summary":true' "$OUT/traps.all" | sed 's/"operators".*//' | grep -o '"places":[0-9]*' | awk -F: '{ t += $2 } END { print t }')
+    [ "$places" = "$total" ] || bad "trap-report --json --unknown: the kinds count $total places, the output has $places"
+  fi
+  s1 "$ROOT" trap-report "$prog" --json --unknown --kind overflow
+  if expect_rc "trap-report --kind overflow" 0; then
+    grep -e '"kind":"overflow"' -e '"at_call":\[[^]]*"overflow"' -e '"inside":\[[^]]*"overflow"' -e '"reach":\[[^]]*"overflow"' -e '"can_trap":null' "$OUT/traps.all" | grep -v '"summary":true' >"$OUT/traps.kind" || true
+    grep -v '"summary":true' "$OUT/o" >"$OUT/traps.got" || true
+    mv "$OUT/traps.got" "$OUT/o"
+    same_out "trap-report --kind overflow" "$OUT/traps.kind"
+  fi
+  s1 "$ROOT" trap-report "$prog" --unknown
+  if expect_rc "trap-report --unknown" 0; then
+    grep -E '^[^ ]+: [^ ]+: [a-z-]+ [a-z]+ (always|last-turn|weak): ' "$OUT/o" >"$OUT/traps.few" || true
+    left=$(($(grep -vc -e '^trap-report: ' -e ': can trap: ' -e ': not looked at: ' "$OUT/o") - $(wc -l <"$OUT/traps.few")))
+    grep '^trap-report: ' "$OUT/o" | sed "s/^trap-report: 0 places not printed/trap-report: $left places not printed/" >>"$OUT/traps.few"
+  fi
+  s1 "$ROOT" trap-report "$prog"
+  if expect_rc "trap-report" 0; then same_out "trap-report" "$OUT/traps.few"; fi
+  s1 "$ROOT" bounds-report "$CONF/driver/bounds_report.stv" --json --unknown
+  expect_rc "bounds-report --json --unknown" 0 || true
+  grep -v '"summary":true' "$OUT/o" | sed 's/"copies":[0-9]*,//' | LC_ALL=C sort >"$OUT/traps.bounds"
+  s1 "$ROOT" trap-report "$CONF/driver/bounds_report.stv" --json --unknown --kind bounds
+  if expect_rc "trap-report bounds_report" 0; then
+    grep '"kind":"bounds","entry":false' "$OUT/o" | grep -v -E '"why":"(guarded|by-type|unreached)"' |
+      sed -e 's/"report":"trap-report"/"report":"bounds-report"/' -e 's/,"kind":"bounds".*/}/' -e 's/"copies":[0-9]*,//' | LC_ALL=C sort >"$OUT/traps.got"
+    mv "$OUT/traps.got" "$OUT/o"
+    same_out "the bounds rows of trap-report" "$OUT/traps.bounds"
+  fi
+  for c in unknown_effect:E1404 fn_value_writes/once_ptr_store:E1405 trap_neg:E1401; do
+    s1 "$ROOT" trap-report "$CONF/effects/${c%%:*}.stv"
+    if expect_rc "trap-report ${c%%:*}" 1; then
+      no_out "trap-report ${c%%:*}" || true
+      err_has "trap-report ${c%%:*}" "${c#*:}" || true
+    fi
+  done
+  for c in "--kind nothing" "--kind" "--release" "/no/such/package" "$CONF/effects/contract_lowering_gap.stv"; do
+    # shellcheck disable=SC2086
+    s1 "$ROOT" trap-report $c
+    expect_rc "trap-report $c" 2 || true
+    no_out "trap-report $c" || true
+  done
+  s1 "$ROOT" bounds-report "$prog" --kind bounds
+  expect_rc "bounds-report --kind" 2 || true
+  echo "stage1-guards: traps: done"
 }
 
 sec_schema() {

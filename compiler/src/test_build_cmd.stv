@@ -531,7 +531,7 @@ test fn release_roots_status_precedence_and_dump_errors() {
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
-const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn trapping() -> i32 {\n    let a = [1i32, 2];\n    return a[3];\n}\nfn guarded() -> i32 without(trap) {\n    return trapping();\n}\nfn main() {\n    let a = down(3u64);\n    let b = guarded();\n}\n";
+const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn trapping() -> i32 {\n    let a = [1i32, 2];\n    return a[past(3)];\n}\nfn past(i: usize) -> usize {\n    return i;\n}\nfn guarded() -> i32 without(trap) {\n    return trapping();\n}\nfn main() {\n    let a = down(3u64);\n    let b = guarded();\n}\n";
 
 // The root rel of the repository, over the std and runtime on disk.
 fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
@@ -908,6 +908,27 @@ pub fn run_disk_cli(src: &str, cli: &mut build_cmd.Cli) -> build_cmd.BuildOut {
     return build_cmd.execute_set(&*cli, &fl, &set, &tgt);
 }
 
+pub fn run_disk_pair(src: &str, dep: &str, cli: &mut build_cmd.Cli) -> build_cmd.BuildOut {
+    let dir = scratch_dir();
+    let dirs = [f"{dir}/dep/src", f"{dir}/dep", f"{dir}/src"];
+    let texts = [
+        (f"{dir}/stave.toml", "name = \"app\"\n\n[dependencies]\ndep = \{ path = \"dep\" \}\n"),
+        (f"{dir}/src/main.stv", src),
+        (f"{dir}/dep/stave.toml", "name = \"dep\"\nkind = \"lib\"\n"),
+        (f"{dir}/dep/src/lib.stv", dep),
+    ];
+    for d in &dirs { io.create_dir_all(d.as_str()).unwrap(); }
+    for t in &texts { io.write_file(t.0.as_str(), mem.str_bytes(t.1)).unwrap(); }
+    let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
+    let fl = files.discover(dir.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    for t in &texts { io.remove_file(t.0.as_str()).unwrap(); }
+    for d in &dirs { io.remove_dir(d.as_str()).unwrap(); }
+    let _ = io.remove_dir(dir.as_str());
+    cli.root = string.String.from_str(dir.as_str());
+    return build_cmd.execute_set(&*cli, &fl, &set, &tgt);
+}
+
 // Where needle w first ends in b (past b.len(): it is not there).
 fn end_of(b: &[u8], w: &str) -> usize {
     let n = mem.str_bytes(w);
@@ -1088,11 +1109,11 @@ test fn a_once_reentered_through_a_fn_value_is_reported() {
     // passed to `get_or_init`, so no call cycle; `check`, `effects`, `loops`, and `dup` print
     // E1405 and exit 1, `loops` and `dup` with no report
     let want = ":29:18: error[E1405]: `main.main` acquires `Once<u32, 1>` (rank 1) while it holds `Once<u32, 1>` (rank 1): locks are taken in increasing rank order\n  :29:18: acquires rank 1 here\n  :25:12: call on the way\n  :14:17: call on the way\n  fix: release the guard before this call, give `Once<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\n";
-    let reports = [build_cmd.REPORT_NONE, build_cmd.REPORT_NONE, build_cmd.REPORT_LOOPS, build_cmd.REPORT_DUP];
+    let reports = [build_cmd.REPORT_NONE, build_cmd.REPORT_NONE, build_cmd.REPORT_LOOPS, build_cmd.REPORT_DUP, build_cmd.REPORT_BOUNDS];
     for k in 0..reports.len() {
         let r = run_root_in("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", false, k == 1, reports[k]);
-        debug.assert(r.code == fmt_cmd.EXIT_USER && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check, effects, loops, and dup print E1405, exit 1");
-        debug.assert(r.loops.is_none() && r.dup.is_none(), "no loop or dup report");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check, effects, loops, dup, and bounds-report print E1405, exit 1");
+        debug.assert(r.loops.is_none() && r.dup.is_none() && r.bounds.is_none(), "no loop, dup, or bounds report");
     }
 }
 
@@ -1114,6 +1135,8 @@ test fn loops_and_dup_reject_what_check_rejects() {
             debug.assert(lp.code == chk.code && lp.err.as_slice().eq(chk.err.as_slice()) && lp.loops.is_none(), "loops rejects it as check does");
             let dp = run_report(srcs[k], build_cmd.REPORT_DUP, j == 1u32);
             debug.assert(dp.code == chk.code && dp.err.as_slice().eq(chk.err.as_slice()) && dp.dup.is_none(), "dup rejects it as check does");
+            let bd = run_report(srcs[k], build_cmd.REPORT_BOUNDS, j == 1u32);
+            debug.assert(bd.code == chk.code && bd.err.as_slice().eq(chk.err.as_slice()) && bd.bounds.is_none(), "bounds-report rejects it as check does");
         }
     }
     let ok_src = "fn sum(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for i in 0..xs.len() {\n        s +%= xs[i];\n    }\n    return s;\n}\nrec fn one() -> u32 {\n    return 1;\n}\nfn main() {\n    let a = [1u32, 2u32];\n    let _ = sum(&a) + one();\n}\n";
@@ -1131,6 +1154,12 @@ test fn loops_and_dup_reject_what_check_rejects() {
         Option.None => false,
     };
     debug.assert(dp.code == fmt_cmd.EXIT_OK && dp.err.len() == 0 && compared, "dup: the report, no warning");
+    let bd = run_report(ok_src, build_cmd.REPORT_BOUNDS, false);
+    let told = match &bd.bounds {
+        Option.Some(o) => o.status == dup.REP_OK && test_kit.has(o.text.as_slice(), "proved 1\n"),
+        Option.None => false,
+    };
+    debug.assert(bd.code == fmt_cmd.EXIT_OK && bd.err.len() == 0 && told, "bounds-report: the report, no warning");
 }
 
 test fn an_instance_past_stage0s_limits_is_rejected() {

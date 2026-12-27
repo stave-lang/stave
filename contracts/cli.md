@@ -15,6 +15,8 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
 | `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
+| `stave bounds-report [PKG_DIR] [--target T] [--json] [--all] [--unknown]` | List the bounds checks of the root package that the prover left, with the reason and the missing fact |
+| `stave trap-report [PKG_DIR] [--target T] [--json] [--all] [--unknown] [--kind K]` | List every place of the root package that can still trap, with its kind, and count what the report does not look at |
 | `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
 | `stave ir check\|fmt\|elide\|opt\|build FILE ...`, `stave ir emit [ROOT] ...` | Load, check, reprint, elide, optimize, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
 | `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics human\|json]` | Apply the `exact` fixes of the diagnostics (and, with `--suggest`, of the suggestions) and format the files they change |
@@ -22,7 +24,6 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
 | `-V` / `--version` | Only as the first argument (anywhere else it is an unknown/unsupported flag, exit 2); arguments after it are ignored, though a non-UTF-8 argument is still exit 2. Prints `stave <version>\n` on stdout, exit 0, nothing on stderr (`<version>` comes from `compiler/src/generated/version.stv`, written by `gen` from root `Cargo.toml`) |
 | `stave caps-report [PKG_DIR] [--json]` | Planned: per package, the OS capability classes its code can reach |
-| `stave bounds-report [PKG_DIR] [--target T] [--json]` | Planned: every bounds check kept in release code, with the reason |
 | `stave lowering --target T [--op OP]` | Planned: print the lowering-class table |
 | `stave grammar [--format ebnf\|lark\|gbnf]` | Planned: print the grammar for constrained decoding |
 | `stave build --watch`, `stave daemon status\|stop\|evict [PKG_DIR]` | Planned: resident GPU compiler daemon ([resident-protocol.md](resident-protocol.md)) |
@@ -334,6 +335,152 @@ Outputs and statuses of the code-generating commands:
   `std`, `runtime`), then the same for `compiler/betool` (with `be`, `obj`, `x64`, `ptx`, `a64`) and
   `tools/ci-step/dup-baseline-be.txt`; `STAVE_BLESS=1` writes the baselines instead.
 
+- `stave bounds-report [PKG_DIR] [--target T] [--json] [--all] [--unknown]`: lists the bounds checks
+  the prover left; it changes no acceptance and no build. Checks the program as `stave check` does
+  (`--target` as for `stave dup`); with error diagnostics they go to stderr (`--json`: as JSON lines),
+  nothing to stdout, exit 1; warnings are printed only next to an error. Otherwise it lowers every fn
+  of the root package that is not generic, called or not (`--all`: of every package), and the
+  instances they call, without the kernels, and asks the prover about each bounds check a run may
+  reach. A program that is
+  refused, here or by the check, has no report: exit 2. A release build may remove more checks than
+  the report counts as proved.
+
+  A row is one place of the source and one form, whatever the number of instances of its fn: it has
+  the first class of the table that one of them has. Rows are in the order of the classes, a
+  `last-turn` that fails in every run first, then canonical (file, line, column) order.
+
+  | `form` | The check |
+  |---|---|
+  | `index` | `xs[i]` of a slice, a `vec.Vec`, or an array in memory (behind a reference, in a field, in a `let mut`), and the last lane of a vector load or store |
+  | `slice` | `xs[a..b]`: the end is at most the length, the start at most the end |
+  | `array` | `t[i]` of an array that is a value and not in memory, as a param by value; one with a constant `i` may be of form `index` |
+  | `lanes` | every active lane of a masked load or store, a gather, or a scatter |
+  | `alignment` | the index of an aligned load or store is a multiple of the lanes |
+  | `tail` | `tail exact`: no element is left |
+
+  | `why` | Meaning |
+  |---|---|
+  | `always` | every run that reaches the check fails it |
+  | `last-turn` | a loop reaches the check with an index past the end: in its last turn (`only_last`) or from some turn on. `every_run`: every run that enters the loop does so, unless the program ends or traps before; else a condition, a `break`, or a `return` may come first |
+  | `weak` | the known bound ends past the length: the index may be `slack` + 1 past the last element, an end or a start `slack` + 1 past its limit |
+  | `not-equal` | a `!=` test puts the index in bounds, which the prover has no use for |
+  | `type-range` | only the type of the index bounds it, and the type is too wide; `slack` as for `weak` |
+  | `no-chain` | the index is bounded, but by nothing connected to this length |
+  | `operand` | the index is the result of the instruction `op`, which gives no fact |
+  | `no-fact` | the prover knows no bound of the index |
+  | `overflow` | the constants added to the index are too many or too large for the prover |
+  | `steps` | the prover stopped at its step limit |
+  | `not-looked-at` | the prover does not look at checks of this form (`lanes`, `alignment`, `tail`) |
+
+  A row states what the prover could not show, and none says that a run comes to the place. Where one
+  does, `always` and a `last-turn` with `every_run` say that it fails; a right program can have such a
+  row at a place no run reaches ([known-limits.md](known-limits.md) §4), and a `weak` row anywhere.
+  The first three classes are printed, the others with `--unknown`.
+  Human: `<file>:<line>:<col>: <fn>: <form> <why>: <the reason in words>[; needs <fact>][; in <hits>
+  of <copies> instances]`, then `bounds-report: always <n>, last-turn <n>, ..., not-looked-at <n>,
+  unreached <n>, proved <n>`: the places of every class, printed or not; `unreached` counts the
+  places no run reaches. `--json`: one object per line,
+  `{"report":"bounds-report","file":"src/a.stv","line":12,"col":18,"package":"app","fn":"main.pairs","form":"index","why":"last-turn","op":null,"slack":null,"only_last":true,"every_run":true,"needs":"i + 1 < xs.len()","copies":1,"hits":1}`.
+  A value that is not known, or that the class does not have, is `null`. `needs` is the missing fact
+  in the words of the source line, `copies` the instances that have the check, `hits` those of them
+  with this `why`. The last line is `{"report":"bounds-report","summary":true,"rows":2,"always":0,...,"proved":37}`,
+  `rows` being the rows printed; with `--all` a key `built_in` after it counts those of the built-in
+  packages. The output is the same for every `STAVE_THREADS`.
+
+  Not listed: a check of a `vec.Vec` method in `std` that traps by a call (`get_ref`), and the
+  checks of kernels.
+
+- `stave trap-report [PKG_DIR] [--target T] [--json] [--all] [--unknown] [--kind K]`: lists every place
+  where the code of the root package (`--all`: of every package) can still trap. It refuses no program
+  and changes no build. Target, errors, warnings, and exit codes are as for `stave bounds-report`; an
+  unknown K is exit 2. The rows come from the pass that decides `without(trap)`: a fn has a row, itself
+  or through its callees, if and only if `without(trap)` refuses it.
+
+  There are three sorts of rows:
+
+  - **A place of its own**: an instruction that can trap. `x / y` is a place of kind `div-by-zero` and,
+    signed, a second one of kind `overflow`. A `requires` that some call does not prove is a place with
+    `entry`: the fn itself does not trap by it, its callers do.
+  - **A call** with a trap out of the package behind it: of a fn, a fn value, or a `dispatch fn`, a drop,
+    or a `spawn`. A trap of the package's own fns is not told again where they are called. Also a call
+    whose `requires` is not proved, and a fn on a call cycle. `at_call` has the kinds whose panic message
+    names this place, `inside` the kinds whose message names a place behind the call. Drops of one type
+    in one fn are one row, at the first of them.
+  - **A fn** (`--unknown` only): the kinds it can trap with, itself (`own`) and in all (`reach`); if it
+    has none, why the report does not look at it.
+
+  A row of the first two sorts is one place of the source, one form, and one kind, whatever the number of
+  instances of its fn: it has the first class of the table that one of them has. `copies` counts the
+  instances that can still trap there, without those whose check the prover removed.
+
+  | Kind | The trap |
+  |---|---|
+  | `bounds`, `overflow`, `div-by-zero`, `unwrap`, `contract` | the panics of LANG.md of these names |
+  | `assert` | `debug.assert`, `clamp` with `lo > hi`, and the runtime's own tests ("cannot create thread") |
+  | `poisoned` | a lock whose holder trapped |
+  | `out-of-memory`, `stack-overflow`, `unsupported-cpu`, `deadlock` | depend on the machine and not only on the program: counted apart |
+  | `foreign` | an `extern` import, which may do anything its `without` does not exclude |
+  | `other` | a fn of the runtime whose code the call graph does not show |
+
+  Forms of a place: those of `stave bounds-report`, `add`, `sub`, `mul`, `neg`, `shl`, `shr`, `div`,
+  `rem`, `clamp`, `requires`, `ensures`, and `trap` (the runtime's own `panic.trap`). A range with
+  `..=`, or with a constant start above 0, has a place of form `slice` and kind `overflow` too. Forms of a call: `requires`, `call`,
+  `value`, `drop`, `spawn`, `dispatch`, `cycle`, `trap`.
+
+  | `why` | Meaning, besides those of `stave bounds-report` |
+  |---|---|
+  | `always` | every run that reaches the place fails there |
+  | `weak` | the known bound is too wide: the right side of `-` may be `slack` + 1 above the left one, the amount of a shift `slack` + 1 past the last bit |
+  | `tested` | a fact about an operand is known, but it does not decide this |
+  | `counter` | the result goes back to the loop variable it was made from |
+  | `no-fact` | nothing is known about the operands |
+  | `unproven` | a clause the prover did not show |
+  | `stated` | the source asks for it: `debug.assert`, `unwrap`, `expect` |
+  | `unclassed` | the check was changed after it had a class |
+  | `not-looked-at` | nothing asked whether it can fail: all calls but the stated ones, vector operations with an amount or divisor that is no constant, and the forms the prover does not look at |
+  | `guarded` | the facts here show that it can not fail, but the check stays. Not audited |
+  | `by-type` | as `guarded`, by the types and constants of the operands alone |
+  | `unreached` | the facts here show that no run comes to it |
+
+  `always`, `last-turn`, and `weak` places are printed, those that fail in every run first; `--unknown`
+  prints all rows. `--kind K` leaves out the rows without kind K, so `--unknown --kind K` prints all of
+  one kind. No flag changes a count.
+
+  Human: `<file>:<line>:<col>: <fn>: <kind> <form> <why>: <the reason in words>[; needs <fact>][; left to
+  the callers][; a run prints the place of the caller][; in <hits> of <copies> instances]` for a place,
+  `<file>:<line>:<col>: <fn>: <form> <why>: traps at this place: <kinds>; traps inside: <kinds>; by <fn>
+  -> <fn>[; one row for all drops of the type in this fn][; in <copies> instances]` for a call, with
+  `traps at this call or at the last one before it` where the place may differ; the chain leads to the
+  fn that traps with the first kind. Lines `trap-report: ...` follow: per kind the places, the
+  calls, the fns, and the places of every class, per operator the same; calls by form; the fns that can
+  trap, and how many `without(trap)` would refuse if the traps of the machine were allowed, then also the
+  `guarded` and `by-type` places proved, then also the stated traps and contracts allowed; one line
+  `not looked at` for each thing the report leaves out, zeros too; the checks of the report on itself;
+  last the number of rows not printed.
+
+  `--json`: one object per line. A place or a call has the keys of `stave bounds-report`, then
+  `"kind":"bounds","entry":false,"place":"here","at_call":[],"inside":[],"to":{},"chain":[]`; `kind` is
+  `null` for a call. `place` says where the message points: `here`, `caller` (a test in a fn that reports
+  the place of its caller, a call in a built-in package), `may-differ` (this call or the last one before it: a value, a drop, a spawn,
+  a `dispatch fn`, a clause, a call that comes back to the program), `null` (only `inside`). `to` names
+  for each kind the fn that traps with it, `chain` the fns from the call to the first of them
+  (`drop_glue T`: the drop of a value of type T). A fn is
+  `{"report":"trap-report","fn_row":true,...,"fn":"main.f","can_trap":true,"own":["bounds"],"reach":["bounds","unwrap"]}`,
+  or `"can_trap":null,"not_looked_at":"no-instance"` (`kernel`, `other-target`, `import`,
+  `import-without-trap`, `no-checked-body`). The last line has `"summary":true` and every count.
+
+  `checks` in the summary must be 0 in every program; another number is a fault of the compiler:
+  `unexplained` (the pass says trap, no row does), `extra` (the reverse), kinds a fn reaches without a row,
+  traps and classes without a row, rows without a fn or a place.
+
+  Not looked at, with a count: generic fns without an instance; kernels; fns of other targets; `extern`
+  imports; `unsafe` marks, where a bad access is no trap; code the call graph does not show; closures
+  without code of their own; the arm of a condition the compiler decides; the depth of the stack of a fn
+  on no cycle. Without one: the start of the program and of a thread, the line a `dispatch fn` writes when
+  it is traced, faults that arrive as a signal, and on `wasm32` a copy of 4 GiB or more. `runtime_fns`
+  names the fns of the runtime that can trap though `without(trap)` takes them, `unseen_calls` the calls
+  it does not see.
+
 - `stave unsafe-report [--json] [--std] [--table FILE] [PATH..]`: lists the `unsafe` markers of
   source files. It reads text with the compiler's lexer and checks nothing: no package, no types,
   no imports. A `PATH` is a file or a folder (default `.`), searched for `.stv` files; hidden names
@@ -512,7 +659,6 @@ Planned commands (exit codes as above):
   `contracts/grammar.ebnf`.
 - `stave caps-report [PKG_DIR] [--json]`: reachable OS capability classes per package (`fs mem
   thread proc exec time random signal net`, `ffi`).
-- `stave bounds-report [PKG_DIR] [--target T] [--json]`: release bounds checks kept with reasons.
 - `stave lowering --target T [--op OP]`: print lowering-class table.
 
 Common flags come after the subcommand (`stave build --release`, not `stave --release build`):

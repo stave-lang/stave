@@ -1,3 +1,4 @@
+import bounds_cmd;
 import build_cmd;
 import dup_cmd;
 import effects_cmd;
@@ -11,6 +12,7 @@ import loops_main;
 import run_cmd;
 import test_cmd;
 import text;
+import trap_cmd;
 import unsafe_cmd;
 import std.env;
 
@@ -24,6 +26,8 @@ fn main() -> i32 {
         if text.eq_str(cmd.as_bytes(), "fmt") { return fmt_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "loops") { return loops_main.run(); }
         if text.eq_str(cmd.as_bytes(), "dup") { return dup_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "bounds-report") { return bounds_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "trap-report") { return trap_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "run") { return run_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "test") { return test_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "effects") { return effects_cmd.run(); }

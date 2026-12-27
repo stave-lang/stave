@@ -24,6 +24,7 @@ import stmts;
 import tc_facts;
 import tc_rows;
 import tc_traits;
+import trap_ir;
 import ir.bfindings;
 import ir.bprove;
 import ir.canon;
@@ -479,6 +480,7 @@ fn node_ir(
     x86: bool,
     target_row: u32,
     baseline: u64,
+    keep: &mut trap_ir.Keep,
 ) -> NodeIrRes {
     let nn = cg.nodes();
     let mut m = model.Module.new();
@@ -518,6 +520,7 @@ fn node_ir(
         },
         remap: vec.Vec::<u32>.new(),
     };
+    let labels = keep.before(&m);
     match bfindings.remove_proven_checks(&mut m, false) {
         Result.Ok(r) => { rem = r; }
         Result.Err(msg) => { return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn); }
@@ -630,6 +633,7 @@ fn node_ir(
     }
 
     let cdiags = collect_contract_diags(&m, &rem.found, &rem.calls, &fn_nodes, &sub, cg, ds, md, lx, set, t);
+    keep.after(m, labels, &rem, fn_nodes, sub);
     return NodeIrRes.{
         status: ST_OK,
         why: 0,
@@ -898,6 +902,7 @@ pub fn run(
     target_row: u32,
     baseline: u64,
     all: bool,
+    keep: &mut trap_ir.Keep,
 ) -> RunOut {
     let nn = cg.nodes();
     let traps_need = all || pl.needs_ir();
@@ -938,7 +943,7 @@ pub fn run(
             nodes.extend_from_slice(contracts.as_slice());
             sort_dedup_u32(&mut nodes);
 
-            let r1 = node_ir(lw_ref, cg, nodes.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+            let r1 = node_ir(lw_ref, cg, nodes.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, keep);
             let NodeIrRes.{ status: r1_st, why: r1_why, err_msg: r1_msg, ir: r1_ir, proved: r1_proved, cdiags: r1_cd } = r1;
             if r1_st == ST_OK {
                 *lo_opt = lo;
@@ -972,7 +977,7 @@ pub fn run(
             let mut sco = vec.Vec::<u32>.new();
             for ci in 0..contracts.len() {
                 let single = [contracts.as_slice()[ci]];
-                let rc = node_ir(lw_ref, cg, &single, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+                let rc = node_ir(lw_ref, cg, &single, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, &mut trap_ir.keep(false));
                 let NodeIrRes.{ status: rc_st, why: rc_why, err_msg: rc_msg, ir: _, proved: _, cdiags: rc_cd } = rc;
                 if rc_st != ST_OK && rc_st != ST_UNSUPPORTED {
                     *lo_opt = lo;
@@ -991,7 +996,7 @@ pub fn run(
             }
 
             if traps_need {
-                let rt = node_ir(lw_ref, cg, planned.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+                let rt = node_ir(lw_ref, cg, planned.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, keep);
                 let NodeIrRes.{ status: rt_st, why: rt_why, err_msg: rt_msg, ir: rt_ir, proved: rt_proved, cdiags: _ } = rt;
                 *lo_opt = lo;
                 if rt_st != ST_OK {

@@ -1,0 +1,21 @@
+//~ STDOUT requires_folded_index.stdout
+import std.io;
+
+fn first<const N: usize>(xs: &[u32; N]) -> u32 without(trap) requires(N > 0) {
+    return xs[0];
+}
+
+fn first_or<const N: usize>(xs: &[u32; N], other: u32) -> u32 {
+    if N > 0 {
+        return first::<N>(xs);
+    }
+    return other;
+}
+
+fn main() {
+    let e: [u32; 0] = [];
+    let t: [u32; 2] = [4, 5];
+    let a = first_or::<0>(&e, 7);
+    let b = first_or::<2>(&t, 7);
+    io.print(f"{a} {b}\n");
+}

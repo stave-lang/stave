@@ -1,15 +1,18 @@
 //~ EXIT 101
 //~ STDOUT subslice_trap_const.stdout
-//~ STDERR-CONTAINS "panic: Bounds at subslice_trap_const.stv:12:14 in main.main (thread 0)"
-// A constant range past a constant array length compiles to an unconditional trap, as a
-// constant index does.
+//~ STDERR-CONTAINS "panic: Bounds at subslice_trap_const.stv:11:14 in main.past (thread 0)"
 import std.io;
 
-fn main() -> i32 {
+fn past<T>() {
     let a: [u16; 4] = [1, 2, 3, 4];
     let n = a[2..4].len();
     io.print(f"ok {n}\n");
-    let m = a[2..5].len();
+    let e: usize = 5;
+    let m = a[2..e].len();
     io.print("not reached\n");
+}
+
+fn main() -> i32 {
+    past::<u8>();
     return 0;
 }

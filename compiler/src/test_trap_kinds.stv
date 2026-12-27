@@ -1,0 +1,211 @@
+import build_cmd;
+import fmt_cmd;
+import test_build_cmd;
+import test_kit;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn asked(effects: bool, json: bool) -> build_cmd.Cli {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.report = if effects then build_cmd.REPORT_NONE else build_cmd.REPORT_TRAPS;
+    cli.report_unknown = true;
+    cli.json = json;
+    cli.effects = effects;
+    return cli;
+}
+
+fn made(src: &str, effects: bool) -> string.String {
+    let mut cli = asked(effects, !effects);
+    return said_by(&test_build_cmd.run_disk_cli(src, &mut cli));
+}
+
+fn said_by(r: &build_cmd.BuildOut) -> string.String {
+    debug.assert(r.code == fmt_cmd.EXIT_OK, text.string_of(r.err.as_slice()).as_str());
+    return match &r.effects {
+        Option.Some(o) => text.string_of(o.as_slice()),
+        Option.None => string.String.new(),
+    };
+}
+
+fn lines_with(said: &str, parts: &[&str]) -> usize {
+    let b = mem.str_bytes(said);
+    let mut n: usize = 0;
+    let mut start: usize = 0;
+    for k in 0..b.len() {
+        if b[k] != 10 { continue; }
+        let line = &b[start..k];
+        start = k + 1;
+        let mut all = true;
+        for p in parts { all = all && test_kit.has(line, *p); }
+        if all { n = n + 1; }
+    }
+    return n;
+}
+
+fn is(said: &str, parts: &[&str], want: usize) {
+    let n = lines_with(said, parts);
+    let first = parts[parts.len() - 1];
+    debug.assert(n == want, f"{n} lines with {first}, want {want}:\n{said}".as_str());
+}
+
+const CHECKS: &str = "\"checks\":\{\"unexplained\":0,\"extra\":0,\"kinds_without_a_row\":0,\"traps_without_a_row\":0,\"classes_without_a_row\":0,\"rows_without_a_fn\":0,\"rows_without_a_place\":0\}";
+
+fn agrees(src: &str) -> string.String {
+    let said = made(src, false);
+    let s = said.as_str();
+    is(s, &[CHECKS], 1);
+    is(s, &["\"unseen_calls\":[]", "\"value_calls\":[]"], 1);
+    is(s, &["\"why\":\"unclassed\""], 0);
+    let sets = made(src, true);
+    let all = lines_with(sets.as_str(), &[": "]);
+    let trap = lines_with(sets.as_str(), &[" trap"]);
+    is(s, &["\"summary\":true", f"\"fns\":\{\"all\":{all},\"can_trap\":{trap},".as_str()], 1);
+    is(s, &["\"fn_row\":true", "\"can_trap\":true"], trap);
+    return said;
+}
+
+fn at(line: usize) -> string.String {
+    return f"\"line\":{line},";
+}
+
+fn own(said: &str, line: usize, kind: &str, form: &str, why: &str, want: usize) {
+    let (l, k, f, w) = (at(line), f"\"kind\":\"{kind}\"", f"\"form\":\"{form}\"", f"\"why\":\"{why}\"");
+    is(said, &[l.as_str(), k.as_str(), f.as_str(), w.as_str()], want);
+}
+
+fn out(said: &str, line: usize, form: &str, why: &str, at_call: &str, inside: &str, want: usize) {
+    let (l, f, w) = (at(line), f"\"form\":\"{form}\"", f"\"why\":\"{why}\"");
+    let (c, i) = (f"\"at_call\":[{at_call}]", f"\"inside\":[{inside}]");
+    is(said, &["\"kind\":null", l.as_str(), f.as_str(), w.as_str(), c.as_str(), i.as_str()], want);
+}
+
+test fn own_places_have_a_kind_a_form_and_a_class() {
+    let said = agrees("fn f(xs: &[u32], i: usize, a: i32, b: i32) -> i32 {\n    let x = xs[i];\n    if i < xs.len() { let _ = xs[i]; }\n    let y = a / b;\n    let z = a +% b;\n    return y + z + (x as% i32);\n}\nfn main() { let _ = f(&[1u32, 2], 1, 7, 2); }\n");
+    let s = said.as_str();
+    own(s, 2, "bounds", "index", "no-fact", 1);
+    is(s, &["\"line\":3,"], 0);
+    own(s, 4, "div-by-zero", "div", "no-fact", 1);
+    own(s, 4, "overflow", "div", "no-fact", 1);
+    is(s, &["\"line\":5,"], 0);
+    own(s, 6, "overflow", "add", "no-fact", 2);
+}
+
+test fn a_call_that_leaves_the_package_says_whose_place_is_printed() {
+    let said = agrees("import std.debug;\nimport std.vec;\nfn last(v: &vec.Vec<u32>) -> u32 {\n    return *v.get(0).unwrap();\n}\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(3);\n    debug.assert(last(&v) == 3, \"three\");\n}\n");
+    let s = said.as_str();
+    out(s, 4, "call", "stated", "\"unwrap\"", "", 1);
+    out(s, 8, "call", "not-looked-at", "\"out-of-memory\"", "", 1);
+    is(s, &["\"line\":8,", "\"to\":\{\"out-of-memory\":\"std.vec.oom\"\}", "\"chain\":[\"std.vec.Vec.push<u32>\","], 1);
+    out(s, 9, "call", "stated", "\"assert\"", "", 1);
+}
+
+test fn a_requirement_is_a_row_where_a_call_does_not_prove_it() {
+    let said = agrees("fn need(x: u32) -> u32 requires(x < 10) { return x; }\nfn both(y: u32) -> u32 {\n    let a = need(3);\n    let b = need(y);\n    return a +% b;\n}\nfn main() { let _ = both(4); }\n");
+    let s = said.as_str();
+    is(s, &["\"line\":3,"], 0);
+    out(s, 4, "requires", "unproven", "\"contract\"", "", 1);
+    own(s, 1, "contract", "requires", "unproven", 1);
+    is(s, &["\"line\":1,", "\"entry\":true"], 1);
+    is(s, &["\"fns\":\{\"all\":3,\"can_trap\":2,\"with_a_place\":0,\"only_through_others\":2,\"only_by_entry\":1,"], 1);
+}
+
+test fn a_trap_in_a_clause_names_the_clause_and_not_the_call() {
+    let said = agrees("fn need(x: u8) -> u8 requires(x - 1 < 10) { return x; }\nfn both(y: u8) -> u8 {\n    return need(y);\n}\nfn main() { let _ = both(4); }\n");
+    let s = said.as_str();
+    out(s, 3, "requires", "unproven", "\"contract\"", "\"overflow\"", 1);
+    is(s, &["\"line\":1,", "\"kind\":\"overflow\",\"entry\":true"], 1);
+}
+
+test fn a_call_that_comes_back_to_the_program_may_name_another_place() {
+    let said = agrees("import std.slots;\nimport std.vec;\nfn main() {\n    let mut a = vec.Vec::<u32>.new();\n    a.push(1);\n    a.append_by(8, fn(s: slots.Slots<u32>) -> slots.Slots<u32> { return s; });\n}\n");
+    let s = said.as_str();
+    is(s, &["\"line\":5,", "\"place\":\"here\",\"at_call\":[\"out-of-memory\"]"], 1);
+    is(s, &["\"line\":6,", "\"form\":\"call\"", "\"place\":\"may-differ\",\"at_call\":[\"bounds\""], 1);
+}
+
+test fn values_drops_and_cycles_are_rows() {
+    let said = agrees("import std.debug;\nimport std.vec;\nstruct Guard { v: vec.Vec<u32> }\nimpl Drop for Guard { fn drop(&mut self) { self.v.push(1); } }\nfn run(g: fn(u32) -> u32) -> u32 { return g(2); }\nfn held() { let g = Guard.{ v: vec.Vec::<u32>.new() }; let _ = &g; }\nrec fn down(n: u32) -> u32 { return if n == 0 then 0 else down(n -% 1); }\nfn main() {\n    let k = run(fn(x: u32) -> u32 { return x + 1; });\n    held();\n    let _ = down(k);\n}\n");
+    let s = said.as_str();
+    own(s, 9, "overflow", "add", "no-fact", 1);
+    out(s, 7, "cycle", "not-looked-at", "\"stack-overflow\"", "", 1);
+    out(s, 4, "call", "not-looked-at", "\"out-of-memory\"", "", 1);
+}
+
+test fn a_thread_that_can_not_start_is_a_row() {
+    let said = agrees("fn main() {\n    let mut a = 1u32;\n    scope { spawn { a = a +% 1; } }\n    let _ = a;\n}\n");
+    let s = said.as_str();
+    out(s, 3, "call", "not-looked-at", "\"assert\"", "", 1);
+}
+
+test fn an_import_has_every_kind_its_clause_leaves() {
+    let said = agrees("unsafe(\"sigs from a header\") extern \"C\" {\n    fn dark(x: u64) -> u64;\n    fn calm(x: u64) -> u64 without(alloc, trap, rec, lock, unsafe, io, block);\n}\nfn main() {\n    let _ = calm(1);\n    unsafe(\"the import takes any number\") { let _ = dark(2); }\n}\n");
+    let s = said.as_str();
+    is(s, &["\"line\":6,"], 0);
+    out(s, 7, "call", "not-looked-at", "", "\"foreign\"", 1);
+    is(s, &["\"line\":2,", "\"can_trap\":true", "\"own\":[\"foreign\"]"], 1);
+    is(s, &["\"line\":2,", "\"not_looked_at\""], 0);
+    is(s, &["\"line\":3,", "\"can_trap\":null", "\"not_looked_at\":\"import-without-trap\""], 1);
+}
+
+test fn an_import_that_nothing_calls_is_only_not_looked_at() {
+    let said = agrees("unsafe(\"sigs from a header\") extern \"C\" {\n    fn dark(x: u64) -> u64;\n    fn unused(x: u64) -> u64;\n}\nfn main() {\n    unsafe(\"the import takes any number\") { let _ = dark(2); }\n}\n");
+    let s = said.as_str();
+    is(s, &["\"line\":3,", "\"fn_row\":true"], 1);
+    is(s, &["\"line\":3,", "\"not_looked_at\":\"import\""], 1);
+    is(s, &["\"summary\":true", "\"import\":2,"], 1);
+}
+
+const DEP: &str = "import std.vec;\npub struct R { pub n: u32 }\nimpl Drop for R { fn drop(&mut self) { self.n = self.n - 1; } }\nfn wide(a: u32) -> u32 needs(avx2) { return a - 1; }\nfn base(a: u32) -> u32 { return a - 2; }\npub dispatch fn pick(a: u32) -> u32 { avx2 => wide, _ => base, }\n";
+const PAIR: &str = "import dep;\nfn picks(a: u32) -> u32 {\n    let x = dep.pick(a);\n    return dep.pick(x);\n}\nfn drops(a: u32) {\n    if a > 1 { let r = dep.R.{ n: a }; let _ = &r; }\n    if a < 9 { let q = dep.R.{ n: a }; let _ = &q; }\n}\nfn main() { drops(picks(5)); }\n";
+
+test fn a_dispatch_call_has_a_row_at_every_place_and_a_dropped_type_one() {
+    let mut cli = asked(false, true);
+    cli.target = string.String.from_str("x86_64-linux");
+    let said = said_by(&test_build_cmd.run_disk_pair(PAIR, DEP, &mut cli));
+    let s = said.as_str();
+    is(s, &[CHECKS], 1);
+    for line in [3usize, 4] { out(s, line, "dispatch", "not-looked-at", "", "\"overflow\"", 1); }
+    out(s, 7, "drop", "not-looked-at", "", "\"overflow\"", 1);
+    is(s, &["\"form\":\"drop\""], 1);
+    is(s, &["\"dispatch\":2,"], 1);
+    let mut plain = asked(false, false);
+    plain.target = string.String.from_str("x86_64-linux");
+    let words = said_by(&test_build_cmd.run_disk_pair(PAIR, DEP, &mut plain));
+    is(words.as_str(), &[": main.drops: drop not-looked-at: ", "; one row for all drops of the type in this fn"], 1);
+}
+
+test fn a_fn_that_only_lowering_calls_is_not_said_to_lack_an_instance() {
+    let src = io.read_to_string(test_kit.repo("tests/conformance/effects/try_convert_cycle_ok.stv").as_str()).unwrap();
+    let mut cli = asked(false, true);
+    cli.report_all = true;
+    let said = said_by(&test_build_cmd.run_disk_cli(src.as_str(), &mut cli));
+    is(said.as_str(), &["\"fn\":\"std.convert.kept\"", "\"not_looked_at\""], 0);
+    debug.assert(lines_with(said.as_str(), &["\"not_looked_at\":\"no-instance\""]) > 0, "other generic fns of std have none");
+}
+
+test fn a_trap_named_in_a_fn_of_a_dependency_is_inside_the_call() {
+    let dep = "import std.vec;\npub fn first(o: Option<u32>) -> u32 { return o.unwrap(); }\npub fn more(v: &mut vec.Vec<u32>) without(io) { v.push(1); }\n";
+    let src = "import dep;\nimport std.vec;\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    dep.more(&mut v);\n    v.push(dep.first(Option.None));\n}\n";
+    let mut cli = asked(false, true);
+    let said = said_by(&test_build_cmd.run_disk_pair(src, dep, &mut cli));
+    let s = said.as_str();
+    is(s, &[CHECKS], 1);
+    out(s, 5, "call", "not-looked-at", "", "\"out-of-memory\"", 1);
+    out(s, 6, "call", "not-looked-at", "", "\"unwrap\"", 1);
+    out(s, 6, "call", "not-looked-at", "\"out-of-memory\"", "", 1);
+    is(s, &["\"line\":6,", "\"place\":null", "\"to\":\{\"unwrap\":\"dep.first\"\},\"chain\":[\"dep.first\"]"], 1);
+}
+
+test fn a_call_in_std_traps_at_the_place_of_its_caller() {
+    let src = "import std.vec;\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(3);\n}\n";
+    let mut cli = asked(false, true);
+    cli.report_all = true;
+    let said = said_by(&test_build_cmd.run_disk_cli(src, &mut cli));
+    is(said.as_str(), &["\"package\":\"std\"", "\"kind\":null", "\"form\":\"call\"", "\"place\":\"here\""], 0);
+    is(said.as_str(), &["\"package\":\"main\"", "\"line\":4,", "\"place\":\"here\",\"at_call\":[\"out-of-memory\"]"], 1);
+    debug.assert(lines_with(said.as_str(), &["\"package\":\"std\"", "\"kind\":null", "\"place\":\"caller\""]) > 0, "std calls that trap name their caller");
+}

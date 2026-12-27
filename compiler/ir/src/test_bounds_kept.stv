@@ -1,0 +1,124 @@
+import bounds_kept;
+import bounds_loop;
+import bounds_reason;
+import bytes;
+import load;
+import read;
+import std.debug;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 32\ntype t1 int u size\ntype t2 bool\ntype t3 slice t0\ntype t4 ref t3\ntype t5 ref t0\ntype t6 array t0 5\ntype t7 vec t0 4\ntype t8 mask 32 4\ntype t9 slice t0 align 16\ntype t10 ref t9\nsite 0 \"src/a.stv\" 1 1 app.f\nsite 1 \"src/a.stv\" 2 1 app.f\nsite 2 \"src/a.stv\" 3 1 app.f\n";
+const OPEN: &str = "fn @0 app.f(t4, t1, t1, t6, t7, t8) site 0 {\nb0(%0: t4, %1: t1, %2: t1, %3: t6, %4: t7, %5: t8):\n";
+
+fn loaded(body: &str) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    bytes.push_str(&mut src, OPEN);
+    bytes.push_str(&mut src, body);
+    bytes.push_str(&mut src, "}\n");
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    return ld;
+}
+
+fn rows_of(body: &str) -> vec.Vec<bounds_kept.Row> {
+    return bounds_kept.kept(&loaded(body).m, &[true, true, true]);
+}
+
+fn is(r: &bounds_kept.Row, form: u8, side: u8, why: u8, slack: u64, len: u8, k: u64) {
+    let (a, b, c, d, e, f) = (r.form, r.side, r.why.why, r.why.slack, r.len, r.k);
+    debug.assert(a == form && b == side && c == why && d == slack && e == len && f == k, f"form {a}, side {b}, why {c}, slack {d}, len {e}, k {f}".as_str());
+}
+
+const CUT: &str = "  %6 = slice.len t1 %0\n  %7 = gt t2 %2 %6\n  cbr %7 b1() b2()\nb1():\n  panic.bounds () !1\n  unreachable\nb2():\n  %8 = gt t2 %1 %2\n  cbr %8 b3() b4()\nb3():\n  panic.bounds () !1\n  unreachable\nb4():\n  ret\n";
+
+test fn an_index_check_is_proved_or_has_its_reason() {
+    let rs = rows_of("  %6 = slice.len t1 %0\n  check.bounds () %1 %6 !1\n  check.bounds () %1 %6 !2\n  check.bounds () %2 5 !0\n  check.bounds () 5 5 !0\n  %7 = sub.sat t1 %6 3\n  check.bounds () %2 %7 !0\n  ret\n");
+    debug.assert(rs.len() == 5, "one row per check");
+    is(&rs[0], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_UNKNOWN, 0);
+    is(&rs[1], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_PROVED, 0, bounds_kept.LEN_UNKNOWN, 0);
+    is(&rs[2], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_CONST, 5);
+    is(&rs[3], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_ALWAYS, 0, bounds_kept.LEN_CONST, 5);
+    is(&rs[4], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_LANES, 3);
+}
+
+test fn both_tests_of_a_range_are_asked() {
+    let rs = rows_of(CUT);
+    debug.assert(rs.len() == 2, "the end and the start");
+    is(&rs[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_END, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_UNKNOWN, 0);
+    is(&rs[1], bounds_kept.FORM_SLICE, bounds_kept.SIDE_START, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_UNKNOWN, 0);
+}
+
+test fn a_range_end_may_be_the_length_itself() {
+    let at_most = "  %6 = slice.len t1 %0\n  %7 = le t2 %2 %6\n  cbr %7 b1() b2()\nb2():\n  ret\nb1():\n  %8 = gt t2 %2 %6\n  cbr %8 b3() b4()\nb3():\n  panic.bounds () !1\n  unreachable\nb4():\n  %9 = gt t2 0 %2\n  cbr %9 b5() b6()\nb5():\n  panic.bounds () !1\n  unreachable\nb6():\n  ret\n";
+    let rs = rows_of(at_most);
+    debug.assert(rs.len() == 2, "the end and the start");
+    is(&rs[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_END, bounds_reason.WHY_PROVED, 0, bounds_kept.LEN_UNKNOWN, 0);
+    is(&rs[1], bounds_kept.FORM_SLICE, bounds_kept.SIDE_START, bounds_reason.WHY_PROVED, 0, bounds_kept.LEN_UNKNOWN, 0);
+    let closed = "  %6 = slice.len t1 %0\n  %7 = le t2 %2 %6\n  cbr %7 b1() b2()\nb2():\n  ret\nb1():\n  %8 = ge t2 %2 %6\n  cbr %8 b3() b4()\nb3():\n  panic.bounds () !1\n  unreachable\nb4():\n  ret\n";
+    is(&rows_of(closed)[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_START, bounds_reason.WHY_WEAK, 0, bounds_kept.LEN_UNKNOWN, 0);
+}
+
+test fn a_test_alone_is_the_end_when_its_left_side_is_a_constant() {
+    let end = "  %6 = slice.len t1 %0\n  %7 = gt t2 4 %6\n  cbr %7 b1() b2()\nb1():\n  panic.bounds () !1\n  unreachable\nb2():\n  ret\n";
+    is(&rows_of(end)[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_END, bounds_reason.WHY_NO_CHAIN, 0, bounds_kept.LEN_UNKNOWN, 0);
+    let start = "  %7 = gt t2 %1 4\n  cbr %7 b1() b2()\nb1():\n  panic.bounds () !1\n  unreachable\nb2():\n  ret\n";
+    is(&rows_of(start)[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_START, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_CONST, 4);
+}
+
+test fn a_panic_that_is_no_test_always_fails() {
+    let bare = rows_of("  panic.bounds () !1\n  unreachable\n");
+    is(&bare[0], bounds_kept.FORM_INDEX, bounds_kept.SIDE_OPEN, bounds_reason.WHY_ALWAYS, 0, bounds_kept.LEN_UNKNOWN, 0);
+    let dead = rows_of("  %6 = lt t2 %1 3\n  cbr %6 b1() b3()\nb1():\n  %7 = lt t2 5 %1\n  cbr %7 b2() b3()\nb2():\n  %8 = add.wrap t1 %1 1\n  panic.bounds () !1\n  unreachable\nb3():\n  ret\n");
+    is(&dead[0], bounds_kept.FORM_INDEX, bounds_kept.SIDE_OPEN, bounds_reason.WHY_UNREACHED, 0, bounds_kept.LEN_UNKNOWN, 0);
+}
+
+test fn a_check_in_dead_code_does_not_always_fail() {
+    let rs = rows_of("  %6 = lt t2 %1 3\n  cbr %6 b1() b3()\nb1():\n  %7 = lt t2 5 %1\n  cbr %7 b2() b3()\nb2():\n  %8 = slice.len t1 %0\n  check.bounds () %8 %8 !1\n  ret\nb3():\n  ret\n");
+    debug.assert(rs.len() == 1, "one row");
+    let why = rs[0].why.why;
+    debug.assert(why == bounds_reason.WHY_UNREACHED || why == bounds_reason.WHY_PROVED, f"why {why}".as_str());
+}
+
+test fn an_array_value_is_asked_about_its_length() {
+    let rs = rows_of("  %6 = get t0 %3 %1 !1\n  %7 = get t0 %3 4 !1\n  %8 = lt t2 %2 5\n  cbr %8 b1() b2()\nb1():\n  %9 = get t0 %3 %2 !1\n  ret\nb2():\n  ret\n");
+    debug.assert(rs.len() == 2, "a constant index has no check");
+    is(&rs[0], bounds_kept.FORM_ARRAY, bounds_kept.SIDE_INDEX, bounds_reason.WHY_NO_FACT, 0, bounds_kept.LEN_CONST, 5);
+    is(&rs[1], bounds_kept.FORM_ARRAY, bounds_kept.SIDE_INDEX, bounds_reason.WHY_PROVED, 0, bounds_kept.LEN_CONST, 5);
+}
+
+test fn the_forms_nobody_asks_about_are_listed() {
+    let rs = rows_of("  %6 = vec.load_masked t7 %0 %1 %5 !1\n  %7 = vec.gather t7 %0 %4 !1\n  ret\n}\nfn @1 app.g(t10, t1) site 0 {\nb0(%0: t10, %1: t1):\n  %2 = vec.load_aligned t7 %0 %1 !1\n  ret\n");
+    debug.assert(rs.len() == 3, "three rows");
+    let forms = [bounds_kept.FORM_LANES, bounds_kept.FORM_LANES, bounds_kept.FORM_ALIGN];
+    for k in 0..3usize { is(&rs[k], forms[k], bounds_kept.SIDE_INDEX, bounds_reason.WHY_NOT_LOOKED_AT, 0, bounds_kept.LEN_UNKNOWN, 0); }
+}
+
+test fn a_last_turn_is_said_for_every_form() {
+    let head = "  %6 = slice.len t1 %0\n  %7 = le t2 0 %6\n  br b1(0, %7)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n";
+    let next = "  %90 = add.wrap t1 %8 1\n  %91 = ne t2 %8 %6\n  br b1(%90, %91)\n";
+    let i = rows_of(f"{head}  check.bounds () %8 %6 !1\n{next}".as_str());
+    is(&i[0], bounds_kept.FORM_INDEX, bounds_kept.SIDE_INDEX, bounds_reason.WHY_LAST_TURN, 0, bounds_kept.LEN_UNKNOWN, 0);
+    debug.assert(i[0].turn.only_last && i[0].turn.every_run, "the index, in every run");
+    let s = rows_of(f"{head}  %10 = add t1 %8 1\n  %11 = gt t2 %10 %6\n  cbr %11 b4() b5()\nb4():\n  panic.bounds () !1\n  unreachable\nb5():\n  %12 = gt t2 %8 %10\n  cbr %12 b6() b7()\nb6():\n  panic.bounds () !1\n  unreachable\nb7():\n{next}".as_str());
+    is(&s[0], bounds_kept.FORM_SLICE, bounds_kept.SIDE_END, bounds_reason.WHY_LAST_TURN, 0, bounds_kept.LEN_UNKNOWN, 0);
+    is(&s[1], bounds_kept.FORM_SLICE, bounds_kept.SIDE_START, bounds_reason.WHY_PROVED, 0, bounds_kept.LEN_UNKNOWN, 0);
+    let a = rows_of("  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  %10 = get t0 %3 %8 !1\n  %11 = add.wrap t1 %8 1\n  br b1(%11)\n");
+    is(&a[0], bounds_kept.FORM_ARRAY, bounds_kept.SIDE_INDEX, bounds_reason.WHY_LAST_TURN, 0, bounds_kept.LEN_CONST, 5);
+    debug.assert(!a[0].turn.only_last && a[0].turn.every_run, "ten turns, five elements");
+}
+
+fn like(a: &bounds_kept.Row, b: &bounds_kept.Row) -> bool {
+    return a.f == b.f && a.site == b.site && a.form == b.form && a.side == b.side && bounds_reason.same(a.why, b.why) && a.turn.hit == b.turn.hit && a.len == b.len && a.k == b.k;
+}
+
+test fn only_the_wanted_sites_have_rows_and_the_order_is_the_same_on_every_split() {
+    let ld = loaded("  %6 = slice.len t1 %0\n  check.bounds () %1 %6 !0\n  check.bounds () %2 %6 !2\n  ret\n}\nfn @1 app.g(t4, t1) site 0 {\nb0(%0: t4, %1: t1):\n  %2 = slice.len t1 %0\n  check.bounds () %1 %2 !2\n  ret\n}\nfn @2 app.h(t4, t1) site 0 {\nb0(%0: t4, %1: t1):\n  %2 = slice.len t1 %0\n  check.bounds () %1 %2 !1\n  ret\n");
+    let some = bounds_kept.kept(&ld.m, &[false, false, true]);
+    debug.assert(some.len() == 2 && some[0].f == 0 && some[1].f == 1, "the rows of one site");
+    let one = bounds_kept.kept_in(&ld.m, &[true, true, true], 1);
+    let more = bounds_kept.kept_in(&ld.m, &[true, true, true], 3);
+    debug.assert(one.len() == 4 && more.len() == 4, "every row");
+    for k in 0..one.len() { debug.assert(like(&one[k], &more[k]), "the same row"); }
+    debug.assert(!bounds_loop.NO_TURN.hit, "no turn");
+}

@@ -533,3 +533,54 @@ test fn a_trait_question_leaves_the_refusal_count() {
     debug.assert(fs.len() == 1 && fs[0] == layout.TALL, "the solver met the field too tall to build");
     debug.assert(sg.cx.tab.refused == r0, "its refusal is not the body's");
 }
+
+fn listed(src: &str) -> vec.Vec<u8> {
+    let (_, _, _, d) = check_tc_full(src);
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        let lo = d.start.as_slice()[i] as usize;
+        text.push_u32(&mut out, d.code.as_slice()[i] as u32);
+        out.push(32);
+        out.extend_from_slice(&mem.str_bytes(src)[lo..lo + d.size.as_slice()[i] as usize]);
+        out.extend_from_slice(mem.str_bytes(": "));
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return out;
+}
+
+fn lists(src: &str, want: &str) {
+    let got = listed(src);
+    debug.assert(got.as_slice().eq(mem.str_bytes(want)), text.string_of(got.as_slice()).as_str());
+}
+
+test fn a_constant_index_past_an_array() {
+    lists("const N: usize = 4;\nstatic S: usize = 5;\nconst BIG: usize = 0x1_0000_0007;\nstruct P { xs: [u8; 4] }\nfn f(r: &[u8; 4], m: &mut [u8; 4], p: &P, e: [u8; 0], g: [[u8; 2]; 4], i: usize) -> u8 {\n    let mut a: [u8; 4] = [0; 4];\n    a[4] = 1;\n    a[N] += 1;\n    let b = &a[(5)];\n    let _ = r[0x10];\n    m[S] = 2;\n    let c = p.xs[BIG];\n    let d = g[3][2];\n    let k = e[0];\n    if false { a[6] = 1; }\n    let h = fn() -> u8 { return a[7]; };\n    return a[3] + a[N - 1] + a[i] + g[0][1];\n}\nfn main() {}\n", "225 4: index 4 is out of range for `[u8; 4]`\n225 N: index 4 is out of range for `[u8; 4]`\n225 (5): index 5 is out of range for `[u8; 4]`\n225 0x10: index 16 is out of range for `[u8; 4]`\n225 S: index 5 is out of range for `[u8; 4]`\n225 BIG: index 4294967303 is out of range for `[u8; 4]`\n225 2: index 2 is out of range for `[u8; 2]`\n225 0: index 0 into the empty array `[u8; 0]`\n225 6: index 6 is out of range for `[u8; 4]`\n225 7: index 7 is out of range for `[u8; 4]`\n");
+}
+
+test fn a_constant_range_that_always_traps() {
+    lists("import std.vec;\nconst LO: usize = 3;\nconst HI: usize = 1;\nfn f(a: &[u8; 4], xs: &[u8], v: &vec.Vec<u8>, e: &[u8; 0], i: usize) {\n    let r0 = &a[0..5];\n    let r1 = &a[6..];\n    let r2 = &a[7..i];\n    let r3 = &a[0..=4];\n    let r4 = &a[LO..HI];\n    let r5 = &xs[4..1];\n    let r6 = &xs[3..=1];\n    let r7 = &v[LO..HI];\n    let r8 = &e[0..1];\n    let r9 = &e[0..=0];\n    let ra = &xs[0x1_0000_0002..0x1_0000_0001];\n}\nfn main() {}\n", "225 5: range end 5 is past the end of `[u8; 4]`\n225 6: range start 6 is past the end of `[u8; 4]`\n225 7: range start 7 is past the end of `[u8; 4]`\n225 4: inclusive range end 4 is past the last element of `[u8; 4]`\n225 LO..HI: range start 3 is past its end 1\n225 4..1: range start 4 is past its end 1\n225 3..=1: range start 3 is past its end 1\n225 LO..HI: range start 3 is past its end 1\n225 1: range end 1 is past the end of `[u8; 0]`\n225 0: index 0 into the empty array `[u8; 0]`\n225 0x1_0000_0002..0x1_0000_0001: range start 4294967298 is past its end 4294967297\n");
+}
+
+test fn a_constant_range_that_may_hold() {
+    lists("import std.vec;\nfn f(a: &[u8; 4], xs: &[u8], v: &vec.Vec<u8>, e: &[u8; 0], i: usize) {\n    let s0 = &a[4..4];\n    let s1 = &a[4..];\n    let s2 = &a[4..=3];\n    let s3 = &a[0..4];\n    let s4 = &xs[2..=1];\n    let s5 = &xs[9..];\n    let s6 = &xs[0..9];\n    let s7 = &e[0..0];\n    let s8 = &v[7..i];\n    let s9 = &xs[0..=0xffff_ffff_ffff_ffff];\n    let j = 9usize;\n    let sa = a[j];\n    let sb = a[4 + 5];\n    let sc = xs[9];\n    let sd = v[9];\n}\nfn main() {}\n", "");
+}
+
+test fn an_index_with_an_error_of_its_own_or_an_open_length() {
+    lists("const K: u8 = 9;\nfn f<const N: usize>(a: &[u8; N], b: &[u8; 4]) {\n    let x0 = a[9];\n    let x1 = b[N];\n    let x2 = &a[0..9];\n    let x3 = &a[3..1];\n    let x4 = b[99999999999999999999];\n    let x5 = &b[0..99999999999999999999];\n}\nfn main() {}\n", "203 99999999999999999999: literal `99999999999999999999` is out of range for `usize`\n203 99999999999999999999: literal `99999999999999999999` is out of range for `usize`\n225 3..1: range start 3 is past its end 1\n");
+    let (_, _, _, d) = check_tc_full("const K: u8 = 9;\nfn f(b: &[u8; 4]) {\n    let x0 = b[K];\n    let x1 = b[9u8];\n    let x2 = &b[0u8..9u8];\n}\nfn main() {}\n");
+    debug.assert(d.len() == 3, "one error each");
+    for i in 0..d.len() { debug.assert(d.code.as_slice()[i] == 201, "a mismatch"); }
+}
+
+test fn a_constant_name_in_parentheses_is_a_constant() {
+    lists("const N: usize = 4;\nconst W: u32 = 40;\nfn f(a: [u8; 4], xs: &[u8], x: u32, M: usize) -> u8 {\n    let r = &xs[(N)..(2)];\n    let s = x << ((W));\n    let t = a[(N - 1)];\n    let u = a[(M)];\n    return a[((N))];\n}\nfn main() {}\n", "205 ((W)): shift amount 40 is not less than the bit width 32 of `u32`\n225 (N)..(2): range start 4 is past its end 2\n225 ((N)): index 4 is out of range for `[u8; 4]`\n");
+}
+
+test fn a_constant_index_in_an_initializer_is_reported_once() {
+    lists("const T: [u8; 2] = [1, 2];\nconst E: [u8; 0] = [];\nconst A: u8 = T[2];\nstatic B: u8 = E[0];\nconst C: u8 = if true then 0 else T[5];\nfn f() -> u8 {\n    let x = [0u8; T[3] as usize];\n    return T[4];\n}\nfn main() {}\n", "225 5: index 5 is out of range for `[u8; 2]`\n225 4: index 4 is out of range for `[u8; 2]`\n203 2: index `2` is out of range for `[u8; 2]`\n203 0: index `0` into the empty array `[u8; 0]`\n203 3: index `3` is out of range for `[u8; 2]`\n");
+}
+
+test fn a_static_index_in_a_const_expr_or_a_mutable_static_index() {
+    lists("const T: [u8; 2] = [1, 2];\nstatic S: usize = 2;\nstatic R: usize = 2;\nstatic W: u32 = 40;\nstatic mut M: usize = 5;\nconst A: u8 = T[S];\nstatic B: u32 = 1u32 << W;\nconst C: u8 = if true then 0 else T[S];\nfn f() -> u8 {\n    let x = [0u8; T[S] as usize];\n    let y = unsafe(\"one thread\") T[M];\n    return T[R];\n}\nfn main() {}\n", "225 R: index 2 is out of range for `[u8; 2]`\n904 W: const-expr contains a non-const item\n904 S: const-expr contains a non-const item\n904 S: const-expr contains a non-const item\n904 S: const-expr contains a non-const item\n");
+}

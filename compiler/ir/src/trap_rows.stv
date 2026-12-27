@@ -1,0 +1,398 @@
+import bfacts;
+import bounds_kept;
+import bounds_loop;
+import bounds_reason;
+import bprove;
+import bsummary;
+import generated.ir_text_terminals as ops;
+import known;
+import model;
+import prims.col;
+import prims.ragged;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+import trap_arith;
+import traps;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub const KIND_POISONED: u8 = 10;
+pub const KIND_FOREIGN: u8 = 11;
+pub const KIND_OTHER: u8 = 12;
+pub const KINDS: usize = 13;
+
+pub const FORM_ADD: u8 = 6;
+pub const FORM_SUB: u8 = 7;
+pub const FORM_MUL: u8 = 8;
+pub const FORM_NEG: u8 = 9;
+pub const FORM_SHL: u8 = 10;
+pub const FORM_SHR: u8 = 11;
+pub const FORM_DIV: u8 = 12;
+pub const FORM_REM: u8 = 13;
+pub const FORM_CLAMP: u8 = 14;
+pub const FORM_ENSURES: u8 = 15;
+pub const FORM_REQUIRES: u8 = 16;
+pub const FORM_TRAP: u8 = 17;
+pub const FORMS: usize = 18;
+
+pub const WHY_STATED: u8 = 17;
+pub const WHY_UNPROVEN: u8 = 18;
+pub const WHY_UNCLASSED: u8 = 19;
+pub const WHYS: usize = 20;
+
+pub const HOW_OWN: u8 = 0;
+pub const HOW_ENTRY: u8 = 1;
+pub const HOW_CALLER: u8 = 2;
+
+const ROLE_NONE: u8 = 0;
+const ROLE_TRAP: u8 = 1;
+const ROLE_ABORT: u8 = 2;
+const ROLE_SITE: u8 = 3;
+
+struct Label {
+    q: u32,
+    op: u16,
+    kind: u8,
+    row: bounds_kept.Row,
+}
+
+impl Copy for Label {}
+
+pub struct Labels {
+    lo: vec.Vec<u32>,
+    rows: vec.Vec<Label>,
+}
+
+impl Labels {
+    pub fn same(&self, o: &Labels) -> bool {
+        if !self.lo.as_slice().eq(o.lo.as_slice()) || self.rows.len() != o.rows.len() { return false; }
+        for k in 0..self.rows.len() {
+            let (a, b) = (self.rows[k], o.rows[k]);
+            if a.q != b.q || a.op != b.op || a.kind != b.kind || a.row.f != b.row.f || a.row.site != b.row.site || !bounds_reason.same(a.row.why, b.row.why) { return false; }
+        }
+        return true;
+    }
+}
+
+pub struct Call {
+    pub f: u32,
+    pub site: u32,
+    pub to: u32,
+    pub proved: bool,
+}
+
+impl Copy for Call {}
+
+pub struct Rows {
+    pub base: vec.Vec<bounds_kept.Row>,
+    pub kind: vec.Vec<u8>,
+    pub how: vec.Vec<u8>,
+    pub ty: vec.Vec<u32>,
+    pub calls: vec.Vec<Call>,
+    pub stray: u32,
+    pub silent: u32,
+}
+
+pub fn form_of(op: u16) -> u8 {
+    let form = bounds_kept.form_of(op);
+    if form != 255 { return form; }
+    return match op {
+        ops.IR_T_KW_ADD => FORM_ADD,
+        ops.IR_T_KW_SUB => FORM_SUB,
+        ops.IR_T_KW_MUL => FORM_MUL,
+        ops.IR_T_KW_NEG => FORM_NEG,
+        ops.IR_T_KW_SHL | ops.IR_T_VEC_DOT_SHL => FORM_SHL,
+        ops.IR_T_KW_SHR | ops.IR_T_VEC_DOT_SHR => FORM_SHR,
+        ops.IR_T_KW_DIV | ops.IR_T_VEC_DOT_DIV_LANES | ops.IR_T_VEC_DOT_DIV_CONST => FORM_DIV,
+        ops.IR_T_KW_REM => FORM_REM,
+        ops.IR_T_PANIC_DOT_ASSERT => FORM_CLAMP,
+        _ => FORM_TRAP,
+    };
+}
+
+fn contract_form(m: &model.Module, r: usize, ids: known.PanicIds) -> u8 {
+    let g = m.opnd_id[m.ins_opnd_lo[r] as usize] as usize;
+    return if known.is_requires_failed(ids, m.fn_known[g]) then FORM_REQUIRES else FORM_ENSURES;
+}
+
+fn const_at(m: &model.Module, clo: usize, r: usize, k: u32) -> (bool, u64) {
+    if k >= m.ins_opnd_n[r] { return (false, 0); }
+    let o = (m.ins_opnd_lo[r] + k) as usize;
+    if m.opnd_kind[o] != model.O_CONST { return (false, 0); }
+    let c = clo + m.opnd_id[o] as usize;
+    if m.const_kind[c] != model.C_INT { return (false, 0); }
+    return m.wide.as_u64(m.const_bits[c] as% u32);
+}
+
+fn site_of(m: &model.Module, clo: usize, r: usize, form: u8) -> u32 {
+    if form == FORM_ENSURES {
+        let (ok, s) = const_at(m, clo, r, 1);
+        if ok && s < m.site_line.len() as u64 { return s as% u32; }
+    }
+    return m.ins_site[r];
+}
+
+fn blank(f: u32, site: u32, form: u8, why: u8) -> bounds_kept.Row {
+    return bounds_kept.Row.{ f: f, site: site, form: form, side: bounds_kept.SIDE_INDEX, why: bounds_reason.only(why), turn: bounds_loop.NO_TURN, len: bounds_kept.LEN_UNKNOWN, k: 0 };
+}
+
+fn bounds_label(a: &bounds_kept.Ask, q: u32, r: usize, form: u8) -> bounds_kept.Row {
+    if form == bounds_kept.FORM_INDEX { return bounds_kept.index_row(a, q, false); }
+    if form == bounds_kept.FORM_SLICE { return bounds_kept.panic_row(a, q); }
+    let ol = a.m.ins_opnd_lo[r] as usize;
+    if form == bounds_kept.FORM_ARRAY && a.m.ins_opnd_n[r] > 1 && a.m.opnd_kind[ol] == model.O_VALUE {
+        return bounds_kept.array_row(a, q, a.m.val_ty[a.bm.vlo + a.m.opnd_id[ol] as usize]);
+    }
+    return blank(a.bm.f as% u32, a.m.ins_site[r], form, bounds_reason.WHY_NOT_LOOKED_AT);
+}
+
+fn label(a: &bounds_kept.Ask, back: &trap_arith.Back, q: u32, kind: u8, ids: known.PanicIds) -> bounds_kept.Row {
+    let r = a.bm.inst_row[q as usize] as usize;
+    let op = a.m.ins_op[r];
+    let form = if op == ops.IR_T_KW_CALL then contract_form(a.m, r, ids) else form_of(op);
+    let mut o = blank(a.bm.f as% u32, site_of(a.m, a.bm.clo, r, form), form, WHY_UNPROVEN);
+    if !a.g.reach[a.bm.block_of[q as usize] as usize] {
+        o.why = bounds_reason.only(bounds_reason.WHY_UNREACHED);
+    } else if form < FORM_ADD {
+        return bounds_label(a, q, r, form);
+    } else if form == FORM_CLAMP {
+        o.why = trap_arith.assert_reason(a, back, q);
+    } else if form == FORM_TRAP {
+        o.why = bounds_reason.only(bounds_reason.WHY_NOT_LOOKED_AT);
+    } else if form < FORM_CLAMP {
+        o.why = trap_arith.reason(a, back, q, kind);
+    }
+    return o;
+}
+
+fn any_trap(m: &model.Module, f: usize, ids: known.PanicIds) -> bool {
+    if !m.has_body(f) { return false; }
+    let vlo = m.fn_val_lo[f] as usize;
+    let clo = m.fn_const_lo[f] as usize;
+    let blo = m.fn_blk_lo[f] as usize;
+    for b in blo..blo + m.fn_blk_n[f] as usize {
+        let lo = m.blk_ins_lo[b] as usize;
+        for r in lo..lo + m.blk_ins_n[b] as usize {
+            if traps.trap_in_fn(m, vlo, clo, r, ids.req_fail, ids.ens_fail).0 { return true; }
+        }
+    }
+    return false;
+}
+
+fn label_fn(m: &model.Module, f: usize, cl: &witness.Claims, ids: known.PanicIds, ca: &mut bfacts.Cache, bo: &mut bfacts.Body, out: &mut vec.Vec<Label>) {
+    if !any_trap(m, f, ids) { return; }
+    bo.set(m, f);
+    let fg = bfacts.facts(m, &bo.bm, &bo.g, cl, ca).into_graph();
+    let back = trap_arith.back_of(&fg);
+    let a = bounds_kept.Ask.{ m: m, bm: &bo.bm, g: &bo.g, fg: &fg };
+    for q in 0..bo.bm.ni {
+        let r = bo.bm.inst_row[q] as usize;
+        let (yes, told) = traps.trap_in_fn(m, bo.bm.vlo, bo.bm.clo, r, ids.req_fail, ids.ens_fail);
+        if !yes { continue; }
+        let set = trap_arith.kinds(m, bo.bm.clo, r, told);
+        for k in 0..KINDS {
+            let kind = k as% u8;
+            if set & trap_arith.bit(kind) == 0 { continue; }
+            out.push(Label.{ q: q as% u32, op: m.ins_op[r], kind: kind, row: label(&a, &back, q as% u32, kind, ids) });
+        }
+    }
+}
+
+struct Run {
+    lo: usize,
+    hi: usize,
+    n: vec.Vec<u32>,
+    out: vec.Vec<Label>,
+}
+
+pub fn before(m: &model.Module) -> Labels {
+    return before_in(m, m.run_count());
+}
+
+pub fn before_in(m: &model.Module, runs_n: usize) -> Labels {
+    let ids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, ids.req_fail, ids.ens_fail);
+    let cuts = m.fn_runs(runs_n);
+    let mut runs = vec.Vec::<Run>.with_capacity(cuts.len());
+    for k in 0..cuts.len() - 1 { runs.push(Run.{ lo: cuts[k], hi: cuts[k + 1], n: vec.Vec::<u32>.new(), out: vec.Vec::<Label>.new() }); }
+    let clr = &cl;
+    thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut Run) {
+        let mut ca = bfacts.cache_new();
+        let mut bo = bfacts.Body.new();
+        for f in r.lo..r.hi {
+            label_fn(m, f, clr, ids, &mut ca, &mut bo, &mut r.out);
+            r.n.push(r.out.len() as% u32);
+        }
+    });
+    let mut o = Labels.{ lo: vec.Vec::<u32>.new(), rows: vec.Vec::<Label>.new() };
+    o.lo.push(0);
+    for k in 0..runs.len() {
+        let base = o.rows.len() as% u32;
+        for n in runs[k].n.as_slice() { o.lo.push(base + *n); }
+        o.rows.extend_from_slice(runs[k].out.as_slice());
+    }
+    return o;
+}
+
+fn role_of(path: &[u8]) -> u8 {
+    let head = mem.str_bytes("runtime.panic.");
+    if path.len() <= head.len() || !path[0..head.len()].eq(head) { return ROLE_NONE; }
+    let name = &path[head.len()..path.len()];
+    if name.eq(mem.str_bytes("abort")) { return ROLE_ABORT; }
+    if name.eq(mem.str_bytes("user_site")) || name.eq(mem.str_bytes("set_user_site")) { return ROLE_SITE; }
+    let traps_by = name.eq(mem.str_bytes("trap")) || name.eq(mem.str_bytes("trap_msg")) || name.eq(mem.str_bytes("trap_err")) || name.eq(mem.str_bytes("trap_err_msg"));
+    return if traps_by then ROLE_TRAP else ROLE_NONE;
+}
+
+pub view struct Removed {
+    pub proved: &[bprove.Proved],
+    pub quiet: &ragged.Ragged<u32>,
+    pub clone_of: &[u32],
+}
+
+struct Joiner {
+    next: usize,
+    end: usize,
+    lost: bool,
+}
+
+impl Joiner {
+    fn skip(&mut self, ls: &Labels, gone: &[bool]) {
+        while self.next < self.end {
+            let l = &ls.rows[self.next];
+            if (l.op != ops.IR_T_CHECK_DOT_BOUNDS && l.op != ops.IR_T_KW_CALL) || !gone[l.q as usize] { break; }
+            self.next = self.next + 1;
+        }
+    }
+}
+
+fn join(m: &model.Module, ls: &Labels, gone: &[bool], j: &mut Joiner, f: usize, clo: usize, r: usize, told: u8, how: u8, ids: known.PanicIds, out: &mut Rows) {
+    j.skip(ls, gone);
+    let op = m.ins_op[r];
+    if !j.lost && (j.next == j.end || ls.rows[j.next].op != op) { j.lost = true; }
+    if j.lost {
+        let form = if op == ops.IR_T_KW_CALL then contract_form(m, r, ids) else form_of(op);
+        let set = trap_arith.kinds(m, clo, r, told);
+        for k in 0..KINDS {
+            if set & trap_arith.bit(k as% u8) == 0 { continue; }
+            out.push(blank(f as% u32, site_of(m, clo, r, form), form, WHY_UNCLASSED), k as% u8, how, m.ins_ty[r]);
+        }
+        return;
+    }
+    let q = ls.rows[j.next].q;
+    while j.next < j.end && ls.rows[j.next].q == q {
+        let l = &ls.rows[j.next];
+        out.push(l.row, l.kind, how, m.ins_ty[r]);
+        j.next = j.next + 1;
+    }
+}
+
+impl Rows {
+    pub fn new() -> Rows {
+        return Rows.{ base: vec.Vec::<bounds_kept.Row>.new(), kind: vec.Vec::<u8>.new(), how: vec.Vec::<u8>.new(), ty: vec.Vec::<u32>.new(), calls: vec.Vec::<Call>.new(), stray: 0, silent: 0 };
+    }
+
+    fn push(&mut self, row: bounds_kept.Row, kind: u8, how: u8, ty: u32) {
+        self.base.push(row);
+        self.kind.push(kind);
+        self.how.push(how);
+        self.ty.push(ty);
+    }
+
+    fn read_call(&mut self, m: &model.Module, f: usize, clo: usize, r: usize, roles: &[u8], clone_of: &[u32]) {
+        let ol = m.ins_opnd_lo[r] as usize;
+        let site = m.ins_site[r];
+        if m.ins_op[r] == ops.IR_T_CALL_DOT_IND || m.opnd_kind[ol] != model.O_FUNC {
+            self.calls.push(Call.{ f: f as% u32, site: site, to: NONE, proved: false });
+            return;
+        }
+        let g = m.opnd_id[ol] as usize;
+        let first = m.fns() - clone_of.len();
+        let role = roles[g];
+        if role == ROLE_SITE { return; }
+        if role == ROLE_NONE {
+            self.calls.push(Call.{ f: f as% u32, site: site, to: if g < first then g as% u32 else clone_of[g - first], proved: g >= first });
+            return;
+        }
+        if role == ROLE_ABORT {
+            self.push(blank(f as% u32, site, FORM_TRAP, bounds_reason.WHY_NOT_LOOKED_AT), traps.PK_ASSERT, HOW_OWN, NONE);
+            return;
+        }
+        let (ok, k) = const_at(m, clo, r, 1);
+        let fixed = const_at(m, clo, r, 2).0;
+        let kind = if ok && k <= KIND_POISONED as u64 then k as% u8 else KIND_OTHER;
+        self.push(blank(f as% u32, site, FORM_TRAP, bounds_reason.WHY_NOT_LOOKED_AT), kind, if fixed then HOW_OWN else HOW_CALLER, NONE);
+    }
+}
+
+pub fn quiets(m: &model.Module, removal: &witness.Removal, fns: usize) -> ragged.Ragged<u32> {
+    let ids = known.panic_ids(&known.Table.new());
+    let mut at = col.filled(fns, NONE);
+    for k in 0..removal.entry_fn.len() {
+        let f = removal.entry_fn[k] as usize;
+        if f < fns { at[f] = k as% u32; }
+    }
+    let mut out = ragged.Ragged::<u32>.new();
+    for f in 0..fns {
+        let mut xs = traps.requires_checks(m, f, ids.req_fail);
+        if at[f] != NONE { xs.extend_from_slice(removal.entry_quiet.row(at[f] as usize)); }
+        out.push_row(xs.as_slice());
+    }
+    return out;
+}
+
+fn marks(n: usize, xs: &[u32]) -> vec.Vec<bool> {
+    let mut o = col.filled(n, false);
+    for x in xs { if (*x as usize) < n { o[*x as usize] = true; } }
+    return o;
+}
+
+fn body_size(m: &model.Module, f: usize) -> usize {
+    let blo = m.fn_blk_lo[f] as usize;
+    let mut n: usize = 0;
+    for b in blo..blo + m.fn_blk_n[f] as usize { n = n + m.blk_ins_n[b] as usize; }
+    return n;
+}
+
+pub fn after(m: &model.Module, ls: &Labels, rem: &Removed) -> Rows {
+    let ids = known.panic_ids(&known.Table.new());
+    let mut roles = vec.Vec::<u8>.with_capacity(m.fns());
+    for g in 0..m.fns() { roles.push(role_of(m.fn_path.row(g))); }
+    let mut out = Rows.new();
+    let mut proved_of = col.filled(m.fns(), NONE);
+    for k in 0..rem.proved.len() { proved_of[rem.proved[k].w.func as usize] = k as% u32; }
+    for f in 0..m.fns() - rem.clone_of.len() {
+        if !m.has_body(f) { continue; }
+        let vlo = m.fn_val_lo[f] as usize;
+        let clo = m.fn_const_lo[f] as usize;
+        let blo = m.fn_blk_lo[f] as usize;
+        let size = body_size(m, f);
+        let quiet = marks(size, rem.quiet.row(f));
+        let (first, end) = (ls.lo[f] as usize, ls.lo[f + 1] as usize);
+        let asked = if first < end then ls.rows[end - 1].q as usize + 1 else 0;
+        let gone = if proved_of[f] == NONE then col.filled(asked, false) else marks(asked, rem.proved[proved_of[f] as usize].w.rm_inst.as_slice());
+        let mut j = Joiner.{ next: first, end: end, lost: false };
+        let mut q: u32 = 0;
+        for b in blo..blo + m.fn_blk_n[f] as usize {
+            let lo = m.blk_ins_lo[b] as usize;
+            for r in lo..lo + m.blk_ins_n[b] as usize {
+                let (yes, told) = traps.trap_in_fn(m, vlo, clo, r, ids.req_fail, ids.ens_fail);
+                if yes {
+                    let how = if quiet[q as usize] then HOW_ENTRY else HOW_OWN;
+                    let was = out.base.len();
+                    join(m, ls, gone.as_slice(), &mut j, f, clo, r, told, how, ids, &mut out);
+                    if out.base.len() == was { out.silent = out.silent + 1; }
+                } else if m.ins_op[r] == ops.IR_T_KW_CALL || m.ins_op[r] == ops.IR_T_CALL_DOT_IND {
+                    out.read_call(m, f, clo, r, roles.as_slice(), rem.clone_of);
+                }
+                q = q + 1;
+            }
+        }
+        j.skip(ls, gone.as_slice());
+        if !j.lost && j.next < j.end { out.stray = out.stray + 1; }
+    }
+    return out;
+}

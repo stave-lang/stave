@@ -1,0 +1,204 @@
+import arith;
+import bfacts;
+import bfacts_fold;
+import bounds_loop;
+import bounds_reason;
+import bsummary;
+import bytes;
+import generated.ir_text_terminals as ops;
+import known;
+import load;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 8\ntype t1 int u size\ntype t2 bool\ntype t3 slice t0\ntype t4 ref t3\ntype t5 ref t0\ntype t6 ptr const t0\ntype t7 tuple t6 t1\ntype t8 ref t7\ntype t9 ref mut t7\ntype t10 ref t1\ntype t11 ref mut t1\ntype t12 tuple t7 t7\ntype t13 ref mut t12\nfn @0 app.f(t4, t1, t9, t13, t2, t4) {\nb0(%0: t4, %1: t1, %2: t9, %3: t13, %4: t2, %5: t4):\n";
+const TAIL: &str = "}\nfn @1 app.len(t8) -> t1 {\nb0(%0: t8):\n  %1 = addr.field t10 %0 1\n  %2 = load t1 %1\n  ret %2\n}\nfn @2 app.push(t9) {\nb0(%0: t9):\n  ret\n}\nfn @3 app.exit() {\nb0():\n  unreachable\n}\n";
+
+const INCL: &str = "  %6 = slice.len t1 %0\n  %7 = le t2 0 %6\n  br b1(0, %7)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n";
+const NEXT: &str = "  %90 = add.wrap t1 %8 1\n  %91 = ne t2 %8 %6\n  br b1(%90, %91)\n";
+const BELOW: &str = "  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n";
+const UP: &str = "  %90 = add.wrap t1 %8 1\n  br b1(%90)\n";
+const AT_I: &str = "  %10 = slice.len t1 %0\n  check.bounds () %8 %10\n";
+const AT_NEXT: &str = "  %11 = add t1 %8 1\n  %12 = slice.len t1 %0\n  check.bounds () %11 %12\n";
+const MUT_VEC: &str = "  %6 = cast t8 %2\n  %7 = call t1 @1 %6\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n";
+const VEC_NEXT: &str = "  %90 = add.wrap t1 %8 1\n  %91 = ne t2 %8 %7\n  br b1(%90, %91)\n";
+const AT_VEC: &str = "  %70 = addr.field t11 %2 1\n  %71 = load t1 %70\n  check.bounds () %8 %71\n";
+
+fn said(t: bounds_loop.Turn) -> &str {
+    if !t.hit { return if t.only_last || t.every_run then "?" else ""; }
+    if t.only_last { return if t.every_run then "last every" else "last"; }
+    return if t.every_run then "from every" else "from";
+}
+
+fn asked(parts: &[&str], cut: bool) -> bounds_loop.Turn {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    for k in 0..parts.len() { bytes.push_str(&mut src, parts[k]); }
+    bytes.push_str(&mut src, TAIL);
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    let m = &ld.m;
+    let ids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, ids.req_fail, ids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
+    bo.set(m, 0);
+    let fg = bfacts.facts(m, &bo.bm, &bo.g, &cl, &mut ca).into_graph();
+    let want = if cut then ops.IR_T_KW_GT else ops.IR_T_CHECK_DOT_BOUNDS;
+    let mut last = idx.NONE;
+    for q in 0..bo.bm.ni {
+        if m.ins_op[bo.bm.inst_row[q] as usize] == want { last = q as% u32; }
+    }
+    let (ok, i, n) = bounds_reason.check_terms(m, &bo.bm, last);
+    debug.assert(ok, "its terms fold");
+    let blk = bo.bm.block_of[last as usize];
+    let (_, over) = bfacts_fold.term_plus(n, arith.I128_ONE);
+    return if cut then bounds_loop.last_turn(m, &bo.bm, &bo.g, &fg, blk, idx.NONE, i, over) else bounds_loop.last_turn(m, &bo.bm, &bo.g, &fg, blk, last, i, n);
+}
+
+fn is(parts: &[&str], want: &str) {
+    let got = said(asked(parts, false));
+    debug.assert(got.eq(want), f"{got}".as_str());
+}
+
+test fn an_inclusive_loop_over_the_length_fails_in_its_last_turn() {
+    is(&[INCL, AT_I, NEXT], "last every");
+    is(&["  %6 = slice.len t1 %0\n  %7 = le t2 %1 %6\n  br b1(%4, %7, %1)\nb1(%50: t2, %9: t2, %8: t1):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_I, "  %90 = add.wrap t1 %8 1\n  %91 = ne t2 %6 %8\n  br b1(%9, %91, %90)\n"], "last every");
+    is(&[INCL, AT_NEXT, NEXT], "from every");
+    is(&[INCL, "  %11 = sub t1 %8 1\n  %12 = slice.len t1 %0\n  check.bounds () %11 %12\n", NEXT], "");
+}
+
+test fn the_end_of_a_loop_is_read_from_its_head() {
+    is(&[BELOW, AT_NEXT, UP], "last every");
+    is(&[BELOW, AT_I, UP], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = gt t2 %6 %8\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, "  %90 = add t1 %8 1\n  br b1(%90)\n"], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(%1)\nb1(%8: t1):\n  %9 = le t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_I, "  %90 = add t1 %8 1\n  br b1(%90)\n"], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = ge t2 %6 %8\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_I, "  %90 = add t1 1 %8\n  br b1(%90)\n"], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 2\n  %9 = le t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %11 = add t1 %8 2\n  check.bounds () %11 %6\n", UP], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 2\n  %9 = le t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, UP], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 2\n  %9 = lt t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %11 = add t1 %8 3\n  check.bounds () %11 %6\n", UP], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = gt t2 %8 %6\n  %9 = not t2 %51\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_I, UP], "last every");
+}
+
+test fn a_loop_that_ends_at_a_value_must_start_below_it() {
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = ne t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, UP], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = ne t2 %6 %8\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, UP], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = ne t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_I, UP], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(%1)\nb1(%8: t1):\n  %9 = ne t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, UP], "last");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 2\n  %9 = ne t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %11 = add t1 %8 3\n  check.bounds () %11 %6\n", UP], "last");
+    is(&["  %6 = slice.len t1 %0\n  %50 = le t2 %1 %6\n  cbr %50 b4() b3()\nb4():\n  br b1(%1)\nb1(%8: t1):\n  %9 = ne t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, UP], "last every");
+}
+
+test fn a_vector_check_is_asked_against_the_whole_length() {
+    is(&[BELOW, "  %10 = sub.sat t1 %6 3\n  check.bounds () %8 %10\n", UP], "from every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 4\n  %9 = le t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %10 = sub.sat t1 %6 4\n  check.bounds () %8 %10\n", UP], "last every");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %51 = add t1 %8 4\n  %9 = le t2 %51 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %10 = sub.sat t1 %6 3\n  check.bounds () %8 %10\n", UP], "");
+}
+
+test fn constant_ends_and_lengths() {
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  check.bounds () %8 5\n", UP], "from every");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = le t2 %8 5\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  check.bounds () %8 5\n", UP], "last every");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 5\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  check.bounds () %8 5\n", UP], "");
+    is(&["  %7 = le t2 0 5\n  br b1(0, %7)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  check.bounds () %8 5\n  %90 = add.wrap t1 %8 1\n  %91 = ne t2 %8 5\n  br b1(%90, %91)\n"], "last every");
+}
+
+test fn a_way_out_or_past_the_check_leaves_it_open() {
+    is(&[INCL, AT_I, "  cbr %4 b4() b5()\nb4():\n  br b3()\nb5():\n", NEXT], "last");
+    is(&[INCL, "  cbr %4 b4() b5()\nb4():\n  ret\nb5():\n", AT_I, NEXT], "last");
+    is(&[INCL, "  cbr %4 b4() b5()\nb4():\n  %80 = add.wrap t1 %8 1\n  %81 = ne t2 %8 %6\n  br b1(%80, %81)\nb5():\n", AT_I, NEXT], "last");
+    is(&[INCL, "  cbr %4 b4() b5()\nb4():\n  call () @3\n  unreachable\nb5():\n", AT_I, NEXT], "last");
+    is(&[INCL, "  cbr %4 b4() b5()\nb4():\n  panic.assert ()\n  unreachable\nb5():\n", AT_I, NEXT], "last every");
+    is(&[INCL, "  cbr %4 b4() b5()\nb4():\n", AT_I, "  ret\nb5():\n", NEXT], "last");
+}
+
+test fn only_steps_of_one_have_a_last_turn_that_is_known() {
+    is(&[BELOW, AT_NEXT, "  %90 = add t1 %8 2\n  br b1(%90)\n"], "");
+    is(&[BELOW, AT_NEXT, "  %90 = add.wrap t1 %8 2\n  br b1(%90)\n"], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(%6)\nb1(%8: t1):\n  %9 = lt t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_NEXT, "  %90 = sub t1 %8 1\n  br b1(%90)\n"], "");
+    is(&[BELOW, AT_NEXT, "  cbr %4 b4() b5()\nb4():\n  %80 = add t1 %8 2\n  br b1(%80)\nb5():\n", UP], "");
+    is(&[BELOW, AT_NEXT, "  cbr %4 b4() b5()\nb4():\n  %80 = add t1 %8 1\n  br b1(%80)\nb5():\n", UP], "last every");
+}
+
+test fn an_end_that_moves_has_no_last_value() {
+    is(&["  br b1(0, %0)\nb1(%8: t1, %50: t4):\n  %6 = slice.len t1 %50\n  %9 = le t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  %10 = slice.len t1 %50\n  check.bounds () %8 %10\n  %90 = add t1 %8 1\n  br b1(%90, %5)\n"], "");
+    is(&["  br b1(0, %1)\nb1(%8: t1, %50: t1):\n  %9 = lt t2 %8 %50\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  %10 = add t1 %8 1\n  check.bounds () %10 %50\n  %90 = add t1 %8 1\n  br b1(%90, %10)\n"], "");
+}
+
+test fn the_index_of_an_outer_loop_is_judged_by_its_own_head() {
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 %1\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  br b4(0)\nb4(%50: t1):\n  %51 = le t2 %50 %6\n  cbr %51 b5() b6()\nb5():\n  check.bounds () %8 %6\n  %52 = add t1 %50 1\n  br b4(%52)\nb6():\n", UP], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = le t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n  br b4(0)\nb4(%50: t1):\n  %51 = lt t2 %50 %1\n  cbr %51 b5() b6()\nb5():\n  check.bounds () %8 %6\n  %52 = add t1 %50 1\n  br b4(%52)\nb6():\n", UP], "last");
+}
+
+test fn a_head_with_or_or_and_has_no_last_value() {
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = le t2 %8 %6\n  cbr %9 b5(1) b4()\nb3():\n  ret\nb4():\n  br b5(%4)\nb5(%50: t2):\n  cbr %50 b2() b3()\nb2():\n", AT_I, UP], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = le t2 %8 %6\n  cbr %9 b4() b5(0)\nb3():\n  ret\nb4():\n  br b5(%4)\nb5(%50: t2):\n  cbr %50 b2() b3()\nb2():\n", AT_I, UP], "");
+}
+
+test fn a_last_turn_that_does_not_reach_the_check_is_right() {
+    is(&[INCL, "  %50 = slice.len t1 %0\n  %51 = eq t2 %8 %50\n  cbr %51 b7(1) b6()\nb6():\n", AT_I, "  br b7(%4)\nb7(%52: t2):\n", NEXT], "");
+    is(&[INCL, "  %50 = slice.len t1 %0\n  %51 = eq t2 %8 %50\n  cbr %51 b4() b5()\nb4():\n  br b3()\nb5():\n", AT_I, NEXT], "");
+    is(&[INCL, "  %50 = add t1 %8 1\n  %51 = eq t2 %50 %6\n  cbr %51 b4() b5()\nb4():\n  br b3()\nb5():\n", AT_I, NEXT], "last");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %50 = eq t2 %8 5\n  cbr %50 b4() b5()\nb5():\n  check.bounds () %8 5\n  br b4()\nb4():\n", UP], "from");
+}
+
+test fn a_test_behind_and_keeps_the_turns_past_it_away() {
+    is(&[INCL, "  cbr %4 b4() b5(0)\nb4():\n  %50 = lt t2 %8 %6\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_I, "  br b7()\nb7():\n", NEXT], "");
+    is(&[INCL, "  cbr %4 b4() b5(0)\nb4():\n  %50 = gt t2 %6 %8\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_I, "  br b7()\nb7():\n", NEXT], "");
+    is(&[INCL, "  cbr %4 b4() b5(0)\nb4():\n  %50 = le t2 %8 %6\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_I, "  br b7()\nb7():\n", NEXT], "last");
+    is(&[INCL, "  cbr %4 b4() b5(0)\nb4():\n  %52 = add t1 %8 1\n  %50 = le t2 %52 %6\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_I, "  br b7()\nb7():\n", NEXT], "");
+    is(&[INCL, "  cbr %4 b4() b5(0)\nb4():\n  %50 = gt t2 %8 %1\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_I, "  br b7()\nb7():\n", NEXT], "last");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = lt t2 %8 5\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = lt t2 %8 6\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "from");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = ge t2 4 %8\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = eq t2 %8 3\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = eq t2 %8 7\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "from");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 10\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  cbr %4 b4() b5(0)\nb4():\n  %50 = ne t2 %8 5\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", "  check.bounds () %8 5\n  br b7()\nb7():\n", UP], "from");
+    is(&[MUT_VEC, "  cbr %4 b4() b5(0)\nb4():\n  %73 = cast t8 %2\n  %74 = call t1 @1 %73\n  %50 = lt t2 %8 %74\n  br b5(%50)\nb5(%51: t2):\n  cbr %51 b6() b7()\nb6():\n", AT_VEC, "  br b7()\nb7():\n", VEC_NEXT], "");
+}
+
+test fn an_equal_length_of_another_slice_counts() {
+    is(&["  %6 = slice.len t1 %0\n  %60 = slice.len t1 %5\n  %61 = eq t2 %6 %60\n  cbr %61 b9() b3()\nb9():\n  %7 = le t2 0 %6\n  br b1(0, %7)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %62 = slice.len t1 %5\n  check.bounds () %8 %62\n", NEXT], "last every");
+    is(&["  %6 = slice.len t1 %0\n  %60 = slice.len t1 %5\n  %61 = eq t2 %6 %60\n  cbr %61 b9() b3()\nb9():\n  %7 = le t2 0 %6\n  br b1(0, %7)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %63 = eq t2 %8 %6\n  cbr %63 b4() b5()\nb4():\n  br b3()\nb5():\n  %62 = slice.len t1 %5\n  check.bounds () %8 %62\n", NEXT], "");
+    is(&[INCL, "  %62 = slice.len t1 %5\n  check.bounds () %8 %62\n", NEXT], "");
+}
+
+test fn a_check_outside_the_turns_has_no_verdict() {
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 %6\n  cbr %9 b2() b3()\nb2():\n", UP, "b3():\n", AT_NEXT, "  ret\n"], "");
+    is(&["  %6 = slice.len t1 %0\n  br b1(0)\nb1(%8: t1):\n", AT_NEXT, "  %9 = lt t2 %8 %6\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", UP], "");
+    is(&["  %8 = slice.len t1 %0\n", AT_I, "  ret\n"], "");
+}
+
+test fn two_reads_of_the_length_of_one_vec_are_one_value() {
+    is(&[MUT_VEC, AT_VEC, VEC_NEXT], "last every");
+    is(&["  %6 = slot t9\n  call () @2 %6\n  %61 = cast t8 %6\n  %7 = call t1 @1 %61\n  br b1(0)\nb1(%8: t1):\n  %9 = lt t2 %8 %7\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %70 = addr.field t11 %6 1\n  %71 = load t1 %70\n  %74 = add t1 %8 1\n  check.bounds () %74 %71\n", UP], "last every");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %6 = cast t8 %2\n  %7 = call t1 @1 %6\n  %9 = le t2 %8 %7\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_VEC, UP], "last every");
+    is(&["  %6 = addr.field t8 %3 1\n  %7 = call t1 @1 %6\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %70 = addr.field t9 %3 1\n  %71 = addr.field t11 %70 1\n  %72 = load t1 %71\n  check.bounds () %8 %72\n", VEC_NEXT], "last every");
+    is(&[MUT_VEC, AT_VEC, "", "  cbr %4 b4() b5()\nb4():\n  call () @2 %2\n  ret\nb5():\n", VEC_NEXT], "last");
+    is(&[MUT_VEC, AT_VEC, "  %73 = addr.field t9 %3 0\n  call () @2 %73\n  %74 = cast t8 %2\n  %75 = call t1 @1 %74\n", VEC_NEXT], "last every");
+}
+
+test fn a_length_that_may_change_or_is_another_one_is_not() {
+    is(&[MUT_VEC, "  call () @2 %2\n", AT_VEC, VEC_NEXT], "");
+    is(&[MUT_VEC, AT_VEC, "  call () @2 %2\n", VEC_NEXT], "");
+    is(&["  br b1(0)\nb1(%8: t1):\n  %6 = cast t8 %2\n  %7 = call t1 @1 %6\n  %9 = le t2 %8 %7\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_VEC, "  call () @2 %2\n", UP], "");
+    is(&[MUT_VEC, AT_VEC, "  %73 = addr.field t11 %2 1\n  store () %73 0\n", VEC_NEXT], "");
+    is(&[MUT_VEC, AT_VEC, "  %73 = addr.field t9 %3 0\n  %74 = load t7 %73\n  store () %2 %74\n", VEC_NEXT], "");
+    is(&["  %6 = cast t8 %2\n  %7 = call t1 @1 %6\n  call () @2 %2\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_VEC, VEC_NEXT], "");
+    is(&["  %6 = addr.field t8 %3 1\n  %7 = call t1 @1 %6\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %70 = addr.field t9 %3 0\n  %71 = addr.field t11 %70 1\n  %72 = load t1 %71\n  check.bounds () %8 %72\n", VEC_NEXT], "");
+    is(&["  %6 = addr.field t8 %3 1\n  %7 = call t1 @1 %6\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", AT_VEC, VEC_NEXT], "");
+    is(&["  %6 = addr.field t8 %3 1\n  %7 = call t1 @1 %6\n  %60 = le t2 0 %7\n  br b1(0, %60)\nb1(%8: t1, %9: t2):\n  cbr %9 b2() b3()\nb3():\n  ret\nb2():\n", "  %70 = addr.field t9 %3 1\n  %71 = addr.field t11 %70 1\n  %72 = load t1 %71\n  check.bounds () %8 %72\n", "  %73 = load t12 %3\n  store () %3 %73\n", VEC_NEXT], "");
+}
+
+test fn a_test_against_another_read_of_the_length_counts() {
+    is(&[MUT_VEC, "  %73 = cast t8 %2\n  %74 = call t1 @1 %73\n  %75 = eq t2 %8 %74\n  cbr %75 b4() b5()\nb4():\n  br b3()\nb5():\n", AT_VEC, VEC_NEXT], "");
+    is(&[MUT_VEC, "  %73 = cast t8 %2\n  %74 = call t1 @1 %73\n  %75 = ge t2 %8 %74\n  cbr %75 b4() b5()\nb4():\n  br b3()\nb5():\n", AT_VEC, VEC_NEXT], "");
+    is(&[MUT_VEC, AT_VEC, "  %80 = addr.field t11 %2 1\n  %81 = load t1 %80\n  check.bounds () %8 %81\n", VEC_NEXT], "");
+}
+
+test fn the_end_of_a_sub_slice_is_judged_as_an_index() {
+    let over = "  %11 = add t1 %8 1\n  %12 = slice.len t1 %0\n  %13 = gt t2 %11 %12\n  cbr %13 b4() b5()\nb4():\n  panic.bounds ()\n  unreachable\nb5():\n";
+    let at = "  %12 = slice.len t1 %0\n  %13 = gt t2 %8 %12\n  cbr %13 b4() b5()\nb4():\n  panic.bounds ()\n  unreachable\nb5():\n";
+    debug.assert(said(asked(&[INCL, over, NEXT], true)).eq("last every"), "one past the length");
+    debug.assert(said(asked(&[INCL, at, NEXT], true)).eq(""), "up to the length");
+}

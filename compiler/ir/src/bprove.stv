@@ -6,6 +6,7 @@ import arith;
 import baudit;
 import bfacts;
 import bfacts_fold;
+import breach;
 import bsummary;
 import cfg;
 import generated.ir_text_terminals as ops;
@@ -35,6 +36,10 @@ pub const PK_CLAUSE: u8 = baudit.PK_CLAUSE;
 
 pub const CL_REQ: u8 = bfacts_fold.CL_REQ;
 pub const CL_ENS: u8 = bfacts_fold.CL_ENS;
+
+pub const REMOVE: u8 = 0;
+pub const REMOVE_AND_REFUTE: u8 = 1;
+pub const REFUTE_ONLY: u8 = 2;
 
 const VP_NONE: u8 = 0;
 const VP_PROVED: u8 = 1;
@@ -82,6 +87,10 @@ pub fn empty_proved(f: u32) -> Proved {
         pbase: vec.Vec::<u32>.new(),
         ref_clause: vec.Vec::<u8>.new(),
     };
+}
+
+pub fn traps_new() -> witness.Traps {
+    return witness.Traps.{ func: vec.Vec::<u32>.new(), inst: vec.Vec::<u32>.new(), elo: vec.Vec::<u32>.new(), en: vec.Vec::<u32>.new() };
 }
 
 pub fn proved_proof(p: &Proved, row: usize) -> baudit.Proof {
@@ -566,102 +575,6 @@ fn goal_by_cycle(
     return true;
 }
 
-fn constant_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, cond: bfacts_fold.Opnd) -> (bool, bool) {
-    let mut o = cond;
-    let mut flip = false;
-    for _ in 0..witness.NOT_DEPTH + 1 {
-        let (ok_c, c) = bfacts_fold.int_const(m, bm, o);
-        if ok_c { return (true, (!arith.i128_eq(c, arith.I128_ZERO)) != flip); }
-        let d = baudit.def_inst_of(bm, o);
-        if d == NONE { return (false, false); }
-        let row = bm.inst_row.as_slice()[d as usize] as usize;
-        let op = m.ins_op.as_slice()[row];
-        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-        let on = m.ins_opnd_n.as_slice()[row] as usize;
-        if op == ops.IR_T_KW_NOT && on == 1 {
-            o = bfacts_fold.opnd_at(m, ol);
-            flip = !flip;
-            continue;
-        }
-        if on != 2 { return (false, false); }
-        let (ok_cx, cx) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
-        let (ok_cy, cy) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
-        let (ok_k, x, y) = if ok_cx && ok_cy then (true, cx, cy) else same_node_ks(m, bm, ol);
-        if !ok_k { return (false, false); }
-        if op == ops.IR_T_KW_LT { return (true, arith.i128_lt(x, y) != flip); }
-        if op == ops.IR_T_KW_LE { return (true, arith.i128_le(x, y) != flip); }
-        if op == ops.IR_T_KW_GT { return (true, arith.i128_lt(y, x) != flip); }
-        if op == ops.IR_T_KW_GE { return (true, arith.i128_le(y, x) != flip); }
-        if op == ops.IR_T_KW_EQ { return (true, arith.i128_eq(x, y) != flip); }
-        if op == ops.IR_T_KW_NE { return (true, (!arith.i128_eq(x, y)) != flip); }
-        return (false, false);
-    }
-    return (false, false);
-}
-
-// The constants of two compare operands that fold to one node (`x + 1`, `xs.len()` read twice):
-// their compare is that of the constants alone.
-fn same_node_ks(m: &model.Module, bm: &bfacts_fold.BodyMap, ol: usize) -> (bool, arith.I128, arith.I128) {
-    let (ok_x, tx) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol));
-    let (ok_y, ty) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol + 1));
-    if !ok_x || !ok_y || tx.node != ty.node { return (false, arith.I128_ZERO, arith.I128_ZERO); }
-    return (true, bfacts_fold.term_k(tx), bfacts_fold.term_k(ty));
-}
-
-fn never_returns(m: &model.Module, bm: &bfacts_fold.BodyMap, ca: &mut bfacts.Cache, i: u32) -> bool {
-    let row = bm.inst_row.as_slice()[i as usize] as usize;
-    let on = m.ins_opnd_n.as_slice()[row] as usize;
-    if on < 1 { return false; }
-    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-    if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return false; }
-    let f = m.opnd_id.as_slice()[ol] as usize;
-    if f >= m.fns() || !m.has_body(f) { return false; }
-    let fblo = m.fn_blk_lo.as_slice()[f] as usize;
-    let fnb = m.fn_blk_n.as_slice()[f] as usize;
-    let mut has_ret = false;
-    for b in fblo..fblo + fnb {
-        if m.blk_tkind.as_slice()[b] == model.TM_RET {
-            has_ret = true;
-            break;
-        }
-    }
-    if !has_ret { return true; }
-    let mask = bfacts.asserted(m, ca, f);
-    let lim = if on - 1 > 64 then 64usize else on - 1;
-    for k in 0..lim {
-        if (mask & (1u64 << (k as u64))) != 0 {
-            let (ok_c, c) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1 + k));
-            if ok_c && arith.i128_eq(c, arith.I128_ZERO) { return true; }
-        }
-    }
-    return false;
-}
-
-fn dead_end(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, ca: &mut bfacts.Cache, block: u32, before: u32) -> bool {
-    let mut t = block as usize;
-    while t < g.nb {
-        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
-        if ok_e {
-            let (is_c, v) = constant_cond(m, bm, bfacts_fold.opnd_at(m, top as usize));
-            if is_c && v != pol { return true; }
-        }
-        let here = (t as% u32) == block;
-        let b = bm.blo + t;
-        let ilo = bm.blk_ilo.as_slice()[t];
-        let blo_r = m.blk_ins_lo.as_slice()[b] as usize;
-        for off in 0..m.blk_ins_n.as_slice()[b] as usize {
-            let inst = ilo + (off as% u32);
-            if (!here || inst < before) && m.ins_op.as_slice()[blo_r + off] == ops.IR_T_KW_CALL && never_returns(m, bm, ca, inst) {
-                return true;
-            }
-        }
-        let parent = g.idom.as_slice()[t];
-        if parent == NONE || parent as usize == t { break; }
-        t = parent as usize;
-    }
-    return false;
-}
-
 fn contract_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, ca: &mut bfacts.Cache, c: bfacts_fold.ContractCheck, w: &mut witness.FnWitness) -> (u8, u32, u8) {
     let goals = bfacts_fold.goals_of(m, bm, c.cond);
     if goals.n == 0 { return (VP_NONE, NONE, 0); }
@@ -700,7 +613,7 @@ fn contract_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGr
         bfacts_fold.truncate_edges(w, start);
         return (VP_NONE, NONE, 0);
     }
-    if dead_end(m, bm, g, ca, c.branch, NONE) { return (VP_NONE, NONE, 0); }
+    if breach.dead_end(m, bm, g, ca, c.branch, NONE) { return (VP_NONE, NONE, 0); }
     for half in 0..goals.n as usize {
         let goal = if half == 0 then goals.g0 else goals.g1;
         let neg = bfacts_fold.Goal.{ lo: goal.hi, hi: goal.lo, is_lt: !goal.is_lt };
@@ -758,7 +671,7 @@ fn decide_calls(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGrap
         w.cg_n.truncate(first);
         cy_nodes.clear();
         cy_facts.clear();
-        if bfacts.contradiction(fg, g, bk, q, &empty_seeds, &mut cy_nodes, &mut cy_facts) || dead_end(m, bm, g, ca, bk, q) {
+        if bfacts.contradiction(fg, g, bk, q, &empty_seeds, &mut cy_nodes, &mut cy_facts) || breach.dead_end(m, bm, g, ca, bk, q) {
             continue;
         }
         for k in 0..rn {
@@ -797,36 +710,77 @@ fn sort_proved_rows(p: &mut Proved) {
     p.pbase = perm.gather(p.pbase.as_slice(), ord.as_slice());
 }
 
-fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, cl: &witness.Claims, kr: u32, ke: u32, ca: &mut bfacts.Cache) -> (bool, Proved) {
-    let mut p = empty_proved(bm.f as% u32);
-    p.w.dom.extend_from_slice(g.idom.as_slice());
+fn prove_checks(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, p: &mut Proved) {
     let checks = baudit.collect_checks(m, bm, g);
-    if checks.len() > 0 {
-        let tw = twins(m, bm, g, checks.as_slice());
-        let (h_br, h_hd) = loop_heads(m, bm, g, checks.as_slice());
-        for k in 0..checks.len() {
-            let i = checks.as_slice()[k];
-            let start = p.w.e_fk.len();
-            let (ok_p, pr) = check_proof(m, bm, fg, g, i, tw.as_slice()[k], h_br.as_slice()[k], h_hd.as_slice()[k], &mut p.w);
-            if ok_p {
-                let row = bm.inst_row.as_slice()[i as usize] as usize;
-                let en = (p.w.e_fk.len() - start) as% u32;
-                push_proved_row(&mut p, i, m.ins_site.as_slice()[row], start as% u32, en, 0, 0, pr);
-            } else {
-                bfacts_fold.truncate_edges(&mut p.w, start);
-            }
+    if checks.len() == 0 { return; }
+    let tw = twins(m, bm, g, checks.as_slice());
+    let (h_br, h_hd) = loop_heads(m, bm, g, checks.as_slice());
+    for k in 0..checks.len() {
+        let i = checks.as_slice()[k];
+        let start = p.w.e_fk.len();
+        let (ok_p, pr) = check_proof(m, bm, fg, g, i, tw.as_slice()[k], h_br.as_slice()[k], h_hd.as_slice()[k], &mut p.w);
+        if ok_p {
+            let row = bm.inst_row.as_slice()[i as usize] as usize;
+            let en = (p.w.e_fk.len() - start) as% u32;
+            push_proved_row(p, i, m.ins_site.as_slice()[row], start as% u32, en, 0, 0, pr);
+        } else {
+            bfacts_fold.truncate_edges(&mut p.w, start);
         }
     }
-    let contracts = bfacts_fold.contract_checks(m, bm, g, kr, ke);
+}
+
+fn trap_sites(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg) -> vec.Vec<breach.Fault> {
+    let mut out = vec.Vec::<breach.Fault>.new();
+    for q in 0..bm.ni as% u32 {
+        match breach.fault_of(m, bm, g, q) {
+            Option.Some(t) => { out.push(t); }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+fn trap_rows(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, ca: &mut bfacts.Cache, checks_done: bool, p: &mut Proved, out: &mut witness.Traps) {
+    let sites = trap_sites(m, bm, g);
+    let mut failing = vec.Vec::<breach.Fault>.new();
+    let start = p.w.e_fk.len();
+    for t in sites.as_slice() {
+        if bfacts.side_goal(m, bm, fg, g, t.blk, t.at, t.a, t.b, t.w, &mut p.w) { failing.push(*t); }
+        bfacts_fold.truncate_edges(&mut p.w, start);
+    }
+    if failing.len() == 0 { return; }
+    let mut passes = col.filled(bm.ni, false);
+    let mut own = empty_proved(p.w.func);
+    if !checks_done { prove_checks(m, bm, g, fg, &mut own); }
+    for q in (if checks_done then p.w.rm_inst.as_slice() else own.w.rm_inst.as_slice()) { passes.as_mut_slice()[*q as usize] = true; }
+    let mut dead = breach.dead(m, bm, g, fg, ca);
+    for t in failing.as_slice() {
+        let blk = bm.block_of.as_slice()[t.inst as usize];
+        let mut silent = passes.as_slice()[t.inst as usize];
+        for e in failing.as_slice() {
+            if silent { break; }
+            silent = e.inst != t.inst && e.before(g, blk, t.inst);
+        }
+        if silent || dead.at(t.blk, t.at) { continue; }
+        let elo = p.w.e_fk.len();
+        let _ = bfacts.side_goal(m, bm, fg, g, t.blk, t.at, t.a, t.b, t.w, &mut p.w);
+        out.func.push(p.w.func);
+        out.inst.push(t.inst);
+        out.elo.push(elo as% u32);
+        out.en.push((p.w.e_fk.len() - elo) as% u32);
+    }
+}
+
+fn prove_contracts(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, contracts: &[bfacts_fold.ContractCheck], ca: &mut bfacts.Cache, p: &mut Proved) {
     for k in 0..contracts.len() {
-        let c = contracts.as_slice()[k];
+        let c = contracts[k];
         let start = p.w.e_fk.len();
         let site = m.ins_site.as_slice()[bm.inst_row.as_slice()[c.call as usize] as usize];
         let (v, also, half) = contract_proof(m, bm, fg, g, ca, c, &mut p.w);
         if v == VP_PROVED {
             let elo = start as% u32;
             let (en, alo, an) = if also != NONE then ((also - elo), also, (p.w.e_fk.len() as% u32) - also) else ((p.w.e_fk.len() - start) as% u32, 0u32, 0u32);
-            push_proved_row(&mut p, c.call, site, elo, en, alo, an, baudit.Proof.{ kind: PK_CLAUSE, a: c.clause as u64, b: 0, has_base: false, base: NONE });
+            push_proved_row(p, c.call, site, elo, en, alo, an, baudit.Proof.{ kind: PK_CLAUSE, a: c.clause as u64, b: 0, has_base: false, base: NONE });
         } else if v == VP_REFUTED {
             p.w.rf_inst.push(c.call);
             p.w.rf_site.push(site);
@@ -838,11 +792,22 @@ fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &b
             bfacts_fold.truncate_edges(&mut p.w, start);
         }
     }
+}
+
+fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, cl: &witness.Claims, kr: u32, ke: u32, mode: u8, ca: &mut bfacts.Cache, traps: &mut witness.Traps) -> (bool, Proved) {
+    let mut p = empty_proved(bm.f as% u32);
+    p.w.dom.extend_from_slice(g.idom.as_slice());
+    let removes = mode != REFUTE_ONLY;
+    if removes { prove_checks(m, bm, g, fg, &mut p); }
+    let contracts = bfacts_fold.contract_checks(m, bm, g, kr, ke);
+    if removes { prove_contracts(m, bm, g, fg, contracts.as_slice(), ca, &mut p); }
     if contracts.len() > 0 {
         bsummary.summarize_with_bm(m, bm, g, kr, ke, &mut p.w);
     }
-    decide_calls(m, bm, fg, g, cl, ca, &mut p.w);
-    if p.w.rm_inst.len() == 0 && p.w.rf_inst.len() == 0 && !bsummary.states_witness(&p.w) && p.w.cp_inst.len() == 0 && p.w.cr_inst.len() == 0 {
+    if removes { decide_calls(m, bm, fg, g, cl, ca, &mut p.w); }
+    let first = traps.inst.len();
+    if mode != REMOVE { trap_rows(m, bm, g, fg, ca, removes, &mut p, traps); }
+    if traps.inst.len() == first && p.w.rm_inst.len() == 0 && p.w.rf_inst.len() == 0 && !bsummary.states_witness(&p.w) && p.w.cp_inst.len() == 0 && p.w.cr_inst.len() == 0 {
         return (false, empty_proved(bm.f as% u32));
     }
     sort_proved_rows(&mut p);
@@ -878,11 +843,14 @@ fn run_func(
     ke: u32,
     ca: &mut bfacts.Cache,
     bo: &mut bfacts.Body,
+    mode: u8,
     want_audit: bool,
     out_bad: &mut baudit.Unguardeds,
+    traps: &mut witness.Traps,
 ) -> (bool, Proved) {
     if f >= m.fns() || !m.has_body(f) { return (false, empty_proved(f as% u32)); }
-    let checks = has_check(m, f, cl, kr, ke);
+    let states = if mode == REFUTE_ONLY then bfacts_fold.has_contract(m, f, kr, ke) else has_check(m, f, cl, kr, ke);
+    let checks = states || (mode != REMOVE && breach.has_test(m, f));
     let accesses = want_audit && baudit.has_access(m, f);
     if !checks && !accesses { return (false, empty_proved(f as% u32)); }
     bo.set(m, f);
@@ -892,7 +860,7 @@ fn run_func(
     if accesses { baudit.unguarded_with_bm(m, bm, g, &mut fx, out_bad); }
     if !checks { return (false, empty_proved(f as% u32)); }
     let fg = fx.into_graph();
-    return prove_with_bm(m, bm, g, &fg, cl, kr, ke, ca);
+    return prove_with_bm(m, bm, g, &fg, cl, kr, ke, mode, ca, traps);
 }
 
 pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Proved) {
@@ -901,7 +869,7 @@ pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Pro
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, false, &mut dummy_bad);
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut traps_new());
 }
 
 pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
@@ -910,9 +878,10 @@ pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
+    let mut no_traps = traps_new();
     let mut out = vec.Vec::<Proved>.new();
     for f in 0..m.fns() {
-        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, false, &mut dummy_bad);
+        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut no_traps);
         if ok { out.push(p); }
     }
     return out;
@@ -923,15 +892,15 @@ pub fn analyze_func(m: &model.Module, f: usize, cl: &witness.Claims, bad: &mut b
     let pids = known.panic_ids(&kt);
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, true, bad);
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, true, bad, &mut traps_new());
 }
 
-// The proofs and the unguarded accesses of the fns `lo..hi` of one module.
 struct ProveRun {
     lo: usize,
     hi: usize,
     out: vec.Vec<Proved>,
     bad: baudit.Unguardeds,
+    traps: witness.Traps,
 }
 
 // The proofs and the rows are in fn order whatever the thread count: each run of fns is
@@ -941,6 +910,12 @@ pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) 
 }
 
 pub fn analyze_in(m: &model.Module, runs_n: usize) -> (vec.Vec<Proved>, baudit.Unguardeds) {
+    let none: [bool; 0] = [];
+    let (out, bad, _) = analyze(m, runs_n, REMOVE, &none);
+    return (out, bad);
+}
+
+pub fn analyze(m: &model.Module, runs_n: usize, mode: u8, refuted: &[bool]) -> (vec.Vec<Proved>, baudit.Unguardeds, witness.Traps) {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let kr = pids.req_fail;
@@ -948,15 +923,16 @@ pub fn analyze_in(m: &model.Module, runs_n: usize) -> (vec.Vec<Proved>, baudit.U
     let cl = bsummary.claims_from_module(m, kr, ke);
     let mut out = vec.Vec::<Proved>.new();
     let mut bad = baudit.unguardeds_new();
+    let mut traps = traps_new();
     let cuts = m.fn_runs(runs_n);
     let cs = cuts.as_slice();
     let mut runs = vec.Vec::<ProveRun>.with_capacity(cs.len() - 1);
     for k in 0..cs.len() - 1 {
-        runs.push(ProveRun.{ lo: cs[k], hi: cs[k + 1], out: vec.Vec::<Proved>.new(), bad: baudit.unguardeds_new() });
+        runs.push(ProveRun.{ lo: cs[k], hi: cs[k + 1], out: vec.Vec::<Proved>.new(), bad: baudit.unguardeds_new(), traps: traps_new() });
     }
     let clr = &cl;
     thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut ProveRun) {
-        analyze_fns(m, clr, kr, ke, r.lo, r.hi, &mut r.out, &mut r.bad);
+        analyze_fns(m, clr, kr, ke, mode, refuted, r);
     });
     for k in 0..runs.len() {
         let r = &mut runs.as_mut_slice()[k];
@@ -964,15 +940,21 @@ pub fn analyze_in(m: &model.Module, runs_n: usize) -> (vec.Vec<Proved>, baudit.U
             out.push(mem.replace(&mut r.out.as_mut_slice()[i], empty_proved(0)));
         }
         baudit.append_unguardeds(&mut bad, &r.bad);
+        traps.func.extend_from_slice(r.traps.func.as_slice());
+        traps.inst.extend_from_slice(r.traps.inst.as_slice());
+        traps.elo.extend_from_slice(r.traps.elo.as_slice());
+        traps.en.extend_from_slice(r.traps.en.as_slice());
     }
-    return (out, bad);
+    return (out, bad, traps);
 }
 
-fn analyze_fns(m: &model.Module, cl: &witness.Claims, kr: u32, ke: u32, lo: usize, hi: usize, out: &mut vec.Vec<Proved>, bad: &mut baudit.Unguardeds) {
+fn analyze_fns(m: &model.Module, cl: &witness.Claims, kr: u32, ke: u32, mode: u8, refuted: &[bool], r: &mut ProveRun) {
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
-    for f in lo..hi {
-        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, &mut bo, true, bad);
-        if ok { out.push(p); }
+    for f in r.lo..r.hi {
+        let here = if f < refuted.len() && refuted[f] then mode else REMOVE;
+        if mode == REFUTE_ONLY && here == REMOVE { continue; }
+        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, &mut bo, here, mode != REFUTE_ONLY, &mut r.bad, &mut r.traps);
+        if ok { r.out.push(p); }
     }
 }

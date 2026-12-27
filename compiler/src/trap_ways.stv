@@ -1,0 +1,94 @@
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_scc;
+import ir.trap_arith;
+import ir.trap_rows;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub view struct Net {
+    pub cg: &callgraph.Graph,
+    pub ce: &cg_ext.CgExt,
+    pub scc: &cg_scc.SccDag,
+    pub proved: &[u64],
+    pub deny: &[u8],
+    pub in_lo: &[u32],
+    pub in_from: &[u32],
+}
+
+pub struct Ways {
+    nodes: usize,
+    next: vec.Vec<u32>,
+    end: vec.Vec<u32>,
+}
+
+impl Ways {
+    pub fn end_of(&self, kind: usize, n: u32) -> u32 {
+        return self.end[kind * self.nodes + n as usize];
+    }
+
+    pub fn push_chain(&self, cg: &callgraph.Graph, kind: usize, n: u32, out: &mut vec.Vec<u32>) {
+        let end = self.end_of(kind, n);
+        if end == NONE { return; }
+        let mut at = n;
+        for _ in 0..self.nodes {
+            if cg.kind[at as usize] != callgraph.NK_TABLE { out.push(at); }
+            if at == end { return; }
+            at = self.next[kind * self.nodes + at as usize];
+        }
+    }
+}
+
+fn asks(q: &Net, n: usize, entry: &[u32], b: u32) -> u32 {
+    for e in q.cg.lo[n] as usize..q.cg.lo[n + 1] as usize {
+        let to = q.cg.to[e];
+        if entry[to as usize] & b == 0 || q.deny[e] != 0 { continue; }
+        if q.ce.e_calls[e] && search.contains(q.proved, search.pair(n as% u32, to)) { continue; }
+        return to;
+    }
+    return NONE;
+}
+
+pub fn ways(q: &Net, local: &[u32], stop: &[bool], entry: &[u32]) -> Ways {
+    let nn = local.len();
+    let mut o = Ways.{ nodes: nn, next: col.filled(nn * trap_rows.KINDS, NONE), end: col.filled(nn * trap_rows.KINDS, NONE) };
+    let mut work = vec.Vec::<u32>.new();
+    for kind in 0..trap_rows.KINDS {
+        let b = trap_arith.bit(kind as% u8);
+        let base = kind * nn;
+        work.clear();
+        for i in 0..nn {
+            if local[i] & b == 0 { continue; }
+            o.end[base + i] = i as% u32;
+            work.push(i as% u32);
+        }
+        for i in 0..nn {
+            if stop[i] || o.end[base + i] != NONE { continue; }
+            let to = asks(q, i, entry, b);
+            if to == NONE { continue; }
+            o.end[base + i] = to;
+            o.next[base + i] = to;
+            work.push(i as% u32);
+        }
+        let mut head: usize = 0;
+        while head < work.len() {
+            let t = work[head];
+            head = head + 1;
+            for k in q.in_lo[t as usize] as usize..q.in_lo[t as usize + 1] as usize {
+                let f = q.in_from[k];
+                if stop[f as usize] || o.end[base + f as usize] != NONE { continue; }
+                let (ok, e) = cg_flow.edge_slot(q.cg, f, t);
+                if !ok || (q.deny[e] != 0 && q.scc.scc_of[f as usize] != q.scc.scc_of[t as usize]) { continue; }
+                o.end[base + f as usize] = o.end[base + t as usize];
+                o.next[base + f as usize] = t;
+                work.push(f);
+            }
+        }
+    }
+    return o;
+}

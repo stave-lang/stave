@@ -1,0 +1,92 @@
+//~ EXIT 0
+//~ STDOUT const_index_right.stdout
+import std.io;
+import std.vec;
+
+const LAST: usize = 3;
+const N: usize = 4;
+static ZERO: usize = 0;
+
+fn at_bounds(a: [u32; 4]) -> usize {
+    let x = a[3] + a[LAST] + a[(3)] + a[ZERO];
+    let n = a[4..].len() + a[N..N].len() + a[4..4].len() + a[ZERO..ZERO].len() + a[0..0].len();
+    let m = a[0..4].len() + a[0..=3].len() + a[0..N].len() + a[0..=LAST].len() + a[0..].len();
+    let e = a[4..=3].len() + a[1..=0].len() + a[2..2].len();
+    return x as usize + n + m + e;
+}
+
+fn empty() -> usize {
+    let z: [u8; 0] = [];
+    return z[0..].len() + z[0..0].len() + z[ZERO..].len();
+}
+
+fn by_const_param<const M: usize>(x: [u8; M]) -> usize {
+    let mut n: usize = 0;
+    if M > 3 {
+        n = x[3] as usize + x[0..4].len() + x[4..].len();
+    }
+    return n + x[0..].len();
+}
+
+fn const_param_index<const M: usize>(a: [u32; 4]) -> u32 {
+    if M < 4 {
+        return a[M];
+    }
+    return 0;
+}
+
+fn generic<U>(u: &U, a: [u32; 4]) -> u32 {
+    return a[3];
+}
+
+fn slices(s: &[u32], v: &vec.Vec<u32>, past: bool) -> u32 {
+    if past {
+        let x = s[100] + v[100];
+        let n = s[100..].len() + s[0..100].len() + s[2..=100].len() + v[100..].len() + v[0..100].len();
+        return x + n as% u32;
+    }
+    return s[1] + v[1] + s[3..3].len() as% u32 + v[1..=0].len() as% u32;
+}
+
+fn shadowed(a: [u32; 4], N: usize) -> u32 {
+    let mut x = a[N] + a[0..N].len() as% u32;
+    for LAST in 1usize..3 {
+        x = x + a[LAST];
+    }
+    let ZERO = N - 1;
+    return x + a[ZERO..].len() as% u32;
+}
+
+fn unseen<U>(a: [u32; 4], past: bool) -> u32 {
+    if past {
+        let i: usize = 4;
+        let j: usize = 5;
+        let x0 = a[i];
+        let x1 = a[2 + 2];
+        let x2 = a[4 +% 0];
+        let x3 = a[4usize as usize];
+        let x4 = a[a.len()];
+        let n = a[j..].len() + a[0..2 + 3].len() + a[j..2].len();
+        return x0 + x1 + x2 + x3 + x4 + n as% u32;
+    }
+    let mut k: usize = 3;
+    k = (k +% 1) % 4;
+    return a[k] + a[(k + 7) % 4];
+}
+
+fn main() -> i32 {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let mut v = vec.Vec::<u32>.new();
+    v.push(10);
+    v.push(20);
+    let b = at_bounds(a);
+    let e = empty();
+    let p = by_const_param::<0>([]) + by_const_param::<2>([1, 2]) + by_const_param::<5>([1, 2, 3, 4, 5]);
+    let q = const_param_index::<2>(a) + const_param_index::<9>(a);
+    let g = generic(&true, a);
+    let s = slices(&a, &v, false);
+    let u = unseen::<u8>(a, false);
+    let h = shadowed(a, 2);
+    io.print(f"{b} {e} {p} {q} {g} {s} {u} {h}\n");
+    return 0;
+}

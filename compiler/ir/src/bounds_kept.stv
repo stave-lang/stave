@@ -1,0 +1,264 @@
+import arith;
+import baudit;
+import bfacts;
+import bfacts_fold;
+import bounds_loop;
+import bounds_reason;
+import bprove;
+import bsummary;
+import cfg;
+import generated.ir_text_terminals as ops;
+import known;
+import model;
+import prims.col;
+import std.idx;
+import std.thread;
+import std.vec;
+import traps;
+import vtypes;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub const FORM_INDEX: u8 = 0;
+pub const FORM_SLICE: u8 = 1;
+pub const FORM_ARRAY: u8 = 2;
+pub const FORM_LANES: u8 = 3;
+pub const FORM_ALIGN: u8 = 4;
+
+pub const SIDE_INDEX: u8 = 0;
+pub const SIDE_END: u8 = 1;
+pub const SIDE_START: u8 = 2;
+pub const SIDE_OPEN: u8 = 3;
+
+pub const LEN_UNKNOWN: u8 = 0;
+pub const LEN_CONST: u8 = 1;
+pub const LEN_LANES: u8 = 2;
+
+pub struct Row {
+    pub f: u32,
+    pub site: u32,
+    pub form: u8,
+    pub side: u8,
+    pub why: bounds_reason.Reason,
+    pub turn: bounds_loop.Turn,
+    pub len: u8,
+    pub k: u64,
+}
+
+impl Copy for Row {}
+
+pub view struct Ask {
+    pub m: &model.Module,
+    pub bm: &bfacts_fold.BodyMap,
+    pub g: &cfg.Cfg,
+    pub fg: &bfacts.FuncGraph,
+}
+
+struct Test {
+    ok: bool,
+    form: u8,
+    side: u8,
+    x: bfacts_fold.Opnd,
+    n: bfacts_fold.Opnd,
+}
+
+impl Copy for Test {}
+
+const NO_OPND: bfacts_fold.Opnd = bfacts_fold.Opnd.{ kind: 0, id: 0 };
+const NO_TEST: Test = Test.{ ok: false, form: FORM_INDEX, side: SIDE_OPEN, x: NO_OPND, n: NO_OPND };
+
+pub fn unreached_at(a: &Ask, blk: u32, at: u32) -> bool {
+    let mut nodes = vec.Vec::<u32>.new();
+    let mut facts = vec.Vec::<u32>.new();
+    let seeds: [u32; 0] = [];
+    return bfacts.contradiction(a.fg, a.g, blk, at, &seeds, &mut nodes, &mut facts);
+}
+
+fn decided(a: &Ask, blk: u32, at: u32, r: bounds_reason.Reason, ok: bool, i: bfacts_fold.Term, n: bfacts_fold.Term) -> (bounds_reason.Reason, bounds_loop.Turn) {
+    if r.why == bounds_reason.WHY_PROVED { return (r, bounds_loop.NO_TURN); }
+    if r.why == bounds_reason.WHY_UNREACHED || unreached_at(a, blk, at) { return (bounds_reason.only(bounds_reason.WHY_UNREACHED), bounds_loop.NO_TURN); }
+    if r.why == bounds_reason.WHY_ALWAYS || !ok { return (r, bounds_loop.NO_TURN); }
+    let t = bounds_loop.last_turn(a.m, a.bm, a.g, a.fg, blk, at, i, n);
+    return if t.hit then (bounds_reason.only(bounds_reason.WHY_LAST_TURN), t) else (r, t);
+}
+
+fn length(a: &Ask, n: bfacts_fold.Opnd) -> (u8, u64) {
+    let (is_c, c) = bfacts_fold.int_const(a.m, a.bm, n);
+    if is_c { return (LEN_CONST, arith.i128_to_u64(c).1); }
+    let (sat, _, k) = bfacts_fold.sat_bound(a.m, a.bm, n);
+    return if sat then (LEN_LANES, arith.i128_to_u64(k).1) else (LEN_UNKNOWN, 0);
+}
+
+pub fn row(a: &Ask, q: u32, form: u8, side: u8, r: bounds_reason.Reason, t: bounds_loop.Turn, len: u8, k: u64) -> Row {
+    return Row.{ f: a.bm.f as% u32, site: a.m.ins_site[a.bm.inst_row[q as usize] as usize], form: form, side: side, why: r, turn: t, len: len, k: k };
+}
+
+pub fn index_row(a: &Ask, q: u32, gone: bool) -> Row {
+    let n = bfacts_fold.opnd_at(a.m, a.m.ins_opnd_lo[a.bm.inst_row[q as usize] as usize] as usize + 1);
+    let (len, k) = length(a, n);
+    if gone { return row(a, q, FORM_INDEX, SIDE_INDEX, bounds_reason.only(bounds_reason.WHY_PROVED), bounds_loop.NO_TURN, len, k); }
+    let (ok, i, l) = bounds_reason.check_terms(a.m, a.bm, q);
+    let (r, t) = decided(a, a.bm.block_of[q as usize], q, bounds_reason.reason(a.m, a.bm, a.g, a.fg, q), ok, i, l);
+    return row(a, q, FORM_INDEX, SIDE_INDEX, r, t, len, k);
+}
+
+pub fn array_row(a: &Ask, q: u32, ty: u32) -> Row {
+    let n = vtypes.array_len(a.m, ty);
+    let (ok, i) = bfacts_fold.fold_no_emit(a.m, a.bm, bfacts_fold.opnd_at(a.m, a.m.ins_opnd_lo[a.bm.inst_row[q as usize] as usize] as usize + 1));
+    let l = bfacts_fold.term_const(n);
+    let blk = a.bm.block_of[q as usize];
+    let first = if ok then bounds_reason.reason_of(a.m, a.bm, a.g, a.fg, blk, q, i, l) else bounds_reason.only(bounds_reason.WHY_OVERFLOW);
+    let (r, t) = decided(a, blk, q, first, ok, i, l);
+    return row(a, q, FORM_ARRAY, SIDE_INDEX, r, t, LEN_CONST, n);
+}
+
+fn traps_at(a: &Ask, b: u32, site: u32) -> bool {
+    let s = a.bm.blo + b as usize;
+    let r = a.m.blk_ins_lo[s] as usize;
+    return a.m.blk_ins_n[s] == 1 && a.m.ins_op[r] == ops.IR_T_PANIC_DOT_BOUNDS && a.m.ins_site[r] == site;
+}
+
+fn arms(a: &Ask, b: u32) -> (bool, u32, u32) {
+    let s = a.bm.blo + b as usize;
+    if a.m.blk_tkind[s] != model.TM_CBR { return (false, NONE, NONE); }
+    let tl = a.m.blk_tgt_lo[s] as usize;
+    return (true, a.m.tgt_blk[tl], a.m.tgt_blk[tl + 1]);
+}
+
+fn side_of(a: &Ask, blk: u32, site: u32, x: bfacts_fold.Opnd) -> u8 {
+    let (_, _, next) = arms(a, blk);
+    let (more, trap, _) = arms(a, next);
+    if more && traps_at(a, trap, site) { return SIDE_END; }
+    let before = a.g.single_from[blk as usize];
+    if before != NONE {
+        let (cut, first, rest) = arms(a, before);
+        if cut && rest == blk && traps_at(a, first, site) { return SIDE_START; }
+    }
+    return if bfacts_fold.int_const(a.m, a.bm, x).0 then SIDE_END else SIDE_START;
+}
+
+fn slice_test(a: &Ask, b: u32, site: u32) -> (Test, bool) {
+    let (ok, top, on) = a.g.edge_cond(a.m, a.bm.blo, b as usize);
+    if !ok || !on || !traps_at(a, b, site) { return (NO_TEST, false); }
+    let d = baudit.def_inst_of(a.bm, bfacts_fold.opnd_at(a.m, top as usize));
+    if d == NONE { return (NO_TEST, false); }
+    let r = a.bm.inst_row[d as usize] as usize;
+    let op = a.m.ins_op[r];
+    if (op != ops.IR_T_KW_GT && op != ops.IR_T_KW_GE) || a.m.ins_opnd_n[r] != 2 { return (NO_TEST, false); }
+    let ol = a.m.ins_opnd_lo[r] as usize;
+    let x = bfacts_fold.opnd_at(a.m, ol);
+    let n = bfacts_fold.opnd_at(a.m, ol + 1);
+    return (Test.{ ok: true, form: FORM_SLICE, side: side_of(a, a.g.single_from[b as usize], site, x), x: x, n: n }, op == ops.IR_T_KW_GT);
+}
+
+pub fn panic_row(a: &Ask, q: u32) -> Row {
+    let b = a.bm.block_of[q as usize];
+    let (t, touches) = slice_test(a, b, a.m.ins_site[a.bm.inst_row[q as usize] as usize]);
+    if !t.ok {
+        let why = if unreached_at(a, b, q) then bounds_reason.WHY_UNREACHED else bounds_reason.WHY_ALWAYS;
+        return row(a, q, FORM_INDEX, SIDE_OPEN, bounds_reason.only(why), bounds_loop.NO_TURN, LEN_UNKNOWN, 0);
+    }
+    let blk = a.g.single_from[b as usize];
+    let (len, k) = length(a, t.n);
+    let (is_c, c) = bfacts_fold.int_const(a.m, a.bm, t.x);
+    if touches && is_c && arith.i128_eq(c, arith.I128_ZERO) { return row(a, q, FORM_SLICE, t.side, bounds_reason.only(bounds_reason.WHY_PROVED), bounds_loop.NO_TURN, len, k); }
+    let (ok_x, x) = bfacts_fold.fold_no_emit(a.m, a.bm, t.x);
+    let (ok_n, n) = bfacts_fold.fold_no_emit(a.m, a.bm, t.n);
+    let (ok_u, up) = bfacts_fold.term_plus(n, if touches then arith.I128_ONE else arith.I128_ZERO);
+    let ok = ok_x && ok_n && ok_u;
+    let first = if ok then bounds_reason.reason_of(a.m, a.bm, a.g, a.fg, blk, NONE, x, up) else bounds_reason.only(bounds_reason.WHY_OVERFLOW);
+    let (r, turn) = decided(a, blk, NONE, first, ok, x, up);
+    return row(a, q, FORM_SLICE, t.side, r, turn, len, k);
+}
+
+pub fn form_of(op: u16) -> u8 {
+    return match op {
+        ops.IR_T_CHECK_DOT_BOUNDS => FORM_INDEX,
+        ops.IR_T_PANIC_DOT_BOUNDS => FORM_SLICE,
+        ops.IR_T_KW_GET | ops.IR_T_KW_SET => FORM_ARRAY,
+        ops.IR_T_VEC_DOT_LOAD_MASKED | ops.IR_T_VEC_DOT_STORE_MASKED | ops.IR_T_VEC_DOT_GATHER | ops.IR_T_VEC_DOT_SCATTER => FORM_LANES,
+        ops.IR_T_VEC_DOT_LOAD_ALIGNED | ops.IR_T_VEC_DOT_STORE_ALIGNED | ops.IR_T_VEC_DOT_STORE_STREAM => FORM_ALIGN,
+        _ => 255u8,
+    };
+}
+
+struct Wanted {
+    any: bool,
+    checks: bool,
+}
+
+fn wanted(m: &model.Module, f: usize, site_on: &[bool]) -> Wanted {
+    let mut o = Wanted.{ any: false, checks: false };
+    if !m.has_body(f) { return o; }
+    let blo = m.fn_blk_lo[f] as usize;
+    for b in blo..blo + m.fn_blk_n[f] as usize {
+        let lo = m.blk_ins_lo[b] as usize;
+        for r in lo..lo + m.blk_ins_n[b] as usize {
+            let s = m.ins_site[r];
+            if s == NONE || !site_on[s as usize] { continue; }
+            let form = form_of(m.ins_op[r]);
+            if form != 255 { o.any = true; }
+            if form == FORM_INDEX { o.checks = true; }
+        }
+    }
+    return o;
+}
+
+fn one_fn(m: &model.Module, f: usize, site_on: &[bool], cl: &witness.Claims, ids: known.PanicIds, ca: &mut bfacts.Cache, bo: &mut bfacts.Body, out: &mut vec.Vec<Row>) {
+    let w = wanted(m, f, site_on);
+    if !w.any { return; }
+    bo.set(m, f);
+    let fg = bfacts.facts(m, &bo.bm, &bo.g, cl, ca).into_graph();
+    let a = Ask.{ m: m, bm: &bo.bm, g: &bo.g, fg: &fg };
+    let mut gone = col.filled(bo.bm.ni, false);
+    if w.checks {
+        let (_, p) = bprove.prove_func(m, f, cl);
+        for q in p.w.rm_inst.as_slice() { gone[*q as usize] = true; }
+    }
+    for q in 0..bo.bm.ni {
+        let r = bo.bm.inst_row[q] as usize;
+        let s = m.ins_site[r];
+        if s == NONE || !site_on[s as usize] || !bo.g.reach[bo.bm.block_of[q] as usize] { continue; }
+        let at = q as% u32;
+        let form = form_of(m.ins_op[r]);
+        if form == FORM_INDEX {
+            out.push(index_row(&a, at, gone[q]));
+        } else if form == FORM_SLICE {
+            out.push(panic_row(&a, at));
+        } else if form == FORM_ARRAY {
+            let (yes, kind) = traps.trap_in_fn(m, bo.bm.vlo, bo.bm.clo, r, ids.req_fail, ids.ens_fail);
+            let v = m.opnd_id[m.ins_opnd_lo[r] as usize] as usize;
+            if yes && kind == traps.PK_BOUNDS { out.push(array_row(&a, at, m.val_ty[bo.bm.vlo + v])); }
+        } else if form == FORM_LANES || form == FORM_ALIGN {
+            out.push(row(&a, at, form, SIDE_INDEX, bounds_reason.only(bounds_reason.WHY_NOT_LOOKED_AT), bounds_loop.NO_TURN, LEN_UNKNOWN, 0));
+        }
+    }
+}
+
+struct Run {
+    lo: usize,
+    hi: usize,
+    out: vec.Vec<Row>,
+}
+
+pub fn kept(m: &model.Module, site_on: &[bool]) -> vec.Vec<Row> {
+    return kept_in(m, site_on, m.run_count());
+}
+
+pub fn kept_in(m: &model.Module, site_on: &[bool], runs_n: usize) -> vec.Vec<Row> {
+    let ids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, ids.req_fail, ids.ens_fail);
+    let cuts = m.fn_runs(runs_n);
+    let mut runs = vec.Vec::<Run>.with_capacity(cuts.len());
+    for k in 0..cuts.len() - 1 { runs.push(Run.{ lo: cuts[k], hi: cuts[k + 1], out: vec.Vec::<Row>.new() }); }
+    let clr = &cl;
+    thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut Run) {
+        let mut ca = bfacts.cache_new();
+        let mut bo = bfacts.Body.new();
+        for f in r.lo..r.hi { one_fn(m, f, site_on, clr, ids, &mut ca, &mut bo, &mut r.out); }
+    });
+    let mut out = vec.Vec::<Row>.new();
+    for k in 0..runs.len() { out.extend_from_slice(runs[k].out.as_slice()); }
+    return out;
+}

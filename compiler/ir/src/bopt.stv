@@ -358,7 +358,7 @@ pub fn product_of(x: Span, y: Span) -> (bool, Span) {
     return (true, both(ab, cd));
 }
 
-fn both(x: Span, y: Span) -> Span {
+pub fn both(x: Span, y: Span) -> Span {
     return Span.{ lo: if arith.i128_lt(x.lo, y.lo) then x.lo else y.lo, hi: if arith.i128_lt(x.hi, y.hi) then y.hi else x.hi };
 }
 
@@ -373,14 +373,14 @@ fn shifted_right(x: Span, y: Span, bits: u64) -> (bool, Span) {
     return (true, words(if y.hi.lo >= bits then 0 else x.lo.lo >> y.hi.lo, x.hi.lo >> y.lo.lo));
 }
 
-fn anded(x: Span, y: Span) -> (bool, Span) {
+pub fn anded(x: Span, y: Span) -> (bool, Span) {
     if !x.small() && !y.small() { return (false, NOTHING); }
     if !y.small() { return (true, words(0, x.hi.lo)); }
     if !x.small() { return (true, words(0, y.hi.lo)); }
     return (true, words(0, if x.hi.lo < y.hi.lo then x.hi.lo else y.hi.lo));
 }
 
-fn joined(x: Span, y: Span) -> (bool, Span) {
+pub fn joined(x: Span, y: Span) -> (bool, Span) {
     if !x.small() || !y.small() { return (false, NOTHING); }
     let z = (x.hi.lo | y.hi.lo).clz() as u64;
     return (true, words(0, if z == 0 then 0xffff_ffff_ffff_ffff else (1u64 << (64 - z)) - 1));

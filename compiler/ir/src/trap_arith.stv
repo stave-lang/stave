@@ -1,0 +1,394 @@
+import arith;
+import baudit;
+import bfacts;
+import bfacts_fold;
+import bounds_kept;
+import bounds_reason;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.perm;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+import traps;
+import types;
+import vtypes;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub const WHY_TESTED: u8 = 14;
+pub const WHY_COUNTER: u8 = 15;
+pub const WHY_BY_TYPE: u8 = 16;
+
+const EXTENT_STEPS: u32 = 256;
+const PARAM_STEPS: usize = 64;
+const CAST_STEPS: usize = 8;
+
+const SAFE: u8 = 0;
+const FAILS: u8 = 1;
+const OPEN: u8 = 2;
+
+struct Range {
+    lo: arith.I128,
+    hi: arith.I128,
+}
+
+impl Copy for Range {}
+
+pub struct Back {
+    to: vec.Vec<u32>,
+    fact: vec.Vec<u32>,
+}
+
+pub fn back_of(fg: &bfacts.FuncGraph) -> Back {
+    let mut to = vec.Vec::<u32>.with_capacity(fg.fact.len());
+    for fi in 0..fg.fact.len() { to.push(fg.fact[fi].to); }
+    let ord = sort.sort_perm(to.as_slice());
+    return Back.{ to: perm.gather(to.as_slice(), ord.as_slice()), fact: ord };
+}
+
+view struct At {
+    a: &bounds_kept.Ask,
+    back: &Back,
+    blk: u32,
+    at: u32,
+}
+
+struct Known {
+    ok: bool,
+    ty: Range,
+    fact: Range,
+    cut: bool,
+    term: bfacts_fold.Term,
+    folds: bool,
+}
+
+impl Copy for Known {}
+
+fn just(c: arith.I128) -> Range {
+    return Range.{ lo: c, hi: c };
+}
+
+fn of_type(bits: u8, signed: bool) -> Range {
+    let (lo, hi) = arith.i128_int_range(bits, signed);
+    return Range.{ lo: lo, hi: hi };
+}
+
+fn node_range(a: &bounds_kept.Ask, node: u32) -> Range {
+    let (kind, v, _) = bfacts_fold.node_of(node);
+    if kind == witness.ND_ZERO { return just(arith.I128_ZERO); }
+    if kind == witness.ND_LEN { return of_type(64, false); }
+    let (ok, signed, bits) = bfacts_fold.int_ty(a.m, a.bm, v);
+    if kind == witness.ND_VAL && ok { return of_type(bits, signed); }
+    return Range.{ lo: of_type(64, true).lo, hi: of_type(64, false).hi };
+}
+
+fn better(down: bool, was: arith.I128, now: arith.I128) -> arith.I128 {
+    let closer = if down then arith.i128_lt(was, now) else arith.i128_lt(now, was);
+    return if closer then now else was;
+}
+
+fn extent(p: &At, start: u32, down: bool) -> (arith.I128, bool) {
+    let a = p.a;
+    let frm = a.fg.frm.as_slice();
+    let keys = if down then p.back.to.as_slice() else frm;
+    let own = node_range(a, start);
+    let mut best = if down then own.lo else own.hi;
+    let mut node = vec.Vec::<u32>.new();
+    let mut dist = vec.Vec::<arith.I128>.new();
+    let mut work = vec.Vec::<usize>.new();
+    node.push(start);
+    dist.push(arith.I128_ZERO);
+    work.push(0);
+    let mut head: usize = 0;
+    let mut steps: u32 = 0;
+    while head < work.len() {
+        let s = work[head];
+        head = head + 1;
+        let u = node[s];
+        for k in search.lower_bound(keys, u)..keys.len() {
+            if keys[k] != u { break; }
+            let fi = if down then p.back.fact[k] as usize else k;
+            let e = &a.fg.fact[fi];
+            let to = if down then frm[fi] else e.to;
+            if to == u || !bfacts.holds(a.g, e.blk, e.after, p.blk, p.at) { continue; }
+            steps = steps + 1;
+            if steps > EXTENT_STEPS { return (best, true); }
+            let (ok, d) = arith.i128_checked_add(dist[s], e.w);
+            if !ok { continue; }
+            let far = node_range(a, to);
+            let (ok_c, c) = if down then arith.i128_checked_sub(far.lo, d) else arith.i128_checked_add(far.hi, d);
+            if ok_c { best = better(down, best, c); }
+            if to == bfacts_fold.ZERO { continue; }
+            let mut t: usize = 0;
+            while t < node.len() && node[t] != to { t = t + 1; }
+            if t == node.len() {
+                node.push(to);
+                dist.push(d);
+            } else if arith.i128_lt(d, dist[t]) {
+                dist[t] = d;
+            } else {
+                continue;
+            }
+            work.push(t);
+        }
+    }
+    return (best, false);
+}
+
+fn typed(a: &bounds_kept.Ask, x: bfacts_fold.Opnd) -> (bool, Range) {
+    let (is_c, c) = bfacts_fold.int_const(a.m, a.bm, x);
+    if is_c { return (true, just(c)); }
+    let mut cur = x;
+    for _ in 0..CAST_STEPS {
+        let d = baudit.def_inst_of(a.bm, cur);
+        if d == NONE { break; }
+        let row = a.bm.inst_row[d as usize] as usize;
+        let op = a.m.ins_op[row];
+        if (op != ops.IR_T_KW_CAST && op != ops.IR_T_CAST_DOT_WRAP && op != ops.IR_T_CAST_DOT_SAT) || a.m.ins_opnd_n[row] != 1 { break; }
+        let src = bfacts_fold.opnd_at(a.m, a.m.ins_opnd_lo[row] as usize);
+        if src.kind != model.O_VALUE || !bfacts_fold.widens(a.m, a.bm, src.id, cur.id) { break; }
+        cur = src;
+    }
+    if cur.kind != model.O_VALUE { return (false, just(arith.I128_ZERO)); }
+    let (ok, signed, bits) = bfacts_fold.int_ty(a.m, a.bm, cur.id);
+    return (ok, of_type(bits, signed));
+}
+
+fn moved(c: arith.I128, k: arith.I128, else_c: arith.I128) -> arith.I128 {
+    let (ok, r) = arith.i128_checked_add(c, k);
+    return if ok then r else else_c;
+}
+
+fn known(p: &At, x: bfacts_fold.Opnd) -> Known {
+    let (ok, ty) = typed(p.a, x);
+    let (folds, term) = bfacts_fold.fold_no_emit(p.a.m, p.a.bm, x);
+    let mut o = Known.{ ok: ok, ty: ty, fact: ty, cut: false, term: term, folds: folds };
+    if !ok || arith.i128_eq(ty.lo, ty.hi) { return o; }
+    if !folds {
+        o.cut = true;
+        return o;
+    }
+    let k = bfacts_fold.term_k(term);
+    let (hi, cut_hi) = extent(p, term.node, false);
+    let (lo, cut_lo) = extent(p, term.node, true);
+    o.cut = cut_hi || cut_lo;
+    o.fact = Range.{ lo: better(true, ty.lo, moved(lo, k, ty.lo)), hi: better(false, ty.hi, moved(hi, k, ty.hi)) };
+    return o;
+}
+
+fn within(r: Range, lo: arith.I128, hi: arith.I128) -> u8 {
+    if arith.i128_le(lo, r.lo) && arith.i128_le(r.hi, hi) { return SAFE; }
+    return if arith.i128_lt(r.hi, lo) || arith.i128_lt(hi, r.lo) then FAILS else OPEN;
+}
+
+fn product(x: Range, y: Range) -> Range {
+    let xs = [x.lo, x.lo, x.hi, x.hi];
+    let ys = [y.lo, y.hi, y.lo, y.hi];
+    let mut r = Range.{ lo: arith.I128_MAX, hi: arith.I128_MIN };
+    for k in 0..4usize {
+        let (ok, v) = arith.i128_checked_mul(xs[k], ys[k]);
+        let c = if ok then v else arith.I128_MAX;
+        r.lo = better(false, r.lo, c);
+        r.hi = better(true, r.hi, c);
+    }
+    return r;
+}
+
+fn sum(x: Range, y: Range) -> Range {
+    return Range.{ lo: moved(x.lo, y.lo, arith.I128_MIN), hi: moved(x.hi, y.hi, arith.I128_MAX) };
+}
+
+fn turned(x: Range) -> Range {
+    return Range.{ lo: arith.i128_checked_neg(x.hi).1, hi: arith.i128_checked_neg(x.lo).1 };
+}
+
+fn is_only(x: Range, c: arith.I128) -> bool {
+    return arith.i128_eq(x.lo, c) && arith.i128_eq(x.hi, c);
+}
+
+fn lacks(x: Range, c: arith.I128) -> bool {
+    return arith.i128_lt(c, x.lo) || arith.i128_lt(x.hi, c);
+}
+
+fn is_shift(op: u16) -> bool {
+    return op == ops.IR_T_KW_SHL || op == ops.IR_T_KW_SHR;
+}
+
+fn is_div(op: u16) -> bool {
+    return op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM;
+}
+
+fn judged(op: u16, kind: u8, t: arith.IntTy, x: Range, y: Range) -> u8 {
+    if is_shift(op) { return within(y, arith.I128_ZERO, arith.i128_from_u64(t.bits as u64 - 1)); }
+    if is_div(op) {
+        let bad = if kind == traps.PK_DIV_BY_ZERO then arith.I128_ZERO else arith.i128_from_i64(-1);
+        let least = kind == traps.PK_OVERFLOW;
+        if lacks(y, bad) || (least && lacks(x, t.min())) { return SAFE; }
+        return if is_only(y, bad) && (!least || is_only(x, t.min())) then FAILS else OPEN;
+    }
+    let r = if op == ops.IR_T_KW_ADD then sum(x, y) else if op == ops.IR_T_KW_SUB then sum(x, turned(y)) else if op == ops.IR_T_KW_NEG then turned(x) else product(x, y);
+    return within(r, t.min(), t.max());
+}
+
+fn tested(p: &At, x: &Known) -> bool {
+    let a = p.a;
+    if !x.folds || x.term.node == bfacts_fold.ZERO { return false; }
+    let n = x.term.node;
+    if bounds_reason.tested(a.fg, a.g, p.blk, p.at, n) { return true; }
+    let to = p.back.to.as_slice();
+    for k in search.lower_bound(to, n)..to.len() {
+        if to[k] != n { break; }
+        let fi = p.back.fact[k] as usize;
+        let e = &a.fg.fact[fi];
+        if a.fg.frm[fi] != n && e.sk != witness.SRC_RANGE && bfacts.holds(a.g, e.blk, e.after, p.blk, p.at) { return true; }
+    }
+    return false;
+}
+
+fn goes_back(a: &bounds_kept.Ask, x: bfacts_fold.Opnd, r: u32) -> bool {
+    if x.kind != model.O_VALUE { return false; }
+    let mut seen = vec.Vec::<u32>.new();
+    seen.push(x.id);
+    let mut head: usize = 0;
+    while head < seen.len() && seen.len() <= PARAM_STEPS {
+        let (is_p, b, j) = bounds_reason.param_of(a.m, a.bm, bfacts_fold.opnd_val(seen[head]));
+        head = head + 1;
+        if !is_p { continue; }
+        let es = bounds_reason.in_edges(a.m, a.bm, a.g, b);
+        for e in es.as_slice() {
+            let (ok, v) = bounds_reason.edge_arg(a.m, *e, j);
+            if !ok || v.kind != model.O_VALUE { continue; }
+            if v.id == r { return true; }
+            if !bounds_reason.among(seen.as_slice(), v.id) { seen.push(v.id); }
+        }
+    }
+    return false;
+}
+
+fn is_counter(a: &bounds_kept.Ask, q: u32, op: u16, x: bfacts_fold.Opnd, y: bfacts_fold.Opnd) -> bool {
+    if op != ops.IR_T_KW_ADD && op != ops.IR_T_KW_SUB { return false; }
+    let r = a.m.ins_res[a.bm.inst_row[q as usize] as usize];
+    if r == NONE { return false; }
+    if bfacts_fold.int_const(a.m, a.bm, y).0 { return goes_back(a, x, r); }
+    return op == ops.IR_T_KW_ADD && bfacts_fold.int_const(a.m, a.bm, x).0 && goes_back(a, y, r);
+}
+
+fn no_less(p: &At, y: &Known, x: &Known) -> bounds_reason.Reason {
+    let (ok, up) = bfacts_fold.term_plus(x.term, arith.I128_ONE);
+    if !x.folds || !y.folds || !ok { return bounds_reason.only(bounds_reason.WHY_NO_FACT); }
+    return bounds_reason.reason_of(p.a.m, p.a.bm, p.a.g, p.a.fg, p.blk, p.at, y.term, up);
+}
+
+fn past_least(p: &At, x: &Known, y: &Known) -> bool {
+    let (ok, next) = arith.i128_checked_add(x.fact.lo, arith.I128_ONE);
+    return ok && is_only(y.ty, next) && never_is(p, x, x.fact.lo);
+}
+
+fn never_is(p: &At, y: &Known, c: arith.I128) -> bool {
+    let none: [u32; 0] = [];
+    return y.folds && bounds_reason.apart(p.a.m, p.a.bm, p.a.g, p.blk, y.term, bfacts_fold.term_const_wide(c), &none, false);
+}
+
+pub fn reason(a: &bounds_kept.Ask, back: &Back, q: u32, kind: u8) -> bounds_reason.Reason {
+    let row = a.bm.inst_row[q as usize] as usize;
+    let blk = a.bm.block_of[q as usize];
+    let op = a.m.ins_op[row];
+    if !a.g.reach[blk as usize] { return bounds_reason.only(bounds_reason.WHY_UNREACHED); }
+    let c = vtypes.classify(a.m, a.m.ins_ty[row]);
+    if c.k != vtypes.K_INT { return vector_reason(a, row); }
+    let t = arith.IntTy.new(c.bits as% u8, c.signed);
+    let ol = a.m.ins_opnd_lo[row] as usize;
+    let xo = bfacts_fold.opnd_at(a.m, ol);
+    let yo = if a.m.ins_opnd_n[row] > 1 then bfacts_fold.opnd_at(a.m, ol + 1) else xo;
+    let p = At.{ a: a, back: back, blk: blk, at: q };
+    let x = known(&p, xo);
+    let y = known(&p, yo);
+    if !x.ok || !y.ok { return bounds_reason.only(bounds_reason.WHY_NOT_LOOKED_AT); }
+    if judged(op, kind, t, x.ty, y.ty) == SAFE { return bounds_reason.only(WHY_BY_TYPE); }
+    let said = judged(op, kind, t, x.fact, y.fact);
+    let near = if op == ops.IR_T_KW_SUB && !t.signed then no_less(&p, &y, &x) else bounds_reason.only(bounds_reason.WHY_NO_FACT);
+    let bad = if kind == traps.PK_DIV_BY_ZERO then arith.I128_ZERO else arith.i128_from_i64(-1);
+    let never = (is_div(op) && never_is(&p, &y, bad)) || (op == ops.IR_T_KW_SUB && !t.signed && past_least(&p, &x, &y));
+    if said == SAFE || never || near.why == bounds_reason.WHY_PROVED || near.why == bounds_reason.WHY_NOT_EQUAL { return bounds_reason.only(bounds_reason.WHY_PROVED); }
+    if near.why == bounds_reason.WHY_UNREACHED || bounds_kept.unreached_at(a, blk, q) { return bounds_reason.only(bounds_reason.WHY_UNREACHED); }
+    if said == FAILS || near.why == bounds_reason.WHY_ALWAYS { return bounds_reason.only(bounds_reason.WHY_ALWAYS); }
+    if near.why == bounds_reason.WHY_WEAK { return near; }
+    if is_shift(op) && arith.i128_lt(y.fact.hi, y.ty.hi) {
+        let (ok, slack) = arith.i128_to_u64(arith.i128_checked_sub(y.fact.hi, arith.i128_from_u64(t.bits as u64)).1);
+        if ok { return bounds_reason.Reason.{ why: bounds_reason.WHY_WEAK, op: NONE, slack: slack }; }
+    }
+    if is_counter(a, q, op, xo, yo) { return bounds_reason.only(WHY_COUNTER); }
+    let only_y = is_shift(op) || (is_div(op) && kind == traps.PK_DIV_BY_ZERO);
+    let stopped = near.why == bounds_reason.WHY_STEPS && y.term.node != bfacts_fold.ZERO;
+    if y.cut || stopped || (!only_y && x.cut) { return bounds_reason.only(bounds_reason.WHY_STEPS); }
+    return bounds_reason.only(if tested(&p, &y) || (!only_y && tested(&p, &x)) then WHY_TESTED else bounds_reason.WHY_NO_FACT);
+}
+
+fn vector_reason(a: &bounds_kept.Ask, row: usize) -> bounds_reason.Reason {
+    return bounds_reason.only(if vector_kinds(a.m, a.bm.clo, row) == 0 then WHY_BY_TYPE else bounds_reason.WHY_NOT_LOOKED_AT);
+}
+
+pub fn bit(kind: u8) -> u32 {
+    return 1u32 << (kind as u32);
+}
+
+fn const_opnd(m: &model.Module, clo: usize, o: usize) -> (bool, arith.I128) {
+    if m.opnd_kind[o] != model.O_CONST { return (false, arith.I128_ZERO); }
+    let c = clo + m.opnd_id[o] as usize;
+    if m.const_kind[c] != model.C_INT { return (false, arith.I128_ZERO); }
+    let w = m.const_bits[c] as usize;
+    return (true, arith.I128.{ hi: m.wide.hi[w], lo: m.wide.lo[w] });
+}
+
+fn div_kinds(signed: bool, is_c: bool, c: arith.I128) -> u32 {
+    let zero: u32 = if is_c && !arith.i128_eq(c, arith.I128_ZERO) then 0 else bit(traps.PK_DIV_BY_ZERO);
+    let least: u32 = if !signed || (is_c && !arith.i128_eq(c, arith.i128_from_i64(-1))) then 0 else bit(traps.PK_OVERFLOW);
+    return zero | least;
+}
+
+fn vector_kinds(m: &model.Module, clo: usize, row: usize) -> u32 {
+    let op = m.ins_op[row];
+    let (ok, _, lane, _) = vtypes.vec_shape(m, m.ins_ty[row]);
+    let shifts = op == ops.IR_T_VEC_DOT_SHL || op == ops.IR_T_VEC_DOT_SHR;
+    if !ok || m.ins_opnd_n[row] < 2 { return bit(if shifts then traps.PK_OVERFLOW else traps.PK_DIV_BY_ZERO); }
+    let (is_c, c) = const_opnd(m, clo, m.ins_opnd_lo[row] as usize + 1);
+    if !shifts { return div_kinds(lane.signed, is_c, c); }
+    let fits = is_c && within(just(c), arith.I128_ZERO, arith.i128_from_u64(lane.bits as u64 - 1)) == SAFE;
+    return if fits then 0 else bit(traps.PK_OVERFLOW);
+}
+
+pub fn kinds(m: &model.Module, clo: usize, row: usize, told: u8) -> u32 {
+    let op = m.ins_op[row];
+    let mut set = bit(told);
+    if is_div(op) {
+        let (is_c, c) = const_opnd(m, clo, m.ins_opnd_lo[row] as usize + 1);
+        set = div_kinds(vtypes.classify(m, m.ins_ty[row]).signed, is_c, c);
+    } else if op == ops.IR_T_VEC_DOT_SHL || op == ops.IR_T_VEC_DOT_SHR || op == ops.IR_T_VEC_DOT_DIV_LANES || op == ops.IR_T_VEC_DOT_DIV_CONST {
+        set = vector_kinds(m, clo, row);
+    }
+    return if set == 0 then bit(told) else set;
+}
+
+pub fn assert_reason(a: &bounds_kept.Ask, back: &Back, q: u32) -> bounds_reason.Reason {
+    let b = a.bm.block_of[q as usize];
+    if !a.g.reach[b as usize] { return bounds_reason.only(bounds_reason.WHY_UNREACHED); }
+    let unlooked = bounds_reason.only(bounds_reason.WHY_NOT_LOOKED_AT);
+    let (ok, top, on) = a.g.edge_cond(a.m, a.bm.blo, b as usize);
+    if !ok { return unlooked; }
+    let (ok_c, eff, _, lo, hi) = bfacts.cond_cmp(a.m, a.bm, bfacts_fold.opnd_at(a.m, top as usize), on);
+    if !ok_c || eff != 3 { return unlooked; }
+    let p = At.{ a: a, back: back, blk: a.g.single_from[b as usize], at: NONE };
+    let x = known(&p, lo);
+    let y = known(&p, hi);
+    if !x.ok || !y.ok { return unlooked; }
+    if arith.i128_le(x.ty.hi, y.ty.lo) { return bounds_reason.only(WHY_BY_TYPE); }
+    let near = no_less(&p, &x, &y);
+    if arith.i128_le(x.fact.hi, y.fact.lo) || near.why == bounds_reason.WHY_PROVED || near.why == bounds_reason.WHY_NOT_EQUAL { return bounds_reason.only(bounds_reason.WHY_PROVED); }
+    if near.why == bounds_reason.WHY_UNREACHED || bounds_kept.unreached_at(a, p.blk, NONE) { return bounds_reason.only(bounds_reason.WHY_UNREACHED); }
+    if arith.i128_lt(y.fact.hi, x.fact.lo) || near.why == bounds_reason.WHY_ALWAYS { return bounds_reason.only(bounds_reason.WHY_ALWAYS); }
+    if x.cut || y.cut || near.why == bounds_reason.WHY_STEPS { return bounds_reason.only(bounds_reason.WHY_STEPS); }
+    return bounds_reason.only(if tested(&p, &x) || tested(&p, &y) then WHY_TESTED else bounds_reason.WHY_NO_FACT);
+}

@@ -60,8 +60,8 @@ also has `[lib]`: it builds that one as a C library. In a `bin` package `[lib]` 
 In a library `Mutex.lock`, `try_lock`, `lock_pair`, and `Once.get_or_init` have the effect `trap` ("Panics":
 a poisoned lock), so a fn `without(trap)` that locks compiles in an executable and is E1401 in a library.
 
-`stave check` reports them too (E0108 only `build`). `stave effects`, `loops`, and `dup` read a library
-as an executable's code and do not.
+`stave check` reports them too (E0108 only `build`). `stave effects`, `loops`, `dup`,
+`bounds-report`, and `trap-report` read a library as an executable's code and do not.
 
 ### Link
 

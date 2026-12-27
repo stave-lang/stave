@@ -187,6 +187,12 @@ pub fn root_dir(root: &str) -> string.String {
 
 // Parses the arguments after `loops`. `Ok(true)` requests the usage line.
 pub fn parse_loops_args(args: &[string.String], root_out: &mut string.String, target_out: &mut string.String, json_out: &mut bool, all_out: &mut bool) -> Result<bool, string.String> {
+    let mut none = false;
+    let mut value = string.String.new();
+    return parse_report_args("loops", "", "", args, root_out, target_out, json_out, all_out, &mut none, &mut value);
+}
+
+pub fn parse_report_args(cmd: &str, extra: &str, valued: &str, args: &[string.String], root_out: &mut string.String, target_out: &mut string.String, json_out: &mut bool, all_out: &mut bool, extra_out: &mut bool, value_out: &mut string.String) -> Result<bool, string.String> {
     let mut root_set = false;
     let mut target_set = false;
     let mut i: usize = 0;
@@ -195,7 +201,7 @@ pub fn parse_loops_args(args: &[string.String], root_out: &mut string.String, ta
         i = i + 1;
         let ab = a.as_bytes();
         if text.eq_str(ab, "--") {
-            return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave loops`"));
+            return Result.Err(f"`--` is only accepted by `stave run`, not `stave {cmd}`");
         }
         if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
             return Result.Ok(true);
@@ -214,10 +220,12 @@ pub fn parse_loops_args(args: &[string.String], root_out: &mut string.String, ta
         let is_json = text.eq_str(fb, "--json");
         let is_all = text.eq_str(fb, "--all");
         let is_target = text.eq_str(fb, "--target");
-        if !is_json && !is_all && !is_target {
-            return Result.Err(f"`stave loops` does not take {flag}");
+        let is_extra = mem.str_bytes(extra).len() > 0 && text.eq_str(fb, extra);
+        let is_valued = mem.str_bytes(valued).len() > 0 && text.eq_str(fb, valued);
+        if !is_json && !is_all && !is_target && !is_extra && !is_valued {
+            return Result.Err(f"`stave {cmd}` does not take {flag}");
         }
-        if is_target {
+        if is_target || is_valued {
             let mut val = string.String.new();
             match inline {
                 Option.Some(v) => { val = v; }
@@ -228,6 +236,11 @@ pub fn parse_loops_args(args: &[string.String], root_out: &mut string.String, ta
                 }
             }
             if val.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+            if is_valued {
+                if value_out.len() > 0 { return Result.Err(f"{flag} given twice"); }
+                *value_out = val;
+                continue;
+            }
             if target_set { return Result.Err(f"{flag} given twice"); }
             *target_out = val;
             target_set = true;
@@ -236,6 +249,9 @@ pub fn parse_loops_args(args: &[string.String], root_out: &mut string.String, ta
             if is_json {
                 if *json_out { return Result.Err(f"{flag} given twice"); }
                 *json_out = true;
+            } else if is_extra {
+                if *extra_out { return Result.Err(f"{flag} given twice"); }
+                *extra_out = true;
             } else {
                 if *all_out { return Result.Err(f"{flag} given twice"); }
                 *all_out = true;

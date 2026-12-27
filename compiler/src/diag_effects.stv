@@ -31,6 +31,7 @@ import stmts;
 import tc_rows;
 import tc_traits;
 import text;
+import trap_ir;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -678,6 +679,7 @@ pub fn run_pass(
     report: bool,
     all: bool,
     kept: &mut cg_ext.CgExt,
+    keep: &mut trap_ir.Keep,
 ) -> (u8, u8, vec.Vec<u8>, Option<effects.EffectSets>) {
     let (row_lo, rows) = callgraph.rows_by_decl(&tc.fx, ds.decls());
     match kinds_of(lo_opt, bk_opt) {
@@ -692,7 +694,7 @@ pub fn run_pass(
     let callers = cg_flow.Callers.new(cg);
     let mut pl = effects_ir.plan_for(cg, ce, sg, lx, set, t, dev.as_slice());
     if fl.link & files.LINK_HOSTED != 0 { pl.deny_exports(cg, sg, ds, effects.E_IO); }
-    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, dev.as_slice(), x86, target_row, baseline, all);
+    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, dev.as_slice(), x86, target_row, baseline, all, keep);
     if ir_out.status != effects_ir.ST_OK {
         let effects_ir.RunOut.{ status, why, err_msg, has_ir: _, ir: _, proved: _, cdiags: _ } = ir_out;
         return (status, why, err_msg, Option.None);

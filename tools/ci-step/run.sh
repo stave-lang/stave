@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|a64-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|c-call-gate|randprog|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|a64-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|c-call-gate|trap-gate [PROGRAM...]|randprog|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -350,6 +350,9 @@ EOF
   wasm-gate) sh tools/ci-step/wasm-gate.sh ;;
   native-lib-gate) sh tools/ci-step/native-lib-gate.sh ;;
   c-call-gate) sh tools/ci-step/c-call-gate.sh ;;
+  trap-gate)
+           if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
+           sh tools/ci-step/stage1-trap-gate.sh "$@" ;;
   randprog)
            if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
            sh tools/ci-step/randprog.sh "$@" ;;

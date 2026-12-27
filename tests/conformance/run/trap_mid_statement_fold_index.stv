@@ -1,0 +1,39 @@
+//~ EXIT 101
+//~ STDOUT trap_mid_statement.stdout
+//~ STDERR-CONTAINS "panic: Bounds at trap_mid_statement_fold_index.stv:29:31 in main.f"
+import std.io;
+
+struct D {
+    pub id: u32,
+}
+
+impl Drop for D {
+    fn drop(&mut self) {
+        let i = self.id;
+        io.print(f"d{i} ");
+    }
+}
+
+fn mk(i: u32) -> D {
+    return D.{ id: i };
+}
+
+fn rd(d: &D) -> u32 {
+    return d.id;
+}
+
+fn f<T>(k: u32) -> u32 {
+    let small = [1u32, 2u32];
+    let i: usize = 6;
+    let d = mk(1);
+    let x = rd(&mk(2)) + small[i] + rd(&mk(3));
+    let e = mk(4);
+    return x + k + d.id + e.id;
+}
+
+fn main() -> i32 {
+    io.print("before\n");
+    let w = f::<u8>(0);
+    io.print(f"after {w}\n");
+    return 0;
+}

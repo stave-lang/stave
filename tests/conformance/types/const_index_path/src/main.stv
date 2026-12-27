@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+import k;
+
+fn through_module(a: [u8; 4]) -> u8 {
+    let x = a[k.N]; //~ ERROR E0225
+    let y = a[k.S]; //~ ERROR E0225
+    let n = a[0..=k.N].len(); //~ ERROR E0225
+    let ok = a[k.BELOW];
+    let all = a[0..k.N].len();
+    let none = a[k.N..].len();
+    return ok;
+}
+
+fn private(a: [u8; 4], x: u32) {
+    let y = a[k.HIDDEN]; //~ ERROR E0106
+    let n = a[0..k.HIDDEN].len(); //~ ERROR E0106
+    let r = a[k.HIDDEN..1].len(); //~ ERROR E0106
+    let z = x << k.HIDDEN_BITS; //~ ERROR E0106
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -1,0 +1,65 @@
+//~ CHECK-ONLY
+import std.vec;
+
+const FIVE: usize = 5;
+static THREE: usize = 3;
+
+fn past_array(a: [u8; 4]) {
+    let n0 = a[5..].len(); //~ ERROR E0225
+    let n1 = a[0..5].len(); //~ ERROR E0225
+    let n2 = a[1..=4].len(); //~ ERROR E0225
+    let n3 = a[5..5].len(); //~ ERROR E0225
+    let n4 = a[2..5].len(); //~ ERROR E0225
+    let n5 = a[0..=4].len(); //~ ERROR E0225
+    let n6 = a[0..FIVE].len(); //~ ERROR E0225
+    let n7 = a[FIVE..].len(); //~ ERROR E0225
+    let n8 = a[(5)..].len(); //~ ERROR E0225
+    let x = a[2..5][0]; //~ ERROR E0225
+}
+
+fn unknown_other_end(a: [u8; 4], i: usize) {
+    let n0 = a[5..i].len(); //~ ERROR E0225
+    let n1 = a[i..5].len(); //~ ERROR E0225
+    let n2 = a[i..=4].len(); //~ ERROR E0225
+}
+
+fn borrowed(r: &[u8; 4], m: &mut [u8; 4]) {
+    let s = &r[0..5]; //~ ERROR E0225
+    let t = &mut m[5..]; //~ ERROR E0225
+}
+
+fn reversed_array(a: [u8; 4]) {
+    let n0 = a[3..1].len(); //~ ERROR E0225
+    let n1 = a[3..=1].len(); //~ ERROR E0225
+    let n2 = a[4..THREE].len(); //~ ERROR E0225
+}
+
+fn reversed_slice(s: &[u8], m: &mut [u8]) {
+    let n0 = s[3..1].len(); //~ ERROR E0225
+    let n1 = s[3..=1].len(); //~ ERROR E0225
+    let n2 = s[FIVE..THREE].len(); //~ ERROR E0225
+    let t = &mut m[1..0]; //~ ERROR E0225
+}
+
+fn reversed_vec(v: &vec.Vec<u8>, w: vec.Vec<u8>) {
+    let n0 = v[3..1].len(); //~ ERROR E0225
+    let n1 = w[2..=0].len(); //~ ERROR E0225
+}
+
+fn empty() {
+    let z: [u8; 0] = [];
+    let n0 = z[1..].len(); //~ ERROR E0225
+    let n1 = z[0..1].len(); //~ ERROR E0225
+    let n2 = z[0..=0].len(); //~ ERROR E0225
+}
+
+fn dead(a: [u8; 4]) -> usize {
+    if false {
+        return a[0..5].len(); //~ ERROR E0225
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

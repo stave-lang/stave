@@ -4428,7 +4428,7 @@ fn tuple_hint(tab: &types.Table, h: u32, n: usize, k: usize) -> u32 {
     return tab.x(h)[k];
 }
 
-fn arr_len(tab: &types.Table, t: u32) -> (bool, u64) {
+pub fn arr_len(tab: &types.Table, t: u32) -> (bool, u64) {
     if t == NONE || t == types.ERR || tab.tag_of(t) != types.TK_ARRAY { return (false, 0); }
     let xs = tab.x(t);
     if xs.len() < 3 || xs[0] != types.GA_VALUE { return (false, 0); }

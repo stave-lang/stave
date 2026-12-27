@@ -217,15 +217,20 @@ def genLeaf : Ty → G Expr
     return .arrRep (← genLeaf σ) n
   | .unit => return .blit true
 
+def fixIdx (n : Nat) : Expr → Expr
+  | .lit t z => if decide (z < (n : Int)) then .lit t z else .bin .bor (.lit t z) (.lit t 0)
+  | e => e
+
 /-- An index into an array of length `n`: mostly in range, sometimes just past the end or
 far beyond, sometimes computed. -/
 def genIdx (rec : Ty → G Expr) (n : Nat) : G Expr := do
   let k ← rnd 100
   if n > 0 && k < 64 then litOr 35 .usize ((← rnd n : Nat) : Int)
   else if k < 78 then
-    litOr 35 .usize ((← pick [n, n + 1, n + 7, 2 ^ 64 - 1, 2 ^ 63] : Nat) : Int)
+    let z : Nat ← pick [n, n + 1, n + 7, 2 ^ 64 - 1, 2 ^ 63]
+    return fixIdx n (← litOr 35 .usize (z : Int))
   else if n > 0 && k < 90 then return .bin .rem (← rec (.int .usize)) (.lit .usize n)
-  else rec (.int .usize)
+  else return fixIdx n (← rec (.int .usize))
 
 def wrapArg (p : Ty) (a : Expr) : G Expr := do
   let wrap (t : IntTy) : G Expr := do
@@ -931,11 +936,13 @@ def trappingIdx : G Expr := do
 def placeIdx (n : Nat) : G Expr := do
   let k ← rnd 100
   if k < 55 && n > 0 then litOr 40 .usize ((← rnd n : Nat) : Int)
-  else if k < 80 then litOr 40 .usize ((← pick [n, n + 1, 2 ^ 64 - 1] : Nat) : Int)
+  else if k < 80 then
+    let z : Nat ← pick [n, n + 1, 2 ^ 64 - 1]
+    return fixIdx n (← litOr 40 .usize (z : Int))
   else if k < 90 then trappingIdx
   else
     let (_, e) ← operand .usize ((← pick [0, n, n + 1] : Nat) : Int) true
-    return e
+    return fixIdx n e
 
 def trappingVal (τ : Ty) : G Expr := do
   match τ with

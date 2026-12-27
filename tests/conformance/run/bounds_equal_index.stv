@@ -1,0 +1,33 @@
+//~ EXIT 101
+//~ STDOUT bounds_equal_index.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_equal_index.stv:8:6 in main.two_arrays (thread 0)"
+import std.io;
+
+fn two_arrays(t: &[u32; 4], xs: &[u32]) -> u32 {
+    let mut w = [0u32; 4];
+    w[xs.len()] = 1;
+    return t[xs.len()] +% w[0];
+}
+
+fn two_vectors(t: &[u32; 12], u: &[u32; 12], xs: &[u32]) -> u32 {
+    let a = u32x4.load(t, xs.len());
+    let b = u32x4.load(u, xs.len());
+    return (a +% b).reduce_add_wrap();
+}
+
+fn in_a_branch(t: &[u32; 4], u: &[u32; 4], xs: &[u32], b: bool) -> u32 {
+    let first = t[xs.len()];
+    if b { return first +% u[xs.len()]; }
+    return first;
+}
+
+fn main() {
+    let t = [1u32, 2, 3, 4];
+    let long = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let r = two_arrays(&t, &t[0..2]);
+    let v = two_vectors(&long, &long, &t[0..3]);
+    let b = in_a_branch(&t, &t, &t[0..1], true);
+    io.print(f"{r} {v} {b}\n");
+    let z = two_arrays(&t, &t);
+    io.print(f"{z}\n");
+}

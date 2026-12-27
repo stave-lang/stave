@@ -274,7 +274,12 @@ fn push_source_name(out: &mut vec.Vec<u8>, m: &model.Module, f: usize, gargs: &[
     out.push(62);
 }
 
-fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> (u8, u8, vec.Vec<u8>) {
+fn in_package(ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, d: u32, pkg: u32) -> bool {
+    let f = dup_consts.decl_file(ds, md, d);
+    return f != NONE && fl.file_pkg.as_slice()[f as usize] == pkg;
+}
+
+fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64, only: u32, kernels: bool) -> (u8, u8, vec.Vec<u8>) {
     lw_sub.reset_run(lo, ds);
     *module = model.Module.new();
     let x = lw.In.{
@@ -312,6 +317,8 @@ fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs
             let dk = ds.kind.as_slice()[d];
             if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
             if (ds.flags.as_slice()[d] & decls.F_DISPATCH) != 0 { continue; }
+            if !kernels && (ds.flags.as_slice()[d] & decls.F_KERNEL) != 0 { continue; }
+            if only != NONE && !in_package(ds, md, fl, d as% u32, only) { continue; }
             if (sg.sflags.as_slice()[d] & sigs.SF_ABI_INTRINSIC) != 0 { continue; }
             let it = ds.item.as_slice()[d];
             if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { continue; }
@@ -414,16 +421,30 @@ fn generated(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, d: 
     return !set.gen.is_empty() && set.gen.row_at(dup_consts.decl_file(ds, md, d), ds.off.as_slice()[d as usize]) != NONE;
 }
 
-pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &diag_out.FileTable, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, opts: Options) -> Outcome {
+pub struct Lowered {
+    pub status: u8,
+    pub why: u8,
+    pub msg: vec.Vec<u8>,
+    pub m: model.Module,
+    pub lo: lw.Lower,
+}
+
+pub fn lowered(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, only: u32, kernels: bool) -> Lowered {
     let kn = lw_known.build(fl, md, ds, nm, tc);
     let spare = tc_traits.new(sg, ds, fl, md, nm);
     let tq = mem.replace(&mut tc.tq, spare);
     let mut lo = lw.new(tq, bk, ds, sg.cx.tab.len());
     lo.adopt(&mut sg.cx.tab);
     let mut m = model.Module.new();
-    let (status, why, msg) = lower_checked_program(&mut lo, &mut m, sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, &kn, x86, target, base);
+    let (status, why, msg) = lower_checked_program(&mut lo, &mut m, sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, &kn, x86, target, base, only, kernels);
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut tc.tq, &mut lo.tq);
+    return Lowered.{ status: status, why: why, msg: msg, m: m, lo: lo };
+}
+
+pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &diag_out.FileTable, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, opts: Options) -> Outcome {
+    let Lowered.{ status, why, msg, m: made, lo } = lowered(sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, bk, mr, x86, target, base, NONE, true);
+    let mut m = made;
     if status != REP_OK {
         return Outcome.{ status: status, why: why, msg: msg, report: empty_report(opts.min_size) };
     }

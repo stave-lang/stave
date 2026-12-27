@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+import std.gpu;
+
+kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {
+    let a = [1u32, 2];
+    let v = a[1] + a[2]; //~ ERROR E0225
+    match y.at(t) {
+        Option.Some(p) => { *p = v; }
+        Option.None => {}
+    }
+}
+
+fn main() {}

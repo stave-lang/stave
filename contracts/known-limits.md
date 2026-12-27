@@ -312,6 +312,13 @@ that would run.
 - **Const parameters are unsigned integers** (E0201), and a const argument has the type of its
   parameter: a `usize` const cannot be a `Mutex` rank, which is a `u32`.
 - **A `Drop` impl on a call cycle needs `rec fn drop`** (E1402).
+- **A constant index past the length of an array is an error also where no run comes** (E0225, as
+  E0205 for a shift amount): with `const WIDE: bool = false;` and `a: [u8; 4]`,
+  `if WIDE { return a[7]; }` is rejected. Bind the index first: `let i: usize = 7; return a[i];`.
+  An initializer is no exception: with `const N: usize = 2;` and `const T: [u8; N] = [1, 2];`,
+  `const X: u8 = if N > 2 then T[2] else 0;` is rejected, though the arm is not taken. No `let` fits
+  there: write the index as an expression, `T[N + 0]`, or call a fn that binds it. Only in the
+  length of an array type is an arm that is not taken left out.
 - **One type depth limit (1,000)**: a type nested deeper is E0005.
 
 ## 4. Targets and tooling
@@ -338,6 +345,23 @@ that would run.
   `W<Option<(T, u8)>>`, and a `main` that makes a `W<u32>` (15 lines), is refused after about
   75 s and 5 GB: the graph spends about six times as long on each of its nodes as on a plain fn's.
   Stop the type arguments from growing.
+- Beyond E0225, a bounds check that fails in every run that reaches it is no error. `stave
+  bounds-report` and `stave trap-report` list it with class `always` ([cli.md](cli.md)), but such a
+  row can stand at a place of a right program that no run comes to, when only one of these keeps
+  runs out:
+  - an `if` on a constant: `const WIDE: bool = false;`, then
+    `if WIDE { let i: usize = 7; return a[i]; }`;
+  - a test of a value the prover does not follow: a call result, a load, a param of a closure;
+  - a fact on a length or param used through more than one step: `if k < 2 { if k * 4 > 8 { .. } }`,
+    or `if s.len() == 4 { let end = s.len() - s.len() % 8; while i < end { .. } }`;
+  - two tests of one `bool`: `if b { if !b { .. } }`;
+  - a count that a loop makes out of constants: `while v < N { v = v * 2; lg = lg + 1; }`, then
+    `for i in 0..lg - 2 { .. }`;
+  - a `return` that every run takes before it: `for x in xs { if *x == key { return i; } }` where the
+    key is always there, or a call that never comes back for a reason inside the called fn;
+  - its callers: a fn that nobody calls, or only with values that do not reach the place.
+
+  Of a slice, whose length E0225 does not know, `s[0..=18446744073709551615]` is such a row too.
 - `thread.par_for` and `par_for_mut` start their threads at every call and join them before
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a

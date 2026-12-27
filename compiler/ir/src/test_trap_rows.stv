@@ -1,0 +1,285 @@
+import bfindings;
+import bounds_kept;
+import bounds_reason;
+import bprove;
+import bytes;
+import load;
+import model;
+import prims.ragged;
+import read;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.vec;
+import test_wcheck;
+import trap_arith;
+import trap_rows;
+import traps;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 32\ntype t1 int u size\ntype t2 bool\ntype t3 int s 32\ntype t4 slice t0\ntype t5 ref t4\ntype t6 vec t0 4\ntype t7 mask 32 4\ntype t8 array t0 5\ntype t9 tuple t0 t0\ntype t10 slice t0 align 16\ntype t11 ref t10\ntype t12 float 64\ntype t13 fntype t0 -> t0\nsite 0 \"src/a.stv\" 1 1 app.f\nsite 1 \"src/a.stv\" 2 1 app.f\nsite 2 \"src/a.stv\" 3 1 app.f\nsite 3 \"src/a.stv\" 4 1 app.f\n";
+const PANICS: &str = "fn @0 runtime.panic.requires_failed() known {\nb0():\n  panic.contract ()\n  unreachable\n}\nfn @1 runtime.panic.ensures_failed(t0) known {\nb0(%0: t0):\n  panic.contract ()\n  unreachable\n}\n";
+const OPEN: &str = "fn @2 app.f(t0, t0, t3, t3, t5, t1, t8, t6, t7, t11, t12) site 0 {\nb0(%0: t0, %1: t0, %2: t3, %3: t3, %4: t5, %5: t1, %6: t8, %7: t6, %8: t7, %9: t11, %10: t12):\n";
+
+const DIV0: u8 = traps.PK_DIV_BY_ZERO;
+const OVER: u8 = traps.PK_OVERFLOW;
+const BOUNDS: u8 = traps.PK_BOUNDS;
+const CONTRACT: u8 = traps.PK_CONTRACT;
+const UNLOOKED: u8 = bounds_reason.WHY_NOT_LOOKED_AT;
+const NO_FACT: u8 = bounds_reason.WHY_NO_FACT;
+
+fn loaded(parts: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    for k in 0..parts.len() { bytes.push_str(&mut src, parts[k]); }
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn unchanged(m: &model.Module) -> trap_rows.Rows {
+    let ls = trap_rows.before(m);
+    let mut quiet = ragged.Ragged::<u32>.new();
+    let none: [u32; 0] = [];
+    for _ in 0..m.fns() { quiet.push_row(&none); }
+    return trap_rows.after(m, &ls, &trap_rows.Removed.{ proved: vec.Vec::<bprove.Proved>.new().as_slice(), quiet: &quiet, clone_of: &none });
+}
+
+fn rows_of(body: &str) -> trap_rows.Rows {
+    return of_app(unchanged(&loaded(&[PANICS, OPEN, body, "}\n"])));
+}
+
+fn of_app(all: trap_rows.Rows) -> trap_rows.Rows {
+    let mut out = trap_rows.Rows.new();
+    for k in 0..all.base.len() {
+        if all.base[k].f < 2 { continue; }
+        out.base.push(all.base[k]);
+        out.kind.push(all.kind[k]);
+        out.how.push(all.how[k]);
+    }
+    out.calls.extend_from_slice(all.calls.as_slice());
+    out.stray = all.stray;
+    debug.assert(all.silent == 0, "every op that can trap has a row");
+    return out;
+}
+
+fn removed(parts: &[&str]) -> trap_rows.Rows {
+    let mut m = loaded(parts);
+    let fns = m.fns();
+    let ls = trap_rows.before(&m);
+    match bfindings.remove_proven_checks(&mut m, false) {
+        Result.Ok(rem) => {
+            let quiet = trap_rows.quiets(&m, &rem.removal, fns);
+            return trap_rows.after(&m, &ls, &trap_rows.Removed.{ proved: rem.proved.as_slice(), quiet: &quiet, clone_of: rem.removal.unchecked_from.as_slice() });
+        }
+        Result.Err(_) => {
+            debug.assert(false, "the proofs hold");
+            return trap_rows.Rows.new();
+        }
+    }
+}
+
+fn is(rs: &trap_rows.Rows, k: usize, site: u32, form: u8, kind: u8, why: u8) {
+    let n = rs.base.len();
+    debug.assert(k < n, f"row {k} of {n}".as_str());
+    let (s, f, d, w) = (rs.base[k].site, rs.base[k].form, rs.kind[k], rs.base[k].why.why);
+    debug.assert(s == site && f == form && d == kind && w == why, f"row {k}: site {s}, form {f}, kind {d}, why {w}".as_str());
+}
+
+fn count(rs: &trap_rows.Rows, n: usize) {
+    let got = rs.base.len();
+    debug.assert(got == n, f"{got} rows, want {n}".as_str());
+}
+
+test fn every_op_that_can_trap_gives_a_row_of_its_form() {
+    let a = rows_of("  %11 = add t0 %0 %1 !1\n  %12 = sub t0 %0 %1 !1\n  %13 = mul t0 %0 %1 !1\n  %14 = neg t3 %2 !1\n  %15 = shl t0 %0 %1 !1\n  %16 = shr t0 %0 %1 !1\n  ret\n");
+    count(&a, 6);
+    let forms = [trap_rows.FORM_ADD, trap_rows.FORM_SUB, trap_rows.FORM_MUL, trap_rows.FORM_NEG, trap_rows.FORM_SHL, trap_rows.FORM_SHR];
+    for k in 0..6usize { is(&a, k, 1, forms[k], OVER, NO_FACT); }
+    let b = rows_of("  %11 = slice.len t1 %4\n  check.bounds () %5 %11 !2\n  %12 = get t0 %6 %5 !3\n  %13 = set t8 %6 %5 %0 !3\n  ret\n");
+    count(&b, 3);
+    is(&b, 0, 2, bounds_kept.FORM_INDEX, BOUNDS, NO_FACT);
+    is(&b, 1, 3, bounds_kept.FORM_ARRAY, BOUNDS, NO_FACT);
+    is(&b, 2, 3, bounds_kept.FORM_ARRAY, BOUNDS, NO_FACT);
+}
+
+test fn ops_that_can_not_trap_give_no_row() {
+    count(&rows_of("  %11 = add.wrap t0 %0 %1\n  %12 = add.sat t0 %0 %1\n  %13 = add t12 %10 %10\n  %14 = shl t0 %0 3\n  %15 = div t0 %0 7\n  %16 = get t0 %6 4\n  %17 = div t12 %10 %10\n  ret\n"), 0);
+}
+
+test fn a_signed_division_has_two_kinds() {
+    let both = rows_of("  %11 = div t3 %2 %3 !1\n  %12 = rem t3 %2 %3 !2\n  ret\n");
+    count(&both, 4);
+    is(&both, 0, 1, trap_rows.FORM_DIV, OVER, NO_FACT);
+    is(&both, 1, 1, trap_rows.FORM_DIV, DIV0, NO_FACT);
+    is(&both, 2, 2, trap_rows.FORM_REM, OVER, NO_FACT);
+    is(&both, 3, 2, trap_rows.FORM_REM, DIV0, NO_FACT);
+    let one = rows_of("  %11 = div t0 %0 %1 !1\n  %12 = rem t3 %2 -1 !2\n  ret\n");
+    count(&one, 2);
+    is(&one, 0, 1, trap_rows.FORM_DIV, DIV0, NO_FACT);
+    is(&one, 1, 2, trap_rows.FORM_REM, OVER, NO_FACT);
+}
+
+test fn a_vector_op_is_listed_though_nobody_asks_about_it() {
+    let v = rows_of("  %11 = vec.shl t6 %7 %7 !1\n  %12 = vec.shr t6 %7 3 !1\n  %13 = vec.div_lanes t6 %7 %7 !2\n  %14 = vec.div_const t6 %7 7 !2\n  ret\n");
+    count(&v, 4);
+    is(&v, 0, 1, trap_rows.FORM_SHL, OVER, UNLOOKED);
+    is(&v, 1, 1, trap_rows.FORM_SHR, OVER, trap_arith.WHY_BY_TYPE);
+    is(&v, 2, 2, trap_rows.FORM_DIV, DIV0, UNLOOKED);
+    is(&v, 3, 2, trap_rows.FORM_DIV, DIV0, trap_arith.WHY_BY_TYPE);
+}
+
+test fn a_panic_has_the_kind_it_names() {
+    let names = ["bounds", "overflow", "div_by_zero", "assert", "out_of_memory", "unwrap", "unsupported_cpu", "deadlock", "contract"];
+    let kinds = [traps.PK_BOUNDS, traps.PK_OVERFLOW, traps.PK_DIV_BY_ZERO, traps.PK_ASSERT, traps.PK_OUT_OF_MEMORY, traps.PK_UNWRAP, traps.PK_UNSUPPORTED_CPU, traps.PK_DEADLOCK, traps.PK_CONTRACT];
+    for k in 0..names.len() {
+        let name = names[k];
+        let rs = rows_of(f"  panic.{name} () !1\n  unreachable\n".as_str());
+        count(&rs, 1);
+        let kind = rs.kind[0];
+        debug.assert(kind == kinds[k], f"panic.{name} has kind {kind}".as_str());
+    }
+}
+
+test fn a_kept_check_is_listed_and_a_removed_one_is_not() {
+    let body = "  %11 = slice.len t1 %4\n  check.bounds () %5 %11 !1\n  check.bounds () %5 %11 !2\n  %12 = add t0 %0 %1 !3\n  ret\n";
+    let all = rows_of(body);
+    count(&all, 3);
+    is(&all, 1, 2, bounds_kept.FORM_INDEX, BOUNDS, NO_FACT);
+    let left = of_app(removed(&[PANICS, OPEN, body, "}\n"]));
+    count(&left, 2);
+    is(&left, 0, 1, bounds_kept.FORM_INDEX, BOUNDS, NO_FACT);
+    is(&left, 1, 3, trap_rows.FORM_ADD, OVER, NO_FACT);
+    debug.assert(left.stray == 0, "every label has its row");
+}
+
+const POSITIVE: &str = "fn @2 app.pos(t0) -> t0 site 0 {\nb0(%0: t0):\n  %1 = gt t2 %0 0\n  cbr %1 b1() b2()\nb2():\n  call () @0 !1\n  unreachable\nb1():\n  ret %0\n}\n";
+
+test fn a_proved_call_names_the_fn_it_was_copied_from() {
+    let rs = removed(&[PANICS, POSITIVE, "fn @3 app.use(t0) -> t0 site 0 {\nb0(%0: t0):\n  %1 = call t0 @2 5 !2\n  %2 = call t0 @2 %0 !3\n  ret %2\n}\n"]);
+    let app = of_app(rs);
+    count(&app, 1);
+    is(&app, 0, 1, trap_rows.FORM_REQUIRES, CONTRACT, trap_rows.WHY_UNPROVEN);
+    debug.assert(app.how[0] == trap_rows.HOW_ENTRY, "the check is for the callers");
+    let n = app.calls.len();
+    debug.assert(n == 2, f"{n} calls".as_str());
+    let (a, b) = (app.calls[0], app.calls[1]);
+    debug.assert(a.f == 3 && a.to == 2 && a.site == 2 && a.proved, "the proved call");
+    debug.assert(b.f == 3 && b.to == 2 && b.site == 3 && !b.proved, "the other call");
+}
+
+test fn a_result_contract_is_placed_at_the_return() {
+    let rs = rows_of("  %11 = lt t2 %0 5\n  cbr %11 b1() b2()\nb2():\n  call () @1 3 !1\n  unreachable\nb1():\n  ret\n");
+    count(&rs, 1);
+    is(&rs, 0, 3, trap_rows.FORM_ENSURES, CONTRACT, trap_rows.WHY_UNPROVEN);
+    debug.assert(rs.how[0] == trap_rows.HOW_OWN, "its own trap");
+}
+
+const RUNTIME: &str = "fn @2 runtime.panic.trap(t0, t0) {\nb0(%0: t0, %1: t0):\n  panic.assert ()\n  unreachable\n}\nfn @3 runtime.panic.user_site() -> t0 {\nb0():\n  ret 0\n}\nfn @4 runtime.panic.abort(t5) {\nb0(%0: t5):\n  panic.assert ()\n  unreachable\n}\n";
+
+test fn a_call_of_the_panic_code_is_a_trap_of_the_kind_it_is_given() {
+    let rs = unchanged(&loaded(&[PANICS, RUNTIME, "fn @5 app.f(t2, t0, t5) site 0 {\nb0(%0: t2, %1: t0, %2: t5):\n  cbr %0 b1() b2()\nb1():\n  %3 = call t0 @3 !1\n  call () @2 6 %3 !1\n  unreachable\nb2():\n  cbr %0 b3() b4()\nb3():\n  call () @2 10 2 !2\n  unreachable\nb4():\n  cbr %0 b5() b6()\nb5():\n  call () @2 %1 2 !3\n  unreachable\nb6():\n  call () @4 %2 !3\n  unreachable\n}\n"]));
+    let mut own = trap_rows.Rows.new();
+    for k in 0..rs.base.len() {
+        if rs.base[k].f != 5 { continue; }
+        own.base.push(rs.base[k]);
+        own.kind.push(rs.kind[k]);
+        own.how.push(rs.how[k]);
+    }
+    count(&own, 4);
+    is(&own, 0, 1, trap_rows.FORM_TRAP, traps.PK_UNWRAP, UNLOOKED);
+    is(&own, 1, 2, trap_rows.FORM_TRAP, trap_rows.KIND_POISONED, UNLOOKED);
+    is(&own, 2, 3, trap_rows.FORM_TRAP, trap_rows.KIND_OTHER, UNLOOKED);
+    is(&own, 3, 3, trap_rows.FORM_TRAP, traps.PK_ASSERT, UNLOOKED);
+    debug.assert(own.how[0] == trap_rows.HOW_CALLER, "the caller's place is printed");
+    debug.assert(own.how[1] == trap_rows.HOW_OWN, "a fixed place is printed");
+    debug.assert(rs.calls.len() == 0, "none of them is a call row");
+}
+
+test fn a_call_through_a_value_has_no_target() {
+    let rs = unchanged(&loaded(&[PANICS, "fn @2 app.f(t13, t0) site 0 {\nb0(%0: t13, %1: t0):\n  %2 = call.ind t0 %0 %1 !2\n  ret\n}\n"]));
+    debug.assert(rs.calls.len() == 1 && rs.calls[0].to == idx.NONE && rs.calls[0].site == 2, "one open call");
+}
+
+test fn dead_code_keeps_its_rows() {
+    let rs = rows_of("  %11 = lt t2 %0 3\n  cbr %11 b1() b2()\nb1():\n  %12 = gt t2 %0 5\n  cbr %12 b3() b2()\nb3():\n  %13 = add t0 %1 1 !1\n  ret\nb2():\n  ret\n");
+    count(&rs, 1);
+    is(&rs, 0, 1, trap_rows.FORM_ADD, OVER, bounds_reason.WHY_UNREACHED);
+}
+
+test fn a_row_without_its_label_is_said_to_have_none() {
+    let mut m = loaded(&[PANICS, OPEN, "  %11 = add t0 %0 %1 !1\n  %12 = mul t0 %0 %1 !2\n  ret\n}\n"]);
+    let ls = trap_rows.before(&m);
+    let other = loaded(&[PANICS, OPEN, "  %11 = add t0 %0 %1 !1\n  %12 = sub t0 %0 %1 !2\n  %13 = div t3 %2 %3 !3\n  ret\n}\n"]);
+    m = other;
+    let mut quiet = ragged.Ragged::<u32>.new();
+    let none: [u32; 0] = [];
+    for _ in 0..m.fns() { quiet.push_row(&none); }
+    let rs = of_app(trap_rows.after(&m, &ls, &trap_rows.Removed.{ proved: vec.Vec::<bprove.Proved>.new().as_slice(), quiet: &quiet, clone_of: &none }));
+    count(&rs, 4);
+    is(&rs, 0, 1, trap_rows.FORM_ADD, OVER, NO_FACT);
+    is(&rs, 1, 2, trap_rows.FORM_SUB, OVER, trap_rows.WHY_UNCLASSED);
+    is(&rs, 2, 3, trap_rows.FORM_DIV, OVER, trap_rows.WHY_UNCLASSED);
+    is(&rs, 3, 3, trap_rows.FORM_DIV, DIV0, trap_rows.WHY_UNCLASSED);
+}
+
+test fn the_order_is_the_same_on_every_split() {
+    let m = loaded(&[PANICS, POSITIVE, "fn @3 app.a(t0) site 0 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !2\n  ret\n}\nfn @4 app.b(t0) site 0 {\nb0(%0: t0):\n  %1 = sub t0 %0 1 !3\n  ret\n}\n"]);
+    let one = trap_rows.before_in(&m, 1);
+    let more = trap_rows.before_in(&m, 4);
+    debug.assert(one.same(&more), "the same labels");
+}
+
+const MARKED: usize = 12;
+
+fn marked(k: usize) -> &str {
+    return match k {
+        0 => "`add sub mul` †",
+        1 => "`check.bounds` †",
+        2 => "`div rem` †",
+        3 => "`get` † / `set` †",
+        4 => "`neg` †",
+        5 => "`shl shr` †",
+        6 => "`vec.div_lanes` † `vec.div_const` †",
+        7 => "`vec.gather` † / `vec.scatter` †",
+        8 => "`vec.load_aligned` † / `vec.store_aligned` †",
+        9 => "`vec.load_masked` † / `vec.store_masked` †",
+        10 => "`vec.shl shr` † `vec.shl.wrap vec.shr.wrap`",
+        _ => "`vec.store_stream` †",
+    };
+}
+
+fn contract_text() -> vec.Vec<u8> {
+    let paths = ["contracts/checked-ir.md", "../../contracts/checked-ir.md"];
+    for k in 0..paths.len() {
+        match io.read_file(paths[k]) {
+            Result.Ok(b) => { return b; }
+            Result.Err(_) => {}
+        }
+    }
+    debug.assert(false, "the contract is readable");
+    return vec.Vec::<u8>.new();
+}
+
+test fn the_ops_the_contract_marks_as_trapping_are_the_ones_with_a_form() {
+    let text = contract_text();
+    let mark = mem.str_bytes("†");
+    let mut rows: usize = 0;
+    let mut start: usize = 0;
+    for k in 0..text.len() {
+        if text[k] != 10 { continue; }
+        let line = &text[start..k];
+        start = k + 1;
+        if line.len() < 2 || line[0] != 124 { continue; }
+        let mut end: usize = 1;
+        while end < line.len() && line[end] != 124 { end = end + 1; }
+        let cell = &line[1..end];
+        if !test_wcheck.contains_bytes(cell, mark) { continue; }
+        rows = rows + 1;
+        let mut found = false;
+        for j in 0..MARKED { found = found || test_wcheck.contains_bytes(cell, mem.str_bytes(marked(j))); }
+        debug.assert(found, "a marked op nobody lists");
+    }
+    debug.assert(rows == MARKED, f"{rows} marked rows".as_str());
+}

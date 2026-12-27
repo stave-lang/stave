@@ -1,0 +1,225 @@
+import build_cmd;
+import fmt_cmd;
+import loops_cmd;
+import test_build_cmd;
+import test_kit;
+import text;
+import trap_kinds;
+import trap_report;
+import ir.trap_arith;
+import ir.trap_rows;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn ran(src: &str, all: bool, unknown: bool, json: bool, kind: u8) -> string.String {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.report = build_cmd.REPORT_TRAPS;
+    cli.report_all = all;
+    cli.report_unknown = unknown;
+    cli.report_kind = kind;
+    cli.json = json;
+    let r = test_build_cmd.run_disk_cli(src, &mut cli);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, text.string_of(r.err.as_slice()).as_str());
+    return match &r.effects {
+        Option.Some(o) => text.string_of(o.as_slice()),
+        Option.None => string.String.new(),
+    };
+}
+
+fn gate_program() -> string.String {
+    return io.read_to_string(test_kit.repo("tests/conformance/driver/trap_report.stv").as_str()).unwrap();
+}
+
+fn rows_of(said: &str, w: &str, want: bool) -> string.String {
+    let b = mem.str_bytes(said);
+    let mut o = vec.Vec::<u8>.new();
+    let mut lo: usize = 0;
+    for k in 0..b.len() {
+        if b[k] != 10 { continue; }
+        if test_kit.has(&b[lo..k], w) == want { o.extend_from_slice(&b[lo..k + 1]); }
+        lo = k + 1;
+    }
+    return text.string_of(o.as_slice());
+}
+
+fn count(said: &str) -> usize {
+    let mut n: usize = 0;
+    for c in mem.str_bytes(said) { if *c == 10 { n = n + 1; } }
+    return n;
+}
+
+fn says(said: &str, name: &str, rest: &str) {
+    let mine = rows_of(said, f": main.{name}: ".as_str(), true);
+    debug.assert(test_kit.has(mine.as_bytes(), rest), f"main.{name}: {rest}:\n{mine}".as_str());
+}
+
+const HEAD: &str = "trap-report: ";
+
+test fn a_row_names_kind_form_class_reason_and_missing_fact() {
+    let src = gate_program();
+    let said = ran(src.as_str(), false, true, false, trap_report.EVERY_KIND);
+    let s = said.as_str();
+    says(s, "past", "bounds index always: the index is past the last element in every run that reaches it; needs xs.len() < xs.len()\n");
+    says(s, "below", "overflow sub always: fails in every run that reaches it; needs b <= a\n");
+    says(s, "near", "overflow sub weak: the right side may be 1 above the left side; needs b <= a\n");
+    says(s, "shifted", "overflow shl weak: the amount may be 1 past the last bit; needs k < 32\n");
+    says(s, "added", "overflow add no-fact: no fact about the operands; needs a + b fits in u32\n");
+    says(s, "less", "needs a - b fits in i32\n");
+    says(s, "times", "overflow mul no-fact: no fact about the operands; needs t * (b + 1) fits in u32\n");
+    says(s, "turned", "overflow neg no-fact: no fact about the operands; needs -a fits in i32\n");
+    says(s, "parts", "div-by-zero rem no-fact: no fact about the operands; needs (b + 1) != 0\n");
+    says(s, "parts", "overflow div no-fact: no fact about the operands; needs a / b fits in i32\n");
+    says(s, "parts", "overflow rem no-fact: no fact about the operands; needs a / (b + 1) fits in i32\n");
+    says(s, "counted", "overflow add counter: a counter of a loop, with no bound the facts show; needs k + 1 fits in u32\n");
+    says(s, "tested", "overflow mul tested: ");
+    says(s, "small", "overflow add by-type: can not fail for any value of its types, but the check stays; ");
+    says(s, "some", "div-by-zero div guarded: can not fail by the facts here, but the check stays; needs b != 0\n");
+    says(s, "held", "assert clamp no-fact: no fact about the operands; needs lo <= hi\n");
+    says(s, "need", "contract requires unproven: the prover did not show the clause; left to the callers\n");
+    says(s, "need", "contract ensures unproven: the prover did not show the clause\n");
+}
+
+test fn a_call_row_names_the_kinds_and_the_way_to_the_trap() {
+    let src = gate_program();
+    let said = ran(src.as_str(), false, true, false, trap_report.EVERY_KIND);
+    let s = said.as_str();
+    says(s, "asked", "requires unproven: traps at this place: contract; by main.need\n");
+    says(s, "Guard.drop", "call not-looked-at: traps at this place: out-of-memory; by std.vec.Vec.push<u32> -> ");
+    says(s, "down", "cycle not-looked-at: traps at this place: stack-overflow\n");
+    says(s, "opened", "call stated: traps at this place: unwrap; by std.core.Option.unwrap<&u32>\n");
+    says(s, "through", "can trap: overflow\n");
+    says(s, "never_made", "not looked at: no-instance\n");
+    debug.assert(rows_of(s, ": main.safe: ", true).len() == 0, "a proved place is no row");
+}
+
+test fn an_import_is_a_row_and_a_count() {
+    let src = "unsafe(\"sigs from a header\") extern \"C\" {\n    fn dark(x: u64) -> u64;\n    fn calm(x: u64) -> u64 without(alloc, trap, rec, lock, unsafe, io, block);\n}\nfn main() {\n    let _ = unsafe(\"the import takes any number\") dark(calm(2));\n}\n";
+    let said = ran(src, false, true, false, trap_report.EVERY_KIND);
+    let s = said.as_str();
+    says(s, "main", "call not-looked-at: traps inside: foreign; by main.dark\n");
+    says(s, "dark", "can trap: foreign; by its own code: foreign\n");
+    debug.assert(!test_kit.has(rows_of(s, ": main.dark: ", true).as_bytes(), "not looked at"), s);
+    says(s, "calm", "not looked at: import-without-trap\n");
+    let kind = trap_report.kind_named(mem.str_bytes("foreign")).unwrap();
+    let one = ran(src, false, true, false, kind);
+    says(one.as_str(), "main", "call not-looked-at: traps inside: foreign; by main.dark\n");
+    debug.assert(test_kit.has(said.as_bytes(), "whose calls are rows of kind foreign: 1\n") && test_kit.has(said.as_bytes(), "is believed, not checked: 1\n"), s);
+}
+
+test fn the_short_form_prints_the_worst_and_counts_all() {
+    let src = gate_program();
+    for json in [false, true] {
+        let few = ran(src.as_str(), false, false, json, trap_report.EVERY_KIND);
+        let all = ran(src.as_str(), false, true, json, trap_report.EVERY_KIND);
+        let mark = if json then "\"summary\":true" else HEAD;
+        let rows = rows_of(few.as_str(), mark, false);
+        let left = rows_of(all.as_str(), mark, false);
+        let mut n: usize = 0;
+        for c in ["always", "last-turn", "weak"] {
+            let one = rows_of(left.as_str(), (if json then f"\"why\":\"{c}\"" else f" {c}: ").as_str(), true);
+            n = n + count(one.as_str());
+        }
+        debug.assert(n == count(rows.as_str()) && n > 0, few.as_str());
+        if !json {
+            let hidden = count(rows_of(rows_of(left.as_str(), ": can trap: ", false).as_str(), ": not looked at: ", false).as_str()) - n;
+            debug.assert(test_kit.has(few.as_bytes(), f"{HEAD}{hidden} places not printed; --unknown prints all, --unknown --kind K those of one kind\n".as_str()), few.as_str());
+            debug.assert(test_kit.has(all.as_bytes(), f"{HEAD}0 places not printed; ".as_str()), all.as_str());
+            let short = rows_of(rows_of(few.as_str(), HEAD, true).as_str(), "places not printed", false);
+            let long = rows_of(rows_of(all.as_str(), HEAD, true).as_str(), "places not printed", false);
+            debug.assert(text.eq_str(short.as_bytes(), long.as_str()), "the counts are the same in both forms");
+        }
+    }
+}
+
+test fn one_kind_filters_rows_and_no_count() {
+    let src = gate_program();
+    let all = ran(src.as_str(), false, true, false, trap_report.EVERY_KIND);
+    let sums = rows_of(rows_of(all.as_str(), HEAD, true).as_str(), "places not printed", false);
+    for name in ["bounds", "overflow", "div-by-zero", "contract", "unwrap", "poisoned"] {
+        let kind = trap_report.kind_named(mem.str_bytes(name)).unwrap();
+        let one = ran(src.as_str(), false, true, false, kind);
+        let same = rows_of(rows_of(one.as_str(), HEAD, true).as_str(), "places not printed", false);
+        debug.assert(text.eq_str(same.as_bytes(), sums.as_str()), one.as_str());
+        let mine = rows_of(rows_of(one.as_str(), HEAD, false).as_str(), ": not looked at: ", false);
+        debug.assert(count(rows_of(mine.as_str(), name, true).as_str()) == count(mine.as_str()), one.as_str());
+        let theirs = rows_of(rows_of(rows_of(all.as_str(), HEAD, false).as_str(), ": not looked at: ", false).as_str(), f"{name}".as_str(), true);
+        debug.assert(count(mine.as_str()) <= count(theirs.as_str()), one.as_str());
+    }
+}
+
+test fn every_kind_has_a_name_and_no_other_word_has_one() {
+    for k in 0..trap_rows.KINDS { debug.assert(trap_report.kind_named(mem.str_bytes(trap_kinds.kind_name(k))).unwrap() as usize == k, trap_kinds.kind_name(k)); }
+    for w in ["", "Bounds", "bound", "overflows"] { debug.assert(trap_report.kind_named(mem.str_bytes(w)).is_none(), w); }
+    let names = text.string_of(trap_report.kind_names().as_slice());
+    debug.assert(text.eq_str(names.as_bytes(), "bounds, overflow, div-by-zero, assert, out-of-memory, stack-overflow, unwrap, unsupported-cpu, deadlock, contract, poisoned, foreign, other"), names.as_str());
+}
+
+test fn all_reads_every_package_and_its_checks_hold() {
+    let src = "import std.vec;\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(3);\n}\n";
+    let said = ran(src, true, true, true, trap_report.EVERY_KIND);
+    let s = said.as_str();
+    for p in ["main", "std", "runtime"] { debug.assert(rows_of(s, f"\"package\":\"{p}\"".as_str(), true).len() > 0, p); }
+    let sum = rows_of(s, "\"summary\":true", true);
+    for c in ["unexplained", "extra", "kinds_without_a_row", "traps_without_a_row", "classes_without_a_row", "rows_without_a_fn", "rows_without_a_place"] {
+        debug.assert(test_kit.has(sum.as_bytes(), f"\"{c}\":0".as_str()), sum.as_str());
+    }
+    let own = rows_of(s, "\"fn\":\"std.vec.Vec.push<u32>\"", true);
+    debug.assert(own.len() > 0, "std rows name the instance");
+}
+
+fn parsed(xs: &[&str], valued: &str) -> Result<string.String, string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    for x in xs { v.push(string.String.from_str(*x)); }
+    let (mut root, mut target, mut value) = (string.String.new(), string.String.new(), string.String.new());
+    let (mut json, mut all, mut more) = (false, false, false);
+    return match loops_cmd.parse_report_args("trap-report", "--unknown", valued, v.as_slice(), &mut root, &mut target, &mut json, &mut all, &mut more, &mut value) {
+        Result.Ok(_) => Result.Ok(value),
+        Result.Err(m) => Result.Err(m),
+    };
+}
+
+test fn a_flag_with_a_value_is_read_in_both_forms() {
+    for xs in [["pkg", "--kind", "bounds"], ["--kind=bounds", "--json", "--all"]] {
+        debug.assert(text.eq_str(parsed(&xs, "--kind").unwrap().as_bytes(), "bounds"), xs[0]);
+    }
+    debug.assert(parsed(&["--kind", "bounds", "--kind=overflow"], "--kind").is_err(), "twice");
+    debug.assert(parsed(&["--kind"], "--kind").is_err(), "no value");
+    debug.assert(parsed(&["--kind", "bounds"], "").is_err(), "another report does not take it");
+}
+
+test fn a_chain_names_fns_and_drops_and_no_table() {
+    let src = "import std.vec;\nstruct Guard { v: vec.Vec<u32> }\nimpl Drop for Guard { fn drop(&mut self) { self.v.push(1); } }\nstruct Pair { a: Guard, b: u32 }\nfn held() { let p = Pair.{ a: Guard.{ v: vec.Vec::<u32>.new() }, b: 1 }; let _ = &p; }\nfn main() { held(); }\n";
+    let said = ran(src, true, true, true, trap_report.EVERY_KIND);
+    debug.assert(!test_kit.has(said.as_bytes(), "\"table \""), "a table has no name");
+    let own = ran(src, false, true, true, trap_report.EVERY_KIND);
+    let push = rows_of(own.as_str(), "\"fn\":\"main.Guard.drop\"", true);
+    debug.assert(test_kit.has(push.as_bytes(), "\"chain\":[\"std.vec.Vec.push<u32>\","), own.as_str());
+}
+
+fn checked(src: &str, json: bool) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.report = build_cmd.REPORT_TRAPS;
+    cli.json = json;
+    return test_build_cmd.run_disk_cli(src, &mut cli);
+}
+
+test fn a_program_check_rejects_has_no_report() {
+    let srcs = [
+        "rec fn down(n: u32) -> u32 without(rec) {\n    if n == 0 { return 0; }\n    return down(n - 1);\n}\nfn main() {\n    let _ = down(1);\n}\n",
+        "fn five() -> u32 ensures(result == 5) {\n    return 4;\n}\nfn main() {\n    let _ = five();\n}\n",
+        "fn pick(xs: &[u32], i: usize) -> u32 without(trap) {\n    return xs[i];\n}\nfn main() {\n    let _ = pick(&[1u32], 0);\n}\n",
+    ];
+    let codes = ["E1401", "E0217", "E1401"];
+    for k in 0..srcs.len() {
+        for json in [false, true] {
+            let got = checked(srcs[k], json);
+            debug.assert(got.code == fmt_cmd.EXIT_USER && test_kit.has(got.err.as_slice(), codes[k]) && got.effects.is_none(), text.string_of(got.err.as_slice()).as_str());
+        }
+    }
+    let warned = "rec fn one() -> u32 {\n    return 1;\n}\nfn main() {\n    let _ = one();\n}\n";
+    let made = checked(warned, false);
+    debug.assert(made.code == fmt_cmd.EXIT_OK && made.err.len() == 0 && made.effects.is_some(), "the report, no warning");
+}

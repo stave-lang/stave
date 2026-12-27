@@ -78,6 +78,7 @@ import tc_discard;
 import tc_facts;
 import tc_fork;
 import tc_for;
+import tc_index;
 import tc_method;
 import tc_ops;
 import tc_par;
@@ -185,6 +186,10 @@ impl tc_rows.Typeck {
         self.rc_dfr.clear();
         self.sh_row.clear();
         self.sh_ty.clear();
+        self.sh_at.clear();
+        self.ix_row.clear();
+        self.ix_ty.clear();
+        self.ix_at.clear();
         self.arity_bad = false;
         self.lhs_node.clear();
         self.ca_row.clear();
@@ -312,6 +317,7 @@ impl tc_rows.Typeck {
                 self.report(607, 0u8, drow as% u32, dvec, NONE, NONE);
             }
         }
+        self.index_ends(sg, ds, set, t, cut, tree);
         self.count_ends(sg, tree, d, k != decls.DK_FN && k != decls.DK_METHOD);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
         if k == decls.DK_FN || k == decls.DK_METHOD { self.body_sizes(sg, ds, md, t, cut, tree, d, lo, g); }
@@ -2602,6 +2608,10 @@ fn checker(sg: &mut sigs.Sigs, p: &tc_par.Prog) -> tc_rows.Typeck {
         rc_dfr: vec.Vec::<consteval.Defer>.new(),
         sh_row: vec.Vec::<u32>.new(),
         sh_ty: vec.Vec::<u32>.new(),
+        sh_at: vec.Vec::<u32>.new(),
+        ix_row: vec.Vec::<u32>.new(),
+        ix_ty: vec.Vec::<u32>.new(),
+        ix_at: vec.Vec::<u32>.new(),
         tqp_d: vec.Vec::<u32>.new(),
         tqp_pass: vec.Vec::<u32>.new(),
         tqp_ty: vec.Vec::<u32>.new(),
