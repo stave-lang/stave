@@ -306,7 +306,12 @@ pub fn load_block(a: &mut asm.Asm, cx: &Ctx, r: asm.Gpr) -> Result<(), Fault> {
         return ck(a.alu_ri(inst.AluOp.And, asm.Size.Q, r, 0 - cx.lib.region()));
     }
     let mut b = LOAD_BLOCK;
-    if cx.is_dynamic() { b[0] = 0x65; }
+    if cx.is_dynamic() {
+        b[5] = 0xf8;
+        b[6] = 0xff;
+        b[7] = 0xff;
+        b[8] = 0xff;
+    }
     b[1] = b[1] | ((r.num() >> 3) << 2);
     b[3] = b[3] | ((r.num() & 7) << 3);
     a.raw(&b);

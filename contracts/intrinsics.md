@@ -180,9 +180,9 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 | `atomic_xchg_u32/u64(p, v) -> old` | x86-64 / AArch64 | `xchg` / `ldaxr`+`stlxr` loop |
 | `atomic_add_u32/u64(p, v) -> old` (wrapping) | x86-64 / AArch64 | `lock xadd` / `ldaxr`+`add`+`stlxr` loop |
 | `atomic_cas_u32/u64(p, expected, new) -> old` | x86-64 / AArch64 | `lock cmpxchg` / `ldaxr`+`cmp`+`b.ne`+`stlxr` loop (`clrex` on failure) |
-| `thread_block() -> usize` | x86-64 | `mov rax, fs:[0]` (`64 48 8B 04 25 00 00 00 00`) in a static binary, `mov rax, gs:[0]` (`65 48 8B 04 25 00 00 00 00`) in a dynamic one: the first word of the segment, the address of the calling thread's block |
-| same | AArch64 | `mrs x0, tpidr_el0` (`D53BD040`) |
-| `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`), x0 = p |
+| `thread_block() -> usize` | x86-64 | `mov rax, fs:[0]` (`64 48 8B 04 25 00 00 00 00`) in a static binary, `mov rax, fs:[-8]` (`64 48 8B 04 25 F8 FF FF FF`) in a dynamic one: the address of the calling thread's block |
+| same | AArch64 | `mrs x0, tpidr_el0` (`D53BD040`) in a static binary, followed by `ldr x0, [x0, #16]` (`F9400800`) in a dynamic one |
+| `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`) in a static binary, `mrs x16, tpidr_el0; str x0, [x16, #16]` in a dynamic one, x0 = p |
 
 **Thread pointer.** Each CPU thread's thread pointer holds the address of its block
 (`runtime.state.Block`, 400 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
@@ -191,12 +191,14 @@ system call (`ARCH_SET_FS`), AArch64 with `set_thread_block`. A thread gets its 
 `CLONE_SETTLS` (`clone_args.tls`, or the `tls` argument of `clone`), so its creation needs no other
 call.
 
-In a dynamic x86-64 binary glibc owns FS and the runtime never writes it: the block is behind GS
-(`arch_prctl(ARCH_SET_GS)`), set by `runtime.start.entry` for main and by `runtime.thread.entry` as
-its first statement for every other thread (a child starts with its creator's GS). There every thread
-comes from `pthread_create` on the runtime's own mapping (`pthread_attr_setstack`), its address from
-`dl_sym(0, "pthread_create")`; `thread_clone` is never lowered in a dynamic binary. AArch64 binaries
-stay static.
+In a dynamic Linux binary (x86-64 or AArch64) glibc owns the thread pointer and the runtime never
+overwrites it: the ELF image carries an 8-byte zero-initialized `PT_TLS` segment (`p_filesz = 0`,
+`p_memsz = 8`, `p_align = 8`, `PF_R`), placed at `fs:[-8]` on x86-64 and `[tpidr_el0 + #16]` on
+AArch64. `runtime.start.entry`/`c_entry` and `runtime.thread.entry` store the thread's block there
+(`arch_prctl(ARCH_GET_FS)` plus a store to `fs_base - 8` on x86-64, `set_thread_block` on AArch64),
+so a thread created directly by C starts with the word set to `0`. Every Stave thread in a dynamic
+binary comes from `pthread_create` on the runtime's own mapping (`pthread_attr_setstack`), its
+address from `dl_sym(0, "pthread_create")`; `thread_clone` is never lowered in a dynamic binary.
 
 `nr` is the arch's `clone3` (`a1` = `struct clone_args`, `a2` = its size) or `clone` number
 (runtime `sys.stv` passes the arch's argument order); the `exit` system call of the child path is
@@ -325,8 +327,8 @@ the calling thread's report stack, one of its two alternate stacks (`runtime.pan
 `sigaltstack`): their entry, before anything else, reads the thread's block (`alt_top` at +160,
 `alt_size` at +168, `runtime.state.Block`: the report stack) and, unless the stack pointer is
 already in `(alt_top - alt_size, alt_top]` or `alt_size` is 0, moves it to `alt_top` (x86-64:
-`fs:[0]`, `gs:[0]` in a dynamic binary, `r10`, `r11`; the return address is copied, so the frame looks called from there;
-AArch64: `tpidr_el0`, `x15`-`x17`). A report entry takes no stack arguments (the back ends
+`fs:[0]`, `fs:[-8]` in a dynamic binary, `r10`, `r11`; the return address is copied, so the frame looks called from there;
+AArch64: `tpidr_el0`, `[tpidr_el0 + #16]` in a dynamic binary, `x15`-`x17`). A report entry takes no stack arguments (the back ends
 reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
 reports (its report past the report stack's guard, or any other) runs `on_signal` on the signal

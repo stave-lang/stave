@@ -236,6 +236,14 @@ pub struct Ctx {
     pub stack_table_sym: u32,
     pub reserve_sym: u32,
     pub fmod_sym: u32,
+    pub dl_open_sym: u32,
+    pub dl_sym_sym: u32,
+    pub dl_error_sym: u32,
+    pub libc_start_main_sym: u32,
+    pub c_table_sym: u32,
+    pub c_slot_sym: u32,
+    pub c_slot_off: vec.Vec<i32>,
+    pub c_export_sym: vec.Vec<u32>,
     pub copy_raw_fn: u32,
     pub fill_raw_fn: u32,
     pub shape_rows: vec.Vec<u32>,
@@ -269,6 +277,9 @@ impl Ctx {
             stack_table_sym,
             reserve_sym,
             fmod_sym,
+            c_slot_sym,
+            c_slot_off,
+            c_export_sym,
             copy_raw_fn,
             fill_raw_fn,
             fn_sites,
@@ -301,6 +312,14 @@ impl Ctx {
             stack_table_sym: stack_table_sym,
             reserve_sym: reserve_sym,
             fmod_sym: fmod_sym,
+            dl_open_sym: NONE,
+            dl_sym_sym: NONE,
+            dl_error_sym: NONE,
+            libc_start_main_sym: NONE,
+            c_table_sym: NONE,
+            c_slot_sym: c_slot_sym,
+            c_slot_off: c_slot_off,
+            c_export_sym: c_export_sym,
             copy_raw_fn: copy_raw_fn,
             fill_raw_fn: fill_raw_fn,
             shape_rows: shape_rows,
@@ -314,6 +333,10 @@ impl Ctx {
 
     pub fn new(m: &model.Module, release: bool, baseline: u64) -> Ctx {
         return Ctx.from_roles(m, roles.ctx(m, release, baseline));
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        return self.dl_open_sym != NONE || self.dl_sym_sym != NONE;
     }
 
     pub fn set_reserve(&mut self, slots: &[u32]) {

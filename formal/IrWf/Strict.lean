@@ -158,7 +158,7 @@ def built (target : String) (op : Op) : Bool :=
   let wasm := target.startsWith "wasm32"
   match op with
   | .sys .wasmHeapBase | .sys .wasmMemoryGrow | .sys .wasmMemorySize | .sys .wasmUnreachable => wasm
-  | .sys .cpuid | .sys .xgetbv | .sys .dlError | .sys .dlOpen | .sys .dlSym | .sys .libAbort | .sys .libRegion
+  | .sys .cpuid | .sys .xgetbv | .sys .libAbort | .sys .libRegion
   | .sys .libRelocated | .sys .libResume | .sys .callOnHost => target.startsWith "x86_64"
   | .setThreadBlock => target.startsWith "aarch64"
   | .sys o => if o.isHal then target.startsWith "aarch64" else !wasm

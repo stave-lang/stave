@@ -642,6 +642,20 @@ pub fn classify_param_ids(all_tys: &[Ty], params: &[u32], trailing_env: bool, ou
     return st.nsaa;
 }
 
+pub fn classify_param_ids_var(all_tys: &[Ty], params: &[u32], extra: &[Ty], out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    let mut st = AbiCounters.{ ngrn: 0, nsrn: 0, nsaa: 0 };
+    for i in 0..params.len() {
+        let tid = params[i] as usize;
+        let t = if tid < all_tys.len() then all_tys[tid] else Ty.Bad(BAD_TYPE_ID);
+        out.push(next_arg(&mut st, t));
+    }
+    for i in 0..extra.len() {
+        out.push(next_arg(&mut st, extra[i]));
+    }
+    return st.nsaa;
+}
+
 // Where a function result travels.
 pub enum Ret {
     None,

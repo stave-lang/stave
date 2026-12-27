@@ -1,21 +1,28 @@
-// runtime_aarch64.dl: dynamic-loader stub on AArch64.
-// AArch64 binaries stay static; runtime.gpu_driver checks SUPPORTED before any dl call.
-
-pub const SUPPORTED: bool = false;
+pub const SUPPORTED: bool = true;
 pub const RTLD_LAZY: usize = 1;
 
-pub fn open(_path: usize, _flags: usize) -> usize {
-    return 0;
+extern "stave-intrinsic" {
+    fn dl_open(path: usize, flags: usize) -> usize;
+    fn dl_sym(handle: usize, name: usize) -> usize;
+    fn dl_error() -> usize;
 }
 
-pub fn sym(_handle: usize, _name: usize) -> usize {
-    return 0;
+pub unsafe("path is a readable NUL-terminated C string and flags are valid dlopen flags")
+fn open(path: usize, flags: usize) -> usize {
+    return unsafe("c-call: path is NUL-terminated and flags are valid for dlopen (this fn's obligation)") dl_open(path, flags);
 }
 
-pub fn find(_name: &[u8]) -> usize {
-    return 0;
+pub unsafe("handle is 0 or an open dlopen handle and name is a readable NUL-terminated C symbol name")
+fn sym(handle: usize, name: usize) -> usize {
+    return unsafe("c-call: handle is 0 or open and name is NUL-terminated, as dlsym wants them (this fn's obligation)") dl_sym(handle, name);
+}
+
+pub fn find(name: &[u8]) -> usize {
+    let n = name.len();
+    if n == 0 || name[n - 1] != 0 { return 0; }
+    return unsafe("c-call: name ends in a NUL, so dlsym reads no further, and handle 0 searches what is loaded") dl_sym(0, &name[0] as *const u8 as usize);
 }
 
 pub fn error() -> usize {
-    return 0;
+    return unsafe("c-call: dlerror takes nothing and gives 0 or the address of a C string, which nobody reads here") dl_error();
 }

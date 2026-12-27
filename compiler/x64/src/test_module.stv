@@ -321,9 +321,9 @@ test fn module_with_dl_open_is_dynamic_and_lowers_gs_and_got() {
     let xor_eax: [u8; 2] = [0x31, 0xc0];
     let call_got_pat: [u8; 2] = [0xff, 0x15];
     let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
-    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let fsm8_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff];
     let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
-    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_fsm8: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0xf8, 0xff, 0xff, 0xff];
     for pass in 0..2usize {
         let rel = pass == 1;
         let mut o = vec.Vec::<u8>.new();
@@ -351,11 +351,11 @@ test fn module_with_dl_open_is_dynamic_and_lowers_gs_and_got() {
         debug.assert(mod_has(&img, probe_sym, &call_got_pat), "probe emits call [rip + GOT]");
         debug.assert(has_reloc_to(&img, probe_sym, s_open) && has_reloc_to(&img, probe_sym, s_sym) && has_reloc_to(&img, probe_sym, s_err), "probe relocates to all three GOT slots");
         debug.assert(mod_has(&img, probe_sym, &mov_eax_1), "dynamic link_dynamic emits mov eax, 1");
-        debug.assert(mod_has(&img, probe_sym, &gs0_pat) && !mod_has(&img, probe_sym, &fs0_pat), "dynamic thread_block uses gs:[0]");
-        debug.assert(mod_has(&img, alt_sym, &alt_gs0) && !mod_has(&img, alt_sym, &alt_fs0), "dynamic altstack uses gs:[0]");
+        debug.assert(mod_has(&img, probe_sym, &fsm8_pat) && !mod_has(&img, probe_sym, &fs0_pat), "dynamic thread_block uses fs:[-8]");
+        debug.assert(mod_has(&img, alt_sym, &alt_fsm8) && !mod_has(&img, alt_sym, &alt_fs0), "dynamic altstack uses fs:[-8]");
         let linked = elf.link(&img).unwrap();
         let elf_bytes = linked.as_slice();
-        debug.assert(elf_bytes[16] == 2 && elf_bytes[56] == 6, "links dynamic ET_EXEC with 6 program headers");
+        debug.assert(elf_bytes[16] == 2 && elf_bytes[56] == 7, "links dynamic ET_EXEC with 7 program headers");
         let _ = xor_eax;
     }
 }
@@ -412,12 +412,12 @@ test fn module_without_dl_open_stays_static_and_zeroes_dl_sym_error() {
     let xor_eax: [u8; 2] = [0x31, 0xc0];
     let mov_eax_1: [u8; 5] = [0xb8, 0x01, 0x00, 0x00, 0x00];
     let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
-    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let fsm8_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff];
     let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
-    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_fsm8: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0xf8, 0xff, 0xff, 0xff];
     debug.assert(test_release.count_subslice(img.body(probe_sym as usize), &xor_eax) >= 3 && !mod_has(&img, probe_sym, &mov_eax_1), "static dl_sym, dl_error, link_dynamic emit xor eax, eax");
-    debug.assert(mod_has(&img, probe_sym, &fs0_pat) && !mod_has(&img, probe_sym, &gs0_pat), "static thread_block uses fs:[0]");
-    debug.assert(mod_has(&img, alt_sym, &alt_fs0) && !mod_has(&img, alt_sym, &alt_gs0), "static altstack uses fs:[0]");
+    debug.assert(mod_has(&img, probe_sym, &fs0_pat) && !mod_has(&img, probe_sym, &fsm8_pat), "static thread_block uses fs:[0]");
+    debug.assert(mod_has(&img, alt_sym, &alt_fs0) && !mod_has(&img, alt_sym, &alt_fsm8), "static altstack uses fs:[0]");
     let linked = elf.link(&img).unwrap();
     let elf_bytes = linked.as_slice();
     debug.assert(elf_bytes[16] == 2 && (elf_bytes[56] == 3 || elf_bytes[56] == 4), "links static ET_EXEC");

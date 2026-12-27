@@ -354,16 +354,16 @@ that would run.
     most 4,096 blocks for the loop head: with 4,096 `if`s between it and the back edge the
     `add 8` appears once in the code, with 4,500 twice.
 - C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)).
-  Stave can call C on x86-64 Linux (`extern "C"` imports with `[target.<T>.link]`, [cli.md](cli.md)):
-  shared libraries only, no structs by value, no C callbacks yet, and `kind = "lib"` packages may not
-  reach imports. AArch64 Linux, macOS, and Windows C calls are not built yet.
+  Stave can call C on x86-64 and AArch64 Linux (`extern "C"` imports with `[target.<T>.link]`,
+  [cli.md](cli.md)): shared libraries only, no structs by value, no C callbacks yet, and
+  `kind = "lib"` packages may not reach imports. macOS and Windows C calls are not built yet.
   A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
   on the other until startup reports any missing function.
 - `build`, `run`, and `test` work for `aarch64-linux`, debug and release. For that target SVE and
-  SVE2 are check only, and a `kind = "lib"` package, a program that needs a dynamic library, and
-  f16/bf16 vector arithmetic are refused (casts to and from f16/bf16 lanes work). GPU host code
-  builds, but `gpu.probe()` there always returns `NoDriver`. CI runs the AArch64 programs under
-  qemu-aarch64 (required) and on an AArch64 machine (advisory).
+  SVE2 are check only, and a `kind = "lib"` package and f16/bf16 vector arithmetic are refused
+  (casts to and from f16/bf16 lanes work). GPU host code builds, but `gpu.probe()` there always
+  returns `NoDriver`. CI runs the AArch64 programs under qemu-aarch64 (required) and on an AArch64
+  machine (advisory).
 - In an x86-64 or AArch64 executable, an `extern "C"` export entered from foreign code runs without
   the runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
   not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its

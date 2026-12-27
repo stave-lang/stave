@@ -10,6 +10,7 @@ import ir.model;
 import ir.types;
 import obj.dwarf;
 import obj.image;
+import obj.reloc;
 import obj.stub;
 import prims.col;
 import prims.xxhash;
@@ -24,6 +25,99 @@ pub const SITE_STRINGS: &str = "__stave_site_strings";
 pub const PC_TABLE: &str = "__stave_pc_table";
 pub const FMOD: &str = "__stave_fmod";
 pub const STRINGS: &str = "__stave_strings";
+pub const LIBC: &str = "libc.so.6";
+pub const DL_OPEN: &str = "dlopen";
+pub const DL_SYM: &str = "dlsym";
+pub const DL_ERROR: &str = "dlerror";
+
+fn define_import_sym(img: &mut image.Image, name: &str) -> Result<u32, cg.Fault> {
+    let id = img.declare(mem.str_bytes(name));
+    if img.kind(id as usize) != image.S_IMPORT {
+        let r = img.define_import(id);
+        defined(img, r, id)?;
+    }
+    return Result.Ok(id);
+}
+
+pub fn dl_imports(img: &mut image.Image) -> Result<[u32; 3], cg.Fault> {
+    let _ = img.add_needed(mem.str_bytes(LIBC));
+    return Result.Ok([define_import_sym(img, DL_OPEN)?, define_import_sym(img, DL_SYM)?, define_import_sym(img, DL_ERROR)?]);
+}
+
+pub struct CImportSyms {
+    pub dl_open: u32,
+    pub dl_sym: u32,
+    pub dl_error: u32,
+    pub libc_start_main: u32,
+    pub table: u32,
+    pub slots: u32,
+}
+
+fn push_cstr_rodata(img: &mut image.Image, prefix: &str, idx: usize, data: &[u8]) -> Result<u32, cg.Fault> {
+    let mut nm = vec.Vec::<u8>.new();
+    bytes.push_str(&mut nm, prefix);
+    bytes.push_u64(&mut nm, idx as u64);
+    let mut b = vec.Vec::<u8>.with_capacity(data.len() + 1);
+    b.extend_from_slice(data);
+    b.push(0);
+    return rodata(img, nm.as_slice(), b.as_slice(), 1);
+}
+
+pub fn c_imports(img: &mut image.Image, m: &model.Module, funcs: &[u32], want_dlopen: bool) -> Result<CImportSyms, cg.Fault> {
+    let _ = img.add_needed(mem.str_bytes(LIBC));
+    for k in 0..funcs.len() {
+        let lib = m.fn_lib.row(funcs[k] as usize);
+        if lib.len() > 0 { let _ = img.add_needed(lib); }
+    }
+    let dl_open = if want_dlopen then define_import_sym(img, DL_OPEN)? else cg.NONE;
+    let dl_sym = define_import_sym(img, DL_SYM)?;
+    let dl_error = define_import_sym(img, DL_ERROR)?;
+    let libc_start_main = define_import_sym(img, stub.LIBC_START_MAIN)?;
+    let n = funcs.len();
+    let slot_size = ((n * 8) + 4095) / 4096 * 4096;
+    let zeros = col.filled(slot_size, 0u8);
+    let slots = img.declare(mem.str_bytes(stub.C_SLOTS));
+    let rs = img.define_data(slots, zeros.as_slice(), 4096);
+    defined(img, rs, slots)?;
+    let mut sym_ids = vec.Vec::<u32>.with_capacity(n);
+    let mut mod_ids = vec.Vec::<u32>.with_capacity(n);
+    let mut lib_ids = vec.Vec::<u32>.with_capacity(n);
+    let mut sym_lens = vec.Vec::<u64>.with_capacity(n);
+    let mut mod_lens = vec.Vec::<u64>.with_capacity(n);
+    let mut lib_lens = vec.Vec::<u64>.with_capacity(n);
+    for k in 0..n {
+        let g = funcs[k] as usize;
+        let sb = m.fn_sym.row(g);
+        let mb = link.mod_of_path(m.fn_path.row(g));
+        let lb = m.fn_lib.row(g);
+        sym_ids.push(push_cstr_rodata(img, "__stave_csym.", k, sb)?);
+        mod_ids.push(push_cstr_rodata(img, "__stave_cmod.", k, mb)?);
+        lib_ids.push(push_cstr_rodata(img, "__stave_clib.", k, lb)?);
+        sym_lens.push(sb.len() as u64);
+        mod_lens.push(mb.len() as u64);
+        lib_lens.push(lb.len() as u64);
+    }
+    let mut tb = col.filled(24 + 48 * n, 0u8);
+    reloc.wr64(tb.as_mut_slice(), 0, n as u64);
+    reloc.wr64(tb.as_mut_slice(), 16, slot_size as u64);
+    for k in 0..n {
+        let at = 24 + 48 * k;
+        reloc.wr64(tb.as_mut_slice(), at + 8, sym_lens[k]);
+        reloc.wr64(tb.as_mut_slice(), at + 24, mod_lens[k]);
+        reloc.wr64(tb.as_mut_slice(), at + 40, lib_lens[k]);
+    }
+    let table = img.declare(mem.str_bytes(stub.C_TABLE));
+    let rt = img.define_rodata(table, tb.as_slice(), 8);
+    defined(img, rt, table)?;
+    let _ = img.add_reloc(8, image.R_ABS64, slots, 0);
+    for k in 0..n {
+        let at = (24 + 48 * k) as% u32;
+        let _ = img.add_reloc(at, image.R_ABS64, sym_ids[k], 0);
+        let _ = img.add_reloc(at + 16, image.R_ABS64, mod_ids[k], 0);
+        let _ = img.add_reloc(at + 32, image.R_ABS64, lib_ids[k], 0);
+    }
+    return Result.Ok(CImportSyms.{ dl_open: dl_open, dl_sym: dl_sym, dl_error: dl_error, libc_start_main: libc_start_main, table: table, slots: slots });
+}
 
 pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
     if r == image.DEF_OK { return Result.Ok(()); }
