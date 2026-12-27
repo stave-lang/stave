@@ -259,7 +259,34 @@ impl cg.Cg {
             Option.Some(h) => { cg.ck(self.a.lea(asm.Size.Q, asm.RDI, asm.Mem.base(asm.RBP, h)))?; }
             Option.None => {}
         }
-        if ccall { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX); }
+        let mut is_c_import = false;
+        match callee {
+            cg.Callee.CSlot.{ sym: _, off: _, variadic } => {
+                is_c_import = true;
+                if variadic {
+                    let mut nxmm: i64 = 0;
+                    for k in 0..args.n {
+                        match ca.args[k as usize] {
+                            abi.Loc.Reg(piece) => {
+                                match piece {
+                                    abi.Piece.X(_) => { nxmm = nxmm + 1; }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if nxmm == 0 {
+                        self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX);
+                    } else {
+                        cg.ck(self.a.mov_ri(asm.Size.D, asm.RAX, nxmm))?;
+                    }
+                }
+            }
+            _ => {
+                if ccall { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX); }
+            }
+        }
         let mut ymm_arg = false;
         for k in 0..args.n {
             match ca.args[k as usize] {
@@ -273,6 +300,7 @@ impl cg.Cg {
         match callee {
             cg.Callee.Sym(s) => { self.a.call_sym(s); }
             cg.Callee.Got(s) => { self.a.call_got(s); }
+            cg.Callee.CSlot.{ sym, off, variadic: _ } => { self.a.call_got_off(sym, off as i64); }
             cg.Callee.Val(o) => {
                 self.copy_to_g(o, cg.S0)?;
                 cg.ck(self.a.call_rm(asm.Rm.R(cg.S0)))?;
@@ -312,6 +340,26 @@ impl cg.Cg {
                                 return self.bind(res, cg.R.K(k));
                             }
                             _ => {
+                                if is_c_import {
+                                    match self.vcls(self.vty(res)?)? {
+                                        abi.VCls.G.{ bytes, signed } => {
+                                            if bytes == 1 && !signed {
+                                                cg.ck(self.a.movzx(asm.Size.D, g, asm.Size.B, asm.Rm.R(g)))?;
+                                            } else if bytes == 1 && signed {
+                                                cg.ck(self.a.movsx(asm.Size.Q, g, asm.Size.B, asm.Rm.R(g)))?;
+                                            } else if bytes == 2 && !signed {
+                                                cg.ck(self.a.movzx(asm.Size.D, g, asm.Size.W, asm.Rm.R(g)))?;
+                                            } else if bytes == 2 && signed {
+                                                cg.ck(self.a.movsx(asm.Size.Q, g, asm.Size.W, asm.Rm.R(g)))?;
+                                            } else if bytes == 4 && !signed {
+                                                self.a.mov_rr(asm.Size.D, g, g);
+                                            } else if bytes == 4 && signed {
+                                                cg.ck(self.a.movsx(asm.Size.Q, g, asm.Size.D, asm.Rm.R(g)))?;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 self.set_occ(cg.R.G(g), cg.OCC_TEMP);
                                 return self.bind_g(res, g);
                             }

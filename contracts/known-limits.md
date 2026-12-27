@@ -353,9 +353,12 @@ that would run.
   - The merge of a repeated loop step (`let nx = i + 8;` after the test `i + 8 <= n`) looks at
     most 4,096 blocks for the loop head: with 4,096 `if`s between it and the back edge the
     `add 8` appears once in the code, with 4,500 twice.
-- C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)), but
-  Stave cannot call C yet: `extern "C"` imports check, and `[target.<T>.link]` names their libraries
-  ([cli.md](cli.md)), but a program that reaches one cannot be built.
+- C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)).
+  Stave can call C on x86-64 Linux (`extern "C"` imports with `[target.<T>.link]`, [cli.md](cli.md)):
+  shared libraries only, no structs by value, no C callbacks yet, and `kind = "lib"` packages may not
+  reach imports. AArch64 Linux, macOS, and Windows C calls are not built yet.
+  A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
+  on the other until startup reports any missing function.
 - `build`, `run`, and `test` work for `aarch64-linux`, debug and release. For that target SVE and
   SVE2 are check only, and a `kind = "lib"` package, a program that needs a dynamic library, and
   f16/bf16 vector arithmetic are refused (casts to and from f16/bf16 lanes work). GPU host code

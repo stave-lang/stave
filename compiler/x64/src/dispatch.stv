@@ -3,6 +3,7 @@
 // (scalar ops, aggregates, memory), `cast`, `intrin`, `simd`, `simd_mem`, `simd_shape`,
 // `simd_arith` (vector and mask ops), `k` (every vector and mask op of a fn in the AVX-512 mode).
 // An op whose result is unused and that neither traps nor has another effect emits nothing.
+import abi;
 import cg;
 import inst;
 import opfam;
@@ -12,6 +13,7 @@ import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import std.vec;
 
 // Never traps and has no effect besides its result. `float`: the result is a float; `fixed`: a
 // `get` / `set` that cannot trap.
@@ -230,13 +232,36 @@ impl cg.Cg {
         return Result.Err(cg.bad("float op on a non-float type"));
     }
 
-    // `call`: the callee is a fn item.
     fn inst_call(&mut self, a: cg.Args, res: u32) -> Result<(), cg.Fault> {
         let c = self.arg(a, 0)?;
         if c.kind != model.O_FUNC { return Result.Err(cg.bad("call callee must be a fn item")); }
         let m = self.m;
         if (c.id as usize) >= m.fns() { return Result.Err(cg.bad("callee out of range")); }
-        let ca = self.abi_of(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize])?;
+        let ci = c.id as usize;
+        if ci < self.cx.c_export_sym.len() && self.cx.c_export_sym[ci] != cg.NONE {
+            let ca = self.abi_of(m.fn_params.row(ci), m.fn_ret.as_slice()[ci])?;
+            return self.call(cg.Callee.Sym(self.cx.c_export_sym[ci]), a.rest(1), &ca, res, false);
+        }
+        if ci < self.cx.c_slot_off.len() && self.cx.c_slot_off[ci] >= 0 {
+            let variadic = (m.fn_flags.as_slice()[ci] & model.F_VARIADIC) != 0;
+            let fixed = m.fn_params.row(ci);
+            let rest = a.rest(1);
+            if variadic && (rest.n as usize) > fixed.len() {
+                let mut extra = vec.Vec::<abi.VCls>.with_capacity((rest.n as usize) - fixed.len());
+                for k in fixed.len()..(rest.n as usize) {
+                    extra.push(self.ocls(self.arg(rest, k as% u32)?, cg.NONE)?);
+                }
+                match abi.call_abi_var(m, &self.cx.layouts, self.cx.cls_of(self.fx), fixed, extra.as_slice(), m.fn_ret.as_slice()[ci]) {
+                    Option.Some(ca) => {
+                        return self.call(cg.Callee.CSlot.{ sym: self.cx.c_slot_sym, off: self.cx.c_slot_off[ci], variadic: true }, rest, &ca, res, true);
+                    }
+                    Option.None => { return Result.Err(cg.bad("unsupported variadic argument class")); }
+                }
+            }
+            let ca = self.abi_of(fixed, m.fn_ret.as_slice()[ci])?;
+            return self.call(cg.Callee.CSlot.{ sym: self.cx.c_slot_sym, off: self.cx.c_slot_off[ci], variadic: variadic }, rest, &ca, res, true);
+        }
+        let ca = self.abi_of(m.fn_params.row(ci), m.fn_ret.as_slice()[ci])?;
         let sym = self.func_sym(c.id)?;
         return self.call(cg.Callee.Sym(sym), a.rest(1), &ca, res, false);
     }

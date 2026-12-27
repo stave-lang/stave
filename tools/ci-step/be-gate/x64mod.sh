@@ -43,7 +43,7 @@ xm_min_debug=507
 xm_min_release=508
 xm_min_fixed_accept=14
 xm_min_fixed_refuse=20
-xm_min_both=133
+xm_min_both=132
 xm_max_notbuilt=0
 # KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
 # is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count;

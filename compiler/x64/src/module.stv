@@ -23,6 +23,7 @@ import be.scan;
 import be.stack as be_stack;
 import be.vsplit;
 import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.known;
 import ir.model;
 import obj.image;
@@ -256,6 +257,107 @@ fn used_strings(m: &model.Module) -> vec.Vec<bool> {
     return used;
 }
 
+fn is_c_import_fn(m: &model.Module, g: usize) -> bool {
+    return g < m.fns() && !m.has_body(g) && m.fn_flags.as_slice()[g] & model.F_SYMBOL != 0 && m.fn_lib.row(g).len() > 0;
+}
+
+fn find_export_sym(m: &model.Module, order: &[u32], func_sym: &[u32], sym: &[u8]) -> u32 {
+    for k in 0..order.len() {
+        let e = order[k] as usize;
+        if m.fn_flags.as_slice()[e] & model.F_SYMBOL != 0 && m.fn_sym.row(e).eq(sym) { return func_sym[e]; }
+    }
+    return cg.NONE;
+}
+
+fn first_refused_bodiless(m: &model.Module, f: usize, c_slot_off: &[i32], c_export_sym: &[u32]) -> u32 {
+    let ops = m.ins_op.as_slice();
+    let opnd_lo = m.ins_opnd_lo.as_slice();
+    let opnd_n = m.ins_opnd_n.as_slice();
+    let kinds = m.opnd_kind.as_slice();
+    let ids = m.opnd_id.as_slice();
+    let nf = m.fns();
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+            let op = ops[i];
+            let ol = opnd_lo[i] as usize;
+            let on = opnd_n[i] as usize;
+            let mut start = ol;
+            if op == tk.IR_T_KW_CALL && on > 0 && kinds[ol] == model.O_FUNC {
+                let g = ids[ol] as usize;
+                if g < nf && (m.has_body(g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE) { start = ol + 1; }
+            }
+            for o in start..ol + on {
+                if kinds[o] != model.O_FUNC { continue; }
+                let g = ids[o] as usize;
+                if g >= nf || !m.has_body(g) { return ids[o]; }
+            }
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != cg.NONE && kinds[top as usize] == model.O_FUNC {
+            let g = ids[top as usize] as usize;
+            if g >= nf || !m.has_body(g) { return ids[top as usize]; }
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        for t in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            for o in ol..ol + m.tgt_opnd_n.as_slice()[t] as usize {
+                if kinds[o] != model.O_FUNC { continue; }
+                let g = ids[o] as usize;
+                if g >= nf || !m.has_body(g) { return ids[o]; }
+            }
+        }
+    }
+    return cg.NONE;
+}
+
+fn collect_c_imports(m: &model.Module, sc: &scan.Scan, order: &[u32], func_sym: &[u32]) -> (vec.Vec<u32>, vec.Vec<i32>, vec.Vec<u32>) {
+    let nf = m.fns();
+    let mut c_funcs = vec.Vec::<u32>.new();
+    let mut c_slot_off = col.filled(nf, -1i32);
+    let mut c_export_sym = col.filled(nf, cg.NONE);
+    let ops = m.ins_op.as_slice();
+    let opnd_lo = m.ins_opnd_lo.as_slice();
+    let opnd_n = m.ins_opnd_n.as_slice();
+    let kinds = m.opnd_kind.as_slice();
+    let ids = m.opnd_id.as_slice();
+    for k in 0..order.len() {
+        let f = order[k] as usize;
+        if sc.bodiless[f] == cg.NONE { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                if ops[i] != tk.IR_T_KW_CALL || opnd_n[i] == 0 { continue; }
+                let ol = opnd_lo[i] as usize;
+                if kinds[ol] != model.O_FUNC { continue; }
+                let g = ids[ol] as usize;
+                if !is_c_import_fn(m, g) || c_slot_off[g] >= 0 || c_export_sym[g] != cg.NONE { continue; }
+                let sym = m.fn_sym.row(g);
+                let ex = find_export_sym(m, order, func_sym, sym);
+                if ex != cg.NONE {
+                    c_export_sym[g] = ex;
+                    continue;
+                }
+                let mut slot: i32 = -1;
+                for j in 0..c_funcs.len() {
+                    if m.fn_sym.row(c_funcs[j] as usize).eq(sym) {
+                        slot = (j as% i32) * 8;
+                        break;
+                    }
+                }
+                if slot < 0 {
+                    slot = (c_funcs.len() as% i32) * 8;
+                    c_funcs.push(g as% u32);
+                }
+                c_slot_off[g] = slot;
+            }
+        }
+    }
+    return (c_funcs, c_slot_off, c_export_sym);
+}
+
 fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: u64, img: &mut image.Image) -> Result<Ready, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
     let (m, sc) = p.built(orig);
@@ -273,10 +375,20 @@ fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: 
         if (id as usize) < known { unused_name(img, name)?; }
         func_sym[f] = id;
     }
-    // calls and fn values naming a fn without a body cannot be linked statically
+    let mut c_funcs = vec.Vec::<u32>.new();
+    let mut c_slot_off = vec.Vec::<i32>.new();
+    let mut c_export_sym = vec.Vec::<u32>.new();
+    if !lib.on() {
+        let (cf, co, ce) = collect_c_imports(m, sc, order, func_sym.as_slice());
+        c_funcs = cf;
+        c_slot_off = co;
+        c_export_sym = ce;
+    }
     for k in 0..order.len() {
         let f = order[k];
-        let g = sc.bodiless[f as usize];
+        let g0 = sc.bodiless[f as usize];
+        if g0 == cg.NONE { continue; }
+        let g = if lib.on() then g0 else first_refused_bodiless(m, f as usize, c_slot_off.as_slice(), c_export_sym.as_slice());
         if g != cg.NONE {
             let mut msg = vec.Vec::<u8>.new();
             link.bodiless_reference(m, g, &mut msg);
@@ -346,12 +458,22 @@ fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: 
         cx.fma64_sym = s64;
     }
     cx.ctab = tables(m, sc, baseline, img)?;
-    if !lib.on() && sc.opens_library(m) {
+    if !lib.on() && c_funcs.len() > 0 {
+        let cs = stubs.c_imports(img, m, c_funcs.as_slice(), sc.opens_library(m))?;
+        cx.dl_open_sym = cs.dl_open;
+        cx.dl_sym_sym = cs.dl_sym;
+        cx.dl_error_sym = cs.dl_error;
+        cx.libc_start_main_sym = cs.libc_start_main;
+        cx.c_table_sym = cs.table;
+        cx.c_slot_sym = cs.slots;
+    } else if !lib.on() && sc.opens_library(m) {
         let dls = stubs.dl_imports(img)?;
         cx.dl_open_sym = dls[0];
         cx.dl_sym_sym = dls[1];
         cx.dl_error_sym = dls[2];
     }
+    cx.c_slot_off = c_slot_off;
+    cx.c_export_sym = c_export_sym;
     if lib.on() {
         cx.cpu_word_sym = libstubs.cpu_word(m, cx.static_sym.as_slice())?;
         cx.reloc_word_sym = libstubs.reloc_word(img)?;
@@ -434,14 +556,23 @@ pub fn emit_ready(orig: &model.Module, p: &Plan, ready: Ready, reserve_slots: &[
         pending.push(f);
         pending_entry.push_row(e.msg.as_slice());
     }
-    let entry = known_sym(m, &cx.known, "runtime.start.entry", func_sym.as_slice());
-    if entry != cg.NONE && !lib.on() {
-        // a pending fn named `_start` holds its symbol: built, its code would define it twice
+    if cx.c_table_sym != cg.NONE && !lib.on() {
+        let c_entry = known_sym(m, &cx.known, stub.RUNTIME_C_ENTRY, func_sym.as_slice());
+        if c_entry == cg.NONE { return Result.Err(libstubs.missing(stub.RUNTIME_C_ENTRY)); }
         let st = img.lookup(mem.str_bytes(stub.START));
         if st != image.NONE && link.pending_sym(func_sym.as_slice(), pending.as_slice(), st) { stubs.defined(img, image.DEF_TWICE, st)?; }
-        let r = stub.add_start(img, entry);
-        let s = if r == image.DEF_UNKNOWN then entry else img.lookup(mem.str_bytes(stub.START));
+        let r = stub.add_c_start(img, c_entry, cx.c_table_sym, cx.libc_start_main_sym);
+        let s = if r == image.DEF_UNKNOWN then c_entry else img.lookup(mem.str_bytes(stub.START));
         stubs.defined(img, r, s)?;
+    } else {
+        let entry = known_sym(m, &cx.known, "runtime.start.entry", func_sym.as_slice());
+        if entry != cg.NONE && !lib.on() {
+            let st = img.lookup(mem.str_bytes(stub.START));
+            if st != image.NONE && link.pending_sym(func_sym.as_slice(), pending.as_slice(), st) { stubs.defined(img, image.DEF_TWICE, st)?; }
+            let r = stub.add_start(img, entry);
+            let s = if r == image.DEF_UNKNOWN then entry else img.lookup(mem.str_bytes(stub.START));
+            stubs.defined(img, r, s)?;
+        }
     }
     let mut export_args = vec.Vec::<u32>.new();
     let exports = if lib.on() then library_exports(m, &cx, ord, img, &mut export_args)? else vec.Vec::<u32>.new();

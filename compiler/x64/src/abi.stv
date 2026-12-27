@@ -465,6 +465,50 @@ pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], para
     }
 }
 
+pub fn call_abi_var(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], extra: &[VCls], ret: u32) -> Option<CallAbi> {
+    let mut args = vec.Vec::<Loc>.with_capacity(params.len() + extra.len());
+    let (rl, _) = call_abi_into(m, l, cls, params, ret, false, &mut args)?;
+    let mut ng: u8 = 0;
+    let mut nx: u8 = 0;
+    let mut stack: u32 = 0;
+    match rl {
+        RetLoc.Sret => { ng = 1; }
+        _ => {}
+    }
+    for k in 0..args.len() {
+        match args[k] {
+            Loc.Reg(p) => {
+                match p {
+                    Piece.G(_) => { ng = ng + 1; }
+                    Piece.X(_) => { nx = nx + 1; }
+                }
+            }
+            Loc.Stack(off) => {
+                let end = off +| 8;
+                if end > stack { stack = end; }
+            }
+            _ => {}
+        }
+    }
+    let mut st = Slots.{ ng: ng, nx: nx, stack: stack };
+    for k in 0..extra.len() {
+        match extra[k] {
+            VCls.G.{ bytes: _, signed: _ } => { args.push(st.int_arg()); }
+            VCls.X(_) => {
+                if st.nx < 8 {
+                    args.push(Loc.Reg(Piece.X(asm.Xmm.of_low(st.nx))));
+                    st.nx = st.nx + 1;
+                } else {
+                    args.push(Loc.Stack(st.on_stack(8, 8)));
+                }
+            }
+            _ => { return Option.None; }
+        }
+    }
+    let total = (st.stack +| 15) & 0xffff_fff0;
+    return Option.Some(CallAbi.{ args: args, ret: rl, stack: total });
+}
+
 // The class of type t at a call, if it has one.
 fn boundary_of(cls: &[Option<VCls>], t: u32) -> Option<VCls> {
     if (t as usize) >= cls.len() { return Option.None; }

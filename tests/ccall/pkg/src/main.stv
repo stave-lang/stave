@@ -1,0 +1,188 @@
+import librec;
+import std.env;
+import std.io;
+import std.mem;
+
+fn approx(a: f64, b: f64) -> bool {
+    let d = a - b;
+    return d > -0.000001 && d < 0.000001;
+}
+
+fn approx_f32(a: f32, b: f32) -> bool {
+    let d = a - b;
+    return d > -0.0001f32 && d < 0.0001f32;
+}
+
+fn check(cond: bool, msg: &str, fails: &mut u32) {
+    if !cond {
+        io.eprint(f"FAIL: {msg}\n");
+        *fails = *fails + 1;
+    }
+}
+
+fn main() -> i32 {
+    match env.arg(1) {
+        Option.Some(arg) => {
+            if arg.as_str().eq("exit7") {
+                librec.call_exit(7i32);
+            }
+        }
+        Option.None => {}
+    }
+
+    io.print("rec:main_start\n");
+
+    let mut fails: u32 = 0;
+
+    check(librec.ctor_ran() == 1i32, "ctor did not run before main", &mut fails);
+
+    librec.reset();
+    librec.call_unit();
+
+    check(!librec.call_bool(true), "rec_bool true", &mut fails);
+    check(librec.call_bool(false), "rec_bool false", &mut fails);
+    check((librec.call_i8(-10i8) as i64) == -13i64, "rec_i8", &mut fails);
+    check((librec.call_u8(200u8) as u64) == 207u64, "rec_u8", &mut fails);
+    check((librec.call_i16(-1000i16) as i64) == -1100i64, "rec_i16", &mut fails);
+    check((librec.call_u16(50000u16) as u64) == 50200u64, "rec_u16", &mut fails);
+    check((librec.call_i32(-500000i32) as i64) == -501000i64, "rec_i32", &mut fails);
+    check((librec.call_u32(4000000000u32) as u64) == 4000002000u64, "rec_u32", &mut fails);
+    check(librec.call_i64(-10000000000i64) == -10001000000i64, "rec_i64", &mut fails);
+    check(librec.call_u64(90000000000u64) == 90002000000u64, "rec_u64", &mut fails);
+    check((librec.call_isize(-40isize) as i64) == -45i64, "rec_isize", &mut fails);
+    check((librec.call_usize(40usize) as u64) == 49u64, "rec_usize", &mut fails);
+    check(approx_f32(librec.call_f32(1.5f32), 3.5f32), "rec_f32", &mut fails);
+    check(approx(librec.call_f64(2.5), 7.25), "rec_f64", &mut fails);
+
+    check((librec.call_i8(-128i8) as i64) == 125i64, "rec_i8 min", &mut fails);
+    check((librec.call_i8(127i8) as i64) == 124i64, "rec_i8 max", &mut fails);
+    check((librec.call_u8(0u8) as u64) == 7u64, "rec_u8 min", &mut fails);
+    check((librec.call_u8(255u8) as u64) == 6u64, "rec_u8 max", &mut fails);
+    check((librec.call_i16(-32768i16) as i64) == 32668i64, "rec_i16 min", &mut fails);
+    check((librec.call_i16(32767i16) as i64) == 32667i64, "rec_i16 max", &mut fails);
+    check((librec.call_u16(0u16) as u64) == 200u64, "rec_u16 min", &mut fails);
+    check((librec.call_u16(65535u16) as u64) == 199u64, "rec_u16 max", &mut fails);
+    check((librec.call_i32(-2147483648i32) as i64) == 2147482648i64, "rec_i32 min", &mut fails);
+    check((librec.call_i32(2147483647i32) as i64) == 2147482647i64, "rec_i32 max", &mut fails);
+    check((librec.call_u32(0u32) as u64) == 2000u64, "rec_u32 min", &mut fails);
+    check((librec.call_u32(4294967295u32) as u64) == 1999u64, "rec_u32 max", &mut fails);
+    check(librec.call_i64(-9223372036854775808i64) == 9223372036853775808i64, "rec_i64 min", &mut fails);
+    check(librec.call_i64(9223372036854775807i64) == 9223372036853775807i64, "rec_i64 max", &mut fails);
+    check(librec.call_u64(0u64) == 2000000u64, "rec_u64 min", &mut fails);
+    check(librec.call_u64(18446744073709551615u64) == 1999999u64, "rec_u64 max", &mut fails);
+
+    let all = librec.call_all_scalars(
+        true, -2i8, 5u8, -10i16, 20u16, -30i32, 40u32, -50i64, 60u64, -7isize, 8usize, 3.0f32, 4.0
+    );
+    check(all == 42i64, "rec_all_scalars", &mut fails);
+
+    let src: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+    let want_acc: u64 = ((1u64 * 131u64 + 2u64) * 131u64 + 3u64) * 131u64 + 4u64;
+    check(librec.call_ptr_const_u8(&src) == want_acc, "rec_ptr_const_u8", &mut fails);
+
+    let mut dst: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+    check(librec.call_ptr_mut_u8(&mut dst, 10u8) == 4usize, "rec_ptr_mut_u8", &mut fails);
+    check(dst[0] == 10u8 && dst[1] == 11u8 && dst[2] == 12u8 && dst[3] == 13u8, "rec_ptr_mut_u8 data", &mut fails);
+
+    let src_ptr = mem.slice_ptr(&src);
+    check(librec.call_ptr_roundtrip(src_ptr) == src_ptr, "rec_ptr_roundtrip", &mut fails);
+    let null_ptr = 0usize as *const u8;
+    check(librec.call_ptr_roundtrip(null_ptr) == null_ptr, "rec_ptr_roundtrip null", &mut fails);
+
+    let mut s = librec.RecStruct.{ id: 0i32, tag: 0u8, flags: 0i16, value: 0.0, count: 0u64 };
+    librec.call_struct_write(&mut s, -7i32, 12u8, -300i16, 1.5, 1000u64);
+    check(
+        s.id == -7i32 && s.tag == 12u8 && s.flags == -300i16 && approx(s.value, 1.5) && s.count == 1000u64,
+        "rec_struct_write",
+        &mut fails
+    );
+    check(approx(librec.call_struct_read(&s), 706.5), "rec_struct_read", &mut fails);
+
+    check(librec.call_ai0() == 42i64, "rec_ai0", &mut fails);
+    check(librec.call_ai1(1i64) == 1i64, "rec_ai1", &mut fails);
+    check(librec.call_ai2(1i64, 2i64) == 5i64, "rec_ai2", &mut fails);
+    check(librec.call_ai3(1i64, 2i64, 3i64) == 14i64, "rec_ai3", &mut fails);
+    check(librec.call_ai4(1i64, 2i64, 3i64, 4i64) == 30i64, "rec_ai4", &mut fails);
+    check(librec.call_ai5(1i64, 2i64, 3i64, 4i64, 5i64) == 55i64, "rec_ai5", &mut fails);
+    check(librec.call_ai6(1i64, 2i64, 3i64, 4i64, 5i64, 6i64) == 91i64, "rec_ai6", &mut fails);
+    check(librec.call_ai7(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64) == 140i64, "rec_ai7", &mut fails);
+    check(librec.call_ai8(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64) == 204i64, "rec_ai8", &mut fails);
+    check(librec.call_ai9(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64) == 285i64, "rec_ai9", &mut fails);
+    check(librec.call_ai10(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64) == 385i64, "rec_ai10", &mut fails);
+    check(librec.call_ai11(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64) == 506i64, "rec_ai11", &mut fails);
+    check(librec.call_ai12(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64) == 650i64, "rec_ai12", &mut fails);
+
+    check(approx(librec.call_af0(), 1.25), "rec_af0", &mut fails);
+    check(approx(librec.call_af1(0.5), 0.5), "rec_af1", &mut fails);
+    check(approx(librec.call_af2(0.5, 1.0), 2.5), "rec_af2", &mut fails);
+    check(approx(librec.call_af3(0.5, 1.0, 1.5), 7.0), "rec_af3", &mut fails);
+    check(approx(librec.call_af4(0.5, 1.0, 1.5, 2.0), 15.0), "rec_af4", &mut fails);
+    check(approx(librec.call_af5(0.5, 1.0, 1.5, 2.0, 2.5), 27.5), "rec_af5", &mut fails);
+    check(approx(librec.call_af6(0.5, 1.0, 1.5, 2.0, 2.5, 3.0), 45.5), "rec_af6", &mut fails);
+    check(approx(librec.call_af7(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5), 70.0), "rec_af7", &mut fails);
+    check(approx(librec.call_af8(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0), 102.0), "rec_af8", &mut fails);
+    check(approx(librec.call_af9(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5), 142.5), "rec_af9", &mut fails);
+    check(approx(librec.call_af10(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0), 192.5), "rec_af10", &mut fails);
+    check(approx(librec.call_af11(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5), 253.0), "rec_af11", &mut fails);
+    check(approx(librec.call_af12(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0), 325.0), "rec_af12", &mut fails);
+
+    check(
+        approx_f32(librec.call_f32_12(0.25f32, 0.5f32, 0.75f32, 1.0f32, 1.25f32, 1.5f32, 1.75f32, 2.0f32, 2.25f32, 2.5f32, 2.75f32, 3.0f32), 162.5f32),
+        "rec_f32_12",
+        &mut fails
+    );
+
+    check(
+        approx(librec.call_mix(1i64, 0.5, 2i32, 1.0f32, 3i64, 1.5, 4i64, 2.0, 5i64, 2.5, 6i64, 3.0, 7i64, 3.5, 8i64, 4.0, 9i64, 4.5), 427.5),
+        "rec_mix",
+        &mut fails
+    );
+    check(
+        librec.call_mix_narrow(true, -1i8, 1.0f32, 2u16, 2.0, -3i16, 4u8, -5i32, 6u32, 3.0f32, -7isize, 8usize, 4.0) == 51i64,
+        "rec_mix_narrow",
+        &mut fails
+    );
+
+    check(librec.call_var_int_0() == 0i64, "rec_var_int 0", &mut fails);
+    check(librec.call_var_int_3(10i64, -2i64, 5i64) == 21i64, "rec_var_int 3", &mut fails);
+    check(librec.call_var_int_8(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64) == 204i64, "rec_var_int 8", &mut fails);
+
+    check(approx(librec.call_var_flt_0(), 0.0), "rec_var_flt 0", &mut fails);
+    check(approx(librec.call_var_flt_1(2.5), 2.5), "rec_var_flt 1", &mut fails);
+    check(approx(librec.call_var_flt_5(1.0, 2.0, 3.0, 4.0, 5.0), 55.0), "rec_var_flt 5", &mut fails);
+    check(approx(librec.call_var_flt_10(0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0), 192.5), "rec_var_flt 10", &mut fails);
+
+    check(approx(librec.call_var_mix_sample(), 151.5), "rec_var_mix", &mut fails);
+    check(approx(librec.call_var_mix_spill(), 479.5), "rec_var_mix spill", &mut fails);
+    check(approx(librec.call_var_types_sample(), 25.5), "rec_var_types", &mut fails);
+
+    let df = librec.call_dirty_bool(false);
+    check(!df && df == false && (df as u64) == 0u64 && (df as i64) == 0i64, "dirty_bool false", &mut fails);
+    let dt = librec.call_dirty_bool(true);
+    check(dt && dt == true && (dt as u64) == 1u64 && (dt as i64) == 1i64, "dirty_bool true", &mut fails);
+
+    let di8 = librec.call_dirty_i8(-42i8);
+    check(di8 == -42i8 && di8 < 0i8 && (di8 as i64) == -42i64 && (di8 as i32) == -42i32, "dirty_i8", &mut fails);
+    let du8 = librec.call_dirty_u8(200u8);
+    check(du8 == 200u8 && (du8 as u64) == 200u64 && (du8 as i64) == 200i64, "dirty_u8", &mut fails);
+    let di16 = librec.call_dirty_i16(-1234i16);
+    check(di16 == -1234i16 && di16 < 0i16 && (di16 as i64) == -1234i64 && (di16 as i32) == -1234i32, "dirty_i16", &mut fails);
+    let du16 = librec.call_dirty_u16(50000u16);
+    check(du16 == 50000u16 && (du16 as u64) == 50000u64 && (du16 as i64) == 50000i64, "dirty_u16", &mut fails);
+    let di32 = librec.call_dirty_i32(-100000i32);
+    check(di32 == -100000i32 && di32 < 0i32 && (di32 as i64) == -100000i64, "dirty_i32", &mut fails);
+    let du32 = librec.call_dirty_u32(4026531845u32);
+    check(du32 == 4026531845u32 && (du32 as u64) == 4026531845u64 && (du32 as i64) == 4026531845i64, "dirty_u32", &mut fails);
+
+    check(librec.align_bad() == 0u32, "stack alignment violation recorded", &mut fails);
+    let total = librec.count();
+    check(total == 85u32, "unexpected call count", &mut fails);
+
+    librec.dump();
+    io.print("rec:main_end\n");
+
+    if fails != 0 {
+        return 1i32;
+    }
+    return 0i32;
+}

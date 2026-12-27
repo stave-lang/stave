@@ -314,6 +314,7 @@ files = [
     "runtime/os.stv",
     "runtime/pages.stv",
     "runtime/panic.stv",
+    "runtime/start.stv",
     "runtime/thread.stv",
     "runtime/x86_64/sys.stv",
     "runtime-wasm/os.stv",
@@ -322,8 +323,8 @@ files = [
 ]
 default = ["runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 97
-lines = 106
+sites = 98
+lines = 107
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -345,8 +346,8 @@ files = [
 ]
 default = ["runtime/cpu.stv", "runtime/none/start.stv", "runtime/start.stv"]
 core = []
-sites = 31
-lines = 35
+sites = 35
+lines = 39
 outside = true
 basis = "assumption"
 theorems = []
@@ -383,11 +384,12 @@ files = [
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
     "runtime/pthread.stv",
+    "runtime/start.stv",
     "runtime/x86_64/dl.stv",
 ]
 core = []
-sites = 24
-lines = 24
+sites = 25
+lines = 25
 outside = true
 basis = "assumption"
 theorems = []
@@ -429,8 +431,8 @@ files = [
 ]
 default = ["runtime-wasm/panic.stv", "runtime/config.stv"]
 core = ["std/tables.stv"]
-sites = 8
-lines = 8
+sites = 12
+lines = 14
 outside = false
 basis = "assumption"
 theorems = []
@@ -673,7 +675,7 @@ assumes = []
 
 [known_paths]
 absent = []
-runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word"]
+runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word", "runtime.start.c_entry"]
 runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [
     "runtime.atomic.lock_word",
@@ -688,11 +690,11 @@ bodies_percent = 0
 instructions_percent = 0.5
 
 [cost.bodies]
-empty = 645
-map = 822
-par = 809
-print = 648
-sort = 818
+empty = 653
+map = 829
+par = 815
+print = 655
+sort = 824
 
 [cost.instructions]
 print = 572114002
