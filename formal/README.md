@@ -755,7 +755,8 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
   slices, structs and enums as parameters or results, atomics and threads are refused. Weak memory is not modelled.
 - The checker refuses much correct code. In a release build of the compiler for `aarch64-linux`, counted when this section was written, it
   accepted 1579 of 17045 functions. 1426 of them are instances of six tiny helpers of `std`, such as `mem.type_size` and `Vec.len`. Each of the 1579 has
-  one block, and 4 have a trap. The loops it accepts are the ones in `Witness`, `Forever.Spin` and `planted.py`.
+  one block, and 4 have a trap. Only 34 of the 1579 can still be reached in that program, which has 9933 reachable functions: the calls of most others
+  were inlined, and their code stays in the image. The loops it accepts are the ones in `Witness`, `Forever.Spin` and `planted.py`.
 - The ARM model itself is trusted. So are the semantics of the IR, the way from Stave source to the first IR text, the ELF file and the loader.
 - The trap environment is trusted. For `udf` the kind and the place come from the trap table alone, for `brk` the place does. For a call
   of the trap handler the statement ends at the handler's first instruction, and what the handler does is not covered.
