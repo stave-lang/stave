@@ -218,6 +218,8 @@ def CanonicalSimdFp : SimdFpInst → Bool
   | .fsub _ _ _ _ => true
   | .fmul _ _ _ _ => true
   | .fdiv _ _ _ _ => true
+  | .fnmul _ _ _ _ => true
+  | .fmovImm _ _ _ => true
   | .fmadd _ _ _ _ _ => true
   | .scvtf _ _ _ _ => true
   | .ucvtf _ _ _ _ => true
@@ -3905,6 +3907,9 @@ private theorem sf_decode_fp_1e_enter {w : BitVec 32}
           | true, .f16 => some (.fmovGpr .hFromX rd rn)
           | _, _ => none
         | _, _ => none
+      else if bits15_10 == 0x22 then some (.fnmul p rd rn rm)
+      else if BitVec.extractLsb' 10 3 w == 4#3 && rn == 0#5 then
+        some (.fmovImm p rd (BitVec.extractLsb' 13 8 w))
       else none) = some i) :
     decodeInst w = some (.simdFp i) := by
   have ⟨n1, n2, n3, n4, n5, n6, n7, n8, n9⟩ := sf_ne_9_fp (Or.inl htop)
@@ -5097,6 +5102,49 @@ private theorem sf_rt_fp_sys_0x9e (ft : BitVec 2) (rmode : BitVec 2) (opc : BitV
   simp only [hft, hrmode, hopc, hrn, hrd]
   exact hi
 
+private theorem sf_ext6_ne {w : BitVec 32} (h : BitVec.extractLsb' 10 3 w = 4#3) (c : BitVec 6)
+    (hc : BitVec.extractLsb' 0 3 c ≠ 4#3) : (BitVec.extractLsb' 10 6 w == c) = false := by
+  refine beq_eq_false_iff_ne.mpr fun heq => hc ?_
+  rw [← h, ← heq]
+  apply BitVec.eq_of_getLsbD_eq
+  intro k hk
+  rw [BitVec.getLsbD_extractLsb', BitVec.getLsbD_extractLsb', BitVec.getLsbD_extractLsb']
+  simp only [hk, Nat.zero_add, decide_true, Bool.true_and, show k < 6 by omega]
+
+private theorem sf_rt_fmovImm (p : FpPrec) (rd : BitVec 5) (imm8 : BitVec 8) :
+    decodeInst (0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ imm8 ++ 4#3 ++ 0#5 ++ rd) =
+    some (.simdFp (.fmovImm p rd imm8)) := by
+  let w : BitVec 32 := 0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ imm8 ++ 4#3 ++ 0#5 ++ rd
+  have htop : BitVec.extractLsb' 24 8 w = 0x1e#8 := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
+        bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega)]; decide
+  have hft : BitVec.extractLsb' 22 2 w = p.ftypeBits := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
+        bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  have hb21 : w.getLsbD 21 = true := by
+    rw [bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega), bv_lsb_append_left _ _ (by omega),
+        bv_lsb_append_left _ _ (by omega), bv_lsb_append_right _ _ (by omega)]; decide
+  have himm : BitVec.extractLsb' 13 8 w = imm8 := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega),
+        bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  have h3 : BitVec.extractLsb' 10 3 w = 4#3 := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  have h2 : BitVec.extractLsb' 10 2 w = 0#2 := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; decide
+  have hrn : BitVec.extractLsb' 5 5 w = 0#5 := by
+    rw [bv_ext_append_left _ _ (by omega), bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  have hrd : BitVec.extractLsb' 0 5 w = rd := by
+    rw [bv_ext_append_right _ _ (by omega)]; exact bv_ext_self _
+  apply sf_decode_fp_1e_enter htop hb21 p hft
+  dsimp only
+  simp only [h3, h2, hrn, hrd, himm,
+    sf_ext6_ne h3 0x08 (by decide), sf_ext6_ne h3 0x10 (by decide), sf_ext6_ne h3 0x30 (by decide),
+    sf_ext6_ne h3 0x0a (by decide), sf_ext6_ne h3 0x0e (by decide), sf_ext6_ne h3 0x02 (by decide),
+    sf_ext6_ne h3 0x06 (by decide), sf_ext6_ne h3 0x00 (by decide), sf_ext6_ne h3 0x22 (by decide),
+    show (0#2 == 1#2) = false from by decide,
+    show (0#2 == 3#2) = false from by decide,
+    beq_self_eq_true, Bool.false_and, Bool.and_false, Bool.and_self, Bool.false_eq_true, ↓reduceIte]
+
 theorem decodeInst_encodeInst_simdFp_canonical (i : SimdFpInst) (w : BitVec 32)
     (hc : CanonicalSimdFp i = true) (h : encodeInst (.simdFp i) = some w) :
     decodeInst w = some (.simdFp i) := by
@@ -5316,6 +5364,26 @@ theorem decodeInst_encodeInst_simdFp_canonical (i : SimdFpInst) (w : BitVec 32)
       show (0x06#6 == 0x02) = false from by decide,
       show (0x06#6 == 0x06) = true from by decide,
       Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+  | fnmul p rd rn rm =>
+    simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
+    obtain ⟨htop, hft, hb21, hrm, hb15, h10_2, hrn, hrd⟩ := sf_rt_fp_fields p rm 0x22#6 rn rd
+    apply sf_decode_fp_1e_enter htop hb21 p hft
+    dsimp only; simp only [hrm, hb15, h10_2, hrn, hrd,
+      show (0x22#6 == 0x08) = false from by decide,
+      show (BitVec.extractLsb' 0 2 0x22#6 == 1#2) = false from by decide,
+      show (BitVec.extractLsb' 0 2 0x22#6 == 3#2) = false from by decide,
+      show (0x22#6 == 0x10) = false from by decide,
+      show (0x22#6 == 0x30) = false from by decide,
+      show (0x22#6 == 0x0a) = false from by decide,
+      show (0x22#6 == 0x0e) = false from by decide,
+      show (0x22#6 == 0x02) = false from by decide,
+      show (0x22#6 == 0x06) = false from by decide,
+      show (0x22#6 == 0x00) = false from by decide,
+      show (0x22#6 == 0x22) = true from by decide,
+      Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+  | fmovImm p rd imm8 =>
+    simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
+    exact sf_rt_fmovImm p rd imm8
   | fmadd p rd rn rm ra =>
     simp only [encodeInst, encodeSimdFp, Option.some.injEq] at h; subst h
     exact sf_rt_fmadd p rd rn rm ra

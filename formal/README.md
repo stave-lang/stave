@@ -60,9 +60,12 @@ code owes:
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
 | `Extracted`, `Specs`, `Proofs` | 22 extracted `std` and `compiler/ir` functions under `Ir.Code.staveStdIr` (`ircode --module staveStdIr`), their specifications, and 45 Lean 4 specification and `Gives` theorems checked by `scripts/extracted/check.sh` |
 | `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
+| `A64Run` | lifts the words of an AArch64 function to a Lean model of its result, with a checker and the theorem that the old bytes return what the model says; exes `a64lift` and `a64fpmem` |
+| `A64Stave` | prints the model as Stave, checks the IR of that text against the model, and joins both proofs: old bytes and IR give the same result; exes `a64print`, `a64join`, `a64refine`, `a64check`, `a64mutate` |
+| `A64Safe` | certificates that a lifted model always gives a result and that no hidden trap is reached, and a search for inputs that show the opposite; exe `a64safe` |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
 | `A64` | pure Lean decoder, state, direct step semantics for the integer, branch, load/store, pair, exception-generating, and `NZCV` subset of AArch64, and `OutsideQ`/`OutsideA` query/resumption semantics (`applyOutside`, `localOutside`, `stepWith`) for atomics, barriers, hints, PAC/BTI, cache/TLB maintenance, `eret`, and general system registers (FP/NEON/SVE excluded); exe `a64test` |
-| `Arm64` | 246-constructor AArch64 subset (including selected `SimdFp` operations; unmodeled encodings such as `fsqrt`, `fmsub`, `fcvt`, `movi`, `ld1`, `prfm`, and vector FP decode as `none` and trap as `Undefined`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system model (not validated against hardware, unused by the compiler), and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exe `arm64oracle` |
+| `Arm64` | 248-constructor AArch64 subset (including selected `SimdFp` operations; unmodeled encodings such as `fsqrt`, `fmsub`, `fcvt`, `movi`, `ld1`, `prfm`, and vector FP decode as `none` and trap as `Undefined`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system model (not validated against hardware, unused by the compiler), and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exes `arm64oracle` and `a64fp` |
 | `Axioms` | no theorems; its build fails if a theorem of any library rests on an axiom outside the three below or on an opaque definition |
 
 "Certificate" below means data that the search for a proof leaves behind and a small checker reads.
@@ -513,7 +516,8 @@ lake build
 builds every module, which checks every proof, including the kernel evaluation of the corpus
 programs. `#print axioms` on any theorem lists at most `propext`, `Quot.sound` and
 `Classical.choice`. No `sorry`, `admit`, new `axiom`, `native_decide`, `bv_decide`,
-`implemented_by`, `extern` or `unsafe`. The library `Axioms` follows every theorem of the other
+`implemented_by`, `extern` or `unsafe`, except in the commands of `A64Run` and `A64Stave` that read a definition to
+write a proof term, which the kernel then checks. The library `Axioms` follows every theorem of the other
 libraries down to its axioms during the build and prints how many it read.
 
 `scripts/syntax/check.sh` (after `lake env lean --run scripts/syntax/samples.lean`) needs a
@@ -806,6 +810,81 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
   on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
   checker and every known obstacle of each function.
 - `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, job `formal`).
+
+## `A64Run`, `A64Stave` and `A64Safe`
+
+These libraries take functions of an old AArch64 object file to Stave, with a proof that nothing changed on the way. The words are lifted to a
+model, a Lean function on 32 and 64 bit words. The model is printed as Stave, the compiler makes IR of the text, and two checkers with a
+theorem each join the old bytes to the model and the model to that IR.
+
+```
+cd formal; lake build A64Stave a64print a64join a64safe
+python3 A64Stave/chain.py OLD.o f g --sigs functions.json --out DIR --stave STAVE --std STD_DIR
+```
+
+writes `DIR/port/src/ops.stv` (Stave), `DIR/port.ir`, `DIR/port.lean` (the theorems, checked by Lean) and `DIR/port.tsv`: one row for each function, with the
+reason when it is refused. The lifter names the instruction, the IR checker the block of the old code and the value in the Stave text where it stopped.
+A refused function stays in `ops.stv` below a line `// not proved: ..`. With `--vm NAME` the compiler runs in that `lima` machine. More than 500 functions
+are split over several Lean files (`--split`). `functions.json` names the C types: `u8` to `u64`, `i8` to `i64`, at most eight arguments. More options:
+
+- `--typed` adds an entry `NAME_typed` with the signed and narrow C types, which casts and calls the function on register words.
+- `--safety` writes `port.safety.tsv` and `port.safety.lean`: one row for each place that can stop the model (access outside the function's own frame area,
+  read of a byte nobody wrote, loop without end) or that hides what Stave traps (divisor 0, `MIN / -1`, shift amount not below the width, `brk`),
+  with a proof for all inputs, an input that shows it, or `unknown`. An index that can go from one local array to the next (`crosses`), or to a place that the code
+  also uses with a constant offset (`beside`), has a row too. Rows `hint` (`wrap`, `arrays`) are no verdict.
+- `A64Stave/refine.py` is for clean Stave written by hand: it states that its IR gives the result of the model `old_f`, and joins that to the old bytes. The proof is
+  yours; `Refine*.lean` has the rules and tactics, `Test/RefineCorpus.lean` and `Test/RefineOwn.lean` 21 examples.
+- `A64Run/lift.py` stops at the model and its theorem `f.correct`. Functions with scalar `f64` end here: there is no Stave text for them yet.
+
+### What is proved
+
+| Theorem | Says |
+|---|---|
+| `A64Run.meets_ok` (per function `f.meets`, `f.correct`) | `Fn.check` accepted the words and the model. If the model gives `r`, the old bytes, loaded at an aligned address, with the stack frame mapped and apart from the code, run to the return address with `r` in `x0` or `d0`. `sp`, `x19` to `x30`, the low halves of `v8` to `v15`, the other registers in the list `keep` and all memory outside the frame are as at the call. If the function has no local array (`exact`) and the model gives nothing, the machine runs for ever |
+| `A64Stave.same_of`, `joined_of` (`old_f.joined`) | in addition `A64Stave.check` accepted the IR. If the model gives `r`, the IR returns `r` for every memory and leaves it as it is, or stops with a stack overflow at a call. If an exact model gives nothing, the IR never ends either |
+| `A64Stave.bytes_ir_of` (`old_f.bytes_ir`) | the same for an exact function, without the model in the statement |
+| `A64Stave.entry_of` (`old_f.typed`) | the same for the entry with the C types, for registers that hold the extended arguments |
+| `A64Stave.refined_joined`, `refined_bytes` (`old_f.port_joined`, `old_f.port_bytes`) | the same for clean Stave whose IR was proved to follow the model |
+| `A64Safe.total_of` (`old_f.never_none`, `old_f.returns`) | a certificate was accepted: the model gives a result for every input, so the old bytes always return |
+| `A64Safe.strict_ok`, `quiet`, `finishes` (`old_f.strict`, `old_f.guarded`, `old_f.ends`) | every run of the model with marks ends, or stops only at a listed place |
+| `A64Safe.shows_of` (`old_f.shift_64` and so on) | on this input the run stops at this address for this reason |
+
+The heads, the printed text, the certificates and the inputs are found by programs that nobody has to trust: a wrong one is refused.
+
+### What is not proved
+
+- The ARM model is trusted: `A64`, and in addition `A64Run/VecM.lean` (vector constants and their stores) and `A64Run/FloatM.lean` (scalar
+  floats, by `Arm64.execSimdFp`, and loads and stores of `d` registers). `scripts/a64run/sign_cpu.sh`, `scripts/a64forms/run.sh`, `scripts/a64fp/check.sh`
+  and `scripts/a64fp/memory.sh` compare model and rules with the CPU of an AArch64 Linux machine; `scripts/a64fp/plant.sh` plants faults that the comparison must find.
+- `FPCR` is 0 for the whole run; that is part of the machine definition and does not stand in the statements. The exception flags in `FPSR` are not described. The model `Arm64`
+  lets a program write the bits 0 to 2 of `FPCR` (`FEAT_AFP`) and gives them no effect.
+- The upper halves of the vector registers, and `v0` to `v7` and `v16` to `v31` beside the result, are not mentioned.
+- For a function with a local array the theorems speak only of inputs for which the model gives a result, unless `--safety` proved `never_none`.
+  `never_none` and `bytes_ir` stand in two files.
+- Old bytes do not contain the lengths of local arrays. In the model, in the printed Stave and in the theorems all arrays of a function are one area of the frame, so an index
+  that leaves its array and stays inside that area is no error there: it reads or writes the neighbour as the old code does. `never_none` and `returns` do not exclude it.
+  `--safety` lists it where the index can reach another place that the code uses: `crosses`, and `beside`, which stays `unknown` because that place may be an element of the
+  same array. An index that only reaches padding has no row of its own.
+- `--safety` speaks about the machine words, not about the C source. What the compiler folded or removed is not in the table: `a / b == 0` becomes a compare, `a << 32` a
+  constant, `a / -1` a negation, a variable that was never set disappears. Not every wrap of `+ - *` has a hint.
+- `--safety`: the mark at each instruction that hides a trap comes from the list `sites` in `A64Safe/Quest.lean`; that the list is complete is not a theorem.
+  The lifter refuses `brk`; the tool reads it as a jump to itself, so those rows speak of changed words. Rows `end` and `brk` with an input are answers of the program.
+- The way from Stave source to IR and from IR to machine code, the reader and printer of the IR, the ELF reader in `lift.py` and `objects.py`.
+- Refused, with the reason: data outside the function (`adrp`), calls to code without a symbol, tail calls, recursion, structs and pointers as
+  parameters, arguments on the stack, `f32` and `f16`, `clz`, `rev`, `rbit`, byte and halfword loads and stores, vectors beyond a constant that is stored to the own frame.
+- The commands `lift_check`, `stave_check` and the tests with planted faults read definitions with `evalConst`, which is `unsafe`. It only chooses the
+  terms; the kernel checks them. Some functions of the planner, the printers and the
+  commands are `partial`. No theorem speaks about an `unsafe` or a `partial` definition.
+
+### Files
+
+- `A64Run/Spec.lean`: the machine run, start and end states, `Returns`, `Forever`, `Meets`. `A64Run/Expr.lean`: the language of the models.
+- `A64Run/Lift.lean`: the symbolic run and `Fn.check`. Rules in files of their own: `Sign.lean` (bit fields, signed products), `FloatE.lean` (scalar floats).
+- `A64Run/{ValI,Forms,SignSound,FloatSound}.lean`: value rules. `A64Run/{MemI,PtrI,VecI,FloatMem}.lean`: the own stack frame. `A64Run/{Block,Sound,Loop}.lean`: blocks, calls, the whole function.
+- `A64Run/{Plan,Print,Emit,Why}.lean`: finds heads and frame, prints the model, names the reason of a refusal; not trusted. `A64Run/Check.lean`: the command `lift_check`.
+- `A64Stave/{Check,Sound,Statement,Join}.lean`: the checker of the IR and its theorem. `A64Stave/{Find,Print,Loose}.lean`: certificate and Stave text; not trusted. `A64Stave/Typed.lean`: the typed entry.
+- `A64Stave/Test/`: functions from bytes to IR, and planted faults in words, heads, IR and model that must be refused.
+- `A64Safe/{Quest,Lin,Dom,Learn,Go,Run,Final}.lean`: the model with marks, the certificate checker and its proof. `A64Safe/{Find,Hunt}.lean`: search; not trusted.
 
 ## `Ir.Eval`, `IrCode.Rules`, and `irlean`
 

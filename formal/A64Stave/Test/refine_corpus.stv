@@ -1,0 +1,132 @@
+pub extern "C" fn f_12_2(a: u64, n: u32, b: u64, c: u64) -> u64 {
+    let rest = a % (b | 1);
+    if n > 4294961580 {
+        return rest ^ ((n | (n <<% 1)) as u64 +% a *% b);
+    }
+    return rest ^ a ^ b ^ c ^ 3985;
+}
+
+pub extern "C" fn f_29_49(x: u64, w: u32) -> u32 {
+    let mut acc: u64 = x ^ (w as u64) ^ 1815;
+    for i in 1u64..6 {
+        let rest = x % ((acc +% 817) | 1);
+        acc = ((rest & i) ^ acc) *% 9655;
+    }
+    return w ^ (acc as% u32);
+}
+
+pub extern "C" fn f_1_19(a: u64, b: u64, c: u64, d: u32) -> u64 {
+    let rest = 950 % (d | 1);
+    let mixed = ((b +% 3981) & (b >> 4)) *% (rest as u64);
+    let h = (mixed ^ a ^ b ^ c ^ (d as u64) ^ 3456) *% 8483;
+    if h > 18446744073709547212 {
+        return h ^ 84;
+    }
+    let e = ((d +% 4874) ^ 21741282) as u64;
+    return (e -% (c ^ 21741282) -% 1) ^ (a / 3209);
+}
+
+pub extern "C" fn f_15_5(mask: u64) -> u64 {
+    let mut acc: u64 = 3883;
+    for _i in 0u32..4 {
+        acc = (((acc ^ 4136) *% 8305322654400396127) ^ 6010) *% 3441;
+    }
+    return acc & ~mask;
+}
+
+pub extern "C" fn f_21_7(x: u64) -> u32 {
+    if x > 259 {
+        return 808335328;
+    }
+    let base = 13589005324373060818 -% x *% 4774;
+    let a = ((base & 9129) *% 4265) & base;
+    let b = ((a as% u32) as u64 *% 4265) & base;
+    let c = ((b as% u32) as u64 *% 4265) & base;
+    return ((c *% 4265) as% u32) ^ 808326217;
+}
+
+pub extern "C" fn f_52_23(x: u64, w: u32) -> u32 {
+    let mut acc = x ^ w as u64 ^ 4993;
+    if ~w <= w {
+        acc = (acc *% 2 +% 1265) ^ acc;
+        return w ^ ((acc *% 5089) as% u32);
+    }
+    acc = acc +% (acc & 7) *% 770310295;
+    return w ^ (((acc ^ 9520) *% 6747) as% u32);
+}
+
+pub extern "C" fn f_35_18(a: u32, b: u32) -> u64 {
+    let step = (6477 -% a) as u64 +% 77;
+    let mut x = (a ^ b ^ 5772) as u64;
+    for i in 1u32..5 {
+        if ((a | b) ^ (x as% u32)) != a {
+            break;
+        }
+        if x <= 18446744073709542987 && b == i {
+            x = x +% step;
+        } else {
+            let mask = (x +% 15908029127714950259) <<% 28;
+            x = x ^ (9674137705124374403 & mask) ^ x % ((x <<% 8) | 1);
+        }
+    }
+    return (x *% 5506) ^ x;
+}
+
+pub extern "C" fn f_20_9(x: u64, y: u64, w: u32) -> u32 {
+    let base = (x +% 5805) ^ 5805;
+    let slot: u64 = if w & 7 == 7 then 7855 else 0;
+    let mixed = ((base *% 1117) ^ (5578 -% x)) *% 5133;
+    let sum = (w & 4294967288) as u64 +% mixed;
+    return ((y ^ slot ^ sum) as% u32) ^ (w >> 19);
+}
+
+fn finish(a: u32, x: u64, d: u32, y: u64, c: u32) -> u64 {
+    let sum = (d <<% 19) as u64 ^ (c as u64 +% a as u64 +% (y ^ x)) ^ 3;
+    return (x -% sum) ^ sum;
+}
+
+pub extern "C" fn f_39_37(a: u32, x: u64, c: u32, d: u32) -> u64 {
+    let mixed = (a ^ d) as u64 ^ c as u64 ^ x;
+    if (a ^ 4168017708) == d {
+        let y = mixed ^ 7872472496236954637 ^ 3;
+        return (x -% y) ^ y;
+    }
+    let limit = if x > 18446744073709542780 then c else d;
+    if a <= limit {
+        return finish(a, x, d, x >> 22, c);
+    }
+    return finish(a, x, d, 2511606194162900003 -% (mixed ^ 7872472496236954635) *% 3741, c);
+}
+
+pub extern "C" fn f_2_18(w: u32) -> u32 {
+    let rounds = (w -% 5095) & 7;
+    if rounds == 0 {
+        return 4713;
+    }
+    let mut x = w ^ 4713;
+    for _i in 0u32..rounds {
+        x = x ^ 10;
+    }
+    return w ^ x;
+}
+
+pub extern "C" fn f_66_48(w: u32) -> u64 {
+    let mut x = ~((w ^ 2218) as u64) *% 9915;
+    let rounds = ((3651 -% w) ^ (w <<% 2)) & 7;
+    for _i in 0u32..rounds {
+        if (x <<% 29) < x {
+            x = x +% (9318 ^ (x as% u32)) as u64;
+        } else {
+            x = x +% 7065;
+        }
+    }
+    let outer = w & rounds;
+    for i in 0u32..outer {
+        let shift = ((x as% u32) +% 7669) & 63;
+        x = ((x +% 9148) <<% 9) -% (9039u64 >> shift as u64);
+        for _j in 0u32..(4343 + i) & 7 {
+            x = (((x <<% 55) *% (x & 865)) ^ x) *% 7669;
+        }
+    }
+    return x & 18446744073709542255;
+}

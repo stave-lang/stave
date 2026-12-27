@@ -31,6 +31,11 @@ import A64Leaf
 import A64Leaf.Source
 import Arm64
 import Arm64Test
+import A64Run
+import A64Stave
+import A64Stave.Test.All
+import A64Safe
+import A64Safe.Test
 
 open Lean
 
@@ -40,7 +45,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test,
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate,
    `Extracted, `Specs, `Proofs]
 
@@ -130,6 +135,27 @@ def requiredTheorems : List Name :=
    `A64Leaf.Source.source_promise,
    `A64Leaf.Source.Pick.returns,
    `A64Leaf.Source.Pick.spoilt,
+   `A64Run.valX_sound,
+   `A64Run.signI_ok,
+   `A64Run.vecI_ok,
+   `A64Run.ptrRes_ok,
+   `A64Run.floatI_ok,
+   `A64Run.dmI_ok,
+   `A64Run.lift_ok,
+   `A64Run.meets_ok,
+   `A64Stave.ir_meets,
+   `A64Stave.same_of,
+   `A64Stave.joined_of,
+   `A64Stave.bytes_ir_of,
+   `A64Stave.entry_of,
+   `A64Stave.refined_joined,
+   `A64Stave.refined_bytes,
+   `A64Safe.iter_ok,
+   `A64Safe.stops,
+   `A64Safe.quiet,
+   `A64Safe.finishes,
+   `A64Safe.strict_ok,
+   `A64Safe.total_of,
    `StdNumProof.abs_diff_i32_spec,
    `StdNumProof.abs_diff_u64_gives,
    `IrFormProof.is_alpha_spec,
