@@ -1,0 +1,25 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_loop_site_closure.stdout
+//~ STDERR-CONTAINS "panic: Unwrap at release_loop_site_closure.stv:16:20 in main.last (thread 0)"
+import std.io;
+import std.slice;
+import std.vec;
+
+fn last(xs: &[u32]) -> u32 {
+    let mut v = vec.Vec.from_slice(xs);
+    slice.sort_by(v.as_mut_slice(), fn(a: &u32, b: &u32) -> bool {
+        let mut one = vec.Vec::<u32>.new();
+        one.push(*a % 10);
+        return one.pop().unwrap() < *b % 10;
+    });
+    return v.pop().unwrap();
+}
+
+fn main() {
+    let xs: [u32; 6] = [31, 52, 13, 94, 65, 46];
+    for n in 0usize..4 {
+        let x = last(&xs[0..6 - 2 * n]);
+        io.print(f"{x}\n");
+    }
+}

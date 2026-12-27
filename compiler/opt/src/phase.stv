@@ -3,7 +3,9 @@ import decide;
 import flow;
 import grow;
 import memfacts;
+import shape;
 import sites;
+import sitesum;
 import summary;
 import thread;
 import walk;
@@ -32,6 +34,10 @@ pub struct Work {
     pub map: grow.CopyMap,
     pub list: vec.Vec<u32>,
     pub marks: vec.Vec<bool>,
+    pub uses: shape.Uses,
+    pub moves: shape.Moves,
+    pub site: sitesum.Walk,
+    pub folds: bool,
     pub grow_left: u32,
     pub walk: walk.Walk,
     pub threads: thread.Threads,
@@ -40,10 +46,10 @@ pub struct Work {
 
 impl Work {
     pub fn new() -> Work {
-        return Work.{ flow: flow.Flow.new(), facts: memfacts.MemFacts.new(), map: grow.CopyMap.new(), list: vec.Vec::<u32>.new(), marks: vec.Vec::<bool>.new(), grow_left: 0, walk: walk.Walk.new(), threads: thread.Threads.new(), steps: 0 };
+        return Work.{ flow: flow.Flow.new(), facts: memfacts.MemFacts.new(), map: grow.CopyMap.new(), list: vec.Vec::<u32>.new(), marks: vec.Vec::<bool>.new(), uses: shape.Uses.new(), moves: shape.Moves.new(), site: sitesum.Walk.new(), folds: false, grow_left: 0, walk: walk.Walk.new(), threads: thread.Threads.new(), steps: 0 };
     }
 
     pub fn taken(&self) -> u64 {
-        return self.steps + self.flow.steps + self.map.steps + self.facts.steps;
+        return self.steps + self.flow.steps + self.map.steps + self.facts.steps + self.site.steps + self.uses.steps;
     }
 }

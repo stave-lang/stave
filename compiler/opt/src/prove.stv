@@ -1,0 +1,98 @@
+import ir.arith;
+import ir.baudit;
+import ir.bfacts;
+import ir.bfacts_fold;
+import ir.bopt;
+import ir.cfg;
+import ir.generated.ir_text_terminals as ops;
+import ir.model;
+import ir.vtypes;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub fn wrapped(op: u16) -> u16 {
+    if op == ops.IR_T_KW_ADD { return ops.IR_T_ADD_DOT_WRAP; }
+    if op == ops.IR_T_KW_SUB { return ops.IR_T_SUB_DOT_WRAP; }
+    if op == ops.IR_T_KW_MUL { return ops.IR_T_MUL_DOT_WRAP; }
+    if op == ops.IR_T_KW_SHL { return ops.IR_T_SHL_DOT_WRAP; }
+    return op;
+}
+
+fn candidate(m: &model.Module, row: usize) -> bool {
+    let op = m.ins_op.as_slice()[row];
+    if op == ops.IR_T_CHECK_DOT_BOUNDS { return true; }
+    return wrapped(op) != op && vtypes.classify(m, m.ins_ty.as_slice()[row]).k == vtypes.K_INT;
+}
+
+pub fn has_work(m: &model.Module, f: usize) -> bool {
+    if !m.has_body(f) { return false; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let lo = m.blk_ins_lo.as_slice()[b] as usize;
+        for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+            if candidate(m, i) { return true; }
+        }
+    }
+    return false;
+}
+
+fn check_holds(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, rl: &mut baudit.ReloadInfo, i: u32, x: bfacts_fold.Opnd, n: bfacts_fold.Opnd) -> bool {
+    let (kind, signed, _) = bfacts_fold.compare_ty_opnd(m, bm, x, n);
+    if kind == 0 || (kind == 2 && signed) { return false; }
+    let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, x);
+    let (ok_n, e) = bfacts_fold.fold_no_emit(m, bm, n);
+    if !ok_t || !ok_n || (t.node == bfacts_fold.ZERO && arith.i128_is_neg(bfacts_fold.term_k(t))) { return false; }
+    return rl.rules.reaches(bm, g, fx, i, t, e) || baudit.proved_opt(m, bm, g, fx, rl, i, t, e);
+}
+
+fn result_fits(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, r: &mut bopt.Rules, i: u32, op: u16, v: u32, x: bfacts_fold.Opnd, y: bfacts_fold.Opnd) -> bool {
+    let (ok_v, whole) = bopt.type_span(m, bm, v);
+    let (ok_x, a) = r.span(m, bm, g, fx, i, x);
+    let (ok_y, b) = r.span(m, bm, g, fx, i, y);
+    if !ok_v || !ok_x || !ok_y { return false; }
+    if op == ops.IR_T_KW_SHL {
+        let (_, _, bits) = bfacts_fold.int_ty(m, bm, v);
+        return b.within(bopt.words(0, bits as u64 - 1));
+    }
+    if op == ops.IR_T_KW_MUL {
+        let (ok, s) = bopt.product_of(a, b);
+        return ok && s.within(whole);
+    }
+    let (ok, s) = if op == ops.IR_T_KW_ADD then bopt.sum_of(a, b) else bopt.difference_of(a, b);
+    if !ok { return false; }
+    if s.within(whole) { return true; }
+    let (ok_x2, t) = bfacts_fold.fold_no_emit(m, bm, x);
+    let (ok_y2, u) = bfacts_fold.fold_no_emit(m, bm, y);
+    if op == ops.IR_T_KW_SUB {
+        if arith.i128_lt(whole.hi, s.hi) || !ok_x2 || !ok_y2 { return false; }
+        let (ok_l, low) = bfacts_fold.term_plus(u, whole.lo);
+        return ok_l && fx.le(i, low, t).kind != bfacts.PR_NONE;
+    }
+    if arith.i128_lt(s.lo, whole.lo) { return false; }
+    let (ok_1, t1) = if ok_x2 then bfacts_fold.term_plus(t, b.hi) else (false, t);
+    if ok_1 && r.under_minuend(m, bm, g, fx, i, t1, whole) { return true; }
+    let (ok_2, t2) = if ok_y2 then bfacts_fold.term_plus(u, a.hi) else (false, u);
+    return ok_2 && r.under_minuend(m, bm, g, fx, i, t2, whole);
+}
+
+pub fn body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, rl: &mut baudit.ReloadInfo, out: &mut vec.Vec<u32>) -> u64 {
+    for q in 0..bm.ni {
+        let b = bm.block_of.as_slice()[q] as usize;
+        if b >= g.nb || !g.reach.as_slice()[b] { continue; }
+        let row = bm.inst_row.as_slice()[q] as usize;
+        if m.ins_opnd_n.as_slice()[row] != 2 || !candidate(m, row) { continue; }
+        let i = q as% u32;
+        let op = m.ins_op.as_slice()[row];
+        let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+        let x = bfacts_fold.opnd_at(m, lo);
+        let y = bfacts_fold.opnd_at(m, lo + 1);
+        let v = m.ins_res.as_slice()[row];
+        let ok = if op == ops.IR_T_CHECK_DOT_BOUNDS
+            then check_holds(m, bm, g, fx, rl, i, x, y)
+            else v != NONE && result_fits(m, bm, g, fx, &mut rl.rules, i, op, v, x, y);
+        if ok { out.push(row as% u32); }
+    }
+    return rl.rules.visited();
+}

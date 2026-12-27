@@ -1,0 +1,149 @@
+import clean;
+import flow;
+import grow;
+import phase;
+import shape;
+import ir.arith;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const STEPS: [u16; 4] = [term.IR_T_KW_ADD, term.IR_T_ADD_DOT_WRAP, term.IR_T_KW_SUB, term.IR_T_SUB_DOT_WRAP];
+
+fn def_in(b: &clean.Body, bs: &[u32], v: u32) -> u32 {
+    for k in 0..bs.len() {
+        let lo = b.l_lo.as_slice()[bs[k] as usize] as usize;
+        for j in lo..lo + b.l_n.as_slice()[bs[k] as usize] as usize {
+            let i = b.il.as_slice()[j];
+            if b.i_live.as_slice()[i as usize] && b.i_res.as_slice()[i as usize] == v { return i; }
+        }
+    }
+    return NONE;
+}
+
+fn is_step(op: u16) -> bool {
+    let xs = STEPS;
+    for k in 0..xs.len() {
+        if xs[k] == op { return true; }
+    }
+    return false;
+}
+
+pub fn trips(b: &clean.Body, m: &model.Module, fl: &flow.Flow, l: u32, most: u64) -> (bool, u64) {
+    let no = (false, 0u64);
+    let h = fl.head.as_slice()[l as usize];
+    let (stay, _) = shape.sides(b, fl, l, h);
+    let ls = fl.latches(l);
+    let from_t = shape.way_in(b, fl, l);
+    if stay == NONE || ls.len() != 1 || from_t == NONE { return no; }
+    let top = b.top.as_slice()[h as usize] as usize;
+    if b.ok.as_slice()[top] != model.O_VALUE { return no; }
+    let c = def_in(b, &[h], b.oi.as_slice()[top]);
+    if c == NONE || !vtypes.is_compare(b.i_op.as_slice()[c as usize]) { return no; }
+    let x = b.i_lo.as_slice()[c as usize] as usize;
+    let left = b.ok.as_slice()[x] == model.O_VALUE;
+    let i_at = if left then x else x + 1;
+    let (known, bh, bl) = b.int_const(m, if left then x + 1 else x);
+    if !known || b.ok.as_slice()[i_at] != model.O_VALUE { return no; }
+    let i = b.oi.as_slice()[i_at];
+    let plo = b.p_lo.as_slice()[h as usize] as usize;
+    let mut j: usize = 0;
+    while j < b.p_n.as_slice()[h as usize] as usize && b.pv.as_slice()[plo + j] != i { j = j + 1; }
+    if j == b.p_n.as_slice()[h as usize] as usize { return no; }
+    let (starts, sh, sl) = b.int_const(m, b.t_lo.as_slice()[from_t as usize] as usize + j);
+    let back = b.t_lo.as_slice()[ls[0] as usize] as usize + j;
+    let k = vtypes.classify(m, b.vty(i));
+    if !starts || b.ok.as_slice()[back] != model.O_VALUE || k.k != vtypes.K_INT { return no; }
+    let s = def_in(b, fl.blocks(l), b.oi.as_slice()[back]);
+    if s == NONE || !is_step(b.i_op.as_slice()[s as usize]) { return no; }
+    let y = b.i_lo.as_slice()[s as usize] as usize;
+    let (steps, dh, dl) = b.int_const(m, y + 1);
+    if !steps || b.ok.as_slice()[y] != model.O_VALUE || b.oi.as_slice()[y] != i { return no; }
+    let t = arith.IntTy.new(k.bits as% u8, k.signed);
+    let end = arith.I128.{ hi: bh, lo: bl };
+    let by = arith.I128.{ hi: dh, lo: dl };
+    let mut at = arith.I128.{ hi: sh, lo: sl };
+    let on_true = stay == b.g_lo.as_slice()[h as usize];
+    let mut n: u64 = 0;
+    loop {
+        let r = arith.wide_cmp(b.i_op.as_slice()[c as usize], if left then at else end, if left then end else at);
+        let mut yes = false;
+        match r {
+            Result.Ok(w) => { yes = w & 1 == 1; }
+            Result.Err(_) => { return no; }
+        }
+        if yes != on_true { return (true, n); }
+        if n == most { return no; }
+        match arith.fold_binary(b.i_op.as_slice()[s as usize], t, at.lo, by) {
+            Result.Ok(w) => {
+                let hi: u64 = if k.signed && (w >> 63) == 1 then 0xffff_ffff_ffff_ffff else 0;
+                at = arith.I128.{ hi: hi, lo: w };
+            }
+            Result.Err(_) => { return no; }
+        }
+        n = n + 1;
+    }
+}
+
+fn whole(b: &mut clean.Body, fl: &flow.Flow, map: &mut grow.CopyMap, us: &mut shape.Uses, l: u32, n: u64) {
+    let h = fl.head.as_slice()[l as usize];
+    let (stay, leave) = shape.sides(&*b, fl, l, h);
+    let latch = fl.latches(l)[0];
+    let from_b = fl.src.as_slice()[latch as usize];
+    let mut last = shape.way_in(&*b, fl, l);
+    for _ in 0..n {
+        b.copy_blocks(fl.blocks(l), map);
+        let c = map.block(h);
+        shape.twin_exits(&*b, fl, &*map, us, l);
+        shape.aim(b, last, c);
+        last = shape.twin_edge(&*b, &*map, from_b, latch);
+        let on = shape.twin_edge(&*b, &*map, h, stay);
+        shape.go(b, c, on);
+    }
+    shape.aim(b, last, h);
+    shape.go(b, h, leave);
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, w: &mut phase.Work) -> bool {
+    let fl = &w.flow;
+    w.list.clear();
+    shape.inner(fl, &mut w.marks);
+    let mut many = false;
+    for l in 0..fl.loops() {
+        if !w.marks.as_slice()[l as usize] || fl.latches(l).len() != 1 { continue; }
+        let (known, n) = trips(&*b, cx.m, fl, l, cx.lim.unroll_trip);
+        if !known { continue; }
+        let bs = fl.blocks(l);
+        w.steps = w.steps + bs.len() as u64;
+        if n > 0 && shape.weight(&*b, cx.cl, bs) * n > cx.lim.unroll_weight + 2 * n { continue; }
+        let more = b.count(bs) as u64 * n;
+        if more > w.grow_left as u64 { continue; }
+        w.grow_left = w.grow_left - more as% u32;
+        w.list.push(l);
+        w.list.push(n as% u32);
+        if n > 0 && fl.exits(l).len() > 1 { many = true; }
+    }
+    if w.list.len() == 0 { return false; }
+    if many {
+        col.refill(&mut w.uses.want, fl.loops() as usize, false);
+        for k in 0..w.list.len() / 2 {
+            w.uses.want.as_mut_slice()[w.list.as_slice()[2 * k] as usize] = true;
+        }
+        w.uses.homes(&*b, fl);
+        w.uses.outside(&*b, fl);
+    }
+    let mut changed = false;
+    for k in 0..w.list.len() / 2 {
+        let l = w.list.as_slice()[2 * k];
+        let n = w.list.as_slice()[2 * k + 1] as u64;
+        if n > 0 && fl.exits(l).len() > 1 && !w.uses.close(b, fl, l) { continue; }
+        whole(b, fl, &mut w.map, &mut w.uses, l, n);
+        changed = true;
+    }
+    return changed;
+}

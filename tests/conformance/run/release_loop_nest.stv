@@ -1,0 +1,47 @@
+//~ ARGS --release
+//~ STDOUT release_loop_nest.stdout
+import std.io;
+
+fn first(xs: &[u32], rows: usize, cols: usize, want: u32) -> (usize, usize, u32) {
+    let mut last: u32 = 0;
+    let mut r: usize = 0;
+    while r < rows {
+        for c in 0usize..cols {
+            let at = r * cols + c;
+            last = xs[at];
+            if last == want { return (r, c, last); }
+            if last > 90 { break; }
+        }
+        r = r + 1;
+    }
+    return (r, cols, last);
+}
+
+fn count(xs: &[u32], rows: usize, cols: usize, odd: bool, by: u32) -> u32 {
+    let mut n: u32 = 0;
+    for r in 0usize..rows {
+        for c in 0usize..cols {
+            let x = xs[r * cols + c];
+            if odd { n = n + x % 2 * by; } else if x > by { n = n + 1; }
+        }
+        if n > 40 { return n; }
+    }
+    return n + 1000;
+}
+
+fn main() {
+    let xs: [u32; 12] = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46, 26];
+    let wants: [u32; 4] = [3, 65, 79, 1];
+    for k in 0usize..4 {
+        let (r, c, l) = first(&xs, 3, 4, wants[k]);
+        io.print(f"{r} {c} {l}\n");
+    }
+    let (r, c, l) = first(&xs, 0, 4, 3);
+    io.print(f"{r} {c} {l}\n");
+    for k in 0u32..3 {
+        let a = count(&xs, 3, 4, true, k * 5);
+        let b = count(&xs, 3, 4, false, k * 5);
+        let e = count(&xs, 0, 4, true, k);
+        io.print(f"{a} {b} {e}\n");
+    }
+}

@@ -89,6 +89,17 @@ impl clean.Body {
         return t;
     }
 
+    pub fn set_cbr(&mut self, b: u32, on: u32, yes: u32, no: u32) -> u32 {
+        let lo = col.ids(self.ok.len());
+        let t = self.add_target(yes, lo, 0, NONE);
+        let _ = self.add_target(no, lo, 0, NONE);
+        self.tk.as_mut_slice()[b as usize] = model.TM_CBR;
+        self.top.as_mut_slice()[b as usize] = on;
+        self.g_lo.as_mut_slice()[b as usize] = t;
+        self.g_n.as_mut_slice()[b as usize] = 2;
+        return t;
+    }
+
     pub fn add_row(&mut self, op: u16, intr: u32, ty: u32, lo: u32, n: u32, site: u32) -> (u32, u32) {
         let i = col.ids(self.i_op.len());
         let v = if ty == NONE then NONE else self.new_value(ty);

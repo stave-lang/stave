@@ -1,0 +1,30 @@
+//~ ARGS --release
+//~ STDOUT release_loop_rx_drain.stdout
+import std.io;
+
+fn tier_b_rx_drain(descs: &[u32; 16], head: u32, count: u32, tag: u32, shift: u32) -> u32 without(trap) {
+    let mask: u32 = 15;
+    let mut acc: u32 = 0;
+    let mut i: u32 = 0;
+    while i < count {
+        let bias = (tag *% 2654435761) ^ (shift <<% 3);
+        let slot = (head +% i) & mask;
+        let v = descs[slot as usize];
+        acc = acc +% (v ^ bias);
+        i = i +% 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let mut descs: [u32; 16] = [0; 16];
+    for i in 0u32..16 {
+        descs[i as usize] = 0x11223344 ^ (i *% 0x01010101);
+    }
+    let a = tier_b_rx_drain(&descs, 0, 0, 7, 2);
+    let b = tier_b_rx_drain(&descs, 0, 16, 7, 2);
+    let c = tier_b_rx_drain(&descs, 13, 8, 99, 5);
+    let d = tier_b_rx_drain(&descs, 0xffff_fffe, 5, 12345, 3);
+    let e = tier_b_rx_drain(&descs, 5, 32, 0xdead_beef, 1);
+    io.print(f"{a}\n{b}\n{c}\n{d}\n{e}\n");
+}

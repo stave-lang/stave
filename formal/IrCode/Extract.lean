@@ -113,13 +113,35 @@ def row : Opnd → Take Opnd
   | .int z t => return .int (← site z.toNat) (← t.mapM ty)
   | _ => throw "a trace of an unknown site"
 
-def inst (i : Inst) : Take Inst := do
+structure Options where
+  namespace_ : String := "Ir.Code"
+  modName : String := "wcheck"
+  stripPrefix : String := "ir.wcheck."
+  allowLevels : List Level := [.checked]
+  cutErrtrace : Bool := true
+  relSites : Bool := true
+  emitFullHead : Bool := false
+  fnLimit : Nat := 1000
+
+def Options.wcheck : Options := {}
+
+def Options.pkg (ns name : String) (levels : List Level) : Options :=
+  { namespace_ := ns
+    modName := name
+    stripPrefix := ""
+    allowLevels := levels
+    cutErrtrace := false
+    relSites := false
+    emitFullHead := true
+    fnLimit := 1000 }
+
+def inst (opts : Options) (i : Inst) : Take Inst := do
   let T := (← read).tab.types
   let t ← i.ty.mapM ty
   let ts ← i.tys.mapM (·.mapM ty)
   if reaches i.op then for u in i.ty.toList ++ i.tys.filterMap id do
     let _ ← ty (T.pointee u)
-  let as ← i.args.mapM (if takesSite (← read) i.op then row else opnd)
+  let as ← i.args.mapM (if opts.cutErrtrace && takesSite (← read) i.op then row else opnd)
   return ⟨i.res, ← op i.op, t, as, ts, ← i.site.mapM site⟩
 
 def target (t : Target) : Take Target := return ⟨t.blk, ← t.args.mapM opnd⟩
@@ -131,10 +153,10 @@ def term : Term → Take Term
   | .ret o => return .ret (← o.mapM opnd)
   | .unreachable => return .unreachable
 
-def block (b : Block) : Take Block :=
-  return ⟨← b.params.mapM (fun p => return (p.1, ← ty p.2)), ← b.insts.mapM inst, ← term b.term⟩
+def block (opts : Options) (b : Block) : Take Block :=
+  return ⟨← b.params.mapM (fun p => return (p.1, ← ty p.2)), ← b.insts.mapM (inst opts), ← term b.term⟩
 
-def body (x : Fn) : Take Fn := do
+def body (opts : Options) (x : Fn) : Take Fn := do
   let n ← fn ((← read).fns.findIdx fun y => match y with | some y => y.head.name == x.head.name | none => false)
   let h := x.head
   let h : Head := { h with
@@ -144,16 +166,16 @@ def body (x : Fn) : Take Fn := do
     ret := ← h.ret.mapM ty
     site := ← h.site.mapM site }
   match x.body with
-  | some bs => return ⟨h, x.claims, some (← bs.mapM block)⟩
+  | some bs => return ⟨h, x.claims, some (← bs.mapM (block opts))⟩
   | none => throw s!"{h.path} has no body"
 
-def follow : Nat → Array Fn → Take (Array Fn)
+def follow (opts : Options) : Nat → Array Fn → Take (Array Fn)
   | 0, _ => throw "too many functions"
   | n + 1, done => do
     match (← getThe State).fns[done.size]? with
     | none => return done
     | some f => match (← read).fn? f with
-      | some x => follow n (done.push (← body x))
+      | some x => follow opts n (done.push (← body opts x))
       | none => throw s!"no function {f}"
 
 def find (M : Module) (path : String) : Except String FnId :=
@@ -170,11 +192,11 @@ def nearer (M : Module) (s : Site) : Site :=
     | none => none
   { s with line := s.line - (line.elim 0 (·.line)) }
 
-def extract (M : Module) (paths : List String) : Except String Module := do
+def extractWith (opts : Options) (M : Module) (paths : List String) : Except String Module := do
   let fs ← paths.mapM (find M)
   let run : Take (Array Fn) := do
     for f in fs do let _ ← fn f
-    let ns ← follow 1000 #[]
+    let ns ← follow opts opts.fnLimit #[]
     for i in (← getThe State).statics do
       match M.tab.statics[i]? with
       | some s => if s.refs.isEmpty then let _ ← ty s.ty else throw "a static that points to another"
@@ -188,7 +210,7 @@ def extract (M : Module) (paths : List String) : Except String Module := do
     types := T
     decls := s.decls.toList.zipIdx.filterMap fun (d, k) => (M.tab.decls.find? (·.1 == d)).map fun x => (k, x.2)
     strs := s.strs.map fun i => M.tab.strs.getD i []
-    sites := s.sites.filterMap fun i => (M.tab.sites[i]?).map (nearer M)
+    sites := s.sites.filterMap fun i => (M.tab.sites[i]?).map (if opts.relSites then nearer M else id)
     statics := s.statics.filterMap fun i => (M.tab.statics[i]?).map fun x => { x with ty := s.tyAt.getD x.ty 0 }
     main := none
     init := none
@@ -199,5 +221,8 @@ def extract (M : Module) (paths : List String) : Except String Module := do
   | none => match Wf.check N with
     | .ok _ => return N
     | .error w => .error s!"what was taken is not well formed: {Face.saying N w}"
+
+def extract (M : Module) (paths : List String) : Except String Module :=
+  extractWith Options.wcheck M paths
 
 end Ir.Extract

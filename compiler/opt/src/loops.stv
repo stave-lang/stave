@@ -1,6 +1,27 @@
 import clean;
+import hoist;
 import phase;
+import unroll;
+import unswitch;
 
-pub fn run(_b: &mut clean.Body, _cx: &phase.Cx, _f: u32, _w: &mut phase.Work, _again: bool) -> bool {
+fn again(b: &mut clean.Body, cx: &phase.Cx, w: &mut phase.Work) {
+    let _ = b.rounds(cx.m, cx.cl, cx.ix, &clean.WAKES);
+    let _ = w.flow.ready(b);
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, _f: u32, w: &mut phase.Work, _again: bool) -> bool {
+    let made = w.flow.ready(b);
+    if w.flow.loops() == 0 { return false; }
+    let mut changed = false;
+    if cx.lim.unroll_trip > 0 && unroll.run(b, cx, w) {
+        again(b, cx, w);
+        changed = true;
+    }
+    if cx.lim.unswitch > 0 && unswitch.run(b, cx, w) {
+        again(b, cx, w);
+        changed = true;
+    }
+    if hoist.run(b, cx, w) || changed { return true; }
+    if made { let _ = b.rounds(cx.m, cx.cl, cx.ix, &clean.WAKES); }
     return false;
 }

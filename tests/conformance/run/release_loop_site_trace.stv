@@ -1,0 +1,33 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_loop_site_trace.stdout
+//~ STDERR-CONTAINS "panic: Unwrap at release_loop_site_trace.stv:30:19 in main.main (thread 0)\n  from release_loop_site_trace.stv:9:30 in main.low\n"
+import std.io;
+import std.vec;
+
+fn low(n: u32) -> Result<u32, u32> {
+    if n > 2 { return Result.Err(n); }
+    return Result.Ok(n);
+}
+
+fn quiet(n: u32) -> bool {
+    let r = low(n + 5);
+    return r.is_err();
+}
+
+fn kept(v: &mut vec.Vec<u32>, n: u32) -> Result<u32, u32> ensures(quiet(n)) {
+    let x = low(n)?;
+    v.push(x);
+    return Result.Ok(x);
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0u32..5 {
+        let r = kept(&mut v, i);
+        let n = v.len();
+        io.print(f"{n}\n");
+        let x = r.unwrap();
+        io.print(f"{x}\n");
+    }
+}

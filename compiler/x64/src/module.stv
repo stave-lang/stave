@@ -240,6 +240,22 @@ fn lower_to(least: &atomic.Usize, k: usize) {
     }
 }
 
+fn used_strings(m: &model.Module) -> vec.Vec<bool> {
+    let n = m.strs.rows();
+    let mut used = col.filled(n, false);
+    if n == 0 { return used; }
+    let ids = m.opnd_id.as_slice();
+    let kinds = m.opnd_kind.as_slice();
+    for x in 0..kinds.len() {
+        if kinds[x] == model.O_STR && (ids[x] as usize) < n { used.as_mut_slice()[ids[x] as usize] = true; }
+    }
+    for r in 0..m.ref_kind.len() {
+        let to = m.ref_to.as_slice()[r] as usize;
+        if m.ref_kind.as_slice()[r] == model.REF_STR && to < n { used.as_mut_slice()[to] = true; }
+    }
+    return used;
+}
+
 fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: u64, img: &mut image.Image) -> Result<Ready, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
     let (m, sc) = p.built(orig);
@@ -270,7 +286,12 @@ fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: 
     let mut cx = cg.Ctx.new(m, release, baseline);
     cx.lib = lib;
     let mut name = vec.Vec::<u8>.new();
+    let used = used_strings(m);
     for i in 0..m.strs.rows() {
+        if release && !used.as_slice()[i] {
+            cx.str_sym.push(cg.NONE);
+            continue;
+        }
         name.clear();
         name.extend_from_slice(mem.str_bytes("__stave_str."));
         bytes.push_u64(&mut name, i as u64);

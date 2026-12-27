@@ -1,6 +1,475 @@
 import clean;
+import edits;
+import expand;
+import flow;
 import phase;
+import sites;
+import sitesum;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
 
-pub fn run(_b: &mut clean.Body, _cx: &phase.Cx, _f: u32, _w: &mut phase.Work, _again: bool) -> bool {
+const NONE: u32 = idx.NONE;
+
+const READ: u8 = sitesum.E_READ;
+const WRITE: u8 = sitesum.E_WRITE;
+const SET: u8 = sitesum.E_SET;
+const OVER: u8 = 8;
+const GET: u8 = 16;
+const SPARE: u8 = 32;
+
+const UNSEEN: u32 = NONE - 1;
+const SAME: u32 = NONE - 2;
+const PASSES: u32 = 8;
+
+const MAY: u8 = 1;
+const MUST: u8 = 2;
+
+const M_BASE: u8 = 1;
+const M_OWN: u8 = 2;
+const M_OTHER: u8 = 3;
+
+fn operand_mark(b: &clean.Body, w: &sitesum.Walk, x: usize) -> u8 {
+    if w.mark.len() == 0 || b.ok.as_slice()[x] != model.O_VALUE { return 0; }
+    return w.mark.as_slice()[b.oi.as_slice()[x] as usize];
+}
+
+fn put_mark(b: &clean.Body, w: &mut sitesum.Walk, v: u32, k: u8) {
+    if w.mark.len() == 0 { w.mark = col.filled(b.rk.len(), 0u8); }
+    w.mark.as_mut_slice()[v as usize] = k;
+}
+
+fn event(b: &clean.Body, cx: &phase.Cx, w: &mut sitesum.Walk, i: usize) -> u8 {
+    let s = cx.sites;
+    let op = b.i_op.as_slice()[i];
+    let x = b.i_lo.as_slice()[i] as usize;
+    if op == term.IR_T_KW_CALL {
+        if s.is_site(b, i) { return if b.ok.as_slice()[x + 1] == model.O_CONST then SET | OVER else OVER | SPARE; }
+        if b.ok.as_slice()[x] != model.O_FUNC { return READ | WRITE; }
+        let g = b.oi.as_slice()[x];
+        if s.sums.is_get(g) { return READ | GET; }
+        return (if s.reads_site(g) then READ else 0) | (if s.writes_site(g) then WRITE else 0);
+    }
+    if op == term.IR_T_CALL_DOT_IND { return READ | WRITE; }
+    if op == term.IR_T_INTR {
+        let r = b.i_intr.as_slice()[i];
+        if r == s.place.base { put_mark(b, w, b.i_res.as_slice()[i], M_BASE); }
+        return if s.place.runs(r) then READ | WRITE else 0;
+    }
+    if op == term.IR_T_KW_CAST {
+        if operand_mark(b, w, x) == M_BASE { put_mark(b, w, b.i_res.as_slice()[i], M_BASE); }
+        return 0;
+    }
+    if op == term.IR_T_ADDR_DOT_FIELD {
+        if b.ok.as_slice()[x] != model.O_VALUE { return 0; }
+        let t = b.vty(b.oi.as_slice()[x]);
+        if !s.place.points(cx.m, t) { return 0; }
+        let (k, hi, lo) = b.int_const(cx.m, x + 1);
+        if k && hi == 0 && lo != s.place.field { return 0; }
+        let own = operand_mark(b, w, x) == M_BASE;
+        put_mark(b, w, b.i_res.as_slice()[i], if own then M_OWN else M_OTHER);
+        return 0;
+    }
+    if op == term.IR_T_KW_LOAD {
+        let k = operand_mark(b, w, x);
+        if k == M_OWN { return READ | GET; }
+        return if k == M_OTHER || edits.is_flag(s.place.whole.as_slice(), b.i_ty.as_slice()[i]) then READ else 0;
+    }
+    if op == term.IR_T_KW_STORE {
+        let k = operand_mark(b, w, x);
+        if k == M_OWN { return OVER; }
+        if k == M_OTHER { return WRITE; }
+        return if b.ok.as_slice()[x + 1] == model.O_VALUE && edits.is_flag(s.place.whole.as_slice(), b.vty(b.oi.as_slice()[x + 1])) then WRITE else 0;
+    }
+    return 0;
+}
+
+fn collect(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, w: &mut sitesum.Walk) {
+    let nb = b.live.len();
+    w.kind.clear();
+    w.row.clear();
+    w.pos.clear();
+    col.refill(&mut w.lo, nb, 0u32);
+    col.refill(&mut w.n, nb, 0u32);
+    let rpo = fl.rpo();
+    for q in 0..rpo.len() {
+        let x = rpo[q] as usize;
+        w.count(1 + b.l_n.as_slice()[x] as usize);
+        let at = w.kind.len();
+        let lo = b.l_lo.as_slice()[x];
+        for j in lo..lo + b.l_n.as_slice()[x] {
+            let i = b.il.as_slice()[j as usize];
+            if !b.i_live.as_slice()[i as usize] { continue; }
+            let k = event(b, cx, w, i as usize);
+            if k == 0 { continue; }
+            w.kind.push(k);
+            w.row.push(i);
+            w.pos.push(j);
+        }
+        w.lo.as_mut_slice()[x] = col.ids(at);
+        w.n.as_mut_slice()[x] = col.ids(w.kind.len() - at);
+    }
+}
+
+fn leaks(b: &clean.Body, w: &sitesum.Walk) -> bool {
+    for x in 0..b.live.len() {
+        if !b.live.as_slice()[x] { continue; }
+        let lo = b.l_lo.as_slice()[x] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if !b.i_live.as_slice()[i] { continue; }
+            let op = b.i_op.as_slice()[i];
+            let at = b.i_lo.as_slice()[i] as usize;
+            for y in at..at + b.i_n.as_slice()[i] as usize {
+                if operand_mark(b, w, y) >= M_OWN && (y != at || (op != term.IR_T_KW_LOAD && op != term.IR_T_KW_STORE)) { return true; }
+            }
+        }
+        let top = b.top.as_slice()[x];
+        if top != NONE && operand_mark(b, w, top as usize) >= M_OWN { return true; }
+        let glo = b.g_lo.as_slice()[x] as usize;
+        for g in glo..glo + b.g_n.as_slice()[x] as usize {
+            let at = b.t_lo.as_slice()[g] as usize;
+            for y in at..at + b.t_n.as_slice()[g] as usize {
+                if operand_mark(b, w, y) >= M_OWN { return true; }
+            }
+        }
+    }
     return false;
+}
+
+fn same(b: &clean.Body, i: u32, j: u32) -> bool {
+    if i == j { return true; }
+    if i >= SAME || j >= SAME { return false; }
+    return b.same_operand(b.i_lo.as_slice()[i as usize] as usize + 1, b.i_lo.as_slice()[j as usize] as usize + 1);
+}
+
+fn passes(w: &sitesum.Walk, x: usize) -> u32 {
+    let lo = w.lo.as_slice()[x] as usize;
+    let mut e = lo + w.n.as_slice()[x] as usize;
+    while e > lo {
+        e = e - 1;
+        let k = w.kind.as_slice()[e];
+        if k & SET != 0 { return w.row.as_slice()[e]; }
+        if k & (OVER | WRITE) != 0 { return NONE; }
+    }
+    return SAME;
+}
+
+fn values(b: &clean.Body, fl: &flow.Flow, w: &mut sitesum.Walk) {
+    let nb = b.live.len();
+    col.refill(&mut w.val, nb, UNSEEN);
+    col.refill(&mut w.out, nb, UNSEEN);
+    col.refill(&mut w.own, nb, SAME);
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let p = passes(&*w, rpo[k] as usize);
+        w.own.as_mut_slice()[rpo[k] as usize] = p;
+    }
+    let mut round: u32 = 0;
+    loop {
+        let mut more = false;
+        for k in 0..rpo.len() {
+            let x = rpo[k];
+            let mut v = if k == 0 then NONE else UNSEEN;
+            let ps = fl.froms(x);
+            if round >= PASSES && ps.len() > 1 { v = NONE; }
+            for e in 0..ps.len() {
+                let o = w.out.as_slice()[ps[e] as usize];
+                if o == UNSEEN { continue; }
+                if v == UNSEEN { v = o; } else if !same(b, v, o) { v = NONE; }
+            }
+            let own = w.own.as_slice()[x as usize];
+            let o = if own == SAME then v else own;
+            w.count(1 + ps.len());
+            if v == w.val.as_slice()[x as usize] && o == w.out.as_slice()[x as usize] { continue; }
+            w.val.as_mut_slice()[x as usize] = v;
+            w.out.as_mut_slice()[x as usize] = o;
+            more = true;
+        }
+        if !more { break; }
+        round = round + 1;
+    }
+}
+
+fn forward(b: &mut clean.Body, w: &mut sitesum.Walk) -> bool {
+    let mut changed = false;
+    for x in 0..b.live.len() {
+        if !b.live.as_slice()[x] { continue; }
+        let mut v = w.val.as_slice()[x];
+        let lo = w.lo.as_slice()[x] as usize;
+        for e in lo..lo + w.n.as_slice()[x] as usize {
+            let k = w.kind.as_slice()[e];
+            let i = w.row.as_slice()[e];
+            if k & GET != 0 && v < SAME {
+                let c = b.i_lo.as_slice()[v as usize] as usize + 1;
+                b.replace(b.i_res.as_slice()[i as usize], b.ok.as_slice()[c], b.oi.as_slice()[c]);
+                b.i_live.as_mut_slice()[i as usize] = false;
+                w.kind.as_mut_slice()[e] = 0;
+                changed = true;
+            }
+            if k & SET != 0 {
+                if same(&*b, v, i) { w.kind.as_mut_slice()[e] = SPARE; } else { v = i; }
+            } else if k & (OVER | WRITE) != 0 {
+                v = NONE;
+            }
+        }
+    }
+    if changed { b.rewrite_all(); }
+    return changed;
+}
+
+fn liveness(b: &clean.Body, fl: &flow.Flow, w: &mut sitesum.Walk, back: bool) {
+    let nb = b.live.len();
+    col.refill(&mut w.live, nb, 0u8);
+    col.refill(&mut w.after, w.kind.len(), 0u8);
+    col.refill(&mut w.late, nb, false);
+    w.todo.clear();
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let x = rpo[k];
+        let lo = w.lo.as_slice()[x as usize] as usize;
+        let mut open = true;
+        let mut reads = false;
+        for e in lo..lo + w.n.as_slice()[x as usize] as usize {
+            let kind = w.kind.as_slice()[e];
+            if kind & (READ | OVER) == 0 { continue; }
+            open = false;
+            reads = kind & READ != 0;
+            break;
+        }
+        if open && b.tk.as_slice()[x as usize] == model.TM_RET { reads = back; }
+        w.late.as_mut_slice()[x as usize] = open;
+        if reads {
+            w.live.as_mut_slice()[x as usize] = MAY | MUST;
+            w.todo.push(x);
+        }
+    }
+    while w.todo.len() > 0 {
+        let k = w.todo.len() - 1;
+        let x = w.todo.as_slice()[k];
+        w.todo.truncate(k);
+        let ps = fl.froms(x);
+        for e in 0..ps.len() {
+            let p = ps[e] as usize;
+            if w.live.as_slice()[p] != 0 || !w.late.as_slice()[p] { continue; }
+            w.live.as_mut_slice()[p] = MAY;
+            w.todo.push(ps[e]);
+        }
+        w.count(1 + ps.len());
+    }
+    let mut k = rpo.len();
+    while k > 0 {
+        k = k - 1;
+        let x = rpo[k] as usize;
+        let glo = b.g_lo.as_slice()[x] as usize;
+        let gn = b.g_n.as_slice()[x] as usize;
+        let mut may: u8 = 0;
+        let mut must: u8 = MUST;
+        for g in glo..glo + gn {
+            let s = w.live.as_slice()[b.t_blk.as_slice()[g] as usize];
+            may = may | (s & MAY);
+            must = must & s;
+        }
+        let ends = b.tk.as_slice()[x] == model.TM_RET && back;
+        let mut s = if ends then MAY | MUST else if gn == 0 then 0 else may | must;
+        let lo = w.lo.as_slice()[x] as usize;
+        let mut e = lo + w.n.as_slice()[x] as usize;
+        while e > lo {
+            e = e - 1;
+            w.after.as_mut_slice()[e] = s;
+            let kind = w.kind.as_slice()[e];
+            if kind & READ != 0 { s = MAY | MUST; } else if kind & OVER != 0 { s = 0; }
+        }
+        w.live.as_mut_slice()[x] = s;
+        w.count(1 + gn);
+    }
+}
+
+fn put(w: &mut sitesum.Walk, x: u32, pos: u32, v: u32, from_e: u32) {
+    if from_e != NONE {
+        w.kind.as_mut_slice()[from_e as usize] = SET;
+        return;
+    }
+    let k = col.ids(w.new_pos.len());
+    w.new_pos.push(pos);
+    w.new_row.push(v);
+    w.next.push(NONE);
+    let last = w.last.as_slice()[x as usize];
+    if last == NONE { w.first.as_mut_slice()[x as usize] = k; } else { w.next.as_mut_slice()[last as usize] = k; }
+    w.last.as_mut_slice()[x as usize] = k;
+}
+
+fn end_of(b: &clean.Body, x: u32) -> u32 {
+    return b.l_lo.as_slice()[x as usize] + b.l_n.as_slice()[x as usize];
+}
+
+fn last_event(w: &sitesum.Walk, x: usize) -> usize {
+    let lo = w.lo.as_slice()[x] as usize;
+    let mut e = lo + w.n.as_slice()[x] as usize;
+    while e > lo && w.kind.as_slice()[e - 1] & (READ | WRITE | OVER) == 0 { e = e - 1; }
+    return if e == lo then NONE as usize else e - 1;
+}
+
+fn end_late(w: &mut sitesum.Walk, x: u32) {
+    if !w.late.as_slice()[x as usize] { return; }
+    w.late.as_mut_slice()[x as usize] = false;
+    w.todo.push(x);
+}
+
+fn pending(b: &clean.Body, fl: &flow.Flow, w: &mut sitesum.Walk, back: bool) {
+    let nb = b.live.len();
+    col.refill(&mut w.late, nb, false);
+    col.refill(&mut w.late_in, nb, false);
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let x = rpo[k] as usize;
+        let on = w.live.as_slice()[x];
+        let ps = fl.froms(rpo[k]);
+        let mut comes = on != 0 && ps.len() > 0 && w.val.as_slice()[x] < SAME;
+        for e in 0..ps.len() {
+            if fl.num.as_slice()[ps[e] as usize] >= k as% u32 || !w.late.as_slice()[ps[e] as usize] { comes = false; }
+        }
+        w.late_in.as_mut_slice()[x] = comes;
+        let last = last_event(&*w, x);
+        let own = last != NONE as usize && w.kind.as_slice()[last] & SET != 0 && w.after.as_slice()[last] & MUST == 0;
+        let whole = last == NONE as usize && comes && on & MUST == 0;
+        w.late.as_mut_slice()[x] = (own || whole) && !(back && b.tk.as_slice()[x] == model.TM_RET);
+        w.count(1 + ps.len());
+    }
+    w.todo.clear();
+    for k in 0..rpo.len() {
+        let x = rpo[k] as usize;
+        if w.live.as_slice()[x] == 0 || w.late_in.as_slice()[x] { continue; }
+        let ps = fl.froms(rpo[k]);
+        for e in 0..ps.len() {
+            end_late(w, ps[e]);
+        }
+        w.count(1 + ps.len());
+    }
+    while w.todo.len() > 0 {
+        let k = w.todo.len() - 1;
+        let x = w.todo.as_slice()[k] as usize;
+        w.todo.truncate(k);
+        let glo = b.g_lo.as_slice()[x] as usize;
+        for g in glo..glo + b.g_n.as_slice()[x] as usize {
+            let y = b.t_blk.as_slice()[g];
+            w.count(1);
+            if !w.late_in.as_slice()[y as usize] { continue; }
+            w.late_in.as_mut_slice()[y as usize] = false;
+            if last_event(&*w, y as usize) == NONE as usize { end_late(w, y); }
+            let ps = fl.froms(y);
+            for e in 0..ps.len() {
+                end_late(w, ps[e]);
+            }
+            w.count(ps.len());
+        }
+    }
+}
+
+fn read_behind(b: &clean.Body, w: &sitesum.Walk, x: u32, back: bool) -> bool {
+    if b.tk.as_slice()[x as usize] == model.TM_RET { return back; }
+    let glo = b.g_lo.as_slice()[x as usize] as usize;
+    for g in glo..glo + b.g_n.as_slice()[x as usize] as usize {
+        if w.live.as_slice()[b.t_blk.as_slice()[g] as usize] != 0 { return true; }
+    }
+    return false;
+}
+
+fn place(b: &clean.Body, fl: &flow.Flow, w: &mut sitesum.Walk, back: bool) {
+    let nb = b.live.len();
+    col.refill(&mut w.first, nb, NONE);
+    col.refill(&mut w.last, nb, NONE);
+    w.next.clear();
+    w.new_pos.clear();
+    w.new_row.clear();
+    let rpo = fl.rpo();
+    for k in 0..rpo.len() {
+        let x = rpo[k];
+        let mut stale = w.late_in.as_slice()[x as usize];
+        let mut v = w.val.as_slice()[x as usize];
+        let mut own = NONE;
+        if stale && w.live.as_slice()[x as usize] & MUST != 0 {
+            put(w, x, b.l_lo.as_slice()[x as usize], v, NONE);
+            stale = false;
+        }
+        let lo = w.lo.as_slice()[x as usize] as usize;
+        for e in lo..lo + w.n.as_slice()[x as usize] as usize {
+            let kind = w.kind.as_slice()[e];
+            let after = w.after.as_slice()[e];
+            if kind & SET != 0 {
+                v = w.row.as_slice()[e];
+                stale = after & MUST == 0;
+                own = if stale then e as% u32 else NONE;
+                if stale { w.kind.as_mut_slice()[e] = SPARE; }
+                continue;
+            }
+            if kind & OVER != 0 {
+                if after == 0 && kind & SPARE != 0 { w.kind.as_mut_slice()[e] = SPARE; }
+                stale = false;
+                continue;
+            }
+            if stale && (kind & READ != 0 || (kind & WRITE != 0 && after != 0)) {
+                let pos = w.pos.as_slice()[e];
+                put(w, x, pos, v, own);
+                stale = false;
+            }
+            if kind & WRITE != 0 { stale = false; }
+        }
+        if stale && !w.late.as_slice()[x as usize] && read_behind(b, &*w, x, back) { put(w, x, end_of(b, x), v, own); }
+        w.count(1 + w.n.as_slice()[x as usize] as usize);
+    }
+}
+
+fn twin(b: &mut clean.Body, i: u32) -> u32 {
+    let x = b.i_lo.as_slice()[i as usize] as usize;
+    let lo = b.push_row(b.ok.as_slice()[x], b.oi.as_slice()[x]);
+    let _ = b.push_row(b.ok.as_slice()[x + 1], b.oi.as_slice()[x + 1]);
+    let (r, _) = b.add_row(term.IR_T_KW_CALL, expand.SITE, b.i_ty.as_slice()[i as usize], lo, 2, b.i_site.as_slice()[i as usize]);
+    return r;
+}
+
+fn apply(b: &mut clean.Body, w: &mut sitesum.Walk) -> bool {
+    let mut changed = false;
+    for e in 0..w.kind.len() {
+        if w.kind.as_slice()[e] != SPARE { continue; }
+        b.i_live.as_mut_slice()[w.row.as_slice()[e] as usize] = false;
+        changed = true;
+    }
+    if w.new_row.len() == 0 { return changed; }
+    for x in 0..w.first.len() {
+        let mut k = w.first.as_slice()[x];
+        if k == NONE { continue; }
+        w.todo.clear();
+        let lo = b.l_lo.as_slice()[x];
+        let hi = lo + b.l_n.as_slice()[x];
+        for j in lo..hi + 1 {
+            while k != NONE && w.new_pos.as_slice()[k as usize] == j {
+                let r = twin(b, w.new_row.as_slice()[k as usize]);
+                w.todo.push(r);
+                k = w.next.as_slice()[k as usize];
+            }
+            if j < hi { w.todo.push(b.il.as_slice()[j as usize]); }
+        }
+        b.set_code(x as% u32, w.todo.as_slice());
+    }
+    return true;
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again: bool) -> bool {
+    if !cx.sites.sums.on() || cx.sites.site == NONE { return false; }
+    w.folds = false;
+    let back = cx.sites.sums.read_after(f);
+    let s = &mut w.site;
+    s.mark.clear();
+    w.flow.order(&*b);
+    collect(&*b, cx, &w.flow, s);
+    if s.mark.len() > 0 && leaks(&*b, &*s) { return false; }
+    values(&*b, &w.flow, s);
+    w.folds = forward(b, s);
+    liveness(&*b, &w.flow, s, back);
+    pending(&*b, &w.flow, s, back);
+    place(&*b, &w.flow, s, back);
+    return apply(b, s) || w.folds;
 }

@@ -1,0 +1,148 @@
+pub fn add_wrap_i64(a: i64, b: i64) -> i64 {
+    return a +% b;
+}
+
+pub fn sub_wrap_i64(a: i64, b: i64) -> i64 {
+    return a -% b;
+}
+
+pub fn mul_wrap_i64(a: i64, b: i64) -> i64 {
+    return a *% b;
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 {
+    return a - b;
+}
+
+pub fn checked_neg_i64(a: i64) -> i64 {
+    return -a;
+}
+
+pub fn checked_div_u64(a: u64, b: u64) -> u64 {
+    return a / b;
+}
+
+pub fn checked_div_i64(a: i64, b: i64) -> i64 {
+    return a / b;
+}
+
+pub fn bit_and_u64(a: u64, b: u64) -> u64 {
+    return a & b;
+}
+
+pub fn bit_or_u64(a: u64, b: u64) -> u64 {
+    return a | b;
+}
+
+pub fn bit_xor_u64(a: u64, b: u64) -> u64 {
+    return a ^ b;
+}
+
+pub fn bit_not_u64(a: u64) -> u64 {
+    return ~a;
+}
+
+pub fn shl_wrap_u64(a: u64, b: u64) -> u64 {
+    return a <<% b;
+}
+
+pub fn shr_wrap_u64(a: u64, b: u64) -> u64 {
+    return a >>% b;
+}
+
+pub fn shr_wrap_i64(a: i64, b: i64) -> i64 {
+    return a >>% b;
+}
+
+pub fn rotr_u64(a: u64, n: u32) -> u64 {
+    return a.rotr(n);
+}
+
+pub fn clz_u64(a: u64) -> u64 {
+    return a.clz();
+}
+
+pub fn rev_bits_u64(a: u64) -> u64 {
+    return a.reverse_bits();
+}
+
+pub fn bswap_u32(a: u32) -> u32 {
+    return a.bswap();
+}
+
+pub fn bswap_u64(a: u64) -> u64 {
+    return a.bswap();
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    return (a > b).select(a, b);
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    return (a < b).select(a, b);
+}
+
+pub fn branch_max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+pub fn sum_to_u64(n: u64) -> u64 {
+    let mut i: u64 = 0u64;
+    let mut acc: u64 = 0u64;
+    while i < n {
+        acc = acc +% i;
+        i = i +% 1u64;
+    }
+    return acc;
+}
+
+pub unsafe("caller passes valid readable pointer") fn load_u8(p: *const u8) -> u8 {
+    return unsafe("caller guarantees p is valid and aligned") p.read();
+}
+
+pub unsafe("caller passes valid readable pointer") fn load_i16(p: *const i16) -> i16 {
+    return unsafe("caller guarantees p is valid and aligned") p.read();
+}
+
+pub unsafe("caller passes valid readable pointer") fn load_u32(p: *const u32) -> u32 {
+    return unsafe("caller guarantees p is valid and aligned") p.read();
+}
+
+pub unsafe("caller passes valid readable pointer") fn load_i32(p: *const i32) -> i32 {
+    return unsafe("caller guarantees p is valid and aligned") p.read();
+}
+
+pub unsafe("caller passes valid writable pointer") fn store_u32(p: *mut u32, v: u32) {
+    unsafe("caller guarantees p is valid and aligned") {
+        p.write(v);
+    }
+}
+
+pub unsafe("caller passes valid writable pointer") fn load_add_store_u32(p: *mut u32, d: u32) -> u32 {
+    unsafe("caller guarantees p is valid and aligned") {
+        let v: u32 = p.read();
+        let w: u32 = v +% d;
+        p.write(w);
+        return w;
+    }
+}
+
+pub fn zext_u8_to_u64(x: u8) -> u64 {
+    return x as u64;
+}
+
+pub fn sext_i8_to_i64(x: i8) -> i64 {
+    return x as i64;
+}
+
+pub fn sext_i32_to_i64(x: i32) -> i64 {
+    return x as i64;
+}

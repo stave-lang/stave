@@ -1,0 +1,38 @@
+//~ ARGS --release
+//~ STDOUT release_loop_flag.stdout
+import std.io;
+
+fn total(xs: &[u32], twice: bool, start: u64) -> u64 {
+    let mut sum = start;
+    for i in 0usize..xs.len() {
+        if twice { sum = sum +% 2 * xs[i] as u64; } else { sum = sum ^ xs[i] as u64; }
+    }
+    return sum;
+}
+
+fn stops(xs: &[u32], early: bool, at: u32) -> (usize, u32) {
+    let mut last: u32 = 0;
+    for i in 0usize..xs.len() {
+        last = xs[i];
+        if early {
+            if last == at { return (i, last); }
+        } else if last > at {
+            break;
+        }
+    }
+    return (xs.len(), last);
+}
+
+fn main() {
+    let xs: [u32; 5] = [4, 8, 15, 16, 23];
+    let none: [u32; 0] = [];
+    for k in 0u32..2 {
+        let on = k == 1;
+        let a = total(&xs, on, 100);
+        let b = total(&none, on, 100);
+        let (i, x) = stops(&xs, on, 15);
+        let (j, y) = stops(&xs, on, 99);
+        let (z, w) = stops(&none, on, 15);
+        io.print(f"{a} {b} {i} {x} {j} {y} {z} {w}\n");
+    }
+}

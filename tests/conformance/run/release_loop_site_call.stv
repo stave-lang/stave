@@ -1,0 +1,23 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_loop_site_call.stdout
+//~ STDERR-CONTAINS "panic: Unwrap at release_loop_site_call.stv:19:29 in main.main (thread 0)"
+import std.io;
+import std.vec;
+
+fn fill(v: &mut vec.Vec<u32>, n: u32) {
+    for i in 0u32..n {
+        v.push(i);
+    }
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    let mut sum: u32 = 0;
+    for i in 0u32..4 {
+        fill(&mut v, 3 - i);
+        sum = sum + v.pop().unwrap();
+        io.print(f"{i} {sum}\n");
+        v.clear();
+    }
+}

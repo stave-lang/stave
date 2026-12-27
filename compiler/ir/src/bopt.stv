@@ -1,0 +1,695 @@
+import arith;
+import bfacts;
+import bfacts_fold;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.vec;
+import types;
+import vtypes;
+import witness;
+
+const NONE: u32 = idx.NONE;
+const DIFFS: usize = 64;
+const CASTS: u32 = 8;
+const CONSTANT: u32 = NONE - 1;
+const NEAR_STEPS: u32 = 24;
+const NEAR_ROWS: u32 = 256;
+const PEERS: u32 = 8;
+const FAR: u64 = 0xffff_ffff_ffff;
+const PEER_ROWS: u32 = 64;
+
+pub struct Rules {
+    diffs: Diffs,
+    ranges: Ranges,
+    peers: Peers,
+}
+
+struct Peers {
+    ready: bool,
+    rows: u64,
+    last: vec.Vec<u32>,
+    prev: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+}
+
+impl Peers {
+    fn new() -> Peers {
+        return Peers.{ ready: false, rows: 0, last: vec.Vec::<u32>.new(), prev: vec.Vec::<u32>.new(), next: vec.Vec::<u32>.new() };
+    }
+
+    fn fill(&mut self, same: &[u32]) {
+        self.ready = true;
+        self.last.clear();
+        self.prev.clear();
+        self.next.clear();
+        self.last.resize(same.len(), NONE);
+        self.prev.resize(same.len(), NONE);
+        self.next.resize(same.len(), NONE);
+        for q in 0..same.len() {
+            let first = same[q] as usize;
+            if same[q] == NONE { continue; }
+            let before = self.last.as_slice()[first];
+            self.last.as_mut_slice()[first] = q as% u32;
+            self.prev.as_mut_slice()[q] = before;
+            if before != NONE { self.next.as_mut_slice()[before as usize] = q as% u32; }
+        }
+    }
+}
+
+impl Rules {
+    pub fn new() -> Rules {
+        return Rules.{ diffs: Diffs.new(), ranges: Ranges.new(), peers: Peers.new() };
+    }
+
+    pub fn clear(&mut self) {
+        self.diffs.ready = false;
+        self.diffs.at.clear();
+        self.diffs.x.clear();
+        self.diffs.y.clear();
+        self.peers.ready = false;
+        self.ranges.near.start = NONE;
+        for k in 0..self.ranges.set.len() {
+            let v = self.ranges.set.as_slice()[k] as usize;
+            self.ranges.known.as_mut_slice()[v] = false;
+        }
+        self.ranges.set.clear();
+    }
+
+    pub fn visited(&self) -> u64 {
+        return self.ranges.near.rows + self.diffs.rows + self.peers.rows;
+    }
+}
+
+struct Diffs {
+    ready: bool,
+    rows: u64,
+    at: vec.Vec<u32>,
+    x: vec.Vec<bfacts_fold.Term>,
+    y: vec.Vec<bfacts_fold.Term>,
+}
+
+impl Diffs {
+    fn new() -> Diffs {
+        return Diffs.{ ready: false, rows: 0, at: vec.Vec::<u32>.new(), x: vec.Vec::<bfacts_fold.Term>.new(), y: vec.Vec::<bfacts_fold.Term>.new() };
+    }
+
+    fn fill(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg) {
+        self.ready = true;
+        for q in 0..bm.ni {
+            let row = bm.inst_row.as_slice()[q] as usize;
+            if m.ins_op.as_slice()[row] != ops.IR_T_KW_SUB || m.ins_opnd_n.as_slice()[row] != 2 || m.ins_res.as_slice()[row] == NONE { continue; }
+            let b = bm.block_of.as_slice()[q] as usize;
+            if b >= g.nb || !g.reach.as_slice()[b] { continue; }
+            let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+            let (ok_x, x) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, lo));
+            let (ok_y, y) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, lo + 1));
+            if !ok_x || !ok_y || y.node == bfacts_fold.ZERO { continue; }
+            if self.at.len() == DIFFS { return; }
+            self.at.push(q as% u32);
+            self.x.push(x);
+            self.y.push(y);
+        }
+    }
+}
+
+fn above(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, q: u32, i: u32) -> bool {
+    return bfacts.holds(g, bm.block_of.as_slice()[q as usize], q, bm.block_of.as_slice()[i as usize], i);
+}
+
+fn least(t: bfacts_fold.Term, n: bfacts_fold.Term, x: bfacts_fold.Term, y: bfacts_fold.Term) -> (bool, arith.I128) {
+    let (ok_a, a) = arith.i128_checked_sub(bfacts_fold.term_k(t), bfacts_fold.term_k(y));
+    let (ok_b, b) = arith.i128_checked_sub(bfacts_fold.term_k(x), bfacts_fold.term_k(n));
+    if !ok_a || !ok_b { return (false, arith.I128_ZERO); }
+    let (ok_c, c) = arith.i128_checked_add(a, b);
+    if !ok_c { return (false, arith.I128_ZERO); }
+    return arith.i128_checked_add(c, arith.I128_ONE);
+}
+
+fn holds_at(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, df: &Diffs, k: usize, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+    let q = df.at.as_slice()[k];
+    let x = df.x.as_slice()[k];
+    let y = df.y.as_slice()[k];
+    if y.node != t.node || x.node != n.node || !above(bm, g, q, i) { return false; }
+    let (ok, w) = least(t, n, x, y);
+    if !ok { return false; }
+    let d = m.ins_res.as_slice()[bm.inst_row.as_slice()[q as usize] as usize];
+    let dt = bfacts_fold.Term.{ node: bfacts_fold.val_node(d), khi: 0, klo: 0, root: d };
+    return fx.le(i, bfacts_fold.term_const_wide(w), dt).kind != bfacts.PR_NONE;
+}
+
+fn by_difference(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, df: &mut Diffs, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+    if !df.ready { df.fill(m, bm, g); }
+    df.rows = df.rows + df.at.len() as u64;
+    for k in 0..df.at.len() {
+        if holds_at(m, bm, g, fx, df, k, i, t, n) { return true; }
+    }
+    return false;
+}
+
+fn is_pointer(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> bool {
+    let tag = m.types.tag_of(m.val_ty.as_slice()[bm.vlo + v as usize]);
+    return tag == types.TK_REF || tag == types.TK_PTR;
+}
+
+fn uncast(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> u32 {
+    let mut a = o;
+    for _ in 0..CASTS {
+        if a.kind != model.O_VALUE || (a.id as usize) >= bm.nv || !is_pointer(m, bm, a.id) { return NONE; }
+        let d = bm.def_inst.as_slice()[a.id as usize];
+        if d == NONE { return a.id; }
+        let row = bm.inst_row.as_slice()[d as usize] as usize;
+        if vtypes.cast_kind(m.ins_op.as_slice()[row]) == 255 || m.ins_opnd_n.as_slice()[row] < 1 { return a.id; }
+        a = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize);
+        if bfacts_fold.int_const(m, bm, a).0 { return CONSTANT; }
+    }
+    return NONE;
+}
+
+pub fn raw_params(m: &model.Module, bm: &bfacts_fold.BodyMap, yes: u8, memo: &mut [u8]) {
+    let mut bad = col.filled(bm.nv, false);
+    let mut src = vec.Vec::<u32>.new();
+    let mut to = vec.Vec::<u32>.new();
+    let mut work = vec.Vec::<u32>.new();
+    for s in bm.blo..bm.blo + bm.nb {
+        let tl = m.blk_tgt_lo.as_slice()[s] as usize;
+        for e in tl..tl + m.blk_tgt_n.as_slice()[s] as usize {
+            let b = bm.blo + m.tgt_blk.as_slice()[e] as usize;
+            let ol = m.tgt_opnd_lo.as_slice()[e] as usize;
+            for j in 0..m.tgt_opnd_n.as_slice()[e] as usize {
+                let p = m.blk_val_lo.as_slice()[b] + (j as% u32);
+                if bad.as_slice()[p as usize] || !is_pointer(m, bm, p) { continue; }
+                let v = uncast(m, bm, bfacts_fold.opnd_at(m, ol + j));
+                if v == CONSTANT { continue; }
+                let d = if v == NONE then NONE else bm.def_inst.as_slice()[v as usize];
+                if v != NONE && d == NONE && bm.def_blk.as_slice()[v as usize] != 0 {
+                    src.push(v);
+                    to.push(p);
+                    continue;
+                }
+                let op = if d == NONE then 0u16 else m.ins_op.as_slice()[bm.inst_row.as_slice()[d as usize] as usize];
+                if d == NONE || (op != ops.IR_T_KW_LOAD && op != ops.IR_T_KW_CALL && op != ops.IR_T_CALL_DOT_IND) {
+                    bad.as_mut_slice()[p as usize] = true;
+                    work.push(p);
+                }
+            }
+        }
+    }
+    let mut off = col.filled(bm.nv + 1, 0u32);
+    for k in 0..src.len() {
+        let v = src.as_slice()[k] as usize;
+        let c = off.as_slice()[v] + 1;
+        off.as_mut_slice()[v] = c;
+    }
+    let mut sum: u32 = 0;
+    for v in 0..bm.nv + 1 {
+        sum = sum + off.as_slice()[v];
+        off.as_mut_slice()[v] = sum;
+    }
+    let mut dep = col.filled(src.len(), 0u32);
+    for k in 0..src.len() {
+        let v = src.as_slice()[k] as usize;
+        let c = off.as_slice()[v] - 1;
+        off.as_mut_slice()[v] = c;
+        dep.as_mut_slice()[c as usize] = to.as_slice()[k];
+    }
+    while work.len() > 0 {
+        let v = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        for k in off.as_slice()[v]..off.as_slice()[v + 1] {
+            let p = dep.as_slice()[k as usize];
+            if bad.as_slice()[p as usize] { continue; }
+            bad.as_mut_slice()[p as usize] = true;
+            work.push(p);
+        }
+    }
+    for b in bm.blo + 1..bm.blo + bm.nb {
+        let lo = m.blk_val_lo.as_slice()[b];
+        for p in lo..lo + m.blk_param_n.as_slice()[b] {
+            if !bad.as_slice()[p as usize] && is_pointer(m, bm, p) { memo[p as usize] = yes; }
+        }
+    }
+}
+
+struct Near {
+    rows: u64,
+    start: u32,
+    blk: u32,
+    at: u32,
+    node: vec.Vec<u32>,
+    dist: vec.Vec<arith.I128>,
+    work: vec.Vec<u32>,
+}
+
+impl Near {
+    fn new() -> Near {
+        return Near.{ rows: 0, start: NONE, blk: NONE, at: NONE, node: vec.Vec::<u32>.new(), dist: vec.Vec::<arith.I128>.new(), work: vec.Vec::<u32>.new() };
+    }
+
+    fn walk(&mut self, fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, start: u32) {
+        if self.start == start && self.blk == blk && self.at == at { return; }
+        self.start = start;
+        self.blk = blk;
+        self.at = at;
+        self.node.clear();
+        self.dist.clear();
+        self.work.clear();
+        self.node.push(start);
+        self.dist.push(arith.I128_ZERO);
+        self.work.push(0);
+        let frm = fg.frm.as_slice();
+        let facts = fg.fact.as_slice();
+        let mut steps: u32 = 0;
+        let mut rows: u32 = 0;
+        let mut head: usize = 0;
+        while head < self.work.len() {
+            let s = self.work.as_slice()[head] as usize;
+            head = head + 1;
+            let u = self.node.as_slice()[s];
+            let d = self.dist.as_slice()[s];
+            if u == bfacts_fold.ZERO { continue; }
+            for k in search.lower_bound(frm, u)..frm.len() {
+                if frm[k] != u { break; }
+                rows = rows + 1;
+                self.rows = self.rows + 1;
+                if rows > NEAR_ROWS { return; }
+                let e = &facts[k];
+                if e.to == u || !bfacts.holds(g, e.blk, e.after, blk, at) { continue; }
+                steps = steps + 1;
+                if steps > NEAR_STEPS { return; }
+                let (ok, w) = arith.i128_checked_add(d, e.w);
+                if !ok { continue; }
+                let mut j: usize = 0;
+                while j < self.node.len() && self.node.as_slice()[j] != e.to { j = j + 1; }
+                if j == self.node.len() {
+                    self.node.push(e.to);
+                    self.dist.push(w);
+                } else if arith.i128_lt(w, self.dist.as_slice()[j]) {
+                    self.dist.as_mut_slice()[j] = w;
+                } else {
+                    continue;
+                }
+                self.work.push(j as% u32);
+            }
+        }
+    }
+}
+
+pub struct Span {
+    pub lo: arith.I128,
+    pub hi: arith.I128,
+}
+
+impl Copy for Span {}
+
+const NOTHING: Span = Span.{ lo: arith.I128_ZERO, hi: arith.I128_ZERO };
+
+impl Span {
+    pub fn within(self, o: Span) -> bool {
+        return arith.i128_le(o.lo, self.lo) && arith.i128_le(self.hi, o.hi);
+    }
+
+    fn clip(self, o: Span) -> Span {
+        return Span.{ lo: if arith.i128_lt(self.lo, o.lo) then o.lo else self.lo, hi: if arith.i128_lt(o.hi, self.hi) then o.hi else self.hi };
+    }
+
+    fn small(self) -> bool {
+        return self.lo.hi == 0 && self.hi.hi == 0;
+    }
+}
+
+pub fn words(lo: u64, hi: u64) -> Span {
+    return Span.{ lo: arith.i128_from_u64(lo), hi: arith.i128_from_u64(hi) };
+}
+
+pub fn type_span(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> (bool, Span) {
+    let (ok, sgn, bits) = bfacts_fold.int_ty(m, bm, v);
+    if ok {
+        let (lo, hi) = arith.i128_int_range(bits, sgn);
+        return (true, Span.{ lo: lo, hi: hi });
+    }
+    if (v as usize) < bm.nv && vtypes.is_bool(m, m.val_ty.as_slice()[bm.vlo + v as usize]) { return (true, words(0, 1)); }
+    return (false, NOTHING);
+}
+
+pub fn sum_of(x: Span, y: Span) -> (bool, Span) {
+    let (ok_l, lo) = arith.i128_checked_add(x.lo, y.lo);
+    let (ok_h, hi) = arith.i128_checked_add(x.hi, y.hi);
+    return (ok_l && ok_h, Span.{ lo: lo, hi: hi });
+}
+
+pub fn difference_of(x: Span, y: Span) -> (bool, Span) {
+    let (ok_l, lo) = arith.i128_checked_sub(x.lo, y.hi);
+    let (ok_h, hi) = arith.i128_checked_sub(x.hi, y.lo);
+    return (ok_l && ok_h, Span.{ lo: lo, hi: hi });
+}
+
+pub fn product_of(x: Span, y: Span) -> (bool, Span) {
+    let (ok_a, a) = arith.i128_checked_mul(x.lo, y.lo);
+    let (ok_b, b) = arith.i128_checked_mul(x.lo, y.hi);
+    let (ok_c, c) = arith.i128_checked_mul(x.hi, y.lo);
+    let (ok_d, d) = arith.i128_checked_mul(x.hi, y.hi);
+    if !ok_a || !ok_b || !ok_c || !ok_d { return (false, NOTHING); }
+    let ab = if arith.i128_lt(a, b) then Span.{ lo: a, hi: b } else Span.{ lo: b, hi: a };
+    let cd = if arith.i128_lt(c, d) then Span.{ lo: c, hi: d } else Span.{ lo: d, hi: c };
+    return (true, both(ab, cd));
+}
+
+fn both(x: Span, y: Span) -> Span {
+    return Span.{ lo: if arith.i128_lt(x.lo, y.lo) then x.lo else y.lo, hi: if arith.i128_lt(x.hi, y.hi) then y.hi else x.hi };
+}
+
+fn shifted_left(x: Span, y: Span, bits: u64) -> (bool, Span) {
+    if !x.small() || !y.small() || y.hi.lo >= bits { return (false, NOTHING); }
+    let (ok, hi) = arith.i128_checked_mul(x.hi, arith.i128_from_u64(1u64 << y.hi.lo));
+    return (ok, Span.{ lo: x.lo, hi: hi });
+}
+
+fn shifted_right(x: Span, y: Span, bits: u64) -> (bool, Span) {
+    if !x.small() || !y.small() || y.lo.lo >= bits { return (false, NOTHING); }
+    return (true, words(if y.hi.lo >= bits then 0 else x.lo.lo >> y.hi.lo, x.hi.lo >> y.lo.lo));
+}
+
+fn anded(x: Span, y: Span) -> (bool, Span) {
+    if !x.small() && !y.small() { return (false, NOTHING); }
+    if !y.small() { return (true, words(0, x.hi.lo)); }
+    if !x.small() { return (true, words(0, y.hi.lo)); }
+    return (true, words(0, if x.hi.lo < y.hi.lo then x.hi.lo else y.hi.lo));
+}
+
+fn joined(x: Span, y: Span) -> (bool, Span) {
+    if !x.small() || !y.small() { return (false, NOTHING); }
+    let z = (x.hi.lo | y.hi.lo).clz() as u64;
+    return (true, words(0, if z == 0 then 0xffff_ffff_ffff_ffff else (1u64 << (64 - z)) - 1));
+}
+
+fn quotient(x: Span, y: Span) -> (bool, Span) {
+    if !x.small() || !y.small() || y.hi.lo == 0 { return (false, NOTHING); }
+    return (true, words(x.lo.lo / y.hi.lo, if y.lo.lo == 0 then x.hi.lo else x.hi.lo / y.lo.lo));
+}
+
+fn remainder(x: Span, y: Span) -> (bool, Span) {
+    if !x.small() || !y.small() || y.hi.lo == 0 { return (false, NOTHING); }
+    return (true, words(0, if x.hi.lo < y.hi.lo then x.hi.lo else y.hi.lo - 1));
+}
+
+pub struct Ranges {
+    of: vec.Vec<Span>,
+    known: vec.Vec<bool>,
+    set: vec.Vec<u32>,
+    work: vec.Vec<u32>,
+    near: Near,
+}
+
+impl Ranges {
+    fn new() -> Ranges {
+        return Ranges.{ of: vec.Vec::<Span>.new(), known: vec.Vec::<bool>.new(), set: vec.Vec::<u32>.new(), work: vec.Vec::<u32>.new(), near: Near.new() };
+    }
+
+    fn node_span(&self, m: &model.Module, bm: &bfacts_fold.BodyMap, node: u32) -> (bool, Span) {
+        let (k, v, _) = bfacts_fold.node_of(node);
+        if k == witness.ND_ZERO { return (true, NOTHING); }
+        if k == witness.ND_LEN { return (true, words(0, 0xffff_ffff_ffff_ffff)); }
+        if k != witness.ND_VAL || (v as usize) >= bm.nv { return (false, NOTHING); }
+        let (ok, whole) = type_span(m, bm, v);
+        let d = bm.def_inst.as_slice()[v as usize];
+        if !ok || d == NONE { return (ok, whole); }
+        let u = uses_of(m, bm, d);
+        if u.n == 0 { return (true, whole); }
+        let (_, x) = plain_span(m, bm, u.x);
+        let (_, y) = if u.n == 2 then plain_span(m, bm, u.y) else (true, x);
+        return (true, u.result(x, y, whole, width(m, bm, v)));
+    }
+
+    fn top(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, blk: u32, at: u32, t: bfacts_fold.Term) -> (bool, arith.I128) {
+        if t.node == bfacts_fold.ZERO { return (true, bfacts_fold.term_k(t)); }
+        self.near.walk(fx.graph(), g, blk, at, t.node);
+        let (_, own, _) = bfacts_fold.node_of(t.node);
+        let mut ok = false;
+        let mut best = arith.I128_ZERO;
+        for j in 0..self.near.node.len() {
+            let mine = j == 0 && (own as usize) < self.known.len() && self.known.as_slice()[own as usize] && t.node == bfacts_fold.val_node(own);
+            let (ok_n, s) = if mine then (true, self.of.as_slice()[own as usize]) else self.node_span(m, bm, self.near.node.as_slice()[j]);
+            let (ok_a, w) = arith.i128_checked_add(self.near.dist.as_slice()[j], s.hi);
+            if !ok_n || !ok_a || (ok && arith.i128_le(best, w)) { continue; }
+            ok = true;
+            best = w;
+        }
+        let (ok_k, hi) = arith.i128_checked_add(best, bfacts_fold.term_k(t));
+        return (ok && ok_k, hi);
+    }
+
+    fn at(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, blk: u32, at: u32, o: bfacts_fold.Opnd) -> (bool, Span) {
+        let (is_c, c) = bfacts_fold.int_const(m, bm, o);
+        if is_c { return (true, Span.{ lo: c, hi: c }); }
+        if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv { return (false, NOTHING); }
+        let (ok_t, whole) = type_span(m, bm, o.id);
+        if !ok_t { return (false, NOTHING); }
+        let own = if self.known.as_slice()[o.id as usize] then self.of.as_slice()[o.id as usize] else whole;
+        let (ok_f, t) = bfacts_fold.fold_no_emit(m, bm, o);
+        if !ok_f { return (true, own); }
+        let mut r = own;
+        let (ok_h, hi) = self.top(m, bm, g, fx, blk, at, t);
+        if ok_h && arith.i128_lt(hi, r.hi) { r.hi = hi; }
+        if t.node != bfacts_fold.val_node(o.id) {
+            let (ok_n, s) = self.node_span(m, bm, t.node);
+            let (ok_l, lo) = arith.i128_checked_add(s.lo, bfacts_fold.term_k(t));
+            if ok_n && ok_l && arith.i128_lt(r.lo, lo) { r.lo = lo; }
+        }
+        return (true, r);
+    }
+
+    fn want(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, o: bfacts_fold.Opnd) {
+        if self.known.len() < bm.nv {
+            self.known.resize(bm.nv, false);
+            self.of.resize(bm.nv, NOTHING);
+        }
+        if !has_span(m, bm, o) { return; }
+        self.ask(bm, o);
+        while self.work.len() > 0 {
+            let v = self.work.as_slice()[self.work.len() - 1];
+            if self.known.as_slice()[v as usize] {
+                self.work.truncate(self.work.len() - 1);
+                continue;
+            }
+            let (ok, whole) = type_span(m, bm, v);
+            let d = bm.def_inst.as_slice()[v as usize];
+            let u = if ok && d != NONE then uses_of(m, bm, d) else NO_USE;
+            let had = self.work.len();
+            if u.n > 0 { self.ask(bm, u.x); }
+            if u.n > 1 { self.ask(bm, u.y); }
+            if self.work.len() > had { continue; }
+            let mut r = whole;
+            if u.n > 0 {
+                let blk = bm.block_of.as_slice()[d as usize];
+                let (ok_x, x) = self.at(m, bm, g, fx, blk, d, u.x);
+                let (ok_y, y) = if u.n > 1 then self.at(m, bm, g, fx, blk, d, u.y) else (true, x);
+                if ok_x && ok_y { r = u.result(x, y, whole, width(m, bm, v)); }
+            }
+            self.of.as_mut_slice()[v as usize] = r;
+            self.known.as_mut_slice()[v as usize] = true;
+            self.set.push(v);
+            self.work.truncate(had - 1);
+        }
+    }
+
+    fn ask(&mut self, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) {
+        if o.kind == model.O_VALUE && (o.id as usize) < bm.nv && !self.known.as_slice()[o.id as usize] { self.work.push(o.id); }
+    }
+}
+
+fn width(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> u64 {
+    let (_, _, bits) = bfacts_fold.int_ty(m, bm, v);
+    return bits as u64;
+}
+
+fn plain_span(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> (bool, Span) {
+    let (is_c, c) = bfacts_fold.int_const(m, bm, o);
+    if is_c { return (true, Span.{ lo: c, hi: c }); }
+    return if o.kind == model.O_VALUE && (o.id as usize) < bm.nv then type_span(m, bm, o.id) else (false, NOTHING);
+}
+
+struct Use {
+    op: u16,
+    cast: bool,
+    n: u8,
+    x: bfacts_fold.Opnd,
+    y: bfacts_fold.Opnd,
+}
+
+impl Copy for Use {}
+
+const NO_OPND: bfacts_fold.Opnd = bfacts_fold.Opnd.{ kind: 0, id: NONE };
+const NO_USE: Use = Use.{ op: 0, cast: false, n: 0, x: NO_OPND, y: NO_OPND };
+
+fn has_span(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> bool {
+    return plain_span(m, bm, o).0;
+}
+
+fn uses_of(m: &model.Module, bm: &bfacts_fold.BodyMap, q: u32) -> Use {
+    let row = bm.inst_row.as_slice()[q as usize] as usize;
+    let op = m.ins_op.as_slice()[row];
+    let n = m.ins_opnd_n.as_slice()[row] as usize;
+    let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+    let ck = vtypes.cast_kind(op);
+    if n == 1 && (ck == vtypes.C_EXACT || ck == vtypes.C_WRAP || ck == vtypes.C_SAT || counts(op)) {
+        let x = bfacts_fold.opnd_at(m, lo);
+        return if has_span(m, bm, x) then Use.{ op: op, cast: !counts(op), n: 1, x: x, y: NO_OPND } else NO_USE;
+    }
+    let pick = op == ops.IR_T_KW_SELECT && n == 3;
+    if !pick && (n != 2 || !narrows(op)) { return NO_USE; }
+    let first = if pick then lo + 1 else lo;
+    let x = bfacts_fold.opnd_at(m, first);
+    let y = bfacts_fold.opnd_at(m, first + 1);
+    return if has_span(m, bm, x) && has_span(m, bm, y) then Use.{ op: op, cast: false, n: 2, x: x, y: y } else NO_USE;
+}
+
+fn counts(op: u16) -> bool {
+    return op == ops.IR_T_KW_POPCOUNT || op == ops.IR_T_KW_CLZ || op == ops.IR_T_KW_CTZ;
+}
+
+impl Use {
+    fn result(self, x: Span, y: Span, whole: Span, bits: u64) -> Span {
+        let op = self.op;
+        if self.cast { return if x.within(whole) then x else whole; }
+        if self.n == 1 { return words(0, 64).clip(whole); }
+        if op == ops.IR_T_KW_SELECT { return both(x, y).clip(whole); }
+        if op == ops.IR_T_KW_ADD || op == ops.IR_T_KW_SUB || op == ops.IR_T_KW_MUL {
+            let (ok, s) = if op == ops.IR_T_KW_ADD then sum_of(x, y) else if op == ops.IR_T_KW_SUB then difference_of(x, y) else product_of(x, y);
+            return if ok then s.clip(whole) else whole;
+        }
+        let (ok, s) = if op == ops.IR_T_ADD_DOT_WRAP then sum_of(x, y)
+            else if op == ops.IR_T_SUB_DOT_WRAP then difference_of(x, y)
+            else if op == ops.IR_T_MUL_DOT_WRAP then product_of(x, y)
+            else if op == ops.IR_T_KW_SHL || op == ops.IR_T_SHL_DOT_WRAP then shifted_left(x, y, bits)
+            else if op == ops.IR_T_KW_SHR then shifted_right(x, y, bits)
+            else if op == ops.IR_T_KW_AND then anded(x, y)
+            else if op == ops.IR_T_KW_DIV then quotient(x, y)
+            else if op == ops.IR_T_KW_REM then remainder(x, y)
+            else joined(x, y);
+        return if ok && s.within(whole) then s else whole;
+    }
+}
+
+fn narrows(op: u16) -> bool {
+    return op == ops.IR_T_KW_ADD || op == ops.IR_T_KW_SUB || op == ops.IR_T_KW_MUL
+        || op == ops.IR_T_ADD_DOT_WRAP || op == ops.IR_T_SUB_DOT_WRAP || op == ops.IR_T_MUL_DOT_WRAP
+        || op == ops.IR_T_KW_SHL || op == ops.IR_T_SHL_DOT_WRAP || op == ops.IR_T_KW_SHR
+        || op == ops.IR_T_KW_AND || op == ops.IR_T_KW_OR || op == ops.IR_T_KW_XOR
+        || op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM;
+}
+
+impl Rules {
+    pub fn span(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, o: bfacts_fold.Opnd) -> (bool, Span) {
+        self.ranges.want(m, bm, g, fx, o);
+        return self.ranges.at(m, bm, g, fx, bm.block_of.as_slice()[i as usize], i, o);
+    }
+
+    fn near(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        return fx.lt(i, t, n).kind != bfacts.PR_NONE || by_difference(m, bm, g, fx, &mut self.diffs, i, t, n);
+    }
+
+    fn by_sum(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        let (k, v, _) = bfacts_fold.node_of(t.node);
+        if k != witness.ND_VAL || (v as usize) >= bm.nv { return false; }
+        let d = bm.def_inst.as_slice()[v as usize];
+        if d == NONE { return false; }
+        let row = bm.inst_row.as_slice()[d as usize] as usize;
+        if m.ins_op.as_slice()[row] != ops.IR_T_KW_ADD || m.ins_opnd_n.as_slice()[row] != 2 { return false; }
+        let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+        for j in 0..2usize {
+            let (ok_x, x) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, lo + j));
+            let (ok_y, y) = self.span(m, bm, g, fx, i, bfacts_fold.opnd_at(m, lo + 1 - j));
+            if !ok_x || !ok_y { continue; }
+            let (ok_a, a) = arith.i128_checked_add(bfacts_fold.term_k(t), y.hi);
+            let (ok_t, s) = if ok_a then bfacts_fold.term_plus(x, a) else (false, x);
+            if ok_t && self.near(m, bm, g, fx, i, s, n) { return true; }
+        }
+        return false;
+    }
+
+    fn by_range(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        let (k, v, _) = bfacts_fold.node_of(t.node);
+        if k == witness.ND_VAL { self.ranges.want(m, bm, g, fx, bfacts_fold.opnd_val(v)); }
+        let (ok, hi) = self.ranges.top(m, bm, g, fx, bm.block_of.as_slice()[i as usize], i, t);
+        if !ok || !arith.i128_in_max_const(hi) { return false; }
+        if n.node == bfacts_fold.ZERO { return arith.i128_lt(hi, bfacts_fold.term_k(n)); }
+        if arith.i128_lt(arith.i128_from_u64(FAR), hi) { return false; }
+        return fx.lt(i, bfacts_fold.term_const_wide(hi), n).kind != bfacts.PR_NONE;
+    }
+
+    pub fn reaches(&mut self, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        let near = &mut self.ranges.near;
+        near.walk(fx.graph(), g, bm.block_of.as_slice()[i as usize], i, t.node);
+        for j in 0..near.node.len() {
+            if near.node.as_slice()[j] != n.node { continue; }
+            let (ok, low) = arith.i128_checked_add(near.dist.as_slice()[j], bfacts_fold.term_k(t));
+            return ok && arith.i128_lt(low, bfacts_fold.term_k(n));
+        }
+        return false;
+    }
+
+    pub fn below(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        if by_difference(m, bm, g, fx, &mut self.diffs, i, t, n) { return true; }
+        return self.by_range(m, bm, g, fx, i, t, n) || self.by_sum(m, bm, g, fx, i, t, n);
+    }
+
+    pub fn under_minuend(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, i: u32, t: bfacts_fold.Term, whole: Span) -> bool {
+        if !self.diffs.ready { self.diffs.fill(m, bm, g); }
+        self.diffs.rows = self.diffs.rows + self.diffs.at.len() as u64;
+        for k in 0..self.diffs.at.len() {
+            if self.diffs.y.as_slice()[k].node != t.node { continue; }
+            let d = m.ins_res.as_slice()[bm.inst_row.as_slice()[self.diffs.at.as_slice()[k] as usize] as usize];
+            let (ok_d, of) = type_span(m, bm, d);
+            if !ok_d || !of.within(whole) { continue; }
+            let (ok, n) = bfacts_fold.term_plus(self.diffs.x.as_slice()[k], arith.I128_ONE);
+            if ok && holds_at(m, bm, g, fx, &self.diffs, k, i, t, n) { return true; }
+        }
+        return false;
+    }
+
+    pub fn by_peer(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, same: &[u32], i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        if bm.inlined { return false; }
+        for side in 0..2u8 {
+            let o = if side == 0 then n else t;
+            let (k, v, _) = bfacts_fold.node_of(o.node);
+            if k != witness.ND_VAL || (v as usize) >= bm.nv { continue; }
+            let l = bm.def_inst.as_slice()[v as usize];
+            if l == NONE || (l as usize) >= same.len() || same[l as usize] == NONE { continue; }
+            if !self.peers.ready { self.peers.fill(same); }
+            let mut tries: u32 = 0;
+            let mut rows: u32 = 0;
+            let mut back = true;
+            let mut q = l;
+            while rows < PEER_ROWS {
+                q = if back then self.peers.prev.as_slice()[q as usize] else self.peers.next.as_slice()[q as usize];
+                if q == NONE && !back { break; }
+                if q == NONE {
+                    back = false;
+                    q = l;
+                    continue;
+                }
+                rows = rows + 1;
+                self.peers.rows = self.peers.rows + 1;
+                if !above(bm, g, q, i) { continue; }
+                let r = m.ins_res.as_slice()[bm.inst_row.as_slice()[q as usize] as usize];
+                if r == NONE { continue; }
+                let p = bfacts_fold.Term.{ node: bfacts_fold.val_node(r), khi: o.khi, klo: o.klo, root: o.root };
+                let pr = if side == 0 then fx.lt(i, t, p) else fx.lt(i, p, n);
+                if pr.kind != bfacts.PR_NONE { return true; }
+                tries = tries + 1;
+                if tries == PEERS { break; }
+            }
+        }
+        return false;
+    }
+}
+
+pub fn falls(g: &cfg.Cfg, b: u32, s: u32, v: u32, a: bfacts_fold.Term) -> bool {
+    if a.node != v || !g.dominates(b as usize, s as usize) { return false; }
+    let k = bfacts_fold.term_k(a);
+    return arith.i128_is_neg(k) || arith.i128_eq(k, arith.I128_ZERO);
+}

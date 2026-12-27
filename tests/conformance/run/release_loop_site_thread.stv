@@ -1,0 +1,21 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Unwrap at release_loop_site_thread.stv:12:20 in main.taken"
+import std.thread;
+import std.vec;
+
+fn taken(n: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0u32..n {
+        v.push(i);
+    }
+    return v.pop().unwrap();
+}
+
+fn main() {
+    let mut s: u32 = 0;
+    for n in 0u32..3 {
+        let (a, b) = thread.join(fn() -> u32 { return taken(9); }, fn() -> u32 { return taken(2 - n); });
+        s = s + a + b;
+    }
+}

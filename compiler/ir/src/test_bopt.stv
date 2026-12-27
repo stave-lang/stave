@@ -1,0 +1,115 @@
+import baudit;
+import bsummary;
+import bytes;
+import known;
+import load;
+import std.debug;
+import std.string;
+import std.vec;
+
+const OPT: &str = "release opt";
+const CHECKED: &str = "release checked";
+const TYPES: &str = "decl d0 struct std.cell.UnsafeCell\ntype t0 int u size\ntype t1 int u 8\ntype t2 bool\ntype t3 slice t1\ntype t4 ref t3\ntype t5 ptr const t1\ntype t6 ref t1\ntype t7 array t1 16\ntype t8 ref t7\ntype t9 ref mut t1\ntype t10 int u 32\ntype t11 ptr mut t1\ntype t12 int s 64\ntype t13 ref mut t0\ntype t14 ref t0\ntype t15 adt d0\nshape t15 struct t0\nsite 0 \"a.stv\" 1 1 app.f\ncell d0\n";
+
+fn refused(level: &str, body: &str) -> usize {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "stave.ir 4 \"x86_64-linux-v2\" ");
+    bytes.push_str(&mut b, level);
+    bytes.push_str(&mut b, "\n");
+    bytes.push_str(&mut b, TYPES);
+    bytes.push_str(&mut b, body);
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), body);
+    let pids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(&ld.m, pids.req_fail, pids.ens_fail);
+    return baudit.unguarded(&ld.m, &cl).inst.len();
+}
+
+fn accepts(body: &str, what: &str) {
+    debug.assert(refused(OPT, body) == 0, what);
+}
+
+fn refuses(body: &str, what: &str) {
+    debug.assert(refused(OPT, body) == 1, what);
+}
+
+fn four(op: &str, args: &str, bound: &str, edges: &str, c: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0) -> t1 \{\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  %4 = gt t2 %1 %3\n  cbr %4 b1() b2()\nb1():\n  ret 0\nb2():\n  %5 = {op} t0 {args}\n  %6 = lt t2 %5 {bound}\n  cbr %6 {edges}\nb3():\n  ret 1\nb4():\n  %7 = add t0 %1 {c} !0\n  %8 = addr.elem t6 %2 %7\n  %9 = load t1 %8\n  ret %9\n\}\n";
+}
+
+test fn a_difference_bounds_the_sum() {
+    accepts(&four("sub", "%3 %1 !0", "4", "b3() b4()", "3"), "len - i >= 4 bounds i + 3");
+    accepts(&four("sub", "%3 %1 !0", "5", "b3() b4()", "3"), "a larger bound");
+    debug.assert(refused(CHECKED, &four("sub", "%3 %1 !0", "4", "b3() b4()", "3")) == 1, "the rule is one of level opt");
+    refuses(&four("sub", "%3 %1 !0", "3", "b3() b4()", "3"), "a smaller bound");
+    refuses(&four("sub", "%3 %1 !0", "4", "b4() b3()", "3"), "the wrong branch");
+    refuses(&four("sub", "%1 %3 !0", "4", "b3() b4()", "3"), "swapped operands");
+    refuses(&four("sub.wrap", "%3 %1", "4", "b3() b4()", "3"), "a difference that wraps");
+    refuses(&four("sub", "%3 %1 !0", "4", "b3() b4()", "4"), "one index past");
+}
+
+fn summed(sum: &str, cond: &str, bound: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0, t0) -> t1 \{\nb0(%0: t4, %1: t0, %2: t0):\n  %3 = slice.ptr t5 %0\n  %4 = slice.len t0 %0\n  %5 = sub t0 %4 %1 !0\n  %6 = lt t2 %5 {bound}\n  cbr %6 b1() b2()\nb1():\n  ret 0\nb2():\n  %7 = {cond}\n  cbr %7 b3() b1()\nb3():\n  %8 = {sum}\n  %9 = addr.elem t6 %3 %8\n  %10 = load t1 %9\n  ret %10\n\}\n";
+}
+
+test fn a_sum_of_a_bounded_part() {
+    accepts(&summed("add t0 %1 %2 !0", "lt t2 %2 4", "4"), "i + k with k < 4 below a length at least i + 4");
+    accepts(&summed("add t0 %2 %1 !0", "le t2 %2 3", "4"), "k + i");
+    refuses(&summed("add t0 %1 %2 !0", "le t2 %2 4", "4"), "k may be 4");
+    refuses(&summed("add t0 %1 %2 !0", "lt t2 %2 4", "3"), "the length may be i + 3");
+    refuses(&summed("add.wrap t0 %1 %2", "lt t2 %2 4", "4"), "a sum that wraps");
+}
+
+fn scaled(first: &str, second: &str, by: &str) -> string.String {
+    return f"fn @0 app.f(t8, t0, t0) -> t1 \{\nb0(%0: t8, %1: t0, %2: t0):\n  %3 = {first}\n  cbr %3 b1() b3()\nb1():\n  %4 = {second}\n  cbr %4 b2() b3()\nb2():\n  %5 = {by}\n  %6 = add t0 %5 %2 !0\n  %7 = addr.elem t6 %0 %6\n  %8 = load t1 %7\n  ret %8\nb3():\n  ret 0\n\}\n";
+}
+
+test fn ranges_of_definitions() {
+    accepts(&scaled("lt t2 %1 4", "lt t2 %2 4", "mul t0 %1 4 !0"), "i * 4 + k with both below 4");
+    accepts(&scaled("lt t2 %1 4", "lt t2 %2 4", "mul.wrap t0 %1 4"), "a product that cannot wrap");
+    accepts(&scaled("lt t2 %1 4", "lt t2 %2 4", "shl t0 %1 2 !0"), "a shift");
+    accepts(&scaled("eq t2 1 1", "lt t2 %2 4", "and t0 %1 12"), "a mask");
+    accepts(&scaled("eq t2 1 1", "lt t2 %2 4", "rem t0 %1 13 !0"), "a remainder");
+    accepts(&scaled("eq t2 1 1", "lt t2 %2 9", "shr t0 %1 61 !0"), "a shift to the right");
+    refuses(&scaled("le t2 %1 4", "lt t2 %2 4", "mul t0 %1 4 !0"), "i may be 4");
+    refuses(&scaled("lt t2 %1 4", "le t2 %2 4", "mul t0 %1 4 !0"), "k may be 4");
+    refuses(&scaled("lt t2 %1 4", "lt t2 %2 4", "mul t0 %1 5 !0"), "a larger factor");
+    refuses(&scaled("lt t2 %1 4", "lt t2 %2 4", "mul.wrap t0 %1 5"), "a larger factor of a wrapping product");
+    refuses(&scaled("eq t2 1 1", "lt t2 %2 4", "mul.wrap t0 %1 4"), "a product without a bound");
+    refuses(&scaled("eq t2 1 1", "lt t2 %2 4", "and t0 %1 13"), "a mask one past");
+    refuses(&scaled("eq t2 1 1", "lt t2 %2 4", "rem t0 %1 14 !0"), "a remainder one past");
+    refuses(&scaled("eq t2 1 1", "lt t2 %2 10", "shr t0 %1 61 !0"), "a shift to the right one past");
+    refuses(&scaled("eq t2 1 1", "lt t2 %2 4", "sub.wrap t0 %1 1"), "a difference that may wrap");
+}
+
+fn down(start: &str, step: &str, limit: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0) -> t1 \{\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  %4 = {start} t2 %1 %3\n  cbr %4 b4() b3()\nb4():\n  br b1(%1)\nb1(%5: t0):\n  %6 = gt t2 %5 0\n  cbr %6 b2() b3()\nb2():\n  %7 = {step}\n  %8 = addr.elem t6 %2 {limit}\n  %9 = load t1 %8\n  br b1(%7)\nb3():\n  ret 0\n\}\n";
+}
+
+test fn a_counter_that_only_falls() {
+    accepts(&down("lt", "sub t0 %5 1 !0", "%5"), "the start is below the length and every step goes down");
+    accepts(&down("lt", "sub t0 %5 1 !0", "%7"), "the value after the step");
+    accepts(&down("le", "sub t0 %5 1 !0", "%7"), "a start at the length, one step down");
+    refuses(&down("le", "sub t0 %5 1 !0", "%5"), "a start at the length");
+    refuses(&down("lt", "add t0 %5 1 !0", "%5"), "a counter that rises");
+    refuses(&down("lt", "sub.wrap t0 %5 1", "%5"), "a step that may wrap");
+}
+
+fn cursor_of(root: &str) -> string.String {
+    return f"fn @0 app.f(t13, t0) -> t1 \{\nb0(%0: t13, %1: t0):\n  %2 = slot t9\n  %3 = cast t11 %2\n  %4 = cast t13 %0\n  {root}\n  %6 = cast t11 1\n  br b1(%5, 0)\nb1(%7: t11, %8: t0):\n  %9 = lt t2 %8 %1\n  cbr %9 b2() b3()\nb2():\n  %10 = addr.elem t9 %7 %8\n  store () %10 1\n  %11 = eq t2 %8 7\n  cbr %11 b4() b5()\nb3():\n  ret 0\nb4():\n  %12 = add.wrap t0 %8 1\n  br b1(%6, %12)\nb5():\n  %13 = add.wrap t0 %8 1\n  br b1(%7, %13)\n\}\nfn @1 app.g(t13) -> t11 \{\nb0(%0: t13):\n  %1 = load t0 %0\n  %2 = cast t11 %1\n  ret %2\n\}\n";
+}
+
+test fn raw_pointers_through_block_params() {
+    accepts(&cursor_of("%5 = call t11 @1 %4"), "a pointer a call returned, itself, and a cast constant");
+    refuses(&cursor_of("%5 = cast t11 %2"), "the address of a slot among the arguments");
+    refuses(&cursor_of("%5 = cast t11 %0"), "a param of the fn among the arguments");
+}
+
+fn read_twice(between: &str) -> string.String {
+    return f"fn @0 app.f(t5, t14, t0, t13) -> t1 \{\nb0(%0: t5, %1: t14, %2: t0, %3: t13):\n  %4 = load t0 %1\n  %5 = slice.make t4 %0 %4\n  %6 = slice.ptr t5 %5\n  %7 = load t0 %1\n  %8 = lt t2 %2 %7\n  cbr %8 b1() b2()\nb1():\n  {between}\n  %9 = load t0 %1\n  %10 = slice.make t4 %0 %9\n  %11 = slice.ptr t5 %10\n  %12 = addr.elem t6 %11 %2\n  %13 = load t1 %12\n  ret %13\nb2():\n  ret 0\n\}\n";
+}
+
+test fn a_length_read_three_times() {
+    accepts(&read_twice("br b3()\nb3():"), "the guard reads the second load, the access the third");
+    refuses(&read_twice("store () %3 0"), "a write between the guard and the access");
+}

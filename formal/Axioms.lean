@@ -22,8 +22,12 @@ import IrArms
 import IrBase
 import IrCode
 import IrGate
+import Extracted
+import Specs
+import Proofs
 import Core
 import A64
+import A64Leaf
 import Arm64
 import Arm64Test
 
@@ -35,8 +39,9 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `Arm64, `Arm64Test,
-   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate]
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test,
+   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate,
+   `Extracted, `Specs, `Proofs]
 
 structure Seen where
   names : NameSet := {}
@@ -73,8 +78,43 @@ def isTheorem : ConstantInfo → Bool
 def isWritten (env : Environment) (c : Name) : Bool :=
   !c.isInternalDetail && !env.isProjectionFn c && (declRangeExt.find? (level := .server) env c).isSome
 
+def requiredTheorems : List Name :=
+  [`Ir.eval_fin_sound, `Ir.eval_ask_sound, `Ir.eval_outOfFuel_sound, `Ir.eval_noChoice_sound,
+   `Ir.eval_runs_complete, `Ir.eval_fin_complete, `Ir.eval_ask_complete, `Ir.eval_noChoice_complete,
+   `Ir.eval_mono,
+   `Ir.Code.Mem.Eqv.refl, `Ir.Code.Mem.Eqv.symm, `Ir.Code.Mem.Eqv.trans,
+   `Ir.Code.Mem.close_open_eqv, `Ir.Code.Mem.close_write_inside_eqv,
+   `Ir.Code.Mem.write_byte_outside, `Ir.Code.Mem.write_byte_at, `Ir.Code.Mem.write_holds,
+   `Ir.Code.Step.silent_at, `Ir.Code.Step.silent_all,
+   `Ir.Code.Step.br_ok, `Ir.Code.Step.cbr_ok, `Ir.Code.Step.slot_ok,
+   `Ir.Code.Step.ret_top, `Ir.Code.Step.ret_pop,
+   `Ir.Code.Step.load_ok, `Ir.Code.Step.load_holds_indep, `Ir.Code.Step.load_u8,
+   `Ir.Code.Ends.load_wrong, `Ir.Code.Step.store_ok, `Ir.Code.Ends.store_wrong,
+   `Ir.Code.Step.checkBounds_ok, `Ir.Code.Ends.checkBounds_trap,
+   `Ir.Code.Ends.panic, `Ir.Code.Ends.arith_trap, `Ir.Code.Ends.unreachable_wrong,
+   `Ir.Code.Runs.frame, `Ir.Code.Ends.with_dest,
+   `Ir.Code.Runs.call_ret, `Ir.Code.Ends.call_trap, `Ir.Code.Ends.call_overflow,
+   `Ir.Code.Step.call_extern, `Ir.Code.Must.call_spec, `Ir.Code.Must.back_ret,
+   `Ir.Code.Runs.loop_nat, `Ir.Code.Runs.loop_trap_nat,
+   `Ir.Code.Must.loop_wf, `Ir.Code.Must.loop_nat, `Ir.Code.Must.block_loop,
+   `Ir.Code.Forever.loop, `Ir.Code.Must.no_trap,
+   `Ir.Gives.eval_exists, `Ir.Code.Spec.of_must_slots,
+   `A64Leaf.checkLeaf_sound_frameless_entry,
+   `A64Leaf.checkLeaf_sound_frameless_entry_any_hint,
+   `A64Leaf.checkMatchPair_ret_sound,
+   `A64Leaf.checkMatchPair_trap_sound,
+   `StdNumProof.abs_diff_i32_spec,
+   `StdNumProof.abs_diff_u64_gives,
+   `IrFormProof.is_alpha_spec,
+   `IrFormProof.is_word_byte_gives]
+
 run_cmd
   let env ← getEnv
+  for nm in requiredTheorems do
+    match env.find? nm with
+    | none => throwError "missing required theorem: {nm}"
+    | some info =>
+      unless isTheorem info do throwError "not a theorem: {nm}"
   let mut all : List Name := []
   let mut count : NameMap Nat := {}
   for m in env.header.moduleNames, d in env.header.moduleData do
@@ -89,6 +129,6 @@ run_cmd
   unless s.hidden.isEmpty do throwError "theorems rest on opaque definitions: {s.hidden}"
   let total := libraries.foldl (fun n l => n + (count.find? l).getD 0) 0
   unless total ≥ 2000 do throwError "only {total} theorems were read"
-  logInfo m!"{libraries.map (fun l => (l, (count.find? l).getD 0))}, {total} in all, axioms {s.axioms}"
+  logInfo m!"{libraries.map (fun l => (l, (count.find? l).getD 0))}, {total} in all, axioms {s.axioms}, required {requiredTheorems.length} checked: {requiredTheorems}"
 
 end Axioms

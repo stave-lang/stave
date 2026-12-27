@@ -654,3 +654,21 @@ test fn names_scan_and_stack_graph_on_threads_give_the_one_thread_image() {
         }
     }
 }
+
+test fn only_strings_the_module_names_are_written() {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u size\ntype t1 ptr const t0\ntype t2 int s 32\ntype t3 str\ntype t4 ref t3\nstr s0 \"named by nobody\"\nstr s1 \"an operand\"\nstr s2 \"a target argument\"\nstr s3 \"a word of a static\"\nstatic 0 t0 app.word\nref 0 0 s3 0\nmain @1\nfn @0 runtime.start.entry(t1) known {\nb0(%0: t1):\n  %1 = call t2 @1\n  unreachable\n}\nfn @1 main.main() -> t2 {\nb0():\n  %0 = call t2 @2 s1\n  br b1(s2)\nb1(%1: t4):\n  %2 = call t2 @2 %1\n  ret %2\n}\nfn @2 main.f(t4) -> t2 {\nb0(%0: t4):\n  ret 0\n}\n");
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => {
+            debug.assert(img.lookup(mem.str_bytes("__stave_str.0")) == cg.NONE, "no symbol for a string nobody names");
+            debug.assert(img.lookup(mem.str_bytes("__stave_str.1")) != cg.NONE, "an operand of an instruction");
+            debug.assert(img.lookup(mem.str_bytes("__stave_str.2")) != cg.NONE, "an argument of an edge");
+            debug.assert(img.lookup(mem.str_bytes("__stave_str.3")) != cg.NONE, "a word of a static");
+        }
+        Result.Err(f) => { debug.assert(false, "the module emits"); }
+    }
+}

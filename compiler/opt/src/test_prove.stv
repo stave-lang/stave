@@ -1,0 +1,192 @@
+import late;
+import prove;
+import test_combine;
+import ir.baudit;
+import ir.bfacts;
+import ir.bsummary;
+import ir.bytes;
+import ir.generated.ir_text_terminals as ops;
+import ir.load;
+import ir.known;
+import ir.read;
+import ir.verify;
+import std.debug;
+import std.string;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u size\ntype t1 int u 8\ntype t2 bool\ntype t3 slice t1\ntype t4 ref t3\ntype t5 ptr const t1\ntype t6 ref t1\ntype t7 int s 8\ntype t8 int u 32\ntype t9 int s 32\ntype t10 int u 64\ntype t11 int s 64\ntype t12 int u 16\ntype t13 int s 16\nsite 0 \"a.stv\" 1 1 app.f\n";
+
+fn loaded(body: &str) -> read.Loaded {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, HEAD);
+    bytes.push_str(&mut b, body);
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), body);
+    return ld;
+}
+
+fn left(body: &str, op: u16) -> usize {
+    let mut ld = loaded(body);
+    let mut v = late.audit(&ld.m, true);
+    debug.assert(v.ok(), body);
+    late.recheck(&mut ld.m, &mut v);
+    debug.assert(v.ok(), "the audit accepts the body without the proved checks");
+    late.run(&mut ld.m, &v);
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "the body behind the proofs is well formed");
+    return test_combine.count(&ld.m, op);
+}
+
+fn proves(body: &str, op: u16, what: &str) {
+    debug.assert(left(body, op) == 0, what);
+}
+
+fn keeps(body: &str, op: u16, what: &str) {
+    debug.assert(left(body, op) == 1, what);
+}
+
+fn guarded(t: &str, cond: &str, ins: &str) -> string.String {
+    return f"fn @0 app.f({t}, {t}) -> {t} \{\nb0(%0: {t}, %1: {t}):\n  %2 = {cond}\n  cbr %2 b1() b2()\nb1():\n  %3 = {ins}\n  ret %3\nb2():\n  ret 0\n\}\n";
+}
+
+test fn sums_that_fit() {
+    let add = ops.IR_T_KW_ADD;
+    proves(&guarded("t1", "lt t2 %0 255", "add t1 %0 1 !0"), add, "u8 below 255");
+    keeps(&guarded("t1", "le t2 %0 255", "add t1 %0 1 !0"), add, "u8 may be 255");
+    keeps(&guarded("t1", "lt t2 %0 255", "add t1 %0 2 !0"), add, "u8 one past");
+    proves(&guarded("t12", "le t2 %0 65533", "add t12 %0 2 !0"), add, "u16 at the edge");
+    keeps(&guarded("t12", "le t2 %0 65534", "add t12 %0 2 !0"), add, "u16 one past");
+    proves(&guarded("t10", "lt t2 %0 %1", "add t10 %0 1 !0"), add, "strictly below another value of the type");
+    keeps(&guarded("t10", "le t2 %0 %1", "add t10 %0 1 !0"), add, "not strictly below");
+    keeps(&guarded("t10", "lt t2 %0 %1", "add t10 %0 2 !0"), add, "one more than the test allows");
+    keeps(&guarded("t10", "lt t2 %0 %1", "add t10 %1 1 !0"), add, "the larger value");
+    proves(&guarded("t7", "le t2 %0 126", "add t7 %0 1 !0"), add, "i8 at the edge");
+    keeps(&guarded("t7", "le t2 %0 127", "add t7 %0 1 !0"), add, "i8 one past");
+    keeps(&guarded("t7", "le t2 %0 126", "add t7 %0 -1 !0"), add, "i8 at the lower end");
+    proves(&guarded("t11", "lt t2 %0 %1", "add t11 %0 1 !0"), add, "i64 below another value");
+}
+
+test fn differences_that_fit() {
+    let sub = ops.IR_T_KW_SUB;
+    proves(&guarded("t10", "gt t2 %0 0", "sub t10 %0 1 !0"), sub, "above zero");
+    keeps(&guarded("t10", "ge t2 %0 0", "sub t10 %0 1 !0"), sub, "may be zero");
+    keeps(&guarded("t10", "gt t2 %0 0", "sub t10 %0 2 !0"), sub, "one more than the test allows");
+    proves(&guarded("t10", "le t2 %1 %0", "sub t10 %0 %1 !0"), sub, "y <= x");
+    keeps(&guarded("t10", "le t2 %1 %0", "sub t10 %1 %0 !0"), sub, "the other way round");
+    proves(&guarded("t1", "ge t2 %0 48", "sub t1 %0 48 !0"), sub, "a digit");
+    keeps(&guarded("t1", "ge t2 %0 47", "sub t1 %0 48 !0"), sub, "one below a digit");
+    proves(&guarded("t9", "gt t2 %0 -2147483648", "sub t9 %0 1 !0"), sub, "i32 above its least value");
+    keeps(&guarded("t9", "ge t2 %0 -2147483648", "sub t9 %0 1 !0"), sub, "i32 at its least value");
+}
+
+fn made(t: &str, first: &str, second: &str) -> string.String {
+    return f"fn @0 app.f({t}, {t}) -> {t} \{\nb0(%0: {t}, %1: {t}):\n  %2 = {first}\n  %3 = {second}\n  ret %3\n\}\n";
+}
+
+test fn products_and_shifts_that_fit() {
+    let mul = ops.IR_T_KW_MUL;
+    let shl = ops.IR_T_KW_SHL;
+    proves(&guarded("t10", "lt t2 %0 64", "mul t10 %0 64 !0"), mul, "k * 64 with k < 64");
+    proves(&guarded("t10", "le t2 %0 288230376151711743", "mul t10 %0 64 !0"), mul, "the largest factor");
+    keeps(&guarded("t10", "le t2 %0 288230376151711744", "mul t10 %0 64 !0"), mul, "one past the largest factor");
+    proves(&made("t8", "and t8 %0 65535", "mul t8 %2 65537 !0"), mul, "a masked factor at the edge");
+    keeps(&made("t8", "and t8 %0 65535", "mul t8 %2 65538 !0"), mul, "a masked factor one past");
+    proves(&made("t8", "and t8 %1 31", "shl t8 %0 %2 !0"), shl, "a masked amount");
+    keeps(&made("t8", "and t8 %1 63", "shl t8 %0 %2 !0"), shl, "a mask of another width");
+    proves(&guarded("t8", "le t2 %1 31", "shl t8 %0 %1 !0"), shl, "an amount at the edge");
+    keeps(&guarded("t8", "le t2 %1 32", "shl t8 %0 %1 !0"), shl, "an amount one past");
+    proves(&made("t8", "shl.wrap t8 1 %1", "add t8 %2 0 !0"), ops.IR_T_KW_ADD, "no more than the type");
+    keeps(&made("t8", "shl.wrap t8 1 %1", "add t8 %2 1 !0"), ops.IR_T_KW_ADD, "a wrapping shift by an unknown amount");
+    proves(&made("t1", "rem t1 %0 10 !0", "add t1 48 %2 !0"), ops.IR_T_KW_ADD, "a digit made from a remainder");
+    proves(&made("t1", "rem t1 %0 208 !0", "add t1 48 %2 !0"), ops.IR_T_KW_ADD, "a remainder at the edge");
+    keeps(&made("t1", "rem t1 %0 209 !0", "add t1 48 %2 !0"), ops.IR_T_KW_ADD, "a remainder one past");
+    keeps(&made("t9", "and t9 %0 -2", "mul t9 %2 2 !0"), mul, "a mask with the sign bit");
+}
+
+fn twice(second: &str, between: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0, t0) -> t1 \{\nb0(%0: t4, %1: t0, %2: t0):\n  %3 = slice.ptr t5 %0\n  %4 = slice.len t0 %0\n  check.bounds () %1 %4 !0\n  %5 = addr.elem t6 %3 %1\n  %6 = load t1 %5\n  %7 = {between}\n  check.bounds () {second} %4 !0\n  %8 = addr.elem t6 %3 {second}\n  %9 = load t1 %8\n  %10 = xor t1 %6 %9\n  ret %10\n\}\n";
+}
+
+test fn checks_an_earlier_check_does_not_answer() {
+    let bounds = ops.IR_T_CHECK_DOT_BOUNDS;
+    debug.assert(left(&twice("%7", "add t0 %1 1 !0"), bounds) == 2, "an index above the checked one");
+    debug.assert(left(&twice("%2", "add.wrap t0 %1 1"), bounds) == 2, "another index");
+}
+
+fn tested(cond: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0) -> t1 \{\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  %4 = {cond} t2 %1 %3\n  cbr %4 b1() b2()\nb1():\n  check.bounds () %1 %3 !0\n  %5 = addr.elem t6 %2 %1\n  %6 = load t1 %5\n  ret %6\nb2():\n  ret 0\n\}\n";
+}
+
+test fn checks_a_comparison_answers() {
+    proves(&tested("lt"), ops.IR_T_CHECK_DOT_BOUNDS, "an index below the length");
+    keeps(&tested("le"), ops.IR_T_CHECK_DOT_BOUNDS, "an index that may be the length");
+    keeps(&tested("ge"), ops.IR_T_CHECK_DOT_BOUNDS, "the other branch");
+}
+
+fn bytes4(bound: &str) -> string.String {
+    return f"fn @0 app.f(t4, t0) -> t8 \{\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  %4 = gt t2 %1 %3\n  cbr %4 b1() b2()\nb1():\n  ret 0\nb2():\n  %5 = sub t0 %3 %1 !0\n  %6 = lt t2 %5 {bound}\n  cbr %6 b1() b6()\nb6():\n  br b3(0, 0)\nb3(%7: t0, %8: t8):\n  %9 = lt t2 %7 4\n  cbr %9 b4() b5()\nb4():\n  %10 = add t0 %1 %7 !0\n  check.bounds () %10 %3 !0\n  %11 = addr.elem t6 %2 %10\n  %12 = load t1 %11\n  %13 = cast t8 %12\n  %14 = mul t0 8 %7 !0\n  %15 = cast.wrap t8 %14\n  %16 = shl t8 %13 %15 !0\n  %17 = or t8 %8 %16\n  %18 = add.wrap t0 %7 1\n  br b3(%18, %17)\nb5():\n  ret %8\n\}\n";
+}
+
+test fn a_loop_behind_a_range_test() {
+    let all = bytes4("4");
+    proves(&all, ops.IR_T_CHECK_DOT_BOUNDS, "len - i >= 4 and k < 4: no check");
+    proves(&all, ops.IR_T_KW_ADD, "i + k fits");
+    proves(&all, ops.IR_T_KW_MUL, "8 * k fits");
+    proves(&all, ops.IR_T_KW_SHL, "the amount is below 32");
+    proves(&all, ops.IR_T_KW_SUB, "i is at most len");
+    let less = bytes4("3");
+    keeps(&less, ops.IR_T_CHECK_DOT_BOUNDS, "len - i may be 3");
+    proves(&less, ops.IR_T_KW_ADD, "i + 3 is at most the length");
+    keeps(&bytes4("2"), ops.IR_T_KW_ADD, "i + 3 may be one past the length");
+}
+
+test fn a_check_never_proves_itself() {
+    let body = "fn @0 app.f(t4, t0) -> t1 {\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  br b1(%1)\nb1(%4: t0):\n  check.bounds () %4 %3 !0\n  %5 = addr.elem t6 %2 %4\n  %6 = load t1 %5\n  %7 = eq t2 %6 0\n  cbr %7 b2() b3()\nb2():\n  %8 = sub t0 %4 1 !0\n  br b1(%8)\nb3():\n  ret %6\n}\n";
+    keeps(body, ops.IR_T_CHECK_DOT_BOUNDS, "the first index is unknown, the check stays");
+    keeps(body, ops.IR_T_KW_SUB, "the counter may be zero");
+}
+
+fn many(n: u32) -> string.String {
+    let mut o = string.String.new();
+    o.push_str("fn @0 app.f(t4, t0) -> t1 {\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  br b2()\nb1():\n  ret 0\n");
+    for k in 0..n {
+        let b = 2 * k + 2;
+        let c = b + 1;
+        let e = b + 2;
+        let least = k + 4;
+        let at = k + 3;
+        let mask = k + 7;
+        let v = 7 * k + 4;
+        let (v1, v2, v3, v4, v5, v6) = (v + 1, v + 2, v + 3, v + 4, v + 5, v + 6);
+        let first = f"b{b}():\n  %{v} = sub t0 %3 %1 !0\n  %{v1} = lt t2 %{v} {least}\n  cbr %{v1} b1() b{c}()\nb{c}():\n  %{v2} = add t0 %1 {at} !0\n  check.bounds () %{v2} %3 !0\n";
+        let rest = f"  %{v3} = addr.elem t6 %2 %{v2}\n  %{v4} = load t1 %{v3}\n  %{v5} = and t0 %1 {mask}\n  %{v6} = add t0 %{v5} {k} !0\n  br b{e}()\n";
+        o.push_str(&first);
+        o.push_str(&rest);
+    }
+    let last = 2 * n + 2;
+    let end = f"b{last}():\n  ret 1\n\}\n";
+    o.push_str(&end);
+    return o;
+}
+
+fn work_of(ld: &read.Loaded) -> (u64, usize) {
+    let pids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(&ld.m, pids.req_fail, pids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
+    bo.set(&ld.m, 0);
+    let mut fx = bfacts.facts(&ld.m, &bo.bm, &bo.g, &cl, &mut ca);
+    let mut out = vec.Vec::<u32>.new();
+    let steps = prove.body(&ld.m, &bo.bm, &bo.g, &mut fx, &mut baudit.ReloadInfo.new(), &mut out);
+    return (steps, out.len());
+}
+
+test fn the_proofs_of_a_large_body_take_few_steps() {
+    for n in [100u32, 1000, 8000] {
+        let ld = loaded(&many(n));
+        let rows = ld.m.ins_op.len() as u64;
+        let (steps, proofs) = work_of(&ld);
+        debug.assert(proofs as u64 >= n as u64, "a proof per block");
+        debug.assert(steps <= 60 * rows, "at most 60 steps per instruction");
+    }
+}

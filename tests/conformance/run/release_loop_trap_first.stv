@@ -1,0 +1,29 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_loop_trap_first.stdout
+//~ STDERR-CONTAINS "panic: Overflow at release_loop_trap_first.stv:11:29 in main.scale (thread 0)"
+import std.io;
+
+fn scale(xs: &[u32], by: u32, rows: usize) -> u32 {
+    let mut sum: u32 = 0;
+    for i in 0usize..rows {
+        for j in 0usize..xs.len() {
+            let row = xs[i] * by;
+            sum = sum +% row +% xs[j];
+        }
+    }
+    return sum;
+}
+
+fn main() {
+    let mut xs: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
+    xs[0] = 0x4000_0000;
+    let none: [u32; 0] = [];
+    let empty = scale(&none, 8, 7);
+    let small = scale(&xs, 1, 7);
+    io.print(f"{empty} {small}\n");
+    for rows in 1usize..8 {
+        let s = scale(&xs, 8, rows);
+        io.print(f"{rows} {s}\n");
+    }
+}

@@ -1,0 +1,557 @@
+import edits;
+import summary;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.types as ty;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub const E_READ: u8 = 1;
+pub const E_WRITE: u8 = 2;
+pub const E_SET: u8 = 4;
+pub const E_CALL: u8 = 8;
+
+pub const E_BOTH: u8 = 3;
+
+pub struct Place {
+    pub block: u32,
+    pub field: u64,
+    pub base: u32,
+    pub whole: vec.Vec<bool>,
+    code: vec.Vec<bool>,
+}
+
+fn word(m: &model.Module, f: usize) -> (u32, u64) {
+    let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+    let v0 = m.fn_val_lo.as_slice()[f] as usize;
+    let c0 = m.fn_const_lo.as_slice()[f] as usize;
+    let i0 = m.blk_ins_lo.as_slice()[b0] as usize;
+    let i1 = i0 + m.blk_ins_n.as_slice()[b0] as usize;
+    for i in i0..i1 {
+        if m.ins_op.as_slice()[i] != term.IR_T_KW_STORE { continue; }
+        let to = m.opnd_id.as_slice()[m.ins_opnd_lo.as_slice()[i] as usize];
+        for j in i0..i {
+            if m.ins_op.as_slice()[j] != term.IR_T_ADDR_DOT_FIELD || m.ins_res.as_slice()[j] != to { continue; }
+            let x = m.ins_opnd_lo.as_slice()[j] as usize;
+            if m.opnd_kind.as_slice()[x] != model.O_VALUE || m.opnd_kind.as_slice()[x + 1] != model.O_CONST { return (NONE, 0); }
+            let (ok, k) = m.wide.as_u64(m.const_bits.as_slice()[c0 + m.opnd_id.as_slice()[x + 1] as usize] as% u32);
+            let t = vtypes.pointee(m, m.val_ty.as_slice()[v0 + m.opnd_id.as_slice()[x] as usize]);
+            return if ok then (t, k) else (NONE, 0);
+        }
+    }
+    return (NONE, 0);
+}
+
+impl Place {
+    pub fn none() -> Place {
+        return Place.{ block: NONE, field: 0, base: NONE, whole: vec.Vec::<bool>.new(), code: vec.Vec::<bool>.new() };
+    }
+
+    pub fn of(m: &model.Module, site: u32) -> Place {
+        let mut p = Place.none();
+        if site == NONE || !m.has_body(site as usize) { return p; }
+        let (t, k) = word(m, site as usize);
+        if t == NONE { return p; }
+        p.block = t;
+        p.field = k;
+        p.whole = col.filled(m.types.len(), false);
+        p.whole.as_mut_slice()[t as usize] = true;
+        let sh = vtypes.shape_rows(m);
+        loop {
+            let mut more = false;
+            for x in 0..p.whole.len() {
+                if p.whole.as_slice()[x] { continue; }
+                let (ok, fs) = vtypes.fields_of(m, sh.as_slice(), x as% u32);
+                if !ok { continue; }
+                for j in 0..fs.len() {
+                    if (fs[j] as usize) < p.whole.len() && p.whole.as_slice()[fs[j] as usize] {
+                        p.whole.as_mut_slice()[x] = true;
+                        more = true;
+                        break;
+                    }
+                }
+            }
+            if !more { break; }
+        }
+        let names: [&str; 6] = ["ccall", "call_on_", "thread_clone", "thread_exit", "lib_", "set_thread_block"];
+        for i in 0..m.intr.rows() {
+            let mut runs = false;
+            for k in 0..names.len() {
+                if summary.starts(m.intr.row(i), names[k]) { runs = true; }
+            }
+            if m.intr.row(i).eq(mem.str_bytes("thread_block")) { p.base = i as% u32; }
+            p.code.push(runs);
+        }
+        return p;
+    }
+
+    pub fn runs(&self, intr: u32) -> bool {
+        return (intr as usize) >= self.code.len() || self.code.as_slice()[intr as usize];
+    }
+
+    pub fn points(&self, m: &model.Module, t: u32) -> bool {
+        return self.block != NONE && t != NONE && vtypes.pointee(m, t) == self.block;
+    }
+}
+
+pub struct Sums {
+    pub site: u32,
+    reads: vec.Vec<bool>,
+    writes: vec.Vec<bool>,
+    back: vec.Vec<bool>,
+    get: vec.Vec<bool>,
+}
+
+struct Part {
+    kind: vec.Vec<u8>,
+    to: vec.Vec<u32>,
+    n: vec.Vec<u32>,
+    wild: bool,
+    plain: vec.Vec<u32>,
+    get: vec.Vec<(u32, u32)>,
+}
+
+view struct Scan {
+    m: &model.Module,
+    p: &Place,
+    site: u32,
+}
+
+impl Scan {
+    fn addr(&self, f: usize, i: usize) -> bool {
+        let m = self.m;
+        let x = m.ins_opnd_lo.as_slice()[i] as usize;
+        if m.opnd_kind.as_slice()[x] != model.O_VALUE || m.opnd_kind.as_slice()[x + 1] != model.O_CONST { return false; }
+        let t = m.val_ty.as_slice()[(m.fn_val_lo.as_slice()[f] + m.opnd_id.as_slice()[x]) as usize];
+        if !self.p.points(m, t) { return false; }
+        let c = m.const_bits.as_slice()[(m.fn_const_lo.as_slice()[f] + m.opnd_id.as_slice()[x + 1]) as usize];
+        let (ok, k) = m.wide.as_u64(c as% u32);
+        return !ok || k == self.p.field;
+    }
+
+    fn event(&self, i: usize, at: &[u32]) -> (u8, u32) {
+        let m = self.m;
+        let op = m.ins_op.as_slice()[i];
+        let x = m.ins_opnd_lo.as_slice()[i] as usize;
+        if op == term.IR_T_KW_CALL {
+            if m.opnd_kind.as_slice()[x] != model.O_FUNC { return (E_BOTH, NONE); }
+            let g = m.opnd_id.as_slice()[x];
+            if g == self.site { return (E_SET, NONE); }
+            return if m.has_body(g as usize) then (E_CALL, g) else (E_BOTH, NONE);
+        }
+        if op == term.IR_T_CALL_DOT_IND { return (E_BOTH, NONE); }
+        if op == term.IR_T_INTR { return (if self.p.runs(m.ins_intr.as_slice()[i]) then E_BOTH else 0, NONE); }
+        if op == term.IR_T_KW_LOAD {
+            let on = edits.is_flag(self.p.whole.as_slice(), m.ins_ty.as_slice()[i]) || (at.len() > 0 && listed(at, m.opnd_kind.as_slice()[x], m.opnd_id.as_slice()[x]));
+            return (if on then E_READ else 0, NONE);
+        }
+        if op == term.IR_T_KW_STORE && at.len() > 0 && listed(at, m.opnd_kind.as_slice()[x], m.opnd_id.as_slice()[x]) { return (E_WRITE, NONE); }
+        return (0, NONE);
+    }
+
+    fn whole_store(&self, f: usize, i: usize) -> bool {
+        let m = self.m;
+        let x = m.ins_opnd_lo.as_slice()[i] as usize + 1;
+        if m.opnd_kind.as_slice()[x] != model.O_VALUE { return false; }
+        return edits.is_flag(self.p.whole.as_slice(), m.val_ty.as_slice()[(m.fn_val_lo.as_slice()[f] + m.opnd_id.as_slice()[x]) as usize]);
+    }
+
+    fn leaks(&self, i: usize, at: &[u32]) -> bool {
+        let m = self.m;
+        let op = m.ins_op.as_slice()[i];
+        let lo = m.ins_opnd_lo.as_slice()[i] as usize;
+        for x in lo..lo + m.ins_opnd_n.as_slice()[i] as usize {
+            if !listed(at, m.opnd_kind.as_slice()[x], m.opnd_id.as_slice()[x]) { continue; }
+            if x != lo || (op != term.IR_T_KW_LOAD && op != term.IR_T_KW_STORE) { return true; }
+        }
+        return false;
+    }
+
+    fn small(&self, f: usize, o: &mut Part) {
+        let m = self.m;
+        let b = m.fn_blk_lo.as_slice()[f] as usize;
+        let n = m.blk_ins_n.as_slice()[b] as usize;
+        let top = m.blk_topnd.as_slice()[b];
+        if m.fn_blk_n.as_slice()[f] != 1 || n > 5 || n == 0 || m.blk_param_n.as_slice()[b] != 0 || m.blk_tkind.as_slice()[b] != model.TM_RET || top == NONE { return; }
+        let i0 = m.blk_ins_lo.as_slice()[b] as usize;
+        let mut from_call = NONE;
+        let mut addrs: u32 = 0;
+        let mut loads: u32 = 0;
+        for i in i0..i0 + n {
+            let op = m.ins_op.as_slice()[i];
+            let x = m.ins_opnd_lo.as_slice()[i] as usize;
+            if op == term.IR_T_KW_CAST { continue; }
+            if op == term.IR_T_INTR && m.ins_intr.as_slice()[i] == self.p.base { continue; }
+            if op == term.IR_T_ADDR_DOT_FIELD && self.addr(f, i) {
+                addrs = addrs + 1;
+            } else if op == term.IR_T_KW_LOAD && i == i0 + n - 1 {
+                loads = loads + 1;
+            } else if op == term.IR_T_KW_CALL && from_call == NONE && m.opnd_kind.as_slice()[x] == model.O_FUNC {
+                from_call = m.opnd_id.as_slice()[x];
+            } else {
+                return;
+            }
+        }
+        if m.opnd_kind.as_slice()[top as usize] != model.O_VALUE || m.opnd_id.as_slice()[top as usize] != m.ins_res.as_slice()[i0 + n - 1] { return; }
+        if addrs == 0 && loads == 0 && from_call == NONE { o.plain.push(f as% u32); }
+        if addrs == 1 && loads == 1 { o.get.push((f as% u32, from_call)); }
+    }
+
+    fn body(&self, f: usize, o: &mut Part) {
+        let m = self.m;
+        let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+        let mut at = vec.Vec::<u32>.new();
+        for b in b0..b0 + m.fn_blk_n.as_slice()[f] as usize {
+            let was = o.kind.len();
+            let i0 = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in i0..i0 + m.blk_ins_n.as_slice()[b] as usize {
+                if at.len() > 0 && self.leaks(i, at.as_slice()) { o.wild = true; }
+                let op = m.ins_op.as_slice()[i];
+                if op == term.IR_T_ADDR_DOT_FIELD && self.addr(f, i) {
+                    at.push(m.ins_res.as_slice()[i]);
+                    continue;
+                }
+                let (k, g) = self.event(i, at.as_slice());
+                let kind = if k == 0 && op == term.IR_T_KW_STORE && self.whole_store(f, i) then E_WRITE else k;
+                if kind == 0 { continue; }
+                o.kind.push(kind);
+                o.to.push(g);
+            }
+            o.n.push(col.ids(o.kind.len() - was));
+        }
+        self.small(f, o);
+    }
+}
+
+fn listed(at: &[u32], k: u8, v: u32) -> bool {
+    if k != model.O_VALUE { return false; }
+    for j in 0..at.len() {
+        if at[j] == v { return true; }
+    }
+    return false;
+}
+
+impl model.BodyPass<Part> for Scan {
+    fn run(&self, lo: usize, hi: usize) -> Part {
+        let mut o = Part.{ kind: vec.Vec::<u8>.new(), to: vec.Vec::<u32>.new(), n: vec.Vec::<u32>.new(), wild: false, plain: vec.Vec::<u32>.new(), get: vec.Vec::<(u32, u32)>.new() };
+        for f in lo..hi {
+            if self.m.has_body(f) { self.body(f, &mut o); }
+        }
+        return o;
+    }
+}
+
+struct Events {
+    kind: vec.Vec<u8>,
+    to: vec.Vec<u32>,
+    at: vec.Vec<u32>,
+    n: vec.Vec<u32>,
+}
+
+struct Edges {
+    from_f: vec.Vec<u32>,
+    to_f: vec.Vec<u32>,
+    top: vec.Vec<bool>,
+}
+
+fn add(xs: &mut [u32], k: usize, by: u32) {
+    let x = xs[k];
+    xs[k] = x + by;
+}
+
+fn spread(e: &Edges, first: bool, on: &mut [bool]) {
+    let nf = on.len();
+    let mut off = col.filled(nf + 1, 0u32);
+    for k in 0..e.from_f.len() {
+        if first && !e.top.as_slice()[k] { continue; }
+        add(off.as_mut_slice(), e.from_f.as_slice()[k] as usize + 1, 1);
+    }
+    for g in 1..nf + 1 {
+        let x = off.as_slice()[g - 1];
+        add(off.as_mut_slice(), g, x);
+    }
+    let mut at = vec.Vec.from_slice(off.as_slice());
+    let mut to = col.filled(off.as_slice()[nf] as usize, 0u32);
+    for k in 0..e.from_f.len() {
+        if first && !e.top.as_slice()[k] { continue; }
+        let g = e.from_f.as_slice()[k] as usize;
+        let x = at.as_slice()[g];
+        to.as_mut_slice()[x as usize] = e.to_f.as_slice()[k];
+        at.as_mut_slice()[g] = x + 1;
+    }
+    let mut todo = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        if on[f] { todo.push(f as% u32); }
+    }
+    while todo.len() > 0 {
+        let k = todo.len() - 1;
+        let g = todo.as_slice()[k] as usize;
+        todo.truncate(k);
+        for x in off.as_slice()[g] as usize..off.as_slice()[g + 1] as usize {
+            let f = to.as_slice()[x];
+            if on[f as usize] { continue; }
+            on[f as usize] = true;
+            todo.push(f);
+        }
+    }
+}
+
+impl Sums {
+    pub fn only(site: u32) -> Sums {
+        return Sums.{ site: site, reads: vec.Vec::<bool>.new(), writes: vec.Vec::<bool>.new(), back: vec.Vec::<bool>.new(), get: vec.Vec::<bool>.new() };
+    }
+
+    pub fn build(m: &model.Module, site: u32) -> Sums {
+        let mut s = Sums.only(site);
+        let p = Place.of(m, site);
+        if p.block == NONE { return s; }
+        let cuts = m.fn_runs(m.run_count());
+        let parts = model.in_runs::<Part, Scan>(&Scan.{ m: m, p: &p, site: site }, cuts.as_slice());
+        for k in 0..parts.len() {
+            if parts.as_slice()[k].wild { return s; }
+        }
+        let nf = m.fns();
+        s.reads = col.filled(nf, false);
+        s.writes = col.filled(nf, false);
+        s.back = col.filled(nf, false);
+        s.get = col.filled(nf, false);
+        let mut plain = col.filled(nf, false);
+        let mut ev = Events.{ kind: vec.Vec::<u8>.new(), to: vec.Vec::<u32>.new(), at: col.filled(m.blk_tkind.len(), 0u32), n: col.filled(m.blk_tkind.len(), 0u32) };
+        for k in 0..parts.len() {
+            let o = &parts.as_slice()[k];
+            let mut at = ev.kind.len();
+            let mut x: usize = 0;
+            for f in cuts.as_slice()[k]..cuts.as_slice()[k + 1] {
+                if !m.has_body(f) {
+                    s.reads.as_mut_slice()[f] = true;
+                    s.writes.as_mut_slice()[f] = true;
+                    continue;
+                }
+                let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+                for b in b0..b0 + m.fn_blk_n.as_slice()[f] as usize {
+                    ev.at.as_mut_slice()[b] = col.ids(at);
+                    ev.n.as_mut_slice()[b] = o.n.as_slice()[x];
+                    at = at + o.n.as_slice()[x] as usize;
+                    x = x + 1;
+                }
+            }
+            ev.kind.extend_from_slice(o.kind.as_slice());
+            ev.to.extend_from_slice(o.to.as_slice());
+            for j in 0..o.plain.len() {
+                plain.as_mut_slice()[o.plain.as_slice()[j] as usize] = true;
+            }
+        }
+        for k in 0..parts.len() {
+            let gs = parts.as_slice()[k].get.as_slice();
+            for j in 0..gs.len() {
+                let (f, g) = gs[j];
+                s.get.as_mut_slice()[f as usize] = g == NONE || plain.as_slice()[g as usize];
+            }
+        }
+        s.down(m, &ev);
+        s.up(m, &ev);
+        return s;
+    }
+
+    fn down(&mut self, m: &model.Module, ev: &Events) {
+        let mut e = Edges.{ from_f: vec.Vec::<u32>.new(), to_f: vec.Vec::<u32>.new(), top: vec.Vec::<bool>.new() };
+        let mut met = col.filled(m.blk_tkind.len(), false);
+        let mut todo = vec.Vec::<u32>.new();
+        for f in 0..m.fns() {
+            if !m.has_body(f) { continue; }
+            let b0 = m.fn_blk_lo.as_slice()[f];
+            todo.clear();
+            todo.push(b0);
+            met.as_mut_slice()[b0 as usize] = true;
+            while todo.len() > 0 {
+                let k = todo.len() - 1;
+                let b = todo.as_slice()[k] as usize;
+                todo.truncate(k);
+                let lo = ev.at.as_slice()[b] as usize;
+                let mut set = false;
+                for x in lo..lo + ev.n.as_slice()[b] as usize {
+                    let kind = ev.kind.as_slice()[x];
+                    if kind & E_SET != 0 { set = true; }
+                    if kind & (E_SET | E_WRITE) != 0 { self.writes.as_mut_slice()[f] = true; }
+                    if kind & E_READ != 0 && !set { self.reads.as_mut_slice()[f] = true; }
+                    if kind & E_CALL == 0 { continue; }
+                    e.from_f.push(ev.to.as_slice()[x]);
+                    e.to_f.push(f as% u32);
+                    e.top.push(!set);
+                }
+                if set { continue; }
+                let t0 = m.blk_tgt_lo.as_slice()[b] as usize;
+                for t in t0..t0 + m.blk_tgt_n.as_slice()[b] as usize {
+                    let y = b0 + m.tgt_blk.as_slice()[t];
+                    if met.as_slice()[y as usize] { continue; }
+                    met.as_mut_slice()[y as usize] = true;
+                    todo.push(y);
+                }
+            }
+            for b in b0 as usize..(b0 + m.fn_blk_n.as_slice()[f]) as usize {
+                if met.as_slice()[b] { continue; }
+                let lo = ev.at.as_slice()[b] as usize;
+                for x in lo..lo + ev.n.as_slice()[b] as usize {
+                    let kind = ev.kind.as_slice()[x];
+                    if kind & (E_SET | E_WRITE) != 0 { self.writes.as_mut_slice()[f] = true; }
+                    if kind & E_CALL == 0 { continue; }
+                    e.from_f.push(ev.to.as_slice()[x]);
+                    e.to_f.push(f as% u32);
+                    e.top.push(false);
+                }
+            }
+        }
+        spread(&e, true, self.reads.as_mut_slice());
+        spread(&e, false, self.writes.as_mut_slice());
+    }
+
+    fn up(&mut self, m: &model.Module, ev: &Events) {
+        let nf = m.fns();
+        let mut calls = col.filled(nf, 0u32);
+        for x in 0..ev.kind.len() {
+            if ev.kind.as_slice()[x] & E_CALL != 0 { add(calls.as_mut_slice(), ev.to.as_slice()[x] as usize, 1); }
+        }
+        let mut seen = col.filled(nf, 0u32);
+        for x in 0..m.opnd_kind.len() {
+            if m.opnd_kind.as_slice()[x] != model.O_FUNC { continue; }
+            add(seen.as_mut_slice(), m.opnd_id.as_slice()[x] as usize, 1);
+        }
+        for f in 0..nf {
+            let fl = m.fn_flags.as_slice()[f];
+            let open = fl & (model.F_SYMBOL | model.F_KNOWN | model.F_ALTSTACK) != 0 || m.main == f as% u32;
+            if open || calls.as_slice()[f] == 0 || calls.as_slice()[f] != seen.as_slice()[f] || !m.has_body(f) { self.back.as_mut_slice()[f] = true; }
+        }
+        let mut e = Edges.{ from_f: vec.Vec::<u32>.new(), to_f: vec.Vec::<u32>.new(), top: vec.Vec::<bool>.new() };
+        let mut live = col.filled(m.blk_tkind.len(), 0u8);
+        for f in 0..nf {
+            if !m.has_body(f) { continue; }
+            let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+            let nb = m.fn_blk_n.as_slice()[f] as usize;
+            loop {
+                let mut more = false;
+                let mut b = b0 + nb;
+                while b > b0 {
+                    b = b - 1;
+                    let s = self.block_in(m, ev, b0, b, live.as_slice(), f, &mut e, false);
+                    if s != live.as_slice()[b] {
+                        live.as_mut_slice()[b] = s;
+                        more = true;
+                    }
+                }
+                if !more || nb == 1 { break; }
+            }
+            for b in b0..b0 + nb {
+                let _ = self.block_in(m, ev, b0, b, live.as_slice(), f, &mut e, true);
+            }
+        }
+        spread(&e, false, self.back.as_mut_slice());
+    }
+
+    fn block_in(&mut self, m: &model.Module, ev: &Events, b0: usize, b: usize, live: &[u8], f: usize, e: &mut Edges, put: bool) -> u8 {
+        let mut s: u8 = if m.blk_tkind.as_slice()[b] == model.TM_RET then E_WRITE else 0;
+        let t0 = m.blk_tgt_lo.as_slice()[b] as usize;
+        for t in t0..t0 + m.blk_tgt_n.as_slice()[b] as usize {
+            s = s | live[b0 + m.tgt_blk.as_slice()[t] as usize];
+        }
+        let lo = ev.at.as_slice()[b] as usize;
+        let mut x = lo + ev.n.as_slice()[b] as usize;
+        while x > lo {
+            x = x - 1;
+            let kind = ev.kind.as_slice()[x];
+            if kind & E_SET != 0 { s = 0; }
+            if kind & E_READ != 0 { s = s | E_READ; }
+            if kind & E_CALL == 0 { continue; }
+            let g = ev.to.as_slice()[x];
+            if put && s & E_READ != 0 { self.back.as_mut_slice()[g as usize] = true; }
+            if put && s & E_WRITE != 0 {
+                e.from_f.push(f as% u32);
+                e.to_f.push(g);
+            }
+            if self.reads.as_slice()[g as usize] { s = s | E_READ; }
+        }
+        return s;
+    }
+
+    pub fn on(&self) -> bool {
+        return self.reads.len() > 0;
+    }
+
+    pub fn reads(&self, f: u32) -> bool {
+        return f as usize >= self.reads.len() || self.reads.as_slice()[f as usize];
+    }
+
+    pub fn writes(&self, f: u32) -> bool {
+        return f as usize >= self.writes.len() || self.writes.as_slice()[f as usize];
+    }
+
+    pub fn read_after(&self, f: u32) -> bool {
+        return f as usize >= self.back.len() || self.back.as_slice()[f as usize];
+    }
+
+    pub fn is_get(&self, f: u32) -> bool {
+        return (f as usize) < self.get.len() && self.get.as_slice()[f as usize];
+    }
+}
+
+pub struct Walk {
+    pub kind: vec.Vec<u8>,
+    pub row: vec.Vec<u32>,
+    pub pos: vec.Vec<u32>,
+    pub after: vec.Vec<u8>,
+    pub lo: vec.Vec<u32>,
+    pub n: vec.Vec<u32>,
+    pub num: vec.Vec<u32>,
+    pub order: vec.Vec<u32>,
+    pub val: vec.Vec<u32>,
+    pub out: vec.Vec<u32>,
+    pub live: vec.Vec<u8>,
+    pub late: vec.Vec<bool>,
+    pub late_in: vec.Vec<bool>,
+    pub own: vec.Vec<u32>,
+    pub first: vec.Vec<u32>,
+    pub last: vec.Vec<u32>,
+    pub next: vec.Vec<u32>,
+    pub new_pos: vec.Vec<u32>,
+    pub new_row: vec.Vec<u32>,
+    pub mark: vec.Vec<u8>,
+    pub todo: vec.Vec<u32>,
+    pub steps: u64,
+}
+
+impl Walk {
+    pub fn count(&mut self, n: usize) {
+        self.steps = self.steps + n as u64;
+    }
+
+    pub fn new() -> Walk {
+        return Walk.{
+            kind: vec.Vec::<u8>.new(),
+            row: vec.Vec::<u32>.new(),
+            pos: vec.Vec::<u32>.new(),
+            after: vec.Vec::<u8>.new(),
+            lo: vec.Vec::<u32>.new(),
+            n: vec.Vec::<u32>.new(),
+            num: vec.Vec::<u32>.new(),
+            order: vec.Vec::<u32>.new(),
+            val: vec.Vec::<u32>.new(),
+            out: vec.Vec::<u32>.new(),
+            live: vec.Vec::<u8>.new(),
+            late: vec.Vec::<bool>.new(),
+            late_in: vec.Vec::<bool>.new(),
+            own: vec.Vec::<u32>.new(),
+            first: vec.Vec::<u32>.new(),
+            last: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
+            new_pos: vec.Vec::<u32>.new(),
+            new_row: vec.Vec::<u32>.new(),
+            mark: vec.Vec::<u8>.new(),
+            todo: vec.Vec::<u32>.new(),
+            steps: 0,
+        };
+    }
+}

@@ -1,16 +1,21 @@
 import clean;
 import expand;
+import sitesum;
 import wides;
 import ir.generated.ir_text_terminals as term;
 import ir.model;
 import prims.col;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
 
 pub struct Sites {
     pub site: u32,
+    pub sums: sitesum.Sums,
+    pub place: sitesum.Place,
+    still: vec.Vec<bool>,
     op: vec.Vec<u16>,
     intr: vec.Vec<u32>,
     ty: vec.Vec<u32>,
@@ -24,12 +29,16 @@ pub struct Sites {
     nv: u32,
 }
 
-pub fn none() -> Sites {
-    return Sites.{ site: NONE, op: vec.Vec::<u16>.new(), intr: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), val: vec.Vec::<u32>.new(), at: vec.Vec::<u32>.new(), ok: vec.Vec::<u8>.new(), oi: vec.Vec::<u32>.new(), row: vec.Vec::<u32>.new(), ck: vec.Vec::<u8>.new(), cb: vec.Vec::<u64>.new(), nv: 0 };
+fn none(sums: sitesum.Sums) -> Sites {
+    return Sites.{ site: NONE, sums: sums, place: sitesum.Place.none(), still: vec.Vec::<bool>.new(), op: vec.Vec::<u16>.new(), intr: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), val: vec.Vec::<u32>.new(), at: vec.Vec::<u32>.new(), ok: vec.Vec::<u8>.new(), oi: vec.Vec::<u32>.new(), row: vec.Vec::<u32>.new(), ck: vec.Vec::<u8>.new(), cb: vec.Vec::<u64>.new(), nv: 0 };
 }
 
-pub fn build(m: &mut model.Module, p: &expand.Plan, cl: &clean.Classes) -> Sites {
-    let mut s = none();
+pub fn build(m: &mut model.Module, p: &expand.Plan, cl: &clean.Classes, sums: sitesum.Sums) -> Sites {
+    let mut s = none(sums);
+    for i in 0..m.intr.rows() {
+        let name = m.intr.row(i);
+        s.still.push(name.eq(mem.str_bytes("static_addr")) || name.eq(mem.str_bytes("thread_block")));
+    }
     if p.site == NONE { return s; }
     let f = p.site as usize;
     let ix = wides.index(&m.wide);
@@ -39,6 +48,7 @@ pub fn build(m: &mut model.Module, p: &expand.Plan, cl: &clean.Classes) -> Sites
     if o.blk_tkind.len() != 1 || o.blk_tkind.as_slice()[0] != model.TM_RET { return s; }
     s.site = p.site;
     s.take(o);
+    if s.sums.on() { s.place = sitesum.Place.of(&*m, p.site); }
     return s;
 }
 
@@ -58,12 +68,18 @@ impl Sites {
         self.at.push(col.ids(o.opnd_kind.len()));
     }
 
-    pub fn reads_site(&self, _f: u32) -> bool {
-        return true;
+    pub fn reads_site(&self, f: u32) -> bool {
+        return self.sums.reads(f);
     }
 
-    pub fn writes_site(&self, _f: u32) -> bool {
-        return true;
+    pub fn writes_site(&self, f: u32) -> bool {
+        return self.sums.writes(f);
+    }
+
+    pub fn is_still(&self, b: &clean.Body, i: usize) -> bool {
+        if b.i_op.as_slice()[i] != term.IR_T_INTR { return false; }
+        let r = b.i_intr.as_slice()[i] as usize;
+        return r < self.still.len() && self.still.as_slice()[r];
     }
 
     pub fn is_site(&self, b: &clean.Body, i: usize) -> bool {

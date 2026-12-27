@@ -89,7 +89,10 @@ impl<T: clean.BodyPhase<phase.Work> + view> Phases<T> {
             let _ = self.values(b, m, f, w, s, true);
             changed = true;
         }
-        if self.cx.lim.site > 0 && s.site && site.run(b, &self.cx, f, w, false) { changed = true; }
+        if self.cx.lim.site > 0 && s.site && site.run(b, &self.cx, f, w, false) {
+            if w.folds { self.tidy(b, m); }
+            changed = true;
+        }
         return self.extra.run(b, m, f, w) || changed;
     }
 }

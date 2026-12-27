@@ -5,6 +5,7 @@ import mem as phase_mem;
 import memfacts;
 import phase;
 import sites;
+import sitesum;
 import summary;
 import test_big;
 import test_memfacts;
@@ -208,7 +209,7 @@ fn measured(text: &[u8]) -> (u64, u32, usize) {
     let sum = summary.build(&ld.m);
     let cl = clean.classes(&ld.m);
     let p = expand.Plan.none();
-    let at = sites.build(&mut ld.m, &p, &cl);
+    let at = sites.build(&mut ld.m, &p, &cl, sitesum.Sums.only(NONE));
     let ix = wides.index(&ld.m.wide);
     let ty = memfacts.types(&ld.m);
     let lim = decide.Limits.table();
