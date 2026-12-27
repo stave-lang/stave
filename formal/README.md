@@ -58,6 +58,8 @@ code owes:
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
 | `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
+| `SrcOps` | compares the checked operations of the source with those of the first IR text: a table from the front end's dumps, a checker, and what it means for a run; exe `srcops` |
+| `StaveOwn` | a fragment with owned values: syntax, executable semantics, a theorem that a run which ends normally drops each value with an `impl Drop` exactly once, a generator, printer and shrinker of random programs whose drops print; exe `ownoracle` (`gen`, `shrink`, `selftest`, `power`) |
 | `Extracted`, `Specs`, `Proofs` | 22 extracted `std` and `compiler/ir` functions under `Ir.Code.staveStdIr` (`ircode --module staveStdIr`), their specifications, and 45 Lean 4 specification and `Gives` theorems checked by `scripts/extracted/check.sh` |
 | `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
 | `X64Leaf` | the same for x86-64 leaf functions against `Ir` and `X64`; exe `x64leaf` |
@@ -362,6 +364,49 @@ these functions are parts.
 `Extract` takes the functions out of the compiler's text and `Wf.check` has to accept what it takes.
 `scripts/ircode/verdicts.py` compares all of `check_func` with `Checked.checkFunc` by running both.
 
+### Checked operations of the source (`SrcOps`)
+
+`srcops check TREE MAIN DUMPDIR` reads the dumps `tokens`, `ast`, `types`, `items`, `strings`, `sigs`, `names` and `lir` of one
+compile and the source files. For each function of the text it makes a table from the source: `+ - * / % << >>`, unary `-` and
+their compound forms, the int methods that trap, each index, each sub-slice, and vector `load` and `store`, each with its place
+and, for arithmetic, the type of the operands in this instance. It accepts a function when each row has its instruction at that
+place, with that type, as often as the source tests there, and no other instruction traps with overflow, division by zero or bounds.
+
+- `none_missing`, `enough`: each row of an accepted function has its instruction, and as many as rows are alike.
+- `trap_kept`, `index_kept`: a run that stands at the instruction of a row, with operands on which the operation of `StaveCore` (or the index
+  test) traps, ends with that trap at that place and has no other step. `arith_step` also gives the result when it does not trap.
+- `none_extra`: a run that ends with one of these traps in an accepted function ends at a row, at a vector instruction, or at a
+  `get` or `set` with a constant index.
+- `Small.swapped_accepted` shows what is not seen.
+
+It does not say that the program reaches the instruction when the source reaches the operation, that the operands are the
+right ones, or anything about comparisons, stores, operators without a check, the length of a sub-slice, returned values and drops. The table
+(`Dump.lean`), the parser and the types of the front end are trusted; the table has to be read by a person. Not decided: tests between
+constants, which the compiler leaves out, and methods whose receiver has no type in the dumps. A function is refused with a reason when part of
+it was removed: an arm of a constant `if`, or the code after an index past a constant end.
+
+`python3 scripts/srcops/check.py STAVE SRCOPS TREE` does it for `tests/conformance/std` and 100 programs of `run` and prints the refusals by reason,
+`--plant N` plants every n-th fault instead. `scripts/srcops/planted.py STAVE SRCOPS TREE` plants 25 faults in the text of
+`gate/source/planted.stv` and wants each refused at its place; the job `formal` runs it. `check.py --gate gate/source` reads the programs of
+`roots.txt` and reports what differs from `refused.txt`; `--write` makes that list again. The job `proof-gate` runs it and it blocks nothing.
+
+### Programs with owned values (`StaveOwn`)
+
+Structs, enums, `Option`, arrays and references, where some types have an `impl Drop` that prints the kind and the number of the value.
+`run fuel P` gives the lines a program prints and how it ends: normally, or by a trap with its kind and line. The rules of the drops are
+those of `LANG.md` and `contracts/lang-details.md` and not what the compiler does.
+
+Here a value is one whose own type has an `impl Drop`; one that only holds such parts is not counted, its parts are.
+
+- `once_of_exit`, `dropped_perm`: a run that ends normally drops each value it made exactly once.
+- `dropped_nodup`, `dropped_made`: any run, also one that traps, drops no value twice and only values it made.
+- `Small.lean`: 35 cases of the text, evaluated by the kernel.
+
+The theorems hold for every program and are about the model. They say nothing about the order of the drops or when they happen, and nothing about
+a run that is `stuck` (the program has no meaning here) or out of fuel. The comparison with the compiler tests the order. Locals are dropped in
+reverse order of declaration, then the parameters in the same way: a parameter is a local of the callee (`contracts/borrow-model.md`, M13 and M15).
+The model takes each name of a pattern as a declaration of its own.
+
 ### A checked program (`IrGate`)
 
 The compiler prints a program as text after each step: lowered, checks removed, calls expanded,
@@ -536,6 +581,37 @@ and compares exit code, output and trap site with the model; it fails on any dif
 when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 
 ```
+lake exe ownoracle gen --seed S --n N --out DIR
+python3 scripts/oracle/own.py check STAVE STD_DIR DIR
+python3 scripts/oracle/own.py search STAVE STD_DIR .lake/build/bin/ownoracle --seed S --n N --out DIR
+python3 scripts/oracle/own_planted.py STAVE STD_DIR DIR
+```
+
+do the same for programs with owned values, and compare each printed line: the drops with kind and number, and values of integers and `bool`, among them
+negative ones and those of 2^31 and more. `search` makes the programs, deletes what passes and shrinks what differs or is refused; `shrink --index I`
+does it for one program. The small program can show another difference than the one it came from. A difference is a wrong model, a wrong program
+or a wrong compiler: the text of the language decides. The job `formal` runs `ownoracle selftest` and `search` for the seeds 1, 2 and 3 with 50 programs each,
+and one refused program fails it: a change of the language that refuses a form has to change `StaveOwn/Gen.lean` too.
+`own_planted.py` plants 13 kinds of faults in the first IR text (a drop left out, done twice, too early or in another order, a
+swapped branch, a lost store, ..), builds it with `stave ir build` and says which of them the output shows and why not the others.
+`ownoracle selftest` fails when a form of the fragment is in fewer than 2 % of the programs, `ownoracle power` plants changes in the source and asks only the model.
+
+Two forms are left out unless a switch asks for them:
+
+- `--cond-temps`: temporaries with a drop in the condition of a value `if`. The compiler drops them at the end of the whole statement, the model
+  before the branch runs, and the text can be read both ways.
+- `--lost-proofs`: programs in which the optimizer can lose the proof of a bounds check it removed. A release build then ends with exit 3 and
+  `bounds audit: .. Elem access without a bounds check or proof`. The check was removed because of a test such as `i < n` or an unsigned `x % n`, and then
+  a call was expanded with a constant 0 for `n` (a number, or the length of an empty slice). Without the switch no unsigned `%` has a divisor
+  that constants can make 0, no unsigned number is tested with `< 0` or `>= 0`, and no sub-slice is empty by constants alone. That does not cover the
+  whole class: a number that becomes 0 only when a call is expanded, tested against a length, can still meet it.
+
+What the programs never hold: integers other than `u32`, `i64` and `usize`, floats, `Vec`, tuples, closures, methods, `?`, threads, views, `rec fn`, `match` as a value, guards, or-patterns, `else if`, `c.select`,
+`[e; n]`, `for` over `&a`, arrays of length 0, a name declared twice, the fields of a literal or pattern in another order than declared, a struct pattern
+for a struct without fields (the grammar has none), and two live `&mut` to different fields of one value except in `mem.swap` or as names of one pattern.
+A program that traps before its 15th line of output is replaced by another one, at most four times.
+
+```
 lake exe irtext check TEXT..
 lake exe irtext plant STEP TEXT..
 lake exe irrun [--types] [--held] [--aimed] TEXT
@@ -602,6 +678,7 @@ It reads these files in `formal/gate`:
 | `least.txt` | how many programs, and how many chains for a target, a run finds at least; the third column is for a run without `--all`. Far below today's numbers, so it need not follow them |
 | `printed/` | texts that the compiler's printer has to give back as they are, beside those in `tests/ir/print_golden` that its loader takes. No program reaches a constant of type `bf16`, so one stands here |
 | `planted-runs/` | texts that `irrun` runs, with something in them that a watch must report, and a text for the small stage with an assumption |
+| `source/` | for `SrcOps`: the program of the selftest, the programs of the report with the least it has to find, and the known refusals |
 | `runs.txt` | the programs that also run by the meaning of the IR and as built files |
 | `targets.txt` | program, target, and `tenth` or `all` where not every run takes it. `*` is every program that has no line of its own; `none` is a program without a text |
 | `removable.txt` | golden texts that a checker could replace. State `copy`: the text beside it has the same lines; `scripts/irproof/copies.py` shows it and that the compiler makes that text with the other first line. `waits`: every function is accepted and every fault that shows is refused. `alone`: no text of the step before is there, so it also guards lowering. `choice`: it guards where something is put, which no checker sees. `refused`: a function in it is refused. `scripts/irproof/candidates.py --write` measures the numbers and the refusals again; the other states are a judgement |
@@ -692,7 +769,8 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
 - The audit of the removed bounds checks (`compiler/ir/src/baudit.stv`). The checkers compare texts; that a text has no access
   without a proof is what the audit says, and only its own tests and `stage1-irmut.sh` test it.
 - What a `requires` clause, lowering, drops, or a decision about which calls to expand should be: the first text is taken as the meaning of the program,
-  and each right text is accepted, also a slow one.
+  and each right text is accepted, also a slow one. `SrcOps` checks one part of lowering, the checked operations. Random programs
+  with owned values (`StaveOwn`) test the drops, and only for the forms of that fragment.
 - The compiler itself: front end, lowering, optimizer, backends, the machine. `IrGate` checks what the
   optimizer made of a program, `IrCode` has theorems about nineteen functions of one file.
 - Stack overflow: a compiled program may trap `StackOverflow` at any call; the model has no

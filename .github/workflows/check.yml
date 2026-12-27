@@ -259,6 +259,9 @@ jobs:
       - name: Oracle selftest
         working-directory: formal
         run: lake exe oracle selftest
+      - name: Owned values selftest
+        working-directory: formal
+        run: lake exe ownoracle selftest
       - name: A64 selftest
         working-directory: formal
         run: sh scripts/a64/check.sh
@@ -308,6 +311,9 @@ jobs:
             "$STAVE" \
             "$STAVE_STD_DIR" \
             "$GITHUB_WORKSPACE/formal/Extracted/StaveStdIr.lean"
+      - name: SrcOps planted selftest
+        if: needs.seed.result == 'success'
+        run: timeout 60 python3 formal/scripts/srcops/planted.py target/seed-bin/B formal/.lake/build/bin/srcops .
       - name: Check syntax samples
         if: needs.seed.result == 'success'
         working-directory: formal
@@ -332,6 +338,17 @@ jobs:
               echo "oracle gen failed for seed $seed" >&2
               fail=1
             fi
+          done
+          exit "$fail"
+      - name: Check programs with owned values
+        if: needs.seed.result == 'success'
+        working-directory: formal
+        run: |
+          fail=0
+          for seed in 1 2 3; do
+            echo "=== owned values seed $seed ==="
+            python3 scripts/oracle/own.py search "$GITHUB_WORKSPACE/target/seed-bin/B" "$GITHUB_WORKSPACE" .lake/build/bin/ownoracle \
+              --seed "$seed" --n 50 --jobs "$(nproc)" --shrink 2 --out target/oracle/own || fail=1
           done
           exit "$fail"
   proof-gate:
@@ -387,6 +404,20 @@ jobs:
           name: stage1-bin
           path: target/seed-bin
       - run: chmod +x target/seed-bin/B
+      - name: Checked operations of the source, reports only
+        if: strategy.job-index == 0
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          (cd formal && lake build srcops)
+          rc=0
+          python3 formal/scripts/srcops/check.py target/seed-bin/B formal/.lake/build/bin/srcops . --gate formal/gate/source > target/srcops.md || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < target/srcops.md
+          if grep -q '^### New refusals' target/srcops.md; then
+            echo "::warning title=srcops::an operation of the source and its check in the first IR text differ in a new place: see the job summary"
+          fi
+          [ "$rc" = 0 ] || echo "::warning title=srcops::the report is not whole, exit $rc: see the job summary"
+          exit "$rc"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
       - run: sh tools/ci-step/proof-gate.sh ${{ github.event_name == 'push' && '--all' || '' }} ${{ matrix.shard }}
         env:
