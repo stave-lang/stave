@@ -53,6 +53,7 @@ structure State where
   nzcv : Nzcv
   mem : BitVec 64 → Option (BitVec 8)
   sysregs : SysReg → BitVec 64
+  vregs : Fin 32 → BitVec 128 := fun _ => 0#128
 
 namespace State
 

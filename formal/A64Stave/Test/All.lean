@@ -1,0 +1,11 @@
+import A64Stave.Test.Straight
+import A64Stave.Test.Branch
+import A64Stave.Test.Loop
+import A64Stave.Test.Call
+import A64Stave.Test.Frame
+import A64Stave.Test.Endless
+import A64Stave.Test.Fixed
+import A64Stave.Test.Forms
+import A64Stave.Test.Sign
+import A64Stave.Test.RefineCorpus
+import A64Stave.Test.RefineOwn

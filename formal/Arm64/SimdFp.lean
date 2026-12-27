@@ -711,6 +711,20 @@ def fpToIntTrunc (p : FpPrec) (bits : BitVec 64) (intBits : Nat) (signed : Bool)
         (BitVec.ofInt 64 valInt &&& mask, { ixc := fracNonZero })
   (res, FpExceptions.or exIn ex)
 
+def fpExpandImm (p : FpPrec) (imm8 : BitVec 8) : BitVec 64 :=
+  let sign := if imm8.getLsbD 7 then 1 else 0
+  let low := (imm8.toNat >>> 4) &&& 3
+  let run := if imm8.getLsbD 6 then (1 <<< (p.expBits - 3)) - 1 else 0
+  let top := if imm8.getLsbD 6 then 0 else 1
+  let exp := (top <<< (p.expBits - 1)) ||| (run <<< 2) ||| low
+  let frac := (imm8.toNat &&& 15) <<< (p.fracBits - 4)
+  BitVec.ofNat 64 ((sign <<< (p.widthBits - 1)) ||| (exp <<< p.fracBits) ||| frac)
+
+def fpNmul (p : FpPrec) (dn : Bool) (a b : BitVec 64)
+    (rmode : BitVec 2 := 0#2) (fz : Bool := false) : BitVec 64 × FpExceptions :=
+  let (res, ex) := fpMul p dn a b rmode fz
+  (fpNeg p res, ex)
+
 def readFpScalar (s : ArchState) (p : FpPrec) (idx : VecIdx) : BitVec 64 :=
   BitVec.extractLsb' 0 64 (readVreg s idx) &&& p.widthMask
 
@@ -1411,10 +1425,12 @@ inductive SimdFpInst where
   | fneg (p : FpPrec) (rd rn : VecIdx)
   | fmovReg (p : FpPrec) (rd rn : VecIdx)
   | fmovGpr (kind : FmovGprKind) (rd rn : BitVec 5)
+  | fmovImm (p : FpPrec) (rd : VecIdx) (imm8 : BitVec 8)
   | fadd (p : FpPrec) (rd rn rm : VecIdx)
   | fsub (p : FpPrec) (rd rn rm : VecIdx)
   | fmul (p : FpPrec) (rd rn rm : VecIdx)
   | fdiv (p : FpPrec) (rd rn rm : VecIdx)
+  | fnmul (p : FpPrec) (rd rn rm : VecIdx)
   | fmadd (p : FpPrec) (rd rn rm ra : VecIdx)
   | scvtf (is64 : Bool) (p : FpPrec) (rd : VecIdx) (rn : GprIdx)
   | ucvtf (is64 : Bool) (p : FpPrec) (rd : VecIdx) (rn : GprIdx)
@@ -1590,6 +1606,10 @@ def encodeSimdFp : SimdFpInst → Option (BitVec 32)
     some (0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ rm ++ 0x02#6 ++ rn ++ rd)
   | .fdiv p rd rn rm =>
     some (0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ rm ++ 0x06#6 ++ rn ++ rd)
+  | .fnmul p rd rn rm =>
+    some (0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ rm ++ 0x22#6 ++ rn ++ rd)
+  | .fmovImm p rd imm8 =>
+    some (0#3 ++ 0x1e#5 ++ p.ftypeBits ++ 1#1 ++ imm8 ++ 4#3 ++ 0#5 ++ rd)
   | .fmadd p rd rn rm ra =>
     some (0#3 ++ 0x1f#5 ++ p.ftypeBits ++ 0#1 ++ rm ++ 0#1 ++ ra ++ rn ++ rd)
   | .scvtf is64 p rd rn =>
@@ -1821,6 +1841,9 @@ def decodeSimdFp (w : BitVec 32) : Option SimdFpInst :=
           | true, .f16 => some (.fmovGpr .hFromX rd rn)
           | _, _ => none
         | _, _ => none
+      else if bits15_10 == 0x22 then some (.fnmul p rd rn rm)
+      else if BitVec.extractLsb' 10 3 w == 4#3 && rn == 0#5 then
+        some (.fmovImm p rd (BitVec.extractLsb' 13 8 w))
       else none
   else if top8 == 0x9e && w.getLsbD 21 && bits15_10 == 0x00 then
     let rmode := BitVec.extractLsb' 19 2 w
@@ -2049,6 +2072,11 @@ def execSimdFp (inst : SimdFpInst) (s : ArchState) : Except Fault ArchState :=
       | .fdiv p rd rn rm =>
         let (res, ex) := fpDiv p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
+      | .fnmul p rd rn rm =>
+        let (res, ex) := fpNmul p dn (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
+        { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
+      | .fmovImm p rd imm8 =>
+        writeFpScalar s p rd (fpExpandImm p imm8)
       | .fmadd p rd rn rm ra =>
         let (res, ex) := fpMadd p dn (readFpScalar s p ra) (readFpScalar s p rn) (readFpScalar s p rm) rmode (fpcrFz s p)
         { writeFpScalar s p rd res with fpsr := mergeFpsr s.fpsr ex }
@@ -2552,6 +2580,10 @@ theorem decode_encode_fp_arith_samples :
       some (.fmul .f16 0#5 1#5 2#5) ∧
     (encodeSimdFp (.fdiv .f32 0#5 1#5 2#5)).bind decodeSimdFp =
       some (.fdiv .f32 0#5 1#5 2#5) ∧
+    (encodeSimdFp (.fnmul .f64 0#5 1#5 2#5)).bind decodeSimdFp =
+      some (.fnmul .f64 0#5 1#5 2#5) ∧
+    (encodeSimdFp (.fmovImm .f32 0#5 0x70#8)).bind decodeSimdFp =
+      some (.fmovImm .f32 0#5 0x70#8) ∧
     (encodeSimdFp (.fmadd .f64 0#5 1#5 2#5 3#5)).bind decodeSimdFp =
       some (.fmadd .f64 0#5 1#5 2#5 3#5) := by
   decide

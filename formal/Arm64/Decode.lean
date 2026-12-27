@@ -241,6 +241,8 @@ def simdFpName : SimdFpInst → String
   | .fsub _ _ _ _ => "fsub"
   | .fmul _ _ _ _ => "fmul"
   | .fdiv _ _ _ _ => "fdiv"
+  | .fnmul _ _ _ _ => "fnmul"
+  | .fmovImm _ _ _ => "fmov_imm"
   | .fmadd _ _ _ _ _ => "fmadd"
   | .fabs _ _ _ => "fabs"
   | .fneg _ _ _ => "fneg"

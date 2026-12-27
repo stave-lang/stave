@@ -1,0 +1,93 @@
+pub extern "C" fn digit_sum(n: u32) -> u32 {
+    let mut left = n;
+    let mut sum = 0u32;
+    while left != 0 {
+        sum = sum +% left % 10;
+        left = left / 10;
+    }
+    return sum;
+}
+
+pub extern "C" fn collatz(start: u64) -> u32 {
+    let mut x = start;
+    let mut steps = 0u32;
+    while x != 1 {
+        if x & 1 == 1 {
+            x = 3 *% x +% 1;
+        } else {
+            x = x / 2;
+        }
+        steps = steps +% 1;
+    }
+    return steps;
+}
+
+pub fn mix(a: u32, b: u32) -> u32 {
+    return (a ^ b / 128) *% 2654435761;
+}
+
+pub extern "C" fn pair(a: u32, b: u32) -> u64 {
+    return (mix(a, b) as u64) << 32 | mix(b, a) as u64;
+}
+
+pub extern "C" fn gap(a: i32, b: i32) -> u32 {
+    if a > b {
+        return (a -% b) as% u32;
+    }
+    return (b -% a) as% u32;
+}
+
+pub extern "C" fn scale(x: u64) -> u64 {
+    return x *% 45 / 7;
+}
+
+pub extern "C" fn quot(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0;
+    }
+    if b == -1 {
+        return 0 -% a;
+    }
+    return a / b;
+}
+
+pub extern "C" fn left(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0;
+    }
+    if b == -1 {
+        return 0;
+    }
+    return a % b;
+}
+
+pub extern "C" fn line(a: i64) -> i64 {
+    if a < -1000 {
+        return 0;
+    }
+    if a > 1000 {
+        return 0;
+    }
+    return a * 3 - 7;
+}
+
+pub extern "C" fn gcd(first: u32, second: u32) -> u32 {
+    let mut a = first;
+    let mut b = second;
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+pub extern "C" fn size(a: i32) -> i32 {
+    if a == -2147483648 {
+        return 2147483647;
+    }
+    if a < 0 {
+        return -a;
+    }
+    return a;
+}
