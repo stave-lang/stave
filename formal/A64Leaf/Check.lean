@@ -221,7 +221,15 @@ def lookupFrameLoad (fm : FrameMode) (spVarId fpVarId : Nat)
             else none
     go writes
 
-def symFrameAddrCheck (fm : FrameMode) (spVarId fpVarId : Nat)
+def atOrAboveSp (fm : FrameMode) (spVarId fpVarId : Nat) (sp addr : SymExpr) : Bool :=
+  match fm with
+  | .frameless => false
+  | .leafFrame locals =>
+    match frameAddrRel fm spVarId fpVarId sp, frameAddrRel fm spVarId fpVarId addr with
+    | some d, some rel => decide (-((16 + locals : Nat) : Int) ≤ d) && decide (d ≤ rel)
+    | _, _ => false
+
+def symFrameSpace (fm : FrameMode) (spVarId fpVarId : Nat)
     (pc : BitVec 64) (ss : SymState) (base : A64.Reg) (addr : SymExpr) (nbytes : Nat)
     : Except Refusal SymSpace :=
   if base == A64.Reg.sp then
@@ -243,6 +251,16 @@ def symFrameAddrCheck (fm : FrameMode) (spVarId fpVarId : Nat)
       match classifyAddr fm spVarId fpVarId addr nbytes with
       | some sp => .ok sp
       | none => .error (.badSp pc "frame access outside locals")
+
+def symFrameAddrCheck (fm : FrameMode) (spVarId fpVarId : Nat)
+    (pc : BitVec 64) (ss : SymState) (base : A64.Reg) (addr : SymExpr) (nbytes : Nat)
+    : Except Refusal SymSpace :=
+  match symFrameSpace fm spVarId fpVarId pc ss base addr nbytes with
+  | .error e => .error e
+  | .ok .irMem => .ok .irMem
+  | .ok .frame =>
+    if atOrAboveSp fm spVarId fpVarId ss.sp addr then .ok .frame
+    else .error (.badSp pc "frame access below sp")
 
 inductive SymA64Step where
   | next (s : SymState)
@@ -523,7 +541,7 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
             let nextId := match sp with | .irMem => s1.memId + 1 | .frame => s1.memId
             .ok (.next { s1 with memId := nextId, writes := w :: s1.writes }.advance)
     | .ldp wd rt1 rt2 addr =>
-      if rt1 == rt2 && rt1 != A64.Reg.zr then .error (.unmodeledA64 ss.pc)
+      if rt1 == rt2 then .error (.unmodeledA64 ss.pc)
       else
         match fm, wd, rt1, rt2, addr with
         | .leafFrame _, .x, 29#5, 30#5, .postIdx 31#5 imm7 =>
@@ -568,6 +586,8 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
         match symFrameAddrCheck fm spVarId fpVarId ss.pc ss base eff mw.bytes,
               symFrameAddrCheck fm spVarId fpVarId ss.pc ss base (symAddrOffset eff off2) mw.bytes with
         | .ok sp1, .ok sp2 =>
+          if sp1 != sp2 then .error (.memAliasUnknown 0 ss.pc)
+          else
           let v1 := ss.readGpr rt1 wd
           let v2 := ss.readGpr rt2 wd
           let s1 := symApplyWb ss wb
@@ -803,11 +823,34 @@ def runPrologueSpills (c : Code) (fm : FrameMode) (spVarId fpVarId : Nat)
       | .error e => .error e
       | _ => .error (.badPrologue ss.pc "control flow in prologue")
 
+def hasDupVid : List Ir.Vid → Bool
+  | [] => false
+  | v :: vs => vs.contains v || hasDupVid vs
+
+def scalarByteWidth (T : Ir.Types) (ty : Ir.Ty) : Option Nat :=
+  match T.key ty with
+  | .int _ bw => some (bw.bits / 8)
+  | .bool => some 1
+  | .char => some 4
+  | .ref _ u | .ptr _ u => if !T.wide u then some 8 else none
+  | _ => none
+
+def loadsSized (T : Ir.Types) (blocks : Array Ir.Block) : Bool :=
+  blocks.toList.all fun b => b.insts.toList.all fun i =>
+    i.op != .load || scalarByteWidth T (i.ty.getD 0) == some (T.lay (i.ty.getD 0)).size
+
 def checkLeafBodyOps (M : Ir.Module) (blocks : Array Ir.Block) : Except Refusal Unit := do
+  if !loadsSized M.tab.types blocks then
+    .error (.unsupportedAbi "a load of a type whose size is not its register size")
   for bi in [0:blocks.size] do
     let b ← match blocks[bi]? with
       | some blk => .ok blk
       | none => .error (.badBlockHint bi "block index out of range")
+    if hasDupVid (b.params.map Prod.fst) then
+      .error (.badBlockHint bi "duplicate param vid")
+    for (_, ty) in b.params do
+      if !isScalarTy M.tab.types ty then
+        .error (.unsupportedIrType ty)
     for pi in [0:b.insts.size] do
       let inst ← match b.insts[pi]? with
         | some i => .ok i
@@ -825,12 +868,82 @@ def checkLeafBodyOps (M : Ir.Module) (blocks : Array Ir.Block) : Except Refusal 
         if !isScalarTy M.tab.types t then
           .error (.unsupportedIrType t)
       | none => pure ()
+      for tyOpt in inst.tys do
+        match tyOpt with
+        | some t =>
+          if (M.tab.types.key t).opaque then
+            .error (.unsupportedIrType t)
+        | none => pure ()
     match b.term with
     | .br _ | .cbr _ _ _ | .switch _ _ _ | .ret _ | .unreachable => pure ()
 
-def irOpndSym (_M : Ir.Module) (env : List (Ir.Vid × SymExpr)) : Ir.Opnd → Option SymExpr
-  | .val v => (env.find? (fun p => p.1 == v)).map Prod.snd
-  | .int z _ => some (.const (BitVec.ofInt 64 z))
+inductive IrSymArg where
+  | typed (ty : Ir.Ty) (e : SymExpr)
+  | lit (z : Int) (e : SymExpr)
+  deriving DecidableEq, Repr
+
+def IrSymArg.expr : IrSymArg → SymExpr
+  | .typed _ e => e
+  | .lit _ e => e
+
+def intLitFitsKey (k : Ir.Key) (z : Int) : Bool :=
+  match k with
+  | .int s bw => (Ir.IT.mk s bw.bits).fits z
+  | .char => decide (0 ≤ z) && decide (z < 2 ^ 32)
+  | _ => false
+
+def keyIsNarrowPtr (T : Ir.Types) : Ir.Key → Bool
+  | .ref _ u | .ptr _ u => !T.wide u
+  | _ => false
+
+def keyEq (T : Ir.Types) (a b : Ir.Key) : Bool :=
+  match a, b with
+  | .int s1 bw1, .int s2 bw2 => s1 == s2 && bw1.bits == bw2.bits
+  | .bool, .bool => true
+  | .char, .char => true
+  | .ref _ u1, .ref _ u2 => !T.wide u1 && !T.wide u2
+  | .ptr _ u1, .ptr _ u2 => !T.wide u1 && !T.wide u2
+  | _, _ => false
+
+def argMatchesTy (T : Ir.Types) (want : Ir.Ty) : IrSymArg → Bool
+  | .typed ty _ => keyEq T (T.key ty) (T.key want)
+  | .lit z _ => intLitFitsKey (T.key want) z
+
+def argIsIntOrLit64 (T : Ir.Types) : IrSymArg → Bool
+  | .typed ty _ =>
+    match T.key ty with
+    | .int _ _ | .bool | .char => true
+    | _ => false
+  | .lit z _ => decide (-(2 ^ 63 : Int) ≤ z) && decide (z < 2 ^ 64)
+
+def argIsScalarOrLit64 (T : Ir.Types) : IrSymArg → Bool
+  | .typed ty _ => isScalarTy T ty
+  | .lit z _ => decide (-(2 ^ 63 : Int) ≤ z) && decide (z < 2 ^ 64)
+
+def argIsNarrowPtr (T : Ir.Types) : IrSymArg → Option Ir.Ty
+  | .typed ty _ => if keyIsNarrowPtr T (T.key ty) then some ty else none
+  | .lit _ _ => none
+
+def irOpndSym (M : Ir.Module) (env : List (Ir.Vid × Ir.Ty × SymExpr)) : Ir.Opnd → Option IrSymArg
+  | .val v => (env.find? (fun p => p.1 == v)).map (fun p => .typed p.2.1 p.2.2)
+  | .int z (some ty) =>
+    match M.tab.types.key ty with
+    | .int s bw =>
+      if (Ir.IT.mk s bw.bits).fits z then some (.typed ty (.const (BitVec.ofInt 64 z)))
+      else none
+    | .bool =>
+      some (.typed ty (.const (if z != 0 then 1#64 else 0#64)))
+    | .char =>
+      if decide (0 ≤ z) && decide (z < 2 ^ 32) then some (.typed ty (.const (BitVec.ofInt 64 z)))
+      else none
+    | .ref _ u | .ptr _ u =>
+      if !M.tab.types.wide u then some (.typed ty (.const (BitVec.ofInt 64 z)))
+      else none
+    | _ => none
+  | .int z none =>
+    if decide (-(2 ^ 63 : Int) ≤ z) && decide (z < 2 ^ 64) then
+      some (.lit z (.const (BitVec.ofInt 64 z)))
+    else none
   | _ => none
 
 def isNonNegSym (nonNegVars : List Nat) (e : SymExpr) : Bool :=
@@ -839,6 +952,10 @@ def isNonNegSym (nonNegVars : List Nat) (e : SymExpr) : Bool :=
   | .un (.zext bits) _ _ => decide (bits < 64)
   | .var id => nonNegVars.contains id
   | _ => false
+
+def isNonNegArg (nonNegVars : List Nat) : IrSymArg → Bool
+  | .typed _ e => isNonNegSym nonNegVars e
+  | .lit z _ => decide (0 ≤ z) && decide (z < 2 ^ 63)
 
 inductive IrSymEnd where
   | jump (blk : Ir.Bid) (args : List (Ir.Vid × Ir.Ty × SymExpr))
@@ -854,11 +971,11 @@ structure IrSymOutcome where
   end_ : IrSymEnd
   deriving DecidableEq, Repr
 
-private def isWd32Or64 : Option Ir.Key → Bool
+def isWd32Or64 : Option Ir.Key → Bool
   | some (.int _ .w32) | some (.int _ .w64) | some (.int _ .size) => true
   | _ => false
 
-private def isIntOrBool : Option Ir.Key → Bool
+def isIntOrBool : Option Ir.Key → Bool
   | some (.int _ _) | some .bool => true
   | _ => false
 
@@ -866,11 +983,25 @@ def canonizeIrInt (tyKey : Option Ir.Key) (e : SymExpr) : SymExpr :=
   match tyKey with
   | some (.int true bw) => if bw.bits < 64 then .un (.sext bw.bits) .x e else e
   | some (.int false bw) => if bw.bits < 64 then .un (.zext bw.bits) .x e else e
+  | some .bool => .un (.zext 1) .x e
   | _ => e
+
+def goJumpArgs (M : Ir.Module) (blk : Ir.Bid) (term : Ir.Term)
+    (env : List (Ir.Vid × Ir.Ty × SymExpr)) :
+    List ((Ir.Vid × Ir.Ty) × Ir.Opnd) → Except Refusal (List (Ir.Vid × Ir.Ty × SymExpr))
+  | [] => .ok []
+  | ((vid, ty), o) :: rs =>
+    match irOpndSym M env o with
+    | none => .error (.unsupportedIrTerm blk term)
+    | some arg =>
+      if !argMatchesTy M.tab.types ty arg then
+        .error (.unsupportedIrTerm blk term)
+      else
+        (goJumpArgs M blk term env rs).map (fun xs => (vid, ty, simpConst arg.expr) :: xs)
 
 def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.Block)
     (nonNegVars : List Nat)
-    (insts : List Ir.Inst) (pos : Nat) (env : List (Ir.Vid × SymExpr))
+    (insts : List Ir.Inst) (pos : Nat) (env : List (Ir.Vid × Ir.Ty × SymExpr))
     (path : SymCond) (writes : List SymWrite) (reads : List SymRead) (memId : Nat)
     : Except Refusal (List IrSymOutcome) := do
   match insts with
@@ -878,142 +1009,178 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
     let b ← match blocks[blk]? with
       | some b => .ok b
       | none => .error (.badBlockHint blk "block index out of range")
+    let retTy? := (M.head? f).bind (·.ret)
     match b.term with
     | .ret none =>
-      .ok [{ cond := path, writes := writes, reads := reads, end_ := .ret none }]
+      if retTy?.isSome then .error (.unsupportedIrTerm blk b.term)
+      else .ok [{ cond := path, writes := writes, reads := reads, end_ := .ret none }]
     | .ret (some o) =>
-      match irOpndSym M env o with
-      | none => .error (.unsupportedIrTerm blk b.term)
-      | some e =>
-        let rty := ((M.head? f).bind (·.ret)).getD 0
-        .ok [{ cond := path, writes := writes, reads := reads, end_ := .ret (some (rty, simpConst e)) }]
+      match retTy?, irOpndSym M env o with
+      | some rty, some arg =>
+        if !argMatchesTy M.tab.types rty arg then
+          .error (.unsupportedIrTerm blk b.term)
+        else
+          .ok [{ cond := path, writes := writes, reads := reads, end_ := .ret (some (rty, simpConst arg.expr)) }]
+      | _, _ => .error (.unsupportedIrTerm blk b.term)
     | .br t =>
       match blocks[t.blk]? with
       | none => .error (.badBranchTarget blk 0#64 (BitVec.ofNat 64 t.blk))
       | some tb =>
-        let mut targs : List (Ir.Vid × Ir.Ty × SymExpr) := []
-        for ((vid, ty), opnd) in tb.params.zip t.args do
-          match irOpndSym M env opnd with
-          | none => .error (.unsupportedIrTerm blk b.term)
-          | some e => targs := targs ++ [(vid, ty, simpConst e)]
-        .ok [{ cond := path, writes := writes, reads := reads, end_ := .jump t.blk targs }]
+        if tb.params.length != t.args.length then
+          .error (.unsupportedIrTerm blk b.term)
+        else
+          let targs ← goJumpArgs M blk b.term env (tb.params.zip t.args)
+          .ok [{ cond := path, writes := writes, reads := reads, end_ := .jump t.blk targs }]
     | .cbr c t f =>
       match irOpndSym M env c with
       | none => .error (.unsupportedIrTerm blk b.term)
-      | some ce =>
-        let tc := normCond (simpAnd path (.cmp .ne .x ce (.const 0#64)))
-        let fc := normCond (simpAnd path (.cmp .eq .x ce (.const 0#64)))
-        let mkJ (tgt : Ir.Target) (cond : SymCond) : Except Refusal IrSymOutcome :=
-          match blocks[tgt.blk]? with
-          | none => .error (.badBranchTarget blk 0#64 (BitVec.ofNat 64 tgt.blk))
-          | some tb =>
-            let rec goArgs : List ((Ir.Vid × Ir.Ty) × Ir.Opnd) → Except Refusal (List (Ir.Vid × Ir.Ty × SymExpr))
-              | [] => .ok []
-              | ((vid, ty), o) :: rs =>
-                match irOpndSym M env o with
-                | none => .error (.unsupportedIrTerm blk b.term)
-                | some e => (goArgs rs).map (fun xs => (vid, ty, simpConst e) :: xs)
-            (goArgs (tb.params.zip tgt.args)).map (fun xs => { cond := cond, writes := writes, reads := reads, end_ := .jump tgt.blk xs })
-        let j1 ← mkJ t tc
-        let j2 ← mkJ f fc
-        .ok [j1, j2]
+      | some carg =>
+        if !argIsScalarOrLit64 M.tab.types carg then
+          .error (.unsupportedIrTerm blk b.term)
+        else
+          let ce := carg.expr
+          let tc := normCond (simpAnd path (.cmp .ne .x ce (.const 0#64)))
+          let fc := normCond (simpAnd path (.cmp .eq .x ce (.const 0#64)))
+          let mkJ (tgt : Ir.Target) (cond : SymCond) : Except Refusal IrSymOutcome :=
+            match blocks[tgt.blk]? with
+            | none => .error (.badBranchTarget blk 0#64 (BitVec.ofNat 64 tgt.blk))
+            | some tb =>
+              if tb.params.length != tgt.args.length then
+                .error (.unsupportedIrTerm blk b.term)
+              else
+                (goJumpArgs M blk b.term env (tb.params.zip tgt.args)).map
+                  (fun xs => { cond := cond, writes := writes, reads := reads, end_ := .jump tgt.blk xs })
+          let j1 ← mkJ t tc
+          let j2 ← mkJ f fc
+          .ok [j1, j2]
     | .unreachable =>
       .ok [{ cond := path, writes := writes, reads := reads, end_ := .unreachable }]
     | other => .error (.unsupportedIrTerm blk other)
   | inst :: rest =>
-    let argE (k : Nat) : Option SymExpr :=
+    let argS (k : Nat) : Option IrSymArg :=
       match inst.args[k]? with
       | some o => irOpndSym M env o
       | none => none
-    let bindRes (e : SymExpr) : List (Ir.Vid × SymExpr) :=
-      match inst.res with
-      | some v => (v, simpConst e) :: env
-      | none => env
+    let bindRes (e : SymExpr) : List (Ir.Vid × Ir.Ty × SymExpr) :=
+      match inst.res, inst.ty with
+      | some v, some ty => (v, ty, simpConst e) :: env
+      | _, _ => env
     let tyKey := inst.ty.map M.tab.types.key
-    let bindIntRes (e : SymExpr) : List (Ir.Vid × SymExpr) :=
+    let bindIntRes (e : SymExpr) : List (Ir.Vid × Ir.Ty × SymExpr) :=
       bindRes (canonizeIrInt tyKey e)
     let wd := match tyKey with
       | some (.int _ .w64) | some (.int _ .size) | some (.ref _ _) | some (.ptr _ _) => A64.Width.x
       | _ => A64.Width.w
+    let T := M.tab.types
     match inst.op with
     | .total .addWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .add wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .add wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .subWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sub wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sub wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .mulWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .mul wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .mul wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .and =>
       if !isIntOrBool tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .and wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .and wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .or =>
       if !isIntOrBool tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .or wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .or wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .xor =>
       if !isIntOrBool tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .xor wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .xor wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .not =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0 with
-      | some a => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .not wd a)) path writes reads memId
-      | none => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0 with
+      | some ty, some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .not wd a.expr)) path writes reads memId
+      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .shlWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .lsl wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argIsIntOrLit64 T b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .lsl wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .shrWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
       else
       let binOp := match tyKey with | some (.int true _) => SymBin.asr | _ => SymBin.lsr
-      match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin binOp wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argIsIntOrLit64 T b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin binOp wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .rotr =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .ror wd a b)) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argIsIntOrLit64 T b then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .ror wd a.expr b.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .clz =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0 with
-      | some a => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .clz wd a)) path writes reads memId
-      | none => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0 with
+      | some ty, some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .clz wd a.expr)) path writes reads memId
+      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .reverseBits =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0 with
-      | some a => runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rbit wd a)) path writes reads memId
-      | none => .error (.unsupportedIrOp blk pos inst.op)
-    | .total .bswap =>
-      match tyKey, argE 0 with
-      | some (.int _ .w32), some a =>
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rev32 .w a)) path writes reads memId
-      | some (.int _ .w64), some a | some (.int _ .size), some a =>
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rev64 .x a)) path writes reads memId
+      else match inst.ty, argS 0 with
+      | some ty, some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rbit wd a.expr)) path writes reads memId
       | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .total .bswap =>
+      match inst.ty, tyKey, argS 0 with
+      | some ty, some (.int _ .w32), some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rev32 .w a.expr)) path writes reads memId
+      | some ty, some (.int _ .w64), some a | some ty, some (.int _ .size), some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .rev64 .x a.expr)) path writes reads memId
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .total .eq | .total .ne | .total .lt | .total .le | .total .gt | .total .ge =>
-      match inst.tys[0]? with
+      if tyKey != some .bool then .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.tys[0]? with
       | some (some t0) =>
-        let argTy := M.tab.types.key t0
-        let cmpOk := match argTy with
-          | .int _ _ | .bool | .char | .ref _ _ | .ptr _ _ => true
-          | _ => false
-        if !cmpOk then .error (.unsupportedIrOp blk pos inst.op)
+        if !isScalarTy T t0 then .error (.unsupportedIrOp blk pos inst.op)
         else
+        let t1Ok := match inst.tys[1]? with
+          | none => true
+          | some (some t1) => keyEq T (T.key t1) (T.key t0)
+          | some none => false
+        if !t1Ok then .error (.unsupportedIrOp blk pos inst.op)
+        else
+        let argTy := T.key t0
         let cmpWd := match argTy with
           | .int _ .w64 | .int _ .size | .ref _ _ | .ptr _ _ => A64.Width.x
           | _ => A64.Width.w
@@ -1025,103 +1192,118 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
           | .total .le => if signed then SymCmp.sle else SymCmp.ule
           | .total .gt => if signed then SymCmp.slt else SymCmp.ult
           | _ => if signed then SymCmp.sle else SymCmp.ule
-        match argE 0, argE 1 with
+        match argS 0, argS 1 with
         | some a, some b =>
-          let c := match inst.op with
-            | .total .gt | .total .ge => SymCond.cmp cop cmpWd b a
-            | _ => SymCond.cmp cop cmpWd a b
-          let res := SymExpr.ite c (.const 1#64) (.const 0#64)
-          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes res) path writes reads memId
+          if !argMatchesTy T t0 a || !argMatchesTy T t0 b then .error (.unsupportedIrOp blk pos inst.op)
+          else
+            let c := match inst.op with
+              | .total .gt | .total .ge => SymCond.cmp cop cmpWd b.expr a.expr
+              | _ => SymCond.cmp cop cmpWd a.expr b.expr
+            let res := SymExpr.ite c (.const 1#64) (.const 0#64)
+            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes res) path writes reads memId
         | _, _ => .error (.unsupportedIrOp blk pos inst.op)
       | _ => .error (.unsupportedIrOp blk pos inst.op)
     | .arith .add =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b =>
-        let ov := match tyKey with
-          | some (.int true _) => SymCond.addOv wd a b
-          | _ => SymCond.addCarry wd a b
-        let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
-        let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .add wd a b)) (normCond (simpAnd path (simpNot ov))) writes reads memId
-        .ok (trapOut :: okRest)
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else
+          let ov := match tyKey with
+            | some (.int true _) => SymCond.addOv wd a.expr b.expr
+            | _ => SymCond.addCarry wd a.expr b.expr
+          let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
+          let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .add wd a.expr b.expr)) (normCond (simpAnd path (simpNot ov))) writes reads memId
+          .ok (trapOut :: okRest)
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .arith .sub =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b =>
-        let ov := match tyKey with
-          | some (.int true _) => SymCond.subOv wd a b
-          | _ => SymCond.not (.subNoBorrow wd a b)
-        let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
-        let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sub wd a b)) (normCond (simpAnd path (simpNot ov))) writes reads memId
-        .ok (trapOut :: okRest)
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else
+          let ov := match tyKey with
+            | some (.int true _) => SymCond.subOv wd a.expr b.expr
+            | _ => SymCond.not (.subNoBorrow wd a.expr b.expr)
+          let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
+          let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sub wd a.expr b.expr)) (normCond (simpAnd path (simpNot ov))) writes reads memId
+          .ok (trapOut :: okRest)
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .arith .div =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0, argE 1 with
-      | some a, some b =>
-        let divZero := SymCond.cmp .eq wd b (.const 0#64)
-        let trap0 : IrSymOutcome := { cond := normCond (simpAnd path divZero), writes := writes, reads := reads, end_ := .trap .divByZero inst.site }
-        match tyKey with
-        | some (.int true _) =>
-          let minBv : BitVec 64 := match wd with | .w => 0x8000_0000#64 | .x => 0x8000_0000_0000_0000#64
-          let negOneBv : BitVec 64 := match wd with | .w => 0xffff_ffff#64 | .x => 0xffff_ffff_ffff_ffff#64
-          let ov := SymCond.and (SymCond.cmp .eq wd a (.const minBv)) (SymCond.cmp .eq wd b (.const negOneBv))
-          let trapOv : IrSymOutcome := { cond := normCond (simpAnd (simpAnd path (simpNot divZero)) ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
-          let okPath := normCond (simpAnd (simpAnd path (simpNot divZero)) (simpNot ov))
-          let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sdiv wd a b)) okPath writes reads memId
-          .ok (trap0 :: trapOv :: okRest)
-        | _ =>
-          let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .udiv wd a b)) (normCond (simpAnd path (simpNot divZero))) writes reads memId
-          .ok (trap0 :: okRest)
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
-    | .arith .neg =>
-      if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
-      else match argE 0 with
-      | some a =>
-        let ov := match tyKey with
+      else match inst.ty, argS 0, argS 1 with
+      | some ty, some a, some b =>
+        if !argMatchesTy T ty a || !argMatchesTy T ty b then .error (.unsupportedIrOp blk pos inst.op)
+        else
+          let divZero := SymCond.cmp .eq wd b.expr (.const 0#64)
+          let trap0 : IrSymOutcome := { cond := normCond (simpAnd path divZero), writes := writes, reads := reads, end_ := .trap .divByZero inst.site }
+          match tyKey with
           | some (.int true _) =>
             let minBv : BitVec 64 := match wd with | .w => 0x8000_0000#64 | .x => 0x8000_0000_0000_0000#64
-            SymCond.cmp .eq wd a (.const minBv)
+            let negOneBv : BitVec 64 := match wd with | .w => 0xffff_ffff#64 | .x => 0xffff_ffff_ffff_ffff#64
+            let ov := SymCond.and (SymCond.cmp .eq wd a.expr (.const minBv)) (SymCond.cmp .eq wd b.expr (.const negOneBv))
+            let trapOv : IrSymOutcome := { cond := normCond (simpAnd (simpAnd path (simpNot divZero)) ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
+            let okPath := normCond (simpAnd (simpAnd path (simpNot divZero)) (simpNot ov))
+            let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .sdiv wd a.expr b.expr)) okPath writes reads memId
+            .ok (trap0 :: trapOv :: okRest)
           | _ =>
-            SymCond.cmp .ne wd a (.const 0#64)
-        let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
-        let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .neg wd a)) (normCond (simpAnd path (simpNot ov))) writes reads memId
-        .ok (trapOut :: okRest)
-      | none => .error (.unsupportedIrOp blk pos inst.op)
-    | .select =>
-      match argE 0, argE 1, argE 2 with
-      | some c, some t, some f_ =>
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.ite (.cmp .ne .x c (.const 0#64)) t f_)) path writes reads memId
+            let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.bin .udiv wd a.expr b.expr)) (normCond (simpAnd path (simpNot divZero))) writes reads memId
+            .ok (trap0 :: okRest)
       | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .arith .neg =>
+      if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)
+      else match inst.ty, argS 0 with
+      | some ty, some a =>
+        if !argMatchesTy T ty a then .error (.unsupportedIrOp blk pos inst.op)
+        else
+          let ov := match tyKey with
+            | some (.int true _) =>
+              let minBv : BitVec 64 := match wd with | .w => 0x8000_0000#64 | .x => 0x8000_0000_0000_0000#64
+              SymCond.cmp .eq wd a.expr (.const minBv)
+            | _ =>
+              SymCond.cmp .ne wd a.expr (.const 0#64)
+          let trapOut : IrSymOutcome := { cond := normCond (simpAnd path ov), writes := writes, reads := reads, end_ := .trap .overflow inst.site }
+          let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindIntRes (.un .neg wd a.expr)) (normCond (simpAnd path (simpNot ov))) writes reads memId
+          .ok (trapOut :: okRest)
+      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .select =>
+      match inst.ty, argS 0, argS 1, argS 2 with
+      | some ty, some c, some t, some f_ =>
+        if !argIsScalarOrLit64 T c || !argMatchesTy T ty t || !argMatchesTy T ty f_ then
+          .error (.unsupportedIrOp blk pos inst.op)
+        else
+          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.ite (.cmp .ne .x c.expr (.const 0#64)) t.expr f_.expr)) path writes reads memId
+      | _, _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .cast .exact | .cast .wrap =>
-      match argE 0 with
+      match argS 0 with
       | some a =>
+        if !argIsScalarOrLit64 T a then .error (.unsupportedIrOp blk pos inst.op)
+        else
         match tyKey with
         | some (.int true bw) =>
-          let res := if bw.bits < 64 then .un (.sext bw.bits) .x a else a
+          let res := if bw.bits < 64 then .un (.sext bw.bits) .x a.expr else a.expr
           runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes res) path writes reads memId
         | some (.int false bw) =>
-          let res := if bw.bits < 64 then .un (.zext bw.bits) .x a else a
+          let res := if bw.bits < 64 then .un (.zext bw.bits) .x a.expr else a.expr
           runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes res) path writes reads memId
         | some .bool =>
-          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.un (.zext 1) .x a)) path writes reads memId
+          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.un (.zext 1) .x a.expr)) path writes reads memId
         | some .char =>
-          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.un (.zext 32) .x a)) path writes reads memId
+          runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.un (.zext 32) .x a.expr)) path writes reads memId
         | some (.ref _ u) | some (.ptr _ u) =>
-          if !M.tab.types.wide u then
-            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes a) path writes reads memId
+          if !T.wide u then
+            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes a.expr) path writes reads memId
           else
             .error (.unsupportedIrOp blk pos inst.op)
         | _ => .error (.unsupportedIrOp blk pos inst.op)
       | none => .error (.unsupportedIrOp blk pos inst.op)
     | .checkBounds =>
-      match argE 0, argE 1 with
+      match argS 0, argS 1 with
       | some a, some b =>
-        if !isNonNegSym nonNegVars a || !isNonNegSym nonNegVars b then
+        if !isNonNegArg nonNegVars a || !isNonNegArg nonNegVars b then
           .error (.trapMismatch blk 0#64 "checkBounds operands not proven non-negative")
         else
-          let bad := SymCond.cmp .ule .x b a
+          let bad := SymCond.cmp .ule .x b.expr a.expr
           let trapOut : IrSymOutcome := { cond := normCond (simpAnd path bad), writes := writes, reads := reads, end_ := .trap .bounds inst.site }
           let okRest ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) env (normCond (simpAnd path (simpNot bad))) writes reads memId
           .ok (trapOut :: okRest)
@@ -1129,57 +1311,91 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
     | .panic k =>
       .ok [{ cond := path, writes := writes, reads := reads, end_ := .trap k inst.site }]
     | .load =>
-      match argE 0, inst.ty with
+      match argS 0, inst.ty with
       | some addr, some ty =>
-        let sz := (M.tab.types.lay ty).size
-        match M.tab.types.key ty, mwOfSize sz with
+        if (argIsNarrowPtr T addr).isNone then .error (.unsupportedIrOp blk pos inst.op)
+        else
+        let sz := (T.lay ty).size
+        if scalarByteWidth T ty != some sz then .error (.unsupportedIrType ty)
+        else
+        match T.key ty, mwOfSize sz with
         | .bool, _ =>
           .error (.unsupportedIrOp blk pos inst.op)
         | .int signed bw, some mw =>
           let lwd := if signed || bw.bits == 64 then A64.Width.x else A64.Width.w
-          let v := SymExpr.load memId mw signed lwd (simpConst addr)
-          let rdLog : SymRead := { memId := memId, addr := simpConst addr, mw := mw }
+          let v := SymExpr.load memId mw signed lwd (simpConst addr.expr)
+          let rdLog : SymRead := { memId := memId, addr := simpConst addr.expr, mw := mw }
           runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes v) path writes (rdLog :: reads) memId
         | .char, some mw =>
-          let v := SymExpr.load memId mw false .w (simpConst addr)
-          let rdLog : SymRead := { memId := memId, addr := simpConst addr, mw := mw }
+          let v := SymExpr.load memId mw false .w (simpConst addr.expr)
+          let rdLog : SymRead := { memId := memId, addr := simpConst addr.expr, mw := mw }
           runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes v) path writes (rdLog :: reads) memId
         | .ref _ _, some mw | .ptr _ _, some mw =>
-          let v := SymExpr.load memId mw false .x (simpConst addr)
-          let rdLog : SymRead := { memId := memId, addr := simpConst addr, mw := mw }
+          let v := SymExpr.load memId mw false .x (simpConst addr.expr)
+          let rdLog : SymRead := { memId := memId, addr := simpConst addr.expr, mw := mw }
           runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes v) path writes (rdLog :: reads) memId
         | _, _ => .error (.unsupportedIrType ty)
       | _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .store =>
-      match argE 0, argE 1, inst.tys.getD 0 none with
+      match argS 0, argS 1, inst.tys.getD 0 none with
       | some addr, some val, some pty =>
-        let vty := M.tab.types.pointee pty
-        let sz := (M.tab.types.lay vty).size
-        match mwOfSize sz with
-        | some mw =>
-          let w : SymWrite := { id := memId, space := .irMem, addr := simpConst addr, mw := mw, val := simpConst val }
-          runIrInsts M f blk blocks nonNegVars rest (pos + 1) env path (w :: writes) reads (memId + 1)
-        | none => .error (.unsupportedIrType vty)
+        match argIsNarrowPtr T addr with
+        | some ptyA =>
+          if ptyA != pty || !keyIsNarrowPtr T (T.key pty) then
+            .error (.unsupportedIrOp blk pos inst.op)
+          else
+            let vty := T.pointee pty
+            if !isScalarTy T vty || !argMatchesTy T vty val then
+              .error (.unsupportedIrOp blk pos inst.op)
+            else
+              let sz := (T.lay vty).size
+              if scalarByteWidth T vty != some sz then
+                .error (.unsupportedIrType vty)
+              else
+                match mwOfSize sz with
+                | some mw =>
+                  let w : SymWrite := { id := memId, space := .irMem, addr := simpConst addr.expr, mw := mw, val := simpConst val.expr }
+                  runIrInsts M f blk blocks nonNegVars rest (pos + 1) env path (w :: writes) reads (memId + 1)
+                | none => .error (.unsupportedIrType vty)
+        | none => .error (.unsupportedIrOp blk pos inst.op)
       | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | .addrField i =>
-      match argE 0, inst.tys.getD 0 none with
-      | some addr, some pty =>
-        let off := M.tab.types.offset pty 0 i
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (symAddrOffset addr (BitVec.ofNat 64 off))) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
-    | .addrEnumField v i =>
-      match argE 0, inst.tys.getD 0 none with
-      | some addr, some pty =>
-        let off := M.tab.types.offset pty v i
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (symAddrOffset addr (BitVec.ofNat 64 off))) path writes reads memId
-      | _, _ => .error (.unsupportedIrOp blk pos inst.op)
-    | .addrElem =>
-      match argE 0, argE 1, inst.tys.getD 0 none with
-      | some base, some idx, some pty =>
-        let stride := M.tab.types.elem pty
-        let off := simpConst (.bin .mul .x idx (.const (BitVec.ofNat 64 stride)))
-        runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.bin .add .x base off)) path writes reads memId
+      match inst.ty, argS 0, inst.tys.getD 0 none with
+      | some rty, some addr, some pty =>
+        match argIsNarrowPtr T addr with
+        | some ptyA =>
+          if ptyA != pty || !keyIsNarrowPtr T (T.key rty) then
+            .error (.unsupportedIrOp blk pos inst.op)
+          else
+            let off := T.offset pty 0 i
+            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (symAddrOffset addr.expr (BitVec.ofNat 64 off))) path writes reads memId
+        | none => .error (.unsupportedIrOp blk pos inst.op)
       | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .addrEnumField v i =>
+      match inst.ty, argS 0, inst.tys.getD 0 none with
+      | some rty, some addr, some pty =>
+        match argIsNarrowPtr T addr with
+        | some ptyA =>
+          if ptyA != pty || !keyIsNarrowPtr T (T.key rty) then
+            .error (.unsupportedIrOp blk pos inst.op)
+          else
+            let off := T.offset pty v i
+            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (symAddrOffset addr.expr (BitVec.ofNat 64 off))) path writes reads memId
+        | none => .error (.unsupportedIrOp blk pos inst.op)
+      | _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
+    | .addrElem =>
+      match inst.ty, argS 0, argS 1, inst.tys.getD 0 none with
+      | some rty, some base, some idx, some pty =>
+        match argIsNarrowPtr T base with
+        | some ptyA =>
+          if ptyA != pty || !argIsIntOrLit64 T idx || !keyIsNarrowPtr T (T.key rty) then
+            .error (.unsupportedIrOp blk pos inst.op)
+          else
+            let stride := T.elem pty
+            let off := simpConst (.bin .mul .x idx.expr (.const (BitVec.ofNat 64 stride)))
+            runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes (.bin .add .x base.expr off)) path writes reads memId
+        | none => .error (.unsupportedIrOp blk pos inst.op)
+      | _, _, _, _ => .error (.unsupportedIrOp blk pos inst.op)
     | op => .error (.unsupportedIrOp blk pos op)
 
 inductive A64OutcomeEnd where
@@ -1358,7 +1574,9 @@ def checkMatchPair (M : Ir.Module) (fm : FrameMode) (spVarId fpVarId : Nat)
     for b in cs.bindings do
       match args.find? (fun (v, _, _) => v == b.vid), readSymPlace fm spVarId fpVarId ao.state b.place with
       | some (_, ty, irE), some a64E =>
-        if !exprsMatch M.tab.types canonInts ty b.mode irE a64E then
+        if !keyEq M.tab.types (M.tab.types.key ty) (M.tab.types.key b.ty) then
+          .error (.symMismatch blk s!"binding %{b.vid} type differs")
+        else if !exprsMatch M.tab.types canonInts ty b.mode irE a64E then
           .error (.symMismatch blk s!"binding %{b.vid} differs")
       | _, _ => .error (.badLocHint blk b.vid "missing binding at cut")
   | .atStub stubPc stub, .trap kind site =>
@@ -1393,7 +1611,7 @@ def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (ten
   let lrCurVarId : Nat := 10002
   let baseReg (i : Fin 31) : SymExpr := .var (20000 + i.val)
   let mut regs : Fin 31 → SymExpr := baseReg
-  let mut irEnv : List (Ir.Vid × SymExpr) := []
+  let mut irEnv : List (Ir.Vid × Ir.Ty × SymExpr) := []
   let mut nonNegVars : List Nat := []
   let mut canonInts : List (Nat × Bool × Nat) := []
   let mut nextVar : Nat := 40000
@@ -1417,8 +1635,14 @@ def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (ten
     | some nid, .canon, .char =>
       nonNegVars := nid :: nonNegVars
     | _, _, _ => pure ()
+    let canonVe : SymExpr := match bind.mode, M.tab.types.key bind.ty with
+      | .lowBits, .int true bw => if bw.bits < 64 then .un (.sext bw.bits) .x ve else ve
+      | .lowBits, .int false bw => if bw.bits < 64 then .un (.zext bw.bits) .x ve else ve
+      | .lowBits, .bool => .un (.zext 1) .x ve
+      | .lowBits, .char => .un (.zext 32) .x ve
+      | _, _ => ve
     nextVar := nextVar + 1
-    irEnv := (bind.vid, ve) :: irEnv
+    irEnv := (bind.vid, bind.ty, canonVe) :: irEnv
   let initSpExpr : SymExpr := match fm with
     | .frameless => .var spVarId
     | .leafFrame locals => symAddrOffset (.var spVarId) (BitVec.ofInt 64 (-(16 + locals : Nat)))

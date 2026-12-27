@@ -1,0 +1,143 @@
+import A64Leaf.WitnessMem
+
+set_option autoImplicit false
+
+namespace A64Leaf.Planted
+
+def types : Ir.Types where
+  keys := #[.int false .w64, .ptr true 0, .bool, .int true .w64, .int false .w32]
+  shapes := #[none, none, none, none, none]
+  lays := #[⟨8, 8, []⟩, ⟨8, 8, []⟩, ⟨1, 1, []⟩, ⟨8, 8, []⟩, ⟨4, 4, []⟩]
+
+def one (params : List Ir.Ty) (ret : Option Ir.Ty) (block : Ir.Block) : Ir.Module where
+  tab := { WitnessMem.module.tab with types := types }
+  level := .opt
+  fns := #[some {
+    head := {
+      name := { id := [0], unchecked := false }
+      path := "f"
+      gargs := []
+      params := params
+      ret := ret
+      needs := []
+      symbol := none
+      library := none
+      variadic := false
+      known := false
+      altstack := false
+      unbuilt := false
+      site := none
+      hasBody := true
+    }
+    claims := []
+    body := some #[block]
+  }]
+
+def text (ws : List (BitVec 32)) : Code where
+  base := 0x1000#64
+  bytes := ByteArray.mk (ws.flatMap WitnessMem.wordBytes).toArray
+
+inductive Verdict where
+  | accepted | unmodeled | operation | terminator | abi | stack | other
+  deriving DecidableEq
+
+def verdictOf (M : Ir.Module) (ws : List (BitVec 32)) (hint : FnHint) : Verdict :=
+  match checkLeaf {} M (text ws) hint TrapEnv.bytesOnly 0 with
+  | .ok _ => .accepted
+  | .error (.unmodeledA64 _) => .unmodeled
+  | .error (.unsupportedIrOp _ _ _) => .operation
+  | .error (.unsupportedIrTerm _ _) => .terminator
+  | .error (.unsupportedAbi _) => .abi
+  | .error (.badSp _ _) => .stack
+  | .error _ => .other
+
+def verdict (M : Ir.Module) (ws : List (BitVec 32)) : Verdict :=
+  verdictOf M ws { FnHint.empty 0 with frameless := true }
+
+def deadLoads : Ir.Module :=
+  one [1, 0] (some 0) {
+    params := [(0, 1), (1, 0)]
+    insts := #[
+      { res := some 2, op := .load, ty := some 0, tys := [some 1], args := [.val 0], site := none },
+      { res := some 3, op := .addrElem, ty := some 1, tys := [some 1, none], args := [.val 0, .int 1 none], site := none },
+      { res := some 4, op := .load, ty := some 0, tys := [some 1], args := [.val 3], site := none }]
+    term := .ret (some (.val 1)) }
+
+theorem pair_load_two_registers : verdict deadLoads [0xa940_1003#32, 0xaa01_03e0#32, 0xd65f_03c0#32] = .accepted := by decide +kernel
+
+theorem pair_load_two_xzr : verdict deadLoads [0xa940_7c1f#32, 0xaa01_03e0#32, 0xd65f_03c0#32] = .unmodeled := by decide +kernel
+
+theorem pair_load_one_register_twice : verdict deadLoads [0xa940_0c03#32, 0xaa01_03e0#32, 0xd65f_03c0#32] = .unmodeled := by
+  decide +kernel
+
+def halfLoad (size : Nat) : Ir.Module :=
+  let m := one [1] (some 0) {
+    params := [(0, 1)]
+    insts := #[{ res := some 1, op := .load, ty := some 0, tys := [some 1], args := [.val 0], site := none }]
+    term := .ret (some (.val 1)) }
+  { m with tab := { m.tab with types := { types with lays := #[⟨size, 8, []⟩, ⟨8, 8, []⟩] } } }
+
+theorem load_of_its_size : verdict (halfLoad 8) [0xf940_0000#32, 0xd65f_03c0#32] = .accepted := by decide +kernel
+
+theorem load_of_another_size : verdict (halfLoad 4) [0xf940_0000#32, 0xd65f_03c0#32] = .abi := by decide +kernel
+
+def literalLess (a b : Int) (ta tb : Option Ir.Ty) (ua ub : Option Ir.Ty) : Ir.Module :=
+  one [0, 0] (some 0) {
+    params := [(0, 0), (1, 0)]
+    insts := #[
+      { res := some 2, op := .total .lt, ty := some 2, tys := [ta, tb], args := [.int a ua, .int b ub], site := none },
+      { res := some 3, op := .select, ty := some 0, tys := [some 2, some 0, some 0], args := [.val 2, .val 0, .val 1], site := none }]
+    term := .ret (some (.val 3)) }
+
+def firstIsLess : List (BitVec 32) := [0x9280_0002#32, 0xd280_0023#32, 0xeb03_005f#32, 0x9a81_b000#32, 0xd65f_03c0#32]
+
+theorem literals_of_one_type : verdict (literalLess (-1) 1 (some 3) (some 3) (some 3) (some 3)) firstIsLess = .accepted := by decide +kernel
+
+theorem literals_of_two_types : verdict (literalLess (-1) 1 (some 3) (some 0) (some 3) (some 0)) firstIsLess = .operation := by decide +kernel
+
+theorem literals_of_two_types_said_equal :
+    verdict (literalLess (-1) 1 (some 3) (some 3) (some 3) (some 0)) firstIsLess = .operation := by decide +kernel
+
+theorem literal_outside_its_type : verdict (literalLess (-1) 1 (some 0) (some 0) none none) firstIsLess = .operation := by decide +kernel
+
+theorem literals_without_type : verdict (literalLess (-1) 1 none none none none) firstIsLess = .operation := by decide +kernel
+
+def addOf (params : List Ir.Ty) (block : List Ir.Ty) (ret : Ir.Ty) : Ir.Module :=
+  one params (some ret) {
+    params := [(0, block.getD 0 0), (1, block.getD 1 0)]
+    insts := #[{ res := some 2, op := .total .addWrap, ty := some 0, tys := [some 0, some 0], args := [.val 0, .val 1], site := none }]
+    term := .ret (some (.val 2)) }
+
+def addWord : List (BitVec 32) := [0x8b01_0000#32, 0xd65f_03c0#32]
+
+theorem typed_add : verdict (addOf [0, 0] [0, 0] 0) addWord = .accepted := by decide +kernel
+
+theorem ill_typed_operand : verdict (addOf [0, 4] [0, 4] 0) addWord = .operation := by decide +kernel
+
+theorem ill_typed_entry : verdict (addOf [0, 4] [0, 0] 0) addWord = .abi := by decide +kernel
+
+theorem ill_typed_return : verdict (addOf [0, 0] [0, 0] 4) addWord = .terminator := by decide +kernel
+
+def subOf : Ir.Module :=
+  one [0, 0] (some 0) {
+    params := [(0, 0), (1, 0)]
+    insts := #[{ res := some 2, op := .total .subWrap, ty := some 0, tys := [some 0, some 0], args := [.val 0, .val 1], site := none }]
+    term := .ret (some (.val 2)) }
+
+def spilled (rest : List (BitVec 32)) : Verdict :=
+  verdictOf subOf
+    ([0xa9bf_7bfd#32, 0x9100_03fd#32, 0xd100_43ff#32, 0xf900_03e0#32, 0xf900_07e1#32] ++ rest) WitnessMem.hint
+
+theorem reload_before_release :
+    spilled [0xf85f_03a9#32, 0xf85f_83aa#32, 0xcb0a_0120#32, 0x9100_03bf#32, 0xa8c1_7bfd#32, 0xd65f_03c0#32] = .accepted := by
+  decide +kernel
+
+theorem reload_after_locals_released :
+    spilled [0x9100_03bf#32, 0xf85f_03a9#32, 0xf85f_83aa#32, 0xcb0a_0120#32, 0xa8c1_7bfd#32, 0xd65f_03c0#32] = .stack := by
+  decide +kernel
+
+theorem reload_after_frame_released :
+    spilled [0x9100_03bf#32, 0xa8c1_7bfd#32, 0xf85e_03e9#32, 0xf85e_83ea#32, 0xcb0a_0120#32, 0xd65f_03c0#32] = .stack := by
+  decide +kernel
+
+end A64Leaf.Planted

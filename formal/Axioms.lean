@@ -28,6 +28,7 @@ import Proofs
 import Core
 import A64
 import A64Leaf
+import A64Leaf.Source
 import Arm64
 import Arm64Test
 
@@ -101,8 +102,34 @@ def requiredTheorems : List Name :=
    `Ir.Gives.eval_exists, `Ir.Code.Spec.of_must_slots,
    `A64Leaf.checkLeaf_sound_frameless_entry,
    `A64Leaf.checkLeaf_sound_frameless_entry_any_hint,
+   `A64Leaf.checkLeaf_sound,
+   `A64Leaf.checkLeaf_sound_frameless,
+   `A64Leaf.witness_compress_bound_u64_checks,
+   `A64Leaf.witness_compress_bound_u64_bad_shift_refused,
+   `A64Leaf.witness_compress_bound_u64_sound,
+   `A64Leaf.witness_sum_to_u64_checks,
+   `A64Leaf.witness_sum_to_u64_bad_loop_refused,
+   `A64Leaf.witness_sum_to_u64_sound,
    `A64Leaf.checkMatchPair_ret_sound,
    `A64Leaf.checkMatchPair_trap_sound,
+   `A64Leaf.checkLeaf_sound_ret_footprint,
+   `A64Leaf.checkLeaf_sound_trap_footprint,
+   `A64Leaf.checkLeaf_entry_exists,
+   `A64Leaf.symFrameAddrCheck_not_below_sp,
+   `A64Leaf.leaf_forever,
+   `A64Leaf.leaf_machine_run,
+   `A64Leaf.leaf_every_run,
+   `A64Leaf.leaf_forever_iff,
+   `A64Leaf.Spin.runs_forever,
+   `A64Leaf.Spin.returning_code_refused,
+   `A64Leaf.WitnessMem.returns,
+   `A64Leaf.WitnessMem.traps_on_overflow,
+   `A64Leaf.WitnessMem.returns_untouched,
+   `A64Leaf.Source.source_sound,
+   `A64Leaf.Source.source_sound_mixed,
+   `A64Leaf.Source.source_promise,
+   `A64Leaf.Source.Pick.returns,
+   `A64Leaf.Source.Pick.spoilt,
    `StdNumProof.abs_diff_i32_spec,
    `StdNumProof.abs_diff_u64_gives,
    `IrFormProof.is_alpha_spec,
