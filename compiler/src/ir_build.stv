@@ -6,6 +6,7 @@ import fmt_cmd;
 import lw;
 import lw_gpu;
 import lw_stack;
+import macos_link;
 import manifest_check;
 import native;
 import paths;
@@ -905,6 +906,18 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     if bytes.is_gpu_target(rm.target) {
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
+    if bytes.is_macos_target(rm.target) {
+        if gpu_opts.want_map {
+            fmt_cmd.push_refusal(err, "codegen", mem.str_bytes("--dump=map is not supported for `aarch64-macos`"));
+            return Result.Err(EXIT_USAGE);
+        }
+        let mut no_map: Option<a64_map.Map> = Option.None;
+        let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut no_map, err, out)?;
+        let t_emitted = t_start + out.codegen_ns;
+        let linked = macos_link.link(rm, &img, err)?;
+        out.link_ns = time.now_ns() - t_emitted;
+        return Result.Ok(linked);
+    }
     let mut map_data: Option<a64_map.Map> = if gpu_opts.want_map then Option.Some(a64_map.Map.new()) else Option.None;
     let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut map_data, err, out)?;
     let t_emitted = t_start + out.codegen_ns;
@@ -947,8 +960,11 @@ fn native_machine(target: u32, err: &mut vec.Vec<u8>) -> Result<u8, i32> {
 
 fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &BareMetalOpts, t_start: u64, map_data: &mut Option<a64_map.Map>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
     let mach = native_machine(rm.target, err)?;
-    let mut opts = if release then image.Options.release(mach) else image.Options.debug(mach);
-    if bytes.is_none_target(rm.target) {
+    let mut opts = if bytes.is_macos_target(rm.target) then image.Options.object(mach) else if release then image.Options.release(mach) else image.Options.debug(mach);
+    if bytes.is_macos_target(rm.target) {
+        opts.page_size = 0x4000;
+        opts.gnu_stack = false;
+    } else if bytes.is_none_target(rm.target) {
         opts.gnu_stack = false;
         if bare.has_base_addr { opts.base_addr = bare.base_addr; }
         if bare.has_phys_addr {

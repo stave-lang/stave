@@ -1,0 +1,350 @@
+import files;
+import fmt_cmd;
+import lw_jobs;
+import paths;
+import run_under;
+import text;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import obj.image;
+import obj.macho;
+import std.env;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+
+pub struct Tbd {
+    pub lib: string.String,
+    pub body: vec.Vec<u8>,
+}
+
+fn find_bytes(list: &vec.Vec<string.String>, needle: &[u8]) -> Option<usize> {
+    for i in 0..list.len() {
+        if text.eq(list.get_ref(i).as_bytes(), needle) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+fn sort_strings(list: &mut vec.Vec<string.String>) {
+    let n = list.len();
+    for i in 0..n {
+        let mut best = i;
+        for j in (i + 1)..n {
+            if text.cmp(list.get_ref(j).as_bytes(), list.get_ref(best).as_bytes()) < 0 {
+                best = j;
+            }
+        }
+        if best != i {
+            let tmp = string.String.from_str(list.get_ref(i).as_str());
+            let best_s = string.String.from_str(list.get_ref(best).as_str());
+            *list.get_mut(i) = best_s;
+            *list.get_mut(best) = tmp;
+        }
+    }
+}
+
+fn push_yaml_quoted(out: &mut vec.Vec<u8>, b: &[u8]) {
+    out.push(39);
+    for i in 0..b.len() {
+        if b[i] == 39 {
+            out.push(39);
+            out.push(39);
+        } else {
+            out.push(b[i]);
+        }
+    }
+    out.push(39);
+}
+
+fn render_tbd(lib: &[u8], syms: &vec.Vec<string.String>) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: ");
+    push_yaml_quoted(&mut out, lib);
+    bytes.push_str(&mut out, "\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ ");
+    for i in 0..syms.len() {
+        if i > 0 { bytes.push_str(&mut out, ", "); }
+        out.push(95);
+        out.extend_from_slice(syms.get_ref(i).as_bytes());
+    }
+    bytes.push_str(&mut out, " ]\n...\n");
+    return out;
+}
+
+pub fn synthesize_tbds(m: &model.Module) -> vec.Vec<Tbd> {
+    let mut libs = vec.Vec::<string.String>.new();
+    let mut sym_lists = vec.Vec::<vec.Vec<string.String>>.new();
+    let ops = m.ins_op.as_slice();
+    let opnd_lo = m.ins_opnd_lo.as_slice();
+    let opnd_n = m.ins_opnd_n.as_slice();
+    let kinds = m.opnd_kind.as_slice();
+    let ids = m.opnd_id.as_slice();
+    let flags = m.fn_flags.as_slice();
+    let nf = m.fns();
+    for i in 0..ops.len() {
+        if ops[i] != tk.IR_T_KW_CALL || opnd_n[i] == 0 { continue; }
+        let ol = opnd_lo[i] as usize;
+        if kinds[ol] != model.O_FUNC { continue; }
+        let g = ids[ol] as usize;
+        if g >= nf || m.has_body(g) || (flags[g] & model.F_SYMBOL) == 0 { continue; }
+        let lib = m.fn_lib.row(g);
+        let sym = m.fn_sym.row(g);
+        if lib.len() == 0 || sym.len() == 0 || lw_jobs.has_c_export(m, sym) { continue; }
+        let mut li: usize = 0;
+        match find_bytes(&libs, lib) {
+            Option.Some(idx) => { li = idx; }
+            Option.None => {
+                libs.push(text.string_of(lib));
+                sym_lists.push(vec.Vec::<string.String>.new());
+                li = libs.len() - 1;
+            }
+        }
+        if find_bytes(sym_lists.get_ref(li), sym).is_none() {
+            sym_lists.get_mut(li).push(text.string_of(sym));
+        }
+    }
+    let n = libs.len();
+    for i in 0..n {
+        let mut best = i;
+        for j in (i + 1)..n {
+            if text.cmp(libs.get_ref(j).as_bytes(), libs.get_ref(best).as_bytes()) < 0 {
+                best = j;
+            }
+        }
+        if best != i {
+            let tl = string.String.from_str(libs.get_ref(i).as_str());
+            let bl = string.String.from_str(libs.get_ref(best).as_str());
+            *libs.get_mut(i) = bl;
+            *libs.get_mut(best) = tl;
+            let mut ts = vec.Vec::<string.String>.new();
+            mem.swap(&mut ts, sym_lists.get_mut(i));
+            let mut tb = vec.Vec::<string.String>.new();
+            mem.swap(&mut tb, sym_lists.get_mut(best));
+            *sym_lists.get_mut(i) = tb;
+            *sym_lists.get_mut(best) = ts;
+        }
+    }
+    let mut out = vec.Vec::<Tbd>.with_capacity(n);
+    for i in 0..n {
+        sort_strings(sym_lists.get_mut(i));
+        let body = render_tbd(libs.get_ref(i).as_bytes(), sym_lists.get_ref(i));
+        out.push(Tbd.{ lib: string.String.from_str(libs.get_ref(i).as_str()), body: body });
+    }
+    return out;
+}
+
+fn try_lld_dir(dir: &str) -> Option<string.String> {
+    let names = ["ld64.lld", "ld64.lld-19", "ld64.lld-18"];
+    for i in 0..names.len() {
+        let cand = paths.join(dir, names[i]);
+        if files.is_file(cand.as_str()) {
+            return Option.Some(cand);
+        }
+    }
+    return Option.None;
+}
+
+pub fn find_lld_in(env_val: Option<&str>, path_val: Option<&str>) -> Option<string.String> {
+    match env_val {
+        Option.Some(v) => {
+            if mem.str_bytes(v).len() > 0 {
+                if files.is_file(v) {
+                    return Option.Some(string.String.from_str(v));
+                }
+                return try_lld_dir(v);
+            }
+        }
+        Option.None => {}
+    }
+    match path_val {
+        Option.Some(pv) => {
+            let b = mem.str_bytes(pv);
+            let mut lo: usize = 0;
+            for i in 0..(b.len() + 1) {
+                if i == b.len() || b[i] == 58 {
+                    if i > lo {
+                        let d = text.string_of(&b[lo..i]);
+                        match try_lld_dir(d.as_str()) {
+                            Option.Some(found) => { return Option.Some(found); }
+                            Option.None => {}
+                        }
+                    }
+                    lo = i + 1;
+                }
+            }
+        }
+        Option.None => {}
+    }
+    return Option.None;
+}
+
+fn locate_lld() -> Option<string.String> {
+    let ev = env.var("STAVE_LLD");
+    let pv = env.var("PATH");
+    let e_opt = match &ev {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    let p_opt = match &pv {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    return find_lld_in(e_opt, p_opt);
+}
+
+fn cleanup_tmp(dir: &str, obj_path: &str, out_path: &str, tbd_paths: &vec.Vec<string.String>) {
+    let _ = io.remove_file(obj_path);
+    let _ = io.remove_file(out_path);
+    for i in 0..tbd_paths.len() {
+        let _ = io.remove_file(tbd_paths.get_ref(i).as_str());
+    }
+    let _ = io.remove_dir(dir);
+}
+
+fn push_err(err: &mut vec.Vec<u8>, s: &str) {
+    bytes.push_str(err, "stave: ");
+    bytes.push_str(err, s);
+    err.push(10);
+}
+
+pub fn link(m: &model.Module, img: &image.Image, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let mut lld = string.String.new();
+    match locate_lld() {
+        Option.Some(p) => { lld = p; }
+        Option.None => {
+            push_err(err, "cannot find ld64.lld (needed to link aarch64-macos); install lld or set STAVE_LLD");
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let mut obj_bytes = vec.Vec::<u8>.new();
+    match macho.link_object(img) {
+        Result.Ok(b) => { obj_bytes = b; }
+        Result.Err(msg) => {
+            bytes.push_str(err, "stave: link failed: ");
+            err.extend_from_slice(msg.as_slice());
+            err.push(10);
+            return Result.Err(fmt_cmd.EXIT_BUG);
+        }
+    }
+    let mut base_dir = string.String.from_str("/tmp");
+    match env.var("TMPDIR") {
+        Option.Some(d) => {
+            if d.len() > 0 && d.as_bytes().find_byte(0).is_none() {
+                base_dir = d;
+            }
+        }
+        Option.None => {}
+    }
+    let mut base = string.String.new();
+    match run_under.temp_base(base_dir.as_str()) {
+        Result.Ok(b) => { base = b; }
+        Result.Err(_) => {
+            push_err(err, "cannot resolve temporary directory for ld64.lld");
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let stamp = time.now_ns();
+    let work_dir = f"{base}/stave-macos-{stamp}";
+    match io.create_dir_all(work_dir.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let msg = fmt_cmd.os_message(e);
+            err.extend_from_slice(f"stave: cannot create temporary link directory: {msg}\n".as_bytes());
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let obj_path = paths.join(work_dir.as_str(), "out.o");
+    let out_path = paths.join(work_dir.as_str(), "out");
+    let mut tbd_paths = vec.Vec::<string.String>.new();
+    match io.write_file(obj_path.as_str(), obj_bytes.as_slice()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let msg = fmt_cmd.os_message(e);
+            cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+            err.extend_from_slice(f"stave: cannot write Mach-O object: {msg}\n".as_bytes());
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let tbds = synthesize_tbds(m);
+    for i in 0..tbds.len() {
+        let name = f"stub_{i}.tbd";
+        let tp = paths.join(work_dir.as_str(), name.as_str());
+        match io.write_file(tp.as_str(), tbds.get_ref(i).body.as_slice()) {
+            Result.Ok(_) => { tbd_paths.push(tp); }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+                err.extend_from_slice(f"stave: cannot write .tbd stub: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+    }
+    let mut sh_img = vec.Vec::<u8>.new();
+    match io.read_file("/bin/sh") {
+        Result.Ok(b) => { sh_img = b; }
+        Result.Err(e) => {
+            let msg = fmt_cmd.os_message(e);
+            cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+            err.extend_from_slice(f"stave: cannot read /bin/sh to run ld64.lld: {msg}\n".as_bytes());
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let mut args = vec.Vec::<string.String>.with_capacity(16 + tbd_paths.len());
+    args.push(string.String.from_str("-c"));
+    args.push(string.String.from_str("exec \"$@\""));
+    args.push(string.String.from_str("_"));
+    args.push(lld);
+    args.push(string.String.from_str("-arch"));
+    args.push(string.String.from_str("arm64"));
+    args.push(string.String.from_str("-platform_version"));
+    args.push(string.String.from_str("macos"));
+    args.push(string.String.from_str("14.4"));
+    args.push(string.String.from_str("14.4"));
+    args.push(string.String.from_str("-fixup_chains"));
+    args.push(string.String.from_str("-syslibroot"));
+    args.push(string.String.from_str("/"));
+    args.push(string.String.from_str("-adhoc_codesign"));
+    args.push(string.String.from_str("-o"));
+    args.push(string.String.from_str(out_path.as_str()));
+    args.push(string.String.from_str(obj_path.as_str()));
+    for i in 0..tbd_paths.len() {
+        args.push(string.String.from_str(tbd_paths.get_ref(i).as_str()));
+    }
+    let mut ran_opt: Option<process.Ran> = Option.None;
+    match process.run_image("sh", sh_img.as_slice(), args.as_slice(), "", true, 120000) {
+        Result.Ok(r) => { ran_opt = Option.Some(r); }
+        Result.Err(e) => {
+            let msg = fmt_cmd.os_message(e);
+            cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+            err.extend_from_slice(f"stave: failed to execute ld64.lld: {msg}\n".as_bytes());
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    let ran = ran_opt.unwrap();
+    if ran.exit != 0 {
+        if ran.stderr.len() > 0 {
+            err.extend_from_slice(ran.stderr.as_slice());
+        } else {
+            push_err(err, "ld64.lld failed");
+        }
+        cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+        return Result.Err(fmt_cmd.EXIT_USAGE);
+    }
+    let mut linked = vec.Vec::<u8>.new();
+    match io.read_file(out_path.as_str()) {
+        Result.Ok(b) => { linked = b; }
+        Result.Err(e) => {
+            let msg = fmt_cmd.os_message(e);
+            cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+            err.extend_from_slice(f"stave: cannot read ld64.lld output: {msg}\n".as_bytes());
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+    cleanup_tmp(work_dir.as_str(), obj_path.as_str(), out_path.as_str(), &tbd_paths);
+    return Result.Ok(linked);
+}

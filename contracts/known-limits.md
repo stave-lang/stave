@@ -356,7 +356,11 @@ that would run.
 - C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)).
   Stave can call C on x86-64 and AArch64 Linux (`extern "C"` imports with `[target.<T>.link]`,
   [cli.md](cli.md)): shared libraries only, no structs by value, no C callbacks yet, and
-  `kind = "lib"` packages may not reach imports. macOS and Windows C calls are not built yet.
+  `kind = "lib"` packages may not reach imports. `aarch64-macos` links through `.tbd` stubs and
+  `ld64.lld` with a minimal runtime overlay (start, arguments, the heap, `write`, panic message, exit).
+  Files, processes, clocks, and threads are not there yet: file and process calls fail with `ENOSYS`,
+  reading the clock or starting a thread is a panic, and a stack overflow ends the program without a report. An `extern "C"` export there may not have the name
+  of a libSystem function that the overlay imports (E0812 `runtime`). Windows C calls are not built yet.
   A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
   on the other until startup reports any missing function.
 - `build`, `run`, and `test` work for `aarch64-linux`, debug and release. For that target SVE and

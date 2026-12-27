@@ -879,7 +879,7 @@ pub struct Manifest {
 }
 
 pub fn known_target(t: &[u8]) -> bool {
-    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "aarch64-none") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
+    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "aarch64-none") || text.eq_str(t, "aarch64-macos") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
 }
 
 pub struct BareConfig {
@@ -1073,6 +1073,7 @@ pub fn read_bare_config(src: &[u8]) -> BareConfig {
 
 pub fn system_library(target: &[u8]) -> &str {
     if text.starts_with(target, mem.str_bytes("x86_64-linux")) || text.starts_with(target, mem.str_bytes("aarch64-linux")) { return "libc.so.6"; }
+    if text.eq_str(target, "aarch64-macos") { return "/usr/lib/libSystem.B.dylib"; }
     return "";
 }
 

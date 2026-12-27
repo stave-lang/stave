@@ -1,0 +1,66 @@
+extern "stave-intrinsic" {
+    fn set_thread_block(p: usize);
+}
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize without(alloc, lock);
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 without(alloc, lock);
+    fn munmap(addr: *mut u8, len: usize) -> i32 without(alloc, lock);
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 without(alloc, lock);
+    fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32 without(alloc, lock);
+    fn __error() -> *mut i32 without(alloc, io, lock, block);
+    fn _exit(status: i32) -> never without(alloc, io, lock, block);
+}
+
+pub const STAT_MODE_OFF: usize = 4;
+pub const STAT_NLINK_OFF: usize = 6;
+pub const STAT_NLINK_LEN: usize = 2;
+pub const STAT_UID_OFF: usize = 16;
+pub const STAT_GID_OFF: usize = 20;
+pub const O_NOFOLLOW: u32 = 256;
+
+fn failed() -> isize {
+    let e = unsafe("__error returns the address of the calling thread's errno, which lives as long as the thread") *__error();
+    return -(e as isize);
+}
+
+pub fn exit_group(code: usize) -> isize {
+    unsafe("_exit terminates the process immediately with the exit code") {
+        _exit(code as% i32);
+    }
+}
+
+pub unsafe("ptr must be valid for len bytes for the duration of Darwin write(2)")
+fn write_raw(fd: i32, ptr: *const u8, len: usize) -> isize {
+    let r = unsafe("caller guarantees ptr is valid for len bytes passed to Darwin write(2)") write(fd, ptr, len);
+    return if r < 0 then failed() else r;
+}
+
+pub fn mmap_anon(len: usize, prot: u32, flags: u32) -> isize {
+    let p = unsafe("anonymous mmap with fd=-1 and offset=0 returns a mapping or MAP_FAILED") mmap(0usize as *mut u8, len, prot as% i32, flags as% i32, -1i32, 0i64);
+    return if p as usize == ~0usize then failed() else p as usize as% isize;
+}
+
+pub unsafe("addr..addr+len must be an owned mapping passed to Darwin munmap(2)")
+fn munmap_raw(addr: usize, len: usize) -> isize {
+    let r = unsafe("caller guarantees addr..addr+len is an owned mapping passed to Darwin munmap(2)") munmap(addr as *mut u8, len);
+    return if r < 0 then failed() else 0;
+}
+
+pub unsafe("nothing in use in addr..addr+len needs an access that prot removes")
+fn mprotect_raw(addr: usize, len: usize, prot: u32) -> isize {
+    let r = unsafe("caller guarantees nothing in use in addr..addr+len needs an access that prot removes") mprotect(addr as *mut u8, len, prot as% i32);
+    return if r < 0 then failed() else 0;
+}
+
+pub fn mask(how: i32, set: u32) -> u32 {
+    let mut old: u32 = 0;
+    let _ = unsafe("set and old are one Darwin sigset_t each, both locals; masking changes no other memory") pthread_sigmask(how, &set as *const u32, &mut old as *mut u32);
+    return old;
+}
+
+pub unsafe("p is a runtime.state Block of this thread that outlives it")
+fn set_thread_pointer(p: usize) -> isize {
+    unsafe("p is a runtime.state Block of this thread that outlives it; the intrinsic writes x28") { set_thread_block(p); }
+    return 0;
+}

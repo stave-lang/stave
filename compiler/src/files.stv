@@ -713,7 +713,9 @@ impl Loader {
             for k in 0..fs.len() { mods.push(module_of(fs.get_ref(k).as_str())); }
             if link & LINK_LIB != 0 { overlay(dir_lossy.as_str(), "lib", t, &mut fs, &mut mods, &mut deps); }
             if link & LINK_HOSTED != 0 { overlay(dir_lossy.as_str(), "hosted", t, &mut fs, &mut mods, &mut deps); }
-            if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) { overlay(dir_lossy.as_str(), "none", t, &mut fs, &mut mods, &mut deps); }
+            let tr = bytes.target_row(t.name.as_bytes());
+            if bytes.is_none_target(tr) { overlay(dir_lossy.as_str(), "none", t, &mut fs, &mut mods, &mut deps); }
+            if bytes.is_macos_target(tr) { overlay(dir_lossy.as_str(), "macos", t, &mut fs, &mut mods, &mut deps); }
             self.specs.push(deps);
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
@@ -841,7 +843,8 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
-    if bytes.is_none_target(bytes.target_row(t.name.as_bytes())) {
+    let tr = bytes.target_row(t.name.as_bytes());
+    if bytes.is_none_target(tr) || bytes.is_macos_target(tr) {
         l.bind(s, "plat", r);
     }
     loop {

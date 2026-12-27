@@ -137,3 +137,28 @@ test fn fill_bytes_value_is_u8() {
     let wide = intrinsic_rows("fn main() {}\n", "extern \"stave-intrinsic\" {\n    fn fill_bytes(d: *mut u8, v: u32, n: usize);\n}\n");
     debug.assert(text.eq_str(wide.as_slice(), "34|unknown|`fill_bytes` is not a Stave intrinsic with this signature\n"), "a u32 value is not the table's u8");
 }
+
+fn runtime_rows(main_src: &str) -> vec.Vec<u8> {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    k.file(s, "sys", "unsafe(\"t\") extern \"C\" {\n    fn write(fd: i32, buf: *const u8, n: usize) -> isize;\n    fn munmap(at: usize, n: usize) -> i32;\n}\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    ffi_check.sig_diags(&mut d, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    for i in 0..d.len() {
+        debug.assert(d.file.as_slice()[i] == 0, "reported in the program, not in the runtime");
+    }
+    return rows_of(&d, 812);
+}
+
+test fn an_import_of_the_runtime_takes_no_export_of_the_program() {
+    let taken = runtime_rows("extern \"C\" fn write(fd: i32, buf: *const u8, n: usize) -> isize {\n    return n as% isize;\n}\nextern \"C\" fn munmap() {}\nextern \"C\" fn other() {}\n");
+    debug.assert(text.eq_str(taken.as_slice(), "runtime|C symbol `write` is a system library fn that the runtime calls on this target\nruntime|C symbol `munmap` is a system library fn that the runtime calls on this target\n"), "an export of the runtime's import is refused, with its signature or another");
+    let own = runtime_rows("unsafe(\"t\") extern \"C\" {\n    fn munmap(at: *mut u8, n: usize) -> i32;\n    fn write(fd: i32, buf: *const u8, n: usize) -> isize;\n}\n");
+    debug.assert(own.len() == 0, "an import of the program keeps its own signature");
+}

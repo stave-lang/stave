@@ -200,7 +200,7 @@ pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec
     bytes.push_str(out, "fns 1\n");
     if is_a64 {
         let mut cx = a64_cg.Ctx.new(m, release, base);
-        if m.target != a64_profile.TARGET_NONE && has_dl_open_a64(m) {
+        if m.target != a64_profile.TARGET_NONE && m.target != a64_profile.TARGET_MACOS && has_dl_open_a64(m) {
             let rbase = (m.fns() + m.st_ty.len()) as% u32;
             cx.dl_open_sym = rbase + a64_roles.ROLE_DLOPEN;
             cx.dl_sym_sym = rbase + a64_roles.ROLE_DLSYM;

@@ -1,0 +1,110 @@
+import std.bytes;
+import runtime.config;
+import runtime.os;
+import runtime.pages;
+import runtime.panic;
+import runtime.state;
+
+extern "stave-intrinsic" {
+    fn main_addr() -> usize;
+    fn call_on_stack(f: usize, arg: usize, top: usize) -> usize;
+    fn cpu_init();
+}
+
+const PAGE: usize = 16384;
+
+pub unsafe("sp is unused on macOS; dyld enters through macos_entry")
+fn entry(_sp: *const usize) -> never {
+    let code = unsafe("no argv/envp on fallback entry") macos_entry(0, 0, 0);
+    os.exit_group(code);
+}
+
+pub unsafe("argc, argv, and envp are passed by dyld to _main")
+fn macos_entry(argc: i32, argv: usize, envp: usize) -> i32 {
+    let st = &state.STATE;
+    let mb = unsafe("entry runs once on startup before any other thread exists") st.main.own();
+    let at = mb as *const state.Block as usize;
+    mb.settle();
+    mb.thread_id.set(0);
+    mb.trail.renew(state.NO_SITE);
+    mb.use_tls_cache.set(1);
+    let _ = unsafe("mb is main's block and lives for the process lifetime") os.set_thread_pointer(at);
+    st.tls_ready.store(1);
+    let n = if argc < 0 then 0usize else argc as% usize;
+    unsafe("dyld laid out argv and envp for the process lifetime") {
+        st.boot.keep(n, argv, envp, PAGE);
+    }
+    unsafe("once, before main and before any other thread exists") {
+        cpu_init();
+    }
+    let f = unsafe("intrinsic: address of the compiler-emitted __stave_main stub") main_addr();
+    let top = main_stack_top();
+    let code = unsafe("top is the 16-byte aligned top of a fresh stack; f is the __stave_main stub") call_on_stack(f, 0, top);
+    return code as% i32;
+}
+
+fn main_stack_top() -> usize {
+    let size = panic.round_up(config.main_stack(), PAGE);
+    let guard = panic.round_up(config.GUARD, PAGE);
+    match pages.map(size + guard, 0) {
+        Result.Ok(p) => {
+            match p.fence(&[(0usize, guard)]) {
+                Result.Ok(q) => { return q.into_raw() + guard + size; }
+                Result.Err(r) => { panic.start_failed("runtime.start.macos_entry", 0, panic.errno_kind(r), "cannot protect the guard of main's stack", r); }
+            }
+        }
+        Result.Err(r) => { panic.start_failed("runtime.start.macos_entry", 0, panic.errno_kind(r), "cannot map main's stack", r); }
+    }
+}
+
+pub fn argc() -> usize {
+    return state.STATE.boot.argc();
+}
+
+pub fn arg(i: usize) -> usize {
+    return state.STATE.boot.arg(i);
+}
+
+pub fn env_at(i: usize) -> usize {
+    let mut es = state.STATE.boot.envs();
+    let mut k: usize = 0;
+    loop {
+        let e = es.next();
+        if e == 0 || k == i { return e; }
+        k = k + 1;
+    }
+}
+
+pub fn hwcap() -> (u64, u64) {
+    return (0, 0);
+}
+
+pub fn arg_c(i: usize) -> Option<bytes.Cs> {
+    let p = arg(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("entry: p is argument i, a string laid out by dyld") bytes.known(p));
+}
+
+pub struct Env {
+    es: state.Envs,
+}
+
+pub fn envs() -> Env {
+    return Env.{ es: state.STATE.boot.envs() };
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        let p = self.es.next();
+        if p == 0 { return Option.None; }
+        return Option.Some(unsafe("entry: p is an entry of envp, a string laid out by dyld") bytes.known(p));
+    }
+}
+
+pub fn env_c(i: usize) -> Option<bytes.Cs> {
+    let mut es = envs();
+    for _ in 0..i {
+        if es.es.next() == 0 { return Option.None; }
+    }
+    return es.next();
+}

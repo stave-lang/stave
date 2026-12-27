@@ -3,14 +3,30 @@ on:
   push:
     branches: [main]
     paths:
+      - compiler/a64/**
+      - compiler/be/**
+      - compiler/ir/**
       - compiler/obj/**
+      - compiler/opt/**
+      - compiler/prims/**
+      - compiler/src/**
       - runtime*/**
+      - std/**
+      - tests/ccall/**
       - tests/first-light/**
       - .github/workflows/platforms.yml
   pull_request:
     paths:
+      - compiler/a64/**
+      - compiler/be/**
+      - compiler/ir/**
       - compiler/obj/**
+      - compiler/opt/**
+      - compiler/prims/**
+      - compiler/src/**
       - runtime*/**
+      - std/**
+      - tests/ccall/**
       - tests/first-light/**
       - .github/workflows/platforms.yml
   workflow_dispatch:
@@ -77,12 +93,94 @@ jobs:
           "$READOBJ" --symbols out/first-light-macos
           "$READOBJ" --coff-imports out/first-light-windows.exe
           "$READOBJ" --coff-imports out/first-light-windows-arm64.exe
+          STAVE=target/seed/verify/release/B
+          STAVE_LLD=$(dirname "$LD64")
+          export STAVE_LLD
+          export STAVE_STD_DIR="$PWD"
+          mkdir -p out/macos-src
+          cat > out/macos-src/hello.stv << 'EOF'
+          import std.io;
+          fn main() -> i32 {
+              io.print("hello from macos\n");
+              return 7;
+          }
+          EOF
+          cat > out/macos-src/panic.stv << 'EOF'
+          import std.debug;
+          fn main() -> i32 {
+              debug.assert(false, "boom");
+              return 0;
+          }
+          EOF
+          cat > out/macos-src/heap.stv << 'EOF'
+          import std.cpu;
+          import std.io;
+          import std.vec;
+          fn main() -> i32 {
+              let mut v = vec.Vec::<u64>.new();
+              for i in 0u64..2_000_000u64 { v.push(i); }
+              let mut s: u64 = 0;
+              for i in 0..v.len() { s = s +% v[i]; }
+              if s != 1_999_999_000_000 { return 1; }
+              if cpu.features() & cpu.NEON == 0 { return 2; }
+              io.print("heap ok\n");
+              return 7;
+          }
+          EOF
+          mkdir -p out/macos-src/deep/src
+          cat > out/macos-src/deep/stave.toml << 'EOF'
+          name = "deep"
+          kind = "bin"
+
+          [run]
+          stack = "64MiB"
+          EOF
+          cat > out/macos-src/deep/src/main.stv << 'EOF'
+          import std.io;
+          import std.mem;
+          rec fn down(n: u32) -> u64 {
+              let mut a = [n as u64; 64];
+              if n == 0 { return a[0]; }
+              a[(n % 64) as usize] = down(n - 1);
+              return a[(n % 64) as usize] +% a[((n + 1) % 64) as usize];
+          }
+          fn main() -> i32 {
+              if down(40_000) != 800_020_000 { return 1; }
+              match io.write_all(99, mem.str_bytes("x")) {
+                  Result.Err(io.Error.Os(e)) => { if e != 9 { return 2; } }
+                  _ => { return 3; }
+              }
+              io.print("deep ok\n");
+              return 7;
+          }
+          EOF
+          "$STAVE" build out/macos-src/hello.stv --target aarch64-macos -o out/macos-hello
+          "$STAVE" build out/macos-src/heap.stv --release --target aarch64-macos -o out/macos-heap
+          "$STAVE" build out/macos-src/panic.stv --target aarch64-macos -o out/macos-panic
+          "$STAVE" build out/macos-src/deep --target aarch64-macos -o out/macos-deep
+          "$STAVE" build out/macos-src/deep --release --target aarch64-macos -o out/macos-deep-rel
+          "$STAVE" build tests/ccall/pkg --target aarch64-macos -o out/macos-ccall
+          "$STAVE" build tests/ccall/pkg --release --target aarch64-macos -o out/macos-ccall-rel
+          "$OBJDUMP" --macho --private-headers out/macos-hello
+          "$READOBJ" --symbols out/macos-hello
+          "$OBJDUMP" --macho --private-headers out/macos-ccall
+          cp tests/ccall/librec.c tests/ccall/librec.h out/
+      - run: sh tests/ccall/check_macos_link.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: first-light-macos
           path: |
             out/first-light-macos
             out/first-light-macos-nosig
+            out/macos-hello
+            out/macos-panic
+            out/macos-heap
+            out/macos-deep
+            out/macos-deep-rel
+            out/macos-ccall
+            out/macos-ccall-rel
+            out/librec.c
+            out/librec.h
           retention-days: 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -105,6 +203,12 @@ jobs:
           path: out
       - run: |
           set -eu
+          absent() {
+            if grep "$@"; then
+              echo "not allowed: grep $*" >&2
+              exit 1
+            fi
+          }
           sw_vers
           uname -a
           sip=$(csrutil status 2>&1 || true)
@@ -165,12 +269,79 @@ jobs:
             echo "::warning::SIP is disabled on this runner ($sip): kernel executed unsigned/tampered arm64 Mach-O (nosig=$nrc unsigned=$urc tampered=$trc); signature verified via codesign -v --strict"
           else
             test "$nrc" -ne 0 && test "$nrc" -ne 7
-            ! grep -q "from stave" out/nosig.txt
+            absent "from stave" out/nosig.txt
             test "$urc" -ne 0 && test "$urc" -ne 7
-            ! grep -q "from stave" out/unsigned.txt
+            absent "from stave" out/unsigned.txt
             test "$trc" -ne 0 && test "$trc" -ne 7
-            ! grep -q "from stave" out/tampered.txt
+            absent "from stave" out/tampered.txt
           fi
+          for bin in hello panic heap deep deep-rel ccall ccall-rel; do
+            chmod +x "out/macos-$bin"
+            codesign -v --strict "out/macos-$bin"
+          done
+          set +e
+          ./out/macos-hello > out/macos-hello.out
+          hrc=$?
+          set -e
+          echo "macos-hello exit=$hrc"
+          cat out/macos-hello.out
+          test "$hrc" -eq 7
+          printf 'hello from macos\n' | cmp - out/macos-hello.out
+          set +e
+          ./out/macos-heap > out/macos-heap.out 2> out/macos-heap.err
+          vrc=$?
+          set -e
+          echo "macos-heap exit=$vrc"
+          cat out/macos-heap.out out/macos-heap.err
+          test "$vrc" -eq 7
+          printf 'heap ok\n' | cmp - out/macos-heap.out
+          for bin in deep deep-rel; do
+            set +e
+            "./out/macos-$bin" > out/macos-deep.out 2> out/macos-deep.err
+            drc=$?
+            set -e
+            echo "macos-$bin exit=$drc"
+            cat out/macos-deep.out out/macos-deep.err
+            test "$drc" -eq 7
+            printf 'deep ok\n' | cmp - out/macos-deep.out
+          done
+          set +e
+          ./out/macos-panic > out/macos-panic.out 2> out/macos-panic.err
+          prc=$?
+          set -e
+          echo "macos-panic exit=$prc"
+          cat out/macos-panic.err
+          test "$prc" -eq 101
+          grep -q "panic: Assert" out/macos-panic.err
+          grep -q "boom" out/macos-panic.err
+          ( sleep 1; set +e; ./out/macos-panic 2>&1 >/dev/null; echo "$?" > out/macos-panic.rc ) | true
+          echo "macos-panic without a reader exit=$(cat out/macos-panic.rc)"
+          test "$(cat out/macos-panic.rc)" -eq 101
+          clang -shared -fPIC -O2 -Wall -Wextra -Werror -install_name @rpath/librec.dylib -o out/librec.dylib out/librec.c
+          codesign --force --sign - out/librec.dylib
+          for bin in ccall ccall-rel; do
+            set +e
+            DYLD_LIBRARY_PATH="$PWD/out" "./out/macos-$bin" > out/macos-ccall.out 2> out/macos-ccall.err
+            crc=$?
+            set -e
+            echo "macos-$bin exit=$crc"
+            cat out/macos-ccall.out
+            cat out/macos-ccall.err
+            test "$crc" -eq 0
+            grep -q "rec:ctor" out/macos-ccall.out
+            grep -q "rec:main_start" out/macos-ccall.out
+            grep -q "rec:main_end" out/macos-ccall.out
+            grep -q "rec:dtor" out/macos-ccall.out
+            set +e
+            DYLD_LIBRARY_PATH="$PWD/out" "./out/macos-$bin" exit7 > out/macos-ccall7.out 2> out/macos-ccall7.err
+            c7rc=$?
+            set -e
+            echo "macos-$bin exit7=$c7rc"
+            cat out/macos-ccall7.out
+            test "$c7rc" -eq 7
+            grep -q "rec:ctor" out/macos-ccall7.out
+            absent "rec:dtor" out/macos-ccall7.out
+          done
   windows-x64:
     needs: build
     runs-on: windows-latest

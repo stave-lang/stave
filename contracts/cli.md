@@ -73,9 +73,12 @@ Outputs and statuses of the code-generating commands:
   (exiting 127 with a message per missing function or loader error for a missing library), and starts
   through `__libc_start_main` so libc flushes stdio and runs destructors on normal exit. A panic
   still ends the process with 101 via `exit_group`. `build` refuses `kind = "lib"` packages that
-  reach an import, non-Linux targets that reach an import (such as `aarch64-none` and `wasm32`),
+  reach an import, non-C targets that reach an import (such as `aarch64-none` and `wasm32`),
   and targets without a code generator (`aarch64-linux+sve`, `aarch64-linux+sve2`), after
-  dumps/IR passes (exit 2). `check` skips
+  dumps/IR passes (exit 2). On `aarch64-macos`, `build` emits an arm64 Mach-O object, synthesizes
+  one text `.tbd` stub per reached library (default `/usr/lib/libSystem.B.dylib`), and invokes
+  `ld64.lld` (`STAVE_LLD` or `PATH`, exiting 2 if missing or failing) with
+  `-platform_version macos 14.4 14.4 -fixup_chains -adhoc_codesign`. `check` skips
   codegen, allows every target and libraries, and rejects `-o` (exit 2); `check` dumping no stage past `lir` stops at canonical `lowered`
   IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
 - `stave build` of a `kind = "lib"` package for x86-64 writes the object of a C library
@@ -514,8 +517,8 @@ Planned commands (exit codes as above):
 
 Common flags come after the subcommand (`stave build --release`, not `stave --release build`):
 
-- `--target T`: `x86_64-linux[-v2|-v3|-v4]` or `aarch64-linux[+sve|+sve2]`, `wasm32` /
-  `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
+- `--target T`: `x86_64-linux[-v2|-v3|-v4]`, `aarch64-linux[+sve|+sve2]`, `aarch64-none`,
+  `aarch64-macos`, `wasm32` / `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
   baseline (`-v2` or plain NEON).
 - `--features F,...` (planned): add CPU features beyond baseline.
 - `--alloc-check` (`build`, `run`): device allocator checks ([gpu-program.md](gpu-program.md)); without
@@ -636,11 +639,11 @@ unbounded/cyclic call stacks; a build that writes a C library refuses `[run]` in
 `extern "C"` imports come from: `zlib = "libz.so.1"` for `src/zlib.stv`, `"db.sqlite" = ".."` for
 `src/db/sqlite.stv`. The key is the module path without the package name, quoted when it has a dot;
 the value is the name the system's loader gets, unchanged. One module takes C functions from one
-library. A module without an entry takes them from the system library, `libc.so.6` on Linux; so does
-a program without a manifest. The tables merge as `[target.T.dependencies]` do, and each package has
-its own. Only the Linux targets have C libraries. Invalid entries are E1002 `link-*`, and one symbol
-from two libraries is E0812 `two-libraries`. A Linux build of a program that calls an import is
-still refused (exit 2).
+library. A module without an entry takes them from the system library, `libc.so.6` on Linux or
+`/usr/lib/libSystem.B.dylib` on `aarch64-macos`; so does a program without a manifest. The tables
+merge as `[target.T.dependencies]` do, and each package has its own. Only the Linux and
+`aarch64-macos` targets have C libraries. Invalid entries are E1002 `link-*`, and one symbol
+from two libraries is E0812 `two-libraries`.
 
 ## Bootstrap and pinned seed
 

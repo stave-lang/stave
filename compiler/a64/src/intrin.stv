@@ -416,6 +416,9 @@ fn emit_got_ccall(g: &mut cg.Cg, sym: u32, n: usize, args: cg.Args, res: u32) ->
 }
 
 fn emit_syscall(g: &mut cg.Cg, n: usize, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+    if profile.is_darwin(g.m.target) {
+        return Result.Err(cg.unsup("svc is not supported on aarch64-macos"));
+    }
     g.flush_all()?;
     if (args.n as usize) != n + 1 { return Result.Err(cg.bad("syscall argument count")); }
     for k in 0..n {
@@ -443,6 +446,9 @@ fn emit_call_on_stack(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.F
 }
 
 fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+    if profile.is_darwin(g.m.target) {
+        return Result.Err(cg.unsup("thread_clone is not supported on aarch64-macos"));
+    }
     g.flush_all()?;
     if args.n != 7 { return Result.Err(cg.bad("thread_clone argument count")); }
     let stub = g.cx.thread_sym;
@@ -697,7 +703,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.ThreadBlock => {
             g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("thread_block argument count")); }
-            if g.m.target == profile.TARGET_NONE {
+            if profile.is_darwin(g.m.target) {
+                cg.ck(g.a.mov(cg.X, cg.xr(0), cg.xr(28)))?;
+            } else if g.m.target == profile.TARGET_NONE {
                 cg.ck(g.a.mrs_tpidr_el1(cg.xr(0)))?;
             } else {
                 cg.ck(g.a.mrs_tpidr_el0(cg.xr(0)))?;
@@ -711,6 +719,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             g.flush_all()?;
             if args.n != 1 { return Result.Err(cg.bad("set_thread_block argument count")); }
             load_arg_x(g, args, 0, cg.xr(0))?;
+            if profile.is_darwin(g.m.target) {
+                return cg.ck(g.a.mov(cg.X, cg.xr(28), cg.xr(0)));
+            }
             if g.m.target == profile.TARGET_NONE {
                 return cg.ck(g.a.msr_tpidr_el1(cg.xr(0)));
             }
@@ -881,6 +892,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return Result.Ok(());
         }
         Intr.SvcImm => {
+            if profile.is_darwin(g.m.target) {
+                return Result.Err(cg.unsup("svc is not supported on aarch64-macos"));
+            }
             if args.n != 1 { return Result.Err(cg.bad("svc_imm argument count")); }
             let imm = const_u32_arg(g, args, 0, "svc_imm requires a constant u16 immediate")?;
             if imm >= 65536u32 { return Result.Err(cg.bad("svc_imm out of range (0..65536)")); }
@@ -948,12 +962,14 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return bind_x0(g, res);
         }
         Intr.DlOpen => {
+            if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_open is not supported on aarch64-macos")); }
             if !g.cx.is_dynamic() { return Result.Err(cg.unsup("intrinsic.dl_open on aarch64")); }
             if args.n != 2 { return Result.Err(cg.bad("dl_open argument count")); }
             let sym = g.cx.dl_open_sym;
             return emit_got_ccall(g, sym, 2, args, res);
         }
         Intr.DlSym => {
+            if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_sym is not supported on aarch64-macos")); }
             if args.n != 2 { return Result.Err(cg.bad("dl_sym argument count")); }
             if g.cx.is_dynamic() {
                 let sym = g.cx.dl_sym_sym;
@@ -964,6 +980,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return bind_x0(g, res);
         }
         Intr.DlError => {
+            if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_error is not supported on aarch64-macos")); }
             if args.n != 0 { return Result.Err(cg.bad("dl_error argument count")); }
             if g.cx.is_dynamic() {
                 let sym = g.cx.dl_error_sym;

@@ -2256,7 +2256,7 @@ fix = { description = "remove the `unsafe(\"..\")`" }
 code = "E0812"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol that C would not call the same way (`signature`: the count of params, `...`, and per param and result an int of another width, or below 64 bits another signedness, a float of another width, or an int, a float, a `bool`, a pointer, and no result against each other; all pointers are alike), two imports of one symbol from different libraries when no export has the name (`two-libraries`: `[target.<T>.link]`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
+rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol that C would not call the same way (`signature`: the count of params, `...`, and per param and result an int of another width, or below 64 bits another signedness, a float of another width, or an int, a float, a `bool`, a pointer, and no result against each other; all pointers are alike), two imports of one symbol from different libraries when no export has the name (`two-libraries`: `[target.<T>.link]`), an export with the name of a system library fn that the runtime of the target imports (`runtime`: on `aarch64-macos` `write`, `mmap`, `munmap`, `mprotect`, `pthread_sigmask`, `__error`, `_exit`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; in a `kind = \"lib\"` package for x86_64-linux also `library`: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`, and `linker`: the names a linker gives a meaning, `_init`, `_fini`, `_DYNAMIC`, `_GLOBAL_OFFSET_TABLE_`)"
 holes = { name = "name", library = "source", other = "source" }
 message = "C symbol `{name}` is exported twice"
 labels = [{ at = "primary", text = "second export" }, { at = "first", text = "first export" }]
@@ -2276,6 +2276,11 @@ fix = { description = "import `{name}` in modules of one library: `[target.<T>.l
 message = "C symbol `{name}` is reserved for the compiler"
 labels = [{ at = "primary", text = "reserved symbol" }]
 fix = { description = "rename the fn: `_start` and names starting `__stave` are defined by the compiler" }
+
+[diag.cases.runtime]
+message = "C symbol `{name}` is a system library fn that the runtime calls on this target"
+labels = [{ at = "primary", text = "the runtime's calls would reach this export" }]
+fix = { description = "rename the fn" }
 
 [diag.cases.library]
 message = "C symbol `{name}` is one of the runtime's own exports in a library"
