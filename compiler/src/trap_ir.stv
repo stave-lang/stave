@@ -1,0 +1,42 @@
+import lw_sub;
+import ir.bfindings;
+import ir.model;
+import ir.trap_rows;
+import prims.ragged;
+import std.vec;
+
+pub struct Kept {
+    pub m: model.Module,
+    pub rows: trap_rows.Rows,
+    pub fn_nodes: ragged.Ragged<u32>,
+    pub site_fid: vec.Vec<u32>,
+    pub site_off: vec.Vec<u32>,
+    pub unreached: vec.Vec<u32>,
+}
+
+pub struct Keep {
+    pub want: bool,
+    pub got: Option<Kept>,
+}
+
+pub fn keep(want: bool) -> Keep {
+    return Keep.{ want: want, got: Option.None };
+}
+
+impl Keep {
+    pub fn before(&self, m: &model.Module) -> Option<trap_rows.Labels> {
+        return if self.want then Option.Some(trap_rows.before(m)) else Option.None;
+    }
+
+    pub fn after(&mut self, m: model.Module, ls: Option<trap_rows.Labels>, rem: &bfindings.CheckRemoval, fn_nodes: ragged.Ragged<u32>, sub: lw_sub.SubLower) {
+        match &ls {
+            Option.Some(l) => {
+                let quiet = trap_rows.quiets(&m, &rem.removal, fn_nodes.rows());
+                let rows = trap_rows.after(&m, l, &trap_rows.Removed.{ proved: rem.proved.as_slice(), quiet: &quiet, clone_of: rem.removal.unchecked_from.as_slice() });
+                let lw_sub.SubLower.{ status: _, why: _, err_tok: _, err_msg: _, fn_nodes: _, unreached, site_fid, site_off } = sub;
+                self.got = Option.Some(Kept.{ m: m, rows: rows, fn_nodes: fn_nodes, site_fid: site_fid, site_off: site_off, unreached: unreached });
+            }
+            Option.None => {}
+        }
+    }
+}

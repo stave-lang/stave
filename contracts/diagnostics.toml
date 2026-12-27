@@ -1162,6 +1162,41 @@ labels = [{ at = "primary", text = "`{name}` means the module from here on, not 
 fix = { description = "rename the module, or import it under another name: `import {module} as other;`" }
 
 [[diag]]
+code = "E0225"
+severity = "error"
+area = "types"
+rule = "a constant index or sub-slice range that always traps `Bounds`: an index at or past the length of an array of known length; case `empty`: any index into an array of length 0, or `..=` end there; case `start` or `end`: a range that starts or ends past that length; case `end-inclusive`: a `..=` end at or past it; case `reversed`: a range of an array, slice, or `Vec` that starts past its end"
+holes = { index = "int", type = "type", last = "int", start = "int", end = "int", len = "int" }
+message = "index {index} is out of range for `{type}`"
+labels = [{ at = "primary", text = "past the end of the array" }]
+fix = { description = "index from 0 to {last}" }
+
+[diag.cases.empty]
+message = "index {index} into the empty array `{type}`"
+labels = [{ at = "primary", text = "the array has no elements" }]
+fix = { description = "an array of length 0 has no element: use a longer array, or remove the access" }
+
+[diag.cases.start]
+message = "range start {start} is past the end of `{type}`"
+labels = [{ at = "primary", text = "past the end of the array" }]
+fix = { description = "the last valid start is {len}" }
+
+[diag.cases.end]
+message = "range end {end} is past the end of `{type}`"
+labels = [{ at = "primary", text = "past the end of the array" }]
+fix = { description = "the last valid end is {len}" }
+
+[diag.cases.end-inclusive]
+message = "inclusive range end {end} is past the last element of `{type}`"
+labels = [{ at = "primary", text = "past the last element of the array" }]
+fix = { description = "end the range below {len} after `..=`, or at {len} or below after `..`" }
+
+[diag.cases.reversed]
+message = "range start {start} is past its end {end}"
+labels = [{ at = "primary", text = "a range that starts past its end" }]
+fix = { description = "write the lower bound first: a range counts up" }
+
+[[diag]]
 code = "E0300"
 severity = "error"
 area = "patterns"

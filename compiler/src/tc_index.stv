@@ -1,0 +1,76 @@
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import sigs;
+import source;
+import tc_rows;
+import tc_shift;
+import ir.types;
+
+const NONE: u32 = tc_rows.NONE;
+
+pub const C_EMPTY: u8 = 1;
+pub const C_START: u8 = 2;
+pub const C_END: u8 = 3;
+pub const C_END_INCL: u8 = 4;
+pub const C_REVERSED: u8 = 5;
+
+impl tc_rows.Typeck {
+    pub fn note_index(&mut self, c: usize, ty: u32) {
+        self.ix_row.push(c as% u32);
+        self.ix_ty.push(ty);
+        self.ix_at.push(self.fx.rows() as% u32);
+    }
+
+    pub fn index_ends(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+        for j in 0..self.ix_row.len() {
+            let c = self.ix_row.as_slice()[j] as usize;
+            let ty = self.ix_ty.as_slice()[j];
+            let at = self.ix_at.as_slice()[j] as usize;
+            let (known, n) = consteval.arr_len(&sg.cx.tab, ty);
+            if consteval.kind(tree, c) == node_kinds.KIND_RANGE_EXPR {
+                self.range_end(sg, ds, set, t, cut, tree, c, ty, at, known, n);
+                continue;
+            }
+            if !known { continue; }
+            let (st, v) = self.const_amount(sg, ds, set, t, cut, tree, c, true, at);
+            if st == tc_shift.AMT_VALUE && v >= n && !tc_shift.reported(sg, tree, c) { self.index_row(if n == 0 then C_EMPTY else 0u8, c, ty, v); }
+        }
+    }
+
+    fn range_end(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, c: usize, ty: u32, at: usize, known: bool, n: u64) {
+        let ks = tree.kids.row(c);
+        let l = self.base + ks[0] as usize;
+        let r = self.base + ks[1] as usize;
+        let incl = consteval.tk(t, tree.tok.as_slice()[r] - 1) == terminals.T_DOT_DOT_EQ;
+        let (sa, a) = self.const_amount(sg, ds, set, t, cut, tree, l, true, at);
+        let (sb, b) = self.const_amount(sg, ds, set, t, cut, tree, r, true, at);
+        let ka = sa == tc_shift.AMT_VALUE;
+        let kb = sb == tc_shift.AMT_VALUE;
+        let past_end = known && kb && (b > n || (incl && b == n));
+        let past_start = known && ka && a > n;
+        let reversed = ka && kb && a > b && (!incl || a - b > 1);
+        if !(past_end || past_start || reversed) || tc_shift.reported(sg, tree, c) { return; }
+        if past_end {
+            self.index_row(if !incl then C_END else if n == 0 then C_EMPTY else C_END_INCL, r, ty, b);
+            return;
+        }
+        if past_start {
+            self.index_row(C_START, l, ty, a);
+            return;
+        }
+        self.report(225, C_REVERSED, c as% u32, (b >> 32) as% u32, (a >> 32) as% u32, b as% u32);
+        let k = self.dg.x.len() - 1;
+        self.dg.x.as_mut_slice()[k] = a as% u32;
+    }
+
+    fn index_row(&mut self, case: u8, n: usize, ty: u32, v: u64) {
+        self.report(225, case, n as% u32, ty, (v >> 32) as% u32, NONE);
+        let k = self.dg.x.len() - 1;
+        self.dg.x.as_mut_slice()[k] = v as% u32;
+    }
+}

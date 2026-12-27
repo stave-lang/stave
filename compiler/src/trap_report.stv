@@ -1,0 +1,863 @@
+import bounds_report;
+import decls;
+import diag_effects;
+import diag_out;
+import effects;
+import effects_ir;
+import loops_cmd;
+import recursion;
+import text;
+import trap_kinds;
+import trap_words;
+import ir.bounds_kept;
+import ir.bounds_reason;
+import ir.bytes;
+import ir.grammar;
+import ir.trap_arith;
+import ir.trap_rows;
+import ir.traps;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const KINDS: usize = trap_rows.KINDS;
+const FORMS: usize = trap_kinds.FORMS;
+const CLASSES: usize = trap_kinds.CLASSES;
+const SHOWN: usize = 3;
+pub const EVERY_KIND: u8 = 255;
+
+pub struct Options {
+    pub unknown: bool,
+    pub json: bool,
+    pub kind: u8,
+}
+
+impl Copy for Options {}
+
+pub fn kind_named(name: &[u8]) -> Option<u8> {
+    for k in 0..KINDS { if text.eq_str(name, trap_kinds.kind_name(k)) { return Option.Some(k as% u8); } }
+    return Option.None;
+}
+
+pub fn kind_names() -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    push_kinds(&mut o, ~0u32);
+    return o;
+}
+
+fn is_machine(kind: usize) -> bool {
+    let k = kind as% u8;
+    return k == traps.PK_OUT_OF_MEMORY || k == traps.PK_STACK_OVERFLOW || k == traps.PK_UNSUPPORTED_CPU || k == traps.PK_DEADLOCK;
+}
+
+fn has(set: u32, kind: usize) -> bool {
+    return set & trap_arith.bit(kind as% u8) != 0;
+}
+
+fn class_words(rank: usize) -> &str {
+    return match rank {
+        trap_kinds.RANK_ALWAYS => "fails in every run that reaches it",
+        trap_kinds.RANK_TESTED => "a test on an operand is there, but it does not decide this",
+        trap_kinds.RANK_COUNTER => "a counter of a loop, with no bound the facts show",
+        trap_kinds.RANK_NO_FACT => "no fact about the operands",
+        trap_kinds.RANK_STEPS => "the search for facts stopped at its step limit",
+        trap_kinds.RANK_UNPROVEN => "the prover did not show the clause",
+        trap_kinds.RANK_STATED => "the source asks for this trap",
+        trap_kinds.RANK_UNCLASSED => "the check changed after it was given a class",
+        trap_kinds.RANK_GUARDED => "can not fail by the facts here, but the check stays",
+        trap_kinds.RANK_BY_TYPE => "can not fail for any value of its types, but the check stays",
+        trap_kinds.RANK_UNREACHED => "no run reaches it by the facts here",
+        _ => "nothing asked whether it can fail",
+    };
+}
+
+struct Tally {
+    own: vec.Vec<u64>,
+    forms: vec.Vec<u64>,
+    entry: vec.Vec<u64>,
+    at_call: vec.Vec<u64>,
+    inside: vec.Vec<u64>,
+    fns_own: vec.Vec<u64>,
+    fns_reach: vec.Vec<u64>,
+    outs: vec.Vec<u64>,
+    refused: vec.Vec<u64>,
+    left: vec.Vec<u64>,
+    stated: u64,
+    trap: u64,
+    with_own: u64,
+    entry_only: u64,
+    on_cycle: u64,
+}
+
+fn tally(o: &trap_kinds.Found) -> Tally {
+    let zeros = fn(n: usize) -> vec.Vec<u64> { return col.filled(n, 0u64); };
+    let mut c = Tally.{ own: zeros(KINDS * CLASSES), forms: zeros(KINDS * FORMS * CLASSES), entry: zeros(KINDS), at_call: zeros(KINDS), inside: zeros(KINDS), fns_own: zeros(KINDS), fns_reach: zeros(KINDS), outs: zeros(FORMS), refused: zeros(4), left: zeros(trap_kinds.LEFTS), stated: 0, trap: 0, with_own: 0, entry_only: 0, on_cycle: 0 };
+    for x in o.own.as_slice() {
+        let k = x.kind as usize;
+        if x.how == trap_rows.HOW_ENTRY {
+            c.entry[k] = c.entry[k] + 1;
+            continue;
+        }
+        let at = k * CLASSES + x.place.rank;
+        c.own[at] = c.own[at] + 1;
+        let form = (k * FORMS + x.place.form as usize) * CLASSES + x.place.rank;
+        c.forms[form] = c.forms[form] + 1;
+    }
+    for x in o.out.as_slice() {
+        c.outs[x.form as usize] = c.outs[x.form as usize] + 1;
+        if x.rank as usize == trap_kinds.RANK_STATED { c.stated = c.stated + 1; }
+        for k in 0..KINDS {
+            if has(x.at_call, k) { c.at_call[k] = c.at_call[k] + 1; }
+            if has(x.inside, k) { c.inside[k] = c.inside[k] + 1; }
+        }
+    }
+    for r in o.fns.as_slice() {
+        if r.trap { c.trap = c.trap + 1; }
+        if r.trap && r.own != 0 { c.with_own = c.with_own + 1; }
+        if !r.trap && r.entry { c.entry_only = c.entry_only + 1; }
+        if has(r.own, traps.PK_STACK_OVERFLOW as usize) { c.on_cycle = c.on_cycle + 1; }
+        for k in 0..KINDS {
+            if has(r.own, k) { c.fns_own[k] = c.fns_own[k] + 1; }
+            if has(r.reach, k) { c.fns_reach[k] = c.fns_reach[k] + 1; }
+        }
+        if r.trap { c.refused[0] = c.refused[0] + 1; }
+        for m in 1..4usize { if r.refused as u32 & (1u32 << m as% u32) != 0 { c.refused[m] = c.refused[m] + 1; } }
+    }
+    for l in o.left.as_slice() { c.left[l.why as usize] = c.left[l.why as usize] + 1; }
+    return c;
+}
+
+fn sum(xs: &[u64]) -> u64 {
+    let mut n: u64 = 0;
+    for x in xs { n = n + *x; }
+    return n;
+}
+
+view struct Page {
+    s: &trap_kinds.Src,
+    o: &trap_kinds.Found,
+    look: &trap_words.Look,
+    g: &grammar.Grammar,
+    lines: &diag_out.Lines,
+    cl_idx: &[u32],
+    opts: Options,
+}
+
+fn spot(p: &Page, span: (u32, u32, u32), pkg: u32) -> Spot {
+    let (l, c) = p.lines.line_col(span.0 as usize, span.1);
+    return Spot.{ file: span.0, line: l as% u32, col_n: c as% u32, pkg: pkg };
+}
+
+fn push_name(b: &mut vec.Vec<u8>, p: &Page, n: u32) {
+    let s = p.s;
+    let mut nm = vec.Vec::<u8>.new();
+    diag_effects.source_name(&mut nm, s.cg, p.cl_idx, s.sg, s.ds, s.md, s.nm, n);
+    b.extend_from_slice(nm.as_slice());
+}
+
+fn name_of(p: &Page, n: u32) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    push_name(&mut b, p, n);
+    return b;
+}
+
+fn push_kinds(b: &mut vec.Vec<u8>, set: u32) {
+    let mut first = true;
+    for k in 0..KINDS {
+        if !has(set, k) { continue; }
+        if !first { bytes.push_str(b, ", "); }
+        first = false;
+        bytes.push_str(b, trap_kinds.kind_name(k));
+    }
+}
+
+fn push_kind_list(b: &mut vec.Vec<u8>, key: &str, set: u32) {
+    bounds_report.push_key(b, key);
+    b.push(91);
+    let mut first = true;
+    for k in 0..KINDS {
+        if !has(set, k) { continue; }
+        if !first { b.push(44); }
+        first = false;
+        diag_out.push_json_string(b, mem.str_bytes(trap_kinds.kind_name(k)));
+    }
+    b.push(93);
+}
+
+fn push_number(b: &mut vec.Vec<u8>, key: &str, n: u64) {
+    bounds_report.push_key(b, key);
+    text.push_u64(b, n);
+}
+
+struct Spot {
+    file: u32,
+    line: u32,
+    col_n: u32,
+    pkg: u32,
+}
+
+impl Copy for Spot {}
+
+fn push_head(b: &mut vec.Vec<u8>, p: &Page, at: Spot, name: &[u8]) {
+    let mut file = vec.Vec::<u8>.new();
+    loops_cmd.push_report_file(&mut file, p.s.fl, p.s.ft, at.file as usize);
+    if !p.opts.json {
+        b.extend_from_slice(file.as_slice());
+        b.push(58);
+        text.push_u32(b, at.line);
+        b.push(58);
+        text.push_u32(b, at.col_n);
+        bytes.push_str(b, ": ");
+        b.extend_from_slice(name);
+        bytes.push_str(b, ": ");
+        return;
+    }
+    bounds_report.push_words(b, "file", file.as_slice());
+    push_number(b, "line", at.line as u64);
+    push_number(b, "col", at.col_n as u64);
+    bounds_report.push_words(b, "package", p.s.fl.pkg_name.get_ref(at.pkg as usize).as_bytes());
+    bounds_report.push_words(b, "fn", name);
+}
+
+fn start_json(b: &mut vec.Vec<u8>) {
+    bytes.push_str(b, "\{\"report\":\"trap-report\"");
+}
+
+fn push_needs(b: &mut vec.Vec<u8>, p: &Page, texts: &mut bounds_report.Texts, x: &trap_kinds.Own) {
+    let q = &x.place;
+    let k = q.row as usize;
+    let r = &p.s.kept.rows.base[k];
+    if q.rank == trap_kinds.RANK_NOT_LOOKED_AT && q.form < trap_rows.FORM_ADD { return; }
+    if q.form < trap_rows.FORM_ADD && x.kind == traps.PK_BOUNDS {
+        let line = texts.line(p.s.set.file(q.file as usize), q.file as usize, q.line as usize);
+        bounds_report.needed(&bounds_report.written(line, q.col_n), q.side, r.len, r.k, b);
+        return;
+    }
+    if q.form < trap_rows.FORM_ADD || q.form > trap_rows.FORM_CLAMP { return; }
+    let ty = p.s.kept.rows.ty[k];
+    let m = &p.s.kept.m;
+    let known = ty != NONE && vtypes.in_range(m, ty) && m.types.tag_of(ty) == types.TK_INT;
+    if !known && q.form != trap_rows.FORM_CLAMP { return; }
+    let (bits, signed) = if known then (vtypes.classify(m, ty).bits, vtypes.classify(m, ty).signed) else (0u32, false);
+    trap_words.wanted(p.look, trap_kinds.site_token(p.s, r.site), q.form, x.kind, bits, signed, b);
+}
+
+fn push_reason(b: &mut vec.Vec<u8>, p: &Page, x: &trap_kinds.Own, r: &bounds_kept.Row) {
+    let q = &x.place;
+    let by_bounds = trap_kinds.bounds_why(q.rank);
+    if x.kind == traps.PK_BOUNDS && by_bounds != trap_kinds.NO_CLASS {
+        let why = if r.why.why == by_bounds then r.why else bounds_reason.only(by_bounds);
+        bounds_report.push_why(b, p.g, q.form, q.side, why, r.turn);
+        return;
+    }
+    if r.why.why == bounds_reason.WHY_WEAK {
+        let past = r.why.slack +| 1;
+        bytes.push_str(b, if q.form == trap_rows.FORM_SUB then "the right side may be " else "the amount may be ");
+        text.push_u64(b, past);
+        bytes.push_str(b, if q.form == trap_rows.FORM_SUB then " above the left side" else " past the last bit");
+        return;
+    }
+    bytes.push_str(b, class_words(q.rank));
+}
+
+fn push_own(b: &mut vec.Vec<u8>, p: &Page, texts: &mut bounds_report.Texts, x: &trap_kinds.Own) {
+    let q = &x.place;
+    let k = q.row as usize;
+    let r = &p.s.kept.rows.base[k];
+    let m = &p.s.kept.m;
+    let sited = r.site != NONE && p.s.kept.site_fid[r.site as usize] != NONE;
+    let name = if sited then vec.Vec.from_slice(m.site_fn.row(r.site as usize)) else name_of(p, p.s.kept.fn_nodes.row(r.f as usize)[0]);
+    let mut need = vec.Vec::<u8>.new();
+    push_needs(&mut need, p, texts, x);
+    let (kind, form, class) = (trap_kinds.kind_name(x.kind as usize), trap_kinds.form_name(q.form as usize), trap_kinds.class_name(q.rank));
+    let at = Spot.{ file: q.file, line: q.line, col_n: q.col_n, pkg: x.pkg };
+    if !p.opts.json {
+        push_head(b, p, at, name.as_slice());
+        b.extend_from_slice(f"{kind} {form} {class}: ".as_bytes());
+        push_reason(b, p, x, r);
+        if need.len() > 0 {
+            bytes.push_str(b, "; needs ");
+            b.extend_from_slice(need.as_slice());
+        }
+        if x.how == trap_rows.HOW_ENTRY { bytes.push_str(b, "; left to the callers"); }
+        if x.how == trap_rows.HOW_CALLER { bytes.push_str(b, "; a run prints the place of the caller"); }
+        let (h, c) = (q.hits, q.copies);
+        if h < c { b.extend_from_slice(f"; in {h} of {c} instances".as_bytes()); }
+        b.push(10);
+        return;
+    }
+    let turned = q.rank == trap_kinds.RANK_LAST_TURN;
+    let near = r.why.why == bounds_reason.WHY_WEAK || r.why.why == bounds_reason.WHY_TYPE_RANGE;
+    start_json(b);
+    push_head(b, p, at, name.as_slice());
+    bounds_report.push_words(b, "form", mem.str_bytes(form));
+    bounds_report.push_words(b, "why", mem.str_bytes(class));
+    bounds_report.push_words(b, "op", if q.rank == trap_kinds.RANK_OPERAND then p.g.spell(r.why.op) else mem.str_bytes(""));
+    if near && trap_kinds.bounds_why(q.rank) == r.why.why { push_number(b, "slack", r.why.slack); } else { bounds_report.push_words(b, "slack", mem.str_bytes("")); }
+    bounds_report.push_flag(b, "only_last", turned, r.turn.only_last);
+    bounds_report.push_flag(b, "every_run", turned, r.turn.every_run);
+    bounds_report.push_words(b, "needs", need.as_slice());
+    push_number(b, "copies", q.copies as u64);
+    push_number(b, "hits", q.hits as u64);
+    bounds_report.push_words(b, "kind", mem.str_bytes(kind));
+    bounds_report.push_flag(b, "entry", true, x.how == trap_rows.HOW_ENTRY);
+    bounds_report.push_words(b, "place", mem.str_bytes(if x.how == trap_rows.HOW_CALLER then "caller" else "here"));
+    bytes.push_str(b, ",\"at_call\":[],\"inside\":[],\"to\":\{\},\"chain\":[]\}\n");
+}
+
+fn may_differ(p: &Page, x: &trap_kinds.Out) -> bool {
+    return x.back || x.form == trap_kinds.FORM_VALUE || x.form == trap_kinds.FORM_DROP || x.form == trap_kinds.FORM_SPAWN || x.form == trap_kinds.FORM_DISPATCH || trap_words.near(p.look, x.tok).clause;
+}
+
+fn push_out(b: &mut vec.Vec<u8>, p: &Page, x: &trap_kinds.Out) {
+    let name = name_of(p, x.node);
+    let chain = &p.o.chains.as_slice()[x.chain_lo as usize..(x.chain_lo + x.chain_n) as usize];
+    let (form, class) = (trap_kinds.form_name(x.form as usize), trap_kinds.class_name(x.rank as usize));
+    let at = Spot.{ file: x.file, line: x.line, col_n: x.col_n, pkg: x.pkg };
+    let named = x.form >= trap_kinds.FORM_CALL && x.form <= trap_kinds.FORM_DISPATCH && chain.len() > 0;
+    let by_caller = x.at_call != 0 && named && p.s.fl.pkg_builtin[x.pkg as usize];
+    let differs = x.at_call != 0 && x.form != trap_rows.FORM_REQUIRES && may_differ(p, x);
+    if !p.opts.json {
+        push_head(b, p, at, name.as_slice());
+        b.extend_from_slice(f"{form} {class}: ".as_bytes());
+        if x.at_call != 0 {
+            bytes.push_str(b, if by_caller then "traps at the place of the caller: " else if differs then "traps at this call or at the last one before it: " else "traps at this place: ");
+            push_kinds(b, x.at_call);
+        }
+        if x.inside != 0 {
+            bytes.push_str(b, if x.at_call != 0 then "; traps inside: " else "traps inside: ");
+            push_kinds(b, x.inside);
+        }
+        for k in 0..chain.len() {
+            bytes.push_str(b, if k == 0 then "; by " else " -> ");
+            push_name(b, p, chain[k]);
+        }
+        if x.form == trap_kinds.FORM_DROP { bytes.push_str(b, "; one row for all drops of the type in this fn"); }
+        if x.copies > 1 {
+            let c = x.copies;
+            b.extend_from_slice(f"; in {c} instances".as_bytes());
+        }
+        b.push(10);
+        return;
+    }
+    start_json(b);
+    push_head(b, p, at, name.as_slice());
+    bounds_report.push_words(b, "form", mem.str_bytes(form));
+    bounds_report.push_words(b, "why", mem.str_bytes(class));
+    bytes.push_str(b, ",\"op\":null,\"slack\":null,\"only_last\":null,\"every_run\":null,\"needs\":null");
+    push_number(b, "copies", x.copies as u64);
+    push_number(b, "hits", x.copies as u64);
+    bytes.push_str(b, ",\"kind\":null,\"entry\":false");
+    bounds_report.push_words(b, "place", mem.str_bytes(if x.at_call == 0 then "" else if by_caller then "caller" else if differs then "may-differ" else "here"));
+    push_kind_list(b, "at_call", x.at_call);
+    push_kind_list(b, "inside", x.inside);
+    bounds_report.push_key(b, "to");
+    b.push(123);
+    let mut first = true;
+    for k in 0..KINDS {
+        if x.ends[k] == NONE { continue; }
+        if !first { b.push(44); }
+        first = false;
+        diag_out.push_json_string(b, mem.str_bytes(trap_kinds.kind_name(k)));
+        b.push(58);
+        diag_out.push_json_string(b, name_of(p, x.ends[k]).as_slice());
+    }
+    b.push(125);
+    bounds_report.push_key(b, "chain");
+    b.push(91);
+    for k in 0..chain.len() {
+        if k > 0 { b.push(44); }
+        diag_out.push_json_string(b, name_of(p, chain[k]).as_slice());
+    }
+    bytes.push_str(b, "]\}\n");
+}
+
+fn push_fn(b: &mut vec.Vec<u8>, p: &Page, r: &trap_kinds.FnRow, at: Spot) {
+    let name = name_of(p, r.node);
+    if !p.opts.json {
+        push_head(b, p, at, name.as_slice());
+        bytes.push_str(b, "can trap: ");
+        push_kinds(b, r.reach);
+        if r.own != 0 {
+            bytes.push_str(b, "; by its own code: ");
+            push_kinds(b, r.own);
+        }
+        b.push(10);
+        return;
+    }
+    start_json(b);
+    bytes.push_str(b, ",\"fn_row\":true");
+    push_head(b, p, at, name.as_slice());
+    bytes.push_str(b, ",\"can_trap\":true");
+    push_kind_list(b, "own", r.own);
+    push_kind_list(b, "reach", r.reach);
+    bytes.push_str(b, "\}\n");
+}
+
+fn left_word(why: u8) -> &str {
+    return match why {
+        trap_kinds.LEFT_NO_INSTANCE => "no-instance",
+        trap_kinds.LEFT_DEVICE => "kernel",
+        trap_kinds.LEFT_TARGET => "other-target",
+        trap_kinds.LEFT_IMPORT => "import",
+        trap_kinds.LEFT_PROMISED => "import-without-trap",
+        _ => "no-checked-body",
+    };
+}
+
+fn left_text(why: u8) -> &str {
+    return match why {
+        trap_kinds.LEFT_NO_INSTANCE => "generic fns that nothing calls with types",
+        trap_kinds.LEFT_DEVICE => "kernels and the fns only kernels call",
+        trap_kinds.LEFT_TARGET => "fns that are not built for this target",
+        trap_kinds.LEFT_IMPORT => "`extern` imports, whose calls are rows of kind foreign",
+        trap_kinds.LEFT_PROMISED => "`extern` imports whose `without(trap)` is believed, not checked",
+        _ => "fns whose body the compiler did not check",
+    };
+}
+
+fn push_left(b: &mut vec.Vec<u8>, p: &Page, l: &trap_kinds.Left, at: Spot) {
+    let s = p.s;
+    let mut name = vec.Vec::<u8>.new();
+    let _ = recursion.fn_path(&mut name, s.sg, s.ds, s.md, s.nm, l.decl);
+    if !p.opts.json {
+        push_head(b, p, at, name.as_slice());
+        bytes.push_str(b, "not looked at: ");
+        bytes.push_str(b, left_word(l.why));
+        b.push(10);
+        return;
+    }
+    start_json(b);
+    bytes.push_str(b, ",\"fn_row\":true");
+    push_head(b, p, at, name.as_slice());
+    bytes.push_str(b, ",\"can_trap\":null");
+    bounds_report.push_words(b, "not_looked_at", mem.str_bytes(left_word(l.why)));
+    bytes.push_str(b, "\}\n");
+}
+
+fn push_fns(b: &mut vec.Vec<u8>, p: &Page, mask: u32) {
+    let s = p.s;
+    let (fns, left) = (p.o.fns.as_slice(), p.o.left.as_slice());
+    let mut at = vec.Vec::<Spot>.with_capacity(fns.len() + left.len());
+    for r in fns { at.push(spot(p, effects_ir.node_span(s.cg, s.ds, s.md, s.lx, s.set, s.t, r.node), r.pkg)); }
+    for l in left { at.push(spot(p, decls.span(s.ds, s.md, s.lx, s.set, s.t, l.decl), l.pkg)); }
+    let rank = s.ft.rank.as_slice();
+    let order = text.sorted(at.len(), fn(x: u32, y: u32) -> bool {
+        let (a, b) = (at[x as usize], at[y as usize]);
+        if a.file != b.file { return rank[a.file as usize] < rank[b.file as usize]; }
+        if a.line != b.line { return a.line < b.line; }
+        return if a.col_n != b.col_n then a.col_n < b.col_n else x < y;
+    });
+    for k in order.as_slice() {
+        let i = *k as usize;
+        if i >= fns.len() {
+            if !left[i - fns.len()].told { push_left(b, p, &left[i - fns.len()], at[i]); }
+        } else if fns[i].trap && fns[i].reach & mask != 0 {
+            push_fn(b, p, &fns[i], at[i]);
+        }
+    }
+}
+
+fn push_rows(b: &mut vec.Vec<u8>, p: &Page) -> u64 {
+    let mut texts = bounds_report.Texts.new(p.s.fl.abs_path.len());
+    let wants = fn(k: u8) -> bool { return p.opts.kind == EVERY_KIND || p.opts.kind == k; };
+    let mut n: u64 = 0;
+    let last = if p.opts.unknown then CLASSES else SHOWN;
+    for turn in 0..2 * last {
+        for x in p.o.own.as_slice() {
+            if x.place.rank != turn / 2 || x.place.later != (turn % 2 == 1) || !wants(x.kind) { continue; }
+            push_own(b, p, &mut texts, x);
+            n = n + 1;
+        }
+    }
+    if !p.opts.unknown { return n; }
+    let mask = if p.opts.kind == EVERY_KIND then ~0u32 else trap_arith.bit(p.opts.kind);
+    for x in p.o.out.as_slice() {
+        if (x.at_call | x.inside) & mask == 0 { continue; }
+        push_out(b, p, x);
+        n = n + 1;
+    }
+    push_fns(b, p, mask);
+    return n;
+}
+
+fn push_classes(b: &mut vec.Vec<u8>, xs: &[u64], zeros: bool, json: bool) {
+    let mut first = true;
+    for k in 0..CLASSES {
+        if xs[k] == 0 && !zeros { continue; }
+        if json {
+            push_number(b, trap_kinds.class_name(k), xs[k]);
+            continue;
+        }
+        bytes.push_str(b, if first then ": " else ", ");
+        first = false;
+        bytes.push_str(b, trap_kinds.class_name(k));
+        b.push(32);
+        text.push_u64(b, xs[k]);
+    }
+}
+
+fn row_of(xs: &[u64], k: usize) -> &[u64] from xs {
+    return &xs[k * CLASSES..(k + 1) * CLASSES];
+}
+
+struct PkgCount {
+    places: u64,
+    calls: u64,
+    fns: u64,
+    trap: u64,
+}
+
+impl Copy for PkgCount {}
+
+fn by_package(p: &Page) -> vec.Vec<PkgCount> {
+    let mut o = col.filled(p.s.fl.pkg_name.len(), PkgCount.{ places: 0, calls: 0, fns: 0, trap: 0 });
+    for x in p.o.own.as_slice() { if x.how != trap_rows.HOW_ENTRY { o[x.pkg as usize].places = o[x.pkg as usize].places + 1; } }
+    for x in p.o.out.as_slice() { o[x.pkg as usize].calls = o[x.pkg as usize].calls + 1; }
+    for r in p.o.fns.as_slice() {
+        o[r.pkg as usize].fns = o[r.pkg as usize].fns + 1;
+        if r.trap { o[r.pkg as usize].trap = o[r.pkg as usize].trap + 1; }
+    }
+    return o;
+}
+
+const SAID: &str = "trap-report: ";
+
+fn push_names(b: &mut vec.Vec<u8>, p: &Page, xs: &[u32]) {
+    for k in 0..xs.len() {
+        bytes.push_str(b, if k == 0 then ": " else ", ");
+        push_name(b, p, xs[k]);
+    }
+}
+
+fn push_calls_to(b: &mut vec.Vec<u8>, p: &Page, xs: &[trap_kinds.Spot]) {
+    for k in 0..xs.len() {
+        bytes.push_str(b, if k == 0 then ": " else ", ");
+        push_name(b, p, xs[k].node);
+        if xs[k].to == NONE { continue; }
+        bytes.push_str(b, " to ");
+        b.extend_from_slice(p.s.kept.m.fn_path.row(xs[k].to as usize));
+    }
+}
+
+fn other_places(c: &Tally) -> u64 {
+    return sum(row_of(c.own.as_slice(), trap_rows.KIND_OTHER as usize));
+}
+
+fn unclassed(c: &Tally) -> u64 {
+    let mut n: u64 = 0;
+    for k in 0..KINDS { n = n + row_of(c.own.as_slice(), k)[trap_kinds.RANK_UNCLASSED]; }
+    return n;
+}
+
+fn push_skipped(b: &mut vec.Vec<u8>, p: &Page, c: &Tally) {
+    let o = p.o;
+    let line = fn(b: &mut vec.Vec<u8>, what: &str, n: u64) { b.extend_from_slice(f"{SAID}not looked at: {what}: {n}".as_bytes()); };
+    for w in 0..trap_kinds.LEFTS {
+        line(b, left_text(w as% u8), c.left[w]);
+        b.push(10);
+    }
+    line(b, "`unsafe` marks, where a bad access is no trap", o.unsafes as u64);
+    b.push(10);
+    line(b, "fns that run code the call graph does not show", o.unseen as u64);
+    b.push(10);
+    line(b, "closures without code of their own", o.unreached as u64);
+    b.push(10);
+    line(b, "conditions the compiler decides, whose other arm has no code", o.decided as u64);
+    b.push(10);
+    line(b, "calls through a fn value that nothing reaches", o.open_calls.len() as u64);
+    push_calls_to(b, p, o.open_calls.as_slice());
+    b.push(10);
+    line(b, "calls that `without(trap)` does not see", o.edgeless.len() as u64);
+    push_calls_to(b, p, o.edgeless.as_slice());
+    b.push(10);
+    line(b, "fns of the runtime that can trap though `without(trap)` takes them", o.blind.len() as u64);
+    push_names(b, p, o.blind.as_slice());
+    b.push(10);
+    line(b, "places of no known kind", other_places(c));
+    b.push(10);
+    line(b, "places without a class", unclassed(c));
+    b.push(10);
+    line(b, "fns on no call cycle, whose depth of the stack is not measured", (o.fns.len() as u64) - c.on_cycle);
+    b.push(10);
+    b.extend_from_slice(f"{SAID}not looked at: the start of the program (CPU, relocations, memory), the start of a thread, the line a dispatch fn writes when it is traced, and faults that arrive as a signal\n".as_bytes());
+    if bytes.is_wasm_target(p.s.target) { b.extend_from_slice(f"{SAID}not looked at: a copy of 4 GiB or more, which traps on this target\n".as_bytes()); }
+}
+
+fn checks(o: &trap_kinds.Found) -> [(&str, u64); 7] {
+    return [
+        ("unexplained", o.unexplained.len() as u64),
+        ("extra", o.extra.len() as u64),
+        ("kinds_without_a_row", o.rowless.len() as u64),
+        ("traps_without_a_row", o.silent as u64),
+        ("classes_without_a_row", o.stray as u64),
+        ("rows_without_a_fn", o.nodeless as u64),
+        ("rows_without_a_place", o.placeless as u64),
+    ];
+}
+
+fn mode_name(k: usize) -> &str {
+    return match k {
+        0 => "now",
+        1 => "machine_allowed",
+        2 => "safe_removed",
+        _ => "stated_allowed",
+    };
+}
+
+fn mode_text(k: usize) -> &str {
+    return match k {
+        0 => "`without(trap)` as it is",
+        1 => "traps of the machine allowed",
+        2 => "and guarded and by-type places proved",
+        _ => "and stated traps and contracts allowed",
+    };
+}
+
+fn push_people(b: &mut vec.Vec<u8>, p: &Page, c: &Tally, rows: u64) {
+    let o = p.o;
+    let put = fn(b: &mut vec.Vec<u8>, what: &str, n: u64) {
+        bytes.push_str(b, what);
+        b.push(32);
+        text.push_u64(b, n);
+    };
+    for turn in 0..2usize {
+        for k in 0..KINDS {
+            if is_machine(k) != (turn == 1) { continue; }
+            let xs = row_of(c.own.as_slice(), k);
+            let kind = trap_kinds.kind_name(k);
+            b.extend_from_slice(f"{SAID}{kind}".as_bytes());
+            bytes.push_str(b, if turn == 1 then " (depends on the machine): " else ": ");
+            put(b, "places", sum(xs));
+            put(b, ", calls that trap", c.at_call[k]);
+            put(b, ", calls with a place inside", c.inside[k]);
+            put(b, ", entry checks left to callers", c.entry[k]);
+            put(b, ", fns with a place", c.fns_own[k]);
+            put(b, ", fns that reach one", c.fns_reach[k]);
+            b.push(10);
+            if sum(xs) == 0 { continue; }
+            b.extend_from_slice(f"{SAID}  classes".as_bytes());
+            push_classes(b, xs, true, false);
+            b.push(10);
+            for f in trap_rows.FORM_ADD as usize..trap_rows.FORM_REM as usize + 1 {
+                let ys = row_of(c.forms.as_slice(), k * FORMS + f);
+                let (form, n) = (trap_kinds.form_name(f), sum(ys));
+                if n == 0 { continue; }
+                b.extend_from_slice(f"{SAID}  {form} {n}".as_bytes());
+                push_classes(b, ys, false, false);
+                b.push(10);
+            }
+        }
+    }
+    let n_out = o.out.len();
+    b.extend_from_slice(f"{SAID}calls {n_out}".as_bytes());
+    for f in trap_rows.FORM_REQUIRES as usize..FORMS {
+        bytes.push_str(b, if f == trap_rows.FORM_REQUIRES as usize then ": " else ", ");
+        put(b, trap_kinds.form_name(f), c.outs[f]);
+    }
+    put(b, "; stated", c.stated);
+    b.push(10);
+    let n_fns = o.fns.len();
+    b.extend_from_slice(f"{SAID}fns {n_fns}: ".as_bytes());
+    put(b, "can trap", c.trap);
+    put(b, ", with a place of their own", c.with_own);
+    put(b, ", only through other fns", c.trap - c.with_own);
+    put(b, ", only by a check left to callers", c.entry_only);
+    b.push(10);
+    bytes.push_str(b, SAID);
+    bytes.push_str(b, "fns refused: ");
+    for m in 0..4usize {
+        if m > 0 { bytes.push_str(b, ", "); }
+        put(b, mode_text(m), c.refused[m]);
+    }
+    b.push(10);
+    if p.s.all {
+        let ps = by_package(p);
+        for k in 0..ps.len() {
+            let (name, x) = (p.s.fl.pkg_name.get_ref(k), ps[k]);
+            b.extend_from_slice(f"{SAID}package {name}: places {x.places}, calls {x.calls}, fns {x.fns}, can trap {x.trap}\n".as_bytes());
+        }
+    }
+    push_skipped(b, p, c);
+    bytes.push_str(b, SAID);
+    bytes.push_str(b, "checks of this report, each must be 0: ");
+    let cs = checks(o);
+    for k in 0..cs.len() {
+        if k > 0 { bytes.push_str(b, ", "); }
+        let (name, n) = cs[k];
+        for c in mem.str_bytes(name) { b.push(if *c == 95 then 32 else *c); }
+        b.push(32);
+        text.push_u64(b, n);
+    }
+    b.push(10);
+    for x in [("unexplained", o.unexplained.as_slice()), ("extra", o.extra.as_slice()), ("kinds without a row", o.rowless.as_slice())] {
+        if x.1.len() == 0 { continue; }
+        bytes.push_str(b, SAID);
+        bytes.push_str(b, x.0);
+        push_names(b, p, x.1);
+        b.push(10);
+    }
+    let hidden = all_places(p) - rows;
+    b.extend_from_slice(f"{SAID}{hidden} places not printed; --unknown prints all, --unknown --kind K those of one kind\n".as_bytes());
+}
+
+fn all_places(p: &Page) -> u64 {
+    return p.o.own.len() as u64 + p.o.out.len() as u64;
+}
+
+fn push_name_list(b: &mut vec.Vec<u8>, p: &Page, key: &str, xs: &[u32]) {
+    bounds_report.push_key(b, key);
+    b.push(91);
+    for k in 0..xs.len() {
+        if k > 0 { b.push(44); }
+        diag_out.push_json_string(b, name_of(p, xs[k]).as_slice());
+    }
+    b.push(93);
+}
+
+fn push_call_list(b: &mut vec.Vec<u8>, p: &Page, key: &str, xs: &[trap_kinds.Spot]) {
+    bounds_report.push_key(b, key);
+    b.push(91);
+    for k in 0..xs.len() {
+        if k > 0 { b.push(44); }
+        bytes.push_str(b, "\{\"fn\":");
+        diag_out.push_json_string(b, name_of(p, xs[k].node).as_slice());
+        bounds_report.push_words(b, "to", if xs[k].to == NONE then mem.str_bytes("") else p.s.kept.m.fn_path.row(xs[k].to as usize));
+        b.push(125);
+    }
+    b.push(93);
+}
+
+fn open_key(b: &mut vec.Vec<u8>, key: &str) {
+    bounds_report.push_key(b, key);
+    b.push(123);
+}
+
+fn close_key(b: &mut vec.Vec<u8>) {
+    b.push(125);
+}
+
+fn first_number(b: &mut vec.Vec<u8>, key: &str, n: u64) {
+    diag_out.push_json_string(b, mem.str_bytes(key));
+    b.push(58);
+    text.push_u64(b, n);
+}
+
+fn push_summary(b: &mut vec.Vec<u8>, p: &Page, c: &Tally, rows: u64) {
+    let o = p.o;
+    start_json(b);
+    bytes.push_str(b, ",\"summary\":true");
+    push_number(b, "rows", rows);
+    push_number(b, "not_printed", all_places(p) - rows);
+    bounds_report.push_key(b, "kinds");
+    b.push(91);
+    for k in 0..KINDS {
+        if k > 0 { b.push(44); }
+        let xs = row_of(c.own.as_slice(), k);
+        b.push(123);
+        first_number(b, "places", sum(xs));
+        bounds_report.push_words(b, "kind", mem.str_bytes(trap_kinds.kind_name(k)));
+        bounds_report.push_flag(b, "machine", true, is_machine(k));
+        push_classes(b, xs, true, true);
+        push_number(b, "at_call", c.at_call[k]);
+        push_number(b, "inside", c.inside[k]);
+        push_number(b, "entry", c.entry[k]);
+        push_number(b, "fns_with_a_place", c.fns_own[k]);
+        push_number(b, "fns_that_reach_one", c.fns_reach[k]);
+        b.push(125);
+    }
+    b.push(93);
+    bounds_report.push_key(b, "operators");
+    b.push(91);
+    let mut first = true;
+    for k in 0..KINDS {
+        for f in trap_rows.FORM_ADD as usize..trap_rows.FORM_REM as usize + 1 {
+            let ys = row_of(c.forms.as_slice(), k * FORMS + f);
+            if sum(ys) == 0 { continue; }
+            if !first { b.push(44); }
+            first = false;
+            b.push(123);
+            first_number(b, "places", sum(ys));
+            bounds_report.push_words(b, "kind", mem.str_bytes(trap_kinds.kind_name(k)));
+            bounds_report.push_words(b, "form", mem.str_bytes(trap_kinds.form_name(f)));
+            push_classes(b, ys, true, true);
+            b.push(125);
+        }
+    }
+    b.push(93);
+    open_key(b, "calls");
+    first_number(b, "all", o.out.len() as u64);
+    for f in trap_rows.FORM_REQUIRES as usize..FORMS { push_number(b, trap_kinds.form_name(f), c.outs[f]); }
+    push_number(b, "stated", c.stated);
+    close_key(b);
+    open_key(b, "fns");
+    first_number(b, "all", o.fns.len() as u64);
+    push_number(b, "can_trap", c.trap);
+    push_number(b, "with_a_place", c.with_own);
+    push_number(b, "only_through_others", c.trap - c.with_own);
+    push_number(b, "only_by_entry", c.entry_only);
+    push_number(b, "on_a_cycle", c.on_cycle);
+    close_key(b);
+    open_key(b, "refused");
+    for m in 0..4usize { if m == 0 { first_number(b, mode_name(m), c.refused[m]); } else { push_number(b, mode_name(m), c.refused[m]); } }
+    close_key(b);
+    bounds_report.push_key(b, "packages");
+    b.push(91);
+    let ps = by_package(p);
+    first = true;
+    for k in 0..ps.len() {
+        if !trap_kinds.looked(p.s, k as% u32) { continue; }
+        if !first { b.push(44); }
+        first = false;
+        b.push(123);
+        first_number(b, "places", ps[k].places);
+        bounds_report.push_words(b, "package", p.s.fl.pkg_name.get_ref(k).as_bytes());
+        push_number(b, "calls", ps[k].calls);
+        push_number(b, "fns", ps[k].fns);
+        push_number(b, "can_trap", ps[k].trap);
+        b.push(125);
+    }
+    b.push(93);
+    open_key(b, "not_looked_at");
+    for w in 0..trap_kinds.LEFTS { if w == 0 { first_number(b, left_word(0), c.left[0]); } else { push_number(b, left_word(w as% u8), c.left[w]); } }
+    push_number(b, "unsafe", o.unsafes as u64);
+    push_number(b, "unseen_code", o.unseen as u64);
+    push_number(b, "closures", o.unreached as u64);
+    push_number(b, "decided_conditions", o.decided as u64);
+    push_number(b, "no_kind", other_places(c));
+    push_number(b, "no_class", unclassed(c));
+    push_number(b, "stack_depth", o.fns.len() as u64 - c.on_cycle);
+    push_call_list(b, p, "value_calls", o.open_calls.as_slice());
+    push_call_list(b, p, "unseen_calls", o.edgeless.as_slice());
+    push_name_list(b, p, "runtime_fns", o.blind.as_slice());
+    bytes.push_str(b, ",\"start\":true,\"thread_start\":true,\"dispatch_trace\":true,\"signals\":true");
+    bounds_report.push_flag(b, "copy_of_4_gib", true, bytes.is_wasm_target(p.s.target));
+    close_key(b);
+    open_key(b, "checks");
+    let cs = checks(o);
+    for k in 0..cs.len() { if k == 0 { first_number(b, cs[k].0, cs[k].1); } else { push_number(b, cs[k].0, cs[k].1); } }
+    close_key(b);
+    push_name_list(b, p, "unexplained", o.unexplained.as_slice());
+    push_name_list(b, p, "extra", o.extra.as_slice());
+    push_name_list(b, p, "kinds_without_a_row", o.rowless.as_slice());
+    bytes.push_str(b, "\}\n");
+}
+
+pub fn render(s: &trap_kinds.Src, opts: Options) -> vec.Vec<u8> {
+    let o = trap_kinds.find(s);
+    let g = grammar.Grammar.new();
+    let need = col.filled(s.ft.rank.len(), true);
+    let lines = diag_out.Lines.of_needed(s.set, s.ft, need.as_slice());
+    let cl_idx = effects.cl_index_table(s.cg);
+    let look = trap_words.Look.{ lx: s.lx, set: s.set, t: s.t, cut: s.cut, tree: s.tree };
+    let p = Page.{ s: s, o: &o, look: &look, g: &g, lines: &lines, cl_idx: cl_idx.as_slice(), opts: opts };
+    let mut b = vec.Vec::<u8>.new();
+    let rows = push_rows(&mut b, &p);
+    let c = tally(&o);
+    if opts.json { push_summary(&mut b, &p, &c, rows); } else { push_people(&mut b, &p, &c, rows); }
+    return b;
+}

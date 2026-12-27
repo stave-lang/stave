@@ -1,0 +1,217 @@
+import bounds_report;
+import build_cmd;
+import dup;
+import fmt_cmd;
+import test_build_cmd;
+import test_kit;
+import text;
+import ir.bounds_kept;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn ran(src: &str, all: bool, unknown: bool, json: bool) -> vec.Vec<u8> {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.report = build_cmd.REPORT_BOUNDS;
+    cli.report_all = all;
+    cli.report_unknown = unknown;
+    cli.json = json;
+    let r = test_build_cmd.run_disk_cli(src, &mut cli);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, text.string_of(r.err.as_slice()).as_str());
+    match &r.bounds {
+        Option.Some(o) => {
+            debug.assert(o.status == dup.REP_OK, text.string_of(o.msg.as_slice()).as_str());
+            return vec.Vec.from_slice(o.text.as_slice());
+        }
+        Option.None => { return vec.Vec::<u8>.new(); }
+    }
+}
+
+fn gate_program() -> string.String {
+    return io.read_to_string(test_kit.repo("tests/conformance/driver/bounds_report.stv").as_str()).unwrap();
+}
+
+fn picked(b: &[u8], w: &str, want: bool) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    let mut lo: usize = 0;
+    for k in 0..b.len() {
+        if b[k] != 10 { continue; }
+        if test_kit.has(&b[lo..k], w) == want { o.extend_from_slice(&b[lo..k + 1]); }
+        lo = k + 1;
+    }
+    return o;
+}
+
+fn has_row(out: &[u8], name: &str, form: &str, why: &str, need: &str) {
+    let head = f"\"fn\":\"main.{name}\",\"form\":\"{form}\",\"why\":\"{why}\",";
+    let rest = if need.len() == 0 then string.String.from_str("\"needs\":null") else f"\"needs\":\"{need}\"";
+    let row = picked(picked(out, head.as_str(), true).as_slice(), rest.as_str(), true);
+    let near = text.string_of(picked(out, f"\"fn\":\"main.{name}\"".as_str(), true).as_slice());
+    debug.assert(row.len() > 0, f"{head} {rest}: {near}".as_str());
+}
+
+test fn every_form_and_every_class_has_its_row() {
+    let src = gate_program();
+    let out = ran(src.as_str(), false, true, true);
+    let o = out.as_slice();
+    has_row(o, "past", "index", "always", "xs.len() < xs.len()");
+    has_row(o, "inclusive", "index", "last-turn", "i < xs.len()");
+    has_row(o, "pairs", "index", "last-turn", "i + 1 < xs.len()");
+    has_row(o, "ten_of_five", "array", "last-turn", "i < 5");
+    has_row(o, "windows", "slice", "last-turn", "i + 2 <= xs.len()");
+    has_row(o, "local_vec", "index", "last-turn", "i < v.len()");
+    has_row(o, "given_vec", "index", "last-turn", "i < v.len()");
+    has_row(o, "at_most", "index", "weak", "i < xs.len()");
+    has_row(o, "shifted", "index", "weak", "i + N < xs.len()");
+    has_row(o, "cut_after", "slice", "weak", "n + 1 <= xs.len()");
+    has_row(o, "chunk", "index", "weak", "the index + 3 < the length");
+    has_row(o, "other_than_len", "index", "not-equal", "i < xs.len()");
+    has_row(o, "by_type", "array", "type-range", "(k as usize) < 5");
+    has_row(o, "other_length", "index", "no-chain", "i < xs.len()");
+    has_row(o, "from_memory", "index", "operand", "*at < xs.len()");
+    has_row(o, "no_test", "index", "no-fact", "i < xs.len()");
+    has_row(o, "no_test_of_a_range", "slice", "no-fact", "b <= xs.len()");
+    has_row(o, "after_first", "slice", "no-chain", "1 <= xs.len()");
+    has_row(o, "far", "index", "overflow", "k < xs.len()");
+    has_row(o, "by_mask", "lanes", "not-looked-at", "");
+    has_row(o, "aligned", "alignment", "not-looked-at", "");
+    has_row(o, "no_tail", "tail", "not-looked-at", "");
+    debug.assert(!test_kit.has(o, "\"copies\":1,\"hits\":2"), "both tests of a range are one check");
+    debug.assert(!test_kit.has(o, "main.right") && !test_kit.has(o, "main.never"), "no row for a proved check or one no run reaches");
+    debug.assert(text.eq(o, ran(src.as_str(), false, true, true).as_slice()), "two runs give the same bytes");
+}
+
+test fn a_search_that_ran_out_of_steps_has_its_row() {
+    let mut src = string.String.from_str("fn steps(xs: &[u32], i: usize) -> u32 {\n");
+    for k in 1u32..81u32 { src.push_str(f"    if i >= xs.len() +% {k} \{ return {k}; \}\n".as_str()); }
+    src.push_str("    return xs[i];\n}\nfn main() {\n    let xs: [u32; 3] = [1, 2, 3];\n    let _ = steps(&xs, 1);\n}\n");
+    has_row(ran(src.as_str(), false, true, true).as_slice(), "steps", "index", "steps", "i < xs.len()");
+}
+
+test fn a_turn_is_told_with_the_runs_it_fails_in() {
+    let src = gate_program();
+    let out = ran(src.as_str(), false, false, true);
+    for name in ["inclusive", "pairs", "windows", "local_vec", "given_vec"] {
+        let row = picked(out.as_slice(), f"\"fn\":\"main.{name}\"".as_str(), true);
+        debug.assert(test_kit.has(row.as_slice(), "\"only_last\":true,\"every_run\":true"), text.string_of(row.as_slice()).as_str());
+    }
+    let five = picked(out.as_slice(), "\"fn\":\"main.ten_of_five\"", true);
+    debug.assert(test_kit.has(five.as_slice(), "\"only_last\":false,\"every_run\":true"), "the last five turns");
+    let stops = picked(out.as_slice(), "\"fn\":\"main.sentinel\"", true);
+    debug.assert(test_kit.has(stops.as_slice(), "\"why\":\"last-turn\"") && test_kit.has(stops.as_slice(), "\"every_run\":false"), "a loop that may stop before");
+}
+
+test fn the_default_rows_are_the_first_three_classes_and_the_counts_do_not_change() {
+    let src = gate_program();
+    for json in [false, true] {
+        let few = ran(src.as_str(), false, false, json);
+        let many = ran(src.as_str(), false, true, json);
+        let mark = if json then "\"summary\":true" else "bounds-report: ";
+        let every = picked(many.as_slice(), mark, false);
+        let mut rows = vec.Vec.from_slice(every.as_slice());
+        for w in ["not-equal", "type-range", "no-chain", "operand", "no-fact", "overflow", "steps", "not-looked-at"] {
+            let said = if json then f"\"why\":\"{w}\"" else f" {w}: ";
+            rows = picked(rows.as_slice(), said.as_str(), false);
+        }
+        debug.assert(rows.len() > 0 && rows.len() < every.len(), "both kinds of rows are there");
+        debug.assert(text.eq(rows.as_slice(), picked(few.as_slice(), mark, false).as_slice()), "the same rows of the three classes");
+        let (a, b) = (picked(few.as_slice(), mark, true), picked(many.as_slice(), mark, true));
+        let start = if json then "\"always\":" else "always ";
+        debug.assert(text.eq(tail_from(a.as_slice(), start), tail_from(b.as_slice(), start)), "the same counts");
+    }
+}
+
+fn tail_from(b: &[u8], w: &str) -> &[u8] from b {
+    let n = mem.str_bytes(w);
+    for k in 0..b.len() {
+        if text.starts_with(&b[k..b.len()], n) { return &b[k..b.len()]; }
+    }
+    return &b[0..0];
+}
+
+test fn the_rows_of_the_root_are_the_same_with_the_other_packages() {
+    let src = gate_program();
+    let own = ran(src.as_str(), false, true, true);
+    let all = ran(src.as_str(), true, true, true);
+    let rows = picked(own.as_slice(), "\"summary\":true", false);
+    let first = picked(own.as_slice(), "\"fn\":\"main.past\"", true);
+    let pkg = tail_from(first.as_slice(), "\"package\":\"");
+    let mut n: usize = 11;
+    while n < pkg.len() && pkg[n] != 34 { n = n + 1; }
+    let mark = text.string_of(&pkg[0..n + 1]);
+    debug.assert(n > 11 && rows.len() > 0, "the package has a name");
+    debug.assert(text.eq(rows.as_slice(), picked(all.as_slice(), mark.as_str(), true).as_slice()), "the rows of the root");
+    let others = picked(picked(all.as_slice(), mark.as_str(), false).as_slice(), "\"summary\":true", false);
+    debug.assert(others.len() > 0 && test_kit.has(others.as_slice(), "\"package\":\"std\""), "std has rows of its own");
+    debug.assert(test_kit.has(all.as_slice(), "\"built_in\":") && !test_kit.has(own.as_slice(), "\"built_in\":"), "the built-in rows are counted apart");
+}
+
+test fn the_instances_of_a_fn_share_a_row() {
+    let src = "fn at<const N: usize>(xs: &[u32], i: usize) -> u32 {\n    if i < xs.len() { return xs[i + N]; }\n    return 0;\n}\nfn main() {\n    let xs: [u32; 4] = [1, 2, 3, 4];\n    let _ = at::<0>(&xs, 1) +% at::<1>(&xs, 1) +% at::<2>(&xs, 1);\n}\n";
+    let out = ran(src, false, false, true);
+    debug.assert(test_kit.count(out.as_slice(), "\"fn\":") == 1 && test_kit.has(out.as_slice(), "\"copies\":3,\"hits\":2"), text.string_of(out.as_slice()).as_str());
+    let said = ran(src, false, false, false);
+    debug.assert(test_kit.has(said.as_slice(), "; needs i + N < xs.len(); in 2 of 3 instances\n"), text.string_of(said.as_slice()).as_str());
+}
+
+test fn a_constant_of_an_instance_past_an_array_always_fails() {
+    let src = "fn at<const N: usize>(xs: &[u32; 4]) -> u32 {\n    return xs[N];\n}\nfn cut<const N: usize>(xs: &[u32; 4]) -> usize {\n    return xs[N..].len();\n}\nfn main() {\n    let xs: [u32; 4] = [1, 2, 3, 4];\n    let _ = at::<5>(&xs);\n    let _ = cut::<5>(&xs);\n}\n";
+    let out = ran(src, false, false, true);
+    has_row(out.as_slice(), "at", "index", "always", "N < 4");
+    has_row(out.as_slice(), "cut", "slice", "always", "");
+}
+
+test fn the_checks_of_kernels_are_left_out() {
+    let src = "import std.gpu;\nkernel fn k(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {\n    let a: [u32; 4] = [1, 2, 3, 4];\n    match y.at(t) {\n        Option.Some(p) => { *p = a[n as usize]; }\n        Option.None => {}\n    }\n}\nfn start(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<gpu.Launch, gpu.Error> from s + y {\n    return k.launch(s, gpu.Grid1.cover(4, 32), 9, y);\n}\nfn own(xs: &[u32]) -> u32 {\n    return xs[xs.len()];\n}\nfn main() {\n    let _ = (start, own);\n}\n";
+    let out = ran(src, false, true, true);
+    has_row(out.as_slice(), "own", "index", "always", "xs.len() < xs.len()");
+    debug.assert(test_kit.count(out.as_slice(), "\"fn\":") == 1, text.string_of(out.as_slice()).as_str());
+}
+
+test fn right_loops_print_only_the_summary() {
+    let src = "import std.mem;\nfn sum(xs: &[u32]) -> u32 {\n    let mut t: u32 = 0;\n    for i in 0..xs.len() { t = t +% xs[i]; }\n    return t;\n}\nfn first(xs: &[u32], n: usize) -> u32 {\n    let mut t: u32 = 0;\n    for i in 0..n { t = t +% xs[i]; }\n    return t;\n}\nfn find(xs: &[u32], x: u32) -> usize {\n    let mut lo: usize = 0;\n    let mut hi = xs.len();\n    while lo < hi {\n        let mid = lo + (hi - lo) / 2;\n        if xs[mid] < x { lo = mid + 1; } else { hi = mid; }\n    }\n    return lo;\n}\nfn words(b: &[u8]) -> usize {\n    let mut at: usize = 0;\n    let mut n: usize = 0;\n    for i in 0..b.len() + 1 {\n        if i == b.len() || b[i] == 32 {\n            n = n + b[at..i].len();\n            at = i + 1;\n        }\n    }\n    return n;\n}\nfn main() {\n    let xs: [u32; 3] = [1, 2, 3];\n    let _ = sum(&xs) +% first(&xs, 2);\n    let _ = find(&xs, 2) + words(mem.str_bytes(\"a b\"));\n}\n";
+    let out = ran(src, false, false, false);
+    debug.assert(text.starts_with(out.as_slice(), mem.str_bytes("bounds-report: always 0, last-turn 0, weak 0, ")), text.string_of(out.as_slice()).as_str());
+    let one = ran("fn main() {\n    let xs: [u32; 3] = [1, 2, 3];\n    let mut t: u32 = 0;\n    for i in 0..xs.len() { t = t +% xs[i]; }\n}\n", false, true, false);
+    debug.assert(text.eq_str(one.as_slice(), "bounds-report: always 0, last-turn 0, weak 0, not-equal 0, type-range 0, no-chain 0, operand 0, no-fact 0, overflow 0, steps 0, not-looked-at 0, unreached 0, proved 1\n"), text.string_of(one.as_slice()).as_str());
+}
+
+fn says(line: &str, col: u32, side: u8, len: u8, k: u64, want: &str) {
+    let mut o = vec.Vec::<u8>.new();
+    bounds_report.needed(&bounds_report.written(mem.str_bytes(line), col), side, len, k, &mut o);
+    debug.assert(text.eq_str(o.as_slice(), want), text.string_of(o.as_slice()).as_str());
+}
+
+test fn the_needed_fact_of_an_index_is_written_with_the_words_of_the_source() {
+    let i = bounds_kept.SIDE_INDEX;
+    let len = bounds_kept.LEN_UNKNOWN;
+    says("    t = xs[i];", 11, i, len, 0, "i < xs.len()");
+    says("    t = self.rows[a[i] + 1];", 18, i, len, 0, "(a[i] + 1) < self.rows.len()");
+    says("    t = v.as_slice()[i];", 21, i, len, 0, "i < v.as_slice().len()");
+    says("    t = f(x)[i as usize];", 13, i, len, 0, "(i as usize) < the length");
+    says("    t = xs[(a + f(b))];", 11, i, len, 0, "(a + f(b)) < xs.len()");
+    says("    t = xs[(a + 1) & (b + 1)];", 11, i, len, 0, "((a + 1) & (b + 1)) < xs.len()");
+    says("    t = xs[i];", 11, i, bounds_kept.LEN_CONST, 8, "i < 8");
+    says("    t = u32x4.load(xs, i);", 15, i, bounds_kept.LEN_LANES, 3, "the index + 3 < the length");
+    says("    for j in lo..off[i] {", 21, i, len, 0, "i < off.len()");
+    says("    for j in 0usize..self.start[x + 1] {", 32, i, len, 0, "x + 1 < self.start.len()");
+    says("    t = xs[", 11, i, len, 0, "the index < the length");
+    says("    t = xs[\"]\".len()];", 11, i, len, 0, "the index < the length");
+    says("", 0, i, len, 0, "the index < the length");
+}
+
+test fn the_needed_fact_of_a_range_names_the_side_that_was_asked() {
+    let (end, start) = (bounds_kept.SIDE_END, bounds_kept.SIDE_START);
+    let len = bounds_kept.LEN_UNKNOWN;
+    says("    t = &xs[a..b];", 12, end, len, 0, "b <= xs.len()");
+    says("    t = &xs[a..b];", 12, start, len, 0, "a <= b");
+    says("    t = &xs[a..=b];", 12, end, len, 0, "b < xs.len()");
+    says("    t = &xs[a..=b];", 12, start, len, 0, "a <= b + 1");
+    says("    t = &xs[a + 1..];", 12, start, len, 0, "a + 1 <= xs.len()");
+    says("    t = &xs[..n];", 12, end, bounds_kept.LEN_CONST, 5, "n <= 5");
+    says("    t = &xs[f(0..2)..b];", 12, start, len, 0, "(f(0..2)) <= b");
+    says("    t = &xs[", 12, end, len, 0, "the end <= the length");
+    says("    t = &xs[", 12, start, len, 0, "the start <= the end");
+}

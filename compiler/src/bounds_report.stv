@@ -1,0 +1,593 @@
+import ast;
+import bkinds;
+import captures;
+import cg_drops;
+import decls;
+import diag_out;
+import dup;
+import files;
+import intern;
+import items;
+import lex;
+import loops_cmd;
+import lw_asm;
+import mir;
+import modules;
+import sigs;
+import source;
+import stmts;
+import tc_rows;
+import text;
+import ir.bounds_kept;
+import ir.bounds_loop;
+import ir.bounds_reason;
+import ir.bytes;
+import ir.canon;
+import ir.generated.ir_text_terminals as ops;
+import ir.grammar;
+import ir.model;
+import prims.col;
+import prims.ragged;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub const FORM_TAIL: u8 = 5;
+
+const CLASSES: [u8; 11] = [bounds_reason.WHY_ALWAYS, bounds_reason.WHY_LAST_TURN, bounds_reason.WHY_WEAK, bounds_reason.WHY_NOT_EQUAL, bounds_reason.WHY_TYPE_RANGE, bounds_reason.WHY_NO_CHAIN, bounds_reason.WHY_OPERAND, bounds_reason.WHY_NO_FACT, bounds_reason.WHY_OVERFLOW, bounds_reason.WHY_STEPS, bounds_reason.WHY_NOT_LOOKED_AT];
+
+const SHOWN: usize = 3;
+const UNREACHED: usize = 11;
+const PROVED: usize = 12;
+
+pub struct Options {
+    pub all: bool,
+    pub unknown: bool,
+    pub json: bool,
+}
+
+impl Copy for Options {}
+
+pub struct Outcome {
+    pub status: u8,
+    pub why: u8,
+    pub msg: vec.Vec<u8>,
+    pub text: vec.Vec<u8>,
+}
+
+fn rank_of(why: u8) -> usize {
+    for k in 0..CLASSES.len() {
+        if CLASSES[k] == why { return k; }
+    }
+    return if why == bounds_reason.WHY_PROVED then PROVED else UNREACHED;
+}
+
+fn class_name(rank: usize) -> &str {
+    return match rank {
+        0 => "always",
+        1 => "last-turn",
+        2 => "weak",
+        3 => "not-equal",
+        4 => "type-range",
+        5 => "no-chain",
+        6 => "operand",
+        7 => "no-fact",
+        8 => "overflow",
+        9 => "steps",
+        10 => "not-looked-at",
+        11 => "unreached",
+        _ => "proved",
+    };
+}
+
+fn form_name(form: u8) -> &str {
+    return match form {
+        bounds_kept.FORM_INDEX => "index",
+        bounds_kept.FORM_SLICE => "slice",
+        bounds_kept.FORM_ARRAY => "array",
+        bounds_kept.FORM_LANES => "lanes",
+        bounds_kept.FORM_ALIGN => "alignment",
+        _ => "tail",
+    };
+}
+
+pub struct Written {
+    pub owner: vec.Vec<u8>,
+    pub first: vec.Vec<u8>,
+    pub ranged: bool,
+    pub inclusive: bool,
+    pub end: vec.Vec<u8>,
+}
+
+fn is_name(c: u8) -> bool {
+    return string.is_ascii_alphanumeric(c) || c == 95 || c == 46;
+}
+
+fn trimmed(b: &[u8]) -> vec.Vec<u8> {
+    let (lo, hi) = text.trim_range(b);
+    return vec.Vec.from_slice(&b[lo..hi]);
+}
+
+pub fn written(line: &[u8], col_n: u32) -> Option<Written> {
+    let at = col_n as usize;
+    if at == 0 || at > line.len() || line[at - 1] != 91 { return Option.None; }
+    let open = at - 1;
+    let mut depth: usize = 0;
+    let mut close = open;
+    let mut dots = open;
+    for k in open..line.len() {
+        let c = line[k];
+        if c == 34 || c == 39 { return Option.None; }
+        if c == 91 || c == 40 || c == 123 {
+            depth = depth + 1;
+        } else if c == 93 || c == 41 || c == 125 {
+            depth = depth - 1;
+            if depth == 0 {
+                close = k;
+                break;
+            }
+        } else if c == 46 && depth == 1 && dots == open && k + 1 < line.len() && line[k + 1] == 46 {
+            dots = k;
+        }
+    }
+    if close <= open + 1 { return Option.None; }
+    let mut lo = open;
+    loop {
+        if lo > 0 && is_name(line[lo - 1]) && !(line[lo - 1] == 46 && lo > 1 && line[lo - 2] == 46) {
+            lo = lo - 1;
+        } else if lo > 2 && line[lo - 1] == 41 && line[lo - 2] == 40 && is_name(line[lo - 3]) {
+            lo = lo - 2;
+        } else {
+            break;
+        }
+    }
+    let plain = lo < open && line[lo] != 46 && !string.is_ascii_digit(line[lo]) && (lo == 0 || (line[lo - 1] != 41 && line[lo - 1] != 93));
+    let owner = if plain then vec.Vec.from_slice(&line[lo..open]) else vec.Vec::<u8>.new();
+    if dots == open { return Option.Some(Written.{ owner: owner, first: trimmed(&line[open + 1..close]), ranged: false, inclusive: false, end: vec.Vec::<u8>.new() }); }
+    let inclusive = line[dots + 2] == 61;
+    let after = if inclusive then dots + 3 else dots + 2;
+    return Option.Some(Written.{ owner: owner, first: trimmed(&line[open + 1..dots]), ranged: true, inclusive: inclusive, end: if after < close then trimmed(&line[after..close]) else vec.Vec::<u8>.new() });
+}
+
+fn simple(b: &[u8]) -> bool {
+    let mut k: usize = 0;
+    while k < b.len() {
+        if b[k] == 40 && k + 1 < b.len() && b[k + 1] == 41 {
+            k = k + 2;
+            continue;
+        }
+        if !is_name(b[k]) && b[k] != 32 && b[k] != 43 && b[k] != 45 && b[k] != 42 && b[k] != 37 { return false; }
+        k = k + 1;
+    }
+    return !b.contains(mem.str_bytes(" as "));
+}
+
+pub fn wrapped(b: &[u8]) -> bool {
+    if b.len() == 0 || b[0] != 40 { return false; }
+    let mut depth: usize = 0;
+    for k in 0..b.len() {
+        if b[k] == 40 { depth = depth + 1; }
+        if b[k] == 41 {
+            depth = depth - 1;
+            if depth == 0 { return k + 1 == b.len(); }
+        }
+    }
+    return false;
+}
+
+pub fn push_expr(o: &mut vec.Vec<u8>, b: &[u8]) {
+    let plain = simple(b) || wrapped(b);
+    if !plain { o.push(40); }
+    o.extend_from_slice(b);
+    if !plain { o.push(41); }
+}
+
+fn push_length(o: &mut vec.Vec<u8>, owner: &[u8], len: u8, k: u64) {
+    if len == bounds_kept.LEN_CONST {
+        text.push_u64(o, k);
+    } else if owner.len() > 0 {
+        o.extend_from_slice(owner);
+        bytes.push_str(o, ".len()");
+    } else {
+        bytes.push_str(o, "the length");
+    }
+}
+
+pub fn needed(w: &Option<Written>, side: u8, len: u8, k: u64, o: &mut vec.Vec<u8>) {
+    match w {
+        Option.Some(x) => {
+            let owner = x.owner.as_slice();
+            if !x.ranged {
+                push_expr(o, x.first.as_slice());
+                push_index_end(o, owner, len, k);
+            } else if side == bounds_kept.SIDE_END {
+                push_expr(o, x.end.as_slice());
+                bytes.push_str(o, if x.inclusive then " < " else " <= ");
+                push_length(o, owner, len, k);
+            } else if side == bounds_kept.SIDE_START {
+                push_expr(o, x.first.as_slice());
+                bytes.push_str(o, " <= ");
+                if x.end.len() == 0 { push_length(o, owner, len, k); } else { push_expr(o, x.end.as_slice()); }
+                if x.inclusive { bytes.push_str(o, " + 1"); }
+            }
+        }
+        Option.None => {
+            if side == bounds_kept.SIDE_END {
+                bytes.push_str(o, "the end <= the length");
+            } else if side == bounds_kept.SIDE_START {
+                bytes.push_str(o, "the start <= the end");
+            } else {
+                bytes.push_str(o, "the index");
+                push_index_end(o, mem.str_bytes(""), len, k);
+            }
+        }
+    }
+}
+
+fn push_index_end(o: &mut vec.Vec<u8>, owner: &[u8], len: u8, k: u64) {
+    if len == bounds_kept.LEN_LANES && k > 0 {
+        bytes.push_str(o, " + ");
+        text.push_u64(o, k);
+    }
+    bytes.push_str(o, " < ");
+    push_length(o, owner, len, k);
+}
+
+fn push_op(o: &mut vec.Vec<u8>, g: &grammar.Grammar, op: u32, what: &str) {
+    let code = op as% u16;
+    bytes.push_str(o, what);
+    if code == ops.IR_T_KW_CALL || code == ops.IR_T_CALL_DOT_IND {
+        bytes.push_str(o, " is the result of a call, and no upper bound of that result is known here");
+    } else if code == ops.IR_T_KW_LOAD {
+        bytes.push_str(o, " is read from memory, which gives no fact");
+    } else {
+        bytes.push_str(o, " comes from `");
+        o.extend_from_slice(g.spell(op));
+        bytes.push_str(o, "`, which gives no fact");
+    }
+}
+
+fn push_turn(o: &mut vec.Vec<u8>, t: bounds_loop.Turn) {
+    bytes.push_str(o, if t.only_last then "fails in the last turn of the loop, " else "fails from some turn of the loop on, ");
+    bytes.push_str(o, if t.every_run then "in every run that enters it" else if t.only_last then "if the last turn reaches it" else "if such a turn reaches it");
+}
+
+fn unlooked(form: u8) -> &str {
+    return match form {
+        bounds_kept.FORM_LANES => "a check of every active lane, which the prover does not look at",
+        bounds_kept.FORM_ALIGN => "a check that the index is a multiple of the lanes, which the prover does not look at",
+        _ => "a check that no element is left for the tail, which the prover does not look at",
+    };
+}
+
+pub fn push_why(o: &mut vec.Vec<u8>, g: &grammar.Grammar, form: u8, side: u8, r: bounds_reason.Reason, t: bounds_loop.Turn) {
+    let what = if side == bounds_kept.SIDE_END then "the end" else if side == bounds_kept.SIDE_START then "the start" else if form == bounds_kept.FORM_SLICE then "the range" else "the index";
+    let limit = if side == bounds_kept.SIDE_END then "the length" else if side == bounds_kept.SIDE_START then "the end" else "the last element";
+    let slack = r.slack +| 1;
+    let near = if side == bounds_kept.SIDE_START then "this end" else "this length";
+    if r.why == bounds_reason.WHY_LAST_TURN {
+        push_turn(o, t);
+    } else if r.why == bounds_reason.WHY_OPERAND {
+        push_op(o, g, r.op, what);
+    } else if r.why == bounds_reason.WHY_NOT_LOOKED_AT {
+        bytes.push_str(o, unlooked(form));
+    } else {
+        let said = match r.why {
+            bounds_reason.WHY_ALWAYS => if form == bounds_kept.FORM_SLICE && side == bounds_kept.SIDE_OPEN then f"{what} is out of bounds in every run that reaches it" else f"{what} is past {limit} in every run that reaches it",
+            bounds_reason.WHY_WEAK => f"{what} may be {slack} past {limit}",
+            bounds_reason.WHY_NOT_EQUAL => f"{what} is in bounds by a `!=` test, which the prover has no use for",
+            bounds_reason.WHY_TYPE_RANGE => f"only the type of {what} bounds it",
+            bounds_reason.WHY_NO_CHAIN => f"{what} is bounded, but by nothing connected to {near}",
+            bounds_reason.WHY_OVERFLOW => f"the constants added to {what} are too many or too large for the prover",
+            bounds_reason.WHY_STEPS => string.String.from_str("the prover stopped at its step limit: the check may be provable"),
+            _ => f"the prover knows no bound of {what}",
+        };
+        o.extend_from_slice(said.as_bytes());
+    }
+}
+
+struct Names {
+    names: ragged.Ragged<u8>,
+    order: vec.Vec<u32>,
+}
+
+impl Names {
+    fn new(fl: &files.FileList) -> Names {
+        let names = lw_asm.file_names(fl);
+        let order = text.sorted(names.rows(), fn(a: u32, b: u32) -> bool { return text.cmp(names.row(a as usize), names.row(b as usize)) < 0; });
+        return Names.{ names: names, order: order };
+    }
+
+    fn file(&self, name: &[u8]) -> u32 {
+        let mut lo: usize = 0;
+        let mut hi = self.order.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let c = text.cmp(self.names.row(self.order[mid] as usize), name);
+            if c == 0 { return self.order[mid]; }
+            if c < 0 { lo = mid + 1; } else { hi = mid; }
+        }
+        return NONE;
+    }
+}
+
+pub struct Texts {
+    starts: vec.Vec<vec.Vec<u32>>,
+}
+
+impl Texts {
+    pub fn new(n: usize) -> Texts {
+        let mut starts = vec.Vec::<vec.Vec<u32>>.with_capacity(n);
+        for _ in 0..n { starts.push(vec.Vec::<u32>.new()); }
+        return Texts.{ starts: starts };
+    }
+
+    pub fn line(&mut self, src: &[u8], f: usize, n: usize) -> &[u8] from src {
+        let at = self.starts.get_mut(f);
+        if at.len() == 0 {
+            at.push(0);
+            for i in 0..src.len() {
+                if src[i] == 10 { at.push((i + 1) as% u32); }
+            }
+        }
+        if n == 0 || n > at.len() { return &src[0..0]; }
+        let end = if n < at.len() then at[n] as usize - 1 else src.len();
+        return &src[at[n - 1] as usize..end];
+    }
+}
+
+pub struct Place {
+    pub file: u32,
+    pub line: u32,
+    pub col_n: u32,
+    pub form: u8,
+    pub side: u8,
+    pub rank: usize,
+    pub later: bool,
+    pub row: u32,
+    pub copies: u32,
+    pub hits: u32,
+}
+
+impl Copy for Place {}
+
+fn is_tail(line: &[u8], col_n: u32) -> bool {
+    let at = col_n as usize;
+    return at > 0 && at + 3 <= line.len() && line[at - 1..at + 3].eq(mem.str_bytes("tail"));
+}
+
+pub fn read_place(m: &model.Module, r: &bounds_kept.Row, k: usize, file: u32, line: &[u8]) -> Place {
+    let s = r.site as usize;
+    let mut p = Place.{ file: file, line: m.site_line[s], col_n: m.site_col[s], form: r.form, side: r.side, rank: rank_of(r.why.why), later: !r.turn.every_run, row: k as% u32, copies: 1, hits: 1 };
+    if r.form != bounds_kept.FORM_INDEX && r.form != bounds_kept.FORM_SLICE { return p; }
+    let inside = written(line, p.col_n);
+    match &inside {
+        Option.Some(w) => {
+            if w.ranged {
+                p.form = bounds_kept.FORM_SLICE;
+                if r.side == bounds_kept.SIDE_INDEX { p.side = bounds_kept.SIDE_OPEN; }
+                if r.side == bounds_kept.SIDE_END && w.end.len() == 0 { p.side = bounds_kept.SIDE_START; }
+            } else if r.form == bounds_kept.FORM_SLICE {
+                p.form = bounds_kept.FORM_INDEX;
+                p.side = bounds_kept.SIDE_OPEN;
+                p.rank = if p.rank < UNREACHED then 0 else UNREACHED;
+            }
+        }
+        Option.None => {
+            if is_tail(line, p.col_n) {
+                p.form = FORM_TAIL;
+                if p.rank < UNREACHED { p.rank = rank_of(bounds_reason.WHY_NOT_LOOKED_AT); }
+            }
+        }
+    }
+    return p;
+}
+
+pub fn merged(ps: &[Place], rows: &[bounds_kept.Row], ranks: &[u32]) -> vec.Vec<Place> {
+    let same = fn(a: &Place, b: &Place) -> bool { return a.file == b.file && a.line == b.line && a.col_n == b.col_n && a.form == b.form; };
+    let order = text.sorted(ps.len(), fn(x: u32, y: u32) -> bool {
+        let a = &ps[x as usize];
+        let b = &ps[y as usize];
+        if a.file != b.file { return ranks[a.file as usize] < ranks[b.file as usize]; }
+        if a.line != b.line { return a.line < b.line; }
+        return if a.col_n != b.col_n then a.col_n < b.col_n else a.form < b.form;
+    });
+    let mut o = vec.Vec::<Place>.new();
+    let mut last = NONE;
+    let mut hit = NONE;
+    for k in 0..order.len() {
+        let p = ps[order[k] as usize];
+        let f = rows[p.row as usize].f;
+        if o.len() == 0 || !same(&o[o.len() - 1], &p) {
+            o.push(p);
+            last = f;
+            hit = f;
+            continue;
+        }
+        let e = o.len() - 1;
+        let mut q = o[e];
+        if f != last { q.copies = q.copies + 1; }
+        last = f;
+        if p.rank < q.rank {
+            q = Place.{ file: p.file, line: p.line, col_n: p.col_n, form: p.form, side: p.side, rank: p.rank, later: p.later, row: p.row, copies: q.copies, hits: 1 };
+            hit = f;
+        } else if p.rank == q.rank {
+            if f != hit { q.hits = q.hits + 1; }
+            hit = f;
+            if q.later && !p.later {
+                q.later = false;
+                q.side = p.side;
+                q.row = p.row;
+            }
+        }
+        o[e] = q;
+    }
+    return o;
+}
+
+pub fn push_key(o: &mut vec.Vec<u8>, key: &str) {
+    bytes.push_str(o, ",\"");
+    bytes.push_str(o, key);
+    bytes.push_str(o, "\":");
+}
+
+pub fn push_flag(o: &mut vec.Vec<u8>, key: &str, known: bool, v: bool) {
+    push_key(o, key);
+    bytes.push_str(o, if !known then "null" else if v then "true" else "false");
+}
+
+pub fn push_words(o: &mut vec.Vec<u8>, key: &str, v: &[u8]) {
+    push_key(o, key);
+    if v.len() == 0 { bytes.push_str(o, "null"); } else { diag_out.push_json_string(o, v); }
+}
+
+view struct Page {
+    m: &model.Module,
+    fl: &files.FileList,
+    ft: &diag_out.FileTable,
+    g: &grammar.Grammar,
+}
+
+fn push_json(o: &mut vec.Vec<u8>, g: &Page, p: &Place, r: &bounds_kept.Row, file: &[u8], need: &[u8]) {
+    let turned = p.rank == rank_of(bounds_reason.WHY_LAST_TURN);
+    let near = p.rank == rank_of(bounds_reason.WHY_WEAK) || p.rank == rank_of(bounds_reason.WHY_TYPE_RANGE);
+    bytes.push_str(o, "\{\"report\":\"bounds-report\"");
+    push_words(o, "file", file);
+    push_key(o, "line");
+    text.push_u32(o, p.line);
+    push_key(o, "col");
+    text.push_u32(o, p.col_n);
+    push_words(o, "package", g.fl.pkg_name.get_ref(g.fl.file_pkg[p.file as usize] as usize).as_bytes());
+    push_words(o, "fn", g.m.site_fn.row(r.site as usize));
+    push_words(o, "form", mem.str_bytes(form_name(p.form)));
+    push_words(o, "why", mem.str_bytes(class_name(p.rank)));
+    push_words(o, "op", if p.rank == rank_of(bounds_reason.WHY_OPERAND) then g.g.spell(r.why.op) else mem.str_bytes(""));
+    push_key(o, "slack");
+    if near { text.push_u64(o, r.why.slack); } else { bytes.push_str(o, "null"); }
+    push_flag(o, "only_last", turned, r.turn.only_last);
+    push_flag(o, "every_run", turned, r.turn.every_run);
+    push_words(o, "needs", need);
+    push_key(o, "copies");
+    text.push_u32(o, p.copies);
+    push_key(o, "hits");
+    text.push_u32(o, p.hits);
+    bytes.push_str(o, "\}\n");
+}
+
+fn push_line(o: &mut vec.Vec<u8>, g: &Page, p: &Place, r: &bounds_kept.Row, file: &[u8], need: &[u8]) {
+    o.extend_from_slice(file);
+    o.push(58);
+    text.push_u32(o, p.line);
+    o.push(58);
+    text.push_u32(o, p.col_n);
+    bytes.push_str(o, ": ");
+    o.extend_from_slice(g.m.site_fn.row(r.site as usize));
+    bytes.push_str(o, ": ");
+    bytes.push_str(o, form_name(p.form));
+    o.push(32);
+    bytes.push_str(o, class_name(p.rank));
+    bytes.push_str(o, ": ");
+    let why = if rank_of(r.why.why) == p.rank then r.why else bounds_reason.only(CLASSES[p.rank]);
+    push_why(o, g.g, p.form, p.side, why, r.turn);
+    if need.len() > 0 {
+        bytes.push_str(o, "; needs ");
+        o.extend_from_slice(need);
+    }
+    if p.hits < p.copies {
+        let (h, c) = (p.hits, p.copies);
+        o.extend_from_slice(f"; in {h} of {c} instances".as_bytes());
+    }
+    o.push(10);
+}
+
+fn push_summary(o: &mut vec.Vec<u8>, counts: &[u64], rows: u64, built_in: Option<u64>, json: bool) {
+    if !json {
+        bytes.push_str(o, "bounds-report: ");
+        for k in 0..counts.len() {
+            if k > 0 { bytes.push_str(o, ", "); }
+            bytes.push_str(o, class_name(k));
+            o.push(32);
+            text.push_u64(o, counts[k]);
+        }
+        o.push(10);
+        return;
+    }
+    bytes.push_str(o, "\{\"report\":\"bounds-report\",\"summary\":true");
+    push_key(o, "rows");
+    text.push_u64(o, rows);
+    match built_in {
+        Option.Some(n) => {
+            push_key(o, "built_in");
+            text.push_u64(o, n);
+        }
+        Option.None => {}
+    }
+    for k in 0..counts.len() {
+        push_key(o, class_name(k));
+        text.push_u64(o, counts[k]);
+    }
+    bytes.push_str(o, "\}\n");
+}
+
+pub fn render(m: &model.Module, rows: &[bounds_kept.Row], file_of: &[u32], fl: &files.FileList, ft: &diag_out.FileTable, set: &source.SourceSet, opts: Options) -> vec.Vec<u8> {
+    let mut texts = Texts.new(fl.abs_path.len());
+    let mut ps = vec.Vec::<Place>.with_capacity(rows.len());
+    for k in 0..rows.len() {
+        let s = rows[k].site as usize;
+        let f = file_of[s];
+        let line = texts.line(set.file(f as usize), f as usize, m.site_line[s] as usize);
+        ps.push(read_place(m, &rows[k], k, f, line));
+    }
+    let places = merged(ps.as_slice(), rows, ft.rank.as_slice());
+    let gr = grammar.Grammar.new();
+    let g = Page.{ m: m, fl: fl, ft: ft, g: &gr };
+    let mut counts = [0u64; 13];
+    for p in places.as_slice() { counts[p.rank] = counts[p.rank] + 1; }
+    let mut out = vec.Vec::<u8>.new();
+    let mut need = vec.Vec::<u8>.new();
+    let mut file = vec.Vec::<u8>.new();
+    let mut shown: u64 = 0;
+    let mut built_in: u64 = 0;
+    let last = if opts.unknown then CLASSES.len() else SHOWN;
+    for turn in 0..2 * last {
+        for p in places.as_slice() {
+            if p.rank != turn / 2 || p.later != (turn % 2 == 1) { continue; }
+            let r = &rows[p.row as usize];
+            need.clear();
+            if p.rank != rank_of(bounds_reason.WHY_NOT_LOOKED_AT) {
+                let inside = written(texts.line(set.file(p.file as usize), p.file as usize, p.line as usize), p.col_n);
+                needed(&inside, p.side, r.len, r.k, &mut need);
+            }
+            file.clear();
+            loops_cmd.push_report_file(&mut file, fl, ft, p.file as usize);
+            if opts.json { push_json(&mut out, &g, p, r, file.as_slice(), need.as_slice()); } else { push_line(&mut out, &g, p, r, file.as_slice(), need.as_slice()); }
+            shown = shown + 1;
+            if fl.pkg_builtin[fl.file_pkg[p.file as usize] as usize] { built_in = built_in + 1; }
+        }
+    }
+    push_summary(&mut out, &counts, shown, if opts.all then Option.Some(built_in) else Option.None, opts.json);
+    return out;
+}
+
+pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &diag_out.FileTable, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, opts: Options) -> Outcome {
+    let root = files.root_pkg_idx(fl) as% u32;
+    let dup.Lowered.{ status, why, msg, m: made, lo: _ } = dup.lowered(sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, bk, mr, x86, target, base, if opts.all then NONE else root, false);
+    if status != dup.REP_OK { return Outcome.{ status: status, why: why, msg: msg, text: vec.Vec::<u8>.new() }; }
+    let mut m = made;
+    let bad = cg_drops.verify_msg(&mut m);
+    if bad.len() > 0 { return Outcome.{ status: dup.REP_INTERNAL, why: 0, msg: bad, text: vec.Vec::<u8>.new() }; }
+    canon.canon(&mut m);
+    let names = Names.new(fl);
+    let mut file_of = col.filled(m.site_line.len(), NONE);
+    let mut on = col.filled(m.site_line.len(), false);
+    for s in 0..file_of.len() {
+        let f = names.file(m.site_file.row(s));
+        file_of[s] = f;
+        on[s] = f != NONE && (opts.all || fl.file_pkg[f as usize] == root);
+    }
+    let rows = bounds_kept.kept(&m, on.as_slice());
+    return Outcome.{ status: dup.REP_OK, why: 0, msg: msg, text: render(&m, rows.as_slice(), file_of.as_slice(), fl, ft, set, opts) };
+}

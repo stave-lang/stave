@@ -1025,9 +1025,8 @@ impl lw.Lower {
         }
         let (is_k, kh, kl) = self.kval(i_op);
         if is_k && has_len && (kh != 0 || kl >= len) {
-            let empty = vec.Vec::<u64>.new();
-            let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
-            self.after_trap();
+            let n_op = self.int(len);
+            self.always_out(x, tok, i_op, n_op);
             self.proj(e, lw.PJ_ELEM, lw.PJ_CHECKED, NONE, i_op, elem, tok);
             return true;
         }
@@ -1094,15 +1093,18 @@ impl lw.Lower {
             ke_hi = nh;
             ke_lo = nl;
         }
-        let out = (kb_ok && has_len && cmp_i128(ke_hi, ke_lo, 0, len) > 0) || (ka_ok && kb_ok && cmp_i128(ka_hi, ka_lo, ke_hi, ke_lo) > 0) || (kb_ok && cmp_i128(ke_hi, ke_lo, 0, 0xffff_ffff_ffff_ffff) > 0);
+        let past_len = kb_ok && has_len && cmp_i128(ke_hi, ke_lo, 0, len) > 0;
+        let past_max = kb_ok && cmp_i128(ke_hi, ke_lo, 0, 0xffff_ffff_ffff_ffff) > 0;
+        let past_end = ka_ok && kb_ok && cmp_i128(ka_hi, ka_lo, ke_hi, ke_lo) > 0;
         let outer_ms = self.f_c.as_slice()[top] != 0;
         let const_base = self.e_base.as_slice()[e] == lw.B_CONST_MEM;
         let mut_s = const_base && self.tail_mut_slice(x, self.f_n.as_slice()[top], self.s_chain.ch_p.as_slice()[cid], self.s_chain.ch_pend.as_slice()[cid], outer_ms);
         let need_copy = const_base && (mut_s || self.has_cell(self.e_ty.as_slice()[e]));
-        if out {
-            let empty = vec.Vec::<u64>.new();
-            let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
-            self.after_trap();
+        if past_len || past_max || past_end {
+            let (ih, il) = if past_len || past_max then sub_i128(ke_hi, ke_lo, 0, 1) else sub_i128(ka_hi, ka_lo, 0, 1);
+            let i_op = self.int_wide(ih, il);
+            let n_op = if past_len then self.int(len) else if past_max then i_op else self.int_wide(ke_hi, ke_lo);
+            self.always_out(x, tok, i_op, n_op);
             let (bp, bt) = if need_copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
             if bp == lw.NO { return false; }
             let z = self.int(0);
@@ -1178,6 +1180,11 @@ impl lw.Lower {
         let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
         self.set_mem_place(e, s, srt, st);
         if const_mem { self.e_base.as_mut_slice()[e] = lw.B_CONST_MEM; }
+    }
+
+    fn always_out(&mut self, x: &lw.In, tok: u32, i: u64, n: u64) {
+        let _ = self.trapping(x, tok, irt.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, n]);
+        self.after_trap();
     }
 
     fn trap_if(&mut self, x: &lw.In, op: u16, a: u64, b: u64, tok: u32) {

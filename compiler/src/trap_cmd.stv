@@ -1,0 +1,20 @@
+import build_cmd;
+import fmt_cmd;
+import loops_main;
+import std.io;
+
+const USAGE: &str = "usage: stave trap-report [PKG_DIR] [--target T] [--json] [--all] [--unknown] [--kind K]\n";
+
+pub fn run() -> i32 {
+    match loops_main.checked("trap-report", "--unknown", "--kind", USAGE, build_cmd.REPORT_TRAPS) {
+        Result.Ok(res) => {
+            let _ = io.write_all(2, res.err.as_slice());
+            match &res.effects {
+                Option.Some(o) => { let _ = io.write_all(1, o.as_slice()); }
+                Option.None => { return fmt_cmd.internal_error("trap-report: no checked program"); }
+            }
+            return fmt_cmd.EXIT_OK;
+        }
+        Result.Err(code) => { return code; }
+    }
+}

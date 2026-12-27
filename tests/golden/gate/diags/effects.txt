@@ -1643,6 +1643,12 @@ recursive_neg.stv:11:29: error[E1401]: `main.g` denies `rec`, but it reaches `ma
   recursive_neg.stv:12:12: call on the way
   recursive_neg.stv:8:12: call on the way
   fix: remove `rec` from the deny clause, or change the calls so that `main.walk` is not reached
+=== conformance/effects/requires_folded_index_neg.stv
+requires_folded_index_neg.stv:8:13: error[E1401]: `main.second<1>` denies `trap`, but it may trap
+  requires_folded_index_neg.stv:8:13: `main.second<1>` must not have `trap`
+  requires_folded_index_neg.stv:2:57: `trap` denied here
+  requires_folded_index_neg.stv:3:14: `main.second<1>` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
 === conformance/effects/trap_neg.stv
 trap_neg.stv:7:29: error[E1401]: `main.g` denies `trap`, but it reaches `main.h`, which may trap
   trap_neg.stv:7:29: `main.g` must not have `trap`

@@ -240,6 +240,50 @@ test fn loop_const_and_twin_elision() {
     debug.assert(ok_af && abad2.inst.len() == 1, "analyze_func parity");
 }
 
+test fn a_check_of_an_equal_index_guards_an_access() {
+    for (checked, read, more, at, bad) in [
+        ("%1", "%1", 0u32, "b1", 0usize),
+        ("%1", "%1", 1u32, "b1", 1usize),
+        ("%2", "%1", 0u32, "b1", 1usize),
+        ("%1", "%2", 0u32, "b1", 1usize),
+        ("%1", "%1", 0u32, "b2", 1usize),
+    ] {
+        let test_here = f"  %5 = slice.len t0 {checked}\n  check.bounds () %5 4";
+        let m = parse_ir(&[
+            "type t0 int u size",
+            "type t1 int u 32",
+            "type t2 array t1 4",
+            "type t3 ref t2",
+            "type t4 ref t1",
+            "type t5 bool",
+            "type t6 slice t1",
+            "type t7 ref t6",
+            "fn @0 app.f(t3, t7, t7, t5) -> t1 {",
+            "b0(%0: t3, %1: t7, %2: t7, %3: t5):",
+            "  cbr %3 b1() b2()",
+            "b1():",
+            if at.eq("b1") then &test_here else "",
+            "  br b3()",
+            "b2():",
+            if at.eq("b2") then &test_here else "",
+            "  ret 0",
+            "b3():",
+            &f"  %6 = slice.len t0 {read}",
+            &f"  %9 = add t0 %6 {more}",
+            "  %7 = addr.elem t4 %0 %9",
+            "  %8 = load t1 %7",
+            "  ret %8",
+            "}",
+        ]);
+        if bad == 0 {
+            let acc = assert_audit_ok(&m);
+            debug.assert(acc.guard_kind.as_slice()[0] == baudit.GK_CHECK, "guarded by the check of the same length");
+        } else {
+            let _ = assert_audit_bad(&m, bad, baudit.AK_ELEM);
+        }
+    }
+}
+
 test fn slice_base_start_get_set_and_unguarded_display() {
     for tested in [true, false] {
         let mid = if tested then "  %4 = gt t5 %1 %2\n  cbr %4 b3() b4()\nb3():\n  panic.bounds ()\n  unreachable\nb4():" else "  br b4()\nb4():";
@@ -942,7 +986,7 @@ const CHECKED_LEVEL: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\n";
 const OPT_DECLS: &str = "decl d0 struct std.cell.UnsafeCell\ndecl d1 struct app.S\ntype t0 int u size\ntype t1 int u 32\ntype t2 bool\ntype t3 array t1 4\ntype t4 ref t3\ntype t5 ref t1\ntype t6 slice t1\ntype t7 ref t6\ntype t8 ptr const t1\ntype t9 adt d1\ntype t10 ref t9\ntype t11 ref mut t9\ntype t12 ref t0\ntype t13 adt d0\ntype t14 ref t13\ntype t15 ref t10\ntype t16 ref mut t0\ntype t17 ref t8\nshape t9 struct t8 t0\nshape t13 struct t0\ncell d0\n";
 
 // `lines`, each ended by a newline.
-fn text_of(lines: &[&str]) -> vec.Vec<u8> {
+pub fn text_of(lines: &[&str]) -> vec.Vec<u8> {
     let mut b = vec.Vec::<u8>.new();
     for line in lines {
         bytes.push_str(&mut b, *line);

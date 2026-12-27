@@ -51,6 +51,12 @@ pub struct CallFindings {
     pub root_generic: vec.Vec<bool>,
 }
 
+pub struct TrapFindings {
+    pub func: vec.Vec<u32>,
+    pub site: vec.Vec<u32>,
+    pub fact_sites: ragged.Ragged<u32>,
+}
+
 pub struct Elided {
     pub func: vec.Vec<u32>,
     pub inst: vec.Vec<u32>,
@@ -90,6 +96,10 @@ pub fn call_findings_new() -> CallFindings {
         fact_sites: ragged.Ragged::<u32>.new(),
         root_generic: vec.Vec::<bool>.new(),
     };
+}
+
+pub fn trap_findings_new() -> TrapFindings {
+    return TrapFindings.{ func: vec.Vec::<u32>.new(), site: vec.Vec::<u32>.new(), fact_sites: ragged.Ragged::<u32>.new() };
 }
 
 pub fn elided_new() -> Elided {
@@ -710,6 +720,49 @@ pub fn call_findings(m: &model.Module, p: &bprove.Proved, cl: &witness.Claims, o
     call_findings_in(m, p, cl, pids.req_fail, pids.ens_fail, out);
 }
 
+pub fn trap_findings_in(m: &model.Module, proved: &[bprove.Proved], traps: &witness.Traps, kr: u32, ke: u32, out: &mut TrapFindings) {
+    let mut facts = vec.Vec::<u32>.new();
+    let mut k: usize = 0;
+    for p in proved {
+        let f = p.w.func;
+        if k == traps.func.len() || traps.func.as_slice()[k] != f { continue; }
+        let bm = bfacts_fold.body_map(m, f as usize);
+        let sp = span_prep_new(m, &bm, kr, ke);
+        let unseen = called_with_args(m, f as usize);
+        while k < traps.func.len() && traps.func.as_slice()[k] == f {
+            if unseen {
+                k = k + 1;
+                continue;
+            }
+            facts.clear();
+            push_span_sites(m, &bm, &sp, &p.w, traps.elo.as_slice()[k], traps.en.as_slice()[k], &mut facts);
+            out.func.push(f);
+            out.site.push(inst_site(m, &bm, traps.inst.as_slice()[k]));
+            out.fact_sites.push_row(facts.as_slice());
+            k = k + 1;
+        }
+    }
+}
+
+fn called_with_args(m: &model.Module, f: usize) -> bool {
+    let n = m.fn_params.row_len(f);
+    if m.fn_inst.row_len(f) < 2 || n == 0 { return false; }
+    if n > 1 { return true; }
+    for row in 0..m.ins_op.len() {
+        if m.ins_op.as_slice()[row] != ops.IR_T_FN_DOT_MAKE || m.ins_opnd_n.as_slice()[row] < 2 { continue; }
+        let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+        if m.opnd_kind.as_slice()[lo] == model.O_FUNC && m.opnd_id.as_slice()[lo] as usize == f { return false; }
+    }
+    return true;
+}
+
+fn plain_fns(m: &model.Module) -> vec.Vec<bool> {
+    let mut out = generic_roots(m);
+    let plain = out.as_mut_slice();
+    for f in 0..plain.len() { plain[f] = !plain[f] && !m.is_generic(f); }
+    return out;
+}
+
 // Diagnostic code (`DIAG_E0215`, `DIAG_E0216`, `DIAG_E0217`, or `DIAG_NONE`) for `found` row `idx`.
 pub fn finding_code(m: &model.Module, found: &Findings, idx: usize) -> u16 {
     let f = found.func.as_slice()[idx] as usize;
@@ -800,14 +853,20 @@ fn format_witness_err(m: &model.Module, refused: &wcheck.Rejected) -> vec.Vec<u8
     return out;
 }
 
-fn check_witnesses(m: &model.Module, proved: &mut [bprove.Proved]) -> Result<vec.Vec<witness.Checked>, vec.Vec<u8>> {
+pub fn check_witnesses(m: &model.Module, proved: &mut [bprove.Proved], traps: &witness.Traps) -> Result<vec.Vec<witness.Checked>, vec.Vec<u8>> {
     let mut ws = vec.Vec::<witness.FnWitness>.with_capacity(proved.len());
     for i in 0..proved.len() {
         let mut slot = bfacts_fold.empty_witness_raw(0);
         mem.swap(&mut proved[i].w, &mut slot);
         ws.push(slot);
     }
-    let res = wcheck.check_module(m, ws.as_slice());
+    let mut res = wcheck.check_module(m, ws.as_slice());
+    if res.is_ok() && traps.func.len() > 0 {
+        match wcheck.check_traps(m, ws.as_slice(), traps) {
+            Result.Ok(_) => {}
+            Result.Err(refused) => { res = Result.Err(refused); }
+        }
+    }
     for i in 0..proved.len() {
         mem.swap(&mut proved[i].w, &mut ws.as_mut_slice()[i]);
     }
@@ -817,19 +876,54 @@ fn check_witnesses(m: &model.Module, proved: &mut [bprove.Proved]) -> Result<vec
     };
 }
 
+pub fn refuted_bounds(m: &mut model.Module, fns: &[bool]) -> Result<TrapFindings, vec.Vec<u8>> {
+    let mut out = trap_findings_new();
+    let mut want = plain_fns(&*m);
+    let asked = want.as_mut_slice();
+    for f in 0..asked.len() { asked[f] = asked[f] && f < fns.len() && fns[f]; }
+    let prev_lv = m.level;
+    m.level = model.LEVEL_LOWERED;
+    let r = refuted_in(&*m, want.as_slice(), &mut out);
+    m.level = prev_lv;
+    r?;
+    return Result.Ok(out);
+}
+
+fn refuted_in(m: &model.Module, want: &[bool], out: &mut TrapFindings) -> Result<(), vec.Vec<u8>> {
+    let (found, _, traps) = bprove.analyze(m, m.run_count(), bprove.REFUTE_ONLY, want);
+    if traps.func.len() == 0 { return Result.Ok(()); }
+    let mut proved = found;
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let mut callees = col.filled(m.fns(), false);
+    for f in 0..m.fns() { callees.as_mut_slice()[f] = !want[f] && bfacts_fold.has_contract(m, f, pids.req_fail, pids.ens_fail); }
+    let (more, _, _) = bprove.analyze(m, m.run_count(), bprove.REFUTE_ONLY, callees.as_slice());
+    let mut rest = more;
+    for i in 0..rest.len() { proved.push(mem.replace(&mut rest.as_mut_slice()[i], bprove.empty_proved(0))); }
+    let _ = check_witnesses(m, proved.as_mut_slice(), &traps)?;
+    trap_findings_in(m, proved.as_slice(), &traps, pids.req_fail, pids.ens_fail, out);
+    return Result.Ok(());
+}
+
 pub fn remove_proven_checks(m: &mut model.Module, whole: bool) -> Result<CheckRemoval, vec.Vec<u8>> {
+    let mut none = trap_findings_new();
+    return remove_checks(m, whole, false, &mut none);
+}
+
+pub fn remove_checks(m: &mut model.Module, whole: bool, refute: bool, out: &mut TrapFindings) -> Result<CheckRemoval, vec.Vec<u8>> {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let prev_lv = m.level;
     m.level = model.LEVEL_LOWERED;
-    let (proved0, bad) = bprove.analyze_module(&*m);
+    let want = if refute then plain_fns(&*m) else vec.Vec::<bool>.new();
+    let (proved0, bad, traps) = bprove.analyze(&*m, m.run_count(), if refute then bprove.REMOVE_AND_REFUTE else bprove.REMOVE, want.as_slice());
     let mut proved = proved0;
     if bad.inst.len() > 0 {
         m.level = prev_lv;
         return Result.Err(format_audit_err(&*m, &bad));
     }
     let mut checked = vec.Vec::<witness.Checked>.new();
-    match check_witnesses(&*m, proved.as_mut_slice()) {
+    match check_witnesses(&*m, proved.as_mut_slice(), &traps) {
         Result.Ok(chk) => { checked = chk; }
         Result.Err(msg) => {
             m.level = prev_lv;
@@ -862,6 +956,7 @@ pub fn remove_proven_checks(m: &mut model.Module, whole: bool) -> Result<CheckRe
         findings_in(&*m, &proved.as_slice()[k], pids.req_fail, pids.ens_fail, &mut found);
         call_findings_in(&*m, &proved.as_slice()[k], &cl, pids.req_fail, pids.ens_fail, &mut calls);
     }
+    trap_findings_in(&*m, proved.as_slice(), &traps, pids.req_fail, pids.ens_fail, out);
     let removal = if whole then wremove.remove_whole(m, checked.as_slice()) else wremove.remove(m, checked.as_slice());
     if removal.refused != NONE {
         m.level = prev_lv;
@@ -891,7 +986,7 @@ pub fn elide(m: &mut model.Module, whole: bool) -> Result<Elided, vec.Vec<u8>> {
     let pids = known.panic_ids(&kt);
     let cl = bsummary.claims_all(&*m, pids.req_fail, pids.ens_fail);
     let mut proved = bprove.prove_module(&*m, &cl);
-    let checked = check_witnesses(&*m, proved.as_mut_slice())?;
+    let checked = check_witnesses(&*m, proved.as_mut_slice(), &bprove.traps_new())?;
     let mut out = elided_new();
     for i in 0..proved.len() {
         let p = &proved.as_slice()[i];

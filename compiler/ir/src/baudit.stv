@@ -1574,7 +1574,7 @@ fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut
 
 // Whether term `n` is one value from before block `b` on: a constant, a field node (one value
 // while the fn runs), or a value or slice length defined in a block that strictly dominates `b`.
-fn fixed_above(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, n: bfacts_fold.Term, b: u32) -> bool {
+pub fn fixed_above(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, n: bfacts_fold.Term, b: u32) -> bool {
     let (nk, a, _) = bfacts_fold.node_of(n.node);
     if nk == witness.ND_ZERO || nk == witness.ND_FIELD { return true; }
     if (a as usize) >= bm.nv { return false; }
@@ -1908,7 +1908,19 @@ fn guard_of(
     if !is_vec && only_slice_base(m, bm, uses, i) && fx.le(i, t, n_term).kind != bfacts.PR_NONE {
         return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_START, a: 0, b: 0, has_base: false, base: NONE });
     }
-    return (false, 0, NONE, PROOF_ZERO);
+    let same = check_of_equal(m, bm, g, i, t, p, has_len, arr_len, is_vec, lanes);
+    return if same != NONE then (true, GK_CHECK, same, PROOF_ZERO) else (false, 0, NONE, PROOF_ZERO);
+}
+
+fn check_of_equal(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, i: u32, t: bfacts_fold.Term, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+    for c in 0..bm.ni as% u32 {
+        let row = bm.inst_row.as_slice()[c as usize] as usize;
+        if m.ins_op.as_slice()[row] != ops.IR_T_CHECK_DOT_BOUNDS || m.ins_opnd_n.as_slice()[row] != 2 || !inst_dominates(bm, g, c, i) { continue; }
+        let lo = m.ins_opnd_lo.as_slice()[row] as usize;
+        let (ok, x) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, lo));
+        if ok && x.node == t.node && x.khi == t.khi && x.klo == t.klo && target_ok(m, bm, bfacts_fold.opnd_at(m, lo + 1), p, has_len, arr_len, is_vec, lanes) { return c; }
+    }
+    return NONE;
 }
 
 // Blocks the run can enter at level `opt` once the traps that always fire are known

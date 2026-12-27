@@ -1,0 +1,243 @@
+import bfacts;
+import bounds_kept;
+import bounds_reason;
+import bsummary;
+import bytes;
+import generated.ir_text_terminals as ops;
+import known;
+import load;
+import std.debug;
+import std.idx;
+import std.string;
+import std.vec;
+import trap_arith;
+import traps;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 32\ntype t1 int u size\ntype t2 bool\ntype t3 int s 32\ntype t4 int u 8\ntype t5 slice t0\ntype t6 ref t5\ntype t7 vec t0 4\ntype t8 vec t3 4\ntype t9 float 64\nfn @0 app.f(t0, t0, t1, t1, t3, t3, t4, t6, t7, t8, t9) {\nb0(%0: t0, %1: t0, %2: t1, %3: t1, %4: t3, %5: t3, %6: t4, %7: t6, %8: t7, %9: t8, %10: t9):\n";
+
+const ZERO: u8 = traps.PK_DIV_BY_ZERO;
+const OVER: u8 = traps.PK_OVERFLOW;
+const GUARDED: u8 = bounds_reason.WHY_PROVED;
+const BY_TYPE: u8 = trap_arith.WHY_BY_TYPE;
+const TESTED: u8 = trap_arith.WHY_TESTED;
+const COUNTER: u8 = trap_arith.WHY_COUNTER;
+const NO_FACT: u8 = bounds_reason.WHY_NO_FACT;
+const ALWAYS: u8 = bounds_reason.WHY_ALWAYS;
+const WEAK: u8 = bounds_reason.WHY_WEAK;
+const UNREACHED: u8 = bounds_reason.WHY_UNREACHED;
+const UNLOOKED: u8 = bounds_reason.WHY_NOT_LOOKED_AT;
+
+fn asked(body: &str, kind: u8) -> (bounds_reason.Reason, u32) {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    bytes.push_str(&mut src, body);
+    bytes.push_str(&mut src, "}\n");
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), f"the test module loads: {body}".as_str());
+    let m = &ld.m;
+    let ids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, ids.req_fail, ids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
+    bo.set(m, 0);
+    let fg = bfacts.facts(m, &bo.bm, &bo.g, &cl, &mut ca).into_graph();
+    let back = trap_arith.back_of(&fg);
+    let a = bounds_kept.Ask.{ m: m, bm: &bo.bm, g: &bo.g, fg: &fg };
+    let mut last = idx.NONE;
+    let mut told: u8 = 0;
+    for q in 0..bo.bm.ni {
+        let (yes, k) = traps.trap_in_fn(m, bo.bm.vlo, bo.bm.clo, bo.bm.inst_row[q] as usize, ids.req_fail, ids.ens_fail);
+        if yes {
+            last = q as% u32;
+            told = k;
+        }
+    }
+    debug.assert(last != idx.NONE, f"a trap: {body}".as_str());
+    let r = bo.bm.inst_row[last as usize] as usize;
+    let set = trap_arith.kinds(m, bo.bm.clo, r, told);
+    if m.ins_op[r] == ops.IR_T_PANIC_DOT_ASSERT { return (trap_arith.assert_reason(&a, &back, last), set); }
+    return (trap_arith.reason(&a, &back, last, kind), set);
+}
+
+fn is_kind(body: &str, kind: u8, why: u8, slack: u64) {
+    let (r, _) = asked(body, kind);
+    let got = r.why;
+    let s = r.slack;
+    debug.assert(got == why && s == slack, f"why {got}, slack {s}, want {why}: {body}".as_str());
+}
+
+fn is(body: &str, why: u8) {
+    is_kind(body, OVER, why, 0);
+}
+
+fn under(cond: &str, op: &str, kind: u8, why: u8, slack: u64) {
+    is_kind(f"  %11 = {cond}\n  cbr %11 b1() b2()\nb1():\n  %12 = {op}\n  ret\nb2():\n  ret\n".as_str(), kind, why, slack);
+}
+
+fn cut(cond: &str, op: &str, why: u8) {
+    under(cond, op, OVER, why, 0);
+}
+
+fn has_kinds(body: &str, want: u32) {
+    let (_, set) = asked(body, OVER);
+    debug.assert(set == want, f"kinds {set}, want {want}: {body}".as_str());
+}
+
+test fn the_types_alone_may_leave_no_room_to_overflow() {
+    is("  %11 = cast t0 %6\n  %12 = add t0 %11 %11\n  ret\n", BY_TYPE);
+    is("  %11 = cast t0 %6\n  %12 = mul t0 %11 %11\n  ret\n", BY_TYPE);
+    is("  %11 = cast t0 %6\n  %12 = add t0 %11 %0\n  ret\n", NO_FACT);
+    is("  %11 = sub t0 5 3\n  ret\n", BY_TYPE);
+    is("  %11 = sub t0 5 %1\n  ret\n", NO_FACT);
+    is("  %11 = cast t3 %6\n  %12 = neg t3 %11\n  ret\n", BY_TYPE);
+    is("  %11 = neg t3 %4\n  ret\n", NO_FACT);
+    is("  %11 = cast t3 %6\n  %12 = sub t3 %11 %11\n  ret\n", BY_TYPE);
+    is("  %11 = cast t3 %6\n  %12 = div t3 %4 %11\n  ret\n", BY_TYPE);
+    is_kind("  %11 = cast t3 %6\n  %12 = div t3 %4 %11\n  ret\n", ZERO, NO_FACT, 0);
+}
+
+test fn a_test_that_keeps_a_sum_in_its_type_guards_it() {
+    cut("le t2 %0 4294967294", "add t0 %0 1", GUARDED);
+    cut("le t2 %0 4294967294", "add t0 %0 2", TESTED);
+    cut("lt t2 %2 %3", "add t1 %2 1", GUARDED);
+    cut("le t2 %2 %3", "add t1 %2 1", TESTED);
+    cut("lt t2 %4 100", "add t3 %4 1", GUARDED);
+    cut("gt t2 %4 100", "add t3 %4 1", TESTED);
+    cut("lt t2 %5 100", "add t3 %4 1", NO_FACT);
+}
+
+test fn a_product_needs_both_bounds() {
+    let head = "  %11 = lt t2 %0 65536\n  cbr %11 b1() b2()\nb2():\n  ret\nb1():\n";
+    is(f"{head}  %12 = lt t2 %1 65536\n  cbr %12 b3() b2()\nb3():\n  %13 = mul t0 %0 %1\n  ret\n".as_str(), GUARDED);
+    is(f"{head}  %12 = le t2 %1 65537\n  cbr %12 b3() b2()\nb3():\n  %13 = mul t0 %0 %1\n  ret\n".as_str(), GUARDED);
+    is(f"{head}  %12 = le t2 %1 65538\n  cbr %12 b3() b2()\nb3():\n  %13 = mul t0 %0 %1\n  ret\n".as_str(), TESTED);
+}
+
+test fn a_difference_needs_the_order_of_its_sides() {
+    cut("le t2 %1 %0", "sub t0 %0 %1", GUARDED);
+    cut("le t2 %0 %1", "sub t0 %0 %1", TESTED);
+    cut("lt t2 %0 %1", "sub t0 %0 %1", ALWAYS);
+    cut("ge t2 %2 3", "sub t1 %2 3", GUARDED);
+    cut("ge t2 %2 3", "sub t1 %2 4", WEAK);
+    under("ge t2 %2 3", "sub t1 %2 9", OVER, WEAK, 5);
+    cut("lt t2 %2 3", "sub t1 %2 3", ALWAYS);
+    cut("ge t2 %4 0", "sub t3 %4 5", GUARDED);
+    cut("ge t2 %4 0", "sub t3 -2 %4", TESTED);
+    cut("gt t2 %4 2147483600", "add t3 %4 100", ALWAYS);
+}
+
+test fn a_near_miss_of_a_difference_says_how_far() {
+    under("le t2 %1 %0", "sub t0 %0 %1", OVER, GUARDED, 0);
+    is_kind("  %11 = add t0 %0 3\n  %12 = le t2 %1 %11\n  cbr %12 b1() b2()\nb1():\n  %13 = sub t0 %0 %1\n  ret\nb2():\n  ret\n", OVER, WEAK, 2);
+}
+
+test fn a_test_for_zero_makes_room_for_one() {
+    cut("ne t2 %2 0", "sub t1 %2 1", GUARDED);
+    cut("ne t2 %2 0", "sub t1 %2 2", NO_FACT);
+    cut("ne t2 %2 1", "sub t1 %2 1", NO_FACT);
+    is("  %11 = slice.len t1 %7\n  %12 = eq t2 %11 0\n  cbr %12 b1() b2()\nb1():\n  ret\nb2():\n  %13 = slice.len t1 %7\n  %14 = sub t1 %13 1\n  ret\n", GUARDED);
+}
+
+test fn a_shift_needs_an_amount_below_the_width() {
+    is("  %11 = and t0 %1 31\n  %12 = shl t0 %0 %11\n  ret\n", GUARDED);
+    is_kind("  %11 = and t0 %1 33\n  %12 = shr t0 %0 %11\n  ret\n", OVER, WEAK, 1);
+    is("  %11 = cast t0 %6\n  %12 = shl t0 %0 %11\n  ret\n", NO_FACT);
+    is("  %11 = shl t0 %0 %1\n  ret\n", NO_FACT);
+    is("  %11 = shl t0 %0 32\n  ret\n", ALWAYS);
+    cut("ge t2 %1 32", "shl t0 %0 %1", ALWAYS);
+    cut("ge t2 %1 31", "shl t0 %0 %1", TESTED);
+    cut("lt t2 %0 32", "shl t0 %0 %1", NO_FACT);
+    cut("lt t2 %5 0", "shl t3 %4 %5", ALWAYS);
+}
+
+test fn a_divisor_is_asked_apart_from_zero_and_from_minus_one() {
+    under("ne t2 %1 0", "div t0 %0 %1", ZERO, GUARDED, 0);
+    under("gt t2 %1 0", "rem t0 %0 %1", ZERO, GUARDED, 0);
+    under("ne t2 %0 0", "div t0 %0 %1", ZERO, NO_FACT, 0);
+    under("lt t2 %1 9", "div t0 %0 %1", ZERO, TESTED, 0);
+    under("eq t2 %1 0", "div t0 %0 %1", ZERO, ALWAYS, 0);
+    is_kind("  %11 = div t0 %0 0\n  ret\n", ZERO, ALWAYS, 0);
+    under("ne t2 %5 -1", "div t3 %4 %5", OVER, GUARDED, 0);
+    under("ne t2 %5 -1", "div t3 %4 %5", ZERO, NO_FACT, 0);
+    under("ne t2 %5 0", "rem t3 %4 %5", OVER, NO_FACT, 0);
+    under("gt t2 %4 -9", "div t3 %4 %5", OVER, GUARDED, 0);
+    under("le t2 %4 -2147483648", "div t3 %4 -1", OVER, ALWAYS, 0);
+    under("lt t2 %4 9", "div t3 %4 -1", OVER, TESTED, 0);
+}
+
+test fn a_negation_fails_for_the_least_value_only() {
+    cut("gt t2 %4 -2147483648", "neg t3 %4", GUARDED);
+    cut("le t2 %4 -2147483648", "neg t3 %4", ALWAYS);
+    cut("le t2 %4 -2147483647", "neg t3 %4", TESTED);
+}
+
+test fn a_sum_past_the_type_always_fails() {
+    cut("gt t2 %0 4294967290", "add t0 %0 5", ALWAYS);
+    cut("gt t2 %0 4294967290", "add t0 %0 4", TESTED);
+    cut("ge t2 %2 9", "mul t1 %2 18446744073709551615", ALWAYS);
+}
+
+test fn what_no_run_reaches_is_said_so() {
+    is("  %11 = lt t2 %0 3\n  cbr %11 b1() b2()\nb1():\n  %12 = gt t2 %0 5\n  cbr %12 b3() b2()\nb3():\n  %13 = add t0 %1 1\n  ret\nb2():\n  ret\n", UNREACHED);
+    is("  %11 = lt t2 %0 3\n  cbr %11 b1() b2()\nb1():\n  %12 = gt t2 %0 1\n  cbr %12 b3() b2()\nb3():\n  %13 = add t0 %1 1\n  ret\nb2():\n  ret\n", NO_FACT);
+}
+
+test fn a_counter_goes_round_a_loop() {
+    is("  br b1(0)\nb1(%11: t1):\n  %12 = add t1 %11 1\n  %13 = lt t2 %2 %3\n  cbr %13 b1(%12) b2()\nb2():\n  ret\n", COUNTER);
+    is("  br b1(9)\nb1(%11: t1):\n  %12 = sub t1 %11 1\n  %13 = lt t2 %2 %3\n  cbr %13 b1(%12) b2()\nb2():\n  ret\n", COUNTER);
+    is("  br b1(0)\nb1(%11: t1):\n  %12 = add t1 %11 %2\n  %13 = lt t2 %2 %3\n  cbr %13 b1(%12) b2()\nb2():\n  ret\n", NO_FACT);
+    is("  br b1(0)\nb1(%11: t1):\n  %12 = add t1 %11 1\n  %13 = lt t2 %2 %3\n  cbr %13 b1(%3) b2()\nb2():\n  ret\n", NO_FACT);
+    is("  br b1(0)\nb1(%11: t1):\n  %12 = lt t2 %2 %3\n  cbr %12 b2(%11) b3()\nb2(%13: t1):\n  %14 = add t1 %13 1\n  br b1(%14)\nb3():\n  ret\n", COUNTER);
+    is("  br b1(0)\nb1(%11: t1):\n  %12 = lt t2 %11 %3\n  cbr %12 b2() b3()\nb2():\n  %13 = add t1 %11 1\n  br b1(%13)\nb3():\n  ret\n", GUARDED);
+}
+
+test fn a_search_past_its_limit_says_so() {
+    let mut body = string.String.new();
+    for n in 0..300u32 {
+        let v = 11 + 2 * n;
+        let w = v + 1;
+        let on = 2 * n + 1;
+        let off = on + 1;
+        body.push_str(f"  %{v} = add.wrap t1 %3 {n}\n  %{w} = le t2 %2 %{v}\n  cbr %{w} b{on}() b{off}()\nb{off}():\n  ret\nb{on}():\n".as_str());
+    }
+    body.push_str("  %611 = add t1 %2 1\n  ret\n");
+    let (r, _) = asked(body.as_str(), OVER);
+    let why = r.why;
+    debug.assert(why == bounds_reason.WHY_STEPS, f"why {why}".as_str());
+}
+
+test fn vector_ops_are_asked_for_their_constant_only() {
+    is("  %11 = vec.shl t7 %8 3\n  ret\n", BY_TYPE);
+    is("  %11 = vec.shl t7 %8 32\n  ret\n", UNLOOKED);
+    is("  %11 = vec.shr t7 %8 %8\n  ret\n", UNLOOKED);
+    is("  %11 = vec.div_const t7 %8 7\n  ret\n", BY_TYPE);
+    is("  %11 = vec.div_const t8 %9 -1\n  ret\n", UNLOOKED);
+}
+
+test fn an_op_has_the_kinds_it_can_raise() {
+    let zero = trap_arith.bit(ZERO);
+    let over = trap_arith.bit(OVER);
+    has_kinds("  %11 = div t0 %0 %1\n  ret\n", zero);
+    has_kinds("  %11 = div t3 %4 %5\n  ret\n", zero | over);
+    has_kinds("  %11 = rem t3 %4 -1\n  ret\n", over);
+    has_kinds("  %11 = rem t3 %4 0\n  ret\n", zero);
+    has_kinds("  %11 = vec.div_const t7 %8 7\n  ret\n", zero);
+    has_kinds("  %11 = vec.div_const t8 %9 -1\n  ret\n", over);
+    has_kinds("  %11 = vec.div_lanes t8 %9 %9\n  ret\n", zero | over);
+    has_kinds("  %11 = vec.div_lanes t7 %8 %8\n  ret\n", zero);
+    has_kinds("  %11 = add t0 %0 1\n  ret\n", over);
+    has_kinds("  %11 = vec.shl t7 %8 3\n  ret\n", over);
+}
+
+test fn a_clamp_asks_that_its_ends_are_in_order() {
+    let trap = "  cbr %12 b1() b2()\nb2():\n  panic.assert ()\n  unreachable\nb1():\n  ret\n";
+    is(f"  %11 = add.wrap t0 %0 0\n  %12 = le t2 %0 %1\n{trap}".as_str(), NO_FACT);
+    is(f"  %11 = cast t0 %6\n  %12 = le t2 %11 255\n{trap}".as_str(), BY_TYPE);
+    is(f"  %11 = cast t0 %6\n  %12 = le t2 %11 254\n{trap}".as_str(), NO_FACT);
+    is(f"  %11 = add.wrap t0 %0 0\n  %12 = le t2 9 3\n{trap}".as_str(), ALWAYS);
+    is(f"  %11 = add.wrap t0 %0 0\n  %12 = le t2 %10 %10\n{trap}".as_str(), UNLOOKED);
+    let first = "  %11 = lt t2 %0 %1\n  cbr %11 b3() b4()\nb4():\n  ret\nb3():\n";
+    is(f"{first}  %12 = le t2 %0 %1\n{trap}".as_str(), GUARDED);
+    is(f"{first}  %12 = le t2 %1 %0\n{trap}".as_str(), ALWAYS);
+    is("  panic.assert ()\n  unreachable\n", UNLOOKED);
+}

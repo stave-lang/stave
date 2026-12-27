@@ -1,0 +1,364 @@
+import arith;
+import baudit;
+import bfacts;
+import bfacts_fold;
+import bounds_reason;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.vec;
+import types;
+import vtypes;
+import witness;
+
+const NONE: u32 = idx.NONE;
+const STEPS: usize = 8;
+
+pub struct Turn {
+    pub hit: bool,
+    pub only_last: bool,
+    pub every_run: bool,
+}
+
+impl Copy for Turn {}
+
+pub const NO_TURN: Turn = Turn.{ hit: false, only_last: false, every_run: false };
+
+struct Place {
+    ok: bool,
+    root: u32,
+    n: usize,
+    step: [u32; STEPS],
+}
+
+impl Copy for Place {}
+
+const NO_PLACE: Place = Place.{ ok: false, root: NONE, n: 0, step: [0u32; STEPS] };
+
+fn place_of(m: &model.Module, bm: &bfacts_fold.BodyMap, start: u32, inner: Place) -> Place {
+    let mut p = inner;
+    p.ok = false;
+    let mut cur = start;
+    for _ in 0..2 * STEPS {
+        if (cur as usize) >= bm.nv { break; }
+        p.root = cur;
+        let d = bm.def_inst[cur as usize];
+        if d == NONE {
+            let t = m.val_ty[bm.vlo + cur as usize];
+            p.ok = bm.def_blk[cur as usize] == 0 && vtypes.in_range(m, t) && m.types.tag_of(t) == types.TK_REF;
+            break;
+        }
+        let row = bm.inst_row[d as usize] as usize;
+        let op = m.ins_op[row];
+        if op == ops.IR_T_KW_SLOT {
+            p.ok = true;
+            break;
+        }
+        let ol = m.ins_opnd_lo[row] as usize;
+        let on = m.ins_opnd_n[row];
+        if op == ops.IR_T_ADDR_DOT_FIELD && on == 2 {
+            let (ok_k, k) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+            let (ok_f, field) = arith.i128_to_u32(k);
+            if !ok_k || !ok_f || p.n == STEPS { break; }
+            p.step[p.n] = field;
+            p.n = p.n + 1;
+        } else if vtypes.cast_kind(op) == 255 || on != 1 {
+            break;
+        }
+        let x = bfacts_fold.opnd_at(m, ol);
+        if x.kind != model.O_VALUE { break; }
+        cur = x.id;
+    }
+    return p;
+}
+
+fn lies_in(p: &Place, w: &Place) -> bool {
+    if !p.ok || !w.ok || p.root != w.root || w.n > p.n { return false; }
+    for k in 0..w.n {
+        if p.step[p.n - 1 - k] != w.step[w.n - 1 - k] { return false; }
+    }
+    return true;
+}
+
+fn read_by(m: &model.Module, bm: &bfacts_fold.BodyMap, d: u32) -> Place {
+    let row = bm.inst_row[d as usize] as usize;
+    let ol = m.ins_opnd_lo[row] as usize;
+    let on = m.ins_opnd_n[row];
+    if m.ins_op[row] == ops.IR_T_KW_LOAD && on == 1 {
+        let a = bfacts_fold.opnd_at(m, ol);
+        return if a.kind == model.O_VALUE then place_of(m, bm, a.id, NO_PLACE) else NO_PLACE;
+    }
+    if m.ins_op[row] != ops.IR_T_KW_CALL || on != 2 { return NO_PLACE; }
+    let f = bfacts_fold.opnd_at(m, ol);
+    let a = bfacts_fold.opnd_at(m, ol + 1);
+    if f.kind != model.O_FUNC || a.kind != model.O_VALUE || (a.id as usize) >= bm.nv { return NO_PLACE; }
+    let (ok, field) = bfacts_fold.getter_field(m, f.id as usize, m.val_ty[bm.vlo + a.id as usize]);
+    if !ok { return NO_PLACE; }
+    let mut inner = NO_PLACE;
+    inner.step[0] = field;
+    inner.n = 1;
+    return place_of(m, bm, a.id, inner);
+}
+
+fn read_inst(bm: &bfacts_fold.BodyMap, node: u32) -> u32 {
+    let (kind, v, _) = bfacts_fold.node_of(node);
+    return if kind == witness.ND_VAL then baudit.def_inst_of(bm, bfacts_fold.opnd_val(v)) else NONE;
+}
+
+fn may_change(m: &model.Module, bm: &bfacts_fold.BodyMap, p: &Place, lo: u32, n: u32) -> bool {
+    for k in lo as usize..(lo + n) as usize {
+        let o = bfacts_fold.opnd_at(m, k);
+        if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv { continue; }
+        let t = m.val_ty[bm.vlo + o.id as usize];
+        if !vtypes.in_range(m, t) { continue; }
+        let tag = m.types.tag_of(t);
+        if tag != types.TK_PTR && (tag != types.TK_REF || m.types.a_of(t) == 0) { continue; }
+        if lies_in(p, &place_of(m, bm, o.id, NO_PLACE)) { return true; }
+    }
+    return false;
+}
+
+fn only_reads(op: u16) -> bool {
+    return op == ops.IR_T_KW_LOAD || op == ops.IR_T_ADDR_DOT_FIELD || op == ops.IR_T_ADDR_DOT_ELEM || vtypes.cast_kind(op) != 255;
+}
+
+fn mark_back(g: &cfg.Cfg, seen: &mut vec.Vec<bool>, starts: &[u32]) {
+    let mut work = vec.Vec::<u32>.new();
+    work.extend_from_slice(starts);
+    while work.len() > 0 {
+        let x = work[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        if seen[x] { continue; }
+        seen[x] = true;
+        work.extend_from_slice(g.preds(x));
+    }
+}
+
+struct Loop {
+    head: u32,
+    edges: vec.Vec<bounds_reason.InEdge>,
+    inside: vec.Vec<bool>,
+}
+
+fn is_back(g: &cfg.Cfg, lp: &Loop, e: bounds_reason.InEdge) -> bool {
+    return g.dominates(lp.head as usize, e.src as usize);
+}
+
+fn quiet(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, lp: &Loop, blk: u32, p: &Place, a: u32, b: u32) -> bool {
+    let above_a = g.dominates(bm.block_of[a as usize] as usize, lp.head as usize) && bm.block_of[a as usize] != lp.head;
+    let above_b = g.dominates(bm.block_of[b as usize] as usize, lp.head as usize) && bm.block_of[b as usize] != lp.head;
+    let top = if above_a && !(above_b && baudit.inst_dominates(bm, g, b, a)) then a else if above_b then b else NONE;
+    let mut seen = vec.Vec::<bool>.new();
+    if top == NONE {
+        seen.extend_from_slice(lp.inside.as_slice());
+    } else {
+        seen = col.filled(bm.nb, false);
+        seen[bm.block_of[top as usize] as usize] = true;
+    }
+    mark_back(g, &mut seen, &[lp.head, blk]);
+    for x in 0..bm.nb {
+        if !seen[x] { continue; }
+        let row = bm.blo + x;
+        for t in m.blk_tgt_lo[row] as usize..(m.blk_tgt_lo[row] + m.blk_tgt_n[row]) as usize {
+            if may_change(m, bm, p, m.tgt_opnd_lo[t], m.tgt_opnd_n[t]) { return false; }
+        }
+        for q in bm.blk_ilo[x]..bm.blk_ilo[x] + m.blk_ins_n[row] {
+            let ins = bm.inst_row[q as usize] as usize;
+            if top != NONE && q <= top && bm.block_of[top as usize] == x as% u32 { continue; }
+            if !only_reads(m.ins_op[ins]) && may_change(m, bm, p, m.ins_opnd_lo[ins], m.ins_opnd_n[ins]) { return false; }
+        }
+    }
+    return true;
+}
+
+fn same_len(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, lp: &Loop, blk: u32, a: u32, b: u32) -> vec.Vec<u32> {
+    let mut reads = vec.Vec::<u32>.new();
+    let da = read_inst(bm, a);
+    let db = read_inst(bm, b);
+    if da == NONE || db == NONE { return reads; }
+    let p = read_by(m, bm, da);
+    let pb = read_by(m, bm, db);
+    if !lies_in(&p, &pb) || p.n != pb.n || !quiet(m, bm, g, lp, blk, &p, da, db) { return reads; }
+    for q in 0..bm.ni {
+        let r = m.ins_res[bm.inst_row[q] as usize];
+        if r == NONE { continue; }
+        let w = read_by(m, bm, q as% u32);
+        if w.n == p.n && lies_in(&p, &w) { reads.push(bfacts_fold.val_node(r)); }
+    }
+    return reads;
+}
+
+fn below(x: bfacts_fold.Term, w: arith.I128, i: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+    let (ok_a, a) = arith.i128_checked_add(bfacts_fold.term_k(i), w);
+    let (ok_b, b) = arith.i128_checked_add(bfacts_fold.term_k(n), bfacts_fold.term_k(x));
+    return ok_a && ok_b && x.node == i.node && arith.i128_lt(a, b);
+}
+
+fn tested_below(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, i: bfacts_fold.Term, n: bfacts_fold.Term, reads: &[u32]) -> bool {
+    let frm = fg.frm.as_slice();
+    let node = bfacts_fold.Term.{ node: i.node, khi: 0, klo: 0, root: NONE };
+    for fi in search.lower_bound(frm, i.node)..frm.len() {
+        if frm[fi] != i.node { break; }
+        let e = &fg.fact[fi];
+        if bfacts.holds(g, e.blk, e.after, blk, at) && bounds_reason.among(reads, e.to) && below(node, e.w, i, n) { return true; }
+    }
+    for q in 0..bm.ni {
+        if m.ins_op[bm.inst_row[q] as usize] != ops.IR_T_CHECK_DOT_BOUNDS || !bfacts.holds(g, bm.block_of[q], q as% u32, blk, at) { continue; }
+        let (ok, x, y) = bounds_reason.check_terms(m, bm, q as% u32);
+        let (ok_w, w) = arith.i128_checked_sub(bfacts_fold.term_k(y), arith.I128_ONE);
+        if ok && ok_w && bounds_reason.among(reads, y.node) && below(x, w, i, n) { return true; }
+    }
+    return false;
+}
+
+fn minus(t: bfacts_fold.Term, k: arith.I128) -> (bool, bfacts_fold.Term) {
+    let (ok, neg) = arith.i128_checked_neg(k);
+    let (ok_t, out) = bfacts_fold.term_plus(t, neg);
+    return (ok && ok_t, out);
+}
+
+fn is_next(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd, v: u32) -> bool {
+    let (ok, t) = bfacts_fold.fold_no_emit(m, bm, o);
+    if !ok { return false; }
+    if t.node == v { return arith.i128_eq(bfacts_fold.term_k(t), arith.I128_ONE); }
+    let d = baudit.def_inst_of(bm, o);
+    if d == NONE { return false; }
+    let row = bm.inst_row[d as usize] as usize;
+    if m.ins_op[row] != ops.IR_T_ADD_DOT_WRAP || m.ins_opnd_n[row] != 2 { return false; }
+    let ol = m.ins_opnd_lo[row] as usize;
+    let (ok_x, x) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol));
+    let (ok_y, y) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+    return ok_x && ok_y && is_term(x, v, arith.I128_ZERO) && is_term(y, bfacts_fold.ZERO, arith.I128_ONE);
+}
+
+fn is_term(t: bfacts_fold.Term, node: u32, k: arith.I128) -> bool {
+    return t.node == node && arith.i128_eq(bfacts_fold.term_k(t), k);
+}
+
+fn compare(m: &model.Module, bm: &bfacts_fold.BodyMap, c: bfacts_fold.Opnd, v: u32) -> (u8, bfacts_fold.Term, bfacts_fold.Term) {
+    let (ok, eff, _, x, y) = bfacts.cond_cmp(m, bm, c, true);
+    let (ok_x, tx) = bfacts_fold.fold_no_emit(m, bm, x);
+    let (ok_y, ty) = bfacts_fold.fold_no_emit(m, bm, y);
+    if !ok || !ok_x || !ok_y || eff == 4 { return (255, tx, ty); }
+    if eff == 3 || eff == 1 { return (3 - eff, ty, tx); }
+    return if eff == 5 && ty.node == v then (eff, ty, tx) else (eff, tx, ty);
+}
+
+struct Last {
+    ok: bool,
+    end: bfacts_fold.Term,
+    at: bfacts_fold.Term,
+    from_k: arith.I128,
+    ne: bool,
+}
+
+impl Copy for Last {}
+
+const NO_LAST: Last = Last.{ ok: false, end: bfacts_fold.TERM_ZERO, at: bfacts_fold.TERM_ZERO, from_k: arith.I128_ZERO, ne: false };
+
+fn last_of_more(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, lp: &Loop, v: u32, j: u32, jm: u32) -> Last {
+    let mut out = NO_LAST;
+    for e in lp.edges.as_slice() {
+        let (ok_i, i) = bounds_reason.edge_arg(m, *e, j);
+        let (ok_c, c) = bounds_reason.edge_arg(m, *e, jm);
+        let (ok_s, s) = bfacts_fold.fold_no_emit(m, bm, i);
+        if !ok_i || !ok_c || !ok_s { return NO_LAST; }
+        let back = is_back(g, lp, *e);
+        let (rel, lo, hi) = compare(m, bm, c, v);
+        if rel != (if back then 5u8 else 2u8) { return NO_LAST; }
+        let first = if back then is_term(lo, v, arith.I128_ZERO) else is_term(lo, s.node, bfacts_fold.term_k(s));
+        if !first || (out.ok && !is_term(hi, out.end.node, bfacts_fold.term_k(out.end))) { return NO_LAST; }
+        out = Last.{ ok: true, end: hi, at: hi, from_k: arith.I128_ZERO, ne: false };
+    }
+    return out;
+}
+
+fn last_value(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, lp: &Loop, v: u32, j: u32) -> Last {
+    let c = bfacts_fold.opnd_at(m, m.blk_topnd[bm.blo + lp.head as usize] as usize);
+    let (is_p, b, jm) = bounds_reason.param_of(m, bm, c);
+    if is_p { return if b == lp.head then last_of_more(m, bm, g, lp, v, j, jm) else NO_LAST; }
+    let (rel, lo, hi) = compare(m, bm, c, v);
+    if rel == 255 || lo.node != v || hi.node == v { return NO_LAST; }
+    let k = bfacts_fold.term_k(lo);
+    let (ok, up) = minus(hi, k);
+    let (ok_s, below) = minus(up, arith.I128_ONE);
+    return Last.{ ok: ok && ok_s, end: hi, at: if rel == 2 then up else below, from_k: k, ne: rel == 5 };
+}
+
+fn loop_of(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, head: u32, v: u32, j: u32) -> (bool, Loop) {
+    let mut lp = Loop.{ head: head, edges: bounds_reason.in_edges(m, bm, g, head), inside: col.filled(bm.nb, false) };
+    let mut srcs = vec.Vec::<u32>.new();
+    for e in lp.edges.as_slice() {
+        if !is_back(g, &lp, *e) { continue; }
+        let (ok, a) = bounds_reason.edge_arg(m, *e, j);
+        if !ok || !is_next(m, bm, a, v) { return (false, lp); }
+        srcs.push(e.src);
+    }
+    lp.inside[head as usize] = true;
+    mark_back(g, &mut lp.inside, srcs.as_slice());
+    return (srcs.len() > 0, lp);
+}
+
+fn only_traps(m: &model.Module, bm: &bfacts_fold.BodyMap, b: usize) -> bool {
+    let row = bm.blo + b;
+    if m.blk_tkind[row] != model.TM_UNREACHABLE { return false; }
+    let lo = m.blk_ins_lo[row] as usize;
+    for r in lo..lo + m.blk_ins_n[row] as usize {
+        if m.ins_op[r] == ops.IR_T_KW_CALL { return false; }
+    }
+    return true;
+}
+
+fn starts_below(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, e: bounds_reason.InEdge, j: u32, last: &Last) -> bool {
+    let (ok, a) = bounds_reason.edge_arg(m, e, j);
+    let (ok_s, s) = bfacts_fold.fold_no_emit(m, bm, a);
+    let (ok_f, first) = bfacts_fold.term_plus(s, last.from_k);
+    if !ok || !ok_s || !ok_f { return false; }
+    return is_term(first, bfacts_fold.ZERO, arith.I128_ZERO) || bounds_reason.at_most(fg, g, e.src, NONE, first, last.end);
+}
+
+fn every_run(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, lp: &Loop, blk: u32, j: u32, last: &Last) -> bool {
+    for e in lp.edges.as_slice() {
+        let ok = if is_back(g, lp, *e) then g.dominates(blk as usize, e.src as usize) else !last.ne || starts_below(m, bm, fg, g, *e, j, last);
+        if !ok { return false; }
+    }
+    for b in 0..bm.nb {
+        if !lp.inside[b] || b == lp.head as usize { continue; }
+        for s in g.succs(b) {
+            if !lp.inside[*s as usize] && !only_traps(m, bm, *s as usize) { return false; }
+        }
+    }
+    return true;
+}
+
+pub fn last_turn(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, blk: u32, at: u32, i: bfacts_fold.Term, n: bfacts_fold.Term) -> Turn {
+    let (kind, v, _) = bfacts_fold.node_of(i.node);
+    if kind != witness.ND_VAL { return NO_TURN; }
+    let (is_p, head, j) = bounds_reason.param_of(m, bm, bfacts_fold.opnd_val(v));
+    if !is_p || m.blk_tkind[bm.blo + head as usize] != model.TM_CBR { return NO_TURN; }
+    let (is_loop, lp) = loop_of(m, bm, g, head, i.node, j);
+    if !is_loop { return NO_TURN; }
+    let tl = m.blk_tgt_lo[bm.blo + head as usize] as usize;
+    let on = m.tgt_blk[tl];
+    let off = m.tgt_blk[tl + 1];
+    if on == head || !lp.inside[on as usize] || lp.inside[off as usize] || !g.dominates(on as usize, blk as usize) { return NO_TURN; }
+    let last = last_value(m, bm, g, &lp, i.node, j);
+    if !last.ok { return NO_TURN; }
+    let reads = same_len(m, bm, g, &lp, blk, last.end.node, n.node);
+    let mut len = n;
+    if reads.len() > 0 {
+        len.node = last.end.node;
+    } else if !baudit.fixed_above(bm, g, last.end, head) || !baudit.fixed_above(bm, g, n, head) {
+        return NO_TURN;
+    }
+    let (ok, far) = bfacts_fold.term_plus(last.at, bfacts_fold.term_k(i));
+    if !ok || !bounds_reason.at_most(fg, g, head, NONE, len, far) { return NO_TURN; }
+    if reads.len() > 0 && tested_below(m, bm, fg, g, blk, at, i, n, reads.as_slice()) { return NO_TURN; }
+    let only_last = bounds_reason.at_most(fg, g, head, NONE, far, len);
+    if bounds_reason.apart(m, bm, g, blk, i, n, reads.as_slice(), !only_last) { return NO_TURN; }
+    if only_last && bounds_reason.apart(m, bm, g, blk, i, far, reads.as_slice(), false) { return NO_TURN; }
+    return Turn.{ hit: true, only_last: only_last, every_run: every_run(m, bm, g, fg, &lp, blk, j, &last) };
+}

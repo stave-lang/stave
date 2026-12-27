@@ -27,6 +27,32 @@ src/main.stv:51:1: error[E0420]: inherent `impl u32` outside the package that de
 src/main.stv:57:1: error[E0420]: `impl dep.Show for (u8, u8)` is in neither the package of `dep.Show` nor that of `(u8, u8)`
   src/main.stv:57:1: impl in another package
   fix: move the impl to the package of `dep.Show` or of `(u8, u8)`, or implement `dep.Show` for a struct or enum of this package that holds a `(u8, u8)`
+=== conformance/types/const_index_path
+src/main.stv:5:15: error[E0225]: index 4 is out of range for `[u8; 4]`
+  src/main.stv:5:15: past the end of the array
+  fix: index from 0 to 3
+src/main.stv:6:15: error[E0225]: index 4 is out of range for `[u8; 4]`
+  src/main.stv:6:15: past the end of the array
+  fix: index from 0 to 3
+src/main.stv:7:19: error[E0225]: inclusive range end 4 is past the last element of `[u8; 4]`
+  src/main.stv:7:19: past the last element of the array
+  fix: end the range below 4 after `..=`, or at 4 or below after `..`
+src/main.stv:15:17: error[E0106]: `HIDDEN` is private to module `k`
+  src/main.stv:15:17: private `HIDDEN` used here
+  src/k.stv:4:7: `HIDDEN` declared here without `pub`
+  fix: mark `HIDDEN` `pub` in `k`, or use it only inside `k`
+src/main.stv:16:20: error[E0106]: `HIDDEN` is private to module `k`
+  src/main.stv:16:20: private `HIDDEN` used here
+  src/k.stv:4:7: `HIDDEN` declared here without `pub`
+  fix: mark `HIDDEN` `pub` in `k`, or use it only inside `k`
+src/main.stv:17:17: error[E0106]: `HIDDEN` is private to module `k`
+  src/main.stv:17:17: private `HIDDEN` used here
+  src/k.stv:4:7: `HIDDEN` declared here without `pub`
+  fix: mark `HIDDEN` `pub` in `k`, or use it only inside `k`
+src/main.stv:18:20: error[E0106]: `HIDDEN_BITS` is private to module `k`
+  src/main.stv:18:20: private `HIDDEN_BITS` used here
+  src/k.stv:5:7: `HIDDEN_BITS` declared here without `pub`
+  fix: mark `HIDDEN_BITS` `pub` in `k`, or use it only inside `k`
 === conformance/types/const_patterns
 src/main.stv:8:22: error[E0206]: this pattern tests `==`, which is not defined for `&str`
   src/main.stv:8:22: `==` on `&str`
@@ -714,6 +740,319 @@ const_expr_forms.stv:38:19: error[E0904]: const-expr contains a call
 const_expr_forms.stv:39:17: error[E0904]: const-expr contains a call
   const_expr_forms.stv:39:17: a call in a const-expr
   fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+=== conformance/types/const_index.stv
+const_index.stv:32:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:32:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:33:16: error[E0225]: index 5 is out of range for `[u32; 4]`
+  const_index.stv:33:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:34:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:34:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:35:16: error[E0225]: index 7 is out of range for `[u32; 4]`
+  const_index.stv:35:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:36:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:36:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:37:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:37:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:38:16: error[E0225]: index 10 is out of range for `[u32; 4]`
+  const_index.stv:38:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:39:16: error[E0225]: index 18446744073709551615 is out of range for `[u32; 4]`
+  const_index.stv:39:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:40:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:40:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:41:16: error[E0225]: index 7 is out of range for `[u32; 4]`
+  const_index.stv:41:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:42:16: error[E0225]: index 18446744073709551615 is out of range for `[u32; 4]`
+  const_index.stv:42:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:43:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:43:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:49:16: error[E0225]: index 2 is out of range for `[[u8; 3]; 2]`
+  const_index.stv:49:16: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:50:19: error[E0225]: index 3 is out of range for `[u8; 3]`
+  const_index.stv:50:19: past the end of the array
+  fix: index from 0 to 2
+const_index.stv:51:18: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:51:18: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:52:20: error[E0225]: index 2 is out of range for `[u32; 2]`
+  const_index.stv:52:20: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:53:26: error[E0225]: index 3 is out of range for `[u8; 3]`
+  const_index.stv:53:26: past the end of the array
+  fix: index from 0 to 2
+const_index.stv:54:23: error[E0225]: index 4 is out of range for `[u8; 4]`
+  const_index.stv:54:23: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:55:19: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:55:19: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:56:19: error[E0225]: index 4 is out of range for `[u8; 3]`
+  const_index.stv:56:19: past the end of the array
+  fix: index from 0 to 2
+const_index.stv:57:24: error[E0225]: range start 4 is past its end 0
+  const_index.stv:57:24: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index.stv:58:16: error[E0225]: index 2 is out of range for `[[u8; 3]; 2]`
+  const_index.stv:58:16: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:59:21: error[E0225]: index 2 is out of range for `[[u32; 4]; 2]`
+  const_index.stv:59:21: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:64:14: error[E0225]: index 4 is out of range for `[u8; 4]`
+  const_index.stv:64:14: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:68:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:68:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:69:17: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:69:17: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:70:19: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:70:19: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:71:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:71:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:72:7: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:72:7: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:73:7: error[E0225]: index 5 is out of range for `[u32; 4]`
+  const_index.stv:73:7: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:79:7: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:79:7: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:80:7: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:80:7: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:81:16: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:81:16: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:82:20: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:82:20: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:87:15: error[E0225]: index 2 is out of range for `[C; 2]`
+  const_index.stv:87:15: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:88:7: error[E0225]: index 2 is out of range for `[C; 2]`
+  const_index.stv:88:7: past the end of the array
+  fix: index from 0 to 1
+const_index.stv:93:7: error[E0225]: index 3 is out of range for `[(); 3]`
+  const_index.stv:93:7: past the end of the array
+  fix: index from 0 to 2
+const_index.stv:94:15: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:94:15: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:95:13: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:95:13: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:102:19: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:102:19: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:103:22: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:103:22: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:110:18: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:110:18: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:113:19: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:113:19: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:115:19: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:115:19: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:118:40: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:118:40: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:123:18: error[E0225]: index 3 is out of range for `[u8; 3]`
+  const_index.stv:123:18: past the end of the array
+  fix: index from 0 to 2
+const_index.stv:124:14: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:124:14: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:128:14: error[E0225]: index 4 is out of range for `[u32; 4]`
+  const_index.stv:128:14: past the end of the array
+  fix: index from 0 to 3
+const_index.stv:133:16: error[E0225]: index 0 into the empty array `[u8; 0]`
+  const_index.stv:133:16: the array has no elements
+  fix: an array of length 0 has no element: use a longer array, or remove the access
+const_index.stv:134:16: error[E0225]: index 1 into the empty array `[u8; 0]`
+  const_index.stv:134:16: the array has no elements
+  fix: an array of length 0 has no element: use a longer array, or remove the access
+const_index.stv:135:23: error[E0225]: index 0 into the empty array `[u8; 0]`
+  const_index.stv:135:23: the array has no elements
+  fix: an array of length 0 has no element: use a longer array, or remove the access
+const_index.stv:136:16: error[E0225]: index 4 into the empty array `[u8; 0]`
+  const_index.stv:136:16: the array has no elements
+  fix: an array of length 0 has no element: use a longer array, or remove the access
+const_index.stv:140:16: error[E0201]: mismatched types: expected `usize`, found `u8`
+  const_index.stv:140:16: this is `u8`
+  fix: convert explicitly: `4u8 as usize` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit const_index.stv:140:16 (3 bytes): "4u8 as usize"
+const_index.stv:141:16: error[E0201]: mismatched types: expected `usize`, found `i32`
+  const_index.stv:141:16: this is `i32`
+  fix: convert explicitly: `4i32 as% usize` (plain `as` from `i32` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit const_index.stv:141:16 (4 bytes): "4i32 as% usize"
+const_index.stv:142:16: error[E0201]: mismatched types: expected `Range<usize>`, found `Range<u8>`
+  const_index.stv:142:16: this is `Range<u8>`
+  fix: write a value of type `Range<usize>` here, or change what requires `Range<usize>`
+const_index.stv:143:19: error[E0201]: mismatched types: expected `usize`, found `u32`
+  const_index.stv:143:19: this is `u32`
+  fix: convert explicitly: `5u32 as usize` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit const_index.stv:143:19 (4 bytes): "5u32 as usize"
+=== conformance/types/const_index_init.stv
+const_index_init.stv:6:17: error[E0203]: index `3` is out of range for `[u8; 3]`
+  const_index_init.stv:6:17: past the end of the const array
+  fix: index from 0 to 2
+const_index_init.stv:7:17: error[E0203]: index `I` is out of range for `[u8; 3]`
+  const_index_init.stv:7:17: past the end of the const array
+  fix: index from 0 to 2
+const_index_init.stv:8:18: error[E0203]: index `3` is out of range for `[u8; 3]`
+  const_index_init.stv:8:18: past the end of the const array
+  fix: index from 0 to 2
+const_index_init.stv:9:17: error[E0203]: index `0` into the empty array `[u8; 0]`
+  const_index_init.stv:9:17: the const array has no elements
+  fix: an array of length 0 has no element to read: index a longer array, or remove the index
+=== conformance/types/const_index_own_error.stv
+const_index_own_error.stv:7:1: error[E0809]: `static mut MI` is only allowed in the `std` and `runtime` packages
+  const_index_own_error.stv:7:1: `static mut` here
+  fix: declare `static MI: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+const_index_own_error.stv:8:1: error[E0809]: `static mut M40` is only allowed in the `std` and `runtime` packages
+  const_index_own_error.stv:8:1: `static mut` here
+  fix: declare `static M40: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+const_index_own_error.stv:10:17: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:10:17: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:11:18: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:11:18: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:12:31: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:12:31: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:13:24: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:13:24: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:14:23: error[E0225]: range end 9 is past the end of `[u8; 3]`
+  const_index_own_error.stv:14:23: past the end of the array
+  fix: the last valid end is 3
+const_index_own_error.stv:15:20: error[E0225]: range start 3 is past its end 1
+  const_index_own_error.stv:15:20: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_own_error.stv:18:21: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:18:21: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:19:29: error[E0904]: const-expr contains a non-const item
+  const_index_own_error.stv:19:29: a non-const item in a const-expr
+  fix: compute the value with literals, consts, arithmetic, comparisons, `as`, `size_of`, `if then else`, and calls of fns that hold only `let`, assignment, `if`, loops, and calls on integers, `bool`, `char`, and arrays of these
+const_index_own_error.stv:24:25: error[E0607]: integer vector division of `u32x4` by a non-constant
+  const_index_own_error.stv:24:25: run-time divisor
+  fix: use `a.div_lanes(b)` for a run-time divisor, or `a.div_const(k)` with a const-expr `k`
+const_index_own_error.stv:25:25: error[E0607]: integer vector division of `u32x4` by a non-constant
+  const_index_own_error.stv:25:25: run-time divisor
+  fix: use `a.div_lanes(b)` for a run-time divisor, or `a.div_const(k)` with a const-expr `k`
+const_index_own_error.stv:37:18: error[E0205]: shift amount 40 is not less than the bit width 32 of `u32`
+  const_index_own_error.stv:37:18: shift by 40
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_index_own_error.stv:38:14: error[E0225]: index 3 is out of range for `[u8; 3]`
+  const_index_own_error.stv:38:14: past the end of the array
+  fix: index from 0 to 2
+=== conformance/types/const_index_range.stv
+const_index_range.stv:8:16: error[E0225]: range start 5 is past the end of `[u8; 4]`
+  const_index_range.stv:8:16: past the end of the array
+  fix: the last valid start is 4
+const_index_range.stv:9:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:9:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:10:20: error[E0225]: inclusive range end 4 is past the last element of `[u8; 4]`
+  const_index_range.stv:10:20: past the last element of the array
+  fix: end the range below 4 after `..=`, or at 4 or below after `..`
+const_index_range.stv:11:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:11:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:12:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:12:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:13:20: error[E0225]: inclusive range end 4 is past the last element of `[u8; 4]`
+  const_index_range.stv:13:20: past the last element of the array
+  fix: end the range below 4 after `..=`, or at 4 or below after `..`
+const_index_range.stv:14:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:14:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:15:16: error[E0225]: range start 5 is past the end of `[u8; 4]`
+  const_index_range.stv:15:16: past the end of the array
+  fix: the last valid start is 4
+const_index_range.stv:16:16: error[E0225]: range start 5 is past the end of `[u8; 4]`
+  const_index_range.stv:16:16: past the end of the array
+  fix: the last valid start is 4
+const_index_range.stv:17:18: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:17:18: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:21:16: error[E0225]: range start 5 is past the end of `[u8; 4]`
+  const_index_range.stv:21:16: past the end of the array
+  fix: the last valid start is 4
+const_index_range.stv:22:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:22:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:23:20: error[E0225]: inclusive range end 4 is past the last element of `[u8; 4]`
+  const_index_range.stv:23:20: past the last element of the array
+  fix: end the range below 4 after `..=`, or at 4 or below after `..`
+const_index_range.stv:27:19: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:27:19: past the end of the array
+  fix: the last valid end is 4
+const_index_range.stv:28:20: error[E0225]: range start 5 is past the end of `[u8; 4]`
+  const_index_range.stv:28:20: past the end of the array
+  fix: the last valid start is 4
+const_index_range.stv:32:16: error[E0225]: range start 3 is past its end 1
+  const_index_range.stv:32:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:33:16: error[E0225]: range start 3 is past its end 1
+  const_index_range.stv:33:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:34:16: error[E0225]: range start 4 is past its end 3
+  const_index_range.stv:34:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:38:16: error[E0225]: range start 3 is past its end 1
+  const_index_range.stv:38:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:39:16: error[E0225]: range start 3 is past its end 1
+  const_index_range.stv:39:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:40:16: error[E0225]: range start 5 is past its end 3
+  const_index_range.stv:40:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:41:20: error[E0225]: range start 1 is past its end 0
+  const_index_range.stv:41:20: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:45:16: error[E0225]: range start 3 is past its end 1
+  const_index_range.stv:45:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:46:16: error[E0225]: range start 2 is past its end 0
+  const_index_range.stv:46:16: a range that starts past its end
+  fix: write the lower bound first: a range counts up
+const_index_range.stv:51:16: error[E0225]: range start 1 is past the end of `[u8; 0]`
+  const_index_range.stv:51:16: past the end of the array
+  fix: the last valid start is 0
+const_index_range.stv:52:19: error[E0225]: range end 1 is past the end of `[u8; 0]`
+  const_index_range.stv:52:19: past the end of the array
+  fix: the last valid end is 0
+const_index_range.stv:53:20: error[E0225]: index 0 into the empty array `[u8; 0]`
+  const_index_range.stv:53:20: the array has no elements
+  fix: an array of length 0 has no element: use a longer array, or remove the access
+const_index_range.stv:58:21: error[E0225]: range end 5 is past the end of `[u8; 4]`
+  const_index_range.stv:58:21: past the end of the array
+  fix: the last valid end is 4
 === conformance/types/const_neg_e0413_drop.stv
 const_neg_e0413_drop.stv:32:10: error[E0413]: const `K` has type `Q`, which has drop glue
   const_neg_e0413_drop.stv:32:10: type with a destructor
@@ -754,6 +1093,31 @@ const_neg_e0413_drop_reads.stv:25:10: error[E0413]: const `O` has type `Option<Q
 const_nesting_depth.stv:4:2018: error[E0904]: const-expr nested more than 2,000 levels deep
   const_nesting_depth.stv:4:2018: nesting limit of const evaluation exceeded here
   fix: split the expression into several consts
+=== conformance/types/const_shift_path.stv
+const_shift_path.stv:11:22: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:11:22: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:12:11: error[E0205]: shift amount 40 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:12:11: shift by 40
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:13:14: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:13:14: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:14:14: error[E0205]: shift amount 40 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:14:14: shift by 40
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:15:16: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:15:16: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:16:22: error[E0205]: shift amount 40 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:16:22: shift by 40
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:17:27: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:17:27: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_shift_path.stv:18:34: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_shift_path.stv:18:34: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
 === conformance/types/consts.stv
 consts.stv:17:20: error[E0904]: const-expr calls `f`, which holds a `match`
   consts.stv:17:20: `f` cannot run in a const-expr
@@ -1560,11 +1924,11 @@ field_error_held.stv:6:18: error[E0203]: literal `1 / 0` is out of range for `us
   fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
 field_error_held.stv:7:25: error[E0904]: const-expr traps `Bounds`
   field_error_held.stv:7:25: in the value of this
-  field_error_held.stv:15:13: traps `Bounds` here
+  field_error_held.stv:16:13: traps `Bounds` here
   fix: change the values so that this step does not trap, or use a form that does not (`+%`, `+|`, `checked_add`)
 field_error_held.stv:8:15: error[E0904]: const-expr traps `Bounds`
   field_error_held.stv:8:15: in the value of this
-  field_error_held.stv:15:13: traps `Bounds` here
+  field_error_held.stv:16:13: traps `Bounds` here
   fix: change the values so that this step does not trap, or use a form that does not (`+%`, `+|`, `checked_add`)
 field_error_held.stv:10:15: error[E0101]: cannot find `Nope` in this scope
   field_error_held.stv:10:15: not found

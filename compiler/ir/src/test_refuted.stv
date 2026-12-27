@@ -1,0 +1,1047 @@
+import bfacts_fold;
+import bfindings;
+import bprove;
+import bytes;
+import canon;
+import cfg;
+import generated.ir_text_terminals as ops;
+import load;
+import model;
+import prims.col;
+import read;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+import test_bounds;
+import wcheck;
+import witness;
+
+const TYPES: &str = "type t0 int u size\ntype t1 bool\ntype t2 int u 32\ntype t3 int u 8\ntype t4 int s 32\ntype t5 array t2 4\ntype t6 slice t2\ntype t7 ref t6\ntype t8 ref t2\ntype t9 vec t2 4\ntype t10 fntype -> t2\ntype t11 fntype t0 -> t2\n";
+const KNOWN: &str = "fn @0 runtime.panic.requires_failed() known {\nb0():\n  panic.contract ()\n  unreachable\n}\nfn @1 runtime.panic.ensures_failed(t0) known {\nb0(%0: t0):\n  panic.contract ()\n  unreachable\n}\nfn @2 app.assert(t1) {\nb0(%0: t1):\n  cbr %0 b1() b2()\nb1():\n  ret\nb2():\n  panic.assert ()\n  unreachable\n}\n";
+const FIRST: usize = 3;
+
+fn module_of(text: &[u8]) -> model.Module {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "stave.ir 4 \"x86_64-linux-v2\" release lowered\n");
+    bytes.push_str(&mut b, TYPES);
+    for s in 0..12usize {
+        let line = s + 1;
+        bytes.push_str(&mut b, f"site {s} \"src/a.stv\" {line} 1 app.f\n");
+    }
+    bytes.push_str(&mut b, KNOWN);
+    b.extend_from_slice(text);
+    let ld = load.load_no_audit(b.as_slice());
+    if !ld.ok() {
+        let faults = string.String.from_utf8(ld.errs.render(mem.str_bytes("ir"))).unwrap();
+        debug.assert(false, &faults);
+    }
+    let read.Loaded.{ m: m0, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let mut m = m0;
+    canon.canon(&mut m);
+    return m;
+}
+
+fn told(t: &bfindings.TrapFindings) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..t.func.len() {
+        if i > 0 { o.push(32); }
+        bytes.push_u32(&mut o, t.site.as_slice()[i]);
+        let facts = t.fact_sites.row(i);
+        for k in 0..facts.len() {
+            o.push(if k == 0 then 58 else 44);
+            bytes.push_u32(&mut o, facts[k]);
+        }
+    }
+    return o;
+}
+
+fn both_modes(text: &[u8]) -> bfindings.TrapFindings {
+    let mut m = module_of(text);
+    let all = col.filled(m.fns(), true);
+    let checked = bfindings.refuted_bounds(&mut m, all.as_slice()).unwrap();
+    debug.assert(m.level == model.LEVEL_LOWERED, "a check leaves the module as it was");
+    let mut built = bfindings.trap_findings_new();
+    let _ = bfindings.remove_checks(&mut m, true, true, &mut built).unwrap();
+    debug.assert(m.level == model.LEVEL_CHECKED, "a build removes checks as well");
+    debug.assert(told(&checked).as_slice().eq(told(&built).as_slice()) && checked.func.as_slice().eq(built.func.as_slice()), "a check and a build find the same rows");
+    return checked;
+}
+
+fn found(lines: &[&str], want: &str, what: &str) {
+    let got = told(&both_modes(test_bounds.text_of(lines).as_slice()));
+    if !got.as_slice().eq(mem.str_bytes(want)) {
+        let g = string.String.from_utf8(got).unwrap();
+        debug.assert(false, &f"{what}: found '{g}', not '{want}'");
+    }
+}
+
+test fn an_index_past_the_length_is_found() {
+    found(&[
+        "fn @3 app.f(t7, t0) site 0 {",
+        "b0(%0: t7, %1: t0):",
+        "  %2 = slice.len t0 %0 !1",
+        "  %3 = ge t1 %1 %2 !2",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = add t0 %1 1 !3",
+        "  %5 = slice.len t0 %0 !4",
+        "  check.bounds () %4 %5 !5",
+        "  ret",
+        "b2():",
+        "  check.bounds () %1 %2 !6",
+        "  ret",
+        "}",
+    ], "5:4,1,2,3", "an index past the length by a branch");
+    found(&[
+        "fn @3 app.f(t0, t0) site 0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = le t1 %1 %0 !1",
+        "  call () @2 %2 !2",
+        "  check.bounds () %0 %1 !3",
+        "  ret",
+        "}",
+    ], "3:2", "a fact from an assert");
+    found(&[
+        "fn @3 app.f() {",
+        "b0():",
+        "  check.bounds () 9 4 !7",
+        "  unreachable",
+        "}",
+        "fn @4 app.g() {",
+        "b0():",
+        "  check.bounds () 3 4 !8",
+        "  ret",
+        "}",
+    ], "7", "a folded index");
+    found(&[
+        "fn @3 app.f(t0, t3) {",
+        "b0(%0: t0, %1: t3):",
+        "  %2 = and t0 %0 3 !1",
+        "  %3 = add t0 %2 4 !2",
+        "  check.bounds () 300 %2 !3",
+        "  check.bounds () %3 4 !4",
+        "  ret",
+        "}",
+    ], "3:1", "a length below a mask, and nothing after the test that fails");
+    found(&[
+        "fn @3 app.f(t0, t3) {",
+        "b0(%0: t0, %1: t3):",
+        "  %2 = and t0 %0 3 !1",
+        "  %3 = add t0 %2 4 !2",
+        "  check.bounds () %3 4 !4",
+        "  ret",
+        "}",
+    ], "4:1,2", "an index at or past a constant length");
+}
+
+test fn a_vector_index_past_the_length_is_found() {
+    for c in 2..5usize {
+        let cut = f"  %4 = sub.sat t0 %3 {c} !3";
+        found(&[
+            "fn @3 app.f(t8, t0) site 0 {",
+            "b0(%0: t8, %1: t0):",
+            "  %2 = slice.make t7 %0 6 !1",
+            "  %3 = slice.len t0 %2 !2",
+            &cut,
+            "  check.bounds () 3 %4 !4",
+            "  ret",
+            "}",
+        ], if c == 2 then "" else "4:2,1", "a vector load past an array");
+        found(&[
+            "fn @3 app.f(t0, t0) site 0 {",
+            "b0(%0: t0, %1: t0):",
+            "  %2 = add t0 %1 4 !1",
+            "  %3 = gt t1 %2 %0 !2",
+            "  cbr %3 b1() b2()",
+            "b1():",
+            &(f"  %4 = sub.sat t0 %0 {c} !3"),
+            "  check.bounds () %1 %4 !4",
+            "  ret",
+            "b2():",
+            "  ret",
+            "}",
+        ], if c == 2 then "" else "4:2,1", "a remainder shorter than a vector");
+    }
+    found(&[
+        "fn @3 app.f(t0, t0, t0) {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = sub.sat t0 %0 3 !1",
+        "  %4 = ge t1 %1 %3 !2",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  %5 = sub.sat t0 %0 3 !3",
+        "  check.bounds () %1 %5 !4",
+        "  ret",
+        "b2():",
+        "  %6 = sub.sat t0 %0 %2 !5",
+        "  %7 = ge t1 %1 %6 !6",
+        "  cbr %7 b3() b4()",
+        "b3():",
+        "  check.bounds () %1 %6 !7",
+        "  ret",
+        "b4():",
+        "  ret",
+        "}",
+    ], "4:2 7:6", "a bound by the same remainder, with a constant cut and with one that is not");
+}
+
+test fn an_index_past_an_array_value_is_found() {
+    found(&[
+        "fn @3 app.f(t0, t5) -> t2 {",
+        "b0(%0: t0, %1: t5):",
+        "  %2 = and t0 %0 3 !1",
+        "  %3 = add t0 %2 4 !2",
+        "  %4 = get t2 %1 %3 !3",
+        "  %5 = get t2 %1 %2 !4",
+        "  %6 = xor t2 %4 %5",
+        "  ret %6",
+        "}",
+        "fn @4 app.g(t2, t5) -> t5 {",
+        "b0(%0: t2, %1: t5):",
+        "  %2 = get t2 %1 %0 !5",
+        "  %3 = ge t1 %0 4 !6",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = set t5 %1 %0 9 !7",
+        "  ret %4",
+        "b2():",
+        "  %5 = set t5 %1 %0 9 !8",
+        "  ret %5",
+        "}",
+        "fn @5 app.h(t2, t5) -> t5 {",
+        "b0(%0: t2, %1: t5):",
+        "  %2 = ge t1 %0 4 !6",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = set t5 %1 %0 9 !7",
+        "  ret %3",
+        "b2():",
+        "  %4 = set t5 %1 %0 9 !8",
+        "  ret %4",
+        "}",
+    ], "3:1,2 7:6", "a read and a write past the end, and none behind a read that passed");
+}
+
+test fn a_range_test_that_holds_is_found() {
+    for op in ["gt", "ge", "lt"] {
+        let cmp = f"  %3 = {op} t1 %2 4 !2";
+        found(&[
+            "fn @3 app.f(t0) {",
+            "b0(%0: t0):",
+            "  %1 = and t0 %0 3",
+            "  %2 = add t0 %1 4 !1",
+            &cmp,
+            "  cbr %3 b1() b2()",
+            "b1():",
+            "  panic.bounds () !3",
+            "  unreachable",
+            "b2():",
+            "  ret",
+            "}",
+        ], if op.eq("ge") then "3:1" else "", "an end past the length");
+    }
+    found(&[
+        "fn @3 app.f(t0, t0, t0) {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = add t0 %0 1 !1",
+        "  %4 = gt t1 %0 %2 !2",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b2():",
+        "  %5 = gt t1 %3 %0 !4",
+        "  cbr %5 b3() b4()",
+        "b3():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b4():",
+        "  check.bounds () 5 4 !6",
+        "  ret",
+        "}",
+    ], "3:1", "a start past the end, and nothing after it");
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1",
+        "  %2 = not t1 0",
+        "  %3 = le t1 %1 %0",
+        "  %4 = not t1 %3",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b2():",
+        "  ret",
+        "}",
+    ], "3", "a negated test");
+}
+
+test fn a_range_test_on_a_value_that_is_not_followed_is_found() {
+    for (test_op, want) in [("  %3 = gt t1 %2 4", "2:1"), ("  %3 = gt t1 %2 %1", "2:1"), ("  %3 = gt t1 %2 9", "")] {
+        found(&[
+            "fn @3 app.f(t8) {",
+            "b0(%0: t8):",
+            "  %1 = load t2 %0",
+            "  %2 = add t2 %1 5 !1",
+            test_op,
+            "  cbr %3 b1() b2()",
+            "b1():",
+            "  panic.bounds () !2",
+            "  unreachable",
+            "b2():",
+            "  ret",
+            "}",
+        ], want, test_op);
+    }
+}
+
+test fn a_panic_that_is_no_range_test_is_left_alone() {
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1",
+        "  %2 = gt t1 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "}",
+        "fn @4 app.g(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1",
+        "  %2 = gt t1 %1 %0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b2():",
+        "  br b1()",
+        "}",
+        "fn @5 app.h(t0) {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 %0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b2():",
+        "  %2 = ne t1 %0 %0",
+        "  cbr %2 b3() b4()",
+        "b3():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b4():",
+        "  cbr 1 b5() b6()",
+        "b5():",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b6():",
+        "  ret",
+        "}",
+        "fn @6 app.k(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1",
+        "  %2 = gt t1 %1 %0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = add t0 %0 1",
+        "  panic.bounds () !3",
+        "  unreachable",
+        "b2():",
+        "  ret",
+        "}",
+    ], "", "the other edge, two ways in, an equality, a constant, a block that does more");
+}
+
+test fn facts_of_contracts_are_certified_with_their_callees() {
+    found(&[
+        "fn @3 app.at_least(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 4",
+        "  %2 = ge t1 %1 4",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %1",
+        "b2():",
+        "  call () @1 0",
+        "  unreachable",
+        "}",
+        "fn @4 app.f(t0) -> t0 site 0 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @3 %0 !1",
+        "  check.bounds () %1 4 !2",
+        "  ret %1",
+        "}",
+        "fn @5 app.g(t0, t0) site 3 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = ge t1 %0 %1 !4",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  check.bounds () %0 %1 !5",
+        "  ret",
+        "b2():",
+        "  call () @0 !6",
+        "  unreachable",
+        "}",
+    ], "2:1 5:6", "a fact of an `ensures` and one of a `requires`");
+    let text = test_bounds.text_of(&[
+        "fn @3 app.at_least(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 4",
+        "  %2 = ge t1 %1 4",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %1",
+        "b2():",
+        "  call () @1 0",
+        "  unreachable",
+        "}",
+        "fn @4 app.f(t0) -> t0 site 0 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @3 %0 !1",
+        "  check.bounds () %1 4 !2",
+        "  ret %1",
+        "}",
+    ]);
+    let mut m = module_of(text.as_slice());
+    let only = [false, false, false, false, true];
+    debug.assert(told(&bfindings.refuted_bounds(&mut m, &only).unwrap()).as_slice().eq(mem.str_bytes("2:1")), "the callee is not asked for");
+    let other = [true, true, true, true, false];
+    debug.assert(bfindings.refuted_bounds(&mut m, &other).unwrap().func.len() == 0, "the fn is not asked for");
+    m.level = model.LEVEL_CHECKED;
+    debug.assert(bfindings.refuted_bounds(&mut m, &only).unwrap().func.len() == 1 && m.level == model.LEVEL_CHECKED, "the level is put back");
+    let few = [true, true];
+    debug.assert(bfindings.refuted_bounds(&mut m, &few).unwrap().func.len() == 0, "a short list asks for its fns only");
+}
+
+test fn a_test_no_run_reaches_is_silent() {
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  cbr 0 b1() b2()",
+        "b1():",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "b2():",
+        "  ret",
+        "}",
+    ], "", "a constant condition");
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 3",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  %2 = gt t1 %0 3",
+        "  cbr %2 b3() b2()",
+        "b2():",
+        "  ret",
+        "b3():",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "}",
+    ], "", "two branches that contradict each other");
+    found(&[
+        "fn @3 app.f(t5) {",
+        "b0(%0: t5):",
+        "  br b1(0)",
+        "b1(%1: t0):",
+        "  %2 = lt t1 %1 0",
+        "  cbr %2 b2() b3()",
+        "b2():",
+        "  %3 = add t0 %1 4",
+        "  %4 = get t2 %0 %3 !1",
+        "  %5 = add.wrap t0 %1 1",
+        "  br b1(%5)",
+        "b3():",
+        "  ret",
+        "}",
+    ], "", "a loop over nothing");
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 18446744073709551615 1",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "}",
+    ], "", "after an overflow");
+    found(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  call () @2 0",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "}",
+    ], "", "after a call that does not return");
+}
+
+test fn a_test_that_passed_makes_what_contradicts_it_dead() {
+    for next in [false, true] {
+        found(&[
+            "fn @3 app.f(t0, t0) {",
+            "b0(%0: t0, %1: t0):",
+            "  check.bounds () %0 %1 !1",
+            "  %2 = ge t1 %0 %1",
+            "  cbr %2 b1() b2()",
+            "b1():",
+            if next then "  %3 = add t0 %0 1" else "  %3 = add t0 %0 0",
+            "  check.bounds () %3 %1 !2",
+            "  ret",
+            "b2():",
+            "  ret",
+            "}",
+        ], "", "a scalar test");
+        found(&[
+            "fn @3 app.f(t0, t5) {",
+            "b0(%0: t0, %1: t5):",
+            "  %2 = get t2 %1 %0 !1",
+            "  %3 = ge t1 %0 4",
+            "  cbr %3 b1() b2()",
+            "b1():",
+            if next then "  %4 = add t0 %0 1" else "  %4 = add t0 %0 0",
+            "  %5 = get t2 %1 %4 !2",
+            "  ret",
+            "b2():",
+            "  ret",
+            "}",
+        ], "", "a read of an array value");
+    }
+    found(&[
+        "fn @3 app.f(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = ge t1 %0 %1 !1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  check.bounds () %0 %1 !2",
+        "  %3 = add t0 %0 1",
+        "  check.bounds () %3 %1 !3",
+        "  br b3()",
+        "b2():",
+        "  ret",
+        "b3():",
+        "  check.bounds () %0 %1 !4",
+        "  ret",
+        "}",
+    ], "2:1", "one error for one place, and none behind it");
+}
+
+test fn a_right_or_unknown_test_is_silent() {
+    found(&[
+        "fn @3 app.f(t0, t0, t5) {",
+        "b0(%0: t0, %1: t0, %2: t5):",
+        "  %3 = lt t1 %0 %1",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  check.bounds () %0 %1 !1",
+        "  %4 = sub.sat t0 %1 3",
+        "  check.bounds () %0 %4 !2",
+        "  %5 = get t2 %2 %0 !3",
+        "  %6 = gt t1 %0 %1",
+        "  cbr %6 b3() b2()",
+        "b2():",
+        "  ret",
+        "b3():",
+        "  panic.bounds () !4",
+        "  unreachable",
+        "}",
+    ], "", "tests that pass, or may");
+}
+
+test fn a_generic_instance_and_its_closures_are_silent() {
+    let lines = [
+        "fn @3 app.plain() {",
+        "b0():",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "}",
+        "fn @3.0 app.plain.closure() {",
+        "b0():",
+        "  check.bounds () 9 4 !2",
+        "  ret",
+        "}",
+        "fn @3.1 app.plain.made<t0>() {",
+        "b0():",
+        "  check.bounds () 9 4 !5",
+        "  ret",
+        "}",
+        "fn @4 app.made<t0>() {",
+        "b0():",
+        "  check.bounds () 9 4 !3",
+        "  ret",
+        "}",
+        "fn @4.0 app.made.closure() {",
+        "b0():",
+        "  check.bounds () 9 4 !4",
+        "  ret",
+        "}",
+    ];
+    found(&lines, "1 2", "an instance of a generic fn");
+    let r = both_modes(test_bounds.text_of(&lines).as_slice());
+    debug.assert(r.func.len() == 2 && r.func.as_slice()[0] == 3 && r.func.as_slice()[1] == 4, "the fn and its closure");
+}
+
+test fn a_closure_called_with_arguments_is_silent() {
+    found(&[
+        "fn @3 app.plain(t2) {",
+        "b0(%0: t2):",
+        "  %1 = slot t8",
+        "  %2 = fn.make t10 @3.1 %1",
+        "  %3 = fn.make t11 @3.2 %1",
+        "  ret",
+        "}",
+        "fn @3.0 app.plain.closure(t0) {",
+        "b0(%0: t0):",
+        "  check.bounds () 9 4 !1",
+        "  ret",
+        "}",
+        "fn @3.1 app.plain.closure(t8) -> t2 {",
+        "b0(%0: t8):",
+        "  check.bounds () 9 4 !2",
+        "  ret 0",
+        "}",
+        "fn @3.2 app.plain.closure(t0, t8) -> t2 {",
+        "b0(%0: t0, %1: t8):",
+        "  check.bounds () 9 4 !3",
+        "  ret 0",
+        "}",
+        "fn @3.3 app.plain.closure() {",
+        "b0():",
+        "  check.bounds () 9 4 !4",
+        "  ret",
+        "}",
+        "fn @4 app.other(t0) {",
+        "b0(%0: t0):",
+        "  check.bounds () 9 4 !5",
+        "  ret",
+        "}",
+    ], "2 4 5", "a closure the calls of which are not seen");
+}
+
+fn holds(op: usize, a: u64, b: u64) -> bool {
+    match op {
+        0 => { return a < b; }
+        1 => { return a <= b; }
+        2 => { return a > b; }
+        3 => { return a >= b; }
+        _ => { return a == b; }
+    }
+}
+
+const SHAPES: usize = 9;
+const CUTS: [u64; 4] = [0, 1, 3, 5];
+
+fn fails(shape: usize, i: u64, n: u64) -> bool {
+    if shape < 4 { return n -| CUTS[shape] <= i; }
+    if shape < 6 { return i >= 4; }
+    return if shape == 6 then i > n else if shape == 7 then i >= n else n > i;
+}
+
+fn push_shape(o: &mut vec.Vec<u8>, shape: usize) {
+    if shape == 0 { bytes.push_str(o, "  check.bounds () %5 %1 !1\n  ret\n"); }
+    if shape > 0 && shape < 4 {
+        let c = CUTS[shape];
+        bytes.push_str(o, f"  %6 = sub.sat t0 %1 {c}\n  check.bounds () %5 %6 !1\n  ret\n");
+    }
+    if shape == 4 { bytes.push_str(o, "  %6 = get t2 %2 %5 !1\n  ret\n"); }
+    if shape == 5 { bytes.push_str(o, "  %6 = set t5 %2 %5 7 !1\n  ret\n"); }
+    if shape >= 6 {
+        bytes.push_str(o, if shape == 6 then "  %6 = gt t1 %5 %1\n" else if shape == 7 then "  %6 = ge t1 %5 %1\n" else "  %6 = gt t1 %1 %5\n");
+        bytes.push_str(o, "  cbr %6 b4() b1()\nb4():\n  panic.bounds () !1\n  unreachable\n");
+    }
+}
+
+test fn a_row_stands_only_where_every_value_fails() {
+    let cmps = ["lt", "le", "gt", "ge", "eq"];
+    let consts: [u64; 3] = [0, 2, 5];
+    let mut text = vec.Vec::<u8>.new();
+    let mut want = vec.Vec::<bool>.new();
+    let mut from_zero = vec.Vec::<bool>.new();
+    for op in 0..cmps.len() {
+        for op2 in 0..cmps.len() {
+            for kp in &consts {
+                for kq in &consts {
+                    for shape in 0..SHAPES {
+                        for more in [0u64, 2] {
+                            let f = FIRST + want.len();
+                            let (c, d) = (cmps[op], cmps[op2]);
+                            let (k, k2) = (*kp, *kq);
+                            let two = k2 != 5;
+                            bytes.push_str(&mut text, f"fn @{f} app.f{f}(t0, t0, t5) \{\nb0(%0: t0, %1: t0, %2: t5):\n  %3 = {c} t1 %0 {k}\n  cbr %3 b2() b1()\nb1():\n  ret\nb2():\n");
+                            let second = if two then f"  %4 = {d} t1 %1 {k2}\n" else f"  %4 = {d} t1 %1 %0\n";
+                            bytes.push_str(&mut text, &second);
+                            bytes.push_str(&mut text, f"  cbr %4 b3() b1()\nb3():\n  %5 = add t0 %0 {more}\n");
+                            push_shape(&mut text, shape);
+                            bytes.push_str(&mut text, "}\n");
+                            let mut some = false;
+                            let mut every = true;
+                            for i in 0..16u64 {
+                                for n in 0..16u64 {
+                                    if !holds(op, i, k) || !holds(op2, n, if two then k2 else i) { continue; }
+                                    some = true;
+                                    if !fails(shape, i + more, n) { every = false; }
+                                }
+                            }
+                            want.push(some && every);
+                            from_zero.push(op < 2 && two && shape != 4 && shape != 5);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let r = both_modes(text.as_slice());
+    let mut got = col.filled(want.len(), false);
+    for i in 0..r.func.len() { got.as_mut_slice()[r.func.as_slice()[i] as usize - FIRST] = true; }
+    let mut hits: usize = 0;
+    for i in 0..want.len() {
+        let f = FIRST + i;
+        debug.assert(want.as_slice()[i] || !got.as_slice()[i], &f"fn {f}: a value passes");
+        debug.assert(got.as_slice()[i] || !want.as_slice()[i] || from_zero.as_slice()[i], &f"fn {f}: every value fails");
+        if want.as_slice()[i] { hits = hits + 1; }
+    }
+    debug.assert(hits > 200 && hits < want.len() - 200, "both answers occur often");
+}
+
+struct Case { m: model.Module, ws: vec.Vec<witness.FnWitness>, traps: witness.Traps }
+
+fn case_of(text: &[u8]) -> Case {
+    let m = module_of(text);
+    let all = col.filled(m.fns(), true);
+    let (proved0, _, traps) = bprove.analyze(&m, 1, bprove.REFUTE_ONLY, all.as_slice());
+    let mut proved = proved0;
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    for i in 0..proved.len() { ws.push(mem.replace(&mut proved.as_mut_slice()[i].w, bfacts_fold.empty_witness_raw(0))); }
+    let c = Case.{ m: m, ws: ws, traps: traps };
+    debug.assert(c.traps.func.len() > 0 && wcheck.check_module(&c.m, c.ws.as_slice()).is_ok() && c.why() == 255, "the rows as they are found are accepted");
+    return c;
+}
+
+impl Case {
+    fn why(&self) -> u8 {
+        return self.why_in(&self.m);
+    }
+
+    fn why_in(&self, m: &model.Module) -> u8 {
+        match wcheck.check_traps(m, self.ws.as_slice(), &self.traps) {
+            Result.Ok(_) => { return 255; }
+            Result.Err(r) => { return r.why.as_slice()[0]; }
+        }
+    }
+}
+
+fn four_forms(low: &str, len: &str, cut: &str, test_op: &str) -> vec.Vec<u8> {
+    let mut b = test_bounds.text_of(&[
+        "fn @3 app.f(t7, t0) {",
+        "b0(%0: t7, %1: t0):",
+        "  %2 = slice.len t0 %0 !1",
+        low,
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = and t0 %1 7",
+        "  check.bounds () %1 %2 !2",
+        "  ret",
+        "b2():",
+        "  ret",
+        "}",
+        "fn @4 app.g(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %1 3",
+        "  %3 = ge t1 %2 %0",
+        "  call () @2 %3",
+        cut,
+        "  check.bounds () %1 %4 !3",
+        "  ret",
+        "}",
+        "fn @5 app.h(t2, t0) -> t2 {",
+        "b0(%0: t2, %1: t0):",
+        "  %2 = make t5 1 2 3 4",
+        "  %3 = ge t1 %0 4",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = get t2 %2 %0 !4",
+        "  ret %4",
+        "b2():",
+        "  ret 0",
+        "}",
+        "fn @6 app.k(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %0 2",
+        "  %3 = add t0 %0 1",
+        test_op,
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  panic.bounds () !5",
+        "  unreachable",
+        "b2():",
+        "  ret",
+        "}",
+        "fn @7 app.n(t5, t0) -> t2 {",
+        "b0(%0: t5, %1: t0):",
+        "  %2 = and t0 %1 7",
+        len,
+        "  ret %3",
+        "}",
+    ]);
+    return b;
+}
+
+fn right_forms() -> vec.Vec<u8> {
+    return four_forms("  %3 = ge t1 %1 %2", "  %3 = get t2 %0 %2", "  %4 = sub.sat t0 %0 3", "  %4 = gt t1 %2 %3");
+}
+
+test fn a_changed_edge_is_refused() {
+    let c = case_of(right_forms().as_slice());
+    debug.assert(c.traps.func.len() == 4, "one row of each form");
+    let mut tried: usize = 0;
+    let mut c = c;
+    for row in 0..c.traps.func.len() {
+        let mut w: usize = 0;
+        while c.ws.as_slice()[w].func != c.traps.func.as_slice()[row] { w = w + 1; }
+        let lo = c.traps.elo.as_slice()[row] as usize;
+        for e in lo..lo + c.traps.en.as_slice()[row] as usize {
+            for way in 0..24usize {
+                let sk = c.ws.as_slice()[w].e_sk.as_slice()[e];
+                if way >= 18 && way < 20 && sk != witness.SRC_ASSERT { continue; }
+                turn(&mut c.ws.as_mut_slice()[w], e, way);
+                debug.assert(c.why() != 255, &f"row {row}, edge {e}, way {way}");
+                turn(&mut c.ws.as_mut_slice()[w], e, if way % 2 == 0 then way + 1 else way - 1);
+                tried = tried + 1;
+            }
+        }
+    }
+    debug.assert(c.why() == 255 && tried >= 100, "the edges are back as they were");
+}
+
+test fn the_findings_check_their_rows() {
+    let m = module_of(right_forms().as_slice());
+    let all = col.filled(m.fns(), true);
+    for mode in [bprove.REMOVE_AND_REFUTE, bprove.REFUTE_ONLY] {
+        let (proved0, _, traps0) = bprove.analyze(&m, 1, mode, all.as_slice());
+        let mut proved = proved0;
+        let mut traps = traps0;
+        for row in 0..traps.func.len() {
+            debug.assert(bfindings.check_witnesses(&m, proved.as_mut_slice(), &traps).is_ok(), "the rows as they are found");
+            let en = traps.en.as_slice()[row];
+            traps.en.as_mut_slice()[row] = en - 1;
+            debug.assert(bfindings.check_witnesses(&m, proved.as_mut_slice(), &traps).is_err(), "an edge short");
+            traps.en.as_mut_slice()[row] = en;
+        }
+    }
+}
+
+fn step(v: &mut [u32], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[e] -% 1; }
+fn step8(v: &mut [u8], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[e] -% 1; }
+fn step64(v: &mut [u64], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[e] -% 1; }
+
+fn turn(w: &mut witness.FnWitness, e: usize, way: usize) {
+    let up = way % 2 == 0;
+    match way / 2 {
+        0 => { step8(w.e_fk.as_mut_slice(), e, up); }
+        1 => { step(w.e_fa.as_mut_slice(), e, up); }
+        2 => { step(w.e_fb.as_mut_slice(), e, up); }
+        3 => { step8(w.e_tk.as_mut_slice(), e, up); }
+        4 => { step(w.e_ta.as_mut_slice(), e, up); }
+        5 => { step(w.e_tb.as_mut_slice(), e, up); }
+        6 => { step64(w.e_wlo.as_mut_slice(), e, up); }
+        7 => { step64(w.e_whi.as_mut_slice(), e, up); }
+        8 => { step(w.e_sa.as_mut_slice(), e, up); }
+        9 => { step(w.e_sb.as_mut_slice(), e, up); }
+        10 => { step(w.e_mul.as_mut_slice(), e, up); }
+        _ => { step8(w.e_sk.as_mut_slice(), e, up); }
+    }
+}
+
+test fn a_changed_row_is_refused() {
+    let mut c = case_of(right_forms().as_slice());
+    let mut insts = vec.Vec::<u32>.new();
+    insts.extend_from_slice(c.traps.inst.as_slice());
+    for row in 0..insts.len() {
+        let f = c.traps.func.as_slice()[row] as usize;
+        let ni = bfacts_fold.body_map(&c.m, f).ni as% u32;
+        for q in 0..ni + 2 {
+            if q == insts.as_slice()[row] { continue; }
+            c.traps.inst.as_mut_slice()[row] = q;
+            debug.assert(c.why() != 255, "another instruction");
+        }
+        c.traps.inst.as_mut_slice()[row] = insts.as_slice()[row];
+        let en = c.traps.en.as_slice()[row];
+        c.traps.en.as_mut_slice()[row] = en - 1;
+        debug.assert(c.why() == witness.RJ_CHAIN, "an edge short");
+        c.traps.en.as_mut_slice()[row] = en + 1;
+        debug.assert(c.why() == witness.RJ_CHAIN, "an edge that is not there");
+        c.traps.en.as_mut_slice()[row] = en;
+        c.traps.func.as_mut_slice()[row] = 0;
+        debug.assert(c.why() == witness.RJ_REPEATED, "a fn without a witness");
+        c.traps.func.as_mut_slice()[row] = f as% u32;
+    }
+    debug.assert(c.why() == 255, "the rows are back as they were");
+    c.traps.func.swap(0, 1);
+    c.traps.inst.swap(0, 1);
+    c.traps.elo.swap(0, 1);
+    c.traps.en.swap(0, 1);
+    debug.assert(c.why() == witness.RJ_REPEATED, "rows out of order");
+    c.traps.func.swap(0, 1);
+    c.traps.inst.swap(0, 1);
+    c.traps.elo.swap(0, 1);
+    c.traps.en.swap(0, 1);
+    c.traps.en.push(0);
+    debug.assert(c.why() == witness.RJ_SUMMARY, "columns of two lengths");
+    c.traps.en.truncate(insts.len());
+    let (f0, q0, e0, n0) = (c.traps.func.as_slice()[3], c.traps.inst.as_slice()[3], c.traps.elo.as_slice()[3], c.traps.en.as_slice()[3]);
+    c.traps.func.push(f0);
+    c.traps.inst.push(q0);
+    c.traps.elo.push(e0);
+    c.traps.en.push(n0);
+    debug.assert(c.why() == witness.RJ_NOT_A_CHECK, "one row twice");
+    c.traps.func.truncate(4);
+    c.traps.inst.truncate(4);
+    c.traps.elo.truncate(4);
+    c.traps.en.truncate(4);
+    for i in 0..c.ws.len() {
+        let w = &mut c.ws.as_mut_slice()[i];
+        if w.dom.len() < 2 { continue; }
+        let was = w.dom.as_slice()[1];
+        w.dom.as_mut_slice()[1] = 1;
+        debug.assert(c.why() == witness.RJ_CFG, "a changed block");
+        c.ws.as_mut_slice()[i].dom.as_mut_slice()[1] = was;
+    }
+    let q = c.traps.inst.as_slice()[0];
+    c.ws.as_mut_slice()[0].rm_inst.push(q);
+    debug.assert(c.why() == witness.RJ_SUMMARY, "a table of two lengths");
+    c.ws.as_mut_slice()[0].rm_site.push(0);
+    c.ws.as_mut_slice()[0].rm_elo.push(0);
+    c.ws.as_mut_slice()[0].rm_en.push(0);
+    c.ws.as_mut_slice()[0].rm_alo.push(0);
+    c.ws.as_mut_slice()[0].rm_an.push(0);
+    debug.assert(c.why() == witness.RJ_NOT_A_CHECK, "a test that is also proved");
+}
+
+test fn a_row_of_another_program_is_refused() {
+    let c = case_of(right_forms().as_slice());
+    let low = "  %3 = ge t1 %1 %2";
+    let len = "  %3 = get t2 %0 %2";
+    let cut = "  %4 = sub.sat t0 %0 3";
+    let op = "  %4 = gt t1 %2 %3";
+    let near = [
+        four_forms("  %3 = gt t1 %2 %1", len, cut, op),
+        four_forms("  %3 = lt t1 %1 %2", len, cut, op),
+        four_forms(low, len, "  %4 = sub.sat t0 %0 2", op),
+        four_forms(low, len, "  %4 = sub.sat t0 %0 %1", op),
+        four_forms(low, len, "  %4 = sub t0 %0 3", op),
+        four_forms(low, len, cut, "  %4 = gt t1 %3 %2"),
+        four_forms(low, len, cut, "  %4 = le t1 %2 %3"),
+        four_forms(low, len, cut, "  %4 = eq t1 %2 %3"),
+        four_forms(low, len, cut, "  %4 = ne t1 %2 %3"),
+    ];
+    for k in 0..near.len() {
+        let m = module_of(near[k].as_slice());
+        debug.assert(c.why_in(&m) != 255, &f"program {k}");
+    }
+    for k in 0..2usize {
+        let mut m = module_of(right_forms().as_slice());
+        let f: usize = 5;
+        let bm = bfacts_fold.body_map(&m, f);
+        for q in 0..bm.ni {
+            let row = bm.inst_row.as_slice()[q] as usize;
+            if m.ins_op.as_slice()[row] != ops.IR_T_KW_GET { continue; }
+            if k == 0 {
+                m.ins_opnd_n.as_mut_slice()[row] = 1;
+            } else {
+                let at = m.ins_opnd_lo.as_slice()[row] as usize;
+                m.opnd_id.as_mut_slice()[at] = 0;
+            }
+        }
+        debug.assert(c.why_in(&m) == witness.RJ_NOT_A_CHECK, "a read of no array");
+    }
+}
+
+fn range_test(edges: &str, body: &str, after: &str) -> vec.Vec<u8> {
+    return test_bounds.text_of(&[
+        "fn @3 app.f(t0) {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 2",
+        "  %2 = add t0 %0 1",
+        "  %3 = gt t1 %1 %2",
+        edges,
+        "b1():",
+        body,
+        "  unreachable",
+        "b2():",
+        after,
+        "}",
+    ]);
+}
+
+fn last_of(m: &model.Module, f: usize, op: u16) -> u32 {
+    let bm = bfacts_fold.body_map(m, f);
+    let mut at: u32 = 0;
+    for q in 0..bm.ni {
+        if m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize] == op { at = q as% u32; }
+    }
+    return at;
+}
+
+test fn a_row_on_another_shape_of_block_is_refused() {
+    let mut c = case_of(range_test("  cbr %3 b1() b2()", "  panic.bounds () !1", "  ret").as_slice());
+    let near = [
+        range_test("  cbr %3 b2() b1()", "  panic.bounds () !1", "  ret"),
+        range_test("  cbr %3 b1() b2()", "  %4 = add t0 %0 1\n  panic.bounds () !1", "  ret"),
+        range_test("  cbr %3 b1() b2()", "  panic.bounds () !1", "  br b1()"),
+        range_test("  cbr %3 b1() b2()", "  panic.bounds () !1", "  cbr %3 b1() b3()\nb3():\n  ret"),
+        range_test("  cbr %3 b1() b2()", "  panic.assert () !1", "  ret"),
+    ];
+    for k in 0..near.len() {
+        let m = module_of(near[k].as_slice());
+        c.traps.inst.as_mut_slice()[0] = last_of(&m, 3, if k == 4 then ops.IR_T_PANIC_DOT_ASSERT else ops.IR_T_PANIC_DOT_BOUNDS);
+        c.ws.as_mut_slice()[0].dom = vec.Vec::<u32>.from_slice(cfg.of(&m, 3).idom.as_slice());
+        debug.assert(c.why_in(&m) == witness.RJ_NOT_A_CHECK, &f"shape {k}");
+    }
+    let mut m = module_of(range_test("  cbr %3 b1() b2()", "  panic.bounds () !1", "  ret").as_slice());
+    c.traps.inst.as_mut_slice()[0] = last_of(&m, 3, ops.IR_T_PANIC_DOT_BOUNDS);
+    c.ws.as_mut_slice()[0].dom = vec.Vec::<u32>.from_slice(cfg.of(&m, 3).idom.as_slice());
+    debug.assert(c.why_in(&m) == 255, "the shape itself");
+    let b = m.fn_blk_lo.as_slice()[3] as usize + 1;
+    m.blk_tkind.as_mut_slice()[b] = model.TM_RET;
+    debug.assert(c.why_in(&m) == witness.RJ_NOT_A_CHECK, "a block that goes on");
+}
+
+test fn the_rows_do_not_change_with_the_number_of_runs() {
+    let m = module_of(right_forms().as_slice());
+    let all = col.filled(m.fns(), true);
+    for mode in [bprove.REMOVE_AND_REFUTE, bprove.REFUTE_ONLY] {
+        let (_, _, one) = bprove.analyze(&m, 1, mode, all.as_slice());
+        debug.assert(one.func.len() == 4, "one row of each form");
+        for runs in 2..9usize {
+            let (_, _, t) = bprove.analyze(&m, runs, mode, all.as_slice());
+            debug.assert(t.func.as_slice().eq(one.func.as_slice()) && t.inst.as_slice().eq(one.inst.as_slice()), "the same tests in the same order");
+            debug.assert(t.elo.as_slice().eq(one.elo.as_slice()) && t.en.as_slice().eq(one.en.as_slice()), "the same edges");
+        }
+    }
+    let (_, _, none) = bprove.analyze(&m, 1, bprove.REMOVE, all.as_slice());
+    debug.assert(none.func.len() == 0, "no rows by default");
+}
+
+test fn a_row_in_a_block_no_path_reaches_is_refused() {
+    let mut c = case_of(test_bounds.text_of(&[
+        "fn @3 app.f() {",
+        "b0():",
+        "  check.bounds () 9 4 !1",
+        "  br b1()",
+        "b1():",
+        "  check.bounds () 9 4 !2",
+        "  ret",
+        "}",
+    ]).as_slice());
+    debug.assert(c.traps.inst.len() == 1 && c.traps.inst.as_slice()[0] == 0, "nothing after the test that fails");
+    c.traps.inst.as_mut_slice()[0] = 1;
+    debug.assert(c.why() == 255, "a row says only that the test fails if it is reached");
+    let b = c.m.fn_blk_lo.as_slice()[3] as usize;
+    c.m.blk_tkind.as_mut_slice()[b] = model.TM_RET;
+    c.m.blk_tgt_n.as_mut_slice()[b] = 0;
+    c.ws.as_mut_slice()[0].dom = vec.Vec::<u32>.from_slice(cfg.of(&c.m, 3).idom.as_slice());
+    debug.assert(c.why() == witness.RJ_NOT_A_CHECK, "a block without a way in");
+}

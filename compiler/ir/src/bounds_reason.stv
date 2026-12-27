@@ -1,0 +1,318 @@
+import arith;
+import baudit;
+import bfacts;
+import bfacts_fold;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.search;
+import std.idx;
+import std.vec;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub const WHY_PROVED: u8 = 0;
+pub const WHY_NO_FACT: u8 = 1;
+pub const WHY_WEAK: u8 = 2;
+pub const WHY_NO_CHAIN: u8 = 3;
+pub const WHY_OPERAND: u8 = 4;
+pub const WHY_OVERFLOW: u8 = 5;
+pub const WHY_STEPS: u8 = 6;
+pub const WHY_UNDECIDED: u8 = 7;
+pub const WHY_UNREACHED: u8 = 8;
+pub const WHY_ALWAYS: u8 = 9;
+pub const WHY_NOT_EQUAL: u8 = 10;
+pub const WHY_TYPE_RANGE: u8 = 11;
+pub const WHY_LAST_TURN: u8 = 12;
+pub const WHY_NOT_LOOKED_AT: u8 = 13;
+
+pub struct Reason {
+    pub why: u8,
+    pub op: u32,
+    pub slack: u64,
+}
+
+impl Copy for Reason {}
+
+pub fn only(why: u8) -> Reason {
+    return Reason.{ why: why, op: NONE, slack: 0 };
+}
+
+pub fn same(a: Reason, b: Reason) -> bool {
+    return a.why == b.why && a.op == b.op && a.slack == b.slack;
+}
+
+struct Seen {
+    node: vec.Vec<u32>,
+    dist: vec.Vec<arith.I128>,
+    zero: vec.Vec<bool>,
+    real: vec.Vec<bool>,
+    stopped: bool,
+    refuted: bool,
+}
+
+impl Seen {
+    fn slot(&self, x: u32) -> usize {
+        for s in 0..self.node.len() {
+            if self.node[s] == x { return s; }
+        }
+        return self.node.len();
+    }
+}
+
+fn explore(fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, start: u32) -> Seen {
+    let mut o = Seen.{ node: vec.Vec::<u32>.new(), dist: vec.Vec::<arith.I128>.new(), zero: vec.Vec::<bool>.new(), real: vec.Vec::<bool>.new(), stopped: false, refuted: false };
+    let mut work = vec.Vec::<usize>.new();
+    o.node.push(start);
+    o.dist.push(arith.I128_ZERO);
+    o.zero.push(false);
+    o.real.push(false);
+    work.push(0);
+    let frm = fg.frm.as_slice();
+    let mut head: usize = 0;
+    let mut steps: u32 = 0;
+    while head < work.len() {
+        let su = work[head];
+        head = head + 1;
+        let u = o.node[su];
+        let du = o.dist[su];
+        let through = o.zero[su] || (u == bfacts_fold.ZERO && u != start);
+        for fi in search.lower_bound(frm, u)..frm.len() {
+            if frm[fi] != u { break; }
+            let e = &fg.fact[fi];
+            if !bfacts.holds(g, e.blk, e.after, blk, at) { continue; }
+            if e.to == u {
+                o.refuted = true;
+                return o;
+            }
+            let real = o.real[su] || e.sk != witness.SRC_RANGE;
+            steps = steps + 1;
+            if steps > witness.BOUNDS_STEP_LIMIT {
+                o.stopped = true;
+                return o;
+            }
+            let (ok, d) = arith.i128_checked_add(du, e.w);
+            if !ok { continue; }
+            let s = o.slot(e.to);
+            if s == o.node.len() {
+                o.node.push(e.to);
+                o.dist.push(d);
+                o.zero.push(through);
+                o.real.push(real);
+            } else if arith.i128_lt(d, o.dist[s]) {
+                if s == 0 {
+                    o.refuted = true;
+                    return o;
+                }
+                o.dist[s] = d;
+                o.zero[s] = through;
+                o.real[s] = real;
+            } else {
+                continue;
+            }
+            work.push(s);
+        }
+    }
+    return o;
+}
+
+fn past(x: arith.I128, real: bool) -> Reason {
+    let (ok, s) = arith.i128_to_u64(x);
+    return if ok then Reason.{ why: if real then WHY_WEAK else WHY_TYPE_RANGE, op: NONE, slack: s } else only(WHY_NO_CHAIN);
+}
+
+pub fn tested(fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, node: u32) -> bool {
+    let frm = fg.frm.as_slice();
+    for fi in search.lower_bound(frm, node)..frm.len() {
+        if frm[fi] != node { break; }
+        let e = &fg.fact[fi];
+        if e.to != node && e.sk != witness.SRC_RANGE && bfacts.holds(g, e.blk, e.after, blk, at) { return true; }
+    }
+    return false;
+}
+
+fn unbounded(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, node: u32) -> Reason {
+    let (kind, v, _) = bfacts_fold.node_of(node);
+    if kind == witness.ND_ZERO || kind == witness.ND_LEN || tested(fg, g, blk, at, node) { return only(WHY_NO_CHAIN); }
+    let d = if kind == witness.ND_VAL then baudit.def_inst_of(bm, bfacts_fold.opnd_val(v)) else NONE;
+    if d == NONE { return only(WHY_NO_FACT); }
+    return Reason.{ why: WHY_OPERAND, op: m.ins_op[bm.inst_row[d as usize] as usize] as u32, slack: 0 };
+}
+
+pub struct InEdge {
+    pub src: u32,
+    pub row: u32,
+}
+
+impl Copy for InEdge {}
+
+pub fn in_edges(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, b: u32) -> vec.Vec<InEdge> {
+    let mut out = vec.Vec::<InEdge>.new();
+    let ps = g.preds(b as usize);
+    for k in 0..ps.len() {
+        if k > 0 && ps[k] == ps[k - 1] { continue; }
+        let s = bm.blo + ps[k] as usize;
+        let tl = m.blk_tgt_lo[s];
+        for row in tl..tl + m.blk_tgt_n[s] {
+            if m.tgt_blk[row as usize] == b { out.push(InEdge.{ src: ps[k], row: row }); }
+        }
+    }
+    return out;
+}
+
+pub fn edge_arg(m: &model.Module, e: InEdge, j: u32) -> (bool, bfacts_fold.Opnd) {
+    let row = e.row as usize;
+    if j >= m.tgt_opnd_n[row] { return (false, bfacts_fold.Opnd.{ kind: 0, id: 0 }); }
+    return (true, bfacts_fold.opnd_at(m, (m.tgt_opnd_lo[row] + j) as usize));
+}
+
+pub fn param_of(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> (bool, u32, u32) {
+    if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv || bm.def_inst[o.id as usize] != NONE { return (false, NONE, 0); }
+    let b = bm.def_blk[o.id as usize];
+    if b == NONE || b == 0 { return (false, NONE, 0); }
+    return (true, b, o.id - m.blk_val_lo[bm.blo + b as usize]);
+}
+
+pub fn at_most(fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, a: bfacts_fold.Term, b: bfacts_fold.Term) -> bool {
+    let (ok, past_b) = bfacts_fold.term_plus(b, arith.I128_ONE);
+    let mut path = vec.Vec::<u32>.new();
+    return ok && bfacts.prove_at(fg, g, blk, at, a, past_b, false, &mut path).kind != bfacts.PR_NONE;
+}
+
+pub fn among(xs: &[u32], x: u32) -> bool {
+    for y in xs {
+        if *y == x { return true; }
+    }
+    return false;
+}
+
+fn rules_out(eff: u8, d: arith.I128, below: bool) -> bool {
+    let neg = arith.i128_is_neg(d);
+    let zero = arith.i128_eq(d, arith.I128_ZERO);
+    if eff == 0 { return !neg; }
+    if eff == 2 { return !neg && !zero; }
+    if eff == 4 { return !zero && !(below && neg); }
+    if below { return false; }
+    return if eff == 5 then zero else if eff == 3 then neg || zero else neg;
+}
+
+fn against(eff: u8, x: bfacts_fold.Term, y: bfacts_fold.Term, i: bfacts_fold.Term, n: bfacts_fold.Term, same: &[u32], below: bool) -> bool {
+    if x.node != i.node || (y.node != n.node && !among(same, y.node)) { return false; }
+    let (ok_a, a) = arith.i128_checked_add(bfacts_fold.term_k(x), bfacts_fold.term_k(n));
+    let (ok_b, b) = arith.i128_checked_add(bfacts_fold.term_k(y), bfacts_fold.term_k(i));
+    let (ok_d, d) = arith.i128_checked_sub(a, b);
+    return ok_a && ok_b && ok_d && rules_out(eff, d, below);
+}
+
+fn open_edge(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, b: u32, j: u32, pol: bool) -> (bool, InEdge) {
+    let es = in_edges(m, bm, g, b);
+    let mut found = InEdge.{ src: NONE, row: NONE };
+    for e in es.as_slice() {
+        let (ok, a) = edge_arg(m, *e, j);
+        if !ok || g.dominates(b as usize, e.src as usize) { return (false, found); }
+        let (is_c, c) = bfacts_fold.int_const(m, bm, a);
+        if is_c && arith.i128_eq(c, arith.I128_ZERO) == pol { continue; }
+        if found.row != NONE { return (false, found); }
+        found = *e;
+    }
+    return (found.row != NONE, found);
+}
+
+fn cond_apart(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, c: bfacts_fold.Opnd, pol_in: bool, i: bfacts_fold.Term, n: bfacts_fold.Term, same: &[u32], below: bool) -> (bool, u32) {
+    let mut cur = c;
+    let mut pol = pol_in;
+    let mut src = NONE;
+    for _ in 0..g.nb + witness.NOT_DEPTH as usize {
+        let (ok, eff, _, x, y) = bfacts.cond_cmp(m, bm, cur, pol);
+        if ok {
+            let (ok_x, tx) = bfacts_fold.fold_no_emit(m, bm, x);
+            let (ok_y, ty) = bfacts_fold.fold_no_emit(m, bm, y);
+            let turned = if eff < 4 then 3 - eff else eff;
+            return (ok_x && ok_y && (against(eff, tx, ty, i, n, same, below) || against(turned, ty, tx, i, n, same, below)), src);
+        }
+        let d = baudit.def_inst_of(bm, cur);
+        if d != NONE {
+            let row = bm.inst_row[d as usize] as usize;
+            if m.ins_op[row] != ops.IR_T_KW_NOT || m.ins_opnd_n[row] != 1 { break; }
+            cur = bfacts_fold.opnd_at(m, m.ins_opnd_lo[row] as usize);
+            pol = !pol;
+            continue;
+        }
+        let (is_p, b, j) = param_of(m, bm, cur);
+        if !is_p { break; }
+        let (one, e) = open_edge(m, bm, g, b, j, pol);
+        if !one { break; }
+        src = e.src;
+        cur = edge_arg(m, e, j).1;
+    }
+    return (false, src);
+}
+
+pub fn apart(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, blk: u32, i: bfacts_fold.Term, n: bfacts_fold.Term, same: &[u32], below: bool) -> bool {
+    let mut t = blk;
+    for _ in 0..g.nb {
+        let (ok, top, pol) = g.edge_cond(m, bm.blo, t as usize);
+        if ok {
+            let (hit, src) = cond_apart(m, bm, g, bfacts_fold.opnd_at(m, top as usize), pol, i, n, same, below);
+            if hit { return true; }
+            if src != NONE {
+                t = src;
+                continue;
+            }
+        }
+        let up = g.idom[t as usize];
+        if up == NONE || up == t { break; }
+        t = up;
+    }
+    return false;
+}
+
+pub fn reason_of(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, blk: u32, at: u32, i: bfacts_fold.Term, n: bfacts_fold.Term) -> Reason {
+    let mut path = vec.Vec::<u32>.new();
+    if bfacts.prove_at(fg, g, blk, at, i, n, false, &mut path).kind != bfacts.PR_NONE { return only(WHY_PROVED); }
+    let seen = explore(fg, g, blk, at, i.node);
+    if seen.refuted { return only(WHY_UNREACHED); }
+    if at_most(fg, g, blk, at, n, i) { return only(WHY_ALWAYS); }
+    let none: [u32; 0] = [];
+    if at_most(fg, g, blk, at, i, n) && apart(m, bm, g, blk, i, n, &none, false) { return only(WHY_NOT_EQUAL); }
+    if seen.stopped { return only(WHY_STEPS); }
+    let s = seen.slot(n.node);
+    if s < seen.node.len() && !seen.zero[s] {
+        let (ok_a, a) = arith.i128_checked_add(seen.dist[s], bfacts_fold.term_k(i));
+        let (ok_b, b) = arith.i128_checked_sub(a, bfacts_fold.term_k(n));
+        if ok_a && ok_b && (seen.real[s] || i.node != bfacts_fold.ZERO) { return past(b, seen.real[s]); }
+    }
+    return unbounded(m, bm, fg, g, blk, at, i.node);
+}
+
+fn terms(m: &model.Module, bm: &bfacts_fold.BodyMap, x: bfacts_fold.Opnd, n: bfacts_fold.Opnd, c: arith.I128) -> (bool, bfacts_fold.Term, bfacts_fold.Term) {
+    let (ok_x, tx) = bfacts_fold.fold_no_emit(m, bm, x);
+    let (ok_n, tn) = bfacts_fold.fold_no_emit(m, bm, n);
+    let (ok_c, tc) = bfacts_fold.term_plus(tx, c);
+    return (ok_x && ok_n && ok_c, tc, tn);
+}
+
+pub fn check_terms(m: &model.Module, bm: &bfacts_fold.BodyMap, check: u32) -> (bool, bfacts_fold.Term, bfacts_fold.Term) {
+    let row = bm.inst_row[check as usize] as usize;
+    if m.ins_opnd_n[row] != 2 { return (false, bfacts_fold.TERM_ZERO, bfacts_fold.TERM_ZERO); }
+    let ol = m.ins_opnd_lo[row] as usize;
+    let x = bfacts_fold.opnd_at(m, ol);
+    let n = bfacts_fold.opnd_at(m, ol + 1);
+    let (sat, len, c) = bfacts_fold.sat_bound(m, bm, n);
+    return if sat then terms(m, bm, x, len, c) else terms(m, bm, x, n, arith.I128_ZERO);
+}
+
+pub fn reason(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, check: u32) -> Reason {
+    let row = bm.inst_row[check as usize] as usize;
+    if m.ins_opnd_n[row] != 2 { return only(WHY_UNDECIDED); }
+    let ol = m.ins_opnd_lo[row] as usize;
+    let n = bfacts_fold.opnd_at(m, ol + 1);
+    let blk = bm.block_of[check as usize];
+    let (ok, tx, tn) = terms(m, bm, bfacts_fold.opnd_at(m, ol), n, arith.I128_ZERO);
+    let first = if ok then reason_of(m, bm, g, fg, blk, check, tx, tn) else only(WHY_OVERFLOW);
+    let open = first.why == WHY_NO_FACT || first.why == WHY_NO_CHAIN || first.why == WHY_OPERAND || first.why == WHY_OVERFLOW;
+    if !open || !bfacts_fold.sat_bound(m, bm, n).0 { return first; }
+    let (ok_s, ts, tl) = check_terms(m, bm, check);
+    return if ok_s then reason_of(m, bm, g, fg, blk, check, ts, tl) else first;
+}

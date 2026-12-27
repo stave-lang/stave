@@ -1,0 +1,951 @@
+import ast;
+import bounds_report;
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_scc;
+import decls;
+import diag_out;
+import effects;
+import effects_ir;
+import effects_report;
+import files;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import modules;
+import recursion;
+import sigs;
+import source;
+import text;
+import trap_ir;
+import trap_ways;
+import ir.bounds_kept;
+import ir.bounds_loop;
+import ir.bounds_reason;
+import ir.trap_arith;
+import ir.trap_rows;
+import ir.traps;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const TRAP_BIT: u8 = 1;
+const PLANES: u32 = 2;
+
+pub const FORM_CALL: u8 = 18;
+pub const FORM_VALUE: u8 = 19;
+pub const FORM_DROP: u8 = 20;
+pub const FORM_SPAWN: u8 = 21;
+pub const FORM_DISPATCH: u8 = 22;
+pub const FORM_CYCLE: u8 = 23;
+pub const FORMS: usize = 24;
+
+pub const CLASSES: usize = 19;
+pub const RANK_ALWAYS: usize = 0;
+pub const RANK_LAST_TURN: usize = 1;
+pub const RANK_OPERAND: usize = 6;
+pub const RANK_TESTED: usize = 7;
+pub const RANK_COUNTER: usize = 8;
+pub const RANK_NO_FACT: usize = 9;
+pub const RANK_STEPS: usize = 11;
+pub const RANK_UNPROVEN: usize = 12;
+pub const RANK_STATED: usize = 13;
+pub const RANK_UNCLASSED: usize = 14;
+pub const RANK_NOT_LOOKED_AT: usize = 15;
+pub const RANK_GUARDED: usize = 16;
+pub const RANK_BY_TYPE: usize = 17;
+pub const RANK_UNREACHED: usize = 18;
+const FROM_BOUNDS: [usize; 13] = [0, 1, 2, 3, 4, 5, 6, 9, 10, 11, RANK_NOT_LOOKED_AT, RANK_UNREACHED, RANK_GUARDED];
+
+pub fn kind_name(kind: usize) -> &str {
+    let names = ["bounds", "overflow", "div-by-zero", "assert", "out-of-memory", "stack-overflow", "unwrap", "unsupported-cpu", "deadlock", "contract", "poisoned", "foreign", "other"];
+    return names[kind];
+}
+
+pub fn form_name(form: usize) -> &str {
+    let names = ["index", "slice", "array", "lanes", "alignment", "tail", "add", "sub", "mul", "neg", "shl", "shr", "div", "rem", "clamp", "ensures", "requires", "trap", "call", "value", "drop", "spawn", "dispatch", "cycle"];
+    return names[form];
+}
+
+pub fn class_name(rank: usize) -> &str {
+    let names = ["always", "last-turn", "weak", "not-equal", "type-range", "no-chain", "operand", "tested", "counter", "no-fact", "overflow", "steps", "unproven", "stated", "unclassed", "not-looked-at", "guarded", "by-type", "unreached"];
+    return names[rank];
+}
+
+fn rank_of(why: u8, bounds_rank: usize) -> usize {
+    return match why {
+        trap_arith.WHY_TESTED => RANK_TESTED,
+        trap_arith.WHY_COUNTER => RANK_COUNTER,
+        trap_arith.WHY_BY_TYPE => RANK_BY_TYPE,
+        trap_rows.WHY_STATED => RANK_STATED,
+        trap_rows.WHY_UNPROVEN => RANK_UNPROVEN,
+        trap_rows.WHY_UNCLASSED => RANK_UNCLASSED,
+        _ => FROM_BOUNDS[bounds_rank],
+    };
+}
+
+pub const NO_CLASS: u8 = 255;
+
+pub fn bounds_why(rank: usize) -> u8 {
+    let whys = [bounds_reason.WHY_ALWAYS, bounds_reason.WHY_LAST_TURN, bounds_reason.WHY_WEAK, bounds_reason.WHY_NOT_EQUAL, bounds_reason.WHY_TYPE_RANGE, bounds_reason.WHY_NO_CHAIN, bounds_reason.WHY_OPERAND, NO_CLASS, NO_CLASS, bounds_reason.WHY_NO_FACT, bounds_reason.WHY_OVERFLOW, bounds_reason.WHY_STEPS];
+    return if rank < whys.len() then whys[rank] else if rank == RANK_NOT_LOOKED_AT then bounds_reason.WHY_NOT_LOOKED_AT else NO_CLASS;
+}
+
+pub struct Own {
+    pub kind: u8,
+    pub how: u8,
+    pub pkg: u32,
+    pub place: bounds_report.Place,
+}
+
+impl Copy for Own {}
+
+pub struct Out {
+    pub node: u32,
+    pub pkg: u32,
+    pub tok: u32,
+    pub file: u32,
+    pub line: u32,
+    pub col_n: u32,
+    pub form: u8,
+    pub rank: u8,
+    pub at_call: u32,
+    pub inside: u32,
+    pub back: bool,
+    pub copies: u32,
+    pub ends: [u32; 13],
+    pub chain_lo: u32,
+    pub chain_n: u32,
+}
+
+impl Copy for Out {}
+
+pub struct FnRow {
+    pub node: u32,
+    pub pkg: u32,
+    pub trap: bool,
+    pub entry: bool,
+    pub own: u32,
+    pub reach: u32,
+    pub refused: u8,
+}
+
+impl Copy for FnRow {}
+
+pub const LEFT_NO_INSTANCE: u8 = 0;
+pub const LEFT_DEVICE: u8 = 1;
+pub const LEFT_TARGET: u8 = 2;
+pub const LEFT_IMPORT: u8 = 3;
+pub const LEFT_PROMISED: u8 = 4;
+pub const LEFT_BODY: u8 = 5;
+pub const LEFTS: usize = 6;
+const LEFT_NONE: u8 = 6;
+
+pub struct Left {
+    pub decl: u32,
+    pub pkg: u32,
+    pub why: u8,
+    pub told: bool,
+}
+
+impl Copy for Left {}
+
+pub struct Spot {
+    pub node: u32,
+    pub site: u32,
+    pub to: u32,
+}
+
+impl Copy for Spot {}
+
+pub struct Found {
+    pub own: vec.Vec<Own>,
+    pub out: vec.Vec<Out>,
+    pub fns: vec.Vec<FnRow>,
+    pub left: vec.Vec<Left>,
+    pub chains: vec.Vec<u32>,
+    pub blind: vec.Vec<u32>,
+    pub unexplained: vec.Vec<u32>,
+    pub extra: vec.Vec<u32>,
+    pub rowless: vec.Vec<u32>,
+    pub edgeless: vec.Vec<Spot>,
+    pub open_calls: vec.Vec<Spot>,
+    pub nodeless: u32,
+    pub placeless: u32,
+    pub stray: u32,
+    pub silent: u32,
+    pub unreached: u32,
+    pub unseen: u32,
+    pub decided: u32,
+    pub unsafes: u32,
+}
+
+pub view struct Src {
+    pub cg: &callgraph.Graph,
+    pub ce: &cg_ext.CgExt,
+    pub sets: &effects.EffectSets,
+    pub kept: &trap_ir.Kept,
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub fl: &files.FileList,
+    pub ft: &diag_out.FileTable,
+    pub md: &modules.Modules,
+    pub nm: &intern.Interned,
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+    pub t: &lex.Tokens,
+    pub cut: &items.Items,
+    pub tree: &ast.Ast,
+    pub target: u32,
+    pub all: bool,
+}
+
+struct Masks {
+    own: vec.Vec<u32>,
+    entry: vec.Vec<u32>,
+    caller: vec.Vec<u32>,
+    given: vec.Vec<u32>,
+    family: vec.Vec<bool>,
+    cycle: vec.Vec<bool>,
+}
+
+fn bit(kind: u8) -> u32 {
+    return trap_arith.bit(kind);
+}
+
+fn pkg_of(s: &Src, n: u32) -> u32 {
+    let f = cg_flow.fn_of_node(s.cg, n);
+    if f == NONE { return NONE; }
+    let d = s.cg.decl[f as usize];
+    if d == NONE || (d as usize) >= s.ds.decls() { return NONE; }
+    return s.md.mod_pkg[s.ds.module[d as usize] as usize];
+}
+
+fn traps_by_pass(mask: u8) -> bool {
+    return mask & effects.E_TRAP != 0;
+}
+
+fn fixed_kinds(op: u8) -> u32 {
+    if op == effects.OP_ALLOC || op == effects.OP_OOM { return bit(traps.PK_OUT_OF_MEMORY) | bit(traps.PK_ASSERT); }
+    if op == effects.OP_SPAWN { return bit(traps.PK_ASSERT); }
+    if op == effects.OP_EXTERN { return bit(trap_rows.KIND_FOREIGN); }
+    return bit(trap_rows.KIND_OTHER);
+}
+
+fn masks_of(s: &Src, scc: &cg_scc.SccDag) -> Masks {
+    let nn = s.cg.nodes();
+    let nf = s.kept.fn_nodes.rows();
+    let mut own_f = col.filled(nf, 0u32);
+    let mut entry_f = col.filled(nf, 0u32);
+    let mut caller_f = col.filled(nf, 0u32);
+    let rows = &s.kept.rows;
+    for k in 0..rows.base.len() {
+        let f = rows.base[k].f as usize;
+        let b = bit(rows.kind[k]);
+        if rows.how[k] == trap_rows.HOW_ENTRY { entry_f[f] = entry_f[f] | b; } else { own_f[f] = own_f[f] | b; }
+        if rows.how[k] == trap_rows.HOW_CALLER { caller_f[f] = caller_f[f] | b; }
+    }
+    let mut o = Masks.{ own: col.filled(nn, 0u32), entry: col.filled(nn, 0u32), caller: col.filled(nn, 0u32), given: col.filled(nn, 0u32), family: col.filled(nn, false), cycle: col.filled(nn, false) };
+    for f in 0..nf {
+        for n in s.kept.fn_nodes.row(f) {
+            let i = *n as usize;
+            o.own[i] = o.own[i] | own_f[f];
+            o.entry[i] = o.entry[i] | entry_f[f];
+            o.caller[i] = o.caller[i] | caller_f[f];
+        }
+    }
+    for i in 0..nn {
+        let (has, op, _, _, _) = s.sets.op(i as% u32, TRAP_BIT);
+        if s.sets.boundary[i] {
+            o.own[i] = 0;
+            o.entry[i] = 0;
+            o.caller[i] = 0;
+            if !has { continue; }
+            if op == effects.OP_TRAP { o.family[i] = true; } else { o.given[i] = fixed_kinds(op); }
+            continue;
+        }
+        if has && (op == effects.OP_SPAWN || op == effects.OP_UNSEEN) { o.given[i] = fixed_kinds(op); }
+        o.cycle[i] = scc.is_cycle[scc.scc_of[i] as usize] && (s.cg.kind[i] == callgraph.NK_FN || s.cg.kind[i] == callgraph.NK_CLOSURE);
+    }
+    return o;
+}
+
+fn plane(xs: &[u32], k: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.with_capacity(xs.len());
+    for x in xs { o.push((*x >> (8 * k)) as% u8); }
+    return o;
+}
+
+fn spread(s: &Src, scc: &cg_scc.SccDag, deny: &[u8], local: &[u32], boundary: &[bool], entry: &[u32]) -> vec.Vec<u32> {
+    let mut o = col.filled(local.len(), 0u32);
+    for k in 0..PLANES {
+        let l = plane(local, k);
+        let e = plane(entry, k);
+        let got = effects.spread(s.cg, deny, s.ce.e_calls.as_slice(), scc, l.as_slice(), boundary, e.as_slice(), s.sets.proved.as_slice());
+        for i in 0..got.len() { o[i] = o[i] | (got[i] as u32) << (8 * k); }
+    }
+    return o;
+}
+
+pub fn site_token(s: &Src, site: u32) -> u32 {
+    if site == NONE || (site as usize) >= s.kept.site_fid.len() { return NONE; }
+    let f = s.kept.site_fid[site as usize];
+    if f == NONE || (f as usize) >= s.set.files() { return NONE; }
+    let lo = s.t.file_tok[f as usize] as usize;
+    let hi = s.t.file_tok[f as usize + 1] as usize;
+    return (lo + search.lower_bound(&s.t.start.as_slice()[lo..hi], s.kept.site_off[site as usize])) as% u32;
+}
+
+struct Finder {
+    texts: bounds_report.Texts,
+    lines: diag_out.Lines,
+    covered: vec.Vec<bool>,
+    seen: vec.Vec<u32>,
+    by_value: vec.Vec<u32>,
+    arm: bool,
+}
+
+view struct Spreads {
+    pkg: u32,
+    verdict: &[u32],
+    at_call: &[u32],
+    inside: &[u32],
+    entry: &[u32],
+    back: &[bool],
+    deny: &[u8],
+    to_caller: &trap_ways.Ways,
+    to_self: &trap_ways.Ways,
+}
+
+struct Sum {
+    at_call: u32,
+    inside: u32,
+    entry: u32,
+    back: bool,
+    asks: u32,
+    ends: [u32; 13],
+    starts: [u32; 13],
+}
+
+fn no_sum() -> Sum {
+    return Sum.{ at_call: 0, inside: 0, entry: 0, back: false, asks: NONE, ends: [NONE; 13], starts: [NONE; 13] };
+}
+
+fn only_kinds(set: u32) -> Sum {
+    let mut o = no_sum();
+    o.at_call = set;
+    return o;
+}
+
+impl Sum {
+    fn take(&mut self, m: &Spreads, to: u32, proved: bool) {
+        let (a, i) = (m.at_call[to as usize], m.inside[to as usize]);
+        self.at_call = self.at_call | a;
+        self.inside = self.inside | i;
+        self.back = self.back || m.back[to as usize];
+        for k in 0..trap_rows.KINDS {
+            let b = bit(k as% u8);
+            if (a | i) & b == 0 || self.ends[k] != NONE { continue; }
+            self.ends[k] = if a & b != 0 then m.to_caller.end_of(k, to) else m.to_self.end_of(k, to);
+            self.starts[k] = to;
+        }
+        if proved || m.entry[to as usize] == 0 { return; }
+        self.entry = self.entry | m.entry[to as usize];
+        if self.asks == NONE { self.asks = to; }
+    }
+
+    fn kinds(&self) -> u32 {
+        return self.at_call | self.inside;
+    }
+}
+
+fn first_kind(set: u32) -> usize {
+    for k in 0..trap_rows.KINDS { if set & bit(k as% u8) != 0 { return k; } }
+    return trap_rows.KINDS;
+}
+
+struct At {
+    node: u32,
+    tok: u32,
+    place: (u32, u32, u32),
+}
+
+impl Copy for At {}
+
+fn put(s: &Src, o: &mut Found, m: &Spreads, at: At, form: u8, rank: usize, sum: &Sum) {
+    let (f, l, c) = at.place;
+    let lo = o.chains.len() as% u32;
+    let own = sum.at_call != 0;
+    let k = first_kind(if own then sum.at_call else sum.inside);
+    if k < trap_rows.KINDS && sum.starts[k] != NONE { (if own then m.to_caller else m.to_self).push_chain(s.cg, k, sum.starts[k], &mut o.chains); }
+    let n = o.chains.len() as% u32 - lo;
+    o.out.push(Out.{ node: at.node, pkg: m.pkg, tok: at.tok, file: f, line: l, col_n: c, form: form, rank: rank as% u8, at_call: sum.at_call, inside: sum.inside, back: sum.back, copies: 1, ends: sum.ends, chain_lo: lo, chain_n: n });
+}
+
+fn put_asked(o: &mut Found, m: &Spreads, at: At, sum: &Sum) {
+    let (f, l, c) = at.place;
+    let mut ends = [NONE; 13];
+    for k in 0..trap_rows.KINDS { if sum.entry & bit(k as% u8) != 0 { ends[k] = sum.asks; } }
+    let lo = o.chains.len() as% u32;
+    o.chains.push(sum.asks);
+    o.out.push(Out.{ node: at.node, pkg: m.pkg, tok: at.tok, file: f, line: l, col_n: c, form: trap_rows.FORM_REQUIRES, rank: RANK_UNPROVEN as% u8, at_call: sum.entry & bit(traps.PK_CONTRACT), inside: sum.entry & ~bit(traps.PK_CONTRACT), back: false, copies: 1, ends: ends, chain_lo: lo, chain_n: 1 });
+}
+
+impl Finder {
+    fn name_place(&self, s: &Src, n: u32) -> (u32, u32, u32) {
+        let (f, off, _) = effects_ir.node_span(s.cg, s.ds, s.md, s.lx, s.set, s.t, n);
+        let (l, c) = self.lines.line_col(f as usize, off);
+        return (f, l as% u32, c as% u32);
+    }
+
+    fn token_place(&self, s: &Src, n: u32, tok: u32) -> (u32, u32, u32) {
+        if tok == NONE || (tok as usize) >= s.t.start.len() { return self.name_place(s, n); }
+        let (f, off, _) = modules.tok_span(s.lx, s.set, s.t, tok);
+        let (l, c) = self.lines.line_col(f as usize, off);
+        return (f, l as% u32, c as% u32);
+    }
+
+    fn site_place(&self, s: &Src, n: u32, site: u32) -> (u32, u32, u32) {
+        if site == NONE || (site as usize) >= s.kept.site_fid.len() || s.kept.site_fid[site as usize] == NONE { return self.name_place(s, n); }
+        return (s.kept.site_fid[site as usize], s.kept.m.site_line[site as usize], s.kept.m.site_col[site as usize]);
+    }
+
+    fn own_place(&mut self, s: &Src, k: usize, kind: usize, o: &mut Found) -> Option<bounds_report.Place> {
+        let rows = &s.kept.rows;
+        let r = &rows.base[k];
+        let ns = s.kept.fn_nodes.row(r.f as usize);
+        if ns.len() == 0 { o.nodeless = o.nodeless + 1; }
+        if r.site == NONE || s.kept.site_fid[r.site as usize] == NONE {
+            if ns.len() == 0 {
+                o.placeless = o.placeless + 1;
+                return Option.None;
+            }
+            let (f, l, c) = self.name_place(s, ns[0]);
+            return Option.Some(bounds_report.Place.{ file: f, line: l, col_n: c, form: r.form, side: r.side, rank: rank_of(r.why.why, 10), later: false, row: k as% u32, copies: 1, hits: 1 });
+        }
+        let f = s.kept.site_fid[r.site as usize];
+        let line = self.texts.line(s.set.file(f as usize), f as usize, s.kept.m.site_line[r.site as usize] as usize);
+        let mut p = bounds_report.read_place(&s.kept.m, r, k, f, line);
+        p.rank = rank_of(r.why.why, p.rank);
+        let col_n = p.col_n as usize;
+        if kind == traps.PK_OVERFLOW as usize && (p.form == trap_rows.FORM_ADD || p.form == trap_rows.FORM_SUB) && col_n > 0 && col_n <= line.len() && line[col_n - 1] == 91 { p.form = bounds_kept.FORM_SLICE; }
+        return Option.Some(p);
+    }
+
+    fn own_places(&mut self, s: &Src, o: &mut Found) {
+        let rows = &s.kept.rows;
+        for kind in 0..trap_rows.KINDS {
+            for how in 0..3u8 {
+                let mut ps = vec.Vec::<bounds_report.Place>.new();
+                for k in 0..rows.base.len() {
+                    if rows.kind[k] as usize != kind || rows.how[k] != how { continue; }
+                    match self.own_place(s, k, kind, o) {
+                        Option.Some(p) => {
+                            if looked(s, s.fl.file_pkg[p.file as usize]) {
+                                ps.push(p);
+                            } else if of_looked_fn(s, rows.base[k].f) {
+                                o.placeless = o.placeless + 1;
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                let places = bounds_report.merged(ps.as_slice(), rows.base.as_slice(), s.ft.rank.as_slice());
+                for p in places.as_slice() { o.own.push(Own.{ kind: kind as% u8, how: how, pkg: s.fl.file_pkg[p.file as usize], place: *p }); }
+            }
+        }
+    }
+
+    fn take_edge(&mut self, s: &Src, m: &Spreads, n: u32, to: u32, proved: bool, sum: &mut Sum) -> bool {
+        let (ok, e) = cg_flow.edge_slot(s.cg, n, to);
+        if !ok { return false; }
+        self.covered[e] = true;
+        self.arm = s.ce.e_kind[e] == cg_ext.EK_DISPATCH;
+        if m.deny[e] == 0 { sum.take(m, to, proved); }
+        return true;
+    }
+
+    fn call_rows(&mut self, s: &Src, m: &Spreads, o: &mut Found) {
+        for c in s.kept.rows.calls.as_slice() {
+            let mut met = false;
+            let mut first = NONE;
+            for n in s.kept.fn_nodes.row(c.f as usize) {
+                if pkg_of(s, *n) != m.pkg { continue; }
+                if first == NONE { first = *n; }
+                met = self.call_row(s, m, *n, c, o) || met;
+            }
+            if met || first == NONE { continue; }
+            let mut sum = no_sum();
+            let spot = Spot.{ node: first, site: c.site, to: c.to };
+            if c.to == NONE {
+                sum.inside = bit(trap_rows.KIND_OTHER);
+                o.open_calls.push(spot);
+            } else {
+                for t in s.kept.fn_nodes.row(c.to as usize) { sum.take(m, *t, c.proved); }
+                o.edgeless.push(spot);
+            }
+            self.put_call(s, m, first, c, if c.to == NONE then FORM_VALUE else FORM_CALL, RANK_NOT_LOOKED_AT, &sum, o);
+        }
+    }
+
+    fn put_call(&self, s: &Src, m: &Spreads, n: u32, c: &trap_rows.Call, form: u8, rank: usize, sum: &Sum, o: &mut Found) {
+        let at = At.{ node: n, tok: site_token(s, c.site), place: self.site_place(s, n, c.site) };
+        if sum.kinds() != 0 { put(s, o, m, at, form, rank, sum); }
+        if sum.entry != 0 { put_asked(o, m, at, sum); }
+    }
+
+    fn call_row(&mut self, s: &Src, m: &Spreads, n: u32, c: &trap_rows.Call, o: &mut Found) -> bool {
+        let mut sum = no_sum();
+        let mut met = false;
+        let mut stated = false;
+        let mut form = if c.to == NONE then FORM_VALUE else FORM_CALL;
+        if c.to == NONE {
+            met = self.site_targets(s, m, n, c.site, &mut sum);
+        } else {
+            let to = s.kept.fn_nodes.row(c.to as usize);
+            for t in to { met = self.take_edge(s, m, n, *t, c.proved, &mut sum) || met; }
+            if to.len() == 0 {
+                met = self.site_targets(s, m, n, c.site, &mut sum);
+                if !met { return true; }
+                if self.arm { form = FORM_DISPATCH; }
+            }
+            if !met && under_glue(s.cg, n, to) { return true; }
+            if !met && m.verdict[to[0] as usize] | m.entry[to[0] as usize] == 0 { return true; }
+            stated = is_stated(s.kept.m.fn_path.row(c.to as usize));
+        }
+        if !met { return false; }
+        self.put_call(s, m, n, c, form, if stated then RANK_STATED else RANK_NOT_LOOKED_AT, &sum, o);
+        self.seen[n as usize] = self.seen[n as usize] | sum.kinds() | sum.entry;
+        return true;
+    }
+
+    fn site_targets(&mut self, s: &Src, m: &Spreads, n: u32, site: u32, sum: &mut Sum) -> bool {
+        let tok = site_token(s, site);
+        if tok == NONE { return false; }
+        let next = (tok as usize) + 1 < s.t.kind.len() && s.t.kind[tok as usize + 1] == terminals.T_L_PAREN;
+        return self.value_targets(s, m, n, tok, sum) || (next && self.value_targets(s, m, n, tok + 1, sum));
+    }
+
+    fn value_targets(&mut self, s: &Src, m: &Spreads, n: u32, tok: u32, sum: &mut Sum) -> bool {
+        let calls = s.ce.calls.as_slice();
+        let mut lo: usize = 0;
+        let mut hi = self.by_value.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let c = calls[self.by_value[mid] as usize];
+            if c.0 < n || (c.0 == n && c.1 < tok) { lo = mid + 1; } else { hi = mid; }
+        }
+        let mut met = false;
+        for k in lo..self.by_value.len() {
+            let c = calls[self.by_value[k] as usize];
+            if c.0 != n || c.1 != tok { break; }
+            met = self.take_edge(s, m, n, c.2, false, sum) || met;
+        }
+        return met;
+    }
+
+    fn edge_rows(&mut self, s: &Src, m: &Spreads, ms: &Masks, has_trap: &[bool], o: &mut Found) {
+        for i in 0..s.cg.nodes() {
+            let n = i as% u32;
+            if s.sets.boundary[i] || pkg_of(s, n) != m.pkg { continue; }
+            for e in s.cg.lo[i] as usize..s.cg.lo[i + 1] as usize {
+                let to = s.cg.to[e];
+                if self.covered[e] || m.deny[e] != 0 { continue; }
+                let form = match s.ce.e_kind[e] {
+                    cg_ext.EK_DROP => FORM_DROP,
+                    cg_ext.EK_SPAWN => FORM_SPAWN,
+                    cg_ext.EK_DISPATCH => FORM_DISPATCH,
+                    cg_ext.EK_INDIRECT => FORM_VALUE,
+                    _ => FORM_CALL,
+                };
+                let mut sum = no_sum();
+                sum.take(m, to, s.ce.e_calls[e] && search.contains(s.sets.proved.as_slice(), search.pair(n, to)));
+                if ms.family[to as usize] && !has_trap[i] { sum.inside = sum.inside | bit(trap_rows.KIND_OTHER); }
+                if sum.kinds() | sum.entry == 0 { continue; }
+                let at = At.{ node: n, tok: s.cg.site[e], place: self.token_place(s, n, s.cg.site[e]) };
+                if sum.kinds() != 0 { put(s, o, m, at, form, RANK_NOT_LOOKED_AT, &sum); }
+                if sum.entry != 0 { put_asked(o, m, at, &sum); }
+                self.seen[i] = self.seen[i] | sum.kinds() | sum.entry;
+            }
+            let left = ms.given[i] & ~self.seen[i];
+            if left != 0 {
+                let (_, op, f, off, _) = s.sets.op(n, TRAP_BIT);
+                let (l, c) = self.lines.line_col(f as usize, off);
+                put(s, o, m, At.{ node: n, tok: NONE, place: (f, l as% u32, c as% u32) }, if op == effects.OP_SPAWN then FORM_SPAWN else trap_rows.FORM_TRAP, RANK_NOT_LOOKED_AT, &only_kinds(left));
+                self.seen[i] = self.seen[i] | left;
+            }
+            if ms.cycle[i] {
+                put(s, o, m, At.{ node: n, tok: NONE, place: self.name_place(s, n) }, FORM_CYCLE, RANK_NOT_LOOKED_AT, &only_kinds(bit(traps.PK_STACK_OVERFLOW)));
+                self.seen[i] = self.seen[i] | bit(traps.PK_STACK_OVERFLOW);
+            }
+        }
+    }
+}
+
+fn of_looked_fn(s: &Src, f: u32) -> bool {
+    for n in s.kept.fn_nodes.row(f as usize) { if looked(s, pkg_of(s, *n)) { return true; } }
+    return false;
+}
+
+fn under_glue(cg: &callgraph.Graph, n: u32, to: &[u32]) -> bool {
+    let mut work = vec.Vec::<u32>.new();
+    work.push(n);
+    let mut head: usize = 0;
+    while head < work.len() {
+        let u = work[head];
+        head = head + 1;
+        for e in cg.lo[u as usize] as usize..cg.lo[u as usize + 1] as usize {
+            let t = cg.to[e];
+            if u != n && bounds_reason.among(to, t) { return true; }
+            if cg.kind[t as usize] == callgraph.NK_GLUE && !bounds_reason.among(work.as_slice(), t) { work.push(t); }
+        }
+    }
+    return false;
+}
+
+fn after_path(path: &[u8], head: &str) -> Option<&[u8]> from path {
+    let h = mem.str_bytes(head);
+    return if text.starts_with(path, h) then Option.Some(&path[h.len()..path.len()]) else Option.None;
+}
+
+fn is_stated(path: &[u8]) -> bool {
+    if text.starts_with(path, mem.str_bytes("std.debug.assert")) { return true; }
+    for head in ["std.core.Option.", "std.core.Result."] {
+        match after_path(path, head) {
+            Option.Some(name) => { if text.starts_with(name, mem.str_bytes("unwrap")) || text.starts_with(name, mem.str_bytes("expect")) { return true; } }
+            Option.None => {}
+        }
+    }
+    return false;
+}
+
+fn merged_out(s: &Src, xs: &[Out]) -> vec.Vec<Out> {
+    let rank = s.ft.rank.as_slice();
+    let order = text.sorted(xs.len(), fn(x: u32, y: u32) -> bool {
+        let a = &xs[x as usize];
+        let b = &xs[y as usize];
+        if a.file != b.file { return rank[a.file as usize] < rank[b.file as usize]; }
+        if a.line != b.line { return a.line < b.line; }
+        if a.col_n != b.col_n { return a.col_n < b.col_n; }
+        if a.form != b.form { return a.form < b.form; }
+        return if a.node != b.node then a.node < b.node else x < y;
+    });
+    let mut o = vec.Vec::<Out>.new();
+    let mut last = NONE;
+    for k in order.as_slice() {
+        let x = xs[*k as usize];
+        if o.len() > 0 {
+            let e = o.len() - 1;
+            let mut y = o[e];
+            if y.file == x.file && y.line == x.line && y.col_n == x.col_n && y.form == x.form {
+                for j in 0..trap_rows.KINDS { if y.ends[j] == NONE { y.ends[j] = x.ends[j]; } }
+                y.rank = if x.rank < y.rank then x.rank else y.rank;
+                y.at_call = y.at_call | x.at_call;
+                y.inside = y.inside | x.inside;
+                y.back = y.back || x.back;
+                if x.node != last { y.copies = y.copies + 1; }
+                if y.chain_n == 0 {
+                    y.chain_lo = x.chain_lo;
+                    y.chain_n = x.chain_n;
+                }
+                last = x.node;
+                o[e] = y;
+                continue;
+            }
+        }
+        last = x.node;
+        o.push(x);
+    }
+    return o;
+}
+
+fn both(a: &[u32], b: &[u32]) -> vec.Vec<u32> {
+    let mut o = vec.Vec::<u32>.with_capacity(a.len());
+    for k in 0..a.len() { o.push(a[k] | b[k]); }
+    return o;
+}
+
+fn with_cycles(xs: &[u32], cycle: &[bool]) -> vec.Vec<u32> {
+    let mut o = vec.Vec::<u32>.with_capacity(xs.len());
+    for k in 0..xs.len() { o.push(if cycle[k] then xs[k] | bit(traps.PK_STACK_OVERFLOW) else xs[k]); }
+    return o;
+}
+
+fn cut(xs: &[u32], out: &[bool]) -> vec.Vec<u32> {
+    let mut o = vec.Vec::<u32>.with_capacity(xs.len());
+    for k in 0..xs.len() { o.push(if out[k] then 0 else xs[k]); }
+    return o;
+}
+
+pub fn looked(s: &Src, pkg: u32) -> bool {
+    return pkg != NONE && (s.all || pkg == files.root_pkg_idx(s.fl) as% u32);
+}
+
+struct Outward {
+    at_call: vec.Vec<u32>,
+    inside: vec.Vec<u32>,
+    to_caller: trap_ways.Ways,
+    to_self: trap_ways.Ways,
+}
+
+fn outward(s: &Src, q: &trap_ways.Net, ms: &Masks, pkg: u32) -> Outward {
+    let nn = s.cg.nodes();
+    let foreign = bit(trap_rows.KIND_FOREIGN);
+    let mut out_of = vec.Vec::<bool>.with_capacity(nn);
+    let mut stop = vec.Vec::<bool>.with_capacity(nn);
+    let mut halt = vec.Vec::<bool>.with_capacity(nn);
+    let mut by_caller = vec.Vec::<u32>.with_capacity(nn);
+    let mut by_self = vec.Vec::<u32>.with_capacity(nn);
+    for i in 0..nn {
+        let inner = pkg_of(s, i as% u32) == pkg && !s.sets.boundary[i];
+        let user = s.sets.boundary[i] && ms.given[i] & foreign == 0;
+        out_of.push(inner);
+        stop.push(inner || s.sets.boundary[i]);
+        halt.push(inner || s.sets.boundary[i] || is_user(s, i as% u32));
+        by_caller.push(if inner then 0 else if user then ms.given[i] else ms.caller[i]);
+        by_self.push(if inner || user then 0 else (ms.own[i] & ~ms.caller[i]) | ms.given[i] | (if ms.cycle[i] then bit(traps.PK_STACK_OVERFLOW) else 0));
+    }
+    let none = col.filled(nn, 0u32);
+    let entry = cut(ms.entry.as_slice(), out_of.as_slice());
+    let at_call = spread(s, q.scc, q.deny, by_caller.as_slice(), halt.as_slice(), none.as_slice());
+    for i in 0..nn {
+        if stop[i] || !halt[i] { continue; }
+        for e in s.cg.lo[i] as usize..s.cg.lo[i + 1] as usize {
+            let to = s.cg.to[e] as usize;
+            if q.deny[e] == 0 || q.scc.scc_of[i] == q.scc.scc_of[to] { by_self[i] = by_self[i] | at_call[to]; }
+        }
+    }
+    let inside = spread(s, q.scc, q.deny, by_self.as_slice(), stop.as_slice(), entry.as_slice());
+    let to_caller = trap_ways.ways(q, by_caller.as_slice(), halt.as_slice(), none.as_slice());
+    let to_self = trap_ways.ways(q, by_self.as_slice(), stop.as_slice(), entry.as_slice());
+    return Outward.{ at_call: at_call, inside: inside, to_caller: to_caller, to_self: to_self };
+}
+
+fn is_safe(why: u8) -> bool {
+    return why == bounds_reason.WHY_PROVED || why == trap_arith.WHY_BY_TYPE;
+}
+
+fn refusals(s: &Src, q: &trap_ways.Net, ms: &Masks, open: &[bool]) -> vec.Vec<u8> {
+    let nn = s.cg.nodes();
+    let machine = bit(traps.PK_OUT_OF_MEMORY) | bit(traps.PK_STACK_OVERFLOW) | bit(traps.PK_UNSUPPORTED_CPU) | bit(traps.PK_DEADLOCK);
+    let contract = bit(traps.PK_CONTRACT);
+    let mut left = col.filled(nn, 0u32);
+    let mut asked = col.filled(nn, 0u32);
+    let rows = &s.kept.rows;
+    for k in 0..rows.base.len() {
+        if is_safe(rows.base[k].why.why) { continue; }
+        for n in s.kept.fn_nodes.row(rows.base[k].f as usize) {
+            let i = *n as usize;
+            if s.sets.boundary[i] { continue; }
+            if rows.how[k] == trap_rows.HOW_ENTRY { asked[i] = asked[i] | bit(rows.kind[k]); } else { left[i] = left[i] | bit(rows.kind[k]); }
+        }
+    }
+    let mut stated = col.filled(nn, false);
+    for f in 0..s.kept.fn_nodes.rows() {
+        if !is_stated(s.kept.m.fn_path.row(f)) { continue; }
+        for n in s.kept.fn_nodes.row(f) { stated[*n as usize] = true; }
+    }
+    let mut o = col.filled(nn, 0u8);
+    for mode in 1..4u32 {
+        let mut local = vec.Vec::<u32>.with_capacity(nn);
+        let mut entry = vec.Vec::<u32>.with_capacity(nn);
+        let mut stop = vec.Vec::<bool>.with_capacity(nn);
+        for i in 0..nn {
+            let (has, op, _, _, _) = s.sets.op(i as% u32, TRAP_BIT);
+            let by_machine = has && (op == effects.OP_ALLOC || op == effects.OP_OOM || op == effects.OP_SPAWN);
+            let own = if mode == 1 then ms.own[i] else left[i];
+            let mut set = (own | (if by_machine then 0 else ms.given[i]) | (if open[i] then bit(trap_rows.KIND_OTHER) else 0)) & ~machine;
+            let mut ask = (if mode == 1 then ms.entry[i] else asked[i]) & ~machine;
+            if mode == 3 {
+                set = if stated[i] then 0 else set & ~contract;
+                ask = if stated[i] then 0 else ask & ~contract;
+            }
+            local.push(set);
+            entry.push(ask);
+            stop.push(s.sets.boundary[i] || (mode == 3 && stated[i]));
+        }
+        let got = spread(s, q.scc, q.deny, local.as_slice(), stop.as_slice(), entry.as_slice());
+        for i in 0..nn { if got[i] != 0 { o[i] = o[i] | 1u8 << mode as% u8; } }
+    }
+    return o;
+}
+
+pub fn find(s: &Src) -> Found {
+    let nn = s.cg.nodes();
+    let scc = cg_scc.condense(s.cg);
+    let ms = masks_of(s, &scc);
+    let dev = callgraph.device_only(s.cg, s.ds);
+    let mut deny = vec.Vec::<u8>.with_capacity(s.ce.e_deny.len());
+    for d in s.ce.e_deny.as_slice() { deny.push(if traps_by_pass(*d) then 255 else 0); }
+    let mut has_trap = col.filled(nn, false);
+    for k in 0..s.kept.rows.base.len() {
+        if s.kept.rows.base[k].form != trap_rows.FORM_TRAP { continue; }
+        for n in s.kept.fn_nodes.row(s.kept.rows.base[k].f as usize) { has_trap[*n as usize] = true; }
+    }
+    let mut open = col.filled(nn, false);
+    for i in 0..nn {
+        if has_trap[i] || s.sets.boundary[i] { continue; }
+        for e in s.cg.lo[i] as usize..s.cg.lo[i + 1] as usize {
+            if ms.family[s.cg.to[e] as usize] && deny[e] == 0 { open[i] = true; }
+        }
+    }
+    let mut local = with_cycles(both(ms.own.as_slice(), ms.given.as_slice()).as_slice(), ms.cycle.as_slice());
+    for i in 0..nn { if open[i] { local[i] = local[i] | bit(trap_rows.KIND_OTHER); } }
+    let verdict = spread(s, &scc, deny.as_slice(), local.as_slice(), s.sets.boundary.as_slice(), ms.entry.as_slice());
+
+    let mut o = Found.{ own: vec.Vec::<Own>.new(), out: vec.Vec::<Out>.new(), fns: vec.Vec::<FnRow>.new(), left: vec.Vec::<Left>.new(), chains: vec.Vec::<u32>.new(), blind: vec.Vec::<u32>.new(), unexplained: vec.Vec::<u32>.new(), extra: vec.Vec::<u32>.new(), rowless: vec.Vec::<u32>.new(), edgeless: vec.Vec::<Spot>.new(), open_calls: vec.Vec::<Spot>.new(), nodeless: 0, placeless: 0, stray: s.kept.rows.stray, silent: s.kept.rows.silent, unreached: s.kept.unreached.len() as% u32, unseen: 0, decided: 0, unsafes: 0 };
+    for i in 0..nn {
+        if dev[i] || ms.family[i] { continue; }
+        let said = traps_by_pass(s.sets.set[i]);
+        let first = traps_by_pass(s.sets.local[i]) && local[i] == 0;
+        if (said && verdict[i] == 0) || first { o.unexplained.push(i as% u32); }
+        if verdict[i] != 0 && !said { o.extra.push(i as% u32); }
+    }
+    let table = col.filled(nn, false);
+    let none = col.filled(nn, 0u32);
+    let deep = spread(s, &scc, deny.as_slice(), unbound(s, &ms).as_slice(), table.as_slice(), none.as_slice());
+    for i in 0..nn {
+        if s.sets.boundary[i] && !traps_by_pass(s.sets.local[i]) && deep[i] != 0 { o.blind.push(i as% u32); }
+    }
+
+    let back = to_user(s, &scc);
+    let calls = s.ce.calls.as_slice();
+    let by_value = text.sorted(calls.len(), fn(x: u32, y: u32) -> bool {
+        let (a, b) = (calls[x as usize], calls[y as usize]);
+        return if a.0 != b.0 then a.0 < b.0 else a.1 < b.1;
+    });
+    let need = col.filled(s.ft.rank.len(), true);
+    let mut fd = Finder.{ texts: bounds_report.Texts.new(s.fl.abs_path.len()), lines: diag_out.Lines.of_needed(s.set, s.ft, need.as_slice()), covered: col.filled(s.cg.to.len(), false), seen: col.filled(nn, 0u32), by_value: by_value, arm: false };
+    fd.own_places(s, &mut o);
+    let (in_lo, in_from) = callgraph.transpose(nn, s.cg.lo.as_slice(), s.cg.to.as_slice());
+    let q = trap_ways.Net.{ cg: s.cg, ce: s.ce, scc: &scc, proved: s.sets.proved.as_slice(), deny: deny.as_slice(), in_lo: in_lo.as_slice(), in_from: in_from.as_slice() };
+    for p in 0..s.fl.pkg_name.len() {
+        let pkg = p as% u32;
+        if !looked(s, pkg) { continue; }
+        let w = outward(s, &q, &ms, pkg);
+        let m = Spreads.{ pkg: pkg, verdict: verdict.as_slice(), at_call: w.at_call.as_slice(), inside: w.inside.as_slice(), entry: ms.entry.as_slice(), back: back.as_slice(), deny: deny.as_slice(), to_caller: &w.to_caller, to_self: &w.to_self };
+        fd.call_rows(s, &m, &mut o);
+        fd.edge_rows(s, &m, &ms, has_trap.as_slice(), &mut o);
+        let mut outer = vec.Vec::<bool>.with_capacity(nn);
+        for i in 0..nn { outer.push(pkg_of(s, i as% u32) != pkg); }
+        let by_rows = cut(both(ms.own.as_slice(), fd.seen.as_slice()).as_slice(), outer.as_slice());
+        let told = spread(s, &scc, deny.as_slice(), by_rows.as_slice(), s.sets.boundary.as_slice(), cut(ms.entry.as_slice(), outer.as_slice()).as_slice());
+        for i in 0..nn {
+            if !dev[i] && !outer[i] && !s.sets.boundary[i] && told[i] != verdict[i] { o.rowless.push(i as% u32); }
+        }
+    }
+    o.out = merged_out(s, o.out.as_slice());
+    let refused = refusals(s, &q, &ms, open.as_slice());
+    fn_rows(s, in_lo.as_slice(), local.as_slice(), verdict.as_slice(), ms.entry.as_slice(), refused.as_slice(), &mut o);
+    left_out(s, dev.as_slice(), &ms, &mut o);
+    return o;
+}
+
+fn is_user(s: &Src, n: u32) -> bool {
+    let pkg = pkg_of(s, n);
+    return pkg != NONE && !s.fl.pkg_builtin[pkg as usize];
+}
+
+fn to_user(s: &Src, scc: &cg_scc.SccDag) -> vec.Vec<bool> {
+    let nn = s.cg.nodes();
+    let mut own = vec.Vec::<u32>.with_capacity(nn);
+    for i in 0..nn { own.push(if is_user(s, i as% u32) && !s.sets.boundary[i] then 1 else 0); }
+    let deny = col.filled(s.cg.to.len(), 0u8);
+    let none = col.filled(nn, 0u32);
+    let mut o = vec.Vec::<bool>.with_capacity(nn);
+    for x in spread(s, scc, deny.as_slice(), own.as_slice(), s.sets.boundary.as_slice(), none.as_slice()).as_slice() { o.push(*x != 0); }
+    return o;
+}
+
+fn unbound(s: &Src, ms: &Masks) -> vec.Vec<u32> {
+    let mut own = vec.Vec::<u32>.with_capacity(s.cg.nodes());
+    own.extend_from_slice(ms.given.as_slice());
+    let rows = &s.kept.rows;
+    for k in 0..rows.base.len() {
+        if rows.how[k] == trap_rows.HOW_ENTRY { continue; }
+        for n in s.kept.fn_nodes.row(rows.base[k].f as usize) { own[*n as usize] = own[*n as usize] | bit(rows.kind[k]); }
+    }
+    return own;
+}
+
+fn fn_rows(s: &Src, in_lo: &[u32], local: &[u32], verdict: &[u32], entry: &[u32], refused: &[u8], o: &mut Found) {
+    let cl_idx = effects.cl_index_table(s.cg);
+    let (first, union, group) = effects_report.fn_groups(s.cg, s.ds, s.sets, cl_idx.as_slice());
+    let mut row = vec.Vec::<FnRow>.with_capacity(first.len());
+    for g in 0..first.len() { row.push(FnRow.{ node: first[g], pkg: pkg_of(s, first[g]), trap: traps_by_pass(union[g]), entry: false, own: 0, reach: 0, refused: 0 }); }
+    for i in 0..s.cg.nodes() {
+        if group[i] == NONE { continue; }
+        let mut r = row[group[i] as usize];
+        r.own = r.own | local[i];
+        r.reach = r.reach | verdict[i];
+        r.entry = r.entry || entry[i] != 0;
+        r.refused = r.refused | refused[i];
+        row[group[i] as usize] = r;
+    }
+    for r in row.as_slice() {
+        let f = cg_flow.fn_of_node(s.cg, r.node);
+        if f != NONE && looked(s, r.pkg) && !effects_report.no_body_here(s.cg, s.sg, s.ds, in_lo, f, s.target) { o.fns.push(*r); }
+    }
+}
+
+fn named_among(s: &Src, fns: &[usize], path: &[u8]) -> bool {
+    for f in fns { if s.kept.m.fn_path.row(*f).eq(path) { return true; } }
+    return false;
+}
+
+fn left_out(s: &Src, dev: &[bool], ms: &Masks, o: &mut Found) {
+    let nd = s.ds.decls();
+    let mut lowered = col.filled(s.cg.nodes(), false);
+    let mut apart = vec.Vec::<usize>.new();
+    for f in 0..s.kept.fn_nodes.rows() {
+        for n in s.kept.fn_nodes.row(f) { lowered[*n as usize] = true; }
+        if s.kept.fn_nodes.row(f).len() == 0 && s.kept.m.has_body(f) { apart.push(f); }
+    }
+    let mut state = col.filled(nd, LEFT_NO_INSTANCE);
+    let mut told = col.filled(nd, false);
+    for i in 0..s.cg.nodes() {
+        let d = s.cg.decl[i];
+        if s.cg.kind[i] != callgraph.NK_FN || d == NONE || (d as usize) >= nd { continue; }
+        if lowered[i] { state[d as usize] = LEFT_NONE; }
+        if dev[i] && state[d as usize] == LEFT_NO_INSTANCE { state[d as usize] = LEFT_DEVICE; }
+        if !dev[i] && !lowered[i] && state[d as usize] != LEFT_NONE { state[d as usize] = LEFT_BODY; }
+        if !looked(s, pkg_of(s, i as% u32)) { continue; }
+        if ms.given[i] != 0 && s.sets.op(i as% u32, TRAP_BIT).1 == effects.OP_UNSEEN { o.unseen = o.unseen + 1; }
+        if !told[d as usize] { o.decided = o.decided + s.ce.taken_of(s.cg, i as% u32).len() as% u32; }
+        told[d as usize] = true;
+    }
+    let mut in_row = col.filled(nd, false);
+    for r in o.fns.as_slice() {
+        let d = s.cg.decl[r.node as usize];
+        if r.trap && s.cg.kind[r.node as usize] == callgraph.NK_FN && d != NONE && (d as usize) < nd { in_row[d as usize] = true; }
+    }
+    let mut name = vec.Vec::<u8>.new();
+    for d in 0..nd {
+        if (s.ds.kind[d] != decls.DK_FN && s.ds.kind[d] != decls.DK_METHOD) || s.ds.module[d] == NONE { continue; }
+        let pkg = s.md.mod_pkg[s.ds.module[d] as usize];
+        let flags = s.ds.flags[d];
+        if !looked(s, pkg) || s.sg.sflags[d] & sigs.SF_ABI_INTRINSIC != 0 || flags & decls.F_DISPATCH != 0 { continue; }
+        let mut why = state[d];
+        if flags & decls.F_EXTERN_IMPORT != 0 {
+            why = if traps_by_pass(s.sg.deny[d]) then LEFT_PROMISED else LEFT_IMPORT;
+        } else if flags & decls.F_KERNEL != 0 {
+            why = LEFT_DEVICE;
+        } else if !sigs.built_on_target(s.sg.feats[d], s.target) {
+            why = LEFT_TARGET;
+        } else if why == LEFT_NO_INSTANCE {
+            name.clear();
+            let _ = recursion.fn_path(&mut name, s.sg, s.ds, s.md, s.nm, d as% u32);
+            if named_among(s, apart.as_slice(), name.as_slice()) { why = LEFT_NONE; }
+        }
+        if why != LEFT_NONE { o.left.push(Left.{ decl: d as% u32, pkg: pkg, why: why, told: in_row[d] }); }
+    }
+    for f in 0..s.fl.file_pkg.len() {
+        if !looked(s, s.fl.file_pkg[f]) { continue; }
+        for k in s.t.file_tok[f] as usize..s.t.file_tok[f + 1] as usize { if s.t.kind[k] == terminals.T_KW_UNSAFE { o.unsafes = o.unsafes + 1; } }
+    }
+}

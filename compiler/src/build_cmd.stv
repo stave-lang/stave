@@ -1,6 +1,7 @@
 import ast;
 import bkinds;
 import bkinds_ext;
+import bounds_report;
 import build_summary;
 import callgraph;
 import callrules;
@@ -89,6 +90,9 @@ import tc_traits;
 import testgen;
 import text;
 import threads;
+import trap_ir;
+import trap_kinds;
+import trap_report;
 import try_convert;
 import typeck;
 import typedepth;
@@ -139,11 +143,13 @@ pub const REPORT_NONE: u8 = 0;
 pub const REPORT_LOOPS: u8 = 1;
 // `stave dup` (`BuildOut.dup`)
 pub const REPORT_DUP: u8 = 2;
+pub const REPORT_BOUNDS: u8 = 3;
+pub const REPORT_TRAPS: u8 = 4;
 
 const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--no-fp] [--bti] [--pac-ret] [--hal-package PKG] [--base-addr ADDR] [--phys-addr ADDR] [--object FILE] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
-const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, unsafe-report, and ir";
+const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, bounds-report, trap-report, effects, explain, unsafe-report, and ir";
 
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
@@ -199,6 +205,8 @@ pub struct Cli {
     // `REPORT_*`: a check that makes that report when it exits 0
     pub report: u8,
     pub report_all: bool,
+    pub report_unknown: bool,
+    pub report_kind: u8,
     pub min_size: u32,
     pub no_fp: bool,
     pub bti: bool,
@@ -213,7 +221,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, bti: false, pac_ret: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(loops_cmd.host_target_name()), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, report_unknown: false, report_kind: trap_report.EVERY_KIND, min_size: dup.DEFAULT_MIN_SIZE, no_fp: false, bti: false, pac_ret: false, hal_package: Option.None, has_base_addr: false, base_addr: 0, has_phys_addr: false, phys_addr: 0, objects: vec.Vec::<string.String>.new() };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -224,8 +232,6 @@ impl Cli {
         return self.is_build || self.tests || self.wants(D_LIR | D_IR | D_OPT);
     }
 
-    // a check that prints a report (`stave effects`, `stave loops`, `stave dup`): its diagnostics
-    // are printed only when one of them is an error
     pub fn reports(&self) -> bool {
         return self.effects || self.report != REPORT_NONE;
     }
@@ -243,9 +249,9 @@ pub struct BuildOut {
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
     pub effects: Option<vec.Vec<u8>>,
-    // `Cli.report` of a run that exits 0: the rendered loop report, the dup outcome
     pub loops: Option<vec.Vec<u8>>,
     pub dup: Option<dup.Outcome>,
+    pub bounds: Option<bounds_report.Outcome>,
     // the `emulated:` and `stack:` lines of the summary (with `Cli.summary`) and the stage times
     // (`Cli.timings`)
     pub lines: vec.Vec<u8>,
@@ -1702,7 +1708,7 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
         code = fmt_cmd.EXIT_BUG;
     }
-    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, bounds: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
 }
 
 fn lib_refusal(cli: &Cli) -> string.String {
@@ -2025,12 +2031,13 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 // route); a refusal of that route alone runs the plain one again, so suggestions
                 // never refuse a program `check` accepts
                 let mut wide = cli.suggest && cli.suggest_codes.len() > 0 && !cli.effects;
+                let mut keep = trap_ir.keep(cli.report == REPORT_TRAPS);
                 let before_fx = d.len();
-                let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || wide, &mut ext);
+                let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || keep.want || wide, &mut ext, &mut keep);
                 if wide && cli.refuse_wide && d.len() == before_fx { st_fx = effects_ir.ST_UNSUPPORTED; }
                 if wide && st_fx != effects_ir.ST_OK && d.len() == before_fx {
                     wide = false;
-                    let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false, &mut ext);
+                    let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false, &mut ext, &mut keep);
                     st_fx = s2;
                     why_fx = w2;
                     msg_fx = m2;
@@ -2038,12 +2045,21 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 }
                 match &sets_fx {
                     Option.Some(sx) => {
-                        if cli.effects {
+                        if cli.effects || keep.want {
                             let why = mem.str_bytes(effects_report.refusal(&cg));
                             if why.len() > 0 {
                                 lir_state = lw.S_REFUSED;
                                 lir_stage = string.String.from_str(effects_report.REPORT_STAGE);
                                 lir_msg.extend_from_slice(why);
+                            } else if keep.want {
+                                match &keep.got {
+                                    Option.Some(k) => {
+                                        let src = trap_kinds.Src.{ cg: &cg, ce: &ext, sets: sx, kept: k, sg: &sg, ds: &ds, fl: fl, ft: &ft, md: &md, nm: &nm, lx: &lx, set: set, t: &toks, cut: &cut, tree: &tree, target: target_row, all: cli.report_all };
+                                        let now = d.order(ft.rank.as_slice());
+                                        if !d.has_errors(now.as_slice()) { effects_out = Option.Some(trap_report.render(&src, trap_report.Options.{ unknown: cli.report_unknown, json: cli.json, kind: cli.report_kind })); }
+                                    }
+                                    Option.None => {}
+                                }
                             } else {
                                 effects_out = Option.Some(effects_report.render_for(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, target_row, cli.json));
                             }
@@ -2123,7 +2139,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             }
             // `check` lowers too: lowering decides checks stage0's checker makes
             // (`lower_and_emit`); `effects` lowers in its own pass
-            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
+            let can_lower = (cli.wants_ir_pipeline() || !(cli.effects || cli.report == REPORT_TRAPS)) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
@@ -2147,7 +2163,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     if d.bad.get() {
         if part { return Option.None; }
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
+        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, bounds: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let has_errs = d.has_errors(rows.as_slice());
     let worded = worded_errors(&d, rows.as_slice());
@@ -2165,7 +2181,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &map_out, &mut not_run, &mut err_buf) {
-        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
+        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, bounds: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     if part && (ds.missed() || by_graph || in_graph_order(&d, before_graph) || (final_code != fmt_cmd.EXIT_OK && final_code != fmt_cmd.EXIT_USER)) { return Option.None; }
@@ -2198,9 +2214,9 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
-    // the loop and dup reports read the program this check passed, and only one it passed
     let mut loops_said: Option<vec.Vec<u8>> = Option.None;
     let mut dup_said: Option<dup.Outcome> = Option.None;
+    let mut bounds_said: Option<bounds_report.Outcome> = Option.None;
     if final_code == fmt_cmd.EXIT_OK && cli.report != REPORT_NONE {
         match &mut tc {
             Option.Some(c) => {
@@ -2212,8 +2228,14 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                     let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
                     let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
                     let mr = mb.build_src_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set);
-                    let opts = dup.Options.{ all: cli.report_all, min_size: cli.min_size };
-                    dup_said = Option.Some(dup.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, sigs.baseline(target.name.as_bytes()), opts));
+                    let base = sigs.baseline(target.name.as_bytes());
+                    if cli.report == REPORT_BOUNDS {
+                        let opts = bounds_report.Options.{ all: cli.report_all, unknown: cli.report_unknown, json: cli.json };
+                        bounds_said = Option.Some(bounds_report.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, opts));
+                    } else {
+                        let opts = dup.Options.{ all: cli.report_all, min_size: cli.min_size };
+                        dup_said = Option.Some(dup.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, opts));
+                    }
                 }
             }
             Option.None => {}
@@ -2227,7 +2249,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         fixes.skip_lo = sl;
         fixes.skip_hi = sh;
     }
-    return Option.Some(BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, loops: loops_said, dup: dup_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes });
+    return Option.Some(BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, loops: loops_said, dup: dup_said, bounds: bounds_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes });
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's

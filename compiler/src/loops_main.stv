@@ -8,12 +8,28 @@ import fmt_cmd;
 import loops_cmd;
 import paths;
 import source;
+import text;
+import trap_report;
 import std.env;
 import std.io;
 import std.string;
 import std.vec;
 
 pub fn run() -> i32 {
+    match checked("loops", "", "", "usage: stave loops [PKG_DIR] [--target T] [--json] [--all]\n", build_cmd.REPORT_LOOPS) {
+        Result.Ok(res) => {
+            match &res.loops {
+                Option.Some(r) => { let _ = io.write_all(1, r.as_slice()); }
+                Option.None => { return fmt_cmd.internal_error("loops: no checked program"); }
+            }
+            let _ = io.write_all(2, res.err.as_slice());
+            return fmt_cmd.EXIT_OK;
+        }
+        Result.Err(code) => { return code; }
+    }
+}
+
+pub fn checked(cmd: &str, extra: &str, valued: &str, usage: &str, report: u8) -> Result<build_cmd.BuildOut, i32> {
     let n = env.count();
     let mut args = vec.Vec::<string.String>.new();
     for k in 2..n {
@@ -21,7 +37,7 @@ pub fn run() -> i32 {
             Option.Some(s) => { args.push(s); }
             Option.None => {
                 let msg = f"argument {k} is not valid UTF-8";
-                return fmt_cmd.usage_error(msg.as_str());
+                return Result.Err(fmt_cmd.usage_error(msg.as_str()));
             }
         }
     }
@@ -29,14 +45,27 @@ pub fn run() -> i32 {
     let mut target_s = string.String.from_str(loops_cmd.host_target_name());
     let mut json = false;
     let mut all = false;
-    match loops_cmd.parse_loops_args(args.as_slice(), &mut root, &mut target_s, &mut json, &mut all) {
+    let mut more = false;
+    let mut value = string.String.new();
+    match loops_cmd.parse_report_args(cmd, extra, valued, args.as_slice(), &mut root, &mut target_s, &mut json, &mut all, &mut more, &mut value) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stave loops [PKG_DIR] [--target T] [--json] [--all]\n");
-                return fmt_cmd.EXIT_OK;
+                io.print(usage);
+                return Result.Err(fmt_cmd.EXIT_OK);
             }
         }
-        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+        Result.Err(m) => { return Result.Err(fmt_cmd.usage_error(m.as_str())); }
+    }
+    let mut kind = trap_report.EVERY_KIND;
+    if value.len() > 0 {
+        match trap_report.kind_named(value.as_bytes()) {
+            Option.Some(k) => { kind = k; }
+            Option.None => {
+                let names = text.string_of(trap_report.kind_names().as_slice());
+                let msg = f"{valued} takes one of {names}, not `{value}`";
+                return Result.Err(fmt_cmd.usage_error(msg.as_str()));
+            }
+        }
     }
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new(), link: files.LINK_EXE };
     match loops_cmd.target_of(target_s.as_str()) {
@@ -44,23 +73,23 @@ pub fn run() -> i32 {
         Option.None => {
             let t = target_s.as_str();
             let msg = f"target {t} is not supported";
-            return fmt_cmd.usage_error(msg.as_str());
+            return Result.Err(fmt_cmd.usage_error(msg.as_str()));
         }
     }
     match loops_cmd.check_root(root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => {
             io.eprint(f"stave: {m}\n");
-            return fmt_cmd.EXIT_USAGE;
+            return Result.Err(fmt_cmd.EXIT_USAGE);
         }
     }
-    if loops_cmd.check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
+    if loops_cmd.check_threads() != fmt_cmd.EXIT_OK { return Result.Err(fmt_cmd.EXIT_USAGE); }
     let mut lib = string.String.new();
     match loops_cmd.library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => {
             io.eprint(f"stave: {m}\n");
-            return fmt_cmd.EXIT_USAGE;
+            return Result.Err(fmt_cmd.EXIT_USAGE);
         }
     }
     let std_dir = paths.join(lib.as_str(), "std");
@@ -71,17 +100,14 @@ pub fn run() -> i32 {
     cli.root = root;
     cli.target = target_s;
     cli.json = json;
-    cli.report = build_cmd.REPORT_LOOPS;
+    cli.report = report;
     cli.report_all = all;
+    cli.report_unknown = more;
+    cli.report_kind = kind;
     let res = build_cmd.execute_set(&cli, &fl, &set, &target);
     if res.code != fmt_cmd.EXIT_OK {
         let _ = io.write_all(2, res.err.as_slice());
-        return res.code;
+        return Result.Err(res.code);
     }
-    match &res.loops {
-        Option.Some(r) => { let _ = io.write_all(1, r.as_slice()); }
-        Option.None => { return fmt_cmd.internal_error("loops: no checked program"); }
-    }
-    let _ = io.write_all(2, res.err.as_slice());
-    return fmt_cmd.EXIT_OK;
+    return Result.Ok(res);
 }

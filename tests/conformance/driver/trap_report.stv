@@ -1,0 +1,136 @@
+//~ CHECK-ONLY
+
+import std.debug;
+import std.vec;
+
+fn past(xs: &[u32]) -> u32 {
+    return xs[xs.len()];
+}
+
+fn below(a: u32, b: u32) -> u32 {
+    if a + 1 <= b { return a - b; }
+    return 0;
+}
+
+fn near(a: u32, b: u32) -> u32 {
+    if b <= a + 1 { return a - b; }
+    return 0;
+}
+
+fn added(a: u32, b: u32) -> u32 {
+    return a + b;
+}
+
+fn less(a: i32, b: i32) -> i32 {
+    return a - b;
+}
+
+fn times(a: u32, b: u32) -> u32 {
+    let mut t = a;
+    t *= b + 1;
+    return t;
+}
+
+fn turned(a: i32) -> i32 {
+    return -a;
+}
+
+fn shifted(a: u32, k: u32) -> u32 {
+    if k <= 32 { return a << k; }
+    return a >> k;
+}
+
+fn parts(a: i32, b: i32) -> i32 {
+    return a / b + a % (b + 1);
+}
+
+fn some(a: u32, b: u32) -> u32 {
+    if b != 0 { return a / b; }
+    return 0;
+}
+
+fn counted(xs: &[u32]) -> u32 {
+    let mut n: u32 = 0;
+    for x in xs { n = n + *x % 7; }
+    let mut k: u32 = 0;
+    loop {
+        k = k + 1;
+        if n == k { break; }
+    }
+    return k;
+}
+
+fn tested(a: u32, b: u32) -> u32 {
+    if a > 5 { return a * b; }
+    return 0;
+}
+
+fn small(a: u8, b: u8) -> u32 {
+    return (a as u32) + (b as u32);
+}
+
+fn held(x: i32, lo: i32, hi: i32) -> i32 {
+    return x.clamp(lo, hi);
+}
+
+fn cut(xs: &[u32], a: usize, b: usize) -> usize {
+    return xs[a..=b].len();
+}
+
+fn need(x: u32) -> u32 requires(x < 10) ensures(result % 2 == 0) {
+    return x *% 2;
+}
+
+fn asked(y: u32) -> u32 {
+    return need(3) +% need(y);
+}
+
+struct Guard { v: vec.Vec<u32> }
+
+impl Drop for Guard {
+    fn drop(&mut self) { self.v.push(1); }
+}
+
+fn dropped() {
+    let g = Guard.{ v: vec.Vec::<u32>.new() };
+    let _ = &g;
+}
+
+fn through(g: fn(u32) -> u32) -> u32 {
+    return g(2);
+}
+
+rec fn down(n: u32) -> u32 {
+    return if n == 0 then 0 else down(n -% 1);
+}
+
+fn spawned() -> u32 {
+    let mut a: u32 = 1;
+    scope { spawn { a = a +% 1; } }
+    return a;
+}
+
+fn opened(v: &vec.Vec<u32>) -> u32 {
+    debug.assert(v.len() > 0, "one");
+    return *v.get(0).unwrap();
+}
+
+fn never_made<T>(x: T) -> T {
+    return x;
+}
+
+fn safe(xs: &[u32]) -> u32 {
+    let mut t: u32 = 0;
+    for i in 0..xs.len() { t = t +% xs[i]; }
+    return t;
+}
+
+fn main() {
+    let xs: [u32; 3] = [1, 2, 3];
+    let v = vec.Vec.from_slice(&xs);
+    let _ = past(&xs) +% below(1, 2) +% near(1, 2) +% added(1, 2) +% times(1, 2) +% shifted(1, 2) +% some(1, 2) +% counted(&xs) +% tested(1, 2) +% small(1, 2);
+    let _ = less(1, 2) +% turned(1) +% parts(7, 2) +% held(1, 2, 3);
+    let _ = asked(4) +% through(fn(x: u32) -> u32 { return x + 1; }) +% down(3) +% spawned() +% opened(&v) +% safe(&xs);
+    let _ = cut(&xs, 0, 1);
+    dropped();
+}

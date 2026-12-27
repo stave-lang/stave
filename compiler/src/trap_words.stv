@@ -1,0 +1,188 @@
+import ast;
+import bounds_report;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import modules;
+import source;
+import ir.bytes;
+import ir.trap_rows;
+import ir.traps;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const LONGEST: usize = 100;
+
+pub view struct Look {
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+    pub t: &lex.Tokens,
+    pub cut: &items.Items,
+    pub tree: &ast.Ast,
+}
+
+pub struct Near {
+    pub base: usize,
+    pub node: u32,
+    pub up: u32,
+    pub clause: bool,
+}
+
+impl Copy for Near {}
+
+const NOWHERE: Near = Near.{ base: 0, node: NONE, up: NONE, clause: false };
+
+pub fn near(q: &Look, tok: u32) -> Near {
+    let it = search.upper_bound(q.cut.tok_lo.as_slice(), tok);
+    if tok == NONE || it == 0 || tok >= q.cut.tok_hi[it - 1] || !q.tree.ok(it - 1) { return NOWHERE; }
+    let base = q.tree.item_node[it - 1] as usize;
+    let end = q.tree.item_node[it] as usize;
+    if end == base { return NOWHERE; }
+    let mut o = Near.{ base: base, node: (end - 1) as% u32, up: NONE, clause: false };
+    for _ in base..end {
+        let kind = q.tree.kind[o.node as usize];
+        o.clause = o.clause || kind == node_kinds.KIND_REQUIRES || kind == node_kinds.KIND_ENSURES;
+        let mut next = NONE;
+        for k in q.tree.kids.row(o.node as usize) {
+            let c = base + *k as usize;
+            if q.tree.tok[c] <= tok && tok < q.tree.tok_end[c] { next = c as% u32; }
+        }
+        if next == NONE { break; }
+        o.up = o.node;
+        o.node = next;
+    }
+    return o;
+}
+
+fn source_text(q: &Look, lo: u32, hi: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    if lo >= hi { return o; }
+    let (f, start, _) = modules.tok_span(q.lx, q.set, q.t, lo);
+    let end = modules.tok_end(q.lx, q.set, q.t, hi - 1);
+    let b = &q.set.file(f as usize)[start as usize..end as usize];
+    if b.contains(mem.str_bytes("//")) { return o; }
+    for c in b {
+        if *c == 32 || *c == 9 || *c == 10 || *c == 13 {
+            if o.len() > 0 && o[o.len() - 1] != 32 { o.push(32); }
+        } else {
+            o.push(*c);
+        }
+    }
+    if o.len() > LONGEST { o.clear(); }
+    return o;
+}
+
+pub struct Sides {
+    pub left: vec.Vec<u8>,
+    pub right: vec.Vec<u8>,
+    pub whole: bool,
+}
+
+fn no_sides() -> Sides {
+    return Sides.{ left: vec.Vec::<u8>.new(), right: vec.Vec::<u8>.new(), whole: false };
+}
+
+pub fn operands(q: &Look, tok: u32) -> Sides {
+    let at = near(q, tok);
+    if at.node == NONE { return no_sides(); }
+    let in_op = q.tree.kind[at.node as usize] == node_kinds.KIND_ASSIGN_OP;
+    let n = if in_op then at.up as usize else at.node as usize;
+    let kids = q.tree.kids.row(n);
+    let kind = q.tree.kind[n];
+    if kind == node_kinds.KIND_UNARY && kids.len() == 1 && q.tree.tok[n] == tok {
+        return Sides.{ left: vec.Vec::<u8>.new(), right: source_text(q, tok + 1, q.tree.tok_end[n]), whole: false };
+    }
+    let assigns = kind == node_kinds.KIND_EXPR_STMT;
+    if !assigns && kind != node_kinds.KIND_ADD && kind != node_kinds.KIND_MUL && kind != node_kinds.KIND_SHIFT { return no_sides(); }
+    for k in kids {
+        let c = at.base + *k as usize;
+        if q.tree.tok[c] != tok + 1 { continue; }
+        return Sides.{ left: source_text(q, q.tree.tok[n], tok), right: source_text(q, tok + 1, q.tree.tok_end[c]), whole: assigns };
+    }
+    return no_sides();
+}
+
+fn arguments(q: &Look, tok: u32) -> Sides {
+    let mut open = tok;
+    if (tok as usize) + 1 < q.t.kind.len() && q.t.kind[tok as usize] == terminals.T_DOT { open = open + 1; }
+    if (open as usize) + 1 >= q.t.kind.len() || q.t.kind[open as usize + 1] != terminals.T_L_PAREN { return no_sides(); }
+    let at = near(q, open + 1);
+    if at.node == NONE { return no_sides(); }
+    for k in q.tree.kids.row(at.node as usize) {
+        let c = at.base + *k as usize;
+        if q.tree.kind[c] != node_kinds.KIND_ARGS || q.tree.tok[c] != open + 2 { continue; }
+        let args = q.tree.kids.row(c);
+        if args.len() != 2 { return no_sides(); }
+        let (a, b) = (at.base + args[0] as usize, at.base + args[1] as usize);
+        return Sides.{ left: source_text(q, q.tree.tok[a], q.tree.tok_end[a]), right: source_text(q, q.tree.tok[b], q.tree.tok_end[b]), whole: false };
+    }
+    return no_sides();
+}
+
+fn is_atom(b: &[u8]) -> bool {
+    if b.len() > 0 && b[0] == 40 { return bounds_report.wrapped(b); }
+    for c in b { if !string.is_ascii_alphanumeric(*c) && *c != 95 && *c != 46 { return false; } }
+    return true;
+}
+
+fn push_side(o: &mut vec.Vec<u8>, b: &[u8], whole: bool) {
+    let bare = !whole || is_atom(b);
+    if !bare { o.push(40); }
+    o.extend_from_slice(b);
+    if !bare { o.push(41); }
+}
+
+fn push_fits(o: &mut vec.Vec<u8>, bits: u32, signed: bool) {
+    bytes.push_str(o, if signed then " fits in i" else " fits in u");
+    bytes.push_u32(o, bits);
+}
+
+pub fn wanted(q: &Look, tok: u32, form: u8, kind: u8, bits: u32, signed: bool, o: &mut vec.Vec<u8>) {
+    if tok == NONE { return; }
+    let w = if form == trap_rows.FORM_CLAMP then arguments(q, tok) else operands(q, tok);
+    let (a, b) = (w.left.as_slice(), w.right.as_slice());
+    if b.len() == 0 || (a.len() == 0 && form != trap_rows.FORM_NEG) { return; }
+    if form == trap_rows.FORM_CLAMP {
+        bounds_report.push_expr(o, a);
+        bytes.push_str(o, " <= ");
+        bounds_report.push_expr(o, b);
+    } else if form == trap_rows.FORM_SUB && !signed {
+        bounds_report.push_expr(o, b);
+        bytes.push_str(o, " <= ");
+        bounds_report.push_expr(o, a);
+    } else if form == trap_rows.FORM_SHL || form == trap_rows.FORM_SHR {
+        if signed {
+            bytes.push_str(o, "0 <= ");
+            bounds_report.push_expr(o, b);
+            bytes.push_str(o, " && ");
+        }
+        bounds_report.push_expr(o, b);
+        bytes.push_str(o, " < ");
+        bytes.push_u32(o, bits);
+    } else if kind == traps.PK_DIV_BY_ZERO {
+        bounds_report.push_expr(o, b);
+        bytes.push_str(o, " != 0");
+    } else if form == trap_rows.FORM_NEG {
+        o.push(45);
+        o.extend_from_slice(b);
+        push_fits(o, bits, signed);
+    } else {
+        let sign = match form {
+            trap_rows.FORM_ADD => " + ",
+            trap_rows.FORM_SUB => " - ",
+            trap_rows.FORM_MUL => " * ",
+            trap_rows.FORM_DIV | trap_rows.FORM_REM => " / ",
+            _ => "",
+        };
+        if sign.len() == 0 { return; }
+        push_side(o, a, w.whole);
+        bytes.push_str(o, sign);
+        push_side(o, b, w.whole);
+        push_fits(o, bits, signed);
+    }
+}

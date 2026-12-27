@@ -157,7 +157,7 @@ fn add_sides(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk
     fg.fact.push(Fact.{ to: tb.node, blk: blk, after: after, eq: eq, w: folded, wop: wop, sa: sa, sb: sb, a: a, b: b, sk: sk });
 }
 
-fn add_le(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk: u32, after: u32, sk: u8, sa: u32, sb: u32, a: bfacts_fold.Side, b: bfacts_fold.Side, w: arith.I128, eq: u32) {
+pub fn add_le(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk: u32, after: u32, sk: u8, sa: u32, sb: u32, a: bfacts_fold.Side, b: bfacts_fold.Side, w: arith.I128, eq: u32) {
     add_sides(m, bm, fg, blk, after, sk, sa, sb, a, b, w, eq);
 }
 
@@ -444,12 +444,15 @@ pub fn build(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cl: &witne
         }
     }
     // Stable sort by `frm`
-    if fg.frm.len() > 1 {
-        let ord = sort.sort_perm(fg.frm.as_slice());
-        fg.frm = perm.gather(fg.frm.as_slice(), ord.as_slice());
-        fg.fact = perm.gather(fg.fact.as_slice(), ord.as_slice());
-    }
+    by_start(&mut fg);
     return fg;
+}
+
+pub fn by_start(fg: &mut FuncGraph) {
+    if fg.frm.len() < 2 { return; }
+    let ord = sort.sort_perm(fg.frm.as_slice());
+    fg.frm = perm.gather(fg.frm.as_slice(), ord.as_slice());
+    fg.fact = perm.gather(fg.fact.as_slice(), ord.as_slice());
 }
 
 pub fn holds(g: &cfg.Cfg, f_blk: u32, f_after: u32, blk: u32, at: u32) -> bool {

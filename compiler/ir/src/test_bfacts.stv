@@ -5,6 +5,7 @@
 import arith;
 import bfacts;
 import bfacts_fold;
+import breach;
 import bsummary;
 import bytes;
 import cfg;
@@ -818,8 +819,6 @@ test fn non_dominating_zero_edges_do_not_consume_step_budget() {
 
 fn val_opnd(v: u32) -> bfacts_fold.Opnd { return bfacts_fold.Opnd.{ kind: model.O_VALUE, id: v }; }
 
-fn is_val(o: bfacts_fold.Opnd, v: u32) -> bool { return o.kind == model.O_VALUE && o.id == v; }
-
 test fn goals_of_negated_compares() {
     let lines = [
         "stave.ir 4 \"x86_64-linux-v2\" release checked",
@@ -861,22 +860,22 @@ test fn goals_of_negated_compares() {
     debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(5)).n == 0, "a != b has no goal");
     debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(10)).n == 0, "!!!(a == b) has no goal");
     let eq2 = bfacts_fold.goals_of(&m, &bm, val_opnd(4));
-    debug.assert(eq2.n == 2 && is_val(eq2.g0.lo, 0) && is_val(eq2.g0.hi, 1) && is_val(eq2.g1.lo, 1) && is_val(eq2.g1.hi, 0) && !eq2.g0.is_lt && !eq2.g1.is_lt, "!!(a == b): a <= b and b <= a");
+    debug.assert(eq2.n == 2 && breach.is_value(eq2.g0.lo, 0) && breach.is_value(eq2.g0.hi, 1) && breach.is_value(eq2.g1.lo, 1) && breach.is_value(eq2.g1.hi, 0) && !eq2.g0.is_lt && !eq2.g1.is_lt, "!!(a == b): a <= b and b <= a");
     let ne1 = bfacts_fold.goals_of(&m, &bm, val_opnd(6));
-    debug.assert(ne1.n == 2 && is_val(ne1.g0.lo, 0) && is_val(ne1.g0.hi, 1) && is_val(ne1.g1.lo, 1) && is_val(ne1.g1.hi, 0), "!(a != b): a <= b and b <= a");
+    debug.assert(ne1.n == 2 && breach.is_value(ne1.g0.lo, 0) && breach.is_value(ne1.g0.hi, 1) && breach.is_value(ne1.g1.lo, 1) && breach.is_value(ne1.g1.hi, 0), "!(a != b): a <= b and b <= a");
     let ge = bfacts_fold.goals_of(&m, &bm, val_opnd(8));
-    debug.assert(ge.n == 1 && is_val(ge.g0.lo, 1) && is_val(ge.g0.hi, 0) && !ge.g0.is_lt, "!(a < b): b <= a");
+    debug.assert(ge.n == 1 && breach.is_value(ge.g0.lo, 1) && breach.is_value(ge.g0.hi, 0) && !ge.g0.is_lt, "!(a < b): b <= a");
     let lt = bfacts_fold.goals_of(&m, &bm, val_opnd(9));
-    debug.assert(lt.n == 1 && is_val(lt.g0.lo, 0) && is_val(lt.g0.hi, 1) && lt.g0.is_lt, "!!(a < b): a < b");
+    debug.assert(lt.n == 1 && breach.is_value(lt.g0.lo, 0) && breach.is_value(lt.g0.hi, 1) && lt.g0.is_lt, "!!(a < b): a < b");
     let gt = bfacts_fold.goals_of(&m, &bm, val_opnd(12));
-    debug.assert(gt.n == 1 && is_val(gt.g0.lo, 1) && is_val(gt.g0.hi, 0) && gt.g0.is_lt, "!(a <= b): b < a");
+    debug.assert(gt.n == 1 && breach.is_value(gt.g0.lo, 1) && breach.is_value(gt.g0.hi, 0) && gt.g0.is_lt, "!(a <= b): b < a");
     let le = bfacts_fold.goals_of(&m, &bm, val_opnd(14));
-    debug.assert(le.n == 1 && is_val(le.g0.lo, 0) && is_val(le.g0.hi, 1) && !le.g0.is_lt, "!(a > b): a <= b");
+    debug.assert(le.n == 1 && breach.is_value(le.g0.lo, 0) && breach.is_value(le.g0.hi, 1) && !le.g0.is_lt, "!(a > b): a <= b");
     let lt1 = bfacts_fold.goals_of(&m, &bm, val_opnd(16));
-    debug.assert(lt1.n == 1 && is_val(lt1.g0.lo, 0) && is_val(lt1.g0.hi, 1) && lt1.g0.is_lt, "!(a >= b): a < b");
+    debug.assert(lt1.n == 1 && breach.is_value(lt1.g0.lo, 0) && breach.is_value(lt1.g0.hi, 1) && lt1.g0.is_lt, "!(a >= b): a < b");
     // `witness.NOT_DEPTH` (8) `not`s are read through, one more is not.
     let lt8 = bfacts_fold.goals_of(&m, &bm, val_opnd(24));
-    debug.assert(lt8.n == 1 && is_val(lt8.g0.lo, 0) && is_val(lt8.g0.hi, 1) && lt8.g0.is_lt, "8 nots over a < b: a < b");
+    debug.assert(lt8.n == 1 && breach.is_value(lt8.g0.lo, 0) && breach.is_value(lt8.g0.hi, 1) && lt8.g0.is_lt, "8 nots over a < b: a < b");
     debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(25)).n == 0, "9 nots: no goal");
 }
 

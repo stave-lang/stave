@@ -15,7 +15,8 @@ keeps, and what it leaves out. The text of each code is in [diagnostics.toml](di
 - **Facts, not heuristics.** A trigger is a decision of the type, borrow, or effect checker, or a
   check the compiler proved and removed. No threshold, no "likely".
 - **An edit or nothing.** Every suggestion has a fix with at least one edit and states `preserves`.
-  A fact with no edit is a report row (`stave effects`, `stave loops`), not a suggestion.
+  A fact with no edit is a report row (`stave effects`, `stave loops`, `stave bounds-report`,
+  `stave trap-report`), not a suggestion.
 - **Clean programs only.** The classes run after a check with no error; a check with an error
   prints no suggestion.
 - **Root package only.** Std, the runtime, and dependencies get none, and `stave fix` edits only

@@ -988,6 +988,21 @@ test fn struct_and_record_variant_field_order() {
     debug.assert(test_kit.has(out.as_slice(), " = enum.make t"), "emits enum.make");
 }
 
+fn fold_fails(lo: &mut lw.Lower, start: usize, i: u64, n: u64) -> bool {
+    if start >= lo.f.b.i_op.len() || lo.f.b.i_op.as_slice()[start] != irt.IR_T_CHECK_DOT_BOUNDS { return false; }
+    for ii in start + 1..lo.f.b.i_op.len() {
+        let op = lo.f.b.i_op.as_slice()[ii];
+        if op == irt.IR_T_CHECK_DOT_BOUNDS || op == irt.IR_T_PANIC_DOT_BOUNDS { return false; }
+    }
+    let at = lo.f.b.i_arg_lo.as_slice()[start] as usize;
+    let (oi, on) = (lo.f.b.args.as_slice()[at], lo.f.b.args.as_slice()[at + 1]);
+    let (ki, hi, li) = lo.kval(oi);
+    let (kn, hn, ln) = lo.kval(on);
+    let blk = lo.f.b.i_blk.as_slice()[start];
+    let ends = lo.f.b.b_term.as_slice()[blk as usize] == model.TM_UNREACHABLE && lo.f.b.cur != blk;
+    return ki && kn && hi == 0 && hn == 0 && li == i && ln == n && i >= n && ends && lo.f.b.i_site.as_slice()[start] != NONE;
+}
+
 test fn index_slice_traps_and_soa_columns() {
     let src = "struct Padded { a: u8, b: u64, c: u16 }\nfn f() {}\n";
     let (c, mut lo) = build_cx(src);
@@ -1019,7 +1034,6 @@ test fn index_slice_traps_and_soa_columns() {
     let p_soa_ptr = lw.opnd(model.O_VALUE, 3);
     let p_padded_val = lw.opnd(model.O_VALUE, 4);
 
-    // 1. Const in-bounds index (arr[3], no panic.bounds) vs const OOB index (arr[4], panic.bounds + PJ_ELEM) via `finish_index_step` (`PH_INDEX`)
     lo.deref(&x, p_arr, ref_arr4);
     lo.frame3(lw_chain_st.OP_CHAIN, 0, 0, 0, 0);
     let cid = push_test_chain(&mut lo, u32t, true, 4);
@@ -1042,18 +1056,13 @@ test fn index_slice_traps_and_soa_columns() {
     let c4 = lo.int(4);
     lo.value(c4, ust);
     debug.assert(lo.finish_index_step(&x, top, cid) && lo.going(), "const OOB index traps and keeps PJ_ELEM");
-    let mut saw_idx_panic = false;
-    for ii in n_oob0..lo.f.b.i_op.len() {
-        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_idx_panic = true; }
-    }
-    debug.assert(saw_idx_panic, "arr[4] emits panic.bounds");
+    debug.assert(fold_fails(&mut lo, n_oob0, 4, 4), "arr[4] is check.bounds 4 4");
     debug.assert(lo.e_pn.as_slice()[0] == 1 && lo.pj_kind.as_slice()[lo.e_plo.as_slice()[0] as usize] == lw.PJ_ELEM, "PJ_ELEM appended");
     let pr = lo.e_plo.as_slice()[0] as usize;
     debug.assert(lo.pj_a.as_slice()[pr] == lw.PJ_CHECKED && lo.pj_b.as_slice()[pr] == NONE, "const OOB step is already checked");
     let n_chk0 = lo.f.b.i_op.len();
     debug.assert(lo.check_steps(&x, 0) && lo.f.b.i_op.len() == n_chk0, "const OOB step emits no dead check.bounds");
 
-    // 2. Const OOB slice [3..1] -> panic.bounds + sub_slice(0, 0)
     lo.s_chain.ch_aux.as_mut_slice()[cid] = 0;
     let k3 = lo.int(3);
     lo.s_chain.ch_a.as_mut_slice()[cid] = k3;
@@ -1062,12 +1071,8 @@ test fn index_slice_traps_and_soa_columns() {
     let n_sl0 = lo.f.b.i_op.len();
     let k1b = lo.int(1);
     lo.value(k1b, ust);
-    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inverted slice emits panic.bounds");
-    let mut saw_sl_panic = false;
-    for ii in n_sl0..lo.f.b.i_op.len() {
-        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_sl_panic = true; }
-    }
-    debug.assert(saw_sl_panic, "inverted [3..1] slice emits panic.bounds immediately");
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inverted slice traps");
+    debug.assert(fold_fails(&mut lo, n_sl0, 2, 1), "arr[3..1] is check.bounds 2 1");
 
     // 2b. Const inclusive slices: arr[1..=3] has length 3 without panic; arr[0..=4] and sl[0..=usize::MAX] trap.
     lo.pop_value();
@@ -1099,11 +1104,36 @@ test fn index_slice_traps_and_soa_columns() {
     lo.value(c4, ust);
     let n_inc_oob = lo.f.b.i_op.len();
     debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inclusive arr[0..=4] traps");
-    let mut saw_inc_oob_panic = false;
-    for ii in n_inc_oob..lo.f.b.i_op.len() {
-        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_inc_oob_panic = true; }
+    debug.assert(fold_fails(&mut lo, n_inc_oob, 4, 4), "arr[0..=4] is check.bounds 4 4");
+
+    let max: u64 = 0xffff_ffff_ffff_ffff;
+    let past = [
+        (0u32, 0u64, 6u64, 5u64, 4u64),
+        (0u32, 0u64, max, max - 1, 4u64),
+        (0u32, 7u64, 6u64, 5u64, 4u64),
+        (0u32, 4u64, 3u64, 3u64, 3u64),
+        (0u32, max, 0u64, max - 1, 0u64),
+        (1u32, 3u64, 1u64, 2u64, 2u64),
+        (1u32, 0u64, max, max, 4u64),
+        (2u32, 5u64, 0u64, 4u64, 4u64),
+        (2u32, max, 0u64, max - 1, 4u64),
+    ];
+    for r in 0..past.len() {
+        let (form, a, b, i, n) = past[r];
+        lo.pop_value();
+        lo.deref(&x, p_arr, ref_arr4);
+        lo.s_chain.ch_aux.as_mut_slice()[cid] = form;
+        let ka = lo.int(a);
+        lo.s_chain.ch_a.as_mut_slice()[cid] = ka;
+        if form != 2 {
+            let kb = lo.int(b);
+            lo.value(kb, ust);
+        }
+        let start = lo.f.b.i_op.len();
+        debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), f"constant range {r} past the array lowers");
+        debug.assert(fold_fails(&mut lo, start, i, n), f"constant range {r} past the array is check.bounds {i} {n}");
     }
-    debug.assert(saw_inc_oob_panic, "arr[0..=4] emits panic.bounds");
+    lo.s_chain.ch_aux.as_mut_slice()[cid] = 1;
 
     lo.pop_value();
     lo.deref(&x, p_sl, ref_slice);
@@ -1113,11 +1143,17 @@ test fn index_slice_traps_and_soa_columns() {
     lo.value(umax, ust);
     let n_inc_max = lo.f.b.i_op.len();
     debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inclusive sl[0..=usize::MAX] traps");
-    let mut saw_inc_max_panic = false;
-    for ii in n_inc_max..lo.f.b.i_op.len() {
-        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_inc_max_panic = true; }
-    }
-    debug.assert(saw_inc_max_panic, "sl[0..=usize::MAX] emits panic.bounds on +1 overflow");
+    debug.assert(fold_fails(&mut lo, n_inc_max, max, max), "sl[0..=usize::MAX] is check.bounds MAX MAX, before the length is read");
+
+    lo.pop_value();
+    lo.deref(&x, p_sl, ref_slice);
+    lo.s_chain.ch_aux.as_mut_slice()[cid] = 0;
+    let k9 = lo.int(9);
+    lo.s_chain.ch_a.as_mut_slice()[cid] = k9;
+    lo.value(c4, ust);
+    let n_sl_inv = lo.f.b.i_op.len();
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inverted sl[9..4] traps");
+    debug.assert(fold_fails(&mut lo, n_sl_inv, 8, 4), "sl[9..4] is check.bounds 8 4, before the length is read");
 
     // 3. Dynamic slice [dyn_i..=dyn_i] -> runtime trap_if `ge` + `add` + `sub.wrap` + `slice.make`
     lo.pop_value();

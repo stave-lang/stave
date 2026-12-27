@@ -759,6 +759,50 @@ impl Cx {
         if half >= goals.n { return Result.Err(witness.RJ_GOAL); }
         return self.proves_not(m, w, ws, sum_of, if half == 0 then goals.g0 else goals.g1, w.rf_elo.as_slice()[k], w.rf_en.as_slice()[k], blk, inst, witness.RJ_OPERAND);
     }
+    fn less_const(&self, m: &model.Module, opnd: usize) -> (usize, W128) {
+        let (is_v, v) = self.opnd_val(m, opnd);
+        let d = if is_v && self.top_of(m, v).0 then self.def_inst.as_slice()[v as usize] else NONE;
+        let (has, op) = if d != NONE then self.op_of(m, d) else (false, 0u16);
+        let (ol, oh) = if has && op == ops.IR_T_SUB_DOT_SAT then self.args_span(m, d) else (0usize, 0usize);
+        let (ok, c) = if oh - ol == 2 then self.konst(m, self.clo, self.nc, ol + 1) else (false, WZERO);
+        return if ok && !w_neg_bit(c) then (ol, c) else (opnd, WZERO);
+    }
+    fn array_n(&self, m: &model.Module, opnd: usize) -> Result<W128, u8> {
+        let (is_v, v) = self.opnd_val(m, opnd);
+        let t = if is_v && (v as usize) < self.nv then m.val_ty.as_slice()[self.vlo + v as usize] else NONE;
+        if (t as usize) >= m.types.len() || m.types.tag_of(t) != types.TK_ARRAY { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let xs = m.types.x(t);
+        return if xs.len() < 3 then Result.Err(witness.RJ_OPERAND) else Result.Ok(W128.{ hi: 0, lo: ((xs[1] as u64) << 32) | (xs[2] as u64) });
+    }
+    fn trap_goal(&self, m: &model.Module, q: u32) -> Result<(u32, u32, Goal), u8> {
+        let bk = if (q as usize) < self.ni then self.block_of.as_slice()[q as usize] else NONE;
+        if bk == NONE || !self.encloses(bk as usize, bk as usize) { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let (_, op) = self.op_of(m, q);
+        let (ol, oh) = self.args_span(m, q);
+        if op == ops.IR_T_CHECK_DOT_BOUNDS && oh - ol == 2 {
+            let (n, c) = self.less_const(m, ol + 1);
+            return Result.Ok((bk, q, le_goal(self.u_op(m, n)?, self.u_op(m, ol)?, w_neg_raw(c))?));
+        }
+        if (op == ops.IR_T_KW_GET && oh - ol == 2) || (op == ops.IR_T_KW_SET && oh - ol == 3) {
+            let n = self.array_n(m, ol)?;
+            return Result.Ok((bk, q, le_goal(ValOff.{ n: NZERO, k: n }, self.u_op(m, ol + 1)?, WZERO)?));
+        }
+        let b = self.blo + bk as usize;
+        if op != ops.IR_T_PANIC_DOT_BOUNDS || m.blk_ins_n.as_slice()[b] != 1 || m.blk_tkind.as_slice()[b] != model.TM_UNREACHABLE || self.in_count.as_slice()[bk as usize] != 1 || !self.in_then.as_slice()[bk as usize] { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let p = self.in_from.as_slice()[bk as usize];
+        let top = m.blk_topnd.as_slice()[self.blo + p as usize];
+        if top == NONE { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let (rel, ox, oy) = self.compare(m, top as usize, true)?;
+        if rel > 3 { return Result.Err(witness.RJ_GOAL); }
+        let (x, y, _) = self.pair(m, ox, oy)?;
+        return Result.Ok((p, END, le_goal(if (rel & 1) == 0 then x else y, if (rel & 1) == 0 then y else x, if rel == 0 || rel == 3 then WONE else WZERO)?));
+    }
+    fn check_trap(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], q: u32, elo: u32, en: u32, prev: u32) -> Result<(), u8> {
+        if prev != NONE && prev >= q { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        for j in 0..w.rm_inst.len() { if w.rm_inst.as_slice()[j] == q { return Result.Err(witness.RJ_NOT_A_CHECK); } }
+        let (blk, inst, g) = self.trap_goal(m, q)?;
+        return self.proves(m, w, ws, sum_of, g, elo, en, blk, inst, 0);
+    }
 
     fn sum_term(&self, m: &model.Module, is_call: bool, targ: usize, ol: usize, oh: usize, res: u32, tk: u8, ti: u32) -> Result<ValOff, u8> {
         let err = if is_call then witness.RJ_CALL else witness.RJ_SUMMARY;
@@ -1080,4 +1124,34 @@ pub fn check_module(m: &model.Module, ws: &[witness.FnWitness]) -> Result<vec.Ve
         }
     }
     return if bad.func.len() == 0 then Result.Ok(ok) else Result.Err(bad);
+}
+pub fn check_traps(m: &model.Module, ws: &[witness.FnWitness], rows: &witness.Traps) -> Result<(), Rejected> {
+    let n = rows.func.len();
+    if !eq_lens(n, &[rows.inst.len(), rows.elo.len(), rows.en.len()]) { return Result.Err(one_rejected(NONE, NONE, NONE, witness.RJ_SUMMARY)); }
+    let mut sum_of = col.filled(m.fns(), NONE);
+    for k in 0..ws.len() {
+        let f = ws[k].func;
+        if !witness_tables_ok(&ws[k]) { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_SUMMARY)); }
+        if (f as usize) >= sum_of.len() || sum_of.as_slice()[f as usize] != NONE { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_REPEATED)); }
+        sum_of.as_mut_slice()[f as usize] = k as% u32;
+    }
+    let mut k: usize = 0;
+    let mut last = NONE;
+    while k < n {
+        let f = rows.func.as_slice()[k];
+        let at = if (f as usize) < sum_of.len() && (last == NONE || last < f) then sum_of.as_slice()[f as usize] else NONE;
+        if at == NONE { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_REPEATED)); }
+        let w = &ws[at as usize];
+        let mut cx = new_cx(m, w)?;
+        let mut prev = NONE;
+        while k < n && rows.func.as_slice()[k] == f {
+            let q = rows.inst.as_slice()[k];
+            let r = cx.check_trap(m, w, ws, sum_of.as_slice(), q, rows.elo.as_slice()[k], rows.en.as_slice()[k], prev);
+            cx.rej_in(f, q, r)?;
+            prev = q;
+            k = k + 1;
+        }
+        last = f;
+    }
+    return Result.Ok(());
 }

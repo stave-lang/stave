@@ -1,0 +1,185 @@
+import bfacts;
+import bounds_reason;
+import bsummary;
+import bytes;
+import generated.ir_text_terminals as ops;
+import known;
+import load;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\ntype t0 int u 8\ntype t1 int u size\ntype t2 bool\ntype t3 slice t0\ntype t4 ref t3\ntype t5 ref t0\nfn @0 app.f(t4, t1, t4, t0) {\nb0(%0: t4, %1: t1, %2: t4, %3: t0):\n";
+
+fn asked(lines: &[&str]) -> bounds_reason.Reason {
+    let mut body = vec.Vec::<u8>.new();
+    for k in 0..lines.len() {
+        bytes.push_str(&mut body, lines[k]);
+        body.push(10);
+    }
+    return asked_of(body.as_slice());
+}
+
+fn asked_of(body: &[u8]) -> bounds_reason.Reason {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    src.extend_from_slice(body);
+    bytes.push_str(&mut src, "}\n");
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    let m = &ld.m;
+    let ids = known.panic_ids(&known.Table.new());
+    let cl = bsummary.claims_from_module(m, ids.req_fail, ids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
+    bo.set(m, 0);
+    let fg = bfacts.facts(m, &bo.bm, &bo.g, &cl, &mut ca).into_graph();
+    let mut last = idx.NONE;
+    for q in 0..bo.bm.ni {
+        if m.ins_op[bo.bm.inst_row[q] as usize] == ops.IR_T_CHECK_DOT_BOUNDS { last = q as% u32; }
+    }
+    return bounds_reason.reason(m, &bo.bm, &bo.g, &fg, last);
+}
+
+fn is(lines: &[&str], why: u8, slack: u64) {
+    let r = asked(lines);
+    let got = r.why;
+    let s = r.slack;
+    debug.assert(got == why && s == slack, f"why {got}, slack {s}".as_str());
+}
+
+test fn an_index_without_a_test_has_no_fact() {
+    is(&["  %4 = slice.len t1 %0", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NO_FACT, 0);
+    is(&["  %4 = cast t1 %3", "  %5 = slice.len t1 %0", "  check.bounds () %4 %5", "  ret"], bounds_reason.WHY_NO_FACT, 0);
+}
+
+test fn an_index_made_by_another_op_names_it() {
+    let r = asked(&["  %4 = mul.wrap t1 %1 7", "  %5 = add t1 %4 1", "  %6 = slice.len t1 %0", "  check.bounds () %5 %6", "  ret"]);
+    debug.assert(r.why == bounds_reason.WHY_OPERAND && r.op == ops.IR_T_MUL_DOT_WRAP as u32, "the product under the constant step");
+}
+
+test fn a_weak_test_says_how_far_it_is() {
+    is(&["  %4 = slice.len t1 %0", "  %5 = le t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  check.bounds () %1 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_WEAK, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = lt t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  %6 = add t1 %1 3", "  check.bounds () %6 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_WEAK, 2);
+    is(&["  %4 = and t1 %1 7", "  check.bounds () %4 5", "  ret"], bounds_reason.WHY_WEAK, 2);
+}
+
+test fn a_vector_check_is_asked_against_the_whole_length() {
+    is(&["  %4 = slice.len t1 %0", "  %5 = lt t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  %6 = sub.sat t1 %4 7", "  check.bounds () %1 %6", "  ret", "b2():", "  ret"], bounds_reason.WHY_WEAK, 6);
+}
+
+test fn a_bound_of_another_length_is_no_chain() {
+    is(&["  %4 = slice.len t1 %0", "  %5 = slice.len t1 %2", "  %6 = lt t2 %1 %5", "  cbr %6 b1() b2()", "b1():", "  check.bounds () %1 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+    is(&["  %4 = slice.len t1 %0", "  check.bounds () 2 %4", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = slice.len t1 %2", "  check.bounds () %5 %4", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+    is(&["  %4 = and t1 %1 63", "  %5 = slice.len t1 %0", "  check.bounds () %4 %5", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+}
+
+test fn a_test_on_another_path_is_no_fact() {
+    is(&["  %4 = slice.len t1 %0", "  %5 = lt t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  br b2()", "b2():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NO_FACT, 0);
+}
+
+test fn a_long_chain_of_constants_is_not_followed() {
+    is(&["  %4 = add t1 %1 1", "  %5 = add t1 %4 1", "  %6 = add t1 %5 1", "  %7 = add t1 %6 1", "  %8 = add t1 %7 1", "  %9 = add t1 %8 1", "  %10 = add t1 %9 1", "  %11 = add t1 %10 1", "  %12 = slice.len t1 %0", "  check.bounds () %11 %12", "  ret"], bounds_reason.WHY_OVERFLOW, 0);
+    is(&["  %4 = add t1 %1 18446744073709551615", "  %5 = add t1 %4 2", "  %6 = slice.len t1 %0", "  check.bounds () %5 %6", "  ret"], bounds_reason.WHY_OVERFLOW, 0);
+}
+
+fn many(n: usize) -> bounds_reason.Reason {
+    let mut lines = vec.Vec::<u8>.new();
+    bytes.push_str(&mut lines, "  %4 = slice.len t1 %0\n  br b1()\n");
+    for k in 0..n {
+        let b = 2 * k + 1;
+        let v = 5 + 2 * k;
+        let w = v + 1;
+        let on = b + 2;
+        let off = b + 1;
+        let c = 100 + k;
+        let s = f"b{b}():\n  %{v} = add.wrap t1 0 {c}\n  %{w} = ge t2 %1 %{v}\n  cbr %{w} b{off}() b{on}()\nb{off}():\n  ret\n";
+        bytes.push_str(&mut lines, s.as_str());
+    }
+    let b = 2 * n + 1;
+    let s = f"b{b}():\n  check.bounds () %1 %4\n  ret\n";
+    bytes.push_str(&mut lines, s.as_str());
+    return asked_of(lines.as_slice());
+}
+
+test fn a_search_that_ran_out_of_steps_says_so() {
+    debug.assert(many(8).why == bounds_reason.WHY_NO_CHAIN, "8 tests against other values");
+    debug.assert(many(80).why == bounds_reason.WHY_STEPS, "80 of them");
+}
+
+test fn conditions_that_contradict_each_other_are_no_step_limit() {
+    is(&["  %4 = add t1 %1 1", "  %5 = le t2 %4 %1", "  cbr %5 b1() b2()", "b1():", "  %6 = slice.len t1 %0", "  %7 = add t1 %1 3", "  check.bounds () %7 %6", "  ret", "b2():", "  ret"], bounds_reason.WHY_UNREACHED, 0);
+    is(&["  %4 = lt t2 %1 100", "  cbr %4 b1() b2()", "b1():", "  %5 = gt t2 %1 200", "  cbr %5 b3() b2()", "b3():", "  %6 = slice.len t1 %0", "  check.bounds () %1 %6", "  ret", "b2():", "  ret"], bounds_reason.WHY_UNREACHED, 0);
+}
+
+test fn a_proved_check_is_not_explained() {
+    is(&["  %4 = slice.len t1 %0", "  %5 = lt t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  check.bounds () %1 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_PROVED, 0);
+    is(&["  check.bounds () 3 5", "  ret"], bounds_reason.WHY_PROVED, 0);
+}
+
+test fn an_index_that_is_never_in_bounds_always_fails() {
+    is(&["  %4 = slice.len t1 %0", "  check.bounds () %4 %4", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = add t1 %4 2", "  check.bounds () %5 %4", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  check.bounds () 5 5", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  check.bounds () 9 5", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = ge t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  check.bounds () %1 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = gt t2 %1 %4", "  cbr %5 b1() b2()", "b1():", "  %6 = sub.sat t1 %4 7", "  check.bounds () %1 %6", "  ret", "b2():", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+    is(&["  %4 = slice.len t1 %0", "  %5 = le t2 %4 4", "  cbr %5 b1() b2()", "b1():", "  check.bounds () 4 %4", "  ret", "b2():", "  ret"], bounds_reason.WHY_ALWAYS, 0);
+}
+
+test fn a_type_alone_is_told_apart_from_a_test_or_a_mask() {
+    is(&["  %4 = cast t1 %3", "  check.bounds () %4 200", "  ret"], bounds_reason.WHY_TYPE_RANGE, 55);
+    is(&["  %4 = and t0 %3 7", "  %5 = cast t1 %4", "  check.bounds () %5 5", "  ret"], bounds_reason.WHY_WEAK, 2);
+    is(&["  %4 = le t2 %3 200", "  cbr %4 b1() b2()", "b1():", "  %5 = cast t1 %3", "  check.bounds () %5 200", "  ret", "b2():", "  ret"], bounds_reason.WHY_WEAK, 0);
+    is(&["  %4 = cast t1 %3", "  check.bounds () 1 %4", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+}
+
+const AT_MOST_LEN: &str = "  %4 = slice.len t1 %0\n  %5 = le t2 %1 %4\n  cbr %5 b1() b2()\nb2():\n  ret\nb1():\n";
+
+fn is_after(head: &str, rest: &[&str], why: u8, slack: u64) {
+    let mut body = vec.Vec::<u8>.new();
+    bytes.push_str(&mut body, head);
+    for k in 0..rest.len() {
+        bytes.push_str(&mut body, rest[k]);
+        body.push(10);
+    }
+    let r = asked_of(body.as_slice());
+    let got = r.why;
+    let s = r.slack;
+    debug.assert(got == why && s == slack, f"why {got}, slack {s}".as_str());
+}
+
+test fn a_test_for_the_length_itself_makes_the_index_right() {
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %1 %4", "  cbr %6 b2() b3()", "b3():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = ne t2 %4 %1", "  cbr %6 b3() b2()", "b3():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %1 %4", "  %7 = not t2 %6", "  cbr %7 b3() b2()", "b3():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = add t1 %1 1", "  %7 = add t1 %4 1", "  %8 = eq t2 %6 %7", "  cbr %8 b2() b3()", "b3():", "  %9 = slice.len t1 %0", "  check.bounds () %1 %9", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+}
+
+test fn a_test_for_another_value_does_not() {
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %1 %4", "  cbr %6 b3() b2()", "b3():", "  check.bounds () %1 5", "  ret"], bounds_reason.WHY_NO_CHAIN, 0);
+    is_after(AT_MOST_LEN, &["  %6 = add t1 %1 1", "  %7 = eq t2 %6 %4", "  cbr %7 b2() b3()", "b3():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_WEAK, 0);
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %1 %4", "  cbr %6 b3() b4()", "b3():", "  br b4()", "b4():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_WEAK, 0);
+    let one_more = "  %4 = slice.len t1 %0\n  %5 = add t1 %4 1\n  %6 = le t2 %1 %5\n  cbr %6 b1() b2()\nb2():\n  ret\nb1():\n";
+    is_after(one_more, &["  %7 = eq t2 %1 %4", "  cbr %7 b2() b3()", "b3():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_WEAK, 1);
+}
+
+test fn a_test_for_the_length_is_seen_through_or_and_and() {
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %3 1", "  cbr %6 b4(1) b3()", "b3():", "  %7 = eq t2 %1 %4", "  br b4(%7)", "b4(%8: t2):", "  cbr %8 b2() b5()", "b5():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %1 %4", "  cbr %6 b4(1) b3()", "b3():", "  %7 = eq t2 %3 1", "  br b4(%7)", "b4(%8: t2):", "  cbr %8 b2() b5()", "b5():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %3 1", "  cbr %6 b3() b4(0)", "b3():", "  %7 = ne t2 %1 %4", "  br b4(%7)", "b4(%8: t2):", "  cbr %8 b5() b2()", "b5():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_NOT_EQUAL, 0);
+    is_after(AT_MOST_LEN, &["  %6 = eq t2 %3 1", "  cbr %6 b3() b4(0)", "b3():", "  %7 = eq t2 %1 %4", "  br b4(%7)", "b4(%8: t2):", "  cbr %8 b2() b5()", "b5():", "  check.bounds () %1 %4", "  ret"], bounds_reason.WHY_WEAK, 0);
+}
+
+test fn a_test_of_the_turn_before_says_nothing_of_this_one() {
+    is(&[
+        "  %4 = slice.len t1 %0", "  br b1(%1, 0)",
+        "b1(%5: t1, %6: t2):", "  %7 = le t2 %5 %4", "  cbr %7 b2() b6()",
+        "b2():", "  cbr %6 b3() b4()",
+        "b3():", "  check.bounds () %5 %4", "  br b4()",
+        "b4():", "  %8 = eq t2 %5 %4", "  cbr %8 b6() b5()",
+        "b5():", "  %9 = add t1 %5 1", "  br b1(%9, 1)",
+        "b6():", "  ret",
+    ], bounds_reason.WHY_WEAK, 0);
+}

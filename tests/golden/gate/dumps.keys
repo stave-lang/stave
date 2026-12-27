@@ -305,6 +305,7 @@ conformance/dispatch/run_scalar_fma.stv: ast borrow flow items kinds lir mir nam
 conformance/dispatch/run_test_fn_dispatch.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/dispatch/run_unsafe_dispatch.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/dispatch/run_vector_arms.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/driver/bounds_report.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/driver/lib_linux_io: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/driver/loops_forms.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/driver/loops_verdicts.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -318,6 +319,7 @@ conformance/driver/neg_lib_no_export: ast borrow flow items kinds lir mir names 
 conformance/driver/neg_lib_process: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/driver/neg_lib_stderr: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/driver/neg_lib_threads: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/driver/trap_report.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/dumps/_lib/runtime/empty.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/dumps/_lib/std/core.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/dumps/_lib/std/io.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -523,6 +525,8 @@ conformance/effects/rec_unmarked.stv: ast borrow flow items kinds mir names sigs
 conformance/effects/recursive_neg.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/effects/recursive_ok.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/effects/report: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/effects/requires_folded_index.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/effects/requires_folded_index_neg.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/effects/select_fn_items.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/effects/trap_neg.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/effects/trap_ok.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -622,6 +626,7 @@ conformance/run/bounds_discard_struct.stv: ast borrow flow items kinds lir mir n
 conformance/run/bounds_discard_unit_match.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/bounds_discard_vec.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/bounds_empty.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/bounds_equal_index.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/bounds_kept.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/bounds_len_elem.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/bounds_len_elem_const.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -684,6 +689,7 @@ conformance/run/const_convert_values.stv: ast borrow flow items kinds lir mir na
 conformance/run/const_drop_fix.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/const_if_dead_rest.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/const_image_value.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/const_index_right.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/const_pending_literals.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/const_recv_drop.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/const_rodata_table.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -1057,6 +1063,10 @@ conformance/run/test_fn_replay: ast borrow flow items kinds lir mir names sigs s
 conformance/run/test_fn_struct_fail: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/test_fn_structs: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/trap_mid_statement_dyn.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/trap_mid_statement_fold_index.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/trap_mid_statement_fold_release.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/trap_mid_statement_fold_slice.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/run/trap_mid_statement_fold_try.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/trap_mid_statement_index.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/trap_mid_statement_release.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/run/trap_mid_statement_slice.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
@@ -1489,12 +1499,18 @@ conformance/types/const_args_in_bounds.stv: ast borrow flow items kinds lir mir 
 conformance/types/const_chain_types.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_cycle_type.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_expr_forms.stv: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/types/const_index.stv: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/types/const_index_init.stv: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/types/const_index_own_error.stv: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/types/const_index_path: ast borrow flow items kinds mir names sigs strings tokens types
+conformance/types/const_index_range.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_neg_e0413_drop.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_neg_e0413_drop_lock_decoy.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_neg_e0413_drop_reads.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_nesting_depth.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_patterns: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_run_accepted.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
+conformance/types/const_shift_path.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/const_struct_through_pointer.stv: ast borrow flow items kinds lir mir names sigs strings tokens types
 conformance/types/consts.stv: ast borrow flow items kinds mir names sigs strings tokens types
 conformance/types/contract_mut_result_wide.stv: ast borrow flow items kinds mir names sigs strings tokens types

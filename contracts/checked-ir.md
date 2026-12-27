@@ -278,6 +278,8 @@ equals `m`, and `print(read(t))` equals `t` for every printed `t`.
 - The bounds audit calls two operands the same when they are the same value or the same pool
   entry; with this pool that is the same constant. A pool with one entry per operand would make
   the guard `check.bounds () 0 %n` and the access `addr.elem t %s 0` use different constants.
+  An index made twice (two `slice.len` of one slice) is two values: a dominating `check.bounds`
+  guards an access when both indices are the same value plus the same constant after folding.
 - The text has no pool and no intrinsic table: a reader builds both from the operands and the
   `intrinsic.<name>` ops it reads, so a loaded module is canonical in both. The table holds the
   names the bodies use, not the names only removed code used.
@@ -703,9 +705,9 @@ the **Slots** rule still holds.
   with no instruction between (the `get`s check the same indices in the same order at the same
   sites); a constant index below the length of an array SSA value or rvalue (even if the rvalue is
   later spilled to a `slot` for `&`) has no check. A constant
-  index ≥ a constant array length is `panic.bounds ()` + `unreachable` (the trap is kept;
-  sub-slices fold the same way; the code after it is lowered into a block nothing reaches,
-  which the post-pass deletes).
+  index ≥ a constant array length is `check.bounds i n` on the two constants + `unreachable`
+  (an unconditional trap; sub-slices fold the same way; the code after it is lowered into a
+  block nothing reaches, which the post-pass deletes).
   One pass after lowering removes the checks that have a proof (constant index < length, a
   dominating check on the same index and length, a dominating `lt i n` branch,
   and `LenEq`/`Offset`: `i + k < n` derived from dominating int compares (signed values read
@@ -747,8 +749,10 @@ the **Slots** rule still holds.
   `slice.make (addr.elem p a) (sub.wrap b a)`. `xs[a..=b]` tests `ge b n` first and uses
   `e = add b 1` for `b`. `xs[a..]` uses `n` for `b` and has no `gt b n` test. A constant `a` makes
   the length `e - a` a constant, `e` itself (`a = 0`), or a trapping `sub`, and `b` made by `add` or
-  `add.wrap` of `a` and a constant K makes it K, so bounds facts see it. No test between two constants is emitted; a range
-  out of a constant length is `panic.bounds ()` + `unreachable`. That `addr.elem` feeds only the
+  `add.wrap` of `a` and a constant K makes it K, so bounds facts see it. A test between two constants
+  that holds is not emitted; one that fails is `check.bounds i n` on two constants with `i >= n`,
+  then `unreachable`: `e - 1` and the length for an end past a constant length, `a - 1` and `e`
+  for a start past the end, `MAX MAX` for `..=MAX` of a slice. That `addr.elem` feeds only the
   `slice.make` and may be one past the end (`a = n`); the audit accepts it with `a <= n` proven
   from the two tests (`SliceStart`).
 - **Chunk loops** (`for v: TxN in s`): `s` becomes a slice (an array: `addr.elem p 0` +

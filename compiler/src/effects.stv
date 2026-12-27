@@ -698,12 +698,10 @@ fn read_own(q: &OwnSrc, i: usize, ranges: &mut cg_whole.BodyRanges, own: &mut Ow
     return false;
 }
 
-fn spread(cg: &callgraph.Graph, ce: &cg_ext.CgExt, scc: &cg_scc.SccDag, local: &[u8], boundary: &[bool], entry: &[u8], proved: &[u64]) -> vec.Vec<u8> {
+pub fn spread(cg: &callgraph.Graph, deny: &[u8], calls: &[bool], scc: &cg_scc.SccDag, local: &[u8], boundary: &[bool], entry: &[u8], proved: &[u64]) -> vec.Vec<u8> {
     let nn = cg.nodes();
     let lo = cg.lo.as_slice();
     let to = cg.to.as_slice();
-    let deny = ce.e_deny.as_slice();
-    let calls = ce.e_calls.as_slice();
     let of = scc.scc_of.as_slice();
     let mut sets = vec.Vec::<u8>.with_capacity(scc.scc_count());
     for s in 0..scc.scc_count() {
@@ -764,7 +762,7 @@ pub fn solve_with(cg: &callgraph.Graph, ce: &cg_ext.CgExt, callers: &cg_flow.Cal
         }
     }
 
-    let set_v = spread(cg, ce, scc, local.as_slice(), boundary.as_slice(), entry.as_slice(), ir.proved.as_slice());
+    let set_v = spread(cg, ce.e_deny.as_slice(), ce.e_calls.as_slice(), scc, local.as_slice(), boundary.as_slice(), entry.as_slice(), ir.proved.as_slice());
     let mut proved_cp = vec.Vec::<u64>.with_capacity(ir.proved.len());
     proved_cp.extend_from_slice(ir.proved.as_slice());
 

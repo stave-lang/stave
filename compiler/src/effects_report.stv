@@ -124,6 +124,53 @@ pub fn render_for(
     return render_in(cg, sets, sg, ds, fl, md, nm, lx, set, t, ft, target < 3, target, true, json);
 }
 
+pub fn fn_groups(cg: &callgraph.Graph, ds: &decls.Decls, sets: &effects.EffectSets, cl_idx: &[u32]) -> (vec.Vec<u32>, vec.Vec<u8>, vec.Vec<u32>) {
+    let nn = cg.nodes();
+    let dev = callgraph.device_only(cg, ds);
+    // One group per fn instance, and per closure of one: the first used node is the row's node.
+    let mut group_of = umap.Map.new();
+    let mut first = vec.Vec::<u32>.new();
+    let mut union = vec.Vec::<u8>.new();
+    let mut group = col.filled(nn, NONE);
+    for i in 0..nn {
+        if dev.as_slice()[i] { continue; }
+        let k = cg.kind.as_slice()[i];
+        let mut holder = NONE;
+        let mut which = NONE;
+        if k == callgraph.NK_FN {
+            holder = i as% u32;
+        } else if k == callgraph.NK_CLOSURE {
+            let p = cg.up.as_slice()[i];
+            if (p as usize) < nn && cg.kind.as_slice()[p as usize] == callgraph.NK_FN {
+                holder = p;
+                which = cl_idx[i];
+            }
+        }
+        if holder == NONE || !sets.used.as_slice()[i] { continue; }
+        let c = cg_flow.lookup_fn_node(cg, cg.decl.as_slice()[holder as usize], cg.args(holder));
+        let canon = if c != NONE && (c as usize) < nn then c else holder;
+        let key = ((canon as u64) << 32) | (which as u64);
+        let g = group_of.get(key);
+        if g == NONE {
+            group[i] = first.len() as% u32;
+            let _ = group_of.insert(key, first.len() as% u32);
+            first.push(i as% u32);
+            union.push(sets.set.as_slice()[i]);
+        } else {
+            group[i] = g;
+            let u = union.as_mut_slice();
+            u[g as usize] = u[g as usize] | sets.set.as_slice()[i];
+        }
+    }
+    return (first, union, group);
+}
+
+pub fn no_body_here(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, in_edges: &[u32], f: u32, target: u32) -> bool {
+    let hd = cg.decl.as_slice()[f as usize] as usize;
+    let bodiless = !sigs.built_on_target(sg.feats.as_slice()[hd], target) || (ds.flags.as_slice()[hd] & decls.F_EXTERN_IMPORT) != 0;
+    return bodiless && in_edges[f as usize + 1] == in_edges[f as usize] && !cg.entry.as_slice()[f as usize];
+}
+
 fn render_in(
     cg: &callgraph.Graph,
     sets: &effects.EffectSets,
@@ -141,42 +188,9 @@ fn render_in(
     has_target: bool,
     json: bool,
 ) -> vec.Vec<u8> {
-    let nn = cg.nodes();
-    let dev = callgraph.device_only(cg, ds);
     let cl_idx = effects.cl_index_table(cg);
-    let (ilo, _) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
-    // One group per fn instance, and per closure of one: the first used node is the row's node.
-    let mut group_of = umap.Map.new();
-    let mut first = vec.Vec::<u32>.new();
-    let mut union = vec.Vec::<u8>.new();
-    for i in 0..nn {
-        if dev.as_slice()[i] { continue; }
-        let k = cg.kind.as_slice()[i];
-        let mut holder = NONE;
-        let mut which = NONE;
-        if k == callgraph.NK_FN {
-            holder = i as% u32;
-        } else if k == callgraph.NK_CLOSURE {
-            let p = cg.up.as_slice()[i];
-            if (p as usize) < nn && cg.kind.as_slice()[p as usize] == callgraph.NK_FN {
-                holder = p;
-                which = cl_idx.as_slice()[i];
-            }
-        }
-        if holder == NONE || !sets.used.as_slice()[i] { continue; }
-        let c = cg_flow.lookup_fn_node(cg, cg.decl.as_slice()[holder as usize], cg.args(holder));
-        let canon = if c != NONE && (c as usize) < nn then c else holder;
-        let key = ((canon as u64) << 32) | (which as u64);
-        let g = group_of.get(key);
-        if g == NONE {
-            let _ = group_of.insert(key, first.len() as% u32);
-            first.push(i as% u32);
-            union.push(sets.set.as_slice()[i]);
-        } else {
-            let u = union.as_mut_slice();
-            u[g as usize] = u[g as usize] | sets.set.as_slice()[i];
-        }
-    }
+    let (ilo, _) = callgraph.transpose(cg.nodes(), cg.lo.as_slice(), cg.to.as_slice());
+    let (first, union, _) = fn_groups(cg, ds, sets, cl_idx.as_slice());
     // Rows: the groups of the program's own packages.
     let mut node = vec.Vec::<u32>.new();
     let mut eff = vec.Vec::<u8>.new();

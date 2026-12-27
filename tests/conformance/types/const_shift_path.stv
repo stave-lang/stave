@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+const K: u32 = 32;
+static S: u32 = 40;
+const TOP: u32 = 31;
+
+struct P {
+    pub v: [u32; 2],
+}
+
+fn paths(x: u32, a: &mut [u32; 2], p: &mut P, i: usize) -> u32 {
+    let mut m = x << K; //~ ERROR E0205
+    m >>= S; //~ ERROR E0205
+    a[i] <<= K; //~ ERROR E0205
+    a[0] >>= S; //~ ERROR E0205
+    p.v[i] <<= K; //~ ERROR E0205
+    a[i] = p.v[1] >> S; //~ ERROR E0205
+    let n = (x + a[1]) << K; //~ ERROR E0205
+    let q = (x << TOP) + a[(x >> K) as usize]; //~ ERROR E0205
+    a[i] <<= TOP;
+    p.v[0] >>= TOP;
+    return m + n + q;
+}
+
+fn main() -> i32 {
+    return 0;
+}

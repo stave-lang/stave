@@ -1,0 +1,43 @@
+//~ CHECK-ONLY
+const T: [u8; 3] = [1, 2, 3];
+const U: [u32; 3] = [1, 2, 3];
+static SI: usize = 3;
+static S40: u32 = 40;
+static S70: usize = 70;
+static mut MI: usize = 9; //~ ERROR E0809
+static mut M40: u32 = 40; //~ ERROR E0809
+
+const A: u8 = T[SI]; //~ ERROR E0904
+static B: u8 = T[SI]; //~ ERROR E0904
+const C: u8 = if false then T[SI] else 1; //~ ERROR E0904
+const D: u32 = 1u32 << S40; //~ ERROR E0904
+const E: usize = T[0..9].len(); //~ ERROR E0225
+const F: usize = T[3..1].len(); //~ ERROR E0225
+
+fn count() {
+    let x = [0u8; T[SI] as usize]; //~ ERROR E0904
+    let y = [0u8; 1usize << S70]; //~ ERROR E0904
+}
+
+fn divisor() {
+    let v = u32x4.splat(3);
+    let a = v.div_const(U[SI]); //~ ERROR E0607
+    let b = v.div_const(1u32 << S40); //~ ERROR E0607
+}
+
+fn changed(a: [u8; 4], s: &[u8], x: u32) -> usize {
+    let i = unsafe("no other thread") a[MI];
+    let j = unsafe("no other thread") a[0..MI].len();
+    let k = unsafe("no other thread") s[MI..1].len();
+    let m = unsafe("no other thread") (x << M40);
+    return j + k;
+}
+
+fn not_a_const_expr(a: [u8; 3], x: u32) -> u8 {
+    let y = x << S40; //~ ERROR E0205
+    return a[SI]; //~ ERROR E0225
+}
+
+fn main() -> i32 {
+    return 0;
+}
