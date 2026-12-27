@@ -17,7 +17,7 @@ import std.idx;
 import std.mem;
 import std.vec;
 
-pub const FIXED: u32 = 9;
+pub const FIXED: u32 = 13;
 
 pub const ROLE_STRINGS: u32 = 0;
 pub const ROLE_MAIN: u32 = 1;
@@ -28,6 +28,10 @@ pub const ROLE_PC_TABLE: u32 = 5;
 pub const ROLE_STACK_TABLE: u32 = 6;
 pub const ROLE_RESERVE_TABLE: u32 = 7;
 pub const ROLE_FMOD: u32 = 8;
+pub const ROLE_C_SLOTS: u32 = 9;
+pub const ROLE_DLOPEN: u32 = 10;
+pub const ROLE_DLSYM: u32 = 11;
+pub const ROLE_DLERROR: u32 = 12;
 
 pub struct Roles {
     pub release: bool,
@@ -47,6 +51,9 @@ pub struct Roles {
     pub stack_table_sym: u32,
     pub reserve_sym: u32,
     pub fmod_sym: u32,
+    pub c_slot_sym: u32,
+    pub c_slot_off: vec.Vec<i32>,
+    pub c_export_sym: vec.Vec<u32>,
     pub copy_raw_fn: u32,
     pub fill_raw_fn: u32,
     pub fn_sites: vec.Vec<u32>,
@@ -83,6 +90,10 @@ fn fixed_role_name(k: u32) -> &str {
     if k == ROLE_STACK_TABLE { return "stack_table"; }
     if k == ROLE_RESERVE_TABLE { return "reserve_table"; }
     if k == ROLE_FMOD { return "fmod"; }
+    if k == ROLE_C_SLOTS { return "c_slots"; }
+    if k == ROLE_DLOPEN { return "dlopen"; }
+    if k == ROLE_DLSYM { return "dlsym"; }
+    if k == ROLE_DLERROR { return "dlerror"; }
     return "";
 }
 
@@ -115,6 +126,9 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         stack_table_sym: base + ROLE_STACK_TABLE,
         reserve_sym: base + ROLE_RESERVE_TABLE,
         fmod_sym: base + ROLE_FMOD,
+        c_slot_sym: base + ROLE_C_SLOTS,
+        c_slot_off: vec.Vec::<i32>.with_capacity(nf),
+        c_export_sym: vec.Vec::<u32>.new(),
         copy_raw_fn: profile.NONE,
         fill_raw_fn: profile.NONE,
         fn_sites: vec.Vec::<u32>.with_capacity(nf),
@@ -124,9 +138,16 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         file_count: 0,
     };
 
+    let mut next_slot: i32 = 0;
     for f in 0..nf {
         let has_b = m.has_body(f);
         r.func_sym.push(if has_b then f as% u32 else profile.NONE);
+        if !has_b && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 && m.fn_lib.row(f).len() > 0 {
+            r.c_slot_off.push(next_slot);
+            next_slot = next_slot + 8;
+        } else {
+            r.c_slot_off.push(-1i32);
+        }
         let fk = m.fn_known.as_slice()[f];
         if has_b && r.trap_sym == profile.NONE && trap_k != profile.NONE && fk == trap_k {
             r.trap_sym = f as% u32;

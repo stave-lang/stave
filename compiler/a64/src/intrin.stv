@@ -109,6 +109,9 @@ enum Intr {
     FillBytes,
     StaticAddr,
     LinkDynamic,
+    DlOpen,
+    DlSym,
+    DlError,
     Ptx,
     Unknown,
 }
@@ -156,6 +159,9 @@ fn classify_intr(name: &[u8]) -> Intr {
     if name.eq(mem.str_bytes("fill_bytes")) { return Intr.FillBytes; }
     if name.eq(mem.str_bytes("static_addr")) { return Intr.StaticAddr; }
     if name.eq(mem.str_bytes("link_dynamic")) { return Intr.LinkDynamic; }
+    if name.eq(mem.str_bytes("dl_open")) { return Intr.DlOpen; }
+    if name.eq(mem.str_bytes("dl_sym")) { return Intr.DlSym; }
+    if name.eq(mem.str_bytes("dl_error")) { return Intr.DlError; }
     if name.eq(mem.str_bytes("atomic_load_u32")) { return Intr.Atomic.{ op: ATOMIC_LOAD, wide: false }; }
     if name.eq(mem.str_bytes("atomic_load_u64")) { return Intr.Atomic.{ op: ATOMIC_LOAD, wide: true }; }
     if name.eq(mem.str_bytes("atomic_xchg_u32")) { return Intr.Atomic.{ op: ATOMIC_XCHG, wide: false }; }
@@ -394,6 +400,18 @@ fn emit_gpr_call(
         load_arg_x(g, args, 0, cg.s16())?;
         cg.ck(g.a.blr(cg.s16()))?;
     }
+    return bind_x0(g, res);
+}
+
+fn emit_got_ccall(g: &mut cg.Cg, sym: u32, n: usize, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+    if sym == cg.NONE { return Result.Err(cg.bad("missing loader import symbol")); }
+    g.flush_all()?;
+    for k in 0..n {
+        load_arg_x(g, args, k as% u32, cg.xr(k as% u8))?;
+    }
+    cg.ck(g.a.adrp_sym(cg.s16(), sym, 0))?;
+    cg.ck(g.a.ldr_lo12_sym(inst.MemSize.X, cg.s16(), cg.s16(), sym, 0))?;
+    cg.ck(g.a.blr(cg.s16()))?;
     return bind_x0(g, res);
 }
 
@@ -683,6 +701,9 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
                 cg.ck(g.a.mrs_tpidr_el1(cg.xr(0)))?;
             } else {
                 cg.ck(g.a.mrs_tpidr_el0(cg.xr(0)))?;
+                if g.cx.is_dynamic() {
+                    cg.ck(g.a.ldr(inst.MemSize.X, cg.xr(0), inst.Addr.Off(cg.xr(0), 16)))?;
+                }
             }
             return bind_x0(g, res);
         }
@@ -692,6 +713,10 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             load_arg_x(g, args, 0, cg.xr(0))?;
             if g.m.target == profile.TARGET_NONE {
                 return cg.ck(g.a.msr_tpidr_el1(cg.xr(0)));
+            }
+            if g.cx.is_dynamic() {
+                cg.ck(g.a.mrs_tpidr_el0(cg.s16()))?;
+                return cg.ck(g.a.str(inst.MemSize.X, cg.xr(0), inst.Addr.Off(cg.s16(), 16)));
             }
             return cg.ck(g.a.msr_tpidr_el0(cg.xr(0)));
         }
@@ -919,6 +944,32 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.LinkDynamic => {
             g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("link_dynamic argument count")); }
+            cg.ck(g.a.mov_imm(cg.X, cg.xr(0), if g.cx.is_dynamic() then 1 else 0))?;
+            return bind_x0(g, res);
+        }
+        Intr.DlOpen => {
+            if !g.cx.is_dynamic() { return Result.Err(cg.unsup("intrinsic.dl_open on aarch64")); }
+            if args.n != 2 { return Result.Err(cg.bad("dl_open argument count")); }
+            let sym = g.cx.dl_open_sym;
+            return emit_got_ccall(g, sym, 2, args, res);
+        }
+        Intr.DlSym => {
+            if args.n != 2 { return Result.Err(cg.bad("dl_sym argument count")); }
+            if g.cx.is_dynamic() {
+                let sym = g.cx.dl_sym_sym;
+                return emit_got_ccall(g, sym, 2, args, res);
+            }
+            g.flush_all()?;
+            cg.ck(g.a.mov_imm(cg.X, cg.xr(0), 0))?;
+            return bind_x0(g, res);
+        }
+        Intr.DlError => {
+            if args.n != 0 { return Result.Err(cg.bad("dl_error argument count")); }
+            if g.cx.is_dynamic() {
+                let sym = g.cx.dl_error_sym;
+                return emit_got_ccall(g, sym, 0, args, res);
+            }
+            g.flush_all()?;
             cg.ck(g.a.mov_imm(cg.X, cg.xr(0), 0))?;
             return bind_x0(g, res);
         }

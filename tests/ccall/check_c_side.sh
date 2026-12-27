@@ -6,12 +6,14 @@ OUT=${CCALL_OUT:-"$DIR/out"}
 mkdir -p "$OUT"
 
 CC=${CC:-gcc}
+CFLAGS=${CFLAGS:-}
 OBJDUMP=${OBJDUMP:-objdump}
+RUNNER=${RUNNER:-}
 
-"$CC" -shared -fPIC -O2 -Wall -Wextra -Werror \
+$CC $CFLAGS -shared -fPIC -O2 -Wall -Wextra -Werror \
     -o "$OUT/librec.so" "$DIR/librec.c"
 
-"$CC" -O2 -Wall -Wextra -Werror \
+$CC $CFLAGS -O2 -Wall -Wextra -Werror \
     -Wl,-rpath,'$ORIGIN' \
     -o "$OUT/c_check" "$DIR/c_check.c" \
     -L"$OUT" -lrec -lm
@@ -35,7 +37,7 @@ for fn in rec_dirty_bool rec_dirty_i8 rec_dirty_u8 rec_dirty_i16 rec_dirty_u16 r
     fi
 done
 
-timeout -k 5 60 "$OUT/c_check" > "$OUT/c_check.out"
+timeout -k 5 60 $RUNNER "$OUT/c_check" > "$OUT/c_check.out"
 
 FIRST=$(head -n 1 "$OUT/c_check.out")
 SECOND=$(sed -n '2p' "$OUT/c_check.out")
@@ -111,7 +113,7 @@ for item in required:
 PY
 
 EXIT_RC=0
-timeout -k 5 30 "$OUT/c_check" exit7 > "$OUT/c_exit.out" || EXIT_RC=$?
+timeout -k 5 30 $RUNNER "$OUT/c_check" exit7 > "$OUT/c_exit.out" || EXIT_RC=$?
 [ "$EXIT_RC" -eq 7 ] || { echo "check_c_side: rec_exit(7) exited $EXIT_RC" >&2; exit 1; }
 if grep -q '^rec:dtor$' "$OUT/c_exit.out"; then
     echo "check_c_side: rec_exit unexpectedly ran destructor" >&2

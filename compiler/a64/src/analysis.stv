@@ -810,7 +810,35 @@ impl Analysis {
                     if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC {
                         let g = m.opnd_id.as_slice()[ol] as usize;
                         if g < m.fns() {
-                            let n = abi.classify_param_ids(tys, m.fn_params.row(g), false, &mut self.args);
+                            let fixed = m.fn_params.row(g);
+                            let mut n: u32 = 0;
+                            if (m.fn_flags.as_slice()[g] & model.F_VARIADIC) != 0 && on - 1 > fixed.len() {
+                                let clo = m.fn_const_lo.as_slice()[bd.f] as usize;
+                                let mut extra = vec.Vec::<abi.Ty>.with_capacity((on - 1) - fixed.len());
+                                for ei in fixed.len()..(on - 1) {
+                                    let oi = ol + 1 + ei;
+                                    let ok = m.opnd_kind.as_slice()[oi];
+                                    let oid = m.opnd_id.as_slice()[oi] as usize;
+                                    if ok == model.O_VALUE && oid < bd.nv {
+                                        let tid = m.val_ty.as_slice()[vlo + oid] as usize;
+                                        extra.push(if tid < tys.len() then tys[tid] else abi.Ty.Sc(abi.Sc.usize_t()));
+                                    } else if ok == model.O_CONST {
+                                        let ck = m.const_kind.as_slice()[clo + oid];
+                                        if ck == model.C_F32 {
+                                            extra.push(abi.Ty.Sc(abi.Sc.F32));
+                                        } else if ck == model.C_F64 {
+                                            extra.push(abi.Ty.Sc(abi.Sc.F64));
+                                        } else {
+                                            extra.push(abi.Ty.Sc(abi.Sc.usize_t()));
+                                        }
+                                    } else {
+                                        extra.push(abi.Ty.Sc(abi.Sc.usize_t()));
+                                    }
+                                }
+                                n = abi.classify_param_ids_var(tys, fixed, extra.as_slice(), &mut self.args);
+                            } else {
+                                n = abi.classify_param_ids(tys, fixed, false, &mut self.args);
+                            }
                             out = max_u32(out, n);
                         }
                     }

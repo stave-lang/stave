@@ -10,6 +10,7 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 a64fn_floor_corpus=1
 a64fn_floor_set=0
+a64fn_max_ext_fault=0
 a64fn_dir="$OUT/a64fn"
 rm -rf "$a64fn_dir"
 mkdir -p "$a64fn_dir/set"
@@ -169,6 +170,10 @@ done < "$a64fn_dir/keys.txt"
 golden_manifest_add_list "$a64fn_manifest" "$a64fn_dir/add.list" || fail=1
 golden_manifest_finish be a64fn.sha "$a64fn_manifest" || fail=1
 echo "stage1-be-gate: a64fn: $a64fn_n fns built ($a64fn_have corpus texts, $a64fn_have_set of the set, $a64fn_ref refused, $a64fn_unsup unsupported, $a64fn_ext_fault extern-body faults, $a64fn_bad unexpected)"
+if [ "$a64fn_ext_fault" -gt "$a64fn_max_ext_fault" ]; then
+  echo "stage1-be-gate: a64fn: $a64fn_ext_fault extern-body faults, ceiling is $a64fn_max_ext_fault"
+  fail=1
+fi
 a64fn_floor=$(a64fn_floor_fn)
 if [ "$a64fn_n" = 0 ] || [ "$a64fn_n" -lt "$a64fn_floor" ]; then
   echo "stage1-be-gate: a64fn: $a64fn_n fns built, the floor is $a64fn_floor"

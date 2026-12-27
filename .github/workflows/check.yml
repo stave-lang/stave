@@ -115,6 +115,8 @@ jobs:
         run: sh tools/ci-step/run.sh a64-conformance
       - if: "!cancelled()"
         run: sh tools/ci-step/run.sh stage1-be-gate a64c
+      - if: "!cancelled()"
+        run: sh tools/ci-step/run.sh c-call-gate
   # The parts of `run.sh check` run side by side: one after another they are longer than a job
   # may take on a slow runner. The `gates` matrix lists every part, and the shards of one step
   # list every K of the same N. A failing leg does not cancel the others.
@@ -153,6 +155,8 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user lld
           echo NL_ALL_LINKERS=1 >> "$GITHUB_ENV"
+      - if: matrix.step == 'c-call-gate'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - if: matrix.step == 'stage1-guards'
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind

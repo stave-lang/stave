@@ -67,14 +67,15 @@ Outputs and statuses of the code-generating commands:
   `-` is E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
   (exit 2, nothing written) unless `-o` is given. Nothing is written when the build has error
   diagnostics (exit 1); a program without `fn main` is E0108 (exit 1).
-  On x86-64 Linux, a non-library binary that reaches an `extern "C"` import links dynamically
-  against `libc.so.6` and the libraries of its reached imports (`[target.<T>.link]`), binds each
-  import with `dlsym` before `main` into a read-only slot page (exiting 127 with a message per
-  missing function or loader error for a missing library), and starts through `__libc_start_main` so
-  libc flushes stdio and runs destructors on normal exit. A panic still ends the process with 101
-  via `exit_group`. `build` refuses `kind = "lib"` packages that reach an import, non-x86-64
-  targets that reach an import, and the targets without a code generator (`aarch64-linux+sve`,
-  `aarch64-linux+sve2`), after dumps/IR passes (exit 2). `check` skips
+  On x86-64 and AArch64 Linux (including `+sve` and `+sve2`), a non-library binary that reaches an
+  `extern "C"` import links dynamically against `libc.so.6` and the libraries of its reached imports
+  (`[target.<T>.link]`), binds each import with `dlsym` before `main` into a read-only slot page
+  (exiting 127 with a message per missing function or loader error for a missing library), and starts
+  through `__libc_start_main` so libc flushes stdio and runs destructors on normal exit. A panic
+  still ends the process with 101 via `exit_group`. `build` refuses `kind = "lib"` packages that
+  reach an import, non-Linux targets that reach an import (such as `aarch64-none` and `wasm32`),
+  and targets without a code generator (`aarch64-linux+sve`, `aarch64-linux+sve2`), after
+  dumps/IR passes (exit 2). `check` skips
   codegen, allows every target and libraries, and rejects `-o` (exit 2); `check` dumping no stage past `lir` stops at canonical `lowered`
   IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
 - `stave build` of a `kind = "lib"` package for x86-64 writes the object of a C library

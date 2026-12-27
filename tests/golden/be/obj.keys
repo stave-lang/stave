@@ -80,6 +80,8 @@ aarch64-linux/debug/tests/conformance/borrow/threads_scope_run.stv/ ir.rt.objin 
 aarch64-linux/debug/tests/conformance/borrow/threads_std_send_sync.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/borrow/threads_strided_join.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/borrow/threads_user_site.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/borrow/unsafe_ok.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/borrow/unsafe_report/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dispatch/codegen_x64_regress.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dispatch/fntype_context.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dispatch/fntype_subset.stv/ ir.rt.objin ir.s1.elf
@@ -126,6 +128,7 @@ aarch64-linux/debug/tests/conformance/dumps/ir_for_chunk_scalar/input/ ir.rt.obj
 aarch64-linux/debug/tests/conformance/dumps/ir_for_range/input/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dumps/ir_if_else/input/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dumps/ir_if_stmt/input/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/dumps/ir_import_library/input/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dumps/ir_loop/input/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dumps/ir_match_guard/input/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/dumps/ir_match_or/input/ ir.rt.objin ir.s1.elf
@@ -160,6 +163,7 @@ aarch64-linux/debug/tests/conformance/effects/drop_cycles/drop_impl_clears_kids_
 aarch64-linux/debug/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/drop_order_rec.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/effects/extern_without_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/float_bits_without_trap.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/fn_value_local_closure_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/fn_value_safe_casts_ok.stv/ ir.rt.objin ir.s1.elf
@@ -172,13 +176,16 @@ aarch64-linux/debug/tests/conformance/effects/fn_value_writes/op_param_stack_rhs
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_bound.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/spawn_stack_ptr_store.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/fn_value_writes/stack_ptr_store.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/effects/import_promise.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/io_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/lock_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/lock_word_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/map_clear_without_trap.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/effects/park_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/question_all_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/rec_marked.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/recursive_ok.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/effects/report/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/select_fn_items.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/trap_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/trap_ok_release.stv/ ir.rt.objin ir.s1.elf
@@ -191,6 +198,7 @@ aarch64-linux/debug/tests/conformance/effects/vec_index_fact_ok.stv/ ir.rt.objin
 aarch64-linux/debug/tests/conformance/langmd/block_0.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/chains.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/generics_self.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/resolve/manifest_link/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/match_const_shadow.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/run_path_steps_accepted.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/shadow_type_name/ ir.rt.objin ir.s1.elf
@@ -912,8 +920,11 @@ aarch64-linux/debug/tests/conformance/types/derive_drop_other_inst.stv/ ir.rt.ob
 aarch64-linux/debug/tests/conformance/types/derive_rec_hand_vec.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/discard_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/e0912_builtin_method_hidden.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/types/ffi_form_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/ffi_sig_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/ffi_symbols_alike/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/types/ffi_symbols_ok/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/types/ffi_variadic_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/flat_accept.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/frozen_accept.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/types/fstring_str.stv/ ir.rt.objin ir.s1.elf
@@ -1049,6 +1060,7 @@ aarch64-linux/release/tests/conformance/borrow/threads_scope_run.stv/ opt.rt.obj
 aarch64-linux/release/tests/conformance/borrow/threads_std_send_sync.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/borrow/threads_strided_join.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/borrow/threads_user_site.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/borrow/unsafe_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/borrow/unsafe_report/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dispatch/codegen_x64_regress.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dispatch/fntype_context.stv/ opt.rt.objin opt.s1.elf
@@ -1096,6 +1108,7 @@ aarch64-linux/release/tests/conformance/dumps/ir_for_chunk_scalar/input/ opt.rt.
 aarch64-linux/release/tests/conformance/dumps/ir_for_range/input/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dumps/ir_if_else/input/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dumps/ir_if_stmt/input/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/dumps/ir_import_library/input/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dumps/ir_loop/input/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dumps/ir_match_guard/input/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/dumps/ir_match_or/input/ opt.rt.objin opt.s1.elf
@@ -1130,6 +1143,7 @@ aarch64-linux/release/tests/conformance/effects/drop_cycles/drop_impl_clears_kid
 aarch64-linux/release/tests/conformance/effects/drop_cycles/drop_impl_remakes_rec.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/drop_cycles/drop_recursive_type.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/drop_order_rec.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/effects/extern_without_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/float_bits_without_trap.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/fn_value_local_closure_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/fn_value_safe_casts_ok.stv/ opt.rt.objin opt.s1.elf
@@ -1147,9 +1161,11 @@ aarch64-linux/release/tests/conformance/effects/io_ok.stv/ opt.rt.objin opt.s1.e
 aarch64-linux/release/tests/conformance/effects/lock_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/lock_word_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/map_clear_without_trap.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/effects/park_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/question_all_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/rec_marked.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/recursive_ok.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/effects/report/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/select_fn_items.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/trap_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/trap_ok_release.stv/ opt.rt.objin opt.s1.elf
@@ -1162,6 +1178,7 @@ aarch64-linux/release/tests/conformance/effects/vec_index_fact_ok.stv/ opt.rt.ob
 aarch64-linux/release/tests/conformance/langmd/block_0.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/chains.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/generics_self.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/resolve/manifest_link/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/match_const_shadow.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/run_path_steps_accepted.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/shadow_type_name/ opt.rt.objin opt.s1.elf
@@ -1883,8 +1900,11 @@ aarch64-linux/release/tests/conformance/types/derive_drop_other_inst.stv/ opt.rt
 aarch64-linux/release/tests/conformance/types/derive_rec_hand_vec.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/discard_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/e0912_builtin_method_hidden.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/types/ffi_form_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/ffi_sig_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/ffi_symbols_alike/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/types/ffi_symbols_ok/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/types/ffi_variadic_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/flat_accept.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/frozen_accept.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/types/fstring_str.stv/ opt.rt.objin opt.s1.elf

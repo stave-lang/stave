@@ -951,3 +951,33 @@ test fn fill_bytes_calls_fill_raw() {
     debug.assert(cx_m.fill_raw_fn == cg.NONE, "Ctx records NONE when std.slice.fill_raw is absent");
     debug.assert(emit_err(&ld_m, &cx_m, 0, cg.FK_MALFORMED, "without `std.slice.fill_raw`"), "fill_bytes missing fill_raw");
 }
+
+test fn dynamic_tls_and_dl_intrinsics() {
+    let lines = [
+        "type t0 int u size",
+        "fn @0 t.tls_dyn(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  intrinsic.set_thread_block () %0",
+        "  %1 = intrinsic.thread_block t0",
+        "  %2 = intrinsic.link_dynamic t0",
+        "  %3 = intrinsic.dl_open t0 %1 %2",
+        "  %4 = intrinsic.dl_sym t0 %3 %1",
+        "  %5 = intrinsic.dl_error t0",
+        "  ret %5",
+        "}",
+    ];
+    let ld = load_ir(&lines, false);
+    let mut cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    cx.dl_open_sym = 100;
+    cx.dl_sym_sym = 101;
+    cx.dl_error_sym = 102;
+    let c = emit_ok(&ld, &cx, 0, false);
+    let code = c.code.as_slice();
+    debug.assert(!has_word(code, 0xd51b_d040), "dynamic never executes msr tpidr_el0");
+    debug.assert(has_word(code, 0xd53b_d050), "dynamic set_thread_block reads tpidr_el0 into x16");
+    debug.assert(has_word(code, 0xf900_0a00), "dynamic set_thread_block stores x0 to [x16, #16]");
+    debug.assert(has_word(code, 0xd53b_d040), "dynamic thread_block reads tpidr_el0 into x0");
+    debug.assert(has_word(code, 0xf940_0800), "dynamic thread_block loads x0 from [x0, #16]");
+    debug.assert(has_word(code, 0xd280_0020), "dynamic link_dynamic returns 1");
+    debug.assert(count_word(code, 0xd63f_0200) == 3, "dl_open, dl_sym, dl_error emit blr x16");
+}

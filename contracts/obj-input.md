@@ -144,8 +144,8 @@ A reader refuses the text, naming the line (`FILE:LINE: error: MSG`, LINE from 1
 - a `needed` or `import` name is empty or holds a 0 byte;
 - the text does not end with `end` and one `\n`, or the last line has no `\n`.
 
-Every other fault is the link's (an undefined symbol, an import with no `needed` line, a `needed`
-line on AArch64, no entry, an entry that is not a function, an export in an executable, a
+Every other fault is the link's (an undefined symbol, an import with no `needed` line, no entry,
+an entry that is not a function, an export in an executable, a
 relocation kind of the other machine or a field outside its symbol, a value that does not fit its
 field, a row outside its function or naming a `FileId` past the `file` lines (0 is allowed when
 there are none), an option out of range, an image too large): `stave_obj::ObjError`. `betool link`
@@ -156,25 +156,29 @@ or a file it cannot read or write. The executable has mode 0755, a relocatable f
 ## Dynamic file
 
 With `needed` lines the link writes a non-PIE `ET_EXEC` that the dynamic loader starts (no PLT, no
-symbol hash table, no symbol versions; every GOT import binds eagerly through an `R_X86_64_GLOB_DAT`).
-x86-64 only. `dl_open`-only binaries keep the plain `_start` and import `dlopen`, `dlsym`, and
-`dlerror`. Binaries that reach `extern "C"` imports add `__stave_c_main`, start through
-`__libc_start_main` (importing `__libc_start_main`, `dlsym`, `dlerror`, and `dlopen` only when
-`dl_open` is also reached), emit a read-only `__stave_c_table` descriptor in `.rodata`, and reserve
-a dedicated 4096-aligned, 4096-padded `__stave_c_slots` array in `.data` that the runtime fills via
-`dlsym` and marks `PROT_READ` before `main`. Beside the static layout:
+symbol hash table, no symbol versions; every GOT import binds eagerly through an `R_X86_64_GLOB_DAT`
+on x86-64 or `R_AARCH64_GLOB_DAT` on AArch64). `dl_open`-only binaries keep the plain `_start` and
+import `dlopen`, `dlsym`, and `dlerror`. Binaries that reach `extern "C"` imports add
+`__stave_c_main`, start through `__libc_start_main` (importing `__libc_start_main`, `dlsym`,
+`dlerror`, and `dlopen` only when `dl_open` is also reached), emit a read-only `__stave_c_table`
+descriptor in `.rodata`, and reserve a dedicated 4096-aligned, 4096-padded `__stave_c_slots` array
+in `.data` that the runtime fills via `dlsym` and marks `PROT_READ` before `main`. Beside the
+static layout:
 
-- `PT_INTERP` first, `/lib64/ld-linux-x86-64.so.2`, NUL-terminated, in `.interp`.
+- `PT_INTERP` first, `/lib64/ld-linux-x86-64.so.2` (x86-64) or `/lib/ld-linux-aarch64.so.1`
+  (AArch64), NUL-terminated, in `.interp`.
 - The read-only segment holds, after the program headers and before `.rodata`: `.interp`,
   `.dynsym` (8-aligned: the null symbol, then each import in symbol id order as an undefined
   global function), `.dynstr` (a 0 byte, each needed name, each import name, each NUL-terminated),
-  and, with imports, `.rela.dyn` (8-aligned: one `R_X86_64_GLOB_DAT`, addend 0, per import: GOT
-  slot k gets `.dynsym` symbol k + 1).
+  and, with imports, `.rela.dyn` (8-aligned: one `R_X86_64_GLOB_DAT` or `R_AARCH64_GLOB_DAT`, addend
+  0, per import: GOT slot k gets `.dynsym` symbol k + 1).
 - The writable segment always exists and starts with `.dynamic` (8-aligned), then the GOT (`.got`,
   one 8-byte slot per import, in symbol id order, zero in the file), then `.data` and `.bss`.
 - `.dynamic`: `DT_NEEDED` per `needed` line in order, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`,
   `DT_SYMENT`, with imports `DT_RELA`, `DT_RELASZ`, `DT_RELAENT`, then `DT_NULL`.
-- Program headers: `PT_INTERP`, the three `PT_LOAD`s, `PT_DYNAMIC`, `PT_GNU_STACK`.
+- `PT_TLS` (`PF_R`, `p_filesz = 0`, `p_memsz = 8`, `p_align = 8`) reserves the 8-byte
+  zero-initialized thread-block word at `fs:[-8]` on x86-64 and `[tpidr_el0 + #16]` on AArch64.
+- Program headers: `PT_INTERP`, the three `PT_LOAD`s, `PT_DYNAMIC`, `PT_TLS`, `PT_GNU_STACK`.
 - Section headers in address order: `.interp .dynsym .dynstr [.rela.dyn] [.rodata] .text .dynamic
   [.got] [.data] [.bss]`, then the unloaded ones as in the static file.
 

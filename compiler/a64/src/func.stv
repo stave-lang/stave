@@ -762,6 +762,9 @@ fn alt_entry(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         cg.ck(g.a.mrs_tpidr_el1(cg.s16()))?;
     } else {
         cg.ck(g.a.mrs_tpidr_el0(cg.s16()))?;
+        if g.cx.is_dynamic() {
+            cg.ck(g.a.ldr(inst.MemSize.X, cg.s16(), inst.Addr.Off(cg.s16(), 16)))?;
+        }
     }
     cg.ck(g.a.ldr(inst.MemSize.X, cg.s17(), inst.Addr.Off(cg.s16(), stub.BLOCK_ALT_SIZE as i64)))?;
     cg.ck(g.a.cbz(cg.X, cg.s17(), skip))?;
@@ -2544,17 +2547,137 @@ fn panic_kind(op: u16) -> u8 {
     return cg.NOREG;
 }
 
+fn pass_args_var(g: &mut cg.Cg, locs: &[abi.Arg], fixed: &[u32], extra: &[abi.Ty], args: cg.Args) -> Result<(), cg.Fault> {
+    let total = fixed.len() + extra.len();
+    for k in 0..total {
+        let loc = locs[k].loc;
+        match loc {
+            abi.Loc.Stack(so) => {
+                let pt = if k < fixed.len() then g.cx.ty(fixed[k]) else extra[k - fixed.len()];
+                let arg = g.opnd(args.lo + (k as% u32));
+                pass_stack_arg(g, pt, arg, so as i64)?;
+            }
+            _ => {}
+        }
+    }
+    let mut moves = vec.Vec::<PMove>.new();
+    let mut staged = vec.Vec::<bool>.with_capacity(total);
+    for k in 0..total {
+        let loc = locs[k].loc;
+        let pt = if k < fixed.len() then g.cx.ty(fixed[k]) else extra[k - fixed.len()];
+        let arg = g.opnd(args.lo + (k as% u32));
+        match reg_arg_move(g, loc, pt, arg) {
+            Option.Some(mv) => {
+                moves.push(mv);
+                staged.push(true);
+                continue;
+            }
+            Option.None => {}
+        }
+        staged.push(false);
+    }
+    par_moves(g, &mut moves)?;
+    for k in 0..total {
+        if staged.as_slice()[k] { continue; }
+        let loc = locs[k].loc;
+        let pt = if k < fixed.len() then g.cx.ty(fixed[k]) else extra[k - fixed.len()];
+        let arg = g.opnd(args.lo + (k as% u32));
+        pass_reg_arg(g, loc, pt, arg)?;
+    }
+    return Result.Ok(());
+}
+
+fn call_c_slot(
+    g: &mut cg.Cg,
+    slot_sym: u32,
+    slot_off: i64,
+    fixed: &[u32],
+    variadic: bool,
+    ret_tid: u32,
+    args: cg.Args,
+    res: u32,
+) -> Result<(), cg.Fault> {
+    g.flush_live_after(g.row)?;
+    let n = args.n as usize;
+    if (!variadic && n != fixed.len()) || n < fixed.len() {
+        return Result.Err(cg.bad("call argument count"));
+    }
+    let mut locs = vec.Vec::<abi.Arg>.new();
+    if variadic && n > fixed.len() {
+        let mut extra = vec.Vec::<abi.Ty>.with_capacity(n - fixed.len());
+        for k in fixed.len()..n {
+            let o = g.opnd(args.lo + (k as% u32));
+            if o.kind == model.O_VALUE {
+                extra.push(g.vty(o.id));
+            } else if o.kind == model.O_CONST {
+                let (ck, _) = g.konst(o);
+                if ck == model.C_F32 {
+                    extra.push(abi.Ty.Sc(abi.Sc.F32));
+                } else if ck == model.C_F64 {
+                    extra.push(abi.Ty.Sc(abi.Sc.F64));
+                } else {
+                    extra.push(abi.Ty.Sc(abi.Sc.usize_t()));
+                }
+            } else {
+                return Result.Err(cg.bad("unsupported variadic argument"));
+            }
+        }
+        let _ = abi.classify_param_ids_var(g.cx.tys.as_slice(), fixed, extra.as_slice(), &mut locs);
+        pass_args_var(g, locs.as_slice(), fixed, extra.as_slice(), args)?;
+    } else {
+        let _ = abi.classify_param_ids(g.cx.tys.as_slice(), fixed, false, &mut locs);
+        pass_args(g, locs.as_slice(), fixed, args)?;
+    }
+    let rt: Option<abi.Ty> = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
+    let rk = abi.ret(rt);
+    let is_ind = match rk {
+        abi.Ret.Indirect => true,
+        _ => false,
+    };
+    if is_ind {
+        if res == cg.NONE { return Result.Err(cg.bad("aggregate call result without a value")); }
+        g.add_imm(cg.xr(8), cg.SP, g.home(res))?;
+    }
+    cg.ck(g.a.adrp_sym(cg.s16(), slot_sym, slot_off))?;
+    cg.ck(g.a.ldr_lo12_sym(inst.MemSize.X, cg.s16(), cg.s16(), slot_sym, slot_off))?;
+    cg.ck(g.a.blr(cg.s16()))?;
+    g.forget_all();
+    if ret_tid != cg.NONE {
+        match g.cx.ty(ret_tid) {
+            abi.Ty.Sc(s) if !s.is_fp() && s.msize_code() != abi.MS_X => {
+                cast.norm(g, cg.xr(0), s)?;
+            }
+            _ => {}
+        }
+    }
+    return result_regs(g, rk, res);
+}
+
 fn inst_call(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let a = g.args(i);
     let o0 = g.arg(a, 0)?;
     if o0.kind != model.O_FUNC { return Result.Err(cg.bad("call callee")); }
     let gf = o0.id as usize;
     if gf >= g.m.fns() { return Result.Err(cg.bad("callee out of range")); }
+    let ret_tid = g.ins_ty(i);
+    let res = g.ins_res(i);
+    if gf < g.cx.c_export_sym.len() && g.cx.c_export_sym[gf] != cg.NONE {
+        let esym = g.cx.c_export_sym[gf];
+        let mut params = vec.Vec::<u32>.new();
+        params.extend_from_slice(g.m.fn_params.row(gf));
+        return call(g, esym, o0, true, params.as_slice(), ret_tid, a.rest(1), res);
+    }
+    if gf < g.cx.c_slot_off.len() && g.cx.c_slot_off[gf] >= 0 {
+        let slot_sym = g.cx.c_slot_sym;
+        let slot_off = g.cx.c_slot_off[gf] as i64;
+        let variadic = (g.m.fn_flags.as_slice()[gf] & model.F_VARIADIC) != 0;
+        let mut params = vec.Vec::<u32>.new();
+        params.extend_from_slice(g.m.fn_params.row(gf));
+        return call_c_slot(g, slot_sym, slot_off, params.as_slice(), variadic, ret_tid, a.rest(1), res);
+    }
     let sym = g.cx.func_sym(o0.id)?;
     let mut params = vec.Vec::<u32>.new();
     params.extend_from_slice(g.m.fn_params.row(gf));
-    let ret_tid = g.ins_ty(i);
-    let res = g.ins_res(i);
     return call(g, sym, o0, true, params.as_slice(), ret_tid, a.rest(1), res);
 }
 

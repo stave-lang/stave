@@ -450,9 +450,6 @@ test fn the_link_refuses_imports_it_cannot_load() {
     }
 }
 
-// Layout: 6 program headers end at 400; .interp 28 at 400, .dynsym 4 x 24 at 432, .dynstr 32 at
-// 528, .rela.dyn 3 x 24 at 560; .text at file 640 and 0x401280; .dynamic 9 x 16 at file 656 and
-// 0x402290, the GOT at 0x402320.
 test fn a_dynamic_image_links() {
     let src = dyn_text("machine x86_64", "needed \"libc.so.6\"");
     let img = match objin.read(src.as_slice()) {
@@ -463,31 +460,53 @@ test fn a_dynamic_image_links() {
     match elf.link(&img) {
         Result.Ok(b) => {
             let e = b.as_slice();
-            debug.assert(e[16] == 2 && e[56] == 6 && rd64(e, 24) == 0x40_1280, "ET_EXEC, 6 program headers, entry");
-            debug.assert(reloc.rd32(e, 64) == 3 && rd64(e, 72) == 400 && rd64(e, 80) == 0x40_0190 && rd64(e, 96) == 28, "PT_INTERP first");
-            debug.assert(e[400] == 47 && e[426] == 50 && e[427] == 0, "the interpreter path");
-            debug.assert(reloc.rd32(e, 120) == 1 && rd64(e, 152) == 632, "the first PT_LOAD holds the tables");
-            debug.assert(reloc.rd32(e, 232) == 1 && rd64(e, 240) == 656 && rd64(e, 248) == 0x40_2290 && rd64(e, 264) == 168, "the writable PT_LOAD");
-            debug.assert(reloc.rd32(e, 288) == 2 && rd64(e, 296) == 656 && rd64(e, 320) == 144, "PT_DYNAMIC");
-            debug.assert(reloc.rd32(e, 344) == 0x6474_e551, "PT_GNU_STACK last");
-            let tags = [1u64, 1, 5, 0x40_0210, 6, 0x40_01b0, 10, 32, 11, 24, 7, 0x40_0230, 8, 72, 9, 24, 0, 0];
+            debug.assert(e[16] == 2 && e[56] == 7 && rd64(e, 24) == 0x40_12b0, "ET_EXEC, 7 program headers, entry");
+            debug.assert(reloc.rd32(e, 64) == 3 && rd64(e, 72) == 456 && rd64(e, 80) == 0x40_01c8 && rd64(e, 96) == 28, "PT_INTERP first");
+            debug.assert(e[456] == 47 && e[482] == 50 && e[483] == 0, "the interpreter path");
+            debug.assert(reloc.rd32(e, 120) == 1 && rd64(e, 152) == 688, "the first PT_LOAD holds the tables");
+            debug.assert(reloc.rd32(e, 232) == 1 && rd64(e, 240) == 704 && rd64(e, 248) == 0x40_22c0 && rd64(e, 264) == 168, "the writable PT_LOAD");
+            debug.assert(reloc.rd32(e, 288) == 2 && rd64(e, 296) == 704 && rd64(e, 320) == 144, "PT_DYNAMIC");
+            debug.assert(reloc.rd32(e, 344) == 7 && rd64(e, 376) == 0 && rd64(e, 384) == 8 && rd64(e, 392) == 8, "PT_TLS");
+            debug.assert(reloc.rd32(e, 400) == 0x6474_e551, "PT_GNU_STACK last");
+            let tags = [1u64, 1, 5, 0x40_0248, 6, 0x40_01e8, 10, 32, 11, 24, 7, 0x40_0268, 8, 72, 9, 24, 0, 0];
             for k in 0..tags.len() {
-                debug.assert(rd64(e, 656 + 8 * k) == tags[k], ".dynamic entries");
+                debug.assert(rd64(e, 704 + 8 * k) == tags[k], ".dynamic entries");
             }
-            debug.assert(e[529] == 108 && e[539] == 100 && e[552] == 100, ".dynstr: libc.so.6, then the imports");
-            debug.assert(reloc.rd32(e, 456) == 11 && e[460] == 0x12 && reloc.rd32(e, 504) == 24, ".dynsym: dlopen, dlerror");
+            debug.assert(e[585] == 108 && e[595] == 100 && e[608] == 100, ".dynstr: libc.so.6, then the imports");
+            debug.assert(reloc.rd32(e, 512) == 11 && e[516] == 0x12 && reloc.rd32(e, 560) == 24, ".dynsym: dlopen, dlerror");
             for k in 0..3usize {
-                debug.assert(rd64(e, 560 + 24 * k) == 0x40_2320 + 8 * (k as u64), "a GLOB_DAT per GOT slot");
-                debug.assert(rd64(e, 568 + 24 * k) == ((((k as u64) + 1) << 32) | 6), "R_X86_64_GLOB_DAT of symbol k + 1");
+                debug.assert(rd64(e, 616 + 24 * k) == 0x40_2350 + 8 * (k as u64), "a GLOB_DAT per GOT slot");
+                debug.assert(rd64(e, 624 + 24 * k) == ((((k as u64) + 1) << 32) | 6), "R_X86_64_GLOB_DAT of symbol k + 1");
             }
-            debug.assert(e[640] == 0xff && e[641] == 0x15 && reloc.rd32(e, 642) == 0x10aa, "call [rip + GOT(dlerror)]");
-            debug.assert(b.len() > 824 && rd64(e, 800) == 0 && rd64(e, 816) == 0, "the GOT is zero in the file");
+            debug.assert(e[688] == 0xff && e[689] == 0x15 && reloc.rd32(e, 690) == 0x10aa, "call [rip + GOT(dlerror)]");
+            debug.assert(b.len() > 872 && rd64(e, 848) == 0 && rd64(e, 864) == 0, "the GOT is zero in the file");
         }
         Result.Err(_) => { debug.assert(false, "the dynamic image links"); }
     }
 }
 
-// Two needed libraries: .dynstr 42 at 528, .rela.dyn at 576; .dynamic 10 x 16 at file 672.
+test fn a_dynamic_a64_image_links() {
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    debug.assert(img.add_needed(mem.str_bytes("libc.so.6")), "needed added");
+    let s_sym = img.declare(mem.str_bytes("dlsym"));
+    debug.assert(img.define_import(s_sym) == image.DEF_OK, "import dlsym");
+    let st = img.declare(mem.str_bytes("_start"));
+    let code = [0x00u8, 0x00, 0x20, 0xd4];
+    debug.assert(img.define_func(st, &code) == image.DEF_OK, "define _start");
+    debug.assert(img.set_entry(st), "set entry");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            debug.assert(e[16] == 2 && e[18] == 183 && e[56] == 7, "EM_AARCH64 dynamic ET_EXEC with 7 phdrs");
+            debug.assert(reloc.rd32(e, 64) == 3 && e[456] == 47 && e[461] == 108, "PT_INTERP /lib/ld-linux-aarch64.so.1");
+            debug.assert(reloc.rd32(e, 344) == 7 && rd64(e, 376) == 0 && rd64(e, 384) == 8 && rd64(e, 392) == 8, "PT_TLS");
+            let rela_off = rd64(e, 64 + 1 * 56 + 32) - 24;
+            debug.assert(rd64(e, (rela_off as usize) + 8) == ((1u64 << 32) | 1025u64), "R_AARCH64_GLOB_DAT = 1025");
+        }
+        Result.Err(_) => { debug.assert(false, "a64 dynamic image links"); }
+    }
+}
+
 test fn each_needed_library_has_its_dt_needed_in_order() {
     let src = dyn_text("machine x86_64", "needed \"libc.so.6\"\nneeded \"libm.so.6\"");
     let img = match objin.read(src.as_slice()) {
@@ -498,12 +517,12 @@ test fn each_needed_library_has_its_dt_needed_in_order() {
     match elf.link(&img) {
         Result.Ok(b) => {
             let e = b.as_slice();
-            let tags = [1u64, 1, 1, 11, 5, 0x40_0210, 6, 0x40_01b0, 10, 42, 11, 24, 7, 0x40_0240, 8, 72, 9, 24, 0, 0];
+            let tags = [1u64, 1, 1, 11, 5, 0x40_0248, 6, 0x40_01e8, 10, 42, 11, 24, 7, 0x40_0278, 8, 72, 9, 24, 0, 0];
             for k in 0..tags.len() {
-                debug.assert(rd64(e, 672 + 8 * k) == tags[k], ".dynamic entries");
+                debug.assert(rd64(e, 720 + 8 * k) == tags[k], ".dynamic entries");
             }
-            debug.assert(e[539] == 108 && e[542] == 109 && e[549] == 100, ".dynstr: libc.so.6, libm.so.6, dlopen");
-            debug.assert(reloc.rd32(e, 456) == 21 && rd64(e, 576) == 0x40_22a0 + 160, ".dynsym and .rela.dyn after both names");
+            debug.assert(e[595] == 108 && e[598] == 109 && e[605] == 100, ".dynstr: libc.so.6, libm.so.6, dlopen");
+            debug.assert(reloc.rd32(e, 512) == 21 && rd64(e, 632) == 0x40_22d0 + 160, ".dynsym and .rela.dyn after both names");
         }
         Result.Err(_) => { debug.assert(false, "the image links"); }
     }
@@ -532,8 +551,7 @@ test fn debug_dynamic_image_resolves_all_three_got_slots_without_jump_table() {
     match elf.link(&img) {
         Result.Ok(b) => {
             let e = b.as_slice();
-            debug.assert(e[16] == 2 && e[56] == 6, "dynamic ET_EXEC with 6 phdrs");
-            // Text phdr is phdr[2] (after PT_INTERP, PT_LOAD[0]); its p_offset and p_vaddr give app.main's slot.
+            debug.assert(e[16] == 2 && e[56] == 7, "dynamic ET_EXEC with 7 phdrs");
             let text_off = rd64(e, 64 + 2 * 56 + 8);
             let text_va = rd64(e, 64 + 2 * 56 + 16);
             // Jump table holds 2 stubs (app.main, _start) * 8 = 16 bytes; app.main follows at 16-byte align.
@@ -566,8 +584,7 @@ test fn needed_without_imports_links_with_no_got_or_rela() {
     match elf.link(&img) {
         Result.Ok(b) => {
             let e = b.as_slice();
-            debug.assert(e[16] == 2 && e[56] == 6, "6 program headers");
-            // PT_DYNAMIC is phdr[4]: p_filesz == 6 entries * 16 bytes = 96.
+            debug.assert(e[16] == 2 && e[56] == 7, "7 program headers");
             debug.assert(rd64(e, 64 + 4 * 56 + 32) == 96, "6 .dynamic entries without DT_RELA*");
         }
         Result.Err(_) => { debug.assert(false, "needed-only dynamic image links"); }

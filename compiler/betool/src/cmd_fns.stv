@@ -14,11 +14,13 @@ import be.vsplit;
 import ir.bytes;
 import ir.canon;
 import ir.features;
+import ir.generated.ir_text_terminals as tk;
 import ir.load;
 import ir.model;
 import obj.image;
 import obj.reloc;
 import std.io;
+import std.mem;
 import std.string;
 import std.vec;
 import x64.asm as x64_asm;
@@ -154,6 +156,25 @@ fn flush_chunk(out: &mut vec.Vec<u8>, stream_fd: i32) {
     }
 }
 
+fn has_dl_open_a64(m: &model.Module) -> bool {
+    let dl = mem.str_bytes("dl_open");
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bn = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + bn {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let inn = m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..il + inn {
+                if m.ins_op.as_slice()[i] != tk.IR_T_INTR { continue; }
+                let id = m.ins_intr.as_slice()[i] as usize;
+                if id < m.intr.rows() && m.intr.row(id).eq(dl) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
 pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, stream_fd: i32) -> i32 {
     let mut ld = load.load(src);
     if !ld.ok() {
@@ -178,7 +199,13 @@ pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec
     };
     bytes.push_str(out, "fns 1\n");
     if is_a64 {
-        let cx = a64_cg.Ctx.new(m, release, base);
+        let mut cx = a64_cg.Ctx.new(m, release, base);
+        if m.target != a64_profile.TARGET_NONE && has_dl_open_a64(m) {
+            let rbase = (m.fns() + m.st_ty.len()) as% u32;
+            cx.dl_open_sym = rbase + a64_roles.ROLE_DLOPEN;
+            cx.dl_sym_sym = rbase + a64_roles.ROLE_DLSYM;
+            cx.dl_error_sym = rbase + a64_roles.ROLE_DLERROR;
+        }
         for f in 0..m.fns() {
             if !m.has_body(f) { continue; }
             push_fn_a64(m, &cx, f as% u32, out);

@@ -17,6 +17,7 @@ import std.vec;
 
 pub const PT_INTERP: u32 = 3;
 pub const PT_DYNAMIC: u32 = 2;
+pub const PT_TLS: u32 = 7;
 pub const SHT_RELA: u64 = 4;
 pub const SHT_DYNAMIC: u64 = 6;
 pub const SHT_DYNSYM: u64 = 11;
@@ -30,7 +31,7 @@ const DT_RELAENT: u64 = 9;
 const DT_STRSZ: u64 = 10;
 const DT_SYMENT: u64 = 11;
 const R_X86_64_GLOB_DAT: u64 = 6;
-// `STB_GLOBAL << 4 | STT_FUNC`
+const R_AARCH64_GLOB_DAT: u64 = 1025;
 const GLOBAL_FUNC: u8 = 0x12;
 pub const SYM_SIZE: u64 = 24;
 pub const RELA_SIZE: u64 = 24;
@@ -87,12 +88,12 @@ pub fn names(img: &image.Image, imps: &[u32]) -> Names {
     return Names.{ dynstr: s, dynsym: sym, needed_at: at };
 }
 
-// `.rela.dyn`: GOT slot k at got + 8 k gets the address of `.dynsym` symbol k + 1.
-pub fn rela(got: u64, nimp: usize) -> vec.Vec<u8> {
+pub fn rela(m: u8, got: u64, nimp: usize) -> vec.Vec<u8> {
     let mut v = vec.Vec::<u8>.new();
+    let rtype = if m == image.M_X86_64 then R_X86_64_GLOB_DAT else R_AARCH64_GLOB_DAT;
     for k in 0..nimp {
         stub.push64(&mut v, got + SLOT_SIZE * (k as u64));
-        stub.push64(&mut v, (((k as u64) + 1) << 32) | R_X86_64_GLOB_DAT);
+        stub.push64(&mut v, (((k as u64) + 1) << 32) | rtype);
         stub.push64(&mut v, 0);
     }
     return v;

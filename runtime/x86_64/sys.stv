@@ -1,7 +1,6 @@
 extern "stave-intrinsic" {
     fn syscall6(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize;
     fn thread_clone(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, arg: usize) -> isize;
-    // 1 in a dynamically linked binary, 0 in a static one.
     fn link_dynamic() -> usize;
 }
 
@@ -67,6 +66,7 @@ pub const UCONTEXT_PC: usize = 168;
 // arch_prctl codes: set the FS (static binaries) or GS (dynamic binaries, where glibc owns FS) segment base.
 pub const ARCH_SET_GS: usize = 0x1001;
 pub const ARCH_SET_FS: usize = 0x1002;
+pub const ARCH_GET_FS: usize = 0x1003;
 
 pub unsafe("nr is a system call number of this arch; every address among a1.. is valid for the accesses of the call nr names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
 fn sc(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
@@ -85,9 +85,18 @@ fn thread(args: &[u64; 8], newer: bool, arg: usize) -> isize {
     return unsafe("syscall: clone3 reads args and clone gets its words in the order of this arch; they name a fresh stack, valid id words and the thread's block (this fn's obligation); the child starts runtime.thread.entry(arg) on that stack and returns into the exit system call") thread_clone(nr, a[0], a[1], a[2], a[3], a[4], arg);
 }
 
-// The calling thread's thread pointer (FS base in static builds, GS base in dynamic builds) := p.
 pub unsafe("p is a runtime.state Block of this thread that outlives it")
 fn set_thread_pointer(p: usize) -> isize {
-    let op = if unsafe("link_dynamic has no precondition") link_dynamic() != 0 then ARCH_SET_GS else ARCH_SET_FS;
-    return unsafe("syscall: ARCH_SET_FS and ARCH_SET_GS take no memory, and p is the block of this thread (this fn's obligation)") syscall6(NR_ARCH_PRCTL, op, p, 0, 0, 0, 0);
+    if unsafe("link_dynamic has no precondition") link_dynamic() != 0 {
+        let mut fs_base: usize = 0;
+        let r = unsafe("syscall: ARCH_GET_FS writes one usize word to fs_base") syscall6(NR_ARCH_PRCTL, ARCH_GET_FS, &mut fs_base as *mut usize as usize, 0, 0, 0, 0);
+        if r < 0 { return r; }
+        if fs_base == 0 { return -22; }
+        unsafe("thread: fs_base - 8 is this thread's 8-byte PT_TLS word reserved by the dynamic ELF") {
+            *((fs_base - 8) as *mut usize) = p;
+        }
+        return 0;
+    }
+    let op = ARCH_SET_FS;
+    return unsafe("syscall: ARCH_SET_FS takes no memory, and p is the block of this thread (this fn's obligation)") syscall6(NR_ARCH_PRCTL, op, p, 0, 0, 0, 0);
 }

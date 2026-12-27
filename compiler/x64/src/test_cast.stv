@@ -974,9 +974,9 @@ test fn dynamic_and_static_loader_and_thread_intrinsics() {
     let mov_eax_1: [u8; 5] = [0xb8, 0x01, 0x00, 0x00, 0x00];
     let call_got_pat: [u8; 4] = [0x31, 0xc0, 0xff, 0x15];
     let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
-    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let fsm8_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0xf8, 0xff, 0xff, 0xff];
     let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
-    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_fsm8: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0xf8, 0xff, 0xff, 0xff];
 
     debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "dl_open on x86-64"), "static dl_open unsupported");
     for rel_i in 0..2usize {
@@ -989,8 +989,8 @@ test fn dynamic_and_static_loader_and_thread_intrinsics() {
         debug.assert(has_bytes(s2.code.code.as_slice(), &xor_eax) && s2.code.relocs.len() == 0, "static dl_sym zeroes eax with no relocs");
         debug.assert(has_bytes(s3.code.code.as_slice(), &xor_eax) && s3.code.relocs.len() == 0, "static dl_error zeroes eax with no relocs");
         debug.assert(has_bytes(s4.code.code.as_slice(), &xor_eax), "static link_dynamic zeroes eax");
-        debug.assert(has_bytes(s5.code.code.as_slice(), &fs0_pat) && !has_bytes(s5.code.code.as_slice(), &gs0_pat), "static thread_block uses fs:[0]");
-        debug.assert(has_bytes(s6.code.code.as_slice(), &alt_fs0) && !has_bytes(s6.code.code.as_slice(), &alt_gs0), "static altstack uses fs:[0]");
+        debug.assert(has_bytes(s5.code.code.as_slice(), &fs0_pat) && !has_bytes(s5.code.code.as_slice(), &fsm8_pat), "static thread_block uses fs:[0]");
+        debug.assert(has_bytes(s6.code.code.as_slice(), &alt_fs0) && !has_bytes(s6.code.code.as_slice(), &alt_fsm8), "static altstack uses fs:[0]");
 
         let mut dyn_cx = roles.ctx(&ld.m, rel, features.baseline(ld.m.target));
         dyn_cx.dl_open_sym = 100;
@@ -1007,8 +1007,8 @@ test fn dynamic_and_static_loader_and_thread_intrinsics() {
         debug.assert(has_bytes(d2.code.code.as_slice(), &call_got_pat) && d2.code.relocs.len() == 1 && d2.code.relocs[0].sym == 101 && d2.code.relocs[0].addend == -4, "dynamic dl_sym calls GOT slot");
         debug.assert(has_bytes(d3.code.code.as_slice(), &call_got_pat) && d3.code.relocs.len() == 1 && d3.code.relocs[0].sym == 102 && d3.code.relocs[0].addend == -4, "dynamic dl_error calls GOT slot");
         debug.assert(has_bytes(d4.code.code.as_slice(), &mov_eax_1) && !has_bytes(d4.code.code.as_slice(), &xor_eax), "dynamic link_dynamic emits mov eax, 1");
-        debug.assert(has_bytes(d5.code.code.as_slice(), &gs0_pat) && !has_bytes(d5.code.code.as_slice(), &fs0_pat), "dynamic thread_block uses gs:[0]");
-        debug.assert(has_bytes(d6.code.code.as_slice(), &alt_gs0) && !has_bytes(d6.code.code.as_slice(), &alt_fs0), "dynamic altstack uses gs:[0]");
+        debug.assert(has_bytes(d5.code.code.as_slice(), &fsm8_pat) && !has_bytes(d5.code.code.as_slice(), &fs0_pat), "dynamic thread_block uses fs:[-8]");
+        debug.assert(has_bytes(d6.code.code.as_slice(), &alt_fsm8) && !has_bytes(d6.code.code.as_slice(), &alt_fs0), "dynamic altstack uses fs:[-8]");
         debug.assert(d7.code.relocs.len() == 3 && d7.code.relocs[0].sym == 100 && d7.code.relocs[1].sym == 101 && d7.code.relocs[2].sym == 102, "all three loader calls preserve live values");
     }
 }

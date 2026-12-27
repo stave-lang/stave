@@ -26,11 +26,10 @@ objdyn_want() {
   echo '^ +INTERP '
   echo 'Requesting program interpreter: /lib64/ld-linux-x86-64\.so\.2\]$'
   if [ "$1" = data_after_got ]; then
-    # .dynamic 0x4022c0, the GOT 0x402350..0x402368, .data at the next 64 (0x402380, file
-    # 0x380), .bss at 0x402390
-    echo '^ +LOAD +0x0002c0 0x00000000004022c0 0x00000000004022c0 0x0000c8 0x0000e0 RW +0x1000$'
+    echo '^ +LOAD +0x000300 0x0000000000402300 0x0000000000402300 0x0000c8 0x0000e0 RW +0x1000$'
   fi
   echo '^ +DYNAMIC .* RW +0x8$'
+  echo '^ +TLS +0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000008 R +0x8$'
   echo '^ +GNU_STACK .* RW +0x10$'
   case "$1" in
     dlsym_getpid|needed_two)
@@ -55,9 +54,8 @@ objdyn_want() {
       echo 'FUNC +GLOBAL +DEFAULT +UND dlerror$'
       ;;
     needed_no_import)
-      # no GOT, no .rela.dyn, no DT_RELA*; .dynsym holds the null symbol only
       echo '^ +03 +\.dynamic *$'
-      echo 'Dynamic section at offset 0x1f0 contains 6 entries:$'
+      echo 'Dynamic section at offset 0x220 contains 6 entries:$'
       echo '\(NEEDED\) +Shared library: \[libc\.so\.6\]$'
       echo 'There are no relocations in this file'
       echo "'\\.dynsym' contains 1 entr"
@@ -67,13 +65,13 @@ objdyn_want() {
       ;;
     data_after_got)
       echo '^ +03 +\.dynamic \.got \.data \.bss *$'
-      echo 'Dynamic section at offset 0x2c0 contains 9 entries:$'
+      echo 'Dynamic section at offset 0x300 contains 9 entries:$'
       echo "'\\.rela\\.dyn' at offset .* contains 3 entries:\$"
-      echo '^0+402360 .* R_X86_64_GLOB_DAT .* dlerror \+ 0$'
+      echo '^0+4023a0 .* R_X86_64_GLOB_DAT .* dlerror \+ 0$'
       echo "'\\.symtab'"
       echo 'FUNC +GLOBAL +DEFAULT +UND dlsym$'
-      echo '0+402380 +8 OBJECT +GLOBAL +DEFAULT +[0-9]+ d$'
-      echo '0+402390 +16 OBJECT +GLOBAL +DEFAULT +[0-9]+ z$'
+      echo '0+4023c0 +8 OBJECT +GLOBAL +DEFAULT +[0-9]+ d$'
+      echo '0+4023d0 +16 OBJECT +GLOBAL +DEFAULT +[0-9]+ z$'
       ;;
     *) echo '!' ;;
   esac

@@ -300,7 +300,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         }
     }
     let dy = img.needed_count() > 0;
-    let mut nphdr: u64 = if dy then 6 else if has_rw then 4 else 3;
+    let mut nphdr: u64 = if dy then 7 else if has_rw then 4 else 3;
     if !o.gnu_stack { nphdr = nphdr - 1; }
     has_rw = has_rw || dy;
     let imps = dynamic.imports(img);
@@ -739,7 +739,6 @@ fn link_planned(img: &image.Image, min_par: usize, runs: usize) -> Result<(vec.V
     let entry_id = img.entry as usize;
     let entry_kind = if img.kind(entry_id) == image.S_UNDEF && img.is_alias(entry_id) then img.kind(img.alias_base(entry_id) as usize) else img.kind(entry_id);
     if entry_kind != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", entry_id)); }
-    if img.needed_count() > 0 && img.machine != image.M_X86_64 { return Result.Err(fault("needed libraries: a dynamic file is made for x86_64 only")); }
     let p = plan(img)?;
     let mut shstr = vec.Vec::<u8>.new();
     shstr.push(0);
@@ -901,7 +900,7 @@ fn write_dynamic(img: &image.Image, p: &Plan, b: &mut [u8]) {
     copy_at(b, p.interp.offset as usize, dynamic.interp(img.machine).as_slice());
     copy_at(b, p.dynsym.offset as usize, p.names.dynsym.as_slice());
     copy_at(b, p.dynstr.offset as usize, p.names.dynstr.as_slice());
-    if nimp > 0 { copy_at(b, p.rela.offset as usize, dynamic.rela(p.got.addr, nimp).as_slice()); }
+    if nimp > 0 { copy_at(b, p.rela.offset as usize, dynamic.rela(img.machine, p.got.addr, nimp).as_slice()); }
     let d = dynamic.dynamic(&p.names, nimp, p.dynstr.addr, p.dynsym.addr, p.rela.addr);
     copy_at(b, p.dynsec.offset as usize, d.as_slice());
 }
@@ -1089,6 +1088,7 @@ fn headers(img: &image.Image, p: &Plan, shoff: u64, shnum: u64) -> vec.Vec<u8> {
     if p.dy {
         let d = p.dynsec;
         phdr(&mut h, dynamic.PT_DYNAMIC, PF_R | PF_W, d.offset, d.addr, d.addr, d.size, d.size, 8);
+        phdr(&mut h, dynamic.PT_TLS, PF_R, 0, 0, 0, 0, 8, 8);
     }
     if img.opts.gnu_stack { phdr(&mut h, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0, 16); }
     return h;
