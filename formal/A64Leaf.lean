@@ -4,3 +4,10 @@ import A64Leaf.Rel
 import A64Leaf.Sym
 import A64Leaf.Check
 import A64Leaf.Sound
+import A64Leaf.WholeSound
+import A64Leaf.Forever
+import A64Leaf.Witness
+import A64Leaf.Footprint
+import A64Leaf.EntryExists
+import A64Leaf.WitnessMem
+import A64Leaf.Planted

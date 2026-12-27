@@ -1,3 +1,6 @@
+import std.env;
+import std.io;
+
 pub fn add_wrap_i64(a: i64, b: i64) -> i64 {
     return a +% b;
 }
@@ -145,4 +148,68 @@ pub fn sext_i8_to_i64(x: i8) -> i64 {
 
 pub fn sext_i32_to_i64(x: i32) -> i64 {
     return x as i64;
+}
+
+fn load_u8_ref(p: &u8) -> u8 {
+    return unsafe("a reference is valid and aligned") load_u8(p as *const u8);
+}
+
+fn load_i16_ref(p: &i16) -> i16 {
+    return unsafe("a reference is valid and aligned") load_i16(p as *const i16);
+}
+
+fn load_u32_ref(p: &u32) -> u32 {
+    return unsafe("a reference is valid and aligned") load_u32(p as *const u32);
+}
+
+fn load_i32_ref(p: &i32) -> i32 {
+    return unsafe("a reference is valid and aligned") load_i32(p as *const i32);
+}
+
+fn store_u32_ref(p: &mut u32, v: u32) {
+    unsafe("a reference is valid and aligned") {
+        store_u32(p as *mut u32, v);
+    }
+}
+
+fn load_add_store_u32_ref(p: &mut u32, d: u32) -> u32 {
+    return unsafe("a reference is valid and aligned") load_add_store_u32(p as *mut u32, d);
+}
+
+fn main() -> i32 {
+    let n = env.count();
+    let i2: [fn(i64, i64) -> i64; 9] = [add_wrap_i64, sub_wrap_i64, mul_wrap_i64, checked_add_i64, checked_sub_i64, checked_div_i64, shr_wrap_i64, max_i64, branch_max_i64];
+    let u2: [fn(u64, u64) -> u64; 7] = [checked_div_u64, bit_and_u64, bit_or_u64, bit_xor_u64, shl_wrap_u64, shr_wrap_u64, min_u64];
+    let u1: [fn(u64) -> u64; 5] = [bit_not_u64, clz_u64, rev_bits_u64, bswap_u64, sum_to_u64];
+    let neg: [fn(i64) -> i64; 1] = [checked_neg_i64];
+    let rot: [fn(u64, u32) -> u64; 1] = [rotr_u64];
+    let swap: [fn(u32) -> u32; 1] = [bswap_u32];
+    let zu8: [fn(u8) -> u64; 1] = [zext_u8_to_u64];
+    let si8: [fn(i8) -> i64; 1] = [sext_i8_to_i64];
+    let si32: [fn(i32) -> i64; 1] = [sext_i32_to_i64];
+    let l8: [fn(&u8) -> u8; 1] = [load_u8_ref];
+    let l16: [fn(&i16) -> i16; 1] = [load_i16_ref];
+    let l32: [fn(&u32) -> u32; 1] = [load_u32_ref];
+    let li32: [fn(&i32) -> i32; 1] = [load_i32_ref];
+    let st: [fn(&mut u32, u32); 1] = [store_u32_ref];
+    let up: [fn(&mut u32, u32) -> u32; 1] = [load_add_store_u32_ref];
+    let mut acc: i64 = 0;
+    for i in 0..i2.len() {
+        acc = acc +% i2[i](7, 2);
+    }
+    let mut bits: u64 = 0;
+    for i in 0..u2.len() {
+        bits = bits +% u2[i](7, 2);
+    }
+    for i in 0..u1.len() {
+        bits = bits +% u1[i](5);
+    }
+    let z = n - 1;
+    let mut cell: u32 = 3;
+    st[z](&mut cell, 4);
+    bits = bits +% up[z](&mut cell, 5) as u64 +% l32[z](&cell) as u64;
+    bits = bits +% rot[z](9, 3) +% swap[z](1) as u64 +% zu8[z](200) +% l8[z](&3) as u64;
+    acc = acc +% neg[z](4) +% si8[z](-3) +% si32[z](-5) +% l16[z](&-6) as i64 +% li32[z](&-7) as i64;
+    io.print(f"{acc} {bits}\n");
+    return 0;
 }

@@ -10,7 +10,7 @@ def advance (s : State) : State :=
 def isAligned (a : BitVec 64) (n : Nat) : Bool :=
   (a.toNat % n) == 0
 
-private def addWithCarry (wd : Width) (a b : BitVec 64) (carryIn : Bool) : BitVec 64 × Nzcv :=
+def addWithCarry (wd : Width) (a b : BitVec 64) (carryIn : Bool) : BitVec 64 × Nzcv :=
   match wd with
   | .w =>
     let x := a.setWidth 32
@@ -48,7 +48,7 @@ def evalAddSub (op : AddSubOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Opt
     let (r, f) := addWithCarry wd a (~~~b) true
     (r, some f)
 
-private def applyShift (wd : Width) (kind : ShiftKind) (v : BitVec 64) (amt : Nat) : BitVec 64 :=
+def applyShift (wd : Width) (kind : ShiftKind) (v : BitVec 64) (amt : Nat) : BitVec 64 :=
   match wd with
   | .w =>
     let x := v.setWidth 32
@@ -67,7 +67,7 @@ private def applyShift (wd : Width) (kind : ShiftKind) (v : BitVec 64) (amt : Na
     | .asr => v.sshiftRight k
     | .ror => if k == 0 then v else (v >>> k) ||| (v <<< (64 - k))
 
-private def applyExtend (v : BitVec 64) (ext : ExtendKind) (shift : Nat) : BitVec 64 :=
+def applyExtend (v : BitVec 64) (ext : ExtendKind) (shift : Nat) : BitVec 64 :=
   let base : BitVec 64 := match ext with
     | .uxtb => (v.setWidth 8).setWidth 64
     | .uxth => (v.setWidth 16).setWidth 64
@@ -79,7 +79,7 @@ private def applyExtend (v : BitVec 64) (ext : ExtendKind) (shift : Nat) : BitVe
     | .sxtx => v
   base <<< shift
 
-private def evalLogic (op : LogicOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Option Nzcv :=
+def evalLogic (op : LogicOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Option Nzcv :=
   let raw := match op with
     | .and_ | .ands => a &&& b
     | .orr          => a ||| b
@@ -105,14 +105,14 @@ private def rbitLoop (v : BitVec 64) (bits : Nat) : BitVec 64 :=
       go (i + 1) (acc ||| b)
   go 0 0#64
 
-private def byteSwap32 (v : BitVec 32) : BitVec 32 :=
+def byteSwap32 (v : BitVec 32) : BitVec 32 :=
   let b0 := (v &&& 0x0000_00ff#32) <<< 24
   let b1 := (v &&& 0x0000_ff00#32) <<< 8
   let b2 := (v &&& 0x00ff_0000#32) >>> 8
   let b3 := (v &&& 0xff00_0000#32) >>> 24
   b0 ||| b1 ||| b2 ||| b3
 
-private def rev16_32 (v : BitVec 32) : BitVec 32 :=
+def rev16_32 (v : BitVec 32) : BitVec 32 :=
   let b0 := (v &&& 0x00ff_00ff#32) <<< 8
   let b1 := (v &&& 0xff00_ff00#32) >>> 8
   b0 ||| b1
@@ -124,7 +124,7 @@ private def clzLoop (v : BitVec 64) (bits : Nat) : Nat :=
     else go (i + 1) (acc + 1)
   go 0 0
 
-private def evalBitOp (op : BitOp) (wd : Width) (v : BitVec 64) : BitVec 64 :=
+def evalBitOp (op : BitOp) (wd : Width) (v : BitVec 64) : BitVec 64 :=
   match op, wd with
   | .rbit, .w => rbitLoop (State.maskWidth .w v) 32
   | .rbit, .x => rbitLoop v 64
@@ -146,13 +146,13 @@ private def evalBitOp (op : BitOp) (wd : Width) (v : BitVec 64) : BitVec 64 :=
   | .clz, .w => BitVec.ofNat 64 (clzLoop v 32)
   | .clz, .x => BitVec.ofNat 64 (clzLoop v 64)
 
-private def evalUdiv (wd : Width) (a b : BitVec 64) : BitVec 64 :=
+def evalUdiv (wd : Width) (a b : BitVec 64) : BitVec 64 :=
   let na := (State.maskWidth wd a).toNat
   let nb := (State.maskWidth wd b).toNat
   if nb == 0 then 0#64
   else State.maskWidth wd (BitVec.ofNat 64 (na / nb))
 
-private def evalSdiv (wd : Width) (a b : BitVec 64) : BitVec 64 :=
+def evalSdiv (wd : Width) (a b : BitVec 64) : BitVec 64 :=
   match wd with
   | .w =>
     let x := (a.setWidth 32).toInt
@@ -165,7 +165,7 @@ private def evalSdiv (wd : Width) (a b : BitVec 64) : BitVec 64 :=
     if y == 0 then 0#64
     else BitVec.ofInt 64 (Int.tdiv x y)
 
-private def evalExtr (wd : Width) (vn vm : BitVec 64) (lsb : Nat) : BitVec 64 :=
+def evalExtr (wd : Width) (vn vm : BitVec 64) (lsb : Nat) : BitVec 64 :=
   match wd with
   | .w =>
     let concat := ((vn.setWidth 32).setWidth 64 <<< 32) ||| (vm.setWidth 32).setWidth 64
@@ -649,7 +649,7 @@ def step (s : State) : StepOut :=
     | none => .fault (.memUnmapped s.pc) s
     | some rawWord =>
       match decode rawWord with
-      | none       => .fault (.illegalInsn rawWord) s
+      | none       => .unmodeled rawWord s
       | some instr => execInstr s rawWord instr
 
 def applyOutside (q : OutsideQ) (a : OutsideA) (s : State) : StepOut :=

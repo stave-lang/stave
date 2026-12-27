@@ -88,9 +88,9 @@ theorem step_unmapped_pc (s : State) (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s
   unfold step isAligned
   simp [ha, hm]
 
-theorem step_illegal_word (s : State) (w : BitVec 32)
+theorem step_unknown_word_unmodeled (s : State) (w : BitVec 32)
     (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s.pc = some w) (hd : decode w = none) :
-    step s = .fault (.illegalInsn w) s := by
+    step s = .unmodeled w s := by
   unfold step isAligned
   simp [ha, hm, hd]
 
@@ -390,8 +390,8 @@ theorem example_unaligned_pc :
   refine ⟨{ State.empty with pc := 2#64 }, ?_⟩
   exact step_unaligned_pc _ (by decide)
 
-theorem example_illegal_word :
-    ∃ (s : State) (w : BitVec 32), step s = .fault (.illegalInsn w) s := by
+theorem example_unknown_word :
+    ∃ (s : State) (w : BitVec 32), step s = .unmodeled w s := by
   let s : State := { State.empty with
     mem := fun a =>
       if a = 0#64 then some 0xff#8
@@ -400,6 +400,6 @@ theorem example_illegal_word :
       else if a = 3#64 then some 0xff#8
       else none }
   refine ⟨s, 0xffff_ffff#32, ?_⟩
-  exact step_illegal_word s 0xffff_ffff#32 (by decide) (by rfl) (by decide)
+  exact step_unknown_word_unmodeled s 0xffff_ffff#32 (by decide) (by rfl) (by decide)
 
 end A64

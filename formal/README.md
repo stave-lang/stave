@@ -626,7 +626,13 @@ The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake ex
 on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skipped), and when
 `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
 `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
-that compiler. The required `check` job does not wait on `formal`.
+that compiler. It also runs the planted faults of `a64leaf` and requires that `a64leaf` accepts the functions named in
+`scripts/a64leaf/accepted.txt`.
+
+The required `check` job fails when `formal` failed, was cancelled or was skipped. Only for a docs-only change `formal` is
+skipped and `check` passes. So a change of the compiler alone can fail `check` here: when the machine code of a listed function has a new form that
+the checker does not know. Read the new code first. If it is right, teach `A64Leaf/Check.lean` the form, or take the name out of the
+list and say so in the pull request.
 
 ```
 irwf check TEXT..
@@ -712,10 +718,65 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
 
 ## `A64Leaf`
 
-`A64Leaf` is the executable translation-validation checker and soundness proof library for
-AArch64 leaf functions (`formal/A64Leaf/`), with CLI executable `a64leaf`
-(`lake exe a64leaf`). It validates compiled AArch64 machine code against the shared IR
-semantics (`Ir`) using `A64.decode` and `A64.step`, treating `stave.map 1` as an untrusted hint.
+`A64Leaf` checks the AArch64 machine code of one leaf function against its IR, and proves that the check is right.
+The checker `checkLeaf` runs both sides symbolically, block by block, with the IR semantics `Ir` and the machine model
+`A64` (`A64.decode`, `A64.step`). The hint that `checkLeaf` takes from the map `stave.map 1` is not trusted: the theorems hold for every hint,
+so a wrong hint can make the checker refuse and never makes it accept wrong code. The trap environment `TrapEnv` is trusted: the
+address of the trap handler, and the table that gives the kind and place of a trap instruction.
+
+### What is proved
+
+The theorems of the first five rows share these premises: `checkLeaf` accepted, the layout has the frame mode of the hint, and `EntryRel`
+holds for the machine state at the call. The rows name what they need besides. `EntryRel` says that the code is in memory, `pc` and `sp` are where the layout
+puts them, the arguments are in their registers extended to 64 bits, the stack frame is mapped, the memory of the IR and of
+the machine agree, and code, frame and IR memory lie apart. Loops, traps and frames with spills are included. Only the axioms `propext`,
+`Classical.choice` and `Quot.sound` are used; `Axioms.lean` checks it.
+
+| Theorem | Says |
+|---|---|
+| `checkLeaf_sound` | an IR run that ends, and whose loads read only written bytes, is matched by a machine run. For a return (`ExitRel`): at the return address, same value, same memory, `sp` and the registers `x19` to `x30` as at the call. For a trap (`TrapRel`): at a `brk` or `udf` for which `TrapEnv` gives the same kind and place, or at the first instruction of the trap handler with them in `w0` and `w1`; same memory |
+| `checkLeaf_sound_ret_footprint`, `checkLeaf_sound_trap_footprint` | the same, and every mapped byte outside the live regions of the IR and the function's own frame keeps its value |
+| `leaf_forever` | an IR run that never ends, and whose loads read only written bytes, is matched by a machine run that never reaches the return address or a trap |
+| `leaf_machine_run` | the other direction, also when the IR reads bytes nobody wrote: the IR can go wrong, or the machine reaches an end the IR can reach, or both run forever |
+| `leaf_every_run`, `leaf_forever_iff` | when no IR run reads an unwritten byte (`ReadsInit`): every IR run is wrong or is the one the machine does; and if the IR can not go wrong, it runs forever exactly when the machine does |
+| `Source.source_sound` | from the IR before the optimizer: `IrGate` ran on the texts of all stages with the report `r`, `checkLeaf` accepts the code against `r.last`, and `Source.Entry` holds, which is `EntryRel` said of the first IR. Then the first IR has a run that goes wrong or that the machine matches (return, trap or forever). `r.last` is the last text, except that a function a stage was refused for keeps its version from before that stage |
+| `Source.source_sound_mixed` | the same for `IrGate` with stages that rest on assumptions |
+| `Source.source_promise` | when every run of the first IR is right, ends without a trap and returns only what `P` allows, the machine code returns such a value and memory |
+| `checkLeaf_entry_exists` | `EntryRel` can be met for every accepted function, given an aligned code base, room for the frame and a return address outside the code. The state has zero arguments and an empty IR memory, so a function that reads or writes memory goes wrong from it; `WitnessMem` has a state with memory |
+
+`Witness`, `WitnessMem` and `Forever.Spin` apply the theorems to concrete code: a loop, a frame with spills and
+a store, an overflow trap, and an endless loop. `Source.Pick` has a function of four IR blocks and its machine code for a one-block form of it.
+The one-block form and the certificate for the step between them are written by hand, so `Pick` uses `Source.matched`, on which `source_sound` rests. No
+example in the kernel goes through `source_sound` itself. `Planted` proves in the kernel that single faults are refused, each beside an accepted twin.
+
+### What is not proved
+
+- Only what the checker accepts: leaf functions with at most eight integer, `bool`, `char` or thin pointer parameters. Calls, floats, SIMD,
+  slices, structs and enums as parameters or results, atomics and threads are refused. Weak memory is not modelled.
+- The checker refuses much correct code. In a release build of the compiler for `aarch64-linux`, counted when this section was written, it
+  accepted 1579 of 17045 functions. 1426 of them are instances of six tiny helpers of `std`, such as `mem.type_size` and `Vec.len`. Each of the 1579 has
+  one block, and 4 have a trap. Only 34 of the 1579 can still be reached in that program, which has 9933 reachable functions: the calls of most others
+  were inlined, and their code stays in the image. The loops it accepts are the ones in `Witness`, `Forever.Spin` and `planted.py`.
+- The ARM model itself is trusted. So are the semantics of the IR, the way from Stave source to the first IR text, the ELF file and the loader.
+- The trap environment is trusted. For `udf` the kind and the place come from the trap table alone, for `brk` the place does. For a call
+  of the trap handler the statement ends at the handler's first instruction, and what the handler does is not covered.
+- `EntryRel` is an assumption about the caller. Nothing proves that compiled callers meet it. A C caller does not have to extend narrow arguments.
+- Nothing is said about the machine when the IR can go wrong. For a run that never ends nothing is said about memory: only that
+  every step succeeds and that neither the return address nor a trap is reached.
+- `x18` and the vector registers are not mentioned in `ExitRel`. Stack overflow is outside: the frame is assumed to be mapped, and
+  no theorem speaks of a guard page (`Layout.guardSpan` may be empty).
+- In the model a mapped byte can be read and written, and a plain load or store needs no alignment. A write to a read-only page and the
+  alignment fault of a machine with its MMU off are outside.
+- Signals and interrupts are not modelled. The checker refuses an access to the own frame below the current `sp`, where a handler on the same
+  stack may write (`symFrameAddrCheck_not_below_sp`), but no theorem has a handler in it.
+- The footprint is proved for `checkLeaf_sound`, and is not part of `leaf_machine_run` or the `Source` theorems.
+- No program runs the whole chain of `source_sound`. `a64leaf` reads the last IR text alone and `irproof` reads all texts
+  together, so an accepted run of both does not yet give the premises of the theorem.
+- The program `a64leaf` around `checkLeaf` is not proved: reading the files and finding the bytes of a function by the map. `--base` has to be
+  the address the code is loaded at, and `--linked` or the trap table has to name the real trap handler. `corpus.py` takes the handler from the
+  symbol table of the image and compares name, address and size of every function in the map with it.
+
+### Files
 
 - `A64Leaf/Map.lean`: parser for `stave.map 1` and refusal diagnostics.
 - `A64Leaf/Spec.lean`: leaf subset predicates, stopped execution relations
@@ -728,18 +789,23 @@ semantics (`Ir`) using `A64.decode` and `A64.step`, treating `stave.map 1` as an
 - `A64Leaf/Sym.lean`: symbolic expressions, flags, conditions, normalization, entailment, and
   unsatisfiability with soundness proofs.
 - `A64Leaf/Check.lean`: executable block-by-block symbolic checker `checkLeaf`.
-- `A64Leaf/A64Sound.lean`: register/memory/flag/shift/extend/bit/logic soundness lemmas.
-- `A64Leaf/IrSound.lean`: IR operand, `ValRep`, and disjoint-memory frame-write lemmas.
-- `A64Leaf/PrologueSound.lean`: code-fetch, trap-stub (`brk`/`udf`), and pair-matching lemmas.
-- `A64Leaf/Sound.lean`: prologue soundness (`checkPrologue_frameless_nop_step`,
-  `checkPrologueFrameless_sound`, `checkPrologue_leafFrame_stp_mov`,
-  `checkPrologue_leafFrame_sub_sound`), pair-matching soundness (`checkMatchPair_ret_sound`,
-  `checkMatchPair_trap_sound`, `checkMatchPair_trap_call_sound`), frameless entry soundness
-  (`checkLeaf_sound_frameless_entry`, `checkLeaf_sound_frameless_entry_any_hint`), and
-  kernel-checked witnesses.
-- `A64LeafMain.lean`: CLI executable `lake exe a64leaf`.
-- `scripts/a64leaf/leaf_suite.stv`: 33 leaf functions for exercising the checker.
-- `scripts/a64leaf/planted.py`: planted-fault regression suite.
+- `A64Leaf/{A64Sound,SymA64*}.lean`: soundness of the symbolic machine run.
+- `A64Leaf/{IrSound,SymIr*}.lean`: soundness of the symbolic IR run.
+- `A64Leaf/{PrologueSound,Sound,FrameSound}.lean`: code fetch, trap stubs, prologues, frames, and matching of block ends.
+- `A64Leaf/{BlockSound,WholeDefs,WholeSound}.lean`: one block, then the whole function (`checkLeaf_blocks`, `checkLeaf_sound`).
+- `A64Leaf/{Forever,Footprint,EntryExists,Source}.lean`: the other theorems of the table. `Source.lean` needs `IrGate`, so
+  `A64Leaf.lean` does not import it; `lake build A64Leaf` builds it all the same.
+- `A64Leaf/{Witness,WitnessMem,Planted}.lean`: concrete code, accepted and refused.
+- `A64LeafMain.lean`: CLI executable `lake exe a64leaf`. `--linked ADDR` is for the code of a linked image: the relocations of
+  the map count as applied, the trap handler is at `ADDR`, and a frameless function is checked from its first instruction. A map
+  with a function that the IR does not have or calls otherwise is an error. A function the map does not name is not checked, and one
+  whose range or address in the map does not fit the file is refused.
+- `scripts/a64leaf/leaf_suite.stv`: 39 leaf functions for exercising the checker, and a `main` that keeps them in the image.
+- `scripts/a64leaf/planted.py`: planted faults in code, IR and map that `a64leaf` must refuse, and the unchanged functions it must accept.
+- `scripts/a64leaf/corpus.py`: builds a program with `--release` for `aarch64-linux`, runs `a64leaf --records --linked`
+  on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
+  checker and every known obstacle of each function.
+- `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, job `formal`).
 
 ## `Ir.Eval`, `IrCode.Rules`, and `irlean`
 
