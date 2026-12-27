@@ -1934,8 +1934,6 @@ struct Dead {
     trap: vec.Vec<u32>,
 }
 
-// Whether instruction `q`, a trapping int op (`add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr`,
-// `neg`) on int constants only, traps whenever it runs.
 fn always_traps(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> bool {
     let row = bm.inst_row.as_slice()[q] as usize;
     let op = m.ins_op.as_slice()[row];
@@ -1947,8 +1945,11 @@ fn always_traps(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> bool {
     if c.k != vtypes.K_INT { return false; }
     let t = arith.IntTy.new(c.bits as% u8, c.signed);
     let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-    let (ok_a, a) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
-    if !ok_a || !t.fits(a) { return false; }
+    let (known_a, value_a) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
+    let by_second = op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM || op == ops.IR_T_KW_SHL || op == ops.IR_T_KW_SHR;
+    if !known_a && !by_second { return false; }
+    let a = if known_a then value_a else arith.I128_ZERO;
+    if !t.fits(a) { return false; }
     let mut r: Result<u64, u8> = Result.Err(arith.E_OP);
     if n == 1 {
         r = arith.fold_unary(op, t, a.lo);
@@ -1963,8 +1964,6 @@ fn always_traps(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> bool {
     };
 }
 
-// The value of the condition of block `b`'s `cbr` when it is one on every run: a compare of two
-// int operands that fold (`bfacts_fold.fold_no_emit`) to constants. (false, _) otherwise.
 fn const_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, b: usize) -> (bool, bool) {
     let top = m.blk_topnd.as_slice()[bm.blo + b];
     if top == NONE { return (false, false); }
@@ -1976,25 +1975,37 @@ fn const_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, b: usize) -> (bool, bo
     let op = m.ins_op.as_slice()[row];
     if !vtypes.is_compare(op) || m.ins_opnd_n.as_slice()[row] != 2 { return (false, false); }
     let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-    let mut k0 = arith.I128_ZERO;
-    let mut k1 = arith.I128_ZERO;
+    let mut low = [arith.I128_ZERO; 2];
+    let mut high = [arith.I128_ZERO; 2];
     let mut typed = false;
+    let mut open = false;
     for j in 0..2usize {
         let o = bfacts_fold.opnd_at(m, ol + j);
+        let mut range = arith.IntTy.new(64, false);
         if o.kind == model.O_VALUE {
-            if (o.id as usize) >= bm.nv || vtypes.classify(m, m.val_ty.as_slice()[bm.vlo + o.id as usize]).k != vtypes.K_INT { return (false, false); }
+            if (o.id as usize) >= bm.nv { return (false, false); }
+            let c = vtypes.classify(m, m.val_ty.as_slice()[bm.vlo + o.id as usize]);
+            if c.k != vtypes.K_INT { return (false, false); }
+            range = arith.IntTy.new(c.bits as% u8, c.signed);
             typed = true;
         } else if o.kind != model.O_CONST {
             return (false, false);
         }
         let (ok, t) = bfacts_fold.fold_no_emit(m, bm, o);
-        if !ok || t.node != bfacts_fold.ZERO { return (false, false); }
-        if j == 0 { k0 = bfacts_fold.term_k(t); } else { k1 = bfacts_fold.term_k(t); }
+        if ok && t.node == bfacts_fold.ZERO {
+            low[j] = bfacts_fold.term_k(t);
+            high[j] = low[j];
+        } else {
+            if o.kind != model.O_VALUE || open || op == ops.IR_T_KW_EQ || op == ops.IR_T_KW_NE { return (false, false); }
+            open = true;
+            low[j] = range.min();
+            high[j] = range.max();
+        }
     }
     if !typed { return (false, false); }
-    return match arith.wide_cmp(op, k0, k1) {
-        Result.Ok(v) => (true, v != 0),
-        Result.Err(_) => (false, false),
+    return match (arith.wide_cmp(op, low[0], low[1]), arith.wide_cmp(op, high[0], high[1])) {
+        (Result.Ok(v), Result.Ok(w)) => (v == w, v != 0),
+        _ => (false, false),
     };
 }
 
@@ -2044,15 +2055,30 @@ fn ensure_dead(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, dd: &mut
     }
 }
 
-// Level-`opt` rule: access `i` never runs when no run enters its block (`Dead.live`) or an
-// instruction before it in its block traps on every run. It needs no guard.
-fn dead_access(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, dd: &mut Dead, i: u32) -> bool {
+fn dead_access(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, dd: &mut Dead, i: u32) -> bool {
     if !opt_rules(m, bm) { return false; }
     ensure_dead(m, bm, g, dd);
     let bk = bm.block_of.as_slice()[i as usize] as usize;
     if bk >= g.nb || !dd.live.as_slice()[bk] { return true; }
     let t = dd.trap.as_slice()[bk];
-    return t != NONE && t < i;
+    if t != NONE && t < i { return true; }
+    let seeds: [u32; 0] = [];
+    let mut nodes = vec.Vec::<u32>.new();
+    let mut used = vec.Vec::<u32>.new();
+    let fg = fx.graph();
+    return below_type(m, bm, fg, g, bk as% u32, i) || bfacts.contradiction(fg, g, bk as% u32, i, &seeds, &mut nodes, &mut used);
+}
+
+fn below_type(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, bk: u32, i: u32) -> bool {
+    for k in 0..fg.frm.len() {
+        let e = &fg.fact.as_slice()[k];
+        if e.to != bfacts_fold.ZERO || !bfacts.holds(g, e.blk, e.after, bk, i) { continue; }
+        let (kind, v, _) = bfacts_fold.node_of(fg.frm.as_slice()[k]);
+        if kind != witness.ND_VAL { continue; }
+        let (ok, signed, bits) = bfacts_fold.int_ty(m, bm, v);
+        if ok && !arith.i128_le(arith.i128_int_range(bits, signed).0, e.w) { return true; }
+    }
+    return false;
 }
 
 pub fn unguarded_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_bad: &mut Unguardeds) {
@@ -2129,7 +2155,7 @@ pub fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &
         let i = acc_qi.as_slice()[ai];
         let kind = acc_kind.as_slice()[ai];
         let (guarded, gk, gval, pr) = guard_of(m, bm, g, fx, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, rl, i, kind);
-        if !guarded && dead_access(m, bm, g, &mut dd, i) { continue; }
+        if !guarded && dead_access(m, bm, g, fx, &mut dd, i) { continue; }
         if guarded {
             if !out_ok.keep { continue; }
             out_ok.func.push(bm.f as% u32);

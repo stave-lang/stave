@@ -1893,6 +1893,22 @@ test fn release_inlined_const_cond_bounds_builds() {
     debug.assert(is_x64_elf(rel.elf.as_slice()), "release build emits ELF");
 }
 
+test fn release_builds_when_a_length_or_a_count_becomes_0() {
+    let programs = [
+        ("a test below an empty array", "fn steps(first: usize) -> usize {\n    let mut x = first;\n    let mut n = 0usize;\n    while x != 1usize {\n        x = if x & 1usize == 0usize then x / 2usize else 3usize * x + 1usize;\n        n += 1usize;\n    }\n    return n;\n}\nfn best(xs: &[u32], at: usize) -> u32 {\n    if at < xs.len() { return xs[at] ^ xs[0usize]; }\n    return 0u32;\n}\nfn main() -> i32 {\n    let none: [u32; 0] = [];\n    return best(&none, steps(27usize)) as% i32;\n}\n"),
+        ("a sum at most an empty array", "fn steps(first: usize) -> usize {\n    let mut x = first;\n    let mut n = 0usize;\n    while x != 1usize {\n        x = if x & 1usize == 0usize then x / 2usize else 3usize * x + 1usize;\n        n += 1usize;\n    }\n    return n;\n}\nfn f(xs: &[u32], at: usize) -> u32 {\n    if at + 1usize <= xs.len() { return xs[0usize]; }\n    return 0u32;\n}\nfn main() -> i32 {\n    let none: [u32; 0] = [];\n    return f(&none, steps(27usize)) as% i32;\n}\n"),
+        ("a count of 0", "fn steps(first: usize) -> usize {\n    let mut x = first;\n    let mut n = 0usize;\n    while x != 1usize {\n        x = if x & 1usize == 0usize then x / 2usize else 3usize * x + 1usize;\n        n += 1usize;\n    }\n    return n;\n}\nfn f(xs: &[u32], i: usize, n: usize) -> u32 {\n    if n > xs.len() { return 8u32; }\n    if i < n { return xs[0usize]; }\n    return 0u32;\n}\nfn main() -> i32 {\n    let a: [u32; 3] = [1u32, 2u32, 3u32];\n    return f(&a[steps(2usize)..3usize], steps(27usize), 0usize) as% i32;\n}\n"),
+        ("a remainder by 0", "fn steps(first: usize) -> usize {\n    let mut x = first;\n    let mut n = 0usize;\n    while x != 1usize {\n        x = if x & 1usize == 0usize then x / 2usize else 3usize * x + 1usize;\n        n += 1usize;\n    }\n    return n;\n}\nfn pick(xs: &[u32], n: usize) -> u32 {\n    if n > xs.len() { return 0u32; }\n    return xs[steps(27usize) % n];\n}\nfn main() -> i32 {\n    let a: [u32; 3] = [1u32, 2u32, 3u32];\n    return pick(&a, 0usize) as% i32;\n}\n"),
+    ];
+    for k in 0..programs.len() {
+        let (what, src) = programs[k];
+        for target in ["x86_64-linux", "aarch64-linux", "wasm32+simd128"] {
+            let r = run_with_dir("app", false, "", "", src, true, true, target, Option.None, 0, "", false);
+            debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, what);
+        }
+    }
+}
+
 test fn body_diags_at_fn_name_cover_body_error_without_hiding_other_decl_errors() {
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str("app");

@@ -649,9 +649,13 @@ constant `k` or proved below `m` and `n` is a slice length; a reload index from 
 potentially writing op on a path from that `load` to the reload that does not pass it again; and a
 block-param + constant index when length is fixed above and every incoming edge proves
 `arg + const < len`. An access needs no guard when it never runs: a trapping int op (`add`,
-`sub`, `mul`, `div`, `rem`, `shl`, `shr`, `neg`) on int constants that traps precedes it in its
-block, or no path from the entry reaches its block without passing such an op or along an edge of
-a `cbr` whose condition, a compare of two int operands that fold to constants, never takes it.
+`sub`, `mul`, `div`, `rem`, `shl`, `shr`, `neg`) that traps on every run precedes it in its block
+(its operands are int constants, or its second one is a constant 0 of `div` / `rem` or a constant
+shift amount that is too large); or no path from the entry reaches its block without passing such
+an op or along an edge of a `cbr` whose condition never takes it (a compare of two int operands that
+fold to constants, or `lt`, `le`, `gt`, `ge` with one such operand that no value of the other's
+type meets, or that every value meets); or the facts that hold at the access contradict each other
+(`i + 1 <= 0`).
 
 Planned commands (exit codes as above):
 
