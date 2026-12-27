@@ -879,10 +879,11 @@ does not model as borrowed.
 
 ## Memory facts: which accesses a pass may tell apart
 
-**Status.** Two uses are built: the removal of checks reads an int field behind a `&` param as
+**Status.** Three uses are built: the removal of checks reads an int field behind a `&` param as
 fixed ("Removed checks", by LB below), and the phase `mem` of release builds reuses, moves, and
 narrows loads (opt-memory.md: uses 1 and 3 below by LB, LC, LR, and O3; LA and LD only behind the
-switch `mem = 2`, which is off; uses 2 and 4 not at all). Its walk is coarser than the analysis
+switch `mem = 2`, which is off; use 4 not at all). Use 2 is built for one case, a loop that fills a
+slot (opt-loops.md section 7, by LC and O7). The walk of `mem` is coarser than the analysis
 below: a slot that escapes anywhere has escaped everywhere, a slot whose address is stored or is a
 block argument has escaped, and D5, D7, and D8 end a path instead of following it. One unit test per
 row D1 to D10 and per exception of the protected params fails when the row is dropped. A further
@@ -998,7 +999,13 @@ touches `s`.
    counts as a read. Across a trap, or a loop that may not end, only for bytes inside ρ of a
    `w` param or of a slot with no escape, and only in a build where a trap ends the process (O7:
    not a GPU kernel, wasm32, or a C library): no other thread reads them (O2, LC) and nothing
-   reads them after the trap.
+   reads them after the trap. *The built case:* the stores of a fill loop to a slot `s` with no
+   escape in the whole body. The walk follows the one path behind the loop, and on it each byte the
+   loop wrote is stored again before a load through a member of M(s) reads it. A call, an intrinsic,
+   and a fence end the walk, so by LC nothing else reads `s` before. Two fills of one slot may go
+   together: no byte is read between the first and the second, nor between the second and the stores
+   that end its walk. The loop holds only removable instructions and its count is a constant, so it
+   ends and traps nowhere.
 3. *A load moved out of a loop.* The load of an invariant address moves to the preheader when
    no instruction of the loop may write its bytes (as in 1, calls included) and either the
    bytes are inside ρ of a protected param, or in a slot with no escape, or among the bytes of

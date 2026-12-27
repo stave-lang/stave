@@ -1,0 +1,448 @@
+import cg;
+import func;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import std.debug;
+import std.vec;
+
+const LDR_X: u32 = 0xf940_0000;
+const STR_X: u32 = 0xf900_0000;
+const LDR_W: u32 = 0xb940_0000;
+const STR_W: u32 = 0xb900_0000;
+const LDR_B: u32 = 0x3940_0000;
+const LDR_H: u32 = 0x7940_0000;
+const LDRSH_X: u32 = 0x7980_0000;
+const LDR_D: u32 = 0xfd40_0000;
+const LDR_W_IDX: u32 = 0xb860_7800;
+const STR_W_IDX: u32 = 0xb820_7800;
+
+fn words(f: usize, release: bool) -> vec.Vec<u32> {
+    let rows = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "decl d0 struct t.Rec",
+        "decl d1 struct t.Inner",
+        "type t0 int u 64",
+        "type t1 int u 32",
+        "type t2 int u 8",
+        "type t3 int s 16",
+        "type t4 float 64",
+        "type t5 float 16",
+        "type t6 int u size",
+        "type t7 array t0 5000",
+        "type t8 adt d0",
+        "type t9 adt d1",
+        "type t10 ref t9",
+        "type t11 ref mut t8",
+        "type t12 ref mut t9",
+        "type t13 ptr mut t0",
+        "type t14 ptr mut t1",
+        "type t15 ptr mut t2",
+        "type t16 ptr mut t3",
+        "type t17 ptr mut t4",
+        "type t18 ptr mut t5",
+        "type t19 ptr const t0",
+        "type t20 ptr mut t7",
+        "type t21 ptr const t1",
+        "type t22 ptr mut t10",
+        "type t23 array t1 8",
+        "type t24 ptr mut t23",
+        "type t25 ptr mut t11",
+        "type t26 bool",
+        "type t27 ptr mut t13",
+        "type t28 ref mut t29",
+        "type t29 slice t1",
+        "type t30 ptr mut t28",
+        "shape t8 struct t0 t1 t2 t3 t4 t5 t9 t23 t28 t7 t0",
+        "shape t9 struct t0 t0 t1",
+        "fn @0 t.callee() {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @1 t.each_field(t11) -> t0 {",
+        "b0(%0: t11):",
+        "  %1 = addr.field t13 %0 0",
+        "  %2 = load t0 %1",
+        "  %3 = addr.field t14 %0 1",
+        "  %4 = load t1 %3",
+        "  %5 = addr.field t15 %0 2",
+        "  %6 = load t2 %5",
+        "  %7 = addr.field t16 %0 3",
+        "  %8 = load t3 %7",
+        "  %9 = addr.field t17 %0 4",
+        "  %10 = load t4 %9",
+        "  store () %9 %10",
+        "  store () %3 %4",
+        "  store () %5 %6",
+        "  store () %7 %8",
+        "  ret %2",
+        "}",
+        "fn @2 t.nested_and_cast(t11) -> t0 {",
+        "b0(%0: t11):",
+        "  %1 = addr.field t12 %0 6",
+        "  %2 = addr.field t13 %1 1",
+        "  %3 = cast t19 %2",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+        "fn @3 t.shared_field(t11, t0) {",
+        "b0(%0: t11, %1: t0):",
+        "  %2 = addr.field t12 %0 6",
+        "  %3 = addr.field t13 %2 1",
+        "  %4 = load t0 %3",
+        "  %5 = xor t0 %4 %1",
+        "  store () %3 %5",
+        "  ret",
+        "}",
+        "fn @4 t.too_far(t11) -> t0 {",
+        "b0(%0: t11):",
+        "  %1 = addr.field t13 %0 10",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @5 t.half(t11, t18) {",
+        "b0(%0: t11, %1: t18):",
+        "  %2 = addr.field t18 %0 5",
+        "  %3 = load t5 %2",
+        "  store () %1 %3",
+        "  ret",
+        "}",
+        "fn @6 t.fat(t11, t30) {",
+        "b0(%0: t11, %1: t30):",
+        "  %2 = addr.field t30 %0 8",
+        "  %3 = load t28 %2",
+        "  store () %1 %3",
+        "  ret",
+        "}",
+        "fn @7 t.over_call(t11) -> t0 {",
+        "b0(%0: t11):",
+        "  %1 = addr.field t13 %0 10",
+        "  %2 = addr.field t14 %0 1",
+        "  call () @0",
+        "  %3 = load t1 %2",
+        "  %4 = cast t0 %3",
+        "  ret %4",
+        "}",
+        "fn @8 t.escapes(t11, t27) -> t0 {",
+        "b0(%0: t11, %1: t27):",
+        "  %2 = addr.field t12 %0 6",
+        "  %3 = addr.field t13 %2 1",
+        "  store () %1 %3",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+        "fn @9 t.shared_elem(t14, t6, t1) {",
+        "b0(%0: t14, %1: t6, %2: t1):",
+        "  %3 = addr.elem t14 %0 %1",
+        "  %4 = load t1 %3",
+        "  %5 = xor t1 %4 %2",
+        "  store () %3 %5",
+        "  ret",
+        "}",
+        "fn @10 t.shared_elem_bad_user(t14, t6, t27) -> t1 {",
+        "b0(%0: t14, %1: t6, %2: t27):",
+        "  %3 = addr.elem t14 %0 %1",
+        "  %4 = load t1 %3",
+        "  %5 = cast t13 %3",
+        "  store () %2 %5",
+        "  ret %4",
+        "}",
+        "fn @11 t.walk(t13, t0) -> t0 {",
+        "b0(%0: t13, %1: t0):",
+        "  br b1(%0, 0)",
+        "b1(%2: t13, %3: t0):",
+        "  %4 = cast t27 %2",
+        "  %5 = addr.elem t13 %2 3",
+        "  %6 = load t0 %5",
+        "  %7 = load t13 %4",
+        "  %8 = add.wrap t0 %3 %6",
+        "  store () %5 %8",
+        "  %9 = lt t26 %8 %1",
+        "  cbr %9 b1(%7, %8) b2()",
+        "b2():",
+        "  ret %8",
+        "}",
+        "fn @12 t.unaligned_sum(t15) -> t1 {",
+        "b0(%0: t15):",
+        "  %1 = addr.elem t15 %0 1",
+        "  %2 = cast t21 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+        "fn @13 t.slot_fields(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = slot t12",
+        "  %3 = addr.field t13 %2 0",
+        "  store () %3 %0",
+        "  %4 = addr.field t14 %2 2",
+        "  store () %4 %1",
+        "  call () @0",
+        "  %5 = addr.field t13 %2 0",
+        "  %6 = load t0 %5",
+        "  ret %6",
+        "}",
+        "fn @14 t.limits(t20) -> t0 {",
+        "b0(%0: t20):",
+        "  %1 = addr.elem t13 %0 4095",
+        "  %2 = load t0 %1",
+        "  %3 = addr.elem t13 %0 4096",
+        "  %4 = load t0 %3",
+        "  %5 = add.wrap t0 %2 %4",
+        "  ret %5",
+        "}",
+        "fn @15 t.walk_elem(t27, t6, t0) -> t0 {",
+        "b0(%0: t27, %1: t6, %2: t0):",
+        "  br b1(%0, %1)",
+        "b1(%3: t27, %4: t6):",
+        "  %5 = addr.elem t27 %3 %4",
+        "  %6 = load t13 %5",
+        "  %7 = cast t27 %6",
+        "  %8 = addr.elem t27 %3 0",
+        "  %9 = load t13 %8",
+        "  store () %5 %9",
+        "  %10 = load t0 %6",
+        "  %11 = cast t6 %10",
+        "  %12 = lt t26 %10 %2",
+        "  cbr %12 b1(%7, %11) b2()",
+        "b2():",
+        "  ret %10",
+        "}",
+        "fn @16 t.index_loop(t14, t6, t1) {",
+        "b0(%0: t14, %1: t6, %2: t1):",
+        "  br b1(0)",
+        "b1(%3: t6):",
+        "  %4 = lt t26 %3 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = addr.elem t14 %0 %3",
+        "  %6 = load t1 %5",
+        "  %7 = add.wrap t6 %3 1",
+        "  %8 = xor t1 %6 %2",
+        "  store () %5 %8",
+        "  br b1(%7)",
+        "b3():",
+        "  ret",
+        "}",
+        "fn @17 t.field_loop(t11, t1) -> t3 {",
+        "b0(%0: t11, %1: t1):",
+        "  br b1(%1, 0)",
+        "b1(%2: t1, %3: t3):",
+        "  %4 = addr.field t16 %0 3",
+        "  %5 = load t3 %4",
+        "  %6 = xor t3 %3 %5",
+        "  %7 = sub.wrap t1 %2 1",
+        "  %8 = ne t26 %7 0",
+        "  cbr %8 b1(%7, %6) b2()",
+        "b2():",
+        "  ret %6",
+        "}",
+        "fn @18 t.first_field(t25, t27) {",
+        "b0(%0: t25, %1: t27):",
+        "  %2 = load t11 %0",
+        "  %3 = addr.field t13 %2 0",
+        "  store () %1 %3",
+        "  ret",
+        "}",
+        "fn @19 t.first_field_shared(t25, t27) {",
+        "b0(%0: t25, %1: t27):",
+        "  %2 = load t11 %0",
+        "  %3 = addr.field t13 %2 0",
+        "  %4 = addr.field t13 %2 10",
+        "  store () %1 %3",
+        "  store () %1 %4",
+        "  ret",
+        "}",
+    ];
+    let mut text = vec.Vec::<u8>.with_capacity(4096);
+    for i in 0..rows.len() {
+        bytes.push_str(&mut text, rows[i]);
+        text.push(10u8);
+    }
+    let ld = load.load(text.as_slice());
+    debug.assert(ld.ok(), "address texts verify");
+    let cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    let mut out = vec.Vec::<u32>.new();
+    match func.compile(&ld.m, &cx, f as% u32) {
+        Result.Ok(c) => {
+            let raw = c.code.code.as_slice();
+            for i in 0..raw.len() / 4 {
+                out.push((raw[4 * i] as u32) | ((raw[4 * i + 1] as u32) << 8) | ((raw[4 * i + 2] as u32) << 16) | ((raw[4 * i + 3] as u32) << 24));
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "address text compiles"); }
+    }
+    return out;
+}
+
+fn find_at(ws: &[u32], base: u32, imm: u32) -> Option<u32> {
+    let mut found: Option<u32> = Option.None;
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffff_fc00u32) == (base | (imm << 10)) { found = Option.Some(ws[i]); }
+    }
+    return found;
+}
+
+fn at_off(ws: &[u32], base: u32, imm: u32) -> bool {
+    return find_at(ws, base, imm).is_some();
+}
+
+fn rn_of(w: u32) -> u32 {
+    return (w >> 5) & 31;
+}
+
+fn addr_adds(ws: &[u32]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        let w = ws[i];
+        let imm = (w & 0xff80_0000u32) == 0x9100_0000u32;
+        let lsl = (w & 0xffe0_0000u32) == 0x8b00_0000u32;
+        if (imm || lsl) && (w & 31) != 31 && rn_of(w) != 31 { n = n + 1; }
+    }
+    return n;
+}
+
+fn indexed(ws: &[u32], base: u32) -> Option<u32> {
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffe0_fc00u32) == base { return Option.Some(ws[i]); }
+    }
+    return Option.None;
+}
+
+test fn a_field_offset_goes_into_the_access() {
+    let c = words(1, true);
+    let ws = c.as_slice();
+    debug.assert(addr_adds(ws) == 0, "no address is computed for a scalar field");
+    debug.assert(at_off(ws, LDR_X, 0), "u64 at 0");
+    debug.assert(at_off(ws, LDR_W, 2) && at_off(ws, STR_W, 2), "u32 at 8, read and written");
+    debug.assert(at_off(ws, LDR_B, 12), "u8 at 12");
+    debug.assert(at_off(ws, LDRSH_X, 7), "i16 at 14");
+    debug.assert(at_off(ws, LDR_D, 2), "f64 at 16");
+}
+
+test fn nested_fields_and_pointer_casts_add_up() {
+    let c = words(2, true);
+    debug.assert(addr_adds(c.as_slice()) == 0, "one access for two fields and a cast");
+    debug.assert(at_off(c.as_slice(), LDR_X, 5), "inner at 32, field at 8");
+    let d = words(3, true);
+    debug.assert(addr_adds(d.as_slice()) == 0, "a shared field address is not computed");
+    let l = find_at(d.as_slice(), LDR_X, 5).unwrap_or(0);
+    let s = find_at(d.as_slice(), STR_X, 5).unwrap_or(0);
+    debug.assert(l != 0 && s != 0 && rn_of(l) == rn_of(s) && (l & 31) != rn_of(s), "load and store share a base that the load keeps");
+}
+
+test fn accesses_that_do_not_fit_keep_the_address() {
+    let far = words(4, true);
+    debug.assert(addr_adds(far.as_slice()) >= 1 && at_off(far.as_slice(), LDR_X, 0), "an offset of 40 kB stays an add");
+    let half = words(5, true);
+    debug.assert(addr_adds(half.as_slice()) == 1 && at_off(half.as_slice(), LDR_H, 0), "f16 keeps its address");
+    let fat = words(6, true);
+    debug.assert(addr_adds(fat.as_slice()) == 1, "a two-word value keeps its address");
+    let odd = words(12, true);
+    debug.assert(addr_adds(odd.as_slice()) == 1 && at_off(odd.as_slice(), LDR_W, 0), "offset 1 does not fit a 4-byte access");
+    let lim = words(14, true);
+    debug.assert(addr_adds(lim.as_slice()) == 2 && at_off(lim.as_slice(), LDR_X, 4095), "4095 fits, 4096 does not (one add is the sum)");
+}
+
+test fn a_call_or_another_reader_keeps_the_address() {
+    let call = words(7, true);
+    debug.assert(!at_off(call.as_slice(), LDR_W, 2), "no address moves over a call");
+    let esc = words(8, true);
+    debug.assert(addr_adds(esc.as_slice()) >= 1 && at_off(esc.as_slice(), LDR_X, 0), "a stored address is computed and reused");
+    let bad = words(10, true);
+    debug.assert(indexed(bad.as_slice(), LDR_W_IDX).is_none() && addr_adds(bad.as_slice()) == 1, "an element address with another reader is computed once");
+}
+
+test fn a_shared_element_address_keeps_base_and_index() {
+    let c = words(9, true);
+    let l = indexed(c.as_slice(), LDR_W_IDX).unwrap_or(0);
+    let s = indexed(c.as_slice(), STR_W_IDX).unwrap_or(0);
+    debug.assert(l != 0 && s != 0 && addr_adds(c.as_slice()) == 0, "load and store both take base and index");
+    debug.assert(((l ^ s) & 0x001f_03e0u32) == 0, "same base and index registers");
+    debug.assert((l & 31) != rn_of(l) && (l & 31) != ((l >> 16) & 31), "the load does not write base or index");
+}
+
+fn base_survives(ws: &[u32], load: u32, store: u32) -> bool {
+    let mut li: usize = ws.len();
+    let mut si: usize = ws.len();
+    for i in 0..ws.len() {
+        if ws[i] == load && li == ws.len() { li = i; }
+        if ws[i] == store { si = i; }
+    }
+    if li >= si { return false; }
+    for i in li..si {
+        if (ws[i] & 0xffc0_0000u32) == LDR_X && (ws[i] & 31) == rn_of(store) { return false; }
+        if (ws[i] & 0xffe0_ffe0u32) == 0xaa00_03e0u32 && (ws[i] & 31) == rn_of(store) { return false; }
+    }
+    return true;
+}
+
+test fn a_loop_value_does_not_take_the_base_too_early() {
+    let c = words(11, true);
+    let l = find_at(c.as_slice(), LDR_X, 3).unwrap_or(0);
+    let s = find_at(c.as_slice(), STR_X, 3).unwrap_or(0);
+    debug.assert(l != 0 && s != 0 && base_survives(c.as_slice(), l, s), "the next pointer is not loaded over the base of a later store");
+    let d = words(15, true);
+    let dl = indexed(d.as_slice(), 0xf860_7800u32).unwrap_or(0);
+    let ds = indexed(d.as_slice(), 0xf820_7800u32).unwrap_or(0);
+    debug.assert(dl != 0 && ds != 0 && base_survives(d.as_slice(), dl, ds), "the loaded pointer is not put into the base of the later store");
+}
+
+fn write_between(ws: &[u32], first: u32, last: u32, reg: u32) -> bool {
+    let mut inside = false;
+    for i in 0..ws.len() {
+        let w = ws[i];
+        if w == last { inside = false; }
+        if inside && (w & 31) == reg { return true; }
+        if w == first { inside = true; }
+    }
+    return false;
+}
+
+test fn the_next_index_does_not_overwrite_the_index_of_a_later_store() {
+    let c = words(16, true);
+    let l = indexed(c.as_slice(), LDR_W_IDX).unwrap_or(0);
+    let s = indexed(c.as_slice(), STR_W_IDX).unwrap_or(0);
+    debug.assert(l != 0 && s != 0 && addr_adds(c.as_slice()) <= 1, "the loop body only adds to its index");
+    debug.assert(!write_between(c.as_slice(), l, s, (s >> 16) & 31), "the index stays until the store");
+    debug.assert(!write_between(c.as_slice(), l, s, rn_of(s)), "the base stays until the store");
+}
+
+test fn a_field_of_a_slot_keeps_its_address() {
+    let c = words(13, true);
+    let w = find_at(c.as_slice(), STR_W, 0).unwrap_or(31 << 5);
+    debug.assert(rn_of(w) != 31, "the u32 field at 16 is stored through its address");
+    debug.assert(!at_off(c.as_slice(), STR_W, 4), "no access carries the offset of a slot field");
+}
+
+test fn debug_code_keeps_the_address() {
+    let c = words(2, false);
+    debug.assert(!at_off(c.as_slice(), LDR_X, 5), "without release the address is computed");
+}
+
+fn same_place(ws: &[u32]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        let w = ws[i];
+        let add = (w & 0xffff_fc00u32) == 0x9100_0000u32 && rn_of(w) != 31 && (w & 31) != 31;
+        let mov = (w & 0xffe0_ffe0u32) == 0xaa00_03e0u32;
+        if add || mov { n = n + 1; }
+    }
+    return n;
+}
+
+test fn a_field_number_is_no_constant_of_the_loop() {
+    let c = words(17, true);
+    let mut n: usize = 0;
+    for i in 0..c.len() {
+        if (c.as_slice()[i] & 0x7fff_ffe0u32) == 0x5280_0060u32 { n = n + 1; }
+    }
+    debug.assert(n == 0, "no register holds the field number 3");
+    debug.assert(at_off(c.as_slice(), LDRSH_X, 7), "the field is read at 14");
+}
+
+test fn the_first_field_takes_over_the_register_of_its_pointer() {
+    let c = words(18, true);
+    debug.assert(same_place(c.as_slice()) == 0, "no copy of a pointer that ends here");
+    let d = words(19, true);
+    debug.assert(same_place(d.as_slice()) == 1, "a pointer read later keeps its register");
+}

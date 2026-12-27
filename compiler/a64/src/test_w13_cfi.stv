@@ -1,0 +1,162 @@
+import module;
+import test_module;
+import ir.features;
+import obj.elf;
+import obj.image;
+import obj.reloc;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const BTI_C: u32 = 0xd503_245f;
+const PACIASP: u32 = 0xd503_233f;
+const AUTIASP: u32 = 0xd503_23bf;
+const SAVE_LR: u32 = 0xa9bf_7bfd;
+const LOAD_LR: u32 = 0xa8c1_7bfd;
+const RET: u32 = 0xd65f_03c0;
+const BR_BLR: u32 = 0xd61f_0000;
+
+fn emitted(target: &str, release: bool, bti: bool, pac_ret: bool) -> image.Image {
+    let mode = if release then "release" else "debug";
+    let header = f"stave.ir 4 \"{target}\" {mode} checked";
+    let lines = [
+        header.as_str(),
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "type t3 float 64",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  %0 = call t0 @2 7",
+        "  ret 0",
+        "}",
+        "fn @2 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @3 runtime.panic.on_signal(t2) known {",
+        "b0(%0: t2):",
+        "  unreachable",
+        "}",
+        "fn @4 main.rem(t3, t3) -> t3 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = rem t3 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = test_module.read_mod(&lines);
+    let opts = if release then image.Options.release(image.M_AARCH64) else image.Options.debug(image.M_AARCH64);
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let none = [0u32; 0];
+    let r = module.emit_with_bare(&ld.m, release, features.baseline(ld.m.target), false, bti, pac_ret, &none, &mut img);
+    debug.assert(r.is_ok(), "emits");
+    debug.assert(module.finish(&mut img, &r.unwrap()).is_ok(), "finishes");
+    return img;
+}
+
+fn words(img: &image.Image, id: usize) -> vec.Vec<u32> {
+    let b = img.body(id);
+    let mut v = vec.Vec::<u32>.new();
+    for k in 0..b.len() / 4 {
+        v.push(reloc.rd32(b, 4 * k));
+    }
+    return v;
+}
+
+fn named(img: &image.Image, name: &str) -> vec.Vec<u32> {
+    let id = img.lookup(mem.str_bytes(name));
+    debug.assert(id != image.NONE, "symbol exists");
+    return words(img, id as usize);
+}
+
+fn count(img: &image.Image, word: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..img.len() {
+        if img.kind(i) != image.S_FUNC { continue; }
+        let w = words(img, i);
+        for k in 0..w.len() {
+            if w[k] == word { n = n + 1; }
+        }
+    }
+    return n;
+}
+
+fn stub_names() -> [&str; 5] {
+    return ["_start", "__stave_main", "__stave_signal", "__stave_thread_start", "__stave_fmod"];
+}
+
+test fn with_bti_every_function_begins_with_a_landing_pad() {
+    for k in 0..4usize {
+        let target = if k < 2 then "aarch64-linux" else "aarch64-none";
+        let img = emitted(target, k % 2 == 1, true, k % 2 == 0);
+        let mut funcs: usize = 0;
+        for i in 0..img.len() {
+            if img.kind(i) != image.S_FUNC { continue; }
+            funcs = funcs + 1;
+            debug.assert(words(&img, i)[0] == BTI_C, "a function without bti c");
+        }
+        debug.assert(funcs == (if k < 2 then 10 else 8), "all functions seen");
+        debug.assert(elf.link(&img).is_ok(), "links");
+    }
+}
+
+test fn no_function_leaves_by_a_register_other_than_the_two_a_landing_pad_takes() {
+    for k in 0..2usize {
+        let img = emitted("aarch64-linux", k == 1, true, true);
+        for i in 0..img.len() {
+            if img.kind(i) != image.S_FUNC { continue; }
+            let w = words(&img, i);
+            for j in 0..w.len() {
+                if (w[j] & 0xffff_fc1f) == BR_BLR { debug.assert(((w[j] >> 5) & 31) == 16 || ((w[j] >> 5) & 31) == 17, "br"); }
+            }
+        }
+    }
+}
+
+test fn with_pac_ret_every_saved_return_address_is_signed() {
+    for k in 0..4usize {
+        let img = emitted(if k < 2 then "aarch64-linux" else "aarch64-none", k % 2 == 1, k == 0, true);
+        let mut saves: usize = 0;
+        for i in 0..img.len() {
+            if img.kind(i) != image.S_FUNC { continue; }
+            let w = words(&img, i);
+            for j in 0..w.len() {
+                if w[j] == SAVE_LR {
+                    saves = saves + 1;
+                    debug.assert(j > 0 && w[j - 1] == PACIASP, "saved without paciasp");
+                }
+                if w[j] == LOAD_LR { debug.assert(w[j + 1] == AUTIASP && w[j + 2] == RET, "loaded without autiasp"); }
+            }
+        }
+        debug.assert(saves > 1 && count(&img, PACIASP) == saves, "one signature per save");
+        let m = named(&img, "__stave_main");
+        let at: usize = if k == 0 then 1 else 0;
+        debug.assert(m[at] == PACIASP && m[at + 1] == SAVE_LR, "__stave_main");
+    }
+}
+
+test fn without_the_flags_the_stubs_stay() {
+    let first = [0xd280_001du32, SAVE_LR, 0x2a00_03e0, 0x1400_0000, 0x9e66_0000];
+    for k in 0..2usize {
+        let img = emitted("aarch64-linux", k == 1, false, false);
+        debug.assert(count(&img, BTI_C) == 0 && count(&img, PACIASP) == 0 && count(&img, AUTIASP) == 0, "no hint");
+        let names = stub_names();
+        for s in 0..names.len() {
+            debug.assert(named(&img, names[s])[0] == first[s], "first word as before");
+        }
+        debug.assert(img.opts.feature_1 == 0, "no mark");
+    }
+}
+
+test fn the_mark_names_the_flags_and_is_for_linux_only() {
+    debug.assert(emitted("aarch64-linux", true, true, true).opts.feature_1 == 3, "both");
+    debug.assert(emitted("aarch64-linux", false, true, false).opts.feature_1 == image.FEATURE_BTI, "bti");
+    debug.assert(emitted("aarch64-linux", true, false, true).opts.feature_1 == image.FEATURE_PAC, "pac");
+    debug.assert(emitted("aarch64-none", true, true, true).opts.feature_1 == 0, "no loader reads it there");
+}

@@ -1,0 +1,135 @@
+import cg;
+import func;
+import profile;
+import ir.bytes;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const OLD: &str = "floating-point and SIMD types are disabled under --no-fp";
+
+fn refused(fns: &[&str], f: u32) -> vec.Vec<u8> {
+    let head = [
+        "stave.ir 4 \"aarch64-none\" debug checked",
+        "type t0 float 64",
+        "type t1 int u 32",
+        "type t2 vec t1 4",
+        "site 0 \"std/slice.stv\" 90 4 std.slice.sum",
+        "site 1 \"std/slice.stv\" 95 9 std.slice.mid",
+        "site 2 \"src/main.stv\" 5 14 app.main",
+        "site 3 \"src/main.stv\" 8 3 app.main",
+    ];
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..head.len() {
+        bytes.push_str(&mut src, head[i]);
+        src.push(10);
+    }
+    for i in 0..fns.len() {
+        bytes.push_str(&mut src, fns[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the fixture is valid IR");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let mut cx = cg.Ctx.new(&m, false, 0);
+    cx.no_fp = true;
+    match func.compile(&m, &cx, f) {
+        Result.Ok(_) => { return vec.Vec::<u8>.new(); }
+        Result.Err(e) => {
+            debug.assert(e.kind == profile.FK_UNSUPPORTED && e.func == f, "refused in the fn itself");
+            let mut t = vec.Vec::<u8>.new();
+            t.extend_from_slice(e.msg.as_slice());
+            return t;
+        }
+    }
+}
+
+fn is(t: &vec.Vec<u8>, want: &str) -> bool {
+    return t.as_slice().eq(mem.str_bytes(want));
+}
+
+fn sum_fn() -> [&str; 5] {
+    return ["fn @0 std.slice.sum(t1) -> t1 site 0 {", "b0(%0: t1):", "  %1 = vec.splat t2 %0", "  ret %0", "}"];
+}
+
+test fn a_library_fn_is_named_with_the_program_call_that_leads_to_it() {
+    let sum = sum_fn();
+    let t = refused(&[
+        sum[0], sum[1], sum[2], sum[3], sum[4],
+        "fn @1 std.slice.mid(t1) -> t1 site 1 {",
+        "b0(%0: t1):",
+        "  %1 = call t1 @0 %0 !1",
+        "  ret %1",
+        "}",
+        "fn @2 app.main(t1) -> t1 site 3 {",
+        "b0(%0: t1):",
+        "  %1 = call t1 @1 %0 !2",
+        "  ret %1",
+        "}",
+    ], 0);
+    debug.assert(is(&t, "floating-point and SIMD types are disabled under --no-fp; the call at src/main.stv:5:14 leads to it"), "through another library fn");
+}
+
+test fn a_call_inlined_from_the_library_is_not_the_programs() {
+    let sum = sum_fn();
+    let t = refused(&[
+        sum[0], sum[1], sum[2], sum[3], sum[4],
+        "fn @1 app.main(t1) -> t1 site 3 {",
+        "b0(%0: t1):",
+        "  %1 = call t1 @0 %0 !1",
+        "  %2 = call t1 @0 %1 !3",
+        "  ret %2",
+        "}",
+    ], 0);
+    debug.assert(is(&t, "floating-point and SIMD types are disabled under --no-fp; the call at src/main.stv:8:3 leads to it"), "the call with a place in the program");
+}
+
+test fn an_uncalled_library_fn_names_a_fn_of_the_program_that_uses_floats() {
+    let sum = sum_fn();
+    let t = refused(&[
+        sum[0], sum[1], sum[2], sum[3], sum[4],
+        "fn @1 app.plain(t1) -> t1 site 2 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+        "fn @2 app.main(t1) -> t1 site 3 {",
+        "b0(%0: t1):",
+        "  %1 = vec.splat t2 %0",
+        "  ret %0",
+        "}",
+    ], 0);
+    debug.assert(is(&t, "floating-point and SIMD types are disabled under --no-fp; the fn at src/main.stv:8:3 uses them too"), "its body was inlined there");
+}
+
+test fn no_call_no_place() {
+    let sum = sum_fn();
+    let alone = refused(&sum, 0);
+    debug.assert(is(&alone, OLD), "nothing calls it");
+    let library = refused(&[
+        sum[0], sum[1], sum[2], sum[3], sum[4],
+        "fn @1 std.slice.mid(t1) -> t1 site 1 {",
+        "b0(%0: t1):",
+        "  %1 = call t1 @0 %0 !1",
+        "  ret %1",
+        "}",
+    ], 0);
+    debug.assert(is(&library, OLD), "only the library calls it");
+}
+
+test fn a_fn_of_the_program_keeps_its_message() {
+    let t = refused(&[
+        "fn @0 app.half(t0) -> t0 site 3 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 app.main(t0) -> t0 site 3 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @0 %0 !2",
+        "  ret %1",
+        "}",
+    ], 0);
+    debug.assert(is(&t, OLD), "the fn's own place is enough");
+}

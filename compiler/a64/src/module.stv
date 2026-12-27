@@ -361,8 +361,12 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
     img.opts.bti = bti;
+    img.opts.pac_ret = pac_ret;
     let is_none = orig.target == profile.TARGET_NONE;
     let is_macos = profile.is_darwin(orig.target);
+    let bti_bit = if bti then image.FEATURE_BTI else 0u32;
+    let pac_bit = if pac_ret then image.FEATURE_PAC else 0u32;
+    img.opts.feature_1 = if is_none || is_macos then 0u32 else bti_bit | pac_bit;
     let split_opt: Option<model.Module> = if no_fp then Option.None else vsplit.legalize(orig, baseline, false);
     let m = match &split_opt {
         Option.Some(x) => x,

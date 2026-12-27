@@ -1,0 +1,178 @@
+import std.debug;
+import std.string;
+import std.vec;
+import test_release;
+
+const PBLENDVB: [u8; 3] = [0x0f, 0x38, 0x10];
+const PSHUFB: [u8; 3] = [0x0f, 0x38, 0x00];
+const PADDUSB: [u8; 2] = [0x0f, 0xdc];
+const PAND: [u8; 2] = [0x0f, 0xdb];
+const PANDN: [u8; 2] = [0x0f, 0xdf];
+const PXOR: [u8; 2] = [0x0f, 0xef];
+const MOVDQA: [u8; 3] = [0x66, 0x0f, 0x6f];
+const MOVDQU_STORE: [u8; 2] = [0x0f, 0x7f];
+
+fn code_of(target: &str, release: bool, sig: &str, body: &[&str]) -> vec.Vec<u8> {
+    let types = [
+        "type t0 int u 8",
+        "type t1 int s 8",
+        "type t2 int s 32",
+        "type t3 float 32",
+        "type t4 vec t0 16",
+        "type t5 vec t1 16",
+        "type t6 vec t2 4",
+        "type t7 vec t3 4",
+        "type t8 mask 8 16",
+        "type t9 mask 32 4",
+        "type t10 vec t0 32",
+        "type t11 vec t2 8",
+        "type t12 mask 32 8",
+        "type t13 vec t0 8",
+        "type t14 tuple t4 t4",
+        "type t15 vec t3 8",
+    ];
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &types);
+    test_release.add_lines(&mut text, &[sig]);
+    test_release.add_lines(&mut text, body);
+    test_release.add_lines(&mut text, &["}"]);
+    let ld = test_release.load_rel(target, if release then "release opt" else "debug checked", &[text.as_str()]);
+    let c = test_release.compile_rel(&ld.m, release, 0);
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(c.code.code.as_slice());
+    return out;
+}
+
+fn sse(sig: &str, body: &[&str]) -> vec.Vec<u8> {
+    return code_of("x86_64-linux-v2", true, sig, body);
+}
+
+fn count(code: &vec.Vec<u8>, pat: &[u8]) -> usize {
+    return test_release.count_subslice(code.as_slice(), pat);
+}
+
+fn vex_blends(code: &vec.Vec<u8>) -> bool {
+    let c = code.as_slice();
+    for i in 3..c.len() {
+        if c[i - 3] == 0xc4 && (c[i - 2] & 0x1f) == 3 && (c[i] == 0x4c || c[i] == 0x4a || c[i] == 0x4b) { return true; }
+    }
+    return false;
+}
+
+fn saturates(code: &vec.Vec<u8>) -> bool {
+    let bias = [0x70u8; 16];
+    return count(code, &bias) > 0;
+}
+
+fn lookup(index: &[&str]) -> vec.Vec<u8> {
+    let ends = [
+        ["  %4 = vec.lookup t4 %0 %3", "  ret %4"],
+        ["  %5 = vec.lookup t4 %0 %4", "  ret %5"],
+        ["  %6 = vec.lookup t4 %0 %5", "  ret %6"],
+        ["  %7 = vec.lookup t4 %0 %6", "  ret %7"],
+    ];
+    let mut text = string.String.new();
+    test_release.add_lines(&mut text, &["b0(%0: t4, %1: t4, %2: t5):"]);
+    test_release.add_lines(&mut text, index);
+    test_release.add_lines(&mut text, &ends[index.len() - 1]);
+    return sse("fn @0 t.f(t4, t4, t5) -> t4 {", &[text.as_str()]);
+}
+
+test fn a_select_with_a_zero_arm_is_one_and() {
+    let keep = ["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"];
+    let drop_set = ["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %2 %1", "  ret %3"];
+    let sig = "fn @0 t.f(t8, t4) -> t4 {";
+    let c = sse(sig, &keep);
+    debug.assert(count(&c, &PAND) == 1 && count(&c, &PBLENDVB) == 0 && count(&c, &PXOR) == 0, "select(m, x, 0) is m & x and makes no zero");
+    let d = sse(sig, &drop_set);
+    debug.assert(count(&d, &PANDN) == 1 && count(&d, &PBLENDVB) == 0 && count(&d, &PXOR) == 0, "select(m, 0, y) is y & ~m and makes no zero");
+    let g = code_of("x86_64-linux-v2", false, sig, &keep);
+    debug.assert(count(&g, &PAND) == 1 && count(&g, &PBLENDVB) == 0, "a debug build ands too");
+    let f = sse("fn @0 t.f(t9, t7) -> t7 {", &["b0(%0: t9, %1: t7):", "  %2 = vec.splat t7 0x00000000", "  %3 = mask.select t7 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&f, &PAND) == 1 && count(&f, &PBLENDVB) == 0, "+0.0 is all zero bits");
+    let w = code_of("x86_64-linux-v2", true, "fn @0 t.f(t12, t11) -> t11 needs(avx2) {", &["b0(%0: t12, %1: t11):", "  %2 = vec.splat t11 0", "  %3 = mask.select t11 %0 %1 %2", "  ret %3"]);
+    debug.assert(!vex_blends(&w), "a 32-byte select ands");
+    let v = code_of("x86_64-linux-v2", true, "fn @0 t.f(t12, t15) -> t15 needs(avx) {", &["b0(%0: t12, %1: t15):", "  %2 = vec.splat t15 0x00000000", "  %3 = mask.select t15 %0 %2 %1", "  ret %3"]);
+    debug.assert(!vex_blends(&v), "a 32-byte select ands without avx2");
+}
+
+test fn a_select_without_a_zero_arm_stays_a_blend() {
+    let sig = "fn @0 t.f(t8, t4) -> t4 {";
+    let one = sse(sig, &["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 1", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&one, &PBLENDVB) == 1, "a splat of 1 blends");
+    let neg = sse("fn @0 t.f(t9, t7) -> t7 {", &["b0(%0: t9, %1: t7):", "  %2 = vec.splat t7 0x80000000", "  %3 = mask.select t7 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&neg, &PBLENDVB) == 1, "-0.0 has its sign bit and blends");
+    let par = sse("fn @0 t.f(t8, t4, t0) -> t4 {", &["b0(%0: t8, %1: t4, %2: t0):", "  %3 = vec.splat t4 %2", "  %4 = mask.select t4 %0 %1 %3", "  ret %4"]);
+    debug.assert(count(&par, &PBLENDVB) == 1, "a splat of a run-time lane blends");
+}
+
+test fn a_constant_arm_beside_a_zero_arm_is_read_from_the_pool() {
+    let c = sse("fn @0 t.f(t8) -> t4 {", &["b0(%0: t8):", "  %1 = vec.splat t4 128", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    let top = [0x80u8; 16];
+    debug.assert(count(&c, &PAND) == 1 && count(&c, &top) == 1 && count(&c, &PSHUFB) == 0 && count(&c, &PBLENDVB) == 0, "m & 0x80");
+    let n = sse("fn @0 t.f(t8) -> t4 {", &["b0(%0: t8):", "  %1 = vec.splat t4 0", "  %2 = vec.splat t4 5", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    let five = [5u8; 16];
+    debug.assert(count(&n, &PANDN) == 1 && count(&n, &five) == 1 && count(&n, &PSHUFB) == 0 && count(&n, &PBLENDVB) == 0, "5 & ~m");
+    let y = code_of("x86_64-linux-v2", true, "fn @0 t.f(t12) -> t15 needs(avx) {", &["b0(%0: t12):", "  %1 = vec.splat t15 0x3f800000", "  %2 = vec.splat t15 0x00000000", "  %3 = mask.select t15 %0 %1 %2", "  ret %3"]);
+    let ones: [u8; 8] = [0, 0, 0x80, 0x3f, 0, 0, 0x80, 0x3f];
+    debug.assert(count(&y, &ones) >= 1 && !vex_blends(&y), "m & 1.0 in eight lanes");
+    let two = sse("fn @0 t.f(t8) -> t4 {", &["b0(%0: t8):", "  %1 = vec.splat t4 1", "  %2 = vec.splat t4 2", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&two, &PBLENDVB) == 1, "two constants blend");
+}
+
+test fn a_zero_with_another_reader_is_still_made() {
+    let both = sse("fn @0 t.f(t8) -> t4 {", &["b0(%0: t8):", "  %1 = vec.splat t4 0", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&both, &PAND) == 1 && count(&both, &PXOR) == 0 && count(&both, &PBLENDVB) == 0, "two zero arms need no register");
+    let twice = sse("fn @0 t.f(t8, t4) -> t4 {", &["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %1 %2", "  %4 = vec.sub.wrap t4 %2 %3", "  ret %4"]);
+    debug.assert(count(&twice, &PAND) == 1 && count(&twice, &PXOR) == 1, "a zero read again is made");
+    let across = sse("fn @0 t.f(t8, t4) -> t4 {", &["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 0", "  br b1()", "b1():", "  %3 = mask.select t4 %0 %1 %2", "  ret %3"]);
+    debug.assert(count(&across, &PAND) == 1 && count(&across, &PBLENDVB) == 0, "a zero of another block counts");
+}
+
+test fn the_and_overwrites_the_operand_that_dies() {
+    let c = sse("fn @0 t.f(t8, t4, t4) -> t4 {", &["b0(%0: t8, %1: t4, %2: t4):", "  %3 = vec.splat t4 0", "  %4 = mask.select t4 %0 %1 %3", "  %5 = vec.splat t4 0", "  %6 = mask.select t4 %0 %5 %2", "  %7 = vec.or t4 %4 %6", "  ret %7"]);
+    debug.assert(count(&c, &PAND) == 1 && count(&c, &PANDN) == 1 && count(&c, &MOVDQA) <= 1, "x takes m & x, then m takes y & ~m: only the result may move");
+    let live = sse("fn @0 t.f(t8, t4) -> t4 {", &["b0(%0: t8, %1: t4):", "  %2 = vec.splat t4 0", "  %3 = mask.select t4 %0 %1 %2", "  %4 = mask.select t4 %0 %3 %1", "  ret %4"]);
+    debug.assert(count(&live, &PAND) == 1 && count(&live, &PBLENDVB) == 1 && count(&live, &MOVDQA) >= 1, "operands read again are copied");
+}
+
+test fn a_mask_in_xmm0_is_blended_by_in_place() {
+    let c = sse("fn @0 t.f(t8, t4, t4) -> t4 {", &["b0(%0: t8, %1: t4, %2: t4):", "  %3 = mask.select t4 %0 %1 %2", "  %4 = mask.select t4 %0 %2 %1", "  %5 = vec.sub.wrap t4 %3 %4", "  ret %5"]);
+    debug.assert(count(&c, &PBLENDVB) == 2 && count(&c, &MOVDQU_STORE) == 0, "the mask is neither saved nor loaded");
+    let d = sse("fn @0 t.f(t4, t4, t8) -> t4 {", &["b0(%0: t4, %1: t4, %2: t8):", "  %3 = mask.select t4 %2 %0 %1", "  %4 = vec.sub.wrap t4 %3 %0", "  ret %4"]);
+    debug.assert(count(&d, &PBLENDVB) == 1 && count(&d, &MOVDQU_STORE) == 1, "a value in xmm0 makes room for the mask");
+}
+
+test fn a_lookup_by_proved_indices_is_one_pshufb() {
+    let nibble = lookup(&["  %3 = vec.splat t4 15", "  %4 = vec.and t4 %1 %3"]);
+    debug.assert(count(&nibble, &PSHUFB) == 2 && !saturates(&nibble), "v & 15");
+    let left = lookup(&["  %3 = vec.splat t4 15", "  %4 = vec.and t4 %3 %1"]);
+    debug.assert(!saturates(&left), "15 & v");
+    let high = lookup(&["  %3 = vec.shr t4 %1 4"]);
+    debug.assert(count(&high, &PSHUFB) == 1 && !saturates(&high), "v >> 4");
+    let top = lookup(&["  %3 = vec.splat t4 143", "  %4 = vec.and t4 %1 %3", "  %5 = vec.splat t4 128", "  %6 = vec.xor t4 %4 %5"]);
+    debug.assert(!saturates(&top), "(v & 0x8f) ^ 0x80: an index from 128 on gives zero");
+    let part = lookup(&["  %3 = vec.splat t4 60", "  %4 = vec.and t4 %1 %3", "  %5 = vec.shr t4 %4 2"]);
+    debug.assert(!saturates(&part), "(v & 0x3c) >> 2");
+    let cast = lookup(&["  %3 = vec.splat t5 15", "  %4 = vec.and t5 %2 %3", "  %5 = vec.bitcast t4 %4"]);
+    debug.assert(!saturates(&cast), "signed lanes seen through a bitcast");
+}
+
+test fn a_lookup_by_other_indices_saturates() {
+    debug.assert(saturates(&lookup(&["  %3 = vec.bitcast t4 %1"])), "any index");
+    debug.assert(saturates(&lookup(&["  %3 = vec.splat t4 31", "  %4 = vec.and t4 %1 %3"])), "v & 31 reaches 16");
+    debug.assert(saturates(&lookup(&["  %3 = vec.shr t4 %1 3"])), "v >> 3 reaches 16");
+    debug.assert(saturates(&lookup(&["  %3 = vec.shr t5 %2 4", "  %4 = vec.bitcast t4 %3"])), "a signed shift copies the sign");
+    debug.assert(saturates(&lookup(&["  %3 = vec.splat t4 7", "  %4 = vec.and t4 %1 %3", "  %5 = vec.splat t4 16", "  %6 = vec.or t4 %4 %5"])), "or sets bit 4");
+    debug.assert(saturates(&lookup(&["  %3 = vec.splat t4 7", "  %4 = vec.and t4 %1 %3", "  %5 = vec.splat t4 64", "  %6 = vec.xor t4 %4 %5"])), "xor sets bit 6");
+    debug.assert(saturates(&lookup(&["  %3 = vec.splat t4 15", "  %4 = vec.and t4 %1 %3", "  %5 = vec.shl.wrap t4 %4 1"])), "a left shift leaves the range");
+    debug.assert(saturates(&lookup(&["  %3 = vec.splat t4 15", "  %4 = vec.and t4 %1 %3", "  %5 = vec.add.wrap t4 %4 %3"])), "a sum leaves the range");
+    debug.assert(saturates(&lookup(&["  %3 = vec.bitcast t6 %1", "  %4 = vec.splat t6 15", "  %5 = vec.and t6 %3 %4", "  %6 = vec.bitcast t4 %5"])), "wider lanes: only one byte of each is low");
+}
+
+test fn a_wide_lookup_by_low_indices_reads_the_low_half() {
+    let sig = "fn @0 t.f(t10, t10) -> t10 needs(avx2) {";
+    let low = code_of("x86_64-linux-v2", true, sig, &["b0(%0: t10, %1: t10):", "  %2 = vec.splat t10 15", "  %3 = vec.and t10 %1 %2", "  %4 = vec.lookup t10 %0 %3", "  ret %4"]);
+    let all = code_of("x86_64-linux-v2", true, sig, &["b0(%0: t10, %1: t10):", "  %2 = vec.splat t10 31", "  %3 = vec.and t10 %1 %2", "  %4 = vec.lookup t10 %0 %3", "  ret %4"]);
+    debug.assert(!saturates(&low) && saturates(&all), "16..31 are in the upper half");
+}

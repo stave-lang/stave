@@ -210,33 +210,47 @@ fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
     let mut to_owner = ();
     let s = unsafe("src..src+len is readable while this fn runs (caller)") mem.slice(&from_owner, src, len);
     let d = unsafe("dst..dst+len is writable while this fn runs and no other reference reaches it (caller)") mem.slice_mut(&mut to_owner, dst, len);
-    if len >= LONG_B8 {
-        copy_lanes_cpu(s, d);
-    } else if len > 64 {
-        copy_lanes(s, d);
-    } else if len >= 32 {
-        let t = len - 32;
-        u8x16.load(s, 0).store(d, 0);
-        u8x16.load(s, 16).store(d, 16);
-        u8x16.load(s, t).store(d, t);
-        u8x16.load(s, t + 16).store(d, t + 16);
-    } else if len >= 16 {
+    if len >= 16 {
+        if len >= LONG_B8 {
+            copy_lanes_cpu(s, d);
+            return;
+        }
+        if len > 64 {
+            copy_lanes(s, d);
+            return;
+        }
+        if len >= 32 {
+            let t = len - 32;
+            u8x16.load(s, 0).store(d, 0);
+            u8x16.load(s, 16).store(d, 16);
+            u8x16.load(s, t).store(d, t);
+            u8x16.load(s, t + 16).store(d, t + 16);
+            return;
+        }
         let t = len - 16;
         u8x16.load(s, 0).store(d, 0);
         u8x16.load(s, t).store(d, t);
-    } else if len >= 8 {
+        return;
+    }
+    if len >= 8 {
         let t = len - 8;
         u8x8.load(s, 0).store(d, 0);
         u8x8.load(s, t).store(d, t);
-    } else if len >= 4 {
+        return;
+    }
+    if len >= 4 {
         let t = len - 4;
         u8x4.load(s, 0).store(d, 0);
         u8x4.load(s, t).store(d, t);
-    } else if len >= 2 {
+        return;
+    }
+    if len >= 2 {
         let t = len - 2;
         u8x2.load(s, 0).store(d, 0);
         u8x2.load(s, t).store(d, t);
-    } else if len == 1 {
+        return;
+    }
+    if len == 1 {
         d[0] = s[0];
     }
 }

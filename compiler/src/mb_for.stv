@@ -396,6 +396,7 @@ impl mb.Builder {
         }
         self.terminate(mir.T_BRANCH, bb, exit);
         self.switch_to(bb);
+        self.open_cycle();
         self.push_loop(head, exit);
         self.push_scope();
         self.set_fw(top, W_HEAD, head);
@@ -627,6 +628,7 @@ impl mb.Builder {
             let tx = self.new_block();
             self.goto(th);
             self.switch_to(th);
+            self.open_cycle();
             self.terminate(mir.T_BRANCH, pass, tx);
             self.switch_to(pass);
             self.set_fw(top, W_THEAD, th);
@@ -675,6 +677,7 @@ impl mb.Builder {
             let th = self.fw(top, W_THEAD);
             let tx = self.fw(top, W_TEXIT);
             self.goto(th);
+            self.close_cycle();
             m.lp_head.push(th);
             m.lp_exit.push(tx);
             m.lp_end.push(self.k.len() as% u32);

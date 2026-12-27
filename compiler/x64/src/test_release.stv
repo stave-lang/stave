@@ -22,7 +22,15 @@ import ir.model;
 import ir.read;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
+
+pub fn add_lines(text: &mut string.String, lines: &[&str]) {
+    for i in 0..lines.len() {
+        if text.len() > 0 { text.push_str("\n"); }
+        text.push_str(lines[i]);
+    }
+}
 
 pub fn load_rel(target: &str, mode: &str, lines: &[&str]) -> read.Loaded {
     let mut src = vec.Vec::<u8>.new();

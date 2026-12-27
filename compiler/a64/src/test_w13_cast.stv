@@ -1,0 +1,233 @@
+import cg;
+import func;
+import test_aggr;
+import test_consts;
+import test_simd;
+import ir.features;
+import ir.model;
+import std.debug;
+import std.vec;
+
+fn words(m: &model.Module, f: u32, release: bool, dynamic: bool) -> vec.Vec<u32> {
+    let mut cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    if dynamic {
+        cx.dl_open_sym = 100;
+        cx.dl_sym_sym = 101;
+    }
+    return test_simd.decode_words(func.compile(m, &cx, f).unwrap().code.code.as_slice());
+}
+
+fn first(ws: &[u32], mask: u32, want: u32) -> usize {
+    for i in 0..ws.len() {
+        if (ws[i] & mask) == want { return i; }
+    }
+    debug.assert(false, "expected word not found");
+    return 0;
+}
+
+fn sample() -> model.Module {
+    return test_consts.parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "decl d0 enum t.OptU64",
+        "type t0 int u size",
+        "type t1 int s 64",
+        "type t2 int u 64",
+        "type t3 int s 32",
+        "type t4 int u 32",
+        "type t5 adt d0",
+        "type t6 ref mut t0",
+        "shape t5 enum | | t2",
+        "fn @0 t.chain1(t0, t0) -> t1 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = mul.wrap t0 %0 %1",
+        "  %3 = cast.wrap t1 %2",
+        "  %4 = mul.wrap t1 %3 %3",
+        "  ret %4",
+        "}",
+        "fn @1 t.chain5(t0, t0) -> t1 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = mul.wrap t0 %0 %1",
+        "  %3 = cast.wrap t1 %2",
+        "  %4 = cast.wrap t2 %3",
+        "  %5 = cast.wrap t1 %4",
+        "  %6 = cast.wrap t0 %5",
+        "  %7 = cast.wrap t1 %6",
+        "  %8 = mul.wrap t1 %7 %7",
+        "  ret %8",
+        "}",
+        "fn @2 t.kept(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = mul.wrap t0 %0 %1",
+        "  %3 = cast.wrap t1 %2",
+        "  %4 = add.wrap t1 %3 7",
+        "  %5 = cast.wrap t0 %4",
+        "  %6 = mul.wrap t0 %5 %2",
+        "  ret %6",
+        "}",
+        "fn @3 t.sat(t1, t1) -> t2 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = mul.wrap t1 %0 %1",
+        "  %3 = cast.sat t2 %2",
+        "  %4 = mul.wrap t2 %3 3",
+        "  ret %4",
+        "}",
+        "fn @4 t.try(t1, t1) -> t5 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = mul.wrap t1 %0 %1",
+        "  %3 = cast.try t5 %2",
+        "  ret %3",
+        "}",
+        "fn @5 t.flip32(t3, t3) -> t2 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = xor t3 %0 %1",
+        "  %3 = cast.wrap t4 %2",
+        "  %4 = cast t2 %3",
+        "  %5 = mul.wrap t2 %4 %4",
+        "  ret %5",
+        "}",
+        "fn @6 t.flip32s(t4, t4) -> t1 {",
+        "b0(%0: t4, %1: t4):",
+        "  %2 = xor t4 %0 %1",
+        "  %3 = cast.wrap t3 %2",
+        "  %4 = cast t1 %3",
+        "  %5 = mul.wrap t1 %4 %4",
+        "  ret %5",
+        "}",
+        "fn @7 t.narrow(t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = mul.wrap t2 %0 %1",
+        "  %3 = cast.wrap t4 %2",
+        "  %4 = cast t2 %3",
+        "  %5 = mul.wrap t2 %4 %4",
+        "  ret %5",
+        "}",
+        "fn @8 t.frame(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t6",
+        "  store () %1 %0",
+        "  %2 = cast.wrap t0 %1",
+        "  %3 = mul.wrap t0 %2 %0",
+        "  ret %3",
+        "}",
+        "fn @9 t.block(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = mul.wrap t0 %0 %1",
+        "  %3 = intrinsic.thread_block t0",
+        "  %4 = add.wrap t0 %3 %2",
+        "  ret %4",
+        "}",
+        "fn @10 t.swap(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.thread_block t0",
+        "  intrinsic.set_thread_block () %0",
+        "  %2 = intrinsic.thread_block t0",
+        "  %3 = sub.wrap t0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @11 t.unread() {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret",
+        "}",
+    ]);
+}
+
+const MUL: u32 = 0x9b00_7c00;
+const MUL_MASK: u32 = 0xffe0_fc00;
+const MRS: u32 = 0xd53b_d040;
+const MSR: u32 = 0xd51b_d040;
+const SYS_MASK: u32 = 0xffff_ffe0;
+
+test fn a_chain_of_word_casts_emits_nothing() {
+    let m = sample();
+    for rel in [false, true] {
+        let one = words(&m, 0, rel, false);
+        let five = words(&m, 1, rel, false);
+        debug.assert(one.as_slice().eq(five.as_slice()), "five casts give the code of one");
+        debug.assert(test_aggr.count_masked(one.as_slice(), MUL_MASK, MUL) == 2, "two products");
+        let at = first(one.as_slice(), MUL_MASK, MUL);
+        debug.assert((one.as_slice()[at + 1] & MUL_MASK) == MUL, "nothing between the two products");
+    }
+}
+
+test fn a_word_read_after_its_cast_keeps_its_register() {
+    let m = sample();
+    let ws = words(&m, 2, true, false);
+    let s = ws.as_slice();
+    let p = s[first(s, MUL_MASK, MUL)] & 31u32;
+    let at = first(s, MUL_MASK, MUL);
+    let mut last = at;
+    for i in at + 1..s.len() {
+        if (s[i] & MUL_MASK) == MUL { last = i; }
+    }
+    debug.assert(last > at, "two products");
+    let w = s[last];
+    debug.assert(((w >> 5) & 31u32) == p || ((w >> 16) & 31u32) == p, "the second product reads the first");
+    for i in at + 1..last {
+        debug.assert((s[i] & 31u32) != p, "nothing writes the first product in between");
+    }
+}
+
+test fn casts_that_can_change_a_value_stay() {
+    let m = sample();
+    let sat = words(&m, 3, true, false);
+    debug.assert(test_aggr.count_masked(sat.as_slice(), 0xffe0_0c00u32, 0x9a80_0000u32) == 1, "a saturating cast clamps with csel");
+    let tr = words(&m, 4, true, false);
+    debug.assert(test_aggr.count_masked(tr.as_slice(), 0xffe0_0c00u32, 0x9a80_0000u32) == 1, "a checked cast writes the payload by csel");
+    let un = words(&m, 5, true, false);
+    debug.assert(test_aggr.count_masked(un.as_slice(), 0xffe0_ffe0u32, 0x2a00_03e0u32) >= 1, "i32 to u32 clears the high half");
+    let si = words(&m, 6, true, false);
+    debug.assert(test_aggr.count_masked(si.as_slice(), 0xffff_fc00u32, 0x9340_7c00u32) >= 1, "u32 to i32 extends the sign");
+    let na = words(&m, 7, true, false);
+    debug.assert(test_aggr.count_masked(na.as_slice(), 0xffe0_ffe0u32, 0x2a00_03e0u32) >= 1, "u64 to u32 clears the high half");
+}
+
+test fn the_address_of_a_slot_stays_an_add_from_sp() {
+    let m = sample();
+    for rel in [false, true] {
+        let ws = words(&m, 8, rel, false);
+        debug.assert(test_aggr.count_masked(ws.as_slice(), 0xffe0_ffe0u32, 0xaa1f_03e0u32) == 0, "no move from register 31");
+        debug.assert(test_aggr.count_masked(ws.as_slice(), 0xffc0_03e0u32, 0x9100_03e0u32) >= 1, "add rd, sp, #off");
+    }
+}
+
+test fn thread_block_reads_into_its_own_register() {
+    let m = sample();
+    for dynamic in [false, true] {
+        let ws = words(&m, 9, true, dynamic);
+        let s = ws.as_slice();
+        let at = first(s, SYS_MASK, MRS);
+        let rd = s[at] & 31u32;
+        debug.assert(test_aggr.count_masked(s, SYS_MASK, MRS) == 1, "one read");
+        debug.assert(rd != 0 && rd != 15 && rd != 31, "not x0, not the scratch register, not register 31");
+        debug.assert(rd != (s[first(s, MUL_MASK, MUL)] & 31u32), "the live product keeps its register");
+        let mul = first(s, MUL_MASK, MUL);
+        debug.assert(mul < at, "the product is live across the read");
+        debug.assert(test_aggr.count_masked(&s[mul..s.len()], 0xffc0_0000u32, 0xf900_0000u32) == 0, "no live value goes to the frame");
+        let ld = 0xf940_0800u32 | (rd << 5) | rd;
+        debug.assert(test_aggr.count_masked(s, 0xffff_ffffu32, ld) == (if dynamic then 1usize else 0usize), "a dynamic program loads the word behind the pointer");
+        if dynamic { debug.assert(s[at + 1] == ld, "the load follows the read"); }
+    }
+}
+
+test fn thread_block_is_read_again_after_it_is_set() {
+    let m = sample();
+    for rel in [false, true] {
+        let ws = words(&m, 10, rel, false);
+        let s = ws.as_slice();
+        debug.assert(test_aggr.count_masked(s, SYS_MASK, MRS) == 2 && test_aggr.count_masked(s, SYS_MASK, MSR) == 1, "two reads and one write");
+        let w = first(s, SYS_MASK, MSR);
+        debug.assert(test_aggr.count_masked(&s[0..w], SYS_MASK, MRS) == 1, "one read before the write");
+        debug.assert(test_aggr.count_masked(&s[w..s.len()], SYS_MASK, MRS) == 1, "one read after the write");
+    }
+}
+
+test fn an_unread_thread_block_compiles() {
+    let m = sample();
+    for rel in [false, true] {
+        for dynamic in [false, true] {
+            let ws = words(&m, 11, rel, dynamic);
+            debug.assert(test_aggr.count_masked(ws.as_slice(), SYS_MASK, MRS) <= 1, "at most one read");
+        }
+    }
+}

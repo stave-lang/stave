@@ -580,9 +580,8 @@ test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
     let code = c4.code.as_slice();
     let rs = c4.relocs.as_slice();
 
-    // set_thread_block: msr tpidr_el0, x0 (0xd51b_d040); thread_block: mrs x0, tpidr_el0 (0xd53b_d040)
     debug.assert(has_word(code, 0xd51b_d040), "set_thread_block emits msr tpidr_el0, x0");
-    debug.assert(has_word(code, 0xd53b_d040), "thread_block emits mrs x0, tpidr_el0");
+    debug.assert(has_word(code, 0xd53b_d049), "thread_block emits mrs x9, tpidr_el0");
 
     // cpu_init and copy_bytes emit direct `bl` relocations to `runtime.cpu.init` and `std.slice.copy_raw`.
     debug.assert(has_branch_reloc(rs, cx.cpu_init_sym), "cpu_init emits bl to runtime.cpu.init");
@@ -976,8 +975,7 @@ test fn dynamic_tls_and_dl_intrinsics() {
     debug.assert(!has_word(code, 0xd51b_d040), "dynamic never executes msr tpidr_el0");
     debug.assert(has_word(code, 0xd53b_d050), "dynamic set_thread_block reads tpidr_el0 into x16");
     debug.assert(has_word(code, 0xf900_0a00), "dynamic set_thread_block stores x0 to [x16, #16]");
-    debug.assert(has_word(code, 0xd53b_d040), "dynamic thread_block reads tpidr_el0 into x0");
-    debug.assert(has_word(code, 0xf940_0800), "dynamic thread_block loads x0 from [x0, #16]");
+    debug.assert(has_words(code, &[0xd53b_d049u32, 0xf940_0929u32]), "dynamic thread_block reads tpidr_el0 into x9, then loads x9 from [x9, #16]");
     debug.assert(has_word(code, 0xd280_0020), "dynamic link_dynamic returns 1");
     debug.assert(count_word(code, 0xd63f_0200) == 3, "dl_open, dl_sym, dl_error emit blr x16");
 }

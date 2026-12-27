@@ -180,13 +180,38 @@ enum AddrForm {
 
 impl Copy for AddrForm {}
 
-// A plain int compare with its operands read (`cmp_read`): the test that holds iff the compare
-// does, the left register, and the right operand; `zero`: the right one is 0 (`test l, l`).
+struct AddrEnd {
+    at: u32,
+    av: u32,
+    cast_at: u32,
+}
+
+impl Copy for AddrEnd {}
+
+fn is_addr(op: u16) -> bool {
+    return op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD;
+}
+
+fn is_int_addr(op: u16) -> bool {
+    return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
+}
+
+fn is_update(op: u16) -> bool {
+    return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
+}
+
+fn is_quiet(op: u16) -> bool {
+    if is_update(op) || is_addr(op) || be_opfam.is_cast(op) || vtypes.is_compare(op) { return true; }
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_NOT { return true; }
+    return op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP;
+}
+
 struct CmpRead {
     c: asm.Cond,
     l: asm.Gpr,
     r: cg.GI,
     zero: bool,
+    bits: bool,
 }
 
 impl Copy for CmpRead {}
@@ -234,6 +259,12 @@ pub const DS_GE: u8 = 10;
 pub const DS_REMGE: u8 = 11;
 // traps `Overflow` if `s == k`
 pub const DS_TRAPEQ: u8 = 12;
+
+struct RotateHalf {
+    x: u32,
+    k: u8,
+    left: bool,
+}
 
 pub struct DStep {
     pub op: u8,
@@ -533,35 +564,89 @@ impl cg.Cg {
         return Result.Ok(cg.NONE);
     }
 
-    // Release: whether address instruction i is left to the load or store that reads its result:
-    // the result has that one use within WINDOW instructions as the address. A 64-bit `add.wrap`
-    // / `sub.wrap` is an address when its one reader is a pointer cast whose one reader is that
-    // load or store; the cast is then left to it too.
     pub fn fold_addr(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
-        let window: u32 = 4;
         let op = self.op(i);
         let v = self.ins_res(i);
-        if op == tk.IR_T_KW_CAST {
-            return Result.Ok(v != cg.NONE && (v as usize) < self.folded.len() && self.folded[v as usize] != cg.NONE);
-        }
+        let done = self.fold_row(cg.Opnd.{ kind: model.O_VALUE, id: v });
+        if done != cg.NONE && (done == i || op == tk.IR_T_KW_CAST) { return Result.Ok(true); }
+        if op == tk.IR_T_KW_CAST { return Result.Ok(false); }
         if op == tk.IR_T_KW_AND { return self.fold_and(i, ih); }
-        if op == tk.IR_T_KW_LOAD { return self.fold_load(i, ih); }
+        if op == tk.IR_T_KW_LOAD {
+            if self.fold_update(i, ih)? { return Result.Ok(true); }
+            return self.fold_load(i, ih);
+        }
         if vtypes.is_compare(op) { return self.fold_cmp(i, ih); }
-        let int_addr = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
-        if !int_addr && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
-            return Result.Ok(false);
-        }
-        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 {
-            return Result.Ok(false);
-        }
+        if !is_int_addr(op) && !is_addr(op) { return Result.Ok(false); }
+        let mut end = self.addr_end(i, ih)?;
+        if end.at == cg.NONE { end = self.chain_end(i, ih)?; }
+        if end.at == cg.NONE { return Result.Ok(false); }
         let a = self.args(i);
-        if a.n < 2 { return Result.Ok(false); }
+        let at = self.pos + (end.at - i);
+        for n in 0..a.n { self.extend_use(self.arg(a, n)?, at); }
+        self.folded[end.av as usize] = i;
+        if end.cast_at != cg.NONE { self.folded[v as usize] = i; }
+        return Result.Ok(true);
+    }
+
+    fn fold_row(&self, o: cg.Opnd) -> u32 {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.folded.len() { return cg.NONE; }
+        return self.folded[o.id as usize];
+    }
+
+    fn one_use(&self, v: u32) -> bool {
+        return v != cg.NONE && (v as usize) < self.uses.len() && (v as usize) < self.folded.len() && self.uses[v as usize] == 1;
+    }
+
+    fn next_reader(&self, v: u32, lo: u32, hi: u32) -> u32 {
+        for j in lo..hi {
+            if self.reads_value(j, v) { return j; }
+        }
+        return cg.NONE;
+    }
+
+    fn chain_end(&self, i: u32, ih: u32) -> Result<AddrEnd, cg.Fault> {
+        let none = AddrEnd.{ at: cg.NONE, av: cg.NONE, cast_at: cg.NONE };
+        let most: i64 = 0x4000_0000;
+        let v = self.ins_res(i);
+        let a = self.args(i);
+        if !is_addr(self.op(i)) || a.n < 2 || !self.one_use(v) { return Result.Ok(none); }
         let base = self.opnd(a.lo);
-        let index = self.opnd(a.lo + 1);
+        if base.kind != model.O_VALUE || self.slot_off(base).is_some() { return Result.Ok(none); }
+        let mut d: i32 = 0;
+        match self.addr_form(i)? {
+            AddrForm.Disp(x) => { d = x; }
+            _ => { return Result.Ok(none); }
+        }
+        let k = self.next_reader(v, i + 1, if i + 5 < ih then i + 5 else ih);
+        if k == cg.NONE || !is_addr(self.op(k)) { return Result.Ok(none); }
+        let p = self.opnd(self.args(k).lo);
+        if p.kind != model.O_VALUE || p.id != v { return Result.Ok(none); }
+        let mut sum = d as i64;
+        match self.addr_form(k)? {
+            AddrForm.Scale(_) => {}
+            AddrForm.Disp(e) => { sum = sum + (e as i64); }
+            AddrForm.None => { return Result.Ok(none); }
+        }
+        if sum < -most || sum > most { return Result.Ok(none); }
+        let end = self.addr_end(k, ih)?;
+        if end.at == cg.NONE || self.clobber_in(i + 1, end.at) { return Result.Ok(none); }
+        return Result.Ok(AddrEnd.{ at: end.at, av: v, cast_at: cg.NONE });
+    }
+
+    fn addr_end(&self, i: u32, ih: u32) -> Result<AddrEnd, cg.Fault> {
+        let window: u32 = 4;
+        let none = AddrEnd.{ at: cg.NONE, av: cg.NONE, cast_at: cg.NONE };
+        let op = self.op(i);
+        let v = self.ins_res(i);
+        let int_addr = is_int_addr(op);
+        if !self.one_use(v) { return Result.Ok(none); }
+        let a = self.args(i);
+        if a.n < 2 { return Result.Ok(none); }
+        let base = self.opnd(a.lo);
         // a slot base at a constant offset is a frame address already (`addr_plus`); at a
         // dynamic index it is `[rbp + index * scale + slot]`
         let slot_base = self.slot_off(base).is_some();
-        if base.kind != model.O_VALUE || (slot_base && (int_addr || op != tk.IR_T_ADDR_DOT_ELEM)) { return Result.Ok(false); }
+        if base.kind != model.O_VALUE || (slot_base && (int_addr || op != tk.IR_T_ADDR_DOT_ELEM)) { return Result.Ok(none); }
         let lim = if i + 1 + window < ih then i + 1 + window else ih;
         // the value the load or store reads as its address, and where its reader may be
         let mut av = v;
@@ -572,25 +657,25 @@ impl cg.Cg {
                 Option.Some(s) => {
                     match s {
                         cg.Sk.Int(t) => {
-                            if t.bits != 64 { return Result.Ok(false); }
+                            if t.bits != 64 { return Result.Ok(none); }
                         }
-                        _ => { return Result.Ok(false); }
+                        _ => { return Result.Ok(none); }
                     }
                 }
-                Option.None => { return Result.Ok(false); }
+                Option.None => { return Result.Ok(none); }
             }
             cast_at = self.ptr_cast_of(v, i + 1, lim)?;
-            if cast_at == cg.NONE { return Result.Ok(false); }
+            if cast_at == cg.NONE { return Result.Ok(none); }
             av = self.ins_res(cast_at);
             start = cast_at + 1;
         }
         let form = self.addr_form(i)?;
         let mut scaled = false;
         match form {
-            AddrForm.None => { return Result.Ok(false); }
+            AddrForm.None => { return Result.Ok(none); }
             AddrForm.Scale(_) => { scaled = true; }
             AddrForm.Disp(_) => {
-                if slot_base { return Result.Ok(false); }
+                if slot_base { return Result.Ok(none); }
             }
         }
         for k in start..lim {
@@ -608,12 +693,12 @@ impl cg.Cg {
             let mut cls = abi.VCls.G.{ bytes: 8, signed: false };
             if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.opnd(ka.lo).id == av && self.opnd(ka.lo).kind == model.O_VALUE {
                 let kt = self.ins_ty(k);
-                if kt == cg.NONE { return Result.Ok(false); }
+                if kt == cg.NONE { return Result.Ok(none); }
                 cls = self.vcls(kt)?;
             } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.opnd(ka.lo).kind == model.O_VALUE && self.opnd(ka.lo).id == av && (self.opnd(ka.lo + 1).kind != model.O_VALUE || self.opnd(ka.lo + 1).id != av) {
                 cls = self.vcls(self.pointee(self.vty(av)?)?)?;
             } else {
-                return Result.Ok(false);
+                return Result.Ok(none);
             }
             if scaled {
                 let bad_cls = match cls {
@@ -622,33 +707,30 @@ impl cg.Cg {
                     abi.VCls.K.{ n: _, w: _ } => true,
                     _ => false,
                 };
-                if bad_cls { return Result.Ok(false); }
+                if bad_cls { return Result.Ok(none); }
             }
             // the load or store reads base and index: never past a clobbering instruction, and
             // as its memory operand (`ptr_mem`), which it computes before any allocation of its
             // own (`extend_use`)
-            if self.clobber_in(i + 1, k) { return Result.Ok(false); }
-            let at = self.pos + (k - i);
-            self.extend_use(base, at);
-            if scaled { self.extend_use(index, at); }
-            self.folded[av as usize] = i;
-            if cast_at != cg.NONE { self.folded[v as usize] = i; }
-            return Result.Ok(true);
+            if self.clobber_in(i + 1, k) { return Result.Ok(none); }
+            return Result.Ok(AddrEnd.{ at: k, av: av, cast_at: cast_at });
         }
-        return Result.Ok(false);
+        return Result.Ok(none);
     }
 
-    // Folds the scalar int compare `%v = op x y` into its one use, the `select` right after it
-    // whose condition it is and whose value has an integer class (not `select v 1 0` or
-    // `select v 0 1`, which are v or its negation): the select compares and picks with one
-    // `cmovcc`. x and y are read there, before the select allocates its arms' register
-    // (`cmp_read`). A compare that reads a folded load or `and` keeps its own instruction (their
-    // operands live only up to it).
     fn fold_cmp(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let window: u32 = 4;
         let v = self.ins_res(i);
-        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 || i == self.fused || i + 1 >= ih { return Result.Ok(false); }
-        let k = i + 1;
-        if self.op(k) != tk.IR_T_KW_SELECT || k == self.fused { return Result.Ok(false); }
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 || i == self.fused { return Result.Ok(false); }
+        let lim = if i + 1 + window < ih then i + 1 + window else ih;
+        let mut k = cg.NONE;
+        for j in (i + 1)..lim {
+            if self.reads_value(j, v) {
+                k = j;
+                break;
+            }
+        }
+        if k == cg.NONE || self.op(k) != tk.IR_T_KW_SELECT || self.clobber_in(i + 1, k) { return Result.Ok(false); }
         let ka = self.args(k);
         if ka.n != 3 { return Result.Ok(false); }
         let c = self.opnd(ka.lo);
@@ -667,7 +749,6 @@ impl cg.Cg {
         let x = self.opnd(a.lo);
         let y = self.opnd(a.lo + 1);
         if self.is_fn_operand(x) || self.is_fn_operand(y) || self.is_folded_load(x) || self.is_folded_load(y) { return Result.Ok(false); }
-        if self.folded_and(x) != cg.NONE || self.folded_and(y) != cg.NONE { return Result.Ok(false); }
         let sk = match self.osk(x) {
             Option.Some(s) => Option.Some(s),
             Option.None => self.osk(y),
@@ -681,8 +762,19 @@ impl cg.Cg {
             }
             Option.None => { return Result.Ok(false); }
         }
-        self.extend_use(x, self.pos + 1);
-        self.extend_use(y, self.pos + 1);
+        let at = self.pos + (k - i);
+        for n in 0..2u32 {
+            let o = if n == 0 then x else y;
+            let j = self.folded_and(o);
+            if j == cg.NONE {
+                self.extend_use(o, at);
+                continue;
+            }
+            let ja = self.args(j);
+            for q in 0..ja.n {
+                self.extend_use(self.opnd(ja.lo + q), at);
+            }
+        }
         self.folded[v as usize] = i;
         return Result.Ok(true);
     }
@@ -739,29 +831,133 @@ impl cg.Cg {
         return Result.Ok(true);
     }
 
-    // Folds the scalar `%v = load p` into its one use, the very next instruction, which reads
-    // it as its memory operand: an operand of a 64-bit int `add sub add.wrap sub.wrap and or
-    // xor` or compare, or of an `f32` / `f64` `add sub mul div`; the first one only where the
-    // op commutes (a compare mirrors) and the other operand is a value. Nothing runs between
-    // the load and its use, so memory is unchanged; p, and the base and index of a folded p,
-    // are read there, by the memory operand the op computes before any allocation of its own
-    // (`folded_load_mem`).
+    fn same_addr(&mut self, p0: cg.Opnd, q0: cg.Opnd) -> bool {
+        let mut p = p0;
+        let mut q = q0;
+        for _ in 0..3u32 {
+            if p.kind == q.kind && p.id == q.id { return true; }
+            if p.kind != model.O_VALUE || q.kind != model.O_VALUE { return false; }
+            let i = self.def_of(p.id);
+            let j = self.def_of(q.id);
+            if i == cg.NONE || j == cg.NONE || self.op(i) != self.op(j) || !is_addr(self.op(i)) { return false; }
+            let a = self.args(i);
+            let b = self.args(j);
+            if a.n != b.n || a.n < 2 { return false; }
+            for n in 1..a.n {
+                let x = self.opnd(a.lo + n);
+                let y = self.opnd(b.lo + n);
+                if x.kind != y.kind || x.id != y.id { return false; }
+            }
+            p = self.opnd(a.lo);
+            q = self.opnd(b.lo);
+        }
+        return false;
+    }
+
+    fn fold_update(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let window: u32 = 4;
+        let v = self.ins_res(i);
+        if !self.one_use(v) { return Result.Ok(false); }
+        let mut bits: u8 = 0;
+        match self.sk(self.ins_ty(i)) {
+            Option.Some(cg.Sk.Int(t)) => { bits = t.bits; }
+            _ => { return Result.Ok(false); }
+        }
+        let a = self.args(i);
+        if a.n != 1 { return Result.Ok(false); }
+        let k = self.next_reader(v, i + 1, if i + 1 + window < ih then i + 1 + window else ih);
+        if k == cg.NONE || k == self.fused || !is_update(self.op(k)) { return Result.Ok(false); }
+        match self.sk(self.ins_ty(k)) {
+            Option.Some(cg.Sk.Int(x)) if x.bits == bits => {}
+            _ => { return Result.Ok(false); }
+        }
+        let ka = self.args(k);
+        if ka.n != 2 { return Result.Ok(false); }
+        let x = self.opnd(ka.lo);
+        let first = x.kind == model.O_VALUE && x.id == v;
+        let other = if first then self.opnd(ka.lo + 1) else x;
+        if !first && self.op(k) == tk.IR_T_SUB_DOT_WRAP { return Result.Ok(false); }
+        if self.fold_row(other) != cg.NONE { return Result.Ok(false); }
+        let w = self.ins_res(k);
+        if !self.one_use(w) { return Result.Ok(false); }
+        let e = self.next_reader(w, k + 1, if k + 1 + window < ih then k + 1 + window else ih);
+        if e == cg.NONE || self.op(e) != tk.IR_T_KW_STORE { return Result.Ok(false); }
+        let ea = self.args(e);
+        if ea.n != 2 { return Result.Ok(false); }
+        let q = self.opnd(ea.lo);
+        let val = self.opnd(ea.lo + 1);
+        if q.kind != model.O_VALUE || val.kind != model.O_VALUE || val.id != w { return Result.Ok(false); }
+        match self.vcls(self.pointee(self.vty(q.id)?)?)? {
+            abi.VCls.G.{ bytes, signed: _ } if bytes * 8 == bits => {}
+            _ => { return Result.Ok(false); }
+        }
+        for j in (i + 1)..e {
+            if j == k || is_quiet(self.op(j)) { continue; }
+            if self.op(j) != tk.IR_T_KW_LOAD || self.sk(self.ins_ty(j)).is_none() { return Result.Ok(false); }
+        }
+        if !self.same_addr(self.opnd(a.lo), q) { return Result.Ok(false); }
+        self.extend_use(other, self.pos + (e - i));
+        self.folded[v as usize] = i;
+        self.folded[w as usize] = k;
+        return Result.Ok(true);
+    }
+
+    fn store_update(&mut self, k: u32, p: cg.Opnd, bytes: u8) -> Result<(), cg.Fault> {
+        let a = self.args(k);
+        let x = self.arg(a, 0)?;
+        let other = if self.is_folded_load(x) then self.arg(a, 1)? else x;
+        let op = bin_alu(self.op(k))?;
+        let s = size_of_bits(bytes * 8);
+        let m = self.ptr_mem(p)?;
+        if other.kind == model.O_CONST {
+            match self.const_bits(other) {
+                Option.Some(c) if inst.imm_fits(c, s) => { return cg.ck(self.a.alu_mi(op, s, m, c)); }
+                _ => {}
+            }
+        }
+        let r = self.read_g(other)?;
+        return cg.ck(self.a.alu_mr(op, s, m, r));
+    }
+
+    fn extend_addr(&mut self, p: cg.Opnd, at: u32) -> Result<(), cg.Fault> {
+        self.extend_use(p, at);
+        let j = self.fold_row(p);
+        if j == cg.NONE { return Result.Ok(()); }
+        let a = self.args(j);
+        for n in 0..a.n {
+            let o = self.arg(a, n)?;
+            self.extend_use(o, at);
+            let k = self.fold_row(o);
+            if k == cg.NONE { continue; }
+            let b = self.args(k);
+            for r in 0..b.n { self.extend_use(self.arg(b, r)?, at); }
+        }
+        return Result.Ok(());
+    }
+
     fn fold_load(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
-        let k = i + 1;
-        if k >= ih || k == self.fused { return Result.Ok(false); }
+        let k = self.next_reader(v, i + 1, if i + 4 < ih then i + 4 else ih);
+        if k == cg.NONE || k == self.fused { return Result.Ok(false); }
+        for j in (i + 1)..k {
+            if !is_quiet(self.op(j)) { return Result.Ok(false); }
+        }
         let a = self.args(i);
         if a.n != 1 { return Result.Ok(false); }
         let p = self.opnd(a.lo);
         if p.kind != model.O_VALUE { return Result.Ok(false); }
-        let mut int64 = false;
+        let mut bits: u8 = 0;
+        let mut signed = false;
         let mut flt = false;
         let mut lf: u32 = 0;
         match self.sk(self.ins_ty(i)) {
             Option.Some(sk) => {
                 match sk {
-                    cg.Sk.Int(t) => { int64 = t.bits == 64; }
+                    cg.Sk.Int(t) => {
+                        bits = t.bits;
+                        signed = t.signed;
+                    }
                     cg.Sk.Float(f) => {
                         flt = f == vtypes.F32 || f == vtypes.F64;
                         lf = f;
@@ -771,7 +967,7 @@ impl cg.Cg {
             }
             Option.None => {}
         }
-        if !int64 && !flt { return Result.Ok(false); }
+        if bits != 64 && bits != 32 && !flt { return Result.Ok(false); }
         let kop = self.op(k);
         let ka = self.args(k);
         if ka.n != 2 { return Result.Ok(false); }
@@ -784,10 +980,14 @@ impl cg.Cg {
         let comm = if flt then kop == tk.IR_T_KW_ADD || kop == tk.IR_T_KW_MUL else kop == tk.IR_T_KW_ADD || kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_KW_AND || kop == tk.IR_T_KW_OR || kop == tk.IR_T_KW_XOR;
         let arith = if flt then comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_KW_DIV else comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_SUB_DOT_WRAP;
         if !cmp && !arith { return Result.Ok(false); }
+        if cmp && k != i + 1 { return Result.Ok(false); }
+        if bits == 32 && (cmp || (signed && (kop == tk.IR_T_KW_AND || kop == tk.IR_T_KW_OR || kop == tk.IR_T_KW_XOR))) { return Result.Ok(false); }
+        if self.is_folded_load(if vx then y else x) { return Result.Ok(false); }
         if vx && !((comm || cmp) && y.kind == model.O_VALUE) { return Result.Ok(false); }
         // the other operand of a folded compare is a register
         if vy && cmp && x.kind != model.O_VALUE { return Result.Ok(false); }
         let kv = self.ins_res(k);
+        if self.fold_row(cg.Opnd.{ kind: model.O_VALUE, id: kv }) != cg.NONE { return Result.Ok(false); }
         if kop == tk.IR_T_KW_AND && kv != cg.NONE && (kv as usize) < self.uses.len() && self.uses[kv as usize] == 1 {
             // `fold_and` may fold it, and it reads its operands from registers
             return Result.Ok(false);
@@ -795,7 +995,7 @@ impl cg.Cg {
         if kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_SUB_DOT_WRAP {
             // `fold_addr` may fold an integer address, which reads its operands from registers
             let lim = if k + 5 < ih then k + 5 else ih;
-            if kv == cg.NONE || self.ptr_cast_of(kv, k + 1, lim)? != cg.NONE { return Result.Ok(false); }
+            if kv == cg.NONE || (bits == 64 && self.ptr_cast_of(kv, k + 1, lim)? != cg.NONE) { return Result.Ok(false); }
         }
         if !cmp {
             // the op is of the loaded type
@@ -803,7 +1003,7 @@ impl cg.Cg {
                 Option.Some(sk) => {
                     match sk {
                         cg.Sk.Int(t) => {
-                            if !int64 || t.bits != 64 { return Result.Ok(false); }
+                            if flt || t.bits != bits || t.signed != signed { return Result.Ok(false); }
                         }
                         cg.Sk.Float(f) => {
                             if !flt || f != lf { return Result.Ok(false); }
@@ -814,17 +1014,7 @@ impl cg.Cg {
                 Option.None => { return Result.Ok(false); }
             }
         }
-        let at = self.pos + 1;
-        self.extend_use(p, at);
-        if (p.id as usize) < self.folded.len() {
-            let j = self.folded[p.id as usize];
-            if j != cg.NONE {
-                let ja = self.args(j);
-                for n in 0..ja.n {
-                    self.extend_use(self.arg(ja, n)?, at);
-                }
-            }
-        }
+        self.extend_addr(p, self.pos + (k - i))?;
         self.folded[v as usize] = i;
         return Result.Ok(true);
     }
@@ -898,13 +1088,23 @@ impl cg.Cg {
                     }
                     Option.None => {}
                 }
-                let base = self.read_g(self.arg(a, 0)?)?;
+                let mut root = self.arg(a, 0)?;
+                let mut off: i32 = 0;
+                let j = self.fold_row(root);
+                if j != cg.NONE {
+                    match self.addr_form(j)? {
+                        AddrForm.Disp(d) => { off = d; }
+                        _ => { return Result.Err(cg.bad("internal: folded address base")); }
+                    }
+                    root = self.arg(self.args(j), 0)?;
+                }
+                let base = self.read_g(root)?;
                 match self.addr_form(i)? {
                     AddrForm.Scale(scale) => {
                         let idx = self.read_g(self.arg(a, 1)?)?;
-                        return Result.Ok(asm.Mem.index(base, idx, scale, 0));
+                        return Result.Ok(asm.Mem.index(base, idx, scale, off));
                     }
-                    AddrForm.Disp(d) => { return Result.Ok(asm.Mem.base(base, d)); }
+                    AddrForm.Disp(d) => { return Result.Ok(asm.Mem.base(base, off + d)); }
                     AddrForm.None => { return Result.Err(cg.bad("internal: folded address")); }
                 }
             }
@@ -1085,13 +1285,15 @@ impl cg.Cg {
 
     // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
     pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if op == tk.IR_T_KW_OR && self.rotate_of_halves(a0, b0, v)? { return Result.Ok(()); }
         if self.is_folded_load(a0) || self.is_folded_load(b0) {
             // `fold_load`: the load is second, or first of an op that commutes
             let first = self.is_folded_load(a0);
             let m = self.folded_load_mem(if first then a0 else b0)?;
             let r = self.take_g(if first then b0 else a0)?;
-            cg.ck(self.a.alu_rm(bin_alu(op)?, asm.Size.Q, r, m))?;
+            cg.ck(self.a.alu_rm(bin_alu(op)?, size_of_bits(t.bits), r, m))?;
             if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB { self.jtrap(if t.signed then asm.Cond.O else asm.Cond.B, cg.PK_OVERFLOW)?; }
+            if t.bits == 32 && t.signed { self.norm(r, t)?; }
             return self.bind_g(v, r);
         }
         let mut a = a0;
@@ -1642,6 +1844,7 @@ impl cg.Cg {
         if op != tk.IR_T_KW_SHL && op != tk.IR_T_KW_SHR && op != tk.IR_T_SHL_DOT_WRAP && op != tk.IR_T_SHR_DOT_WRAP {
             return Result.Err(cg.bad("not a shift op"));
         }
+        if self.rel && self.fold_rotate()? { return Result.Ok(()); }
         let bits = t.bits as u64;
         let is_shl = op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP;
         let is_wrap = op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP;
@@ -1667,10 +1870,11 @@ impl cg.Cg {
             }
             Option.None => {}
         }
+        let zx32 = t.bits == 32 && !t.signed;
         self.reserve_g(asm.RCX)?;
         self.copy_to_g(n, asm.RCX)?;
         if is_wrap {
-            if bits < 32 || (bits == 32 && !is_shl) {
+            if bits < 32 || (bits == 32 && !is_shl && !zx32) {
                 cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, asm.RCX, (bits - 1) as% i64))?;
             }
         } else if !self.masked_below(n, bits)? {
@@ -1678,9 +1882,81 @@ impl cg.Cg {
             self.jtrap(asm.Cond.Ae, cg.PK_OVERFLOW)?;
         }
         let r = self.take_g(a)?;
-        cg.ck(self.a.shift_cl(sop, if is_shl && bits == 32 then asm.Size.D else asm.Size.Q, asm.Rm.R(r)))?;
-        if is_shl && (bits != 32 || t.signed) { self.norm(r, t)?; }
+        cg.ck(self.a.shift_cl(sop, if zx32 || (is_shl && bits == 32) then asm.Size.D else asm.Size.Q, asm.Rm.R(r)))?;
+        if is_shl && !zx32 { self.norm(r, t)?; }
         return self.bind_g(v, r);
+    }
+
+    fn rotate_half(&self, i: u32) -> Option<RotateHalf> {
+        let op = self.op(i);
+        let left = op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP;
+        if !left && op != tk.IR_T_KW_SHR && op != tk.IR_T_SHR_DOT_WRAP { return Option.None; }
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Option.None; }
+        let u32_ty = match self.sk(self.ins_ty(i)) {
+            Option.Some(cg.Sk.Int(t)) => t.bits == 32 && !t.signed,
+            _ => false,
+        };
+        let a = self.args(i);
+        if !u32_ty || a.n != 2 { return Option.None; }
+        let x = self.opnd(a.lo);
+        if x.kind != model.O_VALUE { return Option.None; }
+        return match self.int_const(self.opnd(a.lo + 1)) {
+            Option.Some(c) => if c.hi == 0 && c.lo > 0 && c.lo < 32 then Option.Some(RotateHalf.{ x: x.id, k: c.lo as% u8, left: left }) else Option.None,
+            Option.None => Option.None,
+        };
+    }
+
+    fn fold_rotate(&mut self) -> Result<bool, cg.Fault> {
+        let window: u32 = 4;
+        let i = self.cur_inst;
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.folded.len() { return Result.Ok(false); }
+        if self.folded[v as usize] != cg.NONE { return Result.Ok(true); }
+        let mut p = RotateHalf.{ x: cg.NONE, k: 0, left: false };
+        match self.rotate_half(i) {
+            Option.Some(h) => { p = h; }
+            Option.None => { return Result.Ok(false); }
+        }
+        if (self.cur_at as usize) >= self.an.rpo.len() { return Result.Ok(false); }
+        let b = (self.blk_lo + self.an.rpo[self.cur_at as usize]) as usize;
+        let ih = i - self.pos + self.m.blk_ins_n.as_slice()[b];
+        let lim = if i + 1 + window < ih then i + 1 + window else ih;
+        let mut k = i + 1;
+        while k < lim && !self.reads_value(k, v) { k = k + 1; }
+        if k >= lim || self.op(k) != tk.IR_T_KW_OR { return Result.Ok(false); }
+        let ka = self.args(k);
+        if ka.n != 2 { return Result.Ok(false); }
+        let first = self.opnd(ka.lo);
+        let other = if first.kind == model.O_VALUE && first.id == v then self.opnd(ka.lo + 1) else first;
+        if other.kind != model.O_VALUE || other.id == v { return Result.Ok(false); }
+        for j in i + 1..k {
+            if self.ins_res(j) != other.id { continue; }
+            match self.rotate_half(j) {
+                Option.Some(q) if q.x == p.x && q.left != p.left && q.k + p.k == 32 && !self.clobber_in(i + 1, k) => {}
+                _ => { return Result.Ok(false); }
+            }
+            self.extend_use(cg.Opnd.{ kind: model.O_VALUE, id: p.x }, self.pos + (k - i));
+            self.folded[v as usize] = i;
+            self.folded[other.id as usize] = j;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    fn rotate_of_halves(&mut self, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<bool, cg.Fault> {
+        if a.kind != model.O_VALUE || b.kind != model.O_VALUE || (a.id as usize) >= self.folded.len() { return Result.Ok(false); }
+        let i = self.folded[a.id as usize];
+        if i == cg.NONE { return Result.Ok(false); }
+        let mut h = RotateHalf.{ x: cg.NONE, k: 0, left: false };
+        match self.rotate_half(i) {
+            Option.Some(x) => { h = x; }
+            Option.None => { return Result.Ok(false); }
+        }
+        let r = self.take_g(cg.Opnd.{ kind: model.O_VALUE, id: h.x })?;
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Ror, asm.Size.D, asm.Rm.R(r), if h.left then 32 - h.k else h.k))?;
+        self.bind_g(v, r)?;
+        return Result.Ok(true);
     }
 
     // Whether the int operand o is defined earlier in this block by `and x c` with a constant c
@@ -2268,51 +2544,42 @@ impl cg.Cg {
             cg.ck(self.a.alu_rm(inst.AluOp.Cmp, asm.Size.Q, ar, m))?;
             return Result.Ok((cmp_cond(if first then be_opfam.mirror_cmp(op) else op, signed)?, r));
         }
+        let k = self.cmp_read(op, signed, a, b)?;
+        let r = if dst then self.alloc_g()? else cg.S0;
+        self.cmp_emit(k)?;
+        return Result.Ok((k.c, r));
+    }
+
+    fn cmp_read(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd) -> Result<CmpRead, cg.Fault> {
         let (lhs, rhs, cop) = const_right(op, a, b);
         let c = cmp_cond(cop, signed)?;
         let zero = is_zero(self.int_const(rhs));
         let j = if zero then self.folded_and(lhs) else cg.NONE;
         if j != cg.NONE {
-            // `(x & y) == 0`: `test x, y`
             let ja = self.args(j);
-            let mut x = self.arg(ja, 0)?;
-            let mut y = self.arg(ja, 1)?;
-            if x.kind == model.O_CONST {
-                x = self.arg(ja, 1)?;
-                y = self.arg(ja, 0)?;
-            }
-            let xr = self.read_g(x)?;
-            let yo = self.read_gi(y)?;
-            let r = if dst then self.alloc_g()? else cg.S0;
-            match yo {
-                cg.GI.R(g) => { self.a.test_rr(asm.Size.Q, xr, g); }
-                cg.GI.I(k) => {
-                    let s = if k >= 0 && k <= 0xff then asm.Size.B else if k >= 0 then asm.Size.D else asm.Size.Q;
-                    cg.ck(self.a.test_ri(s, asm.Rm.R(xr), k as i64))?;
-                }
-            }
-            return Result.Ok((c, r));
+            let (x, y, _) = const_right(op, self.arg(ja, 0)?, self.arg(ja, 1)?);
+            let l = self.read_g(x)?;
+            let r = self.read_gi(y)?;
+            return Result.Ok(CmpRead.{ c: c, l: l, r: r, zero: false, bits: true });
         }
-        let k = self.cmp_read(op, signed, a, b)?;
-        let r = if dst then self.alloc_g()? else cg.S0;
-        self.cmp_emit(k)?;
-        return Result.Ok((c, r));
-    }
-
-    // Reads the operands of the plain int compare `a op b` (no folded load or `and`) into
-    // registers, locked until the instruction ends, the constant one right as an immediate when
-    // it fits; emits nothing. Locked, they are never a hint's register, so a user that allocates
-    // its result between this and `cmp_emit` never writes an operand before the compare reads it.
-    fn cmp_read(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd) -> Result<CmpRead, cg.Fault> {
-        let (lhs, rhs, cop) = const_right(op, a, b);
         let l = self.read_g(lhs)?;
         let r = self.read_gi(rhs)?;
-        return Result.Ok(CmpRead.{ c: cmp_cond(cop, signed)?, l: l, r: r, zero: is_zero(self.int_const(rhs)) });
+        return Result.Ok(CmpRead.{ c: c, l: l, r: r, zero: zero, bits: false });
     }
 
     // The compare `cmp_read` read; a compare with 0 sets the flags of `test l, l`: CF and OF
     // clear.
     fn cmp_emit(&mut self, k: CmpRead) -> Result<(), cg.Fault> {
+        if k.bits {
+            match k.r {
+                cg.GI.R(g) => { self.a.test_rr(asm.Size.Q, k.l, g); }
+                cg.GI.I(m) => {
+                    let s = if m >= 0 && m <= 0xff then asm.Size.B else if m >= 0 then asm.Size.D else asm.Size.Q;
+                    cg.ck(self.a.test_ri(s, asm.Rm.R(k.l), m as i64))?;
+                }
+            }
+            return Result.Ok(());
+        }
         if k.zero {
             self.a.test_rr(asm.Size.Q, k.l, k.l);
             return Result.Ok(());
@@ -3048,6 +3315,13 @@ impl cg.Cg {
         let pt = self.oty(p);
         if pt == cg.NONE { return Result.Err(cg.bad("store through a non-value")); }
         let c = self.vcls(self.pointee(pt)?)?;
+        let k = self.fold_row(val);
+        if k != cg.NONE && is_update(self.op(k)) {
+            match c {
+                abi.VCls.G.{ bytes, signed: _ } => { return self.store_update(k, p, bytes); }
+                _ => { return Result.Err(cg.bad("internal: folded update of a value that is no int")); }
+            }
+        }
         let m = self.ptr_mem(p)?;
         return self.store_cls(val, c, m);
     }

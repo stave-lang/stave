@@ -204,6 +204,9 @@ names them.
   section is the rank of a key the section's own text fixes, never an order a builder makes
   things in, so two builders with different data structures print the same bytes for the same
   CFG. A section depends only on its body.
+  - A jump, a `return`, or a `?` that leaves more than 64 locals has no `dead` for a local that no
+    check reads there: a `Copy` value without a reference or a fn value, bound with an initializer
+    inside the innermost loop, whose address was not taken before.
   - Header `body d<D>[.<k>] I N STATE`. D the decl, I the item, N the `FnDecl` node; a closure
     or `spawn` body adds `.<k>`, the `k` of its IR function `@<inst>.<k>` (checked-ir.md
     "Closures": the index of its `fn` / `spawn` token among the closure bodies of the fn,

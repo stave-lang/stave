@@ -18,11 +18,13 @@ import be.layout;
 import be.link;
 import be.opfam;
 import be.regalloc;
+import ir.bytes;
 import ir.model;
 import ir.types;
 import ir.vtypes;
 import ir.generated.ir_text_terminals as tk;
 import prims.col;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = model.NONE;
@@ -161,6 +163,85 @@ fn resize_fill<T: Copy>(v: &mut vec.Vec<T>, n: usize, val: T) {
 fn fault_at(kind: u8, f: usize, msg: &str) -> profile.Fault {
     let mut e = if kind == profile.FK_UNSUPPORTED then profile.unsup(msg) else profile.bad(msg);
     e.func = f as% u32;
+    return e;
+}
+
+const NO_FP: &str = "floating-point and SIMD types are disabled under --no-fp";
+
+fn in_library(m: &model.Module, f: usize) -> bool {
+    let p = m.fn_path.row(f);
+    return p.starts_with(mem.str_bytes("std.")) || p.starts_with(mem.str_bytes("runtime."));
+}
+
+fn program_site(m: &model.Module, s: u32) -> bool {
+    if s == NONE || s as usize >= m.site_line.len() || m.site_line.as_slice()[s as usize] == 0 { return false; }
+    let file = m.site_file.row(s as usize);
+    return file.len() > 0 && !file.starts_with(mem.str_bytes("std/")) && !file.starts_with(mem.str_bytes("runtime/"));
+}
+
+fn leading_call(m: &model.Module, f: usize) -> u32 {
+    let nf = m.fns();
+    let mut leads = col.filled(nf, false);
+    leads.as_mut_slice()[f] = true;
+    loop {
+        let mut more = vec.Vec::<u32>.new();
+        for g in 0..nf {
+            if leads.as_slice()[g] || !m.has_body(g) { continue; }
+            let lib = in_library(m, g);
+            let bd = blocks.body(m, g);
+            let mut calls = false;
+            for b in 0..bd.nb {
+                let (il, ih) = bd.insts(m, b);
+                for k in il..ih {
+                    if m.ins_op.as_slice()[k] != tk.IR_T_KW_CALL || m.ins_opnd_n.as_slice()[k] == 0 { continue; }
+                    let o = m.ins_opnd_lo.as_slice()[k] as usize;
+                    if m.opnd_kind.as_slice()[o] != model.O_FUNC || !leads.as_slice()[m.opnd_id.as_slice()[o] as usize] { continue; }
+                    let s = m.ins_site.as_slice()[k];
+                    if !lib && program_site(m, s) { return s; }
+                    calls = true;
+                }
+            }
+            if lib && calls { more.push(g as% u32); }
+        }
+        if more.len() == 0 { return NONE; }
+        for i in 0..more.len() { leads.as_mut_slice()[more.as_slice()[i] as usize] = true; }
+    }
+}
+
+fn fp_ty(t: &abi.Ty) -> bool {
+    return match *t {
+        abi.Ty.Sc(s) => s.is_fp(),
+        abi.Ty.Vec(_) => true,
+        _ => false,
+    };
+}
+
+fn program_user(m: &model.Module, tys: &[abi.Ty]) -> u32 {
+    for g in 0..m.fns() {
+        let s = m.fn_site.as_slice()[g];
+        if !m.has_body(g) || in_library(m, g) || !program_site(m, s) { continue; }
+        let lo = m.fn_val_lo.as_slice()[g] as usize;
+        for v in lo..lo + blocks.body(m, g).nv {
+            let t = m.val_ty.as_slice()[v] as usize;
+            if t < tys.len() && fp_ty(&tys[t]) { return s; }
+        }
+    }
+    return NONE;
+}
+
+fn no_fp_fault(m: &model.Module, tys: &[abi.Ty], f: usize) -> profile.Fault {
+    let mut e = fault_at(profile.FK_UNSUPPORTED, f, NO_FP);
+    if !in_library(m, f) { return e; }
+    let call = leading_call(m, f);
+    let s = if call != NONE then call else program_user(m, tys);
+    if s == NONE { return e; }
+    bytes.push_str(&mut e.msg, if call != NONE then "; the call at " else "; the fn at ");
+    e.msg.extend_from_slice(m.site_file.row(s as usize));
+    e.msg.push(58);
+    bytes.push_u32(&mut e.msg, m.site_line.as_slice()[s as usize]);
+    e.msg.push(58);
+    bytes.push_u32(&mut e.msg, m.site_col.as_slice()[s as usize]);
+    bytes.push_str(&mut e.msg, if call != NONE then " leads to it" else " uses them too");
     return e;
 }
 
@@ -637,26 +718,12 @@ impl Analysis {
             for pi in 0..np {
                 let t = m.val_ty.as_slice()[p0 + pi] as usize;
                 if t < tys.len() {
-                    let bad_fp = match tys[t] {
-                        abi.Ty.Sc(s) => s.is_fp(),
-                        abi.Ty.Vec(_) => true,
-                        _ => false,
-                    };
-                    if bad_fp {
-                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, fi, "floating-point and SIMD types are disabled under --no-fp"));
-                    }
+                    if fp_ty(&tys[t]) { return Result.Err(no_fp_fault(m, tys, fi)); }
                 }
             }
             let rt = m.fn_ret.as_slice()[fi];
             if rt != NONE && (rt as usize) < tys.len() {
-                let bad_fp = match tys[rt as usize] {
-                    abi.Ty.Sc(s) => s.is_fp(),
-                    abi.Ty.Vec(_) => true,
-                    _ => false,
-                };
-                if bad_fp {
-                    return Result.Err(fault_at(profile.FK_UNSUPPORTED, fi, "floating-point and SIMD types are disabled under --no-fp"));
-                }
+                if fp_ty(&tys[rt as usize]) { return Result.Err(no_fp_fault(m, tys, fi)); }
             }
         }
         for v in 0..nv {
@@ -670,13 +737,13 @@ impl Analysis {
             match ty {
                 abi.Ty.Sc(s) => {
                     if self.no_fp && s.is_fp() {
-                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "floating-point and SIMD types are disabled under --no-fp"));
+                        return Result.Err(no_fp_fault(m, tys, bd.f));
                     }
                     self.kind.as_mut_slice()[v] = if s.is_fp() then Vk.Fpr(s) else Vk.Gpr(s);
                 }
                 abi.Ty.Vec(_) => {
                     if self.no_fp {
-                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "floating-point and SIMD types are disabled under --no-fp"));
+                        return Result.Err(no_fp_fault(m, tys, bd.f));
                     }
                     self.kind.as_mut_slice()[v] = Vk.Mem(ty);
                 }

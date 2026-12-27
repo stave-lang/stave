@@ -523,7 +523,7 @@ test fn shifted_operands_madd_msub_and_w_shift_norm() {
     debug.assert(is_shifted_addsub(c0.code.as_slice(), false, 1, 0, 1), "adds w lsl #1");
     debug.assert(!is_shifted_addsub(c0.code.as_slice(), true, 0, 0, 1), "trapping u8 add does not fuse lsl");
     debug.assert(!is_shifted_addsub(c0.code.as_slice(), false, 2, 0, 2), "sub with shifted lhs is not fused");
-    debug.assert(count_mov_ww(c0.code.as_slice()) == 1, "u32 shifts and fused ops emit no mov w,w (only unfused sub.wrap)");
+    debug.assert(count_mov_ww(c0.code.as_slice()) == 0, "u32 shifts, fused ops and sub.wrap emit no mov w,w");
 
     let (c1, tr1, m1) = compile_isel(&ld.m, 1, true);
     debug.assert(tr1 == 0 && !m1, "madd_msub has no traps or home misses");
@@ -532,7 +532,7 @@ test fn shifted_operands_madd_msub_and_w_shift_norm() {
     debug.assert(has_mneg(c1.code.as_slice(), false), "0 -% (b *% c) emits mneg (msub with wzr)");
     debug.assert(count_madd(c1.code.as_slice(), true, true) == 1, "one u64 msub");
     debug.assert(count_sxtw(c1.code.as_slice()) == 1, "i32 madd keeps sxtw");
-    debug.assert(count_mov_ww(c1.code.as_slice()) == 2, "u32 madd/msub emits no mov w,w (only unfused mul.wrap and sub.wrap)");
+    debug.assert(count_mov_ww(c1.code.as_slice()) == 0, "u32 madd/msub, mul.wrap and sub.wrap emit no mov w,w");
 }
 
 test fn indexed_mem_addr_elem_prefetch_and_simd_mem() {
@@ -773,7 +773,7 @@ test fn deferred_last_use_does_not_drop_dirty_value() {
     debug.assert(tr == 0 && !miss, "dirty unhomed intermediates never trigger home_miss");
     debug.assert(count_ror_w_imm(c.code.as_slice(), 7) == 1, "dirty value fuses into ror");
     debug.assert(count_ubfx(c.code.as_slice(), false, 8, 8) == 1, "dirty value fuses into ubfx");
-    debug.assert(c.code.len() == 32, "2 param ldrs + add + mov w,w + ror + add + mov w,w + ubfx");
+    debug.assert(c.code.len() == 24, "2 param ldrs + add + ror + add + ubfx");
 }
 
 test fn deferred_operand_intervening_use_stays_live() {

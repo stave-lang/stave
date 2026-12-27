@@ -412,12 +412,13 @@ fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.H
             simd.collect_vec_consts(g, ku, w, cand_g, cand_f);
             continue;
         }
-        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_KW_MAKE || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE {
+        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_KW_MAKE || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE {
             continue;
         }
         let args = g.args(ku);
         let is_cmp = op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
-        let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
+        let is_wrap_add_sub = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
+        let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || is_wrap_add_sub;
         let is_logic = op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
         let is_shift_rot = op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR;
         let mut ty_signed = false;
@@ -442,9 +443,9 @@ fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.H
                 Option.Some(ic) => {
                     if op == tk.IR_T_CHECK_DOT_BOUNDS && ic.hi == 0u64 && ic.lo < 4096u64 { continue; }
                     if is_cmp && isel.cmp_imm12(Option.Some(ic)).0 { continue; }
-                    if is_add_sub && (op == tk.IR_T_KW_ADD || ai == 1u32) {
+                    if is_add_sub && (op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || ai == 1u32) {
                         let (is_imm, is_neg, _) = isel.cmp_imm12(Option.Some(ic));
-                        if is_imm && (!is_neg || ty_signed) { continue; }
+                        if is_imm && (!is_neg || ty_signed || is_wrap_add_sub) { continue; }
                     }
                     if is_logic && asm.encode_logical(ic.lo, 64u32).is_some() { continue; }
                     cg.bump_cand_g(cand_g, ic.lo, w * cg.mov_imm_cost(ic.lo, 64u32));

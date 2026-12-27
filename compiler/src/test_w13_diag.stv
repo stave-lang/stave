@@ -1,0 +1,127 @@
+import build_cmd;
+import test_build_cmd;
+import test_kit;
+import test_mir_build;
+import std.debug;
+import std.mem;
+import std.string;
+
+const D: &str = "struct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct N { pub a: u32 }\n\nstruct P { pub a: u32 }\n\nimpl Copy for P {}\n\nfn next(x: u32) -> u32 {\n    return x +% 1;\n}\n\nfn rd(x: &u32) -> u32 {\n    return *x;\n}\n\n";
+
+fn plain(n: usize) -> string.String {
+    let mut s = string.String.new();
+    for i in 0..n { s.push_str(f"        let f{i} = r +% {i};\n".as_str()); }
+    return s;
+}
+
+fn looped(n: usize, decl: &str, body: &str) -> string.String {
+    let fill = plain(n);
+    return f"{D}fn t(c: bool, x: u32) -> u32 \{\n    let mut r = x;\n    loop \{\n{fill}{decl}        r = next(r);\n{body}    }\n    return r;\n}\n\nfn main() -> i32 \{\n    return 0;\n}\n";
+}
+
+fn count(t: &[u8], what: &str) -> usize {
+    let w = mem.str_bytes(what);
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i + w.len() <= t.len() {
+        if t[i..i + w.len()].eq(w) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ends(src: &str) -> usize {
+    let r = test_mir_build.run_src(src);
+    debug.assert(test_mir_build.built_ok(&r, "t"), "the body is built");
+    let (lines, _) = test_mir_build.section(&r, "t");
+    return count(lines.as_slice(), " dead l");
+}
+
+const LEAVE: &str = "        if r == 7 { break; }\n        if r == 8 { continue; }\n";
+
+test fn a_jump_out_of_many_locals_leaves_silent_ends_out() {
+    debug.assert(ends(looped(64, "", LEAVE).as_str()) == 64 * 3, "64 locals: an end for each at `break`, `continue`, and the block's end");
+    debug.assert(ends(looped(65, "", LEAVE).as_str()) == 65, "65 locals: the block's end only");
+    debug.assert(ends(looped(300, "", LEAVE).as_str()) == 300, "300 locals: the block's end only");
+}
+
+test fn a_return_out_of_many_locals_leaves_silent_ends_out() {
+    let few = ends(looped(40, "", "        if r == 7 { return r; }\n").as_str());
+    let many = ends(looped(200, "", "        if r == 7 { return r; }\n").as_str());
+    debug.assert(few == 40 * 2 && many == 200, "`return` out of the innermost loop");
+}
+
+test fn ends_that_a_check_reads_stay() {
+    let one = [
+        ("        let k: u32 = 1;\n        let _ = rd(&k);\n", "lent"),
+        ("        let k: u32;\n        k = 1;\n", "no initializer"),
+        ("        let k = &x;\n", "a reference"),
+        ("        let k = N.{ a: 1 };\n", "may be moved"),
+        ("        let k = D.{ id: 1 };\n", "has a drop"),
+        ("        let k = fn() -> u32 { return x; };\n", "a closure"),
+    ];
+    for i in 0..one.len() {
+        let (decl, why) = one[i];
+        debug.assert(ends(looped(70, decl, LEAVE).as_str()) == 70 + 3, why);
+    }
+    debug.assert(ends(looped(70, "        let k = P.{ a: 1 };\n", LEAVE).as_str()) == 71, "a `Copy` struct has no end at a jump");
+}
+
+test fn drops_at_a_jump_stay() {
+    let r = test_mir_build.run_src(looped(70, "        let k = D.{ id: 1 };\n", LEAVE).as_str());
+    let (lines, _) = test_mir_build.section(&r, "t");
+    debug.assert(count(lines.as_slice(), " drop l") == 3, "one drop at `break`, `continue`, and the block's end");
+}
+
+fn verdict(src: &str) -> string.String {
+    let o = test_build_cmd.run_report(src, build_cmd.REPORT_NONE, false);
+    if o.code == 0 { return string.String.from_str("ok"); }
+    return text_of(o.err.as_slice());
+}
+
+fn text_of(t: &[u8]) -> string.String {
+    let mut s = string.String.new();
+    for i in 0..t.len() { s.push(t[i] as char); }
+    return s;
+}
+
+fn both(head: &str, decl: &str, end: &str, code: &str) {
+    let counts = [1usize, 70];
+    for i in 0..counts.len() {
+        let fill = plain(counts[i]);
+        let v = verdict(f"{D}{head}{fill}{decl}{end}\n\nfn main() -> i32 \{\n    return 0;\n}\n".as_str());
+        let n = counts[i];
+        if mem.str_bytes(code).len() == 0 {
+            debug.assert(mem.str_bytes(v.as_str()).eq(mem.str_bytes("ok")), f"{n} locals, no finding expected: {v}".as_str());
+        } else {
+            debug.assert(test_kit.has(v.as_bytes(), code), f"{n} locals, {code} expected: {v}".as_str());
+        }
+    }
+}
+
+test fn verdicts_do_not_depend_on_the_number_of_locals() {
+    both("fn t(c: bool, x: u32) -> u32 {\n    let mut r = x;\n    let y: u32 = 5;\n    let mut q = &y;\n    while r < 90 {\n", "        let k: u32 = 1;\n", "        r = next(r);\n        if r == 7 { continue; }\n        q = &k;\n    }\n    return *q;\n}\n", "E0501");
+    both("fn t(c: bool, x: u32) -> u32 {\n    let mut r = x;\n    let y: u32 = 5;\n    let mut q = &y;\n    loop {\n", "        let k: u32 = 1;\n", "        r = next(r);\n        q = &k;\n        if r == 7 { break; }\n        q = &y;\n    }\n    return *q;\n}\n", "E0501");
+    both("fn t(c: bool, x: u32) -> u32 {\n    let mut r = x;\n    let y: u32 = 5;\n    let mut q = &y;\n    loop {\n", "        let k: u32 = 1;\n", "        r = next(r);\n        if r == 7 { break; }\n        q = &k;\n        r = r +% *q;\n        q = &y;\n    }\n    return *q;\n}\n", "");
+    both("fn t(c: bool, x: u32) -> u32 {\n    let mut r = x;\n    while r < 9 {\n        loop {\n", "            let k: u32;\n", "            k = 1;\n            r = next(r) +% k;\n            if c { break; }\n        }\n    }\n    return r;\n}\n", "");
+    both("fn t(c: bool, x: u32) -> u32 {\n    let mut r = x;\n    let y: u32 = 5;\n    loop {\n", "        let k: u32 = 1;\n        let mut q = &y;\n", "        loop {\n            r = next(r);\n            if r == 7 { return *q; }\n            q = &k;\n            if r == 9 { break; }\n        }\n    }\n}\n", "");
+    both("fn t(c: bool, y: &u32) -> &u32 from y {\n    let mut r = *y;\n    loop {\n", "        let k: u32 = 1;\n        let mut q = y;\n", "        loop {\n            r = next(r);\n            if r == 7 { return q; }\n            q = &k;\n            if r == 9 { break; }\n        }\n    }\n}\n", "error[E05");
+}
+
+const HELD: &str = "view struct H { r: &u32 }\n\nimpl Drop for H {\n    fn drop(&mut self) {\n        let _ = rd(self.r);\n    }\n}\n\nfn step(k: &mut u32) -> Option<bool> {\n    *k = *k +% 1;\n    if *k == 3 { return Option.None; }\n    return Option.Some(*k < 5);\n}\n\nfn t(c: bool, x: u32, xs: &[u32]) -> Option<u32> {\n    let mut r = x;\n    let z: u32 = 9;\n    let mut h = H.{ r: &z };\n";
+const HELD_END: &str = "        h = H.{ r: &z };\n    }\n    return Option.Some(r);\n}\n";
+const ONE: &str = "        let k: u32 = 1;\n";
+
+test fn an_exit_in_a_loop_condition_knows_the_loop() {
+    both(f"{HELD}    if c \{\n".as_str(), ONE, f"        while step(&mut r)? \{ h = H.\{ r: &k }; }\n{HELD_END}".as_str(), "E0501");
+    both(f"{HELD}    while r < 90 \{\n".as_str(), ONE, f"        while step(&mut r)? \{ h = H.\{ r: &k }; }\n{HELD_END}".as_str(), "E0501");
+    both(f"{HELD}    for i in 0..3u32 \{\n".as_str(), ONE, f"        while step(&mut r)? \{ h = H.\{ r: &k }; }\n{HELD_END}".as_str(), "E0501");
+    both(f"{HELD}    if c \{\n".as_str(), ONE, f"        while step(&mut r)? \{ r = r +% k; }\n{HELD_END}".as_str(), "");
+}
+
+test fn an_exit_in_a_scalar_tail_knows_the_loop() {
+    let lend = "        for v: u32x4 in xs { r = r +% v.reduce_add_wrap(); } tail scalar (y) {\n            r = r +% y;\n            if step(&mut r)? { h = H.{ r: &k }; }\n        }\n";
+    let read = "        for v: u32x4 in xs { r = r +% v.reduce_add_wrap(); } tail scalar (y) {\n            r = r +% y;\n            if step(&mut r)? { r = r +% k; }\n        }\n";
+    both(f"{HELD}    if c \{\n".as_str(), ONE, f"{lend}{HELD_END}".as_str(), "E0501");
+    both(f"{HELD}    if c \{\n".as_str(), ONE, f"{read}{HELD_END}".as_str(), "");
+}

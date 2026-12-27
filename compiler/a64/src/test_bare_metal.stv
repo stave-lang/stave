@@ -53,6 +53,13 @@ pub fn has_word(code: &[u8], w: u32) -> bool {
     return false;
 }
 
+fn has_sys(code: &[u8], w: u32) -> bool {
+    for rt in 0..32u32 {
+        if has_word(code, w | rt) { return true; }
+    }
+    return false;
+}
+
 fn word_pos(code: &[u8], w: u32) -> usize {
     let mut i: usize = 0;
     while i + 4 <= code.len() {
@@ -111,15 +118,15 @@ test fn tpidr_el1_on_target_none_and_tpidr_el0_on_linux() {
     cx_none.no_fp = true;
     let c_none = func.compile(&m_none, &cx_none, 0).unwrap();
     debug.assert(has_word(c_none.code.code.as_slice(), 0xd518_d080), "none set_thread_block uses tpidr_el1");
-    debug.assert(has_word(c_none.code.code.as_slice(), 0xd538_d080), "none thread_block uses tpidr_el1");
+    debug.assert(has_sys(c_none.code.code.as_slice(), 0xd538_d080), "none thread_block uses tpidr_el1");
     debug.assert(!has_word(c_none.code.code.as_slice(), 0xd51b_d040), "none omits tpidr_el0 write");
-    debug.assert(!has_word(c_none.code.code.as_slice(), 0xd53b_d040), "none omits tpidr_el0 read");
+    debug.assert(!has_sys(c_none.code.code.as_slice(), 0xd53b_d040), "none omits tpidr_el0 read");
 
     let m_linux = load_ir_linux(&lines);
     let cx_linux = cg.Ctx.new(&m_linux, false, features.baseline(m_linux.target));
     let c_linux = func.compile(&m_linux, &cx_linux, 0).unwrap();
     debug.assert(has_word(c_linux.code.code.as_slice(), 0xd51b_d040), "linux set_thread_block keeps tpidr_el0");
-    debug.assert(has_word(c_linux.code.code.as_slice(), 0xd53b_d040), "linux thread_block keeps tpidr_el0");
+    debug.assert(has_sys(c_linux.code.code.as_slice(), 0xd53b_d040), "linux thread_block keeps tpidr_el0");
 }
 
 test fn no_fp_rejects_float_and_keeps_integer_copy_gpr_only() {

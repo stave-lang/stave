@@ -1,0 +1,229 @@
+import elf;
+import elfin;
+import image;
+import relobj;
+import reloc;
+import stub;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const BTI_C: u32 = 0xd503_245f;
+const PACIASP: u32 = 0xd503_233f;
+const AUTIASP: u32 = 0xd503_23bf;
+const RET: u32 = 0xd65f_03c0;
+
+fn program(machine: u8, features: u32, dynamic: bool) -> image.Image {
+    let mut img = image.Image.new(machine, image.Options.release(machine));
+    img.opts.feature_1 = features;
+    if dynamic {
+        let _ = img.add_needed(mem.str_bytes("libc.so.6"));
+        let s = img.declare(mem.str_bytes("dlsym"));
+        debug.assert(img.define_import(s) == image.DEF_OK, "import");
+    }
+    let id = img.declare(mem.str_bytes("_start"));
+    debug.assert(img.define_func(id, &[0x5fu8, 0x24, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]) == image.DEF_OK, "entry");
+    let ro = img.declare(mem.str_bytes("ro"));
+    debug.assert(img.define_rodata(ro, &[7u8, 8, 9], 1) == image.DEF_OK, "rodata");
+    debug.assert(img.set_entry(id), "entry set");
+    return img;
+}
+
+fn linked(img: &image.Image) -> vec.Vec<u8> {
+    let r = elf.link(img);
+    debug.assert(r.is_ok(), "links");
+    return r.unwrap();
+}
+
+fn segment(e: &[u8], ty: u32) -> usize {
+    for i in 0..elfin.rd16(e, 56) as usize {
+        if reloc.rd32(e, 64 + 56 * i) == ty { return 64 + 56 * i; }
+    }
+    return 0;
+}
+
+fn features_of(e: &[u8]) -> u32 {
+    let ph = segment(e, 0x6474_e553);
+    if ph == 0 {
+        debug.assert(segment(e, 4) == 0, "no PT_NOTE without the property");
+        return 0;
+    }
+    let at = elfin.rd64(e, ph + 8) as usize;
+    let want = [4u32, 16, 5, 0x0055_4e47, 0xc000_0000, 4];
+    for k in 0..want.len() {
+        debug.assert(reloc.rd32(e, at + 4 * k) == want[k], "note words");
+    }
+    debug.assert(reloc.rd32(e, at + 28) == 0, "note padding");
+    return reloc.rd32(e, at + 24);
+}
+
+test fn a_marked_image_carries_the_property_note() {
+    for d in 0..2usize {
+        let e0 = linked(&program(image.M_AARCH64, 3, d == 1));
+        let e = e0.as_slice();
+        debug.assert(features_of(e) == 3, "both bits");
+        debug.assert(elfin.rd16(e, 56) == (if d == 1 then 9 else 5), "two more program headers");
+        let ph = segment(e, 0x6474_e553);
+        let note = segment(e, 4);
+        let load = segment(e, 1);
+        let off = elfin.rd64(e, ph + 8);
+        debug.assert(reloc.rd32(e, ph + 4) == 4 && elfin.rd64(e, ph + 48) == 8, "read only, 8-aligned");
+        debug.assert(elfin.rd64(e, ph + 32) == 32 && elfin.rd64(e, ph + 40) == 32 && off % 8 == 0, "32 bytes");
+        debug.assert(elfin.rd64(e, ph + 16) == 0x40_0000 + off, "address");
+        debug.assert(e[note + 8..note + 56].eq(&e[ph + 8..ph + 56]), "PT_NOTE names the same bytes");
+        debug.assert(off >= 64 + 56 * elfin.rd16(e, 56) && off + 32 <= elfin.rd64(e, load + 32), "inside the first segment");
+        debug.assert(d == 0 || reloc.rd32(e, 64) == 3, "PT_INTERP stays first");
+        let sh = (elfin.rd64(e, 40) as usize) + 64 * (if d == 1 then 5usize else 1);
+        debug.assert(reloc.rd32(e, sh + 4) == 7 && elfin.rd64(e, sh + 8) == 2 && elfin.rd64(e, sh + 24) == off && elfin.rd64(e, sh + 32) == 32, "its section");
+    }
+    debug.assert(features_of(linked(&program(image.M_AARCH64, image.FEATURE_BTI, false)).as_slice()) == 1, "BTI alone");
+    debug.assert(features_of(linked(&program(image.M_AARCH64, image.FEATURE_PAC, false)).as_slice()) == 2, "PAC alone");
+}
+
+test fn an_unmarked_or_x86_image_has_no_note() {
+    for d in 0..2usize {
+        let plain = linked(&program(image.M_AARCH64, 0, d == 1));
+        debug.assert(features_of(plain.as_slice()) == 0, "no note");
+        debug.assert(elfin.rd16(plain.as_slice(), 56) == (if d == 1 then 7 else 3), "program headers as before");
+        let x0 = linked(&program(image.M_X86_64, 0, d == 1));
+        let x3 = linked(&program(image.M_X86_64, 3, d == 1));
+        debug.assert(x0.as_slice().eq(x3.as_slice()), "x86-64 has no such property");
+    }
+}
+
+fn started(machine: u8, bti: bool, pac_ret: bool, c: bool) -> image.Image {
+    let mut img = image.Image.new(machine, image.Options.release(machine));
+    img.opts.bti = bti;
+    img.opts.pac_ret = pac_ret;
+    let entry = img.declare(mem.str_bytes("entry"));
+    debug.assert(img.define_func(entry, &[0u8; 16]) == image.DEF_OK, "entry body");
+    if !c {
+        debug.assert(stub.add_start(&mut img, entry) == image.DEF_OK, "start");
+        return img;
+    }
+    let table = img.declare(mem.str_bytes(stub.C_TABLE));
+    debug.assert(img.define_rodata(table, &[0u8; 16], 8) == image.DEF_OK, "table");
+    let _ = img.add_needed(mem.str_bytes("libc.so.6"));
+    let lsm = img.declare(mem.str_bytes(stub.LIBC_START_MAIN));
+    debug.assert(img.define_import(lsm) == image.DEF_OK, "import");
+    debug.assert(stub.add_c_start(&mut img, entry, table, lsm) == image.DEF_OK, "c start");
+    return img;
+}
+
+fn code_of(img: &image.Image, name: &str) -> vec.Vec<u32> {
+    let id = img.lookup(mem.str_bytes(name)) as usize;
+    let b = img.body(id);
+    let mut v = vec.Vec::<u32>.new();
+    for k in 0..b.len() / 4 {
+        v.push(reloc.rd32(b, 4 * k));
+    }
+    return v;
+}
+
+fn same_but(new: &vec.Vec<u32>, old: &vec.Vec<u32>, extra: &[u32]) -> bool {
+    let mut k: usize = 0;
+    for i in 0..new.len() {
+        let mut is_extra = false;
+        for x in 0..extra.len() {
+            if new[i] == extra[x] && (k >= old.len() || old[k] != new[i]) { is_extra = true; }
+        }
+        if is_extra { continue; }
+        if k >= old.len() || old[k] != new[i] { return false; }
+        k = k + 1;
+    }
+    return k == old.len();
+}
+
+fn relocs_moved(new: &image.Image, old: &image.Image, name: &str, by: u32) -> bool {
+    let i = new.lookup(mem.str_bytes(name)) as usize;
+    let (lo, hi) = new.relocs(i);
+    let (lo0, hi0) = old.relocs(old.lookup(mem.str_bytes(name)) as usize);
+    if hi - lo != hi0 - lo0 || hi == lo { return false; }
+    for r in 0..hi - lo {
+        if new.reloc_off(lo + r) != old.reloc_off(lo0 + r) + by { return false; }
+        if new.reloc_kind(lo + r) != old.reloc_kind(lo0 + r) || new.reloc_sym(lo + r) != old.reloc_sym(lo0 + r) { return false; }
+    }
+    return true;
+}
+
+test fn the_entry_stub_gets_a_landing_pad_with_bti_only() {
+    for c in 0..2usize {
+        let plain = started(image.M_AARCH64, false, false, c == 1);
+        let bti = started(image.M_AARCH64, true, false, c == 1);
+        let w = code_of(&bti, "_start");
+        let w0 = code_of(&plain, "_start");
+        debug.assert(w[0] == BTI_C && w.len() == w0.len() + 1 && w0[0] == 0xd280_001d, "bti c first");
+        debug.assert(same_but(&w, &w0, &[BTI_C]) && relocs_moved(&bti, &plain, "_start", 4), "the rest moves by one word");
+        let pac = started(image.M_AARCH64, false, true, c == 1);
+        debug.assert(code_of(&pac, "_start").as_slice().eq(w0.as_slice()), "it returns to nobody, so nothing to sign");
+        let _ = linked(&bti);
+        let x = started(image.M_X86_64, true, true, c == 1);
+        let x0 = started(image.M_X86_64, false, false, c == 1);
+        debug.assert(linked(&x).as_slice().eq(linked(&x0).as_slice()), "x86-64 stays");
+    }
+}
+
+test fn the_c_main_stub_signs_the_address_it_saves() {
+    let plain = started(image.M_AARCH64, true, false, true);
+    let pac = started(image.M_AARCH64, true, true, true);
+    let w = code_of(&pac, stub.C_MAIN);
+    let w0 = code_of(&plain, stub.C_MAIN);
+    let n = w.len();
+    debug.assert(w0.len() == 9 && w0[0] == BTI_C, "the plain stub as before");
+    debug.assert(n == 11 && w[0] == BTI_C && w[1] == PACIASP && w[2] == 0xa9bf_7bfd, "signed before the save");
+    debug.assert(w[n - 3] == 0xa8c1_7bfd && w[n - 2] == AUTIASP && w[n - 1] == RET, "checked after the load");
+    debug.assert(same_but(&w, &w0, &[PACIASP, AUTIASP]) && relocs_moved(&pac, &plain, stub.C_MAIN, 4), "the rest moves by one word");
+    let _ = linked(&pac);
+}
+
+fn code_object(features: u32) -> vec.Vec<u8> {
+    let mut img = program(image.M_AARCH64, features, false);
+    img.opts.symtab = false;
+    img.opts.debug_info = false;
+    let mut b = linked(&img);
+    b[16] = 1;
+    return b;
+}
+
+fn after_merge(objs: &[&vec.Vec<u8>]) -> u32 {
+    let mut img = program(image.M_AARCH64, 3, false);
+    for k in 0..objs.len() {
+        debug.assert(elfin.merge_elf_rel(&mut img, objs[k].as_slice()).is_ok(), "merges");
+    }
+    let e = linked(&img);
+    return features_of(e.as_slice());
+}
+
+test fn a_merged_object_keeps_only_what_it_promises() {
+    let both = code_object(3);
+    let bti = code_object(1);
+    let pac = code_object(2);
+    let none = code_object(0);
+    debug.assert(after_merge(&[&both]) == 3, "both stay");
+    debug.assert(after_merge(&[&bti]) == 1, "no PAC in the object");
+    debug.assert(after_merge(&[&both, &bti]) == 1, "the weakest object decides");
+    debug.assert(after_merge(&[&bti, &pac]) == 0, "nothing in common");
+    debug.assert(after_merge(&[&both, &none]) == 0, "code without a note");
+}
+
+test fn a_data_object_does_not_take_the_mark_away() {
+    let mut o = image.Image.new(image.M_AARCH64, image.Options.object(image.M_AARCH64));
+    let id = o.declare(mem.str_bytes("blob"));
+    debug.assert(o.define_rodata(id, &[1u8, 2, 3, 4], 4) == image.DEF_OK, "blob");
+    let r = relobj.link_object(&o);
+    debug.assert(r.is_ok(), "object links");
+    debug.assert(after_merge(&[&r.unwrap()]) == 3, "no code in the object");
+}
+
+test fn a_damaged_note_promises_nothing() {
+    let good = code_object(3);
+    let at = elfin.rd64(good.as_slice(), segment(good.as_slice(), 0x6474_e553) + 8) as usize;
+    let edits = [(4usize, 0xffff_ffffu32), (4, 0), (4, 8), (0, 5), (0, 0xffff_ffff), (8, 1), (12, 0), (16, 0xc000_0001), (20, 0xffff_ffff), (20, 0), (20, 8)];
+    for k in 0..edits.len() {
+        let mut bad = vec.Vec::<u8>.new();
+        bad.extend_from_slice(good.as_slice());
+        let (off, v) = edits[k];
+        reloc.wr32(bad.as_mut_slice(), at + off, v);
+        debug.assert(after_merge(&[&bad]) == 0, "a damaged note");
+    }
+}

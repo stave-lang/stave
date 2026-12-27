@@ -217,6 +217,34 @@ fn has_dup_name(seen: &vec.Vec<vec.Vec<u8>>, name: &[u8]) -> bool {
     return false;
 }
 
+fn property_features(b: &[u8]) -> u32 {
+    let mut features: u64 = 0xffff_ffff;
+    let mut seen = false;
+    let mut at: usize = 0;
+    while at + 16 <= b.len() {
+        let name_size = rd32(b, at);
+        let size = rd32(b, at + 4);
+        let desc = (at as u64) + elf.align_up(12 + name_size, 8);
+        if !range_ok(desc, size, b.len()) { return 0; }
+        let end = (desc + size) as usize;
+        if name_size == 4 && rd32(b, at + 8) == (elf.NT_GNU_PROPERTY as u64) && rd32(b, at + 12) == (elf.NOTE_GNU as u64) {
+            let mut p = desc as usize;
+            while p + 8 <= end {
+                let n = rd32(b, p + 4);
+                if n > ((end - p - 8) as u64) { return 0; }
+                if rd32(b, p) == (elf.PROPERTY_FEATURE_1 as u64) {
+                    if n != 4 { return 0; }
+                    features = features & rd32(b, p + 8);
+                    seen = true;
+                }
+                p = p + (elf.align_up(8 + n, 8) as usize);
+            }
+        }
+        at = elf.align_up(end as u64, 8) as usize;
+    }
+    return if seen then features as% u32 else 0;
+}
+
 pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.Vec<u8>> {
     if obj_bytes.len() < 64 {
         return Result.Err(elf.fault("ELF object truncated before header"));
@@ -277,6 +305,9 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
     let mut sec_kinds = col.filled(nsec, 255u8);
     let mut sec_aligns = col.filled(nsec, 1u32);
     let mut symtab_idx: usize = nsec;
+    let mut has_code = false;
+    let mut noted = false;
+    let mut features: u32 = 0xffff_ffff;
     for i in 1..nsec {
         let sh = shdrs[i];
         let name = cstr_at(shstr, sh.name_off)?;
@@ -285,6 +316,10 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
                 return Result.Err(elf.fault("ELF object has multiple symbol tables"));
             }
             symtab_idx = i;
+        }
+        if sh.sh_type == SHT_NOTE && name.eq(mem.str_bytes(elf.PROPERTY_SECTION)) {
+            features = features & property_features(&obj_bytes[sh.sh_offset as usize..(sh.sh_offset + sh.sh_size) as usize]);
+            noted = true;
         }
         if (sh.sh_flags & SHF_ALLOC) != 0 && sh.sh_type != SHT_NULL && sh.sh_type != SHT_NOTE {
             let mut k: u8 = 255;
@@ -299,6 +334,7 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
                         return Result.Err(err_named("writable executable section is unsupported: ", name));
                     }
                     k = image.S_FUNC;
+                    has_code = has_code || sh.sh_size > 0;
                 } else if (sh.sh_flags & SHF_WRITE) != 0 {
                     k = image.S_DATA;
                 } else {
@@ -321,6 +357,8 @@ pub fn merge_elf_rel(img: &mut image.Image, obj_bytes: &[u8]) -> Result<(), vec.
             sec_aligns[i] = al as% u32;
         }
     }
+
+    if has_code { img.opts.feature_1 = if noted then img.opts.feature_1 & features else 0; }
 
     let mut syms = vec.Vec::<Sym>.new();
     let mut strtab: &[u8] = &obj_bytes[0..0];

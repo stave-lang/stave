@@ -55,6 +55,8 @@ everything.
   is kept. A param past the 64th and an argument whose param is no pointer are kept.
 - `writes(g)`: a call of `g` may write memory other than the slots of `g` and of what `g` calls.
 - `writes_site(g)`: it may write the call-site word (H3 of section 12).
+- `fences(g)`: a call of `g` may run `compiler_fence`. A call through a value and a fn without a body
+  are not counted.
 - `shared(g, j)`, `exclusive(g, j)`: the protected params.
 
 ## Places
@@ -149,7 +151,8 @@ value index and without a site stays. A `get` of a value that came from a store 
 stays too, unless the part is known. The whole load goes when no use is left.
 
 **M5. Unread slots.** A slot that has not escaped and that no load, no vector access, no call, and
-no compare names goes with its stores.
+no compare names goes with its stores. A reached `compiler_fence`, or a call of a `g` with `fences(g)`,
+reads every slot of the body: then none goes. It writes nothing, so what is known stays known.
 
 **M6. Parts of loop values.** A `get` with a constant index whose result is an aggregate of more
 than 16 bytes, of a param of a block other than `b0`, in a loop that does not hold that block, moves
@@ -173,7 +176,8 @@ per instruction on a body of 100,000 instructions.
 ## Not done
 
 - Stores are not delayed to the exits of a loop: that needs O7.
-- A store that is overwritten before it is read stays when its slot is read elsewhere.
+- A store that is overwritten before it is read stays when its slot is read elsewhere. Only a loop that
+  fills an array goes in that case: opt-loops.md section 7.
 - Loads of an immutable static are reused only between writes: the IR does not say which static is
   mutable (checked-ir.md "Protection rows").
 - Loads through a pointer that was itself loaded are reused only between writes.

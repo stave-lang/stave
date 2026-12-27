@@ -1,0 +1,416 @@
+import asm;
+import cg;
+import func;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import std.debug;
+import std.string;
+import std.vec;
+
+const EOR_ROR: (u32, u32) = (0x7fe0_0000, 0x4ac0_0000);
+const EOR_ANY: (u32, u32) = (0x7f20_0000, 0x4a00_0000);
+const ROR_IMM: (u32, u32) = (0x7f80_0000, 0x1380_0000);
+const BIC: (u32, u32) = (0x7f20_0000, 0x0a20_0000);
+const MVN: (u32, u32) = (0x7fe0_ffe0, 0x2a20_03e0);
+const AND_REG: (u32, u32) = (0x7f20_0000, 0x0a00_0000);
+const AND_IMM: (u32, u32) = (0x7f80_0000, 0x1200_0000);
+const TST_REG: (u32, u32) = (0x7f20_001f, 0x6a00_001f);
+const TST_IMM: (u32, u32) = (0x7f80_001f, 0x7200_001f);
+const CMP_ZERO: (u32, u32) = (0x7fff_fc1f, 0x7100_001f);
+const MSUB: (u32, u32) = (0x7fe0_8000, 0x1b00_8000);
+const CSET: (u32, u32) = (0x7fff_0fe0, 0x1a9f_07e0);
+const CCMP: (u32, u32) = (0x7fe0_0410, 0x7a40_0000);
+const STR_SP: (u32, u32) = (0xffc0_03e0, 0xf900_03e0);
+const LDR_SP: (u32, u32) = (0xffc0_03e0, 0xf940_03e0);
+const B_EQ_NE: (u32, u32) = (0xff00_001e, 0x5400_0000);
+
+struct Emitted {
+    code: asm.FuncCode,
+}
+
+impl Emitted {
+    fn scan(&self, pat: (u32, u32)) -> (usize, usize, u32) {
+        let b = self.code.code.as_slice();
+        let mut hits: usize = 0;
+        let mut first: usize = 0;
+        let mut word: u32 = 0;
+        let mut at: usize = 0;
+        while at + 4 <= b.len() {
+            let w = (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24);
+            if (w & pat.0) == pat.1 {
+                if hits == 0 {
+                    first = at;
+                    word = w;
+                }
+                hits = hits + 1;
+            }
+            at = at + 4;
+        }
+        return (hits, first, word);
+    }
+
+    fn n(&self, pat: (u32, u32)) -> usize { return self.scan(pat).0; }
+
+    fn keeps_operands(&self, writer: (u32, u32), reader: (u32, u32)) -> bool {
+        let (nw, at_w, w) = self.scan(writer);
+        let (nr, at_r, r) = self.scan(reader);
+        if nw != 1 || nr != 1 { return false; }
+        let rd = w & 31;
+        return at_w > at_r || (rd != ((r >> 5) & 31) && rd != ((r >> 16) & 31));
+    }
+}
+
+fn bits_code(sig: &str, body: &[&str], release: bool) -> Emitted {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"aarch64-linux\" release opt\ntype t0 int u 32\ntype t1 int u 64\ntype t2 int s 32\ntype t3 int s 64\ntype t4 int u 8\ntype t5 bool\nfn @0 w.ext() {\nb0():\n  ret\n}\nfn @1 w.f");
+    bytes.push_str(&mut src, sig);
+    for ln in 0..body.len() {
+        src.push(10);
+        bytes.push_str(&mut src, body[ln]);
+    }
+    bytes.push_str(&mut src, "\n}\n");
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "bits test IR verifies");
+    let mut cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    for f in 0..2usize {
+        if f >= cx.func_sym.len() { cx.func_sym.push(f as% u32); }
+        cx.func_sym.as_mut_slice()[f] = f as% u32;
+    }
+    let func.Compiled.{ code, stack: _, map_rec: _ } = func.compile(&ld.m, &cx, 1).unwrap();
+    return Emitted.{ code: code };
+}
+
+test fn w13_xor_of_rotates_uses_the_shifted_operand() {
+    let sigma = bits_code("(t0) -> t0 {", &[
+        "b0(%0: t0):",
+        "  %1 = rotr t0 %0 7",
+        "  %2 = rotr t0 %0 18",
+        "  %3 = xor t0 %1 %2",
+        "  %4 = shr t0 %0 3",
+        "  %5 = xor t0 %3 %4",
+        "  ret %5",
+    ], true);
+    debug.assert(sigma.n(ROR_IMM) == 1, "one rotate stays a ror");
+    debug.assert(sigma.n(EOR_ROR) == 1 && sigma.n(EOR_ANY) == 2, "eor ror and eor lsr");
+    debug.assert(sigma.n((0xffe0_fc00, 0x4ac0_4800)) == 1, "the second rotate, by 18, goes into the eor");
+
+    let left = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = rotl t1 %0 8",
+        "  %3 = or t1 %2 %1",
+        "  ret %3",
+    ], true);
+    debug.assert(left.n((0xffe0_fc00, 0xaac0_e000)) == 1 && left.n(ROR_IMM) == 0, "rotl by 8 is ror by 56");
+
+    let plain = bits_code("(t0) -> t0 {", &[
+        "b0(%0: t0):",
+        "  %1 = rotr t0 %0 7",
+        "  %2 = rotr t0 %0 18",
+        "  %3 = xor t0 %1 %2",
+        "  ret %3",
+    ], false);
+    debug.assert(plain.n(EOR_ROR) == 0 && plain.n(ROR_IMM) == 2, "no fusion without release");
+}
+
+test fn w13_rotates_that_stay_separate() {
+    let twice = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rotr t0 %0 7",
+        "  %3 = xor t0 %1 %2",
+        "  %4 = add.wrap t0 %3 %2",
+        "  ret %4",
+    ], true);
+    debug.assert(twice.n(EOR_ROR) == 0 && twice.n(ROR_IMM) == 1, "a rotate with two readers stays");
+
+    let signed = bits_code("(t2, t2) -> t2 {", &[
+        "b0(%0: t2, %1: t2):",
+        "  %2 = rotr t2 %0 7",
+        "  %3 = xor t2 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(signed.n(EOR_ROR) == 0, "a signed 32-bit rotate stays");
+
+    let narrow = bits_code("(t4, t4) -> t4 {", &[
+        "b0(%0: t4, %1: t4):",
+        "  %2 = rotr t4 %0 3",
+        "  %3 = xor t4 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(narrow.n(EOR_ROR) == 0, "an 8-bit rotate stays");
+
+    let var = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rotr t0 %0 %1",
+        "  %3 = xor t0 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(var.n(EOR_ROR) == 0, "a rotate by a variable stays");
+
+    let zero = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rotr t0 %0 32",
+        "  %3 = xor t0 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(zero.n(EOR_ROR) == 0 && zero.n(EOR_ANY) == 1, "a rotate by the width is no rotate");
+
+    let sum = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rotr t0 %0 7",
+        "  %3 = add.wrap t0 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(sum.n(ROR_IMM) == 1 && sum.n((0x7fe0_0000, 0x0bc0_0000)) == 0, "add has no ror operand");
+
+    let called = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rotr t0 %0 7",
+        "  call () @0",
+        "  %3 = xor t0 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(called.n(EOR_ROR) == 0 && called.n(ROR_IMM) == 1, "a call between them keeps the rotate");
+}
+
+test fn w13_and_of_not_is_bic() {
+    let choose = bits_code("(t0, t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = and t0 %0 %1",
+        "  %4 = not t0 %0",
+        "  %5 = and t0 %4 %2",
+        "  %6 = xor t0 %3 %5",
+        "  ret %6",
+    ], true);
+    debug.assert(choose.n(BIC) == 1 && choose.n(MVN) == 0 && choose.n(AND_REG) == 1, "and, bic, eor");
+
+    let right = bits_code("(t3, t3) -> t3 {", &[
+        "b0(%0: t3, %1: t3):",
+        "  %2 = not t3 %1",
+        "  %3 = and t3 %0 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(right.n(BIC) == 1 && right.n(MVN) == 0, "the not on the right side");
+
+    let both = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = not t1 %0",
+        "  %3 = not t1 %1",
+        "  %4 = and t1 %2 %3",
+        "  ret %4",
+    ], true);
+    debug.assert(both.n(BIC) == 1 && both.n(MVN) == 1, "one of two nots goes into the bic");
+
+    let mask = bits_code("(t1) -> t1 {", &[
+        "b0(%0: t1):",
+        "  %1 = not t1 %0",
+        "  %2 = and t1 %1 255",
+        "  ret %2",
+    ], true);
+    debug.assert(mask.n(BIC) == 0 && mask.n(MVN) == 1 && mask.n(AND_IMM) == 1, "a constant keeps mvn and and");
+
+    let twice = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = not t1 %0",
+        "  %3 = and t1 %1 %2",
+        "  %4 = add.wrap t1 %3 %2",
+        "  ret %4",
+    ], true);
+    debug.assert(twice.n(BIC) == 0 && twice.n(MVN) == 1, "a not with two readers stays");
+
+    let or = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = not t1 %0",
+        "  %3 = or t1 %1 %2",
+        "  ret %3",
+    ], true);
+    debug.assert(or.n(BIC) == 0 && or.n(MVN) == 1, "or of not stays");
+
+    let plain = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = not t1 %0",
+        "  %3 = and t1 %1 %2",
+        "  ret %3",
+    ], false);
+    debug.assert(plain.n(BIC) == 0, "no bic without release");
+}
+
+fn branch_on(cmp: &str, before: &str) -> Emitted {
+    return bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = and t1 %0 %1",
+        before,
+        cmp,
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  %5 = add.wrap t1 %0 %1",
+        "  ret %5",
+        "b2():",
+        "  ret %3",
+    ], true);
+}
+
+test fn w13_and_tested_for_zero_is_tst() {
+    for eq in ["  %4 = eq t5 %2 0", "  %4 = ne t5 %2 0", "  %4 = eq t5 0 %2"] {
+        let e = branch_on(eq, "  %3 = xor t1 %0 %1");
+        debug.assert(e.n(TST_REG) == 1 && e.n(AND_REG) == 0 && e.n(CMP_ZERO) == 0, "and, cmp #0 becomes tst");
+        debug.assert(e.n(B_EQ_NE) == 1, "one conditional branch reads the flags of the tst");
+    }
+
+    let imm = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = and t0 %0 8",
+        "  %3 = ne t5 %2 0",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+    ], true);
+    debug.assert(imm.n(TST_IMM) == 1 && imm.n(AND_IMM) == 0 && imm.n(CMP_ZERO) == 0, "a mask goes into the tst");
+
+    let wide = bits_code("(t0, t0) -> t0 {", &[
+        "b0(%0: t0, %1: t0):",
+        "  %2 = and t0 %0 5",
+        "  %3 = ne t5 %2 0",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+    ], true);
+    debug.assert(wide.n(TST_REG) == 1 && wide.n(TST_IMM) == 0 && wide.n(CMP_ZERO) == 0, "a mask with no immediate form uses a register");
+
+    let sel = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = and t1 %0 %1",
+        "  %3 = eq t5 %2 0",
+        "  %4 = select t1 %3 %0 %1",
+        "  ret %4",
+    ], true);
+    debug.assert(sel.n(TST_REG) == 1 && sel.n(AND_REG) == 0 && sel.n(CMP_ZERO) == 0, "a select reads the flags of the tst");
+}
+
+test fn w13_and_that_stays_an_and() {
+    for other in ["  %4 = eq t5 %2 1", "  %4 = gt t5 %2 0", "  %4 = eq t5 %2 %0"] {
+        let e = branch_on(other, "  %3 = xor t1 %0 %1");
+        debug.assert(e.n(TST_REG) == 0 && e.n(AND_REG) == 1, "another compare keeps the and");
+    }
+    let twice = branch_on("  %4 = eq t5 %2 0", "  %3 = xor t1 %0 %2");
+    debug.assert(twice.n(TST_REG) == 0 && twice.n(AND_REG) == 1, "a second reader keeps the and");
+
+    let called = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = and t1 %0 %1",
+        "  call () @0",
+        "  %3 = eq t5 %2 0",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+    ], true);
+    debug.assert(called.n(TST_REG) == 0 && called.n(AND_REG) == 1, "a call keeps the and");
+
+    let value = bits_code("(t1, t1) -> t5 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = and t1 %0 %1",
+        "  %3 = eq t5 %2 0",
+        "  ret %3",
+    ], true);
+    debug.assert(value.n(TST_REG) == 0 && value.n(AND_REG) == 1 && value.n(CSET) == 1, "a compare kept as a value keeps the and");
+
+    let chain = bits_code("(t1, t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = lt t5 %0 %1",
+        "  %4 = and t1 %0 %2",
+        "  %5 = eq t5 %4 0",
+        "  %6 = and t5 %3 %5",
+        "  cbr %6 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+    ], true);
+    debug.assert(chain.n(CCMP) == 1 && chain.n(TST_REG) == 0, "a compare behind another keeps its value");
+
+    let not = bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  %2 = not t1 %1",
+        "  %3 = and t1 %0 %2",
+        "  %4 = eq t5 %3 0",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+    ], true);
+    debug.assert(not.n(BIC) == 1 && not.n(TST_REG) == 0, "a bic keeps its result");
+}
+
+fn loop_code(body: &[&str; 4], args: &str) -> Emitted {
+    return bits_code("(t1, t1) -> t1 {", &[
+        "b0(%0: t1, %1: t1):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t1):",
+        "  %4 = lt t5 %3 %0",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        body[0],
+        body[1],
+        body[2],
+        body[3],
+        args,
+        "b3():",
+        "  ret %3",
+    ], true);
+}
+
+test fn w13_a_late_read_keeps_its_register() {
+    let eor_plain: (u32, u32) = (0xffe0_fc00, 0xca00_0000);
+    let rot = loop_code(&["  %5 = rotr t1 %2 5", "  %6 = xor t1 %2 %0", "  %7 = xor t1 %3 %5", "  %8 = add.wrap t1 %7 %1"], "  br b1(%6, %8)");
+    debug.assert(rot.keeps_operands(eor_plain, EOR_ROR), "the loop value stays until the eor with ror reads it");
+    let not = loop_code(&["  %5 = not t1 %2", "  %6 = xor t1 %2 %0", "  %7 = and t1 %3 %5", "  %8 = add.wrap t1 %7 %1"], "  br b1(%6, %8)");
+    debug.assert(not.keeps_operands(eor_plain, BIC), "the loop value stays until the bic reads it");
+    let sel = loop_code(&["  %5 = and t1 %2 %1", "  %6 = xor t1 %2 %0", "  %7 = eq t5 %5 0", "  %8 = select t1 %7 %3 %1"], "  br b1(%6, %8)");
+    debug.assert(sel.keeps_operands(eor_plain, TST_REG), "the loop value stays until the tst reads it");
+}
+
+test fn w13_unsigned_rem_by_a_power_of_two_is_and() {
+    let cases: [(&str, &str); 4] = [
+        ("(t1) -> t1 {", "  %1 = rem t1 %0 8"),
+        ("(t0) -> t0 {", "  %1 = rem t0 %0 2147483648"),
+        ("(t4) -> t4 {", "  %1 = rem t4 %0 128"),
+        ("(t1) -> t1 {", "  %1 = rem t1 %0 9223372036854775808"),
+    ];
+    let heads: [&str; 4] = ["b0(%0: t1):", "b0(%0: t0):", "b0(%0: t4):", "b0(%0: t1):"];
+    for k in 0..4usize {
+        let e = bits_code(cases[k].0, &[heads[k], cases[k].1, "  ret %1"], true);
+        debug.assert(e.n(AND_IMM) == 1 && e.n(MSUB) == 0, "rem by 2^k is and #(2^k - 1)");
+    }
+    let signed = bits_code("(t3) -> t3 {", &["b0(%0: t3):", "  %1 = rem t3 %0 8", "  ret %1"], true);
+    debug.assert(signed.n(AND_IMM) == 0 && signed.n(MSUB) == 1, "a signed rem keeps the sign of the dividend");
+    let six = bits_code("(t1) -> t1 {", &["b0(%0: t1):", "  %1 = rem t1 %0 6", "  ret %1"], true);
+    debug.assert(six.n(AND_IMM) == 0 && six.n(MSUB) == 1, "another divisor keeps the product");
+}
+
+test fn w13_a_folded_and_gives_its_registers_back() {
+    let mut s = string.String.new();
+    s.push_str("b0(%0: t1, %1: t1):\n  %2 = xor t1 %0 %1");
+    let mut acc: u32 = 2;
+    for i in 0..24u32 {
+        let a = acc + 1;
+        let b = acc + 2;
+        let m = acc + 3;
+        let z = acc + 4;
+        let p = acc + 5;
+        let next = acc + 6;
+        s.push_str(f"\n  %{a} = mul.wrap t1 %{acc} %1\n  %{b} = xor t1 %{acc} %0\n  %{m} = and t1 %{a} %{b}\n".as_str());
+        s.push_str(f"  %{z} = eq t5 %{m} 0\n  %{p} = select t1 %{z} %{acc} %1\n  %{next} = add.wrap t1 %{p} {i}".as_str());
+        acc = next;
+    }
+    s.push_str(f"\n  ret %{acc}".as_str());
+    let c = bits_code("(t1, t1) -> t1 {", &[s.as_str()], true);
+    debug.assert(c.n(TST_REG) == 24, "each `and` is a tst");
+    debug.assert(c.n(STR_SP) <= 2 && c.n(LDR_SP) <= 2, "at most the two params go to the frame, no operand of a tst");
+}

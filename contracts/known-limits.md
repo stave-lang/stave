@@ -366,8 +366,9 @@ that would run.
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a
   `par_for` inside a `par_for` body starts threads of its own, so the counts multiply.
-- Scalar code is slow next to `-O2`: `--release` inlines small functions, assigns registers and
-  cleans up slice accesses, but nothing is hoisted out of loops and no scalar loop is vectorized.
+- Scalar code is slow next to `-O2`: `--release` inlines small functions, assigns registers, cleans up
+  slice accesses and moves arithmetic on unchanged values out of loops, but no scalar loop is
+  vectorized.
 - Two searches of `--release` give up on a huge function. The result is the same program, slower:
   - Register assignment stops after 50 million block visits of its liveness walk and keeps every
     value of the function in its stack frame (the speed of a debug build). A function of values
@@ -386,7 +387,10 @@ that would run.
   reading the clock or starting a thread is a panic, and a stack overflow ends the program without a report. An `extern "C"` export there may not have the name
   of a libSystem function that the overlay imports (E0812 `runtime`). Windows C calls are not built yet.
   A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
-  on the other until startup reports any missing function.
+  on the other until startup reports any missing function. On `wasm32` an import is a function the
+  host supplies (module `env`). On `aarch64-none` a program that calls an import cannot be built; a
+  debug build refuses it also where only a fn that is never reached makes the call, and `--release`
+  then builds.
 - `build`, `run`, and `test` work for `aarch64-linux`, debug and release. For that target SVE and
   SVE2 are check only, and a `kind = "lib"` package and f16/bf16 vector arithmetic are refused
   (casts to and from f16/bf16 lanes work). GPU host code builds, but `gpu.probe()` there always

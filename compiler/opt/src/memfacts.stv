@@ -8,6 +8,7 @@ import ir.types as ty;
 import ir.vtypes;
 import prims.col;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -20,10 +21,74 @@ pub struct Types {
     pub size: vec.Vec<u64>,
     pub cell: vec.Vec<bool>,
     pub intr: vec.Vec<u8>,
+    fence: u32,
+    fenced: vec.Vec<bool>,
 }
 
 pub fn no_types() -> Types {
-    return Types.{ shape: vec.Vec::<u32>.new(), size: vec.Vec::<u64>.new(), cell: vec.Vec::<bool>.new(), intr: vec.Vec::<u8>.new() };
+    return Types.{ shape: vec.Vec::<u32>.new(), size: vec.Vec::<u64>.new(), cell: vec.Vec::<bool>.new(), intr: vec.Vec::<u8>.new(), fence: NONE, fenced: vec.Vec::<bool>.new() };
+}
+
+impl Types {
+    fn fences(&self, b: &clean.Body, i: usize) -> bool {
+        if self.fence == NONE { return false; }
+        let op = b.i_op.as_slice()[i];
+        if op == term.IR_T_INTR { return b.i_intr.as_slice()[i] == self.fence; }
+        if op != term.IR_T_KW_CALL || b.i_n.as_slice()[i] == 0 { return false; }
+        let x = b.i_lo.as_slice()[i] as usize;
+        return b.ok.as_slice()[x] == model.O_FUNC && self.fenced.as_slice()[b.oi.as_slice()[x] as usize];
+    }
+}
+
+fn fence_row(m: &model.Module) -> u32 {
+    for i in 0..m.intr.rows() {
+        if m.intr.row(i).eq(mem.str_bytes("compiler_fence")) { return i as% u32; }
+    }
+    return NONE;
+}
+
+fn fenced_fns(m: &model.Module, fence: u32) -> vec.Vec<bool> {
+    let mut has = vec.Vec::<bool>.new();
+    if fence == NONE { return has; }
+    col.refill(&mut has, m.fns(), false);
+    let mut last = col.filled(m.fns(), NONE);
+    let mut caller = vec.Vec::<u32>.new();
+    let mut before = vec.Vec::<u32>.new();
+    let mut todo = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+        for b in b0..b0 + m.fn_blk_n.as_slice()[f] as usize {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                let op = m.ins_op.as_slice()[i];
+                if op == term.IR_T_INTR && m.ins_intr.as_slice()[i] == fence && !has.as_slice()[f] {
+                    has.as_mut_slice()[f] = true;
+                    todo.push(f as% u32);
+                }
+                if op != term.IR_T_KW_CALL || m.ins_opnd_n.as_slice()[i] == 0 { continue; }
+                let x = m.ins_opnd_lo.as_slice()[i] as usize;
+                if m.opnd_kind.as_slice()[x] != model.O_FUNC { continue; }
+                let g = m.opnd_id.as_slice()[x] as usize;
+                before.push(last.as_slice()[g]);
+                last.as_mut_slice()[g] = col.ids(caller.len());
+                caller.push(f as% u32);
+            }
+        }
+    }
+    while todo.len() > 0 {
+        let top = todo.len() - 1;
+        let mut k = last.as_slice()[todo.as_slice()[top] as usize];
+        todo.truncate(top);
+        while k != NONE {
+            let f = caller.as_slice()[k as usize];
+            if !has.as_slice()[f as usize] {
+                has.as_mut_slice()[f as usize] = true;
+                todo.push(f);
+            }
+            k = before.as_slice()[k as usize];
+        }
+    }
+    return has;
 }
 
 fn part_holds(m: &model.Module, shape: &[u32], cell: &[bool], t: u32) -> bool {
@@ -65,7 +130,8 @@ pub fn types(m: &model.Module) -> Types {
     for t in 0..n {
         if err.as_slice()[t] != vtypes.L_OK { size.as_mut_slice()[t] = 0; }
     }
-    return Types.{ shape: shape, size: size, cell: cell, intr: summary.intrinsics(m) };
+    let fence = fence_row(m);
+    return Types.{ shape: shape, size: size, cell: cell, intr: summary.intrinsics(m), fence: fence, fenced: fenced_fns(m, fence) };
 }
 
 pub const R_SLOT: u8 = 0;
@@ -588,8 +654,15 @@ impl MemFacts {
         self.leaks(b, lo, hi);
     }
 
+    fn read_slots(&mut self) {
+        for r in 0..self.r_kind.len() {
+            if self.r_kind.as_slice()[r] == R_SLOT { self.r_read.as_mut_slice()[r] = true; }
+        }
+    }
+
     pub fn scan(&mut self, b: &clean.Body, e: &Env, fl: &flow.Flow, own: bool) {
         self.clear(b.rk.len(), b.i_op.len());
+        let mut fenced = false;
         let order = fl.rpo();
         for k in 0..order.len() {
             let x = order[k] as usize;
@@ -613,6 +686,7 @@ impl MemFacts {
                     self.df.as_mut_slice()[v as usize] = i as% u32;
                 }
                 self.ins(b, e, i);
+                if e.ty.fences(b, i) { fenced = true; }
             }
             if b.tk.as_slice()[x] == model.TM_RET && b.top.as_slice()[x] != NONE { self.leak(b, b.top.as_slice()[x] as usize); }
             let glo = b.g_lo.as_slice()[x] as usize;
@@ -621,6 +695,7 @@ impl MemFacts {
                 self.leaks(b, to, to + b.t_n.as_slice()[g] as usize);
             }
         }
+        if fenced { self.read_slots(); }
     }
 
     pub fn vars(&self) -> u32 {

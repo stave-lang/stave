@@ -1,0 +1,534 @@
+import asm;
+import cg;
+import func;
+import test_flags;
+import ir.arith;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.io;
+import std.vec;
+
+const RET: u32 = 0xd65f_03c0;
+const MEM_BASE: u64 = 0x1000;
+const MEM_SIZE: usize = 512;
+
+const RAWS: [u64; 26] = [
+    0,
+    1,
+    2,
+    127,
+    128,
+    255,
+    256,
+    4095,
+    4096,
+    4097,
+    0x7fff,
+    0x8000,
+    0xf000,
+    0xffff,
+    0xff_f000,
+    0xff_f001,
+    0x100_0000,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_f000,
+    0xffff_ffff,
+    0x8000_0000_0000_0000,
+    0xffff_ffff_ff00_0000,
+    0xffff_ffff_ffff_efff,
+    0xffff_ffff_ffff_f000,
+    0xffff_ffff_ffff_ffff,
+];
+
+fn module_of(src: &vec.Vec<u8>) -> model.Module {
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "IR text verifies");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn code_of(m: &model.Module, release: bool, f: u32) -> vec.Vec<u8> {
+    let cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    let func.Compiled.{ code, stack: _, map_rec: _ } = func.compile(m, &cx, f).unwrap();
+    let asm.FuncCode.{ code: out, relocs: _, lines: _ } = code;
+    return out;
+}
+
+fn first(code: &[u8], mask: u32, want: u32) -> usize {
+    for i in 0..code.len() / 4 {
+        if (test_flags.word_at(code, i) & mask) == want { return i; }
+    }
+    return code.len() / 4;
+}
+
+fn movz(code: &[u8]) -> usize {
+    return test_flags.count_masked(code, 0x7f80_0000, 0x5280_0000);
+}
+
+fn addsub_imm(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    for i in 0..code.len() / 4 {
+        let w = test_flags.word_at(code, i);
+        if (w & 0x3f80_0000) == 0x1100_0000 && (w & 31) != 31 && ((w >> 5) & 31) != 31 { c = c + 1; }
+    }
+    return c;
+}
+
+fn addsub_reg(code: &[u8]) -> usize {
+    return test_flags.count_masked(code, 0x3f20_0000, 0x0b00_0000);
+}
+
+fn loop_head(code: &[u8]) -> usize {
+    for i in 0..code.len() / 4 {
+        let w = test_flags.word_at(code, i);
+        let cond = (w & 0xff00_0010) == 0x5400_0000 || (w & 0x7e00_0000) == 0x3400_0000;
+        if cond && (w & 0x80_0000) != 0 { return i + (((w >> 5) & 0x7_ffff) as usize) - 0x8_0000; }
+        if (w & 0xfe00_0000) == 0x1600_0000 { return i + ((w & 0x3ff_ffff) as usize) - 0x400_0000; }
+    }
+    debug.assert(false, "the function has a loop");
+    return 0;
+}
+
+fn low(v: u64, n: u32) -> u64 {
+    return if n >= 64 then v else v & ((1u64 << (n as u64)) - 1);
+}
+
+fn put(cells: &mut [u8; MEM_SIZE], at: u64, v: u64, n: usize) {
+    let lo = (at - MEM_BASE) as usize;
+    for k in 0..n { cells[lo + k] = (v >> ((k * 8) as u64)) as% u8; }
+}
+
+fn get(cells: &[u8; MEM_SIZE], at: u64) -> u64 {
+    let lo = (at - MEM_BASE) as usize;
+    let mut v: u64 = 0;
+    for k in 0..8usize { v = v | ((cells[lo + k] as u64) << ((k * 8) as u64)); }
+    return v;
+}
+
+fn signed_field(v: u32, bits: u32) -> u64 {
+    return if (v >> (bits - 1)) == 1 then (v as u64) -% (1u64 << (bits as u64)) else v as u64;
+}
+
+fn shifted(v: u64, kind: u32, amt: u32, bits: u32) -> u64 {
+    let x = low(v, bits);
+    let k = amt as u64;
+    if kind == 0 { return x << k; }
+    if kind == 1 { return x >> k; }
+    debug.assert(kind == 2, "a rotated operand is not expected");
+    return ((arith.IntTy.new(bits as% u8, true).norm(x) as% i64) >> (amt as i64)) as% u64;
+}
+
+fn mask_imm(w: u32) -> u64 {
+    let imms = (w >> 10) & 63;
+    let mut e: u32 = 64;
+    if (w & 0x40_0000) == 0 {
+        e = 32;
+        while (imms & e) != 0 { e = e / 2; }
+    }
+    let rot = ((w >> 16) & (e - 1)) as u64;
+    let ones = low(~0u64, (imms & (e - 1)) + 1);
+    let mut v = if rot == 0 then ones else low((ones >> rot) | (ones << ((e as u64) - rot)), e);
+    while e < 64 {
+        v = v | (v << (e as u64));
+        e = e * 2;
+    }
+    return v;
+}
+
+fn run(code: &[u8], a: u64, b: u64, cells: &mut [u8; MEM_SIZE]) -> u64 {
+    let mut r: [u64; 33] = [0xdead_beef_dead_beef; 33];
+    r[0] = a;
+    r[1] = b;
+    r[31] = 0;
+    r[32] = MEM_BASE + (MEM_SIZE as u64);
+    for i in 0..code.len() / 4 {
+        let w = test_flags.word_at(code, i);
+        if w == RET {
+            debug.assert(r[32] == MEM_BASE + (MEM_SIZE as u64), "sp is back at its entry value");
+            return r[0];
+        }
+        let bits: u32 = if (w >> 31) == 1 then 64 else 32;
+        let rd = (w & 31) as usize;
+        let rn = ((w >> 5) & 31) as usize;
+        let rm = ((w >> 16) & 31) as usize;
+        let base = if rn == 31 then 32usize else rn;
+        let k12 = ((w >> 10) & 0xfff) as u64;
+        let mut v: u64 = 0;
+        if (w & 0x1f80_0000) == 0x1280_0000 {
+            let sh = (((w >> 21) & 3) * 16) as u64;
+            let imm = (((w >> 5) & 0xffff) as u64) << sh;
+            let opc = (w >> 29) & 3;
+            v = if opc == 0 then ~imm else if opc == 2 then imm else (r[rd] & ~(0xffffu64 << sh)) | imm;
+        } else if (w & 0x3f80_0000) == 0x1100_0000 {
+            let imm = if (w & 0x40_0000) != 0 then k12 << 12 else k12;
+            v = if (w & 0x4000_0000) != 0 then r[base] -% imm else r[base] +% imm;
+            r[if rd == 31 then 32usize else rd] = low(v, bits);
+            continue;
+        } else if (w & 0x3f20_0000) == 0x0b00_0000 {
+            let y = shifted(r[rm], (w >> 22) & 3, (w >> 10) & 63, bits);
+            v = if (w & 0x4000_0000) != 0 then r[rn] -% y else r[rn] +% y;
+        } else if (w & 0x1fc0_fc00) == 0x0a00_0000 {
+            let y = if (w & 0x20_0000) != 0 then ~r[rm] else r[rm];
+            let opc = (w >> 29) & 3;
+            debug.assert(opc != 3, "no flag setting form is expected");
+            v = if opc == 0 then r[rn] & y else if opc == 1 then r[rn] | y else r[rn] ^ y;
+        } else if (w & 0x1f80_0000) == 0x1200_0000 {
+            let y = mask_imm(w);
+            let opc = (w >> 29) & 3;
+            debug.assert(opc != 3, "no flag setting form is expected");
+            v = if opc == 0 then r[rn] & y else if opc == 1 then r[rn] | y else r[rn] ^ y;
+        } else if (w & 0x1f80_0000) == 0x1300_0000 {
+            let immr = (w >> 16) & 63;
+            let imms = (w >> 10) & 63;
+            let is_signed = (w & 0x4000_0000) == 0;
+            if imms >= immr {
+                let n = imms - immr + 1;
+                v = low(low(r[rn], bits) >> (immr as u64), n);
+                if is_signed { v = shifted(v << ((64 - n) as u64), 2, 64 - n, 64); }
+            } else {
+                debug.assert(!is_signed && imms + 1 == immr, "only lsl inserts zeros here");
+                v = r[rn] << ((bits - immr) as u64);
+            }
+        } else if (w & 0x7fe0_f000) == 0x1ac0_2000 {
+            v = shifted(r[rn], (w >> 10) & 3, (low(r[rm], 32) as% u32) % bits, bits);
+        } else if (w & 0x7fe0_0000) == 0x1b00_0000 {
+            let p = r[rn] *% r[rm];
+            let ra = r[((w >> 10) & 31) as usize];
+            v = if (w & 0x8000) != 0 then ra -% p else ra +% p;
+        } else if (w & 0xbfc0_0000) == 0x3900_0000 {
+            let half = (w >> 30) == 1;
+            put(cells, r[base] +% (if half then k12 * 2 else k12), r[rd], if half then 2 else 1);
+            continue;
+        } else if (w & 0xffc0_0000) == 0xf900_0000 {
+            put(cells, r[base] +% k12 * 8, r[rd], 8);
+            continue;
+        } else if (w & 0xffc0_0000) == 0xf940_0000 {
+            v = get(cells, r[base] +% k12 * 8);
+        } else if (w & 0xffe0_0c00) == 0xf800_0000 {
+            put(cells, r[base] +% signed_field((w >> 12) & 0x1ff, 9), r[rd], 8);
+            continue;
+        } else if (w & 0xffe0_0c00) == 0xf840_0000 {
+            v = get(cells, r[base] +% signed_field((w >> 12) & 0x1ff, 9));
+        } else if (w & 0xfe00_0000) == 0xa800_0000 {
+            let mode = (w >> 23) & 3;
+            let r2 = ((w >> 10) & 31) as usize;
+            let off = signed_field((w >> 15) & 0x7f, 7) *% 8;
+            let at = if mode == 1 then r[base] else r[base] +% off;
+            if (w & 0x40_0000) != 0 {
+                r[rd] = get(cells, at);
+                r[r2] = get(cells, at + 8);
+            } else {
+                put(cells, at, r[rd], 8);
+                put(cells, at + 8, r[r2], 8);
+            }
+            if mode != 2 { r[base] = r[base] +% off; }
+            continue;
+        } else {
+            io.print(f"unknown word {w}\n");
+            debug.assert(false, "an instruction the test does not know");
+        }
+        if rd != 31 { r[rd] = low(v, bits); }
+    }
+    debug.assert(false, "the function returns");
+    return 0;
+}
+
+fn push_int(o: &mut vec.Vec<u8>, t: arith.IntTy) {
+    bytes.push_str(o, "type t0 int ");
+    bytes.push_str(o, if t.signed then "s " else "u ");
+    bytes.push_u32(o, t.bits as u32);
+    bytes.push_str(o, "\n");
+}
+
+fn forms() -> [&str; 10] {
+    return [
+        "  %2 = add.wrap t0 %0 %1\n  ret %2\n",
+        "  %2 = sub.wrap t0 %0 %1\n  ret %2\n",
+        "  %2 = mul.wrap t0 %0 %1\n  ret %2\n",
+        "  %2 = not t0 %0\n  ret %2\n",
+        "  %2 = shl.wrap t0 %0 %1\n  ret %2\n",
+        "  %2 = shr.wrap t0 %0 %1\n  ret %2\n",
+        "  %2 = shl.wrap t0 %0 3\n  ret %2\n",
+        "  %2 = shr.wrap t0 %0 3\n  ret %2\n",
+        "  %2 = shl.wrap t0 %1 3\n  %3 = sub.wrap t0 %0 %2\n  ret %3\n",
+        "  %2 = mul.wrap t0 %0 %1\n  %3 = add.wrap t0 %2 %0\n  ret %3\n",
+    ];
+}
+
+fn form_value(t: arith.IntTy, k: usize, a: u64, b: u64) -> u64 {
+    let n = b & ((t.bits - 1) as u64);
+    let shr_n = if t.signed then ((a as% i64) >> (n as% i64)) as% u64 else a >> n;
+    let shr_3 = if t.signed then ((a as% i64) >> 3) as% u64 else a >> 3;
+    return match k {
+        0 => a +% b,
+        1 => a -% b,
+        2 => a *% b,
+        3 => ~a,
+        4 => a << n,
+        5 => shr_n,
+        6 => a << 3,
+        7 => shr_3,
+        8 => a -% (b << 3),
+        _ => a *% b +% a,
+    };
+}
+
+fn check_forms(t: arith.IntTy, release: bool) {
+    let all_forms = forms();
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    push_int(&mut o, t);
+    for k in 0..all_forms.len() {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, " t.f");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, "(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n");
+        bytes.push_str(&mut o, all_forms[k]);
+        bytes.push_str(&mut o, "}\n");
+    }
+    let m = module_of(&o);
+    for k in 0..all_forms.len() {
+        let code = code_of(&m, release, k as% u32);
+        for i in 0..RAWS.len() {
+            for j in 0..RAWS.len() {
+                let a = t.norm(RAWS[i]);
+                let b = t.norm(RAWS[j]);
+                let mut cells: [u8; MEM_SIZE] = [0; MEM_SIZE];
+                debug.assert(run(code.as_slice(), a, b, &mut cells) == t.norm(form_value(t, k, a, b)), "the result is exact and normalized");
+            }
+        }
+    }
+}
+
+fn check_wraps(t: arith.IntTy, release: bool) {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"aarch64-linux\" release opt\n");
+    push_int(&mut o, t);
+    for k in 0..RAWS.len() * 4 {
+        let c = t.value(RAWS[k / 4]);
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, " t.f");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, "(t0) -> t0 {\nb0(%0: t0):\n  %1 = ");
+        bytes.push_str(&mut o, if k % 4 < 2 then "add.wrap t0 " else "sub.wrap t0 ");
+        if k % 2 == 0 { bytes.push_str(&mut o, "%0 "); }
+        bytes.push_i128(&mut o, c.hi, c.lo);
+        if k % 2 == 1 { bytes.push_str(&mut o, " %0"); }
+        bytes.push_str(&mut o, "\n  ret %1\n}\n");
+    }
+    let m = module_of(&o);
+    for k in 0..RAWS.len() * 4 {
+        let code = code_of(&m, release, k as% u32);
+        let c = t.norm(RAWS[k / 4]);
+        for j in 0..RAWS.len() {
+            let x = t.norm(RAWS[j]);
+            let want = if k % 4 < 2 then x +% c else if k % 4 == 2 then x -% c else c -% x;
+            let mut cells: [u8; MEM_SIZE] = [0; MEM_SIZE];
+            debug.assert(run(code.as_slice(), x, 0, &mut cells) == t.norm(want), "a wrapping add or sub of a constant is exact and normalized");
+        }
+    }
+}
+
+test fn wrapping_constants_compute_the_same_value_for_every_width() {
+    for k in 0..4usize {
+        let bits = 8u8 << (k as% u8);
+        check_wraps(arith.IntTy.new(bits, false), true);
+        check_wraps(arith.IntTy.new(bits, true), true);
+        check_wraps(arith.IntTy.new(bits, false), false);
+        check_wraps(arith.IntTy.new(bits, true), false);
+    }
+}
+
+test fn wrapping_ops_not_and_shifts_stay_normalized_for_every_width() {
+    for k in 0..4usize {
+        let bits = 8u8 << (k as% u8);
+        check_forms(arith.IntTy.new(bits, false), true);
+        check_forms(arith.IntTy.new(bits, true), true);
+        check_forms(arith.IntTy.new(bits, false), false);
+        check_forms(arith.IntTy.new(bits, true), false);
+    }
+}
+
+fn mov_ww(code: &[u8]) -> usize {
+    return test_flags.count_masked(code, 0xffe0_ffe0, 0x2a00_03e0);
+}
+
+fn extends(code: &[u8]) -> usize {
+    let mut c: usize = 0;
+    for i in 0..code.len() / 4 {
+        let w = test_flags.word_at(code, i);
+        let imms = (w >> 10) & 63;
+        if (w & 0x3fbf_0000) == 0x1300_0000 && (imms == 7 || imms == 15 || imms == 31) { c = c + 1; }
+    }
+    return c;
+}
+
+test fn only_u32_drops_the_extension_after_a_w_write() {
+    let kinds: [&str; 3] = ["u 32", "s 32", "u 8"];
+    for k in 0..3usize {
+        let mut o = vec.Vec::<u8>.new();
+        bytes.push_str(&mut o, "stave.ir 4 \"aarch64-linux\" release opt\ntype t0 int ");
+        bytes.push_str(&mut o, kinds[k]);
+        bytes.push_str(&mut o, "\n");
+        bytes.push_str(&mut o, "fn @0 t.sum(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}\n");
+        bytes.push_str(&mut o, "fn @1 t.inv(t0) -> t0 {\nb0(%0: t0):\n  %1 = not t0 %0\n  ret %1\n}\n");
+        bytes.push_str(&mut o, "fn @2 t.shr(t0) -> t0 {\nb0(%0: t0):\n  %1 = shr.wrap t0 %0 3\n  ret %1\n}\n");
+        let m = module_of(&o);
+        let sum = code_of(&m, true, 0);
+        let inv = code_of(&m, true, 1);
+        let shr = code_of(&m, true, 2);
+        debug.assert(mov_ww(sum.as_slice()) == 0 && mov_ww(inv.as_slice()) == 0, "no mov w, w");
+        debug.assert(extends(sum.as_slice()) == (if k == 0 then 0 else 1), "i32 and u8 keep the extension after add");
+        debug.assert(extends(inv.as_slice()) == (if k == 2 then 1 else 0), "u8 keeps the extension after not");
+        debug.assert(test_flags.count_masked(inv.as_slice(), 0xffe0_ffe0, 0x2a20_03e0) == (if k == 0 then 1 else 0), "mvn w only for u32");
+        debug.assert(test_flags.count_masked(inv.as_slice(), 0xffe0_ffe0, 0xaa20_03e0) == (if k == 0 then 0 else 1), "mvn x for the others");
+        debug.assert(extends(shr.as_slice()) == 0, "a right shift of a normalized value is normalized");
+    }
+}
+
+test fn a_narrow_result_that_is_only_stored_is_not_extended() {
+    let kinds: [&str; 4] = ["u 8", "s 8", "u 16", "s 16"];
+    for k in 0..4usize {
+        let mut o = vec.Vec::<u8>.new();
+        bytes.push_str(&mut o, "stave.ir 4 \"aarch64-linux\" release opt\ntype t0 int ");
+        bytes.push_str(&mut o, kinds[k]);
+        bytes.push_str(&mut o, "\ntype t1 ptr mut t0\ntype t2 bool\n");
+        bytes.push_str(&mut o, "fn @0 t.once(t1, t0) {\nb0(%0: t1, %1: t0):\n  %2 = add.wrap t0 %1 100\n  store () %0 %2\n  ret\n}\n");
+        bytes.push_str(&mut o, "fn @1 t.twice(t1, t0) -> t0 {\nb0(%0: t1, %1: t0):\n  %2 = add.wrap t0 %1 100\n  store () %0 %2\n  ret %2\n}\n");
+        bytes.push_str(&mut o, "fn @2 t.other_block(t1, t0, t2) {\nb0(%0: t1, %1: t0, %2: t2):\n  %3 = add.wrap t0 %1 100\n  cbr %2 b1() b2()\nb1():\n  store () %0 %3\n  br b2()\nb2():\n  ret\n}\n");
+        bytes.push_str(&mut o, "fn @3 t.compared(t1, t0) -> t2 {\nb0(%0: t1, %1: t0):\n  %2 = add.wrap t0 %1 100\n  %3 = lt t2 %2 %1\n  ret %3\n}\n");
+        let m = module_of(&o);
+        let once = code_of(&m, true, 0);
+        debug.assert(extends(once.as_slice()) == 0, "the store takes the low bits");
+        let debug_once = code_of(&m, false, 0);
+        debug.assert(extends(debug_once.as_slice()) == 1, "a debug build keeps it");
+        for f in 1..4u32 {
+            let c = code_of(&m, true, f);
+            debug.assert(extends(c.as_slice()) == 1, "a second use, a use in another block and a compare keep it");
+        }
+        let t = arith.IntTy.new(if k < 2 then 8 else 16, k % 2 == 1);
+        for i in 0..RAWS.len() {
+            let x = t.norm(RAWS[i]);
+            let mut cells: [u8; MEM_SIZE] = [0xa5; MEM_SIZE];
+            let _ = run(once.as_slice(), MEM_BASE + 8, x, &mut cells);
+            let want = low(x +% 100, t.bits as u32);
+            let bytes_n = (t.bits / 8) as usize;
+            debug.assert(low(get(&cells, MEM_BASE + 8), t.bits as u32) == want, "the stored bytes are the wrapped sum");
+            debug.assert(cells[7] == 0xa5 && cells[8 + bytes_n] == 0xa5, "no other byte is written");
+        }
+    }
+}
+
+test fn wrapping_constants_use_the_immediate_form() {
+    let m = module_of(&bytes.join_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 32",
+        "type t1 int s 32",
+        "type t2 int u 64",
+        "fn @0 t.right(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 4095",
+        "  ret %1",
+        "}",
+        "fn @1 t.left(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 4096 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.negative(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = add.wrap t1 %0 -5",
+        "  ret %1",
+        "}",
+        "fn @3 t.sub_left(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = sub.wrap t0 5 %0",
+        "  ret %1",
+        "}",
+        "fn @4 t.too_wide(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 4097",
+        "  ret %1",
+        "}",
+        "fn @5 t.top_unsigned(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = add.wrap t2 %0 18446744073709551615",
+        "  ret %1",
+        "}",
+        "fn @6 t.mul(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = mul.wrap t0 %0 3",
+        "  ret %1",
+        "}",
+    ]));
+    for f in 0..3u32 {
+        let c = code_of(&m, true, f);
+        debug.assert(addsub_imm(c.as_slice()) == 1 && addsub_reg(c.as_slice()) == 0 && movz(c.as_slice()) == 0, "the constant is in the instruction");
+    }
+    let right = code_of(&m, true, 0);
+    debug.assert(test_flags.count_masked(right.as_slice(), 0xffff_fc00, 0x113f_fc00) == 1, "add w, w, #4095");
+    let left = code_of(&m, true, 1);
+    debug.assert(test_flags.count_masked(left.as_slice(), 0xffff_fc00, 0x1140_0400) == 1, "add w, w, #1, lsl #12");
+    let negative = code_of(&m, true, 2);
+    debug.assert(test_flags.count_masked(negative.as_slice(), 0xffff_fc00, 0x5100_1400) == 1, "sub w, w, #5");
+    for f in 3..6u32 {
+        let c = code_of(&m, true, f);
+        debug.assert(addsub_imm(c.as_slice()) == 0 && addsub_reg(c.as_slice()) == 1, "a left constant of sub and a wide constant stay in a register");
+    }
+    let mul = code_of(&m, true, 6);
+    debug.assert(addsub_imm(mul.as_slice()) == 0 && movz(mul.as_slice()) == 1, "mul has no immediate form");
+}
+
+test fn loops_keep_only_constants_that_need_a_register() {
+    let m = module_of(&bytes.join_lines(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 t.steps(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0, %0)",
+        "b1(%1: t0, %2: t0):",
+        "  %3 = add.wrap t0 9 %1",
+        "  %4 = sub.wrap t0 %2 1",
+        "  %5 = ne t1 %4 0",
+        "  cbr %5 b1(%3, %4) b2(%3)",
+        "b2(%6: t0):",
+        "  ret %6",
+        "}",
+        "fn @1 t.sub_left(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0, %0)",
+        "b1(%1: t0, %2: t0):",
+        "  %3 = sub.wrap t0 9 %1",
+        "  %4 = sub.wrap t0 %2 1",
+        "  %5 = ne t1 %4 0",
+        "  cbr %5 b1(%3, %4) b2(%3)",
+        "b2(%6: t0):",
+        "  ret %6",
+        "}",
+        "fn @2 t.wide(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0, %0)",
+        "b1(%1: t0, %2: t0):",
+        "  %3 = add.wrap t0 %1 4097",
+        "  %4 = sub.wrap t0 %2 1",
+        "  %5 = ne t1 %4 0",
+        "  cbr %5 b1(%3, %4) b2(%3)",
+        "b2(%6: t0):",
+        "  ret %6",
+        "}",
+    ]));
+    let steps = code_of(&m, true, 0);
+    debug.assert(movz(steps.as_slice()) == 0 && addsub_imm(steps.as_slice()) == 2, "both steps are immediates and no register holds 9 or 1");
+    for f in 1..3u32 {
+        let c = code_of(&m, true, f);
+        debug.assert(movz(c.as_slice()) == 1 && first(c.as_slice(), 0x7f80_0000, 0x5280_0000) < loop_head(c.as_slice()), "the constant is loaded once, before the loop");
+    }
+}

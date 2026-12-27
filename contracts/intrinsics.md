@@ -572,7 +572,7 @@ GPU counterpart of `runtime.start.entry`.
 | `lse_cas_rel_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes, orders | `casl xs, xt, [xn]` |
 | `lse_cas_acqrel_u32(p: usize, expected: u32, desired: u32) -> u32` | AArch64 | reads, writes, orders | `casal ws, wt, [xn]` |
 | `lse_cas_acqrel_u64(p: usize, expected: u64, desired: u64) -> u64` | AArch64 | reads, writes, orders | `casal xs, xt, [xn]` |
-| `compiler_fence()` | AArch64 | orders | no instruction (compiler barrier only) |
+| `compiler_fence()` | AArch64 | orders | no instruction. The optimizer counts it, and a call by name of a fn that runs it, as a read of every local of the body that has a slot (its address was taken, or a part of it was assigned): stores to such a local, a wipe before the return for one, stay. A local that is never borrowed and only assigned as a whole is a value without a slot, so `key = [0; N]` alone wipes nothing; assign its elements or go through `&mut`. Copies in registers, in spill slots, and in the temporary an array literal is built in are not wiped: fill a secret buffer in place |
 | `dmb_ish()` | AArch64 | orders | `dmb ish` |
 | `dmb_ishld()` | AArch64 | orders | `dmb ishld` |
 | `dmb_ishst()` | AArch64 | orders | `dmb ishst` |

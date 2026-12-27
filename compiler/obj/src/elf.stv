@@ -3,16 +3,6 @@
 // section, no libc) whose bytes are a function of the image alone (contracts/obj-input.md); one
 // with needed libraries adds the dynamic part (dynamic.stv).
 //
-// File layout (offsets contiguous; each segment's p_vaddr = p_offset mod page, every segment on
-// its own pages):
-//   PT_INTERP    .interp                                  (dynamic only)
-//   PT_LOAD R    ELF header, program headers, [.interp .dynsym .dynstr .rela.dyn], .rodata
-//   PT_LOAD R X  .text = [jump table] [function slots in symbol order] [reserve]
-//   PT_LOAD R W  [.dynamic .got], .data, then .bss (memory only)   (only when one is non-empty)
-//   PT_DYNAMIC   .dynamic                                 (dynamic only)
-//   PT_GNU_STACK RW
-//   not loaded   .debug_abbrev .debug_info .debug_line .symtab .strtab .shstrtab, section headers
-//
 // Every address and offset is decided once, in `plan`; the contents, the section headers, the
 // symbols, and the program headers read the plan.
 import dwarf;
@@ -33,6 +23,8 @@ pub const EHDR: u64 = 64;
 const PHDR: u64 = 56;
 const SHDR: u64 = 64;
 const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -40,11 +32,18 @@ const PF_R: u32 = 4;
 pub const SHT_PROGBITS: u64 = 1;
 const SHT_SYMTAB: u64 = 2;
 const SHT_STRTAB: u64 = 3;
+const SHT_NOTE: u64 = 7;
 pub const SHT_NOBITS: u64 = 8;
 pub const SHF_WRITE: u64 = 1;
 pub const SHF_ALLOC: u64 = 2;
 pub const SHF_EXECINSTR: u64 = 4;
 const ET_EXEC: u64 = 2;
+pub const PROPERTY_SECTION: &str = ".note.gnu.property";
+pub const NOTE_GNU: u32 = 0x0055_4e47;
+pub const NT_GNU_PROPERTY: u32 = 5;
+pub const PROPERTY_FEATURE_1: u32 = 0xc000_0000;
+const PROPERTY_SIZE: u64 = 32;
+const PROPERTY_ALIGN: u64 = 8;
 pub const GLOBAL: u8 = 0x10;
 pub const WEAK: u8 = 0x20;
 const STT_OBJECT: u8 = 1;
@@ -105,6 +104,7 @@ struct Plan {
     rela: Sec,
     dynsec: Sec,
     got: Sec,
+    property: Sec,
     stub_addr: vec.Vec<u64>,
 }
 
@@ -302,6 +302,8 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let dy = img.needed_count() > 0;
     let mut nphdr: u64 = if dy then 7 else if has_rw then 4 else 3;
     if !o.gnu_stack { nphdr = nphdr - 1; }
+    let marked = img.machine == image.M_AARCH64 && o.feature_1 != 0;
+    if marked { nphdr = nphdr + 2; }
     has_rw = has_rw || dy;
     let imps = dynamic.imports(img);
     let names = dynamic.names(img, imps.as_slice());
@@ -334,6 +336,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         rela: no_sec(),
         dynsec: no_sec(),
         got: no_sec(),
+        property: no_sec(),
         stub_addr: vec.Vec::<u64>.new(),
     };
     let nimp = p.imps.len() as u64;
@@ -345,6 +348,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         p.dynstr = place(&mut off, base, p.names.dynstr.len() as u64, 1);
         if nimp > 0 { p.rela = place(&mut off, base, dynamic.RELA_SIZE * nimp, 8); }
     }
+    if marked { p.property = place(&mut off, base, PROPERTY_SIZE, PROPERTY_ALIGN); }
     if off > 0xffff_ffff_ffff_ffff - base { return Result.Err(too_large()); }
     if has_ro {
         if !add_fits(base, off) || !align_fits(base + off, ro_align) { return Result.Err(too_large()); }
@@ -624,7 +628,7 @@ pub struct TextLayout {
 
 pub fn link_with_layout(img: &image.Image) -> Result<(vec.Vec<u8>, TextLayout), vec.Vec<u8>> {
     let (out, p) = link_planned(img, MIN_PAR_SYMS, thread.workers() * RUNS_PER_WORKER)?;
-    let Plan.{ nphdr: _, addr, funcs: _, slot_addr: _, ro: _, gpu: _, text, data: _, bss: _, rw: _, rw_off: _, rw_addr: _, rw_filesz: _, rw_memsz: _, jt_addr: _, stub, loaded_end: _, seg0_end: _, dy: _, imps: _, names: _, interp: _, dynsym: _, dynstr: _, rela: _, dynsec: _, got: _, stub_addr } = p;
+    let Plan.{ nphdr: _, addr, funcs: _, slot_addr: _, ro: _, gpu: _, text, data: _, bss: _, rw: _, rw_off: _, rw_addr: _, rw_filesz: _, rw_memsz: _, jt_addr: _, stub, loaded_end: _, seg0_end: _, dy: _, imps: _, names: _, interp: _, dynsym: _, dynstr: _, rela: _, dynsec: _, got: _, property: _, stub_addr } = p;
     return Result.Ok((out, TextLayout.{
         text_addr: text.addr,
         text_off: text.offset,
@@ -774,6 +778,7 @@ fn link_planned(img: &image.Image, min_par: usize, runs: usize) -> Result<(vec.V
     let e3 = write_jumps(img, &p, out.as_mut_slice());
     if e3.len() > 0 { return Result.Err(e3); }
     if p.dy { write_dynamic(img, &p, out.as_mut_slice()); }
+    if p.property.on { copy_at(out.as_mut_slice(), p.property.offset as usize, property_note(img.opts.feature_1).as_slice()); }
     write_tail(img, &p, made.as_slice(), at.as_slice(), &mut shstr, &mut shdrs, &mut out);
     return Result.Ok((out, p));
 }
@@ -905,6 +910,15 @@ fn write_dynamic(img: &image.Image, p: &Plan, b: &mut [u8]) {
     copy_at(b, p.dynsec.offset as usize, d.as_slice());
 }
 
+fn property_note(features: u32) -> vec.Vec<u8> {
+    let words = [4u32, 16, NT_GNU_PROPERTY, NOTE_GNU, PROPERTY_FEATURE_1, 4, features, 0];
+    let mut b = vec.Vec::<u8>.with_capacity(PROPERTY_SIZE as usize);
+    for k in 0..words.len() {
+        dwarf.push32(&mut b, words[k]);
+    }
+    return b;
+}
+
 fn loaded_headers(p: &Plan, shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>) -> [u64; image.N_KINDS] {
     let mut shndx = [0u64; image.N_KINDS];
     let mut dynstr_idx: u64 = 0;
@@ -921,6 +935,10 @@ fn loaded_headers(p: &Plan, shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>) -
             let r = p.rela;
             sh_row(shdrs, [sh_name(shstr, ".rela.dyn"), dynamic.SHT_RELA, SHF_ALLOC, r.addr, r.offset, r.size, dynsym_idx, 0, 8, dynamic.RELA_SIZE]);
         }
+    }
+    if p.property.on {
+        let n = p.property;
+        sh_row(shdrs, [sh_name(shstr, PROPERTY_SECTION), SHT_NOTE, SHF_ALLOC, n.addr, n.offset, n.size, 0, 0, n.alignment, 0]);
     }
     if p.ro.on {
         shndx[image.S_RODATA as usize] = (shdrs.len() / 10) as u64;
@@ -1089,6 +1107,12 @@ fn headers(img: &image.Image, p: &Plan, shoff: u64, shnum: u64) -> vec.Vec<u8> {
         let d = p.dynsec;
         phdr(&mut h, dynamic.PT_DYNAMIC, PF_R | PF_W, d.offset, d.addr, d.addr, d.size, d.size, 8);
         phdr(&mut h, dynamic.PT_TLS, PF_R, 0, 0, 0, 0, 8, 8);
+    }
+    if p.property.on {
+        let n = p.property;
+        let pa = seg_pa(&img.opts, n.addr);
+        phdr(&mut h, PT_NOTE, PF_R, n.offset, n.addr, pa, n.size, n.size, n.alignment);
+        phdr(&mut h, PT_GNU_PROPERTY, PF_R, n.offset, n.addr, pa, n.size, n.size, n.alignment);
     }
     if img.opts.gnu_stack { phdr(&mut h, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0, 16); }
     return h;
