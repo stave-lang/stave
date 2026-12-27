@@ -22,6 +22,8 @@ import IrArms
 import IrBase
 import IrCode
 import IrGate
+import SrcOps
+import StaveOwn
 import Extracted
 import Specs
 import Proofs
@@ -50,7 +52,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
    `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf,
-   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate,
+   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `Extracted, `Specs, `Proofs]
 
 structure Seen where
