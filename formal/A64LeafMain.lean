@@ -1,6 +1,7 @@
-import A64Leaf.Check
+import A64Leaf.SlotLow
+import Leaf.CallCheckA64
+import Leaf.Blockers
 import Ir.Typed
-import Std.Data.HashSet
 import IrText.Texts
 
 set_option autoImplicit false
@@ -15,9 +16,11 @@ structure Args where
   mapPath : Option String := none
   trapTablePath : Option String := none
   fnFilter : Option String := none
+  namesPath : Option String := none
   maxSteps : Nat := 1024
   summary : Bool := false
   records : Bool := false
+  calls : Bool := false
   fromFn : Nat := 0
   handler : Option (BitVec 64) := none
 
@@ -32,12 +35,14 @@ private def parseArgs : List String → Args → Except String Args
   | "--map" :: p :: rest, a => parseArgs rest { a with mapPath := some p }
   | "--trap-table" :: p :: rest, a => parseArgs rest { a with trapTablePath := some p }
   | "--fn" :: s :: rest, a => parseArgs rest { a with fnFilter := some s }
+  | "--names" :: p :: rest, a => parseArgs rest { a with namesPath := some p }
   | "--max-steps" :: s :: rest, a =>
     match A64Leaf.parseDecNat s with
     | some n => parseArgs rest { a with maxSteps := n }
     | none => .error s!"bad --max-steps: {s}"
   | "--summary" :: rest, a => parseArgs rest { a with summary := true }
   | "--records" :: rest, a => parseArgs rest { a with records := true }
+  | "--calls" :: rest, a => parseArgs rest { a with calls := true }
   | "--from" :: s :: rest, a =>
     match A64Leaf.parseDecNat s with
     | some n => parseArgs rest { a with fromFn := n }
@@ -73,19 +78,6 @@ private def parseTrapTable (txt : String) : Except String A64Leaf.TrapEnv := do
     handlerPc := handlerPc
     siteAt := fun pc => (entries.find? (fun e => e.1 == pc)).map (fun e => (e.2.1, e.2.2))
   }
-
-private def isIrCandidate (M : Ir.Module) (f : Ir.FnId) : Bool :=
-  match M.head? f, M.body? f with
-  | some h, some bs =>
-    h.hasBody && !h.variadic && !h.altstack && h.params.length ≤ 8 &&
-    h.params.all (A64Leaf.isScalarTy M.tab.types) &&
-    (match h.ret with | some t => A64Leaf.isScalarTy M.tab.types t | none => true) &&
-    bs.all fun b =>
-      b.insts.all fun i =>
-        match i.op with
-        | .call _ | .callInd | .cpuInit | .callOnStack | .slot => false
-        | op => A64Leaf.isLeafOp op
-  | _, _ => false
 
 private def formatRefusal : A64Leaf.Refusal → String
   | .badTarget t => s!"badTarget({t})"
@@ -190,61 +182,15 @@ private def hasCallInst (M : Ir.Module) (f : Ir.FnId) : Bool :=
 private def tyName (M : Ir.Module) (t : Ir.Ty) : String :=
   oneLine (toString (repr (M.tab.types.key t)))
 
-private def isEvaluated : Ir.Op → Bool
-  | .arith _ | .total .addSat | .total .subSat | .total .mulSat | .total .ctz => true
-  | .total .rotl => false
-  | .cast .sat => false
-  | op => A64Leaf.isLeafOp op
+private def irBlockers (M : Ir.Module) (ranks : Option (Array Nat)) (f : Ir.FnId) : List String :=
+  Leaf.Blockers.ofFn M ranks f
+    (fun h => if Leaf.Blockers.manyWords M.tab.types 8 true h then ["abi:more_than_8_words"] else [])
+    (fun s => "irop:" ++ oneLine s) (fun s => "irtype:" ++ oneLine s)
 
-private def isWide (M : Ir.Module) (t : Ir.Ty) : Bool :=
-  match M.tab.types.key t with
-  | .int _ .w32 | .int _ .w64 | .int _ .size => true
-  | _ => false
+private def isIrCandidate (M : Ir.Module) (ranks : Option (Array Nat)) (f : Ir.FnId) : Bool :=
+  (M.body? f).isSome && !hasCallInst M f && (irBlockers M ranks f).isEmpty
 
-private def needsWide : Ir.Op → Bool
-  | .total .not | .total .rotr | .total .reverseBits | .total .bswap => true
-  | _ => false
-
-private def usesOtherBlock (b : Ir.Block) : Bool :=
-  let own : Std.HashSet Nat :=
-    Std.HashSet.ofList (b.params.map Prod.fst ++ b.insts.toList.filterMap (fun i => i.res))
-  let used := b.insts.toList.flatMap (fun i => i.args.flatMap Ir.Opnd.uses) ++ b.term.uses
-  used.any fun v => !own.contains v
-
-private def irBlockers (M : Ir.Module) (f : Ir.FnId) : List String := Id.run do
-  let mut out : List String := []
-  match M.head? f with
-  | some h =>
-    if h.variadic then out := "abi:variadic" :: out
-    if h.altstack then out := "abi:altstack" :: out
-    if h.params.length > 8 then out := "abi:more_than_8_params" :: out
-    for t in h.params do
-      if !A64Leaf.isScalarTy M.tab.types t then out := s!"abi:param:{tyName M t}" :: out
-    match h.ret with
-    | some t =>
-      if !A64Leaf.isScalarTy M.tab.types t then out := s!"abi:return:{tyName M t}" :: out
-    | none => pure ()
-  | none => pure ()
-  match M.body? f with
-  | some bs =>
-    for b in bs do
-      if !(Ir.slotLays M.tab.types b).isEmpty then out := "ir:slot" :: out
-      if usesOtherBlock b then out := "ir:value_of_other_block" :: out
-      for i in b.insts do
-        match i.op with
-        | .call _ | .callInd | .cpuInit | .callOnStack => pure ()
-        | .slot => out := "ir:slot" :: out
-        | op =>
-          if !isEvaluated op then out := s!"irop:{oneLine (toString (repr op))}" :: out
-          else if needsWide op && !(i.ty.any (isWide M)) then out := "ir:narrow_arith" :: out
-        match i.ty with
-        | some t =>
-          if !A64Leaf.isScalarTy M.tab.types t then out := s!"irtype:{tyName M t}" :: out
-        | none => pure ()
-  | none => pure ()
-  return out
-
-private def hintBlockers (M : Ir.Module) (f : Ir.FnId) (hint : A64Leaf.FnHint) :
+private def hintBlockers (hint : A64Leaf.FnHint) :
     List String := Id.run do
   let mut out : List String := []
   let mut seen : List Nat := []
@@ -253,35 +199,21 @@ private def hintBlockers (M : Ir.Module) (f : Ir.FnId) (hint : A64Leaf.FnHint) :
     | .atPc _ off =>
       if seen.contains off then out := "map:two_blocks_one_pc" :: out
       seen := off :: seen
-    | .bypassed b =>
-      match (M.body? f).bind (fun bs => bs[b]?) with
-      | some blk =>
-        if blk.insts.size != 0 then out := "map:bypassed_block_with_code" :: out
-        else match blk.term with
-          | .br _ => pure ()
-          | _ => out := "map:bypassed_block_without_br" :: out
-      | none => pure ()
+    | .bypassed _ => pure ()
   return out
 
-private def codeBlockers (c : A64Leaf.Code) (hint : A64Leaf.FnHint)
-    (handler? : Option (BitVec 64)) : List String := Id.run do
+private def codeBlockers (c : A64Leaf.Code) (hint : A64Leaf.FnHint) : List String := Id.run do
   let mut out : List String := []
   for r in hint.relocs do
     out := s!"map:reloc:{r.kind}" :: out
-  if !hint.probes.isEmpty then out := "map:probe" :: out
+  if hint.probes.any A64Leaf.strided then out := "map:probe" :: out
   if hint.altEntry.isSome then out := "map:alt_entry" :: out
-  if hint.saved.any (fun s => s.reg != "x29" && s.reg != "x30") then out := "map:callee_saved" :: out
-  if !hint.frameless && hint.frame.locals > 4096 then out := "map:frame_over_4096" :: out
-  if !hint.frameless && hint.frame.below > 0 then out := "map:frame_below" :: out
   for k in [0:c.size / 4] do
     let pc := c.base + BitVec.ofNat 64 (4 * k)
     match c.decodeAt pc with
     | some (_, ins) =>
       match ins with
-      | .brk _ | .udf _ | .bitOp .rbit _ _ _ | .bitOp .clz _ _ _ => pure ()
-      | .bl imm =>
-        if handler? != some (pc + (imm.signExtend 64 <<< 2)) then
-          out := "a64:bl_not_trap" :: out
+      | .brk _ | .udf _ | .bitOp .rbit _ _ _ | .bitOp .clz _ _ _ | .bl _ => pure ()
       | _ =>
         if !A64Leaf.isLeafA64Instr ins then out := s!"a64:{oneLine (toString (repr ins))}" :: out
     | none =>
@@ -297,33 +229,59 @@ private def refusalExtra : A64Leaf.Refusal → String
   | .unsupportedA64 _ i => oneLine (toString (repr i))
   | _ => ""
 
-private def record (M : Ir.Module) (mf? : Option A64Leaf.MapFile) (f : Ir.FnId)
+private def record (M : Ir.Module) (ranks : Option (Array Nat)) (mf? : Option A64Leaf.MapFile) (f : Ir.FnId)
     (status tag detail extra : String) (blockers : List String) : String :=
-  let cand := if isIrCandidate M f then "1" else "0"
+  let cand := if isIrCandidate M ranks f then "1" else "0"
   let call := if hasCallInst M f then "1" else "0"
   "\t".intercalate ["fn", toString f, oneLine (fnLabel M mf? f), cand, call, status, tag,
     detail, extra, ";".intercalate blockers.eraseDups]
 
-private def emitRecord (cfg : A64Leaf.CheckConfig) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
+private def calleeOf (mf? : Option A64Leaf.MapFile) (code : A64Leaf.FnHint → A64Leaf.Code) (g : Ir.FnId) : Option Leaf.CallA.Callee :=
+  (mf?.bind fun mf => mf.findFn? g).bind fun h =>
+    if h.textLo < h.textHi then
+      let c := code h
+      some ⟨h.vaddr, h.size, (A64Leaf.Descend.follow c c.base [A64Leaf.Descend.Asm.push]).isSome⟩
+    else none
+
+private def checkAny (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
+    (code : A64Leaf.FnHint → A64Leaf.Code) (c : A64Leaf.Code) (hint : A64Leaf.FnHint) (tenv : A64Leaf.TrapEnv) (f : Ir.FnId) :
+    Except A64Leaf.Refusal Leaf.CallA.Info :=
+  if hasCallInst M f then Leaf.CallA.checkCallsA64 cfg M c hint tenv (calleeOf mf? code) f
+  else match A64Leaf.Slot.checkLowFn cfg M ranks c hint tenv f with
+    | .ok () => .ok ⟨[], 0, A64Leaf.Slot.frameSize hint⟩
+    | .error e => .error e
+
+private def provedBy (cfg : A64Leaf.CheckConfig) (M : Ir.Module) (c : A64Leaf.Code) (hint : A64Leaf.FnHint) (tenv : A64Leaf.TrapEnv)
+    (f : Ir.FnId) : String :=
+  if hasCallInst M f then "calls"
+  else match A64Leaf.Agg.checkAll cfg M c hint tenv f with
+    | .ok () => "leaf"
+    | .error _ => "words"
+
+private def okLine (M : Ir.Module) (mf? : Option A64Leaf.MapFile) (f : Ir.FnId) (i : Leaf.CallA.Info) (way : String) : String :=
+  let gs := if i.calls.isEmpty then "-" else ",".intercalate (i.calls.map (fnLabel M mf?))
+  s!"ok {fnLabel M mf? f} calls={gs} size={i.size} own={i.own} by={way}"
+
+private def emitRecord (cfg : A64Leaf.CheckConfig) (ranks : Option (Array Nat)) (M : Ir.Module) (mf? : Option A64Leaf.MapFile)
     (base : BitVec 64) (codeBytes : ByteArray) (tenv : A64Leaf.TrapEnv) (f : Ir.FnId) : IO Bool := do
   let out ← IO.getStdout
   match mf?.bind (fun mf => mf.findFn? f) with
   | none =>
-    out.putStrLn (record M mf? f "not_emitted" "" "" "" (irBlockers M f))
+    out.putStrLn (record M ranks mf? f "not_emitted" "" "" "" (irBlockers M ranks f))
     out.flush
     return false
   | some h =>
     let c := codeSliceForFn base codeBytes (some h)
-    let blockers := irBlockers M f ++ hintBlockers M f h ++ codeBlockers c h tenv.handlerPc
+    let blockers := irBlockers M ranks f ++ hintBlockers h ++ codeBlockers c h
     out.putStrLn s!"begin\t{f}"
     out.flush
-    match A64Leaf.checkLeaf cfg M c h tenv f with
-    | .ok () =>
-      out.putStrLn (record M mf? f "accept" "" "" "" blockers)
+    match checkAny cfg ranks M mf? (codeSliceForFn base codeBytes ∘ some) c h tenv f with
+    | .ok _ =>
+      out.putStrLn (record M ranks mf? f "accept" "" "" "" blockers)
       out.flush
       return true
     | .error r =>
-      out.putStrLn (record M mf? f "refuse" r.tag (oneLine (formatRefusal r)) (refusalExtra r) blockers)
+      out.putStrLn (record M ranks mf? f "refuse" r.tag (oneLine (formatRefusal r)) (refusalExtra r) blockers)
       out.flush
       return false
 
@@ -334,7 +292,7 @@ def run (argv : List String) : IO UInt32 := do
       IO.eprintln s!"error: {e}"
       return 2
   if args.irPath.isEmpty || args.codePath.isEmpty || !args.hasBase then
-    IO.eprintln "usage: a64leaf --ir TEXT --code BIN --base HEX [--map MAP] [--trap-table TBL] [--fn NAME_OR_ID] [--max-steps N] [--linked HANDLER_HEX] [--summary] [--records] [--from ID]"
+    IO.eprintln "usage: a64leaf --ir TEXT --code BIN --base HEX [--map MAP] [--trap-table TBL] [--fn NAME_OR_ID] [--names FILE] [--max-steps N] [--linked HANDLER_HEX] [--calls] [--summary] [--records] [--from ID]"
     return 2
   let irRaw ← IO.FS.readBinFile args.irPath
   let M ← match Ir.Read.texts [irRaw] with
@@ -374,7 +332,11 @@ def run (argv : List String) : IO UInt32 := do
       IO.eprintln "error: --linked needs --map"
       return 2
     | some pc, some mf => pure (some (linkedMap mf), { tenv with handlerPc := some pc })
+  let names ← match args.namesPath with
+    | none => pure none
+    | some p => pure (some ((← IO.FS.readFile p).splitOn "\n"))
   let cfg : A64Leaf.CheckConfig := { maxBlockSteps := args.maxSteps }
+  let ranks := Leaf.Lower.ranksOf M.tab.types
   let mut totalFns : Nat := 0
   let mut leafCand : Nat := 0
   let mut checked : Nat := 0
@@ -384,27 +346,30 @@ def run (argv : List String) : IO UInt32 := do
   for f in [args.fromFn:M.fns.size] do
     if (M.head? f).isNone then continue
     totalFns := totalFns + 1
-    if isIrCandidate M f then
+    if isIrCandidate M ranks f then
       leafCand := leafCand + 1
     match args.fnFilter with
     | some flt =>
       if !matchesFilter mf? flt f then continue
     | none => pure ()
+    if let some ns := names then
+      if !ns.contains (fnLabel M mf? f) then continue
     let hint? := mf?.bind (fun mf => mf.findFn? f)
     if mf?.isSome && hint?.isNone then continue
     checked := checked + 1
     if args.records then
-      if ← emitRecord cfg M mf? args.base codeBytes tenv f then
+      if ← emitRecord cfg ranks M mf? args.base codeBytes tenv f then
         accepted := accepted + 1
       continue
     let hint := hint?.getD (A64Leaf.FnHint.empty f)
     let c := codeSliceForFn args.base codeBytes hint?
     let name := fnLabel M mf? f
-    match A64Leaf.checkLeaf cfg M c hint tenv f with
-    | .ok () =>
+    match checkAny cfg ranks M mf? (codeSliceForFn args.base codeBytes ∘ some) c hint tenv f with
+    | .ok i =>
       accepted := accepted + 1
       unless args.summary do
         IO.println s!"ACCEPT {name} (@{f})"
+      if args.calls || !args.summary then IO.println (okLine M mf? f i (provedBy cfg M c hint tenv f))
     | .error r =>
       refused := refused + 1
       reasons := bumpCount reasons r.tag

@@ -33,7 +33,7 @@ theorem logOk_of {X : Ctx} {ρ : SymEnv} {ss ss' : SymState} (hw : ss.writes <:+
 theorem machRel_reads {ρ : SymEnv} {base : MemFn} {ss ss1 : SymState} {a : X64.State}
     (h : ReadsMore ss ss1) (hm : MachRel ρ base ss a) : MachRel ρ base ss1 a := by
   obtain ⟨rs, rfl⟩ := h.same
-  exact ⟨hm.pc, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩
+  exact ⟨hm.pc, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
 
 theorem symNext_reads {ss ss1 s2 : SymState} (f : SymFlags) (next : BitVec 64) (h : ReadsMore ss ss1)
     (hp : s2.path = ss1.path) (hs : s2.steps = ss1.steps) (hc : s2.ci = ss1.ci)
@@ -56,13 +56,13 @@ theorem reads_reads {a b : SymState} (h : ReadsMore a b) : a.reads <:+ b.reads :
 theorem machRel_go {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} {f : SymFlags}
     {g : X64.Flags} (next : BitVec 64) (hm : MachRel ρ base ss a) (hf : FlagsRel ρ f g) :
     MachRel ρ base ({ ss with flags := f }.go next) ({ a with flags := g }.go next) :=
-  ⟨rfl, hm.regs, hm.xmm, hf, hm.mem, hm.memId⟩
+  ⟨rfl, hm.regs, hm.xmm, hf, hm.mem, hm.memId, hm.junk, hm.fs⟩
 
 theorem machRel_writeReg {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} (r : X64.Reg)
     (wd : X64.Width) (e : SymExpr) (v : BitVec 64) (hm : MachRel ρ base ss a)
     (hv : X64.trunc wd (evalSymExpr ρ e) = X64.trunc wd v) :
     MachRel ρ base (ss.writeReg r wd e) (a.writeReg r wd v) := by
-  refine ⟨hm.pc, ?_, hm.xmm, hm.flags, hm.mem, hm.memId⟩
+  refine ⟨hm.pc, ?_, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
   intro i
   change (if i = r then X64.merge wd (a.gprs r) v else a.gprs i) =
     evalSymExpr ρ (if i = r then simpConst (mergeE wd (ss.regs r) e) else ss.regs i)
@@ -217,9 +217,20 @@ theorem ofRead_elim {fr : Frame} {ss ss' : SymState} {next : BitVec 64} {wd : X6
       exact ⟨hw, e, s1, hrd, h⟩
   · cases h
 
+theorem scanOut_form {s1 ss' : SymState} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg} {e v : SymExpr}
+    (h : SymShift.scanOut s1 next wd dst e v = .ok ss') : s1.draws < junkMax ∧
+      ss' = { s1.setReg dst (simpConst (.ite (tidy s1.ci (.cmp .eq .x e (.const 0#64))) (.var (junkVar s1.draws)) (zextE wd v))) with
+        flags := { SymFlags.unknown with zf := some (tidy s1.ci (.cmp .eq .x e (.const 0#64))) }, draws := s1.draws + 1 }.go next := by
+  unfold SymShift.scanOut at h
+  split at h
+  · rename_i hd
+    cases h
+    exact ⟨hd, rfl⟩
+  · cases h
+
 theorem bits_sym (hO : OpdSym) {fr : Frame} {ss s1 s2 : SymState} {next : BitVec 64} {wd : X64.Width}
     {src : X64.Opd} {e : SymExpr} (f : SymFlags) (hrd : symReadOpd fr ss next wd false src = .ok (e, s1))
-    (h : s2 = { s1 with regs := s2.regs, flags := s2.flags }) : SymNext ss ({ s2 with flags := f }.go next) next := by
+    (h : s2 = { s1 with regs := s2.regs, flags := s2.flags, draws := s2.draws }) : SymNext ss ({ s2 with flags := f }.go next) next := by
   rw [h]
   exact symNext_reads _ next (hO.1 _ _ _ _ _ _ _ _ hrd) rfl rfl rfl (List.suffix_refl _) (List.suffix_refl _)
 
@@ -286,17 +297,15 @@ theorem shift_sym (hO : OpdSym) : FamilySym symShift := by
   · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
     cases h; exact bits_sym hO _ hrd rfl
   · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
-    dsimp only at h
-    split at h
-    · cases h; exact bits_sym hO _ hrd rfl
-    · cases h
+    obtain ⟨_, rfl⟩ := scanOut_form h
+    exact bits_sym hO (s2 := { s1.setReg _ _ with draws := s1.draws + 1 }) _ hrd rfl
   · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
     cases h; exact bits_sym hO _ hrd rfl
   · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
-    dsimp only at h
-    split at h
-    · cases h; exact bits_sym hO _ hrd rfl
-    · cases h
+    obtain ⟨_, rfl⟩ := scanOut_form h
+    exact bits_sym hO (s2 := { s1.setReg _ _ with draws := s1.draws + 1 }) _ hrd rfl
+  · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
+    cases h; exact bits_sym hO _ hrd rfl
   · obtain ⟨_, e, s1, hrd, h⟩ := ofRead_elim h
     cases h; exact bits_sym hO _ hrd rfl
   · exact pair_sym hO h
@@ -912,59 +921,97 @@ theorem lzcnt_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : 
   have hx : evalSymUn .clz (SymShift.armW wd) (evalSymExpr ρ e) =
       BitVec.ofNat 64 (fromTop wd.bits (X64.Shift.highest v wd.bits)) := by
     rw [he, clz_value wd hwide, highest_trunc]
-  refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
+  refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, X64.Shift.skipJunk, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
   refine machRel_go next (machRel_writeReg dst wd _ _ hm1 ?_) (flagsRel_unknown ρ _)
   change X64.trunc wd (evalSymUn .clz _ (evalSymExpr ρ e)) = _
   rw [hx]
   cases X64.Shift.highest v wd.bits <;> rfl
 
-theorem notZero_sound {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} {next : BitVec 64}
-    {wd : X64.Width} {src : X64.Opd} {e : SymExpr} {v : BitVec 64} (hp : evalSymCond ρ ss.path = true)
-    (hci : CanonIntsOk ρ ss.ci) (hm : MachRel ρ base ss a) (h : SymShift.notZero ss wd src e = true)
-    (hv : a.readOpd next wd src = .ok v) (he : evalSymExpr ρ e = X64.trunc wd v) : X64.trunc wd v ≠ 0#64 := by
-  have hgen : SymShift.divisorOk ss wd e = true → X64.trunc wd v ≠ 0#64 := by
-    intro hd
-    have h0 := divisorOk_sound hp hci hd
-    rwa [he, trunc_trunc] at h0
-  unfold SymShift.notZero at h
-  split at h
-  · rename_i r
-    rcases Bool.or_eq_true_iff.mp h with h | h
-    · have h0 := divisorOk_sound hp hci h
-      cases hv
-      rw [← hm.regs] at h0
-      exact fun h1 => h0 ((trunc_trunc wd _).symm.trans h1)
-    · exact hgen h
-  · exact hgen h
+theorem popcnt_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState}
+    {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg} {src : X64.Opd} (henv : BlockEnv X ρ base)
+    (h : SymShift.popcnt X.fr ss next wd dst src = .ok ss') (hlog : LogOk X ρ ss') (hm : MachRel ρ base ss a) :
+    ∃ a', X64.execShift a next (.scan .popcnt wd dst src) = .ok a' ∧ MachRel ρ base ss' a' := by
+  obtain ⟨hwide, e, s1, hrd, h⟩ := ofRead_elim h
+  cases h
+  obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
+  have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
+  refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, X64.Shift.skipJunk, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
+  refine machRel_go next (machRel_writeReg dst wd _ _ hm1 ?_) (flagsRel_unknown ρ _)
+  change X64.trunc wd (evalSymUn .ones _ (evalSymExpr ρ e)) = _
+  rw [he, ones_value wd hwide]
+
+theorem scan_mach {ρ : SymEnv} {base : MemFn} {s1 : SymState} {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg}
+    {c : SymCond} {v : SymExpr} {w : BitVec 64} (hm : MachRel ρ base s1 a) (hd : s1.draws < junkMax)
+    (hw : w = if evalSymCond ρ c then a.junk 0 else X64.trunc wd (evalSymExpr ρ v)) :
+    MachRel ρ base ({ s1.setReg dst (simpConst (.ite c (.var (junkVar s1.draws)) (zextE wd v))) with
+        flags := { SymFlags.unknown with zf := some c }, draws := s1.draws + 1 }.go next)
+      ({ a.setReg dst w with junk := fun i => a.junk (i + 1), flags := { X64.Flags.unknown with zf := some (evalSymCond ρ c) } }.go next) := by
+  refine ⟨rfl, ?_, hm.xmm, ⟨flagRel_none ρ _, flagRel_none ρ _, flagRel_none ρ _, flagRel_some rfl, flagRel_none ρ _, flagRel_none ρ _⟩,
+    hm.mem, hm.memId, ?_, hm.fs⟩
+  · intro i
+    change (if i = dst then w else a.gprs i) =
+      evalSymExpr ρ (if i = dst then simpConst (.ite c (.var (junkVar s1.draws)) (zextE wd v)) else s1.regs i)
+    by_cases h : i = dst
+    · rw [ite_eq_left h, ite_eq_left h, A64Leaf.eval_simpConst, hw]
+      have hj : a.junk 0 = ρ.vars (junkVar s1.draws) := hm.junk 0 hd
+      simp only [evalSymExpr, eval_zextE, hj]
+    · rw [ite_eq_right h, ite_eq_right h]; exact hm.regs i
+  · intro n hn
+    have hn : s1.draws + 1 + n < junkMax := hn
+    have := hm.junk (n + 1) (by omega)
+    change a.junk (n + 1) = ρ.vars (junkVar (s1.draws + 1 + n))
+    rw [this]; congr 2; omega
+
+theorem zero_cond {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) {e : SymExpr} {v : BitVec 64}
+    (he : evalSymExpr ρ e = v) : evalSymCond ρ (tidy ci (.cmp .eq .x e (.const 0#64))) = (v == 0#64) := by
+  rw [eval_tidy hci]
+  simp only [evalSymCond, evalSymCmp, evalSymExpr, he]
+
+theorem merge_wide {wd : X64.Width} (hw : SymShift.wide wd = true) (old v : BitVec 64) : X64.merge wd old v = X64.trunc wd v := by
+  cases wd <;> first | rfl | cases hw
+
+theorem reads_ci {fr : Frame} {ss s1 : SymState} {next : BitVec 64} {wd : X64.Width} {src : X64.Opd} {e : SymExpr} (hO : OpdSym)
+    (h : symReadOpd fr ss next wd false src = .ok (e, s1)) : s1.ci = ss.ci := by
+  obtain ⟨_, rfl⟩ := (hO.1 _ _ _ _ _ _ _ _ h).same; rfl
 
 theorem bsr_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState}
     {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg} {src : X64.Opd} (henv : BlockEnv X ρ base)
     (h : SymShift.bsr X.fr ss next wd dst src = .ok ss') (hlog : LogOk X ρ ss')
-    (hp : evalSymCond ρ ss.path = true) (hci : CanonIntsOk ρ ss.ci) (hm : MachRel ρ base ss a) :
+    (hci : CanonIntsOk ρ ss.ci) (hm : MachRel ρ base ss a) :
     ∃ a', X64.execShift a next (.scan .bsr wd dst src) = .ok a' ∧ MachRel ρ base ss' a' := by
   obtain ⟨hwide, e, s1, hrd, h⟩ := ofRead_elim h
-  dsimp only at h
-  split at h
-  · rename_i hd
-    cases h
-    obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
-    have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
-    have h0 := notZero_sound hp hci hm hd hv he
-    obtain ⟨j, hj⟩ := highest_some wd v h0
+  obtain ⟨hd, rfl⟩ := scanOut_form h
+  obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
+  have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
+  have hz := zero_cond (reads_ci hO hrd ▸ hci) he
+  by_cases h0 : X64.trunc wd v = 0#64
+  · refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, highest_zero wd v h0, X64.Shift.skipJunk, Option.map,
+      bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
+    have := scan_mach (next := next) (dst := dst) (wd := wd) (w := a.junk 0)
+      (v := .bin .sub .x (.const (BitVec.ofNat 64 (wd.bits - 1))) (.un .clz (SymShift.armW wd) e)) hm1 hd
+      (by rw [hz, h0]; rfl)
+    rw [hz, h0] at this
+    exact this
+  · obtain ⟨j, hj⟩ := highest_some wd v h0
     have hlt := highest_lt v _ _ hj
+    have hf : (X64.trunc wd v == 0#64) = false := by simpa using h0
+    refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, hj, X64.Shift.skipJunk, Option.map, bind, Except.bind,
+      pure, Except.pure]; rfl, ?_⟩
     have hx : evalSymUn .clz (SymShift.armW wd) (evalSymExpr ρ e) = BitVec.ofNat 64 (wd.bits - 1 - j) := by
       rw [he, clz_value wd hwide, highest_trunc, hj]; rfl
-    refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, hj, Option.map, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
-    refine machRel_go next (machRel_writeReg dst wd _ _ hm1 ?_)
-      ⟨flagRel_none ρ _, flagRel_none ρ _, flagRel_none ρ _, flagRel_some rfl, flagRel_none ρ _, flagRel_none ρ _⟩
-    change X64.trunc wd (BitVec.ofNat 64 (wd.bits - 1) - evalSymUn .clz _ (evalSymExpr ρ e)) = _
-    rw [hx]
-    congr 1
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.toNat_sub]
-    simp only [BitVec.toNat_ofNat]
-    rcases wide_cases hwide with rfl | rfl <;> simp only [X64.Width.bits] at hlt ⊢ <;> omega
-  · cases h
+    have := scan_mach (next := next) (dst := dst) (wd := wd) (w := X64.merge wd (a.gprs dst) (BitVec.ofNat 64 j))
+      (v := .bin .sub .x (.const (BitVec.ofNat 64 (wd.bits - 1))) (.un .clz (SymShift.armW wd) e)) hm1 hd (by
+        rw [hz, hf, merge_wide hwide]
+        simp only [Bool.false_eq_true, ite_false]
+        change _ = X64.trunc wd (BitVec.ofNat 64 (wd.bits - 1) - evalSymUn .clz _ (evalSymExpr ρ e))
+        rw [hx]
+        congr 1
+        apply BitVec.eq_of_toNat_eq
+        rw [BitVec.toNat_sub]
+        simp only [BitVec.toNat_ofNat]
+        rcases wide_cases hwide with rfl | rfl <;> simp only [X64.Width.bits] at hlt ⊢ <;> omega)
+    rw [hz, hf] at this
+    exact this
 
 theorem tzcnt_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState}
     {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg} {src : X64.Opd} (henv : BlockEnv X ρ base)
@@ -974,7 +1021,7 @@ theorem tzcnt_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : 
   cases h
   obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
   have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
-  refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
+  refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, X64.Shift.skipJunk, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
   refine machRel_go next (machRel_writeReg dst wd _ _ hm1 ?_) (flagsRel_unknown ρ _)
   change X64.trunc wd (evalSymUn .clz _ (evalSymUn .rbit _ (evalSymExpr ρ e))) = _
   rw [he, ctz_value wd hwide]
@@ -982,23 +1029,32 @@ theorem tzcnt_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : 
 theorem bsf_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState}
     {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst : X64.Reg} {src : X64.Opd} (henv : BlockEnv X ρ base)
     (h : SymShift.bsf X.fr ss next wd dst src = .ok ss') (hlog : LogOk X ρ ss')
-    (hp : evalSymCond ρ ss.path = true) (hci : CanonIntsOk ρ ss.ci) (hm : MachRel ρ base ss a) :
+    (hci : CanonIntsOk ρ ss.ci) (hm : MachRel ρ base ss a) :
     ∃ a', X64.execShift a next (.scan .bsf wd dst src) = .ok a' ∧ MachRel ρ base ss' a' := by
   obtain ⟨hwide, e, s1, hrd, h⟩ := ofRead_elim h
-  dsimp only at h
-  split at h
-  · rename_i hd
-    cases h
-    obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
-    have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
-    have h0 := notZero_sound hp hci hm hd hv he
-    obtain ⟨j, hj⟩ := lowest_some wd v h0
-    refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, hj, Option.map, bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
-    refine machRel_go next (machRel_writeReg dst wd _ _ hm1 ?_)
-      ⟨flagRel_none ρ _, flagRel_none ρ _, flagRel_none ρ _, flagRel_some rfl, flagRel_none ρ _, flagRel_none ρ _⟩
-    change X64.trunc wd (evalSymUn .clz _ (evalSymUn .rbit _ (evalSymExpr ρ e))) = _
-    rw [he, ctz_value wd hwide, hj]; rfl
-  · cases h
+  obtain ⟨hd, rfl⟩ := scanOut_form h
+  obtain ⟨v, hv, he, hm1⟩ := read_ok hO hR henv hrd hlog rfl rfl hm
+  have hb : wd ≠ .b := fun hb => by subst hb; cases hwide
+  have hz := zero_cond (reads_ci hO hrd ▸ hci) he
+  by_cases h0 : X64.trunc wd v = 0#64
+  · refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, lowest_zero wd v h0, X64.Shift.skipJunk, Option.map,
+      bind, Except.bind, pure, Except.pure]; rfl, ?_⟩
+    have := scan_mach (next := next) (dst := dst) (wd := wd) (w := a.junk 0) (v := SymShift.lowZeros wd e) hm1 hd
+      (by rw [hz, h0]; rfl)
+    rw [hz, h0] at this
+    exact this
+  · obtain ⟨j, hj⟩ := lowest_some wd v h0
+    have hf : (X64.trunc wd v == 0#64) = false := by simpa using h0
+    refine ⟨_, by simp only [X64.execShift, hb, ite_false, hv, X64.Shift.scan, hj, X64.Shift.skipJunk, Option.map, bind, Except.bind,
+      pure, Except.pure]; rfl, ?_⟩
+    have := scan_mach (next := next) (dst := dst) (wd := wd) (w := X64.merge wd (a.gprs dst) (BitVec.ofNat 64 j))
+      (v := SymShift.lowZeros wd e) hm1 hd (by
+        rw [hz, hf, merge_wide hwide]
+        simp only [Bool.false_eq_true, ite_false]
+        change _ = X64.trunc wd (evalSymUn .clz _ (evalSymUn .rbit _ (evalSymExpr ρ e)))
+        rw [he, ctz_value wd hwide, hj]; rfl)
+    rw [hz, hf] at this
+    exact this
 
 theorem andn_real (hO : OpdSym) (hR : OpdRead) {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState}
     {a : X64.State} {next : BitVec 64} {wd : X64.Width} {dst x : X64.Reg} {src : X64.Opd} (henv : BlockEnv X ρ base)
@@ -1098,9 +1154,10 @@ theorem shift_real (hO : OpdSym) (hR : OpdRead) (hW : OpdWrite) : FamilyReal sym
   · exact rorx_real hO hR henv h hlog hm
   · exact mulx_real hO hR henv h hlog hm
   · exact lzcnt_real hO hR henv h hlog hm
-  · exact bsr_real hO hR henv h hlog hp hci hm
+  · exact bsr_real hO hR henv h hlog hci hm
   · exact tzcnt_real hO hR henv h hlog hm
-  · exact bsf_real hO hR henv h hlog hp hci hm
+  · exact bsf_real hO hR henv h hlog hci hm
+  · exact popcnt_real hO hR henv h hlog hm
   · exact andn_real hO hR henv h hlog hm
   · exact pair_real hO hR hW henv h hlog hm
   · exact pair_real hO hR hW henv h hlog hm
@@ -1123,10 +1180,10 @@ theorem shift_accept_more : Accepts symShift divPath [
     .sh .rol .d (.reg 0) (.imm 7#8), .sh .ror .q (.reg 0) .cl, .shld .q (.reg 0) 2 (.imm 5#8),
     .shrd .d (.reg 0) 2 (.imm 31#8), .scan .bsf .q 0 (.reg 1), .scan .bsr .d 0 (.reg 1), .scan .tzcnt .d 0 (.reg 2),
     .scan .lzcnt .q 0 (.reg 2), .bswap .d 0, .bswap .q 3, .andn .q 0 1 (.reg 2), .shx .shl .q 0 (.reg 1) 2,
-    .shx .sar .d 0 (.reg 1) 2, .rorx .d 0 (.reg 1) 9#8, .mulx .q 0 3 (.reg 1)] := by
+    .shx .sar .d 0 (.reg 1) 2, .rorx .d 0 (.reg 1) 9#8, .mulx .q 0 3 (.reg 1), .scan .popcnt .q 0 (.reg 2)] := by
   intro i hi
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hi
-  rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
 
 theorem shift_accept_div : Accepts symShift divPath [.divA false .d (.reg 1), .divA false .q (.reg 1)] := by
   intro i hi

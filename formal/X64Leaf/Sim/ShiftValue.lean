@@ -617,6 +617,54 @@ theorem lowest_some (wd : X64.Width) (v : BitVec 64) (h : X64.trunc wd v ≠ 0#6
     cases wd <;> simp only [X64.trunc, X64.Width.bits, BitVec.getLsbD_setWidth, BitVec.getLsbD_zero] at h0 ⊢ <;>
       grind
 
+theorem bit_zero (wd : X64.Width) (v : BitVec 64) (h : X64.trunc wd v = 0#64) (i : Nat) (hi : i < wd.bits) : v.getLsbD i = false := by
+  have h1 : (X64.trunc wd v).getLsbD i = v.getLsbD i := by
+    cases wd <;> simp only [X64.trunc, X64.Width.bits, BitVec.getLsbD_setWidth] at hi ⊢ <;> grind
+  rw [← h1, h, BitVec.getLsbD_zero]
+
+theorem highest_zero (wd : X64.Width) (v : BitVec 64) (h : X64.trunc wd v = 0#64) : X64.Shift.highest v wd.bits = none := by
+  have hb := bit_zero wd v h
+  generalize wd.bits = n at hb ⊢
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    unfold X64.Shift.highest
+    rw [hb n (by omega)]
+    exact ih fun i hi => hb i (by omega)
+
+theorem lowest_zero (wd : X64.Width) (v : BitVec 64) (h : X64.trunc wd v = 0#64) : X64.Shift.lowest v wd.bits 0 = none := by
+  have hb := bit_zero wd v h
+  have hg : ∀ n i, i + n ≤ wd.bits → X64.Shift.lowest v n i = none := by
+    intro n
+    induction n with
+    | zero => intro _ _; rfl
+    | succ n ih =>
+      intro i hi
+      unfold X64.Shift.lowest
+      rw [hb i (by omega)]
+      exact ih (i + 1) (by omega)
+  exact hg _ 0 (by omega)
+
+theorem ones_count (v : BitVec 64) : ∀ n, A64Leaf.onesBv v n = X64.Shift.ones v n
+  | 0 => rfl
+  | n + 1 => by unfold A64Leaf.onesBv X64.Shift.ones; rw [ones_count v n]
+
+theorem ones_congr (v w : BitVec 64) : ∀ n, (∀ i, i < n → v.getLsbD i = w.getLsbD i) → X64.Shift.ones v n = X64.Shift.ones w n
+  | 0, _ => rfl
+  | n + 1, h => by
+    unfold X64.Shift.ones
+    rw [h n (by omega), ones_congr v w n (fun i hi => h i (by omega))]
+
+theorem ones_value (wd : X64.Width) (hw : SymShift.wide wd = true) (v : BitVec 64) :
+    evalSymUn .ones (SymShift.armW wd) (X64.trunc wd v) = BitVec.ofNat 64 (X64.Shift.ones v wd.bits) := by
+  have hg : ∀ i, i < wd.bits → (X64.trunc wd v).getLsbD i = v.getLsbD i := by
+    intro i hi
+    cases wd <;> simp only [X64.trunc, X64.Width.bits, BitVec.getLsbD_setWidth] at hi ⊢ <;> grind
+  cases wd <;> first | cases hw | skip
+  · change BitVec.ofNat 64 (A64Leaf.onesBv (X64.trunc .d v) 32) = _
+    rw [ones_count, ones_congr _ _ 32 hg]; rfl
+  · rfl
+
 theorem ctz_eq (v r : BitVec 64) (bits : Nat) (hr : ∀ k, k < bits → r.getLsbD k = v.getLsbD (bits - 1 - k)) :
     A64Leaf.clzBv r bits = (X64.Shift.lowest v bits 0).getD bits := by
   rw [clz_eq, lowest_highest v r bits hr bits 0 rfl]

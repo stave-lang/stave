@@ -340,7 +340,8 @@ theorem mem_ok_write {m : Ir.Mem} {a : Ir.Word} {cs : Ir.Cells}
 
 theorem disjointMem_write {L : Layout} {m : Ir.Mem} {a : Ir.Word} {cs : Ir.Cells}
     (h : DisjointMem L m) : DisjointMem L (m.write a cs) := by
-  intro r hr; rw [mem_live_write] at hr; exact h r hr
+  refine ⟨(mem_thread_write m a cs).trans h.thread, fun r hr => ?_⟩
+  rw [mem_live_write] at hr; exact h r hr
 
 theorem codeMatchesText_write {c : Code} {m : Ir.Mem} {a : Ir.Word} {cs : Ir.Cells}
     (hok : m.Ok) (hcm : CodeMatchesText c m) (hr : m.reach a cs.length true = none) :
@@ -385,103 +386,6 @@ theorem applyMemWrite_byte_other (mem : BitVec 64 → Option (BitVec 8))
     (hne : ∀ j : Nat, j < mw.bytes → p ≠ addr + BitVec.ofNat 64 j) :
     applyMemWrite mem mw addr val p = mem p :=
   writeMem_mem_other mem mw addr val p hne
-
-theorem applyMemWrite_byte_at (mem : BitVec 64 → Option (BitVec 8))
-    (mw : A64.MemWidth) (addr val : BitVec 64) (j : Nat) (hj : j < mw.bytes) :
-    applyMemWrite mem mw addr val (addr + BitVec.ofNat 64 j) =
-      some (((val >>> (8 * j)).setWidth 8)) := by
-  have hne : ∀ a b : Nat, a < 8 → b < 8 → a ≠ b →
-      addr + BitVec.ofNat 64 a ≠ addr + BitVec.ofNat 64 b := by
-    intro a b ha hb hab heq
-    have htn := congrArg BitVec.toNat heq
-    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at htn
-    omega
-  have hbv_shift : ∀ (v : BitVec 64) (k : Nat), k < 8 →
-      ((v >>> (8 * k)).setWidth 8) =
-      (if k < 4 then ((v.setWidth 32) >>> (8 * k)).setWidth 8
-       else (((v >>> 32).setWidth 32) >>> (8 * (k - 4))).setWidth 8) := by
-    intro v k hk
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    by_cases h4 : k < 4
-    · simp only [h4, ite_true, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and,
-        BitVec.getLsbD_ushiftRight, show 8 * k + i < 32 by omega]
-    · simp only [h4, ite_false, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and,
-        BitVec.getLsbD_ushiftRight, show 8 * (k - 4) + i < 32 by omega]
-      congr 1; omega
-  cases mw with
-  | b =>
-    cases j with
-    | zero => simp [applyMemWrite, applyByteAt]
-    | succ _ => simp [A64.MemWidth.bytes] at hj
-  | h =>
-    match j, hj with
-    | 0, _ =>
-      have h01 : addr ≠ addr + 1#64 := by simpa using hne 0 1 (by omega) (by omega) (by omega)
-      simp only [applyMemWrite, applyByteAt, BitVec.add_zero, h01, ite_false, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp [hi]
-    | 1, _ =>
-      simp only [applyMemWrite, applyByteAt, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hi, show 8 + i < 16 by omega]
-  | w =>
-    match j, hj with
-    | 0, _ =>
-      have h01 : addr ≠ addr + 1#64 := by simpa using hne 0 1 (by omega) (by omega) (by omega)
-      have h02 : addr ≠ addr + 2#64 := by simpa using hne 0 2 (by omega) (by omega) (by omega)
-      have h03 : addr ≠ addr + 3#64 := by simpa using hne 0 3 (by omega) (by omega) (by omega)
-      simp only [applyMemWrite, applyByteAt, BitVec.add_zero, h03, h02, h01, ite_false, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi; simp [hi]
-    | 1, _ =>
-      have h12 := hne 1 2 (by omega) (by omega) (by omega)
-      have h13 := hne 1 3 (by omega) (by omega) (by omega)
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat, h13, h12, ite_false, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hi, show 8 + i < 32 by omega]
-    | 2, _ =>
-      have h23 := hne 2 3 (by omega) (by omega) (by omega)
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat, h23, ite_false, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hi, show 16 + i < 32 by omega]
-    | 3, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat, ite_true]
-      congr 1; apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp [BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hi, show 24 + i < 32 by omega]
-  | x =>
-    have hj8 : j < 8 := hj
-    rw [hbv_shift val j hj8]
-    match j, hj8 with
-    | 0, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat, BitVec.add_zero]
-      repeat rw [ite_eq_right (by simpa using hne 0 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show 0 < 4 by omega, Nat.mul_zero, BitVec.ushiftRight_zero]
-    | 1, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 1 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show 1 < 4 by omega]
-    | 2, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 2 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show 2 < 4 by omega]
-    | 3, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 3 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show 3 < 4 by omega]
-    | 4, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 4 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show ¬(4 < 4) by omega, ite_false, show 4 - 4 = 0 by omega, Nat.mul_zero, BitVec.ushiftRight_zero]
-    | 5, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 5 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show ¬(5 < 4) by omega, ite_false, show 5 - 4 = 1 by omega]
-    | 6, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      repeat rw [ite_eq_right (by exact hne 6 _ (by omega) (by omega) (by omega))]
-      simp only [ite_true, show ¬(6 < 4) by omega, ite_false, show 6 - 4 = 2 by omega]
-    | 7, _ =>
-      simp only [applyMemWrite, applyByteAt, BitVec.ofNat_eq_ofNat]
-      simp only [ite_true, show ¬(7 < 4) by omega, ite_false, show 7 - 4 = 3 by omega]
 
 theorem bytes_getElem (n x j : Nat) (hj : j < n) :
     (Ir.bytes n x)[j]'(by rw [bytes_length]; exact hj) = UInt8.ofNat ((x / 256 ^ j) % 256) := by

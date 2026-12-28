@@ -430,6 +430,17 @@ def vex : Dec Instr := do
       else fail
     | _, _, _ => fail
 
+def fs : Dec Instr := do
+  let r ← byte
+  let op ← byte
+  let m ← byte
+  let s ← byte
+  let d ← imm 4
+  let p : Pre := { rex := some r }
+  if (r = 0x48#8 ∨ r = 0x4c#8) ∧ op = 0x8b#8 ∧ m.toNat / 64 = 0 ∧ m.toNat % 8 = 4 ∧ s = 0x25#8 then
+    mem (.fsLoad (p.ext 2 (m.toNat / 8 % 8)) d)
+  else fail
+
 def instr : Dec Instr := do
   let (p, b) ← prefixes {}
   if b = 0x0f#8 then do
@@ -439,6 +450,8 @@ def instr : Dec Instr := do
   else if p.rep ∨ p.pad then fail
   else if b = 0xc4#8 then
     if p.bare then vex else fail
+  else if b = 0x64#8 then
+    if p.bare then fs else fail
   else oneByte p b.toNat
 
 def decode (bytes : List (BitVec 8)) : Option (Instr × Nat) :=

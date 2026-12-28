@@ -11,7 +11,7 @@ def JumpEnds : Prop :=
   ∀ (X : Ctx) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
     (ρ : SymEnv) (base : MemFn) (m' : Ir.Mem) (a' : X64.State) (tgt : Ir.Bid)
     (args : List (Ir.Vid × Ir.Ty × SymExpr)), io.end_ = .jump tgt args →
-    LeafOk X → checkMatchPair X.M X.f X.fr cuts ci blk ao io = .ok () →
+    LeafOk X → checkMatchPair X.rr X.M X.f X.fr cuts ci blk ao io = .ok () →
     evalSymCond ρ ao.cond = true → evalSymCond ρ io.cond = true →
     CanonIntsOk ρ ci → BlockEnv X ρ base → IrFacts X.L X.c ρ io m' → LogOk X ρ ao.state →
     MachRel ρ base (Outcome.last X ao) a' → EndAt X X.cuts ao.end_ a' →
@@ -42,7 +42,7 @@ theorem jump_ends (hM : MemGoal) : JumpEnds := by
     split at hE
     · rename_i hae
       rw [hae] at hend
-      exact .ret v hs (ret_here hX H hci hE hend hv)
+      exact .ret v hs (ret_here hX H hci (by rw [A64Leaf.eval_simpAnd, ha, hi]; rfl) hE hend hv)
     · cases hE
   · rename_i k site hw
     have hs := walk_ok (W := X.W) (m := m') 64 tgt args e _ hw (find_of_args hargs)

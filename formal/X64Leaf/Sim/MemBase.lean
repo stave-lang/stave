@@ -438,55 +438,69 @@ theorem frameOff_range {e : SymExpr} {d : Int} (h : frameOff e = some d) : -(2 ^
     · cases h
   · cases h
 
-theorem at_toNat {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {rel : Int} (h1 : L.frame.low ≤ rel) (h2 : rel < 8) :
+theorem at_toNat {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {rel : Int} (h1 : L.frame.low ≤ rel) (h2 : rel < L.frame.high) :
     ((L.at rel).toNat : Int) = (L.entrySp.toNat : Int) + rel := by
   have hb := h.base
   have ht := h.top
   simp only [Frame.low] at h1
+  simp only [Frame.high] at h2
   simp only [Layout.at, BitVec.toNat_add, BitVec.toNat_ofInt]
   omega
 
 theorem at_rel_of_contains {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {rel : Int} {n : Nat} (hn : 0 < n)
     (hr : -(2 ^ 63) ≤ rel ∧ rel ≤ 2 ^ 63) (hc : L.frameSpan.contains (L.at rel) n = true) :
-    L.frame.low ≤ rel ∧ rel + (n : Int) ≤ 8 := by
+    L.frame.low ≤ rel ∧ rel + (n : Int) ≤ L.frame.high ∧ L.frame.clear rel n = true := by
   have hb := h.base
   have ht := h.top
   have hs := h.size
   have hl := (frame_ok_locals h.frame).2
   simp only [Span.contains, Bool.and_eq_true, decide_eq_true_eq] at hc
+  have hap := hc.2.2
   simp only [Frame.bytes] at hs
-  simp only [Frame.low]
+  have hi := frame_ok_inn h.frame
+  simp only [Frame.high]
   simp only [Layout.at, BitVec.toNat_add, BitVec.toNat_ofInt] at hc
+  have h1 : L.frame.low ≤ rel := by simp only [Frame.low]; omega
+  have h2 : rel + (n : Int) ≤ ((8 + L.frame.inn : Nat) : Int) := by omega
+  refine ⟨h1, h2, ?_⟩
+  have hg := at_toNat h h1 (by simp only [Frame.high]; omega)
+  rw [h.holes] at hap
+  refine A64Leaf.Holes.apart_move hap ?_
+  simp only [Frame.low] at h1 ⊢
   omega
 
 theorem at_contains {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {rel : Int} {n : Nat} (hn : 0 < n)
-    (h1 : L.frame.low ≤ rel) (h2 : rel + (n : Int) ≤ 8) : L.frameSpan.contains (L.at rel) n = true := by
+    (h1 : L.frame.low ≤ rel) (h2 : rel + (n : Int) ≤ L.frame.high) (h3 : L.frame.clear rel n = true) : L.frameSpan.contains (L.at rel) n = true := by
   have hb := h.base
   have ht := h.top
   have hs := h.size
   have ha := at_toNat h h1 (by omega)
   simp only [Frame.bytes] at hs
-  simp only [Frame.low] at h1
+  simp only [Frame.high] at h2
   simp only [Span.contains, Bool.and_eq_true, decide_eq_true_eq]
-  omega
+  refine ⟨?_, ?_, ?_⟩
+  · simp only [Frame.low] at h1
+    omega
+  · omega
+  · rw [h.holes]
+    refine A64Leaf.Holes.apart_move h3 ?_
+    simp only [Frame.low] at h1 ⊢
+    omega
 
 theorem at_add (L : Layout) (rel : Int) (j : Nat) : L.at rel + BitVec.ofNat 64 j = L.at (rel + (j : Int)) := by
   simp only [Layout.at]
   rw [BitVec.add_assoc, BitVec.ofInt_add]
   rfl
 
-theorem at_inj {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {r1 r2 : Int} (h1 : L.frame.low ≤ r1) (h1' : r1 < 8)
-    (h2 : L.frame.low ≤ r2) (h2' : r2 < 8) (he : L.at r1 = L.at r2) : r1 = r2 := by
+theorem at_inj {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {r1 r2 : Int} (h1 : L.frame.low ≤ r1) (h1' : r1 < L.frame.high)
+    (h2 : L.frame.low ≤ r2) (h2' : r2 < L.frame.high) (he : L.at r1 = L.at r2) : r1 = r2 := by
   have a1 := at_toNat h h1 h1'
   have a2 := at_toNat h h2 h2'
   rw [he] at a1
   omega
 
 theorem contains_byte {s : Span} {a : BitVec 64} {n j : Nat} (h : s.contains a n = true) (hj : j < n) :
-    s.contains (a + BitVec.ofNat 64 j) 1 = true := by
-  simp only [Span.contains, Bool.and_eq_true, decide_eq_true_eq] at h ⊢
-  rw [BitVec.toNat_add, BitVec.toNat_ofNat]
-  omega
+    s.contains (a + BitVec.ofNat 64 j) 1 = true := Span.contains_byte h hj
 
 theorem code_not_frame {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {i : Nat} (hi : i < c.size) :
     L.frameSpan.contains (c.base + BitVec.ofNat 64 i) 1 = false := by
@@ -494,12 +508,11 @@ theorem code_not_frame {L : Layout} {c : A64Leaf.Code} (h : L.Ok c) {i : Nat} (h
   have hf := h.codeFits
   rw [h.code] at hd hf
   simp only [Span.fits64, decide_eq_true_eq] at hf
-  simp only [Span.disjoint, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hd
   rw [Bool.eq_false_iff]
   intro hc
-  simp only [Span.contains, Bool.and_eq_true, decide_eq_true_eq] at hc
-  rw [BitVec.toNat_add, BitVec.toNat_ofNat] at hc
-  omega
+  refine absurd rfl (A64Leaf.span_disjoint_ne hd (Span.contains_byte (n := c.size) ?_ hi) hc)
+  simp only [Span.contains, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨⟨Nat.le_refl _, Nat.le_refl _⟩, hf, rfl⟩
 
 theorem in_frame_offset {s : Span} {x : BitVec 64} (h : s.contains x 1 = true) :
     ∃ i : Nat, i < s.size ∧ x = s.base + BitVec.ofNat 64 i := by

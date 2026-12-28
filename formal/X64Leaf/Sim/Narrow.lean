@@ -97,7 +97,7 @@ theorem bits_ok {ρ : SymEnv} {ci : Ints} (hci : CanonIntsOk ρ ci) (e : SymExpr
     refine Nat.lt_of_le_of_lt (mask_le _ _) (lt_min (zextBv_lt _ _) (Nat.lt_of_le_of_lt (zextBv_le _ _) ih))
   | .un (.sext k) wd a => exact BitVec.isLt _
   | .un .not wd a | .un .neg wd a | .un .rev16 wd a | .un .rev32 wd a | .un .rev64 wd a | .un .rbit wd a
-  | .un .clz wd a => exact BitVec.isLt _
+  | .un .clz wd a | .un .ones wd a => exact BitVec.isLt _
   | .bin op wd a b =>
     have iha := bits_ok hci a
     have ihb := bits_ok hci b
@@ -264,7 +264,7 @@ theorem lowE_ok (ρ : SymEnv) (e : SymExpr) : Same (evalSymExpr ρ (lowE e)) (ev
       · rfl
     | not => exact (low_un .not (.inl rfl) wd (Eq.symm iha)).symm
     | neg => exact (low_un .neg (.inr rfl) wd (Eq.symm iha)).symm
-    | rev16 | rev32 | rev64 | rbit | clz => rfl
+    | rev16 | rev32 | rev64 | rbit | clz | ones => rfl
   | .extr _ _ _ _ => rfl
   | .ite _ _ _ => rfl
   | .load _ _ _ _ _ => rfl

@@ -18,6 +18,10 @@ def regVar (r : X64.Reg) : Nat := 20000 + r.val
 
 def xmmVar (r : X64.XReg) (high : Bool) : Nat := 30000 + 2 * r.val + (if high then 1 else 0)
 
+def junkMax : Nat := 9000
+
+def junkVar (n : Nat) : Nat := 10200 + n
+
 def mwOf : X64.Width → A64.MemWidth
   | .b => .b
   | .w => .h
@@ -46,6 +50,7 @@ structure SymState where
   path : SymCond
   steps : Nat
   ci : List (Nat × Bool × Nat)
+  draws : Nat := 0
 
 def zextE (wd : X64.Width) (e : SymExpr) : SymExpr :=
   match wd with

@@ -205,6 +205,7 @@ inductive MemInstr where
   | toX (wd : Width) (dst : XReg) (src : Opd)
   | ofX (wd : Width) (dst : Opd) (src : XReg)
   | xmovLow (dst src : XReg)
+  | fsLoad (dst : Reg) (disp : BitVec 64)
   deriving DecidableEq, Repr
 
 inductive FlowInstr where

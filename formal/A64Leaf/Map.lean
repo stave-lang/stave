@@ -40,6 +40,7 @@ inductive Place where
   | slotSp (off size : Nat)
   | slotFp (off : Int) (size : Nat)
   | const (val : BitVec 64)
+  | slotAddr (off : Nat)
   deriving DecidableEq, Repr
 
 structure LocHint where
@@ -69,6 +70,7 @@ structure FrameHint where
   total : Nat
   locals : Nat
   below : Nat
+  holes : List (Nat × Nat) := []
   deriving DecidableEq, Repr
 
 structure FnHint where
@@ -92,6 +94,8 @@ structure FnHint where
   traps : List TrapHint
   relocs : List RelocHint
   facts : Bool := false
+  wide : Bool := false
+  keep : List Ir.Bid := []
   deriving DecidableEq, Repr
 
 structure MapFile where

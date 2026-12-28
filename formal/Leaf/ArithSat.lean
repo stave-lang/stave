@@ -145,8 +145,6 @@ theorem sat64_eval {ρ : SymEnv} {x86 s : Bool} {o : Arith.SatOp} {a b e : SymEx
       · rw [h4, decide_eq_true (h1 (by omega))]; rfl
       · rw [h4, decide_eq_false (by have := h2 (by omega); omega)]; rfl
     simp only [ite_true] at h
-    split at h
-    · cases h
     cases o
     · cases h
       refine pick (addOv_x ha hb hx hy) (fun h => by rw [(hin _).1 h]; exact add_x ha hb) ?_
@@ -158,15 +156,10 @@ theorem sat64_eval {ρ : SymEnv} {x86 s : Bool} {o : Arith.SatOp} {a b e : SymEx
       intro h
       have := (hin _).2 h
       exact hedge (x - y) (by omega) (by omega) h |>.trans rfl
-    · cases h
-      have hr := mul_x ha hb
-      refine pickNot (z := x * y) ?_ (fun h => by rw [(hin _).1 h]; exact hr) ?_
-      · have hu := smulh_eval hx hy
-        rw [← Bool.not_not ((Ir.IT.mk true 64).fits (x * y)), ← hu]
-        simp only [evalSymCond, evalSymCmp, evalSymExpr, hr, bne, Bool.not_not]
-        rw [eval_bin, ha, hb]
-        rfl
-      · intro h
+    · have hr := mul_x ha hb
+      have hedge2 : (Ir.IT.mk true 64).fits (x * y) = false → evalSymExpr ρ (Arith.satEdge (Arith.bin .xor .x a b)) =
+          BitVec.ofInt 64 (max (-9223372036854775808) (min 9223372036854775807 (x * y))) := by
+        intro h
         have hz := (hin _).2 h
         rw [asr63]
         have hm : (evalSymExpr ρ (Arith.bin .xor .x a b)).msb = (decide (x < 0) != decide (y < 0)) := by
@@ -191,6 +184,17 @@ theorem sat64_eval {ρ : SymEnv} {x86 s : Bool} {o : Arith.SatOp} {a b e : SymEx
           rcases hz with ⟨h3, _⟩ | ⟨_, h4⟩
           · omega
           · rw [h4]; simp [hx0, hy0]
+      simp only at h
+      split at h
+      · cases h
+        exact pick (mulOv_eval (Or.inr rfl) ha hb hx hy) (fun h => by rw [(hin _).1 h]; exact hr) hedge2
+      · cases h
+        refine pickNot (z := x * y) ?_ (fun h => by rw [(hin _).1 h]; exact hr) hedge2
+        have hu := smulh_eval hx hy
+        rw [← Bool.not_not ((Ir.IT.mk true 64).fits (x * y)), ← hu]
+        simp only [evalSymCond, evalSymCmp, evalSymExpr, hr, bne, Bool.not_not]
+        rw [eval_bin, ha, hb]
+        rfl
 
 theorem satEdge_le {m : Nat} {e : SymExpr} (h : exprMemLe m e) : exprMemLe m (Arith.satEdge e) :=
   ArithMem.bin_le _ _ (ArithMem.bin_le _ _ h (exprMemLe_const _)) (exprMemLe_const _)
@@ -214,11 +218,11 @@ theorem sat64_le {m : Nat} {x86 s : Bool} {o : Arith.SatOp} {a b e : SymExpr} (h
     · exact exprMemLe_ite (ArithMem.mulOv_le _ _ ha hb) (hc _) (hr _)
     · exact exprMemLe_ite (condMemLe_cmp _ _ (hr _) (hc _)) (hr _) (hc _)
   · simp only [ite_true] at h
-    split at h
-    · cases h
-    cases o <;> cases h
-    · exact exprMemLe_ite (condMemLe_addOv _ ha hb) (satEdge_le ha) (hr _)
-    · exact exprMemLe_ite (condMemLe_subOv _ ha hb) (satEdge_le ha) (hr _)
+    cases o <;> simp only at h
+    · cases h; exact exprMemLe_ite (condMemLe_addOv _ ha hb) (satEdge_le ha) (hr _)
+    · cases h; exact exprMemLe_ite (condMemLe_subOv _ ha hb) (satEdge_le ha) (hr _)
+    split at h <;> cases h
+    · exact exprMemLe_ite (ArithMem.mulOv_le _ _ ha hb) (satEdge_le (hr _)) (hr _)
     · exact exprMemLe_ite (condMemLe_cmp _ _ (hr _) (A64Leaf.exprMemLe_bin _ _ (hr _) (hc _))) (hr _) (satEdge_le (hr _))
 
 end ArithSat

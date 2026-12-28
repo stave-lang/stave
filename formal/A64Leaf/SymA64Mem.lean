@@ -22,33 +22,12 @@ theorem span_disjoint_ne {s1 s2 : Span} {x y : BitVec 64}
   unfold Span.disjoint at hdisj
   unfold Span.contains at h1 h2
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hdisj h1 h2
-  omega
-
-theorem layoutOk_codeSpan {L : Layout} {c : Code} (h : L.Ok c) :
-    L.codeSpan = ⟨c.base, c.size⟩ := h.1
-
-theorem layoutOk_code_fits {L : Layout} {c : Code} (h : L.Ok c) :
-    L.codeSpan.fits64 = true := h.2.2.1
-
-theorem layoutOk_frame_fits {L : Layout} {c : Code} (h : L.Ok c) :
-    L.frameSpan.fits64 = true := h.2.2.2.1
-
-theorem layoutOk_code_frame_disj {L : Layout} {c : Code} (h : L.Ok c) :
-    L.codeSpan.disjoint L.frameSpan = true := h.2.2.2.2.2.1
-
-theorem layoutOk_sp_align16 {L : Layout} {c : Code} (h : L.Ok c) :
-    L.entrySp.toNat % 16 = 0 := h.2.2.2.2.2.2.2.2.1
-
-theorem layoutOk_leaf_props {L : Layout} {c : Code} {locals : Nat}
-    (h : L.Ok c) (hfm : L.frameMode = .leafFrame locals) :
-    locals % 16 = 0 ∧
-    locals ≤ 4096 ∧
-    L.frameSpan.size = 16 + locals ∧
-    L.frameSpan.base.toNat + 16 + locals = L.entrySp.toNat ∧
-    16 + locals ≤ L.entrySp.toNat := by
-  have hm := h.2.2.2.2.2.2.2.2.2.2
-  rw [hfm] at hm
-  exact hm
+  rcases hdisj with ((h | h) | h) | h | h
+  · omega
+  · omega
+  · omega
+  · omega
+  · exact Holes.within_not_apart h h1.1.1 (by omega) h2.2.2
 
 theorem localsSpan_sub_frameSpan_ok {L : Layout} {c : Code} {addr : BitVec 64} {n : Nat}
     (hOk : L.Ok c) (h : L.localsSpan.contains addr n = true) :
@@ -58,10 +37,10 @@ theorem localsSpan_sub_frameSpan_ok {L : Layout} {c : Code} {addr : BitVec 64} {
   have hle : L.frameMode.locals ≤ L.frameSpan.size := by
     cases hfm : L.frameMode with
     | frameless => simp [FrameMode.locals]
-    | leafFrame l =>
+    | leafFrame l hls =>
       have hp := layoutOk_leaf_props hOk hfm
       simp [FrameMode.locals, hp.2.2.1]
-  omega
+  exact ⟨by omega, h.2⟩
 
 theorem codeSpan_contains_byte {L : Layout} {c : Code} (hOk : L.Ok c)
     {i : Nat} (hi : i < c.size) :
@@ -74,7 +53,7 @@ theorem codeSpan_contains_byte {L : Layout} {c : Code} (hOk : L.Ok c)
   simp only [decide_eq_true_eq, Bool.and_eq_true] at hcf ⊢
   have hto : (c.base + BitVec.ofNat 64 i).toNat = c.base.toNat + i := by
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  rw [hto]; omega
+  rw [hto]; exact ⟨by omega, by omega, rfl⟩
 
 theorem frame_contains_byte_of_range {L : Layout} {c : Code} {addr : BitVec 64} {n j : Nat}
     (hOk : L.Ok c) (h : L.frameSpan.contains addr n = true) (hj : j < n) :
@@ -84,7 +63,7 @@ theorem frame_contains_byte_of_range {L : Layout} {c : Code} {addr : BitVec 64} 
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h ⊢
   have hto : (addr + BitVec.ofNat 64 j).toNat = addr.toNat + j := by
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  rw [hto]; omega
+  rw [hto]; exact ⟨by omega, by omega, Holes.apart_part h.2.2 (by omega) (by omega)⟩
 
 theorem locals_contains_byte_of_range {L : Layout} {c : Code} {addr : BitVec 64} {n j : Nat}
     (hOk : L.Ok c) (h : L.localsSpan.contains addr n = true) (hj : j < n) :
@@ -94,10 +73,10 @@ theorem locals_contains_byte_of_range {L : Layout} {c : Code} {addr : BitVec 64}
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h ⊢
   have hto : (addr + BitVec.ofNat 64 j).toNat = addr.toNat + j := by
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  rw [hto]; omega
+  rw [hto]; exact ⟨by omega, by omega, Holes.apart_part h.2.2 (by omega) (by omega)⟩
 
-theorem savedFp_not_in_locals {L : Layout} {c : Code} {locals k : Nat}
-    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals) (hk : k < 8) :
+theorem savedFp_not_in_locals {L : Layout} {c : Code} {locals k : Nat} {hls : Holes}
+    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals hls) (hk : k < 8) :
     L.localsSpan.contains (L.savedFpAddr + BitVec.ofNat 64 k) 1 = false := by
   have hp := layoutOk_leaf_props hOk hfm
   have hff := layoutOk_frame_fits hOk
@@ -112,8 +91,8 @@ theorem savedFp_not_in_locals {L : Layout} {c : Code} {locals k : Nat}
   simp only [hto, show ¬(L.frameSpan.base.toNat + locals + k + 1 ≤ L.frameSpan.base.toNat + locals) by omega,
     decide_false, Bool.and_false, Bool.false_and]
 
-theorem savedLr_not_in_locals {L : Layout} {c : Code} {locals k : Nat}
-    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals) (hk : k < 8) :
+theorem savedLr_not_in_locals {L : Layout} {c : Code} {locals k : Nat} {hls : Holes}
+    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals hls) (hk : k < 8) :
     L.localsSpan.contains (L.savedLrAddr + BitVec.ofNat 64 k) 1 = false := by
   have hp := layoutOk_leaf_props hOk hfm
   have hff := layoutOk_frame_fits hOk
@@ -129,8 +108,8 @@ theorem savedLr_not_in_locals {L : Layout} {c : Code} {locals k : Nat}
   simp only [hto, show ¬(L.frameSpan.base.toNat + locals + 8 + k + 1 ≤ L.frameSpan.base.toNat + locals) by omega,
     decide_false, Bool.and_false, Bool.false_and]
 
-theorem savedFp_in_frame {L : Layout} {c : Code} {locals k : Nat}
-    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals) (hk : k < 8) :
+theorem savedFp_in_frame {L : Layout} {c : Code} {locals k : Nat} {hls : Holes}
+    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals hls) (hk : k < 8) :
     L.frameSpan.contains (L.savedFpAddr + BitVec.ofNat 64 k) 1 = true := by
   have hp := layoutOk_leaf_props hOk hfm
   have hff := layoutOk_frame_fits hOk
@@ -144,11 +123,11 @@ theorem savedFp_in_frame {L : Layout} {c : Code} {locals k : Nat}
     omega
   change (decide (L.frameSpan.base.toNat ≤ (L.frameSpan.base + BitVec.ofNat 64 locals + BitVec.ofNat 64 k).toNat) = true ∧
     decide ((L.frameSpan.base + BitVec.ofNat 64 locals + BitVec.ofNat 64 k).toNat + 1 ≤ L.frameSpan.base.toNat + L.frameSpan.size) = true) ∧
-    decide ((L.frameSpan.base + BitVec.ofNat 64 locals + BitVec.ofNat 64 k).toNat + 1 ≤ 2 ^ 64) = true
-  simp only [hto, hp.2.2.1, decide_eq_true_eq]; exact ⟨⟨by omega, by omega⟩, by omega⟩
+    decide ((L.frameSpan.base + BitVec.ofNat 64 locals + BitVec.ofNat 64 k).toNat + 1 ≤ 2 ^ 64) = true ∧ _
+  simp only [hto, hp.2.2.1, decide_eq_true_eq]; exact ⟨⟨by omega, by omega⟩, by omega, layoutOk_above hOk hfm (by omega)⟩
 
-theorem savedLr_in_frame {L : Layout} {c : Code} {locals k : Nat}
-    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals) (hk : k < 8) :
+theorem savedLr_in_frame {L : Layout} {c : Code} {locals k : Nat} {hls : Holes}
+    (hOk : L.Ok c) (hfm : L.frameMode = .leafFrame locals hls) (hk : k < 8) :
     L.frameSpan.contains (L.savedLrAddr + BitVec.ofNat 64 k) 1 = true := by
   have hp := layoutOk_leaf_props hOk hfm
   have hff := layoutOk_frame_fits hOk
@@ -163,8 +142,8 @@ theorem savedLr_in_frame {L : Layout} {c : Code} {locals k : Nat}
     omega
   change (decide (L.frameSpan.base.toNat ≤ (L.frameSpan.base + BitVec.ofNat 64 locals + 8#64 + BitVec.ofNat 64 k).toNat) = true ∧
     decide ((L.frameSpan.base + BitVec.ofNat 64 locals + 8#64 + BitVec.ofNat 64 k).toNat + 1 ≤ L.frameSpan.base.toNat + L.frameSpan.size) = true) ∧
-    decide ((L.frameSpan.base + BitVec.ofNat 64 locals + 8#64 + BitVec.ofNat 64 k).toNat + 1 ≤ 2 ^ 64) = true
-  simp only [hto, hp.2.2.1, decide_eq_true_eq]; exact ⟨⟨by omega, by omega⟩, by omega⟩
+    decide ((L.frameSpan.base + BitVec.ofNat 64 locals + 8#64 + BitVec.ofNat 64 k).toNat + 1 ≤ 2 ^ 64) = true ∧ _
+  simp only [hto, hp.2.2.1, decide_eq_true_eq]; exact ⟨⟨by omega, by omega⟩, by omega, layoutOk_above hOk hfm (by omega)⟩
 
 theorem readU64_eq_of_bytes_eq (base : BitVec 64) (s1 s2 : A64.State)
     (heq : ∀ k : Nat, k < 8 → s1.mem (base + BitVec.ofNat 64 k) = s2.mem (base + BitVec.ofNat 64 k)) :
@@ -413,8 +392,8 @@ theorem classifyAddr_frame_spec {fm : FrameMode} {L : Layout} {c : Code}
     (hsp_var : ρ.vars spVarId = L.entrySp)
     (hfp_var : fm ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
     (hcl : classifyAddr fm spVarId fpVarId addr nbytes = some .frame) :
-    ∃ locals ra,
-      fm = .leafFrame locals ∧
+    ∃ locals hls ra,
+      fm = .leafFrame locals hls ∧
       frameAddrRel fm spVarId fpVarId addr = some ra ∧
       -((16 + locals : Nat) : Int) ≤ ra ∧
       ra + (nbytes : Int) ≤ -16 ∧
@@ -423,15 +402,15 @@ theorem classifyAddr_frame_spec {fm : FrameMode} {L : Layout} {c : Code}
   unfold classifyAddr at hcl
   cases fm with
   | frameless => cases hcl
-  | leafFrame locals =>
-    cases hr : frameAddrRel (.leafFrame locals) spVarId fpVarId addr with
+  | leafFrame locals hls =>
+    cases hr : frameAddrRel (.leafFrame locals hls) spVarId fpVarId addr with
     | none => rw [hr] at hcl; cases hcl
     | some ra =>
       rw [hr] at hcl; dsimp only at hcl
       by_cases hcond : (decide (-((16 + locals : Nat) : Int) ≤ ra) && decide (ra + (nbytes : Int) ≤ -16)) = true
       · rw [ite_eq_left hcond] at hcl
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
-        exact ⟨locals, ra, rfl, rfl, hcond.1, hcond.2, hcont⟩
+        exact ⟨locals, hls, ra, rfl, rfl, hcond.1, hcond.2, hcont⟩
       · rw [ite_eq_right hcond] at hcl; cases hcl
 
 theorem symFrameAddrCheck_not_below_sp {fm : FrameMode} {L : Layout} {c : Code}
@@ -447,11 +426,11 @@ theorem symFrameAddrCheck_not_below_sp {fm : FrameMode} {L : Layout} {c : Code}
   obtain ⟨hs, hab⟩ := symFrameAddrCheck_space hchk
   have hab := hab rfl
   obtain ⟨_, _, hcl⟩ := eval_symFrameSpace_ok hfm hOk hsp_var hfp_var hsp_eq hs
-  obtain ⟨locals, ra, hlf, hra, hlo, hhi, _⟩ := classifyAddr_frame_spec hfm hOk hsp_var hfp_var hcl
+  obtain ⟨locals, hls, ra, hlf, hra, hlo, hhi, _⟩ := classifyAddr_frame_spec hfm hOk hsp_var hfp_var hcl
   subst hlf
   unfold atOrAboveSp at hab
   dsimp only at hab
-  cases hd : frameAddrRel (.leafFrame locals) spVarId fpVarId ss.sp with
+  cases hd : frameAddrRel (.leafFrame locals hls) spVarId fpVarId ss.sp with
   | none => rw [hd] at hab; cases hab
   | some d =>
     rw [hd, hra] at hab
@@ -564,7 +543,8 @@ def MemIrStepOk (L : Layout) (ρ : SymEnv) (irRev : List SymWrite) (irReads : Li
   (∀ (k : Nat) (hk : k < irRev.length) (j : Nat), j < (irRev[irRev.length - 1 - k]).mw.bytes →
     ∃ b : BitVec 8, ρ.memAt k (evalSymExpr ρ (irRev[irRev.length - 1 - k]).addr + BitVec.ofNat 64 j) = some b) ∧
   (∀ r ∈ irReads, ∀ j : Nat, j < r.mw.bytes →
-    ∃ b : BitVec 8, ρ.memAt r.memId (evalSymExpr ρ r.addr + BitVec.ofNat 64 j) = some b)
+    ∃ b : BitVec 8, ρ.memAt r.memId (evalSymExpr ρ r.addr + BitVec.ofNat 64 j) = some b) ∧
+  ρ.vars threadVar = L.thread
 
 theorem symWriteIr_next_eq {ρ : SymEnv} {sWrites aoWrites irRev : List SymWrite}
     {w : SymWrite}
@@ -635,7 +615,7 @@ theorem writeMem_preserves_frameMapped_aux {L : Layout} {a : A64.State}
   have hbyte : ∀ (mem : BitVec 64 → Option (BitVec 8)) (p q : BitVec 64) (b : BitVec 8),
       (mem p).isSome = true → (applyByteAt mem q b p).isSome = true := by
     intro mem p q b hs; unfold applyByteAt; by_cases he : p = q <;> simp [he, hs]
-  intro i hi
+  refine ⟨fun i hi => ?_, by cases mw <;> exact hFM.block⟩
   obtain ⟨b, hb⟩ := hFM i hi
   have hs0 : (a.mem (L.frameSpan.base + BitVec.ofNat 64 i)).isSome = true := by rw [hb]; rfl
   apply Option.isSome_iff_exists.mp
@@ -681,6 +661,8 @@ theorem A64FrameRel.applyWb {L : Layout} {c : Code} {spVarId fpVarId : Nat}
       unfold SymState.writeGprSp; dsimp only; split <;> rfl
     have hmem : (a.writeGprSp r .x (evalSymExpr ρ ve)).mem = a.mem := by
       unfold A64.State.writeGprSp; dsimp only; split <;> rfl
+    have hsys : (a.writeGprSp r .x (evalSymExpr ρ ve)).sysregs = a.sysregs := by
+      unfold A64.State.writeGprSp; dsimp only; split <;> rfl
     have hmid : (s.writeGprSp r .x ve).memId = s.memId := by
       unfold SymState.writeGprSp; dsimp only; split <;> rfl
     have hwr : (s.writeGprSp r .x ve).writes = s.writes := by
@@ -688,15 +670,11 @@ theorem A64FrameRel.applyWb {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     refine ⟨by rw [hpc, hpcS, h.1], hsp, by rw [hnz, hnzS, h.2.2.1], hg,
       by intro addr hn; rw [hmem, hmid]; exact h.2.2.2.2.1 addr hn,
       by intro i hi; rw [hmem]; exact h.2.2.2.2.2.1 i hi,
-      by intro i hi; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi, ?_, ?_⟩
-    · intro addr ra mw signed wd' e hwd hrel hlo hhi hcont hlook
-      rw [hwr] at hlook
-      have hres := h.2.2.2.2.2.2.2.1 addr ra mw signed wd' e hwd hrel hlo hhi hcont hlook
-      dsimp only at hres ⊢
-      rw [readMem_eq_of_bytes_eq _ a mw _ signed wd' (fun _ _ => congrFun hmem _)]
-      exact hres
-    · intro locals hfm
-      have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hfm
+      ⟨by intro i hi; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi, by rw [hsys]; exact h.2.2.2.2.2.2.1.block⟩, ?_, ?_⟩
+    · rw [hwr]
+      exact h.2.2.2.2.2.2.2.1.still hmem
+    · intro locals hls hfm
+      have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hls hfm
       exact ⟨(readU64_eq_of_bytes_eq L.savedFpAddr _ a (fun _ _ => congrFun hmem _)).trans h1,
              (readU64_eq_of_bytes_eq L.savedLrAddr _ a (fun _ _ => congrFun hmem _)).trans h2⟩
 
@@ -714,20 +692,17 @@ theorem A64FrameRel.writeGpr_no_advance {L : Layout} {c : Code} {spVarId fpVarId
   have hnz : (a.writeGpr r wd va).nzcv = a.nzcv := by unfold A64.State.writeGpr; dsimp only; split <;> rfl
   have hnzS : (s.writeGpr r wd ve).flags = s.flags := by unfold SymState.writeGpr; dsimp only; split <;> rfl
   have hmem : (a.writeGpr r wd va).mem = a.mem := by unfold A64.State.writeGpr; dsimp only; split <;> rfl
+  have hsys : (a.writeGpr r wd va).sysregs = a.sysregs := by unfold A64.State.writeGpr; dsimp only; split <;> rfl
   have hmid : (s.writeGpr r wd ve).memId = s.memId := by unfold SymState.writeGpr; dsimp only; split <;> rfl
   have hwr : (s.writeGpr r wd ve).writes = s.writes := by unfold SymState.writeGpr; dsimp only; split <;> rfl
   refine ⟨by rw [hpc, hpcS, h.1], by rw [hsp, hspS, h.2.1], by rw [hnz, hnzS, h.2.2.1], hg,
     by intro addr hn; rw [hmem, hmid]; exact h.2.2.2.2.1 addr hn,
     by intro i hi; rw [hmem]; exact h.2.2.2.2.2.1 i hi,
-    by intro i hi; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi, ?_, ?_⟩
-  · intro addr ra mw signed wd' e hwd hrel hlo hhi hcont hlook
-    rw [hwr] at hlook
-    have hres := h.2.2.2.2.2.2.2.1 addr ra mw signed wd' e hwd hrel hlo hhi hcont hlook
-    dsimp only at hres ⊢
-    rw [readMem_eq_of_bytes_eq _ a mw _ signed wd' (fun _ _ => congrFun hmem _)]
-    exact hres
-  · intro locals hfm
-    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hfm
+    ⟨by intro i hi; rw [hmem]; exact h.2.2.2.2.2.2.1 i hi, by rw [hsys]; exact h.2.2.2.2.2.2.1.block⟩, ?_, ?_⟩
+  · rw [hwr]
+    exact h.2.2.2.2.2.2.2.1.still hmem
+  · intro locals hls hfm
+    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hls hfm
     exact ⟨(readU64_eq_of_bytes_eq L.savedFpAddr _ a (fun _ _ => congrFun hmem _)).trans h1,
            (readU64_eq_of_bytes_eq L.savedLrAddr _ a (fun _ _ => congrFun hmem _)).trans h2⟩
 
@@ -741,10 +716,10 @@ theorem A64FrameRel.write_frame {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     (h : A64FrameRel L c spVarId fpVarId initRegs ρ s a)
     (hOk : L.Ok c)
     (hsp_var : ρ.vars spVarId = L.entrySp)
-    (hfp_var : ∀ locals, L.frameMode = .leafFrame locals → ρ.vars fpVarId = L.savedFpAddr)
-    (mw : A64.MemWidth) (addr val : SymExpr) (ra : Int) (locals : Nat)
-    (hfm : L.frameMode = .leafFrame locals)
-    (hrel : frameAddrRel (.leafFrame locals) spVarId fpVarId addr = some ra)
+    (hfp_var : ∀ locals hls, L.frameMode = .leafFrame locals hls → ρ.vars fpVarId = L.savedFpAddr)
+    (mw : A64.MemWidth) (addr val : SymExpr) (ra : Int) (locals : Nat) {hls : Holes}
+    (hfm : L.frameMode = .leafFrame locals hls)
+    (hrel : frameAddrRel (.leafFrame locals hls) spVarId fpVarId addr = some ra)
     (hlo : -((16 + locals : Nat) : Int) ≤ ra)
     (hhi : ra + (mw.bytes : Int) ≤ -16)
     (hcont : L.localsSpan.contains (evalSymExpr ρ addr) mw.bytes = true) :
@@ -772,11 +747,11 @@ theorem A64FrameRel.write_frame {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     rw [writeMem_mem_eq, writeMem_mem_other a.mem mw _ _ p (fun j hj heq => by
       subst heq; rw [hbyte_loc j hj] at hn; cases hn)]
     exact h.2.2.2.2.1 p hn
-  · exact FrameWritesRel.cons_frame hfm rfl hOk hsp_var (hfp_var locals hfm) rfl (by rw [hfm]; exact hrel) hlo hhi h.2.2.2.2.2.2.2.1
-  · intro locals' hfm'
+  · exact FrameWritesRel.cons_frame hfm rfl hOk hsp_var (hfp_var locals hls hfm) rfl (by rw [hfm]; exact hrel) hlo hhi h.2.2.2.2.2.2.2.1
+  · intro locals' hls' hfm'
     have hloc_eq : locals' = locals := by rw [hfm] at hfm'; cases hfm'; rfl
     subst hloc_eq
-    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals' hfm
+    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals' hls hfm
     have hm_fp : ∀ k : Nat, k < 8 →
         (A64.writeMem a mw (evalSymExpr ρ addr) (evalSymExpr ρ val)).mem (L.savedFpAddr + BitVec.ofNat 64 k) =
           a.mem (L.savedFpAddr + BitVec.ofNat 64 k) := fun k hk => by
@@ -862,11 +837,11 @@ theorem A64FrameRel.write_irMem {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     rw [writeMem_mem_eq, hmem_next]
     exact applyMemWrite_eq_at a.mem (ρ.memAt s.memId) p
       (fun k hk => h.2.2.2.2.1 _ (hnot_loc k hk)) (h.2.2.2.2.1 p hn)
-  · exact FrameWritesRel.cons_irMem (w := w) rfl
+  · exact FrameWritesRel.cons_irMem (w := w) rfl hOk
       (fun p hp => hframe_same p (localsSpan_sub_frameSpan_ok hOk hp))
       h.2.2.2.2.2.2.2.1
-  · intro locals hfm
-    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hfm
+  · intro locals hls hfm
+    have ⟨h1, h2⟩ := h.2.2.2.2.2.2.2.2 locals hls hfm
     have hm_fp : ∀ k : Nat, k < 8 →
         (A64.writeMem a mw (evalSymExpr ρ addr) (evalSymExpr ρ val)).mem (L.savedFpAddr + BitVec.ofNat 64 k) =
           a.mem (L.savedFpAddr + BitVec.ofNat 64 k) := fun k hk =>

@@ -4,6 +4,15 @@ import A64Leaf.Rel
 import A64Leaf.Sym
 import A64Leaf.Check
 import A64Leaf.Sound
+import A64Leaf.Held
+import A64Leaf.Pair
+import A64Leaf.Block
+import A64Leaf.Lane
+import A64Leaf.Leaf
+import A64Leaf.PairSound
+import A64Leaf.PathSound
+import A64Leaf.CloseSound
+import A64Leaf.EntrySound
 import A64Leaf.WholeSound
 import A64Leaf.Forever
 import A64Leaf.Witness
@@ -11,3 +20,4 @@ import A64Leaf.Footprint
 import A64Leaf.EntryExists
 import A64Leaf.WitnessMem
 import A64Leaf.Planted
+import A64Leaf.QuadRun

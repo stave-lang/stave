@@ -50,6 +50,7 @@ structure Case where
     (BitVec.ofNat 64 (0x0123456789abcdef * (2 * i + 65))) ++ (BitVec.ofNat 64 (0x0123456789abcdef * (2 * i + 33)))
   regions : List Region := []
   windows : List (Nat × Nat) := []
+  fs : Nat := 0
 
 def pageOf (a : Nat) : Bool :=
   let p := a / 4096
@@ -79,6 +80,7 @@ def Case.field (c : Case) (tok : String) : Option Case := do
   | [key, val] =>
     if key == "g" || key == "u" then return c
     if key == "f" then return { c with flags := ← parseFlags val }
+    if key == "fs" then return { c with fs := ← parseHexNat val }
     if key == "rip" then return { c with rip := ← parseHexNat val }
     if key == "m" then
       match val.splitOn ":" with
@@ -121,7 +123,8 @@ def Case.state (c : Case) : State :=
     rip := BitVec.ofNat 64 c.rip
     flags := ⟨c.flags[0]?.getD none, c.flags[1]?.getD none, c.flags[2]?.getD none,
       c.flags[3]?.getD none, c.flags[4]?.getD none, c.flags[5]?.getD none⟩
-    mem := c.byte }
+    mem := c.byte
+    fs := BitVec.ofNat 64 c.fs }
 
 def fmtFlag : Option Bool → String
   | some true => "1"
@@ -156,11 +159,18 @@ def fmtFault : FaultKind → String
   | .unmapped _ => "unmapped"
   | .misaligned _ => "misaligned"
 
-def runCase (c : Case) (full : Bool) : String :=
-  match step c.state with
+def fmtOut (c : Case) (full : Bool) : StepOut → String
   | .next s => s!"next rip={fmtHex s.rip.toNat} f={fmtFlags s.flags}{fmtChanges c full s}"
   | .fault k s => s!"fault {fmtFault k}{fmtChanges c full s}"
   | .unmodeled bytes _ => s!"unmodeled {String.join (bytes.map fun b => fmtHexN b.toNat 2)}"
+
+def usesJunk (c : Case) (full : Bool) : Bool :=
+  let with' (v : BitVec 64) : String := fmtOut c full (step { c.state with junk := fun _ => v })
+  with' 0#64 != with' (BitVec.allOnes 64)
+
+def runCase (c : Case) (full : Bool) : String :=
+  if usesJunk c full then fmtOut c full (.unmodeled (fetch c.state.mem c.state.rip maxLen) c.state)
+  else fmtOut c full (step c.state)
 
 def agrees (less more : Option Bool) : Bool :=
   match less with

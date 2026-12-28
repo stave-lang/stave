@@ -61,6 +61,22 @@ def bitwise : SymBin → Bool
 def swapB (op : SymBin) (wd : A64.Width) (a b : SymExpr) : SymExpr :=
   if commutes op && !inOrder a b then .bin op wd b a else .bin op wd a b
 
+def termsOf : SymExpr → List SymExpr × BitVec 64
+  | .bin .add .x a b => ((termsOf a).1 ++ (termsOf b).1, (termsOf a).2 + (termsOf b).2)
+  | .const v => ([], v)
+  | e => ([e], 0#64)
+
+def place (e : SymExpr) : List SymExpr → List SymExpr
+  | [] => [e]
+  | x :: r => if inOrder e x then e :: x :: r else x :: place e r
+
+def joinSum (c : BitVec 64) : List SymExpr → SymExpr
+  | [] => .const c
+  | [e] => if c = 0#64 then e else .bin .add .x e (.const c)
+  | e :: r => .bin .add .x e (joinSum c r)
+
+def sumX (e : SymExpr) : SymExpr := joinSum (termsOf e).2 ((termsOf e).1.foldr place [])
+
 def binX (ci : List (Nat × Bool × Nat)) (op : SymBin) (wd : A64.Width) (a b : SymExpr) : SymExpr :=
   if wd = .w ∧ lowOnly op then swapB op .w (low a) (low b)
   else if wd = .x ∧ bitwise op ∧ isZ32 ci a ∧ isZ32 ci b then swapB op .w (low a) (low b)
@@ -125,7 +141,7 @@ def canonX (ci : List (Nat × Bool × Nat)) : SymExpr → SymExpr
   | .un op wd a => normU ci op wd (canonX ci a)
   | .extr wd a b lsb => .extr wd (canonX ci a) (canonX ci b) lsb
   | .ite c t f => flipX (.ite (settle ci (canonC ci c)) (canonX ci t) (canonX ci f))
-  | .load mid mw s wd a => loadNorm mid mw s wd (canonX ci a)
+  | .load mid mw s wd a => loadNorm mid mw s wd (sumX (canonX ci a))
 
 def canonC (ci : List (Nat × Bool × Nat)) : SymCond → SymCond
   | .tt => .tt
@@ -148,10 +164,16 @@ def plainE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : SymExpr :=
 
 def negC (wd : A64.Width) (c : BitVec 64) : BitVec 64 := A64.State.maskWidth wd (-c)
 
+def addC (wd : A64.Width) (a : SymExpr) (c : BitVec 64) : SymExpr :=
+  match wd, a with
+  | .x, .bin .add .x a (.const d) => .bin .add .x a (.const (d + c))
+  | .x, .bin .add .x (.const d) a => .bin .add .x a (.const (d + c))
+  | wd, a => .bin .add wd a (.const c)
+
 mutual
 
 def plusX : SymExpr → SymExpr
-  | .bin .sub wd a (.const c) => .bin .add wd (plusX a) (.const (negC wd c))
+  | .bin .sub wd a (.const c) => addC wd (plusX a) (negC wd c)
   | .bin op wd a b => .bin op wd (plusX a) (plusX b)
   | .un op wd a => .un op wd (plusX a)
   | .extr wd a b lsb => .extr wd (plusX a) (plusX b) lsb
@@ -179,9 +201,9 @@ end
 def plusE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : SymExpr := simpConst (canonX ci (plusX (plainE ci e)))
 
 def plainWrite (ci : List (Nat × Bool × Nat)) (w : SymWrite) : SymWrite :=
-  { w with addr := plainE ci w.addr, val := Half.lowW w.mw (plainE ci w.val) }
+  { w with addr := sumX (plainE ci w.addr), val := Half.lowW w.mw (plainE ci w.val) }
 
-def plainRead (ci : List (Nat × Bool × Nat)) (r : SymRead) : SymRead := { r with addr := plainE ci r.addr }
+def plainRead (ci : List (Nat × Bool × Nat)) (r : SymRead) : SymRead := { r with addr := sumX (plainE ci r.addr) }
 
 def litsOf : Nat → SymCond → List SymCond
   | 0, c => [c]

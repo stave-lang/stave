@@ -317,7 +317,10 @@ theorem readSymPlace_sound {T : Ir.Types} {L : Layout} {c : Code}
     (_hspDelta : (L.entrySp.toNat : Int) + L.frameMode.bodySpDelta = (a.sp.toNat : Int))
     (_hspExpr : spDeltaWithFp L.frameMode spVarId fpVarId ss.sp = some L.frameMode.bodySpDelta)
     (hread : readSymPlace L.frameMode spVarId fpVarId ss b.place = some a64E)
-    (hns_ok : match b.place with | .slotSp _ sz => isNarrowSigned T b.ty = true → sz < 8 → b.mode = .lowBits | _ => True) :
+    (hns_ok : match b.place with
+      | .slotSp _ sz => isNarrowSigned T b.ty = true → sz < 8 → b.mode = .lowBits
+      | .addr _ total => L.frameMode.totalSize = total
+      | _ => True) :
     CutPlaceOk T L a b ∧ readPlace a b.place = some (evalSymExpr ρ a64E) := by
   unfold readSymPlace at hread
   cases hp : b.place with
@@ -336,6 +339,14 @@ theorem readSymPlace_sound {T : Ir.Types} {L : Layout} {c : Code}
     dsimp only at hread
     simp only [Option.some.injEq] at hread; subst hread
     exact ⟨by unfold CutPlaceOk; rw [hp]; trivial, rfl⟩
+  | addr off total =>
+    rw [hp] at hread hns_ok
+    dsimp only at hread
+    simp only [Option.some.injEq] at hread; subst hread
+    refine ⟨by unfold CutPlaceOk; rw [hp]; exact hns_ok, ?_⟩
+    unfold readPlace
+    dsimp only
+    rw [eval_symAddrOffset, hrel.2.1]
   | slotSp off sz =>
     rw [hp] at hread
     dsimp only at hread
@@ -345,11 +356,11 @@ theorem readSymPlace_sound {T : Ir.Types} {L : Layout} {c : Code}
       rw [hmw] at hread
       cases hfm : L.frameMode with
       | frameless => rw [hfm] at hread; cases hread
-      | leafFrame locals =>
+      | leafFrame locals hls =>
         rw [hfm] at hread _hspExpr
         dsimp only at hread
         let addr := symAddrOffset ss.sp (BitVec.ofNat 64 off)
-        cases hcls : classifyAddr (.leafFrame locals) spVarId fpVarId addr sz with
+        cases hcls : classifyAddr (.leafFrame locals hls) spVarId fpVarId addr sz with
         | none => rw [hcls] at hread; cases hread
         | some sp =>
           cases sp with
@@ -373,10 +384,10 @@ theorem readSymPlace_sound {T : Ir.Types} {L : Layout} {c : Code}
               simp only [addr, symAddrOffset, eval_simpConst, evalSymExpr, evalSymBin, A64.State.maskWidth, hrel.2.1]
             have hcont := classifyAddr_frame_contains hfm hLOk hsp_var (by rw [← hfm]; exact hfp_var) hcls
             rw [haddr_eval] at hcont
-            have hrel_addr : ∃ ra, frameAddrRel (.leafFrame locals) spVarId fpVarId addr = some ra ∧
+            have hrel_addr : ∃ ra, frameAddrRel (.leafFrame locals hls) spVarId fpVarId addr = some ra ∧
                 -((16 + locals : Nat) : Int) ≤ ra ∧ ra + (mw.bytes : Int) ≤ -16 := by
               unfold classifyAddr at hcls
-              cases hra : frameAddrRel (.leafFrame locals) spVarId fpVarId addr with
+              cases hra : frameAddrRel (.leafFrame locals hls) spVarId fpVarId addr with
               | none => rw [hra] at hcls; simp at hcls
               | some ra =>
                 rw [hra] at hcls; dsimp only at hcls
@@ -386,7 +397,7 @@ theorem readSymPlace_sound {T : Ir.Types} {L : Layout} {c : Code}
                   exact ⟨ra, rfl, hbd.1, by omega⟩
                 · cases hcls
             obtain ⟨ra, hra, hlo, hhi⟩ := hrel_addr
-            have hfw := hrel.2.2.2.2.2.2.2.1 addr ra mw false .x a64E (fun _ => rfl)
+            have hfw := hrel.2.2.2.2.2.2.2.1.load hfm rfl hLOk hsp_var hfp' addr ra mw false .x a64E (fun _ => rfl)
               (by rw [hfm]; exact hra)
               (by rw [hfm]; exact hlo) hhi
               (by rw [haddr_eval, hmw_b]; exact hcont)
@@ -411,139 +422,204 @@ def CutSpecOk (T : Ir.Types) (c : Code) (tenv : TrapEnv) (fm : FrameMode) (cs : 
     | .slotSp off sz =>
         match fm with
         | .frameless => False
-        | .leafFrame locals =>
+        | .leafFrame locals hls =>
             (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8) ∧
-            off + sz ≤ locals ∧
+            off + sz ≤ locals ∧ hls.apart 0 off sz = true ∧
             (isNarrowSigned T b.ty = true → sz < 8 → b.mode = .lowBits)
     | .const _ => True
+    | .addr _ total => fm.totalSize = total
+
+theorem slotHolds_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat} {initRegs : Fin 31 → SymExpr}
+    {ρ : SymEnv} {ss : SymState} {a : A64.State} {addr old : SymExpr}
+    (hLOk : L.Ok c) (hsp : ρ.vars spVarId = L.entrySp)
+    (hfp : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
+    (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
+    (h : slotHolds L.frameMode spVarId fpVarId ss.writes addr old = true) :
+    L.frameMode ≠ .frameless ∧ L.localsSpan.contains (evalSymExpr ρ addr) 8 = true ∧
+      a.readU64 (evalSymExpr ρ addr) = some (evalSymExpr ρ old) := by
+  unfold slotHolds at h
+  rw [Bool.and_eq_true] at h
+  obtain ⟨hc, hl⟩ := h
+  replace hc := eq_of_beq hc
+  have hne : L.frameMode ≠ .frameless := by
+    intro hf; rw [hf] at hc; cases hc
+  have hcont := classifyAddr_frame_contains rfl hLOk hsp hfp hc
+  refine ⟨hne, hcont, ?_⟩
+  cases hlk : lookupFrameLoad L.frameMode spVarId fpVarId ss.writes addr .x false .x with
+  | none => rw [hlk] at hl; cases hl
+  | some e =>
+    rw [hlk] at hl
+    have he : evalSymExpr ρ e = evalSymExpr ρ old := by
+      rw [← eval_simpConst ρ e, eq_of_beq hl, eval_simpConst]
+    cases hfm : L.frameMode with
+    | frameless => exact absurd hfm hne
+    | leafFrame n hls =>
+      unfold classifyAddr at hc
+      rw [hfm] at hc
+      cases hra : frameAddrRel (.leafFrame n hls) spVarId fpVarId addr with
+      | none => rw [hra] at hc; cases hc
+      | some ra =>
+        rw [hra] at hc
+        dsimp only at hc
+        split at hc
+        · rename_i hb
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+          have hw := hrel.2.2.2.2.2.2.2.1.load hfm rfl hLOk hsp (hfp hne) addr ra .x false .x e (fun _ => rfl) (by rw [hfm]; exact hra)
+            (by rw [hfm]; exact hb.1) hb.2 hcont hlk
+          rw [← he]
+          exact hw
+        · cases hc
+
+theorem eval_slotAddr {L : Layout} {ρ : SymEnv} {fpVarId : Nat} (off : Nat) (hfp : ρ.vars fpVarId = L.savedFpAddr) :
+    evalSymExpr ρ (slotAddr fpVarId off) = L.savedFpAddr - BitVec.ofNat 64 off := by
+  unfold slotAddr
+  rw [eval_symAddrOffset, BitVec.sub_eq_add_neg, ← hfp]
+  rfl
+
+theorem calleeSavedIdx_mem {r : A64.Reg} (hr : r ∈ calleeSavedNoLr) :
+    ∃ i ∈ calleeSavedIdx, r = BitVec.ofNat 5 i.val := by
+  revert r
+  decide
+
+theorem checkCalleeSavedState_kept {fm : FrameMode} {spVarId fpVarId : Nat} {initRegs : Fin 31 → SymExpr}
+    {ss : SymState} {to : Option (List (Fin 31 × Nat))}
+    (hOk : checkCalleeSavedState fm spVarId fpVarId initRegs ss to = .ok ()) :
+    (∀ i ∈ calleeSavedIdx, regKept fm spVarId fpVarId initRegs ss to i = true) ∧
+      (fm = .frameless → to.isSome = true →
+        simpConst (ss.regs ⟨30, by decide⟩) = simpConst (initRegs ⟨30, by decide⟩)) := by
+  unfold checkCalleeSavedState at hOk
+  cases hf : calleeSavedIdx.find? (fun i => !regKept fm spVarId fpVarId initRegs ss to i) with
+  | some i => rw [hf] at hOk; cases hOk
+  | none =>
+    rw [hf] at hOk
+    refine ⟨fun i hi => ?_, fun h1 h2 => ?_⟩
+    · have := List.find?_eq_none.mp hf i hi
+      simpa using this
+    · dsimp only at hOk
+      split at hOk
+      · cases hOk
+      · rename_i hn
+        cases he : (simpConst (ss.regs ⟨30, by decide⟩) == simpConst (initRegs ⟨30, by decide⟩)) with
+        | true => exact eq_of_beq he
+        | false => exact absurd (by rw [h1, h2, bne, he]; rfl) hn
+
+theorem readReg_idx {a : A64.State} (i : Fin 31) : readReg a (BitVec.ofNat 5 i.val) = a.gprs i := by
+  have hi := i.isLt
+  have htn : (BitVec.ofNat 5 i.val).toNat = i.val := by rw [BitVec.toNat_ofNat]; omega
+  unfold readReg A64.State.readGpr
+  simp only [htn, hi, dite_true]
+  rfl
+
+theorem A64FrameRel.same {L : Layout} {c : Code} {spVarId fpVarId : Nat} {initRegs : Fin 31 → SymExpr}
+    {ρ : SymEnv} {ss : SymState} {a : A64.State} (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
+    {i : Fin 31} {e : SymExpr} (h : (simpConst (ss.regs i) == simpConst e) = true) :
+    a.gprs i = evalSymExpr ρ e := by
+  rw [hrel.2.2.2.1 i, ← eval_simpConst ρ (ss.regs i), eq_of_beq h, eval_simpConst]
+
+theorem calleeSavedIdx_fp {i : Fin 31} (hi : i ∈ calleeSavedIdx) :
+    (BitVec.ofNat 5 i.val == A64.Reg.fp) = (i.val == 29) ∧ (BitVec.ofNat 5 i.val == A64.Reg.lr) = false ∧
+      (BitVec.ofNat 5 i.val).toNat = i.val := by
+  revert i
+  decide
 
 theorem checkCalleeSavedState_ok_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
-    {initRegs : Fin 31 → SymExpr} {ss : SymState} {ρ : SymEnv} {a0 a : A64.State}
-    (hOk : checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ss false = .ok ())
+    {initRegs : Fin 31 → SymExpr} {ss : SymState} {saved : List (Fin 31 × Nat)} {ρ : SymEnv} {a0 a : A64.State}
+    (hLOk : L.Ok c) (hsp : ρ.vars spVarId = L.entrySp)
+    (hOk : checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ss (some saved) = .ok ())
     (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
     (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
     (hregs0 : ∀ i : Fin 31, evalSymExpr ρ (initRegs i) = a0.gprs i) :
-    CalleeSavedOk L a0 a := by
-  have hstep_eq : ∀ (idx : Nat) (hlt : idx < 31),
-      (simpConst (ss.regs ⟨idx, hlt⟩) != simpConst (initRegs ⟨idx, hlt⟩)) = false →
-      readReg a (BitVec.ofNat 5 idx) = readReg a0 (BitVec.ofNat 5 idx) := by
-    intro idx hlt hb
-    have he : simpConst (ss.regs ⟨idx, hlt⟩) = simpConst (initRegs ⟨idx, hlt⟩) := by
-      cases hc : (simpConst (ss.regs ⟨idx, hlt⟩) == simpConst (initRegs ⟨idx, hlt⟩))
-      · exfalso; simp [bne, hc] at hb
-      · exact beq_iff_eq.mp hc
-    have heval : evalSymExpr ρ (ss.regs ⟨idx, hlt⟩) = evalSymExpr ρ (initRegs ⟨idx, hlt⟩) := by
-      rw [← eval_simpConst ρ (ss.regs ⟨idx, hlt⟩), he, eval_simpConst]
-    unfold readReg A64.State.readGpr
-    have htn : (BitVec.ofNat 5 idx).toNat = idx := by rw [BitVec.toNat_ofNat]; omega
-    simp only [htn, hlt, dite_true]
-    rw [hrel.2.2.2.1 ⟨idx, hlt⟩, heval, hregs0 ⟨idx, hlt⟩]
-  have hstep_fp :
-      (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (.var fpVarId)) = false →
-      readReg a A64.Reg.fp = ρ.vars fpVarId := by
-    intro hb
-    have he : simpConst (ss.regs ⟨29, by decide⟩) = simpConst (.var fpVarId) := by
-      simpa [bne] using hb
-    have heval : evalSymExpr ρ (ss.regs ⟨29, by decide⟩) = ρ.vars fpVarId := by
-      rw [← eval_simpConst ρ (ss.regs ⟨29, by decide⟩), he, eval_simpConst]; rfl
-    unfold readReg A64.State.readGpr
-    simp only [show A64.Reg.fp.toNat = 29 from by decide,
-      show (29 : Nat) < 31 from by decide, dite_true]
-    rw [hrel.2.2.2.1 ⟨29, by decide⟩, heval]; rfl
-  unfold checkCalleeSavedState at hOk
-  simp only [Bool.not_false, ite_true,
-    calleeSavedNoLr, List.map, List.forIn_cons, List.forIn_nil,
-    Bind.bind, Except.bind, Pure.pure, Except.pure,
-    show (BitVec.ofNat 5 19).toNat = 19 from by decide,
-    show (BitVec.ofNat 5 20).toNat = 20 from by decide,
-    show (BitVec.ofNat 5 21).toNat = 21 from by decide,
-    show (BitVec.ofNat 5 22).toNat = 22 from by decide,
-    show (BitVec.ofNat 5 23).toNat = 23 from by decide,
-    show (BitVec.ofNat 5 24).toNat = 24 from by decide,
-    show (BitVec.ofNat 5 25).toNat = 25 from by decide,
-    show (BitVec.ofNat 5 26).toNat = 26 from by decide,
-    show (BitVec.ofNat 5 27).toNat = 27 from by decide,
-    show (BitVec.ofNat 5 28).toNat = 28 from by decide,
-    show (BitVec.ofNat 5 29).toNat = 29 from by decide,
-    show (19 : Nat) < 31 from by decide,
-    show (20 : Nat) < 31 from by decide,
-    show (21 : Nat) < 31 from by decide,
-    show (22 : Nat) < 31 from by decide,
-    show (23 : Nat) < 31 from by decide,
-    show (24 : Nat) < 31 from by decide,
-    show (25 : Nat) < 31 from by decide,
-    show (26 : Nat) < 31 from by decide,
-    show (27 : Nat) < 31 from by decide,
-    show (28 : Nat) < 31 from by decide,
-    show (29 : Nat) < 31 from by decide,
-    show (BitVec.ofNat 5 19 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 20 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 21 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 22 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 23 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 24 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 25 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 26 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 27 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 28 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 29 == A64.Reg.fp) = true from by decide,
-    dite_true, ite_true] at hOk
-  cases h19 : (simpConst (ss.regs ⟨19, by decide⟩) != simpConst (initRegs ⟨19, by decide⟩)) <;> rw [h19] at hOk <;> try cases hOk
-  cases h20 : (simpConst (ss.regs ⟨20, by decide⟩) != simpConst (initRegs ⟨20, by decide⟩)) <;> rw [h20] at hOk <;> try cases hOk
-  cases h21 : (simpConst (ss.regs ⟨21, by decide⟩) != simpConst (initRegs ⟨21, by decide⟩)) <;> rw [h21] at hOk <;> try cases hOk
-  cases h22 : (simpConst (ss.regs ⟨22, by decide⟩) != simpConst (initRegs ⟨22, by decide⟩)) <;> rw [h22] at hOk <;> try cases hOk
-  cases h23 : (simpConst (ss.regs ⟨23, by decide⟩) != simpConst (initRegs ⟨23, by decide⟩)) <;> rw [h23] at hOk <;> try cases hOk
-  cases h24 : (simpConst (ss.regs ⟨24, by decide⟩) != simpConst (initRegs ⟨24, by decide⟩)) <;> rw [h24] at hOk <;> try cases hOk
-  cases h25 : (simpConst (ss.regs ⟨25, by decide⟩) != simpConst (initRegs ⟨25, by decide⟩)) <;> rw [h25] at hOk <;> try cases hOk
-  cases h26 : (simpConst (ss.regs ⟨26, by decide⟩) != simpConst (initRegs ⟨26, by decide⟩)) <;> rw [h26] at hOk <;> try cases hOk
-  cases h27 : (simpConst (ss.regs ⟨27, by decide⟩) != simpConst (initRegs ⟨27, by decide⟩)) <;> rw [h27] at hOk <;> try cases hOk
-  cases h28 : (simpConst (ss.regs ⟨28, by decide⟩) != simpConst (initRegs ⟨28, by decide⟩)) <;> rw [h28] at hOk <;> try cases hOk
-  cases hfm : L.frameMode with
-  | frameless =>
-    rw [hfm] at hOk
-    cases h29 : (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (initRegs ⟨29, by decide⟩)) <;> rw [h29] at hOk <;> try cases hOk
-    cases h30 : (simpConst (ss.regs ⟨30, by decide⟩) != simpConst (initRegs ⟨30, by decide⟩)) <;> rw [h30] at hOk <;> try cases hOk
-    intro r hr
-    simp only [hfm, calleeSavedRegs, calleeSavedNoLr, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr ⊢
-    rcases hr with ⟨n, hn, rfl⟩ | rfl
-    · rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-      · exact hstep_eq 19 (by decide) h19
-      · exact hstep_eq 20 (by decide) h20
-      · exact hstep_eq 21 (by decide) h21
-      · exact hstep_eq 22 (by decide) h22
-      · exact hstep_eq 23 (by decide) h23
-      · exact hstep_eq 24 (by decide) h24
-      · exact hstep_eq 25 (by decide) h25
-      · exact hstep_eq 26 (by decide) h26
-      · exact hstep_eq 27 (by decide) h27
-      · exact hstep_eq 28 (by decide) h28
-      · exact hstep_eq 29 (by decide) h29
-    · exact hstep_eq 30 (by decide) h30
-  | leafFrame locals =>
-    rw [hfm] at hOk
-    cases h29 : (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (.var fpVarId)) <;> rw [h29] at hOk <;> try cases hOk
-    have ⟨hreadFp, hreadLr⟩ := hrel.2.2.2.2.2.2.2.2 locals hfm
-    rw [hregs0 ⟨29, by decide⟩] at hreadFp
-    rw [hregs0 ⟨30, by decide⟩] at hreadLr
-    have hfpv := hfp_var (by rw [hfm]; intro hc; cases hc)
-    intro r hr
-    simp only [hfm, calleeSavedRegs, calleeSavedNoLr, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr ⊢
-    rcases hr with ⟨n, hn, rfl⟩ | rfl
-    · rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-      · exact hstep_eq 19 (by decide) h19
-      · exact hstep_eq 20 (by decide) h20
-      · exact hstep_eq 21 (by decide) h21
-      · exact hstep_eq 22 (by decide) h22
-      · exact hstep_eq 23 (by decide) h23
-      · exact hstep_eq 24 (by decide) h24
-      · exact hstep_eq 25 (by decide) h25
-      · exact hstep_eq 26 (by decide) h26
-      · exact hstep_eq 27 (by decide) h27
-      · exact hstep_eq 28 (by decide) h28
-      · change a.readU64 L.savedFpAddr = some (readReg a0 A64.Reg.fp) ∧ readReg a A64.Reg.fp = L.savedFpAddr
-        exact ⟨hreadFp, (hstep_fp h29).trans hfpv⟩
-    · change a.readU64 L.savedLrAddr = some (readReg a0 A64.Reg.lr)
-      exact hreadLr
+    CalleeSavedOk L saved a0 a := by
+  obtain ⟨hk, hlr⟩ := checkCalleeSavedState_kept hOk
+  intro r hr
+  rcases List.mem_append.mp hr with hr | hr
+  · obtain ⟨i, hi, rfl⟩ := calleeSavedIdx_mem hr
+    obtain ⟨hfp1, hlr1, htn⟩ := calleeSavedIdx_fp hi
+    have h := hk i hi
+    unfold regKept at h
+    rw [hfp1, hlr1, htn, readReg_idx, readReg_idx]
+    cases h29 : (i.val == 29) with
+    | true =>
+      have hi29 : i = ⟨29, by decide⟩ := Fin.ext (eq_of_beq h29)
+      subst hi29
+      cases hfm : L.frameMode with
+      | frameless =>
+        rw [hfm] at h
+        exact (hrel.same h).trans (hregs0 _)
+      | leafFrame n hls =>
+        rw [hfm] at h
+        obtain ⟨h1, _⟩ := hrel.2.2.2.2.2.2.2.2 n hls hfm
+        rw [hregs0] at h1
+        exact ⟨h1, (hrel.same h).trans (hfp_var (by rw [hfm]; exact fun hc => nomatch hc))⟩
+    | false =>
+      rw [h29] at h
+      simp only [Bool.false_eq_true, ite_false] at h
+      cases hs : slotOf saved i.val with
+      | none =>
+        rw [hs] at h
+        have he := (hrel.same h).trans (hregs0 _)
+        cases hfm : L.frameMode with
+        | frameless => exact he
+        | leafFrame n hls => exact he
+      | some off =>
+        rw [hs] at h
+        obtain ⟨hne, _, hm⟩ := slotHolds_sound hLOk hsp hfp_var hrel h
+        rw [eval_slotAddr off (hfp_var hne), hregs0] at hm
+        cases hfm : L.frameMode with
+        | frameless => exact absurd hfm hne
+        | leafFrame n hls => exact hm
+  · obtain rfl := List.mem_singleton.mp hr
+    cases hfm : L.frameMode with
+    | frameless =>
+      have := hrel.same (i := ⟨30, by decide⟩) (beq_iff_eq.mpr (hlr hfm rfl))
+      exact (this.trans (hregs0 _))
+    | leafFrame n hls =>
+      obtain ⟨_, h1⟩ := hrel.2.2.2.2.2.2.2.2 n hls hfm
+      rw [hregs0] at h1
+      exact h1
+
+theorem checkCalleeSavedState_trap_sound {L : Layout} {c : Code} {spVarId fpVarId : Nat}
+    {initRegs : Fin 31 → SymExpr} {ss : SymState} {ρ : SymEnv} {a0 a : A64.State}
+    (hLOk : L.Ok c) (hsp : ρ.vars spVarId = L.entrySp)
+    (hOk : checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ss none = .ok ())
+    (hrel : A64FrameRel L c spVarId fpVarId initRegs ρ ss a)
+    (hfp_var : L.frameMode ≠ .frameless → ρ.vars fpVarId = L.savedFpAddr)
+    (hregs0 : ∀ i : Fin 31, evalSymExpr ρ (initRegs i) = a0.gprs i) :
+    CalleeSavedTrapOk L a0 a := by
+  obtain ⟨hk, _⟩ := checkCalleeSavedState_kept hOk
+  intro r hr
+  obtain ⟨i, hi, rfl⟩ := calleeSavedIdx_mem hr
+  obtain ⟨hfp1, _, _⟩ := calleeSavedIdx_fp hi
+  have h := hk i hi
+  unfold regKept at h
+  rw [hfp1, readReg_idx, readReg_idx]
+  cases h29 : (i.val == 29) with
+  | true =>
+    have hi29 : i = ⟨29, by decide⟩ := Fin.ext (eq_of_beq h29)
+    subst hi29
+    cases hfm : L.frameMode with
+    | frameless =>
+      rw [hfm] at h
+      exact (hrel.same h).trans (hregs0 _)
+    | leafFrame n hls =>
+      rw [hfm] at h
+      obtain ⟨h1, _⟩ := hrel.2.2.2.2.2.2.2.2 n hls hfm
+      rw [hregs0] at h1
+      exact ⟨h1, (hrel.same h).trans (hfp_var (by rw [hfm]; exact fun hc => nomatch hc))⟩
+  | false =>
+    rw [h29] at h
+    simp only [Bool.false_eq_true, ite_false, Bool.or_eq_true] at h
+    rcases h with h | h
+    · have he := (hrel.same h).trans (hregs0 _)
+      cases hfm : L.frameMode with
+      | frameless => exact he
+      | leafFrame n hls => exact .inl he
+    · obtain ⟨w, _, hw⟩ := List.any_eq_true.mp h
+      obtain ⟨hne, hin, hm⟩ := slotHolds_sound hLOk hsp hfp_var hrel hw
+      rw [hregs0] at hm
+      cases hfm : L.frameMode with
+      | frameless => exact absurd hfm hne
+      | leafFrame n hls => exact .inr ⟨_, hin, hm⟩
 
 theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv : TrapEnv}
     {f : Ir.FnId} {spVarId fpVarId : Nat}
@@ -611,11 +687,11 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
       · exact eq_of_beq hb
     subst hdeq
     rw [ite_eq_right hdn] at hOk
-    cases hcs_r : checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ao.state false with
+    cases hcs_r : checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ao.state (some cs'.saved) with
     | error e => rw [hcs_r] at hOk; cases hOk
     | ok _ =>
       rw [hcs_r] at hOk; dsimp only at hOk
-      have hcsOk' := checkCalleeSavedState_ok_sound hcs_r hrel hfp_var hregs0
+      have hcsOk' := checkCalleeSavedState_ok_sound hLOk hsp_var hcs_r hrel hfp_var hregs0
       have hsp_eval : a'.sp = L.entrySp + BitVec.ofInt 64 cs'.spDelta := by
         rw [hrel.2.1, isConstSpDelta_eval_eq hspd, hsp_var]
       have hsp_int : (L.entrySp.toNat : Int) + cs'.spDelta = (a'.sp.toNat : Int) := by
@@ -626,7 +702,7 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
           simp only [FrameMode.bodySpDelta, FrameMode.totalSize, show (-(0 : Nat) : Int) = 0 from rfl,
             show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.add_zero]
           omega
-        | leafFrame locals =>
+        | leafFrame locals hls =>
           rw [hfm] at hm
           have h16 := hm.2.2.2.2
           have hle4096 := hm.2.1
@@ -642,7 +718,7 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
         have hm := hLOk.2.2.2.2.2.2.2.2.2.2
         cases hfm : L.frameMode with
         | frameless => simp [FrameMode.bodySpDelta, FrameMode.totalSize]
-        | leafFrame locals =>
+        | leafFrame locals hls =>
           rw [hfm] at hm
           have hloc16 := hm.1
           simp only [FrameMode.bodySpDelta, FrameMode.totalSize]
@@ -651,7 +727,7 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
         rw [← hcsOk.1]
         cases hfm : L.frameMode with
         | frameless => unfold spDeltaWithFp; exact hspd
-        | leafFrame locals =>
+        | leafFrame locals hls =>
           unfold spDeltaWithFp
           unfold isConstSpDelta at hspd
           unfold frameAddrRel
@@ -684,6 +760,7 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
             | _, _ => Except.error (Refusal.badLocHint blk b.vid "missing binding at cut")) = Except.ok PUnit.unit →
           (∀ b ∈ bs, match b.place with
             | .slotSp _ sz => isNarrowSigned M.tab.types b.ty = true → sz < 8 → b.mode = .lowBits
+            | .addr _ total => L.frameMode.totalSize = total
             | _ => True) →
           ∀ b ∈ bs,
             CutPlaceOk M.tab.types L a' b ∧
@@ -756,17 +833,19 @@ theorem checkMatchPair_cut_sound {M : Ir.Module} {L : Layout} {c : Code} {tenv :
         | ok u => cases u; rfl
       have hns_all : ∀ b ∈ cs'.bindings, match b.place with
           | .slotSp _ sz => isNarrowSigned M.tab.types b.ty = true → sz < 8 → b.mode = .lowBits
+          | .addr _ total => L.frameMode.totalSize = total
           | _ => True := by
         intro b hb
         have hbp := hcsOk.2.2.2.2 b hb
         cases hpl : b.place with
         | reg _ => trivial
         | const _ => trivial
+        | addr off total => rw [hpl] at hbp; exact hbp
         | slotSp off sz =>
           rw [hpl] at hbp
           cases hfm : L.frameMode with
           | frameless => rw [hfm] at hbp; exact False.elim hbp
-          | leafFrame _ => rw [hfm] at hbp; exact hbp.2.2
+          | leafFrame _ _ => rw [hfm] at hbp; exact hbp.2.2.2
       have hpc_cs : a'.pc = cs'.pc := hrel.1.trans haoPc
       refine ⟨hsteps, hwr, hrd, hblk_eq, hno_b0,
         rfl, hblk_eq.symm, rfl, rfl, rfl, hpc_cs, hsp_int, hsp_align, hLOk,
@@ -843,6 +922,8 @@ theorem A64SymTrace.cut_spec {c : Code} {tenv : TrapEnv} {fm : FrameMode}
     cases hend
     exact ⟨List.mem_of_find?_eq_some hfind, (eq_of_beq (by simpa using List.find?_some hfind)).symm⟩
   | next _ _ _ _ _ ih => exact ih hend
+  | ones _ _ ih => exact ih hend
+  | quad _ _ ih => exact ih hend
   | jump _ _ _ _ _ ih => exact ih hend
   | branchTrue _ _ _ _ _ ih => exact ih hend
   | branchFalse _ _ _ _ _ ih => exact ih hend
@@ -860,6 +941,8 @@ theorem A64SymTrace.stub_spec {c : Code} {tenv : TrapEnv} {fm : FrameMode}
     cases hend
     exact ⟨hdec, rfl⟩
   | next _ _ _ _ _ ih => exact ih hend
+  | ones _ _ ih => exact ih hend
+  | quad _ _ ih => exact ih hend
   | jump _ _ _ _ _ ih => exact ih hend
   | branchTrue _ _ _ _ _ ih => exact ih hend
   | branchFalse _ _ _ _ _ ih => exact ih hend
@@ -872,7 +955,7 @@ private theorem frameAddrRel_congr_vars {fm : FrameMode} {spVarId fpVarId : Nat}
   unfold frameAddrRel at h
   cases fm with
   | frameless => cases h
-  | leafFrame _ =>
+  | leafFrame _ _ =>
     cases hs : simpConst e with
     | var id => rw [hs] at h; dsimp only [evalSymExpr]; rw [hv]
     | bin op wd lhs rhs =>
@@ -882,16 +965,16 @@ private theorem frameAddrRel_congr_vars {fm : FrameMode} {spVarId fpVarId : Nat}
       · simp [evalSymExpr, hv]
     | _ => rw [hs] at h; cases h
 
-private theorem lookupFrameLoad_go_congr_mem0 {fm : FrameMode} {spVarId fpVarId : Nat}
+private theorem wholeLoad_go_congr_mem0 {fm : FrameMode} {spVarId fpVarId : Nat}
     {ρ1 ρ2 : SymEnv} {mw : A64.MemWidth} {signed : Bool} {wd : A64.Width} {ra : Int}
     {ve : SymExpr} (hv : ρ1.vars = ρ2.vars) (hm : ρ1.memAt 0 = ρ2.memAt 0) :
     ∀ (ws : List SymWrite),
       (∀ w ∈ ws, w.space = .frame ∧ exprMemLe 0 w.addr ∧ exprMemLe 0 w.val) →
-      lookupFrameLoad.go fm spVarId fpVarId mw signed wd ra ws = some ve →
+      wholeLoad.go fm spVarId fpVarId mw signed wd ra ws = some ve →
       evalSymExpr ρ1 ve = evalSymExpr ρ2 ve
-  | [], _, hlu => by simp [lookupFrameLoad.go] at hlu
+  | [], _, hlu => by simp [wholeLoad.go] at hlu
   | w :: ws, hws, hlu => by
-    unfold lookupFrameLoad.go at hlu
+    unfold wholeLoad.go at hlu
     have hw0 := hws w List.mem_cons_self
     have hws' : ∀ x ∈ ws, x.space = .frame ∧ exprMemLe 0 x.addr ∧ exprMemLe 0 x.val :=
       fun x hx => hws x (List.mem_cons_of_mem _ hx)
@@ -907,8 +990,15 @@ private theorem lookupFrameLoad_go_congr_mem0 {fm : FrameMode} {spVarId fpVarId 
           subst this; exact hm
         exact evalSymExpr_congr_memLe hv hm_le (exprMemLe_simpConst (exprMemLe_un _ _ hw0.2.2))
       · split at hlu
-        · exact lookupFrameLoad_go_congr_mem0 hv hm ws hws' hlu
+        · exact wholeLoad_go_congr_mem0 hv hm ws hws' hlu
         · cases hlu
+
+theorem partE_memLe {n : Nat} (d : Nat) (mw : A64.MemWidth) {v : SymExpr} (h : exprMemLe n v) : exprMemLe n (partE d mw v) := by
+  unfold partE
+  refine exprMemLe_simpConst (exprMemLe_un _ _ ?_)
+  split
+  · exact h
+  · exact exprMemLe_bin _ _ h (exprMemLe_const _)
 
 theorem A64FrameRel_change_env {L : Layout} {c : Code} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {ρ ρ' : SymEnv} {s : SymState} {a : A64.State}
@@ -938,15 +1028,19 @@ theorem A64FrameRel_change_env {L : Layout} {c : Code} {spVarId fpVarId : Nat}
   · rw [hrel.2.2.1, hfl_eq]
   · intro i; rw [hrel.2.2.2.1 i, he _ (hregs_le i)]
   · intro addr hna; rw [hrel.2.2.2.2.1 addr hna, hmid, hm]
-  · intro addr rel mw signed wd ve hfv hra hlo hhi hcont hlu
-    have haddr_eq := frameAddrRel_congr_vars hv hra
-    have hfw := hrel.2.2.2.2.2.2.2.1 addr rel mw signed wd ve hfv hra hlo hhi (by rwa [← haddr_eq]) hlu
-    unfold lookupFrameLoad at hlu
-    rw [hra] at hlu
-    rw [haddr_eq, lookupFrameLoad_go_congr_mem0 hv hm s.writes hwr_frame hlu]
-    exact hfw
-  · intro locals hfm
-    have ⟨hf0, hl0⟩ := hrel.2.2.2.2.2.2.2.2 locals hfm
+  · refine ⟨?_, fun mw ra e h1 h2 h => ?_⟩
+    · intro addr rel mw signed wd ve hfv hra hlo hhi hcont hlu
+      have haddr_eq := frameAddrRel_congr_vars hv hra
+      have hfw := hrel.2.2.2.2.2.2.2.1.1 addr rel mw signed wd ve hfv hra hlo hhi (by rwa [← haddr_eq]) hlu
+      unfold wholeLoad at hlu
+      rw [hra] at hlu
+      rw [haddr_eq, wholeLoad_go_congr_mem0 hv hm s.writes hwr_frame hlu]
+      exact hfw
+    · rw [he e (loadParts_all (P := exprMemLe 0) (fun k x y hx hy => exprMemLe_simpConst (exprMemLe_bin _ _ hx (exprMemLe_bin _ _ hy (exprMemLe_const _))))
+        (fun w hw d mw => partE_memLe d mw (hwr_frame w hw).2.2) h)]
+      exact hrel.2.2.2.2.2.2.2.1.2 mw ra e h1 h2 h
+  · intro locals hls hfm
+    have ⟨hf0, hl0⟩ := hrel.2.2.2.2.2.2.2.2 locals hls hfm
     rw [he _ (hinit_le ⟨29, by decide⟩), he _ (hinit_le ⟨30, by decide⟩)]
     exact ⟨hf0, hl0⟩
 
@@ -1083,6 +1177,40 @@ private theorem symStepA64_allowed_memLe0 {fm : FrameMode} {spVarId fpVarId : Na
                   rw [← h1]; exact exprMemLe_simpConst (exprMemLe_bin _ _ (readGprSp_memLe0 hm.2.2.1 hm.2.2.2.1 base .x) (exprMemLe_const _))
                 | _ => simp [isAllowedPrologueSetup] at hallow
               · exact hm.2.2.2.2.2 x hx'
+    | stp wd rt1 rt2 addr =>
+      cases addr with
+      | off base imm7 =>
+        dsimp only [symEvalPairAddr, wbHasAlias, symApplyWb] at hst
+        simp only [Bool.or_self, Bool.false_eq_true, ite_false] at hst
+        split at hst
+        · rename_i sp1 sp2 h1 h2
+          by_cases hne : (sp1 != sp2) = true
+          · rw [ite_eq_left hne] at hst; cases hst
+          · rw [ite_eq_right hne] at hst
+            simp only [Except.ok.injEq, SymA64Step.next.injEq] at hst
+            subst hst
+            cases sp1 with
+            | irMem =>
+              exfalso
+              simp only [SymState.advance] at hmid_eq
+              omega
+            | frame =>
+              cases sp2 with
+              | irMem => exact absurd rfl hne
+              | frame =>
+                have haddr : exprMemLe 0 (symAddrOffset (ss.readGprSp base .x)
+                    (imm7.signExtend 64 <<< (match wd with | .w => 2 | .x => 3))) :=
+                  symAddrOffset_memLe _ (readGprSp_memLe0 hm.2.2.1 hm.2.2.2.1 base .x)
+                refine ⟨hmid', hpath', hsp', hm.2.2.2.1, hm.2.2.2.2.1, ?_⟩
+                intro x hx
+                rcases List.mem_cons.mp hx with rfl | hx
+                · exact ⟨rfl, symAddrOffset_memLe _ haddr, readGpr_memLe0 hm.2.2.2.1 rt2 wd⟩
+                rcases List.mem_cons.mp hx with rfl | hx
+                · exact ⟨rfl, haddr, readGpr_memLe0 hm.2.2.2.1 rt1 wd⟩
+                · exact hm.2.2.2.2.2 x hx
+        · cases hst
+        · cases hst
+      | _ => simp [isAllowedPrologueSetup] at hallow
     | logicReg op wd rd rn rm sh imm6 =>
       by_cases h_orr : op = .orr ∧ rn = 31#5 ∧ sh = .lsl ∧ imm6 = 0#6
       · obtain ⟨rfl, rfl, rfl, rfl⟩ := h_orr
@@ -1225,6 +1353,7 @@ def cutInitStep (T : Ir.Types) (acc : CutInitAcc) (bind : CutBinding) : CutInitA
       if h : r.toNat < 31 then (baseReg ⟨r.toNat, h⟩, some (20000 + r.toNat))
       else (.var acc.nextVar, some acc.nextVar)
     | .const v => (.const v, none)
+    | .addr off total => (slotExpr spVarId off total, none)
     | .slotSp _ _ => (.var acc.nextVar, some acc.nextVar)
   let (nn', ci') := match vidOpt, bind.mode, T.key bind.ty with
     | some nid, .canon, .int false bw =>
@@ -1233,8 +1362,8 @@ def cutInitStep (T : Ir.Types) (acc : CutInitAcc) (bind : CutBinding) : CutInitA
     | some nid, .canon, .int true bw =>
       if bw.bits < 64 then (acc.nonNegVars, (nid, true, bw.bits) :: acc.canonInts)
       else (acc.nonNegVars, acc.canonInts)
-    | some nid, .canon, .bool => (nid :: acc.nonNegVars, acc.canonInts)
-    | some nid, .canon, .char => (nid :: acc.nonNegVars, acc.canonInts)
+    | some nid, .canon, .bool => (nid :: acc.nonNegVars, (nid, false, 1) :: acc.canonInts)
+    | some nid, .canon, .char => (nid :: acc.nonNegVars, (nid, false, 32) :: acc.canonInts)
     | _, _, _ => (acc.nonNegVars, acc.canonInts)
   let canonVe : SymExpr := match bind.mode, T.key bind.ty with
     | .lowBits, .int true bw => if bw.bits < 64 then .un (.sext bw.bits) .x ve else ve
@@ -1309,6 +1438,28 @@ private theorem canonInt_of_valRep {T : Ir.Types} {ty : Ir.Ty} {v : Ir.Val} {w :
     have h1 := valRep_int_sext_eq T ty bw z w hk hlt (by unfold ValRep; rw [hk]; exact ⟨hfit, hweq⟩)
     rw [h1, hweq]
 
+private theorem canonBool_of_valRep {T : Ir.Types} {ty : Ir.Ty} {v : Ir.Val} {w : BitVec 64}
+    (hk : T.key ty = .bool) (hv : ValRep T ty v w) : zextBv 1 w = w := by
+  unfold ValRep at hv; rw [hk] at hv
+  cases v <;> try exact False.elim hv
+  rename_i b
+  dsimp only at hv
+  rw [hv]
+  cases b <;> decide
+
+private theorem canonChar_of_valRep {T : Ir.Types} {ty : Ir.Ty} {v : Ir.Val} {w : BitVec 64}
+    (hk : T.key ty = .char) (hv : ValRep T ty v w) : zextBv 32 w = w := by
+  unfold ValRep at hv; rw [hk] at hv
+  cases v <;> try exact False.elim hv
+  rename_i z
+  obtain ⟨h0, h1, hw⟩ := hv
+  apply BitVec.eq_of_toNat_eq
+  have hn : w.toNat < 2 ^ 32 := by
+    rw [hw, BitVec.toNat_ofInt]
+    omega
+  simp only [zextBv, show ¬(32 ≥ 64) by omega, ite_false, BitVec.toNat_setWidth]
+  omega
+
 def exprVarsLt (bound : Nat) : SymExpr → Prop
   | .const _ => True
   | .var id => id < bound
@@ -1356,6 +1507,8 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
     (hvar_lt : ∀ p ∈ acc0.irEnv, exprVarsLt acc0.nextVar p.2.2)
     (hreg_eq : ∀ (i : Fin 31), i.val < 29 → vars0 (20000 + i.val) = a.gprs i)
     (hregs29 : ∀ b ∈ bs, ∀ r, b.place = .reg r → r.toNat < 29)
+    (hsp_eq : ∀ b ∈ bs, ∀ off total, b.place = .addr off total →
+      vars0 spVarId + (BitVec.ofNat 64 off - BitVec.ofNat 64 total) = a.sp + BitVec.ofNat 64 off)
     (hbinds : ∀ b ∈ bs,
       CutPlaceOk T L a b ∧
       ∃ (v : Ir.Val) (w : BitVec 64),
@@ -1373,10 +1526,12 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
       IrEnvFindRel T ⟨varsF, fun _ => a.mem, L.entrySp⟩ irEnv accF.irEnv ∧
       IrEnvMemLe 0 accF.irEnv ∧
       NonNegVarsOk ⟨varsF, fun _ => a.mem, L.entrySp⟩ accF.nonNegVars ∧
-      CanonIntsOk ⟨varsF, fun _ => a.mem, L.entrySp⟩ accF.canonInts := by
+      CanonIntsOk ⟨varsF, fun _ => a.mem, L.entrySp⟩ accF.canonInts ∧
+      ∀ (k : Nat) (b : CutBinding), bs[k]? = some b → ∀ off sz, b.place = .slotSp off sz →
+        readPlace a b.place = some (varsF (acc0.nextVar + k)) := by
   induction bs generalizing acc0 vars0 with
   | nil =>
-    exact ⟨vars0, fun _ _ => rfl, fun _ _ => rfl, hacc_env, hacc_le, hacc_nn, hacc_ci⟩
+    exact ⟨vars0, fun _ _ => rfl, fun _ _ => rfl, hacc_env, hacc_le, hacc_nn, hacc_ci, fun _ _ h => nomatch h⟩
   | cons b bs ih =>
     dsimp only [List.foldl_cons]
     obtain ⟨hcp, v, w, hget, hrp, hv_at⟩ := hbinds b List.mem_cons_self
@@ -1394,6 +1549,7 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
             if h : r.toNat < 31 then (baseReg ⟨r.toNat, h⟩, some (20000 + r.toNat))
             else (.var acc0.nextVar, some acc0.nextVar)
           | .const val => (.const val, none)
+          | .addr off total => (slotExpr spVarId off total, none)
           | .slotSp _ _ => (.var acc0.nextVar, some acc0.nextVar)) = (ve, vidOpt) →
         evalSymExpr ⟨vars1, fun _ => a.mem, L.entrySp⟩ ve = w ∧
         exprMemLe 0 ve ∧
@@ -1419,6 +1575,18 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
         simp only [Prod.mk.injEq] at hpair; obtain ⟨rfl, rfl⟩ := hpair
         unfold readPlace at hrp; simp only [Option.some.injEq] at hrp; subst hrp
         exact ⟨rfl, exprMemLe_const _, trivial, fun _ hn => by cases hn⟩
+      | addr off total =>
+        rw [hpl] at hpair hrp
+        simp only [Prod.mk.injEq] at hpair; obtain ⟨rfl, rfl⟩ := hpair
+        unfold readPlace at hrp; simp only [Option.some.injEq] at hrp; subst hrp
+        refine ⟨?_, exprMemLe_bin _ _ (exprMemLe_var _) (exprMemLe_const _), ⟨?_, trivial⟩, fun _ hn => by cases hn⟩
+        · rw [← hsp_eq b List.mem_cons_self off total hpl]
+          show vars1 spVarId + _ = _
+          rw [hkeep_lt spVarId (by unfold spVarId; omega)]
+          rfl
+        · show spVarId < _
+          unfold spVarId
+          omega
       | slotSp off sz =>
         rw [hpl] at hpair
         simp only [Prod.mk.injEq] at hpair; obtain ⟨rfl, rfl⟩ := hpair
@@ -1429,6 +1597,7 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
         if h : r.toNat < 31 then (baseReg ⟨r.toNat, h⟩, some (20000 + r.toNat))
         else (.var acc0.nextVar, some acc0.nextVar)
       | .const val => (.const val, none)
+      | .addr off total => (slotExpr spVarId off total, none)
       | .slotSp _ _ => (.var acc0.nextVar, some acc0.nextVar)) with
     | mk ve vidOpt =>
       obtain ⟨hve_w, hve_le, hve_vl, hvid_ok⟩ := hve_eval ve vidOpt hpair_eq
@@ -1558,6 +1727,14 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
                 · exact hnlt
                 · have := hci_lt p h'; omega
               · have := hci_lt p hp; omega
+            | bool =>
+              rw [hk] at hp; rcases List.mem_cons.mp hp with rfl | h'
+              · exact hnlt
+              · have := hci_lt p h'; omega
+            | char =>
+              rw [hk] at hp; rcases List.mem_cons.mp hp with rfl | h'
+              · exact hnlt
+              · have := hci_lt p h'; omega
             | _ =>
               rw [hk] at hp
               have h' : p ∈ acc0.canonInts := by simpa using hp
@@ -1626,20 +1803,41 @@ theorem cutInit_fold_exists_env {T : Ir.Types} {L : Layout} {a : A64.State}
                 · dsimp only; rw [hnw]; exact canonInt_of_valRep hk hbw hv_at
                 · dsimp only; rw [hkeep_lt p.1 (hci_lt p h')]; exact hacc_ci p h'
               · dsimp only; rw [hkeep_lt p.1 (hci_lt p hmem)]; exact hacc_ci p hmem
+            | bool =>
+              rw [hk] at hmem; rcases List.mem_cons.mp hmem with rfl | h'
+              · dsimp only; rw [hnw]; exact canonBool_of_valRep hk hv_at
+              · dsimp only; rw [hkeep_lt p.1 (hci_lt p h')]; exact hacc_ci p h'
+            | char =>
+              rw [hk] at hmem; rcases List.mem_cons.mp hmem with rfl | h'
+              · dsimp only; rw [hnw]; exact canonChar_of_valRep hk hv_at
+              · dsimp only; rw [hkeep_lt p.1 (hci_lt p h')]; exact hacc_ci p h'
             | _ =>
               rw [hk] at hmem; dsimp only; rw [hkeep_lt p.1 (hci_lt p hmem)]; exact hacc_ci p hmem
-      obtain ⟨varsF, hltF, hgeF, henvF, hleF, hnnF, hciF⟩ :=
+      obtain ⟨varsF, hltF, hgeF, henvF, hleF, hnnF, hciF, hslF⟩ :=
         ih acc1 vars1 (by omega) hnn1_lt hci1_lt hvar1_lt hkeep_reg
           (fun x hx r hr => hregs29 x (List.mem_cons_of_mem _ hx) r hr)
+          (fun x hx off total h => by
+            rw [← hsp_eq x (List.mem_cons_of_mem _ hx) off total h]
+            show vars1 spVarId + _ = _
+            rw [hkeep_lt spVarId (by unfold spVarId; omega)])
           hbinds' hacc1_env hacc1_le hacc1_nn hacc1_ci
       refine ⟨varsF, fun id h => (hltF id (by omega)).trans (hkeep_lt id h),
         fun id hge => (hgeF id hge).trans (by
           have hle_n : acc0.nextVar < (List.foldl (cutInitStep T) (cutInitStep T acc0 b) bs).nextVar :=
             Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (cutInit_fold_nextVar_ge T bs (cutInitStep T acc0 b))
           dsimp only [vars1]; rw [ite_eq_right (by omega)]),
-        henvF, hleF, hnnF, hciF⟩
+        henvF, hleF, hnnF, hciF, fun k x hx off sz hp => ?_⟩
+      cases k with
+      | zero =>
+        cases hx
+        rw [hrp, Nat.add_zero, hltF acc0.nextVar (by omega)]
+        exact congrArg some (ite_eq_left (c := acc0.nextVar = acc0.nextVar) rfl).symm
+      | succ k =>
+        have h := hslF k x hx off sz hp
+        rw [hnext1] at h
+        rw [h, Nat.add_assoc, Nat.add_comm 1 k]
 
-private theorem decodeCallHandlerLoop_same_hpc {c : Code} {hpc hp : BitVec 64}
+theorem decodeCallHandlerLoop_same_hpc {c : Code} {hpc hp : BitVec 64}
     {fuel : Nat} {pc : BitVec 64} {w0 w1 : Option (BitVec 32)} {k : Ir.TrapKind} {s : Nat}
     (h : decodeCallHandlerLoop c hpc fuel pc w0 w1 = some (.callHandler hp k s)) :
     hpc = hp := by
@@ -1867,256 +2065,6 @@ theorem forIn_unit_ok' {α : Type} (xs : List α) (f : α → Except Refusal Uni
       | head => exact hf
       | tail _ hm => exact ih hfor y hm
 
-private theorem forIn_pair_ok' {α β : Type} (xs : List α) (ys : List β) (f : α → β → Except Refusal Unit)
-    (g : α → PUnit → Except Refusal (ForInStep PUnit))
-    (hfor : forIn (m := Except Refusal) xs PUnit.unit g = Except.ok PUnit.unit)
-    (hg : ∀ x s, ∃ (gi : β → PUnit → Except Refusal (ForInStep PUnit)),
-      g x s = Except.casesOn (forIn (m := Except Refusal) ys PUnit.unit gi) Except.error (fun _ => Except.ok (ForInStep.yield PUnit.unit)) ∧
-      ∀ y t, gi y t = Except.casesOn (f x y) Except.error (fun _ => Except.ok (ForInStep.yield PUnit.unit))) :
-    ∀ x ∈ xs, ∀ y ∈ ys, f x y = .ok () := by
-  induction xs with
-  | nil => exact fun _ hx => nomatch hx
-  | cons x xs ih =>
-    rw [List.forIn_cons] at hfor
-    obtain ⟨gi, hgx, hgi⟩ := hg x PUnit.unit
-    rw [hgx] at hfor
-    cases hf : forIn (m := Except Refusal) ys PUnit.unit gi with
-    | error e => rw [hf] at hfor; simp only [Bind.bind, Except.bind] at hfor; cases hfor
-    | ok u =>
-      cases u; rw [hf] at hfor; simp only [Bind.bind, Except.bind] at hfor
-      intro a ha b hb
-      cases ha with
-      | head => exact forIn_unit_ok' ys (f x) gi hgi hf b hb
-      | tail _ hm => exact ih hfor a hm b hb
-
-theorem checkBlock_init_extract {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId} {c : Code}
-    {tenv : TrapEnv} {fm : FrameMode} {cuts : List CutSpec} {blocks : Array Ir.Block}
-    {afterFramePc : BitVec 64} {b0HasSetup : Bool} {cs : CutSpec}
-    (hOk : checkBlock cfg M f c tenv fm cuts blocks afterFramePc b0HasSetup cs = .ok ()) :
-    ∃ (b : Ir.Block) (ss0 : SymState) (irOuts : List IrSymOutcome) (a64Outs : List A64Outcome),
-      blocks[cs.blk]? = some b ∧
-      let accF := cs.bindings.foldl (cutInitStep M.tab.types)
-        { irEnv := [], nonNegVars := [], canonInts := [], nextVar := 40000 }
-      let initSpExpr : SymExpr := match fm with
-        | .frameless => .var spVarId
-        | .leafFrame locals => symAddrOffset (.var spVarId) (BitVec.ofInt 64 (-(16 + locals : Nat)))
-      let initRegs : Fin 31 → SymExpr := match fm with
-        | .leafFrame _ => fun i =>
-            if i.val == 29 then .var fpVarId
-            else if i.val == 30 then .var lrCurVarId
-            else baseReg i
-        | .frameless => baseReg
-      let ssInit : SymState := {
-        regs := initRegs
-        sp := initSpExpr
-        pc := cs.pc
-        flags := { n := .cmp .ne .x (.var 30000) (.const 0#64)
-                   z := .cmp .ne .x (.var 30001) (.const 0#64)
-                   c := .cmp .ne .x (.var 30002) (.const 0#64)
-                   v := .cmp .ne .x (.var 30003) (.const 0#64) }
-        memId := 0, writes := [], reads := [], path := .tt, steps := 0
-      }
-      ((∀ locals, cs.blk = 0 → fm = .leafFrame locals →
-          if afterFramePc == cs.pc then ss0 = ssInit
-          else ∃ sPost,
-            runPrologueSpills c fm spVarId fpVarId baseReg cs.pc 16 { ssInit with pc := afterFramePc } = .ok sPost ∧
-            ss0 = { sPost with steps := 0, reads := [] }) ∧
-       ((cs.blk ≠ 0 ∨ fm = .frameless) → ss0 = ssInit)) ∧
-      runIrInsts M f cs.blk blocks accF.nonNegVars b.insts.toList 0 accF.irEnv .tt [] [] 0 = .ok irOuts ∧
-      runA64Paths cfg c tenv fm spVarId fpVarId baseReg cuts cs.blk cfg.maxBlockSteps ss0 true = .ok a64Outs ∧
-      ∀ ao ∈ a64Outs, ∀ io ∈ irOuts,
-        checkMatchPair M fm spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io = .ok () := by
-  unfold checkBlock at hOk
-  dsimp (config := { zeta := true, zetaHave := true }) only at hOk
-  split at hOk
-  · rename_i b hb
-    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hOk
-    have hfor_eq : ∀ (bs : List CutBinding) (acc : CutInitAcc)
-        (g : CutBinding → (List (Ir.Vid × Ir.Ty × SymExpr) × List Nat × List (Nat × Bool × Nat) × Nat) →
-          Except Refusal (ForInStep (List (Ir.Vid × Ir.Ty × SymExpr) × List Nat × List (Nat × Bool × Nat) × Nat))),
-        (∀ bind r,
-          let f := cutInitStep M.tab.types { irEnv := r.1, nonNegVars := r.2.1, canonInts := r.2.2.1, nextVar := r.2.2.2 } bind
-          g bind r = .ok (ForInStep.yield (f.irEnv, f.nonNegVars, f.canonInts, f.nextVar))) →
-        forIn (m := Except Refusal) bs (acc.irEnv, acc.nonNegVars, acc.canonInts, acc.nextVar) g =
-        let f := bs.foldl (cutInitStep M.tab.types) acc
-        .ok (f.irEnv, f.nonNegVars, f.canonInts, f.nextVar) := by
-      intro bs
-      induction bs with
-      | nil => intro acc g _; rfl
-      | cons bind bs ih =>
-        intro acc g hg
-        rw [List.forIn_cons, hg bind (acc.irEnv, acc.nonNegVars, acc.canonInts, acc.nextVar)]
-        dsimp only [Bind.bind, Except.bind, List.foldl_cons]
-        exact ih (cutInitStep M.tab.types acc bind) g hg
-    rw [hfor_eq cs.bindings { irEnv := [], nonNegVars := [], canonInts := [], nextVar := 40000 } _ (fun bind r => by
-      unfold cutInitStep
-      dsimp only [Pure.pure, Except.pure, Bind.bind, Except.bind, spVarId, fpVarId, lrCurVarId, baseReg]
-      cases hpl : bind.place with
-      | const v => rfl
-      | slotSp off sz =>
-        cases bind.mode with
-        | lowBits => rfl
-        | canon =>
-          cases M.tab.types.key bind.ty with
-          | int s bw => cases s <;> (dsimp only; split <;> rfl)
-          | bool => rfl
-          | char => rfl
-          | _ => rfl
-      | reg rg =>
-        dsimp only
-        by_cases hlt : rg.toNat < 31
-        · rw [dite_eq_left hlt]; dsimp only
-          cases bind.mode with
-          | lowBits => rfl
-          | canon =>
-            cases M.tab.types.key bind.ty with
-            | int s bw => cases s <;> (dsimp only; split <;> rfl)
-            | bool => rfl
-            | char => rfl
-            | _ => rfl
-        · rw [dite_eq_right hlt]; dsimp only
-          cases bind.mode with
-          | lowBits => rfl
-          | canon =>
-            cases M.tab.types.key bind.ty with
-            | int s bw => cases s <;> (dsimp only; split <;> rfl)
-            | bool => rfl
-            | char => rfl
-            | _ => rfl)] at hOk
-    dsimp (config := { zeta := true, zetaHave := true }) only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hOk
-    generalize haccF : cs.bindings.foldl (cutInitStep M.tab.types)
-      { irEnv := [], nonNegVars := [], canonInts := [], nextVar := 40000 } = accF at hOk ⊢
-    cases h : runIrInsts M f cs.blk blocks accF.nonNegVars b.insts.toList 0 accF.irEnv .tt [] [] 0 with
-    | error e =>
-      cases fm with
-      | frameless =>
-        cases h0 : (cs.blk == 0) <;> simp only [h0, h] at hOk <;> cases hOk
-      | leafFrame locals =>
-        cases h0 : (cs.blk == 0) with
-        | false => simp only [h0, h] at hOk; cases hOk
-        | true =>
-          simp only [h0] at hOk
-          by_cases hpc : (afterFramePc == cs.pc) = true
-          · simp only [hpc, ite_true, h] at hOk; cases hOk
-          · simp only [hpc, ite_false] at hOk
-            cases hp : runPrologueSpills c (FrameMode.leafFrame locals) 10000 10001 (fun i : Fin 31 => SymExpr.var (20000 + i.val)) cs.pc 16
-              { regs := fun i : Fin 31 => if (i.val == 29) = true then SymExpr.var 10001 else if (i.val == 30) = true then SymExpr.var 10002 else SymExpr.var (20000 + i.val)
-                sp := symAddrOffset (SymExpr.var 10000) (BitVec.ofInt 64 (-(16 + locals : Nat)))
-                pc := afterFramePc
-                flags := { n := .cmp .ne .x (.var 30000) (.const 0#64)
-                           z := .cmp .ne .x (.var 30001) (.const 0#64)
-                           c := .cmp .ne .x (.var 30002) (.const 0#64)
-                           v := .cmp .ne .x (.var 30003) (.const 0#64) }
-                memId := 0, writes := [], reads := [], path := .tt, steps := 0 } with
-            | error e2 => rw [hp] at hOk; cases hOk
-            | ok sPost => rw [hp] at hOk; simp only [h] at hOk; cases hOk
-    | ok irOuts =>
-      cases fm with
-      | frameless =>
-        cases h0 : (cs.blk == 0) <;> simp only [h0, h] at hOk ⊢
-        · split at hOk
-          · cases hOk
-          · rename_i a64Outs ha64
-            split at hOk
-            · cases hOk
-            · split at hOk
-              · cases hOk
-              · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb,
-                  ⟨(fun _ _ hf => nomatch hf), (fun _ => rfl)⟩, h, ha64,
-                  forIn_pair_ok' a64Outs irOuts
-                    (fun ao io => checkMatchPair M FrameMode.frameless spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io) _ hfa
-                    (fun ao _ => ⟨_, by dsimp only; cases forIn (m := Except Refusal) irOuts PUnit.unit _ <;> rfl,
-                      fun io _ => by dsimp only [spVarId, fpVarId]; unfold baseReg; cases hcmp : checkMatchPair M FrameMode.frameless 10000 10001 (fun i => SymExpr.var (20000 + ↑i)) accF.canonInts cs.blk b0HasSetup ao io <;> simp only [hcmp]⟩)⟩
-        · split at hOk
-          · cases hOk
-          · rename_i a64Outs ha64
-            split at hOk
-            · cases hOk
-            · split at hOk
-              · cases hOk
-              · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb,
-                  ⟨(fun _ _ hf => nomatch hf), (fun _ => rfl)⟩, h, ha64,
-                  forIn_pair_ok' a64Outs irOuts
-                    (fun ao io => checkMatchPair M FrameMode.frameless spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io) _ hfa
-                    (fun ao _ => ⟨_, by dsimp only; cases forIn (m := Except Refusal) irOuts PUnit.unit _ <;> rfl,
-                      fun io _ => by dsimp only [spVarId, fpVarId]; unfold baseReg; cases hcmp : checkMatchPair M FrameMode.frameless 10000 10001 (fun i => SymExpr.var (20000 + ↑i)) accF.canonInts cs.blk b0HasSetup ao io <;> simp only [hcmp]⟩)⟩
-      | leafFrame locals =>
-        cases h0 : (cs.blk == 0) with
-        | false =>
-          simp only [h0, h] at hOk ⊢
-          split at hOk
-          · cases hOk
-          · rename_i a64Outs ha64
-            split at hOk
-            · cases hOk
-            · split at hOk
-              · cases hOk
-              · rename_i u hfa; cases u
-                exact ⟨b, _, irOuts, a64Outs, hb,
-                  ⟨fun _ h0t _ => by simp [h0t] at h0, fun _ => rfl⟩, h, ha64,
-                  forIn_pair_ok' a64Outs irOuts
-                    (fun ao io => checkMatchPair M (FrameMode.leafFrame locals) spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io) _ hfa
-                    (fun ao _ => ⟨_, by dsimp only; cases forIn (m := Except Refusal) irOuts PUnit.unit _ <;> rfl,
-                      fun io _ => by dsimp only [spVarId, fpVarId]; unfold baseReg; cases hcmp : checkMatchPair M (FrameMode.leafFrame locals) 10000 10001 (fun i => SymExpr.var (20000 + ↑i)) accF.canonInts cs.blk b0HasSetup ao io <;> simp only [hcmp]⟩)⟩
-        | true =>
-          simp only [h0] at hOk ⊢
-          by_cases hpc : (afterFramePc == cs.pc) = true
-          · simp only [hpc, ite_true, h] at hOk ⊢
-            split at hOk
-            · cases hOk
-            · rename_i a64Outs ha64
-              split at hOk
-              · cases hOk
-              · split at hOk
-                · cases hOk
-                · rename_i u hfa; cases u
-                  exact ⟨b, _, irOuts, a64Outs, hb,
-                    ⟨(fun _ _ _ => rfl), (fun hor => hor.elim (fun hne => absurd (eq_of_beq h0) hne) (fun hf => nomatch hf))⟩, h, ha64,
-                    forIn_pair_ok' a64Outs irOuts
-                      (fun ao io => checkMatchPair M (FrameMode.leafFrame locals) spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io) _ hfa
-                      (fun ao _ => ⟨_, by dsimp only; cases forIn (m := Except Refusal) irOuts PUnit.unit _ <;> rfl,
-                        fun io _ => by dsimp only [spVarId, fpVarId]; unfold baseReg; cases hcmp : checkMatchPair M (FrameMode.leafFrame locals) 10000 10001 (fun i => SymExpr.var (20000 + ↑i)) accF.canonInts cs.blk b0HasSetup ao io <;> simp only [hcmp]⟩)⟩
-          · simp only [hpc, ite_false] at hOk ⊢
-            generalize hp : runPrologueSpills c (FrameMode.leafFrame locals) 10000 10001
-              (fun i => SymExpr.var (20000 + ↑i)) cs.pc 16
-              { regs := fun i =>
-                  if (↑i == 29) = true then SymExpr.var 10001
-                  else if (↑i == 30) = true then SymExpr.var 10002
-                  else SymExpr.var (20000 + ↑i),
-                sp := symAddrOffset (SymExpr.var 10000) (BitVec.ofInt 64 (-↑(16 + locals))),
-                pc := afterFramePc,
-                flags := { n := .cmp .ne .x (.var 30000) (.const 0#64),
-                           z := .cmp .ne .x (.var 30001) (.const 0#64),
-                           c := .cmp .ne .x (.var 30002) (.const 0#64),
-                           v := .cmp .ne .x (.var 30003) (.const 0#64) },
-                memId := 0, writes := [], reads := [], path := .tt, steps := 0 } = spRes at hOk ⊢
-            cases spRes with
-            | error e2 => cases hOk
-            | ok sPost =>
-              simp only [h] at hOk
-              cases ha64 : runA64Paths cfg c tenv (FrameMode.leafFrame locals) 10000 10001
-                (fun i => SymExpr.var (20000 + ↑i)) cuts cs.blk cfg.maxBlockSteps
-                { regs := sPost.regs, sp := sPost.sp, pc := sPost.pc, flags := sPost.flags,
-                  memId := sPost.memId, writes := sPost.writes, reads := [],
-                  path := sPost.path, steps := 0 } true with
-              | error e3 => rw [ha64] at hOk; cases hOk
-              | ok a64Outs =>
-                rw [ha64] at hOk; dsimp only at hOk
-                by_cases hemp : a64Outs.isEmpty = true
-                · simp only [hemp, ite_true] at hOk; cases hOk
-                · simp only [hemp, ite_false] at hOk
-                  cases hfa : forIn (m := Except Refusal) a64Outs PUnit.unit _ with
-                  | error e4 => rw [hfa] at hOk; cases hOk
-                  | ok u => cases u; exact ⟨b, _, irOuts, a64Outs, hb,
-                      ⟨fun _ _ _ => ⟨sPost, hp, rfl⟩, fun hor => hor.elim (fun hne => absurd (eq_of_beq h0) hne) (fun hf => nomatch hf)⟩, h, ha64,
-                      forIn_pair_ok' a64Outs irOuts
-                        (fun ao io => checkMatchPair M (FrameMode.leafFrame locals) spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io) _ hfa
-                        (fun ao _ => ⟨_, by dsimp only; cases forIn (m := Except Refusal) irOuts PUnit.unit _ <;> rfl,
-                          fun io _ => by dsimp only [spVarId, fpVarId]; unfold baseReg; cases hcmp : checkMatchPair M (FrameMode.leafFrame locals) 10000 10001 (fun i => SymExpr.var (20000 + ↑i)) accF.canonInts cs.blk b0HasSetup ao io <;> simp only [hcmp]⟩)⟩
-  · cases hOk
-
 theorem runTrapStub_callHandler_steps {L : Layout} {c : Code} {tenv : TrapEnv}
     {a0 a : A64.State} {m' : Ir.Mem} {stubPc hpc : BitVec 64} {k : Ir.TrapKind} {sNat : Nat}
     (hdec : decodeTrapStub c tenv stubPc = some (.callHandler hpc k sNat))
@@ -2185,493 +2133,5 @@ theorem runTrapStub_callHandler_steps {L : Layout} {c : Code} {tenv : TrapEnv}
       obtain ⟨kStub, hpos, hst, hpce⟩ := decodeCallHandlerLoop_steps hL hhpc_out hloop hm
       exact ⟨kStub, a', hpos, hst, hpce, htrap⟩
     · rw [ite_eq_right hpe] at hrun; cases hrun
-
-inductive BlockStepRes (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEnv)
-    (cuts : List CutSpec) (b0HasSetup : Bool) (a0 : A64.State) (n : RunLen) (endOut : Ir.End → Prop) (k : Nat) (aStart : A64.State) : Prop where
-  | jump (cs' : CutSpec) (irEnv' : Ir.Env) (m' : Ir.Mem) (a' : A64.State) (n' : RunLen)
-      (hmem : cs' ∈ cuts)
-      (hno_b0 : cs'.blk = 0 → b0HasSetup = false)
-      (hlt_n : n' < n)
-      (hsteps : A64StepsUntil (leafStop c tenv (readReg a0 A64.Reg.lr)) k aStart a')
-      (hcut : CutRel M.tab.types L c f cs' a0 ⟨[⟨f, cs'.blk, 0, irEnv', [], .none⟩], m'⟩ a')
-      (hruns : IrEndsInitN W M n' ⟨[⟨f, cs'.blk, 0, irEnv', [], .none⟩], m'⟩ endOut)
-  | ret (retVal : Option Ir.Val) (m' : Ir.Mem) (a' : A64.State)
-      (hend : endOut (.ret retVal m'))
-      (hsteps : A64StepsToExit c tenv (readReg a0 A64.Reg.lr) k aStart a')
-      (hexit : ExitRel M f L c a0 retVal m' a')
-  | trap (kind : Ir.TrapKind) (site : Option Nat) (m' : Ir.Mem) (aTerm : A64Term)
-      (hend : endOut (.trap kind site m'))
-      (hsteps : A64StepsToTerm c tenv (readReg a0 A64.Reg.lr) k aStart aTerm)
-      (htrap : TrapRel tenv L c a0 kind site m' aTerm)
-
-theorem checkBlock_sound_from_ss0 {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module}
-    {f : Ir.FnId} {L : Layout} {c : Code} {tenv : TrapEnv}
-    {cuts : List CutSpec} {blocks : Array Ir.Block}
-    {b0HasSetup : Bool} {cs : CutSpec} {b : Ir.Block}
-    {accF : CutInitAcc} {ss0 : SymState}
-    {irOuts : List IrSymOutcome} {a64Outs : List A64Outcome}
-    {ρ0 : SymEnv} {a0 aStart : A64.State} {irEnv : Ir.Env} {m : Ir.Mem} {n : RunLen} {endOut : Ir.End → Prop}
-    (hHead : ∃ h : Ir.Head, M.head? f = some h)
-    (ha0_sp : a0.sp = L.entrySp)
-    (hLOk : L.Ok c)
-    (hbo : ∀ (bi : Nat) (b' : Ir.Block), blocks[bi]? = some b' →
-      (b'.params.map Prod.fst).Nodup ∧
-      (∀ p ∈ b'.params, isScalarTy M.tab.types p.2 = true) ∧
-      (∀ inst ∈ b'.insts.toList,
-        inst.op ≠ .slot ∧
-        (match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
-        (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)))
-    (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi)
-    (hcuts_ok : ∀ cs' ∈ cuts, CutSpecOk M.tab.types c tenv L.frameMode cs')
-    (hb : blocks[cs.blk]? = some b)
-    (hnotWrong : ∀ w, ¬ endOut (.wrong w))
-    (hnot_exit : c.inBounds (readReg a0 A64.Reg.lr) 1 = false)
-    (hir : runIrInsts M f cs.blk blocks accF.nonNegVars b.insts.toList 0 accF.irEnv .tt [] [] 0 = .ok irOuts)
-    (ha64 : runA64Paths cfg c tenv L.frameMode spVarId fpVarId baseReg cuts cs.blk cfg.maxBlockSteps ss0 true = .ok a64Outs)
-    (hpairs : ∀ ao ∈ a64Outs, ∀ io ∈ irOuts,
-      checkMatchPair M L.frameMode spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup ao io = .ok ())
-    (hsp_var : ρ0.vars spVarId = L.entrySp)
-    (hfp_var : L.frameMode ≠ .frameless → ρ0.vars fpVarId = L.savedFpAddr)
-    (hreg_cs : ∀ i : Fin 31, i.val ≥ 19 → ρ0.vars (20000 + i.val) = a0.gprs i)
-    (hss0_mid : ss0.memId = 0)
-    (hss0_path : ss0.path = .tt)
-    (hss0_steps : ss0.steps = 0)
-    (hss0_wir : SymWriteIr ss0.writes = [])
-    (hss0_ml0 : SymStateMemLe0 ss0)
-    (hrel0 : A64FrameRel L c spVarId fpVarId baseReg ρ0 ss0 aStart)
-    (henv0 : IrEnvFindRel M.tab.types ρ0 irEnv accF.irEnv)
-    (hle0 : IrEnvMemLe 0 accF.irEnv)
-    (hnn0 : NonNegVarsOk ρ0 accF.nonNegVars)
-    (hci0 : CanonIntsOk ρ0 accF.canonInts)
-    (hmOk : m.Ok) (hdisj : DisjointMem L m) (hcmt : CodeMatchesText c m)
-    (hagree0 : MemAgree m { a0 with mem := ρ0.memAt 0 })
-    (hEnds : IrEndsInitN W M n ⟨[⟨f, cs.blk, 0, irEnv, [], .none⟩], m⟩ endOut) :
-    ∃ k : Nat, 0 < k ∧ BlockStepRes W M f L c tenv cuts b0HasSetup a0 n endOut k aStart := by
-  have hmid_len : ss0.memId = (SymWriteIr ss0.writes).length := by rw [hss0_mid, hss0_wir]; rfl
-  have hmemId_step : ∀ {fm : FrameMode} {s s' : SymState} {w : BitVec 32} {instr : A64.Instr} {st : SymA64Step},
-      symStepA64 fm spVarId fpVarId baseReg s w instr = .ok st →
-      (match st with | .next x => x | .jump _ x => x | .ret x => x | .branch _ _ _ x => x) = s' →
-      s.memId = (SymWriteIr s.writes).length →
-      s'.memId = (SymWriteIr s'.writes).length := by
-    intro fm s s' w instr st hst he hm
-    cases st with
-    | next x =>
-      dsimp only at he; subst he
-      obtain ⟨_, hdiff, _, _⟩ := symStepA64_writes_monotone hst (.inl rfl)
-      omega
-    | jump t x =>
-      dsimp only at he; subst he
-      obtain ⟨_, hdiff, _, _⟩ := symStepA64_writes_monotone hst (.inr (.inl ⟨t, rfl⟩))
-      omega
-    | ret x =>
-      dsimp only at he; subst he
-      obtain ⟨_, hdiff, _, _⟩ := symStepA64_writes_monotone hst (.inr (.inr (.inl rfl)))
-      omega
-    | branch c1 t f1 x =>
-      dsimp only at he; subst he
-      obtain ⟨_, hdiff, _, _⟩ := symStepA64_writes_monotone hst (.inr (.inr (.inr ⟨c1, t, f1, rfl⟩)))
-      omega
-  have hmemId_trace : ∀ {s : SymState} {ao : A64Outcome},
-      A64SymTrace c tenv L.frameMode spVarId fpVarId baseReg cuts s ao →
-      s.memId = (SymWriteIr s.writes).length →
-      ao.state.memId = (SymWriteIr ao.state.writes).length := by
-    intro s ao htr
-    induction htr with
-    | stub _ _ => exact id
-    | cut _ _ _ => exact id
-    | ret _ _ _ hst => exact hmemId_step hst rfl
-    | next _ _ _ hst _ ih => intro h; exact ih (hmemId_step hst rfl h)
-    | jump _ _ _ hst _ ih => intro h; exact ih (hmemId_step hst rfl h)
-    | branchTrue _ _ _ hst _ ih =>
-      intro h
-      exact ih (by dsimp only; exact hmemId_step hst rfl h)
-    | branchFalse _ _ _ hst _ ih =>
-      intro h
-      exact ih (by dsimp only; exact hmemId_step hst rfl h)
-  obtain ⟨io, hio_mem, hio_res⟩ :=
-    runIrInsts_sound hLOk hbo hblocks_eq hb hnotWrong b.insts.toList 0 irEnv m accF.irEnv ρ0 .tt [] [] 0 n irOuts
-      List.drop_zero hir henv0 hle0 hnn0 rfl ⟨.tt, trivial, fun _ => rfl⟩
-      ⟨rfl, fun _ h => nomatch h⟩ (fun _ h => nomatch h)
-      ⟨fun _ hk => by simp at hk, fun _ hk => by simp at hk, fun _ hk => by simp at hk, fun _ h => nomatch h⟩
-      (fun _ h => nomatch h) (fun _ h => nomatch h)
-      hmOk hdisj hcmt hagree0 hEnds
-  have hstep_replay : ∀ (ρ' : SymEnv),
-      ρ'.vars = ρ0.vars → ρ'.initSp = ρ0.initSp → ρ'.memAt 0 = ρ0.memAt 0 →
-      ∀ (ao : A64Outcome),
-      A64SymTrace c tenv L.frameMode spVarId fpVarId baseReg cuts ss0 ao →
-      evalSymCond ρ' ao.cond = true →
-      MemIrStepOk L ρ' io.writes io.reads →
-      (∀ w ∈ io.writes, w.space = .irMem) →
-      IrWritesCodeDisj c ρ' io.writes →
-      IrReadsFrameDisj L ρ' io.reads →
-      writeListsEq ao.state.writes io.writes = true →
-      readsCovered ao.state.reads io.reads = true →
-      ∃ a',
-        A64StepsUntil (leafStop c tenv (readReg a0 A64.Reg.lr)) ao.steps aStart a' ∧
-        a'.pc = (match ao.end_ with | .ret => evalSymExpr ρ' (ao.state.regs ⟨30, by decide⟩) | _ => ao.state.pc) ∧
-        A64FrameRel L c spVarId fpVarId baseReg ρ' { ao.state with pc := a'.pc } a' := by
-    intro ρ' hvars hsp hm0 ao htr ha_cond hms hall hcd hrd hmatch hcov
-    have hrel0' := A64FrameRel_change_env hrel0 hvars hm0 hss0_mid
-      hss0_ml0.2.2.1 hss0_ml0.2.2.2.1 (fun i => exprMemLe_var _) hss0_ml0.2.2.2.2.1 hss0_ml0.2.2.2.2.2
-    obtain ⟨a', hst, hpc, hrel', _⟩ :=
-      replayA64Trace_sound hLOk (by rw [hvars]; exact hsp_var) (fun hne => by rw [hvars]; exact hfp_var hne)
-        hrel0' htr ha_cond hms hall hcd hrd hmatch hcov hnot_exit hmid_len
-    rw [hss0_steps, Nat.sub_zero] at hst
-    exact ⟨a', hst, hpc, hrel'⟩
-  have hagree_of_res : ∀ {ρ' : SymEnv} {m' : Ir.Mem} {ao : A64Outcome} {a' : A64.State},
-      A64SymTrace c tenv L.frameMode spVarId fpVarId baseReg cuts ss0 ao →
-      writeListsEq ao.state.writes io.writes = true →
-      (∀ w ∈ io.writes, w.space = .irMem) →
-      m'.Ok → DisjointMem L m' →
-      A64FrameRel L c spVarId fpVarId baseReg ρ' { ao.state with pc := a'.pc } a' →
-      MemAgree m' { a0 with mem := ρ'.memAt io.writes.length } →
-      MemAgree m' a' := by
-    intro ρ' m' ao a' htr hwr hall hmOk' hdisj' hrel' hagree' r hr i hi
-    have hlen_eq : ao.state.memId = io.writes.length := by
-      have hm_eq := hmemId_trace htr hmid_len
-      have hwr_len : (SymWriteIr ao.state.writes).length = (SymWriteIr io.writes).length := by
-        unfold writeListsEq at hwr
-        simp only [Bool.and_eq_true, beq_iff_eq] at hwr
-        exact hwr.1
-      have hio_len : (SymWriteIr io.writes).length = io.writes.length := by
-        unfold SymWriteIr
-        have hf : io.writes.filter (fun w => w.space == .irMem) = io.writes :=
-          List.filter_eq_self.mpr (fun w hw => by rw [hall w hw]; rfl)
-        rw [hf]
-      omega
-    let addr := r.base + BitVec.ofNat 64 i
-    have h_no : L.localsSpan.contains addr 1 = false := by
-      have hdis := (hdisj' r hr).1
-      cases hfm : L.frameMode with
-      | frameless =>
-        unfold Span.contains Layout.localsSpan FrameMode.locals
-        rw [hfm]; simp only [Nat.add_zero]
-        by_cases hc : (L.frameSpan.base.toNat ≤ addr.toNat && addr.toNat + 1 ≤ L.frameSpan.base.toNat && addr.toNat + 1 ≤ 2 ^ 64) = true
-        · exfalso; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
-        · rw [Bool.eq_false_iff.mpr hc]
-      | leafFrame locals =>
-        have hfl : L.frameSpan.size = 16 + locals := by
-          have := hLOk.2.2.2.2.2.2.2.2.2.2; rw [hfm] at this; exact this.2.2.1
-        have hsub : L.localsSpan.base = L.frameSpan.base ∧ L.localsSpan.size ≤ L.frameSpan.size := by
-          refine ⟨rfl, ?_⟩
-          show L.frameMode.locals ≤ L.frameSpan.size
-          rw [hfm, hfl]; dsimp only [FrameMode.locals]; omega
-        unfold Span.disjoint regionSpan at hdis
-        unfold Span.contains
-        simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hdis
-        have hba : r.base.toNat + i = addr.toNat := by
-          dsimp only [addr]
-          rw [BitVec.toNat_add, BitVec.toNat_ofNat]
-          have hwrp : r.base.toNat + r.size ≤ 2 ^ 64 := hmOk'.fits r hr
-          rw [Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega), Nat.mod_eq_of_lt (by omega)]
-        by_cases hc : (L.localsSpan.base.toNat ≤ addr.toNat && addr.toNat + 1 ≤ L.localsSpan.base.toNat + L.localsSpan.size && addr.toNat + 1 ≤ 2 ^ 64) = true
-        · exfalso; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-          have hb_eq : L.localsSpan.base.toNat = L.frameSpan.base.toNat := congrArg BitVec.toNat hsub.1
-          rcases hdis with ((h0 | h0) | h1) | h2
-          · exact absurd (h0 ▸ hi) (Nat.not_lt_zero i)
-          · have hls : L.localsSpan.size = 0 := by have := hsub.2; omega
-            rw [hls] at hc; omega
-          · rw [hb_eq] at hc; have := hsub.2; omega
-          · rw [hb_eq] at hc; have := hsub.2; omega
-        · simpa using hc
-    have hmeq : a'.mem addr = ρ'.memAt io.writes.length addr := by
-      rw [hrel'.2.2.2.2.1 addr h_no, hlen_eq]
-    dsimp only [addr] at hmeq ⊢
-    rw [hmeq]
-    exact hagree' r hr i hi
-  have hpatch_a0 : ∀ (ρ' : SymEnv), ρ'.vars = ρ0.vars →
-      let a0' : A64.State := { a0 with gprs := fun i => if i.val < 19 then ρ'.vars (20000 + i.val) else a0.gprs i }
-      (∀ i : Fin 31, evalSymExpr ρ' (baseReg i) = a0'.gprs i) ∧
-      a0'.sp = a0.sp ∧
-      (∀ r ∈ calleeSavedRegs, readReg a0' r = readReg a0 r) ∧
-      (∀ r ∈ calleeSavedNoLr, readReg a0' r = readReg a0 r) ∧
-      readReg a0' A64.Reg.fp = readReg a0 A64.Reg.fp ∧
-      readReg a0' A64.Reg.lr = readReg a0 A64.Reg.lr := by
-    intro ρ' hvars a0'
-    refine ⟨?_, rfl, ?_, ?_, ?_, ?_⟩
-    · intro i
-      dsimp only [baseReg, evalSymExpr, a0']
-      split
-      · rfl
-      · rename_i hge; rw [hvars]; exact hreg_cs i (Nat.le_of_not_lt hge)
-    · intro r hr
-      unfold readReg A64.State.readGpr
-      have hge19 : r.toNat ≥ 19 ∧ r.toNat < 31 := by
-        simp only [calleeSavedRegs, calleeSavedNoLr, List.mem_append, List.mem_map, List.mem_cons,
-          List.not_mem_nil, or_false] at hr
-        rcases hr with ⟨n, hn, rfl⟩ | rfl
-        · rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-        · decide
-      simp [a0', hge19.2, show ¬ r.toNat < 19 by omega]
-    · intro r hr
-      unfold readReg A64.State.readGpr
-      have hge19 : r.toNat ≥ 19 ∧ r.toNat < 31 := by
-        simp only [calleeSavedNoLr, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
-        obtain ⟨n, hn, rfl⟩ := hr
-        rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-      simp [a0', hge19.2, show ¬ r.toNat < 19 by omega]
-    · unfold readReg A64.State.readGpr; simp [a0', show A64.Reg.fp.toNat = 29 from by decide]
-    · unfold readReg A64.State.readGpr; simp [a0', show A64.Reg.lr.toNat = 30 from by decide]
-  cases hio_res with
-  | wrong w hw => exact absurd hw (hnotWrong w)
-  | ret ρ' val? retVal m' hvars hsp hmem_le hi_cond hio_end hout hret_ty hret hms hall hcd hrd hmid hmOk' hdisj' hcmt' hagree' =>
-    have hci' : CanonIntsOk ρ' accF.canonInts := fun p hp => by
-      rw [hvars]; exact hci0 p hp
-    obtain ⟨ao, hao_mem, hao_cond, htr⟩ := runA64Paths_exists_trace ha64 (by rw [hss0_path]; rfl : evalSymCond ρ' ss0.path = true)
-    have hmp := hpairs ao hao_mem io hio_mem
-    have ⟨hsteps_pos, hwr, hrd_c⟩ := checkMatchPair_sound_aux hmp ρ' hao_cond hi_cond
-    have hret_end : ao.end_ = .ret := by
-      unfold checkMatchPair at hmp
-      have hboth : evalSymCond ρ' (normCond (simpAnd ao.cond io.cond)) = true := by
-        rw [eval_normCond, eval_simpAnd, hao_cond, hi_cond]; rfl
-      have hnu : unsat (normCond (simpAnd ao.cond io.cond)) = false := by
-        cases hu : unsat (normCond (simpAnd ao.cond io.cond)) with
-        | false => rfl
-        | true => have := unsat_sound _ hu ρ'; rw [hboth] at this; cases this
-      have hstne : (ao.steps == 0) = false := by
-        cases hst0 : ao.steps with | zero => simp [hst0] at hsteps_pos | succ _ => rfl
-      simp only [hnu, Bool.false_eq_true, ite_false, hstne, hwr, hrd_c, Bool.not_true,
-        Bind.bind, Except.bind, hio_end] at hmp
-      cases he : ao.end_ <;> rw [he] at hmp <;> first | rfl | cases hmp
-    obtain ⟨a', hst, hpc_end, hrel'⟩ :=
-      hstep_replay ρ' hvars hsp (hmem_le 0 (Nat.le_refl 0)) ao htr hao_cond hms hall hcd hrd hwr hrd_c
-    have hagree_a' := hagree_of_res htr hwr hall hmOk' hdisj' hrel' hagree'
-    have ⟨hregs0', hsp0', hcs_eq', _, _, hlr_eq'⟩ := hpatch_a0 ρ' hvars
-    have hmp_pc : checkMatchPair M L.frameMode spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup
-        { ao with state := { ao.state with pc := a'.pc } } io = .ok () := by
-      unfold checkMatchPair at hmp ⊢
-      have hboth : evalSymCond ρ' (normCond (simpAnd ao.cond io.cond)) = true := by
-        rw [eval_normCond, eval_simpAnd, hao_cond, hi_cond]; rfl
-      have hnu : unsat (normCond (simpAnd ao.cond io.cond)) = false := by
-        cases hu : unsat (normCond (simpAnd ao.cond io.cond)) with
-        | false => rfl
-        | true => have := unsat_sound _ hu ρ'; rw [hboth] at this; cases this
-      have hstne : (ao.steps == 0) = false := by
-        cases hst0 : ao.steps with | zero => simp [hst0] at hsteps_pos | succ _ => rfl
-      simp only [hnu, Bool.false_eq_true, ite_false, hstne, hwr, hrd_c, Bool.not_true,
-        hret_end, hio_end, Bind.bind, Except.bind] at hmp ⊢
-      cases hsd : isConstSpDelta ao.state.sp spVarId with
-      | none => simp only [hsd] at hmp; cases hmp
-      | some d =>
-        simp only [hsd] at hmp ⊢
-        cases d with
-        | ofNat k =>
-          cases k with
-          | zero => exact hmp
-          | succ _ => cases hmp
-        | negSucc _ => cases hmp
-    have heq_st : SymEnv.eqState ρ' { ao.state with pc := a'.pc } { a' with mem := ρ'.memAt ao.state.memId } :=
-      ⟨hrel'.1, hrel'.2.1, hrel'.2.2.1, rfl, hrel'.2.2.2.1⟩
-    have ⟨_, _, _, ha'_sp, ha'_cs, _, ha'_ret⟩ :=
-      checkMatchPair_ret_sound hmp_pc hret_end hio_end hao_cond hi_cond hci' heq_st
-        (by rw [hvars, hsp_var, hsp0', ha0_sp]) hregs0'
-    obtain ⟨hd, hhd⟩ := hHead
-    refine ⟨ao.steps, hsteps_pos, .ret retVal m' a' hout ⟨hst, ?_⟩ ⟨hd, hhd, ?_, ?_, ?_, hmOk', hdisj', hrel'.2.2.2.2.2.1, hcmt', hrel'.2.2.2.2.2.2.1, hagree_a', ?_⟩⟩
-    · simp only [hret_end] at hpc_end
-      rw [hpc_end, ← hrel'.2.2.2.1 ⟨30, by decide⟩]
-      exact (ha'_cs A64.Reg.lr (by decide)).trans hlr_eq'
-    · simp only [hret_end] at hpc_end
-      rw [hpc_end, ← hrel'.2.2.2.1 ⟨30, by decide⟩]
-      exact (ha'_cs A64.Reg.lr (by decide)).trans hlr_eq'
-    · exact ha'_sp
-    · intro r hr; exact (ha'_cs r hr).trans (hcs_eq' r hr)
-    · cases val? with
-      | none =>
-        cases retVal with
-        | none =>
-          simp only [Option.map_none, hhd, Option.bind_some] at hret_ty
-          rw [← hret_ty]; trivial
-        | some _ => exact False.elim hret
-      | some p =>
-        obtain ⟨rty, irE⟩ := p
-        cases retVal with
-        | none => exact False.elim hret
-        | some rv =>
-          simp only [Option.map_some, hhd, Option.bind_some] at hret_ty
-          rw [← hret_ty]
-          exact ha'_ret rty irE rv rfl hret
-  | jump ρ' tgtBlk irArgs irEnv' m' hvars hsp hmem_le hi_cond hio_end hargs hruns hms hall hcd hrd hmid hmOk' hdisj' hcmt' hagree' =>
-    have hci' : CanonIntsOk ρ' accF.canonInts := fun p hp => by
-      rw [hvars]; exact hci0 p hp
-    obtain ⟨ao, hao_mem, hao_cond, htr⟩ := runA64Paths_exists_trace ha64 (by rw [hss0_path]; rfl : evalSymCond ρ' ss0.path = true)
-    have hmp := hpairs ao hao_mem io hio_mem
-    have ⟨hsteps_pos, hwr, hrd_c⟩ := checkMatchPair_sound_aux hmp ρ' hao_cond hi_cond
-    have ⟨cs', hao_end⟩ : ∃ cs', ao.end_ = .atCut cs' := by
-      unfold checkMatchPair at hmp
-      have hboth : evalSymCond ρ' (normCond (simpAnd ao.cond io.cond)) = true := by
-        rw [eval_normCond, eval_simpAnd, hao_cond, hi_cond]; rfl
-      have hnu : unsat (normCond (simpAnd ao.cond io.cond)) = false := by
-        cases hu : unsat (normCond (simpAnd ao.cond io.cond)) with
-        | false => rfl
-        | true => have := unsat_sound _ hu ρ'; rw [hboth] at this; cases this
-      have hstne : (ao.steps == 0) = false := by
-        cases hst0 : ao.steps with | zero => simp [hst0] at hsteps_pos | succ _ => rfl
-      simp only [hnu, Bool.false_eq_true, ite_false, hstne, hwr, hrd_c, Bool.not_true,
-        Bind.bind, Except.bind, hio_end] at hmp
-      cases he : ao.end_ with
-      | atCut cs' => exact ⟨cs', rfl⟩
-      | _ => rw [he] at hmp; cases hmp
-    obtain ⟨hcs_mem, hao_pc⟩ := A64SymTrace.cut_spec htr hao_end
-    obtain ⟨a', hst, hpc_end, hrel'⟩ :=
-      hstep_replay ρ' hvars hsp (hmem_le 0 (Nat.le_refl 0)) ao htr hao_cond hms hall hcd hrd hwr hrd_c
-    have hrel_ao : A64FrameRel L c spVarId fpVarId baseReg ρ' ao.state a' := by
-      have hpce : a'.pc = ao.state.pc := by simp only [hao_end] at hpc_end; exact hpc_end
-      rw [hpce] at hrel'; exact hrel'
-    have hagree_a' := hagree_of_res htr hwr hall hmOk' hdisj' hrel' hagree'
-    have ⟨hregs0', _, hcs_eq', hcs_no_eq', hfp_eq', hlr_eq'⟩ := hpatch_a0 ρ' hvars
-    have ⟨_, _, _, hblk_eq, hno_b0, hcut'⟩ :=
-      checkMatchPair_cut_sound (f := f) hLOk (hcuts_ok cs' hcs_mem) hmp hao_end hio_end hao_pc
-        hao_cond hi_cond hci' hrel_ao (by rw [hvars]; exact hsp_var)
-        (fun hne => by rw [hvars]; exact hfp_var hne) hregs0' hargs hmOk' hdisj' hcmt' hagree_a'
-    have hcut_a0 : CutRel M.tab.types L c f cs' a0 ⟨[⟨f, cs'.blk, 0, irEnv', [], .none⟩], m'⟩ a' := by
-      subst hblk_eq
-      dsimp only [CutRel] at hcut' ⊢
-      obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, hcsOk_p, h17⟩ := hcut'
-      refine ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, ?_, h17⟩
-      intro r hr
-      have horig := hcsOk_p r hr
-      cases hfm : L.frameMode with
-      | frameless =>
-        rw [hfm] at horig
-        exact horig.trans (hcs_eq' r hr)
-      | leafFrame locals =>
-        rw [hfm] at horig
-        by_cases hfp : (r == A64.Reg.fp) = true
-        · rw [ite_eq_left hfp] at horig ⊢; rw [← hfp_eq']; exact horig
-        · rw [ite_eq_right hfp] at horig ⊢
-          by_cases hlr : (r == A64.Reg.lr) = true
-          · rw [ite_eq_left hlr] at horig ⊢; rw [← hlr_eq']; exact horig
-          · rw [ite_eq_right hlr] at horig ⊢
-            exact horig.trans (hcs_eq' r hr)
-    obtain ⟨n', hlt_n, hn'⟩ := hruns
-    refine ⟨ao.steps, hsteps_pos, .jump cs' irEnv' m' a' n' hcs_mem hno_b0 hlt_n hst hcut_a0 (by rw [hblk_eq]; exact hn')⟩
-  | trap ρ' kind site m' hvars hsp hmem_le hi_cond hio_end hout hms hall hcd hrd hmid hmOk' hdisj' hcmt' hagree' =>
-    obtain ⟨ao, hao_mem, hao_cond, htr⟩ := runA64Paths_exists_trace ha64 (by rw [hss0_path]; rfl : evalSymCond ρ' ss0.path = true)
-    have hmp := hpairs ao hao_mem io hio_mem
-    have ⟨hsteps_pos, hwr, hrd_c⟩ := checkMatchPair_sound_aux hmp ρ' hao_cond hi_cond
-    have ⟨stubPc, stub, hao_end⟩ : ∃ stubPc stub, ao.end_ = .atStub stubPc stub := by
-      unfold checkMatchPair at hmp
-      have hboth : evalSymCond ρ' (normCond (simpAnd ao.cond io.cond)) = true := by
-        rw [eval_normCond, eval_simpAnd, hao_cond, hi_cond]; rfl
-      have hnu : unsat (normCond (simpAnd ao.cond io.cond)) = false := by
-        cases hu : unsat (normCond (simpAnd ao.cond io.cond)) with
-        | false => rfl
-        | true => have := unsat_sound _ hu ρ'; rw [hboth] at this; cases this
-      have hstne : (ao.steps == 0) = false := by
-        cases hst0 : ao.steps with | zero => simp [hst0] at hsteps_pos | succ _ => rfl
-      simp only [hnu, Bool.false_eq_true, ite_false, hstne, hwr, hrd_c, Bool.not_true,
-        Bind.bind, Except.bind, hio_end] at hmp
-      cases he : ao.end_ with
-      | atStub p st => exact ⟨p, st, rfl⟩
-      | _ => rw [he] at hmp; cases hmp
-    obtain ⟨hstub_dec, hao_pc⟩ := A64SymTrace.stub_spec htr hao_end
-    obtain ⟨a', hst, hpc_end, hrel'⟩ :=
-      hstep_replay ρ' hvars hsp (hmem_le 0 (Nat.le_refl 0)) ao htr hao_cond hms hall hcd hrd hwr hrd_c
-    have hpc_stub : a'.pc = stubPc := by simp only [hao_end] at hpc_end; rw [hpc_end, hao_pc]
-    have hagree_a' := hagree_of_res htr hwr hall hmOk' hdisj' hrel' hagree'
-    have ⟨_, _, _, hkind_eq, hstub_info⟩ := checkMatchPair_trap_sound hmp hao_end hio_end hao_cond hi_cond
-    cases stub with
-    | brkSite imm tk sOpt =>
-      dsimp only [TrapStub.kind] at hkind_eq; subst hkind_eq
-      dsimp only at hstub_info; subst hstub_info
-      obtain ⟨_, hstep_a, himm_code, hsite_at⟩ := runTrapStub_brk_sound hrel'.2.2.2.2.2.1 hpc_stub hstub_dec
-      refine ⟨ao.steps + 1, by omega, .trap tk sOpt m' (.brk imm a') hout
-        ⟨ao.steps, a', rfl, hst, by rw [hpc_stub, hstub_dec]; rfl, hstep_a⟩
-        ⟨hmOk', hdisj', himm_code, by rw [hpc_stub]; exact hsite_at,
-          hrel'.2.2.2.2.2.1, hcmt', hrel'.2.2.2.2.2.2.1, hagree_a'⟩⟩
-    | udfSite imm tk sOpt =>
-      dsimp only [TrapStub.kind] at hkind_eq; subst hkind_eq
-      dsimp only at hstub_info; subst hstub_info
-      obtain ⟨_, hstep_a, himm_code, hsite_at⟩ := runTrapStub_udf_sound hrel'.2.2.2.2.2.1 hpc_stub hstub_dec
-      refine ⟨ao.steps + 1, by omega, .trap tk sOpt m' (.udf imm a') hout
-        ⟨ao.steps, a', rfl, hst, by rw [hpc_stub, hstub_dec]; rfl, hstep_a⟩
-        ⟨hmOk', hdisj', himm_code, by rw [hpc_stub]; exact hsite_at,
-          hrel'.2.2.2.2.2.1, hcmt', hrel'.2.2.2.2.2.2.1, hagree_a'⟩⟩
-    | callHandler hpc tk sNat =>
-      have ⟨hregs0', _, _, hcs_no_eq', hfp_eq', _⟩ := hpatch_a0 ρ' hvars
-      have hmp_pc : checkMatchPair M L.frameMode spVarId fpVarId baseReg accF.canonInts cs.blk b0HasSetup
-          { ao with state := { ao.state with pc := a'.pc } } io = .ok () := by
-        have hpce : a'.pc = ao.state.pc := by simp only [hao_end] at hpc_end; exact hpc_end
-        have heq_ao : ({ ao with state := { ao.state with pc := a'.pc } } : A64Outcome) = ao := by
-          cases ao with | mk cond steps st e => dsimp only at hpce ⊢; cases st; simp at hpce; simp [hpce]
-        rw [heq_ao]; exact hmp
-      have heq_st : SymEnv.eqState ρ' { ao.state with pc := a'.pc } { a' with mem := ρ'.memAt ao.state.memId } :=
-        ⟨hrel'.1, hrel'.2.1, hrel'.2.2.1, rfl, hrel'.2.2.2.1⟩
-      have ⟨_, _, _, htk_eq, hs_lt, hsite_eq, hsp_call, hcs_trap'⟩ :=
-        checkMatchPair_trap_call_sound hLOk hmp_pc hao_end hio_end hao_cond hi_cond heq_st
-          (by rw [hvars]; exact hsp_var) hregs0'
-      subst htk_eq; subst hsite_eq
-      have hcs_trap : CalleeSavedTrapOk L a0 a' := by
-        intro r hr
-        have horig := hcs_trap' r hr
-        cases hfm : L.frameMode with
-        | frameless =>
-          rw [hfm] at horig
-          exact horig.trans (hcs_no_eq' r hr)
-        | leafFrame locals =>
-          rw [hfm] at horig
-          by_cases hfp : (r == A64.Reg.fp) = true
-          · rw [ite_eq_left hfp] at horig ⊢
-            have hfr : r = A64.Reg.fp := eq_of_beq hfp
-            subst hfr
-            have hsfp := (hrel'.2.2.2.2.2.2.2.2 locals hfm).1
-            have hf29 : ρ'.vars 20029 = a0.gprs ⟨29, by decide⟩ := by
-              rw [hvars]; exact hreg_cs ⟨29, by decide⟩ (by decide)
-            have hfp_v : ρ'.vars fpVarId = L.savedFpAddr := by rw [hvars]; exact hfp_var (by simp [hfm])
-            rw [hfp_v] at horig
-            refine ⟨by simpa [baseReg, evalSymExpr, hf29, readReg, A64.State.readGpr, A64.Reg.fp, A64.State.maskWidth] using hsfp,
-              horig⟩
-          · rw [ite_eq_right hfp] at horig ⊢
-            exact horig.trans (hcs_no_eq' r hr)
-      have ⟨hhpc_some, hhpc_out⟩ : tenv.handlerPc = some hpc ∧ c.inBounds hpc 1 = false := by
-        unfold decodeTrapStub at hstub_dec
-        by_cases hbad : (stubPc.toNat % 4 != 0 || !c.inBounds stubPc 4) = true
-        · simp [hbad] at hstub_dec
-        simp only [hbad, Bool.false_eq_true, ite_false] at hstub_dec
-        cases hd : c.decodeAt stubPc with
-        | none => rw [hd] at hstub_dec; cases hstub_dec
-        | some p =>
-          obtain ⟨ws, instrs⟩ := p; rw [hd] at hstub_dec
-          have hch : ∀ {hp}, (if c.inBounds hp 1 then none else decodeCallHandlerLoop c hp maxStubMovs stubPc none none) = some (.callHandler hpc tk sNat) →
-              hp = hpc ∧ c.inBounds hpc 1 = false := by
-            intro hp hh
-            by_cases hcb : c.inBounds hp 1 = true
-            · rw [ite_eq_left hcb] at hh; cases hh
-            · rw [ite_eq_right hcb] at hh
-              have he := decodeCallHandlerLoop_same_hpc hh
-              subst he; exact ⟨rfl, by cases h : c.inBounds hp 1 <;> simp_all⟩
-          cases instrs with
-          | brk imm =>
-            dsimp only at hstub_dec
-            split at hstub_dec
-            · cases hstub_dec
-            · cases ht : trapKindOfCode (imm.toNat - 0x100) with
-              | none => rw [ht] at hstub_dec; cases hstub_dec
-              | some _ =>
-                rw [ht] at hstub_dec
-                cases hs' : tenv.siteAt stubPc with
-                | none => rw [hs'] at hstub_dec; cases hstub_dec
-                | some q => rw [hs'] at hstub_dec; dsimp only at hstub_dec; split at hstub_dec <;> cases hstub_dec
-          | udf imm =>
-            dsimp only at hstub_dec
-            split at hstub_dec
-            · cases hstub_dec
-            · cases hs' : tenv.siteAt stubPc with
-              | none => rw [hs'] at hstub_dec; cases hstub_dec
-              | some q => rw [hs'] at hstub_dec; cases hstub_dec
-          | _ =>
-            cases hhp : tenv.handlerPc with
-            | none => rw [hhp] at hstub_dec; cases hstub_dec
-            | some hp =>
-              rw [hhp] at hstub_dec
-              obtain ⟨he, hcb⟩ := hch hstub_dec
-              subst he; exact ⟨rfl, hcb⟩
-      obtain ⟨kStub, aEnd, hpos_s, hst_s, hpc_end_s, htrap⟩ :=
-        runTrapStub_callHandler_steps hstub_dec hpc_stub hhpc_out hs_lt hsp_call hcs_trap
-          hmOk' hdisj' hrel'.2.2.2.2.2.1 hcmt' hrel'.2.2.2.2.2.2.1 hagree_a'
-      refine ⟨ao.steps + kStub, by omega, .trap tk (some sNat) m'
-        (.callTrap hpc ((aEnd.readGpr 0#5 .w).setWidth 32) ((aEnd.readGpr 1#5 .w).setWidth 32) aEnd) hout
-        ⟨ao.steps, kStub, a', rfl, hpos_s, hst, by rw [hpc_stub, hstub_dec]; rfl, hst_s, hpc_end_s, rfl, rfl⟩
-        htrap⟩
 
 end A64Leaf

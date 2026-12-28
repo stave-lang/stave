@@ -1,6 +1,7 @@
 import X64Leaf.Cut
 import X64Leaf.Pair
 import X64Leaf.Close
+import X64Leaf.Lane
 
 set_option autoImplicit false
 
@@ -30,10 +31,10 @@ theorem eachOk_ok {α : Type} {f : α → Except Refusal Unit} {xs : List α} (h
       · exact hy
       · exact ih h x hx
 
-def checkRun (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat))
+def checkRun (rr : X64.Reg) (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat))
     (blk : Ir.Bid) (irOuts : List IrSymOutcome) (ao : Outcome) : Except Refusal Unit :=
   if ao.state.steps = 0 then .error (.block blk "steps" "no instruction")
-  else eachOk (checkMatchPair M f fr cuts ci blk ao) irOuts
+  else eachOk (checkMatchPair rr M f fr cuts ci blk ao) irOuts
 
 def later (cuts : List CutSpec) (cs : CutSpec) : List CutSpec :=
   cuts.filter (fun c => c.pc == cs.pc && decide (cs.blk < c.blk))
@@ -60,13 +61,13 @@ theorem orElse_ok {x y : Except Refusal Unit} {p : Bool} (h : orElse x p y = .ok
       · cases h
     · cases h
 
-def checkCode (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv) (fr : Frame)
+def checkCode (rr : X64.Reg) (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv) (fr : Frame)
     (cuts : List CutSpec) (cs : CutSpec) (st : BlockStart) (irOuts : List IrSymOutcome) : Except Refusal Unit :=
   match runX64Paths c tenv fr cuts cs.blk cfg.maxBlockSteps st.ss true with
   | .error e => .error e
-  | .ok outs => eachOk (checkRun M f fr cuts st.ci cs.blk irOuts) outs
+  | .ok outs => eachOk (checkRun rr M f fr cuts st.ci cs.blk irOuts) outs
 
-def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv)
+def checkBlock (rr : X64.Reg) (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv)
     (fr : Frame) (cuts : List CutSpec) (blocks : Array Ir.Block) (cs : CutSpec) : Except Refusal Unit :=
   match blocks[cs.blk]? with
   | none => .error (.block cs.blk "block" "no such block")
@@ -77,10 +78,10 @@ def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (ten
       match runIrInsts M f cs.blk blocks st.nn b.insts.toList 0 st.env .tt [] [] 0 with
       | .error e => .error (.ir e)
       | .ok irOuts =>
-        orElse (checkCode cfg M f c tenv fr cuts cs st irOuts) (!(later cuts cs).isEmpty)
-          (eachOk (checkMatchPair M f fr (later cuts cs) st.ci cs.blk (stay st cs)) irOuts)
+        orElse (checkCode rr cfg M f c tenv fr cuts cs st irOuts) (!(later cuts cs).isEmpty)
+          (eachOk (checkMatchPair rr M f fr (later cuts cs) st.ci cs.blk (stay st cs)) irOuts)
 
-def checkClosedX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
+def checkClosedAtX64 (rr : X64.Reg) (cfg : CheckConfig) (M : Ir.Module) (c : Code)
     (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit :=
   match resolveCuts M c hint tenv f with
   | .error e => .error e
@@ -90,21 +91,25 @@ def checkClosedX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
     | some blocks =>
       match checkLeafBodyOps M blocks with
       | .error e => .error (.ir e)
-      | .ok () => eachOk (checkBlock cfg M f c tenv fr cuts blocks) cuts
+      | .ok () => eachOk (checkBlock rr cfg M f c tenv fr cuts blocks) cuts
 
-def checkHead (M : Ir.Module) (f : Ir.FnId) : Except Refusal Unit :=
+def checkClosedX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
+    (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit :=
+  checkClosedAtX64 X64.Reg.rax cfg M c hint tenv f
+
+def checkHead (M : Ir.Module) (f : Ir.FnId) (spots : Nat) : Except Refusal Unit :=
   match M.head? f, M.block? f 0 with
   | some h, some b =>
     if !(!h.variadic && !h.altstack && h.hasBody) then .error (.fn "abi" "variadic, own stack or no body")
     else if !decide (b.params.map Prod.snd = h.params) then .error (.fn "abi" "parameters of the first block")
     else if !(Ir.slotLays M.tab.types b).isEmpty then .error (.fn "abi" "stack slots")
-    else if !decide (h.params.length ≤ argRegs.length) then .error (.fn "abi" "arguments on the stack")
+    else if !decide (h.params.length ≤ argRegs.length + spots) then .error (.fn "abi" "arguments on the stack")
     else if !h.params.all (A64Leaf.isScalarTy M.tab.types) then .error (.fn "abi" "a parameter that is not scalar")
     else if !(h.ret.toList.all (A64Leaf.isScalarTy M.tab.types)) then .error (.fn "abi" "a result that is not scalar")
     else .ok ()
   | _, _ => .error (.ir (.missingFn f))
 
-structure Shape (M : Ir.Module) (f : Ir.FnId) (h : Ir.Head) (b : Ir.Block) : Prop where
+structure Shape (M : Ir.Module) (f : Ir.FnId) (spots : Nat) (h : Ir.Head) (b : Ir.Block) : Prop where
   head : M.head? f = some h
   block : M.block? f 0 = some b
   variadic : h.variadic = false
@@ -112,7 +117,7 @@ structure Shape (M : Ir.Module) (f : Ir.FnId) (h : Ir.Head) (b : Ir.Block) : Pro
   hasBody : h.hasBody = true
   params : b.params.map Prod.snd = h.params
   slots : Ir.slotLays M.tab.types b = []
-  few : h.params.length ≤ argRegs.length
+  few : h.params.length ≤ argRegs.length + spots
   scalar : ∀ t ∈ h.params, A64Leaf.isScalarTy M.tab.types t = true
   scalarRet : ∀ t, h.ret = some t → A64Leaf.isScalarTy M.tab.types t = true
 
@@ -122,7 +127,7 @@ theorem unless_ok {α : Type} {p : Bool} {e : Refusal} {k : Except Refusal α} {
   · cases h
   · exact ⟨rfl, h⟩
 
-theorem head_shape {M : Ir.Module} {f : Ir.FnId} (H : checkHead M f = .ok ()) : ∃ h b, Shape M f h b := by
+theorem head_shape {M : Ir.Module} {f : Ir.FnId} {spots : Nat} (H : checkHead M f spots = .ok ()) : ∃ h b, Shape M f spots h b := by
   unfold checkHead at H
   split at H
   · rename_i h b hh hb
@@ -137,20 +142,24 @@ theorem head_shape {M : Ir.Module} {f : Ir.FnId} (H : checkHead M f = .ok ()) : 
       List.all_eq_true.mp h5, fun t ht => List.all_eq_true.mp h6 t (by rw [ht]; exact List.mem_singleton_self t)⟩
   · cases H
 
-theorem Shape.entry {M : Ir.Module} {f : Ir.FnId} {h : Ir.Head} {b : Ir.Block} (S : Shape M f h b)
+theorem Shape.entry {M : Ir.Module} {f : Ir.FnId} {L : Layout} {h : Ir.Head} {b : Ir.Block} (S : Shape M f L.frame.holes.length h b)
     {args : List Ir.Val} {a0 : X64.State} (hc : h.params.length = args.length)
-    (ha : ∀ (k : Nat) (t : Ir.Ty) (v : Ir.Val) (r : X64.Reg), h.params[k]? = some t → args[k]? = some v →
-      argRegs[k]? = some r → A64Leaf.ValRep M.tab.types t v (a0.gprs r)) : EntryHead M f args a0 h b :=
+    (ha : ∀ (k : Nat) (t : Ir.Ty) (v : Ir.Val) (w : BitVec 64), h.params[k]? = some t → args[k]? = some v →
+      L.argWord a0 h.params.length k = some w → A64Leaf.ValRep M.tab.types t v w) : EntryHead M f L args a0 h b :=
   ⟨S.head, S.block, S.variadic, S.altstack, S.hasBody, S.params, S.slots, hc, S.few, S.scalar, S.scalarRet, ha⟩
 
 def checkLeafX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
     (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit :=
-  match checkHead M f with
+  if !hint.frame.holes.isEmpty then .error (.fn "slots" "slots of the program without their function")
+  else match checkHead M f hint.frame.holes.length with
   | .error e => .error e
   | .ok () =>
     match closeFn M f with
     | .error e => .error e
-    | .ok M' => checkClosedX64 cfg M' c hint tenv f
+    | .ok M' =>
+      match checkClosedX64 cfg M' c hint tenv f with
+      | .ok () => .ok ()
+      | .error e => if Lane.any cfg M' c hint tenv f then .ok () else .error e
 
 def Refusal.inBlock : Refusal → Bool
   | .block .. | .code .. => true
@@ -174,14 +183,26 @@ theorem both_ok {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : A64Leaf.F
 
 theorem accepted_parts {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId} {c : Code} {hint : A64Leaf.FnHint}
     {tenv : TrapEnv} (h : checkLeafX64 cfg M c hint tenv f = .ok ()) :
-    (∃ hd b, Shape M f hd b) ∧ ∃ M', closeFn M f = .ok M' ∧ checkClosedX64 cfg M' c hint tenv f = .ok () := by
+    (∃ hd b, Shape M f hint.frame.holes.length hd b) ∧ ∃ M', closeFn M f = .ok M' ∧ checkClosedX64 cfg M' c hint tenv f = .ok () := by
   unfold checkLeafX64 at h
+  split at h
+  · cases h
   split at h
   · cases h
   · rename_i hs
     split at h
     · cases h
     · rename_i M' hM
-      exact ⟨head_shape hs, M', hM, h⟩
+      split at h
+      · rename_i hk; exact ⟨head_shape hs, M', hM, hk⟩
+      · rw [Lane.any_off] at h; cases h
+
+theorem accepted_clean {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId} {c : Code} {hint : A64Leaf.FnHint}
+    {tenv : TrapEnv} (h : checkLeafX64 cfg M c hint tenv f = .ok ()) : hint.frame.holes = [] := by
+  unfold checkLeafX64 at h
+  split at h
+  · cases h
+  · rename_i hk
+    exact List.isEmpty_iff.mp (by simpa using hk)
 
 end X64Leaf

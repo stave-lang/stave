@@ -17,6 +17,7 @@ def isZ32 (ci : CanonInts) : SymExpr → Bool
   | .un (.zext k) _ _ => k ≤ 32
   | .bin .add .w _ _ | .bin .sub .w _ _ | .bin .mul .w _ _ | .bin .and .w _ _ | .bin .or .w _ _
   | .bin .xor .w _ _ | .un .not .w _ | .un .neg .w _ => true
+  | .bin .udiv .w _ _ | .bin .umod .w _ _ | .bin .lsl .w _ _ | .bin .lsr .w _ _ | .un .clz .w _ | .un .ones .w _ => true
   | .bin .and .x a b => isZ32 ci a || isZ32 ci b
   | .bin .or .x a b | .bin .xor .x a b => isZ32 ci a && isZ32 ci b
   | .load _ .b false _ _ | .load _ .h false _ _ | .load _ .w false _ _ => true
@@ -133,6 +134,30 @@ theorem mask_le (wd : A64.Width) (v : BitVec 64) : (A64.State.maskWidth wd v).to
     have := v.isLt; omega
   · exact Nat.le_refl _
 
+theorem clz_go (v : BitVec 64) (n : Nat) : ∀ (m i acc : Nat), n - i = m → acc ≤ i → i ≤ n → A64Leaf.clzBv.go v n i acc ≤ n
+  | 0, i, acc, hm, ha, hi => by
+    unfold A64Leaf.clzBv.go
+    rw [ite_eq_left (show i ≥ n by omega)]
+    omega
+  | m + 1, i, acc, hm, ha, hi => by
+    unfold A64Leaf.clzBv.go
+    rw [ite_eq_right (show ¬ i ≥ n by omega)]
+    by_cases h : v.getLsbD (n - 1 - i) = true
+    · rw [ite_eq_left h]; omega
+    · rw [ite_eq_right h]
+      exact clz_go v n m (i + 1) (acc + 1) (by omega) (by omega) (by omega)
+
+theorem clz_le (v : BitVec 64) (n : Nat) : A64Leaf.clzBv v n ≤ n :=
+  clz_go v n n 0 0 (by omega) (Nat.le_refl _) (Nat.zero_le _)
+
+theorem count_le (v : BitVec 64) : ∀ n, A64Leaf.onesBv v n ≤ n
+  | 0 => Nat.le_refl _
+  | n + 1 => by
+    unfold A64Leaf.onesBv
+    have := count_le v n
+    have := Bool.toNat_le (v.getLsbD n)
+    omega
+
 theorem isZ32_sound {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) : ∀ (e : SymExpr),
     isZ32 ci e = true → (evalSymExpr ρ e).toNat < 2 ^ 32
   | .const v, h => by simp only [isZ32] at h; exact of_decide_eq_true h
@@ -154,9 +179,23 @@ theorem isZ32_sound {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) : �
       cases wd
       · exact lt_of_setWidth (Nat.le_refl 32) _
       · simp only [isZ32, Bool.false_eq_true] at h
+    | clz | ones =>
+      cases wd
+      · first
+          | (have := clz_le (evalSymExpr ρ a) 32; simp only [evalSymExpr, A64Leaf.evalSymUn, BitVec.toNat_ofNat]; omega)
+          | (have := count_le (evalSymExpr ρ a) 32; simp only [evalSymExpr, A64Leaf.evalSymUn, BitVec.toNat_ofNat]; omega)
+      · simp only [isZ32, Bool.false_eq_true] at h
     | _ => cases wd <;> simp only [isZ32, Bool.false_eq_true] at h
   | .bin op wd a b, h => by
     cases op with
+    | udiv | umod | lsl | lsr =>
+      cases wd
+      · simp only [evalSymExpr, A64Leaf.evalSymBin]
+        repeat' split
+        all_goals first
+          | exact lt_of_setWidth (Nat.le_refl 32) _
+          | decide
+      · simp only [isZ32, Bool.false_eq_true] at h
     | add | sub | mul =>
       cases wd
       · exact lt_of_setWidth (Nat.le_refl 32) _

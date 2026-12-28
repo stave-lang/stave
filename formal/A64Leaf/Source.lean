@@ -21,7 +21,7 @@ theorem forever_back {W : Ir.World} {M : Ir.Module} {s s' : Ir.State} {tr : List
 
 section Accepted
 
-structure Shape (M : Ir.Module) (f : Ir.FnId) (h : Ir.Head) (bs : Array Ir.Block) (b0 : Ir.Block) : Prop where
+structure Shape (M : Ir.Module) (f : Ir.FnId) (spots : Nat) (h : Ir.Head) (bs : Array Ir.Block) (b0 : Ir.Block) : Prop where
   head : M.head? f = some h
   body : M.body? f = some bs
   first : bs[0]? = some b0
@@ -30,7 +30,7 @@ structure Shape (M : Ir.Module) (f : Ir.FnId) (h : Ir.Head) (bs : Array Ir.Block
   hasBody : h.hasBody = true
   params : b0.params.map Prod.snd = h.params
   slots : Ir.slotLays M.tab.types b0 = []
-  few : h.params.length ≤ 8
+  few : h.params.length ≤ 9 + spots
   scalar : ∀ t ∈ h.params, isScalarTy M.tab.types t = true
   ret : ∀ t, h.ret = some t → isScalarTy M.tab.types t = true
 
@@ -44,7 +44,7 @@ theorem not_false {b : Bool} (h : (!b) = false) : b = true := by cases b <;> sim
 
 theorem resolveCuts_shape {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
     {p : FrameMode × List CutSpec} (hres : resolveCuts M c hint tenv f = .ok p) :
-    ∃ h bs b0, Shape M f h bs b0 := by
+    ∃ h bs b0, Shape M f hint.frameMode.holes.length h bs b0 := by
   unfold resolveCuts at hres
   dsimp (config := { zeta := true, zetaHave := true }) only at hres
   cases hhd : M.head? f with
@@ -59,7 +59,8 @@ theorem resolveCuts_shape {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Tra
   obtain ⟨hv, hres⟩ := unless_ok hres
   obtain ⟨ha, hres⟩ := unless_ok hres
   obtain ⟨hb, hres⟩ := unless_ok hres
-  by_cases h5 : hd.params.length > 8
+  have hlim := argLimit_le hint
+  by_cases h5 : hd.params.length > argLimit hint
   · rw [ite_eq_left h5] at hres; cases hres
   rw [ite_eq_right h5] at hres
   obtain ⟨hp, hres⟩ := unless_ok hres
@@ -101,10 +102,31 @@ theorem resolveCuts_shape {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : Tra
     ret := hr }⟩
 
 theorem accepted_shape {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
-    (h : checkLeaf cfg M c hint tenv f = .ok ()) : ∃ hd bs b0, Shape M f hd bs b0 := by
-  unfold checkLeaf at h
+    (h : checkLeaf cfg M c hint tenv f = .ok ()) : ∃ hd bs b0, Shape M f hint.frameMode.holes.length hd bs b0 := by
+  obtain ⟨M', hM, h⟩ := accepted_closed h
+  have C := close_same hM
+  unfold checkClosed checkClosedAt at h
   obtain ⟨⟨fm, cuts⟩, h1, _⟩ := except_bind_ok h
-  exact resolveCuts_shape h1
+  obtain ⟨hd, bs', b', S⟩ := resolveCuts_shape h1
+  have hb' : M'.block? f 0 = some b' := by
+    unfold Ir.Module.block?
+    rw [S.body]
+    exact S.first
+  obtain ⟨b, hb, hp, hi⟩ := C.first b' hb'
+  unfold Ir.Module.block? at hb
+  cases hbs : M.body? f with
+  | none => rw [hbs] at hb; cases hb
+  | some bs =>
+    rw [hbs] at hb
+    have hs := S.slots
+    have hsc := S.scalar
+    have hr := S.ret
+    rw [C.tab] at hs hsc hr
+    refine ⟨hd, bs, b, C.head.symm.trans S.head, hbs, hb, S.variadic, S.altstack, S.hasBody, by rw [← hp]; exact S.params,
+      ?_, S.few, hsc, hr⟩
+    unfold Ir.slotLays at hs ⊢
+    rw [← hi]
+    exact hs
 
 end Accepted
 
@@ -112,7 +134,7 @@ structure Entry (I : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (args : Li
     (a0 : A64.State) : Prop where
   args : ∃ h, I.head? f = some h ∧ h.params.length = args.length ∧
     ∀ (k : Nat) (t : Ir.Ty) (v : Ir.Val), h.params[k]? = some t → args[k]? = some v →
-      ValRep I.tab.types t v (readReg a0 (BitVec.ofNat 5 k))
+      ValRep I.tab.types t v (L.argWord a0 h.params.length k)
   lr : c.inBounds (readReg a0 A64.Reg.lr) 1 = false
   memOk : m0.Ok
   layout : L.Ok c
@@ -167,7 +189,7 @@ theorem Entry.ok {I : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args : L
 
 theorem Entry.rel {Z : Ir.Starts} {W : Ir.World} {I M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code}
     {args : List Ir.Val} {m0 : Ir.Mem} {a0 : A64.State} (h : Entry I f L c args m0 a0) (ref : Ir.RefinesFrom Z W I M)
-    (z : Z f args m0) {hd : Ir.Head} {bs : Array Ir.Block} {b0 : Ir.Block} (S : Shape M f hd bs b0) :
+    (z : Z f args m0) {hd : Ir.Head} {bs : Array Ir.Block} {b0 : Ir.Block} (S : Shape M f L.frameMode.holes.length hd bs b0) :
     I.head? f = some hd ∧ EntryRel M f L c args m0 a0 := by
   obtain ⟨hd', h1, h2, h3⟩ := h.args
   cases S.head.symm.trans (ref.head f args m0 hd' z h1)
@@ -188,7 +210,7 @@ theorem matched_from {Z : Ir.Starts} {cfg : CheckConfig} {W : Ir.World} {I M : I
     (hfm : L.frameMode = hint.frameMode) (hE : Entry I f L c args m0 a0) :
     ∃ ch s, Ir.start I ch f args m0 = some s ∧ Matched W I f L c tenv a0 s := by
   obtain ⟨hd, bs, b0, S⟩ := accepted_shape hck
-  obtain ⟨hI, hR⟩ := hE.rel ref z S
+  obtain ⟨hI, hR⟩ := hE.rel ref z (hfm.symm ▸ S)
   obtain ⟨ch, s, hs, F⟩ := ref.run f args m0 ⟨false, [], fun _ => 0⟩ _ z hE.ok hE.memOk (initLeafIrState_eq_start hR _ rfl)
   refine ⟨ch, s, hs, ?_⟩
   have wrong : Ir.WrongBy W I s [] → GoesWrong W I s := by
@@ -402,9 +424,9 @@ theorem spoilt : (checkLeaf {} (mod .opt after) (code 2) (FnHint.empty 0) TrapEn
   decide +kernel
 
 def layout : Layout where
-  codeSpan := ⟨0x1000#64, 24⟩
-  frameSpan := ⟨0x2000#64, 0⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 24, []⟩
+  frameSpan := ⟨0x2000#64, 0, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x4000#64
   frameMode := .frameless
 
@@ -429,7 +451,7 @@ theorem ready : Entry (mod .opt before) 0 layout (code 1) [.addr 0x6000#64] memo
   memOk := ⟨List.pairwise_singleton _ _, by decide, fun a b h => by rw [unread] at h; cases h⟩
   layout := ⟨by decide +kernel, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, rfl⟩
   apart := by
-    intro r hr
+    refine ⟨rfl, fun r hr => ?_⟩
     cases List.mem_singleton.mp hr
     exact ⟨by decide, by decide, fun _ => by decide⟩
   code := by
@@ -440,7 +462,7 @@ theorem ready : Entry (mod .opt before) 0 layout (code 1) [.addr 0x6000#64] memo
     intro r hr ht
     cases List.mem_singleton.mp hr
     cases ht
-  frame := fun _ h => nomatch h
+  frame := ⟨(fun _ h => nomatch h), rfl⟩
   mem := by
     have h : ∀ i < 8, state.mem (0x6000#64 + BitVec.ofNat 64 i) = some 7#8 := by decide +kernel
     intro r hr i hi

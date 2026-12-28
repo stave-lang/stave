@@ -252,6 +252,60 @@ theorem eval_normU {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIn
   · rename_i h; rw [h]; exact eval_unX hci _ _ _
   · rfl
 
+def sumVal (ρ : SymEnv) (ts : List SymExpr) : BitVec 64 := ts.foldr (fun e v => evalSymExpr ρ e + v) 0#64
+
+theorem sum_append (ρ : SymEnv) : ∀ a b : List SymExpr, sumVal ρ (a ++ b) = sumVal ρ a + sumVal ρ b
+  | [], b => (BitVec.zero_add _).symm
+  | x :: a, b => by
+    show evalSymExpr ρ x + sumVal ρ (a ++ b) = evalSymExpr ρ x + sumVal ρ a + sumVal ρ b
+    rw [sum_append ρ a b, BitVec.add_assoc]
+
+theorem terms_ok (ρ : SymEnv) (e : SymExpr) : evalSymExpr ρ e = sumVal ρ (termsOf e).1 + (termsOf e).2 := by
+  fun_induction termsOf e with
+  | case1 a b iha ihb =>
+    show evalSymExpr ρ a + evalSymExpr ρ b = _
+    rw [sum_append, iha, ihb]
+    ac_rfl
+  | case2 v => exact (BitVec.zero_add v).symm
+  | case3 e _ _ =>
+    show _ = evalSymExpr ρ e + 0#64 + 0#64
+    rw [BitVec.add_zero, BitVec.add_zero]
+
+theorem place_ok (ρ : SymEnv) (e : SymExpr) : ∀ r : List SymExpr, sumVal ρ (place e r) = evalSymExpr ρ e + sumVal ρ r
+  | [] => rfl
+  | x :: r => by
+    unfold place
+    split
+    · rfl
+    · show evalSymExpr ρ x + sumVal ρ (place e r) = evalSymExpr ρ e + (evalSymExpr ρ x + sumVal ρ r)
+      rw [place_ok ρ e r]
+      ac_rfl
+
+theorem sort_ok (ρ : SymEnv) : ∀ r : List SymExpr, sumVal ρ (r.foldr place []) = sumVal ρ r
+  | [] => rfl
+  | x :: r => by
+    show sumVal ρ (place x (r.foldr place [])) = evalSymExpr ρ x + sumVal ρ r
+    rw [place_ok, sort_ok ρ r]
+
+theorem join_ok (ρ : SymEnv) (c : BitVec 64) : ∀ r : List SymExpr, evalSymExpr ρ (joinSum c r) = sumVal ρ r + c
+  | [] => (BitVec.zero_add c).symm
+  | [e] => by
+    unfold joinSum
+    split
+    · rename_i h
+      rw [h]
+      show evalSymExpr ρ e = evalSymExpr ρ e + 0#64 + 0#64
+      rw [BitVec.add_zero, BitVec.add_zero]
+    · show evalSymExpr ρ e + c = evalSymExpr ρ e + 0#64 + c
+      rw [BitVec.add_zero]
+  | e :: x :: r => by
+    show evalSymExpr ρ e + evalSymExpr ρ (joinSum c (x :: r)) = evalSymExpr ρ e + sumVal ρ (x :: r) + c
+    rw [join_ok ρ c (x :: r), BitVec.add_assoc]
+
+theorem eval_sumX (ρ : SymEnv) (e : SymExpr) : evalSymExpr ρ (sumX e) = evalSymExpr ρ e := by
+  unfold sumX
+  rw [join_ok, sort_ok, ← terms_ok]
+
 mutual
 
 theorem eval_canonX {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) :
@@ -269,7 +323,7 @@ theorem eval_canonX {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonI
   | .extr wd a b lsb => by simp only [canonX, evalSymExpr, eval_canonX hci a, eval_canonX hci b]
   | .ite c t f => by
     simp only [canonX, eval_flipX, evalSymExpr, eval_settle hci, eval_canonC hci c, eval_canonX hci t, eval_canonX hci f]
-  | .load mid mw s wd a => by simp only [canonX, eval_loadNorm, evalSymExpr, eval_canonX hci a]
+  | .load mid mw s wd a => by simp only [canonX, eval_loadNorm, evalSymExpr, eval_sumX, eval_canonX hci a]
 
 theorem eval_canonC {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) :
     ∀ c : SymCond, evalSymCond ρ (canonC ci c) = evalSymCond ρ c
@@ -303,6 +357,18 @@ theorem sub_neg (wd : A64.Width) (a c : BitVec 64) :
   · simp only [A64Leaf.evalSymBin, negC, A64.State.maskWidth]
     rw [BitVec.sub_eq_add_neg]
 
+theorem eval_addC (ρ : SymEnv) (wd : A64.Width) (a : SymExpr) (c : BitVec 64) :
+    evalSymExpr ρ (addC wd a c) = evalSymExpr ρ (.bin .add wd a (.const c)) := by
+  unfold addC
+  split
+  · rename_i a d
+    show evalSymExpr ρ a + (d + c) = evalSymExpr ρ a + d + c
+    rw [BitVec.add_assoc]
+  · rename_i d a _
+    show evalSymExpr ρ a + (d + c) = d + evalSymExpr ρ a + c
+    ac_rfl
+  · rfl
+
 mutual
 
 theorem eval_plusX (ρ : SymEnv) : ∀ e : SymExpr, evalSymExpr ρ (plusX e) = evalSymExpr ρ e
@@ -311,6 +377,7 @@ theorem eval_plusX (ρ : SymEnv) : ∀ e : SymExpr, evalSymExpr ρ (plusX e) = e
     unfold plusX
     split
     · rename_i heq; cases heq
+      rw [eval_addC]
       simp only [evalSymExpr, eval_plusX ρ a, sub_neg]
     · rename_i heq; cases heq
       simp only [evalSymExpr, eval_plusX ρ a, eval_plusX ρ b]
@@ -528,9 +595,9 @@ theorem logs_facts {fr : Frame} {ci : List (Nat × Bool × Nat)} {blk : Ir.Bid} 
   exact List.all_eq_true.mp this
 
 theorem pair_facts {M : Ir.Module} {f : Ir.FnId} {fr : Frame} {cuts : List CutSpec} {ci : List (Nat × Bool × Nat)}
-    {blk : Ir.Bid} {ao : Outcome} {io : IrSymOutcome} {ρ : SymEnv} (h : checkMatchPair M f fr cuts ci blk ao io = .ok ())
+    {blk : Ir.Bid} {ao : Outcome} {io : IrSymOutcome} {ρ : SymEnv} {rr : X64.Reg} (h : checkMatchPair rr M f fr cuts ci blk ao io = .ok ())
     (hci : CanonIntsOk ρ ci) (ha : evalSymCond ρ ao.cond = true) (hi : evalSymCond ρ io.cond = true)
-    (hne : io.end_ ≠ .unreachable) : LogFacts fr ci ao io ∧ checkEnds M f fr cuts ci blk ao io = .ok () := by
+    (hne : io.end_ ≠ .unreachable) : LogFacts fr ci ao io ∧ checkEnds rr M f fr cuts ci blk ao io = .ok () := by
   unfold checkMatchPair at h
   rw [apart_ok hci ha hi] at h
   simp only [Bool.false_eq_true, ite_false, hne] at h
@@ -581,7 +648,7 @@ theorem ir_write_ok {X : Ctx} {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} {ao
   simp only [hk, List.length_map, List.getElem_map] at hm ha hmw hv
   have hlt : irCount ws < io.writes.length := hm
   have ha' : evalSymExpr ρ w.addr = evalSymExpr ρ (io.writes[io.writes.length - 1 - irCount ws]).addr := by
-    simp only [plainWrite, eval_plain hci] at ha; exact ha
+    simp only [plainWrite, eval_sumX, eval_plain hci] at ha; exact ha
   have hmw' : w.mw = (io.writes[io.writes.length - 1 - irCount ws]).mw := hmw
   obtain ⟨hstep, hfr, hmap, _⟩ := hF.step
   refine ⟨?_, ⟨?_, ?_⟩, ?_⟩
@@ -589,7 +656,7 @@ theorem ir_write_ok {X : Ctx} {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} {ao
     simp only at h1
     rw [h1]
     have h2 := write_same (ρ := ρ) (m := ρ.memAt (irCount ws)) ha' hmw' hv
-    simp only [plainWrite, Half.write_low, eval_plain hci] at h2
+    simp only [plainWrite, Half.write_low, eval_sumX, eval_plain hci] at h2
     exact h2.symm
   · intro j hj
     rw [ha']; exact hmap _ hlt j (by rw [← hmw']; exact hj)
@@ -613,7 +680,7 @@ theorem frame_write_ok {X : Ctx} {ρ : SymEnv} (hL : X.L.Ok X.c) (he : ρ.vars e
   · rename_i rel hr
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     rw [frame_off_eval he hr]
-    exact at_in_frame hL h.1 h.2
+    exact at_in_frame hL h.1.1 h.1.2 h.2
   · cases h
 
 theorem pair_logs : PairLogs := by
@@ -635,10 +702,10 @@ theorem pair_logs : PairLogs := by
   · intro r hr
     obtain ⟨ir, hir, hid, ha', hmw⟩ := A64Leaf.readsCovered_mem (ρ := ρ) F.reads (List.mem_map_of_mem hr)
     obtain ⟨ir', hir', rfl⟩ := List.mem_map.mp hir
-    simp only [plainRead, eval_plain hci] at hid ha' hmw
+    simp only [plainRead, eval_sumX, eval_plain hci] at hid ha' hmw
     constructor
     · intro j hj
-      rw [ha', hid]; exact hF.step.2.2.2 ir' hir' j (by rw [← hmw]; exact hj)
+      rw [ha', hid]; exact hF.step.2.2.2.1 ir' hir' j (by rw [← hmw]; exact hj)
     · intro j hj
       rw [ha']; exact hF.reads ir' hir' j (by rw [← hmw]; exact hj)
 
@@ -648,17 +715,14 @@ theorem region_out {L : Layout} {m : Ir.Mem} (hok : m.Ok) (hd : DisjointMem L m)
   | false => rfl
   | true =>
     have hf := hok.fits r hr
-    have h1 : (A64Leaf.regionSpan r).contains (r.base + BitVec.ofNat 64 i) 1 = true := by
-      unfold A64Leaf.Span.contains A64Leaf.regionSpan
-      simp only [Bool.and_eq_true, decide_eq_true_eq, BitVec.toNat_add, BitVec.toNat_ofNat]
-      omega
+    have h1 := A64Leaf.region_contains hf hi
     exact absurd rfl (A64Leaf.span_disjoint_ne (hd r hr).1 h1 h)
 
 theorem mem_rel_of {L : Layout} {c : Code} {m : Ir.Mem} {g g' : MemFn} (hok : m.Ok) (hd : DisjointMem L m)
     (ht : A64Leaf.CodeMatchesText c m) (hag : MemAgree m g)
     (hcode : CodeLoaded c g') (hfm : FrameMapped L g')
-    (hoff : ∀ x, L.frameSpan.contains x 1 = false → g' x = g x) : MemRel L c m g' := by
-  refine ⟨hok, hd, hcode, ht, hfm, ?_⟩
+    (hoff : ∀ x, L.frameSpan.contains x 1 = false → g' x = g x) (hth : m.thread = L.thread) : MemRel L c m g' := by
+  refine ⟨hok, hd, hcode, ht, hfm, ?_, hth⟩
   intro r hr i hi
   have := hag r hr i hi
   simp only at this ⊢
@@ -676,9 +740,10 @@ theorem code_out {L : Layout} {c : Code} (hL : L.Ok c) {i : Nat} (hi : i < c.siz
     simp only [decide_eq_true_eq] at hf
     have h1 : L.codeSpan.contains (c.base + BitVec.ofNat 64 i) 1 = true := by
       rw [hL.code]
+      refine A64Leaf.Span.contains_byte (n := c.size) ?_ hi
       unfold A64Leaf.Span.contains
-      simp only [Bool.and_eq_true, decide_eq_true_eq, BitVec.toNat_add, BitVec.toNat_ofNat]
-      omega
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      exact ⟨⟨Nat.le_refl _, Nat.le_refl _⟩, hf, rfl⟩
     exact absurd rfl (A64Leaf.span_disjoint_ne hL.codeFrame h1 h)
 
 theorem store_eq (m : MemFn) (wd : X64.Width) (a v : BitVec 64) : X64.storeRaw m wd a v = applyMemWrite m (mwOf wd) a v := by
@@ -728,9 +793,9 @@ structure Here (X : Ctx) (ρ : SymEnv) (base : MemFn) (ss : SymState) (m' : Ir.M
   mem : MemRel X.L X.c m' a.mem
 
 theorem frame_ok_parts {fr : Frame} (h : fr.ok = true) :
-    fr.locals ≤ 4080 ∧ ∀ p ∈ fr.saved, p.1 ∈ savable ∧ 8 ≤ p.2 ∧ p.2 ≤ fr.locals := by
+    fr.locals ≤ 2 ^ 30 ∧ ∀ p ∈ fr.saved, p.1 ∈ savable ∧ 8 ≤ p.2 ∧ p.2 ≤ fr.locals := by
   simp only [Frame.ok, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at h
-  exact ⟨h.1.1.1.2, fun p hp => ⟨by simpa using (h.2 p hp).1.1.1, (h.2 p hp).1.1.2, (h.2 p hp).1.2⟩⟩
+  exact ⟨h.1.1.1.1.1.2, fun p hp => ⟨by simpa using (h.1.1.2 p hp).1.1.1, (h.1.1.2 p hp).1.1.2, (h.1.1.2 p hp).1.2⟩⟩
 
 theorem slot_holds {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hM : MemGoal) (H : Here X ρ base ss m' a) {rel : Int} {v : Nat} (h : slotHolds ss rel v = true) :
@@ -788,24 +853,117 @@ theorem same_e {T : Ir.Types} {ci : List (Nat × Bool × Nat)} {ty : Ir.Ty} {mod
     rw [eval_plain hci] at this
     exact this
 
+theorem eval_pick {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} {path : SymCond} (hci : CanonIntsOk ρ ci)
+    (hp : evalSymCond ρ path = true) : ∀ e : SymExpr, evalSymExpr ρ (pickE ci path e) = evalSymExpr ρ e
+  | .const _ | .var _ => rfl
+  | .bin op wd a b => by simp only [pickE, evalSymExpr, eval_pick hci hp a, eval_pick hci hp b]
+  | .un op wd a => by simp only [pickE, evalSymExpr, eval_pick hci hp a]
+  | .extr wd a b lsb => by simp only [pickE, evalSymExpr, eval_pick hci hp a, eval_pick hci hp b]
+  | .load mid mw s wd a => by simp only [pickE, evalSymExpr, eval_pick hci hp a]
+  | .ite c t f => by
+    unfold pickE
+    split
+    · rename_i h
+      have hc : evalSymCond ρ c = false := by
+        cases hv : evalSymCond ρ c with
+        | false => rfl
+        | true => rw [apart_ok hci hp hv] at h; cases h
+      rw [eval_pick hci hp f]
+      simp only [evalSymExpr, hc, Bool.false_eq_true, ite_false]
+    · split
+      · rename_i h
+        have hc : evalSymCond ρ c = true := by
+          cases hv : evalSymCond ρ c with
+          | true => rfl
+          | false => rw [apart_ok hci hp (by rw [A64Leaf.eval_simpNot, hv]; rfl)] at h; cases h
+        rw [eval_pick hci hp t]
+        simp only [evalSymExpr, hc, ite_true]
+      · simp only [evalSymExpr, eval_pick hci hp t, eval_pick hci hp f]
+
+theorem roofE_ok {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) (e : SymExpr) :
+    ((evalSymExpr ρ e).toNat : Int) ≤ roofE ci e := by
+  have h := Range.hi_ok hci (os := []) (fun _ h => by cases h) 3 (Range.keyOf ci false .x e)
+  rw [Range.keyOf_val hci] at h
+  exact h
+
+theorem eval_slim {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) :
+    ∀ e : SymExpr, evalSymExpr ρ (slimE ci e) = evalSymExpr ρ e := by
+  intro e
+  fun_induction slimE ci e with
+  | case1 a b h iha ihb =>
+    have h1 := roofE_ok hci (slimE ci a)
+    have h2 := roofE_ok hci (slimE ci b)
+    rw [iha] at h1
+    rw [ihb] at h2
+    show A64Leaf.evalSymBin .add .w (evalSymExpr ρ (slimE ci a)) (evalSymExpr ρ (slimE ci b)) =
+      A64Leaf.evalSymBin .add .x (evalSymExpr ρ a) (evalSymExpr ρ b)
+    rw [iha, ihb]
+    generalize evalSymExpr ρ a = x at h1 ⊢
+    generalize evalSymExpr ρ b = y at h2 ⊢
+    apply BitVec.eq_of_toNat_eq
+    simp only [A64Leaf.evalSymBin, A64.State.maskWidth, BitVec.toNat_setWidth, BitVec.toNat_add]
+    omega
+  | case2 a b h iha ihb => simp only [evalSymExpr, iha, ihb]
+  | case3 op wd a b h iha ihb => simp only [evalSymExpr, iha, ihb]
+  | case4 k a h iha =>
+    have h1 := roofE_ok hci (slimE ci a)
+    rw [iha] at h1
+    rw [iha]
+    show evalSymExpr ρ a = A64Leaf.zextBv k (evalSymExpr ρ a)
+    generalize evalSymExpr ρ a = x at h1 ⊢
+    unfold A64Leaf.zextBv
+    split
+    · rfl
+    · have h2 : x.toNat < 2 ^ k := by omega
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, Nat.mod_eq_of_lt h2, Nat.mod_eq_of_lt x.isLt]
+  | case5 k a h iha => simp only [evalSymExpr, iha]
+  | case6 op wd a h iha => simp only [evalSymExpr, iha]
+  | case7 wd a b lsb iha ihb => simp only [evalSymExpr, iha, ihb]
+  | case8 c t f iha ihb => simp only [evalSymExpr, iha, ihb]
+  | case9 mid mw s wd a iha => simp only [evalSymExpr, iha]
+  | case10 v => rfl
+  | case11 id => rfl
+
+theorem same_p {T : Ir.Types} {ci : List (Nat × Bool × Nat)} {path : SymCond} {ty : Ir.Ty} {mode : A64Leaf.RepMode} {irE e : SymExpr}
+    {v : Ir.Val} {ρ : SymEnv} (hci : CanonIntsOk ρ ci) (hp : evalSymCond ρ path = true) (h : sameP T ci path ty mode irE e = true)
+    (hv : ValRep T ty v (evalSymExpr ρ irE)) : ValRepAt mode T ty v (evalSymExpr ρ e) := by
+  unfold sameP at h
+  rcases Bool.or_eq_true_iff.mp h with h | h
+  · rcases Bool.or_eq_true_iff.mp h with h | h
+    · exact same_e hci h hv
+    · have := same_e hci h (v := v) (by rw [eval_pick hci hp]; exact hv)
+      rw [eval_pick hci hp] at this
+      exact this
+  · have := same_e hci h (v := v) (by rw [eval_slim hci, eval_pick hci hp]; exact hv)
+    rw [eval_slim hci, eval_pick hci hp] at this
+    exact this
+
 theorem place_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hM : MemGoal) (H : Here X ρ base ss m' a) {p : CutPlace} {e : SymExpr} (h : symPlace ss p = some e) :
     readPlace X.L a p = some (evalSymExpr ρ e) := by
   cases p with
   | reg r => cases h; simp only [readPlace, H.mach.regs]
   | const v => cases h; rfl
+  | addr rel =>
+    cases h
+    unfold readPlace slotE
+    rw [A64Leaf.eval_simpConst]
+    simp only [evalSymExpr, A64Leaf.evalSymBin, A64.State.maskWidth, H.env.entry, Layout.at]
   | slot below wd => exact hM.known X ρ base ss a _ wd e H.env H.log H.mach h
+  | arg off wd => exact hM.known X ρ base ss a _ wd e H.env H.log H.mach h
 
 theorem bind_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hM : MemGoal) (H : Here X ρ base ss m' a) {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci)
+    {path : SymCond} (hp : evalSymCond ρ path = true)
     {args : List (Ir.Vid × Ir.Ty × SymExpr)} {e : Ir.Env} (he : IrEnvFindRel X.T ρ e args) {b : CutBinding}
-    (h : bindOk X.T ci ss args b = true) : BindingHolds X.T X.L a e b := by
+    (h : bindOk X.T ci path ss args b = true) : BindingHolds X.T X.L a e b := by
   unfold bindOk at h
   split at h
-  · rename_i p x hp hx
+  · rename_i p x hf hx
     simp only [Bool.and_eq_true] at h
-    obtain ⟨v, hv, hr⟩ := he b.vid p hp
-    exact ⟨v, _, hv, place_here hM H hx, A64Leaf.keyEq_valRepAt h.1 (same_e hci h.2 hr)⟩
+    obtain ⟨v, hv, hr⟩ := he b.vid p hf
+    exact ⟨v, _, hv, place_here hM H hx, A64Leaf.keyEq_valRepAt h.1 (same_p hci hp h.2 hr)⟩
   · cases h
 
 theorem find_of_args {T : Ir.Types} {ρ : SymEnv} {e : Ir.Env} {args : List (Ir.Vid × Ir.Ty × SymExpr)}
@@ -941,7 +1099,7 @@ theorem implied_ok {T : Ir.Types} {ρ : SymEnv} {e : Ir.Env} {ci : List (Nat × 
 theorem cut_facts {T : Ir.Types} {fr : Frame} {ci : List (Nat × Bool × Nat)} {blk : Ir.Bid} {ss : SymState}
     {path : SymCond} {cs : CutSpec} {args : List (Ir.Vid × Ir.Ty × SymExpr)}
     (h : checkCut T fr ci blk ss path cs args = .ok ()) :
-    inBody fr ss = true ∧ savedOk fr ss = true ∧ (∀ b ∈ cs.bindings, bindOk T ci ss args b = true) ∧
+    inBody fr ss = true ∧ savedOk fr ss = true ∧ (∀ b ∈ cs.bindings, bindOk T ci path ss args b = true) ∧
       ∀ φ ∈ cs.facts, implied ci path args φ = true := by
   unfold checkCut at h
   split at h
@@ -966,8 +1124,8 @@ theorem cut_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir
     (h : checkCut X.T X.fr ci blk ss path cs args = .ok ()) (hpc : a.rip = cs.pc) (h0 : cs.blk ≠ 0) :
     CutRelX64 X.T X.L X.c X.f cs X.a0 (initState X.f cs.blk e m') a := by
   obtain ⟨h1, h2, h3, h4⟩ := cut_facts h
-  refine ⟨H.env.layout, ⟨e, rfl, fun b hb => bind_here hM H hci he (h3 b hb)⟩, fun fr hfr φ hφ => ?_, hpc, H.mem,
-    fun h => absurd h h0, fun _ => ⟨in_body H h1, saved_here hM H h2⟩⟩
+  refine ⟨H.env.layout, ⟨e, rfl, fun b hb => bind_here hM H hci hp he (h3 b hb)⟩, fun fr hfr φ hφ => ?_, hpc, H.mem,
+    fun h => absurd h h0, fun _ => ⟨in_body H h1, saved_here hM H h2⟩, H.mach.fs.trans H.env.thread⟩
   rw [List.mem_singleton.mp hfr]
   exact implied_ok hci hp he (h4 φ hφ)
 
@@ -983,9 +1141,9 @@ theorem goals_mem {cuts : List CutSpec} {ae : OutcomeEnd} {cs : CutSpec} (h : cs
 
 theorem ret_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hX : LeafOk X) (H : Here X ρ base ss m' a) {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci)
-    {blk : Ir.Bid} {val : Option (Ir.Ty × SymExpr)} {v : Option Ir.Val}
-    (h : checkRet X.M X.f ci blk ss val = .ok ()) (hpc : a.rip = X.ret) (hv : RetVal X.M X.f ρ val v) :
-    ExitRelX64 X.M X.f X.L X.c X.a0 v m' a := by
+    {blk : Ir.Bid} {path : SymCond} (hp : evalSymCond ρ path = true) {val : Option (Ir.Ty × SymExpr)} {v : Option Ir.Val}
+    (h : checkRet X.rr X.M X.f ci blk ss path val = .ok ()) (hpc : a.rip = X.ret) (hv : RetVal X.M X.f ρ val v) :
+    ExitAtX64 X.rr X.M X.f X.L X.c X.a0 v m' a := by
   unfold checkRet at h
   split at h
   · cases h
@@ -1005,7 +1163,7 @@ theorem ret_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir
     cases hh : X.M.head? X.f with
     | none => rw [hh] at h1; simp at h1
     | some hd => exact ⟨hd, rfl⟩
-  refine ⟨hpc, ?_, ?_, H.mem, hd, hhd, ?_⟩
+  refine ⟨hpc, ?_, ?_, H.mem, ⟨hd, hhd, ?_⟩, H.mach.fs.trans H.env.thread⟩
   · rw [H.mach.regs, frame_off_eval H.env.entry h2, hX.sp]; rfl
   · intro r hr
     rw [H.mach.regs, is_var (h3 r hr), H.env.orig r hr]
@@ -1026,7 +1184,7 @@ theorem ret_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir
         split at h
         · rename_i hs
           rw [H.mach.regs]
-          exact same_e hci hs hval
+          exact same_p hci hp hs hval
         · cases h
 
 theorem low_mapped {L : Layout} {c : Code} {g : MemFn} (hL : L.Ok c) (hf : FrameMapped L g) {a : BitVec 64}
@@ -1039,7 +1197,7 @@ theorem low_mapped {L : Layout} {c : Code} {g : MemFn} (hL : L.Ok c) (hf : Frame
   have hb := hL.base
   have ht := hL.top
   have h1 := at_toNat hL (rel := L.frame.bodySp) (by simp only [Frame.low, Frame.bodySp]; omega)
-    (by simp only [Frame.bodySp]; omega)
+    (by simp only [Frame.bodySp, Frame.high]; omega)
   rw [← ha] at h1
   simp only [Frame.bytes, Frame.bodySp] at hs h1
   obtain ⟨b, h⟩ := hf (8 + i) (by omega)
@@ -1059,7 +1217,7 @@ theorem call_mem {L : Layout} {c : Code} {m : Ir.Mem} {g : MemFn} (hL : L.Ok c) 
   have ht := hL.top
   have hal := hL.frameFits
   have h1 := at_toNat hL (rel := L.frame.bodySp) (by simp only [Frame.low, Frame.bodySp]; omega)
-    (by simp only [Frame.bodySp]; omega)
+    (by simp only [Frame.bodySp, Frame.high]; omega)
   rw [← ha] at h1
   simp only [Frame.bytes, Frame.bodySp] at hs h1
   rw [store_eq]
@@ -1070,18 +1228,27 @@ theorem call_mem {L : Layout} {c : Code} {m : Ir.Mem} {g : MemFn} (hL : L.Ok c) 
       change j < 8 at hj
       have : L.frameSpan.contains x 1 = true := by
         rw [he]
+        have e : (a - 8#64 + BitVec.ofNat 64 j).toNat = L.frameSpan.base.toNat + (8 + j) := by
+          simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+          omega
         unfold A64Leaf.Span.contains
-        simp only [Bool.and_eq_true, decide_eq_true_eq, BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat]
+        simp only [Bool.and_eq_true, decide_eq_true_eq]
+        rw [e]
+        refine ⟨by omega, by omega, ?_⟩
+        rw [hL.holes]
+        refine List.all_eq_true.mpr fun p hp => ?_
+        have := frame_ok_holes hL.frame hp
+        simp only [Bool.or_eq_true, decide_eq_true_eq]
         omega
       rw [this] at hx; cases hx
-    refine mem_rel_of H.ok H.disjoint H.text H.agree ?_ (fun i hi => apply_some (H.frame i hi)) hoff
+    refine mem_rel_of H.ok H.disjoint H.text H.agree ?_ (fun i hi => apply_some (H.frame i hi)) hoff H.thread
     intro i hi
     rw [hoff _ (code_out hL hi)]
     exact H.code i hi
   · intro rel hr1 hr2
     refine load64_congr (fun j hj => A64Leaf.writeMem_mem_other g _ _ v _ (fun i hi he => ?_))
     change i < 8 at hi
-    have h2 := at_toNat hL (rel := rel) (by simp only [Frame.low, Frame.bodySp] at *; omega) (by omega)
+    have h2 := at_toNat hL (rel := rel) (by simp only [Frame.low, Frame.bodySp] at *; omega) (by simp only [Frame.high]; omega)
     have := congrArg BitVec.toNat he
     simp only [Frame.bodySp] at hr1
     simp only [BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_ofNat] at this
@@ -1108,7 +1275,7 @@ theorem trap_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : I
     cases t with
     | ud2 a' =>
       obtain ⟨rfl, hs⟩ := ht
-      exact ⟨hs.trans hinfo, H.mem⟩
+      exact ⟨hs.trans hinfo, H.mem, H.mach.fs.trans H.env.thread⟩
     | call _ => exact ht.elim
   | call hd k' n =>
     simp only at h
@@ -1128,7 +1295,7 @@ theorem trap_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : I
       obtain ⟨hm1, hm2⟩ := call_mem H.env.layout H.mem (v := back) hsp
       rw [← hmem] at hm1 hm2
       have hfp := (frame_ok_parts H.env.layout.frame).2
-      refine ⟨⟨by rw [C.pc]; exact C.handler, C.rdi, ⟨n, rfl, hn, C.rsi⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩, hm1⟩
+      refine ⟨⟨by rw [C.pc]; exact C.handler, C.rdi, ⟨n, rfl, hn, C.rsi⟩, ?_, ?_, ?_, ?_, ?_, ?_⟩, hm1, C.fs.trans (H.mach.fs.trans H.env.thread)⟩
       · rw [C.rsp, hsp]
         unfold Layout.at
         rw [Int.sub_eq_add_neg, BitVec.ofInt_add, ← BitVec.add_assoc, BitVec.sub_eq_add_neg]
@@ -1149,27 +1316,28 @@ theorem trap_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : I
 theorem last_same (X : Ctx) (ao : Outcome) : (Outcome.last X ao).regs = ao.state.regs ∧
     (Outcome.last X ao).writes = ao.state.writes ∧ (Outcome.last X ao).reads = ao.state.reads ∧
     (Outcome.last X ao).xmm = ao.state.xmm ∧ (Outcome.last X ao).flags = ao.state.flags ∧
-    (Outcome.last X ao).memId = ao.state.memId := by
+    (Outcome.last X ao).memId = ao.state.memId ∧ (Outcome.last X ao).draws = ao.state.draws := by
   unfold Outcome.last
-  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem here_end (hM : MemGoal) {X : Ctx} {fr : Frame} {ci : List (Nat × Bool × Nat)} {ao : Outcome} {io : IrSymOutcome}
     {ρ : SymEnv} {base : MemFn} {m' : Ir.Mem} {a' : X64.State} (F : LogFacts fr ci ao io) (hB : BlockEnv X ρ base)
     (hF : IrFacts X.L X.c ρ io m') (hlog : LogOk X ρ ao.state) (hmach : MachRel ρ base (Outcome.last X ao) a') :
     Here X ρ base { ao.state with pc := a'.rip } m' a' := by
-  obtain ⟨l1, l2, l3, l4, l5, l6⟩ := last_same X ao
+  obtain ⟨l1, l2, l3, l4, l5, l6, l7⟩ := last_same X ao
   have hkept := hM.keep X ρ base ao.state.writes hB hlog.writes
   have hcount := count_eq (ρ := ρ) F hF.all
   have hmemeq : a'.mem = applySymWrites ρ base ao.state.writes := by rw [hmach.mem, l2]
   have hmem : MemRel X.L X.c m' a'.mem := by
     rw [hmemeq]
     exact mem_rel_of hF.ok hF.disjoint hF.text hF.agree hkept.code hkept.frame
-      (fun x hx => by rw [← hcount]; exact hkept.off x hx)
-  refine ⟨hB, ⟨rfl, ?_, ?_, ?_, hmemeq, ?_⟩, ⟨hlog.writes, hlog.reads⟩, hmem⟩
+      (fun x hx => by rw [← hcount]; exact hkept.off x hx) hF.thread
+  refine ⟨hB, ⟨rfl, ?_, ?_, ?_, hmemeq, ?_, ?_, hmach.fs⟩, ⟨hlog.writes, hlog.reads⟩, hmem⟩
   · intro r; have := hmach.regs r; rw [l1] at this; exact this
   · intro r; have := hmach.xmm r; rw [l4] at this; exact this
   · have := hmach.flags; rw [l5] at this; exact this
   · have := hmach.memId; rw [l6, l2] at this; exact this
+  · have := hmach.junk; rw [l7] at this; exact this
 
 theorem pair_ends (hM : MemGoal) : PairEnds := by
   intro X cuts ci blk ao io ρ base m' a' hX hck ha hi hci hB hF hlog hmach hend
@@ -1185,7 +1353,7 @@ theorem pair_ends (hM : MemGoal) : PairEnds := by
     split at hE
     · rename_i hae
       rw [hae] at hend
-      exact fun v hv => ret_here hX H hci hE hend hv
+      exact fun v hv => ret_here hX H hci (by rw [A64Leaf.eval_simpAnd, ha, hi]; rfl) hE hend hv
     · cases hE
   · rename_i k site he
     rw [he]

@@ -108,15 +108,15 @@ variable {X : Ctx} {ρ : SymEnv} {base : X64.MemFn} {ss s2 : SymState} {a : X64.
 theorem MachRel.goFlags {f : SymFlags} {g : X64.Flags} (h : MachRel ρ base ss a) (hf : FlagsRel ρ f g)
     (next : BitVec 64) :
     MachRel ρ base (({ ss with flags := f } : SymState).go next) (({ a with flags := g } : X64.State).go next) :=
-  ⟨rfl, h.regs, h.xmm, hf, h.mem, h.memId⟩
+  ⟨rfl, h.regs, h.xmm, hf, h.mem, h.memId, h.junk, h.fs⟩
 
 theorem MachRel.go (h : MachRel ρ base ss a) (next : BitVec 64) : MachRel ρ base (ss.go next) (a.go next) :=
-  ⟨rfl, h.regs, h.xmm, h.flags, h.mem, h.memId⟩
+  ⟨rfl, h.regs, h.xmm, h.flags, h.mem, h.memId, h.junk, h.fs⟩
 
 theorem MachRel.writeReg (h : MachRel ρ base ss a) (r : X64.Reg) {wd : X64.Width} {e : SymExpr} {v : BitVec 64}
     (hv : X64.trunc wd (evalSymExpr ρ e) = X64.trunc wd v) :
     MachRel ρ base (ss.writeReg r wd e) (a.writeReg r wd v) := by
-  refine ⟨h.pc, ?_, h.xmm, h.flags, h.mem, h.memId⟩
+  refine ⟨h.pc, ?_, h.xmm, h.flags, h.mem, h.memId, h.junk, h.fs⟩
   intro i
   simp only [X64.State.writeReg, X64.State.setReg, SymState.writeReg, SymState.setReg]
   split
@@ -226,10 +226,11 @@ theorem alu_real (hs : OpdSym) (hr : OpdRead) (hw : OpdWrite) : FamilyReal symAl
     have hc := symCond_holds h2 hm.flags hci
     refine ⟨_, ?_, ((m1.mach hm).writeReg dst (v := if evalSymCond ρ k then v else a.readReg dst wd) ?_).go next⟩
     · simp only [X64.execAlu, hv, hc, bind, Except.bind, pure, Except.pure]
-    · change X64.trunc wd (if evalSymCond ρ k then evalSymExpr ρ e else evalSymExpr ρ (simpConst (ss.readReg dst wd))) = _
+    · change X64.trunc wd (if evalSymCond ρ k then evalSymExpr ρ e else evalSymExpr ρ (elseOf k (simpConst (ss.readReg dst wd)))) = _
       split
       · exact ext_trunc he
-      · rw [A64Leaf.eval_simpConst, SymState.readReg, eval_zextE, ← hm.regs dst]; rfl
+      · rename_i hk
+        rw [eval_elseOf (by simpa using hk), A64Leaf.eval_simpConst, SymState.readReg, eval_zextE, ← hm.regs dst]; rfl
   | xchg wd dst src =>
     unfold symAlu at h
     dsimp only at h

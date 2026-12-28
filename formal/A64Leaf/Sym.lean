@@ -11,7 +11,7 @@ inductive SymBin where
   deriving DecidableEq, Repr
 
 inductive SymUn where
-  | not | neg | rev16 | rev32 | rev64 | rbit | clz
+  | not | neg | rev16 | rev32 | rev64 | rbit | clz | ones
   | zext (bits : Nat) | sext (bits : Nat)
   deriving DecidableEq, Repr
 
@@ -67,6 +67,8 @@ structure SymWrite where
   mw : A64.MemWidth
   val : SymExpr
   deriving DecidableEq, Repr
+
+def threadVar : Nat := 10003
 
 structure SymRead where
   memId : Nat
@@ -203,6 +205,10 @@ def zextBv (bits : Nat) (v : BitVec 64) : BitVec 64 :=
 def sextBv (bits : Nat) (v : BitVec 64) : BitVec 64 :=
   if bits ≥ 64 then v else (v.setWidth bits).signExtend 64
 
+def onesBv (v : BitVec 64) : Nat → Nat
+  | 0 => 0
+  | k + 1 => onesBv v k + (v.getLsbD k).toNat
+
 def evalSymUn (op : SymUn) (wd : A64.Width) (a : BitVec 64) : BitVec 64 :=
   match op, wd with
   | .not, _ => A64.State.maskWidth wd (~~~a)
@@ -223,6 +229,8 @@ def evalSymUn (op : SymUn) (wd : A64.Width) (a : BitVec 64) : BitVec 64 :=
   | .rbit, .x => rbitBv a 64
   | .clz, .w => BitVec.ofNat 64 (clzBv a 32)
   | .clz, .x => BitVec.ofNat 64 (clzBv a 64)
+  | .ones, .w => BitVec.ofNat 64 (onesBv a 32)
+  | .ones, .x => BitVec.ofNat 64 (onesBv a 64)
   | .zext bits, _ => A64.State.maskWidth wd (zextBv bits a)
   | .sext bits, _ => A64.State.maskWidth wd (sextBv bits a)
 
@@ -393,6 +401,81 @@ def mkSubFlags (wd : A64.Width) (a b : SymExpr) : SymFlags :=
     z := .cmp .eq wd res (.const 0#64)
     c := .subNoBorrow wd a b
     v := .subOv wd a b }
+
+def cmnView (f : SymFlags) : SymFlags :=
+  match f.v with
+  | .addOv wd a (.const c) =>
+    if f = mkAddFlags wd a (.const c) ∧ 0 < c.toNat ∧ c.toNat < 2 ^ (wd.bits - 1) then
+      mkSubFlags wd a (.const (-c))
+    else f
+  | _ => f
+
+private theorem cmn_neg {n : Nat} {c : BitVec n} (h : 0 < c.toNat) : (-c).toNat = 2 ^ n - c.toNat := by
+  rw [BitVec.toNat_neg]
+  have := c.isLt
+  exact Nat.mod_eq_of_lt (by omega)
+
+private theorem cmn_ov {n : Nat} {x c : BitVec (n + 1)} (h : 0 < c.toNat) (h' : c.toNat < 2 ^ n) :
+    x.toInt - (-c).toInt = x.toInt + c.toInt := by
+  have h1 := cmn_neg h
+  have hp : 2 ^ (n + 1) = 2 * 2 ^ n := by rw [Nat.pow_succ, Nat.mul_comm]
+  rw [BitVec.toInt_eq_toNat_cond (-c), BitVec.toInt_eq_toNat_cond c, h1, hp]
+  rw [ite_eq_right (by omega), ite_eq_left (by omega)]
+  generalize 2 ^ n = p at *
+  omega
+
+private theorem cmn_carry {n : Nat} {x c : BitVec n} (h : 0 < c.toNat) :
+    decide ((-c).toNat ≤ x.toNat) = ((BitVec.ofNat n (x.toNat + c.toNat)).toNat != x.toNat + c.toNat) := by
+  have hx := x.isLt
+  have hc := c.isLt
+  rw [cmn_neg h, BitVec.toNat_ofNat]
+  by_cases hs : x.toNat + c.toNat < 2 ^ n
+  · rw [Nat.mod_eq_of_lt hs, decide_eq_false (by omega)]
+    simp
+  · rw [decide_eq_true (by omega)]
+    have := Nat.mod_lt (x.toNat + c.toNat) (show 0 < 2 ^ n by omega)
+    exact (bne_iff_ne.mpr (by omega)).symm
+
+private theorem cmn_add {n : Nat} (x c : BitVec n) : x - -c = x + c := by
+  rw [BitVec.sub_eq_add_neg, BitVec.neg_neg]
+
+private theorem cmn_low (c : BitVec 64) : (-c).setWidth 32 = -(c.setWidth 32) := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_neg]
+  have := c.isLt
+  omega
+
+private theorem cmn_res_w (x c : BitVec 64) :
+    evalSymBin .sub .w x (-c) = evalSymBin .add .w x c := by
+  simp only [evalSymBin, A64.State.maskWidth]
+  rw [cmn_low]
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_neg, BitVec.toNat_sub, BitVec.toNat_add]
+  omega
+
+theorem eval_cmnView (ρ : SymEnv) (f : SymFlags) : evalSymFlags ρ (cmnView f) = evalSymFlags ρ f := by
+  unfold cmnView
+  split
+  · rename_i wd a c _
+    split
+    · rename_i h
+      obtain ⟨hf, h0, h1⟩ := h
+      rw [hf]
+      cases wd with
+      | x =>
+        have h1 : c.toNat < 2 ^ 63 := h1
+        simp only [mkSubFlags, mkAddFlags, evalSymFlags, evalSymCond, evalSymExpr, evalSubNoBorrow, evalAddCarry, evalSubOv,
+          evalAddOv, evalSymBin, A64.State.maskWidth, cmn_add, cmn_ov (n := 63) h0 h1]
+        exact congrArg (fun b => A64.Nzcv.mk _ _ b _) (cmn_carry h0)
+      | w =>
+        have h1 : c.toNat < 2 ^ 31 := h1
+        have hw : (c.setWidth 32).toNat = c.toNat := by rw [BitVec.toNat_setWidth]; exact Nat.mod_eq_of_lt (by omega)
+        have h0' : 0 < (c.setWidth 32).toNat := hw ▸ h0
+        have h1' : (c.setWidth 32).toNat < 2 ^ 31 := hw ▸ h1
+        simp only [mkSubFlags, mkAddFlags, evalSymFlags, evalSymCond, evalSymExpr, evalSubNoBorrow, evalAddCarry, evalSubOv,
+          evalAddOv, cmn_res_w, cmn_low, cmn_add, cmn_ov (n := 31) h0' h1', cmn_carry (n := 32) h0']
+    · rfl
+  · rfl
 
 def mkLogicFlags (wd : A64.Width) (res : SymExpr) : SymFlags :=
   { n := .bit wd res (wd.bits - 1)
@@ -1589,6 +1672,87 @@ theorem eval_normCond (ρ : SymEnv) (c : SymCond) :
   | addCarry _ _ _ => rfl
   | mulOv _ _ _ _ => rfl
   | bit _ _ _ => rfl
+
+def plainCond (cc : A64.Cond) (f : SymFlags) : SymCond :=
+  match cc with
+  | .ge | .lt | .gt | .le => mkCondExpr cc (cmnView f)
+  | _ => mkCondExpr cc f
+
+theorem eval_plainCond (ρ : SymEnv) (cc : A64.Cond) (f : SymFlags) :
+    evalSymCond ρ (plainCond cc f) = A64.Nzcv.condHolds cc (evalSymFlags ρ f) := by
+  unfold plainCond
+  split <;> first | rw [eval_mkCondExpr, eval_cmnView] | exact eval_mkCondExpr ρ _ f
+
+def foldCond : SymCond → SymCond
+  | .not (.cmp .eq .x (.bin .sub .x (.const a) (.const b)) (.const v)) => if a - b = v then .ff else .tt
+  | .cmp .eq .x (.const a) (.const b) => if a = b then .tt else .ff
+  | c => c
+
+theorem eval_foldCond (ρ : SymEnv) (c : SymCond) : evalSymCond ρ (foldCond c) = evalSymCond ρ c := by
+  unfold foldCond
+  split
+  · rename_i a b v
+    by_cases h : a - b = v <;>
+      simp [h, evalSymCond, evalSymCmp, evalSymExpr, evalSymBin, A64.State.maskWidth]
+  · rename_i a b
+    by_cases h : a = b <;> simp [h, evalSymCond, evalSymCmp, evalSymExpr]
+  · rfl
+
+def pick (b : Bool) (c t : SymCond) : SymCond := if b then simpOr (simpNot c) t else simpAnd c t
+
+theorem eval_pick (ρ : SymEnv) (b : Bool) (c t : SymCond) :
+    evalSymCond ρ (pick b c t) = if evalSymCond ρ c = true then evalSymCond ρ t else b := by
+  unfold pick
+  cases b
+  · rw [ite_eq_right Bool.false_ne_true, eval_simpAnd]
+    cases evalSymCond ρ c <;> simp
+  · rw [ite_eq_left rfl, eval_simpOr, eval_simpNot]
+    cases evalSymCond ρ c <;> simp
+
+def ccmpFlags (c : SymCond) (t : SymFlags) (z : A64.Nzcv) : SymFlags :=
+  { n := pick z.n c t.n
+    z := pick z.z c t.z
+    c := pick z.c c t.c
+    v := pick z.v c t.v }
+
+theorem eval_ccmpFlags (ρ : SymEnv) (c : SymCond) (t : SymFlags) (z : A64.Nzcv) :
+    evalSymFlags ρ (ccmpFlags c t z) = if evalSymCond ρ c = true then evalSymFlags ρ t else z := by
+  simp only [evalSymFlags, ccmpFlags, eval_pick]
+  cases evalSymCond ρ c <;> simp
+
+def isOr : SymCond → Bool
+  | .or _ _ => true
+  | _ => false
+
+def behind (f : SymFlags) : Option (SymCond × SymFlags) :=
+  match f.v with
+  | .and c (.subOv wd a b) => some (c, mkSubFlags wd a b)
+  | .or c (.subOv wd a b) => some (simpNot c, mkSubFlags wd a b)
+  | .and c (.addOv wd a b) => some (c, mkAddFlags wd a b)
+  | .or c (.addOv wd a b) => some (simpNot c, mkAddFlags wd a b)
+  | _ => none
+
+def condExpr (cc : A64.Cond) (f : SymFlags) : SymCond :=
+  match behind f with
+  | some (c, t) =>
+    let z : A64.Nzcv := { n := isOr f.n, z := isOr f.z, c := isOr f.c, v := isOr f.v }
+    if f = ccmpFlags c t z then pick (A64.Nzcv.condHolds cc z) c (normCond (simpNot (simpNot (plainCond cc t))))
+    else plainCond cc f
+  | none => plainCond cc f
+
+theorem eval_condExpr (ρ : SymEnv) (cc : A64.Cond) (f : SymFlags) :
+    evalSymCond ρ (condExpr cc f) = A64.Nzcv.condHolds cc (evalSymFlags ρ f) := by
+  unfold condExpr
+  split
+  · rename_i c t _
+    dsimp only
+    generalize ({ n := isOr f.n, z := isOr f.z, c := isOr f.c, v := isOr f.v } : A64.Nzcv) = z
+    split
+    · rename_i h
+      rw [h, eval_pick, eval_ccmpFlags, eval_normCond, eval_simpNot, eval_simpNot, Bool.not_not, eval_plainCond]
+      cases evalSymCond ρ c <;> simp
+    · exact eval_plainCond ρ cc f
+  · exact eval_plainCond ρ cc f
 
 def exprEq (a b : SymExpr) : Bool := a == b
 

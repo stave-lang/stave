@@ -168,9 +168,13 @@ theorem vex : Local X64.vex := by
   unfold X64.vex X64.shift
   repeat' first | exact modrm _ | local_step
 
+theorem fs : Local X64.fs := by
+  unfold X64.fs X64.mem
+  repeat' local_step
+
 theorem instr : Local X64.instr := by
   unfold X64.instr X64.flow
-  repeat' first | exact prefixes _ | exact vex | exact oneByte _ _ | exact twoByte _ _ | local_step
+  repeat' first | exact prefixes _ | exact vex | exact fs | exact oneByte _ _ | exact twoByte _ _ | local_step
 
 end Local
 

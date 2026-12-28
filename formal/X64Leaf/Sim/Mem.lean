@@ -79,7 +79,7 @@ theorem frame_addr {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X ρ 
 
 theorem frame_write_range {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X ρ base) {e : SymExpr} {rel : Int}
     {n : Nat} (hn : 0 < n) (h : frameOff e = some rel) (hc : X.L.frameSpan.contains (evalSymExpr ρ e) n = true) :
-    X.L.frame.low ≤ rel ∧ rel + (n : Int) ≤ 8 := by
+    X.L.frame.low ≤ rel ∧ rel + (n : Int) ≤ X.L.frame.high ∧ X.L.frame.clear rel n = true := by
   rw [frame_addr henv h] at hc
   exact at_rel_of_contains henv.layout hn (frameOff_range h) hc
 
@@ -89,7 +89,7 @@ theorem mwBytes_le (mw : A64.MemWidth) : mw.bytes ≤ 8 := by cases mw <;> decid
 
 theorem readFrame_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X ρ base) {ws : List SymWrite}
     {rel : Int} {wd : Width} {e : SymExpr} (hw : WritesOk X ρ ws) (h : readFrame ws rel wd = some e) :
-    X.L.frame.low ≤ rel ∧ rel + (wd.bytes : Int) ≤ 8 ∧
+    X.L.frame.low ≤ rel ∧ rel + (wd.bytes : Int) ≤ X.L.frame.high ∧ X.L.frame.clear rel wd.bytes = true ∧
       X64.load (applySymWrites ρ base ws) wd (X.L.at rel) = some (evalSymExpr ρ e) := by
   induction ws with
   | nil => cases h
@@ -99,13 +99,13 @@ theorem readFrame_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
     | irMem =>
       obtain ⟨hws, hok⟩ := writesOk_ir hs hw
       rw [hs] at h
-      obtain ⟨h1, h2, h3⟩ := ih hws h
-      refine ⟨h1, h2, ?_⟩
+      obtain ⟨h1, h2, h4, h3⟩ := ih hws h
+      refine ⟨h1, h2, h4, ?_⟩
       rw [← h3]
       refine load_congr fun j hj => ?_
       refine A64Leaf.applyMemWrite_byte_other _ _ _ _ _ (fun i hi he => ?_)
       have ha := hok.reach.frame i hi
-      rw [← he, contains_byte (at_contains henv.layout (bytes_pos wd) h1 h2) hj] at ha
+      rw [← he, contains_byte (at_contains henv.layout (bytes_pos wd) h1 h2 h4) hj] at ha
       cases ha
     | frame =>
       obtain ⟨hws, hin⟩ := writesOk_frame hs hw
@@ -116,14 +116,14 @@ theorem readFrame_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
       | some rw' =>
         rw [ho] at h
         dsimp only at h
-        obtain ⟨hr1, hr2⟩ := frame_write_range henv (mwBytes_pos _) ho hin
+        obtain ⟨hr1, hr2, hr3⟩ := frame_write_range henv (mwBytes_pos _) ho hin
         have hwa := frame_addr henv ho
         have hb8 := mwBytes_le w.mw
         have hwp := bytes_pos wd
         split at h
         · rename_i hc
           cases h
-          refine ⟨by omega, by omega, ?_⟩
+          refine ⟨by omega, by omega, A64Leaf.Holes.apart_part hr3 (by omega) (by omega), ?_⟩
           rw [eval_cutE ρ _ (by omega)]
           refine load_of_bytes fun j hj => ?_
           rw [at_add]
@@ -133,8 +133,8 @@ theorem readFrame_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
           rw [hx, A64Leaf.applyMemWrite_byte_at _ _ _ _ _ (by omega), Nat.mul_add, BitVec.shiftRight_add]
         · split at h
           · rename_i hd
-            obtain ⟨h1, h2, h3⟩ := ih hws h
-            refine ⟨h1, h2, ?_⟩
+            obtain ⟨h1, h2, h4, h3⟩ := ih hws h
+            refine ⟨h1, h2, h4, ?_⟩
             rw [← h3]
             refine load_congr fun j hj => ?_
             refine A64Leaf.applyMemWrite_byte_other _ _ _ _ _ (fun i hi he => ?_)
@@ -146,7 +146,7 @@ theorem readFrame_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
 theorem mem_known : FrameKnown := by
   intro X ρ base ss a rel wd e henv hlog hm h
   rw [hm.mem]
-  exact (readFrame_ok henv hlog.writes h).2.2
+  exact (readFrame_ok henv hlog.writes h).2.2.2
 
 theorem eval_loadE (ρ : SymEnv) (id : Nat) (wd : Width) (signed : Bool) (addr : SymExpr) {v : BitVec 64}
     (h : X64.load (ρ.memAt id) wd (evalSymExpr ρ addr) = some v) :
@@ -190,12 +190,12 @@ theorem extV_of_trunc {signed : Bool} {wd : Width} {v w : BitVec 64} (h : X64.tr
   · exact sext_of_trunc h
 
 theorem has_range {fr : Frame} {rel : Int} {n : Nat} (h : fr.has rel n = true) :
-    fr.low ≤ rel ∧ rel + (n : Int) ≤ 8 := by
+    fr.low ≤ rel ∧ rel + (n : Int) ≤ fr.high ∧ fr.clear rel n = true := by
   simp only [Frame.has, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact h
+  exact ⟨h.1.1, h.1.2, h.2⟩
 
 theorem untouched_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X ρ base) {ws : List SymWrite}
-    {rel : Int} {n : Nat} (h1 : X.L.frame.low ≤ rel) (h2 : rel + (n : Int) ≤ 8) (hw : WritesOk X ρ ws)
+    {rel : Int} {n : Nat} (h1 : X.L.frame.low ≤ rel) (h2 : rel + (n : Int) ≤ X.L.frame.high) (h3 : X.L.frame.clear rel n = true) (hw : WritesOk X ρ ws)
     (h : untouched ws rel n = true) (j : Nat) (hj : j < n) :
     applySymWrites ρ base ws (X.L.at rel + BitVec.ofNat 64 j) = base (X.L.at rel + BitVec.ofNat 64 j) := by
   induction ws with
@@ -209,7 +209,7 @@ theorem untouched_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
       rw [← ih hws h]
       refine A64Leaf.applyMemWrite_byte_other _ _ _ _ _ (fun i hi he => ?_)
       have ha := hok.reach.frame i hi
-      rw [← he, contains_byte (at_contains henv.layout (by omega) h1 h2) hj] at ha
+      rw [← he, contains_byte (at_contains henv.layout (by omega) h1 h2 h3) hj] at ha
       cases ha
     | frame =>
       obtain ⟨hws, hin⟩ := writesOk_frame hs hw
@@ -220,7 +220,7 @@ theorem untouched_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X �
       | some rw' =>
         rw [ho] at h
         simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-        obtain ⟨hr1, hr2⟩ := frame_write_range henv (mwBytes_pos _) ho hin
+        obtain ⟨hr1, hr2, _⟩ := frame_write_range henv (mwBytes_pos _) ho hin
         have hwa := frame_addr henv ho
         rw [← ih hws h.2]
         refine A64Leaf.applyMemWrite_byte_other _ _ _ _ _ (fun i hi he => ?_)
@@ -235,14 +235,14 @@ theorem pieceE_ok {X : Ctx} {ρ : SymEnv} {base : MemFn} (henv : BlockEnv X ρ b
   split at h
   · rename_i x hx
     cases h
-    exact (readFrame_ok henv hw hx).2.2
+    exact (readFrame_ok henv hw hx).2.2.2
   · split at h
     · rename_i hc
       cases h
       simp only [Bool.and_eq_true] at hc
-      obtain ⟨h1, h2⟩ := has_range hc.1
-      have hu := untouched_ok henv h1 h2 hw hc.2
-      have hin := at_contains henv.layout (bytes_pos wd) h1 h2
+      obtain ⟨h1, h2, h3⟩ := has_range hc.1
+      have hu := untouched_ok henv h1 h2 h3 hw hc.2
+      have hin := at_contains henv.layout (bytes_pos wd) h1 h2 h3
       obtain ⟨v, hv, ht⟩ := load_some (m := base) (wd := wd) (a := X.L.at rel) (fun j hj => by
         obtain ⟨i, hi, he⟩ := in_frame_offset (contains_byte hin hj)
         rw [he]; exact henv.frame i hi)
@@ -369,8 +369,10 @@ theorem symLoad_shape {fr : Frame} {ss ss' : SymState} {wd : Width} {signed : Bo
   split at h
   · split at h
     · split at h
-      · cases h; exact ⟨[], rfl⟩
-      · cases h
+      · cases h; exact ⟨[_], rfl⟩
+      · split at h
+        · cases h; exact ⟨[], rfl⟩
+        · cases h
     · cases h
   · cases h; exact ⟨[_], rfl⟩
 
@@ -378,20 +380,11 @@ theorem symLoad_real {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState} 
     {wd : Width} {signed : Bool} {addr e : SymExpr} (henv : BlockEnv X ρ base)
     (h : symLoad X.fr ss wd signed addr = .ok (e, ss')) (hlog : LogOk X ρ ss') (hm : MachRel ρ base ss a) :
     ∃ v, X64.load a.mem wd (evalSymExpr ρ addr) = some v ∧ X64.trunc wd v = v ∧ evalSymExpr ρ e = extV signed wd v := by
-  unfold symLoad at h
-  split at h
-  · rename_i rel ho
-    split at h
-    · split at h
-      · rename_i x hx
-        cases h
-        have hl := frameLoad_ok henv hlog.writes hx
-        rw [← hm.mem] at hl
-        rw [frame_addr henv ho]
-        exact ⟨_, hl, load_trunc hl, eval_readE ρ signed wd x⟩
-      · cases h
-    · cases h
-  · cases h
+  have far : (.ok (loadE ss.memId wd signed (simpConst addr),
+      { ss with reads := ⟨ss.memId, simpConst addr, mwOf wd⟩ :: ss.reads }) : Except Refusal (SymExpr × SymState)) = .ok (e, ss') →
+      ∃ v, X64.load a.mem wd (evalSymExpr ρ addr) = some v ∧ X64.trunc wd v = v ∧ evalSymExpr ρ e = extV signed wd v := by
+    intro h
+    cases h
     have hr := hlog.reads ⟨ss.memId, simpConst addr, mwOf wd⟩ (List.mem_cons_self ..)
     have hk := mem_keep X ρ base ss.writes henv hlog.writes
     simp only [mwOf_bytes, A64Leaf.eval_simpConst] at hr
@@ -401,6 +394,22 @@ theorem symLoad_real {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss ss' : SymState} 
       refine load_congr fun j hj => ?_
       rw [hk.off _ (hr.frame j hj), hm.memId]
     · exact eval_loadE ρ _ _ _ _ (by rw [A64Leaf.eval_simpConst]; exact hv)
+  unfold symLoad at h
+  split at h
+  · rename_i rel ho
+    split at h
+    · split at h
+      · exact far h
+      · split at h
+        · rename_i x hx
+          cases h
+          have hl := frameLoad_ok henv hlog.writes hx
+          rw [← hm.mem] at hl
+          rw [frame_addr henv ho]
+          exact ⟨_, hl, load_trunc hl, eval_readE ρ signed wd x⟩
+        · cases h
+    · cases h
+  · exact far h
 
 
 theorem symStore_shape {fr : Frame} {ss ss' : SymState} {wd : Width} {addr val : SymExpr}
@@ -409,7 +418,9 @@ theorem symStore_shape {fr : Frame} {ss ss' : SymState} {wd : Width} {addr val :
   split at h
   · split at h
     · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, List.suffix_cons ..⟩
-    · cases h
+    · split at h
+      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, List.suffix_cons ..⟩
+      · cases h
   · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, List.suffix_cons ..⟩
 
 theorem held_real {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} {rel : Int}
@@ -439,7 +450,9 @@ theorem symStore_not_below_red_zone {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss s
   simp only [symStore, ho] at h
   split at h
   · rename_i hh; exact ⟨frame_addr henv ho, held_real henv hm (Bool.and_eq_true _ _ ▸ hh).2⟩
-  · cases h
+  · split at h
+    · rename_i hh; exact ⟨frame_addr henv ho, held_real henv hm (Bool.and_eq_true _ _ ▸ hh).2⟩
+    · cases h
 
 theorem ReadsMore.log {X : Ctx} {ρ : SymEnv} {ss ss' : SymState} (h : ReadsMore ss ss') (hl : LogOk X ρ ss') :
     LogOk X ρ ss := by
@@ -449,7 +462,7 @@ theorem ReadsMore.log {X : Ctx} {ρ : SymEnv} {ss ss' : SymState} (h : ReadsMore
 theorem ReadsMore.mach {ρ : SymEnv} {base : MemFn} {ss ss' : SymState} {a : X64.State} (h : ReadsMore ss ss')
     (hm : MachRel ρ base ss a) : MachRel ρ base ss' a := by
   obtain ⟨rs, rfl⟩ := h
-  exact ⟨hm.pc, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩
+  exact ⟨hm.pc, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
 
 theorem WritesMore.log {X : Ctx} {ρ : SymEnv} {ss ss' : SymState} (h : WritesMore ss ss') (hl : LogOk X ρ ss') :
     LogOk X ρ ss := hl.mono h.writes (by rw [h.reads]; exact List.suffix_refl _)
@@ -475,6 +488,18 @@ theorem symStore_real {X : Ctx} {ρ : SymEnv} {base : MemFn} {fr : Frame} {ss ss
     change _ = applyMemWrite _ (mwOf wd) (evalSymExpr ρ (simpConst addr)) (evalSymExpr ρ (narrowE wd e))
     rw [A64Leaf.eval_simpConst, eval_narrowE]
     exact apply_of_trunc _ _ (by rw [trunc_trunc, hv])
+  have far : (.ok { ss with
+        memId := ss.memId + 1
+        writes := ⟨ss.memId, .irMem, simpConst addr, mwOf wd, narrowE wd e⟩ :: ss.writes } : Except Refusal SymState) = .ok ss' →
+      X64.mapped a.mem (evalSymExpr ρ addr) wd.bytes = true ∧
+      MachRel ρ base ss' { a with mem := X64.storeRaw a.mem wd (evalSymExpr ρ addr) v } := by
+    intro h
+    cases h
+    have hr := (writesOk_ir rfl hlog.writes).2.reach
+    simp only [mwOf_bytes, A64Leaf.eval_simpConst] at hr
+    refine ⟨mapped_iff.mpr fun j hj => ?_, hm.pc, hm.regs, hm.xmm, hm.flags, hmem _ _, ?_, hm.junk, hm.fs⟩
+    · rw [hk.off _ (hr.frame j hj)]; exact hr.mapped j hj
+    · exact (congrArg (· + 1) hm.memId).trans (irCount_ir rfl).symm
   unfold symStore at h
   split at h
   · split at h
@@ -482,14 +507,11 @@ theorem symStore_real {X : Ctx} {ρ : SymEnv} {base : MemFn} {fr : Frame} {ss ss
       have hin := (writesOk_frame rfl hlog.writes).2
       simp only [mwOf_bytes, A64Leaf.eval_simpConst] at hin
       exact ⟨kept_mapped hk hin, hm.pc, hm.regs, hm.xmm, hm.flags, hmem _ _,
-        hm.memId.trans (irCount_frame rfl).symm⟩
-    · cases h
-  · cases h
-    have hr := (writesOk_ir rfl hlog.writes).2.reach
-    simp only [mwOf_bytes, A64Leaf.eval_simpConst] at hr
-    refine ⟨mapped_iff.mpr fun j hj => ?_, hm.pc, hm.regs, hm.xmm, hm.flags, hmem _ _, ?_⟩
-    · rw [hk.off _ (hr.frame j hj)]; exact hr.mapped j hj
-    · exact (congrArg (· + 1) hm.memId).trans (irCount_ir rfl).symm
+        hm.memId.trans (irCount_frame rfl).symm, hm.junk, hm.fs⟩
+    · split at h
+      · exact far h
+      · cases h
+  · exact far h
 
 theorem mem_opdSym : OpdSym := by
   constructor
@@ -535,7 +557,7 @@ theorem mem_opdRead : OpdRead := by
 theorem machRel_setReg {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} (hm : MachRel ρ base ss a)
     (r : X64.Reg) {e : SymExpr} {v : BitVec 64} (h : v = evalSymExpr ρ e) :
     MachRel ρ base (ss.setReg r e) (a.setReg r v) := by
-  refine ⟨hm.pc, fun i => ?_, hm.xmm, hm.flags, hm.mem, hm.memId⟩
+  refine ⟨hm.pc, fun i => ?_, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
   simp only [X64.State.setReg, SymState.setReg]
   split
   · exact h
@@ -545,7 +567,7 @@ theorem machRel_setX {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State
     (r : X64.XReg) {e : SymExpr × SymExpr} {v : BitVec 128}
     (h : v = X64.joinX (evalSymExpr ρ e.2) (evalSymExpr ρ e.1)) :
     MachRel ρ base (ss.setX r e) (a.setX r v) := by
-  refine ⟨hm.pc, hm.regs, fun i => ?_, hm.flags, hm.mem, hm.memId⟩
+  refine ⟨hm.pc, hm.regs, fun i => ?_, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
   simp only [X64.State.setX, SymState.setX]
   split
   · exact h
@@ -553,7 +575,7 @@ theorem machRel_setX {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State
 
 theorem machRel_go {ρ : SymEnv} {base : MemFn} {ss : SymState} {a : X64.State} (hm : MachRel ρ base ss a)
     (next : BitVec 64) : MachRel ρ base (ss.go next) (a.go next) :=
-  ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩
+  ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩
 
 theorem mem_opdWrite : OpdWrite := by
   intro X ρ base ss ss' a next wd o e v henv h hlog hm hv
@@ -965,6 +987,13 @@ theorem mem_sym : FamilySym symMem := by
       exact (mem_opdSym.2 _ _ _ _ _ _ _ h1).grows.go _
     · cases h
   | xmovLow dst src => cases h; exact ((Grows.refl _).setX _ _).go _
+  | fsLoad dst disp =>
+    simp only [symMem] at h
+    split at h
+    · cases h
+    · rename_i v s1 h1
+      cases h
+      exact ((symLoad_shape h1).grows.setReg _ _).go _
 
 theorem mem_real : FamilyReal symMem X64.execMem := by
   intro X ρ base ss ss' a next i henv h hlog _ _ hm
@@ -1006,6 +1035,18 @@ theorem mem_real : FamilyReal symMem X64.execMem := by
     cases h
     refine ⟨_, rfl, machRel_go (machRel_setX hm dst ?_) next⟩
     rw [hm.xmm, lowX_join]; rfl
+  | fsLoad dst disp =>
+    simp only [symMem] at h
+    split at h
+    · cases h
+    · rename_i e s1 h1
+      cases h
+      have r1 := symLoad_shape h1
+      obtain ⟨v, hv, _, ev⟩ := symLoad_real henv h1 (hlog.same rfl rfl) hm
+      rw [eval_offE, evalSymExpr, ← hm.fs] at hv
+      refine ⟨_, ?_, machRel_go (machRel_setReg (r1.mach hm) dst (v := v) ?_) next⟩
+      · simp only [X64.execMem, X64.State.readMem, hv, Except.map]
+      · rw [ev]; rfl
 
 theorem memGoal : MemGoal := ⟨mem_opdSym, mem_opdRead, mem_opdWrite, mem_sym, mem_real, mem_known, mem_keep⟩
 
@@ -1013,7 +1054,8 @@ def memMore : List X64.MemInstr := [
   .xload false 0 ⟨.reg 5, none, -24#64⟩, .xload false 0 ⟨.reg 3, none, 0#64⟩, .xload true 0 ⟨.reg 5, none, -32#64⟩,
   .xstore false ⟨.reg 5, none, -24#64⟩ 0, .xstore false ⟨.reg 3, none, 8#64⟩ 0, .xstore true ⟨.reg 5, none, -32#64⟩ 0,
   .xmov 1 0, .pxor 0 (.reg 0), .pxor 0 (.reg 1), .toX .q 0 (.reg 0), .ofX .q (.reg 0) 0, .push (.imm 7#64),
-  .push (rbpSlot (-24#64)), .pop (rbpSlot (-24#64)), .xmovLow 0 1]
+  .push (rbpSlot (-24#64)), .pop (rbpSlot (-24#64)), .xmovLow 0 1,
+  .fsLoad 0 0#64, .fsLoad 9 8#64]
 
 theorem accepts_of_all {ι : Type} {sym : Frame → SymState → BitVec 64 → ι → Except Refusal SymState} {ss : SymState}
     {is : List ι} (h : is.all (fun i => (sym frame0 ss 0x1004#64 i).toOption.isSome) = true) : Accepts sym ss is :=

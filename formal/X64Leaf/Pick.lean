@@ -44,9 +44,9 @@ theorem spoilt : (checkLeafX64 {} (mod .opt after) (code 2) hint TrapEnv.bytesOn
   decide +kernel
 
 def layout : Layout where
-  codeSpan := ⟨0x1000#64, 25⟩
-  frameSpan := ⟨0x3fe0#64, 32⟩
-  guardSpan := ⟨0x3000#64, 256⟩
+  codeSpan := ⟨0x1000#64, 25, []⟩
+  frameSpan := ⟨0x3fe0#64, 32, []⟩
+  guardSpan := ⟨0x3000#64, 256, []⟩
   entrySp := 0x3ff8#64
   frame := frameOfHint hint
 
@@ -87,10 +87,12 @@ theorem ready : Entry (mod .opt before) 0 layout (code 1) [.addr 0x6000#64] memo
       have h : ∀ i < 8, state.mem (0x6000#64 + BitVec.ofNat 64 i) = some 7#8 := by decide +kernel
       intro r hr i hi
       cases List.mem_singleton.mp hr
-      exact ⟨⟨_, h i hi⟩, fun b hb => by rw [unread] at hb; cases hb⟩ }
+      exact ⟨⟨_, h i hi⟩, fun b hb => by rw [unread] at hb; cases hb⟩
+    thread := rfl }
   pc := rfl
   sp := rfl
   retOut := by decide +kernel
+  fs := rfl
 
 theorem holds (W : Ir.World) : ∃ ch s, Ir.start (mod .opt before) ch 0 [.addr 0x6000#64] memory = some s ∧
     Matched W (mod .opt before) 0 layout (code 1) TrapEnv.bytesOnly state s :=

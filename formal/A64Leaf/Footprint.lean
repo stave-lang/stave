@@ -107,6 +107,7 @@ structure Extra (p : Ir.Word) (x : UInt8) (n m : Ir.Mem) : Prop where
   kept : m.byte p = some x
   away : ∀ r ∈ n.live, r.has p 1 = false
   fits : ∀ r ∈ n.live, r.base.toNat + r.size ≤ 2 ^ 64
+  thread : m.thread = n.thread
 
 theorem Extra.reach {p : Ir.Word} {x : UInt8} {n m : Ir.Mem} (h : Extra p x n m)
     {a : Ir.Word} {k : Nat} {w : Bool} (hn : n.reach a k w = none) : m.reach a k w = none := by
@@ -156,6 +157,7 @@ theorem Extra.write {p : Ir.Word} {x : UInt8} {n m : Ir.Mem} (h : Extra p x n m)
   kept := by rw [mem_byte_write_other m a cs p (fun j hj => h.miss hn hj)]; exact h.kept
   away := by rw [Ir.Mem.write_live]; exact h.away
   fits := by rw [Ir.Mem.write_live]; exact h.fits
+  thread := by rw [mem_thread_write, mem_thread_write]; exact h.thread
 
 theorem load_local {T : Ir.Types} {t : Ir.Ty} {n : Nat} {r s : Ir.Raw}
     (hs : scalarByteWidth T t = some n) (h : ∀ j, j < n → r j = s j) : T.load t r = T.load t s := by
@@ -195,7 +197,7 @@ theorem act_extra {p : Ir.Word} {x : UInt8} {n m : Ir.Mem} (h : Extra p x n m)
     {F : Ir.Fixed} {B : Ir.Tables} {fill : Ir.Raw} {op : Ir.Op} {ty : Option Ir.Ty}
     {tys : List (Option Ir.Ty)} {as : List Ir.Val}
     (hl : isLeafOp op = true)
-    (hty : op = .load → scalarByteWidth B.types (ty.getD 0) = some (B.types.lay (ty.getD 0)).size) :
+    (hty : op = .load ∨ op = .threadBlock → scalarByteWidth B.types (ty.getD 0) = some (B.types.lay (ty.getD 0)).size) :
     (∀ v n', Ir.act F B n fill op ty tys as = .val v n' →
       ∃ m', Ir.act F B m fill op ty tys as = .val v m' ∧ Extra p x n' m') ∧
     (∀ k, Ir.act F B n fill op ty tys as = .trap k → Ir.act F B m fill op ty tys as = .trap k) ∧
@@ -223,9 +225,28 @@ theorem act_extra {p : Ir.Word} {x : UInt8} {n m : Ir.Mem} (h : Extra p x n m)
         refine ⟨m, ?_, h⟩
         rw [h.reach hr]
         dsimp only
-        rw [load_local (hty rfl) fun j hj => ?_]
+        rw [load_local (hty (.inl rfl)) fun j hj => ?_]
         unfold Ir.Mem.raw
         rw [h.bytes _ fun he => h.miss hr hj he.symm]
+    case threadBlock =>
+      dsimp only
+      rw [h.thread]
+      split
+      · unfold Ir.loadAt
+        split
+        · exact ⟨fun _ _ e => (by cases e), fun _ e => (by cases e), fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+        · rename_i hr
+          refine ⟨fun v n' e => ?_, fun _ e => (by cases e), fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+          cases e
+          refine ⟨m, ?_, h⟩
+          rw [h.reach hr]
+          dsimp only
+          rw [load_local (hty (.inr rfl)) fun j hj => ?_]
+          unfold Ir.Mem.raw
+          rw [h.bytes _ fun he => h.miss hr hj he.symm]
+      · refine ⟨fun v n' e => ?_, fun _ e => (by cases e), fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+        cases e
+        exact ⟨m, rfl, h⟩
     case store =>
       dsimp only
       unfold Ir.storeAt
@@ -255,6 +276,14 @@ theorem act_extra {p : Ir.Word} {x : UInt8} {n m : Ir.Mem} (h : Extra p x n m)
       · exact ⟨fun _ _ e => (by cases e), fun _ e => e, fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
     case panic k =>
       exact ⟨fun _ _ e => (by cases e), fun _ e => e, fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+    case get =>
+      dsimp only
+      repeat' split
+      all_goals first
+        | exact ⟨fun _ _ e => (by cases e), fun _ e => e, fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+        | (refine ⟨fun v n' e => ?_, fun _ e => (by cases e), fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
+           cases e
+           exact ⟨m, rfl, h⟩)
     all_goals
       refine ⟨fun v n' e => ?_, fun _ e => (by cases e), fun _ _ _ e => (by cases e), fun _ _ e => (by cases e)⟩
       cases e
@@ -264,7 +293,7 @@ def LeafBody (M : Ir.Module) (f : Ir.FnId) : Prop :=
   ∀ (bi : Nat) (b : Ir.Block), M.block? f bi = some b → ∀ i ∈ b.insts.toList, isLeafOp i.op = true ∧ i.op ≠ .slot
 
 def LoadsSized (M : Ir.Module) (f : Ir.FnId) : Prop :=
-  ∀ (bi : Nat) (b : Ir.Block), M.block? f bi = some b → ∀ i ∈ b.insts.toList, i.op = .load →
+  ∀ (bi : Nat) (b : Ir.Block), M.block? f bi = some b → ∀ i ∈ b.insts.toList, i.op = .load ∨ i.op = .threadBlock →
     scalarByteWidth M.tab.types (i.ty.getD 0) = some (M.tab.types.lay (i.ty.getD 0)).size
 
 theorem checkLeafBodyOps_sized {M : Ir.Module} {blocks : Array Ir.Block}
@@ -283,8 +312,7 @@ theorem loadsSized_sound {M : Ir.Module} {f : Ir.FnId} {blocks : Array Ir.Block}
   unfold loadsSized at h
   have hm : b ∈ blocks.toList := Array.mem_toList_iff.mpr (Array.mem_of_getElem? hb)
   have h1 := List.all_eq_true.mp (List.all_eq_true.mp h b hm) i hi
-  rw [hop] at h1
-  simpa using h1
+  rcases hop with hop | hop <;> rw [hop] at h1 <;> simpa using h1
 
 theorem close_nil (m : Ir.Mem) : m.close [] = m := by
   show Ir.Mem.mk m.bytes (m.live.filter fun x => decide (x ∉ [])) m.thread = m
@@ -388,7 +416,16 @@ theorem init_extra {M : Ir.Module} {fr : Ir.Frame} {n m : Ir.Mem} {p : Ir.Word} 
         by_cases he : q = p
         · rw [he, h.kept]; rfl
         · rw [h.bytes _ he]; exact hn
-      · rw [ite_eq_right ho]; trivial
+      · rw [ite_eq_right ho] at hi ⊢
+        by_cases ht : (i.op == Ir.Op.threadBlock && M.tab.selfThread) = true
+        · rw [ite_eq_left ht] at hi ⊢
+          intro j hj
+          have hn := hi j hj
+          rw [h.thread]
+          by_cases he : n.thread + BitVec.ofNat 64 j = p
+          · rw [he, h.kept]; rfl
+          · rw [h.bytes _ he]; exact hn
+        · rw [ite_eq_right ht]; trivial
 
 theorem ends_extra {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {p : Ir.Word} {x : UInt8}
     (hb : LeafBody M f) (hz : LoadsSized M f) {s : Ir.State} {e : Ir.End} (hr : IrEndsInit W M s e) :
@@ -438,6 +475,7 @@ theorem extraMem_extra {m0 : Ir.Mem} {p : Ir.Word} {x : UInt8} (hok : m0.Ok)
   kept := by rw [extraMem_byte, ite_eq_left rfl]
   away := haway
   fits := hok.fits
+  thread := rfl
 
 theorem has_of_byte {r : Ir.Region} {i : Nat} (hf : r.base.toNat + r.size ≤ 2 ^ 64) (hi : i < r.size) :
     r.has (r.base + BitVec.ofNat 64 i) 1 = true := by
@@ -481,7 +519,7 @@ theorem extraMem_ok {m0 : Ir.Mem} {p : Ir.Word} {x : UInt8} (hok : m0.Ok)
       simp only [bne_iff_ne, ne_eq]
       omega
 
-def Layout.unguarded (L : Layout) : Layout := { L with guardSpan := ⟨0#64, 0⟩ }
+def Layout.unguarded (L : Layout) : Layout := { L with guardSpan := ⟨0#64, 0, []⟩ }
 
 def Untouched (L : Layout) (m0 : Ir.Mem) (a0 : A64.State) (mem' : BitVec 64 → Option (BitVec 8)) : Prop :=
   ∀ (p : BitVec 64) (b : BitVec 8), a0.mem p = some b → L.frameSpan.contains p 1 = false →
@@ -502,22 +540,26 @@ theorem entry_extra {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args 
   obtain ⟨h, b0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, hok, hL, hdis, hcode, htext, hfr, hag, h13, h14, h15⟩ := hEntry
   obtain ⟨l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11⟩ := hL
   have hp := p.isLt
-  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0⟩ = true := by
+  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0, []⟩ = true := by
     intro s
     unfold Span.disjoint
     simp
   refine ⟨h, b0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, extraMem_ok hok haway,
-    ⟨l1, l2, l3, l4, rfl, l6, hz _, hz _, l9, l10, l11⟩, ?_, hcode, ?_, hfr, ?_, h13, h14, h15⟩
-  · intro r hr
+    ⟨l1, l2, l3, l4, rfl, l6, hz _, hz _, l9, l10, l11⟩, ?_, hcode, ?_, ⟨hfr.mapped, hfr.block⟩, ?_, h13, h14, h15⟩
+  · refine ⟨hdis.thread, fun r hr => ?_⟩
     rcases List.mem_cons.mp hr with rfl | hr
     · refine ⟨?_, hz _, fun _ => ?_⟩
-      · show Span.disjoint ⟨p, 1⟩ L.frameSpan = true
+      · show Span.disjoint ⟨p, 1, []⟩ L.frameSpan = true
         unfold Span.contains at hf
         unfold Span.disjoint
         simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hf
         simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
-        omega
-      · show Span.disjoint ⟨p, 1⟩ L.codeSpan = true
+        rcases hf with (hf | hf) | hf | hf
+        · omega
+        · omega
+        · omega
+        · exact .inr (.inr (Holes.within_of_byte hf))
+      · show Span.disjoint ⟨p, 1, []⟩ L.codeSpan = true
         rw [l1] at l3 ⊢
         have l3 : c.base.toNat + c.bytes.size ≤ 2 ^ 64 := of_decide_eq_true l3
         unfold Code.inBounds at hc
@@ -527,7 +569,7 @@ theorem entry_extra {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args 
         unfold Code.size
         rcases hc with (hc | hc) | hc
         · exact .inl (.inr (by omega))
-        · exact .inr (by omega)
+        · exact .inr (.inl (by omega))
         · exact absurd l3 hc
     · obtain ⟨d1, _, d3⟩ := hdis r (List.mem_filter.mp hr).1
       exact ⟨d1, hz _, d3⟩
@@ -599,9 +641,9 @@ theorem code_kept {c : Code} {a a' : A64.State} {p : BitVec 64} (h : CodeLoaded 
     (hc : c.inBounds p 1 = true) : a'.mem p = a.mem p := by
   rw [code_readU8_eq_mem h hc, code_readU8_eq_mem h' hc]
 
-theorem checkLeaf_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv}
-    {f : Ir.FnId} (hCheck : checkLeaf cfg M c hint tenv f = .ok ()) : LeafBody M f ∧ LoadsSized M f := by
-  unfold checkLeaf at hCheck
+theorem checkClosed_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv}
+    {f : Ir.FnId} (hCheck : checkClosed cfg M c hint tenv f = .ok ()) : LeafBody M f ∧ LoadsSized M f := by
+  unfold checkClosed checkClosedAt at hCheck
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hCheck
   cases hres : resolveCuts M c hint tenv f with
   | error e => rw [hres] at hCheck; cases hCheck
@@ -621,11 +663,27 @@ theorem checkLeaf_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint 
         rw [hbody] at hb
         exact hb
 
+theorem checkLeaf_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv}
+    {f : Ir.FnId} (hCheck : checkLeaf cfg M c hint tenv f = .ok ()) : LeafBody M f ∧ LoadsSized M f := by
+  obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
+  obtain ⟨h1, h2⟩ := checkClosed_leafBody hck
+  have C := close_same hM
+  refine ⟨fun bi b hb i hi => ?_, fun bi b hb i hi hl => ?_⟩
+  · obtain ⟨b', hb', he⟩ := C.insts bi b hb
+    exact h1 bi b' hb' i (by rw [he]; exact hi)
+  · obtain ⟨b', hb', he⟩ := C.insts bi b hb
+    have := h2 bi b' hb' i (by rw [he]; exact hi) hl
+    rwa [C.tab] at this
+
 theorem init_frame {M : Ir.Module} {f : Ir.FnId} {args : List Ir.Val} {m0 : Ir.Mem} {b0 : Ir.Block}
     (h : M.block? f 0 = some b0) :
     initLeafIrState M f args m0 = ⟨[⟨f, 0, 0, Ir.bind b0.params args ∅, [], .none⟩], m0⟩ := by
   unfold initLeafIrState
   rw [h]
+
+theorem ret_same {c : Code} {tenv : TrapEnv} {lr : BitVec 64} {n k : Nat} {s a b : A64.State} (ho : c.inBounds lr 1 = false)
+    (h1 : A64StepsToTerm c tenv lr n s (.ret a)) (h2 : A64StepsToTerm c tenv lr k s (.ret b)) : a = b :=
+  stepsUntil_unique h1.1 (.inl ⟨h1.2, ho⟩) h2.1 (.inl ⟨h2.2, ho⟩)
 
 theorem checkLeaf_sound_ret_footprint
     {cfg : CheckConfig} {M : Ir.Module} {c : Code}
@@ -653,7 +711,7 @@ theorem checkLeaf_sound_ret_footprint
     obtain ⟨m'', hIr', hx'⟩ := (ends_extra (checkLeaf_leafBody hCheck).1 (checkLeaf_leafBody hCheck).2 hIr rfl rfl rfl hx).1 _ _ rfl
     rw [← init_frame hb0] at hIr'
     obtain ⟨k2, a2, hsteps2, hexit2⟩ := checkLeaf_sound (L := L.unguarded) hCheck hfm (entry_extra hEntry hb hfr hc haway) hIr'
-    have he : a' = a2 := stepsUntil_unique hsteps.1 (.inl hsteps.2) hsteps2.1 (.inl hsteps2.2)
+    have he : a' = a2 := ret_same hEntry.outside hsteps hsteps2
     obtain ⟨_, _, _, _, _, _, _, _, _, _, hag, _⟩ := hexit2
     rw [he]
     exact kept_of_agree hx' hag

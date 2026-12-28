@@ -58,6 +58,7 @@ class Case:
         self.code = b""
         self.undef = ""
         self.locked = set()
+        self.fs = None
 
     def value(self, w):
         r = self.rng
@@ -116,6 +117,8 @@ class Case:
                "f=" + "".join(str(self.flags >> i & 1) for i in range(6))]
         if self.undef:
             out.append("u=" + self.undef)
+        if self.fs is not None:
+            out.append("fs=%x" % self.fs)
         for n in sorted(self.gpr):
             out.append("%s=%x" % (NAMES[n], self.gpr[n] & M64))
         for n in sorted(self.xmm):
@@ -976,6 +979,21 @@ class Gen:
             c.undef = "?"
         self.many("fuzz.group", 256, build, "x")
 
+    def segments(self):
+        def build(c, k):
+            r = c.rng
+            at = r.pick([DATA + r.below(4089), DATA + 8 * r.below(512), LOW + r.below(4089), STACK + r.below(4089),
+                         DATA + 4096 - r.below(8), DATA + 0x3000])
+            disp = r.pick([0, 0, 8, 16, (1 << 32) - 8, 0x7FFFFFFF, 0x80000000, r.below(1 << 32)])
+            c.fs = at - signed(disp, 32)
+            if c.fs < 0:
+                return False
+            c.store(at, 64, c.value(64))
+            c.window(at, 8)
+            reg = pick_reg(c, 64)
+            c.code = bytes([0x64, 0x4C if reg.n > 7 else 0x48, 0x8B, (reg.n & 7) << 3 | 4, 0x25]) + le(disp, 4)
+        self.many("segment.mov.64", 120, build)
+
     def all(self):
         self.alu()
         self.moves()
@@ -988,6 +1006,7 @@ class Gen:
         self.vectors()
         self.probes()
         self.fuzz()
+        self.segments()
 
 
 def rel32(c):
