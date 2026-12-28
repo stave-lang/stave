@@ -1,7 +1,8 @@
 # Stave
 
 A systems language with C/Rust-like syntax, SIMD in the type system, and memory safety without
-lifetimes. Compiles to static ELF for x86-64 and AArch64 Linux, to WebAssembly, and to NVIDIA GPUs.
+lifetimes. Compiles to static ELF for x86-64 and AArch64 Linux, to macOS on ARM, to WebAssembly, and
+to NVIDIA GPUs.
 Goal: whole programs, and the compiler itself, run on the GPU.
 
 **Status: pre-alpha, an experiment.** Not for production use; the language still changes. The first
@@ -12,6 +13,7 @@ The compiler is written in Stave and builds itself.
 |---|---|---|
 | `x86_64-linux`, `-v2`, `-v3`, `-v4` | static executables; C libraries (`kind = "lib"`) | 128 bits, 256 (`-v3`, AVX2), 512 (`-v4`, AVX-512) |
 | `aarch64-linux` | static executables | 128 bits, NEON |
+| `aarch64-macos` | executables for macOS 14.4 or later, linked by `ld64.lld` | 128 bits, NEON |
 | `wasm32`, `wasm32+simd128` | WebAssembly modules | 128 bits with `simd128` |
 | x86-64 with `kernel fn` | an executable whose kernels run on an NVIDIA GPU through `std.gpu` | |
 | `gpu-sm86` | an executable that runs the whole program on an NVIDIA GPU | |

@@ -1,23 +1,258 @@
+import runtime.alloc;
+import runtime.block;
+import runtime.config;
+import runtime.lock;
+import runtime.os;
+import runtime.pages;
 import runtime.panic;
+import runtime.state;
+import std.cell;
+import std.mem;
 
-pub fn start(_f: fn()) -> usize {
+extern "stave-intrinsic" {
+    fn thread_start_addr() -> usize;
+}
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib; an entry point and a pthread_t are passed as their address") extern "C" {
+    fn pthread_attr_init(attr: *mut u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn pthread_attr_setstacksize(attr: *mut u64, size: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn pthread_attr_setguardsize(attr: *mut u64, size: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn pthread_attr_destroy(attr: *mut u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn pthread_create(id: *mut usize, attr: *const u64, entry: usize, arg: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn pthread_join(id: usize, value: *mut usize) -> i32 without(alloc, trap, rec, lock);
+    fn pthread_self() -> usize without(alloc, trap, rec, lock, unsafe, block);
+    fn pthread_get_stackaddr_np(id: usize) -> usize without(alloc, trap, rec, lock, block);
+    fn pthread_get_stacksize_np(id: usize) -> usize without(alloc, trap, rec, lock, block);
+    fn sysconf(name: i32) -> i64 without(alloc, trap, rec, lock, unsafe, block);
+}
+
+const ATTR_WORDS: usize = 8;
+const MIN_STACK: usize = 131072;
+const RESERVE: usize = 16384;
+const NPROCESSORS_ONLN: i32 = 58;
+const NO_STACK: u64 = 2;
+
+struct Task {
+    w: [usize; 2],
+}
+
+struct Thread {
+    blk: *mut state.Block,
+    task: Task,
+    alt: usize,
+    alt_len: usize,
+}
+
+struct Owner {
+    pages: Option<pages.Fenced>,
+    id: usize,
+    next: Option<Handle>,
+}
+
+struct Record {
+    th: Thread,
+    own: Owner,
+}
+
+struct Idle {
+    at: usize,
+}
+
+struct Handle {
+    of: Idle,
+}
+
+static REGISTRY: lock.Locked<u32> = lock.Locked::<u32>.{ latch: lock.OPEN, v: cell.UnsafeCell::<u32>.new(0) };
+
+impl Task {
+    unsafe("thread: what f captures stays valid until the last call of the fn whose words the result holds")
+    fn keep(f: fn()) -> Task {
+        return Task.{ w: unsafe("thread: a fn value is two words, code then environment") *(&f as *const fn() as *const [usize; 2]) };
+    }
+}
+
+impl Idle {
+    fn owner(&mut self) -> &mut Owner from self {
+        return unsafe("thread: the one Idle of the record is borrowed for as long as the result lives, and the thread that runs on the record reaches only its th") &mut (*(self.at as *mut Record)).own;
+    }
+
+    fn launch(self, stack: usize, guard: usize) -> Result<Handle, Idle> {
+        let mut me = self;
+        let mut attr: [u64; ATTR_WORDS] = [0; ATTR_WORDS];
+        let a = &mut attr as *mut [u64; ATTR_WORDS] as *mut u64;
+        if unsafe("c-call: pthread_attr_init writes a pthread_attr_t of 64 bytes, and attr has room for one") pthread_attr_init(a) != 0 { return Result.Err(me); }
+        let mut id: usize = 0;
+        let sized = unsafe("c-call: attr is initialized, and the call only stores the size") pthread_attr_setstacksize(a, stack) == 0;
+        let fenced = unsafe("c-call: attr is initialized, and the call only stores the size") pthread_attr_setguardsize(a, guard) == 0;
+        let made = sized && fenced && unsafe("c-call: pthread_create writes id and reads attr, which live through the call; the record is what the stub __stave_thread_start and entry expect, and stays mapped until the join") pthread_create(&mut id as *mut usize, a as *const u64, thread_start_addr(), me.at) == 0;
+        let _ = unsafe("c-call: attr came from pthread_attr_init and is given up here, once") pthread_attr_destroy(a);
+        if !made { return Result.Err(me); }
+        me.owner().id = id;
+        return Result.Ok(Handle.{ of: me });
+    }
+
+    fn free(self) {
+        let mut me = self;
+        match mem.replace(&mut me.owner().pages, Option.None) {
+            Option.Some(p) => { let _ = p.unmap(); }
+            Option.None => {}
+        }
+    }
+}
+
+impl Handle {
+    unsafe("thread: h came from into_raw, and becomes a Handle once")
+    fn from_raw(h: usize) -> Handle {
+        return Handle.{ of: Idle.{ at: h } };
+    }
+
+    fn into_raw(self) -> usize {
+        return self.of.at;
+    }
+
+    fn wait(self) -> Idle {
+        let Handle.{ of } = self;
+        let mut idle = of;
+        let r = unsafe("c-call: a Handle names a thread that launch made, not detached, and it ends here, so this is its only join; the thread's result is not asked for") pthread_join(idle.owner().id, 0usize as *mut usize);
+        if r != 0 { panic.abort(panic.str_bytes("cannot join thread")); }
+        return idle;
+    }
+}
+
+fn alloc_record(task: Task, page: usize) -> Idle {
+    let at = panic.alt_len(page);
+    let fresh = match alloc.map(at + page, os.MAP_STACK) {
+        Result.Ok(x) => x,
+        _ => cannot_create(),
+    };
+    let base = fresh.addr();
+    let mut p = match fresh.fence(&panic.alt_holes(0, page)) {
+        Result.Ok(x) => x,
+        _ => cannot_create(),
+    };
+    let id = state.STATE.next_thread.fetch_add(1) + 1;
+    let blk = match p.place(at, block.new(id, panic.user_site())) {
+        Option.Some(x) => x,
+        Option.None => cannot_create(),
+    };
+    unsafe("thread: the block is fresh, and the report stack of its mapping belongs to the thread that will run on it") {
+        let b = &*blk;
+        b.settle();
+        b.report_on(panic.report_top(base, page), panic.round_up(config.REPORT_STACK, page));
+    }
+    let th = Thread.{ blk: blk, task: task, alt: panic.signal_base(base, page), alt_len: at - panic.signal_base(0, page) };
+    let own = Owner.{ pages: Option.None, id: 0, next: Option.None };
+    let mut r = match p.place(at + page / 2, Record.{ th: th, own: own }) {
+        Option.Some(x) => Idle.{ at: x as usize },
+        Option.None => cannot_create(),
+    };
+    r.owner().pages = Option.Some(p);
+    return r;
+}
+
+fn begin(task: Task) -> Handle {
+    let page = state.page_size();
+    let wanted = config.thread_stack(task.w[0]) + RESERVE;
+    let stack = panic.round_up(if wanted < MIN_STACK then MIN_STACK else wanted, page);
+    match alloc_record(task, page).launch(stack, panic.round_up(config.GUARD, page)) {
+        Result.Ok(h) => { return h; }
+        Result.Err(i) => {
+            i.free();
+            cannot_create();
+        }
+    }
+}
+
+pub unsafe("f and everything it captures stay valid until join(handle) returns")
+fn start(f: fn()) -> usize {
+    return begin(unsafe("thread: what f captures stays valid until the join (this fn's obligation), and the thread is the last to call it") Task.keep(f)).into_raw();
+}
+
+fn cannot_create() -> never {
     panic.abort(panic.str_bytes("cannot create thread"));
 }
 
-pub fn join(_h: usize) {}
-
-pub fn scope_spawn(_list: &mut usize, f: fn()) {
-    let _ = start(f);
+pub unsafe("h came from start and is joined once")
+fn join(h: usize) {
+    if h == 0 { return; }
+    let t = unsafe("thread: h came from start, and this is its only join (this fn's obligation)") Handle.from_raw(h);
+    t.wait().free();
 }
 
-pub fn scope_join(list: &mut usize) {
+pub unsafe("f's captures stay valid until scope_join(list) returns (the lowering calls it at every exit of the scope), and *list is 0 or what the last scope_spawn on this list left there")
+fn scope_spawn(list: &mut usize, f: fn()) {
+    let mut h = begin(unsafe("thread: f's captures stay valid until scope_join(list) returns (this fn's obligation), which joins this thread") Task.keep(f));
+    if *list != 0 {
+        h.of.owner().next = Option.Some(unsafe("thread: *list is the handle the last scope_spawn left there (this fn's obligation), and it moves into the new record") Handle.from_raw(*list));
+    }
+    *list = h.into_raw();
+}
+
+pub unsafe("*list is 0 or the head of a chain built only by scope_spawn, whose records no other join frees")
+fn scope_join(list: &mut usize) {
+    if *list == 0 { return; }
+    let mut left = Option.Some(unsafe("thread: *list is the handle the last scope_spawn left there, which no other join takes (this fn's obligation)") Handle.from_raw(*list));
     *list = 0;
+    loop {
+        match left {
+            Option.Some(x) => {
+                let mut h = x;
+                left = mem.replace(&mut h.of.owner().next, Option.None);
+                h.wait().free();
+            }
+            Option.None => { break; }
+        }
+    }
 }
 
-pub fn entry(_arg: usize) -> usize {
+pub unsafe("arg is the record start passed to pthread_create, mapped until its join and holding the fn value start stored; called once, as the body of the thread made for it, whose x28 is the block of the record; the fn value's captures stay valid while it runs (start's obligation)")
+fn entry(arg: usize) -> usize {
+    let th = unsafe("thread: arg is the record start made, mapped until its join (this fn's obligation)") &(*(arg as *const Record)).th;
+    let sa = unsafe("signal: [alt, alt + alt_len) is this thread's signal stack, with a guard page below it, in the mapping start made; used for nothing else, since entry runs once for its record (this fn's obligation); it is given back below, before the thread ends, and the join unmaps it after that") panic.set_altstack(th.alt, th.alt_len);
+    if sa < 0 {
+        panic.abort(panic.str_bytes("cannot install the thread's signal stack"));
+    }
+    let slot = register_self();
+    let f = unsafe("thread: task holds the two words of the fn value given to keep; entry runs once for its record, so this thread alone calls it, and its captures are valid while it runs (this fn's obligation)") *(&th.task.w as *const [usize; 2] as *const fn());
+    f();
+    alloc.flush_thread_cache();
+    unregister(slot);
+    let none: [u64; 3] = [0, NO_STACK, 0];
+    let _ = unsafe("signal: none is three words that name no memory; the thread takes no further fault of this program's code") os.sigaltstack(&none as *const [u64; 3] as *const u64, 0usize as *mut u64);
     return 0;
 }
 
 pub fn cpu_count() -> usize {
-    return 1;
+    let c = state.STATE.ncpu.load();
+    if c != 0 { return c as usize; }
+    let r = sysconf(NPROCESSORS_ONLN);
+    let n = if r < 1 then 1u64 else r as% u64;
+    state.STATE.ncpu.store(n);
+    return n as usize;
+}
+
+fn register_self() -> usize {
+    let me = pthread_self();
+    let hi = unsafe("c-call: me is the calling thread, and the call reads its record alone") pthread_get_stackaddr_np(me);
+    let lo = hi - unsafe("c-call: me is the calling thread, and the call reads its record alone") pthread_get_stacksize_np(me);
+    let mut g = REGISTRY.lock();
+    for e in 0..state.MAX_THREADS {
+        if state.reg(e, 0).load() == 0 {
+            state.reg(e, 1).store(hi as u64);
+            state.reg(e, 2).store(lo as u64);
+            state.reg(e, 0).store((lo - panic.round_up(config.GUARD, state.page_size())) as u64);
+            let _ = state.reg(e, 3).fetch_add(1);
+            return e;
+        }
+    }
+    return state.MAX_THREADS;
+}
+
+fn unregister(e: usize) {
+    if e >= state.MAX_THREADS { return; }
+    let mut g = REGISTRY.lock();
+    if state.reg(e, 3).load() & 1 != 0 { let _ = state.reg(e, 3).fetch_add(1); }
+    state.reg(e, 0).store(0);
+    state.reg(e, 1).store(0);
+    state.reg(e, 2).store(0);
 }

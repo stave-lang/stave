@@ -1,0 +1,45 @@
+import std.io;
+import std.string;
+import std.vec;
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn snprintf(to: *mut u8, n: usize, format: *const u8, ...) -> i32;
+    fn malloc(n: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn strlen(s: *const u8) -> usize;
+}
+
+fn digits(rounds: u64) -> u64 {
+    let format = b"%llu and %.3f\0";
+    let mut n: u64 = 0;
+    let mut v = vec.Vec::<string.String>.new();
+    for i in 0..rounds {
+        unsafe("the buffer from malloc holds 64 bytes, snprintf ends the text within them, and it is given back once") {
+            let p = malloc(64);
+            let _ = snprintf(p, 64, &format[0] as *const u8, i, 0.5f64);
+            n = n + (strlen(p as *const u8) as u64);
+            free(p);
+        }
+        v.push(f"{i}");
+        n = n + (v[i as usize].len() as u64);
+    }
+    return n;
+}
+
+fn main() {
+    let want = digits(2000);
+    let mut out: [u64; 8] = [0; 8];
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    let mut c: u64 = 0;
+    let mut d: u64 = 0;
+    scope {
+        spawn { a = digits(2000); }
+        spawn { b = digits(2000); }
+        spawn { c = digits(2000); }
+        spawn { d = digits(2000); }
+        out[0] = digits(2000);
+    }
+    let same = a == want && b == want && c == want && d == want && out[0] == want;
+    io.print(f"{want} {same}\n");
+}

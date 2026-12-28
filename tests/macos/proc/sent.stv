@@ -1,0 +1,12 @@
+import std.io;
+
+unsafe("signatures of signal.h and unistd.h") extern "C" {
+    fn getpid() -> i32 without(alloc, trap);
+    fn kill(pid: i32, sig: i32) -> i32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    io.print("before\n");
+    let r = unsafe("getpid(2) and kill(2) take no memory; the signal goes to this process") kill(getpid(), 11);
+    return r;
+}

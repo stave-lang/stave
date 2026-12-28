@@ -1,0 +1,30 @@
+import std.io;
+import std.thread;
+import std.time;
+
+fn wait_ns(n: u64) -> u64 {
+    let a = time.now_ns();
+    let mut b = a;
+    while b - a < n {
+        let c = time.now_ns();
+        if c < b { return 0; }
+        b = c;
+    }
+    return b - a;
+}
+
+fn cpus() -> usize without(alloc, rec, lock, unsafe) {
+    return thread.workers();
+}
+
+fn main() {
+    let a = time.now_ns();
+    let (x, y) = thread.join(fn() -> u64 { return wait_ns(20_000_000); }, fn() -> u64 { return wait_ns(20_000_000); });
+    let b = time.now_ns();
+    let each = x >= 20_000_000 && y >= 20_000_000;
+    let whole = b - a >= x && b - a >= y;
+    let soon = b - a < 5_000_000_000;
+    let n = cpus();
+    let some = n >= 1 && n <= 1024 && n == cpus();
+    io.print(f"each {each} whole {whole} soon {soon} workers {some}\n");
+}

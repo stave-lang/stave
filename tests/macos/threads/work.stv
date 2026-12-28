@@ -1,0 +1,92 @@
+import std.atomic;
+import std.io;
+import std.string;
+import std.thread;
+import std.vec;
+
+static HITS: atomic.U64 = atomic.U64.new(0);
+
+fn sum(lo: u64, hi: u64) -> u64 {
+    let mut s: u64 = 0;
+    for i in lo..hi { s = s +% i *% i; }
+    return s;
+}
+
+fn half(lo: u64, hi: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2;
+    let (a, b) = thread.join(fn() -> u64 { return sum(lo, mid); }, fn() -> u64 { return sum(mid, hi); });
+    return a +% b;
+}
+
+fn quarter(lo: u64, hi: u64) -> u64 {
+    let mid = lo + (hi - lo) / 2;
+    let (a, b) = thread.join(fn() -> u64 { return half(lo, mid); }, fn() -> u64 { return half(mid, hi); });
+    return a +% b;
+}
+
+fn rounds() -> u64 {
+    let mut total: u64 = 0;
+    for r in 0..200u64 {
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        scope {
+            spawn { a = sum(0, r); }
+            spawn { b = sum(r, 200); }
+            for _ in 0..4u64 { spawn { let _ = HITS.fetch_add(1); } }
+        }
+        total = total +% a +% b;
+    }
+    return total;
+}
+
+fn words(n: u64) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    for i in 0..n { v.push(f"word {i}"); }
+    return v;
+}
+
+fn bytes_of(v: &vec.Vec<string.String>) -> usize {
+    let mut n: usize = 0;
+    for i in 0..v.len() { n = n + v[i].len(); }
+    return n;
+}
+
+fn floats(n: u64) -> f64 {
+    let mut x = 1.0f64;
+    for _ in 0..n { x = x * 1.0000001 + 0.5; }
+    return x;
+}
+
+fn spread(n: usize) without(rec, unsafe) {
+    thread.par_for(0, n, fn(i: usize) { let _ = HITS.fetch_add(i as u64); });
+}
+
+fn main() {
+    let one = sum(0, 100000);
+    let four = quarter(0, 100000);
+    let same = one == four;
+    io.print(f"quarters {same}\n");
+    let t = rounds();
+    let want = 200 * sum(0, 200);
+    let ok = t == want;
+    let h = HITS.load();
+    io.print(f"rounds {ok} {h}\n");
+    let (a, b) = thread.join(fn() -> vec.Vec<string.String> { return words(3000); }, fn() -> vec.Vec<string.String> { return words(2000); });
+    let na = bytes_of(&a);
+    let nb = bytes_of(&b);
+    io.print(f"words {na} {nb}\n");
+    let f = floats(50000);
+    let (g, k) = thread.join(fn() -> f64 { return floats(50000); }, fn() -> f64 { return floats(50000); });
+    let fs = f == g && g == k;
+    io.print(f"floats {fs}\n");
+    HITS.store(0);
+    spread(100000);
+    let p = HITS.load();
+    io.print(f"par_for {p}\n");
+    let mut xs = vec.Vec::<u64>.new();
+    for i in 0..50000u64 { xs.push(i); }
+    thread.par_for_mut(&mut xs[0..50000], fn(i: usize, x: &mut u64) { *x = *x * 2 + (i as u64); });
+    let mut good = true;
+    for i in 0..xs.len() { if xs[i] != (i as u64) * 3 { good = false; } }
+    io.print(f"par_for_mut {good}\n");
+}

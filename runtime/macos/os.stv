@@ -1,4 +1,7 @@
 import oscall.sys;
+import runtime.files;
+import runtime.proc;
+import runtime.wait;
 import std.bytes;
 
 extern "stave-intrinsic" {
@@ -13,9 +16,9 @@ pub const ENOMEM: isize = 12;
 pub const EEXIST: isize = 17;
 pub const EISDIR: isize = 21;
 pub const EINVAL: isize = 22;
-pub const ENOSYS: isize = 78;
-pub const ENAMETOOLONG: isize = 63;
-pub const EAGAIN: isize = 35;
+pub const ENOSYS: isize = 38;
+pub const ENAMETOOLONG: isize = 36;
+pub const EAGAIN: isize = 11;
 
 pub const STDIN: i32 = 0;
 pub const STDOUT: i32 = 1;
@@ -28,30 +31,30 @@ pub const O_CREAT: u32 = 512;
 pub const O_EXCL: u32 = 2048;
 pub const O_TRUNC: u32 = 1024;
 pub const O_CLOEXEC: u32 = 0x0100_0000;
-pub const O_PATH: u32 = 0;
+pub const O_PATH: u32 = sys.O_PATH;
 pub const AT_REMOVEDIR: u32 = 128;
 pub const AT_SYMLINK_NOFOLLOW: u32 = 32;
 pub const O_NONBLOCK: u32 = 4;
 pub const O_NOFOLLOW: u32 = sys.O_NOFOLLOW;
 
 pub const STAT_SIZE: usize = 144;
-pub const STAT_MODE_OFF: usize = sys.STAT_MODE_OFF;
-pub const STAT_UID_OFF: usize = sys.STAT_UID_OFF;
-pub const STAT_GID_OFF: usize = sys.STAT_GID_OFF;
-pub const STAT_NLINK_OFF: usize = sys.STAT_NLINK_OFF;
-pub const STAT_NLINK_LEN: usize = sys.STAT_NLINK_LEN;
+pub const STAT_MODE_OFF: usize = 16;
+pub const STAT_UID_OFF: usize = 24;
+pub const STAT_GID_OFF: usize = 28;
+pub const STAT_NLINK_OFF: usize = 20;
+pub const STAT_NLINK_LEN: usize = 4;
 pub const STAT_DEV_OFF: usize = 0;
 pub const STAT_INO_OFF: usize = 8;
-pub const STAT_SIZE_OFF: usize = 96;
-pub const STAT_MTIME_OFF: usize = 48;
-pub const STAT_CTIME_OFF: usize = 64;
+pub const STAT_SIZE_OFF: usize = 48;
+pub const STAT_MTIME_OFF: usize = 88;
+pub const STAT_CTIME_OFF: usize = 104;
 pub const S_IFMT: u32 = 61440;
 pub const S_IFDIR: u32 = 16384;
 pub const S_IFREG: u32 = 32768;
 
 pub const DIRENT_RECLEN_OFF: usize = 16;
-pub const DIRENT_TYPE_OFF: usize = 20;
-pub const DIRENT_NAME_OFF: usize = 21;
+pub const DIRENT_TYPE_OFF: usize = 18;
+pub const DIRENT_NAME_OFF: usize = 19;
 pub const DT_UNKNOWN: u8 = 0;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
@@ -75,6 +78,7 @@ pub const SIG_DFL: usize = 0;
 pub const SIG_BLOCK: i32 = 1;
 pub const SIG_UNBLOCK: i32 = 2;
 pub const SIGPIPE_SET: u64 = 1u64 << 12;
+const SIGABRT_SET: u64 = 1u64 << 5;
 pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 9);
 pub const SA_SIGINFO: u64 = 64;
 pub const SA_ONSTACK: u64 = 1;
@@ -99,7 +103,7 @@ pub const POLLERR: u16 = 8;
 pub const POLLHUP: u16 = 16;
 
 pub const CLOCK_REALTIME: i32 = 0;
-pub const CLOCK_MONOTONIC: i32 = 6;
+pub const CLOCK_MONOTONIC: i32 = 8;
 
 pub const AT_NULL: usize = 0;
 pub const AT_PAGESZ: usize = 6;
@@ -108,25 +112,37 @@ pub const AT_RANDOM: usize = 25;
 pub const AT_HWCAP2: usize = 26;
 pub const AT_MINSIGSTKSZ: usize = 51;
 
-pub unsafe("uctx is the interrupted exception frame pointer")
-fn signal_pc(_uctx: usize) -> usize {
-    return 0;
+pub unsafe("uctx is the ucontext pointer the kernel passed to the running signal handler")
+fn signal_pc(uctx: usize) -> usize {
+    return unsafe("signal: uctx is the ucontext pointer the kernel passed to the running signal handler (this fn's obligation)") proc.signal_pc(uctx);
 }
 
-pub fn close(_fd: i32) -> isize {
-    return -ENOSYS;
+pub fn close(fd: i32) -> isize {
+    proc.closing(fd);
+    return files.close(fd);
 }
 
-pub fn stat_time_ns(_st: &[u8], _off: usize) -> u64 {
-    return 0;
+fn stat_u64(st: &[u8], off: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize { v = v | ((st[off + k] as u64) << ((k as% u64) * 8)); }
+    return v;
 }
 
-pub fn fsync(_fd: i32) -> isize {
-    return -ENOSYS;
+pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
+    let s = stat_u64(st, off) as% i64;
+    if s < 0 { return 0; }
+    let ns = stat_u64(st, off + 8);
+    let max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    if (s as% u64) > (max - ns) / 1000000000 { return max; }
+    return (s as% u64) *% 1000000000 +% ns;
 }
 
-pub fn fchmod(_fd: i32, _mode: u32) -> isize {
-    return -ENOSYS;
+pub fn fsync(fd: i32) -> isize {
+    return files.fsync(fd);
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    return files.fchmod(fd, mode);
 }
 
 pub fn map_pages(len: usize, _hints: u32) -> isize {
@@ -158,9 +174,9 @@ fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
     return unsafe("caller guarantees nothing in use in addr..addr+len needs an access that prot removes") sys.mprotect_raw(addr, len, prot);
 }
 
-pub unsafe("minimal macos stub")
-fn futex(_uaddr: *mut u32, _op: i32, _val: u32, _timeout: usize, _uaddr2: usize, _val3: u32) -> isize {
-    return -ENOSYS;
+pub unsafe("uaddr is an aligned u32 word that lives through the call and that only atomic steps touch; timeout is 0 or the address of a timespec of two words")
+fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, _uaddr2: usize, _val3: u32) -> isize without(trap) {
+    return unsafe("lock: uaddr and timeout are what op asks for (this fn's obligation)") wait.futex(uaddr, op, val, timeout);
 }
 
 pub fn sched_getaffinity(_pid: i32, _mask: &mut [u64]) -> isize {
@@ -178,27 +194,36 @@ fn set_thread_pointer(p: usize) -> isize {
 }
 
 pub fn sched_yield() -> isize {
-    return 0;
+    return wait.yield_now();
 }
 
 pub fn mask_set(how: i32, set: u64) -> u64 {
     return sys.mask(how, set as% u32) as u64;
 }
 
+const INTERRUPTED: isize = -EINTR;
+
 pub fn write_report(b: &[u8]) {
     let mut done: usize = 0;
     while done < b.len() {
         let s = &b[done..b.len()];
         let r = unsafe("s is a valid slice passed to Darwin write(2)") sys.write_raw(STDERR, bytes.addr(s) as *const u8, s.len());
-        if r == -EINTR { continue; }
+        if r == INTERRUPTED { continue; }
         if r <= 0 { return; }
-        done = done + (r as% usize);
+        done = done +% (r as% usize);
     }
 }
 
-pub fn default_action(_sig: i32) {}
+pub fn default_action(sig: i32) {
+    proc.default_action(sig);
+}
 
 pub fn abort() -> never {
+    let _ = mask_set(SIG_UNBLOCK, SIGABRT_SET);
+    let _ = proc.raise_here(SIGABRT);
+    default_action(SIGABRT);
+    let _ = proc.raise_here(SIGABRT);
+    let _ = kill(getpid(), SIGKILL);
     let _ = sys.exit_group(134);
     loop {}
 }
@@ -215,108 +240,108 @@ pub fn exit_group(code: i32) -> never {
 }
 
 pub fn getpid() -> i32 {
-    return 1;
+    return sys.pid();
 }
 
-pub fn kill(_pid: i32, _sig: i32) -> isize {
-    return -ENOSYS;
+pub fn kill(pid: i32, sig: i32) -> isize {
+    return sys.kill_raw(pid, sig);
 }
 
 pub fn gettid() -> i32 {
-    return 1;
+    return 0;
 }
 
-pub fn tgkill(_tgid: i32, _tid: i32, _sig: i32) -> isize {
-    return -ENOSYS;
+pub fn tgkill(_tgid: i32, _tid: i32, sig: i32) -> isize {
+    return proc.raise_here(sig);
 }
 
-pub unsafe("minimal macos stub")
+pub unsafe("in the child, up to its execve or exit_group, the caller makes async-signal-safe calls only: no allocation, no lock, no panic")
 fn fork() -> isize {
-    return -ENOSYS;
+    return unsafe("the child keeps to async-signal-safe calls (this fn's obligation)") proc.fork();
 }
 
-pub fn execve(_path: &bytes.CStr, _argv: &bytes.CList, _envp: &bytes.CList) -> isize {
-    return -ENOSYS;
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
+    return proc.execve(path, argv, envp);
 }
 
-pub fn wait4(_pid: i32, _status: &mut [i32; 1], _options: i32) -> isize {
-    return -ENOSYS;
+pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    return proc.wait4(pid, status, options);
 }
 
-pub fn pipe2(_fds: &mut [i32; 2], _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
+    return proc.pipe2(fds, flags);
 }
 
-pub fn dup3(_oldfd: i32, _newfd: i32, _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    return proc.dup3(oldfd, newfd, flags);
 }
 
-pub fn dup_min(_fd: i32, _min: i32) -> isize {
-    return -ENOSYS;
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    return proc.dup_min(fd, min);
 }
 
-pub fn clock_gettime(_clock: i32, _ts: &mut [i64; 2]) -> isize {
-    return -ENOSYS;
+pub fn clock_gettime(clock: i32, ts: &mut [i64; 2]) -> isize {
+    return sys.clock(clock, ts);
 }
 
-pub unsafe("minimal macos stub")
-fn rt_sigaction(_sig: i32, _act: *const u64, _old: *mut u64) -> isize {
-    return 0;
+pub unsafe("act points to four words, handler, flags, restorer, mask, whose handler is SIG_DFL, SIG_IGN, or code that follows the SA_SIGINFO handler ABI; the old action is not given back")
+fn rt_sigaction(sig: i32, act: *const u64, _old: *mut u64) -> isize {
+    return unsafe("signal: act is what set_action asks for (this fn's obligation)") proc.set_action(sig, act);
 }
 
-pub unsafe("minimal macos stub")
-fn sigaltstack(_ss: *const u64, _old: *mut u64) -> isize {
-    return 0;
+pub unsafe("ss points to three words, base, flags, size; base..base+size is used for nothing else and stays mapped while the thread runs; the old stack is not given back")
+fn sigaltstack(ss: *const u64, _old: *mut u64) -> isize {
+    return unsafe("signal: ss is what set_stack asks for (this fn's obligation)") proc.set_stack(ss);
 }
 
-pub fn read(_fd: i32, _to: &mut bytes.Room) -> isize {
-    return -ENOSYS;
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    return files.read(fd, to);
 }
 
-pub fn getdents64(_fd: i32, _to: &mut bytes.Room) -> isize {
-    return -ENOSYS;
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    return files.getdents64(fd, to);
 }
 
-pub fn readlinkat(_dirfd: i32, _path: &bytes.CStr, _to: &mut bytes.Room) -> isize {
-    return -ENOSYS;
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    return files.readlinkat(dirfd, path, to);
 }
 
-pub fn write(fd: i32, b: &[u8]) -> isize {
+pub fn write(fd: i32, b: &[u8]) -> isize without(trap) {
     return unsafe("b is a valid slice passed to Darwin write(2)") sys.write_raw(fd, bytes.addr(b) as *const u8, b.len());
 }
 
-pub fn openat(_dirfd: i32, _path: &bytes.CStr, _flags: u32, _mode: u32) -> isize {
-    return -ENOSYS;
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    return files.openat(dirfd, path, flags, mode);
 }
 
-pub fn fstat(_fd: i32, _st: &mut [u8; 144]) -> isize {
-    return -ENOSYS;
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    return files.fstat(fd, st);
 }
 
-pub fn renameat2(_olddir: i32, _old: &bytes.CStr, _newdir: i32, _new: &bytes.CStr, _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    return files.renameat2(olddir, old, newdir, new, flags);
 }
 
-pub fn mkdirat(_dirfd: i32, _path: &bytes.CStr, _mode: u32) -> isize {
-    return -ENOSYS;
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    return files.mkdirat(dirfd, path, mode);
 }
 
-pub fn unlinkat(_dirfd: i32, _path: &bytes.CStr, _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return files.unlinkat(dirfd, path, flags);
 }
 
-pub fn utimensat_now(_dirfd: i32, _path: &bytes.CStr, _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return files.utimensat_now(dirfd, path, flags);
 }
 
-pub fn chdir(_path: &bytes.CStr) -> isize {
-    return -ENOSYS;
+pub fn chdir(path: &bytes.CStr) -> isize {
+    return files.chdir(path);
 }
 
-pub fn memfd_create(_name: &bytes.CStr, _flags: u32) -> isize {
-    return -ENOSYS;
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
+    return proc.memfd_create(name, flags);
 }
 
-pub fn ppoll(_fds: &mut [u32], _ts: Option<&mut [i64; 2]>) -> isize {
-    return -ENOSYS;
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
+    return files.ppoll(fds, ts);
 }

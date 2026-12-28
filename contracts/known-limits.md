@@ -382,10 +382,8 @@ that would run.
   Stave can call C on x86-64 and AArch64 Linux (`extern "C"` imports with `[target.<T>.link]`,
   [cli.md](cli.md)): shared libraries only, no structs by value, no C callbacks yet, and
   `kind = "lib"` packages may not reach imports. `aarch64-macos` links through `.tbd` stubs and
-  `ld64.lld` with a minimal runtime overlay (start, arguments, the heap, `write`, panic message, exit).
-  Files, processes, clocks, and threads are not there yet: file and process calls fail with `ENOSYS`,
-  reading the clock or starting a thread is a panic, and a stack overflow ends the program without a report. An `extern "C"` export there may not have the name
-  of a libSystem function that the overlay imports (E0812 `runtime`). Windows C calls are not built yet.
+  `ld64.lld`; an `extern "C"` export there may not have the name of a libSystem function that the
+  runtime imports (E0812 `runtime`). Windows C calls are not built yet.
   A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
   on the other until startup reports any missing function. On `wasm32` an import is a function the
   host supplies (module `env`). On `aarch64-none` a program that calls an import cannot be built; a
@@ -396,6 +394,29 @@ that would run.
   (casts to and from f16/bf16 lanes work). GPU host code builds, but `gpu.probe()` there always
   returns `NoDriver`. CI runs the AArch64 programs under qemu-aarch64 (required) and on an AArch64
   machine (advisory).
+- `aarch64-macos` needs macOS 14.4 or later; 14.4 itself is not tested. Sockets, `kind = "lib"`, GPU host
+  code, and the compiler itself are not built for it. Where it differs from Linux:
+  - SIGBUS is signal 10, so a misaligned access or a read past the end of a mapped file ends with
+    status 138, not 135. A report of a sent signal names pid 0 as the sender. The system does not
+    say whether a signal was sent: one that arrives after a page fault on memory that is gone by
+    then is reported as a fault at that address, a sent SIGBUS then as SIGSEGV with status 139.
+  - A path has at most 1,024 bytes. APFS refuses names that are not UTF-8 and usually takes `A` and
+    `a` for one name. A folder that the system protects answers `Error.Os(1)`, not
+    `PermissionDenied`. `remove_dir("link/")` removes the empty folder the link names, and
+    `create_dir_all("dangling/")` makes the target. A synced write waits for the drive itself.
+  - `std.process.run_image` writes the image to a file `stave-<16 hex digits>` in `$TMPDIR`, else
+    `/tmp`, and removes it; a parent that is killed or panics meanwhile leaves it. It fails with
+    `Error.Os(24)` when the file's descriptor would be above 4,095, whatever the process limit. A
+    copy of an Apple program is killed by the system. C code of the program that forks while Stave
+    makes a pipe may pass an end of it on.
+  - The runtime ends a program through libSystem, whose stack need is not known. So main always gets
+    `[run] stack` (8 MiB), and so does a thread unless it can reach no C code: a bound that the
+    compiler computes on Linux is not used, and a smaller `[run] stack` can overflow.
+  - `thread.workers()` is the number of CPUs switched on; there is no affinity or quota.
+  - `without(unsafe)` refuses a fn that prints, opens files, or reads the clock (E1401), because the
+    imports of the runtime count as the program's own.
+  - Signals sent by another process while a thread starts or ends, or many of them while standard
+    error is full, can end the program without a report; the status is that of the signal.
 - In an x86-64 or AArch64 executable, an `extern "C"` export entered from foreign code runs without
   the runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
   not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its

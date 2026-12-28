@@ -1,0 +1,36 @@
+import std.atomic;
+import std.io;
+import std.thread;
+
+unsafe("signatures of pthread.h, signal.h, and sys/mman.h") extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 without(alloc, trap);
+    fn pthread_self() -> usize without(alloc, trap);
+    fn pthread_kill(thread: usize, sig: i32) -> i32 without(alloc, trap);
+}
+
+const PAGES: usize = 16384;
+const PAGE: usize = 16384;
+
+static READY: atomic.U64 = atomic.U64.new(0);
+
+fn touch(base: usize) {
+    loop {
+        for k in 0..PAGES {
+            unsafe("base starts a private mapping of PAGES pages that only this thread writes") { *((base + k * PAGE) as *mut u64) = 1; }
+            if k == 64 { READY.store(1); }
+        }
+    }
+}
+
+fn main() {
+    let me = unsafe("pthread_self(3) takes nothing") pthread_self();
+    let base = unsafe("an anonymous private mapping that overlaps no other") mmap(0usize as *mut u8, PAGES * PAGE, 3, 4098, -1, 0) as usize;
+    io.print("before\n");
+    scope {
+        spawn {
+            while READY.load() == 0 {}
+            let _ = unsafe("the main thread lives until the scope ends") pthread_kill(me, 10);
+        }
+        touch(base);
+    }
+}

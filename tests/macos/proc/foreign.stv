@@ -1,0 +1,19 @@
+import std.io;
+
+unsafe("signatures of dlfcn.h and pthread.h") extern "C" {
+    fn dlsym(lib: *mut u8, name: *const u8) -> *mut u8 without(alloc, trap);
+    fn pthread_create(t: *mut usize, how: *const u8, start: *mut u8, arg: *mut u8) -> i32 without(alloc, trap);
+    fn pthread_join(t: usize, out: *mut usize) -> i32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    io.print("before\n");
+    let mut t: usize = 0;
+    let name = b"strlen\0";
+    let anywhere = (0usize -% 2) as *mut u8;
+    let start = unsafe("the name ends in 0; RTLD_DEFAULT is -2") dlsym(anywhere, &name[0] as *const u8);
+    if start as usize == 0 { return 1; }
+    if unsafe("strlen takes one pointer, as a thread's start does; address 16 is never mapped: the test wants the fault") pthread_create(&mut t as *mut usize, 0usize as *const u8, start, 16usize as *mut u8) != 0 { return 2; }
+    let _ = unsafe("t is the thread started above") pthread_join(t, 0usize as *mut usize);
+    return 3;
+}

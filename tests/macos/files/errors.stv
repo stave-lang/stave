@@ -1,0 +1,150 @@
+import std.io;
+import std.string;
+
+unsafe("signatures of unistd.h and sys/stat.h, the same on Linux and macOS") extern "C" {
+    fn symlink(to: *const u8, at: *const u8) -> i32;
+    fn mkfifo(path: *const u8, mode: u32) -> i32;
+}
+
+fn code(e: io.Error) -> i32 {
+    return match e {
+        io.Error.NotFound => 2,
+        io.Error.PermissionDenied => 13,
+        io.Error.IsDirectory => 21,
+        io.Error.InvalidData => 1001,
+        io.Error.InvalidInput => 1002,
+        io.Error.Os(n) => n,
+    };
+}
+
+fn show<T>(name: &str, r: Result<T, io.Error>) {
+    match r {
+        Result.Ok(_) => { io.print(f"{name}: ok\n"); }
+        Result.Err(e) => {
+            let n = code(e);
+            io.print(f"{name}: {n}\n");
+        }
+    }
+}
+
+fn link(to: &[u8], at: &[u8]) {
+    let r = unsafe("both end in NUL") symlink(&to[0] as *const u8, &at[0] as *const u8);
+    if r != 0 { io.print("symlink failed\n"); }
+}
+
+fn main() -> i32 {
+    show("file", io.write_file("f", b"one"));
+    show("dir", io.create_dir_all("d/in"));
+    show("empty", io.create_dir_all("e"));
+    link(b"f\0", b"lf\0");
+    link(b"d\0", b"ld\0");
+    link(b"gone\0", b"dang\0");
+    link(b"loop\0", b"loop\0");
+    let fifo = b"fifo\0";
+    if unsafe("fifo ends in NUL") mkfifo(&fifo[0] as *const u8, 384) != 0 { return 1; }
+    let mut n255 = string.String.new();
+    for _ in 0u32..255 { n255.push_str("n"); }
+    let n256 = f"{n255}n";
+
+    show("read none", io.read_file("no"));
+    show("read under file", io.read_file("f/x"));
+    show("read dir", io.read_file("d"));
+    show("read empty name", io.read_file(""));
+    show("read loop", io.read_file("loop"));
+    show("read dangling", io.read_file("dang"));
+    show("read slash", io.read_file("f/"));
+    show("read nul", io.read_file("a\0b"));
+    show("read 255", io.read_file(&n255));
+    show("read 256", io.read_file(&n256));
+    show("read link", io.read_file("lf"));
+    show("text", io.read_to_string("f"));
+    show("nofollow file", io.read_file_nofollow("f"));
+    show("nofollow link", io.read_file_nofollow("lf"));
+    show("nofollow dir", io.read_file_nofollow("d"));
+    show("nofollow fifo", io.read_file_nofollow("fifo"));
+    show("nofollow none", io.read_file_nofollow("no"));
+
+    show("write none", io.write_file("no/x", b"x"));
+    show("write dir", io.write_file("d", b"x"));
+    show("write loop", io.write_file("loop", b"x"));
+    show("write 255", io.write_file(&n255, b"x"));
+    show("write 256", io.write_file(&n256, b"x"));
+    show("write fd", io.write_all(99, b"x"));
+    show("read fd", io.read_all(99));
+
+    show("kind loop", io.kind("loop"));
+    show("kind dangling", io.kind("dang"));
+    show("kind empty", io.kind(""));
+    show("kind under file", io.kind("f/x"));
+    show("kind slash", io.kind("f/"));
+    show("kind fifo", io.kind("fifo"));
+    show("lkind dangling", io.lkind_bytes(b"dang"));
+    show("lkind none", io.lkind_bytes(b"no"));
+    show("meta none", io.metadata("no"));
+    show("meta nofollow loop", io.metadata_nofollow("loop"));
+
+    show("mkdir root", io.create_dir_all("/"));
+    show("mkdir here", io.create_dir_all("."));
+    show("mkdir up", io.create_dir_all("d/../d/in"));
+    show("mkdir again", io.create_dir_all("d/in"));
+    show("mkdir over file", io.create_dir_all("f"));
+    show("mkdir under file", io.create_dir_all("f/x"));
+    show("mkdir over link", io.create_dir_all("ld"));
+    show("mkdir over dangling", io.create_dir_all("dang"));
+    show("mkdir 256", io.create_dir_all(&n256));
+
+    show("list file", io.read_dir("f"));
+    show("list fifo", io.read_dir("fifo"));
+    show("list none", io.read_dir("no"));
+    show("list link", io.read_dir("ld"));
+
+    show("readlink file", io.read_link("f"));
+    show("readlink none", io.read_link("no"));
+    show("readlink dangling", io.read_link("dang"));
+
+    show("rename none", io.rename("no", "x"));
+    show("rename into none", io.rename("f", "no/x"));
+    show("rename file dir", io.rename("f", "d"));
+    show("rename dir file", io.rename("d", "f"));
+    show("rename dir full", io.rename("e", "d"));
+    show("rename dir inside", io.rename("d", "d/in/x"));
+    show("rename same", io.rename("f", "f"));
+    show("rename dir empty", io.rename("d", "e"));
+    show("rename dir back", io.rename("e", "d"));
+
+    show("atomic dir", io.write_file_atomic("d", b"x", 420));
+    show("atomic none", io.write_file_atomic("no/x", b"x", 420));
+    show("atomic dot", io.write_file_atomic(".", b"x", 420));
+
+    show("touch none", io.touch("no"));
+    show("touch dangling", io.touch("dang"));
+    show("touch dir", io.touch("d"));
+
+    show("unlink dir", io.remove_file("d"));
+    show("unlink dir slash", io.remove_file("d/"));
+    show("unlink none", io.remove_file("no"));
+    show("unlink slash", io.remove_file("f/"));
+    show("rmdir file", io.remove_dir("f"));
+    show("rmdir full", io.remove_dir("d"));
+    show("rmdir link", io.remove_dir("ld"));
+    show("rmdir dot", io.remove_dir("."));
+    show("rmdir none", io.remove_dir("no"));
+
+    show("unlink link", io.remove_file("ld"));
+    show("unlink dangling", io.remove_file("dang"));
+    show("unlink loop", io.remove_file("loop"));
+    show("unlink fifo", io.remove_file("fifo"));
+    show("unlink 255", io.remove_file(&n255));
+    show("unlink lf", io.remove_file("lf"));
+    show("unlink f", io.remove_file("f"));
+    show("rmdir in", io.remove_dir("d/in"));
+    show("rmdir d", io.remove_dir("d"));
+    match io.read_dir(".") {
+        Result.Ok(v) => {
+            let left = v.len();
+            io.print(f"left {left}\n");
+        }
+        Result.Err(_) => { return 2; }
+    }
+    return 0;
+}

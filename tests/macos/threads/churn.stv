@@ -1,0 +1,22 @@
+import std.io;
+import std.vec;
+
+fn fill(n: usize) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0..n { v.push(i as u64); }
+    let mut s: u64 = 0;
+    for i in 0..v.len() { s = s + v[i]; }
+    return s;
+}
+
+fn main() {
+    let mut total: u64 = 0;
+    for r in 0..3000usize {
+        let mut a: u64 = 0;
+        scope {
+            spawn { a = fill(1 + r % 700); }
+        }
+        total = total + a;
+    }
+    io.print(f"{total}\n");
+}

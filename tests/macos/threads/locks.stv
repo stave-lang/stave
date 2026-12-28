@@ -1,0 +1,84 @@
+import std.atomic;
+import std.io;
+import std.sync;
+import std.thread;
+
+static COUNT: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+static MADE: atomic.U64 = atomic.U64.new(0);
+static SLOW: sync.Once<u64, 5> = sync.Once::<u64, 5>.new();
+static WRONG: atomic.U64 = atomic.U64.new(0);
+
+fn count(n: u64) {
+    for _ in 0..n {
+        let mut g = COUNT.lock();
+        let v = g.get_mut();
+        *v = *v + 1;
+    }
+}
+
+fn slow() -> u64 {
+    let _ = MADE.fetch_add(1);
+    let mut s: u64 = 0;
+    for i in 0..30_000_000u64 { s = s ^ (i *% 0x9E37_79B9_7F4A_7C15); }
+    return s | 1;
+}
+
+fn hold(m: &sync.Mutex<u64, 2>) {
+    for _ in 0..200u64 {
+        let mut g = m.lock();
+        let v = g.get_mut();
+        let mut x = *v;
+        for k in 0..20000u64 { x = (x ^ k) +% 1; }
+        *v = x;
+    }
+}
+
+fn shift(low: &sync.Mutex<u64, 3>, high: &sync.Mutex<u64, 3>) {
+    for _ in 0..3000u64 {
+        let (x, y) = sync.lock_pair(low, high);
+        let mut p = x;
+        let mut q = y;
+        let u = p.get_mut();
+        let w = q.get_mut();
+        *u = *u - 1;
+        *w = *w + 1;
+    }
+}
+
+fn main() {
+    scope {
+        for _ in 0..24u64 { spawn { count(5000); } }
+    }
+    let n = *COUNT.lock().get();
+    io.print(f"count {n}\n");
+    scope {
+        for _ in 0..24u64 {
+            spawn {
+                let v = *SLOW.get_or_init(slow);
+                if v & 1 == 0 { let _ = WRONG.fetch_add(1); }
+            }
+        }
+    }
+    let made = MADE.load();
+    let wrong = WRONG.load();
+    io.print(f"once {made} {wrong}\n");
+    let a = sync.Mutex::<u64, 3>.new(100000);
+    let b = sync.Mutex::<u64, 3>.new(100000);
+    scope {
+        for _ in 0..4u64 {
+            spawn { shift(&a, &b); }
+            spawn { shift(&b, &a); }
+        }
+    }
+    let ra = *a.lock().get();
+    let rb = *b.lock().get();
+    io.print(f"pair {ra} {rb}\n");
+    let m = sync.Mutex::<u64, 2>.new(7);
+    let alone = sync.Mutex::<u64, 2>.new(7);
+    scope { for _ in 0..8u64 { spawn { hold(&m); } } }
+    for _ in 0..8u64 { hold(&alone); }
+    let hm = *m.lock().get();
+    let ha = *alone.lock().get();
+    let same = hm == ha;
+    io.print(f"held {same}\n");
+}

@@ -3,25 +3,104 @@ extern "stave-intrinsic" {
 }
 
 unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize without(alloc, lock);
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 without(alloc, lock);
-    fn munmap(addr: *mut u8, len: usize) -> i32 without(alloc, lock);
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 without(alloc, lock);
-    fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32 without(alloc, lock);
-    fn __error() -> *mut i32 without(alloc, io, lock, block);
-    fn _exit(status: i32) -> never without(alloc, io, lock, block);
+    fn read(fd: i32, buf: *mut u8, count: usize) -> isize without(alloc, trap, rec, lock);
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize without(alloc, trap, rec, lock);
+    fn close(fd: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn openat(dirfd: i32, path: *const u8, flags: i32, ...) -> i32 without(alloc, trap, rec, lock);
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32 without(alloc, trap, rec, lock, block);
+    fn poll(fds: *mut u32, n: u32, ms: i32) -> i32 without(alloc, trap, rec, lock);
+    fn clock_gettime(clock: u32, ts: *mut i64) -> i32 without(alloc, trap, rec, lock, block);
+    fn chdir(path: *const u8) -> i32 without(alloc, trap, rec, lock, block);
+    fn getpid() -> i32 without(alloc, trap, rec, lock, block);
+    fn kill(pid: i32, sig: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8 without(alloc, trap, rec, lock);
+    fn munmap(addr: *mut u8, len: usize) -> i32 without(alloc, trap, rec, lock);
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32 without(alloc, trap, rec, lock);
+    fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32 without(alloc, trap, rec, lock);
+    fn __error() -> *mut i32 without(alloc, trap, rec, io, lock, block);
+    fn _exit(status: i32) -> never without(alloc, trap, rec, io, lock, block);
 }
 
-pub const STAT_MODE_OFF: usize = 4;
-pub const STAT_NLINK_OFF: usize = 6;
-pub const STAT_NLINK_LEN: usize = 2;
-pub const STAT_UID_OFF: usize = 16;
-pub const STAT_GID_OFF: usize = 20;
+pub const EIO: isize = 5;
+pub const NOT_YET: isize = -38;
+pub const NO_SPACE: isize = -12;
+pub const WRONG: isize = -22;
+pub const BROKEN: isize = -5;
 pub const O_NOFOLLOW: u32 = 256;
+pub const O_PATH: u32 = 0x8000_0000;
+pub const PAGE: usize = 16384;
+pub const IO_MAX: usize = 0x7FFF_F000;
 
-fn failed() -> isize {
+const LINUX: [u8; 108] = [
+    5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 11, 115, 114, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 40, 36,
+    112, 113, 39, 11, 87, 122, 116, 66, 5, 5, 5, 5, 5, 37, 38, 22,
+    13, 13, 5, 5, 75, 8, 8, 8, 8, 125, 43, 42, 84, 61, 74, 72,
+    61, 67, 63, 60, 71, 62, 95, 22, 131, 130, 105, 1,
+];
+
+pub fn linux_error(e: i32) -> isize without(trap) {
+    let k = e as% u32 as usize;
+    return if k < LINUX.len() then LINUX[k] as isize else EIO;
+}
+
+pub fn failed() -> isize without(trap) {
     let e = unsafe("__error returns the address of the calling thread's errno, which lives as long as the thread") *__error();
-    return -(e as isize);
+    return 0 -% linux_error(e);
+}
+
+pub fn done(r: i32) -> isize without(trap) {
+    return if r < 0 then failed() else r as isize;
+}
+
+pub unsafe("ptr..ptr+len are writable bytes that nothing else reaches during the call")
+fn read_raw(fd: i32, ptr: *mut u8, len: usize) -> isize {
+    let r = unsafe("read(2) writes at most len bytes from ptr, which nothing else reaches (this fn's obligation)") read(fd, ptr, len);
+    return if r < 0 then failed() else r;
+}
+
+pub fn close_raw(fd: i32) -> isize {
+    return done(unsafe("close(2) takes no memory") close(fd));
+}
+
+pub unsafe("path is the address of a C string that lives through the call")
+fn openat_raw(dirfd: i32, path: usize, flags: u32, mode: u32) -> isize {
+    return done(unsafe("openat(2) reads the C string path and no other memory; mode is its one variadic argument") openat(dirfd, path as *const u8, flags as% i32, mode));
+}
+
+pub unsafe("cmd is a command of fcntl(2) whose argument is a number or none")
+fn fcntl_word(fd: i32, cmd: i32, arg: i32) -> isize {
+    return done(unsafe("cmd takes a number or nothing, so fcntl(2) touches no memory of ours (this fn's obligation)") fcntl(fd, cmd, arg));
+}
+
+pub unsafe("p points to the memory that fcntl(2) names for cmd, and nothing else reaches it during the call")
+fn fcntl_at(fd: i32, cmd: i32, p: *mut u8) -> isize {
+    return done(unsafe("p is what cmd asks for (this fn's obligation)") fcntl(fd, cmd, p));
+}
+
+pub fn poll_words(fds: &mut [u32], ms: i32) -> isize without(trap) {
+    let n = fds.len() / 2;
+    let p = if fds.len() > 1 then &mut fds[0] as *mut u32 else 0usize as *mut u32;
+    return done(unsafe("poll(2) reads n records of two words from p and writes their revents halves; fds lends them exclusively") poll(p, n as% u32, ms));
+}
+
+pub fn clock(id: i32, ts: &mut [i64; 2]) -> isize {
+    return done(unsafe("clock_gettime(3) writes one timespec of two i64 words into ts, lent exclusively") clock_gettime(id as% u32, ts as *mut [i64; 2] as *mut i64));
+}
+
+pub unsafe("path is the address of a C string that lives through the call")
+fn chdir_raw(path: usize) -> isize {
+    return done(unsafe("chdir(2) reads the C string path and no other memory") chdir(path as *const u8));
+}
+
+pub fn pid() -> i32 {
+    return unsafe("getpid(2) takes no memory") getpid();
+}
+
+pub fn kill_raw(p: i32, sig: i32) -> isize {
+    return done(unsafe("kill(2) takes no memory and changes none") kill(p, sig));
 }
 
 pub fn exit_group(code: usize) -> isize {
@@ -31,8 +110,9 @@ pub fn exit_group(code: usize) -> isize {
 }
 
 pub unsafe("ptr must be valid for len bytes for the duration of Darwin write(2)")
-fn write_raw(fd: i32, ptr: *const u8, len: usize) -> isize {
-    let r = unsafe("caller guarantees ptr is valid for len bytes passed to Darwin write(2)") write(fd, ptr, len);
+fn write_raw(fd: i32, ptr: *const u8, len: usize) -> isize without(trap) {
+    let n = if len > IO_MAX then IO_MAX else len;
+    let r = unsafe("caller guarantees ptr is valid for len bytes passed to Darwin write(2), and n is at most len") write(fd, ptr, n);
     return if r < 0 then failed() else r;
 }
 

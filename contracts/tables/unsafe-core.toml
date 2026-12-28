@@ -80,6 +80,8 @@ contract = "A view covers live bytes of the thing it borrows, and only bytes tha
 files = [
     "runtime/config.stv",
     "runtime/cpu.stv",
+    "runtime/macos/files.stv",
+    "runtime/macos/fscall.stv",
     "runtime/os.stv",
     "runtime/panic.stv",
     "runtime/start.stv",
@@ -98,8 +100,8 @@ files = [
 ]
 default = ["std/mem.stv", "std/slice.stv"]
 core = ["std/bytes.stv"]
-sites = 62
-lines = 64
+sites = 66
+lines = 68
 outside = false
 basis = "assumption"
 theorems = []
@@ -137,6 +139,7 @@ name = "atomic"
 contract = "The value is touched only by atomic steps."
 files = [
     "runtime/atomic.stv",
+    "runtime/macos/files.stv",
     "runtime/word.stv",
     "runtime-wasm/atomic.stv",
     "runtime-wasm/word.stv",
@@ -145,8 +148,8 @@ files = [
 ]
 default = ["runtime-wasm/atomic.stv", "runtime/atomic.stv", "runtime/word.stv"]
 core = ["runtime/word.stv", "runtime-wasm/word.stv"]
-sites = 24
-lines = 24
+sites = 26
+lines = 26
 outside = false
 basis = "assumption"
 theorems = []
@@ -165,6 +168,8 @@ files = [
     "runtime/host.stv",
     "runtime/lib/host.stv",
     "runtime/lock.stv",
+    "runtime/macos/os.stv",
+    "runtime/macos/wait.stv",
     "runtime/thread.stv",
     "runtime-wasm/atomic.stv",
     "runtime-wasm/host.stv",
@@ -175,8 +180,8 @@ files = [
 ]
 default = ["runtime/lock.stv", "std/sync.stv"]
 core = ["runtime/lock.stv", "std/sync.stv"]
-sites = 31
-lines = 31
+sites = 37
+lines = 37
 outside = false
 basis = "lean"
 theorems = [
@@ -262,6 +267,7 @@ contract = "What a thread borrows lives until its join, and the join happens onc
 files = [
     "runtime/block.stv",
     "runtime/errtrace.stv",
+    "runtime/macos/thread.stv",
     "runtime/thread.stv",
     "runtime/x86_64/sys.stv",
     "runtime-wasm/errtrace.stv",
@@ -274,11 +280,12 @@ default = [
     "runtime-wasm/errtrace.stv",
     "runtime-wasm/state.stv",
     "runtime/block.stv",
+    "runtime/macos/thread.stv",
     "runtime/thread.stv",
 ]
 core = ["runtime/block.stv", "runtime/thread.stv", "std/thread.stv"]
-sites = 38
-lines = 49
+sites = 56
+lines = 71
 outside = false
 basis = "lean"
 theorems = [
@@ -311,7 +318,12 @@ files = [
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
     "runtime/macos/aarch64/sys.stv",
+    "runtime/macos/child.stv",
+    "runtime/macos/files.stv",
+    "runtime/macos/fscall.stv",
     "runtime/macos/os.stv",
+    "runtime/macos/proc.stv",
+    "runtime/macos/wait.stv",
     "runtime/none/aarch64/sys.stv",
     "runtime/none/os.stv",
     "runtime/os.stv",
@@ -324,10 +336,10 @@ files = [
     "std/plat-gpu/os.stv",
     "std/process.stv",
 ]
-default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/os.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
+default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/child.stv", "runtime/macos/files.stv", "runtime/macos/fscall.stv", "runtime/macos/os.stv", "runtime/macos/proc.stv", "runtime/macos/wait.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 128
-lines = 142
+sites = 187
+lines = 201
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -339,6 +351,7 @@ contract = "The first stack of a process, its environment, and the CPU are as th
 files = [
     "runtime/block.stv",
     "runtime/cpu.stv",
+    "runtime/macos/child.stv",
     "runtime/macos/start.stv",
     "runtime/none/start.stv",
     "runtime/start.stv",
@@ -350,8 +363,8 @@ files = [
 ]
 default = ["runtime/cpu.stv", "runtime/macos/start.stv", "runtime/none/start.stv", "runtime/start.stv"]
 core = []
-sites = 46
-lines = 54
+sites = 49
+lines = 57
 outside = true
 basis = "assumption"
 theorems = []
@@ -366,14 +379,18 @@ contract = "The kernel calls the handler with its documented records, on the sta
 files = [
     "runtime/block.stv",
     "runtime/ctx.stv",
+    "runtime/macos/os.stv",
+    "runtime/macos/proc.stv",
+    "runtime/macos/start.stv",
+    "runtime/macos/thread.stv",
     "runtime/os.stv",
     "runtime/panic.stv",
     "runtime/thread.stv",
 ]
 default = ["runtime/panic.stv"]
 core = []
-sites = 14
-lines = 14
+sites = 36
+lines = 38
 outside = true
 basis = "assumption"
 theorems = []
@@ -387,13 +404,14 @@ files = [
     "runtime/hosted/x86_64/sys.stv",
     "runtime/lib/host.stv",
     "runtime/lib/lib.stv",
+    "runtime/macos/thread.stv",
     "runtime/pthread.stv",
     "runtime/start.stv",
     "runtime/x86_64/dl.stv",
 ]
 core = []
-sites = 31
-lines = 31
+sites = 39
+lines = 39
 outside = true
 basis = "assumption"
 theorems = []
@@ -678,7 +696,7 @@ assumes = []
 ]
 
 [known_paths]
-absent = ["runtime.start.macos_entry"]
+absent = ["runtime.start.macos_entry", "runtime.start.macos_signal"]
 runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word", "runtime.start.c_entry"]
 runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [

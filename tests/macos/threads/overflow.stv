@@ -1,0 +1,26 @@
+import std.atomic;
+import std.io;
+
+static N: atomic.U64 = atomic.U64.new(0);
+
+rec fn down(n: u64) -> u64 {
+    let mut a = [n; 32];
+    a[(n % 32) as usize] = down(n + 1);
+    return a[((n + 1) % 32) as usize] +% a[(n % 32) as usize];
+}
+
+fn main() {
+    for _ in 0..5u64 {
+        scope {
+            for _ in 0..8u64 { spawn { let _ = N.fetch_add(1); } }
+        }
+    }
+    let n = N.load();
+    io.print(f"before {n}\n");
+    let mut out: u64 = 0;
+    scope {
+        spawn { while N.load() != 0 { let _ = N.fetch_add(0); } }
+        spawn { out = down(1); }
+    }
+    io.print(f"after {out}\n");
+}
