@@ -829,31 +829,36 @@ def fnCheck (S T : Module) (em : EmbedMap) (fuel : Nat) (f : FnId) : Bool :=
         all2 (blockMatch S T em fuel) bs.toList bs'.toList
       | _, _ => false
 
-def Embed.check (S T : Module) (em : EmbedMap) (fuel : Nat := S.tab.types.depth) : Bool :=
-  decide (0 < fuel) &&
+def Fn.callees (x : Fn) : List FnId :=
+  (x.body.getD #[]).toList.flatMap fun b => b.insts.toList.filterMap fun i =>
+    match i.op with
+    | .call g => some g
+    | _ => none
+
+def calleesOf (S : Module) (f : FnId) : List FnId := ((S.fn? f).map Fn.callees).getD []
+
+def Embed.grow (S : Module) : Nat → List FnId → List FnId → List FnId
+  | 0, _, seen => seen
+  | n + 1, new, seen =>
+    match ((new.flatMap (calleesOf S)).filter fun g => !seen.contains g).eraseDups with
+    | [] => seen
+    | next => Embed.grow S n next (seen ++ next)
+
+def Embed.reach (S : Module) (roots : List FnId) : List FnId := Embed.grow S S.fns.size roots roots
+
+def Embed.check (S T : Module) (em : EmbedMap) (fs : List FnId)
+    (fuel : Nat := min S.tab.types.depth T.tab.types.depth) : Bool :=
   decide (fuel ≤ S.tab.types.depth) &&
   decide (fuel ≤ T.tab.types.depth) &&
-  typeMatch S.tab.types T.tab.types em fuel 0 &&
-  (List.range S.tab.types.keys.size).all (typeMatch S.tab.types T.tab.types em fuel) &&
-  (List.range S.tab.strs.size).all (fun i => (S.tab.strs.getD i []).length == (T.tab.strs.getD (em.strAt i) []).length) &&
-  (List.range S.fns.size).all (fnCheck S T em fuel)
+  fs.all (fun f => fnCheck S T em fuel f && (calleesOf S f).all fs.contains)
 
-private theorem Embed.check_spec {S T : Module} {em : EmbedMap} {fuel : Nat}
-    (hok : Embed.check S T em fuel = true) :
-    0 < fuel ∧ fuel ≤ S.tab.types.depth ∧ fuel ≤ T.tab.types.depth ∧
-    typeMatch S.tab.types T.tab.types em fuel 0 = true ∧
-    (∀ t, t < S.tab.types.keys.size → typeMatch S.tab.types T.tab.types em fuel t = true) ∧
-    (∀ i, i < S.tab.strs.size → (S.tab.strs.getD i []).length = (T.tab.strs.getD (em.strAt i) []).length) ∧
-    (∀ f, f < S.fns.size → fnCheck S T em fuel f = true) := by
+private theorem Embed.check_spec {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat}
+    (hok : Embed.check S T em fs fuel = true) :
+    fuel ≤ S.tab.types.depth ∧ fuel ≤ T.tab.types.depth ∧
+    ∀ f ∈ fs, fnCheck S T em fuel f = true ∧ ∀ g ∈ calleesOf S f, g ∈ fs := by
   unfold Embed.check at hok
-  simp only [Bool.and_eq_true, decide_eq_true_iff, beq_iff_eq, List.all_eq_true, List.mem_range] at hok
-  exact ⟨hok.1.1.1.1.1.1, hok.1.1.1.1.1.2, hok.1.1.1.1.2, hok.1.1.1.2, hok.1.1.2, hok.1.2, hok.2⟩
-
-private theorem fn?_lt_size {M : Module} {f : FnId} {g : Fn} (h : M.fn? f = some g) : f < M.fns.size := by
-  unfold Module.fn? at h
-  cases hget : M.fns[f]? with
-  | none => rw [hget] at h; cases h
-  | some _ => exact (Array.getElem?_eq_some_iff.mp hget).1
+  simp only [Bool.and_eq_true, decide_eq_true_iff, List.all_eq_true, List.contains_iff_mem] at hok
+  exact ⟨hok.1.1, hok.1.2, hok.2⟩
 
 private theorem block?_fn? {M : Module} {f : FnId} {b : Bid} {x : Block} (h : M.block? f b = some x) :
     ∃ g bs, M.fn? f = some g ∧ g.body = some bs ∧ bs[b]? = some x := by
@@ -867,6 +872,16 @@ private theorem block?_fn? {M : Module} {f : FnId} {b : Bid} {x : Block} (h : M.
     | some bs =>
       simp [hbd] at h
       exact ⟨g, bs, rfl, hbd, h⟩
+
+private theorem mem_calleesOf {M : Module} {f g : FnId} {b : Bid} {x : Block} {p : Nat} {i : Inst}
+    (hb : M.block? f b = some x) (hi : x.insts[p]? = some i) (ho : i.op = .call g) : g ∈ calleesOf M f := by
+  obtain ⟨y, bs, hf, hbd, hget⟩ := block?_fn? hb
+  simp only [calleesOf, hf, Option.map_some, Option.getD_some, Fn.callees, hbd, List.mem_flatMap, List.mem_filterMap]
+  refine ⟨x, ?_, i, ?_, by rw [ho]⟩
+  · rw [← Array.getElem?_toList] at hget
+    exact List.mem_of_getElem? hget
+  · rw [← Array.getElem?_toList] at hi
+    exact List.mem_of_getElem? hi
 
 private theorem fnCheck_spec {S T : Module} {em : EmbedMap} {fuel : Nat} {f : FnId} {g : Fn}
     (hc : fnCheck S T em fuel f = true) (hf : S.fn? f = some g) :
@@ -1210,6 +1225,36 @@ private theorem act_eq {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World) (
   · rw [hop]; rfl
   all_goals cases hop
 
+private theorem loadAt_call {T : Types} {m : Mem} {fill : Raw} {a : Word} {t : Ty} {f : FnId} {as : List Val} {st : Bool}
+    (h : loadAt T m fill a t = .call f as st) : False := by
+  unfold loadAt at h
+  repeat' split at h
+  all_goals cases h
+
+private theorem storeAt_call {T : Types} {m : Mem} {a : Word} {t : Ty} {v : Val} {f : FnId} {as : List Val} {st : Bool}
+    (h : storeAt T m a t v = .call f as st) : False := by
+  unfold storeAt at h
+  repeat' split at h
+  all_goals cases h
+
+private theorem call_op {S T : Module} {em : EmbedMap} {fuel : Nat} {i1 i2 : Inst} (hi : InstOk S T em fuel i1 i2)
+    {F : Fixed} {m : Mem} {fill : Raw} {as bs : List Val} {g : FnId} {st : Bool}
+    (h : act F S.tab m fill i1.op i1.ty i1.tys as = .call g bs st) : i1.op = .call g := by
+  have hfalse : ∀ (P : Bool), P = false → ∀ {α : Type} (a b : α), (if P = true then a else b) = b := by
+    intro P hP _ a b; subst hP; rfl
+  simp only [act] at h
+  erw [hfalse _ hi.paramS] at h
+  cases ho1 : i1.op <;> (have hop := opMatch_spec (by simpa [ho1] using hi.op); dsimp only at hop) <;>
+    rw [ho1] at h <;> dsimp only at h <;>
+    first
+    | exact hop.elim
+    | exact (loadAt_call h).elim
+    | exact (storeAt_call h).elim
+    | (injection h with h1 h2 h3; rw [h1]; done)
+    | (exfalso; cases h; done)
+    | (exfalso; repeat' split at h
+       all_goals first | cases h | exact loadAt_call h)
+
 private theorem opMatch_slot {S T : Module} {em : EmbedMap} {o1 o2 : Op}
     (h : opMatch S T em o1 o2 = true) : (o1 == .slot) = (o2 == .slot) := by
   cases o1 <;> cases o2 <;> simp only [opMatch] at h <;> try contradiction
@@ -1278,17 +1323,17 @@ private def mapFrame (em : EmbedMap) (fr : Frame) : Frame :=
 private def mapWith (em : EmbedMap) (rest : List Frame) (s : State) : State :=
   ⟨s.frames.map (mapFrame em) ++ rest, s.mem⟩
 
-private def StateOk (S : Module) (s : State) : Prop :=
-  ∀ fr ∈ s.frames, fr.fn < S.fns.size
+private def StateOk (fs : List FnId) (s : State) : Prop :=
+  ∀ fr ∈ s.frames, fr.fn ∈ fs
 
-private theorem enter_block_match {S T : Module} {em : EmbedMap} {fuel : Nat} {f : FnId} {g : Fn}
-    (hok : Embed.check S T em fuel = true) (hf : f < S.fns.size) (hg : S.fn? f = some g) :
+private theorem enter_block_match {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} {f : FnId} {g : Fn}
+    (hok : Embed.check S T em fs fuel = true) (hf : f ∈ fs) (hg : S.fn? f = some g) :
     match S.block? f 0, T.block? (em.fnAt f) 0 with
     | none, none => True
     | some b1, some b2 => blockMatch S T em fuel b1 b2 = true
     | _, _ => False := by
-  have ⟨_, _, _, _, _, _, hfns⟩ := Embed.check_spec hok
-  obtain ⟨g', bs, bs', hg', _, _, _, hb1, hb2, _, hblks⟩ := fnCheck_spec (hfns f hf) hg
+  have ⟨_, _, hfns⟩ := Embed.check_spec hok
+  obtain ⟨g', bs, bs', hg', _, _, _, hb1, hb2, _, hblks⟩ := fnCheck_spec (hfns f hf).1 hg
   simp only [Module.block?, Module.body?, hg, hg', Option.bind_some, hb1, hb2]
   cases h0 : bs[0]? with
   | none =>
@@ -1302,8 +1347,8 @@ private theorem enter_block_match {S T : Module} {em : EmbedMap} {fuel : Nat} {f
     rw [h0']
     exact hm
 
-private theorem enter_sim {S T : Module} {em : EmbedMap} {fuel : Nat} {f : FnId} {g : Fn}
-    (hok : Embed.check S T em fuel = true) (hf : f < S.fns.size) (hg : S.fn? f = some g)
+private theorem enter_sim {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} {f : FnId} {g : Fn}
+    (hok : Embed.check S T em fs fuel = true) (hf : f ∈ fs) (hg : S.fn? f = some g)
     (c : Choice) (as : List Val) (d : Dest) (m : Mem) :
     match enter S c f as d m, enter T c (em.fnAt f) as d m with
     | .go fr1 m1, .go fr2 m2 => fr2 = mapFrame em fr1 ∧ m2 = m1
@@ -1339,12 +1384,12 @@ private theorem enter_sim {S T : Module} {em : EmbedMap} {fuel : Nat} {f : FnId}
           unfold mapFrame
           rw [hp, bind_map_snd]
 
-private theorem fn_block_match {S T : Module} {em : EmbedMap} {fuel : Nat} {f : FnId} {b : Bid} {b1 : Block}
-    (hok : Embed.check S T em fuel = true) (hf : f < S.fns.size) (hb : S.block? f b = some b1) :
+private theorem fn_block_match {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} {f : FnId} {b : Bid} {b1 : Block}
+    (hok : Embed.check S T em fs fuel = true) (hf : f ∈ fs) (hb : S.block? f b = some b1) :
     ∃ b2, T.block? (em.fnAt f) b = some b2 ∧ blockMatch S T em fuel b1 b2 = true := by
-  have ⟨_, _, _, _, _, _, hfns⟩ := Embed.check_spec hok
+  have ⟨_, _, hfns⟩ := Embed.check_spec hok
   obtain ⟨g, bs, hg, hgb, hget⟩ := block?_fn? hb
-  obtain ⟨g', bs', bs2, hg', _, _, _, hgb', hgb2, _, hblks⟩ := fnCheck_spec (hfns f hf) hg
+  obtain ⟨g', bs', bs2, hg', _, _, _, hgb', hgb2, _, hblks⟩ := fnCheck_spec (hfns f hf).1 hg
   rw [hgb] at hgb'
   cases hgb'
   have hgt : bs.toList[b]? = some b1 := by rw [Array.getElem?_toList]; exact hget
@@ -1354,13 +1399,13 @@ private theorem fn_block_match {S T : Module} {em : EmbedMap} {fuel : Nat} {f : 
   simp only [Module.block?, Module.body?, hg', Option.bind_some, hgb2]
   exact hget2
 
-private theorem jump_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
-    (hok : Embed.check S T em fuel = true) {fr : Frame} {tl rest : List Frame} {m : Mem}
+private theorem jump_sim {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} (W : World)
+    (hok : Embed.check S T em fs fuel = true) {fr : Frame} {tl rest : List Frame} {m : Mem}
     {t1 t2 : Target} {s' : State}
-    (hso : StateOk S ⟨fr :: tl, m⟩)
+    (hso : StateOk fs ⟨fr :: tl, m⟩)
     (ht : targetMatch S T em fuel t1 t2 = true)
     (hj : jump (em.pullWorld W).toFixed S fr tl m t1 = .next s') :
-    StateOk S s' ∧
+    StateOk fs s' ∧
       jump W.toFixed T (mapFrame em fr) (tl.map (mapFrame em) ++ rest) m t2 = .next (mapWith em rest s') := by
   unfold targetMatch at ht
   simp only [Bool.and_eq_true, beq_iff_eq] at ht
@@ -1371,7 +1416,7 @@ private theorem jump_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
   | some b1 =>
     rw [hb1] at hj
     cases hj
-    have hfr : fr.fn < S.fns.size := hso fr (by simp only [List.mem_cons]; exact .inl trivial)
+    have hfr : fr.fn ∈ fs := hso fr (by simp only [List.mem_cons]; exact .inl trivial)
     obtain ⟨b2, hb2, hbm⟩ := fn_block_match hok hfr hb1
     obtain ⟨hp, _, _, _⟩ := blockMatch_ok hbm
     have hb2' : T.block? (mapFrame em fr).fn t2.blk = some b2 := by
@@ -1386,16 +1431,16 @@ private theorem jump_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
     · simp only [mapWith, mapFrame, List.map_cons, List.cons_append]
       rw [hp, bind_map_snd, opnds_eq W fr.env hargs, hblk]
 
-private theorem step_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
-    (hok : Embed.check S T em fuel = true) {c : Choice} {s : State} {rest : List Frame}
-    (hso : StateOk S s) (hcalm : (step (em.pullWorld W).toFixed S c s).Calm) :
+private theorem step_sim {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} (W : World)
+    (hok : Embed.check S T em fs fuel = true) {c : Choice} {s : State} {rest : List Frame}
+    (hso : StateOk fs s) (hcalm : (step (em.pullWorld W).toFixed S c s).Calm) :
     match step (em.pullWorld W).toFixed S c s with
-    | .next s' => StateOk S s' ∧ step W.toFixed T c (mapWith em rest s) = .next (mapWith em rest s')
+    | .next s' => StateOk fs s' ∧ step W.toFixed T c (mapWith em rest s) = .next (mapWith em rest s')
     | .noChoice => step W.toFixed T c (mapWith em rest s) = .noChoice
     | .fin (.trap .stackOverflow none m) =>
       step W.toFixed T c (mapWith em rest s) = .fin (.trap .stackOverflow none m)
     | _ => False := by
-  have ⟨_, hsDepth, htDepth, _, _, _, hfns⟩ := Embed.check_spec hok
+  have ⟨hsDepth, htDepth, hfns⟩ := Embed.check_spec hok
   cases hframes : s.frames with
   | nil =>
     have : step (em.pullWorld W).toFixed S c s = .fin (.wrong .stuck) := by
@@ -1403,8 +1448,8 @@ private theorem step_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
     rw [this] at hcalm
     rcases hcalm with h | ⟨_, h⟩ | ⟨_, h⟩ <;> cases h
   | cons fr tl =>
-    have hfr : fr.fn < S.fns.size := hso fr (by rw [hframes]; simp only [List.mem_cons]; exact .inl trivial)
-    have hso' : StateOk S ⟨fr :: tl, s.mem⟩ := fun x hx => hso x (by rw [hframes]; exact hx)
+    have hfr : fr.fn ∈ fs := hso fr (by rw [hframes]; simp only [List.mem_cons]; exact .inl trivial)
+    have hso' : StateOk fs ⟨fr :: tl, s.mem⟩ := fun x hx => hso x (by rw [hframes]; exact hx)
     have hstepS : step (em.pullWorld W).toFixed S c s =
         match S.block? fr.fn fr.blk with
         | none => .fin (.wrong .stuck)
@@ -1516,9 +1561,9 @@ private theorem step_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
               | some gf =>
                 rw [hgf] at hcalm
                 dsimp only at hcalm ⊢
-                have hglt : g < S.fns.size := fn?_lt_size hgf
+                have hglt : g ∈ fs := (hfns fr.fn hfr).2 g (mem_calleesOf hb1 hi1 (call_op hi ha))
                 obtain ⟨gf', bs, bs', hgf', hgp, hgr, hgall, hgb, hgb', _, _⟩ :=
-                  fnCheck_spec (hfns g hglt) hgf
+                  fnCheck_spec (hfns g hglt).1 hgf
                 rw [hgb] at hcalm ⊢
                 rw [hgf']
                 dsimp only at hcalm ⊢
@@ -1694,12 +1739,12 @@ private theorem step_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
         · rw [ht1] at hcalm
           rcases hcalm with h | ⟨_, h⟩ | ⟨_, h⟩ <;> cases h
 
-private theorem back_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
-    (hok : Embed.check S T em fuel = true) {d : Dest} {post : Post} {rest : List Frame} {s : State}
-    (hso : StateOk S s) (hb : Back (em.pullWorld W) S [] d post s) :
+private theorem back_sim {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} (W : World)
+    (hok : Embed.check S T em fs fuel = true) {d : Dest} {post : Post} {rest : List Frame} {s : State}
+    (hso : StateOk fs s) (hb : Back (em.pullWorld W) S [] d post s) :
     Back W T rest d post (mapWith em rest s) := by
   obtain ⟨fr, b1, o1, hframes, hdest, hblk, hi1, ht1, hp⟩ := hb
-  have hfr : fr.fn < S.fns.size := hso fr (by rw [hframes]; simp only [List.mem_cons]; exact .inl trivial)
+  have hfr : fr.fn ∈ fs := hso fr (by rw [hframes]; simp only [List.mem_cons]; exact .inl trivial)
   obtain ⟨b2, hblk2, hbm⟩ := fn_block_match hok hfr hblk
   obtain ⟨_, _, hinsts, hterm⟩ := blockMatch_ok hbm
   have hi2 : b2.insts[fr.pos]? = none := by
@@ -1720,15 +1765,15 @@ private theorem back_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
     rw [hv]
     exact hp
 
-private theorem must_sim {S T : Module} {em : EmbedMap} {fuel : Nat} (W : World)
-    (hok : Embed.check S T em fuel = true) {d : Dest} {post : Post} {rest : List Frame} {s : State}
-    (hso : StateOk S s) (hm : Must (em.pullWorld W) S (Back (em.pullWorld W) S [] d post) s) :
+private theorem must_sim {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat} (W : World)
+    (hok : Embed.check S T em fs fuel = true) {d : Dest} {post : Post} {rest : List Frame} {s : State}
+    (hso : StateOk fs s) (hm : Must (em.pullWorld W) S (Back (em.pullWorld W) S [] d post) s) :
     Must W T (Back W T rest d post) (mapWith em rest s) := by
   induction hm with
   | here hb => exact .here (back_sim W hok hso hb)
   | @more s hex hcalm _ ih =>
     have hstep : ∀ c, match step (em.pullWorld W).toFixed S c s with
-        | .next s' => StateOk S s' ∧ step W.toFixed T c (mapWith em rest s) = .next (mapWith em rest s')
+        | .next s' => StateOk fs s' ∧ step W.toFixed T c (mapWith em rest s) = .next (mapWith em rest s')
         | .noChoice => step W.toFixed T c (mapWith em rest s) = .noChoice
         | .fin (.trap .stackOverflow none m) =>
           step W.toFixed T c (mapWith em rest s) = .fin (.trap .stackOverflow none m)
@@ -1780,8 +1825,8 @@ private theorem spec_has_fn {W : World} {S : Module} {f : FnId} {as : List Val} 
     obtain ⟨g, _, hg, _, _⟩ := block?_fn? hb
     exact ⟨g, hg⟩
 
-theorem Embed.spec {S T : Module} {em : EmbedMap} {fuel : Nat}
-    (hok : Embed.check S T em fuel = true) {f : FnId} (hf : f < S.fns.size)
+theorem Embed.spec {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat}
+    (hok : Embed.check S T em fs fuel = true) {f : FnId} (hf : f ∈ fs)
     {as : List Val} {m : Mem} {post : Post}
     (h : ∀ W : World, Spec W S f as m post) (W : World) :
     Spec W T (em.fnAt f) as m post := by
@@ -1826,22 +1871,22 @@ theorem Embed.spec {S T : Module} {em : EmbedMap} {fuel : Nat}
           · cases hp0 : place (slotLays S.tab.types b0) c.slots m.live with
             | none => rw [hp0] at h'; cases h'
             | some _ => rw [hp0] at h'; cases h'; rfl
-      have hso : StateOk S ⟨[fr], n⟩ := fun x hx => by
+      have hso : StateOk fs ⟨[fr], n⟩ := fun x hx => by
         simp only [List.mem_singleton] at hx
         rw [hx, hfn]
         exact hf
       have hm := must_sim W hok (rest := rest) hso (hS.runs c d fr n [] he)
       simpa only [mapWith, List.map_cons, List.map_nil, List.singleton_append] using hm
 
-theorem Embed.gives {S T : Module} {em : EmbedMap} {fuel : Nat}
-    (hok : Embed.check S T em fuel = true) {f : FnId} (hf : f < S.fns.size)
+theorem Embed.gives {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat}
+    (hok : Embed.check S T em fs fuel = true) {f : FnId} (hf : f ∈ fs)
     {as : List Val} {m : Mem} {post : Post}
     (h : ∀ W : World, Spec W S f as m post) (W : World) :
     Gives W T (em.fnAt f) as m post :=
   (Embed.spec hok hf h W).gives
 
-theorem Embed.callee {S T : Module} {em : EmbedMap} {fuel : Nat}
-    (hok : Embed.check S T em fuel = true) {f : FnId} (hf : f < S.fns.size)
+theorem Embed.callee {S T : Module} {em : EmbedMap} {fs : List FnId} {fuel : Nat}
+    (hok : Embed.check S T em fs fuel = true) {f : FnId} (hf : f ∈ fs)
     {as : List Val} {m : Mem} {v : Option Val} {n : Mem} {K : Post}
     {x : Fn} {bs : Array Block} {ty : Option Ty}
     (h : ∀ W : World, Spec W S f as m fun v' n' => v' = v ∧ n' = n)

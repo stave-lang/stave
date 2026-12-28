@@ -13,9 +13,9 @@ namespace PkgKitTest
 open Ir Ir.Code StdCmpSpec StdNumSpec
 
 def kitTypes : Types where
-  keys := #[.int false .w32, .bool, .int false .w64]
-  shapes := #[none, none, none]
-  lays := #[⟨4, 4, []⟩, ⟨1, 1, []⟩, ⟨8, 8, []⟩]
+  keys := #[.int false .w32, .bool, .int false .w64, .int false .size]
+  shapes := #[none, none, none, none]
+  lays := #[⟨4, 4, []⟩, ⟨1, 1, []⟩, ⟨8, 8, []⟩, ⟨8, 8, []⟩]
 
 def kitTables : Tables where
   target := "x86_64-linux-v2"
@@ -32,8 +32,8 @@ def kitTables : Tables where
 private def kitFn (id : FnId) (path : String) (params : List Ty) (ret : Option Ty) (body : Array Block) : Fn :=
   ⟨⟨⟨[id], false⟩, path, [], params, ret, [], none, none, false, false, false, false, none, true⟩, [], some body⟩
 
-def absDiffU64Fn (id : FnId) : Fn :=
-  kitFn id "std.math.abs_diff_u64" [2, 2] (some 2) #[
+def pkgDemo.abs_diff_u64 : Fn :=
+  kitFn 2 "std.math.abs_diff_u64" [2, 2] (some 2) #[
     ⟨[(0, 2), (1, 2)], #[
       ⟨some 2, .total .ge, some 1, [.val 0, .val 1], [some 2, some 2], none⟩], .cbr (.val 2) ⟨1, []⟩ ⟨2, []⟩⟩,
     ⟨[], #[
@@ -42,9 +42,13 @@ def absDiffU64Fn (id : FnId) : Fn :=
       ⟨some 4, .arith .sub, some 2, [.val 1, .val 0], [some 2, some 2], none⟩], .br ⟨3, [.val 4]⟩⟩,
     ⟨[(5, 2)], #[], .ret (some (.val 5))⟩]
 
-def libMod.abs_diff_u64 : Fn := absDiffU64Fn 0
-
-def libMod : Module := ⟨kitTables, .checked, #[some libMod.abs_diff_u64]⟩
+def pkgDemo.abs_diff_usize : Fn :=
+  kitFn 4 "std.math.abs_diff_usize" [3, 3] (some 3) #[
+    ⟨[(0, 3), (1, 3)], #[
+      ⟨some 2, .cast .exact, some 2, [.val 0], [some 3], none⟩,
+      ⟨some 3, .cast .exact, some 2, [.val 1], [some 3], none⟩,
+      ⟨some 4, .call 2, some 2, [.val 2, .val 3], [some 2, some 2], none⟩,
+      ⟨some 5, .cast .exact, some 3, [.val 4], [some 2], none⟩], .ret (some (.val 5))⟩]
 
 def pkgDemo.clamp_u32 : Fn :=
   kitFn 0 "demo.clamp_u32" [0, 0] (some 0) #[
@@ -71,12 +75,24 @@ def pkgDemo.double_diff_u64 : Fn :=
 def pkgDemo : Module := ⟨kitTables, .checked, #[
   some pkgDemo.clamp_u32,
   some pkgDemo.window_fit_u64,
-  some (absDiffU64Fn 2),
-  some pkgDemo.double_diff_u64]⟩
+  some pkgDemo.abs_diff_u64,
+  some pkgDemo.double_diff_u64,
+  some pkgDemo.abs_diff_usize]⟩
 
-def demoEmbed : EmbedMap := ⟨#[2], #[0, 1, 2], #[], #[]⟩
+def demoEmbed : EmbedMap := ⟨#[0, 1, 2, 2, 4], #[0, 0, 1, 0, 2, 3], #[], #[]⟩
 
-theorem demoEmbed_ok : Embed.check libMod pkgDemo demoEmbed = true := by decide
+def demoStd : List FnId := Embed.reach staveStdIr [staveStdIr.at.std.math.abs_diff_usize]
+
+theorem demoStd_eq : demoStd = [staveStdIr.at.std.math.abs_diff_usize, staveStdIr.at.std.math.abs_diff_u64] := by decide
+
+theorem demoEmbed_ok : Embed.check staveStdIr pkgDemo demoEmbed demoStd = true := by decide
+
+theorem demoEmbed_callee_missing :
+    Embed.check staveStdIr pkgDemo demoEmbed [staveStdIr.at.std.math.abs_diff_usize] = false := by decide
+
+theorem demoEmbed_wrong_body :
+    Embed.check staveStdIr pkgDemo ⟨#[0, 1, 2, 3], #[0, 0, 1, 0, 2], #[], #[]⟩ [staveStdIr.at.std.math.abs_diff_u64] = false := by
+  decide
 
 private theorem clampU32_of_gt {x limit : UInt32} (h : limit.toNat < x.toNat) :
     clampU32 x limit = limit := by
@@ -109,29 +125,6 @@ private theorem windowFitU64_of_le {offset len cap : UInt64} (h : offset.toNat �
     UInt64.toNat_sub_of_le cap offset hle
   rw [Bool.eq_iff_iff]
   simp [windowFitU64, hle, UInt64.le_iff_toNat_le, hsub] <;> omega
-
-theorem lib_abs_diff_u64_spec (W : World) (m : Mem) (a b : UInt64) :
-    Spec W libMod 0 [word a, word b] m
-      fun v n => v = some (word (absDiffU64Spec a b)) ∧ n = m := by
-  ir_open libMod.abs_diff_u64 4
-  ir_scalar
-  refine ⟨fun h => ?_, fun h => ?_⟩
-  · have hle : b ≤ a := UInt64.le_iff_toNat_le.mpr (by
-      simp only [decide_eq_true_eq, UInt64.le_iff_toNat_le] at h
-      omega)
-    simp only [hle, ite_true]
-    ir_scalar
-    simp [absDiffU64Spec, hle]
-  · have hlt : a.toNat < b.toNat := by
-      simp only [decide_eq_false_iff_not, UInt64.le_iff_toNat_le] at h
-      omega
-    have hle : a ≤ b := UInt64.le_iff_toNat_le.mpr (by omega)
-    have hnot : ¬ b ≤ a := fun hba => by
-      have := UInt64.le_iff_toNat_le.mp hba
-      omega
-    simp only [hle, ite_true]
-    ir_scalar
-    simp [absDiffU64Spec, hnot]
 
 theorem clamp_u32_spec {W : World} {m : Mem} (x limit : UInt32) :
     Spec W pkgDemo 0 [u32 x, u32 limit] m
@@ -181,14 +174,14 @@ theorem window_fit_u64_gives {W : World} {m : Mem} (offset len cap : UInt64) :
 theorem double_diff_u64_spec {W : World} {m : Mem} (a b : UInt64) :
     Spec W pkgDemo 3 [word a, word b] m
       fun v n => v = some (word (absDiffU64Spec a b + absDiffU64Spec a b)) ∧ n = m := by
-  have htakes : takes pkgDemo.tab.types (absDiffU64Fn 2).head.params [word a, word b] = true := by
-    simp only [absDiffU64Fn, kitFn, pkgDemo, kitTables, takes, Types.has, ↓keyOf, ↓depthOf,
+  have htakes : takes pkgDemo.tab.types pkgDemo.abs_diff_u64.head.params [word a, word b] = true := by
+    simp only [pkgDemo.abs_diff_u64, kitFn, pkgDemo, kitTables, takes, Types.has, ↓keyOf, ↓depthOf,
       word, IntW.bits, fits_word, Bool.and_true]
   ir_open pkgDemo.double_diff_u64 1
   ir_scalar
-  change Callee W pkgDemo (some 2) (demoEmbed.fnAt 0) [word a, word b] m _
-  rw [Embed.callee demoEmbed_ok (by decide) (fun W' => lib_abs_diff_u64_spec W' m a b)
-    (rfl : pkgDemo.fn? (demoEmbed.fnAt 0) = some (absDiffU64Fn 2)) rfl htakes (by decide) W]
+  change Callee W pkgDemo (some 2) (demoEmbed.fnAt staveStdIr.at.std.math.abs_diff_u64) [word a, word b] m _
+  rw [Embed.callee demoEmbed_ok (by decide) (fun _ => StdNumProof.abs_diff_u64_spec a b)
+    (rfl : pkgDemo.fn? (demoEmbed.fnAt staveStdIr.at.std.math.abs_diff_u64) = some pkgDemo.abs_diff_u64) rfl htakes (by decide) W]
   ir_scalar
 
 theorem double_diff_u64_gives {W : World} {m : Mem} (a b : UInt64) :
@@ -196,6 +189,11 @@ theorem double_diff_u64_gives {W : World} {m : Mem} (a b : UInt64) :
       fun v n => v = some (word (absDiffU64Spec a b + absDiffU64Spec a b)) ∧ n = m :=
   (double_diff_u64_spec a b).gives
 
-#stave_check_axioms [StaveSpecs, StaveProofs] 10
+theorem abs_diff_usize_gives {W : World} {m : Mem} (a b : UInt64) :
+    Gives W pkgDemo 4 [word a, word b] m
+      fun v n => v = some (word (absDiffU64Spec a b)) ∧ n = m :=
+  Embed.gives demoEmbed_ok (by decide) (fun _ => StdNumProof.abs_diff_usize_spec a b) W
+
+#stave_check_axioms [PkgKitTest, StaveSpecs, StaveProofs] 10
 
 end PkgKitTest
