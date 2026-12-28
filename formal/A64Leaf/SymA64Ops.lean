@@ -232,6 +232,36 @@ private theorem fullMask_ushiftRight_bit_x (ir i : Nat) :
   · rw [BitVec.getLsbD_of_ge _ _ (by omega)]
     simp only [hlt, decide_false]
 
+theorem rbitLoop_go_eq (v : BitVec 64) (bits : Nat) : ∀ (k i : Nat) (acc : BitVec 64), bits - i ≤ k →
+    A64.rbitLoop.go v bits i acc = rbitBv.go v bits i acc
+  | 0, i, acc, h => by
+    unfold A64.rbitLoop.go rbitBv.go
+    rw [ite_eq_left (by omega), ite_eq_left (by omega)]
+  | k + 1, i, acc, h => by
+    unfold A64.rbitLoop.go rbitBv.go
+    split
+    · rfl
+    · exact rbitLoop_go_eq v bits k (i + 1) _ (by omega)
+
+theorem rbitLoop_eq (v : BitVec 64) (bits : Nat) : A64.rbitLoop v bits = rbitBv v bits :=
+  rbitLoop_go_eq v bits bits 0 _ (by omega)
+
+theorem clzLoop_go_eq (v : BitVec 64) (bits : Nat) : ∀ (k i acc : Nat), bits - i ≤ k →
+    A64.clzLoop.go v bits i acc = clzBv.go v bits i acc
+  | 0, i, acc, h => by
+    unfold A64.clzLoop.go clzBv.go
+    rw [ite_eq_left (by omega), ite_eq_left (by omega)]
+  | k + 1, i, acc, h => by
+    unfold A64.clzLoop.go clzBv.go
+    split
+    · rfl
+    · split
+      · rfl
+      · exact clzLoop_go_eq v bits k (i + 1) _ (by omega)
+
+theorem clzLoop_eq (v : BitVec 64) (bits : Nat) : A64.clzLoop v bits = clzBv v bits :=
+  clzLoop_go_eq v bits bits 0 _ (by omega)
+
 theorem eval_bitfield_lsr_eq (wd : A64.Width) (src : BitVec 64) (ir : Nat) (hir : ir < wd.bits) :
     let fullMask := A64.State.maskWidth wd (~~~0#64)
     let m := A64.State.maskWidth wd (fullMask >>> ir)

@@ -143,6 +143,13 @@ def patch(edits):
     return run
 
 
+VERDICTS = {
+    0: ("ACCEPT ",),
+    1: ("REFUSE ", "refused: readerRefused("),
+    2: ("error: map of another program: ", "error: bad map file: ", "error: bad trap table: "),
+}
+
+
 def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0x1000", handler=None):
     with tempfile.TemporaryDirectory() as td:
         bin_path = os.path.join(td, "code.bin")
@@ -161,8 +168,10 @@ def run_checker(exe, ir_path, code_bytes, map_text=None, trap_text=None, base="0
             cmd.extend(["--trap-table", trap_path])
         if handler is not None:
             cmd.extend(["--linked", handler])
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         out = (r.stdout + r.stderr).strip()
+        if not out.startswith(VERDICTS.get(r.returncode, ())):
+            sys.exit(f"planted: a64leaf ended with {r.returncode} on {os.path.basename(ir_path)}\n{out[-2000:]}")
         return r.returncode == 0, out
 
 

@@ -1,4 +1,5 @@
 import X64Leaf.Spec
+import A64Leaf.Facts
 
 set_option autoImplicit false
 
@@ -93,6 +94,7 @@ structure CutSpec where
   blk : Ir.Bid
   pc : BitVec 64
   bindings : List CutBinding
+  facts : List A64Leaf.SymCond := []
   deriving DecidableEq, Repr
 
 def readPlace (L : Layout) (a : X64.State) (p : CutPlace) : Option (BitVec 64) :=
@@ -108,6 +110,7 @@ structure CutRelX64 (T : Ir.Types) (L : Layout) (c : Code) (f : Ir.FnId) (cs : C
     (a0 : X64.State) (ir : Ir.State) (a : X64.State) : Prop where
   layout : L.Ok c
   frame : ∃ e : Ir.Env, ir.frames = [⟨f, cs.blk, 0, e, [], .none⟩] ∧ ∀ b ∈ cs.bindings, BindingHolds T L a e b
+  facts : ∀ fr ∈ ir.frames, A64Leaf.FactsHold cs.facts fr.env
   pc : a.rip = cs.pc
   mem : MemRel L c ir.mem a.mem
   entry : cs.blk = 0 → AtEntry L a0 a

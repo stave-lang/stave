@@ -1,4 +1,5 @@
 import X64Leaf.Sym.Flow
+import X64Leaf.Apart
 import A64Leaf.BlockSound
 
 set_option autoImplicit false
@@ -54,7 +55,8 @@ def modeOf (T : Ir.Types) (t : Ir.Ty) : CutPlace → RepMode
   | _ => .canon
 
 def bindParam (T : Ir.Types) (hint : A64Leaf.FnHint) (off : Nat) (p : Ir.Vid × Ir.Ty) : Option CutBinding :=
-  match hint.locs.find? (fun lh => lh.val == p.1 && decide (lh.lo ≤ off) && decide (off < lh.hi)) with
+  let at_ := hint.locs.find? (fun lh => lh.val == p.1 && decide (lh.lo ≤ off) && decide (off < lh.hi))
+  match at_.or (hint.locs.find? (fun lh => lh.val == p.1 && lh.lo == off)) with
   | none => none
   | some lh => (placeHint lh).map (fun pl => { vid := p.1, ty := p.2, place := pl, mode := modeOf T p.2 pl })
 
@@ -63,10 +65,14 @@ def entryBinds (ps : List (Ir.Vid × Ir.Ty)) : List CutBinding :=
 
 def isHop (b : Ir.Block) : Bool :=
   b.insts.size == 0 && match b.term with
-    | .br _ => true
+    | .br _ | .ret _ => true
     | _ => false
 
-def blockCut (T : Ir.Types) (c : Code) (hint : A64Leaf.FnHint) (tenv : TrapEnv) (blocks : Array Ir.Block) :
+def factsOf (M : Ir.Module) (hint : A64Leaf.FnHint) (f : Ir.FnId) (blocks : Array Ir.Block) : A64Leaf.Facts.Table :=
+  if hint.facts then A64Leaf.Facts.infer (Pairs.litsOf 8) Range.weaker Pairs.apart M f blocks else #[]
+
+def blockCut (T : Ir.Types) (c : Code) (hint : A64Leaf.FnHint) (tenv : TrapEnv) (blocks : Array Ir.Block)
+    (facts : A64Leaf.Facts.Table) :
     A64Leaf.BlockHint → Option CutSpec
   | .bypassed _ => none
   | .atPc bi off =>
@@ -75,7 +81,8 @@ def blockCut (T : Ir.Types) (c : Code) (hint : A64Leaf.FnHint) (tenv : TrapEnv) 
     | some b =>
       let pc := c.base + BitVec.ofNat 64 off
       if bi == 0 || isHop b || (decodeTrapStub c tenv pc).isSome then none
-      else some { blk := bi, pc := pc, bindings := b.params.filterMap (bindParam T hint off) }
+      else some { blk := bi, pc := pc, bindings := b.params.filterMap (bindParam T hint off),
+                  facts := facts.at bi }
 
 end Cuts
 
@@ -98,7 +105,7 @@ def resolveCuts (M : Ir.Module) (c : Code) (hint : A64Leaf.FnHint) (tenv : TrapE
       | some b0 =>
         if !decide (b0.params.map Prod.fst).Nodup then .error (.fn "cuts" "a parameter twice")
         else .ok (fr, { blk := 0, pc := c.base, bindings := entryBinds b0.params } ::
-          hint.blocks.filterMap (blockCut M.tab.types c hint tenv blocks))
+          hint.blocks.filterMap (blockCut M.tab.types c hint tenv blocks (factsOf M hint f blocks)))
 
 namespace Cuts
 
@@ -164,8 +171,9 @@ end Cuts
 open Cuts in
 def startBlock (M : Ir.Module) (fr : Frame) (cs : CutSpec) : Except Refusal BlockStart :=
   let ss := startState M.tab.types fr cs
-  .ok { ss := ss
-        env := cs.bindings.map (bindEnv M.tab.types ss.regs)
+  let env := cs.bindings.map (bindEnv M.tab.types ss.regs)
+  .ok { ss := { ss with path := A64Leaf.Facts.startPath env cs.facts }
+        env := env
         nn := cs.bindings.filterMap (bindNn M.tab.types ss.regs)
         ci := ss.ci }
 

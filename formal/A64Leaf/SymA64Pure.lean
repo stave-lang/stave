@@ -545,28 +545,13 @@ theorem symStepA64_pure_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Na
               obtain ⟨⟨⟨⟨rfl, _⟩, hwm⟩, htm⟩, hlt⟩ := hc
               rw [hwm, htm, hror_bv immr.toNat rfl hlt, eval_simpConst]
               have hlsr_eq := eval_bitfield_lsr_eq wd (evalSymExpr ρ (ss.readGpr rn wd)) immr.toNat hlt
-              rw [show ∀ (r m fm : BitVec 64), m &&& fm = m →
-                  ((0#64 &&& ~~~m) ||| (r &&& m)) &&& m = ((0#64 &&& ~~~m) ||| (r &&& m)) &&& fm by
-                intro r m fm hmf
+              rw [show ∀ (r m fm : BitVec 64),
+                  ((0#64 &&& ~~~fm) ||| (r &&& fm)) &&& m = ((0#64 &&& ~~~m) ||| (r &&& m)) &&& fm by
+                intro r m fm
                 apply BitVec.eq_of_getLsbD_eq; intro i hi
-                have hm := congrArg (·.getLsbD i) hmf
-                simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_zero,
-                  Bool.false_and, Bool.false_or] at hm ⊢
-                rw [Bool.and_assoc (r.getLsbD i) (m.getLsbD i) (m.getLsbD i), Bool.and_self,
-                    Bool.and_assoc (r.getLsbD i) (m.getLsbD i) (fm.getLsbD i), hm]]
-              · exact hlsr_eq
-              · apply BitVec.eq_of_getLsbD_eq; intro i hi
-                cases wd with
-                | x =>
-                  simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero,
-                    hi, decide_true, Bool.not_false, Bool.and_true]
-                | w =>
-                  by_cases h32 : i < 32
-                  · simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_setWidth,
-                      BitVec.getLsbD_not, BitVec.getLsbD_zero, h32, hi, decide_true, Bool.true_and,
-                      Bool.not_false, Bool.and_true]
-                  · simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_setWidth,
-                      h32, decide_false, Bool.false_and, Bool.and_false]
+                simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_zero, Bool.false_and, Bool.false_or]
+                cases r.getLsbD i <;> cases m.getLsbD i <;> cases fm.getLsbD i <;> rfl]
+              exact hlsr_eq
             · intro _
               apply hbf_case
               · intro hc
@@ -576,7 +561,27 @@ theorem symStepA64_pure_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Na
                 have := eval_bitfield_asr_eq wd (evalSymExpr ρ (ss.readGpr rn wd)) immr.toNat hlt
                 have his_eq : imms.toNat = wd.bits - 1 := by omega
                 rw [his_eq]
-                exact this
+                rw [show ∀ (r m fm : BitVec 64), m &&& fm = m →
+                    ((0#64 &&& ~~~fm) ||| (r &&& fm)) &&& m = ((0#64 &&& ~~~m) ||| (r &&& m)) &&& m by
+                  intro r m fm hmf
+                  apply BitVec.eq_of_getLsbD_eq; intro i hi
+                  have hm := congrArg (·.getLsbD i) hmf
+                  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_zero,
+                    Bool.false_and, Bool.false_or] at hm ⊢
+                  cases hr : r.getLsbD i <;> cases h1 : m.getLsbD i <;> cases h2 : fm.getLsbD i <;> simp_all]
+                · exact this
+                · apply BitVec.eq_of_getLsbD_eq; intro i hi
+                  cases wd with
+                  | x =>
+                    simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero,
+                      hi, decide_true, Bool.not_false, Bool.and_true]
+                  | w =>
+                    by_cases h32 : i < 32
+                    · simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_setWidth,
+                        BitVec.getLsbD_not, BitVec.getLsbD_zero, h32, hi, decide_true, Bool.true_and,
+                        Bool.not_false, Bool.and_true]
+                    · simp only [A64.State.maskWidth, BitVec.getLsbD_and, BitVec.getLsbD_setWidth,
+                        h32, decide_false, Bool.false_and, Bool.and_false]
               · intro _
                 apply hbf_case
                 · intro hc
@@ -692,14 +697,14 @@ theorem symStepA64_pure_next_sound {L : Layout} {c : Code} {spVarId fpVarId : Na
         subst hb
         refine ⟨_, rfl, hrel.writeGpr_advance rd _ _ _ ?_⟩
         rw [eval_simpConst]
-        simp [A64.evalBitOp, A64.byteSwap32, A64.rev16_32, bswap32Bv, rev16Bv32,
+        simp [A64.evalBitOp, A64.byteSwap32, A64.rev16_32, bswap32Bv, rev16Bv32, rbitLoop_eq, clzLoop_eq,
           evalSymExpr, evalSymUn, hrel.readGpr rn _]
   | condSel op wd rd rn rm cond =>
     simp only [Except.ok.injEq, SymA64Step.next.injEq] at hstep
     subst hstep
     refine ⟨_, rfl, hrel.writeGpr_advance rd wd _ _ ?_⟩
-    have hc : A64.Nzcv.condHolds cond a.nzcv = evalSymCond ρ (normCond (mkCondExpr cond ss.flags)) := by
-      rw [eval_normCond, eval_mkCondExpr, hrel.2.2.1]
+    have hc : A64.Nzcv.condHolds cond a.nzcv = evalSymCond ρ (normCond (simpNot (simpNot (mkCondExpr cond ss.flags)))) := by
+      rw [eval_normCond, eval_simpNot, eval_simpNot, Bool.not_not, eval_mkCondExpr, hrel.2.2.1]
     simp only [evalSymExpr, ← hc]
     cases A64.Nzcv.condHolds cond a.nzcv
     · simp only [Bool.false_eq_true, ite_false]

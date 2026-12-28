@@ -97,7 +97,7 @@ def evalLogic (op : LogicOp) (wd : Width) (a b : BitVec 64) : BitVec 64 × Optio
     none
   (res, flags)
 
-private def rbitLoop (v : BitVec 64) (bits : Nat) : BitVec 64 :=
+def rbitLoop (v : BitVec 64) (bits : Nat) : BitVec 64 :=
   let rec go (i : Nat) (acc : BitVec 64) : BitVec 64 :=
     if i >= bits then acc
     else
@@ -117,7 +117,7 @@ def rev16_32 (v : BitVec 32) : BitVec 32 :=
   let b1 := (v &&& 0xff00_ff00#32) >>> 8
   b0 ||| b1
 
-private def clzLoop (v : BitVec 64) (bits : Nat) : Nat :=
+def clzLoop (v : BitVec 64) (bits : Nat) : Nat :=
   let rec go (i : Nat) (acc : Nat) : Nat :=
     if i >= bits then acc
     else if v.getLsbD (bits - 1 - i) then acc

@@ -196,6 +196,7 @@ theorem loop_rel : CutRelX64 types layout code 0 loopCut entry
     · exact ⟨.int 0x5000, 0x5000#64, by first | rfl | simp [loopEnv, Std.TreeMap.getElem_insert], by decide +kernel, by decide, by decide⟩
     · exact ⟨.int 7, 7#64, by first | rfl | simp [loopEnv, Std.TreeMap.getElem_insert], by decide +kernel, by decide, by decide⟩
     · exact ⟨.int 2, 2#64, by first | rfl | simp [loopEnv, Std.TreeMap.getElem_insert], by decide +kernel, by decide, by decide⟩
+  facts := fun _ _ _ h => nomatch h
   pc := rfl
   mem := mem_rel (by decide +kernel) (by decide +kernel)
   entry := by intro h; cases h

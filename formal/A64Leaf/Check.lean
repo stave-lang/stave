@@ -1,5 +1,7 @@
 import A64Leaf.Map
 import A64Leaf.Sym
+import Leaf.Arith
+import Leaf.ArithRefute
 
 set_option autoImplicit false
 
@@ -61,8 +63,8 @@ def evalBitOpSym (op : A64.BitOp) (wd : A64.Width) (v : SymExpr) : Option SymExp
   | .rev16, _ => some (.un .rev16 wd v)
   | .rev32, _ => some (.un .rev32 wd v)
   | .rev64, .x => some (.un .rev64 .x v)
-  | .rbit, _ => none
-  | .clz, _ => none
+  | .rbit, _ => some (.un .rbit wd v)
+  | .clz, _ => some (.un .clz wd v)
 
 def evalLogicSym (op : A64.LogicOp) (wd : A64.Width) (a b : SymExpr) : SymExpr × Option SymFlags :=
   let raw := match op with
@@ -342,9 +344,9 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
               simpConst (.un (.zext (is + 1)) wd src)
             else if op == .sbfm && ir == 0 && wmask == zextM && tmask == zextM then
               simpConst (.un (.sext (is + 1)) wd src)
-            else if op == .ubfm && is + 1 == bits && wmask == lsrM && tmask == lsrM && ir < bits then
+            else if op == .ubfm && is + 1 == bits && wmask == fullMask && tmask == lsrM && ir < bits then
               simpConst (.bin .lsr wd src (.const (BitVec.ofNat 64 ir)))
-            else if op == .sbfm && is + 1 == bits && wmask == lsrM && tmask == lsrM && ir < bits then
+            else if op == .sbfm && is + 1 == bits && wmask == fullMask && tmask == lsrM && ir < bits then
               simpConst (.bin .asr wd src (.const (BitVec.ofNat 64 ir)))
             else if op == .ubfm && is + 1 == ir && wmask == lslM && tmask == fullMask && 0 < ir && ir < bits then
               simpConst (.bin .lsl wd src (.const (BitVec.ofNat 64 (bits - ir))))
@@ -413,7 +415,7 @@ def symStepA64 (fm : FrameMode) (spVarId fpVarId : Nat) (initRegs : Fin 31 → S
       | none => .error (.decodeFailed ss.pc word)
       | some res => .ok (.next (ss.writeGpr rd wd (simpConst res)).advance)
     | .condSel op wd rd rn rm cond =>
-      let c := normCond (mkCondExpr cond ss.flags)
+      let c := normCond (simpNot (simpNot (mkCondExpr cond ss.flags)))
       let a := ss.readGpr rn wd
       let b := ss.readGpr rm wd
       let els := match op with
@@ -986,6 +988,73 @@ def canonizeIrInt (tyKey : Option Ir.Key) (e : SymExpr) : SymExpr :=
   | some .bool => .un (.zext 1) .x e
   | _ => e
 
+def arithArgs (x86 : Bool) (T : Ir.Types) (o : Ir.Arith) (ty : Option Ir.Ty) (a b : Option IrSymArg) : Option Leaf.Out :=
+  match ty, a with
+  | some t, some x =>
+    match T.key t with
+    | .int s bw =>
+      if argMatchesTy T t x then
+        if o = .neg then Leaf.Arith.arith x86 .neg s bw.bits x.expr x.expr
+        else match b with
+          | some y =>
+            if (if Leaf.Arith.isShift o then argIsIntOrLit64 T y else argMatchesTy T t y) then
+              Leaf.Arith.arith x86 o s bw.bits x.expr y.expr
+            else none
+          | none => none
+      else none
+    | _ => none
+  | _, _ => none
+
+def cmpSign (T : Ir.Types) (t : Ir.Ty) : Option Bool :=
+  match T.key t with
+  | .int s bw => if bw.bits < 64 then some s else none
+  | .char | .bool => some false
+  | _ => none
+
+def totalArgs (x86 : Bool) (T : Ir.Types) (o : Ir.Total) (ty : Option Ir.Ty) (tys : List (Option Ir.Ty))
+    (a b : Option IrSymArg) : Option Leaf.Out :=
+  match ty, a, b with
+  | some t, some x, some y =>
+    match T.key t with
+    | .int s bw =>
+      if argMatchesTy T t x && argMatchesTy T t y then
+        (Leaf.Arith.totalOf x86 o s bw.bits x.expr y.expr).map (fun e => ⟨[], e⟩)
+      else none
+    | .bool =>
+      match tys[0]? with
+      | some (some t0) =>
+        match cmpSign T t0 with
+        | some s =>
+          if !x86 && argMatchesTy T t0 x && argMatchesTy T t0 y then
+            (Leaf.Arith.cmpOf o s x.expr y.expr).map (fun c => ⟨[], .ite c (.const 1#64) (.const 0#64)⟩)
+          else none
+        | none => none
+      | _ => none
+    | _ => none
+  | some t, some x, none =>
+    match T.key t with
+    | .int s bw => if argMatchesTy T t x then (Leaf.Arith.countOf x86 o bw.bits x.expr).map (fun e => ⟨[], e⟩) else none
+    | _ => none
+  | _, _, _ => none
+
+@[reducible] def arithStep (x86 : Bool) (T : Ir.Types) (op : Ir.Op) (ty : Option Ir.Ty) (tys : List (Option Ir.Ty))
+    (a b : Option IrSymArg) : Option Leaf.Out :=
+  match op with
+  | .arith o => arithArgs x86 T o ty a b
+  | .total o => totalArgs x86 T o ty tys a b
+  | _ => none
+
+def trapOuts (writes : List SymWrite) (reads : List SymRead) (site : Option Nat) :
+    SymCond → List (SymCond × Ir.TrapKind) → List IrSymOutcome
+  | _, [] => []
+  | p, (c, k) :: r =>
+    { cond := normCond (simpAnd p c), writes := writes, reads := reads, end_ := .trap k site } ::
+      trapOuts writes reads site (normCond (simpAnd p (simpNot c))) r
+
+def trapRest : SymCond → List (SymCond × Ir.TrapKind) → SymCond
+  | p, [] => p
+  | p, (c, _) :: r => trapRest (normCond (simpAnd p (simpNot c))) r
+
 def goJumpArgs (M : Ir.Module) (blk : Ir.Bid) (term : Ir.Term)
     (env : List (Ir.Vid × Ir.Ty × SymExpr)) :
     List ((Ir.Vid × Ir.Ty) × Ir.Opnd) → Except Refusal (List (Ir.Vid × Ir.Ty × SymExpr))
@@ -998,6 +1067,35 @@ def goJumpArgs (M : Ir.Module) (blk : Ir.Bid) (term : Ir.Term)
         .error (.unsupportedIrTerm blk term)
       else
         (goJumpArgs M blk term env rs).map (fun xs => (vid, ty, simpConst arg.expr) :: xs)
+
+def switchFits (T : Ir.Types) (c : IrSymArg) (cs : List (Int × Ir.Target)) : Bool :=
+  match c with
+  | .typed ty _ =>
+    match T.key ty with
+    | .int s bw => cs.all (fun p => (Ir.IT.mk s bw.bits).fits p.1)
+    | .char => cs.all (fun p => decide (0 ≤ p.1) && decide (p.1 < 2 ^ 32))
+    | _ => false
+  | .lit _ _ => false
+
+def jumpOut (M : Ir.Module) (blk : Ir.Bid) (term : Ir.Term) (blocks : Array Ir.Block)
+    (env : List (Ir.Vid × Ir.Ty × SymExpr)) (writes : List SymWrite) (reads : List SymRead)
+    (tgt : Ir.Target) (cond : SymCond) : Except Refusal IrSymOutcome :=
+  match blocks[tgt.blk]? with
+  | none => .error (.badBranchTarget blk 0#64 (BitVec.ofNat 64 tgt.blk))
+  | some tb =>
+    if tb.params.length != tgt.args.length then
+      .error (.unsupportedIrTerm blk term)
+    else
+      (goJumpArgs M blk term env (tb.params.zip tgt.args)).map
+        (fun xs => { cond := cond, writes := writes, reads := reads, end_ := .jump tgt.blk xs })
+
+def switchOuts (mk : Ir.Target → SymCond → Except Refusal IrSymOutcome) (e : SymExpr) (d : Ir.Target) :
+    SymCond → List (Int × Ir.Target) → Except Refusal (List IrSymOutcome)
+  | p, [] => (mk d p).map (fun o => [o])
+  | p, (z, t) :: r => do
+    let o ← mk t (normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 z)))))
+    let os ← switchOuts mk e d (normCond (simpAnd p (.cmp .ne .x e (.const (BitVec.ofInt 64 z))))) r
+    .ok (o :: os)
 
 def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.Block)
     (nonNegVars : List Nat)
@@ -1055,7 +1153,13 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
           .ok [j1, j2]
     | .unreachable =>
       .ok [{ cond := path, writes := writes, reads := reads, end_ := .unreachable }]
-    | other => .error (.unsupportedIrTerm blk other)
+    | .switch c cs d =>
+      match irOpndSym M env c with
+      | none => .error (.unsupportedIrTerm blk b.term)
+      | some carg =>
+        if switchFits M.tab.types carg cs then
+          switchOuts (jumpOut M blk b.term blocks env writes reads) carg.expr d path cs
+        else .error (.unsupportedIrTerm blk b.term)
   | inst :: rest =>
     let argS (k : Nat) : Option IrSymArg :=
       match inst.args[k]? with
@@ -1072,6 +1176,11 @@ def runIrInsts (M : Ir.Module) (f : Ir.FnId) (blk : Ir.Bid) (blocks : Array Ir.B
       | some (.int _ .w64) | some (.int _ .size) | some (.ref _ _) | some (.ptr _ _) => A64.Width.x
       | _ => A64.Width.w
     let T := M.tab.types
+    match arithStep M.tab.selfThread T inst.op inst.ty inst.tys (argS 0) (argS 1) with
+    | some o => do
+      let ok ← runIrInsts M f blk blocks nonNegVars rest (pos + 1) (bindRes o.val) (trapRest path o.traps) writes reads memId
+      .ok (trapOuts writes reads inst.site path o.traps ++ ok)
+    | none =>
     match inst.op with
     | .total .addWrap =>
       if !isWd32Or64 tyKey then .error (.unsupportedIrOp blk pos inst.op)

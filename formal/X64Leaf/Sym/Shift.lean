@@ -109,8 +109,12 @@ def differs (path : SymCond) (wd : A64.Width) (e : SymExpr) (v : BitVec 64) : Bo
   | .const c, .w => c.setWidth 32 != v.setWidth 32
   | _, _ => entails path (.cmp .ne wd e (.const v)) || entails path (.not (.cmp .eq wd e (.const v)))
 
+def underZext : SymExpr → SymExpr
+  | .un (.zext 32) .x e => e
+  | e => e
+
 def differsLow (ss : SymState) (e : SymExpr) (v : BitVec 64) : Bool :=
-  differs ss.path .w e v || (isCanon ss.ci true e && differs ss.path .x e v)
+  differs ss.path .w e v || (isCanon ss.ci true (underZext e) && differs ss.path .x (underZext e) v)
 
 def divisorOk (ss : SymState) (wd : X64.Width) (b : SymExpr) : Bool :=
   match wd with
@@ -119,10 +123,12 @@ def divisorOk (ss : SymState) (wd : X64.Width) (b : SymExpr) : Bool :=
       ((isCanon ss.ci false b || isCanon ss.ci true b) && differs ss.path .x b 0#64)
   | _ => false
 
+def isSmall (ci : List (Nat × Bool × Nat)) (e : SymExpr) : Bool := simpCanon ci (simpConst (.un (.sext 16) .x e)) == e
+
 def quotientFits (ss : SymState) (wd : X64.Width) (a b : SymExpr) : Bool :=
   match wd with
   | .q => differs ss.path .x b (-1#64) || differs ss.path .x a 0x8000_0000_0000_0000#64
-  | .d => differsLow ss b (-1#64) || differsLow ss a 0xffff_ffff_8000_0000#64
+  | .d => (differsLow ss b (-1#64) || differsLow ss a 0xffff_ffff_8000_0000#64) || isSmall ss.ci (underZext a)
   | _ => false
 
 def highOk (ss : SymState) (signed : Bool) (wd : X64.Width) : Bool :=

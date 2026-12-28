@@ -337,6 +337,34 @@ section Flags
 
 variable {ρ : SymEnv} {a b : SymExpr} {x y : BitVec 64}
 
+theorem msb_n (wd : X64.Width) (v : BitVec 64) (h : wd = .b ∨ wd = .w) : X64.msb wd v = (v.setWidth wd.bits).msb := by
+  rw [BitVec.msb_eq_getLsbD_last]
+  rcases h with rfl | rfl <;> simp [X64.msb, X64.Width.bits]
+
+theorem low_n {wd : X64.Width} {u v : BitVec 64} (h : wd = .b ∨ wd = .w) (hu : X64.trunc wd u = X64.trunc wd v) :
+    u.setWidth wd.bits = v.setWidth wd.bits := by
+  rcases h with rfl | rfl <;> exact setWidth_inj (by decide) hu
+
+theorem narrow_bits {wd : X64.Width} (h : wd = .b ∨ wd = .w) : wd.bits = 8 ∨ wd.bits = 16 := by
+  rcases h with rfl | rfl <;> simp [X64.Width.bits]
+
+theorem ov_add_narrow {wd : X64.Width} (h : wd = .b ∨ wd = .w) (ha : evalSymExpr ρ a = X64.trunc wd x)
+    (hb : evalSymExpr ρ b = X64.trunc wd y) : evalSymCond ρ (Leaf.ovNarrow .add wd.bits a b) =
+      (X64.msb wd x == X64.msb wd y && X64.msb wd (X64.trunc wd (x + y + (if false = true then 1#64 else 0#64))) != X64.msb wd x) := by
+  have hs : (x + y).setWidth wd.bits = x.setWidth wd.bits + y.setWidth wd.bits :=
+    BitVec.setWidth_add _ _ (by cases wd <;> decide)
+  rw [Leaf.ArithNarrow.ov_add (x := x) (y := y) (narrow_bits h) (low_n h (by rw [ha, trunc_idem])) (low_n h (by rw [hb, trunc_idem])),
+    msb_congr (trunc_add_low wd x y), msb_n wd _ h, msb_n wd _ h, msb_n wd _ h, hs]
+
+theorem ov_sub_narrow {wd : X64.Width} (h : wd = .b ∨ wd = .w) (ha : evalSymExpr ρ a = X64.trunc wd x)
+    (hb : evalSymExpr ρ b = X64.trunc wd y) : evalSymCond ρ (Leaf.ovNarrow .sub wd.bits a b) =
+      (X64.msb wd x != X64.msb wd y && X64.msb wd (X64.trunc wd (x - y - (if false = true then 1#64 else 0#64))) != X64.msb wd x) := by
+  have hs : (x - y).setWidth wd.bits = x.setWidth wd.bits - y.setWidth wd.bits := by
+    have hw : wd.bits ≤ 64 := by cases wd <;> decide
+    rw [BitVec.sub_eq_add_neg, BitVec.setWidth_add _ _ hw, BitVec.setWidth_neg_of_le hw, BitVec.sub_eq_add_neg]
+  rw [Leaf.ArithNarrow.ov_sub (x := x) (y := y) (narrow_bits h) (low_n h (by rw [ha, trunc_idem])) (low_n h (by rw [hb, trunc_idem])),
+    msb_congr (trunc_sub_low wd x y), msb_n wd _ h, msb_n wd _ h, msb_n wd _ h, hs]
+
 theorem addFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
     (hb : evalSymExpr ρ b = X64.trunc wd y) : FlagsRel ρ (addFlags wd a b) (X64.flagsAdd wd x y false).2 := by
   have hv := eval_add ha hb
@@ -345,7 +373,8 @@ theorem addFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
       X64.trunc wd (X64.trunc wd (x + y + (if false = true then 1#64 else 0#64))) := hv.trans hr.symm
   cases wd with
   | b | w =>
-    refine ⟨FlagRel.none _, FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _, FlagRel.none _⟩
+    refine ⟨FlagRel.none _, FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _,
+      FlagRel.some (ov_add_narrow (by simp) ha hb)⟩
     change evalSymCmp .eq .w (evalSymExpr ρ (zextE _ _)) 0#64 = _
     rw [eval_zextE]
     exact zero_flag_narrow (by simp) hz
@@ -396,7 +425,8 @@ theorem subFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
       simp
   · cases wd with
     | b | w =>
-      refine ⟨FlagRel.some ?_, FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _, FlagRel.none _⟩
+      refine ⟨FlagRel.some ?_, FlagRel.none _, FlagRel.none _, FlagRel.some ?_, FlagRel.none _, 
+        FlagRel.some (ov_sub_narrow (by simp) ha hb)⟩
       · simp only [evalSymCond, A64Leaf.evalSubNoBorrow, ha, hb, trunc_toNat, X64.Width.bits,
           BitVec.toNat_setWidth, Bool.toNat_false]
         rw [Bool.eq_iff_iff]; simp only [Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq]; omega
@@ -426,6 +456,18 @@ theorem subFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x)
         rw [ha, hb, msb_q, msb_q, msb_q]
         change ((x - y).toInt != x.toInt - y.toInt) = _
         rw [sub_ov_64]; simp [X64.trunc]
+
+theorem neg_ov_narrow {wd : X64.Width} (h : wd = .b ∨ wd = .w) (ha : evalSymExpr ρ a = X64.trunc wd x) :
+    evalSymCond ρ (.cmp .eq .w a (.const (BitVec.ofNat 64 (2 ^ (wd.bits - 1))))) =
+      (X64.msb wd 0#64 != X64.msb wd x && X64.msb wd (X64.trunc wd (0#64 - x - (if false = true then 1#64 else 0#64))) != X64.msb wd 0#64) := by
+  rw [msb_congr (trunc_sub_low wd 0#64 x), msb_n wd _ h, msb_n wd _ h, msb_n wd _ h]
+  simp only [evalSymCond, evalSymCmp, evalSymExpr, ha]
+  have := x.isLt
+  rcases h with rfl | rfl <;>
+    (rw [BitVec.msb_eq_decide, BitVec.msb_eq_decide, BitVec.msb_eq_decide, Bool.eq_iff_iff]
+     simp only [X64.trunc, X64.Width.bits, beq_iff_eq, Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_decide, ← BitVec.toNat_inj,
+       BitVec.toNat_sub, BitVec.toNat_setWidth, BitVec.toNat_ofNat, Nat.reduceSub, Nat.reducePow]
+     omega)
 
 theorem negFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x) :
     FlagsRel ρ (negFlags wd a) (X64.flagsSub wd 0#64 x false).2 := by
@@ -475,7 +517,7 @@ theorem negFlags_rel {wd : X64.Width} (ha : evalSymExpr ρ a = X64.trunc wd x) :
   cases wd with
   | b | w =>
     exact ⟨FlagRel.some (hcf .w (.inl ⟨rfl, by decide⟩)), FlagRel.none _, FlagRel.none _, FlagRel.some (hzf .w (.inl ⟨rfl, by decide⟩)),
-      FlagRel.none _, FlagRel.none _⟩
+      FlagRel.none _, FlagRel.some (neg_ov_narrow (by simp) ha)⟩
   | d =>
     refine ⟨FlagRel.some (hcf .w (.inl ⟨rfl, by decide⟩)), FlagRel.none _, FlagRel.none _, FlagRel.some (hzf .w (.inl ⟨rfl, by decide⟩)),
       FlagRel.some (sign_bit (wd := .d) (by simp) hn), FlagRel.some ?_⟩

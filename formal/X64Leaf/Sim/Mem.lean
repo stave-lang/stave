@@ -1028,9 +1028,13 @@ theorem mem_prologue : Accepts symMem entryState [.push (.reg 5)] := accepts_of_
 theorem simpConst_un (op : A64Leaf.SymUn) (wd : A64.Width) (a : SymExpr) :
     simpConst (.un op wd a) = match simpConst a with
       | .const x => .const (A64Leaf.evalSymUn op wd x)
+      | .ite c (.const x) (.const y) => .ite c (.const (A64Leaf.evalSymUn op wd x)) (.const (A64Leaf.evalSymUn op wd y))
       | a' => A64Leaf.simpUn op wd a' := by
   rw [simpConst]
-  cases simpConst a <;> rfl
+  generalize simpConst a = e
+  cases e with
+  | ite c t f => cases t <;> cases f <;> rfl
+  | _ => rfl
 
 theorem simpConst_or (a b : SymExpr) :
     simpConst (.bin .or .x a b) = match simpConst a, simpConst b with
@@ -1043,18 +1047,23 @@ theorem mem_boolRead (next : BitVec 64) (ss : SymState) (e : SymExpr) (c : SymCo
     (hc : simpConst (.ite c (.const 1#64) (.const 0#64)) = .ite c (.const 1#64) (.const 0#64))
     (h : symReadOpd frame0 (bodyState.writeReg 0 .b (.ite c (.const 1#64) (.const 0#64))) next .b false (.reg 0) =
       .ok (e, ss)) : e = .ite c (.const 1#64) (.const 0#64) := by
-  have h1 : simpConst (.un (.zext 8) .x (.ite c (.const 1#64) (.const 0#64))) =
-      .un (.zext 8) .x (.ite c (.const 1#64) (.const 0#64)) := by
+  have h1 : simpConst (.un (.zext 8) .x (.ite c (.const 1#64) (.const 0#64))) = .ite c (.const 1#64) (.const 0#64) := by
     rw [simpConst_un, hc]; rfl
-  have h2 : simpConst (mergeE .b (.var (regVar 0)) (.ite c (.const 1#64) (.const 0#64))) =
-      mergeE .b (.var (regVar 0)) (.ite c (.const 1#64) (.const 0#64)) := by
+  obtain ⟨m, hm⟩ : ∃ m, simpConst (mergeE .b (.var (regVar 0)) (.ite c (.const 1#64) (.const 0#64))) =
+      .bin .or .x (.bin .and .x (.var (regVar 0)) (.const m)) (.ite c (.const 1#64) (.const 0#64)) ∧ lowZero 8 m = true ∧
+      simpConst (.bin .and .x (.var (regVar 0)) (.const m)) = .bin .and .x (.var (regVar 0)) (.const m) := by
+    refine ⟨0xffff_ffff_ffff_ff00#64, ?_, rfl, rfl⟩
     change simpConst (.bin .or .x _ (.un (.zext 8) .x _)) = _
     rw [simpConst_or, h1]; rfl
+  obtain ⟨h2, h4, h5⟩ := hm
   have h3 : (bodyState.writeReg 0 .b (.ite c (.const 1#64) (.const 0#64))).regs 0 =
-      mergeE .b (.var (regVar 0)) (.ite c (.const 1#64) (.const 0#64)) := h2
+      .bin .or .x (.bin .and .x (.var (regVar 0)) (.const m)) (.ite c (.const 1#64) (.const 0#64)) := h2
+  have h6 : simpConst (.bin .or .x (.bin .and .x (.var (regVar 0)) (.const m)) (.ite c (.const 1#64) (.const 0#64))) =
+      .bin .or .x (.bin .and .x (.var (regVar 0)) (.const m)) (.ite c (.const 1#64) (.const 0#64)) := by
+    rw [simpConst_or, h5, hc]; rfl
   simp only [symReadOpd, h3, readE] at h
   cases h
-  simp only [narrowE, Bool.false_eq_true, ite_false, h2]
+  simp only [narrowE, Bool.false_eq_true, ite_false, h6, X64.Width.bits, lowE, lowZeroE, h4, ite_true]
   rfl
 
 end X64Leaf.Sim

@@ -90,6 +90,7 @@ structure FnHint where
   locs : List LocHint
   traps : List TrapHint
   relocs : List RelocHint
+  facts : Bool := false
   deriving DecidableEq, Repr
 
 structure MapFile where

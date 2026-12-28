@@ -466,7 +466,7 @@ theorem block_starts : BlockStarts := by
   simp only [startBlock, Except.ok.injEq] at hst
   subst hst
   obtain ⟨e, hfr, hb⟩ := hcut.frame
-  refine ⟨startVars X.L X.a0 a, rfl, rfl, rfl, ?_, rfl, ?_, ?_⟩
+  refine ⟨startVars X.L X.a0 a, rfl, rfl, ?_, rfl, ?_, ?_⟩
   · exact irWrites_none (fun w hw => (start_writes hcut (ρ := ⟨startVars X.L X.a0 a, fun _ => a.mem, 0#64⟩) rfl w hw).1)
   · intro p hp
     obtain ⟨b, _, rfl⟩ := List.mem_map.mp hp
@@ -477,7 +477,8 @@ theorem block_starts : BlockStarts := by
         evalSymExpr ρ (placeExpr (startState X.T X.L.frame cs).regs p) = x := fun p x => place_eval hv hregs
     have hw := start_writes hcut hv
     refine ⟨⟨hX.layout, hX.retOut, ?_, ?_, ?_, h0, hcut.mem.code, hcut.mem.frame⟩,
-      ⟨hcut.pc, hregs, ?_, ?_, ?_, ?_⟩, ?_, nn_ok hx hb, ci_ok hx hb⟩
+      ⟨hcut.pc, hregs, ?_, ?_, ?_, ?_⟩, ?_, nn_ok hx hb, ci_ok hx hb,
+      A64Leaf.Facts.startPath_ok (env_rel hx hb) (hcut.facts _ (by rw [hfr]; exact List.mem_singleton_self _))⟩
     · rw [hv]; rfl
     · rw [hv]; rfl
     · intro r _; rw [hv, vars_orig]
@@ -626,7 +627,7 @@ theorem entry_cut : EntryCut := by
     rw [hb0] at this
     exact (Option.some.inj this).symm
   subst hbb
-  refine ⟨_, hin, hE.layout, ?_, hE.pc, ?_, ?_, fun h => absurd rfl h⟩
+  refine ⟨_, hin, hE.layout, ?_, fun _ _ _ h => (nomatch h), hE.pc, ?_, ?_, fun h => absurd rfl h⟩
   · refine ⟨Ir.bind b.params args ∅, ?_, ?_⟩
     · unfold initLeafIrState; rw [H.block]
     · intro bd hbd

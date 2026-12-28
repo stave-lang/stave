@@ -864,6 +864,7 @@ def simpConst : SymExpr → SymExpr
     let a' := simpConst a
     match a' with
     | .const x => .const (evalSymUn op wd x)
+    | .ite c (.const x) (.const y) => .ite c (.const (evalSymUn op wd x)) (.const (evalSymUn op wd y))
     | _ => simpUn op wd a'
   | .extr wd a b lsb =>
     let a' := simpConst a
@@ -877,7 +878,10 @@ def simpConst : SymExpr → SymExpr
     match c with
     | .cmp .ne _ (.ite c0 (.const 1#64) (.const 0#64)) (.const 0#64) => .ite c0 t' f'
     | .cmp .eq _ (.ite c0 (.const 1#64) (.const 0#64)) (.const 0#64) => .ite (simpNot c0) t' f'
-    | _ => .ite c t' f'
+    | _ =>
+      match t', f' with
+      | .const 0#64, .const 1#64 => .ite (simpNot c) (.const 1#64) (.const 0#64)
+      | _, _ => .ite c t' f'
   | .load mid mw s wd a => .load mid mw s wd (simpConst a)
 
 private theorem maskWidth_zext32 (v : BitVec 64) :
@@ -942,6 +946,11 @@ theorem eval_simpConst (ρ : SymEnv) (e : SymExpr) :
       change evalSymExpr ρ (.const (evalSymUn op wd x)) = evalSymUn op wd (evalSymExpr ρ a)
       rw [← iha, ha]
       rfl
+    · rename_i c x y ha
+      change evalSymExpr ρ (.ite c (.const (evalSymUn op wd x)) (.const (evalSymUn op wd y))) = evalSymUn op wd (evalSymExpr ρ a)
+      rw [← iha, ha]
+      simp only [evalSymExpr]
+      cases evalSymCond ρ c <;> rfl
     · rw [evalSymExpr_simpUn, iha]
       rfl
   | .extr wd a b lsb =>
@@ -967,7 +976,12 @@ theorem eval_simpConst (ρ : SymEnv) (e : SymExpr) :
       simp only [evalSymExpr, iht, ihf, eval_simpNot]
       cases wd0 <;> cases h0 : evalSymCond ρ c0 <;>
         simp [evalSymCond, evalSymCmp, evalSymExpr, h0]
-    · simp only [evalSymExpr, iht, ihf]
+    · split
+      · rename_i ht hf
+        rw [ht] at iht; rw [hf] at ihf
+        simp only [evalSymExpr, eval_simpNot, ← iht, ← ihf]
+        cases evalSymCond ρ c <;> rfl
+      · simp only [evalSymExpr, iht, ihf]
   | .load mid mw s wd a =>
     have iha := eval_simpConst ρ a
     simp only [simpConst, evalSymExpr, iha]
@@ -1661,7 +1675,7 @@ def unsatFuel : Nat → SymCond → Bool
     | .and a b => isNegPair a b || unsatFuel fuel a || unsatFuel fuel b
     | _ => false
 
-def unsat (c : SymCond) : Bool :=
+def unsatDirect (c : SymCond) : Bool :=
   unsatFuel 16 c
 
 theorem unsatFuel_sound : ∀ (fuel : Nat) (c : SymCond),
@@ -1692,7 +1706,7 @@ theorem unsatFuel_sound : ∀ (fuel : Nat) (c : SymCond),
       · rw [unsatFuel_sound fuel b hb ρ]; simp
     · cases h
 
-theorem unsat_sound (c : SymCond) (h : unsat c = true) (ρ : SymEnv) :
+theorem unsatDirect_sound (c : SymCond) (h : unsatDirect c = true) (ρ : SymEnv) :
     evalSymCond ρ c = false :=
   unsatFuel_sound 16 c h ρ
 

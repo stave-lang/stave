@@ -7,6 +7,7 @@ import tempfile
 
 BASE = 0x1000
 HANDLER = 0x2000
+BOUNDS = 0
 
 
 def hx(s):
@@ -57,6 +58,153 @@ def binop(name, ir_line, types, code, size, faults):
     ir = make_ir(f"fn @0 {name}(t0, t0) -> t0 {{\nb0(%0: t0, %1: t0):\n{ir_line}\n  ret %2\n}}", types)
     return (name, ir, hx(code), lambda: make_map(
         name, size, 4, [(0, 4)], [(0, 7, 4, 7), (1, 6, 4, 7), (2, 7, 7, size)], epilogue=size - 2), faults)
+
+
+BASE_OF = {
+    "restore_below_red_zone": "sum_to_u64_large_frame",
+    "restore_from_released_frame": "sum_to_u64_large_frame",
+    "needed_check_dropped": "fact_from_branch",
+    "needed_check_of_two_values_dropped": "fact_from_two_values",
+    "second_block_adds_two": "two_blocks_one_place",
+    "second_block_subtracts": "two_blocks_one_place",
+    "block_without_code_takes_other_value": "block_without_code",
+}
+U32 = ["int u 32", "bool"]
+
+
+def plain(name, params, blocks, types, site=None):
+    args = ", ".join(t for t in params)
+    names = ", ".join(f"%{i}: {t}" for i, t in enumerate(params))
+    text = [f"fn @0 {name}({args}) -> t0 {{", f"b0({names}):"] + blocks + ["}"]
+    return make_ir("\n".join(text), types, site and name)
+
+
+def carried_facts():
+    out = []
+
+    def over(least):
+        return plain("over_base", ["t0"], [
+            f"  %1 = ge t1 %0 {least}", "  cbr %1 b1() b2()", "b1():", "  %2 = sub t0 %0 4096 !0", "  ret %2",
+            "b2():", "  ret %0"], U32, True)
+
+    def over_map():
+        return make_map("over_base", 30, 4, [(0, 4), (1, 18), (2, 13)], [(0, 7, 4, 25), (2, 8, 25, 30)], epilogue=16)
+
+    code = "55 4889e5 4881ff{} 7305 4889f8 c9 c3 448d8700f0ffff 4c89c0 c9 c3"
+    out.append(("fact_from_branch", over(4096), hx(code.format("00100000")), over_map, [
+        ("bound_too_low", 4, "4881ff00100000", "4881ffff0f0000"),
+        ("bound_too_high", 4, "4881ff00100000", "4881ff01100000"),
+        ("branch_inverted", 11, "7305", "7205"),
+        ("branch_equal_lost", 11, "7305", "7705"),
+        ("branch_dropped", 11, "7305", "6690"),
+        ("difference_of_other_constant", 18, "448d8700f0ffff", "448d87fff0ffff"),
+    ]))
+    out.append(("needed_check_dropped", over(4095), hx(code.format("ff0f0000")), over_map, None))
+
+    def last(op):
+        return plain("last_node", ["t0", "t0"], [
+            f"  %2 = {op} t1 %1 %0", "  cbr %2 b1() b2()", "b1():", "  %3 = sub t0 %1 1 !0", "  br b3(%3)",
+            "b2():", "  br b3(%0)", "b3(%4: t0):", "  ret %4"], U32, True)
+
+    def last_map():
+        return make_map("last_node", 25, 4, [(0, 4), (1, 14), (2, 9), (3, 20)],
+                        [(0, 7, 4, 20), (1, 6, 4, 17), (3, 6, 17, 20), (4, 9, 20, 25)], epilogue=23)
+
+    code = "55 4889e5 4839fe {}05 4989f9 eb06 83ee01 4989f1 4c89c8 c9 c3"
+    out.append(("fact_from_two_values", last("gt"), hx(code.format("77")), last_map, [
+        ("branch_also_when_equal", 7, "7705", "7305"),
+        ("branch_inverted", 7, "7705", "7605"),
+        ("operands_swapped", 4, "4839fe", "4839f7"),
+        ("subtract_two", 14, "83ee01", "83ee02"),
+        ("move_dropped", 17, "4989f1", "0f1f00"),
+    ]))
+    out.append(("needed_check_of_two_values_dropped", last("ge"), hx(code.format("73")), last_map, None))
+    return out
+
+
+def shared_places():
+    out = []
+    ir = make_ir("fn @0 store_small(t2, t0) site 0 {\nb0(%0: t2, %1: t0):\n  %2 = ge t1 %1 32\n  cbr %2 b1() b2()\n"
+                 "b1():\n  ret\nb2():\n  store () %0 %1\n  ret\n}",
+                 ["int u 64", "bool", "ref mut t0"], "store_small")
+    out.append(("empty_return", ir, hx("55 4889e5 4883fe20 7303 488937 c9 c3 ebfc"), lambda: make_map(
+        "store_small", 17, 4, [(0, 4), (1, 15), (2, 10)], [(0, 7, 4, 13), (1, 6, 4, 13)], epilogue=13), [
+        ("branch_inverted", 8, "7303", "7203"),
+        ("branch_equal_lost", 8, "7303", "7703"),
+        ("branch_dropped", 8, "7303", "6690"),
+        ("branch_past_leave", 8, "7303", "7304"),
+        ("store_dropped", 10, "488937", "0f1f00"),
+        ("bound_off_by_one", 4, "4883fe20", "4883fe1f"),
+    ]))
+
+    ir = plain("pick", ["t0", "t0"], [
+        "  %2 = lt t1 %0 %1", "  cbr %2 b1() b2()", "b1():", "  ret %0", "b2():", "  %3 = add.wrap t0 %0 %1",
+        "  ret %3"], ["int u 64", "bool"])
+    out.append(("empty_return_of_value", ir, hx("55 4889e5 4889f8 4839f7 7206 4801f7 4889f8 c9 c3"), lambda: make_map(
+        "pick", 20, 4, [(0, 4), (1, 18), (2, 12)], [(0, 7, 4, 15), (1, 6, 4, 15), (3, 7, 15, 20)], epilogue=18), [
+        ("other_value_returned", 4, "4889f8", "4889f0"),
+        ("value_not_set", 4, "4889f8", "0f1f00"),
+        ("branch_inverted", 10, "7206", "7306"),
+        ("branch_dropped", 10, "7206", "6690"),
+        ("branch_past_leave", 10, "7206", "7207"),
+        ("sum_to_difference", 12, "4801f7", "4829f7"),
+    ]))
+
+    def merged(second):
+        return plain("larger_next", ["t0", "t0"], [
+            "  %2 = lt t1 %0 %1", "  cbr %2 b1(%1) b2(%0)", "b1(%3: t0):", "  %4 = add.wrap t0 %3 1", "  ret %4",
+            "b2(%5: t0):", f"  %6 = {second}", "  ret %6"], ["int u 64", "bool"])
+
+    def merged_map():
+        return make_map("larger_next", 21, 4, [(0, 4), (1, 12), (2, 12)],
+                        [(0, 7, 4, 12), (1, 6, 4, 12), (3, 6, 12, 16), (4, 6, 16, 21), (5, 6, 12, 16), (6, 6, 16, 21)],
+                        epilogue=19)
+
+    code = hx("55 4889e5 4839f7 7203 4889fe 4883c601 4889f0 c9 c3")
+    out.append(("two_blocks_one_place", merged("add.wrap t0 %5 1"), code, merged_map, [
+        ("value_of_second_block_not_moved", 9, "4889fe", "0f1f00"),
+        ("branch_inverted", 7, "7203", "7303"),
+        ("shared_add_of_two", 12, "4883c601", "4883c602"),
+        ("shared_add_dropped", 12, "4883c601", "0f1f4000"),
+        ("other_value_returned", 16, "4889f0", "4889f8"),
+    ]))
+    out.append(("second_block_adds_two", merged("add.wrap t0 %5 2"), code, merged_map, None))
+    out.append(("second_block_subtracts", merged("sub.wrap t0 %5 1"), code, merged_map, None))
+
+    def no_code(ir_line):
+        return make_ir("fn @0 smaller_next(t0, t0) -> t2 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 %1\n"
+                       f"  cbr %2 b1() b3()\nb1():\n  %3 = {ir_line}\n  br b2(%3)\nb2(%4: t2):\n"
+                       "  %5 = add.wrap t2 %4 1\n  ret %5\nb3():\n  %6 = cast t2 %1\n  br b2(%6)\n}",
+                       ["int u 32", "bool", "int u 64"])
+
+    def no_code_map():
+        return make_map("smaller_next", 21, 4, [(0, 4), (1, 12), (2, 12), (3, 9)],
+                        [(0, 7, 4, 13), (1, 6, 4, 13), (3, 7, 12, 12), (4, 7, 12, 16), (5, 7, 16, 21), (6, 7, 12, 12)],
+                        epilogue=19)
+
+    code = hx("55 4889e5 4839f7 7203 4889f7 4883c701 4889f8 c9 c3")
+    out.append(("block_without_code", no_code("cast t2 %0"), code, no_code_map, [
+        ("move_dropped", 9, "4889f7", "0f1f00"),
+        ("branch_inverted", 7, "7203", "7303"),
+        ("shared_add_of_two", 12, "4883c701", "4883c702"),
+    ]))
+    out.append(("block_without_code_takes_other_value", no_code("cast t2 %1"), code, no_code_map, None))
+
+    ir = plain("at_most", ["t0", "t0"], [
+        "  %2 = gt t1 %0 %1", "  cbr %2 b1() b2()", "b1():", "  panic.bounds () !0", "  unreachable", "b2():",
+        "  ret %0"], ["int u 64", "bool"], True)
+    code = hx("55 4889e5 4839f7 7705 4889f8 c9 c3") + stub(BOUNDS, 0, 14)
+    out.append(("jump_to_panic_block", ir, code, lambda: make_map(
+        "at_most", 31, 4, [(0, 4), (1, 14), (2, 9)], [(0, 7, 4, 12), (1, 6, 4, 9)], epilogue=12,
+        extra=["trap 0x7 -> 0xe bounds site 0 b1 i0"]), [
+        ("branch_inverted", 7, "7705", "7605"),
+        ("branch_also_when_equal", 7, "7705", "7305"),
+        ("branch_dropped", 7, "7705", "6690"),
+        ("wrong_trap_kind", 14, f"bf{BOUNDS:02x}000000", "bf01000000"),
+        ("wrong_trap_site", 19, "be00000000", "be01000000"),
+        ("dropped_trap_call", 24, stub(BOUNDS, 0, 14)[10:15].hex(), "0f1f440000"),
+    ]))
+    return out
 
 
 def cases():
@@ -246,6 +394,8 @@ def cases():
         ("callee_saved_r12_not_restored", 59, "4c8b65f0", "0f1f4000"),
     ]))
 
+    out += carried_facts() + shared_places()
+
     head = ("55 4889e5 4881ec90000000 48899d78ffffff 4889fb 4531c9 4531c0 eb07 4d01c8 4983c101 4939d9 72f4 4c89c0 ")
     sum_ir = next(c[1] for c in out if c[0] == "sum_to_u64")
 
@@ -385,7 +535,7 @@ def main():
                         break
                 if rc == 1:
                     refused += 1
-                    vacuous += not dict(verdicts)["sum_to_u64_large_frame"]
+                    vacuous += not dict(verdicts)[BASE_OF[name]]
                     print(f"PLANTED {name} REFUSED {out}")
                 else:
                     accepted.append(name)
