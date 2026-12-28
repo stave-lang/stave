@@ -13,8 +13,10 @@ import tc_rows;
 import test_kit;
 import text;
 import typeck;
+import ir.bytes;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
 
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
@@ -109,6 +111,25 @@ test fn signature_types() {
 test fn symbols() {
     let (d, _, _) = run("unsafe(\"t\") extern \"C\" {\n    fn a(x: u32) -> u32;\n    fn b(x: u32, ...) -> u32;\n    fn __stave_x();\n}\nunsafe(\"t\") extern \"C\" {\n    fn a(x: u32) -> u32;\n    fn b(x: u32) -> u32;\n}\nextern \"C\" fn e() -> u32 {\n    return 1;\n}\nextern \"C\" fn e() -> u32 {\n    return 2;\n}\nextern \"C\" fn _start() {}\nfn main() {}\n");
     debug.assert(text.eq_str(rows_of(&d, 812).as_slice(), "reserved|C symbol `_start` is reserved for the compiler\nsignature|C symbol `b` is declared with two different signatures\nreserved|C symbol `__stave_x` is reserved for the compiler\n|C symbol `e` is exported twice\n"), "a reserved name, a second signature (`...` differs), a second export; one signature twice is fine");
+}
+
+test fn the_entry_symbol_of_a_target_is_reserved() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", "extern \"C\" fn _start() {}\nextern \"C\" fn stave_start() {}\nfn main() {}\n");
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let rows = [("x86_64-linux-v2", "_start"), ("aarch64-macos", "_start"), ("x86_64-windows", "stave_start"), ("aarch64-windows", "stave_start"), ("aarch64-none", "")];
+    for i in 0..rows.len() {
+        let (target, taken) = rows[i];
+        let mut d = diag.Diags.new();
+        ffi_check.sig_diags_for(&mut d, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree, bytes.target_row(mem.str_bytes(target)));
+        let want = if mem.str_bytes(taken).len() == 0 then string.String.new() else f"reserved|C symbol `{taken}` is reserved for the compiler\n";
+        debug.assert(text.eq(rows_of(&d, 812).as_slice(), want.as_bytes()), target);
+    }
 }
 
 test fn variadic_arguments() {

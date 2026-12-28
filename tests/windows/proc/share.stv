@@ -1,0 +1,22 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        let n = io.read_all(0).unwrap().len();
+        io.print(f"child read {n} é\n");
+        io.eprint("child to the other pipe\n");
+        return 9;
+    }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    io.print("before\n");
+    let ran = process.run_image("share", image.as_slice(), &args, "", false, 0).unwrap();
+    let kept = ran.stdout.len() + ran.stderr.len();
+    io.print(f"after {ran.exit} {kept}\n");
+    let left = io.read_all(0).unwrap().len();
+    io.print(f"left {left}\n");
+    return 0;
+}

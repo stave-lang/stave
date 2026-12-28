@@ -1,0 +1,18 @@
+import std.atomic;
+import std.io;
+
+static READY: atomic.U64 = atomic.U64.new(0);
+
+fn peek(p: usize) -> i32 {
+    return unsafe("the test wants the fault") *(p as *const i32);
+}
+
+fn main() {
+    io.print("before\n");
+    let mut got: i32 = 0;
+    scope {
+        spawn { got = peek(16); }
+        while READY.load() == 0 {}
+    }
+    io.print(f"after {got}\n");
+}

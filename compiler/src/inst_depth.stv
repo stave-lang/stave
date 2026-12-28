@@ -34,6 +34,7 @@ import source;
 import tc_facts;
 import tc_rows;
 import typeck;
+import ir.bytes;
 import ir.types;
 import prims.col;
 import prims.perm;
@@ -106,7 +107,7 @@ pub fn check(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
 
 // Instantiation depth check for target row `target` (`ir.bytes.TARGETS`).
 pub fn check_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, target: u32) -> Deep {
-    return check_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target < 3, target, true);
+    return check_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, bytes.is_x86_target(target), target, true);
 }
 
 fn check_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool, target: u32, has_target: bool) -> Deep {

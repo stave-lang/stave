@@ -1,0 +1,153 @@
+import runtime.child;
+import std.bytes;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+const NS_PER_MS: u64 = 1_000_000;
+const KILLED_OUTPUT_NS: u64 = 1_000_000_000;
+const MAX_LIMIT_MS: u64 = 10_000_000_000_000;
+const LONGEST_WAIT_MS: u64 = 1_000_000_000;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+
+pub struct Ran {
+    pub exit: i32,
+    pub stdout: vec.Vec<u8>,
+    pub stderr: vec.Vec<u8>,
+    pub timed_out: bool,
+}
+
+fn push_name(line: &mut vec.Vec<u8>, name: &[u8]) -> bool {
+    for c in name {
+        if *c == 0 || *c == QUOTE { return false; }
+    }
+    line.push(QUOTE);
+    line.extend_from_slice(name);
+    line.push(QUOTE);
+    return true;
+}
+
+fn push_argument(line: &mut vec.Vec<u8>, a: &[u8]) -> bool {
+    let mut quoted = a.len() == 0;
+    for c in a {
+        if *c == 0 { return false; }
+        if *c == QUOTE || *c == 32 || (*c >= 9 && *c <= 13) { quoted = true; }
+    }
+    line.push(32);
+    if !quoted {
+        line.extend_from_slice(a);
+        return true;
+    }
+    line.push(QUOTE);
+    let mut run: usize = 0;
+    for c in a {
+        if *c == QUOTE {
+            for _ in 0..run + 1 { line.push(BACKSLASH); }
+        }
+        run = if *c == BACKSLASH then run + 1 else 0;
+        line.push(*c);
+    }
+    for _ in 0..run { line.push(BACKSLASH); }
+    line.push(QUOTE);
+    return true;
+}
+
+pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let none = vec.Vec::<string.String>.new();
+    return run_image_env(name, image, args, cwd, none.as_slice(), capture, limit_ms);
+}
+
+pub fn run_image_env(name: &str, image: &[u8], args: &[string.String], cwd: &str, extra_env: &[string.String], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    return run_image_cwd_bytes(name, image, args, mem.str_bytes(cwd), extra_env, capture, limit_ms);
+}
+
+pub fn run_image_cwd_bytes(name: &str, image: &[u8], args: &[string.String], cwd: &[u8], extra_env: &[string.String], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let mut line = vec.Vec::<u8>.new();
+    let mut good = push_name(&mut line, mem.str_bytes(name));
+    for i in 0..args.len() { good = push_argument(&mut line, args[i].as_bytes()) && good; }
+    let mut more = vec.Vec::<u8>.new();
+    for i in 0..extra_env.len() {
+        let e = extra_env[i].as_bytes();
+        good = good && e.find_byte(0).is_none();
+        more.extend_from_slice(e);
+        more.push(0);
+    }
+    if !good || cwd.find_byte(0).is_some() { return Result.Err(io.Error.InvalidInput); }
+    return match run(image, line.as_slice(), more.as_slice(), cwd, capture, limit_ms) {
+        Result.Ok(r) => Result.Ok(r),
+        Result.Err(e) => Result.Err(io.os_error(e)),
+    };
+}
+
+fn left(deadline: u64) -> u32 {
+    if deadline == 0 { return child.FOREVER; }
+    let now = time.now_ns();
+    if now >= deadline { return 0; }
+    return ((deadline - now).div_ceil(NS_PER_MS).min(LONGEST_WAIT_MS)) as% u32;
+}
+
+fn drain(p: &mut child.Pair, deadline: u64, ran: &mut Ran) -> Result<bool, isize> {
+    loop {
+        let ms = left(deadline);
+        match p.wait(ms)? {
+            child.Turn.Got(k) => {
+                let b = p.data(k);
+                if k == 0 { ran.stdout.extend_from_slice(b); } else { ran.stderr.extend_from_slice(b); }
+                if ms == 0 { return Result.Ok(true); }
+            }
+            child.Turn.Over => { return Result.Ok(false); }
+            child.Turn.Late => { if left(deadline) == 0 { return Result.Ok(true); } }
+        }
+    }
+}
+
+fn wait_until(c: &mut child.Child, deadline: u64) -> Result<Option<u32>, isize> {
+    loop {
+        let r = c.wait(left(deadline))?;
+        if r.is_some() || left(deadline) == 0 { return Result.Ok(r); }
+    }
+}
+
+fn exit_of(code: u32) -> i32 {
+    return match code {
+        0xC000_0005 | 0xC000_00FD | 0xC000_0096 => 139,
+        0xC000_0006 | 0x8000_0002 => 135,
+        0xC000_001D => 132,
+        0xC000_0094 | 0xC000_0095 => 136,
+        0x8000_0003 => 133,
+        0xC000_0409 => 134,
+        0xC000_013A => 130,
+        _ => code as% i32,
+    };
+}
+
+fn run(image: &[u8], line: &[u8], more: &[u8], cwd: &[u8], capture: bool, limit_ms: u64) -> Result<Ran, isize> {
+    let file = child.image(image)?;
+    let mut ran = Ran.{ exit: 0, stdout: vec.Vec::<u8>.new(), stderr: vec.Vec::<u8>.new(), timed_out: false };
+    let (started, flows) = child.start(&file, line, more, cwd, capture)?;
+    let mut c = started;
+    let mut pair = flows;
+    let deadline = if limit_ms == 0 || limit_ms > MAX_LIMIT_MS then 0u64 else time.now_ns() + limit_ms * NS_PER_MS;
+    match &mut pair {
+        Option.Some(p) => { ran.timed_out = drain(p, deadline, &mut ran)?; }
+        Option.None => {}
+    }
+    let mut code: Option<u32> = Option.None;
+    if !ran.timed_out {
+        code = wait_until(&mut c, deadline)?;
+        ran.timed_out = code.is_none();
+    }
+    if ran.timed_out {
+        c.end();
+        code = wait_until(&mut c, 0)?;
+        match &mut pair {
+            Option.Some(p) => { let _ = drain(p, time.now_ns() + KILLED_OUTPUT_NS, &mut ran); }
+            Option.None => {}
+        }
+    }
+    ran.exit = exit_of(code.unwrap_or(0));
+    return Result.Ok(ran);
+}

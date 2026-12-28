@@ -97,11 +97,14 @@ files = [
     "std/slots.stv",
     "std/string.stv",
     "std/vec.stv",
+    "runtime/windows/child.stv",
+    "runtime/windows/files.stv",
+    "runtime/windows/paths.stv",
 ]
 default = ["std/mem.stv", "std/slice.stv"]
 core = ["std/bytes.stv"]
-sites = 66
-lines = 68
+sites = 76
+lines = 78
 outside = false
 basis = "assumption"
 theorems = []
@@ -177,11 +180,14 @@ files = [
     "std/plat-gpu/futex.stv",
     "std/plat-gpu/host.stv",
     "std/sync.stv",
+    "runtime/windows/os.stv",
+    "runtime/windows/wait.stv",
+    "runtime/windows/files_console.stv",
 ]
 default = ["runtime/lock.stv", "std/sync.stv"]
 core = ["runtime/lock.stv", "std/sync.stv"]
-sites = 37
-lines = 37
+sites = 45
+lines = 47
 outside = false
 basis = "lean"
 theorems = [
@@ -275,6 +281,8 @@ files = [
     "runtime-wasm/state.stv",
     "runtime-wasm/thread.stv",
     "std/thread.stv",
+    "runtime/windows/thread.stv",
+    "runtime/windows/tls.stv",
 ]
 default = [
     "runtime-wasm/errtrace.stv",
@@ -282,10 +290,12 @@ default = [
     "runtime/block.stv",
     "runtime/macos/thread.stv",
     "runtime/thread.stv",
+    "runtime/windows/thread.stv",
+    "runtime/windows/tls.stv",
 ]
 core = ["runtime/block.stv", "runtime/thread.stv", "std/thread.stv"]
-sites = 56
-lines = 71
+sites = 83
+lines = 98
 outside = false
 basis = "lean"
 theorems = [
@@ -335,11 +345,23 @@ files = [
     "runtime-wasm/os.stv",
     "std/plat-gpu/os.stv",
     "std/process.stv",
+    "runtime/windows/clock.stv",
+    "runtime/windows/errors.stv",
+    "runtime/windows/files.stv",
+    "runtime/windows/handles.stv",
+    "runtime/windows/mem.stv",
+    "runtime/windows/os.stv",
+    "runtime/windows/proc.stv",
+    "runtime/windows/wait.stv",
+    "runtime/windows/aarch64/cpu.stv",
+    "runtime/windows/child.stv",
+    "runtime/windows/files_console.stv",
+    "runtime/windows/paths.stv",
 ]
-default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/child.stv", "runtime/macos/files.stv", "runtime/macos/fscall.stv", "runtime/macos/os.stv", "runtime/macos/proc.stv", "runtime/macos/wait.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
+default = ["runtime/macos/aarch64/sys.stv", "runtime/macos/child.stv", "runtime/macos/files.stv", "runtime/macos/fscall.stv", "runtime/macos/os.stv", "runtime/macos/proc.stv", "runtime/macos/wait.stv", "runtime/none/aarch64/sys.stv", "runtime/none/os.stv", "runtime/os.stv", "runtime/windows/aarch64/cpu.stv", "runtime/windows/child.stv", "runtime/windows/clock.stv", "runtime/windows/errors.stv", "runtime/windows/files.stv", "runtime/windows/files_console.stv", "runtime/windows/handles.stv", "runtime/windows/mem.stv", "runtime/windows/os.stv", "runtime/windows/paths.stv", "runtime/windows/proc.stv", "runtime/windows/wait.stv", "runtime/x86_64/sys.stv", "std/plat-gpu/os.stv"]
 core = []
-sites = 187
-lines = 201
+sites = 294
+lines = 311
 outside = true
 basis = "assumption"
 theorems = ["Boundary/Counts.read_some_ok", "Boundary/Counts.untested_count_fails"]
@@ -360,11 +382,14 @@ files = [
     "runtime-wasm/cpu.stv",
     "runtime-wasm/start.stv",
     "std/plat-gpu/start.stv",
+    "runtime/windows/aarch64/ctx.stv",
+    "runtime/windows/start.stv",
+    "runtime/windows/x86_64/ctx.stv",
 ]
-default = ["runtime/cpu.stv", "runtime/macos/start.stv", "runtime/none/start.stv", "runtime/start.stv"]
+default = ["runtime/cpu.stv", "runtime/macos/start.stv", "runtime/none/start.stv", "runtime/start.stv", "runtime/windows/aarch64/ctx.stv", "runtime/windows/start.stv", "runtime/windows/x86_64/ctx.stv"]
 core = []
-sites = 49
-lines = 57
+sites = 67
+lines = 77
 outside = true
 basis = "assumption"
 theorems = []
@@ -386,11 +411,14 @@ files = [
     "runtime/os.stv",
     "runtime/panic.stv",
     "runtime/thread.stv",
+    "runtime/windows/fault.stv",
+    "runtime/windows/os.stv",
+    "runtime/windows/start.stv",
 ]
-default = ["runtime/panic.stv"]
+default = ["runtime/panic.stv", "runtime/windows/fault.stv"]
 core = []
-sites = 36
-lines = 38
+sites = 56
+lines = 61
 outside = true
 basis = "assumption"
 theorems = []
@@ -696,7 +724,12 @@ assumes = []
 ]
 
 [known_paths]
-absent = ["runtime.start.macos_entry", "runtime.start.macos_signal"]
+absent = [
+    "runtime.start.macos_entry",
+    "runtime.start.macos_signal",
+    "runtime.start.windows_entry",
+    "runtime.start.windows_fault",
+]
 runtime = ["runtime.atomic.lock_word", "runtime.atomic.unlock_word", "runtime.start.c_entry"]
 runtime-gpu = ["runtime.gpu.start.entry", "runtime.thread.run_queued"]
 runtime-wasm = [

@@ -1,0 +1,48 @@
+import std.cpu;
+import std.io;
+
+unsafe("signature of processthreadsapi.h") extern "C" {
+    fn IsProcessorFeaturePresent(feature: u32) -> i32 without(alloc, trap);
+}
+
+fn on_x64() -> u32 needs(sse42) { return 1; }
+
+fn on_arm64() -> u32 needs(neon) { return 2; }
+
+fn on_neither() -> u32 { return 0; }
+
+dispatch fn which() -> u32 { sse42 => on_x64, neon => on_arm64, _ => on_neither, }
+
+fn wide() -> u32 needs(avx2) { return 1; }
+
+fn narrow() -> u32 { return 0; }
+
+dispatch fn picked() -> u32 { avx2 => wide, _ => narrow, }
+
+fn system(feature: u32) -> bool {
+    return unsafe("the call takes a number") IsProcessorFeaturePresent(feature) != 0;
+}
+
+fn ours(mask: u64) -> bool {
+    return cpu.features() & mask != 0;
+}
+
+fn main() -> i32 {
+    let w = which();
+    if w == 1 {
+        if !ours(cpu.SSE42) { return 1; }
+        if ours(cpu.AVX) != system(39) { return 2; }
+        if ours(cpu.AVX2) != system(40) { return 3; }
+        if ours(cpu.AVX512F) != system(41) { return 4; }
+        if (picked() == 1) != system(40) { return 5; }
+    } else if w == 2 {
+        if !ours(cpu.NEON) { return 6; }
+        if ours(cpu.DOTPROD) != system(43) { return 7; }
+        if ours(cpu.PMULL) != system(30) { return 8; }
+        if picked() != 0 { return 9; }
+    } else {
+        return 10;
+    }
+    io.print("features right\n");
+    return 0;
+}

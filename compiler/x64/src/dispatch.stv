@@ -242,6 +242,7 @@ impl cg.Cg {
             let ca = self.abi_of(m.fn_params.row(ci), m.fn_ret.as_slice()[ci])?;
             return self.call(cg.Callee.Sym(self.cx.c_export_sym[ci]), a.rest(1), &ca, res, false);
         }
+        if ci < self.cx.c_import_sym.len() && self.cx.c_import_sym[ci] != cg.NONE { return self.call_import(ci, a.rest(1), res); }
         if ci < self.cx.c_slot_off.len() && self.cx.c_slot_off[ci] >= 0 {
             let variadic = (m.fn_flags.as_slice()[ci] & model.F_VARIADIC) != 0;
             let fixed = m.fn_params.row(ci);
@@ -264,6 +265,20 @@ impl cg.Cg {
         let ca = self.abi_of(m.fn_params.row(ci), m.fn_ret.as_slice()[ci])?;
         let sym = self.func_sym(c.id)?;
         return self.call(cg.Callee.Sym(sym), a.rest(1), &ca, res, false);
+    }
+
+    fn call_import(&mut self, f: usize, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let variadic = (m.fn_flags.as_slice()[f] & model.F_VARIADIC) != 0;
+        let fixed = m.fn_params.row(f);
+        let mut extra = vec.Vec::<abi.VCls>.new();
+        if variadic {
+            for k in fixed.len()..(args.n as usize) { extra.push(self.ocls(self.arg(args, k as% u32)?, cg.NONE)?); }
+        }
+        match abi.win_import_abi(self.cx.cls_of(self.fx), fixed, extra.as_slice(), m.fn_ret.as_slice()[f]) {
+            Option.Some(ca) => { return self.call(cg.Callee.Import.{ sym: self.cx.c_import_sym[f], variadic: variadic }, args, &ca, res, true); }
+            Option.None => { return Result.Err(cg.unsup("a C call on x86_64-windows with an argument or a result that is no integer, float, or pointer")); }
+        }
     }
 
     // `call.ind`: the callee is a fn value (a fn item counts as one with a null environment).

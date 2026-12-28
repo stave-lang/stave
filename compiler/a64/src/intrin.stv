@@ -416,8 +416,8 @@ fn emit_got_ccall(g: &mut cg.Cg, sym: u32, n: usize, args: cg.Args, res: u32) ->
 }
 
 fn emit_syscall(g: &mut cg.Cg, n: usize, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
-    if profile.is_darwin(g.m.target) {
-        return Result.Err(cg.unsup("svc is not supported on aarch64-macos"));
+    if profile.block_in_x28(g.m.target) {
+        return Result.Err(cg.unsup(if profile.is_windows(g.m.target) then "svc is not supported on aarch64-windows" else "svc is not supported on aarch64-macos"));
     }
     g.flush_all()?;
     if (args.n as usize) != n + 1 { return Result.Err(cg.bad("syscall argument count")); }
@@ -446,8 +446,8 @@ fn emit_call_on_stack(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.F
 }
 
 fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
-    if profile.is_darwin(g.m.target) {
-        return Result.Err(cg.unsup("thread_clone is not supported on aarch64-macos"));
+    if profile.block_in_x28(g.m.target) {
+        return Result.Err(cg.unsup(if profile.is_windows(g.m.target) then "thread_clone is not supported on aarch64-windows" else "thread_clone is not supported on aarch64-macos"));
     }
     g.flush_all()?;
     if args.n != 7 { return Result.Err(cg.bad("thread_clone argument count")); }
@@ -703,7 +703,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.ThreadBlock => {
             if args.n != 0 { return Result.Err(cg.bad("thread_block argument count")); }
             let rd = if is_dead_res(g, res) then cg.s15() else g.def_g(res)?;
-            if profile.is_darwin(g.m.target) { return cg.ck(g.a.mov(cg.X, rd, cg.xr(28))); }
+            if profile.block_in_x28(g.m.target) { return cg.ck(g.a.mov(cg.X, rd, cg.xr(28))); }
             if g.m.target == profile.TARGET_NONE { return cg.ck(g.a.mrs_tpidr_el1(rd)); }
             cg.ck(g.a.mrs_tpidr_el0(rd))?;
             if g.cx.is_dynamic() { return cg.ck(g.a.ldr(inst.MemSize.X, rd, inst.Addr.Off(rd, 16))); }
@@ -713,7 +713,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             g.flush_all()?;
             if args.n != 1 { return Result.Err(cg.bad("set_thread_block argument count")); }
             load_arg_x(g, args, 0, cg.xr(0))?;
-            if profile.is_darwin(g.m.target) {
+            if profile.block_in_x28(g.m.target) {
                 return cg.ck(g.a.mov(cg.X, cg.xr(28), cg.xr(0)));
             }
             if g.m.target == profile.TARGET_NONE {
@@ -886,8 +886,8 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return Result.Ok(());
         }
         Intr.SvcImm => {
-            if profile.is_darwin(g.m.target) {
-                return Result.Err(cg.unsup("svc is not supported on aarch64-macos"));
+            if profile.block_in_x28(g.m.target) {
+                return Result.Err(cg.unsup(if profile.is_windows(g.m.target) then "svc is not supported on aarch64-windows" else "svc is not supported on aarch64-macos"));
             }
             if args.n != 1 { return Result.Err(cg.bad("svc_imm argument count")); }
             let imm = const_u32_arg(g, args, 0, "svc_imm requires a constant u16 immediate")?;
@@ -957,6 +957,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         }
         Intr.DlOpen => {
             if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_open is not supported on aarch64-macos")); }
+            if profile.is_windows(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_open is not supported on aarch64-windows")); }
             if !g.cx.is_dynamic() { return Result.Err(cg.unsup("intrinsic.dl_open on aarch64")); }
             if args.n != 2 { return Result.Err(cg.bad("dl_open argument count")); }
             let sym = g.cx.dl_open_sym;
@@ -964,6 +965,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         }
         Intr.DlSym => {
             if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_sym is not supported on aarch64-macos")); }
+            if profile.is_windows(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_sym is not supported on aarch64-windows")); }
             if args.n != 2 { return Result.Err(cg.bad("dl_sym argument count")); }
             if g.cx.is_dynamic() {
                 let sym = g.cx.dl_sym_sym;
@@ -975,6 +977,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         }
         Intr.DlError => {
             if profile.is_darwin(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_error is not supported on aarch64-macos")); }
+            if profile.is_windows(g.m.target) { return Result.Err(cg.unsup("intrinsic.dl_error is not supported on aarch64-windows")); }
             if args.n != 0 { return Result.Err(cg.bad("dl_error argument count")); }
             if g.cx.is_dynamic() {
                 let sym = g.cx.dl_error_sym;

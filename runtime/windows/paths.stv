@@ -1,0 +1,288 @@
+import runtime.errors;
+import runtime.mem;
+import runtime.paths_text as text;
+
+unsafe("signatures of heapapi.h, fileapi.h, and processenv.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn GetProcessHeap() -> usize without(alloc, trap, rec, io, lock, unsafe, block);
+    fn HeapAlloc(heap: usize, flags: u32, len: usize) -> usize without(alloc, trap, rec, io, lock, block);
+    fn HeapFree(heap: usize, flags: u32, at: usize) -> i32 without(alloc, trap, rec, io, lock, block);
+    fn GetFullPathNameW(path: *const u16, room: u32, to: *mut u16, name: usize) -> u32 without(alloc, trap, rec, lock, block);
+    fn GetFinalPathNameByHandleW(file: usize, to: *mut u16, room: u32, flags: u32) -> u32 without(alloc, trap, rec, lock, block);
+    fn GetCommandLineW() -> *mut u16 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn GetEnvironmentStringsW() -> *mut u16 without(alloc, trap, rec, lock, block);
+    fn FreeEnvironmentStringsW(all: *mut u16) -> i32 without(alloc, trap, rec, lock, block);
+}
+
+const ZEROED: u32 = 8;
+const HEAD: usize = 8;
+const GUESS: usize = 320;
+const LONGEST: usize = 0x1_0000;
+const SHORT: usize = 248;
+const SEP: u16 = text.BACKSLASH;
+const EQUALS: u16 = 61;
+const WORD: usize = 8;
+
+pub struct Boot {
+    pub argc: usize,
+    pub argv: usize,
+    pub envp: usize,
+}
+
+pub struct Wide {
+    at: usize,
+    room: usize,
+    lo: usize,
+    hi: usize,
+}
+
+impl Drop for Wide {
+    fn drop(&mut self) {
+        let _ = unsafe("at came from HeapAlloc of this heap, and a Wide is the only name of it") HeapFree(GetProcessHeap(), 0, self.at);
+    }
+}
+
+pub fn wide(units: usize) -> Result<Wide, isize> {
+    if units > LONGEST * 16 { return Result.Err(-errors.E2BIG); }
+    let at = unsafe("the call takes numbers and gives fresh zeroed memory, or 0") HeapAlloc(GetProcessHeap(), ZEROED, units * 2);
+    if at == 0 { return Result.Err(-errors.ENOMEM); }
+    return Result.Ok(Wide.{ at: at, room: units, lo: 0, hi: 0 });
+}
+
+fn slice(at: usize, len: usize) -> [usize; 2] {
+    return [at, len];
+}
+
+impl Wide {
+    pub fn all(&mut self) -> &mut [u16] from self {
+        let mut w = slice(self.at, self.room);
+        let q = &mut w as *mut [usize; 2] as *mut &mut [u16];
+        return unsafe("view: w is the slice of the room units that only self names, and HeapAlloc zeroed them") q.read();
+    }
+
+    pub fn text(&self) -> &[u16] from self {
+        let w = slice(self.at +% self.lo *% 2, self.hi -% self.lo);
+        return unsafe("view: lo <= hi < room, and HeapAlloc zeroed the units, which only self names") *(&w as *const [usize; 2] as *const &[u16]);
+    }
+
+    pub fn len(&self) -> usize {
+        return self.hi - self.lo;
+    }
+
+    pub fn ptr(&self) -> *const u16 {
+        return (self.at +% self.lo *% 2) as *const u16;
+    }
+
+    pub fn holds(&mut self, lo: usize, hi: usize) -> bool {
+        if lo > hi || hi >= self.room { return false; }
+        self.lo = lo;
+        self.hi = hi;
+        self.all()[hi] = 0;
+        return true;
+    }
+
+    pub fn mark(&mut self, i: usize, c: u16) {
+        let at = self.lo + i;
+        self.all()[at] = c;
+    }
+
+    pub fn push(&mut self, u: &[u16]) -> bool {
+        let at = self.hi;
+        if self.room - at <= u.len() { return false; }
+        let all = self.all();
+        for k in 0..u.len() { all[at + k] = u[k]; }
+        return self.holds(self.lo, at + u.len());
+    }
+}
+
+pub fn of_bytes(b: &[u8]) -> Result<Wide, isize> {
+    let mut w = wide(b.len() + 2)?;
+    let Option.Some(n) = text.widen(b, w.all()) else { return Result.Err(-errors.EILSEQ); };
+    let _ = w.holds(0, n);
+    return Result.Ok(w);
+}
+
+pub fn turned(b: &[u8]) -> Result<Wide, isize> {
+    if b.len() == 0 { return Result.Err(-errors.ENOENT); }
+    let mut w = of_bytes(b)?;
+    for c in w.all() {
+        if *c == text.SLASH { *c = SEP; }
+    }
+    return Result.Ok(w);
+}
+
+fn starts(u: &[u16], b: &[u8]) -> bool {
+    if u.len() < b.len() { return false; }
+    for k in 0..b.len() {
+        if u[k] != b[k] as u16 { return false; }
+    }
+    return true;
+}
+
+fn verbatim(u: &[u16]) -> bool {
+    return starts(u, b"\\\\?\\") || starts(u, b"\\??\\");
+}
+
+pub fn full(b: &[u8]) -> Result<Wide, isize> {
+    return absolute(turned(b)?);
+}
+
+pub fn absolute(w: Wide) -> Result<Wide, isize> {
+    if verbatim(w.text()) { return Result.Ok(w); }
+    let mut room = GUESS;
+    loop {
+        let mut to = wide(HEAD + room)?;
+        let n = unsafe("the path ends in 0 and lives through the call, which writes at most room units behind the first HEAD of to; no name part is asked for") GetFullPathNameW(w.ptr(), room as% u32, &mut to.all()[HEAD] as *mut u16, 0) as usize;
+        if n == 0 { return Result.Err(errors.failed()); }
+        if n >= LONGEST { return Result.Err(-errors.ENAMETOOLONG); }
+        if n >= room {
+            room = n + HEAD;
+            continue;
+        }
+        return Result.Ok(lengthened(to, n));
+    }
+}
+
+fn lengthened(w: Wide, n: usize) -> Wide {
+    let mut to = w;
+    let _ = to.holds(HEAD, HEAD + n);
+    let u = to.text();
+    if n < SHORT || starts(u, b"\\\\.\\") || starts(u, b"\\\\?\\") { return to; }
+    let far = starts(u, b"\\\\");
+    let head = if far then b"\\\\?\\UNC\\" else b"\\\\?\\";
+    let lo = if far then HEAD + 2 - head.len() else HEAD - head.len();
+    let all = to.all();
+    for k in 0..head.len() { all[lo + k] = head[k] as u16; }
+    let _ = to.holds(lo, HEAD + n);
+    return to;
+}
+
+pub fn within(dir: usize, b: &[u8]) -> Result<Wide, isize> {
+    let name = turned(b)?;
+    let mut room = GUESS;
+    loop {
+        let mut to = wide(room + 1 + name.len() + 1)?;
+        let n = unsafe("the call writes at most room units into to, which holds more") GetFinalPathNameByHandleW(dir, &mut to.all()[0] as *mut u16, room as% u32, 0) as usize;
+        if n == 0 { return Result.Err(errors.failed()); }
+        if n >= LONGEST { return Result.Err(-errors.ENAMETOOLONG); }
+        if n >= room {
+            room = n + 1;
+            continue;
+        }
+        let _ = to.holds(0, n);
+        let ends = to.text()[n - 1] == SEP;
+        if (!ends && !to.push(&[SEP])) || !to.push(name.text()) { return Result.Err(-errors.ENAMETOOLONG); }
+        return Result.Ok(to);
+    }
+}
+
+fn next_sep(u: &[u16], start: usize) -> usize {
+    let mut i = start;
+    while i < u.len() && u[i] != SEP { i = i + 1; }
+    return i;
+}
+
+pub fn root(u: &[u16]) -> usize {
+    let n = u.len();
+    let mut at: usize = 0;
+    if starts(u, b"\\\\?\\UNC\\") {
+        at = 8;
+    } else if verbatim(u) || starts(u, b"\\\\.\\") {
+        return (next_sep(u, 4) + 1).min(n);
+    } else if starts(u, b"\\\\") {
+        at = 2;
+    } else {
+        return (if n > 1 && u[1] == 58 then 3usize else 1).min(n);
+    }
+    return (next_sep(u, (next_sep(u, at) + 1).min(n)) + 1).min(n);
+}
+
+unsafe("at is the address of a string of units up to its 0, or, with list, of such strings up to an empty one; nothing writes them during the call")
+fn copied(at: *const u16, list: bool) -> Result<Wide, isize> {
+    let mut n: usize = 0;
+    let mut fresh = true;
+    loop {
+        let c = unsafe("every unit before this one is read and is not the last (this fn's obligation)") *((at as usize +% n *% 2) as *const u16);
+        if c == 0 && (fresh || !list) { break; }
+        fresh = c == 0;
+        n = n + 1;
+    }
+    let mut w = wide(n + 1)?;
+    let all = w.all();
+    for k in 0..n { all[k] = unsafe("k is less than n, the units counted above") *((at as usize +% k *% 2) as *const u16); }
+    let _ = w.holds(0, n);
+    return Result.Ok(w);
+}
+
+pub fn environment() -> Result<Wide, isize> {
+    let at = unsafe("the call takes nothing and gives a copy of the environment, or 0") GetEnvironmentStringsW();
+    if at as usize == 0 { return Result.Err(-errors.ENOMEM); }
+    let w = unsafe("at is a list of strings that ends in an empty one, and this call's own copy") copied(at as *const u16, true);
+    let _ = unsafe("at came from GetEnvironmentStringsW and is not used any more") FreeEnvironmentStringsW(at);
+    return w;
+}
+
+pub fn string_end(u: &[u16], start: usize) -> usize {
+    let mut i = start;
+    while i < u.len() && u[i] != 0 { i = i + 1; }
+    return i;
+}
+
+struct Kept {
+    at: usize,
+    words: usize,
+    bytes: usize,
+    word: usize,
+    byte: usize,
+}
+
+impl Kept {
+    fn all_words(&mut self) -> &mut [usize] from self {
+        let mut w = slice(self.at, self.words);
+        let q = &mut w as *mut [usize; 2] as *mut &mut [usize];
+        return unsafe("view: the fresh pages start with words zero words, and only self names them") q.read();
+    }
+
+    fn all_bytes(&mut self) -> &mut [u8] from self {
+        let mut w = slice(self.at +% self.words *% WORD, self.bytes);
+        let q = &mut w as *mut [usize; 2] as *mut &mut [u8];
+        return unsafe("view: the fresh pages hold bytes zero bytes behind the words, and only self names them") q.read();
+    }
+
+    fn list(&mut self, u: &[u16], hidden: u16) -> bool {
+        let mut i: usize = 0;
+        while i < u.len() {
+            let end = string_end(u, i);
+            let s = &u[i..end];
+            i = end + 1;
+            if s.len() > 0 && s[0] == hidden { continue; }
+            let lo = self.byte;
+            let to = self.all_bytes();
+            let Option.Some(n) = text.narrow(s, &mut to[lo..to.len()]) else { return false; };
+            let word = self.word;
+            let at = self.at + self.words * WORD + lo;
+            self.all_words()[word] = at;
+            self.word = word + 1;
+            self.byte = lo + n + 1;
+        }
+        self.word = self.word + 1;
+        return true;
+    }
+}
+
+pub fn boot() -> Result<Boot, isize> {
+    let line = unsafe("the command line ends in 0 and nothing changes it while the program runs") copied(GetCommandLineW() as *const u16, false)?;
+    let env = environment()?;
+    let mut parts = wide(line.len() + 2)?;
+    let (argc, used) = text.split(line.text(), parts.all());
+    if !parts.holds(0, used) { return Result.Err(-errors.EINVAL); }
+    let mut words = argc + 2;
+    for c in env.text() {
+        if *c == 0 { words = words + 1; }
+    }
+    let bytes = (used + env.len() + 2) * 3;
+    let r = mem.map(words * WORD + bytes);
+    if r < 0 { return Result.Err(r); }
+    let mut k = Kept.{ at: r as% usize, words: words, bytes: bytes, word: 0, byte: 0 };
+    if !k.list(parts.text(), 0) || !k.list(env.text(), EQUALS) { return Result.Err(-errors.EINVAL); }
+    return Result.Ok(Boot.{ argc: argc, argv: k.at, envp: k.at + (argc + 1) * WORD });
+}

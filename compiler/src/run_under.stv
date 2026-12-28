@@ -1,5 +1,6 @@
 import files;
 import text;
+import ir.bytes;
 import std.env;
 import std.io;
 import std.mem;
@@ -24,6 +25,10 @@ pub fn split_words(cmd: &str) -> vec.Vec<string.String> {
         if i > lo { out.push(text.string_of(&b[lo..i])); }
     }
     return out;
+}
+
+pub fn suffix_of(target: u32) -> &str {
+    return if bytes.is_wasm_target(target) then ".wasm" else if bytes.is_windows_target(target) then ".exe" else "";
 }
 
 pub fn has_words(r: &Option<string.String>) -> bool {

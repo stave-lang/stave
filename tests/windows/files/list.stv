@@ -1,0 +1,57 @@
+import std.io;
+import std.string;
+import std.vec;
+
+const N: usize = 3000;
+
+fn name(i: usize) -> string.String {
+    let mut s = f"{i}";
+    let pad = i * 7 % 240;
+    for _ in 0..pad { s.push_str("x"); }
+    if i % 5 == 0 { s.push_str("é漢"); }
+    return s;
+}
+
+fn number(b: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { break; }
+        n = n * 10 + ((b[i] - 48) as usize);
+    }
+    return n;
+}
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn main() -> i32 {
+    io.create_dir_all("many").unwrap();
+    if io.read_dir("many").unwrap().len() != 0 { return bad("an empty folder"); }
+    for i in 0..N {
+        let s = name(i);
+        if i % 3 == 0 { io.create_dir_all(f"many/{s}").unwrap(); } else { io.write_file(f"many/{s}", b"").unwrap(); }
+    }
+    let got = io.read_dir("many").unwrap();
+    let count = got.len();
+    if count != N { return bad(f"{count} entries"); }
+    let mut seen = vec.Vec::<bool>.zeroed(N);
+    for e in &got {
+        let k = number(e.name.as_slice());
+        if k >= N || seen[k] { return bad("an entry twice or unknown"); }
+        seen[k] = true;
+        let want = name(k);
+        if !e.name.as_slice().eq(want.as_bytes()) { return bad("a name"); }
+        if e.kind.is_dir() != (k % 3 == 0) || e.kind.is_file() != (k % 3 != 0) { return bad("a kind"); }
+    }
+    for e in &got {
+        let s = name(number(e.name.as_slice()));
+        if e.kind.is_dir() { io.remove_dir(f"many/{s}").unwrap(); } else { io.remove_file(f"many/{s}").unwrap(); }
+    }
+    if io.read_dir("many").unwrap().len() != 0 { return bad("entries after their removal"); }
+    io.remove_dir("many").unwrap();
+    if io.read_dir("/").unwrap().len() == 0 || io.read_dir("C:\\").unwrap().len() == 0 || io.read_dir("C:/Windows/System32").unwrap().len() < 100 { return bad("folders of the system"); }
+    io.print("list right\n");
+    return 0;
+}

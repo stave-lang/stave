@@ -1,0 +1,9 @@
+unsafe("signature of winver.h for version.dll") extern "C" {
+    fn GetFileVersionInfoSizeW(name: *const u16, zero: *mut u32) -> u32;
+}
+
+pub fn has_none() -> bool {
+    let name: [u16; 2] = [120, 0];
+    let mut zero: u32 = 0;
+    return unsafe("the name ends in 0, and the call writes one u32 into a local") GetFileVersionInfoSizeW(&name[0] as *const u16, &mut zero as *mut u32) == 0;
+}

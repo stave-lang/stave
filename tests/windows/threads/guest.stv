@@ -1,0 +1,31 @@
+import std.io;
+
+unsafe("signatures of libloaderapi.h, processthreadsapi.h, synchapi.h and handleapi.h") extern "C" {
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap);
+    fn CreateThread(security: usize, stack: usize, start: usize, arg: *const u8, flags: u32, id: *mut u32) -> usize without(alloc, trap);
+    fn GetExitCodeThread(thread: usize, code: *mut u32) -> i32 without(alloc, trap);
+    fn GetProcAddress(module: usize, name: *const u8) -> usize without(alloc, trap);
+    fn LoadLibraryA(name: *const u8) -> usize without(alloc, trap);
+    fn WaitForSingleObject(handle: usize, ms: u32) -> u32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let (dll, name, text) = (b"msvcrt.dll\0", b"strlen\0", b"seven b\0");
+    let start = unsafe("both names end in 0") GetProcAddress(LoadLibraryA(&dll[0] as *const u8), &name[0] as *const u8);
+    if start == 0 { return 1; }
+    let mut right: u32 = 0;
+    for _ in 0u32..100 {
+        let mut id: u32 = 0;
+        let mut code: u32 = 0;
+        unsafe("strlen takes one pointer, as the start of a thread does; text ends in 0 and is static; id and code are locals; t is open until it is closed once") {
+            let t = CreateThread(0, 0, start, &text[0] as *const u8, 0, &mut id as *mut u32);
+            if t == 0 { return 2; }
+            let _ = WaitForSingleObject(t, 0xFFFF_FFFF);
+            let _ = GetExitCodeThread(t, &mut code as *mut u32);
+            let _ = CloseHandle(t);
+        }
+        if code == 7 { right = right + 1; }
+    }
+    io.print(f"right {right}\n");
+    return 0;
+}

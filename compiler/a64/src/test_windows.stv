@@ -1,0 +1,158 @@
+import abi;
+import analysis;
+import be.layout;
+import cg;
+import func;
+import module;
+import profile;
+import test_bare_metal;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import obj.image;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(lines: &[&str], release: bool) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, if release then "stave.ir 4 \"aarch64-windows\" release checked\n" else "stave.ir 4 \"aarch64-windows\" debug checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the IR loads");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn object(m: &model.Module, release: bool) -> (image.Image, module.Emitted) {
+    let mut opts = image.Options.object(image.M_AARCH64);
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let no_slots: [u32; 0] = [];
+    let em = module.emit(m, release, features.baseline(profile.TARGET_WINDOWS), &no_slots, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    return (img, em);
+}
+
+test fn variadic_args_are_one_row_of_words() {
+    let mut out = vec.Vec::<abi.Arg>.new();
+    debug.assert(abi.classify_var_windows(11, &mut out) == 24, "three words on the stack");
+    for k in 0..11usize {
+        match out[k].loc {
+            abi.Loc.X(n) => { debug.assert(k < 8 && (n as usize) == k, "x0 to x7 in order"); }
+            abi.Loc.Stack(off) => { debug.assert(k >= 8 && (off as usize) == (k - 8) * 8, "the rest behind each other"); }
+            _ => { debug.assert(false, "no SIMD register"); }
+        }
+    }
+    debug.assert(abi.classify_var_windows(2, &mut out) == 0 && out.len() == 2, "no stack for two");
+}
+
+fn variadic(release: bool) -> model.Module {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "type t2 int s 32",
+        "main @3",
+        "fn @0 c.sum(t1, t0) -> t1 symbol \"sum\" library \"a.dll\" variadic",
+        "fn @1 a.pass(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = call t1 @0 %1 %0 %1 %0 %1 %0 %1 %0 %1 %0",
+        "  ret %2",
+        "}",
+        "fn @2 a.few(t0, t1) -> t1 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = call t1 @0 %1 %0",
+        "  ret %2",
+        "}",
+        "fn @3 a.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    return load_ir(&lines, release);
+}
+
+fn fmovs_to_x(code: &[u8], x: u32) -> bool {
+    for v in 0..32u32 {
+        if test_bare_metal.has_word(code, 0x9e66_0000 | (v << 5) | x) { return true; }
+    }
+    return false;
+}
+
+test fn a_float_of_a_variadic_call_goes_to_an_integer_register() {
+    let m = variadic(true);
+    let (img, em) = object(&m, true);
+    let long = img.body(em.func_syms[1] as usize);
+    let few = img.body(em.func_syms[2] as usize);
+    for x in 0..4u32 { debug.assert(fmovs_to_x(long, 2 * x), "x0, x2, x4 and x6 take the float"); }
+    debug.assert(fmovs_to_x(few, 0), "a named float too");
+    let sum = img.lookup(mem.str_bytes("sum"));
+    debug.assert(sum != image.NONE && img.kind(sum as usize) == image.S_IMPORT, "an import symbol");
+}
+
+test fn the_frame_has_room_for_the_words_behind_x7() {
+    let m = variadic(false);
+    let cx = cg.Ctx.new(&m, false, features.baseline(profile.TARGET_WINDOWS));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&m, &cx.layouts, &mut walk, cx.tys.as_slice(), false, 1).unwrap();
+    debug.assert(an.frame >= 16, "two words");
+}
+
+test fn windows_reserves_x18_and_x28_and_refuses_system_calls() {
+    debug.assert(profile.is_windows(profile.TARGET_WINDOWS) && profile.block_in_x28(profile.TARGET_WINDOWS), "the block is in x28");
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s size",
+        "fn @0 a.block() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+        "fn @1 a.call(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall0 t1 %0",
+        "  ret %1",
+        "}",
+    ];
+    let m = load_ir(&lines, false);
+    let cx = cg.Ctx.new(&m, false, features.baseline(profile.TARGET_WINDOWS));
+    let c = func.compile(&m, &cx, 0).unwrap();
+    let mut from_x28 = false;
+    for r in 0u32..18 {
+        if test_bare_metal.has_word(c.code.code.as_slice(), 0xaa1c_03e0 | r) { from_x28 = true; }
+    }
+    debug.assert(from_x28, "a copy of x28");
+    debug.assert(func.compile(&m, &cx, 1).is_err(), "no system call");
+}
+
+test fn the_fault_stub_has_a_second_entry_behind_two_words() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s 32",
+        "main @1",
+        "fn @0 runtime.start.windows_fault(t0, t0) -> t1 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret 0",
+        "}",
+        "fn @1 a.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let (img, _) = object(&m, true);
+    let stub = img.lookup(mem.str_bytes("__stave_signal"));
+    debug.assert(stub != image.NONE, "the stub is there");
+    let want: [u32; 4] = [0x5280_0001, 0x1400_0002, 0xaa02_03e1, 0xa9be_7bfd];
+    let code = img.body(stub as usize);
+    for k in 0..4usize {
+        let at = k * 4;
+        debug.assert(code[at] as u32 | code[at + 1] as u32 << 8 | code[at + 2] as u32 << 16 | code[at + 3] as u32 << 24 == want[k], "0 or x2 in x1, then the frame");
+    }
+}

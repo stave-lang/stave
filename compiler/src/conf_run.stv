@@ -845,7 +845,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     }
     if !res.has_elf { return verdict(O_FAILED, string.String.from_str("harness: no binary was built")); }
     match runner {
-        Option.Some(cmd) => { return judge_run_under(c, ts, cmd.as_str(), res.elf.as_slice(), if bytes.is_wasm_target(row) then ".wasm" else "", limit_ms); }
+        Option.Some(cmd) => { return judge_run_under(c, ts, cmd.as_str(), res.elf.as_slice(), run_under.suffix_of(row), limit_ms); }
         Option.None => { return judge_run(c, ts, res.elf.as_slice(), limit_ms); }
     }
 }

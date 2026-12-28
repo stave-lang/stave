@@ -1,0 +1,33 @@
+unsafe("signatures of guard_dll.c") extern "C" {
+    fn guard_take(p: usize) -> i32;
+    fn guard_decline(p: usize) -> i32;
+    fn guard_commit() -> i32;
+    fn guard_step(p: usize) -> i32;
+    fn guard_first() -> i32;
+    fn guard_kept() -> i32;
+}
+
+pub fn takes(p: usize) -> bool {
+    return unsafe("the callee catches the fault of a bad address") guard_take(p) == -1;
+}
+
+pub fn steps(p: usize) -> bool {
+    return unsafe("the filter of the callee steps over the fault of a bad address") guard_step(p) == 77;
+}
+
+pub fn commits() -> bool {
+    return unsafe("the callee commits its own page when the fault comes") guard_commit() == 55;
+}
+
+pub fn first_commits() -> bool {
+    return unsafe("the callee commits its own page when the fault comes") guard_first() == 66;
+}
+
+pub fn kept() -> i32 {
+    return unsafe("the callee calls the stub of the runtime with a code that is no fault") guard_kept();
+}
+
+pub unsafe("p is an address to read, or the test wants the fault")
+fn declines(p: usize) -> i32 {
+    return unsafe("as above") guard_decline(p);
+}

@@ -1,0 +1,55 @@
+import std.string;
+import std.vec;
+
+unsafe("signatures of stdio.h, stdlib.h, string.h and math.h for msvcrt.dll") extern "C" {
+    fn _snprintf(to: *mut u8, n: usize, format: *const u8, ...) -> i32;
+    fn malloc(n: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn strlen(s: *const u8) -> usize;
+    fn memcpy(to: *mut u8, of: *const u8, n: usize) -> *mut u8;
+    fn ldexp(x: f64, e: i32) -> f64;
+    fn pow(x: f64, y: f64) -> f64;
+}
+
+const ROOM: usize = 256;
+
+unsafe("p came from malloc, holds a C string, and is not used after")
+fn taken(p: *mut u8) -> string.String {
+    let mut v = vec.Vec::<u8>.new();
+    unsafe("p holds a C string and is given back once (this fn's obligation); v has n bytes") {
+        let n = strlen(p as *const u8);
+        v.resize(n, 0);
+        if n > 0 { let _ = memcpy(&mut v[0] as *mut u8, p as *const u8, n); }
+        free(p);
+    }
+    return string.String.from_utf8(v).unwrap();
+}
+
+pub fn ints(a: i32, b: i64, c: u32, d: u64, e: i32, f: i64) -> string.String {
+    let format = b"%d %I64d %u %I64u %d %I64d\0";
+    let p = unsafe("the call takes a number") malloc(ROOM);
+    let _ = unsafe("the text is shorter than ROOM bytes, and the format names the six arguments") _snprintf(p, ROOM, &format[0] as *const u8, a, b, c, d, e, f);
+    return unsafe("p came from malloc and holds the text") taken(p);
+}
+
+pub fn floats(a: f64, b: f64, c: f64, d: f64) -> string.String {
+    let format = b"%.3f %.3f %.3f %.3f\0";
+    let p = unsafe("the call takes a number") malloc(ROOM);
+    let _ = unsafe("the text is shorter than ROOM bytes, and the format names the four arguments") _snprintf(p, ROOM, &format[0] as *const u8, a, b, c, d);
+    return unsafe("p came from malloc and holds the text") taken(p);
+}
+
+pub fn mixed(a: f64, b: i32, c: f64, word: &[u8], d: i64, e: f64) -> string.String {
+    let format = b"%.2f %d %.2f %.3s %I64d %.2f\0";
+    let p = unsafe("the call takes a number") malloc(ROOM);
+    let _ = unsafe("the text is shorter than ROOM bytes, the format names the six arguments, and it reads three bytes of word") _snprintf(p, ROOM, &format[0] as *const u8, a, b, c, &word[2] as *const u8, d, e);
+    return unsafe("p came from malloc and holds the text") taken(p);
+}
+
+pub fn scaled(x: f64, e: i32) -> f64 {
+    return unsafe("the call takes two numbers") ldexp(x, e);
+}
+
+pub fn power(x: f64, y: f64) -> f64 {
+    return unsafe("the call takes two numbers") pow(x, y);
+}

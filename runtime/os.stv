@@ -441,3 +441,5 @@ pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
     if n > 0 { fp = &mut fds[0] as *mut u32 as usize; }
     return unsafe("syscall: ppoll writes only the revents words of the n records of fds, borrowed exclusively, and reads and writes ts, lent the same way") sys.sc(sys.NR_PPOLL, fp, n, t, 0, 8, 0);
 }
+
+pub struct Backslashes {}

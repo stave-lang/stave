@@ -117,6 +117,8 @@ AArch64 (Linux `arch/arm64/include/uapi/asm/hwcap.h`):
 
 `aarch64-macos` has no auxiliary vector: its probe is the constant `neon fp16 dotprod pmull`, which every
 arm64 Mac has.
+`x86_64-windows` reads `cpuid` as Linux programs do. `aarch64-windows` has no auxiliary vector either: `neon` is always there, and
+`IsProcessorFeaturePresent` tells the rest.
 
 **`ccallN`** calls C functions whose address comes from `dl_sym` (below; e.g. the
 CUDA driver table of `std.gpu`). Only integer-class arguments and results: pointers and integers,
@@ -150,6 +152,17 @@ writes it), which goes into `x28`. It gives `runtime.panic.on_signal` the three 
 only when a sent signal interrupts a report. On a thread that has no such stack (C code started it) the default action ends
 the process. `__stave_thread_start(arg)` keeps the caller's `x28`, loads it from the first word of the
 record at `arg`, which is the address of the thread's block, and calls `runtime.thread.entry(arg)`.
+On `x86_64-windows` and `aarch64-windows` the entry point is `stave_start`, which calls `runtime.start.windows_entry() -> never`:
+that takes a TLS slot of the system for the block, widens the guard of the stack, installs `__stave_signal` as a vectored
+exception handler, runs `main` on the stack of the first thread, and ends the process with its status.
+`__stave_signal(info)` keeps the registers that the system expects back and returns the result of
+`runtime.start.windows_fault(info: usize, context: usize) -> i32`, called with `context` = 0: 0 lets the system look for another
+handler, -1 goes on with the program. A second entry of the stub, 4 bytes (x86-64) or 8 bytes (AArch64) behind the first, is the
+language handler of one function table entry that covers the image (`RtlAddFunctionTable`): the system calls it with a record, a
+frame, and a CONTEXT when it has walked from a fault in foreign code to a frame of the program and no handler on the way took the
+fault. It calls the same fn with the record and the CONTEXT, and 1 as the result lets the system walk on.
+`__stave_thread_start(arg)` is the start function for `CreateThread`; it does what it does on macOS. No system call
+instruction is in the image.
 Validated: ld.so has initialised `libc.so.6` and FS before it jumps to `_start`; a loader call needs
 the 16-byte call-site alignment of `ccallN` (a misaligned `dlopen` faults inside ld.so).
 
@@ -183,6 +196,7 @@ a stage0 build that would is refused as an unsupported intrinsic, as a PTX row o
 
 On `aarch64-macos` the code generator refuses `dl_open`, `dl_sym`, `dl_error`, `syscallN`, `svc_imm`, and
 `thread_clone` (exit 2), and `link_dynamic()` is 0: a C import there is a direct `bl` to the imported symbol.
+The Windows targets refuse the same intrinsics, and `link_dynamic()` is 0: a C import is a call through the import table of the image.
 
 **CPU threads and atomics**. Static binaries create threads with raw `clone3`/`clone`, whose child
 resumes after the system call on a new stack, so the child path is part of the intrinsic. The
@@ -200,6 +214,8 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 | same | AArch64 | `mrs x0, tpidr_el0` (`D53BD040`) in a static binary, followed by `ldr x0, [x0, #16]` (`F9400800`) in a dynamic one |
 | `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`) in a static binary, `mrs x16, tpidr_el0; str x0, [x16, #16]` in a dynamic one, x0 = p |
 | `thread_block`, `set_thread_block` | `aarch64-macos` | `mov x0, x28` (`AA1C03E0`); `mov x28, x0` (`AA0003FC`). No other code of the image uses `x28`, and none uses `x18` |
+| `thread_block`, `set_thread_block` | `aarch64-windows` | as `aarch64-macos`; the block is also in the TLS slot, where the exception handler finds it |
+| `thread_block` | `x86_64-windows` | `mov rax, [rip + runtime.tls.AT]; mov rax, gs:[rax]`: AT is the offset of the slot in the thread's block of the system, `0x1480 + 8 * slot`. The runtime stores the block with `TlsSetValue` |
 
 **Thread pointer.** Each CPU thread's thread pointer holds the address of its block
 (`runtime.state.Block`, 400 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
@@ -345,8 +361,9 @@ the calling thread's report stack, one of its two alternate stacks (`runtime.pan
 `alt_size` at +168, `runtime.state.Block`: the report stack) and, unless the stack pointer is
 already in `(alt_top - alt_size, alt_top]` or `alt_size` is 0, moves it to `alt_top` (x86-64:
 `fs:[0]`, `fs:[-8]` in a dynamic binary, `r10`, `r11`; the return address is copied, so the frame looks called from there;
-AArch64: `tpidr_el0`, `[tpidr_el0 + #16]` in a dynamic binary, `x28` on `aarch64-macos`, `x15`-`x17`). A report entry takes no stack arguments (the back ends
-reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
+AArch64: `tpidr_el0`, `[tpidr_el0 + #16]` in a dynamic binary, `x28` on `aarch64-macos` and `aarch64-windows`, `x15`-`x17`). A report entry takes no stack arguments (the back ends
+reject one). On the Windows targets `alt_size` is always 0, and a report runs on the thread's own stack:
+`SetThreadStackGuarantee` keeps room for it behind the guard. A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
 reports (its report past the report stack's guard, or any other) runs `on_signal` on the signal
 stack, which ends the process at once with exit 101 and no second report. The handler runs with

@@ -1,0 +1,105 @@
+import runtime.errors;
+import std.atomic;
+import std.cell;
+
+unsafe("signatures of processenv.h, handleapi.h, and consoleapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn GetStdHandle(which: u32) -> usize without(alloc, trap, rec, io, lock, unsafe, block);
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetConsoleMode(handle: usize, mode: *mut u32) -> i32 without(alloc, trap, rec, lock, block);
+}
+
+const FIRST_STD: u32 = 0xFFFF_FFF6;
+const INVALID: usize = 0xFFFF_FFFF_FFFF_FFFF;
+const COUNT: usize = 8192;
+const STD: i32 = 3;
+const USED: u64 = 1u64 << 32;
+const GONE: u64 = 1u64 << 33;
+const ASKED: u64 = 1u64 << 34;
+const CONSOLE: u64 = 1u64 << 35;
+const TAIL: u64 = 36;
+const LOW: u64 = 0xFFFF_FFFF;
+
+static TABLE: atomic.U64s<COUNT> = atomic.U64s::<COUNT>.{ v: cell.UnsafeCell::<[u64; COUNT]>.new([0; COUNT]) };
+
+fn handle(w: u64) -> usize without(trap) {
+    return ((w as% u32) as% i32) as isize as% usize;
+}
+
+fn packed(h: usize) -> u64 without(trap) {
+    let w = (h as u64 & LOW) | USED;
+    return if h == 0 || h == INVALID || handle(w) != h then GONE else w;
+}
+
+fn cell_of(fd: i32) -> Option<&atomic.U64> without(trap) {
+    let k = fd as% u32 as usize;
+    let all = TABLE.cells();
+    return if k < all.len() then Option.Some(&all[k]) else Option.None;
+}
+
+fn look(fd: i32) -> u64 without(trap) {
+    let Option.Some(c) = cell_of(fd) else { return GONE; };
+    let w = c.load();
+    if w != 0 || fd >= STD { return w; }
+    let fresh = packed(GetStdHandle(FIRST_STD -% fd as% u32));
+    return match c.compare_exchange(0, fresh) { Result.Ok(_) => fresh, Result.Err(now) => now };
+}
+
+fn change(fd: i32, was: u64, now: u64) -> bool without(trap) {
+    return match cell_of(fd) { Option.Some(c) => c.compare_exchange(was, now).is_ok(), Option.None => false };
+}
+
+pub fn of(fd: i32) -> Result<usize, isize> without(trap) {
+    let w = look(fd);
+    return if w & USED == 0 then Result.Err(-errors.EBADF) else Result.Ok(handle(w));
+}
+
+pub fn shut(h: usize) without(trap) {
+    let _ = unsafe("h is a handle that this runtime opened and that its last user gives up here, once") CloseHandle(h);
+}
+
+pub fn put(h: usize) -> isize {
+    let w = packed(h);
+    if w != GONE {
+        for k in STD..COUNT as% i32 {
+            if look(k) == 0 && change(k, 0, w) { return k as isize; }
+        }
+    }
+    shut(h);
+    return -errors.EMFILE;
+}
+
+pub fn close(fd: i32) -> isize {
+    loop {
+        let w = look(fd);
+        if fd < STD || w & USED == 0 { return -errors.EBADF; }
+        if !change(fd, w, 0) { continue; }
+        shut(handle(w));
+        return 0;
+    }
+}
+
+pub fn console(fd: i32) -> bool without(trap) {
+    let w = look(fd);
+    if w & (ASKED | USED) != USED { return w & CONSOLE != 0; }
+    let mut mode: u32 = 0;
+    let is = unsafe("the call writes one u32 into a local, and only if the handle is a console's") GetConsoleMode(handle(w), &mut mode as *mut u32) != 0;
+    let _ = change(fd, w, w | ASKED | (if is then CONSOLE else 0));
+    return is;
+}
+
+pub fn rest(fd: i32) -> u32 without(trap) {
+    loop {
+        let w = look(fd);
+        if w & USED == 0 || w >> TAIL == 0 { return 0; }
+        if change(fd, w, w & ((1u64 <<% TAIL) -% 1)) { return (w >> TAIL) as% u32; }
+    }
+}
+
+pub fn keep(fd: i32, bits: u32) without(trap) {
+    if bits == 0 { return; }
+    loop {
+        let w = look(fd);
+        if w & USED == 0 { return; }
+        if change(fd, w, (w & ((1u64 <<% TAIL) -% 1)) | ((bits as u64) <<% TAIL)) { return; }
+    }
+}

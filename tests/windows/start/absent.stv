@@ -1,0 +1,24 @@
+import std.io;
+
+unsafe("signature of processenv.h") extern "C" {
+    fn SetStdHandle(which: u32, handle: usize) -> i32 without(alloc, trap);
+}
+
+fn bad_number<T>(r: Result<T, io.Error>) -> bool {
+    return match r {
+        Result.Err(io.Error.Os(e)) => e == 9,
+        _ => false,
+    };
+}
+
+fn main() -> i32 {
+    for k in 0u32..3 {
+        if unsafe("0 stands for no handle") SetStdHandle(0xFFFF_FFF6 - k, 0) == 0 { return 1; }
+    }
+    if !bad_number(io.read_all(0)) { return 2; }
+    if !bad_number(io.write_all(1, b"x")) { return 3; }
+    if !bad_number(io.write_all(2, b"x")) { return 4; }
+    if !bad_number(io.write_all(99, b"x")) { return 5; }
+    if !bad_number(io.write_all(-1, b"x")) { return 6; }
+    return 50;
+}

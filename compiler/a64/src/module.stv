@@ -364,9 +364,11 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     img.opts.pac_ret = pac_ret;
     let is_none = orig.target == profile.TARGET_NONE;
     let is_macos = profile.is_darwin(orig.target);
+    let is_windows = profile.is_windows(orig.target);
+    let by_loader = is_macos || is_windows;
     let bti_bit = if bti then image.FEATURE_BTI else 0u32;
     let pac_bit = if pac_ret then image.FEATURE_PAC else 0u32;
-    img.opts.feature_1 = if is_none || is_macos then 0u32 else bti_bit | pac_bit;
+    img.opts.feature_1 = if is_none || by_loader then 0u32 else bti_bit | pac_bit;
     let split_opt: Option<model.Module> = if no_fp then Option.None else vsplit.legalize(orig, baseline, false);
     let m = match &split_opt {
         Option.Some(x) => x,
@@ -425,6 +427,8 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let start_fn = known_body(m, &kt, "runtime.start.entry");
     let macos_entry_fn = if is_macos then path_body(m, "runtime.start.macos_entry") else cg.NONE;
     let macos_sig_fn = if is_macos then path_body(m, "runtime.start.macos_signal") else cg.NONE;
+    let windows_entry_fn = if is_windows then path_body(m, "runtime.start.windows_entry") else cg.NONE;
+    let windows_fault_fn = if is_windows then path_body(m, "runtime.start.windows_fault") else cg.NONE;
     let c_entry_fn = known_body(m, &kt, stub.RUNTIME_C_ENTRY);
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
@@ -453,7 +457,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let mut libc_start_main_sym = cg.NONE;
     let mut c_table_sym = cg.NONE;
     let mut c_slot_sym = cg.NONE;
-    if is_macos {
+    if by_loader {
         if c_funcs.len() > 0 {
             let mut sym_ids = vec.Vec::<u32>.with_capacity(c_funcs.len());
             for k in 0..c_funcs.len() {
@@ -489,7 +493,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     }
 
     let start_export_fn = if is_none then find_start_export(m) else cg.NONE;
-    if is_none || is_macos { img.opts.gnu_stack = false; }
+    if is_none || by_loader { img.opts.gnu_stack = false; }
 
     let mut main_sym = cg.NONE;
     if m.main != cg.NONE {
@@ -497,11 +501,12 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
         main_sym = stubs.stave_main(m, img, m.main, ms)?;
     }
     let mut signal_sym = cg.NONE;
-    if !is_none && !is_macos && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
+    if !is_none && !by_loader && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
     let mut thread_sym = cg.NONE;
-    if !is_none && !is_macos && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
+    if !is_none && !by_loader && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
     if macos_sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), macos_sig_fn))?; }
-    if is_macos && thr_fn != cg.NONE { thread_sym = stubs.macos_thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
+    if windows_fault_fn != cg.NONE { signal_sym = stubs.windows_fault_stub(img, sym_of(func_syms.as_slice(), windows_fault_fn))?; }
+    if by_loader && thr_fn != cg.NONE { thread_sym = stubs.macos_thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
     let fmod_sym = if no_fp || (is_none && !uses_fp_rem(m, tys.as_slice())) then cg.NONE else stubs.fmod(img)?;
     if is_macos {
         let target_sym = if macos_entry_fn != cg.NONE && m.main != cg.NONE then sym_of(func_syms.as_slice(), macos_entry_fn) else main_sym;
@@ -516,6 +521,12 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
             a.ret();
             let code = stubs.finish(a)?;
             let mid = stubs.func(img, mem.str_bytes("main"), &code)?;
+            let _ = img.set_export(mid);
+        }
+    } else if is_windows {
+        let target_sym = if windows_entry_fn != cg.NONE && m.main != cg.NONE then sym_of(func_syms.as_slice(), windows_entry_fn) else cg.NONE;
+        if target_sym != cg.NONE {
+            let mid = stubs.windows_start(img, target_sym)?;
             let _ = img.set_export(mid);
         }
     } else if start_export_fn != cg.NONE {

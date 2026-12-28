@@ -10,11 +10,14 @@ on:
       - compiler/opt/**
       - compiler/prims/**
       - compiler/src/**
+      - compiler/x64/**
       - runtime*/**
       - std/**
       - tests/ccall/**
+      - tests/conformance/run/**
       - tests/first-light/**
       - tests/macos/**
+      - tests/windows/**
       - .github/workflows/platforms.yml
   pull_request:
     paths:
@@ -25,11 +28,14 @@ on:
       - compiler/opt/**
       - compiler/prims/**
       - compiler/src/**
+      - compiler/x64/**
       - runtime*/**
       - std/**
       - tests/ccall/**
+      - tests/conformance/run/**
       - tests/first-light/**
       - tests/macos/**
+      - tests/windows/**
       - .github/workflows/platforms.yml
   workflow_dispatch:
 permissions:
@@ -62,7 +68,7 @@ jobs:
           key: stave-tools-${{ steps.key.outputs.betool }}-${{ steps.key.outputs.irmut }}
       - run: sh tools/ci-step/run.sh seed verify release
       - run: sh tools/ci-step/run.sh seed tools
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld llvm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm
       - run: |
           set -eu
           find_tool() {
@@ -170,6 +176,19 @@ jobs:
           "$OBJDUMP" --macho --private-headers out/macos-ccall
           cp tests/ccall/librec.c tests/ccall/librec.h out/
       - run: sh tests/ccall/check_macos_link.sh
+      - run: |
+          set -eu
+          STAVE=target/seed/verify/release/B
+          STAVE_LLD=$(dirname "$(command -v lld-link || command -v lld-link-18 || command -v lld-link-19)")
+          export STAVE_LLD
+          export STAVE_STD_DIR="$PWD"
+          for target in x86_64-windows aarch64-windows; do
+            sh tests/windows/build.sh "$STAVE" "$target" "out/$target/tests"
+            sh tests/windows/links.sh "$target" "out/$target/tests"
+            cp tests/windows/run.ps1 tests/windows/expected_failures.tsv "out/$target/"
+          done
+          python3 tests/windows/corpus.py "$STAVE" aarch64-windows out/aarch64-windows/corpus
+          sh tests/windows/links.sh aarch64-windows out/aarch64-windows/corpus
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: first-light-macos
@@ -197,6 +216,16 @@ jobs:
         with:
           name: first-light-windows-arm64
           path: out/first-light-windows-arm64.exe
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64-programs
+          path: out/x86_64-windows
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-arm64-programs
+          path: out/aarch64-windows
           retention-days: 1
   macos-arm64:
     needs: build
@@ -352,7 +381,7 @@ jobs:
   windows-x64:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -373,10 +402,22 @@ jobs:
           Write-Host "exit=$rc stdout=[$text]"
           if ($rc -ne 7) { throw "expected exit 7, got $rc" }
           if ($text -cne "hello from stave`n") { throw "unexpected stdout: [$text]" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-x64-programs
+          path: win
+      - shell: pwsh
+        run: ./win/run.ps1 win/tests -Expected win/expected_failures.tsv -Arch x64 -Results results/tests.tsv
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64-results
+          path: results
+          retention-days: 14
   windows-arm64:
     needs: build
     runs-on: windows-11-arm
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -397,3 +438,19 @@ jobs:
           Write-Host "exit=$rc stdout=[$text]"
           if ($rc -ne 7) { throw "expected exit 7, got $rc" }
           if ($text -cne "hello from stave`n") { throw "unexpected stdout: [$text]" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-arm64-programs
+          path: win
+      - shell: pwsh
+        run: ./win/run.ps1 win/tests -Expected win/expected_failures.tsv -Arch arm64 -Results results/tests.tsv
+      - if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          ./win/run.ps1 win/corpus -Expected win/expected_failures.tsv -Arch arm64 -Results results/corpus.tsv -Jobs 4
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-arm64-results
+          path: results
+          retention-days: 14

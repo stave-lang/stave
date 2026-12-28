@@ -51,7 +51,7 @@ fn run_self(file: &string.String) -> i32 {
     if !m.has_stack { return refuse(file, "no stack section"); }
     if m.main == model.NONE { return refuse(file, "no `main` line"); }
     if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return refuse(file, "a `release` text below level `opt`"); }
-    if m.target > 2 { return err_line("not built: ", mem.str_bytes("a target of another arch"), 2); }
+    if !bytes.is_x86_target(m.target) { return err_line("not built: ", mem.str_bytes("a target of another arch"), 2); }
     let g = stack.graph(m);
     let release = m.mode == model.MODE_RELEASE;
     let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);

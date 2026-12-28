@@ -2,8 +2,8 @@
 
 `stave build --target TARGET --dump=map --dump-dir DIR` writes `DIR/map.txt` in the canonical
 deterministic text format `stave.map 1`. It works in both debug and release builds across `aarch64-*`
-targets (including `aarch64-none`), except `aarch64-macos`: its addresses are the linker's, and
-`--dump=map` exits with code **2** there. It also works for `x86_64-*` targets. The lines and tokens
+targets (including `aarch64-none`), except `aarch64-macos` and `aarch64-windows`: their addresses are the linker's, and
+`--dump=map` exits with code **2** there. It also works for `x86_64-*` targets, except `x86_64-windows`. The lines and tokens
 below are the same for both machines; "x86-64" at the end says what they mean there.
 
 On other targets (anything whose target name starts with neither `aarch64-` nor `x86_64-`), with

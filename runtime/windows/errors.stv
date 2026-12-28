@@ -1,0 +1,84 @@
+unsafe("signatures of errhandlingapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn GetLastError() -> u32 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn SetLastError(code: u32) without(alloc, trap, rec, io, lock, unsafe, block);
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap, rec, io, lock, block);
+}
+
+pub const ENOENT: isize = 2;
+pub const EINTR: isize = 4;
+pub const EIO: isize = 5;
+pub const E2BIG: isize = 7;
+pub const EBADF: isize = 9;
+pub const EAGAIN: isize = 11;
+pub const ENOMEM: isize = 12;
+pub const EACCES: isize = 13;
+pub const EBUSY: isize = 16;
+pub const EEXIST: isize = 17;
+pub const ENOTDIR: isize = 20;
+pub const EISDIR: isize = 21;
+pub const EINVAL: isize = 22;
+pub const EMFILE: isize = 24;
+pub const ENAMETOOLONG: isize = 36;
+pub const ENOSYS: isize = 38;
+pub const ELOOP: isize = 40;
+pub const EILSEQ: isize = 84;
+pub const ETIMEDOUT: isize = 110;
+
+pub const INVALID_FUNCTION: u32 = 1;
+pub const FILE_NOT_FOUND: u32 = 2;
+pub const PATH_NOT_FOUND: u32 = 3;
+pub const ACCESS_DENIED: u32 = 5;
+pub const NO_MORE_FILES: u32 = 18;
+pub const HANDLE_EOF: u32 = 38;
+pub const NOT_SUPPORTED: u32 = 50;
+pub const INVALID_PARAMETER: u32 = 87;
+pub const BROKEN_PIPE: u32 = 109;
+pub const NO_DATA: u32 = 232;
+pub const NOT_CONNECTED: u32 = 233;
+pub const MORE_DATA: u32 = 234;
+pub const ALREADY_EXISTS: u32 = 183;
+pub const DIRECTORY: u32 = 267;
+pub const IO_PENDING: u32 = 997;
+
+const FAIL_CRITICAL_ERRORS: u32 = 1;
+
+pub fn no_boxes() {
+    let _ = unsafe("the mode is a number of the process") SetErrorMode(SetErrorMode(FAIL_CRITICAL_ERRORS) | FAIL_CRITICAL_ERRORS);
+}
+
+const ROWS: usize = 91;
+const FROM: [u16; ROWS] = [
+    1, 2, 3, 4, 5, 6, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 24, 32, 33, 36, 39,
+    50, 53, 54, 55, 64, 65, 67, 80, 82, 87, 89, 108, 109, 111, 112, 113, 114, 120, 121, 123, 126, 130,
+    131, 132, 142, 145, 148, 161, 164, 167, 170, 183, 193, 206, 216, 225, 230, 231, 232, 233, 258, 267, 288, 303, 487, 740,
+    995, 998, 1004, 1113, 1131, 1142, 1167, 1200, 1224, 1260, 1314, 1392, 1450, 1453, 1455, 1460, 1816, 1920, 1921, 2250, 4390, 4392, 4393,
+];
+const TO: [u8; ROWS] = [
+    22, 2, 2, 24, 13, 9, 12, 8, 13, 12, 2, 16, 18, 2, 30, 19, 19, 22, 16, 16, 23, 28,
+    95, 2, 16, 19, 2, 13, 2, 17, 13, 22, 11, 16, 32, 36, 28, 24, 9, 38, 110, 2, 2, 9,
+    22, 29, 16, 39, 16, 2, 11, 16, 16, 17, 8, 36, 8, 1, 32, 16, 32, 32, 110, 20, 1, 16, 14, 13,
+    125, 14, 22, 84, 35, 31, 19, 19, 16, 1, 1, 117, 12, 12, 12, 110, 12, 13, 40, 107, 22, 22, 22,
+];
+
+pub fn linux(code: u32) -> isize without(trap) {
+    for k in 0..FROM.len() {
+        if FROM[k] as u32 == code { return TO[k] as isize; }
+    }
+    return EIO;
+}
+
+pub fn last() -> u32 without(trap) {
+    return GetLastError();
+}
+
+pub fn restore(code: u32) without(trap) {
+    SetLastError(code);
+}
+
+pub fn failed() -> isize without(trap) {
+    return 0 -% linux(GetLastError());
+}
+
+pub fn done(r: i32) -> isize without(trap) {
+    return if r == 0 then failed() else 0;
+}

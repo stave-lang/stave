@@ -1,0 +1,54 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+fn echo() -> i32 {
+    for i in 0..env.count() {
+        let s = env.arg(i).unwrap();
+        io.write_all(1, s.as_bytes()).unwrap();
+        io.write_all(1, b"\0").unwrap();
+    }
+    return 0;
+}
+
+fn same(image: &[u8], args: &[string.String]) -> bool {
+    let ran = process.run_image("a name", image, args, "", true, 0).unwrap();
+    let mut want = vec.Vec::<u8>.new();
+    want.extend_from_slice(b"a name\0");
+    for i in 0..args.len() {
+        want.extend_from_slice(args[i].as_bytes());
+        want.push(0);
+    }
+    return ran.exit == 0 && ran.stdout.as_slice().eq(want.as_slice());
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return echo(); }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let hard: [&str; 34] = [
+        "", " ", "a b", "\"", "\"\"", "\"\"\"", "a\"b", "a\\", "a\\\\", "a b\\", "a b\\\\", "\\\"", "a\\\"b c", "\\\\\"", "a\\\\\\\"", "a\\b", "\\\\host\\share", "\t", "a\nb", "a\rb",
+        "%PATH%", "%", "^", "&echo x", "|", "<>", "'one'", "*.stv", "é漢😀", "--x=\"y z\"", "C:\\Program Files\\x\\", "/c", "a=b;c,d", "!x!",
+    ];
+    let mut all = vec.Vec::<string.String>.new();
+    all.push(string.String.from_str("first"));
+    let mut right: u32 = 0;
+    for h in &hard {
+        let one: [string.String; 3] = [string.String.from_str("one"), string.String.from_str(*h), string.String.from_str("last")];
+        if same(image.as_slice(), &one) {
+            right = right + 1;
+        } else {
+            let what = *h;
+            io.eprint(f"changed on the way: [{what}]\n");
+        }
+        all.push(string.String.from_str(*h));
+    }
+    let together = same(image.as_slice(), all.as_slice());
+    let mut long = string.String.new();
+    for _ in 0u32..3000 { long.push_str("x\" \\\"y"); }
+    let wide: [string.String; 2] = [string.String.from_str("long"), long];
+    let kept = same(image.as_slice(), &wide);
+    io.print(f"right {right}, together {together}, long {kept}\n");
+    return 0;
+}

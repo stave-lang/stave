@@ -9,6 +9,7 @@ import asm;
 import cg;
 import inst;
 import lay;
+import vex_ops;
 import be.layout;
 import be.link;
 import ir.bytes;
@@ -33,8 +34,22 @@ pub const DL_OPEN: &str = "dlopen";
 pub const DL_SYM: &str = "dlsym";
 pub const DL_ERROR: &str = "dlerror";
 
+pub fn windows_imports(img: &mut image.Image, m: &model.Module, funcs: &[u32], slot_off: &[i32]) -> Result<vec.Vec<u32>, cg.Fault> {
+    let mut ids = vec.Vec::<u32>.with_capacity(funcs.len());
+    for k in 0..funcs.len() { ids.push(import_sym(img, m.fn_sym.row(funcs[k] as usize))?); }
+    let mut out = col.filled(slot_off.len(), cg.NONE);
+    for g in 0..slot_off.len() {
+        if slot_off[g] >= 0 { out[g] = ids[(slot_off[g] / 8) as% usize]; }
+    }
+    return Result.Ok(out);
+}
+
 fn define_import_sym(img: &mut image.Image, name: &str) -> Result<u32, cg.Fault> {
-    let id = img.declare(mem.str_bytes(name));
+    return import_sym(img, mem.str_bytes(name));
+}
+
+fn import_sym(img: &mut image.Image, name: &[u8]) -> Result<u32, cg.Fault> {
+    let id = img.declare(name);
     if img.kind(id as usize) != image.S_IMPORT {
         let r = img.define_import(id);
         defined(img, r, id)?;
@@ -232,6 +247,57 @@ pub fn tail_stub(img: &mut image.Image, name: &str, target: u32, zext_edi: bool)
     let mut a = asm.Asm.new();
     if zext_edi { a.mov_rr(asm.Size.D, asm.RDI, asm.RDI); }
     a.jmp_sym(target);
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(name), &code);
+}
+
+pub const WINDOWS_START: &str = "stave_start";
+const WIN_KEPT_X: u8 = 6;
+const WIN_KEPT_XS: u8 = 10;
+const WIN_RDI_AT: i32 = 160;
+const WIN_RSI_AT: i32 = 168;
+const WIN_SAVES: i64 = 176;
+
+pub fn windows_start(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    a.push(asm.RBP);
+    a.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+    a.call_sym(target);
+    a.ud2();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(WINDOWS_START), &code);
+}
+
+pub fn windows_fault_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    let both = a.new_label();
+    a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RDX, asm.RDX);
+    cg.ck(a.jmp(both))?;
+    a.mov_rr(asm.Size.Q, asm.RDX, asm.R8);
+    cg.ck(a.bind(both))?;
+    return callback(img, a, SIGNAL, target);
+}
+
+pub fn windows_thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    return callback(img, asm.Asm.new(), THREAD, target);
+}
+
+fn callback(img: &mut image.Image, entry: asm.Asm, name: &str, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = entry;
+    a.push(asm.RBP);
+    a.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+    cg.ck(a.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, WIN_SAVES))?;
+    for k in 0..WIN_KEPT_XS { cg.ck(a.sse_store(vex_ops.VStore.Movups, asm.Mem.base(asm.RSP, 16 * (k as i32)), asm.Xmm.of_low(WIN_KEPT_X + k)))?; }
+    cg.ck(a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, WIN_RDI_AT), asm.RDI))?;
+    cg.ck(a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, WIN_RSI_AT), asm.RSI))?;
+    a.mov_rr(asm.Size.Q, asm.RDI, asm.RCX);
+    a.mov_rr(asm.Size.Q, asm.RSI, asm.RDX);
+    a.call_sym(target);
+    for k in 0..WIN_KEPT_XS { cg.ck(a.sse_un(vex_ops.VUn.Movups, asm.Xmm.of_low(WIN_KEPT_X + k), asm.XRm.M(asm.Mem.base(asm.RSP, 16 * (k as i32)))))?; }
+    cg.ck(a.mov_rm(asm.Size.Q, asm.RDI, asm.Mem.base(asm.RSP, WIN_RDI_AT)))?;
+    cg.ck(a.mov_rm(asm.Size.Q, asm.RSI, asm.Mem.base(asm.RSP, WIN_RSI_AT)))?;
+    a.leave();
+    a.ret();
     let code = finish(a)?;
     return func(img, mem.str_bytes(name), &code);
 }

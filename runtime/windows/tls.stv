@@ -1,0 +1,40 @@
+import arch.ctx;
+import runtime.errors;
+import std.atomic;
+
+unsafe("signatures of processthreadsapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn TlsAlloc() -> u32 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn TlsSetValue(slot: u32, value: usize) -> i32 without(alloc, trap, rec, io, lock, block);
+    fn TlsGetValue(slot: u32) -> usize without(alloc, trap, rec, io, lock, block);
+}
+
+const TEB_SLOTS: usize = 0x1480;
+const INLINE: u32 = 64;
+
+pub static AT: atomic.Usize = atomic.Usize.new(0);
+
+fn slot() -> u32 without(trap) {
+    return ((AT.load() -% TEB_SLOTS) / 8) as% u32;
+}
+
+pub fn open() -> bool {
+    let s = TlsAlloc();
+    if s >= INLINE { return false; }
+    AT.store(TEB_SLOTS +% (s as usize) *% 8);
+    return true;
+}
+
+pub unsafe("p is the block of this thread and outlives it; open came first")
+fn set(p: usize) -> isize {
+    if unsafe("the slot came from TlsAlloc and is never freed; the value is a number to the system") TlsSetValue(slot(), p) == 0 { return errors.failed(); }
+    unsafe("the slot of this thread holds p now, its block (this fn's obligation)") { ctx.keep(p); }
+    return 0;
+}
+
+pub fn get() -> usize without(trap) {
+    if AT.load() == 0 { return 0; }
+    let e = errors.last();
+    let p = unsafe("the slot came from TlsAlloc and is never freed; a thread that never set it reads 0") TlsGetValue(slot());
+    errors.restore(e);
+    return p;
+}

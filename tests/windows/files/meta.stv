@@ -1,0 +1,114 @@
+import std.io;
+import std.string;
+import std.vec;
+
+unsafe("signatures of fileapi.h, winbase.h, sysinfoapi.h and handleapi.h; a FILETIME is an i64 aligned to 8") extern "C" {
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap);
+    fn CreateFileW(name: *const u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize without(alloc, trap);
+    fn CreateHardLinkW(name: *const u16, old: *const u16, security: usize) -> i32 without(alloc, trap);
+    fn GetSystemTimeAsFileTime(now: *mut i64) without(alloc, trap);
+    fn SetEndOfFile(file: usize) -> i32 without(alloc, trap);
+    fn SetFilePointerEx(file: usize, by: i64, at: *mut i64, origin: u32) -> i32 without(alloc, trap);
+    fn SetFileTime(file: usize, made: *const i64, read: *const i64, written: *const i64) -> i32 without(alloc, trap);
+}
+
+const S: u64 = 1_000_000_000;
+const EPOCH: i64 = 116_444_736_000_000_000;
+
+fn wide(s: &str) -> vec.Vec<u16> {
+    let mut v = vec.Vec::<u16>.new();
+    let t = string.String.from_str(s);
+    let b = t.as_bytes();
+    for i in 0..b.len() { v.push(b[i] as u16); }
+    v.push(0);
+    return v;
+}
+
+fn open(name: &str) -> usize {
+    let w = wide(name);
+    return unsafe("w ends in 0; an old file, open for writing") CreateFileW(&w[0] as *const u16, 0xC000_0000, 7, 0, 3, 128, 0);
+}
+
+fn stamp(name: &str, ticks: i64) -> bool {
+    let h = open(name);
+    let none = 0usize as *const i64;
+    let r = unsafe("h is open and closed once; ticks is a local") SetFileTime(h, none, none, &ticks as *const i64);
+    let _ = unsafe("h is open and closed once") CloseHandle(h);
+    return r != 0;
+}
+
+fn meta(path: &str) -> io.Meta {
+    return io.metadata(path).expect(path);
+}
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn main() -> i32 {
+    let mut big = vec.Vec::<u8>.new();
+    for i in 0u32..3_000_000 { big.push((i *% 2_654_435_761 >> 24) as% u8); }
+    io.write_file("big", big.as_slice()).unwrap();
+    if !io.read_file("big").unwrap().as_slice().eq(big.as_slice()) { return bad("bytes read back"); }
+    let m = meta("big");
+    if m.size != 3_000_000 || !m.kind.is_file() || m.nlink != 1 || m.ino == 0 { return bad("meta of a file"); }
+    let mut now: i64 = 0;
+    unsafe("the call writes one FILETIME into a local") { GetSystemTimeAsFileTime(&mut now as *mut i64); }
+    let wall = ((now - EPOCH) as% u64) * 100;
+    if m.mtime_ns > wall + 600 * S || m.mtime_ns + 600 * S < wall { return bad("time of a new file"); }
+
+    let (old, new) = (wide("big"), wide("hard"));
+    if unsafe("both end in 0") CreateHardLinkW(&new[0] as *const u16, &old[0] as *const u16, 0) == 0 { return bad("a second name"); }
+    let h = meta("hard");
+    if h.ino != m.ino || h.dev != m.dev || h.nlink != 2 { return bad("meta of a second name"); }
+    io.remove_file("hard").unwrap();
+    if meta("big").nlink != 1 { return bad("names after a removal"); }
+
+    if !stamp("big", EPOCH + 10_000_002_500_000) || meta("big").mtime_ns != 1_000_000 * S + 250_000_000 { return bad("time of 1970"); }
+    if !stamp("big", EPOCH + 50_000_000_000_000_001) || meta("big").mtime_ns != 5_000_000_000 * S + 100 { return bad("time of 2128"); }
+    if !stamp("big", EPOCH - 50_000_000) || meta("big").mtime_ns != 0 { return bad("time before 1970"); }
+    io.touch("big").unwrap();
+    let t = meta("big").mtime_ns;
+    if t > wall + 600 * S || t + 600 * S < wall { return bad("touch"); }
+
+    let f = open("big");
+    let ignored = 0usize as *mut i64;
+    let there = unsafe("f is open until it is closed below") SetFilePointerEx(f, 5_368_709_121, ignored, 0) != 0;
+    let long = there && unsafe("f is open until it is closed below") SetEndOfFile(f) != 0;
+    let _ = unsafe("f is open and closed once") CloseHandle(f);
+    if !long || meta("big").size != 5_368_709_121 { return bad("size above 4 GiB"); }
+    io.write_file("big", b"short").unwrap();
+    if meta("big").size != 5 { return bad("a file written again"); }
+    io.remove_file("big").unwrap();
+
+    io.write_file("a", b"old").unwrap();
+    io.write_file_atomic("a", b"newer", 420).unwrap();
+    if !io.read_file("a").unwrap().as_slice().eq(b"newer") { return bad("atomic write"); }
+    io.write_file_atomic_synced("./a", b"synced", 420).unwrap();
+    if !io.read_file("a").unwrap().as_slice().eq(b"synced") { return bad("synced write"); }
+    let tmp = io.write_temp("a", b"tmp", 420).unwrap();
+    if meta(&tmp).size != 3 || meta("a").size != 6 { return bad("temporary file"); }
+    io.rename(&tmp, "a").unwrap();
+    if meta("a").size != 3 || io.kind(&tmp).is_ok() { return bad("rename over a file"); }
+    let r = io.read_file_nofollow("a").unwrap();
+    if r.bytes.len() != 3 || r.meta.ino != meta("a").ino || r.meta.size != 3 { return bad("read with meta"); }
+    io.write_file("b", b"").unwrap();
+    if meta("b").ino == meta("a").ino || meta("b").size != 0 { return bad("two files"); }
+
+    if meta("a").perm & 128 == 0 { return bad("a file that can be written"); }
+    io.write_file_mode("only", b"read", 292).unwrap();
+    if meta("only").perm & 128 != 0 || meta("only").size != 4 { return bad("a file for reading only"); }
+    if io.write_file("only", b"no").is_ok() || io.read_file("only").unwrap().len() != 4 { return bad("writing a file for reading only"); }
+    io.remove_file("only").unwrap();
+    if io.kind("only").is_ok() { return bad("removing a file for reading only"); }
+
+    io.create_dir_all("d").unwrap();
+    if !meta("d").kind.is_dir() || !meta(".").kind.is_dir() || !meta("C:/").kind.is_dir() { return bad("meta of a folder"); }
+    for _ in 0u32..5000 {
+        if meta("a").size != 3 { return bad("one of many"); }
+        if io.metadata("none").is_ok() { return bad("none of many"); }
+    }
+    io.print("meta right\n");
+    return 0;
+}

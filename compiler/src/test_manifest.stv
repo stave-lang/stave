@@ -170,6 +170,9 @@ test fn rows_of_the_manifest() {
     expect("[target.x86_64-linux.link]\na = \"foo.lib\"\nb = \"foo.obj\"\nc = \"a\\nb\"\n", "link-library|\"foo.lib\"||31-40\nlink-library|\"foo.obj\"||45-54\nlink-library|\"a\\nb\"||59-65\n");
     expect("[target.x86_64-linux.link]\nz = [\"libz.so.1\"]\n", "wrong-type|z|string|31-44\n");
     expect("[target.x86_64-linux.link]\ndb.sqlite = \"libsqlite3.so.0\"\n", "link-path|db||27-29\n");
+    expect("[target.x86_64-windows.link]\na = \"Zlib1.dll\"\nb = \"winspool.drv\"\n", "");
+    expect("[target.aarch64-windows.link]\na = \"\"\nb = \"zlib1\"\nc = \"z.lib\"\nd = \"Z.LIB\"\n", "link-dll|\"\"||34-36\nlink-dll|\"zlib1\"||41-48\nlink-dll|\"z.lib\"||53-60\nlink-dll|\"Z.LIB\"||65-72\n");
+    expect("[target.x86_64-windows.link]\na = \"a/z.dll\"\nb = \"a\\\\z.dll\"\nc = \"c:z.dll\"\n", "link-dll|\"a/z.dll\"||33-42\nlink-dll|\"a\\\\z.dll\"||47-57\nlink-dll|\"c:z.dll\"||62-71\n");
     expect("[target.x86_64-linux]\nlink = 1\n", "wrong-type|link|table|29-30\n");
     expect("[target.gpu-sm86.link]\nz = \"libz.so.1\"\n", "link-target|gpu-sm86||17-21\n");
     expect("[target.wasm32]\nlink = 1\n", "link-target|wasm32||16-20\n");
@@ -302,7 +305,7 @@ test fn every_case_builds_from_its_template() {
 }
 
 test fn every_link_case_builds_from_its_template() {
-    for c in manifest_check.C_LINK_TARGET..manifest_check.C_LINK_MODULE + 1 {
+    for c in manifest_check.C_LINK_TARGET..manifest_check.C_LINK_DLL + 1 {
         let (ok, out) = render_row(c, "k", "");
         debug.assert(ok && test_kit.has(out.as_slice(), "stave.toml:1:3: error[E1002]"), "the row is built from the registry");
     }
@@ -321,6 +324,14 @@ fn links_for(m: &manifest.Manifest, name: &str, alias: &str) -> string.String {
         out.push_str(" ");
     }
     return out;
+}
+
+test fn a_dll_is_named_in_small_letters() {
+    let m = manifest.parse(mem.str_bytes("[target.x86_64-windows.link]\nz = \"Zlib1.DLL\"\nbad = \"zlib1\"\n[target.x86_64-linux.link]\nz = \"libZ.so\"\n"));
+    debug.assert(m.links.len() == 2, "the valid entries");
+    debug.assert(text.eq_str(links_for(&m, "x86_64-windows", "x86_64-windows").as_bytes(), "z=zlib1.dll "), "Windows compares names without case");
+    debug.assert(text.eq_str(links_for(&m, "x86_64-linux", "x86_64-linux").as_bytes(), "z=libZ.so "), "Linux names stay as written");
+    debug.assert(text.eq_str(mem.str_bytes(manifest.system_library(mem.str_bytes("aarch64-windows"))), "kernel32.dll"), "the default library");
 }
 
 test fn a_level_overrides_the_libraries_of_its_arch() {

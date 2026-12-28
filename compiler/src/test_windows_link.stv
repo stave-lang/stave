@@ -1,0 +1,102 @@
+import test_w13_diag;
+import text;
+import windows_link;
+import ir.bytes;
+import ir.load;
+import ir.model;
+import ir.read;
+import obj.coff;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn module_of(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the IR fixture loads");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+test fn the_imports_are_the_called_functions_once_in_order() {
+    let m = module_of(&[
+        "stave.ir 4 \"aarch64-windows\" debug checked",
+        "type t0 int s 32",
+        "main @5",
+        "fn @0 c.write(t0) -> t0 symbol \"WriteFile\" library \"kernel32.dll\"",
+        "fn @1 c.wait(t0) symbol \"WaitOnAddress\" library \"api-ms-win-core-synch-l1-2-0.dll\"",
+        "fn @2 c.close(t0) -> t0 symbol \"CloseHandle\" library \"kernel32.dll\"",
+        "fn @3 d.write(t0) -> t0 symbol \"WriteFile\" library \"kernel32.dll\"",
+        "fn @4 c.never(t0) symbol \"Sleep\" library \"kernel32.dll\"",
+        "fn @5 a.main() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @0 1",
+        "  %1 = call t0 @3 %0",
+        "  %2 = call t0 @2 %1",
+        "  call () @1 %2",
+        "  ret %2",
+        "}",
+    ]);
+    let xs = windows_link.imports(&m);
+    let mut got = string.String.new();
+    for i in 0..xs.len() {
+        got.push_str(xs.get_ref(i).lib.as_str());
+        got.push_str(":");
+        got.push_str(xs.get_ref(i).sym.as_str());
+        got.push_str(" ");
+    }
+    debug.assert(text.eq_str(got.as_bytes(), "api-ms-win-core-synch-l1-2-0.dll:WaitOnAddress kernel32.dll:CloseHandle kernel32.dll:WriteFile "), got.as_str());
+}
+
+test fn an_import_object_names_the_function_and_the_dll() {
+    let x = windows_link.Import.{ lib: string.String.from_str("user32.dll"), sym: string.String.from_str("GetDC") };
+    let b = windows_link.import_object(coff.MACHINE_ARM64, &x);
+    let head = [0u8, 0, 0xff, 0xff, 0, 0, 0x64, 0xaa, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 4, 0];
+    debug.assert(b.as_slice()[0..20].eq(&head), "signature, machine, size of the data, import by name");
+    debug.assert(b.as_slice()[20..b.len()].eq(mem.str_bytes("GetDC\0user32.dll\0")), "the two names, each with its 0");
+    let y = windows_link.import_object(coff.MACHINE_AMD64, &x);
+    debug.assert(y.as_slice()[6] == 0x64 && y.as_slice()[7] == 0x86, "the machine of x86-64");
+}
+
+test fn an_import_library_has_both_names_of_each_function() {
+    let mut xs = vec.Vec::<windows_link.Import>.new();
+    xs.push(windows_link.Import.{ lib: string.String.from_str("kernel32.dll"), sym: string.String.from_str("CloseHandle") });
+    xs.push(windows_link.Import.{ lib: string.String.from_str("user32.dll"), sym: string.String.from_str("GetDC") });
+    let lib = windows_link.import_library(coff.MACHINE_AMD64, xs.as_slice()).unwrap();
+    let b = lib.as_slice();
+    debug.assert(text.starts_with(b, mem.str_bytes("!<arch>\n")), "an archive");
+    debug.assert(test_w13_diag.count(b, "__imp_CloseHandle\0CloseHandle\0__imp_GetDC\0GetDC\0") == 1, "the symbol table");
+    debug.assert(test_w13_diag.count(b, "CloseHandle\0kernel32.dll\0") == 1 && test_w13_diag.count(b, "GetDC\0user32.dll\0") == 1, "one member for each function");
+}
+
+test fn the_stack_of_main_is_a_whole_number_of_mebibytes() {
+    let mib: u64 = 0x10_0000;
+    debug.assert(windows_link.stack_bytes(0) == 9 * mib, "no bound: 8 MiB and the reserve of the system");
+    debug.assert(windows_link.stack_bytes(4096) == mib, "a small bound");
+    debug.assert(windows_link.stack_bytes(mib - windows_link.STACK_EXTRA) == mib, "a bound that fills it");
+    debug.assert(windows_link.stack_bytes(mib - windows_link.STACK_EXTRA + 1) == 2 * mib, "one byte more");
+    debug.assert(windows_link.stack_bytes(24 * mib) == 25 * mib, "`[run] stack`");
+    debug.assert(windows_link.stack_bytes(0xffff_ffff_ffff_ffff) % mib == 0, "no overflow");
+}
+
+test fn the_linker_gets_the_stack_the_entry_and_no_environment() {
+    let a = windows_link.link_args(string.String.from_str("/opt/lld-link"), true, 0x90_0000, "/t/out.obj", "/t/imports.lib", "/t/out.exe");
+    let mut got = string.String.new();
+    for i in 3..a.len() {
+        got.push_str(a.get_ref(i).as_str());
+        got.push_str(" ");
+    }
+    debug.assert(text.eq_str(got.as_bytes(), "/opt/lld-link /nologo /lldignoreenv /machine:arm64 /entry:stave_start /subsystem:console /stack:9437184,9437184 /nodefaultlib /noimplib /dynamicbase /highentropyva /nxcompat /Brepro /out:/t/out.exe /t/out.obj /t/imports.lib "), got.as_str());
+    let x = windows_link.link_args(string.String.from_str("lld-link"), false, 0x10_0000, "o", "l", "e");
+    debug.assert(text.eq_str(x.get_ref(6).as_bytes(), "/machine:x64"), "the machine of x86-64");
+}
+
+test fn no_linker_is_found_where_there_is_none() {
+    debug.assert(windows_link.find_lld_in(Option.Some("/no/such/stave-lld-dir"), Option.Some("/no/such/path")).is_none(), "missing folders");
+    debug.assert(windows_link.find_lld_in(Option.None, Option.None).is_none(), "no variable set");
+}

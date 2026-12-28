@@ -1,0 +1,140 @@
+import runtime.errors;
+import std.atomic;
+
+extern "stave-intrinsic" {
+    fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
+}
+
+unsafe("signatures of memoryapi.h and synchapi.h, Windows SDK 10.0.17763, kernel32.dll; a lock is passed as its address") extern "C" {
+    fn VirtualAlloc(at: usize, len: usize, kind: u32, prot: u32) -> usize without(alloc, trap, rec, lock, block);
+    fn VirtualFree(at: usize, len: usize, kind: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn VirtualProtect(at: usize, len: usize, prot: u32, old: *mut u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn VirtualQuery(at: usize, info: *mut usize, len: usize) -> usize without(alloc, trap, rec, lock, block);
+    fn AcquireSRWLockExclusive(at: usize) without(alloc, trap, rec, io, block);
+    fn ReleaseSRWLockExclusive(at: usize) without(alloc, trap, rec, io, block);
+}
+
+const COMMIT: u32 = 0x1000;
+const RESERVE: u32 = 0x2000;
+const DECOMMIT: u32 = 0x4000;
+const RELEASE: u32 = 0x8000;
+const FREE: u32 = 0x1_0000;
+const READ_WRITE: u32 = 4;
+const PROT: [u32; 4] = [1, 2, 4, 4];
+const PAGE: usize = 4096;
+const INFO: usize = 48;
+const ROOM: usize = 4;
+
+static PARTS: atomic.Usize = atomic.Usize.new(0);
+
+struct Run {
+    region: usize,
+    end: usize,
+    state: u32,
+}
+
+fn run(at: usize) -> Run {
+    let mut info: [usize; 6] = [0; 6];
+    let n = unsafe("the call writes one MEMORY_BASIC_INFORMATION of 48 bytes into a local") VirtualQuery(at, &mut info as *mut [usize; 6] as *mut usize, INFO);
+    let state = info[4] as% u32;
+    if n != INFO || state == FREE { return Run.{ region: 0, end: 0, state: FREE }; }
+    return Run.{ region: info[1], end: info[0] +% info[3], state: state };
+}
+
+pub fn region(at: usize) -> usize {
+    return run(at).region;
+}
+
+fn whole(len: usize) -> usize {
+    return (len +% PAGE -% 1) & ~(PAGE - 1);
+}
+
+fn fresh(len: usize, kind: u32) -> isize {
+    let p = unsafe("a fresh region at an address of the system's choice touches no memory in use") VirtualAlloc(0, len, kind, READ_WRITE);
+    return if p == 0 then -errors.ENOMEM else p as% isize;
+}
+
+unsafe("at..at+len lies in a region of ours, and nothing uses its reserved pages")
+fn commit(at: usize, len: usize) -> isize {
+    let p = unsafe("the pages are reserved and unused (this fn's obligation); they come up as zero") VirtualAlloc(at, len, COMMIT, READ_WRITE);
+    return if p == 0 then -errors.ENOMEM else 0;
+}
+
+unsafe("at..at+len lies in a region of ours, and nothing uses its pages any more")
+fn decommit(at: usize, len: usize) -> isize {
+    let r = unsafe("the pages are given up (this fn's obligation); their addresses stay reserved") VirtualFree(at, len, DECOMMIT);
+    return if r == 0 then errors.failed() else 0;
+}
+
+unsafe("at is the base of a region that VirtualAlloc made, and nothing uses any page of it any more")
+fn release(at: usize) -> isize {
+    let r = unsafe("the region is given up whole (this fn's obligation)") VirtualFree(at, 0, RELEASE);
+    return if r == 0 then errors.failed() else 0;
+}
+
+pub fn map(len: usize) -> isize {
+    return fresh(len, COMMIT | RESERVE);
+}
+
+fn roomy(len: usize) -> isize {
+    let p = fresh(len *| ROOM, RESERVE);
+    if p < 0 { return map(len); }
+    let r = unsafe("the region is new and nothing else knows it") commit(p as% usize, len);
+    if r == 0 { return p; }
+    let _ = unsafe("the region is new and nothing else knows it") release(p as% usize);
+    return r;
+}
+
+unsafe("at..at+len is a part of a region of ours that nothing uses any more, and this thread holds PARTS")
+fn give_part(at: usize, len: usize) -> isize {
+    let region = run(at).region;
+    let r = unsafe("the pages are given up (this fn's obligation)") decommit(at, len);
+    if r < 0 { return r; }
+    let mut p = region;
+    loop {
+        let here = run(p);
+        if here.region != region { return unsafe("no page of the region is committed, so no part of it is in use, and no other thread gives one up while this one holds PARTS (this fn's obligation)") release(region); }
+        if here.state != RESERVE { return 0; }
+        p = here.end;
+    }
+}
+
+pub unsafe("at..at+len is an owned mapping, or whole pages of one, that nothing uses any more")
+fn unmap(at: usize, len: usize) -> isize {
+    if run(at).region == at && run(at +% whole(len)).region != at { return unsafe("the pages reach from the base of the region to its end and are given up (this fn's obligation)") release(at); }
+    let latch = &PARTS as *const atomic.Usize as usize;
+    unsafe("PARTS is a word that starts as 0, lives as long as the process, and is touched only by this pair of calls") { AcquireSRWLockExclusive(latch); }
+    let r = unsafe("the pages are given up (this fn's obligation), and the lock is held") give_part(at, len);
+    unsafe("this thread took the lock above") { ReleaseSRWLockExclusive(latch); }
+    return r;
+}
+
+pub unsafe("at..at+old is a mapping owned by the caller that nothing else points into")
+fn resize(at: usize, old: usize, new: usize) -> isize {
+    let had = whole(old);
+    let want = whole(new);
+    if want == 0 { return -errors.EINVAL; }
+    if want <= had {
+        let r = if want == had then 0 else unsafe("the caller gives up the pages past the new length (this fn's obligation)") decommit(at +% want, had -% want);
+        return if r < 0 then r else at as% isize;
+    }
+    let next = run(at +% had);
+    if next.state == RESERVE && next.region == run(at).region && next.end -% at >= want {
+        let r = unsafe("the reserved pages behind a mapping, in its own region, belong to its owner (this fn's obligation)") commit(at +% had, want -% had);
+        return if r < 0 then r else at as% isize;
+    }
+    let to = roomy(want);
+    if to < 0 { return to; }
+    unsafe("the new region overlaps no other and both hold had bytes; the caller gives up the old one (this fn's obligation)") {
+        copy_bytes(to as% usize as *mut u8, at as *const u8, had);
+        let _ = unmap(at, had);
+    }
+    return to;
+}
+
+pub unsafe("nothing in use in at..at+len needs an access that prot removes")
+fn protect(at: usize, len: usize, prot: u32) -> isize {
+    let mut old: u32 = 0;
+    let r = unsafe("the pages lose no access that anything needs (this fn's obligation); the old protection goes into a local") VirtualProtect(at, len, PROT[(prot & 3) as usize], &mut old as *mut u32);
+    return if r == 0 then errors.failed() else 0;
+}

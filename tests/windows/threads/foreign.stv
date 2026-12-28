@@ -1,0 +1,22 @@
+import std.io;
+
+unsafe("signatures of libloaderapi.h, processthreadsapi.h, synchapi.h and errhandlingapi.h") extern "C" {
+    fn CreateThread(security: usize, stack: usize, start: usize, arg: usize, flags: u32, id: *mut u32) -> usize without(alloc, trap);
+    fn GetProcAddress(module: usize, name: *const u8) -> usize without(alloc, trap);
+    fn LoadLibraryA(name: *const u8) -> usize without(alloc, trap);
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap);
+    fn WaitForSingleObject(handle: usize, ms: u32) -> u32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let _ = unsafe("the mode is a number: no window for a fault") SetErrorMode(3);
+    let (dll, name) = (b"msvcrt.dll\0", b"strlen\0");
+    let start = unsafe("both names end in 0") GetProcAddress(LoadLibraryA(&dll[0] as *const u8), &name[0] as *const u8);
+    if start == 0 { return 1; }
+    io.print("before\n");
+    let mut id: u32 = 0;
+    let t = unsafe("strlen takes one pointer, as the start of a thread does; address 16 is never mapped: the test wants the fault") CreateThread(0, 0, start, 16, 0, &mut id as *mut u32);
+    if t == 0 { return 2; }
+    let _ = unsafe("t is the thread started above") WaitForSingleObject(t, 0xFFFF_FFFF);
+    return 3;
+}

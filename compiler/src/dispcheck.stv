@@ -345,7 +345,7 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Sr
 
 // Arm checks for target row `target` (`ir.bytes.TARGETS`).
 pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, target: u32, base: u64) {
-    check_in(d, sg, fl, s, target < 3, target, true, base);
+    check_in(d, sg, fl, s, bytes.is_x86_target(target), target, true, base);
 }
 
 fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, target: u32, has_target: bool, base: u64) {

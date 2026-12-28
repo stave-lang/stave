@@ -14,6 +14,10 @@ fn base(m: &model.Module) -> u32 {
     return (m.fns() + m.strs.rows() + m.st_ty.len()) as% u32;
 }
 
+fn imports_at(m: &model.Module) -> u32 {
+    return base(m) + (FIXED as% u32) + (cg.NTAB as% u32) + 1;
+}
+
 // The context of `m` with role symbols. Traps call the module's `runtime.panic.trap` when it
 // has a body, else the fallback (`trap`).
 pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
@@ -59,8 +63,13 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
         cx.ctab[t] = b + (FIXED as% u32) + (t as% u32);
     }
     cx.c_slot_sym = b + (FIXED as% u32) + (cg.NTAB as% u32);
+    cx.find_tls_at(m);
     let mut next_slot: i32 = 0;
     for f in 0..nf {
+        if cx.windows {
+            cx.c_import_sym.push(if link.is_c_import_fn(m, f) then imports_at(m) + (f as% u32) else cg.NONE);
+            continue;
+        }
         if !m.has_body(f) && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 && m.fn_lib.row(f).len() > 0 {
             cx.c_slot_off.push(next_slot);
             next_slot = next_slot + 8;
@@ -139,6 +148,9 @@ pub fn push_role(m: &model.Module, sym: u32, out: &mut vec.Vec<u8>) {
         bytes.push_u32(out, k - (FIXED as% u32));
     } else if (k as usize) == FIXED + cg.NTAB {
         bytes.push_str(out, "c_slots");
+    } else if sym >= imports_at(m) && sym - imports_at(m) < nf && bytes.is_windows_target(m.target) {
+        bytes.push_str(out, "c_import.");
+        bytes.push_u32(out, sym - imports_at(m));
     } else {
         bytes.push_str(out, "?");
         bytes.push_u32(out, sym);

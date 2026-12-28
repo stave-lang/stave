@@ -283,6 +283,10 @@ impl cg.Cg {
                     }
                 }
             }
+            cg.Callee.Import.{ sym: _, variadic } => {
+                is_c_import = true;
+                if variadic { self.floats_in_both(args.n as usize, ca)?; }
+            }
             _ => {
                 if ccall { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX); }
             }
@@ -301,6 +305,7 @@ impl cg.Cg {
             cg.Callee.Sym(s) => { self.a.call_sym(s); }
             cg.Callee.Got(s) => { self.a.call_got(s); }
             cg.Callee.CSlot.{ sym, off, variadic: _ } => { self.a.call_got_off(sym, off as i64); }
+            cg.Callee.Import.{ sym, variadic: _ } => { self.a.call_got(sym); }
             cg.Callee.Val(o) => {
                 self.copy_to_g(o, cg.S0)?;
                 cg.ck(self.a.call_rm(asm.Rm.R(cg.S0)))?;
@@ -402,6 +407,16 @@ impl cg.Cg {
                 return Result.Ok(());
             }
         }
+    }
+
+    fn floats_in_both(&mut self, n: usize, ca: &abi.CallAbi) -> Result<(), cg.Fault> {
+        for k in 0..(if n < abi.WIN_PLACES then n else abi.WIN_PLACES) {
+            match ca.args[k] {
+                abi.Loc.Reg(abi.Piece.X(x)) => { cg.ck(self.a.mov_gx(asm.Size.Q, abi.win_gpr(k), x))?; }
+                _ => {}
+            }
+        }
+        return Result.Ok(());
     }
 
     // The environment word (offset 8) of a fn value into dst.

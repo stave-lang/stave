@@ -1,0 +1,38 @@
+import runtime.errors;
+
+unsafe("signatures of profileapi.h and sysinfoapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn QueryPerformanceCounter(count: *mut i64) -> i32 without(alloc, trap, rec, io, lock, block);
+    fn QueryPerformanceFrequency(freq: *mut i64) -> i32 without(alloc, trap, rec, io, lock, block);
+    fn GetSystemTimePreciseAsFileTime(time: *mut u64) without(alloc, trap, rec, io, lock, block);
+}
+
+const REALTIME: i32 = 0;
+const MONOTONIC: i32 = 1;
+const NS: u64 = 1_000_000_000;
+const TICKS: u64 = 10_000_000;
+const EPOCH_S: u64 = 11_644_473_600;
+
+fn monotonic(ts: &mut [i64; 2]) -> isize {
+    let mut n: i64 = 0;
+    let mut f: i64 = 0;
+    let r = unsafe("each call writes one i64 into a local") QueryPerformanceCounter(&mut n as *mut i64);
+    let q = unsafe("each call writes one i64 into a local") QueryPerformanceFrequency(&mut f as *mut i64);
+    if r == 0 || q == 0 || f <= 0 || n < 0 { return -errors.EIO; }
+    let (count, hz) = (n as% u64, f as% u64);
+    ts[0] = (count / hz) as% i64;
+    ts[1] = ((count % hz) *% NS / hz) as% i64;
+    return 0;
+}
+
+fn wall(ts: &mut [i64; 2]) -> isize {
+    let mut t: u64 = 0;
+    unsafe("the call writes one FILETIME, two u32 words, into a local of 8 bytes") { GetSystemTimePreciseAsFileTime(&mut t as *mut u64); }
+    ts[0] = (t / TICKS) as% i64 -% EPOCH_S as% i64;
+    ts[1] = (t % TICKS *% 100) as% i64;
+    return 0;
+}
+
+pub fn gettime(clock: i32, ts: &mut [i64; 2]) -> isize {
+    if clock == MONOTONIC { return monotonic(ts); }
+    return if clock == REALTIME then wall(ts) else -errors.EINVAL;
+}

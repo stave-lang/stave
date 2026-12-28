@@ -509,6 +509,43 @@ pub fn call_abi_var(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], 
     return Option.Some(CallAbi.{ args: args, ret: rl, stack: total });
 }
 
+pub const WIN_PLACES: usize = 4;
+static WIN_GPRS: [asm.Gpr; 4] = [asm.RCX, asm.RDX, asm.R8, asm.R9];
+
+pub fn win_gpr(k: usize) -> asm.Gpr {
+    return WIN_GPRS[k];
+}
+
+pub fn win_call_abi(args: &[VCls], ret: RetLoc) -> Option<CallAbi> {
+    let mut locs = vec.Vec::<Loc>.with_capacity(args.len());
+    for k in 0..args.len() {
+        let at = Loc.Stack(8 *| (k as| u32));
+        match args[k] {
+            VCls.G.{ bytes: _, signed: _ } => { locs.push(if k < WIN_PLACES then Loc.Reg(Piece.G(WIN_GPRS[k])) else at); }
+            VCls.X(_) => { locs.push(if k < WIN_PLACES then Loc.Reg(Piece.X(asm.Xmm.of_low(k as% u8))) else at); }
+            _ => { return Option.None; }
+        }
+    }
+    let places = if args.len() < WIN_PLACES then WIN_PLACES else args.len();
+    return Option.Some(CallAbi.{ args: locs, ret: ret, stack: ((8 *| (places as| u32)) +| 15) & 0xffff_fff0 });
+}
+
+pub fn win_import_abi(cls: &[Option<VCls>], params: &[u32], extra: &[VCls], ret: u32) -> Option<CallAbi> {
+    let mut args = vec.Vec::<VCls>.with_capacity(params.len() + extra.len());
+    for k in 0..params.len() { args.push(boundary_of(cls, params[k])?); }
+    args.extend_from_slice(extra);
+    let mut rl = RetLoc.None;
+    if ret != model.NONE {
+        match boundary_of(cls, ret)? {
+            VCls.G.{ bytes: _, signed: _ } => { rl = RetLoc.Reg(Piece.G(asm.RAX)); }
+            VCls.X(_) => { rl = RetLoc.Reg(Piece.X(asm.Xmm.of_low(0))); }
+            VCls.M.{ size, al: _ } if size == 0 => {}
+            _ => { return Option.None; }
+        }
+    }
+    return win_call_abi(args.as_slice(), rl);
+}
+
 // The class of type t at a call, if it has one.
 fn boundary_of(cls: &[Option<VCls>], t: u32) -> Option<VCls> {
     if (t as usize) >= cls.len() { return Option.None; }

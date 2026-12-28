@@ -1,0 +1,27 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+fn entries() -> usize {
+    return io.read_dir(env.var("TEMP").unwrap().as_str()).unwrap().len();
+}
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        if env.arg(1).unwrap().as_str().eq("wait") { loop {} }
+        return entries() as% i32;
+    }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    if entries() != 0 { return 1; }
+    let look: [string.String; 1] = [string.String.from_str("look")];
+    let wait: [string.String; 1] = [string.String.from_str("wait")];
+    let there = process.run_image("temp", image.as_slice(), &look, "", true, 0).unwrap().exit;
+    let after = entries();
+    let late = process.run_image("temp", image.as_slice(), &wait, "", true, 300).unwrap().timed_out;
+    let end = entries();
+    let bad = process.run_image("temp", b"no program", &look, "", true, 0).is_err();
+    let last = entries();
+    io.print(f"while it runs {there}, after it {after}, late {late} {end}, refused {bad} {last}\n");
+    return 0;
+}

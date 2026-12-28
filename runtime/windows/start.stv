@@ -1,0 +1,160 @@
+import arch.ctx;
+import std.bytes;
+import std.tables;
+import runtime.errors;
+import runtime.fault;
+import runtime.os;
+import runtime.panic;
+import runtime.paths;
+import runtime.proc;
+import runtime.state;
+import runtime.tls;
+
+extern "stave-intrinsic" {
+    fn main_addr() -> usize;
+    fn call_on_stack(f: usize, arg: usize, top: usize) -> usize;
+    fn cpu_init();
+    fn signal_handler_addr() -> usize;
+}
+
+const PAGE: usize = 4096;
+const SEARCH: i32 = 0;
+const GO_ON: i32 = -1;
+const NEXT_FRAME: i32 = 1;
+const WHERE: &str = "runtime.start.windows_entry";
+
+pub unsafe("sp is unused: the system enters through windows_entry")
+fn entry(_sp: *const usize) -> never {
+    unsafe("called at most once, by the start stub") { windows_entry(); }
+}
+
+fn failed(what: &str, r: isize) -> never {
+    panic.start_failed(WHERE, 0, panic.errno_kind(r), what, r);
+}
+
+pub unsafe("called once by the stub stave_start, the entry point of the image, on the first thread")
+fn windows_entry() -> never {
+    let st = &state.STATE;
+    let mb = unsafe("entry runs once on startup before any other thread of this program exists") st.main.own();
+    let at = mb as *const state.Block as usize;
+    mb.settle();
+    mb.thread_id.set(0);
+    mb.trail.renew(state.NO_SITE);
+    mb.use_tls_cache.set(1);
+    if !tls.open() { failed("no thread slot below 64 is free", -os.ENOMEM); }
+    let r = unsafe("mb is main's block and lives for the process lifetime") os.set_thread_pointer(at);
+    if r < 0 { failed("cannot set the thread slot", r); }
+    if state.block() as usize != at { failed("the thread slot is not where this program reads it", -os.EINVAL); }
+    st.tls_ready.store(1);
+    errors.no_boxes();
+    let (lo, hi) = fault.limits();
+    fault.MAIN.store(hi -% lo);
+    let g = fault.widen();
+    if g < 0 { failed("cannot widen the guard of main's stack", g); }
+    st.guard_lo.store(lo);
+    st.guard_hi.store(lo +% fault.GUARD);
+    let i = unsafe("intrinsic: address of the compiler-emitted __stave_signal stub") fault.install(signal_handler_addr());
+    if i < 0 { failed("cannot install the exception handler", i); }
+    unsafe("intrinsic: address of the compiler-emitted __stave_signal stub; this is the first thread, before main") { fault.route(signal_handler_addr()); }
+    match paths.boot() {
+        Result.Ok(b) => {
+            unsafe("entry: boot laid out argv and envp for the process lifetime") { st.boot.keep(b.argc, b.argv, b.envp, PAGE); }
+        }
+        Result.Err(e) => { failed("cannot read the command line and the environment", e); }
+    }
+    unsafe("once, before main and before any other thread exists") {
+        cpu_init();
+    }
+    let anchor: u64 = 0;
+    let top = ((&anchor as *const u64 as usize) -% PAGE) & ~15usize;
+    let f = unsafe("intrinsic: address of the compiler-emitted __stave_main stub") main_addr();
+    let code = unsafe("top is 16-byte aligned and a page below a local of this frame, which is smaller than a page, on the committed stack of this thread; f is the __stave_main stub") call_on_stack(f, 0, top);
+    os.exit_group(code as% i32);
+}
+
+fn reporting() -> bool {
+    match state.tls() {
+        Option.Some(b) => { return b.in_signal.get() != 0 || state.STATE.panicking.load() == b.thread_id.get() +% 1; }
+        Option.None => { return false; }
+    }
+}
+
+fn starts(name: &[u8], with: &str) -> bool {
+    return name.starts_with(bytes.of_str(with));
+}
+
+fn about_to_report(pc: usize) -> bool {
+    if pc >= (&state.STATE as *const state.State as usize) { return false; }
+    let name = bytes.of_str(tables.func(panic.site_for_pc(pc)));
+    if starts(name, "runtime.panic.trap") || starts(name, "runtime.panic.abort") || starts(name, "runtime.panic.on_signal") { return true; }
+    if starts(name, "runtime.panic.begin") || starts(name, "runtime.panic.claim") || starts(name, "runtime.start.windows_fault") { return true; }
+    return starts(name, "runtime.panic.requires_failed") || starts(name, "runtime.panic.ensures_failed");
+}
+
+pub unsafe("context is 0 and info is the address of the EXCEPTION_POINTERS that the system passed to the stub __stave_signal; or the system called the second entry of the stub for a frame of this image, and they are the addresses of the EXCEPTION_RECORD and of the CONTEXT")
+fn windows_fault(info: usize, context: usize) -> i32 {
+    let framed = context != 0;
+    let pass = if framed then NEXT_FRAME else SEARCH;
+    let at = tls.get();
+    if at == 0 { return pass; }
+    unsafe("at is the block of this thread, which set kept; the stub gives x28 back") { ctx.keep(at); }
+    let pair: [usize; 2] = [info, context];
+    let two = if framed then &pair as *const [usize; 2] as usize else info;
+    let Option.Some(f) = unsafe("signal: two names the record and the context of the system (this fn's obligation)") fault.decode(two) else { return pass; };
+    if !framed && f.deep && (reporting() || about_to_report(unsafe("signal: f.ctx is the CONTEXT of the running handler") fault.pc(f.ctx))) { return GO_ON; }
+    if !framed && !f.deep && unsafe("signal: f.ctx is the CONTEXT of the running handler") fault.elsewhere(f.ctx) { return SEARCH; }
+    if f.si[1] == 0 { proc.end_by(f.sig as% i32); }
+    unsafe("signal: f.si has the three words that on_signal reads, in Linux's layout, and f.ctx is the CONTEXT that signal_pc reads") { panic.on_signal(f.sig, &f.si as *const [u64; 3] as usize, f.ctx); }
+}
+
+pub fn argc() -> usize {
+    return state.STATE.boot.argc();
+}
+
+pub fn arg(i: usize) -> usize {
+    return state.STATE.boot.arg(i);
+}
+
+pub fn env_at(i: usize) -> usize {
+    let mut es = state.STATE.boot.envs();
+    let mut k: usize = 0;
+    loop {
+        let e = es.next();
+        if e == 0 || k == i { return e; }
+        k = k + 1;
+    }
+}
+
+pub fn hwcap() -> (u64, u64) {
+    return (0, 0);
+}
+
+pub fn arg_c(i: usize) -> Option<bytes.Cs> {
+    let p = arg(i);
+    if p == 0 { return Option.None; }
+    return Option.Some(unsafe("entry: p is argument i, a string laid out by boot") bytes.known(p));
+}
+
+pub struct Env {
+    es: state.Envs,
+}
+
+pub fn envs() -> Env {
+    return Env.{ es: state.STATE.boot.envs() };
+}
+
+impl Env {
+    pub fn next(&mut self) -> Option<bytes.Cs> {
+        let p = self.es.next();
+        if p == 0 { return Option.None; }
+        return Option.Some(unsafe("entry: p is an entry of envp, a string laid out by boot") bytes.known(p));
+    }
+}
+
+pub fn env_c(i: usize) -> Option<bytes.Cs> {
+    let mut es = envs();
+    for _ in 0..i {
+        if es.es.next() == 0 { return Option.None; }
+    }
+    return es.next();
+}

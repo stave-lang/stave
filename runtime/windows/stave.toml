@@ -1,0 +1,20 @@
+name = "runtime"
+kind = "lib"
+
+[dependencies]
+std = { path = "../../std" }
+own = { path = "../own" }
+
+[target.x86_64-windows.dependencies]
+arch = { path = "x86_64" }
+oscall = { path = "x86_64" }
+
+[target.aarch64-windows.dependencies]
+arch = { path = "aarch64" }
+oscall = { path = "aarch64" }
+
+[target.x86_64-windows.link]
+wait = "api-ms-win-core-synch-l1-2-0.dll"
+
+[target.aarch64-windows.link]
+wait = "api-ms-win-core-synch-l1-2-0.dll"

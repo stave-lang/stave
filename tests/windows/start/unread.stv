@@ -1,0 +1,23 @@
+import std.debug;
+import std.io;
+
+unsafe("signatures of namedpipeapi.h, handleapi.h and processenv.h") extern "C" {
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap);
+    fn CreatePipe(reader: *mut usize, writer: *mut usize, security: usize, size: u32) -> i32 without(alloc, trap);
+    fn SetStdHandle(which: u32, handle: usize) -> i32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let mut reader: usize = 0;
+    let mut writer: usize = 0;
+    if unsafe("the call writes two handles into locals") CreatePipe(&mut reader as *mut usize, &mut writer as *mut usize, 0, 0) == 0 { return 1; }
+    if unsafe("the read end is closed once and not used after") CloseHandle(reader) == 0 { return 2; }
+    if unsafe("writer is an open handle that stays open") SetStdHandle(0xFFFF_FFF5, writer) == 0 { return 3; }
+    if unsafe("writer is an open handle that stays open") SetStdHandle(0xFFFF_FFF4, writer) == 0 { return 4; }
+    match io.write_all(1, b"x") {
+        Result.Err(io.Error.Os(e)) => { if e != 32 { return 5; } }
+        _ => { return 6; }
+    }
+    debug.assert(reader == 0, "nobody reads this");
+    return 7;
+}

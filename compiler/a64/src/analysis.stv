@@ -971,6 +971,7 @@ impl Analysis {
                             } else {
                                 n = abi.classify_param_ids(tys, fixed, false, &mut self.args);
                             }
+                            if (m.fn_flags.as_slice()[g] & model.F_VARIADIC) != 0 && profile.is_windows(m.target) { n = max_u32(n, abi.windows_var_stack(on - 1)); }
                             out = max_u32(out, n);
                         }
                     }
@@ -1886,7 +1887,7 @@ impl Analysis {
         if f >= m.fns() || !m.has_body(f) {
             return Result.Err(fault_at(profile.FK_MALFORMED, f, "function has no body"));
         }
-        self.darwin = profile.is_darwin(m.target);
+        self.darwin = profile.block_in_x28(m.target);
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb0 = m.fn_blk_n.as_slice()[f] as usize;
         if nb0 == 0 {

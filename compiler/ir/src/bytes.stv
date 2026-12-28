@@ -4,8 +4,8 @@ import std.idx;
 import std.mem;
 import std.vec;
 
-pub const TARGETS: &str = "x86_64-linux-v2 x86_64-linux-v3 x86_64-linux-v4 aarch64-linux aarch64-linux+sve aarch64-linux+sve2 gpu-sm86 wasm32 wasm32+simd128 aarch64-none aarch64-macos";
-pub const N_TARGETS: u32 = 11;
+pub const TARGETS: &str = "x86_64-linux-v2 x86_64-linux-v3 x86_64-linux-v4 aarch64-linux aarch64-linux+sve aarch64-linux+sve2 gpu-sm86 wasm32 wasm32+simd128 aarch64-none aarch64-macos x86_64-windows aarch64-windows";
+pub const N_TARGETS: u32 = 13;
 
 pub fn is_wasm_target(t: u32) -> bool {
     return t == 7 || t == 8;
@@ -21,6 +21,14 @@ pub fn is_none_target(t: u32) -> bool {
 
 pub fn is_macos_target(t: u32) -> bool {
     return t == 10;
+}
+
+pub fn is_windows_target(t: u32) -> bool {
+    return t == 11 || t == 12;
+}
+
+pub fn is_x86_target(t: u32) -> bool {
+    return t <= 2 || t == 11;
 }
 
 const NONE: u32 = idx.NONE;

@@ -25,6 +25,7 @@ import sigs;
 import tc_facts;
 import tc_rows;
 import tc_traits;
+import ir.bytes;
 import ir.types;
 import prims.col;
 import prims.search;
@@ -960,7 +961,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
 
 // Builds the rank-oriented call graph for target row `target` (`ir.bytes.TARGETS`).
 pub fn build_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, target: u32) -> cg_meta_st.RankGraph {
-    return build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target < 3, target, true);
+    return build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, bytes.is_x86_target(target), target, true);
 }
 
 fn build_mode(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool, target: u32, has_target: bool) -> cg_meta_st.RankGraph {

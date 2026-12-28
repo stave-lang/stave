@@ -34,6 +34,7 @@ import tc_facts;
 import tc_rows;
 import tc_traits;
 import typeck;
+import ir.bytes;
 import ir.types;
 import prims.col;
 import prims.sort;
@@ -974,7 +975,7 @@ pub fn build_diag(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &le
 }
 
 pub fn build_run_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet, judge: Option<mir_run.Judge>) -> mir_run.Out {
-    return build_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target < 3, target, true, set, judge);
+    return build_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, bytes.is_x86_target(target), target, true, set, judge);
 }
 
 fn lower_decl(b: &mut Builder, x: &In, m: &mut mir.Mir, d: usize) {

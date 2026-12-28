@@ -402,7 +402,8 @@ that would run.
   [cli.md](cli.md)): shared libraries only, no structs by value, no C callbacks yet, and
   `kind = "lib"` packages may not reach imports. `aarch64-macos` links through `.tbd` stubs and
   `ld64.lld`; an `extern "C"` export there may not have the name of a libSystem function that the
-  runtime imports (E0812 `runtime`). Windows C calls are not built yet.
+  runtime imports (E0812 `runtime`). The Windows targets link through import libraries that the compiler writes and
+  `lld-link`; the same rule holds there for the functions of `kernel32.dll` that the runtime calls.
   A module with a `[target.<T>.link]` entry for one Linux target silently defaults to `libc.so.6`
   on the other until startup reports any missing function. On `wasm32` an import is a function the
   host supplies (module `env`). On `aarch64-none` a program that calls an import cannot be built; a
@@ -436,6 +437,51 @@ that would run.
     imports of the runtime count as the program's own.
   - Signals sent by another process while a thread starts or ends, or many of them while standard
     error is full, can end the program without a report; the status is that of the signal.
+- `x86_64-windows` and `aarch64-windows` need Windows 10 version 1809, Windows Server 2019, or Windows 11 (ARM64: Windows 11).
+  Only build 26100 was used for tests on x86-64.
+  Sockets, `kind = "lib"`, GPU kernels, programs without a console, 32-bit Windows, and the compiler itself are not built for them;
+  `gpu.probe()` returns `NoDriver`. Where they differ from Linux:
+  - C `long` and `unsigned long` have 32 bits: declare them `i32` and `u32` (`DWORD` is `u32`, `BOOL` is `i32`), also where a header
+    for Linux needs `i64`. The compiler cannot see the difference. `size_t` and pointers have 64 bits.
+  - A program that names a DLL or a function that the system does not have is built, and does not start: it writes nothing and ends
+    with status 0xC0000135 (no such DLL) or 0xC0000139 (no such function). On a desktop the system may first show a box that
+    somebody must close.
+  - The start of a program adds `SEM_FAILCRITICALERRORS` to the error mode of the process, so that the system answers with an error
+    instead of a box. The children of the program get this mode too.
+  - A fault in C code or in a function of the system goes to the handlers there first (`__try`), and ends the
+    program as a fault in Stave code does if none of them takes it. A stack overflow there is always reported at once. A vectored
+    handler that a DLL has added behind the one of the runtime is not asked about a fault in Stave code. A fault in foreign code
+    that moves the stack pointer (on ARM64: or overwrites the link register) and has no unwind table may end the program with the
+    system's status and without a report.
+  - On ARM64 the report of a misaligned atomic access says `address unknown`: the system names no address for it.
+  - The image has no debug information (PDB) and no unwind tables: a debugger shows no names and may not see the callers of a fn,
+    and an exception that C or C++ code throws through a Stave frame ends the program.
+  - The whole stack of `main` and of each thread is committed at the start, 9 MiB with the default `[run] stack`. That counts
+    against memory plus page file of the machine, also where the pages are never touched; a program whose `[run] stack` does not
+    fit there does not start.
+  - The runtime ends a program through `kernel32.dll`, whose stack need is not known, so `main` gets `[run] stack` nearly always.
+  - `without(unsafe)` refuses a fn that prints, opens files, or reads the clock (E1401), as on macOS.
+  - The status that `main` returns is not cut to 8 bits: 300 stays 300. A program that a fault ends has the status that a shell shows
+    on Linux, 128 plus the signal number.
+  - A fault less than about 4 KiB above the guard of a stack is reported as StackOverflow with status 101, not as SIGSEGV with 139.
+  - The end of a program runs no code of a DLL: text that a C library still holds in a buffer is lost.
+  - `thread.workers()` is the number of processors; a processor mask of the process does not lower it.
+  - `/` and `\` both separate the parts of a path that a file call takes, but `std.path` knows only `/`: `C:\x` is not absolute there.
+    `write_file_atomic` and `write_temp` answer `Error.Os(22)` for a last part with a `:`, such as `a:b` or `C:name`.
+  - A `:` in the last part of a path names a stream of the file, as the system reads it: `write_file("a:b", ..)` makes a file `a`
+    that looks empty, and `read_dir` lists only `a`.
+  - A name that ends in a dot or a space is listed and can be opened only with `//?/` in front; `CON`, `NUL`, and the like are devices.
+  - A file used as a folder answers `NotFound`, and so does a name of more than 255 characters; a folder renamed into itself
+    answers `PermissionDenied`.
+  - Of the permissions only "read-only" is kept: a file shows 0644 or 0444, a folder 0755, the owner is 0. A link has size 0.
+  - `std.env.var` takes `a` and `A` for one letter, as the system does, but only for ASCII letters.
+  - `std.process.run_image` writes the image to `image.exe` in a new folder `stave-<32 hex digits>` in the temp folder of the system and
+    removes both; a parent that is killed or panics meanwhile leaves them. An exit status above 255 is passed on. A handle that a
+    parent opened for overlapped use does not work as standard input, output, or error. A working folder whose full path has more
+    than about 260 characters answers `Error.Os(20)`: the system starts no program there.
+  - `x86_64-windows` reads the TLS slot that holds the thread's block straight from the thread's block of the system. Microsoft shows
+    the field and advises against it. The start checks that it reads back what `TlsSetValue` stored, and ends the program with a
+    report if not.
 - In an x86-64 or AArch64 executable, an `extern "C"` export entered from foreign code runs without
   the runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
   not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its

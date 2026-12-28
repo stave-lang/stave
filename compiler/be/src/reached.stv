@@ -97,7 +97,8 @@ fn library_openers(m: &model.Module, s: &scan.Scan) -> vec.Vec<u32> {
 fn from_roots(m: &model.Module, s: &scan.Scan, w: &mut Walk) {
     let kt = known.Table.new();
     let macos = bytes.is_macos_target(m.target);
-    let linux = !macos && !bytes.is_none_target(m.target);
+    let windows = bytes.is_windows_target(m.target);
+    let linux = !macos && !windows && !bytes.is_none_target(m.target);
     let stubs = ["runtime.panic.trap", "runtime.panic.begin", "runtime.panic.on_signal", "runtime.thread.entry"];
     for k in 0..(if linux then stubs.len() else 2) { w.add(m, link.known_body(m, &kt, stubs[k])); }
     if macos {
@@ -105,8 +106,13 @@ fn from_roots(m: &model.Module, s: &scan.Scan, w: &mut Walk) {
         w.add(m, body_of_path(m, "runtime.start.macos_signal"));
         w.add(m, link.known_body(m, &kt, "runtime.thread.entry"));
     }
+    if windows {
+        w.add(m, body_of_path(m, "runtime.start.windows_entry"));
+        w.add(m, body_of_path(m, "runtime.start.windows_fault"));
+        w.add(m, link.known_body(m, &kt, "runtime.thread.entry"));
+    }
     w.close(m, s);
-    if macos { return; }
+    if macos || windows { return; }
     let callers = if linux then c_callers(m, s) else vec.Vec::<u32>.new();
     if callers.len() == 0 {
         w.add(m, link.known_body(m, &kt, "runtime.start.entry"));

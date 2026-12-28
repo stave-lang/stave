@@ -126,9 +126,8 @@ pub fn emit_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Ve
         bytes.push_str(err, ":1: error: the file has no `main` line: nothing to build\n");
         return 1;
     }
-    // rows 0 .. 2 of `bytes.TARGETS` are x86-64; rows 3 .. 5 are AArch64 (`a64.profile`)
     let is_a64 = a64_profile.is_a64_target(m.target);
-    if m.target > 2 && !is_a64 { return push_not_built(err, mem.str_bytes("a target of another arch")); }
+    if !bytes.is_x86_target(m.target) && !is_a64 { return push_not_built(err, mem.str_bytes("a target of another arch")); }
     if m.level == model.LEVEL_LOWERED { return push_not_built(err, mem.str_bytes("level `lowered` (the removal of proven checks)")); }
     if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return push_not_built(err, mem.str_bytes("a release text before the release passes")); }
     if m.has_stack { return push_not_built(err, mem.str_bytes("a stack section (the stack and reserve tables)")); }
