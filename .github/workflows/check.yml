@@ -310,7 +310,9 @@ jobs:
             "$GITHUB_WORKSPACE/formal/.lake/build/bin/ircode" \
             "$STAVE" \
             "$STAVE_STD_DIR" \
-            "$GITHUB_WORKSPACE/formal/Extracted/StaveStdIr.lean"
+            "$GITHUB_WORKSPACE/formal/StaveExtracted/StaveStdIr.lean"
+      - name: Build a new proof package on top of this one
+        run: sh formal/scripts/fresh/check.sh "$GITHUB_WORKSPACE/formal"
       - name: SrcOps planted selftest
         if: needs.seed.result == 'success'
         run: timeout 60 python3 formal/scripts/srcops/planted.py target/seed-bin/B formal/.lake/build/bin/srcops .

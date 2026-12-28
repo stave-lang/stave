@@ -28,9 +28,9 @@ import IrCode
 import IrGate
 import SrcOps
 import StaveOwn
-import Extracted
-import Specs
-import Proofs
+import StaveExtracted
+import StaveSpecs
+import StaveProofs
 import Core
 import A64
 import A64Leaf
@@ -61,7 +61,7 @@ def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
    `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
-   `Extracted, `Specs, `Proofs]
+   `StaveExtracted, `StaveSpecs, `StaveProofs]
 
 structure Seen where
   names : NameSet := {}

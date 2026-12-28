@@ -1,6 +1,6 @@
 import IrCode.Words
-import Extracted.StaveStdIr
-import Specs.StdBytesSpec
+import StaveExtracted.StaveStdIr
+import StaveSpecs.StdBytesSpec
 
 set_option autoImplicit false
 
