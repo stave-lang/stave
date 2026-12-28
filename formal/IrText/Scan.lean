@@ -384,13 +384,14 @@ def odd (a b : Array Nat) : Nat :=
   | some x, none | none, some x => x
   | none, none => 0
 
-def isCpu (t : String) : Bool :=
-  t.startsWith "x86_64-linux" || t.startsWith "aarch64-linux" || t == "aarch64-none" || t == "wasm32" || t == "wasm32+simd128"
+def isTarget (t : String) : Bool :=
+  t.startsWith "x86_64-linux" || t.startsWith "aarch64-linux" || t == "aarch64-none" || t == "wasm32" || t == "wasm32+simd128" ||
+  t == "gpu-sm86"
 
 def top : P Top := do
   lit "stave.ir 4 "
   let target ← text
-  unless isCpu target do refuse s!"target {target}"
+  unless isTarget target do refuse s!"target {target}"
   lit " "
   let release ← opt "release "
   unless release do lit "debug "

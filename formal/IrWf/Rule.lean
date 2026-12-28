@@ -41,7 +41,7 @@ def arity : Op → Option Nat
   | .setThreadBlock => some 1
   | .select | .set | .copyBytes | .fillBytes | .callOnStack => some 3
   | .get | .store | .storeStream | .addrElem | .sliceMake | .checkBounds | .prefetch _ => some 2
-  | .slot | .cpuInit | .staticAddr _ | .table _ | .threadBlock | .fenceStream | .panic _ => some 0
+  | .slot | .cpuInit | .staticAddr _ | .table _ | .axis _ | .threadBlock | .fenceStream | .panic _ => some 0
   | .make | .enumMake _ | .call _ | .callInd => none
 
 def named : Opnd → Bool | .val _ => true | _ => false
@@ -78,6 +78,7 @@ def value (T : Types) (op : Op) (t : Ty) (tys : List (Option Ty)) (args : List O
   | .call _ | .sys _ | .flt _ | .lane _ => .ok ()
   | .callOnStack => need (word T t) "a status"
   | .table _ => need (word T t || thin T t) "a word"
+  | .axis _ => need (T.key t == .int false .w32) "a u32"
   | .threadBlock => need (word T t || thin T t) "a word"
   | .vecMem o => need o.loads "a vector"
   | .store | .storeStream | .checkBounds | .panic _ | .cpuInit | .setThreadBlock | .copyBytes | .fillBytes | .fenceStream
@@ -173,9 +174,18 @@ def gives (T : Types) (o : Sys) (t : Ty) : Bool :=
   | .lseAddRelU64 | .lseAddAcqrelU64 | .lseClrAcqrelU64 | .lseSetAcqrelU64 | .lseEorAcqrelU64
   | .lseSwpAcqrelU64 | .lseCasRelaxedU64 | .lseCasAcqU64 | .lseCasRelU64 | .lseCasAcqrelU64
   | .specIndexMaskU64 | .mrsSysReg | .daifGet => T.key t == .int false .w64
+  | .ldAcquireSysU64 | .ldAcquireGpuU64 | .ldRelaxedGpuU64 | .atomAddGpuU64 | .atomAddGpuU64Acqrel | .atomOrGpuU64
+  | .atomOrGpuU64Acqrel | .atomAndGpuU64 | .atomAndGpuU64Acqrel | .atomMinGpuU64 | .atomMinGpuU64Acqrel
+  | .atomMaxGpuU64 | .atomMaxGpuU64Acqrel | .atomExchGpuU64 | .atomExchGpuU64Acqrel | .atomCasGpuU64
+  | .atomCasGpuU64Acqrel | .globaltimer | .clock64 => T.key t == .int false .w64
   | .atomicLoadU32 | .atomicXchgU32 | .atomicAddU32 | .atomicCasU32 | .wasmMemoryGrow | .wasmMemorySize
   | .mmioReadU32 | .readOnceU32 | .ldarU32 | .atomicLoadRelaxedU32 | .lseAddRelaxedU32 | .lseSwpAcqrelU32
   | .lseCasAcqrelU32 | .specIndexMaskU32 => T.key t == .int false .w32
+  | .ldAcquireSysU32 | .ldAcquireGpuU32 | .ldRelaxedGpuU32 | .atomAddGpuU32 | .atomAddGpuU32Acqrel | .atomOrGpuU32
+  | .atomOrGpuU32Acqrel | .atomAndGpuU32 | .atomAndGpuU32Acqrel | .atomMinGpuU32 | .atomMinGpuU32Acqrel
+  | .atomMaxGpuU32 | .atomMaxGpuU32Acqrel | .atomExchGpuU32 | .atomExchGpuU32Acqrel | .atomCasGpuU32
+  | .atomCasGpuU32Acqrel | .laneid | .smid | .activemask | .matchAnyU32 | .shflIdxU32 | .voteBallot | .ldSharedU32
+  | .atomAddSharedU32 | .atomExchSharedU32 | .atomCasSharedU32 => T.key t == .int false .w32
   | .wasmUnreachable | .libAbort | .libResume | .mmioWriteU8 | .mmioWriteU16 | .mmioWriteU32
   | .mmioWriteU64 | .writeOnceU8 | .writeOnceU16 | .writeOnceU32 | .writeOnceU64 | .stlrU8 | .stlrU16
   | .stlrU32 | .stlrU64 | .atomicStoreRelaxedU32 | .atomicStoreRelaxedU64 | .compilerFence | .dmbIsh
@@ -185,6 +195,8 @@ def gives (T : Types) (o : Sys) (t : Ty) : Bool :=
   | .tlbiVae1is | .tlbiVale1 | .tlbiVale1is | .tlbiVaae1is | .tlbiAside1 | .tlbiAside1is | .dcCvac
   | .dcCvau | .dcCivac | .dcIvac | .dcZva | .icIvau | .icIallu | .icIalluis | .eretTrap | .svcImm
   | .hvcImm | .smcImm | .brkImm | .wfi | .wfe | .sev | .sevl | .yieldHint => false
+  | .stReleaseSysU32 | .stReleaseSysU64 | .stReleaseGpuU32 | .stReleaseGpuU64 | .stRelaxedGpuU32 | .stRelaxedGpuU64
+  | .fenceScGpu | .fenceScSys | .fenceAcqrelGpu | .nanosleep | .barSync | .barWarpSync | .stSharedU32 | .threadExit => false
   | .cpuid => match T.key t with | .tuple us => us.length == 4 && us.all (T.key · == .int false .w32) | _ => false
   | _ => T.key t == .int false .size
 

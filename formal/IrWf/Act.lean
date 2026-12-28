@@ -178,6 +178,9 @@ theorem act_value (S : Sane B.types r) (G : Given B.types r args tys as) {m : Me
       · exact fun e => by cases e
       · exact fun e => by cases e
   case table k => exact fair_ok (word_or_thin (need_ok.mp h) _)
+  case axis a =>
+    show Fair B.types (some t) (.val (some ((B.types.key t).val (F.axis a).toNat)) m)
+    exact fair_ok (half_ok (eq_of_beq (need_ok.mp h)) _)
   case threadBlock =>
     show Fair B.types (some t) (if B.selfThread = true then loadAt B.types m fill m.thread t else _)
     split

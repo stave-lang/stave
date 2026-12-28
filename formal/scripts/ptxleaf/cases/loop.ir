@@ -1,0 +1,26 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u size
+type t2 ptr mut t0
+type t3 bool
+site 0 "loop.stv" 5 10 main.loop
+site 1 "loop.stv" 6 10 main.loop
+site 2 "loop.stv" 7 12 main.loop
+fn @0 main.loop(t2, t1, t0, t1) {
+b0(%0: t2, %1: t1, %2: t0, %3: t1):
+  br b1(0, 0)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 %3
+  cbr %6 b2() b3()
+b2():
+  check.bounds () %4 %1 !0
+  %7 = addr.elem t2 %0 %4
+  %8 = load t0 %7
+  %9 = mul t0 %8 %2 !1
+  %10 = add t0 %5 %9 !1
+  store () %7 %10
+  %11 = add t1 %4 1 !2
+  br b1(%11, %10)
+b3():
+  ret
+}

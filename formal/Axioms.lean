@@ -42,6 +42,9 @@ import X64
 import X64Leaf
 import X64Leaf.Source
 import X64Leaf.Pick
+import Ptx
+import PtxLeaf
+import PtxThreads
 import Leaf.CloseOutside
 import Leaf.CloseDuoTotal
 import Leaf.CallLeaf
@@ -60,7 +63,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `IrDrop,
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `IrDrop, `Ptx, `PtxLeaf, `PtxThreads,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `StaveExtracted, `StaveSpecs, `StaveProofs]
 
@@ -189,6 +192,33 @@ def requiredTheorems : List Name :=
    `Leaf.X.leaf_meets,
    `Leaf.X.turn_call,
    `Leaf.A.turn_call,
+   `Ptx.read_print,
+   `Ptx.read_again,
+   `Ptx.ends_one,
+   `Ptx.step_kept,
+   `Ptx.run_settled,
+   `Ptx.whole_call,
+   `PtxLeaf.accept_sound,
+   `PtxLeaf.check_sound,
+   `PtxLeaf.acceptFunc_sound,
+   `PtxLeaf.checkFunc_sound,
+   `PtxLeaf.data_sound,
+   `PtxLeaf.str_declared,
+   `PtxThreads.Core.same_memory,
+   `PtxThreads.Core.always_ends,
+   `PtxThreads.race_any,
+   `PtxThreads.Core.out_rule,
+   `PtxThreads.Kernel.act_spec,
+   `PtxThreads.Kernel.Layout.kernel_memory,
+   `PtxThreads.Kernel.Layout.two_barriers,
+   `PtxThreads.Kernel.Layout.launch_alone,
+   `PtxThreads.Kernel.Layout.launch_total,
+   `PtxThreads.Kernel.Layout.launch_ir,
+   `PtxThreads.Kernel.Launch.go_same,
+   `PtxThreads.Kernel.ById.by_id,
+   `PtxThreads.Kernel.ById.by_id_ends,
+   `PtxThreads.Reduce.Setup.block_reduce,
+   `PtxThreads.Record.Setup.record_same,
    `A64Run.valX_sound,
    `A64Run.signI_ok,
    `A64Run.vecI_ok,

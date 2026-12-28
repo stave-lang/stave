@@ -1,0 +1,392 @@
+.version 7.3
+.target sm_86
+.address_size 64
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0);
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1);
+.func main$2emove_all(.param .align 8 .b8 main$2emove_all_param_0[16], .param .align 8 .b8 main$2emove_all_param_1[16]);
+.func (.param .u32 main$2esum_ret_0) main$2esum(.param .align 8 .b8 main$2esum_param_0[16]);
+.func (.param .f32 main$2eramp_ret_0) main$2eramp(.param .align 2 .b8 main$2eramp_param_0[2], .param .align 1 .b8 main$2eramp_param_1[1]);
+.func (.param .f64 main$2eclamp_ret_0) main$2eclamp(.param .f64 main$2eclamp_param_0, .param .f64 main$2eclamp_param_1, .param .f64 main$2eclamp_param_2);
+.func (.param .f32 main$2ehorner_ret_0) main$2ehorner(.param .f32 main$2ehorner_param_0, .param .f32 main$2ehorner_param_1, .param .f32 main$2ehorner_param_2, .param .f32 main$2ehorner_param_3);
+.func (.param .f64 main$2emean_ret_0) main$2emean(.param .align 8 .b8 main$2emean_param_0[16]);
+.func (.param .u64 runtime$2estate$2egrid_thread_count_ret_0) runtime$2estate$2egrid_thread_count();
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0)
+{
+	.reg .b64 %rd<1>;
+
+	ld.param.u64 %rd0, [runtime$2egpu$2estart$2eentry_param_0];
+$L__BB0:
+	ret;
+}
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1)
+{
+	.reg .b32 %r<2>;
+
+	ld.param.u32 %r0, [runtime$2epanic$2etrap_param_0];
+	ld.param.u32 %r1, [runtime$2epanic$2etrap_param_1];
+$L__BB0:
+	exit;
+}
+.func main$2emove_all(.param .align 8 .b8 main$2emove_all_param_0[16], .param .align 8 .b8 main$2emove_all_param_1[16])
+{
+	.reg .pred %p<12>;
+	.reg .b32 %r<4>;
+	.reg .b64 %rd<20>;
+	.local .align 8 .b8 __s0[16];
+	.local .align 8 .b8 __s1[16];
+
+	ld.param.u64 %rd8, [main$2emove_all_param_0];
+	st.local.u64 [__s0], %rd8;
+	ld.param.u64 %rd9, [main$2emove_all_param_0+8];
+	st.local.u64 [__s0+8], %rd9;
+	ld.param.u64 %rd10, [main$2emove_all_param_1];
+	st.local.u64 [__s1], %rd10;
+	ld.param.u64 %rd11, [main$2emove_all_param_1+8];
+	st.local.u64 [__s1+8], %rd11;
+$L__BB0:
+	ld.local.u64 %rd0, [__s0];
+	ld.local.u64 %rd1, [__s1];
+	ld.local.u64 %rd2, [__s0+8];
+	ld.local.u64 %rd3, [__s1+8];
+	mov.b64 %rd4, 0;
+$L__BB1:
+	setp.lt.u64 %p0, %rd4, %rd2;
+	@%p0 bra $L__BB4;
+	mov.u32 %r1, 0;
+	setp.ne.u32 %p3, %r1, 0;
+	mov.pred %p2, %p3;
+	bra $L__BB5;
+$L__BB4:
+	setp.lt.u64 %p1, %rd4, %rd3;
+	mov.pred %p2, %p1;
+$L__BB5:
+	@%p2 bra $L__BB2;
+	bra $L__BB3;
+$L__BB2:
+	setp.ge.u64 %p4, %rd4, %rd3;
+	@%p4 bra $L__FAIL_0;
+	setp.ge.u64 %p5, %rd4, %rd2;
+	@%p5 bra $L__FAIL_1;
+	mad.lo.u64 %rd5, %rd4, 4, %rd0;
+	isspacep.local %p6, %rd5;
+	@%p6 bra $L__LDL_837;
+	isspacep.shared %p7, %rd5;
+	@%p7 bra $L__LDS_837;
+	isspacep.const %p8, %rd5;
+	@%p8 bra $L__LDC_837;
+	cvta.to.global.u64 %rd12, %rd5;
+	ld.global.u32 %r0, [%rd12];
+	bra $L__LDD_837;
+$L__LDL_837:
+	cvta.to.local.u64 %rd13, %rd5;
+	ld.local.u32 %r0, [%rd13];
+	bra $L__LDD_837;
+$L__LDS_837:
+	cvta.to.shared.u64 %rd14, %rd5;
+	ld.shared.u32 %r0, [%rd14];
+	bra $L__LDD_837;
+$L__LDC_837:
+	cvta.to.const.u64 %rd15, %rd5;
+	ld.const.u32 %r0, [%rd15];
+$L__LDD_837:
+	mad.lo.u64 %rd6, %rd4, 4, %rd1;
+	isspacep.local %p9, %rd6;
+	@%p9 bra $L__STL_1371;
+	isspacep.shared %p10, %rd6;
+	@%p10 bra $L__STS_1371;
+	cvta.to.global.u64 %rd16, %rd6;
+	st.global.u32 [%rd16], %r0;
+	bra $L__STD_1371;
+$L__STL_1371:
+	cvta.to.local.u64 %rd17, %rd6;
+	st.local.u32 [%rd17], %r0;
+	bra $L__STD_1371;
+$L__STS_1371:
+	cvta.to.shared.u64 %rd18, %rd6;
+	st.shared.u32 [%rd18], %r0;
+$L__STD_1371:
+	mov.b64 %rd19, 1;
+	add.u64 %rd7, %rd4, %rd19;
+	setp.lt.u64 %p11, %rd7, %rd4;
+	@%p11 bra $L__FAIL_2;
+	mov.b64 %rd4, %rd7;
+	bra $L__BB1;
+$L__BB3:
+	ret;
+$L__FAIL_0:
+	mov.u32 %r3, 0;
+	mov.u32 %r2, 9;
+	bra $L__FAIL_COMMON;
+$L__FAIL_1:
+	mov.u32 %r3, 0;
+	mov.u32 %r2, 10;
+	bra $L__FAIL_COMMON;
+$L__FAIL_2:
+	mov.u32 %r3, 1;
+	mov.u32 %r2, 11;
+$L__FAIL_COMMON:
+	{
+		.param .u32 __trap_k;
+		.param .u32 __trap_s;
+		st.param.u32 [__trap_k], %r3;
+		st.param.u32 [__trap_s], %r2;
+		call runtime$2epanic$2etrap, (__trap_k, __trap_s);
+	}
+	exit;
+}
+.func (.param .u32 main$2esum_ret_0) main$2esum(.param .align 8 .b8 main$2esum_param_0[16])
+{
+	.reg .pred %p<5>;
+	.reg .b32 %r<6>;
+	.reg .b64 %rd<12>;
+	.local .align 8 .b8 __s0[16];
+
+	ld.param.u64 %rd5, [main$2esum_param_0];
+	st.local.u64 [__s0], %rd5;
+	ld.param.u64 %rd6, [main$2esum_param_0+8];
+	st.local.u64 [__s0+8], %rd6;
+$L__BB0:
+	ld.local.u64 %rd0, [__s0];
+	ld.local.u64 %rd1, [__s0+8];
+	mov.b64 %rd2, 0;
+	mov.b32 %r0, 0;
+$L__BB1:
+	setp.lt.u64 %p0, %rd2, %rd1;
+	@%p0 bra $L__BB2;
+	bra $L__BB3;
+$L__BB2:
+	mad.lo.u64 %rd3, %rd2, 4, %rd0;
+	isspacep.local %p1, %rd3;
+	@%p1 bra $L__LDL_360;
+	isspacep.shared %p2, %rd3;
+	@%p2 bra $L__LDS_360;
+	isspacep.const %p3, %rd3;
+	@%p3 bra $L__LDC_360;
+	cvta.to.global.u64 %rd7, %rd3;
+	ld.global.u32 %r1, [%rd7];
+	bra $L__LDD_360;
+$L__LDL_360:
+	cvta.to.local.u64 %rd8, %rd3;
+	ld.local.u32 %r1, [%rd8];
+	bra $L__LDD_360;
+$L__LDS_360:
+	cvta.to.shared.u64 %rd9, %rd3;
+	ld.shared.u32 %r1, [%rd9];
+	bra $L__LDD_360;
+$L__LDC_360:
+	cvta.to.const.u64 %rd10, %rd3;
+	ld.const.u32 %r1, [%rd10];
+$L__LDD_360:
+	add.u32 %r2, %r0, %r1;
+	setp.lt.u32 %p4, %r2, %r0;
+	@%p4 bra $L__FAIL_0;
+	add.u64 %rd4, %rd2, 1;
+	mov.b64 %rd11, %rd4;
+	mov.b32 %r5, %r2;
+	mov.b64 %rd2, %rd11;
+	mov.b32 %r0, %r5;
+	bra $L__BB1;
+$L__BB3:
+	st.param.u32 [main$2esum_ret_0], %r0;
+	ret;
+$L__FAIL_0:
+	mov.u32 %r4, 1;
+	mov.u32 %r3, 13;
+$L__FAIL_COMMON:
+	{
+		.param .u32 __trap_k;
+		.param .u32 __trap_s;
+		st.param.u32 [__trap_k], %r4;
+		st.param.u32 [__trap_s], %r3;
+		call runtime$2epanic$2etrap, (__trap_k, __trap_s);
+	}
+	exit;
+}
+.func (.param .f32 main$2eramp_ret_0) main$2eramp(.param .align 2 .b8 main$2eramp_param_0[2], .param .align 1 .b8 main$2eramp_param_1[1])
+{
+	.reg .b16 %rs<2>;
+	.reg .f32 %f<3>;
+
+	ld.param.s16 %rs0, [main$2eramp_param_0];
+	ld.param.u8 %rs1, [main$2eramp_param_1];
+$L__BB0:
+	cvt.rn.f32.s16 %f0, %rs0;
+	cvt.rn.f32.u16 %f1, %rs1;
+	add.rn.f32 %f2, %f0, %f1;
+	st.param.f32 [main$2eramp_ret_0], %f2;
+	ret;
+}
+.func (.param .f64 main$2eclamp_ret_0) main$2eclamp(.param .f64 main$2eclamp_param_0, .param .f64 main$2eclamp_param_1, .param .f64 main$2eclamp_param_2)
+{
+	.reg .pred %p<2>;
+	.reg .b64 %rd<1>;
+	.reg .f64 %fd<4>;
+
+	ld.param.f64 %fd0, [main$2eclamp_param_0];
+	ld.param.f64 %fd1, [main$2eclamp_param_1];
+	ld.param.f64 %fd2, [main$2eclamp_param_2];
+$L__BB0:
+	setp.lt.f64 %p0, %fd0, %fd1;
+	@%p0 bra $L__BB1;
+$L__BB2:
+	setp.ge.f64 %p1, %fd0, %fd2;
+	@%p1 bra $L__BB3;
+$L__BB4:
+	st.param.f64 [main$2eclamp_ret_0], %fd0;
+	ret;
+$L__BB3:
+	mov.b64 %rd0, %fd2;
+	xor.b64 %rd0, %rd0, 0x8000000000000000;
+	mov.b64 %fd3, %rd0;
+	st.param.f64 [main$2eclamp_ret_0], %fd3;
+	ret;
+$L__BB1:
+	st.param.f64 [main$2eclamp_ret_0], %fd1;
+	ret;
+}
+.func (.param .f32 main$2ehorner_ret_0) main$2ehorner(.param .f32 main$2ehorner_param_0, .param .f32 main$2ehorner_param_1, .param .f32 main$2ehorner_param_2, .param .f32 main$2ehorner_param_3)
+{
+	.reg .f32 %f<9>;
+
+	ld.param.f32 %f0, [main$2ehorner_param_0];
+	ld.param.f32 %f1, [main$2ehorner_param_1];
+	ld.param.f32 %f2, [main$2ehorner_param_2];
+	ld.param.f32 %f3, [main$2ehorner_param_3];
+$L__BB0:
+	mul.rn.f32 %f4, %f1, %f0;
+	add.rn.f32 %f5, %f4, %f2;
+	mul.rn.f32 %f6, %f5, %f0;
+	div.rn.f32 %f7, %f3, %f0;
+	sub.rn.f32 %f8, %f6, %f7;
+	st.param.f32 [main$2ehorner_ret_0], %f8;
+	ret;
+}
+.func (.param .f64 main$2emean_ret_0) main$2emean(.param .align 8 .b8 main$2emean_param_0[16])
+{
+	.reg .pred %p<4>;
+	.reg .b64 %rd<12>;
+	.reg .f32 %f<1>;
+	.reg .f64 %fd<5>;
+	.local .align 8 .b8 __s0[16];
+
+	ld.param.u64 %rd5, [main$2emean_param_0];
+	st.local.u64 [__s0], %rd5;
+	ld.param.u64 %rd6, [main$2emean_param_0+8];
+	st.local.u64 [__s0+8], %rd6;
+$L__BB0:
+	ld.local.u64 %rd0, [__s0];
+	ld.local.u64 %rd1, [__s0+8];
+	mov.b64 %rd2, 0;
+	mov.f64 %fd0, 0d0000000000000000;
+$L__BB1:
+	setp.lt.u64 %p0, %rd2, %rd1;
+	@%p0 bra $L__BB2;
+	bra $L__BB3;
+$L__BB2:
+	mad.lo.u64 %rd3, %rd2, 4, %rd0;
+	isspacep.local %p1, %rd3;
+	@%p1 bra $L__LDL_380;
+	isspacep.shared %p2, %rd3;
+	@%p2 bra $L__LDS_380;
+	isspacep.const %p3, %rd3;
+	@%p3 bra $L__LDC_380;
+	cvta.to.global.u64 %rd7, %rd3;
+	ld.global.f32 %f0, [%rd7];
+	bra $L__LDD_380;
+$L__LDL_380:
+	cvta.to.local.u64 %rd8, %rd3;
+	ld.local.f32 %f0, [%rd8];
+	bra $L__LDD_380;
+$L__LDS_380:
+	cvta.to.shared.u64 %rd9, %rd3;
+	ld.shared.f32 %f0, [%rd9];
+	bra $L__LDD_380;
+$L__LDC_380:
+	cvta.to.const.u64 %rd10, %rd3;
+	ld.const.f32 %f0, [%rd10];
+$L__LDD_380:
+	cvt.f64.f32 %fd1, %f0;
+	add.rn.f64 %fd2, %fd0, %fd1;
+	add.u64 %rd4, %rd2, 1;
+	mov.b64 %rd11, %rd4;
+	mov.f64 %fd4, %fd2;
+	mov.b64 %rd2, %rd11;
+	mov.f64 %fd0, %fd4;
+	bra $L__BB1;
+$L__BB3:
+	div.rn.f64 %fd3, %fd0, 0d4004000000000000;
+	st.param.f64 [main$2emean_ret_0], %fd3;
+	ret;
+}
+.func (.param .u64 runtime$2estate$2egrid_thread_count_ret_0) runtime$2estate$2egrid_thread_count()
+{
+	.reg .pred %p<5>;
+	.reg .b32 %r<8>;
+	.reg .b64 %rd<16>;
+
+$L__BB0:
+	mov.u32 %r0, %ntid.x;
+	cvt.u64.u32 %rd0, %r0;
+	mov.u32 %r1, %ntid.y;
+	cvt.u64.u32 %rd1, %r1;
+	mul.lo.u64 %rd2, %rd0, %rd1;
+	mul.hi.u64 %rd11, %rd0, %rd1;
+	setp.ne.u64 %p0, %rd11, 0;
+	@%p0 bra $L__FAIL_0;
+	mov.u32 %r2, %ntid.z;
+	cvt.u64.u32 %rd3, %r2;
+	mul.lo.u64 %rd4, %rd2, %rd3;
+	mul.hi.u64 %rd12, %rd2, %rd3;
+	setp.ne.u64 %p1, %rd12, 0;
+	@%p1 bra $L__FAIL_1;
+	mov.u32 %r3, %nctaid.x;
+	cvt.u64.u32 %rd5, %r3;
+	mov.u32 %r4, %nctaid.y;
+	cvt.u64.u32 %rd6, %r4;
+	mul.lo.u64 %rd7, %rd5, %rd6;
+	mul.hi.u64 %rd13, %rd5, %rd6;
+	setp.ne.u64 %p2, %rd13, 0;
+	@%p2 bra $L__FAIL_2;
+	mov.u32 %r5, %nctaid.z;
+	cvt.u64.u32 %rd8, %r5;
+	mul.lo.u64 %rd9, %rd7, %rd8;
+	mul.hi.u64 %rd14, %rd7, %rd8;
+	setp.ne.u64 %p3, %rd14, 0;
+	@%p3 bra $L__FAIL_3;
+	mul.lo.u64 %rd10, %rd4, %rd9;
+	mul.hi.u64 %rd15, %rd4, %rd9;
+	setp.ne.u64 %p4, %rd15, 0;
+	@%p4 bra $L__FAIL_4;
+	st.param.u64 [runtime$2estate$2egrid_thread_count_ret_0], %rd10;
+	ret;
+$L__FAIL_0:
+	mov.u32 %r7, 1;
+	mov.u32 %r6, 2;
+	bra $L__FAIL_COMMON;
+$L__FAIL_1:
+	mov.u32 %r7, 1;
+	mov.u32 %r6, 3;
+	bra $L__FAIL_COMMON;
+$L__FAIL_2:
+	mov.u32 %r7, 1;
+	mov.u32 %r6, 4;
+	bra $L__FAIL_COMMON;
+$L__FAIL_3:
+	mov.u32 %r7, 1;
+	mov.u32 %r6, 5;
+	bra $L__FAIL_COMMON;
+$L__FAIL_4:
+	mov.u32 %r7, 1;
+	mov.u32 %r6, 6;
+$L__FAIL_COMMON:
+	{
+		.param .u32 __trap_k;
+		.param .u32 __trap_s;
+		st.param.u32 [__trap_k], %r7;
+		st.param.u32 [__trap_s], %r6;
+		call runtime$2epanic$2etrap, (__trap_k, __trap_s);
+	}
+	exit;
+}

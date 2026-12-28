@@ -1385,3 +1385,414 @@ fn @1 main.main() -> t1 {
 b0():
   ret 0
 }
+== right device operations on gpu-sm86
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.ld_acquire_sys_u32 t0 %2
+  %4 = intrinsic.ld_acquire_sys_u64 t1 %2
+  %5 = intrinsic.ld_acquire_gpu_u32 t0 %2
+  %6 = intrinsic.ld_acquire_gpu_u64 t1 %2
+  intrinsic.st_release_sys_u32 () %2 %0
+  intrinsic.st_release_sys_u64 () %2 %1
+  intrinsic.st_release_gpu_u32 () %2 %0
+  intrinsic.st_release_gpu_u64 () %2 %1
+  %7 = intrinsic.ld_relaxed_gpu_u32 t0 %2
+  %8 = intrinsic.ld_relaxed_gpu_u64 t1 %2
+  intrinsic.st_relaxed_gpu_u32 () %2 %0
+  intrinsic.st_relaxed_gpu_u64 () %2 %1
+  %9 = intrinsic.atom_add_gpu_u32 t0 %2 %0
+  %10 = intrinsic.atom_add_gpu_u32_acqrel t0 %2 %0
+  %11 = intrinsic.atom_add_gpu_u64 t1 %2 %1
+  %12 = intrinsic.atom_add_gpu_u64_acqrel t1 %2 %1
+  %13 = intrinsic.atom_or_gpu_u32 t0 %2 %0
+  %14 = intrinsic.atom_or_gpu_u32_acqrel t0 %2 %0
+  %15 = intrinsic.atom_or_gpu_u64 t1 %2 %1
+  %16 = intrinsic.atom_or_gpu_u64_acqrel t1 %2 %1
+  %17 = intrinsic.atom_and_gpu_u32 t0 %2 %0
+  %18 = intrinsic.atom_and_gpu_u32_acqrel t0 %2 %0
+  %19 = intrinsic.atom_and_gpu_u64 t1 %2 %1
+  %20 = intrinsic.atom_and_gpu_u64_acqrel t1 %2 %1
+  %21 = intrinsic.atom_min_gpu_u32 t0 %2 %0
+  %22 = intrinsic.atom_min_gpu_u32_acqrel t0 %2 %0
+  %23 = intrinsic.atom_min_gpu_u64 t1 %2 %1
+  %24 = intrinsic.atom_min_gpu_u64_acqrel t1 %2 %1
+  %25 = intrinsic.atom_max_gpu_u32 t0 %2 %0
+  %26 = intrinsic.atom_max_gpu_u32_acqrel t0 %2 %0
+  %27 = intrinsic.atom_max_gpu_u64 t1 %2 %1
+  %28 = intrinsic.atom_max_gpu_u64_acqrel t1 %2 %1
+  %29 = intrinsic.atom_exch_gpu_u32 t0 %2 %0
+  %30 = intrinsic.atom_exch_gpu_u32_acqrel t0 %2 %0
+  %31 = intrinsic.atom_exch_gpu_u64 t1 %2 %1
+  %32 = intrinsic.atom_exch_gpu_u64_acqrel t1 %2 %1
+  %33 = intrinsic.atom_cas_gpu_u32 t0 %2 %0 %0
+  %34 = intrinsic.atom_cas_gpu_u32_acqrel t0 %2 %0 %0
+  %35 = intrinsic.atom_cas_gpu_u64 t1 %2 %1 %1
+  %36 = intrinsic.atom_cas_gpu_u64_acqrel t1 %2 %1 %1
+  intrinsic.fence_sc_gpu ()
+  intrinsic.fence_sc_sys ()
+  intrinsic.fence_acqrel_gpu ()
+  intrinsic.nanosleep () %0
+  %37 = intrinsic.globaltimer t1
+  %38 = intrinsic.clock64 t1
+  %39 = intrinsic.tid_x t0
+  %40 = intrinsic.tid_y t0
+  %41 = intrinsic.tid_z t0
+  %42 = intrinsic.ntid_x t0
+  %43 = intrinsic.ntid_y t0
+  %44 = intrinsic.ntid_z t0
+  %45 = intrinsic.ctaid_x t0
+  %46 = intrinsic.ctaid_y t0
+  %47 = intrinsic.ctaid_z t0
+  %48 = intrinsic.nctaid_x t0
+  %49 = intrinsic.nctaid_y t0
+  %50 = intrinsic.nctaid_z t0
+  %51 = intrinsic.laneid t0
+  %52 = intrinsic.smid t0
+  %53 = intrinsic.activemask t0
+  %54 = intrinsic.match_any_u32 t0 %0 %0
+  %55 = intrinsic.shfl_idx_u32 t0 %0 %0 %0
+  %56 = intrinsic.vote_ballot t0 %0 %0
+  intrinsic.bar_sync () %0 %0
+  intrinsic.bar_warp_sync () %0
+  %57 = intrinsic.ld_shared_u32 t0 %0
+  intrinsic.st_shared_u32 () %0 %0
+  %58 = intrinsic.atom_add_shared_u32 t0 %0 %0
+  %59 = intrinsic.atom_exch_shared_u32 t0 %0 %0
+  %60 = intrinsic.atom_cas_shared_u32 t0 %0 %0 %0
+  %61 = intrinsic.stacksave t2
+  intrinsic.thread_exit ()
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== right operations of every target that the device has too
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.site_table t2
+  %4 = intrinsic.pc_table t2
+  %5 = intrinsic.main_addr t2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device tid_x on x86_64
+stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.tid_x t0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device tid_x on AArch64
+stave.ir 4 "aarch64-linux" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.tid_x t0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device bar_sync on wasm32
+stave.ir 4 "wasm32" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  intrinsic.bar_sync () 0 64
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device tid_x with u64 result
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.tid_x t1
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device clock64 with u32 result
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.clock64 t0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device stacksave with u64 result
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.stacksave t1
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device fence with a result
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.fence_sc_gpu t0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device atomic without a result
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  intrinsic.atom_add_gpu_u32 () %2 %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device store of a u32 as u64
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  intrinsic.st_release_gpu_u64 () %2 %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device shared load through a usize
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.ld_shared_u32 t0 %2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device global load through a u32
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.ld_acquire_gpu_u32 t0 %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device barrier with one operand
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  intrinsic.bar_sync () %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device exit with an operand
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  intrinsic.thread_exit () %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong device swap with two operands
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.atom_cas_gpu_u32 t0 %2 %0
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong a system call on the device
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+type t4 int s size
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.syscall0 t4 %2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong a load of a CPU as an atomic on the device
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.atomic_load_u32 t0 %2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong the block of a thread on the device
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.thread_block t2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong the stack table on the device
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = intrinsic.stack_table t2
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}
+== wrong a carry-less product on the device
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 int s 32
+main @1
+fn @0 main.f(t0, t1, t2) {
+b0(%0: t0, %1: t1, %2: t2):
+  %3 = clmul t1 %1 %1
+  ret
+}
+fn @1 main.main() -> t3 {
+b0():
+  ret 0
+}

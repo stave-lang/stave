@@ -131,9 +131,9 @@ def follow : Search := fun A B f =>
   match A.body? f, B.body? f with
   | some x, some y => match x[0]?, y[0]? with
     | some x0, some y0 =>
-      let p := plan A f y
-      let hs := p.1.homes
       let slots := (slotLays B.tab.types y0).length
+      let p := plan A f y slots
+      let hs := p.1.homes
       let sooner (w : Why) : Why := p.1.lost.elim w fun (b, m) => .search b s!"no step fits: {m}"
       if !hs.all (A.opens f) then .error (sooner (.search 0 "an expanded function needs CPU features that the caller does not have")) else
       if p.2 != slots then .error (sooner (.search 0 s!"{slots} slots in the output, {p.2} in the calls that were found expanded")) else

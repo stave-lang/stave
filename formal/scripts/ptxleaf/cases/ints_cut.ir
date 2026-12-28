@@ -1,0 +1,37 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int s 32
+type t1 int u 8
+type t2 int s 64
+type t3 bool
+type t4 ptr mut t0
+type t5 ptr mut t2
+type t6 int u 64
+fn @0 main.ints(t4, t5, t0, t1) {
+b0(%0: t4, %1: t5, %2: t0, %3: t1):
+  %4 = mul.wrap t0 %2 7
+  %5 = sub.wrap t0 %4 -2147483648
+  %6 = shl.wrap t0 %5 %2
+  %7 = xor t0 %6 -1
+  %8 = add.wrap t1 %3 200
+  %9 = shl.wrap t1 %8 3
+  %10 = not t1 %9
+  %11 = cast t0 %10
+  %12 = cast t2 %7
+  %13 = cast.wrap t1 %2
+  %14 = cast t0 %13
+  %15 = lt t3 %2 %11
+  %16 = select t0 %15 %14 %11
+  store () %0 %16
+  %17 = cast.wrap t6 %12
+  %18 = cast.wrap t2 %17
+  store () %1 %18
+  switch %2 0:b1() 3:b2(%2) _:b3(%16)
+b1():
+  ret
+b2(%19: t0):
+  store () %0 %19
+  ret
+b3(%20: t0):
+  %21 = ge t3 %20 -5
+  cbr %21 b2(%20) b1()
+}

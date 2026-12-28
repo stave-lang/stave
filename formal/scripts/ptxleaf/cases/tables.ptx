@@ -1,0 +1,67 @@
+.version 7.3
+.target sm_86
+.address_size 64
+
+	.const .align 1 .b8 __stave_str_0[3] = {97, 100, 100};
+	.const .align 1 .b8 __stave_str_1[5] = {109, 105, 110, 117, 115};
+	.global .align 8 .u64 __stave_static_0[4] = {generic(__stave_str_0), 3, generic(__stave_str_1), 5};
+	.global .align 8 .u64 __stave_static_1[1] = {generic(__stave_static_0)+16};
+	.global .align 2 .b8 __stave_static_2[6] = {0, 1, 255, 0, 0, 0};
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0);
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1);
+.func (.param .u64 main$2elast_ret_0) main$2elast();
+.func (.param .u64 main$2esteps_ret_0) main$2esteps();
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0)
+{
+	.reg .b64 %rd<1>;
+
+	ld.param.u64 %rd0, [runtime$2egpu$2estart$2eentry_param_0];
+$L__BB0:
+	ret;
+}
+
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1)
+{
+	.reg .b32 %r<2>;
+
+	ld.param.u32 %r0, [runtime$2epanic$2etrap_param_0];
+	ld.param.u32 %r1, [runtime$2epanic$2etrap_param_1];
+$L__BB0:
+	exit;
+}
+
+.func (.param .u64 main$2elast_ret_0) main$2elast()
+{
+	.reg .b64 %rd<1>;
+
+$L__BB0:
+	cvta.global.u64 %rd0, __stave_static_1;
+	st.param.u64 [main$2elast_ret_0], %rd0;
+	ret;
+}
+
+.func (.param .u64 main$2esteps_ret_0) main$2esteps()
+{
+	.reg .b64 %rd<1>;
+
+$L__BB0:
+	cvta.global.u64 %rd0, __stave_static_2;
+	st.param.u64 [main$2esteps_ret_0], %rd0;
+	ret;
+}
+
+.visible .entry __stave_rt(
+	.param .u64 __stave_rt_param_ctl
+)
+{
+	.reg .b64 %rd<1>;
+	ld.param.u64 %rd0, [__stave_rt_param_ctl];
+	{
+		.param .u64 __rt_a0;
+		st.param.u64 [__rt_a0], %rd0;
+		call runtime$2egpu$2estart$2eentry, (__rt_a0);
+	}
+	ret;
+}

@@ -1,0 +1,70 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 64
+type t2 int u size
+type t3 bool
+type t4 ref mut t0
+fn @0 bad.load_over_barrier(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = load t0 %0
+  intrinsic.bar_sync () 0 64
+  %4 = load t0 %0
+  %5 = sub.wrap t0 %4 %3
+  ret %5
+}
+fn @1 good.load_over_barrier(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = slot t4
+  store () %3 %1
+  intrinsic.bar_sync () 0 64
+  %4 = load t0 %3
+  ret %4
+}
+fn @2 bad.load_over_shuffle(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = load t0 %0
+  %4 = intrinsic.shfl_idx_u32 t0 4294967295 %1 0
+  %5 = load t0 %0
+  %6 = sub.wrap t0 %5 %3
+  ret %6
+}
+fn @3 good.load_over_shuffle(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = slot t4
+  store () %3 %1
+  %4 = intrinsic.shfl_idx_u32 t0 4294967295 %1 0
+  %5 = load t0 %3
+  ret %5
+}
+fn @4 bad.load_over_acquire(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = load t0 %0
+  %4 = intrinsic.ld_acquire_gpu_u32 t0 %2
+  %5 = load t0 %0
+  %6 = sub.wrap t0 %5 %3
+  ret %6
+}
+fn @5 good.load_over_acquire(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = slot t4
+  store () %3 %1
+  %4 = intrinsic.ld_acquire_gpu_u32 t0 %2
+  %5 = load t0 %3
+  ret %5
+}
+fn @6 bad.load_over_add(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = load t0 %0
+  %4 = intrinsic.atom_add_gpu_u32_acqrel t0 %2 1
+  %5 = load t0 %0
+  %6 = sub.wrap t0 %5 %3
+  ret %6
+}
+fn @7 good.load_over_add(t4, t0, t2) -> t0 {
+b0(%0: t4, %1: t0, %2: t2):
+  %3 = slot t4
+  store () %3 %1
+  %4 = intrinsic.atom_add_gpu_u32_acqrel t0 %2 1
+  %5 = load t0 %3
+  ret %5
+}

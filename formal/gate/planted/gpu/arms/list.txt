@@ -1,0 +1,18 @@
+fence_lost | 4096 [0] | - | The fence between the plain store and the store that other threads wait for is gone.
+fence_for_one_card | 4096 | - | The fence for the whole system orders accesses for the threads of the card only.
+release_relaxed | 4096 [0] | - | The store that publishes the value before it no longer orders it.
+store_after_release | 4096 [0] | not seen by running | The value is stored after the store that tells the other threads it is there.
+load_before_acquire | 4096 [5] | not seen by running | The value is loaded before the load that says it is there.
+count_lost | 4096 | - | Nobody uses the old value, but the other threads see the sum.
+least_for_greatest | 4096 3 | - | The smaller of two values is taken for the greater one.
+wanted_for_new | 4096 3 4 | - | The value that is expected and the new one stand in the wrong order.
+barrier_lost | 0 5 | - | The threads of the block no longer wait for each other.
+write_after_barrier | 0 5 | - | The write to shared memory comes after the barrier that the readers wait at.
+barrier_in_one_arm | 0 5 6 ; 1 5 6 | - | Only the threads of one arm reach the barrier, the others never arrive.
+fewer_lanes | none | - | The barrier of the warp waits for one lane instead of all.
+other_lane | 5 | - | The value comes from another lane of the warp.
+one_vote | 5 | - | Two votes became one. Other lanes may take part in the second.
+exit_lost | [0] | - | The thread goes on where it should have ended.
+store_before_exit | [0] | - | A store that comes after the end of the thread runs before it.
+other_axis | none | - | The number of the thread along x became the one along y.
+time_after_work | 4096 | - | The clock is read after the store that it should measure.

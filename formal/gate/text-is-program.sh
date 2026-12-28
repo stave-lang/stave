@@ -21,6 +21,7 @@ end() {
 none() { end "$(printf '%s\t%s\t%s' "$1" "$name" "$2")"; }
 other() { end "$(printf 'found\ttext\t%s\t%s' "$name" "$1")"; }
 first() { head -c 100 "$D/err" | tr '\n\t' '  '; }
+case $T in gpu-*) none nobuild "the compiler links no file for the GPU from a text" ;; esac
 "$S" build "$R" --target "$T" "$@" -o "$D/a" > /dev/null 2> "$D/err" || none nobuild "$(first)"
 if ! "$S" ir emit "$R" --target "$T" "$@" > "$D/ir" 2> "$D/err"; then
   if [ -f "$R/stave.toml" ] && grep -q '^kind *= *"lib"' "$R/stave.toml"; then none noemit "a library"; fi

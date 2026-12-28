@@ -10,8 +10,7 @@ def Token.kind : Token → String
   | .op _ => "exact"
   | _ => "end"
 
-def known : List (String × String) :=
-  vocabulary.map (fun x => (x.1, x.2.kind)) ++ refused.map fun r => ("intrinsic." ++ r, "refused")
+def known : List (String × String) := vocabulary.map fun x => (x.1, x.2.kind)
 
 def quotedWords (s : String) : List String :=
   ((s.splitOn "\"").zipIdx.filter fun x => x.2 % 2 == 1).map (·.1) |>.filter fun w =>

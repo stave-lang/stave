@@ -14,7 +14,7 @@ def Got.on (m : Mem) : Got → Act
 def Op.pure : Op → Bool
   | .arith _ | .total _ | .cast _ | .flt _ | .lane _ | .select | .make | .get | .set | .enumMake _ | .enumTag
   | .enumGet _ _ | .addrField _ | .addrEnumField _ _ | .addrElem | .sliceMake | .sliceLen | .slicePtr
-  | .checkBounds | .panic _ | .fnMake _ | .staticAddr _ | .table _ | .fenceStream | .prefetch _ => true
+  | .checkBounds | .panic _ | .fnMake _ | .staticAddr _ | .table _ | .axis _ | .fenceStream | .prefetch _ => true
   | _ => false
 
 def Op.calm : Op → Bool

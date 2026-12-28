@@ -1,0 +1,18 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int s 32
+type t1 int u 8
+type t2 ptr mut t0
+fn @0 main.sw(t2, t0, t1) {
+b0(%0: t2, %1: t0, %2: t1):
+  switch %1 0:b1(5) -3:b2() 7:b1(%1) _:b3()
+b1(%3: t0):
+  store () %0 %3
+  ret
+b2():
+  switch %2 1:b3() 255:b4() _:b1(9)
+b3():
+  ret
+b4():
+  store () %0 1
+  br b3()
+}

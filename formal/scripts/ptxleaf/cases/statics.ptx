@@ -1,0 +1,51 @@
+.version 7.3
+.target sm_86
+.address_size 64
+
+	.global .align 8 .b8 __stave_static_0[8] = {0, 0, 128, 0, 0, 0, 0, 0};
+	.global .align 4 .b8 __stave_static_1[4];
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0);
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1);
+.func runtime$2ecpu$2einit();
+.func (.param .u64 runtime$2ealloc$2ealloc_lock_ret_0) runtime$2ealloc$2ealloc_lock();
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0)
+{
+	.reg .b64 %rd<1>;
+
+	ld.param.u64 %rd0, [runtime$2egpu$2estart$2eentry_param_0];
+$L__BB0:
+	ret;
+}
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1)
+{
+	.reg .b32 %r<2>;
+
+	ld.param.u32 %r0, [runtime$2epanic$2etrap_param_0];
+	ld.param.u32 %r1, [runtime$2epanic$2etrap_param_1];
+$L__BB0:
+	exit;
+}
+.func runtime$2ecpu$2einit()
+{
+	.reg .b64 %rd<3>;
+
+$L__BB0:
+	cvta.global.u64 %rd0, __stave_static_0;
+	mov.b64 %rd1, 8388608;
+	cvta.to.global.u64 %rd2, %rd0;
+	st.global.u64 [%rd2], %rd1;
+	ret;
+}
+.func (.param .u64 runtime$2ealloc$2ealloc_lock_ret_0) runtime$2ealloc$2ealloc_lock()
+{
+	.reg .b64 %rd<3>;
+
+$L__BB0:
+	cvta.global.u64 %rd0, __stave_static_1;
+	mov.b64 %rd1, %rd0;
+	mov.b64 %rd2, %rd1;
+	st.param.u64 [runtime$2ealloc$2ealloc_lock_ret_0], %rd2;
+	ret;
+}

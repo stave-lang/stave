@@ -33,7 +33,7 @@ structure Ctx where
 
 def noWord : P Token := do
   let w ← word
-  if refused.any (fun r => "intrinsic." ++ r == w) then refuse w else fail s!"no operation {w}"
+  fail s!"no operation {w}"
 
 @[inline] def Ctx.word (c : Ctx) : P Token := fun b i =>
   let j := wordEnd b i

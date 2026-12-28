@@ -96,7 +96,7 @@ own_targets() {
       if [ "$_target" != none ] && wanted "$_target $_root" "$_when"; then echo "$_target"; fi
     done
   elif grep -rq '^//~ TARGET ' "$1"; then
-    grep -rh '^//~ TARGET ' "$1" | cut -d ' ' -f 3 | grep '^x86_64\|^aarch64\|^wasm32' | sort -u
+    grep -rh '^//~ TARGET ' "$1" | cut -d ' ' -f 3 | grep '^x86_64\|^aarch64\|^wasm32\|^gpu-sm86' | sort -u
   else
     echo x86_64-linux
   fi
@@ -323,7 +323,7 @@ run_roots() {
   done < "$OUT/roots.txt"
   if [ "$whole" = yes ]; then
     small=$(grep -cvx "[0-9]* $ROOT/compiler" "$OUT/roots.txt" || true)
-    for t in x86_64-linux aarch64-linux wasm32+simd128; do
+    for t in x86_64-linux aarch64-linux wasm32+simd128 gpu-sm86; do
       enough "$t" "$(awk -F '\t' -v t="$t" '$1 == "program" { split($2, q, " "); if (q[2] == t) n++ } END { print n + 0 }' "$OUT/result.txt")" "$small" "$(lines_of "$OUT/roots-all.txt")"
     done
   fi
@@ -377,6 +377,7 @@ faults() {
     cat "$OUT/irhal.txt"
     wrong "hal parity"
   }
+  sh "$ROOT/formal/scripts/irproof/gpu.sh" names || wrong "device operations"
   "$BIN/irrun" --held "$GATE/planted-runs/held.ir" > "$OUT/held.txt" 2>&1
   if [ "$(grep -c '^irrun: changed behind a shared reference: changed\.' "$OUT/held.txt")" -ne 3 ] || ! grep -q '^irrun: held: .* 3 changed$' "$OUT/held.txt"; then
     cat "$OUT/held.txt"
@@ -507,7 +508,7 @@ faults() {
   names targets mute "bounds_proofs\.stv.*wasm32"
   mkdir -p "$s/report/before" "$s/report/half"
   grep -v "^under$TAB" "$s/report/targets/1-of-1.txt" > "$s/report/before/1-of-1.txt"
-  names before targets "main\.field_twice.* | elide | Held | 6 | .*bounds_proofs\.stv"
+  names before targets "main\.field_twice.* | elide | Held | 8 | .*bounds_proofs\.stv"
   for case in wrong later; do
     if told --strict "$s/report/right" "$s/report/$case"; then wrong "the strict report passes with the new refusal of the case \`$case\`"; else caught=$((caught + 1)); fi
   done
