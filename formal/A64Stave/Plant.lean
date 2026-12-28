@@ -119,6 +119,14 @@ structure Plant.Case where
   u : A64Run.Fn
   ps : List Prog
   cert : Cert
+  marks : Option Marks
+
+def Plant.Case.run (c : Plant.Case) : Except Why Unit :=
+  match c.marks with
+  | none => A64Stave.run c.M c.f c.u c.ps c.cert
+  | some k => do
+    let _ ← runK true c.M c.f c.u c.ps c.cert
+    if markOk c.u c.ps c.cert.gs.length k.callees k.loose k.heads then .ok () else .error (.nan (markText c.u c.ps k))
 
 def Plant.names (f : Name) : MetaM (Name × Name) := do
   let some (_, c, _) := (← getConstInfo (.str f "accepted")).type.eq? | throwError "no theorem {f}.accepted"
@@ -133,7 +141,12 @@ unsafe def Plant.caseImpl (f : Name) : MetaM Plant.Case := do
   let i ← evalConst Ir.FnId i
   let u ← evalConst A64Run.Fn (.str f "unit")
   let some c := (← getConstInfo (.str f "cert")).value? | throwError "no certificate"
-  return ⟨M, i, u, Cmd.progsOf u, ← evalExpr Cert (mkConst ``Cert) c⟩
+  let marks ← match (← getEnv).find? (.str f "marks") with
+    | some k => match k.value? with
+      | some k => some <$> evalExpr Marks (mkConst ``Marks) k
+      | none => pure none
+    | none => pure none
+  return ⟨M, i, u, Cmd.progsOf u, ← evalExpr Cert (mkConst ``Cert) c, marks⟩
 
 @[implemented_by Plant.caseImpl] opaque Plant.case (f : Name) : MetaM Plant.Case
 
@@ -157,10 +170,15 @@ def Plant.state (kind : Name) (f n : Ident) (g : Lean.Term) : CommandElabM Unit 
     let e ← Term.elabTermEnsuringType g (← Term.elabType ty)
     Term.synthesizeSyntheticMVarsNoPostponing
     let c ← Plant.eval kind (← Plant.case f.getId) (← instantiateMVars e)
-    return A64Stave.run c.M c.f c.u c.ps c.cert
+    return (c.run, c.marks.isSome)
   let nm := mkIdent (f.getId ++ n.getId)
+  let (r, fl) := r
   let .error w := r | throwErrorAt n "{nm.getId}: ACCEPTED"
-  let goal ← match kind with
+  let goal ← if fl then match kind with
+    | `ir => `(A64Stave.checkF (Plant.fn $M $i $g) $i $(sub "unit") $(sub "progs") $(sub "cert") $(sub "marks") = false)
+    | `model => `(A64Stave.checkF $M $i $(sub "unit") ($g $(sub "progs")) $(sub "cert") $(sub "marks") = false)
+    | _ => `(A64Stave.checkF $M $i $(sub "unit") $(sub "progs") ($g $(sub "cert")) $(sub "marks") = false)
+  else match kind with
     | `ir => `(A64Stave.check (Plant.fn $M $i $g) $i $(sub "unit") $(sub "progs") $(sub "cert") = false)
     | `model => `(A64Stave.check $M $i $(sub "unit") ($g $(sub "progs")) $(sub "cert") = false)
     | _ => `(A64Stave.check $M $i $(sub "unit") $(sub "progs") ($g $(sub "cert")) = false)

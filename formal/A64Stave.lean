@@ -5,3 +5,7 @@ import A64Stave.Print
 import A64Stave.Join
 import A64Stave.Typed
 import A64Stave.RefineCmd
+import A64Stave.FloatFind
+import A64Stave.FloatKind
+import A64Stave.FloatMeets
+import A64Stave.FloatWorld

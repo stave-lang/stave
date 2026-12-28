@@ -25,6 +25,7 @@ def srcRV : RV → String
   | .init r => s!".init {r}"
   | .frame k => s!".frame {k}"
   | .ptr k s e => s!".ptr {k} {s} ({srcE e})"
+  | .page i => s!".page {i}"
   | .junk => ".junk"
 
 def srcRegs (l : List (Nat × RV)) : String :=
@@ -41,9 +42,15 @@ def srcHead (h : Head) : String :=
 def srcSlot : Slot → String
   | .word w => s!".word 0x{String.ofList (Nat.toDigits 16 w.toNat)}#32"
   | .call k => s!".call {k}"
+  | .page rd k => s!".page {rd.toNat} {k}"
+  | .loadD rt rn k => s!".loadD {rt.toNat} {rn.toNat} {k}"
 
 def srcSig (g : Sig) : String :=
   s!"⟨{ls srcW g.args}, {srcW g.ret}, {g.depth}, {ls toString g.keep}, {g.exact}, {ls toString g.locs}, {g.fret}⟩"
+
+def hex16 (v : BitVec 64) : String :=
+  let s := String.ofList (Nat.toDigits 16 v.toNat)
+  String.ofList (List.replicate (16 - s.length) '0') ++ s
 
 def wrapWords (l : List String) : String := Id.run do
   let mut out := "["
@@ -145,9 +152,10 @@ def defs (callees : List Done) (f : String) (l : Lifted) : String := Id.run do
 def unitSrc (callees : List Done) (f : String) (l : Lifted) : String :=
   let u := l.u
   s!"def {f}.code : List Slot :=\n  {wrapWords (u.code.map srcSlot)}\n\n" ++
+  (if u.data.isEmpty then "" else s!"def {f}.data : List (BitVec 64) :=\n  {wrapWords (u.data.map fun v => s!"0x{hex16 v}#64")}\n\n") ++
   s!"def {f}.unit : Fn where\n  code := {f}.code\n  sig := {srcSig u.sig}\n  lo := {u.lo}\n  size := {u.size}\n" ++
   s!"  heads := [\n    {",\n    ".intercalate (u.heads.map srcHead)}]\n" ++
-  s!"  callees := {ls (fun (d : Done) => s!"⟨{d.name}.unit.sig, {d.total}⟩") callees}\n\n"
+  s!"  callees := {ls (fun (d : Done) => s!"⟨{d.name}.unit.sig, {d.total}⟩") callees}\n" ++ (if u.data.isEmpty then "\n" else s!"  data := {f}.data\n\n")
 
 def vals (ps : List (String × Width)) : String :=
   ls (fun (p : String × Width) => s!"{srcW p.2} {p.1}") ps
@@ -164,8 +172,15 @@ def resText : Width → Bool → String
   | .w, true => "(low64 t 0).setWidth 32"
   | .x, true => "low64 t 0"
 
-def loadedSrc (callees : List Done) (f : String) : String := Id.run do
+def loadedSrc (callees : List Done) (f : String) (data : Nat := 0) : String := Id.run do
   let n := callees.length
+  if data != 0 then
+    let vs := (List.range n).map fun i => s!"c{i}"
+    let ds := (List.range data).map fun i => s!"d{i}"
+    let gs := (callees.zip vs).map fun (d, v) => s!" ∧\n    {d.name}.Loaded img {v}"
+    let to := if n == 0 then "(fun _ => 0)" else s!"(fun k => [{", ".intercalate vs}].getD k 0)"
+    let at_ := s!"(fun k => [{", ".intercalate ds}].getD k 0)"
+    return s!"def {f}.Loaded (img : Mem) (base : BitVec 64) : Prop :=\n  ∃ {" ".intercalate (vs ++ ds)} : BitVec 64,\n    Placed img base {f}.code {to} {at_} ∧\n    Holds img {f}.data {at_}{String.join gs}\n\n"
   if n == 0 then return s!"def {f}.Loaded (img : Mem) (base : BitVec 64) : Prop :=\n  Placed img base {f}.code fun _ => 0\n\n"
   let vs := (List.range n).map fun i => s!"c{i}"
   let gs := (callees.zip vs).map fun (d, v) => s!"{d.name}.Loaded img {v}"
@@ -179,13 +194,15 @@ def argHyps (g : Sig) (ps : List (String × Width)) : String :=
     | .w => s!" (h{i} : ({at_}).setWidth 32 = {s})"
     | .x => s!" (h{i} : {at_} = {s})")
 
+def anon (n : Nat) : String :=
+  if n == 0 then "trivial" else "⟨" ++ String.join ((List.range n).map fun i => s!"h{i}, ") ++ "trivial⟩"
+
 def correctSrc (f : String) (l : Lifted) : String :=
   let u := l.u
   let ps := params (l.u.heads[0]!).params (l.names[0]!)
-  let hs := String.join ((List.range ps.length).map fun i => s!"h{i}, ")
   let call := app f ps
   let post := s!"Post {u.sig.depth} {ls toString u.sig.keep} s t"
-  let use := s!"correct_of ({f}.meets hl) {vals ps} hp rfl ⟨{hs}trivial⟩"
+  let use := s!"correct_of ({f}.meets hl) {vals ps} hp rfl {anon ps.length}"
   let res := resText u.sig.ret u.sig.fret
   let head := s!"theorem {f}.correct (img : Mem) (base : BitVec 64) (hl : {f}.Loaded img base) (s : State)\n    (hp : Pre img base {u.sig.depth} s){binders ps}{argHyps u.sig ps} :\n"
   if isTotal l then
@@ -196,7 +213,7 @@ def correctSrc (f : String) (l : Lifted) : String :=
     head ++ s!"    ∀ r, {call} = some r → ∃ k t, runN k s = some t ∧ {res} = r ∧ {post} := by\n  kernel_exact ({use}).1\n\n"
 
 def checks (callees : List Done) (f : String) (l : Lifted) : String :=
-  loadedSrc callees f ++ s!"lift_check {f}{String.join (callees.map fun d => " " ++ d.name)}\n\n" ++ correctSrc f l
+  loadedSrc callees f l.u.data.length ++ s!"lift_check {f}{String.join (callees.map fun d => " " ++ d.name)}\n\n" ++ correctSrc f l
 
 def emitFn (callees : List Done) (f : String) (l : Lifted) : String :=
   unitSrc callees f l ++ defs callees f l ++ checks callees f l

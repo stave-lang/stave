@@ -1,4 +1,5 @@
 import A64Safe
+import A64Safe.Main
 
 set_option autoImplicit false
 set_option maxRecDepth 100000
@@ -121,6 +122,10 @@ def late := planned [0xd10083ff#32, 0xd37e0c02#32, 0x2a2003e4#32, 0x12000c80#32,
 
 def early := planned [0x7100803f#32, 0x1ac12000#32, 0x1a9f3000#32, 0xd65f03c0#32] [.w, .w] .w
 
+def scaled (data : List (BitVec 64)) : Option Fn :=
+  (A64Run.Plan.plan [.page 1 0, .page 2 1, .word 0x340000a0#32, .loadD 1 1 0, .word 0x1e610800#32, .word 0x51000400#32, .word 0x17fffffc#32,
+    .loadD 2 2 1, .word 0x1e622800#32, .word 0xd65f03c0#32] [.w, .x] .x [] (locs := [0, 64]) (fret := true) (data := data)).toOption.map (·.u)
+
 def hits (u : Fn) : List (Nat × Nat × Bool) :=
   (Hunt.hunt noCalls u (progsOf u) [] [] 0 300).hits.map fun h => (numOf h.code, 4 * pcOf h.code, h.used)
 
@@ -137,6 +142,9 @@ def bend (f : Inv → Inv) (c : Cfg) : Cfg := { c with invs := c.invs.map f }
 #guard [mod.unit, gcd.unit, guard2.unit].all safe
 #guard [write_last.unit, sdiv.unit, unwritten.unit, cross.unit].all fun u => take u (cfg u)
 #guard [write_last.unit, unwritten.unit].all fun u => !safe u
+
+#guard (scaled [0x3ff8000000000000#64, 0xc000000000000000#64]).any fun u => safe u && hits u == []
+#guard (scaled [0x3ff8000000000000#64]).isNone
 
 #guard left write_last.unit == [(Why.near.num, 0x14), (Why.wild.num, 0x14), (Why.near.num, 0x18)]
 #guard left sdiv.unit == [(Why.minus.num, 0x4)]
@@ -179,5 +187,17 @@ def bend (f : Inv → Inv) (c : Cfg) : Cfg := { c with invs := c.invs.map f }
 #guard hits (planned [0x531d7000#32, 0xd65f03c0#32] [.w] .w) == [(Why.wrap.num, 0x0, true)]
 #guard hits (planned [0x9ba00820#32, 0xd65f03c0#32] [.w, .w, .x] .x) == [(Why.wrap.num, 0x0, true)]
 #guard hits (planned [0x1b010800#32, 0xd65f03c0#32] [.w, .w, .w] .w) == [(Why.wrap.num, 0x0, true)]
+
+def tableOf (request : String) : Option (List (String × String)) :=
+  (Main.read [] (request.splitOn " ")).toOption.map fun i => (Main.study [] i 100).rows.map fun r => (r.kind, r.verdict)
+
+#guard tableOf "div d 2 d d 0 1e611800 d65f03c0" == some [("fdiv", "hint")]
+#guard tableOf "mul d 2 d d 0 1e610800 d65f03c0" == some []
+#guard ["w 1 d 0 1e780000", "w 1 d 0 1e790000", "x 1 d 0 9e780000", "x 1 d 0 9e790000"].all fun s => tableOf s!"to {s} d65f03c0" == some [("to_int", "hint")]
+#guard ["d 1 w 0 1e620000", "d 1 w 0 1e630000", "d 1 x 0 9e620000", "d 1 x 0 9e630000"].all fun s => tableOf s!"from {s} d65f03c0" == some []
+#guard tableOf "less w 2 d d 0 1e612000 1a9f57e0 d65f03c0" == some []
+#guard tableOf "both w 2 d d 0 1e611800 1e780000 d65f03c0" == some [("fdiv", "hint"), ("to_int", "hint")]
+#guard tableOf "branch d 3 w d d 0 34000060 1e611800 d65f03c0 1e602820 d65f03c0" == some [("fdiv", "hint")]
+#guard tableOf "single s 2 s s 0 1e211800 d65f03c0" == none
 
 end A64Safe.Test

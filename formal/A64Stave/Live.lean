@@ -58,8 +58,8 @@ theorem iter_mono {u : A64Run.Fn} {ps : List Prog} {C' C : Calls} (hc : Below C'
 def quick (u : A64Run.Fn) (ps : List Prog) (C : Calls) (k : Nat) (as : List A64Run.Val) : Option (BitVec u.sig.ret.bits) :=
   bif wdsAre as u.sig.args then iter u ps C k 0 as noMem else none
 
-theorem quick_ok {M : Module} {f : FnId} {u : A64Run.Fn} {ps : List Prog} {C' C : Calls} {cert : Cert} {F : Blocks u.sig.ret} (hb : Below C' C)
-    (hu : u.check ps = true) (hc : check M f u ps cert = true) (he : Eqs u ps C F) {k : Nat} {as : List A64Run.Val} {r : BitVec u.sig.ret.bits}
+theorem quick_ok {fl : Bool} {M : Module} {f : FnId} {u : A64Run.Fn} {ps : List Prog} {C' C : Calls} {cert : Cert} {F : Blocks u.sig.ret} (hb : Below C' C)
+    (hu : u.check ps = true) (hc : checkK fl M f u ps cert = true) (he : Eqs u ps C F) {k : Nat} {as : List A64Run.Val} {r : BitVec u.sig.ret.bits}
     (h : quick u ps C' k as = some r) : as.map A64Run.Val.wd = u.sig.args ∧ F 0 as noMem = some r := by
   unfold quick at h
   cases hw : wdsAre as u.sig.args <;> rw [hw] at h

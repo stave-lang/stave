@@ -28,7 +28,8 @@ def placesOf (l : List String) : List Nat := Id.run do
   return if l.contains "d" then out else []
 
 def parseSlot (s : String) : Slot :=
-  if s.startsWith "@" then .call ((s.drop 1).toString.toNat!) else .word (BitVec.ofNat 32 (parseHex s))
+  if let some d := dataSlot? s then d
+  else if s.startsWith "@" then .call ((s.drop 1).toString.toNat!) else .word (BitVec.ofNat 32 (parseHex s))
 
 partial def readAll (h : IO.FS.Stream) (acc : Array String) : IO (Array String) := do
   let l ← h.getLine
@@ -49,8 +50,9 @@ def main (argv : List String) : IO UInt32 := do
       let rest := rest.drop argc.toNat!
       let cc := (rest.headD "0").toNat!
       let callees := (rest.drop 1).take cc
-      let slots := (rest.drop (1 + cc)).map parseSlot
-      let odd := (rest.drop (1 + cc)).filter (·.startsWith "!")
+      let raw := rest.drop (1 + cc)
+      let slots := (raw.filter (!isDatum ·)).map parseSlot
+      let odd := raw.filter (·.startsWith "!")
       let ds := callees.filterMap fun c => (done.find? fun p => p.1 == c).map (·.2.1)
       if !odd.isEmpty then
         bad := (name, oddsText odd) :: bad
@@ -63,7 +65,7 @@ def main (argv : List String) : IO UInt32 := do
         bad := (name, "arguments on the stack") :: bad
         IO.println s!"{name} refused: arguments on the stack"
       else
-        match plan slots args ((parseW ret).getD .x) (ds.map fun d => ⟨d.lifted.u.sig, d.total⟩) (locs := locs) (fret := ret == "d") with
+        match plan slots args ((parseW ret).getD .x) (ds.map fun d => ⟨d.lifted.u.sig, d.total⟩) (locs := locs) (fret := ret == "d") (data := dataOf raw) with
         | .error e =>
           bad := (name, e.text) :: bad
           IO.println s!"{name} refused: {e.text}"

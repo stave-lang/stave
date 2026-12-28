@@ -1,5 +1,6 @@
 import A64Safe
 import A64Run.Emit
+import A64Run.Why
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -27,10 +28,29 @@ def hexNat? (s : String) : Option Nat :=
 def width? : String → Option Width
   | "w" => some .w
   | "x" => some .x
+  | "d" => some .x
   | _ => none
 
+def placesOf (l : List String) : List Nat :=
+  if l.contains "d" then
+    (l.foldl (fun (o, x, d) a => if a == "d" then (o ++ [d], x, d + 1) else (o ++ [x], x + 1, d)) (([] : List Nat), 0, 64)).1
+  else []
+
+def floatsIn : Prog → List (Width × Nat)
+  | .ret _ | .jump _ _ => []
+  | .bind _ _ k | .callP _ _ _ k | .load _ _ k | .store _ _ _ _ k => floatsIn k
+  | .ite _ a b => floatsIn a ++ floatsIn b
+  | .callT w g _ k => (if fbase ≤ g then [(w, g - fbase)] else []) ++ floatsIn k
+
+def floatRows (ps : List Prog) : List (String × String) :=
+  let l := ps.flatMap floatsIn
+  let toInt := [(Width.x, 10), (Width.x, 11), (Width.w, 0), (Width.w, 1)]
+  (if l.contains (.x, 3) then [("fdiv", "a float division by zero gives an infinity or a NaN; it does not trap, in the old code and in Stave")] else []) ++
+    (if l.any toInt.contains then [("to_int", "a float outside the range of the integer type gives the nearest limit of that type, a NaN gives 0; it does not trap, in the old code and in the printed as|")] else [])
+
 def slot? (s : String) : Option Slot :=
-  if s.startsWith "@" then ((s.drop 1).toString.toNat?).map .call
+  if let some d := dataSlot? s then some d
+  else if s.startsWith "@" then ((s.drop 1).toString.toNat?).map .call
   else ((hexNat? s).filter (· < 2 ^ 32)).map fun n => .word (BitVec.ofNat 32 n)
 
 def isBrk : Slot → Bool
@@ -115,7 +135,10 @@ def read (done : List (String × Item)) : List String → Except String Item
   | name :: ret :: argc :: rest => do
     let some n := argc.toNat? | .error "bad request"
     let some args := (rest.take n).mapM width? | .error "bad argument type"
+    let locs := placesOf (rest.take n)
+    let fret := ret == "d"
     let some ret := width? ret | .error "bad result type"
+    if locs.any fun k => k = 8 ∨ k = 72 then .error "arguments on the stack"
     let rest := rest.drop n
     let some cc := (rest.headD "").toNat? | .error "bad request"
     let callees := (rest.drop 1).take cc
@@ -123,11 +146,11 @@ def read (done : List (String × Item)) : List String → Except String Item
     let ds ← callees.mapM fun g => match done.lookup g with
       | some d => .ok d
       | none => .error s!"callee {g} is not lifted"
-    let some code := raw.mapM slot? | .error s!"relocation or call the reader does not take: {" ".intercalate (raw.filter (·.startsWith "!")).eraseDups}"
+    let some code := (raw.filter (!isDatum ·)).mapM slot? | .error s!"not lifted: {oddsText raw}"
     let brks := code.zipIdx.filterMap fun (s, i) => if isBrk s then some i else none
     let slots := code.map fun s => if isBrk s then .word 0x14000000#32 else s
-    match Plan.plan slots args ret (ds.map fun i => ⟨i.d.lifted.u.sig, i.d.total⟩) with
-    | .error e => .error s!"not lifted: {(repr e).pretty 1000}"
+    match Plan.plan slots args ret (ds.map fun i => ⟨i.d.lifted.u.sig, i.d.total⟩) (locs := locs) (fret := fret) (data := dataOf raw) with
+    | .error e => .error s!"not lifted: {e.text}"
     | .ok l => .ok ⟨⟨name, l, isTotal l⟩, callees, brks, false, true, callsOf ds, args⟩
   | _ => .error "bad request"
 
@@ -209,6 +232,8 @@ def study (done : List (String × Item)) (i : Item) (tries : Nat) : Result := Id
     rows := rows ++ [r]
   if ps.any fun p => !(starts p).isEmpty then
     rows := rows ++ [⟨"", "arrays", "hint", "", s!"array lengths are not in the binary: an index past an end that stays inside the {u.size} bytes of the own frame area shows only where a row crosses or beside lists it"⟩]
+  for (k, text) in floatRows ps do
+    rows := rows ++ [⟨"", k, "hint", "", text⟩]
   for c in wraps do
     if let some x := hit c then rows := rows ++ [⟨hex (4 * pcOf c), "wrap", "hint", "", s!"the result does not fit in the width, often wanted; arguments {valText x.as}"⟩]
   return ⟨{ i with never := clean, quiet := rows.all fun r => r.verdict == "proved" || r.verdict == "absent" || r.verdict == "hint" }, rows, f.cfg, ok, h.hits⟩
@@ -252,7 +277,7 @@ def chunk (r : Result) (ds : List (String × Item)) (proved : Bool) : String := 
       out := out ++ s!"theorem {f}.strict : {all}A64Safe.Strict {f}.unit {f}.progs {C} {ls toString r.cfg.sk} {A64Run.Emit.vals ps} := by\n  kernel_exact A64Safe.strict_all {f}.certified {f}.calls_ok (by kernel_rfl)\n#print axioms {f}.strict\n\n"
       if proved && !i.d.total then
         let post := s!"Post {u.sig.depth} {ls toString u.sig.keep} s t"
-        out := out ++ s!"theorem {f}.never_none : {all}∃ r, {app f ps} = some r := by\n  have h := fun as hw => A64Safe.total_of {f}.checked (by kernel_rfl) {f}.eqs {f}.certified {f}.calls_ok (by kernel_rfl) (by kernel_rfl) as hw\n  intro{String.join (ps.map fun p => " " ++ p.1)}\n  kernel_exact h {A64Run.Emit.vals ps} rfl\n#print axioms {f}.never_none\n\n"
+        out := out ++ s!"theorem {f}.never_none : {all}∃ r, {app f ps} = some r := by\n  have h := fun as hw => A64Safe.total_of {f}.checked (by kernel_rfl) {f}.eqs {f}.certified {f}.calls_ok (by kernel_rfl) (by kernel_rfl) as hw\n{if ps.isEmpty then "" else s!"  intro{String.join (ps.map fun p => " " ++ p.1)}\n"}  kernel_exact h {A64Run.Emit.vals ps} rfl\n#print axioms {f}.never_none\n\n"
         out := out ++ s!"theorem {f}.returns (img : Mem) (base : BitVec 64) (hl : {f}.Loaded img base) (s : State)\n    (hp : Pre img base {u.sig.depth} s){binders ps}{argHyps u.sig ps} :\n    ∃ r k t, {app f ps} = some r ∧ runN k s = some t ∧ {resText u.sig.ret u.sig.fret} = r ∧ {post} := by\n  obtain ⟨r, h⟩ := {app (f ++ ".never_none") ps}\n  obtain ⟨k, t, h1, h2, h3⟩ := (correct_of ({f}.meets hl) {A64Run.Emit.vals ps} hp rfl {tup ps}).1 r (by kernel_exact h)\n  exact ⟨r, k, t, h, h1, h2, h3⟩\n#print axioms {f}.returns\n\n"
     else
       if r.cfg.term then
@@ -263,7 +288,7 @@ def chunk (r : Result) (ds : List (String × Item)) (proved : Bool) : String := 
       out := out ++ s!"theorem {f}.{thmOf h.code} : A64Safe.Shows {f}.unit {f}.progs noCalls {repr (whyOf h.code)} {pcOf h.code} {valSrc h.as} :=\n  A64Safe.shows_of {h.visits + 1} (by kernel_rfl)\n#print axioms {f}.{thmOf h.code}\n\n"
   return out ++ s!"end safe_{f}\n\n"
 where
-  tup (ps : List (String × Width)) : String := "⟨" ++ String.join ((List.range ps.length).map fun i => s!"h{i}, ") ++ "trivial⟩"
+  tup (ps : List (String × Width)) : String := anon ps.length
 
 def provable (i : Item) : Bool :=
   i.brks.isEmpty && i.args.length ≤ 8 && (i.d.total || (i.d.lifted.u.heads.drop 1).all fun h => !h.params.isEmpty)

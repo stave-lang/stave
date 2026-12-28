@@ -25,7 +25,7 @@ def MemOk (size : Nat) (m : Mem) : Prop := ∀ a, size ≤ a.toNat → m a = non
 
 def Holds (m : Mem) (k : Nat) (y : BitVec 32) : Prop := ∀ x, ld32 m (ad k) = some x → x = y
 
-def CellsOk (V : Env) (m : Mem) (Z : Cells) : Prop := ∀ k t, Cells.at Z k = some t → ∃ y : BitVec 32, t.den V = U y ∧ Holds m k y
+def CellsOk (V : VE) (m : Mem) (Z : Cells) : Prop := ∀ k t, Cells.at Z k = some t → ∃ y : BitVec 32, t.den V = U y ∧ Holds m k y
 
 theorem ld32_first {m : Mem} {a : BitVec 64} {v : BitVec 32} (h : ld32 m a = some v) : ∃ b, m a = some b := by
   unfold ld32 State.readU32 at h
@@ -229,7 +229,7 @@ theorem at_lt : ∀ {Z : Cells} {k : Nat} {t : T}, Cells.at Z k = some t → k <
       omega
 
 section
-variable {V : Env} {D : Defs} (hD : DefsOk V D) {i j : T} {n : Nat}
+variable {V : VE} {D : Defs} (hD : DefsOk V D) {i j : T} {n : Nat}
 include hD
 
 theorem isIdx_ok (hi : i.den V = .int (n : Int)) (k : Nat) : (isIdx D i k).den V = .bool (decide (k = n)) := by

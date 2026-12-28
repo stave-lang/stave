@@ -29,32 +29,39 @@ def hyps (d : Done) (f : String) : String :=
   let ps := fnParams d
   s!"(W : Ir.World) \{img : Mem} \{base : BitVec 64} (hl : {f}.Loaded img base) \{s : State}\n    (hp : Pre img base {d.lifted.u.sig.depth} s){binders ps}{argHyps d.lifted.u.sig ps}"
 
-def joinedSrc (pkg n : String) (d : Done) : String :=
+def hypsF (pkg : String) (d : Done) (f : String) : String :=
+  (hyps d f).replace "(W : Ir.World)" s!"(W : Ir.World) (hf : A64Stave.FloatsOk Ir.Code.{pkg}.tab.types W.toFixed)"
+
+def joinedSrc (pkg n : String) (d : Done) (fl : Bool) : String :=
   let f := d.name
   let g := d.lifted.u.sig
+  let hy := if fl then hypsF pkg d f else hyps d f
+  let jo := if fl then "joined_F" else "joined_of"
+  let by_ := if fl then "bytes_ir_F" else "bytes_ir_of"
   let ps := fnParams d
   let call := app f ps
   let post := s!"Post {g.depth} {ls toString g.keep} s t"
   let res := resText g.ret g.fret
-  let hs := String.join ((List.range ps.length).map fun i => s!"h{i}, ")
-  let args := ls (fun (p : String × Width) => s!"A64Stave.U {p.1}") ps
+  let qs := if fl then sigCls g else []
+  let args := ls (fun (p : (String × Width) × Nat) => s!"A64Stave.{if qs.getD p.2 .bits == .dbl then "F64" else "U"} {p.1.1}") ps.zipIdx
   let old (r : String) := s!"∃ k t, runN k s = some t ∧ {res} = {r} ∧ {post}"
-  let new (r : String) := s!"∀ m, Ir.Code.Spec W Ir.Code.{pkg} {irPath pkg n} {args} m\n      fun v n => v = some (A64Stave.U {paren r}) ∧ n = m"
+  let value (r : String) := if fl && resCls g == .dbl then s!"(∃ y, v = some (A64Stave.F64 y) ∧ A64Stave.Near64 {paren r} y)" else s!"v = some (A64Stave.U {paren r})"
+  let new (r : String) := s!"∀ m, Ir.Code.Spec W Ir.Code.{pkg} {irPath pkg n} {args} m\n      fun v n => {value r} ∧ n = m"
   let endless := s!"(∀ k, (runN k s).isSome = true) ∧\n    ∀ m, A64Stave.Endless W Ir.Code.{pkg} {irPath pkg n} {args} m"
-  let use := s!"({f}.same W hl) {vals ps} hp rfl ⟨{hs}trivial⟩"
+  let use := s!"({f}.same W {if fl then "hf " else ""}hl) {vals ps} hp rfl {anon ps.length}"
   let total := isTotal d.lifted
-  let joined := s!"theorem {f}.joined {hyps d f} :\n" ++
+  let joined := s!"theorem {f}.joined {hy} :\n" ++
     (if total then
-      s!"    ({old call}) ∧\n    {new call} := by\n  kernel_exact (A64Stave.joined_of {use}).1 _ rfl\n\n"
+      s!"    ({old call}) ∧\n    {new call} := by\n  kernel_exact (A64Stave.{jo} {use}).1 _ rfl\n\n"
     else if g.exact then
-      s!"    (∀ r, {call} = some r → ({old "r"}) ∧\n    {new "r"}) ∧\n    ({call} = none → {endless}) := by\n  have h := A64Stave.joined_of {use}\n  kernel_exact And.intro h.1 (h.2 rfl)\n\n"
+      s!"    (∀ r, {call} = some r → ({old "r"}) ∧\n    {new "r"}) ∧\n    ({call} = none → {endless}) := by\n  have h := A64Stave.{jo} {use}\n  kernel_exact And.intro h.1 (h.2 rfl)\n\n"
     else
-      s!"    ∀ r, {call} = some r → ({old "r"}) ∧\n    {new "r"} := by\n  kernel_exact (A64Stave.joined_of {use}).1\n\n")
+      s!"    ∀ r, {call} = some r → ({old "r"}) ∧\n    {new "r"} := by\n  kernel_exact (A64Stave.{jo} {use}).1\n\n")
   let free :=
     if total then
-      s!"theorem {f}.bytes_ir {hyps d f} :\n    ∃ r, ({old "r"}) ∧\n    {new "r"} :=\n  ⟨_, {f}.joined W hl hp{String.join (ps.map fun p => " " ++ p.1)}{String.join ((List.range ps.length).map fun i => s!" h{i}")}⟩\n\n"
+      s!"theorem {f}.bytes_ir {hy} :\n    ∃ r, ({old "r"}) ∧\n    {new "r"} :=\n  ⟨_, {f}.joined W {if fl then "hf " else ""}hl hp{String.join (ps.map fun p => " " ++ p.1)}{String.join ((List.range ps.length).map fun i => s!" h{i}")}⟩\n\n"
     else if g.exact then
-      s!"theorem {f}.bytes_ir {hyps d f} :\n    (∃ r, ({old "r"}) ∧\n    {new "r"}) ∨\n    ({endless}) := by\n  kernel_exact A64Stave.bytes_ir_of {use} rfl\n\n"
+      s!"theorem {f}.bytes_ir {hy} :\n    (∃ r, ({old "r"}) ∧\n    {new "r"}) ∨\n    ({endless}) := by\n  kernel_exact A64Stave.{by_} {use} rfl\n\n"
     else ""
   joined ++ free
 where
@@ -100,11 +107,11 @@ def outText (t : Sty) (r : String) : String :=
   | .i16 | .u16 => signText t s!"({r}.setWidth 16)"
   | _ => signText t r
 
-def entryLines (ls : List String) : List (String × Entry) :=
+def entryLines (ls : List String) : List (String × Except String Entry) :=
   ls.filterMap fun l => match (l.splitOn " ").filter (· ≠ "") with
-    | n :: name :: ret :: args => match sty? ret, args.mapM sty? with
-      | some r, some as => some (n, ⟨name, as, r⟩)
-      | _, _ => none
+    | n :: name :: ret :: args => some (n, match sty? ret, args.mapM sty? with
+      | some r, some as => .ok ⟨name, as, r⟩
+      | _, _ => .error s!"no rule for the type {", ".intercalate ((args ++ [ret]).filter fun t => (sty? t).isNone).eraseDups}")
     | _ => none
 
 def entryOk (M : Ir.Module) (n : String) (e : Entry) : Except String Unit :=
@@ -133,7 +140,7 @@ def entrySrc (pkg n : String) (d : Done) (e : Entry) : String :=
   let new (r : String) := s!"∀ m, Ir.Code.Spec W {at_} {args} m\n      fun v n => v = some ({outText e.ret r}) ∧ n = m"
   let ok := s!"theorem {f}.typed_ok : A64Stave.wrapOk {at_} {irPath pkg n} {tys} {styName e.ret} = true := by\n  kernel_exact (Eq.refl true)\n\n"
   let head := s!"theorem {f}.typed (W : Ir.World) \{img : Mem} \{base : BitVec 64} (hl : {f}.Loaded img base) \{s : State}\n    (hp : Pre img base {g.depth} s){bs}{hs} :\n    A64Stave.HasSig {at_} {tys} {styName e.ret} ∧\n"
-  let use := s!"  have h := A64Stave.entry_of ({f}.same W hl) {irPath pkg e.name} {styName e.ret} {vs} {f}.typed_ok rfl hp rfl ⟨{String.join ((List.range as.length).map fun i => s!"h{i}, ")}trivial⟩\n"
+  let use := s!"  have h := A64Stave.entry_of ({f}.same W hl) {irPath pkg e.name} {styName e.ret} {vs} {f}.typed_ok rfl hp rfl {anon as.length}\n"
   ok ++ head ++
     (if isTotal d.lifted then s!"    ({old s!"{call}"}) ∧\n    {new s!"({call})"} := by\n{use}  kernel_exact And.intro h.1 (h.2.1 _ rfl)\n\n"
     else if g.exact then
@@ -144,12 +151,12 @@ def entrySrc (pkg n : String) (d : Done) (e : Entry) : String :=
 def axiomsSrc (d : Done) : String :=
   s!"#print axioms {d.name}.joined\n" ++ (if isTotal d.lifted || d.lifted.u.sig.exact then s!"#print axioms {d.name}.bytes_ir\n" else "")
 
-def one (pkg : String) (all : List Corpus.Item) (es : List (String × Entry)) (i : Corpus.Item) : String :=
+def one (pkg : String) (fs : Corpus.Loosed) (all : List Corpus.Item) (es : List (String × Entry)) (i : Corpus.Item) : String :=
   let d := rename i
   let cs := i.callees.filterMap fun c => (all.find? (·.d.name == c)).map rename
   s!"section {d.name}\n\n" ++ emitFn cs d.name d.lifted ++
     s!"stave_check {d.name} {irPath pkg i.d.name}{String.join (i.callees.map fun c => s!" ({leanName c} {irPath pkg c})")}\n\n" ++
-    joinedSrc pkg i.d.name d ++ axiomsSrc d ++
+    joinedSrc pkg i.d.name d (fs.any (·.1 == i.d.name)) ++ axiomsSrc d ++
     String.join ((es.filter (·.1 == i.d.name)).map fun p => entrySrc pkg i.d.name d p.2) ++ s!"\nend {d.name}\n\n"
 
 end A64Stave.JoinMain
@@ -167,29 +174,41 @@ def main (argv : List String) : IO UInt32 := do
   let .ok [(_, M)] := Ir.Read.numbered [← IO.FS.readBinFile irFile] | IO.eprintln "the IR text was not read as one module"; return 2
   let mut good : List Corpus.Item := []
   let mut bad := 0
+  let mut fs : Corpus.Loosed := []
   for (n, r) in items do
-    let v : Except String Corpus.Item := do
+    let old := fs
+    let v : Except String (Corpus.Item × Corpus.Loosed) := do
       let i ← r.mapError fun w => s!"not lifted: {w}"
       if let some c := i.callees.find? fun c => good.all (·.d.name != c) then .error s!"refused callee {c}"
       if let some w := Corpus.early i then .error s!"refused {w}"
-      match Corpus.verdict M "ops." i with
-      | .ok _ => typed pkg M i.d.name
+      match Corpus.verdict M "ops." i old with
+      | .ok q =>
+        if q.any (·.1 == i.d.name) && !M.tab.target.startsWith "aarch64" then
+          throw s!"refused float operations: the theorem is only for IR made for aarch64, this IR was made for {M.tab.target}"
+        typed pkg M i.d.name
+        return (i, q)
       | .error w => .error s!"refused {w.text (i.d.lifted.u.heads.map (·.pc))}"
-      return i
     match v with
-    | .ok i => good := i :: good; err.putStrLn s!"{n} accepted {leanName n}"
+    | .ok (i, q) => good := i :: good; fs := q; err.putStrLn s!"{n} accepted {leanName n}"
     | .error w => bad := bad + 1; err.putStrLn s!"{n} {w}"
   let all := good.reverse
   if all.isEmpty then return 1
   let mut entries : List (String × Entry) := []
   for (n, e) in wanted do
     if all.any (·.d.name == n) then
-      match (do entryOk M n e; typed pkg M e.name) with
-      | .ok _ => entries := entries ++ [(n, e)]; err.putStrLn s!"{n} typed {e.name}"
+      let v : Except String Entry := do
+        let e ← e
+        if fs.any (·.1 == n) then
+          throw "a function with floats"
+        entryOk M n e
+        typed pkg M e.name
+        return e
+      match v with
+      | .ok e => entries := entries ++ [(n, e)]; err.putStrLn s!"{n} typed {e.name}"
       | .error w => err.putStrLn s!"{n} untyped {w}"
   match irText pkg M (all.map (·.d.name) ++ entries.map (·.2.name)) with
   | .error w => IO.eprintln s!"the IR was not written: {w}"; return 2
   | .ok t => IO.print s!"import A64Stave\nimport IrCode.Text\n\nset_option maxRecDepth 100000\n\n{t}\n"
   IO.print "open A64 A64Run\nset_option linter.unusedVariables false\n\n"
-  for i in all do IO.print (one pkg all entries i)
+  for i in all do IO.print (one pkg fs all entries i)
   return if bad == 0 then 0 else 1

@@ -1,4 +1,4 @@
-import A64Stave.Words
+import A64Stave.FloatVal
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -21,9 +21,28 @@ def O.run (o : O) (k : Ir.Key) (a b : Val) : Val :=
 
 def prod (a b : Val) : Int := a.toInt * b.toInt
 
-def T.den (V : Env) : T → Val
+structure VE where
+  env : Env
+  F : Ir.Fixed
+
+instance : CoeFun VE fun _ => Nat → A64Run.Val := ⟨VE.env⟩
+
+def unF : Val → BitVec 64
+  | .bits bs => BitVec.ofNat 64 (Ir.nat bs)
+  | _ => 0#64
+
+def readK (k : Ir.Key) (r : Ir.Raw) : Val :=
+  match k with
+  | .float _ => .bits (r.at 0 8)
+  | .bool => .bool (r 0 != 0)
+  | .int s w => .int ((IT.mk s w.bits).wrap (r.nat 0 (w.bits / 8)))
+  | _ => .int 0
+
+def laneKey (k : Bool) : Ir.Key := bif k then kF else kI
+
+def T.den (V : VE) : T → Val
   | .lit k z => k.key.val z
-  | .var w i => rd V w i
+  | .var w i => rd V.env w i
   | .tot o k a b => o.run k.key (a.den V) (b.den V)
   | .cast k a => k.key.val (k.key.it.wrap (a.den V).toInt)
   | .div k a b => match Ir.Arith.run k.key.it .div (a.den V).toInt (b.den V).toInt with
@@ -32,9 +51,25 @@ def T.den (V : Env) : T → Val
   | .sel c a b => if (c.den V).isTrue then a.den V else b.den V
   | .wide k l a b => .agg [.int (k.key.it.wrap (prod (a.den V) (b.den V) / 2 ^ k.key.it.bits)), .int (l.key.it.wrap (prod (a.den V) (b.den V)))]
   | .hi k a b => .int (k.key.it.wrap (prod (a.den V) (b.den V) / 2 ^ k.key.it.bits))
+  | .flit n => Ir.bytesF .f64 n
+  | .dbl i => F64 (V.env i).at64
+  | .raw a => U (unF (a.den V))
+  | .ofB a => F64 (BitVec.ofInt 64 (a.den V).toInt)
+  | .fop i a b c => readK i.out (FI.raw V.F i ([a.den V, b.den V, c.den V].take i.arity))
+  | .vs t k a => .bits ((V.F.pure (.lane .vecSplat) [.vec t 2, laneKey k] [a.den V]).at 0 16)
+  | .vb t u k a =>
+    .bits ((V.F.pure (.lane .vecBitcast) [.vec u 2, .vec t 2] [.bits ((V.F.pure (.lane .vecSplat) [.vec t 2, laneKey k] [a.den V]).at 0 16)]).at 0 16)
 
 theorem K.id_inj {a b : K} (h : Nat.beq a.id b.id = true) : a = b := by
   cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
+
+theorem FI.id_inj {a b : FI} (h : Nat.beq a.id b.id = true) : a = b := by
+  have key : ∀ i : FI, FI.ofId i.id = i := by
+    intro i
+    cases i <;> try rfl
+    rename_i s w
+    cases s <;> cases w <;> rfl
+  rw [← key a, ← key b, Nat.eq_of_beq_eq_true h]
 
 theorem O.id_inj {a b : O} (h : Nat.beq a.id b.id = true) : a = b := by
   cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
@@ -67,6 +102,19 @@ theorem T.beq_eq {a : T} : ∀ {b : T}, T.beq a b = true → a = b := by
   | hi k x y hx hy =>
     intro b h; cases b <;> simp only [T.beq, Bool.and_eq_true, Bool.false_eq_true] at h
     rw [K.id_inj h.1, hx h.2.1, hy h.2.2]
+  | flit n => intro b h; cases b <;> simp only [T.beq, Bool.false_eq_true] at h; rw [Nat.eq_of_beq_eq_true h]
+  | dbl i => intro b h; cases b <;> simp only [T.beq, Bool.false_eq_true] at h; rw [Nat.eq_of_beq_eq_true h]
+  | raw x hx => intro b h; cases b <;> simp only [T.beq, Bool.false_eq_true] at h; rw [hx h]
+  | ofB x hx => intro b h; cases b <;> simp only [T.beq, Bool.false_eq_true] at h; rw [hx h]
+  | fop i x y z hx hy hz =>
+    intro b h; cases b <;> simp only [T.beq, Bool.and_eq_true, Bool.false_eq_true] at h
+    rw [FI.id_inj h.1, hx h.2.1, hy h.2.2.1, hz h.2.2.2]
+  | vs t k x hx =>
+    intro b h; cases b <;> simp only [T.beq, Bool.and_eq_true, Bool.false_eq_true, beq_iff_eq] at h
+    rw [Nat.eq_of_beq_eq_true h.1, h.2.1, hx h.2.2]
+  | vb t u k x hx =>
+    intro b h; cases b <;> simp only [T.beq, Bool.and_eq_true, Bool.false_eq_true, beq_iff_eq] at h
+    rw [Nat.eq_of_beq_eq_true h.1, Nat.eq_of_beq_eq_true h.2.1, h.2.2.1, hx h.2.2.2]
 
 theorem Tr.at_push_self {α : Type} : ∀ (d : Nat) (t : Tr α) (i : Nat) (x : α), Tr.at d (Tr.push d t i x) i = x :: Tr.at d t i
   | 0, t, i, x => by cases t <;> rfl
@@ -124,17 +172,17 @@ theorem MEnv.get_ne (S : MEnv) (s : Slot) {j : Nat} (h : s.i ≠ j) : (S.put s).
   | true => exact absurd (Nat.eq_of_beq_eq_true hb) h
   | false => rfl
 
-def DefsOk (V : Env) (D : Defs) : Prop := ∀ h, ∀ d ∈ Tr.at depth D h, d.1.den V = d.2.den V
+def DefsOk (V : VE) (D : Defs) : Prop := ∀ h, ∀ d ∈ Tr.at depth D h, d.1.den V = d.2.den V
 
-theorem defs_nil {V : Env} : DefsOk V .nil := fun _ _ h => by cases h
+theorem defs_nil {V : VE} : DefsOk V .nil := fun _ _ h => by cases h
 
-theorem DefsOk.put {V : Env} {D : Defs} (h : DefsOk V D) {t v : T} (e : t.den V = v.den V) : DefsOk V (D.put t v) := by
+theorem DefsOk.put {V : VE} {D : Defs} (h : DefsOk V D) {t v : T} (e : t.den V = v.den V) : DefsOk V (D.put t v) := by
   intro k d hd
   rcases Tr.mem_push hd with rfl | hd
   · exact e
   · exact h k d hd
 
-theorem foldL_ok {V : Env} {D : List (T × T)} (h : ∀ d ∈ D, d.1.den V = d.2.den V) (t : T) : (foldL D t).den V = t.den V := by
+theorem foldL_ok {V : VE} {D : List (T × T)} (h : ∀ d ∈ D, d.1.den V = d.2.den V) (t : T) : (foldL D t).den V = t.den V := by
   induction D with
   | nil => rfl
   | cons d D ih =>
@@ -144,7 +192,7 @@ theorem foldL_ok {V : Env} {D : List (T × T)} (h : ∀ d ∈ D, d.1.den V = d.2
     | true => exact (h (d, v) List.mem_cons_self).symm.trans (congrArg _ (T.beq_eq hb))
     | false => exact ih fun x hx => h x (List.mem_cons_of_mem _ hx)
 
-theorem fold_ok {V : Env} {D : Defs} (h : DefsOk V D) (t : T) : (fold D t).den V = t.den V := foldL_ok (h _) t
+theorem fold_ok {V : VE} {D : Defs} (h : DefsOk V D) (t : T) : (fold D t).den V = t.den V := foldL_ok (h _) t
 
 theorem un_key (w : Width) : (un w).key.it = IT.mk false w.bits := by cases w <;> rfl
 theorem sg_key (w : Width) : (sg w).key.it = IT.mk true w.bits := by cases w <;> rfl
@@ -162,7 +210,7 @@ theorem quot_aux (a b : Int) (B : Nat) (h1 : -(B : Int) ≤ a) (h2 : a < B) (b0 
     omega
 
 section
-variable {V : Env} {D : Defs} (hD : DefsOk V D) {w : Width} {a b : T} {x y : BitVec w.bits}
+variable {V : VE} {D : Defs} (hD : DefsOk V D) {w : Width} {a b : T} {x y : BitVec w.bits}
 include hD
 
 omit hD in
@@ -608,7 +656,7 @@ theorem hiS {a b : T} {x y : BitVec 64} (ha : a.den V = I x) (hb : b.den V = I y
   rw [BitVec.extractLsb'_toNat, BitVec.toNat_ofInt, BitVec.toNat_ofInt, Nat.shiftRight_eq_div_pow]
   omega
 
-def MEnvOk (V ρ : Env) (S : MEnv) : Prop := ∀ i s, MEnv.get S i = some s → s.t.den V = rd ρ s.w i ∧ Low s.z (ρ i).at64.toNat
+def MEnvOk (V : VE) (ρ : Env) (S : MEnv) : Prop := ∀ i s, MEnv.get S i = some s → s.t.den V = rd ρ s.w i ∧ Low s.z (ρ i).at64.toNat
 
 theorem xE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ (w : Width) (t : T), xE S D e w = some t → t.den V = U (e.ev ρ w) := by
   induction e with

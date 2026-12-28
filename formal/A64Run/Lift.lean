@@ -14,6 +14,7 @@ inductive RV where
   | init (r : Nat)
   | frame (k : Nat)
   | ptr (k s : Nat) (e : E)
+  | page (i : Nat)
   | junk
   deriving DecidableEq, Repr
 
@@ -49,6 +50,7 @@ structure Fn where
   size : Nat
   heads : List Head
   callees : List Callee
+  data : List (BitVec 64) := []
   deriving DecidableEq, Repr
 
 inductive Stop where
@@ -64,6 +66,7 @@ inductive Stop where
   | vector (pc : Nat) (word : BitVec 32)
   | badHead (pc : Nat) (head : Nat)
   | badCall (pc : Nat)
+  | badData (pc : Nat)
   | outside (pc : Nat)
   | fuel
   deriving DecidableEq, Repr
@@ -576,6 +579,7 @@ def okRV (as : List (Width × E)) : RV → RV → Bool
   | .junk, _ => true
   | .init r, .init r' => r == r'
   | .frame k, .frame k' => k == k'
+  | .page i, .page i' => i == i'
   | .ptr k s (.var .x j), .frame k' => okPtr as k s j k' s (.lit 0)
   | .ptr k s (.var .x j), .ptr k' s' e => okPtr as k s j k' s' e
   | .full (.lit n), .full (.lit n') => n == n'
@@ -918,6 +922,18 @@ def floatI (pc : Nat) (w : BitVec 32) (st : St) (k : St → Res) : Res :=
     | some (.rhs r, t) => (k (putF { st with n := st.n + 1 } (.var .x st.n) t)).map (.bind .x r)
     | some (.call v g as, t) => (k (putF { st with n := st.n + 1 } (.var v st.n) t)).map (.callT v g as)
 
+def pageKey (u : Fn) (i : Nat) : Option Nat :=
+  match u.code[i]? with
+  | some (.page _ k) => some k
+  | _ => none
+
+def dataI (u : Fn) (pc : Nat) (st : St) (rt rn : Reg) (k : Nat) (go : St → Res) : Res :=
+  match getR st.regs rn.toNat, u.data[k]? with
+  | .page i, some v =>
+    if pageKey u i = some k ∧ rn ≠ 31#5 then go { st with regs := putR st.regs (vkey rt) (.full (.lit v.toNat)) }
+    else .error (.badData pc)
+  | _, _ => .error (.badData pc)
+
 def lift (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat → St → Res
   | 0, _, _, _ => .error .fuel
   | f + 1, first, pc, st =>
@@ -927,6 +943,8 @@ def lift (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat �
       match u.code[pc]? with
       | none => .error (.outside pc)
       | some (.call g) => callI u pc st g (lift u arrive f false (pc + 1))
+      | some (.page rd _) => lift u arrive f false (pc + 1) { st with regs := putR st.regs rd.toNat (.page pc) }
+      | some (.loadD rt rn k) => dataI u pc st rt rn k (lift u arrive f false (pc + 1))
       | some (.word w) =>
         match decode w with
         | none =>

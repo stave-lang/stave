@@ -123,6 +123,8 @@ def look (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat �
       match u.code[pc]? with
       | none => .error (.outside pc)
       | some (.call g) => (callI u pc st g (look u arrive f false (pc + 1))).map (told pc [])
+      | some (.page rd _) => (look u arrive f false (pc + 1) { st with regs := putR st.regs rd.toNat (.page pc) }).map (told pc [])
+      | some (.loadD rt rn k) => (dataI u pc st rt rn k (look u arrive f false (pc + 1))).map (told pc [])
       | some (.word w) =>
         match decode w with
         | none =>

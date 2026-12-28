@@ -6,6 +6,9 @@ import A64Stave.Test.Frame
 import A64Stave.Test.Endless
 import A64Stave.Test.Fixed
 import A64Stave.Test.Forms
+import A64Stave.Test.PrintFloat
+import A64Stave.Test.Float
 import A64Stave.Test.Sign
 import A64Stave.Test.RefineCorpus
 import A64Stave.Test.RefineOwn
+import A64Stave.Test.Data

@@ -1,7 +1,8 @@
 import A64Run.Check
 import A64Stave.Live
 import A64Stave.Loose
-import A64Stave.Find
+import A64Stave.FloatFind
+import A64Stave.FloatMeets
 import IrCode.Text
 
 set_option autoImplicit false
@@ -16,6 +17,7 @@ deriving instance ToExpr for Loc
 deriving instance ToExpr for Cl
 deriving instance ToExpr for Site
 deriving instance ToExpr for Cert
+deriving instance ToExpr for Marks
 
 namespace Cmd
 
@@ -30,13 +32,29 @@ unsafe def verdictImpl (mod fn unit : Name) (gs : List Name) : MetaM (Except Why
   let u ← evalConst A64Run.Fn unit
   let ps := progsOf u
   let gs ← gs.mapM fun g => evalConst Ir.FnId g
-  return match Cert.find M f u ps gs with
+  return match Cert.find false M f u ps gs with
     | .error w => .error w
     | .ok c => match run M f u ps c with
       | .ok _ => .ok c
       | .error w => .error w
 
 @[implemented_by verdictImpl] opaque verdict (mod fn unit : Name) (gs : List Name) : MetaM (Except Why Cert)
+
+unsafe def verdictFImpl (mod fn unit : Name) (gs : List Name) (ls : List (List Bool)) : MetaM (Except Why (Cert × Marks)) := do
+  let M ← evalConst Ir.Module mod
+  let f ← evalConst Ir.FnId fn
+  let u ← evalConst A64Run.Fn unit
+  let gs ← gs.mapM fun g => evalConst Ir.FnId g
+  return findF M f u (progsOf u) gs ls
+
+@[implemented_by verdictFImpl] opaque verdictF (mod fn unit : Name) (gs : List Name) (ls : List (List Bool)) : MetaM (Except Why (Cert × Marks))
+
+unsafe def looseImpl (g : Name) : MetaM (Option (List Bool)) := do
+  if (← getEnv).contains (.str g "ir") then return none
+  let some c := (← getConstInfo (.str g "marks")).value? | return none
+  return some (← evalExpr Marks (mkConst ``Marks) c).loose
+
+@[implemented_by looseImpl] opaque loose (g : Name) : MetaM (Option (List Bool))
 
 def inputs (ws : List A64.Width) : List (List A64Run.Val) :=
   let row (g : Nat → Nat) : List A64Run.Val := ws.zipIdx.map fun (w, i) => A64Run.Val.mk w (BitVec.ofNat w.bits (g i))
@@ -64,6 +82,64 @@ def moduleOf : Name → Option Name
   | .str p _ => moduleOf p
   | _ => none
 
+def callEqs (gs : Array Ident) (u : A64Run.Fn) : CommandElabM (Array Term) := do
+  let mut alls : Array Term := #[]
+  for j in [0:gs.size] do
+    let some c := u.callees[j]? | throwError "stave_check: missing callee"
+    let g : Ident := gs[j]!
+    let xs := (Array.range c.sig.args.length).map fun k => mkIdent (Name.mkSimple s!"x{k}")
+    let ts ← c.sig.args.toArray.mapM fun k => if k == .w then `(BitVec 32) else `(BitVec 64)
+    let r ← if c.sig.ret == .w then `(BitVec 32) else `(BitVec 64)
+    let call ← `($g $xs*)
+    let res ← if c.total then `(some $call) else pure call
+    let refl ← `(@Eq.refl (Option $r) $res)
+    alls := alls.push (← (xs.zip ts).foldrM (fun (x, t) acc => `(fun ($x : $t) => $acc)) refl)
+  return alls
+
+def floatCheck (f p : Ident) (gs qs : Array Ident) (mod fn : Name) (u : A64Run.Fn) : CommandElabM Unit := do
+  let n := f.getId
+  let sub (s : String) : Ident := mkIdent (.str n s)
+  let qn ← qs.mapM fun q => resolveGlobalConstNoOverload q
+  let ls ← gs.mapM fun g => liftTermElabM <| loose g.getId
+  let (cert, marks) ← match ← liftTermElabM <| verdictF mod fn (.str n "unit") qn.toList (ls.toList.map (·.getD [])) with
+    | .ok c => pure c
+    | .error w => throwErrorAt f "the checker refuses {n}: {w.text}"
+  liftTermElabM <| A64Run.Check.addDef (.str n "cert") (mkConst ``Cert) (A64Run.Check.rawNats (toExpr cert))
+  liftTermElabM <| A64Run.Check.addDef (.str n "marks") (mkConst ``Marks) (A64Run.Check.rawNats (toExpr marks))
+  let total := !((← getConstInfo (.str n "blocks")).type.isAppOf ``A64Run.Blocks)
+  let den ← if total then `(fun as => some ($(sub "blocks") 0 as)) else `(fun as => $(sub "blocks") 0 as A64Run.noMem)
+  let m := mkIdent mod
+  elabCommand (← `(theorem $(sub "accepted") :
+    A64Stave.checkF $m $p $(sub "unit") $(sub "progs") $(sub "cert") $(sub "marks") = true := by kernel_rfl))
+  let alls ← callEqs gs u
+  let hg ← if gs.isEmpty then `(A64Stave.calleesF_nil rfl) else do
+    let mut parts ← `(trivial)
+    for i in [0:gs.size] do
+      let j := gs.size - 1 - i
+      let g := gs[j]!.getId
+      let one ← match ls[j]! with
+        | some _ => `($(mkIdent (.str g "irf")) W hf)
+        | none => `(A64Stave.meetsF_int (by kernel_rfl) ($(mkIdent (.str g "ir")) W))
+      parts ← `(And.intro (A64Stave.MeetsF.congr $one (by kernel_exact $(alls[j]!))) $parts)
+    `(A64Stave.calleesF_of $parts)
+  let flt ← `(A64Run.floatOk_of (by kernel_exact A64Run.fop_refl .w) (by kernel_exact A64Run.fop_refl .x))
+  elabCommand (← `(theorem $(sub "irf") (W : Ir.World) (hf : A64Stave.FloatsOk ($m).tab.types W.toFixed) :
+    A64Stave.MeetsF W $m $p ($(sub "unit")).sig ($(sub "marks")).loose $den :=
+    A64Stave.meetsF_of (cert := $(sub "cert")) (mk := $(sub "marks")) hf $flt $(sub "checked") $(sub "accepted") $(sub "eqs") $(sub "least") $hg))
+  elabCommand (← `(theorem $(sub "same") (W : Ir.World) (hf : A64Stave.FloatsOk ($m).tab.types W.toFixed) {img : A64Run.Mem} {base : BitVec 64}
+    (h : $(sub "Loaded") img base) : A64Stave.SameF W $m $p ($(sub "unit")).sig ($(sub "marks")).loose img base $den :=
+    A64Stave.sameF_of (cert := $(sub "cert")) (mk := $(sub "marks")) hf $flt $(sub "checked") $(sub "accepted") $(sub "eqs") $(sub "least") $hg
+      ($(sub "meets") h)))
+  unless total do
+    logWarningAt f m!"{n}: no {n}.live for a function with floats"
+  let l := Loose.of u (progsOf u)
+  if l.out + l.raw != 0 then
+    logWarningAt f m!"{n}: the theorem is silent on inputs that leave the frame or read a byte never written; {l.text}"
+
+def floats (n : Name) (gs : Array Ident) (u : A64Run.Fn) : CommandElabM Bool := do
+  let env ← getEnv
+  return needsF u (progsOf u) || gs.any fun g => env.contains (.str g.getId "irf")
+
 end Cmd
 
 syntax "stave_check " ident ident (ppSpace "(" ident ident ")")* : command
@@ -74,12 +150,15 @@ elab_rules : command
     let sub (s : String) : Ident := mkIdent (.str n s)
     let fn ← resolveGlobalConstNoOverload p
     let some mod := Cmd.moduleOf fn | throwErrorAt p "the IR function must be named MODULE.at.NAME"
+    let u ← liftTermElabM <| A64Run.Check.evalFn (.str n "unit")
+    if ← Cmd.floats n gs u then
+      Cmd.floatCheck f p gs qs mod fn u
+      return
     let qn ← qs.mapM fun q => resolveGlobalConstNoOverload q
     let cert ← match ← liftTermElabM <| Cmd.verdict mod fn (.str n "unit") qn.toList with
       | .ok c => pure c
       | .error w => throwErrorAt f "the checker refuses {n}: {w.text}"
     liftTermElabM <| A64Run.Check.addDef (.str n "cert") (mkConst ``Cert) (A64Run.Check.rawNats (toExpr cert))
-    let u ← liftTermElabM <| A64Run.Check.evalFn (.str n "unit")
     let l := Loose.of u (Cmd.progsOf u)
     if l.out + l.raw != 0 then
       logWarningAt f m!"{n}: the theorem is silent on inputs that leave the frame or read a byte never written; {l.text}"
@@ -87,17 +166,7 @@ elab_rules : command
     let den ← if total then `(fun as => some ($(sub "blocks") 0 as)) else `(fun as => $(sub "blocks") 0 as A64Run.noMem)
     let m := mkIdent mod
     elabCommand (← `(theorem $(sub "accepted") : A64Stave.check $m $p $(sub "unit") $(sub "progs") $(sub "cert") = true := by kernel_rfl))
-    let mut alls : Array Term := #[]
-    for j in [0:gs.size] do
-      let some c := u.callees[j]? | throwError "stave_check: missing callee"
-      let g : Ident := gs[j]!
-      let xs := (Array.range c.sig.args.length).map fun k => mkIdent (Name.mkSimple s!"x{k}")
-      let ts ← c.sig.args.toArray.mapM fun k => if k == .w then `(BitVec 32) else `(BitVec 64)
-      let r ← if c.sig.ret == .w then `(BitVec 32) else `(BitVec 64)
-      let call ← `($g $xs*)
-      let res ← if c.total then `(some $call) else pure call
-      let refl ← `(@Eq.refl (Option $r) $res)
-      alls := alls.push (← (xs.zip ts).foldrM (fun (x, t) acc => `(fun ($x : $t) => $acc)) refl)
+    let alls ← Cmd.callEqs gs u
     let hg ← if gs.isEmpty then `(A64Stave.irCallees_nil rfl) else do
       let mut parts ← `(trivial)
       for i in [0:gs.size] do

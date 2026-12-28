@@ -95,8 +95,8 @@ def Port.lost (p : Port) : String :=
   s!"(∀ k, (A64Run.runN k s).isSome = true) ∧ ∀ m, A64Stave.Endless W {p.mod} {p.id} {p.vals} m"
 
 def Port.use (p : Port) : String :=
-  let hs := String.join ((List.range p.args.length).map fun i => s!"h{i}, ")
-  s!"(({p.f}.refined W)) ({p.f}.meets hl) {p.regs} hp rfl ⟨{hs}trivial⟩"
+  let hs := if p.args.isEmpty then "trivial" else "⟨" ++ String.join ((List.range p.args.length).map fun i => s!"h{i}, ") ++ "trivial⟩"
+  s!"(({p.f}.refined W)) ({p.f}.meets hl) {p.regs} hp rfl {hs}"
 
 def Port.joined (p : Port) : String :=
   let head := s!"theorem {p.f}.port_joined {p.hyps} :\n"

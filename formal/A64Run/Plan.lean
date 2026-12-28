@@ -108,7 +108,7 @@ structure Node where
 instance : Inhabited Slot := ⟨.word 0#32⟩
 instance : Inhabited Node := ⟨⟨default, none, [], [], []⟩⟩
 instance : Inhabited Sig := ⟨{ args := [], ret := .x, depth := 0, keep := [], exact := true }⟩
-instance : Inhabited Fn := ⟨⟨[], default, 0, 0, [], []⟩⟩
+instance : Inhabited Fn := ⟨⟨[], default, 0, 0, [], [], []⟩⟩
 instance : Inhabited Head := ⟨⟨0, [], ⟨0, [], .junk, 0, []⟩⟩⟩
 
 def node (callees : List Callee) (len : Nat) (fret : Bool) (pc : Nat) (sl : Slot) : Node :=
@@ -118,6 +118,8 @@ def node (callees : List Callee) (len : Nat) (fret : Bool) (pc : Nat) (sl : Slot
     let args := (c.map fun c => (List.range c.sig.args.length).map c.sig.key).getD []
     let keep := (c.map fun c => c.sig.keep).getD []
     ⟨sl, none, [pc + 1], args, (flagsReg :: (List.range 31).filter fun r => !keep.contains r || r == 30) ++ ((List.range 32).map (64 + ·)).filter fun r => !keep.contains r⟩
+  | .page rd _ => ⟨sl, none, [pc + 1].filter (· < len), [], [rd.toNat]⟩
+  | .loadD rt rn _ => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rt]⟩
   | .word w =>
     match decode w with
     | none => if let some d := decodeDM w then ⟨sl, some (asInt d), [pc + 1].filter (· < len), (useDefD d).1, (useDefD d).2⟩ else
@@ -258,12 +260,14 @@ def encRV : RV → Width × E
   | .init r => (.x, .bin .sar (.lit 1000000) (.lit r))
   | .frame k => (.x, .bin .sar (.lit 1001000) (.lit k))
   | .ptr k s e => (.x, .bin .sar (.lit (1003000 + s)) (.bin .add (.lit k) e))
+  | .page i => (.x, .bin .sar (.lit 1004000) (.lit i))
   | .junk => (.x, .bin .sar (.lit 1002000) (.lit 0))
 
 def decRV : Width × E → RV
   | (_, .bin .sar (.lit 1000000) (.lit r)) => .init r
   | (_, .bin .sar (.lit 1001000) (.lit k)) => .frame k
   | (_, .bin .sar (.lit 1002000) _) => .junk
+  | (_, .bin .sar (.lit 1004000) (.lit i)) => .page i
   | (.x, .bin .sar (.lit n) (.bin .add (.lit k) e)) =>
     if 1003000 ≤ n ∧ n < 1003064 then .ptr k (n - 1003000) e else .full (.bin .sar (.lit n) (.bin .add (.lit k) e))
   | (.x, e) => .full e
@@ -293,6 +297,7 @@ inductive Abs where
   | init (r : Nat)
   | frame (k : Nat)
   | ptr (k s : Nat)
+  | page (i : Nat)
   | junk
   deriving DecidableEq, Repr, Inhabited
 
@@ -303,6 +308,7 @@ def absOf : RV → Abs
   | .init r => .init r
   | .frame k => .frame k
   | .ptr k s _ => .ptr k s
+  | .page i => .page i
   | .junk => .junk
 
 def scaleOf (k k' : Nat) : Nat :=
@@ -383,6 +389,7 @@ def inst (a : Abs) (n : Nat) : RV × List Width :=
   | .init r => (.init r, [])
   | .frame k => (.frame k, [])
   | .ptr k s => (.ptr k s (.var .x n), [.x])
+  | .page i => (.page i, [])
   | .junk => (.junk, [])
 
 def instT (pc : Nat) (t : Tmpl) : Head × List String := Id.run do
@@ -447,7 +454,7 @@ def written (ns : Array Node) (seen : Array Bool) : List Nat := Id.run do
   return w
 
 def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat) (zoned : Bool)
-    (locs : List Nat) (fret : Bool) :
+    (locs : List Nat) (fret : Bool) (data : List (BitVec 64)) :
     Except Stop Lifted := do
   let ns := (code.zipIdx.map fun (s, i) => node callees code.length fret i s).toArray
   let seen := reachFrom ns [0] fun _ => false
@@ -482,7 +489,7 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
     | b :: rest =>
       work := rest
       let hs := mk tm
-      let u : Fn := ⟨code, sig, lo, size, hs, callees⟩
+      let u : Fn := ⟨code, sig, lo, size, hs, callees, data⟩
       let h := hs[b]!
       let p ← lift u (fun h _ st => .ok (.jump h (encSt st))) (code.length + 1) true h.pc h.st
       for (j, as) in jumps p do
@@ -499,7 +506,7 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
   let tm' := used.filterMap fun i => tm[i]!
   let hs := base :: ((cuts'.zip tm').map fun (pc, t) => (instT pc t).1)
   let nm := ((List.range args.length).map fun i => let k := locs.getD i i; if k < 64 then s!"x{k}" else s!"d{k - 64}") :: ((cuts'.zip tm').map fun (pc, t) => (instT pc t).2)
-  let u : Fn := ⟨code, sig, lo, size, hs, callees⟩
+  let u : Fn := ⟨code, sig, lo, size, hs, callees, data⟩
   let bodies ← hs.mapM fun h => lift u (jumpTo hs) (code.length + 1) true h.pc h.st
   return ⟨u, bodies, nm⟩
 
@@ -507,12 +514,12 @@ def Lifted.total (l : Lifted) : Bool :=
   l.bodies.all Prog.total
 
 def plan (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat := 6)
-    (locs : List Nat := []) (fret : Bool := false) :
+    (locs : List Nat := []) (fret : Bool := false) (data : List (BitVec 64) := []) :
     Except Stop Lifted :=
-  match attempt code args ret callees cutMin false locs fret with
+  match attempt code args ret callees cutMin false locs fret data with
   | .ok l => .ok l
   | .error e =>
-    match attempt code args ret callees cutMin true locs fret with
+    match attempt code args ret callees cutMin true locs fret data with
     | .ok l => .ok l
     | .error e' => .error (if e.pc ≤ e'.pc then e' else e)
 

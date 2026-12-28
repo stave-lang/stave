@@ -570,8 +570,12 @@ elab_rules : command
       cs := cs.push (mkIdent (Name.mkSimple s!"c{i}"))
       hs := hs.push (mkIdent (Name.mkSimple s!"h{i}"))
     let flt ← `(floatOk_of (by kernel_exact fop_refl .w) (by kernel_exact fop_refl .x))
+    let ds := (Array.range u.data.length).map fun i => mkIdent (Name.mkSimple s!"d{i}")
     let prf ← if gs.size == 0 then
-        `(fun h => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") h (callees_of trivial) $flt)
+        if ds.isEmpty then
+          `(fun h => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") ⟨_, h, holds_nil⟩ (callees_of trivial) $flt)
+        else
+          `(fun ⟨$ds,*, h, hd⟩ => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") ⟨_, h, hd⟩ (callees_of trivial) $flt)
       else do
         let mut parts ← `(trivial)
         for i in [0:gs.size] do
@@ -586,7 +590,10 @@ elab_rules : command
           let refl ← `(@Eq.refl (Option $r) $res)
           let all ← (xs.zip ts).foldrM (fun (x, t) acc => `(fun ($x : $t) => $acc)) refl
           parts ← `(And.intro (Meets.congr ($g $(hs[j]!)) (by kernel_exact $all)) $parts)
-        `(fun ⟨$cs,*, h, $hs,*⟩ => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") h (callees_of $parts) $flt)
+        if ds.isEmpty then
+          `(fun ⟨$cs,*, h, $hs,*⟩ => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") ⟨_, h, holds_nil⟩ (callees_of $parts) $flt)
+        else
+          `(fun ⟨$cs,*, $ds,*, h, hd, $hs,*⟩ => meets_ok $(sub "checked") $(sub "eqs") $(sub "least") ⟨_, h, hd⟩ (callees_of $parts) $flt)
     elabCommand (← `(theorem $(sub "meets") {img : Mem} {base : BitVec 64} :
       $(sub "Loaded") img base → Meets img base ($(sub "unit")).sig $den := $prf))
 

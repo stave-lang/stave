@@ -28,6 +28,7 @@ inductive Why where
   | load (n : Nat)
   | store (n : Nat)
   | silent
+  | nan (s : String)
   | near (n : Nat) (miss : List Nat) (e : Why)
   | head (h : Nat) (e : Why)
   deriving Repr
@@ -60,6 +61,7 @@ def Why.plain : Why → String
   | .load _ => "a load from the stack area at a place the checker does not know"
   | .store _ => "a store to the stack area at a place the checker does not know"
   | .silent => "a callee or a stack access can leave this function without a result, and its statement has no room for that"
+  | .nan s => s
   | .near _ _ e => e.plain
   | .head _ e => e.plain
 
@@ -84,6 +86,7 @@ def kOf (B : Tables) (t : Option Ir.Ty) : Option K := t.bind fun t => K.of (B.ty
 def opndT (B : Tables) (I : IEnv) : Opnd → Option T
   | .val v => IEnv.get I v
   | .int z (some t) => (K.of (B.types.key t)).map fun k => lit k z
+  | .float .f64 n => some (.flit n)
   | _ => none
 
 def opndsT (B : Tables) (I : IEnv) : List Opnd → Option (List T)
@@ -135,7 +138,86 @@ def wideK (B : Tables) (k : K) (t : Option Ir.Ty) : Option K :=
     | _, _ => none
   | _ => none
 
-def valT (B : Tables) (D : Defs) (I : IEnv) (i : Inst) : Except Why T :=
+def isI64 : Ir.Key → Bool
+  | .int true .w64 => true
+  | _ => false
+
+def isU64 : Ir.Key → Bool
+  | .int false .w64 => true
+  | _ => false
+
+def FI.of (op : Ir.Op) (k : Ir.Key) (ks : List Ir.Key) : Option FI :=
+  match op, ks with
+  | .arith .neg, [a] => bif isF64 k && isF64 a then some .neg else none
+  | .arith .add, [a, b] => bif isF64 k && (isF64 a && isF64 b) then some .add else none
+  | .arith .sub, [a, b] => bif isF64 k && (isF64 a && isF64 b) then some .sub else none
+  | .arith .mul, [a, b] => bif isF64 k && (isF64 a && isF64 b) then some .mul else none
+  | .arith .div, [a, b] => bif isF64 k && (isF64 a && isF64 b) then some .div else none
+  | .flt .abs, [a] => bif isF64 k && isF64 a then some .abs else none
+  | .flt .fma, [a, b, c] => bif isF64 k && (isF64 a && (isF64 b && isF64 c)) then some .fma else none
+  | .total o, [a, b] =>
+    bif isF64 a && isF64 b then
+      match k, o with
+      | .bool, .lt => some .lt
+      | .bool, .le => some .le
+      | .bool, .eq => some .eq
+      | .bool, .ne => some .ne
+      | .bool, .gt => some .gt
+      | .bool, .ge => some .ge
+      | _, _ => none
+    else none
+  | .cast .exact, [a] => bif isF64 k && isI64 a then some .exact else none
+  | .cast .round, [a] => bif isF64 k && isI64 a then some .round else none
+  | .cast .sat, [a] =>
+    bif isF64 a then
+      match k with
+      | .int false .w32 => some (.sat false .w)
+      | .int false .w64 => some (.sat false .x)
+      | .int true .w32 => some (.sat true .w)
+      | .int true .w64 => some (.sat true .x)
+      | _ => none
+    else none
+  | _, _ => none
+
+def vec2 (B : Tables) (t : Nat) : Option Nat :=
+  match B.types.key t with
+  | .vec u n => bif Nat.beq n 2 && Nat.beq (B.types.lay t).size 16 then some u else none
+  | _ => none
+
+def valV (B : Tables) (D : Defs) (I : IEnv) (i : Inst) : Option T :=
+  match i.op, i.tys, i.args with
+  | .lane .vecSplat, [some s], [a] =>
+    (opndT B I a).bind fun a => (vec2 B (i.ty.getD 0)).bind fun u =>
+      bif isF64 (B.types.key s) then some (.vs u true a) else bif isU64 (B.types.key s) then some (.vs u false a) else none
+  | .lane .vecBitcast, [some s], [a] =>
+    match opndT B I a, vec2 B (i.ty.getD 0), vec2 B s with
+    | some (.vs t k a), some u, some t' => bif Nat.beq t t' then some (.vb t u k a) else none
+    | _, _, _ => none
+  | .lane .vecExtract, [some s, some j], [a, .int (.ofNat 0) (some j')] =>
+    match opndT B I a, vec2 B s with
+    | some (.vb t u true a), some u' =>
+      bif Nat.beq u u' && (isF a && (isU64 (B.types.key (i.ty.getD 0)) && (isU64 (B.types.key u) && (isF64 (B.types.key t) &&
+        (isI64 (B.types.key j).plain && isI64 (B.types.key j').plain))))) then some (rawT a) else none
+    | some (.vb t u false a), some u' =>
+      bif Nat.beq u u' && (ranged .u64 a && (isF64 (B.types.key (i.ty.getD 0)) && (isF64 (B.types.key u) && (isU64 (B.types.key t) &&
+        (isI64 (B.types.key j).plain && isI64 (B.types.key j').plain))))) then some (argF D a) else none
+    | _, _ => none
+  | _, _, _ => none
+
+def inf (fl : Bool) (t : T) : T := bif fl then infT t else t
+
+def valF (fl : Bool) (B : Tables) (D : Defs) (I : IEnv) (i : Inst) : Except Why T :=
+  match FI.of i.op (B.types.key (i.ty.getD 0)) ((Ir.Code.keys B i.tys).map Ir.Key.plain) with
+  | some f =>
+    match opndsT B I i.args with
+    | some ts => bif Nat.beq ts.length f.arity then .ok (inf fl (fold D (.fop f (ts.getD 0 nilT) (ts.getD 1 nilT) (ts.getD 2 nilT)))) else .error (.value i.res)
+    | none => .error (.value i.res)
+  | none =>
+    match (bif fl then valV B D I i else none) with
+    | some t => .ok (fold D t)
+    | none => .error (.inst i.res)
+
+def valT (fl : Bool) (B : Tables) (D : Defs) (I : IEnv) (i : Inst) : Except Why T :=
   bif Ir.Code.exactOp B i.op i.ty i.tys then
     match i.op, i.args with
     | .total .mulWide, [a, b] =>
@@ -174,10 +256,11 @@ def valT (B : Tables) (D : Defs) (I : IEnv) (i : Inst) : Except Why T :=
       | some (.wide k _ a b) => .ok (fold D (.hi k a b))
       | _ => .error (.value i.res)
     | _, _ => .error (.inst i.res)
-  else .error (.inst i.res)
+  else valF fl B D I i
 
 inductive Loc where
   | par (j : Nat)
+  | dbl (j : Nat)
   | lit (k : K) (z : Int)
   deriving Repr
 
@@ -194,10 +277,12 @@ structure Site where
   deriving Repr
 
 structure Ctx where
+  fl : Bool
   M : Module
   f : FnId
   cs : List (A64Run.Callee × FnId)
   rw : Width
+  rc : Cls
   size : Nat
   params : List (List Width)
   sites : List Site
@@ -241,16 +326,20 @@ def widthsAre : List (Width × T) → List Width → Bool
   | a :: as, w :: ws => Nat.beq (wid a.1) (wid w) && widthsAre as ws
   | _, _ => false
 
-def arrive (as : List (Width × T)) (I : IEnv) : List (Vid × Loc) → Bool
+def arrive (fl : Bool) (D : Defs) (as : List (Width × T)) (I : IEnv) : List (Vid × Loc) → Bool
   | [] => true
   | (v, .par j) :: l =>
     (match IEnv.get I v, as[j]? with
       | some t, some a => T.beq t a.2
-      | _, _ => false) && arrive as I l
+      | _, _ => false) && arrive fl D as I l
+  | (v, .dbl j) :: l =>
+    (match fl, IEnv.get I v, as[j]? with
+      | true, some t, some a => T.beq t (argF D a.2)
+      | _, _, _ => false) && arrive fl D as I l
   | (v, .lit k z) :: l =>
     (match IEnv.get I v with
       | some t => T.beq t (A64Stave.lit k z)
-      | _ => false) && arrive as I l
+      | _ => false) && arrive fl D as I l
 
 def arriveC (I : IEnv) : Cells → List Cl → Bool
   | [], [] => true
@@ -267,7 +356,7 @@ def arriveC (I : IEnv) : Cells → List Cl → Bool
 
 def St.lands (c : Ctx) (st : St) (h : Nat) (as : List (Width × E)) : Bool :=
   match c.sites[h]?, c.params[h]?, xArgs st.S st.D as with
-  | some s, some ws, some as => widthsAre as ws && (arrive as st.I s.locs && arriveC st.I st.Z s.cells)
+  | some s, some ws, some as => widthsAre as ws && (arrive c.fl st.D as st.I s.locs && arriveC st.I st.Z s.cells)
   | _, _, _ => false
 
 def isBlk (c : Ctx) (h : Nat) (b : Bid) : Bool :=
@@ -275,24 +364,43 @@ def isBlk (c : Ctx) (h : Nat) (b : Bid) : Bool :=
   | some s => Nat.beq s.blk b
   | none => false
 
-def paramsAre (B : Tables) : List Ir.Ty → List (Width × T) → Bool
-  | [], [] => true
-  | t :: ts, a :: as =>
-    (match K.of (B.types.key t) with
-      | some k => Nat.beq k.id (un a.1).id
-      | none => false) && paramsAre B ts as
-  | _, _ => false
+def clsKey : Cls → Width → Ir.Key
+  | .dbl, _ => kF
+  | .bits, w => (un w).key
 
-def tyIs (B : Tables) (w : Width) (t : Option Ir.Ty) : Bool :=
-  match kOf B t with
-  | some k => Nat.beq k.id (un w).id
+def keyIs (c : Cls) (w : Width) (k : Ir.Key) : Bool :=
+  match c, w with
+  | .dbl, .x => isF64 k
+  | .dbl, .w => false
+  | .bits, w => match K.of k with
+    | some k => Nat.beq k.id (un w).id
+    | none => false
+
+def paramsC (B : Tables) : List Ir.Ty → List Cls → List Width → Bool
+  | [], [], [] => true
+  | t :: ts, c :: cs, w :: ws => keyIs c w (B.types.key t) && paramsC B ts cs ws
+  | _, _, _ => false
+
+def paramsAre (B : Tables) (ts : List Ir.Ty) (as : List (Width × T)) : Bool :=
+  paramsC B ts (as.map fun _ => .bits) (as.map (·.1))
+
+def tyIs (B : Tables) (c : Cls) (w : Width) : Option Ir.Ty → Bool
+  | some t => keyIs c w (B.types.key t)
   | none => false
+
+def argK (fl : Bool) (g : A64Run.Sig) : List Cls := bif fl then sigCls g else g.args.map fun _ => .bits
+def resK (fl : Bool) (g : A64Run.Sig) : Cls := bif fl then resCls g else .bits
+
+def toCs (fl : Bool) (D : Defs) : List Cls → List (Width × T) → List (Width × T)
+  | c :: cs, a :: as => (a.1, toC fl D c a.2) :: toCs fl D cs as
+  | _, as => as
 
 def callOk (c : Ctx) (st : St) (tot : Bool) (w : Width) (g : Nat) (as : List (Width × E)) (i : Inst) (f : FnId) : Bool :=
   match c.cs[g]?, xArgs st.S st.D as, opndsT c.M.tab st.I i.args, c.M.fn? f with
   | some q, some as, some ts, some x =>
     Nat.beq q.2 f && ((q.1.total == tot) && (Nat.beq (wid q.1.sig.ret) (wid w) && (widthsAre as q.1.sig.args &&
-      (sameArgs as ts && (tyIs c.M.tab w i.ty && (x.body.isSome && (x.head.ret == i.ty && paramsAre c.M.tab x.head.params as)))))))
+      (sameArgs (toCs c.fl st.D (argK c.fl q.1.sig) as) ts && (tyIs c.M.tab (resK c.fl q.1.sig) w i.ty && (x.body.isSome && (x.head.ret == i.ty &&
+        paramsC c.M.tab x.head.params (argK c.fl q.1.sig) q.1.sig.args)))))))
   | _, _, _, _ => false
 
 def St.next (st : St) (is : List Inst) (r : Option Vid) (t : T) : St :=
@@ -302,19 +410,19 @@ def St.next (st : St) (is : List Inst) (r : Option Vid) (t : T) : St :=
 
 def St.raw (st : St) (w : Width) (t : T) (z : Nat) : St := { st with n := st.n + 1, S := st.S.put ⟨st.n, w, t, z⟩ }
 
-def St.def (st : St) (w : Width) (t : T) (z : Nat) : St :=
-  { st with n := st.n + 1, S := st.S.put ⟨st.n, w, mv w st.n, z⟩, D := st.D.put t (mv w st.n) }
+def St.def (st : St) (q : Cls) (w : Width) (t : T) (z : Nat) : St :=
+  { st with n := st.n + 1, S := st.S.put ⟨st.n, w, slC q w st.n, z⟩, D := st.D.put t (mvC q w st.n) }
 
-def St.hit (st : St) (w : Width) (t : T) (z : Nat) (is : List Inst) (r : Option Vid) : St :=
-  (st.def w t z).next is r (mv w st.n)
+def St.hit (st : St) (q : Cls) (w : Width) (t : T) (z : Nat) (is : List Inst) (r : Option Vid) : St :=
+  (st.def q w t z).next is r (mvC q w st.n)
 
-def St.skip (st : St) (w : Width) (t : T) (z : Nat) : St := { st.def w t z with miss := st.n :: st.miss }
+def St.skip (st : St) (q : Cls) (w : Width) (t : T) (z : Nat) : St := { st.def q w t z with miss := st.n :: st.miss }
 
-def St.ans (st : St) (w : Width) (is : List Inst) (r : Option Vid) : St := (st.raw w (mv w st.n) 0).next is r (mv w st.n)
+def St.ans (st : St) (q : Cls) (w : Width) (is : List Inst) (r : Option Vid) : St := (st.raw w (slC q w st.n) 0).next is r (mvC q w st.n)
 
 inductive Need where
   | step (p : Prog) (st : St)
-  | want (w : Width) (t : T) (z : Nat) (k : Prog)
+  | want (q : Cls) (w : Width) (t : T) (z : Nat) (k : Prog)
   | rest
   | bad (e : Why)
 
@@ -322,15 +430,32 @@ def isCell : Width → E → Bool
   | .w, .lit _ => true
   | _, _ => false
 
+def isDbl (fl : Bool) (D : Defs) (w : Width) (t : T) : Option T :=
+  match fl, w with
+  | true, .x => asF D t
+  | _, _ => none
+
+def Need.pose (st : St) (w : Width) (z : Nat) (k : Prog) : Cls × T → Need
+  | (.dbl, t) => bif T.atom t then .step k (st.raw w (.raw t) 0) else .want .dbl w t 0 k
+  | (.bits, t) => bif T.atom t then .step k (st.raw w t z) else .want .bits w t z k
+
 def need (c : Ctx) (p : Prog) (st : St) : Need :=
   match p with
   | .bind w r k =>
     match xR st.S st.D r w with
-    | some t => bif T.atom t then .step k (st.raw w t (zR st.S r)) else .want w t (zR st.S r) k
+    | some t => match isDbl c.fl st.D w t with
+      | some f => Need.pose st w 0 k (.dbl, f)
+      | none => Need.pose st w (zR st.S r) k (.bits, t)
     | none => .bad (.model st.n)
+  | .callT w g as k =>
+    bif c.fl && Nat.ble A64Run.fbase g then
+      match (xArgs st.S st.D as).bind (fopE st.D w (g - A64Run.fbase)) with
+      | some r => Need.pose st w 0 k r
+      | none => .bad (.model st.n)
+    else .rest
   | .load w off k =>
     match ldT st.S st.D st.Z c.size w off with
-    | some t => bif isCell w off || T.atom t then .step k (st.raw w t 0) else .want w t 0 k
+    | some t => bif isCell w off || T.atom t then .step k (st.raw w t 0) else .want .bits w t 0 k
     | none => .bad (.load st.n)
   | .store w size off v k =>
     match stT st.S st.D st.Z c.size w off v with
@@ -342,35 +467,40 @@ def need (c : Ctx) (p : Prog) (st : St) : Need :=
     | none => .rest
   | _ => .rest
 
+def ansC (c : Ctx) (g : Nat) : Cls :=
+  match c.cs[g]? with
+  | some q => resK c.fl q.1.sig
+  | none => .bits
+
 def go (c : Ctx) : Nat → Prog → St → Need → Except Why Unit
   | 0, _, _, _ => .error .fuel
   | fuel + 1, p, st, nd =>
     match nd with
     | .bad e => .error (st.err e)
     | .step k st' => go c fuel k st' (need c k st')
-    | .want w t z k =>
+    | .want q w t z k =>
       match st.is with
       | i :: is =>
         match i.op with
-        | .call _ => go c fuel k (st.skip w t z) (need c k (st.skip w t z))
+        | .call _ => go c fuel k (st.skip q w t z) (need c k (st.skip q w t z))
         | _ =>
-          match valT c.M.tab st.D st.I i with
-          | .ok v => bif T.beq t v then go c fuel k (st.hit w t z is i.res) (need c k (st.hit w t z is i.res)) else go c fuel p (st.next is i.res v) (.want w t z k)
+          match valT c.fl c.M.tab st.D st.I i with
+          | .ok v => bif T.beq t v then go c fuel k (st.hit q w t z is i.res) (need c k (st.hit q w t z is i.res)) else go c fuel p (st.next is i.res v) (.want q w t z k)
           | .error e => .error (st.err e)
       | [] =>
         match st.t with
         | .br d =>
           match st.enter c d with
-          | .ok st' => go c fuel p st' (.want w t z k)
+          | .ok st' => go c fuel p st' (.want q w t z k)
           | .error e => .error (st.err e)
         | .cbr v a b =>
           match (opndT c.M.tab st.I v).bind litB with
-          | some q =>
-            match st.enter c (bif q then a else b) with
-            | .ok st' => go c fuel p st' (.want w t z k)
+          | some x =>
+            match st.enter c (bif x then a else b) with
+            | .ok st' => go c fuel p st' (.want q w t z k)
             | .error e => .error (st.err e)
-          | none => go c fuel k (st.skip w t z) (need c k (st.skip w t z))
-        | .ret _ => go c fuel k (st.skip w t z) (need c k (st.skip w t z))
+          | none => go c fuel k (st.skip q w t z) (need c k (st.skip q w t z))
+        | .ret _ => go c fuel k (st.skip q w t z) (need c k (st.skip q w t z))
         | _ => .error (st.err .shape)
     | .rest =>
       match st.is with
@@ -378,11 +508,11 @@ def go (c : Ctx) : Nat → Prog → St → Need → Except Why Unit
         match i.op with
         | .call f =>
           match p with
-          | .callT w g as k => bif callOk c st true w g as i f then go c fuel k (st.ans w is i.res) (need c k (st.ans w is i.res)) else .error (st.err (.call g))
-          | .callP w g as k => bif callOk c st false w g as i f then go c fuel k (st.ans w is i.res) (need c k (st.ans w is i.res)) else .error (st.err (.call g))
+          | .callT w g as k => bif callOk c st true w g as i f then go c fuel k (st.ans (ansC c g) w is i.res) (need c k (st.ans (ansC c g) w is i.res)) else .error (st.err (.call g))
+          | .callP w g as k => bif callOk c st false w g as i f then go c fuel k (st.ans (ansC c g) w is i.res) (need c k (st.ans (ansC c g) w is i.res)) else .error (st.err (.call g))
           | _ => .error (st.err (.inst i.res))
         | _ =>
-          match valT c.M.tab st.D st.I i with
+          match valT c.fl c.M.tab st.D st.I i with
           | .ok v => go c fuel p (st.next is i.res v) .rest
           | .error e => .error (st.err e)
       | [] =>
@@ -420,19 +550,27 @@ def go (c : Ctx) : Nat → Prog → St → Need → Except Why Unit
           match p with
           | .ret e =>
             match xE st.S st.D e c.rw, opndT c.M.tab st.I o with
-            | some a, some b => bif T.beq a b then .ok () else .error (st.err .result)
+            | some a, some b => bif T.beq (toC c.fl st.D c.rc a) b then .ok () else .error (st.err .result)
             | _, _ => .error (st.err .result)
           | _ => .error (st.err .result)
         | _ => .error (st.err .shape)
 
 def start (c : Ctx) (fuel : Nat) (p : Prog) (st : St) : Except Why Unit := go c fuel p st (need c p st)
 
-def parsAt : Nat → List Width → MEnv
+def anyDbl (j : Nat) : List (Vid × Loc) → Bool
+  | [] => false
+  | (_, .dbl i) :: l => Nat.beq i j || anyDbl j l
+  | _ :: l => anyDbl j l
+
+def kindAt (fl : Bool) (l : List (Vid × Loc)) (j : Nat) : Cls := bif fl && anyDbl j l then .dbl else .bits
+
+def parsAt (q : Nat → Cls) : Nat → List Width → MEnv
   | _, [] => .nil
-  | j, w :: ws => (parsAt (j + 1) ws).put ⟨j, w, mv w j, 0⟩
+  | j, w :: ws => (parsAt q (j + 1) ws).put ⟨j, w, slC (q j) w j, 0⟩
 
 def locT (ws : List Width) : Loc → Option T
   | .par j => ws[j]?.map fun w => mv w j
+  | .dbl j => ws[j]?.map fun _ => .dbl (Nat.add j 64)
   | .lit k z => some (A64Stave.lit k z)
 
 def locsT (ws : List Width) (I₀ : IEnv) : List (Vid × Loc) → Option IEnv
@@ -455,23 +593,44 @@ def headOk (c : Ctx) (fuel : Nat) (p : Prog) (h : Nat) : Except Why Unit :=
   | some s, some ws =>
     match c.M.block? c.f s.blk, locsT ws (cellsI 0 s.cells) s.locs with
     | some x, some I =>
-      bif Nat.beq c.size (4 * s.cells.length) then start c fuel p ⟨ws.length, parsAt 0 ws, .nil, I, cellsZ I s.cells, x.insts.toList, x.term, []⟩
+      bif Nat.beq c.size (4 * s.cells.length) then start c fuel p ⟨ws.length, parsAt (kindAt c.fl s.locs) 0 ws, .nil, I, cellsZ I s.cells, x.insts.toList, x.term, []⟩
       else .error (.size s.cells.length)
     | _, _ => .error (.block s.blk)
   | _, _ => .error (.jump h)
 
-def firstSite (c : Ctx) : Option Site :=
-  (c.M.block? c.f 0).map fun b => ⟨0, b.params.zipIdx.map fun p => (p.1.1, .par p.2), List.replicate (c.size / 4) (.lit 0)⟩
+def locOf (q : Cls) (j : Nat) : Loc :=
+  match q with
+  | .dbl => .dbl j
+  | .bits => .par j
+
+def firstSite (c : Ctx) (qs : List Cls) : Option Site :=
+  (c.M.block? c.f 0).map fun b => ⟨0, b.params.zipIdx.map fun p => (p.1.1, locOf (qs.getD p.2 .bits) p.2), List.replicate (c.size / 4) (.lit 0)⟩
 
 def varsAt : Nat → List Width → List (Width × T)
   | _, [] => []
   | j, w :: ws => (w, .var w j) :: varsAt (j + 1) ws
 
-def sigOk (c : Ctx) (args : List Width) : Bool :=
+def inT : Cls → Width → Nat → T
+  | .dbl, .x, j => .raw (.dbl j)
+  | _, w, j => .var w j
+
+def outT : Cls → Width → Nat → T
+  | .dbl, .x, j => .dbl j
+  | _, w, j => .var w j
+
+def varsIn : Nat → List Cls → List Width → List (Width × T)
+  | j, q :: qs, w :: ws => (w, inT q w j) :: varsIn (j + 1) qs ws
+  | _, _, _ => []
+
+def varsOut : Nat → List Cls → List Width → List T
+  | j, q :: qs, w :: ws => outT q w j :: varsOut (j + 1) qs ws
+  | _, _, _ => []
+
+def sigOk (c : Ctx) (qs : List Cls) (args : List Width) : Bool :=
   match c.M.block? c.f 0, c.params[0]?, c.sites[0]? with
   | some b, some ws, some s =>
     Nat.beq b.params.length args.length && (widthsAre (varsAt 0 ws) args && ((Ir.slotLays c.M.tab.types b).isEmpty &&
-      (Nat.beq s.blk 0 && (arrive (varsAt 0 ws) (bindT b.params ((varsAt 0 ws).map (·.2)) .nil) s.locs &&
+      (Nat.beq s.blk 0 && (arrive c.fl .nil (varsIn 0 qs ws) (bindT b.params (varsOut 0 qs ws) .nil) s.locs &&
         arriveC .nil (List.replicate (c.size / 4) (some (zero .u32))) s.cells))))
   | _, _, _ => false
 
@@ -488,15 +647,15 @@ structure Cert where
   fuel : Nat
   deriving Repr
 
-def ctxOf (M : Module) (f : FnId) (u : A64Run.Fn) (cert : Cert) : Ctx :=
-  let c : Ctx := ⟨M, f, u.callees.zip cert.gs, u.sig.ret, u.size, u.heads.map (·.params), []⟩
-  { c with sites := match firstSite c with
+def ctxOf (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (cert : Cert) : Ctx :=
+  let c : Ctx := ⟨fl, M, f, u.callees.zip cert.gs, u.sig.ret, resK fl u.sig, u.size, u.heads.map (·.params), []⟩
+  { c with sites := match firstSite c (argK fl u.sig) with
       | some s => s :: cert.sites
       | none => [] }
 
-def sigTyped (M : Module) (f : FnId) (g : A64Run.Sig) : Bool :=
+def sigTyped (fl : Bool) (M : Module) (f : FnId) (g : A64Run.Sig) : Bool :=
   match M.fn? f, M.block? f 0 with
-  | some x, some b => paramsAre M.tab x.head.params (varsAt 0 g.args) && (tyIs M.tab g.ret x.head.ret && (b.params.map (·.2) == x.head.params))
+  | some x, some b => paramsC M.tab x.head.params (argK fl g) g.args && (tyIs M.tab (resK fl g) g.ret x.head.ret && (b.params.map (·.2) == x.head.params))
   | _, _ => false
 
 def outOfRange (n : Nat) : List Prog → Option Nat
@@ -517,11 +676,11 @@ def _root_.A64Run.Prog.cellFree : Prog → Bool
 def exactOk (u : A64Run.Fn) (ps : List Prog) : Bool :=
   !u.sig.exact || (u.callees.all (·.sig.exact) && ps.all Prog.cellFree)
 
-def run (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) : Except Why Unit :=
-  let c := ctxOf M f u cert
+def runK (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) : Except Why Unit :=
+  let c := ctxOf fl M f u cert
   bif Nat.beq (u.size % 4) 0 && Nat.ble u.size 256 then
-    bif sigTyped M f u.sig then
-      bif Nat.beq ps.length u.heads.length && sigOk c u.sig.args then
+    bif sigTyped fl M f u.sig then
+      bif Nat.beq ps.length u.heads.length && sigOk c (argK fl u.sig) u.sig.args then
         match outOfRange u.heads.length ps with
         | none => bif exactOk u ps then headsOk c cert.fuel ps 0 else .error .silent
         | some h => .error (.jump h)
@@ -529,9 +688,12 @@ def run (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) :
     else .error .types
   else .error (.size u.size)
 
-def check (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) : Bool :=
-  match run M f u ps cert with
+def checkK (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) : Bool :=
+  match runK fl M f u ps cert with
   | .ok _ => true
   | .error _ => false
+
+abbrev run := runK false
+abbrev check := checkK false
 
 end A64Stave

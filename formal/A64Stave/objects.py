@@ -21,7 +21,7 @@ def lifter():
 
 
 LIFT = lifter()
-KIND = {t: k for t, k in LIFT.KIND.items() if k != 'd'}
+KIND = LIFT.KIND
 
 
 def place(d):
@@ -78,7 +78,7 @@ class Types:
             args, ret = found.pop()
         bad = sorted({t for t in (*args, ret) if t not in KIND})
         if bad:
-            raise Refused(f'{d.name}: no integer signature, type {", ".join(bad)}')
+            raise Refused(f'{d.name}: the signature has a type that is not lifted: {", ".join(bad)}')
         return args, ret
 
 
@@ -115,8 +115,12 @@ class Program:
         code = o.elf.data(d.section, d.value, d.size)
         rel = o.elf.relocs.get(d.section, {})
         out, calls = [], []
+        known, vals = LIFT.constants(o.elf, code, d.value, rel)
         for i in range(0, d.size, 4):
             w, = struct.unpack_from('<I', code, i)
+            if i in known:
+                out.append(known[i])
+                continue
             r = rel.get(d.value + i)
             target = None
             if r is not None:
@@ -140,7 +144,7 @@ class Program:
             if target not in calls:
                 calls.append(target)
             out.append(f'@{calls.index(target)}')
-        return out, calls
+        return out + vals, calls
 
     def closure(self, d, order):
         order = dict(order)

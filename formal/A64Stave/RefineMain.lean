@@ -77,6 +77,7 @@ def main (argv : List String) : IO UInt32 := do
   let good := items.filterMap fun (_, r) => match r with
     | .ok i => if (Corpus.early i).isNone then some i else none
     | .error _ => none
+  let real := good.foldl (fun fs i => if needsF i.d.lifted.u i.d.lifted.bodies || i.callees.any fs.contains then i.d.name :: fs else fs) []
   let mut out := ""
   let mut stubs := ""
   let mut names : List String := []
@@ -94,7 +95,9 @@ def main (argv : List String) : IO UInt32 := do
     | none, _ => bad := bad + 1; IO.eprintln s!"{sym} refused: {why}"
     | _, .error e => bad := bad + 1; IO.eprintln s!"{sym} refused: {e}"
     | some i, .ok s =>
-      if s.args.map View.width != i.d.lifted.u.sig.args || s.ret.width != i.d.lifted.u.sig.ret then
+      if real.contains sym then
+        bad := bad + 1; IO.eprintln s!"{sym} refused: float operations in it or in a function it calls; they are for chain.py, a proof against your own Stave text takes integers only"
+      else if s.args.map View.width != i.d.lifted.u.sig.args || s.ret.width != i.d.lifted.u.sig.ret then
         bad := bad + 1; IO.eprintln s!"{sym} refused: other widths of arguments or result"
       else
         names := names ++ [clean]

@@ -4,6 +4,10 @@ import argparse, json, os, re, signal, struct, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIND = {'u8': 'w', 'u16': 'w', 'u32': 'w', 'u64': 'x', 'i8': 'w', 'i16': 'w', 'i32': 'w', 'i64': 'x', 'f64': 'd'}
 
+ADRP, ADD_LO12, LDST64_LO12 = (275, 276), 277, 286
+DATA = (*ADRP, ADD_LO12, 278, 284, 285, LDST64_LO12, 299)
+LOCAL, GLOBAL = 0, 1
+
 
 class Obj:
     def __init__(self, path):
@@ -16,7 +20,7 @@ class Obj:
         shoff, = struct.unpack_from('<Q', b, 40)
         shentsize, shnum, _ = struct.unpack_from('<HHH', b, 58)
         self.sec = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i * shentsize) for i in range(shnum)]
-        self.syms, self.relocs = [], {}
+        self.syms, self.binds, self.relocs = [], [], {}
         for s in self.sec:
             if s[1] == 2 or (s[1] == 11 and not any(t[1] == 2 for t in self.sec)):
                 strtab = self.sec[s[6]]
@@ -24,8 +28,11 @@ class Obj:
                     name, info, _, shndx, value, size = struct.unpack_from('<IBBHQQ', b, o)
                     e = b.index(b'\0', strtab[4] + name)
                     self.syms.append((b[strtab[4] + name:e].decode(), info & 15, shndx, value, size))
+                    self.binds.append(info >> 4)
         if self.kind == 1:
             for s in self.sec:
+                if s[1] == 9 and self.sec[s[7]][2] & 2:
+                    raise SystemExit(f'{path}: relocations without addends (SHT_REL) are not read')
                 if s[1] == 4:
                     for o in range(s[4], s[4] + s[5], 24):
                         off, info, add = struct.unpack_from('<QQq', b, o)
@@ -36,6 +43,11 @@ class Obj:
                 if self.funcs.setdefault(n, (x, v, z)) != (x, v, z):
                     self.twice.add(n)
         self.at = {(x, v): n for n, (x, v, z) in self.funcs.items()}
+
+    def section(self, shndx):
+        names = self.sec[struct.unpack_from('<H', self.b, 62)[0]][4]
+        at = names + self.sec[shndx][0]
+        return self.b[at:self.b.index(b'\0', at)].decode()
 
     def data(self, shndx, value, size):
         s = self.sec[shndx]
@@ -56,15 +68,57 @@ def odd(kind, name):
     return f'!reloc{kind}'
 
 
+def datum(obj, sym, add, bad):
+    name, _, section, value, _ = obj.syms[sym]
+    at = value + add
+    plain = 0 < section < 0xff00
+    said = re.sub(r'\s|:', '_', (name or obj.section(section) if plain else name) + (f'+{add:#x}' if add else ''))
+    if not plain or obj.binds[sym] not in (LOCAL, GLOBAL):
+        return None, f'!other:{said}'
+    kind, flags, size, align = (obj.sec[section][i] for i in (1, 2, 5, 8))
+    if flags & 1:
+        return None, f'!write:{said}'
+    if any(at - 8 < off < at + 8 for off in obj.relocs.get(section, {})):
+        return None, f'!moved:{said}'
+    if bad or kind != 1 or not flags & 2 or at % 8 or align % 8 or not 0 <= at <= size - 8:
+        return None, f'!{bad or "wide"}:{said}'
+    return (section, at), struct.unpack('<Q', obj.data(section, at, 8))[0]
+
+
+def constants(obj, code, start, rel):
+    used = {}
+    for i in range(0, len(code), 4):
+        kind, sym, add = rel.get(start + i, (0, 0, 0))
+        if kind in DATA:
+            _, _, section, value, _ = obj.syms[sym]
+            used.setdefault((section, value + add) if 0 < section < 0xff00 else (sym, add, section), []).append((i, kind, sym, add, *struct.unpack_from('<I', code, i)))
+    out, vals = {}, []
+    for uses in used.values():
+        bad = 'table' if any(u[1] == ADD_LO12 for u in uses) else 'wide' if any(
+            u[1] not in ADRP and (u[1] != LDST64_LO12 or u[4] & 0xffc00000 != 0xfd400000) for u in uses) else None
+        read = [datum(obj, sym, add, bad) for _, _, sym, add, _ in uses]
+        reason = next((val for key, val in read if key is None), None)
+        for i, kind, _, _, w in uses:
+            k = len(vals)
+            out[i] = reason or (f'%page:{w & 31}:{k}' if kind in ADRP else f'%ldrd:{w & 31}:{w >> 5 & 31}:{k}')
+        if reason is None:
+            vals.append(f'={read[0][1]:x}')
+    return out, vals
+
+
 def slots(obj, name):
     shndx, value, size = obj.funcs[name]
     code = obj.data(shndx, value, size)
     rel = obj.relocs.get(shndx, {})
     out, calls = [], []
+    known, vals = constants(obj, code, value, rel)
     for i in range(0, size, 4):
         w, = struct.unpack_from('<I', code, i)
         r = rel.get(value + i)
         target = None
+        if i in known:
+            out.append(known[i])
+            continue
         if r is not None:
             kind, sym, add = r
             to, _, section, at, _ = obj.syms[sym]
@@ -87,7 +141,7 @@ def slots(obj, name):
             if target not in calls:
                 calls.append(target)
             out.append(f'@{calls.index(target)}')
-    return out, calls
+    return out + vals, calls
 
 
 class Program:
