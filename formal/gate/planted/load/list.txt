@@ -1,0 +1,18 @@
+store_between | [5] 7 | - | Between the two loads of the place there is a store to it.
+store_of_whole | [1,2] 9 | - | The store writes the pair around the field.
+store_at_index | [1,2,3,4] 0 ; [1,2,3,4] 1 | - | The index of the store is not known, so it may be the element that was loaded.
+store_through_other_name | [1,2] | - | The pointer and the element address have different names and are the same place.
+call_between | [5] 7 | - | The function called between the two loads writes the place.
+slot_given_away | 7 | - | The function called between the store and the load gets the address of the slot.
+question_between | [5] 7 | h | The outside may write the place while it answers. The machine here does not, so running shows nothing.
+index_moves | [1,2,3] ; [] | - | The index of the place changes on each round, so the element is another one.
+one_way_only | 1 [5] ; 0 [5] | - | The place holds the value on one of the two ways only.
+store_in_loop | [5] 3 ; [5] 0 | - | A round of the loop writes the place, so the value from before the loop is old on the next round.
+load_before_check | 1 [] ; 0 [4] | - | The load moved to an edge in front of the check that guards it.
+load_for_no_round | [] 0 ; [5] 3 | - | A loop that runs no round reads nothing. The load in front of it reads a place that does not exist.
+part_after_store | [1,2] 9 | - | The part was taken from the pair as it was before the store.
+element_without_check | [1,2,3,4] 4 ; [1,2,3,4] 2 | - | The element was taken with a check of the index. The load of the element has none.
+other_field | [1,2] | - | The two loads are of two fields.
+parts_change_places | [1,2] 3 4 | - | The stored pair has its parts in the other order.
+part_of_stored | [1,2] | - | The field that was loaded is the other part of the value that was stored.
+wide_store | [1,2,3,4] | - | The store of a vector writes the element too.

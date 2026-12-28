@@ -133,6 +133,9 @@ pub const D_BORROW: u32 = dump.D_BORROW;
 pub const D_LIR: u32 = dump.D_LIR;
 pub const D_IR: u32 = dump.D_IR;
 pub const D_OPT: u32 = dump.D_OPT;
+pub const D_OFF: u32 = dump.D_OFF;
+pub const D_LATE: u32 = dump.D_LATE;
+const D_RELEASE: u32 = D_OPT | D_OFF | D_LATE;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
 pub const D_MAP: u32 = dump.D_MAP;
@@ -229,7 +232,7 @@ impl Cli {
     }
 
     pub fn wants_ir_pipeline(&self) -> bool {
-        return self.is_build || self.tests || self.wants(D_LIR | D_IR | D_OPT);
+        return self.is_build || self.tests || self.wants(D_LIR | D_IR | D_RELEASE);
     }
 
     pub fn reports(&self) -> bool {
@@ -488,7 +491,10 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             lo = k + 1;
         }
     }
-    if cli.wants(D_OPT) && !cli.release { return Result.Err(string.String.from_str("--dump=opt needs --release")); }
+    if cli.wants(D_RELEASE) && !cli.release {
+        let stage = if cli.wants(D_OPT) then "opt" else if cli.wants(D_OFF) then "off" else "late";
+        return Result.Err(f"--dump={stage} needs --release");
+    }
     if cli.wants(D_MAP) {
         if !cli.is_build { return Result.Err(string.String.from_str("--dump=map is supported for `stave build` on AArch64 and x86-64 targets only")); }
         if seen_lib { return Result.Err(string.String.from_str("--dump=map is not supported with --lib")); }
@@ -1168,6 +1174,8 @@ fn lower_and_emit(
     lir_out: &mut Option<vec.Vec<u8>>,
     ir_out: &mut Option<vec.Vec<u8>>,
     opt_out: &mut Option<vec.Vec<u8>>,
+    off_out: &mut Option<vec.Vec<u8>>,
+    late_out: &mut Option<vec.Vec<u8>>,
     map_out: &mut Option<vec.Vec<u8>>,
     has_elf: &mut bool,
     elf_bytes: &mut vec.Vec<u8>,
@@ -1243,7 +1251,7 @@ fn lower_and_emit(
     // steps of promotion. Stage0's checker reports what this one leaves to them (an instance's
     // layout, a size past u64, an aligned access): a part refused for what the checker left bad,
     // or a module the verifier rejects, refuses the check with the line a build says.
-    if !cli.is_build && !cli.tests && !cli.wants(D_IR | D_OPT) {
+    if !cli.is_build && !cli.tests && !cli.wants(D_IR | D_RELEASE) {
         if !part {
             if cli.release { module.mode = model.MODE_RELEASE; }
             canon.canon(&mut module);
@@ -1270,16 +1278,18 @@ fn lower_and_emit(
         return;
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
-    let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
+    let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_RELEASE);
     let mut half_hint = vec.Vec::<u8>.new();
     let t_opt = time.now_ns();
-    let mut again = ir_cmd.Again.{ fns: 0, ns: 0 };
+    let mut again = ir_cmd.Again.new(cli.wants(D_LATE), cli.wants(D_OFF));
     let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, fn(f: &string.String, m: &mut model.Module, want: bool, o: &mut vec.Vec<u8>, e: &mut vec.Vec<u8>) -> i32 { return ir_cmd.full_pass(f, m, want, o, e, &mut again); }, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
     }
     stats.add_timed(dump_stats.S_OPT, time.now_ns() - t_opt, module.fns() as u64);
+    if again.want_off { *off_out = Option.Some(mem.replace(&mut again.off, vec.Vec::<u8>.new())); }
+    if again.want_late { *late_out = Option.Some(mem.replace(&mut again.late, vec.Vec::<u8>.new())); }
     if again.fns > 0 { stats.add_timed(dump_stats.S_AGAIN, again.ns, again.fns); }
     if !cli.is_build && !cli.tests { return; }
     let is_wasm = bytes.is_wasm_target(target_row);
@@ -1872,6 +1882,8 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
     let mut ir_out: Option<vec.Vec<u8>> = Option.None;
     let mut opt_out: Option<vec.Vec<u8>> = Option.None;
+    let mut off_out: Option<vec.Vec<u8>> = Option.None;
+    let mut late_out: Option<vec.Vec<u8>> = Option.None;
     let mut map_out: Option<vec.Vec<u8>> = Option.None;
     let mut effects_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
@@ -2142,7 +2154,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             let can_lower = (cli.wants_ir_pipeline() || !(cli.effects || cli.report == REPORT_TRAPS)) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut off_out, &mut late_out, &mut map_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -2180,7 +2192,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
-    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &map_out, &mut not_run, &mut err_buf) {
+    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &off_out, &late_out, &diags_dump, &stats_dump, &map_out, &mut not_run, &mut err_buf) {
         return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, bounds: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);

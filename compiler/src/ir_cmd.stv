@@ -50,7 +50,7 @@ pub fn run() -> i32 {
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
     if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stave: usage: stave ir check|fmt|elide FILE, stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE, stave ir build FILE [-o OUT], stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
+        io.eprint("stave: usage: stave ir check|fmt|elide FILE, stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=PHASE] [--verify-phases] [--off LIST] [--limit NAME=N]... FILE, stave ir build FILE [-o OUT], stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
@@ -86,7 +86,9 @@ pub fn run() -> i32 {
 pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u8>) -> i32 {
     let lim = decide.Limits.table();
     let mut out = vec.Vec::<u8>.new();
-    return optimize_direct(file, m, &lim, 0, SHOW_OUTPUT, false, false, &mut out, err);
+    let none = vec.Vec::<bool>.new();
+    canon.canon(m);
+    return optimize_in(file, m, &lim, none.as_slice(), 0, SHOW_OUTPUT, false, false, true, no_after, &mut out, err);
 }
 
 pub fn full_pass(file: &string.String, m: &mut model.Module, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, again: &mut Again) -> i32 {
@@ -98,18 +100,69 @@ pub fn full_pass(file: &string.String, m: &mut model.Module, want_text: bool, ou
 pub struct Again {
     pub fns: u64,
     pub ns: u64,
+    pub want_late: bool,
+    pub want_off: bool,
+    pub late: vec.Vec<u8>,
+    pub off: vec.Vec<u8>,
+}
+
+impl Again {
+    pub fn new(want_late: bool, want_off: bool) -> Again {
+        return Again.{ fns: 0, ns: 0, want_late: want_late, want_off: want_off, late: vec.Vec::<u8>.new(), off: vec.Vec::<u8>.new() };
+    }
+}
+
+fn canonical_text(m: &model.Module) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let txt = print.print(m);
+    let mut ld = load.load_no_audit(txt.as_slice());
+    if !ld.ok() { return Result.Err(ld.errs.render(mem.str_bytes("late"))); }
+    canon.canon(&mut ld.m);
+    return Result.Ok(print.print(&ld.m));
+}
+
+fn off_text(m: &model.Module, off: &[bool]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    for f in 0..off.len() {
+        if !off[f] { continue; }
+        o.push(64);
+        print.push_inst(&mut o, m.fn_inst.row(f));
+        o.push(10);
+    }
+    return o;
+}
+
+pub fn off_of(m: &model.Module, rows: &[u8]) -> Result<vec.Vec<bool>, usize> {
+    let mut off = col.filled(m.fns(), false);
+    let mut name = vec.Vec::<u8>.new();
+    let mut line: usize = 1;
+    let mut lo: usize = 0;
+    for f in 0..m.fns() {
+        if lo >= rows.len() { break; }
+        name.clear();
+        name.push(64);
+        print.push_inst(&mut name, m.fn_inst.row(f));
+        name.push(10);
+        if !text.starts_with(&rows[lo..rows.len()], name.as_slice()) { continue; }
+        off.as_mut_slice()[f] = true;
+        lo = lo + name.len();
+        line = line + 1;
+    }
+    if lo < rows.len() { return Result.Err(line); }
+    return Result.Ok(off);
 }
 
 pub fn release_pass<T: clean.BodyPhase<phase.Work> + core.Sync + view>(file: &string.String, m: &mut model.Module, lim: &decide.Limits, extra: &T, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, again: &mut Again) -> i32 {
     let mut v = late.Verdict.none();
     if lim.rounds == 1 {
-        let fused.Done.{ v: got, sound, again: fns, again_ns } = fused.release::<T>(m, lim, extra, fn(x: &mut model.Module) -> bool { return verify_module(file, "base", x, false, err); });
+        let fused.Done.{ v: got, sound, again: fns, again_ns, off } = fused.release::<T>(m, lim, extra, fn(x: &mut model.Module) -> bool { return verify_module(file, "base", x, false, err); });
         if !sound { return ir_build.EXIT_BUG; }
         again.fns = fns as u64;
         again.ns = again_ns;
+        if again.want_off { again.off = off_text(&*m, off.as_slice()); }
         v = got;
     } else {
-        let rc = optimize_in(file, m, lim, lim.rounds, SHOW_OUTPUT, false, false, true, no_after, out, err);
+        let none = vec.Vec::<bool>.new();
+        let rc = optimize_in(file, m, lim, none.as_slice(), lim.rounds, SHOW_OUTPUT, false, false, true, no_after, out, err);
         if rc != 0 { return rc; }
         v = late.audit(&*m, lim.late > 0);
     }
@@ -128,6 +181,15 @@ pub fn release_pass<T: clean.BodyPhase<phase.Work> + core.Sync + view>(file: &st
     }
     if on { late.run(m, &v); }
     if !verify_module(file, if on then "late" else "base", m, false, err) { return ir_build.EXIT_BUG; }
+    if again.want_late {
+        match canonical_text(&*m) {
+            Result.Ok(t) => { again.late = t; }
+            Result.Err(e) => {
+                err.extend_from_slice(e.as_slice());
+                return ir_build.EXIT_BUG;
+            }
+        }
+    }
     return 0;
 }
 
@@ -139,6 +201,17 @@ pub const SHOW_CLEAN: u8 = 2;
 pub const SHOW_OUTPUT: u8 = 3;
 pub const SHOW_LATE: u8 = 4;
 
+const PHASE_FLAG: &str = "--dump-phase=";
+
+pub fn point_in(flag: &[u8]) -> u8 {
+    if !text.starts_with(flag, mem.str_bytes(PHASE_FLAG)) { return decide.NO_STOP; }
+    for k in 0..phase.POINTS {
+        let name = mem.str_bytes(phase.point_name(k));
+        if flag.len() == PHASE_FLAG.len() + name.len() && text.ends_with(flag, name) { return k; }
+    }
+    return decide.NO_STOP;
+}
+
 fn opt_run(a: &[string.String]) -> i32 {
     let mut lim = decide.Limits.table();
     let mut show = SHOW_OUTPUT;
@@ -147,6 +220,7 @@ fn opt_run(a: &[string.String]) -> i32 {
     let mut passed = false;
     let mut verify = false;
     let mut phased = false;
+    let mut off_file: Option<&string.String> = Option.None;
     let mut k: usize = 3;
     while k + 1 < a.len() {
         let f = a[k].as_bytes();
@@ -163,6 +237,13 @@ fn opt_run(a: &[string.String]) -> i32 {
         } else if text.eq_str(f, "--dump-phase=late") && !phased {
             show = SHOW_LATE;
             phased = true;
+        } else if !phased && point_in(f) != decide.NO_STOP {
+            show = SHOW_CLEAN;
+            lim.stop = point_in(f);
+            phased = true;
+        } else if text.eq_str(f, "--off") && k + 2 < a.len() && off_file.is_none() {
+            k = k + 1;
+            off_file = Option.Some(&a[k]);
         } else if (text.eq_str(f, "--passes=base") || text.eq_str(f, "--passes=full")) && !passed {
             only_base = text.eq_str(f, "--passes=base");
             passed = true;
@@ -183,15 +264,15 @@ fn opt_run(a: &[string.String]) -> i32 {
         k = k + 1;
     }
     if k + 1 != a.len() || text.starts_with(a[k].as_bytes(), mem.str_bytes("--")) {
-        io.eprint("stave: usage: stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE\n");
+        io.eprint("stave: usage: stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=PHASE] [--verify-phases] [--off LIST] [--limit NAME=N]... FILE (PHASE one of inline tidy load slot mem scalar unroll unswitch loops load2 slot2 mem2 scalar2 site clean base late)\n");
         return 2;
     }
     if dump && phased {
         io.eprint("stave: ir opt: --dump and --dump-phase exclude each other\n");
         return 2;
     }
-    if only_base && (dump || show == SHOW_INLINE || show == SHOW_CLEAN) {
-        io.eprint("stave: ir opt: --passes=base runs no decision, expansion, or clean-up: --dump=inline and --dump-phase=inline|clean need --passes=full\n");
+    if only_base && (dump || show == SHOW_INLINE || show == SHOW_CLEAN || off_file.is_some()) {
+        io.eprint("stave: ir opt: --passes=base runs no decision, expansion, or clean-up: --off, --dump=inline, and --dump-phase but base and late need --passes=full\n");
         return 2;
     }
     if dump { show = SHOW_DUMP; }
@@ -208,10 +289,26 @@ fn opt_run(a: &[string.String]) -> i32 {
         io.eprint(f"{file}: error: ir opt reads a `release checked` module\n");
         return 1;
     }
+    canon.canon(&mut ld.m);
+    let mut off = vec.Vec::<bool>.new();
+    match off_file {
+        Option.Some(list) => {
+            let mut rows = vec.Vec::<u8>.new();
+            if !ir_build.read_into(list, &mut rows) { return 2; }
+            match off_of(&ld.m, rows.as_slice()) {
+                Result.Ok(o) => { off = o; }
+                Result.Err(line) => {
+                    io.eprint(f"stave: ir opt: {list}:{line}: no line `@ID` of a fn of the module, in the order of the module\n");
+                    return 2;
+                }
+            }
+        }
+        Option.None => {}
+    }
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let n = if only_base then 0 else lim.rounds;
-    let code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
+    let code = optimize_in(file, &mut ld.m, &lim, off.as_slice(), n, show, verify, true, true, no_after, &mut out, &mut err);
     let _ = io.write_all(2, err.as_slice());
     if code == 0 { let _ = io.write_all(1, out.as_slice()); }
     return code;
@@ -236,10 +333,12 @@ fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, sh
     return false;
 }
 
-fn clean_step(m: &mut model.Module, lim: &decide.Limits, kept: &mut Kept, last: bool) {
+fn clean_step(m: &mut model.Module, lim: &decide.Limits, off: &[bool], kept: &mut Kept, last: bool) {
     let n = m.run_count();
+    let mut own = *lim;
+    if !last { own.stop = decide.NO_STOP; }
     let ends = mem.replace(&mut kept.ends, sitesum.Sums.only(facts.NONE));
-    fused.tidy(m, ends, n, lim, &kept.sum, last);
+    fused.tidy_with(m, ends, n, &own, &kept.sum, last, off);
     canon.canon(m);
 }
 
@@ -258,11 +357,6 @@ fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: 
     return 0;
 }
 
-fn optimize_direct(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    canon.canon(m);
-    return optimize_in(file, m, lim, n, show, verify, want_text, true, no_after, out, err);
-}
-
 fn no_after(_m: &mut model.Module, _r: u64, _ph: u8) {}
 
 // `ir opt` on the loaded `release checked` module m of FILE: canonical, then n rounds of rule P1,
@@ -273,14 +367,15 @@ fn no_after(_m: &mut model.Module, _r: u64, _ph: u8) {}
 // (SHOW_INLINE, SHOW_CLEAN, SHOW_OUTPUT) of round r (0 for B) before it is checked.
 pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     canon.canon(m);
-    return optimize_in(file, m, lim, n, show, verify, true, false, after, out, err);
+    let none = vec.Vec::<bool>.new();
+    return optimize_in(file, m, lim, none.as_slice(), n, show, verify, true, false, after, out, err);
 }
 
-fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, quiet: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+pub fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, off: &[bool], n: u64, show: u8, verify: bool, want_text: bool, quiet: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     let want_out = show == SHOW_OUTPUT || show == SHOW_LATE;
     let run_late = show == SHOW_LATE && lim.late > 0 && phase.on(m);
     if quiet && n == 1 && want_out && !verify {
-        fused.run(m, lim);
+        fused.run(m, lim, off);
         let rc = finish_phase(file, "base", m, want_text && !run_late, true, out, err);
         if rc != 0 || !run_late { return rc; }
         let mut v = late.audit(&*m, true);
@@ -310,9 +405,10 @@ fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, 
         let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
         if rc_in != 0 { return rc_in; }
         if want_in { return 0; }
-        clean_step(m, lim, &mut kept, last);
+        clean_step(m, lim, off, &mut kept, last);
         after(m, r, SHOW_CLEAN);
-        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
+        let name = if last && lim.stop != decide.NO_STOP then phase.point_name(lim.stop) else "clean";
+        let rc_cl = finish_phase(file, name, m, last && show == SHOW_CLEAN && want_text, verify, out, err);
         if rc_cl != 0 { return rc_cl; }
         r = r + 1;
     }

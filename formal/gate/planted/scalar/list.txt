@@ -1,0 +1,13 @@
+other_arm | 1 2 ; 2 1 | - | The test is known to be false in this arm, and it is taken for true.
+without_the_sign | 1 4294967295 ; 1 2 | - | The first test compares numbers without a sign, the second one the same bits with a sign.
+one_too_far | 9 ; 3 ; 20 | - | A number below 10 can be 9, which is not below 9.
+true_on_first_round | 3 ; 0 | - | The test holds on the first round only.
+trap_of_second_test | 5 0 ; 6 3 | - | The two tests became one, and the division of the second one now runs when the first one is false.
+jump_to_other_arm | 1 ; 0 | - | The jump past the test goes to the wrong one of its two targets.
+store_passed_over | 1 [5] ; 0 [5] | - | The jump past the test leaves out the store that stands before it.
+not_a_number | 0x7fc00000 0x3f800000 1 2 ; 0x40000000 0x3f800000 2 1 | - | With a NaN neither x < y nor x >= y holds.
+equal_zeros | 0x80000000 0x00000000 3 3 | - | 0.0 and -0.0 are equal and have different bits.
+length_of_other | [1,2] [1] 1 ; [1,2] [1,2] 1 | - | The index is below the length of the other slice.
+question_asked_twice | 1 ; 0 | - | The block with the question was copied for one way and is still run after it.
+not_less_is_not_equal | 3 3 ; 4 3 | - | A number that is not below another one can be equal to it.
+case_not_listed | 3 ; 1 ; 9 | - | The last arm of the switch knows that the number is none of the listed ones. 3 is not listed.

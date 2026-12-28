@@ -1,6 +1,7 @@
 import IrText
 import IrRun
 import IrElide.Turned
+import IrGate.House
 open Ir
 
 structure Opts where
@@ -15,6 +16,7 @@ structure Opts where
   types : Bool := false
   held : Bool := false
   aimed : Bool := false
+  housed : Bool := false
   depth : Nat := 8388608
   files : Bool := false
   env : List String := []
@@ -34,6 +36,7 @@ def Opts.parse : List String → Opts → Opts
   | "--types" :: r, o => parse r { o with types := true }
   | "--held" :: r, o => parse r { o with held := true }
   | "--aimed" :: r, o => parse r { o with aimed := true }
+  | "--housed" :: r, o => parse r { o with housed := true }
   | "--avx" :: r, o => parse r { o with avx := true }
   | f :: r, o => if o.file == "" then parse r { o with file := f } else { o with args := f :: r }
 
@@ -95,7 +98,7 @@ def linear (o : Opts) (M : Module) (F : Fixed) (R : Chooser) (home : Setting) (w
 
 def main (argv : List String) : IO UInt32 := do
   let o := Opts.parse argv {}
-  if o.file == "" then IO.eprintln "irrun [--steps N] [--fill SEED] [--other SEED] [--nan SEED] [--copy-calls] [--depth BYTES] [--avx] [--types] [--held] [--aimed] [--files] [--env NAME=VALUE] [--tables NAME] TEXT [ARGS..]"; return 2
+  if o.file == "" then IO.eprintln "irrun [--steps N] [--fill SEED] [--other SEED] [--nan SEED] [--copy-calls] [--depth BYTES] [--avx] [--types] [--held] [--aimed] [--housed] [--files] [--env NAME=VALUE] [--tables NAME] TEXT [ARGS..]"; return 2
   let done := fun (r : String) => do IO.eprintln s!"irrun: {r}"; return (0 : UInt32)
   match Read.texts [← IO.FS.readBinFile o.file] with
   | .error w => done s!"unread {showWhy w}"
@@ -124,7 +127,9 @@ def main (argv : List String) : IO UInt32 := do
       se.flush
     let holding ← IO.mkRef (Holding.new M)
     let turning ← IO.mkRef (Elide.Turning.new M)
+    let housing ← IO.mkRef (Gate.Housing.new M)
     let note := fun (s : State) => do
+      if o.housed then housing.modify (·.next F M s)
       if o.held then holding.modify (·.next F M s)
       if o.aimed then turning.modify (·.next M s)
     let tell := do
@@ -136,6 +141,8 @@ def main (argv : List String) : IO UInt32 := do
         let h ← turning.get
         for l in h.found do IO.eprintln s!"irrun: entered by an indirect call: {l}"
         IO.eprintln s!"irrun: aimed: {h.turned} indirect calls, {h.found.length} closed functions entered by one"
+      if o.housed then
+        for l in (← housing.get).told do IO.eprintln s!"irrun: {l}"
     if wasm then
       let r ← linear o M F R home note
       tell
@@ -144,11 +151,15 @@ def main (argv : List String) : IO UInt32 := do
       | done "the entry does not start"
     let t0 ← IO.monoMsNow
     let watch : State → IO (Option String) :=
-      if o.held || o.aimed then fun s => do note s; return if o.types then s.watch M else none
+      if o.held || o.aimed || o.housed then fun s => do note s; return if o.types then s.watch M else none
       else if o.types then fun s => return s.watch M
       else fun _ => return none
     note s₀
-    let r ← drive (numbering M.tab.target) F M R host.answer watch s₀ o.steps 0 s₀ ⟨[], .here s₀⟩
+    let answer := fun (o₁ : Ask) (as : List Val) (m : Mem) => do
+      let r ← host.answer o₁ as m
+      if o.housed then if let some a := r then housing.modify (·.answered M o₁ as m a)
+      return r
+    let r ← drive (numbering M.tab.target) F M R answer watch s₀ o.steps 0 s₀ ⟨[], .here s₀⟩
     let t1 ← IO.monoMsNow
     tell
     let tail := fun (n : Nat) => s!"({n} steps, {t1 - t0} ms)"

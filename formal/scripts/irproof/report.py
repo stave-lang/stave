@@ -6,8 +6,12 @@ import os
 import re
 import sys
 
-STEPS = {"elide": "removed checks", "calls": "expanded calls", "arms": "clean-up", "base": "slices and repeated work", "reader": "the reader"}
+STEPS = {"elide": "removed checks", "calls": "expanded calls", "tidy": "clean-up before the steps", "load": "repeated loads", "slot": "slots that go", "mem": "parts of values",
+         "scalar": "tests and jumps", "unroll": "unrolled loops", "unswitch": "loops made two", "loops": "work moved out of loops", "load2": "repeated loads, again",
+         "slot2": "slots that go, again", "mem2": "parts of values, again", "scalar2": "tests and jumps, again", "site": "calls at one place", "arms": "clean-up",
+         "base": "slices and repeated work", "late": "checks that can not fail", "reader": "the reader"}
 NEVER = ("differs", "noReason", "text")
+OFTEN = {("late", "differs"), ("late", "noReason")}
 KEYS = ("instructions", "checks", "calls", "selects", "loads", "stores")
 SHOWN = 60
 
@@ -17,6 +21,7 @@ class Run:
         self.shards, self.ends, self.ran = {}, {}, {}
         self.steps = collections.defaultdict(lambda: [0, 0, 0])
         self.refused, self.under, self.mute, self.counts, self.found = {}, {}, {}, {}, {}
+        self.rooms, self.roomed, self.slow = {}, {}, {}
         for path in sorted(glob.glob(os.path.join(folder, "*-of-*.txt"))) if folder else []:
             self.read(path)
         self.sizes = {n for _, n in self.shards}
@@ -38,6 +43,12 @@ class Run:
                         self.steps[part[1]][k] += int(part[2 + k].split()[0])
                 elif word == "refused":
                     self.refused[(*part[:4],)] = (part[4], part[5])
+                elif word == "roomed":
+                    self.roomed[(*part[:4],)] = (part[4], part[5])
+                elif word == "rooms":
+                    self.rooms[part[0]] = (part[1].split(" under ")[0], int(part[2].split()[0]))
+                elif word == "slow":
+                    self.slow[(*part[:3],)] = part[3]
                 elif word == "under":
                     self.under[(*part[:4],)] = ""
                 elif word == "mute":
@@ -128,7 +139,8 @@ def report(head, base, strict):
     out, ran = [], base.ran
     new = news(head.refused, base.refused, ran)
     found = {key: head.found[key] for key in sorted(head.found) if key not in base.found}
-    bad = strict and (new or found or not base.ran or head.missing() or head.broken())
+    roomed = news(head.roomed, base.roomed, base.rooms)
+    bad = strict and (new or roomed or found or not base.ran or head.missing() or head.broken())
     if head.missing():
         out += [f"**This report is not whole:** {', '.join(head.missing())} missing.", ""]
     if head.broken():
@@ -141,18 +153,28 @@ def report(head, base, strict):
     out += [f"{len(head.ran)} chains of texts: {states['whole']} whole, {states['under an assumption']} whole under an assumption, {states['in parts']} in parts.", ""]
     names = [s for s in STEPS if s in head.steps] + sorted(set(head.steps) - set(STEPS))
     table(["step", "functions equal", "accepted", "refused"], [[STEPS.get(s, s), *head.steps[s]] for s in names], out)
+    if head.rooms:
+        whole = [n for word, n in head.rooms.values() if word == "whole"]
+        out += [f"Judged once more with a spare region for each slot that goes: {len(head.rooms)} chains, {len(whole)} whole, {sum(n for _, n in head.rooms.values())} refusals.", ""]
     if found:
         out += [f"### New differences: {len(found)}", "", "The checked text, the meaning of the text, or the compiler's own judge no longer fits what is built or run. Read these first.", ""]
         table(["what", "where", "difference"], [[kind, f"`{at}`", why] for (kind, at), why in found.items()], out)
     if new:
         out += [f"### New refusals: {len(new)}", "", "The checker did not accept what a step made of a function. It is no proof of a fault: read the two bodies.", ""]
-        worst = {k: v for k, v in new.items() if k[3] in NEVER}
+        worst = {k: v for k, v in new.items() if k[3] in NEVER and (k[2], k[3]) not in OFTEN}
         if worst:
             out += [f"{len(worst)} of them are of a class that no healthy compiler has shown so far ({', '.join(NEVER)}):", ""]
             refusals(worst, out)
-        refusals({k: v for k, v in new.items() if k not in worst}, out)
+        if len(worst) < len(new):
+            refusals({k: v for k, v in new.items() if k not in worst}, out)
     elif head.ran:
         out += [f"No new refusal{'; ' + str(len(head.refused)) + ' known ones' if head.refused else ''}.", ""]
+    if roomed:
+        out += [f"### New refusals that only the run with a spare region tells: {len(roomed)}", ""]
+        refusals(roomed, out)
+    if head.slow:
+        out += [f"### Checks of one function that took longer than 10 s: {len(head.slow)}", "", "The time depends on the machine and its load, so this is no difference and fails nothing.", ""]
+        table(["function", "step", "chain", "time", "before"], [[f"`{fn}`", step, f"`{chain}`", took, base.slow.get((chain, fn, step), "-")] for (chain, fn, step), took in sorted(head.slow.items())], out)
     gone = {k: v for k, v in base.refused.items() if k not in head.refused and k[0] in head.ran}
     if gone:
         out += [f"### Refusals that are gone: {len(gone)}", ""]

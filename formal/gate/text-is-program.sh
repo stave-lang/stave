@@ -15,7 +15,7 @@ name="${R#"$STAVE_STD_DIR"/} $T $M"
 mkdir -p "$D"
 end() {
   printf '%s\n' "$1"
-  for f in a b ir opt err ir.txt opt.txt plain; do rm -f "${D:?}/$f"; done
+  for f in a b ir opt late err ir.txt opt.txt late.txt plain stack; do rm -f "${D:?}/$f"; done
   exit 0
 }
 none() { end "$(printf '%s\t%s\t%s' "$1" "$name" "$2")"; }
@@ -28,7 +28,7 @@ if ! "$S" ir emit "$R" --target "$T" "$@" > "$D/ir" 2> "$D/err"; then
 fi
 if [ "$M" = release ]; then
   "$S" ir opt "$D/ir" > "$D/opt" 2> "$D/err" || other "its text can not be optimized: $(first)"
-  levels=ir,opt
+  levels=ir,opt,late
   last=opt
 else
   levels=ir
@@ -42,4 +42,10 @@ for f in ir opt; do
 done
 "$S" ir build "$D/$last" -o "$D/b" > /dev/null 2> "$D/err" || other "its text can not be built: $(first)"
 cmp -s "$D/a" "$D/b" || other "the file built from the text is another one"
+if [ "$M" = release ]; then
+  grep '^nodes* \|^edge \|^runstack ' "$D/opt" > "$D/stack"
+  awk -v stack="$D/stack" '/^fn / && !put { while ((getline line < stack) > 0) print line; put = 1 } { print }' "$D/late.txt" > "$D/late"
+  STAVE_OPT_LIMITS=late=0 "$S" ir build "$D/late" -o "$D/b" > /dev/null 2> "$D/err" || other "its text behind the last phase can not be built: $(first)"
+  cmp -s "$D/a" "$D/b" || other "the file built from the text behind the last phase is another one"
+fi
 none same "$(wc -c < "$D/a" | tr -d ' ') bytes"

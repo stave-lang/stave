@@ -28,8 +28,10 @@ theorem row_whole (W : World) : Refines W (modRow rowClean) (modRow rowOpt) := b
 
 def at_ (l : Level) (b : Array Block) : Module := { modRow b with level := l }
 
+def short : List Stage := [Elide.stage, Calls.stage, Arms.spare, Base.stage]
+
 def through (inline clean opt : Array Block) : List Nat × List Nat :=
-  match settle wellCheck 3 2 stages (at_ .lowered rowClean) [at_ .checked rowClean, at_ .opt inline, at_ .opt clean, at_ .opt opt] with
+  match settle wellCheck 3 2 short (at_ .lowered rowClean) [at_ .checked rowClean, at_ .opt inline, at_ .opt clean, at_ .opt opt] with
   | .ok x => (x.stages.map (·.fits), x.report.refused.map (·.stage))
   | .error _ => ([], [])
 

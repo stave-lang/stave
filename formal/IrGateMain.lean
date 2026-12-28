@@ -1,4 +1,5 @@
 import IrGate
+import IrGate.Fast
 open Ir Ir.Gate Ir.Face
 
 structure Asked where
@@ -22,13 +23,34 @@ def texts (files : List String) : IO (List ByteArray) := files.mapM fun (f : Str
 
 def oneLine (s : String) : String := (s.replace "\n" " ").replace "\t" " "
 
-def fitsUnrefused (ss : List Stage) (x : Found) (r : Refusal) : Bool :=
-  match ss[r.stage]?, x.read[r.stage]?, x.read[r.stage + 1]? with
-  | some s, some A, some B => x.report.refused.any (·.stage < r.stage) && (s.check A B r.fn).toOption.isSome
+def fitsUnrefused (ss : List Stage) (reads : Array Module) (refused : List Refusal) (r : Refusal) : Bool :=
+  match ss[r.stage]?, reads[r.stage]?, reads[r.stage + 1]? with
+  | some s, some A, some B => refused.any (·.stage < r.stage) && (s.check A B r.fn).toOption.isSome
   | _, _, _ => false
 
-def beyond (ss : List Stage) (x : Found) (r : Refusal) : List (Nat × Pair.Look) :=
-  ((ss.zip (x.read.zip (x.read.drop 1))).zipIdx.drop (r.stage + 1)).map fun ((s, A, B), k) => (k, Pair.look s.check A B r.fn)
+structure Later where
+  stage : Nat
+  fn : FnId
+  look : Pair.Look
+  ms : Nat
+
+def Later.bad (l : Later) : Bool := !l.look.good
+
+abbrev Known := Std.TreeMap Nat (List Later)
+
+def Known.of (l : List Later) : Known := l.foldl (fun m x => m.insert x.fn (x :: m.getD x.fn [])) ∅
+
+def Known.at_ (m : Known) (k : Nat) (f : FnId) : Option Later := (m.getD f []).find? (·.stage == k)
+
+def beyond (ss : List Stage) (reads : List Module) (known : Nat → FnId → Option Later) (rs : List Refusal) : IO (List Later) := do
+  let steps := (ss.zip (reads.zip (reads.drop 1))).zipIdx
+  let ts ← rs.mapM fun r => IO.asTask ((steps.drop (r.stage + 1)).mapM fun ((s, A, B), k) => do
+    if let some l := known k r.fn then return { l with ms := 0 }
+    let g ← glance s.check A B r.fn
+    return (⟨k, r.fn, g.look, g.ms⟩ : Later))
+  return (← ts.mapM fun t => IO.ofExcept t.get).flatten
+
+def slowestOf (l : List Nat) : Nat := l.foldl max 0
 
 def named (A B : Module) (f : FnId) : String := if (B.fn? f).isSome then fnFace B f else fnFace A f
 
@@ -38,8 +60,57 @@ def levels (ss : List Stage) (Ms : List Module) : Option String :=
     if want.1.all (· == A.level) && want.2 == B.level then none
     else some s!"the step {s.name} has a text of another level before or after it"
 
-def report (a : Asked) (plain rs : List Stage) (files : List String) : IO UInt32 := do
+def leansIn (r : Stage) (sober : Bool) (A B : Module) (m : Marks) : List Leaning :=
+  let on := ((slices 64 (List.range B.fns.size)).map fun part => Task.spawn fun _ => part.filterMap fun f =>
+    if (B.fn? f).isNone then none else some (f, if m.getD f 0 == 4 then (r.given A B f).map (·.name) else [])).flatMap Task.get
+  let some_ := on.any (!·.2.isEmpty)
+  if sober && !some_ then [] else
+  ((slices 64 on).map fun part => Task.spawn fun _ => part.filterMap fun (f, names) =>
+    let l : Leaning := ⟨f, names, if sober then !Elide.begins A f else r.inner A B f⟩
+    if !l.on.isEmpty || l.own then some l else none).flatMap Task.get
+
+def tooSlow : Nat := 10000
+
+def hopLeans (t : Opt.Hop) (A B : Module) : List String :=
+  (((slices 64 (List.range B.fns.size)).map fun part => Task.spawn fun _ => part.flatMap fun f =>
+    if (B.fn? f).isNone then [] else (t.given A B f).map (·.name)).flatMap Task.get).eraseDups
+
+def tellSlow (name step : String) (M : Module) (f : FnId) (ms : Nat) : IO Unit :=
+  if ms ≥ tooSlow then IO.println s!"slow\t{name}\t{fnFace M f}\t{step}\t{ms} ms" else return
+
+def inRooms (name : String) (ss : List Step) (I : Module) (Ms : List Module) (ht : ∀ M ∈ Ms, M.tab = I.tab) (on : List Nat) (told : Known) (known : Known) : IO Unit := do
+  let t0 ← IO.monoMsNow
+  match ← summit wellCheck (ss.map (·.rung)) I Ms ht with
+  | .error w => IO.println s!"stopped\t{name} with a spare region\t{kindOf w}\t{oneLine (saying nothing w)}"
+  | .ok x =>
+    let roomy := fun (k : Nat) => (ss[k]?.map Step.roomy).getD false
+    if !x.on.any roomy then return
+    let step := fun (k : Nat) => ((ss[k]?).map (·.rung.plain.name)).getD "?"
+    let readAt := (I :: Ms).toArray
+    let kept := (x.report.texts 0 I Ms).toArray
+    let names := (x.on.flatMap fun k => match ss[k]?, kept[k]?, kept[k + 1]? with
+      | some s, some A, some B => hopLeans s.hop A B
+      | _, _, _ => []).eraseDups
+    let same := fun (k : Nat) (f : FnId) => if roomy k || on.contains k != x.on.contains k then none else known.at_ k f
+    let later ← beyond (mixed x.on 0 (ss.map (·.rung.plain)) (ss.map (·.rung.wide))) (I :: Ms) same x.report.refused
+    let row := fun (A B : Module) (f : FnId) (k : Nat) (w : Why) => do
+      if roomy k || (told.at_ k f).isNone then
+        IO.println s!"roomed\t{name}\t{named A B f}\t{step k}\t{kindOf w}\t{mark A B [f]}\t{oneLine (saying A w)}"
+    for r in x.report.refused do row (kept[r.stage]?.getD nothing) (readAt[r.stage + 1]?.getD nothing) r.fn r.stage r.why
+    for l in later do
+      if let .refused w := l.look then row (readAt[l.stage]?.getD nothing) (readAt[l.stage + 1]?.getD nothing) l.fn l.stage w
+    let slow := x.laps.zipIdx.flatMap (fun (l, k) => l.slow.map fun (ms, f) => (k, f, ms)) ++ later.map fun l => (l.stage, l.fn, l.ms)
+    for (k, f, ms) in slow do tellSlow name s!"{step k} with a spare region" (readAt[k + 1]?.getD nothing) f ms
+    let n := x.report.refused.length + (later.filter Later.bad).length
+    let word := if n == 0 then "whole" else "in parts"
+    IO.println s!"rooms\t{name}\t{word} under a spare region{String.join (names.map (", " ++ ·))}\t{n} refused"
+    IO.println s!"time\t{name}\twith a spare region\t{(← IO.monoMsNow) - t0} ms\t{x.laps.foldl (fun n l => max n l.rounds) 0} rounds\t{slowestOf (slow.map (·.2.2))} ms for one function"
+
+def report (a : Asked) (steps : List Step) (files : List String) : IO UInt32 := do
   let name := if a.name == "" then files.headD "" else a.name
+  let rs := steps.map (·.sole)
+  let plain := rs.map (·.plain)
+  let wide := rs.map (·.wide)
   if files.length != plain.length + 1 then
     IO.eprintln s!"irproof: {plain.length + 1} texts are needed, {files.length} are given"
     return 2
@@ -48,70 +119,89 @@ def report (a : Asked) (plain rs : List Stage) (files : List String) : IO UInt32
   let stopped := fun (w : Why) => do
     IO.println s!"stopped\t{name}\t{kindOf w}\t{oneLine (saying nothing w)}"
     return (2 : UInt32)
-  match Read.texts ts with
-  | .error w =>
+  let ⟨read, hread⟩ ← IO.lazyPure fun _ => (⟨Read.texts ts, rfl⟩ : { r : Except Why (List Module) // r = Read.texts ts })
+  match read, hread with
+  | .error w, _ =>
     if kindOf w == "unsupported" then
       IO.println s!"refused\t{name}\tall of {(name.splitOn " ").headD ""}\treader\tunsupported\tnone\t{oneLine (saying nothing w)}"
       return 3
     stopped w
-  | .ok Ms => match widened wellCheck plain rs Ms (plain.length + 1) [] with
+  | .ok [], _ => stopped (.text 1 "no text")
+  | .ok (I :: Ms), hread =>
+  let t1 ← IO.monoMsNow
+  have same : ∀ M ∈ Ms, M.tab = I.tab := fun M hM => (Read.texts_same hread.symm (by simp [hM]) (by simp)).1
+  match ← summit wellCheck rs I Ms same with
   | .error w => stopped w
-  | .ok (on, x) =>
-    let ss := mixed on 0 plain rs
+  | .ok x =>
+    let on := x.on
+    let ss := mixed on 0 plain wide
     let step := fun (k : Nat) => ((plain[k]?).map (·.name)).getD "?"
-    if let some w := levels plain x.read then
+    if let some w := levels plain (I :: Ms) then
       IO.println s!"stopped\t{name}\ttext\t{w}"
       return 2
-    let pairs := x.pairs
-    let pair := fun (r : Refusal) => pairs[r.stage]?.getD (nothing, nothing)
-    let marks := x.report.refused.map fun r => Task.spawn fun _ =>
+    let reads := I :: Ms
+    let readAt := reads.toArray
+    let refused := x.report.refused
+    let kept := (x.report.texts 0 I Ms).toArray
+    let pair := fun (r : Refusal) => (kept[r.stage]?.getD nothing, readAt[r.stage + 1]?.getD nothing)
+    let marks := refused.map fun r => Task.spawn fun _ =>
       let near := if step r.stage == "elide" then around (pair r).2 r.fn else []
-      (mark (pair r).1 (pair r).2 (r.fn :: near), fitsUnrefused ss x r)
-    let far := x.report.refused.map fun r => (r.fn, Task.spawn fun _ => beyond ss x r)
+      (mark (pair r).1 (pair r).2 (r.fn :: near), fitsUnrefused ss readAt refused r)
     let row := fun (A B : Module) (f : FnId) (k : Nat) (kind mark said : String) =>
       IO.println s!"refused\t{name}\t{named A B f}\t{step k}\t{kind}\t{mark}\t{oneLine said}"
-    for (r, m) in x.report.refused.zip marks do
+    for (r, m) in refused.zip marks do
       let (A, B) := pair r
       let (kind, said) := if m.get.2 then ("callee", "it holds a copy of a function that was refused in a step before") else
         (kindOf r.why, match r.why with
           | .callee g => s!"it calls {if (A.head? g).isSome then pathOf A g else pathOf B g}, which the first text lacks"
           | w => saying A w)
       row A B r.fn r.stage kind m.get.1 said
-    let mut later := 0
-    for (f, t) in far do
-      for (k, l) in t.get do
-        if let .refused w := l then
-          let A := x.read[k]?.getD nothing
-          let B := x.read[k + 1]?.getD nothing
-          later := later + 1
-          row A B f k (kindOf w) (mark A B [f]) (saying A w)
-    let looks := far.flatMap (·.2.get)
-    for ((s, t), k) in (plain.zip x.stages).zipIdx do
-      let held := x.report.refused.filter fun r => r.stage ≤ k && ((pair r).1.fn? r.fn).isSome
-      let at_ := fun (p : Pair.Look → Bool) => (looks.filter fun l => l.1 == k && p l.2).length
-      let bad := (x.report.refused.filter (·.stage == k)).length + at_ (!·.good)
+    let t2 ← IO.monoMsNow
+    let looks ← beyond ss reads (fun _ _ => none) refused
+    let t3 ← IO.monoMsNow
+    for l in looks do
+      if let .refused w := l.look then
+        let A := readAt[l.stage]?.getD nothing
+        let B := readAt[l.stage + 1]?.getD nothing
+        row A B l.fn l.stage (kindOf w) (mark A B [l.fn]) (saying A w)
+    let later := (looks.filter Later.bad).length
+    for ((s, l), k) in (plain.zip x.laps).zipIdx do
+      let t := l.marks.tally
+      let held := refused.filter fun r => r.stage ≤ k && ((pair r).1.fn? r.fn).isSome
+      let here := looks.filter (·.stage == k)
+      let at_ := fun (p : Pair.Look → Bool) => (here.filter fun l => p l.look).length
+      let bad := (refused.filter (·.stage == k)).length + at_ (!·.good)
       IO.println s!"stage\t{name}\t{s.name}\t{t.same - held.length + at_ (· matches .same)} equal\t{t.fits + at_ (· matches .fits)} accepted\t{bad} refused"
-    let leaning := leansOf rs on x
-    let kept := (x.report.texts 0 (x.read.headD nothing) x.read.tail).toArray
+      IO.println s!"time\t{name}\t{s.name}\t{l.ms} ms\t{l.rounds} rounds\t{slowestOf (l.slow.map (·.1) ++ here.map (·.ms))} ms for one function"
+      for (ms, f) in l.slow ++ here.map (fun l => (l.ms, l.fn)) do tellSlow name s.name (readAt[k + 1]?.getD nothing) f ms
+    if !refused.isEmpty then
+      IO.println s!"time\t{name}\tafter a refusal\t{t3 - t2} ms\t{refused.length} functions\t{slowestOf (looks.map (·.ms))} ms for one function"
+    IO.println s!"time\t{name}\treader\t{t1 - t0} ms\t{files.length} texts"
+    IO.println s!"time\t{name}\twell-formed\t{x.well} ms\t{files.length} texts"
+    let leaning := on.flatMap fun k => match wide[k]?, kept[k]?, kept[k + 1]?, x.laps[k]? with
+      | some r, some A, some B, some l => (leansIn r ((rs[k]?.map (·.owns.isSome)).getD false) A B l.marks).map (k, ·)
+      | _, _, _, _ => []
     let under := fun (l : List (Nat × Leaning)) => ", ".intercalate (l.flatMap (·.2.on)).eraseDups
     for (k, l) in leaning do
       if !l.on.isEmpty then
         IO.println s!"under\t{name}\t{fnFace (kept[k + 1]?.getD nothing) l.fn}\t{step k}\t{under [(k, l)]}\t{if l.own then "its own entry is not promised" else "its own entry is promised"}"
-    let first := kept[0]?.getD nothing
-    let begun := (List.range first.fns.size).filter (Elide.begins first)
-    let named := fun (l : List String) => l.flatMap fun p => begun.filter (pathOf first · == p)
-    let doors := if first.tab.target.startsWith "wasm32" then named ["runtime.start.entry_wasm"] ++ first.tab.main.toList
+    let begun := (List.range I.fns.size).filter (Elide.begins I)
+    let named := fun (l : List String) => l.flatMap fun p => begun.filter (pathOf I · == p)
+    let doors := if I.tab.target.startsWith "wasm32" then named ["runtime.start.entry_wasm"] ++ I.tab.main.toList
       else match named ["runtime.start.entry"] with
         | [] => begun
         | l => l
     for k in on do
       let l := leaning.filter (·.1 == k)
-      let door := fun f => s!"{pathOf first f} is {if l.any fun l => l.2.fn == f && l.2.own then "not promised" else "promised"}"
+      let door := fun f => s!"{pathOf I f} is {if l.any fun l => l.2.fn == f && l.2.own then "not promised" else "promised"}"
       let all := (List.range (kept[k + 1]?.getD nothing).fns.size).filter fun f => ((kept[k + 1]?.getD nothing).fn? f).isSome
       IO.println s!"rests\t{name}\t{step k}\t{under l}\t{(l.filter fun l => !l.2.on.isEmpty).length} functions\t{(l.filter (·.2.own)).length} of {all.length} functions without a promise about their own entry\tfrom the loaded program {if doors.isEmpty then "no start is promised" else ", then ".intercalate (doors.map door)}"
-    let n := x.report.refused.length + later
+    let n := refused.length + later
     let word := if n != 0 then "in parts" else if on.isEmpty then "whole" else s!"whole under {under leaning}"
-    IO.println s!"program\t{name}\t{word}\t{n} refused\t{x.rounds} rounds\t{(← IO.monoMsNow) - t0} ms"
+    IO.println s!"program\t{name}\t{word}\t{n} refused\t{x.laps.foldl (fun n l => max n l.rounds) 0} rounds\t{(← IO.monoMsNow) - t0} ms"
+    if refused.any fun r => (steps[r.stage]?.map Step.roomy).getD false then
+      let said := refused.map (fun r => (⟨r.stage, r.fn, .refused r.why, 0⟩ : Later)) ++ looks.filter Later.bad
+      inRooms name steps I Ms same on (.of said) (.of looks)
     return if n != 0 then 1 else if on.isEmpty then 0 else 4
 
 def wellCases (s : String) : List (String × ByteArray) :=
@@ -140,6 +230,9 @@ def wellIn (file : String) : IO (Nat × Nat) := do
       IO.println s!"FAULT: well-formed {name}: refused, {oneLine (saying nothing w)}"
   return (refused, bad)
 
+def cases : List (String × Stage) := [("elide", Elide.stage), ("calls", Calls.stage), ("arms", Arms.spare), ("base", Base.stage)] ++
+  [("load", "load"), ("slot", "slot"), ("parts", "mem"), ("scalar", "scalar"), ("loops", "loops"), ("late", "late")].filterMap fun (d, n) => (Gate.steps.find? (·.rung.plain.name == n)).map fun s => (d, s.rung.wide)
+
 def plantedIn (dir : String) : IO UInt32 := do
   let open_ := (← IO.FS.readFile s!"{dir}/open.txt").splitOn "\n" |>.filter (· != "")
   let mut bad := 0
@@ -147,17 +240,21 @@ def plantedIn (dir : String) : IO UInt32 := do
   let mut w := 0
   let mut h := 0
   let mut opens := 0
-  for s in stages do
-    for (d, on, change) in [(s!"{dir}/{s.name}", "", id), (s!"{dir}/{s.name}", "on wasm32: ", onWasm), (s!"{dir}/wasm/{s.name}", "wasm32: ", id)] do
-      let v := planted s ((← texts [d ++ "/in.ir", d ++ "/out.ir"]).map change) (← IO.FS.readFile (d ++ "/list.txt")) open_
+  let mut waits := 0
+  for (name, s) in cases do
+    let old := ["elide", "calls", "arms", "base"].contains name
+    for (d, on, change) in [(s!"{dir}/{name}", "", id), (s!"{dir}/{name}", "on wasm32: ", onWasm)] ++ if old then [(s!"{dir}/wasm/{name}", "wasm32: ", id)] else [] do
+      let v := planted { s with name } ((← texts [d ++ "/in.ir", d ++ "/out.ir"]).map change) (← IO.FS.readFile (d ++ "/list.txt")) open_
       for l in v.lines do IO.println s!"  {on}{l}"
       for l in v.opens do IO.println s!"open: {on}{l}"
       for l in v.faults do IO.println s!"FAULT: {on}{l}"
+      if on == "" && !v.waits.isEmpty then IO.println s!"waiting: {name}: {v.waits.length} faults and their twins differ or agree as they should when they run, and no checker judges this step yet"
+      if on == "" then waits := waits + v.waits.length
       let k := (v.lines.filter fun l => (l.splitOn ": refused, ").length > 1).length
       if on == "" then n := n + k else w := w + k
       opens := opens + v.opens.length
       bad := bad + v.faults.length
-  let vh := planted Arms.stage (← texts [s!"{dir}/hal/in.ir", s!"{dir}/hal/out.ir"]) (← IO.FS.readFile s!"{dir}/hal/list.txt") open_
+  let vh := planted Arms.spare (← texts [s!"{dir}/hal/in.ir", s!"{dir}/hal/out.ir"]) (← IO.FS.readFile s!"{dir}/hal/list.txt") open_
   for l in vh.lines do IO.println s!"  aarch64-none: {l}"
   for l in vh.opens do IO.println s!"open: aarch64-none: {l}"
   for l in vh.faults do IO.println s!"FAULT: aarch64-none: {l}"
@@ -165,17 +262,17 @@ def plantedIn (dir : String) : IO UInt32 := do
   opens := opens + vh.opens.length
   bad := bad + vh.faults.length
   for l in open_ do
-    unless stages.any fun s => l.startsWith (s.name ++ " ") do
+    unless cases.any fun c => l.startsWith (c.1 ++ " ") do
       IO.println s!"FAULT: open.txt names no stage: {l}"
       bad := bad + 1
   let (ill, worse) ← wellIn s!"{dir}/wf.txt"
   bad := bad + worse
   if n == 0 || w <= n || h == 0 || ill == 0 then IO.println "FAULT: no planted fault was refused"
-  IO.println s!"{n} planted faults refused, {w} on wasm32, {h} on aarch64-none, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {bad} faults of the gate"
+  IO.println s!"{n} planted faults refused, {w} on wasm32, {h} on aarch64-none, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {waits} planted faults of steps without a checker, {bad} faults of the gate"
   return if bad == 0 && n > 0 && w > n && h > 0 && ill > 0 then 0 else 1
 
 def plantedOne (stageName dir : String) : IO UInt32 := do
-  let some s := stages.find? (·.name == stageName) | do IO.eprintln s!"irproof: no stage {stageName}"; return 2
+  let some (_, s) := cases.find? (·.1 == stageName) | do IO.eprintln s!"irproof: no stage {stageName}"; return 2
   let v := planted s (← texts [dir ++ "/in.ir", dir ++ "/out.ir"]) (← IO.FS.readFile (dir ++ "/list.txt")) []
   for l in v.lines do IO.println s!"  {l}"
   for l in v.opens do IO.println s!"open: {l}"
@@ -184,15 +281,18 @@ def plantedOne (stageName dir : String) : IO UInt32 := do
   IO.println s!"{k} planted faults refused, {v.opens.length} twins without a fault still refused, {v.faults.length} faults of the gate"
   return if v.faults.isEmpty && k > 0 then 0 else 1
 
+def present : List Step := Gate.steps.filter (·.rung.ready)
+
 def spoil (a : Asked) (step : Nat) (name : String) (files : List String) : IO UInt32 := do
-  let some s := stages.find? (·.name == name) | do IO.eprintln s!"irproof: no stage {name}"; return 2
+  let some s := ((cases.find? (·.1 == name)).map (·.2)) <|> ((present.find? (·.rung.plain.name == name)).map (·.rung.wide)) |
+    do IO.eprintln s!"irproof: no stage {name}"; return 2
   match Read.texts (← texts files) with
   | .ok [A, B] =>
     let mut r : Spoiled := {}
     let mut fns := 0
     for f in [0:B.fns.size] do
       if f % a.part.2 != a.part.1 || !(pathOf B f).startsWith a.only || (A.fn? f).isNone || A.head? f != B.head? f then continue
-      if (s.check A B f).toOption.isNone then continue
+      if A.body? f != B.body? f && (s.check A B f).toOption.isNone then continue
       fns := fns + 1
       r := spoilOne s A B step f r
     unless a.quiet do for l in r.lines do IO.println l
@@ -211,18 +311,23 @@ def counts (a : Asked) (files : List String) : IO UInt32 := do
       IO.println s!"count\t{a.name}\t{(f.splitOn "/").getLastD f}\t{c.text}"
     return 0
 
-def chosen (s : String) : Option (List Stage × List Stage) :=
-  if s == "apart" then some ([Apart.never], [Apart.stage]) else
-  let all := stages.zip wide
-  let l := match s with
-    | "all" => some all
-    | "opt" => some (all.drop 1)
-    | s => (s.splitOn ",").mapM fun n => all.find? (·.1.name == n)
-  l.map List.unzip
+def textOf : String → String
+  | "elide" => "ir" | "calls" => "inline" | "arms" => "clean" | "base" => "opt" | n => n
+
+def tellSteps : IO UInt32 := do
+  for s in present do IO.println s!"{s.rung.plain.name}:{textOf s.rung.plain.name}"
+  return 0
+
+def chosen (s : String) : Option (List Step) :=
+  if s == "apart" then some [.plain { plain := Apart.never, wide := Apart.stage }]
+  else if s == "all" then some present
+  else if s == "opt" then some (present.filter (·.rung.plain.name != "elide"))
+  else (s.splitOn ",").mapM fun n => Gate.steps.find? (·.rung.plain.name == n)
 
 def usage : String :=
-  "irproof all [--name ROOT] LIR IR INLINE CLEAN OPT
-irproof opt [--name ROOT] IR INLINE CLEAN OPT
+  "irproof steps
+irproof all [--name ROOT] LIR TEXT..
+irproof opt [--name ROOT] IR TEXT..
 irproof STEP[,STEP..] [--name ROOT] TEXT TEXT..
 irproof apart [--name ROOT] TEXT TEXT
 irproof planted DIR
@@ -234,6 +339,7 @@ def main (args : List String) : IO UInt32 := do
   match ask args with
   | .error m => IO.eprintln s!"irproof: {m}"; return 2
   | .ok a => match a.args with
+    | ["steps"] => tellSteps
     | ["planted", dir] => plantedIn dir
     | ["planted-one", stageName, dir] => plantedOne stageName dir
     | "spoil" :: step :: s :: files => match step.toNat? with
@@ -241,6 +347,6 @@ def main (args : List String) : IO UInt32 := do
       | none => IO.eprintln usage; return 2
     | "counts" :: files => counts a files
     | word :: files => match chosen word with
-      | some (ss, rs) => report a ss rs files
+      | some rs => report a rs files
       | none => IO.eprintln usage; return 2
     | [] => IO.eprintln usage; return 2

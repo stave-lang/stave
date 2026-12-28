@@ -256,6 +256,8 @@ sed '1s/ release checked$/ debug checked/' "$cin" > "$CLI/debug.ir"
 sed '1s/ release checked$/ release lowered/' "$cin" > "$CLI/lowered.ir"
 printf 'stave.ir 4 "x86_64-linux-v2" release checked\nfn @0\n' > "$CLI/bad.ir"
 rm -f "$CLI/none.ir"
+: > "$CLI/empty.off"
+sed -n 's/^fn \(@[0-9.]*\) .*/\1/p' "$cin" | head -1 > "$CLI/first.off"
 clicases=0
 cliok=0
 while IFS='|' read -r want msg args; do
@@ -297,6 +299,17 @@ done <<'EOF'
 1|error: ir opt reads a `release checked` module|--passes=base @OPT@
 1|bad.ir:|@DIR@/bad.ir
 0||--dump-phase=late @IN@
+0||--dump-phase=tidy --verify-phases @IN@
+0||--dump-phase=scalar2 --limit rounds=2 @IN@
+2|unknown or repeated flag `--dump-phase=load`|--dump-phase=slot --dump-phase=load @IN@
+2|unknown or repeated flag `--dump-phase=load3`|--dump-phase=load3 @IN@
+2|--passes=base runs no decision|--passes=base --dump-phase=site @IN@
+0||--off @DIR@/empty.off --dump-phase=mem @IN@
+0||--off @DIR@/first.off @IN@
+2|cannot read|--off @DIR@/none.ir @IN@
+2|:1: no line `@ID` of a fn of the module|--off @DIR@/bad.ir @IN@
+2|unknown or repeated flag `--off`|--off @DIR@/empty.off --off @DIR@/empty.off @IN@
+2|--passes=base runs no decision|--passes=base --off @DIR@/empty.off @IN@
 0||--passes=base --dump-phase=late @IN@
 2|--dump and --dump-phase exclude each other|--dump=inline --dump-phase=late @IN@
 EOF

@@ -1,5 +1,6 @@
 import base;
 import clean;
+import decide;
 import loops;
 import mem;
 import phase;
@@ -72,27 +73,30 @@ impl<T: clean.BodyPhase<phase.Work> + view> Phases<T> {
     }
 
     fn values(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work, s: &Seen, again: bool) -> bool {
+        let (slot, whole) = if again then (phase.SLOT2, phase.MEM2) else (phase.SLOT, phase.MEM);
         let mut changed = false;
         if self.cx.lim.mem > 0 && s.memory && mem.run(b, &self.cx, f, w, again) {
-            self.tidy(b, m);
+            if self.cx.goes_past(slot) { self.tidy(b, m); }
             changed = true;
         }
-        if self.cx.lim.scalars > 0 && s.tests && scalars.run(b, &self.cx, f, w, again) { changed = true; }
+        if self.cx.goes_past(whole) && self.cx.lim.scalars > 0 && s.tests && scalars.run(b, &self.cx, f, w, again) { changed = true; }
         return changed;
     }
 
     fn all(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work, s: &Seen) -> bool {
         w.grow_left = s.ins / GROW_PART + GROW_MORE;
-        let mut changed = self.values(b, m, f, w, s, false);
-        if self.cx.lim.loops > 0 && s.turns && loops.run(b, &self.cx, f, w, false) {
+        let mut changed = self.cx.goes_past(phase.TIDY) && self.values(b, m, f, w, s, false);
+        if self.cx.goes_past(phase.SCALAR) && self.cx.lim.loops > 0 && s.turns && loops.run(b, &self.cx, f, w, false) {
             self.tidy(b, m);
-            let _ = self.values(b, m, f, w, s, true);
+            if self.cx.goes_past(phase.LOOPS) { let _ = self.values(b, m, f, w, s, true); }
             changed = true;
         }
+        if !self.cx.goes_past(phase.SCALAR2) { return changed; }
         if self.cx.lim.site > 0 && s.site && site.run(b, &self.cx, f, w, false) {
             if w.folds { self.tidy(b, m); }
             changed = true;
         }
+        if !self.cx.goes_past(phase.SITE) { return changed; }
         return self.extra.run(b, m, f, w) || changed;
     }
 }
@@ -106,7 +110,7 @@ impl<T: clean.BodyPhase<phase.Work> + view> clean.BodyPhase<phase.Work> for Phas
         let s = seen(&*b, &self.cx);
         let off = (f as usize) < self.cx.off.len() && self.cx.off[f as usize];
         let changed = self.on && !off && self.all(b, m, f, w, &s);
-        let more = s.site && self.cx.sites.expand(b);
+        let more = s.site && self.cx.lim.stop == decide.NO_STOP && self.cx.sites.expand(b);
         return more || changed;
     }
 }

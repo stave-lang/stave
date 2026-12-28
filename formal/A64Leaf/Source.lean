@@ -255,7 +255,7 @@ theorem source_sound_mixed {on : List Nat} {ts : List ByteArray} {r : Ir.Report}
         checkLeaf cfg (r.last I Ms) c hint tenv f = .ok () → L.frameMode = hint.frameMode →
         Entry I f L c args m0 a0 → Ir.Gate.Promised on Ir.Gate.wide (r.texts 0 I Ms) f → Z f args m0 →
         ∃ ch s, Ir.start I ch f args m0 = some s ∧ Matched W I f L c tenv a0 s := by
-  obtain ⟨I, Ms, h1, h2⟩ := Ir.Gate.irproof_mixed (n := 0) (k := 4) h
+  obtain ⟨I, Ms, h1, h2⟩ := Ir.Gate.irproof_mixed_all h
   exact ⟨I, Ms, h1, fun Z W hA cfg f c hint tenv L args m0 a0 hck hfm hE hf hZ =>
     matched_from (h2 Z W hA) ⟨hZ, hf⟩ hck hfm hE⟩
 

@@ -20,6 +20,10 @@ import IrElide
 import IrCalls
 import IrArms
 import IrBase
+import IrMem
+import IrScalar
+import IrLoops
+import IrLate
 import IrCode
 import IrGate
 import SrcOps
@@ -52,7 +56,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
    `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf,
-   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrCode, `IrGate, `SrcOps, `StaveOwn,
+   `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `Extracted, `Specs, `Proofs]
 
 structure Seen where
@@ -111,6 +115,10 @@ def requiredTheorems : List Name :=
    `Ir.Code.Must.loop_wf, `Ir.Code.Must.loop_nat, `Ir.Code.Must.block_loop,
    `Ir.Code.Forever.loop, `Ir.Code.Must.no_trap,
    `Ir.Gives.eval_exists, `Ir.Code.Spec.of_must_slots,
+   `Ir.Gate.irproof_sound, `Ir.Gate.irproof_whole, `Ir.Gate.irproof_loaded, `Ir.Gate.irproof_booted, `Ir.Gate.irproof_session,
+   `Ir.Gate.loaded_goal, `Ir.Gate.told_whole, `Ir.Gate.told_plain, `Ir.Gate.told_loaded, `Ir.Gate.told_booted, `Ir.Gate.told_session,
+   `Ir.Gate.told_roomed, `Ir.Gate.told_roomed_loaded, `Ir.Gate.steps_right,
+   `Ir.Opt.Load.load_goal, `Ir.Opt.Slot.slot_goal, `Ir.Scalar.scalar_goal, `Ir.Loops.loops_goal, `Ir.Late.closed,
    `A64Leaf.checkLeaf_sound_frameless_entry,
    `A64Leaf.checkLeaf_sound_frameless_entry_any_hint,
    `A64Leaf.checkLeaf_sound,

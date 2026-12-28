@@ -227,6 +227,8 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "-o"], "-o needs a value");
     bad_cli(&["build", "-o", ""], "-o needs a non-empty value");
     bad_cli(&["build", "--dump=opt", "--dump-dir", "d"], "--dump=opt needs --release");
+    bad_cli(&["check", "--dump=late", "--dump-dir", "d"], "--dump=late needs --release");
+    bad_cli(&["check", "--dump=ir,off,late", "--dump-dir", "d"], "--dump=off needs --release");
     bad_cli(&["build", "--dump=lir"], "--dump needs --dump-dir");
     bad_cli(&["build", "--dump-dir", "d"], "--dump-dir needs --dump");
     bad_cli(&["build", "--diagnostics=yaml"], "--diagnostics takes human or json");
@@ -865,13 +867,29 @@ fn scratch_dir() -> string.String {
     return f"{b}/stave-stage1-stats-{ns}";
 }
 
-// The `stats.txt` of dump directory dir, which is removed.
-fn take_stats(dir: &str) -> vec.Vec<u8> {
-    let file = f"{dir}/stats.txt";
+fn take_dump(dir: &str, stem: &str) -> vec.Vec<u8> {
+    let file = f"{dir}/{stem}.txt";
     let got = io.read_file(file.as_str()).unwrap();
     let _ = io.remove_file(file.as_str());
     let _ = io.remove_dir(dir);
     return got;
+}
+
+fn take_stats(dir: &str) -> vec.Vec<u8> {
+    return take_dump(dir, "stats");
+}
+
+test fn the_text_behind_the_late_step_and_the_list_of_fns_are_dumps() {
+    let src = "fn low(a: u32, n: u32) -> u32 {\n    if a < n { return n - a; }\n    return 0;\n}\nfn main() -> i32 {\n    let mut s: u32 = 0;\n    for i in 0..9u32 { s = s +% low(i, 5); }\n    return s as% i32;\n}\n";
+    let dir = scratch_dir();
+    let r = run_with_dir("app", false, "", "", src, false, true, "x86_64-linux", Option.None, build_cmd.D_OPT | build_cmd.D_OFF | build_cmd.D_LATE, dir.as_str(), false);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, "check with the three dumps succeeds");
+    let opt = take_dump(dir.as_str(), "opt");
+    let off = take_dump(dir.as_str(), "off");
+    let late = take_dump(dir.as_str(), "late");
+    debug.assert(off.len() == 0, "no fn is switched off");
+    debug.assert(test_kit.has(late.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" release opt"), "the late text is of level opt");
+    debug.assert(test_kit.has(opt.as_slice(), " = sub t") && !test_kit.has(late.as_slice(), " = sub t"), "a proved subtraction wraps in the late text only");
 }
 
 test fn stats_dump_has_every_line_of_a_check_with_std() {

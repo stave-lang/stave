@@ -1,5 +1,13 @@
 import IrGate.Judge
+import IrGate.Climb
+import IrGate.Fast
+import IrGate.Kin
+import IrGate.Budget
 import IrGate.Stages
+import IrGate.Goal
+import IrGate.Loaded
+import IrGate.Rooms
+import IrGate.House
 import IrGate.Planted
 import IrGate.Spoils
 import IrGate.Small

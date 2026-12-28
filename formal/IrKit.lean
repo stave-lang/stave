@@ -17,6 +17,7 @@ import IrKit.Land
 import IrKit.Homes
 import IrKit.Verify
 import IrKit.Sound
+import IrKit.Lone
 import IrKit.Search
 import IrKit.Real
 import IrKit.Spoil

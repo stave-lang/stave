@@ -50,7 +50,12 @@ pub struct Limits {
     pub thread_weight: u64,
     pub slot_discount: u64,
     pub const_discount: u64,
+    pub stop: u8,
 }
+
+impl Copy for Limits {}
+
+pub const NO_STOP: u8 = 255;
 
 impl Limits {
     pub fn table() -> Limits {
@@ -76,6 +81,7 @@ impl Limits {
             thread_weight: opt_table.OPT_THREAD_WEIGHT as u64,
             slot_discount: opt_table.OPT_SLOT_DISCOUNT as u64,
             const_discount: opt_table.OPT_CONST_DISCOUNT as u64,
+            stop: NO_STOP,
         };
     }
 
