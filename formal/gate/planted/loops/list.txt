@@ -1,0 +1,15 @@
+early_question | 2 ; 0 | - | The question of each round is asked once, before the loop.
+load_over_store | [5] 3 ; [5] 0 | - | The loop writes the place that is read in front of it now.
+early_division | 0 7 0 ; 3 7 2 ; 2 7 0 | - | The division moved in front of a loop that may run no round.
+condition_of_first_round | [7,9,4] 1 5 3 ; [7,9,4] 0 5 3 | - | The condition changes from round to round. It is tested once, before the loop.
+last_round_lost | 5 ; 4 ; 0 | - | The loop does two rounds at once and leaves out the last one of an odd number.
+limit_wraps | 4294967294 4294967295 ; 0 5 | - | The test for two rounds adds two to the number, and near the largest one the sum wraps.
+trap_before_stores | [1,2] 3 ; [1,2] 2 ; [1,2] 0 | - | The check of all rounds stands in front of the loop, so the stores of the rounds before the trap are missing.
+same_round_twice | 4 ; 3 | - | The second half of the copied body uses the number of the first half.
+one_round_more | 5 | - | The loop of three rounds is written out four times.
+two_traps_change_places | [1] 7 0 0 ; [1] 7 2 9 | - | The division moved in front of the loop, over the check that trapped first.
+moved_trap_names_other_place | 1 7 0 ; 2 7 2 | - | The division in front of the loop names another place.
+one_check_for_all_too_strict | [1,2,3,4] 4 ; [1,2,3,4] 2 ; [] 0 | - | The one check in front of the loop asks for one element more than the loop reads.
+loops_of_two_arms_exchanged | [7,9,4] 1 5 3 ; [7,9,4] 0 5 3 | - | The loop for the true side does the work of the false side.
+moved_check_of_other_index | [1,2] 0 5 ; [1,2] 1 1 | - | The check in front of the loop reads the number of rounds as the index.
+check_for_no_check_in_one_round | [1,2] 7 1 ; [1,2] 7 5 | - | The test in front of the moved check leaves out a loop of one round.

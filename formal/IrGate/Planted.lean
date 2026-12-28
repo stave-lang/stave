@@ -161,9 +161,14 @@ structure Verdict where
   lines : List String := []
   faults : List String := []
   opens : List String := []
+  waits : List String := []
 
 def Verdict.note (v : Verdict) (l : String) : Verdict := { v with lines := v.lines ++ [l] }
 def Verdict.fail (v : Verdict) (l : String) : Verdict := { v with faults := v.faults ++ [l] }
+
+
+def Stage.waits (s : Stage) (A B : Module) (f : FnId) : Bool :=
+  match s.check A B f with | .error w => saying nothing w == saying nothing noChecker | .ok _ => false
 
 def Fault.judge (s : Stage) (A B : Module) (known : List String) (v : Verdict) (x : Fault) : Verdict :=
   let key := s!"{s.name} {x.name}"
@@ -180,6 +185,7 @@ def Fault.judge (s : Stage) (A B : Module) (known : List String) (v : Verdict) (
       | .ok l => match unclear l, differing l with
         | some w, _ | none, some w => v.fail s!"{key}, twin: {w}"
         | none, none => v
+    if Stage.waits s A B bad then { v with waits := v.waits ++ [key] } else
     let v := match s.check A B bad with
       | .ok _ => v.fail s!"{key}: ACCEPTED, but {x.what}"
       | .error w => v.note s!"{key}: refused, {kindOf w}, {saying A w}"
@@ -210,11 +216,18 @@ def planted (s : Stage) (texts : List ByteArray) (list : String) (known : List S
   | .ok _ => ({} : Verdict).fail s!"{s.name}: not two texts"
   | .error w => ({} : Verdict).fail s!"{s.name}: {kindOf w}, {match w with | .text l m => s!"line {l}: {m}" | .unsupported m => m | _ => "?"}"
 
+def typeNamed (s d : String) : String :=
+  ((s.splitOn "\n").findSome? fun l => match l.splitOn " " with
+    | "type" :: t :: rest => if " ".intercalate rest == d then some t else none
+    | _ => none).getD "t0"
+
 def onWasm (t : ByteArray) : ByteArray :=
   let s := (String.fromUTF8? t).getD ""
   let s := s.replace "\"x86_64-linux-v2\"" "\"wasm32+simd128\""
-  let u := (s.replace "intrinsic.syscall0 t2 " "call t2 @900 ").replace "intrinsic.syscall1 t2 " "call t2 @901 "
-  if s == u then s.toUTF8
-  else (u ++ "fn @900 host.ask0(t1) -> t2 symbol \"ask0\"\nfn @901 host.ask1(t1, t1) -> t2 symbol \"ask1\"\n").toUTF8
+  let i := typeNamed s "int s size"
+  let u := typeNamed s "int u size"
+  let r := (s.replace s!"intrinsic.syscall0 {i} " s!"call {i} @900 ").replace s!"intrinsic.syscall1 {i} " s!"call {i} @901 "
+  if s == r then s.toUTF8
+  else (r ++ s!"fn @900 host.ask0({u}) -> {i} symbol \"ask0\"\nfn @901 host.ask1({u}, {u}) -> {i} symbol \"ask1\"\n").toUTF8
 
 end Ir.Gate

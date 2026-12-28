@@ -21,9 +21,8 @@ import std.mem;
 import std.time;
 import std.vec;
 
-pub fn run(m: &mut model.Module, lim: &decide.Limits) {
-    let p = plan(&*m, lim);
-    run_in(m, &p, p.runs(), lim);
+pub fn run(m: &mut model.Module, lim: &decide.Limits, off: &[bool]) {
+    let _ = planned::<phases.Nothing>(m, lim, off, false, &phases.Nothing.{});
 }
 
 pub fn plan(m: &model.Module, lim: &decide.Limits) -> expand.Plan {
@@ -38,12 +37,16 @@ pub fn run_in(m: &mut model.Module, p: &expand.Plan, n: usize, lim: &decide.Limi
 }
 
 pub fn tidy(m: &mut model.Module, ends: sitesum.Sums, n: usize, lim: &decide.Limits, sum: &summary.Sums, last: bool) {
+    let none = vec.Vec::<bool>.new();
+    tidy_with(m, ends, n, lim, sum, last, none.as_slice());
+}
+
+pub fn tidy_with(m: &mut model.Module, ends: sitesum.Sums, n: usize, lim: &decide.Limits, sum: &summary.Sums, last: bool, off: &[bool]) {
     let mut p = expand.Plan.none();
     p.site = ends.site;
-    let none = vec.Vec::<bool>.new();
     let cuts = m.fn_runs(n);
     let on = last && phase.on(&*m);
-    let parts = bodies::<phases.Nothing>(m, &p, cuts.as_slice(), lim, sum, ends, on, none.as_slice(), &phases.Nothing.{});
+    let parts = bodies::<phases.Nothing>(m, &p, cuts.as_slice(), lim, sum, ends, on, off, &phases.Nothing.{});
     m.put_bodies(parts);
 }
 
@@ -133,12 +136,13 @@ pub struct Done {
     pub sound: bool,
     pub again: u32,
     pub again_ns: u64,
+    pub off: vec.Vec<bool>,
 }
 
 pub fn release<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, lim: &decide.Limits, extra: &T, sound: fn(&mut model.Module) -> bool) -> Done {
     let retry = lim.hard == 0 && phase.on(&*m);
     let mut off = vec.Vec::<bool>.new();
-    let mut d = Done.{ v: late.Verdict.none(), sound: true, again: 0, again_ns: 0 };
+    let mut d = Done.{ v: late.Verdict.none(), sound: true, again: 0, again_ns: 0, off: vec.Vec::<bool>.new() };
     let mut t0: u64 = 0;
     for tries in 0..3u32 {
         let last = !retry || tries == 2;
@@ -161,5 +165,6 @@ pub fn release<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.
         }
     }
     if d.again > 0 { d.again_ns = time.now_ns() - t0; }
+    d.off = off;
     return d;
 }

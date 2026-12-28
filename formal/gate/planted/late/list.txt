@@ -1,0 +1,9 @@
+sum_without_test | 4294967295 1 ; 1 2 | - | Nothing says that the sum fits.
+test_of_other_arm | 1 2 ; 2 1 | - | In this arm a is below b, and a - b is below 0.
+shift_by_width | 1 32 ; 1 3 | - | A shift by 32 traps. The test lets 32 through.
+one_factor_known | 65535 4294967295 ; 3 4 | - | Only one of the two factors is known to be small.
+index_up_to_length | [1,2] 2 ; [1,2] 1 | - | The test lets the length itself through, which is no index.
+store_after_test | [5] ; [50] | - | The place was tested, then written, then read again.
+bytes_in_other_order | [1,2,3,4] | - | The first byte is the highest one of the number. One load of all four takes it for the lowest.
+lowest_number | -2147483648 ; 5 | - | A number below 10 can be the lowest one, and nothing is below that.
+known_on_one_way | 4294967295 ; 5 | - | The test holds on one of the two ways that meet here.

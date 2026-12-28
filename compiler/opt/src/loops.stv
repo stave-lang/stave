@@ -22,11 +22,11 @@ pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again
         again(b, cx, w);
         changed = true;
     }
-    if cx.lim.unswitch > 0 && unswitch.run(b, cx, w) {
+    if cx.goes_past(phase.UNROLL) && cx.lim.unswitch > 0 && unswitch.run(b, cx, w) {
         again(b, cx, w);
         changed = true;
     }
-    if hoist.run(b, cx, w) || changed { return true; }
+    if cx.goes_past(phase.UNSWITCH) && hoist.run(b, cx, w) || changed { return true; }
     if made { let _ = b.rounds(cx.m, cx.cl, cx.ix, &clean.WAKES); }
     return false;
 }

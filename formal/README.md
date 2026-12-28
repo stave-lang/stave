@@ -54,8 +54,10 @@ code owes:
 | `IrText` | reader and printer of that text; exe `irtext` |
 | `IrRun` | runs a program by that meaning, with exact floats and vectors and a tested rule for Linux; exe `irrun` |
 | `IrKit` | a checker for one function before and after a pass: search, certificate, verifier, and the theorem about the verifier; exe `irkit` |
-| `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the four checkers share |
+| `IrWf` | a test that an IR module is well formed: typed, each name defined before it is read, layouts that can be; exe `irwf`. `Pair` joins it with a checker for two texts, and `Tool` is the program around it that the checkers share |
 | `IrElide`, `IrCalls`, `IrArms`, `IrBase` | the checkers of four steps, one library each: removed checks, expanded calls, clean-up, slices and repeated work; exes `irelide`, `ircalls`, `irarms`, `irbase` |
+| `IrMem` | the checkers of loads that are used again (`Opt.Load`) and of slots that go away (`Opt.Slot`), and what the checkers of the optimizer's own steps share: places in memory, values known at a meeting of two bodies, `RefinesIn` for a step that takes a slot away. `IrMem.Goals` states what each of these steps has to show, `load_goal` and `slot_goal` show it for the two |
+| `IrScalar`, `IrLoops`, `IrLate` | the checkers of three more steps, one library each: tests that are joined or known on a path, loops that are run one round ahead or joined, late checks that are gone and sums that wrap; `scalar_goal`, `loops_goal`, `Late.closed`; exes `irscalar`, `irloops`, `irlate` |
 | `IrCode` | functions of `wcheck.stv`, taken from the IR the compiler makes of them, and that they compute what `Checked` says, plus compositional IR execution rules (`IrCode.Rules`) and fuel-indexed evaluator (`Ir.Eval`); exes `ircode`, `irlean` |
 | `IrGate` | runs the checkers one after the other over all texts of one program, and the theorem about that run; exe `irproof` |
 | `SrcOps` | compares the checked operations of the source with those of the first IR text: a table from the front end's dumps, a checker, and what it means for a run; exe `srcops` |
@@ -409,10 +411,13 @@ The model takes each name of a pattern as a declaration of its own.
 
 ### A checked program (`IrGate`)
 
-The compiler prints a program as text after each step: lowered, checks removed, calls expanded,
-cleaned up, optimized. `irproof all` reads the five texts of one program and gives each function of
-each step to the checker of that step. `Gate.sound` is about the function `irproof` runs
-(`Gate.full`, `Gate.run` is its report):
+The compiler prints a program as text after each step, from the lowered text to the one after the last phase of the
+optimizer. `irproof all` reads the 19 texts of one program and gives each function of each of the 18 steps to the checker of
+that step; `irproof steps` prints the steps in order, each with the text it ends in. `Gate.sound` is about `Gate.full`,
+whose report is `Gate.run`. The program itself runs `Gate.summit`, which judges the same rounds faster: a later round looks only
+at the functions that changed since the one before (`Kin`, `Near`). The theorems about its result, so about what
+`irproof` prints, are `told_whole`, `told_loaded` (a loaded program), `told_booted` (a start and then `main`) and `told_session` (calls one after
+another). For both:
 
 - If the run gives a report, the texts were read as modules `I, M1, ..`, and `Refines W I (r.last I Ms)`
   holds: whatever `r.last` does, the lowered program can do too. It ends with the same result, or
@@ -423,10 +428,10 @@ each step to the checker of that step. `Gate.sound` is about the function `irpro
   the step is checked again until nothing is refused. The proof is about the last of these rounds.
 - The theorem holds for every list of stages. A `Stage` is a checker with the proof that what it
   accepts means the same, so a checker without a proof cannot be put into the list. `irproof_sound` and
-  `irproof_whole` are the theorem for the four checkers and `Wf.check`. They assume nothing.
+  `irproof_whole` are the theorem for the plain checkers of all steps and `Wf.check`. They assume nothing.
 - `irproof` runs this list first. Only where it refuses a function does it try the wide form of the step
-  (`wide` in `IrGate.Stages`), and only the steps in which that helps change to it. The wide form of the removed
-  checks and the one of the clean-up step rest on an assumption for some functions, and a stage has to name
+  (`wide` in `IrGate.Stages`), and only the steps in which that helps change to it. The wide forms of the removed
+  checks and of the clean-up, load, scalar and late steps rest on an assumption for some functions, and a stage has to name
   it for a pair of texts and a function (`given`). `irproof` prints those names and no others.
 - `irproof_mixed` and `irproof_mixed_whole` are the theorem for such a run: for every set of starts for which the
   named assumptions hold, the last text refines the first one from those starts. The assumptions speak about the texts in
@@ -437,13 +442,16 @@ each step to the checker of that step. `Gate.sound` is about the function `irpro
 - `Small.apart_sound` is the theorem of a small stage with an assumption, and `Small.put_back` a case in which the
   assumption holds of the text with the old body and not of the text as it was given.
 
-There are three assumptions. None is proved for a program of the corpus.
+There are six assumptions. None is proved for a program of the corpus.
 
 | Name | What it says | Which functions | What tests it |
 |---|---|---|---|
-| `Held` | in a run from a start of the program, an integer field behind a parameter `&T` that is read twice during one call has the same value both times | a check was removed because the field was tested before | `irrun --held` on the programs of `gate/runs.txt` and on random ones |
+| `Held` | in a run from a start of the program, an integer field behind a parameter `&T` that is read twice during one call has the same value both times | a check was removed because the field was tested before, in the first step or in the late phase | `irrun --held` on the programs of `gate/runs.txt` and on random ones |
 | `Aimed` | in such a run no indirect call enters a function whose address the text never takes | the function's own `requires` test was removed because every caller proves it | `irrun --aimed` on the same programs |
-| `Exact` | an operation on floats whose result is not a NaN gives the result that IEEE 754 fixes, as `Soft` computes it | the clean-up step computed a float operation on constants | `scripts/irrun/floats.py`: each such operation on edge values and random pairs, compared with the machine |
+| `Exact` | an operation on floats whose result is not a NaN gives the result that IEEE 754 fixes, as `Soft` computes it | the clean-up step or the scalar step computed a float operation on constants | `scripts/irrun/floats.py`: each such operation on edge values and random pairs, compared with the machine |
+| `Present` | a parameter `&T` or `&mut T` points to a live region of its size as long as its function runs; only for parameters that `guarded` accepts | the load step reads through such a parameter earlier than the text before did | `irrun --housed` on the texts `ir`, `tidy`, `load`, `loops`, `load2` and `opt` of the programs of `gate/runs.txt` |
+| `Unseen` | nothing but its own name reaches a slot whose address never leaves the function (`privates`), and the outside leaves its bytes alone; for each step, all such slots of the frames below and those of the own frame that the instruction does not name | the load step keeps a value of such a slot over a call or a store, or the slot step takes a slot away | the same |
+| `Spared` | what the outside answers in a memory with extra empty regions of whole pages, it can answer without them | the slot step takes a slot away | the same run asks of each answer that every range it reads, writes or takes away lies in live regions that are no private slots (for `munmap` in whole pages of them). It sees the one answer that was given; that the answer would be the same without the regions is not tested |
 
 `Held` and `Aimed` speak about runs from a start of the program. For a start in any memory `Held` is false even
 for right programs: `Trial.unwritten_breaks` shows it for a small made-up program that reads a static twice, with a memory in
@@ -451,6 +459,22 @@ which the static was never written, and `Trial.loaded_holds` shows it true of th
 it matters where the run begins too. On Linux `main` is called by the entry, which sets the thread word first; a run that begins at
 `main` with another thread word can write to a field in between, so nothing is promised for such a run.
 `Exact` holds in the machine of `irrun` (`Exact.running`).
+
+A step that takes a slot away (`slot`, `slot2`) is judged twice: by a plain stage, which counts for `whole`, and with a spare
+region for each slot that is gone. The second verdict is the line `rooms`: `whole under a spare region` or `in parts under a spare region`. It
+never makes a program `whole`. `told_roomed_loaded` is its theorem. It speaks of a start whose memory has the spare regions, and of runs whose
+calls nest no deeper than those regions allow; for a deeper run (`Deep`; `Deep.shallow` says when there is none) it says nothing. There is no
+such theorem for a start followed by `main`, or for calls one after another.
+
+The search for a proof is not trusted and has a budget, counted in work and not in seconds so that a verdict does not depend on the machine: it
+tries fewer orders for a large function and stops after a number of steps that grows with the function. The refusal says
+how many orders were tried. The checkers of the load, slot and late steps also count what a step costs: a function with too many
+slots, or with too many reasons to look for, is refused, mostly before the search starts. No function of the compiler reaches these bounds. The first step has
+none: a made-up function with 1,280 loops takes it about 20 s.
+
+A step that takes a slot away has a weaker theorem (`RefinesIn`): the output starts with a free region of whole pages that the input
+does not have, and calls may not nest deeper than that region allows. `Gate.roomy_sound` is about a run with such steps. The theorems
+`irproof_sound`, `irproof_whole` and their mixed forms are about runs without them.
 
 One function under `Held` takes the promise about their own entry from almost all functions of that program: only its starts
 keep one, and the other functions are covered as the start calls them, on the first thread. What a new thread enters
@@ -485,20 +509,23 @@ their operands. `contracts/intrinsics.md` says that `lib_abort` and
 that used it would be refused. `thread_block` reads the first word of the block on x86-64; a library
 computes the address from the stack pointer, and `runtime.ctx.init` puts the same address into that word.
 
-No program has shown the classes `differs`, `noReason` and `text` so far, and the report puts them first. The other classes do not mean that all is
+The report puts the classes `differs`, `noReason` and `text` first: a text that is not the one the step makes, a check that is gone without a
+reason, a text that cannot be read. Only the step `late` has shown them so far, `differs` where the last phase joins byte loads and `noReason` where
+it needs a fact that the checker does not have; there they stand with the other refusals. The other classes do not mean that all is
 well: most planted faults in the later steps end as `search`, as does a change the search has no rule
-for. The search of the clean-up step tries 24 orders, each on a whole function, so a large function can be refused
-although each part of it would be accepted. So a new refusal has to be read by a person before it is taken for a gap of the checker.
+for. The search of the clean-up step tries up to 24 orders and the one of the load step two, each on a whole function, so a
+large function can be refused although each part of it would be accepted. So a new refusal has to be read by a person before it is taken for a gap of the checker.
 
 The theorem does not say that the compiler is right. It says nothing about the steps before the
-lowered text (parser, types, borrow check, lowering, drops) and after the optimized one (machine code),
+lowered text (parser, types, borrow check, lowering, drops) and after the one of the last phase (machine code),
 about a program that nobody checked, about work the program did after it went wrong, or about speed.
 
 ## Trusted
 
-- `IrGate`: the script that calls `irproof`, and that the five texts are the ones the compiler goes on
+- `IrGate`: the script that calls `irproof`, and that the texts are the ones the compiler goes on
   with. `formal/gate/text-is-program.sh` tests the last one for the programs of `gate/runs.txt` and the compiler: a program built from its
-  printed text is the same file, for each of its targets, release and debug. After the optimized text the compiler still splits wide vectors, and a library drops
+  printed text is the same file, for each of its targets, release and debug. In a release build it builds from the optimized text and from the one after
+  the last phase, which is the last text that a checker sees. After that the compiler still splits wide vectors, and a library drops
   functions; the test covers the first and not the second. CPU features are a condition of the checker
   for expanded calls, and no theorem speaks of them.
 - `IrCode`: the theorems are about Lean definitions made from the compiler's text by the reader,
@@ -512,7 +539,7 @@ about a program that nobody checked, about work the program did after it went wr
 - `IrText`: nothing but the reader says what a text means. It is tested by printing back, by planted
   errors, and against the grammar and the compiler's own layouts.
 - `IrRun`: `Soft` (floats, vectors), `Host` and `Linear` (the host of a wasm program), the table of system call numbers in `Numbers`, and
-  the two watches, which only observe a run. Each answer of `Host` is tested against the rule in `Linux`.
+  the three watches (`--held`, `--aimed`, `--housed`), which only observe a run. Each answer of `Host` is tested against the rule in `Linux`.
 - The Lean kernel.
 - The definitions in `Syntax`, `Ops`, `Typing`, `Semantics`, `ValTyping` and every theorem
   statement. Proofs are checked; statements must be read.
@@ -639,12 +666,19 @@ thread, and only reads. `scripts/irrun/shared.py` writes random programs with ma
 
 `irrun --aimed` watches the other assumption: no call through a fn value enters a function that the text gives no
 address of. `gate/planted-runs/aimed.ir` computes such an address from another one. Functions that rest on an assumption and that
-no watched run reaches are untested. The compiler itself is too large to be run by the
+no watched run reaches are untested.
+
+`irrun --housed` watches `Present`, `Unseen` and `Spared`: a reference that enters a function points to a live region of its size, no name but
+its own touches a private slot, and the outside neither gets a place in one, nor changes one, nor goes past the live regions. On wasm32 the outside
+has no ranges to look at. `gate/planted-runs/housed.ir` has five functions that it must report and two that it must not.
+
+The compiler itself is too large to be run by the
 meaning, so its five functions that rest on one are untested: `parse.ret_fn_clause` under `Held`, and `cast_core`,
 `convert_int_const`, `float_to_int` and `float_to_int_exact` of `a64.cast` under `Exact`.
 
 ```
-lake exe irproof all LIR IR INLINE CLEAN OPT
+lake exe irproof steps
+lake exe irproof all LIR IR INLINE ... LATE
 lake exe irproof planted gate/planted
 lake exe irproof spoil STEP STAGE INPUT OUTPUT
 ```
@@ -662,7 +696,8 @@ differs goes to `target/proof-report/K-of-N.txt`, and nobody edits a list when t
 when it is broken itself:
 
 - a checker is killed, ends without a verdict or runs into its time limit,
-- a text is missing, empty, unreadable or of another step,
+- a text is missing, empty, unreadable or of another step; `late` and the list of functions that are switched off have to come from the build itself,
+- the run with a spare region ends without a verdict,
 - far fewer programs or chains are found than `gate/least.txt` says (a shard owes its part of the chains; where that part is below 20 it is not counted),
 - a planted fault is accepted, or a changed text is accepted that runs in another way,
 - fewer than nine of ten runs give a result by the meaning and as a built file. A text that `irrun` cannot start or cannot answer has
@@ -693,8 +728,11 @@ under an assumption, programs that lost a text, changed instruction counts, and 
 one its text gives, a run that differs, a function of the compiler that no longer is the one with a theorem). A refusal is
 the same one when program, target, build, function, step and class are; the fingerprint is not part of it, because a change of the library
 changes it. The report says which known refusals are about another body than before, as a second fault in such a function
-would not show. `--lists` writes `refused.txt`, `rests.txt`, `notext.txt`, `counts.txt` and `found.txt`. The second form
+would not show. Refusals that only the run with a spare region tells have rows of their own (`roomed`). `--lists` writes `refused.txt`, `rests.txt`, `notext.txt`, `counts.txt` and `found.txt`. The second form
 exits 0 when `DIR` has every shard and each passed.
+
+Each run also prints its time: for each step, for the steps after a refusal, for the run with a spare region, and by name each check of one function
+that took longer than 10 s. The report lists those too. A slow check is no difference and fails nothing.
 
 `--strict` makes the report fail when a refusal or a difference is new, when there is nothing to compare with, or when a shard is
 missing or failed. It is off. Once a
@@ -758,14 +796,20 @@ fails if one is not found. These three run in `proof-gate.sh`, the faults do not
 - More than one round of call expansion. With `--limit rounds=2` the text of the phase `inline` already holds clean-up from
   between the rounds, and the checker of that step knows only expansion: it refuses a quarter of the functions. `limits.rounds`
   is 1 today. To raise it the compiler has to print a text for each round.
-- The memory phase and the scalar phase of the optimizer (slots that become values, loads that are used again, stores that nobody reads; tests
-  that are joined or known on a path, jumps past them). They run inside the clean-up step, between two texts. `IrArms` has no rule for memory
-  and only some for the scalar phase: it refuses a function in which it does not follow the change, and the refusal hides what the clean-up
-  itself did to that function. The phases change functions of the runtime, so a release program for x86-64 or AArch64 is `in parts` as long as
-  they are on. `stave ir opt --limit mem=0 --limit scalar=0` leaves them out, and then the texts are accepted.
-- The compiler's own release build as it is shipped. With both phases on, `irproof` does not end on it within half an hour. `proof-gate.sh`
-  checks it with both phases off, and the report names that run `with mem=0,scalar=0`. So the report says nothing about what
-  the two phases do to the compiler.
+- A release program of the optimizer's own phases as a whole. On x86-64 and AArch64 every one is still `in parts`, also with spare
+  regions. `runtime.start.boot_init` is refused in all of them: the input loads an array once, the output loads one element of it several
+  times, and bytes that were never written may read differently each time.
+- Values that are kept over a call of the call-site store (`runtime.panic.set_user_site`, which writes one word of the thread's
+  block). The load checker forgets what it knows at such a call; nothing says that a pointer of the function cannot lead to that word. In
+  the compiler this is by far the most frequent refusal.
+- Values that are read through a parameter `&T` or `&mut T` and kept over a store to a slot of the function or over a call. The checker does not
+  use that the borrow check keeps the two apart. Besides `boot_init` this refuses the load step
+  of `runtime.cpu.lookup` in most programs, and of `std.fmt.format_dec` where a program prints a number.
+- Traps that a loop moves over a call-site store, slots that are written through `addr.elem`, tests on a bool that is not a
+  compare and is lost where paths meet, and byte loads that the last phase joins to one. Such functions are refused.
+- The compiler's own release build as it is shipped, in a run of `proof-gate.sh`. `irproof` ends on it, but needs about eight minutes
+  on 14 threads and 9 GB of memory, so the script checks it with the memory and the scalar phase off, and the report names that run `with
+  mem=0,scalar=0`. `PROOF_OWN_LIMITS=` (empty) checks the shipped one.
 - The audit of the removed bounds checks (`compiler/ir/src/baudit.stv`). The checkers compare texts; that a text has no access
   without a proof is what the audit says, and only its own tests and `stage1-irmut.sh` test it.
 - What a `requires` clause, lowering, drops, or a decision about which calls to expand should be: the first text is taken as the meaning of the program,

@@ -1,0 +1,411 @@
+stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 32
+type t1 int u size
+type t2 int s size
+type t3 bool
+type t4 ref t0
+type t5 ref t14
+type t6 ref t15
+type t7 ref t16
+type t8 ref mut t0
+type t9 ref mut t14
+type t10 ref mut t15
+type t11 ref mut t16
+type t12 ptr const t0
+type t13 ptr mut t0
+type t14 array t0 4
+type t15 slice t0
+type t16 tuple t0 t0
+type t17 vec t0 4
+site 0 "planted.stv" 3 1 bad.store_at_index
+site 1 "planted.stv" 3 1 good.store_at_index
+site 2 "planted.stv" 4 1 bad.store_through_other_name
+site 3 "planted.stv" 4 1 good.store_through_other_name
+site 4 "planted.stv" 5 1 bad.call_between
+site 5 "planted.stv" 5 1 good.call_between
+site 6 "planted.stv" 6 1 bad.slot_given_away
+site 7 "planted.stv" 6 1 good.slot_given_away
+site 8 "planted.stv" 11 1 bad.load_before_check
+site 9 "planted.stv" 11 1 good.load_before_check
+site 10 "planted.stv" 12 1 good.load_for_no_round
+site 11 "planted.stv" 14 1 bad.element_without_check
+site 12 "planted.stv" 14 1 good.element_without_check
+site 13 "planted.stv" 18 1 bad.wide_store
+site 14 "planted.stv" 18 1 good.wide_store
+fn @0 bad.store_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  store () %0 %1
+  %3 = xor t0 %2 %2
+  ret %3
+}
+fn @1 good.store_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  store () %0 %1
+  %3 = xor t0 %2 %1
+  ret %3
+}
+fn @2 bad.store_of_whole(t11, t0) -> t0 {
+b0(%0: t11, %1: t0):
+  %2 = addr.field t8 %0 1
+  %3 = load t0 %2
+  %4 = make t16 %1 %1
+  store () %0 %4
+  %5 = sub.wrap t0 %3 %3
+  ret %5
+}
+fn @3 good.store_of_whole(t11, t0) -> t0 {
+b0(%0: t11, %1: t0):
+  %2 = addr.field t8 %0 1
+  %3 = load t0 %2
+  %4 = make t16 %1 %1
+  store () %0 %4
+  %5 = sub.wrap t0 %1 %3
+  ret %5
+}
+fn @4 bad.store_at_index(t9, t1) -> t0 {
+b0(%0: t9, %1: t1):
+  check.bounds () %1 4 !0
+  %2 = addr.elem t8 %0 0
+  %3 = load t0 %2
+  %4 = addr.elem t8 %0 %1
+  store () %4 9
+  %5 = sub.wrap t0 %3 %3
+  ret %5
+}
+fn @5 good.store_at_index(t9, t1) -> t0 {
+b0(%0: t9, %1: t1):
+  check.bounds () %1 4 !1
+  %2 = addr.elem t8 %0 0
+  %3 = load t0 %2
+  %4 = addr.elem t8 %0 1
+  store () %4 9
+  %5 = sub.wrap t0 %3 %3
+  ret %5
+}
+fn @6 bad.store_through_other_name(t10) -> t0 {
+b0(%0: t10):
+  %1 = slice.len t1 %0
+  check.bounds () 0 %1 !2
+  %2 = addr.elem t8 %0 0
+  %3 = slice.ptr t13 %0
+  %4 = load t0 %2
+  store () %3 9
+  %5 = sub.wrap t0 %4 %4
+  ret %5
+}
+fn @7 good.store_through_other_name(t10) -> t0 {
+b0(%0: t10):
+  %1 = slot t8
+  %2 = slice.len t1 %0
+  check.bounds () 0 %2 !3
+  %3 = addr.elem t8 %0 0
+  %4 = load t0 %3
+  store () %1 9
+  %5 = sub.wrap t0 %4 %4
+  ret %5
+}
+fn @8 bad.call_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  call () @36 %0 !4
+  %3 = sub.wrap t0 %2 %2
+  ret %3
+}
+fn @9 good.call_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slot t8
+  store () %2 %1
+  call () @36 %0 !5
+  ret %1
+}
+fn @10 bad.slot_given_away(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t8
+  store () %1 %0
+  call () @36 %1 !6
+  ret %0
+}
+fn @11 good.slot_given_away(t0) -> t0 {
+b0(%0: t0):
+  %1 = slot t8
+  %2 = slot t8
+  store () %1 %0
+  store () %2 %0
+  call () @36 %2 !7
+  ret %0
+}
+fn @12 bad.question_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  %3 = intrinsic.syscall0 t2 39
+  %4 = sub.wrap t0 %2 %2
+  ret %4
+}
+fn @13 good.question_between(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = slot t8
+  store () %2 %1
+  %3 = intrinsic.syscall0 t2 39
+  ret %1
+}
+fn @14 bad.index_moves(t6) -> t0 {
+b0(%0: t6):
+  %1 = slice.len t1 %0
+  %2 = lt t3 0 %1
+  cbr %2 b1() b4(0)
+b1():
+  %3 = addr.elem t4 %0 0
+  %4 = load t0 %3
+  br b2(0, 0)
+b2(%5: t1, %6: t0):
+  %7 = lt t3 %5 %1
+  cbr %7 b3() b4(%6)
+b3():
+  %8 = add.wrap t0 %6 %4
+  %9 = add.wrap t1 %5 1
+  br b2(%9, %8)
+b4(%10: t0):
+  ret %10
+}
+fn @15 good.index_moves(t6) -> t0 {
+b0(%0: t6):
+  %1 = slice.len t1 %0
+  %2 = lt t3 0 %1
+  cbr %2 b1() b4(0)
+b1():
+  %3 = addr.elem t4 %0 0
+  %4 = load t0 %3
+  br b2(0, 0)
+b2(%5: t1, %6: t0):
+  %7 = lt t3 %5 %1
+  cbr %7 b3() b4(%6)
+b3():
+  %8 = add.wrap t0 %6 %4
+  %9 = add.wrap t1 %5 1
+  br b2(%9, %8)
+b4(%10: t0):
+  ret %10
+}
+fn @16 bad.one_way_only(t3, t8) -> t0 {
+b0(%0: t3, %1: t8):
+  cbr %0 b1() b2()
+b1():
+  %2 = load t0 %1
+  br b3(%2)
+b2():
+  store () %1 9
+  br b3(0)
+b3(%3: t0):
+  %4 = sub.wrap t0 %3 %3
+  ret %4
+}
+fn @17 good.one_way_only(t3, t8) -> t0 {
+b0(%0: t3, %1: t8):
+  cbr %0 b1() b2()
+b1():
+  %2 = load t0 %1
+  br b3(%2, %2)
+b2():
+  store () %1 9
+  br b3(0, 9)
+b3(%3: t0, %4: t0):
+  %5 = sub.wrap t0 %4 %3
+  ret %5
+}
+fn @18 bad.store_in_loop(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %1
+  cbr %5 b2() b3()
+b2():
+  store () %0 %3
+  %6 = add.wrap t0 %4 %2
+  %7 = add.wrap t0 %3 1
+  br b1(%7, %6)
+b3():
+  %8 = xor t0 %4 %2
+  ret %8
+}
+fn @19 good.store_in_loop(t8, t0) -> t0 {
+b0(%0: t8, %1: t0):
+  %2 = load t0 %0
+  br b1(0, 0, %2)
+b1(%3: t0, %4: t0, %5: t0):
+  %6 = lt t3 %3 %1
+  cbr %6 b2() b3()
+b2():
+  store () %0 %3
+  %7 = add.wrap t0 %4 %5
+  %8 = add.wrap t0 %3 1
+  br b1(%8, %7, %3)
+b3():
+  %9 = xor t0 %4 %2
+  ret %9
+}
+fn @20 bad.load_before_check(t3, t6) -> t0 {
+b0(%0: t3, %1: t6):
+  %2 = slice.len t1 %1
+  cbr %0 b1() b2()
+b1():
+  %3 = addr.elem t4 %1 0
+  %4 = load t0 %3
+  br b3(1, %4)
+b2():
+  %5 = addr.elem t4 %1 0
+  %6 = load t0 %5
+  br b3(2, %6)
+b3(%7: t0, %8: t0):
+  check.bounds () 0 %2 !8
+  %9 = add.wrap t0 %8 %7
+  ret %9
+}
+fn @21 good.load_before_check(t3, t6) -> t0 {
+b0(%0: t3, %1: t6):
+  %2 = slice.len t1 %1
+  cbr %0 b1() b2()
+b1():
+  check.bounds () 0 %2 !9
+  %3 = addr.elem t4 %1 0
+  %4 = load t0 %3
+  br b3(1, %4)
+b2():
+  check.bounds () 0 %2 !9
+  %5 = addr.elem t4 %1 0
+  %6 = load t0 %5
+  br b3(2, %6)
+b3(%7: t0, %8: t0):
+  %9 = add.wrap t0 %8 %7
+  ret %9
+}
+fn @22 bad.load_for_no_round(t6, t0) -> t0 {
+b0(%0: t6, %1: t0):
+  %2 = slice.ptr t12 %0
+  %3 = load t0 %2
+  br b1(0, 0)
+b1(%4: t0, %5: t0):
+  %6 = lt t3 %4 %1
+  cbr %6 b2() b3()
+b2():
+  %7 = add.wrap t0 %5 %3
+  %8 = add.wrap t0 %4 1
+  br b1(%8, %7)
+b3():
+  ret %5
+}
+fn @23 good.load_for_no_round(t6, t0) -> t0 {
+b0(%0: t6, %1: t0):
+  %2 = slice.len t1 %0
+  check.bounds () 0 %2 !10
+  %3 = slice.ptr t12 %0
+  %4 = load t0 %3
+  br b1(0, %4)
+b1(%5: t0, %6: t0):
+  %7 = lt t3 %5 %1
+  cbr %7 b2() b3()
+b2():
+  %8 = add.wrap t0 %6 %4
+  %9 = add.wrap t0 %5 1
+  br b1(%9, %8)
+b3():
+  ret %6
+}
+fn @24 bad.part_after_store(t11, t0) -> t0 {
+b0(%0: t11, %1: t0):
+  %2 = addr.field t8 %0 0
+  store () %2 %1
+  %3 = load t0 %2
+  ret %3
+}
+fn @25 good.part_after_store(t11, t0) -> t0 {
+b0(%0: t11, %1: t0):
+  %2 = addr.field t8 %0 0
+  %3 = load t0 %2
+  store () %2 %1
+  ret %3
+}
+fn @26 bad.element_without_check(t5, t1) -> t0 {
+b0(%0: t5, %1: t1):
+  %2 = addr.elem t4 %0 %1
+  %3 = load t0 %2
+  ret %3
+}
+fn @27 good.element_without_check(t5, t1) -> t0 {
+b0(%0: t5, %1: t1):
+  check.bounds () %1 4 !12
+  %2 = addr.elem t4 %0 %1
+  %3 = load t0 %2
+  ret %3
+}
+fn @28 bad.other_field(t7) -> t0 {
+b0(%0: t7):
+  %1 = addr.field t4 %0 0
+  %2 = load t0 %1
+  %3 = sub.wrap t0 %2 %2
+  ret %3
+}
+fn @29 good.other_field(t7) -> t0 {
+b0(%0: t7):
+  %1 = addr.field t4 %0 0
+  %2 = load t0 %1
+  %3 = sub.wrap t0 %2 %2
+  ret %3
+}
+fn @30 bad.parts_change_places(t11, t0, t0) -> t0 {
+b0(%0: t11, %1: t0, %2: t0):
+  %3 = make t16 %1 %2
+  store () %0 %3
+  ret %1
+}
+fn @31 good.parts_change_places(t11, t0, t0) -> t0 {
+b0(%0: t11, %1: t0, %2: t0):
+  %3 = make t16 %1 %2
+  store () %0 %3
+  ret %2
+}
+fn @32 bad.part_of_stored(t7) -> t0 {
+b0(%0: t7):
+  %1 = slot t11
+  %2 = load t16 %0
+  store () %1 %2
+  %3 = get t0 %2 0
+  ret %3
+}
+fn @33 good.part_of_stored(t7) -> t0 {
+b0(%0: t7):
+  %1 = slot t11
+  %2 = load t16 %0
+  store () %1 %2
+  %3 = get t0 %2 1
+  ret %3
+}
+fn @34 bad.wide_store(t10) -> t0 {
+b0(%0: t10):
+  %1 = slice.len t1 %0
+  check.bounds () 3 %1 !13
+  %2 = addr.elem t8 %0 1
+  %3 = load t0 %2
+  %4 = vec.splat t17 9
+  vec.store () %0 0 %4
+  %5 = sub.wrap t0 %3 %3
+  ret %5
+}
+fn @35 good.wide_store(t10) -> t0 {
+b0(%0: t10):
+  %1 = slice.len t1 %0
+  check.bounds () 3 %1 !14
+  %2 = addr.elem t8 %0 1
+  %3 = load t0 %2
+  %4 = vec.splat t17 9
+  vec.store () %0 0 %4
+  %5 = sub.wrap t0 %3 %3
+  ret %5
+}
+fn @36 help.nine(t8) {
+b0(%0: t8):
+  store () %0 9
+  ret
+}

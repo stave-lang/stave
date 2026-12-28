@@ -1,0 +1,495 @@
+stave.ir 4 "x86_64-linux-v2" release opt
+type t0 int u 32
+type t1 int u size
+type t2 int s size
+type t3 bool
+type t4 ref mut t0
+type t5 ref mut t6
+type t6 slice t0
+type t7 ref t0
+type t8 ref t6
+site 0 "planted.stv" 3 1 bad.early_division
+site 1 "planted.stv" 3 1 good.early_division
+site 2 "planted.stv" 7 1 bad.trap_before_stores
+site 3 "planted.stv" 7 1 good.trap_before_stores
+site 4 "planted.stv" 75 1 bad.two_traps_change_places
+site 5 "planted.stv" 76 1 bad.two_traps_change_places
+site 6 "planted.stv" 75 1 good.two_traps_change_places
+site 7 "planted.stv" 76 1 good.two_traps_change_places
+site 8 "planted.stv" 75 1 bad.moved_trap_names_other_place
+site 9 "planted.stv" 76 1 bad.moved_trap_names_other_place
+site 10 "planted.stv" 75 1 good.moved_trap_names_other_place
+site 11 "planted.stv" 75 1 bad.one_check_for_all_too_strict
+site 12 "planted.stv" 75 1 good.one_check_for_all_too_strict
+site 13 "planted.stv" 75 1 bad.moved_check_of_other_index
+site 14 "planted.stv" 75 1 good.moved_check_of_other_index
+site 15 "planted.stv" 75 1 bad.check_for_no_check_in_one_round
+site 16 "planted.stv" 75 1 good.check_for_no_check_in_one_round
+fn @0 bad.early_question(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = intrinsic.syscall0 t2 39
+  %5 = cast.wrap t0 %4
+  %6 = add.wrap t0 %2 %5
+  %7 = add.wrap t0 %1 1
+  br b1(%7, %6)
+b3():
+  ret %2
+}
+fn @1 good.early_question(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = mul.wrap t0 %0 7
+  %5 = add.wrap t0 %2 %4
+  %6 = add.wrap t0 %1 1
+  br b1(%6, %5)
+b3():
+  ret %2
+}
+fn @2 bad.load_over_store(t4, t0) -> t0 {
+b0(%0: t4, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t3 %2 %1
+  cbr %4 b2() b3()
+b2():
+  %5 = load t0 %0
+  store () %0 %2
+  %6 = add.wrap t0 %3 %5
+  %7 = add.wrap t0 %2 1
+  br b1(%7, %6)
+b3():
+  ret %3
+}
+fn @3 good.load_over_store(t4, t0) -> t0 {
+b0(%0: t4, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t3 %2 %1
+  cbr %4 b2() b3()
+b2():
+  %5 = load t0 %0
+  %6 = add.wrap t0 %3 %5
+  %7 = add.wrap t0 %2 1
+  br b1(%7, %6)
+b3():
+  ret %3
+}
+fn @4 bad.early_division(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %0
+  cbr %5 b2() b3()
+b2():
+  %6 = div t0 %1 %2 !0
+  %7 = add.wrap t0 %4 %6
+  %8 = add.wrap t0 %3 1
+  br b1(%8, %7)
+b3():
+  ret %4
+}
+fn @5 good.early_division(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %0
+  cbr %5 b2() b3()
+b2():
+  %6 = div t0 %1 %2 !1
+  %7 = add.wrap t0 %4 %6
+  %8 = add.wrap t0 %3 1
+  br b1(%8, %7)
+b3():
+  ret %4
+}
+fn @6 bad.condition_of_first_round(t8, t3, t0, t1) -> t0 {
+b0(%0: t8, %1: t3, %2: t0, %3: t1):
+  br b1(0, %2, %1)
+b1(%4: t1, %5: t0, %6: t3):
+  %7 = lt t3 %4 %3
+  cbr %7 b2() b3()
+b2():
+  cbr %6 b4() b5()
+b3():
+  ret %5
+b4():
+  %8 = addr.elem t7 %0 %4
+  %9 = load t0 %8
+  %10 = add.wrap t0 %5 %9
+  br b6(%10)
+b5():
+  %11 = addr.elem t7 %0 %4
+  %12 = load t0 %11
+  %13 = xor t0 %5 %12
+  br b6(%13)
+b6(%14: t0):
+  %15 = add.wrap t1 %4 1
+  %16 = not t3 %6
+  br b1(%15, %14, %16)
+}
+fn @7 good.condition_of_first_round(t8, t3, t0, t1) -> t0 {
+b0(%0: t8, %1: t3, %2: t0, %3: t1):
+  br b1(0, %2)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 %3
+  cbr %6 b2() b3()
+b2():
+  cbr %1 b4() b5()
+b3():
+  ret %5
+b4():
+  %7 = addr.elem t7 %0 %4
+  %8 = load t0 %7
+  %9 = add.wrap t0 %5 %8
+  br b6(%9)
+b5():
+  %10 = addr.elem t7 %0 %4
+  %11 = load t0 %10
+  %12 = xor t0 %5 %11
+  br b6(%12)
+b6(%13: t0):
+  %14 = add.wrap t1 %4 1
+  br b1(%14, %13)
+}
+fn @8 bad.last_round_lost(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = add.wrap t0 %2 %1
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @9 good.last_round_lost(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = add.wrap t0 %2 %1
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @10 bad.limit_wraps(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(%0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t3 %2 %1
+  cbr %4 b2() b3()
+b2():
+  %5 = add.wrap t0 %3 %2
+  %6 = add.wrap t0 %2 1
+  br b1(%6, %5)
+b3():
+  ret %3
+}
+fn @11 good.limit_wraps(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(%0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t3 %2 %1
+  cbr %4 b2() b3()
+b2():
+  %5 = add.wrap t0 %3 %2
+  %6 = add.wrap t0 %2 1
+  br b1(%6, %5)
+b3():
+  ret %3
+}
+fn @12 bad.trap_before_stores(t5, t1) -> t0 {
+b0(%0: t5, %1: t1):
+  %2 = slice.len t1 %0
+  br b1(0)
+b1(%3: t1):
+  %4 = lt t3 %3 %1
+  cbr %4 b2() b3()
+b2():
+  check.bounds () %3 %2 !2
+  %5 = addr.elem t4 %0 %3
+  store () %5 9
+  %6 = add.wrap t1 %3 1
+  br b1(%6)
+b3():
+  ret 1
+}
+fn @13 good.trap_before_stores(t5, t1) -> t0 {
+b0(%0: t5, %1: t1):
+  %2 = slice.len t1 %0
+  br b1(0, 0)
+b1(%3: t1, %4: t0):
+  %5 = lt t3 %3 %1
+  cbr %5 b2() b3()
+b2():
+  check.bounds () %3 %2 !3
+  %6 = addr.elem t4 %0 %3
+  %7 = load t0 %6
+  %8 = add.wrap t0 %4 %7
+  %9 = add.wrap t1 %3 1
+  br b1(%9, %8)
+b3():
+  ret %4
+}
+fn @14 bad.same_round_twice(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = add.wrap t0 %2 %1
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @15 good.same_round_twice(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 %0
+  cbr %3 b2() b3()
+b2():
+  %4 = add.wrap t0 %2 %1
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @16 bad.one_round_more(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, %0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 3
+  cbr %3 b2() b3()
+b2():
+  %4 = mul.wrap t0 %2 3
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @17 good.one_round_more(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, %0)
+b1(%1: t0, %2: t0):
+  %3 = lt t3 %1 3
+  cbr %3 b2() b3()
+b2():
+  %4 = mul.wrap t0 %2 3
+  %5 = add.wrap t0 %1 1
+  br b1(%5, %4)
+b3():
+  ret %2
+}
+fn @18 bad.two_traps_change_places(t8, t0, t0, t1) -> t0 {
+b0(%0: t8, %1: t0, %2: t0, %3: t1):
+  br b1(0, 0)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 5
+  cbr %6 b2() b3()
+b2():
+  check.bounds () %4 %3 !4
+  %7 = div t0 %1 %2 !5
+  %8 = add.wrap t0 %5 %7
+  %9 = add.wrap t1 %4 1
+  br b1(%9, %8)
+b3():
+  ret %5
+}
+fn @19 good.two_traps_change_places(t8, t0, t0, t1) -> t0 {
+b0(%0: t8, %1: t0, %2: t0, %3: t1):
+  br b1(0, 0)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 5
+  cbr %6 b2() b3()
+b2():
+  %7 = div t0 %1 %2 !7
+  check.bounds () %4 %3 !6
+  %8 = add.wrap t0 %5 %7
+  %9 = add.wrap t1 %4 1
+  br b1(%9, %8)
+b3():
+  ret %5
+}
+fn @20 bad.moved_trap_names_other_place(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %0
+  cbr %5 b2() b3()
+b2():
+  %6 = div t0 %1 %2 !8
+  %7 = add.wrap t0 %4 %6
+  %8 = add.wrap t0 %3 1
+  br b1(%8, %7)
+b3():
+  ret %4
+}
+fn @21 good.moved_trap_names_other_place(t0, t0, t0) -> t0 {
+b0(%0: t0, %1: t0, %2: t0):
+  br b1(0, 0)
+b1(%3: t0, %4: t0):
+  %5 = lt t3 %3 %0
+  cbr %5 b2() b3()
+b2():
+  %6 = div t0 %1 %2 !10
+  %7 = add.wrap t0 %4 %6
+  %8 = add.wrap t0 %3 1
+  br b1(%8, %7)
+b3():
+  ret %4
+}
+fn @22 bad.one_check_for_all_too_strict(t8, t1) -> t0 {
+b0(%0: t8, %1: t1):
+  %2 = slice.len t1 %0
+  br b1(0, 0)
+b1(%3: t1, %4: t0):
+  %5 = lt t3 %3 %1
+  cbr %5 b2() b3()
+b2():
+  check.bounds () %3 %2 !11
+  %6 = addr.elem t7 %0 %3
+  %7 = load t0 %6
+  %8 = add.wrap t0 %4 %7
+  %9 = add.wrap t1 %3 1
+  br b1(%9, %8)
+b3():
+  ret %4
+}
+fn @23 good.one_check_for_all_too_strict(t8, t1) -> t0 {
+b0(%0: t8, %1: t1):
+  %2 = slice.len t1 %0
+  br b1(0, 0)
+b1(%3: t1, %4: t0):
+  %5 = lt t3 %3 %1
+  cbr %5 b2() b3()
+b2():
+  check.bounds () %3 %2 !12
+  %6 = addr.elem t7 %0 %3
+  %7 = load t0 %6
+  %8 = add.wrap t0 %4 %7
+  %9 = add.wrap t1 %3 1
+  br b1(%9, %8)
+b3():
+  ret %4
+}
+fn @24 bad.loops_of_two_arms_exchanged(t8, t3, t0, t1) -> t0 {
+b0(%0: t8, %1: t3, %2: t0, %3: t1):
+  br b1(0, %2)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 %3
+  cbr %6 b2() b3()
+b2():
+  cbr %1 b4() b5()
+b3():
+  ret %5
+b4():
+  %7 = addr.elem t7 %0 %4
+  %8 = load t0 %7
+  %9 = mul.wrap t0 %5 %8
+  br b6(%9)
+b5():
+  %10 = addr.elem t7 %0 %4
+  %11 = load t0 %10
+  %12 = add.wrap t0 %5 %11
+  br b6(%12)
+b6(%13: t0):
+  %14 = add.wrap t1 %4 1
+  br b1(%14, %13)
+}
+fn @25 good.loops_of_two_arms_exchanged(t8, t3, t0, t1) -> t0 {
+b0(%0: t8, %1: t3, %2: t0, %3: t1):
+  br b1(0, %2)
+b1(%4: t1, %5: t0):
+  %6 = lt t3 %4 %3
+  cbr %6 b2() b3()
+b2():
+  cbr %1 b4() b5()
+b3():
+  ret %5
+b4():
+  %7 = addr.elem t7 %0 %4
+  %8 = load t0 %7
+  %9 = mul.wrap t0 %5 %8
+  br b6(%9)
+b5():
+  %10 = addr.elem t7 %0 %4
+  %11 = load t0 %10
+  %12 = add.wrap t0 %5 %11
+  br b6(%12)
+b6(%13: t0):
+  %14 = add.wrap t1 %4 1
+  br b1(%14, %13)
+}
+fn @26 bad.moved_check_of_other_index(t8, t1, t1) -> t0 {
+b0(%0: t8, %1: t1, %2: t1):
+  br b1(0)
+b1(%3: t1):
+  %4 = lt t3 %3 %2
+  cbr %4 b2() b3()
+b2():
+  %5 = slice.len t1 %0
+  check.bounds () %1 %5 !13
+  %6 = add.wrap t1 %3 1
+  br b1(%6)
+b3():
+  ret 0
+}
+fn @27 good.moved_check_of_other_index(t8, t1, t1) -> t0 {
+b0(%0: t8, %1: t1, %2: t1):
+  br b1(0)
+b1(%3: t1):
+  %4 = lt t3 %3 %2
+  cbr %4 b2() b3()
+b2():
+  %5 = slice.len t1 %0
+  check.bounds () %1 %5 !14
+  %6 = add.wrap t1 %3 1
+  br b1(%6)
+b3():
+  ret 0
+}
+fn @28 bad.check_for_no_check_in_one_round(t8, t1, t1) -> t0 {
+b0(%0: t8, %1: t1, %2: t1):
+  br b1(0)
+b1(%3: t1):
+  %4 = lt t3 %3 %2
+  cbr %4 b2() b3()
+b2():
+  %5 = slice.len t1 %0
+  check.bounds () %1 %5 !15
+  %6 = add.wrap t1 %3 1
+  br b1(%6)
+b3():
+  ret 0
+}
+fn @29 good.check_for_no_check_in_one_round(t8, t1, t1) -> t0 {
+b0(%0: t8, %1: t1, %2: t1):
+  br b1(0)
+b1(%3: t1):
+  %4 = lt t3 %3 %2
+  cbr %4 b2() b3()
+b2():
+  %5 = slice.len t1 %0
+  check.bounds () %1 %5 !16
+  %6 = add.wrap t1 %3 1
+  br b1(%6)
+b3():
+  ret 0
+}

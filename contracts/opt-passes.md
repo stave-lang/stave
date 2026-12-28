@@ -50,7 +50,8 @@ canonical. `D` decides (section 3), `X` expands (section 4), `C*` cleans up (sec
 the base passes (section 6), `canon` is checked-ir.md "Canonical module". In the last round `C*`
 also runs the phases on the merged body and, on every target, writes the call-site stores
 (section 12). Each phase reads only the module the previous one wrote. With `n` rounds, `--dump-phase=inline` and
-`--dump-phase=clean` print the canonical module after `X` and after `C*` of round `n`. [N: a
+`--dump-phase=clean` print the canonical module after `X` and after `C*` of round `n`; H7 has the
+texts between them. [N: a
 composition of functions.]
 
 **P2.** Every phase keeps every fn, its instance id, header, and `claim` lines, and the site,
@@ -2081,10 +2082,31 @@ decisions do not depend on the switches, and after `X` bodies are independent, s
 changes. When the audit refuses again, all bodies run with the switches off; when it refuses that
 module too, the compiler stops with an internal error (exit 3). `--timings` then has a line
 `opt again` with the number of fns whose switches were off in the last run. With `strict=1` the first refusal is the error, and
-the IR verifier reads the module before the audit does. `stave ir opt` runs once and refuses what the
-audit refuses. With `rounds` other than 1 there is no second run either.
+the IR verifier reads the module before the audit does. `--dump=off` lists the fns whose switches were off in
+the last run. `stave ir opt` runs once and refuses what the audit refuses; with that list as `--off LIST` it switches the same fns
+off and prints the texts of the compile. With `rounds` other than 1 there is no second run either.
 
 **H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, and `aarch64-macos`: it applies what the
-audit proved, then splits and combines (`split` and `combine` are currently empty stubs). `--dump=opt` and `stave ir opt` print the module before it,
-the form the audit accepts. The IR verifier reads the module after it. `stave ir build` on a text of
+audit proved, then splits and combines. `split` changes nothing yet. `combine` joins loads: a tree of `or`, `xor`, `add`, and `add.wrap` in one
+block whose leaves are 2, 4, or 8 loads of `u8`, each used once, widened, and shifted to a byte of its own (`shl`, `shl.wrap` by
+a constant multiple of 8), and which covers the lowest bytes without a gap, becomes one load of that width when the addresses
+are consecutive, going up (or down: then a `bswap` follows) with the byte, and nothing from the first load to the root may write. `--dump=opt` and
+`stave ir opt` print the module before the late step, the form the audit accepts; `--dump=late` and `--dump-phase=late` print the one behind it. The IR verifier reads the module after it. `stave ir build` on a text of
 level `opt` runs the late step too, without proofs when the audit does not accept the text.
+
+**H7. The texts between.** `stave ir opt --dump-phase=PHASE` prints the canonical module in which every body of the last round
+stopped behind PHASE. A body that does not run a phase stops as it was in front of it, and no other body is
+touched, so a body that a phase leaves alone has the same text on both sides of it, up to the numbers of types. A stopped body keeps its calls of the call-site store:
+`clean` writes them (H3). The stops, in order:
+
+| PHASE | Stands behind |
+|---|---|
+| `tidy` | the first `C*` |
+| `load`, `load2` | the known values of `mem`, the loads they replace gone. No `C*` ran: the address of a load that is gone, and blocks made in front of loops, are still there |
+| `slot`, `slot2` | the removal of the slots nothing reads, with their stores. No `C*` ran |
+| `mem`, `mem2` | `mem` and its `C*` |
+| `scalar`, `scalar2` | `scalar` |
+| `unroll`, `unswitch`, `loops` | each part of `loops` (copies of a loop with few trips, a loop per side of a test that does not change, code moved in front of a loop) and its `C*` |
+| `site` | `site` and its `C*` |
+
+A name with a 2 is the second run of `mem` and `scalar`, behind `loops`. On a target without phases every stop has the text of `tidy`.

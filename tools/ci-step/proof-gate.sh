@@ -21,7 +21,7 @@ usage() {
   exit 2
 }
 
-OWN_LIMITS=mem=0,scalar=0
+OWN_LIMITS=${PROOF_OWN_LIMITS-mem=0,scalar=0}
 
 judge_texts() {
   _name=$1
@@ -57,6 +57,19 @@ print_phase() {
   elif [ ! -s "$_to" ]; then
     printf 'BROKEN\t%s\tir opt --dump-phase=%s prints an empty text\n' "$_chain" "$_phase" >> "$_out"
   fi
+}
+
+text_at() {
+  case $3 in
+    ir | opt | late) echo "$1/$3.txt" ;;
+    *) echo "$2/$3.txt" ;;
+  esac
+}
+
+names_of() {
+  _names=
+  for _pair in "$@"; do _names=$_names,${_pair%%:*}; done
+  echo "${_names#,}"
 }
 
 count_dump() {
@@ -121,12 +134,13 @@ if [ "${1:-}" = "--one" ]; then
         [ -s "$from/ir.txt" ] || status=1
       else
         from=$p
-        if [ $m = release ]; then set -- --release --dump=lir,ir,opt; else set -- --dump=lir,ir; fi
+        if [ $m = release ]; then set -- --release --dump=lir,ir,opt,off,late; else set -- --dump=lir,ir; fi
         if [ "$name $m" = "compiler release" ]; then
           limits=$OWN_LIMITS
-          chain="$chain with $limits"
+          [ -z "$limits" ] || chain="$chain with $limits"
         fi
         env ${limits:+"STAVE_OPT_LIMITS=$limits"} "$STAVE_STAGE1_BIN" check "$root" --target "$t" "$@" --dump-dir "$p" > /dev/null 2> "$p/err" || status=$?
+        if [ "$status$m" = 0release ] && [ ! -e "$p/off.txt" ]; then printf 'MISSING\t%s\toff.txt\n' "$chain" >> "$d/out"; fi
       fi
       case $status in
         0) ;;
@@ -144,17 +158,26 @@ if [ "${1:-}" = "--one" ]; then
       if [ $m = release ]; then
         set --
         for limit in $(echo "$limits" | tr ',' ' '); do set -- "$@" --limit "$limit"; done
-        for phase in inline clean; do
-          print_phase "$chain" "$phase" "$p/$phase.txt" "$p/err" "$d/out" "$@" "$from/ir.txt"
+        [ ! -s "$from/off.txt" ] || set -- "$@" --off "$from/off.txt"
+        for pair in $PROOF_STEPS; do
+          text=$(text_at "$from" "$p" "${pair#*:}")
+          case ${pair#*:} in
+            ir | opt) ;;
+            late) [ "$from" = "$p" ] || [ -e "$text" ] || print_phase "$chain" late "$text" "$p/err" "$d/out" "$@" "$from/ir.txt" ;;
+            *) print_phase "$chain" "${pair#*:}" "$text" "$p/err" "$d/out" "$@" "$from/ir.txt" ;;
+          esac
         done
-        judge_texts "$chain" all "$d/out" "$from/lir.txt" "$from/ir.txt" "$p/inline.txt" "$p/clean.txt" "$from/opt.txt"
+        set -- "$from/lir.txt"
+        for pair in $PROOF_STEPS; do set -- "$@" "$(text_at "$from" "$p" "${pair#*:}")"; done
+        # shellcheck disable=SC2086
+        judge_texts "$chain" "$(names_of $PROOF_STEPS)" "$d/out" "$@"
         count_dump "$name" release "$from/ir.txt" "$d/out" "$t"
         count_dump "$name" release "$from/opt.txt" "$d/out" "$t"
       else
         judge_texts "$chain" elide "$d/out" "$from/lir.txt" "$from/ir.txt"
         count_dump "$name" debug "$from/ir.txt" "$d/out" "$t"
       fi
-      for f in lir ir inline clean opt; do rm -f "${p:?}/$f.txt"; done
+      rm -f "${p:?}"/*.txt
     done
   done
   fixed=no
@@ -224,7 +247,13 @@ for b in irproof irrun ircode oracle; do
   }
 done
 PROOF_ELF=${PROOF_ELF:-fixed}
-export STAVE_STAGE1_BIN PROOF_ELF
+PROOF_STEPS=$("$BIN/irproof" steps | tr '\n' ' ')
+case $PROOF_STEPS in "elide:ir calls:inline "*) ;; *)
+  echo "proof-gate: $BIN/irproof names no steps" >&2
+  exit 2
+  ;;
+esac
+export STAVE_STAGE1_BIN PROOF_ELF PROOF_STEPS
 if [ -n "${PROOF_TEXTS:-}" ]; then
   export PROOF_TEXTS
   if [ ! -s "$PROOF_TEXTS/roots.txt" ]; then echo "proof-gate: FAILED: $PROOF_TEXTS has no texts"; exit 1; fi
@@ -310,20 +339,26 @@ totals() {
       if (state == "under") why[$3]++
     }
     $1 == "under" { rest[$5]++ }
+    $1 == "rooms" { room[$3]++; left[$3] += $4 }
     $1 == "rests" { split($6, b, " "); if (b[1]) { entry += b[1]; most += b[3] } }
     $1 == "stage" {
       split($4, a, " "); split($5, b, " "); split($6, c, " ")
       if (!($3 in e)) order[++n] = $3
       e[$3] += a[1]; f[$3] += b[1]; r[$3] += c[1]
     }
+    $1 == "time" { split($4, a, " "); ms[$3] += a[1]; if ($3 != "reader" && $3 != "well-formed") { split($6, a, " "); if (a[1] > top) { top = a[1]; at_top = $3 " of " $2 } } }
     $1 == "notext" || $1 == "mute" { t++ }
     $1 == "same" { s++; split($2, q, " "); same[q[3]]++ }
     END {
       for (i = 1; i <= n; i++) print order[i] ": " e[order[i]] " functions equal, " f[order[i]] " accepted, " r[order[i]] " refused"
+      for (i = 1; i <= n; i++) l = l ", " order[i] " " int(ms[order[i]] / 1000 + 0.5) " s"
+      print "time in the checkers: reader " int(ms["reader"] / 1000 + 0.5) " s, well-formed " int(ms["well-formed"] / 1000 + 0.5) " s" l ", later steps of refused functions " int(ms["after a refusal"] / 1000 + 0.5) " s, again with a spare region " int(ms["with a spare region"] / 1000 + 0.5) " s; " (top ? "the slowest function took " int(top / 1000) " s (" at_top ")" : "no function took a second")
+      l = ""
       print p + 0 " chains of texts: " all["whole"] + 0 " whole, " all["under"] + 0 " whole under an assumption, " all["in parts"] + 0 " in parts; " t + 0 " runs of the compiler gave no text"
       for (i = 1; i <= k; i++) print name[i] ": " at[name[i]] " chains, " is[name[i], "whole"] + 0 " whole, " is[name[i], "under"] + 0 " whole under an assumption, " is[name[i], "in parts"] + 0 " in parts"
       for (u in why) print why[u] " chains are " u
       for (u in rest) print rest[u] " functions rest on " u
+      for (u in room) print "judged again with a spare region: " room[u] " chains are " u ", " left[u] + 0 " functions refused"
       if (entry) print entry " of the " most " functions in the programs under an assumption about shared fields have no promise about their own entry, only as called from the start of the program"
       if (s) { l = s " files built from their text are the ones the compiler builds:"; for (u in same) l = l " " u " " same[u]; print l }
     }' "$1" > "$OUT/totals.txt"
@@ -352,6 +387,16 @@ faults() {
     cat "$OUT/aimed.txt"
     wrong "the watch does not find the planted indirect call of a closed function, or finds another one"
   fi
+  "$BIN/irrun" --housed "$GATE/planted-runs/housed.ir" > "$OUT/housed.txt" 2>&1
+  for said in 'a reference without its place: gone\.after_return parameter 0' 'a private slot is touched by another name: slot 1 of gone\.touched' \
+    'the outside gets a place in a private slot: slot 1 of gone\.written' 'the outside changed a private slot: slot 1 of gone\.written' \
+    'the outside goes past the regions it may know: writes 4 bytes, .* gone\.written$' 'the outside goes past the regions it may know: writes 16 bytes, .* gone\.past_memory$' \
+    'the outside goes past the regions it may know: takes away 8192 bytes, .* gone\.never_mapped$' 'housed: .* 7 found$'; do
+    grep -q "^irrun: $said" "$OUT/housed.txt" || {
+      cat "$OUT/housed.txt"
+      wrong "the watch of the places behind references and of private slots does not say: $said"
+    }
+  done
   for case in whole parts; do
     got=0
     "$BIN/irproof" apart --name "$case" "$GATE/planted-runs/apart/in.ir" "$GATE/planted-runs/apart/$case.ir" > "$OUT/apart.$case.txt" 2>&1 || got=$?
@@ -387,14 +432,14 @@ faults() {
   p=$s/later/w/1/x86_64-linux-release
   mkdir -p "$p"
   echo "1 later" > "$s/later/roots.txt"
-  "$STAVE_STAGE1_BIN" check "$ROOT/tests/conformance/run/bounds_proofs.stv" --target x86_64-linux --release --dump=lir,ir,opt --dump-dir "$p" \
+  "$STAVE_STAGE1_BIN" check "$ROOT/tests/conformance/run/bounds_proofs.stv" --target x86_64-linux --release --dump=lir,ir,opt,off --dump-dir "$p" \
     > /dev/null 2>&1 || wrong "no text for the case \`later\`"
   awk '/^fn /{ in_ = / main\.field_twice\(/ } in_ && /^  ret %/ { $0 = "  ret 77"; n++ } { print } END { exit n != 1 }' "$p/opt.txt" > "$s/later.opt" ||
     wrong "the case \`later\` has no result to change"
   mv "$s/later.opt" "$p/opt.txt"
-  mkdir -p "$s/nothing" "$s/targets" "$s/mute"
+  mkdir -p "$s/nothing" "$s/targets" "$s/mute" "$s/lost"
   : > "$s/nothing/roots.txt"
-  echo "1 $ROOT/tests/conformance/run/bounds_proofs.stv" | tee "$s/targets/roots.txt" > "$s/mute/roots.txt"
+  echo "1 $ROOT/tests/conformance/run/bounds_proofs.stv" | tee "$s/targets/roots.txt" "$s/lost/roots.txt" > "$s/mute/roots.txt"
   for case in silent killed few; do
     mkdir -p "$s/$case"
     cp -R "$s/right/." "$s/$case/"
@@ -405,8 +450,12 @@ faults() {
   printf '#!/bin/sh\ncase " $* " in *" --dump-phase="*) exit 0 ;; esac\nexec "%s" "$@"\n' "$STAVE_STAGE1_BIN" > "$s/quiet"
   # shellcheck disable=SC2016
   printf '#!/bin/sh\nkill -9 $$\n' > "$s/die"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n"%s" "$@"\ngot=$?\nfor d in "$@"; do [ ! -d "$d" ] || rm -f "$d/late.txt" "$d/off.txt"; done\nexit $got\n' "$STAVE_STAGE1_BIN" > "$s/lose"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n"%s" "$@"\ngot=$?\nfor d in "$@"; do [ ! -s "$d/late.txt" ] || cp "$d/opt.txt" "$d/late.txt"; done\nexit $got\n' "$STAVE_STAGE1_BIN" > "$s/stale"
   printf 'x86_64-linux 99\n' > "$s/least"
-  chmod +x "$s/refuse" "$s/quiet" "$s/die"
+  chmod +x "$s/refuse" "$s/quiet" "$s/die" "$s/lose" "$s/stale"
   again() {
     case $1 in targets | mute) every=--all these='' ;; *) every='' these=x86_64-linux ;; esac
     # shellcheck disable=SC2086
@@ -434,6 +483,14 @@ faults() {
   stops silent "prints an empty text" "$s/quiet"
   stops killed "irproof exits 137" "" "$s/die"
   stops few "most of the corpus is missing" "" "" "$s/least"
+  stops lost "^MISSING$TAB.*${TAB}late\.txt$" "$s/lose"
+  grep -q "^MISSING$TAB.*${TAB}off\.txt$" "$s/lost.log" || wrong "the script does not say that the list of functions switched off is missing"
+  for by in "$STAVE_STAGE1_BIN" "$s/stale"; do sh "$GATE/text-is-program.sh" "$by" "$ROOT/tests/conformance/run/bounds_proofs.stv" "$s/elf"; done > "$s/elf.out"
+  if [ "$(sed -n '1s/^same.*/same/p; 2s/^found.*behind the last phase is another one$/found/p' "$s/elf.out" | tr '\n' ' ')" = "same found " ]; then caught=$((caught + 1))
+  else
+    cat "$s/elf.out"
+    wrong "the text behind the last phase is not compared with the program"
+  fi
   names() {
     base=$1
     head=$2
@@ -461,7 +518,7 @@ faults() {
   if told --strict "$s/report/half" "$s/report/half"; then wrong "the strict report passes with one shard of two"; else caught=$((caught + 1)); fi
   if told --whole "$s/report/half"; then wrong "the report takes one shard of two for a whole run"; else caught=$((caught + 1)); fi
   told --whole "$s/report/right" || wrong "the report does not take a whole run for one"
-  say "$caught of 14 spoiled inputs are refused by this script or named by its report"
+  say "$caught of 16 spoiled inputs are refused by this script or named by its report"
 }
 
 cases() {
@@ -479,14 +536,21 @@ cases() {
       "$STAVE_STAGE1_BIN" ir opt --passes="$(cat "$c/passes")" $lims "$o.input" > "$o.opt" 2> "$o.err"
       set -- "$o.input" "$o.opt"
     else
-      steps=opt
-      for phase in inline clean; do
+      set --
+      steps=
+      for pair in $PROOF_STEPS; do
+        phase=${pair#*:}
+        [ "$phase" != ir ] || continue
+        steps=$steps,${pair%%:*}
+        set -- "$@" "$o.$phase"
+        [ "$phase" != opt ] || continue
         # shellcheck disable=SC2086
         print_phase "$name" "$phase" "$o.$phase" "$o.err" "$OUT/cases.txt" $lims "$o.input"
       done
+      steps=${steps#,}
       # shellcheck disable=SC2086
       "$STAVE_STAGE1_BIN" ir opt $lims "$o.input" > "$o.opt" 2> "$o.err"
-      set -- "$o.input" "$o.inline" "$o.clean" "$o.opt"
+      set -- "$o.input" "$@"
     fi
     judge_texts "$name" "$steps" "$OUT/cases.txt" "$@"
     "$BIN/irproof" counts --name "$name" "$o.input" "$o.opt" | sed "s/$(basename "$o.opt")/output.ir/; s/$(basename "$o.input")/input.ir/" >> "$OUT/cases.txt"
@@ -499,12 +563,16 @@ spoils() {
   root=$ROOT/$(sed -n 1p "$GATE/runs.txt")
   p=$OUT/spoil
   mkdir -p "$p"
-  "$STAVE_STAGE1_BIN" check "$root" --release --dump=lir,ir,opt --dump-dir "$p" > "$p/log" 2>&1 || wrong "no text to spoil"
+  "$STAVE_STAGE1_BIN" check "$root" --release --dump=lir,ir,opt,off,late --dump-dir "$p" > "$p/log" 2>&1 || wrong "no text to spoil"
   : > "$p/broken"
-  for phase in inline clean; do print_phase spoil "$phase" "$p/$phase.txt" "$p/log" "$p/broken" "$p/ir.txt"; done
+  set --
+  [ ! -s "$p/off.txt" ] || set -- --off "$p/off.txt"
+  for pair in $PROOF_STEPS; do
+    case ${pair#*:} in ir | opt | late) ;; *) print_phase spoil "${pair#*:}" "$p/${pair#*:}.txt" "$p/log" "$p/broken" "$@" "$p/ir.txt" ;; esac
+  done
   if [ -s "$p/broken" ]; then wrong "$(cut -f 3 "$p/broken")"; fi
   from=lir
-  for pair in elide:ir calls:inline arms:clean base:opt; do
+  for pair in $PROOF_STEPS; do
     s=${pair%:*}
     to=${pair#*:}
     if timeout 300 "$BIN/irproof" spoil --quiet "${PROOF_SPOIL:-200}" "$s" "$p/$from.txt" "$p/$to.txt" > "$p/$s.out" 2>&1; then
@@ -522,12 +590,12 @@ compared() {
   _runs=$2
   shift 2
   _got=0
-  python3 "$ROOT/formal/scripts/irrun/compare.py" --compiler "$STAVE_STAGE1_BIN" --irrun "$BIN/irrun" --option=--held --option=--aimed \
+  python3 "$ROOT/formal/scripts/irrun/compare.py" --compiler "$STAVE_STAGE1_BIN" --irrun "$BIN/irrun" --option=--held --option=--aimed --option=--housed \
     --least $((_runs * 9 / 10)) --jobs "$JOBS" "$@" > "$OUT/irrun.txt" 2>&1 || _got=$?
   case $_got in
     0 | 1)
       say "irrun: $(tail -1 "$OUT/irrun.txt") of $_runs runs of $_what and of the built program"
-      grep '^held: \|^aimed: ' "$OUT/irrun.txt" > "$OUT/irrun.watched" || true
+      grep '^held: \|^aimed: \|^housed: ' "$OUT/irrun.txt" > "$OUT/irrun.watched" || true
       while IFS= read -r line; do say "$line"; done < "$OUT/irrun.watched"
       awk -F '\t' -v OFS='\t' -v root="$ROOT/" -v what="$_what" '$1 == "bad" { sub(root, "", $4); print "found", "run", $4 " " $3 ", " what, $2 ": " $5 }' "$OUT/irrun.txt" |
         tee -a "$OUT/found.txt"
@@ -538,6 +606,8 @@ compared() {
       ;;
   esac
 }
+
+ASSUMED=ir,tidy,load,loops,load2,opt
 
 may_run() {
   if command -v "$1" > /dev/null 2>&1; then return 0; fi
@@ -567,7 +637,7 @@ runs() {
   printf '%s\n' "$OUT"/shared/*.stv >> "$OUT/runs.txt"
   [ "$K" -ne 1 ] || python3 "$random/floats.py" --n 300 --out "$OUT/shared/floats.stv" || wrong "no program of float operations"
   # shellcheck disable=SC2046
-  compared "a lowered or optimized text" $(($(lines_of "$OUT/runs.txt") * 2)) --levels ir,opt --release $(cat "$OUT/runs.txt")
+  compared "a lowered or optimized text" $(($(lines_of "$OUT/runs.txt") * 6)) --levels "$ASSUMED" --release $(cat "$OUT/runs.txt")
   if [ "$K" -eq 1 ]; then
     compared "the text of all float operations" 2 --levels ir,opt --release --limit 300 "$OUT/shared/floats.stv"
     behind x86_64-linux
@@ -575,12 +645,12 @@ runs() {
   if may_run qemu-aarch64 aarch64-linux; then
     set -- "$OUT"/shared/s*0000[0-3].stv
     [ "$K" -ne 1 ] || set -- "$@" "$OUT/shared/floats.stv"
-    compared "an aarch64-linux text" $(($# * 2)) --target aarch64-linux --levels ir,opt --release --limit 300 "$@"
+    compared "an aarch64-linux text" $(($# * 6)) --target aarch64-linux --levels "$ASSUMED" --release --limit 300 "$@"
     [ "$K" -ne 1 ] || behind aarch64-linux
   fi
   if may_run node wasm32; then
     for t in wasm32 wasm32+simd128; do
-      compared "a $t text" 8 --target "$t" --levels ir,opt --release "$OUT"/shared/wasm/*.stv
+      compared "a $t text" 24 --target "$t" --levels "$ASSUMED" --release "$OUT"/shared/wasm/*.stv
       compared "a $t text of a debug build" 8 --target "$t" --levels lir,ir "$OUT"/shared/wasm/*.stv
       [ "$K" -ne 1 ] || behind "$t"
     done
@@ -663,6 +733,7 @@ if [ "$mode" != faults ]; then
   run_roots
   if [ "$mode" = full ] && [ "$K" -eq 1 ]; then cases; fi
   totals "$OUT/result.txt"
+  awk -F '\t' '$1 == "slow" { print "proof-gate: slow: " $3 " in the step " $4 " of " $2 ", " $5 }' "$OUT/result.txt"
   broken "$OUT/result.txt"
   if [ "$mode" = full ]; then
     runs

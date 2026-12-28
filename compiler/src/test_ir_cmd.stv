@@ -3,9 +3,14 @@
 // round), seen through a fault put into one phase module by the `after` hook.
 import ir_cmd;
 import text;
+import ir.bytes;
+import ir.canon;
 import ir.load;
 import ir.model;
+import ir.print;
+import opt.clean;
 import opt.decide;
+import opt.phase;
 import std.debug;
 import std.mem;
 import std.string;
@@ -127,4 +132,163 @@ test fn dump_phase_late_follows_late_limit_and_target_phases() {
     debug.assert(c_off == 0 && e_off.len() == 0 && o_off.len() > 0, "late skipped when late=0");
     let (c_wasm, o_wasm, e_wasm) = run_target_late("wasm32", 1);
     debug.assert(c_wasm == 0 && e_wasm.len() == 0 && o_wasm.len() > 0, "late skipped on target without phases");
+}
+
+const FNS: usize = 14;
+
+fn changing() -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    let parts = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked\ndecl d0 struct std.cell.UnsafeCell\ndecl d1 struct runtime.state.Block\ntype t0 int u size\ntype t1 bool\ntype t2 int u 32\ntype t3 ref t4\ntype t4 slice t2\ntype t5 ptr const t2\ntype t6 int u 64\ntype t7 tuple t6 t6\ntype t8 ref mut t7\ntype t9 ref mut t6\ntype t10 ref t6\ntype t11 adt d1\ntype t12 ptr mut t11\ntype t13 ptr mut t2\ntype t14 array t6 3\ntype t15 ref mut t14\ntype t16 ref t2\nshape t11 struct t0 t0 t2\ncell d0",
+        "fn @0 runtime.panic.set_user_site(t2) known {\nb0(%0: t2):\n  %1 = intrinsic.thread_block t0\n  %2 = cast t12 %1\n  %3 = addr.field t13 %2 2\n  store () %3 %0\n  ret\n}",
+        "fn @1 runtime.state.block() -> t12 {\nb0():\n  %0 = intrinsic.thread_block t0\n  %1 = cast t12 %0\n  ret %1\n}",
+        "fn @2 runtime.panic.user_site() -> t2 {\nb0():\n  %0 = call t12 @1\n  %1 = addr.field t13 %0 2\n  %2 = load t2 %1\n  ret %2\n}",
+        "fn @3 m.slot(t6) -> t6 {\nb0(%0: t6):\n  %1 = slot t8\n  %2 = addr.field t9 %1 0\n  store () %2 %0\n  %3 = addr.field t9 %1 1\n  store () %3 5\n  %4 = load t6 %2\n  ret %4\n}",
+        "fn @4 m.twice(t10) -> t6 {\nb0(%0: t10):\n  %1 = load t6 %0\n  %2 = load t6 %0\n  %3 = add.wrap t6 %1 %2\n  ret %3\n}",
+        "fn @5 m.known(t6, t6) -> t6 {\nb0(%0: t6, %1: t6):\n  %2 = lt t1 %0 %1\n  cbr %2 b1() b2()\nb1():\n  %3 = lt t1 %0 %1\n  cbr %3 b3() b2()\nb2():\n  ret 0\nb3():\n  %4 = mul.wrap t6 %0 %1\n  ret %4\n}",
+        "fn @6 m.four(t3, t0) -> t2 {\nb0(%0: t3, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = slice.len t0 %0\n  br b1(0, 0)\nb1(%4: t0, %5: t2):\n  %6 = lt t1 %4 4\n  cbr %6 b2() b3()\nb2():\n  %7 = add t0 %1 %4\n  check.bounds () %7 %3\n  %8 = addr.elem t5 %2 %7\n  %9 = load t2 %8\n  %10 = add.wrap t2 %5 %9\n  %11 = add.wrap t0 %4 1\n  br b1(%11, %10)\nb3():\n  ret %5\n}",
+        "fn @7 m.ways(t3, t0, t1, t2) -> t2 {\nb0(%0: t3, %1: t0, %2: t1, %3: t2):\n  %4 = slice.ptr t5 %0\n  %5 = slice.len t0 %0\n  br b1(0, %3)\nb1(%6: t0, %7: t2):\n  %8 = lt t1 %6 %5\n  cbr %8 b2() b3()\nb2():\n  %9 = addr.elem t5 %4 %6\n  %10 = load t2 %9\n  cbr %2 b4() b5()\nb4():\n  %11 = add.wrap t2 %7 %10\n  br b6(%11)\nb5():\n  %12 = xor t2 %7 %10\n  br b6(%12)\nb6(%13: t2):\n  %14 = add.wrap t0 %6 1\n  br b1(%14, %13)\nb3():\n  ret %7\n}",
+        "fn @8 m.moved(t3, t0, t0, t2) -> t2 {\nb0(%0: t3, %1: t0, %2: t0, %3: t2):\n  %4 = slice.ptr t5 %0\n  %5 = slice.len t0 %0\n  br b1(0, 0)\nb1(%6: t0, %7: t2):\n  %8 = lt t1 %6 %2\n  cbr %8 b2() b3()\nb2():\n  %9 = mul t0 %1 %2\n  %10 = add t0 %9 %6\n  check.bounds () %10 %5\n  %11 = addr.elem t5 %4 %10\n  %12 = load t2 %11\n  %13 = xor t2 %3 91\n  %14 = and t2 %12 %13\n  %15 = add.wrap t2 %7 %14\n  %16 = add.wrap t0 %6 1\n  br b1(%16, %15)\nb3():\n  ret %7\n}",
+        "fn @9 m.filled(t6) -> t6 {\nb0(%0: t6):\n  %1 = slot t15\n  br b1(0, %0)\nb1(%2: t0, %3: t6):\n  %4 = lt t1 %2 3\n  cbr %4 b2() b3()\nb2():\n  %5 = addr.elem t9 %1 %2\n  store () %5 %3\n  %6 = add.wrap t6 %3 %3\n  %7 = add.wrap t0 %2 1\n  br b1(%7, %6)\nb3():\n  %8 = addr.elem t9 %1 2\n  %9 = load t6 %8\n  ret %9\n}",
+        "fn @10 m.marks(t2) -> t2 {\nb0(%0: t2):\n  call () @0 7\n  call () @0 9\n  %1 = call t2 @2\n  %2 = add.wrap t2 %1 %0\n  ret %2\n}",
+        "fn @11 m.main() -> t2 {\nb0():\n  %0 = call t2 @10 3\n  ret %0\n}",
+        "fn @12 m.types(t3, t5, t8, t9, t10, t12, t13, t15, t16) {\nb0(%0: t3, %1: t5, %2: t8, %3: t9, %4: t10, %5: t12, %6: t13, %7: t15, %8: t16):\n  ret\n}",
+        "fn @13 m.guarded(t3, t0) -> t2 {\nb0(%0: t3, %1: t0):\n  %2 = slice.len t0 %0\n  %3 = lt t1 %1 %2\n  cbr %3 b1() b2()\nb1():\n  %4 = addr.elem t16 %0 %1\n  %5 = load t2 %4\n  %6 = load t2 %4\n  %7 = add.wrap t2 %5 %6\n  ret %7\nb2():\n  ret 0\n}",
+    ];
+    for i in 0..parts.len() {
+        o.extend_from_slice(mem.str_bytes(parts[i]));
+        o.push(10);
+    }
+    return o;
+}
+
+fn behind(stop: u8, rounds: u64, show: u8) -> vec.Vec<u8> {
+    let src = changing();
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the module loads");
+    let mut lim = decide.Limits.table();
+    lim.stop = stop;
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let code = ir_cmd.optimize(&file, &mut ld.m, &lim, rounds, show, true, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+    debug.assert(code == 0 && err.len() == 0, "the verifier accepts every text");
+    return out;
+}
+
+fn starts(out: &[u8]) -> vec.Vec<usize> {
+    let mut at = vec.Vec::<usize>.new();
+    for i in 1..out.len() {
+        if out[i - 1] == 10 && text.starts_with(&out[i..out.len()], mem.str_bytes("fn @")) { at.push(i); }
+    }
+    at.push(out.len());
+    return at;
+}
+
+fn fn_is(out: &[u8], f: usize, want: &str) -> bool {
+    let at = starts(out);
+    return out[at.as_slice()[f]..at.as_slice()[f + 1]].eq(mem.str_bytes(want));
+}
+
+fn changed(a: &[u8], b: &[u8]) -> u32 {
+    let x = starts(a);
+    let y = starts(b);
+    debug.assert(x.len() == FNS + 1 && y.len() == FNS + 1, "every text has every fn");
+    let mut set: u32 = 0;
+    for f in 0..FNS {
+        let p = &a[x.as_slice()[f]..x.as_slice()[f + 1]];
+        if !p.eq(&b[y.as_slice()[f]..y.as_slice()[f + 1]]) { set = set | 1u32 << (f as% u32); }
+    }
+    return set;
+}
+
+test fn each_text_differs_from_the_one_before_by_one_phase() {
+    let names = ["tidy", "load", "slot", "mem", "scalar", "unroll", "unswitch", "loops", "load2", "slot2", "mem2", "scalar2", "site"];
+    let want: [u32; 13] = [1 << 2 | 1 << 10 | 1 << 11, 1 << 3 | 1 << 4 | 1 << 13, 1 << 3, 0, 1 << 5, 1 << 6 | 1 << 9, 1 << 7, 1 << 8, 1 << 9, 1 << 9, 0, 0, 1 << 10 | 1 << 11];
+    let mut last = behind(decide.NO_STOP, 1, ir_cmd.SHOW_INLINE);
+    for k in 0..names.len() {
+        let name = names[k];
+        let stop = ir_cmd.point_in(f"--dump-phase={name}".as_bytes());
+        debug.assert(stop as usize == k && phase.point_name(stop).eq(name), "names in the order of the phases");
+        let now = behind(stop, 1, ir_cmd.SHOW_CLEAN);
+        let set = changed(last.as_slice(), now.as_slice());
+        debug.assert(set == want[k], f"{name} changes {set}".as_str());
+        if stop == phase.LOAD { debug.assert(fn_is(now.as_slice(), 3, "fn @3 m.slot(t1) -> t1 {\nb0(%0: t1):\n  %1 = slot t9\n  %2 = addr.field t7 %1 0\n  store () %2 %0\n  %3 = addr.field t7 %1 1\n  store () %3 5\n  ret %0\n}\n"), "the stores and the address stay"); }
+        if stop == phase.SLOT { debug.assert(fn_is(now.as_slice(), 3, "fn @3 m.slot(t1) -> t1 {\nb0(%0: t1):\n  ret %0\n}\n"), "the slot goes"); }
+        last = now;
+    }
+    let end = behind(decide.NO_STOP, 1, ir_cmd.SHOW_CLEAN);
+    debug.assert(changed(last.as_slice(), end.as_slice()) == 1 << 10 | 1 << 11, "the end of the clean-up writes the kept store calls");
+    debug.assert(ir_cmd.point_in(mem.str_bytes("--dump-phase=clean")) == decide.NO_STOP && ir_cmd.point_in(mem.str_bytes("--dump-phase=")) == decide.NO_STOP && ir_cmd.point_in(mem.str_bytes("mem")) == decide.NO_STOP, "no other name");
+}
+
+test fn only_the_last_round_stops() {
+    let call = mem.str_bytes("  call () @0 ");
+    let one = behind(phase.TIDY, 1, ir_cmd.SHOW_CLEAN);
+    let two = behind(phase.TIDY, 2, ir_cmd.SHOW_CLEAN);
+    debug.assert(bytes.find_bytes(one.as_slice(), call) < one.len(), "the store calls are kept");
+    debug.assert(bytes.find_bytes(two.as_slice(), call) == two.len(), "round 1 of 2 writes them");
+}
+
+struct Opens {}
+
+impl clean.BodyPhase<phase.Work> for Opens {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, _m: &model.Module, f: u32, _w: &mut phase.Work) -> bool {
+        if f != 13 { return false; }
+        let to = b.t_blk.as_slice()[b.g_lo.as_slice()[0] as usize];
+        let _ = b.set_br(0, to);
+        return true;
+    }
+}
+
+fn listed(src: &[u8], rows: &str, show: u8) -> vec.Vec<u8> {
+    let mut ld = load.load(src);
+    let off = ir_cmd.off_of(&ld.m, mem.str_bytes(rows)).unwrap();
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let code = ir_cmd.optimize_in(&file, &mut ld.m, &decide.Limits.table(), off.as_slice(), 1, show, false, true, true, fn(_m: &mut model.Module, _r: u64, _ph: u8) {}, &mut out, &mut err);
+    debug.assert(code == 0 && err.len() == 0, "the module is optimized");
+    return out;
+}
+
+test fn a_refused_fn_is_listed_and_the_list_gives_the_same_texts() {
+    let mut raw = load.load(changing().as_slice());
+    canon.canon(&mut raw.m);
+    let src = print.print(&raw.m);
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let mut again = ir_cmd.Again.new(true, true);
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let code = ir_cmd.release_pass::<Opens>(&file, &mut raw.m, &decide.Limits.table(), &Opens.{}, true, &mut out, &mut err, &mut again);
+    debug.assert(code == 0 && err.len() == 0 && again.fns == 1, "the audit refuses one fn, and the second run passes");
+    debug.assert(again.off.as_slice().eq(mem.str_bytes("@13\n")), "its id");
+    debug.assert(listed(src.as_slice(), "@13\n", ir_cmd.SHOW_OUTPUT).as_slice().eq(out.as_slice()), "the list gives the text of the compile");
+    debug.assert(listed(src.as_slice(), "@13\n", ir_cmd.SHOW_LATE).as_slice().eq(again.late.as_slice()), "and the one behind the late step");
+    let all_on = listed(src.as_slice(), "", ir_cmd.SHOW_OUTPUT);
+    debug.assert(changed(all_on.as_slice(), out.as_slice()) == 1 << 13, "without the list that fn differs");
+    let bad = ["@13", "@14\n", "13\n", "\n"];
+    for k in 0..bad.len() {
+        debug.assert(ir_cmd.off_of(&raw.m, mem.str_bytes(bad[k])).unwrap_err() == 1, "no line of a fn");
+    }
+    debug.assert(ir_cmd.off_of(&raw.m, mem.str_bytes("@13\n@3\n")).unwrap_err() == 2, "the order is the one of the module");
+}
+
+test fn a_fault_of_a_stopped_text_names_its_phase() {
+    let src = changing();
+    let mut ld = load.load(src.as_slice());
+    let mut lim = decide.Limits.table();
+    lim.stop = phase.SLOT2;
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let file = text.string_of(mem.str_bytes("t.ir"));
+    let corrupt = fn(m: &mut model.Module, _r: u64, after: u8) {
+        if after == ir_cmd.SHOW_CLEAN { m.fn_ret.as_mut_slice()[3] = 99u32; }
+    };
+    let code = ir_cmd.optimize(&file, &mut ld.m, &lim, 1, ir_cmd.SHOW_CLEAN, false, corrupt, &mut out, &mut err);
+    debug.assert(code == 3 && out.len() == 0 && says(err.as_slice(), "t.ir: internal error: slot2: @3: "), "named as phase slot2 of the fn");
 }

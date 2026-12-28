@@ -31,7 +31,7 @@ fn loads_in_loops(w: &phase.Work) -> bool {
     return false;
 }
 
-pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again: bool) -> bool {
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, again: bool) -> bool {
     w.flow.fill(&*b);
     let e = memfacts.Env.{ m: cx.m, ty: cx.ty, sum: cx.sum, sites: cx.sites, f: f };
     w.facts.scan(&*b, &e, &w.flow, cx.lim.mem > 1);
@@ -46,8 +46,9 @@ pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again
     } else {
         col.refill(&mut plan.used, w.facts.r_kind.len(), false);
     }
-    if slots.any_unread(&w.facts, plan.used.as_slice()) && slots.drop_unread(b, &w.facts, plan.used.as_slice()) { changed = true; }
-    if slots.lift_parts(b, cx, &w.flow, &w.facts) { changed = true; }
+    let (load, slot) = if again then (phase.LOAD2, phase.SLOT2) else (phase.LOAD, phase.SLOT);
+    if cx.goes_past(load) && slots.any_unread(&w.facts, plan.used.as_slice()) && slots.drop_unread(b, &w.facts, plan.used.as_slice()) { changed = true; }
+    if cx.goes_past(slot) && slots.lift_parts(b, cx, &w.flow, &w.facts) { changed = true; }
     w.facts.plan = plan;
     return changed;
 }

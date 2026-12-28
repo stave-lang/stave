@@ -623,13 +623,17 @@ Outputs and statuses of the code-generating commands:
   - `fmt FILE`: prints the canonical text of the loaded module on stdout, at FILE's level.
   - `elide FILE`: requires a `lowered` FILE (non-`lowered`: exit 2) and prints the canonical
     `checked` text on stdout (`claim` lines and `@<inst>.u` entries included).
-  - `opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base|late] [--verify-phases] [--limit NAME=N]... FILE`:
+  - `opt [--passes=base|full] [--dump=inline] [--dump-phase=PHASE] [--verify-phases] [--off LIST] [--limit NAME=N]... FILE`:
     runs the release passes of [opt-passes.md](opt-passes.md), `full` (default, rule P1) or `base`
     (rule P3), on a `release checked` FILE, canonicalized before the first round, and prints the
     module at level `opt` on stdout in the file's form (preserving the stack section). `--dump=inline`
-    prints decision tables (`--passes=base`: usage error); `--dump-phase=P` prints after phase P
-    (`inline` / `clean` require `--passes=full`; `late` prints the module behind the late step, which the
-    bounds audit does not read); `--verify-phases` verifies every phase of every
+    prints decision tables (`--passes=base`: usage error); `--dump-phase=PHASE` prints after that phase:
+    `inline`, a stop inside the last clean-up (`tidy load slot mem scalar unroll unswitch loops load2
+    slot2 mem2 scalar2 site`, opt-passes.md H7), `clean`, `base`, or `late` (all but `base` and `late` require
+    `--passes=full`; `late` prints the module behind the late step, which the bounds audit does not read);
+    `--off LIST` reads the file LIST and switches the phases of the merged body off for its fns: one `@ID` per
+    line in the order of the module, as `--dump=off` writes it (another line: exit 2; `--passes=base`: usage
+    error); `--verify-phases` verifies every phase of every
     round (`FILE: internal error: <phase>: @<inst>: MSG`, exit 3 on failure); `--limit NAME=N`
     overrides `[limits]` (`opt.toml`) subject to opt-passes.md K3 (`rounds=0`: usage error).
   - `build FILE [-o OUT]`: loads FILE (promoting `lowered` with `whole = true`), requires `main`,
@@ -721,9 +725,11 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
-  strings names sigs kinds types mir flow borrow lir ir opt diags stats map`). `--dump` without `--dump-dir`,
-  or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt` without
-  `--release`. `map` requires `stave build` on an AArch64 or x86-64 target without `--lib` (exit 2 otherwise;
+  strings names sigs kinds types mir flow borrow lir ir opt off late diags stats map`). `--dump` without `--dump-dir`,
+  or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt`, `off`, or `late` without
+  `--release`. `off` lists the fns whose phases the last run of the optimizer had switched off (opt-passes.md H5), one `@ID` per line
+  in the order of the module, none when it ran once. `late` is the canonical text of the module the backend gets, behind the late step
+  (H6); where that step does not run it equals `opt`. `map` requires `stave build` on an AArch64 or x86-64 target without `--lib` (exit 2 otherwise;
   with `--lib`: `stave: --dump=map is not supported with --lib`) and writes
   `DIR/map.txt` in `stave.map 1` format ([a64-map.md](a64-map.md)). Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
   IR text at levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). Missing/unrun
