@@ -51,7 +51,7 @@ def main (argv : List String) : IO UInt32 := do
       let cc := (rest.headD "0").toNat!
       let callees := (rest.drop 1).take cc
       let raw := rest.drop (1 + cc)
-      let slots := (raw.filter (!isDatum ·)).map parseSlot
+      let slots := (raw.filter (!isMeta ·)).map parseSlot
       let odd := raw.filter (·.startsWith "!")
       let ds := callees.filterMap fun c => (done.find? fun p => p.1 == c).map (·.2.1)
       if !odd.isEmpty then
@@ -65,7 +65,7 @@ def main (argv : List String) : IO UInt32 := do
         bad := (name, "arguments on the stack") :: bad
         IO.println s!"{name} refused: arguments on the stack"
       else
-        match plan slots args ((parseW ret).getD .x) (ds.map fun d => ⟨d.lifted.u.sig, d.total⟩) (locs := locs) (fret := ret == "d") (data := dataOf raw) with
+        match plan slots args ((parseW ret).getD .x) (ds.map fun d => ⟨d.lifted.u.sig, d.total⟩) (locs := locs) (fret := ret == "d") (data := dataOf raw) (blobs := blobsOf raw) (rmap := rmapOf raw) with
         | .error e =>
           bad := (name, e.text) :: bad
           IO.println s!"{name} refused: {e.text}"

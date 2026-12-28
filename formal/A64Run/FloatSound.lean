@@ -1,5 +1,6 @@
 import A64Run.VecI
 import A64Run.FloatMem
+import A64Run.Fix
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -454,11 +455,7 @@ theorem putF_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hc : Cor
     Core u ρ s0 (putF { st with n := n } e t) (effF ρ s x t) := by
   cases t with
   | d r =>
-    refine hc.of_same (fun r' hr => ?_) hc.fl (hc.vec.set r (fun r' => rfl) ?_) hc.sp hc.spLe rfl rfl
-    · show RVok _ _ _ (getR (putR st.regs (vkey r) _) r') _
-      rw [getR_put, ite_eq_right (by unfold vkey; omega)]
-      exact hc.regs r' hr
-    · exact dRV_ok hx.1
+    exact hc.of_same (regs_vec hc.regs r fun _ => rfl) hc.fl (hc.vec.set r (fun r' => rfl) (dRV_ok hx.1)) hc.sp hc.spLe rfl rfl
   | g r =>
     refine hc.of_same (regs_put (x := x) hc.regs (fun _ => hx) fun k => ?_) ?_ (hc.vec.put (write_vregs _ _ _ _) _ _)
       ((write_sp _ _ _ _).trans hc.sp) hc.spLe (write_mem _ _ _ _) rfl
@@ -546,6 +543,98 @@ theorem floatI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Stat
     rw [putF_n]
     show q.run C F (st.n + 1) (ρ.set st.n (Val.mk v (onTop (C.t v (fbase + j) (argVals ρ as))))) m = _
     rw [onTop_eq, Nat.add_comm fbase j, hf v j _]
+
+theorem fixI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} {rd rn : Reg} {j : Nat} (h : fixI pc w st k rd rn j = .ok p) (hr : Rel u s0 ρ st m s) :
+    ∃ s', execV s (.fix rd rn j) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' ∧
+      ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
+  unfold fixI at h
+  split at h
+  · rename_i e he
+    split at h
+    · rename_i hj
+      obtain ⟨q, hq, rfl⟩ := map_ok h
+      have hcore := hr.core ρ (Agree.refl _ _)
+      obtain ⟨x, hx⟩ : ∃ x : BitVec 32, x = e.ev ρ .w := ⟨_, rfl⟩
+      have hv : (s.readGpr rn .w).setWidth 32 = x := by
+        rw [rdE_ok hcore.regs he, ← hx]
+        exact BitVec.setWidth_setWidth_of_le _ (by decide)
+      obtain ⟨a, ha⟩ : ∃ a, f64_of_u32 x = a := ⟨_, rfl⟩
+      obtain ⟨b, hb⟩ : ∃ b, fixD j x = b := ⟨_, rfl⟩
+      have hab : fmul64 a (BitVec.ofNat 64 (scaleLit j)) = b := by rw [← ha, ← hb, fix_ok hj]
+      have hex : execV s (.fix rd rn j) = some (advance (putD s rd b)) := by
+        rw [← hb, ← hv]
+        rfl
+      refine ⟨putD s rd b, hex, rfl, _, (ρ.set st.n (.x a)).set (st.n + 1) (.x b), q, hq,
+        ⟨fun ρ' hρ => ?_, hr.zone.of_mem rfl⟩, fun F => ?_⟩
+      · obtain ⟨h1, h2⟩ := Agree.set hρ
+        obtain ⟨h3, h4⟩ := Agree.set h1
+        have hc := hr.core ρ' h3
+        exact hc.of_same (regs_vec hc.regs rd fun _ => rfl) hc.fl (hc.vec.set rd (fun _ => rfl)
+          (dRV_ok (e := .var .x (st.n + 1)) (var_ev (w := .x) h2).1)) hc.sp hc.spLe rfl rfl
+      · show q.run C F (st.n + 1 + 1) ((ρ.set st.n (Val.mk .x (onTop (C.t .x (fbase + 7) (argVals ρ [(.w, e)]))))).set (st.n + 1)
+          (Val.mk .x (onTop (C.t .x (fbase + 2) (argVals (ρ.set st.n (Val.mk .x (onTop (C.t .x (fbase + 7) (argVals ρ [(.w, e)]))))) [(.x, .var .x st.n), (.x, .lit (scaleLit j))]))))) m = _
+        have e1 : C.t .x (fbase + 7) (argVals ρ [(.w, e)]) = a := by
+          rw [Nat.add_comm, hf .x 7 _, ← ha, hx]
+          rfl
+        rw [onTop_eq, onTop_eq, e1, Nat.add_comm fbase 2, hf .x 2 _]
+        have e2 : fopT .x (2 + fbase) (argVals (ρ.set st.n (Val.mk .x a)) [(.x, .var .x st.n), (.x, .lit (scaleLit j))]) = b := by
+          rw [← hab]
+          show fmul64 ((E.var .x st.n).ev (ρ.set st.n (Val.mk .x a)) .x) _ = _
+          rw [show (E.var .x st.n).ev (ρ.set st.n (Val.mk .x a)) .x = a from ((var_ev (w := .x) (Agree.set (Agree.refl _ _)).2).1).symm]
+          rfl
+        rw [e2]
+        rfl
+    · cases h
+  · cases h
+
+theorem maskI_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : State} {C : Calls} (hf : FloatOk C) {pc : Nat}
+    {w : BitVec 32} {k : St → Res} {p : Prog} {gt : Bool} {rd rn rm : Reg} (h : maskI pc w st k gt rd rn rm = .ok p) (hr : Rel u s0 ρ st m s) :
+    ∃ s', execV s (.mask gt rd rn rm) = some (advance s') ∧ s'.pc = s.pc ∧ ∃ st' ρ' p', k st' = .ok p' ∧ Rel u s0 ρ' st' m s' ∧
+      ∀ F : Blocks u.sig.ret, p.run C F st.n ρ m = p'.run C F st'.n ρ' m := by
+  unfold maskI at h
+  split at h
+  · rename_i a b c ha hb hc
+    obtain ⟨q, hq, rfl⟩ := map_ok h
+    have hcore := hr.core ρ (Agree.refl _ _)
+    obtain ⟨i, hi⟩ : ∃ i : BitVec 64, a.ev ρ .x = i := ⟨_, rfl⟩
+    obtain ⟨j, hj⟩ : ∃ j : BitVec 64, b.ev ρ .x = j := ⟨_, rfl⟩
+    have va := (rdD_ok hcore.vec ha).trans hi
+    have vb := (rdD_ok hcore.vec hb).trans hj
+    obtain ⟨y, hy⟩ : ∃ y : BitVec 32, fcmp64 i j = y := ⟨_, rfl⟩
+    obtain ⟨x, hx⟩ : ∃ x, maskD gt i j = x := ⟨_, rfl⟩
+    have h1 : (E.var .w st.n).ev (ρ.set st.n (Val.mk .w y)) .w = y := by
+      have h2 := (var_ev (w := .w) (Agree.set (Agree.refl _ (ρ.set st.n (Val.mk .w y)))).2).2
+      rw [← h2]
+      exact of64_zx .w y
+    have h2 : c.ev (ρ.set st.n (Val.mk .w y)) = Nzcv.condHolds (if gt then .gt else .ge) (codeNz y) :=
+      flags_of (f := cmpFl (.var .w st.n)) (fun _ => by rw [cmpFl_ev, h1]) nofun _ c hc
+    have h3 : (if c.ev (ρ.set st.n (Val.mk .w y)) then (0xffffffffffffffff#64) else 0#64) = x := by
+      have h4 := code_ok false i j
+      dsimp only at h4
+      rw [h2, ← hy, ← h4, ← hx]
+      unfold maskD
+      cases gt
+      · simp [Nzcv.condHolds]
+      · simp [Nzcv.condHolds, Bool.and_comm]
+    have hex : execV s (.mask gt rd rn rm) = some (advance (putD s rd x)) := by
+      rw [← hx, ← va, ← vb]
+      rfl
+    refine ⟨putD s rd x, hex, rfl, _, (ρ.set st.n (.w y)).set (st.n + 1) (.x x), q, hq,
+      ⟨fun ρ' hρ => ?_, hr.zone.of_mem rfl⟩, fun F => ?_⟩
+    · obtain ⟨g1, g2⟩ := Agree.set hρ
+      obtain ⟨g3, g4⟩ := Agree.set g1
+      have hc := hr.core ρ' g3
+      exact hc.of_same (regs_vec hc.regs rd fun _ => rfl) hc.fl (hc.vec.set rd (fun _ => rfl)
+        (dRV_ok (e := .var .x (st.n + 1)) (var_ev (w := .x) g2).1)) hc.sp hc.spLe rfl rfl
+    · have e1 : C.t .w (fbase + 2) (argVals ρ [(.x, a), (.x, b)]) = y := by
+        rw [Nat.add_comm, hf .w 2 _, ← hy, ← hi, ← hj]
+        rfl
+      show q.run C F (st.n + 1 + 1) ((ρ.set st.n (Val.mk .w (onTop (C.t .w (fbase + 2) (argVals ρ [(.x, a), (.x, b)]))))).set (st.n + 1)
+        (Val.mk .x ((Rhs.sel c (.lit 0xffffffffffffffff) (.lit 0)).ev (ρ.set st.n (Val.mk .w (onTop (C.t .w (fbase + 2) (argVals ρ [(.x, a), (.x, b)]))))) .x))) m = _
+      rw [onTop_eq, e1]
+      exact congrArg (fun v => q.run C F (st.n + 2) ((ρ.set st.n (.w y)).set (st.n + 1) (.x v)) m) h3
+  · cases h
 
 theorem next1_fp {s s' : State} {w : BitVec 32} (ha : s.pc.toNat % 4 = 0) (hw : s.readU32 s.pc = some w)
     (hd : decode w = none) (hm : decodeDM w = none) (hv : decodeV w = none) (hs : (decodeFp w).bind (execFp s) = some s') : runN 1 s = some s' := by

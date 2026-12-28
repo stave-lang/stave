@@ -108,6 +108,56 @@ theorem st1np {depth : Nat} {st st1 : St} {w : Width} {addr : PairAddrMode} {o :
     cases h
     rfl
 
+theorem spotI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m : Mem} {s : State} {mw : MemWidth}
+    {addr : AddrMode} {o : Nat} (h : spotI u.sig.depth st mw addr = some o) (hr : Rel u s0 ρ st m s) (hs : st.sp % 16 = 0) :
+    evalAddr s mw addr = .ok (bot u s0 + BitVec.ofNat 64 o, none) := by
+  have hcore := hr.core ρ (Agree.refl _ _)
+  have al (b : Reg) := sp_aligned hw hcore hs b true
+  cases addr with
+  | unsignedOff b imm =>
+    simp only [spotI, Option.bind_eq_some_iff] at h
+    obtain ⟨k, hb, ho⟩ := h
+    obtain ⟨h1, _⟩ := move_ok ho (bot u s0)
+    unfold evalAddr
+    dsimp only
+    rw [al b, base_ok hcore hb, ← h1]
+    rfl
+  | unscaledOff b imm =>
+    simp only [spotI, Option.bind_eq_some_iff] at h
+    obtain ⟨k, hb, ho⟩ := h
+    obtain ⟨h1, _⟩ := move_ok ho (bot u s0)
+    unfold evalAddr
+    dsimp only
+    rw [al b, base_ok hcore hb, ← h1]
+    rfl
+  | _ => cases h
+
+theorem partI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m : Mem} {s : State} {mw : MemWidth} {rt : Reg}
+    {addr : AddrMode} {pc : Nat} {k : St → Res} {p : Prog} (h : partI u.zone pc st mw rt addr k = .ok p) (hr : Rel u s0 ρ st m s)
+    (raw : BitVec 32) : ∃ s', execInstr s raw (.ldr mw rt addr) = .next (advance s') ∧ s'.pc = s.pc ∧ Goes u s0 k ρ st m p s' := by
+  unfold partI at h
+  split at h
+  · rename_i n e hn he
+    simp only [Option.bind_eq_some_iff] at he
+    obtain ⟨o, ho, he⟩ := he
+    split at h
+    · rename_i hs
+      have hrr := Agree.refl st.n ρ
+      have hw32 : mw.toWidth = .w := by cases mw <;> first | rfl | cases hn
+      have h2 := narrow_read hn he (hr.core ρ hrr)
+      have hval : ∀ ρ', Agree st.n ρ' ρ → (E.bin .and e (.lit n)).ev ρ .w = (E.bin .and e (.lit n)).ev ρ' .w := by
+        intro ρ' hρ
+        have h3 := congrArg (of64 .w) (Option.some.inj ((narrow_read hn he (hr.core ρ' hρ)).symm.trans h2))
+        rw [of64_zx, of64_zx] at h3
+        exact h3.symm
+      obtain ⟨st', ρ', p', h3, h4, h5⟩ := commit_ok (s' := s.writeGpr rt .w (zx .w ((E.bin .and e (.lit n)).ev ρ .w))) h hr fun ρ' hρ =>
+        ⟨s.nzcv, wrt_keep s rt .w _ _ _ (by rw [mask_zx, hval ρ' hρ]; rfl), rfl⟩
+      have hc := ldr_exec (rt := rt) (spotI_ok hw ho hr hs.1) rfl h2 raw
+      rw [hw32] at hc
+      exact ⟨_, hc, write_pc _ _ _ _, st', ρ', p', m, h3, h4, fun C F => h5 C F m⟩
+    · cases h
+  · cases h
+
 theorem memI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m : Mem} {s : State} {i : Instr} {pc : Nat}
     {k : St → Res} {p : Prog} (h : memI u.zone pc st i k = .ok p) (hr : Rel u s0 ρ st m s) (raw : BitVec 32) :
     (∃ s', execInstr s raw i = .next (advance s') ∧ s'.pc = s.pc ∧ Goes u s0 k ρ st m p s') ∨ NoneAt u ρ st.n m p := by
@@ -140,7 +190,7 @@ theorem memI_ok {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} {m 
         · cases h
   · rename_i mw rt addr
     split at h
-    · cases h
+    · exact .inl (partI_ok hw h hr raw)
     · rename_i w hwd
       have := widthOf_eq hwd
       subst this

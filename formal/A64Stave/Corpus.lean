@@ -88,7 +88,6 @@ def verdict (M : Module) (pre : String) (i : Item) (fs : Loosed := []) : Except 
 def early (i : Item) : Option String :=
   let u := i.d.lifted.u
   if u.sig.args.length > 8 then some s!"{u.sig.args.length} arguments, the lifter proves at most 8"
-  else if !i.d.total && (u.heads.drop 1).any (·.params.isEmpty) then some "a loop head without variables, the lifter does not prove it"
   else if !u.check i.d.lifted.bodies then some "the check of the lifter fails"
   else none
 

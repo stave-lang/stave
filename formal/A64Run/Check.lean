@@ -10,6 +10,7 @@ open Lean Meta Elab Command A64
 
 deriving instance ToExpr for Width
 deriving instance ToExpr for ShiftKind
+deriving instance ToExpr for BitOp
 deriving instance ToExpr for Bin
 deriving instance ToExpr for E
 deriving instance ToExpr for Cmp
@@ -176,6 +177,10 @@ def addThm (n : Name) (type value : Expr) : MetaM Unit := do
   if type.hasMVar || value.hasMVar then throwError "lift_check: open term in {n}"
   addDecl (.thmDecl { name := n, levelParams := [], type, value })
 
+def boolE (b e : Expr) : Expr := mkApp3 (mkConst ``Eq [.succ .zero]) (mkConst ``Bool) b e
+
+def yesE : Expr := reflE (mkConst ``Bool) (mkConst ``Bool.true)
+
 def addDef (n : Name) (type value : Expr) : MetaM Unit := do
   addDecl (.defnDecl { name := n, levelParams := [], type, value, hints := .abbrev, safety := .safe })
 
@@ -260,6 +265,10 @@ def allIn (F : Expr) (hs : List (Nat × Expr)) : Expr :=
 def natList (hs : List Nat) : Expr :=
   let nat := mkConst ``Nat
   hs.foldr (fun h acc => mkApp3 (mkConst ``List.cons [.zero]) nat (mkRawNatLit h) acc) (mkApp (mkConst ``List.nil [.zero]) nat)
+
+def conj (P : Expr) (nm : Nat → Name) : List Nat → Expr
+  | [] => mkConst ``True.intro
+  | h :: t => mkApp4 (mkConst ``And.intro) (mkApp P (mkRawNatLit h)) (mkApp2 (mkConst ``AllIn) P (natList t)) (mkConst (nm h)) (conj P nm t)
 
 def stepE (F : Expr) (h : Nat) (vals m r x : Expr) (js : List (Nat × Expr)) (hx hr : Expr) : Expr :=
   mkAppN (mkConst ``ends_step) #[c.unitE, c.progsE, c.C, F, mkRawNatLit h, vals, m, r, x, mkConst (c.sub "checked"),
@@ -369,9 +378,9 @@ def endsRec (F : Expr) (g : List Nat) : MetaM Unit := do
           else
             let un := (← y.fvarId!.getUserName).eraseMacroScopes
             if let some n := names.find? fun n => n == un || n.getString! == un.toString then
-              if fns.all (·.1 != n) && yt.isForall && yt != memE then fns := (n, y) :: fns
+              if fns.all (·.1 != n) && (yt.isForall || yt.isAppOf ``Option) && yt != memE then fns := (n, y) :: fns
         let F' := fv.replace fun x =>
-          if x.isApp then
+          if x.isApp || x.isConst then
             match x.getAppFn with
             | .const n _ =>
               match fns.find? (·.1 == n) with
@@ -454,14 +463,7 @@ def endsRec (F : Expr) (g : List Nat) : MetaM Unit := do
     addThm (c.sub s!"ends{h}") t v
     i := i + 1
 
-def allOf (P : Expr) (nm : String) : Expr :=
-  let n := c.u.heads.length
-  let hs := List.range n
-  let rec go : List Nat → Expr
-    | [] => mkConst ``True.intro
-    | h :: t => mkApp4 (mkConst ``And.intro) (mkApp P (mkRawNatLit h)) (mkApp2 (mkConst ``AllIn) P (natList t))
-        (mkConst (c.sub s!"{nm}{h}")) (go t)
-  go hs
+def allOf (P : Expr) (nm : String) : Expr := conj P (fun h => c.sub s!"{nm}{h}") (List.range c.u.heads.length)
 
 def natCases (R : Expr) (g : Expr) (arms : List Expr) (last : Expr) : Expr :=
   let nat := mkConst ``Nat
@@ -539,7 +541,11 @@ def run (f : Name) (gs : List Name) : MetaM Unit := do
   addDef (c.sub "progs") (mkApp (mkConst ``List [.zero]) progT) lst
   let bool := mkConst ``Bool
   let tt := mkConst ``Bool.true
-  addThm (c.sub "checked") (mkApp3 (mkConst ``Eq [.succ .zero]) bool (mkApp2 (mkConst ``Fn.check) c.unitE c.progsE) tt) (reflE bool tt)
+  let H := mkApp2 (mkConst ``HeadAt) c.unitE c.progsE
+  for h in [0:c.progs.size] do
+    addThm (c.sub s!"head{h}") (mkApp H (mkRawNatLit h)) (reflE bool tt)
+  addThm (c.sub "checked") (mkApp3 (mkConst ``Eq [.succ .zero]) bool (mkApp2 (mkConst ``Fn.check) c.unitE c.progsE) tt)
+    (mkApp4 (mkConst ``check_of) c.unitE c.progsE (reflE bool tt) (allOf c H "head"))
   let blocks := mkConst (c.sub "blocks")
   let F := if c.total then totalF c blocks else blocks
   for h in [0:c.progs.size] do

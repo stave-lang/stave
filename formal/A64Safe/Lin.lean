@@ -1,4 +1,4 @@
-import A64Safe.Quest
+import A64Run
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -200,15 +200,97 @@ theorem slide_has {w : Width} {r : Rng} {n : Nat} (d : Nat) (h : Rng.has r n) : 
       exact ⟨Nat.sub_le_sub_right (Nat.add_le_add_right h1 d) _, Nat.sub_le_sub_right (Nat.add_le_add_right h2 d) _⟩
     · exact full_lt (Nat.mod_lt _ (Nat.two_pow_pos _))
 
+def shift0 (w : Width) (v : Nat) (L : Lin) (f : Fact) : Nat := f.l.c + (2 ^ w.bits - v * L.c % 2 ^ w.bits)
+
+def edge (w : Width) (v k : Nat) (r : Rng) : Rng :=
+  (if (v * r.1 + k) % 2 ^ w.bits = 0 then r.1 + 1 else r.1, if (v * r.2 + k) % 2 ^ w.bits = 0 then r.2 - 1 else r.2)
+
+def grid (w : Width) (v k : Nat) (r : Rng) : Rng :=
+  let g := 2 ^ w.bits / v
+  if k % 2 ^ w.bits = 0 ∧ 1 ≤ v ∧ v * g = 2 ^ w.bits then ((r.1 + (g - 1)) / g * g, r.2 / g * g) else r
+
 def use (M : List Nat) (w : Width) (L : Lin) (f : Fact) (r : Rng) : Rng :=
   if f.w = w then
     if f.l.l = L.l then
       let d := (L.c + (2 ^ w.bits - f.l.c % 2 ^ w.bits)) % 2 ^ w.bits
       let r := meet r (slide w (f.lo, f.hi) d)
       if 1 ≤ f.lo ∧ r.1 = d then (d + 1, r.2) else r
-    else if 1 ≤ f.lo ∧ M.any (fun v => decide ((L.scale v).norm w = f.l)) then meet r (1, 2 ^ w.bits - 1)
+    else if 1 ≤ f.lo ∨ f.hi = 0 then match M.find? (fun v => decide (((L.scale v).norm w).l = f.l.l)) with
+      | some v => if 1 ≤ f.lo then edge w v (shift0 w v L f) r else grid w v (shift0 w v L f) r
+      | none => r
     else r
   else r
+
+theorem scaled_val {w : Width} {v : Nat} {L : Lin} {f : Fact} {σ : Sub} (h : ((L.scale v).norm w).l = f.l.l) :
+    nat w (f.l.val σ) = (v * nat w (L.val σ) + shift0 w v L f) % 2 ^ w.bits := by
+  have h1 := nat_norm σ w (L.scale v)
+  rw [Lin.val_scale, nat_mul, nat_ofNat, Nat.mod_mul_mod] at h1
+  have h2 : ((L.scale v).norm w).c = v * L.c % 2 ^ w.bits := rfl
+  simp only [Lin.val, nat_add, nat_ofNat, h, h2, Nat.mod_mod] at h1
+  simp only [Lin.val, nat_add, nat_ofNat, shift0] at h1 ⊢
+  have h3 := Nat.mod_lt (v * L.c) (Nat.two_pow_pos w.bits)
+  generalize v * L.c % 2 ^ w.bits = c1 at *
+  generalize nat w (vals σ f.l.l) = S at *
+  generalize v * ((L.c % 2 ^ w.bits + nat w (vals σ L.l)) % 2 ^ w.bits) = X at *
+  rcases bits_cases w with ⟨_, _, e⟩ | ⟨_, _, e⟩ <;> rw [e] at h1 h3 ⊢ <;> omega
+
+theorem edge_has {w : Width} {v k n : Nat} {r : Rng} (hr : Rng.has r n) (h : (v * n + k) % 2 ^ w.bits ≠ 0) : Rng.has (edge w v k r) n := by
+  obtain ⟨h1, h2⟩ := hr
+  unfold edge
+  refine ⟨?_, ?_⟩
+  · dsimp only
+    split
+    · rename_i h3
+      rcases Nat.lt_or_ge r.1 n with h4 | h4
+      · exact h4
+      · have : r.1 = n := Nat.le_antisymm h1 h4
+        rw [this] at h3; exact absurd h3 h
+    · exact h1
+  · dsimp only
+    split
+    · rename_i h3
+      rcases Nat.lt_or_ge n r.2 with h4 | h4
+      · exact Nat.le_sub_one_of_lt h4
+      · have : r.2 = n := Nat.le_antisymm h4 h2
+        rw [this] at h3; exact absurd h3 h
+    · exact h2
+
+theorem grid_has {w : Width} {v k n : Nat} {r : Rng} (hr : Rng.has r n) (h : (v * n + k) % 2 ^ w.bits = 0) : Rng.has (grid w v k r) n := by
+  obtain ⟨h1, h2⟩ := hr
+  unfold grid
+  dsimp only
+  split
+  · rename_i hc
+    obtain ⟨c1, c2, c3⟩ := hc
+    generalize 2 ^ w.bits / v = g at *
+    have h4 : v * n % (v * g) = 0 := by
+      rw [c3]
+      have := Nat.add_mod (v * n) k (2 ^ w.bits)
+      rw [h, c1, Nat.add_zero, Nat.mod_mod] at this
+      exact this.symm
+    rw [Nat.mul_mod_mul_left] at h4
+    have h5 : n % g = 0 := by
+      rcases Nat.mul_eq_zero.1 h4 with h | h
+      · omega
+      · exact h
+    have hg : 0 < g := by
+      rcases Nat.eq_zero_or_pos g with h | h
+      · rw [h, Nat.mul_zero] at c3; exact absurd c3.symm (Nat.ne_of_gt (Nat.two_pow_pos _))
+      · exact h
+    have h6 : n / g * g = n := Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero h5)
+    refine ⟨?_, ?_⟩
+    · show (r.1 + (g - 1)) / g * g ≤ n
+      have h7 : (r.1 + (g - 1)) / g ≤ n / g := by
+        have h8 : r.1 + (g - 1) < (n / g + 1) * g := by rw [Nat.add_mul, h6, Nat.one_mul]; omega
+        exact Nat.le_of_lt_succ (Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact h8))
+      have h9 := Nat.mul_le_mul_right g h7
+      rw [h6] at h9
+      exact h9
+    · show n ≤ r.2 / g * g
+      have h9 := Nat.mul_le_mul_right g (Nat.div_le_div_right (c := g) h2)
+      rw [h6] at h9
+      exact h9
+  · exact ⟨h1, h2⟩
 
 theorem use_has {M : List Nat} {w : Width} {L : Lin} {f : Fact} {r : Rng} {σ : Sub} (hf : f.on σ)
     (hr : Rng.has r (nat w (L.val σ))) : Rng.has (use M w L f r) (nat w (L.val σ)) := by
@@ -242,18 +324,17 @@ theorem use_has {M : List Nat} {w : Width} {L : Lin} {f : Fact} {r : Rng} {σ : 
         · rw [Nat.mod_eq_sub_mod h6, Nat.mod_eq_of_lt (by omega)] at h2; omega
       · exact h3
     · split
-      · rename_i h
-        refine meet_has hr ⟨?_, (full_has f.w _).2⟩
-        obtain ⟨h1, h2⟩ := h
-        rw [List.any_eq_true] at h2
-        obtain ⟨v, _, h2⟩ := h2
-        rw [decide_eq_true_eq] at h2
-        have h3 := hf.1
-        rw [← h2, nat_norm, Lin.val_scale, nat_mul] at h3
-        show 1 ≤ _
-        rcases Nat.eq_zero_or_pos (nat f.w (L.val σ)) with h4 | h4
-        · rw [h4, Nat.mul_zero, Nat.zero_mod] at h3; omega
-        · exact h4
+      · split
+        · rename_i v hv
+          have h1 := List.find?_some hv
+          rw [decide_eq_true_eq] at h1
+          have h2 := scaled_val (σ := σ) h1
+          split
+          · rename_i hl
+            exact edge_has hr (by have := hf.1; rw [h2] at this; omega)
+          · rename_i hc hl
+            exact grid_has hr (by have := hf.2; rw [h2] at this; omega)
+        · exact hr
       · exact hr
   · exact hr
 

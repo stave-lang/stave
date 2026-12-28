@@ -17,6 +17,7 @@ deriving instance ToExpr for Loc
 deriving instance ToExpr for Cl
 deriving instance ToExpr for Site
 deriving instance ToExpr for Cert
+deriving instance ToExpr for Area8
 deriving instance ToExpr for Marks
 
 namespace Cmd
@@ -96,6 +97,56 @@ def callEqs (gs : Array Ident) (u : A64Run.Fn) : CommandElabM (Array Term) := do
     alls := alls.push (← (xs.zip ts).foldrM (fun (x, t) acc => `(fun ($x : $t) => $acc)) refl)
   return alls
 
+def liveCheck (f : Ident) (gs : Array Ident) (u : A64Run.Fn) (acc : Term) : CommandElabM Unit := do
+  let n := f.getId
+  let sub (s : String) : Ident := mkIdent (.str n s)
+  let alls ← callEqs gs u
+  let calls ← if gs.isEmpty then `(A64Run.noCalls) else pure (sub "calls")
+  let part := (List.range gs.size).filter fun j => (u.callees[j]?.map fun c => !c.total).getD false
+  let qs ← (Array.range gs.size).mapM fun j => do
+    let g := gs[j]!.getId
+    if part.contains j then `(A64Stave.toWidth ($(mkIdent (.str g "unit"))).sig.ret ($(mkIdent (.str g "quick")) k)) else `(A64Stave.never)
+  let calls' ← if part.isEmpty then pure calls else do
+    elabCommand (← `(noncomputable def $(sub "callsQuick") (k : Nat) : A64Run.Calls := A64Stave.withQuick $calls [$qs,*]))
+    `($(sub "callsQuick") k)
+  let below ← if part.isEmpty then `(A64Stave.Below.refl _) else do
+    let mut fits ← `(trivial)
+    for i in [0:gs.size] do
+      let j := gs.size - 1 - i
+      let g := gs[j]!.getId
+      let one ← if part.contains j then `(A64Stave.fits_quick (fun _ _ h => $(mkIdent (.str g "quick_ok")) h) (by kernel_exact $(alls[j]!)))
+        else `(A64Stave.fits_never _ _)
+      fits ← `(And.intro $one $fits)
+    `(A64Stave.below_of (C := $calls) (qs := [$qs,*]) $fits)
+  elabCommand (← `(noncomputable def $(sub "quick") (k : Nat) (as : List A64Run.Val) : Option (BitVec ($(sub "unit")).sig.ret.bits) :=
+    A64Stave.quick $(sub "unit") $(sub "progs") $calls' k as))
+  elabCommand (← `(theorem $(sub "quick_ok") {k : Nat} {as : List A64Run.Val} {r : BitVec ($(sub "unit")).sig.ret.bits}
+    (h : $(sub "quick") k as = some r) : as.map A64Run.Val.wd = ($(sub "unit")).sig.args ∧ $(sub "blocks") 0 as A64Run.noMem = some r :=
+    A64Stave.quick_ok (cert := $(sub "cert")) $below $(sub "checked") $acc $(sub "eqs") h))
+  match ← liftTermElabM <| findLive n u with
+  | none => logWarningAt f m!"{n}: no {n}.live, no test input ends within 200 visits"
+  | some (k, as, r) => liftTermElabM do
+    let as ← Lean.PrettyPrinter.delab as
+    let den ← Term.elabTerm (← `($(sub "blocks") 0 $as A64Run.noMem = some (BitVec.ofNat ($(sub "unit")).sig.ret.bits $(quote r)))) none
+    Term.synthesizeSyntheticMVarsNoPostponing
+    let prf ← Term.elabTermEnsuringType (← `(A64Stave.live_of (k := $(quote r)) (o := $(sub "quick") $(quote k) $as)
+      (fun _ h => ($(sub "quick_ok") h).2) (by kernel_rfl))) (← instantiateMVars den)
+    Term.synthesizeSyntheticMVarsNoPostponing
+    A64Run.Check.addThm (.str n "live") (← instantiateMVars den) (← instantiateMVars prf)
+
+def accept (n mod fn : Name) (u : A64Run.Fn) (fl : Bool) (res : Name) : MetaM Unit := do
+  let base := #[toExpr fl, mkConst mod, mkConst fn, mkConst (.str n "unit"), mkConst (.str n "progs"), mkConst (.str n "cert")]
+  let tt := mkConst ``Bool.true
+  let H := mkAppN (mkConst ``SiteAt) base
+  let hs := List.range u.heads.length
+  let nm (h : Nat) : Name := .str n s!"site{h}"
+  for h in hs do
+    A64Run.Check.addThm (nm h) (mkApp H (mkRawNatLit h)) A64Run.Check.yesE
+  A64Run.Check.addThm (.str n "framed") (A64Run.Check.boolE (mkAppN (mkConst ``frameOk) base) tt) A64Run.Check.yesE
+  let whole := if fl then mkAppN (mkConst ``checkK) base else mkAppN (mkConst ``check) (base.extract 1 base.size)
+  A64Run.Check.addThm res (A64Run.Check.boolE whole tt)
+    (mkAppN (mkConst ``accepted_of) (base ++ #[mkConst (.str n "framed"), A64Run.Check.conj H nm hs]))
+
 def floatCheck (f p : Ident) (gs qs : Array Ident) (mod fn : Name) (u : A64Run.Fn) : CommandElabM Unit := do
   let n := f.getId
   let sub (s : String) : Ident := mkIdent (.str n s)
@@ -109,8 +160,11 @@ def floatCheck (f p : Ident) (gs qs : Array Ident) (mod fn : Name) (u : A64Run.F
   let total := !((← getConstInfo (.str n "blocks")).type.isAppOf ``A64Run.Blocks)
   let den ← if total then `(fun as => some ($(sub "blocks") 0 as)) else `(fun as => $(sub "blocks") 0 as A64Run.noMem)
   let m := mkIdent mod
+  liftTermElabM <| accept n mod fn u true (.str n "sites")
+  elabCommand (← `(theorem $(sub "marked") : A64Stave.markOk $(sub "unit") $(sub "progs") ($(sub "cert")).gs.length ($(sub "marks")).callees
+    ($(sub "marks")).loose ($(sub "marks")).heads ($(sub "marks")).wide = true := by kernel_rfl))
   elabCommand (← `(theorem $(sub "accepted") :
-    A64Stave.checkF $m $p $(sub "unit") $(sub "progs") $(sub "cert") $(sub "marks") = true := by kernel_rfl))
+    A64Stave.checkF $m $p $(sub "unit") $(sub "progs") $(sub "cert") $(sub "marks") = true := A64Stave.checkF_of $(sub "sites") $(sub "marked")))
   let alls ← callEqs gs u
   let hg ← if gs.isEmpty then `(A64Stave.calleesF_nil rfl) else do
     let mut parts ← `(trivial)
@@ -131,7 +185,7 @@ def floatCheck (f p : Ident) (gs qs : Array Ident) (mod fn : Name) (u : A64Run.F
     A64Stave.sameF_of (cert := $(sub "cert")) (mk := $(sub "marks")) hf $flt $(sub "checked") $(sub "accepted") $(sub "eqs") $(sub "least") $hg
       ($(sub "meets") h)))
   unless total do
-    logWarningAt f m!"{n}: no {n}.live for a function with floats"
+    liveCheck f gs u (← `(A64Stave.checkF_ir $(sub "accepted")))
   let l := Loose.of u (progsOf u)
   if l.out + l.raw != 0 then
     logWarningAt f m!"{n}: the theorem is silent on inputs that leave the frame or read a byte never written; {l.text}"
@@ -165,7 +219,7 @@ elab_rules : command
     let total := !((← getConstInfo (.str n "blocks")).type.isAppOf ``A64Run.Blocks)
     let den ← if total then `(fun as => some ($(sub "blocks") 0 as)) else `(fun as => $(sub "blocks") 0 as A64Run.noMem)
     let m := mkIdent mod
-    elabCommand (← `(theorem $(sub "accepted") : A64Stave.check $m $p $(sub "unit") $(sub "progs") $(sub "cert") = true := by kernel_rfl))
+    liftTermElabM <| Cmd.accept n mod fn u false (.str n "accepted")
     let alls ← Cmd.callEqs gs u
     let hg ← if gs.isEmpty then `(A64Stave.irCallees_nil rfl) else do
       let mut parts ← `(trivial)
@@ -183,36 +237,6 @@ elab_rules : command
       A64Stave.same_of (cert := $(sub "cert")) $(sub "checked") $(sub "accepted") $(sub "eqs") $(sub "least") $hg ($(sub "meets") h)))
 
     unless total do
-      let part := (List.range gs.size).filter fun j => (u.callees[j]?.map fun c => !c.total).getD false
-      let qs ← (Array.range gs.size).mapM fun j => do
-        let g := gs[j]!.getId
-        if part.contains j then `(A64Stave.toWidth ($(mkIdent (.str g "unit"))).sig.ret ($(mkIdent (.str g "quick")) k)) else `(A64Stave.never)
-      let calls' ← if part.isEmpty then pure calls else do
-        elabCommand (← `(noncomputable def $(sub "callsQuick") (k : Nat) : A64Run.Calls := A64Stave.withQuick $calls [$qs,*]))
-        `($(sub "callsQuick") k)
-      let below ← if part.isEmpty then `(A64Stave.Below.refl _) else do
-        let mut fits ← `(trivial)
-        for i in [0:gs.size] do
-          let j := gs.size - 1 - i
-          let g := gs[j]!.getId
-          let one ← if part.contains j then `(A64Stave.fits_quick (fun _ _ h => $(mkIdent (.str g "quick_ok")) h) (by kernel_exact $(alls[j]!)))
-            else `(A64Stave.fits_never _ _)
-          fits ← `(And.intro $one $fits)
-        `(A64Stave.below_of (C := $calls) (qs := [$qs,*]) $fits)
-      elabCommand (← `(noncomputable def $(sub "quick") (k : Nat) (as : List A64Run.Val) : Option (BitVec ($(sub "unit")).sig.ret.bits) :=
-        A64Stave.quick $(sub "unit") $(sub "progs") $calls' k as))
-      elabCommand (← `(theorem $(sub "quick_ok") {k : Nat} {as : List A64Run.Val} {r : BitVec ($(sub "unit")).sig.ret.bits}
-        (h : $(sub "quick") k as = some r) : as.map A64Run.Val.wd = ($(sub "unit")).sig.args ∧ $(sub "blocks") 0 as A64Run.noMem = some r :=
-        A64Stave.quick_ok (cert := $(sub "cert")) $below $(sub "checked") $(sub "accepted") $(sub "eqs") h))
-      match ← liftTermElabM <| Cmd.findLive n u with
-      | none => logWarningAt f m!"{n}: no {n}.live, no test input ends within 200 visits"
-      | some (k, as, r) => liftTermElabM do
-        let as ← Lean.PrettyPrinter.delab as
-        let den ← Term.elabTerm (← `($(sub "blocks") 0 $as A64Run.noMem = some (BitVec.ofNat ($(sub "unit")).sig.ret.bits $(quote r)))) none
-        Term.synthesizeSyntheticMVarsNoPostponing
-        let prf ← Term.elabTermEnsuringType (← `(A64Stave.live_of (k := $(quote r)) (o := $(sub "quick") $(quote k) $as)
-          (fun _ h => ($(sub "quick_ok") h).2) (by kernel_rfl))) (← instantiateMVars den)
-        Term.synthesizeSyntheticMVarsNoPostponing
-        A64Run.Check.addThm (.str n "live") (← instantiateMVars den) (← instantiateMVars prf)
+      Cmd.liveCheck f gs u (sub "accepted")
 
 end A64Stave

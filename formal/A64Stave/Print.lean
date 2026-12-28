@@ -98,6 +98,7 @@ structure Cx where
   kinds : Kinds
   marks : Marks
   loose : List (List Bool)
+  zs : List (List Nat) := []
 
 def litOf : E → Width → Option Nat
   | .lit n, w => some (n % 2 ^ w.bits)
@@ -122,6 +123,30 @@ def zeros (vs : Vars) : E → Nat
 def rhsZeros (vs : Vars) : Rhs → Nat
   | .val e => zeros vs e
   | .sel _ a b => min (zeros vs a) (zeros vs b)
+
+def zFlow (vs : Vars) : Prog → List (Nat × List Nat)
+  | .bind w r k => zFlow (vs.push ⟨w, rhsZeros vs r⟩ .bits) k
+  | .ite _ a b => zFlow vs a ++ zFlow vs b
+  | .callT w _ _ k => zFlow (vs.push ⟨w, 0⟩ .bits) k
+  | .callP w _ _ k => zFlow (vs.push ⟨w, 0⟩ .bits) k
+  | .load w _ k => zFlow (vs.push ⟨w, 0⟩ .bits) k
+  | .store _ _ _ _ k => zFlow vs k
+  | .jump h as => [(h, as.map fun a => zeros vs a.2)]
+  | .ret _ => []
+
+def zStart (ws : List Width) (zs : List Nat) : Vars :=
+  ws.zipIdx.foldl (fun vs (w, i) => vs.push ⟨w, zs.getD i 0⟩ .bits) ⟨#[], #[], #[]⟩
+
+def zStep (ws : List (List Width)) (ps : List Prog) (zs : List (List Nat)) : List (List Nat) :=
+  let js := (ps.zip (ws.zip zs)).flatMap fun (p, w, z) => zFlow (zStart w z) p
+  zs.zipIdx.map fun (z, h) => js.foldl (fun z (j, l) => if j == h then z.zipWith min l else z) z
+
+def zLoop (ws : List (List Width)) (ps : List Prog) : Nat → List (List Nat) → List (List Nat)
+  | 0, zs => zs.map (·.map fun _ => 0)
+  | n + 1, zs => let ys := zStep ws ps zs; if ys == zs then zs else zLoop ws ps n ys
+
+def headZeros (ws : List (List Width)) (ps : List Prog) : List (List Nat) :=
+  zLoop ws ps (3 * (ws.map List.length).sum + 2) (ws.zipIdx.map fun (l, h) => l.map fun _ => if h == 0 then 0 else 3)
 
 def divU (w : Width) (x y : String) : Option Nat → Out String
   | some 0 => .ok (lit w 0)
@@ -153,6 +178,7 @@ def pBin (w : Width) (x y : String) (d : Option Nat) : Bin → Out String
   | .sar => .ok (asU w s!"({asS w x} >>% {asS w y})")
   | .udiv => divU w x y d
   | .sdiv => divS w x y d
+  | .ror => .error "no Stave form for rotate right"
 
 def pShi (w : Width) (x : String) (k : Nat) (o : ShiftKind) : Out String :=
   if k ≥ w.bits then .error s!"shift of {w.bits} bits by {k}"
@@ -196,6 +222,7 @@ def pE (c : Cx) (vs : Vars) : E → Width → Cls → Out String
   | .mulh false a b, w, q => do turn w .bits q false (conv .x w s!"{← pE c vs a .x .bits}.mul_hi({← pE c vs b .x .bits})")
   | .mulh true a b, w, q => do
     turn w .bits q false (conv .x w s!"({asS .x (← pE c vs a .x .bits)}.mul_hi({asS .x (← pE c vs b .x .bits)}) as% u64)")
+  | .bit _ _, _, _ => .error "no Stave form for bit operation"
 
 def pCmp (w : Width) (x y : String) : Cmp → String
   | .eq => s!"({x} == {y})"
@@ -387,12 +414,12 @@ def pP (c : Cx) (ret : Cls) (ind : String) (t : Nat) (vs : Vars) (p : Prog) (out
     if size != c.size then .error "a store names another frame size"
     pP c ret ind (t + 1) vs k (← pStore c ind t vs w off v out)
 
-def params (ws : List (Width × Cls)) (os : List Bool) : Vars :=
-  ws.zipIdx.foldl (fun vs ((w, q), i) => vs.push ⟨w, 0⟩ q (os.getD i false)) ⟨#[], #[], #[]⟩
+def params (ws : List (Width × Cls)) (os : List Bool) (zs : List Nat := []) : Vars :=
+  ws.zipIdx.foldl (fun vs ((w, q), i) => vs.push ⟨w, zs.getD i 0⟩ q (os.getD i false)) ⟨#[], #[], #[]⟩
 
 def pHead (c : Cx) (ret : Cls) (ind : String) (h : Nat) (ws : List (Width × Cls)) (p : Prog) (out : Array String) : Out (Array String) :=
   let c := { c with pre := s!"h{h}", entry := false }
-  pP c ret ind 0 (params ws (c.marks.heads.getD h [])) p
+  pP c ret ind 0 (params ws (c.marks.heads.getD h []) (c.zs.getD h [])) p
     (ws.zipIdx.foldl (fun o ((w, q), j) => o.push s!"{ind}let h{h}v{j}: {cT w q} = s{h}_{two j};") out)
 
 def pChain (c : Cx) (ret : Cls) (ind : String) : List ((List (Width × Cls) × Prog) × Nat) → Array String → Out (Array String)
@@ -431,7 +458,8 @@ def functionAt (s : Src) (abi : Abi) (kinds : Kinds) (loose : List Bool) : Out S
   if heads.length != s.ps.length then .error "heads and bodies differ in number"
   if heads.head? != some args then .error "the entry does not take the arguments of the function"
   if size % 4 != 0 || size > 256 then .error s!"frame of {size} bytes"
-  let c : Cx := ⟨"", s.u.sig.ret, names, s.u.callees, heads, true, size, kinds, marksOf s.u.callees kinds s.ps loose, s.loose⟩
+  let c : Cx := ⟨"", s.u.sig.ret, names, s.u.callees, heads, true, size, kinds, marksOf s.u.callees kinds s.ps loose, s.loose,
+    headZeros (s.u.heads.map (·.params)) s.ps⟩
   let some (entry, loops) := (match (heads.zip s.ps).zipIdx with | [] => none | e :: l => some (e, l)) | .error "no entry"
   let ps := ", ".intercalate (args.zipIdx.map fun ((w, q), i) => s!"v{i}: {cT w q}")
   let out := #[s!"{abi.head} {name}({ps}) -> {cT s.u.sig.ret ret} " ++ "{"]

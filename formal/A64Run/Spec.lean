@@ -34,6 +34,8 @@ def next1 (s : State) : Option State :=
   match step s with
   | .next t => some t
   | .ask (.pac (.bti _)) t => some (advance t)
+  | .ask (.pac .paciasp) t => some (advance t)
+  | .ask (.pac .autiasp) t => some (advance t)
   | .unmodeled w t => execX w t
   | _ => none
 
@@ -54,11 +56,24 @@ def keyReg (s : State) (k : Nat) : BitVec 64 := if k < 64 then gpr s k else low6
 def dwordAt (m : Mem) (a : BitVec 64) : Option (BitVec 64) :=
   State.readU64 { State.empty with mem := m } a
 
+inductive LoMem where
+  | ldr (mw : MemWidth) (signed : Bool) (w : Width)
+  | str (mw : MemWidth) (w : Width)
+  | fldr
+  | fstr
+  deriving DecidableEq, Repr
+
 inductive Slot where
   | word (w : BitVec 32)
   | call (k : Nat)
   | page (rd : Reg) (k : Nat)
   | loadD (rt rn : Reg) (k : Nat)
+  | loadQ (rt rn : Reg) (k : Nat)
+  | tail (k : Nat)
+  | addLo (rd rn : Reg) (k : Nat)
+  | adrAt (rd : Reg) (k : Nat)
+  | memLo (op : LoMem) (rt rn : Reg) (k : Nat)
+  | litAt (op : LoMem) (rt : Reg) (k : Nat)
   deriving DecidableEq, Repr
 
 def pcOf (base : BitVec 64) (i : Nat) : BitVec 64 :=
@@ -74,6 +89,72 @@ def SlotAt (img : Mem) (callee data : Nat → BitVec 64) (a : BitVec 64) : Slot 
       pageOf a + (imm.signExtend 64 <<< 12) = pageOf (data k)
   | .loadD rt rn k => ∃ w imm, wordAt img a = some w ∧ decode w = none ∧
       decodeDM w = some (.ldr rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< 3 = data k &&& 0xfff#64
+  | .loadQ rt rn k => ∃ w, ∃ off : BitVec 64, wordAt img a = some w ∧ decode w = none ∧ decodeDM w = none ∧
+      decodeV w = some (.ldq rt rn off) ∧ off = data k &&& 0xfff#64 ∧ data (k + 1) = data k + 8#64
+  | .tail k => ∃ w imm, wordAt img a = some w ∧ decode w = some (.b imm) ∧
+      a + (imm.signExtend 64 <<< 2) = callee k
+  | .addLo rd rn k => ∃ w, ∃ imm : BitVec 12, wordAt img a = some w ∧
+      decode w = some (.addSubImm .add .x rd rn imm false) ∧ imm.setWidth 64 = data k &&& 0xfff#64
+  | .adrAt rd k => ∃ w imm, wordAt img a = some w ∧ decode w = some (.adr rd imm) ∧
+      a + imm.signExtend 64 = data k
+  | .memLo op rt rn k =>
+    match op with
+    | .ldr mw false wd => wd = mw.toWidth ∧ ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.ldr mw rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< mw.scale = data k &&& 0xfff#64
+    | .ldr mw true wd => ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.ldrs mw wd rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< mw.scale = data k &&& 0xfff#64
+    | .str mw wd => wd = mw.toWidth ∧ ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.str mw rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< mw.scale = data k &&& 0xfff#64
+    | .fldr => ∃ w imm, wordAt img a = some w ∧ decode w = none ∧
+        decodeDM w = some (.ldr rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< 3 = data k &&& 0xfff#64
+    | .fstr => ∃ w imm, wordAt img a = some w ∧ decode w = none ∧
+        decodeDM w = some (.str rt (.unsignedOff rn imm)) ∧ imm.setWidth 64 <<< 3 = data k &&& 0xfff#64
+  | .litAt op rt k =>
+    match op with
+    | .ldr .w false .w => ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.ldrLit .w rt imm) ∧ a + (imm.signExtend 64 <<< 2) = data k
+    | .ldr .x false .x => ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.ldrLit .x rt imm) ∧ a + (imm.signExtend 64 <<< 2) = data k
+    | .ldr .w true .x => ∃ w imm, wordAt img a = some w ∧
+        decode w = some (.ldrswLit rt imm) ∧ a + (imm.signExtend 64 <<< 2) = data k
+    | _ => False
+
+def BlobAt (img : Mem) (bs : List (BitVec 8)) (base : BitVec 64) : Prop :=
+  base.toNat + bs.length ≤ 2 ^ 64 ∧ ∀ j b, bs[j]? = some b → img (base + BitVec.ofNat 64 j) = some b
+
+def readBlobU16 (bs : List (BitVec 8)) (off : Nat) : Option (BitVec 16) := do
+  let b0 ← bs[off]?
+  let b1 ← bs[off + 1]?
+  pure ((b1.setWidth 16 <<< 8) ||| b0.setWidth 16)
+
+def readBlobU32 (bs : List (BitVec 8)) (off : Nat) : Option (BitVec 32) := do
+  let b0 ← bs[off]?
+  let b1 ← bs[off + 1]?
+  let b2 ← bs[off + 2]?
+  let b3 ← bs[off + 3]?
+  pure ((b3.setWidth 32 <<< 24) ||| (b2.setWidth 32 <<< 16) ||| (b1.setWidth 32 <<< 8) ||| b0.setWidth 32)
+
+def readBlobU64 (bs : List (BitVec 8)) (off : Nat) : Option (BitVec 64) := do
+  let lo ← readBlobU32 bs off
+  let hi ← readBlobU32 bs (off + 4)
+  pure ((hi.setWidth 64 <<< 32) ||| lo.setWidth 64)
+
+def readBlobRaw (bs : List (BitVec 8)) (mw : MemWidth) (signed : Bool) (w : Width) (off : Nat) : Option (BitVec 64) :=
+  match signed, mw with
+  | false, .b => bs[off]?.map (·.setWidth 64)
+  | false, .h => (readBlobU16 bs off).map (·.setWidth 64)
+  | false, .w => (readBlobU32 bs off).map (·.setWidth 64)
+  | false, .x => readBlobU64 bs off
+  | true, .b => bs[off]?.map fun v => State.maskWidth w (v.signExtend 64)
+  | true, .h => (readBlobU16 bs off).map fun v => State.maskWidth w (v.signExtend 64)
+  | true, .w => (readBlobU32 bs off).map fun v => State.maskWidth w (v.signExtend 64)
+  | true, .x => readBlobU64 bs off
+
+def readBlob (bs : List (BitVec 8)) (mw : MemWidth) (signed : Bool) (w : Width) (off : Nat) : Option (BitVec w.bits) :=
+  (readBlobRaw bs mw signed w off).map fun v =>
+    match w with
+    | .w => v.setWidth 32
+    | .x => v
 
 def Placed (img : Mem) (base : BitVec 64) (code : List Slot) (callee : Nat → BitVec 64)
     (data : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
@@ -84,6 +165,63 @@ def Holds (img : Mem) (vals : List (BitVec 64)) (data : Nat → BitVec 64) : Pro
 
 theorem holds_nil {img : Mem} {data : Nat → BitVec 64} : Holds img [] data :=
   fun _ _ h => by cases h
+
+def roBase : Nat := 2 ^ 32
+
+def roKind : MemWidth → Bool → Width → Nat
+  | .b, false, _ => 0
+  | .h, false, _ => 1
+  | .w, false, _ => 2
+  | .x, false, _ => 3
+  | .b, true, .w => 4
+  | .b, true, .x => 5
+  | .h, true, .w => 6
+  | .h, true, .x => 7
+  | .w, true, .x => 8
+  | .w, true, .w => 2
+  | .x, true, .x => 3
+  | .x, true, .w => 2
+
+def roDecodeKind : Nat → Option (MemWidth × Bool × Width)
+  | 0 => some (.b, false, .w)
+  | 1 => some (.h, false, .w)
+  | 2 => some (.w, false, .w)
+  | 3 => some (.x, false, .x)
+  | 4 => some (.b, true, .w)
+  | 5 => some (.b, true, .x)
+  | 6 => some (.h, true, .w)
+  | 7 => some (.h, true, .x)
+  | 8 => some (.w, true, .x)
+  | _ => none
+
+def roId (b : Nat) (mw : MemWidth) (signed : Bool) (w : Width) : Nat :=
+  roBase + b * 16 + roKind mw signed w
+
+def lookupRMap : List (Nat × Nat × Nat) → Nat → Option (Nat × Nat)
+  | [], _ => none
+  | (k, b, off) :: t, q => if k = q then some (b, off) else lookupRMap t q
+
+def RMapOk (blobs : List (List (BitVec 8))) (img : Mem) (rbase : Nat → BitVec 64)
+    (rmap : List (Nat × Nat × Nat)) (data : Nat → BitVec 64) : Prop :=
+  (∀ b bs, blobs[b]? = some bs → BlobAt img bs (rbase b)) ∧
+  (∀ k b off, (k, b, off) ∈ rmap → data k = rbase b + BitVec.ofNat 64 off)
+
+theorem rmapOk_nil {img : Mem} {rbase data : Nat → BitVec 64} : RMapOk [] img rbase [] data :=
+  ⟨fun _ _ h => (by cases h), fun _ _ _ h => (by cases h)⟩
+
+theorem lookupRMap_mem {rmap : List (Nat × Nat × Nat)} {k b off : Nat} (h : lookupRMap rmap k = some (b, off)) :
+    (k, b, off) ∈ rmap := by
+  induction rmap with
+  | nil => cases h
+  | cons p t ih =>
+    obtain ⟨k', b', off'⟩ := p
+    unfold lookupRMap at h
+    split at h
+    · rename_i heq
+      cases h
+      rw [heq]
+      exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (ih h)
 
 def bottom (sp : BitVec 64) (depth : Nat) : BitVec 64 :=
   sp - BitVec.ofNat 64 depth

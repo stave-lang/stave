@@ -12,3 +12,7 @@ import A64Stave.Test.Sign
 import A64Stave.Test.RefineCorpus
 import A64Stave.Test.RefineOwn
 import A64Stave.Test.Data
+import A64Stave.Test.Regs
+import A64Stave.Test.Cells
+import A64Stave.Test.Heads
+import A64Stave.Test.HeadsEmpty

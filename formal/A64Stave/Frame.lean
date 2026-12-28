@@ -249,11 +249,12 @@ theorem pick_ok (hi : i.den V = .int (n : Int)) : ∀ {Z : Cells} {k : Nat} {t :
     · have : n = k := by simp only [List.length_cons, List.length_nil] at h2; omega
       subst this
       rw [Nat.sub_self]
-      exact ⟨t, h, rfl⟩
+      obtain ⟨u, rfl, rfl⟩ := Option.map_eq_some_iff.1 h
+      exact ⟨u, rfl, foldC_ok hD u⟩
     · rename_i z' Z' 
       simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
       obtain ⟨u, rfl, r, h3, rfl⟩ := h
-      have hs := sel_ok hD (isIdx_ok hD hi k) (a := u) (b := r) rfl rfl
+      have hs := sel_ok hD (isIdx_ok hD hi k) (a := foldC D u) (b := r) (foldC_ok hD u) rfl
       by_cases hk : k = n
       · subst hk
         rw [Nat.sub_self]
@@ -279,7 +280,7 @@ theorem set1_ok {x : T} (hi : i.den V = .int (n : Int)) : ∀ {Z : Cells} {k q :
       rw [hq] at h
       cases Nat.eq_of_beq_eq_true hq
       obtain ⟨u, rfl, rfl⟩ := Option.map_eq_some_iff.1 h
-      refine ⟨u, rfl, (sel_ok hD (isIdx_ok hD hi k) rfl rfl).trans ?_⟩
+      refine ⟨u, rfl, (sel_ok hD (isIdx_ok hD hi k) rfl (foldC_ok hD u)).trans ?_⟩
       rw [Nat.add_zero]
       by_cases hk : k = n <;> simp [hk]
     | false =>
@@ -300,7 +301,7 @@ theorem set2_ok {x y : T} (hi : i.den V = .int (n : Int)) (hj : j.den V = .int (
       rw [hq] at h
       cases Nat.eq_of_beq_eq_true hq
       obtain ⟨u, rfl, rfl⟩ := Option.map_eq_some_iff.1 h
-      refine ⟨u, rfl, (sel_ok hD (isIdx_ok hD hi k) rfl (sel_ok hD (isIdx_ok hD hj k) rfl rfl)).trans ?_⟩
+      refine ⟨u, rfl, (sel_ok hD (isIdx_ok hD hi k) rfl (sel_ok hD (isIdx_ok hD hj k) rfl (foldC_ok hD u))).trans ?_⟩
       rw [Nat.add_zero]
       by_cases hk : k = n <;> by_cases hk' : k = n + 1 <;> simp [hk, hk']
     | false =>
@@ -377,7 +378,8 @@ theorem ldT_ok (hS : MEnvOk V ρ S) (hs : size ≤ 2 ^ 32) {m : Mem} (hm : MemOk
     obtain ⟨n, h1, h2 | ⟨i, h2, _⟩⟩ := spot_ok hD hS hs hsp <;> cases h2
     cases w with
     | w =>
-      refine fromCell h ?_
+      obtain ⟨u, h3, rfl⟩ := Option.map_eq_some_iff.1 h
+      refine (foldC_ok hD u).trans (fromCell h3 ?_)
       rw [← is_ad h1]
       exact hv
     | x =>
@@ -385,7 +387,7 @@ theorem ldT_ok (hS : MEnvOk V ρ S) (hs : size ≤ 2 ^ 32) {m : Mem} (hm : MemOk
       obtain ⟨a, h3, b, h4, rfl⟩ := h
       have hb := at_lt h4
       obtain ⟨x, y, h5, h6, rfl⟩ := ld_x hv h1 (by omega)
-      exact pair_ok hD (fromCell h3 h5) (fromCell h4 h6)
+      exact pair_ok hD ((foldC_ok hD a).trans (fromCell h3 h5)) ((foldC_ok hD b).trans (fromCell h4 h6))
   · rename_i i hsp
     obtain ⟨n, h1, h2 | ⟨i, h2, hi⟩⟩ := spot_ok hD hS hs hsp <;> cases h2
     have hlt : (off.ev ρ .x).toNat < 2 ^ 64 := (off.ev ρ .x).isLt

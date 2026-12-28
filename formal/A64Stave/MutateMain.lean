@@ -78,7 +78,7 @@ def mModule (M : Module) (f : FnId) : List (String × Nat × Block × Module) :=
 
 def eBin : Bin → Bin
   | .add => .sub | .sub => .add | .mul => .add | .and => .or | .or => .xor | .xor => .or
-  | .udiv => .sdiv | .sdiv => .udiv | .shl => .shr | .shr => .sar | .sar => .shr
+  | .udiv => .sdiv | .sdiv => .udiv | .shl => .shr | .shr => .sar | .sar => .shr | .ror => .shr
 
 def eCmp : Cmp → Cmp
   | .eq => .ne | .ne => .eq | .ult => .ule | .ule => .ult | .slt => .ult | .sle => .slt
@@ -98,6 +98,7 @@ def mE : E → List (String × E)
   | .low a => ("operator", a) :: (mE a).map fun (n, a) => (n, .low a)
   | .sx a => ("operator", .low a) :: (mE a).map fun (n, a) => (n, .sx a)
   | .mulh s a b => ("sign", .mulh (!s) a b) :: ((mE a).map fun (n, a) => (n, .mulh s a b)) ++ (mE b).map fun (n, b) => (n, .mulh s a b)
+  | .bit op a => (mE a).map fun (n, a) => (n, .bit op a)
 
 def mC : Cnd → List (String × Cnd)
   | .tt => [("condition", .ff)]
@@ -206,7 +207,7 @@ def main (a : List String) : IO UInt32 := do
         fns := fns + 1
         let test (M : Ir.Module) (ps : List A64Run.Prog) : Except Why Unit := do
           let _ ← runK true M f u ps c
-          if markOk u ps gs.length k.callees k.loose k.heads then .ok () else .error (.nan "")
+          if markOk u ps gs.length k.callees k.loose k.heads k.wide then .ok () else .error (.nan "")
         for (t, bi, b, M') in mModule M f do
           let r := test M' ps
           ir := ir.add t r

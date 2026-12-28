@@ -47,24 +47,25 @@ def Stop.text : Stop → String
   | .float pc w =>
     if (decodeFp w).isSome then s!"float word {hexW w} {place pc}: no rule for this form or precision, or it reads a register or flags without a known value here"
     else s!"word {hexW w} {place pc} is {kindOf w}"
-  | .vector pc w => s!"word {hexW w} {place pc} stores a vector register: only a constant into the function's own stack frame is lifted"
+  | .vector pc w => s!"word {hexW w} {place pc} works on a vector register: only constants are lifted, and stores of them into the function's own stack frame"
   | .badHead pc h => s!"the values at the jump {place pc} do not fit block {h}"
   | .badCall pc => s!"call {place pc}: an argument without a known value, or a callee that does not fit the frame"
   | .badData pc => s!"load of a constant {place pc}: its address does not come from one adrp of the same constant on every way to this place"
+  | .badRo pc => s!"read-only data access {place pc}: out of bounds, unsupported form, or bad pointer"
   | .outside pc => s!"the code runs past its end {place pc}"
   | .fuel => "too many blocks"
 
 def Stop.pc : Stop → Nat
   | .unmodeled pc _ | .unsupported pc _ | .unknownValue pc _ | .badFlags pc | .badFrame pc | .badReturn pc _ | .badTarget pc _
-  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .badCall pc | .badData pc | .outside pc => pc
+  | .vector pc _ | .dmem pc _ | .float pc _ | .badHead pc _ | .badCall pc | .badData pc | .badRo pc | .outside pc => pc
   | .fuel => 0
 
 def oddText (t : String) : String :=
   match t.splitOn ":" with
   | ["!tail", n] => s!"a jump to {n}: a tail call, or a part that the compiler put elsewhere"
   | ["!data", n] => s!"the address of {n}: data outside the function"
-  | ["!table", n] => s!"the address of {n} is computed (add): a table, a string or an array; only single 8-byte constants that go into a d register are read"
-  | ["!wide", n] => s!"{n} is not one 8-byte constant that lies on a multiple of 8 inside its section and is loaded into a d register: no other data outside the function is read"
+  | ["!table", n] => s!"the address of {n} is computed (add): a table, a string or an array; only single constants of 8 or 16 bytes that go into a d or q register are read"
+  | ["!wide", n] => s!"{n} is not one constant of 8 or 16 bytes that lies on a multiple of its size inside its section and is loaded into a d or q register: no other data outside the function is read"
   | ["!write", n] => s!"{n} is in a writable section: its bytes can change"
   | ["!moved", n] => s!"the bytes of {n} hold an address that the linker fills in"
   | ["!other", n] => s!"{n} is defined in another file, or can be replaced by one"

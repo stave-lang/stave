@@ -1,4 +1,5 @@
 import A64Safe.Go
+import A64Safe.Quest
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -22,13 +23,106 @@ structure Cfg where
   ps : List (List Width)
   invs : List Inv
   cs : List (Option (List Width × Width))
+  cut : Nat := 0
+  cells : List (List (Nat × Width)) := []
+  room : List (Nat × Nat × Nat) := []
   deriving DecidableEq, Repr
+
+def fork : Nat → Q → Q
+  | _, .ret e => .ret e
+  | 0, .bind w r k => .bind w r k
+  | c + 1, .bind w (.val e) k => .bind w (.val e) (fork (c + 1) k)
+  | c + 1, .bind w (.sel g a b) k => let k := fork c k; .ite g (.bind w (.val a) k) (.bind w (.val b) k)
+  | c, .ite g t f => .ite g (fork c t) (fork c f)
+  | _, .jump h as => .jump h as
+  | c, .callT w g as k => .callT w g as (fork c k)
+  | c, .callP pc w g as k => .callP pc w g as (fork c k)
+  | c, .load pc w s o k => .load pc w s o (fork c k)
+  | c, .store pc w s o v k => .store pc w s o v (fork c k)
+  | c, .note pc t k => .note pc t (fork c k)
+
+theorem fork_run {rw : Width} {sk : Nat → Bool} {C : Calls} {F : Nat → List Val → Mem → Out rw} (q : Q) :
+    ∀ (c n : Nat) (ρ : Env) (m : Mem), (fork c q).run sk C F n ρ m = q.run sk C F n ρ m := by
+  induction q with
+  | ret e => intro c n ρ m; cases c <;> rfl
+  | bind w r k ih =>
+    intro c n ρ m
+    cases c with
+    | zero => rfl
+    | succ c =>
+      cases r with
+      | val e => exact ih _ _ _ _
+      | sel g a b =>
+        simp only [fork, Q.run, Rhs.ev, ih]
+        cases g.ev ρ <;> rfl
+  | ite g t f iht ihf => intro c n ρ m; cases c <;> simp only [fork, Q.run, iht, ihf]
+  | jump h as => intro c n ρ m; cases c <;> rfl
+  | callT w g as k ih => intro c n ρ m; cases c <;> simp only [fork, Q.run, ih]
+  | callP pc w g as k ih => intro c n ρ m; cases c <;> simp only [fork, Q.run, ih]
+  | load pc w s o k ih => intro c n ρ m; cases c <;> simp only [fork, Q.run, ih]
+  | store pc w s o v k ih => intro c n ρ m; cases c <;> simp only [fork, Q.run, ih]
+  | note pc t k ih => intro c n ρ m; cases c <;> simp only [fork, Q.run, ih]
+
+def split (c : Cfg) (q : Q) : Q := if c.cut = 0 then q else fork c.cut q
+
+theorem split_run {rw : Width} {sk : Nat → Bool} {C : Calls} {F : Nat → List Val → Mem → Out rw} (c : Cfg) (q : Q) (n : Nat) (ρ : Env) (m : Mem) :
+    (split c q).run sk C F n ρ m = q.run sk C F n ρ m := by
+  unfold split
+  split
+  · rfl
+  · exact fork_run q _ _ _ _
 
 def seat : List Width → List Rng → Nat → List (Nat × AV)
   | [], _, _ => []
   | w :: ws, bs, i => (i, ⟨w, .atom i, bs.headD (full w)⟩) :: seat ws bs.tail (i + 1)
 
-def open_ (ws : List Width) (I : Inv) : Abs := ⟨seat ws I.bs 0, I.fs, I.z, [], I.up, []⟩
+def grains : List Fact → List (Nat × Nat × Nat)
+  | [] => []
+  | f :: fs => match f.l with
+    | ⟨0, [(i, m)]⟩ =>
+      let e := Nat.log2 m
+      if f.hi = 0 ∧ m = 2 ^ e ∧ e ≤ f.w.bits then (i, 0, (2 ^ (64 - (f.w.bits - e)) - 1) <<< (f.w.bits - e)) :: grains fs else grains fs
+    | _ => grains fs
+
+theorem nat_mod (w : Width) (x : BitVec 64) : nat w x = x.toNat % 2 ^ w.bits := by
+  cases w with
+  | w => exact BitVec.toNat_setWidth _ _
+  | x => exact (Nat.mod_eq_of_lt x.isLt).symm
+
+theorem grain_on {σ : Sub} {w : Width} {i e : Nat} (he : e ≤ w.bits) (h : nat w ((⟨0, [(i, 2 ^ e)]⟩ : Lin).val σ) = 0) :
+    Bits (0, (2 ^ (64 - (w.bits - e)) - 1) <<< (w.bits - e)) (σ i).toNat := by
+  have h1 : (⟨0, [(i, 2 ^ e)]⟩ : Lin).val σ = BitVec.ofNat 64 (2 ^ e) * σ i := by simp [Lin.val, vals]
+  have h2 : nat w (σ i) = (σ i).toNat % 2 ^ w.bits := nat_mod _ _
+  have h3 : 2 ^ w.bits = 2 ^ e * 2 ^ (w.bits - e) := by rw [← Nat.pow_add]; congr 1; omega
+  rw [h1, nat_mul, nat_ofNat, h2, ← Nat.mul_mod, h3, Nat.mul_mod_mul_left] at h
+  have h4 : (σ i).toNat % 2 ^ (w.bits - e) = 0 := by
+    rcases Nat.mul_eq_zero.1 h with h | h
+    · exact absurd h (Nat.ne_of_gt (Nat.two_pow_pos e))
+    · exact h
+  have h5 := low_bits (t := w.bits - e) (σ i).isLt
+  rwa [h4, Nat.zero_or] at h5
+
+theorem grains_on {σ : Sub} : ∀ {fs : List Fact}, (∀ f ∈ fs, f.on σ) → ∀ p ∈ grains fs, Bits p.2 (σ p.1).toNat
+  | [], _, p, hp => by cases hp
+  | f :: fs, h, p, hp => by
+    have ih := grains_on (fs := fs) fun g hg => h g (List.mem_cons_of_mem _ hg)
+    obtain ⟨w, l, lo, hi⟩ := f
+    unfold grains at hp
+    dsimp only at hp
+    split at hp
+    · split at hp
+      · rename_i i m hc
+        rcases List.mem_cons.1 hp with rfl | hp
+        · have h1 := (h _ List.mem_cons_self).2
+          obtain ⟨c1, c2, c3⟩ := hc
+          dsimp only at h1 c1
+          rw [c1, c2] at h1
+          exact grain_on c3 (Nat.le_zero.1 h1)
+        · exact ih p hp
+      · exact ih p hp
+    · exact ih p hp
+
+def open_ (ws : List Width) (I : Inv) : Abs := ⟨seat ws I.bs 0, I.fs, I.z, [], I.up, [], [], grains I.fs⟩
 
 def InvOk (ws : List Width) (I : Inv) (as : List Val) (m : Mem) : Prop :=
   as.map Val.wd = ws ∧ ∀ ρ', Agree as.length ρ' (envOf as) → (open_ ws I).on ρ' m
@@ -103,20 +197,121 @@ theorem at_off (a : BitVec 64) (i : Nat) : a + BitVec.ofNat 64 i = BitVec.ofNat 
   rw [BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
   exact Nat.add_mod_mod _ _ _
 
+def boundsOk (M : List Nat) (A : Abs) : List Arg → List Rng → Bool
+  | [], _ => true
+  | a :: as, bs =>
+    let b := bs.headD (full a.w)
+    let r := match a.e.l with
+      | some L => meet a.e.r (bnd M A a.w L)
+      | none => a.e.r
+    (decide (b.1 ≤ r.1) && decide (r.2 ≤ b.2)) && boundsOk M A as bs.tail
+
+theorem bounds_in {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) : ∀ (as : List (Width × E)) (rs : List Rng),
+    boundsOk M A (as.map (argOf M A)) rs = true → inside (argVals ρ as) rs = true
+  | [], _, _ => by unfold argVals inside; rfl
+  | _ :: _, [], _ => by unfold argVals inside; rfl
+  | (w, e) :: as, b :: bs, hb => by
+    simp only [List.map_cons, boundsOk, argOf, Bool.and_eq_true, decide_eq_true_eq] at hb
+    obtain ⟨⟨h1, h2⟩, h3⟩ := hb
+    have h5 := ae_on M h e w
+    have h6 : Rng.has (match (ae M A e w).l with
+        | some L => meet (ae M A e w).r (bnd M A w L)
+        | none => (ae M A e w).r) (e.ev ρ w).toNat := by
+      split
+      · rename_i L hL
+        refine meet_has h5.2 ?_
+        have h7 := bnd_has (M := M) (w := w) h L
+        rwa [← lin_nat h5 L hL] at h7
+      · exact h5.2
+    have h4 : (Val.mk w (e.ev ρ w)).at64.toNat = (e.ev ρ w).toNat := by rw [mk_at64, zx_toNat]
+    have ih := bounds_in h as bs h3
+    show ((decide (b.1 ≤ (Val.mk w (e.ev ρ w)).at64.toNat) && decide ((Val.mk w (e.ev ρ w)).at64.toNat ≤ b.2)) && inside (argVals ρ as) bs) = true
+    rw [ih, h4, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq]
+    exact ⟨Nat.le_trans h1 h6.1, Nat.le_trans h6.2 h2⟩
+
+def factOk (M : List Nat) (A : Abs) (av : List Arg) (f : Fact) : Bool :=
+  match f.l.sub? f.w av with
+  | none => false
+  | some L => let r := bnd M A f.w L; decide (f.lo ≤ r.1) && decide (r.2 ≤ f.hi)
+
+def lowOk (A : Abs) (as : List (Width × E)) (f : Fact) : Bool :=
+  match f.l with
+  | ⟨0, [(i, m)]⟩ =>
+    let e := Nat.log2 m
+    match as[i]? with
+    | some (w, a) => decide (f.lo = 0 ∧ m = 2 ^ e ∧ e ≤ f.w.bits ∧ (kb A 5 a w).1 % 2 ^ (f.w.bits - e) = 0 ∧ (kb A 5 a w).2 % 2 ^ (f.w.bits - e) = 0)
+    | none => false
+  | _ => false
+
+theorem lowOk_ok {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (as : List (Width × E)) (f : Fact) (e : lowOk A as f = true) :
+    f.on fun i => (envOf (argVals ρ as) i).at64 := by
+  obtain ⟨w, l, lo, hi⟩ := f
+  unfold lowOk at e
+  dsimp only at e
+  split at e
+  · rename_i i k
+    split at e
+    · rename_i v a hi'
+      rw [decide_eq_true_eq] at e
+      obtain ⟨e1, e2, e3, e4, e5⟩ := e
+      have h1 : (envOf (argVals ρ as) i).at64 = zx v (a.ev ρ v) := by
+        have : (argVals ρ as)[i]? = some (Val.mk v (a.ev ρ v)) := by unfold argVals; rw [List.getElem?_map, hi']; rfl
+        rw [envOf, List.getD_eq_getElem?_getD, this, Option.getD_some, mk_at64]
+      have h2 := mod_of_bits (kb_on h 5 a v) (e4.trans e5.symm)
+      rw [e4] at h2
+      have h3 : (envOf (argVals ρ as) i).at64.toNat % 2 ^ (w.bits - Nat.log2 k) = 0 := by rw [h1, zx_toNat]; exact h2
+      have h4 : nat w ((⟨0, [(i, k)]⟩ : Lin).val fun i => (envOf (argVals ρ as) i).at64) = 0 := by
+        have h5 : (⟨0, [(i, k)]⟩ : Lin).val (fun i => (envOf (argVals ρ as) i).at64) = BitVec.ofNat 64 k * (envOf (argVals ρ as) i).at64 := by simp [Lin.val, vals]
+        have h6 : 2 ^ w.bits = 2 ^ Nat.log2 k * 2 ^ (w.bits - Nat.log2 k) := by rw [← Nat.pow_add]; congr 1; omega
+        have h7 : nat w (envOf (argVals ρ as) i).at64 = (envOf (argVals ρ as) i).at64.toNat % 2 ^ w.bits := nat_mod _ _
+        rw [h5, nat_mul, nat_ofNat, h7, ← Nat.mul_mod, e2, h6, Nat.mul_mod_mul_left]
+        have h8 : 2 ^ Nat.log2 (2 ^ Nat.log2 k) = 2 ^ Nat.log2 k := by rw [Nat.log2_two_pow]
+        first
+          | rw [h3, Nat.mul_zero]
+          | (rw [h8] ; rw [h3, Nat.mul_zero])
+      show lo ≤ nat w _ ∧ nat w _ ≤ hi
+      rw [h4]
+      exact ⟨Nat.le_of_eq e1, Nat.zero_le _⟩
+    · cases e
+  · cases e
+
 def noteOk (M : List Nat) (A : Abs) : Note → Bool
-  | .div w b => decide (1 ≤ (ae M A b w).r.1)
+  | .div w b => decide (1 ≤ (ar M A b w fun r => decide (1 ≤ r.1)).1)
   | .sdiv w a b => decide ((ae M A b w).r.2 < 2 ^ w.bits - 1) || decide ((ae M A a w).r.2 < 2 ^ (w.bits - 1)) ||
       decide (2 ^ (w.bits - 1) < (ae M A a w).r.1)
-  | .shift w b => decide ((ae M A b w).r.2 < w.bits)
-  | .cross o lo hi => let r := (ae M A o .x).r; decide (lo ≤ r.1) && decide (r.2 < hi)
-  | .near o lo hi => let r := (ae M A o .x).r; decide (lo ≤ r.1) && decide (r.2 < hi)
+  | .shift w b => decide ((ar M A b w fun r => decide (r.2 < w.bits)).2 < w.bits)
+  | .cross o lo hi => let r := ar M A o .x fun r => decide (lo ≤ r.1) && decide (r.2 < hi); decide (lo ≤ r.1) && decide (r.2 < hi)
+  | .near o lo hi => let r := ar M A o .x fun r => decide (lo ≤ r.1) && decide (r.2 < hi); decide (lo ≤ r.1) && decide (r.2 < hi)
   | .wrap _ _ _ _ => true
+  | .args as rs => boundsOk M A (as.map (argOf M A)) rs.rs && rs.fs.all fun f => lowOk A as f || factOk M A (as.map (argOf M A)) f
+
+theorem held_ok {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (as : List (Width × E)) (fs : List Fact)
+    (e : (fs.all fun f => lowOk A as f || factOk M A (as.map (argOf M A)) f) = true) : held (argVals ρ as) fs = true := by
+  unfold held
+  rw [List.all_eq_true] at e ⊢
+  intro f hf
+  have h3 := e f hf
+  rw [Bool.or_eq_true] at h3
+  rcases h3 with h3 | h3
+  · have h4 := lowOk_ok h as f h3
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact h4
+  unfold factOk at h3
+  split at h3
+  · cases h3
+  · rename_i L hL
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h3
+    have h4 := bnd_has (M := M) (w := f.w) h L
+    have h5 : Agree as.length (envOf (argVals ρ as)) (envOf (argVals ρ as)) := Agree.refl _ _
+    rw [← sub_ok h h5 hL] at h4
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨Nat.le_trans h3.1 h4.1, Nat.le_trans h4.2 h3.2⟩
 
 theorem noteOk_ok {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (c : Note) (e : noteOk M A c = true) : c.ok ρ = true := by
   cases c with
   | div w b =>
-    have := (ae_on M h b w).2.1
-    simp only [noteOk, decide_eq_true_eq] at e
+    have := (ar_has (M := M) h b w fun r => decide (1 ≤ r.1)).1
+    rw [noteOk, decide_eq_true_eq] at e
     simp only [Note.ok, bne_iff_ne]
     omega
   | sdiv w a b =>
@@ -127,31 +322,24 @@ theorem noteOk_ok {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) 
     have h3 := h1.1; have h4 := h1.2
     omega
   | shift w b =>
-    have := (ae_on M h b w).2.2
-    simp only [noteOk, decide_eq_true_eq] at e
+    have := (ar_has (M := M) h b w fun r => decide (r.2 < w.bits)).2
+    rw [noteOk, decide_eq_true_eq] at e
     simp only [Note.ok, decide_eq_true_eq]
     omega
   | cross o lo hi | near o lo hi =>
-    have := (ae_on M h o .x).2
-    simp only [noteOk, Bool.and_eq_true, decide_eq_true_eq] at e
+    have := ar_has (M := M) h o .x fun r => decide (lo ≤ r.1) && decide (r.2 < hi)
+    unfold noteOk at e
+    dsimp only at e
+    rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at e
     simp only [Note.ok, Bool.and_eq_true, decide_eq_true_eq]
     have h3 := this.1; have h4 := this.2
     omega
   | wrap o w a b => rfl
-
-def boundsOk (M : List Nat) (A : Abs) : List Arg → List Rng → Bool
-  | [], _ => true
-  | a :: as, bs =>
-    let b := bs.headD (full a.w)
-    let r := match a.e.l with
-      | some L => meet a.e.r (bnd M A a.w L)
-      | none => a.e.r
-    (decide (b.1 ≤ r.1) && decide (r.2 ≤ b.2)) && boundsOk M A as bs.tail
-
-def factOk (M : List Nat) (A : Abs) (av : List Arg) (f : Fact) : Bool :=
-  match f.l.sub? f.w av with
-  | none => false
-  | some L => let r := bnd M A f.w L; decide (f.lo ≤ r.1) && decide (r.2 ≤ f.hi)
+  | args as rs =>
+    rw [noteOk, Bool.and_eq_true] at e
+    show meets (argVals ρ as) rs = true
+    rw [meets, bounds_in h as rs.rs e.1, held_ok h as rs.fs e.2]
+    rfl
 
 def upOk (M : List Nat) (A : Abs) (av : List Arg) (p : Nat × Lin) : Bool :=
   match p.2.sub? .x av with
@@ -211,6 +399,93 @@ def Abs.write (M : List Nat) (A : Abs) (w : Width) (size : Nat) (o : E) : Abs :=
 
 def has (c : Cfg) (y : Why) (pc : Nat) : Bool := c.sk.contains (code y pc)
 
+def landing (M : List Nat) (A : Abs) (o : E) (w : Width) (size : Nat) : Rng := ar M A o .x fun r => decide (r.2 + widthBytes w ≤ size)
+
+def fixedArgs (M : List Nat) (A : Abs) : List (Width × E) → Option (List Val)
+  | [] => some []
+  | (w, e) :: as =>
+    let r := (ae M A e w).r
+    if r.1 = r.2 then (fixedArgs M A as).map (Val.mk w (BitVec.ofNat w.bits r.1) :: ·) else none
+
+def FloatsOk (C : Calls) : Prop := ∀ w j as, C.t w (j + fbase) as = fopT w (j + fbase) as
+
+def callE (M : List Nat) (A : Abs) (w : Width) (g : Nat) (as : List (Width × E)) : AE :=
+  if fbase ≤ g then
+    if w = .w ∧ g = fbase + 2 then
+      match fixedArgs M A as with
+      | some vs => let v := (fopT w g vs).toNat; ⟨some (.num v), (v, v)⟩
+      | none => ⟨none, (0, 3)⟩
+    else match fixedArgs M A as with
+      | some vs => let v := (fopT w g vs).toNat; ⟨some (.num v), (v, v)⟩
+      | none => ⟨none, full w⟩
+  else ⟨none, full w⟩
+
+theorem fixedArgs_eq {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) : ∀ (as : List (Width × E)) (vs : List Val), fixedArgs M A as = some vs → argVals ρ as = vs
+  | [], vs, e => by cases e; rfl
+  | (w, e) :: as, vs, h1 => by
+    unfold fixedArgs at h1
+    dsimp only at h1
+    split at h1
+    · rename_i hr
+      cases h2 : fixedArgs M A as with
+      | none => rw [h2] at h1; cases h1
+      | some us =>
+        rw [h2] at h1
+        cases h1
+        have h3 := (ae_on M h e w).2
+        have h4 : e.ev ρ w = BitVec.ofNat w.bits (ae M A e w).r.1 := by
+          apply BitVec.eq_of_toNat_eq
+          have h5 := h3.1
+          have h6 := h3.2
+          have h7 : (e.ev ρ w).toNat = (ae M A e w).r.1 := by omega
+          rw [BitVec.toNat_ofNat, ← h7, Nat.mod_eq_of_lt (e.ev ρ w).isLt]
+        show Val.mk w (e.ev ρ w) :: argVals ρ as = _
+        rw [fixedArgs_eq h as us h2, h4]
+    · cases h1
+
+theorem cmpCode_le (f : Arm64.Nzcv) : (cmpCode f).toNat ≤ 3 := by
+  unfold cmpCode
+  split
+  · decide
+  · split
+    · decide
+    · split <;> decide
+
+theorem num_on {ρ : Env} {w : Width} (v : BitVec w.bits) : AE.on ρ w ⟨some (.num v.toNat), (v.toNat, v.toNat)⟩ v := by
+  refine ⟨fun L hL => ?_, Nat.le_refl _, Nat.le_refl _⟩
+  cases hL
+  rw [Lin.val_num, of64_lit, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+theorem callE_on {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} {C : Calls} (h : A.on ρ m) (hC : FloatsOk C) (w : Width) (g : Nat) (as : List (Width × E)) (ρ' : Env) :
+    (callE M A w g as).on ρ' w (C.t w g (argVals ρ as)) := by
+  unfold callE
+  split
+  · rename_i hg
+    have h1 : C.t w g (argVals ρ as) = fopT w g (argVals ρ as) := by
+      have := hC w (g - fbase) (argVals ρ as)
+      rwa [Nat.sub_add_cancel hg] at this
+    rw [h1]
+    split
+    · rename_i hw
+      obtain ⟨rfl, rfl⟩ := hw
+      split
+      · rename_i vs hv
+        rw [fixedArgs_eq h as vs hv]
+        exact num_on _
+      · exact ⟨fun L e => (by cases e), Nat.zero_le _, cmpCode_le _⟩
+    · split
+      · rename_i vs hv
+        rw [fixedArgs_eq h as vs hv]
+        exact num_on _
+      · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+  · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+
+theorem Good.float {M : List Nat} {A : Abs} {ρ : Env} {n : Nat} {m : Mem} {C : Calls} (h : Good n A ρ m) (hC : FloatsOk C) (w : Width) (g : Nat) (as : List (Width × E)) :
+    Good (n + 1) (A.push n w (callE M A w g as)) (ρ.set n (Val.mk w (C.t w g (argVals ρ as)))) m := by
+  intro ρ' hρ
+  obtain ⟨h1, h2⟩ := Agree.set hρ
+  exact push_on (h ρ' h1) (callE_on h.here hC w g as ρ') h2
+
 def go (c : Cfg) (src : Rank) : Abs → Nat → Q → Bool
   | _, _, .ret _ => true
   | A, n, .bind w r k => rbelow n r && go c src (A.bind c.M n w r) (n + 1) k
@@ -218,16 +493,16 @@ def go (c : Cfg) (src : Rank) : Abs → Nat → Q → Bool
     ((match assume c.M A g true with | some A => go c src A n t | none => true) &&
       (match assume c.M A g false with | some A => go c src A n f | none => true))
   | A, n, .jump h as => jumpOk c src A n h as
-  | A, n, .callT w _ _ k => go c src (A.push n w ⟨none, full w⟩) (n + 1) k
+  | A, n, .callT w g as k => go c src (A.push n w (callE c.M A w g as)) (n + 1) k
   | A, n, .callP pc w g as k => (has c .callee pc || decide (c.cs[g]? = some (some (as.map Prod.fst, w)))) &&
     go c src (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .load pc w size o k =>
-    let r := (ae c.M A o .x).r
+    let r := landing c.M A o w size
     ((decide (r.2 + widthBytes w ≤ size) || has c .wild pc) &&
       (has c .raw pc || decide (size < r.1 + widthBytes w) || (decide (size < 2 ^ 20) && filled c.M A (r.1, min r.2 (size - widthBytes w)) (widthBytes w)))) &&
       go c src (A.push n w ⟨none, full w⟩) (n + 1) k
   | A, n, .store pc w size o _ k =>
-    (decide ((ae c.M A o .x).r.2 + widthBytes w ≤ size) || has c .wild pc) && ebelow n o && go c src (A.write c.M w size o) n k
+    (decide ((landing c.M A o w size).2 + widthBytes w ≤ size) || has c .wild pc) && ebelow n o && go c src (A.write c.M w size o) n k
   | A, n, .note pc t k => (noteOk c.M A t || has c t.why pc) && go c src A n k
 
 def Fin {rw : Width} (sk : Nat → Bool) (x : Out rw) : Prop :=
@@ -334,14 +609,14 @@ theorem write_on {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (
   dsimp only
   split
   · rename_i hc
-    refine ⟨h.vs, h.fs, fun j hj => ?_, h.ds, hup, h.lt⟩
+    refine ⟨h.vs, h.fs, fun j hj => ?_, h.ds, hup, h.lt, h.le, h.bit⟩
     have hj : (A.z ||| mask _ _).testBit j = true := hj
     rw [Nat.testBit_or, Bool.or_eq_true] at hj
     rcases hj with hj | hj
     · exact keep j (h.z j hj)
     · obtain ⟨h2, h3⟩ := mask_out hj
       exact wr_in _ _ _ (by omega) (by omega) h10
-  · exact ⟨h.vs, h.fs, fun j hj => keep j (h.z j hj), h.ds, hup, h.lt⟩
+  · exact ⟨h.vs, h.fs, fun j hj => keep j (h.z j hj), h.ds, hup, h.lt, h.le, h.bit⟩
 
 theorem filled_ok {M : List Nat} {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) {r : Rng} {n j : Nat} (e : filled M A r n = true)
     (h1 : r.1 ≤ j) (h2 : j < r.2 + n) (h3 : r.1 ≤ r.2) : (m (BitVec.ofNat 64 j)).isSome = true := by
@@ -363,15 +638,9 @@ theorem jump_next {A : Abs} {n h : Nat} {as : List (Width × E)} {ρ : Env} {m :
     have hlen : (argVals ρ as).length = as.length := by simp [argVals]
     refine ⟨ws, I, h1, h2, ⟨by rw [argVals_wd]; exact e1, fun ρ' hρ => ?_⟩, fun ht => ?_⟩
     · rw [hlen] at hρ
-      refine ⟨fun q hq => ?_, fun f hf => ?_, fun j hj => ?_, fun q hq => (by cases hq), fun q hq j j1 j2 => ?_, fun q hq => (by cases hq)⟩
-      · rw [open_, ← e1] at hq
-        refine seat_on hA as I.bs 0 e3 (fun j p hj => ?_) q hq
-        obtain ⟨p', h3, _, h4⟩ := arg_at (M := c.M) (A := A) hρ (j := j) (a := argOf c.M A p) (by rw [List.getElem?_map, hj]; rfl)
-        rw [hj] at h3
-        cases h3
-        rw [Nat.zero_add]
-        exact h4
-      · have h3 := e4 f hf
+      have hfs : ∀ f ∈ I.fs, f.on (sig ρ') := by
+        intro f hf
+        have h3 := e4 f hf
         unfold factOk at h3
         split at h3
         · cases h3
@@ -380,6 +649,14 @@ theorem jump_next {A : Abs} {n h : Nat} {as : List (Width × E)} {ρ : Env} {m :
           have h4 := bnd_has (M := c.M) (w := f.w) hA L
           rw [← sub_ok hA hρ hL] at h4
           exact ⟨Nat.le_trans h3.1 h4.1, Nat.le_trans h4.2 h3.2⟩
+      refine ⟨fun q hq => ?_, hfs, fun j hj => ?_, fun q hq => (by cases hq), fun q hq j j1 j2 => ?_, fun q hq => (by cases hq), fun q hq => (by cases hq), grains_on hfs⟩
+      · rw [open_, ← e1] at hq
+        refine seat_on hA as I.bs 0 e3 (fun j p hj => ?_) q hq
+        obtain ⟨p', h3, _, h4⟩ := arg_at (M := c.M) (A := A) hρ (j := j) (a := argOf c.M A p) (by rw [List.getElem?_map, hj]; rfl)
+        rw [hj] at h3
+        cases h3
+        rw [Nat.zero_add]
+        exact h4
       · refine sure_on (M := c.M) hA j ?_
         have hj : I.z.testBit j = true := hj
         rw [← e5, Nat.testBit_and, Bool.and_eq_true] at hj
@@ -394,7 +671,7 @@ theorem jump_next {A : Abs} {n h : Nat} {as : List (Width × E)} {ρ : Env} {m :
   · cases e
 
 def CallsOk (c : Cfg) (C : Calls) : Prop :=
-  ∀ g ws w, c.cs[g]? = some (some (ws, w)) → ∀ as, as.map Val.wd = ws → ∃ v, C.p w g as = some v
+  FloatsOk C ∧ ∀ g ws w, c.cs[g]? = some (some (ws, w)) → ∀ as, as.map Val.wd = ws → ∃ v, C.p w g as = some v
 
 theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) (ρ : Env) (m : Mem), go c src A n q = true → Good n A ρ m →
     (∀ ρ', Agree n ρ' ρ → rk ρ' src = R) →
@@ -429,7 +706,7 @@ theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) 
     exact .inr ⟨h, _, m, jump_next hg (hr ρ (Agree.refl _ _)) e, fun _ => rfl⟩
   | callT w g as k ih =>
     intro A n ρ m e hg hr
-    exact ih _ _ _ _ e (hg.any w _) (step hr)
+    exact ih _ _ _ _ e (hg.float hC.1 w g as) (step hr)
   | callP pc w g as k ih =>
     intro A n ρ m e hg hr
     simp only [go, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at e
@@ -439,19 +716,19 @@ theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) 
     | none =>
       rcases e.1 with e1 | e1
       · exact .inl ⟨_, .inr ⟨_, _, rfl, e1, by decide⟩, fun _ => rfl⟩
-      · obtain ⟨v, h⟩ := hC g _ _ e1 (argVals ρ as) (argVals_wd _ _)
+      · obtain ⟨v, h⟩ := hC.2 g _ _ e1 (argVals ρ as) (argVals_wd _ _)
         rw [hv] at h; cases h
   | load pc w size o k ih =>
     intro A n ρ m e hg hr
     simp only [go, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at e
     simp only [Q.run]
-    have h1 := (ae_on c.M hg.here o .x).2
+    have h1 : Rng.has (landing c.M A o w size) (o.ev ρ .x).toNat := ar_has hg.here o .x _
     cases hv : ldW m (o.ev ρ .x) w with
     | some v => exact ih _ _ _ _ e.2 (hg.any w v) (step hr)
     | none =>
       obtain ⟨⟨e1, e2⟩, _⟩ := e
-      have h4 : (ae c.M A o .x).r.1 ≤ @BitVec.toNat 64 (o.ev ρ .x) := h1.1
-      have h5 : @BitVec.toNat 64 (o.ev ρ .x) ≤ (ae c.M A o .x).r.2 := h1.2
+      have h4 : (landing c.M A o w size).1 ≤ @BitVec.toNat 64 (o.ev ρ .x) := h1.1
+      have h5 : @BitVec.toNat 64 (o.ev ρ .x) ≤ (landing c.M A o w size).2 := h1.2
       refine .inl ⟨_, .inr ⟨_, _, rfl, ?_, by unfold missed; split <;> decide⟩, fun _ => rfl⟩
       unfold missed
       split
@@ -464,9 +741,9 @@ theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) 
           obtain ⟨v, h⟩ := ldW_some (m := m) (o := o.ev ρ .x) (w := w) fun i hi => by
             refine Eq.mpr (congrArg (fun x => (m x).isSome = true) (at_off (o.ev ρ .x) i)) ?_
             refine filled_ok hg.here e2.2 ?_ ?_ ?_
-            · show (ae c.M A o .x).r.1 ≤ _; omega
+            · show (landing c.M A o w size).1 ≤ _; omega
             · show _ < min _ _ + _; omega
-            · show (ae c.M A o .x).r.1 ≤ min _ _; omega
+            · show (landing c.M A o w size).1 ≤ min _ _; omega
           rw [hv] at h; cases h
       · rename_i h2
         have h2 : ¬ @BitVec.toNat 64 (o.ev ρ .x) + widthBytes w ≤ size := h2
@@ -480,7 +757,7 @@ theorem go_ok {rw : Width} (hC : CallsOk c C) (q : Q) : ∀ (A : Abs) (n : Nat) 
     cases hv : stW size m (o.ev ρ .x) w (v.ev ρ w) with
     | none =>
       rcases e.1.1 with e1 | e1
-      · have h1 := (ae_on c.M hg.here o .x).2.2
+      · have h1 : (o.ev ρ .x).toNat ≤ (landing c.M A o w size).2 := (ar_has hg.here o .x _).2
         obtain ⟨m', h⟩ := stW_some (size := size) (m := m) (o := o.ev ρ .x) (v.ev ρ w) (Nat.le_trans (Nat.add_le_add_right h1 _) e1)
         rw [hv] at h; cases h
       · exact .inl ⟨_, .inr ⟨_, _, rfl, e1, by decide⟩, fun _ => rfl⟩
@@ -507,16 +784,16 @@ def headOk (c : Cfg) (h : Nat) (q : Q) : Bool :=
   | some ws, some I => rankBelow ws.length I.rank && go c I.rank (open_ ws I) ws.length q
   | _, _ => false
 
-def free (ws : List Width) (bs : List Rng) : Bool :=
+def free (ws : List Width) (bs : List Rng) (pre : List Rng := []) : Bool :=
   match ws, bs with
   | [], _ => true
-  | w :: ws, b :: bs => decide (b.1 = 0) && decide (2 ^ w.bits - 1 ≤ b.2) && free ws bs
-  | _ :: ws, [] => free ws []
+  | w :: ws, b :: bs => let p := pre.headD (full w); decide (b.1 ≤ p.1) && decide (min p.2 (2 ^ w.bits - 1) ≤ b.2) && free ws bs pre.tail
+  | _ :: ws, [] => free ws [] pre.tail
 
-def passes (c : Cfg) (qs : List Q) : Bool :=
-  decide (0 < c.ps.length) && (List.range c.ps.length).all (fun h => headOk c h (body qs h)) &&
+def passes (c : Cfg) (qs : List Q) (pre : Ask := {}) : Bool :=
+  decide (0 < c.ps.length) && (List.range c.ps.length).all (fun h => headOk c h (split c (body qs h))) &&
   match c.ps[0]?, c.invs[0]? with
-  | some ws, some I => free ws I.bs && decide (I.fs = []) && decide (I.z = 0 ∧ I.up = [])
+  | some ws, some I => free ws I.bs pre.rs && I.fs.all (fun f => pre.fs.contains f && rankBelow ws.length [(f.w, f.l)]) && decide (I.z = 0 ∧ I.up = [])
   | _, _ => false
 
 theorem rk_agree {n : Nat} {ρ ρ' : Env} (h : Agree n ρ' ρ) : ∀ (r : Rank), rankBelow n r = true → rk ρ' r = rk ρ r
@@ -536,9 +813,9 @@ theorem rk_agree {n : Nat} {ρ ρ' : Env} (h : Agree n ρ' ρ) : ∀ (r : Rank),
     rw [ih]
     simp only [Lin.val, hl L.l hb.1]
 
-variable {rw : Width} {qs : List Q}
+variable {rw : Width} {qs : List Q} {pre : Ask}
 
-theorem head_ok (hC : CallsOk c C) (hp : passes c qs = true) {h : Nat} {ws : List Width} {I : Inv} {as : List Val} {m : Mem}
+theorem head_ok (hC : CallsOk c C) (hp : passes c qs pre = true) {h : Nat} {ws : List Width} {I : Inv} {as : List Val} {m : Mem}
     (h1 : c.ps[h]? = some ws) (h2 : c.invs[h]? = some I) (h3 : InvOk ws I as m) :
     (∃ x, Fin c.sk.contains x ∧ ∀ F, (body qs h).run (rw := rw) c.sk.contains C F as.length (envOf as) m = x) ∨
       ∃ h' as' m', Next c (rk (envOf as) I.rank) h' as' m' ∧
@@ -554,11 +831,15 @@ theorem head_ok (hC : CallsOk c C) (hp : passes c qs = true) {h : Nat} {ws : Lis
   simp only [Bool.and_eq_true] at h4
   have h5 : as.length = ws.length := by rw [← h3.1, List.length_map]
   rw [← h5] at h4
-  exact go_ok hC _ _ _ _ _ h4.2 h3.2 fun ρ' hρ => rk_agree hρ _ h4.1
+  have h6 := go_ok (rw := rw) hC _ _ _ _ _ h4.2 h3.2 fun ρ' hρ => rk_agree hρ _ h4.1
+  simp only [split_run] at h6
+  exact h6
 
-theorem first_ok (hp : passes c qs = true) {as : List Val} (hw : some (as.map Val.wd) = c.ps[0]?) :
+theorem first_ok (hp : passes c qs pre = true) {as : List Val} (hw : some (as.map Val.wd) = c.ps[0]?) (hi : meets as pre = true) :
     ∃ ws I, c.ps[0]? = some ws ∧ c.invs[0]? = some I ∧ InvOk ws I as noMem := by
   simp only [passes, Bool.and_eq_true] at hp
+  simp only [meets, Bool.and_eq_true] at hi
+  obtain ⟨hi, hf⟩ := hi
   have h1 := hp.2
   split at h1
   · rename_i ws I e1 e2
@@ -566,14 +847,26 @@ theorem first_ok (hp : passes c qs = true) {as : List Val} (hw : some (as.map Va
     obtain ⟨⟨h1, h2⟩, h3⟩ := h1
     rw [e1] at hw
     cases hw
-    refine ⟨_, I, e1, e2, rfl, fun ρ' hρ => ⟨?_, ?_, ?_, fun q hq => (by cases hq), fun q hq => ?_, fun q hq => (by cases hq)⟩⟩
-    · have key : ∀ (l : List Val) (bs : List Rng) (i : Nat), free (l.map Val.wd) bs = true → (∀ j v, l[j]? = some v → ρ' (i + j) = v) →
+    refine ⟨_, I, e1, e2, rfl, fun ρ' hρ => ?_⟩
+    have hfs : ∀ f ∈ I.fs, f.on (sig ρ') := by
+      intro f hm
+      have h4 := List.all_eq_true.1 h2 f hm
+      rw [Bool.and_eq_true] at h4
+      have h5 := List.all_eq_true.1 hf f (List.contains_iff_mem.1 h4.1)
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h5
+      have h6 := rk_agree hρ _ (by rw [List.length_map] at h4; exact h4.2)
+      simp only [rk, List.map_cons, List.map_nil, List.cons.injEq, and_true] at h6
+      show _ ≤ nat f.w _ ∧ nat f.w _ ≤ _
+      rw [h6]
+      exact h5
+    refine ⟨?_, hfs, ?_, fun q hq => (by cases hq), fun q hq => ?_, fun q hq => (by cases hq), fun q hq => (by cases hq), grains_on hfs⟩
+    · have key : ∀ (l : List Val) (bs pre : List Rng) (i : Nat), free (l.map Val.wd) bs pre = true → inside l pre = true → (∀ j v, l[j]? = some v → ρ' (i + j) = v) →
           ∀ q ∈ seat (l.map Val.wd) bs i, q.2.on ρ' q.1 := by
         intro l
         induction l with
-        | nil => intro bs i _ _ q hq; cases hq
+        | nil => intro bs pre i _ _ _ q hq; cases hq
         | cons v t ih =>
-          intro bs i hf hs q hq
+          intro bs pre i hf hin hs q hq
           have h4 : ρ' i = v := by have := hs 0 v rfl; rwa [Nat.add_zero] at this
           have h5 : sig ρ' i = zx v.wd (of64 v.wd (sig ρ' i)) ∧ (sig ρ' i).toNat < 2 ^ v.wd.bits := by
             unfold sig
@@ -583,7 +876,19 @@ theorem first_ok (hp : passes c qs = true) {as : List Val} (hw : some (as.map Va
                 show (v.setWidth 64).toNat < 2 ^ 32
                 rw [BitVec.toNat_setWidth]; have := v.isLt; omega⟩
             | x v => exact ⟨rfl, v.isLt⟩
-          have rest : free (t.map Val.wd) bs.tail = true := by
+          have hin' : inside t pre.tail = true := by
+            cases pre with
+            | nil => unfold inside; cases t <;> rfl
+            | cons p ps => simp only [inside, Bool.and_eq_true] at hin; exact hin.2
+          have hat : (pre.headD (full v.wd)).1 ≤ (sig ρ' i).toNat ∧ (sig ρ' i).toNat ≤ (pre.headD (full v.wd)).2 := by
+            cases pre with
+            | nil => exact full_lt h5.2
+            | cons p ps =>
+              simp only [inside, Bool.and_eq_true, decide_eq_true_eq] at hin
+              have e : sig ρ' i = v.at64 := by unfold sig; rw [h4]
+              rw [e]
+              exact hin.1
+          have rest : free (t.map Val.wd) bs.tail pre.tail = true := by
             cases bs with
             | nil => exact hf
             | cons b bs => simp only [List.map_cons, free, Bool.and_eq_true] at hf; exact hf.2
@@ -597,19 +902,16 @@ theorem first_ok (hp : passes c qs = true) {as : List Val} (hw : some (as.map Va
               | cons b bs =>
                 simp only [List.map_cons, free, Bool.and_eq_true, decide_eq_true_eq] at hf
                 exact ⟨by show b.1 ≤ _; omega, by show _ ≤ b.2; omega⟩
-          · refine ih _ (i + 1) rest (fun j u hj => ?_) q hq
+          · refine ih _ _ (i + 1) rest hin' (fun j u hj => ?_) q hq
             have := hs (j + 1) u hj
             rwa [show i + (j + 1) = i + 1 + j by omega] at this
-      refine key as I.bs 0 h1 fun j v hj => ?_
+      refine key as I.bs pre.rs 0 h1 hi fun j v hj => ?_
       have hj' : j < as.length := by
         rcases Nat.lt_or_ge j as.length with h | h
         · exact h
         · rw [List.getElem?_eq_none h] at hj; cases hj
       rw [Nat.zero_add, hρ j hj']
       simp only [envOf, List.getD_eq_getElem?_getD, hj, Option.getD_some]
-    · intro f hf
-      have : f ∈ I.fs := hf
-      rw [h2] at this; cases this
     · intro j hj
       have : I.z.testBit j = true := hj
       rw [h3.1, Nat.zero_testBit] at this; cases this
@@ -617,7 +919,7 @@ theorem first_ok (hp : passes c qs = true) {as : List Val} (hw : some (as.map Va
       rw [h3.2] at hq; cases hq
   · cases h1
 
-theorem never (hC : CallsOk c C) (hp : passes c qs = true) (k : Nat) : ∀ {h : Nat} {ws : List Width} {I : Inv} {as : List Val} {m : Mem},
+theorem never (hC : CallsOk c C) (hp : passes c qs pre = true) (k : Nat) : ∀ {h : Nat} {ws : List Width} {I : Inv} {as : List Val} {m : Mem},
     c.ps[h]? = some ws → c.invs[h]? = some I → InvOk ws I as m →
     iterQ (rw := rw) c.sk.contains qs C k h as m = .error .fuel ∨ Fin c.sk.contains (iterQ (rw := rw) c.sk.contains qs C k h as m) := by
   induction k with
@@ -632,7 +934,7 @@ theorem never (hC : CallsOk c C) (hp : passes c qs = true) (k : Nat) : ∀ {h : 
       rw [h7]
       exact ih h4 h5 h6
 
-theorem ends (hC : CallsOk c C) (hp : passes c qs = true) (ht : c.term = true) (N : Nat) :
+theorem ends (hC : CallsOk c C) (hp : passes c qs pre = true) (ht : c.term = true) (N : Nat) :
     ∀ {h : Nat} {ws : List Width} {I : Inv} {as : List Val} {m : Mem}, enc (rk (envOf as) I.rank) = N →
       c.ps[h]? = some ws → c.invs[h]? = some I → InvOk ws I as m →
       ∃ k, Fin c.sk.contains (iterQ (rw := rw) c.sk.contains qs C k h as m) := by

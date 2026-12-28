@@ -4,8 +4,32 @@ import argparse, json, os, re, signal, struct, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIND = {'u8': 'w', 'u16': 'w', 'u32': 'w', 'u64': 'x', 'i8': 'w', 'i16': 'w', 'i32': 'w', 'i64': 'x', 'f64': 'd'}
 
-ADRP, ADD_LO12, LDST64_LO12 = (275, 276), 277, 286
-DATA = (*ADRP, ADD_LO12, 278, 284, 285, LDST64_LO12, 299)
+ADRP, ADD_LO12, LDST64_LO12, LDST128_LO12 = (275, 276), 277, 286, 299
+LD_PREL_LO19, ADR_PREL_LO21 = 273, 274
+GOT_PAGE, GOT_LO12 = 311, 312
+JUMP26 = 282
+LOADS = {(LDST64_LO12, 0xfd400000): 8, (LDST128_LO12, 0x3dc00000): 16}
+DATA = (*ADRP, ADD_LO12, LD_PREL_LO19, ADR_PREL_LO21, 278, 284, 285, LDST64_LO12, LDST128_LO12, GOT_PAGE, GOT_LO12)
+RELOC_SCALE = {278: 0, 284: 1, 285: 2, LDST64_LO12: 3, LDST128_LO12: 4}
+MEM_INFO = {
+    0x39000000: ('sb', 0, 1, False, True),
+    0x39400000: ('b', 0, 1, True, True),
+    0x39800000: ('sbx', 0, 1, True, True),
+    0x39c00000: ('sbw', 0, 1, True, True),
+    0x79000000: ('sh', 1, 2, False, True),
+    0x79400000: ('h', 1, 2, True, True),
+    0x79800000: ('shx', 1, 2, True, True),
+    0x79c00000: ('shw', 1, 2, True, True),
+    0xb9000000: ('sw', 2, 4, False, True),
+    0xb9400000: ('w', 2, 4, True, True),
+    0xb9800000: ('swx', 2, 4, True, True),
+    0xf9000000: ('sd', 3, 8, False, True),
+    0xf9400000: ('x', 3, 8, True, True),
+    0xfd000000: ('sf', 3, 8, False, False),
+    0xfd400000: ('d', 3, 8, True, False),
+}
+LIT_INFO = {0x18000000: ('w', 4), 0x58000000: ('x', 8), 0x98000000: ('swx', 4)}
+MAX_BLOB = 16384
 LOCAL, GLOBAL = 0, 1
 
 
@@ -21,10 +45,12 @@ class Obj:
         shentsize, shnum, _ = struct.unpack_from('<HHH', b, 58)
         self.sec = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i * shentsize) for i in range(shnum)]
         self.syms, self.binds, self.relocs = [], [], {}
+        self.got, self.dyn_relocs, self.plt, self.plt_info = {}, set(), {}, {}
+        has_symtab = any(t[1] == 2 for t in self.sec)
         for s in self.sec:
-            if s[1] == 2 or (s[1] == 11 and not any(t[1] == 2 for t in self.sec)):
+            if s[1] == 2 or (s[1] == 11 and not has_symtab):
                 strtab = self.sec[s[6]]
-                for o in range(s[4], s[4] + s[5], 24):
+                for o in range(s[4], s[4] + s[5], s[9] or 24):
                     name, info, _, shndx, value, size = struct.unpack_from('<IBBHQQ', b, o)
                     e = b.index(b'\0', strtab[4] + name)
                     self.syms.append((b[strtab[4] + name:e].decode(), info & 15, shndx, value, size))
@@ -34,15 +60,76 @@ class Obj:
                 if s[1] == 9 and self.sec[s[7]][2] & 2:
                     raise SystemExit(f'{path}: relocations without addends (SHT_REL) are not read')
                 if s[1] == 4:
-                    for o in range(s[4], s[4] + s[5], 24):
+                    for o in range(s[4], s[4] + s[5], s[9] or 24):
                         off, info, add = struct.unpack_from('<QQq', b, o)
                         self.relocs.setdefault(s[7], {})[off] = (info & 0xffffffff, info >> 32, add)
+        else:
+            for s in self.sec:
+                if s[1] == 4:
+                    sym_sec = self.sec[s[6]] if 0 < s[6] < len(self.sec) else None
+                    str_sec = self.sec[sym_sec[6]] if sym_sec and 0 < sym_sec[6] < len(self.sec) else None
+                    for o in range(s[4], s[4] + s[5], s[9] or 24):
+                        if o + 24 > len(b):
+                            break
+                        off, info, _ = struct.unpack_from('<QQq', b, o)
+                        rkind, rsym = info & 0xffffffff, info >> 32
+                        self.dyn_relocs.add(off)
+                        if rkind in (1025, 1026) and sym_sec and str_sec and rsym > 0:
+                            so = sym_sec[4] + rsym * (sym_sec[9] or 24)
+                            if so + 24 <= len(b):
+                                sname_off, = struct.unpack_from('<I', b, so)
+                                st = str_sec[4] + sname_off
+                                if st < len(b):
+                                    clean = b[st:b.index(b'\0', st)].decode(errors='replace').split('@', 1)[0]
+                                    if clean:
+                                        self.got[off] = clean
+            for idx, s in enumerate(self.sec):
+                if s[1] == 1 and (s[2] & 4) and self.section(idx) in ('.plt', '.plt.sec', '.plt.got'):
+                    base, size, off = s[3], s[5], s[4]
+                    pos = 0
+                    while pos + 8 <= size:
+                        w0, = struct.unpack_from('<I', b, off + pos)
+                        entry_va = base + pos
+                        adrp_pos = pos
+                        if w0 == 0xd503245f and pos + 12 <= size:
+                            adrp_pos = pos + 4
+                            w0, = struct.unpack_from('<I', b, off + adrp_pos)
+                        if adrp_pos + 8 <= size and (w0 & 0x9f00001f) == 0x90000010:
+                            w1, = struct.unpack_from('<I', b, off + adrp_pos + 4)
+                            if (w1 & 0xffc003ff) == 0xf9400211:
+                                adrp_va = base + adrp_pos
+                                page = (adrp_va & ~0xfff) + (sext((((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3), 21) << 12)
+                                got_off = ((w1 >> 10) & 0xfff) << 3
+                                sym = self.got.get(page + got_off)
+                                if sym:
+                                    stub_len = adrp_pos - pos + 16
+                                    if adrp_pos + 12 <= size:
+                                        w2, = struct.unpack_from('<I', b, off + adrp_pos + 8)
+                                        if w2 == 0xd61f0220:
+                                            stub_len = adrp_pos - pos + 12
+                                        elif adrp_pos + 20 <= size and adrp_pos != pos and (w2 & 0xffc003ff) == 0x91000210:
+                                            stub_len = adrp_pos - pos + 20
+                                    self.plt[entry_va] = sym
+                                    self.plt[adrp_va] = sym
+                                    self.plt_info[entry_va] = (sym, entry_va, stub_len)
+                                    self.plt_info[adrp_va] = (sym, entry_va, stub_len)
+                                    pos = adrp_pos + 8
+                                    continue
+                        pos += 4
         self.funcs, self.twice = {}, set()
         for n, t, x, v, z in self.syms:
             if t == 2 and x != 0:
                 if self.funcs.setdefault(n, (x, v, z)) != (x, v, z):
                     self.twice.add(n)
         self.at = {(x, v): n for n, (x, v, z) in self.funcs.items()}
+        self.at_va = {v: n for n, (x, v, z) in self.funcs.items()} if self.kind != 1 else {}
+        self.sec_syms = {}
+        for n, t, x, v, z in self.syms:
+            if 0 < x < 0xff00 and t != 3:
+                self.sec_syms.setdefault(x, []).append((v, z, t, n))
+        for x in self.sec_syms:
+            self.sec_syms[x].sort()
+        self.sec_names = {i: self.section(i) for i in range(len(self.sec))}
 
     def section(self, shndx):
         names = self.sec[struct.unpack_from('<H', self.b, 62)[0]][4]
@@ -54,13 +141,51 @@ class Obj:
         off = s[4] + value - (s[3] if self.kind != 1 else 0)
         return self.b[off:off + size]
 
+    def sec_by_va(self, va):
+        for idx, s in enumerate(self.sec):
+            if s[1] in (1, 8) and (s[2] & 2) and s[3] <= va < s[3] + s[5]:
+                return idx
+        return None
+
+    def has_reloc_in(self, section, start, end):
+        if self.kind == 1:
+            return any(start - 8 < off < end for off in self.relocs.get(section, {}))
+        return any(start - 8 < off < end for off in self.dyn_relocs)
+
+    def slice_bounds(self, section, at):
+        s = self.sec[section]
+        sec_start = s[3] if self.kind != 1 else 0
+        sec_end = sec_start + s[5]
+        entries = self.sec_syms.get(section, ())
+        best = None
+        nxt = sec_end
+        for v, z, t, _ in entries:
+            if z > 0 and v <= at < v + z:
+                key = (0 if t == 1 else 1, z)
+                if best is None or key < best[0]:
+                    best = (key, max(sec_start, v), min(sec_end, v + z))
+            if v > at and v < nxt:
+                nxt = v
+        if best is not None:
+            return best[1], best[2]
+        return at, min(sec_end, nxt, at + MAX_BLOB)
+
+    def is_writable_sec(self, section):
+        s = self.sec[section]
+        name = self.sec_names[section]
+        return bool((s[2] & 1) or s[1] == 8 or name.startswith('.data.rel.ro') or name in ('.got', '.got.plt'))
+
 
 def sext(v, bits):
     return v - (1 << bits) if v >> (bits - 1) & 1 else v
 
 
+def clean_name(name):
+    return re.sub(r'\s|:', '_', name)
+
+
 def odd(kind, name):
-    name = re.sub(r'\s|:', '_', name)
+    name = clean_name(name)
     if kind in (279, 280, 282):
         return f'!tail:{name}'
     if 257 <= kind <= 278 or kind in (284, 285, 286, 299) or 309 <= kind <= 313:
@@ -68,79 +193,523 @@ def odd(kind, name):
     return f'!reloc{kind}'
 
 
-def datum(obj, sym, add, bad):
+def decode_adrp(w, pc_va):
+    if (w & 0x9f000000) == 0x90000000:
+        return w & 31, (pc_va & ~0xfff) + (sext((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21) << 12)
+    return None
+
+
+def decode_adr(w, pc_va):
+    if (w & 0x9f000000) == 0x10000000:
+        return w & 31, pc_va + sext((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3), 21)
+    return None
+
+
+def decode_addlo(w):
+    if (w & 0xffc00000) == 0x91000000:
+        return w & 31, (w >> 5) & 31, (w >> 10) & 0xfff
+    return None
+
+
+def decode_memlo(w):
+    op = w & 0xffc00000
+    info = MEM_INFO.get(op)
+    if info is not None:
+        kind, scale, width, is_load, is_gpr = info
+        return kind, scale, width, w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) << scale, is_load, is_gpr
+    if op == 0x3dc00000:
+        return 'q', 4, 16, w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) << 4, True, False
+    return None
+
+
+def decode_lit(w, pc_va):
+    info = LIT_INFO.get(w & 0xff000000)
+    if info is not None:
+        kind, width = info
+        return kind, width, w & 31, pc_va + (sext((w >> 5) & 0x7ffff, 19) << 2)
+    return None
+
+
+def branch_targets(code):
+    targets = set()
+    for i in range(0, len(code), 4):
+        w, = struct.unpack_from('<I', code, i)
+        if (w & 0xff000010) == 0x54000000 or (w & 0x7e000000) == 0x34000000:
+            t = i + 4 * sext((w >> 5) & 0x7ffff, 19)
+            if 0 <= t < len(code):
+                targets.add(t)
+        elif (w & 0x7e000000) == 0x36000000:
+            t = i + 4 * sext((w >> 5) & 0x3fff, 14)
+            if 0 <= t < len(code):
+                targets.add(t)
+        elif w >> 26 == 0b000101:
+            t = i + 4 * sext(w & 0x3ffffff, 26)
+            if 0 <= t < len(code):
+                targets.add(t)
+    return targets
+
+
+def invalidate_pages(pages, w):
+    if (w >> 26) in (0b000101, 0b100101) or (w & 0xff000010) == 0x54000000 or (w & 0x7e000000) in (0x34000000, 0x36000000) or (w & 0xff9ffc1f) == 0xd61f0000:
+        pages.clear()
+        return
+    if (w & 0xfffff000) in (0xd5032000, 0xd5033000):
+        return
+    if (w & 0x1c000000) == 0x10000000:
+        op = w & 0x1f800000
+        rd = w & 31
+        if op in (0x11000000, 0x11800000) and ((w >> 29) & 1) and rd == 31:
+            return
+        if op == 0x12000000 and ((w >> 29) & 3) == 3 and rd == 31:
+            return
+        pages.pop(rd, None)
+        return
+    if (w & 0x0e000000) == 0x0a000000:
+        rd = w & 31
+        if (w & 0x1f000000) == 0x1b000000 or (w & 0x1fe00c00) in (0x1a000000, 0x1a400000, 0x1a800000) or (w & 0x1fe00000) in (0x1ac00000, 0x1ae00000):
+            pages.pop(rd, None)
+            return
+        if (w & 0x1f000000) in (0x0b000000, 0x0a000000):
+            if ((w >> 29) & 1) and rd == 31:
+                return
+            pages.pop(rd, None)
+            return
+        pages.clear()
+        return
+    if (w & 0x0a000000) == 0x08000000:
+        if (w & 0x38000000) == 0x28000000:
+            is_v = bool((w >> 26) & 1)
+            is_load = bool((w >> 22) & 1)
+            mode = (w >> 23) & 3
+            if mode in (1, 3):
+                pages.pop((w >> 5) & 31, None)
+            if is_load and not is_v:
+                pages.pop(w & 31, None)
+                pages.pop((w >> 10) & 31, None)
+            return
+        if (w & 0x3a000000) == 0x38000000:
+            is_v = bool((w >> 26) & 1)
+            opc = (w >> 22) & 3
+            is_unscaled = not ((w >> 24) & 1) and not ((w >> 21) & 1)
+            if is_unscaled and ((w >> 10) & 3) in (1, 3):
+                pages.pop((w >> 5) & 31, None)
+            if opc != 0 and not is_v:
+                pages.pop(w & 31, None)
+            return
+        if (w & 0x3a000000) == 0x3a000000 or (w & 0x3b000000) == 0x18000000:
+            if not ((w >> 26) & 1):
+                pages.pop(w & 31, None)
+            return
+        pages.clear()
+        return
+    if (w & 0x0e000000) == 0x0e000000:
+        if (w & 0x1e200000) == 0x1e200000 and ((w >> 21) & 1):
+            pages.pop(w & 31, None)
+        return
+    pages.clear()
+
+
+def datum(obj, sym, add, bad, wide):
     name, _, section, value, _ = obj.syms[sym]
     at = value + add
     plain = 0 < section < 0xff00
-    said = re.sub(r'\s|:', '_', (name or obj.section(section) if plain else name) + (f'+{add:#x}' if add else ''))
+    said = clean_name((name or obj.section(section) if plain else name) + (f'+{add:#x}' if add else ''))
     if not plain or obj.binds[sym] not in (LOCAL, GLOBAL):
         return None, f'!other:{said}'
     kind, flags, size, align = (obj.sec[section][i] for i in (1, 2, 5, 8))
     if flags & 1:
         return None, f'!write:{said}'
-    if any(at - 8 < off < at + 8 for off in obj.relocs.get(section, {})):
+    if obj.has_reloc_in(section, at, at + wide):
         return None, f'!moved:{said}'
-    if bad or kind != 1 or not flags & 2 or at % 8 or align % 8 or not 0 <= at <= size - 8:
+    if bad or kind != 1 or not flags & 2 or at % wide or align % wide or not 0 <= at <= size - wide:
         return None, f'!{bad or "wide"}:{said}'
-    return (section, at), struct.unpack('<Q', obj.data(section, at, 8))[0]
+    return (section, at), struct.unpack(f'<{wide // 8}Q', obj.data(section, at, wide))
 
 
-def constants(obj, code, start, rel):
-    used = {}
+def sym_label(obj, section, at, name='', add=0):
+    if name:
+        return clean_name(name + (f'+{add:#x}' if add else ''))
+    sec_start = obj.sec[section][3] if obj.kind != 1 else 0
+    off = at - sec_start
+    return clean_name(obj.sec_names[section] + (f'+{off:#x}' if off else ''))
+
+
+def slot_for_use(use, k, as_blob=False):
+    kind, w = use['kind'], use['w']
+    if kind == 'page':
+        return f'%page:{w & 31}:{k}'
+    if kind == 'ldrd':
+        return f'%memlo:d:{w & 31}:{(w >> 5) & 31}:{k}' if as_blob else f'%ldrd:{w & 31}:{(w >> 5) & 31}:{k}'
+    if kind == 'ldrq':
+        return f'%ldrq:{w & 31}:{(w >> 5) & 31}:{k}'
+    if kind == 'addlo':
+        return f'%addlo:{w & 31}:{(w >> 5) & 31}:{k}'
+    if kind == 'adr':
+        return f'%adr:{w & 31}:{k}'
+    if kind == 'memlo':
+        return f'%memlo:{use["mkind"]}:{w & 31}:{(w >> 5) & 31}:{k}'
+    if kind == 'lit':
+        return f'%lit:{use["mkind"]}:{w & 31}:{k}'
+    return f'{w:x}'
+
+
+def classify_target(obj, section, at, width, allow_writable, said):
+    if not (0 < section < len(obj.sec) and section < 0xff00):
+        return 'err', f'!other:{said}', None
+    s = obj.sec[section]
+    sh_type, sh_flags = s[1], s[2]
+    sec_start = s[3] if obj.kind != 1 else 0
+    sec_end = sec_start + s[5]
+    if sh_type not in (1, 8) or not (sh_flags & 2) or (sh_flags & 4):
+        return 'err', f'!wide:{said}', None
+    if width > 0:
+        if at % width or not sec_start <= at <= sec_end - width:
+            return 'err', f'!wide:{said}', None
+    elif not sec_start <= at < sec_end:
+        return 'err', f'!wide:{said}', None
+    obj_start, obj_end = obj.slice_bounds(section, at)
+    if obj_end <= obj_start:
+        return 'err', f'!wide:{said}', None
+    is_write = obj.is_writable_sec(section)
+    is_moved = obj.has_reloc_in(section, obj_start, obj_end)
+    if is_write:
+        if not allow_writable:
+            return 'err', f'!write:{said}', None
+        return 'glob', None, (section, obj_start, obj_end, at - obj_start)
+    if is_moved or sh_type != 1:
+        if not allow_writable:
+            return 'err', f'!moved:{said}', None
+        return 'glob', None, (section, obj_start, obj_end, at - obj_start)
+    return 'blob', None, (section, obj_start, obj_end, at - obj_start)
+
+
+def constants(obj, code, start, rel, allow_writable=False):
+    if obj.kind != 1:
+        return linked_constants(obj, code, start, allow_writable)
+    groups = {}
+    got_groups = {}
     for i in range(0, len(code), 4):
-        kind, sym, add = rel.get(start + i, (0, 0, 0))
-        if kind in DATA:
-            _, _, section, value, _ = obj.syms[sym]
-            used.setdefault((section, value + add) if 0 < section < 0xff00 else (sym, add, section), []).append((i, kind, sym, add, *struct.unpack_from('<I', code, i)))
-    out, vals = {}, []
-    for uses in used.values():
-        bad = 'table' if any(u[1] == ADD_LO12 for u in uses) else 'wide' if any(
-            u[1] not in ADRP and (u[1] != LDST64_LO12 or u[4] & 0xffc00000 != 0xfd400000) for u in uses) else None
-        read = [datum(obj, sym, add, bad) for _, _, sym, add, _ in uses]
-        reason = next((val for key, val in read if key is None), None)
-        for i, kind, _, _, w in uses:
-            k = len(vals)
-            out[i] = reason or (f'%page:{w & 31}:{k}' if kind in ADRP else f'%ldrd:{w & 31}:{w >> 5 & 31}:{k}')
-        if reason is None:
-            vals.append(f'={read[0][1]:x}')
-    return out, vals
+        rkind, sym, add = rel.get(start + i, (0, 0, 0))
+        if rkind not in DATA:
+            continue
+        w, = struct.unpack_from('<I', code, i)
+        name, _, section, value, _ = obj.syms[sym]
+        at = value + add
+        plain = 0 < section < 0xff00
+        said = clean_name((name or obj.section(section) if plain else name) + (f'+{add:#x}' if add else ''))
+        if rkind in (GOT_PAGE, GOT_LO12):
+            if not allow_writable:
+                got_groups.setdefault((sym, add, rkind, i), ('raw', odd(rkind, name or said), i))
+                continue
+            if rkind == GOT_PAGE and decode_adrp(w, start + i) is not None:
+                got_groups.setdefault(('got', sym, add), []).append({'i': i, 'kind': 'page', 'w': w, 'mkind': None, 'width': 8, 'said': said})
+            elif rkind == GOT_LO12 and (w & 0xffc00000) == 0xf9400000:
+                got_groups.setdefault(('got', sym, add), []).append({'i': i, 'kind': 'memlo', 'w': w, 'mkind': 'x', 'width': 8, 'said': said})
+            else:
+                got_groups.setdefault(('got_err', sym, add, i), ('raw', f'!wide:{said}', i))
+            continue
+        use = {'i': i, 'w': w, 'rkind': rkind, 'sym': sym, 'add': add, 'said': said, 'bad': None, 'mkind': None, 'width': 0}
+        if rkind in ADRP:
+            use['kind'] = 'page' if decode_adrp(w, start + i) is not None else 'bad'
+            if use['kind'] == 'bad':
+                use['bad'] = 'wide'
+        elif rkind == ADD_LO12:
+            if decode_addlo(w) is not None:
+                use['kind'] = 'addlo'
+            else:
+                use['kind'], use['bad'] = 'bad', 'wide'
+        elif rkind == ADR_PREL_LO21:
+            if decode_adr(w, start + i) is not None:
+                use['kind'] = 'adr'
+            else:
+                use['kind'], use['bad'] = 'bad', 'wide'
+        elif rkind == LD_PREL_LO19:
+            d = decode_lit(w, start + i)
+            if d is not None:
+                use['kind'], use['mkind'], use['width'] = 'lit', d[0], d[1]
+            else:
+                use['kind'], use['bad'] = 'bad', 'wide'
+        elif rkind == LDST128_LO12:
+            if (w & 0xffc00000) == 0x3dc00000:
+                use['kind'], use['mkind'], use['width'] = 'ldrq', 'q', 16
+            else:
+                use['kind'], use['bad'] = 'bad', 'wide'
+        else:
+            d = decode_memlo(w)
+            exp_scale = RELOC_SCALE.get(rkind)
+            if d is not None and d[1] == exp_scale and d[0] != 'q':
+                mkind, _, width = d[0], d[1], d[2]
+                use['kind'] = 'ldrd' if mkind == 'd' else 'memlo'
+                use['mkind'], use['width'] = mkind, width
+            else:
+                use['kind'], use['bad'] = 'bad', 'wide'
+        key = (section, at) if plain else (sym, add, section)
+        groups.setdefault(key, []).append(use)
+    out, vals, blobs, rmap, globs, gmap = {}, [], [], [], [], []
+    blob_idx, glob_idx = {}, {}
+    deferred = []
+    for key, uses in groups.items():
+        only_dq = all(u['kind'] in ('page', 'ldrd', 'ldrq') for u in uses)
+        if only_dq:
+            sizes = {16 if u['kind'] == 'ldrq' else 8 for u in uses if u['kind'] != 'page'}
+            wide = max(sizes) if sizes else 8
+            read = [datum(obj, u['sym'], u['add'], None, wide) for u in uses]
+            reason = next((val for k, val in read if k is None), None)
+            if reason is None:
+                k = len(vals)
+                for u in uses:
+                    out[u['i']] = slot_for_use(u, k)
+                vals += [f'={v:x}' for v in read[0][1]]
+                continue
+            if reason.startswith('!other:') or (sizes and reason.startswith('!wide:')) or (reason.startswith(('!write:', '!moved:')) and not allow_writable):
+                for u in uses:
+                    out[u['i']] = reason
+                continue
+        deferred.append((key, uses))
+    next_k = len(vals)
+    for key, uses in deferred:
+        bad_use = next((u for u in uses if u['bad'] is not None), None)
+        if bad_use is not None:
+            for u in uses:
+                out[u['i']] = f'!{bad_use["bad"]}:{u["said"]}'
+            continue
+        other = next((u for u in uses if not (0 < obj.syms[u['sym']][2] < 0xff00) or obj.binds[u['sym']] not in (LOCAL, GLOBAL)), None)
+        if other is not None:
+            for u in uses:
+                out[u['i']] = f'!other:{u["said"]}'
+            continue
+        section, at = key
+        need_w = max((u['width'] for u in uses), default=0)
+        if any(u['kind'] == 'ldrq' for u in uses):
+            for u in uses:
+                out[u['i']] = f'!wide:{u["said"]}'
+            continue
+        bad_align = next((u for u in uses if u['width'] > 0 and (at % u['width'] or not 0 <= at <= obj.sec[section][5] - u['width'])), None)
+        if bad_align is not None:
+            for u in uses:
+                out[u['i']] = f'!wide:{u["said"]}'
+            continue
+        mode, err, info = classify_target(obj, section, at, need_w, allow_writable, uses[0]['said'])
+        if mode == 'err':
+            for u in uses:
+                out[u['i']] = err
+            continue
+        _, obj_start, obj_end, off = info
+        k = next_k
+        next_k += 1
+        if mode == 'blob':
+            bkey = (section, obj_start, obj_end)
+            if bkey not in blob_idx:
+                blob_idx[bkey] = len(blobs)
+                blobs.append('*' + obj.data(section, obj_start, obj_end - obj_start).hex())
+            rmap.append(f'@{k}:{blob_idx[bkey]}:{off}')
+        else:
+            gkey = (section, obj_start, obj_end)
+            if gkey not in glob_idx:
+                glob_idx[gkey] = len(globs)
+                globs.append(f'${obj_end - obj_start}')
+            gmap.append(f'#{k}:{glob_idx[gkey]}:{off}')
+        for u in uses:
+            out[u['i']] = slot_for_use(u, k, as_blob=True)
+    for gkey, item in got_groups.items():
+        if isinstance(item, tuple):
+            _, err, i = item
+            out[i] = err
+            continue
+        if gkey not in glob_idx:
+            glob_idx[gkey] = len(globs)
+            globs.append('$8')
+        k = next_k
+        next_k += 1
+        gmap.append(f'#{k}:{glob_idx[gkey]}:0')
+        for u in item:
+            out[u['i']] = slot_for_use(u, k)
+    return out, vals + blobs + rmap + globs + gmap
 
 
-def slots(obj, name):
+def linked_constants(obj, code, start, allow_writable=False):
+    targets = branch_targets(code)
+    pages = {}
+    groups = {}
+    adrp_uses = {}
+    for i in range(0, len(code), 4):
+        if i in targets:
+            pages.clear()
+        pc_va = start + i
+        w, = struct.unpack_from('<I', code, i)
+        d = decode_adrp(w, pc_va)
+        if d is not None:
+            rd, page_va = d
+            if rd < 31:
+                pages[rd] = (i, page_va, w)
+            else:
+                pages.pop(rd, None)
+            continue
+        d = decode_adr(w, pc_va)
+        if d is not None:
+            rd, target_va = d
+            pages.pop(rd, None)
+            sec = obj.sec_by_va(target_va)
+            if sec is not None and not (obj.sec[sec][2] & 4):
+                groups.setdefault((sec, target_va), []).append({'i': i, 'kind': 'adr', 'w': w, 'mkind': None, 'width': 0, 'said': sym_label(obj, sec, target_va)})
+            continue
+        d = decode_lit(w, pc_va)
+        if d is not None:
+            mkind, width, rt, target_va = d
+            pages.pop(rt, None)
+            sec = obj.sec_by_va(target_va)
+            if sec is not None and not (obj.sec[sec][2] & 4):
+                groups.setdefault((sec, target_va), []).append({'i': i, 'kind': 'lit', 'w': w, 'mkind': mkind, 'width': width, 'said': sym_label(obj, sec, target_va)})
+            continue
+        d = decode_addlo(w)
+        if d is not None:
+            rd, rn, off = d
+            if rn in pages:
+                adrp_i, page_va, adrp_w = pages[rn]
+                target_va = page_va + off
+                sec = obj.sec_by_va(target_va)
+                if sec is not None and not (obj.sec[sec][2] & 4):
+                    use = {'i': i, 'kind': 'addlo', 'w': w, 'mkind': None, 'width': 0, 'said': sym_label(obj, sec, target_va)}
+                    groups.setdefault((sec, target_va), []).append(use)
+                    adrp_uses.setdefault(adrp_i, (adrp_w, []))[1].append((sec, target_va))
+            pages.pop(rd, None)
+            continue
+        d = decode_memlo(w)
+        if d is not None:
+            mkind, _, width, rt, rn, off, is_load, is_gpr = d
+            if rn in pages:
+                adrp_i, page_va, adrp_w = pages[rn]
+                target_va = page_va + off
+                sec = obj.sec_by_va(target_va)
+                if sec is not None and not (obj.sec[sec][2] & 4):
+                    kind = 'ldrq' if mkind == 'q' else 'ldrd' if mkind == 'd' else 'memlo'
+                    use = {'i': i, 'kind': kind, 'w': w, 'mkind': mkind, 'width': width, 'said': sym_label(obj, sec, target_va)}
+                    groups.setdefault((sec, target_va), []).append(use)
+                    adrp_uses.setdefault(adrp_i, (adrp_w, []))[1].append((sec, target_va))
+            if is_load and is_gpr:
+                pages.pop(rt, None)
+            continue
+        invalidate_pages(pages, w)
+    out, vals, blobs, rmap, globs, gmap = {}, [], [], [], [], []
+    blob_idx, glob_idx = {}, {}
+    key_to_k = {}
+    key_err = {}
+    deferred = []
+    for key, uses in groups.items():
+        section, at = key
+        only_dq = all(u['kind'] in ('ldrd', 'ldrq') for u in uses) and bool(uses)
+        if only_dq:
+            sizes = {16 if u['kind'] == 'ldrq' else 8 for u in uses}
+            wide = max(sizes)
+            s = obj.sec[section]
+            sec_start = s[3]
+            if s[1] == 1 and (s[2] & 2) and not (s[2] & 1) and not obj.is_writable_sec(section) and not obj.has_reloc_in(section, at, at + wide) and at % wide == 0 and s[8] % wide == 0 and sec_start <= at <= sec_start + s[5] - wide:
+                k = len(vals)
+                key_to_k[key] = k
+                for u in uses:
+                    out[u['i']] = slot_for_use(u, k)
+                vals += [f'={v:x}' for v in struct.unpack(f'<{wide // 8}Q', obj.data(section, at, wide))]
+                continue
+        deferred.append((key, uses))
+    next_k = len(vals)
+    for key, uses in deferred:
+        section, at = key
+        if any(u['kind'] == 'ldrq' for u in uses):
+            key_err[key] = f'!wide:{uses[0]["said"]}'
+            for u in uses:
+                out[u['i']] = key_err[key]
+            continue
+        need_w = max((u['width'] for u in uses), default=0)
+        mode, err, info = classify_target(obj, section, at, need_w, allow_writable, uses[0]['said'])
+        if mode == 'err':
+            key_err[key] = err
+            for u in uses:
+                out[u['i']] = err
+            continue
+        _, obj_start, obj_end, off = info
+        k = next_k
+        next_k += 1
+        key_to_k[key] = k
+        if mode == 'blob':
+            bkey = (section, obj_start, obj_end)
+            if bkey not in blob_idx:
+                blob_idx[bkey] = len(blobs)
+                blobs.append('*' + obj.data(section, obj_start, obj_end - obj_start).hex())
+            rmap.append(f'@{k}:{blob_idx[bkey]}:{off}')
+        else:
+            gkey = (section, obj_start, obj_end)
+            if gkey not in glob_idx:
+                glob_idx[gkey] = len(globs)
+                globs.append(f'${obj_end - obj_start}')
+            gmap.append(f'#{k}:{glob_idx[gkey]}:{off}')
+        for u in uses:
+            out[u['i']] = slot_for_use(u, k, as_blob=True)
+    for adrp_i, (adrp_w, refs) in adrp_uses.items():
+        err = next((key_err[r] for r in refs if r in key_err), None)
+        if err is not None:
+            out[adrp_i] = err
+            continue
+        k = next((key_to_k[r] for r in refs if r in key_to_k), None)
+        if k is not None:
+            out[adrp_i] = f'%page:{adrp_w & 31}:{k}'
+    return out, vals + blobs + rmap + globs + gmap
+
+
+def leaves(w, i, size):
+    return w >> 26 == 0b000101 and not 0 <= i + 4 * sext(w & 0x3ffffff, 26) < size
+
+
+def slots(obj, name, allow_writable=False):
     shndx, value, size = obj.funcs[name]
     code = obj.data(shndx, value, size)
     rel = obj.relocs.get(shndx, {})
     out, calls = [], []
-    known, vals = constants(obj, code, value, rel)
+    known, vals = constants(obj, code, value, rel, allow_writable)
     for i in range(0, size, 4):
         w, = struct.unpack_from('<I', code, i)
         r = rel.get(value + i)
-        target = None
+        target, tail = None, False
         if i in known:
             out.append(known[i])
             continue
         if r is not None:
             kind, sym, add = r
             to, _, section, at, _ = obj.syms[sym]
-            if kind == 283:
+            tail = kind == JUMP26 and w >> 26 == 0b000101
+            if kind == 283 or tail:
                 target = to if to and add == 0 else obj.at.get((section, at + add))
-                if target is None:
-                    out.append('!call')
+                if target is None or tail and target == name:
+                    out.append(odd(kind, f'section_{section}+{at + add:#x}' if target is None else name) if tail else '!call')
                     continue
             else:
                 out.append(odd(kind, to or obj.at.get((section, at + add)) or f'section_{section}+{at + add:#x}'))
                 continue
         elif w >> 26 == 0b100101:
-            target = obj.at.get((shndx, value + i + 4 * sext(w & 0x3ffffff, 26)))
+            at = value + i + 4 * sext(w & 0x3ffffff, 26)
+            if obj.kind != 1 and at in obj.plt:
+                out.append(f'!call:{clean_name(obj.plt[at])}')
+                continue
+            target = obj.at.get((shndx, at))
+            if target is None and obj.kind != 1:
+                target = obj.at_va.get(at)
             if target is None:
                 out.append('!call')
                 continue
+        elif leaves(w, i, size):
+            at = value + i + 4 * sext(w & 0x3ffffff, 26)
+            if obj.kind != 1 and at in obj.plt:
+                out.append(f'!tail:{clean_name(obj.plt[at])}')
+                continue
+            target = obj.at.get((shndx, at))
+            if target is None and obj.kind != 1:
+                target = obj.at_va.get(at)
+            tail = target is not None
         if target is None:
             out.append(f'{w:x}')
         else:
             if target not in calls:
                 calls.append(target)
-            out.append(f'@{calls.index(target)}')
+            out.append(f'%tail:{calls.index(target)}' if tail else f'@{calls.index(target)}')
     return out + vals, calls
 
 

@@ -16,6 +16,7 @@ def ebelow (n : Nat) : E → Bool
   | .low a => ebelow n a
   | .sx a => ebelow n a
   | .mulh _ a b => ebelow n a && ebelow n b
+  | .bit _ a => ebelow n a
 
 theorem ev_agree {n : Nat} {ρ ρ' : Env} (h : Agree n ρ' ρ) (e : E) : ebelow n e = true → ∀ w, e.ev ρ' w = e.ev ρ w := by
   induction e with
@@ -36,6 +37,7 @@ theorem ev_agree {n : Nat} {ρ ρ' : Env} (h : Agree n ρ' ρ) (e : E) : ebelow 
     intro hb w
     simp only [ebelow, Bool.and_eq_true] at hb
     cases s <;> simp only [E.ev, iha hb.1, ihb hb.2]
+  | bit op a ih => intro hb w; simp only [E.ev, ih hb]
 
 def cbelow (n : Nat) : Cnd → Bool
   | .tt => true
@@ -314,22 +316,391 @@ theorem learn_on {m : Mem} (h : A.on ρ m) (c : Cnd) : ∀ t, c.ev ρ = t → Al
   | addOv w a b => intro t e; cases t <;> exact none_
   | subOv w a b => intro t e; cases t <;> exact none_
 
+def orders (M : List Nat) (A : Abs) : Cnd → Bool → List (Bool × Width × Lin × Lin)
+  | .cmp o w a b, t =>
+    let put (s : Bool) (a b : E) : List (Bool × Width × Lin × Lin) := match (ae M A a w).l, (ae M A b w).l with
+      | some p, some q => [(s, w, p.norm w, q.norm w)]
+      | _, _ => []
+    match o, t with
+    | .ult, true => put true a b
+    | .ult, false => put false b a
+    | .ule, true => put false a b
+    | .ule, false => put true b a
+    | _, _ => []
+  | .not c, t => orders M A c (!t)
+  | .and a b, true => orders M A a true ++ orders M A b true
+  | .or a b, false => orders M A a false ++ orders M A b false
+  | _, _ => []
+
+def Holds (σ : Sub) (p : Bool × Width × Lin × Lin) : Prop :=
+  nat p.2.1 (p.2.2.1.val σ) ≤ nat p.2.1 (p.2.2.2.val σ) ∧ (p.1 = true → nat p.2.1 (p.2.2.1.val σ) < nat p.2.1 (p.2.2.2.val σ))
+
+theorem orders_on {m : Mem} (h : A.on ρ m) (c : Cnd) : ∀ t, c.ev ρ = t → ∀ p ∈ orders M A c t, Holds (sig ρ) p := by
+  have put (s : Bool) (w : Width) (a b : E) (h1 : (a.ev ρ w).toNat ≤ (b.ev ρ w).toNat) (h2 : s = true → (a.ev ρ w).toNat < (b.ev ρ w).toNat) :
+      ∀ p ∈ (match (ae M A a w).l, (ae M A b w).l with
+        | some p, some q => [(s, w, p.norm w, q.norm w)]
+        | _, _ => [] : List (Bool × Width × Lin × Lin)), Holds (sig ρ) p := by
+    intro p hp
+    split at hp
+    · rename_i P Q hP hQ
+      rw [List.mem_singleton] at hp
+      subst hp
+      have h3 := lin_nat (ae_on M h a w) P hP
+      have h4 := lin_nat (ae_on M h b w) Q hQ
+      refine ⟨?_, fun hs => ?_⟩
+      · simp only [nat_norm]; omega
+      · have := h2 hs; simp only [nat_norm]; omega
+    · cases hp
+  induction c with
+  | cmp o w a b =>
+    intro t ht p hp
+    cases o <;> cases t <;> simp only [orders] at hp
+    all_goals first
+      | (cases hp; done)
+      | skip
+    all_goals
+      simp only [Cnd.ev, evCmp, BitVec.ult, BitVec.ule, decide_eq_true_eq, decide_eq_false_iff_not] at ht
+      refine put _ w _ _ ?_ ?_ p hp
+      · omega
+      · intro hs; first | (cases hs; done) | omega
+  | not c ih =>
+    intro t ht p hp
+    refine ih (!t) ?_ p hp
+    simp only [Cnd.ev] at ht
+    rw [← ht, Bool.not_not]
+  | and a b iha ihb =>
+    intro t ht p hp
+    cases t with
+    | false => cases hp
+    | true =>
+      simp only [Cnd.ev, Bool.and_eq_true] at ht
+      exact (List.mem_append.1 hp).elim (iha true ht.1 p) (ihb true ht.2 p)
+  | or a b iha ihb =>
+    intro t ht p hp
+    cases t with
+    | true => cases hp
+    | false =>
+      simp only [Cnd.ev, Bool.or_eq_false_iff] at ht
+      exact (List.mem_append.1 hp).elim (iha false ht.1 p) (ihb false ht.2 p)
+  | _ => intro t ht p hp; cases t <;> cases hp
+
+def clash (M : List Nat) (A : Abs) (p : Bool × Width × Lin × Lin) : Bool :=
+  let back := (p.2.1, p.2.2.2, p.2.2.1)
+  if p.1 then A.le.contains back || A.lt.contains back
+  else A.lt.contains back && decide (1 ≤ (uses M p.2.1 p.2.2.1 A.fs (full p.2.1)).1)
+
+theorem clash_no {m : Mem} (h : A.on ρ m) {p : Bool × Width × Lin × Lin} (hp : Holds (sig ρ) p) : clash M A p = false := by
+  obtain ⟨s, w, P, Q⟩ := p
+  obtain ⟨h1, h2⟩ := hp
+  dsimp only at h1 h2
+  rw [Bool.eq_false_iff]
+  intro hc
+  unfold clash at hc
+  dsimp only at hc
+  cases s with
+  | true =>
+    have h3 := h2 rfl
+    rw [ite_eq_left rfl, Bool.or_eq_true] at hc
+    rcases hc with hc | hc
+    · have := h.le _ (List.contains_iff_mem.1 hc)
+      dsimp only at this
+      omega
+    · have := h.lt _ (List.contains_iff_mem.1 hc)
+      dsimp only at this
+      omega
+  | false =>
+    rw [ite_eq_right Bool.false_ne_true, Bool.and_eq_true, decide_eq_true_eq] at hc
+    have h3 := h.lt _ (List.contains_iff_mem.1 hc.1)
+    have h4 : Rng.has (uses M w P A.fs (full w)) (nat w (P.val (sig ρ))) := uses_has h.fs (full_lt (nat_lt w _))
+    have h5 := h4.1
+    have h6 := hc.2
+    dsimp only at h3 h6
+    omega
+
 def assume (M : List Nat) (A : Abs) (c : Cnd) (t : Bool) : Option Abs :=
   let fs := learn M A c t
-  if fs.any (fun f => decide (f.hi < f.lo)) then none else some { A with fs := fs ++ A.fs }
+  if fs.any (fun f => decide (f.hi < f.lo)) then none else
+  let B := { A with fs := fs ++ A.fs }
+  let os := orders M A c t
+  if os.any (clash M B) then none else
+  some { B with lt := (os.filter (·.1)).map (·.2) ++ B.lt, le := os.map (·.2) ++ B.le }
 
 theorem assume_on {m : Mem} (h : A.on ρ m) {c : Cnd} {t : Bool} (e : c.ev ρ = t) : ∃ A', assume M A c t = some A' ∧ A'.on ρ m := by
   have h1 := learn_on (M := M) h c t e
+  have h0 := orders_on (M := M) h c t e
+  have hB : ({ A with fs := learn M A c t ++ A.fs } : Abs).on ρ m := ⟨h.vs, AllOn.app h1 h.fs, h.z, h.ds, h.up, h.lt, h.le, h.bit⟩
   unfold assume
   dsimp only
-  rw [ite_eq_right]
-  · exact ⟨_, rfl, h.vs, AllOn.app h1 h.fs, h.z, h.ds, h.up, h.lt⟩
+  rw [ite_eq_right, ite_eq_right]
+  · refine ⟨_, rfl, hB.vs, hB.fs, hB.z, hB.ds, hB.up, fun p hp => ?_, fun p hp => ?_, hB.bit⟩
+    · rcases List.mem_append.1 hp with hp | hp
+      · rw [List.mem_map] at hp
+        obtain ⟨q, hq, rfl⟩ := hp
+        rw [List.mem_filter] at hq
+        exact .inr ((h0 q hq.1).2 hq.2)
+      · exact hB.lt p hp
+    · rcases List.mem_append.1 hp with hp | hp
+      · rw [List.mem_map] at hp
+        obtain ⟨q, hq, rfl⟩ := hp
+        exact (h0 q hq).1
+      · exact hB.le p hp
+  · intro h2
+    rw [List.any_eq_true] at h2
+    obtain ⟨p, h3, h4⟩ := h2
+    rw [clash_no hB (h0 p h3)] at h4
+    cases h4
   · intro h2
     rw [List.any_eq_true] at h2
     obtain ⟨f, h3, h4⟩ := h2
     rw [decide_eq_true_eq] at h4
     have := h1 f h3
     exact absurd (Nat.le_trans this.1 this.2) (by omega)
+
+def defOf (A : Abs) (i : Nat) : Option (Width × E) := A.ds.lookup i
+
+theorem mk_at64 (w : Width) (v : BitVec w.bits) : (Val.mk w v).at64 = zx w v := by cases w <;> rfl
+
+theorem defOf_mem {A : Abs} {i : Nat} {d : Width × E} (h : defOf A i = some d) : (i, d) ∈ A.ds := by
+  unfold defOf at h
+  revert h
+  generalize A.ds = l
+  induction l with
+  | nil => intro h; cases h
+  | cons p t ih =>
+    obtain ⟨j, e⟩ := p
+    intro h
+    rw [List.lookup_cons] at h
+    split at h
+    · rename_i hj
+      rw [beq_iff_eq] at hj
+      cases h
+      subst hj
+      exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (ih h)
+
+def lows (w : Width) (p q : Nat × Nat) (op : Nat → Nat → Nat) : Nat × Nat :=
+  let x := (p.1 ^^^ p.2) ||| (q.1 ^^^ q.2)
+  let t := if x = 0 then w.bits else min w.bits (Nat.log2 (x ^^^ (x - 1)))
+  if p.1 % 2 ^ t = p.2 % 2 ^ t ∧ q.1 % 2 ^ t = q.2 % 2 ^ t then
+    let l := op p.1 q.1 % 2 ^ t
+    (l, l ||| ((2 ^ (w.bits - t) - 1) <<< t))
+  else (0, 2 ^ w.bits - 1)
+
+def kb (A : Abs) : Nat → E → Width → Nat × Nat
+  | _, .lit n, w => (n % 2 ^ w.bits, n % 2 ^ w.bits)
+  | _ + 1, .var k i, w => match A.bit.lookup i with
+    | some p => let c := if k = .x ∧ w = .x then 64 else 32; (p.1 % 2 ^ c, p.2 % 2 ^ c)
+    | none => (0, 2 ^ w.bits - 1)
+  | f + 1, .bin .add a b, w => lows w (kb A f a w) (kb A f b w) (· + ·)
+  | f + 1, .bin .mul a b, w => lows w (kb A f a w) (kb A f b w) (· * ·)
+  | f + 1, .bin .and a b, w => let p := kb A f a w; let q := kb A f b w; (p.1 &&& q.1, p.2 &&& q.2)
+  | f + 1, .bin .or a b, w => let p := kb A f a w; let q := kb A f b w; (p.1 ||| q.1, p.2 ||| q.2)
+  | f + 1, .bin .xor a b, w =>
+    let p := kb A f a w
+    let q := kb A f b w
+    ((p.1 ^^^ (p.1 &&& q.2)) ||| (q.1 ^^^ (q.1 &&& p.2)), (p.2 ||| q.2) ^^^ (p.1 &&& q.1))
+  | f + 1, .shi .lsl a k, w => let p := kb A f a w; (p.1 <<< k % 2 ^ w.bits, p.2 <<< k % 2 ^ w.bits)
+  | f + 1, .shi .lsr a k, w => let p := kb A f a w; (p.1 >>> k, p.2 >>> k)
+  | f + 1, .low a, .x => let p := kb A f a .w; (p.1 % 2 ^ 32, p.2 % 2 ^ 32)
+  | _, _, w => (0, 2 ^ w.bits - 1)
+
+theorem kb_any {w : Width} (v : BitVec w.bits) : Bits (0, 2 ^ w.bits - 1) v.toNat := by
+  intro j
+  refine ⟨fun h => ?_, fun h => ?_⟩
+  · rw [Nat.zero_testBit] at h; cases h
+  · rw [Nat.testBit_two_pow_sub_one, decide_eq_true_eq]
+    exact BitVec.lt_of_getLsbD h
+
+theorem low_bits {v t B : Nat} (hv : v < 2 ^ B) : Bits (v % 2 ^ t, v % 2 ^ t ||| ((2 ^ (B - t) - 1) <<< t)) v := by
+  intro j
+  refine ⟨fun h1 => ?_, fun h1 => ?_⟩
+  · rw [Nat.testBit_mod_two_pow, Bool.and_eq_true] at h1; exact h1.2
+  · have hj : j < B := by
+      rcases Nat.lt_or_ge j B with h | h
+      · exact h
+      · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right (by decide) h))] at h1; cases h1
+    rw [Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_two_pow_sub_one, h1]
+    rcases Nat.lt_or_ge j t with h | h
+    · rw [decide_eq_true h]; rfl
+    · rw [decide_eq_true h, decide_eq_true (show j - t < B - t by omega), Bool.and_self, Bool.or_true]
+
+theorem mod_of_bits {p : Nat × Nat} {v t : Nat} (h : Bits p v) (e : p.1 % 2 ^ t = p.2 % 2 ^ t) : v % 2 ^ t = p.1 % 2 ^ t := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  have h1 := h j
+  have h2 := congrArg (Nat.testBit · j) e
+  simp only [Nat.testBit_mod_two_pow] at h2 ⊢
+  cases hj : decide (j < t) with
+  | false => rfl
+  | true =>
+    rw [hj] at h2
+    simp only [Bool.true_and] at h2 ⊢
+    cases hv : v.testBit j with
+    | true => rw [h2, h1.2 hv]
+    | false =>
+      cases hp : p.1.testBit j with
+      | false => rfl
+      | true => rw [h1.1 hp] at hv; cases hv
+
+theorem lows_on {w : Width} {p q : Nat × Nat} {a b v : Nat} {op : Nat → Nat → Nat} (ha : Bits p a) (hb : Bits q b) (hv : v < 2 ^ w.bits)
+    (hd : ∀ t, t ≤ w.bits → v % 2 ^ t = op (a % 2 ^ t) (b % 2 ^ t) % 2 ^ t) (ho : ∀ t x y, op (x % 2 ^ t) (y % 2 ^ t) % 2 ^ t = op x y % 2 ^ t) : Bits (lows w p q op) v := by
+  unfold lows
+  dsimp only
+  have ht : (if (p.1 ^^^ p.2) ||| (q.1 ^^^ q.2) = 0 then w.bits else min w.bits (Nat.log2 (((p.1 ^^^ p.2) ||| (q.1 ^^^ q.2)) ^^^ (((p.1 ^^^ p.2) ||| (q.1 ^^^ q.2)) - 1)))) ≤ w.bits := by
+    split
+    · exact Nat.le_refl _
+    · exact Nat.min_le_left _ _
+  generalize (if (p.1 ^^^ p.2) ||| (q.1 ^^^ q.2) = 0 then w.bits else min w.bits (Nat.log2 (((p.1 ^^^ p.2) ||| (q.1 ^^^ q.2)) ^^^ (((p.1 ^^^ p.2) ||| (q.1 ^^^ q.2)) - 1)))) = t at ht ⊢
+  split
+  · rename_i h
+    have h1 := hd t ht
+    rw [mod_of_bits ha h.1, mod_of_bits hb h.2, ho] at h1
+    rw [← h1]
+    exact low_bits hv
+  · intro j
+    refine ⟨fun h => ?_, fun h => ?_⟩
+    · rw [Nat.zero_testBit] at h; cases h
+    · rw [Nat.testBit_two_pow_sub_one, decide_eq_true_eq]
+      rcases Nat.lt_or_ge j w.bits with h1 | h1
+      · exact h1
+      · rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right (by decide) h1))] at h; cases h
+
+theorem mod_mod_pow (v : Nat) {t B : Nat} (h : t ≤ B) : v % 2 ^ B % 2 ^ t = v % 2 ^ t := Nat.mod_mod_of_dvd v (Nat.pow_dvd_pow 2 h)
+
+theorem lookup_mem {α : Type} {i : Nat} {p : α} : ∀ {l : List (Nat × α)}, l.lookup i = some p → (i, p) ∈ l
+  | (j, q) :: t, h => by
+    rw [List.lookup_cons] at h
+    split at h
+    · rename_i e; cases h; rw [beq_iff_eq] at e; subst e; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (lookup_mem h)
+
+theorem kb_on {m : Mem} (h : A.on ρ m) : ∀ (f : Nat) (e : E) (w : Width), Bits (kb A f e w) (e.ev ρ w).toNat := by
+  have lit : ∀ (n : Nat) (w : Width), Bits (n % 2 ^ w.bits, n % 2 ^ w.bits) ((E.lit n).ev ρ w).toNat := by
+    intro n w j
+    show (_ → (BitVec.ofNat w.bits n).toNat.testBit j = true) ∧ ((BitVec.ofNat w.bits n).toNat.testBit j = true → _)
+    rw [BitVec.toNat_ofNat]
+    exact ⟨id, id⟩
+  intro f
+  induction f with
+  | zero =>
+    intro e w
+    cases e with
+    | lit n => exact lit n w
+    | bin o a b => cases o <;> exact kb_any _
+    | shi o a k => cases o <;> exact kb_any _
+    | low a => cases w <;> exact kb_any _
+    | _ => exact kb_any _
+  | succ f ih =>
+    intro e w
+    cases e with
+    | lit n => exact lit n w
+    | var k i =>
+      simp only [kb]
+      split
+      · rename_i p hd
+        have h4 : ((E.var k i).ev ρ w).toNat = (sig ρ i).toNat % 2 ^ (if k = .x ∧ w = .x then 64 else 32) := by
+          have hx : (sig ρ i).toNat < 2 ^ 64 := (sig ρ i).isLt
+          cases w with
+          | w => rw [ev_var_w, ite_eq_right (by simp)]; exact BitVec.toNat_setWidth _ _
+          | x =>
+            cases k with
+            | x => rw [ev_var_x, ite_eq_left (by simp)]; exact (Nat.mod_eq_of_lt hx).symm
+            | w =>
+              rw [ev_var_wx, ite_eq_right (by simp)]
+              refine (BitVec.toNat_setWidth _ _).trans ?_
+              rw [BitVec.toNat_setWidth]
+              exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.mod_lt _ (Nat.two_pow_pos 32)) (by decide))
+        intro j
+        have h5 := h.bit _ (lookup_mem hd) j
+        rw [h4]
+        simp only [Nat.testBit_mod_two_pow, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨fun h => ⟨h.1, h5.1 h.2⟩, fun h => ⟨h.1, h5.2 h.2⟩⟩
+      · exact kb_any _
+    | bin o a b =>
+      have h1 := ih a w
+      have h2 := ih b w
+      cases o with
+      | and =>
+        intro j
+        have h1 := h1 j
+        have h2 := h2 j
+        rw [show ((E.bin .and a b).ev ρ w).toNat = (a.ev ρ w).toNat &&& (b.ev ρ w).toNat from BitVec.toNat_and _ _]
+        simp only [kb, Nat.testBit_and, Bool.and_eq_true]
+        exact ⟨fun h => ⟨h1.1 h.1, h2.1 h.2⟩, fun h => ⟨h1.2 h.1, h2.2 h.2⟩⟩
+      | or =>
+        intro j
+        have h1 := h1 j
+        have h2 := h2 j
+        rw [show ((E.bin .or a b).ev ρ w).toNat = (a.ev ρ w).toNat ||| (b.ev ρ w).toNat from BitVec.toNat_or _ _]
+        simp only [kb, Nat.testBit_or, Bool.or_eq_true]
+        exact ⟨fun h => h.imp h1.1 h2.1, fun h => h.imp h1.2 h2.2⟩
+      | xor =>
+        intro j
+        have h1 := h1 j
+        have h2 := h2 j
+        rw [show ((E.bin .xor a b).ev ρ w).toNat = (a.ev ρ w).toNat ^^^ (b.ev ρ w).toNat from BitVec.toNat_xor _ _]
+        simp only [kb, Nat.testBit_or, Nat.testBit_xor, Nat.testBit_and]
+        revert h1 h2
+        cases (kb A f a w).1.testBit j <;> cases (kb A f a w).2.testBit j <;> cases (kb A f b w).1.testBit j <;> cases (kb A f b w).2.testBit j <;>
+          cases (a.ev ρ w).toNat.testBit j <;> cases (b.ev ρ w).toNat.testBit j <;> simp
+      | add =>
+        refine lows_on h1 h2 (BitVec.isLt _) (fun t ht => ?_) fun t x y => (Nat.add_mod x y (2 ^ t)).symm
+        rw [show ((E.bin .add a b).ev ρ w).toNat = ((a.ev ρ w).toNat + (b.ev ρ w).toNat) % 2 ^ w.bits from BitVec.toNat_add _ _, mod_mod_pow _ ht]
+        exact Nat.add_mod _ _ _
+      | mul =>
+        refine lows_on h1 h2 (BitVec.isLt _) (fun t ht => ?_) fun t x y => (Nat.mul_mod x y (2 ^ t)).symm
+        rw [show ((E.bin .mul a b).ev ρ w).toNat = ((a.ev ρ w).toNat * (b.ev ρ w).toNat) % 2 ^ w.bits from BitVec.toNat_mul _ _, mod_mod_pow _ ht]
+        exact Nat.mul_mod _ _ _
+      | _ => exact kb_any _
+    | shi o a k =>
+      have h1 := ih a w
+      cases o with
+      | lsl =>
+        intro j
+        have h2 := h1 (j - k)
+        rw [show ((E.shi .lsl a k).ev ρ w).toNat = (a.ev ρ w).toNat <<< k % 2 ^ w.bits from BitVec.toNat_shiftLeft]
+        simp only [kb, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨fun h => ⟨h.1, h.2.1, h2.1 h.2.2⟩, fun h => ⟨h.1, h.2.1, h2.2 h.2.2⟩⟩
+      | lsr =>
+        intro j
+        have h2 := h1 (k + j)
+        rw [show ((E.shi .lsr a k).ev ρ w).toNat = (a.ev ρ w).toNat >>> k from BitVec.toNat_ushiftRight _ _]
+        simp only [kb, Nat.testBit_shiftRight]
+        exact h2
+      | _ => exact kb_any _
+    | low a =>
+      cases w with
+      | w => exact kb_any _
+      | x =>
+        intro j
+        have h2 := ih a .w j
+        rw [show ((E.low a).ev ρ .x).toNat = (a.ev ρ .w).toNat % 2 ^ 32 from ?_]
+        · simp only [kb, Nat.testBit_mod_two_pow, Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨fun h => ⟨h.1, h2.1 h.2⟩, fun h => ⟨h.1, h2.2 h.2⟩⟩
+        · have h3 : (a.ev ρ .w).toNat < 2 ^ 32 := (a.ev ρ .w).isLt
+          rw [Nat.mod_eq_of_lt h3]
+          exact zx_toNat .w _
+    | _ => exact kb_any _
+
+theorem sub_le {a b : Nat} (h : ∀ j, a.testBit j = true → b.testBit j = true) : a ≤ b := by
+  have : a &&& b = a := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    rw [Nat.testBit_and]
+    have := h j
+    cases ha : a.testBit j
+    · rfl
+    · rw [this ha]; rfl
+  rw [← this]
+  exact Nat.and_le_right
+
+theorem kb_rng {m : Mem} (h : A.on ρ m) (f : Nat) (e : E) (w : Width) : Rng.has (kb A f e w) (e.ev ρ w).toNat :=
+  ⟨sub_le fun j => (kb_on h f e w j).1, sub_le fun j => (kb_on h f e w j).2⟩
+
+def aV (M : List Nat) (A : Abs) (w : Width) (e : E) : AE := let a := ae M A e w; ⟨a.l, meet a.r (kb A 5 e w)⟩
+
+theorem aV_on {m : Mem} (h : A.on ρ m) (e : E) (w : Width) : (aV M A w e).on ρ w (e.ev ρ w) :=
+  ⟨(ae_on M h e w).1, meet_has (ae_on M h e w).2 (kb_rng h 5 e w)⟩
 
 def hull : Option AE → Option AE → Width → AE
   | some a, some b, _ => ⟨none, (min a.r.1 b.r.1, max a.r.2 b.r.2)⟩
@@ -338,12 +709,12 @@ def hull : Option AE → Option AE → Width → AE
   | none, none, w => ⟨none, full w⟩
 
 def aR (M : List Nat) (A : Abs) (w : Width) : Rhs → AE
-  | .val e => ae M A e w
+  | .val e => aV M A w e
   | .sel c a b => hull ((assume M A c true).map fun A => ae M A a w) ((assume M A c false).map fun A => ae M A b w) w
 
 theorem aR_on {m : Mem} (h : A.on ρ m) (r : Rhs) (w : Width) : (aR M A w r).on ρ w (r.ev ρ w) := by
   cases r with
-  | val e => exact ae_on M h e w
+  | val e => exact aV_on h e w
   | sel c a b =>
     simp only [aR, Rhs.ev]
     cases hc : c.ev ρ with
@@ -370,11 +741,9 @@ theorem aR_on {m : Mem} (h : A.on ρ m) (r : Rhs) (w : Width) : (aR M A w r).on 
 
 def Abs.push (A : Abs) (n : Nat) (w : Width) (a : AE) : Abs := { A with vs := (n, ⟨w, a.l.getD (.atom n), a.r⟩) :: A.vs }
 
-theorem mk_at64 (w : Width) (v : BitVec w.bits) : (Val.mk w v).at64 = zx w v := by cases w <;> rfl
-
 theorem push_on {m : Mem} {n : Nat} {v : BitVec w.bits} (h : A.on ρ m) (ha : a.on ρ w v) (e : ρ n = Val.mk w v) : (A.push n w a).on ρ m := by
   have h1 : sig ρ n = zx w v := by unfold sig; rw [e, mk_at64]
-  refine ⟨fun p hp => ?_, h.fs, h.z, h.ds, h.up, h.lt⟩
+  refine ⟨fun p hp => ?_, h.fs, h.z, h.ds, h.up, h.lt, h.le, h.bit⟩
   rcases List.mem_cons.1 hp with rfl | hp
   · refine ⟨?_, ?_⟩
     · show sig ρ n = zx w (of64 w ((a.l.getD (.atom n)).val (sig ρ)))
@@ -390,8 +759,6 @@ def Good (n : Nat) (A : Abs) (ρ : Env) (m : Mem) : Prop := ∀ ρ', Agree n ρ'
 
 theorem Good.here {n : Nat} {m : Mem} (h : Good n A ρ m) : A.on ρ m := h ρ (Agree.refl _ _)
 
-def defOf (A : Abs) (i : Nat) : Option (Width × E) := A.ds.lookup i
-
 def leftover (w : Width) (n : Nat) (a : AE) (C : Nat) : List Fact :=
   match a.l with
   | some L => let R := (L.sub ((Lin.atom n).scale C)).norm w
@@ -400,6 +767,10 @@ def leftover (w : Width) (n : Nat) (a : AE) (C : Nat) : List Fact :=
 
 def extra (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List Fact
   | .val (.bin .udiv x (.lit C)) => if 1 ≤ C ∧ C < 2 ^ w.bits then leftover w n (ae M A x w) C else []
+  | .val (.bin .udiv x (.var k j)) => match defOf A j with
+    | some (w', .bin .or p q) => if w' = w ∧ k = w ∧ (p = x ∨ q = x) then [⟨w, .atom n, 0, 1⟩] else []
+    | _ => []
+  | .val (.shi .lsl _ k) => if k ≤ w.bits then [⟨w, (Lin.atom n).scale (2 ^ (w.bits - k)), 0, 0⟩] else []
   | .val (.shi .lsr (.var .x p) s) => if w = .x then match defOf A p with
       | some (.x, .bin .mul x (.lit K)) =>
         let a := ae M A x .x
@@ -416,24 +787,6 @@ def extra (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List Fact
       else []
     | _ => []
   | _ => []
-
-theorem defOf_mem {A : Abs} {i : Nat} {d : Width × E} (h : defOf A i = some d) : (i, d) ∈ A.ds := by
-  unfold defOf at h
-  revert h
-  generalize A.ds = l
-  induction l with
-  | nil => intro h; cases h
-  | cons p t ih =>
-    obtain ⟨j, e⟩ := p
-    intro h
-    rw [List.lookup_cons] at h
-    split at h
-    · rename_i hj
-      rw [beq_iff_eq] at hj
-      cases h
-      subst hj
-      exact List.mem_cons_self
-    · exact List.mem_cons_of_mem _ (ih h)
 
 theorem leftover_on {n C : Nat} {x : BitVec w.bits} (ha : a.on ρ w x) (h1 : C * (sig ρ n).toNat ≤ x.toNat)
     (h2 : x.toNat < C * (sig ρ n).toNat + C) : AllOn (sig ρ) (leftover w n a C) := by
@@ -508,6 +861,53 @@ theorem extra_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.m
       refine leftover_on h1 ?_ ?_
       · rw [h2]; exact Nat.mul_div_le _ _
       · rw [h2]; exact Nat.lt_mul_div_succ _ hC.1
+    · exact none_
+  · rename_i x k j
+    split
+    · rename_i w' p q hd
+      split
+      · rename_i hc
+        obtain ⟨c1, c2, c3⟩ := hc
+        subst c1 c2
+        have h3 : ρ j = Val.mk k (E.ev ρ (.bin .or p q) k) := h.ds _ (defOf_mem hd)
+        have h4 : (E.var k j).ev ρ k = p.ev ρ k ||| q.ev ρ k := by
+          cases k <;> simp only [E.ev, h3] <;> rfl
+        have h5 : (x.ev ρ k).toNat ≤ ((E.var k j).ev ρ k).toNat := by
+          rw [h4, BitVec.toNat_or]
+          rcases c3 with rfl | rfl
+          · exact Nat.left_le_or
+          · exact Nat.right_le_or
+        intro f hf
+        rw [List.mem_singleton] at hf
+        subst hf
+        refine ⟨Nat.zero_le _, ?_⟩
+        show nat k ((Lin.atom n).val (sig ρ)) ≤ 1
+        rw [Lin.val_atom, hn]
+        unfold nat
+        rw [of64_zx]
+        show ((x.ev ρ k) / ((E.var k j).ev ρ k)).toNat ≤ 1
+        rw [BitVec.toNat_udiv]
+        exact Nat.div_le_of_le_mul (by rw [Nat.mul_one]; exact h5)
+      · exact none_
+    · exact none_
+  · rename_i q s
+    split
+    · rename_i hs
+      intro f hf
+      rw [List.mem_singleton] at hf
+      subst hf
+      have h3 : nat w (((Lin.atom n).scale (2 ^ (w.bits - s))).val (sig ρ)) = 0 := by
+        rw [Lin.val_scale, Lin.val_atom, hn, nat_mul, nat_ofNat]
+        have h4 : nat w (zx w (Rhs.ev ρ (.val (.shi .lsl q s)) w)) = (q.ev ρ w).toNat * 2 ^ s % 2 ^ w.bits := by
+          unfold nat
+          rw [of64_zx]
+          show ((q.ev ρ w) <<< s).toNat = _
+          rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+        rw [h4]
+        have h5 : 2 ^ (w.bits - s) * ((q.ev ρ w).toNat * 2 ^ s) = 2 ^ w.bits * (q.ev ρ w).toNat := by
+          rw [Nat.mul_left_comm, ← Nat.pow_add, Nat.sub_add_cancel hs, Nat.mul_comm]
+        rw [← Nat.mul_mod, h5, Nat.mul_mod_right]
+      exact ⟨Nat.zero_le _, Nat.le_of_eq h3⟩
     · exact none_
   · rename_i p s
     split
@@ -608,8 +1008,8 @@ def tie (n : Nat) (w : Width) (a : AE) : List (Width × Lin × Lin) :=
   | some L => (w, (Lin.atom n).norm w, L.norm w) :: (if w = .x ∧ a.r.2 < 2 ^ 32 then [(.w, (Lin.atom n).norm .w, L.norm .w)] else [])
   | none => []
 
-theorem tie_on {n : Nat} {x v : BitVec w.bits} (ha : a.on ρ w x) (hn : sig ρ n = zx w v) (h : v.toNat < x.toNat) :
-    ∀ p ∈ tie n w a, nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+theorem tie_on {n : Nat} {x v : BitVec w.bits} (ha : a.on ρ w x) (hn : sig ρ n = zx w v) (h : v.toNat = 0 ∨ v.toNat < x.toNat) :
+    ∀ p ∈ tie n w a, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
   intro p hp
   unfold tie at hp
   split at hp
@@ -627,29 +1027,103 @@ theorem tie_on {n : Nat} {x v : BitVec w.bits} (ha : a.on ρ w x) (hn : sig ρ n
         have h5 : ((Lin.atom n).val (sig ρ)).toNat = v.toNat := h2
         have h6 : x.toNat = (L.val (sig ρ)).toNat := h1
         simp only [nat_norm, nat_w]
-        rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+        rw [Nat.mod_eq_of_lt (a := (L.val (sig ρ)).toNat) (by omega), Nat.mod_eq_of_lt (by omega)]
         omega
       · cases hq
   · cases hp
 
+def share (M : List Nat) (A : Abs) (n : Nat) (x : E) (s : Nat) : List (Width × Lin × Lin) := match x with
+  | .var .x p => match defOf A p with
+    | some (.x, .bin .mul y (.lit K)) =>
+      let a := ae M A y .x
+      let C := (2 ^ s + K - 1) / K
+      if K < 2 ^ 64 ∧ 2 ≤ C ∧ 2 ^ s ≤ C * K ∧ a.r.2 * K < 2 ^ 64 ∧ a.r.2 * (C * K - 2 ^ s) < 2 ^ s then tie n .x a else []
+    | _ => []
+  | _ => []
+
+theorem share_on {m : Mem} {n s : Nat} {x : E} (h : A.on ρ m) (e : ρ n = Val.mk .x (E.ev ρ (.shi .lsr x s) .x)) :
+    ∀ p ∈ share M A n x s, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+  have none_ : ∀ p ∈ ([] : List (Width × Lin × Lin)), nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+    intro f hf; cases hf
+  have hn : sig ρ n = zx .x (E.ev ρ (.shi .lsr x s) .x) := by unfold sig; rw [e, mk_at64]
+  unfold share
+  split
+  · split
+    · rename_i y K hd
+      dsimp only
+      split
+      · rename_i hc
+        obtain ⟨c1, c2, c3, c4, c5⟩ := hc
+        have h2 := ae_on M h y .x
+        have h3 := quot_ok h e hd c1 c4
+        have h4 := magic (Nat.two_pow_pos s) c3 h2.2.2 c5
+        rw [← h3, hn, zx_toNat] at h4
+        refine tie_on h2 hn ?_
+        have h6 := Nat.le_trans (Nat.mul_le_mul_right _ c2) h4.1
+        omega
+      · exact none_
+    · exact none_
+  · exact none_
+
+def under (A : Abs) (n : Nat) (w : Width) (a : AE) : List (Width × Lin × Lin) :=
+  match a.l with
+  | some L => A.lt.filterMap fun p => if p.1 = w ∧ p.2.1 = L.norm w then some (w, (Lin.atom n).norm w, p.2.2) else none
+  | none => []
+
+theorem under_on {n : Nat} {x v : BitVec w.bits} {m : Mem} (h : A.on ρ m) (ha : a.on ρ w x) (hn : sig ρ n = zx w v) (hv : v.toNat ≤ x.toNat) :
+    ∀ p ∈ under A n w a, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+  intro p hp
+  unfold under at hp
+  split at hp
+  · rename_i L hL
+    rw [List.mem_filterMap] at hp
+    obtain ⟨⟨k, l, r⟩, hq, he⟩ := hp
+    have h1 := h.lt _ hq
+    dsimp only at he h1
+    split at he
+    · rename_i hc
+      obtain ⟨rfl, rfl⟩ := hc
+      cases he
+      have h2 := lin_nat ha L hL
+      have h3 : nat k ((Lin.atom n).val (sig ρ)) = v.toNat := by rw [Lin.val_atom, hn]; unfold nat; rw [of64_zx]
+      simp only [nat_norm] at h1 ⊢
+      omega
+    · cases he
+  · cases hp
+
+def apiece (n : Nat) (w : Width) (a b : AE) : List (Width × Lin × Lin) :=
+  match a.l, b.l with
+  | some L, some K => [(w, ((Lin.atom n).sub L).norm w, K.norm w)]
+  | _, _ => []
+
+theorem apiece_on {n : Nat} {x y v : BitVec w.bits} (ha : a.on ρ w x) (hb : b.on ρ w y) (hn : sig ρ n = zx w v) (hv : (v - x).toNat = 0 ∨ (v - x).toNat < y.toNat) :
+    ∀ p ∈ apiece n w a b, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+  intro p hp
+  unfold apiece at hp
+  split at hp
+  · rename_i L K hL hK
+    rw [List.mem_singleton] at hp
+    subst hp
+    have h1 := lin_nat hb K hK
+    have h2 : nat w (((Lin.atom n).sub L).val (sig ρ)) = (v - x).toNat := by
+      have h3 : of64 w (((Lin.atom n).sub L).val (sig ρ)) = v - x := by
+        rw [Lin.val_sub, of64_sub, Lin.val_atom, hn, of64_zx, ← ha.1 L hL]
+      exact congrArg _ h3
+    simp only [nat_norm]
+    omega
+  · cases hp
+
 def less (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List (Width × Lin × Lin)
-  | .val (.bin .udiv x (.lit C)) => let a := ae M A x w; if 2 ≤ C ∧ C < 2 ^ w.bits ∧ 1 ≤ a.r.1 then tie n w a else []
+  | .val (.bin .udiv x (.lit C)) => if 2 ≤ C ∧ C < 2 ^ w.bits then tie n w (ae M A x w) else []
   | .val (.bin .and x y) =>
     let a := ae M A x w
     let b := ae M A y w
-    if 1 ≤ a.r.1 ∧ (dif a b).map (fun L => L.norm w) = some (.num 1) then tie n w a
-    else if 1 ≤ b.r.1 ∧ (dif b a).map (fun L => L.norm w) = some (.num 1) then tie n w b else []
+    if (dif a b).map (fun L => L.norm w) = some (.num 1) then tie n w a
+    else if (dif b a).map (fun L => L.norm w) = some (.num 1) then tie n w b else []
+  | .val (.bin .add x (.shi .lsr y s)) => if 1 ≤ s then apiece n w (ae M A x w) (ae M A y w) else []
+  | .val (.mulh false x (.lit _)) => if w = .x then tie n w (ae M A x w) else []
   | .val (.shi .lsr x s) =>
-    let a := ae M A x w
-    if 1 ≤ s ∧ 1 ≤ a.r.1 then tie n w a else match x with
-      | .var .x p => if w = .x then match defOf A p with
-        | some (.x, .bin .mul y (.lit K)) =>
-          let a := ae M A y .x
-          let C := (2 ^ s + K - 1) / K
-          if K < 2 ^ 64 ∧ 2 ≤ C ∧ 2 ^ s ≤ C * K ∧ a.r.2 * K < 2 ^ 64 ∧ a.r.2 * (C * K - 2 ^ s) < 2 ^ s ∧ 1 ≤ a.r.1 then tie n .x a else []
-        | _ => []
-        else []
-      | _ => []
+    if 1 ≤ s then tie n w (ae M A x w) ++ (if w = .x then share M A n x s else []) ++ under A n w (ae M A x w) else []
   | .val (.bin .sub a (.bin .mul (.var k i) b)) => match defOf A i with
     | some (w', .bin .udiv a' b') =>
       let y := ae M A b w
@@ -657,81 +1131,109 @@ def less (M : List Nat) (A : Abs) (n : Nat) (w : Width) : Rhs → List (Width ×
     | _ => []
   | _ => []
 
-theorem one_less {x y : BitVec w.bits} (ha : a.on ρ w x) (hb : b.on ρ w y) (h0 : 1 ≤ a.r.1)
-    (h : (dif a b).map (fun L => L.norm w) = some (.num 1)) : y.toNat < x.toNat := by
+theorem one_less {x y : BitVec w.bits} (ha : a.on ρ w x) (hb : b.on ρ w y)
+    (h : (dif a b).map (fun L => L.norm w) = some (.num 1)) : x.toNat = 0 ∨ y.toNat < x.toNat := by
   rw [Option.map_eq_some_iff] at h
   obtain ⟨L, h1, h2⟩ := h
   have h3 := dif_nat ha hb L h1
   rw [← nat_norm, h2, Lin.val_num, nat_ofNat] at h3
-  have h4 := Nat.le_trans h0 ha.2.1
   have h5 := x.isLt
   have h6 := y.isLt
   rw [BitVec.toNat_sub] at h3
   rcases bits_cases w with ⟨_, _, e⟩ | ⟨_, _, e⟩ <;> rw [e] at h3 h5 h6 <;> omega
 
 theorem less_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk w (r.ev ρ w)) :
-    ∀ p ∈ less M A n w r, nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
-  have none_ : ∀ p ∈ ([] : List (Width × Lin × Lin)), nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by intro f hf; cases hf
+    ∀ p ∈ less M A n w r, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+  have none_ : ∀ p ∈ ([] : List (Width × Lin × Lin)), nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ)) := by
+    intro f hf; cases hf
   have hn : sig ρ n = zx w (r.ev ρ w) := by unfold sig; rw [e, mk_at64]
+  have down : ∀ {x y : Nat}, y ≤ x → (x = 0 ∨ y < x) → (y = 0 ∨ y < x) := by omega
   unfold less
   split
   · rename_i x C
-    dsimp only
     split
     · rename_i hc
       have h1 := ae_on M h x w
       refine tie_on h1 hn ?_
-      show ((x.ev ρ w) / BitVec.ofNat w.bits C).toNat < _
-      rw [BitVec.toNat_udiv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc.2.1]
-      exact Nat.div_lt_self (Nat.lt_of_lt_of_le hc.2.2 h1.2.1) hc.1
+      show ((x.ev ρ w) / BitVec.ofNat w.bits C).toNat = 0 ∨ ((x.ev ρ w) / BitVec.ofNat w.bits C).toNat < _
+      rw [BitVec.toNat_udiv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc.2]
+      rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h2 | h2
+      · exact .inl (by rw [h2, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h2 hc.1)
     · exact none_
   · rename_i x y
     have h1 := ae_on M h x w
     have h2 := ae_on M h y w
     have h3 : (Rhs.ev ρ (.val (.bin .and x y)) w).toNat = (x.ev ρ w).toNat &&& (y.ev ρ w).toNat := BitVec.toNat_and _ _
+    have l1 : (x.ev ρ w).toNat &&& (y.ev ρ w).toNat ≤ (x.ev ρ w).toNat := Nat.and_le_left
+    have l2 : (x.ev ρ w).toNat &&& (y.ev ρ w).toNat ≤ (y.ev ρ w).toNat := Nat.and_le_right
     dsimp only
     split
     · rename_i hc
       refine tie_on h1 hn ?_
+      have h4 := one_less h1 h2 hc
       rw [h3]
-      exact Nat.lt_of_le_of_lt Nat.and_le_right (one_less h1 h2 hc.1 hc.2)
+      omega
     · split
       · rename_i hc
         refine tie_on h2 hn ?_
+        have h4 := one_less h2 h1 hc
         rw [h3]
-        exact Nat.lt_of_le_of_lt Nat.and_le_left (one_less h2 h1 hc.1 hc.2)
+        omega
       · exact none_
-  · rename_i x s
-    have h1 := ae_on M h x w
-    dsimp only
+  · rename_i x y s
     split
-    · rename_i hc
-      refine tie_on h1 hn ?_
-      show ((x.ev ρ w) >>> s).toNat < _
-      rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-      exact Nat.div_lt_self (Nat.lt_of_lt_of_le hc.2 h1.2.1) (Nat.one_lt_two_pow (by omega))
-    · split
-      · rename_i p
-        split
-        · rename_i hw
-          subst hw
-          split
-          · rename_i y K hd
-            split
-            · rename_i hc
-              obtain ⟨c1, c2, c3, c4, c5, c6⟩ := hc
-              have h2 := ae_on M h y .x
-              have h3 := quot_ok h e hd c1 c4
-              have h4 := magic (Nat.two_pow_pos s) c3 h2.2.2 c5
-              rw [← h3, hn, zx_toNat] at h4
-              refine tie_on h2 hn ?_
-              have h5 := Nat.le_trans c6 h2.2.1
-              have h6 := Nat.le_trans (Nat.mul_le_mul_right _ c2) h4.1
-              omega
-            · exact none_
-          · exact none_
-        · exact none_
-      · exact none_
+    · rename_i hs
+      refine apiece_on (ae_on M h x w) (ae_on M h y w) hn ?_
+      have h3 : (Rhs.ev ρ (.val (.bin .add x (.shi .lsr y s))) w) - x.ev ρ w = (y.ev ρ w) >>> s := by
+        show (x.ev ρ w + (y.ev ρ w) >>> s) - x.ev ρ w = _
+        rw [BitVec.add_comm, BitVec.add_sub_cancel]
+      rw [h3, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+      rcases Nat.eq_zero_or_pos (y.ev ρ w).toNat with h2 | h2
+      · exact .inl (by rw [h2, Nat.zero_div])
+      · exact .inr (Nat.div_lt_self h2 (Nat.one_lt_two_pow (by omega)))
+    · exact none_
+  · rename_i x K
+    split
+    · rename_i hw
+      subst hw
+      refine tie_on (ae_on M h x .x) hn ?_
+      have h3 : (Rhs.ev ρ (.val (.mulh false x (.lit K))) .x).toNat = (x.ev ρ .x).toNat * (BitVec.ofNat 64 K).toNat / 2 ^ 64 := by
+        show (of64 .x (umulh (x.ev ρ .x) (BitVec.ofNat 64 K))).toNat = _
+        unfold umulh
+        have h4 : (x.ev ρ .x).toNat * (BitVec.ofNat 64 K).toNat / 2 ^ 64 < 2 ^ 64 :=
+          Nat.div_lt_of_lt_mul (Nat.mul_lt_mul_of_lt_of_le (x.ev ρ .x).isLt (Nat.le_of_lt (BitVec.isLt _)) (by decide))
+        exact (Nat.mod_eq_of_lt h4)
+      rw [h3]
+      have hK := (BitVec.ofNat 64 K).isLt
+      rcases Nat.eq_zero_or_pos (x.ev ρ .x).toNat with h2 | h2
+      · exact .inl (by rw [h2, Nat.zero_mul, Nat.zero_div])
+      · exact .inr (Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm (2 ^ 64)]; exact Nat.mul_lt_mul_of_pos_left hK h2))
+    · exact none_
+  · rename_i x s
+    split
+    · rename_i hs
+      have h1 := ae_on M h x w
+      intro p hp
+      rcases List.mem_append.1 hp with hp | hq
+      rcases List.mem_append.1 hp with hq | hq
+      · refine tie_on h1 hn ?_ p hq
+        show ((x.ev ρ w) >>> s).toNat = 0 ∨ ((x.ev ρ w) >>> s).toNat < _
+        rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+        rcases Nat.eq_zero_or_pos (x.ev ρ w).toNat with h2 | h2
+        · exact .inl (by rw [h2, Nat.zero_div])
+        · exact .inr (Nat.div_lt_self h2 (Nat.one_lt_two_pow (by omega)))
+      · by_cases hw : w = .x
+        · subst hw
+          rw [ite_eq_left rfl] at hq
+          exact share_on h e p hq
+        · rw [ite_eq_right hw] at hq
+          cases hq
+      · refine under_on h h1 hn ?_ p hq
+        show ((x.ev ρ w) >>> s).toNat ≤ _
+        rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+        exact Nat.div_le_self _ _
+    · exact none_
   · rename_i a k i b
     split
     · rename_i w' a' b' hd
@@ -740,7 +1242,7 @@ theorem less_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk
       · rename_i hc
         obtain ⟨c1, c2, c3, c4, hb⟩ := hc
         subst c1 c2 c3 c4
-        exact tie_on (ae_on M h _ _) hn (rem_ok h hd hb)
+        exact tie_on (ae_on M h _ _) hn (.inr (rem_ok h hd hb))
       · exact none_
     · exact none_
   · exact none_
@@ -748,11 +1250,49 @@ theorem less_on {m : Mem} {n : Nat} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk
 def noteDef (n : Nat) (w : Width) : Rhs → List (Nat × Width × E)
   | .val (.bin .mul a (.lit k)) => [(n, w, .bin .mul a (.lit k))]
   | .val (.bin .udiv a b) => [(n, w, .bin .udiv a b)]
+  | .val (.bin .or a b) => [(n, w, .bin .or a b)]
+  | .val (.bin .xor a b) => [(n, w, .bin .xor a b)]
+  | .val (.bin .and a b) => [(n, w, .bin .and a b)]
+  | .val (.shi .lsl a k) => [(n, w, .shi .lsl a k)]
+  | .val (.shi .lsr a k) => [(n, w, .shi .lsr a k)]
   | _ => []
+
+def kbE (A : Abs) (w : Width) : Rhs → Nat × Nat
+  | .val e => kb A 5 e w
+  | .sel _ a b => let p := kb A 5 a w; let q := kb A 5 b w; (p.1 &&& q.1, p.2 ||| q.2)
+
+theorem kbE_on {m : Mem} (h : A.on ρ m) (w : Width) (r : Rhs) : Bits (kbE A w r) (r.ev ρ w).toNat := by
+  cases r with
+  | val e => exact kb_on h 5 e w
+  | sel c a b =>
+    intro j
+    have h2 := kb_on h 5 a w j
+    have h3 := kb_on h 5 b w j
+    simp only [kbE, Nat.testBit_and, Nat.testBit_or, Bool.and_eq_true, Bool.or_eq_true, Rhs.ev]
+    split
+    · exact ⟨fun h => h2.1 h.1, fun h => .inl (h2.2 h)⟩
+    · exact ⟨fun h => h3.1 h.2, fun h => .inr (h3.2 h)⟩
+
+def kbR (A : Abs) (n : Nat) (w : Width) (r : Rhs) : List (Nat × Nat × Nat) :=
+  let p := kbE A w r
+  if p.1 = 0 ∧ p.2 = 2 ^ w.bits - 1 then [] else [(n, p)]
+
+theorem kbR_on {m : Mem} {n : Nat} {w : Width} (h : A.on ρ m) (r : Rhs) (e : ρ n = Val.mk w (r.ev ρ w)) : ∀ p ∈ kbR A n w r, Bits p.2 (sig ρ p.1).toNat := by
+  have h1 : (sig ρ n).toNat = (r.ev ρ w).toNat := by unfold sig; rw [e, mk_at64, zx_toNat]
+  intro p hp
+  unfold kbR at hp
+  dsimp only at hp
+  split at hp
+  · cases hp
+  · rw [List.mem_singleton] at hp
+    subst hp
+    dsimp only
+    rw [h1]
+    exact kbE_on h w r
 
 def Abs.bind (M : List Nat) (A : Abs) (n : Nat) (w : Width) (r : Rhs) : Abs :=
   let B := A.push n w (aR M A w r)
-  { B with fs := extra M A n w r ++ B.fs, ds := noteDef n w r ++ B.ds, lt := less M A n w r ++ B.lt }
+  { B with fs := extra M A n w r ++ B.fs, ds := noteDef n w r ++ B.ds, lt := less M A n w r ++ B.lt, bit := kbR A n w r ++ B.bit }
 
 theorem Good.bind {n : Nat} {m : Mem} (h : Good n A ρ m) {r : Rhs} (hb : rbelow n r = true) (w : Width) :
     Good (n + 1) (A.bind M n w r) (ρ.set n (Val.mk w (r.ev ρ w))) m := by
@@ -761,13 +1301,14 @@ theorem Good.bind {n : Nat} {m : Mem} (h : Good n A ρ m) {r : Rhs} (hb : rbelow
   have h3 := aR_on (M := M) (h ρ' h1) r w
   rw [← rev_agree h1 r hb w] at h2
   have h4 := push_on (h ρ' h1) h3 h2
-  refine ⟨h4.vs, AllOn.app (extra_on (h ρ' h1) r h2) h4.fs, h4.z, fun p hp => ?_, h4.up, fun p hp => (List.mem_append.1 hp).elim (less_on (h ρ' h1) r h2 p) (h4.lt p)⟩
+  refine ⟨h4.vs, AllOn.app (extra_on (h ρ' h1) r h2) h4.fs, h4.z, fun p hp => ?_, h4.up, fun p hp => (List.mem_append.1 hp).elim (less_on (h ρ' h1) r h2 p) (h4.lt p), h4.le,
+    fun p hp => (List.mem_append.1 hp).elim (kbR_on (h ρ' h1) r h2 p) (h4.bit p)⟩
   rcases List.mem_append.1 hp with hp | hp
   · unfold noteDef at hp
     split at hp
-    · rw [List.mem_singleton] at hp; subst hp; exact h2
-    · rw [List.mem_singleton] at hp; subst hp; exact h2
-    · cases hp
+    all_goals first
+      | (rw [List.mem_singleton] at hp; subst hp; exact h2)
+      | cases hp
   · exact h4.ds p hp
 
 theorem Good.any {n : Nat} {m : Mem} (h : Good n A ρ m) (w : Width) (v : BitVec w.bits) :

@@ -248,7 +248,7 @@ theorem asF_ok {T' : Types} (hO : FloatsOk T' V.F) (t : T) : ∀ f, asF D t = so
     unfold asF at h
     cases ha : isF a <;> rw [ha] at h <;> cases h
     obtain ⟨x, hx⟩ := isF_ok (V := V) ha
-    refine ⟨x, ?_, hx⟩
+    refine ⟨x, ?_, (foldA_ok hD a).trans hx⟩
     show U (unF (a.den V)) = _
     rw [hx, unF_F64]
   | tot o k a b ha _ =>

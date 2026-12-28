@@ -211,7 +211,28 @@ theorem valI_shiftReg {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : St
   | lsl => cases h; exact valOk_keep _ (fun _ => rfl) ((congrArg _ h1).trans (mask_zx _ _))
   | lsr => cases h; exact valOk_keep _ (fun _ => rfl) ((congrArg _ h2).trans (mask_zx _ _))
   | asr => cases h; exact valOk_keep _ (fun _ => rfl) ((congrArg _ h3).trans (mask_zx _ _))
-  | ror => cases h
+  | ror =>
+    cases h
+    refine valOk_keep _ (fun _ => rfl) ?_
+    have h4 := shift_eq w .ror (a.ev ρ w) (s.readGpr rm w).toNat
+    rw [← rdE_ok hr ha, hk] at h4
+    exact (congrArg _ h4).trans (mask_zx _ _)
+
+theorem valI_bitOp {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+    {op : BitOp} {w : Width} {rd rn : Reg} {v : VI}
+    (h : valI st (.bitOp op w rd rn) = some v) : ValOk ρ s (.bitOp op w rd rn) v := by
+  simp only [valI] at h
+  split at h
+  · cases h
+  · rename_i hc
+    simp only [Bool.and_eq_true, beq_iff_eq, not_and] at hc
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨a, ha, rfl⟩ := h
+    refine valOk_keep (evalBitOp op w (s.readGpr rn w)) (fun raw => ?_) ?_
+    · unfold execInstr
+      cases op <;> cases w <;> first | rfl | exact absurd rfl (hc rfl)
+    · rw [rdE_ok hr ha, maskWidth_eq]
+      cases w <;> rfl
 
 theorem valI_mul {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
     {i : Instr} {v : VI} (h : valI st i = some v)
@@ -401,6 +422,7 @@ theorem valI_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State
   | logicImm op w rd rn n immr imms => exact valI_logicImm hr h
   | logicReg op w rd rn rm sh k => exact valI_logicReg hr h
   | shiftReg op w rd rn rm => exact valI_shiftReg hr h
+  | bitOp op w rd rn => exact valI_bitOp hr h
   | madd w rd rn rm ra => exact valI_mul hr h (.inl ⟨_, _, _, _, _, .inl rfl⟩)
   | msub w rd rn rm ra => exact valI_mul hr h (.inl ⟨_, _, _, _, _, .inr rfl⟩)
   | umaddl rd rn rm ra => exact valI_mul hr h (.inr ⟨_, _, _, _, .inl rfl⟩)

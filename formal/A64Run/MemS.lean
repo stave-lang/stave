@@ -57,7 +57,7 @@ theorem core_write {u : Fn} {s0 : State} (hw : World u s0) {ρ : Env} {st : St} 
     (hc : ∀ c, c ∈ cells → CellOk u ρ s0 s' c) : Core u ρ s0 { st with cells := cells } s' where
   regs := fun r hr => by rw [hs.gpr]; exact h.regs r hr
   fl := fun c g hk => by rw [hs.nzcv]; exact h.fl c g hk
-  vec := h.vec.keep hs.vregs fun _ => rfl
+  vec := h.vec.keep hs.vregs fun _ => ⟨rfl, id, fun _ => id⟩
   sp := by rw [hs.sp]; exact h.sp
   spLe := h.spLe
   cells := hc
@@ -93,7 +93,7 @@ theorem rvOf_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (
     · rfl
     · exact ⟨rfl, rfl⟩
   · rename_i h31
-    have hv := hr r.toNat (toNat_lt h31)
+    have hv := (hr r.toNat (toNat_lt h31)).1
     cases hg : getR st.regs r.toNat with
     | full e =>
       rw [hg] at hv
@@ -123,6 +123,9 @@ theorem rvOf_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (
       · trivial
       · exact hx.trans hv
     | page i => cases w <;> trivial
+    | roPage _ _ _ => cases w <;> trivial
+    | ro _ _ => cases w <;> trivial
+    | gpage _ _ => cases w <;> trivial
     | junk => cases w <;> trivial
 
 theorem rvE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {w : Width} {rv : RV} {e : E} {x : BitVec 64}
@@ -342,6 +345,102 @@ theorem findCell_mem {o : Nat} {w : Width} {cs : List Cell} {v : RV} (h : findCe
       exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (ih h)
 
+theorem partCell_mem {o : Nat} {cs : List Cell} {e : E} (h : partCell o cs = some e) :
+    ∃ w, ⟨o, w, .full e⟩ ∈ cs ∨ ⟨o, w, .low e⟩ ∈ cs := by
+  have key : ∀ v, (findCell o .x cs).or (findCell o .w cs) = some v → ∃ w, ⟨o, w, v⟩ ∈ cs := by
+    intro v hv
+    cases hx : findCell o .x cs with
+    | some v' =>
+      rw [hx] at hv
+      cases hv
+      exact ⟨.x, findCell_mem hx⟩
+    | none =>
+      rw [hx] at hv
+      exact ⟨.w, findCell_mem hv⟩
+  unfold partCell at h
+  split at h
+  · rename_i e' he
+    cases h
+    obtain ⟨w, hw⟩ := key _ he
+    exact ⟨w, .inl hw⟩
+  · rename_i e' he
+    cases h
+    obtain ⟨w, hw⟩ := key _ he
+    exact ⟨w, .inr hw⟩
+  · cases h
+
+theorem part_bytes {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} {o : Nat} {e : E} (h : partCell o st.cells = some e)
+    (hc : Core u ρ s0 st s) : ∃ v : BitVec 64, v.setWidth 32 = e.ev ρ .w ∧
+      ∀ i, i < 4 → s.mem (bot u s0 + BitVec.ofNat 64 o + BitVec.ofNat 64 i) = some (byteOf v i) := by
+  obtain ⟨w, hw⟩ := partCell_mem h
+  have h4 : 4 ≤ bytesOf w := by cases w <;> decide
+  rcases hw with hw | hw
+  · obtain ⟨⟨v, h1, h2⟩, _, _⟩ := hc.cells _ hw
+    refine ⟨v, h1.2, fun i hi => ?_⟩
+    rw [add_off]
+    exact h2 i (Nat.lt_of_lt_of_le hi h4)
+  · obtain ⟨⟨v, h1, h2⟩, _, _⟩ := hc.cells _ hw
+    refine ⟨v, h1, fun i hi => ?_⟩
+    rw [add_off]
+    exact h2 i (Nat.lt_of_lt_of_le hi h4)
+
+theorem part_read {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} {o : Nat} {e : E} (h : partCell o st.cells = some e)
+    (hc : Core u ρ s0 st s) : readMem s .w (bot u s0 + BitVec.ofNat 64 o) = some (zx .w (e.ev ρ .w)) := by
+  obtain ⟨v, h1, h2⟩ := part_bytes h hc
+  have := read32 s _ v h2
+  show (s.readU32 _).map _ = _
+  rw [this, h1]
+  rfl
+
+theorem read16 (s : State) (a v : BitVec 64) (h : ∀ i, i < 4 → s.mem (a + BitVec.ofNat 64 i) = some (byteOf v i)) :
+    s.readU16 a = some (v.setWidth 16) := by
+  have h0 := h 0 (by decide)
+  have h1 := h 1 (by decide)
+  rw [show a + BitVec.ofNat 64 0 = a by simp] at h0
+  unfold State.readU16
+  rw [h0]
+  simp only [h1, Option.bind_eq_bind, Option.bind_some, Option.pure_def]
+  congr 1
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have big (k j : Nat) (h : 8 ≤ j) : (byteOf v k).getLsbD j = false := BitVec.getLsbD_of_ge _ _ h
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  by_cases h : i < 8
+  · rw [getLsbD_byteOf v 0 i h]
+    simp [h]
+  · rw [big 0 i (by omega), getLsbD_byteOf v 1 (i - 8) (by omega), show 8 * 1 + (i - 8) = i by omega]
+    simp [h, show i - 8 < 16 by omega]
+
+theorem cut_and (v : BitVec 64) (x : BitVec 32) (h : v.setWidth 32 = x) (n : Nat) (hn : n ≤ 32) :
+    (v.setWidth n).setWidth 64 = (x &&& BitVec.ofNat 32 (2 ^ n - 1)).setWidth 64 := by
+  subst h
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofNat, hi, decide_true, Bool.true_and, Nat.testBit_two_pow_sub_one]
+  by_cases h1 : i < n
+  · simp [h1, show i < 32 by omega]
+  · simp [h1]
+
+theorem narrow_read {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} {o n : Nat} {e : E} {mw : MemWidth}
+    (hm : lowMask mw = some n) (h : partCell o st.cells = some e) (hc : Core u ρ s0 st s) :
+    readMem s mw (bot u s0 + BitVec.ofNat 64 o) = some (zx .w ((E.bin .and e (.lit n)).ev ρ .w)) := by
+  obtain ⟨v, h1, h2⟩ := part_bytes h hc
+  cases mw with
+  | b =>
+    cases hm
+    have h0 := h2 0 (by decide)
+    rw [show bot u s0 + BitVec.ofNat 64 o + BitVec.ofNat 64 0 = bot u s0 + BitVec.ofNat 64 o by simp] at h0
+    show (s.mem _).map _ = _
+    rw [h0]
+    exact congrArg some (cut_and v _ h1 8 (by decide))
+  | h =>
+    cases hm
+    show (s.readU16 _).map _ = _
+    rw [read16 s _ v h2]
+    exact congrArg some (cut_and v _ h1 16 (by decide))
+  | w => cases hm
+  | x => cases hm
+
 theorem var_ev {ρ : Env} {n : Nat} {w : Width} {x : BitVec w.bits} (h : ρ n = Val.mk w x) :
     zx w x = (E.var w n).ev ρ .x ∧ (zx w x).setWidth 32 = (E.var w n).ev ρ .w := by
   have hv : x = (E.var w n).ev ρ w := by
@@ -422,7 +521,24 @@ theorem getCell_ok {u : Fn} {s0 : State} {ρ : Env} {st : St} {m : Mem} {s : Sta
             ⟨s.nzcv, wrt_keep s rt .w _ _ _ (by rw [mask_zx, hval ρ' hρ]; rfl), rfl⟩
           exact ⟨_, st', ρ', p', by rw [heff']; exact h2, h3, h4, fun C F => h5 C F m⟩
         · cases h
-      · cases h
+      · clear load
+        cases w with
+        | x => cases h
+        | w =>
+          cases hf : partCell o st.cells with
+          | none => rw [hf] at h; cases h
+          | some e =>
+          rw [hf] at h
+          left
+          have h2 := part_read hf (hr.core ρ hrr)
+          have hval : ∀ ρ', Agree st.n ρ' ρ → e.ev ρ .w = e.ev ρ' .w := by
+            intro ρ' hρ
+            have h3 := congrArg (of64 .w) (Option.some.inj ((part_read hf (hr.core ρ' hρ)).symm.trans h2))
+            rw [of64_zx, of64_zx] at h3
+            exact h3.symm
+          obtain ⟨st', ρ', p', h3, h4, h5⟩ := commit_ok (s' := s.writeGpr rt .w (zx .w (e.ev ρ .w))) h hr fun ρ' hρ =>
+            ⟨s.nzcv, wrt_keep s rt .w _ _ _ (by rw [mask_zx, hval ρ' hρ]; rfl), rfl⟩
+          exact ⟨_, st', ρ', p', by rw [heff']; exact h2, h3, h4, fun C F => h5 C F m⟩
     · split at h
       · rename_i hz
         refine load (.lit (o - u.lo)) ?_ hz.2 h

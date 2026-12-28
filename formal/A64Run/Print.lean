@@ -62,6 +62,7 @@ partial def pe (ns : Names) (w : Width) (e : E) : String × Nat :=
     | .shl => (s!"{pi ns w a} <<< ({pa ns w b}.toNat % {w.bits})", 0)
     | .shr => (s!"{pi ns w a} >>> ({pa ns w b}.toNat % {w.bits})", 0)
     | .sar => (s!"{pa ns w a}.sshiftRight ({pa ns w b}.toNat % {w.bits})", 1)
+    | .ror => (s!"(if {pa ns w b}.toNat % {w.bits} = 0 then {pa ns w a} else ror {pa ns w a} ({pa ns w b}.toNat % {w.bits}))", 1)
   | .shi o a k =>
     match o with
     | .lsl => (s!"{pi ns w a} <<< {k}", 0)
@@ -79,6 +80,11 @@ partial def pe (ns : Names) (w : Width) (e : E) : String × Nat :=
     match w with
     | .x => (t, 1)
     | .w => (s!"({t}).setWidth 32", 1)
+  | .bit op a =>
+    let opS := match op with
+      | .rbit => ".rbit" | .rev16 => ".rev16" | .rev32 => ".rev32" | .rev64 => ".rev64" | .clz => ".clz"
+    let wS := match w with | .w => ".w" | .x => ".x"
+    (s!"evBit {opS} {wS} {pa ns w a}", 1)
 
 end
 
@@ -114,6 +120,7 @@ def usesE (n : Nat) : E → Nat
   | .low a => usesE n a
   | .sx a => usesE n a
   | .mulh _ a b => usesE n a + usesE n b
+  | .bit _ a => usesE n a
 
 def usesC (n : Nat) : Cnd → Nat
   | .tt => 0

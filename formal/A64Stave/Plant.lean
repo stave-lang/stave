@@ -101,6 +101,15 @@ def swap : Prog → Prog
   | .ite c a b => .ite c b a
   | p => p
 
+def site (h : Nat) (g : Site → Site) (c : Cert) : Cert := { c with sites := c.sites.zipIdx.map fun (s, i) => if i + 1 == h then g s else s }
+
+def cell (h k : Nat) (x : Cl) : Cert → Cert := site h fun s => { s with cells := s.cells.set k x }
+
+def zeros (h : Nat) (zs : List Nat) : Cert → Cert := site h fun s => { s with zs := zs }
+
+def loc (h k : Nat) (g : Vid × Loc → Vid × Loc) : Cert → Cert :=
+  site h fun s => { s with locs := s.locs.zipIdx.map fun (l, i) => if i == k then g l else l }
+
 def jump (g : Nat → List (A64.Width × A64Run.E) → Prog) : Prog → Prog
   | .jump h as => g h as
   | p => p
@@ -112,6 +121,7 @@ open Lean Meta Elab Command
 syntax "refused_ir " ident ident term : command
 syntax "refused_model " ident ident term : command
 syntax "refused_cert " ident ident term : command
+syntax "refused_marks " ident ident term : command
 
 structure Plant.Case where
   M : Ir.Module
@@ -126,7 +136,7 @@ def Plant.Case.run (c : Plant.Case) : Except Why Unit :=
   | none => A64Stave.run c.M c.f c.u c.ps c.cert
   | some k => do
     let _ ← runK true c.M c.f c.u c.ps c.cert
-    if markOk c.u c.ps c.cert.gs.length k.callees k.loose k.heads then .ok () else .error (.nan (markText c.u c.ps k))
+    if markOk c.u c.ps c.cert.gs.length k.callees k.loose k.heads k.wide then .ok () else .error (.nan (markText c.u c.ps k))
 
 def Plant.names (f : Name) : MetaM (Name × Name) := do
   let some (_, c, _) := (← getConstInfo (.str f "accepted")).type.eq? | throwError "no theorem {f}.accepted"
@@ -153,6 +163,7 @@ unsafe def Plant.caseImpl (f : Name) : MetaM Plant.Case := do
 unsafe def Plant.evalImpl (kind : Name) (c : Plant.Case) (g : Expr) : MetaM Plant.Case := do
   match kind with
   | `ir => return { c with M := Plant.fn c.M c.f (← evalExpr (Fn → Fn) (← inferType g) g) }
+  | `marks => return { c with marks := c.marks.map (← evalExpr (Marks → Marks) (← inferType g) g) }
   | `model => return { c with ps := (← evalExpr (List Prog → List Prog) (← inferType g) g) c.ps }
   | _ => return { c with cert := (← evalExpr (Cert → Cert) (← inferType g) g) c.cert }
 
@@ -165,6 +176,7 @@ def Plant.state (kind : Name) (f n : Ident) (g : Lean.Term) : CommandElabM Unit 
   let ty ← match kind with
     | `ir => `(Ir.Fn → Ir.Fn)
     | `model => `(List A64Run.Prog → List A64Run.Prog)
+    | `marks => `(A64Stave.Marks → A64Stave.Marks)
     | _ => `(A64Stave.Cert → A64Stave.Cert)
   let r ← liftTermElabM do
     let e ← Term.elabTermEnsuringType g (← Term.elabType ty)
@@ -176,6 +188,7 @@ def Plant.state (kind : Name) (f n : Ident) (g : Lean.Term) : CommandElabM Unit 
   let .error w := r | throwErrorAt n "{nm.getId}: ACCEPTED"
   let goal ← if fl then match kind with
     | `ir => `(A64Stave.checkF (Plant.fn $M $i $g) $i $(sub "unit") $(sub "progs") $(sub "cert") $(sub "marks") = false)
+    | `marks => `(A64Stave.checkF $M $i $(sub "unit") $(sub "progs") $(sub "cert") ($g $(sub "marks")) = false)
     | `model => `(A64Stave.checkF $M $i $(sub "unit") ($g $(sub "progs")) $(sub "cert") $(sub "marks") = false)
     | _ => `(A64Stave.checkF $M $i $(sub "unit") $(sub "progs") ($g $(sub "cert")) $(sub "marks") = false)
   else match kind with
@@ -189,5 +202,6 @@ elab_rules : command
   | `(refused_ir $f:ident $n:ident $g:term) => Plant.state `ir f n g
   | `(refused_model $f:ident $n:ident $g:term) => Plant.state `model f n g
   | `(refused_cert $f:ident $n:ident $g:term) => Plant.state `cert f n g
+  | `(refused_marks $f:ident $n:ident $g:term) => Plant.state `marks f n g
 
 end A64Stave

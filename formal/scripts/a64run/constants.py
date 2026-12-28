@@ -5,7 +5,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', '..', 'A64Run'), os.path.join(HERE, '..', '..', 'A64Stave')]
 import lift, objects
 
-ADRP, ADD, LDST64, LDST128, CALL = 275, 277, 286, 299, 283
+ADRP, ADD, LDST64, LDST128, CALL, JUMP = 275, 277, 286, 299, 283, 282
 RET, LDR_D1, LDR_D2, LDR_X1, LDR_Q1, ADD_X0 = 0xd65f03c0, 0xfd400001, 0xfd400002, 0xf9400001, 0x3dc00001, 0x91000000
 PAGE0, PAGE1 = 0x90000000, 0x90000001
 LOCAL, GLOBAL, WEAK, UNIQUE = 0, 1, 2, 10
@@ -47,6 +47,8 @@ def elf(words, data, relocs, symbols, moved=()):
 HALF, TWO = struct.pack('<d', 0.5), struct.pack('<d', -2.0)
 ROD = [('.rodata.cst8', RO, HALF + TWO, 8)]
 SEC = [('', 3, 2, 0, 0)]
+ROQ = [('.rodata.cst16', RO, HALF + TWO + TWO + HALF, 16)]
+Q1, B8, B0, G = [PAGE0, LDR_Q1, RET], 0x14000002, 0x14000000, [('g', 0x12, 1, 8, 8)]
 ONE = [PAGE0, LDR_D1, RET]
 
 
@@ -82,9 +84,21 @@ CASES = {
     'before the start': (elf(ONE, ROD, pair(-8), SEC), ['!wide:.rodata.cst8+-0x8'] * 2 + ['d65f03c0']),
     'misaligned': (elf(ONE, ROD, pair(4), SEC), ['!wide:.rodata.cst8+0x4'] * 2 + ['d65f03c0']),
     'loose section': (elf(ONE, [('.rodata', RO, HALF, 4)], pair(), SEC), ['!wide:.rodata'] * 2 + ['d65f03c0']),
-    'general register': (elf([PAGE0, LDR_X1, RET], ROD, pair(), SEC), ['!wide:.rodata.cst8'] * 2 + ['d65f03c0']),
+    'general register': (elf([PAGE0, LDR_X1, RET], ROD, pair(), SEC), ['%page:0:0', '%memlo:x:1:0:0', 'd65f03c0', '*' + (HALF + TWO).hex(), '@0:0:0']),
     'sixteen bytes': (elf([PAGE0, LDR_Q1, RET], ROD, pair(second=LDST128), SEC), ['!wide:.rodata.cst8'] * 2 + ['d65f03c0']),
-    'table': (elf([PAGE0, ADD_X0, LDR_D1, RET], ROD, pair(second=ADD), SEC), ['!table:.rodata.cst8'] * 2 + ['fd400001', 'd65f03c0']),
+    'sixteen aligned': (elf(Q1, ROQ, pair(second=LDST128), SEC), ['%page:0:0', '%ldrq:1:0:0', 'd65f03c0', '=3fe0000000000000', '=c000000000000000']),
+    'sixteen second': (elf(Q1, ROQ, pair(16, second=LDST128), SEC), ['%page:0:0', '%ldrq:1:0:0', 'd65f03c0', '=c000000000000000', '=3fe0000000000000']),
+    'sixteen halfway': (elf(Q1, ROQ, pair(8, second=LDST128), SEC), ['!wide:.rodata.cst16+0x8'] * 2 + ['d65f03c0']),
+    'sixteen past the end': (elf(Q1, ROQ, pair(32, second=LDST128), SEC), ['!wide:.rodata.cst16+0x20'] * 2 + ['d65f03c0']),
+    'sixteen address': (elf(Q1, ROQ, pair(second=LDST128), SEC, [8]), ['!moved:.rodata.cst16'] * 2 + ['d65f03c0']),
+    'sixteen writable': (elf(Q1, [('.data', RW, HALF + TWO, 16)], pair(second=LDST128), SEC), ['!write:.data'] * 2 + ['d65f03c0']),
+    'eight and sixteen': (elf([PAGE0, LDR_Q1, LDR_D2, RET], ROQ, [*pair(second=LDST128), (2, LDST64, 0, 0)], SEC), ['%page:0:0', '%ldrq:1:0:0', '%ldrd:2:0:0', 'd65f03c0', '=3fe0000000000000', '=c000000000000000']),
+    'tail inside the section': (elf([RET, B8 - 1], ROD, [], G), ['d65f03c0', '%tail:0']),
+    'tail to itself': (elf([RET, B0], ROD, [(1, JUMP, -1, 0)], G), ['d65f03c0', '!tail:f']),
+    'tail to a function': (elf([RET, B0], ROD, [(1, JUMP, 0, 0)], G), ['d65f03c0', '%tail:0']),
+    'jump inside': (elf([B8, RET, RET], ROD, [], [('g', 0x12, 1, 12, 8)]), ['14000002', 'd65f03c0', 'd65f03c0']),
+    'jump to no function': (elf([RET, B8], ROD, [], G), ['d65f03c0', '14000002']),
+    'table': (elf([PAGE0, ADD_X0, LDR_D1, RET], ROD, pair(second=ADD), SEC), ['%page:0:0', '%addlo:0:0:0', 'fd400001', 'd65f03c0', '*' + (HALF + TWO).hex(), '@0:0:0']),
 }
 
 

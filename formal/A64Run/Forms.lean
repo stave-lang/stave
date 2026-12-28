@@ -201,7 +201,7 @@ theorem ptrRead {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (
   · rename_i h31
     refine ⟨h31, ?_⟩
     rw [readGpr_eq]
-    have hv := hr r.toNat (toNat_lt h31)
+    have hv := (hr r.toNat (toNat_lt h31)).1
     split at hp
     · rename_i k heq
       cases hp
@@ -236,12 +236,124 @@ theorem formI_diff {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State
     · cases h
   · cases h
 
+theorem and_wide (x y : BitVec 64) (h : x = (x.setWidth 32).setWidth 64) : x &&& y = x &&& (y.setWidth 32).setWidth 64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [h]
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  by_cases h32 : i < 32 <;> simp [h32]
+
+theorem and_cap (x y : BitVec 64) {b k : Nat} (h : x.toNat < 2 ^ b) (hk : b + k ≤ 32) :
+    x &&& y >>> k = x &&& ((y.setWidth 32).setWidth 64) >>> k := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth]
+  by_cases hb : i < b
+  · rw [decide_eq_true (show k + i < 64 by omega), decide_eq_true (show k + i < 32 by omega), Bool.true_and, Bool.true_and]
+  · rw [show x.getLsbD i = false from Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le h (Nat.pow_le_pow_right (by decide) (by omega))),
+      Bool.false_and, Bool.false_and]
+
+theorem andLow_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s) {rn rm : Reg} {e : E}
+    (h : andLow (rdE st rn .x) (rdE st rn .w) (rdE st rm .x) (rdE st rm .w) = some e) :
+    s.readGpr rn .x &&& s.readGpr rm .x = e.ev ρ .x := by
+  have lo {r : Reg} {a : E} (ha : rdE st r .w = some a) : (s.readGpr r .x).setWidth 32 = a.ev ρ .w := by
+    have h1 := congrArg (of64 .w) (rdE_ok hr ha)
+    rw [readGpr_eq, of64_zx, of64_zx] at h1
+    rw [readGpr_eq]
+    exact h1
+  have up {r : Reg} {a : E} (ha : rdE st r .x = some a) (hw : a.isW = true) :
+      s.readGpr r .x = ((s.readGpr r .x).setWidth 32).setWidth 64 := by
+    have h1 : s.readGpr r .x = a.ev ρ .x := rdE_ok hr ha
+    have h2 : a.ev ρ .x = (a.ev ρ .w).setWidth 64 := isW_ev ρ a hw
+    rw [h1, h2]
+    exact (congrArg (BitVec.setWidth 64) (of64_zx .w (a.ev ρ .w))).symm
+  unfold andLow at h
+  split at h
+  · rename_i a ha _
+    split at h
+    · rename_i hw
+      simp only [Option.map_eq_some_iff] at h
+      obtain ⟨b, hb, rfl⟩ := h
+      rw [and_wide _ _ (up ha hw), lo hb, show s.readGpr rn .x = a.ev ρ .x from rdE_ok hr ha]
+      rfl
+    · cases h
+  · rename_i b _ hb
+    split at h
+    · rename_i hw
+      simp only [Option.map_eq_some_iff] at h
+      obtain ⟨a, ha, rfl⟩ := h
+      rw [BitVec.and_comm, and_wide _ _ (up hb hw), lo ha, show s.readGpr rm .x = b.ev ρ .x from rdE_ok hr hb]
+      exact BitVec.and_comm _ _
+    · cases h
+  · cases h
+
+theorem formI_and {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+    {op : LogicOp} {rd rn rm : Reg} {sh : ShiftKind} {k : BitVec 6} {v : VI}
+    (h : formI st (.logicReg op .x rd rn rm sh k) = some v) : ValOk ρ s (.logicReg op .x rd rn rm sh k) v := by
+  simp only [formI] at h
+  split at h
+  · rename_i hc
+    obtain ⟨hop, rfl⟩ := hc
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨e, he, rfl⟩ := h
+    intro raw
+    have hs : (priv_step% applyShift) .x sh (s.readGpr rm .x) (0#6).toNat = s.readGpr rm .x := by
+      exact (shift_eq .x sh (s.readGpr rm .x) 0).trans rfl
+    have hv : logRaw op (of64 .x (s.readGpr rn .x)) (of64 .x ((priv_step% applyShift) .x sh (s.readGpr rm .x) (0#6).toNat)) = e.ev ρ .x := by
+      rw [hs, ← andLow_ok hr he]
+      rcases hop with rfl | rfl <;> rfl
+    obtain ⟨nz, h1, h2⟩ := logic_ok (s := s) op .x _ _ _ hv rd
+    exact ⟨nz, Eq.trans rfl (congrArg StepOut.next h1), h2⟩
+  · split at h
+    · rename_i hc
+      obtain ⟨hop, rfl, hn31⟩ := hc
+      split at h
+      · rename_i b a c hb ha hc
+        split at h
+        · rename_i hbk
+          cases h
+          intro raw
+          have h64 : k.toNat < 64 := k.isLt
+          have hx : s.readGpr rn .x = a.ev ρ .x := rdE_ok hr ha
+          have hlt : (s.readGpr rn .x).toNat < 2 ^ b := by
+            rw [readGpr_eq]
+            exact (hr rn.toNat (toNat_lt hn31)).2.2 b hb
+          have hs : (priv_step% applyShift) .x .lsr (s.readGpr rm .x) k.toNat = s.readGpr rm .x >>> k.toNat := by
+            refine (shift_eq .x .lsr (s.readGpr rm .x) k.toNat).trans ?_
+            show (if k.toNat % Width.x.bits = 0 then s.readGpr rm .x else evShi .lsr (s.readGpr rm .x) (k.toNat % Width.x.bits)) = _
+            rw [show k.toNat % Width.x.bits = k.toNat from Nat.mod_eq_of_lt h64]
+            split
+            · rename_i h0
+              rw [h0, BitVec.ushiftRight_zero]
+            · rfl
+          have hlo : (s.readGpr rm .x).setWidth 32 = c.ev ρ .w := by
+            have h1 := congrArg (of64 .w) (rdE_ok hr hc)
+            rw [readGpr_eq, of64_zx, of64_zx] at h1
+            rw [readGpr_eq]
+            exact h1
+          have hv : logRaw op (of64 .x (s.readGpr rn .x)) (of64 .x ((priv_step% applyShift) .x .lsr (s.readGpr rm .x) k.toNat)) =
+              (E.bin .and a (.shi .lsr (.low c) k.toNat)).ev ρ .x := by
+            have h1 : s.readGpr rn .x &&& s.readGpr rm .x >>> k.toNat = s.readGpr rn .x &&& ((s.readGpr rm .x).setWidth 32).setWidth 64 >>> k.toNat :=
+              and_cap _ _ hlt hbk
+            rw [hs]
+            refine Eq.trans ?_ (h1.trans (by rw [hx, hlo]; rfl))
+            rcases hop with rfl | rfl <;> rfl
+          obtain ⟨nz, h1, h2⟩ := logic_ok (s := s) op .x _ _ _ hv rd
+          exact ⟨nz, Eq.trans rfl (congrArg StepOut.next h1), h2⟩
+        · cases h
+      · cases h
+    · cases h
+
 theorem formI_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
     {i : Instr} {v : VI} (h : formI st i = some v) : ValOk ρ s i v := by
   cases i with
   | addSubExt op w rd rn rm x k => exact formI_ext hr h
   | addSubReg op w rd rn rm sh k =>
     cases op <;> cases w <;> cases sh <;> first | cases h | exact formI_diff hr h
+  | logicReg op w rd rn rm sh k =>
+    cases w
+    · cases h
+    · exact formI_and hr h
   | _ => cases h
 
 theorem valF_sound {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)

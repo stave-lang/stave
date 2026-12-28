@@ -223,10 +223,44 @@ theorem okV_ok {ρ ρ' : Env} {as : List (Width × E)} {s0 : State} {t c : RV} {
     rfl
   · cases h
 
+theorem okVec_held {as : List (Width × E)} {t cur : List (Nat × RV)} (h : okVec as t cur = true) {k : Nat} (hk : k < 128)
+    (ht : getR t (k + 128) = .init k) : getR cur (k + 128) = .init k := by
+  unfold okVec at h
+  rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true] at h
+  have h3 := h.1 _ (getR_mem ht (by simp only [ne_eq, RV.init.injEq]; omega))
+  rw [Bool.or_eq_true] at h3
+  have h4 := h3.resolve_left fun hb => by
+    have := Nat.le_of_ble_eq_true hb
+    omega
+  dsimp only at h4
+  rw [ht] at h4
+  generalize getR cur (k + 128) = c at h4
+  cases c with
+  | init j =>
+    have h5 : (k == j) = true := h4
+    rw [eq_of_beq h5]
+  | full e => cases e <;> cases h4
+  | _ => cases h4
+
+theorem okVec_cap {as : List (Width × E)} {t cur : List (Nat × RV)} (h : okVec as t cur = true) {k b : Nat} :
+    getR t (k + 256) ≠ .low (.lit b) := by
+  intro ht
+  unfold okVec at h
+  rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true] at h
+  have h3 := h.1 _ (getR_mem ht nofun)
+  rw [Bool.or_eq_true] at h3
+  have h4 := h3.resolve_left fun hb => by
+    have := Nat.le_of_ble_eq_true hb
+    omega
+  dsimp only at h4
+  rw [ht] at h4
+  cases h4
+
 theorem okVec_ok {ρ ρ' : Env} {as : List (Width × E)} {t cur : List (Nat × RV)} {s0 s : State} (h : okVec as t cur = true)
     (hv : VecOk ρ s0 cur s) (ha : ∀ (j : Nat) (w : Width) (e : E), as[j]? = some (w, e) → ρ' j = Val.mk w (e.ev ρ w)) :
     VecOk ρ' s0 t s := by
   intro r
+  refine ⟨?_, fun c => (hv r).2.1 (okVec_held h (by unfold vkey; omega) c), fun _ c => absurd c (okVec_cap h)⟩
   unfold okVec at h
   rw [Bool.and_eq_true, List.all_eq_true, List.all_eq_true] at h
   have big (hb : Nat.blt (vkey r) 64 = true) : False := by
@@ -235,16 +269,19 @@ theorem okVec_ok {ρ ρ' : Env} {as : List (Width × E)} {t cur : List (Nat × R
     omega
   by_cases h1 : getR t (vkey r) = .init (vkey r)
   · by_cases h2 : getR cur (vkey r) = .init (vkey r)
-    · have hc := hv r
+    · have hc := (hv r).1
       rw [h2] at hc
       rw [h1]
       exact hc
     · have h3 := h.2 _ (getR_mem rfl h2)
-      rw [Bool.or_eq_true] at h3
-      exact okV_ok (h3.resolve_left big) (hv r) ha
+      rw [Bool.or_eq_true, Bool.or_eq_true] at h3
+      refine okV_ok (h3.resolve_left fun hb => hb.elim big fun hb => ?_) (hv r).1 ha
+      have := Nat.le_of_ble_eq_true hb
+      unfold vkey at this
+      omega
   · have h3 := h.1 _ (getR_mem rfl h1)
     rw [Bool.or_eq_true] at h3
-    exact okV_ok (h3.resolve_left big) (hv r) ha
+    exact okV_ok (h3.resolve_left big) (hv r).1 ha
 
 theorem argsFor_wd {t cur : St} {ws : List Width} {j : Nat} {as : List (Width × E)} (h : argsFor t cur ws j = some as) :
     as.map Prod.fst = ws := by
@@ -293,7 +330,7 @@ theorem jump_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u :
         simp only [okHead, Bool.and_eq_true, beq_iff_eq] at hok
         obtain ⟨⟨⟨h1, h0⟩, h2⟩, h3⟩ := hok
         simp only [List.all_eq_true, List.mem_range] at h2 h3
-        refine ⟨fun r hr31 => okRV_ok (h2 r hr31) (hcore.regs r hr31) ha, fun c g hk => ?_, okVec_ok h0 hcore.vec ha, ?_, ?_, fun c hc => ?_, hcore.out, hcore.mapped⟩
+        refine ⟨fun r hr31 => ⟨okRV_ok (h2 r hr31) (hcore.regs r hr31).1 ha, fun c => (hcore.regs r hr31).2.1 (okVec_held h0 (by omega) c), fun b c => absurd c (okVec_cap h0)⟩, fun c g hk => ?_, okVec_ok h0 hcore.vec ha, ?_, ?_, fun c hc => ?_, hcore.out, hcore.mapped⟩
         · rw [hf] at hk; cases hk
         · rw [h1]; exact hcore.sp
         · rw [h1]; exact hcore.spLe
@@ -347,6 +384,25 @@ theorem res_at {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
     have h1 := (rdK_ok hr hv h).1
     cases w <;> exact h1
 
+theorem kept_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (hcore : Core u ρ s0 st s) {r : Nat}
+    (h1 : getR st.regs r = .init r ∨ getR st.regs (r + 128) = .init r) :
+    gpr s r = gpr s0 r ∧ (64 ≤ r → r < 96 → low64 s (r - 64) = low64 s0 (r - 64)) := by
+  refine ⟨?_, fun h64 h96 => ?_⟩
+  · by_cases h31 : r < 31
+    · have h2 := hcore.regs r h31
+      rcases h1 with h1 | h1
+      · rw [h1] at h2
+        exact h2.1.trans (keyReg_lt s0 (by omega))
+      · exact h2.2.1 h1
+    · rw [gpr_ge _ _ h31, gpr_ge _ _ h31]
+  · have hkey : vkey (BitVec.ofNat 5 (r - 64)) = r := key_of h64 h96
+    have h2 := hcore.vec (BitVec.ofNat 5 (r - 64))
+    rw [hkey] at h2
+    rcases h1 with h1 | h1
+    · rw [h1] at h2
+      exact h2.1
+    · exact h2.2.1 h1
+
 theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {C : Calls} {s0 : State}
     (_ : Setup img base callee u C s0) {ρ : Env} {st : St} {m : Mem} {s : State} {pc : Nat} {rn : Reg} {p : Prog} {w : BitVec 32}
     (h : retI u pc st rn = .ok p) (hr : Rel u s0 ρ st m s) (hs : step s = execInstr s w (.ret rn)) :
@@ -371,32 +427,22 @@ theorem ret_ok {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : 
             simp only [ne_eq, Decidable.not_not] at h30 hlr hsp
             subst h30
             left
+            have kept (r : Nat) (hr' : r ∈ u.sig.keep) : getR st.regs r = .init r ∨ getR st.regs (r + 128) = .init r := by
+              have h1 := List.find?_eq_none.1 hk r hr'
+              simpa only [Bool.and_eq_true, bne_iff_ne, ne_eq, ← not_or, Decidable.not_not] using h1
             refine ⟨1, s.setPc (s.readGpr 30#5 .x), Nat.le_refl _, one hs, .inl ⟨e.ev ρ u.sig.ret, ⟨?_, ?_⟩, fun _ => rfl⟩⟩
             · have h1 := res_at hcore.regs hcore.vec he
               exact h1
             · refine ⟨?_, ?_, fun r hr' => ?_, fun r hr' h64 h96 => ?_, hcore.out, hcore.mapped⟩
-              · have h1 := hcore.regs 30 (by decide)
+              · have h1 := (hcore.regs 30 (by decide)).1
                 rw [hlr] at h1
                 exact (readGpr_eq s 30#5 .x).trans h1
               · show s.sp = s0.sp
                 rw [hcore.sp, hsp]
                 unfold bot bottom
                 rw [BitVec.sub_add_cancel]
-              · show gpr s r = gpr s0 r
-                by_cases h31 : r < 31
-                · have h1 := List.find?_eq_none.1 hk r hr'
-                  simp only [bne_iff_ne, ne_eq, Decidable.not_not] at h1
-                  have h2 := hcore.regs r h31
-                  rw [h1] at h2
-                  exact h2.trans (keyReg_lt s0 (by omega))
-                · rw [gpr_ge _ _ h31, gpr_ge _ _ h31]
-              · show low64 s (r - 64) = low64 s0 (r - 64)
-                have h1 := List.find?_eq_none.1 hk r hr'
-                simp only [bne_iff_ne, ne_eq, Decidable.not_not] at h1
-                have hkey : vkey (BitVec.ofNat 5 (r - 64)) = r := key_of h64 h96
-                have h2 := hcore.vec (BitVec.ofNat 5 (r - 64))
-                rw [hkey, h1] at h2
-                exact h2
+              · exact (kept_ok hcore (kept r hr')).1
+              · exact (kept_ok hcore (kept r hr')).2 h64 h96
           · cases h
 
 theorem branch_inv {c : Cnd} {a b : Res} {p : Prog} (h : branch c a b = .ok p) :

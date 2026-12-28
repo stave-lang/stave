@@ -37,6 +37,35 @@ def one (l : String) : Except String Unit := do
     let some t := next1 s | throw s!"no step: {l}"
     same "constant" (vreg t rd = BitVec.ofNat 128 (hex v)) l
     same "other vector register" (vreg t (rd + 1#5) = 1#128) l
+  | ["v", _, v, v'] =>
+    let s : State := { State.empty with mem := code w fun _ => none, vregs := fun i => if i.val = rn.toNat then BitVec.ofNat 128 (hex v) else 1#128 }
+    let some t := next1 s | throw s!"no step: {l}"
+    same "result" (vreg t rd = BitVec.ofNat 128 (hex v')) l
+    same "other vector register" (rd + 1#5 = rn || vreg t (rd + 1#5) = 1#128) l
+  | ["l", _, v, v2, v'] =>
+    let rm := w.extractLsb' 16 5
+    let s : State := { State.empty with
+      mem := code w fun _ => none
+      vregs := fun i => if i.val = rn.toNat then BitVec.ofNat 128 (hex v) else if i.val = rm.toNat then BitVec.ofNat 128 (hex v2) else 1#128 }
+    let some t := next1 s | throw s!"no step: {l}"
+    same "result" (vreg t rd = BitVec.ofNat 128 (hex v')) l
+  | ["d", _, a, v'] =>
+    let s : State := { State.empty with
+      gprs := fun i => if i.val = rn.toNat then BitVec.ofNat 64 (hex a) else 0#64
+      mem := code w fun _ => none
+      vregs := fun _ => 1#128 }
+    let some t := next1 s | throw s!"no step: {l}"
+    same "result" (vreg t rd = BitVec.ofNat 128 (hex v')) l
+    same "other vector register" (vreg t (rd + 1#5) = 1#128) l
+  | ["q", _, a, v'] =>
+    let base := BitVec.ofNat 64 (hex a)
+    let s : State := { State.empty with
+      gprs := fun i => if i.val = rn.toNat then base else 0#64
+      mem := code w fun a => some (pattern a)
+      vregs := fun _ => 1#128 }
+    let some t := next1 s | throw s!"no step: {l}"
+    same "result" (vreg t rd = BitVec.ofNat 128 (hex v')) l
+    same "other vector register" (vreg t (rd + 1#5) = 1#128) l
   | ["s", _, a, v, v2, lo, bs] =>
     let rt2 := w.extractLsb' 10 5
     let base := BitVec.ofNat 64 (hex a)

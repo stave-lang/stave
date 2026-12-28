@@ -20,6 +20,7 @@ def closed (m : Nat) : E → Bool
   | .low a => closed m a
   | .sx a => closed m a
   | .mulh _ a b => closed m a && closed m b
+  | .bit _ a => closed m a
 
 def closedC (m : Nat) : Cnd → Bool
   | .tt => true
@@ -90,74 +91,128 @@ def markCall (cs : List Callee) (ls : List (List Bool)) (m : Nat) (tot : Bool) (
     else none
   | none => none
 
-def mark (cs : List Callee) (ls : List (List Bool)) (hs : List Nat) (wss : List (List Width)) (rw : Width) (rc : Cls) : Prog → Nat → Nat → Bool
-  | .ret e, m, _ => match markE m rw e with
+def zSet (f : Nat → Nat) (n k : Nat) : Nat → Nat := fun i => bif Nat.beq i n then k else f i
+def zPut (wd : Bool) (f : Nat → Nat) (n k : Nat) : Nat → Nat := bif wd then zSet f n k else f
+def zAt (l : List Nat) (i : Nat) : Nat := least (l.getD i 0) 3
+
+def farE (f : Nat → Nat) : Width → E → Bool
+  | .x, o => Nat.ble 3 (zG f o)
+  | .w, _ => false
+
+structure Area8 where
+  on : Bool
+  zs : List (List Nat)
+  deriving Repr
+
+def mark (cs : List Callee) (ls : List (List Bool)) (hs : List Nat) (wss : List (List Width)) (rw : Width) (rc : Cls) (wd : Area8) :
+    Prog → Nat → (Nat → Nat) → Nat → Bool
+  | .ret e, m, _, _ => match markE m rw e with
     | some b => !b || isOpen rc
     | none => false
-  | .bind w r k, m, n => match markR m w r with
-    | some b => mark cs ls hs wss rw rc k (openSet m n b) (n + 1)
+  | .bind w r k, m, f, n => match markR m w r with
+    | some b => mark cs ls hs wss rw rc wd k (openSet m n b) (zPut wd.on f n (zGR f r)) (n + 1)
     | none => false
-  | .ite c a b, m, n => closedC m c && (mark cs ls hs wss rw rc a m n && mark cs ls hs wss rw rc b m n)
-  | .jump h as, m, _ => match hs[h]?, wss[h]? with
-    | some q, some ws => widthsE as ws && argsMark m (openAt q) 0 as
+  | .ite c a b, m, f, n => closedC m c && (mark cs ls hs wss rw rc wd a m f n && mark cs ls hs wss rw rc wd b m f n)
+  | .jump h as, m, f, _ => match hs[h]?, wss[h]? with
+    | some q, some ws => widthsE as ws && (argsMark m (openAt q) 0 as && (!wd.on || zsOk f as (wd.zs.getD h [])))
     | _, _ => false
-  | .callT w g as k, m, n =>
+  | .callT w g as k, m, f, n =>
     bif Nat.ble fbase g then
-      argsMark m (fun _ => mayF w (g - fbase)) 0 as && mark cs ls hs wss rw rc k (openSet m n (opens w (g - fbase))) (n + 1)
+      argsMark m (fun _ => mayF w (g - fbase)) 0 as && mark cs ls hs wss rw rc wd k (openSet m n (opens w (g - fbase))) (zPut wd.on f n 0) (n + 1)
     else match markCall cs ls m true w g as with
-      | some b => mark cs ls hs wss rw rc k (openSet m n b) (n + 1)
+      | some b => mark cs ls hs wss rw rc wd k (openSet m n b) (zPut wd.on f n 0) (n + 1)
       | none => false
-  | .callP w g as k, m, n => match markCall cs ls m false w g as with
-    | some b => mark cs ls hs wss rw rc k (openSet m n b) (n + 1)
+  | .callP w g as k, m, f, n => match markCall cs ls m false w g as with
+    | some b => mark cs ls hs wss rw rc wd k (openSet m n b) (zPut wd.on f n 0) (n + 1)
     | none => false
-  | .load _ o k, m, n => closed m o && mark cs ls hs wss rw rc k m (n + 1)
-  | .store _ _ o v k, m, n => closed m o && (closed m v && mark cs ls hs wss rw rc k m n)
+  | .load w o k, m, f, n => closed m o && (bif wd.on then farE f w o && mark cs ls hs wss rw rc wd k (openSet m n true) (zSet f n 0) (n + 1)
+      else mark cs ls hs wss rw rc wd k m f (n + 1))
+  | .store w _ o v k, m, f, n => closed m o && ((bif wd.on then farE f w o && (markE m w v).isSome else closed m v) && mark cs ls hs wss rw rc wd k m f n)
 
 def bitsAt : Nat → List Bool → Nat
   | _, [] => 0
   | j, b :: bs => openSet (bitsAt (j + 1) bs) j b
 
-def marksOk (cs : List Callee) (ls : List (List Bool)) (hs : List Nat) (all : List (List Width)) (rw : Width) (rc : Cls) : List Nat → List (List Width) → List Prog → Bool
-  | [], [], [] => true
-  | m :: ms, ws :: wss, p :: ps => mark cs ls hs all rw rc p m ws.length && marksOk cs ls hs all rw rc ms wss ps
-  | _, _, _ => false
+def marksOk (cs : List Callee) (ls : List (List Bool)) (hs : List Nat) (all : List (List Width)) (rw : Width) (rc : Cls) (wd : Area8) :
+    Nat → List Nat → List (List Width) → List Prog → Bool
+  | _, [], [], [] => true
+  | h, m :: ms, ws :: wss, p :: ps =>
+    mark cs ls hs all rw rc wd p m (zAt (wd.zs.getD h [])) ws.length && marksOk cs ls hs all rw rc wd (h + 1) ms wss ps
+  | _, _, _, _ => false
 
-def markOk (u : A64Run.Fn) (ps : List Prog) (gs : Nat) (ls : List (List Bool)) (loose : List Bool) (hs : List Nat) : Bool :=
+def markOk (u : A64Run.Fn) (ps : List Prog) (gs : Nat) (ls : List (List Bool)) (loose : List Bool) (hs : List Nat) (wd : Area8 := ⟨false, []⟩) : Bool :=
   Nat.beq gs u.callees.length && (Nat.ble u.callees.length fbase &&
-    (Nat.beq (hs.headD 0) (bitsAt 0 loose) && marksOk u.callees ls hs (u.heads.map (·.params)) u.sig.ret (resCls u.sig) hs (u.heads.map (·.params)) ps))
+    (Nat.beq (hs.headD 0) (bitsAt 0 loose) && ((wd.zs.headD []).isEmpty &&
+      marksOk u.callees ls hs (u.heads.map (·.params)) u.sig.ret (resCls u.sig) wd 0 hs (u.heads.map (·.params)) ps)))
 
 structure Marks where
   callees : List (List Bool)
   loose : List Bool
   heads : List Nat
+  wide : Area8 := ⟨false, []⟩
 
 def checkF (M : Ir.Module) (f : Ir.FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) (k : Marks) : Bool :=
-  checkK true M f u ps cert && markOk u ps cert.gs.length k.callees k.loose k.heads
+  checkK true M f u ps cert && markOk u ps cert.gs.length k.callees k.loose k.heads k.wide
 
 def goesOpen (m : Nat) (w : Width) (e : E) : Bool := (markE m w e).getD false
 
-def flow (cs : List Callee) : Prog → Nat → Nat → List (Nat × Nat)
+def flow (cs : List Callee) (wd : Bool) : Prog → Nat → Nat → List (Nat × Nat)
   | .ret _, _, _ => []
-  | .bind w r k, m, n => flow cs k (openSet m n ((markR m w r).getD false)) (n + 1)
-  | .ite _ a b, m, n => flow cs a m n ++ flow cs b m n
+  | .bind w r k, m, n => flow cs wd k (openSet m n ((markR m w r).getD false)) (n + 1)
+  | .ite _ a b, m, n => flow cs wd a m n ++ flow cs wd b m n
   | .jump h as, m, _ => [(h, bitsAt 0 (as.map fun a => goesOpen m a.1 a.2))]
   | .callT w g _ k, m, n =>
     let b := if fbase ≤ g then opens w (g - fbase) else ((cs[g]?).map fun c => isOpen (resCls c.sig)).getD false
-    flow cs k (openSet m n b) (n + 1)
-  | .callP _ g _ k, m, n => flow cs k (openSet m n (((cs[g]?).map fun c => isOpen (resCls c.sig)).getD false)) (n + 1)
-  | .load _ _ k, m, n => flow cs k m (n + 1)
-  | .store _ _ _ _ k, m, n => flow cs k m n
+    flow cs wd k (openSet m n b) (n + 1)
+  | .callP _ g _ k, m, n => flow cs wd k (openSet m n (((cs[g]?).map fun c => isOpen (resCls c.sig)).getD false)) (n + 1)
+  | .load _ _ k, m, n => flow cs wd k (openSet m n wd) (n + 1)
+  | .store _ _ _ _ k, m, n => flow cs wd k m n
 
-def flowStep (u : A64Run.Fn) (ps : List Prog) (hs : List Nat) : List Nat :=
-  let js := ((ps.zip hs).zip (u.heads.map (·.params.length))).flatMap fun ((p, m), n) => flow u.callees p m n
+def flowStep (u : A64Run.Fn) (ps : List Prog) (wd : Bool) (hs : List Nat) : List Nat :=
+  let js := ((ps.zip hs).zip (u.heads.map (·.params.length))).flatMap fun ((p, m), n) => flow u.callees wd p m n
   hs.zipIdx.map fun (m, h) => if h = 0 then m else js.foldl (fun m j => if j.1 = h then Nat.lor m j.2 else m) m
 
-def flowLoop (u : A64Run.Fn) (ps : List Prog) : Nat → List Nat → List Nat
+def flowLoop (u : A64Run.Fn) (ps : List Prog) (wd : Bool) : Nat → List Nat → List Nat
   | 0, hs => hs
-  | k + 1, hs => let q := flowStep u ps hs; if q = hs then hs else flowLoop u ps k q
+  | k + 1, hs => let q := flowStep u ps wd hs; if q = hs then hs else flowLoop u ps wd k q
 
-def headsMark (u : A64Run.Fn) (ps : List Prog) (loose : List Bool) : List Nat :=
-  flowLoop u ps ((u.heads.map (·.params.length)).sum + 1) (u.heads.zipIdx.map fun (_, h) => if h = 0 then bitsAt 0 loose else 0)
+def headsMark (u : A64Run.Fn) (ps : List Prog) (wd : Bool) (loose : List Bool) : List Nat :=
+  flowLoop u ps wd ((u.heads.map (·.params.length)).sum + 1) (u.heads.zipIdx.map fun (_, h) => if h = 0 then bitsAt 0 loose else 0)
+
+def zFlow : Prog → (Nat → Nat) → Nat → List (Nat × List Nat)
+  | .ret _, _, _ => []
+  | .bind _ r k, f, n => let z := zGR f r; zFlow k (zSet f n z) (n + 1)
+  | .ite _ a b, f, n => zFlow a f n ++ zFlow b f n
+  | .jump h as, f, _ => [(h, as.map fun a => zG f a.2)]
+  | .callT _ _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
+  | .callP _ _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
+  | .load _ _ k, f, n => zFlow k (zSet f n 0) (n + 1)
+  | .store _ _ _ _ k, f, n => zFlow k f n
+
+def zStep (ps : List Prog) (zs : List (List Nat)) (ns : List Nat) : List (List Nat) :=
+  let js := ((ps.zip zs).zip ns).flatMap fun ((p, l), n) => zFlow p (zAt l) n
+  zs.zipIdx.map fun (l, h) => if h = 0 then l else (js.filter (·.1 == h)).foldl (fun l j => (l.zip j.2).map fun p => min p.1 p.2) l
+
+def zLoop (ps : List Prog) (ns : List Nat) : Nat → List (List Nat) → List (List Nat)
+  | 0, zs => zs.map (·.map fun _ => 0)
+  | k + 1, zs => let q := zStep ps zs ns; if q = zs then zs else zLoop ps ns k q
+
+def zeroBits (u : A64Run.Fn) (ps : List Prog) : List (List Nat) :=
+  let ns := u.heads.map (·.params.length)
+  let zs := zLoop ps ns (3 * ns.sum + 2) (ns.zipIdx.map fun (n, h) => if h = 0 then [] else List.replicate n 3)
+  zs.map fun l => if l.all (· == 0) then [] else l
+
+def allFar (ps : List Prog) (zs : List (List Nat)) (ns : List Nat) : Bool :=
+  ((ps.zip zs).zip ns).all fun ((p, l), n) => go p (zAt l) n
+where
+  go : Prog → (Nat → Nat) → Nat → Bool
+    | .bind _ r k, f, n => let z := zGR f r; go k (zSet f n z) (n + 1)
+    | .ite _ a b, f, n => go a f n && go b f n
+    | .callT _ _ _ k, f, n => go k (zSet f n 0) (n + 1)
+    | .callP _ _ _ k, f, n => go k (zSet f n 0) (n + 1)
+    | .load w o k, f, n => farE f w o && go k (zSet f n 0) (n + 1)
+    | .store w _ o _ k, f, n => farE f w o && go k f n
+    | _, _, _ => true
 
 def markWhy (cs : List Callee) (ls : List (List Bool)) (rw : Width) (rc : Cls) : Prog → Nat → Nat → Option String
   | .ret e, m, _ => if (markE m rw e).any fun b => !b || isOpen rc then none else some "the result"
@@ -181,18 +236,26 @@ def markText (u : A64Run.Fn) (ps : List Prog) (k : Marks) : String :=
   let w := ((ps.zip k.heads).zip (u.heads.map (·.params.length))).findSome? fun ((p, m), n) => markWhy u.callees k.callees u.sig.ret (resCls u.sig) p m n
   s!"the result depends on the bits of a NaN, which Stave leaves open{(w.map fun s => s!" ({s})").getD ""}"
 
-def marksOf (u : A64Run.Fn) (ps : List Prog) (ls : List (List Bool)) : Except String Marks :=
+def marksWith (u : A64Run.Fn) (ps : List Prog) (ls : List (List Bool)) (wd : Area8) : Option Marks :=
   let try_ (l : List Bool) : Option Marks :=
-    let k := ⟨ls, l, headsMark u ps l⟩
-    if markOk u ps u.callees.length ls l k.heads then some k else none
+    let k := ⟨ls, l, headsMark u ps wd.on l, wd⟩
+    if markOk u ps u.callees.length ls l k.heads wd then some k else none
   let all := looseOf u.sig
   match try_ all with
+  | some k => some k
+  | none => (try_ (all.map fun _ => false)).map fun k =>
+    (List.range all.length).foldl (fun k i => if all.getD i false then (try_ (k.loose.set i true)).getD k else k) k
+
+def marksOf (u : A64Run.Fn) (ps : List Prog) (ls : List (List Bool)) : Except String Marks :=
+  let zs := zeroBits u ps
+  let wide := u.size % 8 == 0 && u.size != 0 && allFar ps zs (u.heads.map (·.params.length))
+  match marksWith u ps ls ⟨false, []⟩ with
   | some k => .ok k
-  | none =>
-    let none_ := all.map fun _ => false
-    match try_ none_ with
-    | none => .error (markText u ps ⟨ls, none_, headsMark u ps none_⟩)
-    | some k => .ok ((List.range all.length).foldl (fun k i => if all.getD i false then (try_ (k.loose.set i true)).getD k else k) k)
+  | none => match (if wide then marksWith u ps ls ⟨true, zs⟩ else none) with
+    | some k => .ok k
+    | none =>
+      let none_ := (looseOf u.sig).map fun _ => false
+      .error (markText u ps ⟨ls, none_, headsMark u ps false none_, ⟨false, []⟩⟩)
 
 def usesF : Prog → Bool
   | .bind _ _ k => usesF k

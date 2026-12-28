@@ -114,6 +114,6 @@ def main (argv : List String) : IO UInt32 := do
     return if bad == 0 then 0 else 1
   match irText pkg M names with
   | .error w => IO.eprintln s!"the IR was not written: {w}"; return 2
-  | .ok t => IO.print s!"import A64Stave.RefineCmd\nimport IrCode.Text\n\nset_option maxRecDepth 100000\n\n{t}\n"
+  | .ok t => IO.print s!"import A64Stave.RefineCmd\nimport IrCode.Text\n\nset_option maxRecDepth 1000000\nset_option maxHeartbeats 0\n\n{t}\n"
   IO.print (opening ++ out.trimAsciiEnd.toString ++ "\n")
   return if bad == 0 then 0 else 1

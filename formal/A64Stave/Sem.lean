@@ -194,6 +194,19 @@ theorem foldL_ok {V : VE} {D : List (T × T)} (h : ∀ d ∈ D, d.1.den V = d.2.
 
 theorem fold_ok {V : VE} {D : Defs} (h : DefsOk V D) (t : T) : (fold D t).den V = t.den V := foldL_ok (h _) t
 
+theorem foldA_ok {V : VE} {D : Defs} (h : DefsOk V D) (t : T) : (foldA D t).den V = t.den V := by
+  unfold foldA
+  cases T.atom t
+  · exact fold_ok h t
+  · rfl
+
+theorem foldC_ok {V : VE} {D : Defs} (h : DefsOk V D) (t : T) : (foldC D t).den V = t.den V := by
+  unfold foldC
+  split
+  · rfl
+  · rfl
+  · exact foldA_ok h _
+
 theorem un_key (w : Width) : (un w).key.it = IT.mk false w.bits := by cases w <;> rfl
 theorem sg_key (w : Width) : (sg w).key.it = IT.mk true w.bits := by cases w <;> rfl
 theorem un_val (w : Width) (z : Int) : (un w).key.val z = .int z := by cases w <;> rfl
@@ -619,8 +632,10 @@ theorem shiT_ok (ha : a.den V = U x) {k : Nat} {o : ShiftKind} {t : T} (h : shiT
     have h2 : 0 < k := Nat.le_of_ble_eq_true hk.2
     exact or_ok hD (shrN_ok hD ha h1) (shlN_ok hD ha (by omega))
 
-theorem binT_ok (ha : a.den V = U x) (hb : b.den V = U y) (o : Bin) : (binT D w a b o).den V = U (A64Run.evBin o x y) := by
-  cases o
+theorem binT_ok {t : T} (ha : a.den V = U x) (hb : b.den V = U y) {o : Bin} (ht : binT D w a b o = some t) :
+    t.den V = U (A64Run.evBin o x y) := by
+  cases o <;> simp only [binT, Option.some.injEq, reduceCtorEq] at ht
+  all_goals subst ht
   · exact add_ok hD ha hb
   · exact sub_ok hD ha hb
   · exact mul_ok hD ha hb
@@ -674,7 +689,7 @@ theorem xE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ (w : Widt
     have h3 := (hS i s h1).1
     cases wid_inj hk
     have hw : ∀ k : Width, ∀ v : BitVec k.bits, U (v.setWidth k.bits) = U v := fun k v => by rw [BitVec.setWidth_eq]
-    cases hs : s.w <;> rw [hs] at h3
+    cases hs : s.w <;> rw [hs] at h3 <;> rw [← foldC_ok hD s.t] at h3
     · refine (conv_ok hD (k := .w) h3).trans ?_
       cases w
       · exact hw .w _
@@ -685,9 +700,9 @@ theorem xE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ (w : Widt
       · exact hw .x _
   | bin o a b iha ihb =>
     intro w t h
-    simp only [xE, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
-    obtain ⟨p, h1, q, h2, rfl⟩ := h
-    exact binT_ok hD (iha w p h1) (ihb w q h2) o
+    simp only [xE, Option.bind_eq_some_iff] at h
+    obtain ⟨p, h1, q, h2, ht⟩ := h
+    exact binT_ok hD (iha w p h1) (ihb w q h2) ht
   | shi o a k ih =>
     intro w t h
     simp only [xE, Option.bind_eq_some_iff] at h
@@ -729,6 +744,9 @@ theorem xE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ (w : Widt
       cases w
       · rfl
       · exact congrArg U (BitVec.setWidth_eq (n := 64) _)
+  | bit _ _ =>
+    intro w t h
+    cases h
 
 theorem neg_ok (ha : a.den V = U x) : (neg D w a).den V = .bool (x.slt 0#w.bits) := by
   refine slt_ok hD (signed_ok hD ha) ?_
@@ -877,7 +895,7 @@ theorem low_of32 {z : Nat} {v : BitVec 32} (h : Low z v.toNat) : ∀ w : Width, 
     exact h.mod .x
 
 omit hD in
-theorem zE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ w : Width, Low (zE S e) (e.ev ρ w).toNat := by
+theorem zG_ok {ρ : Env} {f : Nat → Nat} (hf : ∀ i, Low (f i) (ρ i).at64.toNat) (e : E) : ∀ w : Width, Low (zG f e) (e.ev ρ w).toNat := by
   induction e with
   | lit n =>
     intro w
@@ -886,14 +904,11 @@ theorem zE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ w : Width
     exact (litZ_ok n).mod w
   | var k i =>
     intro w
-    unfold zE
-    split
-    · rename_i s hs
-      have h := (hS i s hs).2
-      cases k
-      · exact low_of32 (low_at32 h) w
-      · exact low_of64 h w
-    · exact low0 _
+    show Low (f i) _
+    have h := hf i
+    cases k
+    · exact low_of32 (low_at32 h) w
+    · exact low_of64 h w
   | bin o a b iha ihb =>
     intro w
     have ha := iha w
@@ -904,8 +919,8 @@ theorem zE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ w : Width
     case or => exact low_or (ha.of_le (least_le _ _).1) (hb.of_le (least_le _ _).2)
     case xor => exact low_xor (ha.of_le (least_le _ _).1) (hb.of_le (least_le _ _).2)
     case and =>
-      show Low (most (zE S a) (zE S b)) (a.ev ρ w &&& b.ev ρ w).toNat
-      rcases most_is (zE S a) (zE S b) with h | h <;> rw [h]
+      show Low (most (zG f a) (zG f b)) (a.ev ρ w &&& b.ev ρ w).toNat
+      rcases most_is (zG f a) (zG f b) with h | h <;> rw [h]
       · exact low_and (.inl ha)
       · exact low_and (.inr hb)
     all_goals exact low0 _
@@ -918,16 +933,86 @@ theorem zE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) : ∀ w : Width
   | not a ih => exact fun w => low0 _
   | sx a ih => exact fun w => low0 _
   | mulh s a b iha ihb => exact fun w => low0 _
+  | bit op a ih => exact fun w => low0 _
 
 omit hD in
-theorem zR_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (r : Rhs) (w : Width) : Low (zR S r) (r.ev ρ w).toNat := by
+theorem zGR_ok {ρ : Env} {f : Nat → Nat} (hf : ∀ i, Low (f i) (ρ i).at64.toNat) (r : Rhs) (w : Width) : Low (zGR f r) (r.ev ρ w).toNat := by
   cases r with
-  | val e => exact zE_ok hS e w
+  | val e => exact zG_ok hf e w
   | sel c a b =>
-    show Low (least (zE S a) (zE S b)) (if c.ev ρ then a.ev ρ w else b.ev ρ w).toNat
+    show Low (least (zG f a) (zG f b)) (if c.ev ρ then a.ev ρ w else b.ev ρ w).toNat
     cases c.ev ρ
-    · exact (zE_ok hS b w).of_le (least_le _ _).2
-    · exact (zE_ok hS a w).of_le (least_le _ _).1
+    · exact (zG_ok hf b w).of_le (least_le _ _).2
+    · exact (zG_ok hf a w).of_le (least_le _ _).1
+
+omit hD in
+theorem zS_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (i : Nat) : Low (zS S i) (ρ i).at64.toNat := by
+  unfold zS
+  split
+  · rename_i s hs
+    exact (hS i s hs).2
+  · exact low0 _
+
+omit hD in
+theorem zE_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (e : E) (w : Width) : Low (zE S e) (e.ev ρ w).toNat := zG_ok (zS_ok hS) e w
+
+omit hD in
+theorem zR_ok {ρ : Env} {S : MEnv} (hS : MEnvOk V ρ S) (r : Rhs) (w : Width) : Low (zR S r) (r.ev ρ w).toNat := zGR_ok (zS_ok hS) r w
+
+omit hD in
+theorem cst_ok (t : T) : ∀ n, cst t = some n → n < 2 ^ 64 ∧ t.den V = .int (n : Int) := by
+  induction t with
+  | lit k z =>
+    intro n h
+    unfold cst at h
+    split at h
+    · rename_i m e
+      cases e
+      cases h1 : Nat.blt m 0x10000000000000000 <;> rw [h1] at h <;> cases h
+      exact ⟨Nat.blt_eq.mp h1, rfl⟩
+    all_goals simp_all
+  | cast k a ih =>
+    intro n h
+    cases k with
+    | u32 =>
+      obtain ⟨m, h1, rfl⟩ := Option.map_eq_some_iff.1 (show (cst a).map _ = some n from h)
+      obtain ⟨h2, h3⟩ := ih m h1
+      refine ⟨Nat.lt_of_le_of_lt (Nat.mod_le _ _) h2, (castU_int (D := .nil) (V := V) defs_nil (k := .w) h3).trans ?_⟩
+      rw [BitVec.ofInt_natCast, U, BitVec.toNat_ofNat]
+      rfl
+    | _ => cases h
+  | tot o k a b iha _ =>
+    intro n h
+    unfold cst at h
+    split at h
+    · rename_i e; cases e
+    · rename_i e; cases e
+    rotate_left
+    · cases h
+    rename_i a' e
+    cases e
+    obtain ⟨m, h1, rfl⟩ := Option.map_eq_some_iff.1 h
+    obtain ⟨h2, h3⟩ := iha m h1
+    refine ⟨Nat.lt_of_le_of_lt (Nat.div_le_self _ _) h2, ?_⟩
+    have h4 : a.den V = U (BitVec.ofNat 64 m) := by rw [h3, U, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h2]
+    refine (shrN_ok (D := .nil) (V := V) defs_nil (w := .x) h4 (k := 32) (by decide)).trans ?_
+    show Val.int (((BitVec.ofNat 64 m >>> 32 : BitVec 64).toNat : Nat) : Int) = _
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h2]
+    rfl
+  | _ => intro n h; cases h
+
+theorem eqF_ok {a b : T} (e : eqF D a b = true) : a.den V = b.den V := by
+  unfold eqF at e
+  rw [Bool.or_eq_true, Bool.or_eq_true] at e
+  rcases e with e | e | e
+  · rw [T.beq_eq e]
+  · rw [← foldC_ok hD a, T.beq_eq e, foldC_ok hD b]
+  · unfold eqN at e
+    split at e
+    · rename_i n m h1 h2
+      cases Nat.eq_of_beq_eq_true e
+      rw [(cst_ok a n h1).2, (cst_ok b n h2).2]
+    · cases e
 
 end
 
