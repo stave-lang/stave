@@ -1,0 +1,4 @@
+load_over_barrier | [5] 3 4096 | not seen by running | Another thread may have stored there before it came to the barrier, but the old value is used again.
+load_over_shuffle | [5] 3 4096 | not seen by running | The lanes meet in the shuffle, and a store of another lane can come between the two loads.
+load_over_acquire | [5] 3 4096 | not seen by running | The flag says that the value is there. The value from before the flag is used again.
+load_over_add | [5] 3 4096 | not seen by running | Another thread may store the value before it adds. The value from before the addition is used again.

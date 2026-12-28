@@ -31,4 +31,10 @@ structure Frame.Fine (M : Module) (fr : Frame) : Prop where
   typed : ∀ v x t, fr.env[v]? = some x → M.tyOf fr.fn v = some t → M.tab.types.ok t x
   bound : ∀ b v, M.block? fr.fn fr.blk = some b → v ∈ b.usesAt fr.pos → (fr.env[v]?).isSome
 
+theorem act_axis {F : Fixed} {T : Tables} {m : Mem} {fill : Raw} {t : Ty} {tys : List (Option Ty)} {as : List Val} {a : Axis}
+    (h : T.types.key t = .int false .w32) : act F T m fill (.axis a) (some t) tys as = .val (some (.int (F.axis a).toNat)) m := by
+  show Act.val (some ((T.types.key t).val (F.axis a).toNat)) m = _
+  rw [h]
+  rfl
+
 end Ir

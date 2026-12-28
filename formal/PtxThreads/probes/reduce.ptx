@@ -1,0 +1,74 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry reduce(
+	.param .u64 reduce_param_0
+)
+{
+	.reg .pred %p<8>;
+	.reg .b32 %r<40>;
+	.reg .b64 %rd<12>;
+	.shared .align 4 .u32 acc[32];
+
+	ld.param.u64 %rd0, [reduce_param_0];
+	mov.u32 %r0, %tid.x;
+	mov.u32 %r1, %ntid.x;
+	mov.u32 %r2, %ctaid.x;
+	mad.lo.u32 %r3, %r2, %r1, %r0;
+	cvt.u64.u32 %rd1, %r3;
+	mad.lo.u64 %rd2, %rd1, 4, %rd0;
+	mov.u32 %r5, %laneid;
+	shr.u32 %r6, %r0, 5;
+	add.u32 %r7, %r3, 1;
+	xor.b32 %r8, %r5, 16;
+	shfl.sync.idx.b32 %r9, %r7, %r8, 31, 0xffffffff;
+	add.u32 %r7, %r7, %r9;
+	xor.b32 %r8, %r5, 8;
+	shfl.sync.idx.b32 %r9, %r7, %r8, 31, 0xffffffff;
+	add.u32 %r7, %r7, %r9;
+	xor.b32 %r8, %r5, 4;
+	shfl.sync.idx.b32 %r9, %r7, %r8, 31, 0xffffffff;
+	add.u32 %r7, %r7, %r9;
+	xor.b32 %r8, %r5, 2;
+	shfl.sync.idx.b32 %r9, %r7, %r8, 31, 0xffffffff;
+	add.u32 %r7, %r7, %r9;
+	xor.b32 %r8, %r5, 1;
+	shfl.sync.idx.b32 %r9, %r7, %r8, 31, 0xffffffff;
+	add.u32 %r7, %r7, %r9;
+	setp.eq.u32 %p0, %r5, 0;
+	cvt.u64.u32 %rd4, %r6;
+	mov.u64 %rd5, acc;
+	mad.lo.u64 %rd4, %rd4, 4, %rd5;
+	@%p0 st.shared.u32 [%rd4], %r7;
+	bar.sync 0;
+	setp.ne.u32 %p1, %r6, 0;
+	@%p1 bra $L__SKIP;
+	shr.u32 %r12, %r1, 5;
+	mov.u32 %r13, 0;
+	setp.lt.u32 %p2, %r5, %r12;
+	cvt.u64.u32 %rd6, %r5;
+	mad.lo.u64 %rd6, %rd6, 4, %rd5;
+	@%p2 ld.shared.u32 %r13, [%rd6];
+	xor.b32 %r8, %r5, 16;
+	shfl.sync.idx.b32 %r9, %r13, %r8, 31, 0xffffffff;
+	add.u32 %r13, %r13, %r9;
+	xor.b32 %r8, %r5, 8;
+	shfl.sync.idx.b32 %r9, %r13, %r8, 31, 0xffffffff;
+	add.u32 %r13, %r13, %r9;
+	xor.b32 %r8, %r5, 4;
+	shfl.sync.idx.b32 %r9, %r13, %r8, 31, 0xffffffff;
+	add.u32 %r13, %r13, %r9;
+	xor.b32 %r8, %r5, 2;
+	shfl.sync.idx.b32 %r9, %r13, %r8, 31, 0xffffffff;
+	add.u32 %r13, %r13, %r9;
+	xor.b32 %r8, %r5, 1;
+	shfl.sync.idx.b32 %r9, %r13, %r8, 31, 0xffffffff;
+	add.u32 %r13, %r13, %r9;
+	@%p0 st.shared.u32 [%rd5], %r13;
+$L__SKIP:
+	bar.sync 0;
+	ld.shared.u32 %r15, [%rd5];
+	st.global.u32 [%rd2], %r15;
+	ret;
+}

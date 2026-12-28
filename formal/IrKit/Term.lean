@@ -236,7 +236,7 @@ def slim (T : Types) (op : Op) (ty : Option Ty) (tys : List (Option Ty)) : Optio
   | .cast _ => if T.plain op ty tys && T.plain op ty [] then (ty, []) else (ty, loose T op ty tys)
   | .arith _ | .total _ => if T.plain op ty tys && T.plain op ty [] then (ty, []) else (ty, tys)
   | .select => if T.plain op ty tys then (none, []) else (ty, tys)
-  | .table _ => (ty, [])
+  | .table _ | .axis _ => (ty, [])
   | _ => (ty, tys)
 
 theorem got_slim (F : Fixed) (T : Tables) (op : Op) (ty : Option Ty) (tys : List (Option Ty)) (vs : List Val) :
@@ -258,7 +258,7 @@ theorem got_slim (F : Fixed) (T : Tables) (op : Op) (ty : Option Ty) (tys : List
 
 def Op.sure : Op → Bool
   | .total _ | .cast _ | .select | .make | .enumMake _ | .enumTag | .addrField _ | .addrEnumField _ _ | .addrElem
-  | .sliceMake | .slicePtr | .fnMake _ | .staticAddr _ | .table _ => true
+  | .sliceMake | .slicePtr | .fnMake _ | .staticAddr _ | .table _ | .axis _ => true
   | _ => false
 
 theorem got_sure {op : Op} (h : op.sure = true) (F : Fixed) (T : Tables) (ty : Option Ty) (tys : List (Option Ty))

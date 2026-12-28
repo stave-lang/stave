@@ -1,0 +1,66 @@
+.version 7.3
+.target sm_86
+.address_size 64
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0);
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1);
+.func (.param .align 2 .b8 main$2eless_ret_0[2]) main$2eless(.param .align 2 .b8 main$2eless_param_0[2], .param .align 2 .b8 main$2eless_param_1[2]);
+.func (.param .align 1 .b8 main$2enear_ret_0[1]) main$2enear(.param .align 1 .b8 main$2enear_param_0[1]);
+.func (.param .s32 main$2epart_ret_0) main$2epart(.param .f32 main$2epart_param_0);
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0)
+{
+	.reg .b64 %rd<1>;
+
+	ld.param.u64 %rd0, [runtime$2egpu$2estart$2eentry_param_0];
+$L__BB0:
+	ret;
+}
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1)
+{
+	.reg .b32 %r<2>;
+
+	ld.param.u32 %r0, [runtime$2epanic$2etrap_param_0];
+	ld.param.u32 %r1, [runtime$2epanic$2etrap_param_1];
+$L__BB0:
+	exit;
+}
+.func (.param .align 2 .b8 main$2eless_ret_0[2]) main$2eless(.param .align 2 .b8 main$2eless_param_0[2], .param .align 2 .b8 main$2eless_param_1[2])
+{
+	.reg .pred %p<1>;
+	.reg .b16 %rs<3>;
+
+	ld.param.u16 %rs0, [main$2eless_param_0];
+	ld.param.u16 %rs1, [main$2eless_param_1];
+$L__BB0:
+	setp.lt.u16 %p0, %rs0, %rs1;
+	sub.u16 %rs2, %rs0, %rs1;
+	selp.b16 %rs2, 0, %rs2, %p0;
+	st.param.u16 [main$2eless_ret_0], %rs2;
+	ret;
+}
+.func (.param .align 1 .b8 main$2enear_ret_0[1]) main$2enear(.param .align 1 .b8 main$2enear_param_0[1])
+{
+	.reg .pred %p<1>;
+	.reg .b16 %rs<3>;
+
+	ld.param.u8 %rs0, [main$2enear_param_0];
+$L__BB0:
+	mov.b16 %rs2, 3;
+	sub.u16 %rs1, %rs0, %rs2;
+	setp.lt.u16 %p0, %rs0, %rs2;
+	selp.b16 %rs1, 0, %rs1, %p0;
+	st.param.u8 [main$2enear_ret_0], %rs1;
+	ret;
+}
+.func (.param .s32 main$2epart_ret_0) main$2epart(.param .f32 main$2epart_param_0)
+{
+	.reg .b32 %r<1>;
+	.reg .f32 %f<1>;
+
+	ld.param.f32 %f0, [main$2epart_param_0];
+$L__BB0:
+	cvt.rzi.s32.f32 %r0, %f0;
+	st.param.s32 [main$2epart_ret_0], %r0;
+	ret;
+}

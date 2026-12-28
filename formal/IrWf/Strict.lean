@@ -156,14 +156,18 @@ def suits (T : Types) (p : Ty) (t : Option Ty) : Bool :=
 
 def built (target : String) (op : Op) : Bool :=
   let wasm := target.startsWith "wasm32"
+  let gpu := target == "gpu-sm86"
   match op with
   | .sys .wasmHeapBase | .sys .wasmMemoryGrow | .sys .wasmMemorySize | .sys .wasmUnreachable => wasm
   | .sys .cpuid | .sys .xgetbv | .sys .libAbort | .sys .libRegion
   | .sys .libRelocated | .sys .libResume | .sys .callOnHost => target.startsWith "x86_64"
   | .setThreadBlock => target.startsWith "aarch64"
-  | .sys o => if o.isHal then target.startsWith "aarch64" else !wasm
-  | .cpuInit | .callOnStack | .threadBlock => !wasm
-  | .table t => !wasm || t == .site || t == .pc
+  | .sys .cpuBaseline => !wasm
+  | .sys o => if o.isPtx then gpu else if o.isHal then target.startsWith "aarch64" else !wasm && !gpu
+  | .cpuInit | .callOnStack | .threadBlock => !wasm && !gpu
+  | .table t => !wasm && !gpu || t == .site || t == .pc || gpu && t == .mainAddr
+  | .axis _ => gpu
+  | .flt .clmul | .flt .clmulHi => !gpu
   | _ => true
 
 def strict (M : Module) (i : Inst) : Bool :=
@@ -194,6 +198,7 @@ def strict (M : Module) (i : Inst) : Bool :=
     | _ => true
   | .staticAddr s => (match k with | .ptr _ _ => true | _ => false) && M.tab.statics[s]?.any fun x => x.ty == T.pointee t
   | .table _ | .threadBlock | .sliceLen => usize T t
+  | .axis _ => T.key t == .int false .w32
   | .sliceMake => counted T i.args i.tys 1
   | .addrElem => counted T i.args i.tys 1 && match k0 with
     | .ref _ u => (match T.key u with | .array _ _ | .slice _ _ | .str => true | _ => false)
@@ -237,7 +242,7 @@ def lent (T : Types) (i : Inst) : Bool :=
   match i.op with
   | .store | .storeStream => writes
   | .vecMem o => o.loads || writes
-  | .call _ | .callInd | .callOnStack | .load | .sys _ | .staticAddr _ | .table _ | .threadBlock => true
+  | .call _ | .callInd | .callOnStack | .load | .sys _ | .staticAddr _ | .table _ | .axis _ | .threadBlock => true
   | .cast _ => made.all fun raw => raw || first.all fun f => f.1 || f.2
   | _ => made.isNone || i.tys.all fun u => (access T u).all (·.1)
 

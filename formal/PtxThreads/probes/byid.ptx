@@ -1,0 +1,19 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry byid(
+	.param .u64 p
+)
+{
+	.reg .b32 %r<1>;
+	.reg .b64 %rd<3>;
+
+	ld.param.u64 %rd0, [p];
+	mov.u32 %r0, %tid.x;
+	bar.sync 0;
+	cvt.u64.u32 %rd1, %r0;
+	mad.lo.u64 %rd2, %rd1, 4, %rd0;
+	st.global.u32 [%rd2], %r0;
+	ret;
+}

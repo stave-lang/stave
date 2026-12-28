@@ -1,0 +1,64 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry main$2esw(
+	.param .u64 main$2esw_param_0,
+	.param .s32 main$2esw_param_1,
+	.param .u8 main$2esw_param_2,
+	.param .u64 main$2esw_param_error_record,
+	.param .u64 main$2esw_param_launch_seq
+)
+{
+	.reg .pred %p<3>;
+	.reg .b16 %rs<1>;
+	.reg .b32 %r<5>;
+	.reg .b64 %rd<3>;
+
+	ld.param.u64 %rd1, [main$2esw_param_error_record];
+	ld.param.u64 %rd2, [main$2esw_param_launch_seq];
+	cvt.u32.u64 %r3, %rd2;
+	setp.eq.u64 %p2, %rd1, 0;
+	@%p2 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p2, %r3, 0xffffffff;
+	@%p2 exit;
+	ld.relaxed.gpu.global.u32 %r4, [%rd1+8];
+	setp.eq.u32 %p2, %r4, 0xffffffff;
+	@%p2 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p2, %r4, %r3;
+	@%p2 bra $L__PROLOGUE_DONE;
+	exit;
+$L__PROLOGUE_DONE:
+	ld.param.u64 %rd0, [main$2esw_param_0];
+	ld.param.s32 %r0, [main$2esw_param_1];
+	ld.param.u8 %rs0, [main$2esw_param_2];
+$L__BB0:
+	setp.eq.s32 %p0, %r0, 0;
+	@%p0 bra $L__E0_0;
+	setp.eq.s32 %p0, %r0, -3;
+	@%p0 bra $L__BB2;
+	setp.eq.s32 %p0, %r0, 7;
+	@%p0 bra $L__E0_2;
+	bra $L__BB3;
+$L__E0_0:
+	mov.b32 %r1, 5;
+	bra $L__BB1;
+$L__E0_2:
+	mov.b32 %r1, %r0;
+	bra $L__BB1;
+$L__BB2:
+	setp.eq.u16 %p1, %rs0, 1;
+	@%p1 bra $L__BB3;
+	setp.eq.u16 %p1, %rs0, 255;
+	@%p1 bra $L__BB4;
+	mov.b32 %r1, 9;
+	bra $L__BB1;
+$L__BB4:
+	mov.b32 %r2, 1;
+	st.global.s32 [%rd0], %r2;
+$L__BB3:
+	ret;
+$L__BB1:
+	st.global.s32 [%rd0], %r1;
+	ret;
+}

@@ -1,0 +1,68 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 8
+type t1 ptr mut t0
+type t2 int u 32
+type t3 int s 32
+type t4 int s 64
+type t5 float 32
+type t6 float 64
+site 0 "runtime/panic.stv" 134 8 runtime.panic.trap
+site 1 "runtime/gpu/start.stv" 6 4 runtime.gpu.start.entry
+site 2 "main.stv" 5 4 main.poly
+site 3 "main.stv" 17 4 main.half
+site 4 "main.stv" 18 14 main.half
+site 5 "main.stv" 13 4 main.step
+site 6 "main.stv" 14 14 main.step
+site 7 "main.stv" 14 18 main.step
+site 8 "main.stv" 14 22 main.step
+site 9 "main.stv" 1 4 main.norm
+site 10 "main.stv" 9 4 main.grid
+main @0
+fn @0 runtime.gpu.start.entry(t1) site 1 {
+b0(%0: t1):
+  ret
+}
+fn @1 runtime.panic.trap(t2, t2) known altstack site 0 {
+b0(%0: t2, %1: t2):
+  unreachable
+}
+fn @2 main.step(t3, t3) -> t3 site 5 {
+b0(%0: t3, %1: t3):
+  %2 = div t3 %0 %1 !6
+  %3 = rem t3 %0 7 !8
+  %4 = add t3 %2 %3 !7
+  ret %4
+}
+fn @3 main.half(t4) -> t4 site 3 {
+b0(%0: t4):
+  %1 = div t4 %0 2 !4
+  ret %1
+}
+fn @4 main.norm(t5, t5, t5) -> t5 site 9 {
+b0(%0: t5, %1: t5, %2: t5):
+  %3 = mul t5 %0 %0
+  %4 = mul t5 %1 %1
+  %5 = add t5 %3 %4
+  %6 = mul t5 %2 %2
+  %7 = add t5 %5 %6
+  %8 = sqrt t5 %7
+  ret %8
+}
+fn @5 main.poly(t6, t6, t6) -> t6 site 2 {
+b0(%0: t6, %1: t6, %2: t6):
+  %3 = fma t6 %0 %1 %2
+  %4 = abs t6 %3
+  ret %4
+}
+fn @6 main.grid(t5, t6) -> t6 site 10 {
+b0(%0: t5, %1: t6):
+  %2 = floor t5 %0
+  %3 = cast t6 %2
+  %4 = ceil t6 %1
+  %5 = add t6 %3 %4
+  %6 = trunc t6 %1
+  %7 = add t6 %5 %6
+  %8 = round t6 %1
+  %9 = add t6 %7 %8
+  ret %9
+}

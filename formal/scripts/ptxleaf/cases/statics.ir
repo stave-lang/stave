@@ -1,0 +1,37 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 8
+type t1 ptr mut t0
+type t2 int u 32
+type t3 int u 64
+type t4 ptr mut t3
+type t5 ptr mut t2
+type t6 ref mut t2
+site 0 "runtime/panic.stv" 134 8 runtime.panic.trap
+site 1 "runtime/cpu.stv" 93 4 runtime.cpu.init
+site 2 "runtime/alloc.stv" 42 4 runtime.alloc.alloc_lock
+site 3 "runtime/gpu/start.stv" 6 4 runtime.gpu.start.entry
+static 0 t3 runtime.cpu.WORD
+data 0 2 x80
+static 1 t2 runtime.alloc.ALLOC_LOCK
+main @0
+fn @0 runtime.gpu.start.entry(t1) site 3 {
+b0(%0: t1):
+  ret
+}
+fn @1 runtime.panic.trap(t2, t2) known altstack site 0 {
+b0(%0: t2, %1: t2):
+  unreachable
+}
+fn @2 runtime.cpu.init() known site 1 {
+b0():
+  %0 = intrinsic.static_addr t4 0
+  store () %0 8388608
+  ret
+}
+fn @3 runtime.alloc.alloc_lock() -> t5 site 2 {
+b0():
+  %0 = intrinsic.static_addr t5 1
+  %1 = cast t6 %0
+  %2 = cast t5 %1
+  ret %2
+}

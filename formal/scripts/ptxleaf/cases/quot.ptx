@@ -1,0 +1,138 @@
+.version 7.3
+.target sm_86
+.address_size 64
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0);
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1);
+.func (.param .s32 main$2estep_ret_0) main$2estep(.param .s32 main$2estep_param_0, .param .s32 main$2estep_param_1);
+.func (.param .s64 main$2ehalf_ret_0) main$2ehalf(.param .s64 main$2ehalf_param_0);
+.func (.param .f32 main$2enorm_ret_0) main$2enorm(.param .f32 main$2enorm_param_0, .param .f32 main$2enorm_param_1, .param .f32 main$2enorm_param_2);
+.func (.param .f64 main$2epoly_ret_0) main$2epoly(.param .f64 main$2epoly_param_0, .param .f64 main$2epoly_param_1, .param .f64 main$2epoly_param_2);
+.func (.param .f64 main$2egrid_ret_0) main$2egrid(.param .f32 main$2egrid_param_0, .param .f64 main$2egrid_param_1);
+
+.func runtime$2egpu$2estart$2eentry(.param .u64 runtime$2egpu$2estart$2eentry_param_0)
+{
+	.reg .b64 %rd<1>;
+
+	ld.param.u64 %rd0, [runtime$2egpu$2estart$2eentry_param_0];
+$L__BB0:
+	ret;
+}
+.func runtime$2epanic$2etrap(.param .u32 runtime$2epanic$2etrap_param_0, .param .u32 runtime$2epanic$2etrap_param_1)
+{
+	.reg .b32 %r<2>;
+
+	ld.param.u32 %r0, [runtime$2epanic$2etrap_param_0];
+	ld.param.u32 %r1, [runtime$2epanic$2etrap_param_1];
+$L__BB0:
+	exit;
+}
+.func (.param .s32 main$2estep_ret_0) main$2estep(.param .s32 main$2estep_param_0, .param .s32 main$2estep_param_1)
+{
+	.reg .pred %p<4>;
+	.reg .b32 %r<10>;
+
+	ld.param.s32 %r0, [main$2estep_param_0];
+	ld.param.s32 %r1, [main$2estep_param_1];
+$L__BB0:
+	setp.eq.u32 %p0, %r1, 0;
+	@%p0 bra $L__FAIL_0;
+	setp.eq.s32 %p1, %r0, 0x80000000;
+	setp.eq.s32 %p2, %r1, -1;
+	and.pred %p1, %p1, %p2;
+	@%p1 bra $L__FAIL_1;
+	div.s32 %r2, %r0, %r1;
+	mov.b32 %r7, 7;
+	rem.s32 %r3, %r0, %r7;
+	add.s32 %r4, %r2, %r3;
+	xor.b32 %r8, %r2, %r4;
+	xor.b32 %r9, %r3, %r4;
+	and.b32 %r8, %r8, %r9;
+	setp.lt.s32 %p3, %r8, 0;
+	@%p3 bra $L__FAIL_2;
+	st.param.s32 [main$2estep_ret_0], %r4;
+	ret;
+$L__FAIL_0:
+	mov.u32 %r6, 2;
+	mov.u32 %r5, 6;
+	bra $L__FAIL_COMMON;
+$L__FAIL_1:
+	mov.u32 %r6, 1;
+	mov.u32 %r5, 6;
+	bra $L__FAIL_COMMON;
+$L__FAIL_2:
+	mov.u32 %r6, 1;
+	mov.u32 %r5, 7;
+$L__FAIL_COMMON:
+	{
+		.param .u32 __trap_k;
+		.param .u32 __trap_s;
+		st.param.u32 [__trap_k], %r6;
+		st.param.u32 [__trap_s], %r5;
+		call runtime$2epanic$2etrap, (__trap_k, __trap_s);
+	}
+	exit;
+}
+.func (.param .s64 main$2ehalf_ret_0) main$2ehalf(.param .s64 main$2ehalf_param_0)
+{
+	.reg .b64 %rd<3>;
+
+	ld.param.s64 %rd0, [main$2ehalf_param_0];
+$L__BB0:
+	mov.b64 %rd2, 2;
+	div.s64 %rd1, %rd0, %rd2;
+	st.param.s64 [main$2ehalf_ret_0], %rd1;
+	ret;
+}
+.func (.param .f32 main$2enorm_ret_0) main$2enorm(.param .f32 main$2enorm_param_0, .param .f32 main$2enorm_param_1, .param .f32 main$2enorm_param_2)
+{
+	.reg .f32 %f<9>;
+
+	ld.param.f32 %f0, [main$2enorm_param_0];
+	ld.param.f32 %f1, [main$2enorm_param_1];
+	ld.param.f32 %f2, [main$2enorm_param_2];
+$L__BB0:
+	mul.rn.f32 %f3, %f0, %f0;
+	mul.rn.f32 %f4, %f1, %f1;
+	add.rn.f32 %f5, %f3, %f4;
+	mul.rn.f32 %f6, %f2, %f2;
+	add.rn.f32 %f7, %f5, %f6;
+	sqrt.rn.f32 %f8, %f7;
+	st.param.f32 [main$2enorm_ret_0], %f8;
+	ret;
+}
+.func (.param .f64 main$2epoly_ret_0) main$2epoly(.param .f64 main$2epoly_param_0, .param .f64 main$2epoly_param_1, .param .f64 main$2epoly_param_2)
+{
+	.reg .b64 %rd<1>;
+	.reg .f64 %fd<5>;
+
+	ld.param.f64 %fd0, [main$2epoly_param_0];
+	ld.param.f64 %fd1, [main$2epoly_param_1];
+	ld.param.f64 %fd2, [main$2epoly_param_2];
+$L__BB0:
+	fma.rn.f64 %fd3, %fd0, %fd1, %fd2;
+	mov.b64 %rd0, %fd3;
+	and.b64 %rd0, %rd0, 0x7fffffffffffffff;
+	mov.b64 %fd4, %rd0;
+	st.param.f64 [main$2epoly_ret_0], %fd4;
+	ret;
+}
+.func (.param .f64 main$2egrid_ret_0) main$2egrid(.param .f32 main$2egrid_param_0, .param .f64 main$2egrid_param_1)
+{
+	.reg .f32 %f<2>;
+	.reg .f64 %fd<8>;
+
+	ld.param.f32 %f0, [main$2egrid_param_0];
+	ld.param.f64 %fd0, [main$2egrid_param_1];
+$L__BB0:
+	cvt.rmi.f32.f32 %f1, %f0;
+	cvt.f64.f32 %fd1, %f1;
+	cvt.rpi.f64.f64 %fd2, %fd0;
+	add.rn.f64 %fd3, %fd1, %fd2;
+	cvt.rzi.f64.f64 %fd4, %fd0;
+	add.rn.f64 %fd5, %fd3, %fd4;
+	cvt.rni.f64.f64 %fd6, %fd0;
+	add.rn.f64 %fd7, %fd5, %fd6;
+	st.param.f64 [main$2egrid_ret_0], %fd7;
+	ret;
+}

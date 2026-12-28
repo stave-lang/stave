@@ -1,0 +1,81 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry main$2eints(
+	.param .u64 main$2eints_param_0,
+	.param .u64 main$2eints_param_1,
+	.param .s32 main$2eints_param_2,
+	.param .u8 main$2eints_param_3,
+	.param .u64 main$2eints_param_error_record,
+	.param .u64 main$2eints_param_launch_seq
+)
+{
+	.reg .pred %p<4>;
+	.reg .b16 %rs<5>;
+	.reg .b32 %r<14>;
+	.reg .b64 %rd<7>;
+
+	ld.param.u64 %rd5, [main$2eints_param_error_record];
+	ld.param.u64 %rd6, [main$2eints_param_launch_seq];
+	cvt.u32.u64 %r12, %rd6;
+	setp.eq.u64 %p3, %rd5, 0;
+	@%p3 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p3, %r12, 0xffffffff;
+	@%p3 exit;
+	ld.relaxed.gpu.global.u32 %r13, [%rd5+8];
+	setp.eq.u32 %p3, %r13, 0xffffffff;
+	@%p3 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p3, %r13, %r12;
+	@%p3 bra $L__PROLOGUE_DONE;
+	exit;
+$L__PROLOGUE_DONE:
+	ld.param.u64 %rd0, [main$2eints_param_0];
+	ld.param.u64 %rd1, [main$2eints_param_1];
+	ld.param.s32 %r0, [main$2eints_param_2];
+	ld.param.u8 %rs0, [main$2eints_param_3];
+$L__BB0:
+	mul.lo.s32 %r1, %r0, 7;
+	sub.s32 %r2, %r1, 0x80000000;
+	and.b32 %r10, %r0, 31;
+	shl.b32 %r3, %r2, %r10;
+	xor.b32 %r4, %r3, -1;
+	add.u16 %rs1, %rs0, 200;
+	and.b16 %rs1, %rs1, 255;
+	mov.u32 %r11, 3;
+	shl.b16 %rs2, %rs1, %r11;
+	and.b16 %rs2, %rs2, 255;
+	not.b16 %rs3, %rs2;
+	and.b16 %rs3, %rs3, 255;
+	cvt.s32.u16 %r5, %rs3;
+	cvt.s64.s32 %rd2, %r4;
+	cvt.u16.s32 %rs4, %r0;
+	and.b16 %rs4, %rs4, 255;
+	cvt.s32.u16 %r6, %rs4;
+	setp.lt.s32 %p0, %r0, %r5;
+	selp.b32 %r7, %r6, %r5, %p0;
+	st.global.s32 [%rd0], %r7;
+	mov.b64 %rd3, %rd2;
+	mov.b64 %rd4, %rd3;
+	st.global.s64 [%rd1], %rd4;
+	setp.eq.s32 %p2, %r0, 0;
+	@%p2 bra $L__BB1;
+	setp.eq.s32 %p2, %r0, 3;
+	@%p2 bra $L__E0_1;
+	mov.b32 %r9, %r7;
+	bra $L__BB3;
+$L__E0_1:
+	mov.b32 %r8, %r0;
+	bra $L__BB2;
+$L__BB3:
+	setp.ge.s32 %p1, %r9, -5;
+	@%p1 bra $L__E3_0;
+	bra $L__BB1;
+$L__E3_0:
+	mov.b32 %r8, %r9;
+$L__BB2:
+	st.global.s32 [%rd0], %r8;
+	ret;
+$L__BB1:
+	ret;
+}

@@ -96,6 +96,15 @@ theorem word_or_thin {t : Ty} (h : (word T t || thin T t) = true) (a : Word) : T
     unfold thin at h
     cases hk : T.key t <;> simp only [hk] at h <;> first | exact this | cases h
 
+theorem half_ok {t : Ty} (h : T.key t = .int false .w32) (a : BitVec 32) : T.ok t ((T.key t).val a.toNat) := by
+  unfold Types.ok Types.depth Types.has
+  rw [h]
+  show (IT.mk false 32).fits _ = true
+  rw [IT.fits_iff]
+  have := a.isLt
+  simp [IT.lo, IT.hi]
+  omega
+
 theorem holds_ok {t : Ty} {z : Int} (h : T.holds t z = true) : num T t = true ∧ (T.key t).it.fits z = true := by
   unfold Types.holds at h
   unfold num

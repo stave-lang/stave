@@ -269,6 +269,23 @@ def Table.word : Table → String
   | .signalHandler => "intrinsic.signal_handler_addr"
   | .threadStart => "intrinsic.thread_start_addr"
 
+def Axis.words : List Axis :=
+  [.tidX, .tidY, .tidZ, .ntidX, .ntidY, .ntidZ, .ctaidX, .ctaidY, .ctaidZ, .nctaidX, .nctaidY, .nctaidZ]
+
+def Axis.word : Axis → String
+  | .tidX => "intrinsic.tid_x"
+  | .tidY => "intrinsic.tid_y"
+  | .tidZ => "intrinsic.tid_z"
+  | .ntidX => "intrinsic.ntid_x"
+  | .ntidY => "intrinsic.ntid_y"
+  | .ntidZ => "intrinsic.ntid_z"
+  | .ctaidX => "intrinsic.ctaid_x"
+  | .ctaidY => "intrinsic.ctaid_y"
+  | .ctaidZ => "intrinsic.ctaid_z"
+  | .nctaidX => "intrinsic.nctaid_x"
+  | .nctaidY => "intrinsic.nctaid_y"
+  | .nctaidZ => "intrinsic.nctaid_z"
+
 def Sys.words : List Sys :=
   [.syscall0, .syscall1, .syscall2, .syscall3, .syscall4, .syscall5, .syscall6, .ccall0, .ccall1, .ccall2,
    .ccall3, .ccall4, .ccall5, .ccall6, .ccall7, .ccall8, .ccall9, .ccall10, .ccall11, .ccall12, .cpuid,
@@ -287,7 +304,17 @@ def Sys.words : List Sys :=
    .specIndexMaskU32, .specIndexMaskU64, .mrsSysReg, .msrSysReg, .daifGet, .daifSetMask, .daifClrMask,
    .setPanVal, .setSpselVal, .tlbiVmalle1, .tlbiVmalle1is, .tlbiVae1, .tlbiVae1is, .tlbiVale1, .tlbiVale1is,
    .tlbiVaae1is, .tlbiAside1, .tlbiAside1is, .dcCvac, .dcCvau, .dcCivac, .dcIvac, .dcZva, .icIvau, .icIallu,
-   .icIalluis, .eretTrap, .svcImm, .hvcImm, .smcImm, .brkImm, .wfi, .wfe, .sev, .sevl, .yieldHint, .xpaci]
+   .icIalluis, .eretTrap, .svcImm, .hvcImm, .smcImm, .brkImm, .wfi, .wfe, .sev, .sevl, .yieldHint, .xpaci,
+   .ldAcquireSysU32, .ldAcquireSysU64, .ldAcquireGpuU32, .ldAcquireGpuU64, .stReleaseSysU32, .stReleaseSysU64,
+   .stReleaseGpuU32, .stReleaseGpuU64, .ldRelaxedGpuU32, .ldRelaxedGpuU64, .stRelaxedGpuU32, .stRelaxedGpuU64,
+   .atomAddGpuU32, .atomAddGpuU32Acqrel, .atomAddGpuU64, .atomAddGpuU64Acqrel, .atomOrGpuU32, .atomOrGpuU32Acqrel,
+   .atomOrGpuU64, .atomOrGpuU64Acqrel, .atomAndGpuU32, .atomAndGpuU32Acqrel, .atomAndGpuU64, .atomAndGpuU64Acqrel,
+   .atomMinGpuU32, .atomMinGpuU32Acqrel, .atomMinGpuU64, .atomMinGpuU64Acqrel, .atomMaxGpuU32, .atomMaxGpuU32Acqrel,
+   .atomMaxGpuU64, .atomMaxGpuU64Acqrel, .atomExchGpuU32, .atomExchGpuU32Acqrel, .atomExchGpuU64,
+   .atomExchGpuU64Acqrel, .atomCasGpuU32, .atomCasGpuU32Acqrel, .atomCasGpuU64, .atomCasGpuU64Acqrel, .fenceScGpu,
+   .fenceScSys, .fenceAcqrelGpu, .nanosleep, .globaltimer, .clock64, .laneid, .smid, .activemask, .matchAnyU32, .shflIdxU32,
+   .voteBallot, .barSync, .barWarpSync, .ldSharedU32, .stSharedU32, .atomAddSharedU32, .atomExchSharedU32,
+   .atomCasSharedU32, .stacksave, .threadExit]
 
 def Sys.word : Sys → String
   | .syscall0 => "intrinsic.syscall0"
@@ -436,6 +463,67 @@ def Sys.word : Sys → String
   | .sevl => "intrinsic.sevl"
   | .yieldHint => "intrinsic.yield_hint"
   | .xpaci => "intrinsic.xpaci"
+  | .ldAcquireSysU32 => "intrinsic.ld_acquire_sys_u32"
+  | .ldAcquireSysU64 => "intrinsic.ld_acquire_sys_u64"
+  | .ldAcquireGpuU32 => "intrinsic.ld_acquire_gpu_u32"
+  | .ldAcquireGpuU64 => "intrinsic.ld_acquire_gpu_u64"
+  | .stReleaseSysU32 => "intrinsic.st_release_sys_u32"
+  | .stReleaseSysU64 => "intrinsic.st_release_sys_u64"
+  | .stReleaseGpuU32 => "intrinsic.st_release_gpu_u32"
+  | .stReleaseGpuU64 => "intrinsic.st_release_gpu_u64"
+  | .ldRelaxedGpuU32 => "intrinsic.ld_relaxed_gpu_u32"
+  | .ldRelaxedGpuU64 => "intrinsic.ld_relaxed_gpu_u64"
+  | .stRelaxedGpuU32 => "intrinsic.st_relaxed_gpu_u32"
+  | .stRelaxedGpuU64 => "intrinsic.st_relaxed_gpu_u64"
+  | .atomAddGpuU32 => "intrinsic.atom_add_gpu_u32"
+  | .atomAddGpuU32Acqrel => "intrinsic.atom_add_gpu_u32_acqrel"
+  | .atomAddGpuU64 => "intrinsic.atom_add_gpu_u64"
+  | .atomAddGpuU64Acqrel => "intrinsic.atom_add_gpu_u64_acqrel"
+  | .atomOrGpuU32 => "intrinsic.atom_or_gpu_u32"
+  | .atomOrGpuU32Acqrel => "intrinsic.atom_or_gpu_u32_acqrel"
+  | .atomOrGpuU64 => "intrinsic.atom_or_gpu_u64"
+  | .atomOrGpuU64Acqrel => "intrinsic.atom_or_gpu_u64_acqrel"
+  | .atomAndGpuU32 => "intrinsic.atom_and_gpu_u32"
+  | .atomAndGpuU32Acqrel => "intrinsic.atom_and_gpu_u32_acqrel"
+  | .atomAndGpuU64 => "intrinsic.atom_and_gpu_u64"
+  | .atomAndGpuU64Acqrel => "intrinsic.atom_and_gpu_u64_acqrel"
+  | .atomMinGpuU32 => "intrinsic.atom_min_gpu_u32"
+  | .atomMinGpuU32Acqrel => "intrinsic.atom_min_gpu_u32_acqrel"
+  | .atomMinGpuU64 => "intrinsic.atom_min_gpu_u64"
+  | .atomMinGpuU64Acqrel => "intrinsic.atom_min_gpu_u64_acqrel"
+  | .atomMaxGpuU32 => "intrinsic.atom_max_gpu_u32"
+  | .atomMaxGpuU32Acqrel => "intrinsic.atom_max_gpu_u32_acqrel"
+  | .atomMaxGpuU64 => "intrinsic.atom_max_gpu_u64"
+  | .atomMaxGpuU64Acqrel => "intrinsic.atom_max_gpu_u64_acqrel"
+  | .atomExchGpuU32 => "intrinsic.atom_exch_gpu_u32"
+  | .atomExchGpuU32Acqrel => "intrinsic.atom_exch_gpu_u32_acqrel"
+  | .atomExchGpuU64 => "intrinsic.atom_exch_gpu_u64"
+  | .atomExchGpuU64Acqrel => "intrinsic.atom_exch_gpu_u64_acqrel"
+  | .atomCasGpuU32 => "intrinsic.atom_cas_gpu_u32"
+  | .atomCasGpuU32Acqrel => "intrinsic.atom_cas_gpu_u32_acqrel"
+  | .atomCasGpuU64 => "intrinsic.atom_cas_gpu_u64"
+  | .atomCasGpuU64Acqrel => "intrinsic.atom_cas_gpu_u64_acqrel"
+  | .fenceScGpu => "intrinsic.fence_sc_gpu"
+  | .fenceScSys => "intrinsic.fence_sc_sys"
+  | .fenceAcqrelGpu => "intrinsic.fence_acqrel_gpu"
+  | .nanosleep => "intrinsic.nanosleep"
+  | .globaltimer => "intrinsic.globaltimer"
+  | .clock64 => "intrinsic.clock64"
+  | .laneid => "intrinsic.laneid"
+  | .smid => "intrinsic.smid"
+  | .activemask => "intrinsic.activemask"
+  | .matchAnyU32 => "intrinsic.match_any_u32"
+  | .shflIdxU32 => "intrinsic.shfl_idx_u32"
+  | .voteBallot => "intrinsic.vote_ballot"
+  | .barSync => "intrinsic.bar_sync"
+  | .barWarpSync => "intrinsic.bar_warp_sync"
+  | .ldSharedU32 => "intrinsic.ld_shared_u32"
+  | .stSharedU32 => "intrinsic.st_shared_u32"
+  | .atomAddSharedU32 => "intrinsic.atom_add_shared_u32"
+  | .atomExchSharedU32 => "intrinsic.atom_exch_shared_u32"
+  | .atomCasSharedU32 => "intrinsic.atom_cas_shared_u32"
+  | .stacksave => "intrinsic.stacksave"
+  | .threadExit => "intrinsic.thread_exit"
 
 def Sys.params : Sys → List Read.Abi
   | .syscall0 => [.usize]
@@ -580,6 +668,67 @@ def Sys.params : Sys → List Read.Abi
   | .sevl => []
   | .yieldHint => []
   | .xpaci => [.usize]
+  | .ldAcquireSysU32 => [.usize]
+  | .ldAcquireSysU64 => [.usize]
+  | .ldAcquireGpuU32 => [.usize]
+  | .ldAcquireGpuU64 => [.usize]
+  | .stReleaseSysU32 => [.usize, .u32]
+  | .stReleaseSysU64 => [.usize, .u64]
+  | .stReleaseGpuU32 => [.usize, .u32]
+  | .stReleaseGpuU64 => [.usize, .u64]
+  | .ldRelaxedGpuU32 => [.usize]
+  | .ldRelaxedGpuU64 => [.usize]
+  | .stRelaxedGpuU32 => [.usize, .u32]
+  | .stRelaxedGpuU64 => [.usize, .u64]
+  | .atomAddGpuU32 => [.usize, .u32]
+  | .atomAddGpuU32Acqrel => [.usize, .u32]
+  | .atomAddGpuU64 => [.usize, .u64]
+  | .atomAddGpuU64Acqrel => [.usize, .u64]
+  | .atomOrGpuU32 => [.usize, .u32]
+  | .atomOrGpuU32Acqrel => [.usize, .u32]
+  | .atomOrGpuU64 => [.usize, .u64]
+  | .atomOrGpuU64Acqrel => [.usize, .u64]
+  | .atomAndGpuU32 => [.usize, .u32]
+  | .atomAndGpuU32Acqrel => [.usize, .u32]
+  | .atomAndGpuU64 => [.usize, .u64]
+  | .atomAndGpuU64Acqrel => [.usize, .u64]
+  | .atomMinGpuU32 => [.usize, .u32]
+  | .atomMinGpuU32Acqrel => [.usize, .u32]
+  | .atomMinGpuU64 => [.usize, .u64]
+  | .atomMinGpuU64Acqrel => [.usize, .u64]
+  | .atomMaxGpuU32 => [.usize, .u32]
+  | .atomMaxGpuU32Acqrel => [.usize, .u32]
+  | .atomMaxGpuU64 => [.usize, .u64]
+  | .atomMaxGpuU64Acqrel => [.usize, .u64]
+  | .atomExchGpuU32 => [.usize, .u32]
+  | .atomExchGpuU32Acqrel => [.usize, .u32]
+  | .atomExchGpuU64 => [.usize, .u64]
+  | .atomExchGpuU64Acqrel => [.usize, .u64]
+  | .atomCasGpuU32 => [.usize, .u32, .u32]
+  | .atomCasGpuU32Acqrel => [.usize, .u32, .u32]
+  | .atomCasGpuU64 => [.usize, .u64, .u64]
+  | .atomCasGpuU64Acqrel => [.usize, .u64, .u64]
+  | .fenceScGpu => []
+  | .fenceScSys => []
+  | .fenceAcqrelGpu => []
+  | .nanosleep => [.u32]
+  | .globaltimer => []
+  | .clock64 => []
+  | .laneid => []
+  | .smid => []
+  | .activemask => []
+  | .matchAnyU32 => [.u32, .u32]
+  | .shflIdxU32 => [.u32, .u32, .u32]
+  | .voteBallot => [.u32, .u32]
+  | .barSync => [.u32, .u32]
+  | .barWarpSync => [.u32]
+  | .ldSharedU32 => [.u32]
+  | .stSharedU32 => [.u32, .u32]
+  | .atomAddSharedU32 => [.u32, .u32]
+  | .atomExchSharedU32 => [.u32, .u32]
+  | .atomCasSharedU32 => [.u32, .u32, .u32]
+  | .stacksave => []
+  | .threadExit => []
 
 def Sys.answers : Sys → Bool
   | .wasmUnreachable | .libAbort | .libResume | .mmioWriteU8 | .mmioWriteU16 | .mmioWriteU32
@@ -591,6 +740,8 @@ def Sys.answers : Sys → Bool
   | .tlbiVae1is | .tlbiVale1 | .tlbiVale1is | .tlbiVaae1is | .tlbiAside1 | .tlbiAside1is | .dcCvac
   | .dcCvau | .dcCivac | .dcIvac | .dcZva | .icIvau | .icIallu | .icIalluis | .eretTrap | .svcImm
   | .hvcImm | .smcImm | .brkImm | .wfi | .wfe | .sev | .sevl | .yieldHint => false
+  | .stReleaseSysU32 | .stReleaseSysU64 | .stReleaseGpuU32 | .stReleaseGpuU64 | .stRelaxedGpuU32 | .stRelaxedGpuU64
+  | .fenceScGpu | .fenceScSys | .fenceAcqrelGpu | .nanosleep | .barSync | .barWarpSync | .stSharedU32 | .threadExit => false
   | .syscall0 | .syscall1 | .syscall2 | .syscall3 | .syscall4 | .syscall5 | .syscall6 | .ccall0 | .ccall1
   | .ccall2 | .ccall3 | .ccall4 | .ccall5 | .ccall6 | .ccall7 | .ccall8 | .ccall9 | .ccall10 | .ccall11
   | .ccall12 | .cpuid | .xgetbv | .dlError | .dlOpen | .dlSym | .linkDynamic | .cpuBaseline
@@ -603,32 +754,28 @@ def Sys.answers : Sys → Bool
   | .lseSwpAcqrelU32 | .lseSwpAcqrelU64 | .lseCasRelaxedU64 | .lseCasAcqU64 | .lseCasRelU64
   | .lseCasAcqrelU32 | .lseCasAcqrelU64 | .specIndexMaskU32 | .specIndexMaskU64 | .mrsSysReg | .daifGet
   | .xpaci => true
+  | .ldAcquireSysU32 | .ldAcquireSysU64 | .ldAcquireGpuU32 | .ldAcquireGpuU64 | .ldRelaxedGpuU32 | .ldRelaxedGpuU64
+  | .atomAddGpuU32 | .atomAddGpuU32Acqrel | .atomAddGpuU64 | .atomAddGpuU64Acqrel | .atomOrGpuU32
+  | .atomOrGpuU32Acqrel | .atomOrGpuU64 | .atomOrGpuU64Acqrel | .atomAndGpuU32 | .atomAndGpuU32Acqrel
+  | .atomAndGpuU64 | .atomAndGpuU64Acqrel | .atomMinGpuU32 | .atomMinGpuU32Acqrel | .atomMinGpuU64
+  | .atomMinGpuU64Acqrel | .atomMaxGpuU32 | .atomMaxGpuU32Acqrel | .atomMaxGpuU64 | .atomMaxGpuU64Acqrel
+  | .atomExchGpuU32 | .atomExchGpuU32Acqrel | .atomExchGpuU64 | .atomExchGpuU64Acqrel | .atomCasGpuU32
+  | .atomCasGpuU32Acqrel | .atomCasGpuU64 | .atomCasGpuU64Acqrel | .globaltimer | .clock64 | .laneid | .smid
+  | .activemask | .matchAnyU32 | .shflIdxU32 | .voteBallot | .ldSharedU32 | .atomAddSharedU32 | .atomExchSharedU32
+  | .atomCasSharedU32 | .stacksave => true
 
-#guard Sys.words.length == 146
+#guard Sys.words.length == 207
 #guard (Sys.words.filter Sys.isHal).length == 101
 #guard (Sys.words.filter fun o => o.isHal && o.answers).length == 34
 #guard (Sys.words.filter fun o => o.isHal && !o.answers).length == 67
+#guard (Sys.words.filter Sys.isPtx).length == 61
+#guard (Sys.words.filter fun o => o.isPtx && o.answers).length == 47
+#guard Sys.words.all fun o => !(o.isHal && o.isPtx)
+#guard Axis.words.length == 12
 
 def Read.prefetches : List String :=
   ["mem.prefetch_read_l1", "mem.prefetch_read_l2", "mem.prefetch_read_l3", "mem.prefetch_read_nta",
    "mem.prefetch_write_l1", "mem.prefetch_write_l2", "mem.prefetch_write_l3", "mem.prefetch_write_nta"]
-
-def Read.refused : List String :=
-  ["ld_acquire_sys_u32", "ld_acquire_sys_u64", "ld_acquire_gpu_u32", "ld_acquire_gpu_u64", "st_release_sys_u32",
-   "st_release_sys_u64", "st_release_gpu_u32", "st_release_gpu_u64", "ld_relaxed_gpu_u32",
-   "ld_relaxed_gpu_u64", "st_relaxed_gpu_u32", "st_relaxed_gpu_u64", "atom_add_gpu_u32",
-   "atom_add_gpu_u32_acqrel", "atom_add_gpu_u64", "atom_add_gpu_u64_acqrel", "atom_or_gpu_u32",
-   "atom_or_gpu_u32_acqrel", "atom_or_gpu_u64", "atom_or_gpu_u64_acqrel", "atom_and_gpu_u32",
-   "atom_and_gpu_u32_acqrel", "atom_and_gpu_u64", "atom_and_gpu_u64_acqrel", "atom_min_gpu_u32",
-   "atom_min_gpu_u32_acqrel", "atom_min_gpu_u64", "atom_min_gpu_u64_acqrel", "atom_max_gpu_u32",
-   "atom_max_gpu_u32_acqrel", "atom_max_gpu_u64", "atom_max_gpu_u64_acqrel", "atom_exch_gpu_u32",
-   "atom_exch_gpu_u32_acqrel", "atom_exch_gpu_u64", "atom_exch_gpu_u64_acqrel", "atom_cas_gpu_u32",
-   "atom_cas_gpu_u32_acqrel", "atom_cas_gpu_u64", "atom_cas_gpu_u64_acqrel", "fence_sc_gpu", "fence_sc_sys",
-   "fence_acqrel_gpu", "nanosleep", "globaltimer", "clock64", "tid_x", "tid_y", "tid_z", "ntid_x", "ntid_y",
-   "ntid_z", "ctaid_x", "ctaid_y", "ctaid_z", "nctaid_x", "nctaid_y", "nctaid_z", "laneid", "smid",
-   "activemask", "match_any_u32", "shfl_idx_u32", "vote_ballot", "bar_sync", "bar_warp_sync", "ld_shared_u32",
-   "st_shared_u32", "atom_add_shared_u32", "atom_exch_shared_u32", "atom_cas_shared_u32", "stacksave",
-   "thread_exit"]
 
 def Op.word : Op → String
   | .arith o => o.word
@@ -639,6 +786,7 @@ def Op.word : Op → String
   | .vecMem o => o.word
   | .panic k => k.word
   | .table t => t.word
+  | .axis a => a.word
   | .sys o => o.word
   | .prefetch n => Read.prefetches.getD n "?"
   | .select => "select"
@@ -695,7 +843,7 @@ def Form.plain : List Form :=
   Cast.words.map (fun o => .fixed (.cast o) true 1) ++ FltOp.words.map (fun o => .fixed (.flt o) true o.count) ++
   (LaneOp.words.filter (· != .vecPermute)).map (fun o => .fixed (.lane o) true o.count) ++
   VecMem.words.map (fun o => .fixed (.vecMem o) o.loads o.count) ++ TrapKind.words.map (fun k => .fixed (.panic k) false 0) ++
-  Table.words.map (fun t => .fixed (.table t) true 0) ++ Sys.words.map (fun o => .fixed (.sys o) o.answers o.params.length) ++
+  Table.words.map (fun t => .fixed (.table t) true 0) ++ Axis.words.map (fun a => .fixed (.axis a) true 0) ++ Sys.words.map (fun o => .fixed (.sys o) o.answers o.params.length) ++
   (List.range prefetches.length).map (fun n => .fixed (.prefetch n) false 2) ++
   [.fixed .select true 3, .fixed .get true 2, .fixed .set true 3, .fixed .enumTag true 1, .fixed .slot true 0,
    .fixed .load true 1, .fixed .store false 2, .fixed .addrElem true 2, .fixed .sliceMake true 2, .fixed .sliceLen true 1,

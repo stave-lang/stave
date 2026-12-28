@@ -91,10 +91,22 @@ def Plan.place (A : Module) : Nat → Plan → List Nat → Nat → Plan × Nat
     | some c => Plan.place A n { p with copies := p.copies.set! i { c with base := k } } (c.rows.values ++ todo) (k + ownSlots A c.fn)
     | none => Plan.place A n p todo k
 
-def plan (A : Module) (f : FnId) (out : Array Block) : Plan × Nat :=
+def Plan.missed (A : Module) (p : Plan) : Plan :=
+  match p.copies[0]? with
+  | none => p
+  | some c => ((A.body? c.fn).getD #[]).toList.zipIdx.foldl (init := p) fun p (b, i) =>
+      b.insts.toList.zipIdx.foldl (init := p) fun p (a, j) => match a.op with
+        | .call q => if ownSlots A q = 0 || c.rows.contains (rowKey i j) then p else (p.enter ⟨0, c.fn, i, j⟩ q).1
+        | _ => p
+
+def plan (A : Module) (f : FnId) (out : Array Block) (slots : Nat) : Plan × Nat :=
   let size := out.foldl (fun n b => n + b.insts.size + 1) 0
   let p := Plan.walk A out (64 * size + 100000) { copies := #[{ fn := f }], seen := (∅ : Std.TreeMap Nat Unit).insert 0 () } [{ top := { copy := 0, fn := f } }]
-  Plan.place A (p.copies.size + 1) p [0] 0
+  let r := Plan.place A (p.copies.size + 1) p [0] 0
+  if r.2 < slots then
+    let p := p.missed A
+    Plan.place A (p.copies.size + 1) p [0] 0
+  else r
 
 def Plan.copyAt (p : Plan) (low : List Half) : Option Copy :=
   low.reverse.foldlM (init := p.copies[0]?.getD { fn := 0 }) fun c h => (c.rows[rowKey h.blk (h.pos - 1)]?).bind (p.copies[·]?)

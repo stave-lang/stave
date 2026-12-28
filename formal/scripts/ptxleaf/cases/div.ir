@@ -1,0 +1,22 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int u 32
+type t1 int u 8
+type t2 ptr mut t0
+type t3 int u 64
+type t4 ptr mut t3
+site 0 "div.stv" 5 10 main.div
+site 1 "div.stv" 6 10 main.div
+fn @0 main.div(t2, t0, t0, t1, t4, t3) {
+b0(%0: t2, %1: t0, %2: t0, %3: t1, %4: t4, %5: t3):
+  %6 = div t0 %1 %2 !0
+  %7 = rem t0 %6 7 !0
+  %8 = div t1 %3 3 !1
+  %9 = rem t1 %8 %3 !1
+  %10 = cast t0 %9
+  %11 = add.wrap t0 %7 %10
+  store () %0 %11
+  %12 = div t3 %5 %5 !1
+  %13 = rem t3 %12 10 !1
+  store () %4 %13
+  ret
+}

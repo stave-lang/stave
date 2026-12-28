@@ -46,7 +46,7 @@ def loadAgain (bs : Array Block) : List Mut :=
       | none => []
 
 def callTwice (A : Module) (f : FnId) (bs : Array Block) : List Mut :=
-  (plan A f bs).1.copies.toList.drop 1 |>.filterMap fun c =>
+  (plan A f bs 0).1.copies.toList.drop 1 |>.filterMap fun c =>
     let k := ownSlots A c.fn
     if k = 0 then none else
       let l := ((bs[0]?).map slotNames).getD []

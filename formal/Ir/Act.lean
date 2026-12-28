@@ -5,6 +5,12 @@ namespace Ir
 
 inductive Ask | sys (o : Sys) | extern (f : FnId) deriving DecidableEq, Repr
 
+def Axis.probe : Axis → BitVec 32
+  | .tidX => 5 | .tidY => 3 | .tidZ => 1
+  | .ntidX => 32 | .ntidY => 4 | .ntidZ => 2
+  | .ctaidX => 7 | .ctaidY => 6 | .ctaidZ => 1
+  | .nctaidX => 16 | .nctaidY => 8 | .nctaidZ => 2
+
 structure Fixed where
   fnAddr : FnId → Word
   fnAt : Word → Option FnId
@@ -14,6 +20,7 @@ structure Fixed where
   pure : Op → List Key → List Val → Raw
   trap : Op → List Key → List Val → Option TrapKind
   other : Val → Nat → Nat → Raw
+  axis : Axis → BitVec 32 := Axis.probe
 
 inductive Act
   | val (v : Option Val) (m : Mem)
@@ -308,6 +315,7 @@ def act (F : Fixed) (B : Tables) (m : Mem) (fill : Raw) (op : Op) (ty : Option T
       | none => .wrong .badFn
   | .staticAddr i => ok (.addr (F.staticAddr i))
   | .table k => ok ((T.key t).val (F.table k).toNat)
+  | .axis a => ok ((T.key t).val (F.axis a).toNat)
   | .threadBlock => if B.selfThread then loadAt T m fill m.thread t else ok ((T.key t).val m.thread.toNat)
   | .setThreadBlock => .val none { m with thread := a.word }
   | .copyBytes =>

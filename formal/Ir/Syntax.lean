@@ -82,6 +82,10 @@ deriving DecidableEq, Repr
 
 inductive Table | site | pc | stack | gpu | mainAddr | signalHandler | threadStart deriving DecidableEq, Repr
 
+inductive Axis
+  | tidX | tidY | tidZ | ntidX | ntidY | ntidZ | ctaidX | ctaidY | ctaidZ | nctaidX | nctaidY | nctaidZ
+deriving DecidableEq, Repr
+
 inductive Sys
   | syscall0 | syscall1 | syscall2 | syscall3 | syscall4 | syscall5 | syscall6 | ccall0 | ccall1 | ccall2
   | ccall3 | ccall4 | ccall5 | ccall6 | ccall7 | ccall8 | ccall9 | ccall10 | ccall11 | ccall12 | cpuid
@@ -106,6 +110,16 @@ inductive Sys
   | dcCivac | dcIvac | dcZva | icIvau | icIallu | icIalluis
   | eretTrap | svcImm | hvcImm | smcImm | brkImm | wfi
   | wfe | sev | sevl | yieldHint | xpaci
+  | ldAcquireSysU32 | ldAcquireSysU64 | ldAcquireGpuU32 | ldAcquireGpuU64 | stReleaseSysU32 | stReleaseSysU64
+  | stReleaseGpuU32 | stReleaseGpuU64 | ldRelaxedGpuU32 | ldRelaxedGpuU64 | stRelaxedGpuU32 | stRelaxedGpuU64
+  | atomAddGpuU32 | atomAddGpuU32Acqrel | atomAddGpuU64 | atomAddGpuU64Acqrel | atomOrGpuU32 | atomOrGpuU32Acqrel
+  | atomOrGpuU64 | atomOrGpuU64Acqrel | atomAndGpuU32 | atomAndGpuU32Acqrel | atomAndGpuU64 | atomAndGpuU64Acqrel
+  | atomMinGpuU32 | atomMinGpuU32Acqrel | atomMinGpuU64 | atomMinGpuU64Acqrel | atomMaxGpuU32 | atomMaxGpuU32Acqrel
+  | atomMaxGpuU64 | atomMaxGpuU64Acqrel | atomExchGpuU32 | atomExchGpuU32Acqrel | atomExchGpuU64
+  | atomExchGpuU64Acqrel | atomCasGpuU32 | atomCasGpuU32Acqrel | atomCasGpuU64 | atomCasGpuU64Acqrel | fenceScGpu
+  | fenceScSys | fenceAcqrelGpu | nanosleep | globaltimer | clock64 | laneid | smid | activemask | matchAnyU32
+  | shflIdxU32 | voteBallot | barSync | barWarpSync | ldSharedU32 | stSharedU32 | atomAddSharedU32
+  | atomExchSharedU32 | atomCasSharedU32 | stacksave | threadExit
 deriving DecidableEq, Repr
 
 def Sys.isHal : Sys → Bool
@@ -130,6 +144,31 @@ def Sys.isHal : Sys → Bool
   | .threadClone | .atomicLoadU32 | .atomicLoadU64 | .atomicXchgU32 | .atomicXchgU64 | .atomicAddU32
   | .atomicAddU64 | .atomicCasU32 | .atomicCasU64 | .wasmHeapBase | .wasmMemoryGrow | .wasmMemorySize
   | .wasmUnreachable | .libAbort | .libRegion | .libRelocated | .libResume | .callOnHost => false
+  | .ldAcquireSysU32 | .ldAcquireSysU64 | .ldAcquireGpuU32 | .ldAcquireGpuU64 | .stReleaseSysU32 | .stReleaseSysU64
+  | .stReleaseGpuU32 | .stReleaseGpuU64 | .ldRelaxedGpuU32 | .ldRelaxedGpuU64 | .stRelaxedGpuU32 | .stRelaxedGpuU64
+  | .atomAddGpuU32 | .atomAddGpuU32Acqrel | .atomAddGpuU64 | .atomAddGpuU64Acqrel | .atomOrGpuU32
+  | .atomOrGpuU32Acqrel | .atomOrGpuU64 | .atomOrGpuU64Acqrel | .atomAndGpuU32 | .atomAndGpuU32Acqrel
+  | .atomAndGpuU64 | .atomAndGpuU64Acqrel | .atomMinGpuU32 | .atomMinGpuU32Acqrel | .atomMinGpuU64
+  | .atomMinGpuU64Acqrel | .atomMaxGpuU32 | .atomMaxGpuU32Acqrel | .atomMaxGpuU64 | .atomMaxGpuU64Acqrel
+  | .atomExchGpuU32 | .atomExchGpuU32Acqrel | .atomExchGpuU64 | .atomExchGpuU64Acqrel | .atomCasGpuU32
+  | .atomCasGpuU32Acqrel | .atomCasGpuU64 | .atomCasGpuU64Acqrel | .fenceScGpu | .fenceScSys | .fenceAcqrelGpu
+  | .nanosleep | .globaltimer | .clock64 | .laneid | .smid | .activemask | .matchAnyU32 | .shflIdxU32 | .voteBallot
+  | .barSync | .barWarpSync | .ldSharedU32 | .stSharedU32 | .atomAddSharedU32 | .atomExchSharedU32
+  | .atomCasSharedU32 | .stacksave | .threadExit => false
+
+def Sys.isPtx : Sys → Bool
+  | .ldAcquireSysU32 | .ldAcquireSysU64 | .ldAcquireGpuU32 | .ldAcquireGpuU64 | .stReleaseSysU32 | .stReleaseSysU64
+  | .stReleaseGpuU32 | .stReleaseGpuU64 | .ldRelaxedGpuU32 | .ldRelaxedGpuU64 | .stRelaxedGpuU32 | .stRelaxedGpuU64
+  | .atomAddGpuU32 | .atomAddGpuU32Acqrel | .atomAddGpuU64 | .atomAddGpuU64Acqrel | .atomOrGpuU32
+  | .atomOrGpuU32Acqrel | .atomOrGpuU64 | .atomOrGpuU64Acqrel | .atomAndGpuU32 | .atomAndGpuU32Acqrel
+  | .atomAndGpuU64 | .atomAndGpuU64Acqrel | .atomMinGpuU32 | .atomMinGpuU32Acqrel | .atomMinGpuU64
+  | .atomMinGpuU64Acqrel | .atomMaxGpuU32 | .atomMaxGpuU32Acqrel | .atomMaxGpuU64 | .atomMaxGpuU64Acqrel
+  | .atomExchGpuU32 | .atomExchGpuU32Acqrel | .atomExchGpuU64 | .atomExchGpuU64Acqrel | .atomCasGpuU32
+  | .atomCasGpuU32Acqrel | .atomCasGpuU64 | .atomCasGpuU64Acqrel | .fenceScGpu | .fenceScSys | .fenceAcqrelGpu
+  | .nanosleep | .globaltimer | .clock64 | .laneid | .smid | .activemask | .matchAnyU32 | .shflIdxU32 | .voteBallot
+  | .barSync | .barWarpSync | .ldSharedU32 | .stSharedU32 | .atomAddSharedU32 | .atomExchSharedU32
+  | .atomCasSharedU32 | .stacksave | .threadExit => true
+  | _ => false
 
 inductive Op
   | arith (o : Arith) | total (o : Total) | cast (c : Cast) | flt (o : FltOp) | lane (o : LaneOp)
@@ -140,7 +179,7 @@ inductive Op
   | sliceMake | sliceLen | slicePtr
   | checkBounds | panic (k : TrapKind)
   | fnMake (f : FnId) | call (f : FnId) | callInd | cpuInit | callOnStack
-  | staticAddr (i : Nat) | table (t : Table) | threadBlock | setThreadBlock | copyBytes | fillBytes
+  | staticAddr (i : Nat) | table (t : Table) | axis (a : Axis) | threadBlock | setThreadBlock | copyBytes | fillBytes
   | vecMem (o : VecMem) | storeStream | fenceStream
   | sys (o : Sys)
   | prefetch (n : Nat)

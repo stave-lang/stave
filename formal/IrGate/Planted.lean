@@ -50,6 +50,9 @@ def drives (F : Fixed) (M : Module) (R : Chooser) (watched : List (Word × Nat))
     | .ask (.sys .brkImm) as _ =>
       let e := s!"{shownOp M (.sys .brkImm)}({commas (as.map (valFace 4))})"
       ⟨(e :: ev).reverse, "does not return", left s.mem⟩
+    | .ask (.sys .threadExit) as _ =>
+      let e := s!"{shownOp M (.sys .threadExit)}({commas (as.map (valFace 4))})"
+      ⟨(e :: ev).reverse, "does not return", left s.mem⟩
     | .ask o as next =>
       let a := ev.length + 1
       let e := s!"{shownOp M o}({commas (as.map (valFace 4))})"

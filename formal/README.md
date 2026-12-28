@@ -180,8 +180,8 @@ unique definitions that dominate their uses) and any behaviour of the callees:
 - `Checked/Examples`: accepted and rejected witnesses by `decide`, and runs that reach each
   removed check. `wR_accepted`, `wR_run`, `wR_unsound`, `wR_not_wf`: on a body with an edge
   into block 0, which fails only `WF`, the checker alone accepts a post row that the run from
-  argument 5 breaks. The IR verifier rejects such bodies; the GPU kernel path runs the checker
-  without it.
+  argument 5 breaks. The IR verifier rejects such bodies, and the compiler runs it on every module,
+  that of a GPU kernel included, right before the checker removes checks.
 
 Checks a caller has done (`Calls`), for a closed module and imports that keep their promises:
 
@@ -501,12 +501,20 @@ A refusal is not a fault: the checker did not understand the change, and nothing
 step of that function. The steps after it are still checked on the real texts, so a fault there shows,
 but no theorem joins them to the steps before. `irproof` prints the function, the step, a class, and a
 fingerprint of the two bodies. For a removed check the bodies of the functions around it count too,
-because the reason may lie there. A text with an instruction that the reader does not know, which only
-programs for the GPU have, gets one line for all of its functions, with the fingerprint `none`: nothing is
-checked there.
+because the reason may lie there. A text with a line or an operation that the reader does not know is an
+error: `irproof` prints `stopped` with the line, ends with 2, and `proof-gate.sh` reports the program as broken. A text for a target
+that the reader does not know gets one line for all of its functions, with the fingerprint `none`: nothing is checked there.
 
-The texts are those of x86-64, AArch64 (with SVE too) and wasm32 (with and without `simd128`), programs and
-libraries. The operations of a wasm program (`wasm_heap_base`, `wasm_memory_grow`, `wasm_memory_size`,
+The texts are those of x86-64, AArch64 (with SVE too), wasm32 (with and without `simd128`) and `gpu-sm86`: programs, and libraries
+for the CPUs. For the GPU they are the texts of whole programs, not those of kernels, which the compiler does not print. Twelve
+numbers of a thread (`tid`, `ntid`, `ctaid`, `nctaid`, three axes each) are constants of a run. The other 61 device operations are
+questions to the outside: atomics, loads and stores with an order, fences, barriers, shuffles, votes, clocks, shared memory,
+`thread_exit`. The theorem is about one thread. Other threads change its memory only while it asks, so it says nothing about a
+plain load or store that races with another thread, and nothing about the order that an operation gives. `scripts/irproof/gpu.sh`
+compares the names with the contract (`names`), runs the planted faults (`faults`) and judges the programs of
+`tests/conformance/gpu` (`programs`).
+
+The operations of a wasm program (`wasm_heap_base`, `wasm_memory_grow`, `wasm_memory_size`,
 `wasm_unreachable`) and of a library (`lib_abort`, `lib_region`, `lib_relocated`, `lib_resume`,
 `call_on_host`) are questions to the outside, like a system call: a step has to keep them, their order and
 their operands. `contracts/intrinsics.md` says that `lib_abort` and
@@ -1109,6 +1117,84 @@ The other files are about calls. No checker accepts a function with a call yet; 
 An overflow of the stack counts only when the machine faults in the guard area and the frames of the calls do not fit into the free stack. The sizes of the frames are
 given with the program, and the contract demands only that they are large enough. A checker for calls has to compare them with the code. An IR run may stop with
 `stackOverflow` at any call, so a trap of that kind without a site is no answer of the machine.
+
+## `Ptx`, `PtxLeaf` and `PtxThreads`
+
+### The text and one thread (`Ptx/`)
+
+`Ptx.read` reads the text that the compiler prints for `gpu-sm86`; an unknown line is an error with its number. `Ptx.print` writes it
+back, and `read_print` proves that a printed module reads back as itself. `Ptx.step` runs one statement of one thread. Where the
+PTX manual leaves a result open (division by zero, rounding of signed division, the bits of a NaN), the step has no value. Barriers, atomics,
+shuffles and calls are questions (`ask`) to the one who runs the thread; `Ptx.deep` answers the calls. Float operations are the
+exact functions of `IrRun/Soft.lean`.
+
+```
+lake build ptxtest
+.lake/build/bin/ptxtest same ../tests/ptx/*/output.ptx
+.lake/build/bin/ptxtest forms scripts/ptxtest/forms.txt
+sh scripts/ptxtest/run.sh [PREFIX...]
+```
+
+The last one needs a CUDA card: it runs small kernels on the card and in the model and compares every byte of the results. "Open"
+counts the runs for which the model has no value. The model is a reading of the manual; the comparison is a test, not a proof.
+
+### PTX functions against their IR (`PtxLeaf/`)
+
+`ptxleaf` reads the IR text and the PTX text of a `gpu-sm86` program and compares them function by function. For each block it runs
+the PTX with symbols in place of values and compares registers, checks, memory accesses and jumps with the IR. `check_sound` and
+`checkFunc_sound` say what "accepted" means, for one thread that runs alone. An IR run that returns has a PTX run with the same memory
+and result. An IR run that traps has a PTX run that ends in the error record (kernel) or in the call of the trap function (`.func`)
+with the same kind and site. An IR run with undefined behavior promises nothing.
+
+```
+lake build ptxleaf
+.lake/build/bin/ptxleaf [--present] INPUT.ir OUTPUT.ptx [...]
+python3 scripts/ptxleaf/planted.py .lake/build/bin/ptxleaf
+```
+
+It prints `accepted NAME` or `refused NAME: reason` for each function and ends with 0 only when it accepted something and refused
+nothing. An IR function without a PTX function counts as refused; `--present` leaves such functions out. `planted.py` makes one
+change at a time in small cases, in an instruction or in a declaration; each change must be refused.
+
+Declarations are compared too. The parameters and the result need the size and the alignment of their IR types, and the word that a
+block shares after a failure needs its one form. `refused data` names a static or a string that has another size, alignment or
+content in the PTX; `data_sound` proves that otherwise each static that the program names has the bytes of the IR. Not compared
+are the table of source places and the entry `__stave_rt`, for which the IR has no function, nor the forward declarations and the
+`.reg` lines: `ptxas` refuses a text in which these do not fit the function.
+
+Refused: calls inside a function, stack slots, atomics, fences and barriers of the program, function values and used aggregates as
+parameters, values built with `make`. Hypotheses of the theorems, so not checked by the tool: loads and stores are aligned; no float
+result is a NaN; a signed quotient is exact or both operands have the same sign; the pointers that a `.func` gets are global; the start
+is the one that `Start` or `Called` describes (parameters lie as declared, the memory holds the bytes of the IR, the shared word has
+its place, thread numbers and addresses of statics are those of the IR). For a kernel, the IR has one kind for an overflow and for a
+shift that is too wide. The tool demands the right one of the two codes in the record; the theorem does not say which one it is.
+
+### Many threads (`PtxThreads/`)
+
+`PtxThreads` puts the threads of a launch together: each runs `Ptx.step`, they share global memory and the shared memory of their
+block, and they wait for each other at `bar.sync`, `shfl.sync` and `vote.sync`. The order of the steps is free. `Core.same_memory`
+proves: if one complete order has no race (two threads at one byte, one writing, no common barrier between), every complete order
+ends in the same memory. `Layout.launch_total` proves that every order ends, and in one memory, under these conditions: each thread
+alone reaches its end, all threads of a block pass the same list of barriers and wait only at `bar.sync`, no thread writes a place
+that another one reads or writes. `Reduce.Setup.block_reduce` proves the block reduce of `contracts/gpu-ops.md` equal to the fold in
+its fixed order; it is about the algorithm, because the compiler prints no text for it yet.
+
+`Launch.go` runs a printed kernel once and looks for races; `Launch.go_same` proves that the answer "every schedule the same" is right,
+for this number of threads and these inputs. `ById` is a kernel, written by hand, that is proved for every number of threads.
+
+```
+lake build PtxThreads ptxthreads
+.lake/build/bin/ptxthreads PtxThreads/probes/reduce.ptx 1 64 free 600
+sh PtxThreads/probes/run.sh model
+sh PtxThreads/probes/run.sh card
+```
+
+The model lets whole steps of the threads alternate. The memory of a GPU is weaker; that a program without races cannot see this is
+an argument from the manual, not a proof here. Atomics on one byte count as a race.
+
+`Layout.launch_ir` joins this with `PtxLeaf`: take a kernel that `ptxleaf` accepts and threads that write separate places and read no
+place of another one. Then, after every complete order, each live byte that no other thread owns holds what the IR run of a thread
+alone leaves there, if that run returns. That a real launch gives a thread the start that `check_sound` assumes is a hypothesis.
 
 ## `A64Run`, `A64Stave` and `A64Safe`
 

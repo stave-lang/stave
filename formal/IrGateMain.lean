@@ -254,6 +254,20 @@ def plantedIn (dir : String) : IO UInt32 := do
       if on == "" then n := n + k else w := w + k
       opens := opens + v.opens.length
       bad := bad + v.faults.length
+  let mut g := 0
+  for (name, s) in cases.filter fun c => ["elide", "calls", "arms", "base", "load"].contains c.1 do
+    let d := s!"{dir}/gpu/{name}"
+    let v := planted { s with name } (← texts [d ++ "/in.ir", d ++ "/out.ir"]) (← IO.FS.readFile (d ++ "/list.txt")) open_
+    for l in v.lines do IO.println s!"  gpu-sm86: {l}"
+    for l in v.opens do IO.println s!"open: gpu-sm86: {l}"
+    for l in v.faults do IO.println s!"FAULT: gpu-sm86: {l}"
+    let k := (v.lines.filter fun l => (l.splitOn ": refused, ").length > 1).length
+    if k == 0 then
+      IO.println s!"FAULT: gpu-sm86: no planted fault of {name} was refused"
+      bad := bad + 1
+    g := g + k
+    opens := opens + v.opens.length
+    bad := bad + v.faults.length
   let vh := planted Arms.spare (← texts [s!"{dir}/hal/in.ir", s!"{dir}/hal/out.ir"]) (← IO.FS.readFile s!"{dir}/hal/list.txt") open_
   for l in vh.lines do IO.println s!"  aarch64-none: {l}"
   for l in vh.opens do IO.println s!"open: aarch64-none: {l}"
@@ -267,9 +281,9 @@ def plantedIn (dir : String) : IO UInt32 := do
       bad := bad + 1
   let (ill, worse) ← wellIn s!"{dir}/wf.txt"
   bad := bad + worse
-  if n == 0 || w <= n || h == 0 || ill == 0 then IO.println "FAULT: no planted fault was refused"
-  IO.println s!"{n} planted faults refused, {w} on wasm32, {h} on aarch64-none, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {waits} planted faults of steps without a checker, {bad} faults of the gate"
-  return if bad == 0 && n > 0 && w > n && h > 0 && ill > 0 then 0 else 1
+  if n == 0 || w <= n || g == 0 || h == 0 || ill == 0 then IO.println "FAULT: no planted fault was refused"
+  IO.println s!"{n} planted faults refused, {w} on wasm32, {g} on gpu-sm86, {h} on aarch64-none, {ill} ill-formed texts refused, {opens} twins without a fault still refused, {waits} planted faults of steps without a checker, {bad} faults of the gate"
+  return if bad == 0 && n > 0 && w > n && g > 0 && h > 0 && ill > 0 then 0 else 1
 
 def plantedOne (stageName dir : String) : IO UInt32 := do
   let some (_, s) := cases.find? (·.1 == stageName) | do IO.eprintln s!"irproof: no stage {stageName}"; return 2
