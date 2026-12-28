@@ -18,6 +18,8 @@ def place (a : A64.State) : Loc A64.Reg → Option (BitVec 64)
 def InOut (P : Prog A64.Reg) (M : Module) (f : FnId) (a0 : A64.State) (x : BitVec 64) : Prop :=
   ∃ r, (P.abi f).out = some r ∧ ∃ i, i < outSize M f ∧ x = readReg a0 r + BitVec.ofNat 64 i
 
+def Block (m : Mem) (a : A64.State) : Prop := a.sysregs .tpidr_el0 = m.thread
+
 structure Enter (P : Prog A64.Reg) (M : Module) (f : FnId) (args : List Val) (m : Mem) (a : A64.State) : Prop where
   head : ∃ h b, M.head? f = some h ∧ M.block? f 0 = some b ∧ h.hasBody = true ∧ h.variadic = false ∧
     b.params.map Prod.snd = h.params ∧
@@ -29,8 +31,10 @@ structure Enter (P : Prog A64.Reg) (M : Module) (f : FnId) (args : List Val) (m 
   high : P.edge f a.sp.toNat ≤ P.hi
   mem : MemOk P (P.edge f a.sp.toNat) m a.mem
   back : P.loops f = false → (P.body f).inBounds (readReg a A64.Reg.lr) 1 = false
-  out : ∀ x, InOut P M f a x → (∃ b : BitVec 8, a.mem x = some b) ∧ ¬ Below P (P.edge f a.sp.toNat) x ∧
-    P.code.inBounds x 1 = false ∧ ∀ r ∈ m.live, r.has x 1 = false
+  out : (∀ r, (P.abi f).out = some r → (readReg a r).toNat + outSize M f ≤ 2 ^ 64) ∧
+    ∀ x, InOut P M f a x → (∃ b : BitVec 8, a.mem x = some b) ∧ ¬ Below P (P.edge f a.sp.toNat) x ∧
+      P.code.inBounds x 1 = false ∧ ∀ r ∈ m.live, r.has x 1 = false
+  block : Block m a
 
 structure Leave (P : Prog A64.Reg) (M : Module) (f : FnId) (m0 : Mem) (a0 : A64.State) (v : Option Val) (m : Mem)
     (a : A64.State) : Prop where
@@ -50,6 +54,8 @@ structure Leave (P : Prog A64.Reg) (M : Module) (f : FnId) (m0 : Mem) (a0 : A64.
     | _, _ => False
   kept : ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.edge f a0.sp.toNat) x →
     (∀ r ∈ m0.live, r.has x 1 = false) → ¬ InOut P M f a0 x → a.mem x = some b
+  sys : a.sysregs .tpidr_el0 = a0.sysregs .tpidr_el0
+  thread : m.thread = m0.thread
 
 def Trapped (P : Prog A64.Reg) (k : Ir.TrapKind) (st : Option Nat) (m : Mem) (a : A64.State) : Prop :=
   CodeLoaded P.code a.mem ∧ MemAgree m a.mem ∧
@@ -92,6 +98,14 @@ structure InFrame (P : Prog A64.Reg) (M : Module) (f : FnId) (sv : List (A64.Reg
   maps : Maps m0 a0.mem a.mem
   kept : ∀ (x : BitVec 64) (b : BitVec 8), a0.mem x = some b → ¬ Below P (P.edge f a0.sp.toNat) x →
     (∀ r ∈ m0.live, r.has x 1 = false) → ¬ InOut P M f a0 x → a.mem x = some b
+  sys : a.sysregs .tpidr_el0 = a0.sysregs .tpidr_el0
+  thread : m.thread = m0.thread
+
+theorem Leave.block {P : Prog A64.Reg} {M : Module} {f : FnId} {m0 m : Mem} {a0 a : A64.State} {v : Option Val}
+    (L : Leave P M f m0 a0 v m a) (h : Block m0 a0) : Block m a := L.sys.trans (Eq.trans h L.thread.symm)
+
+theorem InFrame.block {P : Prog A64.Reg} {M : Module} {f : FnId} {sv : List (A64.Reg × Nat)} {m0 m : Mem} {a0 a : A64.State}
+    (F : InFrame P M f sv m0 a0 m a) (h : Block m0 a0) : Block m a := F.sys.trans (Eq.trans h F.thread.symm)
 
 theorem Leave.word {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {g : FnId} {t : Nat} {m0 m : Mem} {b0 b : A64.State}
     {v : Option Val} (h : MemOk P t m0 b0.mem) (ht : t ≤ P.hi) (L : Leave P M g m0 b0 v m b)
@@ -134,7 +148,7 @@ theorem InFrame.call {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
   have hgg := hP.guard
   have l16 := F.mem.load_low F.old (by omega)
   have hbp : A64.Reg.fp ∈ calleeSavedNoLr := by decide
-  refine ⟨(L.regs _ hbp).trans F.fp, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨(L.regs _ hbp).trans F.fp, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, L.sys.trans F.sys, L.thread.trans F.thread⟩
   · rw [L.word hP F.mem hhi ho l16 (by omega) (by omega)]; exact F.old
   · rw [L.word hP F.mem hhi ho (by omega) (by omega) (by omega)]; exact F.link
   · intro p hp
@@ -164,7 +178,7 @@ theorem InFrame.call {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
           cases hc'
       · rcases F.live q hq with h3 | h3
         · exact .inr ⟨q, h3, h2⟩
-        · exact h3 x h2
+        · exact h3 x (.inl h2)
   · exact fun r hr hk => L.slots r (F.slots r hr hk) hk
   · intro x b hb hn
     obtain ⟨c, hc⟩ := F.maps x b hb hn
@@ -174,7 +188,7 @@ theorem InFrame.call {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
     | true =>
       rcases F.live r hr with h1 | h1
       · rw [hn r h1] at hz; cases hz
-      · rcases h1 x hz with h2 | ⟨q, hq, h2⟩
+      · rcases h1 x (.inl hz) with h2 | ⟨q, hq, h2⟩
         · rw [hb] at h2; cases h2
         · rw [hn q hq] at h2; cases h2
   · intro x b hb h1 h2 h3
@@ -184,7 +198,7 @@ theorem InFrame.call {P : Prog A64.Reg} (hP : P.Ok) {M : Module} {f g : FnId} {s
       | true =>
         rcases F.live r hr with h5 | h5
         · rw [h2 r h5] at hz; cases hz
-        · rcases h5 x hz with h6 | ⟨q, hq, h6⟩
+        · rcases h5 x (.inl hz) with h6 | ⟨q, hq, h6⟩
           · rw [hb] at h6; cases h6
           · rw [h2 q hq] at h6; cases h6
     · obtain ⟨r, hr, _⟩ := h4
@@ -206,6 +220,10 @@ theorem reg_same {a : A64.State} {r : A64.Reg} {v : BitVec 64} (h : r.toNat < 31
   dsimp only
   rw [ite_eq_left rfl]
   rfl
+
+theorem write_sys {a : A64.State} {r : A64.Reg} {v : BitVec 64} : (a.writeGpr r .x v).sysregs = a.sysregs := by
+  unfold A64.State.writeGpr
+  split <;> rfl
 
 theorem write_same {a : A64.State} {r : A64.Reg} {v : BitVec 64} : (a.writeGpr r .x v).sp = a.sp ∧ (a.writeGpr r .x v).mem = a.mem := by
   unfold A64.State.writeGpr
@@ -250,7 +268,7 @@ variable {P : Prog A64.Reg} {M : Module} {f g : FnId} {args as : List Val} {sv :
   {a0 a : A64.State}
 
 theorem call_here (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hlo : P.lo ≤ a0.sp.toNat) (F : InFrame P M f sv m0 a0 m a)
-    (S : Site P f g sv a0 a) (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) :
+    (S : Site P f g sv a0 a) (hq : Places (P.abi g)) (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block m0 a0) :
     ∃ b, A64.step a = .next b ∧ Enter P M g as m b ∧ b.sp.toNat - P.lo < a0.sp.toNat - P.lo ∧
       a0.sp.toNat - P.lo ≤ b.sp.toNat - P.lo + P.size f ∧
       ∀ v m' b', Leave P M g m b v m' b' → Back P M f g sv m0 a0 a v m' b' := by
@@ -272,13 +290,16 @@ theorem call_here (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hlo : P.lo 
   let b : A64.State := (a.writeGpr A64.Reg.lr .x (a.pc + 4#64)).setPc (a.pc + (imm.signExtend 64 <<< 2))
   have b1 : b.sp = a.sp := w1
   have b2 : b.mem = a.mem := w2
+  have b6 : b.sysregs .tpidr_el0 = a.sysregs .tpidr_el0 := by
+    show (a.writeGpr A64.Reg.lr .x (a.pc + 4#64)).sysregs .tpidr_el0 = _
+    rw [write_sys]
   have b3 : ∀ r, r ≠ A64.Reg.lr → readReg b r = readReg a r := fun r hr => reg_write hr
   have b4 : readReg b A64.Reg.lr = a.pc + 4#64 := reg_same (a := a) (by decide)
   have b5 : ∀ r ∈ calleeSavedNoLr, readReg b r = readReg a r := fun r hr => b3 r (by rintro rfl; revert hr; decide)
   have Fb : InFrame P M f sv m0 a0 m b :=
     ⟨(b5 _ (by decide)).trans F.fp, by rw [b2]; exact F.old, by rw [b2]; exact F.link, fun p hp => by rw [b2]; exact F.saved p hp,
       fun r h1 h2 h3 => (b5 r h1).trans (F.regs r h1 h2 h3), by rw [b2]; exact F.mem, F.live, F.slots, by rw [b2]; exact F.maps,
-      by rw [b2]; exact F.kept⟩
+      by rw [b2]; exact F.kept, b6.trans F.sys, F.thread⟩
   have hsent : ∀ q ∈ (P.abi g).args, ∀ p ∈ q, place a p = place b p := by
     intro q hq1 p hp
     cases p with
@@ -293,7 +314,8 @@ theorem call_here (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hlo : P.lo 
   refine ⟨b, hs, ?_, by rw [b1]; omega, by rw [b1]; omega, fun v m' b' L => ?_⟩
   · obtain ⟨h, b0, h1, h2, h3, h4, h6, h7⟩ := A.head
     refine ⟨⟨h, b0, h1, h2, h3, h4, h6, args_congr h7 hsent⟩, A.typed, htgt, by rw [b1]; exact S.align, by rw [b1]; exact S.near,
-      by rw [b1]; omega, by rw [b1]; exact Fb.mem.less (by omega), fun hq1 => by rw [b4]; exact S.back hq1, fun x hx => ?_⟩
+      by rw [b1]; omega, by rw [b1]; exact Fb.mem.less (by omega), fun hq1 => by rw [b4]; exact S.back hq1,
+      ⟨fun r hr => (by rw [ho] at hr; cases hr), fun x hx => ?_⟩, Fb.block hb⟩
     obtain ⟨r, hr, _⟩ := hx
     rw [ho] at hr
     cases hr
@@ -310,10 +332,10 @@ theorem turn_call {W : World} {calls : FnId → List FnId} {R : Ir.State → A64
     {a1 : A64.State} {d : Dest} {fr : Ir.Frame} (hP : P.Ok) (hhi : P.edge f a0.sp.toNat ≤ P.hi) (hlo : P.lo ≤ a0.sp.toNat)
     (hr : Ir.Runs W M s [] t) (hc : AtCall W.toFixed M t g as d [fr]) (hf : fr.fn = f) (hg : g ∈ calls f)
     (hm : Reach (contract P M) a1 a) (F : InFrame P M f sv m0 a0 t.mem a) (S : Site P f g sv a0 a) (hq : Places (P.abi g))
-    (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a)
+    (ho : (P.abi g).out = none) (A : Takes M (P.abi g) g as a) (hb : Block m0 a0)
     (hR : ∀ v m' b, Back P M f g sv m0 a0 a v m' b → R ⟨[{ fr with env := Ir.give fr.env d v }], m'⟩ b) :
     Turn (contract P M) W M calls f args m0 a0 R s a1 := by
-  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_here hP hhi hlo F S hq ho A
+  obtain ⟨b, h1, h2, h3, h4, h5⟩ := call_here hP hhi hlo F S hq ho A hb
   exact .call t g as d fr b hr hc hf hg (Moves.of_goes hm h1) ⟨h2, h3, h4, fun _ _ _ v m' b' _ _ L => hR v m' b' (h5 v m' b' L)⟩
 
 end Turns

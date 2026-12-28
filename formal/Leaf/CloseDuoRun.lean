@@ -79,7 +79,7 @@ theorem f_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
     obtain ⟨b1, T1, p1, F1, s1, o1⟩ := InFrame.open hP E r8 At.f0 At.f1
     obtain ⟨b2, D2⟩ := do_sub F1.mem.code (p1.trans rfl) At.f4
     have F2 : InFrame (prog lo hi guard) duo 0 [] m0 a m0 b2 :=
-      F1.regs_only D2.mem (by rw [D2.gprs]; exact upd_saved not_saved.1)
+      F1.regs_only D2.mem (by rw [D2.gprs]; exact upd_saved not_saved.1) D2.fs
     have s2 : sp b2 = sp a - 24#64 := by
       show b2.gprs X64.Reg.rsp = _
       rw [D2.gprs, upd_same]
@@ -100,14 +100,14 @@ theorem f_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
       (by rw [hx]; exact X64Leaf.mapped_iff.mpr (F2.mem.mapped (by show lo ≤ _; omega) (by show _ ≤ hi; omega) hh))
     rw [hx, i2] at D3
     have F3 : InFrame (prog lo hi guard) duo 0 [] m0 a m0 b3 :=
-      F2.store hP hhi (by show lo ≤ _; omega) (by omega) (fun _ h => nomatch h) D3.mem (by rw [D3.gprs]; exact fun _ _ => rfl)
+      F2.store hP hhi (by show lo ≤ _; omega) (by omega) (fun _ h => nomatch h) D3.mem (by rw [D3.gprs]; exact fun _ _ => rfl) D3.fs
     have l3 : X64.load64 b3.mem (sp a - 16#64) = some (BitVec.ofInt 64 n) := by rw [D3.mem]; exact load64_same _ _ _
     obtain ⟨b4, D4, z4⟩ := do_test F3.mem.code (D3.rip.trans rfl) At.fc
     obtain ⟨b5, D5⟩ := do_je (by rw [D4.mem]; exact F3.mem.code) (D4.rip.trans rfl) At.ff z4
     have g5 : b5.gprs = b2.gprs := by rw [D5.gprs, D4.gprs, D3.gprs]
     have m5 : b5.mem = b3.mem := by rw [D5.mem, D4.mem]
     have F5 : InFrame (prog lo hi guard) duo 0 [] m0 a m0 b5 :=
-      F3.regs_only m5 (by rw [g5, D3.gprs]; exact fun _ _ => rfl)
+      F3.regs_only m5 (by rw [g5, D3.gprs]; exact fun _ _ => rfl) (D5.fs.trans D4.fs)
     have T5 : Reach (contract (prog lo hi guard) duo) a b5 :=
       T2.trans (.more D3.step (.more D4.step (.more D5.step (.here _))))
     have i3 : b3.gprs X64.Reg.rdi = BitVec.ofInt 64 n := by rw [D3.gprs, i2]
@@ -117,7 +117,7 @@ theorem f_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
         rfl
       obtain ⟨b6, D6⟩ := do_zero F5.mem.code p5 At.f20
       have F6 : InFrame (prog lo hi guard) duo 0 [] m0 a m0 b6 :=
-        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.2)
+        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.2) D6.fs
       obtain ⟨b7, T7, L7⟩ := F6.finish hP E (fun r hr => F6.regs r hr (fun h => nomatch h)) (D6.rip.trans rfl) At.f22 At.f23
         (v := some (.int 0)) (fun b hb _ => value_of (a0 := a) (.inl rfl) (by decide) (by rw [D6.gprs, upd_same]; rfl) b hb)
       exact .ret (some (.int 0)) m0 b7 (done0 (.inl rfl) hz) (T5.trans (.more D6.step T7.reach)) L7
@@ -126,7 +126,7 @@ theorem f_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
         rfl
       obtain ⟨b6, D6⟩ := do_sub F5.mem.code p5 At.f11
       have F6 : InFrame (prog lo hi guard) duo 0 [] m0 a m0 b6 :=
-        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.1)
+        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.1) D6.fs
       have i6 : b6.gprs X64.Reg.rdi = BitVec.ofInt 64 (wrap (n - 1)) := by
         rw [D6.gprs, upd_same, g5, i2, sub_one]
       have s6 : sp b6 = sp a - 24#64 := by
@@ -145,7 +145,7 @@ theorem f_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
       rw [K.words _ (by rw [s6]; show _ + 0 ≤ _; omega) (by show _ ≤ (sp a).toNat + 8 + 0; omega), D6.mem, m5, l3]
   · obtain ⟨b1, D1⟩ := do_addm F.mem.code hpc At.f1a (v := BitVec.ofInt 64 n) (by rw [F.rbp, slot_addr]; exact hslot)
     have F1 : InFrame (prog lo hi guard) duo 0 [] m0 a0 m b1 :=
-      F.regs_only D1.mem (by rw [D1.gprs]; exact upd_saved not_saved.2.2)
+      F.regs_only D1.mem (by rw [D1.gprs]; exact upd_saved not_saved.2.2) D1.fs
     obtain ⟨b2, T2, L2⟩ := F1.finish hP E (fun r hr => F1.regs r hr (fun h => nomatch h)) (D1.rip.trans rfl) At.f1e At.f1f
       (v := some (.int (wrap (n + z))))
       (fun b hb _ => value_of (a0 := a0) (.inl rfl) (fits_wrap _) (by rw [D1.gprs, upd_same, hax, add_wrap]) b hb)
@@ -178,7 +178,7 @@ theorem g_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
     obtain ⟨b5, D5⟩ := do_je (by rw [D4.mem]; exact F1.mem.code) (D4.rip.trans rfl) At.g7 z4
     have g5 : b5.gprs = b1.gprs := by rw [D5.gprs, D4.gprs]
     have m5 : b5.mem = b1.mem := by rw [D5.mem, D4.mem]
-    have F5 : InFrame (prog lo hi guard) duo 1 [] m0 a m0 b5 := F1.regs_only m5 (by rw [g5]; exact fun _ _ => rfl)
+    have F5 : InFrame (prog lo hi guard) duo 1 [] m0 a m0 b5 := F1.regs_only m5 (by rw [g5]; exact fun _ _ => rfl) (D5.fs.trans D4.fs)
     have T5 : Reach (contract (prog lo hi guard) duo) a b5 := T1.trans (.more D4.step (.more D5.step (.here _)))
     by_cases hz : n = 0
     · have p5 : b5.rip = 0x401044#64 := by
@@ -186,7 +186,7 @@ theorem g_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
         rfl
       obtain ⟨b6, D6⟩ := do_imm F5.mem.code p5 At.g14 (by decide)
       have F6 : InFrame (prog lo hi guard) duo 1 [] m0 a m0 b6 :=
-        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.2)
+        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.2) D6.fs
       obtain ⟨b7, T7, L7⟩ := F6.finish hP E (fun r hr => F6.regs r hr (fun h => nomatch h)) (D6.rip.trans rfl) At.g19 At.g1a
         (v := some (.int 1)) (fun b hb _ => value_of (a0 := a) (.inr rfl) (by decide) (by rw [D6.gprs, upd_same]; rfl) b hb)
       exact .ret (some (.int 1)) m0 b7 (done0 (.inr rfl) hz) (T5.trans (.more D6.step T7.reach)) L7
@@ -195,7 +195,7 @@ theorem g_goal (hP : (prog lo hi guard).Ok) : FnGoal (contract (prog lo hi guard
         rfl
       obtain ⟨b6, D6⟩ := do_sub F5.mem.code p5 At.g9
       have F6 : InFrame (prog lo hi guard) duo 1 [] m0 a m0 b6 :=
-        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.1)
+        F5.regs_only D6.mem (by rw [D6.gprs]; exact upd_saved not_saved.2.1) D6.fs
       have i6 : b6.gprs X64.Reg.rdi = BitVec.ofInt 64 (wrap (n - 1)) := by
         rw [D6.gprs, upd_same, g5, i1, sub_one]
       have s6 : sp b6 = sp a - 8#64 := by

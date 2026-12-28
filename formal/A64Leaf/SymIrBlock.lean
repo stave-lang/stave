@@ -436,6 +436,29 @@ private theorem isNonNegArg_nonneg {T : Ir.Types} {ρ : SymEnv} {nn : List Nat}
       exact ⟨Int.natCast_nonneg _, by simp [IrSymArg.expr, hvw], by exact_mod_cast hlt⟩
     | _ => unfold ValRep at hv; rw [hk] at hv; exact hv.elim
 
+private theorem countArg_nonneg {T : Ir.Types} {ρ : SymEnv} {nn : List Nat} {arg : IrSymArg} {v : Ir.Val}
+    (hnnOk : NonNegVarsOk ρ nn) (harg : IrArgRel T ρ arg v) (hnn : countArg T nn arg = true) :
+    0 ≤ v.toInt ∧ (evalSymExpr ρ arg.expr).toNat = v.toInt.toNat := by
+  unfold countArg at hnn
+  rcases (Bool.or_eq_true _ _).mp hnn with h | h
+  · have := isNonNegArg_nonneg hnnOk harg h
+    exact ⟨this.1, this.2.1⟩
+  · cases harg with
+    | lit hlo hhi => cases h
+    | typed hv =>
+      rename_i ty e
+      have hti := valRep_toInt_eq hv
+      cases hk : T.key ty with
+      | int s bw =>
+        cases s with
+        | true => simp only [hk] at h; cases h
+        | false =>
+          rw [hk] at hti
+          have hvi : v.toInt = ((evalSymExpr ρ e).toNat : Int) := hti
+          rw [hvi]
+          exact ⟨Int.natCast_nonneg _, by simp [IrSymArg.expr]⟩
+      | _ => simp only [hk] at h; cases h
+
 private theorem run_total_un_case {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
     {b : Ir.Block} {pos : Nat} {inst : Ir.Inst} {rest : List Ir.Inst}
@@ -950,7 +973,7 @@ private theorem runIrInsts_sound_load {W : Ir.World} {M : Ir.Module} {f : Ir.FnI
                   ⟨hstep.1, hstep.2.1, hstep.2.2.1, fun r' hr' j hj => by
                     rcases List.mem_cons.mp hr' with rfl | hrm
                     · exact ⟨_, by rw [eval_simpConst]; exact hfilled j (by simpa [hmw_b] using hj)⟩
-                    · exact hstep.2.2.2 r' hrm j hj⟩
+                    · exact hstep.2.2.2.1 r' hrm j hj, hstep.2.2.2.2⟩
                 have hle_load : exprMemLe memId (.load memId mw signed lwd (simpConst addr.expr)) :=
                   exprMemLe_load (Nat.le_refl _) mw signed lwd (exprMemLe_simpConst haLe)
                 have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr hle_load
@@ -989,6 +1012,162 @@ private theorem runIrInsts_sound_load {W : Ir.World} {M : Ir.Module} {f : Ir.FnI
                   rw [hmw] at hrun
                   exact hstep_load hmw (by rw [hk]; simp) (by rw [hk]; exact ⟨rfl, rfl⟩) hrun
               | _ => rw [hk] at hrun; simp at hrun
+
+private theorem runIrInsts_sound_thread {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
+    {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
+    {b : Ir.Block} {nonNegVars : List Nat} {endOut : Ir.End → Prop}
+    {inst : Ir.Inst} {rest : List Ir.Inst} {pos : Nat} {irEnv : Ir.Env} {m : Ir.Mem}
+    {symEnv : List (Ir.Vid × Ir.Ty × SymExpr)} {ρ : SymEnv}
+    {path : SymCond} {writes : List SymWrite} {reads : List SymRead} {memId : Nat} {n : RunLen}
+    {outs : List IrSymOutcome}
+    (hbM : M.block? f blk = some b)
+    (hdrop : b.insts.toList.drop pos = inst :: rest)
+    (hdrop' : b.insts.toList.drop (pos + 1) = rest)
+    (hns : inst.op ≠ .slot)
+    (hop : inst.op = .threadBlock)
+    (hrun : runIrInsts M f blk blocks nonNegVars (inst :: rest) pos symEnv path writes reads memId = .ok outs)
+    (henv : IrEnvFindRel M.tab.types ρ irEnv symEnv)
+    (henvLe : IrEnvMemLe memId symEnv)
+    (hnnOk : NonNegVarsOk ρ nonNegVars)
+    (hpath : evalSymCond ρ path = true)
+    (hpathLe : condMemLe memId path)
+    (hwOk : IrWritesOk memId writes)
+    (hrOk : IrReadsOk memId reads)
+    (hstep : MemIrStepOk L ρ writes reads)
+    (hcd : IrWritesCodeDisj c ρ writes)
+    (hrd : IrReadsFrameDisj L ρ reads)
+    (hmOk : m.Ok) (hdisj : DisjointMem L m) (hcmt : CodeMatchesText c m)
+    (hagree : MemAgree m { aTpl with mem := ρ.memAt memId })
+    (hEnds : IrEndsInitN W M n ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ endOut)
+    (hnotWrong : ∀ w, ¬ endOut (.wrong w))
+    (hih : ∀ (pos' : Nat) (irEnv' : Ir.Env) (m' : Ir.Mem) (symEnv' : List (Ir.Vid × Ir.Ty × SymExpr))
+        (ρ' : SymEnv) (path' : SymCond) (writes' : List SymWrite) (reads' : List SymRead) (memId' : Nat)
+        (outs' : List IrSymOutcome),
+        b.insts.toList.drop pos' = rest →
+        runIrInsts M f blk blocks nonNegVars rest pos' symEnv' path' writes' reads' memId' = .ok outs' →
+        IrEnvFindRel M.tab.types ρ' irEnv' symEnv' →
+        IrEnvMemLe memId' symEnv' →
+        NonNegVarsOk ρ' nonNegVars →
+        evalSymCond ρ' path' = true →
+        condMemLe memId' path' →
+        IrWritesOk memId' writes' →
+        IrReadsOk memId' reads' →
+        MemIrStepOk L ρ' writes' reads' →
+        IrWritesCodeDisj c ρ' writes' →
+        IrReadsFrameDisj L ρ' reads' →
+        m'.Ok → DisjointMem L m' → CodeMatchesText c m' →
+        MemAgree m' { aTpl with mem := ρ'.memAt memId' } →
+        IrEndsInitN W M n.pred ⟨[⟨f, blk, pos', irEnv', [], .none⟩], m'⟩ endOut →
+        ∃ io ∈ outs', IrSymRunRes W M f L c aTpl ρ' memId' n.pred endOut io) :
+    ∃ io ∈ outs, IrSymRunRes W M f L c aTpl ρ memId n endOut io := by
+  have hthr : ρ.vars threadVar = m.thread := hstep.2.2.2.2.trans hdisj.thread.symm
+  unfold runIrInsts at hrun; dsimp only at hrun; rw [hop] at hrun; dsimp only at hrun
+  cases hty : inst.ty with
+  | none => rw [hty] at hrun; cases hrun
+  | some ty =>
+    rw [hty] at hrun; dsimp only at hrun
+    by_cases hbad : (M.tab.types.key ty != .int false .size || (M.tab.types.lay ty).size != 8) = true
+    · rw [ite_eq_left hbad] at hrun; cases hrun
+    rw [ite_eq_right hbad] at hrun
+    simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Classical.not_not] at hbad
+    obtain ⟨hk, hsize⟩ := hbad
+    have hsw : scalarByteWidth M.tab.types ty = some 8 := by unfold scalarByteWidth; rw [hk]; rfl
+    have hp_ir : M.tab.types.param .threadBlock ty
+        (inst.tys.map (fun u => match u with | some u => M.tab.types.key u | none => .int true .w64)) = false := by
+      simp [Ir.Types.param, Ir.Op.lanewise, Ir.Op.scalar]
+    cases hself : M.tab.selfThread with
+    | false =>
+      rw [hself] at hrun; simp only [Bool.false_eq_true, ite_false] at hrun
+      obtain ⟨n1, hn1, hnext⟩ := irEndsInitN_step_next hEnds
+        (s1 := ⟨[⟨f, blk, pos + 1, irEnv.set inst.res (some ((M.tab.types.key ty).val m.thread.toNat)), [], .none⟩], m⟩) (fun ch => by
+          rw [step_inst_eq hbM hdrop hns, hop, hty]
+          dsimp only [Ir.stepAct, Ir.act]
+          rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+          simp only [hself, Bool.false_eq_true, ite_false, Option.getD_some]
+          dsimp only [Ir.Frame.after])
+      have hvr : ValRep M.tab.types ty ((M.tab.types.key ty).val m.thread.toNat) (evalSymExpr ρ (.var threadVar)) := by
+        rw [hk]
+        unfold ValRep
+        rw [hk]
+        have hlt := m.thread.isLt
+        refine ⟨?_, ?_⟩
+        · show (decide _ && decide _) = true
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          constructor <;> simp [Ir.IT.lo, Ir.IT.hi, Ir.IntW.bits] <;> omega
+        · show ρ.vars threadVar = _
+          rw [hthr, BitVec.ofInt_natCast, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+      have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr (exprMemLe_var threadVar)
+      rw [hty] at hrel' hle'
+      obtain ⟨io, hio, hres⟩ := hih (pos + 1) _ m _ ρ path writes _ memId outs hdrop' hrun hrel' hle' hnnOk hpath hpathLe
+        hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree (by subst hn1; exact hnext)
+      exact ⟨io, hio, IrSymRunRes.mono_mem (Nat.le_refl _) n.pred_le rfl rfl (fun _ _ => rfl) hres⟩
+    | true =>
+      rw [hself] at hrun; simp only [ite_true] at hrun
+      have hreach_none : m.reach m.thread 8 false = none := by
+        cases hrc : m.reach m.thread 8 false with
+        | none => rfl
+        | some w =>
+          have hwrong := irEndsInitN_step_fin (e := .wrong w) hEnds (fun ch => by
+            rw [step_inst_eq hbM hdrop hns, hop, hty]
+            dsimp only [Ir.stepAct, Ir.act]
+            rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+            simp only [hself, ite_true, Option.getD_some, Ir.loadAt, hsize, hrc])
+          exact absurd hwrong (hnotWrong w)
+      have hinit_bytes : AllLoadedBytesInit M ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ →
+          ∀ j : Nat, j < 8 → (m.byte (m.thread + BitVec.ofNat 64 j)).isSome = true := by
+        have hget : b.insts[pos]? = some inst := by
+          have hd0 := congrArg (fun l => l[0]?) hdrop
+          rw [List.getElem?_drop, Nat.add_zero] at hd0
+          simpa [Array.getElem?_toList] using hd0
+        intro hall j hj
+        unfold AllLoadedBytesInit at hall
+        simp only [hbM, hget, hop, hty, hself, Option.getD_some, hsize] at hall
+        exact hall j hj
+      have ⟨r_ld, hr_ld, hhas_ld, hfd_ld, _, _⟩ := reach_none_props hmOk (by decide) hdisj hreach_none
+      let fill : Ir.Raw := fun i =>
+        match (ρ.memAt memId) (m.thread + BitVec.ofNat 64 i) with
+        | some b => UInt8.ofNat b.toNat
+        | none => 0
+      have hfilled : ∀ j, j < 8 → (ρ.memAt memId) (m.thread + BitVec.ofNat 64 j) = some (u8ToBv (m.raw m.thread fill j)) :=
+        memAgree_reach_filled hagree hr_ld hhas_ld
+      obtain ⟨n1, hn1, hnext⟩ := irEndsInitN_step_load hEnds
+        (fnext := fun fill => ⟨[⟨f, blk, pos + 1, irEnv.set inst.res (some (M.tab.types.load ty (m.raw m.thread fill))), [], .none⟩], m⟩)
+        fill
+        (fun ch => by
+          rw [step_inst_eq hbM hdrop hns, hop, hty]
+          dsimp only [Ir.stepAct, Ir.act]
+          rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+          simp only [hself, ite_true, Option.getD_some, Ir.loadAt, hsize, hreach_none]
+          dsimp only [Ir.Frame.after])
+        (fun hall fill' => by
+          have hraw_eq := load_scalar_fill_irrel (fill1 := fill') (fill2 := fill) hsize hsw (hinit_bytes hall)
+          congr 1; simp only [hraw_eq])
+      have ⟨w_ld, hrm_ld, hvr_ld⟩ := load_scalar_eq_sym (signed := false) (lwd := .x) (mw := .x) (r := m.raw m.thread fill)
+        (a := { aTpl with mem := ρ.memAt memId }) (fun _ _ => rfl) hfilled hsize hsw rfl (by rw [hk]; simp) (by rw [hk]; exact ⟨rfl, rfl⟩)
+      have hvr : ValRep M.tab.types ty (M.tab.types.load ty (m.raw m.thread fill))
+          (evalSymExpr ρ (.load memId .x false .x (.var threadVar))) := by
+        simp only [evalSymExpr, hthr, hrm_ld, Option.getD_some]
+        exact hvr_ld
+      have hrd_ok : IrReadsOk memId ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) :=
+        hrOk.cons rfl (exprMemLe_var threadVar)
+      have hrd_frame : IrReadsFrameDisj L ρ ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) := by
+        intro r' hr'
+        rcases List.mem_cons.mp hr' with rfl | hrm
+        · intro j hj
+          show L.frameSpan.contains (ρ.vars threadVar + BitVec.ofNat 64 j) 1 = false
+          rw [hthr]; exact hfd_ld j hj
+        · exact hrd r' hrm
+      have hstep' : MemIrStepOk L ρ writes ({ memId := memId, addr := .var threadVar, mw := .x } :: reads) :=
+        ⟨hstep.1, hstep.2.1, hstep.2.2.1, fun r' hr' j hj => by
+          rcases List.mem_cons.mp hr' with rfl | hrm
+          · exact ⟨_, by show ρ.memAt memId (ρ.vars threadVar + BitVec.ofNat 64 j) = _; rw [hthr]; exact hfilled j hj⟩
+          · exact hstep.2.2.2.1 r' hrm j hj, hstep.2.2.2.2⟩
+      have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr
+        (exprMemLe_load (Nat.le_refl memId) .x false .x (exprMemLe_var threadVar))
+      rw [hty] at hrel' hle'
+      obtain ⟨io, hio, hres⟩ := hih (pos + 1) _ m _ ρ path writes _ memId outs hdrop' hrun hrel' hle' hnnOk hpath hpathLe
+        hwOk hrd_ok hstep' hcd hrd_frame hmOk hdisj hcmt hagree (by subst hn1; exact hnext)
+      exact ⟨io, hio, IrSymRunRes.mono_mem (Nat.le_refl _) n.pred_le rfl rfl (fun _ _ => rfl) hres⟩
 
 private theorem runIrInsts_sound_addrOff {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
@@ -1323,11 +1502,11 @@ private theorem runIrInsts_sound_checkBounds {W : Ir.World} {M : Ir.Module} {f :
         | none => rw [h0] at hrun; dsimp only at hrun; rw [ha, h1] at hrun; dsimp only at hrun; rw [hb] at hrun; cases hrun
         | some b_ =>
           rw [h0] at hrun; dsimp only at hrun; rw [ha] at hrun; rw [h1] at hrun; dsimp only at hrun; rw [hb] at hrun; dsimp only at hrun
-          by_cases hnn_bad : (!isNonNegArg nonNegVars a || !isNonNegArg nonNegVars b_) = true
+          by_cases hnn_bad : (!countArg M.tab.types nonNegVars a || !countArg M.tab.types nonNegVars b_) = true
           · rw [ite_eq_left hnn_bad] at hrun; cases hrun
           · rw [ite_eq_right hnn_bad] at hrun
-            have ⟨hnna, hnnb⟩ : isNonNegArg nonNegVars a = true ∧ isNonNegArg nonNegVars b_ = true := by
-              cases h1' : isNonNegArg nonNegVars a <;> cases h2' : isNonNegArg nonNegVars b_ <;>
+            have ⟨hnna, hnnb⟩ : countArg M.tab.types nonNegVars a = true ∧ countArg M.tab.types nonNegVars b_ = true := by
+              cases h1' : countArg M.tab.types nonNegVars a <;> cases h2' : countArg M.tab.types nonNegVars b_ <;>
                 first | exact ⟨rfl, rfl⟩ | (exfalso; rw [h1', h2'] at hnn_bad; exact hnn_bad (by decide))
             have hra := irOpndSym_sound_find (F := W.toFixed) henv ha
             have hrb := irOpndSym_sound_find (F := W.toFixed) henv hb
@@ -1342,8 +1521,8 @@ private theorem runIrInsts_sound_checkBounds {W : Ir.World} {M : Ir.Module} {f :
               have hp_ir : M.tab.types.param .checkBounds (inst.ty.getD 0)
                   (inst.tys.map (fun u => match u with | some u => M.tab.types.key u | none => .int true .w64)) = false := by
                 simp [Ir.Types.param, Ir.Op.lanewise, Ir.Op.scalar]
-              have ⟨_, ha_nat, _⟩ := isNonNegArg_nonneg hnnOk hra hnna
-              have ⟨_, hb_nat, _⟩ := isNonNegArg_nonneg hnnOk hrb hnnb
+              have ⟨_, ha_nat⟩ := countArg_nonneg hnnOk hra hnna
+              have ⟨_, hb_nat⟩ := countArg_nonneg hnnOk hrb hnnb
               have hle_iff : (evalSymExpr ρ b_.expr ≤ evalSymExpr ρ a.expr) ↔
                   ((Ir.opnd W.toFixed M.tab irEnv o1).toInt ≤ (Ir.opnd W.toFixed M.tab irEnv o0).toInt) := by
                 rw [BitVec.le_def, ha_nat, hb_nat]; omega
@@ -1421,7 +1600,7 @@ private theorem runIrInsts_sound_store {W : Ir.World} {M : Ir.Module} {f : Ir.Fn
     {symEnv : List (Ir.Vid × Ir.Ty × SymExpr)} {ρ : SymEnv}
     {path : SymCond} {writes : List SymWrite} {reads : List SymRead} {memId : Nat} {n : RunLen}
     {outs : List IrSymOutcome}
-    (hLOk : L.Ok c)
+    (hLOk : L.CodeOk c)
     (hbM : M.block? f blk = some b)
     (hdrop : b.insts.toList.drop pos = inst :: rest)
     (hdrop' : b.insts.toList.drop (pos + 1) = rest)
@@ -1741,6 +1920,12 @@ private theorem runIrInsts_sound_select {W : Ir.World} {M : Ir.Module} {f : Ir.F
                         rw [hty] at hrel' hle'
                         exact hih_same hrun hrel' hle' hpath hpathLe (by subst hn1; simpa [Ir.Frame.after] using hnext)
 
+private theorem param_false_sat {T : Ir.Types} {ty : Ir.Ty} {tys : List (Option Ir.Ty)} (ht : (T.key ty).opaque = false)
+    (htys : ∀ u ∈ tys, match u with | some t => (T.key t).opaque = false | none => True) :
+    T.param (.cast .sat) ty (tys.map fun u => match u with | some u => T.key u | none => .int true .w64) = false := by
+  have h := param_false_of_irTy_list (T := T) (op := .cast .exact) (Or.inr (Or.inr (Or.inl rfl))) ht htys
+  exact h
+
 private theorem runIrInsts_sound_arith {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {b : Ir.Block} {endOut : Ir.End → Prop}
     {inst : Ir.Inst} {rest : List Ir.Inst} {pos : Nat} {irEnv : Ir.Env} {m : Ir.Mem}
@@ -1788,7 +1973,7 @@ private theorem runIrInsts_sound_arith {W : Ir.World} {M : Ir.Module} {f : Ir.Fn
     have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr hle.val
     obtain ⟨n1, hn1, hnext⟩ := irEndsInitN_step_next hEnds (fun ch => by rw [hact ch]; rfl)
     exact ⟨hnone, _, hrel', hle', by subst hn1; simpa [Ir.Frame.after] using hnext⟩
-  rcases Leaf.ArithStep.arithStep_op hk with ⟨aop, hop, hargs⟩ | ⟨top, hop, hargs⟩
+  rcases Leaf.ArithStep.arithStep_op hk with ⟨aop, hop, hargs⟩ | ⟨top, hop, hargs⟩ | ⟨hop, hargs⟩
   · obtain ⟨t, s, bw, hty, hkey, _, _, hgood, hle⟩ := Leaf.ArithStep.arithArgs_sound hargs (hget 0) (hget 1)
     refine ⟨hle, ?_⟩
     rw [hty] at hty_sc
@@ -1825,17 +2010,198 @@ private theorem runIrInsts_sound_arith {W : Ir.World} {M : Ir.Module} {f : Ir.Fn
     dsimp only [Ir.act]
     rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
     rfl
+  · obtain ⟨t, hty, hnone, hle, hvr⟩ := Leaf.ArithStep.castArgs_sound hargs (hget 0)
+    refine ⟨hle, Or.inr (hval t _ hty hnone hle hvr ?_)⟩
+    intro ch
+    rw [hty] at hty_sc
+    have hp_ir := param_false_sat (T := M.tab.types) (key_opaque_false_of_scalar hty_sc) htys_opq
+    rw [step_inst_eq hbM hdrop hns, hop, hty]
+    dsimp only [Ir.act]
+    rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+    rfl
+
+private theorem two_step {α : Type} {P : List α → Prop} (nil : P [])
+    (cons : ∀ a l, P l → (∀ g r, l = g :: r → P r) → P (a :: l)) (l : List α) : P l := by
+  have h : P l ∧ ∀ g r, l = g :: r → P r := by
+    induction l with
+    | nil => exact ⟨nil, fun _ _ h => nomatch h⟩
+    | cons a l ih => exact ⟨cons a l ih.1 ih.2, fun _ _ h => by cases h; exact ih.1⟩
+  exact h.1
+
+private theorem wide_none {x86 : Bool} {T : Ir.Types} {ty : Option Ir.Ty} {tys : List (Option Ir.Ty)} {a b : Option IrSymArg} :
+    arithStep x86 T (.total .mulWide) ty tys a b = none := by
+  show totalArgs x86 T .mulWide ty tys a b = none
+  unfold totalArgs
+  split
+  · split
+    · split <;> rfl
+    · split
+      · split
+        · split <;> rfl
+        · rfl
+      · rfl
+    · rfl
+  · split
+    · split <;> rfl
+    · split
+      · rename_i h; cases h.1
+      · rfl
+    · rfl
+  · rfl
+
+private theorem halfOf_spec {T : Ir.Types} {i g : Ir.Inst} {s : Bool} {bw : Ir.IntW} {hi : Bool} {r : Ir.Ty}
+    (h : halfOf T i g = some (s, bw, hi, r)) : ∃ p kh kl w k u, i.ty = some p ∧ g.ty = some r ∧ g.op = .get ∧ g.args = [.val w, .int k u] ∧
+      T.key p = .tuple [kh, kl] ∧ T.key r = .int s bw ∧ i.res = some w ∧ plainInt T u = true ∧ (k = 0 ∨ k = 1) ∧ (bw.bits = 32 ∨ bw.bits = 64) ∧
+      (T.key ((i.tys.getD 0 none).getD 0)).it.bits = bw.bits ∧ (T.key kh).it = Ir.IT.mk s bw.bits ∧ (T.key kl).it = Ir.IT.mk s bw.bits ∧
+      hi = decide (k = 0) := by
+  unfold halfOf at h
+  split at h
+  case h_2 => cases h
+  rename_i e1 e2 e3 e4
+  split at h
+  case h_2 => cases h
+  rename_i e5 e6
+  split at h
+  case isFalse => cases h
+  rename_i c
+  cases h
+  exact ⟨_, _, _, _, _, _, e1, e2, e3, e4, e5, e6, c.1, c.2.1, c.2.2.1, c.2.2.2.1, c.2.2.2.2.1, c.2.2.2.2.2.1, c.2.2.2.2.2.2, rfl⟩
+
+private theorem plainInt_opnd {F : Ir.Fixed} {B : Ir.Tables} {e : Ir.Env} {k : Int} {u : Option Ir.Ty} (h : plainInt B.types u = true) :
+    Ir.opnd F B e (.int k u) = .int k := by
+  cases u with
+  | none => rfl
+  | some t =>
+    unfold plainInt at h
+    show (B.types.key t).val k = .int k
+    dsimp only at h
+    split at h
+    · rename_i hk; rw [hk]; rfl
+    · cases h
+
+private theorem int_of {T : Ir.Types} {r : Ir.Ty} {s : Bool} {bw : Ir.IntW} (hk : T.key r = .int s bw) {v : Ir.Val} {w : BitVec 64}
+    (h : ValRep T r v w) : (Ir.IT.mk s bw.bits).fits v.toInt = true ∧ w = BitVec.ofInt 64 v.toInt := by
+  unfold ValRep at h
+  rw [hk] at h
+  cases v with
+  | int z => exact h
+  | _ => exact h.elim
+
+private theorem runIrInsts_sound_wide {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {blocks : Array Ir.Block} {b : Ir.Block}
+    {nonNegVars : List Nat} {endOut : Ir.End → Prop} {inst : Ir.Inst} {rest : List Ir.Inst} {pos : Nat} {irEnv : Ir.Env} {m : Ir.Mem}
+    {symEnv : List (Ir.Vid × Ir.Ty × SymExpr)} {ρ : SymEnv} {path : SymCond} {writes : List SymWrite} {reads : List SymRead} {memId : Nat}
+    {n : RunLen} {outs : List IrSymOutcome}
+    (hbM : M.block? f blk = some b) (hdrop : b.insts.toList.drop pos = inst :: rest) (hop : inst.op = .total .mulWide)
+    (htys_opq : ∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)
+    (hrun : runIrInsts M f blk blocks nonNegVars (inst :: rest) pos symEnv path writes reads memId = .ok outs)
+    (henv : IrEnvFindRel M.tab.types ρ irEnv symEnv) (henvLe : IrEnvMemLe memId symEnv)
+    (hEnds : IrEndsInitN W M n ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ endOut) :
+    ∃ g rest2 irEnv' symEnv', rest = g :: rest2 ∧ b.insts.toList.drop (pos + 2) = rest2 ∧
+      runIrInsts M f blk blocks nonNegVars rest2 (pos + 2) symEnv' path writes reads memId = .ok outs ∧
+      IrEnvFindRel M.tab.types ρ irEnv' symEnv' ∧ IrEnvMemLe memId symEnv' ∧
+      IrEndsInitN W M n.pred.pred ⟨[⟨f, blk, pos + 2, irEnv', [], .none⟩], m⟩ endOut := by
+  unfold runIrInsts at hrun
+  dsimp only at hrun
+  rw [hop, wide_none] at hrun
+  dsimp only at hrun
+  cases rest with
+  | nil => cases hrun
+  | cons g rest2 =>
+  dsimp only at hrun
+  split at hrun
+  case h_2 => cases hrun
+  rename_i s bw hi r a b_ hhalf ha hb_
+  split at hrun
+  · cases hrun
+  rename_i hchk
+  simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false, Bool.not_eq_true] at hchk
+  obtain ⟨⟨hma, hmb⟩, hfree⟩ := hchk
+  obtain ⟨p, kh, kl, w, k, u, hpty, hrty, hgop, hgargs, hkp, hkr, hres, hu, hk01, hbits, hargb, hkh, hkl, hhi⟩ := halfOf_spec hhalf
+  have hget : ∀ (i : Nat) (x : IrSymArg),
+      (match inst.args[i]? with | some o => irOpndSym M symEnv o | none => none) = some x →
+      IrArgRel M.tab.types ρ x ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD i (.int 0)) ∧ exprMemLe memId x.expr := by
+    intro i x hx
+    cases h0 : inst.args[i]? with
+    | none => rw [h0] at hx; cases hx
+    | some o0 =>
+      rw [h0] at hx
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map, h0]
+      exact ⟨irOpndSym_sound_find (F := W.toFixed) henv hx, irOpndSym_memLe henvLe hx⟩
+  obtain ⟨ha1, haLe⟩ := hget 0 a ha
+  obtain ⟨hb1, hbLe⟩ := hget 1 b_ hb_
+  obtain ⟨hax, hae⟩ := int_of hkr (argMatchesTy_sound ha1 hma)
+  obtain ⟨hbx, hbe⟩ := int_of hkr (argMatchesTy_sound hb1 hmb)
+  generalize hA : (inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 0 (.int 0) = A at hax hae
+  generalize hB : (inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 1 (.int 0) = B at hbx hbe
+  have hw := Leaf.ArithCast.wideOf_eval (ρ := ρ) hbits hae hbe hax hbx
+  have hwLe := Leaf.ArithCast.wideOf_le (n := bw.bits) (s := s) haLe hbLe
+  have htopq : (M.tab.types.key p).opaque = false := by rw [hkp]; rfl
+  have hp_ir := param_false_of_irTy_list (T := M.tab.types) (Or.inl ⟨.mulWide, rfl⟩) htopq htys_opq
+  let zh := (Ir.IT.mk s bw.bits).wrap (A.toInt * B.toInt / 2 ^ bw.bits)
+  let zl := (Ir.IT.mk s bw.bits).wrap (A.toInt * B.toInt)
+  have hns : inst.op ≠ .slot := by rw [hop]; intro h; cases h
+  obtain ⟨n1, hn1, hnext⟩ := irEndsInitN_step_next (s1 := ⟨[⟨f, blk, pos + 1, irEnv.insert w (.agg [.int zh, .int zl]), [], .none⟩], m⟩) hEnds
+    (fun ch => by
+      rw [step_inst_eq hbM hdrop hns, hop, hpty]
+      dsimp only [Ir.act]
+      rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+      rw [hA, hB]
+      simp only [Option.getD_some, Ir.Total.run, hkp, hargb, hkh, hkl, Ir.stepAct, Ir.Frame.after, hres, Ir.Env.set]
+      rfl)
+  subst hn1
+  have hdrop' : b.insts.toList.drop (pos + 1) = g :: rest2 := by
+    have h1 : (b.insts.toList.drop pos).drop 1 = b.insts.toList.drop (pos + 1) := by rw [List.drop_drop, Nat.add_comm]
+    rw [← h1, hdrop]; rfl
+  have hdrop2 : b.insts.toList.drop (pos + 2) = rest2 := by
+    have h1 : (b.insts.toList.drop pos).drop 2 = b.insts.toList.drop (pos + 2) := by rw [List.drop_drop, Nat.add_comm]
+    rw [← h1, hdrop]; rfl
+  have hgs : g.op ≠ .slot := by rw [hgop]; intro h; cases h
+  have hv : Ir.opnd W.toFixed M.tab (irEnv.insert w (.agg [.int zh, .int zl])) (.val w) = .agg [.int zh, .int zl] := by
+    unfold Ir.opnd Ir.Env.val
+    simp
+  obtain ⟨n2, hn2, hnext2⟩ := irEndsInitN_step_next
+    (s1 := ⟨[⟨f, blk, pos + 2, Ir.Env.set (irEnv.insert w (.agg [.int zh, .int zl])) g.res (some (.int (if hi then zh else zl))), [], .none⟩], m⟩) hnext
+    (fun ch => by
+      rw [step_inst_eq hbM hdrop' hgs, hgop, hgargs, List.map_cons, List.map_cons, List.map_nil, hv, plainInt_opnd hu, hhi]
+      rcases hk01 with rfl | rfl <;> rfl)
+  subst hn2
+  have henv2 : IrEnvFindRel M.tab.types ρ (irEnv.insert w (.agg [.int zh, .int zl])) symEnv := by
+    intro vid q hq
+    obtain ⟨v, h1, h2⟩ := henv vid q hq
+    refine ⟨v, ?_, h2⟩
+    have hne : w ≠ vid := by
+      intro e
+      have h3 := List.any_eq_false.mp hfree q (List.mem_of_find?_eq_some hq)
+      have h4 : q.1 = vid := eq_of_beq (by simpa using List.find?_some hq)
+      rw [hres, h4, e] at h3
+      exact h3 (by simp)
+    rw [Std.TreeMap.getElem?_insert, ite_eq_right (by simpa using hne)]
+    exact h1
+  have hvr : ValRep M.tab.types r (.int (if hi then zh else zl))
+      (evalSymExpr ρ (if hi then (Leaf.Arith.wideOf s bw.bits a.expr b_.expr).1 else (Leaf.Arith.wideOf s bw.bits a.expr b_.expr).2)) := by
+    have hpos : 0 < bw.bits := by omega
+    unfold ValRep
+    rw [hkr]
+    cases hi with
+    | true => exact ⟨int_wrap_fits _ hpos _, hw.1⟩
+    | false => exact ⟨int_wrap_fits _ hpos _, hw.2⟩
+  have hLe : exprMemLe memId (if hi then (Leaf.Arith.wideOf s bw.bits a.expr b_.expr).1 else (Leaf.Arith.wideOf s bw.bits a.expr b_.expr).2) := by
+    cases hi with
+    | true => exact hwLe.1
+    | false => exact hwLe.2
+  obtain ⟨hrel', hle'⟩ := bind_ir_res_step hrty henv2 henvLe hvr hLe
+  exact ⟨g, rest2, _, _, rfl, hdrop2, hrun, hrel', hle', hnext2⟩
 
 theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
     {b : Ir.Block} {nonNegVars : List Nat} {endOut : Ir.End → Prop}
-    (hLOk : L.Ok c)
+    (hLOk : L.CodeOk c)
     (hbo : ∀ (bi : Nat) (b' : Ir.Block), blocks[bi]? = some b' →
       (b'.params.map Prod.fst).Nodup ∧
       (∀ p ∈ b'.params, isScalarTy M.tab.types p.2 = true) ∧
       (∀ inst ∈ b'.insts.toList,
         inst.op ≠ .slot ∧
-        (match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
+        (inst.op ≠ .total .mulWide → match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True) ∧
         (∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)))
     (hblocks_eq : ∀ bi, blocks[bi]? = M.block? f bi)
     (hb : blocks[blk]? = some b)
@@ -1861,17 +2227,25 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
       IrEndsInitN W M n ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ endOut →
       ∃ io ∈ outs, IrSymRunRes W M f L c aTpl ρ memId n endOut io := by
   intro insts
-  induction insts with
+  induction insts using two_step with
   | nil =>
-    intro pos irEnv m symEnv ρ path writes reads memId n outs hdrop hrun henv _ _ hpath _ hwOk _ hstep hcd hrd hmOk hdisj hcmt hagree hEnds
-    exact runIrInsts_sound_term hbo hblocks_eq hb hdrop hrun henv hpath hwOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
-  | cons inst rest ih =>
+    intro pos irEnv m symEnv ρ path writes reads memId n outs hdrop hrun henv henvLe _ hpath hpathLe hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
+    exact runIrInsts_sound_term hbo hblocks_eq hb hdrop hrun henv henvLe hpath hpathLe hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
+  | cons inst rest ih ih2 =>
     intro pos irEnv m symEnv ρ path writes reads memId n outs hdrop hrun henv henvLe hnnOk hpath hpathLe hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
     have hbM : M.block? f blk = some b := by rw [← hblocks_eq]; exact hb
     have hinst_mem : inst ∈ b.insts.toList := by
       have : inst ∈ b.insts.toList.drop pos := by rw [hdrop]; simp
       exact List.mem_of_mem_drop this
     have ⟨hns, hty_sc, htys_opq⟩ := (hbo blk b hb).2.2 inst hinst_mem
+    by_cases hmw : inst.op = .total .mulWide
+    · obtain ⟨g, rest2, irEnv', symEnv', hr, hdrop2, hrun2, hrel', hle', hEnds'⟩ :=
+        runIrInsts_sound_wide hbM hdrop hmw htys_opq hrun henv henvLe hEnds
+      obtain ⟨io, hio, hres⟩ := ih2 g rest2 hr (pos + 2) irEnv' m symEnv' ρ path writes reads memId n.pred.pred outs hdrop2 hrun2 hrel' hle' hnnOk
+        hpath hpathLe hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds'
+      exact ⟨io, hio, IrSymRunRes.mono_mem (Nat.le_refl _) n.pred_le rfl rfl (fun _ _ => rfl)
+        (IrSymRunRes.mono_mem (Nat.le_refl _) n.pred.pred_le rfl rfl (fun _ _ => rfl) hres)⟩
+    replace hty_sc := hty_sc hmw
     have hdrop' : b.insts.toList.drop (pos + 1) = rest := by
       have h1 : (b.insts.toList.drop pos).drop 1 = b.insts.toList.drop (pos + 1) := by
         rw [List.drop_drop, Nat.add_comm]
@@ -2096,6 +2470,7 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
         rw [hop] at hrun; dsimp only at hrun; rw [← hop] at hrun
         exact run_total_cmp_case (by simp) hop hbM hdrop hns hty_sc htys_opq hrun henv henvLe hEnds
           (fun hru hrel hle hne => hih_same hru hrel hle hpath hpathLe hne)
+      | mulWide => exact absurd hop hmw
       | _ => rw [hop] at hrun; cases hrun
     | arith aop =>
       cases aop with
@@ -2829,6 +3204,10 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | addrElem =>
       exact runIrInsts_sound_addrElem hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
+        hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
+        (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
+    | threadBlock =>
+      exact runIrInsts_sound_thread hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | _ => rw [hop] at hrun; cases hrun

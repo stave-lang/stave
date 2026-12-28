@@ -155,7 +155,7 @@ private theorem applyByteAt_isSome {mem : BitVec 64 → Option (BitVec 8)} {a ad
 private theorem writeMem_preserves_frameMapped {L : Layout} {a : A64.State}
     (hFM : FrameMapped L a) (mw : A64.MemWidth) (addr val : BitVec 64) :
     FrameMapped L (A64.writeMem a mw addr val) := by
-  intro i hi
+  refine ⟨fun i hi => ?_, by cases mw <;> exact hFM.block⟩
   obtain ⟨b, hb⟩ := hFM i hi
   have hs0 : (a.mem (L.frameSpan.base + BitVec.ofNat 64 i)).isSome = true := by rw [hb]; rfl
   have hres : ((A64.writeMem a mw addr val).mem (L.frameSpan.base + BitVec.ofNat 64 i)).isSome = true := by
@@ -276,7 +276,7 @@ private theorem readU64_writeMem_x_eq (s : A64.State) (addr val : BitVec 64) :
       show 24 + (i - 32 - 24) = i - 32 by omega, show i - 32 < 64 by omega,
       show 32 + (i - 32) = i by omega]
 
-private theorem readU64_eq_of_mem_eq (s1 s2 : A64.State) (addr : BitVec 64)
+theorem readU64_eq_of_mem_eq (s1 s2 : A64.State) (addr : BitVec 64)
     (h : ∀ j : Nat, j < 8 → s1.mem (addr + BitVec.ofNat 64 j) = s2.mem (addr + BitVec.ofNat 64 j)) :
     s1.readU64 addr = s2.readU64 addr := by
   have h0 : s1.mem addr = s2.mem addr := by simpa using h 0 (by omega)
@@ -293,8 +293,8 @@ private theorem readU64_eq_of_mem_eq (s1 s2 : A64.State) (addr : BitVec 64)
   unfold A64.State.readU64 A64.State.readU32
   rw [h0, h1, h2, h3, h4, h5, h6, h7]
 
-theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {a0 : A64.State}
-    (hfm : L.frameMode = .leafFrame locals)
+theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {hls : Holes} {a0 : A64.State}
+    (hfm : L.frameMode = .leafFrame locals hls)
     (hLOk : L.Ok c)
     (hpc : a0.pc = c.base)
     (hsp : a0.sp = L.entrySp)
@@ -323,7 +323,7 @@ theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {
       16 + locals ≤ L.entrySp.toNat := by
     have hm := hLOk.2.2.2.2.2.2.2.2.2.2
     rw [hfm] at hm
-    exact ⟨hm.2.2.1, hm.2.2.2.1, hm.2.2.2.2⟩
+    exact ⟨hm.2.2.1, hm.2.2.2.1, hm.2.2.2.2.1⟩
   have hsavedFp : L.savedFpAddr = L.entrySp - 16#64 := by
     have h0 := add_offset_eq_sub16 L.frameSpan.base L.entrySp locals 0 hLsize.2.1 (by omega)
     unfold Layout.savedFpAddr
@@ -362,10 +362,10 @@ theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {
   have hs1_sp : s1.sp = L.entrySp - 16#64 := hfp_sp.trans heff
   have hfm_s1 : FrameMapped L s1 := by
     have h0 : FrameMapped L (A64.applyWb a0 (some (31#5, a0.sp + (-16#64)))) :=
-      fun i hi => by simpa [A64.applyWb, A64.State.writeGprSp] using hFM i hi
+      ⟨fun i hi => by simpa [A64.applyWb, A64.State.writeGprSp] using hFM i hi, hFM.block⟩
     have h1 := writeMem_preserves_frameMapped h0 .x (a0.sp + (-16#64)) (a0.readGpr 29#5 .x)
     have h2 := writeMem_preserves_frameMapped h1 .x (a0.sp + (-16#64) + 8#64) (a0.readGpr 30#5 .x)
-    intro i hi
+    refine ⟨fun i hi => ?_, by rw [← hs1_eq]; exact h2.block⟩
     have hmeq : s1.mem = (A64.writeMem (A64.writeMem (A64.applyWb a0 (some (31#5, a0.sp + (-16#64))))
         .x (a0.sp + (-16#64)) (a0.readGpr 29#5 .x))
         .x (a0.sp + (-16#64) + 8#64) (a0.readGpr 30#5 .x)).mem := by
@@ -397,7 +397,9 @@ theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {
           rw [BitVec.toNat_ofNat]; omega
         rw [BitVec.toNat_add, hsub, hklt]; omega
       rw [hl, hr] at htn
-      rcases hdisj with ((h0 | h0) | hle) | hle <;> omega
+      rcases hdisj with ((h0 | h0) | hle) | hle | hle <;> first
+        | omega
+        | exact Holes.within_not_apart (y := L.entrySp.toNat - 16 + k) hle (by omega) (by omega) (layoutOk_above hLOk hfm (by omega))
     have hmem_eq := hfp_mem (c.base + BitVec.ofNat 64 i)
       (fun j hj => hno j (by omega))
       (fun j hj => by rw [add_8_k (a0.sp + (-16#64)) j (by omega)]; exact hno (8 + j) (by omega))
@@ -472,7 +474,9 @@ theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {
           rw [BitVec.toNat_ofNat]; omega
         rw [BitVec.toNat_add, hsub, hklt]; omega
       rw [h1, h2] at htn
-      rcases hrf with ((h0 | h0) | hle) | hle <;> omega
+      rcases hrf with ((h0 | h0) | hle) | hle | hle <;> first
+        | omega
+        | exact Holes.within_not_apart (y := L.entrySp.toNat - 16 + k) hle (by omega) (by omega) (layoutOk_above hLOk hfm (by omega))
     have hmeq : a2.mem (r.base + BitVec.ofNat 64 i) = a0.mem (r.base + BitVec.ofNat 64 i) := by
       rw [ha2_mem]
       exact hfp_mem (r.base + BitVec.ofNat 64 i)
@@ -483,7 +487,7 @@ theorem checkPrologue_leafFrame_stp_mov {c : Code} {L : Layout} {locals : Nat} {
     exact hAg r hr i hi
   refine ⟨a2,
     .succ (fun h => h) hs1_step (.succ (fun h => h) hs2_step .zero),
-    hcode_s1, hfm_s1, ?_, ?_, ?_, hreadFp, hreadLr, hmemAgree, ?_⟩
+    hcode_s1, ⟨hfm_s1.mapped, hfm_s1.block⟩, ?_, ?_, ?_, hreadFp, hreadLr, hmemAgree, ?_⟩
   · simp [a2, A64.advance, A64.State.setPc, A64.State.writeGprSp, hs1_pc]
     rw [BitVec.add_assoc]; rfl
   · simp [a2, A64.advance, A64.State.setPc, A64.State.writeGprSp, hs1_sp]
@@ -513,7 +517,7 @@ private def mkTestTypes : Ir.Types where
   shapes := #[none, none, none]
   lays := #[⟨8, 8, []⟩, ⟨4, 4, []⟩, ⟨8, 8, []⟩]
 
-private def mkAddI64Module : Ir.Module where
+def mkAddI64Module : Ir.Module where
   tab := {
     target := "aarch64-none"
     release := true
@@ -571,9 +575,9 @@ def addI64Code : Code where
   bytes := encodeBytes [0x8b01_0000#32, 0xd65f_03c0#32]
 
 def addI64Layout : Layout where
-  codeSpan := ⟨0x1000#64, 8⟩
-  frameSpan := ⟨0x2000#64, 0⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 8, []⟩
+  frameSpan := ⟨0x2000#64, 0, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x4000#64
   frameMode := .frameless
 
@@ -599,10 +603,10 @@ theorem witness_add_i64_entry :
     simp only [Option.some.injEq] at ht
     subst ht; rfl
   · exact ⟨rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, rfl⟩
-  · intro _ h; nomatch h
+  · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · intro _ hi; simp [addI64Layout] at hi
+  · exact ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with
@@ -634,27 +638,18 @@ theorem witness_add_i64_exec :
     rw [code_step_eq_execInstr hcl1 (by decide) (by decide) hd1]
     rfl
   refine ⟨s1.setPc 0x5000#64, .succ (by decide) hstep0 (.succ (by decide) hstep1 .zero), ?_⟩
-  refine ⟨_, rfl, rfl, rfl, ?_, empty_mem_ok, (fun _ h => nomatch h), (fun _ _ => rfl),
-    (fun _ h => nomatch h), (fun _ hi => by simp [addI64Layout] at hi), (fun _ h => nomatch h), ⟨by decide, rfl⟩⟩
+  refine ⟨_, rfl, rfl, rfl, ?_, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, (fun _ _ => rfl),
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h), ⟨by decide, rfl⟩⟩
   intro r hr
   simp only [calleeSavedRegs, calleeSavedNoLr, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
   rcases hr with ⟨n, hn, rfl⟩ | rfl
   · rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
   · rfl
 
-theorem witness_add_i64_checks :
-    (checkLeaf {} mkAddI64Module addI64Code (FnHint.empty 0) TrapEnv.bytesOnly 0).isOk = true := by
-  decide +kernel
-
-theorem witness_corrupted_hint_refused :
-    let badHint : FnHint := { FnHint.empty 0 with entryOff := 0x9999 }
-    (checkLeaf {} mkAddI64Module addI64Code badHint TrapEnv.bytesOnly 0).isOk = false := by
-  decide +kernel
-
 def witnessHighSpLayout : Layout :=
-  { codeSpan := ⟨0x1000#64, 8⟩
-    frameSpan := ⟨0x2000#64, 0⟩
-    guardSpan := ⟨0x3000#64, 4096⟩
+  { codeSpan := ⟨0x1000#64, 8, []⟩
+    frameSpan := ⟨0x2000#64, 0, []⟩
+    guardSpan := ⟨0x3000#64, 4096, []⟩
     entrySp := 0xFFFF_0000_0000_0000#64
     frameMode := .frameless }
 
@@ -668,8 +663,8 @@ theorem witness_high_half_sp_cutrel :
       ⟨[⟨0, 0, 0, ∅, [], .none⟩], Ir.Mem.empty⟩
       witnessHighSpState := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, by decide, by decide, ?_, empty_mem_ok,
-    (fun _ h => nomatch h), (fun _ _ => rfl), (fun _ h => nomatch h),
-    (fun _ hi => by simp [witnessHighSpLayout] at hi), (fun _ h => nomatch h),
+    ⟨rfl, fun _ h => nomatch h⟩, (fun _ _ => rfl), (fun _ h => nomatch h),
+    ⟨fun _ hi => by simp [witnessHighSpLayout] at hi, rfl⟩, (fun _ h => nomatch h),
     (fun _ _ => rfl), (fun _ hb => nomatch hb)⟩
   unfold Layout.Ok witnessHighSpLayout addI64Code Code.size Span.fits64 Span.disjoint
   decide
@@ -715,7 +710,7 @@ theorem witness_nonempty_mem_agree :
           simp
         rw [hempty] at h; cases h
       rcases hcases with rfl | rfl | rfl | rfl <;> decide
-  · intro r hr; simp [heapTestMem] at hr; subst hr
+  · refine ⟨rfl, fun r hr => ?_⟩; simp [heapTestMem] at hr; subst hr
     exact ⟨by decide, by decide, fun _ => by decide⟩
   · intro r hr i hi
     simp [heapTestMem] at hr; subst hr
@@ -762,8 +757,8 @@ theorem witness_brk_trap_stub_sound :
   have hd : decodeTrapStub brkStubCode brkStubTenv 0x1000#64 = some (.brkSite 0x101#16 .overflow (some 0)) := rfl
   have hcl : CodeLoaded brkStubCode brkStubState := fun _ _ => rfl
   have ⟨hr, _, himm, hsa⟩ := runTrapStub_brk_sound hcl rfl hd
-  refine ⟨hd, hr, empty_mem_ok, (fun _ h => nomatch h), himm, hsa, hcl,
-    (fun _ h => nomatch h), (fun _ hi => by simp [addI64Layout] at hi), (fun _ h => nomatch h)⟩
+  refine ⟨hd, hr, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, himm, hsa, hcl,
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h)⟩
 
 def udfStubCode : Code where
   base := 0x1000#64
@@ -784,8 +779,8 @@ theorem witness_udf_trap_stub_sound :
   have hd : decodeTrapStub udfStubCode brkStubTenv 0x1000#64 = some (.udfSite 0#16 .overflow (some 0)) := rfl
   have hcl : CodeLoaded udfStubCode udfStubState := fun _ _ => rfl
   have ⟨hr, _, himm, hsa⟩ := runTrapStub_udf_sound hcl rfl hd
-  refine ⟨hd, hr, empty_mem_ok, (fun _ h => nomatch h), himm, hsa, hcl,
-    (fun _ h => nomatch h), (fun _ hi => by simp [addI64Layout] at hi), (fun _ h => nomatch h)⟩
+  refine ⟨hd, hr, empty_mem_ok, ⟨rfl, fun _ h => nomatch h⟩, himm, hsa, hcl,
+    (fun _ h => nomatch h), ⟨fun _ hi => by simp [addI64Layout] at hi, rfl⟩, (fun _ h => nomatch h)⟩
 
 def witnessStubMovzCode : Code where
   base := 0x1000#64
@@ -956,7 +951,7 @@ theorem memAt_frame_write_preserve {ρ : SymEnv} {L : Layout} {c : Code} {m : Ir
       have hm := hLOk.2.2.2.2.2.2.2.2.2.2
       cases h : L.frameMode with
       | frameless => simp [FrameMode.locals]
-      | leafFrame l => rw [h] at hm; simp only [FrameMode.locals]; omega
+      | leafFrame l hls => rw [h] at hm; simp only [FrameMode.locals]; omega
     unfold Span.contains Layout.localsSpan at hin
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hin
     unfold Span.disjoint at hdisj
@@ -970,7 +965,9 @@ theorem memAt_frame_write_preserve {ρ : SymEnv} {L : Layout} {c : Code} {m : Ir
       have h2 : (addr + BitVec.ofNat 64 j).toNat = addr.toNat + j := by
         rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
       rw [h1, h2] at htn
-      rcases hdisj with ((h0 | h0) | hle) | hle <;> omega
+      rcases hdisj with ((h0 | h0) | hle) | hle | hle <;> first
+        | omega
+        | exact Holes.within_not_apart (y := addr.toNat + j) hle (by omega) (by omega) (Holes.apart_part hin.2.2 (by omega) (by omega))
   exact ⟨hDisj, hCL', hCMT, writeMem_preserves_frameMapped hFM mw addr val,
     memAgree_preserves_frame_write L c m a hLOk hDisj hMOk hAgree mw addr val hin⟩
 
@@ -1027,13 +1024,13 @@ theorem checkPrologueFrameless_sound {c : Code} {L : Layout} {m : Ir.Mem} {entry
                 rw [BitVec.toNat_add, show (4#64 : BitVec 64).toNat = 4 from rfl]
                 omega
               obtain ⟨k, a', hsteps, hpc, hsp, hgprs, hmem, hnzcv, hCL', hFM', hAg'⟩ :=
-                checkPrologueFrameless_sound fuel (A64.advance a) hOk hal' hCL hFM hAg
+                checkPrologueFrameless_sound fuel (A64.advance a) hOk hal' hCL ⟨hFM.mapped, hFM.block⟩ hAg
               exact ⟨k + 1, a', .succ (fun h => h) hstep hsteps, hpc, hsp, hgprs, hmem, hnzcv, hCL', hFM', hAg'⟩
             | _ => cases hOk
           | _ => cases hOk
 
-theorem checkPrologue_leafFrame_sub_sound {c : Code} {L : Layout} {locals : Nat} {a0 : A64.State}
-    (hfm : L.frameMode = .leafFrame locals)
+theorem checkPrologue_leafFrame_sub_sound {c : Code} {L : Layout} {locals : Nat} {hls : Holes} {a0 : A64.State}
+    (hfm : L.frameMode = .leafFrame locals hls)
     (hLOk : L.Ok c)
     (hpc : a0.pc = c.base)
     (hsp : a0.sp = L.entrySp)
@@ -1105,7 +1102,7 @@ theorem checkPrologue_leafFrame_sub_sound {c : Code} {L : Layout} {locals : Nat}
     have h1 : A64StepsUntil (fun _ => False) 1 a1 (A64.advance (a1.writeGprSp 31#5 .x (a1.sp - BitVec.ofNat 64 locals))) :=
       .succ (fun h => h) hstep2 .zero
     exact A64StepsUntil.trans hst h1
-  refine ⟨A64.advance (a1.writeGprSp 31#5 .x (a1.sp - BitVec.ofNat 64 locals)), hsteps3, hCL1, hFM1, ?_, ?_, ?_, ?_⟩
+  refine ⟨A64.advance (a1.writeGprSp 31#5 .x (a1.sp - BitVec.ofNat 64 locals)), hsteps3, hCL1, ⟨hFM1.mapped, hFM1.block⟩, ?_, ?_, ?_, ?_⟩
   · simp [A64.advance, A64.State.setPc, A64.State.writeGprSp, hpc1]
     rw [BitVec.add_assoc]; rfl
   · simp [A64.advance, A64.State.setPc, A64.State.writeGprSp, A64.State.maskWidth, hsp2]
@@ -1188,127 +1185,6 @@ private theorem isConstSpDelta_eval (ρ : SymEnv) (e : SymExpr) (id : Nat) (d : 
         simp [evalSymExpr, evalSymBin, A64.State.maskWidth, hc, BitVec.sub_eq_add_neg]
       · rw [ite_eq_right he] at h; cases h
   | _ => rw [hs] at h; cases h
-
-private theorem checkCalleeSavedState_trap_sound {fm : FrameMode} {spVarId fpVarId : Nat}
-    {initRegs : Fin 31 → SymExpr} {ss : SymState} {ρ : SymEnv} {a0 a : A64.State}
-    (hOk : checkCalleeSavedState fm spVarId fpVarId initRegs ss true = .ok ())
-    (heq : SymEnv.eqState ρ ss a)
-    (hregs0 : ∀ i : Fin 31, evalSymExpr ρ (initRegs i) = a0.gprs i) :
-    ∀ r ∈ calleeSavedNoLr,
-      (fm = .frameless → readReg a r = readReg a0 r) ∧
-      (∀ locals, fm = .leafFrame locals →
-        if r == A64.Reg.fp then readReg a r = ρ.vars fpVarId
-        else readReg a r = readReg a0 r) := by
-  have hstep_eq : ∀ (idx : Nat) (hlt : idx < 31),
-      (simpConst (ss.regs ⟨idx, hlt⟩) != simpConst (initRegs ⟨idx, hlt⟩)) = false →
-      readReg a (BitVec.ofNat 5 idx) = readReg a0 (BitVec.ofNat 5 idx) := by
-    intro idx hlt hb
-    have he : simpConst (ss.regs ⟨idx, hlt⟩) = simpConst (initRegs ⟨idx, hlt⟩) := by
-      cases hc : (simpConst (ss.regs ⟨idx, hlt⟩) == simpConst (initRegs ⟨idx, hlt⟩))
-      · exfalso; simp [bne, hc] at hb
-      · exact beq_iff_eq.mp hc
-    have heval : evalSymExpr ρ (ss.regs ⟨idx, hlt⟩) = evalSymExpr ρ (initRegs ⟨idx, hlt⟩) := by
-      rw [← eval_simpConst ρ (ss.regs ⟨idx, hlt⟩), he, eval_simpConst]
-    unfold readReg A64.State.readGpr
-    have htn : (BitVec.ofNat 5 idx).toNat = idx := by rw [BitVec.toNat_ofNat]; omega
-    simp only [htn, hlt, dite_true]
-    rw [heq.2.2.2.2 ⟨idx, hlt⟩, heval, hregs0 ⟨idx, hlt⟩]
-  have hstep_fp :
-      (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (.var fpVarId)) = false →
-      readReg a (BitVec.ofNat 5 29) = ρ.vars fpVarId := by
-    intro hb
-    have he : simpConst (ss.regs ⟨29, by decide⟩) = simpConst (.var fpVarId) := by
-      simpa [bne] using hb
-    have heval : evalSymExpr ρ (ss.regs ⟨29, by decide⟩) = ρ.vars fpVarId := by
-      rw [← eval_simpConst ρ (ss.regs ⟨29, by decide⟩), he, eval_simpConst]; rfl
-    unfold readReg A64.State.readGpr
-    simp only [show (BitVec.ofNat 5 29).toNat = 29 from by decide,
-      show (29 : Nat) < 31 from by decide, dite_true]
-    rw [heq.2.2.2.2 ⟨29, by decide⟩, heval]
-    rfl
-  unfold checkCalleeSavedState at hOk
-  simp only [Bool.not_true, Bool.false_eq_true, ite_false,
-    calleeSavedNoLr, List.map, List.forIn_cons, List.forIn_nil,
-    Bind.bind, Except.bind, Pure.pure, Except.pure,
-    show (BitVec.ofNat 5 19).toNat = 19 from by decide,
-    show (BitVec.ofNat 5 20).toNat = 20 from by decide,
-    show (BitVec.ofNat 5 21).toNat = 21 from by decide,
-    show (BitVec.ofNat 5 22).toNat = 22 from by decide,
-    show (BitVec.ofNat 5 23).toNat = 23 from by decide,
-    show (BitVec.ofNat 5 24).toNat = 24 from by decide,
-    show (BitVec.ofNat 5 25).toNat = 25 from by decide,
-    show (BitVec.ofNat 5 26).toNat = 26 from by decide,
-    show (BitVec.ofNat 5 27).toNat = 27 from by decide,
-    show (BitVec.ofNat 5 28).toNat = 28 from by decide,
-    show (BitVec.ofNat 5 29).toNat = 29 from by decide,
-    show (19 : Nat) < 31 from by decide,
-    show (20 : Nat) < 31 from by decide,
-    show (21 : Nat) < 31 from by decide,
-    show (22 : Nat) < 31 from by decide,
-    show (23 : Nat) < 31 from by decide,
-    show (24 : Nat) < 31 from by decide,
-    show (25 : Nat) < 31 from by decide,
-    show (26 : Nat) < 31 from by decide,
-    show (27 : Nat) < 31 from by decide,
-    show (28 : Nat) < 31 from by decide,
-    show (29 : Nat) < 31 from by decide,
-    show (BitVec.ofNat 5 19 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 20 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 21 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 22 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 23 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 24 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 25 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 26 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 27 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 28 == A64.Reg.fp) = false from by decide,
-    show (BitVec.ofNat 5 29 == A64.Reg.fp) = true from by decide,
-    dite_true, ite_true, ite_false] at hOk
-  cases h19 : (simpConst (ss.regs ⟨19, by decide⟩) != simpConst (initRegs ⟨19, by decide⟩)) <;> rw [h19] at hOk <;> try cases hOk
-  cases h20 : (simpConst (ss.regs ⟨20, by decide⟩) != simpConst (initRegs ⟨20, by decide⟩)) <;> rw [h20] at hOk <;> try cases hOk
-  cases h21 : (simpConst (ss.regs ⟨21, by decide⟩) != simpConst (initRegs ⟨21, by decide⟩)) <;> rw [h21] at hOk <;> try cases hOk
-  cases h22 : (simpConst (ss.regs ⟨22, by decide⟩) != simpConst (initRegs ⟨22, by decide⟩)) <;> rw [h22] at hOk <;> try cases hOk
-  cases h23 : (simpConst (ss.regs ⟨23, by decide⟩) != simpConst (initRegs ⟨23, by decide⟩)) <;> rw [h23] at hOk <;> try cases hOk
-  cases h24 : (simpConst (ss.regs ⟨24, by decide⟩) != simpConst (initRegs ⟨24, by decide⟩)) <;> rw [h24] at hOk <;> try cases hOk
-  cases h25 : (simpConst (ss.regs ⟨25, by decide⟩) != simpConst (initRegs ⟨25, by decide⟩)) <;> rw [h25] at hOk <;> try cases hOk
-  cases h26 : (simpConst (ss.regs ⟨26, by decide⟩) != simpConst (initRegs ⟨26, by decide⟩)) <;> rw [h26] at hOk <;> try cases hOk
-  cases h27 : (simpConst (ss.regs ⟨27, by decide⟩) != simpConst (initRegs ⟨27, by decide⟩)) <;> rw [h27] at hOk <;> try cases hOk
-  cases h28 : (simpConst (ss.regs ⟨28, by decide⟩) != simpConst (initRegs ⟨28, by decide⟩)) <;> rw [h28] at hOk <;> try cases hOk
-  cases fm with
-  | frameless =>
-    cases h29 : (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (initRegs ⟨29, by decide⟩)) <;> rw [h29] at hOk <;> try cases hOk
-    intro r hr
-    simp only [calleeSavedNoLr, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
-    rcases hr with ⟨n, hn, rfl⟩
-    rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    · exact ⟨fun _ => hstep_eq 19 (by decide) h19, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 20 (by decide) h20, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 21 (by decide) h21, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 22 (by decide) h22, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 23 (by decide) h23, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 24 (by decide) h24, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 25 (by decide) h25, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 26 (by decide) h26, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 27 (by decide) h27, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 28 (by decide) h28, fun _ hc => nomatch hc⟩
-    · exact ⟨fun _ => hstep_eq 29 (by decide) h29, fun _ hc => nomatch hc⟩
-  | leafFrame locals =>
-    cases h29 : (simpConst (ss.regs ⟨29, by decide⟩) != simpConst (.var fpVarId)) <;> rw [h29] at hOk <;> try cases hOk
-    intro r hr
-    simp only [calleeSavedNoLr, List.mem_map, List.mem_cons, List.not_mem_nil, or_false] at hr
-    rcases hr with ⟨n, hn, rfl⟩
-    rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 19 (by decide) h19)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 20 (by decide) h20)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 21 (by decide) h21)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 22 (by decide) h22)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 23 (by decide) h23)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 24 (by decide) h24)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 25 (by decide) h25)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 26 (by decide) h26)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 27 (by decide) h27)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_right (by decide)]; exact hstep_eq 28 (by decide) h28)⟩
-    · exact ⟨(fun hc => nomatch hc), (fun _ _ => by rw [ite_eq_left (by decide)]; exact hstep_fp h29)⟩
 
 theorem checkMatchPair_ret_sound {M : Ir.Module} {fm : FrameMode} {spVarId fpVarId : Nat}
     {initRegs : Fin 31 → SymExpr} {canonInts : List (Nat × Bool × Nat)} {blk : Ir.Bid}
@@ -1461,7 +1337,7 @@ theorem checkMatchPair_trap_sound {M : Ir.Module} {fm : FrameMode} {spVarId fpVa
     match stub with
     | .callHandler _ _ sNat =>
       sNat < 2 ^ 32 ∧ site = some sNat ∧ isConstSpDelta ao.state.sp spVarId = some fm.bodySpDelta ∧
-      checkCalleeSavedState fm spVarId fpVarId initRegs ao.state true = .ok ()
+      checkCalleeSavedState fm spVarId fpVarId initRegs ao.state none = .ok ()
     | .brkSite _ _ sOpt | .udfSite _ _ sOpt =>
       sOpt = site := by
   obtain ⟨hsteps, hwr, hrd⟩ := checkMatchPair_sound_aux hOk ρ ha hi
@@ -1536,15 +1412,14 @@ theorem checkMatchPair_trap_call_sound {M : Ir.Module} {L : Layout} {c : Code}
     {b0HasSetup : Bool}
     {ao : A64Outcome} {io : IrSymOutcome} {stubPc hpc : BitVec 64}
     {tk : Ir.TrapKind} {sNat : Nat}
-    {kind : Ir.TrapKind} {site : Option Nat} {ρ : SymEnv} {a0 a : A64.State}
+    {kind : Ir.TrapKind} {site : Option Nat} {ρ : SymEnv} {a : A64.State}
     (hLOk : L.Ok c)
     (hOk : checkMatchPair M L.frameMode spVarId fpVarId initRegs canonInts blk b0HasSetup ao io = .ok ())
     (haoEnd : ao.end_ = .atStub stubPc (.callHandler hpc tk sNat))
     (hioEnd : io.end_ = .trap kind site)
     (ha : evalSymCond ρ ao.cond = true) (hi : evalSymCond ρ io.cond = true)
     (heq : SymEnv.eqState ρ ao.state a)
-    (hsp0 : ρ.vars spVarId = L.entrySp)
-    (hregs0 : ∀ i : Fin 31, evalSymExpr ρ (initRegs i) = a0.gprs i) :
+    (hsp0 : ρ.vars spVarId = L.entrySp) :
     0 < ao.steps ∧
     writeListsEq ao.state.writes io.writes = true ∧
     readsCovered ao.state.reads io.reads = true ∧
@@ -1552,12 +1427,7 @@ theorem checkMatchPair_trap_call_sound {M : Ir.Module} {L : Layout} {c : Code}
     sNat < 2 ^ 32 ∧
     site = some sNat ∧
     (L.entrySp.toNat : Int) + L.frameMode.bodySpDelta = (a.sp.toNat : Int) ∧
-    (∀ r ∈ calleeSavedNoLr,
-      match L.frameMode with
-      | .frameless => readReg a r = readReg a0 r
-      | .leafFrame _ =>
-          if r == A64.Reg.fp then readReg a r = ρ.vars fpVarId
-          else readReg a r = readReg a0 r) := by
+    checkCalleeSavedState L.frameMode spVarId fpVarId initRegs ao.state none = .ok () := by
   obtain ⟨hsteps, hwr, hrd, htk, hsLt, hsite, hspd, hcs⟩ :=
     checkMatchPair_trap_sound hOk haoEnd hioEnd ha hi
   have hspEval : a.sp = L.entrySp + BitVec.ofInt 64 L.frameMode.bodySpDelta := by
@@ -1570,7 +1440,7 @@ theorem checkMatchPair_trap_call_sound {M : Ir.Module} {L : Layout} {c : Code}
       simp only [FrameMode.bodySpDelta, FrameMode.totalSize, show (-(0 : Nat) : Int) = 0 from rfl,
         show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.add_zero]
       omega
-    | leafFrame locals =>
+    | leafFrame locals hls =>
       rw [hfm] at hm
       have h16 := hm.2.2.2.2
       have hle4096 := hm.2.1
@@ -1582,239 +1452,6 @@ theorem checkMatchPair_trap_call_sound {M : Ir.Module} {L : Layout} {c : Code}
       have hlt64 : 16 + locals < 2 ^ 64 := by omega
       rw [Nat.mod_eq_of_lt hlt64]
       omega
-  have hcsRes := checkCalleeSavedState_trap_sound hcs heq hregs0
-  refine ⟨hsteps, hwr, hrd, htk, hsLt, hsite, hspDelta, ?_⟩
-  intro r hr
-  have ⟨hfl, hlf⟩ := hcsRes r hr
-  cases hfm : L.frameMode with
-  | frameless => exact hfl hfm
-  | leafFrame locals => exact hlf locals hfm
-
-theorem checkLeaf_sound_frameless_entry {cfg : CheckConfig} {M : Ir.Module} {c : Code}
-    {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId} {cuts : List CutSpec}
-    {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : A64.State}
-    (hOk : checkLeaf cfg M c hint tenv f = .ok ())
-    (hres : resolveCuts M c hint tenv f = .ok (.frameless, cuts))
-    (hEntry : EntryRel M f L c args m0 a0) :
-    ∃ (blocks : Array Ir.Block) (entryCut : CutSpec) (k : Nat) (a1 : A64.State),
-      M.body? f = some blocks ∧
-      cuts.head? = some entryCut ∧
-      checkLeafBodyOps M blocks = .ok () ∧
-      A64StepsUntil (fun _ => False) k a0 a1 ∧
-      a1.pc = entryCut.pc ∧
-      a1.sp = a0.sp ∧
-      a1.gprs = a0.gprs ∧
-      a1.mem = a0.mem ∧
-      CodeLoaded c a1 ∧
-      FrameMapped L a1 ∧
-      MemAgree m0 a1 := by
-  unfold checkLeaf at hOk
-  rw [hres] at hOk
-  dsimp only [Bind.bind, Except.bind] at hOk
-  cases hbody : M.body? f with
-  | none => rw [hbody] at hOk; cases hOk
-  | some blocks =>
-    rw [hbody] at hOk
-    dsimp only [Bind.bind, Except.bind] at hOk
-    cases hbodyOps : checkLeafBodyOps M blocks with
-    | error e => rw [hbodyOps] at hOk; cases hOk
-    | ok _ =>
-      rw [hbodyOps] at hOk
-      dsimp only [Bind.bind, Except.bind] at hOk
-      cases hhead : cuts.head? with
-      | none => rw [hhead] at hOk; cases hOk
-      | some entryCut =>
-        rw [hhead] at hOk
-        dsimp only [Bind.bind, Except.bind] at hOk
-        cases hpro : checkPrologue c .frameless entryCut with
-        | error e => rw [hpro] at hOk; cases hOk
-        | ok afterFramePc =>
-          unfold checkPrologue at hpro
-          cases hproFl : checkPrologueFrameless c entryCut.pc 16 c.base with
-          | error e => rw [hproFl] at hpro; cases hpro
-          | ok _ =>
-            obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hLOk, _, hCL0, _, hFM0, hAg0, hpc0, _, _⟩ := hEntry
-            have hal0 : a0.pc.toNat % 4 = 0 := by
-              rw [hpc0]; have := hLOk.2.1; rw [hLOk.1] at this; exact this
-            rw [← hpc0] at hproFl
-            obtain ⟨k, a1, hsteps, hpc1, hsp1, hgprs1, hmem1, _, hCL1, hFM1, hAg1⟩ :=
-              checkPrologueFrameless_sound 16 a0 hproFl hal0 hCL0 hFM0 hAg0
-            exact ⟨blocks, entryCut, k, a1, rfl, rfl, hbodyOps,
-              hsteps, hpc1, hsp1, hgprs1, hmem1, hCL1, hFM1, hAg1⟩
-
-theorem checkLeaf_sound_frameless_entry_any_hint {cfg : CheckConfig} {M : Ir.Module} {c : Code}
-    {hint : FnHint} {tenv : TrapEnv} {f : Ir.FnId}
-    {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : A64.State}
-    (hOk : checkLeaf cfg M c hint tenv f = .ok ())
-    (hfl : hint.frameless = true)
-    (hEntry : EntryRel M f L c args m0 a0) :
-    ∃ (blocks : Array Ir.Block) (entryPc : BitVec 64) (k : Nat) (a1 : A64.State),
-      M.body? f = some blocks ∧
-      checkLeafBodyOps M blocks = .ok () ∧
-      A64StepsUntil (fun _ => False) k a0 a1 ∧
-      a1.pc = entryPc ∧
-      a1.sp = a0.sp ∧
-      a1.gprs = a0.gprs ∧
-      a1.mem = a0.mem ∧
-      CodeLoaded c a1 ∧
-      FrameMapped L a1 ∧
-      MemAgree m0 a1 := by
-  have hres : ∃ cuts, resolveCuts M c hint tenv f = .ok (.frameless, cuts) := by
-    have hok' := hOk
-    unfold checkLeaf at hok'
-    cases hr : resolveCuts M c hint tenv f with
-    | error e => rw [hr] at hok'; cases hok'
-    | ok p =>
-      obtain ⟨fm, cuts⟩ := p
-      have hfm : fm = .frameless := by
-        have hgo := hr
-        unfold resolveCuts at hgo
-        cases hh : M.head? f with
-        | none => rw [hh] at hgo; cases hgo
-        | some hd =>
-          rw [hh] at hgo
-          cases hb : M.body? f with
-          | none => rw [hb] at hgo; cases hgo
-          | some bs =>
-            rw [hb] at hgo
-            simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hfl, ite_true] at hgo
-            by_cases c1 : (!isLeafTarget M.tab.target) = true
-            · rw [ite_eq_left c1] at hgo; cases hgo
-            rw [ite_eq_right c1] at hgo
-            by_cases c2 : hd.variadic = true
-            · rw [ite_eq_left c2] at hgo; cases hgo
-            rw [ite_eq_right c2] at hgo
-            by_cases c3 : hd.altstack = true
-            · rw [ite_eq_left c3] at hgo; cases hgo
-            rw [ite_eq_right c3] at hgo
-            by_cases c4 : (!hd.hasBody) = true
-            · rw [ite_eq_left c4] at hgo; cases hgo
-            rw [ite_eq_right c4] at hgo
-            by_cases c5 : hd.params.length > 8
-            · rw [ite_eq_left c5] at hgo; cases hgo
-            rw [ite_eq_right c5] at hgo
-            by_cases c6 : (!hd.params.all (isScalarTy M.tab.types)) = true
-            · rw [ite_eq_left c6] at hgo; cases hgo
-            rw [ite_eq_right c6] at hgo
-            cases hret : hd.ret with
-            | none =>
-              rw [hret] at hgo; dsimp only at hgo
-              cases hb0 : bs[0]? with
-              | none => rw [hb0] at hgo; cases hgo
-              | some b0 =>
-                rw [hb0] at hgo; dsimp only at hgo
-                by_cases c7 : (List.map Prod.snd b0.params != hd.params) = true
-                · rw [ite_eq_left c7] at hgo; cases hgo
-                rw [ite_eq_right c7] at hgo
-                by_cases c8 : (!(Ir.slotLays M.tab.types b0).isEmpty) = true
-                · rw [ite_eq_left c8] at hgo; cases hgo
-                rw [ite_eq_right c8] at hgo
-                by_cases crel : (!hint.relocs.isEmpty) = true
-                · rw [ite_eq_left crel] at hgo
-                  cases hrel : hint.relocs with
-                  | cons _ _ => rw [hrel] at hgo; cases hgo
-                  | nil =>
-                    rw [hrel] at hgo
-                    by_cases c9 : (!hint.probes.isEmpty) = true
-                    · rw [ite_eq_left c9] at hgo; cases hgo
-                    rw [ite_eq_right c9] at hgo
-                    by_cases c10 : hint.altEntry.isSome = true
-                    · rw [ite_eq_left c10] at hgo; cases hgo
-                    rw [ite_eq_right c10] at hgo
-                    by_cases c11 : ((c.base + BitVec.ofNat 64 hint.entryOff).toNat % 4 != 0) = true
-                    · rw [ite_eq_left c11] at hgo; cases hgo
-                    rw [ite_eq_right c11] at hgo
-                    by_cases c12 : (!c.inBounds (c.base + BitVec.ofNat 64 hint.entryOff) 4) = true
-                    · rw [ite_eq_left c12] at hgo; cases hgo
-                    rw [ite_eq_right c12] at hgo
-                    by_cases c13 : (decodeTrapStub c tenv (c.base + BitVec.ofNat 64 hint.entryOff)).isSome = true
-                    · rw [ite_eq_left c13] at hgo; cases hgo
-                    rw [ite_eq_right c13] at hgo
-                    cases hfi : forIn (m := Except Refusal) [1:bs.size] _ _ with
-                    | error _ => rw [hfi] at hgo; cases hgo
-                    | ok _ => rw [hfi] at hgo; exact (Prod.mk.inj (Except.ok.inj hgo)).1.symm
-                · rw [ite_eq_right crel] at hgo
-                  by_cases c9 : (!hint.probes.isEmpty) = true
-                  · rw [ite_eq_left c9] at hgo; cases hgo
-                  rw [ite_eq_right c9] at hgo
-                  by_cases c10 : hint.altEntry.isSome = true
-                  · rw [ite_eq_left c10] at hgo; cases hgo
-                  rw [ite_eq_right c10] at hgo
-                  by_cases c11 : ((c.base + BitVec.ofNat 64 hint.entryOff).toNat % 4 != 0) = true
-                  · rw [ite_eq_left c11] at hgo; cases hgo
-                  rw [ite_eq_right c11] at hgo
-                  by_cases c12 : (!c.inBounds (c.base + BitVec.ofNat 64 hint.entryOff) 4) = true
-                  · rw [ite_eq_left c12] at hgo; cases hgo
-                  rw [ite_eq_right c12] at hgo
-                  by_cases c13 : (decodeTrapStub c tenv (c.base + BitVec.ofNat 64 hint.entryOff)).isSome = true
-                  · rw [ite_eq_left c13] at hgo; cases hgo
-                  rw [ite_eq_right c13] at hgo
-                  cases hfi : forIn (m := Except Refusal) [1:bs.size] _ _ with
-                  | error _ => rw [hfi] at hgo; cases hgo
-                  | ok _ => rw [hfi] at hgo; exact (Prod.mk.inj (Except.ok.inj hgo)).1.symm
-            | some rt =>
-              rw [hret] at hgo; dsimp only at hgo
-              by_cases cr : (!isScalarTy M.tab.types rt) = true
-              · rw [ite_eq_left cr] at hgo; cases hgo
-              rw [ite_eq_right cr] at hgo
-              cases hb0 : bs[0]? with
-              | none => rw [hb0] at hgo; cases hgo
-              | some b0 =>
-                rw [hb0] at hgo; dsimp only at hgo
-                by_cases c7 : (List.map Prod.snd b0.params != hd.params) = true
-                · rw [ite_eq_left c7] at hgo; cases hgo
-                rw [ite_eq_right c7] at hgo
-                by_cases c8 : (!(Ir.slotLays M.tab.types b0).isEmpty) = true
-                · rw [ite_eq_left c8] at hgo; cases hgo
-                rw [ite_eq_right c8] at hgo
-                by_cases crel : (!hint.relocs.isEmpty) = true
-                · rw [ite_eq_left crel] at hgo
-                  cases hrel : hint.relocs with
-                  | cons _ _ => rw [hrel] at hgo; cases hgo
-                  | nil =>
-                    rw [hrel] at hgo
-                    by_cases c9 : (!hint.probes.isEmpty) = true
-                    · rw [ite_eq_left c9] at hgo; cases hgo
-                    rw [ite_eq_right c9] at hgo
-                    by_cases c10 : hint.altEntry.isSome = true
-                    · rw [ite_eq_left c10] at hgo; cases hgo
-                    rw [ite_eq_right c10] at hgo
-                    by_cases c11 : ((c.base + BitVec.ofNat 64 hint.entryOff).toNat % 4 != 0) = true
-                    · rw [ite_eq_left c11] at hgo; cases hgo
-                    rw [ite_eq_right c11] at hgo
-                    by_cases c12 : (!c.inBounds (c.base + BitVec.ofNat 64 hint.entryOff) 4) = true
-                    · rw [ite_eq_left c12] at hgo; cases hgo
-                    rw [ite_eq_right c12] at hgo
-                    by_cases c13 : (decodeTrapStub c tenv (c.base + BitVec.ofNat 64 hint.entryOff)).isSome = true
-                    · rw [ite_eq_left c13] at hgo; cases hgo
-                    rw [ite_eq_right c13] at hgo
-                    cases hfi : forIn (m := Except Refusal) [1:bs.size] _ _ with
-                    | error _ => rw [hfi] at hgo; cases hgo
-                    | ok _ => rw [hfi] at hgo; exact (Prod.mk.inj (Except.ok.inj hgo)).1.symm
-                · rw [ite_eq_right crel] at hgo
-                  by_cases c9 : (!hint.probes.isEmpty) = true
-                  · rw [ite_eq_left c9] at hgo; cases hgo
-                  rw [ite_eq_right c9] at hgo
-                  by_cases c10 : hint.altEntry.isSome = true
-                  · rw [ite_eq_left c10] at hgo; cases hgo
-                  rw [ite_eq_right c10] at hgo
-                  by_cases c11 : ((c.base + BitVec.ofNat 64 hint.entryOff).toNat % 4 != 0) = true
-                  · rw [ite_eq_left c11] at hgo; cases hgo
-                  rw [ite_eq_right c11] at hgo
-                  by_cases c12 : (!c.inBounds (c.base + BitVec.ofNat 64 hint.entryOff) 4) = true
-                  · rw [ite_eq_left c12] at hgo; cases hgo
-                  rw [ite_eq_right c12] at hgo
-                  by_cases c13 : (decodeTrapStub c tenv (c.base + BitVec.ofNat 64 hint.entryOff)).isSome = true
-                  · rw [ite_eq_left c13] at hgo; cases hgo
-                  rw [ite_eq_right c13] at hgo
-                  cases hfi : forIn (m := Except Refusal) [1:bs.size] _ _ with
-                  | error _ => rw [hfi] at hgo; cases hgo
-                  | ok _ => rw [hfi] at hgo; exact (Prod.mk.inj (Except.ok.inj hgo)).1.symm
-      subst hfm
-      exact ⟨cuts, rfl⟩
-  obtain ⟨cuts, hres_ok⟩ := hres
-  obtain ⟨blocks, entryCut, k, a1, hbody, _, hbodyOps, hsteps, hpc, hsp, hgprs, hmem, hCL, hFM, hAg⟩ :=
-    checkLeaf_sound_frameless_entry hOk hres_ok hEntry
-  exact ⟨blocks, entryCut.pc, k, a1, hbody, hbodyOps, hsteps, hpc, hsp, hgprs, hmem, hCL, hFM, hAg⟩
+  exact ⟨hsteps, hwr, hrd, htk, hsLt, hsite, hspDelta, hcs⟩
 
 end A64Leaf

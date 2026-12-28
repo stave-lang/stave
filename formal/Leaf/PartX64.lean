@@ -397,6 +397,10 @@ theorem mem_same (h : Part E D a.mem g') (nx : BitVec 64) (i : X64.MemInstr) :
       exact ⟨_, rfl, h2⟩
     · exact .err _
   | xmovLow dst src => exact .ok ⟨_, rfl, h⟩
+  | fsLoad dst disp =>
+    refine (read_same h .q (a.fs + disp)).map fun v _ e => ?_
+    cases e
+    exact ⟨_, rfl, h⟩
 
 theorem pair_same (h : Part E D a.mem g') (nx : BitVec 64) (left : Bool) (wd : Width) (dst : Opd) (src : X64.Reg)
     (c : X64.Count) : Same E (Cut E D) (X64.Shift.execPair a nx left wd dst src c)
@@ -468,8 +472,8 @@ theorem shift_same (h : Part E D a.mem g') (nx : BitVec 64) (i : X64.ShiftInstr)
     · refine (readOpd_same h nx wd src).bind fun x _ e => ?_
       cases e
       cases X64.Shift.scan op wd x with
-      | none => exact .err _
-      | some p => exact .ok ⟨_, rfl, h⟩
+      | none => cases op <;> exact .ok ⟨_, rfl, h⟩
+      | some p => cases op <;> exact .ok ⟨_, rfl, h⟩
   | bswap wd r => cases wd <;> first | exact .err _ | exact .ok ⟨_, rfl, h⟩
   | andn wd dst x y =>
     dsimp only

@@ -59,7 +59,7 @@ theorem begin_enter {lo hi guard : Nat} {fn : FnId} (hf : fn = 0 ∨ fn = 1) (h1
     omega
   have hm : MemOk (prog lo hi guard) (s.toNat + 8) Mem.empty (stackMem lo hi) := by
     refine ⟨X64Leaf.Witness.empty_ok, fun i hi' => ?_, (fun _ h => nomatch h), (fun _ h => nomatch h), fun x h5 h6 => ?_, fun x h5 => ?_,
-      fun _ h => nomatch h⟩
+      (fun _ h => nomatch h), fun _ h => nomatch h⟩
     · have hi' : i < 75 := hi'
       have h : code.inBounds (code.base + BitVec.ofNat 64 i) 1 = true := by
         rw [in_code, add_nat (by show 0x401000 + i < 2 ^ 64; omega)]
@@ -80,7 +80,7 @@ theorem begin_enter {lo hi guard : Nat} {fn : FnId} (hf : fn = 0 ∨ fn = 1) (h1
       unfold stackMem
       rw [ite_eq_right (by rw [hc x h7]; decide), ite_eq_right (by omega)]
   have hr := stack_ret hl hu h3 fun x hx => hc x (by omega)
-  exact enter_of (r := 0#64) hf hn rfl hs hl hu hm hr (by rcases hf with rfl | rfl <;> decide +kernel) rfl
+  exact enter_of (r := 0#64) hf hn rfl hs hl hu hm hr (by rcases hf with rfl | rfl <;> decide +kernel) rfl rfl
 
 theorem duo_runs {W : World} {lo hi guard : Nat} {fn : FnId} (hf : fn = 0 ∨ fn = 1) (h1 : 4096 ≤ guard) (h2 : guard ≤ lo)
     (h3 : hi < 2 ^ 64) (h4 : 0x402000 + guard ≤ lo) {n : Int} (hn : (Ir.IT.mk false 64).fits n = true)

@@ -1,4 +1,5 @@
 import X64Leaf.Sym.Cond
+import Leaf.ArithMagic
 
 set_option autoImplicit false
 
@@ -48,7 +49,8 @@ theorem low_ok (ρ : SymEnv) : ∀ e : SymExpr, (evalSymExpr ρ (low e)).setWidt
     simp only [low, evalSymExpr, A64Leaf.readMemFromFn]
     exact low_load _ s wd
   | .const _ | .var _ | .bin .. | .extr .. | .ite .. => rfl
-  | .un .not _ _ | .un .neg _ _ | .un .rev16 _ _ | .un .rev32 _ _ | .un .rev64 _ _ | .un .rbit _ _ | .un .clz _ _ => rfl
+  | .un .not _ _ | .un .neg _ _ | .un .rev16 _ _ | .un .rev32 _ _ | .un .rev64 _ _ | .un .rbit _ _ | .un .clz _ _
+  | .un .ones _ _ => rfl
   | .load _ .b _ _ _ | .load _ .h _ _ _ | .load _ .x _ _ _ => rfl
 
 end Pairs
@@ -101,6 +103,10 @@ def isZero : SymExpr → Bool
   | .const v => v == 0#64
   | _ => false
 
+def litVal (wd : A64.Width) : SymExpr → Int
+  | .const v => keyVal false wd v
+  | _ => 0
+
 def ordsOf (ci : CanonInts) : SymCond → List Ord
   | .cmp .ult wd a b => [⟨keyOf ci false wd a, keyOf ci false wd b, 1⟩]
   | .cmp .ule wd a b => [⟨keyOf ci false wd a, keyOf ci false wd b, 0⟩]
@@ -113,6 +119,9 @@ def ordsOf (ci : CanonInts) : SymCond → List Ord
     if isZero b then [⟨⟨false, wd, b⟩, keyOf ci false wd a, 1⟩]
     else if isZero a then [⟨⟨false, wd, a⟩, keyOf ci false wd b, 1⟩]
     else []
+  | .not (.addCarry wd a b) =>
+    [⟨keyOf ci false wd a, keyOf ci false wd (.bin .add wd a b), litVal wd b⟩,
+      ⟨keyOf ci false wd b, keyOf ci false wd (.bin .add wd a b), litVal wd a⟩]
   | _ => []
 
 def top (ci : CanonInts) (k : Key) : Int :=
@@ -129,16 +138,54 @@ def bot (k : Key) : Int :=
   | .const v => keyVal k.signed k.wd v
   | _ => botOf k.signed k.wd
 
-def hi (ci : CanonInts) (os : List Ord) : Nat → Key → Int
-  | 0, k => top ci k
-  | n + 1, k => os.foldl (fun m o => if o.a == k then min m (hi ci os n o.b - o.gap) else m) (top ci k)
+def floor (k : Key) : Int :=
+  match k.signed, k.e with
+  | false, .bin .lsl wd (.const v) _ => if v = 1#64 && (k.wd == .x || k.wd == wd) then 1 else bot k
+  | _, _ => bot k
 
 def lo (os : List Ord) : Nat → Key → Int
   | 0, k => bot k
-  | n + 1, k => os.foldl (fun m o => if o.b == k then max m (lo os n o.a + o.gap) else m) (bot k)
+  | n + 1, k => os.foldl (fun m o => if o.b == k then max m (lo os n o.a + o.gap) else m) (floor k)
+
+def isRest (r : Int) (a q : SymExpr) (m : BitVec 64) : Bool :=
+  decide (1 < (-m).toNat) && decide ((-m).toNat < 2 ^ 63) &&
+    ([8, 16, 32].any (fun n => decide (r < (2 ^ n : Nat)) && Leaf.Arith.quoU32 n a (-m).toNat == some q) ||
+      Leaf.Arith.quoU true 64 a (-m).toNat == some q)
+
+def lowNeg (m : BitVec 64) : BitVec 64 := m ||| 0xffffffff00000000#64
+
+def restTop (wd : A64.Width) (r : Int) (p a : SymExpr) : Int :=
+  match wd, p with
+  | .x, .bin .mul .x q (.const m) => if isRest r a q m then (-m).toNat - 1 else topOf false .x
+  | .w, .bin .mul .w q (.const m) =>
+    if isRest r a q (lowNeg m) then (-lowNeg m).toNat - 1 else topOf false .x
+  | _, _ => topOf false .x
+
+def cap (ci : CanonInts) (f g : Key → Int) : SymExpr → Int
+  | .bin .udiv wd a _ => f (keyOf ci false wd a)
+  | .bin .lsr wd a (.const c) => f (keyOf ci false wd a) / (2 ^ (c.toNat % wd.bits) : Nat)
+  | .bin .and wd _ (.const c) => keyVal false wd c
+  | .bin .sub wd a (.const c) =>
+    if keyVal false wd c ≤ g (keyOf ci false wd a) then f (keyOf ci false wd a) - keyVal false wd c else topOf false .x
+  | .bin .add wd a b =>
+    min (min (restTop wd (f (keyOf ci false .x b)) a b) (restTop wd (f (keyOf ci false .x a)) b a))
+      (if f (keyOf ci false wd a) + f (keyOf ci false wd b) ≤ topOf false wd then
+        f (keyOf ci false wd a) + f (keyOf ci false wd b)
+      else topOf false .x)
+  | .un .clz _ _ | .un .ones _ _ => 64
+  | .un (.zext _) _ a => f (keyOf ci false .x a)
+  | .ite _ a b => max (f (keyOf ci false .x a)) (f (keyOf ci false .x b))
+  | _ => topOf false .x
+
+def capK (k : Key) (c : Int) : Int := if k.signed && decide (topOf true k.wd < c) then topOf true k.wd else c
+
+def hi (ci : CanonInts) (os : List Ord) : Nat → Key → Int
+  | 0, k => top ci k
+  | n + 1, k => os.foldl (fun m o => if o.a == k then min m (hi ci os n o.b - o.gap) else m)
+    (min (top ci k) (capK k (cap ci (hi ci os n) (lo os (n + 1)) k.e)))
 
 def near (ci : CanonInts) (os : List Ord) (g : Int) (a b : Key) : Bool :=
-  (a == b && decide (g ≤ 0)) || decide (hi ci os 2 a + g ≤ lo os 2 b)
+  (a == b && decide (g ≤ 0)) || decide (hi ci os 4 a + g ≤ lo os 2 b)
 
 def reach (ci : CanonInts) (os : List Ord) : Nat → Int → Key → Key → Bool
   | 0, g, a, b => near ci os g a b
@@ -158,14 +205,14 @@ def refuted (ci : CanonInts) (os : List Ord) (l : SymCond) : Bool :=
   (ordsOf ci l).any (fun o => reach ci os 2 (1 - o.gap) o.b o.a) ||
   match l with
   | .addCarry wd a b =>
-    decide (hi ci os 2 (keyOf ci false wd a) + hi ci os 2 (keyOf ci false wd b) ≤ topOf false wd) ||
+    decide (hi ci os 4 (keyOf ci false wd a) + hi ci os 4 (keyOf ci false wd b) ≤ topOf false wd) ||
       hasRoom ci os wd a b || hasRoom ci os wd b a
   | .addOv wd a b =>
     decide (botOf true wd ≤ lo os 2 (keyOf ci true wd a) + lo os 2 (keyOf ci true wd b)) &&
-      decide (hi ci os 2 (keyOf ci true wd a) + hi ci os 2 (keyOf ci true wd b) ≤ topOf true wd)
+      decide (hi ci os 4 (keyOf ci true wd a) + hi ci os 4 (keyOf ci true wd b) ≤ topOf true wd)
   | .subOv wd a b =>
-    decide (botOf true wd ≤ lo os 2 (keyOf ci true wd a) - hi ci os 2 (keyOf ci true wd b)) &&
-      decide (hi ci os 2 (keyOf ci true wd a) - lo os 2 (keyOf ci true wd b) ≤ topOf true wd)
+    decide (botOf true wd ≤ lo os 2 (keyOf ci true wd a) - hi ci os 4 (keyOf ci true wd b)) &&
+      decide (hi ci os 4 (keyOf ci true wd a) - lo os 2 (keyOf ci true wd b) ≤ topOf true wd)
   | .cmp .ne wd a b =>
     reach ci os 1 0 (keyOf ci false wd a) (keyOf ci false wd b) &&
       reach ci os 1 0 (keyOf ci false wd b) (keyOf ci false wd a)
@@ -237,6 +284,22 @@ theorem pos_of_ne {wd : A64.Width} {a : BitVec 64} (h : A64Leaf.evalSymCmp .ne w
 
 theorem keyVal_zero (wd : A64.Width) : keyVal false wd 0#64 = 0 := by cases wd <;> rfl
 
+theorem litVal_le (ρ : SymEnv) (wd : A64.Width) (e : SymExpr) : litVal wd e ≤ keyVal false wd (evalSymExpr ρ e) := by
+  unfold litVal
+  split
+  · exact Int.le_refl _
+  · have := (keyVal_range false wd (evalSymExpr ρ e)).1
+    cases wd <;> exact this
+
+theorem carry_sum {ρ : SymEnv} {wd : A64.Width} {a b : SymExpr} (h : evalSymCond ρ (.addCarry wd a b) = false) :
+    keyVal false wd (evalSymExpr ρ (.bin .add wd a b)) = keyVal false wd (evalSymExpr ρ a) + keyVal false wd (evalSymExpr ρ b) := by
+  simp only [evalSymCond] at h
+  simp only [evalSymExpr]
+  generalize evalSymExpr ρ a = x at h ⊢
+  generalize evalSymExpr ρ b = y at h ⊢
+  cases wd <;> simp only [A64Leaf.evalAddCarry, bne_eq_false_iff_eq, BitVec.toNat_ofNat, A64Leaf.evalSymBin, A64.State.maskWidth,
+    keyVal, BitVec.toNat_setWidth, BitVec.toNat_add] at h ⊢ <;> omega
+
 theorem ords_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {l : SymCond}
     (h : evalSymCond ρ l = true) : Holds ρ (ordsOf ci l) := by
   unfold ordsOf
@@ -294,6 +357,16 @@ theorem ords_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {l : Sy
         simp only [Key.val, evalSymExpr, keyVal_zero]
         omega
       · intro o ho; cases ho
+  · rename_i wd a b
+    have hc : evalSymCond ρ (.addCarry wd a b) = false := by
+      simp only [evalSymCond, Bool.not_eq_true'] at h ⊢
+      exact h
+    have hs := carry_sum hc
+    have ha := litVal_le ρ wd a
+    have hb := litVal_le ρ wd b
+    intro o ho
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+    rcases ho with rfl | rfl <;> simp only [keyOf_val hci] <;> omega
   · intro o ho; cases ho
 
 theorem foldl_keeps {α β : Type} {P : β → Prop} {f : β → α → β} : ∀ (l : List α) (b : β), P b →
@@ -344,27 +417,274 @@ theorem bot_ok {ρ : SymEnv} (k : Key) : bot k ≤ k.val ρ := by
     exact Int.le_refl _
   · exact (keyVal_range s wd _).1
 
-theorem hi_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os : List Ord} (h : Holds ρ os) :
-    ∀ (n : Nat) (k : Key), k.val ρ ≤ hi ci os n k
-  | 0, k => top_ok hci k
-  | n + 1, k => by
-    unfold hi
-    refine foldl_keeps (P := fun m => k.val ρ ≤ m) os _ (top_ok hci k) (fun m o ho hm => ?_)
+theorem low_le (wd : A64.Width) (v : BitVec 64) : keyVal false wd v ≤ v.toNat := by
+  cases wd <;> simp only [keyVal, BitVec.toNat_setWidth]
+  · have := Nat.mod_le v.toNat (2 ^ 32)
+    omega
+  · omega
+
+theorem lsl_one (wd : A64.Width) (c : BitVec 64) : 1 ≤ keyVal false wd (A64Leaf.evalSymBin .lsl wd 1#64 c) := by
+  cases wd <;> simp only [A64Leaf.evalSymBin, A64.State.maskWidth, keyVal]
+  · generalize ((c.setWidth 32).setWidth 64).toNat = n
+    have h : n % 32 < 32 := Nat.mod_lt _ (by decide)
+    generalize n % 32 = k at h ⊢
+    revert k; decide
+  · generalize c.toNat = n
+    have h : n % 64 < 64 := Nat.mod_lt _ (by decide)
+    generalize n % 64 = k at h ⊢
+    revert k; decide
+
+theorem floor_ok {ρ : SymEnv} (k : Key) : floor k ≤ k.val ρ := by
+  obtain ⟨s, wd, e⟩ := k
+  unfold floor
+  split
+  · rename_i wd' v c hs he
+    simp only at hs he
+    subst hs he
     split
-    · rename_i he
-      have he := beq_iff_eq.mp he
-      have h1 := h o ho
-      have h2 := hi_ok hci h n o.b
-      rw [he] at h1
-      exact Int.le_min.mpr ⟨hm, by omega⟩
-    · exact hm
+    · rename_i h
+      simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq] at h
+      obtain ⟨rfl, h⟩ := h
+      have h1 := lsl_one wd' (evalSymExpr ρ c)
+      rcases h with rfl | rfl
+      · exact Int.le_trans h1 (low_le wd' _)
+      · exact h1
+    · exact bot_ok _
+  · exact bot_ok _
+
+theorem all_le (v : BitVec 64) : (v.toNat : Int) ≤ topOf false .x := by
+  have := v.isLt
+  simp only [topOf]
+  omega
+
+theorem mask_val (wd : A64.Width) (v : BitVec 64) : ((A64.State.maskWidth wd v).toNat : Int) = keyVal false wd v := by
+  cases wd <;> simp only [A64.State.maskWidth, keyVal, BitVec.toNat_setWidth]
+  omega
+
+theorem mask_le (wd : A64.Width) (v : BitVec 64) : (A64.State.maskWidth wd v).toNat ≤ v.toNat := by
+  have h1 := mask_val wd v
+  have h2 := low_le wd v
+  omega
+
+theorem udiv_le (wd : A64.Width) (a b : BitVec 64) : ((A64Leaf.evalSymBin .udiv wd a b).toNat : Int) ≤ keyVal false wd a := by
+  rw [← mask_val]
+  refine Int.ofNat_le.mpr ?_
+  show (if ((A64.State.maskWidth wd b).toNat == 0) = true then 0#64
+    else A64.State.maskWidth wd (BitVec.ofNat 64 ((A64.State.maskWidth wd a).toNat / (A64.State.maskWidth wd b).toNat))).toNat ≤ _
+  by_cases h : ((A64.State.maskWidth wd b).toNat == 0) = true
+  · rw [ite_eq_left h]; exact Nat.zero_le _
+  · rw [ite_eq_right h]
+    refine Nat.le_trans (mask_le wd _) ?_
+    rw [BitVec.toNat_ofNat]
+    exact Nat.le_trans (Nat.mod_le _ _) (Nat.div_le_self _ _)
+
+theorem lsr_eq (wd : A64.Width) (a c : BitVec 64) :
+    ((A64Leaf.evalSymBin .lsr wd a c).toNat : Int) = keyVal false wd a / (2 ^ (c.toNat % wd.bits) : Nat) := by
+  cases wd <;> simp only [A64Leaf.evalSymBin, A64.State.maskWidth, keyVal, A64.Width.bits]
+  · have e1 : ((a.setWidth 32).setWidth 64).setWidth 32 = a.setWidth 32 := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_setWidth]
+      omega
+    have e2 : ((c.setWidth 32).setWidth 64).toNat % 32 = c.toNat % 32 := by simp only [BitVec.toNat_setWidth]; omega
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, e1, e2]
+    have h32 := (a.setWidth 32).isLt
+    have := Nat.div_le_self (a.setWidth 32).toNat (2 ^ (c.toNat % 32))
+    have h64 : (a.setWidth 32).toNat / 2 ^ (c.toNat % 32) < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt h64]
+    exact Int.natCast_ediv _ _
+  · rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    exact Int.natCast_ediv _ _
+
+theorem and_le (wd : A64.Width) (a c : BitVec 64) : ((A64Leaf.evalSymBin .and wd a c).toNat : Int) ≤ keyVal false wd c := by
+  cases wd <;> simp only [A64Leaf.evalSymBin, A64.State.maskWidth, keyVal, BitVec.toNat_setWidth, BitVec.toNat_and]
+  · have h1 : (a.toNat % 2 ^ 32 % 2 ^ 64 &&& c.toNat % 2 ^ 32 % 2 ^ 64) ≤ c.toNat % 2 ^ 32 % 2 ^ 64 := Nat.and_le_right
+    omega
+  · have h1 : (a.toNat &&& c.toNat) ≤ c.toNat := Nat.and_le_right
+    omega
+
+theorem sub_eq {wd : A64.Width} {a c : BitVec 64} (h : keyVal false wd c ≤ keyVal false wd a) :
+    ((A64Leaf.evalSymBin .sub wd a c).toNat : Int) = keyVal false wd a - keyVal false wd c := by
+  cases wd
+  · simp only [keyVal, A64Leaf.evalSymBin, A64.State.maskWidth, BitVec.toNat_setWidth, BitVec.toNat_sub] at h ⊢
+    omega
+  · simp only [keyVal, A64Leaf.evalSymBin, A64.State.maskWidth, BitVec.toNat_sub] at h ⊢
+    have := a.isLt
+    have := c.isLt
+    omega
+
+theorem add_swap (wd : A64.Width) (a b : BitVec 64) : A64Leaf.evalSymBin .add wd a b = A64Leaf.evalSymBin .add wd b a := by
+  cases wd <;> simp only [A64Leaf.evalSymBin] <;> rw [BitVec.add_comm]
+
+theorem add_le {wd : A64.Width} {a b : BitVec 64} (h : keyVal false wd a + keyVal false wd b ≤ topOf false wd) :
+    ((A64Leaf.evalSymBin .add wd a b).toNat : Int) = keyVal false wd a + keyVal false wd b := by
+  cases wd
+  · simp only [keyVal, topOf, A64Leaf.evalSymBin, A64.State.maskWidth, BitVec.toNat_setWidth, BitVec.toNat_add] at h ⊢
+    omega
+  · simp only [keyVal, topOf, A64Leaf.evalSymBin, A64.State.maskWidth, BitVec.toNat_add] at h ⊢
+    omega
+
+theorem zext_le (k : Nat) (wd : A64.Width) (a : BitVec 64) : (A64Leaf.evalSymUn (.zext k) wd a).toNat ≤ a.toNat := by
+  have h : (A64Leaf.zextBv k a).toNat ≤ a.toNat := by
+    unfold A64Leaf.zextBv
+    split
+    · exact Nat.le_refl _
+    · rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+      exact Nat.le_trans (Nat.mod_le _ _) (Nat.mod_le _ _)
+  cases wd <;> simp only [A64Leaf.evalSymUn, A64.State.maskWidth]
+  · rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+    exact Nat.le_trans (Nat.mod_le _ _) (Nat.le_trans (Nat.mod_le _ _) h)
+  · exact h
+
+theorem rest_val {a q : SymExpr} {ρ : SymEnv} {m : BitVec 64} (hk : 1 < (-m).toNat)
+    (hq : evalSymExpr ρ q = BitVec.ofNat 64 ((evalSymExpr ρ a).toNat / (-m).toNat)) :
+    (evalSymExpr ρ q * m + evalSymExpr ρ a).toNat = (evalSymExpr ρ a).toNat % (-m).toNat := by
+  rw [hq]
+  generalize evalSymExpr ρ a = x
+  have hm : m = - BitVec.ofNat 64 (-m).toNat := by rw [BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.neg_neg]
+  generalize hc : (-m).toNat = k at hk hm ⊢
+  have hx : x = BitVec.ofNat 64 (x.toNat / k) * BitVec.ofNat 64 k + BitVec.ofNat 64 (x.toNat % k) := by
+    rw [← BitVec.ofNat_mul, ← BitVec.ofNat_add, Nat.mul_comm, Nat.div_add_mod, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have hs : BitVec.ofNat 64 (x.toNat / k) * m + x = BitVec.ofNat 64 (x.toNat % k) := by
+    rw [hm, BitVec.mul_neg]
+    generalize BitVec.ofNat 64 (x.toNat / k) * BitVec.ofNat 64 k = p at hx ⊢
+    generalize BitVec.ofNat 64 (x.toNat % k) = r at hx ⊢
+    rw [hx, ← BitVec.add_assoc, BitVec.add_left_neg, BitVec.zero_add]
+  rw [hs, BitVec.toNat_ofNat]
+  exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.mod_le _ _) x.isLt)
+
+theorem isRest_ok {ρ : SymEnv} {r : Int} {a q : SymExpr} {m : BitVec 64} (hr : ((evalSymExpr ρ a).toNat : Int) ≤ r)
+    (h : isRest r a q m = true) : ((evalSymExpr ρ q * m + evalSymExpr ρ a).toNat : Int) ≤ (-m).toNat - 1 := by
+  unfold isRest at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, List.any_eq_true] at h
+  obtain ⟨⟨hk, hk63⟩, h⟩ := h
+  have he : evalSymExpr ρ a = BitVec.ofNat 64 (evalSymExpr ρ a).toNat := by rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have hq : evalSymExpr ρ q = BitVec.ofNat 64 ((evalSymExpr ρ a).toNat / (-m).toNat) := by
+    rcases h with ⟨n, hn, hlt, hq⟩ | hq
+    · have h1 : (evalSymExpr ρ a).toNat < 2 ^ n := by omega
+      have h2 : 2 ^ n ≤ 2 ^ 32 := by
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
+        rcases hn with rfl | rfl | rfl <;> decide
+      exact Leaf.ArithMagic.quoU32_eval h1 (Nat.lt_of_lt_of_le h1 h2) (by omega) he hq
+    · exact Leaf.ArithMagic.quoU_eval (evalSymExpr ρ a).isLt (by omega) (by omega) he hq
+  rw [rest_val hk hq]
+  have := Nat.mod_lt (evalSymExpr ρ a).toNat (show 0 < (-m).toNat by omega)
+  omega
+
+theorem lowNeg_low (m : BitVec 64) : (lowNeg m).setWidth 32 = m.setWidth 32 := by
+  unfold lowNeg
+  rw [BitVec.setWidth_or]
+  have : (0xffffffff00000000#64).setWidth 32 = 0#32 := by decide
+  rw [this, BitVec.or_zero]
+
+theorem low_rest (q m a : BitVec 64) : A64Leaf.evalSymBin .add .w (A64Leaf.evalSymBin .mul .w q m) a =
+    ((q * lowNeg m + a).setWidth 32).setWidth 64 := by
+  have h2 : ∀ v : BitVec 32, (v.setWidth 64).setWidth 32 = v := fun v => by
+    rw [BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq]
+  have e1 : ∀ x y : BitVec 64, (x + y).setWidth 32 = x.setWidth 32 + y.setWidth 32 := fun x y => BitVec.setWidth_add x y (by decide)
+  have e2 : ∀ x y : BitVec 64, (x * y).setWidth 32 = x.setWidth 32 * y.setWidth 32 := fun x y => BitVec.setWidth_mul x y (by decide)
+  simp only [A64Leaf.evalSymBin, A64.State.maskWidth, e1, e2, h2, lowNeg_low]
+
+theorem restTop_ok {ρ : SymEnv} {wd : A64.Width} {r : Int} {p a : SymExpr} (hr : ((evalSymExpr ρ a).toNat : Int) ≤ r) :
+    ((A64Leaf.evalSymBin .add wd (evalSymExpr ρ p) (evalSymExpr ρ a)).toNat : Int) ≤ restTop wd r p a := by
+  unfold restTop
+  split
+  · split
+    · rename_i h
+      exact isRest_ok hr h
+    · exact all_le _
+  · split
+    · rename_i h
+      refine Int.le_trans ?_ (isRest_ok hr h)
+      simp only [evalSymExpr]
+      rw [low_rest]
+      simp only [BitVec.toNat_setWidth]
+      exact Int.ofNat_le.mpr (Nat.le_trans (Nat.mod_le _ _) (Nat.mod_le _ _))
+    · exact all_le _
+  · exact all_le _
+
+theorem cap_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {f g : Key → Int} (hf : ∀ k, k.val ρ ≤ f k)
+    (hg : ∀ k, g k ≤ k.val ρ) (e : SymExpr) : ((evalSymExpr ρ e).toNat : Int) ≤ cap ci f g e := by
+  have ha : ∀ wd a, keyVal false wd (evalSymExpr ρ a) ≤ f (keyOf ci false wd a) := fun wd a => by
+    rw [← keyOf_val hci]; exact hf _
+  have hx : ∀ a, ((evalSymExpr ρ a).toNat : Int) ≤ f (keyOf ci false .x a) := fun a => ha .x a
+  unfold cap
+  split
+  · exact Int.le_trans (udiv_le _ _ _) (ha _ _)
+  · rename_i wd a c
+    simp only [evalSymExpr]
+    rw [lsr_eq]
+    exact Int.ediv_le_ediv (by exact_mod_cast Nat.two_pow_pos _) (ha _ _)
+  · exact and_le _ _ _
+  · rename_i wd a c
+    split
+    · rename_i h
+      have h1 := hg (keyOf ci false wd a)
+      rw [keyOf_val hci] at h1
+      have h2 := ha wd a
+      simp only [evalSymExpr]
+      rw [sub_eq (Int.le_trans h h1)]
+      omega
+    · exact all_le _
+  · rename_i wd a b
+    refine Int.le_min.mpr ⟨Int.le_min.mpr ⟨restTop_ok (hx b), ?_⟩, ?_⟩
+    · have := restTop_ok (ρ := ρ) (wd := wd) (p := b) (hx a)
+      simp only [evalSymExpr]
+      rw [add_swap]
+      exact this
+    · split
+      · rename_i h
+        have h1 := ha wd a
+        have h2 := ha wd b
+        simp only [evalSymExpr]
+        rw [add_le (by omega)]
+        omega
+      · exact all_le _
+  · rename_i wd a
+    have h1 := clz_le (evalSymExpr ρ a) 32
+    have h2 := clz_le (evalSymExpr ρ a) 64
+    cases wd <;> simp only [evalSymExpr, A64Leaf.evalSymUn, BitVec.toNat_ofNat] <;> omega
+  · rename_i wd a
+    have h1 := count_le (evalSymExpr ρ a) 32
+    have h2 := count_le (evalSymExpr ρ a) 64
+    cases wd <;> simp only [evalSymExpr, A64Leaf.evalSymUn, BitVec.toNat_ofNat] <;> omega
+  · rename_i k wd a
+    have h1 := zext_le k wd (evalSymExpr ρ a)
+    have h2 := hx a
+    simp only [evalSymExpr]
+    omega
+  · rename_i c a b
+    simp only [evalSymExpr]
+    split
+    · exact Int.le_trans (hx a) (Int.le_max_left _ _)
+    · exact Int.le_trans (hx b) (Int.le_max_right _ _)
+  · exact all_le _
+
+theorem capK_ok {ρ : SymEnv} {k : Key} {c : Int} (h : ((evalSymExpr ρ k.e).toNat : Int) ≤ c) : k.val ρ ≤ capK k c := by
+  obtain ⟨s, wd, e⟩ := k
+  unfold capK
+  cases s with
+  | false =>
+    simp only [Bool.false_and, Bool.false_eq_true, ite_false, Key.val]
+    exact Int.le_trans (low_le wd _) h
+  | true =>
+    simp only [Bool.true_and, decide_eq_true_eq, Key.val]
+    split
+    · exact (keyVal_range true wd _).2
+    · rename_i hc
+      refine Int.le_trans ?_ h
+      cases wd <;> simp only [keyVal]
+      · rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_setWidth]
+        have := Nat.mod_le (evalSymExpr ρ e).toNat (2 ^ 32)
+        split <;> omega
+      · rw [BitVec.toInt_eq_toNat_cond]
+        split <;> omega
 
 theorem lo_ok {ρ : SymEnv} {os : List Ord} (h : Holds ρ os) :
     ∀ (n : Nat) (k : Key), lo os n k ≤ k.val ρ
   | 0, k => bot_ok k
   | n + 1, k => by
     unfold lo
-    refine foldl_keeps (P := fun m => m ≤ k.val ρ) os _ (bot_ok k) (fun m o ho hm => ?_)
+    refine foldl_keeps (P := fun m => m ≤ k.val ρ) os _ (floor_ok k) (fun m o ho hm => ?_)
     split
     · rename_i he
       have he := beq_iff_eq.mp he
@@ -374,12 +694,28 @@ theorem lo_ok {ρ : SymEnv} {os : List Ord} (h : Holds ρ os) :
       exact Int.max_le.mpr ⟨hm, by omega⟩
     · exact hm
 
+theorem hi_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os : List Ord} (h : Holds ρ os) :
+    ∀ (n : Nat) (k : Key), k.val ρ ≤ hi ci os n k
+  | 0, k => top_ok hci k
+  | n + 1, k => by
+    unfold hi
+    refine foldl_keeps (P := fun m => k.val ρ ≤ m) os _ (Int.le_min.mpr ⟨top_ok hci k,
+      capK_ok (cap_ok hci (hi_ok hci h n) (lo_ok h (n + 1)) k.e)⟩) (fun m o ho hm => ?_)
+    split
+    · rename_i he
+      have he := beq_iff_eq.mp he
+      have h1 := h o ho
+      have h2 := hi_ok hci h n o.b
+      rw [he] at h1
+      exact Int.le_min.mpr ⟨hm, by omega⟩
+    · exact hm
+
 theorem near_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os : List Ord} (h : Holds ρ os) {g : Int}
     {a b : Key} (hn : near ci os g a b = true) : a.val ρ + g ≤ b.val ρ := by
   simp only [near, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hn
   rcases hn with ⟨rfl, hg⟩ | hn
   · omega
-  · have h1 := hi_ok hci h 2 a
+  · have h1 := hi_ok hci h 4 a
     have h2 := lo_ok h 2 b
     omega
 
@@ -492,8 +828,8 @@ theorem refuted_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os 
       simp only [evalSymCond]
       refine carry_no ?_
       rcases hr with (hr | hr) | hr
-      · have h1 := hi_ok hci h 2 (keyOf ci false wd a)
-        have h2 := hi_ok hci h 2 (keyOf ci false wd b)
+      · have h1 := hi_ok hci h 4 (keyOf ci false wd a)
+        have h2 := hi_ok hci h 4 (keyOf ci false wd b)
         rw [keyOf_val hci] at h1 h2
         omega
       · exact hasRoom_ok hci h hr
@@ -501,8 +837,8 @@ theorem refuted_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os 
         omega
     · rename_i wd a b
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
-      have h1 := hi_ok hci h 2 (keyOf ci true wd a)
-      have h2 := hi_ok hci h 2 (keyOf ci true wd b)
+      have h1 := hi_ok hci h 4 (keyOf ci true wd a)
+      have h2 := hi_ok hci h 4 (keyOf ci true wd b)
       have h3 := lo_ok h 2 (keyOf ci true wd a)
       have h4 := lo_ok h 2 (keyOf ci true wd b)
       rw [keyOf_val hci] at h1 h2 h3 h4
@@ -510,8 +846,8 @@ theorem refuted_ok {ρ : SymEnv} {ci : CanonInts} (hci : CanonIntsOk ρ ci) {os 
       exact addOv_no (by omega) (by omega)
     · rename_i wd a b
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
-      have h1 := hi_ok hci h 2 (keyOf ci true wd a)
-      have h2 := hi_ok hci h 2 (keyOf ci true wd b)
+      have h1 := hi_ok hci h 4 (keyOf ci true wd a)
+      have h2 := hi_ok hci h 4 (keyOf ci true wd b)
       have h3 := lo_ok h 2 (keyOf ci true wd a)
       have h4 := lo_ok h 2 (keyOf ci true wd b)
       rw [keyOf_val hci] at h1 h2 h3 h4

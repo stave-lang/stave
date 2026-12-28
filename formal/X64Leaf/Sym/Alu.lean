@@ -6,7 +6,7 @@ set_option autoImplicit false
 
 namespace X64Leaf
 
-open A64Leaf (SymExpr SymCond SymBin simpConst)
+open A64Leaf (SymExpr SymCond SymBin simpConst condEq)
 
 def awOf : X64.Width → A64.Width
   | .q => .x
@@ -73,6 +73,21 @@ def symWriteIf (go : Bool) (fr : Frame) (ss : SymState) (next : BitVec 64) (wd :
     (e : SymExpr) : Except Refusal SymState :=
   if go then symWriteOpd fr ss next wd o e else .ok ss
 
+def elseOf (k : SymCond) : SymExpr → SymExpr
+  | .ite c t f => if condEq c k then f else .ite c t f
+  | e => e
+
+theorem eval_elseOf {ρ : A64Leaf.SymEnv} {k : SymCond} (h : A64Leaf.evalSymCond ρ k = false) (e : SymExpr) :
+    A64Leaf.evalSymExpr ρ (elseOf k e) = A64Leaf.evalSymExpr ρ e := by
+  unfold elseOf
+  split
+  · split
+    · rename_i hc
+      have := A64Leaf.condEq_sound _ _ hc ρ
+      simp only [A64Leaf.evalSymExpr, this, h, Bool.false_eq_true, ite_false]
+    · rfl
+  · rfl
+
 def symAlu (fr : Frame) (ss : SymState) (next : BitVec 64) (i : X64.AluInstr) : Except Refusal SymState :=
   match i with
   | .mov wd dst src => do
@@ -105,7 +120,7 @@ def symAlu (fr : Frame) (ss : SymState) (next : BitVec 64) (i : X64.AluInstr) : 
   | .cmovcc c wd dst src => do
     let (e, s1) ← symReadOpd fr ss next wd false src
     let k ← symCond ss c
-    .ok ((s1.writeReg dst wd (.ite k e (simpConst (ss.readReg dst wd)))).go next)
+    .ok ((s1.writeReg dst wd (.ite k e (elseOf k (simpConst (ss.readReg dst wd))))).go next)
   | .xchg wd dst src =>
     match dst, src with
     | .reg d, .reg s =>

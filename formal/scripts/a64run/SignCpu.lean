@@ -34,6 +34,7 @@ structure Tally where
   fresh : Nat := 0
   rules : Nat := 0
   runs : Nat := 0
+  threads : Nat := 0
   bad : Nat := 0
 
 def one (rows : Array (Array (BitVec 64))) (t : Tally) (word : BitVec 32) (outs : Array (BitVec 64)) : IO Tally := do
@@ -61,6 +62,16 @@ def one (rows : Array (Array (BitVec 64))) (t : Tally) (word : BitVec 32) (outs 
       t := { t with bad := t.bad + 1 }
   return t
 
+def thread (t : Tally) (word : BitVec 32) (own out : BitVec 64) : IO Tally := do
+  let t := { t with threads := t.threads + 1 }
+  let s := { stateOf #[] with sysregs := fun | .tpidr_el0 => own | _ => 0#64 }
+  let model := match (decode word).map (execInstr s word) with
+    | some (.next s) => some (s.gprs 0)
+    | _ => none
+  if model == some out then return t
+  IO.println s!"{word} thread register {own} cpu {out} model {model}"
+  return { t with bad := t.bad + 1 }
+
 def main (argv : List String) : IO UInt32 := do
   let lines := (← IO.FS.lines (argv.headD "")).toList.map fun l => l.splitOn " "
   let rows := (lines.filterMap fun
@@ -70,5 +81,7 @@ def main (argv : List String) : IO UInt32 := do
   for l in lines do
     if let "op" :: w :: r := l then
       t ← one rows t (BitVec.ofNat 32 (hex w)) (r.map fun s => BitVec.ofNat 64 (hex s)).toArray
-  IO.println s!"words {t.words} with a new rule {t.fresh} rules {t.rules} runs {t.runs} bad {t.bad}"
-  return if t.bad == 0 && t.words != 0 then 0 else 1
+    if let ["tls", w, own, out] := l then
+      t ← thread t (BitVec.ofNat 32 (hex w)) (BitVec.ofNat 64 (hex own)) (BitVec.ofNat 64 (hex out))
+  IO.println s!"words {t.words} with a new rule {t.fresh} rules {t.rules} runs {t.runs} threads {t.threads} bad {t.bad}"
+  return if t.bad == 0 && t.words != 0 && t.threads != 0 then 0 else 1

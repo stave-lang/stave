@@ -217,7 +217,8 @@ theorem write_byte_other (m : Ir.Mem) (addr : BitVec 64) (cs : Ir.Cells) (a : Bi
 theorem span_disjoint_ne_addr {r : Ir.Region} {a : BitVec 64} {n : Nat}
     (hr : r.has a n = true) (hfitsR : r.base.toNat + r.size ≤ 2^64)
     (sp : Span) (hd : (regionSpan r).disjoint sp = true) (hfitsS : sp.fits64 = true)
-    (j : Nat) (hj : j < n) (k : Nat) (hk : k < sp.size) :
+    (j : Nat) (hj : j < n) (k : Nat) (hk : k < sp.size)
+    (hh : sp.holes.apart sp.base.toNat (sp.base.toNat + k) 1 = true) :
     sp.base + BitVec.ofNat 64 k ≠ a + BitVec.ofNat 64 j := by
   unfold Ir.Region.has at hr
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
@@ -231,7 +232,7 @@ theorem span_disjoint_ne_addr {r : Ir.Region} {a : BitVec 64} {n : Nat}
   have h2 : (a + BitVec.ofNat 64 j).toNat = a.toNat + j := by
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
   rw [h1, h2] at htn
-  rcases hd with ((h0 | h0) | hle) | hle <;> omega
+  rcases hd with ((h0 | h0) | hle) | hle | hle <;> first | omega | exact Holes.within_not_apart hle (by omega) (by omega) hh
 
 theorem region_apart_ne_addr {r1 r2 : Ir.Region} {a : BitVec 64} {n : Nat}
     (ha : r1.apart r2 = true) (hf1 : r1.base.toNat + r1.size ≤ 2^64) (hf2 : r2.base.toNat + r2.size ≤ 2^64)
@@ -261,7 +262,7 @@ theorem memAgree_preserves_frame_write (L : Layout) (c : Code) (m : Ir.Mem) (a :
     have hfm := hLOk.2.2.2.2.2.2.2.2.2.2
     cases h : L.frameMode with
     | frameless => simp [FrameMode.locals]
-    | leafFrame l =>
+    | leafFrame l hls =>
       rw [h] at hfm
       simp only [FrameMode.locals]
       omega
@@ -278,7 +279,9 @@ theorem memAgree_preserves_frame_write (L : Layout) (c : Code) (m : Ir.Mem) (a :
     rw [h1, h2] at htn
     unfold Span.disjoint regionSpan at hrf
     simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hrf
-    rcases hrf with ((h0 | h0) | hle) | hle <;> omega
+    rcases hrf with ((h0 | h0) | hle) | hle | hle <;> first
+      | omega
+      | exact Holes.within_not_apart (y := addr.toNat + j) hle (by omega) (by omega) (Holes.apart_part hin.2.2 (by omega) (by omega))
   have heq := writeMem_mem_other a.mem mw addr val (r.base + BitVec.ofNat 64 i) hno
   dsimp only
   rw [writeMem_mem_eq, heq]

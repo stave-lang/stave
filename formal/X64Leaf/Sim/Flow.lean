@@ -375,10 +375,18 @@ theorem code_of (F : Families) {X : Ctx} {ρ : SymEnv} {base : MemFn} (hE : Bloc
     {a : X64.State} (hm : MachRel ρ base ss a) (hl : LogOk X ρ ss) : CodeLoaded X.c a.mem := by
   rw [hm.mem]; exact (F.mem.keep X ρ base ss.writes hE hl.writes).code
 
-theorem not_stop (hd : DecodeGoal) {X : Ctx} (hL : X.L.Ok X.c) (ho : X.c.inBounds X.ret 1 = false) {a : X64.State}
+theorem not_stop (hd : DecodeGoal) {X : Ctx} (hL : X.L.Ok X.c) (ho : X.lone = true → X.c.inBounds X.ret 1 = false) {a : X64.State}
     {i : X64.Instr} {n : Nat} (hs : decodeTrapStub X.c X.tenv a.rip = none)
     (h : decodeAt X.c a.rip = some (i, n)) : ¬ X.Stop a := by
   intro hstop
+  unfold Ctx.Stop at hstop
+  cases hl : X.lone
+  · rw [hl] at hstop
+    have hstop : (decodeTrapStub X.c X.tenv a.rip).isSome = true := hstop
+    rw [hs] at hstop
+    cases hstop
+  rw [hl] at hstop
+  have ho := ho hl
   rcases hstop with h1 | h1
   · obtain ⟨b, hb⟩ := decoded_read hd h
     have hf := hL.codeFits
@@ -399,7 +407,7 @@ theorem next_real (F : Families) {X : Ctx} {ρ : SymEnv} {base : MemFn} (hE : Bl
   | mem i => exact F.mem.real X ρ base ss s' a next i hE (next_of_map he) hl hp hci hm
   | flow i =>
     obtain ⟨hi, rfl⟩ := step_next_flow (fr := X.fr) he
-    refine ⟨a.go next, ?_, ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩⟩
+    refine ⟨a.go next, ?_, ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩⟩
     rcases hi with rfl | rfl <;> rfl
 
 theorem at_zero (L : Layout) : L.at 0 = L.entrySp := by simp [Layout.at]
@@ -415,7 +423,7 @@ theorem ret_real (F : Families) {X : Ctx} {ρ : SymEnv} {base : MemFn} (hE : Blo
     have := F.mem.known X ρ base ss a 0 .q _ hE hl hm hret
     rw [at_zero] at this
     rw [this, ← hE.ret]; rfl
-  refine ⟨(a.setReg X64.Reg.rsp (X.L.entrySp + 8#64)).go X.ret, ?_, rfl, ⟨rfl, ?_, hm.xmm, hm.flags, hm.mem, hm.memId⟩⟩
+  refine ⟨(a.setReg X64.Reg.rsp (X.L.entrySp + 8#64)).go X.ret, ?_, rfl, ⟨rfl, ?_, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩⟩
   · simp only [X64.execInstr, X64.execFlow, X64.execRet, X64.State.readMem, h1, h2]; rfl
   · intro r
     by_cases hr : r = X64.Reg.rsp
@@ -452,7 +460,7 @@ theorem path_real (F : Families) {X : Ctx} {ρ : SymEnv} {base : MemFn} (hE : Bl
     rw [← hm.pc] at hs hd ht
     have hx : X64.execInstr a (a.rip + BitVec.ofNat 64 n) (.flow (.jmp rel)) = .ok (a.go t) := by rw [ht]; rfl
     obtain ⟨k, a', hrun, hm', hst, hend⟩ :=
-      ih (a.go t) hci ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩ hc hl
+      ih (a.go t) hci ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩ hc hl
     exact ⟨k + 1, a', .succ (not_stop F.decode hE.layout hE.retOut hs hd) (step_ok F.decode hcode hd hx) hrun, hm',
       by simp only [SymState.go] at hst; omega, hend⟩
   | @ret ss s' i n hs hd he =>
@@ -475,7 +483,7 @@ theorem path_real (F : Families) {X : Ctx} {ρ : SymEnv} {base : MemFn} (hE : Bl
     have hx : X64.execInstr a (a.rip + BitVec.ofNat 64 n) (.flow (.jcc cc rel)) = .ok (a.go (if b then t else f)) := by
       simp only [X64.execInstr, X64.execFlow, symCond_holds hcc hm.flags hci, hside.2, ht, hf]
     obtain ⟨k, a', hrun, hm', hst, hend⟩ :=
-      ih (a.go (if b then t else f)) hci ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId⟩ hc hl
+      ih (a.go (if b then t else f)) hci ⟨rfl, hm.regs, hm.xmm, hm.flags, hm.mem, hm.memId, hm.junk, hm.fs⟩ hc hl
     exact ⟨k + 1, a', .succ (not_stop F.decode hE.layout hE.retOut hs hd) (step_ok F.decode hcode hd hx) hrun, hm',
       by simp only [SymState.go] at hst; omega, hend⟩
 
@@ -550,7 +558,7 @@ theorem stubs_run (hd : DecodeGoal) (hmov : MovImm) : StubsRun := by
                   have : a2.rip + BitVec.ofNat 64 n + rel = h := htgt
                   rw [this]; rfl
                 have s3 : X64.step a2 = .next a3 := step_ok hd (a := a2) hc hcall hx
-                refine ⟨.call a3, ?_, ⟨hh, rfl, site.isLt, ?_, ?_, rfl, ?_, _, rfl⟩⟩
+                refine ⟨.call a3, ?_, ⟨hh, rfl, site.isLt, ?_, ?_, rfl, ?_, ⟨_, rfl⟩, rfl⟩⟩
                 · have hr : runSteps 3 a = some a3 := by
                     simp only [runSteps, s1, s2]
                     rw [show X64.step (setTo (setTo a X64.Reg.rdi k pc1) X64.Reg.rsi site pc2) = .next a3 from s3]

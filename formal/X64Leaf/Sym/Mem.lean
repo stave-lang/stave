@@ -94,7 +94,7 @@ def readFrame : List SymWrite → Int → X64.Width → Option SymExpr
         else none
 
 def Frame.has (fr : Frame) (rel : Int) (n : Nat) : Bool :=
-  decide (fr.low ≤ rel) && decide (rel + (n : Int) ≤ Frame.high)
+  decide (fr.low ≤ rel) && decide (rel + (n : Int) ≤ fr.high) && fr.clear rel n
 
 def loadE (id : Nat) (wd : X64.Width) (signed : Bool) (addr : SymExpr) : SymExpr :=
   match wd with
@@ -152,7 +152,10 @@ def symLoad (fr : Frame) (ss : SymState) (wd : X64.Width) (signed : Bool) (addr 
   match frameOff addr with
   | some rel =>
     if held ss rel then
-      match frameLoad fr ss.writes rel wd with
+      if fr.inHole rel wd.bytes then
+        .ok (loadE ss.memId wd signed (simpConst addr),
+          { ss with reads := ⟨ss.memId, simpConst addr, mwOf wd⟩ :: ss.reads })
+      else match frameLoad fr ss.writes rel wd with
       | some e => .ok (readE signed wd e, ss)
       | none => .error (.code ss.pc "frame" "content not known")
     else .error (.code ss.pc "frame" "load below the red zone")
@@ -166,6 +169,10 @@ def symStore (fr : Frame) (ss : SymState) (wd : X64.Width) (addr val : SymExpr) 
   | some rel =>
     if fr.has rel wd.bytes && held ss rel then
       .ok { ss with writes := ⟨ss.memId, .frame, simpConst addr, mwOf wd, narrowE wd val⟩ :: ss.writes }
+    else if fr.inHole rel wd.bytes && held ss rel then
+      .ok { ss with
+        memId := ss.memId + 1
+        writes := ⟨ss.memId, .irMem, simpConst addr, mwOf wd, narrowE wd val⟩ :: ss.writes }
     else .error (.code ss.pc "frame" "store outside the frame or below the red zone")
   | none =>
     .ok { ss with
@@ -277,5 +284,9 @@ def symMem (fr : Frame) (ss : SymState) (next : BitVec 64) (i : X64.MemInstr) :
     if X64.isWide wd then (symWriteOpd fr ss next wd dst (ss.xmm src).1).map (·.go next)
     else .error (.code ss.pc "instr" "narrow xmm move")
   | .xmovLow dst src => .ok ((ss.setX dst ((ss.xmm src).1, .const 0#64)).go next)
+  | .fsLoad dst disp =>
+    match symLoad fr ss .q false (offE (.var A64Leaf.threadVar) disp) with
+    | .error e => .error e
+    | .ok (v, s1) => .ok ((s1.setReg dst v).go next)
 
 end X64Leaf

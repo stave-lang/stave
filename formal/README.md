@@ -913,12 +913,21 @@ The checker `checkLeaf` runs both sides symbolically, block by block, with the I
 so a wrong hint can make the checker refuse and never makes it accept wrong code. The trap environment `TrapEnv` is trusted: the
 address of the trap handler, and the table that gives the kind and place of a trap instruction.
 
+`checkLeaf` first adds to each block the values that live into it as parameters (`closeFn` in `Leaf/Live.lean`), and the theorems speak about the function
+as it was. A block may carry conditions on its parameters, which every jump to it has to imply. It may also take a register as a constant,
+which has to be in the register on every path to it. A jump may lead through blocks that have no machine code of
+their own, also through a compare with a `cbr`, and to a `panic` block. Two blocks that both have a cut may not start at one address.
+`a64leaf` runs `checkBoth`. It refuses a map that leaves out a block other than the first, or gives two blocks with code the same address. Then it checks twice: first with the blocks of the map, then with the blocks without code left out. By `both_ok` an accepted function is one that
+`checkLeaf` accepts for the same code and the same frame.
+
 ### What is proved
 
 The theorems of the first five rows share these premises: `checkLeaf` accepted, the layout has the frame mode of the hint, and `EntryRel`
 holds for the machine state at the call. The rows name what they need besides. `EntryRel` says that the code is in memory, `pc` and `sp` are where the layout
-puts them, the arguments are in their registers extended to 64 bits, the stack frame is mapped, the memory of the IR and of
-the machine agree, and code, frame and IR memory lie apart. Loops, traps and frames with spills are included. Only the axioms `propext`,
+puts them, the arguments are in their registers extended to 64 bits, `tpidr_el0` is the address that the IR memory names as the block of the thread
+(`Ir.Mem.thread`), the stack frame is mapped, the memory of the IR and of
+the machine agree, and code, frame and IR memory lie apart. Loops, traps, frames with spills and frames that save registers of `x19` to `x28` are
+included: at a block that is not the first, each saved register has to be in the slot the map names. Only the axioms `propext`,
 `Classical.choice` and `Quot.sound` are used; `Axioms.lean` checks it.
 
 | Theorem | Says |
@@ -940,12 +949,14 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
 
 ### What is not proved
 
-- Only what the checker accepts: leaf functions with at most eight integer, `bool`, `char` or thin pointer parameters. Calls, floats, SIMD,
-  slices, structs and enums as parameters or results, atomics and threads are refused. Weak memory is not modelled.
-- The checker refuses much correct code. In a release build of the compiler for `aarch64-linux`, counted when this section was written, it
-  accepted 1579 of 17045 functions. 1426 of them are instances of six tiny helpers of `std`, such as `mem.type_size` and `Vec.len`. Each of the 1579 has
-  one block, and 4 have a trap. Only 34 of the 1579 can still be reached in that program, which has 9933 reachable functions: the calls of most others
-  were inlined, and their code stays in the image. The loops it accepts are the ones in `Witness`, `Forever.Spin` and `planted.py`.
+- Only what the checker accepts: leaf functions whose parameters are integers, `bool`, `char`, pointers, slices or strings in at most eight registers. The
+  result may also be a struct or a tuple of these. A second pass takes structs, tuples and enums of up to 512 bytes, see `Leaf/Lower.lean`. A function that makes its stack slots at its head is accepted. So is one with calls when its values are scalars and it has no slot. Floats, SIMD
+  other than copies, and atomics are refused. So are frames over 4,096 bytes, unless the prologue goes down one page at a
+  time and writes to each page, without a loop. Weak memory is not modelled.
+- The checker refuses much correct code. In a release build of the compiler for `aarch64-linux` it accepts only a small part of the functions, most of them short;
+  `scripts/a64leaf/corpus.py compiler` counts them.
+  Among them is code in which the compiler left out a check because an earlier branch already excludes the trap, such as `n - 1` on a `u8` after `n == 0`
+  (`call_known` in `scripts/call/call_suite.stv`). `x64leaf` refuses it too.
 - The ARM model itself is trusted. So are the semantics of the IR, the way from Stave source to the first IR text, the ELF file and the loader.
 - The trap environment is trusted. For `udf` the kind and the place come from the trap table alone, for `brk` the place does. For a call
   of the trap handler the statement ends at the handler's first instruction, and what the handler does is not covered.
@@ -977,11 +988,20 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
   (`IrEndsInit`).
 - `A64Leaf/Sym.lean`: symbolic expressions, flags, conditions, normalization, entailment, and
   unsatisfiability with soundness proofs.
-- `A64Leaf/Check.lean`: executable block-by-block symbolic checker `checkLeaf`.
+- `A64Leaf/Check.lean`: the symbolic run of the IR and of the machine code, the cuts from the map, and the matching of one pair of paths.
+- `A64Leaf/{Pair,Block,Leaf}.lean`: `checkPair`, `follow`, `checkBlock`, and the checker `checkLeaf`.
+- `A64Leaf/Lane.lean`, `X64Leaf/Lane.lean`: places in `checkLeaf` and `checkLeafX64` where a check for aggregates, system calls, stack slots or calls can be
+  put in. All four refuse; the checks for these run beside `checkLeaf` and not in it. One that accepts needs its case in `accepted_closed` or `accepted_parts`.
+- `A64Leaf/Facts.lean`: guesses the conditions at the start of a block. `X64Leaf` uses it too.
+- `A64Leaf/Held.lean`: guesses the registers that hold a constant at the start of a block.
 - `A64Leaf/{A64Sound,SymA64*}.lean`: soundness of the symbolic machine run.
+- `A64Leaf/Quad.lean`: a load of one or two `q` registers and the store of the same registers right after it, as one step that copies 16 or 32 bytes.
+  Any other use of a `q` register is refused, and nothing is known about the registers afterwards. `A64Leaf/QuadRun.lean` runs it on two copies made by the
+  compiler, on two loops with post-index written like its long copy, and on planted faults. `scripts/a64run/quad_cpu.sh` compares the loads and stores of the model (`A64/Quad.lean`) with the CPU of an AArch64 machine.
 - `A64Leaf/{IrSound,SymIr*}.lean`: soundness of the symbolic IR run.
 - `A64Leaf/{PrologueSound,Sound,FrameSound}.lean`: code fetch, trap stubs, prologues, frames, and matching of block ends.
-- `A64Leaf/{BlockSound,WholeDefs,WholeSound}.lean`: one block, then the whole function (`checkLeaf_blocks`, `checkLeaf_sound`).
+- `A64Leaf/{BlockSound,PairSound,PathSound,CloseSound,EntrySound,WholeDefs,WholeSound}.lean`: one block, then the whole function
+  (`checkClosed_blocks`, `checkLeaf_sound`).
 - `A64Leaf/{Forever,Footprint,EntryExists,Source}.lean`: the other theorems of the table. `Source.lean` needs `IrGate`, so
   `A64Leaf.lean` does not import it; `lake build A64Leaf` builds it all the same.
 - `A64Leaf/{Witness,WitnessMem,Planted}.lean`: concrete code, accepted and refused.
@@ -989,12 +1009,15 @@ example in the kernel goes through `source_sound` itself. `Planted` proves in th
   the map count as applied, the trap handler is at `ADDR`, and a frameless function is checked from its first instruction. A map
   with a function that the IR does not have or calls otherwise is an error. A function the map does not name is not checked, and one
   whose range or address in the map does not fit the file is refused.
+  `--names FILE` checks the functions named in the file only, `x64leaf` takes it too.
 - `scripts/a64leaf/leaf_suite.stv`: 39 leaf functions for exercising the checker, and a `main` that keeps them in the image.
 - `scripts/a64leaf/planted.py`: planted faults in code, IR and map that `a64leaf` must refuse, and the unchanged functions it must accept.
 - `scripts/a64leaf/corpus.py`: builds a program with `--release` for `aarch64-linux`, runs `a64leaf --records --linked`
   on the optimized IR, the code and the map, and counts the functions accepted and refused, with the first reason of the
   checker and every known obstacle of each function.
-- `scripts/a64leaf/accepted.txt`: functions of the leaf suite that must stay accepted (`corpus.py --require`, which builds with `--all-fns`; job `formal`).
+- `scripts/a64leaf/accepted.txt`: functions that must stay accepted (`corpus.py --require`; job `formal`). The names above the first `source` line are functions of the
+  leaf suite, which is built with `--all-fns`. The names below a line `source PATH` are functions of that program: the slot suite and the two suites with calls.
+  With `by=leaf` or `by=calls` behind a name the function must be accepted in that way, so that it keeps its contract. The list of `x64leaf` has the same form.
 
 ## `X64Leaf`
 
@@ -1004,7 +1027,7 @@ built like `A64Leaf` and uses its symbolic expressions, its symbolic run of the 
 hints: the theorems hold for every hint.
 
 `checkLeafX64` first adds to each block the values that live into it as parameters (`closeFn`). The theorems speak about the
-function as it was; that the step changes no run is proved in `Close.lean`.
+function as it was; that the step changes no run is proved in `Leaf/Live.lean`.
 
 A block may carry conditions on its parameters (`CutSpec.facts`), such as `4096 <= x` after a branch on it. With them the checker sees that an
 overflow check which the compiler left out can not fail. `A64Leaf/Facts.lean` guesses the conditions, and nothing is trusted in the guess: each jump to
@@ -1024,6 +1047,7 @@ holds for the machine state at the call. The rows name what they need besides. `
 - the arguments are in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`, each extended to 64 bits, by its sign when the type is signed;
 - the frame, from `24 + locals` bytes below `rsp` to 8 above it, is mapped;
 - the IR memory is well formed (`Ir.Mem.Ok`), and the memory of the machine agrees with it;
+- the base of `fs` is the address that the IR memory names as the block of the thread (`Ir.Mem.thread`); its first word holds what the IR reads there;
 - code, frame, IR memory and the guard span of the layout lie apart (text in the IR memory may be the code itself), and none of the spans wraps around. The
   guard span may be empty.
 
@@ -1044,25 +1068,24 @@ Only the axioms `propext`, `Classical.choice` and `Quot.sound` are used; `Axioms
 `SumBytes` applies `checkLeafX64_sound` to 65 bytes the compiler made: a loop that adds up the bytes of a buffer, with two saved registers. The kernel
 runs the checker on it, `SumBytes.returns` gives the result 6 for the bytes 1, 2, 3, and two changed bytes (a signed for an unsigned
 compare, a register restored from the wrong slot) are refused.
-`Ends.Spin` applies `leaf_forever` to an endless loop, and `Ends.Overflow` applies `checkLeafX64_trap_footprint` to an addition that traps through the
+`Thread` applies it to code that returns the address of the thread's block, and has a function with a probed page beside one that leaps over it, which is
+refused. `Ends.Spin` applies `leaf_forever` to an endless loop, and `Ends.Overflow` applies `checkLeafX64_trap_footprint` to an addition that traps through the
 handler. `Source.Pick` has a function of four IR blocks and machine code for a one-block form of it. The one-block form and the certificate for the
 step between them are written by hand, so `Pick` uses `Sim.matched`, on which `source_sound` rests. The machine code of the three is written by hand too, each
 beside a changed byte that is refused. No example in the kernel goes through the other theorems of the table.
 
 ### What is not proved
 
-- Only what the checker accepts: leaf functions for `x86_64-linux` with at most six integer, `bool`, `char` or thin pointer parameters.
-  Calls, floats, vector arithmetic, slices, structs and enums as parameters or results, arguments on the stack, stack slots of the IR, frames
-  over 4080 bytes, atomics and threads are refused. So are IR operations that are common in Stave: `i32 / i32`, division by a constant that is
-  no power of two or is negative, saturating arithmetic on `i64`, saturating casts, `mulWide`, narrow `not`, `rotl`, `clz`, `ctz`, `popcount`,
+- Only what the checker accepts: leaf functions for `x86_64-linux` whose parameters are integers, `bool`, `char`, pointers, slices or strings in at most six
+  registers. The result may also be a struct or a tuple of these. A second pass takes structs, tuples and enums of up to 512 bytes, see `Leaf/Lower.lean`. A function that makes its stack
+  slots at its head is accepted. So is one with calls or with scalar arguments on the stack, when its values are scalars and it has no slot. Floats, vector arithmetic and atomics are refused. So are frames of 4,096 bytes and more, unless the prologue goes down one page at a time and writes to each page, without a loop.
+  The thread's block is read as `fs:0`; the form with `fs:-8`, in programs that link C code, is refused. So are IR operations that are common in Stave: division by a negative constant, `mulWide` unless the next operation takes one half of it, narrow `not`, `rotl`,
   and `switch` on `bool`. Weak memory is not modelled.
-- The checker refuses much correct code. In a release build of the compiler for `x86_64-linux`, counted when this section was written, it
-  accepted 2141 of 17202 functions; 5841 of the 17202 have no call. 1511 of the 2141 are instances of six tiny helpers of `std`, such as
-  `mem.type_align` and `Vec.len`. 1684 have one block, 17 have a trap, none has a loop. Only 74 of the 2141 can still be reached in that program,
-  which has 9976 reachable functions. Loops that it accepts are, for example, in `SumBytes`, `Ends.Spin`, `planted.py` and `main.sum_to_u64` of the
+- The checker refuses much correct code. In a release build of the compiler for `x86_64-linux` it accepts only a small part of the functions, most of them short;
+  `scripts/x64leaf/corpus.py compiler` counts them. Loops that it accepts are, for example, in `SumBytes`, `Ends.Spin`, `planted.py` and `main.sum_to_u64` of the
   leaf suite.
 - The x86-64 model itself is trusted, as are the semantics of the IR, the way from Stave source to the first IR text, the ELF file and the loader.
-  The model has no segments, no check for non-canonical addresses, and checks alignment only for `movdqa`, `movaps` and `pxor` with an operand in
+  The model knows a segment only as the base of `fs`, for the load of eight bytes at `fs` plus a constant. It has no check for non-canonical addresses, and checks alignment only for `movdqa`, `movaps` and `pxor` with an operand in
   memory. A mapped byte can be read and written: a write to a read-only page is outside. `tzcnt`, `lzcnt` and the BMI instructions are taken as present.
 - The trap environment is trusted. For a lone `ud2` the kind and the place come from the trap table alone. For a call of the trap handler the
   statement ends at the handler's first instruction, and what the handler does is not covered. The checker does not look at the `ud2` that the compiler puts
@@ -1084,7 +1107,8 @@ beside a changed byte that is refused. No example in the kernel goes through the
 
 - `X64` against a CPU: `scripts/x64/run.sh` runs single instructions on the host and compares registers, flags, memory and faults with `X64.step`. Generated
   cases of all families and every distinct instruction of a built compiler that `X64` knows gave no difference, on one Intel CPU. What the manual leaves undefined
-  is not compared, and the model must not give a value for it. Nor is a case compared for which the model answers `unmodeled`. `scripts/x64/check.sh`
+  is not compared, and the model must not give a value for it: `bsf` and `bsr` of 0 write the next value of `State.junk`, a stream that every theorem
+  leaves open, and `x64test` answers `unmodeled` when the result depends on it. Nor is a case compared for which the model answers `unmodeled`. `scripts/x64/check.sh`
   repeats 1312 recorded cases without that CPU: 896 are compared and 416 are `unmodeled`, nearly all of them odd encodings made on purpose. For a large
   binary `run.sh` takes only every n-th distinct instruction, unless `X64_ELF_CASES` is at least their number.
 - `X64.decode` against `objdump`: `scripts/x64/decode_objdump.sh` compares length, operands and constants for every distinct instruction of a program and
@@ -1096,18 +1120,19 @@ beside a changed byte that is refused. No example in the kernel goes through the
 ### Files
 
 - `X64Leaf/Spec.lean`, `X64Leaf/Rel.lean`: frame, trap stubs, stopped execution relations, and the relations between IR state and machine state.
+- `X64Leaf/Prologue.lean`: `Frame.entered`, the prologue takes the locals that the map names.
 - `X64Leaf/Sym/`: the symbolic machine. `X64Leaf/{Pair,Cut}.lean`: the matching of path pairs, and the cuts from the map.
-- `X64Leaf/Close.lean`: `closeFn` and its proof. `X64Leaf/Check.lean`: `checkLeafX64`.
+- `X64Leaf/Close.lean`: `closeFn` of `Leaf/Live.lean` with the refusals of this checker. `X64Leaf/Check.lean`: `checkLeafX64`.
 - `X64Leaf/Sim/Goal.lean`: one statement per part of the proof; the other files in `X64Leaf/Sim/` prove them, `Top.lean` and `Source.lean` put them together.
 - `X64Leaf/{Sound,Footprint,EveryRun,Source}.lean`: the theorems of the table. `Source.lean` needs `IrGate`, so `X64Leaf.lean` does not import it.
   `accept_goal` in `Sound.lean` lists common instructions that the checker accepts.
-- `X64Leaf/{Witness,SumBytes,Ends,Pick}.lean`, `X64Leaf/Sim/SumRun.lean`: concrete code. `Pick.lean` needs `IrGate` too.
+- `X64Leaf/{Witness,SumBytes,Ends,Thread,Pick}.lean`, `X64Leaf/Sim/SumRun.lean`: concrete code. `Pick.lean` needs `IrGate` too.
 - `X64LeafMain.lean`: CLI executable `lake exe x64leaf`, with the options of `a64leaf`. Without `--linked` a function with relocations in the map is
   refused. A map with a function that the IR does not have or calls otherwise is an error.
 - `scripts/x64leaf/planted.py`: planted faults that `x64leaf` must refuse, and the unchanged functions it must accept; with `--built DIR` also faults in
   the accepted functions of a program that `corpus.py --out DIR` built.
 - `scripts/x64leaf/corpus.py`: as `scripts/a64leaf/corpus.py`, for `x86_64-linux`. `accepted.txt` names functions of the leaf suite of
-  `A64Leaf` that must stay accepted (`corpus.py --require`, which builds with `--all-fns`; job `formal`).
+  `A64Leaf`, of the slot suite and of `scripts/call/call_suite.stv` that must stay accepted (`corpus.py --require`; job `formal`).
 - `scripts/arith/`: `arith_suite.stv`, small functions for every width and operation of integer arithmetic, and `planted.py`, which changes the machine
   code of the accepted ones and prints how many changes it leaves out because they keep the meaning. In no CI job.
 - `X64TestMain.lean`, `scripts/x64/`: the comparison of `X64` with a CPU and with `objdump`.
@@ -1115,19 +1140,151 @@ beside a changed byte that is refused. No example in the kernel goes through the
 ## `Leaf`
 
 `Leaf/Arith*.lean` is the IR step for arithmetic that traps, narrow integers, saturating operations and counts of zero bits. `a64leaf` and `x64leaf` both use it.
+`Leaf/Live.lean` has `closeFn`, which adds to each block the values that live into it as parameters, and the proof that no run changes. Both use it too.
 
-The other files are about calls. No checker accepts a function with a call yet; they say what such a checker has to prove.
+`Leaf/Agg.lean` has `splitFn`: a function with slices, strings, structs, tuples and small arrays becomes one whose values fit into one register each, and a load of
+`bool` becomes a load of the byte and a compare with zero. `a64leaf` and `x64leaf` check the split function (`checkAgg` in `A64Leaf/Agg.lean` and `X64Leaf/Agg.lean`)
+once for each word of the result, after the check of the whole function has refused. A result that does not fit into two registers is checked by `checkOut`:
+`splitOut` gives the function one more argument, the address of the result, and it stores each scalar of the result there before it returns.
+The split function is tried with the cuts of the map and with cuts at loop heads alone. Above 256 paths between two loop heads (`pathLimit`) only the first is tried.
+
+- `Leaf/Agg{Value,Step,Inst,Sound,Run}.lean`: the split function ends and runs forever as the whole one does (`split_ends`, `split_forever`).
+- `Leaf/AggHeld.lean`: the words of the arguments and of the result in the registers.
+- `Leaf/AggWords.lean`: the words of a struct, a tuple and an enum in memory order (`words_make`, `words_get`, `words_set`, `words_enum`), and `loadBool`.
+- `Leaf/AggLeaves.lean`, `Leaf/AggStore.lean`: the bytes of a value are the bytes of its scalars (`leaf_cells`), and the stores put them into memory.
+- `Leaf/AggGrow.lean`, `Leaf/AggRoom.lean`: a run goes the same way in a memory with more live regions, and leaves the added bytes as they are.
+- `{A64Leaf,X64Leaf}/AggSound.lean`: `checkAgg_sound` and `checkAgg_forever`. `AggEntry` says where the arguments are, by the list `abiOf`.
+- `{A64Leaf,X64Leaf}/AggOut.lean`: `checkOut_sound` and `checkOut_forever`. `OutEntry` adds the place for the result (`Space`): mapped, and apart from the frame,
+  the code and all live regions.
+- `{A64Leaf,X64Leaf}/AggFoot.lean`: all other bytes stay as they are, at a return and at a trap.
+- `{A64Leaf,X64Leaf}/AggWays.lean`: a run of the IR ends, or runs forever, or comes to a load of a byte that was never written; in the first two cases the machine does the same
+  (`checkAgg_run`, `checkOut_run`).
+
+An argument has to be a scalar, a slice or a string, and a stored result a tree of structs and tuples of them. The rest goes to a second pass, after all of the above
+has refused.
+
+`Leaf/Lower.lean` has `lowerFn`: each value that does not fit into one scalar becomes the 64-bit words of its bytes in memory order. A field, a tag and a payload are taken
+out of a word by shifts and put into it by shifts and `or`, and a load or store of a whole value becomes one load or store for each word. Bytes between the fields have no value in the IR,
+and nothing is said about them. `a64leaf` and `x64leaf` check the function made in this way (`checkLow` in `{A64Leaf,X64Leaf}/Low.lean`) once for each word of the result, or once with the address of
+the result as one more argument. `lowerRef` is for AArch64, where a struct or an enum is passed by its address: the words of such a parameter are loaded at the start of the
+function (`checkRef` in `A64Leaf/LowRef.lean`).
+
+- `Leaf/Lower{Calc,Words,Field,Mem,Inst}.lean`: the instructions that a value or an operation becomes give the words of the result. `Leaf/Lower{Step,Run,Made}.lean`: the function made
+  ends and runs forever as the whole one does (`sim_ends`, `sim_forever`). `Leaf/LowerRef.lean`: the same with parameters that are loaded.
+- `Leaf/LowerKeep.lean`: a run goes the same way in a memory with more live regions, for the operations of this pass. `Leaf/LowerWay.lean`: guesses the cuts at loop heads,
+  for AArch64, when no more than 128 paths lie between two of them (`roundLimit`).
+- `{A64Leaf,X64Leaf}/LowSound.lean`: `lowWords_sound`, `lowWords_forever`, `lowOut_sound` and `lowOut_forever`, with the entries `AggEntry` and `OutEntry` of the first pass.
+- `A64Leaf/Area.lean`, `A64Leaf/LowRefSound.lean`: the same four for parameters passed by address. `RefEntry` says that the bytes of each such parameter are mapped, apart from the frame, the code, all
+  live regions and each other, and hold the value. A caller that passes one address twice, or the address of a live region, is not covered. What these bytes are at the end is not said.
+- `A64Leaf/Parts.lean`: a load from the own frame put together from the bytes of several stores.
+
+A trap without a place, a type with a `bool` in it that is loaded from memory, an array, and an operation on two registers such as `mulWide` are refused. The footprint is not proved for this pass.
+
+The other files are about calls.
 
 - `Leaf/Close.lean`: the contract `Contract`, the statement `Meets` for one function, and `close`: when each function of a set keeps its contract under the
   assumption that its callees keep theirs with less free stack, all of them keep it. Recursion and runs that never end are covered.
 - `Leaf/CloseOutside.lean`: the same next to a kernel, and above functions that are taken as given. Nothing is proved about a given function.
 - `Leaf/{Stack,Value}.lean`: the stack with its guard area, and values that lie in several registers or stack words.
-- `Leaf/{CallX64,CallStep,CallTurn}.lean`, `Leaf/CallA64.lean`: the contract and one call step for x86-64 and for AArch64. The callee returns in registers.
-- `Leaf/{PartX64,CallLeaf}.lean`: x86-64 leaf functions that `checkLeafX64` accepts keep the contract. There is no such theorem for AArch64.
+- `Leaf/{CallX64,CallStep,CallTurn}.lean`, `Leaf/CallA64.lean`: the contract and one call step for x86-64 and for AArch64, for a callee that returns in registers.
+  `Block` says that the register of the thread, `fs` on x86-64 and `tpidr_el0` on AArch64, is the block of the thread in the IR memory; it holds at the call,
+  and a callee gives both back unchanged.
+- `Leaf/Probed.lean`: `Probed` says that with too little room for a function's own stack the machine stops in the guard, or that all that is missing lies in
+  the guard. `accepted_probed` in `Leaf/CallLeaf.lean` proves it for every function `checkLeafX64` accepts, for a guard of 4,120 bytes or more.
+- `Leaf/Reserve.lean`: `Probed` for any function from the instructions of its prologue: pages one by one or in a loop, and the probe of the reserve, which
+  goes down in strides. `Prologue` has the bytes of two prologues of the compiler.
+- `Leaf/Heeds.lean`: `Heeds` says that a kernel answers only where `X64.step` does not know the instruction and it is `syscall` or begins with a `lock` prefix, and
+  that the question is a system call, a locked add or a locked compare and names what the registers hold there: the number and the arguments of a system call, the address and
+  the operands of the other two. With it the closed contract next to that kernel is deterministic (`Heeds.sole`), and no run of the machine leaves another kind of
+  question (`Heeds.trace`). An atomic load or exchange of the IR is such a question, and its code on x86-64 is a plain `mov` or `xchg`, which `X64.step` runs without asking.
+  So the machine has no run for an IR run that comes to one.
+- `Leaf/ProbedA64.lean`: on AArch64, a prologue that goes down one page at a time and writes to each, one by one or in a loop, reaches its frame or stops
+  in the guard, and what is missing of the frame lies in the guard (`frame_probed`). `accepted_probed` says it for every function `checkLeaf` accepts, for a
+  guard of 8,256 bytes or more. `Prologue` has the bytes of two prologues of the compiler.
+- `Leaf/HeedsA64.lean`: `Heeds` says that a kernel answers only where `A64.step` stops at `svc` or at an atomic access, and that the question names what the
+  registers hold there. The questions are system calls and atomic loads, exchanges, adds and compares (`Heeds.trace`). With it the closed contract next to that kernel is
+  deterministic (`Heeds.sole`). An exchange, an add and a compare are loops of `ldaxr` and `stlxr` in the code and one question in the IR. The kernel has to answer the
+  whole loop at the `ldaxr` and go on behind it; one that answers at the `stlxr` too does not meet `Heeds`.
+- `Leaf/{PartX64,CallLeaf}.lean`: x86-64 leaf functions that `checkLeafX64` accepts keep the contract. `Leaf/{PartA64,CallLeafA64}.lean` say
+  the same for `checkLeaf` on AArch64, for a guard of 8,256 bytes or more, and `Leaf/ReserveA64.lean` for a function with the probe of the reserve.
+- `Leaf/CallCheckA64.lean`: `checkCallsA64` for AArch64 functions with calls (`a64leaf --calls`). The function is cut at its calls, each part is checked as a function
+  without calls, and `siteCheck` looks at each `bl`: the callee, the places of the arguments, the return address, and which values may live over the call. It
+  answers with the callees, the bytes of stack down to the entry of a callee (`size`) and the bytes of its own frame (`own`), all from the frame that it checked.
+  Arguments and results are scalars. A call may pass arguments after the eighth on the stack, but then the callee has to begin with its frame record. A function that
+  takes such arguments, and a function with a slot, is refused.
+- `Leaf/{CallSetA,CallSetAMove}.lean`: `bl` writes nothing to the stack, so a call may come back while a part of the frame lies in the guard. `FnWay` is `FnSim` with the
+  run of the callee in the hands of the caller, and `fn_goal_way` closes over it.
+- `Leaf/{CallKeptA64,CallSegA64,CallFirstA64,CallSimA64,CallCloseA64}.lean`: `calls_goal`, a function that `checkCallsA64` accepts keeps the contract when its callees do,
+  and `set_meets`, the same for a set of such functions above functions that are taken as given.
+- `Leaf/CallAggA64.lean`: `all_meets`, a function that `checkAll` accepts as a whole keeps the contract. When it is not a function on scalars, the module has to pass
+  `Ir.Wf.check` and the function has to read and write whole scalars (`wholeFn`).
+- `Leaf/CallOutA64.lean`: `turn_out`, a call whose result goes to memory that the caller names. No checker answers for such a call yet.
+- `Leaf/CloseDuoA64.lean`: two AArch64 functions, one that calls itself with a saved register in use and one that calls it twice with slots that live over the calls.
+  The kernel runs `checkCallsA64` on their bytes, `duo_meets` closes the set, and `begin_enter` gives a start state from which this says something.
 - `Leaf/CloseDuo*.lean`: two x86-64 functions that call each other, written by hand, and the theorem that they return the right number.
+- `Leaf/{Slot,SlotCopy,SlotWord,SlotX64,SlotA64}.lean`: a caller with stack slots of its own. `SlotFrame` says that they lie in its frame, apart from the saved words; a call
+  keeps them, also when it got the address of one, a write or a copy of bytes changes only the bytes it names, and at the return they are closed.
+- `Leaf/{SlotOnce,SlotOnceRun,SlotBump,SlotBumpRun,SlotStart}.lean`: `slot_once` and `bump` of `scripts/slot/slot_suite.stv` as the compiler made them for
+  x86-64. The first keeps a number in a slot and gives the address of the slot to the second, which writes through it and calls itself. Both keep their contracts, and
+  there is a start state from which this says something. `Leaf/{StepA64,SlotOnceA64,SlotBumpA64,SlotStartA64}.lean` prove the same for the AArch64 code of the two.
+- `Leaf/Blockers.lean`: the operations and types that no checker takes, for the lists of `corpus.py`. Nothing is proved about it.
+- For an accepted function both programs print `ok NAME calls=A,B size=N own=N by=WAY`: the callees or `-`, the bytes of stack down to the entry of a callee, the bytes of
+  the own frame, and the check that accepted. For `by=calls` there is `set_meets`. Its premises that the program does not test: address and size of a callee, which it takes
+  from the map, and on x86-64 no more than a page of stack arguments. For `by=leaf` there is `all_meets`; a function with structs or slices has to meet its
+  premises `Ir.Wf.check` and `wholeFn`, which the program does not test. `closeset` tests all of these. For `by=words`, the second pass and slots, the theorems say that the machine code does what the IR does,
+  but not that the function keeps the contract of a callee.
+- `Leaf/{SlotFn,SlotSeat}.lean`, `{A64Leaf,X64Leaf}/{SlotCheck,SlotSound}.lean`: leaf functions with slots of their own, in both checkers. `slotFn` makes a parameter of each
+  slot at the head of the first block, and the checker gives that parameter the address of the slot in the frame. The bytes of the slots are holes of the frame: what the
+  function does there is compared as memory of the program, and nothing that the compiler keeps in the frame may lie there. `checkSlots_sound` says that the machine code
+  does what the IR does with the slots at these addresses, and that they are closed at the return. A slot that is made after another operation, a jump to the first
+  block, a result through a hidden pointer, and an operation that asks the outside, a table or the stack are refused.
+- `scripts/slot/planted.py`: planted faults in slots, frames and `q` copies, for the functions of `slot_suite.stv` that a checker accepts. It fails when there is none, and it
+  decides from the machine code which changes keep the meaning and prints how many it leaves out. In no CI job.
+- `Leaf/{CallSetRun,CallSetSplit,CallSetAgg}.lean`: a function is cut at its calls into functions without calls, and what the runs of those say about the whole.
+  `CallSetAgg` follows a run on an IR memory with undefined bytes and says that a returned value has its type. They do not name a machine.
+- `Leaf/CallCheckX64.lean`: `checkCallsX64` for x86-64 functions with calls. Arguments and results are scalars, arguments after the sixth lie on the stack. It answers
+  with the callees, the bytes of stack down to the entry of a callee (`size`) and the bytes of its own frame (`own`). A function with a slot is refused.
+- `Leaf/{CallKeptX64,CallSegX64,CallPassX64,CallSimX64,CallAbiX64}.lean`: `calls_goal`, a function that `checkCallsX64` accepts keeps the contract when its callees do,
+  and `set_meets`, the same for a set of such functions above functions that are taken as given.
+- `Leaf/CallSlotX64.lean`: `KeptSlots`, what such a function keeps for its caller while slots of its own are live, and `turn_kept`, a call from there. No checker
+  answers for a function with a slot yet.
+- `Leaf/CallAggX64.lean`: `all_meets`, a function that `checkAll` accepts as a whole keeps the contract. When it is not a function on scalars, the module has to pass
+  `Ir.Wf.check` and the function has to read and write whole scalars (`wholeFn`).
+- `Leaf/CallOutX64.lean`: `turn_out`, a call whose result goes to memory that the caller names.
+- `Leaf/{CloseSet,CloseSteady,CloseLoud,CloseSetX64,CloseSetA64}.lean`: `set_sound`, for each machine. From all functions that a checker accepts with a contract, `closed` takes
+  the largest set whose callees lie in the set or in a list of given functions. When the given functions that the set reaches keep the contract, all functions of the set
+  do. `size` and `own` in the contract are the numbers of the checker. On x86-64 both programs compare the frame of the map with the prologue (`X64Leaf/Prologue.lean`) and refuse
+  a function whose map names more locals than it takes; no theorem depends on that. `size` and `own` of a given function that the checker refuses are read from the map; they are part of what is assumed.
+  `set_alone` is the case with no given function, and assumes nothing about code.
+- The list of given functions is `Leaf.CloseSet.runtime`: `runtime.alloc.{alloc,free,try_alloc,try_realloc}`, `runtime.cpu.features`,
+  `runtime.os.{chdir,dup3,execve,exit_group,openat,read,write}`, `runtime.panic.{trap,trap_err,trap_msg}` and `runtime.thread.cpu_count`. Nothing is proved about them. A given function is assumed right only where `Z` is not reached: `Z` names the states in which a premise of a given
+  function does not hold (`Unfit`), and `set_sound` speaks of runs that never come to such a state. `runtime.panic.trap*` need one: the words of the
+  thread block that name an alternate stack have to be readable, and a stack that they name has to be mapped and apart from the memory of the program. With `Z` empty the assumption about them is false and the theorem says nothing about their
+  callers. That this premise is enough for them is not proved.
+- On x86-64 `Z` also has to hold every state at the `mov` or `xchg` of an atomic load or exchange, for all four given functions that the set reaches. The allocator comes to one
+  when it gives back a shared lock or waits for one and when it reads the page size, `runtime.panic.trap` when the write of its message would block. With a smaller `Z` the assumption
+  about such a function is false as soon as one of its runs comes to such a place, and with this `Z` `set_sound` says nothing about these runs. Every function of the compiler that is closed only
+  above the list stands above such a function. `closeset` looks for the places along the direct calls of each given
+  function and prints them. On AArch64 it finds none, because an `ldar` or a loop from `ldaxr` is a place where a kernel may answer.
+- On AArch64 a given function has to begin with its frame record or must have no `ret` in its IR. Another one could ask the outside while a part of the frame of its caller
+  lies in the guard.
+- In a release build of the compiler most of the closed set needs nothing given, on both machines. Of the list the closed set reaches `runtime.panic.trap` and `runtime.alloc.{free,try_alloc,try_realloc}`, on both machines. No function of the set calls one of the other twelve.
+  No CI job counts again. CI checks that the functions of `accepted.txt` are still accepted in the way that the list names.
+- `Leaf/CloseStart.lean`: `start_enter` gives a start state for a function without parameters in any program: the code, a stack of zeros, the memory of the IR, and a return
+  address outside the code. `start_runs` is `set_sound` from there.
+- `Leaf/CloseSetDuo.lean`: the two functions of `CloseDuoA64` as a `Linked` program. The closed set is both with nothing given, and `duo_meets` follows from `set_alone`. The
+  caller alone is accepted and stays outside the set, and it is in the set when its callee is given.
+- `CloseSetMain.lean`: `lake exe closeset x64|a64`, with the inputs of `x64leaf`. It counts the functions that are accepted alone, closed with nothing given, and closed above
+  the list, names each given function that the set reaches, and says for each `--ask NAME` how many functions that name would add; without `--ask`, for each
+  function of `std.slice` and each function that sets the thread block that an accepted function calls and no checker takes. `scripts/call/closed.py` prepares the inputs
+  and takes the names from `records.tsv`. In a linked image every trap calls the handler, so the trap table there is the handler alone and has no entries. The reading of the files is not proved. `scripts/call/closed_planted.py`: planted faults in the inputs of `closeset`; in no CI job.
+- `Leaf/{CallDuo,CallDuoRun,CallDuoStart}.lean`: `pair_low` and `pair_high` of `scripts/call/pair_suite.stv` as the compiler made them. They call each other, with a slot
+  that lives over the call, a saved register and an argument on the stack. Both keep their contracts, and there is a start state from which this says something.
+- `scripts/call/planted.py`: planted faults in calls, for the functions of `call_suite.stv` that `x64leaf` accepts. It fails when there is none. In no CI job. For AArch64 the
+  faults in calls are in `scripts/a64leaf/planted.py`.
 
 An overflow of the stack counts only when the machine faults in the guard area and the frames of the calls do not fit into the free stack. The sizes of the frames are
-given with the program, and the contract demands only that they are large enough. A checker for calls has to compare them with the code. An IR run may stop with
+given with the program, and the contract demands only that they are large enough. `checkCallsX64` computes them from the frame that it checked. An IR run may stop with
 `stackOverflow` at any call, so a trap of that kind without a site is no answer of the machine.
 
 ## `Wasm` and `WasmLeaf`
@@ -1386,7 +1543,7 @@ The results of the function are then equal bits, or both a quiet NaN (`Near64`).
   `pdd-unread` for a theorem that mentions `Gives` or `Spec` in a form it cannot judge. The exit status is 0 whatever the verdicts are: read them.
   - A verdict other than `ok` names the first fault found: an axiom outside the three, an assumption about a run, assumptions that contradict each other,
     a claim for some or for fixed arguments only, a result about which nothing is said.
-  - An assumption counts as one about a run if its definition reaches `Ir.step` or `A64.step`, however many definitions lie between.
+  - An assumption counts as one about a run if its definition reaches `Ir.step`, `A64.step` or `A64Run.step`, however many definitions lie between.
   - Definitions and structures of the audited package are unfolded before the search for a contradiction. The search is `contradiction`, `omega` and
     `simp_all`: it can miss one, so `ok` does not mean that the assumptions can be met.
   - Only an assumption of the form `x = constant` counts as fixing an argument.

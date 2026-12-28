@@ -24,6 +24,8 @@ def loadsInit (M : Ir.Module) (s : Ir.State) : Bool :=
           } M.tab fr.env (i.args.getD 0 (.int 0 none))).word
           let sz := (M.tab.types.lay (i.ty.getD 0)).size
           (List.range sz).all fun j => (s.mem.byte (addr + BitVec.ofNat 64 j)).isSome
+        else if i.op == .threadBlock && M.tab.selfThread then
+          (List.range (M.tab.types.lay (i.ty.getD 0)).size).all fun j => (s.mem.byte (s.mem.thread + BitVec.ofNat 64 j)).isSome
         else true
       | none => true
     | none => true
@@ -50,7 +52,13 @@ theorem loadsInit_sound {M : Ir.Module} {s : Ir.State} (h : loadsInit M s = true
           rw [ite_eq_left hop] at h
           intro addr sz j hj
           exact List.all_eq_true.mp h j (List.mem_range.mpr hj)
-        · trivial
+        · rename_i hop
+          rw [ite_eq_right hop] at h
+          split
+          · rename_i ht
+            rw [ite_eq_left ht] at h
+            exact fun j hj => List.all_eq_true.mp h j (List.mem_range.mpr hj)
+          · trivial
       · trivial
     · trivial
   · trivial
@@ -166,11 +174,11 @@ def traps : TrapEnv where
   siteAt := fun _ => none
 
 def layout : Layout where
-  codeSpan := ⟨0x1000#64, 72⟩
-  frameSpan := ⟨0x7fe0#64, 32⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 72, []⟩
+  frameSpan := ⟨0x7fe0#64, 32, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x8000#64
-  frameMode := .leafFrame 16
+  frameMode := .leafFrame 16 []
 
 def world : Ir.World where
   fnAddr := fun _ => 0#64
@@ -233,7 +241,7 @@ theorem mem_ok : mem.Ok where
 
 theorem layout_ok : layout.Ok code :=
   ⟨by rfl, by decide, by decide +kernel, by decide, by decide, by decide +kernel, by decide +kernel, by decide, by decide,
-    by decide, by decide, by decide, by decide, by decide, by decide⟩
+    by decide, by decide, by decide, by decide, by decide, by decide, rfl, by decide⟩
 
 theorem agree (d : BitVec 64) : MemAgree mem (start d) := by
   intro r hr
@@ -260,7 +268,7 @@ theorem entry (z : Int) (d : BitVec 64) (hz : (Ir.IT.mk false 64).fits z = true)
   · intro t ht
     simp only [Option.some.injEq] at ht
     subst ht; rfl
-  · intro r hr
+  · refine ⟨rfl, fun r hr => ?_⟩
     simp only [mem, List.mem_singleton] at hr
     subst hr
     exact ⟨by decide, by decide, fun _ => by decide⟩
@@ -273,7 +281,7 @@ theorem entry (z : Int) (d : BitVec 64) (hz : (Ir.IT.mk false 64).fits z = true)
     subst hr
     cases hk
   · have h : ∀ i : Nat, i < 32 → (machineMem (0x7fe0#64 + BitVec.ofNat 64 i)).isSome = true := by decide +kernel
-    exact fun i hi => Option.isSome_iff_exists.mp (h i hi)
+    exact ⟨fun i hi => Option.isSome_iff_exists.mp (h i hi), rfl⟩
   · intro k t v ht hv
     match k with
     | 0 =>

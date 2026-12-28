@@ -1,0 +1,144 @@
+import std.env;
+import std.io;
+
+struct Pair { pub a: u64, pub b: u64 }
+struct Quad { pub a: u64, pub b: u64, pub c: u64, pub d: u64 }
+struct Long { pub a: Quad, pub b: Quad, pub c: Quad, pub d: Quad, pub e: Quad }
+
+impl Copy for Pair {}
+impl Copy for Quad {}
+impl Copy for Long {}
+
+pub fn copy_16(d: &mut Pair, s: &Pair) {
+    *d = *s;
+}
+
+pub fn copy_32(d: &mut Quad, s: &Quad) {
+    *d = *s;
+}
+
+pub fn copy_16_twice(d: &mut Pair, e: &mut Pair, s: &Pair) {
+    *d = *s;
+    *e = *s;
+}
+
+pub fn copy_32_pick(d: &mut Quad, s: &Quad, k: u64) -> u64 {
+    *d = *s;
+    return d.a +% k;
+}
+
+pub fn copy_long(d: &mut Long, s: &Long) {
+    *d = *s;
+}
+
+pub fn slot_view(p: *const u8, n: usize, i: usize) -> u8 {
+    let parts: [usize; 2] = [p as usize, n];
+    let s = unsafe("the caller hands over n readable bytes at p") *(&parts as *const [usize; 2] as *const &[u8]);
+    return s[i];
+}
+
+pub fn slot_pick(i: usize, x: u64) -> u64 {
+    let a: [u64; 4] = [x, x +% 1, x +% 2, x +% 3];
+    return a[i & 3];
+}
+
+pub fn slot_put(i: usize, j: usize, x: u64) -> u64 {
+    let mut a: [u64; 4] = [0u64; 4];
+    a[i & 3] = x;
+    return a[j & 3];
+}
+
+pub fn slot_put_u8(i: usize, j: usize, x: u8) -> u8 {
+    let mut a: [u8; 8] = [7u8; 8];
+    a[i & 7] = x;
+    return a[j & 7];
+}
+
+pub fn slot_two(i: usize, j: usize, x: u64) -> u64 {
+    let mut a: [u64; 2] = [x, x +% 1];
+    let mut b: [u64; 2] = [x +% 2, x +% 3];
+    a[i & 1] = b[j & 1];
+    b[j & 1] = 5;
+    return a[j & 1] +% b[i & 1];
+}
+
+pub rec fn bump(p: &mut u64, n: u64) -> u64 {
+    if n == 0 {
+        return *p;
+    }
+    *p = *p +% n;
+    let r = bump(p, n - 1);
+    return r ^ n;
+}
+
+pub fn slot_once(x: u64) -> u64 {
+    let mut a: u64 = x;
+    let _ = bump(&mut a, x);
+    return a;
+}
+
+pub fn slot_down(x: u64, n: u64) -> u64 {
+    let mut a: u64 = x;
+    let r = bump(&mut a, n);
+    return r +% a;
+}
+
+pub fn slot_kept(x: u64, n: u64, p: &mut u64) -> u64 {
+    let mut a: [u64; 4] = [x, x +% 1, x +% 2, x +% 3];
+    a[(n & 3) as usize] = 9;
+    let r = bump(p, n);
+    return r +% a[(x & 3) as usize];
+}
+
+pub fn slot_down_twice(x: u64, n: u64) -> u64 {
+    let mut a: u64 = x;
+    let r = bump(&mut a, n);
+    let q = bump(&mut a, r & 7);
+    return q +% a;
+}
+
+fn main() -> i32 {
+    let mut acc: u64 = 0;
+    let n = env.count();
+    let mut p = Pair.{ a: 1, b: 2 };
+    let mut q = Pair.{ a: 3, b: 4 };
+    let s = Pair.{ a: n as u64, b: 9 };
+    let at_copy_16: [fn(&mut Pair, &Pair); 1] = [copy_16];
+    at_copy_16[n - 1](&mut p, &s);
+    let at_copy_16_twice: [fn(&mut Pair, &mut Pair, &Pair); 1] = [copy_16_twice];
+    at_copy_16_twice[n - 1](&mut p, &mut q, &s);
+    acc = acc +% p.a +% p.b +% q.a +% q.b;
+    let mut u = Quad.{ a: 1, b: 2, c: 3, d: 4 };
+    let v = Quad.{ a: n as u64, b: 5, c: 6, d: 7 };
+    let at_copy_32: [fn(&mut Quad, &Quad); 1] = [copy_32];
+    at_copy_32[n - 1](&mut u, &v);
+    let at_copy_32_pick: [fn(&mut Quad, &Quad, u64) -> u64; 1] = [copy_32_pick];
+    acc = acc +% at_copy_32_pick[n - 1](&mut u, &v, 3);
+    acc = acc +% u.a +% u.b +% u.c +% u.d;
+    let mut w = Long.{ a: v, b: v, c: v, d: v, e: v };
+    let l = Long.{ a: u, b: v, c: u, d: v, e: u };
+    let at_copy_long: [fn(&mut Long, &Long); 1] = [copy_long];
+    at_copy_long[n - 1](&mut w, &l);
+    acc = acc +% w.a.a +% w.e.d;
+    let bytes: [u8; 4] = [4, 5, 6, 7];
+    let at_slot_view: [fn(*const u8, usize, usize) -> u8; 1] = [slot_view];
+    acc = acc +% at_slot_view[n - 1](&bytes[0] as *const u8, 4, 2) as u64;
+    let at_slot_pick: [fn(usize, u64) -> u64; 1] = [slot_pick];
+    acc = acc +% at_slot_pick[n - 1](2, 40);
+    let at_slot_put: [fn(usize, usize, u64) -> u64; 1] = [slot_put];
+    acc = acc +% at_slot_put[n - 1](2, 2, 40);
+    let at_slot_put_u8: [fn(usize, usize, u8) -> u8; 1] = [slot_put_u8];
+    acc = acc +% at_slot_put_u8[n - 1](2, 3, 40) as u64;
+    let at_slot_two: [fn(usize, usize, u64) -> u64; 1] = [slot_two];
+    acc = acc +% at_slot_two[n - 1](1, 0, 40);
+    let at_slot_once: [fn(u64) -> u64; 1] = [slot_once];
+    acc = acc +% at_slot_once[n - 1](3);
+    let at_slot_down: [fn(u64, u64) -> u64; 1] = [slot_down];
+    acc = acc +% at_slot_down[n - 1](1, 4);
+    let at_slot_kept: [fn(u64, u64, &mut u64) -> u64; 1] = [slot_kept];
+    acc = acc +% at_slot_kept[n - 1](1, 4, &mut u.a);
+    let at_slot_down_twice: [fn(u64, u64) -> u64; 1] = [slot_down_twice];
+    acc = acc +% at_slot_down_twice[n - 1](1, 4);
+    io.print(f"{acc}\n");
+    return 0;
+}

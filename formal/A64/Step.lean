@@ -1,6 +1,8 @@
 import A64.Syntax
 import A64.State
 import A64.Decode
+import A64.Vec
+import A64.Quad
 
 namespace A64
 
@@ -616,6 +618,8 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
     .ask (.pac kind) s
   | .mrs rt .nzcv =>
     .next (advance (s.writeGpr rt .x (s.readSysReg .nzcv)))
+  | .mrs rt .tpidr_el0 =>
+    .next (advance (s.writeGpr rt .x (s.readSysReg .tpidr_el0)))
   | .mrs rt sr =>
     .ask (.sysRead sr rt) s
   | .msr .nzcv rt =>
@@ -641,6 +645,42 @@ def execInstr (s : State) (rawWord : BitVec 32) (instr : Instr) : StepOut :=
   | .udf imm16 =>
     .fault (.udf imm16) s
 
+def readQuad (s : State) (addr : BitVec 64) : Option (BitVec 128) :=
+  match readMem s .x addr, readMem s .x (addr + 8#64) with
+  | some lo, some hi => some (hi ++ lo)
+  | _, _ => none
+
+def writeWord (s : State) (addr v : BitVec 64) : Option State :=
+  if checkMapped s addr 8 then some (writeMem s .x addr v) else none
+
+def writeQuad (s : State) (addr : BitVec 64) (v : BitVec 128) : Option State :=
+  match writeWord s addr (v.setWidth 64) with
+  | none => none
+  | some t => writeWord t (addr + 8#64) (v.extractLsb' 64 64)
+
+def loadQuads (s : State) (addr : BitVec 64) : List Reg → Except (BitVec 64) State
+  | [] => .ok s
+  | r :: rs =>
+    match readQuad s addr with
+    | none => .error addr
+    | some v => loadQuads (s.setV r v) (addr + 16#64) rs
+
+def storeQuads (s : State) (addr : BitVec 64) : List Reg → Except (BitVec 64) State
+  | [] => .ok s
+  | r :: rs =>
+    match writeQuad s addr (s.getV r) with
+    | none => .error addr
+    | some t => storeQuads t (addr + 16#64) rs
+
+def execQuad (s : State) (q : QuadInstr) : StepOut :=
+  let base := s.readGprSp q.base .x
+  if q.base == Reg.sp && !isAligned base 16 then .fault .spAlign s
+  else
+    let start := if q.post then base else base + q.off
+    match (if q.store then storeQuads s start q.regs else loadQuads s start q.regs) with
+    | .error a => .fault (.memUnmapped a) s
+    | .ok t => .next (advance (applyWb t (if q.post then some (q.base, base + q.off) else none)))
+
 def step (s : State) : StepOut :=
   if !isAligned s.pc 4 then
     .fault .pcAlign s
@@ -649,7 +689,13 @@ def step (s : State) : StepOut :=
     | none => .fault (.memUnmapped s.pc) s
     | some rawWord =>
       match decode rawWord with
-      | none       => .unmodeled rawWord s
+      | none       =>
+        match decodeVec rawWord with
+        | none =>
+          match decodeQuad rawWord with
+          | none => .unmodeled rawWord s
+          | some q => execQuad s q
+        | some v => .next (advance (execVec s v))
       | some instr => execInstr s rawWord instr
 
 def applyOutside (q : OutsideQ) (a : OutsideA) (s : State) : StepOut :=

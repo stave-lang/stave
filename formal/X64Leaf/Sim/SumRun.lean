@@ -11,9 +11,9 @@ open A64Leaf.WitnessMem (world choice runInit runInit_sound)
 open X64Leaf.Sim (Goals)
 
 def layout : Layout where
-  codeSpan := ⟨code.base, code.size⟩
-  frameSpan := ⟨0x7fd0#64, 48⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨code.base, code.size, []⟩
+  frameSpan := ⟨0x7fd0#64, 48, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x7ff8#64
   frame := frameOfHint hint
 
@@ -95,6 +95,7 @@ theorem mem_rel : MemRel layout code mem start.mem where
     show machineMem (0x10000#64 + BitVec.ofNat 64 i) = _
     rw [h2, hb]
     rfl
+  thread := rfl
 
 theorem entry : EntryRelX64 module 0 layout code [.addr 0x10000#64, .int 3] mem start where
   head := by
@@ -114,6 +115,7 @@ theorem entry : EntryRelX64 module 0 layout code [.addr 0x10000#64, .int 3] mem 
   pc := rfl
   sp := rfl
   retOut := by rw [ret_addr]; decide +kernel
+  fs := rfl
 
 def isRet (v : Int) : Option Ir.End → Bool
   | some (.ret (some (.int z)) _) => z == v

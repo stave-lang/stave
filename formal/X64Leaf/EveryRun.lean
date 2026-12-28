@@ -8,16 +8,6 @@ namespace X64Leaf
 open A64Leaf (Code TrapEnv CheckConfig initLeafIrState IrEndsInit IrStepInit IrRunsInit AllLoadedBytesInit ReadsInit)
 open Sim (Reaches GoesWrong)
 
-theorem Mapped.runsInit {xs : Extra} {bs : Array Ir.Block} {M M' : Ir.Module} {f : Ir.FnId} {g : Ir.Fn}
-    (H : Mapped xs bs M M' f g) {W : Ir.World} {s t s' : Ir.State} (hs : StEq s s') (h : IrRunsInit W M s t) :
-    ∃ t', IrRunsInit W M' s' t' ∧ StEq t t' := by
-  induction h generalizing s' with
-  | here _ => exact ⟨s', .here _, hs⟩
-  | more h1 _ ih =>
-    obtain ⟨u, hu, he⟩ := H.next hs h1
-    obtain ⟨t', ht, he'⟩ := ih he
-    exact ⟨t', .more hu ht, he'⟩
-
 theorem forever_not_stop {Stop : X64.State → Prop} {k : Nat} {a b : X64.State}
     (h : StepsUntil Stop k a b) (hb : Stop b) (hf : ForeverStop Stop a) : False := by
   induction h with
@@ -47,9 +37,9 @@ theorem leaf_no_ask (hck : checkLeafX64 cfg M c hint tenv f = .ok ()) (hL : L.fr
     (hi : AllLoadedBytesInit M s) {ch : Ir.Choice} {o : Ir.Ask} {as : List Ir.Val}
     {k : List UInt8 → Ir.Mem → Ir.State} (hst : Ir.step W.toFixed M ch s = .ask o as k) : False := by
   obtain ⟨_, M', hM, hck'⟩ := accepted_parts hck
-  obtain ⟨xs, bs, g, H⟩ := mapped_of_close hM
-  have hE' := (close_goal W M M' f hM).entry hE
-  obtain ⟨cuts, blocks, hX⟩ := Sim.leaf_opens (W := W) goals.cut.frame hck' hL hE'
+  obtain ⟨xs, bs, g, H⟩ := Leaf.Live.mapped_of_close (close_live hM)
+  have hE' := closed_entry (close_goal W M M' f hM) hE
+  obtain ⟨cuts, blocks, hX, hB⟩ := Sim.leaf_opens (W := W) goals.cut.frame hck' hL hE'
   obtain ⟨cs, hcs, hcut⟩ := goals.cut.entry _ args m0 hX hE'
   obtain ⟨s', hr', hs⟩ := H.runsInit (s' := initLeafIrState M' f args m0) (by rw [H.init]; exact .refl _) hr
   have ho := H.step W.toFixed ch hs
@@ -59,7 +49,7 @@ theorem leaf_no_ask (hck : checkLeafX64 cfg M c hint tenv f = .ok ()) (hL : L.fr
     refine .inr ⟨ch, ?_, ?_⟩
     · intro t ht; rw [ht] at ho; exact ho
     · intro t ht; rw [ht] at ho; exact ho
-  obtain ⟨_, he, _⟩ := Sim.run_ends goals hX (E := fun _ => False) (fun _ h => h) n cs hcs _ _ hcut
+  obtain ⟨_, he, _⟩ := Sim.run_ends goals hX hB (E := fun _ => False) (fun _ h => h) n cs hcs _ _ hcut
     ⟨s', hn, H.loaded hs hi, .inr hno⟩
   exact he
 

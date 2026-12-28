@@ -142,6 +142,10 @@ def scan (op : ScanOp) (wd : Width) (v : BitVec 64) : Option (Nat × Flags) :=
   | .popcnt =>
     some (ones v wd.bits, ⟨some false, some false, some false, some (isZero wd v), some false, some false⟩)
 
+def skipJunk (s : State) : ScanOp → State
+  | .bsf | .bsr => { s with junk := fun i => s.junk (i + 1) }
+  | _ => s
+
 def bswap32 (v : BitVec 32) : BitVec 32 :=
   ((v &&& 0xff#32) <<< 24) ||| ((v &&& 0xff00#32) <<< 8) |||
   ((v &&& 0xff0000#32) >>> 8) ||| ((v &&& 0xff000000#32) >>> 24)
@@ -188,8 +192,8 @@ def execShift (s : State) (next : BitVec 64) (i : ShiftInstr) : Exec State :=
     if wd = .b then .error .unmodeled else do
     let v ← s.readOpd next wd src
     match scan op wd v with
-    | none => .error .unmodeled
-    | some (r, f) => pure ({ s.writeReg dst wd (BitVec.ofNat 64 r) with flags := f }.go next)
+    | none => pure ({ (skipJunk s op).setReg dst (s.junk 0) with flags := { Flags.unknown with zf := some true } }.go next)
+    | some (r, f) => pure ({ (skipJunk s op).writeReg dst wd (BitVec.ofNat 64 r) with flags := f }.go next)
   | .bswap wd r =>
     match wd with
     | .d => .ok ((s.writeReg r .d ((bswap32 ((s.gprs r).setWidth 32)).setWidth 64)).go next)

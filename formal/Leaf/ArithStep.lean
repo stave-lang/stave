@@ -2,6 +2,7 @@ import Leaf.ArithCore
 import Leaf.ArithShift
 import Leaf.ArithMem
 import Leaf.ArithTotal
+import Leaf.ArithCast
 import A64Leaf.SymIrExec
 
 set_option autoImplicit false
@@ -178,6 +179,31 @@ theorem totalArgs_sound {T : Ir.Types} {ρ : SymEnv} {x86 : Bool} {o : Ir.Total}
     refine ⟨t, rfl, ?_⟩
     split at h
     rotate_left
+    · rename_i hk
+      split at h
+      rotate_left
+      · cases h
+      rename_i hm
+      obtain ⟨rfl, hm⟩ := hm
+      cases h
+      have hv := argMatchesTy_sound hra hm
+      unfold ValRep at hv
+      rw [hk] at hv
+      cases va <;> try exact hv.elim
+      rename_i b
+      dsimp only at hv
+      refine ⟨rfl, ArithMem.free_le (exprMemLe_bin .xor .x hla (exprMemLe_const _)), ?_⟩
+      have hr : Ir.Total.run T t ((tys.getD 0 none).getD 0) .not (.bool b) vb = .bool (!b) := by
+        unfold Ir.Total.run
+        rw [hk]
+        cases b <;> rfl
+      rw [hr]
+      unfold ValRep
+      rw [hk]
+      show evalSymExpr ρ (.bin .xor .x x.expr (.const 1#64)) = if (!b) = true then 1#64 else 0#64
+      dsimp only [evalSymExpr, evalSymBin]
+      rw [hv]
+      cases b <;> decide
     · cases h
     rename_i s bw hk
     split at h
@@ -187,7 +213,7 @@ theorem totalArgs_sound {T : Ir.Types} {ρ : SymEnv} {x86 : Bool} {o : Ir.Total}
     obtain ⟨za, rfl, hzf, hze⟩ := valRep_int_unfold hk (argMatchesTy_sound hra hm)
     rw [Option.map_eq_some_iff] at h
     obtain ⟨e, he, rfl⟩ := h
-    obtain ⟨h1, h2⟩ := ArithBits.countOf_eval (s := s) (y := vb.toInt) (bits_of bw) hze he
+    obtain ⟨h1, h2⟩ := ArithBits.countOf_eval (s := s) (y := vb.toInt) (bits_of bw) hze hzf he
     refine ⟨rfl, ArithMem.free_le (ArithBits.countOf_le hla he), ?_⟩
     have hrun : o.run T t ((tys.getD 0 none).getD 0) (.int za) vb = .int (o.int ⟨s, bw.bits⟩ za vb.toInt) := by
       cases o <;> simp only [Arith.countOf, reduceCtorEq] at he <;>
@@ -246,13 +272,43 @@ theorem totalArgs_sound {T : Ir.Types} {ρ : SymEnv} {x86 : Bool} {o : Ir.Total}
     rfl
   · cases h
 
+theorem castArgs_sound {T : Ir.Types} {ρ : SymEnv} {ty : Option Ir.Ty} {tys : List (Option Ir.Ty)}
+    {a : Option IrSymArg} {va : Ir.Val} {memId : Nat} {out : Out}
+    (h : castArgs T ty tys a = some out)
+    (ha : ∀ x, a = some x → IrArgRel T ρ x va ∧ exprMemLe memId x.expr) :
+    ∃ t, ty = some t ∧ firstTrap ρ out.traps = none ∧ OutLe memId out ∧
+      ValRep T t (Ir.Cast.run T t .sat va) (evalSymExpr ρ out.val) := by
+  unfold castArgs at h
+  split at h
+  rotate_left
+  · cases h
+  rename_i t x t0 _
+  obtain ⟨hra, hla⟩ := ha x rfl
+  refine ⟨t, rfl, ?_⟩
+  split at h
+  rotate_left
+  · cases h
+  rename_i s bw s0 bw0 hk hk0
+  split at h
+  rotate_left
+  · cases h
+  rename_i hm
+  cases h
+  obtain ⟨z, rfl, hzf, hze⟩ := valRep_int_unfold hk0 (argMatchesTy_sound hra hm)
+  refine ⟨rfl, ArithMem.free_le (ArithCast.satCast_le hla), ?_⟩
+  simp only [Ir.Cast.run, hk, Ir.Key.val, Ir.Key.it, Ir.Val.toInt]
+  unfold ValRep; rw [hk]
+  exact ⟨ArithTotal.clamp_fits (bits_of bw), ArithCast.satCast_eval (bits_of bw0) (bits_of bw) hze hzf⟩
+
 theorem arithStep_op {x86 : Bool} {T : Ir.Types} {op : Ir.Op} {ty : Option Ir.Ty} {tys : List (Option Ir.Ty)}
     {a b : Option IrSymArg} {out : Out} (h : arithStep x86 T op ty tys a b = some out) :
-    (∃ o, op = .arith o ∧ arithArgs x86 T o ty a b = some out) ∨ (∃ o, op = .total o ∧ totalArgs x86 T o ty tys a b = some out) := by
+    (∃ o, op = .arith o ∧ arithArgs x86 T o ty a b = some out) ∨ (∃ o, op = .total o ∧ totalArgs x86 T o ty tys a b = some out) ∨
+      (op = .cast .sat ∧ castArgs T ty tys a = some out) := by
   unfold arithStep at h
   split at h
   · exact Or.inl ⟨_, rfl, h⟩
-  · exact Or.inr ⟨_, rfl, h⟩
+  · exact Or.inr (Or.inl ⟨_, rfl, h⟩)
+  · exact Or.inr (Or.inr ⟨rfl, h⟩)
   · cases h
 
 end ArithStep

@@ -26,7 +26,7 @@ theorem StepsUntil.unique {Stop : X64.State → Prop} {n k : Nat} {s a b : X64.S
 
 theorem closed_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : A64Leaf.FnHint} {tenv : TrapEnv}
     {f : Ir.FnId} (h : checkClosedX64 cfg M c hint tenv f = .ok ()) : LeafBody M f ∧ LoadsSized M f := by
-  unfold checkClosedX64 at h
+  unfold checkClosedX64 checkClosedAtX64 at h
   split at h
   · cases h
   · split at h
@@ -46,7 +46,7 @@ theorem closed_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : A
 theorem accepted_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : A64Leaf.FnHint} {tenv : TrapEnv}
     {f : Ir.FnId} (h : checkLeafX64 cfg M c hint tenv f = .ok ()) : LeafBody M f ∧ LoadsSized M f := by
   obtain ⟨_, M', hM, hck⟩ := accepted_parts h
-  obtain ⟨xs, bs, g, H⟩ := mapped_of_close hM
+  obtain ⟨xs, bs, g, H⟩ := Leaf.Live.mapped_of_close (close_live hM)
   obtain ⟨h1, h2⟩ := closed_leafBody hck
   have key : ∀ (bi : Nat) (b : Ir.Block), M.block? f bi = some b → ∃ b', M'.block? f bi = some b' ∧ b'.insts = b.insts := by
     intro bi b hb
@@ -64,7 +64,7 @@ theorem accepted_leafBody {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint :
     rw [← H.tab]
     exact he ▸ h2 bi b' hb'
 
-def Layout.unguarded (L : Layout) : Layout := { L with guardSpan := ⟨0#64, 0⟩ }
+def Layout.unguarded (L : Layout) : Layout := { L with guardSpan := ⟨0#64, 0, []⟩ }
 
 def Untouched (L : Layout) (m0 : Ir.Mem) (a0 : X64.State) (g : X64.MemFn) : Prop :=
   ∀ (p : BitVec 64) (b : BitVec 8), a0.mem p = some b → L.frameSpan.contains p 1 = false →
@@ -99,21 +99,17 @@ theorem mem_extra {L : Layout} {c : Code} {m0 : Ir.Mem} {g : X64.MemFn} (hL : L.
     (hc : c.inBounds p 1 = false) (haway : ∀ r ∈ m0.live, r.has p 1 = false) :
     MemRel L.unguarded c (extraMem m0 p (UInt8.ofNat b.toNat)) g := by
   have hp := p.isLt
-  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0⟩ = true := by
+  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0, []⟩ = true := by
     intro s
     unfold Span.disjoint
     simp
-  refine ⟨extraMem_ok H.ok haway, ?_, H.code, ?_, H.frame, ?_⟩
+  refine ⟨extraMem_ok H.ok haway, ?_, H.code, ?_, H.frame, ?_, H.thread⟩
   · intro r hr
     rcases List.mem_cons.mp hr with rfl | hr
     · refine ⟨?_, hz _, fun _ => ?_⟩
-      · show Span.disjoint ⟨p, 1⟩ L.frameSpan = true
-        unfold Span.contains at hf
-        unfold Span.disjoint
-        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hf
-        simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq]
-        omega
-      · show Span.disjoint ⟨p, 1⟩ L.codeSpan = true
+      · show Span.disjoint ⟨p, 1, []⟩ L.frameSpan = true
+        exact Span.byte_disjoint hf
+      · show Span.disjoint ⟨p, 1, []⟩ L.codeSpan = true
         have l3 := hL.codeFits
         rw [hL.code] at l3 ⊢
         have l3 : c.base.toNat + c.bytes.size ≤ 2 ^ 64 := of_decide_eq_true l3
@@ -124,7 +120,7 @@ theorem mem_extra {L : Layout} {c : Code} {m0 : Ir.Mem} {g : X64.MemFn} (hL : L.
         unfold Code.size
         rcases hc with (hc | hc) | hc
         · exact .inl (.inr (by omega))
-        · exact .inr (by omega)
+        · exact .inr (.inl (by omega))
         · exact absurd l3 hc
     · obtain ⟨d1, _, d3⟩ := H.disjoint r (List.mem_filter.mp hr).1
       exact ⟨d1, hz _, d3⟩
@@ -170,13 +166,13 @@ theorem entry_extra {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {args 
     {p : BitVec 64} {b : BitVec 8} (hb : a0.mem p = some b) (hf : L.frameSpan.contains p 1 = false)
     (hc : c.inBounds p 1 = false) (haway : ∀ r ∈ m0.live, r.has p 1 = false) :
     EntryRelX64 M f L.unguarded c args (extraMem m0 p (UInt8.ofNat b.toNat)) a0 := by
-  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0⟩ = true := by
+  have hz : ∀ s : Span, s.disjoint ⟨0#64, 0, []⟩ = true := by
     intro s
     unfold Span.disjoint
     simp
   have hL := H.layout
-  exact ⟨H.head, ⟨hL.code, hL.codeAlign, hL.codeFits, hL.frameFits, rfl, hL.codeFrame, hz _, hz _, hL.align,
-    hL.frame, hL.size, hL.base, hL.top⟩, mem_extra hL H.mem hb hf hc haway, H.pc, H.sp, H.retOut⟩
+  exact ⟨entry_head (L := L) rfl rfl H.head, ⟨hL.code, hL.codeAlign, hL.codeFits, hL.frameFits, rfl, hL.codeFrame, hz _, hz _, hL.align,
+    hL.frame, hL.size, hL.holes, hL.base, hL.top⟩, mem_extra hL H.mem hb hf hc haway, H.pc, H.sp, H.retOut, H.fs⟩
 
 theorem checkLeafX64_ret_footprint {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {c : Code}
     {hint : A64Leaf.FnHint} {tenv : TrapEnv} {L : Layout} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : X64.State}

@@ -66,9 +66,9 @@ def code : Code where
 def sp0 : BitVec 64 := 0x70000008#64
 
 def layout : Layout where
-  codeSpan := ⟨code.base, code.size⟩
-  frameSpan := ⟨0x6fffffd0#64, 64⟩
-  guardSpan := ⟨0x60000000#64, 4096⟩
+  codeSpan := ⟨code.base, code.size, []⟩
+  frameSpan := ⟨0x6fffffd0#64, 64, []⟩
+  guardSpan := ⟨0x60000000#64, 4096, []⟩
   entrySp := sp0
   frame := { locals := 32, saved := [(X64.Reg.rbx, 8)] }
 
@@ -157,7 +157,7 @@ theorem mem_rel {g : X64.MemFn}
     (hf : ∀ i : Nat, i < 64 → (g (layout.frameSpan.base + BitVec.ofNat 64 i)).isSome = true) :
     MemRel layout code Ir.Mem.empty g :=
   ⟨empty_ok, (fun _ h => nomatch h), hc, (fun _ h => nomatch h),
-    fun i hi => Option.isSome_iff_exists.mp (hf i hi), (fun _ h => nomatch h)⟩
+    fun i hi => Option.isSome_iff_exists.mp (hf i hi), (fun _ h => nomatch h), rfl⟩
 
 theorem entry_rel : EntryRelX64 keyLenModule 0 layout code [.int 0x5000, .int 7] Ir.Mem.empty entry where
   head := by
@@ -177,6 +177,7 @@ theorem entry_rel : EntryRelX64 keyLenModule 0 layout code [.int 0x5000, .int 7]
   pc := rfl
   sp := rfl
   retOut := by decide +kernel
+  fs := rfl
 
 theorem saved_ok {a : X64.State} (hret : X64.load64 a.mem layout.entrySp = some (retAddr layout entry))
     (hslot : X64.load64 a.mem (layout.at (-8)) = some (entry.gprs X64.Reg.rbp))
@@ -202,6 +203,7 @@ theorem loop_rel : CutRelX64 types layout code 0 loopCut entry
   entry := by intro h; cases h
   body := fun _ => ⟨by decide +kernel, saved_ok (by decide +kernel) (by decide +kernel) (by decide +kernel)
     (by decide +kernel) (by decide +kernel)⟩
+  fs := by decide +kernel
 
 theorem exit_rel : ExitRelX64 keyLenModule 0 layout code entry (some (.int 0)) Ir.Mem.empty exit where
   pc := by decide +kernel
@@ -209,10 +211,12 @@ theorem exit_rel : ExitRelX64 keyLenModule 0 layout code entry (some (.int 0)) I
   regs := by decide +kernel
   mem := mem_rel (by decide +kernel) (by decide +kernel)
   value := ⟨_, rfl, by decide, by decide⟩
+  fs := by decide +kernel
 
 theorem trap_rel : TrapRelX64 tenv layout code entry .overflow (some 0x1e061) Ir.Mem.empty (.call trapped) where
   place := ⟨rfl, by decide +kernel, ⟨0x1e061, rfl, by decide, by decide +kernel⟩, by decide +kernel,
     saved_ok (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)⟩
   mem := mem_rel (by decide +kernel) (by decide +kernel)
+  fs := by decide +kernel
 
 end X64Leaf.Witness

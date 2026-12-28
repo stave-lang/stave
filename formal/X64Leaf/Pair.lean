@@ -16,7 +16,7 @@ def writeInFrame (fr : Frame) (w : SymWrite) : Bool :=
   | .irMem => true
   | .frame =>
     match frameOff w.addr with
-    | some rel => decide (fr.low ≤ rel) && decide (rel + (w.mw.bytes : Int) ≤ Frame.high)
+    | some rel => decide (fr.low ≤ rel) && decide (rel + (w.mw.bytes : Int) ≤ fr.high) && fr.clear rel w.mw.bytes
     | none => false
 
 def isVar (e : SymExpr) (v : Nat) : Bool := simpConst e == .var v
@@ -40,15 +40,49 @@ def sameE (T : Ir.Types) (ci : List (Nat × Bool × Nat)) (ty : Ir.Ty) (mode : A
     exprsMatch T ci ty mode (plusE ci irE) (plusE ci a) ||
     (decide (mode = .lowBits) && Half.sameLow T ty (plainE ci irE) (plainE ci a))
 
+def pickE (ci : List (Nat × Bool × Nat)) (path : SymCond) : SymExpr → SymExpr
+  | .ite c t f =>
+    if apart ci path c then pickE ci path f
+    else if apart ci path (simpNot c) then pickE ci path t
+    else .ite c (pickE ci path t) (pickE ci path f)
+  | .bin op wd a b => .bin op wd (pickE ci path a) (pickE ci path b)
+  | .un op wd a => .un op wd (pickE ci path a)
+  | .extr wd a b lsb => .extr wd (pickE ci path a) (pickE ci path b) lsb
+  | .load mid mw s wd a => .load mid mw s wd (pickE ci path a)
+  | .const v => .const v
+  | .var id => .var id
+
+def roofE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : Int := Range.hi ci [] 3 (Range.keyOf ci false .x e)
+
+def slimE (ci : List (Nat × Bool × Nat)) : SymExpr → SymExpr
+  | .bin .add .x a b =>
+    if roofE ci (slimE ci a) + roofE ci (slimE ci b) < 2 ^ 32 then .bin .add .w (slimE ci a) (slimE ci b)
+    else .bin .add .x (slimE ci a) (slimE ci b)
+  | .bin op wd a b => .bin op wd (slimE ci a) (slimE ci b)
+  | .un (.zext k) .x a => if roofE ci (slimE ci a) < (2 ^ k : Nat) then slimE ci a else .un (.zext k) .x (slimE ci a)
+  | .un op wd a => .un op wd (slimE ci a)
+  | .extr wd a b lsb => .extr wd (slimE ci a) (slimE ci b) lsb
+  | .ite c t f => .ite c (slimE ci t) (slimE ci f)
+  | .load mid mw s wd a => .load mid mw s wd (slimE ci a)
+  | .const v => .const v
+  | .var id => .var id
+
+def sameP (T : Ir.Types) (ci : List (Nat × Bool × Nat)) (path : SymCond) (ty : Ir.Ty) (mode : A64Leaf.RepMode)
+    (irE a : SymExpr) : Bool :=
+  sameE T ci ty mode irE a || sameE T ci ty mode (pickE ci path irE) (pickE ci path a) ||
+    sameE T ci ty mode (slimE ci (pickE ci path irE)) (slimE ci (pickE ci path a))
+
 def symPlace (ss : SymState) : CutPlace → Option SymExpr
   | .reg r => some (ss.regs r)
   | .slot below wd => readFrame ss.writes (Frame.slot below) wd
   | .const v => some (.const v)
+  | .addr rel => some (slotE rel)
+  | .arg off wd => readFrame ss.writes (Frame.arg off) wd
 
-def bindOk (T : Ir.Types) (ci : List (Nat × Bool × Nat)) (ss : SymState)
+def bindOk (T : Ir.Types) (ci : List (Nat × Bool × Nat)) (path : SymCond) (ss : SymState)
     (args : List (Ir.Vid × Ir.Ty × SymExpr)) (b : CutBinding) : Bool :=
   match args.find? (fun p => p.1 == b.vid), symPlace ss b.place with
-  | some p, some a => keyEq T (T.key p.2.1) (T.key b.ty) && sameE T ci p.2.1 b.mode p.2.2 a
+  | some p, some a => keyEq T (T.key p.2.1) (T.key b.ty) && sameP T ci path p.2.1 b.mode p.2.2 a
   | _, _ => false
 
 inductive Landing where
@@ -121,12 +155,12 @@ def checkCut (T : Ir.Types) (fr : Frame) (ci : List (Nat × Bool × Nat)) (blk :
   if !inBody fr ss then .error (.block blk "sp" "stack pointer at a cut")
   else if !savedOk fr ss then .error (.block blk "saved" "saved registers at a cut")
   else
-    match cs.bindings.find? (fun b => !bindOk T ci ss args b) with
+    match cs.bindings.find? (fun b => !bindOk T ci path ss args b) with
     | none =>
       if cs.facts.all (implied ci path args) then .ok () else .error (.block blk "fact" s!"at block {cs.blk}")
     | some b => .error (.block blk "binding" s!"value {b.vid} at block {cs.blk}")
 
-def checkRet (M : Ir.Module) (f : Ir.FnId) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ss : SymState)
+def checkRet (rr : X64.Reg) (M : Ir.Module) (f : Ir.FnId) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ss : SymState) (path : SymCond)
     (val : Option (Ir.Ty × SymExpr)) : Except Refusal Unit :=
   if (M.head? f).isNone then .error (.ir (.missingFn f))
   else if frameOff (ss.regs X64.Reg.rsp) != some 8 then .error (.block blk "sp" "stack pointer at ret")
@@ -136,8 +170,8 @@ def checkRet (M : Ir.Module) (f : Ir.FnId) (ci : List (Nat × Bool × Nat)) (blk
     match val with
     | none => .ok ()
     | some (t, e) =>
-      if sameE M.tab.types ci t .canon e (ss.regs X64.Reg.rax) then .ok ()
-      else .error (.block blk "result" "rax differs")
+      if sameP M.tab.types ci path t .canon e (ss.regs rr) then .ok ()
+      else .error (.block blk "result" "the result register differs")
 
 def checkTrap (fr : Frame) (blk : Ir.Bid) (ss : SymState) (stub : TrapStub) (k : Ir.TrapKind)
     (site : Option Nat) : Except Refusal Unit :=
@@ -150,13 +184,13 @@ def checkTrap (fr : Frame) (blk : Ir.Bid) (ss : SymState) (stub : TrapStub) (k :
         if savedOk fr ss then .ok () else .error (.block blk "saved" "saved registers at a trap")
       else .error (.block blk "trap" "another kind or site")
 
-def checkEnds (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid)
+def checkEnds (rr : X64.Reg) (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid)
     (ao : Outcome) (io : IrSymOutcome) : Except Refusal Unit :=
   match io.end_ with
   | .unreachable => .ok ()
   | .ret val =>
     match ao.end_ with
-    | .ret => checkRet M f ci blk ao.state val
+    | .ret => checkRet rr M f ci blk ao.state (simpAnd ao.cond io.cond) val
     | _ => .error (.block blk "end" "IR returns, machine does not")
   | .trap k site =>
     match ao.end_ with
@@ -168,7 +202,7 @@ def checkEnds (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (
     | some (.block cs args') => checkCut M.tab.types fr ci blk ao.state (simpAnd ao.cond io.cond) cs args'
     | some (.ret val) =>
       match ao.end_ with
-      | .ret => checkRet M f ci blk ao.state val
+      | .ret => checkRet rr M f ci blk ao.state (simpAnd ao.cond io.cond) val
       | _ => .error (.block blk "end" s!"IR jumps to block {tgt} and returns, machine does not")
     | some (.trap k site) =>
       match ao.end_ with
@@ -179,13 +213,13 @@ def checkEnds (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (
 end Pairs
 
 open Pairs in
-def checkMatchPair (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid)
+def checkMatchPair (rr : X64.Reg) (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid)
     (ao : Outcome) (io : IrSymOutcome) : Except Refusal Unit :=
   if apart ci ao.cond io.cond then .ok ()
   else if io.end_ = .unreachable then .ok ()
   else
     match checkLogs fr ci blk ao io with
     | .error e => .error e
-    | .ok () => checkEnds M f fr cuts ci blk ao io
+    | .ok () => checkEnds rr M f fr cuts ci blk ao io
 
 end X64Leaf

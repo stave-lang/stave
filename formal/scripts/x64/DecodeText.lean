@@ -147,6 +147,7 @@ def memInstr : MemInstr → String
   | .toX wd d s => ins (if wd = .q then "movq" else "movd") [xmm d, opdText wd s]
   | .ofX wd d s => ins (if wd = .q then "movq" else "movd") [opdText wd d, xmm s]
   | .xmovLow d s => ins "movq" [xmm d, xmm s]
+  | .fsLoad d v => ins "mov" [regText .q d, "QWORD PTR fs:" ++ hx v.toNat]
 
 def flowInstr (next : BitVec 64) : FlowInstr → String
   | .jmp rel => ins "jmp" [hx (next + rel).toNat]

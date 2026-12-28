@@ -332,7 +332,8 @@ theorem enter_arg (hf : fn = 0 ∨ fn = 1) (E : Enter (prog lo hi guard) duo fn 
 theorem enter_of (hf : fn = 0 ∨ fn = 1) {z : Int} {r : BitVec 64} (hz : (Ir.IT.mk false 64).fits z = true)
     (hpc : a.rip = (body fn).base) (hal : (sp a).toNat % 16 = 8) (hlo : lo ≤ (sp a).toNat) (hhi : (sp a).toNat + 8 ≤ hi)
     (hm : MemOk (prog lo hi guard) ((sp a).toNat + 8) m a.mem) (hr : X64.load64 a.mem (sp a) = some r)
-    (hb : (body fn).inBounds r 1 = false) (hd : a.gprs X64.Reg.rdi = BitVec.ofInt 64 z) :
+    (hb : (body fn).inBounds r 1 = false) (hd : a.gprs X64.Reg.rdi = BitVec.ofInt 64 z)
+    (ht : Block m a) :
     Enter (prog lo hi guard) duo fn [.int z] m a where
   head := by
     have hh : ArgsHeld (place a) types [0] [.int z] abi.args := by
@@ -356,7 +357,8 @@ theorem enter_of (hf : fn = 0 ∨ fn = 1) {z : Int} {r : BitVec 64} (hz : (Ir.IT
   high := hhi
   mem := hm
   back _ q hq := by rw [hr] at hq; cases hq; exact hb
-  out x hx := by obtain ⟨_, h, _⟩ := hx; cases h
+  out := ⟨fun _ h => (nomatch h), fun _ ⟨_, h, _⟩ => (nomatch h)⟩
+  block := ht
 
 theorem places : Places abi := ⟨by decide, by
   intro q hq off ho

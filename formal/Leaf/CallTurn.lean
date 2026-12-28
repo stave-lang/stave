@@ -74,7 +74,7 @@ theorem call_here (hP : P.Ok) (E : Enter P M f args m0 a0) (F : InFrame P M f sv
   have sb : sp b = sp a - 8#64 := by show b.gprs X64.Reg.rsp = _; rw [D.gprs, upd_same]
   have hregs : ∀ r ∈ calleeSaved, b.gprs r = a.gprs r := by rw [D.gprs]; exact upd_saved (by decide)
   have Fb : InFrame P M f sv m0 a0 m b :=
-    F.store hP hhi (by omega) (by omega) (fun p hp => by have := S.saved p hp; omega) D.mem hregs
+    F.store hP hhi (by omega) (by omega) (fun p hp => by have := S.saved p hp; omega) D.mem hregs D.fs
   have hl : X64.load64 b.mem (sp b) = some (a.rip + BitVec.ofNat 64 n) := by rw [sb, D.mem]; exact load64_same _ _ _
   have htg : P.top g (sp b).toNat = (sp a).toNat + (P.abi g).stack := by unfold Prog.top; rw [sb]; omega
   have hsent : ∀ q ∈ (P.abi g).args, ∀ p ∈ q, sent a p = place b p := by
@@ -100,7 +100,7 @@ theorem call_here (hP : P.Ok) (E : Enter P M f args m0 a0) (F : InFrame P M f sv
   refine ⟨b, D.step, ?_, by rw [sb]; omega, by rw [sb]; omega, fun v m' b' L => ?_⟩
   · obtain ⟨h, b0, h1, h2, h3, h4, h6, h7⟩ := A.head
     refine ⟨⟨h, b0, h1, h2, h3, h4, h6, args_congr h7 hsent⟩, A.typed, D.rip.trans htgt, by rw [sb]; have := S.align; omega,
-      by rw [sb]; omega, by rw [htg]; omega, Fb.mem.less (by rw [htg]; omega), fun hq1 r hr => ?_, fun x hx => ?_⟩
+      by rw [sb]; omega, by rw [htg]; omega, Fb.mem.less (by rw [htg]; omega), fun hq1 r hr => ?_, ⟨fun r hr => (by rw [ho] at hr; cases hr), fun x hx => ?_⟩, Fb.block E.block⟩
     · rw [hl] at hr
       cases hr
       exact S.back hq1

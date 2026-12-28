@@ -1,0 +1,46 @@
+import A64Leaf.SlotCheck
+import A64Leaf.LowRef
+
+set_option autoImplicit false
+
+namespace A64Leaf.Slot
+
+open Leaf.SlotFn (lead)
+
+def slotHead (M : Ir.Module) (f : Ir.FnId) : Bool :=
+  (M.head? f).all fun h => Leaf.Agg.flatArgs M.tab.types h && !Leaf.Agg.hidden M.tab.types 1 h
+
+def lowCore (cfg : CheckConfig) (r : Array Nat) (c : Code) (tenv : TrapEnv) (f : Ir.FnId) (M1 : Ir.Module) (h : FnHint) :
+    Except Refusal Unit :=
+  if slotHead M1 f then Low.checkLow cfg M1 r c h tenv f else .error (.unsupportedAbi "a value of this shape beside a slot")
+
+def checkSlotsLow (cfg : CheckConfig) (M : Ir.Module) (r : Array Nat) (c : Code) (hint : FnHint) (tenv : TrapEnv) (f : Ir.FnId) :
+    Except Refusal Unit := slotsBy (lowCore cfg r c tenv f) M hint f
+
+def checkLowFn (cfg : CheckConfig) (M : Ir.Module) (rs : Option (Array Nat)) (c : Code) (hint : FnHint) (tenv : TrapEnv)
+    (f : Ir.FnId) : Except Refusal Unit :=
+  match Low.checkEvery cfg M rs c hint tenv f with
+  | .ok () => .ok ()
+  | .error e =>
+    if ((M.block? f 0).map lead).any (!·.isEmpty) then
+      match checkSlots cfg M c hint tenv f, rs with
+      | .ok (), _ => .ok ()
+      | .error e, none => .error e
+      | .error _, some r => checkSlotsLow cfg M r c hint tenv f
+    else .error e
+
+theorem checkLowFn_ok {cfg : CheckConfig} {M : Ir.Module} {rs : Option (Array Nat)} {c : Code} {hint : FnHint} {tenv : TrapEnv}
+    {f : Ir.FnId} (h : checkLowFn cfg M rs c hint tenv f = .ok ()) :
+    Low.checkEvery cfg M rs c hint tenv f = .ok () ∨ checkSlots cfg M c hint tenv f = .ok () ∨
+      ∃ r, rs = some r ∧ checkSlotsLow cfg M r c hint tenv f = .ok () := by
+  unfold checkLowFn at h
+  split at h
+  · rename_i hk; exact .inl hk
+  · split at h
+    · split at h
+      · exact .inr (.inl ‹_›)
+      · cases h
+      · exact .inr (.inr ⟨_, rfl, h⟩)
+    · cases h
+
+end A64Leaf.Slot

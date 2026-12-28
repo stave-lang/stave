@@ -1,3 +1,4 @@
+import X64Leaf.Sym.Cond
 import X64Leaf.Sym.Mem
 
 set_option autoImplicit false
@@ -199,18 +200,22 @@ def lzcnt (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst 
   ofRead fr ss next wd src fun e s1 =>
     .ok ({ s1.writeReg dst wd (.un .clz (armW wd) e) with flags := SymFlags.unknown }.go next)
 
-def notZero (ss : SymState) (wd : X64.Width) (src : X64.Opd) (e : SymExpr) : Bool :=
-  match src with
-  | .reg r => divisorOk ss wd (ss.regs r) || divisorOk ss wd e
-  | _ => divisorOk ss wd e
+def popcnt (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst : X64.Reg)
+    (src : X64.Opd) : Except Refusal SymState :=
+  ofRead fr ss next wd src fun e s1 =>
+    .ok ({ s1.writeReg dst wd (.un .ones (armW wd) e) with flags := SymFlags.unknown }.go next)
+
+def scanOut (s1 : SymState) (next : BitVec 64) (wd : X64.Width) (dst : X64.Reg) (e v : SymExpr) : Except Refusal SymState :=
+  if s1.draws < junkMax then
+    let c := tidy s1.ci (.cmp .eq .x e (.const 0#64))
+    .ok ({ s1.setReg dst (simpConst (.ite c (.var (junkVar s1.draws)) (zextE wd v))) with
+      flags := { SymFlags.unknown with zf := some c }, draws := s1.draws + 1 }.go next)
+  else refuse s1 "bit scan: too many"
 
 def bsr (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst : X64.Reg)
     (src : X64.Opd) : Except Refusal SymState :=
   ofRead fr ss next wd src fun e s1 =>
-    if notZero ss wd src e then
-      .ok ({ s1.writeReg dst wd (.bin .sub .x (.const (BitVec.ofNat 64 (wd.bits - 1))) (.un .clz (armW wd) e))
-             with flags := { SymFlags.unknown with zf := some .ff } }.go next)
-    else refuse ss "bit scan: operand may be 0"
+    scanOut s1 next wd dst e (.bin .sub .x (.const (BitVec.ofNat 64 (wd.bits - 1))) (.un .clz (armW wd) e))
 
 def lowZeros (wd : X64.Width) (e : SymExpr) : SymExpr := .un .clz (armW wd) (.un .rbit (armW wd) e)
 
@@ -221,10 +226,7 @@ def tzcnt (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst 
 
 def bsf (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst : X64.Reg)
     (src : X64.Opd) : Except Refusal SymState :=
-  ofRead fr ss next wd src fun e s1 =>
-    if notZero ss wd src e then
-      .ok ({ s1.writeReg dst wd (lowZeros wd e) with flags := { SymFlags.unknown with zf := some .ff } }.go next)
-    else refuse ss "bit scan: operand may be 0"
+  ofRead fr ss next wd src fun e s1 => scanOut s1 next wd dst e (lowZeros wd e)
 
 def andn (fr : Frame) (ss : SymState) (next : BitVec 64) (wd : X64.Width) (dst a : X64.Reg)
     (src : X64.Opd) : Except Refusal SymState :=
@@ -281,6 +283,7 @@ def symShift (fr : Frame) (ss : SymState) (next : BitVec 64) (i : X64.ShiftInstr
   | .scan .bsr wd dst src => bsr fr ss next wd dst src
   | .scan .tzcnt wd dst src => tzcnt fr ss next wd dst src
   | .scan .bsf wd dst src => bsf fr ss next wd dst src
+  | .scan .popcnt wd dst src => popcnt fr ss next wd dst src
   | .andn wd dst a src => andn fr ss next wd dst a src
   | .shld wd dst src n => pair fr ss next true wd dst src n
   | .shrd wd dst src n => pair fr ss next false wd dst src n

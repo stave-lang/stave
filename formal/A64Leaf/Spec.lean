@@ -111,18 +111,19 @@ def isLeafTotal : Ir.Total → Bool
   | .addWrap | .subWrap | .mulWrap | .shlWrap | .shrWrap
   | .addSat | .subSat | .mulSat
   | .and | .or | .xor | .not
-  | .rotl | .rotr | .clz | .ctz | .bswap | .reverseBits
-  | .eq | .ne | .lt | .le | .gt | .ge => true
-  | .popcount | .mulWide | .checkedAdd | .checkedSub | .checkedMul => false
+  | .rotl | .rotr | .popcount | .clz | .ctz | .bswap | .reverseBits
+  | .eq | .ne | .lt | .le | .gt | .ge | .mulWide => true
+  | .checkedAdd | .checkedSub | .checkedMul => false
 
 def isLeafOp : Ir.Op → Bool
   | .arith o => isLeafArith o
   | .total o => isLeafTotal o
   | .cast .exact | .cast .wrap | .cast .sat => true
-  | .select => true
+  | .select | .get => true
   | .load | .store => true
   | .addrField _ | .addrEnumField _ _ | .addrElem => true
   | .checkBounds | .panic _ => true
+  | .threadBlock => true
   | _ => false
 
 def isLeafA64Instr : A64.Instr → Bool
@@ -148,6 +149,7 @@ def isLeafA64Instr : A64.Instr → Bool
   | .ldr _ _ _ | .ldrs _ _ _ _ | .str _ _ _ => true
   | .ldp _ _ _ _ | .stp _ _ _ _ => true
   | .hint .nop => true
+  | .mrs _ .tpidr_el0 => true
   | _ => false
 
 def trapKindCode : Ir.TrapKind → Nat
@@ -341,7 +343,7 @@ def runTrapStub (c : Code) (tenv : TrapEnv) (stubPc : BitVec 64)
     | none => none
 
 def leafStop (c : Code) (tenv : TrapEnv) (exitLr : BitVec 64) (s : A64.State) : Prop :=
-  s.pc = exitLr ∨ (decodeTrapStub c tenv s.pc).isSome = true
+  (s.pc = exitLr ∧ c.inBounds exitLr 1 = false) ∨ (decodeTrapStub c tenv s.pc).isSome = true
 
 private theorem isMovImmW01_spec {instr : A64.Instr} (h : isMovImmW01 instr = true) :
     (∃ op rd imm16 hw, instr = .movWide op .w rd imm16 hw ∧ (rd = 0#5 ∨ rd = 1#5)) ∨
@@ -423,6 +425,41 @@ theorem runMovsAndBl_preserves_sp (fuel : Nat) (s s' : A64.State)
 
 theorem runMovsAndBl_preserves_mem (fuel : Nat) (s s' : A64.State)
     (h : runMovsAndBl fuel s = some s') : s'.mem = s.mem := by
+  induction fuel generalizing s with
+  | zero => simp [runMovsAndBl] at h
+  | succ n ih =>
+    unfold runMovsAndBl at h
+    split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h
+        · simp at h
+        · rename_i imm26 _
+          unfold A64.execInstr at h
+          simp only [Option.some.injEq] at h
+          subst h
+          unfold A64.State.setPc A64.State.writeGpr
+          split <;> rfl
+        · rename_i instr _ _
+          split at h
+          · rename_i his
+            rcases isMovImmW01_spec his with ⟨op, rd, imm16, hw, rfl, _⟩ | ⟨rd, nb, immr, imms, wmask, tmask, rfl, h01, hdm⟩
+            · unfold A64.execInstr at h
+              have := ih _ h
+              rw [this]
+              unfold A64.advance A64.State.setPc A64.State.writeGpr
+              split <;> rfl
+            · rcases h01 with rfl | rfl <;>
+              · simp only [A64.execInstr, hdm] at h
+                have := ih _ h
+                rw [this]
+                unfold A64.advance A64.State.setPc A64.State.writeGprSp A64.State.writeGpr A64.State.setNzcv
+                split <;> simp [A64.LogicOp.setsFlags]
+          · simp at h
+
+theorem runMovsAndBl_preserves_sysregs (fuel : Nat) (s s' : A64.State)
+    (h : runMovsAndBl fuel s = some s') : s'.sysregs = s.sysregs := by
   induction fuel generalizing s with
   | zero => simp [runMovsAndBl] at h
   | succ n ih =>

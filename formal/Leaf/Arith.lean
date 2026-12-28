@@ -209,30 +209,66 @@ def chooseMul (k p : Nat) : Nat × Nat :=
   let l := (k - 1).log2 + 1
   chooseGo l (2 ^ (64 + l) / k) ((2 ^ (64 + l) + 2 ^ (64 + l - p)) / k)
 
+def chooseMul32 (k p : Nat) : Nat × Nat :=
+  let l := (k - 1).log2 + 1
+  chooseGo l (2 ^ (32 + l) / k) ((2 ^ (32 + l) + 2 ^ (32 + l - p)) / k)
+
+def hiMul (x86 : Bool) (op : SymBin) (a : SymExpr) (c : BitVec 64) : SymExpr :=
+  if x86 then bin op .x (.const c) a else bin op .x a (.const c)
+
 def shrOpt (op : SymBin) (e : SymExpr) (j : Nat) : SymExpr := if j = 0 then e else bin op .x e (.const (BitVec.ofNat 64 j))
 
-def quoU (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
+def quoU (x86 : Bool) (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
   let m := (chooseMul k n).1
   let sh := (chooseMul k n).2
   if decide (m < 2 ^ 64) && decide (sh < 64) && decide (2 ^ (64 + sh) ≤ m * k) && decide ((m * k - 2 ^ (64 + sh)) * 2 ^ n ≤ 2 ^ (64 + sh)) then
-    some (shrOpt .lsr (bin .umulh .x a (.const (BitVec.ofNat 64 m))) sh)
+    some (shrOpt .lsr (hiMul x86 .umulh a (BitVec.ofNat 64 m)) sh)
   else if decide (2 ^ 64 ≤ m) && decide (m < 2 ^ 65) && decide (1 ≤ sh ∧ sh < 64) && decide (2 ^ (64 + sh) ≤ m * k) &&
       decide ((m * k - 2 ^ (64 + sh)) * 2 ^ n ≤ 2 ^ (64 + sh)) then
-    let t := bin .umulh .x a (.const (BitVec.ofNat 64 (m - 2 ^ 64)))
+    let t := hiMul x86 .umulh a (BitVec.ofNat 64 (m - 2 ^ 64))
     some (shrOpt .lsr (bin .add .x t (bin .lsr .x (bin .sub .x a t) (.const (BitVec.ofNat 64 1)))) (sh - 1))
   else none
 
-def quoS (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
+def signFix (x86 : Bool) (q a : SymExpr) : SymExpr :=
+  if x86 then bin .add .x q (bin .lsr .x a (.const 63#64)) else bin .sub .x q (bin .asr .x a (.const 63#64))
+
+def quoS (x86 : Bool) (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
   let m := (chooseMul k (n - 1)).1
   let sh := (chooseMul k (n - 1)).2
   if decide (m < 2 ^ 63) && decide (sh < 64) && decide (2 ^ (64 + sh) < m * k) && decide ((m * k - 2 ^ (64 + sh)) * 2 ^ (n - 1) ≤ 2 ^ (64 + sh)) then
-    some (bin .sub .x (shrOpt .asr (bin .smulh .x a (.const (BitVec.ofNat 64 m))) sh) (bin .asr .x a (.const 63#64)))
+    some (signFix x86 (shrOpt .asr (hiMul x86 .smulh a (BitVec.ofNat 64 m)) sh) a)
   else none
 
-def divMagic (rem s : Bool) (n : Nat) (a : SymExpr) (c : BitVec 64) : Option Out :=
+def quoU32 (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
+  let m := (chooseMul32 k n).1
+  let sh := (chooseMul32 k n).2
+  if decide (sh < 32) && decide (2 ^ (32 + sh) ≤ m * k) && decide ((m * k - 2 ^ (32 + sh)) * 2 ^ n ≤ 2 ^ (32 + sh)) then
+    if m * 2 ^ n ≤ 2 ^ 64 then
+      some (bin .lsr .x (bin .mul .x a (.const (BitVec.ofNat 64 m))) (.const (BitVec.ofNat 64 (32 + sh))))
+    else if n = 32 ∧ 2 ^ 32 ≤ m ∧ m < 2 ^ 33 then
+      let t := bin .lsr .x (bin .mul .x a (.const (BitVec.ofNat 64 (m - 2 ^ 32)))) (.const (BitVec.ofNat 64 32))
+      some (bin .lsr .x (bin .add .x t a) (.const (BitVec.ofNat 64 sh)))
+    else none
+  else none
+
+def quoS32 (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
+  let m := (chooseMul32 k (n - 1)).1
+  let sh := (chooseMul32 k (n - 1)).2
+  if decide (m < 2 ^ 32) && decide (sh < 32) && decide (2 ^ (32 + sh) < m * k) &&
+      decide ((m * k - 2 ^ (32 + sh)) * 2 ^ (n - 1) ≤ 2 ^ (32 + sh)) then
+    some (signFix true (bin .asr .x (bin .mul .x a (.const (BitVec.ofNat 64 m))) (.const (BitVec.ofNat 64 (32 + sh)))) a)
+  else none
+
+def quoOf (x86 s : Bool) (n : Nat) (a : SymExpr) (k : Nat) : Option SymExpr :=
+  if x86 && n != 64 then (if s then quoS32 n a k else quoU32 n a k)
+  else if s then quoS x86 n a k else quoU x86 n a k
+
+def subMul (x86 : Bool) (a q : SymExpr) (c : BitVec 64) : SymExpr :=
+  if x86 then bin .add .x (.bin .mul .x q (.const (-c))) a else bin .sub .x a (.bin .mul .x q (.const c))
+
+def divMagic (x86 rem s : Bool) (n : Nat) (a : SymExpr) (c : BitVec 64) : Option Out :=
   if 1 < c.toNat ∧ c.toNat < 2 ^ 63 then
-    (if s then quoS n a c.toNat else quoU n a c.toNat).map
-      (fun q => ⟨[], if rem then bin .sub .x a (.bin .mul .x q (.const c)) else q⟩)
+    (quoOf x86 s n a c.toNat).map (fun q => ⟨[], if rem then subMul x86 a q c else q⟩)
   else none
 
 def divRem (x86 rem s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=
@@ -240,7 +276,7 @@ def divRem (x86 rem s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=
   | some c =>
     match (if s then divPow x86 rem a c else divConst rem a c) with
     | some o => some o
-    | none => if x86 then none else divMagic rem s n a c
+    | none => divMagic x86 rem s n a c
   | none => divVar x86 rem s n a b
 
 def below (n : Nat) : SymExpr → Bool
@@ -313,7 +349,7 @@ def arithCore (x86 : Bool) (o : Ir.Arith) (s : Bool) (n : Nat) (a b : SymExpr) :
       | some c => if negImm s c then addSubArm false s n a (.const (-c)) else addSubArm true s n a b
       | none => addSubArm true s n a b
   | .mul => if x86 then mulX64 s n a b else mulArm s n a b
-  | .div => if x86 && decide (32 ≤ n) && !isLit b then none else divRem x86 false s n a b
+  | .div => if x86 && decide (32 ≤ n) && !(s && decide (n = 32)) && !isLit b then none else divRem x86 false s n a b
   | .rem => divRem x86 true s n a b
   | .neg => negStep x86 s n a
   | .shl => shiftStep x86 false s n a b
@@ -362,11 +398,12 @@ def satEdge (e : SymExpr) : SymExpr := bin .xor .x (bin .asr .x e (.const 63#64)
 
 def sat64 (x86 s : Bool) (o : SatOp) (a b : SymExpr) : Option SymExpr :=
   if s then
-    if x86 then none
-    else match o with
-      | .add => some (.ite (.addOv .x a b) (satEdge a) (bin .add .x a b))
-      | .sub => some (.ite (.subOv .x a b) (satEdge a) (bin .sub .x a b))
-      | .mul => some (.ite (.cmp .eq .x (bin .smulh .x a b) (.bin .asr .x (bin .mul .x a b) (.const 63#64)))
+    match o with
+    | .add => some (.ite (.addOv .x a b) (satEdge a) (bin .add .x a b))
+    | .sub => some (.ite (.subOv .x a b) (satEdge a) (bin .sub .x a b))
+    | .mul =>
+      if x86 then some (.ite (.mulOv true 64 a b) (satEdge (bin .xor .x a b)) (bin .mul .x a b))
+      else some (.ite (.cmp .eq .x (bin .smulh .x a b) (.bin .asr .x (bin .mul .x a b) (.const 63#64)))
           (bin .mul .x a b) (satEdge (bin .xor .x a b)))
   else match o with
     | .add => if x86 then some (.ite (.addCarry .x a b) (.const (-1#64)) (bin .add .x a b))
@@ -385,18 +422,39 @@ def wrapShift (x86 shr s : Bool) (n : Nat) (a b : SymExpr) : Option SymExpr :=
       some (if k = 0#64 then a else shiftE shr s false n a (.const k))
     | none => some (shiftE shr s false n a (bin .and (if x86 then .w else .x) b (.const (BitVec.ofNat 64 (n - 1)))))
 
-def countOf (x86 : Bool) (o : Ir.Total) (n : Nat) (a : SymExpr) : Option SymExpr :=
+def onlyBits (s : Bool) (n : Nat) (a : SymExpr) : SymExpr := if s && decide (n < 64) then simpConst (.un (.zext n) .x a) else a
+
+def countOf (x86 : Bool) (o : Ir.Total) (s : Bool) (n : Nat) (a : SymExpr) : Option SymExpr :=
+  let z := onlyBits s n a
   match o with
+  | .popcount =>
+    if x86 || decide (n = 64) then some (.un .ones .x z)
+    else if n = 32 then some (.un .ones .w a)
+    else some (.un .ones .x (bin .and .x a (.const (BitVec.ofNat 64 (2 ^ n - 1)))))
   | .clz =>
-    if x86 then none
+    if x86 then
+      some (bin .sub .x (.const (BitVec.ofNat 64 (n - 1)))
+        (.ite (.cmp .eq .x z zero) (.const (-1#64)) (.bin .sub .x (.const 63#64) (.un .clz .x z))))
     else if n = 64 then some (.un .clz .x a)
     else if n = 32 then some (low (.un .clz .w (low a)))
     else some (low (bin .sub .w (low (.un .clz .w (low (bin .and .x a (.const (BitVec.ofNat 64 (2 ^ n - 1))))))) (.const (BitVec.ofNat 64 (32 - n)))))
   | .ctz =>
-    if n = 64 then some (.un .clz .x (.un .rbit .x a))
+    if x86 then some (.ite (.cmp .eq .x z zero) (.const (BitVec.ofNat 64 n)) (.un .clz .x (.un .rbit .x z)))
+    else if n = 64 then some (.un .clz .x (.un .rbit .x a))
     else if n = 32 then some (low (.un .clz .w (low (.un .rbit .w (low a)))))
     else some (low (.un .clz .w (low (.un .rbit .w (low (bin .or .w (low a) (.const (BitVec.ofNat 64 (2 ^ n)))))))))
   | _ => none
+
+def satCast (s : Bool) (m : Nat) (t : Bool) (n : Nat) (a : SymExpr) : SymExpr :=
+  let r := if topOf s m ≤ topOf t n then a
+    else .ite (.cmp (if s then .slt else .ult) .x (lit (topOf t n)) a) (lit (topOf t n)) a
+  if botOf t n ≤ botOf s m then r else .ite (.cmp .slt .x r (lit (botOf t n))) (lit (botOf t n)) r
+
+def wideOf (s : Bool) (n : Nat) (a b : SymExpr) : SymExpr × SymExpr :=
+  if n = 64 then (bin (if s then .smulh else .umulh) .x a b, bin .mul .x a b)
+  else
+    let p := bin .mul .x a b
+    (bin (if s then .asr else .lsr) .x p (.const (BitVec.ofNat 64 n)), norm s n p)
 
 def totalOf (x86 : Bool) (o : Ir.Total) (s : Bool) (n : Nat) (a b : SymExpr) : Option SymExpr :=
   match o with

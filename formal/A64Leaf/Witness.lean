@@ -87,9 +87,9 @@ def compressBoundBadCode : Code where
   bytes := encodeWitnessBytes [0xd280_00e1#32, 0x9ac1_2401#32, 0x8b01_0000#32, 0x9101_0000#32, 0xd65f_03c0#32]
 
 def compressBoundLayout : Layout where
-  codeSpan := ⟨0x1000#64, 20⟩
-  frameSpan := ⟨0x2000#64, 0⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 20, []⟩
+  frameSpan := ⟨0x2000#64, 0, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x4000#64
   frameMode := .frameless
 
@@ -142,10 +142,10 @@ theorem witness_compress_bound_u64_entry :
     simp only [Option.some.injEq] at ht
     subst ht; rfl
   · exact ⟨rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, rfl⟩
-  · intro _ h; nomatch h
+  · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · intro _ hi; simp [compressBoundLayout] at hi
+  · exact ⟨fun _ hi => by simp [compressBoundLayout] at hi, rfl⟩
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with
@@ -179,7 +179,7 @@ private def irNoLoads (M : Ir.Module) (s : Ir.State) : Bool :=
       match M.block? fr.fn fr.blk with
       | some b =>
           match b.insts[fr.pos]? with
-          | some i => i.op != .load
+          | some i => i.op != .load && i.op != .threadBlock
           | none => true
       | none => true
   | [] => true
@@ -203,11 +203,8 @@ private theorem allLoadedBytesInit_of_noLoads {M : Ir.Module} {s : Ir.State}
       | some i =>
         rw [hi] at h
         dsimp only at h
-        have hne : (i.op == .load) = false := by
-          cases hq : (i.op == .load) with
-          | false => rfl
-          | true => exfalso; simp [bne, hq] at h
-        simp [hb, hi, hne]
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at h
+        simp [hb, hi, h.1, h.2]
 
 private def irRunAndRet (M : Ir.Module) (n : Nat) (s : Ir.State) (v : Int) : Bool :=
   match irRunSteps M n s with
@@ -571,9 +568,9 @@ def sumToHint : FnHint :=
     ] }
 
 def sumToLayout : Layout where
-  codeSpan := ⟨0x1000#64, 40⟩
-  frameSpan := ⟨0x2000#64, 0⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 40, []⟩
+  frameSpan := ⟨0x2000#64, 0, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x4000#64
   frameMode := .frameless
 
@@ -607,10 +604,10 @@ theorem witness_sum_to_u64_entry :
     simp only [Option.some.injEq] at ht
     subst ht; rfl
   · exact ⟨rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, rfl⟩
-  · intro _ h; nomatch h
+  · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · intro _ hi; simp [sumToLayout] at hi
+  · exact ⟨fun _ hi => by simp [sumToLayout] at hi, rfl⟩
   · intro _ h; nomatch h
   · intro k t v ht hv
     cases k with

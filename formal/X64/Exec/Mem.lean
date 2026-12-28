@@ -65,5 +65,6 @@ def execMem (s : State) (next : BitVec 64) (i : MemInstr) : Exec State :=
     if isWide wd then (s.writeOpd next wd dst (lowX (s.xmm src))).map (·.go next)
     else .error .unmodeled
   | .xmovLow dst src => .ok ((s.setX dst (joinX 0#64 (lowX (s.xmm src)))).go next)
+  | .fsLoad dst disp => (s.readMem .q (s.fs + disp)).map (fun v => (s.setReg dst v).go next)
 
 end X64

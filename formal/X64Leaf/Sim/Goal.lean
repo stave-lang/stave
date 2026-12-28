@@ -23,6 +23,8 @@ structure Ctx where
   a0 : X64.State
   cuts : List CutSpec
   blocks : Array Ir.Block
+  rr : X64.Reg
+  lone : Bool
 
 namespace Ctx
 
@@ -32,18 +34,23 @@ abbrev fr (X : Ctx) : Frame := X.L.frame
 
 def ret (X : Ctx) : BitVec 64 := retAddr X.L X.a0
 
-def Stop (X : Ctx) : X64.State → Prop := leafStop X.c X.tenv X.ret
+def Stop (X : Ctx) : X64.State → Prop :=
+  match X.lone with
+  | true => leafStop X.c X.tenv X.ret
+  | false => fun s => (decodeTrapStub X.c X.tenv s.rip).isSome = true
 
 end Ctx
 
 structure LeafOk (X : Ctx) : Prop where
   body : X.M.body? X.f = some X.blocks
   ops : checkLeafBodyOps X.M X.blocks = .ok ()
-  cuts : resolveCuts X.M X.c X.hint X.tenv X.f = .ok (X.L.frame, X.cuts)
-  block : ∀ cs ∈ X.cuts, checkBlock X.cfg X.M X.f X.c X.tenv X.L.frame X.cuts X.blocks cs = .ok ()
+  cuts : resolveCuts X.M X.c X.hint X.tenv X.f X.L.frame.inn = .ok (X.L.frame, X.cuts)
   layout : X.L.Ok X.c
-  retOut : X.c.inBounds X.ret 1 = false
+  retOut : X.lone = true → X.c.inBounds X.ret 1 = false
   sp : X.a0.gprs X64.Reg.rsp = X.L.entrySp
+
+def BlockOk (X : Ctx) (cs : CutSpec) : Prop :=
+  checkBlock X.rr X.cfg X.M X.f X.c X.tenv X.L.frame X.cuts X.blocks cs = .ok ()
 
 def irCount (ws : List SymWrite) : Nat := (SymWriteIr ws).length
 
@@ -77,13 +84,14 @@ structure LogOk (X : Ctx) (ρ : SymEnv) (ss : SymState) : Prop where
 
 structure BlockEnv (X : Ctx) (ρ : SymEnv) (base : MemFn) : Prop where
   layout : X.L.Ok X.c
-  retOut : X.c.inBounds X.ret 1 = false
+  retOut : X.lone = true → X.c.inBounds X.ret 1 = false
   entry : ρ.vars entryVar = X.L.entrySp
   ret : ρ.vars retVar = X.ret
   orig : ∀ r ∈ calleeSaved, ρ.vars (origVar r) = X.a0.gprs r
   zero : ρ.memAt 0 = base
   code : CodeLoaded X.c base
   frame : FrameMapped X.L base
+  thread : ρ.vars A64Leaf.threadVar = X.L.thread
 
 structure MachRel (ρ : SymEnv) (base : MemFn) (ss : SymState) (a : X64.State) : Prop where
   pc : a.rip = ss.pc
@@ -92,6 +100,8 @@ structure MachRel (ρ : SymEnv) (base : MemFn) (ss : SymState) (a : X64.State) :
   flags : FlagsRel ρ ss.flags a.flags
   mem : a.mem = applySymWrites ρ base ss.writes
   memId : ss.memId = irCount ss.writes
+  junk : ∀ n, ss.draws + n < junkMax → a.junk n = ρ.vars (junkVar (ss.draws + n))
+  fs : a.fs = ρ.vars A64Leaf.threadVar
 
 structure SymNext (ss ss' : SymState) (next : BitVec 64) : Prop where
   pc : ss'.pc = next
@@ -218,6 +228,7 @@ structure CallMade (X : Ctx) (a a' : X64.State) (h : BitVec 64) (k : Ir.TrapKind
   rsp : a'.gprs X64.Reg.rsp = a.gprs X64.Reg.rsp - 8#64
   regs : ∀ r ∈ calleeSaved, a'.gprs r = a.gprs r
   mem : ∃ back, a'.mem = X64.storeRaw a.mem .q (a.gprs X64.Reg.rsp - 8#64) back
+  fs : a'.fs = a.fs
 
 def StubEnd (X : Ctx) (a : X64.State) (stub : TrapStub) (t : Term) : Prop :=
   match stub, t with
@@ -239,7 +250,7 @@ structure PathsGoal : Prop where
 def PairLogs : Prop :=
   ∀ (X : Ctx) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
     (ρ : SymEnv) (m' : Ir.Mem),
-    LeafOk X → checkMatchPair X.M X.f X.fr cuts ci blk ao io = .ok () →
+    LeafOk X → checkMatchPair X.rr X.M X.f X.fr cuts ci blk ao io = .ok () →
     evalSymCond ρ ao.cond = true → evalSymCond ρ io.cond = true →
     io.end_ ≠ .unreachable → CanonIntsOk ρ ci → ρ.vars entryVar = X.L.entrySp → IrFacts X.L X.c ρ io m' →
     LogOk X ρ ao.state
@@ -255,7 +266,7 @@ inductive JumpTo (X : Ctx) (cuts : List CutSpec) (ae : OutcomeEnd) (s : Ir.State
     Prop where
   | cut (cs : CutSpec) (e : Ir.Env) : cs ∈ cuts → Through X.W X.M s (initState X.f cs.blk e m') →
       CutRelX64 X.T X.L X.c X.f cs X.a0 (initState X.f cs.blk e m') a' → JumpTo X cuts ae s m' a'
-  | ret (v : Option Ir.Val) : StopsWith X.W X.M s (.ret v m') → ExitRelX64 X.M X.f X.L X.c X.a0 v m' a' →
+  | ret (v : Option Ir.Val) : StopsWith X.W X.M s (.ret v m') → ExitAtX64 X.rr X.M X.f X.L X.c X.a0 v m' a' →
       JumpTo X cuts ae s m' a'
   | trap (k : Ir.TrapKind) (site : Option Nat) : StopsWith X.W X.M s (.trap k site m') → TrapHere X ae k site m' a' →
       JumpTo X cuts ae s m' a'
@@ -264,7 +275,7 @@ inductive JumpTo (X : Ctx) (cuts : List CutSpec) (ae : OutcomeEnd) (s : Ir.State
 def PairEnd (X : Ctx) (ρ : SymEnv) (ae : OutcomeEnd) (ie : A64Leaf.IrSymEnd) (m' : Ir.Mem)
     (a' : X64.State) : Prop :=
   match ie with
-  | .ret val => ∀ v, RetVal X.M X.f ρ val v → ExitRelX64 X.M X.f X.L X.c X.a0 v m' a'
+  | .ret val => ∀ v, RetVal X.M X.f ρ val v → ExitAtX64 X.rr X.M X.f X.L X.c X.a0 v m' a'
   | .jump _ _ => True
   | .trap k site => TrapHere X ae k site m' a'
   | .unreachable => True
@@ -272,7 +283,7 @@ def PairEnd (X : Ctx) (ρ : SymEnv) (ae : OutcomeEnd) (ie : A64Leaf.IrSymEnd) (m
 def PairEnds : Prop :=
   ∀ (X : Ctx) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
     (ρ : SymEnv) (base : MemFn) (m' : Ir.Mem) (a' : X64.State),
-    LeafOk X → checkMatchPair X.M X.f X.fr cuts ci blk ao io = .ok () →
+    LeafOk X → checkMatchPair X.rr X.M X.f X.fr cuts ci blk ao io = .ok () →
     evalSymCond ρ ao.cond = true → evalSymCond ρ io.cond = true →
     CanonIntsOk ρ ci → BlockEnv X ρ base → IrFacts X.L X.c ρ io m' → LogOk X ρ ao.state →
     MachRel ρ base (Outcome.last X ao) a' → EndAt X X.cuts ao.end_ a' →
@@ -310,8 +321,9 @@ def BlockStarts : Prop :=
 
 def FrameIsHint : Prop :=
   ∀ (M : Ir.Module) (c : Code) (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) (fr : Frame)
-    (cuts : List CutSpec), resolveCuts M c hint tenv f = .ok (fr, cuts) →
-    fr = frameOfHint hint ∧ fr.ok = true ∧ isLeafTarget M.tab.target = true ∧ c.base.toNat % 16 = 0
+    (cuts : List CutSpec) (inn : Nat), resolveCuts M c hint tenv f inn = .ok (fr, cuts) →
+    fr = { frameOfHint hint with inn := inn } ∧ fr.ok = true ∧ isLeafTarget M.tab.target = true ∧ c.base.toNat % 16 = 0 ∧
+      (4096 ≤ fr.locals → fr.climbed c = true)
 
 structure CutGoal : Prop where
   frame : FrameIsHint
@@ -324,7 +336,7 @@ def IrForeverGoal : Prop :=
     LeafOk X → X.blocks[blk]? = some b →
     runIrInsts X.M X.f blk X.blocks nn b.insts.toList 0 env .tt [] [] 0 = .ok outs →
     IrEnvFindRel X.T ρ0 e env → IrEnvMemLe 0 env → NonNegVarsOk ρ0 nn →
-    MemRel X.L X.c m (ρ0.memAt 0) → IrForeverInit X.W X.M (initState X.f blk e m) →
+    MemRel X.L X.c m (ρ0.memAt 0) → ρ0.vars A64Leaf.threadVar = X.L.thread → IrForeverInit X.W X.M (initState X.f blk e m) →
     ∃ io ∈ outs, ∃ ρ m' tgt args e', ρ.vars = ρ0.vars ∧ ρ.memAt 0 = ρ0.memAt 0 ∧
       evalSymCond ρ io.cond = true ∧ IrFacts X.L X.c ρ io m' ∧ io.end_ = .jump tgt args ∧
       ArgVals X.T ρ args e' ∧ IrForeverInit X.W X.M (initState X.f tgt e' m')
@@ -343,6 +355,34 @@ def Reaches (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEn
   | .ret v m => ReachRet M f L c tenv a0 a v m
   | .trap k site m => ReachTrap L c tenv a0 a k site m
   | .wrong _ => True
+
+def ReachesAt (rr : X64.Reg) (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEnv)
+    (a0 a : X64.State) : Ir.End → Prop
+  | .ret v m => ∃ a', ReachStop (leafStop c tenv (retAddr L a0)) a a' ∧ ExitAtX64 rr M f L c a0 v m a'
+  | .trap k site m => ReachTrap L c tenv a0 a k site m
+  | .wrong _ => True
+
+def Reached (X : Ctx) (a : X64.State) : Ir.End → Prop
+  | .ret v m => ∃ a', ReachStop X.Stop a a' ∧ ExitAtX64 X.rr X.M X.f X.L X.c X.a0 v m a'
+  | .trap k site m => ∃ a' t, ReachStop X.Stop a a' ∧ runTrapStub X.c X.tenv a' = some t ∧
+      TrapRelX64 X.tenv X.L X.c X.a0 k site m t
+  | .wrong _ => True
+
+theorem Reached.at_ {cfg : CheckConfig} {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {c : Code} {hint : A64Leaf.FnHint}
+    {tenv : TrapEnv} {L : Layout} {a0 a : X64.State} {cuts : List CutSpec} {blocks : Array Ir.Block} {rr : X64.Reg}
+    {e : Ir.End} (h : Reached ⟨cfg, W, M, f, c, hint, tenv, L, a0, cuts, blocks, rr, true⟩ a e) :
+    ReachesAt rr M f L c tenv a0 a e := by
+  cases e with
+  | ret v m => exact h
+  | trap k site m => exact h
+  | wrong w => trivial
+
+theorem reachesAt_rax {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code} {tenv : TrapEnv} {a0 a : X64.State}
+    {e : Ir.End} (h : ReachesAt X64.Reg.rax M f L c tenv a0 a e) : Reaches M f L c tenv a0 a e := by
+  cases e with
+  | ret v m => obtain ⟨a', h1, h2⟩ := h; exact ⟨a', h1, exitAt_rax.mp h2⟩
+  | trap k site m => exact h
+  | wrong w => trivial
 
 def LeafSoundX64 : Prop :=
   ∀ (cfg : CheckConfig) (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (c : Code) (hint : A64Leaf.FnHint)

@@ -89,10 +89,22 @@ theorem step_unmapped_pc (s : State) (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s
   simp [ha, hm]
 
 theorem step_unknown_word_unmodeled (s : State) (w : BitVec 32)
-    (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s.pc = some w) (hd : decode w = none) :
-    step s = .unmodeled w s := by
+    (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s.pc = some w) (hd : decode w = none) (hv : decodeVec w = none)
+    (hq : decodeQuad w = none) : step s = .unmodeled w s := by
   unfold step isAligned
-  simp [ha, hm, hd]
+  simp [ha, hm, hd, hv, hq]
+
+theorem step_vec (s : State) (w : BitVec 32) (v : VecInstr)
+    (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s.pc = some w) (hd : decode w = none) (hv : decodeVec w = some v) :
+    step s = .next (advance (execVec s v)) := by
+  unfold step isAligned
+  simp [ha, hm, hd, hv]
+
+theorem step_quad (s : State) (w : BitVec 32) (q : QuadInstr)
+    (ha : s.pc.toNat % 4 = 0) (hm : s.readU32 s.pc = some w) (hd : decode w = none) (hv : decodeVec w = none)
+    (hq : decodeQuad w = some q) : step s = execQuad s q := by
+  unfold step isAligned
+  simp [ha, hm, hd, hv, hq]
 
 def isBranch : Instr → Bool
   | .b _         => true
@@ -235,9 +247,9 @@ theorem cas_asks (s : State) (raw : BitVec 32) (mw : MemWidth)
   rcases hsp with h | h <;> simp [h, hal]
 
 theorem mrs_asks (s : State) (raw : BitVec 32) (rt : Reg) (sr : SysReg)
-    (hnzcv : sr ≠ .nzcv) :
+    (hnzcv : sr ≠ .nzcv) (hblock : sr ≠ .tpidr_el0) :
     execInstr s raw (.mrs rt sr) = .ask (.sysRead sr rt) s := by
-  cases sr <;> first | exact absurd rfl hnzcv | rfl
+  cases sr <;> first | exact absurd rfl hnzcv | exact absurd rfl hblock | rfl
 
 theorem msr_asks (s : State) (raw : BitVec 32) (sr : SysReg) (rt : Reg)
     (hnzcv : sr ≠ .nzcv) :
@@ -246,6 +258,9 @@ theorem msr_asks (s : State) (raw : BitVec 32) (sr : SysReg) (rt : Reg)
 
 theorem mrs_nzcv_steps (s : State) (raw : BitVec 32) (rt : Reg) :
     execInstr s raw (.mrs rt .nzcv) = .next (advance (s.writeGpr rt .x (s.readSysReg .nzcv))) := rfl
+
+theorem mrs_tpidr_steps (s : State) (raw : BitVec 32) (rt : Reg) :
+    execInstr s raw (.mrs rt .tpidr_el0) = .next (advance (s.writeGpr rt .x (s.sysregs .tpidr_el0))) := rfl
 
 theorem msr_nzcv_steps (s : State) (raw : BitVec 32) (rt : Reg) :
     execInstr s raw (.msr .nzcv rt) = .next (advance (s.writeSysReg .nzcv (s.readGpr rt .x))) := rfl
@@ -400,6 +415,6 @@ theorem example_unknown_word :
       else if a = 3#64 then some 0xff#8
       else none }
   refine ⟨s, 0xffff_ffff#32, ?_⟩
-  exact step_unknown_word_unmodeled s 0xffff_ffff#32 (by decide) (by rfl) (by decide)
+  exact step_unknown_word_unmodeled s 0xffff_ffff#32 (by decide) (by rfl) (by decide) (by decide) (by decide)
 
 end A64

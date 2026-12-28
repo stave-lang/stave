@@ -209,10 +209,7 @@ def report(records, lines):
     pool = [r for r in emitted if r["status"] != "accept"]
     sets = []
     for r in pool:
-        s = {general(b) for b in r["blockers"]}
-        if r["call"]:
-            s.add("call")
-        sets.append((r, frozenset(s)))
+        sets.append((r, frozenset(general(b) for b in r["blockers"])))
     lines.append("")
     lines.append("static blockers of functions not accepted (a function counts under each of its own)")
     every = collections.Counter(b for _, s in sets for b in s)
@@ -254,14 +251,36 @@ def report(records, lines):
 
 
 def required(path):
+    groups = [(None, [])]
     with open(path) as f:
-        return [l.strip() for l in f if l.strip()]
+        for words in filter(None, (l.split() for l in f)):
+            if words[0] == "source":
+                groups.append((os.path.join(os.path.dirname(path), words[1]), []))
+            elif len(words) > 2 or len(words) == 2 and words[1] not in ("by=calls", "by=leaf"):
+                sys.exit(f"corpus: {path}: {' '.join(words)}")
+            else:
+                groups[-1][1].append((words[0], words[1] if len(words) == 2 else None))
+    return groups
 
 
-def missing_required(records, names):
+def ways(checker, inputs, names):
+    if not names:
+        return {}
+    with tempfile.NamedTemporaryFile("w") as f:
+        f.write("\n".join(names) + "\n")
+        f.flush()
+        r = subprocess.run([checker] + inputs + ["--names", f.name], capture_output=True, text=True)
+    if r.returncode not in (0, 1):
+        sys.exit(f"corpus: the checker ended with {r.returncode} on the named functions\n{r.stderr[-2000:]}")
+    return dict(re.findall(r"^ok (\S+) .*(by=\w+)$", r.stdout, re.M))
+
+
+def missing_required(records, names, found_ways):
     accepted = {r["sym"] for r in records if r["status"] == "accept"}
     out = []
-    for name in names:
+    for name, way in names:
+        if name in accepted and way and found_ways.get(name) != way:
+            out.append(f"{name}: accepted {found_ways.get(name, 'in no known way')}, not {way}, so it is lost for the contract")
         if name not in accepted:
             found = [r for r in records if r["sym"] == name]
             out.append(f"{name}: {found[0]['status']} {found[0]['detail']}" if found else f"{name}: no such function")
@@ -278,9 +297,27 @@ def main():
     ap.add_argument("--idle", type=float, default=30)
     ap.add_argument("--budget", type=float, default=0)
     args = ap.parse_args()
+    if args.require:
+        groups, bad, failed = required(args.require), [], False
+        for source, names in groups:
+            with tempfile.TemporaryDirectory() as td:
+                build(args.stave, source or args.source, td, source is None)
+                inputs = prepare(td)
+                records, stopped = check(args.x64leaf, inputs, args.idle, None)
+                found_ways = ways(args.x64leaf, inputs, [name for name, way in names if way])
+            failed = failed or bool(stopped) or not names or any(r["status"] == "crash" for r in records)
+            bad += missing_required(records, names, found_ways)
+        for line in bad:
+            print(f"NOT ACCEPTED {line}")
+        print(f"required {sum(len(names) for _, names in groups)}, not accepted {len(bad)}")
+        if bad:
+            print(f"the checker must accept every function named in {args.require}: look at the new code first. "
+                  f"If it is right, teach formal/X64Leaf/Check.lean the new form, or take the name out of the list "
+                  f"and say so in the pull request")
+        sys.exit(1 if bad or failed else 0)
     with tempfile.TemporaryDirectory() as td:
         out = args.out or td
-        build(args.stave, args.source, out, bool(args.require))
+        build(args.stave, args.source, out, False)
         deadline = time.time() + args.budget if args.budget else None
         records, stopped = check(args.x64leaf, prepare(out), args.idle, deadline)
         if args.out:
@@ -290,16 +327,6 @@ def main():
                                                        r["tag"], r["detail"], r["extra"], ";".join(r["blockers"]),
                                                        f"{r['seconds']:.2f}")) + "\n")
         failed = bool(stopped) or not records or any(r["status"] == "crash" for r in records)
-        if args.require:
-            bad = missing_required(records, required(args.require))
-            for line in bad:
-                print(f"NOT ACCEPTED {line}")
-            print(f"required {len(required(args.require))}, not accepted {len(bad)}")
-            if bad:
-                print(f"the checker must accept every function named in {args.require}: look at the new code first. "
-                      f"If it is right, teach formal/X64Leaf/Check.lean the new form, or take the name out of the list "
-                      f"and say so in the pull request")
-            sys.exit(1 if bad or failed else 0)
         lines = [f"stopped early: {stopped}"] if stopped else []
         print("\n".join(report(records, lines)))
         sys.exit(1 if failed else 0)

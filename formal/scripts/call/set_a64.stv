@@ -1,0 +1,101 @@
+import std.env;
+import std.io;
+
+struct Three { pub a: u64, pub b: u64, pub c: u64 }
+
+impl Copy for Three {}
+
+pub rec fn is_even(n: u64) -> bool {
+    if n == 0 {
+        return true;
+    }
+    return !is_odd(n - 1);
+}
+
+pub rec fn is_odd(n: u64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    return !is_even(n - 1);
+}
+
+pub rec fn down(n: u64, k: u64) -> u64 {
+    if n == 0 {
+        return k;
+    }
+    let r = down(n - 1, k +% n);
+    return r ^ n;
+}
+
+pub rec fn nine(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64) -> u64 {
+    if a == 0 {
+        return b +% c +% d +% e +% f +% g +% h +% i;
+    }
+    let r = nine(a - 1, c, d, e, f, g, h, i, b);
+    return r ^ a;
+}
+
+pub fn ten(a: u64, b: u64) -> u64 {
+    let r = nine(a, b, 2, 3, 4, 5, 6, 7, a +% b);
+    return r +% b;
+}
+
+pub rec fn three(n: u64, x: u64) -> Three {
+    if n == 0 {
+        return Three.{ a: x, b: n, c: x +% 1 };
+    }
+    let t = three(n - 1, x);
+    return Three.{ a: t.b, b: t.c, c: t.a };
+}
+
+pub rec fn put_down(p: &mut u64, n: u64) {
+    if n == 0 {
+        return;
+    }
+    *p = *p +% n;
+    put_down(p, n - 1);
+    *p = *p ^ n;
+}
+
+pub fn twice(a: u64, b: u64) -> u64 {
+    let r = down(a, b);
+    let q = down(b, r);
+    return r +% q;
+}
+
+pub fn sum_down(a: u64, n: u64) -> u64 {
+    let mut s = a;
+    let mut i: u64 = 0;
+    while i < n {
+        s = s +% down(i, s);
+        i = i +% 1;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let n = env.count();
+    let k = n as u64;
+    let mut acc: u64 = 0;
+    let f_even: [fn(u64) -> bool; 1] = [is_even];
+    if f_even[n - 1](k) { acc = acc +% 1; }
+    let f_odd: [fn(u64) -> bool; 1] = [is_odd];
+    if f_odd[n - 1](k) { acc = acc +% 2; }
+    let f_down: [fn(u64, u64) -> u64; 1] = [down];
+    acc = acc +% f_down[n - 1](k, 5);
+    let f_nine: [fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64; 1] = [nine];
+    acc = acc +% f_nine[n - 1](k, 1, 2, 3, 4, 5, 6, 7, 8);
+    let f_ten: [fn(u64, u64) -> u64; 1] = [ten];
+    acc = acc +% f_ten[n - 1](k, 1);
+    let f_three: [fn(u64, u64) -> Three; 1] = [three];
+    let t = f_three[n - 1](k, 1);
+    acc = acc +% t.a +% t.b +% t.c;
+    let f_put: [fn(&mut u64, u64); 1] = [put_down];
+    f_put[n - 1](&mut acc, k);
+    let f_twice: [fn(u64, u64) -> u64; 1] = [twice];
+    acc = acc +% f_twice[n - 1](k, 3);
+    let f_sum: [fn(u64, u64) -> u64; 1] = [sum_down];
+    acc = acc +% f_sum[n - 1](k, 3);
+    io.print(f"{acc}\n");
+    return 0;
+}

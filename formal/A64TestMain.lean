@@ -85,7 +85,7 @@ def makeState (mapWord : Bool) (word : BitVec 32) (pc sp : BitVec 64)
     pc := pc
     nzcv := Nzcv.ofBitVec nzcv
     mem := memFn
-    sysregs := fun _ => 0#64 }
+    sysregs := fun | .tpidr_el0 => 0x0000ffff5ca1ab1e#64 | _ => 0#64 }
 
 def fmtRegs (s : State) : String :=
   let rec go : Nat → Nat → List String → List String
@@ -117,7 +117,10 @@ def runStepLine (line : String) : IO (Except String String) := do
   | some word, some pc, some sp, some nzcv, some memBase, some memBytes =>
     let mapWord := modeStr == "1"
     let s := makeState mapWord word pc sp nzcv regs memBase memBytes
-    match step s with
+    let out : StepOut := match (s.readU32 s.pc).filter fun w => (decode w).isNone && ((decodeVec w).isSome || (decodeQuad w).isSome) with
+      | some w => .unmodeled w s
+      | none => step s
+    match out with
     | .next s' =>
       let out := s!"next {fmtHex64 s'.pc} {fmtHex64 s'.sp} {fmtHexN s'.nzcv.toBitVec.toNat 1} {fmtRegs s'} {fmtMem s' memBase memBytes.size}"
       return .ok out

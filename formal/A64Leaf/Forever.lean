@@ -18,6 +18,14 @@ def EndReached (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : Tra
       A64StepsToTerm c tenv (readReg a0 A64.Reg.lr) k a aTerm ∧ TrapRel tenv L c a0 kind site m aTerm
   | .wrong _ => False
 
+def EndReachedAt (rr : A64.Reg) (M : Ir.Module) (f : Ir.FnId) (L : Layout) (c : Code) (tenv : TrapEnv)
+    (a0 a : A64.State) : Ir.End → Prop
+  | .ret v m => ∃ (k : Nat) (a' : A64.State),
+      A64StepsToTerm c tenv (readReg a0 A64.Reg.lr) k a (.ret a') ∧ ExitAt rr M f L c a0 v m a'
+  | .trap kind site m => ∃ (k : Nat) (aTerm : A64Term),
+      A64StepsToTerm c tenv (readReg a0 A64.Reg.lr) k a aTerm ∧ TrapRel tenv L c a0 kind site m aTerm
+  | .wrong _ => False
+
 def GoesWrong (W : Ir.World) (M : Ir.Module) (s : Ir.State) : Prop :=
   ∃ w, Ir.Ends W M s [] (.wrong w)
 
@@ -75,24 +83,25 @@ theorem forever_not_stop {Stop : A64.State → Prop} {k : Nat} {a b : A64.State}
     exact ih hb ⟨fun i => g (i + 1), rfl, fun i => hg (i + 1)⟩
 
 theorem forever_not_term {c : Code} {tenv : TrapEnv} {a0 : A64.State} {k : Nat} {t : A64Term}
+    (ho : c.inBounds (readReg a0 A64.Reg.lr) 1 = false)
     (h : A64StepsToTerm c tenv (readReg a0 A64.Reg.lr) k a0 t) (hf : RunsForever c tenv a0 a0) :
     False := by
   cases t with
-  | ret a' => exact forever_not_stop h.1 (.inl h.2) hf
+  | ret a' => exact forever_not_stop h.1 (.inl ⟨h.2, ho⟩) hf
   | brk imm a' => obtain ⟨_, _, _, hs, hd, _⟩ := h; exact forever_not_stop hs (.inr hd) hf
   | udf imm a' => obtain ⟨_, _, _, hs, hd, _⟩ := h; exact forever_not_stop hs (.inr hd) hf
   | callTrap hpc k s a' =>
     obtain ⟨_, _, _, _, _, hs, hd, _⟩ := h; exact forever_not_stop hs (.inr hd) hf
 
 private theorem jump_of {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {L : Layout} {c : Code}
-    {tenv : TrapEnv} {cuts : List CutSpec} {setup : Bool} {a0 a : A64.State} {n : RunLen} {k : Nat}
-    (h : BlockStepRes W M f L c tenv cuts setup a0 n (fun _ => False) k a) :
+    {tenv : TrapEnv} {cuts : List CutSpec} {setup : Bool} {known : Known} {a0 a : A64.State}
+    {n : RunLen} {k : Nat} (h : BlockStepRes W M f L c tenv cuts setup known a0 n (fun _ => False) k a) :
     ∃ cs env m a' n', cs ∈ cuts ∧ (cs.blk = 0 → setup = false) ∧ n' < n ∧
       A64StepsUntil (leafStop c tenv (readReg a0 A64.Reg.lr)) k a a' ∧
       CutRel M.tab.types L c f cs a0 ⟨[⟨f, cs.blk, 0, env, [], .none⟩], m⟩ a' ∧
-      IrEndsInitN W M n' ⟨[⟨f, cs.blk, 0, env, [], .none⟩], m⟩ (fun _ => False) := by
+      IrEndsInitN W M n' ⟨[⟨f, cs.blk, 0, env, [], .none⟩], m⟩ (fun _ => False) ∧ known.Holds cs.blk env a' := by
   cases h with
-  | jump cs' env m' a' n' h1 h2 h3 h4 h5 h6 => exact ⟨cs', env, m', a', n', h1, h2, h3, h4, h5, h6⟩
+  | jump cs' env m' a' n' h1 h2 h3 h4 h5 h6 h7 => exact ⟨cs', env, m', a', n', h1, h2, h3, h4, h5, h6, h7⟩
   | ret _ _ _ hend => exact hend.elim
   | trap _ _ _ _ hend => exact hend.elim
 
@@ -112,53 +121,63 @@ section Leaf
 variable {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : FnHint} {tenv : TrapEnv}
   {f : Ir.FnId} {L : Layout} {W : Ir.World} {args : List Ir.Val} {m0 : Ir.Mem} {a0 : A64.State}
 
-theorem leaf_forever (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+theorem closedAt_forever {rr : A64.Reg} (hCheck : checkClosedAt rr cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
     (h : IrForeverInit W M (initLeafIrState M f args m0)) : RunsForever c tenv a0 a0 := by
-  obtain ⟨cuts, setup, hstart, hblock⟩ := checkLeaf_blocks (W := W) hCheck hfm hEntry
+  obtain ⟨cuts, setup, known, _, hstart, hblock⟩ := checkClosedAt_blocks (W := W) hCheck hfm hEntry
   let P : A64.State → Prop := fun a => ∃ k, 0 < k ∧
-    BlockStepRes W M f L c tenv cuts setup a0 .inf (fun _ => False) k a
+    BlockStepRes W M f L c tenv cuts setup known a0 .inf (fun _ => False) k a
   refine forever_of_blocks (P := P) ?_ (hstart (fun _ => False) .inf (fun _ h => h) h)
   intro a ⟨k, hk, hres⟩
-  obtain ⟨cs, env, m, a', n', hmem, hno, hlt, hst, hcut, hruns⟩ := jump_of hres
+  obtain ⟨cs, env, m, a', n', hmem, hno, hlt, hst, hcut, hruns, hknown⟩ := jump_of hres
   cases RunLen.lt_inf hlt
-  exact ⟨k, a', hk, hst, hblock _ (fun _ h => h) .inf cs env m a' hmem hno hcut hruns⟩
+  exact ⟨k, a', hk, hst, hblock _ (fun _ h => h) .inf cs env m a' hmem hno hcut hruns hknown⟩
 
-theorem leaf_one_step (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+theorem closed_forever (hCheck : checkClosed cfg M c hint tenv f = .ok ())
+    (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
+    (h : IrForeverInit W M (initLeafIrState M f args m0)) : RunsForever c tenv a0 a0 :=
+  closedAt_forever hCheck hfm hEntry h
+
+theorem closed_one_step (hCheck : checkClosed cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
     {s : Ir.State} (hr : IrRunsInit W M (initLeafIrState M f args m0) s)
     (hi : AllLoadedBytesInit M s) : ¬ IrNotOneStep W M s := by
   intro hno
-  obtain ⟨cuts, setup, hstart, hblock⟩ := checkLeaf_blocks (W := W) hCheck hfm hEntry
+  obtain ⟨cuts, setup, known, hrr, hstart, hblock⟩ := checkClosedAt_blocks (W := W) hCheck hfm hEntry
   have hall : ∀ (j k : Nat) (a : A64.State),
-      ¬ BlockStepRes W M f L c tenv cuts setup a0 (.fin j) (fun _ => False) k a := by
+      ¬ BlockStepRes W M f L c tenv cuts setup known a0 (.fin j) (fun _ => False) k a := by
     intro j
     induction j using Nat.strongRecOn with
     | ind j ih =>
       intro k a hres
-      obtain ⟨cs, env, m, a', n', hmem, hno, hlt, _, hcut, hruns⟩ := jump_of hres
+      obtain ⟨cs, env, m, a', n', hmem, hno, hlt, _, hcut, hruns, hknown⟩ := jump_of hres
       obtain ⟨j', rfl, hj⟩ := RunLen.lt_fin hlt
-      obtain ⟨k', _, hnext⟩ := hblock _ (fun _ h => h) _ cs env m a' hmem hno hcut hruns
+      obtain ⟨k', _, hnext⟩ := hblock _ (fun _ h => h) _ cs env m a' hmem hno hcut hruns hknown
       exact ih j' hj k' a' hnext
   obtain ⟨n, hn⟩ := irRunsInit_to_N hr
   obtain ⟨k, _, hres⟩ := hstart (fun _ => False) (.fin n) (fun _ h => h) ⟨s, hn, hi, .inr hno⟩
   exact hall n k a0 hres
 
-theorem leaf_next (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+theorem leaf_forever (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
-    {s : Ir.State} (hr : IrRunsInit W M (initLeafIrState M f args m0) s)
-    (hi : AllLoadedBytesInit M s) :
-    (∃ s', ∀ ch, Ir.step W.toFixed M ch s = .next s') ∨
-    ∃ e, ∀ ch, Ir.step W.toFixed M ch s = .fin e := by
-  have hno := leaf_one_step (W := W) hCheck hfm hEntry hr hi
-  have hsame : ∀ ch ch', Ir.step W.toFixed M ch s = Ir.step W.toFixed M ch' s :=
-    fun ch ch' => Classical.byContradiction fun h => hno (.inl ⟨ch, ch', h⟩)
-  let c0 : Ir.Choice := ⟨false, [], fun _ => 0⟩
-  cases h : Ir.step W.toFixed M c0 s with
-  | next s' => exact .inl ⟨s', fun ch => (hsame ch c0).trans h⟩
-  | fin e => exact .inr ⟨e, fun ch => (hsame ch c0).trans h⟩
-  | ask _ _ _ => exact (hno (.inr ⟨c0, ⟨fun _ k => (by rw [h] at k; cases k), fun _ k => (by rw [h] at k; cases k)⟩⟩)).elim
-  | noChoice => exact (hno (.inr ⟨c0, ⟨fun _ k => (by rw [h] at k; cases k), fun _ k => (by rw [h] at k; cases k)⟩⟩)).elim
+    (h : IrForeverInit W M (initLeafIrState M f args m0)) : RunsForever c tenv a0 a0 := by
+  obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
+  exact closed_forever hck hfm (closed_entry (close_same hM) hEntry) ((close_goal W M M' f hM).forever args m0 h)
+
+theorem leaf_no_ask (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+    (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
+    {s : Ir.State} (hr : IrRunsInit W M (initLeafIrState M f args m0) s) (hi : AllLoadedBytesInit M s)
+    {ch : Ir.Choice} {o : Ir.Ask} {as : List Ir.Val} {k : List UInt8 → Ir.Mem → Ir.State}
+    (hst : Ir.step W.toFixed M ch s = .ask o as k) : False := by
+  obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
+  obtain ⟨xs, bs, g, H⟩ := Leaf.Live.mapped_of_close (close_live hM)
+  obtain ⟨s', hr', hs⟩ := H.runsInit (s' := initLeafIrState M' f args m0) (by rw [H.init]; exact .refl _) hr
+  have ho := H.step W.toFixed ch hs
+  rw [hst] at ho
+  refine closed_one_step (W := W) hck hfm (closed_entry (close_same hM) hEntry) hr' (H.loaded hs hi)
+    (.inr ⟨ch, ?_, ?_⟩)
+  · intro t ht; rw [ht] at ho; exact ho
+  · intro t ht; rw [ht] at ho; exact ho
 
 theorem leaf_ends (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0) {e : Ir.End}
@@ -190,12 +209,12 @@ theorem IrRunsInit.snoc {a b s : Ir.State} (h : IrRunsInit W M a b) (k : IrStepI
   | here _ => exact .more k (.here _)
   | more hs _ ih => exact .more hs (ih k)
 
-theorem leaf_machine_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+theorem closed_machine_run (hCheck : checkClosed cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0) :
     GoesWrong W M (initLeafIrState M f args m0) ∨
     EndsReached W M f L c tenv a0 (initLeafIrState M f args m0) a0 ∨
     (Ir.Forever W M (initLeafIrState M f args m0) ∧ RunsForever c tenv a0 a0) := by
-  obtain ⟨cuts, setup, hstart, hblock⟩ := checkLeaf_blocks (W := W) hCheck hfm hEntry
+  obtain ⟨cuts, setup, known, hrr, hstart, hblock⟩ := checkClosedAt_blocks (W := W) hCheck hfm hEntry
   let D : Ir.State → A64.State → Prop := fun s a => GoesWrong W M s ∨ EndsReached W M f L c tenv a0 s a
   have back : ∀ {s s' : Ir.State} {a a' : A64.State} {k : Nat}, Ir.Plus W M s s' →
       A64StepsUntil (leafStop c tenv (readReg a0 A64.Reg.lr)) k a a' → D s' a' → D s a := by
@@ -204,19 +223,19 @@ theorem leaf_machine_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     · exact .inl ⟨w, hw.pre hs.runs⟩
     · exact .inr ⟨e, he.pre hs.runs, hr.pre ha⟩
   let Q : Ir.State → A64.State → Prop := fun s a => ¬ D s a ∧ ∃ k, 0 < k ∧
-    BlockStepRes W M f L c tenv cuts setup a0 (.after s 0) (fun e => Ir.Ends W M s [] e) k a
+    BlockStepRes W M f L c tenv cuts setup known a0 (.after s 0) (fun e => Ir.Ends W M s [] e) k a
   have next : ∀ s a, Q s a → ∃ s' a' k, Ir.Plus W M s s' ∧ 0 < k ∧
       A64StepsUntil (leafStop c tenv (readReg a0 A64.Reg.lr)) k a a' ∧ Q s' a' := by
     intro s a ⟨hn, k, hk, hres⟩
     cases hres with
-    | ret v m a' he hst hexit => exact (hn (.inr ⟨_, he, k, a', hst, hexit⟩)).elim
+    | ret v m a' he hst hexit => exact (hn (.inr ⟨_, he, k, a', hst, exitAt_zero.mp (hrr ▸ hexit)⟩)).elim
     | trap kind site m t he hst htrap => exact (hn (.inr ⟨_, he, k, t, hst, htrap⟩)).elim
-    | jump cs env m a' n' hmem hno hlt hst hcut hruns =>
+    | jump cs env m a' n' hmem hno hlt hst hcut hruns hknown =>
       obtain ⟨j, rfl, hj⟩ := RunLen.lt_after hlt
       have hp := hruns.1.plus hj
       have hn' : ¬ D _ a' := fun h => hn (back hp hst h)
       obtain ⟨k', hk', hnext⟩ := hblock (fun e => Ir.Ends W M _ [] e) (fun w h => hn' (.inl ⟨w, h⟩))
-        (.after _ 0) cs env m a' hmem hno hcut ⟨.here, fun _ h => h⟩
+        (.after _ 0) cs env m a' hmem hno hcut ⟨.here, fun _ h => h⟩ hknown
       exact ⟨_, a', k, hp, hk, hst, hn', k', hk', hnext⟩
   by_cases hd : D (initLeafIrState M f args m0) a0
   · rcases hd with h | h
@@ -232,6 +251,22 @@ theorem leaf_machine_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
       obtain ⟨s', a', k, _, hk, hst, h'⟩ := next s a h
       exact ⟨k, a', hk, hst, s', h'⟩) ⟨_, hq⟩
 
+theorem leaf_machine_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
+    (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0) :
+    GoesWrong W M (initLeafIrState M f args m0) ∨
+    EndsReached W M f L c tenv a0 (initLeafIrState M f args m0) a0 ∨
+    (Ir.Forever W M (initLeafIrState M f args m0) ∧ RunsForever c tenv a0 a0) := by
+  obtain ⟨M', hM, hck⟩ := accepted_closed hCheck
+  have C := close_goal W M M' f hM
+  rcases closed_machine_run (W := W) hck hfm (closed_entry (close_same hM) hEntry) with ⟨w, h⟩ | ⟨e, h, hr⟩ | ⟨h, hr⟩
+  · exact .inl ⟨w, C.back _ _ _ h⟩
+  · refine .inr (.inl ⟨e, C.back _ _ _ h, ?_⟩)
+    cases e with
+    | ret v m => obtain ⟨k, a', hs, he⟩ := hr; exact ⟨k, a', hs, closed_exit (close_same hM) he⟩
+    | trap kind site m => exact hr
+    | wrong w => exact hr
+  · exact .inr (.inr ⟨C.backForever _ _ h, hr⟩)
+
 theorem leaf_runs_init (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
     (hinit : ReadsInit W M (initLeafIrState M f args m0)) {s s' : Ir.State} {tr : List Ir.Event}
@@ -244,9 +279,7 @@ theorem leaf_runs_init (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     | silent hst =>
       obtain ⟨h1, h2⟩ := ih (hr.snoc ⟨hinit _ hr, _, hst⟩)
       exact ⟨h1, h2⟩
-    | outside hst _ =>
-      rcases leaf_next (W := W) hCheck hfm hEntry hr (hinit _ hr) with ⟨_, h1⟩ | ⟨_, h1⟩ <;>
-        · rw [h1] at hst; cases hst
+    | outside hst _ => exact (leaf_no_ask hCheck hfm hEntry hr (hinit _ hr) hst).elim
 
 theorem leaf_every_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     (hfm : L.frameMode = hint.frameMode) (hEntry : EntryRel M f L c args m0 a0)
@@ -261,8 +294,7 @@ theorem leaf_every_run (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
     exact ⟨h1, leaf_ends (W := W) hCheck hfm hEntry ⟨s, ch, h2, hinit _ h2, hs⟩⟩
   · intro tr o as m ⟨s, ch, k, hr, hs, _⟩
     obtain ⟨_, h2⟩ := leaf_runs_init hCheck hfm hEntry hinit hr (.here _)
-    rcases leaf_next (W := W) hCheck hfm hEntry h2 (hinit _ h2) with ⟨_, h1⟩ | ⟨_, h1⟩ <;>
-      · rw [h1] at hs; cases hs
+    exact leaf_no_ask hCheck hfm hEntry h2 (hinit _ h2) hs
   · intro ⟨g, h0, hg⟩
     have hstep : ∀ i, IrRunsInit W M (initLeafIrState M f args m0) (g i) →
         IrStepInit W M (g i) (g (i + 1)) := by
@@ -301,7 +333,7 @@ theorem leaf_forever_iff (hCheck : checkLeaf cfg M c hint tenv f = .ok ())
   refine ⟨(leaf_every_run hCheck hfm hEntry hinit).2.2, fun hf => ?_⟩
   rcases leaf_machine_run (W := W) hCheck hfm hEntry with h | ⟨e, _, hr⟩ | ⟨h, _⟩
   · exact (hright h).elim
-  · exact (hr.not_forever fun hs => forever_not_term hs hf).elim
+  · exact (hr.not_forever fun hs => forever_not_term hEntry.outside hs hf).elim
   · exact h
 
 end Leaf
@@ -378,9 +410,9 @@ def hint : FnHint :=
     locs := [{ val := 1, place := .regX 1, lo := 0x04, hi := 0x0c }] }
 
 def layout : Layout where
-  codeSpan := ⟨0x1000#64, 12⟩
-  frameSpan := ⟨0x2000#64, 0⟩
-  guardSpan := ⟨0x3000#64, 4096⟩
+  codeSpan := ⟨0x1000#64, 12, []⟩
+  frameSpan := ⟨0x2000#64, 0, []⟩
+  guardSpan := ⟨0x3000#64, 4096, []⟩
   entrySp := 0x4000#64
   frameMode := .frameless
 
@@ -409,10 +441,10 @@ theorem entry : EntryRel module 0 layout code [] Ir.Mem.empty initState := by
   · intro _ h; nomatch h
   · intro _ h; cases h
   · exact ⟨rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide, rfl⟩
-  · intro _ h; nomatch h
+  · exact ⟨rfl, fun _ h => nomatch h⟩
   · intro _ _; rfl
   · intro _ h; nomatch h
-  · intro _ hi; simp [layout] at hi
+  · exact ⟨fun _ hi => by simp [layout] at hi, rfl⟩
   · intro _ h; nomatch h
   · intro k t v ht _
     simp at ht
