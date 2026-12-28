@@ -1,0 +1,93 @@
+import std.io;
+import std.string;
+import std.vec;
+
+unsafe("signatures of unistd.h and sys/stat.h, the same on Linux and macOS") extern "C" {
+    fn symlink(to: *const u8, at: *const u8) -> i32;
+    fn mkfifo(path: *const u8, mode: u32) -> i32;
+}
+
+const N: usize = 3000;
+
+fn name(i: usize) -> string.String {
+    let mut s = f"{i}";
+    let pad = i * 7 % 240;
+    for _ in 0..pad { s.push_str("x"); }
+    if i % 5 == 0 { s.push_str("é漢"); }
+    return s;
+}
+
+fn number(b: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { break; }
+        n = n * 10 + ((b[i] - 48) as usize);
+    }
+    return n;
+}
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn letter(k: io.Kind) -> &str {
+    return if k.is_dir() then "dir" else if k.is_file() then "file" else "other";
+}
+
+fn put(to: &[u8], at: &[u8]) -> bool {
+    return unsafe("both end in NUL") symlink(&to[0] as *const u8, &at[0] as *const u8) == 0;
+}
+
+fn main() -> i32 {
+    io.create_dir_all("many").unwrap();
+    if io.read_dir("many").unwrap().len() != 0 { return bad("an empty directory"); }
+    for i in 0..N {
+        let s = name(i);
+        if i % 3 == 0 { io.create_dir_all(f"many/{s}").unwrap(); } else { io.write_file(f"many/{s}", b"").unwrap(); }
+    }
+    let got = io.read_dir("many").unwrap();
+    let count = got.len();
+    if count != N { return bad(f"{count} entries"); }
+    let mut seen = vec.Vec::<bool>.zeroed(N);
+    for e in &got {
+        let k = number(e.name.as_slice());
+        if k >= N || seen[k] { return bad("an entry twice or unknown"); }
+        seen[k] = true;
+        let want = name(k);
+        if !e.name.as_slice().eq(want.as_bytes()) { return bad("a name"); }
+        if e.kind.is_dir() != (k % 3 == 0) || e.kind.is_file() != (k % 3 != 0) { return bad("a kind"); }
+    }
+    for e in &got {
+        let s = name(number(e.name.as_slice()));
+        if e.kind.is_dir() { io.remove_dir(f"many/{s}").unwrap(); } else { io.remove_file(f"many/{s}").unwrap(); }
+    }
+    if io.read_dir("many").unwrap().len() != 0 { return bad("entries after their removal"); }
+    io.remove_dir("many").unwrap();
+
+    io.write_file("1file", b"").unwrap();
+    io.create_dir_all("2dir").unwrap();
+    if !put(b"1file\0", b"3lfile\0") || !put(b"2dir\0", b"4ldir\0") || !put(b"gone\0", b"5ldang\0") || !put(b"6loop\0", b"6loop\0") { return bad("symlink"); }
+    let fifo = b"7fifo\0";
+    if unsafe("fifo ends in NUL") mkfifo(&fifo[0] as *const u8, 384) != 0 { return bad("mkfifo"); }
+    io.write_file(".8hidden", b"").unwrap();
+    let mix = io.read_dir(".").unwrap();
+    for want in 1usize..9 {
+        for e in &mix {
+            let b = e.name.as_slice();
+            let first: usize = if b[0] == 46 then 1 else 0;
+            if number(&b[first..b.len()]) != want { continue; }
+            let k = letter(e.kind);
+            io.print(f"{want} {k}\n");
+        }
+    }
+    let total = mix.len();
+    io.print(f"{total}\n");
+    let mut null = false;
+    for e in &io.read_dir("/dev").unwrap() {
+        if e.name.as_slice().eq(b"null") { null = !e.kind.is_file() && !e.kind.is_dir(); }
+    }
+    if !null { return bad("/dev/null"); }
+    if io.read_dir("/").unwrap().len() == 0 { return bad("/"); }
+    return 0;
+}

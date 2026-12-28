@@ -1,0 +1,74 @@
+import oscall.sys;
+import std.bytes;
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn fstat(fd: i32, st: *mut u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn fstatat(dirfd: i32, path: *const u8, st: *mut u64, flags: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn getattrlistbulk(fd: i32, want: *const u32, buf: *mut u8, len: usize, options: u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn fsync(fd: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn fchmod(fd: i32, mode: u16) -> i32 without(alloc, trap, rec, lock, block);
+    fn mkdirat(dirfd: i32, path: *const u8, mode: u16) -> i32 without(alloc, trap, rec, lock, block);
+    fn renameat(olddir: i32, old: *const u8, newdir: i32, new: *const u8) -> i32 without(alloc, trap, rec, lock, block);
+    fn unlinkat(dirfd: i32, path: *const u8, flags: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize without(alloc, trap, rec, lock, block);
+    fn utimensat(dirfd: i32, path: *const u8, times: *const i64, flags: i32) -> i32 without(alloc, trap, rec, lock, block);
+}
+
+pub const RETURNED: u32 = 0x8000_0000;
+pub const ERROR: u32 = 0x2000_0000;
+pub const KIND: u32 = 8;
+pub const NAME: u32 = 1;
+const MAP_COUNT: u32 = 5;
+
+pub fn stat_fd(fd: i32, d: &mut [u64; 18]) -> isize {
+    return sys.done(unsafe("syscall: fstat(2) writes a struct stat of 144 bytes into d, lent exclusively") fstat(fd, d as *mut [u64; 18] as *mut u64));
+}
+
+pub fn stat_at(dirfd: i32, path: &bytes.CStr, flags: u32, d: &mut [u64; 18]) -> isize {
+    return sys.done(unsafe("syscall: fstatat(2) reads the C string path and writes a struct stat of 144 bytes into d, lent exclusively") fstatat(dirfd, path.at() as *const u8, d as *mut [u64; 18] as *mut u64, flags as% i32));
+}
+
+pub fn entries(fd: i32, to: &mut [u8]) -> isize {
+    let want: [u32; 6] = [MAP_COUNT, RETURNED | ERROR | KIND | NAME, 0, 0, 0, 0];
+    let n = to.len();
+    if n == 0 { return sys.WRONG; }
+    return sys.done(unsafe("syscall: getattrlistbulk(2) reads the attrlist of 24 bytes in want and writes at most n bytes from the first of to, lent exclusively") getattrlistbulk(fd, &want as *const [u32; 6] as *const u32, &mut to[0] as *mut u8, n, 0));
+}
+
+pub fn sync(fd: i32) -> isize {
+    return sys.done(unsafe("syscall: fsync(2) takes no memory") fsync(fd));
+}
+
+pub fn set_mode(fd: i32, mode: u16) -> isize {
+    return sys.done(unsafe("syscall: fchmod(2) takes no memory") fchmod(fd, mode));
+}
+
+pub fn make_dir(dirfd: i32, path: &bytes.CStr, mode: u16) -> isize {
+    return sys.done(unsafe("syscall: mkdirat(2) reads the C string path and no other memory") mkdirat(dirfd, path.at() as *const u8, mode));
+}
+
+pub fn rename(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr) -> isize {
+    return sys.done(unsafe("syscall: renameat(2) reads the C strings old and new and no other memory") renameat(olddir, old.at() as *const u8, newdir, new.at() as *const u8));
+}
+
+pub fn unlink(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return sys.done(unsafe("syscall: unlinkat(2) reads the C string path and no other memory") unlinkat(dirfd, path.at() as *const u8, flags as% i32));
+}
+
+pub fn read_link(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left());
+    let r = unsafe("syscall: readlinkat(2) reads the C string path and writes at most n bytes from p, which to lends exclusively") readlinkat(dirfd, path.at() as *const u8, p, n);
+    if r < 0 { return sys.failed(); }
+    if (r as% usize) > n { return sys.BROKEN; }
+    return unsafe("view: r is at most n, and readlinkat wrote the first r bytes of to") to.took(r);
+}
+
+pub fn touch(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return sys.done(unsafe("syscall: utimensat(2) reads the C string path; its times pointer is null, so it reads no other memory") utimensat(dirfd, path.at() as *const u8, 0usize as *const i64, flags as% i32));
+}
+
+pub fn lent(to: &mut bytes.Room) -> &mut [u8] from to {
+    let mut parts: [usize; 2] = [to.at() as usize, to.left()];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [u8];
+    return unsafe("view: a slice reference is (data pointer, length); to lends its left() bytes from at() exclusively while the result lives") q.read();
+}

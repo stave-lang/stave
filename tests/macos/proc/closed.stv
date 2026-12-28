@@ -1,0 +1,35 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+unsafe("signatures of fcntl.h and unistd.h") extern "C" {
+    fn close(fd: i32) -> i32 without(alloc, trap);
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32 without(alloc, trap);
+}
+
+fn open_files() -> i32 {
+    let mut set: i32 = 0;
+    for fd in 0i32..256 {
+        if unsafe("F_GETFD takes no argument and no memory") fcntl(fd, 1, 0i32) >= 0 {
+            set = set | (if fd < 6 then 1i32 << fd else 64);
+        }
+    }
+    return set;
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return 100 + open_files(); }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    for fd in 0i32..256 {
+        let _ = unsafe("close(2) takes no memory; this program uses no open file from here on") close(fd);
+    }
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("child"));
+    let a = process.run_image("closed", image.as_slice(), args.as_slice(), "", false, 0).unwrap().exit;
+    let b = process.run_image("closed", image.as_slice(), args.as_slice(), "", true, 0).unwrap().exit;
+    if a != 107 { return a; }
+    if b != 107 { return b + 1; }
+    return open_files() + 50;
+}

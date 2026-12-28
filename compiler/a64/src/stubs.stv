@@ -461,6 +461,21 @@ pub fn thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> 
     return func(img, mem.str_bytes(THREAD), &code);
 }
 
+pub fn macos_thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    let blk = cg.xr(28);
+    cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -32)))?;
+    cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
+    cg.ck(a.str(inst.MemSize.X, blk, inst.Addr.Off(cg.SP, 16)))?;
+    cg.ck(a.ldr(inst.MemSize.X, blk, inst.Addr.Off(cg.xr(0), 0)))?;
+    a.bl_sym(target);
+    cg.ck(a.ldr(inst.MemSize.X, blk, inst.Addr.Off(cg.SP, 16)))?;
+    cg.ck(a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 32)))?;
+    a.ret();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(THREAD), &code);
+}
+
 // `__stave_fmod(x: f64, y: f64) -> f64` in `d0`, clobbering `x0..x10` and `v2`.
 pub fn fmod_code(bti: bool) -> Result<asm.FuncCode, cg.Fault> {
     let mut a = entry_asm(bti);

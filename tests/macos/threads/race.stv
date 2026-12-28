@@ -1,0 +1,19 @@
+import std.atomic;
+import std.debug;
+import std.io;
+
+static READY: atomic.U64 = atomic.U64.new(0);
+
+fn fail(n: u64) {
+    let _ = READY.fetch_add(1);
+    while READY.load() < n {}
+    debug.assert(READY.load() == 0, "all at once");
+}
+
+fn main() {
+    io.print("before\n");
+    scope {
+        for _ in 0..8u64 { spawn { fail(8); } }
+    }
+    io.print("after\n");
+}

@@ -1,0 +1,142 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+
+const MIB: usize = 1_048_576;
+
+unsafe("signatures of fcntl.h, stdlib.h, sys/stat.h, and unistd.h") extern "C" {
+    fn abort() -> never without(alloc, trap);
+    fn close(fd: i32) -> i32 without(alloc, trap);
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32 without(alloc, trap);
+    fn mkdir(path: *const u8, mode: u16) -> i32 without(alloc, trap);
+}
+
+fn open_files() -> i32 {
+    let mut n: i32 = 0;
+    for fd in 0i32..256 {
+        if unsafe("F_GETFD takes no argument and no memory") fcntl(fd, 1, 0i32) >= 0 { n = n + 1; }
+    }
+    return n;
+}
+
+fn say() -> i32 {
+    for i in 0..env.count() {
+        let s = env.arg(i).unwrap();
+        io.print(f"argument {s}\n");
+    }
+    match env.var("TOLD") {
+        Option.Some(s) => { io.print(f"told {s}\n"); }
+        Option.None => { io.print("told nothing\n"); }
+    }
+    let n = io.read_all(0).unwrap().len();
+    io.print(f"input {n}\n");
+    io.eprint("the other pipe\n");
+    return 7;
+}
+
+fn big() -> i32 {
+    let mut b = vec.Vec::<u8>.new();
+    b.resize(MIB / 16, 120);
+    for _ in 0u32..16 {
+        io.write_all(1, b.as_slice()).unwrap();
+        io.write_all(2, b.as_slice()).unwrap();
+    }
+    return 0;
+}
+
+fn linger() -> i32 {
+    io.print("started\n");
+    let end = time.now_ns() + 20_000_000_000;
+    while time.now_ns() < end {}
+    return 0;
+}
+
+rec fn down(n: u64) -> u64 {
+    let pad: [u64; 32] = [n; 32];
+    return down(n +% 1) +% pad[(n % 32) as usize];
+}
+
+fn again() -> i32 {
+    let image = io.read_file(env.var("IMAGE").unwrap().as_str()).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("files"));
+    return process.run_image("again", image.as_slice(), args.as_slice(), "", true, 0).unwrap().exit + 40;
+}
+
+fn play(role: &[u8]) -> i32 {
+    match role {
+        b"say" => { return say(); }
+        b"big" => { return big(); }
+        b"linger" => { return linger(); }
+        b"files" => { return open_files(); }
+        b"again" => { return again(); }
+        b"here" => { return if io.write_file("in.txt", b"here").is_ok() then 0i32 else 1; }
+        b"null" => { return unsafe("address 16 is never mapped: the test wants the fault") *(16usize as *const i32); }
+        b"index" => { return role[role.len() + env.count()] as i32; }
+        b"deep" => { return (down(1) & 1) as% i32; }
+        b"abort" => { unsafe("abort(3) takes no memory") { abort(); } }
+        _ => { return 99; }
+    }
+}
+
+fn first_line(b: &[u8]) -> string.String {
+    let mut n: usize = 0;
+    while n < b.len() && b[n] != 10 { n = n + 1; }
+    let mut v = vec.Vec::<u8>.new();
+    v.extend_from_slice(&b[0..n]);
+    return string.String.from_utf8(v).unwrap();
+}
+
+fn show(what: &str, r: Result<process.Ran, io.Error>) {
+    match r {
+        Result.Ok(ran) => {
+            let (out, err) = (ran.stdout.len(), ran.stderr.len());
+            io.print(f"{what}: exit {ran.exit}, {out} and {err} bytes, late {ran.timed_out}\n");
+            if out < 1000 { io.write_all(1, ran.stdout.as_slice()).unwrap(); }
+            if err < 1000 {
+                let line = first_line(ran.stderr.as_slice());
+                io.eprint(f"{what}: {line}\n");
+            }
+        }
+        Result.Err(io.Error.Os(e)) => { io.print(f"{what}: error {e}\n"); }
+        Result.Err(e) => { io.print(f"{what}: {e}\n"); }
+    }
+}
+
+fn run(image: &[u8], role: &str, cwd: &str, limit: u64) {
+    let me = env.arg(0).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str(role));
+    args.push(string.String.new());
+    args.push(string.String.from_str("a b"));
+    let mut more = vec.Vec::<string.String>.new();
+    more.push(string.String.from_str("TOLD=a=b"));
+    more.push(f"IMAGE={me}");
+    show(role, process.run_image_env("name", image, args.as_slice(), cwd, more.as_slice(), true, limit));
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return play(env.arg(1).unwrap().as_bytes()); }
+    for fd in 3i32..256 {
+        let _ = unsafe("close(2) takes no memory; no file is open yet that this program needs") close(fd);
+    }
+    let file = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let image = file.as_slice();
+    let roles: [&str; 9] = ["say", "big", "files", "again", "null", "index", "deep", "abort", "none"];
+    for role in &roles { run(image, *role, "", 0); }
+    run(image, "linger", "", 300);
+    let sub = b"sub\0";
+    if unsafe("the path ends in 0") mkdir(&sub[0] as *const u8, 448) != 0 { return 1; }
+    run(image, "here", "sub", 0);
+    if io.read_file("sub/in.txt").unwrap().len() != 4 { return 2; }
+    run(image, "say", "missing", 0);
+    run(b"no program", "say", "", 0);
+    let none = vec.Vec::<string.String>.new();
+    show("name", process.run_image("a\0b", image, none.as_slice(), "", true, 0));
+    let left = open_files();
+    io.print(f"open {left}\n");
+    return 0;
+}

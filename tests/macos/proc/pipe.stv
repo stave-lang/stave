@@ -1,0 +1,15 @@
+import std.io;
+
+unsafe("signatures of unistd.h") extern "C" {
+    fn close(fd: i32) -> i32 without(alloc, trap);
+    fn pipe(ends: *mut i32) -> i32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let mut ends: [i32; 2] = [0; 2];
+    if unsafe("pipe(2) writes two i32 into ends") pipe(&mut ends as *mut [i32; 2] as *mut i32) != 0 { return 1; }
+    if unsafe("close(2) takes no memory") close(ends[0]) != 0 { return 2; }
+    io.print("before\n");
+    let _ = io.write_all(ends[1], b"x");
+    return 3;
+}

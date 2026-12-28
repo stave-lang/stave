@@ -1,0 +1,44 @@
+import std.atomic;
+import std.io;
+
+static WRONG: atomic.U64 = atomic.U64.new(0);
+static DONE: atomic.U64 = atomic.U64.new(0);
+static NEXT: atomic.U64 = atomic.U64.new(0);
+
+const THREADS: usize = 24;
+const ROUNDS: usize = 1500;
+
+fn work(t: usize) {
+    let path = f"s{t}";
+    let gone = f"none{t}";
+    for i in 0..ROUNDS {
+        match io.metadata(&path) {
+            Result.Ok(m) => { if m.size != (t as u64) + 1 || !m.kind.is_file() { let _ = WRONG.fetch_add(1); } }
+            Result.Err(_) => { let _ = WRONG.fetch_add(1); }
+        }
+        if io.kind(&gone).is_ok() || !io.kind(".").is_ok() { let _ = WRONG.fetch_add(1); }
+        if i % 100 == 0 {
+            match io.read_dir(".") {
+                Result.Ok(v) => { if v.len() != THREADS { let _ = WRONG.fetch_add(1); } }
+                Result.Err(_) => { let _ = WRONG.fetch_add(1); }
+            }
+        }
+        let _ = DONE.fetch_add(1);
+    }
+}
+
+fn main() -> i32 {
+    for t in 0..THREADS {
+        let path = f"s{t}";
+        io.write_file(&path, &b"abcdefghijklmnopqrstuvwxyz"[0..t + 1]).unwrap();
+    }
+    scope {
+        for _ in 0..THREADS {
+            spawn { work(NEXT.fetch_add(1) as usize); }
+        }
+    }
+    let wrong = WRONG.load();
+    let done = DONE.load();
+    io.print(f"wrong {wrong} done {done}\n");
+    return 0;
+}

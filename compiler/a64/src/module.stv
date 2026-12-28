@@ -424,6 +424,7 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     let cpu_fn = known_body(m, &kt, "runtime.cpu.init");
     let start_fn = known_body(m, &kt, "runtime.start.entry");
     let macos_entry_fn = if is_macos then path_body(m, "runtime.start.macos_entry") else cg.NONE;
+    let macos_sig_fn = if is_macos then path_body(m, "runtime.start.macos_signal") else cg.NONE;
     let c_entry_fn = known_body(m, &kt, stub.RUNTIME_C_ENTRY);
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
@@ -499,6 +500,8 @@ pub fn emit_with_bare_map(orig: &model.Module, release: bool, baseline: u64, no_
     if !is_none && !is_macos && sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), sig_fn))?; }
     let mut thread_sym = cg.NONE;
     if !is_none && !is_macos && thr_fn != cg.NONE { thread_sym = stubs.thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
+    if macos_sig_fn != cg.NONE { signal_sym = stubs.signal_stub(img, sym_of(func_syms.as_slice(), macos_sig_fn))?; }
+    if is_macos && thr_fn != cg.NONE { thread_sym = stubs.macos_thread_stub(img, sym_of(func_syms.as_slice(), thr_fn))?; }
     let fmod_sym = if no_fp || (is_none && !uses_fp_rem(m, tys.as_slice())) then cg.NONE else stubs.fmod(img)?;
     if is_macos {
         let target_sym = if macos_entry_fn != cg.NONE && m.main != cg.NONE then sym_of(func_syms.as_slice(), macos_entry_fn) else main_sym;

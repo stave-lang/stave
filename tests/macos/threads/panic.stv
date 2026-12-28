@@ -1,0 +1,20 @@
+import std.atomic;
+import std.io;
+
+static READY: atomic.U64 = atomic.U64.new(0);
+
+fn pick(xs: &[u64], i: u64) -> u64 {
+    return xs[i as usize];
+}
+
+fn main() {
+    io.print("before\n");
+    let mut out: [u64; 2] = [0; 2];
+    let xs = [1u64, 2, 3];
+    scope {
+        spawn { while READY.load() < 9 {} }
+        spawn { out[0] = pick(&xs, READY.load() + 3); }
+    }
+    let a = out[0];
+    io.print(f"after {a}\n");
+}

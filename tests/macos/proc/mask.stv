@@ -1,0 +1,20 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+unsafe("signature of sys/stat.h") extern "C" {
+    fn umask(mask: u16) -> u16 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return 7; }
+    let _ = unsafe("umask(2) takes no memory") umask(127);
+    let file = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    match process.run_image("mask", file.as_slice(), &args, "", true, 0) {
+        Result.Ok(ran) => { io.print(f"exit {ran.exit}\n"); }
+        Result.Err(e) => { io.print(f"{e}\n"); }
+    }
+    return 0;
+}

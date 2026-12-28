@@ -1,0 +1,38 @@
+import oscall.sys;
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn os_sync_wait_on_address(p: *mut u32, value: u64, size: usize, flags: u32) -> i32 without(alloc, trap, rec, lock);
+    fn os_sync_wait_on_address_with_timeout(p: *mut u32, value: u64, size: usize, flags: u32, clock: u32, ns: u64) -> i32 without(alloc, trap, rec, lock);
+    fn os_sync_wake_by_address_any(p: *mut u32, size: usize, flags: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn os_sync_wake_by_address_all(p: *mut u32, size: usize, flags: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn sched_yield() -> i32 without(alloc, trap, rec, lock, unsafe, block);
+}
+
+const WAKE: i32 = 1;
+const NOBODY: isize = -2;
+const TIMED_OUT: isize = -110;
+const WORD: usize = 4;
+const UPTIME: u32 = 32;
+const NS_PER_SEC: u64 = 1_000_000_000;
+
+pub unsafe("uaddr is an aligned u32 word that lives through the call and that only atomic steps touch; timeout is 0 or the address of a timespec of two words")
+fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize) -> isize without(trap) {
+    if op == WAKE {
+        if val == 0 { return 0; }
+        let r = if val == 1 then unsafe("lock: a wake uses the address alone and touches no memory there") os_sync_wake_by_address_any(uaddr, WORD, 0) else unsafe("lock: a wake uses the address alone and touches no memory there") os_sync_wake_by_address_all(uaddr, WORD, 0);
+        if r >= 0 { return 1; }
+        let e = sys.failed();
+        return if e == NOBODY then 0 else e;
+    }
+    if timeout == 0 {
+        return sys.done(unsafe("lock: the kernel compares the word with val and never writes it; it is aligned and lives through the call (this fn's obligation)") os_sync_wait_on_address(uaddr, val as u64, WORD, 0));
+    }
+    let ts = unsafe("lock: timeout is the address of a timespec of two words (this fn's obligation)") *(timeout as *const [u64; 2]);
+    let ns = ts[0] *| NS_PER_SEC +| ts[1];
+    if ns == 0 { return TIMED_OUT; }
+    return sys.done(unsafe("lock: the kernel compares the word with val and never writes it; it is aligned and lives through the call (this fn's obligation)") os_sync_wait_on_address_with_timeout(uaddr, val as u64, WORD, 0, UPTIME, ns));
+}
+
+pub fn yield_now() -> isize {
+    return sys.done(sched_yield());
+}

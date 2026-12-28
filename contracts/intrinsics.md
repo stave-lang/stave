@@ -143,6 +143,13 @@ and runs destructors.
 On `aarch64-macos` there is no `_start`: dyld calls `_main(argc, argv, envp)`, which keeps the caller's `x28` and calls
 `runtime.start.macos_entry(argc: i32, argv: usize, envp: usize) -> i32`. That maps main's stack over a guard, as
 on Linux, runs `main` on it, and returns the exit status to dyld, so that libSystem runs destructors.
+There `__stave_signal` cannot trust the interrupted `x28`, since libSystem uses it too, and calls
+`runtime.start.macos_signal(sig: usize, info: usize, uctx: usize)`. That asks `sigaltstack` for the signal stack of the
+thread; the page below it, at a multiple of 128 KiB, starts with the address of the thread's block (`runtime.proc.set_stack`
+writes it), which goes into `x28`. It gives `runtime.panic.on_signal` the three words of Linux's `siginfo_t`, and returns
+only when a sent signal interrupts a report. On a thread that has no such stack (C code started it) the default action ends
+the process. `__stave_thread_start(arg)` keeps the caller's `x28`, loads it from the first word of the
+record at `arg`, which is the address of the thread's block, and calls `runtime.thread.entry(arg)`.
 Validated: ld.so has initialised `libc.so.6` and FS before it jumps to `_start`; a loader call needs
 the 16-byte call-site alignment of `ccallN` (a misaligned `dlopen` faults inside ld.so).
 

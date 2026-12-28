@@ -1,0 +1,227 @@
+import oscall.sys;
+import runtime.fscall;
+import runtime.wait;
+import runtime.word;
+import std.bytes;
+import std.cell;
+
+const NS: u64 = 1_000_000_000;
+const LONGEST_S: u64 = 2_000_000;
+
+const SLOTS: usize = 64;
+const WORDS: usize = 18;
+const CELLS: usize = SLOTS * WORDS;
+const FIRST: i32 = 0x4000_0000;
+
+struct Looks {
+    busy: word.Word64,
+    st: cell.UnsafeCell<[u64; CELLS]>,
+}
+
+unsafe("atomic: busy is a Word64, and st is reached only through words(), as Word64s") impl Sync for Looks {}
+
+impl Looks {
+    fn words(&self) -> &[word.Word64; CELLS] from self {
+        return unsafe("atomic: a Word64 is its u64 and nothing else, so a cell that holds an array of u64 is an array of words") &*(self.st.get() as *const [word.Word64; CELLS]);
+    }
+}
+
+static LOOKS: Looks = Looks.{
+    busy: word.Word64.{ v: cell.UnsafeCell::<u64>.new(0) },
+    st: cell.UnsafeCell::<[u64; CELLS]>.new([0u64; CELLS]),
+};
+
+const EPERM: isize = -1;
+const EBADF: isize = -9;
+const EEXIST: isize = -17;
+const EISDIR: isize = -21;
+const F_FULLFSYNC: i32 = 51;
+const NOFOLLOW: u32 = 32;
+const IFMT: u64 = 0xF000;
+const IFDIR: u64 = 0x4000;
+const PERM: u32 = 4095;
+
+const REC_NAME: usize = 19;
+const REC_TYPE: usize = 18;
+const REC_LEN: usize = 16;
+const ENTRY_HEAD: usize = 24;
+const TYPES: [u8; 8] = [0, 8, 4, 6, 2, 10, 12, 1];
+
+pub fn close(fd: i32) -> isize {
+    if fd >= FIRST { return forget(fd); }
+    return sys.close_raw(fd);
+}
+
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    let (p, n) = (to.at(), to.left().min(sys.IO_MAX));
+    let r = unsafe("to lends the n bytes from p exclusively") sys.read_raw(fd, p, n);
+    if r > 0 && (r as% usize) > n { return sys.BROKEN; }
+    return unsafe("view: r is an error or at most n, and then read wrote the first r bytes of to") to.took(r);
+}
+
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    if flags & sys.O_PATH != 0 { return look(dirfd, path, flags); }
+    return unsafe("path is a C string borrowed for the call") sys.openat_raw(dirfd, path.at(), flags, mode);
+}
+
+fn look(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    let mut d = [0u64; WORDS];
+    let r = fscall.stat_at(dirfd, path, if flags & sys.O_NOFOLLOW != 0 then NOFOLLOW else 0, &mut d);
+    if r < 0 { return r; }
+    loop {
+        let v = LOOKS.busy.load();
+        if v == ~0u64 {
+            let _ = wait.yield_now();
+            continue;
+        }
+        let k = (~v).ctz();
+        if LOOKS.busy.cas(v, v | (1u64 <<% k)) != v { continue; }
+        let w = LOOKS.words();
+        for i in 0..WORDS { let _ = w[(k as usize) * WORDS + i].swap(d[i]); }
+        return (FIRST as isize) + (k as% isize);
+    }
+}
+
+fn slot(fd: i32) -> Option<u64> {
+    let k = (fd - FIRST) as% u64;
+    if k >= SLOTS as u64 || (LOOKS.busy.load() >> k) & 1 == 0 { return Option.None; }
+    return Option.Some(k);
+}
+
+fn forget(fd: i32) -> isize {
+    loop {
+        let Option.Some(k) = slot(fd) else { return EBADF; };
+        let v = LOOKS.busy.load();
+        if LOOKS.busy.cas(v, v & ~(1u64 << k)) == v { return 0; }
+    }
+}
+
+pub fn linux_stat(d: &[u64; 18], st: &mut [u8; 144]) {
+    let mode = (d[0] >> 32) & 0xFFFF;
+    let nlink = d[0] >> 48;
+    let mut w = [0u64; 18];
+    w[0] = d[0] & 0xFFFF_FFFF;
+    w[1] = d[1];
+    w[2] = mode | (nlink <<% 32);
+    w[3] = d[2];
+    w[6] = d[12];
+    w[11] = d[6];
+    w[12] = d[7];
+    w[13] = d[8];
+    w[14] = d[9];
+    for k in 0..144usize { st[k] = (w[k / 8] >> (((k % 8) * 8) as% u64)) as% u8; }
+}
+
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize without(trap) {
+    let Option.Some(t) = ts else { return sys.poll_words(fds, -1); };
+    if t[0] < 0 || t[1] < 0 || t[1] >= NS as% i64 { return sys.WRONG; }
+    let mut left = t[0] as% u64;
+    let up = ((t[1] as% u64) +% 999_999) / 1_000_000;
+    while left > LONGEST_S {
+        let r = sys.poll_words(fds, (LONGEST_S *% 1000) as% i32);
+        if r != 0 { return r; }
+        left = left -% LONGEST_S;
+    }
+    return sys.poll_words(fds, (left *% 1000 +% up) as% i32);
+}
+
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    let mut d = [0u64; WORDS];
+    if fd >= FIRST {
+        let Option.Some(k) = slot(fd) else { return EBADF; };
+        let w = LOOKS.words();
+        for i in 0..WORDS { d[i] = w[(k as usize) * WORDS + i].load(); }
+    } else {
+        let r = fscall.stat_fd(fd, &mut d);
+        if r < 0 { return r; }
+    }
+    linux_stat(&d, st);
+    return 0;
+}
+
+pub fn fsync(fd: i32) -> isize {
+    let r = unsafe("F_FULLFSYNC takes no argument") sys.fcntl_word(fd, F_FULLFSYNC, 0);
+    return match r {
+        -9 | -19 | -22 | -25 | -95 => fscall.sync(fd),
+        _ => r,
+    };
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    return fscall.set_mode(fd, (mode & PERM) as% u16);
+}
+
+fn word_at(b: &[u8], i: usize) -> usize {
+    return b[i] as usize | (b[i + 1] as usize) << 8 | (b[i + 2] as usize) << 16 | (b[i + 3] as usize) << 24;
+}
+
+fn dirents(b: &mut [u8], count: isize) -> isize {
+    let mut src: usize = 0;
+    let mut dst: usize = 0;
+    for _ in 0..count {
+        if b.len() - src < ENTRY_HEAD { return sys.BROKEN; }
+        let len = word_at(b, src);
+        if len < ENTRY_HEAD || len > b.len() - src { return sys.BROKEN; }
+        let end = src + len;
+        let has = word_at(b, src + 4) as% u32;
+        let mut at = src + ENTRY_HEAD;
+        src = end;
+        if has & fscall.ERROR != 0 { at = at + 4; }
+        if has & fscall.NAME == 0 { continue; }
+        if at + 12 > end { return sys.BROKEN; }
+        let name = at + word_at(b, at);
+        let size = word_at(b, at + 4);
+        let kind = if has & fscall.KIND != 0 then word_at(b, at + 8) else 0;
+        let all = (REC_NAME + size + 7) & ~7;
+        if name < dst + REC_NAME || name + size > end || dst + all > end || all > 0xFFFF { return sys.BROKEN; }
+        for k in 0..REC_LEN { b[dst + k] = 0; }
+        b[dst + REC_LEN] = all as% u8;
+        b[dst + REC_LEN + 1] = (all >> 8) as% u8;
+        b[dst + REC_TYPE] = if kind < TYPES.len() then TYPES[kind] else 0;
+        for k in 0..size { b[dst + REC_NAME + k] = b[name + k]; }
+        for k in REC_NAME + size..all { b[dst + k] = 0; }
+        dst = dst + all;
+    }
+    return dst as% isize;
+}
+
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    loop {
+        let b = fscall.lent(to);
+        let r = fscall.entries(fd, b);
+        if r <= 0 { return r; }
+        let n = dirents(b, r);
+        if n == 0 { continue; }
+        return unsafe("view: dirents gives an error or the number of bytes it wrote from the first of to, at most left()") to.took(n);
+    }
+}
+
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    return fscall.read_link(dirfd, path, to);
+}
+
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    if flags != 0 { return sys.WRONG; }
+    return fscall.rename(olddir, old, newdir, new);
+}
+
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    let r = fscall.make_dir(dirfd, path, (mode & PERM) as% u16);
+    return if r == EISDIR then EEXIST else r;
+}
+
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    let r = fscall.unlink(dirfd, path, flags);
+    if r != EPERM || flags != 0 { return r; }
+    let mut d = [0u64; WORDS];
+    if fscall.stat_at(dirfd, path, NOFOLLOW, &mut d) < 0 { return r; }
+    return if (d[0] >> 32) & IFMT == IFDIR then EISDIR else r;
+}
+
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return fscall.touch(dirfd, path, flags);
+}
+
+pub fn chdir(path: &bytes.CStr) -> isize {
+    return unsafe("path is a C string borrowed for the call") sys.chdir_raw(path.at());
+}

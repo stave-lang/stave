@@ -14,6 +14,7 @@ on:
       - std/**
       - tests/ccall/**
       - tests/first-light/**
+      - tests/macos/**
       - .github/workflows/platforms.yml
   pull_request:
     paths:
@@ -28,6 +29,7 @@ on:
       - std/**
       - tests/ccall/**
       - tests/first-light/**
+      - tests/macos/**
       - .github/workflows/platforms.yml
   workflow_dispatch:
 permissions:
@@ -161,6 +163,8 @@ jobs:
           "$STAVE" build out/macos-src/deep --release --target aarch64-macos -o out/macos-deep-rel
           "$STAVE" build tests/ccall/pkg --target aarch64-macos -o out/macos-ccall
           "$STAVE" build tests/ccall/pkg --release --target aarch64-macos -o out/macos-ccall-rel
+          sh tests/macos/build.sh "$STAVE" out/macos-rt
+          cp tests/macos/run.sh out/macos-rt.sh
           "$OBJDUMP" --macho --private-headers out/macos-hello
           "$READOBJ" --symbols out/macos-hello
           "$OBJDUMP" --macho --private-headers out/macos-ccall
@@ -179,6 +183,8 @@ jobs:
             out/macos-deep-rel
             out/macos-ccall
             out/macos-ccall-rel
+            out/macos-rt
+            out/macos-rt.sh
             out/librec.c
             out/librec.h
           retention-days: 1
@@ -342,6 +348,7 @@ jobs:
             grep -q "rec:ctor" out/macos-ccall7.out
             absent "rec:dtor" out/macos-ccall7.out
           done
+      - run: sh out/macos-rt.sh out/macos-rt
   windows-x64:
     needs: build
     runs-on: windows-latest

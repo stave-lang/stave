@@ -1,0 +1,111 @@
+import std.io;
+import std.string;
+import std.vec;
+
+unsafe("signatures of unistd.h, sys/stat.h and sys/time.h; mode_t and suseconds_t are passed as wider words of the same value") extern "C" {
+    fn symlink(to: *const u8, at: *const u8) -> i32;
+    fn link(old: *const u8, at: *const u8) -> i32;
+    fn mkfifo(path: *const u8, mode: u32) -> i32;
+    fn chmod(path: *const u8, mode: u32) -> i32;
+    fn umask(mode: u32) -> u32;
+    fn utimes(path: *const u8, times: *const i64) -> i32;
+    fn getuid() -> u32;
+}
+
+const S: u64 = 1_000_000_000;
+
+fn at(s: &[u8]) -> *const u8 {
+    return &s[0] as *const u8;
+}
+
+fn stamp(path: &[u8], sec: i64, usec: i64) -> bool {
+    let t: [i64; 4] = [7, 0, sec, usec];
+    return unsafe("path ends in NUL; t is two timevals") utimes(at(path), &t as *const [i64; 4] as *const i64) == 0;
+}
+
+fn meta(path: &str) -> io.Meta {
+    return io.metadata(path).expect(path);
+}
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn main() -> i32 {
+    let _ = unsafe("umask takes a number") umask(18);
+    let mut big = vec.Vec::<u8>.new();
+    for i in 0u32..3_000_000 { big.push((i *% 2_654_435_761 >> 24) as% u8); }
+    io.write_file("big", big.as_slice()).unwrap();
+    let back = io.read_file("big").unwrap();
+    if back.len() != big.len() { return bad("length read back"); }
+    for i in 0..big.len() {
+        if back[i] != big[i] { return bad("bytes read back"); }
+    }
+    let m = meta("big");
+    if m.size != 3_000_000 || !m.kind.is_file() || m.perm != 420 || m.nlink != 1 { return bad("meta of a file"); }
+    if m.uid != unsafe("getuid takes nothing") getuid() || m.ino == 0 { return bad("owner"); }
+    if m.mtime_ns < 1_700_000_000 * S || m.ctime_ns < 1_700_000_000 * S { return bad("times now"); }
+    if unsafe("both end in NUL") link(at(b"big\0"), at(b"hard\0")) != 0 { return bad("link"); }
+    let h = meta("hard");
+    if h.ino != m.ino || h.dev != m.dev || h.nlink != 2 { return bad("hard link"); }
+    io.remove_file("hard").unwrap();
+    if meta("big").nlink != 1 { return bad("link count after unlink"); }
+
+    if !stamp(b"big\0", 1000, 250_000) || meta("big").mtime_ns != 1000 * S + 250_000_000 { return bad("mtime set"); }
+    if !stamp(b"big\0", 5_000_000_000, 1) || meta("big").mtime_ns != 5_000_000_000 * S + 1000 { return bad("mtime late"); }
+    if !stamp(b"big\0", -5, 0) || meta("big").mtime_ns != 0 { return bad("mtime before 1970"); }
+    io.touch("big").unwrap();
+    let t = meta("big").mtime_ns;
+    if t < m.mtime_ns || t > m.mtime_ns + 600 * S { return bad("touch"); }
+
+    if unsafe("both end in NUL") symlink(at(b"big\0"), at(b"ln\0")) != 0 { return bad("symlink"); }
+    let l = io.metadata_nofollow("ln").unwrap();
+    if l.kind.is_file() || l.kind.is_dir() || l.size != 3 || l.ino == m.ino { return bad("meta of a link"); }
+    if meta("ln").ino != m.ino || meta("ln").size != 3_000_000 { return bad("meta through a link"); }
+    if !stamp(b"big\0", 1000, 0) { return bad("stamp"); }
+    io.touch("ln").unwrap();
+    if meta("big").mtime_ns != 1000 * S { return bad("touch of a link changed its target"); }
+    match io.read_link("ln").unwrap() {
+        Option.Some(s) => { if s.len() != 3 { return bad("link target"); } }
+        Option.None => { return bad("no link target"); }
+    }
+    if io.read_link("big").unwrap().is_some() { return bad("a file is no link"); }
+    if io.lkind_bytes(b"ln").unwrap().is_file() || !io.kind("ln").unwrap().is_file() { return bad("kind of a link"); }
+
+    for mode in 0u32..512 {
+        io.write_file_mode("mode", b"m", mode | 128).unwrap();
+        if meta("mode").perm != mode | 128 { return bad("mode"); }
+    }
+    io.write_file_mode("mode", b"m", 0o4755).unwrap();
+    if meta("mode").perm != 0o4755 { return bad("setuid mode"); }
+    if unsafe("the path ends in NUL") chmod(at(b"mode\0"), 0) != 0 || meta("mode").perm != 0 { return bad("meta of mode 0"); }
+    if !io.kind("mode").unwrap().is_file() { return bad("kind of mode 0"); }
+    io.create_dir_all("shut").unwrap();
+    if meta("shut").perm != 493 || !meta("shut").kind.is_dir() { return bad("mode of a new directory"); }
+    if unsafe("the path ends in NUL") chmod(at(b"shut\0"), 0) != 0 || !io.kind("shut").unwrap().is_dir() { return bad("kind of a shut directory"); }
+
+    io.write_file("a", b"old").unwrap();
+    let old = meta("a").ino;
+    io.write_file_atomic("a", b"newer", 384).unwrap();
+    let a = meta("a");
+    if a.size != 5 || a.perm != 384 || a.ino == old { return bad("atomic write"); }
+    io.write_file_atomic_synced("./a", b"synced", 420).unwrap();
+    if meta("a").size != 6 || meta("a").perm != 420 { return bad("synced write"); }
+    let tmp = io.write_temp("a", b"tmp", 420).unwrap();
+    if meta(&tmp).size != 3 || meta("a").size != 6 { return bad("temporary file"); }
+    io.rename(&tmp, "a").unwrap();
+    if meta("a").size != 3 || io.kind(&tmp).is_ok() { return bad("rename over a file"); }
+    let r = io.read_file_nofollow("a").unwrap();
+    if r.bytes.len() != 3 || r.meta.ino != meta("a").ino { return bad("read with meta"); }
+
+    if unsafe("the path ends in NUL") mkfifo(at(b"fifo\0"), 384) != 0 { return bad("mkfifo"); }
+    if io.kind("fifo").unwrap().is_file() || meta("fifo").perm != 384 { return bad("fifo"); }
+    if io.kind("/dev/null").unwrap().is_file() || !io.kind("/").unwrap().is_dir() { return bad("device or root"); }
+    for _ in 0u32..5000 {
+        if meta("a").size != 3 { return bad("one of many"); }
+        if io.metadata("none").is_ok() { return bad("none of many"); }
+    }
+    io.print("ok\n");
+    return 0;
+}

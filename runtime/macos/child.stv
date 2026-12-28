@@ -1,0 +1,241 @@
+import oscall.sys;
+import runtime.fscall;
+import runtime.state;
+import runtime.word;
+import std.atomic;
+import std.bytes;
+import std.cell;
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn fork() -> i32 without(alloc, trap, block);
+    fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut u8) -> i32 without(alloc, trap, rec, lock);
+    fn pipe(ends: *mut i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn dup2(old: i32, new: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn unlink(path: *const u8) -> i32 without(alloc, trap, rec, lock, block);
+    fn arc4random() -> u32 without(alloc, trap, rec, io, block);
+    fn os_unfair_lock_lock(lock: *mut u32) without(alloc, trap, rec, io, block);
+    fn os_unfair_lock_unlock(lock: *mut u32) without(alloc, trap, rec, io, block);
+}
+
+const F_SETFD: i32 = 2;
+const F_GETPATH: i32 = 50;
+const F_DUPFD_CLOEXEC: i32 = 67;
+const FD_CLOEXEC: i32 = 1;
+const O_CLOEXEC: u32 = 0x0100_0000;
+const O_NEW: u32 = 2 | 512 | 2048 | O_CLOEXEC | sys.O_NOFOLLOW;
+const AT_FDCWD: i32 = -2;
+const INTERRUPTED: isize = -4;
+const EXISTS: isize = -17;
+const FULL: isize = -24;
+const PATH: usize = 1024;
+const DIGITS: usize = 16;
+const LABEL: [u8; 7] = [47, 115, 116, 97, 118, 101, 45];
+const NAME: usize = 7 + DIGITS;
+const TRIES: u32 = 100;
+const OWNER_ALL: u16 = 448;
+const WORDS: usize = 64;
+
+static GATE: word.Word32 = word.Word32.{ v: cell.UnsafeCell::<u32>.new(0) };
+static FILES: atomic.U64s<WORDS> = atomic.U64s::<WORDS>.{ v: cell.UnsafeCell::<[u64; WORDS]>.new([0; WORDS]) };
+
+fn enter() {
+    unsafe("GATE is an os_unfair_lock, 0 at first, touched by atomic steps only; no fn here takes it twice") { os_unfair_lock_lock(GATE.addr() as *mut u32); }
+}
+
+fn leave() {
+    unsafe("the calling thread took GATE in enter") { os_unfair_lock_unlock(GATE.addr() as *mut u32); }
+}
+
+pub unsafe("in the child, up to its execve or _exit, the caller makes async-signal-safe calls only: no allocation, no lock, no panic")
+fn split() -> isize {
+    enter();
+    let r = unsafe("fork(2) takes no memory; the child keeps to async-signal-safe calls (this fn's obligation)") fork();
+    if r == 0 {
+        let _ = GATE.swap(0);
+        return 0;
+    }
+    let pid = sys.done(r);
+    leave();
+    return pid;
+}
+
+fn number(path: &bytes.CStr) -> i32 without(alloc, trap, lock, block) {
+    let mut c = unsafe("path is a C string borrowed for this call, and c ends with the call") bytes.known(path.at());
+    if !c.eat(b"/proc/self/fd/") || c.peek() == 0 { return -1; }
+    let mut n: u32 = 0;
+    loop {
+        let d = c.next();
+        if d == 0 { return n as% i32; }
+        if d < 48 || d > 57 || n > 99_999_999 { return -1; }
+        n = n *% 10 +% ((d -% 48) as u32);
+    }
+}
+
+fn path_of(fd: i32, name: &mut [u8; PATH]) -> isize without(alloc, trap, lock, block) {
+    return unsafe("F_GETPATH writes a C string of at most MAXPATHLEN bytes, which is PATH, into name, lent exclusively") sys.fcntl_at(fd, F_GETPATH, name as *mut [u8; PATH] as *mut u8);
+}
+
+pub fn become(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize without(alloc, lock, block) {
+    let mut name: [u8; PATH] = [0; PATH];
+    let mut at = path.at();
+    let fd = number(path);
+    if fd >= 0 {
+        let r = path_of(fd, &mut name);
+        if r < 0 { return r; }
+        at = &name as *const [u8; PATH] as usize;
+    }
+    match (argv.at(), envp.at()) {
+        (Option.Some(a), Option.Some(e)) => { return sys.done(unsafe("execve(2) reads the C string at, which is path or name, and two lists of addresses of C strings, each ended by 0") execve(at as *const u8, a as *const usize, e as *const usize)); }
+        _ => { return sys.WRONG; }
+    }
+}
+
+pub fn wait(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    return sys.done(unsafe("wait4(2) writes one i32 into status, lent exclusively; no rusage is asked for") wait4(pid, status as *mut [i32; 1] as *mut i32, options, 0usize as *mut u8));
+}
+
+fn unshared(fd: i32) -> isize without(alloc, trap, lock, block) {
+    return unsafe("the argument of F_SETFD is a number") sys.fcntl_word(fd, F_SETFD, FD_CLOEXEC);
+}
+
+pub fn pair(ends: &mut [i32; 2], flags: u32) -> isize {
+    if flags & ~O_CLOEXEC != 0 { return sys.WRONG; }
+    enter();
+    let mut r = sys.done(unsafe("pipe(2) writes two i32 into ends, lent exclusively") pipe(ends as *mut [i32; 2] as *mut i32));
+    if r == 0 && flags != 0 {
+        r = unshared(ends[0]);
+        if r >= 0 { r = unshared(ends[1]); }
+        if r < 0 {
+            let _ = sys.close_raw(ends[0]);
+            let _ = sys.close_raw(ends[1]);
+        }
+    }
+    leave();
+    return if r < 0 then r else 0;
+}
+
+fn double(old: i32, new: i32) -> isize without(alloc, trap, lock, block) {
+    return sys.done(unsafe("dup2(2) takes no memory") dup2(old, new));
+}
+
+pub fn copy_to(old: i32, new: i32, flags: u32) -> isize {
+    if old == new || flags & ~O_CLOEXEC != 0 { return sys.WRONG; }
+    if flags == 0 { return double(old, new); }
+    enter();
+    let mut r = double(old, new);
+    if r >= 0 {
+        let e = unshared(new);
+        if e < 0 { r = e; }
+    }
+    leave();
+    return r;
+}
+
+pub fn copy_above(fd: i32, min: i32) -> isize {
+    return unsafe("the argument of F_DUPFD_CLOEXEC is a number") sys.fcntl_word(fd, F_DUPFD_CLOEXEC, min);
+}
+
+fn mark(fd: i32, on: bool) -> bool without(alloc, trap, lock, block) {
+    let k = fd as% u32;
+    let i = (k >> 6) as usize;
+    let words = FILES.cells();
+    if i >= words.len() { return false; }
+    let w = &words[i];
+    let bit = 1u64 <<% ((k & 63) as u64);
+    let mut old = w.load();
+    loop {
+        if (old & bit != 0) == on { return false; }
+        match w.compare_exchange(old, old ^ bit) {
+            Result.Ok(_) => { return true; }
+            Result.Err(now) => { old = now; }
+        }
+    }
+}
+
+fn remove(name: &[u8; PATH]) without(alloc, trap, lock, block) {
+    let _ = unsafe("unlink(2) reads the C string name: fresh and path_of leave a 0 in it") unlink(name as *const [u8; PATH] as *const u8);
+}
+
+fn is_ours(name: &[u8; PATH]) -> bool without(alloc, trap, lock, block) {
+    let mut last: usize = 0;
+    let mut end: usize = 0;
+    for i in 0..PATH {
+        if name[i] == 0 { break; }
+        if name[i] == 47 { last = i; }
+        end = i +% 1;
+    }
+    if end -% last != NAME { return false; }
+    for i in 0..LABEL.len() {
+        let k = last +% i;
+        if k >= PATH || name[k] != LABEL[i] { return false; }
+    }
+    return true;
+}
+
+pub fn closing(fd: i32) without(alloc, trap, lock, block) {
+    if !mark(fd, false) { return; }
+    let mut name: [u8; PATH] = [0; PATH];
+    if path_of(fd, &mut name) >= 0 && is_ours(&name) { remove(&name); }
+}
+
+fn folder(name: &mut [u8; PATH]) -> usize {
+    let mut all = state.STATE.boot.envs();
+    loop {
+        let e = all.next();
+        if e == 0 { return 0; }
+        let mut c = unsafe("entry: e is an entry of envp, a C string that dyld laid out for the whole run") bytes.known(e);
+        if !c.eat(b"TMPDIR=") { continue; }
+        for i in 0..PATH - NAME - 1 {
+            let b = c.next();
+            if b == 0 { return i; }
+            name[i] = b;
+        }
+        return 0;
+    }
+}
+
+fn fresh(name: &mut [u8; PATH], n: usize) -> isize {
+    for i in 0..LABEL.len() { name[n + i] = LABEL[i]; }
+    name[n + NAME] = 0;
+    for _ in 0..TRIES {
+        let (hi, lo) = unsafe("arc4random(3) takes no memory") (arc4random(), arc4random());
+        let mut v = (hi as u64) <<% 32 | lo as u64;
+        for i in 0..DIGITS {
+            name[n + LABEL.len() + i] = b"0123456789abcdef"[(v & 15) as usize];
+            v = v >> 4;
+        }
+        let r = unsafe("openat(2) reads the C string name, borrowed for the call: name[n + NAME] is 0") sys.openat_raw(AT_FDCWD, name as *mut [u8; PATH] as usize, O_NEW, OWNER_ALL as u32);
+        if r == EXISTS || r == INTERRUPTED { continue; }
+        if r < 0 { return r; }
+        let m = fscall.set_mode(r as% i32, OWNER_ALL);
+        if m >= 0 { return r; }
+        let _ = sys.close_raw(r as% i32);
+        remove(name);
+        return m;
+    }
+    return EXISTS;
+}
+
+pub fn file() -> isize {
+    let mut name: [u8; PATH] = [0; PATH];
+    let n = folder(&mut name);
+    let mut r = if n == 0 then sys.WRONG else fresh(&mut name, n);
+    if r < 0 {
+        let tmp = b"/tmp";
+        for i in 0..tmp.len() { name[i] = tmp[i]; }
+        r = fresh(&mut name, tmp.len());
+    }
+    if r < 0 { return r; }
+    if r < 3 {
+        let low = r as% i32;
+        r = copy_above(low, 3);
+        let _ = sys.close_raw(low);
+    }
+    if r >= 0 && !mark(r as% i32, true) {
+        let _ = sys.close_raw(r as% i32);
+        r = FULL;
+    }
+    if r < 0 { remove(&name); }
+    return r;
+}

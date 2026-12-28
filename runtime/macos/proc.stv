@@ -1,0 +1,176 @@
+import oscall.sys;
+import runtime.block;
+import runtime.child;
+import std.bytes;
+
+unsafe("signatures of the macOS SDK headers for /usr/lib/libSystem.B.dylib") extern "C" {
+    fn sigaction(sig: i32, act: *const u64, old: *mut u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn sigaltstack(ss: *const u64, old: *mut u64) -> i32 without(alloc, trap, rec, lock, block);
+    fn raise(sig: i32) -> i32 without(alloc, trap, rec, lock, block);
+    fn task_self_trap() -> u32 without(alloc, trap, rec, lock, block);
+    fn mach_vm_region(task: u32, at: *mut u64, size: *mut u64, flavor: i32, info: *mut i32, count: *mut u32, object: *mut u32) -> i32 without(alloc, trap, rec, lock);
+    fn mincore(at: *const u8, len: usize, pages: *mut u8) -> i32 without(alloc, trap, rec, lock, block);
+}
+
+pub const SPAN: usize = 131072;
+const MASK: usize = SPAN - 1;
+const ROOM: u64 = 131072 - 16384;
+const LINUX_DISABLE: u64 = 2;
+const DARWIN_DISABLE: u64 = 4;
+const SIGSEGV: usize = 11;
+const FAULTS: u64 = (1u64 << 10) | (1u64 << 9);
+const SA_NODEFER: u64 = 16;
+const SIG_UNBLOCK: i32 = 2;
+const UC_MCONTEXT: usize = 48;
+const MC_X28: usize = 240;
+const MC_PC: usize = 272;
+const SI_ADDR: usize = 24;
+const CODE_FAULT: u64 = 1;
+const CODE_KERNEL: u64 = 128;
+const EC_FETCH: u32 = 0x20;
+const EC_PC: u32 = 0x22;
+const EC_DATA: u32 = 0x24;
+const EC_SP: u32 = 0x26;
+const WRITES: u32 = 64;
+const LAST_LEVEL: u32 = 7;
+const BASIC_INFO: i32 = 9;
+const INFO: usize = 9;
+
+pub struct Fault {
+    pub sig: usize,
+    pub si: [u64; 3],
+}
+
+enum Access {
+    Refused,
+    Missing,
+    Fine,
+}
+
+unsafe("addr is a fault address that the kernel saved; it is only asked about, never read")
+fn access(addr: u64, need: i32) -> Access without(trap) {
+    let mut at = addr;
+    let mut size: u64 = 0;
+    let mut info: [i32; INFO] = [0; INFO];
+    let mut count = INFO as% u32;
+    let mut object: u32 = 0;
+    let r = unsafe("signal: mach_vm_region reads and writes only at, size, info, count, and object, all locals; info has the count words of vm_region_basic_info_64") mach_vm_region(task_self_trap(), &mut at as *mut u64, &mut size as *mut u64, BASIC_INFO, &mut info as *mut [i32; INFO] as *mut i32, &mut count as *mut u32, &mut object as *mut u32);
+    if r != 0 || at > addr || info[0] & need == 0 { return Access.Refused; }
+    let mut page: [u8; 4] = [0; 4];
+    let k = unsafe("signal: mincore(2) reads no memory at the page of addr and writes one byte for this one page into page") mincore((addr as usize & ~(sys.PAGE -% 1)) as *const u8, sys.PAGE, &mut page as *mut [u8; 4] as *mut u8);
+    if k != 0 { return Access.Refused; }
+    return if page[0] != 0 then Access.Fine else Access.Missing;
+}
+
+pub unsafe("info and uctx are the pointers the kernel passed to the running SA_SIGINFO handler")
+fn fault(sig: usize, info: usize, uctx: usize) -> Fault without(trap) {
+    let addr = unsafe("signal: info is the kernel's siginfo_t (this fn's obligation), whose si_addr lies SI_ADDR bytes into it") *((info +% SI_ADDR) as *const u64);
+    let es = unsafe("signal: uctx is the kernel's ucontext_t (this fn's obligation), and uc_mcontext points to the saved state, which starts with far and esr") *(*((uctx +% UC_MCONTEXT) as *const usize) as *const [u64; 2]);
+    let esr = es[1] as% u32;
+    let class = esr >> 26;
+    let why = esr & 63;
+    if class == EC_PC || class == EC_SP { return Fault.{ sig: sig, si: [sig as u64, CODE_KERNEL, 0] }; }
+    if (class != EC_FETCH && class != EC_DATA) || es[0] != addr || (addr == 0 && why == LAST_LEVEL) { return Fault.{ sig: sig, si: [sig as u64, 0, 0] }; }
+    let mut s = sig;
+    if why >= 4 && why < 16 {
+        let need: i32 = if class == EC_FETCH then 4 else if esr & WRITES != 0 then 2 else 1;
+        match unsafe("signal: addr is the fault address that the kernel saved") access(addr, need) {
+            Access.Refused => { s = SIGSEGV; }
+            Access.Missing => {}
+            Access.Fine => { return Fault.{ sig: sig, si: [sig as u64, 0, 0] }; }
+        }
+    }
+    return Fault.{ sig: s, si: [s as u64, CODE_FAULT, addr] };
+}
+
+pub unsafe("uctx is the ucontext pointer the kernel passed to the running signal handler")
+fn signal_pc(uctx: usize) -> usize without(trap) {
+    return unsafe("signal: uctx is the kernel's ucontext_t (this fn's obligation), and uc_mcontext points to the saved state with the interrupted pc MC_PC bytes into it") *((*((uctx +% UC_MCONTEXT) as *const usize) +% MC_PC) as *const usize);
+}
+
+pub unsafe("uctx is the ucontext pointer the kernel passed to the running signal handler")
+fn signal_x28(uctx: usize) -> usize without(trap) {
+    return unsafe("signal: uctx is the kernel's ucontext_t (this fn's obligation), and uc_mcontext points to the saved state with the interrupted x28 MC_X28 bytes into it") *((*((uctx +% UC_MCONTEXT) as *const usize) +% MC_X28) as *const usize);
+}
+
+fn action(sig: i32, d: &[u64; 2]) -> isize without(trap) {
+    return sys.done(unsafe("signal: d is a struct sigaction of 16 bytes: handler, mask, flags; the old one is not asked for") sigaction(sig, d as *const [u64; 2] as *const u64, 0usize as *mut u64));
+}
+
+pub unsafe("act points to four words, handler, flags, restorer, mask, whose handler is SIG_DFL, SIG_IGN, or code that follows the SA_SIGINFO handler ABI")
+fn set_action(sig: i32, act: *const u64) -> isize {
+    let w = unsafe("signal: act points to four words (this fn's obligation)") *(act as *const [u64; 4]);
+    return action(sig, &[w[0], (w[3] & 0xFFFF_FFFF & ~FAULTS) | ((w[1] | SA_NODEFER) <<% 32)]);
+}
+
+pub fn default_action(sig: i32) without(trap) {
+    let _ = action(sig, &[0, 0]);
+}
+
+pub unsafe("ss points to three words, base, flags, size; base..base+size is used for nothing else and stays mapped while the thread runs")
+fn set_stack(ss: *const u64) -> isize {
+    let w = unsafe("signal: ss points to three words (this fn's obligation)") *(ss as *const [u64; 3]);
+    let mut d: [u64; 3] = [0, ROOM, DARWIN_DISABLE];
+    if w[1] & LINUX_DISABLE == 0 {
+        let lo = w[0] as usize;
+        let at = (lo +% MASK) & ~MASK;
+        if (w[2] as usize) < SPAN || at < lo || at -% lo > (w[2] as usize) -% SPAN { return sys.NO_SPACE; }
+        unsafe("signal: at..at+SPAN lies in base..base+size, which nothing else uses (this fn's obligation); its first page is below the stack and holds only this word, which __stave_signal reads") { *(at as *mut usize) = block.raw() as usize; }
+        d = [(at +% sys.PAGE) as u64, ROOM, 0];
+    }
+    return sys.done(unsafe("signal: d is a stack_t of three words, base, size, flags, and names memory that is the thread's own (this fn's obligation)") sigaltstack(&d as *const [u64; 3] as *const u64, 0usize as *mut u64));
+}
+
+pub fn own_block() -> usize without(trap) {
+    let mut d: [u64; 3] = [0; 3];
+    let r = unsafe("signal: d takes the stack_t of three words of the calling thread; no new stack is given") sigaltstack(0usize as *const u64, &mut d as *mut [u64; 3] as *mut u64);
+    let at = (d[0] as usize) -% sys.PAGE;
+    if r < 0 || d[2] & DARWIN_DISABLE != 0 || d[1] != ROOM || at & MASK != 0 { return 0; }
+    return unsafe("signal: a signal stack of this size that starts a page past a multiple of SPAN is one that set_stack made, and the word at at is the address of this thread's block") *(at as *const usize);
+}
+
+pub fn end_by(sig: i32) -> never without(trap) {
+    default_action(sig);
+    let _ = sys.mask(SIG_UNBLOCK, 1u32 <<% ((sig -% 1) as% u32));
+    let _ = raise_here(sig);
+    let _ = sys.exit_group((128 +% sig) as% usize);
+    loop {}
+}
+
+pub fn raise_here(sig: i32) -> isize without(trap) {
+    let r = unsafe("raise(3) takes no memory; it signals the calling thread") raise(sig);
+    return if r == 0 then 0 else sys.failed();
+}
+
+pub fn closing(fd: i32) {
+    child.closing(fd);
+}
+
+pub unsafe("in the child, up to its execve or exit_group, the caller makes async-signal-safe calls only: no allocation, no lock, no panic")
+fn fork() -> isize {
+    return unsafe("the child keeps to async-signal-safe calls (this fn's obligation)") child.split();
+}
+
+pub fn execve(path: &bytes.CStr, argv: &bytes.CList, envp: &bytes.CList) -> isize {
+    return child.become(path, argv, envp);
+}
+
+pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    return child.wait(pid, status, options);
+}
+
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
+    return child.pair(fds, flags);
+}
+
+pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    return child.copy_to(oldfd, newfd, flags);
+}
+
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    return child.copy_above(fd, min);
+}
+
+pub fn memfd_create(_name: &bytes.CStr, _flags: u32) -> isize {
+    return child.file();
+}

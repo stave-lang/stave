@@ -1,0 +1,29 @@
+import std.io;
+import std.string;
+
+fn code(r: Result<(), io.Error>) -> i32 {
+    return match r {
+        Result.Ok(_) => 0i32,
+        Result.Err(io.Error.NotFound) => 2,
+        Result.Err(io.Error.PermissionDenied) => 13,
+        Result.Err(io.Error.IsDirectory) => 21,
+        Result.Err(io.Error.Os(e)) => e,
+        Result.Err(_) => -1,
+    };
+}
+
+fn main() -> i32 {
+    let mut long = string.String.new();
+    for _ in 0u32..300 { long.push_str("a"); }
+    if code(io.write_file("a.txt", b"hello")) != 0 { return 1; }
+    match io.read_file("a.txt") {
+        Result.Ok(b) => { if b.len() != 5 || b[4] != 111 { return 2; } }
+        Result.Err(_) => { return 3; }
+    }
+    if code(io.write_file("no/a.txt", b"x")) != 2 { return 4; }
+    if code(io.write_file(".", b"x")) != 21 { return 5; }
+    if code(io.write_file("a.txt/b", b"x")) != 20 { return 6; }
+    if code(io.write_file(long.as_str(), b"x")) != 36 { return 7; }
+    if code(io.write_all(99, b"x")) != 9 { return 9; }
+    return 0;
+}

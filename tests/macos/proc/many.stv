@@ -1,0 +1,64 @@
+import std.atomic;
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+const THREADS: usize = 8;
+const ROUNDS: usize = 12;
+const LONG: usize = 200_000;
+
+static RIGHT: atomic.Usize = atomic.Usize.new(0);
+
+unsafe("signatures of fcntl.h and unistd.h") extern "C" {
+    fn close(fd: i32) -> i32 without(alloc, trap);
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32 without(alloc, trap);
+}
+
+fn open_files() -> i32 {
+    let mut n: i32 = 0;
+    for fd in 0i32..256 {
+        if unsafe("F_GETFD takes no argument and no memory") fcntl(fd, 1, 0i32) >= 0 { n = n + 1; }
+    }
+    return n;
+}
+
+fn child() -> i32 {
+    let mut b = vec.Vec::<u8>.new();
+    b.resize(LONG, 120);
+    io.write_all(1, b.as_slice()).unwrap();
+    return open_files();
+}
+
+fn rounds(image: &[u8]) {
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("child"));
+    for _ in 0..ROUNDS {
+        match process.run_image("many", image, args.as_slice(), "", true, 0) {
+            Result.Ok(ran) => {
+                if ran.exit == 3 && ran.stdout.len() == LONG { let _ = RIGHT.fetch_add(1); }
+                if ran.exit != 3 { io.eprint(f"the child has {ran.exit} open files\n"); }
+            }
+            Result.Err(e) => { io.eprint(f"{e}\n"); }
+        }
+    }
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return child(); }
+    for fd in 3i32..256 {
+        let _ = unsafe("close(2) takes no memory; no file is open yet that this program needs") close(fd);
+    }
+    let file = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let image = file.as_slice();
+    scope {
+        for _ in 0..THREADS {
+            spawn { rounds(image); }
+        }
+    }
+    let n = RIGHT.load();
+    let left = open_files();
+    io.print(f"right {n}, open {left}\n");
+    return 0;
+}

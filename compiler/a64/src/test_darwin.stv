@@ -14,6 +14,7 @@ import ir.read;
 import obj.image;
 import obj.macho;
 import std.debug;
+import std.mem;
 import std.vec;
 
 fn load_ir(lines: &[&str], release: bool) -> model.Module {
@@ -249,4 +250,37 @@ test fn darwin_regalloc_never_assigns_x18_or_x28() {
         let sr = an.saved.as_slice()[i];
         debug.assert(sr.fp || (sr.reg != 18 && sr.reg != 28), "saved register must not be x18 or x28");
     }
+}
+
+test fn darwin_thread_stub_loads_x28() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s 32",
+        "main @2",
+        "fn @0 runtime.start.macos_signal(t0, t0, t0) {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  unreachable",
+        "}",
+        "fn @1 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @2 a.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let m = load_ir(&lines, true);
+    let mut opts = image.Options.object(image.M_AARCH64);
+    opts.page_size = 0x4000;
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let no_slots: [u32; 0] = [];
+    let em = module.emit(&m, true, features.baseline(profile.TARGET_MACOS), &no_slots, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    debug.assert(img.lookup(mem.str_bytes("__stave_signal")) != image.NONE, "a signal stub");
+    debug.assert(img.lookup(mem.str_bytes("__stave_thread_start")) != image.NONE, "a thread stub");
+    let obj = macho.link_object(&img).unwrap();
+    let words = [0xf900_0bfcu32, 0xf940_001c];
+    for k in 0..words.len() { debug.assert(test_bare_metal.has_word(obj.as_slice(), words[k]), "x28 comes from the record"); }
 }

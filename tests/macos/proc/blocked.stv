@@ -1,0 +1,23 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+unsafe("signatures of signal.h") extern "C" {
+    fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        return unsafe("address 16 is never mapped: the test wants the fault") *(16usize as *const i32);
+    }
+    let all: u32 = 0xFFFF_FFFF;
+    if unsafe("the set is one u32; the old one is not asked for") pthread_sigmask(1, &all as *const u32, 0usize as *mut u32) != 0 { return 1; }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("fault"));
+    let ran = process.run_image("blocked", image.as_slice(), args.as_slice(), "", true, 10_000).unwrap();
+    io.write_all(2, ran.stderr.as_slice()).unwrap();
+    return ran.exit;
+}

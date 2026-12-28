@@ -1,8 +1,10 @@
 import std.bytes;
+import runtime.block;
 import runtime.config;
 import runtime.os;
 import runtime.pages;
 import runtime.panic;
+import runtime.proc;
 import runtime.state;
 
 extern "stave-intrinsic" {
@@ -12,6 +14,7 @@ extern "stave-intrinsic" {
 }
 
 const PAGE: usize = 16384;
+const SIGNAL_FRAME: u64 = 229376;
 
 pub unsafe("sp is unused on macOS; dyld enters through macos_entry")
 fn entry(_sp: *const usize) -> never {
@@ -37,10 +40,28 @@ fn macos_entry(argc: i32, argv: usize, envp: usize) -> i32 {
     unsafe("once, before main and before any other thread exists") {
         cpu_init();
     }
+    st.minsigstksz.store(SIGNAL_FRAME);
+    panic.install();
+    let _ = os.mask_set(os.SIG_UNBLOCK, os.FAULT_SET);
     let f = unsafe("intrinsic: address of the compiler-emitted __stave_main stub") main_addr();
     let top = main_stack_top();
     let code = unsafe("top is the 16-byte aligned top of a fresh stack; f is the __stave_main stub") call_on_stack(f, 0, top);
     return code as% i32;
+}
+
+pub unsafe("sig, info, uctx are the arguments the kernel passed to an SA_SIGINFO handler")
+fn macos_signal(sig: usize, info: usize, uctx: usize) {
+    let f = unsafe("signal: info and uctx are the kernel's (this fn's obligation)") proc.fault(sig, info, uctx);
+    let at = proc.own_block();
+    if at == 0 { proc.end_by(f.sig as% i32); }
+    let _ = unsafe("at is the block of this thread, which set_stack kept") os.set_thread_pointer(at);
+    if block.me().in_signal.get() == 0 {
+        unsafe("signal: f.si has the three words that on_signal reads, in Linux's layout, and uctx is the kernel's (this fn's obligation)") { panic.on_signal(f.sig, &f.si as *const [u64; 3] as usize, uctx); }
+    }
+    if f.si[1] != 0 { proc.end_by(f.sig as% i32); }
+    unsafe("signal: the handler returns to the trampoline that called it, and x28 is its again") {
+        let _ = os.set_thread_pointer(proc.signal_x28(uctx));
+    }
 }
 
 fn main_stack_top() -> usize {
@@ -49,7 +70,12 @@ fn main_stack_top() -> usize {
     match pages.map(size + guard, 0) {
         Result.Ok(p) => {
             match p.fence(&[(0usize, guard)]) {
-                Result.Ok(q) => { return q.into_raw() + guard + size; }
+                Result.Ok(q) => {
+                    let base = q.into_raw();
+                    state.STATE.guard_lo.store(base);
+                    state.STATE.guard_hi.store(base + guard);
+                    return base + guard + size;
+                }
                 Result.Err(r) => { panic.start_failed("runtime.start.macos_entry", 0, panic.errno_kind(r), "cannot protect the guard of main's stack", r); }
             }
         }
