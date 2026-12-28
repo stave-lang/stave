@@ -33,12 +33,12 @@ static SMALL: one.One<Small> = one.One::<Small>.{ v: Small.{
 
 pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
     let p = try_alloc(size, alignment);
-    if (p as usize) == 0 { oom(); }
+    if (p as usize) == 0 { failed(alignment); }
     return p;
 }
 
 pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
-    check_align(alignment);
+    if !is_power(alignment) { return null(); }
     if size == 0 { return alignment as *mut u8; }
     let c = class_of(size, alignment);
     if c < NCLASS { return small_alloc(c); }
@@ -58,7 +58,7 @@ fn free(p: *mut u8, size: usize, alignment: usize) {
 
 pub unsafe("blocks: p came from alloc, try_alloc or try_realloc with old_size and alignment; on a non-null return only the result is used")
 fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
-    check_align(alignment);
+    if !is_power(alignment) { return null(); }
     if old_size == 0 { return try_alloc(new_size, alignment); }
     if new_size == 0 {
         unsafe("blocks: p came from alloc, try_alloc or try_realloc with old_size and alignment (this fn's obligation); the result is the dangling alignment address, so p is not used afterwards") { free(p, old_size, alignment); }
@@ -87,10 +87,13 @@ pub fn mapped() -> (usize, usize) {
 
 pub fn flush_thread_cache() {}
 
-fn check_align(alignment: usize) {
-    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
-        panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
-    }
+fn failed(alignment: usize) -> never {
+    if !is_power(alignment) { panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two")); }
+    oom();
+}
+
+fn is_power(x: usize) -> bool {
+    return x != 0 && (x & (x -% 1)) == 0;
 }
 
 fn oom() -> never {

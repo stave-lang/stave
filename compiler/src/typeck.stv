@@ -68,6 +68,7 @@ import sigs;
 import source;
 import static_mut;
 import static_sync;
+import tc_arith;
 import tc_builtins;
 import tc_chain;
 import tc_closure;
@@ -190,6 +191,9 @@ impl tc_rows.Typeck {
         self.ix_row.clear();
         self.ix_ty.clear();
         self.ix_at.clear();
+        self.op_row.clear();
+        self.op_val.clear();
+        self.op_bad.clear();
         self.arity_bad = false;
         self.lhs_node.clear();
         self.ca_row.clear();
@@ -318,6 +322,7 @@ impl tc_rows.Typeck {
             }
         }
         self.index_ends(sg, ds, set, t, cut, tree);
+        if k == decls.DK_FN || k == decls.DK_METHOD { self.op_ends(sg, ds, set, t, cut, tree); }
         self.count_ends(sg, tree, d, k != decls.DK_FN && k != decls.DK_METHOD);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
         if k == decls.DK_FN || k == decls.DK_METHOD { self.body_sizes(sg, ds, md, t, cut, tree, d, lo, g); }
@@ -1117,6 +1122,7 @@ impl tc_rows.Typeck {
                 }
                 let lt = self.acc.as_slice()[r - self.org];
                 if op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ { self.note_shift(rhs, lt); }
+                if op == terminals.T_SLASH_EQ || op == terminals.T_PERCENT_EQ { self.note_op(r); }
                 // a right side that does not convert is of the error type: the operator is not
                 // checked (stage0's `compound_assign`)
                 if op != terminals.T_EQ && self.dg.len() == n0 { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
@@ -1387,6 +1393,7 @@ impl tc_rows.Typeck {
             let last = self.base + ks[ks.len() - 1] as usize;
             let acc = if ks.len() == 1 then self.nty.as_slice()[last - self.org] else self.acc.as_slice()[r - self.org];
             if ks.len() == 1 { return acc; }
+            self.note_op(r);
             return self.binop(sg, t, tree, last, acc);
         }
         if k == K_CMP { return self.compare(sg, ds, t, tree, r); }
@@ -1718,6 +1725,7 @@ impl tc_rows.Typeck {
             return ERR;
         }
         let tab = &mut sg.cx.tab;
+        if op == terminals.T_MINUS || op == terminals.T_TILDE { self.note_op(r); }
         if op == terminals.T_BANG {
             if self.nty.as_slice()[c - self.org] != ERR { self.coerce_bool(tab, c); }
             return self.t_bool;
@@ -2081,6 +2089,7 @@ impl tc_rows.Typeck {
     fn cast(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> u32 {
         let ks = tree.kids.row(r);
         let first = self.base + ks[0] as usize;
+        self.note_op(r);
         let mut acc = self.force_e_at(first);
         for j in 1..ks.len() {
             let tn = self.base + ks[j] as usize;
@@ -2612,6 +2621,9 @@ fn checker(sg: &mut sigs.Sigs, p: &tc_par.Prog) -> tc_rows.Typeck {
         ix_row: vec.Vec::<u32>.new(),
         ix_ty: vec.Vec::<u32>.new(),
         ix_at: vec.Vec::<u32>.new(),
+        op_row: vec.Vec::<u32>.new(),
+        op_val: vec.Vec::<tc_rows.ConstInt>.new(),
+        op_bad: vec.Vec::<tc_rows.OpBad>.new(),
         tqp_d: vec.Vec::<u32>.new(),
         tqp_pass: vec.Vec::<u32>.new(),
         tqp_ty: vec.Vec::<u32>.new(),

@@ -1,0 +1,35 @@
+//~ CHECK-ONLY
+import std.thread;
+
+fn waits() without(trap) { //~ ERROR E1401
+    scope {
+        let _ = 1u32;
+    }
+}
+
+fn calls_it() without(trap) { //~ ERROR E1401
+    waits_too();
+}
+
+fn waits_too() {
+    scope {
+        let _ = 1u32;
+    }
+}
+
+fn joins() -> u32 without(trap) { //~ ERROR E1401
+    let (a, b) = thread.join(fn() -> u32 { return 1u32; }, fn() -> u32 { return 2u32; });
+    return a +% b;
+}
+
+test fn an_input_is_told(x: u32) without(io) requires(x < 9) { //~ ERROR E1401
+    let _ = x;
+}
+
+test fn no_input() without(io, trap) {}
+
+fn main() {
+    waits();
+    calls_it();
+    let _ = joins();
+}

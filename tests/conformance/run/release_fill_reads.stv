@@ -1,0 +1,85 @@
+//~ ARGS --release
+//~ STDOUT release_fill_reads.stdout
+import std.io;
+import std.mem;
+
+fn sum(xs: &[u32]) -> u32 {
+    let mut s: u32 = 1;
+    for i in 0..xs.len() { s = s *% 31 +% xs[i]; }
+    return s;
+}
+
+fn by_a_number(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let s = a[3];
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn by_an_index(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let s = a[k];
+    for i in 0..8usize { a[i] = q[i]; }
+    return s *% 31 +% sum(&a);
+}
+
+fn by_bits_made_before(q: &[u32; 8], k: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    let r = &mut a as *mut [u32; 8];
+    let bits = r as usize;
+    for i in 0..8usize {
+        unsafe("r points at a, which lives") { (*r)[i] = 77; }
+    }
+    let p = (bits +% k *% 4) as *mut u32;
+    let s = unsafe("the address of element k, made from the bits of r") *p;
+    for i in 0..8usize {
+        unsafe("r points at a, which lives") { (*r)[i] = q[i]; }
+    }
+    return s *% 31 +% sum(&a);
+}
+
+fn by_the_second_loop(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    for i in 0..8usize { a[i] = a[7 - i] +% q[i]; }
+    return sum(&a);
+}
+
+fn by_lanes(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let v = u32x4.load(&a, 2);
+    for i in 0..8usize { a[i] = q[i]; }
+    return v.reduce_add_wrap() *% 31 +% sum(&a);
+}
+
+fn seven_of_eight(q: &[u32; 8]) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    for i in 0..7usize { a[i] = q[i]; }
+    return sum(&a);
+}
+
+fn main() -> i32 {
+    let f1: fn(&[u32; 8]) -> u32 = by_a_number;
+    let f2: fn(&[u32; 8], usize) -> u32 = by_an_index;
+    let f3: fn(&[u32; 8], usize) -> u32 = by_bits_made_before;
+    let f4: fn(&[u32; 8]) -> u32 = by_the_second_loop;
+    let f5: fn(&[u32; 8]) -> u32 = by_lanes;
+    let f6: fn(&[u32; 8]) -> u32 = seven_of_eight;
+    let mut q: [u32; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
+    for t in 0..3u32 {
+        let k = (t as usize) *% 2 +% 1;
+        let r1 = f1(&q);
+        let r2 = f2(&q, k);
+        let r3 = f3(&q, k);
+        let r4 = f4(&q);
+        let r5 = f5(&q);
+        let r6 = f6(&q);
+        io.print(f"{r1} {r2} {r3} {r4} {r5} {r6}\n");
+        for i in 0..8usize { q[i] = (q[i] *% 7 +% t) % 10; }
+    }
+    return 0;
+}

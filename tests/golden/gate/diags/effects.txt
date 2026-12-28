@@ -26,6 +26,35 @@ alloc_neg_rec_vec.stv:10:36: error[E1401]: `main.g` denies `alloc`, but it reach
   <ROOT>/std/vec.stv:LL:CC: call on the way
   <ROOT>/std/vec.stv:LL:CC: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
+=== conformance/effects/arith_proved.stv
+arith_proved.stv:7:54: error[E1401]: `main.difference_of_more` denies `trap`, but it may trap
+  arith_proved.stv:7:54: `main.difference_of_more` must not have `trap`
+  arith_proved.stv:8:30: `main.difference_of_more` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:16:48: error[E1401]: `main.sum_in_the_type` denies `trap`, but it may trap
+  arith_proved.stv:16:48: `main.sum_in_the_type` must not have `trap`
+  arith_proved.stv:17:14: `main.sum_in_the_type` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:33:56: error[E1401]: `main.product_past_the_end` denies `trap`, but it may trap
+  arith_proved.stv:33:56: `main.product_past_the_end` must not have `trap`
+  arith_proved.stv:34:45: `main.product_past_the_end` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:43:51: error[E1401]: `main.quotient_by_any` denies `trap`, but it may trap
+  arith_proved.stv:43:51: `main.quotient_by_any` must not have `trap`
+  arith_proved.stv:44:26: `main.quotient_by_any` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:53:63: error[E1401]: `main.remainder_by_less_than_zero` denies `trap`, but it may trap
+  arith_proved.stv:53:63: `main.remainder_by_less_than_zero` must not have `trap`
+  arith_proved.stv:54:25: `main.remainder_by_less_than_zero` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:63:47: error[E1401]: `main.shifted_out` denies `trap`, but it may trap
+  arith_proved.stv:63:47: `main.shifted_out` must not have `trap`
+  arith_proved.stv:64:27: `main.shifted_out` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
+arith_proved.stv:73:41: error[E1401]: `main.negated_least` denies `trap`, but it may trap
+  arith_proved.stv:73:41: `main.negated_least` must not have `trap`
+  arith_proved.stv:74:23: `main.negated_least` may trap here
+  fix: remove `trap` from the deny clause, or remove what has it
 === conformance/effects/block_io_neg.stv
 block_io_neg.stv:10:16: error[E1401]: `main.g` denies `block`, but it reaches `runtime.os.write`, which may wait on a file descriptor
   block_io_neg.stv:10:16: `main.g` must not have `block`
@@ -52,6 +81,95 @@ block_neg.stv:15:16: error[E1401]: `main.s` denies `block`, but it waits for oth
   block_neg.stv:15:16: `main.s` must not have `block`
   block_neg.stv:16:5: `main.s` waits for other threads here
   fix: remove `block` from the deny clause, or remove what has it
+=== conformance/effects/bounds_always_fails.stv
+bounds_always_fails.stv:10:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:10:14: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:14:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:14:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:14:17: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:18:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:18:14: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:22:13: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:22:13: out of bounds whenever this is reached
+  bounds_always_fails.stv:22:16: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:26:7: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:26:7: out of bounds whenever this is reached
+  bounds_always_fails.stv:25:4: a fact of the proof
+  bounds_always_fails.stv:26:10: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:30:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:30:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:29:4: a fact of the proof
+  bounds_always_fails.stv:30:17: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:35:6: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:35:6: out of bounds whenever this is reached
+  bounds_always_fails.stv:33:4: a fact of the proof
+  bounds_always_fails.stv:35:9: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:40:18: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:40:18: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:45:7: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:45:7: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:50:7: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:50:7: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:54:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:54:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:54:27: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:58:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:58:14: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:62:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:62:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:62:17: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:66:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:66:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:66:24: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:71:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:71:14: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:75:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:75:14: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:80:18: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:80:18: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:87:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:87:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:86:11: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:91:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:91:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:90:62: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:100:14: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:100:14: out of bounds whenever this is reached
+  bounds_always_fails.stv:99:13: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:106:18: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:106:18: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:115:15: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:115:15: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:122:15: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:122:15: out of bounds whenever this is reached
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
+bounds_always_fails.stv:127:13: error[E0226]: this always fails its bounds check
+  bounds_always_fails.stv:127:13: out of bounds whenever this is reached
+  bounds_always_fails.stv:126:4: a fact of the proof
+  bounds_always_fails.stv:127:25: a fact of the proof
+  fix: correct the index, the range, or the length, or come here only where it is in bounds
 === conformance/effects/call_forms_edges.stv
 call_forms_edges.stv:82:24: error[E1401]: `main.binary_op` denies `io`, but it reaches `runtime_x86_64.sys.sc`, which makes a system call
   call_forms_edges.stv:82:24: `main.binary_op` must not have `io`
@@ -1649,6 +1767,31 @@ requires_folded_index_neg.stv:8:13: error[E1401]: `main.second<1>` denies `trap`
   requires_folded_index_neg.stv:2:57: `trap` denied here
   requires_folded_index_neg.stv:3:14: `main.second<1>` may trap here
   fix: remove `trap` from the deny clause, or remove what has it
+=== conformance/effects/trap_join_neg.stv
+trap_join_neg.stv:4:20: error[E1401]: `main.waits` denies `trap`, but it reaches `runtime.thread.scope_join`, which waits for other threads
+  trap_join_neg.stv:4:20: `main.waits` must not have `trap`
+  trap_join_neg.stv:5:5: call on the way
+  fix: remove `trap` from the deny clause, or change the calls so that `runtime.thread.scope_join` is not reached
+trap_join_neg.stv:10:23: error[E1401]: `main.calls_it` denies `trap`, but it reaches `runtime.thread.scope_join`, which waits for other threads
+  trap_join_neg.stv:10:23: `main.calls_it` must not have `trap`
+  trap_join_neg.stv:11:5: call on the way
+  trap_join_neg.stv:15:5: call on the way
+  fix: remove `trap` from the deny clause, or change the calls so that `runtime.thread.scope_join` is not reached
+trap_join_neg.stv:20:27: error[E1401]: `main.joins` denies `trap`, but it reaches `runtime.thread.join`, which waits for other threads
+  trap_join_neg.stv:20:27: `main.joins` must not have `trap`
+  trap_join_neg.stv:21:25: call on the way
+  <ROOT>/std/thread.stv:LL:CC: call on the way
+  fix: remove `trap` from the deny clause, or change the calls so that `runtime.thread.join` is not reached
+trap_join_neg.stv:25:42: error[E1401]: `main.an_input_is_told` denies `io`, but it reaches `runtime_x86_64.sys.sc`, which makes a system call
+  trap_join_neg.stv:25:42: `main.an_input_is_told` must not have `io`
+  trap_join_neg.stv:25:9: call on the way
+  <ROOT>/runtime/panic.stv:LL:CC: call on the way
+  <ROOT>/runtime/panic.stv:LL:CC: call on the way
+  <ROOT>/runtime/panic.stv:LL:CC: call on the way
+  <ROOT>/runtime/panic.stv:LL:CC: call on the way
+  <ROOT>/runtime/os.stv:LL:CC: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:LL:CC: `runtime_x86_64.sys.sc` makes a system call here
+  fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc` is not reached
 === conformance/effects/trap_neg.stv
 trap_neg.stv:7:29: error[E1401]: `main.g` denies `trap`, but it reaches `main.h`, which may trap
   trap_neg.stv:7:29: `main.g` must not have `trap`

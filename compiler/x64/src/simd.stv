@@ -49,6 +49,15 @@ impl Sh {
         return self.w * 8;
     }
 
+    pub fn dwords(self) -> Sh {
+        let mut s = self;
+        s.lane.k = vtypes.K_INT;
+        s.lane.bits = 32;
+        s.n = self.size / 4;
+        s.w = 4;
+        return s;
+    }
+
     // The int type of the lanes (float lanes: none).
     pub fn int(self) -> Option<arith.IntTy> {
         if self.lane.k != vtypes.K_INT { return Option.None; }
@@ -605,6 +614,11 @@ impl cg.Cg {
         if self.rel { return self.vec_bind(v, x, size); }
         let d = self.def_mem(v)?;
         return self.vstore(d, x, size);
+    }
+
+    pub fn vput_loaded(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
+        if self.rel { return self.bind(v, cg.R.X(x)); }
+        return self.vput(v, x, size);
     }
 
     // Zeroes the bytes of x above a value of `size` bytes.

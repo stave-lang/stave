@@ -385,6 +385,16 @@ sec_dup() {
     S1_THREADS=""
     if expect_rc "dup report, STAVE_THREADS=$t" 0; then same_out "dup report, STAVE_THREADS=$t" "$DUP/expected.txt" || true; fi
   done
+  for t in 1 7; do
+    S1_THREADS="$t"
+    s1 "$PINNED" dup "$DUP/near" --near
+    S1_THREADS=""
+    if expect_rc "dup --near, STAVE_THREADS=$t" 0; then same_out "dup --near, STAVE_THREADS=$t" "$DUP/near.txt" || true; fi
+  done
+  s1 "$PINNED" dup "$DUP/near" --near --json
+  if expect_rc "dup --near --json" 0; then same_out "dup --near --json" "$DUP/near.json" || true; fi
+  s1 "$PINNED" dup "$DUP/near" --near --baseline "$DUP/baseline.txt"
+  expect_rc "dup --near --baseline" 2 || true
   s1 "$PINNED" dup "$r" --write-baseline "$OUT/dup-baseline.txt"
   if expect_rc "dup --write-baseline" 0 && no_out "dup --write-baseline"; then
     checks=$((checks + 1))
@@ -420,7 +430,7 @@ sec_dup() {
   printf '%s\n' 'name = "deep"' 'kind = "bin"' 'version = "0.1.0"' >"$dd/stave.toml"
   cp "$CONF/run/doubling_fn_type.stv" "$dd/src/main.stv"
   s1 "$ROOT" dup "$dd"
-  if expect_rc "dup doubling fn type" 0; then out_has "dup doubling fn type" "dup: 0 classes (0 exact, 0 up to Self) over " || true; fi
+  if expect_rc "dup doubling fn type" 0; then out_has "dup doubling fn type" "dup: 0 classes (0 exact, 0 up to Self, 0 forwards) over " || true; fi
   # the check's passes after the call graph reject these: the rank check, the effect pass
   for c in fn_value_writes/once_ptr_store:E1405 trap_neg:E1401; do
     s1 "$ROOT" dup "$CONF/effects/${c%%:*}.stv"
@@ -488,7 +498,7 @@ sec_traps() {
   if expect_rc "trap-report --json --unknown" 0; then
     same_out "trap-report --json --unknown" "$CONF/driver/trap_report.expected.json"
     cp "$OUT/o" "$OUT/traps.all"
-    rows=$(grep -vc -e '"fn_row":true' -e '"summary":true' "$OUT/traps.all")
+    rows=$(grep -vc -e '"fn_row":true' -e '"proved_row":true' -e '"summary":true' "$OUT/traps.all")
     checks=$((checks + 2))
     grep -q "^{\"report\":\"trap-report\",\"summary\":true,\"rows\":$rows,\"not_printed\":0," "$OUT/traps.all" || bad "trap-report --json --unknown: the summary counts other rows than the $rows of the output"
     places=$(grep -c -e '"entry":false,"place":"[a-z-]*","at_call":\[\],"inside":\[\]' "$OUT/traps.all")

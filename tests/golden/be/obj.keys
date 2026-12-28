@@ -190,6 +190,7 @@ aarch64-linux/debug/tests/conformance/effects/recursive_ok.stv/ ir.rt.objin ir.s
 aarch64-linux/debug/tests/conformance/effects/report/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/requires_folded_index.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/select_fn_items.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/effects/trap_alloc_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/trap_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/trap_ok_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/effects/try_convert_alloc_ok.stv/ ir.rt.objin ir.s1.elf
@@ -207,6 +208,7 @@ aarch64-linux/debug/tests/conformance/resolve/run_path_steps_accepted.stv/ ir.rt
 aarch64-linux/debug/tests/conformance/resolve/shadow_type_name/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/resolve/shadow_type_unimported/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/agg_repeat_release.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/agg_slot_field_offsets_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/agg_slot_index_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/agg_sret_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/arena.stv/ ir.rt.objin ir.s1.elf
@@ -232,6 +234,8 @@ aarch64-linux/debug/tests/conformance/run/bounds_discard_unit_match.stv/ ir.rt.o
 aarch64-linux/debug/tests/conformance/run/bounds_discard_vec.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_empty.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_equal_index.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/bounds_generic_folds.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/bounds_generic_folds_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_kept.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_len_elem.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_len_elem_const.stv/ ir.rt.objin ir.s1.elf
@@ -240,6 +244,8 @@ aarch64-linux/debug/tests/conformance/run/bounds_len_elem_nested.stv/ ir.rt.obji
 aarch64-linux/debug/tests/conformance/run/bounds_len_elem_ok.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_len_elem_slice.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_len_elem_without_trap.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/bounds_long_body.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/bounds_long_start.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_nested.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_offset_trap.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_ok.stv/ ir.rt.objin ir.s1.elf
@@ -281,12 +287,14 @@ aarch64-linux/debug/tests/conformance/run/bounds_wasm_u32_bounded_trap.stv/ ir.r
 aarch64-linux/debug/tests/conformance/run/bounds_wasm_u32_loop.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_wasm_u32_max_trap.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/bounds_wasm_u32_trap.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/branch_on_zero.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/builtin_op_chain.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/byte_lit_patterns.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/byte_lit_slices.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/byte_lit_values.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/c3b_arm_order_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/chunk_tail_loop_control.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/const_arith_right.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/const_chain_values.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/const_cond_bounds.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/const_cond_dead_arms.stv/ ir.rt.objin ir.s1.elf
@@ -551,7 +559,12 @@ aarch64-linux/debug/tests/conformance/run/release_compare_through_join.stv/ ir.r
 aarch64-linux/debug/tests/conformance/run/release_deep_recursion.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_deferred_reads.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_elem_ref_across_call.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_fill_alias.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_fill_reads.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_fill_trap.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_float_folds.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_fns_by_address.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_fns_threads.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_loop_counter.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_loop_flag.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_loop_nest.stv/ ir.rt.objin ir.s1.elf
@@ -583,6 +596,7 @@ aarch64-linux/debug/tests/conformance/run/release_scalar_shapes.stv/ ir.rt.objin
 aarch64-linux/debug/tests/conformance/run/release_scalar_trap_order.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_scalar_trap_sum.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_sub_product.stv/ ir.rt.objin ir.s1.elf
+aarch64-linux/debug/tests/conformance/run/release_trace_beside_dropped.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/release_vector_param_call.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/reload_cold_getter_release.stv/ ir.rt.objin ir.s1.elf
 aarch64-linux/debug/tests/conformance/run/reload_dead_after_trap_release.stv/ ir.rt.objin ir.s1.elf
@@ -1181,6 +1195,7 @@ aarch64-linux/release/tests/conformance/effects/recursive_ok.stv/ opt.rt.objin o
 aarch64-linux/release/tests/conformance/effects/report/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/requires_folded_index.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/select_fn_items.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/effects/trap_alloc_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/trap_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/trap_ok_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/effects/try_convert_alloc_ok.stv/ opt.rt.objin opt.s1.elf
@@ -1198,6 +1213,7 @@ aarch64-linux/release/tests/conformance/resolve/run_path_steps_accepted.stv/ opt
 aarch64-linux/release/tests/conformance/resolve/shadow_type_name/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/resolve/shadow_type_unimported/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/agg_repeat_release.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/agg_slot_field_offsets_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/agg_slot_index_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/agg_sret_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/arena.stv/ opt.rt.objin opt.s1.elf
@@ -1223,6 +1239,8 @@ aarch64-linux/release/tests/conformance/run/bounds_discard_unit_match.stv/ opt.r
 aarch64-linux/release/tests/conformance/run/bounds_discard_vec.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_empty.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_equal_index.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/bounds_generic_folds.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/bounds_generic_folds_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_kept.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_len_elem.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_len_elem_const.stv/ opt.rt.objin opt.s1.elf
@@ -1231,6 +1249,8 @@ aarch64-linux/release/tests/conformance/run/bounds_len_elem_nested.stv/ opt.rt.o
 aarch64-linux/release/tests/conformance/run/bounds_len_elem_ok.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_len_elem_slice.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_len_elem_without_trap.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/bounds_long_body.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/bounds_long_start.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_nested.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_offset_trap.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_ok.stv/ opt.rt.objin opt.s1.elf
@@ -1272,12 +1292,14 @@ aarch64-linux/release/tests/conformance/run/bounds_wasm_u32_bounded_trap.stv/ op
 aarch64-linux/release/tests/conformance/run/bounds_wasm_u32_loop.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_wasm_u32_max_trap.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/bounds_wasm_u32_trap.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/branch_on_zero.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/builtin_op_chain.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/byte_lit_patterns.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/byte_lit_slices.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/byte_lit_values.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/c3b_arm_order_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/chunk_tail_loop_control.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/const_arith_right.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/const_chain_values.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/const_cond_bounds.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/const_cond_dead_arms.stv/ opt.rt.objin opt.s1.elf
@@ -1542,7 +1564,12 @@ aarch64-linux/release/tests/conformance/run/release_compare_through_join.stv/ op
 aarch64-linux/release/tests/conformance/run/release_deep_recursion.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_deferred_reads.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_elem_ref_across_call.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_fill_alias.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_fill_reads.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_fill_trap.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_float_folds.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_fns_by_address.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_fns_threads.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_loop_counter.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_loop_flag.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_loop_nest.stv/ opt.rt.objin opt.s1.elf
@@ -1574,6 +1601,7 @@ aarch64-linux/release/tests/conformance/run/release_scalar_shapes.stv/ opt.rt.ob
 aarch64-linux/release/tests/conformance/run/release_scalar_trap_order.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_scalar_trap_sum.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_sub_product.stv/ opt.rt.objin opt.s1.elf
+aarch64-linux/release/tests/conformance/run/release_trace_beside_dropped.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/release_vector_param_call.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/reload_cold_getter_release.stv/ opt.rt.objin opt.s1.elf
 aarch64-linux/release/tests/conformance/run/reload_dead_after_trap_release.stv/ opt.rt.objin opt.s1.elf
@@ -2167,6 +2195,7 @@ x86_64-linux/debug/tests/conformance/effects/recursive_ok.stv/ ir.rt.objin ir.s1
 x86_64-linux/debug/tests/conformance/effects/report/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/effects/requires_folded_index.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/effects/select_fn_items.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/effects/trap_alloc_ok.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/effects/trap_ok.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/effects/trap_ok_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/effects/try_convert_alloc_ok.stv/ ir.rt.objin ir.s1.elf
@@ -2184,6 +2213,7 @@ x86_64-linux/debug/tests/conformance/resolve/run_path_steps_accepted.stv/ ir.rt.
 x86_64-linux/debug/tests/conformance/resolve/shadow_type_name/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/resolve/shadow_type_unimported/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/agg_repeat_release.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/agg_slot_field_offsets_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/agg_slot_index_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/agg_sret_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/arena.stv/ ir.rt.objin ir.s1.elf
@@ -2209,6 +2239,8 @@ x86_64-linux/debug/tests/conformance/run/bounds_discard_unit_match.stv/ ir.rt.ob
 x86_64-linux/debug/tests/conformance/run/bounds_discard_vec.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_empty.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_equal_index.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/bounds_generic_folds.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/bounds_generic_folds_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_kept.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_len_elem.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_len_elem_const.stv/ ir.rt.objin ir.s1.elf
@@ -2217,6 +2249,8 @@ x86_64-linux/debug/tests/conformance/run/bounds_len_elem_nested.stv/ ir.rt.objin
 x86_64-linux/debug/tests/conformance/run/bounds_len_elem_ok.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_len_elem_slice.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_len_elem_without_trap.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/bounds_long_body.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/bounds_long_start.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_nested.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_offset_trap.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_ok.stv/ ir.rt.objin ir.s1.elf
@@ -2258,12 +2292,14 @@ x86_64-linux/debug/tests/conformance/run/bounds_wasm_u32_bounded_trap.stv/ ir.rt
 x86_64-linux/debug/tests/conformance/run/bounds_wasm_u32_loop.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_wasm_u32_max_trap.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/bounds_wasm_u32_trap.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/branch_on_zero.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/builtin_op_chain.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/byte_lit_patterns.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/byte_lit_slices.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/byte_lit_values.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/c3b_arm_order_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/chunk_tail_loop_control.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/const_arith_right.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/const_chain_values.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/const_cond_bounds.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/const_cond_dead_arms.stv/ ir.rt.objin ir.s1.elf
@@ -2528,7 +2564,12 @@ x86_64-linux/debug/tests/conformance/run/release_compare_through_join.stv/ ir.rt
 x86_64-linux/debug/tests/conformance/run/release_deep_recursion.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_deferred_reads.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_elem_ref_across_call.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_fill_alias.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_fill_reads.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_fill_trap.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_float_folds.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_fns_by_address.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_fns_threads.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_loop_counter.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_loop_flag.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_loop_nest.stv/ ir.rt.objin ir.s1.elf
@@ -2560,6 +2601,7 @@ x86_64-linux/debug/tests/conformance/run/release_scalar_shapes.stv/ ir.rt.objin 
 x86_64-linux/debug/tests/conformance/run/release_scalar_trap_order.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_scalar_trap_sum.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_sub_product.stv/ ir.rt.objin ir.s1.elf
+x86_64-linux/debug/tests/conformance/run/release_trace_beside_dropped.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/release_vector_param_call.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/reload_cold_getter_release.stv/ ir.rt.objin ir.s1.elf
 x86_64-linux/debug/tests/conformance/run/reload_dead_after_trap_release.stv/ ir.rt.objin ir.s1.elf
@@ -3149,6 +3191,7 @@ x86_64-linux/release/tests/conformance/effects/recursive_ok.stv/ opt.rt.objin op
 x86_64-linux/release/tests/conformance/effects/report/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/effects/requires_folded_index.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/effects/select_fn_items.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/effects/trap_alloc_ok.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/effects/trap_ok.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/effects/trap_ok_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/effects/try_convert_alloc_ok.stv/ opt.rt.objin opt.s1.elf
@@ -3166,6 +3209,7 @@ x86_64-linux/release/tests/conformance/resolve/run_path_steps_accepted.stv/ opt.
 x86_64-linux/release/tests/conformance/resolve/shadow_type_name/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/resolve/shadow_type_unimported/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/agg_repeat_release.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/agg_slot_field_offsets_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/agg_slot_index_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/agg_sret_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/arena.stv/ opt.rt.objin opt.s1.elf
@@ -3191,6 +3235,8 @@ x86_64-linux/release/tests/conformance/run/bounds_discard_unit_match.stv/ opt.rt
 x86_64-linux/release/tests/conformance/run/bounds_discard_vec.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_empty.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_equal_index.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/bounds_generic_folds.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/bounds_generic_folds_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_kept.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_len_elem.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_len_elem_const.stv/ opt.rt.objin opt.s1.elf
@@ -3199,6 +3245,8 @@ x86_64-linux/release/tests/conformance/run/bounds_len_elem_nested.stv/ opt.rt.ob
 x86_64-linux/release/tests/conformance/run/bounds_len_elem_ok.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_len_elem_slice.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_len_elem_without_trap.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/bounds_long_body.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/bounds_long_start.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_nested.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_offset_trap.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_ok.stv/ opt.rt.objin opt.s1.elf
@@ -3240,12 +3288,14 @@ x86_64-linux/release/tests/conformance/run/bounds_wasm_u32_bounded_trap.stv/ opt
 x86_64-linux/release/tests/conformance/run/bounds_wasm_u32_loop.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_wasm_u32_max_trap.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/bounds_wasm_u32_trap.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/branch_on_zero.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/builtin_op_chain.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/byte_lit_patterns.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/byte_lit_slices.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/byte_lit_values.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/c3b_arm_order_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/chunk_tail_loop_control.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/const_arith_right.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/const_chain_values.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/const_cond_bounds.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/const_cond_dead_arms.stv/ opt.rt.objin opt.s1.elf
@@ -3510,7 +3560,12 @@ x86_64-linux/release/tests/conformance/run/release_compare_through_join.stv/ opt
 x86_64-linux/release/tests/conformance/run/release_deep_recursion.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_deferred_reads.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_elem_ref_across_call.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_fill_alias.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_fill_reads.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_fill_trap.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_float_folds.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_fns_by_address.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_fns_threads.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_loop_counter.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_loop_flag.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_loop_nest.stv/ opt.rt.objin opt.s1.elf
@@ -3542,6 +3597,7 @@ x86_64-linux/release/tests/conformance/run/release_scalar_shapes.stv/ opt.rt.obj
 x86_64-linux/release/tests/conformance/run/release_scalar_trap_order.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_scalar_trap_sum.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_sub_product.stv/ opt.rt.objin opt.s1.elf
+x86_64-linux/release/tests/conformance/run/release_trace_beside_dropped.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/release_vector_param_call.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/reload_cold_getter_release.stv/ opt.rt.objin opt.s1.elf
 x86_64-linux/release/tests/conformance/run/reload_dead_after_trap_release.stv/ opt.rt.objin opt.s1.elf

@@ -49,7 +49,8 @@ fn @<f> <sym> text [0x<lo>, 0x<hi>) vaddr 0x<addr> size <bytes> entry 0x<pc> fra
 
 - `@<f>`: the row of the function: its position, from 0, among the `fn` lines of the IR text of the same
   build (`--dump=opt` for release, `--dump=ir` for debug). It is not the id printed there when a
-  function before it has parts (`@5.0` takes a row).
+  function before it has parts (`@5.0` takes a row). A release build leaves out functions that nothing
+  reaches: they are in the text and have no record here, and the rows of the others stay as they are.
 - `<sym>`: linked symbol name.
 - `text [0x<lo>, 0x<hi>)`: half-open byte range of the function body within `.text` (`hi - lo == size`).
 - `vaddr 0x<addr>`: virtual address of the function body (`text_vaddr + lo` when linked).

@@ -98,6 +98,7 @@ pub struct BodyMap {
     // caller's argument, and fact O1 of borrow-model.md covers the bytes of a `&` param only
     // while its own call runs, so no field of a param is one value here.
     pub inlined: bool,
+    pub wide: bool,
     // With `inlined`, per instruction: `EXP_CALL`, or for a call the decision expands into the
     // copy, `EXP_WRITES` or `EXP_PURE` by whether the callee's expanded body may write memory.
     pub exp: vec.Vec<u8>,
@@ -238,6 +239,7 @@ impl BodyMap {
             def_inst: vec.Vec::<u32>.new(),
             def_blk: vec.Vec::<u32>.new(),
             inlined: false,
+            wide: false,
             exp: vec.Vec::<u8>.new(),
         };
     }
@@ -252,6 +254,7 @@ impl BodyMap {
         self.clo = if has then m.fn_const_lo.as_slice()[f] as usize else 0usize;
         self.nc = if has then m.fn_const_n.as_slice()[f] as usize else 0usize;
         self.inlined = false;
+        self.wide = false;
         self.exp.clear();
         let nb = self.nb;
         let nv = self.nv;
@@ -583,7 +586,8 @@ fn fold_exec(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, 
     let mut k = arith.I128_ZERO;
     let mut nested: u32 = 0;
     let mut iter: u32 = 0;
-    while iter < DEPTH {
+    let limit = if bm.wide then bm.ni as% u32 +% 1 else DEPTH;
+    while iter < limit {
         let (is_sc, sc) = small_const(m, bm, o);
         if is_sc {
             let (ok_add, ks) = arith.i128_checked_add(k, sc);
@@ -673,14 +677,14 @@ fn fold_exec(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, 
                     let n_op = opnd_at(m, m.ins_opnd_lo.as_slice()[srow] as usize + 1);
                     let (ok_w, tk, ta, tb, kn) = written(m, bm, n_op);
                     nested = nested + 1;
-                    if !ok_w || nested > DEPTH { return (false, TERM_ZERO); }
+                    if !ok_w || nested > limit { return (false, TERM_ZERO); }
                     if emit {
                         if *out_n >= out.len() { return (false, TERM_ZERO); }
                         out[*out_n] = FoldEdge.{ fk: witness.ND_LEN, fa: sv, fb: 0, tk: tk, ta: ta, tb: tb, whi: kn.hi, wlo: kn.lo, sk: witness.SRC_SLICE_MAKE, sa: ds };
                         *out_n = *out_n + 1;
                     }
                     o = n_op;
-                    iter = 0;
+                    iter = if bm.wide then iter + 1 else 0;
                     continue;
                 }
             }
@@ -688,7 +692,7 @@ fn fold_exec(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, 
         } else {
             return (true, opaque);
         }
-        if !arith.i128_in_max_const(k) { return (false, TERM_ZERO); }
+        if !arith.i128_in_max_const(k) { return if bm.wide then (true, opaque) else (false, TERM_ZERO); }
         iter = iter + 1;
     }
     return (false, TERM_ZERO);

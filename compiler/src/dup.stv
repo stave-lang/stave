@@ -32,6 +32,7 @@ import ir.bytes;
 import ir.canon;
 import ir.form;
 import ir.model;
+import ir.near;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -48,9 +49,17 @@ const NONE: u32 = idx.NONE;
 
 pub const DEFAULT_MIN_SIZE: u32 = 5;
 
+pub const NEAR_MIN_SIZE: u32 = 12;
+
+pub const NEAR_MAX_HOLES: u32 = 3;
+
+pub const NEAR_SIZE_PER_HOLE: u32 = 8;
+
 pub const KIND_EXACT: u8 = 0;
 
 pub const KIND_SELF: u8 = 1;
+
+pub const KIND_FORWARD: u8 = 2;
 
 pub const MARK_PUB: u8 = 1;
 
@@ -69,12 +78,13 @@ pub const REP_INTERNAL: u8 = 2;
 pub struct Options {
     pub all: bool,
     pub min_size: u32,
+    pub near: bool,
 }
 
 impl Copy for Options {}
 
 pub fn default_options() -> Options {
-    return Options.{ all: false, min_size: DEFAULT_MIN_SIZE };
+    return Options.{ all: false, min_size: DEFAULT_MIN_SIZE, near: false };
 }
 
 pub struct Member {
@@ -104,12 +114,24 @@ impl Class {
     }
 }
 
+pub struct Hole {
+    pub kind: u8,
+    pub ty: vec.Vec<u8>,
+    pub values: ragged.Ragged<u8>,
+}
+
+pub struct NearClass {
+    pub cls: Class,
+    pub holes: vec.Vec<Hole>,
+}
+
 pub struct Report {
     pub compared: usize,
     pub min_size: u32,
     pub classes: vec.Vec<Class>,
     pub consts: vec.Vec<dup_consts.ConstGroup>,
     pub aliases: vec.Vec<dup_consts.AliasGroup>,
+    pub near: vec.Vec<NearClass>,
 }
 
 pub struct Outcome {
@@ -127,6 +149,7 @@ fn empty_report(min_size: u32) -> Report {
         classes: vec.Vec::<Class>.new(),
         consts: vec.Vec::<dup_consts.ConstGroup>.new(),
         aliases: vec.Vec::<dup_consts.AliasGroup>.new(),
+        near: vec.Vec::<NearClass>.new(),
     };
 }
 
@@ -415,6 +438,144 @@ fn forms_differ(kind: u8, ex: &ragged.Ragged<u8>, up_has: &[bool], up: &ragged.R
     if ha != hb { return true; }
     if !ha { return false; }
     return !up.row(i).eq(up.row(j));
+}
+
+fn member_of(m: &model.Module, lo: &lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, pl: &dup_consts.Places, u_func: &[u32], u_decl: &[u32], u_job: &[u32], us: &[u32], decl: u32) -> Option<Member> {
+    let du = decl as usize;
+    if du >= ds.decls() { return Option.None; }
+    let mut first_u = NONE;
+    let mut inst_raw = ragged.Ragged::<u8>.new();
+    let mut sname = vec.Vec::<u8>.new();
+    for q in 0..us.len() {
+        let uq = us[q] as usize;
+        if u_decl[uq] != decl { continue; }
+        if first_u == NONE { first_u = uq as% u32; }
+        let fq = u_func[uq] as usize;
+        if m.fn_targ.row(fq).len() > 0 {
+            push_source_name(&mut sname, m, fq, lo.keys.args_of(u_job[uq]), sg, ds, nm);
+            inst_raw.push_row(sname.as_slice());
+        }
+    }
+    if first_u == NONE { return Option.None; }
+    let f0 = u_func[first_u as usize] as usize;
+    let mut path = vec.Vec::<u8>.new();
+    path.extend_from_slice(m.fn_path.row(f0));
+    let iord = text.sorted(inst_raw.rows(), fn(a: u32, b: u32) -> bool {
+        return text.cmp(inst_raw.row(a as usize), inst_raw.row(b as usize)) < 0;
+    });
+    let mut inst_sorted = ragged.Ragged::<u8>.new();
+    for q in 0..iord.len() {
+        let row = inst_raw.row(iord.as_slice()[q] as usize);
+        if q == 0 || !inst_raw.row(iord.as_slice()[q - 1] as usize).eq(row) {
+            inst_sorted.push_row(row);
+        }
+    }
+    let (file, line) = pl.locate(dup_consts.decl_file(ds, md, decl), ds.off.as_slice()[du]);
+    let df = ds.flags.as_slice()[du];
+    let mut marks: u8 = 0;
+    if (df & decls.F_PUB) != 0 { marks = marks | MARK_PUB; }
+    if (df & decls.F_TRAIT_IMPL) != 0 { marks = marks | MARK_TRAIT_IMPL; }
+    if (df & decls.F_EXTERN_EXPORT) != 0 { marks = marks | MARK_EXPORT; }
+    if (m.fn_flags.as_slice()[f0] & model.F_KNOWN) != 0 { marks = marks | MARK_KNOWN; }
+    return Option.Some(Member.{ path: path, instances: inst_sorted, file: file, line: line, marks: marks });
+}
+
+fn forward_roots(m: &model.Module, ds: &decls.Decls, u_func: &[u32], u_decl: &[u32], u_test: &[bool]) -> vec.Vec<u32> {
+    let nu = u_func.len();
+    let mut unit = col.filled(m.fns(), NONE);
+    for i in 0..nu {
+        unit.as_mut_slice()[u_func[i] as usize] = i as% u32;
+    }
+    let mut to = col.filled(nu, NONE);
+    for i in 0..nu {
+        let f = u_func[i] as usize;
+        let fl = ds.flags.as_slice()[u_decl[i] as usize];
+        if u_test[i] || m.fn_targ.row(f).len() > 0 || (m.fn_flags.as_slice()[f] & model.F_KNOWN) != 0 || (fl & (decls.F_PUB | decls.F_TRAIT_IMPL | decls.F_EXTERN_EXPORT)) != 0 { continue; }
+        let g = form.forwards_to(m, f as% u32);
+        if g != NONE { to.as_mut_slice()[i] = unit.as_slice()[g as usize]; }
+    }
+    let mut root = col.filled(nu, NONE);
+    for i in 0..nu {
+        let mut at = to.as_slice()[i];
+        let mut steps: usize = 0;
+        while at != NONE && to.as_slice()[at as usize] != NONE && steps < nu {
+            at = to.as_slice()[at as usize];
+            steps = steps + 1;
+        }
+        if at != NONE && steps < nu { root.as_mut_slice()[i] = at; }
+    }
+    return root;
+}
+
+fn one_class_holds(kinds: &[u8], sets: &ragged.Ragged<u32>, ds: &[u32]) -> bool {
+    for s in 0..kinds.len() {
+        let row = sets.row(s);
+        let mut all = true;
+        for k in 0..ds.len() {
+            if row.find(ds[k]).is_none() {
+                all = false;
+                break;
+            }
+        }
+        if all { return true; }
+    }
+    return false;
+}
+
+fn cmp_near(a: &NearClass, b: &NearClass) -> i32 {
+    let sa = a.cls.saving();
+    let sb = b.cls.saving();
+    if sa != sb { return if sb < sa then -1 else 1; }
+    if a.holes.len() != b.holes.len() { return if a.holes.len() < b.holes.len() then -1 else 1; }
+    return cmp_class(&a.cls, &b.cls);
+}
+
+fn no_class() -> Class {
+    return Class.{ kind: 0, size: 0, members: vec.Vec::<Member>.new() };
+}
+
+fn hole_of(m: &model.Module, h: &near.Holes, k: usize, n: usize) -> Hole {
+    let mut values = ragged.Ragged::<u8>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0..n {
+        buf.clear();
+        near.push_value(m, h, k, i, &mut buf);
+        values.push_row(buf.as_slice());
+    }
+    buf.clear();
+    near.push_hole_ty(m, h, k, &mut buf);
+    return Hole.{ kind: h.kind.as_slice()[k], ty: buf, values: values };
+}
+
+fn with_places(pl: &dup_consts.Places, ds: &decls.Decls, md: &modules.Modules, funcs: &[u32], fn_decls: &[u32], h: &near.Holes, k: usize, hole: Hole) -> Hole {
+    let n = hole.values.rows();
+    let mut alike = false;
+    for a in 0..n {
+        for b in a + 1..n {
+            if near.fn_of(h, k, a) != near.fn_of(h, k, b) && hole.values.row(a).eq(hole.values.row(b)) { alike = true; }
+        }
+    }
+    if !alike { return hole; }
+    let mut values = ragged.Ragged::<u8>.new();
+    for i in 0..n {
+        let mut buf = vec.Vec::<u8>.new();
+        buf.extend_from_slice(hole.values.row(i));
+        let f = near.fn_of(h, k, i);
+        for q in 0..funcs.len() {
+            if funcs[q] != f { continue; }
+            let d = fn_decls[q];
+            let (file, line) = pl.locate(dup_consts.decl_file(ds, md, d), ds.off.as_slice()[d as usize]);
+            bytes.push_str(&mut buf, " (");
+            buf.extend_from_slice(file.as_slice());
+            buf.push(58);
+            bytes.push_u32(&mut buf, line);
+            buf.push(41);
+            break;
+        }
+        values.push_row(buf.as_slice());
+    }
+    let Hole.{ kind, ty, values: _ } = hole;
+    return Hole.{ kind: kind, ty: ty, values: values };
 }
 
 fn generated(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, d: u32) -> bool {
@@ -720,54 +881,54 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
         }
     }
 
+    let roots = forward_roots(&m, ds, u_func.as_slice(), u_decl.as_slice(), u_test.as_slice());
+    let mut fwd = vec.Vec::<u32>.new();
+    let mut heads = vec.Vec::<u32>.new();
+    for i in 0..nu {
+        if roots.as_slice()[i] == NONE || generated(ds, md, set, u_decl.as_slice()[i]) { continue; }
+        fwd.push(i as% u32);
+        heads.push(roots.as_slice()[i]);
+    }
+    sort_unique(&mut heads);
+    for h in 0..heads.len() {
+        let r = heads.as_slice()[h];
+        grp_u.clear();
+        grp_u.push(r);
+        let mut listed = opts.all || !u_builtin.as_slice()[r as usize];
+        for q in 0..fwd.len() {
+            let i = fwd.as_slice()[q];
+            if roots.as_slice()[i as usize] != r { continue; }
+            grp_u.push(i);
+            if !u_builtin.as_slice()[i as usize] { listed = true; }
+        }
+        if grp_u.len() < 2 || !listed { continue; }
+        grp_d.clear();
+        for q in 0..grp_u.len() {
+            grp_d.push(u_decl.as_slice()[grp_u.as_slice()[q] as usize]);
+        }
+        f_kind.push(KIND_FORWARD);
+        f_decls.push_row(grp_d.as_slice());
+        f_size.push(ex_size.as_slice()[grp_u.as_slice()[1] as usize]);
+        let mut uv = vec.Vec::<u32>.with_capacity(grp_u.len());
+        uv.extend_from_slice(grp_u.as_slice());
+        f_units.push(uv);
+    }
+
     let pl = dup_consts.Places.build(fl, ft, set);
     let mut raw_classes = vec.Vec::<Class>.with_capacity(f_kind.len());
-    let mut sname = vec.Vec::<u8>.new();
     for s in 0..f_kind.len() {
         let us = f_units.get_ref(s).as_slice();
         let decls_s = f_decls.row(s);
         let mut raw_mems = vec.Vec::<Member>.with_capacity(decls_s.len());
         for d_idx in 0..decls_s.len() {
-            let decl = decls_s[d_idx];
-            let du = decl as usize;
-            if du >= ds.decls() { continue; }
-            let mut first_u = NONE;
-            let mut inst_raw = ragged.Ragged::<u8>.new();
-            for q in 0..us.len() {
-                let uq = us[q] as usize;
-                if u_decl.as_slice()[uq] != decl { continue; }
-                if first_u == NONE { first_u = uq as% u32; }
-                let fq = u_func.as_slice()[uq] as usize;
-                if m.fn_targ.row(fq).len() > 0 {
-                    let jq = u_job.as_slice()[uq];
-                    push_source_name(&mut sname, &m, fq, lo.keys.args_of(jq), sg, ds, nm);
-                    inst_raw.push_row(sname.as_slice());
-                }
+            match member_of(&m, &lo, sg, ds, md, nm, &pl, u_func.as_slice(), u_decl.as_slice(), u_job.as_slice(), us, decls_s[d_idx]) {
+                Option.Some(mb) => { raw_mems.push(mb); }
+                Option.None => {}
             }
-            if first_u == NONE { continue; }
-            let f0 = u_func.as_slice()[first_u as usize] as usize;
-            let mut path = vec.Vec::<u8>.new();
-            path.extend_from_slice(m.fn_path.row(f0));
-            let iord = text.sorted(inst_raw.rows(), fn(a: u32, b: u32) -> bool {
-                return text.cmp(inst_raw.row(a as usize), inst_raw.row(b as usize)) < 0;
-            });
-            let mut inst_sorted = ragged.Ragged::<u8>.new();
-            for q in 0..iord.len() {
-                let row = inst_raw.row(iord.as_slice()[q] as usize);
-                if q == 0 || !inst_raw.row(iord.as_slice()[q - 1] as usize).eq(row) {
-                    inst_sorted.push_row(row);
-                }
-            }
-            let (file, line) = pl.locate(dup_consts.decl_file(ds, md, decl), ds.off.as_slice()[du]);
-            let df = ds.flags.as_slice()[du];
-            let mut marks: u8 = 0;
-            if (df & decls.F_PUB) != 0 { marks = marks | MARK_PUB; }
-            if (df & decls.F_TRAIT_IMPL) != 0 { marks = marks | MARK_TRAIT_IMPL; }
-            if (df & decls.F_EXTERN_EXPORT) != 0 { marks = marks | MARK_EXPORT; }
-            if (m.fn_flags.as_slice()[f0] & model.F_KNOWN) != 0 { marks = marks | MARK_KNOWN; }
-            raw_mems.push(Member.{ path: path, instances: inst_sorted, file: file, line: line, marks: marks });
         }
+        let lead = f_kind.as_slice()[s] == KIND_FORWARD;
         let mord = text.sorted(raw_mems.len(), fn(a: u32, b: u32) -> bool {
+            if lead && (a == 0 || b == 0) { return a == 0 && b != 0; }
             return cmp_member(raw_mems.get_ref(a as usize), raw_mems.get_ref(b as usize)) < 0;
         });
         let mut members = vec.Vec::<Member>.with_capacity(raw_mems.len());
@@ -788,11 +949,49 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
     });
     let mut classes = vec.Vec::<Class>.with_capacity(raw_classes.len());
     for q in 0..cord.len() {
-        classes.push(mem.replace(raw_classes.get_mut(cord.as_slice()[q] as usize), Class.{
-            kind: 0,
-            size: 0,
-            members: vec.Vec::<Member>.new(),
-        }));
+        classes.push(mem.replace(raw_classes.get_mut(cord.as_slice()[q] as usize), no_class()));
+    }
+
+    let mut near_raw = vec.Vec::<NearClass>.new();
+    if opts.near {
+        let order = text.sorted(kept.len(), fn(a: u32, b: u32) -> bool {
+            let fa = u_func.as_slice()[kept.as_slice()[a as usize] as usize] as usize;
+            let fb = u_func.as_slice()[kept.as_slice()[b as usize] as usize] as usize;
+            return text.cmp(m.fn_path.row(fa), m.fn_path.row(fb)) < 0;
+        });
+        let units = perm.gather(kept.as_slice(), order.as_slice());
+        let nenv = near.env();
+        let found = near.groups(&nenv, &m, &callees, u_func.as_slice(), u_decl.as_slice(), units.as_slice(), opts.min_size, NEAR_MAX_HOLES, NEAR_SIZE_PER_HOLE);
+        for g in 0..found.len() {
+            let grp = found.get_ref(g);
+            let at = grp.at.as_slice();
+            grp_d.clear();
+            let mut listed = opts.all;
+            for q in 0..at.len() {
+                grp_d.push(u_decl.as_slice()[at[q] as usize]);
+                if !u_builtin.as_slice()[at[q] as usize] { listed = true; }
+            }
+            if !listed || one_class_holds(f_kind.as_slice(), &f_decls, grp_d.as_slice()) { continue; }
+            let mut members = vec.Vec::<Member>.with_capacity(at.len());
+            for q in 0..at.len() {
+                match member_of(&m, &lo, sg, ds, md, nm, &pl, u_func.as_slice(), u_decl.as_slice(), u_job.as_slice(), &at[q..q + 1], grp_d.as_slice()[q]) {
+                    Option.Some(mb) => { members.push(mb); }
+                    Option.None => {}
+                }
+            }
+            let mut holes = vec.Vec::<Hole>.with_capacity(grp.holes.len());
+            for k in 0..grp.holes.len() {
+                holes.push(with_places(&pl, ds, md, u_func.as_slice(), u_decl.as_slice(), &grp.holes, k, hole_of(&m, &grp.holes, k, at.len())));
+            }
+            near_raw.push(NearClass.{ cls: Class.{ kind: KIND_EXACT, size: grp.size, members: members }, holes: holes });
+        }
+    }
+    let nord = text.sorted(near_raw.len(), fn(a: u32, b: u32) -> bool {
+        return cmp_near(near_raw.get_ref(a as usize), near_raw.get_ref(b as usize)) < 0;
+    });
+    let mut near_classes = vec.Vec::<NearClass>.with_capacity(near_raw.len());
+    for q in 0..nord.len() {
+        near_classes.push(mem.replace(near_raw.get_mut(nord.as_slice()[q] as usize), NearClass.{ cls: no_class(), holes: vec.Vec::<Hole>.new() }));
     }
 
     let (consts, aliases) = dup_consts.collect_consts(&pl, sg, ds, md, fl, nm, toks, tc, opts.all);
@@ -802,6 +1001,7 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
         classes: classes,
         consts: consts,
         aliases: aliases,
+        near: near_classes,
     };
     return Outcome.{ status: REP_OK, why: 0, msg: vec.Vec::<u8>.new(), report: rep };
 }

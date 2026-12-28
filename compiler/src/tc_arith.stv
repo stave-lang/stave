@@ -1,0 +1,339 @@
+import ast;
+import const_code;
+import const_run;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import resolve;
+import sigs;
+import source;
+import tc_chain;
+import tc_rows;
+import tc_shift;
+import ir.types;
+import prims.col;
+import prims.search;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_AND: u8 = node_kinds.KIND_AND_EXPR;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_CAST: u8 = node_kinds.KIND_CAST;
+const K_CMP: u8 = node_kinds.KIND_CMP_EXPR;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
+const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_MATCH: u8 = node_kinds.KIND_MATCH_EXPR;
+const K_MUL: u8 = node_kinds.KIND_MUL;
+const K_OR: u8 = node_kinds.KIND_OR_EXPR;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+const T_OPEN: u8 = 0;
+const T_NO: u8 = 1;
+const T_YES: u8 = 2;
+
+fn open() -> tc_rows.ConstInt {
+    return tc_rows.ConstInt.{ ok: false, neg: false, mag: 0 };
+}
+
+fn known(neg: bool, mag: u64) -> tc_rows.ConstInt {
+    return tc_rows.ConstInt.{ ok: true, neg: neg && mag != 0, mag: mag };
+}
+
+fn truth_of(b: bool) -> u8 {
+    return if b then T_YES else T_NO;
+}
+
+fn is_int(tab: &types.Table, ty: u32) -> bool {
+    return ty != NONE && ty != tc_rows.UNK && ty != types.ERR && !tc_rows.is_lit(ty) && tab.tag_of(ty) == types.TK_INT;
+}
+
+fn grouped(t: &lex.Tokens, tree: &ast.Ast, x: usize) -> bool {
+    return consteval.kind(tree, x) == K_PRIMARY && consteval.tk(t, tc_chain.first_tok(tree, x)) == terminals.T_L_PAREN && tree.kids.row(x).len() == 1 && consteval.tk(t, tree.tok_end.as_slice()[x] - 2) != terminals.T_COMMA;
+}
+
+fn folds(t: &lex.Tokens, tree: &ast.Ast, x: usize) -> bool {
+    let a = tc_chain.first_tok(tree, x);
+    return consteval.kind(tree, x) == K_UNARY && consteval.tk(t, a) == terminals.T_MINUS && consteval.tk(t, a + 1) == terminals.T_INT_LIT && tree.tok_end.as_slice()[x] == a + 2;
+}
+
+impl tc_rows.Typeck {
+    pub fn note_op(&mut self, r: usize) {
+        let n = self.op_row.len();
+        if n > 0 && self.op_row.as_slice()[n - 1] as usize >= r { return; }
+        self.op_row.push(r as% u32);
+    }
+
+    pub fn op_ends(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+        for j in 0..self.op_row.len() {
+            let r = self.op_row.as_slice()[j] as usize;
+            let k = consteval.kind(tree, r);
+            let v = if k == K_UNARY then self.fold_unary(sg, ds, set, t, cut, tree, r) else if k == K_CAST then self.fold_cast(sg, ds, set, t, cut, tree, r) else if k == K_EXPR_STMT then self.fold_assign(sg, ds, set, t, cut, tree, r) else self.fold_chain(sg, ds, set, t, cut, tree, r);
+            self.op_val.push(v);
+        }
+        if self.op_bad.len() == 0 { return; }
+        let mut g = self.op_bad.as_slice()[0].row as usize;
+        while consteval.kind(tree, g) != K_FN_DECL {
+            let q = sg.cx.parent.as_slice()[g];
+            if q == NONE { break; }
+            g = q as usize;
+        }
+        let lo = g - tree.size.as_slice()[g] as usize;
+        let dead = self.dead_rows(sg, ds, set, t, cut, tree, lo, g);
+        for j in 0..self.op_bad.len() {
+            let e = self.op_bad.as_slice()[j];
+            if dead.as_slice()[e.row as usize - lo] || tc_shift.reported_in(sg, e.lo, e.hi) { continue; }
+            self.report_span(203, e.case, e.lo, e.hi, NONE, e.ty, NONE, NONE);
+        }
+    }
+
+    fn fold_chain(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> tc_rows.ConstInt {
+        let tab = &sg.cx.tab;
+        let ty = self.nty.as_slice()[r - self.org];
+        if !is_int(tab, ty) { return open(); }
+        let ks = tree.kids.row(r);
+        let c0 = self.base + ks[0] as usize;
+        let mut a = self.const_int(sg, ds, set, t, cut, tree, c0);
+        if !a.ok && consteval.kind(tree, r) != K_MUL { return a; }
+        for j in 1..ks.len() {
+            let c = self.base + ks[j] as usize;
+            let op = consteval.tk(t, tc_chain.first_tok(tree, c) - 1);
+            let div = op == terminals.T_SLASH || op == terminals.T_PERCENT;
+            if !a.ok && !div { continue; }
+            let b = self.const_int(sg, ds, set, t, cut, tree, c);
+            let zero = div && b.ok && b.mag == 0;
+            let (st, neg, mag) = if a.ok && b.ok && !zero then const_run.arith(tab.is_signed(ty), tab.int_bits(ty), op, a.neg, a.mag, b.neg, b.mag) else (const_run.A_NONE, false, 0);
+            if zero || st == const_run.A_OVER {
+                self.op_error(r, if zero then tc_rows.C_DIV_ZERO else tc_rows.C_OVERFLOW, tc_chain.first_tok(tree, c0), tree.tok_end.as_slice()[c] - 1, ty);
+                return open();
+            }
+            a = if st == const_run.A_OK then known(neg, mag) else open();
+        }
+        return a;
+    }
+
+    fn fold_unary(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> tc_rows.ConstInt {
+        let tab = &sg.cx.tab;
+        let ty = self.nty.as_slice()[r - self.org];
+        if !is_int(tab, ty) { return open(); }
+        let ks = tree.kids.row(r);
+        let v = self.const_int(sg, ds, set, t, cut, tree, self.base + ks[ks.len() - 1] as usize);
+        if !v.ok { return v; }
+        let (signed, bits) = (tab.is_signed(ty), tab.int_bits(ty));
+        if consteval.tk(t, tc_chain.first_tok(tree, r)) == terminals.T_TILDE {
+            let (neg, mag) = const_run.wrap(~const_run.word(v.neg, v.mag), signed, bits);
+            return known(neg, mag);
+        }
+        if !signed { return open(); }
+        if v.neg && v.mag == const_run.range(signed, bits).1 {
+            self.op_error(r, tc_rows.C_OVERFLOW, tc_chain.first_tok(tree, r), tree.tok_end.as_slice()[r] - 1, ty);
+            return open();
+        }
+        return known(!v.neg, v.mag);
+    }
+
+    fn fold_cast(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> tc_rows.ConstInt {
+        let tab = &sg.cx.tab;
+        let ks = tree.kids.row(r);
+        let to = self.nty.as_slice()[r - self.org];
+        let c = self.base + ks[0] as usize;
+        let src = self.nty.as_slice()[c - self.org];
+        if ks.len() != 2 || !is_int(tab, to) || !is_int(tab, src) { return open(); }
+        let v = self.const_int(sg, ds, set, t, cut, tree, c);
+        if !v.ok { return v; }
+        let op = consteval.tk(t, tc_chain.first_tok(tree, self.base + ks[1] as usize) - 1);
+        if op != terminals.T_KW_AS && op != terminals.T_AS_PERCENT && op != terminals.T_AS_PIPE { return open(); }
+        return match const_run.cast(op, const_code.type_word(tab, src), const_code.type_word(tab, to), v.neg, v.mag) {
+            Result.Ok(w) => as_val(const_run.wrap(w, tab.is_signed(to), tab.int_bits(to))),
+            Result.Err(_) => open(),
+        };
+    }
+
+    fn fold_assign(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> tc_rows.ConstInt {
+        let ks = tree.kids.row(r);
+        let lhs = self.base + ks[0] as usize;
+        let rhs = self.base + ks[2] as usize;
+        let ty = self.nty.as_slice()[lhs - self.org];
+        if !is_int(&sg.cx.tab, ty) { return open(); }
+        let v = self.const_int(sg, ds, set, t, cut, tree, rhs);
+        if v.ok && v.mag == 0 { self.op_error(r, tc_rows.C_DIV_ZERO, tc_chain.first_tok(tree, lhs), tree.tok_end.as_slice()[rhs] - 1, ty); }
+        return open();
+    }
+
+    fn op_error(&mut self, r: usize, case: u8, lo: u32, hi: u32, ty: u32) {
+        self.op_bad.push(tc_rows.OpBad.{ row: r as% u32, lo: lo, hi: hi, ty: ty, case: case });
+    }
+
+    fn const_int(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, c: usize) -> tc_rows.ConstInt {
+        let tab = &sg.cx.tab;
+        let mut x = c;
+        while grouped(t, tree, x) { x = self.base + tree.kids.row(x)[0] as usize; }
+        let ty = self.nty.as_slice()[x - self.org];
+        if !is_int(tab, ty) { return open(); }
+        let k = consteval.kind(tree, x);
+        let a = tc_chain.first_tok(tree, x);
+        let neg = folds(t, tree, x);
+        if neg || (k == K_PRIMARY && consteval.tk(t, a) == terminals.T_INT_LIT) {
+            let (mag, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, if neg then a + 1 else a, false));
+            if suf == consteval.SUF_BAD || !tc_rows.int_fits(tab, ty, mag, big, neg) { return open(); }
+            return known(neg, mag);
+        }
+        if k == K_PRIMARY && consteval.tk(t, a) == terminals.T_BYTE_LIT {
+            let (st, v) = consteval.byte_value(consteval.quoted_text(t, set, cut, self.it, a));
+            return if st == consteval.BY_OK then known(false, v as u64) else open();
+        }
+        if k == K_PRIMARY || k == K_POSTFIX {
+            let (st, _, neg, mag) = self.const_path(sg, ds, t, tree, x);
+            return if st == consteval.CV_OK then known(neg, mag) else open();
+        }
+        let at = search.lower_bound(self.op_row.as_slice(), x as% u32);
+        if at >= self.op_val.len() || self.op_row.as_slice()[at] as usize != x { return open(); }
+        return self.op_val.as_slice()[at];
+    }
+
+    fn const_path(&self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, x: usize) -> (u8, u32, bool, u64) {
+        let none = (consteval.CV_NONE, NONE, false, 0u64);
+        let lo = tc_chain.first_tok(tree, x);
+        let last = tree.tok_end.as_slice()[x] - 1;
+        if consteval.tk(t, lo) != terminals.T_IDENT || consteval.path_end(t, lo) != last { return none; }
+        let p = if consteval.kind(tree, x) == K_POSTFIX then self.base + tree.kids.row(x)[0] as usize else x;
+        let u = consteval.use_at(&sg.cx, self.it, (p - self.base) as% u32, t.start.as_slice()[last as usize]);
+        if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return none; }
+        let d = sg.cx.uses.target.as_slice()[u as usize];
+        if d as usize >= ds.decls() { return none; }
+        let dk = ds.kind.as_slice()[d as usize];
+        let fl = ds.flags.as_slice()[d as usize];
+        if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || fl & decls.F_MUT != 0 { return none; }
+        if fl & decls.F_PUB == 0 && ds.module.as_slice()[d as usize] != self.module { return none; }
+        return consteval.const_value(&sg.cx, d);
+    }
+
+    fn dead_rows(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, lo: usize, g: usize) -> vec.Vec<bool> {
+        let mut dead = col.filled(g - lo + 1, false);
+        let mut p = g + 1;
+        while p > lo {
+            p = p - 1;
+            let ks = tree.kids.row(p);
+            if ks.len() == 0 { continue; }
+            let k = consteval.kind(tree, p);
+            let a = consteval.tk(t, tc_chain.first_tok(tree, p));
+            let first = self.base + ks[0] as usize;
+            let above = dead.as_slice()[p - lo];
+            let branch = k == K_IF_STMT || k == K_IF_EXPR || (k == K_STMT && a == terminals.T_KW_WHILE);
+            let cond = if branch && !above then self.truth(sg, ds, set, t, cut, tree, first) else T_OPEN;
+            let picked = !above && (k == K_MATCH || (k == K_STMT && a == terminals.T_KW_MATCH)) && (self.const_int(sg, ds, set, t, cut, tree, first).ok || self.truth(sg, ds, set, t, cut, tree, first) != T_OPEN);
+            let mut run = above;
+            for j in 0..ks.len() {
+                let s = self.base + ks[j] as usize;
+                dead.as_mut_slice()[s - lo] = run || (j > 0 && (picked || cond == (if j == 1 then T_NO else T_YES)));
+                if run { continue; }
+                if k == K_BLOCK {
+                    run = self.leaves(sg, ds, set, t, cut, tree, s);
+                } else if k == K_AND || k == K_OR {
+                    run = self.truth(sg, ds, set, t, cut, tree, s) == (if k == K_AND then T_NO else T_YES);
+                } else if k == K_FOR_STMT {
+                    run = self.empty_range(sg, ds, set, t, cut, tree, s);
+                }
+            }
+        }
+        return dead;
+    }
+
+    fn leaves(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, s: usize) -> bool {
+        let mut x = s;
+        loop {
+            if self.ends_path(x) { return true; }
+            let ks = tree.kids.row(x);
+            let k = consteval.kind(tree, x);
+            if k == K_STMT && ks.len() == 1 && consteval.kind(tree, self.base + ks[0] as usize) == K_IF_STMT {
+                x = self.base + ks[0] as usize;
+                continue;
+            }
+            if k != K_IF_STMT { return false; }
+            let v = self.truth(sg, ds, set, t, cut, tree, self.base + ks[0] as usize);
+            if v == T_OPEN || (v == T_NO && ks.len() < 3) { return false; }
+            x = self.base + ks[if v == T_YES then 1 else 2] as usize;
+        }
+    }
+
+    fn ends_path(&self, r: usize) -> bool {
+        return self.dv.as_slice()[r - self.org] & 3 == tc_rows.DV_YES;
+    }
+
+    fn empty_range(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, s: usize) -> bool {
+        let ks = tree.kids.row(s);
+        if consteval.kind(tree, s) != K_RANGE || ks.len() != 2 { return false; }
+        let hi = self.base + ks[1] as usize;
+        let a = self.const_int(sg, ds, set, t, cut, tree, self.base + ks[0] as usize);
+        let b = self.const_int(sg, ds, set, t, cut, tree, hi);
+        if !a.ok || !b.ok { return false; }
+        let c = const_run.cmp_vals(a.neg, a.mag, b.neg, b.mag);
+        return if consteval.tk(t, tc_chain.first_tok(tree, hi) - 1) == terminals.T_DOT_DOT_EQ then c > 0 else c >= 0;
+    }
+
+    fn truth(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, c: usize) -> u8 {
+        let lo = c - tree.size.as_slice()[c] as usize;
+        let mut st = col.filled(c - lo + 1, T_OPEN);
+        for x in lo..c + 1 {
+            let k = consteval.kind(tree, x);
+            let ks = tree.kids.row(x);
+            let a = consteval.tk(t, tc_chain.first_tok(tree, x));
+            let mut v = T_OPEN;
+            if k == K_AND || k == K_OR {
+                let stop = if k == K_AND then T_NO else T_YES;
+                v = if k == K_AND then T_YES else T_NO;
+                for j in 0..ks.len() {
+                    let y = st.as_slice()[self.base + ks[j] as usize - lo];
+                    if y == stop {
+                        v = stop;
+                        break;
+                    }
+                    if y == T_OPEN { v = T_OPEN; }
+                }
+            } else if k == K_CMP && ks.len() == 3 {
+                v = self.compared(sg, ds, set, t, cut, tree, x);
+            } else if k == K_UNARY && a == terminals.T_BANG {
+                let y = st.as_slice()[self.base + ks[ks.len() - 1] as usize - lo];
+                v = if y == T_OPEN then T_OPEN else if y == T_YES then T_NO else T_YES;
+            } else if grouped(t, tree, x) {
+                v = st.as_slice()[self.base + ks[0] as usize - lo];
+            } else if k == K_PRIMARY && (a == terminals.T_KW_TRUE || a == terminals.T_KW_FALSE) {
+                v = truth_of(a == terminals.T_KW_TRUE);
+            } else if (k == K_PRIMARY || k == K_POSTFIX) && self.nty.as_slice()[x - self.org] == self.t_bool {
+                let (cs, _, _, mag) = self.const_path(sg, ds, t, tree, x);
+                if cs == consteval.CV_OK { v = truth_of(mag != 0); }
+            }
+            st.as_mut_slice()[x - lo] = v;
+        }
+        return st.as_slice()[c - lo];
+    }
+
+    fn compared(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x: usize) -> u8 {
+        let ks = tree.kids.row(x);
+        let l = self.base + ks[0] as usize;
+        let a = self.const_int(sg, ds, set, t, cut, tree, l);
+        let b = self.const_int(sg, ds, set, t, cut, tree, self.base + ks[2] as usize);
+        let op = consteval.tk(t, tc_chain.first_tok(tree, self.base + ks[1] as usize));
+        if a.ok && b.ok { return truth_of(const_run.holds(op, const_run.cmp_vals(a.neg, a.mag, b.neg, b.mag))); }
+        let ty = self.nty.as_slice()[l - self.org];
+        if !is_int(&sg.cx.tab, ty) || sg.cx.tab.is_signed(ty) { return T_OPEN; }
+        if b.ok && b.mag == 0 && (op == terminals.T_LT || op == terminals.T_GT_EQ) { return truth_of(op == terminals.T_GT_EQ); }
+        if a.ok && a.mag == 0 && (op == terminals.T_GT || op == terminals.T_LT_EQ) { return truth_of(op == terminals.T_LT_EQ); }
+        return T_OPEN;
+    }
+}
+
+fn as_val(v: (bool, u64)) -> tc_rows.ConstInt {
+    return known(v.0, v.1);
+}

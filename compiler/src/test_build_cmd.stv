@@ -183,6 +183,10 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     let cn = build_cmd.parse_args(an.as_slice(), 1).unwrap();
     debug.assert(cn.is_build && cn.release && cn.names, "build --release --names");
     debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().names, "no --names by default");
+    let af = test_kit.arg_vec(&["build", "--release", "--all-fns"]);
+    let ca = build_cmd.parse_args(af.as_slice(), 1).unwrap();
+    debug.assert(ca.release && ca.all_fns, "build --release --all-fns");
+    debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().all_fns, "no --all-fns by default");
     let a5 = test_kit.arg_vec(&["check", "app.stv", "--"]);
     let c5 = build_cmd.parse_args(a5.as_slice(), 1).unwrap();
     debug.assert(!c5.is_build && text.eq_str(c5.root.as_bytes(), "app.stv"), "trailing bare -- accepted for check");
@@ -205,6 +209,9 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--names=1"], "--names takes no value");
     bad_cli(&["build", "--names", "--names"], "--names given twice");
     bad_cli(&["check", "--names"], "`stave check` does not take --names");
+    bad_cli(&["build", "--all-fns=1"], "--all-fns takes no value");
+    bad_cli(&["build", "--all-fns", "--all-fns"], "--all-fns given twice");
+    bad_cli(&["check", "--all-fns"], "`stave check` does not take --all-fns");
     bad_cli(&["check", "-o", "bin"], "`stave check` does not take -o");
     bad_cli(&["build", "--features", "a,b"], "`stave build` does not take --features");
     bad_cli(&["check", "--features=a"], "`stave check` does not take --features");
@@ -249,7 +256,7 @@ test fn a_map_is_for_builds_of_programs_of_two_machines() {
 }
 
 test fn a_map_of_an_x86_64_build_names_the_fns_and_changes_no_byte() {
-    let src = "fn step(a: u64, b: u64) -> u64 {\n    let mut s = a;\n    let mut i = b;\n    while i > 0 {\n        s = s + i;\n        i = i - 1;\n    }\n    return s;\n}\nfn main() {\n    if step(1, 2) == 0 { loop {} }\n}\n";
+    let src = "rec fn step(a: u64, b: u64) -> u64 {\n    let mut s = a;\n    let mut i = b;\n    while i > 0 {\n        s = s + i;\n        i = i - 1;\n    }\n    if s > 100 { return step(s / 2, b); }\n    return s;\n}\nfn main() {\n    if step(1, 2) == 0 { loop {} }\n}\n";
     let dir = test_kit.scratch_dir("x64_map");
     for release in [false, true] {
         let plain = run_with_dir("app", false, "", "", src, true, release, "x86_64-linux", Option.None, 0, "", false);
@@ -265,6 +272,37 @@ test fn a_map_of_an_x86_64_build_names_the_fns_and_changes_no_byte() {
         debug.assert(!test_kit.has(map.as_slice(), "[sp+"), "a place is not told from rsp");
     }
     test_kit.remove_tree(dir.as_str());
+}
+
+test fn all_fns_keeps_what_nothing_calls_in_a_release_program() {
+    let src = "fn spare(a: u64) -> u64 {\n    return a +% 7;\n}\nfn step(a: u64) -> u64 {\n    return a +% 1;\n}\nfn main() {\n    if step(2) == 0 { loop {} }\n}\n";
+    let dir = test_kit.scratch_dir("all_fns_map");
+    let plain = all_fns_build(src, true, false, dir.as_str());
+    let map_off = io.read_file(f"{dir}/map.txt".as_str()).unwrap();
+    let all = all_fns_build(src, true, true, dir.as_str());
+    let map_on = io.read_file(f"{dir}/map.txt".as_str()).unwrap();
+    debug.assert(plain.code == fmt_cmd.EXIT_OK && all.code == fmt_cmd.EXIT_OK, text.string_of(all.err.as_slice()).as_str());
+    debug.assert(!test_kit.has(map_off.as_slice(), " main.spare text [0x"), "release leaves out what nothing calls");
+    for part in [" main.spare text [0x", " main.step text [0x", " main.main text [0x"] {
+        debug.assert(test_kit.has(map_on.as_slice(), part), part);
+    }
+    let dbg = all_fns_build(src, false, false, dir.as_str());
+    let dbg_all = all_fns_build(src, false, true, dir.as_str());
+    debug.assert(dbg.code == fmt_cmd.EXIT_OK && dbg.elf.as_slice().eq(dbg_all.elf.as_slice()), "a debug program has every fn without the flag");
+    test_kit.remove_tree(dir.as_str());
+}
+
+fn all_fns_build(src: &str, release: bool, all_fns: bool, dump_dir: &str) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str("app");
+    cli.release = release;
+    cli.all_fns = all_fns;
+    cli.target = string.String.from_str("x86_64-linux");
+    if dump_dir.len() > 0 {
+        cli.dumps = build_cmd.D_MAP;
+        cli.dump_dir = string.String.from_str(dump_dir);
+    }
+    return run_cli("app", false, "", "", src, &cli);
 }
 
 test fn version_flag_is_the_first_argument_and_ignores_the_rest() {
@@ -428,6 +466,26 @@ test fn debug_and_release_builds_emit_elf_and_dumps() {
     let gpu_t = loops_cmd.target_of("gpu-sm86").unwrap();
     debug.assert(text.eq_str(gpu_t.name.as_bytes(), "gpu-sm86") && text.eq_str(gpu_t.alias.as_bytes(), "gpu-sm86"), "gpu-sm86 target");
     debug.assert(text.eq_str(loops_cmd.target_of("aarch64-linux+sve").unwrap().alias.as_bytes(), "aarch64-linux"), "aarch64 alias");
+}
+
+test fn a_release_program_leaves_out_the_fns_nothing_reaches() {
+    let src = "fn small(a: u64) -> u64 {\n    return a +% 1;\n}\nrec fn deep(a: u64) -> u64 {\n    if a == 0 { return small(a); }\n    return deep(small(a) / 3) +% small(a);\n}\nfn main() {\n    if deep(9) == 0 { loop {} }\n}\n";
+    let dir = test_kit.scratch_dir("dropped_fns");
+    for target in ["x86_64-linux", "aarch64-linux"] {
+        for release in [false, true] {
+            let dumps = if release then build_cmd.D_MAP | build_cmd.D_OPT else build_cmd.D_MAP;
+            let mut b = run_with_dir("app", false, "", "", src, true, release, target, Option.None, dumps, dir.as_str(), false);
+            debug.assert(b.code == fmt_cmd.EXIT_OK, text.string_of(b.err.as_slice()).as_str());
+            let map = io.read_file(f"{dir}/map.txt".as_str()).unwrap();
+            debug.assert(test_kit.has(map.as_slice(), " main.deep text [0x"), "a fn that is called stays");
+            debug.assert(test_kit.has(map.as_slice(), " main.small text [0x") != release, "a fn whose calls are all inlined goes, in release alone");
+            if release {
+                let opt = take(&mut b.opt);
+                debug.assert(test_kit.has(opt.as_slice(), " main.small("), "the text of the optimizer still has it");
+            }
+        }
+    }
+    test_kit.remove_tree(dir.as_str());
 }
 
 test fn release_roots_status_precedence_and_dump_errors() {

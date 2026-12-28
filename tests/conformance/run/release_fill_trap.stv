@@ -1,0 +1,25 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_fill_trap.stdout
+//~ STDERR-CONTAINS "panic: Bounds at release_fill_trap.stv:11:34 in main.gather"
+import std.io;
+
+fn gather(q: &[u32], n: usize) -> u32 {
+    let mut a: [u32; 8] = [0; 8];
+    for i in 0..8usize { a[i] = 77; }
+    let mut s: u32 = 0;
+    for i in 0..8usize { a[i] = q[(i *% n) % 11]; }
+    for i in 0..8usize { s = s *% 31 +% a[i]; }
+    return s;
+}
+
+fn main() -> i32 {
+    let f: fn(&[u32], usize) -> u32 = gather;
+    let mut q: [u32; 10] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
+    for n in 0..4usize {
+        let r = f(&q, n);
+        io.print(f"{n}: {r}\n");
+        q[n] = r % 100;
+    }
+    return 0;
+}

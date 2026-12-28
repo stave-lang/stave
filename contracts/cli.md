@@ -8,13 +8,13 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 
 | Command | Purpose |
 |---|---|
-| `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable, or the C library object of a `kind = "lib"` package ([native-lib.md](native-lib.md)) (`PATH` defaults to `.`) |
-| `stave check [PATH] [--release] [--target T] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen. `--suggest`: also the suggestions ([suggestions.md](suggestions.md)) |
+| `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [--all-fns] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable, or the C library object of a `kind = "lib"` package ([native-lib.md](native-lib.md)) (`PATH` defaults to `.`) |
+| `stave check [PATH] [--release] [--target T] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, check deny clauses (`without(..)`), and find the bounds checks that always fail (E0226). No codegen. `--suggest`: also the suggestions ([suggestions.md](suggestions.md)) |
 | `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only a target this CPU can run or `gpu-sm86`: an x86-64 or `aarch64-linux` target it cannot run is E1001 (exit 1), any other target is refused at `codegen` (exit 2) |
 | `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]` | Build and run `test fn`s and the conformance files (`--release` builds each of them in release mode, whatever its `ARGS`; `--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner CMD` (needs `--target T`, exit 2 without) runs each program built for the arch of `T` as `CMD FILE` (a wasm32 target needs it; `--target aarch64-linux --runner qemu-aarch64` tests AArch64 programs on an x86-64 CPU). `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). `-j N` (`--jobs N`, `-jN`, `-j=N`; 1 to 4096; default `STAVE_JOBS` when it is such a count, else the CPU count; never more than the CPU count, which honours the affinity mask and cgroup v2 `cpu.max` quotas) runs at most N `test fn` processes at once: the x86-64 and AArch64 `test fn`s without parameters, which share one linked executable, run first, then the others one at a time. The report does not depend on N: a `test fn` that timed out while another test process ran runs again alone, that run counts, and a stderr line names it with both times. `--shard K/N` (a package only, not with `--input`; 1 ≤ K ≤ N ≤ 4096) runs only the selected `test fn`s whose selection index i (the position in the report of an unsharded run) has i mod N = K − 1, and the summary counts those; the conformance case of the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` with the wall time of its process; `STAVE_TEST_VERIFY_LINK=1` also links each shared executable on its own, compares the two, and prints `stave: test fns: N shared executables equal their own links` (a difference is an internal error, exit 3). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
-| `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
+| `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--near] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class; with `--near`, list near copies instead |
 | `stave bounds-report [PKG_DIR] [--target T] [--json] [--all] [--unknown]` | List the bounds checks of the root package that the prover left, with the reason and the missing fact |
 | `stave trap-report [PKG_DIR] [--target T] [--json] [--all] [--unknown] [--kind K]` | List every place of the root package that can still trap, with its kind, and count what the report does not look at |
 | `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
@@ -57,10 +57,11 @@ Outputs and statuses of the code-generating commands:
   `runtime/`), lexing, item cutting, parsing, name resolution, signatures, kinds, type checking,
   MIR building, borrow checking, call graph + recursion checks, `E0108` (`build` roots with no prior
   errors: no `fn main`, or a library without exports), effects + lock-rank checks, lowering (`lw.lower_mode`,
-  omitting unreachable `own` roots under `--release`), verified `lowered` IR promotion via
+  omitting unreachable `own` roots under `--release` without `--all-fns`), verified `lowered` IR promotion via
   proven-check removal (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes`
   for `@<inst>.u` clones and canonical order), verified `checked` IR, full `--release` passes +
-  post-opt bounds audit (`ir_cmd.full_pass` + `baudit`), stack bounds (`lw_stack` + `be.stack`), and
+  post-opt bounds audit (`ir_cmd.full_pass` + `baudit`), removal of the fns nothing reaches any more
+  (`--release` programs, `be.reached`), stack bounds (`lw_stack` + `be.stack`), and
   static ELF64 linking (`x64.module` or `a64.module` + `obj.elf.link`, written atomically with mode
   `0755` via `io.write_file_atomic`, ignoring umask) to `-o OUT`, default `./<pkg.name>` (package) or
   `./<file stem>` (single `.stv` file).
@@ -284,7 +285,7 @@ Outputs and statuses of the code-generating commands:
   The last line: `loops: <n> chunk, <n> ready, <n> blocked, <n> sequential, <n> unread`; `--json`:
   `{"summary":true,"chunk":1,"ready":5,"blocked":8,"sequential":9,"unread":3}`.
 
-- `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]`: checks the program as
+- `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--near] [--json]`: checks the program as
   `stave check` does (`--target` selects the arch packages and the fns built, default the host
   baseline); with error diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout,
   exit 1, and a check that refuses the program prints no report (exit 2); warnings are printed only
@@ -300,35 +301,69 @@ Outputs and statuses of the code-generating commands:
   classes compare methods up to `Self`: the `Self` type of each (the receiver, else a return type
   that is the impl's self type) and each type containing it are spelled by an id of their structure
   with `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its
-  own type args; such a class needs two `Self` types.
+  own type args; such a class needs two `Self` types. A `forward` class is a fn and the private,
+  non-generic fns whose whole body calls it (or calls another fn of the class) with their own
+  parameters in order and returns its result; it has no lower size.
   Not compared: fns whose size (instructions plus blocks, closures included) is below `N` (default
-  5), `test fn`s, drop glue, fns the target does not build. A class is listed when a member is
+  5), `test fn`s, drop glue, fns the target does not build. The comparison is of the IR before any
+  inlining, with its types, so these are in no class although their machine code can be equal: a
+  `pub`, `trait-impl`, `export`, `known`, or generic fn that only calls another one, a one-line
+  fn that does more than pass its parameters on, and fns that differ in a type (`u32` and `u64`,
+  two enums with as many variants); `--near` lists the last ones when one type parameter would do.
+  A class is listed when a member is
   outside the built-in packages, or with `--all`. Human: per class, by saving (size times members
-  minus one) descending, then form (`exact` first), then members: `class <i>: exact|up to Self,
-  size <s>, <n> fns, saves <v>`, then one line per source fn sorted by path,
+  minus one) descending, then form (`exact`, `self`, `forward`), then members: `class <i>:
+  exact|up to Self|forwards, size <s>, <n> fns, saves <v>`, then one line per source fn sorted by
+  path (`forwards`: the fn they call first),
   `  <file>:<line>: <path>` (a generic fn: its instances `<path><args>`, comma-separated), then
   ` (<marks>)` from `pub`, `trait-impl`, `export`, `known` (the last three must exist where they
   are). Then each `const` name, type, and value declared in more than one module (most modules
   first, then name): `const <name>: <type> = <value>: <n> modules` and a line per const; then each
   const that other consts are declared as (`const X: T = m.Y;`, an `as`-family cast allowed),
   most aliases first: `alias of <path>: <n>` and a line per alias; then the summary line
-  `dup: <c> classes (<e> exact, <s> up to Self) over <f> fns of size >= <N>; <g> const groups,
-  <a> aliases`. `--json`: one object per class (`{"kind":"class","form":"exact","size":13,"saving":13,"members":[{"fn":"util.sum_mix","instances":[],"file":"src/util.stv","line":7,"marks":["pub"]}]}`),
+  `dup: <c> classes (<e> exact, <s> up to Self, <w> forwards) over <f> fns of size >= <N>; <g>
+  const groups, <a> aliases`. `--json`: one object per class (`{"kind":"class","form":"exact","size":13,"saving":13,"members":[{"fn":"util.sum_mix","instances":[],"file":"src/util.stv","line":7,"marks":["pub"]}]}`),
   const group (`{"kind":"const","name":..,"type":..,"value":..,"members":[{"const":..,"file":..,"line":..}]}`),
   and alias group (`{"kind":"alias","of":..,"members":[..]}`), in the human order, no summary.
   The output is the same for every `STAVE_THREADS`.
   - `--write-baseline FILE`: writes the classes to FILE instead, a `#` header line, then one line
-    per class, `<form> <path> <path>...` (`exact` or `self`, the source fns' paths sorted), the
+    per class, `<form> <path> <path>...` (`exact`, `self`, or `forward`, the source fns' paths sorted), the
     lines sorted: no lines, sizes, or instances, so an edit elsewhere does not change it.
   - `--baseline FILE` (**the `dup-gate` check**): a class passes when one baseline line of its
     form holds all its paths. Each fn of a class that does not pass and is not on that line gets
     one stdout line, `<file>:<line>: new duplicate (<form>, size <s>): \`<fn>\` is the same code
     [up to \`Self\`] as \`<existing>\` (<file>:<line>): call it instead` (a `self` class: `write it
-    once, generic over a trait the types implement`), `<existing>` being a member the baseline
-    had, a callable one first (`pub`, no other mark); then `dup: <n> new duplicates not in the
+    once, generic over a trait the types implement`; a `forward` class: `only passes its parameters
+    to` in place of `is the same code as`), `<existing>` being a member the baseline
+    had, a callable one first (`pub`, no other mark; `forward`: the fn they call); then `dup: <n> new duplicates not in the
     baseline`, exit 1. Baseline lines that share no two fns with a class are allowed (one
     stderr line counts them): removing a class is always allowed, adding one takes
     `--write-baseline` and review. An unreadable or malformed FILE is exit 2.
+
+  - `--near`: lists near copies instead: fns whose forms are equal once each constant, type, and
+    callee is a hole, at most 3 holes that differ. It is a report only (with a baseline option:
+    exit 2; no gate): two fns may be alike on purpose. Occurrences whose values are the same in every
+    member are no hole, and those with the same value per
+    member and the same type are one hole. What it becomes:
+    `constant [<type>] -> parameter` (int, float, string, or the address of a `static`; floats of
+    two widths with one value are equal), `constant -> const parameter` (an array length or const
+    argument), `constant -> size_of the type parameter`, `type -> type parameter` (the smallest
+    differing part: `u32 | u64` for `&[u32] | &[u64]`), `callee -> fn parameter`, and
+    `callee -> trait method` (methods of one name of the types of another hole). Not a hole, so the
+    fns are no near copies: instructions and their order, operands and their order, a check or trap
+    kind, a callee that never returns or that the compiler knows by path, `switch` case values, field and variant numbers, the struct,
+    enum, or tuple whose field is used, `&` against `&mut`, vector and mask types, lane numbers,
+    immediates of intrinsics, `needs`. Compared: fns of size at least `N` (default 12); a class of
+    size `s` has at most `s / 8` holes. Classes grow from the pair with the fewest holes; a fn
+    without type parameters is in at most one, a generic fn takes part with one instance per form (so a copy
+    of another instance may be missed or get a type hole),
+    and fns that one class of the exact report holds are left out. Human: by saving descending, then fewer holes, then members:
+    `near class <i>: size <s>, <n> fns, <h> holes, saves <v>`, the lines of the members, then
+    `  hole <k>: <what> -> <becomes>: <value> | <value>...`, one value per member in their order;
+    last `dup: <c> near classes over <f> fns of size >= <N>, at most 3 holes`. `--json`: one object
+    per class (`{"kind":"near","size":13,"saving":13,"members":[..],"holes":[{"hole":"constant","becomes":"parameter","type":"u32","values":["31","33"]}]}`,
+    `members` as above). A string over 60 bytes is cut to a part with the first difference; callees of one
+    name are followed by ` (<file>:<line>)`.
 
   The CI step `tools/ci-step/run.sh dup-gate` (part of `check`) runs `stave dup compiler --all
   --target x86_64-linux --baseline tools/ci-step/dup-baseline.txt` (compiler with `ir`, `prims`,
@@ -392,9 +427,11 @@ Outputs and statuses of the code-generating commands:
 
 - `stave trap-report [PKG_DIR] [--target T] [--json] [--all] [--unknown] [--kind K]`: lists every place
   where the code of the root package (`--all`: of every package) can still trap. It refuses no program
-  and changes no build. Target, errors, warnings, and exit codes are as for `stave bounds-report`; an
-  unknown K is exit 2. The rows come from the pass that decides `without(trap)`: a fn has a row, itself
-  or through its callees, if and only if `without(trap)` refuses it.
+  and changes no build. Target, errors, warnings, and exit codes are as for `stave bounds-report`, but
+  a place of E0226 is a row with class `always` here and no error; an unknown K is exit 2. The rows
+  come from the pass that decides `without(trap)`: a fn has a row, itself or through its callees, if
+  and only if `without(trap)` refuses it. Arithmetic that the witness checker accepts as never failing
+  is no place; its check stays in the code.
 
   There are three sorts of rows:
 
@@ -405,7 +442,8 @@ Outputs and statuses of the code-generating commands:
     or a `spawn`. A trap of the package's own fns is not told again where they are called. Also a call
     whose `requires` is not proved, and a fn on a call cycle. `at_call` has the kinds whose panic message
     names this place, `inside` the kinds whose message names a place behind the call. Drops of one type
-    in one fn are one row, at the first of them.
+    in one fn are one row, at the first of them. So are the ends of its `scope`s, which call
+    `runtime.thread.scope_join`: it traps when a thread cannot be joined.
   - **A fn** (`--unknown` only): the kinds it can trap with, itself (`own`) and in all (`reach`); if it
     has none, why the report does not look at it.
 
@@ -462,12 +500,15 @@ Outputs and statuses of the code-generating commands:
   `"kind":"bounds","entry":false,"place":"here","at_call":[],"inside":[],"to":{},"chain":[]`; `kind` is
   `null` for a call. `place` says where the message points: `here`, `caller` (a test in a fn that reports
   the place of its caller, a call in a built-in package), `may-differ` (this call or the last one before it: a value, a drop, a spawn,
-  a `dispatch fn`, a clause, a call that comes back to the program), `null` (only `inside`). `to` names
-  for each kind the fn that traps with it, `chain` the fns from the call to the first of them
+  the end of a `scope`, a `dispatch fn`, a clause, a call that comes back to the program), `null` (only
+  `inside`). `to` names for each kind the fn that traps with it, `chain` the fns from the call to the first of them
   (`drop_glue T`: the drop of a value of type T). A fn is
   `{"report":"trap-report","fn_row":true,...,"fn":"main.f","can_trap":true,"own":["bounds"],"reach":["bounds","unwrap"]}`,
   or `"can_trap":null,"not_looked_at":"no-instance"` (`kernel`, `other-target`, `import`,
-  `import-without-trap`, `no-checked-body`). The last line has `"summary":true` and every count.
+  `import-without-trap`, `no-checked-body`). With `--unknown`, arithmetic that the witness checker accepts is
+  `{"report":"trap-report","proved_row":true,...,"fn":"main.f","form":"sub","kind":"overflow"}`, once for each place and
+  kind: no place of the report, in no count, and a run that traps there is a fault of the compiler. The last line has
+  `"summary":true` and every count.
 
   `checks` in the summary must be 0 in every program; another number is a fault of the compiler:
   `unexplained` (the pass says trap, no row does), `extra` (the reverse), kinds a fn reaches without a row,
@@ -480,6 +521,15 @@ Outputs and statuses of the code-generating commands:
   it is traced, faults that arrive as a signal, and on `wasm32` a copy of 4 GiB or more. `runtime_fns`
   names the fns of the runtime that can trap though `without(trap)` takes them, `unseen_calls` the calls
   it does not see.
+
+  In a program for Linux these are the allocator's `try_alloc`, `try_realloc`, and `free`. Their code has
+  checks the prover does not remove (the index of a size class), and none of them fails unless a caller
+  broke the obligation of an `unsafe` (a block given back twice, or with another size or alignment) or
+  overwrote the heap's own tables: safe code can do neither. `free` is let through for good: counted as a
+  trap it would make `without(trap)` refuse every fn that drops a `vec.Vec`. What can fail in a right
+  program is told: `alloc` counts as a trap, `try_alloc` and `try_realloc` give null, also for an
+  alignment that is no power of two, and a start or a join of a thread counts as a trap. With
+  `allocator m;` the code of `m` runs in place of the three, and a trap in it is not told.
 
 - `stave unsafe-report [--json] [--std] [--table FILE] [PATH..]`: lists the `unsafe` markers of
   source files. It reads text with the compiler's lexer and checks nothing: no package, no types,
@@ -675,6 +725,13 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   `aarch64-macos`, `wasm32` / `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
   baseline (`-v2` or plain NEON).
 - `--features F,...` (planned): add CPU features beyond baseline.
+- `--all-fns` (`build`): the roots of a `--release` build and of a `kind = "lib"` build are those of
+  a debug program build ([checked-ir.md](checked-ir.md) "Instance root set"): every non-generic fn
+  of the package and its dependencies, whether or not anything calls it, stays in the output, also
+  when all its calls are inlined. No unreachable fn is removed from the module or the object. Code
+  that only an unused fn has is compiled, so it can stop a build that succeeds without the flag (a
+  fn a library cannot hold, say). Without `--release` a program build is unchanged by it. Exports
+  stay the `extern "C"` fns. With a value or twice, exit 2; `stave check` refuses it (exit 2).
 - `--alloc-check` (`build`, `run`): device allocator checks ([gpu-program.md](gpu-program.md)); without
   `--target gpu-sm86` exit 2 `--alloc-check needs --target gpu-sm86`; with a value or twice, exit 2.
   Not built yet: with `gpu-sm86` the build is refused at `codegen` (exit 2).

@@ -983,16 +983,30 @@ impl Cg {
         if size == 16 { return self.ldf(inst.VecSize.Q, r, base, off); }
         if size == 8 { return self.ldf(inst.VecSize.D, r, base, off); }
         if size == 4 { return self.ldf(inst.VecSize.S, r, base, off); }
-        self.ld(inst.MemSize.H, false, s15(), base, off)?;
-        return ck(self.a.fmov_from_gpr(asm.Fp.S, r, s15()));
+        let ad = self.addr(base, off, 1u32)?;
+        return ck(self.a.ldr_h(r, ad));
     }
 
     pub fn st_bytes(&mut self, r: asm.VReg, size: u8, base: asm.Reg, off: i64) -> Result<(), Fault> {
         if size == 16 { return self.stf(inst.VecSize.Q, r, base, off); }
         if size == 8 { return self.stf(inst.VecSize.D, r, base, off); }
         if size == 4 { return self.stf(inst.VecSize.S, r, base, off); }
-        ck(self.a.umov(enc.Lane.H, s15(), r, 0))?;
-        return self.st(inst.MemSize.H, s15(), base, off);
+        let ad = self.addr(base, off, 1u32)?;
+        return ck(self.a.str_h(r, ad));
+    }
+
+    pub fn ld_at(&mut self, r: asm.VReg, size: u8, ad: inst.Addr) -> Result<(), Fault> {
+        return ck(match vec_mem_size(size) {
+            Option.Some(vs) => self.a.ldr_fp(vs, r, ad),
+            Option.None => self.a.ldr_h(r, ad),
+        });
+    }
+
+    pub fn st_at(&mut self, r: asm.VReg, size: u8, ad: inst.Addr) -> Result<(), Fault> {
+        return ck(match vec_mem_size(size) {
+            Option.Some(vs) => self.a.str_fp(vs, r, ad),
+            Option.None => self.a.str_h(r, ad),
+        });
     }
 
     pub fn memcpy(&mut self, db: asm.Reg, doff: i64, sb: asm.Reg, soff: i64, size: u32) -> Result<(), Fault> {
@@ -1799,22 +1813,35 @@ impl Cg {
     }
 
     pub fn def_vec(&mut self, v: u32, r: asm.VReg, vt: abi.VTy) -> Result<(), Fault> {
+        return self.bind_vec(v, r, vt, false);
+    }
+
+    pub fn def_loaded_vec(&mut self, v: u32, r: asm.VReg, vt: abi.VTy) -> Result<(), Fault> {
+        return self.bind_vec(v, r, vt, true);
+    }
+
+    fn vec_put(&mut self, d: asm.VReg, r: asm.VReg, vt: abi.VTy, clean: bool) -> Result<(), Fault> {
+        if clean && d.num() == r.num() { return Result.Ok(()); }
+        return self.vec_move(d, r, vt);
+    }
+
+    fn bind_vec(&mut self, v: u32, r: asm.VReg, vt: abi.VTy, clean: bool) -> Result<(), Fault> {
         if !self.vregs() {
             return self.stf(vec_size(vt.home_vsize()), r, SP, self.home(v));
         }
         match self.cached(v) {
-            Option.Some(d) => { return self.vec_move(vr(d), r, vt); }
+            Option.Some(d) => { return self.vec_put(vr(d), r, vt, clean); }
             Option.None => {}
         }
         match self.take_hint(v) {
-            Option.Some(d) => { return self.vec_move(vr(d), r, vt); }
+            Option.Some(d) => { return self.vec_put(vr(d), r, vt, clean); }
             Option.None => {}
         }
         let rn = r.num();
         let free = (self.fpool() & (1u32 << (rn as u32))) != 0 && self.fval[rn as usize] == NONE;
         let mut d = r;
         if !free { d = self.alloc_f()?; }
-        self.vec_move(d, r, vt)?;
+        self.vec_put(d, r, vt, clean)?;
         self.bind_f(v, d.num(), true);
         return Result.Ok(());
     }
@@ -2370,7 +2397,7 @@ impl Cg {
                     if is_mask {
                         ck(self.a.vbin(enc.VBin.Cmtst, enc_arr(vt.arr_code()), r, r, r))?;
                     }
-                    return self.def_vec(v, r, vt);
+                    return self.def_loaded_vec(v, r, vt);
                 }
                 let h = self.home(v);
                 self.memcpy(SP, h, base, off, t.size())?;

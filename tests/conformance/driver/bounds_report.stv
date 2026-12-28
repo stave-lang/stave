@@ -2,7 +2,7 @@
 
 import std.vec;
 
-fn past(xs: &[u32]) -> u32 {
+fn past<const N: usize>(xs: &[u32]) -> u32 {
     return xs[xs.len()];
 }
 
@@ -157,7 +157,7 @@ fn main() {
     let mut v = vec.Vec::<u32>.new();
     v.push(1);
     given_vec(&mut v);
-    let _ = past(&xs) +% inclusive(&xs) +% pairs(&xs) +% ten_of_five(xs) +% local_vec(3);
+    let _ = past::<0>(&xs) +% inclusive(&xs) +% pairs(&xs) +% ten_of_five(xs) +% local_vec(3);
     let _ = sentinel(&xs) + windows(&xs) + cut_after(&xs, 5) + no_test_of_a_range(&xs, 1, 2) + after_first(&xs);
     let _ = at_most(&xs, 5) +% shifted::<0>(&xs, 1) +% shifted::<2>(&xs, 1) +% chunk(&xs, 1) +% other_than_len(&xs, 1);
     let _ = by_type(xs, 1) +% other_length(&xs, &xs, 1) +% from_memory(&xs, &1) +% no_test(&xs, 1) +% far(&xs, 1);

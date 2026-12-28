@@ -1,0 +1,80 @@
+//~ ARGS --release
+//~ STDOUT release_fns_by_address.stdout
+import std.io;
+import std.mem;
+
+view struct Step { name: &str, run: fn(u32) -> u32 }
+
+struct Loud { id: u32 }
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let id = shifted(self.id);
+        io.print(f"drop {id}\n");
+    }
+}
+
+fn shifted(x: u32) -> u32 { return x + 100; }
+
+fn double(x: u32) -> u32 { return x * 2; }
+
+fn unused_beside_double(x: u32) -> u32 { return double(x) + square(x); }
+
+fn triple(x: u32) -> u32 { return x * 3; }
+
+fn square(x: u32) -> u32 { return x * x; }
+
+fn add_wide(x: u32) -> u32 needs(avx2) { return x + 1000; }
+
+fn add_base(x: u32) -> u32 { return x + 1000; }
+
+dispatch fn add(x: u32) -> u32 {
+    avx2 => add_wide,
+    _ => add_base,
+}
+
+extern "C" fn release_fns_exported(x: u32) -> u32 { return triple(x) + 1; }
+
+fn pick(k: usize) -> fn(u32) -> u32 {
+    return if k == 0 then double else if k == 1 then triple else square;
+}
+
+fn total(steps: &[Step], x: u32) -> u32 {
+    let mut v = x;
+    for i in 0..steps.len() {
+        v = (steps[i].run)(v);
+        let name = steps[i].name;
+        io.print(f"{name} {v}\n");
+    }
+    return v;
+}
+
+fn twice(f: fn(u32) -> u32, x: u32) -> u32 { return f(f(x)); }
+
+fn fill(n: usize) -> u64 {
+    let a = [7u8; 300];
+    let mut b = [1u8; 300];
+    b = a;
+    let mut s: u64 = 0;
+    for i in 0..n { s = s + b[i] as u64; }
+    return s;
+}
+
+fn main() -> i32 {
+    let steps = [Step.{ name: "double", run: double }, Step.{ name: "square", run: square }, Step.{ name: "add", run: add }];
+    let r = total(&steps, 3);
+    let k = (r % 3) as usize;
+    let p = pick(k)(r);
+    io.print(f"pick {p}\n");
+    let base = r;
+    let t = twice(fn(x: u32) -> u32 { return x + base; }, 1);
+    io.print(f"twice {t}\n");
+    let e = release_fns_exported(4);
+    io.print(f"export {e}\n");
+    let s = fill(steps.len() * 100);
+    io.print(f"fill {s}\n");
+    let a = Loud.{ id: 1 };
+    let b = Loud.{ id: 2 };
+    mem.drop(a);
+    return 0;
+}

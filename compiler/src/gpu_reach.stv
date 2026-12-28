@@ -561,6 +561,7 @@ fn scan_node(
             push_unique_u32(&mut ns.blocked_sites, rt);
         } else if rk == node_kinds.KIND_STMT && tk == terminals.T_KW_SCOPE {
             push_op_unique(&mut ns.ops, FEAT_THREADS, rt);
+            push_unique_u32(&mut ns.blocked_sites, rt);
             scope_lo.push(rt);
             scope_hi.push(tree.tok_end.as_slice()[r]);
         } else if is_spawn_stmt {

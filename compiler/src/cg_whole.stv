@@ -492,6 +492,15 @@ pub fn in_dead_arm(ranges: &BodyRanges, tok: u32) -> bool {
     return false;
 }
 
+pub fn input_marks(ix: &inst.In, d: u32, base: usize, top: usize) -> (u32, bool) {
+    if ix.ds.flags.as_slice()[d as usize] & decls.F_TEST == 0 { return (NONE, false); }
+    let ps = consteval.child(ix.tree, base, top, node_kinds.KIND_PARAMS);
+    if ps == NONE || ix.tree.kids.row_len(ps as usize) == 0 { return (NONE, false); }
+    let mut at = ix.tree.tok.as_slice()[ps as usize];
+    while at > 0 && ix.tk(at) != terminals.T_KW_FN { at = at - 1; }
+    return (at + 1, consteval.child(ix.tree, base, top, node_kinds.KIND_REQUIRES) != NONE);
+}
+
 // The callee token of the call whose `(` is token lp, as stage0 records it: the name before a
 // turbofish `::<..>` there (its brackets balanced back from the `>`, a bracketed const argument
 // passed over whole), else the token before the `(`; NONE when not found.

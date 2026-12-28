@@ -1,0 +1,34 @@
+import std.io;
+import std.sync;
+import std.thread;
+
+fn twice(x: u64) -> u64 {
+    return x * 2;
+}
+
+fn next(x: u64) -> u64 {
+    return x + 1;
+}
+
+fn apply(f: fn(u64) -> u64, x: u64) -> u64 {
+    return f(x);
+}
+
+fn main() -> i32 {
+    let mut v: u64 = 1;
+    let mut r: f64 = 0.0;
+    for i in 0..6u64 {
+        let f: fn(u64) -> u64 = if v % 3 == 0 then next else twice;
+        v = apply(f, v) + i;
+        r = (r * 3.0 + 1000.75) % 7.25;
+    }
+    let total = sync.Mutex::<u64, 1>.new(0);
+    thread.par_for(0, 100, fn(i: usize) {
+        let mut g = total.lock();
+        let t = g.get_mut();
+        *t = *t + (i as u64);
+    });
+    let sum = total.into_inner();
+    io.print(f"{v} {r} {sum}\n");
+    return 7;
+}

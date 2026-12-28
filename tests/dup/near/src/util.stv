@@ -1,0 +1,45 @@
+pub struct Point {
+    pub x: u32,
+    pub y: u32,
+}
+
+pub struct Size {
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn twice(x: u32) -> u32 {
+    return x +% x;
+}
+
+pub fn square(x: u32) -> u32 {
+    return x *% x;
+}
+
+pub fn hash31(xs: &[u32]) -> u32 {
+    let mut h: u32 = 7;
+    for i in 0..xs.len() {
+        h = h *% 31u32 +% xs[i];
+    }
+    return h;
+}
+
+pub fn total64(xs: &[u64], start: u64) -> u64 {
+    let mut sum = start;
+    for i in 0..xs.len() {
+        if xs[i] > sum { sum = xs[i] - sum; }
+    }
+    return sum;
+}
+
+pub trait Tag<T> {
+    fn tag(&self) -> u32;
+}
+
+impl Tag<u32> for Point {
+    fn tag(&self) -> u32 { return self.x +% 1u32; }
+}
+
+impl Tag<u64> for Point {
+    fn tag(&self) -> u32 { return self.x *% 7u32; }
+}

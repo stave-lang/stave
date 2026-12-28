@@ -1,0 +1,380 @@
+import clean;
+import decide;
+import expand;
+import fill;
+import memfacts;
+import phase;
+import phases;
+import sites;
+import sitesum;
+import summary;
+import test_ground;
+import wides;
+import ir.bytes;
+import ir.canon;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.print;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const TYPES: &str = "type t0 int u size\ntype t1 bool\ntype t2 int u 32\ntype t3 array t2 8\ntype t4 ref mut t3\ntype t5 ref t3\ntype t6 ref mut t2\ntype t7 ref t2\ntype t8 ptr mut t2\ntype t9 vec t2 4\ntype t10 ref mut t4\ntype t11 fntype -> t2\ntype t12 array t3 10\ntype t13 ref mut t12\ntype t14 array t2 4096\ntype t15 ref mut t14\ntype t16 array t2 4097\ntype t17 ref mut t16\ntype t18 int u 8\ntype t19 array t2 255\ntype t20 ref mut t19\ntype t21 ptr mut t18\ntype t22 ptr const t18\ntype t23 tuple t4 t2\ntype t24 fntype t4 -> t2\ntype t25 ptr mut t3\ntype t26 array t2 16\ntype t27 ref mut t26\ntype t28 ptr mut t26\ntype t29 tuple t2 t3\ntype t30 array t29 8\ntype t31 ref mut t30\ntype t32 ref mut t29\n";
+const STATIC: &str = "static 0 t2 m.WORD\n";
+const FNS: &str = "fn @0 m.any() symbol \"any\"\nfn @1 m.keep(t4) symbol \"keep\"\nfn @2 main.main() {\nb0():\n  ret\n}\nfn @3 m.f(t5, t2, t0, t1, t11, t8, t24) -> t2 {\nb0(%0: t5, %1: t2, %2: t0, %3: t1, %4: t11, %5: t8, %6: t24):\n";
+const SITE: &str = "fn @4 runtime.panic.set_user_site(t2) known {\nb0(%0: t2):\n  %1 = intrinsic.thread_block t0\n  %2 = cast t8 %1\n  store () %2 %0\n  ret\n}\n";
+const MAIN: &str = "main @2\n";
+const LINUX: &str = "stave.ir 4 \"x86_64-linux-v2\" release opt\n";
+const ARM: &str = "stave.ir 4 \"aarch64-linux\" release opt\n";
+const BARE: &str = "stave.ir 4 \"aarch64-none\" release opt\n";
+const SLOT: &str = "  %10 = slot t4\n";
+const LOOP: &str = "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n";
+const COVER: &str = "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n";
+const READ: &str = "  %90 = load t3 %10\n  %91 = get t2 %90 %2\n  ret %91\n}\n";
+
+view struct Look {
+    cx: phase.Cx,
+    forms: &atomic.U64,
+    went: &atomic.U64,
+}
+
+impl clean.BodyPhase<phase.Work> for Look {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, m: &model.Module, f: u32, w: &mut phase.Work) -> bool {
+        let made = w.flow.ready(b);
+        for l in 0..w.flow.loops() {
+            match fill.found(&*b, &self.cx, &w.flow, l) {
+                Option.Some(_) => { let _ = self.forms.fetch_add(1); }
+                Option.None => {}
+            }
+        }
+        if !fill.run(b, &self.cx, f, w) { return made; }
+        let _ = self.went.fetch_add(1);
+        let _ = b.rounds(m, self.cx.cl, self.cx.ix, &clean.WAKES);
+        return true;
+    }
+}
+
+struct Seen { forms: u64, went: bool, left: u64 }
+
+fn look(head: &str, main: &str, parts: &[&str], site: u32, typed: bool) -> Seen {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, head);
+    bytes.push_str(&mut src, TYPES);
+    bytes.push_str(&mut src, STATIC);
+    bytes.push_str(&mut src, main);
+    bytes.push_str(&mut src, FNS);
+    for k in 0..parts.len() {
+        bytes.push_str(&mut src, parts[k]);
+    }
+    debug.assert(test_ground.loads(src.as_slice()), "the text loads");
+    let mut m = test_ground.loaded(src.as_slice());
+    phases.types(&mut m);
+    let cl = clean.classes(&m);
+    let sum = summary.build(&m);
+    let mut p = expand.Plan.none();
+    p.site = site;
+    let at = sites.build(&mut m, &p, &cl, sitesum.Sums.only(site));
+    for i in 0..m.ins_op.len() {
+        let x = m.ins_opnd_lo.as_slice()[i] as usize;
+        if site != NONE && m.ins_op.as_slice()[i] == term.IR_T_KW_CALL && m.opnd_id.as_slice()[x] == site { m.ins_intr.as_mut_slice()[i] = expand.SITE; }
+    }
+    let ix = wides.index(&m.wide);
+    let ty = if typed then memfacts.types(&m) else memfacts.no_types();
+    let cuts = [0usize, m.fns()];
+    let lim = decide.Limits.table();
+    let none = vec.Vec::<bool>.new();
+    let forms = atomic.U64.new(0);
+    let went = atomic.U64.new(0);
+    let outs = clean.over::<phase.Work, Look>(&m, &p, &cl, &ix, &cuts, &clean.WAKES, &Look.{ cx: phase.Cx.{ m: &m, cl: &cl, ix: &ix, sum: &sum, sites: &at, ty: &ty, lim: &lim, off: none.as_slice() }, forms: &forms, went: &went });
+    let (bodies, _) = clean.commit(&mut m, outs);
+    m.put_bodies(bodies);
+    canon.canon(&mut m);
+    let out = print.print(&m);
+    debug.assert(test_ground.loads(out.as_slice()), "the output loads");
+    let n = forms.load();
+    let w = went.load();
+    return Seen.{ forms: n, went: w > 0, left: fills(out.as_slice()) };
+}
+
+fn fills(out: &[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for k in 0..out.len() {
+        if k + 4 <= out.len() && out[k] == 32 && out[k + 1] == 55 && out[k + 2] == 55 && out[k + 3] == 10 { n = n + 1; }
+    }
+    return n;
+}
+
+fn left(parts: &[&str]) -> u64 {
+    return look(LINUX, MAIN, parts, NONE, true).left;
+}
+
+fn went(parts: &[&str]) -> bool {
+    return look(LINUX, MAIN, parts, NONE, true).went;
+}
+
+fn kept(between: &str) -> bool {
+    return left(&[SLOT, LOOP, between, COVER, READ]) == 1;
+}
+
+fn gone(between: &str) -> bool {
+    return left(&[SLOT, LOOP, between, COVER, READ]) == 0;
+}
+
+fn kept_after(before: &str, between: &str) -> bool {
+    return left(&[SLOT, before, LOOP, between, COVER, READ]) == 1;
+}
+
+fn lib_kept(between: &str) -> bool {
+    return look(LINUX, "", &[SLOT, LOOP, between, COVER, READ], NONE, true).left == 1;
+}
+
+fn form(start: &str, head: &str, way: &str, body: &str, step: &str, back: &str) -> bool {
+    let parts = [SLOT, "  br b1(", start, ")\nb1(%11: t0):\n  ", head, "\n  cbr ", way, "\nb2():\n", body, "  %14 = ", step, "\n  br b1(", back, ")\nb3():\n  ret 0\n}\n"];
+    return look(LINUX, MAIN, &parts, NONE, true).forms == 1;
+}
+
+const HEAD: &str = "%12 = lt t1 %11 8";
+const WAY: &str = "%12 b2() b3()";
+const BODY: &str = "  %13 = addr.elem t6 %10 %11\n  store () %13 77\n";
+const STEP: &str = "add.wrap t0 %11 1";
+
+fn head(h: &str) -> bool {
+    return form("0", h, WAY, BODY, STEP, "%14");
+}
+
+fn body(b: &str) -> bool {
+    return form("0", HEAD, WAY, b, STEP, "%14");
+}
+
+fn step(s: &str) -> bool {
+    return form("0", HEAD, WAY, BODY, s, "%14");
+}
+
+test fn the_loop_counts_from_zero_by_one_to_a_constant() {
+    debug.assert(head(HEAD) && step(STEP) && step("add t0 %11 1"), "the plain form");
+    debug.assert(!form("2", HEAD, WAY, BODY, STEP, "%14") && !form("%2", HEAD, WAY, BODY, STEP, "%14"), "another start");
+    debug.assert(!step("add.wrap t0 %11 2") && !step("add.wrap t0 %11 0") && !step("add.wrap t0 %11 %2"), "another step may never end");
+    debug.assert(!step("add.wrap t0 %2 1") && !step("sub.wrap t0 %11 1") && !step("shl.wrap t0 %11 1"), "a step of another value or by another op");
+    debug.assert(!form("0", HEAD, WAY, BODY, STEP, "%11") && !form("0", HEAD, WAY, BODY, STEP, "1") && !form("0", HEAD, WAY, BODY, STEP, "%2"), "a turn that takes another value");
+    debug.assert(!head("%12 = le t1 %11 7") && !head("%12 = ne t1 %11 8") && !head("%12 = gt t1 8 %11"), "another test");
+    debug.assert(!head("%12 = lt t1 %2 8") && !head("%12 = lt t1 %11 %2") && !head("%12 = lt t1 %11 0"), "a test of another value, no constant, no turn");
+    debug.assert(!form("0", HEAD, "%12 b3() b2()", BODY, STEP, "%14") && !form("0", HEAD, "%3 b2() b3()", BODY, STEP, "%14"), "the other way out, another condition");
+    debug.assert(!form("0", HEAD, "%3 b2() b3()", "  %15 = select t2 %12 77 5\n  %13 = addr.elem t6 %10 %11\n  store () %13 %15\n", STEP, "%14"), "another condition beside a test that is used");
+}
+
+test fn the_bound_is_at_most_the_length() {
+    debug.assert(head("%12 = lt t1 %11 7"), "a part of the array");
+    debug.assert(!head("%12 = lt t1 %11 9"), "one past the array");
+    debug.assert(!form("0", "%12 = lt t1 %11 16", WAY, BODY, STEP, "%14"), "far past the array");
+}
+
+test fn the_loop_holds_one_store_and_what_can_go() {
+    debug.assert(body("  %13 = addr.elem t6 %10 %11\n  %15 = mul.wrap t2 %1 3\n  store () %13 %15\n"), "arithmetic that wraps");
+    debug.assert(!body("  %15 = addr.elem t7 %0 %11\n  %16 = load t2 %15\n  %13 = addr.elem t6 %10 %11\n  store () %13 %16\n"), "a load");
+    debug.assert(!body("  %13 = addr.elem t6 %10 %11\n  %15 = add t2 %1 3\n  store () %13 %15\n"), "arithmetic that traps");
+    debug.assert(!body("  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  store () %5 1\n") && !body("  %13 = addr.elem t6 %10 %11\n  store () %5 1\n  store () %13 77\n"), "a second store");
+    debug.assert(!body("  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  call () @0\n"), "a call");
+    debug.assert(!body("  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  check.bounds () %11 7\n"), "a check");
+    debug.assert(!body("  %13 = addr.elem t6 %10 %11\n") && !body("  %15 = mul.wrap t0 %2 3\n  %13 = addr.elem t6 %10 %15\n  store () %13 77\n"), "no store, a store elsewhere");
+    debug.assert(!body("  %15 = load t3 %0\n  store () %10 %15\n") && !body("  store () %5 77\n"), "a store of the whole array, a store that takes no step");
+    debug.assert(!form("0", "%15 = mul.wrap t2 %1 3\n  %12 = lt t1 %11 8", WAY, "  %13 = addr.elem t6 %10 %11\n  store () %13 %15\n", STEP, "%14"), "a head that holds more");
+    debug.assert(look(LINUX, MAIN, &[SLOT, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = cast t8 %10\n  %14 = add.wrap t0 %11 1\n  store () %13 77\n  br b1(%14)\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "a cast in front of the step");
+}
+
+fn numbers(n: usize) -> string.String {
+    let mut o = vec.Vec::<u8>.new();
+    for j in 0..n {
+        bytes.push_str(&mut o, "  store () %5 ");
+        bytes.push_u32(&mut o, 100 + (j as% u32));
+        bytes.push_str(&mut o, "\n");
+    }
+    return string.String.from_utf8(o).unwrap();
+}
+
+test fn a_constant_is_not_taken_for_a_value() {
+    for k in 0..24usize {
+        let front = numbers(k);
+        debug.assert(look(LINUX, MAIN, &[SLOT, &front, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 6\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "an element of its own number");
+        debug.assert(look(LINUX, MAIN, &[SLOT, &front, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  %14 = add.wrap t0 %11 1\n  %15 = cast.wrap t2 %14\n  store () %13 %15\n  br b1(5)\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "a turn of its own number");
+        debug.assert(left(&[SLOT, LOOP, &front, COVER, READ]) == 0 && left(&[SLOT, &front, LOOP, COVER, READ]) == 0, "numbers that are stored elsewhere");
+    }
+}
+
+test fn the_loop_has_one_way_out_and_one_way_back() {
+    debug.assert(look(LINUX, MAIN, &[SLOT, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  cbr %3 b1(%14) b3()\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "a second way out");
+    debug.assert(look(LINUX, MAIN, &[SLOT, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  cbr %3 b7() b8()\nb7():\n  store () %5 1\n  br b8()\nb8():\n  br b1(%14)\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "more than two blocks");
+    debug.assert(look(LINUX, MAIN, &[SLOT, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b7(0)\nb7(%30: t0):\n  store () %5 1\n  %31 = add.wrap t0 %30 1\n  %32 = lt t1 %31 %2\n  cbr %32 b7(%31) b8()\nb8():\n  br b1(%14)\nb3():\n  ret 0\n}\n"], NONE, true).forms == 0, "a loop behind the store");
+    debug.assert(look(LINUX, MAIN, &[SLOT, "  br b1(0, 5)\nb1(%11: t0, %15: t2):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  %16 = mul.wrap t2 %15 3\n  br b1(%14, %16)\nb3():\n  ret %15\n}\n"], NONE, true).forms == 0, "a second value over the turns");
+}
+
+test fn a_counter_or_a_test_that_is_read_later_keeps_the_fill() {
+    debug.assert(kept("  %30 = select t2 %12 5 6\n  store () %5 %30\n"), "the test, by an instruction");
+    debug.assert(kept("  store () %5 5\n  cbr %12 b40() b41()\nb40():\n  store () %5 6\n  br b41()\nb41():\n"), "the test, by a branch");
+    debug.assert(left(&[SLOT, LOOP, COVER, "  store () %5 5\n  cbr %12 b40() b41()\nb40():\n  store () %5 6\n  br b41()\nb41():\n", READ]) == 1, "the test, by a branch behind the cover");
+    debug.assert(kept("  %30 = cast.wrap t2 %11\n  store () %5 %30\n"), "the counter, by an instruction");
+    debug.assert(kept("  br b40(%11)\nb40(%41: t0):\n  %42 = cast.wrap t2 %41\n  store () %5 %42\n"), "the counter, by an edge behind the loop");
+    debug.assert(left(&[SLOT, "  cbr %3 b50() b3(9)\nb50():\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3(%11)\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3(%15: t0):\n  %16 = cast.wrap t2 %15\n  store () %5 %16\n", COVER, READ]) == 1, "the counter, by an edge to a block with two ways in");
+    debug.assert(left(&[SLOT, "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3(%11)\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3(%15: t0):\n  %16 = cast.wrap t2 %15\n  store () %5 %16\n", COVER, READ]) == 1, "the counter, by the edge out of the loop");
+}
+
+test fn a_word_made_before_the_loop_reads_the_fill() {
+    debug.assert(kept_after("  %30 = cast t0 %10\n  %31 = cast t25 %30\n", "  %32 = addr.elem t8 %31 3\n  %33 = load t2 %32\n  store () %5 %33\n"), "an address made of its number");
+    debug.assert(kept_after("  %30 = cast t0 %10\n  %31 = xor t0 %30 %2\n  %32 = xor t0 %31 %2\n  %33 = cast t25 %32\n", "  %34 = addr.elem t8 %33 3\n  %35 = load t2 %34\n  store () %5 %35\n"), "a masked address");
+    debug.assert(kept_after("  %30 = cast t0 %10\n  %31 = add.wrap t0 %30 4096\n  %32 = sub.wrap t0 %31 4096\n  %33 = cast t25 %32\n", "  %34 = addr.elem t8 %33 3\n  %35 = load t2 %34\n  store () %5 %35\n"), "an address that went away and came back");
+    debug.assert(kept_after("  cbr %3 b40(%10) b40(%10)\nb40(%41: t4):\n", "  %42 = addr.elem t6 %41 3\n  %43 = load t2 %42\n  store () %5 %43\n"), "an address through an edge");
+    debug.assert(kept_after("  %30 = slot t10\n  store () %30 %10\n", "  %31 = load t4 %30\n  %32 = addr.elem t6 %31 3\n  %33 = load t2 %32\n  store () %5 %33\n"), "an address in another slot");
+    debug.assert(kept_after("  %30 = slot t4\n  %31 = select t4 %3 %10 %30\n", "  %32 = addr.elem t6 %31 3\n  %33 = load t2 %32\n  store () %5 %33\n"), "one of two addresses");
+    debug.assert(kept_after("  %30 = make t23 %10 5\n", "  %31 = get t4 %30 0\n  %32 = addr.elem t6 %31 3\n  %33 = load t2 %32\n  store () %5 %33\n"), "an address in a pair");
+}
+
+test fn an_address_given_away_before_the_loop_keeps_the_fill() {
+    debug.assert(kept_after("  call () @1 %10\n", ""), "a callee without a body");
+    debug.assert(kept_after("  %30 = call.ind t2 %6 %10\n", ""), "a call through a value");
+    debug.assert(kept_after("  %30 = cast t21 %10\n  intrinsic.fill_bytes () %30 0 %2\n", ""), "an intrinsic");
+    debug.assert(kept_after("  %30 = cast t22 %10\n  %31 = cast t21 %5\n  intrinsic.copy_bytes () %31 %30 %2\n", ""), "a copy out of it");
+}
+
+test fn a_read_by_another_way_keeps_the_fill() {
+    debug.assert(gone("  %30 = addr.elem t7 %0 3\n  %31 = load t2 %30\n  store () %5 %31\n"), "other memory");
+    debug.assert(gone("  %30 = addr.elem t6 %10 3\n  %31 = cast t8 %30\n  store () %31 5\n"), "a store that shows nothing");
+    debug.assert(kept("  %30 = addr.elem t6 %10 3\n  %31 = cast t8 %30\n  %32 = load t2 %31\n  store () %5 %32\n"), "a raw pointer to one element");
+    debug.assert(kept("  %30 = cast t25 %10\n  %31 = addr.elem t8 %30 3\n  %32 = load t2 %31\n  store () %5 %32\n"), "a raw pointer to all of it");
+    debug.assert(kept("  %30 = addr.elem t8 %10 0\n  store () %30 5\n  %31 = addr.elem t8 %30 3\n  %32 = load t2 %31\n  store () %5 %32\n"), "arithmetic on the address of an element that is written");
+    debug.assert(kept("  %30 = addr.elem t6 %10 0\n  %31 = cast t8 %30\n  %32 = vec.load t9 %31 0\n  %33 = vec.reduce_add_wrap t2 %32\n  store () %5 %33\n"), "a load of lanes");
+    debug.assert(kept("  %30 = call.ind t2 %4\n  store () %5 %30\n"), "a call through a value");
+    debug.assert(kept("  call () @0\n"), "a call");
+    debug.assert(kept("  mem.fence_stream ()\n"), "a fence");
+    debug.assert(kept("  %30 = cast t0 %5\n  %31 = intrinsic.atomic_load_u32 t2 %30\n  store () %5 %31\n"), "an atomic load of other memory");
+    debug.assert(kept("  %30 = addr.elem t6 %10 3\n  %31 = cast t8 %30\n  %32 = eq t1 %31 %5\n  %33 = select t2 %32 5 6\n  store () %5 %33\n"), "a use of the address that is no step");
+}
+
+test fn only_whole_elements_by_known_steps_count() {
+    debug.assert(left(&[SLOT, LOOP, "  %30 = addr.elem t6 %10 0\n  %31 = cast t8 %30\n  %32 = vec.splat t9 %1\n  vec.store () %31 0 %32\n  %33 = addr.elem t6 %10 4\n  %34 = cast t8 %33\n  vec.store () %34 0 %32\n", READ]) == 1, "a store of lanes is no store of an element");
+    debug.assert(left(&[SLOT, LOOP, "  %30 = load t3 %0\n  store () %10 %30\n", READ]) == 1, "nor is one of the whole array");
+    debug.assert(left(&[SLOT, LOOP, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %2\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", READ]) == 1, "eight stores to one unknown element");
+    debug.assert(left(&[SLOT, LOOP, "  %30 = cast t25 %10\n  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t8 %30 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", READ]) == 0, "a cast to the same array is the array");
+    debug.assert(kept("  check.bounds () 9 8\n  %30 = addr.elem t6 %10 9\n  %31 = load t2 %30\n  store () %5 %31\n"), "an index past the end is no element");
+    debug.assert(kept("  check.bounds () 8 8\n  %30 = addr.elem t6 %10 8\n  %31 = load t2 %30\n  store () %5 %31\n"), "nor is the first one past it");
+    debug.assert(left(&[SLOT, LOOP, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %30 = cast t8 %10\n  %24 = mul.wrap t0 %20 %2\n  store () %30 %1\n  %25 = cast.wrap t2 %24\n  store () %5 %25\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", READ]) == 1, "eight stores to the first element by a cast");
+}
+
+test fn a_part_of_the_array_is_filled_and_covered() {
+    let four = "  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 4\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n";
+    let cover = "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 4\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n";
+    let three = "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 3\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n";
+    let whole = "  %40 = load t3 %0\n  store () %10 %40\n";
+    debug.assert(left(&[SLOT, whole, four, cover, READ]) == 0, "four of eight");
+    debug.assert(left(&[SLOT, whole, four, "  %30 = addr.elem t6 %10 4\n  %31 = load t2 %30\n  store () %5 %31\n", cover, READ]) == 0, "the first one the loop left alone");
+    debug.assert(left(&[SLOT, whole, four, "  %30 = addr.elem t6 %10 3\n  %31 = load t2 %30\n  store () %5 %31\n", cover, READ]) == 1, "the last one it wrote");
+    debug.assert(left(&[SLOT, whole, four, three, READ]) == 1, "three of the four");
+}
+
+test fn an_array_of_arrays() {
+    let rows = "  %10 = slot t13\n  %15 = load t3 %0\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 10\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t4 %10 %11\n  store () %13 %15\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n";
+    let read = "  %90 = addr.elem t4 %10 9\n  %91 = addr.elem t6 %90 3\n  %92 = load t2 %91\n  ret %92\n}\n";
+    debug.assert(went(&[rows, "  %40 = mul.wrap t2 %1 3\n  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 10\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t4 %10 %20\n  store () %22 %15\n  %24 = addr.elem t6 %22 1\n  %25 = load t2 %24\n  store () %5 %25\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", read]), "a part of a row that is written");
+    debug.assert(!went(&[rows, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 10\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t4 %10 %20\n  %24 = addr.elem t6 %22 1\n  %25 = load t2 %24\n  store () %5 %25\n  store () %22 %15\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", read]), "a part of a row that is not");
+    debug.assert(!went(&[rows, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 10\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t4 %10 %20\n  %24 = addr.elem t6 %22 1\n  store () %24 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", read]), "a store to a part of each row");
+    let inner = "  %10 = slot t13\n  %15 = addr.elem t4 %10 9\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %15 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  %16 = load t3 %0\n";
+    debug.assert(left(&[inner, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t4 %10 %20\n  store () %22 %16\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", read]) == 1, "eight other rows are not the eight elements of one");
+}
+
+test fn half_of_an_array_by_a_cast_is_not_the_array() {
+    let high = "  %10 = slot t27\n  %30 = addr.elem t6 %10 8\n  %31 = cast t25 %30\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t8 %31 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n";
+    let read = "  %90 = addr.elem t6 %10 9\n  %91 = load t2 %90\n  ret %91\n}\n";
+    debug.assert(left(&[high, COVER, read]) == 1, "the first half is written, the second half is read");
+}
+
+test fn a_part_of_a_part_and_a_cast_of_a_row() {
+    let pairs = "  %10 = slot t31\n  %15 = load t3 %0\n  %16 = make t29 %1 %15\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t32 %10 %11\n  store () %13 %16\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t32 %10 %20\n";
+    let first = "  %24 = addr.field t4 %22 1\n  %25 = addr.elem t6 %24 3\n  %26 = load t2 %25\n  store () %5 %26\n";
+    let store = "  store () %22 %16\n";
+    let end = "  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n  %90 = addr.elem t32 %10 5\n  %91 = addr.field t6 %90 0\n  %92 = load t2 %91\n  ret %92\n}\n";
+    debug.assert(went(&[pairs, store, first, end]) && !went(&[pairs, first, store, end]), "an element of a field of a pair");
+    let rows = "  %10 = slot t13\n  %15 = load t3 %0\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 10\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t4 %10 %11\n  store () %13 %15\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  %40 = addr.elem t4 %10 0\n  store () %40 %15\n";
+    let cover = "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 10\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t4 %10 %20\n  store () %22 %15\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n  %90 = addr.elem t4 %10 9\n  %91 = addr.elem t6 %90 3\n  %92 = load t2 %91\n  ret %92\n}\n";
+    debug.assert(went(&[rows, "  %41 = addr.elem t6 %40 1\n  %42 = load t2 %41\n  store () %5 %42\n", cover]), "a part of the first row");
+    debug.assert(!went(&[rows, "  %41 = cast t28 %40\n  %42 = load t26 %41\n  %43 = get t2 %42 9\n  store () %5 %43\n", cover]), "two rows read as one through a cast");
+    debug.assert(!went(&[rows, "  %41 = addr.elem t4 %10 %2\n  %42 = addr.elem t6 %41 1\n  %43 = load t2 %42\n  store () %5 %43\n", cover]), "a part of a row nobody knows");
+}
+
+test fn an_unknown_number_is_not_zero() {
+    let rest = "  %31 = addr.elem t6 %10 1\n  store () %31 %1\n  %32 = addr.elem t6 %10 2\n  store () %32 %1\n  %33 = addr.elem t6 %10 3\n  store () %33 %1\n  %34 = addr.elem t6 %10 4\n  store () %34 %1\n  %35 = addr.elem t6 %10 5\n  store () %35 %1\n  %36 = addr.elem t6 %10 6\n  store () %36 %1\n  %37 = addr.elem t6 %10 7\n  store () %37 %1\n";
+    debug.assert(left(&[SLOT, LOOP, "  %30 = addr.elem t6 %10 0\n  store () %30 %1\n", rest, READ]) == 0, "the first element and the seven others");
+    debug.assert(left(&[SLOT, LOOP, "  %30 = addr.elem t6 %10 %2\n  store () %30 %1\n", rest, READ]) == 1, "an unknown element and the seven others");
+    debug.assert(left(&[SLOT, LOOP, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %24 = add.wrap t0 %20 %2\n  %22 = addr.elem t6 %10 %24\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", READ]) == 1, "a known number plus an unknown one");
+    debug.assert(left(&[SLOT, LOOP, "  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %24 = sub.wrap t0 %2 %20\n  %22 = addr.elem t6 %10 %24\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n", READ]) == 1, "an unknown number less a known one");
+}
+
+test fn the_values_of_an_edge_move_together() {
+    let rest = "  %31 = addr.elem t6 %10 1\n  store () %31 %1\n  %32 = addr.elem t6 %10 2\n  store () %32 %1\n  %33 = addr.elem t6 %10 3\n  store () %33 %1\n  %34 = addr.elem t6 %10 4\n  store () %34 %1\n  %35 = addr.elem t6 %10 5\n  store () %35 %1\n  %36 = addr.elem t6 %10 6\n  store () %36 %1\n  %37 = addr.elem t6 %10 7\n  store () %37 %1\n";
+    let two = "  br b4(0, 1, 0)\nb4(%20: t0, %21: t0, %22: t0):\n  %23 = lt t1 %22 2\n  cbr %23 b5() b6()\nb5():\n  %24 = add.wrap t0 %22 1\n  br b4(%21, %20, %24)\nb6():\n  %25 = addr.elem t6 %10 %20\n  store () %25 %1\n";
+    let three = "  br b4(0, 1, 0)\nb4(%20: t0, %21: t0, %22: t0):\n  %23 = lt t1 %22 3\n  cbr %23 b5() b6()\nb5():\n  %24 = add.wrap t0 %22 1\n  br b4(%21, %20, %24)\nb6():\n  %25 = addr.elem t6 %10 %20\n  store () %25 %1\n";
+    debug.assert(left(&[SLOT, LOOP, two, rest, READ]) == 0, "two swaps give the first element back");
+    debug.assert(left(&[SLOT, LOOP, three, rest, READ]) == 1, "three do not");
+}
+
+test fn a_value_that_is_known_once_is_not_known_later() {
+    let once = "  br b4(0, 0)\nb4(%20: t0, %24: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %25 = eq t1 %24 0\n  cbr %25 b7() b8()\nb7():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n  br b8()\nb8():\n  %23 = add.wrap t0 %20 1\n  br b4(%23, %2)\nb6():\n";
+    debug.assert(left(&[SLOT, LOOP, once, READ]) == 1, "zero in the first turn, any number after it");
+    let nest = "  %60 = slot t4\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 8\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  br b30(0)\nb30(%70: t0):\n  %71 = lt t1 %70 %2\n  cbr %71 b31() b32()\nb31():\n  br b33(0)\nb33(%61: t0):\n  %62 = lt t1 %61 8\n  cbr %62 b34() b35()\nb34():\n  %63 = addr.elem t6 %60 %61\n  store () %63 77\n  %64 = add.wrap t0 %61 1\n  br b33(%64)\nb35():\n  %72 = eq t1 %70 0\n  cbr %72 b37() b36()\nb37():\n  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %60 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n  br b36()\nb36():\n  %73 = addr.elem t6 %60 3\n  %74 = load t2 %73\n  store () %5 %74\n  %75 = add.wrap t0 %70 1\n  br b30(%75)\nb32():\n";
+    debug.assert(left(&[SLOT, nest, READ]) == 2, "what the walk of one fill saw is nothing to the next one");
+}
+
+test fn two_fills_of_one_slot() {
+    let again = "  br b51(0)\nb51(%51: t0):\n  %52 = lt t1 %51 8\n  cbr %52 b52() b53()\nb52():\n  %53 = addr.elem t6 %10 %51\n  store () %53 77\n  %54 = add.wrap t0 %51 1\n  br b51(%54)\nb53():\n";
+    let half = "  br b51(0)\nb51(%51: t0):\n  %52 = lt t1 %51 4\n  cbr %52 b52() b53()\nb52():\n  %53 = addr.elem t6 %10 %51\n  store () %53 77\n  %54 = add.wrap t0 %51 1\n  br b51(%54)\nb53():\n";
+    let high = "  br b4(4)\nb4(%20: t0):\n  %21 = lt t1 %20 8\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n";
+    debug.assert(left(&[SLOT, LOOP, again, COVER, READ]) == 0, "both go");
+    debug.assert(left(&[SLOT, LOOP, again, READ]) == 1, "the first goes, the second is read");
+    debug.assert(left(&[SLOT, LOOP, half, high, READ]) == 1, "the first is covered by the second, half of which is read");
+    debug.assert(left(&[SLOT, LOOP, "  %30 = addr.elem t6 %10 3\n  %31 = load t2 %30\n  store () %5 %31\n", again, COVER, READ]) == 1, "the first is read before the second");
+}
+
+test fn the_walk_ends() {
+    debug.assert(left(&[SLOT, LOOP, "  br b4()\nb4():\n  br b4()\n}\n"]) == 1, "a loop that never ends");
+    debug.assert(left(&["  %10 = slot t4\n  br b30()\nb30():\n", LOOP, "  store () %5 1\n  br b30()\n}\n"]) == 1, "a way back to the fill");
+    debug.assert(left(&[SLOT, LOOP, "  switch %1 0:b40() _:b41()\nb40():\n  br b41()\nb41():\n", COVER, READ]) == 1, "a switch");
+}
+
+fn big(slot: &str, bound: &str, more: &str) -> u64 {
+    return left(&["  %10 = slot ", slot, "\n  br b1(0)\nb1(%11: t0):\n  %12 = lt t1 %11 ", bound, "\n  cbr %12 b2() b3()\nb2():\n  %13 = addr.elem t6 %10 %11\n  store () %13 77\n  %14 = add.wrap t0 %11 1\n  br b1(%14)\nb3():\n  br b4(0)\nb4(%20: t0):\n  %21 = lt t1 %20 ", bound, "\n  cbr %21 b5() b6()\nb5():\n  %22 = addr.elem t6 %10 %20\n  store () %22 %1\n", more, "  %23 = add.wrap t0 %20 1\n  br b4(%23)\nb6():\n  check.bounds () %2 ", bound, "\n  %90 = addr.elem t6 %10 %2\n  %91 = load t2 %90\n  ret %91\n}\n"]);
+}
+
+test fn the_limits_of_the_length_and_of_the_work() {
+    debug.assert(big("t15", "4096", "") == 0, "4096 elements");
+    debug.assert(big("t17", "4097", "") == 1, "4097 elements");
+    debug.assert(big("t17", "4096", "") == 0, "4096 of 4097 elements");
+    debug.assert(big("t15", "4096", "  %30 = mul.wrap t2 %1 3\n  %31 = mul.wrap t2 %30 3\n  %32 = mul.wrap t2 %31 3\n  store () %5 %32\n") == 1, "more than 32768 instructions");
+}
+
+test fn a_library_keeps_a_fill_before_a_trap() {
+    debug.assert(!lib_kept("") && !lib_kept("  check.bounds () 7 8\n") && !lib_kept("  %30 = add t2 5 1\n  store () %5 %30\n"), "what is known not to trap");
+    debug.assert(lib_kept("  check.bounds () 8 8\n") && gone("  check.bounds () 8 8\n"), "a check that fails");
+    debug.assert(lib_kept("  check.bounds () %2 8\n") && gone("  check.bounds () %2 8\n"), "a check that may fail");
+    debug.assert(lib_kept("  check.bounds () 3 %2\n") && gone("  check.bounds () 3 %2\n"), "a length nobody knows");
+    debug.assert(lib_kept("  %30 = add t2 4294967295 1\n  store () %5 %30\n") && gone("  %30 = add t2 4294967295 1\n  store () %5 %30\n"), "a sum that is too large");
+    debug.assert(lib_kept("  %30 = add t2 5 4294967295\n  store () %5 %30\n"), "the same, the small one first");
+    debug.assert(lib_kept("  %30 = div t2 5 %1\n  store () %5 %30\n") && gone("  %30 = div t2 5 %1\n  store () %5 %30\n"), "a division");
+    debug.assert(look(BARE, MAIN, &[SLOT, LOOP, "  check.bounds () %2 8\n", COVER, READ], NONE, true).left == 1, "a bare image goes on in its own handler");
+    debug.assert(look(ARM, MAIN, &[SLOT, LOOP, "  check.bounds () %2 8\n", COVER, READ], NONE, true).left == 0, "the other processor");
+}
+
+test fn a_library_passes_what_only_gives_an_address() {
+    debug.assert(!lib_kept("  %30 = intrinsic.static_addr t8 0\n  %31 = load t2 %30\n  store () %5 %31\n"), "a static");
+    let site = [SLOT, LOOP, "  call () @4 7\n", COVER, READ, SITE];
+    debug.assert(look(LINUX, "", &site, 4, true).left == 0 && look(LINUX, MAIN, &site, 4, true).left == 0, "the store of a call site");
+    debug.assert(look(LINUX, MAIN, &site, NONE, true).left == 1, "the same call when it is no known fn");
+}
+
+test fn without_the_types_nothing_goes() {
+    debug.assert(!look(LINUX, MAIN, &[SLOT, LOOP, COVER, READ], NONE, false).went, "no facts, no change");
+}

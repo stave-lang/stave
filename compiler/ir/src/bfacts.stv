@@ -603,6 +603,82 @@ fn prove_pass(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.T
     return (PROOF_NONE, saw_self);
 }
 
+fn leads(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, start: u32, to: u32) -> bool {
+    let frm = fg.frm.as_slice();
+    let mut seen = umap.Map.new();
+    let _ = seen.insert(start as u64, 0);
+    let mut work = col.filled(1, start);
+    while work.len() > 0 {
+        let u = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if u == to { return true; }
+        for fi in search.lower_bound(frm, u)..frm.len() {
+            if frm[fi] != u { break; }
+            let e = &fg.fact.as_slice()[fi];
+            if !holds(g, e.blk, e.after, blk, at) || seen.get(e.to as u64) != NONE { continue; }
+            let _ = seen.insert(e.to as u64, 0);
+            work.push(e.to);
+        }
+    }
+    return false;
+}
+
+fn prove_wide(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.Term, n: bfacts_fold.Term) -> Proof {
+    let (_, bound, _) = goal_bound(idx, n);
+    let frm = fg.frm.as_slice();
+    let facts = fg.fact.as_slice();
+    let mut slot = umap.Map.new();
+    let _ = slot.insert(idx.node as u64, 0);
+    let mut node = col.filled(1, idx.node);
+    let mut dist = col.filled(1, arith.I128_ZERO);
+    let mut waits = col.filled(1, true);
+    let mut off = col.filled(1, false);
+    let mut work = col.filled(1, 0u32);
+    let mut rounds: usize = 0;
+    while work.len() > 0 {
+        rounds = rounds + 1;
+        let mut next = vec.Vec::<u32>.new();
+        for sp in work.as_slice() {
+            let s = *sp as usize;
+            let u = node.as_slice()[s];
+            let du = dist.as_slice()[s];
+            waits.as_mut_slice()[s] = false;
+            for fi in search.lower_bound(frm, u)..frm.len() {
+                if frm[fi] != u { break; }
+                let e = &facts[fi];
+                if !holds(g, e.blk, e.after, blk, at) { continue; }
+                let (ok_d, d) = arith.i128_checked_add(du, e.w);
+                if !ok_d { continue; }
+                if e.to == n.node && arith.i128_le(d, bound) { return offset_proof(idx); }
+                let seen = slot.get(e.to as u64);
+                let mut t = seen;
+                if seen == NONE {
+                    t = node.len() as% u32;
+                    let _ = slot.insert(e.to as u64, t);
+                    node.push(e.to);
+                    dist.push(d);
+                    waits.push(false);
+                    off.push(false);
+                } else {
+                    if off.as_slice()[t as usize] || !arith.i128_lt(d, dist.as_slice()[t as usize]) { continue; }
+                    if rounds >= node.len() {
+                        if leads(fg, g, blk, at, e.to, n.node) { return offset_proof(idx); }
+                        off.as_mut_slice()[t as usize] = true;
+                        continue;
+                    }
+                    dist.as_mut_slice()[t as usize] = d;
+                }
+                if !waits.as_slice()[t as usize] {
+                    waits.as_mut_slice()[t as usize] = true;
+                    next.push(t);
+                }
+            }
+        }
+        work = next;
+    }
+    return PROOF_NONE;
+}
+
 pub fn prove_at(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.Term, n: bfacts_fold.Term, emit_path: bool, out_facts: &mut vec.Vec<u32>) -> Proof {
     let from_here = search.lower_bound(fg.frm.as_slice(), idx.node);
     if idx.node != n.node && (from_here == fg.frm.len() || fg.frm.as_slice()[from_here] != idx.node) { return PROOF_NONE; }
@@ -659,6 +735,10 @@ impl Facts {
         self.fg = build(self.m, self.bm, self.g, self.cl, &mut *self.ca);
     }
 
+    pub fn over(&mut self, bm: &bfacts_fold.BodyMap) -> Facts from self + bm {
+        return facts(self.m, bm, self.g, self.cl, &mut *self.ca);
+    }
+
     pub fn graph(&mut self) -> &FuncGraph from self {
         self.make();
         return &self.fg;
@@ -675,6 +755,7 @@ impl Facts {
         if !ok { return PROOF_NONE; }
         if held { return offset_proof(idx); }
         self.make();
+        if self.bm.wide { return prove_wide(&self.fg, self.g, blk, at, idx, n); }
         return prove_at_with(&self.fg, self.g, blk, at, idx, n, false, &mut self.ca.ps, &mut self.ca.path);
     }
 

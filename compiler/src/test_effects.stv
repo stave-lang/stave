@@ -64,6 +64,10 @@ fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
 // `all`: the pass computes `trap` of every node and the effect report (`json`: its JSON form) is
 // rendered from the sets.
 fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
+    return run_fx_in(main_src, x86, all, json, test_kit.RT_PANIC);
+}
+
+fn run_fx_in(main_src: &str, x86: bool, all: bool, json: bool, rt_panic: &str) -> FxRun {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let r = k.package("runtime", true, false, false);
@@ -75,7 +79,7 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     k.file(r, "alloc", RT_ALLOC);
     k.file(r, "atomic", RT_ATOMIC);
     k.file(r, "os", RT_OS);
-    k.file(r, "panic", test_kit.RT_PANIC);
+    k.file(r, "panic", rt_panic);
     k.file(r, "thread", RT_THREAD);
     k.file(s, "cell", STD_CELL);
     k.file(s, "core", STD_CORE);
@@ -172,6 +176,40 @@ test fn a_taken_word_is_named_and_a_released_one_waits_for_nobody() {
     debug.assert(count_code(&r.d, 1401) == 1, "one fn takes a lock");
     debug.assert(test_kit.has(r.rendered.as_slice(), "`main.takes` denies `lock`, but it reaches `runtime.atomic.lock_word`, which takes a lock"), "the word is named");
     debug.assert(!test_kit.has(r.rendered.as_slice(), "futex"), "the wait under it is not");
+}
+
+test fn a_wait_for_threads_can_trap() {
+    let lines = [
+        "import runtime.thread;",
+        "fn waits() without(trap) { scope { let _x: u32 = 3; } }",
+        "fn joins() without(trap) { thread.join(); }",
+        "fn asks(b: bool) without(trap) { if b { waits_too(); } }",
+        "fn waits_too() { scope { let _x: u32 = 3; } }",
+        "fn never() without(trap, block) { if needs_drop::<u32>() { scope { let _x: u32 = 3; } } }",
+        "fn plain() without(trap) { let _c = fn() { scope { let _x: u32 = 3; } }; }",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    let m = r.rendered.as_slice();
+    debug.assert(count_code(&r.d, 1401) == 3, "the end of a `scope`, `join`, and a fn that calls one");
+    debug.assert(test_kit.has(m, "`main.waits` denies `trap`, but it reaches `runtime.thread.scope_join`, which waits for other threads"), "the join of a `scope` is named");
+    debug.assert(test_kit.has(m, "`main.joins` denies `trap`, but it reaches `runtime.thread.join`, which waits for other threads"), "`join` is named");
+    debug.assert(test_kit.has(m, "`main.asks` denies `trap`"), "through a call");
+    debug.assert(!test_kit.has(m, "`main.never`"), "a `scope` in an arm that never runs");
+}
+
+test fn a_test_fn_with_params_calls_the_input_markers() {
+    let marks = "import runtime.atomic;\nimport runtime.os;\npub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() { let _ = os.write(); }\npub fn test_skip() { atomic.lock_word(); }\n";
+    let lines = [
+        "test fn plain() without(block, lock) {}",
+        "test fn one(x: u32) without(block) {}",
+        "test fn every(x: u32) without(lock) {}",
+        "test fn some(x: u32) without(lock) requires(x < 9) {}",
+        "fn no_test(x: u32) without(block, lock) requires(x < 9) {}",
+    ];
+    let r = run_fx_in(test_cg_scc.join_lines(&lines).as_str(), true, false, false, marks);
+    let m = r.rendered.as_slice();
+    debug.assert(count_code(&r.d, 1401) == 2, "a mark for each input, and one for a skip where a clause can skip it");
+    debug.assert(test_kit.has(m, "`main.one` denies `block`") && test_kit.has(m, "`main.some` denies `lock`"), "both are named");
 }
 
 test fn recursion_sets_rec_and_trap() {

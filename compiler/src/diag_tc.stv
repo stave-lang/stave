@@ -488,6 +488,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         } else if code == 203 && (case == tc_rows.C_MALFORMED || case == tc_rows.C_MALFORMED_BYTE || case == tc_rows.C_BYTE) {
             d.begin(203, if case == tc_rows.C_MALFORMED then "malformed" else if case == tc_rows.C_BYTE then "byte" else "malformed-byte");
             d.arg("literal", &set.file(f as usize)[s as usize..(s + z) as usize]);
+        } else if code == 203 && (case == tc_rows.C_OVERFLOW || case == tc_rows.C_DIV_ZERO) {
+            d.begin(203, if case == tc_rows.C_OVERFLOW then "overflow" else "div-zero");
+            d.arg("literal", &set.file(f as usize)[s as usize..(s + z) as usize]);
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else if code == 203 {
             d.begin(203, "");
             d.arg("literal", &set.file(f as usize)[s as usize..(s + z) as usize]);

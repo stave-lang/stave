@@ -232,7 +232,7 @@ fn traps_by_pass(mask: u8) -> bool {
 
 fn fixed_kinds(op: u8) -> u32 {
     if op == effects.OP_ALLOC || op == effects.OP_OOM { return bit(traps.PK_OUT_OF_MEMORY) | bit(traps.PK_ASSERT); }
-    if op == effects.OP_SPAWN { return bit(traps.PK_ASSERT); }
+    if op == effects.OP_SPAWN || op == effects.OP_JOIN { return bit(traps.PK_ASSERT); }
     if op == effects.OP_EXTERN { return bit(trap_rows.KIND_FOREIGN); }
     return bit(trap_rows.KIND_OTHER);
 }
@@ -494,7 +494,9 @@ impl Finder {
     }
 
     fn put_call(&self, s: &Src, m: &Spreads, n: u32, c: &trap_rows.Call, form: u8, rank: usize, sum: &Sum, o: &mut Found) {
-        let at = At.{ node: n, tok: site_token(s, c.site), place: self.site_place(s, n, c.site) };
+        let added = c.site == NONE;
+        let tok = if added then edge_token(s, n, c.to) else site_token(s, c.site);
+        let at = At.{ node: n, tok: tok, place: if added then self.token_place(s, n, tok) else self.site_place(s, n, c.site) };
         if sum.kinds() != 0 { put(s, o, m, at, form, rank, sum); }
         if sum.entry != 0 { put_asked(o, m, at, sum); }
     }
@@ -585,6 +587,15 @@ impl Finder {
             }
         }
     }
+}
+
+fn edge_token(s: &Src, n: u32, to: u32) -> u32 {
+    if to == NONE { return NONE; }
+    for t in s.kept.fn_nodes.row(to as usize) {
+        let (ok, e) = cg_flow.edge_slot(s.cg, n, *t);
+        if ok { return s.cg.site[e]; }
+    }
+    return NONE;
 }
 
 fn of_looked_fn(s: &Src, f: u32) -> bool {
@@ -757,7 +768,7 @@ fn refusals(s: &Src, q: &trap_ways.Net, ms: &Masks, open: &[bool]) -> vec.Vec<u8
         let mut stop = vec.Vec::<bool>.with_capacity(nn);
         for i in 0..nn {
             let (has, op, _, _, _) = s.sets.op(i as% u32, TRAP_BIT);
-            let by_machine = has && (op == effects.OP_ALLOC || op == effects.OP_OOM || op == effects.OP_SPAWN);
+            let by_machine = has && (op == effects.OP_ALLOC || op == effects.OP_OOM || op == effects.OP_SPAWN || op == effects.OP_JOIN);
             let own = if mode == 1 then ms.own[i] else left[i];
             let mut set = (own | (if by_machine then 0 else ms.given[i]) | (if open[i] then bit(trap_rows.KIND_OTHER) else 0)) & ~machine;
             let mut ask = (if mode == 1 then ms.entry[i] else asked[i]) & ~machine;

@@ -2165,6 +2165,34 @@ fn lane_ptr(g: &mut cg.Cg, p: asm.Reg, idx_op: cg.Opnd, vt: abi.VTy, aligned: bo
     return Result.Ok(pa);
 }
 
+fn lane_addr(g: &mut cg.Cg, p: asm.Reg, index: cg.Opnd, vt: abi.VTy, aligned: bool, site: u32) -> Result<inst.Addr, cg.Fault> {
+    match g.int_bits(index) {
+        Option.Some(k) => {
+            let off = (k << (vt.lane as u64)) as% i64;
+            if cg.fits(off, (vt.size as u32).ctz()) {
+                if aligned && (k % (vt.lanes() as u64)) != 0u64 {
+                    let l = g.trap(cg.PK_BOUNDS, site);
+                    cg.ck(g.a.b(l))?;
+                }
+                return Result.Ok(inst.Addr.Off(p, off));
+            }
+        }
+        Option.None => {
+            if vt.lane == abi.LANE_B {
+                let ri = g.use_g(index)?;
+                if aligned {
+                    let l = g.trap(cg.PK_BOUNDS, site);
+                    cg.ck(g.a.tst_imm(cg.X, ri, (vt.lanes() as u64) - 1u64))?;
+                    cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
+                }
+                return Result.Ok(inst.Addr.Idx.{ base: p, index: ri, ext: inst.IdxExt.Lsl, scaled: false });
+            }
+        }
+    }
+    let pa = lane_ptr(g, p, index, vt, aligned, site)?;
+    return Result.Ok(inst.Addr.Off(pa, 0));
+}
+
 fn masked_lane(g: &mut cg.Cg, m: asm.VReg, vt: abi.VTy, k: u32, ri: asm.Reg, len: asm.Reg, skip: asm.Label, trap: asm.Label) -> Result<(), cg.Fault> {
     cg.ck(g.a.umov(enc.Lane.B, cg.s15(), m, k * vt.lane_bytes()))?;
     cg.ck(g.a.cbz(cg.W, cg.s15(), skip))?;
@@ -2185,42 +2213,10 @@ fn emit_load(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let site = g.site(i);
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
-        match cg.vec_mem_size(vt.size) {
-            Option.Some(vs) => {
-                match g.int_bits(index) {
-                    Option.Some(k) => {
-                        let off = (k << (vt.lane as u64)) as% i64;
-                        if cg.fits(off, vs.scale()) {
-                            if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED && (k % (vt.lanes() as u64)) != 0u64 {
-                                let l = g.trap(cg.PK_BOUNDS, site);
-                                cg.ck(g.a.b(l))?;
-                            }
-                            let rd = g.dst_vec(v)?;
-                            cg.ck(g.a.ldr_fp(vs, rd, inst.Addr.Off(p, off)))?;
-                            return set_v(g, v, rd);
-                        }
-                    }
-                    Option.None => {
-                        if vt.lane == abi.LANE_B {
-                            let ri = g.use_g(index)?;
-                            if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
-                                let l = g.trap(cg.PK_BOUNDS, site);
-                                cg.ck(g.a.tst_imm(cg.X, ri, (vt.lanes() as u64) - 1u64))?;
-                                cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
-                            }
-                            let rd = g.dst_vec(v)?;
-                            cg.ck(g.a.ldr_fp(vs, rd, inst.Addr.Idx.{ base: p, index: ri, ext: inst.IdxExt.Lsl, scaled: false }))?;
-                            return set_v(g, v, rd);
-                        }
-                    }
-                }
-            }
-            Option.None => {}
-        }
-        let pa = lane_ptr(g, p, index, vt, op == tk.IR_T_VEC_DOT_LOAD_ALIGNED, site)?;
+        let ad = lane_addr(g, p, index, vt, op == tk.IR_T_VEC_DOT_LOAD_ALIGNED, site)?;
         let rd = g.dst_vec(v)?;
-        g.ld_bytes(rd, vt.size, pa, 0)?;
-        return set_v(g, v, rd);
+        g.ld_at(rd, vt.size, ad)?;
+        return g.def_loaded_vec(v, rd, vt);
     }
     let mask = g.arg(args, 2u32)?;
     let (p, len_opt) = vmem(g, s, true)?;
@@ -2254,36 +2250,8 @@ fn emit_store(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
         let (x, vt) = use_v(g, val)?;
-        match cg.vec_mem_size(vt.size) {
-            Option.Some(vs) => {
-                match g.int_bits(index) {
-                    Option.Some(k) => {
-                        let off = (k << (vt.lane as u64)) as% i64;
-                        if cg.fits(off, vs.scale()) {
-                            if op != tk.IR_T_VEC_DOT_STORE && (k % (vt.lanes() as u64)) != 0u64 {
-                                let l = g.trap(cg.PK_BOUNDS, site);
-                                cg.ck(g.a.b(l))?;
-                            }
-                            return cg.ck(g.a.str_fp(vs, x, inst.Addr.Off(p, off)));
-                        }
-                    }
-                    Option.None => {
-                        if vt.lane == abi.LANE_B {
-                            let ri = g.use_g(index)?;
-                            if op != tk.IR_T_VEC_DOT_STORE {
-                                let l = g.trap(cg.PK_BOUNDS, site);
-                                cg.ck(g.a.tst_imm(cg.X, ri, (vt.lanes() as u64) - 1u64))?;
-                                cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
-                            }
-                            return cg.ck(g.a.str_fp(vs, x, inst.Addr.Idx.{ base: p, index: ri, ext: inst.IdxExt.Lsl, scaled: false }));
-                        }
-                    }
-                }
-            }
-            Option.None => {}
-        }
-        let pa = lane_ptr(g, p, index, vt, op != tk.IR_T_VEC_DOT_STORE, site)?;
-        return g.st_bytes(x, vt.size, pa, 0);
+        let ad = lane_addr(g, p, index, vt, op != tk.IR_T_VEC_DOT_STORE, site)?;
+        return g.st_at(x, vt.size, ad);
     }
     let mask = g.arg(args, 3u32)?;
     let (p, len_opt) = vmem(g, s, true)?;

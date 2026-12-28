@@ -837,7 +837,7 @@ fn step(v: &mut [u32], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[
 fn step8(v: &mut [u8], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[e] -% 1; }
 fn step64(v: &mut [u64], e: usize, up: bool) { v[e] = if up then v[e] +% 1 else v[e] -% 1; }
 
-fn turn(w: &mut witness.FnWitness, e: usize, way: usize) {
+pub fn turn(w: &mut witness.FnWitness, e: usize, way: usize) {
     let up = way % 2 == 0;
     match way / 2 {
         0 => { step8(w.e_fk.as_mut_slice(), e, up); }

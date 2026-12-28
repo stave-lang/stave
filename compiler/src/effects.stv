@@ -275,8 +275,8 @@ fn build_fixed_table(kn: &lw_known.Known) -> FixedTable {
     add_boundary(&mut ft, kn, "runtime.os.futex", E_LOCK, OP_LOCK);
     add_boundary(&mut ft, kn, "runtime.thread.start", E_SPAWN, OP_SPAWN);
     add_boundary(&mut ft, kn, "runtime.thread.scope_spawn", E_SPAWN, OP_SPAWN);
-    add_boundary(&mut ft, kn, "runtime.thread.join", E_BLOCK, OP_JOIN);
-    add_boundary(&mut ft, kn, "runtime.thread.scope_join", E_BLOCK, OP_JOIN);
+    add_boundary(&mut ft, kn, "runtime.thread.join", E_BLOCK | E_TRAP, OP_JOIN);
+    add_boundary(&mut ft, kn, "runtime.thread.scope_join", E_BLOCK | E_TRAP, OP_JOIN);
 
     add_fd_wait(&mut ft, kn, "runtime.os.read");
     add_fd_wait(&mut ft, kn, "runtime.os.write");

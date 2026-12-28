@@ -200,6 +200,8 @@ fn is_update(op: u16) -> bool {
     return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
 }
 
+const BOOL_WINDOW: u32 = 5;
+
 fn is_quiet(op: u16) -> bool {
     if is_update(op) || is_addr(op) || be_opfam.is_cast(op) || vtypes.is_compare(op) { return true; }
     if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_NOT { return true; }
@@ -572,7 +574,7 @@ impl cg.Cg {
         if op == tk.IR_T_KW_CAST { return Result.Ok(false); }
         if op == tk.IR_T_KW_AND { return self.fold_and(i, ih); }
         if op == tk.IR_T_KW_LOAD {
-            if self.fold_update(i, ih)? { return Result.Ok(true); }
+            if self.fold_update(i, ih)? || self.fold_bool(i, ih)? { return Result.Ok(true); }
             return self.fold_load(i, ih);
         }
         if vtypes.is_compare(op) { return self.fold_cmp(i, ih); }
@@ -1017,6 +1019,40 @@ impl cg.Cg {
         self.extend_addr(p, self.pos + (k - i))?;
         self.folded[v as usize] = i;
         return Result.Ok(true);
+    }
+
+    fn fold_bool(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let v = self.ins_res(i);
+        let a = self.args(i);
+        if !self.one_use(v) || a.n != 1 || ih - i > BOOL_WINDOW { return Result.Ok(false); }
+        let p = self.opnd(a.lo);
+        if p.kind != model.O_VALUE || !self.is_bool(v)? { return Result.Ok(false); }
+        for j in (i + 1)..ih {
+            if !is_quiet(self.op(j)) && self.op(j) != tk.IR_T_KW_LOAD { return Result.Ok(false); }
+        }
+        if self.fused != cg.NONE {
+            if !self.zero_test(self.fused, v)? { return Result.Ok(false); }
+        } else {
+            let c = self.branch_cond();
+            if c.kind != model.O_VALUE || c.id != v { return Result.Ok(false); }
+        }
+        self.extend_addr(p, self.pos + (ih - i))?;
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    fn is_bool(&self, v: u32) -> Result<bool, cg.Fault> {
+        return Result.Ok(self.m.types.tag_of(self.vty(v)?) == types.TK_BOOL);
+    }
+
+    pub fn test_cond(&mut self, o: cg.Opnd) -> Result<(), cg.Fault> {
+        if self.is_folded_load(o) {
+            let m = self.folded_load_mem(o)?;
+            return cg.ck(self.a.alu_mi(inst.AluOp.Cmp, asm.Size.B, m, 0));
+        }
+        let c = self.read_g(o)?;
+        self.a.test_rr(asm.Size.D, c, c);
+        return Result.Ok(());
     }
 
     // o is a load `fold_load` folded into the instruction being compiled.
@@ -2538,6 +2574,11 @@ impl cg.Cg {
         if self.is_folded_load(a) || self.is_folded_load(b) {
             // `fold_load`: `cmp r, [m]`, mirrored when the load is first
             let first = self.is_folded_load(a);
+            let o = if first then a else b;
+            if self.is_bool(o.id)? {
+                self.test_cond(o)?;
+                return Result.Ok((cmp_cond(op, false)?, cg.S0));
+            }
             let m = self.folded_load_mem(if first then a else b)?;
             let ar = self.read_g(if first then b else a)?;
             let r = if dst then self.alloc_g()? else cg.S0;

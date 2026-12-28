@@ -1,0 +1,78 @@
+start-is-not-read	fill.stv	 || !is_number(b, cx.m, b.t_lo.as_slice()[way as usize] as usize, 0) { return	 { return
+step-is-not-read	fill.stv	!is_value(b, at, turn) || !is_number(b, cx.m, at + 1, 1)	!is_value(b, at, turn)
+step-of-any-value	fill.stv	!is_value(b, at, turn) || !is_number(b, cx.m, at + 1, 1)	!is_number(b, cx.m, at + 1, 1)
+step-by-any-op	fill.stv	            if op != term.IR_T_KW_ADD && op != term.IR_T_ADD_DOT_WRAP { return NONE; }\n	
+turn-takes-any-value	fill.stv	return if steps then base else NONE;	return base;
+length-is-not-read	fill.stv	t == NONE || vtypes.array_len(cx.m, t) < n	t == NONE
+length-is-one-short	fill.stv	vtypes.array_len(cx.m, t) < n	vtypes.array_len(cx.m, t) + 1 < n
+length-has-no-limit	fill.stv	 || n == 0 || n > MOST {	 || n == 0 {
+bound-is-any-value	fill.stv	!known || hi != 0 || n == 0	hi != 0 || n == 0 && known
+test-by-any-op	fill.stv	c == NONE || b.i_op.as_slice()[c as usize] != term.IR_T_KW_LT	c == NONE
+test-of-any-value	fill.stv	 || !is_value(b, at, turn) { return Option.None; }	 { return Option.None; }
+branch-on-any-value	fill.stv	cmp == NONE || !is_value(b, b.top.as_slice()[h as usize] as usize, cmp) ||	cmp == NONE ||
+ways-out-are-swapped	fill.stv	way == NONE || stay != b.g_lo.as_slice()[h as usize] ||	way == NONE ||
+head-holds-more	fill.stv	        if c != NONE { return Option.None; }\n	
+body-stores-twice	fill.stv	if to != NONE || b.i_n	if b.i_n
+body-stores-anywhere	fill.stv	 || !is_value(b, at + 1, turn) { return NONE; }	 { return NONE; }
+body-does-anything	fill.stv	} else if !b.removable(cx.m, cx.cl, i) {	} else if op == term.IR_T_KW_SLOT {
+counter-is-free	fill.stv	        of.as_mut_slice()[fills[k].turn as usize] = k as% u32;\n	
+test-is-free	fill.stv	        of.as_mut_slice()[fills[k].cmp as usize] = k as% u32;\n	
+branches-read-nothing	fill.stv	        if top != NONE { note(b, fills, of.as_slice(), top as usize, x, true, seen); }\n	
+edges-read-nothing	fill.stv	                note(b, fills, of.as_slice(), y, x, false, seen);\n	
+own-edges-read-nothing	fill.stv	y, x, false, seen)	y, x, true, seen)
+index-has-no-end	fill.stv	 && at.lo < self.len then	 then
+all-but-one-is-covered	fill.stv	self.open = c.n as% u32;	self.open = (c.n as% u32) - 1;
+part-covers-element	fill.stv	if at.kind == V_ELEM && self.is_open(at) {	if (at.kind == V_ELEM || at.kind == V_PART) && self.is_open(at) {
+element-covers-twice	fill.stv	if at.kind == V_ELEM && self.is_open(at) {	if at.kind == V_ELEM {
+reads-are-free	fill.stv	 && !self.is_open(at);	;
+unknown-reads-are-free	fill.stv	return (at.kind == V_ELEM || at.kind == V_PART) && !self.is_open(at);	return at.kind == V_OPEN || !self.is_open(at);
+arithmetic-stays-in-the-element	fill.stv	 || (op == term.IR_T_ADDR_DOT_ELEM && over != NONE && m.types.tag_of(over) == ty.TK_ARRAY);	 || op == term.IR_T_ADDR_DOT_ELEM;
+casts-keep-the-element	fill.stv	let inner = op == term.IR_T_ADDR_DOT_FIELD ||	let inner = op == term.IR_T_ADDR_DOT_FIELD || op == term.IR_T_KW_CAST ||
+rows-are-elements	fill.stv	if op == term.IR_T_ADDR_DOT_ELEM && self.fc.nd.as_slice()[v as usize] == self.top {	if op == term.IR_T_ADDR_DOT_ELEM {
+escapes-are-free	fill.stv	if n != self.top || !self.fc.alone(self.root as usize) { return false; }	if n != self.top { return false; }
+calls-are-free	fill.stv	if op == term.IR_T_KW_CALL { return self.cx.sites.is_site(b, i); }	if op == term.IR_T_KW_CALL { return true; }
+calls-by-value-are-free	fill.stv	if op == term.IR_T_CALL_DOT_IND || op ==	if op ==
+intrinsics-are-free	fill.stv	 != summary.I_OTHER; }	 != 9; }
+fences-are-free	fill.stv	return b.i_res.as_slice()[i] != NONE || summary.access(op) != summary.A_NONE;	return true;	fill.stv	if op == term.IR_T_CALL_DOT_IND || op == term.IR_T_MEM_DOT_FENCE_STREAM {	if op == term.IR_T_CALL_DOT_IND {
+other-uses-are-free	fill.stv	if x != lo || v == NONE || !summary.same_place(op) || !self.mine(v) { return false; }	if x != lo || v == NONE || !summary.same_place(op) || !self.mine(v) { continue; }
+library-traps-are-free	fill.stv	if !self.ends && to.kind	if self.ends && self.root == NONE && to.kind
+library-ends-at-a-trap	fill.stv	cx.m.main != NONE && !bytes	!bytes
+bare-image-ends-at-a-trap	fill.stv	cx.m.main != NONE && !bytes.is_none_target(cx.m.target);	cx.m.main != NONE;
+check-of-the-length-passes	fill.stv	&& x.lo < n.lo;	&& x.lo <= n.lo;
+check-of-any-index-passes	fill.stv	return x.kind == V_INT && n.kind == V_INT &&	return n.kind == V_INT &&
+check-of-any-length-passes	fill.stv	return x.kind == V_INT && n.kind == V_INT && x.hi == 0 && n.hi == 0 && x.lo < n.lo;	return x.kind == V_INT && (n.kind != V_INT || x.lo < n.lo);
+unknown-branch-is-taken	fill.stv	return if on.kind != V_INT then NONE else if on.lo & 1 == 1 then g else g + 1;	return if on.kind != V_INT || on.lo & 1 == 1 then g else g + 1;
+branch-goes-the-other-way	fill.stv	on.lo & 1 == 1 then g else g + 1;	on.lo & 1 == 1 then g + 1 else g;
+switch-takes-the-first-way	fill.stv	if b.tk.as_slice()[x] != model.TM_CBR { return NONE; }	if b.tk.as_slice()[x] != model.TM_CBR { return if b.g_n.as_slice()[x] == 0 then NONE else g; }
+edge-moves-one-by-one	fill.stv	            self.args.push(x);\n	            self.args.push(x);\n            self.put(b.pv.as_slice()[plo + j], x);\n
+walks-share-what-they-know	fill.stv	        while self.set.len() > 0 {	        while self.set.len() > 0 && self.root == NONE {
+known-stays-known	fill.stv	        if v == NONE { return; }\n	        if v == NONE || to.kind == V_OPEN { return; }\n
+work-has-no-end	fill.stv	            if self.work <= n { return false; }\n	
+work-is-doubled	fill.stv	const WORK: u32 = 32768;	const WORK: u32 = 65536;
+end-of-the-way-covers	fill.stv	            t = self.next(b, x);\n        }\n        return false;	            t = self.next(b, x);\n        }\n        return true;
+way-back-to-the-fill-covers	fill.stv	while t != NONE && b.t_blk.as_slice()[t as usize] != c.head && self.enter(b, t) {	while t != NONE && self.enter(b, t) {
+nothing-is-walked	fill.stv	if !seen.as_slice()[k] && !p.dead(&*b, &fills.as_slice()[k]) {	if p.dead(&*b, &fills.as_slice()[k]) && seen.as_slice()[k] {
+constants-are-values	fill.stv	return b.ok.as_slice()[x] == model.O_VALUE && b.oi.as_slice()[x] == v;	return b.oi.as_slice()[x] == v;
+a-constant-is-the-next-turn	fill.stv	    if b.ok.as_slice()[back] != model.O_VALUE { return Option.None; }\n	
+a-constant-is-an-address	fill.stv	return b.ok.as_slice()[x] == model.O_VALUE && self.mine	return self.mine
+body-stores-by-any-address	fill.stv	if op != term.IR_T_ADDR_DOT_ELEM || b.ok.as_slice()[at]	if b.ok.as_slice()[at]
+loop-has-more-blocks	fill.stv	 || fl.blocks(l).len() != 2 ||	 ||
+a-part-is-the-array	fill.stv	if n != self.top || !self.fc.alone	if !self.fc.alone
+unknown-index-is-zero	fill.stv	whole && at.kind == V_INT && at.hi	whole && at.hi
+part-of-an-unknown-element	fill.stv	        if at.kind != V_ELEM && at.kind != V_PART { return OPEN; }\n	
+cast-of-an-array-is-a-part	fill.stv	(op == term.IR_T_ADDR_DOT_ELEM && over != NONE	(over != NONE
+unknown-operand-is-zero	fill.stv	if x.kind != V_INT || y.kind != V_INT { return OPEN; }	if x.kind != V_INT { return OPEN; }
+intrinsics-with-a-result-are-free	fill.stv	if op == term.IR_T_INTR { return self.cx	if op == term.IR_T_INTR && b.i_res.as_slice()[i] == NONE { return self.cx
+library-traps-by-other-ops-are-free	fill.stv	        if op != term.IR_T_CHECK_DOT_BOUNDS { return false; }\n	
+index-may-be-the-length	fill.stv	 && at.lo < self.len then	 && at.lo <= self.len then
+cast-of-the-array-is-an-element	fill.stv	if op == term.IR_T_ADDR_DOT_ELEM && self.fc.nd	if self.fc.nd
+types-may-be-missing	fill.stv	    if cx.ty.cell.len() == 0 { return false; }\n	
+d1-the-slot-is-another-root	memfacts.stv	let n = self.new_root(R_SLOT, v, S_ROOT, v, t, true);	let n = self.new_root(R_OTHER, v, S_ROOT, v, t, true);
+d3-a-number-of-the-address	memfacts.stv	NONE && self.nd.as_slice()[p as usize] == NONE) {\n            self.leaks(b, lo, hi);	NONE && self.nd.as_slice()[p as usize] == NONE) {
+d4-an-edge	memfacts.stv	                self.leaks(b, to, to + b.t_n.as_slice()[g] as usize);\n	
+d5-another-instruction	memfacts.stv	            self.address(b, e, i, lo, hi);\n            return;\n        }\n        self.leaks(b, lo, hi);	            self.address(b, e, i, lo, hi);\n            return;\n        }
+d6-a-stored-address	memfacts.stv	let _ = self.node_of(b, e, b.oi.as_slice()[lo]); }\n                self.leaks(b, lo + 1, hi);	let _ = self.node_of(b, e, b.oi.as_slice()[lo]); }
+d8-an-intrinsic	memfacts.stv	                    return;\n                }\n                self.leaks(b, lo, hi);\n                return;\n            }\n            _ => {}	                    return;\n                }\n                return;\n            }\n            _ => {}
+d9-a-callee-that-keeps	memfacts.stv	if e.sum.keeps(g, (x - lo - 1) as% u32) { self.leak(b, x); } else { self.reads(b, x); }	self.reads(b, x);
+d9-a-fn-without-a-body	summary.stv	return self.row(f, i) & KEEPS != 0;	return self.row(f, i) & KEEPS != 0 && (f as usize) + 1 > self.lo.len();
+a-slot-is-never-left	memfacts.stv	self.r_kind.as_slice()[r] == R_SLOT && !self.r_left.as_slice()[r];	self.r_kind.as_slice()[r] == R_SLOT;

@@ -672,8 +672,10 @@ it as they count an `inline` row. Each line ends with one `\n`; nothing else is 
 - **Mutants**: a fixed list of seeded faults in the optimizer (a swapped argument in `σ`, a
   dropped slot move, a missing `K` param, an off-by-one block place, a skipped tie-break, a wrong
   prefix cut, a fold with the wrong signedness, ...), each built and run through the goldens, the
-  verifiers, and the behaviour gate: every mutant is killed. Not built: no such list exists
-  (`stage1-irmut` mutates IR texts for the reader and the verifier, not the optimizer).
+  verifiers, and the behaviour gate: every mutant is killed. Built for one pass, the fills of
+  opt-loops.md section 7: `tests/mutants/fill.txt`, run against the unit tests alone
+  (`opt-mutants`). No other pass has a list (`stage1-irmut` mutates IR texts for the reader and the
+  verifier, not the optimizer).
 
 ## 10. Worked examples
 
@@ -2030,6 +2032,11 @@ that may hold a member of a root has none, and a call given its address is an es
   trap, a load added without O3.
 - **Rows**: the `prot` rows of every case of the IR corpus are a golden.
 
+For the fills of opt-loops.md section 7 the corpus is `tests/conformance/run/release_fill_*.stv` (the
+legal twins; the others are not kept, as nothing compares them) and the faults are
+`tests/mutants/fill.txt`. That pass reads no `prot` row and adds no load, so those two faults have no
+place in it.
+
 **A8. Order.** The first memory pass uses O1 and O3 on `r` params alone: the fact the removal
 of checks already rests on. A pass that uses O2 (a `w` param: stores, bytes kept in a register,
 summaries) is added only after a measurement on the bench programs shows its gain: counts of
@@ -2090,8 +2097,11 @@ off and prints the texts of the compile. With `rounds` other than 1 there is no 
 audit proved, then splits and combines. `split` changes nothing yet. `combine` joins loads: a tree of `or`, `xor`, `add`, and `add.wrap` in one
 block whose leaves are 2, 4, or 8 loads of `u8`, each used once, widened, and shifted to a byte of its own (`shl`, `shl.wrap` by
 a constant multiple of 8), and which covers the lowest bytes without a gap, becomes one load of that width when the addresses
-are consecutive, going up (or down: then a `bswap` follows) with the byte, and nothing from the first load to the root may write. `--dump=opt` and
-`stave ir opt` print the module before the late step, the form the audit accepts; `--dump=late` and `--dump-phase=late` print the one behind it. The IR verifier reads the module after it. `stave ir build` on a text of
+are consecutive, going up (or down: then a `bswap` follows) with the byte, and nothing from the first load to the root may write.
+Then it writes a `vec.lookup` of 8 or 16 byte lanes whose indices are loaded from a static as a `vec.permute`: every index byte is below
+the lane count, the static holds no refs, no other static points at it, and in the whole module its address only reaches address rows and loads.
+`--dump=opt` and `stave ir opt` print the module before the late step, the form the audit accepts; `--dump=late` and `--dump-phase=late` print the one behind it.
+The IR verifier reads the module after it. `stave ir build` on a text of
 level `opt` runs the late step too, without proofs when the audit does not accept the text.
 
 **H7. The texts between.** `stave ir opt --dump-phase=PHASE` prints the canonical module in which every body of the last round
@@ -2110,3 +2120,15 @@ touched, so a body that a phase leaves alone has the same text on both sides of 
 | `site` | `site` and its `C*` |
 
 A name with a 2 is the second run of `mem` and `scalar`, behind `loops`. On a target without phases every stop has the text of `tidy`.
+
+**H8. Dead fns** (`be.reached`). `stave build --release` of a program for x86-64 or AArch64, and `stave ir build` of its release text, then leave out every fn
+that nothing left can reach: mostly fns whose every call was inlined. What stays is `main`, the exports, the fns the
+image's own stubs call (start, trap, signal handler, thread start; on macOS `runtime.start.macos_entry` and `macos_signal`), and every fn that a fn which stays names, in a call,
+as a value, or behind `copy_bytes`, `fill_bytes` and `cpu_init`. Statics name no fn. A Linux program in which only
+unreached fns call C keeps the first of them, because its runtime was built to start under libc. A Linux program that calls no C and in which
+only unreached fns hold `intrinsic.dl_open` keeps the first of those: its runtime was built with `link_dynamic()` not 0, so the image
+has to stay a `dl_open` binary ([intrinsics.md](intrinsics.md)). No fn that stays changes, and none gets another row. `--dump=opt` prints the module before this step, so its text also has the fns left out, and the map
+([a64-map.md](a64-map.md)) has no record for them. A debug build, `stave test`, and
+`--all-fns` ([cli.md](cli.md)) keep every fn of the module. A wasm32 build leaves out what no root reaches in every mode
+(`wasm.module`), except with `--release --all-fns`. The host part of a `gpu-sm86`
+program is a release x86-64 program in both modes, so it goes through this step in a debug build too.

@@ -21,7 +21,7 @@ share. How the object is made: [intrinsics.md](intrinsics.md) "Library builds",
   and so is one of a name with a meaning to the linker (`linker`): `_init`, `_fini`, `_DYNAMIC`,
   `_GLOBAL_OFFSET_TABLE_`. Two Stave objects in one image clash on the five names ("Several libraries in
   one process").
-- Code that no export reaches is not in the object, and does not stop a build. One exception: when an export
+- Without `--all-fns` ([cli.md](cli.md)), code that no export reaches is not in the object, and does not stop a build. One exception: when an export
   reaches a call of a fn value that no value can reach, every fn that reached code names as a value is kept,
   and one a library can't hold (it starts threads, say) stops the build (exit 2).
 - Every other symbol is local, and nothing is undefined: no libc, no TLS, no constructors.

@@ -2523,7 +2523,7 @@ fn addr_link(g: &cg.Cg, q: u32) -> Option<u64> {
     let src = g.opnd(a.lo);
     if src.kind != model.O_VALUE { return Option.None; }
     let src_ok = match g.vkind(src.id) {
-        analysis.Vk.Gpr(_) => true,
+        analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
         _ => false,
     };
     if !src_ok { return Option.None; }
@@ -2854,6 +2854,56 @@ fn zero_test_of(g: &cg.Cg, j: u32) -> Option<cg.Opnd> {
     if v.kind != model.O_VALUE { return Option.None; }
     match g.int_const(k) {
         Option.Some(c) => { return if c.hi == 0 && c.lo == 0 then Option.Some(v) else Option.None; }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn zero_sense(g: &cg.Cg, j: u32) -> Option<(cg.Opnd, bool)> {
+    let args = g.args(j);
+    if args.n != 2 { return Option.None; }
+    let mut v = g.opnd(args.lo);
+    let mut k = g.opnd(args.lo + 1);
+    let mut op = g.op(j);
+    if g.int_const(v).is_some() {
+        let tmp = v;
+        v = k;
+        k = tmp;
+        op = opfam.mirror_cmp(op);
+    }
+    if !is_gpr_val(g, v) { return Option.None; }
+    let mut signed = true;
+    match g.cx.ty(g.val_tid(v.id)) {
+        abi.Ty.Sc(s) => {
+            match s {
+                abi.Sc.Int.{ bits, signed: sg } => {
+                    if bits > 64 { return Option.None; }
+                    signed = sg;
+                }
+                abi.Sc.Bool | abi.Sc.Char | abi.Sc.Ptr => {}
+                _ => { return Option.None; }
+            }
+        }
+        _ => { return Option.None; }
+    }
+    let mut c: u64 = 0;
+    match g.int_const(k) {
+        Option.Some(i) => {
+            if i.hi != 0 || i.lo > 1 { return Option.None; }
+            c = i.lo;
+        }
+        Option.None => { return Option.None; }
+    }
+    if c == 0 && (op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE) { return Option.Some((v, op == tk.IR_T_KW_EQ)); }
+    if signed { return Option.None; }
+    if c == 0 && (op == tk.IR_T_KW_GT || op == tk.IR_T_KW_LE) { return Option.Some((v, op == tk.IR_T_KW_LE)); }
+    if c == 1 && (op == tk.IR_T_KW_LT || op == tk.IR_T_KW_GE) { return Option.Some((v, op == tk.IR_T_KW_LT)); }
+    return Option.None;
+}
+
+pub fn zero_branch(g: &cg.Cg, j: u32) -> Option<(cg.Opnd, bool)> {
+    if !g.rel { return Option.None; }
+    match zero_sense(g, j) {
+        Option.Some((v, on_zero)) => { return if tst_operands(g, j, v).is_some() then Option.None else Option.Some((v, on_zero)); }
         Option.None => { return Option.None; }
     }
 }
@@ -3284,7 +3334,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                         if is_mask {
                             cg.ck(g.a.vbin(enc.VBin.Cmtst, cg.enc_arr(vt.arr_code()), rd, rd, rd))?;
                         }
-                        g.def_vec(v, rd, vt)?;
+                        g.def_loaded_vec(v, rd, vt)?;
                     }
                     _ => { return Result.Err(cg.bad("indexed load type")); }
                 }

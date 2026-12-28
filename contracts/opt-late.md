@@ -3,7 +3,8 @@
 Part of [opt-passes.md](opt-passes.md), section 12, H6: what runs behind the bounds audit of an
 `x86_64-linux` release build, and the rules the audit has at level `opt` only. Files:
 `compiler/ir/src/bopt.stv` (rules), `compiler/opt/src/late.stv` (order), `prove.stv` (proofs),
-`combine.stv` (byte loads), `split.stv` (fat values). The switch is `late` (`late=0`: the audit runs,
+`combine.stv` (byte loads), `split.stv` (fat values). `shuffle.stv`, which turns a lookup in a constant
+table into a permute for `x86_64-linux` and the AArch64 targets, is described in H6 only. The switch is `late` (`late=0`: the audit runs,
 nothing is applied).
 
 ## 1. Rules of the audit at level `opt`

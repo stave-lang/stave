@@ -2091,6 +2091,19 @@ pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cf
 }
 
 pub fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
+    let oks = out_ok.inst.len();
+    let bads = out_bad.inst.len();
+    audit_rows(m, bm, g, fx, out_ok, out_bad, rl);
+    if bm.inlined || out_bad.inst.len() == bads { return; }
+    truncate_accesses(out_ok, oks);
+    truncate_unguardeds(out_bad, bads);
+    let mut wide = bfacts_fold.body_map(m, bm.f);
+    wide.wide = true;
+    let mut wx = fx.over(&wide);
+    audit_rows(m, &wide, g, &mut wx, out_ok, out_bad, &mut ReloadInfo.new());
+}
+
+fn audit_rows(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
     let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), slice_base: vec.Vec::<u8>.new() };
     let mut memo = vec.Vec::<u8>.new();
     let mut misuse = vec.Vec::<bool>.new();
@@ -2245,6 +2258,25 @@ pub fn append_unguardeds(to: &mut Unguardeds, more: &Unguardeds) {
     to.func.extend_from_slice(more.func.as_slice());
     to.inst.extend_from_slice(more.inst.as_slice());
     to.kind.extend_from_slice(more.kind.as_slice());
+}
+
+fn truncate_unguardeds(u: &mut Unguardeds, n: usize) {
+    u.func.truncate(n);
+    u.inst.truncate(n);
+    u.kind.truncate(n);
+}
+
+fn truncate_accesses(a: &mut Accesses, n: usize) {
+    a.func.truncate(n);
+    a.inst.truncate(n);
+    a.kind.truncate(n);
+    a.guard_kind.truncate(n);
+    a.guard_val.truncate(n);
+    a.pkind.truncate(n);
+    a.pa.truncate(n);
+    a.pb.truncate(n);
+    a.phas_base.truncate(n);
+    a.pbase.truncate(n);
 }
 
 fn append_accesses(to: &mut Accesses, more: &Accesses) {

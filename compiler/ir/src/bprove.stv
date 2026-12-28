@@ -4,6 +4,7 @@
 // witnesses accepted by `wcheck` and `wremove`.
 import arith;
 import baudit;
+import barith;
 import bfacts;
 import bfacts_fold;
 import breach;
@@ -40,6 +41,7 @@ pub const CL_ENS: u8 = bfacts_fold.CL_ENS;
 pub const REMOVE: u8 = 0;
 pub const REMOVE_AND_REFUTE: u8 = 1;
 pub const REFUTE_ONLY: u8 = 2;
+pub const REMOVE_AND_FIT: u8 = 3;
 
 const VP_NONE: u8 = 0;
 const VP_PROVED: u8 = 1;
@@ -794,7 +796,7 @@ fn prove_contracts(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: 
     }
 }
 
-fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, cl: &witness.Claims, kr: u32, ke: u32, mode: u8, ca: &mut bfacts.Cache, traps: &mut witness.Traps) -> (bool, Proved) {
+fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, cl: &witness.Claims, kr: u32, ke: u32, mode: u8, ca: &mut bfacts.Cache, traps: &mut witness.Traps, fits: &mut witness.Fits) -> (bool, Proved) {
     let mut p = empty_proved(bm.f as% u32);
     p.w.dom.extend_from_slice(g.idom.as_slice());
     let removes = mode != REFUTE_ONLY;
@@ -806,8 +808,10 @@ fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &b
     }
     if removes { decide_calls(m, bm, fg, g, cl, ca, &mut p.w); }
     let first = traps.inst.len();
-    if mode != REMOVE { trap_rows(m, bm, g, fg, ca, removes, &mut p, traps); }
-    if traps.inst.len() == first && p.w.rm_inst.len() == 0 && p.w.rf_inst.len() == 0 && !bsummary.states_witness(&p.w) && p.w.cp_inst.len() == 0 && p.w.cr_inst.len() == 0 {
+    let had = fits.inst.len();
+    if mode == REMOVE_AND_FIT { barith.rows(m, bm, g, fg, &mut p.w, fits); }
+    if mode == REMOVE_AND_REFUTE || mode == REFUTE_ONLY { trap_rows(m, bm, g, fg, ca, removes, &mut p, traps); }
+    if fits.inst.len() == had && traps.inst.len() == first && p.w.rm_inst.len() == 0 && p.w.rf_inst.len() == 0 && !bsummary.states_witness(&p.w) && p.w.cp_inst.len() == 0 && p.w.cr_inst.len() == 0 {
         return (false, empty_proved(bm.f as% u32));
     }
     sort_proved_rows(&mut p);
@@ -847,10 +851,11 @@ fn run_func(
     want_audit: bool,
     out_bad: &mut baudit.Unguardeds,
     traps: &mut witness.Traps,
+    fits: &mut witness.Fits,
 ) -> (bool, Proved) {
     if f >= m.fns() || !m.has_body(f) { return (false, empty_proved(f as% u32)); }
     let states = if mode == REFUTE_ONLY then bfacts_fold.has_contract(m, f, kr, ke) else has_check(m, f, cl, kr, ke);
-    let checks = states || (mode != REMOVE && breach.has_test(m, f));
+    let checks = states || (if mode == REMOVE_AND_FIT then barith.has_site(m, f) else mode != REMOVE && breach.has_test(m, f));
     let accesses = want_audit && baudit.has_access(m, f);
     if !checks && !accesses { return (false, empty_proved(f as% u32)); }
     bo.set(m, f);
@@ -860,7 +865,7 @@ fn run_func(
     if accesses { baudit.unguarded_with_bm(m, bm, g, &mut fx, out_bad); }
     if !checks { return (false, empty_proved(f as% u32)); }
     let fg = fx.into_graph();
-    return prove_with_bm(m, bm, g, &fg, cl, kr, ke, mode, ca, traps);
+    return prove_with_bm(m, bm, g, &fg, cl, kr, ke, mode, ca, traps, fits);
 }
 
 pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Proved) {
@@ -869,7 +874,7 @@ pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Pro
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut traps_new());
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut traps_new(), &mut barith.fits_new());
 }
 
 pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
@@ -879,9 +884,10 @@ pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
     let mut bo = bfacts.Body.new();
     let mut dummy_bad = baudit.unguardeds_new();
     let mut no_traps = traps_new();
+    let mut no_fits = barith.fits_new();
     let mut out = vec.Vec::<Proved>.new();
     for f in 0..m.fns() {
-        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut no_traps);
+        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, false, &mut dummy_bad, &mut no_traps, &mut no_fits);
         if ok { out.push(p); }
     }
     return out;
@@ -892,7 +898,7 @@ pub fn analyze_func(m: &model.Module, f: usize, cl: &witness.Claims, bad: &mut b
     let pids = known.panic_ids(&kt);
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
-    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, true, bad, &mut traps_new());
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, &mut bo, REMOVE, true, bad, &mut traps_new(), &mut barith.fits_new());
 }
 
 struct ProveRun {
@@ -901,6 +907,7 @@ struct ProveRun {
     out: vec.Vec<Proved>,
     bad: baudit.Unguardeds,
     traps: witness.Traps,
+    fits: witness.Fits,
 }
 
 // The proofs and the rows are in fn order whatever the thread count: each run of fns is
@@ -916,6 +923,11 @@ pub fn analyze_in(m: &model.Module, runs_n: usize) -> (vec.Vec<Proved>, baudit.U
 }
 
 pub fn analyze(m: &model.Module, runs_n: usize, mode: u8, refuted: &[bool]) -> (vec.Vec<Proved>, baudit.Unguardeds, witness.Traps) {
+    let (out, bad, traps, _) = analyze_all(m, runs_n, mode, refuted);
+    return (out, bad, traps);
+}
+
+pub fn analyze_all(m: &model.Module, runs_n: usize, mode: u8, refuted: &[bool]) -> (vec.Vec<Proved>, baudit.Unguardeds, witness.Traps, witness.Fits) {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let kr = pids.req_fail;
@@ -924,11 +936,12 @@ pub fn analyze(m: &model.Module, runs_n: usize, mode: u8, refuted: &[bool]) -> (
     let mut out = vec.Vec::<Proved>.new();
     let mut bad = baudit.unguardeds_new();
     let mut traps = traps_new();
+    let mut fits = barith.fits_new();
     let cuts = m.fn_runs(runs_n);
     let cs = cuts.as_slice();
     let mut runs = vec.Vec::<ProveRun>.with_capacity(cs.len() - 1);
     for k in 0..cs.len() - 1 {
-        runs.push(ProveRun.{ lo: cs[k], hi: cs[k + 1], out: vec.Vec::<Proved>.new(), bad: baudit.unguardeds_new(), traps: traps_new() });
+        runs.push(ProveRun.{ lo: cs[k], hi: cs[k + 1], out: vec.Vec::<Proved>.new(), bad: baudit.unguardeds_new(), traps: traps_new(), fits: barith.fits_new() });
     }
     let clr = &cl;
     thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut ProveRun) {
@@ -944,17 +957,18 @@ pub fn analyze(m: &model.Module, runs_n: usize, mode: u8, refuted: &[bool]) -> (
         traps.inst.extend_from_slice(r.traps.inst.as_slice());
         traps.elo.extend_from_slice(r.traps.elo.as_slice());
         traps.en.extend_from_slice(r.traps.en.as_slice());
+        barith.append(&mut fits, &r.fits);
     }
-    return (out, bad, traps);
+    return (out, bad, traps, fits);
 }
 
 fn analyze_fns(m: &model.Module, cl: &witness.Claims, kr: u32, ke: u32, mode: u8, refuted: &[bool], r: &mut ProveRun) {
     let mut ca = bfacts.cache_new();
     let mut bo = bfacts.Body.new();
     for f in r.lo..r.hi {
-        let here = if f < refuted.len() && refuted[f] then mode else REMOVE;
+        let here = if mode == REMOVE_AND_FIT || (f < refuted.len() && refuted[f]) then mode else REMOVE;
         if mode == REFUTE_ONLY && here == REMOVE { continue; }
-        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, &mut bo, here, mode != REFUTE_ONLY, &mut r.bad, &mut r.traps);
+        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, &mut bo, here, mode != REFUTE_ONLY, &mut r.bad, &mut r.traps, &mut r.fits);
         if ok { r.out.push(p); }
     }
 }

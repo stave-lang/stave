@@ -20,8 +20,10 @@ import Checked.Spans
 import Checked.Proves
 import Checked.Rows
 import Checked.Main
+import Checked.Fits
 import Checked.Delete
 import Checked.Retarget
 import Checked.Fast
 import Checked.FastOk
 import Checked.Examples
+import Checked.FitsExamples

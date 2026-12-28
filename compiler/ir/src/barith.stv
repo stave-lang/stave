@@ -1,0 +1,404 @@
+import arith;
+import bfacts;
+import bfacts_fold;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.perm;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+import witness;
+
+const NONE: u32 = idx.NONE;
+const WALK_STEPS: u32 = 256;
+const NO_SLOT: usize = 0xffff_ffff;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+
+const BY_ZERO: u8 = 0;
+const BY_TYPE: u8 = 1;
+const BY_LEN: u8 = 2;
+const BY_APART: u8 = 3;
+
+pub fn fits_new() -> witness.Fits {
+    return witness.Fits.{
+        func: vec.Vec::<u32>.new(),
+        inst: vec.Vec::<u32>.new(),
+        uhi: vec.Vec::<u64>.new(),
+        ulo: vec.Vec::<u64>.new(),
+        vhi: vec.Vec::<u64>.new(),
+        vlo: vec.Vec::<u64>.new(),
+        elo: vec.Vec::<u32>.new(),
+        en: vec.Vec::<u32>.new(),
+    };
+}
+
+pub fn append(to: &mut witness.Fits, x: &witness.Fits) {
+    to.func.extend_from_slice(x.func.as_slice());
+    to.inst.extend_from_slice(x.inst.as_slice());
+    to.uhi.extend_from_slice(x.uhi.as_slice());
+    to.ulo.extend_from_slice(x.ulo.as_slice());
+    to.vhi.extend_from_slice(x.vhi.as_slice());
+    to.vlo.extend_from_slice(x.vlo.as_slice());
+    to.elo.extend_from_slice(x.elo.as_slice());
+    to.en.extend_from_slice(x.en.as_slice());
+}
+
+pub fn is_site(op: u16) -> bool {
+    return match op {
+        ops.IR_T_KW_ADD | ops.IR_T_KW_SUB | ops.IR_T_KW_MUL | ops.IR_T_KW_NEG | ops.IR_T_KW_SHL | ops.IR_T_KW_SHR | ops.IR_T_KW_DIV | ops.IR_T_KW_REM => true,
+        _ => false,
+    };
+}
+
+pub fn has_site(m: &model.Module, f: usize) -> bool {
+    let blo = m.fn_blk_lo[f] as usize;
+    for b in blo..blo + m.fn_blk_n[f] as usize {
+        let lo = m.blk_ins_lo[b] as usize;
+        for r in lo..lo + m.blk_ins_n[b] as usize {
+            if is_site(m.ins_op[r]) { return true; }
+        }
+    }
+    return false;
+}
+
+view struct Ask {
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    fg: &bfacts.FuncGraph,
+    to: &[u32],
+    back: &[u32],
+    lens: &[Len],
+    aparts: &[Apart],
+}
+
+struct Len {
+    node: u32,
+    inst: u32,
+    v: u32,
+}
+
+impl Copy for Len {}
+
+struct Apart {
+    node: u32,
+    blk: u32,
+    v: u32,
+    least: arith.I128,
+}
+
+impl Copy for Apart {}
+
+struct End {
+    ok: bool,
+    c: arith.I128,
+    how: u8,
+    at: usize,
+}
+
+impl Copy for End {}
+
+struct Bound {
+    c: arith.I128,
+    path: vec.Vec<u32>,
+    last: End,
+}
+
+fn node_end(a: &Ask, blk: u32, at: u32, node: u32, down: bool) -> End {
+    let (kind, v, _) = bfacts_fold.node_of(node);
+    let mut e = End.{ ok: false, c: arith.I128_ZERO, how: BY_ZERO, at: 0 };
+    if kind == witness.ND_ZERO {
+        e.ok = true;
+        return e;
+    }
+    if kind == witness.ND_VAL {
+        let (ok, signed, bits) = bfacts_fold.int_ty(a.m, a.bm, v);
+        let (lo, hi) = arith.i128_int_range(bits, signed);
+        e = End.{ ok: ok, c: if down then lo else hi, how: BY_TYPE, at: v as usize };
+    } else if kind == witness.ND_LEN {
+        for k in 0..a.lens.len() {
+            let l = a.lens[k];
+            if l.node != node || !bfacts.holds(a.g, a.bm.block_of[l.inst as usize], l.inst, blk, at) { continue; }
+            e = End.{ ok: true, c: if down then arith.I128_ZERO else arith.i128_from_u64(U64_MAX), how: BY_LEN, at: k };
+            break;
+        }
+    }
+    if !down { return e; }
+    for k in 0..a.aparts.len() {
+        let p = a.aparts[k];
+        if p.node != node || (e.ok && !arith.i128_lt(e.c, p.least)) || !bfacts.holds(a.g, p.blk, NONE, blk, at) { continue; }
+        e = End.{ ok: true, c: p.least, how: BY_APART, at: k };
+    }
+    return e;
+}
+
+fn bound(a: &Ask, blk: u32, at: u32, o: bfacts_fold.Opnd, down: bool) -> Option<Bound> {
+    let (folds, term) = bfacts_fold.fold_no_emit(a.m, a.bm, o);
+    if !folds { return Option.None; }
+    let frm = a.fg.frm.as_slice();
+    let keys = if down then a.to else frm;
+    let mut node = vec.Vec::<u32>.new();
+    let mut dist = vec.Vec::<arith.I128>.new();
+    let mut by = vec.Vec::<u32>.new();
+    let mut prev = vec.Vec::<usize>.new();
+    let mut work = vec.Vec::<usize>.new();
+    node.push(term.node);
+    dist.push(arith.I128_ZERO);
+    by.push(NONE);
+    prev.push(NO_SLOT);
+    work.push(0);
+    let mut end = node_end(a, blk, at, term.node, down);
+    let mut best = end.c;
+    let mut last: usize = 0;
+    let mut head: usize = 0;
+    let mut steps: u32 = 0;
+    while head < work.len() && steps < WALK_STEPS {
+        let s = work[head];
+        head = head + 1;
+        let u = node[s];
+        if u == bfacts_fold.ZERO { continue; }
+        for k in search.lower_bound(keys, u)..keys.len() {
+            if keys[k] != u || steps >= WALK_STEPS { break; }
+            let fi = if down then a.back[k] as usize else k;
+            let e = &a.fg.fact[fi];
+            let to = if down then frm[fi] else e.to;
+            if to == u || !bfacts.holds(a.g, e.blk, e.after, blk, at) { continue; }
+            steps = steps + 1;
+            let (ok, d) = arith.i128_checked_add(dist[s], e.w);
+            if !ok { continue; }
+            let mut t: usize = 0;
+            while t < node.len() && node[t] != to { t = t + 1; }
+            if t == node.len() {
+                node.push(to);
+                dist.push(d);
+                by.push(fi as% u32);
+                prev.push(s);
+            } else if t != 0 && arith.i128_lt(d, dist[t]) {
+                dist[t] = d;
+                by[t] = fi as% u32;
+                prev[t] = s;
+            } else {
+                continue;
+            }
+            work.push(t);
+            let e_to = node_end(a, blk, at, to, down);
+            let (ok_c, c) = if down then arith.i128_checked_sub(e_to.c, d) else arith.i128_checked_add(e_to.c, d);
+            if !e_to.ok || !ok_c { continue; }
+            if !end.ok || (if down then arith.i128_lt(best, c) else arith.i128_lt(c, best)) {
+                end = e_to;
+                best = c;
+                last = t;
+            }
+        }
+    }
+    let (ok_c, c) = arith.i128_checked_add(best, bfacts_fold.term_k(term));
+    if !end.ok || !ok_c { return Option.None; }
+    let mut path = vec.Vec::<u32>.new();
+    let mut s = last;
+    while prev[s] != NO_SLOT {
+        if path.len() > node.len() { return Option.None; }
+        path.push(by[s]);
+        s = prev[s];
+    }
+    return Option.Some(Bound.{ c: c, path: path, last: end });
+}
+
+fn push_bound(a: &Ask, o: bfacts_fold.Opnd, b: &Bound, down: bool, w: &mut witness.FnWitness) -> bool {
+    let side = bfacts_fold.side_val(o);
+    if down { bfacts_fold.side_up(a.m, a.bm, side, NONE, w); } else { bfacts_fold.side_down(a.m, a.bm, side, NONE, w); }
+    for fi in b.path.as_slice() {
+        if !bfacts.fact_edges(a.m, a.bm, a.fg, *fi, w) { return false; }
+    }
+    let e = b.last;
+    if e.how == BY_ZERO { return true; }
+    if e.how == BY_APART {
+        let p = a.aparts[e.at];
+        bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, witness.ND_VAL, p.v, 0, arith.i128_from_i64(-1), witness.SRC_BRANCH, p.blk, 0, 1);
+        bfacts_fold.side_down(a.m, a.bm, bfacts_fold.side_val(bfacts_fold.opnd_val(p.v)), NONE, w);
+        return true;
+    }
+    let v = if e.how == BY_LEN then a.lens[e.at].v else e.at as% u32;
+    if down {
+        bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, witness.ND_VAL, v, 0, arith.i128_checked_neg(e.c).1, witness.SRC_RANGE, v, 0, 1);
+    } else {
+        bfacts_fold.push_edge(w, witness.ND_VAL, v, 0, witness.ND_ZERO, 0, 0, e.c, witness.SRC_RANGE, v, 0, 1);
+    }
+    if e.how == BY_LEN {
+        let l = a.lens[e.at];
+        let (_, s, _) = bfacts_fold.node_of(l.node);
+        if down {
+            bfacts_fold.push_edge(w, witness.ND_VAL, v, 0, witness.ND_LEN, s, 0, arith.I128_ZERO, witness.SRC_SLICE_LEN, l.inst, 0, 1);
+        } else {
+            bfacts_fold.push_edge(w, witness.ND_LEN, s, 0, witness.ND_VAL, v, 0, arith.I128_ZERO, witness.SRC_SLICE_LEN, l.inst, 0, 1);
+        }
+    }
+    return true;
+}
+
+struct Chains {
+    u: arith.I128,
+    v: arith.I128,
+    n: usize,
+    lo: [u32; 4],
+    len: [u32; 4],
+}
+
+impl Copy for Chains {}
+
+impl Chains {
+    fn add(&mut self, mark: usize, w: &witness.FnWitness) {
+        self.lo[self.n] = mark as% u32;
+        self.len[self.n] = (w.e_fk.len() - mark) as% u32;
+        self.n = self.n + 1;
+    }
+}
+
+fn differs(a: &Ask, blk: u32, q: u32, x: bfacts_fold.Opnd, y: bfacts_fold.Opnd, most: arith.I128, c: &mut Chains, w: &mut witness.FnWitness) -> bool {
+    let mark = w.e_fk.len();
+    if bfacts.side_goal(a.m, a.bm, a.fg, a.g, blk, q, bfacts_fold.side_val(x), bfacts_fold.side_val(y), most, w) {
+        c.add(mark, w);
+        return true;
+    }
+    bfacts_fold.truncate_edges(w, mark);
+    match (bound(a, blk, q, x, false), bound(a, blk, q, y, true)) {
+        (Option.Some(up), Option.Some(low)) => {
+            let (ok, d) = arith.i128_checked_sub(up.c, low.c);
+            if !ok || arith.i128_lt(most, d) || !push_bound(a, x, &up, false, w) || !push_bound(a, y, &low, true, w) { return false; }
+        }
+        _ => { return false; }
+    }
+    c.add(mark, w);
+    return true;
+}
+
+fn at_least(a: &Ask, blk: u32, q: u32, o: bfacts_fold.Opnd, least: arith.I128, c: &mut Chains, w: &mut witness.FnWitness) -> bool {
+    let mark = w.e_fk.len();
+    match bound(a, blk, q, o, true) {
+        Option.Some(b) => { if arith.i128_lt(b.c, least) || !push_bound(a, o, &b, true, w) { return false; } }
+        Option.None => { return false; }
+    }
+    c.add(mark, w);
+    return true;
+}
+
+fn at_most(a: &Ask, blk: u32, q: u32, o: bfacts_fold.Opnd, most: arith.I128, c: &mut Chains, w: &mut witness.FnWitness) -> bool {
+    let mark = w.e_fk.len();
+    match bound(a, blk, q, o, false) {
+        Option.Some(b) => { if arith.i128_lt(most, b.c) || !push_bound(a, o, &b, false, w) { return false; } }
+        Option.None => { return false; }
+    }
+    c.add(mark, w);
+    return true;
+}
+
+fn both_ends(a: &Ask, blk: u32, q: u32, op: u16, x: bfacts_fold.Opnd, y: bfacts_fold.Opnd, lo: arith.I128, hi: arith.I128, c: &mut Chains, w: &mut witness.FnWitness) -> bool {
+    let sum = op == ops.IR_T_KW_ADD;
+    match (bound(a, blk, q, y, false), bound(a, blk, q, y, true)) {
+        (Option.Some(up), Option.Some(low)) => {
+            c.u = low.c;
+            c.v = up.c;
+        }
+        _ => { return false; }
+    }
+    if !sum {
+        match bound(a, blk, q, x, false) {
+            Option.Some(b) => { c.u = b.c; }
+            Option.None => { return false; }
+        }
+        let (ok, p) = arith.i128_checked_mul(c.u, c.v);
+        if arith.i128_is_neg(c.u) || arith.i128_is_neg(c.v) || !ok || arith.i128_lt(hi, p) { return false; }
+    }
+    let (ok_m, most) = if sum then arith.i128_checked_sub(hi, c.v) else (true, c.u);
+    let (ok_l, least) = if sum then arith.i128_checked_sub(lo, c.u) else (true, arith.I128_ZERO);
+    if !ok_m || !ok_l { return false; }
+    let under = if sum then c.u else arith.I128_ZERO;
+    let over = c.v;
+    return at_most(a, blk, q, x, most, c, w) && at_most(a, blk, q, y, over, c, w) && at_least(a, blk, q, x, least, c, w) && at_least(a, blk, q, y, under, c, w);
+}
+
+fn row(a: &Ask, q: u32, r: usize, c: &mut Chains, w: &mut witness.FnWitness) -> bool {
+    let m = a.m;
+    let res = m.ins_res[r];
+    if res == NONE { return false; }
+    let (ok, signed, bits) = bfacts_fold.int_ty(m, a.bm, res);
+    if !ok { return false; }
+    let op = m.ins_op[r];
+    let blk = a.bm.block_of[q as usize];
+    let ol = m.ins_opnd_lo[r] as usize;
+    let (lo, hi) = arith.i128_int_range(bits, signed);
+    let x = bfacts_fold.opnd_at(m, ol);
+    if op == ops.IR_T_KW_NEG { return signed && at_least(a, blk, q, x, arith.i128_checked_neg(hi).1, c, w); }
+    if m.ins_opnd_n[r] != 2 { return false; }
+    let y = bfacts_fold.opnd_at(m, ol + 1);
+    return match op {
+        ops.IR_T_KW_DIV | ops.IR_T_KW_REM => at_least(a, blk, q, y, arith.I128_ONE, c, w),
+        ops.IR_T_KW_SHL | ops.IR_T_KW_SHR => at_most(a, blk, q, y, arith.i128_from_u64(bits as u64 - 1), c, w) && at_least(a, blk, q, y, arith.I128_ZERO, c, w),
+        ops.IR_T_KW_SUB => differs(a, blk, q, y, x, arith.i128_checked_neg(lo).1, c, w) && differs(a, blk, q, x, y, hi, c, w),
+        _ => both_ends(a, blk, q, op, x, y, lo, hi, c, w),
+    };
+}
+
+fn lens_of(m: &model.Module, bm: &bfacts_fold.BodyMap) -> vec.Vec<Len> {
+    let mut out = vec.Vec::<Len>.new();
+    for i in 0..bm.ni {
+        let r = bm.inst_row[i] as usize;
+        if m.ins_op[r] != ops.IR_T_SLICE_DOT_LEN || m.ins_opnd_n[r] != 1 || m.ins_res[r] == NONE { continue; }
+        let s = bfacts_fold.opnd_at(m, m.ins_opnd_lo[r] as usize);
+        let (ok, signed, bits) = bfacts_fold.int_ty(m, bm, m.ins_res[r]);
+        if s.kind != model.O_VALUE || !ok || signed || bits != 64 { continue; }
+        out.push(Len.{ node: bfacts_fold.len_node(s.id), inst: i as% u32, v: m.ins_res[r] });
+    }
+    return out;
+}
+
+fn aparts_of(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg) -> vec.Vec<Apart> {
+    let mut out = vec.Vec::<Apart>.new();
+    for t in 0..g.nb {
+        let (ok, top, on) = g.edge_cond(m, bm.blo, t);
+        if !ok || !g.reach[t] { continue; }
+        let (ok_c, eff, _, x, y) = bfacts.cond_cmp(m, bm, bfacts_fold.opnd_at(m, top as usize), on);
+        if !ok_c || eff != 5 { continue; }
+        for (v, c) in [(x, y), (y, x)] {
+            let (is_c, k) = bfacts_fold.int_const(m, bm, c);
+            if !is_c || !arith.i128_eq(k, arith.I128_ZERO) || v.kind != model.O_VALUE { continue; }
+            let (ok_t, signed, _) = bfacts_fold.int_ty(m, bm, v.id);
+            let (ok_f, term) = bfacts_fold.fold_no_emit(m, bm, v);
+            let (ok_l, least) = arith.i128_checked_sub(arith.I128_ONE, bfacts_fold.term_k(term));
+            if !ok_t || signed || !ok_f || !ok_l || term.node == bfacts_fold.ZERO { continue; }
+            out.push(Apart.{ node: term.node, blk: t as% u32, v: v.id, least: least });
+        }
+    }
+    return out;
+}
+
+pub fn rows(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, w: &mut witness.FnWitness, out: &mut witness.Fits) {
+    let mut to = vec.Vec::<u32>.with_capacity(fg.fact.len());
+    for fi in 0..fg.fact.len() { to.push(fg.fact[fi].to); }
+    let back = sort.sort_perm(to.as_slice());
+    let ends = perm.gather(to.as_slice(), back.as_slice());
+    let lens = lens_of(m, bm);
+    let aparts = aparts_of(m, bm, g);
+    let a = Ask.{ m: m, bm: bm, g: g, fg: fg, to: ends.as_slice(), back: back.as_slice(), lens: lens.as_slice(), aparts: aparts.as_slice() };
+    for i in 0..bm.ni {
+        let r = bm.inst_row[i] as usize;
+        if !is_site(m.ins_op[r]) || !g.reach[bm.block_of[i] as usize] { continue; }
+        let mark = w.e_fk.len();
+        let mut c = Chains.{ u: arith.I128_ZERO, v: arith.I128_ZERO, n: 0, lo: [0; 4], len: [0; 4] };
+        if !row(&a, i as% u32, r, &mut c, w) {
+            bfacts_fold.truncate_edges(w, mark);
+            continue;
+        }
+        out.func.push(w.func);
+        out.inst.push(i as% u32);
+        out.uhi.push(c.u.hi);
+        out.ulo.push(c.u.lo);
+        out.vhi.push(c.v.hi);
+        out.vlo.push(c.v.lo);
+        for j in 0..witness.FIT_GOALS {
+            out.elo.push(c.lo[j]);
+            out.en.push(c.len[j]);
+        }
+    }
+}

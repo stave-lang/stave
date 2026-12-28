@@ -383,9 +383,10 @@ list):
   `runtime.cpu.features` (a request of it requests `init`), `runtime.cpu.init` (`cpu_init`),
   `runtime.cpu.trace` (dispatch bodies, trace bit), and the allocator
   `runtime.alloc.{try_alloc, try_realloc, free}` (`try_alloc(size, alignment) -> *mut u8`,
-  `unsafe try_realloc(p, old_size, alignment, new_size) -> *mut u8`, both null on failure, a
-  failed `try_realloc` leaving `p` unchanged; `unsafe free(p, size, alignment)`); the trapping
-  `runtime.alloc.alloc` is derived from `try_alloc` (`OutOfMemory` on null). When an
+  `unsafe try_realloc(p, old_size, alignment, new_size) -> *mut u8`, both null on failure
+  and for an `alignment` that is no power of two, a failed `try_realloc` leaving `p` unchanged;
+  `unsafe free(p, size, alignment)`); the trapping `runtime.alloc.alloc` is derived from `try_alloc`
+  (on null: `Assert` for such an `alignment`, else `OutOfMemory`). When an
   `allocator` declaration is present, the compiler redirects `runtime.alloc.{try_alloc, try_realloc, free}`
   calls to that module's `try_alloc`, `try_realloc`, and `free` (keeping legacy `alloc`/`realloc`/`free`
   rooted for compatibility); `runtime.alloc.alloc` remains derived and is never replaced;

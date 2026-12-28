@@ -519,9 +519,10 @@ fn node_ir(
             edited: vec.Vec::<bool>.new(),
         },
         remap: vec.Vec::<u32>.new(),
+        fits: ragged.Ragged::<u32>.new(),
     };
     let labels = keep.before(&m);
-    match bfindings.remove_proven_checks(&mut m, false) {
+    match bfindings.remove_and_fit(&mut m) {
         Result.Ok(r) => { rem = r; }
         Result.Err(msg) => { return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn); }
     }
@@ -546,8 +547,10 @@ fn node_ir(
         let eq = entry_map.as_slice()[f];
         if eq != NONE { quiet.extend_from_slice(rem.removal.entry_quiet.row(eq as usize)); }
         sort_dedup_u32(&mut quiet);
-        let tr = traps.scan_without(&m, f, quiet.as_slice(), kr, ke);
         let (has_ent, ent_site) = traps.first_trap(&m, f, quiet.as_slice(), kr, ke);
+        quiet.extend_from_slice(rem.fits.row(f));
+        sort_dedup_u32(&mut quiet);
+        let tr = traps.scan_without(&m, f, quiet.as_slice(), kr, ke);
         for k in 0..ns.len() {
             let node = ns[k] as usize;
             if node >= nn { continue; }

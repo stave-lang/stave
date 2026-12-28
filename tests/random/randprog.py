@@ -212,6 +212,10 @@ SHARED_HELPERS = """fn rp_mix(h: u64, x: u64) -> u64 {
     return (h ^ x) *% 1099511628211u64;
 }
 
+fn rp_any(k: usize) -> usize {
+    return k;
+}
+
 fn rp_mix_bool(h: u64, c: bool) -> u64 {
     return h *% 31u64 +% c.select(1u64, 2u64);
 }
@@ -2040,7 +2044,7 @@ class TrapsGen(BaseGen):
                 body = (
                     f"    let a: [u64; 8] = [1u64; 8];\n"
                     f"    let mut k: usize = {idx}usize;\n"
-                    f"    return a[k];\n"
+                    f"    return a[rp_any(k)];\n"
                 )
             elif sub == "subslice":
                 lo, hi = r.choice([(5, 3), (0, 9), (9, 10)])
@@ -2048,7 +2052,7 @@ class TrapsGen(BaseGen):
                     f"    let a: [u64; 8] = [1u64; 8];\n"
                     f"    let mut lo: usize = {lo}usize;\n"
                     f"    let mut hi: usize = {hi}usize;\n"
-                    f"    let s = &a[lo..hi];\n"
+                    f"    let s = &a[rp_any(lo)..rp_any(hi)];\n"
                     f"    return s.len() as u64;\n"
                 )
             else:
@@ -2056,7 +2060,7 @@ class TrapsGen(BaseGen):
                     "    let a: [u32; 4] = [1u32; 4];\n"
                     "    let mut n: usize = 2usize;\n"
                     "    let s = &a[0..n];\n"
-                    "    return s[0x1_0000_0000usize] as u64;\n"
+                    "    return s[rp_any(0x1_0000_0000usize)] as u64;\n"
                 )
         elif cat == "aligned":
             use_store = r.random() < 0.5

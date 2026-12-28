@@ -1,0 +1,396 @@
+import combine;
+import ir.bfacts_fold;
+import ir.generated.ir_text_terminals as ops;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const STEPS: u32 = 12;
+
+struct Hit {
+    row: u32,
+    load: u32,
+    st: u32,
+    lanes: [u8; 16],
+    n: u32,
+}
+
+impl Copy for Hit {}
+
+fn byte_lanes(m: &model.Module, t: u32) -> u32 {
+    if t == NONE || m.types.tag_of(t) != types.TK_VECTOR { return 0; }
+    let (ok, _, c, n) = vtypes.vec_shape(m, t);
+    return if ok && vtypes.lane_bits(c) == 8 && (n == 8 || n == 16) then n else 0;
+}
+
+fn is_address(m: &model.Module, t: u32) -> bool {
+    if t == NONE { return false; }
+    let tag = m.types.tag_of(t);
+    return tag == types.TK_PTR || tag == types.TK_REF;
+}
+
+fn byte_array(m: &model.Module, t: u32) -> u64 {
+    if m.types.tag_of(t) != types.TK_ARRAY { return 0; }
+    let e = m.types.a_of(t);
+    if m.types.tag_of(e) != types.TK_INT || m.types.int_bits(e) != 8 { return 0; }
+    return vtypes.array_len(m, t);
+}
+
+fn is_static_addr(m: &model.Module, i: usize) -> bool {
+    return m.ins_op.as_slice()[i] == ops.IR_T_INTR && m.intr.row(m.ins_intr.as_slice()[i] as usize).eq(mem.str_bytes("static_addr"));
+}
+
+fn arg(m: &model.Module, i: usize, k: u32) -> bfacts_fold.Opnd {
+    return bfacts_fold.opnd_at(m, (m.ins_opnd_lo.as_slice()[i] + k) as usize);
+}
+
+struct Body {
+    f: usize,
+    def: vec.Vec<u32>,
+    uses: vec.Vec<u32>,
+}
+
+impl Body {
+    fn count(&mut self, m: &model.Module, lo: u32, n: u32) {
+        for x in lo as usize..(lo + n) as usize {
+            let v = m.opnd_id.as_slice()[x] as usize;
+            if m.opnd_kind.as_slice()[x] != model.O_VALUE || v >= self.uses.len() { continue; }
+            let c = self.uses.as_slice()[v] +| 1;
+            self.uses.as_mut_slice()[v] = c;
+        }
+    }
+
+    fn of(m: &model.Module, f: usize) -> Body {
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let mut b = Body.{ f: f, def: col.filled(nv, NONE), uses: col.filled(nv, 0u32) };
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        for k in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+            let lo = m.blk_ins_lo.as_slice()[k] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+                let r = m.ins_res.as_slice()[i] as usize;
+                if r < nv { b.def.as_mut_slice()[r] = i as% u32; }
+                b.count(m, m.ins_opnd_lo.as_slice()[i], m.ins_opnd_n.as_slice()[i]);
+            }
+            if m.blk_topnd.as_slice()[k] != NONE { b.count(m, m.blk_topnd.as_slice()[k], 1); }
+            let tl = m.blk_tgt_lo.as_slice()[k] as usize;
+            for t in tl..tl + m.blk_tgt_n.as_slice()[k] as usize {
+                b.count(m, m.tgt_opnd_lo.as_slice()[t], m.tgt_opnd_n.as_slice()[t]);
+            }
+        }
+        return b;
+    }
+
+    fn row_of(&self, o: bfacts_fold.Opnd) -> u32 {
+        return if o.kind == model.O_VALUE && (o.id as usize) < self.def.len() then self.def.as_slice()[o.id as usize] else NONE;
+    }
+
+    fn int_const(&self, m: &model.Module, o: bfacts_fold.Opnd) -> (bool, u64) {
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f] { return (false, 0); }
+        let c = (m.fn_const_lo.as_slice()[self.f] + o.id) as usize;
+        if m.const_kind.as_slice()[c] != model.C_INT { return (false, 0); }
+        return m.wide.as_u64(m.const_bits.as_slice()[c] as% u32);
+    }
+
+    fn static_at(&self, m: &model.Module, start: bfacts_fold.Opnd) -> (u32, u64) {
+        let mut o = start;
+        let mut off: u64 = 0;
+        for _ in 0..STEPS {
+            let d = self.row_of(o);
+            if d == NONE { return (NONE, 0); }
+            let i = d as usize;
+            let op = m.ins_op.as_slice()[i];
+            if is_static_addr(m, i) {
+                let (ok, s) = self.int_const(m, arg(m, i, 0));
+                return if ok && s < m.st_ty.len() as u64 then (s as% u32, off) else (NONE, 0);
+            }
+            if op == ops.IR_T_ADDR_DOT_ELEM {
+                let e = vtypes.pointee(m, m.ins_ty.as_slice()[i]);
+                let (ok, k) = self.int_const(m, arg(m, i, 1));
+                if !ok || k > 0xffff || e == NONE || m.types.tag_of(e) != types.TK_INT || m.types.int_bits(e) != 8 { return (NONE, 0); }
+                off = off + k;
+                o = arg(m, i, 0);
+            } else if op == ops.IR_T_KW_CAST && is_address(m, m.ins_ty.as_slice()[i]) {
+                o = arg(m, i, 0);
+            } else if op == ops.IR_T_SLICE_DOT_PTR {
+                let k = self.row_of(arg(m, i, 0));
+                if k == NONE || m.ins_op.as_slice()[k as usize] != ops.IR_T_SLICE_DOT_MAKE { return (NONE, 0); }
+                o = arg(m, k as usize, 0);
+            } else {
+                return (NONE, 0);
+            }
+        }
+        return (NONE, 0);
+    }
+
+    fn hit(&self, m: &model.Module, i: usize) -> Option<Hit> {
+        let t = m.ins_ty.as_slice()[i];
+        let n = byte_lanes(m, t);
+        if n == 0 || m.ins_opnd_n.as_slice()[i] != 2 { return Option.None; }
+        let table = arg(m, i, 0);
+        if table.kind != model.O_VALUE || m.val_ty.as_slice()[(m.fn_val_lo.as_slice()[self.f] + table.id) as usize] != t { return Option.None; }
+        let d = self.row_of(arg(m, i, 1));
+        if d == NONE { return Option.None; }
+        let l = d as usize;
+        if m.ins_op.as_slice()[l] != ops.IR_T_VEC_DOT_LOAD || m.ins_opnd_n.as_slice()[l] != 2 || byte_lanes(m, m.ins_ty.as_slice()[l]) != n { return Option.None; }
+        let p = arg(m, l, 0);
+        let (ok, k) = self.int_const(m, arg(m, l, 1));
+        if !ok || k > 0xffff || p.kind != model.O_VALUE { return Option.None; }
+        let (s, off) = self.static_at(m, p);
+        if s == NONE { return Option.None; }
+        let mut h = Hit.{ row: i as% u32, load: d, st: s, lanes: [0u8; 16], n: n };
+        return if static_lanes(m, s as usize, off + k, &mut h) then Option.Some(h) else Option.None;
+    }
+}
+
+fn static_lanes(m: &model.Module, s: usize, off: u64, h: &mut Hit) -> bool {
+    let size = byte_array(m, m.st_ty.as_slice()[s]);
+    let n = h.n as u64;
+    if m.st_ref_n.as_slice()[s] != 0 || size < n || off > size - n { return false; }
+    let lo = m.st_data_lo.as_slice()[s] as usize;
+    for r in lo..lo + m.st_data_n.as_slice()[s] as usize {
+        let at = m.data_off.as_slice()[r] as u64;
+        let b = m.data_bytes.row(r);
+        for j in 0..b.len() {
+            let x = at + (j as u64);
+            if x >= off && x < off + n { h.lanes[(x - off) as usize] = b[j]; }
+        }
+    }
+    for j in 0..n as usize {
+        if (h.lanes[j] as u64) >= n { return false; }
+    }
+    return true;
+}
+
+fn keeps_address(m: &model.Module, i: usize, k: u32) -> (bool, bool) {
+    let op = m.ins_op.as_slice()[i];
+    if k != 0 { return (false, false); }
+    if op == ops.IR_T_KW_LOAD || op == ops.IR_T_VEC_DOT_LOAD || op == ops.IR_T_VEC_DOT_LOAD_ALIGNED || op == ops.IR_T_SLICE_DOT_LEN { return (true, false); }
+    if op == ops.IR_T_ADDR_DOT_ELEM || op == ops.IR_T_ADDR_DOT_FIELD || op == ops.IR_T_SLICE_DOT_MAKE || op == ops.IR_T_SLICE_DOT_PTR { return (true, true); }
+    let to_address = op == ops.IR_T_KW_CAST && is_address(m, m.ins_ty.as_slice()[i]);
+    return (to_address, to_address);
+}
+
+fn reads_marked(m: &model.Module, marked: &[bool], lo: u32, n: u32) -> bool {
+    for x in lo as usize..(lo + n) as usize {
+        let v = m.opnd_id.as_slice()[x] as usize;
+        if m.opnd_kind.as_slice()[x] == model.O_VALUE && v < marked.len() && marked[v] { return true; }
+    }
+    return false;
+}
+
+fn body_only_reads(m: &model.Module, f: usize, wanted: &[bool], bad: &mut [bool]) {
+    let nv = m.fn_val_n.as_slice()[f] as usize;
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let bhi = blo + m.fn_blk_n.as_slice()[f] as usize;
+    let mut b = Body.{ f: f, def: vec.Vec::<u32>.new(), uses: vec.Vec::<u32>.new() };
+    for k in blo..bhi {
+        let lo = m.blk_ins_lo.as_slice()[k] as usize;
+        for i in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+            if !is_static_addr(m, i) { continue; }
+            let (ok, s) = b.int_const(m, arg(m, i, 0));
+            if !ok {
+                for j in 0..bad.len() { bad[j] = true; }
+                return;
+            }
+            if s >= wanted.len() as u64 || !wanted[s as usize] || bad[s as usize] { continue; }
+            let mut marked = col.filled(nv, false);
+            marked.as_mut_slice()[m.ins_res.as_slice()[i] as usize] = true;
+            if !flows_to_reads(m, blo, bhi, marked.as_mut_slice()) { bad[s as usize] = true; }
+        }
+    }
+}
+
+fn flows_to_reads(m: &model.Module, blo: usize, bhi: usize, marked: &mut [bool]) -> bool {
+    let mut more = true;
+    while more {
+        more = false;
+        for k in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[k] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+                let ol = m.ins_opnd_lo.as_slice()[i];
+                for j in 0..m.ins_opnd_n.as_slice()[i] {
+                    if !reads_marked(m, &*marked, ol + j, 1) { continue; }
+                    let (ok, on) = keeps_address(m, i, j);
+                    if !ok { return false; }
+                    let r = m.ins_res.as_slice()[i] as usize;
+                    if on && !marked[r] {
+                        marked[r] = true;
+                        more = true;
+                    }
+                }
+            }
+            if m.blk_topnd.as_slice()[k] != NONE && reads_marked(m, &*marked, m.blk_topnd.as_slice()[k], 1) { return false; }
+            let tl = m.blk_tgt_lo.as_slice()[k] as usize;
+            for t in tl..tl + m.blk_tgt_n.as_slice()[k] as usize {
+                if reads_marked(m, &*marked, m.tgt_opnd_lo.as_slice()[t], m.tgt_opnd_n.as_slice()[t]) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+fn never_written(m: &model.Module, hits: &[Hit]) -> vec.Vec<bool> {
+    let n = m.st_ty.len();
+    let mut wanted = col.filled(n, false);
+    let mut bad = col.filled(n, false);
+    for k in 0..hits.len() { wanted.as_mut_slice()[hits[k].st as usize] = true; }
+    for r in 0..m.ref_to.len() {
+        let s = m.ref_to.as_slice()[r] as usize;
+        if m.ref_kind.as_slice()[r] == model.REF_STATIC && s < n { bad.as_mut_slice()[s] = true; }
+    }
+    for f in 0..m.fns() {
+        if m.has_body(f) { body_only_reads(m, f, wanted.as_slice(), bad.as_mut_slice()); }
+    }
+    for s in 0..n {
+        if bad.as_slice()[s] { wanted.as_mut_slice()[s] = false; }
+    }
+    return wanted;
+}
+
+fn const_ids(m: &mut model.Module, f: usize, h: &Hit) -> [u32; 16] {
+    let lo = m.fn_const_lo.as_slice()[f] as usize;
+    let mut n = m.fn_const_n.as_slice()[f];
+    let to = m.const_kind.len();
+    for c in lo..lo + n as usize {
+        let kind = m.const_kind.as_slice()[c];
+        let bits = m.const_bits.as_slice()[c];
+        m.const_kind.push(kind);
+        m.const_bits.push(bits);
+    }
+    let mut out = [NONE; 16];
+    for j in 0..h.n as usize {
+        let w = m.wide.intern(0, h.lanes[j] as u64) as u64;
+        for c in 0..n {
+            let at = to + c as usize;
+            if m.const_kind.as_slice()[at] == model.C_INT && m.const_bits.as_slice()[at] == w { out[j] = c; }
+        }
+        if out[j] == NONE {
+            m.const_kind.push(model.C_INT);
+            m.const_bits.push(w);
+            out[j] = n;
+            n = n + 1;
+        }
+    }
+    m.fn_const_lo.as_mut_slice()[f] = to as% u32;
+    m.fn_const_n.as_mut_slice()[f] = n;
+    return out;
+}
+
+fn write(m: &mut model.Module, f: usize, h: &Hit) {
+    let ids = const_ids(m, f, h);
+    let i = h.row as usize;
+    let table = arg(&*m, i, 0);
+    let lo = m.opnd_kind.len() as% u32;
+    m.opnd_kind.push(table.kind);
+    m.opnd_id.push(table.id);
+    for j in 0..h.n as usize {
+        m.opnd_kind.push(model.O_CONST);
+        m.opnd_id.push(ids[j]);
+    }
+    m.ins_op.as_mut_slice()[i] = ops.IR_T_VEC_DOT_PERMUTE;
+    m.ins_opnd_lo.as_mut_slice()[i] = lo;
+    m.ins_opnd_n.as_mut_slice()[i] = h.n + 1;
+}
+
+fn drops(m: &model.Module, i: usize) -> bool {
+    let op = m.ins_op.as_slice()[i];
+    if op == ops.IR_T_VEC_DOT_LOAD || op == ops.IR_T_ADDR_DOT_ELEM || op == ops.IR_T_SLICE_DOT_MAKE || op == ops.IR_T_SLICE_DOT_PTR || op == ops.IR_T_SLICE_DOT_LEN { return true; }
+    return (op == ops.IR_T_KW_CAST && is_address(m, m.ins_ty.as_slice()[i])) || is_static_addr(m, i);
+}
+
+fn sweep(m: &mut model.Module, b: &mut Body, start: u32) {
+    let mut work = vec.Vec::<u32>.new();
+    let mut gone = vec.Vec::<u32>.new();
+    work.push(start);
+    while work.len() > 0 {
+        let d = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        let i = d as usize;
+        if b.uses.as_slice()[m.ins_res.as_slice()[i] as usize] != 0 || !drops(&*m, i) { continue; }
+        gone.push(d);
+        for k in 0..m.ins_opnd_n.as_slice()[i] {
+            let o = arg(&*m, i, k);
+            let at = b.row_of(o);
+            if o.kind != model.O_VALUE { continue; }
+            let left = b.uses.as_slice()[o.id as usize] - 1;
+            b.uses.as_mut_slice()[o.id as usize] = left;
+            if left == 0 && at != NONE { work.push(at); }
+        }
+    }
+    let blo = m.fn_blk_lo.as_slice()[b.f] as usize;
+    let mut to = m.blk_ins_lo.as_slice()[blo] as usize;
+    for k in blo..blo + m.fn_blk_n.as_slice()[b.f] as usize {
+        let lo = m.blk_ins_lo.as_slice()[k] as usize;
+        let start = to;
+        for row in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+            let mut dead = false;
+            for g in 0..gone.len() {
+                if gone.as_slice()[g] as usize == row { dead = true; }
+            }
+            if dead { continue; }
+            if to != row { combine.move_row(m, to, row); }
+            to = to + 1;
+        }
+        m.blk_ins_lo.as_mut_slice()[k] = start as% u32;
+        m.blk_ins_n.as_mut_slice()[k] = (to - start) as% u32;
+    }
+}
+
+fn hits_of(m: &model.Module, f: usize) -> vec.Vec<Hit> {
+    let mut out = vec.Vec::<Hit>.new();
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let mut found = false;
+    for k in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let lo = m.blk_ins_lo.as_slice()[k] as usize;
+        for i in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+            if m.ins_op.as_slice()[i] == ops.IR_T_VEC_DOT_LOOKUP { found = true; }
+        }
+    }
+    if !found { return out; }
+    let b = Body.of(m, f);
+    for k in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let lo = m.blk_ins_lo.as_slice()[k] as usize;
+        for i in lo..lo + m.blk_ins_n.as_slice()[k] as usize {
+            if m.ins_op.as_slice()[i] != ops.IR_T_VEC_DOT_LOOKUP { continue; }
+            match b.hit(m, i) {
+                Option.Some(h) => { out.push(h); }
+                Option.None => {}
+            }
+        }
+    }
+    return out;
+}
+
+pub fn run(m: &mut model.Module) -> u32 {
+    let mut all = vec.Vec::<Hit>.new();
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let hs = hits_of(&*m, f);
+        all.extend_from_slice(hs.as_slice());
+    }
+    if all.len() == 0 { return 0; }
+    let ok = never_written(&*m, all.as_slice());
+    let mut n: u32 = 0;
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        loop {
+            let hs = hits_of(&*m, f);
+            let mut at = hs.len();
+            for k in 0..hs.len() {
+                if at == hs.len() && ok.as_slice()[hs.as_slice()[k].st as usize] { at = k; }
+            }
+            if at == hs.len() { break; }
+            let h = hs.as_slice()[at];
+            write(m, f, &h);
+            let mut b = Body.of(&*m, f);
+            sweep(m, &mut b, h.load);
+            n = n + 1;
+        }
+    }
+    return n;
+}

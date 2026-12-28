@@ -1,8 +1,3 @@
-// `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
-// --write-baseline FILE]` (contracts/cli.md): the command line, baseline ratchet, report output,
-// and exit codes (0 ok, 1 diagnostics or new duplicates, 2 usage/IO, 3 internal error). The
-// program is checked as `stave check` checks it (`build_cmd.execute_set`), which makes the report
-// of a program the check passes.
 import build_cmd;
 import dup;
 import dup_out;
@@ -31,10 +26,11 @@ pub struct Args {
     pub has_baseline: bool,
     pub write_baseline: string.String,
     pub has_write_baseline: bool,
+    pub near: bool,
 }
 
 fn allowed_dup_flag(fb: &[u8]) -> bool {
-    return text.eq_str(fb, "--json") || text.eq_str(fb, "--compiler") || text.eq_str(fb, "--target") || text.eq_str(fb, "--all") || text.eq_str(fb, "--min-size") || text.eq_str(fb, "--baseline") || text.eq_str(fb, "--write-baseline");
+    return text.eq_str(fb, "--json") || text.eq_str(fb, "--compiler") || text.eq_str(fb, "--target") || text.eq_str(fb, "--all") || text.eq_str(fb, "--min-size") || text.eq_str(fb, "--baseline") || text.eq_str(fb, "--write-baseline") || text.eq_str(fb, "--near");
 }
 
 fn flag_takes_value(fb: &[u8]) -> bool {
@@ -68,8 +64,10 @@ pub fn parse_slice(argv: &[Option<string.String>], out: &mut Args) -> Result<boo
         }
         let (flag, inline) = loops_cmd.split_long_flag(&a);
         let fb = flag.as_bytes();
-        if !fmt_cmd.known_flag(fb) { return Result.Err(f"unknown flag `{flag}`"); }
-        if !allowed_dup_flag(fb) { return Result.Err(f"`stave dup` does not take {flag}"); }
+        if !allowed_dup_flag(fb) {
+            if !fmt_cmd.known_flag(fb) { return Result.Err(f"unknown flag `{flag}`"); }
+            return Result.Err(f"`stave dup` does not take {flag}");
+        }
         let mut value = string.String.new();
         if flag_takes_value(fb) {
             match inline {
@@ -93,6 +91,9 @@ pub fn parse_slice(argv: &[Option<string.String>], out: &mut Args) -> Result<boo
         } else if text.eq_str(fb, "--all") {
             if out.all { return Result.Err(f"{flag} given twice"); }
             out.all = true;
+        } else if text.eq_str(fb, "--near") {
+            if out.near { return Result.Err(f"{flag} given twice"); }
+            out.near = true;
         } else if text.eq_str(fb, "--target") {
             if target_set { return Result.Err(f"{flag} given twice"); }
             out.target = value;
@@ -141,6 +142,10 @@ pub fn parse_slice(argv: &[Option<string.String>], out: &mut Args) -> Result<boo
     if modes > 1 {
         return Result.Err(string.String.from_str("--json, --baseline, and --write-baseline exclude each other"));
     }
+    if out.near && (out.has_baseline || out.has_write_baseline) {
+        return Result.Err(string.String.from_str("--near is a report only: it takes no --baseline or --write-baseline"));
+    }
+    if out.near && !min_set { out.min_size = dup.NEAR_MIN_SIZE; }
     return Result.Ok(false);
 }
 
@@ -155,6 +160,7 @@ pub fn default_args() -> Args {
         has_baseline: false,
         write_baseline: string.String.new(),
         has_write_baseline: false,
+        near: false,
     };
 }
 
@@ -168,7 +174,7 @@ pub fn run() -> i32 {
     match parse_slice(argv.as_slice(), &mut a) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE | --write-baseline FILE]\n");
+                io.print("usage: stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--near] [--json] [--baseline FILE | --write-baseline FILE]\n");
                 return fmt_cmd.EXIT_OK;
             }
         }
@@ -232,7 +238,7 @@ pub fn run() -> i32 {
     cli.root = string.String.from_str(a.root.as_str());
     cli.target = string.String.from_str(a.target.as_str());
     cli.json = a.json;
-    cli.report = build_cmd.REPORT_DUP;
+    cli.report = if a.near then build_cmd.REPORT_NEAR else build_cmd.REPORT_DUP;
     cli.report_all = a.all;
     cli.min_size = a.min_size;
     let mut res = build_cmd.execute_set(&cli, &fl, &set, &target);
@@ -282,7 +288,7 @@ pub fn run() -> i32 {
         }
         Option.None => {}
     }
-    let rendered = if a.json then dup_out.render_json(&outc.report) else dup_out.render_human(&outc.report);
+    let rendered = if a.near && a.json then dup_out.render_near_json(&outc.report) else if a.near then dup_out.render_near_human(&outc.report) else if a.json then dup_out.render_json(&outc.report) else dup_out.render_human(&outc.report);
     let _ = io.write_all(1, rendered.as_slice());
     return fmt_cmd.EXIT_OK;
 }

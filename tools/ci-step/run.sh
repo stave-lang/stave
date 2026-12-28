@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|a64-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|c-call-gate|trap-gate [PROGRAM...]|randprog|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|opt-mutants|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|a64-conformance|a64-cfi|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|c-call-gate|trap-gate [PROGRAM...]|randprog|release pack TAG|release test ARCHIVE|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -151,6 +151,9 @@ case "$step" in
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave
   # as the plain release builds. Prints counts and times (no time is judged).
   stage1-opt-gate) sh tools/ci-step/stage1-opt-gate.sh ;;
+  opt-mutants)
+           if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
+           python3 tools/ci-step/opt-mutants.py tests/mutants/fill.txt ;;
   # stage1's back-end parts (object writer, layouts, plan, stack tables, encoders) against stage0's output for the
   # IR text corpus; `stage1-be-gate UNIT...` runs the named units only.
   stage1-be-gate) sh tools/ci-step/stage1-be-gate.sh "$@" ;;
@@ -183,7 +186,13 @@ case "$step" in
     } ;;
   a64-conformance)
            if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
-           sh tools/ci-step/a64-conformance.sh ;;
+           _rc=0
+           sh tools/ci-step/a64-conformance.sh || _rc=$?
+           python3 tools/ci-step/a64-cfi.py "$STAVE_STAGE1_BIN" target/a64-cfi || _rc=1
+           exit $_rc ;;
+  a64-cfi)
+           if [ -z "${STAVE_STAGE1_BIN:-}" ]; then stage1_run_bin; STAVE_STAGE1_BIN="$s1_run"; export STAVE_STAGE1_BIN; fi
+           python3 tools/ci-step/a64-cfi.py "$STAVE_STAGE1_BIN" target/a64-cfi ;;
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
   # `seed tools`, `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;

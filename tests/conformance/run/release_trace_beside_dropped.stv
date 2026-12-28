@@ -1,0 +1,22 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: StackOverflow at release_trace_beside_dropped.stv:11:8 in main.down (thread 0)"
+//~ RESOURCE-LIMIT
+import std.io;
+
+fn just_before(n: u64) -> u64 { return n +% 1; }
+
+fn also_before(n: u64) -> u64 { return just_before(n) ^ 3; }
+
+rec fn down(n: u64) -> u64 {
+    let pad: [u64; 32] = [n; 32];
+    return down(just_before(n)) +% pad[(just_behind(n) % 32) as usize];
+}
+
+fn just_behind(n: u64) -> u64 { return also_before(n) *% 5; }
+
+fn main() -> i32 {
+    let r = down(just_behind(1));
+    io.print(f"{r}\n");
+    return 0;
+}

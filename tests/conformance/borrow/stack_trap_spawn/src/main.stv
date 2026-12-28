@@ -4,7 +4,7 @@
 // computed (which wins over the 64 KiB `[run] stack`), and prints in full.
 import std.io;
 
-fn f0(x: u64) -> u64 {
+fn f0<T>(x: u64) -> u64 {
     let mut buf: [u64; 4096] = [0u64; 4096];
     let i = (x % 4096) as usize;
     buf[i] = x;
@@ -16,7 +16,7 @@ fn f1(x: u64) -> u64 {
     let mut buf: [u64; 4096] = [0u64; 4096];
     let i = (x % 4096) as usize;
     buf[i] = x;
-    return f0(buf[i]) + 1;
+    return f0::<u8>(buf[i]) + 1;
 }
 
 fn f2(x: u64) -> u64 {

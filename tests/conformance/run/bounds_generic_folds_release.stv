@@ -1,0 +1,23 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT bounds_generic_folds.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_generic_folds_release.stv:13:14"
+import std.io;
+
+fn past<const K: usize>(xs: &[u32; 4]) -> u32 {
+    return xs[K];
+}
+
+fn cut<const K: usize>(xs: &[u32; 4]) -> usize {
+    let e: usize = K;
+    return xs[1..e].len();
+}
+
+fn main() {
+    let xs = [1u32, 2, 3, 4];
+    let a = past::<3>(&xs);
+    let n = cut::<4>(&xs);
+    io.print(f"{a} {n}\n");
+    let b = cut::<5>(&xs);
+    io.print(f"not reached {b}\n");
+}

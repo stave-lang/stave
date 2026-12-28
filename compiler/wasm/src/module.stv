@@ -44,6 +44,7 @@ pub struct EmitOpts {
     pub check_target: bool,
     // append the `name` custom section (function names), which profilers and debuggers show
     pub emit_names: bool,
+    pub all_fns: bool,
 }
 
 impl Copy for EmitOpts {}
@@ -57,6 +58,7 @@ pub fn default_opts() -> EmitOpts {
         emit_site_table: true,
         check_target: true,
         emit_names: false,
+        all_fns: false,
     };
 }
 
@@ -251,7 +253,7 @@ pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<
         }
     }
     let text_ord = link.text_order(m);
-    if queue.len() == 0 {
+    if opts.all_fns || queue.len() == 0 {
         for k in 0..text_ord.len() {
             let f = text_ord.as_slice()[k];
             if !live.as_slice()[f as usize] {

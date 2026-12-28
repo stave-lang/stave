@@ -1,0 +1,16 @@
+unsafe("labs from stdlib.h") extern "C" { fn labs(x: i64) -> i64; }
+
+fn far(x: i64) -> i64 {
+    return unsafe("the argument is odd") labs(x | 1);
+}
+
+fn wide() -> bool {
+    return size_of::<u32>() == 5;
+}
+
+fn main() -> i32 {
+    if wide() {
+        return far(3) as% i32;
+    }
+    return 0;
+}

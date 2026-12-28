@@ -1316,12 +1316,12 @@ impl Cx {
             let (kind, base, disp) = self.resolve_ptr_operand(ol);
             if kind == PTR_SP32 {
                 self.local_get(base);
-                emit_inline_load_op(self, ty, disp);
+                self.emit_load_stack_memarg(ty, disp);
                 return;
             }
             if kind == PTR_CONST32 {
                 self.i32_const(0);
-                emit_inline_load_op(self, ty, disp);
+                self.emit_load_stack_memarg(ty, disp);
                 return;
             }
             self.push_frame_step(PF_FINISH, i as% u32, disp);
@@ -1648,10 +1648,6 @@ impl Cx {
     }
 }
 
-fn emit_inline_load_op(cx: &mut Cx, ty: u32, disp: u32) {
-    cx.emit_load_stack_memarg(ty, disp);
-}
-
 fn emit_inline_leaf(cx: &mut Cx, i: usize, op: u16, ty: u32, ol: usize) {
     if op == tk.IR_T_INTR {
         emit_intr_value_stack(cx, i, ol);
@@ -1681,7 +1677,7 @@ fn emit_inline_finish(cx: &mut Cx, i: usize, aux: u32) {
     let ol = cx.m.ins_opnd_lo.as_slice()[i] as usize;
     let ty = cx.m.ins_ty.as_slice()[i];
     if op == tk.IR_T_KW_LOAD {
-        emit_inline_load_op(cx, ty, aux);
+        cx.emit_load_stack_memarg(ty, aux);
         return;
     }
     if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_SAT {

@@ -164,7 +164,7 @@ test fn a_constant_of_an_instance_past_an_array_always_fails() {
 }
 
 test fn the_checks_of_kernels_are_left_out() {
-    let src = "import std.gpu;\nkernel fn k(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {\n    let a: [u32; 4] = [1, 2, 3, 4];\n    match y.at(t) {\n        Option.Some(p) => { *p = a[n as usize]; }\n        Option.None => {}\n    }\n}\nfn start(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<gpu.Launch, gpu.Error> from s + y {\n    return k.launch(s, gpu.Grid1.cover(4, 32), 9, y);\n}\nfn own(xs: &[u32]) -> u32 {\n    return xs[xs.len()];\n}\nfn main() {\n    let _ = (start, own);\n}\n";
+    let src = "import std.gpu;\nkernel fn k(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {\n    let a: [u32; 4] = [1, 2, 3, 4];\n    match y.at(t) {\n        Option.Some(p) => { *p = a[n as usize]; }\n        Option.None => {}\n    }\n}\nfn start(s: &gpu.Stream, y: &mut gpu.Buf<u32>) -> Result<gpu.Launch, gpu.Error> from s + y {\n    return k.launch(s, gpu.Grid1.cover(4, 32), 9, y);\n}\nfn own<const N: usize>(xs: &[u32]) -> u32 {\n    return xs[xs.len()];\n}\nfn main() {\n    let _ = (start, own::<0>);\n}\n";
     let out = ran(src, false, true, true);
     has_row(out.as_slice(), "own", "index", "always", "xs.len() < xs.len()");
     debug.assert(test_kit.count(out.as_slice(), "\"fn\":") == 1, text.string_of(out.as_slice()).as_str());

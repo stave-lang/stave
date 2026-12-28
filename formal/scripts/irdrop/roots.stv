@@ -1,0 +1,45 @@
+import std.io;
+import std.sync;
+import std.thread;
+import std.vec;
+
+static START: sync.Once<u32, 2> = sync.Once::<u32, 2>.new();
+
+fn first() -> u32 {
+    return 40;
+}
+
+fn add_two(x: u32) -> u32 {
+    return x + 2;
+}
+
+fn double(x: u32) -> u32 {
+    return x * 2;
+}
+
+fn square(x: u32) -> u32 {
+    return x * x;
+}
+
+rec fn depth(n: u32, f: fn(u32) -> u32) -> u32 {
+    if n == 0 { return f(3); }
+    return depth(n - 1, f) + 1;
+}
+
+fn pick(k: usize) -> fn(u32) -> u32 {
+    let all: [fn(u32) -> u32; 3] = [add_two, double, square];
+    return all[k % 3];
+}
+
+fn main() -> i32 {
+    let base = *START.get_or_init(first);
+    let mut rows = vec.Vec::<u32>.new();
+    for k in 0..6usize {
+        rows.push(pick(k)(base + k as% u32));
+    }
+    let (a, b) = thread.join(fn() -> u32 { return depth(5, add_two); }, fn() -> u32 { return depth(7, square); });
+    let mut sum: u32 = 0;
+    for x in &rows { sum = sum + *x; }
+    io.print(f"{sum} {a} {b}\n");
+    return 0;
+}

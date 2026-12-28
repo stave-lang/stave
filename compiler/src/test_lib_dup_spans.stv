@@ -36,6 +36,7 @@ const RT_PROBE_STUB: &str = "pub fn available() -> bool { return false; }\n";
 fn lib_cli() -> build_cmd.Cli {
     let mut cli = build_cmd.Cli.defaults(true);
     cli.root = string.String.from_str("mylib");
+    cli.target = string.String.from_str("x86_64-linux");
     return cli;
 }
 
@@ -126,6 +127,21 @@ test fn lib_dispatch_gpu_checks_e0814_and_skips_probe() {
     debug.assert(!test_kit.has(lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(lib_ir.as_slice(), "intrinsic.static_addr"), "lib dispatch skips gpu probe and cpu word load");
     let mixed_lib_ir = lower_pick_ir(files.LINK_LIB, "pick_mixed");
     debug.assert(!test_kit.has(mixed_lib_ir.as_slice(), "runtime.gpu_probe.available") && !test_kit.has(mixed_lib_ir.as_slice(), "pick_gpu") && test_kit.has(mixed_lib_ir.as_slice(), "intrinsic.static_addr") && test_kit.has(mixed_lib_ir.as_slice(), "pick_avx"), "mixed lib dispatch keeps cpu arms and skips cuda arm");
+}
+
+test fn a_library_with_all_fns_holds_what_no_export_reaches() {
+    let src = "fn spare(a: u64) -> u64 {\n    return a +% 7;\n}\npub extern \"C\" fn f(x: u64) -> u64 {\n    return x +% 1;\n}\n";
+    for release in [false, true] {
+        let mut off_cli = lib_cli();
+        off_cli.release = release;
+        let mut on_cli = lib_cli();
+        on_cli.release = release;
+        on_cli.all_fns = true;
+        let off = build_lib(src, &off_cli);
+        let on = build_lib(src, &on_cli);
+        debug.assert(off.code == fmt_cmd.EXIT_OK && on.code == fmt_cmd.EXIT_OK, text.lossy_str(on.err.as_slice()).as_str());
+        debug.assert(on.elf.len() > off.elf.len(), "the object holds the fn that no export reaches");
+    }
 }
 
 test fn sig_takes_fn_value_walks_indirect_types() {

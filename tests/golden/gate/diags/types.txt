@@ -479,9 +479,9 @@ byte_lit_mismatch.stv:2:19: error[E0201]: mismatched types: expected `u16`, foun
   byte_lit_mismatch.stv:2:13: `u16` required by this
   fix: convert explicitly: `b'a' as u16` (or `as%`, `as|`, `as?`, `as~` when lossy)
   edit byte_lit_mismatch.stv:2:19 (4 bytes): "b'a' as u16"
-byte_lit_mismatch.stv:3:17: error[E0203]: literal `b'a' + 200` is out of range for `u8`
-  byte_lit_mismatch.stv:3:17: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
+byte_lit_mismatch.stv:3:17: error[E0203]: `b'a' + 200` overflows `u8`
+  byte_lit_mismatch.stv:3:17: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 byte_lit_mismatch.stv:10:16: error[E0201]: mismatched types: expected `char`, found `u8`
   byte_lit_mismatch.stv:10:16: this is `u8`
   byte_lit_mismatch.stv:5:18: `char` required by this
@@ -606,15 +606,15 @@ clause_call_error.stv:14:18: error[E0201]: mismatched types: expected `u32`, fou
   fix: write a value of type `u32` here, or change what requires `u32`
   help: `main.fine` is declared `fn fine(n: u32) -> u32 requires(id(n) > 0u32)`
 === conformance/types/const_aggregate_values.stv
-const_aggregate_values.stv:31:27: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_aggregate_values.stv:31:27: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_aggregate_values.stv:33:22: error[E0203]: literal `255 + 1` is out of range for `u8`
-  const_aggregate_values.stv:33:22: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_aggregate_values.stv:35:21: error[E0203]: literal `0 - 1` is out of range for `usize`
-  const_aggregate_values.stv:35:21: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+const_aggregate_values.stv:31:27: error[E0203]: `200 + 100` overflows `u8`
+  const_aggregate_values.stv:31:27: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_aggregate_values.stv:33:22: error[E0203]: `255 + 1` overflows `u8`
+  const_aggregate_values.stv:33:22: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_aggregate_values.stv:35:21: error[E0203]: `0 - 1` overflows `usize`
+  const_aggregate_values.stv:35:21: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 const_aggregate_values.stv:37:24: error[E0203]: index `2` is out of range for `[usize; 2]`
   const_aggregate_values.stv:37:24: past the end of the const array
   fix: index from 0 to 1
@@ -624,58 +624,271 @@ const_aggregate_values.stv:40:19: error[E0203]: index `2` is out of range for `[
 const_aggregate_values.stv:54:19: error[E0203]: index `2` is out of range for `[[u16; 2]; 2]`
   const_aggregate_values.stv:54:19: past the end of the const array
   fix: index from 0 to 1
+=== conformance/types/const_arith.stv
+const_arith.stv:15:13: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:15:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:16:17: error[E0203]: `200 + 100` overflows `u8`
+  const_arith.stv:16:17: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:17:13: error[E0203]: `0u8 - 1` overflows `u8`
+  const_arith.stv:17:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:18:13: error[E0203]: `16u8 * 16` overflows `u8`
+  const_arith.stv:18:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:19:13: error[E0203]: `-128i8 - 1` overflows `i8`
+  const_arith.stv:19:13: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:20:13: error[E0203]: `9223372036854775807i64 + 1` overflows `i64`
+  const_arith.stv:20:13: the result does not fit in `i64`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:21:13: error[E0203]: `18446744073709551615u64 * 2` overflows `u64`
+  const_arith.stv:21:13: the result does not fit in `u64`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:22:13: error[E0203]: `1u32 / 0` divides by zero
+  const_arith.stv:22:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:23:13: error[E0203]: `1i64 % 0` divides by zero
+  const_arith.stv:23:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:24:13: error[E0203]: `-128i8 / -1` overflows `i8`
+  const_arith.stv:24:13: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:25:13: error[E0203]: `-128i8 % -1` overflows `i8`
+  const_arith.stv:25:13: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:26:13: error[E0203]: `-(-128i8)` overflows `i8`
+  const_arith.stv:26:13: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:31:13: error[E0203]: `TOP + 1` overflows `u8`
+  const_arith.stv:31:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:32:13: error[E0203]: `TOP + ONE` overflows `u8`
+  const_arith.stv:32:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:33:13: error[E0203]: `(TOP) + (ONE)` overflows `u8`
+  const_arith.stv:33:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:34:13: error[E0203]: `LOW / NEG` overflows `i32`
+  const_arith.stv:34:13: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:35:13: error[E0203]: `LOW % NEG` overflows `i32`
+  const_arith.stv:35:13: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:36:13: error[E0203]: `-LOW` overflows `i32`
+  const_arith.stv:36:13: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:37:13: error[E0203]: `N - 1` overflows `usize`
+  const_arith.stv:37:13: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:38:13: error[E0203]: `x / Z` divides by zero
+  const_arith.stv:38:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:43:13: error[E0203]: `(200u8 + 50) + 6` overflows `u8`
+  const_arith.stv:43:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:44:13: error[E0203]: `((255u8 & 0xf0) | 0x0f) + 1` overflows `u8`
+  const_arith.stv:44:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:45:13: error[E0203]: `~0u8 + 1` overflows `u8`
+  const_arith.stv:45:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:46:13: error[E0203]: `(1u8 << 7) * 2` overflows `u8`
+  const_arith.stv:46:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:47:13: error[E0203]: `(255u8 +% 1) - 1` overflows `u8`
+  const_arith.stv:47:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:48:13: error[E0203]: `(250u8 +| 9) + 1` overflows `u8`
+  const_arith.stv:48:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:49:13: error[E0203]: `300u32 as% u8 - 45` overflows `u8`
+  const_arith.stv:49:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:50:13: error[E0203]: `(300u32 as| u8) + 1` overflows `u8`
+  const_arith.stv:50:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:51:13: error[E0203]: `TOP as i32 + 2147483600` overflows `i32`
+  const_arith.stv:51:13: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:52:13: error[E0203]: `10 / (N * 4)` divides by zero
+  const_arith.stv:52:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:53:18: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:53:18: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:54:13: error[E0203]: `b'a' + 200` overflows `u8`
+  const_arith.stv:54:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:55:13: error[E0203]: `b'\xff' + 1` overflows `u8`
+  const_arith.stv:55:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:56:13: error[E0203]: `b'a' - b'b'` overflows `u8`
+  const_arith.stv:56:13: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:60:17: error[E0203]: `x / 0` divides by zero
+  const_arith.stv:60:17: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:61:9: error[E0203]: `x % 0` divides by zero
+  const_arith.stv:61:9: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:62:9: error[E0203]: `x / 2 / 0` divides by zero
+  const_arith.stv:62:9: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:63:5: error[E0203]: `m /= 0` divides by zero
+  const_arith.stv:63:5: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:64:5: error[E0203]: `m %= Z` divides by zero
+  const_arith.stv:64:5: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:65:5: error[E0203]: `p.v /= 0` divides by zero
+  const_arith.stv:65:5: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:66:5: error[E0203]: `xs[1] %= 0` divides by zero
+  const_arith.stv:66:5: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:67:13: error[E0203]: `y / (5 - 5)` divides by zero
+  const_arith.stv:67:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:68:13: error[E0203]: `(y + 1) % 0` divides by zero
+  const_arith.stv:68:13: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:73:33: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:73:33: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:74:19: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:74:19: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:75:14: error[E0203]: `0u8 - 1` overflows `u8`
+  const_arith.stv:75:14: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:76:20: error[E0203]: `N - 1` overflows `usize`
+  const_arith.stv:76:20: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:77:16: error[E0203]: `1 / 0` divides by zero
+  const_arith.stv:77:16: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:78:20: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:78:20: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:79:17: error[E0203]: `1usize / 0` divides by zero
+  const_arith.stv:79:17: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:80:15: error[E0203]: `0usize - 1` overflows `usize`
+  const_arith.stv:80:15: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:82:23: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:82:23: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:85:27: error[E0203]: `255u8 + 1` overflows `u8`
+  const_arith.stv:85:27: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:90:17: error[E0203]: `N - 1` overflows `usize`
+  const_arith.stv:90:17: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:94:18: error[E0203]: `0u32 - 1` overflows `u32`
+  const_arith.stv:94:18: the result does not fit in `u32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:100:22: error[E0203]: `0u32 - 1` overflows `u32`
+  const_arith.stv:100:22: the result does not fit in `u32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith.stv:105:19: error[E0203]: `x / 0` divides by zero
+  const_arith.stv:105:19: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:106:56: error[E0203]: `x / 0` divides by zero
+  const_arith.stv:106:56: the divisor is 0
+  fix: divide by a value other than 0
+const_arith.stv:107:23: error[E0203]: `x / 0` divides by zero
+  const_arith.stv:107:23: the divisor is 0
+  fix: divide by a value other than 0
+=== conformance/types/const_arith_own_error.stv
+const_arith_own_error.stv:2:15: error[E0203]: `255 + 1` overflows `u8`
+  const_arith_own_error.stv:2:15: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith_own_error.stv:3:16: error[E0203]: `1 / 0` divides by zero
+  const_arith_own_error.stv:3:16: the divisor is 0
+  fix: divide by a value other than 0
+const_arith_own_error.stv:4:15: error[E0203]: `-(-128i8)` overflows `i8`
+  const_arith_own_error.stv:4:15: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith_own_error.stv:6:17: error[E0203]: `1 % 0` divides by zero
+  const_arith_own_error.stv:6:17: the divisor is 0
+  fix: divide by a value other than 0
+const_arith_own_error.stv:8:1: error[E0809]: `static mut M` is only allowed in the `std` and `runtime` packages
+  const_arith_own_error.stv:8:1: `static mut` here
+  fix: declare `static M: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+const_arith_own_error.stv:11:19: error[E0203]: `1usize - 2` overflows `usize`
+  const_arith_own_error.stv:11:19: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_arith_own_error.stv:12:13: error[E0203]: literal `256u8` is out of range for `u8`
+  const_arith_own_error.stv:12:13: does not fit in `u8`
+  fix: write a value from 0 to 255, or use a wider type than `u8`
+const_arith_own_error.stv:13:21: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_arith_own_error.stv:13:21: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_arith_own_error.stv:14:22: error[E0205]: shift amount 32 is not less than the bit width 32 of `u32`
+  const_arith_own_error.stv:14:22: shift by 32
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
+const_arith_own_error.stv:15:25: error[E0203]: `1u32 / 0` divides by zero
+  const_arith_own_error.stv:15:25: the divisor is 0
+  fix: divide by a value other than 0
+const_arith_own_error.stv:17:28: error[E0201]: mismatched types: expected `u32`, found `u8`
+  const_arith_own_error.stv:17:28: this is `u8`
+  fix: convert explicitly: `1u8 as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit const_arith_own_error.stv:17:28 (3 bytes): "1u8 as u32"
 === conformance/types/const_chain_types.stv
-const_chain_types.stv:5:21: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:5:21: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:6:22: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:6:22: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:7:19: error[E0203]: literal `16 * 16` is out of range for `u8`
-  const_chain_types.stv:7:19: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:8:19: error[E0203]: literal `18446744073709551615 + 1` is out of range for `u64`
-  const_chain_types.stv:8:19: does not fit in `u64`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `u64`
-const_chain_types.stv:9:19: error[E0203]: literal `9223372036854775807 + 1` is out of range for `i64`
-  const_chain_types.stv:9:19: does not fit in `i64`
-  fix: write a value from -9223372036854775808 to 9223372036854775807, or use a wider type than `i64`
-const_chain_types.stv:10:22: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:10:22: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:11:30: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:11:30: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:12:20: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:12:20: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:13:33: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_chain_types.stv:13:33: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
-const_chain_types.stv:14:18: error[E0203]: literal `-128i8 % -1i8` is out of range for `i8`
-  const_chain_types.stv:14:18: does not fit in `i8`
-  fix: write a value from -128 to 127, or use a wider type than `i8`
-const_chain_types.stv:15:20: error[E0203]: literal `(-9223372036854775807i64 - 1i64) % -1i64` is out of range for `i64`
-  const_chain_types.stv:15:20: does not fit in `i64`
-  fix: write a value from -9223372036854775808 to 9223372036854775807, or use a wider type than `i64`
-const_chain_types.stv:16:27: error[E0203]: literal `(-2147483648) % (-1)` is out of range for `i32`
-  const_chain_types.stv:16:27: does not fit in `i32`
-  fix: write a value from -2147483648 to 2147483647, or use a wider type than `i32`
-const_chain_types.stv:17:20: error[E0203]: literal `-32768i16 / -1i16` is out of range for `i16`
-  const_chain_types.stv:17:20: does not fit in `i16`
-  fix: write a value from -32768 to 32767, or use a wider type than `i16`
-const_chain_types.stv:18:23: error[E0203]: literal `-(-128)` is out of range for `i8`
-  const_chain_types.stv:18:23: does not fit in `i8`
-  fix: write a value from -128 to 127, or use a wider type than `i8`
+const_chain_types.stv:5:21: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:5:21: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:6:22: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:6:22: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:7:19: error[E0203]: `16 * 16` overflows `u8`
+  const_chain_types.stv:7:19: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:8:19: error[E0203]: `18446744073709551615 + 1` overflows `u64`
+  const_chain_types.stv:8:19: the result does not fit in `u64`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:9:19: error[E0203]: `9223372036854775807 + 1` overflows `i64`
+  const_chain_types.stv:9:19: the result does not fit in `i64`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:10:22: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:10:22: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:11:30: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:11:30: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:12:20: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:12:20: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:13:33: error[E0203]: `200 + 100` overflows `u8`
+  const_chain_types.stv:13:33: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:14:18: error[E0203]: `-128i8 % -1i8` overflows `i8`
+  const_chain_types.stv:14:18: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:15:20: error[E0203]: `(-9223372036854775807i64 - 1i64) % -1i64` overflows `i64`
+  const_chain_types.stv:15:20: the result does not fit in `i64`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:16:27: error[E0203]: `(-2147483648) % (-1)` overflows `i32`
+  const_chain_types.stv:16:27: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:17:20: error[E0203]: `-32768i16 / -1i16` overflows `i16`
+  const_chain_types.stv:17:20: the result does not fit in `i16`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+const_chain_types.stv:18:23: error[E0203]: `-(-128)` overflows `i8`
+  const_chain_types.stv:18:23: the result does not fit in `i8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 const_chain_types.stv:19:28: error[E0205]: shift amount 8 is not less than the bit width 8 of `u8`
   const_chain_types.stv:19:28: shift by 8
   fix: shift by less than 8, or use `<<%` / `>>%` to mask the amount of a shift
 const_chain_types.stv:21:30: error[E0203]: index `0` into the empty array `[u8; 0]`
   const_chain_types.stv:21:30: the const array has no elements
   fix: an array of length 0 has no element to read: index a longer array, or remove the index
-const_chain_types.stv:24:24: error[E0203]: literal `-2147483648i32 % -1i32` is out of range for `i32`
-  const_chain_types.stv:24:24: does not fit in `i32`
-  fix: write a value from -2147483648 to 2147483647, or use a wider type than `i32`
+const_chain_types.stv:24:24: error[E0203]: `-2147483648i32 % -1i32` overflows `i32`
+  const_chain_types.stv:24:24: the result does not fit in `i32`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 === conformance/types/const_cycle_type.stv
 const_cycle_type.stv:6:7: error[E0904]: const `A` depends on itself
   const_cycle_type.stv:6:7: `A` starts the cycle
@@ -722,9 +935,9 @@ const_expr_forms.stv:25:20: error[E0203]: index `5` is out of range for `[u8; 3]
 const_expr_forms.stv:26:26: error[E0205]: shift amount -1 is negative
   const_expr_forms.stv:26:26: shift by -1
   fix: shift `i32` by 0 to 31, or use `<<%` / `>>%` to mask the amount of a shift
-const_expr_forms.stv:27:20: error[E0203]: literal `200 + 100` is out of range for `u8`
-  const_expr_forms.stv:27:20: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
+const_expr_forms.stv:27:20: error[E0203]: `200 + 100` overflows `u8`
+  const_expr_forms.stv:27:20: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 const_expr_forms.stv:28:31: error[E0904]: compile-time data of type `[u8; 100000000]` takes 100000000 bytes, more than 67,108,864
   const_expr_forms.stv:28:31: too large for a const-expr
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
@@ -1134,9 +1347,9 @@ consts.stv:20:7: error[E0904]: const `A` depends on itself
   consts.stv:20:7: `A` starts the cycle
   consts.stv:21:7: next const of the cycle
   fix: break the cycle: define one of these consts without using the others
-consts.stv:22:18: error[E0203]: literal `255 + 1` is out of range for `u8`
-  consts.stv:22:18: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
+consts.stv:22:18: error[E0203]: `255 + 1` overflows `u8`
+  consts.stv:22:18: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 === conformance/types/contract_mut_result_wide.stv
 contract_mut_result_wide.stv:4109:41: error[E0211]: `ensures` cannot read `x`: `result` holds a `&mut` borrowed from it
   contract_mut_result_wide.stv:4109:41: read while `result` borrows it mutably
@@ -1916,12 +2129,12 @@ field_error_held.stv:2:19: error[E0101]: cannot find `Nope` in this scope
 field_error_held.stv:3:21: error[E0101]: cannot find `Nope` in this scope
   field_error_held.stv:3:21: not found
   fix: declare `Nope`, import the module that defines it, or correct the spelling
-field_error_held.stv:4:23: error[E0203]: literal `1 / 0` is out of range for `usize`
-  field_error_held.stv:4:23: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
-field_error_held.stv:6:18: error[E0203]: literal `1 / 0` is out of range for `usize`
-  field_error_held.stv:6:18: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+field_error_held.stv:4:23: error[E0203]: `1 / 0` divides by zero
+  field_error_held.stv:4:23: the divisor is 0
+  fix: divide by a value other than 0
+field_error_held.stv:6:18: error[E0203]: `1 / 0` divides by zero
+  field_error_held.stv:6:18: the divisor is 0
+  fix: divide by a value other than 0
 field_error_held.stv:7:25: error[E0904]: const-expr traps `Bounds`
   field_error_held.stv:7:25: in the value of this
   field_error_held.stv:16:13: traps `Bounds` here
@@ -3527,18 +3740,18 @@ neg_const_run_frames.stv:1104:19: error[E0904]: calls in a const-expr nest more 
   neg_const_run_frames.stv:1025:34: running this when it stopped
   fix: write the deep part as a loop, or compute the value at run time
 === conformance/types/neg_const_run_length.stv
-neg_const_run_length.stv:2:20: error[E0203]: literal `1 / 0` is out of range for `usize`
-  neg_const_run_length.stv:2:20: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
-neg_const_run_length.stv:11:17: error[E0203]: literal `1 / 0` is out of range for `usize`
-  neg_const_run_length.stv:11:17: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
-neg_const_run_length.stv:11:30: error[E0203]: literal `1 / 0` is out of range for `usize`
-  neg_const_run_length.stv:11:30: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
-neg_const_run_length.stv:13:26: error[E0203]: literal `1 / 0` is out of range for `usize`
-  neg_const_run_length.stv:13:26: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+neg_const_run_length.stv:2:20: error[E0203]: `1 / 0` divides by zero
+  neg_const_run_length.stv:2:20: the divisor is 0
+  fix: divide by a value other than 0
+neg_const_run_length.stv:11:17: error[E0203]: `1 / 0` divides by zero
+  neg_const_run_length.stv:11:17: the divisor is 0
+  fix: divide by a value other than 0
+neg_const_run_length.stv:11:30: error[E0203]: `1 / 0` divides by zero
+  neg_const_run_length.stv:11:30: the divisor is 0
+  fix: divide by a value other than 0
+neg_const_run_length.stv:13:26: error[E0203]: `1 / 0` divides by zero
+  neg_const_run_length.stv:13:26: the divisor is 0
+  fix: divide by a value other than 0
 neg_const_run_length.stv:15:17: error[E0904]: const-expr traps `Overflow`
   neg_const_run_length.stv:15:17: in the value of this
   neg_const_run_length.stv:6:12: traps `Overflow` here
@@ -6008,9 +6221,9 @@ neg_e0904_sizeof_arg.stv:62:49: error[E0904]: const-expr calls `f`, which holds 
   neg_e0904_sizeof_arg.stv:62:49: `f` cannot run in a const-expr
   neg_e0904_sizeof_arg.stv:8:12: a `static`
   fix: keep what a const-expr runs to `let`, assignment, `if`, `while`, `loop`, `for` over an integer range, and calls, on integers, `bool`, `char`, and arrays of these, or compute the value at run time
-neg_e0904_sizeof_arg.stv:66:55: error[E0203]: literal `255u8 + 1u8` is out of range for `u8`
-  neg_e0904_sizeof_arg.stv:66:55: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
+neg_e0904_sizeof_arg.stv:66:55: error[E0203]: `255u8 + 1u8` overflows `u8`
+  neg_e0904_sizeof_arg.stv:66:55: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 neg_e0904_sizeof_arg.stv:70:28: error[E0904]: `size_of::<([T; K], [u8; K + 1], G<{K}>)>()` depends on a type parameter: it has no value where the const-expr is checked
   neg_e0904_sizeof_arg.stv:70:28: known per instance only
   fix: use a concrete type, or pass the length as a const generic parameter (`<const N: usize>`) and use `N`
@@ -6997,12 +7210,12 @@ neg_size_of_after_reported_error.stv:56:13: error[E0911]: `ErrThenUnsized` has n
   neg_size_of_after_reported_error.stv:56:13: no size or alignment for this type
   fix: ask for the size of a sized type nested at most 1000 levels deep
 === conformance/types/neg_size_of_const_chain.stv
-neg_size_of_const_chain.stv:7:34: error[E0203]: literal `E1 - 2` is out of range for `usize`
-  neg_size_of_const_chain.stv:7:34: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
-neg_size_of_const_chain.stv:12:36: error[E0203]: literal `F1 + 100` is out of range for `u8`
-  neg_size_of_const_chain.stv:12:36: does not fit in `u8`
-  fix: write a value from 0 to 255, or use a wider type than `u8`
+neg_size_of_const_chain.stv:7:34: error[E0203]: `E1 - 2` overflows `usize`
+  neg_size_of_const_chain.stv:7:34: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
+neg_size_of_const_chain.stv:12:36: error[E0203]: `F1 + 100` overflows `u8`
+  neg_size_of_const_chain.stv:12:36: the result does not fit in `u8`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 === conformance/types/neg_slice_align_and_const_arg_literals.stv
 neg_slice_align_and_const_arg_literals.stv:15:19: error[E0203]: literal `16abc` is malformed
   neg_slice_align_and_const_arg_literals.stv:15:19: bad digits, suffix, or escape
@@ -7108,9 +7321,9 @@ neg_type_alias_ctors.stv:83:9: error[E0901]: `NoEq` does not implement `NeedEq`
 neg_type_const_expr_failed_const.stv:9:27: error[E0208]: no method or field `5` on type `(usize, usize)`
   neg_type_const_expr_failed_const.stv:9:27: `(usize, usize)` has no `5`
   fix: correct the spelling, or convert the value to a type that has `5` (`stave explain E0208`)
-neg_type_const_expr_failed_const.stv:10:30: error[E0203]: literal `0 - 1` is out of range for `usize`
-  neg_type_const_expr_failed_const.stv:10:30: does not fit in `usize`
-  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+neg_type_const_expr_failed_const.stv:10:30: error[E0203]: `0 - 1` overflows `usize`
+  neg_type_const_expr_failed_const.stv:10:30: the result does not fit in `usize`
+  fix: use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`
 === conformance/types/neg_type_const_expr_first_error.stv
 neg_type_const_expr_first_error.stv:13:30: error[E0208]: no method or field `a` on type `usize`
   neg_type_const_expr_first_error.stv:13:30: `usize` has no `a`

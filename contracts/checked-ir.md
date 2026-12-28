@@ -340,12 +340,17 @@ step stops before the next.
 4. **Checks.** At level `lowered`: the removal of proven checks, as after lowering ("Bounds
    checks"); it computes the summaries. A contract check that fails whenever reached, and a call
    that fails a `requires` whenever reached, are reported as in step 3 where a build reports them
-   as errors (E0215, E0217, E0218: not in an instance of a generic fn).
+   as errors (E0215, E0217, E0218: not in an instance of a generic fn). A bounds check that fails
+   whenever reached is none here: E0226 is for source programs.
 5. **Audit.** At levels `lowered` and `checked`: the bounds audit of every fn, reading calls by
    the loaded `claim` rows (`checked`) or the computed ones (`lowered`); an unguarded access is
    reported as in step 3. Every element access has a `check.bounds` or a proof the audit
    accepts, or traps itself (`get` and `set` with a dynamic index; masked, gather and scatter
-   vector ops). The element accesses: every `addr.elem` but the pointer arithmetic below, a `get`
+   vector ops). The search of the removal pass for a proof has limits (64 facts per search, sums
+   of 8 constants), and past them a check stays. The audit has no such limit: it judges a body
+   it would refuse under them once more without them, by the same facts, because a sub-slice
+   test has no check to keep and a removed check must stay proved in a body of any length. The
+   element accesses: every `addr.elem` but the pointer arithmetic below, a `get`
    or `set` of an array, and every vector memory op. One through the element pointer
    `p = slice.ptr s` of a slice is an access of `s` (refused when the elements of `s` are arrays
    or slices); one through any other reference or raw pointer to an array or slice is checked
@@ -729,10 +734,11 @@ the **Slots** rule still holds.
   `ir` dump) is its result. Each removed check has a witness, the proof
   as inequalities that each name their place in the IR and that, times their multipliers, add
   up to the goal (stave-ir `witness`; mostly chains, every multiplier 1); an
-  independent checker validates every witness, and every refutation of a contract check, before
-  the check is deleted or the error reported, and a witness it refuses is a compiler bug (exit
-  3). The checker refuses on its own a body with a branch to `b0` from any block (the IR verifier
-  refuses it too), and a callee with a branch to `b0` from a block `b0` reaches asserts none of
+  independent checker validates every witness, and every refutation of a contract check or a
+  bounds check (E0226), before the check is deleted or the error reported, and a witness it
+  refuses is a compiler bug (exit 3). That a refuted bounds check is reached is not checked: a
+  mistake there gives an error, never a wrong program. The checker refuses on its own a body with a
+  branch to `b0` from any block (the IR verifier refuses it too), and a callee with a branch to `b0` from a block `b0` reaches asserts none of
   its params (a block nothing reaches never runs): its facts read the params of `b0` as the fn's
   arguments everywhere in the body and take `b0` to dominate every block. Release passes remove
   no check an execution would reach (opt-passes.md "Order and invariants of level `opt`"); the IR
@@ -866,6 +872,9 @@ reference (`Ref` / `RefMut`); `copy` captures are reserved (no syntax yet, LANG.
   `test fn`s, plus the runtime entry points the compiler's own startup, trap, and signal code calls
   (contracts/intrinsics.md "Paths fixed by the compiler": `runtime.start.entry`,
   `runtime.panic.trap`, `runtime.panic.trap_msg`, `runtime.panic.on_signal`).
+- **`stave build --all-fns`**: in release, and for a `kind = "lib"` package in both modes, the
+  roots are the debug set plus the roots that build has without the flag. No unreachable fn is
+  removed afterwards.
 - **`dispatch fn`** (both modes): a reachable dispatch has a body that calls only its live arms,
   so only those are reachable through it. An arm of another arch is dropped. With K = the target
   baseline ∪ the dispatch's needs, the first remaining arm whose features are ⊆ K always matches:

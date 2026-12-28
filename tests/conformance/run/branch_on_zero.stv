@@ -1,0 +1,118 @@
+//~ STDOUT branch_on_zero.stdout
+//~ EXIT 0
+import std.env;
+import std.io;
+
+struct Row {
+    n: u64,
+    on: bool,
+}
+
+static ROTATE: [u8; 20] = [0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 0, 0];
+static CLEARS: [u8; 16] = [0, 16, 2, 255, 4, 5, 128, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+fn signs(x: i32, y: i64) -> u32 {
+    let mut r: u32 = 0;
+    if x == 0 { r = r | 1; }
+    if x < 0 { r = r | 2; }
+    if x > 0 { r = r | 4; }
+    if x <= 0 { r = r | 8; }
+    if x >= 1 { r = r | 16; }
+    if x < 1 { r = r | 32; }
+    if y != 0 { r = r | 64; }
+    if y <= 0 { r = r | 128; }
+    if y < 1 { r = r | 256; }
+    return r;
+}
+
+fn naturals(a: u8, b: u16, c: u32, d: u64) -> u32 {
+    let mut r: u32 = 0;
+    if a +% 1 == 0 { r = r | 1; }
+    if a +% 1 > 0 { r = r | 2; }
+    if b +% 1 >= 1 { r = r | 4; }
+    if b +% 1 < 1 { r = r | 8; }
+    if c +% 1 <= 0 { r = r | 16; }
+    if 1 <= c +% 1 { r = r | 32; }
+    if 0 < d { r = r | 64; }
+    if 1 > d { r = r | 128; }
+    if d != 0 && a > 3 { r = r | 256; }
+    if d == 0 || c == 0 { r = r | 512; }
+    if (d & 6) == 0 { r = r | 1024; }
+    return r;
+}
+
+fn flags(rows: &mut [Row], marks: &[bool], at: usize) -> u64 {
+    let mut sum: u64 = 0;
+    for i in 0..rows.len() {
+        if rows[i].on { sum = sum + rows[i].n; }
+        if !marks[(i + at) % marks.len()] { sum = sum + 100; }
+        let was = rows[i].on;
+        rows[i].on = !was;
+        if was { sum = sum + 10000; }
+    }
+    return sum;
+}
+
+fn pairs(dst: &mut [u8], src: &[u8], i: usize) {
+    u8x2.load(src, i).store(dst, 0);
+    u8x4.load(src, i + 1).store(dst, 2);
+    u8x8.load(src, i).store(dst, 6);
+    let a = u8x2.load(src, i + 3);
+    let b = u8x4.load(src, i + 5);
+    a.store(dst, 14);
+    b.store(dst, 16);
+    (a +% a).store(dst, 20);
+    b.store(dst, 22);
+}
+
+fn overlap(buf: &mut [u8]) {
+    for i in 0usize..4 {
+        let v = u8x4.load(&*buf, i);
+        v.store(buf, i + 2);
+    }
+}
+
+fn looked_up(v: u8x16) -> (u8x16, u8x16) {
+    return (v.lookup(u8x16.load(&ROTATE[2..18], 0)), v.lookup(u8x16.load(&CLEARS, 0)));
+}
+
+fn show(tag: &str, b: &[u8]) {
+    io.print(f"{tag}:");
+    for i in 0..b.len() {
+        let x = b[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+}
+
+fn main() -> i32 {
+    let k = env.count() - 1;
+    for (x, y) in [(0i32, 0i64), (1, -1), (-1, 1), (-2147483648, 4294967296), (2147483647, -4294967296)] {
+        let r = signs(x +% (k as% i32), y +% (k as% i64));
+        io.print(f"signs {x} {y}: {r}\n");
+    }
+    for (a, b, c, d) in [(255u8, 65535u16, 4294967295u32, 0u64), (0, 0, 0, 1), (4, 7, 9, 4294967296), (254, 65534, 1, 6)] {
+        let r = naturals(a +% (k as% u8), b +% (k as% u16), c +% (k as% u32), d +% (k as u64));
+        io.print(f"naturals {a} {b} {c} {d}: {r}\n");
+    }
+    let mut rows = [Row.{ n: 1, on: k == 0 }, Row.{ n: 2, on: false }, Row.{ n: 4, on: true }, Row.{ n: 8, on: true }];
+    let marks = [true, false, true];
+    for at in 0usize..3 {
+        let s = flags(&mut rows, &marks, at);
+        io.print(f"flags {at}: {s}\n");
+    }
+    let mut src = [0u8; 24];
+    for i in 0..src.len() { src[i] = (i * 11 + 3 + k) as% u8; }
+    let mut dst = [0u8; 28];
+    pairs(&mut dst, &src, 5 + k);
+    show("pairs", &dst);
+    overlap(&mut src);
+    show("overlap", &src);
+    let (r, z) = looked_up(u8x16.load(&src, 4));
+    let mut o = [0u8; 16];
+    r.store(&mut o, 0);
+    show("rotate", &o);
+    z.store(&mut o, 0);
+    show("clears", &o);
+    return 0;
+}

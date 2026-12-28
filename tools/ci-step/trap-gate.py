@@ -102,6 +102,7 @@ class Rows:
         self.calls = []
         self.at_call = collections.defaultdict(list)
         self.fns = {}
+        self.proved = set()
         self.skipped = collections.defaultdict(set)
         self.checks = None
         for line in text.splitlines():
@@ -110,7 +111,9 @@ class Rows:
                 self.checks = r["checks"]
                 continue
             place = (r["file"], r["line"], r["col"])
-            if r.get("fn_row"):
+            if r.get("proved_row"):
+                self.proved.add((r["kind"],) + place)
+            elif r.get("fn_row"):
                 if r["can_trap"] is None:
                     self.skipped[r["not_looked_at"]].add(place + (r["fn"],))
                 else:
@@ -193,6 +196,8 @@ def judge_run(rows, code, said):
             return "below a cycle", "", None
         return "missed", "%s is on no cycle and below none" % fn, None
     if not own and not calls:
+        if (kind,) + place in rows.proved:
+            return "missed", "the report has a proof that this place never traps", None
         for r in rows.calls:
             if r["place"] != "may-differ" or kind not in r["at_call"] or place not in code.stored:
                 continue
@@ -251,7 +256,11 @@ def judge_stubs(rows, code, text, stats):
         stats["stubs outside std and runtime"] += not outside(site[0])
         if key in rows.own:
             rows.own[key][0]["stub"] = True
-        elif key not in rows.at_call:
+        elif key in rows.at_call:
+            continue
+        elif key in rows.proved:
+            stats["stubs of proved arithmetic"] += 1
+        else:
             bad.add((kind,) + site)
     seen = set()
     for key, rs in rows.own.items():

@@ -73,6 +73,8 @@ impl Copy for PMove {}
 enum Test {
     Reg(asm.Reg),
     Flags(asm.Cond),
+    Zero(asm.Reg),
+    NonZero(asm.Reg),
 }
 
 impl Copy for Test {}
@@ -1703,6 +1705,8 @@ fn branch_if(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
     return match t {
         Test.Reg(r) => cg.ck(g.a.cbnz(cg.W, r, l)),
         Test.Flags(c) => cg.ck(g.a.b_cond(c, l)),
+        Test.Zero(r) => cg.ck(g.a.cbz(cg.X, r, l)),
+        Test.NonZero(r) => cg.ck(g.a.cbnz(cg.X, r, l)),
     };
 }
 
@@ -1710,6 +1714,8 @@ fn branch_unless(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
     return match t {
         Test.Reg(r) => cg.ck(g.a.cbz(cg.W, r, l)),
         Test.Flags(c) => cg.ck(g.a.b_cond(c.negate(), l)),
+        Test.Zero(r) => cg.ck(g.a.cbnz(cg.X, r, l)),
+        Test.NonZero(r) => cg.ck(g.a.cbz(cg.X, r, l)),
     };
 }
 
@@ -1824,8 +1830,16 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
     let mut cur_cond = asm.Cond.Ne;
     if fused != cg.NONE {
         g.flush_live_out()?;
-        cur_cond = isel.compare_flags(g, fused)?;
-        has_flags = true;
+        match isel.zero_branch(g, fused) {
+            Option.Some((o, on_zero)) => {
+                let r = g.use_g(o)?;
+                cond_test = if on_zero then Test.Zero(r) else Test.NonZero(r);
+            }
+            Option.None => {
+                cur_cond = isel.compare_flags(g, fused)?;
+                has_flags = true;
+            }
+        }
     } else if g.rel && !g.an.uses.is_empty() && cond.kind == model.O_VALUE {
         g.flush_live_out()?;
         match isel.try_flag_expr(g, blk, cond, ih, true, true)? {
@@ -1889,6 +1903,16 @@ fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, con
                         }
                         Test.Flags(c) => {
                             cur_cond = c;
+                            has_flags = true;
+                        }
+                        Test.Zero(r) => {
+                            cg.ck(g.a.cmp_imm(cg.X, r, 0))?;
+                            cur_cond = asm.Cond.Eq;
+                            has_flags = true;
+                        }
+                        Test.NonZero(r) => {
+                            cg.ck(g.a.cmp_imm(cg.X, r, 0))?;
+                            cur_cond = asm.Cond.Ne;
                             has_flags = true;
                         }
                     }

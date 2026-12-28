@@ -543,6 +543,12 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_LOSSY {
             lossy(d, &mut buf, sg, ds, nm, &sc, ty, x);
+        } else if code == consteval.EV_RANGE && x != NONE {
+            d.begin(eval_code(code), if x == consteval.OP_DIV_ZERO then "div-zero" else "overflow");
+            d.arg("literal", src);
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
         } else if code == consteval.EV_RANGE || code == consteval.EV_INDEX {
             d.begin(eval_code(code), if code == consteval.EV_RANGE then "" else if x == 0 then "index-empty" else "index");
             d.arg("literal", src);

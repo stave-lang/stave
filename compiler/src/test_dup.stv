@@ -41,7 +41,7 @@ const GOLDEN_MAIN: &str = "// The `stave dup` golden.\n\nimport geo;\nimport uti
 
 const GOLDEN_UTIL: &str = "// Helpers that other modules copy.\n\npub const NONE: u32 = 0xFFFF_FFFF;\npub const LIMIT: u32 = 1000;\n\n// The original of `main.checksum`: other names, the same code.\npub fn sum_mix(values: &[u32]) -> u32 {\n    let mut acc: u32 = 0;\n    for k in 0..values.len() {\n        acc = acc *% 31u32 +% values[k];\n    }\n    return acc;\n}\n\n// Another literal: not the same code.\npub fn sum_mix7(values: &[u32]) -> u32 {\n    let mut acc: u32 = 0;\n    for k in 0..values.len() {\n        acc = acc *% 7u32 +% values[k];\n    }\n    return acc;\n}\n\nfn helper_a(x: u32) -> u32 {\n    return x *% 3u32 +% 1u32;\n}\n\nfn helper_b(x: u32) -> u32 {\n    return x *% 5u32 +% 1u32;\n}\n\n// The same code but for the callee, whose code differs: not the same code.\npub fn scaled_a(x: u32) -> u32 {\n    let y = helper_a(x);\n    return y *% y +% helper_a(y);\n}\n\npub fn scaled_b(x: u32) -> u32 {\n    let y = helper_b(x);\n    return y *% y +% helper_b(y);\n}\n\nfn dbl_a(x: u32) -> u32 {\n    return x *% 2u32 +% x / 3u32;\n}\n\nfn dbl_b(x: u32) -> u32 {\n    return x *% 2u32 +% x / 3u32;\n}\n\n// Callees with the same code (`dbl_a`, `dbl_b`): the same code.\npub fn twice_a(x: u32) -> u32 {\n    let y = dbl_a(x);\n    return y *% y +% dbl_a(y);\n}\n\npub fn twice_b(x: u32) -> u32 {\n    let y = dbl_b(x);\n    return y *% y +% dbl_b(y);\n}\n\n// Independent statements in another order: not the same code.\npub fn order_a(p: &mut [u32; 2]) {\n    p[0] = 7u32;\n    p[1] = 9u32;\n    p[0] = p[0] +% p[1];\n}\n\npub fn order_b(p: &mut [u32; 2]) {\n    p[1] = 9u32;\n    p[0] = 7u32;\n    p[0] = p[0] +% p[1];\n}\n\npub fn first_or<T: Copy>(xs: &[T], d: T) -> T {\n    if xs.len() == 0 {\n        return d;\n    }\n    return xs[xs.len() - 1];\n}\n\n// The layout queries agree at `u32` and differ at `[u8; 3]`: not the same source fn.\npub fn size_plus<T>() -> usize {\n    return size_of::<T>() * 3 + size_of::<T>() / 2 + 1;\n}\n\npub fn align_plus<T>() -> usize {\n    return align_of::<T>() * 3 + align_of::<T>() / 2 + 1;\n}\n\nextern \"C\" fn ex_a(x: i32) -> i32 {\n    return x *% 3i32 +% x / 5i32 +% 11i32;\n}\n\nextern \"C\" fn ex_b(x: i32) -> i32 {\n    return x *% 3i32 +% x / 5i32 +% 11i32;\n}\n\ntest fn t_a() {\n    let v: [u32; 3] = [1u32, 2u32, 3u32];\n    let s = sum_mix(&v);\n    let t = sum_mix7(&v);\n}\n\ntest fn t_b() {\n    let v: [u32; 3] = [1u32, 2u32, 3u32];\n    let s = sum_mix(&v);\n    let t = sum_mix7(&v);\n}\n";
 
-const GOLDEN_HUMAN: &str = "class 1: up to Self, size 17, 2 fns, saves 17\n  src/geo.stv:39: geo.Feet.grow (pub)\n  src/geo.stv:19: geo.Meters.grow (pub)\nclass 2: exact, size 13, 2 fns, saves 13\n  src/main.stv:10: main.checksum\n  src/util.stv:7: util.sum_mix (pub)\nclass 3: exact, size 11, 2 fns, saves 11\n  src/main.stv:18: main.last_or<u32> (pub)\n  src/util.stv:75: util.first_or<u32> (pub)\nclass 4: up to Self, size 10, 2 fns, saves 10\n  src/geo.stv:66: geo.Feet.score (trait-impl)\n  src/geo.stv:59: geo.Meters.score (trait-impl)\nclass 5: exact, size 8, 2 fns, saves 8\n  src/main.stv:26: main.apply_a\n  src/main.stv:31: main.apply_b\nclass 6: exact, size 8, 2 fns, saves 8\n  src/main.stv:42: main.fact_a\n  src/main.stv:46: main.fact_b\nclass 7: exact, size 5, 2 fns, saves 5\n  src/util.stv:91: util.ex_a (export)\n  src/util.stv:95: util.ex_b (export)\nclass 8: exact, size 5, 2 fns, saves 5\n  src/util.stv:52: util.twice_a (pub)\n  src/util.stv:57: util.twice_b (pub)\nconst NONE: u32 = 4294967295: 3 modules\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\n  src/util.stv:3: util.NONE\nconst LIMIT: u32 = 1000: 2 modules\n  src/main.stv:7: main.LIMIT\n  src/util.stv:4: util.LIMIT\nalias of util.NONE: 2\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\ndup: 8 classes (6 exact, 2 up to Self) over 28 fns of size >= 5; 2 const groups, 2 aliases\n";
+const GOLDEN_HUMAN: &str = "class 1: up to Self, size 17, 2 fns, saves 17\n  src/geo.stv:39: geo.Feet.grow (pub)\n  src/geo.stv:19: geo.Meters.grow (pub)\nclass 2: exact, size 13, 2 fns, saves 13\n  src/main.stv:10: main.checksum\n  src/util.stv:7: util.sum_mix (pub)\nclass 3: exact, size 11, 2 fns, saves 11\n  src/main.stv:18: main.last_or<u32> (pub)\n  src/util.stv:75: util.first_or<u32> (pub)\nclass 4: up to Self, size 10, 2 fns, saves 10\n  src/geo.stv:66: geo.Feet.score (trait-impl)\n  src/geo.stv:59: geo.Meters.score (trait-impl)\nclass 5: exact, size 8, 2 fns, saves 8\n  src/main.stv:26: main.apply_a\n  src/main.stv:31: main.apply_b\nclass 6: exact, size 8, 2 fns, saves 8\n  src/main.stv:42: main.fact_a\n  src/main.stv:46: main.fact_b\nclass 7: exact, size 5, 2 fns, saves 5\n  src/util.stv:91: util.ex_a (export)\n  src/util.stv:95: util.ex_b (export)\nclass 8: exact, size 5, 2 fns, saves 5\n  src/util.stv:52: util.twice_a (pub)\n  src/util.stv:57: util.twice_b (pub)\nconst NONE: u32 = 4294967295: 3 modules\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\n  src/util.stv:3: util.NONE\nconst LIMIT: u32 = 1000: 2 modules\n  src/main.stv:7: main.LIMIT\n  src/util.stv:4: util.LIMIT\nalias of util.NONE: 2\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\ndup: 8 classes (6 exact, 2 up to Self, 0 forwards) over 28 fns of size >= 5; 2 const groups, 2 aliases\n";
 
 const GOLDEN_BASELINE: &str = "# stave dup baseline: one class per line, `<form> <fn path>...` (contracts/cli.md `dup-gate`)\nexact main.apply_a main.apply_b\nexact main.checksum util.sum_mix\nexact main.fact_a main.fact_b\nexact main.last_or util.first_or\nexact util.ex_a util.ex_b\nexact util.twice_a util.twice_b\nself geo.Feet.grow geo.Meters.grow\nself geo.Feet.score geo.Meters.score\n";
 
@@ -130,7 +130,7 @@ test fn golden_report_json_and_baseline_parity() {
     debug.assert(v_new.new.row(0).eq(mem.str_bytes(want_new)), "planted duplicate message matches Stage0");
 
     // Removing a duplicate class passes with stale = 1 (ratchet).
-    let r_min1 = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.Options.{ all: false, min_size: 1 });
+    let r_min1 = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.Options.{ all: false, min_size: 1, near: false });
     let min1_human = dup_out.render_human(&r_min1);
     debug.assert(test_ir_build.contains_str(min1_human.as_slice(), "geo.Meters.get"), "min_size 1 includes getters");
     debug.assert(!test_ir_build.contains_str(min1_human.as_slice(), "util.t_a"), "test fns excluded");
@@ -165,7 +165,7 @@ test fn deep_fn_types_over_self_end_to_end() {
     add_file(&mut k, app, "main", "src/main.stv", "/app/src/main.stv", src.as_str());
     let r = run_dup_kit(k, dup.default_options());
     let human = dup_out.render_human(&r);
-    let want = "class 1: up to Self, size 10, 2 fns, saves 10\n  src/main.stv:93: main.Za.hold (pub)\n  src/main.stv:100: main.Zb.hold (pub)\ndup: 1 classes (0 exact, 1 up to Self) over ";
+    let want = "class 1: up to Self, size 10, 2 fns, saves 10\n  src/main.stv:93: main.Za.hold (pub)\n  src/main.stv:100: main.Zb.hold (pub)\ndup: 1 classes (0 exact, 1 up to Self, 0 forwards) over ";
     debug.assert(test_ir_build.contains_str(human.as_slice(), want), "the methods over the two deep DAGs are one class up to Self");
 }
 
@@ -190,7 +190,7 @@ test fn all_flag_const_values_and_cli_parsing() {
     add_standin_lib(&mut k2, app2, rt_dup);
     add_file(&mut k2, app2, "b", "src/b.stv", "/app/src/b.stv", app_b);
     add_file(&mut k2, app2, "main", "src/main.stv", "/app/src/main.stv", app_a);
-    let r_all = run_dup_kit(k2, dup.Options.{ all: true, min_size: 5 });
+    let r_all = run_dup_kit(k2, dup.Options.{ all: true, min_size: 5, near: false });
     let h_all = dup_out.render_human(&r_all);
     debug.assert(test_ir_build.contains_str(h_all.as_slice(), "runtime/empty.stv:2: runtime.empty.rt_a (pub)"), "builtin dup shown with --all and <pkg>/<rel> path");
 
@@ -251,4 +251,65 @@ test fn recursion_errors_stop_dup() {
     let partial = "struct Box<T> { x: T }\nfn f(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f(n - 1);\n}\nfn main() { let b = Box.{ x: 1u32 }; let _ = f(b.x); }\n";
     let r4 = test_build_cmd.run_report(partial, build_cmd.REPORT_DUP, false);
     debug.assert(r4.code == fmt_cmd.EXIT_USER && r4.dup.is_none() && test_kit.has(r4.err.as_slice(), "error[E1402]"), "a cycle beside an inferred struct literal exits 1 and skips dup report");
+}
+
+fn near_kit(swap: bool) -> dup.Report {
+    let one = "pub fn hash31(xs: &[u32]) -> u32 {\n    let mut h: u32 = 7;\n    for i in 0..xs.len() {\n        h = h *% 31u32 +% xs[i];\n    }\n    return h;\n}\n";
+    let two = "fn hash33(ys: &[u32]) -> u32 {\n    let mut a: u32 = 7;\n    for k in 0..ys.len() {\n        a = a *% 33u32 +% ys[k];\n    }\n    return a;\n}\nfn main() {}\n";
+    let mut k = test_kit.kit();
+    let app = k.package("near", false, true, false);
+    add_standin_lib(&mut k, app, "");
+    if swap {
+        add_file(&mut k, app, "main", "src/main.stv", "/app/src/main.stv", two);
+        add_file(&mut k, app, "aa", "src/aa.stv", "/app/src/aa.stv", one);
+    } else {
+        add_file(&mut k, app, "aa", "src/aa.stv", "/app/src/aa.stv", one);
+        add_file(&mut k, app, "main", "src/main.stv", "/app/src/main.stv", two);
+    }
+    return run_dup_kit(k, dup.Options.{ all: false, min_size: dup.NEAR_MIN_SIZE, near: true });
+}
+
+test fn near_copies_in_any_file_order() {
+    let a = near_kit(false);
+    let b = near_kit(true);
+    let human = dup_out.render_near_human(&a);
+    let want = "near class 1: size 13, 2 fns, 1 hole, saves 13\n  src/aa.stv:1: aa.hash31 (pub)\n  src/main.stv:1: main.hash33\n  hole 1: constant u32 -> parameter: 31 | 33\ndup: 1 near classes over ";
+    debug.assert(test_ir_build.contains_str(human.as_slice(), want), "one near class with one hole");
+    debug.assert(human.as_slice().eq(dup_out.render_near_human(&b).as_slice()), "the files in another order: the same text");
+    let json = dup_out.render_near_json(&a);
+    debug.assert(json.as_slice().eq(dup_out.render_near_json(&b).as_slice()), "the files in another order: the same JSON");
+    debug.assert(test_ir_build.contains_str(json.as_slice(), "],\"holes\":[{\"hole\":\"constant\",\"becomes\":\"parameter\",\"type\":\"u32\",\"values\":[\"31\",\"33\"]}]}\n"), "the hole as JSON");
+}
+
+test fn a_private_fn_that_only_passes_its_params() {
+    let main_src = "import util;\nfn mixed(xs: &[u32]) -> u32 {\n    return util.sum_mix(xs);\n}\npub fn facade(xs: &[u32]) -> u32 {\n    return util.sum_mix(xs);\n}\nfn main() {}\n";
+    let r = run_dup_kit(golden_kit("", main_src), dup.default_options());
+    let human = dup_out.render_human(&r);
+    let want = ": forwards, size 2, 2 fns, saves 2\n  src/util.stv:7: util.sum_mix (pub)\n  src/main.stv:2: main.mixed\n";
+    debug.assert(test_ir_build.contains_str(human.as_slice(), want), "the private fn with the one it calls, that one first");
+    debug.assert(!test_ir_build.contains_str(human.as_slice(), "main.facade"), "a pub fn may be a name of its own");
+    let text = dup_out.baseline_text(&r);
+    debug.assert(test_ir_build.contains_str(text.as_slice(), "\nforward main.mixed util.sum_mix\n"), "its baseline line");
+    let own = dup_out.parse_baseline(text.as_slice()).unwrap();
+    debug.assert(dup_out.check(&r, &own).new.rows() == 0, "the report passes its own baseline");
+    let old = dup_out.parse_baseline(mem.str_bytes("exact main.mixed util.sum_mix\n")).unwrap();
+    let v = dup_out.check(&r, &old);
+    let mut said = false;
+    for k in 0..v.new.rows() {
+        if v.new.row(k).eq(mem.str_bytes("src/main.stv:2: new duplicate (forward, size 2): `main.mixed` only passes its parameters to `util.sum_mix` (src/util.stv:7): call it instead")) { said = true; }
+    }
+    debug.assert(said, "a baseline line of another form does not hold it");
+}
+
+test fn near_flags() {
+    let mut a = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--near", "--json"]).as_slice(), &mut a).is_ok() && a.near && a.json && a.min_size == dup.NEAR_MIN_SIZE, "--near with its own size limit");
+    let mut b = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--min-size", "5", "--near"]).as_slice(), &mut b).is_ok() && b.min_size == 5, "--min-size wins");
+    let mut c = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--near", "--baseline", "x"]).as_slice(), &mut c).is_err(), "--near has no baseline");
+    let mut d = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--near", "--write-baseline", "x"]).as_slice(), &mut d).is_err(), "--near writes no baseline");
+    let mut e = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stave", "dup", "--near", "--near"]).as_slice(), &mut e).is_err(), "--near once");
 }

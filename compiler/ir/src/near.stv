@@ -1,0 +1,1272 @@
+import bytes;
+import features;
+import form;
+import generated.ir_text_terminals;
+import known;
+import model;
+import types;
+import umap;
+import vtypes;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const OC_TYPE: u8 = 0;
+const OC_INT: u8 = 1;
+const OC_FLOAT: u8 = 2;
+const OC_RAW: u8 = 3;
+const OC_STR: u8 = 4;
+const OC_STATIC: u8 = 5;
+const OC_FUNC: u8 = 6;
+
+pub const H_CONST: u8 = 0;
+pub const H_LEN: u8 = 1;
+pub const H_TYPE: u8 = 2;
+pub const H_FUNC: u8 = 3;
+pub const H_METHOD: u8 = 4;
+
+pub const H_SIZE: u8 = 5;
+
+const TY_USIZE: u32 = 0xffff_fffe;
+const TY_STR: u32 = 0xffff_fffd;
+
+const MAX_NAME: usize = 160;
+
+pub struct Env {
+    sites: known.SiteIds,
+}
+
+pub fn env() -> Env {
+    let kt = known.Table.new();
+    return Env.{ sites: known.site_ids(&kt) };
+}
+
+pub struct Trace {
+    pub shape: vec.Vec<u32>,
+    pub size: u32,
+    kind: vec.Vec<u8>,
+    hi: vec.Vec<u64>,
+    lo: vec.Vec<u64>,
+    ty: vec.Vec<u32>,
+}
+
+impl Trace {
+    fn empty() -> Trace {
+        return Trace.{
+            shape: vec.Vec::<u32>.new(),
+            size: 0,
+            kind: vec.Vec::<u8>.new(),
+            hi: vec.Vec::<u64>.new(),
+            lo: vec.Vec::<u64>.new(),
+            ty: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn put(&mut self, kind: u8, hi: u64, lo: u64, ty: u32) {
+        self.kind.push(kind);
+        self.hi.push(hi);
+        self.lo.push(lo);
+        self.ty.push(ty);
+    }
+
+    fn put_ty(&mut self, t: u32) {
+        if t == NONE {
+            self.shape.push(0);
+            return;
+        }
+        self.shape.push(1);
+        self.put(OC_TYPE, 0, t as u64, NONE);
+    }
+
+    fn put_wide(&mut self, x: u64) {
+        self.shape.push((x >> 32) as% u32);
+        self.shape.push(x as% u32);
+    }
+
+    pub fn hash(&self) -> u64 {
+        let s = self.shape.as_slice();
+        let mut h = umap.mix(s.len() as u64 ^ 0x9e37_79b9_7f4a_7c15);
+        for k in 0..s.len() {
+            h = umap.mix(h ^ s[k] as u64) +% 0x9e37_79b9;
+        }
+        return h;
+    }
+}
+
+struct Body {
+    own: u32,
+    vlo: usize,
+    nvals: usize,
+    clo: usize,
+    nconsts: usize,
+}
+
+impl Copy for Body {}
+
+fn val_ty(m: &model.Module, b: Body, k: usize) -> u32 {
+    if m.opnd_kind.as_slice()[k] != model.O_VALUE { return NONE; }
+    let id = m.opnd_id.as_slice()[k] as usize;
+    return if id < b.nvals then m.val_ty.as_slice()[b.vlo + id] else NONE;
+}
+
+fn pointee(m: &model.Module, t: u32) -> u32 {
+    if t == NONE { return NONE; }
+    let tag = m.types.tag_of(t);
+    return if tag == types.TK_REF || tag == types.TK_PTR then m.types.b_of(t) else NONE;
+}
+
+fn is_aggregate_op(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_GET || op == ir_text_terminals.IR_T_ENUM_DOT_TAG;
+}
+
+fn is_make_op(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE;
+}
+
+fn is_field_addr(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD;
+}
+
+fn keeps_type(op: u16) -> bool {
+    return match op {
+        ir_text_terminals.IR_T_KW_ADD | ir_text_terminals.IR_T_KW_SUB | ir_text_terminals.IR_T_KW_MUL | ir_text_terminals.IR_T_KW_DIV | ir_text_terminals.IR_T_KW_REM => true,
+        ir_text_terminals.IR_T_ADD_DOT_WRAP | ir_text_terminals.IR_T_SUB_DOT_WRAP | ir_text_terminals.IR_T_MUL_DOT_WRAP => true,
+        ir_text_terminals.IR_T_ADD_DOT_SAT | ir_text_terminals.IR_T_SUB_DOT_SAT | ir_text_terminals.IR_T_MUL_DOT_SAT => true,
+        ir_text_terminals.IR_T_KW_SHL | ir_text_terminals.IR_T_KW_SHR | ir_text_terminals.IR_T_SHL_DOT_WRAP | ir_text_terminals.IR_T_SHR_DOT_WRAP => true,
+        ir_text_terminals.IR_T_KW_ROTL | ir_text_terminals.IR_T_KW_ROTR | ir_text_terminals.IR_T_KW_AND | ir_text_terminals.IR_T_KW_OR | ir_text_terminals.IR_T_KW_XOR => true,
+        ir_text_terminals.IR_T_KW_MIN | ir_text_terminals.IR_T_KW_MAX | ir_text_terminals.IR_T_KW_MIN_NUM | ir_text_terminals.IR_T_KW_MAX_NUM | ir_text_terminals.IR_T_KW_COPYSIGN | ir_text_terminals.IR_T_KW_FMA => true,
+        _ => false,
+    };
+}
+
+fn is_fixed_const(op: u16, head: u8, j: usize) -> bool {
+    return match op {
+        ir_text_terminals.IR_T_ENUM_DOT_MAKE => j == 0,
+        ir_text_terminals.IR_T_ENUM_DOT_GET | ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD => j == 1 || j == 2,
+        ir_text_terminals.IR_T_ADDR_DOT_FIELD | ir_text_terminals.IR_T_VEC_DOT_DIV_CONST | ir_text_terminals.IR_T_VEC_DOT_EXTRACT => j == 1,
+        ir_text_terminals.IR_T_KW_GET | ir_text_terminals.IR_T_KW_SET => j == 1 && head != types.TK_ARRAY,
+        ir_text_terminals.IR_T_VEC_DOT_PERMUTE => j > 0,
+        _ => false,
+    };
+}
+
+fn field_ty(m: &model.Module, ty: u32, variant: usize, field: usize) -> u32 {
+    let tys = m.shape_ty.as_slice();
+    let r = search.lower_bound(tys, ty);
+    if r >= tys.len() || tys[r] != ty { return NONE; }
+    let vs = m.shape_vars.row(r);
+    if variant >= vs.len() { return NONE; }
+    let fs = m.var_fields.row(vs[variant] as usize);
+    return if field < fs.len() then fs[field] else NONE;
+}
+
+fn const_ty(m: &model.Module, b: Body, op: u16, ty: u32, ol: usize, j: usize) -> u32 {
+    if keeps_type(op) { return ty; }
+    if op == ir_text_terminals.IR_T_KW_SELECT { return if j > 0 then ty else NONE; }
+    if vtypes.is_compare(op) { return val_ty(m, b, ol + 1 - j); }
+    if op == ir_text_terminals.IR_T_KW_STORE { return if j == 1 then pointee(m, val_ty(m, b, ol)) else NONE; }
+    if op == ir_text_terminals.IR_T_KW_CALL {
+        let g = m.opnd_id.as_slice()[ol] as usize;
+        if j == 0 || m.opnd_kind.as_slice()[ol] != model.O_FUNC || g >= m.fns() { return NONE; }
+        let ps = m.fn_params.row(g);
+        return if j - 1 < ps.len() then ps[j - 1] else NONE;
+    }
+    if op == ir_text_terminals.IR_T_KW_MAKE && ty != NONE {
+        let tag = m.types.tag_of(ty);
+        if tag == types.TK_ARRAY { return m.types.a_of(ty); }
+        if tag == types.TK_TUPLE && j < m.types.x(ty).len() { return m.types.x(ty)[j]; }
+        return field_ty(m, ty, 0, j);
+    }
+    if op == ir_text_terminals.IR_T_ENUM_DOT_MAKE && ty != NONE && j > 0 {
+        let v = m.opnd_id.as_slice()[ol] as usize;
+        if m.opnd_kind.as_slice()[ol] != model.O_CONST || v >= b.nconsts { return NONE; }
+        let w = m.const_bits.as_slice()[b.clo + v] as usize;
+        return field_ty(m, ty, m.wide.lo.as_slice()[w] as usize, j - 1);
+    }
+    let index = (j == 1 && (op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_SLICE_DOT_MAKE)) || op == ir_text_terminals.IR_T_CHECK_DOT_BOUNDS;
+    return if index then TY_USIZE else NONE;
+}
+
+fn put_const(m: &model.Module, b: Body, id: u32, ty: u32, tr: &mut Trace) {
+    if id as usize >= b.nconsts {
+        tr.shape.push(63);
+        return;
+    }
+    let c = b.clo + id as usize;
+    let ck = m.const_kind.as_slice()[c];
+    let bits = m.const_bits.as_slice()[c];
+    if ck == model.C_INT {
+        let w = bits as usize;
+        tr.shape.push(2);
+        tr.put(OC_INT, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w], ty);
+    } else if ck == model.C_F32 || ck == model.C_F64 {
+        tr.shape.push(3);
+        let x = if ck == model.C_F64 then mem.f64_from_bits(bits) else mem.f32_from_bits(bits as% u32) as f64;
+        if x != x { tr.put(OC_FLOAT, ck as u64, bits, ty); } else { tr.put(OC_FLOAT, 0, mem.f64_bits(x), ty); }
+    } else {
+        tr.shape.push(4);
+        tr.shape.push(ck as u32);
+        tr.put(OC_RAW, ck as u64, bits, ty);
+    }
+}
+
+fn put_fixed(m: &model.Module, b: Body, k: usize, tr: &mut Trace) {
+    let id = m.opnd_id.as_slice()[k];
+    tr.shape.push(5);
+    if id as usize >= b.nconsts {
+        tr.shape.push(63);
+        return;
+    }
+    let c = b.clo + id as usize;
+    let bits = m.const_bits.as_slice()[c];
+    if m.const_kind.as_slice()[c] == model.C_INT {
+        tr.put_wide(m.wide.hi.as_slice()[bits as usize]);
+        tr.put_wide(m.wide.lo.as_slice()[bits as usize]);
+    } else {
+        tr.put_wide(bits);
+    }
+}
+
+fn put_func(m: &model.Module, b: Body, same: &[u32], ends: bool, f: u32, tr: &mut Trace) {
+    let fu = f as usize;
+    if fu >= m.fns() {
+        tr.shape.push(63);
+        return;
+    }
+    let oi = m.fn_inst.row(b.own as usize);
+    let gi = m.fn_inst.row(fu);
+    if gi.len() >= oi.len() && gi[0..oi.len()].eq(oi) {
+        tr.shape.push(6);
+        tr.shape.push((gi.len() - oi.len()) as% u32);
+        for k in oi.len()..gi.len() {
+            tr.shape.push(gi[k]);
+        }
+        return;
+    }
+    let rep = if fu < same.len() then same[fu] else f;
+    if ends {
+        tr.shape.push(7);
+        tr.shape.push(rep);
+        return;
+    }
+    tr.shape.push(8);
+    tr.shape.push(if m.fn_flags.as_slice()[fu] & model.F_KNOWN != 0 then m.fn_known.as_slice()[fu] else NONE);
+    tr.put(OC_FUNC, rep as u64, f as u64, NONE);
+}
+
+fn put_opnd(m: &model.Module, b: Body, same: &[u32], k: usize, ty: u32, tr: &mut Trace) {
+    let kind = m.opnd_kind.as_slice()[k];
+    let id = m.opnd_id.as_slice()[k];
+    if kind == model.O_VALUE {
+        tr.shape.push(9);
+        tr.shape.push(id);
+    } else if kind == model.O_CONST {
+        put_const(m, b, id, ty, tr);
+    } else if kind == model.O_STR {
+        tr.shape.push(10);
+        tr.put(OC_STR, 0, id as u64, if ty == NONE then TY_STR else ty);
+    } else if kind == model.O_FUNC {
+        put_func(m, b, same, false, id, tr);
+    } else {
+        tr.put_ty(id);
+    }
+}
+
+fn put_target(m: &model.Module, b: Body, blo: usize, nb: usize, same: &[u32], t: usize, tr: &mut Trace) {
+    let blk = m.tgt_blk.as_slice()[t];
+    let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+    let n = m.tgt_opnd_n.as_slice()[t] as usize;
+    tr.shape.push(blk);
+    tr.shape.push(n as% u32);
+    for k in 0..n {
+        let mut ty = NONE;
+        if (blk as usize) < nb && (k as% u32) < m.blk_param_n.as_slice()[blo + blk as usize] {
+            let v = m.blk_val_lo.as_slice()[blo + blk as usize] as usize + k;
+            if v < b.nvals { ty = m.val_ty.as_slice()[b.vlo + v]; }
+        }
+        put_opnd(m, b, same, ol + k, ty, tr);
+    }
+}
+
+fn put_head(m: &model.Module, t: u32, tr: &mut Trace) -> u8 {
+    if t == NONE {
+        tr.shape.push(NONE);
+        return 255;
+    }
+    let tag = m.types.tag_of(t);
+    tr.shape.push(tag as u32);
+    if tag == types.TK_ADT {
+        tr.shape.push(m.types.a_of(t));
+    } else if tag == types.TK_TUPLE {
+        tr.shape.push(m.types.x(t).len() as% u32);
+    }
+    return tag;
+}
+
+fn put_ins(env: &Env, m: &model.Module, b: Body, same: &[u32], i: usize, ends: bool, tr: &mut Trace) {
+    let op = m.ins_op.as_slice()[i];
+    let ty = m.ins_ty.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let on = m.ins_opnd_n.as_slice()[i] as usize;
+    tr.shape.push(op as u32);
+    tr.shape.push(on as% u32);
+    let mut held = false;
+    let mut stat = false;
+    if op == ir_text_terminals.IR_T_INTR {
+        let intr = m.ins_intr.as_slice()[i];
+        tr.shape.push(intr);
+        if (intr as usize) < m.intr.rows() {
+            let nm = m.intr.row(intr as usize);
+            stat = nm.eq(mem.str_bytes("static_addr"));
+            held = !stat && !nm.eq(mem.str_bytes("copy_bytes")) && !nm.eq(mem.str_bytes("fill_bytes"));
+        }
+    }
+    tr.put_ty(ty);
+    let mut head: u8 = 255;
+    if on > 0 && is_aggregate_op(op) {
+        head = put_head(m, val_ty(m, b, ol), tr);
+    } else if is_make_op(op) {
+        head = put_head(m, ty, tr);
+    } else if on > 0 && is_field_addr(op) {
+        head = put_head(m, pointee(m, val_ty(m, b, ol)), tr);
+    }
+    let mut sp = NONE;
+    let direct = op == ir_text_terminals.IR_T_KW_CALL && on > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC;
+    if direct {
+        let cal = m.opnd_id.as_slice()[ol] as usize;
+        if cal < m.fns() && (m.fn_flags.as_slice()[cal] & model.F_KNOWN) != 0 {
+            sp = known.site_param(env.sites, m.fn_known.as_slice()[cal]);
+        }
+    }
+    for j in 0..on {
+        let k = ol + j;
+        let kind = m.opnd_kind.as_slice()[k];
+        if j == 0 && direct {
+            put_func(m, b, same, ends, m.opnd_id.as_slice()[k], tr);
+        } else if kind != model.O_CONST {
+            put_opnd(m, b, same, k, if kind == model.O_STR then const_ty(m, b, op, ty, ol, j) else NONE, tr);
+        } else if sp != NONE && j == (sp as usize) + 1 {
+            tr.shape.push(11);
+        } else if stat && (m.opnd_id.as_slice()[k] as usize) < b.nconsts {
+            let w = m.const_bits.as_slice()[b.clo + m.opnd_id.as_slice()[k] as usize] as usize;
+            tr.shape.push(12);
+            tr.put(OC_STATIC, 0, m.wide.lo.as_slice()[w], NONE);
+        } else if held || is_fixed_const(op, head, j) {
+            put_fixed(m, b, k, tr);
+        } else {
+            put_const(m, b, m.opnd_id.as_slice()[k], const_ty(m, b, op, ty, ol, j), tr);
+        }
+    }
+}
+
+fn put_body(env: &Env, m: &model.Module, own: u32, same: &[u32], f: usize, tr: &mut Trace) {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let b = Body.{
+        own: own,
+        vlo: m.fn_val_lo.as_slice()[f] as usize,
+        nvals: m.fn_val_n.as_slice()[f] as usize,
+        clo: m.fn_const_lo.as_slice()[f] as usize,
+        nconsts: m.fn_const_n.as_slice()[f] as usize,
+    };
+    tr.shape.push(nb as% u32);
+    let mut nins: usize = 0;
+    for bi in blo..blo + nb {
+        let pv = m.blk_val_lo.as_slice()[bi] as usize;
+        let pn = m.blk_param_n.as_slice()[bi];
+        tr.shape.push(pn);
+        for j in 0..pn as usize {
+            tr.put_ty(if pv + j < b.nvals then m.val_ty.as_slice()[b.vlo + pv + j] else NONE);
+        }
+        let il = m.blk_ins_lo.as_slice()[bi] as usize;
+        let bn = m.blk_ins_n.as_slice()[bi] as usize;
+        let tk = m.blk_tkind.as_slice()[bi];
+        nins = nins + bn;
+        tr.shape.push(bn as% u32);
+        for i in il..il + bn {
+            put_ins(env, m, b, same, i, tk == model.TM_UNREACHABLE && i + 1 == il + bn, tr);
+        }
+        let tl = m.blk_tgt_lo.as_slice()[bi] as usize;
+        let tn = m.blk_tgt_n.as_slice()[bi] as usize;
+        let top = m.blk_topnd.as_slice()[bi];
+        tr.shape.push(tk as u32);
+        tr.shape.push(tn as% u32);
+        if tk == model.TM_RET && top != NONE {
+            let ret = m.fn_ret.as_slice()[f];
+            put_opnd(m, b, same, top as usize, ret, tr);
+        } else if tk == model.TM_CBR || tk == model.TM_SWITCH {
+            put_opnd(m, b, same, top as usize, NONE, tr);
+        }
+        if tk == model.TM_BR || tk == model.TM_CBR || tk == model.TM_SWITCH {
+            for t in tl..tl + tn {
+                if tk == model.TM_SWITCH && t + 1 < tl + tn {
+                    let w = m.tgt_case.as_slice()[t] as usize;
+                    tr.put_wide(m.wide.hi.as_slice()[w]);
+                    tr.put_wide(m.wide.lo.as_slice()[w]);
+                }
+                put_target(m, b, blo, nb, same, t, tr);
+            }
+        }
+    }
+    let total = tr.size as u64 + nins as u64 + nb as u64;
+    tr.size = if total > 0xffff_ffff then 0xffff_ffffu32 else total as% u32;
+}
+
+fn put_sig(m: &model.Module, f: usize, tr: &mut Trace) {
+    let ps = m.fn_params.row(f);
+    tr.shape.push(ps.len() as% u32);
+    for k in 0..ps.len() {
+        tr.put_ty(ps[k]);
+    }
+    tr.put_ty(m.fn_ret.as_slice()[f]);
+    tr.shape.push(m.fn_flags.as_slice()[f] as u32 & (model.F_VARIADIC | model.F_ALTSTACK) as u32);
+    tr.put_wide(features.maximal(m.fn_feat.as_slice()[f]));
+}
+
+pub fn trace_in(env: &Env, m: &model.Module, same: &[u32], f: u32) -> Trace {
+    let mut tr = Trace.empty();
+    let fu = f as usize;
+    if fu >= m.fns() || !m.has_body(fu) { return tr; }
+    put_sig(m, fu, &mut tr);
+    put_body(env, m, f, same, fu, &mut tr);
+    let cls = form.closures_of(m, f);
+    for k in 0..cls.len() {
+        let cu = cls.as_slice()[k] as usize;
+        let ci = m.fn_inst.row(cu);
+        tr.shape.push(ci[ci.len() - 1]);
+        put_sig(m, cu, &mut tr);
+        if m.has_body(cu) { put_body(env, m, f, same, cu, &mut tr); }
+    }
+    return tr;
+}
+
+pub struct Holes {
+    pub kind: vec.Vec<u8>,
+    pub ty: vec.Vec<u32>,
+    oc: vec.Vec<u8>,
+    hi: ragged.Ragged<u64>,
+    lo: ragged.Ragged<u64>,
+    pub fits: bool,
+}
+
+impl Holes {
+    fn empty() -> Holes {
+        return Holes.{
+            kind: vec.Vec::<u8>.new(),
+            ty: vec.Vec::<u32>.new(),
+            oc: vec.Vec::<u8>.new(),
+            hi: ragged.Ragged::<u64>.new(),
+            lo: ragged.Ragged::<u64>.new(),
+            fits: true,
+        };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    fn put(&mut self, kind: u8, oc: u8, ty: u32, hi: &[u64], lo: &[u64]) {
+        for k in 0..self.kind.len() {
+            if self.oc.as_slice()[k] != oc || !self.hi.row(k).eq(hi) || !self.lo.row(k).eq(lo) { continue; }
+            let had = self.ty.as_slice()[k];
+            if had != NONE && ty != NONE && had != ty { continue; }
+            if kind == H_LEN { self.kind.as_mut_slice()[k] = H_LEN; }
+            if self.ty.as_slice()[k] == NONE { self.ty.as_mut_slice()[k] = ty; }
+            return;
+        }
+        self.kind.push(kind);
+        self.ty.push(ty);
+        self.oc.push(oc);
+        self.hi.push_row(hi);
+        self.lo.push_row(lo);
+    }
+}
+
+fn all_equal(xs: &[u64]) -> bool {
+    for k in 1..xs.len() {
+        if xs[k] != xs[0] { return false; }
+    }
+    return true;
+}
+
+fn is_unsized(tag: u8) -> bool {
+    return tag == types.TK_SLICE || tag == types.TK_STR;
+}
+
+struct Match {
+    todo: ragged.Ragged<u64>,
+    done: ragged.Ragged<u64>,
+    next: vec.Vec<u32>,
+    row: vec.Vec<u64>,
+    hi: vec.Vec<u64>,
+}
+
+fn new_match() -> Match {
+    return Match.{
+        todo: ragged.Ragged::<u64>.new(),
+        done: ragged.Ragged::<u64>.new(),
+        next: vec.Vec::<u32>.new(),
+        row: vec.Vec::<u64>.new(),
+        hi: vec.Vec::<u64>.new(),
+    };
+}
+
+fn own_arg(m: &model.Module, fs: &[u32], kind: u32, vals: &[u64]) -> bool {
+    let n = m.fn_targ.row_len(fs[0] as usize) / 2;
+    for a in 0..n {
+        let mut all = true;
+        for k in 0..fs.len() {
+            let r = m.fn_targ.row(fs[k] as usize);
+            if a * 2 + 1 >= r.len() || r[a * 2] != kind {
+                all = false;
+                break;
+            }
+            let x = r[a * 2 + 1];
+            let v = if kind == model.GARG_TYPE then x as u64 else m.wide.lo.as_slice()[x as usize];
+            if v != vals[k] {
+                all = false;
+                break;
+            }
+        }
+        if all { return true; }
+    }
+    return false;
+}
+
+fn garg_value(x: &[u32], k: usize) -> u64 {
+    return ((x[k + 1] as u64) << 32) | x[k + 2] as u64;
+}
+
+fn put_len(m: &model.Module, fs: &[u32], mt: &mut Match, out: &mut Holes) {
+    if all_equal(mt.row.as_slice()) || own_arg(m, fs, model.GARG_CONST, mt.row.as_slice()) { return; }
+    mt.hi.clear();
+    for _ in 0..mt.row.len() { mt.hi.push(0); }
+    out.put(H_LEN, OC_INT, NONE, mt.hi.as_slice(), mt.row.as_slice());
+}
+
+fn match_types(m: &model.Module, fs: &[u32], first: &[u64], mt: &mut Match, out: &mut Holes) {
+    let tab = &m.types;
+    mt.todo = ragged.Ragged::<u64>.new();
+    mt.todo.push_row(first);
+    mt.next.clear();
+    mt.next.push(NONE);
+    let mut at: u32 = 0;
+    let n = first.len();
+    let zeros = col.filled(n, 0u64);
+    let mut ts = vec.Vec::<u64>.with_capacity(n);
+    while at != NONE && out.fits {
+        ts.clear();
+        ts.extend_from_slice(mt.todo.row(at as usize));
+        let after = mt.next.as_slice()[at as usize];
+        at = after;
+        let v = ts.as_slice();
+        if all_equal(v) { continue; }
+        let t0 = v[0] as% u32;
+        let tag = tab.tag_of(t0);
+        let a = tab.a_of(t0);
+        let b = tab.b_of(t0);
+        let nx = tab.x(t0).len();
+        let mut same_tag = true;
+        let mut same_a = true;
+        let mut same_b = true;
+        let mut same_n = true;
+        let mut lanes = false;
+        let mut bare = false;
+        for k in 0..n {
+            let t = v[k] as% u32;
+            let g = tab.tag_of(t);
+            if g != tag { same_tag = false; }
+            if tab.a_of(t) != a { same_a = false; }
+            if tab.b_of(t) != b { same_b = false; }
+            if tab.x(t).len() != nx { same_n = false; }
+            if g == types.TK_VECTOR || g == types.TK_MASK { lanes = true; }
+            if is_unsized(g) { bare = true; }
+        }
+        if lanes || (!same_tag && bare) {
+            out.fits = false;
+            return;
+        }
+        let mut hole = !same_tag || tag == types.TK_INT || tag == types.TK_FLOAT;
+        let mut kids: usize = 0;
+        if !hole {
+            if tag == types.TK_REF || tag == types.TK_PTR {
+                if !same_a {
+                    out.fits = false;
+                    return;
+                }
+                let g0 = tab.tag_of(b);
+                for k in 1..n {
+                    let g = tab.tag_of(tab.b_of(v[k] as% u32));
+                    if g != g0 && (is_unsized(g) || is_unsized(g0)) { hole = true; }
+                }
+                kids = 1;
+            } else if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+                if tag == types.TK_SLICE && (!same_b || !same_n) {
+                    out.fits = false;
+                    return;
+                }
+                if tag == types.TK_ARRAY {
+                    mt.row.clear();
+                    for k in 0..n {
+                        let x = tab.x(v[k] as% u32);
+                        if x[0] != types.GA_VALUE {
+                            out.fits = false;
+                            return;
+                        }
+                        mt.row.push(garg_value(x, 0));
+                    }
+                    put_len(m, fs, mt, out);
+                }
+                kids = 1;
+            } else if tag == types.TK_TUPLE {
+                hole = !same_n;
+                kids = nx;
+            } else if tag == types.TK_ADT {
+                hole = !same_a || !same_n;
+                kids = nx / 3;
+            } else if tag == types.TK_FN {
+                let np = a as usize;
+                hole = !same_a || !same_n;
+                for k in 1..n {
+                    if !hole && !tab.x(v[k] as% u32)[np + 1..nx].eq(&tab.x(t0)[np + 1..nx]) { hole = true; }
+                }
+                kids = np + 1;
+            } else {
+                hole = true;
+            }
+        }
+        if hole {
+            if !own_arg(m, fs, model.GARG_TYPE, v) { out.put(H_TYPE, OC_TYPE, NONE, zeros.as_slice(), v); }
+            continue;
+        }
+        let mut chain = after;
+        let mut j = kids;
+        while j > 0 {
+            j = j - 1;
+            if tag == types.TK_ADT && tab.x(t0)[j * 3] != types.GA_TYPE {
+                mt.row.clear();
+                for k in 0..n {
+                    let x = tab.x(v[k] as% u32);
+                    if x[j * 3] != types.GA_VALUE {
+                        out.fits = false;
+                        return;
+                    }
+                    mt.row.push(garg_value(x, j * 3));
+                }
+                put_len(m, fs, mt, out);
+                continue;
+            }
+            for k in 0..n {
+                let t = v[k] as% u32;
+                let x = tab.x(t);
+                if tag == types.TK_ADT && x[j * 3] != types.GA_TYPE {
+                    out.fits = false;
+                    return;
+                }
+                mt.todo.push((if tag == types.TK_REF || tag == types.TK_PTR then tab.b_of(t) else if tag == types.TK_ARRAY || tag == types.TK_SLICE then tab.a_of(t) else if tag == types.TK_ADT then x[j * 3 + 1] else x[j]) as u64);
+            }
+            mt.todo.end_row();
+            mt.next.push(chain);
+            chain = (mt.todo.rows() - 1) as% u32;
+        }
+        at = chain;
+    }
+}
+
+fn same_args(m: &model.Module, gs: &[u64]) -> bool {
+    let r0 = m.fn_targ.row(gs[0] as usize);
+    for k in 1..gs.len() {
+        let r = m.fn_targ.row(gs[k] as usize);
+        if r.len() != r0.len() { return false; }
+        let mut j: usize = 0;
+        while j < r.len() {
+            if r[j] != r0[j] { return false; }
+            j = j + 2;
+        }
+    }
+    return true;
+}
+
+fn match_args(m: &model.Module, fs: &[u32], gs: &[u64], mt: &mut Match, out: &mut Holes) {
+    let n = m.fn_targ.row_len(gs[0] as usize) / 2;
+    for a in 0..n {
+        let is_ty = m.fn_targ.row(gs[0] as usize)[a * 2] == model.GARG_TYPE;
+        let mut vals = vec.Vec::<u64>.with_capacity(gs.len());
+        for k in 0..gs.len() {
+            let x = m.fn_targ.row(gs[k] as usize)[a * 2 + 1];
+            vals.push(if is_ty then x as u64 else m.wide.lo.as_slice()[x as usize]);
+        }
+        if is_ty {
+            match_types(m, fs, vals.as_slice(), mt, out);
+        } else {
+            mt.row = vals;
+            put_len(m, fs, mt, out);
+        }
+        if !out.fits { return; }
+    }
+}
+
+fn same_tail(m: &model.Module, cx: &form.Callees, a: usize, b: usize) -> bool {
+    let na = if a < cx.impl_args.len() then cx.impl_args.as_slice()[a] as usize * 2 else 0usize;
+    let nb = if b < cx.impl_args.len() then cx.impl_args.as_slice()[b] as usize * 2 else 0usize;
+    return same_targs_from(m, a, na, b, nb);
+}
+
+fn is_told_apart(m: &model.Module, cx: &form.Callees, reps: &[u64], gs: &[u64], by_args: bool) -> bool {
+    for a in 0..gs.len() {
+        for b in a + 1..gs.len() {
+            if reps[a] == reps[b] { continue; }
+            let ga = gs[a] as usize;
+            let gb = gs[b] as usize;
+            let same = if by_args then same_targs(m, ga, gb) else cx.self_ty.as_slice()[ga] == cx.self_ty.as_slice()[gb];
+            if same { return false; }
+        }
+    }
+    return true;
+}
+
+fn match_funcs(m: &model.Module, cx: &form.Callees, fs: &[u32], reps: &[u64], gs: &[u64], mt: &mut Match, out: &mut Holes) {
+    let g0 = gs[0] as usize;
+    let mut one_path = true;
+    let mut one_label = g0 < cx.self_ty.len() && cx.self_ty.as_slice()[g0] != NONE && cx.label.row(g0).len() > 0;
+    for k in 1..gs.len() {
+        let g = gs[k] as usize;
+        if !m.fn_path.row(g).eq(m.fn_path.row(g0)) { one_path = false; }
+        if one_label && (cx.self_ty.as_slice()[g] == NONE || !cx.label.row(g).eq(cx.label.row(g0)) || !same_tail(m, cx, g0, g)) { one_label = false; }
+    }
+    if one_path && same_args(m, gs) && is_told_apart(m, cx, reps, gs, true) {
+        match_args(m, fs, gs, mt, out);
+        return;
+    }
+    if !one_label || !is_told_apart(m, cx, reps, gs, false) {
+        out.put(H_FUNC, OC_FUNC, NONE, reps, reps);
+        return;
+    }
+    let mut selfs = vec.Vec::<u64>.with_capacity(gs.len());
+    for k in 0..gs.len() {
+        selfs.push(cx.self_ty.as_slice()[gs[k] as usize] as u64);
+    }
+    match_types(m, fs, selfs.as_slice(), mt, out);
+    let inherent = cx.label.row(g0)[0] == 45;
+    if inherent { out.put(H_METHOD, OC_FUNC, NONE, reps, reps); }
+}
+
+fn plain_ty(m: &model.Module, t: u32) -> u32 {
+    if t as usize >= m.types.len() { return t; }
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_INT && m.types.a_of(t) == 0 && m.types.b_of(t) == types.W_SIZE { return TY_USIZE; }
+    if tag == types.TK_REF && m.types.a_of(t) == 0 && m.types.tag_of(m.types.b_of(t)) == types.TK_STR { return TY_STR; }
+    return t;
+}
+
+pub fn holes_of(m: &model.Module, cx: &form.Callees, fs: &[u32], traces: &vec.Vec<Trace>, at: &[u32], limit: usize) -> Holes {
+    let mut out = Holes.empty();
+    let mut mt = new_match();
+    let t0 = traces.get_ref(at[0] as usize);
+    let mut hi = vec.Vec::<u64>.with_capacity(at.len());
+    let mut lo = vec.Vec::<u64>.with_capacity(at.len());
+    for p in 0..t0.kind.len() {
+        let kind = t0.kind.as_slice()[p];
+        let h0 = t0.hi.as_slice()[p];
+        let l0 = t0.lo.as_slice()[p];
+        let mut differ = false;
+        for k in 1..at.len() {
+            let t = traces.get_ref(at[k] as usize);
+            if t.hi.as_slice()[p] != h0 || (kind != OC_FUNC && t.lo.as_slice()[p] != l0) { differ = true; }
+        }
+        if !differ { continue; }
+        hi.clear();
+        lo.clear();
+        for k in 0..at.len() {
+            let t = traces.get_ref(at[k] as usize);
+            hi.push(t.hi.as_slice()[p]);
+            lo.push(t.lo.as_slice()[p]);
+        }
+        if kind == OC_TYPE {
+            let mut seen = false;
+            for r in 0..mt.done.rows() {
+                if mt.done.row(r).eq(lo.as_slice()) { seen = true; }
+            }
+            if seen { continue; }
+            mt.done.push_row(lo.as_slice());
+            match_types(m, fs, lo.as_slice(), &mut mt, &mut out);
+        } else if kind == OC_FUNC {
+            match_funcs(m, cx, fs, hi.as_slice(), lo.as_slice(), &mut mt, &mut out);
+        } else {
+            let mut ty = plain_ty(m, t0.ty.as_slice()[p]);
+            for k in 1..at.len() {
+                if plain_ty(m, traces.get_ref(at[k] as usize).ty.as_slice()[p]) != ty { ty = NONE; }
+            }
+            out.put(H_CONST, kind, ty, hi.as_slice(), lo.as_slice());
+        }
+        if out.len() > limit { out.fits = false; }
+        if !out.fits { return out; }
+    }
+    mark_sizes(m, &mut out);
+    return out;
+}
+
+fn byte_size(m: &model.Module, t: u32) -> u64 {
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_INT {
+        let w = m.types.b_of(t);
+        if w == types.W_SIZE { return if bytes.is_wasm_target(m.target) then 4u64 else 8u64; }
+        return 1u64 << w as u64;
+    }
+    if tag == types.TK_FLOAT {
+        let a = m.types.a_of(t);
+        return if a == 1 then 4u64 else if a == 2 then 8u64 else 2u64;
+    }
+    return 0;
+}
+
+fn mark_sizes(m: &model.Module, h: &mut Holes) {
+    for k in 0..h.kind.len() {
+        if h.kind.as_slice()[k] != H_CONST || h.oc.as_slice()[k] != OC_INT { continue; }
+        for t in 0..h.kind.len() {
+            if h.kind.as_slice()[t] != H_TYPE { continue; }
+            let mut all = true;
+            for i in 0..h.lo.row(k).len() {
+                if h.lo.row(k)[i] != byte_size(m, h.lo.row(t)[i] as% u32) { all = false; }
+            }
+            if all { h.kind.as_mut_slice()[k] = H_SIZE; }
+        }
+    }
+}
+
+pub struct Group {
+    pub at: vec.Vec<u32>,
+    pub holes: Holes,
+    pub size: u32,
+}
+
+fn same_targs_from(m: &model.Module, a: usize, na: usize, b: usize, nb: usize) -> bool {
+    let ra = m.fn_targ.row(a);
+    let rb = m.fn_targ.row(b);
+    if na > ra.len() || nb > rb.len() || ra.len() - na != rb.len() - nb { return false; }
+    let mut k: usize = 0;
+    while na + k + 1 < ra.len() {
+        if ra[na + k] != rb[nb + k] { return false; }
+        let xa = ra[na + k + 1];
+        let xb = rb[nb + k + 1];
+        if ra[na + k] == model.GARG_TYPE {
+            if xa != xb { return false; }
+        } else if m.wide.lo.as_slice()[xa as usize] != m.wide.lo.as_slice()[xb as usize] || m.wide.hi.as_slice()[xa as usize] != m.wide.hi.as_slice()[xb as usize] {
+            return false;
+        }
+        k = k + 2;
+    }
+    return true;
+}
+
+fn same_targs(m: &model.Module, a: usize, b: usize) -> bool {
+    return same_targs_from(m, a, 0, b, 0);
+}
+
+fn one_per_source(m: &model.Module, funcs: &[u32], src: &[u32], us: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut best = vec.Vec::<u32>.new();
+    for i in 0..us.len() {
+        let u = us[i] as usize;
+        let mut score: u32 = 0;
+        if m.fn_targ.row(funcs[u] as usize).len() > 0 {
+            for j in 0..us.len() {
+                let w = us[j] as usize;
+                if src[w] != src[u] && same_targs(m, funcs[u] as usize, funcs[w] as usize) { score = score + 1; }
+            }
+        }
+        let mut k: usize = 0;
+        while k < out.len() && src[out.as_slice()[k] as usize] != src[u] { k = k + 1; }
+        if k == out.len() {
+            out.push(us[i]);
+            best.push(score);
+        } else if score > best.as_slice()[k] {
+            out.as_mut_slice()[k] = us[i];
+            best.as_mut_slice()[k] = score;
+        }
+    }
+    return out;
+}
+
+fn funcs_at(funcs: &[u32], us: &[u32], at: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.with_capacity(at.len());
+    for k in 0..at.len() {
+        out.push(funcs[us[at[k] as usize] as usize]);
+    }
+    return out;
+}
+
+fn insert_sorted(xs: &[u32], x: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len() + 1);
+    let mut put = false;
+    for k in 0..xs.len() {
+        if !put && x < xs[k] {
+            out.push(x);
+            put = true;
+        }
+        out.push(xs[k]);
+    }
+    if !put { out.push(x); }
+    return out;
+}
+
+fn split_bucket(env: &Env, m: &model.Module, cx: &form.Callees, funcs: &[u32], us: &[u32], limit: usize, out: &mut vec.Vec<Group>) {
+    let g = us.len();
+    let mut traces = vec.Vec::<Trace>.with_capacity(g);
+    for k in 0..g {
+        traces.push(trace_in(env, m, cx.same.as_slice(), funcs[us[k] as usize]));
+    }
+    let mut pa = vec.Vec::<u32>.new();
+    let mut pb = vec.Vec::<u32>.new();
+    let mut pn = vec.Vec::<u32>.new();
+    for a in 0..g {
+        for b in a + 1..g {
+            if !traces.get_ref(a).shape.as_slice().eq(traces.get_ref(b).shape.as_slice()) { continue; }
+            let at = [a as% u32, b as% u32];
+            let fs = funcs_at(funcs, us, &at);
+            let h = holes_of(m, cx, fs.as_slice(), &traces, &at, limit);
+            if !h.fits { continue; }
+            pa.push(a as% u32);
+            pb.push(b as% u32);
+            pn.push(h.len() as% u32);
+        }
+    }
+    let mut used = col.filled(g, false);
+    for want in 0..limit + 1 {
+        for p in 0..pa.len() {
+            if pn.as_slice()[p] as usize != want { continue; }
+            let a = pa.as_slice()[p];
+            let b = pb.as_slice()[p];
+            if used.as_slice()[a as usize] || used.as_slice()[b as usize] { continue; }
+            let mut at = vec.Vec::<u32>.new();
+            at.push(a);
+            at.push(b);
+            for near in 0..limit + 1 {
+                for q in 0..pa.len() {
+                    if pn.as_slice()[q] as usize != near { continue; }
+                    let qa = pa.as_slice()[q];
+                    let qb = pb.as_slice()[q];
+                    if qa != a && qb != a { continue; }
+                    let x = if qa == a then qb else qa;
+                    if x == b || used.as_slice()[x as usize] { continue; }
+                    let more = insert_sorted(at.as_slice(), x);
+                    let fs = funcs_at(funcs, us, more.as_slice());
+                    if holes_of(m, cx, fs.as_slice(), &traces, more.as_slice(), limit).fits { at = more; }
+                }
+            }
+            for k in 0..at.len() {
+                used.as_mut_slice()[at.as_slice()[k] as usize] = true;
+            }
+            let fs = funcs_at(funcs, us, at.as_slice());
+            let holes = holes_of(m, cx, fs.as_slice(), &traces, at.as_slice(), limit);
+            if holes.len() == 0 { continue; }
+            let size = traces.get_ref(a as usize).size;
+            let mut units = vec.Vec::<u32>.with_capacity(at.len());
+            for k in 0..at.len() {
+                units.push(us[at.as_slice()[k] as usize]);
+            }
+            out.push(Group.{ at: units, holes: holes, size: size });
+        }
+    }
+}
+
+pub fn groups(env: &Env, m: &model.Module, cx: &form.Callees, funcs: &[u32], src: &[u32], order: &[u32], min_size: u32, max_holes: u32, per_hole: u32) -> vec.Vec<Group> {
+    let mut out = vec.Vec::<Group>.new();
+    let mut first = umap.Map.new();
+    let mut rows = vec.Vec::<vec.Vec<u32>>.new();
+    let mut limit = vec.Vec::<u32>.new();
+    for k in 0..order.len() {
+        let u = order[k];
+        let tr = trace_in(env, m, cx.same.as_slice(), funcs[u as usize]);
+        if tr.size < min_size { continue; }
+        let r = first.insert(tr.hash(), rows.len() as% u32) as usize;
+        if r == rows.len() {
+            let fits = tr.size / per_hole;
+            rows.push(vec.Vec::<u32>.new());
+            limit.push(if fits < max_holes then fits else max_holes);
+        }
+        rows.get_mut(r).push(u);
+    }
+    for r in 0..rows.len() {
+        let us = rows.get_ref(r).as_slice();
+        if us.len() < 2 || limit.as_slice()[r] == 0 { continue; }
+        let picked = one_per_source(m, funcs, src, us);
+        if picked.len() < 2 { continue; }
+        split_bucket(env, m, cx, funcs, picked.as_slice(), limit.as_slice()[r] as usize, &mut out);
+    }
+    return out;
+}
+
+const W_TYPE: u8 = 0;
+const W_BYTE: u8 = 1;
+const W_COMMA: u8 = 2;
+const W_LEN: u8 = 3;
+const W_RET: u8 = 4;
+const W_NUM: u8 = 5;
+
+struct Words {
+    kind: vec.Vec<u8>,
+    val: vec.Vec<u64>,
+}
+
+impl Words {
+    fn put(&mut self, kind: u8, val: u64) {
+        self.kind.push(kind);
+        self.val.push(val);
+    }
+}
+
+fn push_args(w: &mut Words, xs: &[u32], close: u8) {
+    w.put(W_BYTE, close as u64);
+    let mut k = xs.len() / 3;
+    while k > 0 {
+        k = k - 1;
+        if xs[k * 3] == types.GA_TYPE { w.put(W_TYPE, xs[k * 3 + 1] as u64); } else { w.put(W_NUM, garg_value(xs, k * 3)); }
+        if k > 0 { w.put(W_COMMA, 0); }
+    }
+}
+
+fn push_list(w: &mut Words, xs: &[u32]) {
+    let mut k = xs.len();
+    while k > 0 {
+        k = k - 1;
+        w.put(W_TYPE, xs[k] as u64);
+        if k > 0 { w.put(W_COMMA, 0); }
+    }
+}
+
+fn push_decl(m: &model.Module, d: u32, o: &mut vec.Vec<u8>) {
+    for k in 0..m.decl_id.len() {
+        if m.decl_id.as_slice()[k] == d {
+            o.extend_from_slice(m.decl_path.row(k));
+            return;
+        }
+    }
+    o.push(63);
+}
+
+pub fn push_ty(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
+    let tab = &m.types;
+    let start = o.len();
+    let mut w = Words.{ kind: vec.Vec::<u8>.new(), val: vec.Vec::<u64>.new() };
+    w.put(W_TYPE, t as u64);
+    while w.kind.len() > 0 {
+        let top = w.kind.len() - 1;
+        let kind = w.kind.as_slice()[top];
+        let val = w.val.as_slice()[top];
+        w.kind.truncate(top);
+        w.val.truncate(top);
+        if o.len() - start > MAX_NAME {
+            bytes.push_str(o, "...");
+            return;
+        }
+        if kind == W_BYTE {
+            o.push(val as% u8);
+            continue;
+        }
+        if kind == W_COMMA {
+            bytes.push_str(o, ", ");
+            continue;
+        }
+        if kind == W_LEN {
+            bytes.push_str(o, "; ");
+            bytes.push_u64(o, val);
+            o.push(93);
+            continue;
+        }
+        if kind == W_RET {
+            bytes.push_str(o, ") -> ");
+            continue;
+        }
+        if kind == W_NUM {
+            bytes.push_u64(o, val);
+            continue;
+        }
+        let u = val as% u32;
+        if u as usize >= tab.len() {
+            o.push(63);
+            continue;
+        }
+        let tag = tab.tag_of(u);
+        let a = tab.a_of(u);
+        let b = tab.b_of(u);
+        let xs = tab.x(u);
+        if tag == types.TK_INT {
+            o.push(if a == 1 then 105 else 117);
+            bytes.push_str(o, if b == types.W_8 then "8" else if b == types.W_16 then "16" else if b == types.W_32 then "32" else if b == types.W_64 then "64" else "size");
+        } else if tag == types.TK_FLOAT {
+            bytes.push_str(o, if a == 0 then "f16" else if a == 1 then "f32" else if a == 2 then "f64" else "bf16");
+        } else if tag == types.TK_BOOL {
+            bytes.push_str(o, "bool");
+        } else if tag == types.TK_CHAR {
+            bytes.push_str(o, "char");
+        } else if tag == types.TK_STR {
+            bytes.push_str(o, "str");
+        } else if tag == types.TK_REF {
+            bytes.push_str(o, if a == 1 then "&mut " else "&");
+            w.put(W_TYPE, b as u64);
+        } else if tag == types.TK_PTR {
+            bytes.push_str(o, if a == 1 then "*mut " else "*const ");
+            w.put(W_TYPE, b as u64);
+        } else if tag == types.TK_ARRAY {
+            o.push(91);
+            w.put(W_LEN, garg_value(xs, 0));
+            w.put(W_TYPE, a as u64);
+        } else if tag == types.TK_SLICE {
+            o.push(91);
+            w.put(W_BYTE, 93);
+            if b != 0 {
+                w.put(W_NUM, b as u64);
+                let word = mem.str_bytes(" align ");
+                let mut k = word.len();
+                while k > 0 {
+                    k = k - 1;
+                    w.put(W_BYTE, word[k] as u64);
+                }
+            }
+            w.put(W_TYPE, a as u64);
+        } else if tag == types.TK_TUPLE {
+            o.push(40);
+            w.put(W_BYTE, 41);
+            push_list(&mut w, xs);
+        } else if tag == types.TK_ADT {
+            push_decl(m, a, o);
+            if xs.len() > 0 {
+                o.push(60);
+                push_args(&mut w, xs, 62);
+            }
+        } else if tag == types.TK_FN {
+            let np = a as usize;
+            bytes.push_str(o, "fn(");
+            w.put(W_TYPE, xs[np] as u64);
+            w.put(W_RET, 0);
+            push_list(&mut w, &xs[0..np]);
+        } else if tag == types.TK_VECTOR {
+            push_ty_lane(m, a, b, o);
+        } else {
+            bytes.push_str(o, "mask");
+            bytes.push_u32(o, a);
+            o.push(120);
+            bytes.push_u32(o, b);
+        }
+    }
+}
+
+fn push_ty_lane(m: &model.Module, lane: u32, n: u32, o: &mut vec.Vec<u8>) {
+    let a = m.types.a_of(lane);
+    let b = m.types.b_of(lane);
+    let float = m.types.tag_of(lane) == types.TK_FLOAT;
+    o.push(if float then 102 else if a == 1 then 105 else 117);
+    let k = if float then a + 1 else b;
+    bytes.push_str(o, if k == types.W_8 then "8" else if k == types.W_16 then "16" else if k == types.W_32 then "32" else "64");
+    o.push(120);
+    bytes.push_u32(o, n);
+}
+
+pub fn push_hole_ty(m: &model.Module, h: &Holes, k: usize, o: &mut vec.Vec<u8>) {
+    let t = h.ty.as_slice()[k];
+    if t == TY_USIZE {
+        bytes.push_str(o, "usize");
+    } else if t == TY_STR {
+        bytes.push_str(o, "&str");
+    } else if t != NONE {
+        push_ty(m, t, o);
+    }
+}
+
+fn char_start(s: &[u8], at: usize) -> usize {
+    let mut k = at;
+    while k > 0 && k < s.len() && (s[k] & 0xc0) == 0x80 { k = k - 1; }
+    return k;
+}
+
+fn push_text(m: &model.Module, ids: &[u64], i: usize, o: &mut vec.Vec<u8>) {
+    let s = m.strs.row(ids[i] as usize);
+    if s.len() <= 60 {
+        bytes.quote(o, s);
+        return;
+    }
+    let mut common = s.len();
+    for k in 0..ids.len() {
+        let t = m.strs.row(ids[k] as usize);
+        let mut n: usize = 0;
+        while n < common && n < t.len() && t[n] == s[n] { n = n + 1; }
+        common = n;
+    }
+    let cut = if common > 48 then char_start(s, common - 16) else 0usize;
+    let to = if s.len() - cut > 57 then char_start(s, cut + 57) else s.len();
+    if cut > 0 { bytes.push_str(o, "..."); }
+    bytes.quote(o, &s[cut..to]);
+    if to < s.len() { bytes.push_str(o, "..."); }
+}
+
+pub fn push_value(m: &model.Module, h: &Holes, k: usize, i: usize, o: &mut vec.Vec<u8>) {
+    let oc = h.oc.as_slice()[k];
+    let hi = h.hi.row(k)[i];
+    let lo = h.lo.row(k)[i];
+    if oc == OC_TYPE {
+        push_ty(m, lo as% u32, o);
+    } else if oc == OC_INT {
+        let ty = h.ty.as_slice()[k];
+        let tag = if ty as usize >= m.types.len() then types.TK_INT else m.types.tag_of(ty);
+        if tag == types.TK_BOOL {
+            bytes.push_str(o, if lo != 0 then "true" else "false");
+        } else if tag == types.TK_CHAR {
+            bytes.push_str(o, "'\\u{");
+            let mut digits: usize = 1;
+            while digits < 6 && (lo >> (digits * 4) as u64) != 0 { digits = digits + 1; }
+            bytes.push_hex(o, lo, digits);
+            bytes.push_str(o, "}'");
+        } else {
+            bytes.push_i128(o, hi, lo);
+        }
+    } else if oc == OC_FLOAT {
+        if hi != 0 {
+            bytes.push_str(o, "NaN 0x");
+            bytes.push_hex(o, lo, if hi == model.C_F32 as u64 then 8usize else 16usize);
+        } else {
+            let x = mem.f64_from_bits(lo);
+            let s = f"{x}";
+            bytes.push_str(o, s.as_str());
+        }
+    } else if oc == OC_RAW {
+        bytes.push_str(o, if hi == model.C_BF16 as u64 then "bf16 0x" else "f16 0x");
+        bytes.push_hex(o, lo, 4);
+    } else if oc == OC_STR {
+        push_text(m, h.lo.row(k), i, o);
+    } else if oc == OC_STATIC {
+        bytes.push_str(o, "static ");
+        if (lo as usize) < m.st_path.rows() { o.extend_from_slice(m.st_path.row(lo as usize)); }
+    } else {
+        push_func(m, lo as% u32, o);
+    }
+}
+
+pub fn fn_of(h: &Holes, k: usize, i: usize) -> u32 {
+    return if h.oc.as_slice()[k] == OC_FUNC then h.lo.row(k)[i] as% u32 else NONE;
+}
+
+fn push_func(m: &model.Module, f: u32, o: &mut vec.Vec<u8>) {
+    let fu = f as usize;
+    o.extend_from_slice(m.fn_path.row(fu));
+    let ta = m.fn_targ.row(fu);
+    if ta.len() == 0 { return; }
+    o.push(60);
+    let mut k: usize = 0;
+    while k + 1 < ta.len() {
+        if k > 0 { bytes.push_str(o, ", "); }
+        if ta[k] == model.GARG_TYPE {
+            push_ty(m, ta[k + 1], o);
+        } else {
+            let w = ta[k + 1] as usize;
+            bytes.push_i128(o, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+        }
+        k = k + 2;
+    }
+    o.push(62);
+}

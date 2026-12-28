@@ -146,7 +146,7 @@ Pre-alpha builds for x86-64 and AArch64 Linux are on the
 runtimes, nothing else needed.
 
 ```sh
-tag=v0.1.0-alpha.4
+tag=v0.1.0-alpha.5
 name=stave-${tag#v}-$(uname -m)-linux
 gh release download $tag --repo stave-lang/stave
 sha256sum -c SHA256SUMS

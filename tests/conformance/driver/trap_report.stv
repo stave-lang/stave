@@ -3,7 +3,7 @@
 import std.debug;
 import std.vec;
 
-fn past(xs: &[u32]) -> u32 {
+fn past<const N: usize>(xs: &[u32]) -> u32 {
     return xs[xs.len()];
 }
 
@@ -44,7 +44,7 @@ fn parts(a: i32, b: i32) -> i32 {
     return a / b + a % (b + 1);
 }
 
-fn some(a: u32, b: u32) -> u32 {
+fn some(a: i32, b: i32) -> i32 {
     if b != 0 { return a / b; }
     return 0;
 }
@@ -65,8 +65,8 @@ fn tested(a: u32, b: u32) -> u32 {
     return 0;
 }
 
-fn small(a: u8, b: u8) -> u32 {
-    return (a as u32) + (b as u32);
+fn small(a: i8, b: i8) -> i32 {
+    return (a as i32) * (b as i32);
 }
 
 fn held(x: i32, lo: i32, hi: i32) -> i32 {
@@ -128,8 +128,8 @@ fn safe(xs: &[u32]) -> u32 {
 fn main() {
     let xs: [u32; 3] = [1, 2, 3];
     let v = vec.Vec.from_slice(&xs);
-    let _ = past(&xs) +% below(1, 2) +% near(1, 2) +% added(1, 2) +% times(1, 2) +% shifted(1, 2) +% some(1, 2) +% counted(&xs) +% tested(1, 2) +% small(1, 2);
-    let _ = less(1, 2) +% turned(1) +% parts(7, 2) +% held(1, 2, 3);
+    let _ = past::<0>(&xs) +% below(1, 2) +% near(1, 2) +% added(1, 2) +% times(1, 2) +% shifted(1, 2) +% counted(&xs) +% tested(1, 2);
+    let _ = less(1, 2) +% turned(1) +% parts(7, 2) +% held(1, 2, 3) +% some(1, 2) +% small(1, 2);
     let _ = asked(4) +% through(fn(x: u32) -> u32 { return x + 1; }) +% down(3) +% spawned() +% opened(&v) +% safe(&xs);
     let _ = cut(&xs, 0, 1);
     dropped();

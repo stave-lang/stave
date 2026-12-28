@@ -84,13 +84,15 @@ fn ensure_init() {
 pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
     let p = try_alloc(size, alignment);
     if (p as usize) == 0 {
-        oom();
+        failed(alignment);
     }
     return p;
 }
 
 pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
-    check_align(alignment);
+    if !alloc_core.align_valid(alignment) {
+        return null();
+    }
     if size == 0 {
         return alignment as *mut u8;
     }
@@ -128,14 +130,16 @@ pub unsafe("p came from alloc/realloc with old_size and alignment; on return onl
 fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
     let q = unsafe("p, old_size, alignment describe caller's block") try_realloc(p, old_size, alignment, new_size);
     if (q as usize) == 0 {
-        oom();
+        failed(alignment);
     }
     return q;
 }
 
 pub unsafe("p came from alloc/realloc with old_size and alignment; on non-null return only the result is used")
 fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
-    check_align(alignment);
+    if !alloc_core.align_valid(alignment) {
+        return null();
+    }
     if old_size == 0 {
         return try_alloc(new_size, alignment);
     }
@@ -177,10 +181,11 @@ pub fn mapped() -> (usize, usize) {
     return (s, l);
 }
 
-fn check_align(alignment: usize) {
+fn failed(alignment: usize) -> never {
     if !alloc_core.align_valid(alignment) {
         panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
     }
+    oom();
 }
 
 fn oom() -> never {

@@ -413,7 +413,7 @@ impl lw.Lower {
             let marked = marked_entries(x);
             let mut taken = col.filled(n, false);
             let tests = self.s_mono.tests;
-            if !self.s_mono.release && !self.s_mono.entries_only {
+            if self.s_mono.all_fns || (!self.s_mono.release && !self.s_mono.entries_only) {
                 for d in 0..n {
                     if (x.ds.flags.as_slice()[d] & decls.F_TEST != 0 && !tests) || !root_fn(x, &ii, d) { continue; }
                     if ii.pkg_kind(d as% u32) == inst.PK_BUILTIN { continue; }

@@ -98,9 +98,11 @@ impl tc_rows.Typeck {
 }
 
 pub fn reported(sg: &sigs.Sigs, tree: &ast.Ast, c: usize) -> bool {
+    return reported_in(sg, tree.tok.as_slice()[c], tree.tok_end.as_slice()[c] - 1);
+}
+
+pub fn reported_in(sg: &sigs.Sigs, lo: u32, hi: u32) -> bool {
     let r = &sg.cx.rep;
-    let lo = tree.tok.as_slice()[c];
-    let hi = tree.tok_end.as_slice()[c] - 1;
     for k in 0..r.len() {
         if r.lo.as_slice()[k] >= lo && r.hi.as_slice()[k] <= hi { return true; }
     }

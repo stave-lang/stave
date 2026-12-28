@@ -1,0 +1,138 @@
+import ast;
+import bounds_report;
+import diag;
+import diag_effects;
+import files;
+import lex;
+import lw_emit_st;
+import source;
+import stmts;
+import ir.bfindings;
+import ir.model;
+import ir.umap;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Span {
+    pub file: u32,
+    pub start: u32,
+    pub size: u32,
+}
+
+impl Copy for Span {}
+
+pub struct Rows {
+    pub at: vec.Vec<Span>,
+    pub facts: ragged.Ragged<Span>,
+}
+
+impl Rows {
+    pub fn new() -> Rows {
+        return Rows.{ at: vec.Vec::<Span>.new(), facts: ragged.Ragged::<Span>.new() };
+    }
+}
+
+pub view struct Src {
+    pub fl: &files.FileList,
+    pub set: &source.SourceSet,
+    pub lx: &lex.Lexer,
+    pub toks: &lex.Tokens,
+    pub tree: &ast.Ast,
+    pub st: &stmts.Stmts,
+}
+
+pub fn root_fns(m: &model.Module, fl: &files.FileList) -> vec.Vec<bool> {
+    let names = bounds_report.Names.new(fl);
+    let root = files.root_pkg_idx(fl) as% u32;
+    let mut out = col.filled(m.fns(), false);
+    let mut last = NONE;
+    let mut yes = false;
+    for f in 0..out.len() {
+        let s = m.fn_site[f];
+        if s == NONE { continue; }
+        if last == NONE || !m.site_file.row(s as usize).eq(m.site_file.row(last as usize)) {
+            let file = names.file(m.site_file.row(s as usize));
+            yes = file != NONE && fl.file_pkg[file as usize] == root;
+            last = s;
+        }
+        out[f] = yes;
+    }
+    return out;
+}
+
+impl Src {
+    fn token_at(&self, names: &bounds_report.Names, m: &model.Module, site: u32) -> Option<(u32, u32)> {
+        if site == NONE { return Option.None; }
+        let s = site as usize;
+        let file = names.file(m.site_file.row(s));
+        if file == NONE || file as usize >= self.set.files() { return Option.None; }
+        let mut lines = vec.Vec::<u32>.new();
+        lw_emit_st.line_starts(self.set.file(file as usize), &mut lines);
+        let line = m.site_line[s] as usize;
+        if line == 0 || line > lines.len() || m.site_col[s] == 0 { return Option.None; }
+        let off = lines[line - 1] + (m.site_col[s] - 1);
+        let lo = self.toks.file_tok[file as usize] as usize;
+        let hi = self.toks.file_tok[file as usize + 1] as usize;
+        let n = search.upper_bound(&self.toks.start[lo..hi], off);
+        return if n == 0 then Option.None else Option.Some((file, (lo + n - 1) as% u32));
+    }
+
+    fn span(&self, file: u32, tok: u32) -> Span {
+        let lo = self.toks.file_tok[file as usize] as usize;
+        let hi = self.toks.file_tok[file as usize + 1] as usize;
+        let starts = &self.toks.start[lo..hi];
+        let start = self.toks.start[tok as usize];
+        let end = self.lx.token_end(self.set.file(file as usize), &self.toks.kind[lo..hi], starts, tok as usize - lo) as% u32;
+        return Span.{ file: file, start: start, size: end - start };
+    }
+
+    fn in_clause(&self, tok: u32) -> bool {
+        for c in 0..self.st.req.rows() {
+            if diag_effects.edge_in_clause(self.st, self.tree, c as% u32, tok) { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn rows(g: &Src, m: &model.Module, found: &bfindings.TrapFindings) -> Rows {
+    let mut out = Rows.new();
+    if found.site.len() == 0 { return out; }
+    let names = bounds_report.Names.new(g.fl);
+    let root = files.root_pkg_idx(g.fl) as% u32;
+    let mut seen = umap.Map.new();
+    for i in 0..found.site.len() {
+        match g.token_at(&names, m, found.site[i]) {
+            Option.Some((file, tok)) => {
+                if g.fl.file_pkg[file as usize] != root || seen.get(tok as u64) != NONE { continue; }
+                seen.set(tok as u64, 0);
+                if g.in_clause(tok) { continue; }
+                out.at.push(g.span(file, tok));
+                for s in found.fact_sites.row(i) {
+                    match g.token_at(&names, m, *s) {
+                        Option.Some((ff, ft)) => {
+                            if ft != tok { out.facts.push(g.span(ff, ft)); }
+                        }
+                        Option.None => {}
+                    }
+                }
+                out.facts.end_row();
+            }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+pub fn emit(d: &mut diag.Diags, rows: &Rows) {
+    for i in 0..rows.at.len() {
+        d.begin(226, "");
+        for s in rows.facts.row(i) { d.role("fact", s.file, s.start, s.size); }
+        let p = rows.at[i];
+        d.end(p.file, p.start, p.size);
+    }
+}

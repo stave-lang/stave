@@ -289,19 +289,19 @@ pub fn push_why(o: &mut vec.Vec<u8>, g: &grammar.Grammar, form: u8, side: u8, r:
     }
 }
 
-struct Names {
+pub struct Names {
     names: ragged.Ragged<u8>,
     order: vec.Vec<u32>,
 }
 
 impl Names {
-    fn new(fl: &files.FileList) -> Names {
+    pub fn new(fl: &files.FileList) -> Names {
         let names = lw_asm.file_names(fl);
         let order = text.sorted(names.rows(), fn(a: u32, b: u32) -> bool { return text.cmp(names.row(a as usize), names.row(b as usize)) < 0; });
         return Names.{ names: names, order: order };
     }
 
-    fn file(&self, name: &[u8]) -> u32 {
+    pub fn file(&self, name: &[u8]) -> u32 {
         let mut lo: usize = 0;
         let mut hi = self.order.len();
         while lo < hi {

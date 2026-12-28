@@ -678,11 +678,21 @@ fix = { description = "give them with `::<..>` or annotate the binding: `let x: 
 code = "E0203"
 severity = "error"
 area = "types"
-rule = "literal out of range for its type; also overflow, division by zero, `MIN / -1`, and `MIN % -1` of an operation a const-expr evaluates (each in the operation's own type: a literal takes it from its chain), and case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array; case `malformed`: bad digits or suffix, an escape outside rule `Escape` of the grammar (`\\x80` and up included), or a char literal of other than one char; case `float`: a float literal beyond the finite range of its float type (case `no-wider` for `f64`, and for a literal `f64` cannot hold either: no wider type to offer); case `malformed-byte`: a byte or byte string literal with an escape outside rule `ByteEscape` (`\\u{..}` included), or a byte literal of other than one byte; case `byte`: one that holds a character above `\\x7F` written directly"
+rule = "literal out of range for its type; case `overflow`: an operation on constants whose result its type cannot hold, `MIN / -1` and `MIN % -1` included (each in the operation's own type: a literal takes it from its chain); case `div-zero`: `/` or `%` by a constant 0; both in a const-expr, and in a body also where no run comes; case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array; case `malformed`: bad digits or suffix, an escape outside rule `Escape` of the grammar (`\\x80` and up included), or a char literal of other than one char; case `float`: a float literal beyond the finite range of its float type (case `no-wider` for `f64`, and for a literal `f64` cannot hold either: no wider type to offer); case `malformed-byte`: a byte or byte string literal with an escape outside rule `ByteEscape` (`\\u{..}` included), or a byte literal of other than one byte; case `byte`: one that holds a character above `\\x7F` written directly"
 holes = { literal = "source", type = "type", min = "int", max = "int" }
 message = "literal `{literal}` is out of range for `{type}`"
 labels = [{ at = "primary", text = "does not fit in `{type}`" }]
 fix = { description = "write a value from {min} to {max}, or use a wider type than `{type}`" }
+
+[diag.cases.overflow]
+message = "`{literal}` overflows `{type}`"
+labels = [{ at = "primary", text = "the result does not fit in `{type}`" }]
+fix = { description = "use a type that holds the result, or name what is meant: `+%`, `-%`, `*%` wrap, `+|`, `-|`, `*|` saturate, `checked_add`, `checked_sub`, `checked_mul` return an `Option`" }
+
+[diag.cases.div-zero]
+message = "`{literal}` divides by zero"
+labels = [{ at = "primary", text = "the divisor is 0" }]
+fix = { description = "divide by a value other than 0" }
 
 [diag.cases.index]
 message = "index `{literal}` is out of range for `{type}`"
@@ -1195,6 +1205,15 @@ fix = { description = "end the range below {len} after `..=`, or at {len} or bel
 message = "range start {start} is past its end {end}"
 labels = [{ at = "primary", text = "a range that starts past its end" }]
 fix = { description = "write the lower bound first: a range counts up" }
+
+[[diag]]
+code = "E0226"
+severity = "error"
+area = "types"
+rule = "an index, sub-slice range, or vector load or store that is out of bounds whenever it is reached: what holds before it (constants, branches, clauses, loop bounds) proves by a chain of inequalities that its bounds check fails, so it panics `Bounds`; in the root package only; not in a generic fn, a closure with params, a kernel, or a contract clause, nor at a place shown dead; after every other error; one `fact` label per fact of the chain"
+message = "this always fails its bounds check"
+labels = [{ at = "primary", text = "out of bounds whenever this is reached" }, { at = "fact", text = "a fact of the proof" }]
+fix = { description = "correct the index, the range, or the length, or come here only where it is in bounds" }
 
 [[diag]]
 code = "E0300"
