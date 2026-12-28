@@ -1,4 +1,5 @@
 import Lean.Elab.Command
+import IrAudit.Axioms
 import StaveCore
 import Checked
 import Oracle
@@ -61,48 +62,13 @@ open Lean
 
 namespace Axioms
 
-def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
+open IrAudit.Axioms (allowed follow isTheorem isWritten)
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
    `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `Wasm, `WasmLeaf, `IrDrop, `Ptx, `PtxLeaf, `PtxThreads,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `StaveExtracted, `StaveSpecs, `StaveProofs]
-
-structure Seen where
-  names : NameSet := {}
-  axioms : List Name := []
-  hidden : List Name := []
-
-def library (env : Environment) (c : Name) : Option Name := do
-  let i ← env.getModuleIdxFor? c
-  let m ← env.header.moduleNames[i.toNat]?
-  let r := m.getRoot
-  if r ∈ libraries then some r else none
-
-def follow (env : Environment) : Nat → List Name → Seen → Seen
-  | 0, _, s => { s with hidden := `fuel :: s.hidden }
-  | _, [], s => s
-  | n + 1, c :: cs, s =>
-    if s.names.contains c then follow env n cs s
-    else
-      let s := { s with names := s.names.insert c }
-      match env.find? c with
-      | none => follow env n cs { s with hidden := c :: s.hidden }
-      | some info =>
-        let more := info.getUsedConstantsAsSet.toList
-        let s := match info with
-          | .axiomInfo _ => { s with axioms := c :: s.axioms }
-          | .opaqueInfo _ => if (library env c).isSome then { s with hidden := c :: s.hidden } else s
-          | _ => s
-        follow env n (more ++ cs) s
-
-def isTheorem : ConstantInfo → Bool
-  | .thmInfo _ => true
-  | _ => false
-
-def isWritten (env : Environment) (c : Name) : Bool :=
-  !c.isInternalDetail && !env.isProjectionFn c && (declRangeExt.find? (level := .server) env c).isSome
 
 def requiredTheorems : List Name :=
   [`Ir.eval_fin_sound, `Ir.eval_ask_sound, `Ir.eval_outOfFuel_sound, `Ir.eval_noChoice_sound,
@@ -247,8 +213,16 @@ def requiredTheorems : List Name :=
    `A64Safe.finishes,
    `A64Safe.strict_ok,
    `A64Safe.total_of,
+   `Ir.Code.run_gt_int,
+   `Ir.Code.run_le_int,
+   `Ir.Code.do_sub_u32,
+   `Ir.Code.Embed.spec,
+   `Ir.Code.Embed.callee,
    `StdNumProof.abs_diff_i32_spec,
    `StdNumProof.abs_diff_u64_gives,
+   `StdCmpSpec.windowFitU64_iff,
+   `StdCallProof.abs_diff_u64_callee,
+   `StdCallProof.is_ascii_digit_callee,
    `IrFormProof.is_alpha_spec,
    `IrFormProof.is_word_byte_gives]
 
@@ -267,7 +241,7 @@ run_cmd
         if isTheorem info then
           all := info.name :: all
           if isWritten env info.name then count := count.insert m.getRoot ((count.find? m.getRoot).getD 0 + 1)
-  let s := follow env 10000000 all {}
+  let s := follow env libraries 10000000 all {}
   let bad := s.axioms.filter (· ∉ allowed)
   unless bad.isEmpty do throwError "axioms outside the allowed three: {bad}"
   unless s.hidden.isEmpty do throwError "theorems rest on opaque definitions: {s.hidden}"
