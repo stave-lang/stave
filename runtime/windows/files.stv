@@ -1,0 +1,537 @@
+import runtime.errors;
+import runtime.files_console as console;
+import runtime.handles;
+import runtime.paths;
+import runtime.paths_text as text;
+import std.bytes;
+
+unsafe("signatures of fileapi.h, winbase.h, ioapiset.h, handleapi.h, and sysinfoapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn CreateFileW(path: *const u16, access: u32, share: u32, security: usize, how: u32, flags: u32, like: usize) -> usize without(alloc, trap, rec, lock);
+    fn ReadFile(file: usize, to: *mut u8, len: u32, done: *mut u32, overlapped: usize) -> i32 without(alloc, trap, rec, lock);
+    fn WriteFile(file: usize, data: *const u8, len: u32, done: *mut u32, overlapped: usize) -> i32 without(alloc, trap, rec, lock);
+    fn FlushFileBuffers(file: usize) -> i32 without(alloc, trap, rec, lock);
+    fn GetFileType(file: usize) -> u32 without(alloc, trap, rec, lock, block);
+    fn GetFileInformationByHandle(file: usize, info: *mut u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetFileInformationByHandleEx(file: usize, class: u32, info: *mut u64, len: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn SetFileInformationByHandle(file: usize, class: u32, info: *const u64, len: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetFileAttributesW(path: *const u16) -> u32 without(alloc, trap, rec, lock, block);
+    fn CreateDirectoryW(path: *const u16, security: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn DeviceIoControl(file: usize, code: u32, data: usize, len: u32, to: *mut u64, room: u32, done: *mut u32, overlapped: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn DuplicateHandle(owner: usize, handle: usize, taker: usize, fresh: *mut usize, access: u32, inherit: i32, options: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetCurrentProcess() -> usize without(alloc, trap, rec, io, lock, unsafe, block);
+    fn GetSystemTimeAsFileTime(time: *mut u64) without(alloc, trap, rec, lock, block);
+}
+
+const STDERR: i32 = 2;
+const IO_MAX: usize = 0x7FFF_F000;
+const AT_FDCWD: i32 = -100;
+const INVALID: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+const O_ACCESS: u32 = 3;
+const O_CREAT: u32 = 64;
+const O_EXCL: u32 = 128;
+const O_TRUNC: u32 = 512;
+const O_NOFOLLOW: u32 = 0x2_0000;
+const O_PATH: u32 = 0x20_0000;
+const AT_REMOVEDIR: u32 = 512;
+const AT_SYMLINK_NOFOLLOW: u32 = 256;
+const OWNER_WRITES: u32 = 128;
+
+pub const READS: u32 = 0x8000_0000;
+pub const WRITES: u32 = 0x4000_0000;
+pub const DELETES: u32 = 0x1_0000;
+pub const LOOKS: u32 = 0x80;
+const MARKS: u32 = 0x100;
+pub const SHARED: u32 = 7;
+pub const NEW: u32 = 1;
+pub const EXISTING: u32 = 3;
+const ALWAYS: u32 = 4;
+pub const FOLDERS: u32 = 0x200_0000;
+const LINK_ITSELF: u32 = 0x20_0000;
+
+const READONLY: u32 = 1;
+const DIRECTORY: u32 = 16;
+const PLAIN: u32 = 128;
+const REPARSE: u32 = 1024;
+pub const NO_FILE: u32 = 0xFFFF_FFFF;
+const SURROGATE: u32 = 0x2000_0000;
+const TAG_MOUNT: u32 = 0xA000_0003;
+const TAG_SYMLINK: u32 = 0xA000_000C;
+const RELATIVE: u32 = 1;
+
+const BASIC: u32 = 0;
+const DISPOSITION: u32 = 4;
+const END_OF_FILE: u32 = 6;
+const TAG: u32 = 9;
+const FOLDER_LIST: u32 = 14;
+const DISPOSITION_EX: u32 = 21;
+const RENAME_EX: u32 = 22;
+const DELETE_NOW: u64 = 1 | 2 | 16;
+const RENAME_OVER: u16 = 1 | 2 | 64;
+const REPLACE: u32 = 1;
+const GET_REPARSE: u32 = 0x9_00A8;
+
+const DISK: u32 = 1;
+const CHAR: u32 = 2;
+const PIPE: u32 = 3;
+const S_IFIFO: u32 = 0x1000;
+const S_IFCHR: u32 = 0x2000;
+const S_IFDIR: u32 = 0x4000;
+const S_IFREG: u32 = 0x8000;
+const S_IFLNK: u32 = 0xA000;
+const TICKS: u64 = 10_000_000;
+const TO_1970: u64 = 11_644_473_600;
+
+const LIST: usize = 1024;
+const LIST_NAME: usize = 68;
+const DIRENT_NAME: usize = 19;
+const LINK: usize = 2048;
+const SAME_ACCESS: u32 = 2;
+
+pub fn write_to(h: usize, b: &[u8]) -> isize without(trap) {
+    if b.len() == 0 { return 0; }
+    let n = if b.len() > IO_MAX then IO_MAX else b.len();
+    let mut done: u32 = 0;
+    let r = unsafe("the call reads at most n bytes of b, which lives through it, and writes one u32 into a local; no OVERLAPPED is given") WriteFile(h, bytes.addr(b) as *const u8, n as% u32, &mut done as *mut u32, 0);
+    if r == 0 { return errors.failed(); }
+    return if done == 0 then -errors.EAGAIN else done as isize;
+}
+
+pub fn write(fd: i32, b: &[u8]) -> isize without(trap) {
+    match handles.of(fd) {
+        Result.Ok(h) => { return if handles.console(fd) then console.write(fd, h, b) else write_to(h, b); }
+        Result.Err(e) => { return e; }
+    }
+}
+
+pub fn report(b: &[u8]) {
+    let mut left = b;
+    while left.len() > 0 {
+        let r = write(STDERR, left);
+        if r <= 0 || (r as% usize) >= left.len() { return; }
+        left = &left[(r as% usize)..left.len()];
+    }
+}
+
+pub fn close(fd: i32) -> isize {
+    return handles.close(fd);
+}
+
+fn lent(to: &mut bytes.Room) -> &mut [u8] from to {
+    let mut parts: [usize; 2] = [to.at() as usize, to.left()];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [u8];
+    return unsafe("view: a slice reference is (data pointer, length); to lends its left() bytes from at() exclusively while the result lives") q.read();
+}
+
+pub struct File {
+    h: usize,
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.h != 0 { handles.shut(self.h); }
+    }
+}
+
+impl File {
+    pub unsafe("h is an open handle, and the File is the only name of it from now on")
+    fn owned(h: usize) -> File {
+        return File.{ h: h };
+    }
+
+    pub fn at(&self) -> usize {
+        return self.h;
+    }
+
+    fn numbered(self) -> isize {
+        let mut me = self;
+        let h = me.h;
+        me.h = 0;
+        return handles.put(h);
+    }
+
+    fn attributes(&self) -> (u32, u32) {
+        let mut d: [u64; 1] = [0];
+        let r = unsafe("the call writes one FILE_ATTRIBUTE_TAG_INFO of 8 bytes into a local") GetFileInformationByHandleEx(self.h, TAG, &mut d as *mut [u64; 1] as *mut u64, 8);
+        return if r == 0 then (0, 0) else (d[0] as% u32, if d[0] as% u32 & REPARSE != 0 then (d[0] >> 32) as% u32 else 0);
+    }
+
+    fn set(&self, class: u32, info: &[u64]) -> i32 {
+        let len = info.len() * 8;
+        return unsafe("the call reads the len bytes of info, which is as long as the record of its class") SetFileInformationByHandle(self.h, class, &info[0] as *const u64, len as% u32);
+    }
+}
+
+pub fn open_at(w: &paths.Wide, access: u32, share: u32, how: u32, flags: u32) -> Result<File, u32> {
+    let h = unsafe("the path ends in 0 and lives through the call; no security record and no template is given") CreateFileW(w.ptr(), access, share, 0, how, flags, 0);
+    return if h == INVALID then Result.Err(errors.last()) else Result.Ok(File.{ h: h });
+}
+
+pub fn attributes_of(w: &paths.Wide) -> u32 {
+    return unsafe("the path ends in 0 and lives through the call") GetFileAttributesW(w.ptr());
+}
+
+fn is_link(tag: u32) -> bool {
+    return tag & SURROGATE != 0;
+}
+
+fn is_folder(attributes: u32) -> bool {
+    return attributes != NO_FILE && attributes & DIRECTORY != 0;
+}
+
+fn place(dirfd: i32, path: &bytes.CStr) -> Result<paths.Wide, isize> {
+    if dirfd == AT_FDCWD { return paths.full(path.text()); }
+    return paths.within(handles.of(dirfd)?, path.text());
+}
+
+fn flat(r: Result<isize, isize>) -> isize {
+    return match r { Result.Ok(x) => x, Result.Err(e) => e };
+}
+
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    let Result.Ok(h) = handles.of(fd) else { return -errors.EBADF; };
+    if to.left() == 0 { return 0; }
+    if handles.console(fd) {
+        let r = console.read(h, lent(to));
+        return unsafe("view: read put r bytes into the slice that lent gave it, at most its length, or r is an error") to.took(r);
+    }
+    let (p, n) = (to.at(), to.left().min(IO_MAX));
+    loop {
+        let mut done: u32 = 0;
+        let r = unsafe("to lends the n bytes from p exclusively, and the call writes at most those and one u32 into a local; no OVERLAPPED is given") ReadFile(h, p, n as% u32, &mut done as *mut u32, 0);
+        let e = if r != 0 then 0 else errors.last();
+        if e == 0 && done == 0 && kind_of(h) == PIPE { continue; }
+        if e == 0 || e == errors.MORE_DATA { return unsafe("view: the call wrote done bytes from p on, at most n, which is at most left()") to.took((done as usize).min(n) as% isize); }
+        if e == errors.BROKEN_PIPE || e == errors.HANDLE_EOF || e == errors.NOT_CONNECTED { return 0; }
+        if e == errors.NO_DATA { return -errors.EAGAIN; }
+        return if holds_folder(h) then -errors.EISDIR else -errors.linux(e);
+    }
+}
+
+fn kind_of(h: usize) -> u32 {
+    return unsafe("the call takes a handle and no memory") GetFileType(h);
+}
+
+fn holds_folder(h: usize) -> bool {
+    let mut f = File.{ h: h };
+    let (a, _) = f.attributes();
+    f.h = 0;
+    return is_folder(a);
+}
+
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    return flat(open_number(place(dirfd, path), flags, mode));
+}
+
+fn open_number(w: Result<paths.Wide, isize>, flags: u32, mode: u32) -> Result<isize, isize> {
+    return Result.Ok(open(&w?, flags, mode)?.numbered());
+}
+
+fn open(w: &paths.Wide, flags: u32, mode: u32) -> Result<File, isize> {
+    let itself = if flags & O_NOFOLLOW != 0 then LINK_ITSELF else 0;
+    if flags & O_PATH != 0 { return checked(open_at(w, LOOKS, SHARED, EXISTING, FOLDERS | itself)); }
+    let way = flags & O_ACCESS;
+    let access = LOOKS | (if way == 0 then READS else if way == 1 then WRITES else READS | WRITES);
+    let how = if flags & O_CREAT == 0 then EXISTING else if flags & O_EXCL != 0 then NEW else ALWAYS;
+    let kind = (if way == 0 then FOLDERS else 0) | (if how != EXISTING && mode & OWNER_WRITES == 0 then READONLY else PLAIN);
+    let got: Result<File, isize> = match open_at(w, access, SHARED, how, kind | itself) { Result.Ok(x) => Result.Ok(x), Result.Err(e) => Result.Err(refused(w, e, how)) };
+    let mut f = got?;
+    if itself != 0 {
+        let (_, tag) = f.attributes();
+        if is_link(tag) { return Result.Err(-errors.ELOOP); }
+        if tag != 0 { f = checked(open_at(w, access, SHARED, EXISTING, kind))?; }
+    }
+    if flags & O_TRUNC != 0 && f.set(END_OF_FILE, &[0u64]) == 0 && kind_of(f.h) == DISK { return Result.Err(errors.failed()); }
+    return Result.Ok(f);
+}
+
+pub fn checked(r: Result<File, u32>) -> Result<File, isize> {
+    return match r { Result.Ok(f) => Result.Ok(f), Result.Err(e) => Result.Err(-errors.linux(e)) };
+}
+
+pub fn failed_with(r: &Result<File, u32>, code: u32) -> bool {
+    return match r { Result.Ok(_) => false, Result.Err(e) => *e == code };
+}
+
+fn refused(w: &paths.Wide, e: u32, how: u32) -> isize {
+    if e == errors.ACCESS_DENIED && is_folder(attributes_of(w)) { return if how == NEW then -errors.EEXIST else -errors.EISDIR; }
+    return -errors.linux(e);
+}
+
+pub fn fsync(fd: i32) -> isize {
+    let Result.Ok(h) = handles.of(fd) else { return -errors.EBADF; };
+    if kind_of(h) != DISK { return -errors.EINVAL; }
+    return errors.done(unsafe("the call takes a handle and no memory") FlushFileBuffers(h));
+}
+
+fn basic(h: usize, d: &mut [u64; 5]) -> i32 {
+    return unsafe("the call writes one FILE_BASIC_INFO of 40 bytes into d, lent exclusively") GetFileInformationByHandleEx(h, BASIC, d as *mut [u64; 5] as *mut u64, 40);
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    let Result.Ok(h) = handles.of(fd) else { return -errors.EBADF; };
+    let mut d: [u64; 5] = [0; 5];
+    if basic(h, &mut d) == 0 { return errors.failed(); }
+    let was = d[4] as% u32;
+    if was & DIRECTORY != 0 { return 0; }
+    let now = (was & ~READONLY) | (if mode & OWNER_WRITES == 0 then READONLY else 0);
+    if now == was { return 0; }
+    let mut f = File.{ h: h };
+    let r = errors.done(f.set(BASIC, &[0u64, 0, 0, 0, (if now == 0 then PLAIN else now) as u64]));
+    f.h = 0;
+    return r;
+}
+
+fn put(st: &mut [u8; 144], at: usize, v: u64, n: usize) {
+    for k in 0..n { st[at + k] = (v >> ((k * 8) as u64)) as% u8; }
+}
+
+fn put_time(st: &mut [u8; 144], at: usize, ticks: u64) {
+    put(st, at, ticks / TICKS -% TO_1970, 8);
+    put(st, at + 8, ticks % TICKS * 100, 8);
+}
+
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    let Result.Ok(h) = handles.of(fd) else { return -errors.EBADF; };
+    for k in 0..144usize { st[k] = 0; }
+    let kind = kind_of(h);
+    if kind == PIPE || kind == CHAR {
+        put(st, 16, (if kind == PIPE then S_IFIFO | 0o600 else S_IFCHR | 0o666) as u64, 4);
+        put(st, 20, 1, 4);
+        return 0;
+    }
+    let mut d: [u32; 13] = [0; 13];
+    let r = unsafe("the call writes one BY_HANDLE_FILE_INFORMATION of 52 bytes into a local") GetFileInformationByHandle(h, &mut d as *mut [u32; 13] as *mut u32);
+    if r == 0 { return errors.failed(); }
+    let mut f = File.{ h: h };
+    let (_, tag) = f.attributes();
+    f.h = 0;
+    let perm: u32 = if d[0] & READONLY != 0 then 0o444 else 0o644;
+    let mode = if is_link(tag) then S_IFLNK | 0o777 else if d[0] & DIRECTORY != 0 then S_IFDIR | 0o755 else S_IFREG | perm;
+    put(st, 0, d[7] as u64, 8);
+    put(st, 8, two(d[12], d[11]), 8);
+    put(st, 16, mode as u64, 4);
+    put(st, 20, d[10] as u64, 4);
+    put(st, 48, two(d[9], d[8]), 8);
+    put_time(st, 72, two(d[3], d[4]));
+    put_time(st, 88, two(d[5], d[6]));
+    let mut b: [u64; 5] = [0; 5];
+    put_time(st, 104, if basic(h, &mut b) != 0 && b[3] != 0 then b[3] else two(d[5], d[6]));
+    return 0;
+}
+
+fn two(low: u32, high: u32) -> u64 {
+    return low as u64 | (high as u64) << 32;
+}
+
+fn long_at(u: &[u16], at: usize) -> usize {
+    return u[at] as usize | (u[at + 1] as usize) << 16;
+}
+
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    let Result.Ok(h) = handles.of(fd) else { return -errors.EBADF; };
+    return match entries(h, lent(to)) {
+        Result.Ok(n) => unsafe("view: entries wrote the first n bytes of the slice that lent gave it") to.took(n as% isize),
+        Result.Err(e) => e,
+    };
+}
+
+fn entries(h: usize, to: &mut [u8]) -> Result<usize, isize> {
+    if to.len() < LIST { return Result.Err(-errors.EINVAL); }
+    let len = (to.len() / 2).min(LIST * 16) & ~7usize;
+    let mut w = paths.wide(len / 2)?;
+    let u = w.all();
+    let r = unsafe("the call writes records of FILE_FULL_DIR_INFO into the len bytes of u, lent exclusively and aligned to 8") GetFileInformationByHandleEx(h, FOLDER_LIST, &mut u[0] as *mut u16 as *mut u64, len as% u32);
+    if r == 0 {
+        let e = errors.last();
+        if e == errors.NO_MORE_FILES || e == errors.FILE_NOT_FOUND { return Result.Ok(0); }
+        return Result.Err(if holds_folder(h) then -errors.linux(e) else -errors.ENOTDIR);
+    }
+    let mut at: usize = 0;
+    let mut n: usize = 0;
+    loop {
+        let name = at + LIST_NAME / 2;
+        if name > u.len() { return Result.Err(-errors.EIO); }
+        let end = name + long_at(u, at + 30) / 2;
+        if end > u.len() || to.len() - n < DIRENT_NAME { return Result.Err(-errors.EIO); }
+        let Option.Some(size) = text.narrow(&u[name..end], &mut to[n + DIRENT_NAME..to.len()]) else { return Result.Err(-errors.EIO); };
+        let all = (DIRENT_NAME + size + 8) & ~7usize;
+        if to.len() - n < all { return Result.Err(-errors.EIO); }
+        for k in DIRENT_NAME + size..all { to[n + k] = 0; }
+        for k in 0..16usize { to[n + k] = 0; }
+        to[n + 16] = all as% u8;
+        to[n + 17] = (all >> 8) as% u8;
+        let attributes = long_at(u, at + 28) as% u32;
+        let tag = if attributes & REPARSE != 0 then long_at(u, at + 32) as% u32 else 0;
+        to[n + 18] = if is_link(tag) then 10 else if attributes & DIRECTORY != 0 then 4 else 8;
+        n = n + all;
+        let step = long_at(u, at);
+        if step == 0 { return Result.Ok(n); }
+        at = at + step / 2;
+    }
+}
+
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    return match link_target(place(dirfd, path), lent(to)) {
+        Result.Ok(n) => unsafe("view: link_target wrote the first n bytes of the slice that lent gave it") to.took(n as% isize),
+        Result.Err(e) => e,
+    };
+}
+
+fn link_target(w: Result<paths.Wide, isize>, to: &mut [u8]) -> Result<usize, isize> {
+    let f = checked(open_at(&w?, 0, SHARED, EXISTING, FOLDERS | LINK_ITSELF))?;
+    let mut d = paths.wide(LINK * 4)?;
+    let u = d.all();
+    let mut done: u32 = 0;
+    let r = unsafe("the call writes at most the bytes of u, lent exclusively and aligned to 8, and one u32 into a local; no OVERLAPPED is given") DeviceIoControl(f.h, GET_REPARSE, 0, 0, &mut u[0] as *mut u16 as *mut u64, (LINK * 8) as% u32, &mut done as *mut u32, 0);
+    if r == 0 { return Result.Err(errors.failed()); }
+    let tag = long_at(u, 0) as% u32;
+    if tag != TAG_SYMLINK && tag != TAG_MOUNT { return Result.Err(-errors.EINVAL); }
+    let base: usize = if tag == TAG_SYMLINK then 10 else 8;
+    let mut lo = base + (u[4] / 2) as usize;
+    let hi = lo + (u[5] / 2) as usize;
+    if hi > u.len() { return Result.Err(-errors.EIO); }
+    let plain = tag == TAG_SYMLINK && u[8] as u32 & RELATIVE != 0;
+    if !plain && hi - lo > 6 && u[lo] == text.BACKSLASH && u[lo + 1] == 63 && u[lo + 2] == 63 && u[lo + 3] == text.BACKSLASH {
+        if u[lo + 5] == 58 {
+            lo = lo + 4;
+        } else if hi - lo > 7 && u[lo + 4] == 85 && u[lo + 5] == 78 && u[lo + 6] == 67 && u[lo + 7] == text.BACKSLASH {
+            lo = lo + 6;
+            u[lo] = text.BACKSLASH;
+        } else {
+            u[lo + 1] = text.BACKSLASH;
+        }
+    }
+    let mut n: usize = 0;
+    let mut i = lo;
+    while i < hi && n < to.len() {
+        let next = i + (if text.pair(&u[0..hi], i) then 2 else 1);
+        let mut small: [u8; 8] = [0; 8];
+        let Option.Some(m) = text.narrow(&u[i..next], &mut small) else { return Result.Err(-errors.EIO); };
+        for k in 0..m.min(to.len() - n) { to[n + k] = small[k]; }
+        n = (n + m).min(to.len());
+        i = next;
+    }
+    return Result.Ok(n);
+}
+
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    return if flags != 0 then -errors.EINVAL else flat(rename(place(olddir, old), place(newdir, new)));
+}
+
+fn rename(old: Result<paths.Wide, isize>, new: Result<paths.Wide, isize>) -> Result<isize, isize> {
+    let source = old?;
+    let to = new?;
+    let f = checked(open_at(&source, DELETES | LOOKS, SHARED, EXISTING, FOLDERS | LINK_ITSELF))?;
+    let (a, tag) = f.attributes();
+    let folder = is_folder(a) && !is_link(tag);
+    let over = attributes_of(&to);
+    if over != NO_FILE && over & REPARSE == 0 && is_folder(over) != folder { return Result.Err(if folder then -errors.ENOTDIR else -errors.EISDIR); }
+    let name = to.text();
+    let len = 20 + name.len() * 2 + 2;
+    let mut w = paths.wide(len / 2 + 4)?;
+    let u = w.all();
+    u[0] = RENAME_OVER;
+    u[8] = (name.len() * 2) as% u16;
+    u[9] = ((name.len() * 2) >> 16) as% u16;
+    for k in 0..name.len() { u[10 + k] = name[k]; }
+    let r = unsafe("u holds one FILE_RENAME_INFO of len bytes: flags, no root folder, the length of the name, and the name with its 0") SetFileInformationByHandle(f.h, RENAME_EX, &u[0] as *const u16 as *const u64, len as% u32);
+    if r != 0 { return Result.Ok(0); }
+    let e = errors.last();
+    if !too_new(e) { return Result.Err(-errors.linux(e)); }
+    return Result.Ok(errors.done(unsafe("both paths end in 0 and live through the call") MoveFileExW(source.ptr(), to.ptr(), REPLACE)));
+}
+
+fn too_new(e: u32) -> bool {
+    return e == errors.INVALID_PARAMETER || e == errors.NOT_SUPPORTED || e == errors.INVALID_FUNCTION;
+}
+
+pub fn make(w: &paths.Wide) -> i32 {
+    return unsafe("the path ends in 0 and lives through the call; no security record is given") CreateDirectoryW(w.ptr(), 0);
+}
+
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, _mode: u32) -> isize {
+    return match place(dirfd, path) { Result.Ok(w) => make_all(w), Result.Err(e) => e };
+}
+
+fn make_all(path: paths.Wide) -> isize {
+    let mut w = path;
+    let root = paths.root(w.text());
+    if root == w.len() { return -errors.EEXIST; }
+    if make(&w) != 0 { return 0; }
+    let mut e = errors.last();
+    if e == errors.PATH_NOT_FOUND {
+        for i in root..w.len() {
+            if w.text()[i] != text.BACKSLASH { continue; }
+            w.mark(i, 0);
+            let _ = make(&w);
+            w.mark(i, text.BACKSLASH);
+        }
+        if make(&w) != 0 { return 0; }
+        e = errors.last();
+    }
+    return if attributes_of(&w) != NO_FILE then -errors.EEXIST else -errors.linux(e);
+}
+
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return flat(remove(place(dirfd, path), flags & AT_REMOVEDIR != 0));
+}
+
+fn remove(w: Result<paths.Wide, isize>, folder: bool) -> Result<isize, isize> {
+    let path = w?;
+    let itself = FOLDERS | LINK_ITSELF;
+    let mut r = open_at(&path, DELETES | LOOKS | MARKS, SHARED, EXISTING, itself);
+    if failed_with(&r, errors.ACCESS_DENIED) { r = open_at(&path, DELETES | LOOKS, SHARED, EXISTING, itself); }
+    let f = checked(r)?;
+    let (a, tag) = f.attributes();
+    if (is_folder(a) && !is_link(tag)) != folder { return Result.Err(if folder then -errors.ENOTDIR else -errors.EISDIR); }
+    return Result.Ok(gone(&f, a));
+}
+
+pub fn gone(f: &File, attributes: u32) -> isize {
+    if f.set(DISPOSITION_EX, &[DELETE_NOW]) != 0 { return 0; }
+    let e = errors.last();
+    if !too_new(e) { return -errors.linux(e); }
+    if attributes & READONLY != 0 { let _ = f.set(BASIC, &[0u64, 0, 0, 0, PLAIN as u64]); }
+    return errors.done(f.set(DISPOSITION, &[1u64]));
+}
+
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return flat(touch(place(dirfd, path), flags));
+}
+
+fn touch(w: Result<paths.Wide, isize>, flags: u32) -> Result<isize, isize> {
+    let itself = if flags & AT_SYMLINK_NOFOLLOW != 0 then LINK_ITSELF else 0;
+    let f = checked(open_at(&w?, MARKS, SHARED, EXISTING, FOLDERS | itself))?;
+    let mut now: u64 = 0;
+    unsafe("the call writes one FILETIME of 8 bytes into a local") { GetSystemTimeAsFileTime(&mut now as *mut u64); }
+    return Result.Ok(errors.done(f.set(BASIC, &[0u64, now, now, 0, 0])));
+}
+
+pub fn chdir(_path: &bytes.CStr) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn ppoll(_fds: &mut [u32], _ts: Option<&mut [i64; 2]>) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn pipe2(_fds: &mut [i32; 2], _flags: u32) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn inheritable(h: usize) -> Result<usize, isize> {
+    let me = GetCurrentProcess();
+    let mut fresh: usize = 0;
+    let r = unsafe("the call writes one handle into a local, a second name of what h names") DuplicateHandle(me, h, me, &mut fresh as *mut usize, 0, 1, SAME_ACCESS);
+    return if r == 0 then Result.Err(errors.failed()) else Result.Ok(fresh);
+}
+
+pub fn dup3(_oldfd: i32, _newfd: i32, _flags: u32) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn dup_min(_fd: i32, _min: i32) -> isize {
+    return -errors.ENOSYS;
+}

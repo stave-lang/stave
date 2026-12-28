@@ -850,7 +850,7 @@ fn alt_entry(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         }
     }
     let skip = g.a.new_label();
-    if profile.is_darwin(g.m.target) {
+    if profile.block_in_x28(g.m.target) {
         cg.ck(g.a.mov(cg.X, cg.s16(), cg.xr(28)))?;
     } else if g.m.target == profile.TARGET_NONE {
         cg.ck(g.a.mrs_tpidr_el1(cg.s16()))?;
@@ -2444,9 +2444,22 @@ fn pass_stack_arg(g: &mut cg.Cg, pt: abi.Ty, o: cg.Opnd, so: i64) -> Result<(), 
     }
 }
 
+fn fp_to_x(g: &mut cg.Cg, n: u8, o: cg.Opnd, s: abi.Sc) -> Result<(), cg.Fault> {
+    if o.kind != model.O_VALUE { return load_to_x(g, cg.xr(n), o); }
+    match g.cached(o.id) {
+        Option.Some(r) => { return cg.ck(g.a.fmov_to_gpr(s.fp(), cg.xr(n), cg.vr(r))); }
+        Option.None => { return g.ld(if s.bits() == 32 then inst.MemSize.W else inst.MemSize.X, false, cg.xr(n), cg.SP, g.home(o.id)); }
+    }
+}
+
 fn pass_reg_arg(g: &mut cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Result<(), cg.Fault> {
     match loc {
-        abi.Loc.X(n) => { return load_to_x(g, cg.xr(n), o); }
+        abi.Loc.X(n) => {
+            match pt {
+                abi.Ty.Sc(s) if s.is_fp() => { return fp_to_x(g, n, o, s); }
+                _ => { return load_to_x(g, cg.xr(n), o); }
+            }
+        }
         abi.Loc.V(n) => {
             match pt {
                 abi.Ty.Vec(vt) => { return g.load_vec(cg.vr(n), o, vt); }
@@ -3024,7 +3037,8 @@ fn call_c_slot(
         return Result.Err(cg.bad("call argument count"));
     }
     let mut locs = vec.Vec::<abi.Arg>.new();
-    if variadic && n > fixed.len() {
+    let by_windows = variadic && profile.is_windows(g.m.target);
+    if by_windows || (variadic && n > fixed.len()) {
         let mut extra = vec.Vec::<abi.Ty>.with_capacity(n - fixed.len());
         for k in fixed.len()..n {
             let o = g.opnd(args.lo + (k as% u32));
@@ -3043,7 +3057,7 @@ fn call_c_slot(
                 return Result.Err(cg.bad("unsupported variadic argument"));
             }
         }
-        let _ = abi.classify_param_ids_var(g.cx.tys.as_slice(), fixed, extra.as_slice(), &mut locs);
+        let _ = if by_windows then abi.classify_var_windows(n, &mut locs) else abi.classify_param_ids_var(g.cx.tys.as_slice(), fixed, extra.as_slice(), &mut locs);
         pass_args_var(g, locs.as_slice(), fixed, extra.as_slice(), args)?;
     } else {
         let _ = abi.classify_param_ids(g.cx.tys.as_slice(), fixed, false, &mut locs);
@@ -3093,6 +3107,7 @@ fn inst_call(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let variadic = (g.m.fn_flags.as_slice()[gf] & model.F_VARIADIC) != 0;
         let mut params = vec.Vec::<u32>.new();
         params.extend_from_slice(g.m.fn_params.row(gf));
+        if profile.is_windows(g.m.target) { return call_c_slot(g, isym, 0, params.as_slice(), variadic, ret_tid, a.rest(1), res); }
         return call_c_darwin(g, isym, params.as_slice(), variadic, ret_tid, a.rest(1), res);
     }
     if gf < g.cx.c_slot_off.len() && g.cx.c_slot_off[gf] >= 0 {

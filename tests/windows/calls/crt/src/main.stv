@@ -1,0 +1,37 @@
+import msvcrt;
+import std.atomic;
+import std.io;
+import std.string;
+
+static WRONG: atomic.U64 = atomic.U64.new(0);
+
+fn round(i: u64) {
+    let n = i as% i32;
+    let x = i as~ f64;
+    let a = msvcrt.ints(n, 5, 6, i, 7, -8);
+    if !a.as_bytes().eq(f"{n} 5 6 {i} 7 -8".as_bytes()) { let _ = WRONG.fetch_add(1); }
+    let b = msvcrt.floats(x, 0.5, 0.25, x);
+    if !b.as_bytes().eq(f"{i}.000 0.500 0.250 {i}.000".as_bytes()) { let _ = WRONG.fetch_add(1); }
+    if msvcrt.scaled(x, 3) != x * 8.0 { let _ = WRONG.fetch_add(1); }
+}
+
+fn main() {
+    let a = msvcrt.ints(-1, -5_000_000_000, 4_000_000_000, 18_000_000_000_000_000_000, 2_147_483_647, -9);
+    io.print(f"{a}\n");
+    let b = msvcrt.floats(0.5, -1.25, 1000.0, 0.001);
+    io.print(f"{b}\n");
+    let c = msvcrt.mixed(1.5, -2, 2.5, b"..abcdef", 3_000_000_000, -4.75);
+    io.print(f"{c}\n");
+    let d = msvcrt.scaled(0.75, 10);
+    let e = msvcrt.power(2.0, 0.5);
+    let near = e > 1.414213562 && e < 1.414213563;
+    io.print(f"{d} {near}\n");
+    scope {
+        for _ in 0u64..4 {
+            spawn { for i in 0u64..2000 { round(i); } }
+        }
+        for i in 0u64..2000 { round(i); }
+    }
+    let wrong = WRONG.load();
+    io.print(f"wrong {wrong}\n");
+}

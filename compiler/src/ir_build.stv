@@ -7,6 +7,7 @@ import lw;
 import lw_gpu;
 import lw_stack;
 import macos_link;
+import windows_link;
 import manifest_check;
 import native;
 import paths;
@@ -529,6 +530,10 @@ pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut st
     return Result.Ok(false);
 }
 
+pub fn program_file(target: u32, name: string.String) -> string.String {
+    return if bytes.is_windows_target(target) && !text.ends_with(name.as_bytes(), mem.str_bytes(".exe")) then f"{name}.exe" else name;
+}
+
 pub fn valid_output_name(b: &[u8]) -> bool {
     if b.len() == 0 || (b.len() == 1 && b[0] == 46) || (b.len() == 2 && b[0] == 46 && b[1] == 46) { return false; }
     if b[0] == 45 { return false; }
@@ -925,6 +930,27 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
         out.link_ns = time.now_ns() - t_emitted;
         return Result.Ok(linked);
     }
+    if bytes.is_windows_target(rm.target) {
+        if gpu_opts.want_map {
+            fmt_cmd.push_refusal(err, "codegen", mem.str_bytes("--dump=map is not supported for the Windows targets"));
+            return Result.Err(EXIT_USAGE);
+        }
+        if gpu.count() > 0 {
+            fmt_cmd.push_refusal(err, "codegen", mem.str_bytes("a program with GPU kernels is not supported for the Windows targets"));
+            return Result.Err(EXIT_USAGE);
+        }
+        if gpu_opts.bare.objects.len() > 0 {
+            bytes.push_str(err, "stave: --object takes ELF object files, which a Windows program cannot hold\n");
+            return Result.Err(EXIT_USAGE);
+        }
+        let mut no_map: Option<a64_map.Map> = Option.None;
+        let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut no_map, err, out)?;
+        let t_emitted = t_start + out.codegen_ns;
+        let main_stack = main_stack_of(&out.rep);
+        let linked = windows_link.link(rm, &img, main_stack, err)?;
+        out.link_ns = time.now_ns() - t_emitted;
+        return Result.Ok(linked);
+    }
     let mut map_data: Option<a64_map.Map> = if gpu_opts.want_map then Option.Some(a64_map.Map.new()) else Option.None;
     let (img, _) = emit_native(rm, gpu, release, &gpu_opts.bare, t_start, &mut map_data, err, out)?;
     let t_emitted = t_start + out.codegen_ns;
@@ -953,6 +979,18 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     }
 }
 
+fn main_stack_of(rep: &Option<stack.Report>) -> u64 {
+    match rep {
+        Option.Some(r) => {
+            let mut rf = vec.Vec::<u32>.new();
+            let mut rn = vec.Vec::<u64>.new();
+            let (all, main) = r.table(&[false], &mut rf, &mut rn);
+            return if main != 0 then main else all;
+        }
+        Option.None => { return 0; }
+    }
+}
+
 pub fn drop_unused(m: &mut model.Module, all_fns: bool) -> usize {
     let elsewhere = bytes.is_wasm_target(m.target) || bytes.is_gpu_target(m.target);
     return if all_fns || elsewhere || m.mode != model.MODE_RELEASE then 0 else reached.drop_unused(m);
@@ -972,9 +1010,12 @@ fn native_machine(target: u32, err: &mut vec.Vec<u8>) -> Result<u8, i32> {
 
 fn emit_native(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, bare: &BareMetalOpts, t_start: u64, map_data: &mut Option<a64_map.Map>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
     let mach = native_machine(rm.target, err)?;
-    let mut opts = if bytes.is_macos_target(rm.target) then image.Options.object(mach) else if release then image.Options.release(mach) else image.Options.debug(mach);
+    let by_loader = bytes.is_macos_target(rm.target) || bytes.is_windows_target(rm.target);
+    let mut opts = if by_loader then image.Options.object(mach) else if release then image.Options.release(mach) else image.Options.debug(mach);
     if bytes.is_macos_target(rm.target) {
         opts.page_size = 0x4000;
+        opts.gnu_stack = false;
+    } else if bytes.is_windows_target(rm.target) {
         opts.gnu_stack = false;
     } else if bytes.is_none_target(rm.target) {
         opts.gnu_stack = false;
@@ -1164,7 +1205,7 @@ pub struct SharedEntry {
 }
 
 pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32) -> Option<SharedEntry> {
-    if bytes.is_wasm_target(rm.target) || bytes.is_gpu_target(rm.target) || rm.has_stack { return Option.None; }
+    if bytes.is_wasm_target(rm.target) || bytes.is_gpu_target(rm.target) || rm.has_stack || bytes.is_windows_target(rm.target) { return Option.None; }
     if (main as usize) >= rm.fns() || !rm.has_body(main as usize) { return Option.None; }
     let mut unit = true;
     match stubs.main_unit(&*rm, main) {
@@ -1310,7 +1351,7 @@ pub fn run(base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) ->
         Option.Some(p) => { out_path = p; }
         Option.None => {
             match default_out(file.as_str()) {
-                Result.Ok(p) => { out_path = p; }
+                Result.Ok(p) => { out_path = program_file(m.target, p); }
                 Result.Err(msg) => {
                     io.eprint(f"stave: {msg}\n");
                     return EXIT_USAGE;

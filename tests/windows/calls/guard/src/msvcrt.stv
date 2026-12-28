@@ -1,0 +1,8 @@
+unsafe("signature of string.h for msvcrt.dll") extern "C" {
+    fn strlen(p: usize) -> usize;
+}
+
+pub unsafe("p is the address of a C string, or the test wants the fault")
+fn length(p: usize) -> i32 {
+    return unsafe("as above") strlen(p) as% i32;
+}

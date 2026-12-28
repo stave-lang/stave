@@ -1,0 +1,23 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import version;
+
+unsafe("signature of errhandlingapi.h") extern "C" {
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let _ = unsafe("the mode is a number: no window for a bad library") SetErrorMode(3);
+    if env.count() > 1 { return if version.has_none() then 5i32 else 6; }
+    let temp = env.var("TEMP").unwrap();
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    let planted = f"{temp}/version.dll";
+    io.write_file(&planted, b"no library").unwrap();
+    let exit = process.run_image("plant", image.as_slice(), &args, "", true, 0).unwrap().exit;
+    io.remove_file(&planted).unwrap();
+    io.print(f"child {exit}\n");
+    return 0;
+}

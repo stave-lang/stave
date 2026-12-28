@@ -1,0 +1,50 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+unsafe("signatures of synchapi.h; a SECURITY_ATTRIBUTES is three words") extern "C" {
+    fn CreateEventW(security: *const [u64; 3], manual: i32, set: i32, name: usize) -> usize without(alloc, trap);
+    fn SetEvent(event: usize) -> i32 without(alloc, trap);
+    fn WaitForSingleObject(handle: usize, ms: u32) -> u32 without(alloc, trap);
+}
+
+const EVENTS: usize = 20;
+
+fn number(b: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..b.len() { n = n * 10 + ((b[i] - 48) as usize); }
+    return n;
+}
+
+fn is_set(event: usize) -> bool {
+    return unsafe("event is an open event of this process") WaitForSingleObject(event, 0) == 0;
+}
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        for i in 1..env.count() {
+            let _ = unsafe("the number names an event of the parent, or nothing here: then the call fails") SetEvent(number(env.arg(i).unwrap().as_bytes()));
+        }
+        return 7;
+    }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let inherited: [u64; 3] = [24, 0, 1];
+    let mut events: [usize; 20] = [0; 20];
+    let mut args = vec.Vec::<string.String>.new();
+    for k in 0..EVENTS {
+        let e = unsafe("the attributes are a local; the event has no name and stays open") CreateEventW(&inherited as *const [u64; 3], 1, 0, 0);
+        if e == 0 { return 1; }
+        events[k] = e;
+        args.push(f"{e}");
+    }
+    let quiet = process.run_image("leak", image.as_slice(), args.as_slice(), "", true, 0).unwrap().exit;
+    let loud = process.run_image("leak", image.as_slice(), args.as_slice(), "", false, 0).unwrap().exit;
+    let mut reached: u32 = 0;
+    for k in 0..EVENTS { if is_set(events[k]) { reached = reached + 1; } }
+    let _ = unsafe("the event is open") SetEvent(events[0]);
+    let works = is_set(events[0]);
+    io.print(f"exit {quiet} {loud}, reached {reached}, works {works}\n");
+    return 0;
+}

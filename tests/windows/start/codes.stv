@@ -1,0 +1,35 @@
+import std.env;
+import std.io;
+
+unsafe("signatures of errhandlingapi.h") extern "C" {
+    fn RaiseException(code: u32, flags: u32, count: u32, words: *const usize) without(alloc, trap);
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap);
+}
+
+fn code_of(what: &[u8]) -> (u32, u32) {
+    match what {
+        b"read" => { return (0xC000_0005, 2); }
+        b"page" => { return (0xC000_0006, 3); }
+        b"misaligned" => { return (0x8000_0002, 0); }
+        b"illegal" => { return (0xC000_001D, 0); }
+        b"divide" => { return (0xC000_0094, 0); }
+        b"overflow" => { return (0xC000_0095, 0); }
+        b"break" => { return (0x8000_0003, 0); }
+        b"privileged" => { return (0xC000_0096, 0); }
+        b"other" => { return (0xE000_1234, 0); }
+        b"naming" => { return (0x406D_1388, 0); }
+        _ => { return (0, 0); }
+    }
+}
+
+fn main() -> i32 {
+    let _ = unsafe("the mode is a number: no window for a fault") SetErrorMode(3);
+    let what = env.arg(1).unwrap();
+    let (code, count) = code_of(what.as_bytes());
+    if code == 0 { return 1; }
+    io.print("before\n");
+    let words: [usize; 3] = [0, 0x1234, 0];
+    unsafe("words has the three words that the count allows at most") { RaiseException(code, 0, count, &words as *const [usize; 3] as *const usize); }
+    io.print("after\n");
+    return 2;
+}

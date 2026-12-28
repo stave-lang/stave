@@ -655,6 +655,18 @@ impl Loader {
         self.e_to.push(to);
     }
 
+    fn overlay_links(&mut self, dir: &str, sub: &str, t: &Target, man: u32, pkg: u32) {
+        let od = paths.join(dir, sub);
+        match io.read_file_bytes(mem.str_bytes(paths.join(od.as_str(), "stave.toml").as_str())) {
+            Result.Ok(b) => {
+                let m = manifest.parse(b.as_slice());
+                let on = manifest.effective_links(&m, t.name.as_str(), t.alias.as_str());
+                for k in 0..on.len() { self.links.add(man, pkg, on.as_slice()[k], m.links.get_ref(k)); }
+            }
+            Result.Err(_) => {}
+        }
+    }
+
     // Adds the package in dir, of directory key key: its manifest (required unless built in), its
     // dependency specs, and its module files. Returns its index.
     fn add_package(&mut self, dir: &[u8], key: string.String, builtin: bool, root: bool, t: &Target, link: u8) -> u32 {
@@ -716,6 +728,10 @@ impl Loader {
             let tr = bytes.target_row(t.name.as_bytes());
             if bytes.is_none_target(tr) { overlay(dir_lossy.as_str(), "none", t, &mut fs, &mut mods, &mut deps); }
             if bytes.is_macos_target(tr) { overlay(dir_lossy.as_str(), "macos", t, &mut fs, &mut mods, &mut deps); }
+            if bytes.is_windows_target(tr) {
+                overlay(dir_lossy.as_str(), "windows", t, &mut fs, &mut mods, &mut deps);
+                self.overlay_links(dir_lossy.as_str(), "windows", t, mi, id);
+            }
             self.specs.push(deps);
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
@@ -844,7 +860,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     queue.push(r);
     l.bind(s, "runtime", r);
     let tr = bytes.target_row(t.name.as_bytes());
-    if bytes.is_none_target(tr) || bytes.is_macos_target(tr) {
+    if bytes.is_none_target(tr) || bytes.is_macos_target(tr) || bytes.is_windows_target(tr) {
         l.bind(s, "plat", r);
     }
     loop {

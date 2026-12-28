@@ -878,8 +878,12 @@ pub struct Manifest {
     pub has_lib: bool,
 }
 
+pub fn is_windows(t: &[u8]) -> bool {
+    return text.eq_str(t, "x86_64-windows") || text.eq_str(t, "aarch64-windows");
+}
+
 pub fn known_target(t: &[u8]) -> bool {
-    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "aarch64-none") || text.eq_str(t, "aarch64-macos") || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
+    return text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") || text.eq_str(t, "x86_64-linux-v3") || text.eq_str(t, "x86_64-linux-v4") || text.eq_str(t, "aarch64-linux") || text.eq_str(t, "aarch64-linux+sve") || text.eq_str(t, "aarch64-linux+sve2") || text.eq_str(t, "aarch64-none") || text.eq_str(t, "aarch64-macos") || is_windows(t) || text.eq_str(t, "gpu-sm86") || text.eq_str(t, "wasm32") || text.eq_str(t, "wasm32+simd128");
 }
 
 pub struct BareConfig {
@@ -1074,10 +1078,11 @@ pub fn read_bare_config(src: &[u8]) -> BareConfig {
 pub fn system_library(target: &[u8]) -> &str {
     if text.starts_with(target, mem.str_bytes("x86_64-linux")) || text.starts_with(target, mem.str_bytes("aarch64-linux")) { return "libc.so.6"; }
     if text.eq_str(target, "aarch64-macos") { return "/usr/lib/libSystem.B.dylib"; }
+    if is_windows(target) { return "kernel32.dll"; }
     return "";
 }
 
-pub fn is_shared_library(name: &[u8]) -> bool {
+fn is_shared_library(name: &[u8]) -> bool {
     if name.len() == 0 { return false; }
     for k in 0..name.len() {
         if name[k] < 32 || name[k] == 127 { return false; }
@@ -1087,6 +1092,27 @@ pub fn is_shared_library(name: &[u8]) -> bool {
         if text.ends_with(name, mem.str_bytes(linked_in[k])) { return false; }
     }
     return true;
+}
+
+fn lower_case(name: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(name.len());
+    for k in 0..name.len() { out.push(if name[k] >= 65 && name[k] <= 90 then name[k] + 32 else name[k]); }
+    return out;
+}
+
+fn is_dll(name: &[u8]) -> bool {
+    let low = lower_case(name);
+    if !is_shared_library(low.as_slice()) { return false; }
+    let mut dotted = false;
+    for k in 0..name.len() {
+        if name[k] == 47 || name[k] == 92 || name[k] == 58 { return false; }
+        if name[k] == 46 && k > 0 && k + 1 < name.len() { dotted = true; }
+    }
+    return dotted;
+}
+
+pub fn names_library(target: &[u8], name: &[u8]) -> bool {
+    return if is_windows(target) then is_dll(name) else is_shared_library(name);
 }
 
 // The tables and entries of src, and the error that stopped the parse, if any.
@@ -1143,8 +1169,9 @@ fn read_links(d: &Doc, t: u32, target: &[u8], m: &mut Manifest) {
     for e in 0..d.e_table.len() {
         if d.e_table.as_slice()[e] != t || d.e_kind.as_slice()[e] != V_STR { continue; }
         let library = d.e_str.get_ref(e).as_slice();
-        if !is_shared_library(library) { continue; }
-        m.links.push(Link.{ target: text.string_of(target), module: text.string_of(d.e_key.get_ref(e).as_slice()), library: text.string_of(library), key_lo: d.e_klo.as_slice()[e], key_hi: d.e_khi.as_slice()[e] });
+        if !names_library(target, library) { continue; }
+        let loaded = if is_windows(target) then text.string_of(lower_case(library).as_slice()) else text.string_of(library);
+        m.links.push(Link.{ target: text.string_of(target), module: text.string_of(d.e_key.get_ref(e).as_slice()), library: loaded, key_lo: d.e_klo.as_slice()[e], key_hi: d.e_khi.as_slice()[e] });
     }
 }
 

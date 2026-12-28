@@ -1,0 +1,61 @@
+import std.atomic;
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+unsafe("signatures of processthreadsapi.h") extern "C" {
+    fn GetCurrentProcess() -> usize without(alloc, trap);
+    fn GetProcessHandleCount(process: usize, count: *mut u32) -> i32 without(alloc, trap);
+}
+
+const THREADS: usize = 8;
+const ROUNDS: usize = 12;
+const LONG: usize = 200_000;
+
+static RIGHT: atomic.Usize = atomic.Usize.new(0);
+
+fn open_handles() -> u32 {
+    let mut n: u32 = 0;
+    let _ = unsafe("the call writes one u32 into a local") GetProcessHandleCount(GetCurrentProcess(), &mut n as *mut u32);
+    return n;
+}
+
+fn child() -> i32 {
+    let mut b = vec.Vec::<u8>.new();
+    b.resize(LONG, 120);
+    io.write_all(1, b.as_slice()).unwrap();
+    return 3;
+}
+
+fn rounds(image: &[u8], n: usize) {
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    for _ in 0..n {
+        match process.run_image("many", image, &args, "", true, 0) {
+            Result.Ok(ran) => {
+                if ran.exit == 3 && ran.stdout.len() == LONG { let _ = RIGHT.fetch_add(1); }
+                if ran.exit != 3 { io.eprint(f"the child ended with {ran.exit}\n"); }
+            }
+            Result.Err(e) => { io.eprint(f"{e}\n"); }
+        }
+    }
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return child(); }
+    let file = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let image = file.as_slice();
+    rounds(image, 2);
+    RIGHT.store(0);
+    let before = open_handles();
+    scope {
+        for _ in 0..THREADS { spawn { rounds(image, ROUNDS); } }
+    }
+    let after = open_handles();
+    let few = before > 0 && after < before + 24;
+    let n = RIGHT.load();
+    io.print(f"right {n}, few new handles {few}\n");
+    if !few { io.eprint(f"{before} handles before, {after} after\n"); }
+    return 0;
+}

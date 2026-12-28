@@ -12,6 +12,7 @@ import lex;
 import resolve;
 import sigs;
 import tc_rows;
+import ir.bytes;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -303,7 +304,7 @@ pub fn dispatch_arm_decls(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: 
 
 // Appends unique arm target decl ids of `dispatch fn` `d` owned by target row `target` into `out`.
 pub fn dispatch_arm_decls_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, target: u32, out: &mut vec.Vec<u32>) {
-    dispatch_arm_decls_in(sg, ds, tree, nm, d, target < 3, target, true, out);
+    dispatch_arm_decls_in(sg, ds, tree, nm, d, bytes.is_x86_target(target), target, true, out);
 }
 
 fn dispatch_arm_decls_in(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, x86: bool, target: u32, has_target: bool, out: &mut vec.Vec<u32>) {

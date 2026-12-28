@@ -1,0 +1,102 @@
+import std.env;
+import std.io;
+import std.string;
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn invalid(r: Result<(), io.Error>) -> bool {
+    return match r {
+        Result.Err(io.Error.Os(e)) => e == 22,
+        _ => false,
+    };
+}
+
+fn holds(path: &str, want: &[u8]) -> bool {
+    return match io.read_file(path) {
+        Result.Ok(b) => b.as_slice().eq(want),
+        Result.Err(_) => false,
+    };
+}
+
+fn tree(top: &str, slash: &str) -> i32 {
+    let mut path = string.String.from_str(top);
+    let mut ends: [usize; 12] = [0; 12];
+    for k in 0usize..12 {
+        path.push_str(slash);
+        for _ in 0u32..40 { path.push_str("d"); }
+        ends[k] = path.len();
+    }
+    io.create_dir_all(&path).unwrap();
+    if !io.kind(&path).unwrap().is_dir() { return bad("a deep folder"); }
+    let file = f"{path}{slash}é.txt";
+    let next = f"{path}{slash}next";
+    io.write_file(&file, b"deep").unwrap();
+    if !holds(&file, b"deep") || io.metadata(&file).unwrap().size != 4 { return bad("a deep file"); }
+    if io.read_dir(&path).unwrap().len() != 1 { return bad("a deep list"); }
+    io.rename(&file, &next).unwrap();
+    if io.kind(&file).is_ok() || !holds(&next, b"deep") { return bad("a deep new name"); }
+    io.write_file_atomic(&next, b"deeper", 420).unwrap();
+    io.touch(&next).unwrap();
+    if !holds(&next, b"deeper") { return bad("a deep atomic file"); }
+    let fresh = io.write_temp(&next, b"deepest", 420).unwrap();
+    if io.read_dir(&path).unwrap().len() != 2 { return bad("a deep temporary file"); }
+    io.rename(&fresh, &next).unwrap();
+    if !holds(&next, b"deepest") || io.read_dir(&path).unwrap().len() != 1 { return bad("a deep file put in place"); }
+    io.remove_file(&next).unwrap();
+    for k in 0usize..12 {
+        let mut part = string.String.new();
+        let mut n: usize = 0;
+        let end = ends[11 - k];
+        part.push_str(top);
+        for _ in 0..12 - k {
+            part.push_str(slash);
+            for _ in 0u32..40 { part.push_str("d"); }
+            n = n + 1;
+        }
+        if part.len() != end || n != 12 - k { return bad("the test"); }
+        io.remove_dir(&part).unwrap();
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    io.create_dir_all("top").unwrap();
+    if tree("top", "/") != 0 || tree("top", "\\") != 0 || tree(".\\top/.", "/") != 0 { return 1; }
+    let refused: [&str; 3] = ["top\\a:b", "a:b", "C:b"];
+    for path in &refused {
+        if !invalid(io.write_file_atomic(*path, b"x", 420)) { return bad(*path); }
+    }
+    let temp = env.var("TEMP").unwrap();
+    if tree(&temp, "/") != 0 || tree(&temp, "\\") != 0 { return 2; }
+
+    let mut name = string.String.new();
+    for _ in 0u32..99 { name.push_str("n"); }
+    for _ in 100u32..256 {
+        name.push_str("n");
+        let to = f"top/{name}";
+        io.write_file(&name, b"x").unwrap();
+        if !holds(&name, b"x") { return bad(&name); }
+        io.rename(&name, &to).unwrap();
+        if io.kind(&name).is_ok() || !holds(&to, b"x") { return bad(&to); }
+        io.remove_file(&to).unwrap();
+        io.create_dir_all(&to).unwrap();
+        if !io.kind(&to).unwrap().is_dir() || io.read_dir(&to).unwrap().len() != 0 { return bad(&to); }
+        io.remove_dir(&to).unwrap();
+    }
+    let over = f"{name}n";
+    if io.write_file(&over, b"x").is_ok() || io.kind(&over).is_ok() { return bad("256 units"); }
+
+    let mut round = string.String.new();
+    for _ in 0u32..200 { round.push_str("top/../"); }
+    let there = f"{round}short";
+    io.write_file(&there, b"round").unwrap();
+    if !holds("short", b"round") { return bad("a long way to a short name"); }
+    io.remove_file(&there).unwrap();
+    io.remove_dir("top").unwrap();
+    if io.read_dir(".").unwrap().len() != 0 { return bad("something is left"); }
+    io.print("long right\n");
+    return 0;
+}

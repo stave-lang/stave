@@ -476,6 +476,37 @@ pub fn macos_thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.F
     return func(img, mem.str_bytes(THREAD), &code);
 }
 
+pub const WINDOWS_START: &str = "stave_start";
+
+pub fn windows_start(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
+    cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
+    a.bl_sym(target);
+    a.brk(0);
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(WINDOWS_START), &code);
+}
+
+pub fn windows_fault_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    let blk = cg.xr(28);
+    let both = a.new_label();
+    cg.ck(a.mov_imm(cg.W, cg.xr(1), 0))?;
+    cg.ck(a.b(both))?;
+    cg.ck(a.mov(cg.X, cg.xr(1), cg.xr(2)))?;
+    cg.ck(a.bind(both))?;
+    cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -32)))?;
+    cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
+    cg.ck(a.str(inst.MemSize.X, blk, inst.Addr.Off(cg.SP, 16)))?;
+    a.bl_sym(target);
+    cg.ck(a.ldr(inst.MemSize.X, blk, inst.Addr.Off(cg.SP, 16)))?;
+    cg.ck(a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 32)))?;
+    a.ret();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(SIGNAL), &code);
+}
+
 // `__stave_fmod(x: f64, y: f64) -> f64` in `d0`, clobbering `x0..x10` and `v2`.
 pub fn fmod_code(bti: bool) -> Result<asm.FuncCode, cg.Fault> {
     let mut a = entry_asm(bti);

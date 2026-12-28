@@ -192,7 +192,7 @@ pub fn built_on(feats: u64, x86: bool) -> bool {
 pub fn built_on_target(feats: u64, target: u32) -> bool {
     if bytes.is_wasm_target(target) { return feats & (X86_FEATS | A64_FEATS) == 0; }
     if target == 6 { return feats & (X86_FEATS | A64_FEATS | WASM_FEATS) == 0; }
-    return built_on(feats, target < 3);
+    return built_on(feats, bytes.is_x86_target(target));
 }
 
 // The features every program built for target `name` may assume (closed), or 0 for an unknown

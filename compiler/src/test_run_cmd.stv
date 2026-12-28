@@ -15,6 +15,7 @@ import source;
 import test_cmd;
 import test_kit;
 import text;
+import ir.bytes;
 import std.debug;
 import std.env;
 import std.io;
@@ -261,6 +262,23 @@ test fn a_runner_gets_a_temp_file_named_after_the_test_process() {
     let _ = io.remove_file(script.as_str());
     debug.assert(plain.exit == 0 && text.eq_str(plain.stdout.as_slice(), "own-pid\npay\n"), "without a suffix");
     debug.assert(wasm.exit == 0 && text.eq_str(wasm.stdout.as_slice(), "own-pid\npay\n"), "with a suffix");
+}
+
+test fn a_runner_gets_the_suffix_of_the_target() {
+    let rows = [("wasm32", ".wasm"), ("wasm32+simd128", ".wasm"), ("x86_64-windows", ".exe"), ("aarch64-windows", ".exe"), ("x86_64-linux-v2", ""), ("aarch64-macos", "")];
+    for k in 0..rows.len() {
+        let (target, want) = rows[k];
+        debug.assert(text.eq_str(mem.str_bytes(run_under.suffix_of(bytes.target_row(mem.str_bytes(target)))), want), target);
+    }
+}
+
+test fn no_windows_target_runs_here() {
+    for target in ["x86_64-windows", "aarch64-windows"] {
+        let t = loops_cmd.target_of(target).unwrap();
+        debug.assert(!run_cmd.runnable(&t), target);
+        let shown = run_cmd.not_runnable_text(&t, false).unwrap();
+        debug.assert(test_kit.has(shown.as_slice(), f"error[E1001]: target `{target}` cannot run on this host; nothing was built\n"), target);
+    }
 }
 
 test fn a_relative_temp_directory_is_below_the_working_directory() {

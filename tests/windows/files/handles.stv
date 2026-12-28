@@ -1,0 +1,53 @@
+import std.atomic;
+import std.io;
+import std.string;
+
+unsafe("signatures of processthreadsapi.h") extern "C" {
+    fn GetCurrentProcess() -> usize without(alloc, trap);
+    fn GetProcessHandleCount(process: usize, count: *mut u32) -> i32 without(alloc, trap);
+}
+
+const THREADS: usize = 16;
+
+static WRONG: atomic.U64 = atomic.U64.new(0);
+static NEXT: atomic.U64 = atomic.U64.new(0);
+
+fn open_handles() -> u32 {
+    let mut n: u32 = 0;
+    let _ = unsafe("the call writes one u32 into a local") GetProcessHandleCount(GetCurrentProcess(), &mut n as *mut u32);
+    return n;
+}
+
+fn work(rounds: usize) {
+    let t = NEXT.fetch_add(1);
+    let path = f"t{t}";
+    for i in 0..rounds {
+        let mut text = f"{t} {i}.";
+        for _ in 0..i % 50 { text.push_str("0123456789"); }
+        if io.write_file(&path, text.as_bytes()).is_err() { let _ = WRONG.fetch_add(1); }
+        match io.read_file(&path) {
+            Result.Ok(b) => { if !b.as_slice().eq(text.as_bytes()) { let _ = WRONG.fetch_add(1); } }
+            Result.Err(_) => { let _ = WRONG.fetch_add(1); }
+        }
+        if io.read_file(f"none{t}").is_ok() { let _ = WRONG.fetch_add(1); }
+        if io.read_all(99).is_ok() { let _ = WRONG.fetch_add(1); }
+    }
+}
+
+fn all(rounds: usize) {
+    scope {
+        for _ in 0..THREADS { spawn { work(rounds); } }
+    }
+}
+
+fn main() -> i32 {
+    all(4);
+    let before = open_handles();
+    all(200);
+    let after = open_handles();
+    let few = before > 0 && after < before + 16;
+    let wrong = WRONG.load();
+    io.print(f"wrong {wrong}, few new handles {few}\n");
+    if !few { io.eprint(f"{before} handles before, {after} after\n"); }
+    return 0;
+}

@@ -738,10 +738,14 @@ test fn variadic_int_consts_and_vec_fma_lanes() {
 }
 
 test fn wasm32_targets_simd128_and_intrinsics() {
-    debug.assert(bytes.N_TARGETS == 11, "11 target rows including wasm32, wasm32+simd128, aarch64-none, and aarch64-macos");
+    debug.assert(bytes.N_TARGETS == 13, "13 target rows including wasm32, wasm32+simd128, aarch64-none, aarch64-macos, x86_64-windows, and aarch64-windows");
     debug.assert(bytes.target_row(mem.str_bytes("wasm32")) == 7 && bytes.target_row(mem.str_bytes("wasm32+simd128")) == 8, "wasm32 target rows");
     debug.assert(bytes.target_row(mem.str_bytes("aarch64-none")) == 9 && bytes.is_none_target(9) && !bytes.is_none_target(3), "aarch64-none target row");
     debug.assert(bytes.target_row(mem.str_bytes("aarch64-macos")) == 10 && bytes.is_macos_target(10) && !bytes.is_macos_target(3), "aarch64-macos target row");
+    debug.assert(bytes.target_row(mem.str_bytes("x86_64-windows")) == 11 && bytes.is_windows_target(11) && bytes.is_x86_target(11), "x86_64-windows target row");
+    debug.assert(bytes.target_row(mem.str_bytes("aarch64-windows")) == 12 && bytes.is_windows_target(12) && !bytes.is_x86_target(12), "aarch64-windows target row");
+    debug.assert(features.baseline(11) == features.baseline(0) && features.baseline(12) == features.baseline(10), "windows baselines");
+    debug.assert(intrinsics.target_arch(11) == intrinsics.target_arch(0) && intrinsics.target_arch(12) == intrinsics.target_arch(10), "windows target_arch");
     debug.assert(bytes.is_wasm_target(7) && bytes.is_wasm_target(8) && !bytes.is_wasm_target(6) && !bytes.is_wasm_target(0), "is_wasm_target");
     debug.assert(features.COUNT == 27 && features.index(mem.str_bytes("simd128")) == 24, "simd128 feature index 24");
     debug.assert(features.baseline(7) == 0 && features.baseline(8) == 0x100_0000 && features.baseline(9) == 0 && features.baseline(10) == 0x2_0000, "wasm32, aarch64-none, and aarch64-macos baselines");

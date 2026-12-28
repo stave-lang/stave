@@ -107,6 +107,7 @@ import sigs;
 import tc_facts;
 import tc_rows;
 import typeck;
+import ir.bytes;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -284,7 +285,7 @@ impl Graph {
 
     // A graph with no nodes over nd decls for target row `target` (`ir.bytes.TARGETS`).
     pub fn empty_for(nd: usize, target: u32) -> Graph {
-        return Graph.empty_with(nd, target < 3, target, true);
+        return Graph.empty_with(nd, bytes.is_x86_target(target), target, true);
     }
 
     fn empty_with(nd: usize, x86: bool, target: u32, has_target: bool) -> Graph {
@@ -344,7 +345,7 @@ impl Graph {
 
     // `deep` for target row `target` (`ir.bytes.TARGETS`).
     pub fn deep_for(nd: usize, target: u32) -> Graph {
-        return Graph.deep_with(nd, target < 3, target, true);
+        return Graph.deep_with(nd, bytes.is_x86_target(target), target, true);
     }
 
     fn deep_with(nd: usize, x86: bool, target: u32, has_target: bool) -> Graph {
@@ -953,7 +954,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
 
 // `build` for target row `target` (`ir.bytes.TARGETS`).
 pub fn build_for(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], target: u32) -> Graph {
-    return build_once(Prog.{ ds: ds, fl: fl, md: md, nm: nm, t: t, cut: cut, tree: tree, sizes: sizes, aligns: aligns, x86: target < 3, target: target, has_target: true, whole: false }, sg, tc, bk);
+    return build_once(Prog.{ ds: ds, fl: fl, md: md, nm: nm, t: t, cut: cut, tree: tree, sizes: sizes, aligns: aligns, x86: bytes.is_x86_target(target), target: target, has_target: true, whole: false }, sg, tc, bk);
 }
 
 fn build_once(pr: Prog, sg: &sigs.Sigs, tc: &tc_rows.Typeck, bk: &bkinds.BKinds) -> Graph {
@@ -991,7 +992,7 @@ pub fn build_all_by(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, m
 
 // `build_all_within` for target row `target` (`ir.bytes.TARGETS`).
 pub fn build_all_within_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], target: u32, budget: usize) -> Graph {
-    return build_all_within_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, target < 3, target, true, Way.{ budget: budget, scan: true, par_rows: cg_scan.PAR_ROWS });
+    return build_all_within_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, bytes.is_x86_target(target), target, true, Way.{ budget: budget, scan: true, par_rows: cg_scan.PAR_ROWS });
 }
 
 fn build_all_within_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, target: u32, has_target: bool, way: Way) -> Graph {

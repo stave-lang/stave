@@ -371,13 +371,13 @@ fn atomic_parts(path: &str) -> Result<(usize, usize, usize), Error> {
         while dend > 1 && pb[dend - 1] == 47 { dend = dend - 1; }
         dir_hi = dend;
     }
+    if needs_drop::<os.Backslashes>() {
+        let last = end - 1;
+        for k in 0..end - start { if pb[last - k] == 92 || pb[last - k] == 58 { return if pb[last - k] == 92 then Result.Ok((last - k, end - k, end)) else Result.Err(made(Error.Os(22))); } }
+    }
     return Result.Ok((dir_hi, start, end));
 }
 
-// Writes `bytes` to `path` atomically: writes a fresh temporary `.NAME.tmp.PID.SEQ` in `path`'s
-// directory (`O_CREAT | O_EXCL`), sets `mode` with `fchmod`, closes, and renames it over `path`,
-// removing the temporary file on error so `path` is never half-written and a running executable at
-// `path` keeps its old inode.
 pub fn write_file_atomic(path: &str, bytes: &[u8], mode: u32) -> Result<(), Error> {
     return atomic_write(path, bytes, mode, false);
 }

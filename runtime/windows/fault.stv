@@ -1,0 +1,128 @@
+import arch.ctx;
+import runtime.errors;
+import runtime.mem;
+import runtime.state;
+import std.atomic;
+import std.cell;
+
+unsafe("signatures of errhandlingapi.h, processthreadsapi.h, and winnt.h, Windows SDK 10.0.17763, kernel32.dll; a handler and a function table are passed as their addresses") extern "C" {
+    fn AddVectoredExceptionHandler(first: u32, handler: usize) -> usize without(alloc, trap, rec, block);
+    fn SetThreadStackGuarantee(bytes: *mut u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn RtlAddFunctionTable(table: usize, n: u32, base: usize) -> u8 without(alloc, trap, rec, block);
+    fn RtlLookupFunctionEntry(pc: usize, base: *mut usize, history: usize) -> usize without(alloc, trap, rec, block);
+    fn GetCurrentThreadStackLimits(lo: *mut usize, hi: *mut usize) without(alloc, trap, rec, io, lock, block);
+}
+
+pub const GUARANTEE: usize = 0x2_0000;
+pub const GUARD: usize = 0x2_2000;
+pub const EXTRA: usize = 0x4_0000;
+
+const OVERFLOW: u32 = 0xC000_00FD;
+const ACCESS: u32 = 0xC000_0005;
+const IN_PAGE: u32 = 0xC000_0006;
+const MISALIGNED: u32 = 0x8000_0002;
+const GUARD_PAGE: u32 = 0x8000_0001;
+const ILLEGAL: u32 = 0xC000_001D;
+const PRIVILEGED: u32 = 0xC000_0096;
+const DIVIDE: u32 = 0xC000_0094;
+const INT_OVERFLOW: u32 = 0xC000_0095;
+const BREAKPOINT: u32 = 0x8000_0003;
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+const SIGILL: usize = 4;
+const SIGTRAP: usize = 5;
+const SIGBUS: usize = 7;
+const SIGFPE: usize = 8;
+const SIGSEGV: usize = 11;
+const CODE_FAULT: u64 = 1;
+const CODE_KERNEL: u64 = 128;
+
+const HEAD_AT: usize = 60;
+const SIZE_AT: usize = 80;
+const ENTRIES: usize = 16;
+
+pub static MAIN: atomic.Usize = atomic.Usize.new(0);
+static TABLE: atomic.U64s<{ ctx.WORDS }> = atomic.U64s::<{ ctx.WORDS }>.{ v: cell.UnsafeCell::<[u64; ctx.WORDS]>.new([0; ctx.WORDS]) };
+static IMAGE_LO: atomic.Usize = atomic.Usize.new(0);
+static IMAGE_HI: atomic.Usize = atomic.Usize.new(0);
+
+pub struct Fault {
+    pub sig: usize,
+    pub si: [u64; 3],
+    pub ctx: usize,
+    pub deep: bool,
+}
+
+pub unsafe("handler is the address of the stub __stave_signal")
+fn install(handler: usize) -> isize {
+    let h = unsafe("the handler follows the C ABI of the system and lives as long as the process (this fn's obligation)") AddVectoredExceptionHandler(1, handler);
+    return if h == 0 then errors.failed() else 0;
+}
+
+pub unsafe("handler is the address of the stub __stave_signal; called once, before any other thread exists")
+fn route(handler: usize) {
+    let at = &TABLE as *const atomic.U64s<{ ctx.WORDS }> as usize;
+    let base = mem.region(at);
+    let mut size: usize = 0;
+    unsafe("base is where the system has loaded this image: its header names the place of the second header, which holds the size of the image") {
+        let head = *((base +% HEAD_AT) as *const u32) as usize;
+        size = *((base +% head +% SIZE_AT) as *const u32) as usize;
+    }
+    let words = TABLE.cells();
+    for k in 0..words.len() { words[k].store(ctx.word(k, (at -% base) as u64, size as u64, (handler +% ctx.LAST -% base) as u64)); }
+    let mut found: usize = 0;
+    let entry = unsafe("the table is a static that nothing changes from now on, its places count from base, and its handler, the second entry of the stub, follows the C ABI of the system (this fn's obligation); the lookup writes one address into a local") (if RtlAddFunctionTable(at +% ENTRIES, ctx.entries(size as u64), base) == 0 then 0 else RtlLookupFunctionEntry(handler, &mut found as *mut usize, 0));
+    if entry == 0 || found != base { return; }
+    IMAGE_LO.store(base);
+    IMAGE_HI.store(base +% size);
+}
+
+pub unsafe("uctx is the address of the CONTEXT that the system passed to the running handler")
+fn elsewhere(uctx: usize) -> bool without(trap) {
+    let at = unsafe("signal: uctx is the CONTEXT of the running handler (this fn's obligation)") pc(uctx);
+    let hi = IMAGE_HI.load();
+    return hi != 0 && (at < IMAGE_LO.load() || at >= hi);
+}
+
+pub fn limits() -> (usize, usize) without(trap) {
+    let mut lo: usize = 0;
+    let mut hi: usize = 0;
+    unsafe("the call writes two words into locals") { GetCurrentThreadStackLimits(&mut lo as *mut usize, &mut hi as *mut usize); }
+    return (lo, hi);
+}
+
+pub fn widen() -> isize {
+    let mut n = GUARANTEE as% u32;
+    let r = unsafe("the call reads and writes one u32, a local, and moves the guard pages of the calling thread, whose stack is longer than that") SetThreadStackGuarantee(&mut n as *mut u32);
+    return if r == 0 then errors.failed() else 0;
+}
+
+pub unsafe("uctx is the address of the CONTEXT that the system passed to the running handler")
+fn pc(uctx: usize) -> usize without(trap) {
+    return unsafe("signal: uctx is the CONTEXT of the running handler (this fn's obligation), with the program counter ctx.PC bytes into it") *((uctx +% ctx.PC) as *const usize);
+}
+
+pub unsafe("info is the address of the EXCEPTION_POINTERS that the system passed to the running handler")
+fn decode(info: usize) -> Option<Fault> without(trap) {
+    let p = unsafe("signal: info names two addresses, the record and the context (this fn's obligation)") *(info as *const [usize; 2]);
+    let record = unsafe("signal: an EXCEPTION_RECORD has six words up to the second one of its information") *(p[0] as *const [u64; 6]);
+    let code = record[0] as% u32;
+    let sig = signal_of(code);
+    if sig == 0 { return Option.None; }
+    let word = sig as u64;
+    let mut si: [u64; 3] = [word, 0, 0];
+    if code == OVERFLOW {
+        si = [word, CODE_FAULT, state.STATE.guard_lo.load() as u64];
+    } else if sig == SIGSEGV || sig == SIGBUS {
+        let known = code != PRIVILEGED && (record[3] as% u32) >= 2 && record[5] != NOWHERE;
+        si = if known then [word, CODE_FAULT, record[5]] else [word, CODE_KERNEL, 0];
+    }
+    return Option.Some(Fault.{ sig: sig, si: si, ctx: p[1], deep: code == OVERFLOW });
+}
+
+fn signal_of(code: u32) -> usize without(trap) {
+    if code == OVERFLOW || code == ACCESS || code == GUARD_PAGE || code == PRIVILEGED { return SIGSEGV; }
+    if code == IN_PAGE || code == MISALIGNED { return SIGBUS; }
+    if code == DIVIDE || code == INT_OVERFLOW { return SIGFPE; }
+    return if code == ILLEGAL then SIGILL else if code == BREAKPOINT then SIGTRAP else 0;
+}

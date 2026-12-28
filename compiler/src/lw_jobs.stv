@@ -11,6 +11,7 @@ import lw_par;
 import mono;
 import sigs;
 import tc_facts;
+import ir.bytes;
 import ir.generated.ir_text_terminals;
 import ir.model;
 import ir.types;
@@ -109,7 +110,7 @@ impl lw.Lower {
 
     pub fn again_linked(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
         let a64_linux = x.target >= 3 && x.target <= 5;
-        if !x.x86 && !a64_linux { return false; }
+        if (!x.x86 && !a64_linux) || bytes.is_windows_target(x.target) { return false; }
         let dl = has_dl_open(&*m);
         let ci = (x.fl.link & files.LINK_LIB == 0) && has_c_import(&*m);
         if !dl && !ci { return false; }

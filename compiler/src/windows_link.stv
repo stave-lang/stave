@@ -1,0 +1,335 @@
+import files;
+import fmt_cmd;
+import lw_jobs;
+import macos_link;
+import paths;
+import run_under;
+import text;
+import a64.stubs;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import obj.archive;
+import obj.coff;
+import obj.dwarf;
+import obj.image;
+import prims.ragged;
+import std.env;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.vec;
+
+pub const START: &str = stubs.WINDOWS_START;
+pub const RUN_STACK: u64 = 8388608;
+pub const STACK_EXTRA: u64 = 0x4_0000;
+const STACK_STEP: u64 = 0x10_0000;
+const LIMIT_MS: u64 = 120000;
+const BY_NAME: u16 = 4;
+
+pub struct Import {
+    pub lib: string.String,
+    pub sym: string.String,
+}
+
+fn find(list: &[Import], lib: &[u8], sym: &[u8]) -> (bool, usize) {
+    let mut lo: usize = 0;
+    let mut hi = list.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = text.cmp(list[mid].lib.as_bytes(), lib);
+        let d = if c != 0 then c else text.cmp(list[mid].sym.as_bytes(), sym);
+        if d == 0 { return (true, mid); }
+        if d < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return (false, lo);
+}
+
+pub fn imports(m: &model.Module) -> vec.Vec<Import> {
+    let ops = m.ins_op.as_slice();
+    let lo = m.ins_opnd_lo.as_slice();
+    let n = m.ins_opnd_n.as_slice();
+    let mut seen = vec.Vec::<bool>.filled(m.fns(), false);
+    let mut out = vec.Vec::<Import>.new();
+    for i in 0..ops.len() {
+        if ops[i] != tk.IR_T_KW_CALL || n[i] == 0 { continue; }
+        let o = lo[i] as usize;
+        if m.opnd_kind.as_slice()[o] != model.O_FUNC { continue; }
+        let g = m.opnd_id.as_slice()[o] as usize;
+        if g >= m.fns() || seen[g] { continue; }
+        seen[g] = true;
+        if m.has_body(g) || (m.fn_flags.as_slice()[g] & model.F_SYMBOL) == 0 { continue; }
+        let lib = m.fn_lib.row(g);
+        let sym = m.fn_sym.row(g);
+        if lib.len() == 0 || sym.len() == 0 || lw_jobs.has_c_export(m, sym) { continue; }
+        let (hit, at) = find(out.as_slice(), lib, sym);
+        if hit { continue; }
+        out.push(Import.{ lib: text.string_of(lib), sym: text.string_of(sym) });
+        let mut k = out.len() - 1;
+        while k > at {
+            out.swap(k, k - 1);
+            k = k - 1;
+        }
+    }
+    return out;
+}
+
+pub fn import_object(machine: u16, x: &Import) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    coff.push16(&mut b, 0);
+    coff.push16(&mut b, 0xffff);
+    coff.push16(&mut b, 0);
+    coff.push16(&mut b, machine);
+    dwarf.push32(&mut b, 0);
+    dwarf.push32(&mut b, (x.lib.len() + x.sym.len() + 2) as% u32);
+    coff.push16(&mut b, 0);
+    coff.push16(&mut b, BY_NAME);
+    b.extend_from_slice(x.sym.as_bytes());
+    b.push(0);
+    b.extend_from_slice(x.lib.as_bytes());
+    b.push(0);
+    return b;
+}
+
+pub fn import_library(machine: u16, xs: &[Import]) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let mut members = vec.Vec::<archive.Member>.with_capacity(xs.len());
+    for k in 0..xs.len() {
+        let mut name = vec.Vec::<u8>.new();
+        name.push(105);
+        bytes.push_u64(&mut name, k as u64);
+        let mut syms = ragged.Ragged::<u8>.new();
+        let mut imp = vec.Vec::<u8>.new();
+        bytes.push_str(&mut imp, "__imp_");
+        imp.extend_from_slice(xs[k].sym.as_bytes());
+        syms.push_row(imp.as_slice());
+        syms.push_row(xs[k].sym.as_bytes());
+        members.push(archive.Member.{ name: name, body: import_object(machine, &xs[k]), syms: syms });
+    }
+    return archive.write(members.as_slice());
+}
+
+fn try_lld_dir(dir: &str) -> Option<string.String> {
+    let names = ["lld-link", "lld-link-19", "lld-link-18"];
+    for i in 0..names.len() {
+        let cand = paths.join(dir, names[i]);
+        if files.is_file(cand.as_str()) { return Option.Some(cand); }
+    }
+    return Option.None;
+}
+
+pub fn find_lld_in(env_val: Option<&str>, path_val: Option<&str>) -> Option<string.String> {
+    match env_val {
+        Option.Some(v) => {
+            if mem.str_bytes(v).len() > 0 {
+                if files.is_file(v) { return Option.Some(string.String.from_str(v)); }
+                return try_lld_dir(v);
+            }
+        }
+        Option.None => {}
+    }
+    match path_val {
+        Option.Some(pv) => {
+            let b = mem.str_bytes(pv);
+            let mut lo: usize = 0;
+            for i in 0..(b.len() + 1) {
+                if i < b.len() && b[i] != 58 { continue; }
+                if i > lo {
+                    let d = text.string_of(&b[lo..i]);
+                    let hit = try_lld_dir(d.as_str());
+                    if hit.is_some() { return hit; }
+                }
+                lo = i + 1;
+            }
+        }
+        Option.None => {}
+    }
+    return Option.None;
+}
+
+fn locate_lld() -> Option<string.String> {
+    let ev = env.var("STAVE_LLD");
+    let pv = env.var("PATH");
+    let e = match &ev {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    let p = match &pv {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    return find_lld_in(e, p);
+}
+
+pub fn stack_bytes(main: u64) -> u64 {
+    let want = (if main == 0 then RUN_STACK else main) +| STACK_EXTRA;
+    return (want +| (STACK_STEP - 1)) / STACK_STEP * STACK_STEP;
+}
+
+pub fn link_args(lld: string.String, arm64: bool, stack: u64, obj: &str, lib: &str, exe: &str) -> vec.Vec<string.String> {
+    let mut a = vec.Vec::<string.String>.new();
+    a.push(string.String.from_str("-c"));
+    a.push(string.String.from_str("exec \"$@\""));
+    a.push(string.String.from_str("_"));
+    a.push(lld);
+    a.push(string.String.from_str("/nologo"));
+    a.push(string.String.from_str("/lldignoreenv"));
+    a.push(string.String.from_str(if arm64 then "/machine:arm64" else "/machine:x64"));
+    a.push(f"/entry:{START}");
+    a.push(string.String.from_str("/subsystem:console"));
+    a.push(f"/stack:{stack},{stack}");
+    a.push(string.String.from_str("/nodefaultlib"));
+    a.push(string.String.from_str("/noimplib"));
+    a.push(string.String.from_str("/dynamicbase"));
+    a.push(string.String.from_str("/highentropyva"));
+    a.push(string.String.from_str("/nxcompat"));
+    a.push(string.String.from_str("/Brepro"));
+    a.push(f"/out:{exe}");
+    a.push(string.String.from_str(obj));
+    a.push(string.String.from_str(lib));
+    return a;
+}
+
+fn link_fault(err: &mut vec.Vec<u8>, why: &[u8]) -> i32 {
+    bytes.push_str(err, "stave: link failed: ");
+    err.extend_from_slice(why);
+    err.push(10);
+    return fmt_cmd.EXIT_BUG;
+}
+
+struct Work {
+    hold: string.String,
+    dir: string.String,
+    obj: string.String,
+    lib: string.String,
+    exe: string.String,
+}
+
+impl Work {
+    fn make(err: &mut vec.Vec<u8>) -> Result<Work, i32> {
+        let mut root = string.String.from_str("/tmp");
+        match env.var("TMPDIR") {
+            Option.Some(d) => {
+                if d.len() > 0 && d.as_bytes().find_byte(0).is_none() { root = d; }
+            }
+            Option.None => {}
+        }
+        let mut base = string.String.new();
+        match run_under.temp_base(root.as_str()) {
+            Result.Ok(b) => { base = b; }
+            Result.Err(_) => {
+                macos_link.push_err(err, "cannot resolve temporary directory for lld-link");
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+        let mut hold = string.String.new();
+        match io.write_temp(f"{base}/stave-windows".as_str(), &[0u8][0..0], 384) {
+            Result.Ok(p) => { hold = p; }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: cannot write to the temporary directory {base}: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+        let dir = f"{hold}.link";
+        match io.create_dir_all(dir.as_str()) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let _ = io.remove_file(hold.as_str());
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: cannot create temporary link directory: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+        let obj = paths.join(dir.as_str(), "out.obj");
+        let lib = paths.join(dir.as_str(), "imports.lib");
+        let exe = paths.join(dir.as_str(), "out.exe");
+        return Result.Ok(Work.{ hold: hold, dir: dir, obj: obj, lib: lib, exe: exe });
+    }
+
+    fn write(&self, path: &str, b: &[u8], err: &mut vec.Vec<u8>) -> Result<(), i32> {
+        match io.write_file(path, b) {
+            Result.Ok(_) => { return Result.Ok(()); }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: cannot write {path}: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+    }
+
+    fn run(&self, obj: &[u8], lib: &[u8], args: &[string.String], err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+        self.write(self.obj.as_str(), obj, err)?;
+        self.write(self.lib.as_str(), lib, err)?;
+        let mut sh = vec.Vec::<u8>.new();
+        match io.read_file("/bin/sh") {
+            Result.Ok(b) => { sh = b; }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: cannot read /bin/sh to run lld-link: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+        match process.run_image("sh", sh.as_slice(), args, "", true, LIMIT_MS) {
+            Result.Ok(ran) => {
+                if ran.exit != 0 {
+                    if ran.stderr.len() > 0 { err.extend_from_slice(ran.stderr.as_slice()); } else { macos_link.push_err(err, "lld-link failed"); }
+                    return Result.Err(fmt_cmd.EXIT_USAGE);
+                }
+            }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: failed to execute lld-link: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+        match io.read_file(self.exe.as_str()) {
+            Result.Ok(b) => { return Result.Ok(b); }
+            Result.Err(e) => {
+                let msg = fmt_cmd.os_message(e);
+                err.extend_from_slice(f"stave: cannot read lld-link output: {msg}\n".as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+    }
+
+    fn remove(&self) {
+        let _ = io.remove_file(self.obj.as_str());
+        let _ = io.remove_file(self.lib.as_str());
+        let _ = io.remove_file(self.exe.as_str());
+        let _ = io.remove_dir(self.dir.as_str());
+        let _ = io.remove_file(self.hold.as_str());
+    }
+}
+
+fn emit(m: &model.Module, img: &image.Image) -> Result<(vec.Vec<u8>, vec.Vec<u8>), vec.Vec<u8>> {
+    if img.lookup(mem.str_bytes(START)) == image.NONE {
+        let mut why = vec.Vec::<u8>.new();
+        bytes.push_str(&mut why, "the program has no entry stub");
+        return Result.Err(why);
+    }
+    let obj = coff.link_program(img)?;
+    let lib = import_library(if img.machine == image.M_AARCH64 then coff.MACHINE_ARM64 else coff.MACHINE_AMD64, imports(m).as_slice())?;
+    return Result.Ok((obj, lib));
+}
+
+pub fn link(m: &model.Module, img: &image.Image, main_stack: u64, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    match locate_lld() {
+        Option.Some(lld) => {
+            match emit(m, img) {
+                Result.Ok((obj, lib)) => {
+                    let w = Work.make(err)?;
+                    let args = link_args(lld, img.machine == image.M_AARCH64, stack_bytes(main_stack), w.obj.as_str(), w.lib.as_str(), w.exe.as_str());
+                    let out = w.run(obj.as_slice(), lib.as_slice(), args.as_slice(), err);
+                    w.remove();
+                    return out;
+                }
+                Result.Err(why) => { return Result.Err(link_fault(err, why.as_slice())); }
+            }
+        }
+        Option.None => {
+            macos_link.push_err(err, "cannot find lld-link (needed to link for Windows); install lld or set STAVE_LLD");
+            return Result.Err(fmt_cmd.EXIT_USAGE);
+        }
+    }
+}

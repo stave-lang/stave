@@ -1,0 +1,35 @@
+import std.atomic;
+import std.io;
+import std.sync;
+
+unsafe("signature of synchapi.h") extern "C" {
+    fn Sleep(ms: u32) without(alloc, trap);
+}
+
+const THREADS: u64 = 200;
+
+static READY: atomic.U64 = atomic.U64.new(0);
+static SUM: sync.Mutex<u64, 1> = sync.Mutex::<u64, 1>.new(0);
+
+rec fn sum(n: u64) -> u64 {
+    let a = [n; 64];
+    if n == 0 { return a[0]; }
+    return a[(n % 64) as usize] + sum(n - 1);
+}
+
+fn work() {
+    let mine = READY.fetch_add(1);
+    let s = sum(1000 + mine);
+    while READY.load() < THREADS { unsafe("the call takes a number") { Sleep(1); } }
+    let mut g = SUM.lock();
+    let v = g.get_mut();
+    *v = *v + s;
+}
+
+fn main() {
+    scope {
+        for _ in 0..THREADS { spawn { work(); } }
+    }
+    let n = *SUM.lock().get();
+    io.print(f"{n}\n");
+}

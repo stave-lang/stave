@@ -1,0 +1,62 @@
+import std.io;
+import std.mem;
+import std.vec;
+
+unsafe("signatures of fileapi.h and handleapi.h") extern "C" {
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap);
+    fn CreateFileW(name: *const u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize without(alloc, trap);
+    fn DeleteFileW(name: *const u16) -> i32 without(alloc, trap);
+}
+
+fn bad(what: &str) -> i32 {
+    io.print(f"wrong: {what}\n");
+    return 1;
+}
+
+fn has(dir: &str, name: &[u8]) -> bool {
+    let mut n: u32 = 0;
+    for e in &io.read_dir(dir).unwrap() {
+        if e.name.as_slice().eq(name) && e.kind.is_file() { n = n + 1; }
+    }
+    return n == 1;
+}
+
+fn main() -> i32 {
+    let names: [&str; 9] = ["plain", "with space", "é", "漢字", "😀", "UPPER lower", "a.b.c", "-x", "%PATH% & 'q'"];
+    io.create_dir_all("dir/in").unwrap();
+    for name in &names {
+        let s = *name;
+        io.write_file(f"dir/{s}", mem.str_bytes(s)).unwrap();
+        if !has("dir", mem.str_bytes(s)) { return bad(s); }
+        if !io.read_file(f"dir\\{s}").unwrap().as_slice().eq(mem.str_bytes(s)) { return bad(s); }
+        if !io.read_file(f".\\dir/in\\../{s}").unwrap().as_slice().eq(mem.str_bytes(s)) { return bad(s); }
+    }
+    if io.read_dir("dir\\").unwrap().len() != 10 { return bad("the number of names"); }
+    for name in &names {
+        let s = *name;
+        io.remove_file(f"dir/{s}").unwrap();
+    }
+
+    let half: [u16; 9] = [100, 105, 114, 92, 120, 0xD83D, 121, 0xDE00, 0];
+    let h = unsafe("half ends in 0; a new file, open for reading and writing") CreateFileW(&half[0] as *const u16, 0xC000_0000, 7, 0, 1, 128, 0);
+    if h == ~0usize { return bad("a file of the system"); }
+    let _ = unsafe("h is open and closed once") CloseHandle(h);
+    let want = b"x\xED\xA0\xBDy\xED\xB8\x80";
+    if !has("dir", want) { return bad("the name of two halves"); }
+    let mut path = vec.Vec::<u8>.new();
+    path.extend_from_slice(b"dir/");
+    path.extend_from_slice(want);
+    if io.read_file_bytes(path.as_slice()).unwrap().len() != 0 { return bad("reading the name of two halves"); }
+    if !io.kind_bytes(path.as_slice()).unwrap().is_file() { return bad("the kind of two halves"); }
+    if !io.lkind_bytes(path.as_slice()).unwrap().is_file() { return bad("the own kind of two halves"); }
+    if io.metadata_bytes(path.as_slice()).unwrap().size != 0 { return bad("the size of two halves"); }
+    let whole = b"dir/x\xED\xA0\xBD";
+    if io.kind_bytes(whole).is_ok() { return bad("a part of the name"); }
+    if unsafe("half ends in 0") DeleteFileW(&half[0] as *const u16) == 0 { return bad("removing two halves"); }
+    if io.kind_bytes(b"dir/\xFF\xFE").is_ok() { return bad("bytes that are no text"); }
+
+    io.remove_dir("dir\\in").unwrap();
+    io.remove_dir("dir/").unwrap();
+    io.print("names right\n");
+    return 0;
+}

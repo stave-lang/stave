@@ -754,6 +754,20 @@ pub fn classify_param_ids_var_darwin(all_tys: &[Ty], params: &[u32], extra: &[Ty
     return align_up32(st.nsaa, 8);
 }
 
+pub fn windows_var_stack(n: usize) -> u32 {
+    let in_x = profile.NGRN_MAX as usize;
+    return if n > in_x then 8 *| ((n - in_x) as| u32) else 0;
+}
+
+pub fn classify_var_windows(n: usize, out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    for k in 0..n {
+        let loc = if k < (profile.NGRN_MAX as usize) then Loc.X(k as% u8) else Loc.Stack(windows_var_stack(k));
+        out.push(Arg.{ loc: loc, by_ref: false });
+    }
+    return windows_var_stack(n);
+}
+
 // Where a function result travels.
 pub enum Ret {
     None,

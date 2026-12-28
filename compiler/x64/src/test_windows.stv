@@ -1,0 +1,252 @@
+import abi;
+import asm;
+import cg;
+import inst;
+import module;
+import test_release;
+import ir.features;
+import ir.model;
+import ir.read;
+import obj.image;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const TARGET: &str = "x86_64-windows";
+
+fn mode_of(release: bool) -> &str {
+    return if release then "release opt" else "debug checked";
+}
+
+fn object(m: &model.Module, release: bool) -> (image.Image, module.Emitted) {
+    let mut opts = image.Options.object(image.M_X86_64);
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_X86_64, opts);
+    let no_slots: [u32; 0] = [];
+    let em = module.emit(m, release, features.baseline(m.target), &no_slots, &mut img).unwrap();
+    module.finish(&mut img, &em).unwrap();
+    return (img, em);
+}
+
+fn has(code: &[u8], pat: &[u8]) -> bool {
+    return test_release.count_subslice(code, pat) > 0;
+}
+
+fn calls(img: &image.Image, caller: u32, name: &str) -> bool {
+    let to = img.lookup(mem.str_bytes(name));
+    if to == image.NONE { return false; }
+    let (lo, hi) = img.relocs(caller as usize);
+    for r in lo..hi {
+        if img.reloc_sym(r) == to { return true; }
+    }
+    return false;
+}
+
+fn g_place(l: abi.Loc) -> u8 {
+    return match l {
+        abi.Loc.Reg(abi.Piece.G(r)) => r.num(),
+        _ => 0xff,
+    };
+}
+
+fn x_place(l: abi.Loc) -> u8 {
+    return match l {
+        abi.Loc.Reg(abi.Piece.X(x)) => x.num(),
+        _ => 0xff,
+    };
+}
+
+fn stack_place(l: abi.Loc) -> u32 {
+    return match l {
+        abi.Loc.Stack(off) => off,
+        _ => 0xffff_ffff,
+    };
+}
+
+test fn places_are_shared_by_integers_and_floats() {
+    let word = abi.VCls.G.{ bytes: 8, signed: false };
+    let float = abi.VCls.X(inst.Prec.F64);
+    let args = [word, float, word, float, float, word, word];
+    let ca = abi.win_call_abi(&args, abi.RetLoc.None).unwrap();
+    debug.assert(g_place(ca.args[0]) == asm.RCX.num() && g_place(ca.args[2]) == asm.R8.num(), "rcx, r8");
+    debug.assert(x_place(ca.args[1]) == 1 && x_place(ca.args[3]) == 3, "xmm1, xmm3");
+    debug.assert(stack_place(ca.args[4]) == 32 && stack_place(ca.args[5]) == 40 && stack_place(ca.args[6]) == 48, "the stack args lie behind the shadow space");
+    debug.assert(ca.stack == 64, "a multiple of 16");
+    let none: [abi.VCls; 0] = [];
+    debug.assert(abi.win_call_abi(&none, abi.RetLoc.None).unwrap().stack == 32, "the shadow space is there without args");
+}
+
+test fn an_import_is_called_through_its_table_word() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "type t2 int s 32",
+        "type t3 int u 32",
+        "main @3",
+        "fn @0 c.six(t0, t0, t0, t0, t0, t0) -> t0 symbol \"six\" library \"a.dll\"",
+        "fn @1 c.sum(t0) -> t2 symbol \"sum\" library \"a.dll\" variadic",
+        "fn @2 a.pass(t0, t1) -> t2 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = call t0 @0 %0 %0 %0 %0 %0 %0",
+        "  %3 = call t2 @1 %2 %1 %0 %1",
+        "  ret %3",
+        "}",
+        "fn @3 a.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @4 runtime.panic.trap(t3, t3) known {",
+        "b0(%0: t3, %1: t3):",
+        "  unreachable",
+        "}",
+    ];
+    for k in 0..2usize {
+        let ld = test_release.load_rel(TARGET, mode_of(k == 1), &lines);
+        let (img, em) = object(&ld.m, k == 1);
+        let f = em.func_syms[2];
+        let code = img.body(f as usize);
+        let six = img.lookup(mem.str_bytes("six"));
+        debug.assert(img.kind(six as usize) == image.S_IMPORT, "an import symbol");
+        debug.assert(calls(&img, f, "six") && calls(&img, f, "sum"), "both are called");
+        debug.assert(test_release.count_subslice(code, &[0xffu8, 0x15]) == 2, "call [rip + word]");
+        debug.assert(has(code, &[0x66u8, 0x48, 0x0f, 0x7e, 0xca]), "the float in place 1 is in rdx too");
+        debug.assert(has(code, &[0x66u8, 0x49, 0x0f, 0x7e, 0xd9]), "the float in place 3 is in r9 too");
+        debug.assert(img.needed_count() == 0 && img.entry == image.NONE, "no list of libraries and no entry in the object");
+        debug.assert(img.lookup(mem.str_bytes("stave_start")) == image.NONE, "no start without the entry of the runtime");
+    }
+}
+
+fn runtime_ir(release: bool, has_slot: bool) -> read.Loaded {
+    let slot = if has_slot then "static 0 t0 runtime.tls.AT" else "static 0 t0 runtime.tls.OTHER";
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s 32",
+        "type t2 int u 32",
+        slot,
+        "main @3",
+        "fn @0 runtime.start.windows_entry() {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @1 runtime.start.windows_fault(t0, t0) -> t1 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret 0",
+        "}",
+        "fn @2 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @3 a.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @4 a.block() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+        "fn @5 runtime.panic.trap(t2, t2) known {",
+        "b0(%0: t2, %1: t2):",
+        "  unreachable",
+        "}",
+    ];
+    return test_release.load_rel(TARGET, mode_of(release), &lines);
+}
+
+test fn entries_from_the_system_keep_what_windows_keeps() {
+    let ld = runtime_ir(true, true);
+    let (img, em) = object(&ld.m, true);
+    let start = img.lookup(mem.str_bytes("stave_start"));
+    let fault = img.lookup(mem.str_bytes("__stave_signal"));
+    let thread = img.lookup(mem.str_bytes("__stave_thread_start"));
+    let ids = [start, fault, thread];
+    for k in 0..3usize {
+        debug.assert(ids[k] != image.NONE && img.kind(ids[k] as usize) == image.S_FUNC, "the stub is there");
+        let to = em.func_syms[k];
+        let (lo, hi) = img.relocs(ids[k] as usize);
+        debug.assert(hi == lo + 1 && img.reloc_sym(lo) == to, "one call, of the entry of the runtime");
+        debug.assert(has(img.body(ids[k] as usize), &[0x55u8, 0x48, 0x89, 0xe5]), "rbp is kept and rsp is a multiple of 16");
+    }
+    for k in 1..3usize {
+        let code = img.body(ids[k] as usize);
+        debug.assert(has(code, &[0x48u8, 0x81, 0xec, 0xb0, 0, 0, 0]), "176 bytes, all above rsp");
+        debug.assert(has(code, &[0x0fu8, 0x11, 0x34, 0x24]) && has(code, &[0x0fu8, 0x10, 0x34, 0x24]), "xmm6");
+        debug.assert(has(code, &[0x44u8, 0x0f, 0x11, 0xbc, 0x24, 0x90, 0, 0, 0]) && has(code, &[0x44u8, 0x0f, 0x10, 0xbc, 0x24, 0x90, 0, 0, 0]), "xmm15");
+        debug.assert(has(code, &[0x48u8, 0x89, 0xbc, 0x24, 0xa0, 0, 0, 0]) && has(code, &[0x48u8, 0x8b, 0xbc, 0x24, 0xa0, 0, 0, 0]), "rdi");
+        debug.assert(has(code, &[0x48u8, 0x89, 0xb4, 0x24, 0xa8, 0, 0, 0]) && has(code, &[0x48u8, 0x8b, 0xb4, 0x24, 0xa8, 0, 0, 0]), "rsi");
+        debug.assert(has(code, &[0x48u8, 0x89, 0xcf]) && has(code, &[0x48u8, 0x89, 0xd6]), "the arguments go from rcx to rdi and from rdx to rsi");
+    }
+    let code = img.body(fault as usize);
+    debug.assert(code[0..11].eq(&[0x31u8, 0xd2, 0xeb, 3, 0x4c, 0x89, 0xc2, 0x55, 0x48, 0x89, 0xe5]), "the first entry gives 0, the one 4 bytes behind it the third argument");
+}
+
+test fn the_thread_block_is_read_through_the_slot() {
+    for k in 0..2usize {
+        let ld = runtime_ir(k == 1, true);
+        let (img, em) = object(&ld.m, k == 1);
+        let code = img.body(em.func_syms[4] as usize);
+        debug.assert(has(code, &[0x65u8, 0x48, 0x8b, 0x00]), "mov rax, gs:[rax]");
+        let (lo, hi) = img.relocs(em.func_syms[4] as usize);
+        debug.assert(hi == lo + 1 && img.size(img.reloc_sym(lo) as usize) == 8, "one reference, to the word that holds the offset");
+        debug.assert(!has(code, &[0x64u8, 0x48, 0x8b]), "no fs");
+    }
+}
+
+fn refusal(m: &model.Module) -> vec.Vec<u8> {
+    let mut opts = image.Options.object(image.M_X86_64);
+    opts.gnu_stack = false;
+    let mut img = image.Image.new(image.M_X86_64, opts);
+    let no_slots: [u32; 0] = [];
+    let mut text = vec.Vec::<u8>.new();
+    match module.emit(m, false, features.baseline(m.target), &no_slots, &mut img) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { cg.push_fault(&mut text, &e, cg.NONE); }
+    }
+    return text;
+}
+
+test fn what_windows_has_not_is_refused() {
+    let no_slot = refusal(&runtime_ir(false, false).m);
+    debug.assert(has(no_slot.as_slice(), mem.str_bytes("without `runtime.tls.AT`")), "a thread block without the slot of the runtime");
+    let bodies = ["  %2 = intrinsic.syscall1 t3 %0 %1", "  %2 = intrinsic.dl_open t0 %0 %1", "  %2 = intrinsic.dl_sym t0 %0 %1"];
+    for k in 0..bodies.len() {
+        let lines = [
+            "type t0 int u size",
+            "type t1 int s 32",
+            "type t2 int u 32",
+            "type t3 int s size",
+            "main @1",
+            "fn @0 a.f(t0, t0) -> t0 {",
+            "b0(%0: t0, %1: t0):",
+            bodies[k],
+            "  ret %0",
+            "}",
+            "fn @1 a.main() -> t1 {",
+            "b0():",
+            "  %0 = call t0 @0 0 0",
+            "  ret 0",
+            "}",
+            "fn @2 runtime.panic.trap(t2, t2) known {",
+            "b0(%0: t2, %1: t2):",
+            "  unreachable",
+            "}",
+        ];
+        let ld = test_release.load_rel(TARGET, mode_of(false), &lines);
+        debug.assert(has(refusal(&ld.m).as_slice(), mem.str_bytes("on x86_64-windows")), "Linux only");
+    }
+}
+
+test fn the_code_for_linux_has_no_part_of_windows() {
+    let lines = [
+        "type t0 int u size",
+        "fn @0 a.block() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+    ];
+    let ld = test_release.load_rel("x86_64-linux-v2", mode_of(true), &lines);
+    let c = test_release.compile_rel(&ld.m, true, 0);
+    let code = c.code.code.as_slice();
+    debug.assert(has(code, &[0x64u8, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]) && !has(code, &[0x65u8, 0x48]), "fs, no gs");
+}

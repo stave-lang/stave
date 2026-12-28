@@ -1,0 +1,25 @@
+extern "stave-intrinsic" {
+    fn set_thread_block(p: usize);
+}
+
+pub const SP: usize = 256;
+pub const PC: usize = 264;
+pub const LAST: usize = 8;
+pub const WORDS: usize = 258;
+const LONGEST: u64 = 0x3_FFFF;
+const WITH_HANDLER: u64 = 1 << 20;
+const ONE_WORD: u64 = 1 << 27;
+const ONE_STEP: u64 = 0xE4E4_01E5;
+
+pub unsafe("p is the block of this thread, or what x28 held before")
+fn keep(p: usize) {
+    unsafe("x28 names the block of this thread (this fn's obligation), and the intrinsic writes x28 alone") { set_thread_block(p); }
+}
+
+pub fn entries(size: u64) -> u32 {
+    return size.div_ceil(LONGEST * 4).min(WORDS as u64 - 2) as% u32;
+}
+
+pub fn word(k: usize, at: u64, _size: u64, handler: u64) -> u64 {
+    return match k { 0 => LONGEST | WITH_HANDLER | ONE_WORD | ONE_STEP << 32, 1 => handler, _ => (k as u64 - 2) * LONGEST * 4 | at << 32 };
+}

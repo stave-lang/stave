@@ -302,6 +302,9 @@ pub struct Ctx {
     pub c_slot_sym: u32,
     pub c_slot_off: vec.Vec<i32>,
     pub c_export_sym: vec.Vec<u32>,
+    pub windows: bool,
+    pub c_import_sym: vec.Vec<u32>,
+    pub tls_at_sym: u32,
     pub lib: Lib,
     pub cpu_word_sym: u32,
     pub reloc_word_sym: u32,
@@ -309,11 +312,19 @@ pub struct Ctx {
 }
 
 static LOAD_BLOCK: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+const GS: u8 = 0x65;
+pub const TLS_AT: &str = "runtime.tls.AT";
 
 pub fn load_block(a: &mut asm.Asm, cx: &Ctx, r: asm.Gpr) -> Result<(), Fault> {
     if cx.lib.on() {
         a.mov_rr(asm.Size.Q, r, asm.RSP);
         return ck(a.alu_ri(inst.AluOp.And, asm.Size.Q, r, 0 - cx.lib.region()));
+    }
+    if cx.windows {
+        if cx.tls_at_sym == NONE { return Result.Err(unsup("the thread block of x86_64-windows without `runtime.tls.AT`")); }
+        ck(a.mov_rm(asm.Size.Q, r, asm.Mem.rip_sym(cx.tls_at_sym, 0)))?;
+        a.put(GS);
+        return ck(a.mov_rm(asm.Size.Q, r, asm.Mem.base(r, 0)));
     }
     let mut b = LOAD_BLOCK;
     if cx.is_dynamic() {
@@ -382,11 +393,21 @@ impl Ctx {
             c_slot_sym: NONE,
             c_slot_off: vec.Vec::<i32>.new(),
             c_export_sym: vec.Vec::<u32>.new(),
+            windows: bytes.is_windows_target(m.target),
+            c_import_sym: vec.Vec::<u32>.new(),
+            tls_at_sym: NONE,
             lib: EXE,
             cpu_word_sym: NONE,
             reloc_word_sym: NONE,
             host_call_sym: NONE,
         };
+    }
+
+    pub fn find_tls_at(&mut self, m: &model.Module) {
+        if !self.windows { return; }
+        for k in 0..self.static_sym.len() {
+            if m.st_path.row(k).eq(mem.str_bytes(TLS_AT)) { self.tls_at_sym = self.static_sym[k]; }
+        }
     }
 
     pub fn is_dynamic(&self) -> bool {
@@ -609,6 +630,7 @@ pub enum Callee {
     Fn(Opnd),
     Got(u32),
     CSlot { sym: u32, off: i32, variadic: bool },
+    Import { sym: u32, variadic: bool },
 }
 
 impl Copy for Callee {}

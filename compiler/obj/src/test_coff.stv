@@ -161,6 +161,17 @@ test fn sections_symbols_relocations_and_determinism() {
     debug.assert(rd16(b, sym5 + 12) == 4 && b[sym5 + 16] == 3, "bss local");
 }
 
+test fn a_program_keeps_its_external_symbols_and_exports_none() {
+    let img = basic_obj_image();
+    let with = coff.link_object(&img).unwrap();
+    let out = coff.link_program(&img).unwrap();
+    let b = out.as_slice();
+    debug.assert(rd16(with.as_slice(), 2) == 5 && rd16(b, 2) == 4, "no .drectve section");
+    let sym = reloc.rd32(b, 8) as usize;
+    debug.assert(reloc.rd32(b, 12) == 6, "every symbol");
+    debug.assert(b[sym + 18 + 16] == 2 && b[sym + 36 + 16] == 3, "the exported function is external, the other one static");
+}
+
 test fn no_exports_omits_drectve_and_allows_align_8192_and_rel32_limits() {
     let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
     let f = img.declare(mem.str_bytes("f"));

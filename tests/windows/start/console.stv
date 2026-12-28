@@ -1,0 +1,49 @@
+import std.io;
+import std.string;
+
+unsafe("signatures of consoleapi.h, consoleapi2.h, consoleapi3.h and processenv.h; a COORD is passed as one u32") extern "C" {
+    fn AllocConsole() -> i32 without(alloc, trap);
+    fn CreateConsoleScreenBuffer(access: u32, share: u32, security: usize, flags: u32, data: usize) -> usize without(alloc, trap);
+    fn GetStdHandle(which: u32) -> usize without(alloc, trap);
+    fn SetStdHandle(which: u32, handle: usize) -> i32 without(alloc, trap);
+    fn ReadConsoleOutputCharacterW(console: usize, text: *mut u16, len: u32, at: u32, done: *mut u32) -> i32 without(alloc, trap);
+}
+
+const OUT: u32 = 0xFFFF_FFF5;
+const ERR: u32 = 0xFFFF_FFF4;
+
+fn line(screen: usize, row: u32, want: &[u16]) -> bool {
+    let mut got: [u16; 16] = [0; 16];
+    let mut done: u32 = 0;
+    let r = unsafe("got has room for 16 units, more than want has; done is a local") ReadConsoleOutputCharacterW(screen, &mut got as *mut [u16; 16] as *mut u16, want.len() as% u32, row << 16, &mut done as *mut u32);
+    let mut same = r != 0 && done as usize == want.len();
+    for i in 0..want.len() {
+        let (a, b) = (got[i], want[i]);
+        if a != b {
+            io.eprint(f"row {row}, column {i}: {a}, not {b}\n");
+            same = false;
+        }
+    }
+    return same;
+}
+
+fn main() -> i32 {
+    let err = unsafe("the call takes a number") GetStdHandle(ERR);
+    let _ = unsafe("a process that has a console keeps it") AllocConsole();
+    let _ = unsafe("err is the handle that this process started with") SetStdHandle(ERR, err);
+    let screen = unsafe("read and write access, shared, a text buffer") CreateConsoleScreenBuffer(0xC000_0000, 3, 0, 1, 0);
+    if screen == ~0usize { return 1; }
+    if unsafe("screen stays open") SetStdHandle(OUT, screen) == 0 { return 2; }
+    io.print("Grüße Ω\n");
+    if io.write_all(1, b"\xC3").is_err() { return 3; }
+    if io.write_all(1, b"\xA9!\xE2").is_err() { return 4; }
+    if io.write_all(1, b"\x82").is_err() { return 5; }
+    if io.write_all(1, b"\xAC\n").is_err() { return 6; }
+    if !line(screen, 0, &[71u16, 114, 252, 223, 101, 32, 937, 32]) { return 7; }
+    if !line(screen, 1, &[233u16, 33, 8364, 32]) { return 8; }
+    let mut long = string.String.new();
+    for _ in 0u32..50_000 { long.push_str("ä "); }
+    if io.write_all(1, long.as_bytes()).is_err() { return 9; }
+    io.eprint("console right\n");
+    return 0;
+}

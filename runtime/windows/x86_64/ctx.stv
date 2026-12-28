@@ -1,0 +1,16 @@
+pub const SP: usize = 152;
+pub const PC: usize = 248;
+pub const LAST: usize = 4;
+pub const WORDS: usize = 4;
+const WITH_HANDLER: u64 = 9;
+
+pub unsafe("p is the block of this thread, and the thread's slot holds it already")
+fn keep(_p: usize) {}
+
+pub fn entries(_size: u64) -> u32 {
+    return 1;
+}
+
+pub fn word(k: usize, at: u64, size: u64, handler: u64) -> u64 {
+    return match k { 0 => WITH_HANDLER | handler << 32, 2 => size << 32, 3 => at, _ => 0 };
+}

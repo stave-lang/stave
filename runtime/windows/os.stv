@@ -1,0 +1,322 @@
+import runtime.child;
+import runtime.clock;
+import runtime.fault;
+import runtime.files;
+import runtime.mem;
+import runtime.proc;
+import runtime.tls;
+import runtime.wait;
+import std.bytes;
+
+pub const EPERM: isize = 1;
+pub const ENOENT: isize = 2;
+pub const EINTR: isize = 4;
+pub const EACCES: isize = 13;
+pub const ENOMEM: isize = 12;
+pub const EEXIST: isize = 17;
+pub const EISDIR: isize = 21;
+pub const EINVAL: isize = 22;
+pub const ENOSYS: isize = 38;
+pub const ENAMETOOLONG: isize = 36;
+pub const EAGAIN: isize = 11;
+
+pub const STDIN: i32 = 0;
+pub const STDOUT: i32 = 1;
+pub const STDERR: i32 = 2;
+pub const AT_FDCWD: i32 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
+pub const O_TRUNC: u32 = 512;
+pub const O_CLOEXEC: u32 = 0x8_0000;
+pub const O_PATH: u32 = 0x20_0000;
+pub const AT_REMOVEDIR: u32 = 512;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 256;
+pub const O_NONBLOCK: u32 = 2048;
+pub const O_NOFOLLOW: u32 = 0x2_0000;
+
+pub const STAT_SIZE: usize = 144;
+pub const STAT_MODE_OFF: usize = 16;
+pub const STAT_UID_OFF: usize = 24;
+pub const STAT_GID_OFF: usize = 28;
+pub const STAT_NLINK_OFF: usize = 20;
+pub const STAT_NLINK_LEN: usize = 4;
+pub const STAT_DEV_OFF: usize = 0;
+pub const STAT_INO_OFF: usize = 8;
+pub const STAT_SIZE_OFF: usize = 48;
+pub const STAT_MTIME_OFF: usize = 88;
+pub const STAT_CTIME_OFF: usize = 104;
+pub const S_IFMT: u32 = 61440;
+pub const S_IFDIR: u32 = 16384;
+pub const S_IFREG: u32 = 32768;
+
+pub const DIRENT_RECLEN_OFF: usize = 16;
+pub const DIRENT_TYPE_OFF: usize = 18;
+pub const DIRENT_NAME_OFF: usize = 19;
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+pub const PROT_NONE: u32 = 0;
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const MAP_PRIVATE: u32 = 2;
+pub const MAP_FIXED: u32 = 16;
+pub const MAP_ANONYMOUS: u32 = 32;
+pub const MAP_NORESERVE: u32 = 0;
+pub const MAP_STACK: u32 = 0;
+pub const MAP_FIXED_NOREPLACE: u32 = 0;
+pub const MREMAP_MAYMOVE: u32 = 1;
+
+pub const SIGABRT: i32 = 6;
+pub const SIGBUS: i32 = 7;
+pub const SIGSEGV: i32 = 11;
+pub const SIG_DFL: usize = 0;
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIGPIPE_SET: u64 = 1u64 << 12;
+pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 6);
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_ONSTACK: u64 = 0x800_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESTORER: u64 = 0;
+
+pub const CLONE_THREAD_FLAGS: u64 = 0;
+pub const FUTEX_WAIT: i32 = 0;
+pub const FUTEX_WAKE: i32 = 1;
+pub const FUTEX_PRIVATE: i32 = 0;
+
+pub const SIGKILL: i32 = 9;
+pub const SIGCHLD: usize = 17;
+pub const WNOHANG: i32 = 1;
+pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_EXEC: u32 = 0;
+pub const EBADF: isize = 9;
+pub const EPIPE: isize = 32;
+pub const POLLIN: u16 = 1;
+pub const POLLOUT: u16 = 4;
+pub const POLLERR: u16 = 8;
+pub const POLLHUP: u16 = 16;
+
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+pub const AT_NULL: usize = 0;
+pub const AT_PAGESZ: usize = 6;
+pub const AT_HWCAP: usize = 16;
+pub const AT_RANDOM: usize = 25;
+pub const AT_HWCAP2: usize = 26;
+pub const AT_MINSIGSTKSZ: usize = 51;
+
+pub unsafe("uctx is the address of the CONTEXT that the system passed to the running handler")
+fn signal_pc(uctx: usize) -> usize {
+    return unsafe("signal: uctx is the CONTEXT of the running handler (this fn's obligation)") fault.pc(uctx);
+}
+
+pub fn close(fd: i32) -> isize {
+    return files.close(fd);
+}
+
+fn stat_u64(st: &[u8], off: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize { v = v | ((st[off + k] as u64) << ((k as% u64) * 8)); }
+    return v;
+}
+
+pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
+    let s = stat_u64(st, off) as% i64;
+    if s < 0 { return 0; }
+    let ns = stat_u64(st, off + 8);
+    let max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    if (s as% u64) > (max - ns) / 1000000000 { return max; }
+    return (s as% u64) *% 1000000000 +% ns;
+}
+
+pub fn fsync(fd: i32) -> isize {
+    return files.fsync(fd);
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    return files.fchmod(fd, mode);
+}
+
+pub fn map_pages(len: usize, _hints: u32) -> isize {
+    return if len == 0 then -EINVAL else mem.map(len);
+}
+
+pub unsafe("addr..addr+len is an owned mapping, or whole pages of one, that nothing uses any more")
+fn munmap(addr: usize, len: usize) -> isize {
+    return unsafe("the pages are given up (this fn's obligation)") mem.unmap(addr, len);
+}
+
+pub unsafe("old_addr..old_addr+old_len is a mapping owned by the caller that nothing else points into")
+fn mremap(old_addr: usize, old_len: usize, new_len: usize, _hints: u32) -> isize {
+    return unsafe("the caller owns the old mapping and uses only the result (this fn's obligation)") mem.resize(old_addr, old_len, new_len);
+}
+
+pub unsafe("no live Stave object, code, or stack in use in addr..addr+len needs an access that prot removes")
+fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
+    return unsafe("nothing in use needs an access that prot removes (this fn's obligation)") mem.protect(addr, len, prot);
+}
+
+pub unsafe("uaddr is an aligned u32 word that lives through the call and that only atomic steps touch; timeout is 0 or the address of a timespec of two words")
+fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, _uaddr2: usize, _val3: u32) -> isize without(trap) {
+    return unsafe("lock: uaddr and timeout are what op asks for (this fn's obligation)") wait.futex(uaddr, op, val, timeout);
+}
+
+pub fn sched_getaffinity(_pid: i32, _mask: &mut [u64]) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("the call does nothing: runtime.thread starts threads")
+fn spawn_thread(_stack: usize, _size: usize, _tid: *mut u32, _tls: usize, _arg: usize) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("p is a runtime.state Block of this thread that outlives it")
+fn set_thread_pointer(p: usize) -> isize {
+    return unsafe("p is a runtime.state Block of this thread that outlives it (this fn's obligation)") tls.set(p);
+}
+
+pub fn sched_yield() -> isize {
+    return proc.yield_now();
+}
+
+pub fn mask_set(_how: i32, _set: u64) -> u64 {
+    return 0;
+}
+
+pub fn write_report(b: &[u8]) {
+    files.report(b);
+}
+
+pub fn default_action(_sig: i32) {}
+
+pub fn abort() -> never {
+    proc.end_by(SIGABRT);
+}
+
+pub fn abort_with(b: &[u8]) -> never {
+    write_report(b);
+    abort();
+}
+
+pub fn exit_group(code: i32) -> never {
+    proc.end(code);
+}
+
+pub fn getpid() -> i32 {
+    return proc.pid();
+}
+
+pub fn kill(pid: i32, sig: i32) -> isize {
+    return child.kill(pid, sig);
+}
+
+pub fn gettid() -> i32 {
+    return proc.tid();
+}
+
+pub fn tgkill(_tgid: i32, _tid: i32, sig: i32) -> isize {
+    proc.end_by(sig);
+}
+
+pub unsafe("the call does nothing: Windows has no fork")
+fn fork() -> isize {
+    return -ENOSYS;
+}
+
+pub fn execve(_path: &bytes.CStr, _argv: &bytes.CList, _envp: &bytes.CList) -> isize {
+    return -ENOSYS;
+}
+
+pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    return child.wait4(pid, status, options);
+}
+
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
+    return files.pipe2(fds, flags);
+}
+
+pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    return files.dup3(oldfd, newfd, flags);
+}
+
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    return files.dup_min(fd, min);
+}
+
+pub fn clock_gettime(id: i32, ts: &mut [i64; 2]) -> isize {
+    return clock.gettime(id, ts);
+}
+
+pub unsafe("the call does nothing: runtime.start installs the one handler")
+fn rt_sigaction(_sig: i32, _act: *const u64, _old: *mut u64) -> isize {
+    return 0;
+}
+
+pub unsafe("the call does nothing: a report runs on the stack of its thread")
+fn sigaltstack(_ss: *const u64, _old: *mut u64) -> isize {
+    return 0;
+}
+
+pub fn read(fd: i32, to: &mut bytes.Room) -> isize {
+    return files.read(fd, to);
+}
+
+pub fn getdents64(fd: i32, to: &mut bytes.Room) -> isize {
+    return files.getdents64(fd, to);
+}
+
+pub fn readlinkat(dirfd: i32, path: &bytes.CStr, to: &mut bytes.Room) -> isize {
+    return files.readlinkat(dirfd, path, to);
+}
+
+pub fn write(fd: i32, b: &[u8]) -> isize without(trap) {
+    return files.write(fd, b);
+}
+
+pub fn openat(dirfd: i32, path: &bytes.CStr, flags: u32, mode: u32) -> isize {
+    return files.openat(dirfd, path, flags, mode);
+}
+
+pub fn fstat(fd: i32, st: &mut [u8; 144]) -> isize {
+    return files.fstat(fd, st);
+}
+
+pub fn renameat2(olddir: i32, old: &bytes.CStr, newdir: i32, new: &bytes.CStr, flags: u32) -> isize {
+    return files.renameat2(olddir, old, newdir, new, flags);
+}
+
+pub fn mkdirat(dirfd: i32, path: &bytes.CStr, mode: u32) -> isize {
+    return files.mkdirat(dirfd, path, mode);
+}
+
+pub fn unlinkat(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return files.unlinkat(dirfd, path, flags);
+}
+
+pub fn utimensat_now(dirfd: i32, path: &bytes.CStr, flags: u32) -> isize {
+    return files.utimensat_now(dirfd, path, flags);
+}
+
+pub fn chdir(path: &bytes.CStr) -> isize {
+    return files.chdir(path);
+}
+
+pub fn memfd_create(name: &bytes.CStr, flags: u32) -> isize {
+    return child.memfd_create(name, flags);
+}
+
+pub fn ppoll(fds: &mut [u32], ts: Option<&mut [i64; 2]>) -> isize {
+    return files.ppoll(fds, ts);
+}
+
+pub struct Backslashes {}
+
+impl Drop for Backslashes {
+    fn drop(&mut self) {}
+}

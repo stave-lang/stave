@@ -53,6 +53,13 @@ pub fn needs_library(cx: &cg.Ctx) -> bool {
     return false;
 }
 
+fn linux_only(op: introps.Op) -> bool {
+    return match op {
+        introps.Op.Syscall(_) | introps.Op.ThreadClone | introps.Op.DlOpen | introps.Op.DlSym | introps.Op.DlError => true,
+        _ => false,
+    };
+}
+
 fn unsup_intr(name: &[u8], mid: &str, suffix: &str) -> cg.Fault {
     let mut msg = vec.Vec::<u8>.new();
     bytes.push_str(&mut msg, "intrinsic.");
@@ -135,6 +142,7 @@ impl cg.Cg {
         let nbytes = m.intr.row(id);
         let refusal = refused_in(place, self.cx.lib);
         if mem.str_bytes(refusal).len() > 0 { return Result.Err(unsup_intr(nbytes, refusal, "")); }
+        if self.cx.windows && linux_only(op) { return Result.Err(unsup_intr(nbytes, " on x86_64-windows", "")); }
         let args = self.args(i);
         let ty = self.ins_ty(i);
         let res = self.ins_res(i);
@@ -158,6 +166,11 @@ impl cg.Cg {
             introps.Op.Ccall(n) => {
                 let k = n as usize;
                 self.intr_arity(nbytes, args, k + 1)?;
+                if self.cx.windows {
+                    let words = vec.Vec::<abi.VCls>.filled(k, abi.VCls.G.{ bytes: 8, signed: false });
+                    let ca = abi.win_call_abi(words.as_slice(), abi.RetLoc.Reg(abi.Piece.G(asm.RAX))).expect("words have places");
+                    return self.call(cg.Callee.Val(self.arg(args, 0)?), args.rest(1), &ca, res, false);
+                }
                 let mut locs = vec.Vec::<abi.Loc>.with_capacity(k);
                 for j in 0..k {
                     if j < 6 {

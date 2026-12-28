@@ -1,0 +1,79 @@
+import std.io;
+import std.string;
+import std.vec;
+
+unsafe("signature of winbase.h; the result is a BOOLEAN, one byte") extern "C" {
+    fn CreateSymbolicLinkW(at: *const u16, to: *const u16, flags: u32) -> u8 without(alloc, trap);
+}
+
+fn wide(s: &str) -> vec.Vec<u16> {
+    let mut v = vec.Vec::<u16>.new();
+    let t = string.String.from_str(s);
+    let b = t.as_bytes();
+    for i in 0..b.len() { v.push(b[i] as u16); }
+    v.push(0);
+    return v;
+}
+
+fn link(to: &str, at: &str, flags: u32) -> bool {
+    let (a, b) = (wide(at), wide(to));
+    return unsafe("both end in 0") CreateSymbolicLinkW(&a[0] as *const u16, &b[0] as *const u16, flags) != 0;
+}
+
+fn kind_of(k: Result<io.Kind, io.Error>) -> &str {
+    return match k {
+        Result.Ok(io.Kind.File) => "file",
+        Result.Ok(io.Kind.Dir) => "folder",
+        Result.Ok(io.Kind.Other) => "other",
+        Result.Err(io.Error.NotFound) => "none",
+        Result.Err(_) => "error",
+    };
+}
+
+fn show(name: &str) {
+    let a = kind_of(io.kind(name));
+    let b = kind_of(io.lkind_bytes(string.String.from_str(name).as_bytes()));
+    let c = match io.metadata_nofollow(name) {
+        Result.Ok(m) => kind_of(Result.Ok(m.kind)),
+        Result.Err(e) => kind_of(Result.Err(e)),
+    };
+    let to = match io.read_link(name) {
+        Result.Ok(Option.Some(s)) => s,
+        Result.Ok(Option.None) => string.String.from_str("-"),
+        Result.Err(_) => string.String.from_str("error"),
+    };
+    let mut listed = "missing";
+    for e in &io.read_dir(".").unwrap() {
+        if e.name.as_slice().eq(string.String.from_str(name).as_bytes()) { listed = kind_of(Result.Ok(e.kind)); }
+    }
+    io.print(f"{name}: {a} {b} {c} {listed} to {to}\n");
+}
+
+fn main() -> i32 {
+    io.write_file("f", b"one").unwrap();
+    io.create_dir_all("d/in").unwrap();
+    if !link("f", "lf", 0) || !link("d", "ld", 1) || !link("gone", "lgone", 0) {
+        io.eprint("this account may not make links\n");
+        return 9;
+    }
+    show("f");
+    show("d");
+    show("lf");
+    show("ld");
+    show("lgone");
+    let through = io.read_file("lf").unwrap().len();
+    let inside = io.read_dir("ld").unwrap().len();
+    io.print(f"through {through} {inside}\n");
+    match io.read_file_nofollow("lf") {
+        Result.Err(io.Error.Os(e)) => { io.print(f"not followed {e}\n"); }
+        _ => { io.print("followed\n"); }
+    }
+    io.remove_file("lf").unwrap();
+    io.remove_file("lgone").unwrap();
+    if io.remove_file("ld").is_err() { io.remove_dir("ld").unwrap(); }
+    show("f");
+    show("d");
+    let left = io.read_dir(".").unwrap().len();
+    io.print(f"left {left}\n");
+    return 0;
+}

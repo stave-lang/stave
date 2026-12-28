@@ -1,0 +1,41 @@
+import runtime.errors;
+
+unsafe("signatures of synchapi.h, Windows SDK 10.0.17763, api-ms-win-core-synch-l1-2-0.dll") extern "C" {
+    fn WaitOnAddress(at: *mut u32, seen: *const u32, size: usize, ms: u32) -> i32 without(alloc, trap, rec, io, lock);
+    fn WakeByAddressSingle(at: *mut u32) without(alloc, trap, rec, io, lock, block);
+    fn WakeByAddressAll(at: *mut u32) without(alloc, trap, rec, io, lock, block);
+}
+
+const WAKE: i32 = 1;
+const WORD: usize = 4;
+const FOREVER: u32 = 0xFFFF_FFFF;
+const LONGEST: u32 = 0xFFFF_FFFE;
+const NS_PER_MS: u64 = 1_000_000;
+const MS_PER_SEC: u64 = 1000;
+const LATE: u32 = 1460;
+
+pub unsafe("uaddr is an aligned u32 word that lives through the call and that only atomic steps touch; timeout is 0 or the address of a timespec of two words")
+fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize) -> isize without(trap) {
+    if op == WAKE {
+        if val == 0 { return 0; }
+        unsafe("lock: a wake uses the address alone and touches no memory there") {
+            if val == 1 { WakeByAddressSingle(uaddr); } else { WakeByAddressAll(uaddr); }
+        }
+        return 1;
+    }
+    let mut left: u64 = 0;
+    if timeout != 0 {
+        let ts = unsafe("lock: timeout is the address of a timespec of two words (this fn's obligation)") *(timeout as *const [u64; 2]);
+        left = ts[0] *| MS_PER_SEC +| (ts[1] +| (NS_PER_MS - 1)) / NS_PER_MS;
+    }
+    let seen = val;
+    loop {
+        let ms = if timeout == 0 then FOREVER else left as| u32;
+        let turn = if timeout != 0 && ms == FOREVER then LONGEST else ms;
+        let r = unsafe("lock: the system compares the word with seen, a local, and writes neither; the word is aligned and lives through the call (this fn's obligation)") WaitOnAddress(uaddr, &seen as *const u32, WORD, turn);
+        if r != 0 { return 0; }
+        if errors.last() != LATE { return errors.failed(); }
+        left = left -| turn as u64;
+        if left == 0 { return -errors.ETIMEDOUT; }
+    }
+}

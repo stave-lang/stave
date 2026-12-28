@@ -26,8 +26,8 @@ pub enum Emitted {
 }
 
 pub fn machine(target_row: u32) -> Option<u8> {
-    if target_row <= 2 { return Option.Some(image.M_X86_64); }
-    if target_row == profile.TARGET_BASE || target_row == profile.TARGET_NONE || target_row == profile.TARGET_MACOS { return Option.Some(image.M_AARCH64); }
+    if bytes.is_x86_target(target_row) { return Option.Some(image.M_X86_64); }
+    if target_row == profile.TARGET_BASE || target_row == profile.TARGET_NONE || target_row == profile.TARGET_MACOS || target_row == profile.TARGET_WINDOWS { return Option.Some(image.M_AARCH64); }
     return Option.None;
 }
 

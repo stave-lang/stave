@@ -1,0 +1,128 @@
+import runtime.errors;
+import runtime.handles;
+import runtime.paths_text as text;
+import std.cell;
+
+unsafe("signatures of consoleapi.h and synchapi.h, Windows SDK 10.0.17763, kernel32.dll; an SRWLOCK is one word, 0 at first") extern "C" {
+    fn WriteConsoleW(console: usize, units: *const u16, n: u32, done: *mut u32, none: usize) -> i32 without(alloc, trap, rec, lock);
+    fn ReadConsoleW(console: usize, units: *mut u16, n: u32, done: *mut u32, control: usize) -> i32 without(alloc, trap, rec, lock);
+    fn AcquireSRWLockExclusive(lock: *mut usize) without(alloc, trap, rec, io);
+    fn ReleaseSRWLockExclusive(lock: *mut usize) without(alloc, trap, rec, io, block);
+}
+
+const OUT: usize = 512;
+const IN: usize = 1024;
+const BYTES: usize = IN * 3 + 8;
+const END_OF_INPUT: u16 = 26;
+const ABORTED: u32 = 995;
+
+fn put(console: usize, units: &[u16; OUT], n: usize) -> bool without(trap) {
+    let mut at: usize = 0;
+    while at < n {
+        let mut done: u32 = 0;
+        let next = &units[at & (OUT - 1)] as *const u16;
+        let r = unsafe("at < n <= OUT, so the call reads n - at units of units, which lives through it, and writes one u32 into a local") WriteConsoleW(console, next, (n -% at) as% u32, &mut done as *mut u32, 0);
+        if r == 0 || done == 0 { return false; }
+        at = at +% done as usize;
+    }
+    return true;
+}
+
+pub fn write(fd: i32, console: usize, b: &[u8]) -> isize without(trap) {
+    let mut d = text.Utf8.{ bits: handles.rest(fd) };
+    let mut units: [u16; OUT] = [0; OUT];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len() {
+        let (a, z, used) = d.shown(b[i]);
+        if used { i = i +% 1; }
+        if a != 0 || (used && d.bits == 0) {
+            units[n & (OUT - 1)] = a;
+            n = n +% 1;
+        }
+        if z != 0 {
+            units[n & (OUT - 1)] = z;
+            n = n +% 1;
+        }
+        if n > OUT - 4 {
+            if !put(console, &units, n) { return errors.failed(); }
+            n = 0;
+        }
+    }
+    if !put(console, &units, n) { return errors.failed(); }
+    handles.keep(fd, d.bits);
+    return b.len() as% isize;
+}
+
+struct Line {
+    at: usize,
+    have: usize,
+    b: [u8; BYTES],
+}
+
+struct Input {
+    lock: cell.UnsafeCell<usize>,
+    v: cell.UnsafeCell<Line>,
+}
+
+unsafe("lock: the line is reached only through a Turn, which holds the lock") impl Sync for Input {}
+
+static INPUT: Input = Input.{ lock: cell.UnsafeCell::<usize>.new(0), v: cell.UnsafeCell::<Line>.new(Line.{ at: 0, have: 0, b: [0; BYTES] }) };
+
+struct Turn {
+    of: *mut Line,
+}
+
+fn turn() -> Turn {
+    unsafe("lock: the lock is a static word, 0 at first, which only the two calls of this file touch; no fn here takes it twice") { AcquireSRWLockExclusive(INPUT.lock.get()); }
+    return Turn.{ of: INPUT.v.get() };
+}
+
+impl Turn {
+    fn line(&mut self) -> &mut Line from self {
+        return unsafe("lock: a Turn holds the lock, so it is the one user of the line") &mut *self.of;
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe("lock: this thread took the lock in turn") { ReleaseSRWLockExclusive(INPUT.lock.get()); }
+    }
+}
+
+fn units_of(console: usize, u: &mut [u16]) -> usize {
+    let mut n: u32 = 0;
+    let len = u.len();
+    let r = unsafe("the call writes at most len units into u, lent exclusively, and one u32 into a local") ReadConsoleW(console, &mut u[0] as *mut u16, len as% u32, &mut n as *mut u32, 0);
+    return if r == 0 then 0 else (n as usize).min(len);
+}
+
+fn refill(console: usize, l: &mut Line) -> isize {
+    let mut u: [u16; IN] = [0; IN];
+    l.at = 0;
+    l.have = 0;
+    errors.restore(0);
+    let mut n = units_of(console, &mut u[0..IN - 1]);
+    if n == 0 {
+        let e = errors.last();
+        return if e == ABORTED then -errors.EINTR else if e == 0 then 0 else -errors.linux(e);
+    }
+    if u[0] == END_OF_INPUT { return 0; }
+    if u[n - 1] & 0xFC00 == 0xD800 { n = n + units_of(console, &mut u[n..n + 1]); }
+    let Option.Some(m) = text.narrow(&u[0..n], &mut l.b) else { return -errors.EIO; };
+    l.have = m;
+    return m as% isize;
+}
+
+pub fn read(console: usize, to: &mut [u8]) -> isize {
+    let mut t = turn();
+    let l = t.line();
+    if l.at == l.have {
+        let r = refill(console, l);
+        if r <= 0 { return r; }
+    }
+    let n = (l.have - l.at).min(to.len());
+    for k in 0..n { to[k] = l.b[l.at + k]; }
+    l.at = l.at + n;
+    return n as% isize;
+}

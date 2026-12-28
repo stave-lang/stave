@@ -1,0 +1,14 @@
+import std.io;
+
+rec fn down(n: u32) -> u64 {
+    let mut a = [n as u64; 64];
+    if n == 0 { return a[0]; }
+    a[(n % 64) as usize] = down(n - 1);
+    return a[(n % 64) as usize] +% a[((n + 1) % 64) as usize];
+}
+
+fn main() -> i32 {
+    if down(40_000) != 800_020_000 { return 1; }
+    io.print("deep right\n");
+    return 7;
+}

@@ -1,0 +1,40 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+fn show(name: &str) {
+    match env.var(name) {
+        Option.Some(s) => { io.print(f"{name} [{s}]\n"); }
+        Option.None => { io.print(f"{name} is not set\n"); }
+    }
+}
+
+fn main() -> i32 {
+    if env.count() > 1 {
+        show("STAVE_KEPT");
+        show("STAVE_NEW");
+        show("STAVE_WIDE");
+        show("STAVE_EMPTY");
+        show("STAVE_PLAIN");
+        let upper = match env.var("STAVE_CASE") {
+            Option.Some(s) => s.as_str().eq("upper"),
+            Option.None => false,
+        };
+        io.print(f"other spelling left {upper}\n");
+        return if env.var("SystemRoot").is_some() || env.var("SYSTEMROOT").is_some() then 5i32 else 6;
+    }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    let more: [string.String; 5] = [
+        string.String.from_str("STAVE_PLAIN=new=1"),
+        string.String.from_str("STAVE_NEW=x y"),
+        string.String.from_str("STAVE_WIDE=é漢😀"),
+        string.String.from_str("STAVE_EMPTY="),
+        string.String.from_str("stave_case=lower"),
+    ];
+    let ran = process.run_image_env("envs", image.as_slice(), &args, "", &more, true, 0).unwrap();
+    io.write_all(1, ran.stdout.as_slice()).unwrap();
+    show("STAVE_PLAIN");
+    return ran.exit;
+}

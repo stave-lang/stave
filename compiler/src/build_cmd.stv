@@ -1052,17 +1052,17 @@ pub fn mir_scan(m: &mir.Mir, no_kind: bool) -> (u32, u32, u32) {
     return (ice, unsup, unk);
 }
 
-fn resolve_out_path(cli: &Cli, single: bool, lib: bool, pkg_name: &str) -> Result<string.String, string.String> {
+fn resolve_out_path(cli: &Cli, single: bool, lib: bool, pkg_name: &str, target_row: u32) -> Result<string.String, string.String> {
     match &cli.out {
         Option.Some(p) => { return Result.Ok(text.string_of(p.as_bytes())); }
         Option.None => {}
     }
-    if single { return ir_build.default_out(cli.root.as_str()); }
+    if single { return Result.Ok(ir_build.program_file(target_row, ir_build.default_out(cli.root.as_str())?)); }
     if !ir_build.valid_output_name(mem.str_bytes(pkg_name)) {
         return Result.Err(f"package name `{pkg_name}` cannot be the output file name; name the executable with -o OUT");
     }
     if lib { return Result.Ok(f"{pkg_name}.o"); }
-    return Result.Ok(string.String.from_str(pkg_name));
+    return Result.Ok(ir_build.program_file(target_row, string.String.from_str(pkg_name)));
 }
 
 fn has_start_export(s: &lib_check.Src) -> bool {
@@ -1345,7 +1345,7 @@ fn lower_and_emit(
         *kept_gpu = gpu_data;
         return;
     }
-    match resolve_out_path(cli, single, lib, pkg_name) {
+    match resolve_out_path(cli, single, lib, pkg_name, target_row) {
         Result.Err(why) => {
             let s = f"stave: {why}\n";
             ir_err.extend_from_slice(s.as_bytes());
@@ -1845,7 +1845,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
         ffi_check.intrinsic_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
         ffi_check.allocator_diags(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
-        ffi_check.sig_diags_for(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, is_none);
+        ffi_check.sig_diags_for(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, target_row);
         ffi_check.link_diags(&mut d, &sg, &ds, &md, fl, set.files());
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;

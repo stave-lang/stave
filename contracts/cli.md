@@ -64,7 +64,7 @@ Outputs and statuses of the code-generating commands:
   (`--release` programs, `be.reached`), stack bounds (`lw_stack` + `be.stack`), and
   static ELF64 linking (`x64.module` or `a64.module` + `obj.elf.link`, written atomically with mode
   `0755` via `io.write_file_atomic`, ignoring umask) to `-o OUT`, default `./<pkg.name>` (package) or
-  `./<file stem>` (single `.stv` file).
+  `./<file stem>` (single `.stv` file), with `.exe` behind it for a Windows target.
   A package `name` that is empty, `.` or `..`, contains `/`, `\`, or a control character, or starts with
   `-` is E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
   (exit 2, nothing written) unless `-o` is given. Nothing is written when the build has error
@@ -80,7 +80,13 @@ Outputs and statuses of the code-generating commands:
   dumps/IR passes (exit 2). On `aarch64-macos`, `build` emits an arm64 Mach-O object, synthesizes
   one text `.tbd` stub per reached library (default `/usr/lib/libSystem.B.dylib`), and invokes
   `ld64.lld` (`STAVE_LLD` or `PATH`, exiting 2 if missing or failing) with
-  `-platform_version macos 14.4 14.4 -fixup_chains -adhoc_codesign`. `check` skips
+  `-platform_version macos 14.4 14.4 -fixup_chains -adhoc_codesign`. On `x86_64-windows` and
+  `aarch64-windows`, `build` emits a COFF object and one import library with an entry for each C function
+  that the program calls, and invokes `lld-link` (`STAVE_LLD` or `PATH`, exiting 2 if missing or
+  failing; no Windows SDK is read) with `/lldignoreenv /subsystem:console /nodefaultlib /dynamicbase /highentropyva
+  /nxcompat /Brepro` and `/stack:N,N`: N is the stack bound of `main`, else `[run] stack`, plus 256 KiB, rounded up to
+  1 MiB. The program has no export table. There `--object`, `--dump=map`, and a program with GPU kernels are refused
+  (exit 2). `check` skips
   codegen, allows every target and libraries, and rejects `-o` (exit 2); `check` dumping no stage past `lir` stops at canonical `lowered`
   IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
 - `stave build` of a `kind = "lib"` package for x86-64 writes the object of a C library
@@ -96,7 +102,7 @@ Outputs and statuses of the code-generating commands:
   and no time limit, exiting with the program's status (`128 + n` when killed by signal `n`). `ARGS`
   are the words after `PATH` that are not flags, plus everything after `--`. Targets other than `gpu-sm86`
   are checked for `codegen` first: a wasm32 or SVE target is refused there (exit 2), whatever the CPU. An
-  x86-64 or `aarch64-linux` target this CPU cannot run is E1001 (exit 1) before anything is built (`gpu-sm86` too: its
+  x86-64 or `aarch64-linux` target this CPU cannot run, and every macOS and Windows target, is E1001 (exit 1) before anything is built (`gpu-sm86` too: its
   executable is x86-64). `gpu-sm86`
   builds and runs the shim-linked dynamic ELF (below). No summary, `stack:`, or `emulated:` line
   is printed; launch failure is
@@ -191,7 +197,7 @@ Outputs and statuses of the code-generating commands:
   held in an anonymous memory file (`memfd_create`, close-on-exec) and a child process starts it
   as `/proc/self/fd/N`; `argv[0]` is the program's name. With `--runner CMD` the program is a file
   of mode 0700 in `$TMPDIR`, removed after its run (it stays when `stave test` itself is killed), and
-  the child runs `CMD FILE` with the absolute path of the file: `CMD` is split at white space, and its
+  the child runs `CMD FILE` with the absolute path of the file, which ends in `.exe` for a Windows target and in `.wasm` for wasm32: `CMD` is split at white space, and its
   first word is looked up in `PATH`. Stdio, working
   directory, environment, and exit status are those of a run from a file. Without `--runner` there is
   no fallback to a file: if the kernel lacks `memfd_create` or the system has no `/proc/self/fd`, `stave run`
@@ -691,7 +697,7 @@ Outputs and statuses of the code-generating commands:
   - `build FILE [-o OUT]`: loads FILE (promoting `lowered` with `whole = true`), requires `main`,
     refuses `gpu-sm86` and the SVE targets (exit 2), runs `base` passes when `release checked`,
     builds `be.stack` bounds if present, lowers via `x64.module` / `a64.module` / wasm, and links atomically to
-    `OUT` (default `./<file stem>`).
+    `OUT` (default `./<file stem>`, with `.exe` for a Windows target).
   - `emit [ROOT] [--release] [--target T] [-o FILE]`: compiles `ROOT` as `stave build` does through
     removal of proven checks (for target T, `--release` mode; no ELF generated) and prints level
     `checked` IR in emit form (with `stack` section) to FILE or stdout; prints nothing on non-0 exit.
@@ -724,7 +730,7 @@ Planned commands (exit codes as above):
 Common flags come after the subcommand (`stave build --release`, not `stave --release build`):
 
 - `--target T`: `x86_64-linux[-v2|-v3|-v4]`, `aarch64-linux[+sve|+sve2]`, `aarch64-none`,
-  `aarch64-macos`, `wasm32` / `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
+  `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32` / `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
   baseline (`-v2` or plain NEON).
 - `--features F,...` (planned): add CPU features beyond baseline.
 - `--all-fns` (`build`): the roots of a `--release` build and of a `kind = "lib"` build are those of
@@ -837,7 +843,8 @@ here is not read.
 | `CUDA_VISIBLE_DEVICES` | `stave test`; every built `gpu-sm86` program | Set and empty: `STAVE_GPU_RUN` is off, and a program finds no device. `gpu/run-nodev/` cases run with it empty |
 | `STAVE_SHIM_DIR`, `STAVE_SHIM_CACHE` | `build`, `run`, `test` for `gpu-sm86` | The host shim directory and the shim cache switch (below) |
 | `XDG_CACHE_HOME`, `HOME` | `build`, `run`, `test` for `gpu-sm86` | The shim cache directory (below); an unset or relative value is skipped |
-| `TMPDIR` | `test` with `--runner` | The directory of the temporary program file handed to the runner (default `/tmp`) |
+| `TMPDIR` | `test` with `--runner`; a build for macOS or Windows | The directory of the temporary program file handed to the runner, and of the linker's input and output (default `/tmp`) |
+| `STAVE_LLD` | a build for macOS or Windows | The linker, `ld64.lld` or `lld-link`, or the folder that holds it; not set: `PATH` |
 | `STAVE_CPU`, `STAVE_DISPATCH_TRACE` | every built program except wasm32, at start | Remove CPU features from the dispatch decision; trace each dispatch pick ([intrinsics.md](intrinsics.md) "CPU feature detection") |
 | `STAVE_GPU_HEAP_MAX`, `STAVE_GPU_TIMINGS` | every built `gpu-sm86` program, at start | The heap cap of one run; run-time timings at exit ([gpu-program.md](gpu-program.md) "Environment") |
 | `STAVE_SHIM_TEST_HW_STACK` | every built `gpu-sm86` program, at start | Test hook: a decimal count of bytes (up to 2^32 - 1) replaces the per-thread hardware stack bound; any other value is ignored |
@@ -854,10 +861,12 @@ unbounded/cyclic call stacks; a build that writes a C library refuses `[run]` in
 `extern "C"` imports come from: `zlib = "libz.so.1"` for `src/zlib.stv`, `"db.sqlite" = ".."` for
 `src/db/sqlite.stv`. The key is the module path without the package name, quoted when it has a dot;
 the value is the name the system's loader gets, unchanged. One module takes C functions from one
-library. A module without an entry takes them from the system library, `libc.so.6` on Linux or
-`/usr/lib/libSystem.B.dylib` on `aarch64-macos`; so does a program without a manifest. The tables
-merge as `[target.T.dependencies]` do, and each package has its own. Only the Linux and
-`aarch64-macos` targets have C libraries. Invalid entries are E1002 `link-*`, and one symbol
+library. A module without an entry takes them from the system library, `libc.so.6` on Linux,
+`/usr/lib/libSystem.B.dylib` on `aarch64-macos`, or `kernel32.dll` on the Windows targets; so does a program without a manifest.
+The tables merge as `[target.T.dependencies]` do, and each package has its own. Only the Linux,
+`aarch64-macos`, and Windows targets have C libraries. On a Windows target the value is the file name of a DLL with its ending and
+without a folder (`"user32.dll"`), and capital letters in it count as small ones; `kernel32.dll` has no function of the C
+library: `strlen` is in `ucrtbase.dll`. The system checks the names when the program starts, not the build. Invalid entries are E1002 `link-*`, and one symbol
 from two libraries is E0812 `two-libraries`.
 
 ## Bootstrap and pinned seed

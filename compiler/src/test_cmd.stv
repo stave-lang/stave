@@ -291,7 +291,7 @@ fn run_elf(root: &str, k: usize, limit_ms: u64, elf: &[u8]) -> Result<process.Ra
 fn run_test_bin(p: &Plan, k: usize, bin: &[u8]) -> Result<process.Ran, string.String> {
     match &p.runner {
         Option.Some(cmd) => {
-            return match run_under.run(cmd.as_str(), bin, if p.is_wasm then ".wasm" else "", p.root.as_str(), p.limit_ms) {
+            return match run_under.run(cmd.as_str(), bin, run_under.suffix_of(bytes.target_row(p.target.as_bytes())), p.root.as_str(), p.limit_ms) {
                 Result.Ok(r) => Result.Ok(r),
                 Result.Err(e) => Result.Err(fmt_cmd.os_message(e)),
             };

@@ -1,0 +1,33 @@
+unsafe("signature of processthreadsapi.h, Windows SDK 10.0.26100, kernel32.dll; a feature number that a system does not know gives 0") extern "C" {
+    fn IsProcessorFeaturePresent(feature: u32) -> i32 without(alloc, trap, rec, io, lock, unsafe, block);
+}
+
+const NEON: u64 = 1 << 17;
+const FP16: u64 = 1 << 18;
+const DOTPROD: u64 = 1 << 19;
+const BF16: u64 = 1 << 20;
+const SVE: u64 = 1 << 21;
+const SVE2: u64 = 1 << 22;
+const PMULL: u64 = 1 << 26;
+
+const PF_ARM_V8_CRYPTO: u32 = 30;
+const PF_ARM_V82_DP: u32 = 43;
+const PF_ARM_SVE: u32 = 46;
+const PF_ARM_SVE2: u32 = 47;
+const PF_ARM_V82_FP16: u32 = 67;
+const PF_ARM_V86_BF16: u32 = 68;
+
+fn has(feature: u32, f: u64) -> u64 {
+    return if IsProcessorFeaturePresent(feature) != 0 then f else 0;
+}
+
+pub fn probe(_hwcap: u64, _hwcap2: u64) -> u64 {
+    let mut w = NEON;
+    w = w | has(PF_ARM_V8_CRYPTO, PMULL);
+    w = w | has(PF_ARM_V82_DP, DOTPROD);
+    w = w | has(PF_ARM_V82_FP16, FP16);
+    w = w | has(PF_ARM_V86_BF16, BF16);
+    w = w | has(PF_ARM_SVE, SVE);
+    w = w | has(PF_ARM_SVE2, SVE2);
+    return w;
+}

@@ -363,6 +363,10 @@ test fn builds_for_aarch64_and_refuses_sve_non_x86_lib_invalid_default_out_and_e
     debug.assert(lib_b.code == fmt_cmd.EXIT_USAGE && test_kit.has(lib_b.err.as_slice(), "building a library for `x86_64-linux` is not implemented yet"), "a library in executable mode refused with exit 2");
     let lib_a = run_pkg("mylib", true, "", lib_src, true, false, "aarch64-linux", Option.None, 0, false);
     debug.assert(lib_a.code == fmt_cmd.EXIT_USAGE && text.eq_str(lib_a.err.as_slice(), "stave: building a library for `aarch64-linux` is not implemented yet (x86_64-linux builds an object, wasm32 a module)\n"), "aarch64 library refused with exit 2");
+    for target in ["x86_64-windows", "aarch64-windows"] {
+        let lib_w = run_pkg("mylib", true, "", lib_src, true, false, target, Option.None, 0, false);
+        debug.assert(lib_w.code == fmt_cmd.EXIT_USAGE && test_kit.has(lib_w.err.as_slice(), f"building a library for `{target}` is not implemented yet".as_str()), target);
+    }
     let mut run_l = build_cmd.Cli.defaults(true);
     run_l.root = string.String.from_str("mylib");
     run_l.run = true;

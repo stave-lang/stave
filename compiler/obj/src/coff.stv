@@ -14,8 +14,8 @@ const COFF_MAX_U32: u64 = 0xffff_ffff;
 const COFF_MAX_ALIGN: u64 = 8192;
 const MAX_RELOCS_SHORT: u64 = 0xffff;
 
-const MACHINE_AMD64: u16 = 0x8664;
-const MACHINE_ARM64: u16 = 0xaa64;
+pub const MACHINE_AMD64: u16 = 0x8664;
+pub const MACHINE_ARM64: u16 = 0xaa64;
 
 const REL_AMD64_ADDR64: u16 = 0x0001;
 const REL_AMD64_REL32: u16 = 0x0004;
@@ -64,7 +64,7 @@ struct Plan {
     raw_end: u64,
 }
 
-fn push16(out: &mut vec.Vec<u8>, v: u16) {
+pub fn push16(out: &mut vec.Vec<u8>, v: u16) {
     out.push((v & 0xff) as% u8);
     out.push((v >> 8) as% u8);
 }
@@ -342,7 +342,7 @@ fn check(img: &image.Image) -> vec.Vec<u8> {
     return vec.Vec::<u8>.new();
 }
 
-fn build_plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
+fn build_plan(img: &image.Image, directives: bool) -> Result<Plan, vec.Vec<u8>> {
     let n = img.len();
     let falign = img.opts.func_align as u64;
     let mut p = Plan.{
@@ -377,7 +377,7 @@ fn build_plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         p.size[ci] = at + len;
     }
     let exports = img.exports();
-    if exports.len() > 0 {
+    if directives && exports.len() > 0 {
         let prefix = mem.str_bytes(" /EXPORT:");
         for x in 0..exports.len() {
             let nm = img.name(exports.as_slice()[x] as usize);
@@ -517,9 +517,17 @@ fn place_symbol(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rbuf: &m
 }
 
 pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    return write_object(img, true);
+}
+
+pub fn link_program(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    return write_object(img, false);
+}
+
+fn write_object(img: &image.Image, directives: bool) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     let e = check(img);
     if e.len() > 0 { return Result.Err(e); }
-    let p = build_plan(img)?;
+    let p = build_plan(img, directives)?;
     let n = img.len();
     let mut out = vec.Vec::<u8>.filled(p.raw_end as usize, 0u8);
     if p.on[TEXT as usize] && p.size[TEXT as usize] > 0 {

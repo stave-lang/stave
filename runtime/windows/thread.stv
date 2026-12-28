@@ -1,0 +1,205 @@
+import runtime.alloc;
+import runtime.block;
+import runtime.config;
+import runtime.fault;
+import runtime.os;
+import runtime.pages;
+import runtime.panic;
+import runtime.state;
+import std.mem;
+
+extern "stave-intrinsic" {
+    fn thread_start_addr() -> usize;
+}
+
+unsafe("signatures of processthreadsapi.h, synchapi.h, handleapi.h and winbase.h, Windows SDK 10.0.17763, kernel32.dll; an entry point and a handle are passed as numbers") extern "C" {
+    fn CreateThread(security: usize, stack: usize, entry: usize, arg: usize, flags: u32, id: *mut u32) -> usize without(alloc, trap, rec, lock, block);
+    fn WaitForSingleObject(handle: usize, ms: u32) -> u32 without(alloc, trap, rec, lock);
+    fn CloseHandle(handle: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetActiveProcessorCount(group: u16) -> u32 without(alloc, trap, rec, io, lock, unsafe, block);
+}
+
+const STACK_STEP: usize = 0x10_0000;
+const RECORD: usize = 4096;
+const ROOM: usize = 8192;
+const FOREVER: u32 = 0xFFFF_FFFF;
+const ALL_GROUPS: u16 = 0xFFFF;
+
+struct Task {
+    w: [usize; 2],
+}
+
+struct Thread {
+    blk: *mut state.Block,
+    task: Task,
+}
+
+struct Owner {
+    pages: Option<pages.Fenced>,
+    id: usize,
+    next: Option<Handle>,
+}
+
+struct Record {
+    th: Thread,
+    own: Owner,
+}
+
+struct Idle {
+    at: usize,
+}
+
+struct Handle {
+    of: Idle,
+}
+
+impl Task {
+    unsafe("thread: what f captures stays valid until the last call of the fn whose words the result holds")
+    fn keep(f: fn()) -> Task {
+        return Task.{ w: unsafe("thread: a fn value is two words, code then environment") *(&f as *const fn() as *const [usize; 2]) };
+    }
+}
+
+impl Idle {
+    fn owner(&mut self) -> &mut Owner from self {
+        return unsafe("thread: the one Idle of the record is borrowed for as long as the result lives, and the thread that runs on the record reaches only its th") &mut (*(self.at as *mut Record)).own;
+    }
+
+    fn launch(self, stack: usize) -> Result<Handle, Idle> {
+        let mut me = self;
+        let mut id: u32 = 0;
+        let h = unsafe("the call writes id, a local; the stub __stave_thread_start follows the C ABI of the system, and the record it is given is what entry expects and stays mapped until the join") CreateThread(0, stack, thread_start_addr(), me.at, 0, &mut id as *mut u32);
+        if h == 0 { return Result.Err(me); }
+        me.owner().id = h;
+        return Result.Ok(Handle.{ of: me });
+    }
+
+    fn free(self) {
+        let mut me = self;
+        match mem.replace(&mut me.owner().pages, Option.None) {
+            Option.Some(p) => { let _ = p.unmap(); }
+            Option.None => {}
+        }
+    }
+}
+
+impl Handle {
+    unsafe("thread: h came from into_raw, and becomes a Handle once")
+    fn from_raw(h: usize) -> Handle {
+        return Handle.{ of: Idle.{ at: h } };
+    }
+
+    fn into_raw(self) -> usize {
+        return self.of.at;
+    }
+
+    fn wait(self) -> Idle {
+        let Handle.{ of } = self;
+        let mut idle = of;
+        let h = idle.owner().id;
+        let r = unsafe("a Handle holds the open handle of a thread that launch made; the call touches no memory") WaitForSingleObject(h, FOREVER);
+        if r != 0 { panic.abort(panic.str_bytes("cannot join thread")); }
+        let _ = unsafe("the handle came from CreateThread and is closed here, once") CloseHandle(h);
+        return idle;
+    }
+}
+
+fn alloc_record(task: Task) -> Idle {
+    let fresh = match alloc.map(ROOM, os.MAP_STACK) {
+        Result.Ok(x) => x,
+        _ => cannot_create(),
+    };
+    let none: [(usize, usize); 0] = [];
+    let mut p = match fresh.fence(&none) {
+        Result.Ok(x) => x,
+        _ => cannot_create(),
+    };
+    let id = state.STATE.next_thread.fetch_add(1) + 1;
+    let blk = match p.place(0, block.new(id, panic.user_site())) {
+        Option.Some(x) => x,
+        Option.None => cannot_create(),
+    };
+    unsafe("thread: the block is fresh") { (&*blk).settle(); }
+    let own = Owner.{ pages: Option.None, id: 0, next: Option.None };
+    let mut r = match p.place(RECORD, Record.{ th: Thread.{ blk: blk, task: task }, own: own }) {
+        Option.Some(x) => Idle.{ at: x as usize },
+        Option.None => cannot_create(),
+    };
+    r.owner().pages = Option.Some(p);
+    return r;
+}
+
+fn begin(task: Task) -> Handle {
+    let wanted = config.thread_stack(task.w[0]) + fault.EXTRA;
+    let least = fault.MAIN.load();
+    let stack = panic.round_up(if wanted < least then least else wanted, STACK_STEP);
+    match alloc_record(task).launch(stack) {
+        Result.Ok(h) => { return h; }
+        Result.Err(i) => {
+            i.free();
+            cannot_create();
+        }
+    }
+}
+
+pub unsafe("f and everything it captures stay valid until join(handle) returns")
+fn start(f: fn()) -> usize {
+    return begin(unsafe("thread: what f captures stays valid until the join (this fn's obligation), and the thread is the last to call it") Task.keep(f)).into_raw();
+}
+
+fn cannot_create() -> never {
+    panic.abort(panic.str_bytes("cannot create thread"));
+}
+
+pub unsafe("h came from start and is joined once")
+fn join(h: usize) {
+    if h == 0 { return; }
+    let t = unsafe("thread: h came from start, and this is its only join (this fn's obligation)") Handle.from_raw(h);
+    t.wait().free();
+}
+
+pub unsafe("f's captures stay valid until scope_join(list) returns (the lowering calls it at every exit of the scope), and *list is 0 or what the last scope_spawn on this list left there")
+fn scope_spawn(list: &mut usize, f: fn()) {
+    let mut h = begin(unsafe("thread: f's captures stay valid until scope_join(list) returns (this fn's obligation), which joins this thread") Task.keep(f));
+    if *list != 0 {
+        h.of.owner().next = Option.Some(unsafe("thread: *list is the handle the last scope_spawn left there (this fn's obligation), and it moves into the new record") Handle.from_raw(*list));
+    }
+    *list = h.into_raw();
+}
+
+pub unsafe("*list is 0 or the head of a chain built only by scope_spawn, whose records no other join frees")
+fn scope_join(list: &mut usize) {
+    if *list == 0 { return; }
+    let mut left = Option.Some(unsafe("thread: *list is the handle the last scope_spawn left there, which no other join takes (this fn's obligation)") Handle.from_raw(*list));
+    *list = 0;
+    loop {
+        match left {
+            Option.Some(x) => {
+                let mut h = x;
+                left = mem.replace(&mut h.of.owner().next, Option.None);
+                h.wait().free();
+            }
+            Option.None => { break; }
+        }
+    }
+}
+
+pub unsafe("arg is the record start passed to CreateThread, mapped until its join and holding the fn value start stored; called once, as the body of the thread made for it; the fn value's captures stay valid while it runs (start's obligation)")
+fn entry(arg: usize) -> usize {
+    let th = unsafe("thread: arg is the record start made, mapped until its join (this fn's obligation)") &(*(arg as *const Record)).th;
+    let r = unsafe("thread: the block of the record is this thread's own from here on and outlives it") os.set_thread_pointer(th.blk as usize);
+    if r < 0 || fault.widen() < 0 { cannot_create(); }
+    let f = unsafe("thread: task holds the two words of the fn value given to keep; entry runs once for its record, so this thread alone calls it, and its captures are valid while it runs (this fn's obligation)") *(&th.task.w as *const [usize; 2] as *const fn());
+    f();
+    alloc.flush_thread_cache();
+    return 0;
+}
+
+pub fn cpu_count() -> usize {
+    let c = state.STATE.ncpu.load();
+    if c != 0 { return c as usize; }
+    let r = GetActiveProcessorCount(ALL_GROUPS);
+    let n = if r == 0 then 1u64 else r as u64;
+    state.STATE.ncpu.store(n);
+    return n as usize;
+}

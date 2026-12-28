@@ -1,0 +1,18 @@
+import std.env;
+import std.io;
+
+fn show(name: &str) {
+    match env.var(name) {
+        Option.Some(s) => { io.print(f"{name} [{s}]\n"); }
+        Option.None => { io.print(f"{name} is not set\n"); }
+    }
+}
+
+fn main() -> i32 {
+    show("STAVE_PLAIN");
+    show("STAVE_WIDE");
+    show("STAVE_NONE");
+    show("=C:");
+    if env.var("SystemRoot").is_none() && env.var("SYSTEMROOT").is_none() { return 1; }
+    return 0;
+}

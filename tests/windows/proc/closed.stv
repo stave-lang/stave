@@ -1,0 +1,43 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+unsafe("signature of processenv.h") extern "C" {
+    fn SetStdHandle(which: u32, handle: usize) -> i32 without(alloc, trap);
+}
+
+fn child() -> i32 {
+    let empty = match io.read_all(0) {
+        Result.Ok(b) => b.len() == 0,
+        Result.Err(_) => false,
+    };
+    let out = io.write_all(1, b"x").is_ok();
+    let err = io.write_all(2, b"x").is_ok();
+    return if empty && out && err then 7i32 else 8;
+}
+
+fn stale() -> i32 {
+    for k in 0u32..3 {
+        if unsafe("a number that no handle has") SetStdHandle(0xFFFF_FFF6 - k, 0x7FF0) == 0 { return 1; }
+    }
+    let image = io.read_file(env.arg(2).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    return process.run_image("closed", image.as_slice(), &args, "", false, 0).unwrap().exit + 2;
+}
+
+fn main() -> i32 {
+    if env.count() > 1 { return if env.arg(1).unwrap().as_str().eq("stale") then stale() else child(); }
+    for k in 0u32..3 {
+        if unsafe("0 stands for no handle") SetStdHandle(0xFFFF_FFF6 - k, 0) == 0 { return 1; }
+    }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    let a = process.run_image("closed", image.as_slice(), &args, "", true, 0).unwrap();
+    if a.exit != 7 || a.stdout.len() != 1 || a.stderr.len() != 1 { return 2; }
+    let b = process.run_image("closed", image.as_slice(), &args, "", false, 0).unwrap();
+    if b.exit != 7 { return 3; }
+    let again: [string.String; 2] = [string.String.from_str("stale"), env.arg(0).unwrap()];
+    if process.run_image("closed", image.as_slice(), &again, "", true, 0).unwrap().exit != 9 { return 4; }
+    return 50;
+}

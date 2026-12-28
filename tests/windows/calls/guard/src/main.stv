@@ -1,0 +1,46 @@
+import dll;
+import msvcrt;
+import std.env;
+import std.io;
+
+unsafe("signatures of errhandlingapi.h and winbase.h") extern "C" {
+    fn IsBadReadPtr(p: usize, n: usize) -> i32 without(alloc, trap);
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap);
+    fn lstrlenA(p: usize) -> i32 without(alloc, trap);
+}
+
+const NOWHERE: usize = 16;
+
+fn system_takes() -> bool {
+    return unsafe("address 16 is never mapped, and both calls catch the fault") (lstrlenA(NOWHERE) == 0 && IsBadReadPtr(NOWHERE, 8) != 0);
+}
+
+fn all_back() -> i32 {
+    for _ in 0u32..3 {
+        if !system_takes() { return 11; }
+        if !dll.takes(NOWHERE) { return 12; }
+        if !dll.steps(NOWHERE) { return 13; }
+        if !dll.commits() { return 14; }
+        if !dll.first_commits() { return 15; }
+    }
+    return 0;
+}
+
+fn play(what: &[u8]) -> i32 {
+    match what {
+        b"back" => { return all_back(); }
+        b"kept" => { return dll.kept(); }
+        b"declined" => { return unsafe("address 16 is never mapped: the test wants the fault") dll.declines(NOWHERE); }
+        _ => { return unsafe("address 16 is never mapped: the test wants the fault") msvcrt.length(NOWHERE); }
+    }
+}
+
+fn main() -> i32 {
+    let _ = unsafe("the mode is a number: no window for a fault") SetErrorMode(3);
+    let what = env.arg(1).unwrap();
+    io.print("before\n");
+    if env.count() == 2 { return play(what.as_bytes()); }
+    let mut got: i32 = 0;
+    scope { spawn { got = play(what.as_bytes()); } }
+    return got;
+}

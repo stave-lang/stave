@@ -1,0 +1,30 @@
+unsafe("signatures of processthreadsapi.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn GetCurrentProcess() -> usize without(alloc, trap, rec, io, lock, unsafe, block);
+    fn GetCurrentProcessId() -> u32 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn GetCurrentThreadId() -> u32 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn SwitchToThread() -> i32 without(alloc, trap, rec, io, lock, unsafe, block);
+    fn TerminateProcess(process: usize, status: u32) -> i32 without(alloc, trap, rec, lock, block);
+}
+
+pub fn end(status: i32) -> never without(trap) {
+    loop {
+        let _ = unsafe("the handle is this process's own; the call ends the process and runs no code of it") TerminateProcess(GetCurrentProcess(), status as% u32);
+    }
+}
+
+pub fn end_by(sig: i32) -> never without(trap) {
+    end(128 +% sig);
+}
+
+pub fn pid() -> i32 {
+    return GetCurrentProcessId() as% i32;
+}
+
+pub fn tid() -> i32 without(trap) {
+    return GetCurrentThreadId() as% i32;
+}
+
+pub fn yield_now() -> isize {
+    let _ = SwitchToThread();
+    return 0;
+}

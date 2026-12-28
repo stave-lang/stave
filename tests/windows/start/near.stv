@@ -1,0 +1,28 @@
+import std.debug;
+import std.env;
+import std.io;
+
+unsafe("signature of processthreadsapi.h") extern "C" {
+    fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) without(alloc, trap);
+}
+
+fn number(b: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..b.len() { n = n * 10 + ((b[i] - 48) as usize); }
+    return n;
+}
+
+rec fn down(end: usize, n: u64) -> u64 {
+    let pad: [u64; 8] = [n; 8];
+    debug.assert(&pad as *const [u64; 8] as usize >= end, "near the end");
+    return down(end, n +% 1) +% pad[(n % 8) as usize];
+}
+
+fn main() -> i32 {
+    let room = number(env.arg(1).unwrap().as_bytes());
+    let mut low: usize = 0;
+    let mut high: usize = 0;
+    unsafe("the call writes two words into locals") { GetCurrentThreadStackLimits(&mut low as *mut usize, &mut high as *mut usize); }
+    io.print("before\n");
+    return (down(low + room, 1) & 1) as% i32;
+}

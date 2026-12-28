@@ -1,0 +1,15 @@
+import std.io;
+
+unsafe("signature of debugapi.h") extern "C" {
+    fn OutputDebugStringA(text: *const u8) without(alloc, trap);
+}
+
+fn main() -> i32 {
+    io.print("before\n");
+    let text = b"stave\0";
+    for _ in 0u32..100 {
+        unsafe("the text ends in 0") { OutputDebugStringA(&text[0] as *const u8); }
+    }
+    io.print("after\n");
+    return 0;
+}

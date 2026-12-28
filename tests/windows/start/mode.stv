@@ -1,0 +1,23 @@
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+
+unsafe("signatures of errhandlingapi.h") extern "C" {
+    fn SetErrorMode(mode: u32) -> u32 without(alloc, trap);
+}
+
+fn main() -> i32 {
+    let had = unsafe("the mode is a number") SetErrorMode(0);
+    if env.count() > 1 { return had as% i32; }
+    let image = io.read_file(env.arg(0).unwrap().as_str()).unwrap();
+    let args: [string.String; 1] = [string.String.from_str("child")];
+    let bare = process.run_image("mode", image.as_slice(), &args, "", true, 0).unwrap();
+    let _ = unsafe("the mode is a number") SetErrorMode(2);
+    let more = process.run_image("mode", image.as_slice(), &args, "", true, 0).unwrap();
+    let first = had & 1;
+    let second = bare.exit;
+    let third = more.exit;
+    io.print(f"start {first}, child of mode 0 {second}, child of mode 2 {third}\n");
+    return 0;
+}

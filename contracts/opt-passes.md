@@ -2059,7 +2059,7 @@ Each phase has a file with its exact rules: [opt-memory.md](opt-memory.md) (`mem
 [opt-late.md](opt-late.md) (`late`, with H6 below). `site` is specified in H3 below. A phase
 without rules there changes nothing. This section holds what they share.
 
-**H1. Order.** On `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, and `aarch64-macos`, in the last round, per body `f`:
+**H1. Order.** On `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, `aarch64-macos`, and the Windows targets, in the last round, per body `f`:
 
     C* ; mem ; scalar ; loops ; (when loops changed the body: mem ; scalar) ; site ; H3
 
@@ -2114,7 +2114,7 @@ the IR verifier reads the module before the audit does. `--dump=off` lists the f
 the last run. `stave ir opt` runs once and refuses what the audit refuses; with that list as `--off LIST` it switches the same fns
 off and prints the texts of the compile.
 
-**H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, and `aarch64-macos`: it applies what the
+**H6. The late step** runs behind the audit, on `x86_64-linux`, `aarch64-linux`, their feature levels, `aarch64-none`, `aarch64-macos`, and the Windows targets: it applies what the
 audit proved, then splits and combines, and deletes what nothing reads any more ([opt-late.md](opt-late.md)). `split` lets the readers of the pointer and the length of a made slice read what it was made of. `share` makes the address of an element that is an aggregate once. `combine` joins loads: a tree of `or`, `xor`, `add`, and `add.wrap` in one
 block whose leaves are 2, 4, or 8 loads of `u8`, each used once, widened, and shifted to a byte of its own (`shl`, `shl.wrap` by
 a constant multiple of 8), and which covers the lowest bytes without a gap, becomes one load of that width when the addresses
@@ -2145,7 +2145,7 @@ A name with a 2 is the second run of `mem` and `scalar`, behind `loops`. On a ta
 
 **H8. Dead fns** (`be.reached`). `stave build --release` of a program for x86-64 or AArch64, and `stave ir build` of its release text, then leave out every fn
 that nothing left can reach: mostly fns whose every call was inlined. What stays is `main`, the exports, the fns the
-image's own stubs call (start, trap, signal handler, thread start; on macOS `runtime.start.macos_entry` and `macos_signal`), and every fn that a fn which stays names, in a call,
+image's own stubs call (start, trap, signal handler, thread start; on macOS `runtime.start.macos_entry` and `macos_signal`, on Windows `windows_entry` and `windows_fault`), and every fn that a fn which stays names, in a call,
 as a value, or behind `copy_bytes`, `fill_bytes` and `cpu_init`. Statics name no fn. A Linux program in which only
 unreached fns call C keeps the first of them, because its runtime was built to start under libc. A Linux program that calls no C and in which
 only unreached fns hold `intrinsic.dl_open` keeps the first of those: its runtime was built with `link_dynamic()` not 0, so the image

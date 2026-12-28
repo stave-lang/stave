@@ -1,0 +1,23 @@
+import std.io;
+import std.vec;
+
+const BIG: usize = 134_217_728;
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0u64..3_000_000 { v.push(i); }
+    let mut s: u64 = 0;
+    for i in 0..v.len() { s = s + v[i]; }
+    if s != 4_499_998_500_000 { return 1; }
+    for k in 0usize..400 {
+        let mut b = vec.Vec::<u8>.with_capacity(BIG);
+        b.resize(1 + k * 4096, 7);
+        if b[k * 4096] != 7 { return 2; }
+    }
+    match vec.Vec::<u8>.try_with_capacity(70_368_744_177_664) {
+        Result.Ok(_) => { return 3; }
+        Result.Err(_) => {}
+    }
+    io.print("heap right\n");
+    return 0;
+}

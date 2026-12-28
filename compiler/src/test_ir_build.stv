@@ -3,6 +3,7 @@
 import ir_build;
 import ir_cmd;
 import text;
+import ir.bytes;
 import ir.model;
 import obj.stub;
 import std.debug;
@@ -113,6 +114,15 @@ test fn default_out_matches_rust_file_stem_and_validates_name() {
     debug.assert(ir_build.default_out("...ir").is_err(), "...ir stem `..` rejected");
     debug.assert(ir_build.default_out("-bad.ir").is_err(), "-bad.ir rejected");
     debug.assert(ir_build.default_out("a\\b.ir").is_err(), "a\\b.ir rejected");
+}
+
+test fn a_windows_program_file_ends_in_exe() {
+    let rows = [("x86_64-windows", "app", "app.exe"), ("aarch64-windows", "my.app", "my.app.exe"), ("aarch64-windows", "app.exe", "app.exe"), ("x86_64-linux-v2", "app", "app"), ("aarch64-macos", "app", "app"), ("wasm32", "app", "app")];
+    for k in 0..rows.len() {
+        let (target, name, want) = rows[k];
+        let got = ir_build.program_file(bytes.target_row(mem.str_bytes(target)), string.String.from_str(name));
+        debug.assert(text.eq_str(got.as_bytes(), want), f"{target}: {got}".as_str());
+    }
 }
 
 fn compile_with(lines: &[&str], pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32) -> (i32, vec.Vec<u8>, vec.Vec<u8>) {

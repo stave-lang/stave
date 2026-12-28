@@ -1,0 +1,14 @@
+import std.io;
+
+const BYTES: usize = 200_000;
+
+rec fn down(n: u64) -> u64 {
+    let mut a = [n as% u8; BYTES];
+    a[(n % 200_000) as usize] = down(n + 1) as% u8;
+    return (a[((n + 1) % 200_000) as usize] as u64) +% (a[(n % 200_000) as usize] as u64);
+}
+
+fn main() -> i32 {
+    io.print("before\n");
+    return (down(1) & 1) as% i32;
+}

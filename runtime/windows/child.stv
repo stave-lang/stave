@@ -1,0 +1,431 @@
+import runtime.clock;
+import runtime.errors;
+import runtime.files;
+import runtime.handles;
+import runtime.paths;
+import runtime.proc;
+import std.atomic;
+import std.bytes;
+
+unsafe("signatures of processthreadsapi.h, synchapi.h, namedpipeapi.h, ioapiset.h, fileapi.h, winbase.h, and stringapiset.h, Windows SDK 10.0.17763, kernel32.dll") extern "C" {
+    fn CreateProcessW(image: *const u16, line: *mut u16, process: usize, thread: usize, inherit: i32, flags: u32, env: *const u16, dir: usize, start: *const u64, made: *mut usize) -> i32 without(alloc, trap, rec, lock);
+    fn InitializeProcThreadAttributeList(list: *mut u64, n: u32, flags: u32, size: *mut usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn UpdateProcThreadAttribute(list: *mut u64, flags: u32, attribute: usize, value: *const usize, size: usize, old: usize, back: usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn DeleteProcThreadAttributeList(list: *mut u64) without(alloc, trap, rec, lock, block);
+    fn GetExitCodeProcess(process: usize, code: *mut u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn TerminateProcess(process: usize, status: u32) -> i32 without(alloc, trap, rec, lock, block);
+    fn WaitForSingleObject(handle: usize, ms: u32) -> u32 without(alloc, trap, rec, lock);
+    fn WaitForMultipleObjects(n: u32, handles: *const usize, every: i32, ms: u32) -> u32 without(alloc, trap, rec, lock);
+    fn CreateNamedPipeW(name: *const u16, mode: u32, kind: u32, most: u32, out: u32, into: u32, ms: u32, security: usize) -> usize without(alloc, trap, rec, lock, block);
+    fn CreateEventW(security: usize, manual: i32, set: i32, name: usize) -> usize without(alloc, trap, rec, lock, block);
+    fn ReadFile(file: usize, to: *mut u8, len: u32, done: usize, overlapped: *mut usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetOverlappedResult(file: usize, overlapped: *mut usize, done: *mut u32, wait: i32) -> i32 without(alloc, trap, rec, lock);
+    fn CancelIoEx(file: usize, overlapped: *mut usize) -> i32 without(alloc, trap, rec, lock, block);
+    fn GetTempPathW(room: u32, to: *mut u16) -> u32 without(alloc, trap, rec, lock, block);
+    fn CompareStringOrdinal(a: *const u16, a_len: i32, b: *const u16, b_len: i32, fold: i32) -> i32 without(alloc, trap, rec, io, lock, block);
+    fn Sleep(ms: u32) without(alloc, trap, rec, lock, unsafe);
+}
+
+pub const FOREVER: u32 = 0xFFFF_FFFF;
+pub const KILLED: u32 = 137;
+const INVALID: usize = 0xFFFF_FFFF_FFFF_FFFF;
+const LATE: u32 = 258;
+const TRIES: u32 = 100;
+const PAUSE_MS: u32 = 20;
+const LONGEST_LINE: usize = 32767;
+const TEMP_ROOM: usize = 512;
+const TEMPORARY: u32 = 0x2100;
+const IMAGE_NAME: &[u8] = b"\\image.exe";
+const PIPE_BUSY: u32 = 231;
+const INBOUND: u32 = 0x4008_0001;
+const LOCAL_ONLY: u32 = 8;
+const ROOM: usize = 65536;
+const HEAD: usize = 32;
+const EVENT_WORD: usize = 3;
+const EXTENDED: u32 = 0x8_0400;
+const HANDLE_LIST: usize = 0x2_0002;
+const LIST_WORDS: usize = 32;
+const STARTUP_BYTES: u64 = 112;
+const USE_HANDLES: u64 = 0x100;
+const EQUALS: u16 = 61;
+const LESS: i32 = 1;
+const SAME: i32 = 2;
+
+static MADE: atomic.U32 = atomic.U32.new(0);
+
+fn push_text(w: &mut paths.Wide, b: &[u8]) -> bool {
+    for k in 0..b.len() {
+        if !w.push(&[b[k] as u16]) { return false; }
+    }
+    return true;
+}
+
+fn push_hex(w: &mut paths.Wide, v: u64) -> bool {
+    for k in 0..16u64 {
+        let d = (v >> (60 - k * 4)) & 15;
+        if !w.push(&[b"0123456789abcdef"[d as usize] as u16]) { return false; }
+    }
+    return true;
+}
+
+fn unique(dir: &[u16], stem: &[u8], end: &[u8]) -> Result<paths.Wide, isize> {
+    let mut w = paths.wide(dir.len() + stem.len() + 32 + end.len() + 1)?;
+    let mut ts: [i64; 2] = [0; 2];
+    let _ = clock.gettime(1, &mut ts);
+    let a = (proc.pid() as% u32 as u64) << 32 | MADE.fetch_add(1) as u64;
+    let b = (ts[0] as% u64) *% 1_000_000_000 +% ts[1] as% u64;
+    if !w.push(dir) || !push_text(&mut w, stem) || !push_hex(&mut w, a) || !push_hex(&mut w, b) || !push_text(&mut w, end) { return Result.Err(-errors.ENAMETOOLONG); }
+    return Result.Ok(w);
+}
+
+struct Folder {
+    path: paths.Wide,
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        discard(&self.path, files.FOLDERS);
+    }
+}
+
+pub struct Image {
+    path: paths.Wide,
+    _folder: Folder,
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        discard(&self.path, 0);
+    }
+}
+
+fn discard(path: &paths.Wide, kind: u32) {
+    for _ in 0..TRIES {
+        match files.open_at(path, files.DELETES | files.LOOKS, files.SHARED, files.EXISTING, kind) {
+            Result.Ok(f) => { if files.gone(&f, 0) == 0 { return; } }
+            Result.Err(e) => { if e == errors.FILE_NOT_FOUND { return; } }
+        }
+        Sleep(PAUSE_MS);
+    }
+}
+
+fn temp_folder() -> Result<paths.Wide, isize> {
+    let mut w = paths.wide(TEMP_ROOM)?;
+    let n = unsafe("the call writes at most TEMP_ROOM units into w, lent exclusively") GetTempPathW(TEMP_ROOM as% u32, &mut w.all()[0] as *mut u16) as usize;
+    if n == 0 { return Result.Err(errors.failed()); }
+    if !w.holds(0, n) { return Result.Err(-errors.ENAMETOOLONG); }
+    return paths.absolute(w);
+}
+
+fn folder() -> Result<Folder, isize> {
+    let dir = temp_folder()?;
+    for _ in 0..TRIES {
+        let path = paths.absolute(unique(dir.text(), b"stave-", b"")?)?;
+        if files.make(&path) != 0 { return Result.Ok(Folder.{ path: path }); }
+        let e = errors.last();
+        if e != errors.ALREADY_EXISTS { return Result.Err(-errors.linux(e)); }
+    }
+    return Result.Err(-errors.EEXIST);
+}
+
+pub fn image(b: &[u8]) -> Result<Image, isize> {
+    let dir = folder()?;
+    let mut w = paths.wide(dir.path.len() + IMAGE_NAME.len() + 1)?;
+    if !w.push(dir.path.text()) || !push_text(&mut w, IMAGE_NAME) { return Result.Err(-errors.ENAMETOOLONG); }
+    let made = Image.{ path: paths.absolute(w)?, _folder: dir };
+    let f = files.checked(files.open_at(&made.path, files.WRITES, 0, files.NEW, TEMPORARY))?;
+    let mut at: usize = 0;
+    while at < b.len() {
+        let r = files.write_to(f.at(), &b[at..b.len()]);
+        if r <= 0 { return Result.Err(if r == 0 then -errors.EIO else r); }
+        at = at + r as% usize;
+    }
+    return Result.Ok(made);
+}
+
+enum State {
+    Idle,
+    Pending,
+    Ended,
+}
+
+impl Copy for State {}
+
+pub struct Flow {
+    file: files.File,
+    event: files.File,
+    room: paths.Wide,
+    state: State,
+    n: usize,
+}
+
+impl Flow {
+    fn overlapped(&self) -> *mut usize {
+        return self.room.ptr() as *mut usize;
+    }
+
+    fn begin(&mut self) {
+        if self.state != State.Idle { return; }
+        self.n = 0;
+        let to = (self.room.ptr() as usize +% HEAD) as *mut u8;
+        let r = unsafe("room is heap memory that only this Flow names, an OVERLAPPED of HEAD bytes with the event and then ROOM bytes; nothing reaches it while the state is Pending, and Drop waits for the end of the read") ReadFile(self.file.at(), to, ROOM as% u32, 0, self.overlapped());
+        self.state = if r != 0 || errors.last() == errors.IO_PENDING then State.Pending else State.Ended;
+    }
+
+    fn result(&mut self, wait: bool) {
+        let mut done: u32 = 0;
+        let r = unsafe("a read with this OVERLAPPED was started on this file; the call writes one u32 into a local") GetOverlappedResult(self.file.at(), self.overlapped(), &mut done as *mut u32, if wait then 1 else 0);
+        self.n = if r == 0 then 0 else (done as usize).min(ROOM);
+        self.state = if r == 0 then State.Ended else State.Idle;
+    }
+
+    fn data(&self) -> &[u8] from self {
+        let w: [usize; 2] = [self.room.ptr() as usize +% HEAD, if self.state == State.Pending then 0 else self.n];
+        return unsafe("view: no read is pending, and the last one wrote n bytes, at most ROOM, behind the OVERLAPPED") *(&w as *const [usize; 2] as *const &[u8]);
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        if self.state != State.Pending { return; }
+        let _ = unsafe("the read with this OVERLAPPED was started on this file") CancelIoEx(self.file.at(), self.overlapped());
+        self.result(true);
+    }
+}
+
+fn flow() -> Result<(Flow, files.File), isize> {
+    for _ in 0..TRIES {
+        let none: [u16; 0] = [];
+        let name = unique(&none, b"\\\\.\\pipe\\stave-", b"")?;
+        let h = unsafe("the name ends in 0 and lives through the call; no security record is given") CreateNamedPipeW(name.ptr(), INBOUND, LOCAL_ONLY, 1, ROOM as% u32, ROOM as% u32, 0, 0);
+        if h == INVALID {
+            let e = errors.last();
+            if e == errors.ACCESS_DENIED || e == PIPE_BUSY { continue; }
+            return Result.Err(-errors.linux(e));
+        }
+        let file = unsafe("CreateNamedPipeW made h, and nothing else has it") files.File.owned(h);
+        let tried = files.open_at(&name, files.WRITES, 0, files.EXISTING, 0);
+        if files.failed_with(&tried, PIPE_BUSY) { continue; }
+        let end = files.checked(tried)?;
+        let e = unsafe("the call takes numbers only") CreateEventW(0, 1, 0, 0);
+        if e == 0 { return Result.Err(errors.failed()); }
+        let event = unsafe("CreateEventW made e, and nothing else has it") files.File.owned(e);
+        let mut room = paths.wide((HEAD + ROOM) / 2)?;
+        for k in 0..4usize { room.mark(EVENT_WORD * 4 + k, (e >> (k * 16)) as% u16); }
+        return Result.Ok((Flow.{ file: file, event: event, room: room, state: State.Idle, n: 0 }, end));
+    }
+    return Result.Err(-errors.EEXIST);
+}
+
+pub enum Turn {
+    Late,
+    Over,
+    Got(usize),
+}
+
+pub struct Pair {
+    out: Flow,
+    err: Flow,
+}
+
+impl Pair {
+    fn end(&mut self, k: usize) -> &mut Flow from self {
+        return if k == 0 then &mut self.out else &mut self.err;
+    }
+
+    pub fn data(&self, k: usize) -> &[u8] from self {
+        return if k == 0 then self.out.data() else self.err.data();
+    }
+
+    pub fn wait(&mut self, ms: u32) -> Result<Turn, isize> {
+        loop {
+            let mut on: [usize; 2] = [0; 2];
+            let mut which: [usize; 2] = [0; 2];
+            let mut n: usize = 0;
+            for k in 0..2usize {
+                let f = self.end(k);
+                f.begin();
+                if f.state == State.Pending && n < 2 {
+                    on[n] = f.event.at();
+                    which[n] = k;
+                    n = n + 1;
+                }
+            }
+            if n == 0 { return Result.Ok(Turn.Over); }
+            let r = unsafe("on holds n open event handles and lives through the call") WaitForMultipleObjects(n as% u32, &on as *const [usize; 2] as *const usize, 0, ms) as usize;
+            if r == LATE as usize { return Result.Ok(Turn.Late); }
+            if r >= n { return Result.Err(errors.failed()); }
+            let k = which[r];
+            let f = self.end(k);
+            f.result(false);
+            if f.n > 0 { return Result.Ok(Turn.Got(k)); }
+        }
+    }
+}
+
+pub struct Child {
+    process: files.File,
+    over: bool,
+}
+
+impl Child {
+    pub fn end(&mut self) {
+        let _ = unsafe("the handle of a child that this Child started; the call ends it, or fails if it has ended") TerminateProcess(self.process.at(), KILLED);
+    }
+
+    pub fn wait(&mut self, ms: u32) -> Result<Option<u32>, isize> {
+        let r = unsafe("the call takes an open process handle and no memory") WaitForSingleObject(self.process.at(), ms);
+        if r == LATE { return Result.Ok(Option.None); }
+        let mut code: u32 = 0;
+        if r != 0 || unsafe("the call writes one u32 into a local") GetExitCodeProcess(self.process.at(), &mut code as *mut u32) == 0 { return Result.Err(errors.failed()); }
+        self.over = true;
+        return Result.Ok(Option.Some(code));
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.over { return; }
+        self.end();
+        let _ = self.wait(FOREVER);
+    }
+}
+
+fn inherited(h: usize) -> Result<files.File, isize> {
+    return Result.Ok(unsafe("inheritable made the handle, and nothing else has it") files.File.owned(files.inheritable(h)?));
+}
+
+fn nothing(access: u32) -> Result<files.File, isize> {
+    let f = files.checked(files.open_at(&paths.of_bytes(b"NUL")?, access, files.SHARED, files.EXISTING, 0))?;
+    return inherited(f.at());
+}
+
+fn own(fd: i32) -> Result<files.File, isize> {
+    match handles.of(fd) {
+        Result.Ok(h) => {
+            match inherited(h) {
+                Result.Ok(f) => { return Result.Ok(f); }
+                Result.Err(e) => { if e != -errors.EBADF { return Result.Err(e); } }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    return nothing(files.READS | files.WRITES);
+}
+
+fn name_of(u: &[u16]) -> &[u16] from u {
+    let mut i: usize = 1;
+    while i < u.len() && u[i] != EQUALS { i = i + 1; }
+    return &u[0..i.min(u.len())];
+}
+
+fn order(a: &[u16], b: &[u16]) -> i32 {
+    if a.len() == 0 || b.len() == 0 { return LESS; }
+    return unsafe("both slices live through the call, which reads as many units as it is told") CompareStringOrdinal(&a[0] as *const u16, a.len() as% i32, &b[0] as *const u16, b.len() as% i32, 1);
+}
+
+fn insert(w: &mut paths.Wide, e: &[u16]) -> bool {
+    let mut at = w.len();
+    while at > 0 {
+        let u = w.text();
+        let mut lo = at - 1;
+        while lo > 0 && u[lo - 1] != 0 { lo = lo - 1; }
+        let c = order(name_of(&u[lo..at - 1]), name_of(e));
+        if c == SAME { return true; }
+        if c == LESS { break; }
+        at = lo;
+    }
+    let was = w.len();
+    if !w.push(e) || !w.push(&[0u16]) { return false; }
+    let step = e.len() + 1;
+    let all = w.all();
+    let mut k = was;
+    while k > at {
+        k = k - 1;
+        all[k + step] = all[k];
+    }
+    for j in 0..e.len() { all[at + j] = e[j]; }
+    all[at + e.len()] = 0;
+    return true;
+}
+
+fn environment(more: &[u8]) -> Result<paths.Wide, isize> {
+    let all = paths.environment()?;
+    let mut w = paths.wide(all.len() + more.len() + 3)?;
+    let mut lo: usize = 0;
+    for i in 0..more.len() {
+        if more[i] != 0 { continue; }
+        let e = paths.of_bytes(&more[lo..i])?;
+        lo = i + 1;
+        let u = e.text();
+        if u.len() == 0 || u[0] == EQUALS || name_of(u).len() == u.len() { return Result.Err(-errors.EINVAL); }
+        if !insert(&mut w, u) { return Result.Err(-errors.E2BIG); }
+    }
+    let u = all.text();
+    let mut i: usize = 0;
+    while i < u.len() {
+        let end = paths.string_end(u, i);
+        if !insert(&mut w, &u[i..end]) { return Result.Err(-errors.E2BIG); }
+        i = end + 1;
+    }
+    return Result.Ok(w);
+}
+
+fn create(image: &Image, line: &[u8], env: &paths.Wide, dir: &Option<paths.Wide>, on: &[usize; 3]) -> Result<Child, isize> {
+    let mut words = paths.of_bytes(line)?;
+    if words.len() >= LONGEST_LINE { return Result.Err(-errors.E2BIG); }
+    let mut list: [u64; LIST_WORDS] = [0; LIST_WORDS];
+    let mut size = LIST_WORDS * 8;
+    let at = &mut list as *mut [u64; LIST_WORDS] as *mut u64;
+    if unsafe("list has size bytes, aligned to 8, and stays in place until DeleteProcThreadAttributeList") InitializeProcThreadAttributeList(at, 1, 0, &mut size as *mut usize) == 0 { return Result.Err(errors.failed()); }
+    let set = unsafe("list was initialized for one attribute; on holds three open, inheritable handles and lives until CreateProcessW returns") UpdateProcThreadAttribute(at, 0, HANDLE_LIST, on as *const [usize; 3] as *const usize, 24, 0, 0);
+    let mut made: [usize; 3] = [0; 3];
+    let mut r: i32 = 0;
+    let mut e = errors.last();
+    if set != 0 {
+        let start: [u64; 14] = [STARTUP_BYTES, 0, 0, 0, 0, 0, 0, USE_HANDLES << 32, 0, 0, on[0] as u64, on[1] as u64, on[2] as u64, at as usize as u64];
+        let place = match dir { Option.Some(d) => d.ptr() as usize, Option.None => 0 };
+        r = unsafe("image, line, and dir end in 0, env ends in two; line is writable; start is a STARTUPINFOEXW of 112 bytes with three inheritable handles and the list; made has room for a PROCESS_INFORMATION; all live through the call") CreateProcessW(image.path.ptr(), &mut words.all()[0] as *mut u16, 0, 0, 1, EXTENDED, env.ptr(), place, &start as *const [u64; 14] as *const u64, &mut made as *mut [usize; 3] as *mut usize);
+        e = errors.last();
+    }
+    unsafe("list was initialized above and is not used any more") { DeleteProcThreadAttributeList(at); }
+    if r == 0 {
+        if e == errors.DIRECTORY {
+            match dir {
+                Option.Some(d) => { if files.attributes_of(d) == files.NO_FILE { e = errors.last(); } }
+                Option.None => {}
+            }
+        }
+        return Result.Err(-errors.linux(e));
+    }
+    handles.shut(made[1]);
+    return Result.Ok(Child.{ process: unsafe("CreateProcessW made the handle, and nothing else has it") files.File.owned(made[0]), over: false });
+}
+
+pub fn start(image: &Image, line: &[u8], more: &[u8], cwd: &[u8], captured: bool) -> Result<(Child, Option<Pair>), isize> {
+    let env = environment(more)?;
+    let mut dir: Option<paths.Wide> = Option.None;
+    if cwd.len() > 0 { dir = Option.Some(paths.full(cwd)?); }
+    if !captured {
+        let (i, o, e) = (own(0)?, own(1)?, own(2)?);
+        return Result.Ok((create(image, line, &env, &dir, &[i.at(), o.at(), e.at()])?, Option.None));
+    }
+    let i = nothing(files.READS)?;
+    let (out, o) = flow()?;
+    let (err, e) = flow()?;
+    let (oc, ec) = (inherited(o.at())?, inherited(e.at())?);
+    let c = create(image, line, &env, &dir, &[i.at(), oc.at(), ec.at()])?;
+    return Result.Ok((c, Option.Some(Pair.{ out: out, err: err })));
+}
+
+pub fn kill(_pid: i32, _sig: i32) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn wait4(_pid: i32, _status: &mut [i32; 1], _options: i32) -> isize {
+    return -errors.ENOSYS;
+}
+
+pub fn memfd_create(_name: &bytes.CStr, _flags: u32) -> isize {
+    return -errors.ENOSYS;
+}

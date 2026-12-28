@@ -38,6 +38,7 @@ import tc_facts;
 import tc_rows;
 import text;
 import unsafety;
+import a64.stubs as windows_stubs;
 import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.generated.known_items;
@@ -90,10 +91,11 @@ fn is_linker_symbol(name: &[u8]) -> bool {
 }
 
 pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
-    sig_diags_for(d, sg, ds, md, fl, nm, lx, set, t, tree, false);
+    sig_diags_for(d, sg, ds, md, fl, nm, lx, set, t, tree, 0);
 }
 
-pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, allow_start: bool) {
+pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, target: u32) {
+    let entry = if bytes.is_none_target(target) then "" else if bytes.is_windows_target(target) then windows_stubs.WINDOWS_START else "_start";
     let mut first = umap.Map.new();
     let mut fd = vec.Vec::<u32>.new();
     let mut fe = vec.Vec::<u32>.new();
@@ -114,8 +116,7 @@ pub fn sig_diags_for(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &
             d.arg("name", name);
             d.end(nf, ns, nz);
         }
-        let is_start = text.eq_str(name, "_start");
-        let taken = if lib && is_lib_symbol(name) then "library" else if lib && is_linker_symbol(name) then "linker" else if (is_start && !allow_start) || text.starts_with(name, mem.str_bytes("__stave")) then "reserved" else "";
+        let taken = if lib && is_lib_symbol(name) then "library" else if lib && is_linker_symbol(name) then "linker" else if text.eq_str(name, entry) || text.starts_with(name, mem.str_bytes("__stave")) then "reserved" else "";
         if mem.str_bytes(taken).len() > 0 {
             d.begin(812, taken);
             d.arg("name", name);
