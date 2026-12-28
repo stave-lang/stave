@@ -29,14 +29,11 @@ theorem dRV_ok {ρ : Env} {s0 : State} {e : E} {x : BitVec 64} (h : x = e.ev ρ 
 theorem dreg_write {u : Fn} {s0 : State} {ρ : Env} {st : St} {s : State} (h : Core u ρ s0 st s) {rv : RV} {v : BitVec 64}
     (r : Reg) (hv : VOk ρ s0 rv (v.setWidth 128)) (n : Nat) :
     Core u ρ s0 { st with n := n, regs := putR st.regs (vkey r) rv } (putD s r v) := by
-  refine h.of_same (fun r' hr => ?_) h.fl (h.vec.set r (fun r' => rfl) hv) h.sp h.spLe rfl rfl
-  show RVok _ _ _ (getR (putR st.regs (vkey r) _) r') _
-  rw [getR_put, ite_eq_right (by unfold vkey; omega)]
-  exact h.regs r' hr
+  exact h.of_same (regs_vec h.regs r fun _ => rfl) h.fl (h.vec.set r (fun r' => rfl) hv) h.sp h.spLe rfl rfl
 
 theorem dRead_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hv : VecOk ρ s0 st.regs s) (r : Reg) :
     RVok ρ s0 bt (dRead st r) (getD64 s r) := by
-  have h := hv r
+  have h := (hv r).1
   unfold dRead getD64
   split
   · rename_i e he

@@ -14,17 +14,24 @@ def pageAt (s0 : State) (i : Nat) : BitVec 64 :=
   | some (.adrp _ imm) => pageOf (pcOf s0.pc i) + (imm.signExtend 64 <<< 12)
   | _ => 0#64
 
-def RVok (ρ : Env) (s0 : State) (bt : BitVec 64) : RV → BitVec 64 → Prop
-  | .full e, v => v = e.ev ρ .x ∧ v.setWidth 32 = e.ev ρ .w
-  | .low e, v => v.setWidth 32 = e.ev ρ .w
-  | .init r, v => v = keyReg s0 r
-  | .frame k, v => v = bt + BitVec.ofNat 64 k
-  | .ptr k s e, v => v = bt + BitVec.ofNat 64 k + ev64 ρ e <<< s
-  | .page i, v => v = pageAt s0 i
-  | .junk, _ => True
+def RVok (ρ : Env) (s0 : State) (bt : BitVec 64) (rv : RV) (v : BitVec 64)
+    (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
+  match rv with
+  | .full e => v = e.ev ρ .x ∧ v.setWidth 32 = e.ev ρ .w
+  | .low e => v.setWidth 32 = e.ev ρ .w
+  | .init r => v = keyReg s0 r
+  | .frame k => v = bt + BitVec.ofNat 64 k
+  | .ptr k s e => v = bt + BitVec.ofNat 64 k + ev64 ρ e <<< s
+  | .page i => v = pageAt s0 i
+  | .roPage _ b off => v = pageOf (rbase b + BitVec.ofNat 64 off)
+  | .ro b e => v = rbase b + ev64 ρ e
+  | .gpage _ e => v = pageOf (e.ev ρ .x)
+  | .junk => True
 
-def RegsOk (ρ : Env) (s0 : State) (bt : BitVec 64) (regs : List (Nat × RV)) (s : State) : Prop :=
-  ∀ r, r < 31 → RVok ρ s0 bt (getR regs r) (gpr s r)
+def RegsOk (ρ : Env) (s0 : State) (bt : BitVec 64) (regs : List (Nat × RV)) (s : State)
+    (rbase : Nat → BitVec 64 := fun _ => 0#64) : Prop :=
+  ∀ r, r < 31 → RVok ρ s0 bt (getR regs r) (gpr s r) rbase ∧ (getR regs (r + 128) = .init r → gpr s r = gpr s0 r) ∧
+    ∀ b, getR regs (r + 256) = .low (.lit b) → (gpr s r).toNat < 2 ^ b
 
 def VOk (ρ : Env) (s0 : State) : RV → BitVec 128 → Prop
   | .full (.lit n), v => v = BitVec.ofNat 128 n
@@ -32,8 +39,16 @@ def VOk (ρ : Env) (s0 : State) : RV → BitVec 128 → Prop
   | .init k, v => v.setWidth 64 = low64 s0 (k - 64)
   | _, _ => True
 
+def Mark : Nat → BitVec 128 → Prop
+  | 0, v => ∃ x, v = quad x x x x
+  | 1, v => (lane v 0 = 0#32 ∨ lane v 1 = 0#32) ∧ (lane v 2 = 0#32 ∨ lane v 3 = 0#32)
+  | 2, v => (lane v 0 = BitVec.allOnes 32 ∨ lane v 1 = BitVec.allOnes 32) ∧ (lane v 2 = BitVec.allOnes 32 ∨ lane v 3 = BitVec.allOnes 32)
+  | _, _ => True
+
 def VecOk (ρ : Env) (s0 : State) (regs : List (Nat × RV)) (s : State) : Prop :=
-  ∀ r : Reg, VOk ρ s0 (getR regs (vkey r)) (vreg s r)
+  ∀ r : Reg, VOk ρ s0 (getR regs (vkey r)) (vreg s r) ∧
+    (getR regs (vkey r + 128) = .init (vkey r) → (vreg s r).setWidth 64 = (vreg s0 r).setWidth 64) ∧
+    ∀ k, getR regs (vkey r + 256) = .low (.lit k) → Mark k (vreg s r)
 
 def FlagsNz (ρ : Env) (f : Fl) (nz : Nzcv) : Prop :=
   ∀ c g, known f c = some g → g.ev ρ = Nzcv.condHolds c nz
@@ -73,7 +88,8 @@ theorem lit_zero (ρ : Env) (w : Width) : (E.lit 0).ev ρ w = 0#w.bits := rfl
 theorem toNat_lt {r : Reg} (h : r ≠ 31#5) : r.toNat < 31 :=
   Classical.byContradiction fun c => h ((reg31 r).2 c)
 
-theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {rbase : Nat → BitVec 64} {st : St} {s : State}
+    (hr : RegsOk ρ s0 bt st.regs s rbase)
     {r : Reg} {w : Width} {e : E} (h : rdE st r w = some e) : s.readGpr r w = zx w (e.ev ρ w) := by
   rw [readGpr_eq]
   congr 1
@@ -85,7 +101,7 @@ theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
     rw [gpr_ge s _ (by decide)]
     cases w <;> rfl
   · rename_i h31
-    have hv := hr r.toNat (toNat_lt h31)
+    have hv := (hr r.toNat (toNat_lt h31)).1
     cases hg : getR st.regs r.toNat with
     | full e' =>
       rw [hg] at h hv
@@ -103,11 +119,14 @@ theorem rdE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (h
     | frame k => rw [hg] at h; cases w <;> cases h
     | ptr k p e => rw [hg] at h; cases w <;> cases h
     | page i => rw [hg] at h; cases w <;> cases h
+    | roPage k b off => rw [hg] at h; cases w <;> cases h
+    | ro b e => rw [hg] at h; cases w <;> cases h
+    | gpage _ _ => rw [hg] at h; cases w <;> cases h
     | junk => rw [hg] at h; cases w <;> cases h
 
 theorem rdD_ok {ρ : Env} {s0 : State} {st : St} {s : State} (hv : VecOk ρ s0 st.regs s) {r : Reg} {e : E}
     (h : rdD st r = some e) : (vreg s r).setWidth 64 = e.ev ρ .x := by
-  have h1 := hv r
+  have h1 := (hv r).1
   unfold rdD at h
   split at h
   · rename_i e' he
@@ -146,13 +165,15 @@ theorem mkLow_ev (ρ : Env) (e : E) : e.mkLow.ev ρ .x = zx .w (e.ev ρ .w) := b
     | not _ => cases h
     | sx _ => cases h
     | mulh _ _ _ => cases h
+    | bit _ _ => cases h
   · rfl
 
 theorem isW_ev (ρ : Env) (e : E) (h : e.isW = true) : e.ev ρ .x = zx .w (e.ev ρ .w) := by
   have := mkLow_ev ρ e
   rwa [E.mkLow, ite_eq_left h] at this
 
-theorem lowE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem lowE_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {rbase : Nat → BitVec 64} {st : St} {s : State}
+    (hr : RegsOk ρ s0 bt st.regs s rbase)
     {r : Reg} {w : Width} {fits : Bool} {e : E} (h : lowE st r w fits = some e) :
     s.readGpr r w = zx w (e.ev ρ w) ∨
     (fits = true ∧ w = .x ∧ ∀ i, i < 32 → (s.readGpr r .x).getLsbD i = (e.ev ρ .x).getLsbD i) := by
@@ -232,6 +253,7 @@ theorem closed_ev (ρ ρ' : Env) (e : E) (h : e.closed = true) (w : Width) : e.e
   | mulh s a b iha ihb =>
     simp only [E.closed, Bool.and_eq_true] at h
     cases s <;> simp only [E.ev, iha h.1, ihb h.2]
+  | bit op a ih => simp only [E.ev, ih h]
 
 theorem trim_ev (ρ : Env) (e : E) (w : Width) : e.trim.ev ρ w = e.ev ρ w := by
   unfold E.trim
@@ -346,7 +368,8 @@ theorem logic_ok {ρ : Env} {s : State} (op : LogicOp) (w : Width) (a b : BitVec
   · exact ⟨s.nzcv, done_keep s rd w _ _ _ (mask_zx w _), rfl⟩
   · exact ⟨logFlags (e.ev ρ w), rfl, rfl⟩
 
-theorem ext_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {st : St} {s : State} (hr : RegsOk ρ s0 bt st.regs s)
+theorem ext_ok {ρ : Env} {s0 : State} {bt : BitVec 64} {rbase : Nat → BitVec 64} {st : St} {s : State}
+    (hr : RegsOk ρ s0 bt st.regs s rbase)
     {r : Reg} {x : ExtendKind} {k : Nat} {e : E} (h : extE st r x k = some e) :
     (priv_step% applyExtend) (s.readGpr r .x) x k = e.ev ρ .x := by
   have hw {e' : E} (he : rdE st r .w = some e') : (s.readGpr r .x).setWidth 32 = e'.ev ρ .w := by

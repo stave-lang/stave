@@ -145,6 +145,25 @@ theorem fold_near (h : A.on ρ m) (L : Lin) : ∀ (fs : List Fact) (r : Rng), (�
 theorem bnd_has (h : A.on ρ m) (L : Lin) : Rng.has (bnd M A w L) (nat w (L.val (sig ρ))) :=
   fold_near h L _ _ h.fs (uses_has h.fs (uses_has h.fs (wide_has h L)))
 
+def ar (M : List Nat) (A : Abs) (e : E) (w : Width) (ok : Rng → Bool) : Rng :=
+  let a := ae M A e w
+  if ok a.r then a.r else match a.l with
+    | some L => meet a.r (bnd M A w L)
+    | none => a.r
+
+theorem ar_has (h : A.on ρ m) (e : E) (w : Width) (ok : Rng → Bool) : Rng.has (ar M A e w ok) (e.ev ρ w).toNat := by
+  have h5 := ae_on M h e w
+  unfold ar
+  dsimp only
+  split
+  · exact h5.2
+  · split
+    · rename_i L hL
+      refine meet_has h5.2 ?_
+      have h7 := bnd_has (M := M) (w := w) h L
+      rwa [← lin_nat h5 L hL] at h7
+    · exact h5.2
+
 structure Arg where
   w : Width
   e : AE
@@ -274,7 +293,8 @@ def lexlt : List Nat → List Nat → Prop
 def rel (M : List Nat) (A : Abs) (w : Width) (s D : Lin) : Option Bool :=
   let a := bnd M A w s
   let c := (s.c + (2 ^ w.bits - D.c % 2 ^ w.bits)) % 2 ^ w.bits
-  if A.lt.any (fun p => decide (p.1 = w ∧ p.2.1 = D.norm w ∧ p.2.2 = s.norm w)) then some true
+  if A.lt.any (fun p => decide (p.1 = w ∧ p.2.1 = D.norm w ∧ p.2.2 = s.norm w)) then some (decide (1 ≤ a.1))
+  else if 1 ≤ a.1 ∧ A.lt.any (fun p => decide (p.1 = w ∧ p.2.2 = s.norm w ∧ ((s.sub p.2.1).add (.num (2 ^ w.bits - 1))).norm w = D.norm w)) then some true
   else if D.l = s.l ∧ c = 0 then some false
   else if D.l = s.l ∧ c ≤ a.1 then some true
   else
@@ -313,6 +333,27 @@ theorem rel_ok (h : A.on ρ m) {s D : Lin} {t : Bool} (e : rel M A w s D = some 
     obtain ⟨rfl, rfl, rfl⟩ := hq
     have := h.lt _ hp
     simp only [nat_norm] at this
+    have h5 := h1.1
+    refine ⟨by omega, fun ht => ?_⟩
+    rw [decide_eq_true_eq] at ht
+    omega
+  split at e
+  · rename_i hh
+    cases e
+    obtain ⟨hs, hh⟩ := hh
+    rw [List.any_eq_true] at hh
+    obtain ⟨⟨k, a, b⟩, hp, hq⟩ := hh
+    simp only [decide_eq_true_eq] at hq
+    obtain ⟨rfl, rfl, hq⟩ := hq
+    have h3 := h.lt _ hp
+    simp only [nat_norm] at h3
+    have h4 := congrArg (fun L => nat k (L.val (sig ρ))) hq
+    simp only [nat_norm, Lin.val_add, Lin.val_sub, Lin.val_num, nat_add, nat_sub, nat_ofNat] at h4
+    have h5 := Nat.le_trans hs h1.1
+    have h6 := nat_lt k (s.val (sig ρ))
+    have h7 := nat_lt k (a.val (sig ρ))
+    have : nat k (D.val (sig ρ)) < nat k (s.val (sig ρ)) := by
+      rcases bits_cases k with ⟨_, _, e⟩ | ⟨_, _, e⟩ <;> rw [e] at h4 h6 h7 <;> omega
     exact ⟨Nat.le_of_lt this, fun _ => this⟩
   split at e
   · rename_i hh

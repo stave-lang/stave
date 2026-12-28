@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-import argparse, io, json, os, re, shutil, subprocess, sys, tarfile, time
+import argparse, copy, io, json, os, re, shutil, subprocess, sys, tarfile, time, traceback
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORMAL = os.path.dirname(HERE)
 BIN = os.path.join(FORMAL, '.lake', 'build', 'bin')
 AXIOMS = {'propext', 'Classical.choice', 'Quot.sound'}
-SAFETY = ['function', 'address', 'kind', 'verdict', 'theorem', 'detail']
 FLOATS = 'under the hypothesis FloatsOk (the float operations of the IR follow the rules of the language) and with FPCR = 0 in the old code'
-COLUMNS = ['function', 'lifted', 'printed', 'compiled', 'accepted', 'joined', 'kernel', 'old', 'new', 'reason', 'note']
+COLUMNS = ['function', 'lifted', 'printed', 'compiled', 'accepted', 'joined', 'kernel', 'old', 'new', 'reason', 'note', 'source']
 MARK = '// not proved: '
-WHOLE, PART = 500, 250
+GOOD = ('both', 'model named')
+WHOLE, PART, BLOCK = 500, 250, 60
 NOT_LIFTER = ('float operation', 'the result depends on the bits of a NaN', 'division', 'frame', 'shift', 'name', 'offset', 'recursion')
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import objects
+import objects, outside, safety
 printer = __import__('print')
 
 ABOUT = '''From an old AArch64 object file to Stave source, its IR, and one Lean file with the proof that both compute the same.
@@ -22,12 +23,21 @@ Steps: 1 lift and print, 2 emit the IR and build the program from the IR text, 3
 Needs: python3, Lean of formal/lean-toolchain, a stave compiler with its std folder, and once `cd formal; lake build A64Stave a64print a64join a64safe`.
 With --vm NAME step 2 runs in that lima machine, and --stave and --std name files there.
 A function that was refused stays in ops.stv, below a line that begins with "// not proved:".
+A folder in place of the object file means every .o file in it. More than %d functions are worked on in blocks (--block), each in a folder of its own,
+--jobs of them side by side. A run that was stopped goes on where it was when it is started again with the same --out and --name: a result counts as
+long as the machine words, the callees, the tools and the options that it depends on are the same. A block that fails or runs out of time does not
+stop the others. NAME.summary.tsv counts the functions and the reasons.
+Exit code: 0 everything is proved, 1 not everything is proved (always with --no-lean), 2 a step failed.
+Types: --sigs or --args and --ret; without them the debug information of the object. A type without a rule is named as the reason. The column "source"
+comes from the debug information too. No theorem depends on it, and it is empty in a stripped file.
+With --safety "everything is proved" means that each row of each function, callees too, has the verdict "proved"; rows "hint" are no verdict.
 The table of --safety speaks about the machine words, not about the C source. A fault that the compiler folded or removed is not in it:
 a / b == 0 becomes a compare, an unused division disappears, x / -1 becomes a negation. "proved" is said of the words alone.
 An index past the end of a local array is reported when it leaves the frame area of the function. Inside it the rows "crosses" and "beside" list what
-can reach another place that the code uses; padding is not seen.
+can reach another place that the code uses; padding is not seen. The borders between arrays are not in the binary: "crosses" rests on a guessed one, so it
+is "proved" or "unknown", never "input", and its text names the border.
 Functions with f64: the theorem has one hypothesis more, FloatsOk: the float operations of the IR follow the rules of the language. Nobody proves it of the compiler.
-A NaN that an operation makes may come back with other bits. The old code runs with FPCR = 0 in the model: a caller in another rounding mode is outside.'''
+A NaN that an operation makes may come back with other bits. The old code runs with FPCR = 0 in the model: a caller in another rounding mode is outside.''' % WHOLE
 
 REMOTE = '''set -e
 base="$HOME/{dir}"
@@ -48,18 +58,17 @@ tar -cf - {name}.ir prog
 
 
 def clean(a, pkg):
-    old = re.compile(re.escape(a.name) + r'(_\d+|_one\d+)?\.(lean|log|request|types\.request)|' + re.escape(a.name) + r'\.(ir|program|tsv|requests|safety\.(tsv|lean|log))')
+    old = re.compile(re.escape(a.name) + r'(_\d+|_one\d+)?\.(lean|log|request|types\.request)|' + re.escape(a.name) + r'\.(ir|program|tsv|requests|sigs\.json|summary\.tsv|safety(_\d+|_one\d+)?\.(tsv|lean|log))')
     gone = [os.path.join(a.out, f) for f in os.listdir(a.out) if old.fullmatch(f)]
     gone += [p for p in (os.path.join(pkg, f) for f in ('stave.toml', 'src/ops.stv', 'src/main.stv')) if os.path.exists(p)]
-    for f in (a.object, *a.more, a.sigs):
+    for f in (*objects.files(a.object), *a.more, a.sigs):
         if f and os.path.realpath(f) in map(os.path.realpath, gone):
             raise SystemExit(f'{f}: this input is a result of an earlier run with --name {a.name}, which is deleted first; take another --out or --name')
     for f in gone:
         os.remove(f)
 
 
-def print_step(a, pkg):
-    wanted, order, refused = printer.collect([a.object, *a.more], a.symbols, a.all, a.sigs, a.args, a.ret)
+def print_step(a, pkg, order, refused):
     r = printer.write_stave(objects.request(order), a.abi, a.tool_limit)
     printed, notes, names, text = [], {}, {}, a.text or r.stdout
     for l in r.stderr.splitlines():
@@ -98,7 +107,7 @@ def print_step(a, pkg):
             notes.setdefault(n, []).append('plain fn: the caller must clear the upper half of a 32-bit argument')
     with open(os.path.join(a.out, a.name + '.requests'), 'w') as f:
         f.write(''.join(l + '\n' for l in objects.request(order)))
-    return wanted, order, printed, refused, notes, symbols
+    return printed, notes, symbols
 
 
 def build_step(a, pkg):
@@ -173,7 +182,7 @@ def join_step(a, ir, order, names, tag):
             print(l, file=sys.stderr)
     if r.returncode not in (0, 1):
         why = (r.stderr.strip().splitlines() or [''])[-1]
-        print(f'step 3 failed for {len(names)} functions, exit {r.returncode}: {why}', file=sys.stderr)
+        a.failed.append(f'step 3, {len(names)} functions: a64join, exit {r.returncode}: {why}')
         return None, {}, {n: f'a64join, exit {r.returncode}: {why}' for n in names}
     if not accepted:
         return None, accepted, refused
@@ -242,6 +251,8 @@ def lean_step(a, path, accepted):
         else:
             joined[n] = 'both' if 'bytes_ir' in ax else 'model named'
     print(f'{path}: Lean {took:.0f} s, exit {code}, joined {len(joined)} of {len(accepted)}', file=sys.stderr)
+    if code not in (0, 1, None) or None in errors:
+        a.failed.append(f'{path}: Lean, ' + (errors.get(None) or f'exit {code}'))
     return joined, {n: seconds.get(o, 0.0) for n, o in accepted.items()}, why, {n: warned.get(o, []) for n, o in accepted.items()}, code is None
 
 
@@ -258,7 +269,7 @@ def prove(a, ir, order, names, tag, row, files, notes):
         return []
     joined, seconds, why, warned, late = lean_step(a, path, accepted)
     for n in accepted:
-        if row[n]['joined'] in ('both', 'model named'):
+        if row[n]['joined'] in GOOD:
             continue
         row[n].update(joined=joined.get(n, 'no'), kernel=f'{seconds[n]:.2f}', reason=why.get(n, ''), note='; '.join([*notes.get(n, []), *([FLOATS] if n in joined and accepted[n] in a.floats else []), *(d[n] for d in (a.typed_ok, a.typed_no) if n in d), *warned[n]]))
     return [n for n in accepted if late and n not in joined] if len(names) > 1 else []
@@ -268,7 +279,7 @@ def mark(pkg, row, symbols, entries, typed):
     path = os.path.join(pkg, 'src', 'ops.stv')
     left = {}
     for n, s in symbols.items():
-        why = '' if row[n]['joined'] in ('both', 'model named') else row[n]['reason'] or 'Lean did not run'
+        why = '' if row[n]['joined'] in GOOD else row[n]['reason'] or 'Lean did not run'
         if why:
             left[s.removeprefix('ops.')] = why
         if n in entries and (why or n not in typed):
@@ -283,6 +294,11 @@ def mark(pkg, row, symbols, entries, typed):
                 out.append(l)
     with open(path, 'w') as f:
         f.write(''.join(out))
+
+
+def sound(text):
+    m = re.fullmatch(r"'(old_\w+(?:\.\w+)+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", text.strip())
+    return {m[1]} if m and set((m[2] or '').replace(',', ' ').split()) <= AXIOMS else set()
 
 
 def run_lean(a, path):
@@ -307,44 +323,43 @@ def run_lean(a, path):
         d = json.loads(l)
         if d['severity'] == 'error':
             errors.setdefault(where[min(d['pos']['line'], len(where)) - 1], d['data'].split('\n')[0])
-        m = re.fullmatch(r"'(old_\w+\.\w+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)", d['data'].strip())
-        if m and set((m[2] or '').replace(',', ' ').split()) <= AXIOMS:
-            good.add(m[1])
+        good |= sound(d['data'])
     if a.keep_log or errors or code != 0:
         with open(path[:-5] + '.log', 'w') as f:
             f.write(out)
     return good, errors, code
 
 
-def safety_step(a, refused):
-    base = os.path.join(a.out, a.name)
-    rows, lean = base + '.safety.tsv', base + '.safety.lean'
-    try:
-        r = subprocess.run([os.path.join(BIN, 'a64safe'), base + '.requests', rows, lean, str(a.tries)], capture_output=True, text=True, timeout=a.tool_limit)
-        failed = r.returncode and f'exit {r.returncode} {r.stderr.strip()}'
-    except subprocess.TimeoutExpired:
-        failed = f'no answer in {a.tool_limit} s'
-    if failed:
-        raise SystemExit(f'step 5 failed: a64safe: {failed}; the other results are written, a larger --tool-limit or fewer --tries may help')
-    with open(rows) as f:
-        table = [l.rstrip('\n').split('\t') for l in f.read().splitlines()[1:]]
-    good, errors, code = (set(), {}, 0) if a.no_lean else run_lean(a, lean)
+def library():
+    root = os.path.join(FORMAL, '.lake', 'build', 'lib', 'lean')
+    parts = []
+    for top in ('A64', 'A64Run', 'A64Stave', 'A64Safe', 'Arm64', 'Ir', 'IrCode'):
+        for where, _, names in sorted(os.walk(os.path.join(root, top))):
+            parts += [os.path.join(where, n) for n in sorted(names) if n.endswith('.olean.hash')]
+        parts += [p for p in [os.path.join(root, top + '.olean.hash')] if os.path.exists(p)]
+    out = []
+    for p in [*parts, os.path.join(FORMAL, 'lean-toolchain')]:
+        with open(p) as f:
+            out += [os.path.relpath(p, FORMAL), f.read()]
+    return safety.digest(*out)
+
+
+def safety_step(a, order, refused, where, more):
+    job = safety.Safety(a, order, os.path.join(BIN, 'a64safe'), library(), run_lean)
+    job.search()
+    keys = None if a.no_lean else job.check()
+    table = job.table(keys)
+    table += [[n, '', 'model', 'unknown', '', w] for n, w in refused.items() if n not in order]
+    failed_safe = {t[0]: t[5] for t in table if t[2] == 'model'}
+    rows, bad = more(failed_safe)
+    table = safety.merge_outside(table, rows)
     for t in table:
-        old = 'old_' + t[0].replace('.', '_')
-        if t[4] and f'{old}.{t[4]}' in good and old not in errors and '' not in errors:
-            continue
-        if t[3] == 'proved':
-            t[3] = 'unknown'
-            t[5] = 'not checked by Lean' if a.no_lean else f'Lean: {errors.get(old) or errors.get("") or "no theorem"}' + ('' if code is not None else f', no answer in {a.lean_limit} s')
-        t[4] = ''
-    seen = {t[0] for t in table}
-    table += [[n, '', 'model', 'unknown', '', w] for n, w in refused.items() if n not in seen]
+        t.append(where(t[0], int(t[1].removeprefix('+'), 16) if t[1] else 0))
+    rows = os.path.join(a.out, a.name + '.safety.tsv')
     with open(rows, 'w') as f:
-        f.write(''.join('\t'.join(t) + '\n' for t in [SAFETY, *table]))
-    count = {}
-    for t in table:
-        count[t[3]] = count.get(t[3], 0) + 1
-    print('safety', rows, ', '.join(f'{v} {k}' for k, v in sorted(count.items())), file=sys.stderr)
+        f.write(''.join('\t'.join(t) + '\n' for t in [safety.HEAD, *table]))
+    print('safety', rows, file=sys.stderr)
+    return table, list(dict.fromkeys([*job.broken, *bad]))
 
 
 def machine(ap):
@@ -355,52 +370,18 @@ def machine(ap):
     ap.add_argument('--lean', default=shutil.which('lean') or 'lean', help='Lean of formal/lean-toolchain; default: lean in PATH')
 
 
-def main():
-    ap = argparse.ArgumentParser(description=ABOUT, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('object')
-    ap.add_argument('symbols', nargs='*')
-    ap.add_argument('--all', action='store_true', help='every function of the object file; one with a type that is not lifted gets a row that says so')
-    ap.add_argument('--sigs', help='functions.json with argument and result types; "object" in an entry tells functions of one name apart')
-    ap.add_argument('--args', help='argument types of the symbols, for example u32,u64')
-    ap.add_argument('--ret', help='result type of the symbols')
-    ap.add_argument('--with', dest='more', nargs='+', action='extend', default=[], help='more object files for callees')
-    ap.add_argument('--abi', choices=['c', 'stave'], default='c',
-                    help='c: the text is extern "C", its machine code can take the place of the old function; stave: plain fn, for callers in Stave only, a 32-bit argument must come with a clean upper half')
-    ap.add_argument('--typed', action='store_true', help='add a function NAME_typed with the signed and narrow types of the C signature, which calls the function on register words, and prove it too')
-    ap.add_argument('--out', required=True, help='folder for the results; files of an earlier run with the same --name are deleted')
-    ap.add_argument('--name', default='port', help='name of the Stave package and of the Lean module of its IR')
-    ap.add_argument('--ops', metavar='FILE', help='use this Stave text in place of the printed one')
-    ap.add_argument('--split', type=int, default=0, metavar='N', help=f'a new Lean file after N functions; more than {WHOLE} functions are split after {PART} without it')
-    machine(ap)
-    ap.add_argument('--limit', type=int, default=180, help='seconds for each compiler run')
-    ap.add_argument('--tool-limit', type=int, default=300, help='seconds for a64print and for each run of a64join')
-    ap.add_argument('--lean-limit', type=int, default=580, help='seconds for each Lean file; what is left of a late file is tried again, one function at a time')
-    ap.add_argument('--threads', type=int, default=4)
-    ap.add_argument('--no-lean', action='store_true', help='stop before step 4: nothing is proved then')
-    ap.add_argument('--safety', action='store_true',
-                    help='also write NAME.safety.tsv: for each instruction that can stop the model or hides what Stave traps, a proof for all inputs, an input that shows it, or unknown; it speaks about the machine words, not the C source')
-    ap.add_argument('--tries', type=int, default=3000, help='random inputs for each function of --safety, beside the pairs of edge values')
-    ap.add_argument('--keep-log', action='store_true', help='keep the output of Lean')
-    a = ap.parse_args()
-    if not re.fullmatch(r'[a-z][a-z0-9_]*', a.name):
-        ap.error('--name: a small letter, then small letters, digits, _')
-    a.out, a.text = os.path.abspath(a.out), None
-    a.entries, a.typed_ok, a.typed_no, a.floats = {}, {}, {}, set()
-    if a.ops:
-        with open(a.ops) as f:
-            a.text = f.read()
+def steps(a, order, refused):
     pkg = os.path.join(a.out, a.name)
-    os.makedirs(a.out, exist_ok=True)
-    clean(a, pkg)
-    wanted, order, printed, refused, notes, symbols = print_step(a, pkg)
-    row = {n: dict.fromkeys(COLUMNS[1:], '-') | dict(lifted='yes', printed='yes', reason='', note='; '.join(notes.get(n, []))) for n in dict.fromkeys([*wanted, *printed, *refused])}
+    refused = dict(refused)
+    printed, notes, symbols = print_step(a, pkg, order, refused)
+    row = {n: dict.fromkeys(COLUMNS[1:], '-') | dict(lifted='yes', printed='yes', reason='', note='; '.join(notes.get(n, [])), source='') for n in dict.fromkeys([*order, *refused])}
     for n in row:
         if n not in printed:
             why = refused.get(n, 'not found')
             deep = why
             while m := re.match(r'callee \S+ is refused: ', deep):
                 deep = deep[m.end():]
-            by_lifter = not deep.startswith(NOT_LIFTER)
+            by_lifter = n not in order or not deep.startswith(NOT_LIFTER)
             row[n].update(lifted='no' if by_lifter else 'yes', printed='-' if by_lifter else 'no', reason=why)
     if printed:
         ir = build_step(a, pkg)
@@ -425,15 +406,193 @@ def main():
         print('Lean', *files, file=sys.stderr)
     for n, l in notes.items():
         print(f'note: {n}: {"; ".join(l)}', file=sys.stderr)
-    text = '\n'.join('\t'.join([n, *(str(row[n][h]) for h in COLUMNS[1:])]) for n in row)
-    with open(os.path.join(a.out, a.name + '.tsv'), 'w') as f:
-        f.write('\t'.join(COLUMNS) + '\n' + text + '\n')
-    print('\t'.join(COLUMNS) + '\n' + text)
-    if a.safety:
-        safety_step(a, refused)
-    good = 'accepted' if a.no_lean else 'joined'
-    raise SystemExit(0 if wanted and all(row[n][good] not in ('-', 'no') for n in wanted) else 1)
+    return row
+
+
+def pack(order, size):
+    blocks, cur, seen = [], [], set()
+    for n in reversed(order):
+        if n not in seen:
+            cur = needs(order, [*cur, n])
+            seen |= set(cur)
+            if len(cur) >= size:
+                blocks.append(cur)
+                cur = []
+    return blocks + ([cur] if cur else [])
+
+
+def file_digest(path):
+    if path and os.path.isfile(path):
+        with open(path, 'rb') as f:
+            return safety.digest(f.read())
+    return ''
+
+
+def attempt(a, order, refused):
+    try:
+        return steps(a, order, refused)
+    except (SystemExit, Exception) as e:
+        why = str(e) or type(e).__name__
+        a.failed.append(f'{a.out}: {why}')
+        short = ' '.join(why.split())[:300]
+        return {n: dict.fromkeys(COLUMNS[1:], '-') | dict(reason=f'step failed: {short}', note='', source='') for n in order}
+
+
+def in_blocks(a, order):
+    home = os.path.join(a.out, a.name + '.blocks')
+    os.makedirs(home, exist_ok=True)
+    same = [library(), safety.scripts(), *(file_digest(os.path.join(BIN, t)) for t in ('a64print', 'a64join')), a.stave, a.std, a.vm, '' if a.vm else file_digest(shutil.which(a.stave)), a.name, a.abi, a.typed, a.no_lean, a.split]
+    blocks, row, broken = pack(order, a.block), {}, []
+
+    def one(names):
+        part = {n: order[n] for n in names}
+        types = [f'{n} {order[n][4]}' for n in names]
+        out = os.path.join(home, safety.digest(*same, *objects.request(part), *types)[:16])
+        end = os.path.join(out, 'done.json')
+        if os.path.exists(end):
+            with open(end) as f:
+                old = json.load(f)
+            if old['limits'] >= [a.limit, a.tool_limit, a.lean_limit] or not old['late']:
+                return old['row'], []
+        os.makedirs(out, exist_ok=True)
+        b = copy.copy(a)
+        b.out, b.entries, b.typed_ok, b.typed_no, b.floats, b.failed = out, {}, {}, {}, set(), []
+        clean(b, os.path.join(out, a.name))
+        got = attempt(b, part, {})
+        if not b.failed:
+            late = any('no answer in' in r['reason'] for r in got.values())
+            with open(end + '.part', 'w') as f:
+                json.dump(dict(limits=[a.limit, a.tool_limit, a.lean_limit], late=late, row=got), f)
+            os.replace(end + '.part', end)
+        return got, b.failed
+    with ThreadPoolExecutor(a.jobs) as pool:
+        for k, (got, bad) in enumerate(pool.map(one, blocks)):
+            for n, x in got.items():
+                if n not in row or row[n]['joined'] in ('-', 'no') and x['joined'] not in ('-', 'no'):
+                    row[n] = x
+            broken += bad
+            print(f'block {k + 1} of {len(blocks)}: {sum(x["joined"] in GOOD for x in row.values())} of {len(row)} functions joined', file=sys.stderr)
+    return row, broken
+
+
+def joined_summary(row, names, sizes):
+    known = set(row)
+    good = [n for n in names if row[n]['joined'] in GOOD]
+    lines = [['joined', len(good), '', '', '', '']]
+    why = {}
+    for n in names:
+        if n not in good:
+            why.setdefault(safety.plain(row[n]['reason'] or 'not checked by Lean', known), []).append(n)
+    lines.append(['not joined', len(names) - len(good), '', '', '', ''])
+    return lines + [['why not joined', len(l), '', '', w, min(l, key=lambda n: (sizes.get(n, 1 << 30), n))] for w, l in sorted(why.items(), key=lambda x: (-len(x[1]), x[0]))]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=ABOUT, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('object', help='an object file, or a folder: every .o file in it')
+    ap.add_argument('symbols', nargs='*')
+    ap.add_argument('--all', action='store_true', help='every function of the object file or the folder; one with a type that is not lifted gets a row that says so')
+    ap.add_argument('--sigs', help='functions.json with argument and result types; "object" in an entry tells functions of one name apart; it wins over the debug information')
+    ap.add_argument('--args', help='argument types of the symbols, for example u32,u64')
+    ap.add_argument('--ret', help='result type of the symbols')
+    ap.add_argument('--with', dest='more', nargs='+', action='extend', default=[], help='more object files for callees')
+    ap.add_argument('--abi', choices=['c', 'stave'], default='c',
+                    help='c: the text is extern "C", its machine code can take the place of the old function; stave: plain fn, for callers in Stave only, a 32-bit argument must come with a clean upper half')
+    ap.add_argument('--typed', action='store_true', help='add a function NAME_typed with the signed and narrow types of the C signature, which calls the function on register words, and prove it too')
+    ap.add_argument('--out', required=True, help='folder for the results; files of an earlier run with the same --name are deleted')
+    ap.add_argument('--name', default='port', help='name of the Stave package and of the Lean module of its IR')
+    ap.add_argument('--ops', metavar='FILE', help='use this Stave text in place of the printed one')
+    ap.add_argument('--split', type=int, default=0, metavar='N', help=f'a new Lean file after N functions; more than {WHOLE} functions are split after {PART} without it')
+    machine(ap)
+    ap.add_argument('--limit', type=int, default=180, help='seconds for each compiler run')
+    ap.add_argument('--tool-limit', type=int, default=300, help='seconds for a64print and for each run of a64join')
+    ap.add_argument('--lean-limit', type=int, default=580, help='seconds for each Lean file; what is left of a late file is tried again, one function at a time')
+    ap.add_argument('--threads', type=int, default=4)
+    ap.add_argument('--no-lean', action='store_true', help='stop before step 4: nothing is proved then')
+    ap.add_argument('--safety', action='store_true',
+                    help='also write NAME.safety.tsv: for each instruction that can stop the model or hides what Stave traps, a proof for all inputs, an input that shows it, or unknown; it speaks about the machine words, not the C source')
+    ap.add_argument('--only-safety', action='store_true', help='the table of --safety alone, without steps 1 to 4: no compiler is needed')
+    ap.add_argument('--jobs', type=int, default=1, help='blocks side by side; each runs one tool or one Lean at a time')
+    ap.add_argument('--block', type=int, metavar='N', help='functions in a block, callees counted, default %d; without it steps 1 to 4 work in blocks above %d functions only' % (BLOCK, WHOLE))
+    ap.add_argument('--block-limit', type=int, default=300, metavar='SECONDS', help='for each block of the search of --safety; the function that is late gets a row "no answer", the others go on')
+    ap.add_argument('--tries', type=int, default=3000, help='random inputs for each function of --safety, beside the pairs of edge values')
+    ap.add_argument('--keep-log', action='store_true', help='keep the output of Lean')
+    a = ap.parse_args()
+    if not re.fullmatch(r'[a-z][a-z0-9_]*', a.name):
+        ap.error('--name: a small letter, then small letters, digits, _')
+    if not a.all and not a.symbols:
+        ap.error('name the functions, or take --all')
+    apart, a.block = a.block or WHOLE, BLOCK if a.block is None else a.block
+    if min(a.jobs, a.block, a.block_limit) < 1:
+        ap.error('--jobs, --block, --block-limit: at least 1')
+    a.out, a.text = os.path.abspath(a.out), None
+    a.entries, a.typed_ok, a.typed_no, a.floats, a.failed = {}, {}, {}, set(), []
+    if a.ops:
+        with open(a.ops) as f:
+            a.text = f.read()
+    pkg = os.path.join(a.out, a.name)
+    os.makedirs(a.out, exist_ok=True)
+    clean(a, pkg)
+    program, wanted, order, refused = objects.collect(objects.files(a.object), a.more, a.symbols, a.all, a.sigs, a.args, a.ret)
+    with open(os.path.join(a.out, a.name + '.requests'), 'w') as f:
+        f.write(''.join(l + '\n' for l in objects.request(order)))
+    with open(os.path.join(a.out, a.name + '.sigs.json'), 'w') as f:
+        json.dump({'functions': [{'name': d.name, 'object': os.path.basename(d.path), 'args': list(args), 'ret': ret} for d, args, ret in program.said.values()]}, f, indent=1)
+    every = list(dict.fromkeys([*wanted, *order, *refused]))
+    sizes = {n: order[n][0].size for n in order}
+    lines, broken, left = [], [], False
+
+    def where(n, at=0):
+        d = order[n][0] if n in order else wanted.get(n)
+        return program.line(d, at) if d else ''
+    if not a.only_safety:
+        if a.ops or len(order) <= apart:
+            row = attempt(a, order, refused)
+            broken += a.failed
+        else:
+            row, broken = in_blocks(a, order)
+        for n in every:
+            x = row.setdefault(n, dict.fromkeys(COLUMNS[1:], '-') | dict(lifted='no', reason=refused.get(n, 'not found'), note=''))
+            x['note'] = '; '.join(w for w in (program.notes.get(n, ''), x['note']) if w)
+            x['source'] = where(n)
+        text = '\n'.join('\t'.join([n, *(str(row[n][h]) for h in COLUMNS[1:])]) for n in every)
+        with open(os.path.join(a.out, a.name + '.tsv'), 'w') as f:
+            f.write('\t'.join(COLUMNS) + '\n' + text + '\n')
+        print('\t'.join(COLUMNS) + '\n' + text)
+        left = any(row[n]['joined'] not in GOOD for n in wanted)
+        lines += joined_summary(row, every, sizes)
+    if a.safety or a.only_safety:
+        who = {**{n: order[n][0] for n in order}, **wanted}
+        rest = {n: w for n, w in refused.items() if n not in order}
+        table, bad = safety_step(a, order, refused, where, lambda failed: outside.run(a, program, who, {**rest, **failed}, os.path.join(BIN, 'a64outside'), library, run_lean))
+        broken += bad
+        more, groups = safety.summary(table, every, sizes)
+        left |= len(groups['all proved']) < len(every)
+        lines += more
+    if lines and lines[0][0] != 'what':
+        lines = [['what', 'functions', 'rows', 'kind', 'reason', 'smallest'], *(l for l in lines if l[0] != 'what')]
+    with open(os.path.join(a.out, a.name + '.summary.tsv'), 'w') as f:
+        f.write(''.join('\t'.join(map(str, l)) + '\n' for l in lines))
+    for l in lines[1:]:
+        if not l[0].startswith('why'):
+            print('summary:', l[0], l[1], *(['(' + l[4] + ')'] if l[4] else []), file=sys.stderr)
+    for w in broken:
+        print('step failed:', w, file=sys.stderr)
+    raise SystemExit(2 if broken else 1 if left or not wanted else 0)
+
+
+def guarded(run):
+    try:
+        run()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            raise SystemExit(2)
+        raise
+    except Exception:
+        traceback.print_exc()
+        raise SystemExit(2)
 
 
 if __name__ == '__main__':
-    main()
+    guarded(main)

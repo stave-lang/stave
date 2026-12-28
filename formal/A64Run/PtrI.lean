@@ -188,7 +188,7 @@ theorem ptrI_ok {u : Fn} {s0 : State} {ρ : Env} {st st' : St} {m : Mem} {s : St
           have h4 : (priv_step% applyShift) .x .lsl (s.readGpr rm .x) 0 = s.readGpr rm .x := BitVec.shiftLeft_zero _
           exact congrArg (fun x => ((priv_step% addWithCarry) .x (s.readGpr rn .x) (~~~x) true).2) h4
         · have hc := hr.core ρ' hρ
-          refine hc.of_same hc.regs (fun c g hg => ?_) (hc.vec.keep rfl fun _ => rfl) hc.sp hc.spLe rfl rfl
+          refine hc.of_same hc.regs (fun c g hg => ?_) (hc.vec.keep rfl fun _ => ⟨rfl, id, fun _ => id⟩) hc.sp hc.spLe rfl rfl
           have hz : (s.readGpr rn .x == s.readGpr rm .x) = (ev64 ρ' (ptrE p) == ev64 ρ' (ptrE q)) := by
             rw [(ptrOf_ok hc hp).2, (ptrOf_ok hc hq).2, ptrE_ev, ptrE_ev, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]
             exact ⟨fun h => (BitVec.add_right_inj _).1 h, fun h => by rw [h]⟩

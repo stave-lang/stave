@@ -25,9 +25,13 @@ structure Abs where
   ds : List (Nat × Width × E)
   up : List (Nat × Lin)
   lt : List (Width × Lin × Lin) := []
+  le : List (Width × Lin × Lin) := []
+  bit : List (Nat × Nat × Nat) := []
   deriving DecidableEq, Repr
 
 def sig (ρ : Env) : Sub := fun i => (ρ i).at64
+
+def Bits (p : Nat × Nat) (v : Nat) : Prop := ∀ j, (p.1.testBit j = true → v.testBit j = true) ∧ (v.testBit j = true → p.2.testBit j = true)
 
 def AV.on (ρ : Env) (i : Nat) (v : AV) : Prop :=
   sig ρ i = zx v.w (of64 v.w (v.l.val (sig ρ))) ∧ Rng.has v.r (sig ρ i).toNat
@@ -38,7 +42,9 @@ structure Abs.on (A : Abs) (ρ : Env) (m : Mem) : Prop where
   z : ∀ j, A.z.testBit j = true → (m (BitVec.ofNat 64 j)).isSome = true
   ds : ∀ p ∈ A.ds, ρ p.1 = Val.mk p.2.1 (p.2.2.ev ρ p.2.1)
   up : ∀ p ∈ A.up, ∀ j, p.1 ≤ j → j < p.1 + nat .x (p.2.val (sig ρ)) → (m (BitVec.ofNat 64 j)).isSome = true
-  lt : ∀ p ∈ A.lt, nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ))
+  lt : ∀ p ∈ A.lt, nat p.1 (p.2.1.val (sig ρ)) = 0 ∨ nat p.1 (p.2.1.val (sig ρ)) < nat p.1 (p.2.2.val (sig ρ))
+  le : ∀ p ∈ A.le, nat p.1 (p.2.1.val (sig ρ)) ≤ nat p.1 (p.2.2.val (sig ρ))
+  bit : ∀ p ∈ A.bit, Bits p.2 (sig ρ p.1).toNat
 
 def AE.on (ρ : Env) (w : Width) (a : AE) (v : BitVec w.bits) : Prop :=
   (∀ L, a.l = some L → v = of64 w (L.val (sig ρ))) ∧ Rng.has a.r v.toNat
@@ -57,7 +63,8 @@ theorem getV_mem {i : Nat} {v : AV} : ∀ {l : List (Nat × AV)}, getV l i = som
 variable (M : List Nat)
 
 def AV.rng (fs : List Fact) (i : Nat) (v : AV) : Rng :=
-  uses M .x (Lin.atom i) fs (uses M v.w v.l fs v.r)
+  let r := uses M .x (Lin.atom i) fs (uses M v.w v.l fs v.r)
+  if v.w = .x ∧ r.2 < 2 ^ 32 then uses M .w (v.l.norm .w) fs r else r
 
 theorem AV.rng_has {M : List Nat} {fs : List Fact} {i : Nat} {v : AV} {ρ : Env} (hf : ∀ f ∈ fs, f.on (sig ρ)) (h : v.on ρ i) :
     Rng.has (v.rng M fs i) (sig ρ i).toNat := by
@@ -70,18 +77,76 @@ theorem AV.rng_has {M : List Nat} {fs : List Fact} {i : Nat} {v : AV} {ρ : Env}
   rw [h1, ← h2] at h3
   have h4 := uses_has (M := M) (w := .x) (L := Lin.atom i) hf h3
   rw [h2] at h4
-  exact h4
+  unfold AV.rng
+  dsimp only
+  split
+  · rename_i hc
+    have h5 : nat .w ((v.l.norm .w).val (sig ρ)) = (sig ρ i).toNat := by
+      rw [hc.1] at h1
+      rw [nat_norm, nat_w, ← nat_x, h1]
+      exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt h4.2 hc.2)
+    have h6 := uses_has (M := M) (w := .w) (L := v.l.norm .w) hf (by rw [h5]; exact h4)
+    rwa [h5] at h6
+  · exact h4
 
 def cap (k w : Width) : Nat := match k, w with
   | .x, .x => 2 ^ 64
   | _, _ => 2 ^ 32
+
+def root (A : Abs) (L : Lin) (i : Nat) : Lin := match L with
+  | ⟨c, [(j, 1)]⟩ => match getV A.vs j with
+    | some u =>
+      let r := u.rng M A.fs j
+      if r.2 + c < 2 ^ 32 then ⟨c, [(j, 1)]⟩
+      else if c < 2 ^ 32 ∧ r.2 < 2 ^ 32 ∧ 2 ^ 32 ≤ r.1 + c then ⟨c + (2 ^ 64 - 2 ^ 32), [(j, 1)]⟩
+      else .atom i
+    | none => .atom i
+  | _ => .atom i
+
+theorem root_val {A : Abs} {ρ : Env} {m : Mem} {i : Nat} {v : AV} (h : A.on ρ m) (h1 : v.on ρ i) (hw : v.w ≠ .x) :
+    (root M A v.l i).val (sig ρ) = sig ρ i := by
+  obtain ⟨w, L, r⟩ := v
+  replace h1 := h1.1
+  dsimp only at h1 hw ⊢
+  cases w with
+  | x => exact absurd rfl hw
+  | w =>
+    have one (c j : Nat) : (⟨c, [(j, 1)]⟩ : Lin).val (sig ρ) = BitVec.ofNat 64 c + sig ρ j := by simp [Lin.val, vals]
+    unfold root
+    split
+    · rename_i c j
+      rw [one] at h1
+      have h4 : sig ρ i = ((BitVec.ofNat 64 c + sig ρ j).setWidth 32).setWidth 64 := h1
+      split
+      · rename_i u hu
+        have h3 := AV.rng_has (M := M) h.fs (h.vs _ (getV_mem hu))
+        dsimp only
+        generalize AV.rng M A.fs j u = r at h3
+        obtain ⟨h5, h6⟩ := h3
+        dsimp only at h5 h6
+        split
+        · rename_i h2
+          rw [one, h4]
+          apply BitVec.eq_of_toNat_eq
+          rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ofNat]
+          omega
+        · split
+          · rename_i h2
+            obtain ⟨h7, h8, h9⟩ := h2
+            rw [one, h4]
+            apply BitVec.eq_of_toNat_eq
+            rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+            omega
+          · exact Lin.val_atom _ _
+      · exact Lin.val_atom _ _
+    · exact Lin.val_atom _ _
 
 def varA (A : Abs) (k : Width) (i : Nat) (w : Width) : AE :=
   match getV A.vs i with
   | none => ⟨none, full w⟩
   | some v =>
     let r := v.rng M A.fs i
-    ⟨if w = .w then some v.l else if k = .x ∨ r.2 < 2 ^ 32 then some (if v.w = .x then v.l else .atom i) else none,
+    ⟨if w = .w then some v.l else if k = .x ∨ r.2 < 2 ^ 32 then some (if v.w = .x then v.l else root M A v.l i) else none,
       if r.2 < cap k w then r else (0, cap k w - 1)⟩
 
 theorem ev_var_w (ρ : Env) (k : Width) (i : Nat) : (E.var k i).ev ρ .w = (sig ρ i).setWidth 32 := by
@@ -132,10 +197,10 @@ theorem varA_on {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (k : Width) (i : 
     | x =>
       have hw : (Width.x = Width.w) = False := by simp
       simp only [hw, ite_false]
-      have at_ : sig ρ i = of64 .x ((if v.w = .x then v.l else Lin.atom i).val (sig ρ)) := by
+      have at_ : sig ρ i = of64 .x ((if v.w = .x then v.l else root M A v.l i).val (sig ρ)) := by
         split
         · rename_i hv; have := h1.1; rw [hv] at this; exact this
-        · rw [Lin.val_atom]; rfl
+        · rename_i hv; rw [root_val M h h1 hv]; rfl
       cases k with
       | x =>
         rw [ev_var_x]
@@ -293,6 +358,7 @@ theorem binR_has (w : Width) (o : Bin) {a b : Rng} {x y : BitVec w.bits} (hx : R
     · exact full_lt (BitVec.isLt _)
   | shl => exact full_lt (BitVec.isLt _)
   | sar => exact full_lt (BitVec.isLt _)
+  | ror => exact full_lt (BitVec.isLt _)
 
 def fine (w : Width) (fs : List Fact) (l : Option Lin) (r : Rng) : AE :=
   match l with
@@ -325,6 +391,19 @@ def binL (o : Bin) (a b : AE) : Option Lin :=
     | none => none
   | _, _, _ => none
 
+def apart (o : Bin) (a b : E) (x y : AE) : Option Lin :=
+  if o = .or ∨ o = .xor then
+    match a, b with
+    | _, .shi .lsl _ k => if x.r.2 < 2 ^ k then x.l.bind fun p => y.l.map fun q => p.add q else none
+    | .shi .lsl _ k, _ => if y.r.2 < 2 ^ k then x.l.bind fun p => y.l.map fun q => p.add q else none
+    | _, _ => none
+  else none
+
+def fold2 (w : Width) (o : Bin) (x y : AE) (e : AE) : AE :=
+  match isNum x, isNum y with
+  | some n, some k => let v := (evBin o (BitVec.ofNat w.bits n) (BitVec.ofNat w.bits k)).toNat; ⟨some (.num v), (v, v)⟩
+  | _, _ => e
+
 def shiR (w : Width) (o : ShiftKind) (r : Rng) (k : Nat) : Rng :=
   match o with
   | .lsl => if r.2 * 2 ^ k < 2 ^ w.bits then (r.1 * 2 ^ k, r.2 * 2 ^ k) else full w
@@ -332,13 +411,88 @@ def shiR (w : Width) (o : ShiftKind) (r : Rng) (k : Nat) : Rng :=
   | .asr => if r.2 < 2 ^ w.bits / 2 then (r.1 / 2 ^ k, r.2 / 2 ^ k) else full w
   | .ror => full w
 
+theorem clzLoop_go_le (v : BitVec 64) (bits : Nat) : ∀ k i acc, bits - i ≤ k → i ≤ bits →
+    A64.clzLoop.go v bits i acc ≤ acc + (bits - i)
+  | 0, i, acc, h, _ => by
+    unfold A64.clzLoop.go
+    have : i ≥ bits := by omega
+    simp [this]
+  | k + 1, i, acc, h, hi => by
+    unfold A64.clzLoop.go
+    split
+    · omega
+    · split
+      · omega
+      · have ih := clzLoop_go_le v bits k (i + 1) (acc + 1) (by omega) (by omega)
+        omega
+
+theorem clzLoop_le (v : BitVec 64) (bits : Nat) : A64.clzLoop v bits ≤ bits := by
+  have h := clzLoop_go_le v bits bits 0 0 (by omega) (by omega)
+  simpa [A64.clzLoop] using h
+
+theorem clzLoop_go_lt (v : BitVec 64) (bits j : Nat) (hj : j < bits) (hb : v.getLsbD j = true) :
+    ∀ k i acc, bits - i ≤ k → i ≤ bits - 1 - j →
+    A64.clzLoop.go v bits i acc < acc + (bits - i)
+  | 0, i, acc, h, hi => by omega
+  | k + 1, i, acc, h, hi => by
+    unfold A64.clzLoop.go
+    have hlt : ¬ i ≥ bits := by omega
+    simp only [hlt, ite_false]
+    by_cases he : i = bits - 1 - j
+    · have : bits - 1 - i = j := by omega
+      simp only [this, hb, ite_true]
+      omega
+    · split
+      · omega
+      · have ih := clzLoop_go_lt v bits j hj hb k (i + 1) (acc + 1) (by omega) (by omega)
+        omega
+
+theorem clz_bound (w : Width) (x : BitVec w.bits) :
+    (evBit .clz w x).toNat ≤ w.bits ∧ (0 < x.toNat → (evBit .clz w x).toNat ≤ w.bits - 1) := by
+  have hval : (evBit .clz w x).toNat = A64.clzLoop (zx w x) w.bits := by
+    cases w
+    · have hle := clzLoop_le (x.setWidth 64) 32
+      show ((BitVec.ofNat 64 (A64.clzLoop (x.setWidth 64) 32)).setWidth 32).toNat = A64.clzLoop (x.setWidth 64) 32
+      simp only [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+      omega
+    · have hle := clzLoop_le x 64
+      show (BitVec.ofNat 64 (A64.clzLoop x 64)).toNat = A64.clzLoop x 64
+      simp only [BitVec.toNat_ofNat]
+      omega
+  rw [hval]
+  refine ⟨clzLoop_le _ _, fun hpos => ?_⟩
+  have hex : ∃ j, j < w.bits ∧ (zx w x).getLsbD j = true := by
+    apply Classical.byContradiction
+    intro hall
+    have hx0 : x = 0#w.bits := by
+      apply BitVec.eq_of_getLsbD_eq
+      intro j hj
+      rw [BitVec.getLsbD_zero]
+      cases hg : x.getLsbD j
+      · rfl
+      · exfalso
+        apply hall
+        refine ⟨j, hj, ?_⟩
+        cases w
+        · show (x.setWidth 64).getLsbD j = true
+          rw [BitVec.getLsbD_setWidth]
+          have hj' : j < 64 := by change j < 32 at hj; omega
+          simp [hj', hg]
+        · exact hg
+    subst hx0
+    simp at hpos
+  obtain ⟨j, hj, hb⟩ := hex
+  have hlt := clzLoop_go_lt (zx w x) w.bits j hj hb w.bits 0 0 (by omega) (by omega)
+  change A64.clzLoop (zx w x) w.bits < 0 + (w.bits - 0) at hlt
+  omega
+
 def ae (A : Abs) : E → Width → AE
   | .lit n, w => ⟨some (.num (n % 2 ^ w.bits)), (n % 2 ^ w.bits, n % 2 ^ w.bits)⟩
   | .var k i, w => varA M A k i w
   | .bin o a b, w =>
     let x := ae A a w
     let y := ae A b w
-    fine M w A.fs (binL o x y) (binR w o x.r y.r)
+    fold2 w o x y (fine M w A.fs ((binL o x y).or (apart o a b x y)) (binR w o x.r y.r))
   | .shi o a k, w =>
     let x := ae A a w
     fine M w A.fs (if o = .lsl then x.l.map (Lin.scale (2 ^ k)) else none) (shiR w o x.r k)
@@ -354,6 +508,14 @@ def ae (A : Abs) : E → Width → AE
     let r := (x.r.1 * y.r.1 / 2 ^ 64, x.r.2 * y.r.2 / 2 ^ 64)
     ⟨none, if r.2 < 2 ^ w.bits then r else full w⟩
   | .mulh true _ _, w => ⟨none, full w⟩
+  | .bit op a, w =>
+    let x := ae A a w
+    match isNum x with
+    | some n => let v := (evBit op w (BitVec.ofNat w.bits n)).toNat; ⟨some (.num v), (v, v)⟩
+    | none =>
+      match op with
+      | .clz => ⟨none, (0, if 0 < x.r.1 then w.bits - 1 else w.bits)⟩
+      | _ => ⟨none, full w⟩
 
 theorem num_eq {a : AE} {n : Nat} {w : Width} {ρ : Env} {v : BitVec w.bits} (h : isNum a = some n) (hv : a.on ρ w v) :
     v = BitVec.ofNat w.bits n := by
@@ -416,6 +578,77 @@ theorem binL_on {o : Bin} {a b : AE} {w : Width} {ρ : Env} {x y : BitVec w.bits
     · cases h
   · cases h
 
+theorem fold2_on {w : Width} {o : Bin} {x y e : AE} {ρ : Env} {a b : BitVec w.bits} (hx : x.on ρ w a) (hy : y.on ρ w b)
+    (he : e.on ρ w (evBin o a b)) : (fold2 w o x y e).on ρ w (evBin o a b) := by
+  unfold fold2
+  split
+  · rename_i n k h1 h2
+    rw [num_eq h1 hx, num_eq h2 hy]
+    refine ⟨fun L h => ?_, Nat.le_refl _, Nat.le_refl _⟩
+    cases h
+    rw [Lin.val_num, of64_lit, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  · exact he
+
+theorem apart_bits {n : Nat} {x y : BitVec n} {k : Nat} (hx : x.toNat < 2 ^ k) (hy : ∀ j, j < k → y.toNat.testBit j = false) :
+    x ||| y = x + y ∧ x ^^^ y = x + y := by
+  have h0 : x &&& y = 0#n := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_and, BitVec.getLsbD_zero]
+    rcases Nat.lt_or_ge i k with h | h
+    · have : y.getLsbD i = false := hy i h
+      rw [this, Bool.and_false]
+    · have : x.getLsbD i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) h))
+      rw [this, Bool.false_and]
+  have h1 : x + y = x ||| y := (BitVec.add_eq_or_of_and_eq_zero x y h0)
+  refine ⟨h1.symm, ?_⟩
+  rw [h1]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h2 : (x &&& y).getLsbD i = false := by rw [h0]; exact BitVec.getLsbD_zero
+  rw [BitVec.getLsbD_and] at h2
+  rw [BitVec.getLsbD_xor, BitVec.getLsbD_or]
+  cases hx : x.getLsbD i <;> cases hy : y.getLsbD i <;> simp_all
+
+theorem lsl_low {n : Nat} (y : BitVec n) (k j : Nat) (h : j < k) : (y <<< k).toNat.testBit j = false := by
+  show (y <<< k).getLsbD j = false
+  rw [BitVec.getLsbD_shiftLeft]
+  simp [h]
+
+theorem apart_on {o : Bin} {a b : E} {x y : AE} {w : Width} {ρ : Env} (ha : x.on ρ w (a.ev ρ w)) (hb : y.on ρ w (b.ev ρ w)) {L : Lin}
+    (h : apart o a b x y = some L) : evBin o (a.ev ρ w) (b.ev ρ w) = of64 w (L.val (sig ρ)) := by
+  have key : ∀ L, (x.l.bind fun p => y.l.map fun q => p.add q) = some L → a.ev ρ w + b.ev ρ w = of64 w (L.val (sig ρ)) := by
+    intro L h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨p, h1, h2⟩ := h
+    rw [Option.map_eq_some_iff] at h2
+    obtain ⟨q, h2, rfl⟩ := h2
+    rw [Lin.val_add, of64_add, ← ha.1 _ h1, ← hb.1 _ h2]
+  unfold apart at h
+  split at h
+  · rename_i ho
+    split at h
+    · rename_i c k
+      split at h
+      · rename_i hk
+        have h1 := apart_bits (Nat.lt_of_le_of_lt ha.2.2 hk) (fun j hj => lsl_low (c.ev ρ w) k j hj)
+        have h2 := key L h
+        rcases ho with rfl | rfl
+        · exact h1.1.trans h2
+        · exact h1.2.trans h2
+      · cases h
+    · rename_i c k _
+      split at h
+      · rename_i hk
+        have h1 := apart_bits (Nat.lt_of_le_of_lt hb.2.2 hk) (fun j hj => lsl_low (c.ev ρ w) k j hj)
+        have h2 := key L h
+        rcases ho with rfl | rfl
+        · exact (BitVec.or_comm _ _).trans (h1.1.trans ((BitVec.add_comm _ _).trans h2))
+        · exact (BitVec.xor_comm _ _).trans (h1.2.trans ((BitVec.add_comm _ _).trans h2))
+      · cases h
+    · cases h
+  · cases h
+
 theorem shiR_has (w : Width) (o : ShiftKind) (k : Nat) {r : Rng} {x : BitVec w.bits} (h : Rng.has r x.toNat) :
     Rng.has (shiR w o r k) (evShi o x k).toNat := by
   obtain ⟨h1, h2⟩ := h
@@ -454,7 +687,11 @@ theorem ae_on {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (e : E) : ∀ w, (a
   | bin o a b iha ihb =>
     intro w
     simp only [ae, E.ev]
-    exact fine_on M h.fs ⟨fun L e => binL_on (iha w) (ihb w) e, binR_has w o (iha w).2 (ihb w).2⟩
+    refine fold2_on (iha w) (ihb w) (fine_on M h.fs ⟨fun L e => ?_, binR_has w o (iha w).2 (ihb w).2⟩)
+    dsimp only at e
+    cases hl : binL o (ae M A a w) (ae M A b w) with
+    | some L' => rw [hl] at e; cases e; exact binL_on (iha w) (ihb w) hl
+    | none => rw [hl] at e; exact apart_on (iha w) (ihb w) e
   | shi o a k ih =>
     intro w
     simp only [ae, E.ev]
@@ -547,5 +784,25 @@ theorem ae_on {A : Abs} {ρ : Env} {m : Mem} (h : A.on ρ m) (e : E) : ∀ w, (a
         exact h4
       · exact full_lt (BitVec.isLt _)
     · exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
+  | bit op a ih =>
+    intro w
+    simp only [ae, E.ev]
+    have ha := ih w
+    split
+    · rename_i n hn
+      rw [num_eq hn ha]
+      refine ⟨fun L e => ?_, Nat.le_refl _, Nat.le_refl _⟩
+      cases e
+      rw [Lin.val_num, of64_lit, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    · cases op with
+      | clz =>
+        refine ⟨fun L e => (by cases e), Nat.zero_le _, ?_⟩
+        show (evBit .clz w (a.ev ρ w)).toNat ≤ if 0 < (ae M A a w).r.1 then w.bits - 1 else w.bits
+        have hb := clz_bound w (a.ev ρ w)
+        split
+        · rename_i hpos
+          exact hb.2 (Nat.lt_of_lt_of_le hpos ha.2.1)
+        · exact hb.1
+      | _ => exact ⟨fun L e => (by cases e), full_lt (BitVec.isLt _)⟩
 
 end A64Safe

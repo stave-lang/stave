@@ -22,16 +22,250 @@ theorem kOf_eq {B : Tables} {t : Option Ir.Ty} {k : K} (h : kOf B t = some k) : 
   | none => cases h
   | some t => exact K.of_eq h
 
+def Halves (V : VE) (a b f : T) : Prop :=
+  ∃ x : BitVec 64, a.den V = U (x.setWidth 32) ∧ b.den V = U ((x >>> 32).setWidth 32) ∧ f.den V = F64 x
+
+theorem halfL_ok {V : VE} {a b f : T} (h : halfL a b = some f) : Halves V a b f := by
+  unfold halfL at h
+  split at h
+  · rename_i n m
+    obtain ⟨h1, h2⟩ := bif_some h
+    cases h2
+    rw [Bool.and_eq_true] at h1
+    have h3 := Nat.blt_eq.mp h1.1
+    have h4 := Nat.blt_eq.mp h1.2
+    refine ⟨BitVec.ofNat 64 (m * 0x100000000 + n), ?_, ?_, F64_ofNat (by omega)⟩
+    · show Val.int (n : Int) = Val.int _
+      rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+      congr 2
+      omega
+    · show Val.int (m : Int) = Val.int _
+      rw [BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow]
+      congr 2
+      omega
+  · exact halfF_ok _ _ h
+
+theorem halfO_ok {V : VE} {a b : Option T} {f : T} (h : halfO a b = some f) : ∃ s t, a = some s ∧ b = some t ∧ Halves V s t f := by
+  unfold halfO at h
+  split at h
+  · rename_i s t
+    exact ⟨s, t, rfl, rfl, halfL_ok h⟩
+  · cases h
+
+theorem halfR_ok {V : VE} {f : T} {x : BitVec 64} (h : f.den V = F64 x) : (loR f).den V = U (x.setWidth 32) ∧ (hiR f).den V = U ((x >>> 32).setWidth 32) := by
+  have low {t : T} {v : BitVec 64} (h : t.den V = U v) : (T.cast .u32 t).den V = U (v.setWidth 32) := by
+    refine (show T.den V (T.cast .u32 t) = _ from castU_int (D := .nil) (V := V) defs_nil (k := .w) h).trans ?_
+    rw [BitVec.ofInt_natCast, BitVec.ofNat_toNat]
+    rfl
+  have h1 : (T.raw f).den V = U x := by show U (unF (f.den V)) = _; rw [h, unF_F64]
+  exact ⟨low h1, low (shrN_ok (D := .nil) (V := V) defs_nil (w := .x) h1 (k := 32) (by decide))⟩
+
+theorem at_two (a b : Option T) (Z : Cells) (j : Nat) : Cells.at (a :: b :: Z) (j + 2) = Cells.at Z j := rfl
+
+theorem cells_two {V : VE} {size : Nat} {m m' : A64Run.Mem} {Z Z' : Cells} (hl : size = 4 * Z.length) (hc : CellsOk V m Z) {n : Nat} {x y : BitVec 32}
+    (hw : ∀ k, 4 * k + 4 ≤ size → A64Run.ld32 m' (ad k) = if k = n then some x else if k = n + 1 then some y else A64Run.ld32 m (ad k))
+    (hz : ∀ k t, Cells.at Z' k = some t → k < Z.length ∧ (k = n → t.den V = U x) ∧ (k = n + 1 → t.den V = U y) ∧
+      (k ≠ n → k ≠ n + 1 → ∃ u, Cells.at Z k = some u ∧ t.den V = u.den V)) : CellsOk V m' Z' := by
+  intro k t hk
+  obtain ⟨h1, h2, h2', h3⟩ := hz k t hk
+  have h4 := hw k (by omega)
+  by_cases e : k = n
+  · refine ⟨x, h2 e, fun x' hx => ?_⟩
+    rw [h4, ite_eq_left e] at hx
+    exact (Option.some.inj hx).symm
+  · by_cases e' : k = n + 1
+    · refine ⟨y, h2' e', fun x' hx => ?_⟩
+      rw [h4, ite_eq_right e, ite_eq_left e'] at hx
+      exact (Option.some.inj hx).symm
+    · obtain ⟨u, h5, h6⟩ := h3 e e'
+      obtain ⟨y, h7, h8⟩ := hc k u h5
+      refine ⟨y, h6.trans h7, fun x' hx => h8 x' ?_⟩
+      rw [h4, ite_eq_right e, ite_eq_right e'] at hx
+      exact hx
+
+section
+variable {V : VE} {D : Defs} (hD : DefsOk V D) {i : T} {n : Nat}
+include hD
+
+theorem pickD_ok (hi : i.den V = .int (n : Int)) : ∀ (Z : Cells) {k : Nat} {t : T}, pickD D i k Z = some t → k ≤ n → 2 * n < 2 * k + Z.length →
+    ∃ a b f, Cells.at Z (2 * (n - k)) = some a ∧ Cells.at Z (2 * (n - k) + 1) = some b ∧ Halves V a b f ∧ t.den V = f.den V
+  | [], _, _, h, _, _ => by cases h
+  | [_], _, _, h, _, _ => by cases h
+  | a :: b :: Z, k, t, h, h1, h2 => by
+    unfold pickD at h
+    obtain ⟨f, h3, h4⟩ := Option.bind_eq_some_iff.1 h
+    obtain ⟨s, s', rfl, rfl, h5⟩ := halfO_ok (V := V) h3
+    simp only [List.length_cons] at h2
+    split at h4
+    · have : n = k := by simp only [List.length_nil] at h2; omega
+      subst this
+      cases h4
+      rw [Nat.sub_self]
+      exact ⟨s, s', f, rfl, rfl, h5, foldA_ok hD f⟩
+    · obtain ⟨r, h6, rfl⟩ := Option.map_eq_some_iff.1 h4
+      have hs := sel_ok hD (isIdx_ok hD hi k) (a := foldA D f) (b := r) (foldA_ok hD f) rfl
+      by_cases hk : k = n
+      · subst hk
+        rw [Nat.sub_self]
+        refine ⟨s, s', f, rfl, rfl, h5, hs.trans ?_⟩
+        rw [decide_eq_true rfl]
+        rfl
+      · obtain ⟨a, b, g, h7, h8, h9, h10⟩ := pickD_ok hi _ h6 (by omega) (by simp only [List.length_cons] at *; omega)
+        refine ⟨a, b, g, ?_, ?_, h9, hs.trans ?_⟩
+        · rw [show 2 * (n - k) = 2 * (n - (k + 1)) + 2 by omega, at_two]
+          exact h7
+        · rw [show 2 * (n - k) + 1 = 2 * (n - (k + 1)) + 1 + 2 by omega, at_two]
+          exact h8
+        · rw [decide_eq_false hk]
+          exact h10
+
+omit hD in
+theorem setD_length {x : T} : ∀ (Z : Cells) (k : Nat), (setD D i x k Z).length = Z.length
+  | [], _ => rfl
+  | [_], _ => rfl
+  | _ :: _ :: Z, k => congrArg (· + 2) (setD_length Z (k + 1))
+
+theorem setD_ok {x : T} {v : BitVec 64} (hi : i.den V = .int (n : Int)) (hx : x.den V = F64 v) : ∀ (Z : Cells) {k q : Nat} {t : T}, Cells.at (setD D i x k Z) q = some t →
+    q < Z.length ∧ (2 * k + q = 2 * n → t.den V = U (v.setWidth 32)) ∧ (2 * k + q = 2 * n + 1 → t.den V = U ((v >>> 32).setWidth 32)) ∧
+      (2 * k + q ≠ 2 * n → 2 * k + q ≠ 2 * n + 1 → ∃ u, Cells.at Z q = some u ∧ t.den V = u.den V)
+  | [], _, _, _, h => by cases h
+  | [_], _, 0, _, h => by cases h
+  | [_], _, _ + 1, _, h => by cases h
+  | a :: b :: Z, k, q + 2, t, h => by
+    have h1 : Cells.at (setD D i x (k + 1) Z) q = some t := h
+    obtain ⟨h2, h3, h4, h5⟩ := setD_ok hi hx Z h1
+    exact ⟨by simp only [List.length_cons]; omega, fun e => h3 (by omega), fun e => h4 (by omega), fun e e' => h5 (by omega) (by omega)⟩
+  | a :: b :: Z, k, 0, t, h => by
+    obtain ⟨g, h1, rfl⟩ := Option.map_eq_some_iff.1 (show Option.map loR _ = some t from h)
+    obtain ⟨f, h2, rfl⟩ := Option.map_eq_some_iff.1 h1
+    obtain ⟨s, s', rfl, rfl, y, h4, h5, h6⟩ := halfO_ok (V := V) h2
+    have h7 := sel_ok hD (isIdx_ok hD hi k) hx ((foldA_ok hD f).trans h6)
+    refine ⟨by simp only [List.length_cons]; omega, fun e => ?_, fun e => absurd e (by omega), fun e _ => ⟨s, rfl, ?_⟩⟩
+    · rw [decide_eq_true (show k = n by omega)] at h7
+      exact (halfR_ok h7).1
+    · rw [decide_eq_false (show k ≠ n by omega)] at h7
+      exact (halfR_ok h7).1.trans h4.symm
+  | a :: b :: Z, k, 1, t, h => by
+    obtain ⟨g, h1, rfl⟩ := Option.map_eq_some_iff.1 (show Option.map hiR _ = some t from h)
+    obtain ⟨f, h2, rfl⟩ := Option.map_eq_some_iff.1 h1
+    obtain ⟨s, s', rfl, rfl, y, h4, h5, h6⟩ := halfO_ok (V := V) h2
+    have h7 := sel_ok hD (isIdx_ok hD hi k) hx ((foldA_ok hD f).trans h6)
+    refine ⟨by simp only [List.length_cons]; omega, fun e => absurd e (by omega), fun e => ?_, fun _ e => ⟨s', rfl, ?_⟩⟩
+    · rw [decide_eq_true (show k = n by omega)] at h7
+      exact (halfR_ok h7).2
+    · rw [decide_eq_false (show k ≠ n by omega)] at h7
+      exact (halfR_ok h7).2.trans h5.symm
+
+variable {ρ : Env} {S : MEnv} {size : Nat}
+
+theorem spotD_ok (hS : MEnvOk V ρ S) {off : E} {sp : Spot} (hs : size ≤ 2 ^ 32) (h : spotD S D size off = some sp) :
+    ∃ n, (off.ev ρ .x).toNat = 4 * (2 * n) ∧ (sp = .at (2 * n) ∨ ∃ i, sp = .dyn i ∧ i.den V = .int (n : Int)) := by
+  unfold spotD at h
+  split at h
+  · rename_i o
+    obtain ⟨h0, h⟩ := bif_some h
+    cases h
+    rw [Bool.and_eq_true] at h0
+    have h1 := Nat.eq_of_beq_eq_true h0.1
+    have h2 := Nat.le_of_ble_eq_true h0.2
+    refine ⟨o / 8, ?_, .inl (congrArg _ (by omega))⟩
+    show (BitVec.ofNat 64 o).toNat = _
+    rw [BitVec.toNat_ofNat]
+    omega
+  · obtain ⟨h0, h⟩ := bif_some h
+    obtain ⟨t, h1, rfl⟩ := Option.map_eq_some_iff.1 h
+    have h2 := ((zE_ok hS off .x).of_le (Nat.le_of_ble_eq_true h0)).2
+    have h4 := shrN_ok hD (w := .x) (xE_ok hD hS off .x t h1) (k := 3) (by decide)
+    refine ⟨(off.ev ρ .x).toNat / 8, by omega, .inr ⟨_, rfl, h4.trans ?_⟩⟩
+    rw [U, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+
+theorem ldD_ok (hS : MEnvOk V ρ S) (hs : size ≤ 2 ^ 32) {m : A64Run.Mem} (hm : MemOk size m) {Z : Cells} (hl : size = 4 * Z.length) (hc : CellsOk V m Z)
+    {w : Width} {off : E} {t : T} (h : ldD S D Z size w off = some t) {v : BitVec w.bits} (hv : A64Run.ldW m (off.ev ρ .x) w = some v) :
+    t.den V = U v := by
+  cases w with
+  | w => cases h
+  | x =>
+    have join {n : Nat} {a b f : T} (h1 : (off.ev ρ .x).toNat = 4 * (2 * n)) (hn : 4 * (2 * n) < 2 ^ 32) (h2 : Cells.at Z (2 * n) = some a) (h3 : Cells.at Z (2 * n + 1) = some b)
+        (h4 : Halves V a b f) : f.den V = F64 v := by
+      obtain ⟨x, y, h5, h6, rfl⟩ := ld_x hv h1 hn
+      obtain ⟨z, h7, h8, h9⟩ := h4
+      obtain ⟨p, h10, h11⟩ := hc _ a h2
+      obtain ⟨q, h12, h13⟩ := hc _ b h3
+      have e1 : x = z.setWidth 32 := (h11 x h5).trans (U_inj64 (h10.symm.trans h7))
+      have e2 : y = (z >>> 32).setWidth 32 := (h13 y h6).trans (U_inj64 (h12.symm.trans h8))
+      rw [h9, e1, e2, A64Run.glue64]
+    have raw {f : T} (h : f.den V = F64 v) : (T.raw f).den V = U v := by
+      show U (unF (f.den V)) = _
+      rw [h]
+      exact congrArg U (unF_F64 v)
+    unfold ldD at h
+    dsimp only at h
+    split at h
+    · rename_i k hsp
+      obtain ⟨f, h2, rfl⟩ := Option.map_eq_some_iff.1 h
+      obtain ⟨n, h1, h3 | ⟨i, h3, _⟩⟩ := spotD_ok hD hS hs hsp <;> cases h3
+      obtain ⟨a, b, h4, h5, h6⟩ := halfO_ok (V := V) h2
+      have := at_lt h4
+      exact raw (join h1 (by omega) h4 h5 h6)
+    · rename_i i hsp
+      obtain ⟨f, h2, rfl⟩ := Option.map_eq_some_iff.1 h
+      obtain ⟨n, h1, h3 | ⟨i, h3, hi⟩⟩ := spotD_ok hD hS hs hsp <;> cases h3
+      have hn := ld64_lt (o := off.ev ρ .x) hv hm h1
+      obtain ⟨a, b, g, h4, h5, h6, h7⟩ := pickD_ok hD hi Z h2 (Nat.zero_le _) (by omega)
+      rw [Nat.sub_zero] at h4 h5
+      exact raw (h7.trans (join h1 (by omega) h4 h5 h6))
+    · cases h
+
+theorem stD_ok {Y : Ir.Types} (hO : FloatsOk Y V.F) (hS : MEnvOk V ρ S) (hs : size ≤ 2 ^ 32) {m m' : A64Run.Mem} (hm : MemOk size m) {Z Z' : Cells} (hl : size = 4 * Z.length)
+    (hc : CellsOk V m Z) {w : Width} {off e : E} (h : stD S D Z size w off e = some Z')
+    (hv : A64Run.stW size m (off.ev ρ .x) w (e.ev ρ w) = some m') : MemOk size m' ∧ size = 4 * Z'.length ∧ CellsOk V m' Z' := by
+  refine ⟨st_mem hv hs hm, ?_⟩
+  cases w with
+  | w => cases h
+  | x =>
+    unfold stD at h
+    dsimp only at h
+    split at h
+    · rename_i k t hsp ht
+      cases h
+      obtain ⟨n, h1, h3 | ⟨i, h3, _⟩⟩ := spotD_ok hD hS hs hsp <;> cases h3
+      obtain ⟨h4, h5⟩ := halfR_ok (argF_ok hD hO (xE_ok hD hS e .x t ht))
+      refine ⟨by rw [put_length, put_length]; exact hl, cells_two hl hc (fun q hq => st_x hv hs h1 hq) fun q u hq => ?_⟩
+      have h6 := at_lt hq
+      rw [put_length, put_length] at h6
+      refine ⟨h6, fun e => ?_, fun e => ?_, fun e e' => ?_⟩ <;> rcases at_put hq with ⟨h7, h8⟩ | ⟨h7, h8⟩
+      · omega
+      · rcases at_put h8 with ⟨_, h9⟩ | ⟨h9, _⟩
+        · rw [h9]; exact h4
+        · exact absurd e h9
+      · rw [h8]; exact h5
+      · exact absurd e h7
+      · exact absurd h7 e'
+      · rcases at_put h8 with ⟨h9, _⟩ | ⟨_, h9⟩
+        · exact absurd h9 e
+        · exact ⟨u, h9, rfl⟩
+    · rename_i i t hsp ht
+      cases h
+      obtain ⟨n, h1, h3 | ⟨i, h3, hi⟩⟩ := spotD_ok hD hS hs hsp <;> cases h3
+      refine ⟨by rw [setD_length]; exact hl, cells_two hl hc (fun q hq => st_x hv hs h1 hq) fun q u hq => ?_⟩
+      obtain ⟨h4, h5, h6, h7⟩ := setD_ok hD hi (argF_ok hD hO (xE_ok hD hS e .x t ht)) Z hq
+      simp only [Nat.mul_zero, Nat.zero_add] at h5 h6 h7
+      exact ⟨h4, h5, h6, h7⟩
+    · cases h
+
+end
+
 def IOk (V : VE) (e : Names) (I : IEnv) : Prop := ∀ v t, IEnv.get I v = some t → e.val v = t.den V
 
 section
-variable {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I : IEnv} (hI : IOk V e I)
-include hI
+variable {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : DefsOk V D) (hI : IOk V e I)
+include hD hI
 
-theorem opndT_ok {o : Opnd} {t : T} (h : opndT B I o = some t) : e.opnd F B o = t.den V := by
+theorem opndT_ok {o : Opnd} {t : T} (h : opndT B D I o = some t) : e.opnd F B o = t.den V := by
   unfold opndT at h
   split at h
-  · exact hI _ _ h
+  · obtain ⟨u, h1, rfl⟩ := Option.map_eq_some_iff.1 h
+    exact (hI _ _ h1).trans (foldC_ok hD u).symm
   · rw [Option.map_eq_some_iff] at h
     obtain ⟨k, h1, rfl⟩ := h
     show (B.types.key _).val _ = _
@@ -40,14 +274,14 @@ theorem opndT_ok {o : Opnd} {t : T} (h : opndT B I o = some t) : e.opnd F B o = 
   · cases h; rfl
   · cases h
 
-theorem opndsT_ok : ∀ {os : List Opnd} {ts : List T}, opndsT B I os = some ts → os.map (e.opnd F B) = ts.map (T.den V)
+theorem opndsT_ok : ∀ {os : List Opnd} {ts : List T}, opndsT B D I os = some ts → os.map (e.opnd F B) = ts.map (T.den V)
   | [], ts, h => by cases h; rfl
   | o :: os, ts, h => by
     simp only [opndsT, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
     obtain ⟨t, h1, ts, h2, rfl⟩ := h
-    rw [List.map_cons, List.map_cons, opndT_ok hI h1, opndsT_ok h2]
+    rw [List.map_cons, List.map_cons, opndT_ok hD hI h1, opndsT_ok h2]
 
-omit hI in
+omit hD hI in
 theorem IOk.put (hI : IOk V e I) {v : Val} {r : Vid} (o : Option T) (h : ∀ t, o = some t → v = t.den V) : IOk V ((r, v) :: e) (I.put r o) := by
   intro i u hu
   unfold Names.val
@@ -60,10 +294,11 @@ theorem IOk.put (hI : IOk V e I) {v : Val} {r : Vid} (o : Option T) (h : ∀ t, 
     rw [ite_eq_right hr]
     exact hI i u hu
 
+omit hD in
 theorem IOk.set {v : Val} {t : T} {r : Vid} (h : v = t.den V) : IOk V ((r, v) :: e) (I.put r (some t)) :=
   hI.put _ fun _ e => by cases e; exact h
 
-omit hI in
+omit hD hI in
 theorem IOk.bind : ∀ {ps : List (Vid × Ir.Ty)} {ts : List T} {e : Names} {I : IEnv}, IOk V e I →
     IOk V (Names.bind ps (ts.map (T.den V)) e) (bindT ps ts I)
   | [], _, _, _, h => h
@@ -79,7 +314,7 @@ theorem IOk.bindO {F : Ir.Fixed} {B : Tables} {V : VE} {e₀ : Names} {J : IEnv}
       IOk V (Names.bind ps (os.map (e₀.opnd F B)) e) (bindO B J ps os I)
   | [], _, _, _, h => h
   | _ :: _, [], _, _, h => h
-  | _ :: ps, _ :: os, _, _, h => IOk.bindO hJ (ps := ps) (os := os) (h.put _ fun _ ho => opndT_ok hJ ho)
+  | _ :: ps, _ :: os, _, _, h => IOk.bindO hJ (ps := ps) (os := os) (h.put _ fun _ ho => opndT_ok defs_nil hJ ho)
 
 end
 
@@ -417,7 +652,7 @@ theorem valV_ok {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : De
     obtain ⟨p, h4, u, h5, h6⟩ := h
     obtain ⟨k1, k2⟩ := vec2_ok h5
     refine ⟨nofun, ?_⟩
-    rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hI h4, k1]
+    rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hD hI h4, k1]
     cases hf : isF64 (B.types.key s) <;> rw [hf] at h6
     · obtain ⟨h7, h8⟩ := bif_some h6
       cases h8
@@ -439,7 +674,7 @@ theorem valV_ok {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : De
       obtain ⟨k1, k2⟩ := vec2_ok h5
       obtain ⟨k3, k4⟩ := vec2_ok h6
       refine ⟨nofun, ?_⟩
-      rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hI h4, k1]
+      rw [act_lanes hx rfl, load_vec k1 k2, List.map_cons, List.map_nil, opndT_ok hD hI h4, k1]
       show Ir.Act.val (some (.bits ((V.F.pure _ [_, (B.types.key s).plain] _).at 0 16))) m = _
       rw [k3]
       rfl
@@ -458,7 +693,7 @@ theorem valV_ok {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : De
       obtain ⟨x, hx'⟩ := isF_ok (V := V) c2
       refine ⟨nofun, ?_⟩
       have hl : ∀ r, B.types.load (ty.getD 0) r = U (dOut r) := fun r => (load_read (i := .sat false .x) (isU64_eq c3) r).trans (read_ux r)
-      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hI h4]
+      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hD hI h4]
       show Ir.Act.val (some (U (dOut (V.F.pure _ [B.types.key (ty.getD 0), (B.types.key s).plain, (B.types.key j).plain] [_, (B.types.key j').val 0])))) m = _
       rw [isU64_eq c3, k1, isI64_eq c6, plain_int c7]
       show Ir.Act.val (some (U (dOut (V.F.pure _ _ [.bits ((V.F.pure _ _ [.bits ((V.F.pure _ _ [p.den V]).at 0 16)]).at 0 16), _])))) m = .val (some ((rawT p).den V)) m
@@ -474,7 +709,7 @@ theorem valV_ok {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : Defs} (hD : De
       obtain ⟨x, hx'⟩ := ranged_un (V := V) (w := .x) c2
       refine ⟨nofun, ?_⟩
       have hl : ∀ r, B.types.load (ty.getD 0) r = F64 (dOut r) := fun r => (load_read (i := .add) (isF64_eq c3) r).trans (bits_F64 r)
-      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hI h4]
+      rw [act_lanes hx rfl, hl, List.map_cons, List.map_cons, List.map_nil, opndT_ok hD hI h4]
       show Ir.Act.val (some (F64 (dOut (V.F.pure _ [B.types.key (ty.getD 0), (B.types.key s).plain, (B.types.key j).plain] [_, (B.types.key j').val 0])))) m = _
       rw [isF64_eq c3, k1, isI64_eq c6, plain_int c7]
       show Ir.Act.val (some (F64 (dOut (V.F.pure _ _ [.bits ((V.F.pure _ _ [.bits ((V.F.pure _ _ [p.den V]).at 0 16)]).at 0 16), _])))) m =
@@ -506,7 +741,7 @@ theorem valF_ok {fl : Bool} {B : Tables} {V : VE} {e : Names} {I : IEnv} {D : De
         cases fl with
         | false => rfl
         | true => exact infT_ok (hO rfl) t
-      rw [act_lanes hx hm, load_read ho, hi, fold_ok hD, h2, opndsT_ok hI ht]
+      rw [act_lanes hx hm, load_read ho, hi, fold_ok hD, h2, opndsT_ok hD hI ht]
       show Ir.Act.val (some (readK f.out (V.F.pure i.op f.keys (ts.map (T.den V))))) m =
         .val (some (readK f.out (V.F.pure f.op f.keys (List.take f.arity [_, _, _])))) m
       rw [h1]
@@ -549,7 +784,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
           simp only [List.map_cons, List.map_nil]
           rw [Ir.Code.act_total he]
           simp only [List.getD_cons_zero, List.getD_cons_succ]
-          rw [opndT_ok hI h2, opndT_ok hI h3]
+          rw [opndT_ok hD hI h2, opndT_ok hD hI h3]
           have hk := kOf_eq h1
           unfold wideK at hw
           split at hw
@@ -575,7 +810,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         simp only [List.map_cons, List.map_nil]
         rw [Ir.Code.act_total he]
         simp only [List.getD_cons_zero, List.getD_cons_succ]
-        rw [opndT_ok hI h2, bin_den hD]
+        rw [opndT_ok hD hI h2, bin_den hD]
         show Act.val (some (Ir.Total.run B.types (ty.getD 0) _ O.not.tot _ _)) m = _
         rw [O.run_eq, kOf_eq h1]
         rfl
@@ -587,7 +822,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         simp only [List.map_cons, List.map_nil]
         rw [Ir.Code.act_total he]
         simp only [List.getD_cons_zero, List.getD_cons_succ]
-        rw [opndT_ok hI h2, opndT_ok hI h3, bin_den hD, O.of_eq h0, O.run_eq, kOf_eq h1]
+        rw [opndT_ok hD hI h2, opndT_ok hD hI h3, bin_den hD, O.of_eq h0, O.run_eq, kOf_eq h1]
       · cases h
     · split at h
       · rename_i a _ _ k p h1 h2
@@ -596,7 +831,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         simp only [List.map_cons, List.map_nil]
         rw [Ir.Code.act_cast he]
         simp only [List.getD_cons_zero]
-        rw [opndT_ok hI h2, fold_ok hD]
+        rw [opndT_ok hD hI h2, fold_ok hD]
         exact congrArg (fun v => Act.val (some v) m) (cast_eq (kOf_eq h1) _).1
       · cases h
     · split at h
@@ -606,7 +841,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         simp only [List.map_cons, List.map_nil]
         rw [Ir.Code.act_cast he]
         simp only [List.getD_cons_zero]
-        rw [opndT_ok hI h2, fold_ok hD]
+        rw [opndT_ok hD hI h2, fold_ok hD]
         exact congrArg (fun v => Act.val (some v) m) (cast_eq (kOf_eq h1) _).2
       · cases h
     · split at h
@@ -618,7 +853,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         unfold keyAt
         rw [kOf_eq h1]
         simp only [List.getD_cons_zero, List.getD_cons_succ]
-        rw [opndT_ok hI h2, opndT_ok hI h3]
+        rw [opndT_ok hD hI h2, opndT_ok hD hI h3]
         obtain ⟨z, hz⟩ := safe_ok (V := V) hs
         show _ = Act.val (some (match Ir.Arith.run k.key.it .div (p.den V).toInt (q.den V).toInt with | .ok z => k.key.val z | .trap _ => .int 0)) m
         rw [hz]
@@ -629,7 +864,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         cases h
         refine ⟨nofun, ?_⟩
         simp only [List.map_cons, List.map_nil]
-        rw [opndT_ok hI h1, opndT_ok hI h2, opndT_ok hI h3, fold_ok hD]
+        rw [opndT_ok hD hI h1, opndT_ok hD hI h2, opndT_ok hD hI h3, fold_ok hD]
         exact ite_eq_right (Ir.Code.not_param he)
       · cases h
     · split at h
@@ -637,7 +872,7 @@ theorem valT_ok {fl : Bool} {F : Ir.Fixed} {B : Tables} {V : VE} {e : Names} {I 
         cases h
         refine ⟨nofun, ?_⟩
         simp only [List.map_cons, List.map_nil]
-        rw [opndT_ok hI h1, fold_ok hD]
+        rw [opndT_ok hD hI h1, fold_ok hD]
         refine act_get0 ?_
         cases y with
         | none => rfl

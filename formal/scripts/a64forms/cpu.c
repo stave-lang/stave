@@ -136,6 +136,79 @@ static void indexed(uint32_t w, int load, int ext) {
     printf("\n");
 }
 
+static void fold(uint32_t w) {
+    struct ctx a, b;
+    int rd = w & 31, rn = w >> 5 & 31;
+    fill(&a);
+    if (rnd() & 1) { a.v[rn][0] = value(); a.v[rn][1] = value(); }
+    b = a;
+    exec(&b, w);
+    for (int i = 0; i < 32; i++) if (i != rd && memcmp(a.v[i], b.v[i], 16)) { printf("BAD other vector register %08x\n", w); exit(1); }
+    if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv) { printf("BAD register changed %08x\n", w); exit(1); }
+    printf("v %08x %016lx%016lx %016lx%016lx\n", w, a.v[rn][1], a.v[rn][0], b.v[rd][1], b.v[rd][0]);
+}
+
+static void lanes(uint32_t w) {
+    struct ctx a, b;
+    int rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31;
+    fill(&a);
+    uint32_t *n = (uint32_t *)a.v[rn], *m = (uint32_t *)a.v[rm];
+    for (int i = 0; i < 4; i++) {
+        n[i] = (uint32_t)value();
+        if (rm != rn) m[i] = rnd() & 1 ? n[i] : (uint32_t)value();
+    }
+    b = a;
+    exec(&b, w);
+    for (int i = 0; i < 32; i++) if (i != rd && memcmp(a.v[i], b.v[i], 16)) { printf("BAD other vector register %08x\n", w); exit(1); }
+    if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv) { printf("BAD register changed %08x\n", w); exit(1); }
+    printf("l %08x %016lx%016lx %016lx%016lx %016lx%016lx\n", w, a.v[rn][1], a.v[rn][0], a.v[rm][1], a.v[rm][0], b.v[rd][1], b.v[rd][0]);
+}
+
+static uint64_t number(void) {
+    static const uint64_t edge[] = {0, 1, 0xfffffffffffff, 0x10000000000000, 0x3fefffffffffffff, 0x3ff0000000000000, 0x3ff0000000000001, 0x4330000000000000,
+        0x7fefffffffffffff, 0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000000, 0x7fffffffffffffff};
+    uint64_t r = rnd();
+    if (r % 4 == 0) return rnd();
+    if (r % 4 == 1) return (uint64_t)(1023 - 8 + rnd() % 16) << 52 | rnd() % 4 << 50 | r >> 63 << 63;
+    return edge[rnd() % (sizeof edge / sizeof *edge)] | r >> 63 << 63;
+}
+
+static void masks(uint32_t w) {
+    struct ctx a, b;
+    int rd = w & 31, rn = w >> 5 & 31, rm = w >> 16 & 31;
+    fill(&a);
+    a.v[rn][0] = number();
+    if (rm != rn) a.v[rm][0] = rnd() % 4 ? number() : a.v[rn][0] ^ (rnd() & 1) << 63;
+    b = a;
+    exec(&b, w);
+    for (int i = 0; i < 32; i++) if (i != rd && memcmp(a.v[i], b.v[i], 16)) { printf("BAD other vector register %08x\n", w); exit(1); }
+    if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv) { printf("BAD register changed %08x\n", w); exit(1); }
+    printf("l %08x %016lx%016lx %016lx%016lx %016lx%016lx\n", w, a.v[rn][1], a.v[rn][0], a.v[rm][1], a.v[rm][0], b.v[rd][1], b.v[rd][0]);
+}
+
+static void from_x(uint32_t w) {
+    struct ctx a, b;
+    int rd = w & 31, rn = w >> 5 & 31;
+    fill(&a);
+    b = a;
+    exec(&b, w);
+    for (int i = 0; i < 32; i++) if (i != rd && memcmp(a.v[i], b.v[i], 16)) { printf("BAD other vector register %08x\n", w); exit(1); }
+    if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv) { printf("BAD register changed %08x\n", w); exit(1); }
+    printf("d %08x %016lx %016lx%016lx\n", w, a.x[rn], b.v[rd][1], b.v[rd][0]);
+}
+
+static void wide(uint32_t w) {
+    struct ctx a, b;
+    int rd = w & 31, rn = w >> 5 & 31;
+    fill(&a);
+    a.x[rn] = (uint64_t)(mem + SIZE / 4 + rnd() % 64);
+    b = a;
+    exec(&b, w);
+    for (int i = 0; i < 32; i++) if (i != rd && memcmp(a.v[i], b.v[i], 16)) { printf("BAD other vector register %08x\n", w); exit(1); }
+    if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv || memcmp(mem, old, SIZE)) { printf("BAD register or memory changed %08x\n", w); exit(1); }
+    printf("q %08x %016lx %016lx%016lx\n", w, a.x[rn], b.v[rd][1], b.v[rd][0]);
+}
+
 int main(int argc, char **argv) {
     seed = argc > 1 ? strtoull(argv[1], 0, 0) | 1 : 88172645463325252ULL;
     int each = argc > 2 ? atoi(argv[2]) : 8;
@@ -190,5 +263,14 @@ int main(int argc, char **argv) {
         if (memcmp(a.x, b.x, sizeof a.x) || a.nzcv != b.nzcv) { printf("BAD register changed %08x\n", w); return 1; }
         printf("m %08x %016lx%016lx\n", w, b.v[rd][1], b.v[rd][0]);
     }
+    static const uint32_t folds[] = {0x6ee0f800, 0x5ef1b800, 0x6e205800};
+    for (int f = 0; f < 3; f++) for (int k = 0; k < 40 * each; k++) fold(folds[f] | rnd() % 32 << 5 | rnd() % 32);
+    static const uint32_t pairs[] = {0x6ea08c00, 0x6ea0a400};
+    for (int f = 0; f < 2; f++) for (int k = 0; k < 100 * each; k++) lanes(pairs[f] | rnd() % 32 << 16 | rnd() % 32 << 5 | rnd() % 32);
+    static const uint32_t orders[] = {0x7e60e400, 0x7ee0e400};
+    for (int f = 0; f < 2; f++) for (int k = 0; k < 200 * each; k++) masks(orders[f] | rnd() % 32 << 16 | rnd() % 32 << 5 | rnd() % 32);
+    for (int k = 0; k < 40 * each; k++) from_x(0x4e040c00u | rnd() % 18 << 5 | rnd() % 32);
+    for (int s = 32; s < 64; s++) for (int k = 0; k < 8 * each; k++) from_x(0x1e430000u | s << 10 | rnd() % 18 << 5 | rnd() % 32);
+    for (int k = 0; k < 40 * each; k++) wide(0x3dc00000u | (rnd() % 4 ? rnd() % 64 : rnd() % 4096) << 10 | rnd() % 18 << 5 | rnd() % 32);
     return 0;
 }

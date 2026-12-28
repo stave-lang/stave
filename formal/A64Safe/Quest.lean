@@ -1,4 +1,4 @@
-import A64Run
+import A64Safe.Lin
 
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
@@ -8,17 +8,22 @@ namespace A64Safe
 open A64 A64Run
 
 inductive Why where
-  | wild | raw | callee | div0 | minus | shift | cross | wrap | near
+  | wild | raw | callee | div0 | minus | shift | cross | wrap | near | args
   deriving DecidableEq, Repr
 
 def Why.num : Why → Nat
-  | .wild => 0 | .raw => 1 | .callee => 2 | .div0 => 3 | .minus => 4 | .shift => 5 | .cross => 6 | .wrap => 7 | .near => 8
+  | .wild => 0 | .raw => 1 | .callee => 2 | .div0 => 3 | .minus => 4 | .shift => 5 | .cross => 6 | .wrap => 7 | .near => 8 | .args => 9
 
 def code (y : Why) (pc : Nat) : Nat := 16 * pc + y.num
 
 def numOf (c : Nat) : Nat := c % 16
 
 def pcOf (c : Nat) : Nat := c / 16
+
+structure Ask where
+  rs : List (Nat × Nat) := []
+  fs : List Fact := []
+  deriving DecidableEq, Repr
 
 inductive Note where
   | div (w : Width) (b : E)
@@ -27,7 +32,17 @@ inductive Note where
   | cross (o : E) (lo hi : Nat)
   | near (o : E) (lo hi : Nat)
   | wrap (o : Bin) (w : Width) (a b : E)
+  | args (as : List (Width × E)) (rs : Ask)
   deriving DecidableEq, Repr
+
+def inside : List Val → List (Nat × Nat) → Bool
+  | v :: vs, r :: rs => (decide (r.1 ≤ v.at64.toNat) && decide (v.at64.toNat ≤ r.2)) && inside vs rs
+  | _, _ => true
+
+def held (as : List Val) (fs : List Fact) : Bool :=
+  fs.all fun f => let v := nat f.w (f.l.val fun i => (envOf as i).at64); decide (f.lo ≤ v) && decide (v ≤ f.hi)
+
+def meets (as : List Val) (p : Ask) : Bool := inside as p.rs && held as p.fs
 
 def Note.why : Note → Why
   | .div _ _ => .div0
@@ -36,6 +51,7 @@ def Note.why : Note → Why
   | .cross _ _ _ => .cross
   | .near _ _ _ => .near
   | .wrap _ _ _ _ => .wrap
+  | .args _ _ => .args
 
 def Note.ok (ρ : Env) : Note → Bool
   | .div w b => (b.ev ρ w).toNat != 0
@@ -44,6 +60,7 @@ def Note.ok (ρ : Env) : Note → Bool
   | .cross o lo hi => decide (lo ≤ (o.ev ρ .x).toNat) && decide ((o.ev ρ .x).toNat < hi)
   | .near o lo hi => decide (lo ≤ (o.ev ρ .x).toNat) && decide ((o.ev ρ .x).toNat < hi)
   | .wrap _ _ _ _ => true
+  | .args as rs => meets (argVals ρ as) rs
 
 inductive Q where
   | ret (e : E)
@@ -93,6 +110,7 @@ def sites (st : St) : Instr → List (Nat × List (Width × E))
   | .sdiv w _ rn rm => match rdE st rn w, rdE st rm w with
     | some a, some b => [(1, [(w, b)]), (2, [(w, a), (w, b)])]
     | _, _ => []
+  | .shiftReg .ror _ _ _ _ => []
   | .shiftReg _ w _ _ rm => (lowE st rm w true).toList.map fun b => (3, [(w, b)])
   | .bitfield .ubfm w _ rn _ immr imms =>
     if imms.toNat + 1 = immr.toNat then arith .mul w (rdE st rn w) (some (.lit (2 ^ (w.bits - immr.toNat)))) else []
@@ -114,7 +132,9 @@ def sites (st : St) : Instr → List (Nat × List (Width × E))
 def told (pc : Nat) (l : List (Nat × List (Width × E))) (p : Prog) : Prog :=
   say 0 [(.x, .lit pc)] (l.foldr (fun s p => say s.1 s.2 p) p)
 
-def look (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat → St → Res
+abbrev Marks := St → BitVec 32 → List (Nat × List (Width × E))
+
+def look (more : Marks) (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat → St → Res
   | 0, _, _, _ => .error .fuel
   | f + 1, first, pc, st =>
     match (if first then none else findHead u.heads 0 pc) with
@@ -122,87 +142,83 @@ def look (u : Fn) (arrive : Nat → Nat → St → Res) : Nat → Bool → Nat �
     | none =>
       match u.code[pc]? with
       | none => .error (.outside pc)
-      | some (.call g) => (callI u pc st g (look u arrive f false (pc + 1))).map (told pc [])
-      | some (.page rd _) => (look u arrive f false (pc + 1) { st with regs := putR st.regs rd.toNat (.page pc) }).map (told pc [])
-      | some (.loadD rt rn k) => (dataI u pc st rt rn k (look u arrive f false (pc + 1))).map (told pc [])
+      | some (.call g) => (callI u pc st g (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.page rd k) => (look more u arrive f false (pc + 1) { st with regs := putR st.regs rd.toNat (pageRV u pc k) }).map (told pc [])
+      | some (.loadD rt rn k) => (dataI u pc st rt rn k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.loadQ rt rn k) => (dataQ u pc st rt rn k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.tail g) => (tailI u pc st g).map (told pc [])
+      | some (.addLo rd rn k) => (addLoI u pc st rd rn k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.adrAt rd k) => (adrAtI u pc st rd k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.memLo op rt rn k) => (memLoI u pc st op rt rn k (look more u arrive f false (pc + 1))).map (told pc [])
+      | some (.litAt op rt k) => (litAtI u pc st op rt k (look more u arrive f false (pc + 1))).map (told pc [])
       | some (.word w) =>
         match decode w with
         | none =>
           (match decodeDM w with
-          | some d => dmI u.zone pc w st (look u arrive f false (pc + 1)) d
+          | some d =>
+            match roDM u pc st d (look more u arrive f false (pc + 1)) with
+            | some r => r
+            | none => dmI u.zone pc w st (look more u arrive f false (pc + 1)) d
           | none =>
             match decodeV w with
-            | none => floatI pc w st (look u arrive f false (pc + 1))
-            | some v => vecI u.zone pc w st (look u arrive f false (pc + 1)) v).map (told pc [])
-        | some i => (instrI u pc st i (look u arrive f false)).map (told pc (sites st i))
+            | none => floatI pc w st (look more u arrive f false (pc + 1))
+            | some (.fix rd rn k) => fixI pc w st (look more u arrive f false (pc + 1)) rd rn k
+            | some (.mask gt rd rn rm) => maskI pc w st (look more u arrive f false (pc + 1)) gt rd rn rm
+            | some v => vecI u.zone pc w st (look more u arrive f false (pc + 1)) v).map (told pc (more st w))
+        | some i => (instrIRo u pc st i (look more u arrive f false)).map (told pc (more st w ++ sites st i))
 
-def Fn.told (u : Fn) (h : Nat) : Res :=
+def Fn.told (u : Fn) (h : Nat) (more : Marks := fun _ _ => []) : Res :=
   match u.heads[h]? with
-  | some t => look u (jumpTo u.heads) (u.code.length + 1) true t.pc t.st
+  | some t => look more u (jumpToRo u.heads) (u.code.length + 1) true t.pc t.st
   | none => .error .fuel
 
-def startOf : E → Option Nat
-  | .lit _ => none
-  | .bin .add (.lit b) _ => some b
-  | _ => some 0
+def widthBytes : Width → Nat
+  | .w => 4
+  | .x => 8
 
-def starts : Prog → List Nat
-  | .bind _ _ k => starts k
-  | .ite _ t f => starts t ++ starts f
-  | .callT _ _ _ k => starts k
-  | .callP _ _ _ k => starts k
-  | .load _ o k => (startOf o).toList ++ starts k
-  | .store _ _ o _ k => (startOf o).toList ++ starts k
-  | _ => []
+structure Asm where
+  cross : List (Nat × Rng) := []
+  near : List (Nat × Rng) := []
+  needs : List (Nat × Ask) := []
+  deriving DecidableEq, Repr
 
-def fixedAt : E → Option Nat
-  | .lit b => some b
-  | _ => none
+def fence (a : Asm) (pc n : Nat) (o : E) (k : Q) : Q := match o with
+  | .lit _ => k
+  | _ =>
+    let k := match a.near.lookup pc with
+      | some r => .note pc (.near o r.1 (r.2 + 1 - n)) k
+      | none => k
+    match a.cross.lookup pc with
+    | some r => .note pc (.cross o r.1 (r.2 + 1 - n)) k
+    | none => k
 
-def fixed : Prog → List Nat
-  | .bind _ _ k => fixed k
-  | .ite _ t f => fixed t ++ fixed f
-  | .callT _ _ _ k => fixed k
-  | .callP _ _ _ k => fixed k
-  | .load _ o k => (fixedAt o).toList ++ fixed k
-  | .store _ _ o _ k => (fixedAt o).toList ++ fixed k
-  | _ => []
-
-def least (b size : Nat) (l : List Nat) : Nat := l.foldr (fun x a => if b < x ∧ x < a then x else a) size
-
-def fence (l fs : List Nat) (size pc : Nat) (o : E) (k : Q) : Q :=
-  match startOf o with
+def want (a : Asm) (pc g : Nat) (as : List (Width × E)) (k : Q) : Q := match a.needs.lookup g with
+  | some rs => .note pc (.args as rs) k
   | none => k
-  | some b =>
-    let hi := least b size l
-    let k := if hi = size ∧ l.all (b ≤ ·) then k else .note pc (.cross o b hi) k
-    if fs.any (fun x => x < b ∨ (b < x ∧ x < hi)) then .note pc (.near o b (least b size (l ++ fs))) k else k
 
-def read (l fs : List Nat) (size : Nat) : Nat → Prog → Q
+def read (asm : Asm) (size : Nat) : Nat → Prog → Q
   | _, .ret e => .ret e
-  | p, .bind w r k => .bind w r (read l fs size p k)
-  | p, .ite c t f => .ite c (read l fs size p t) (read l fs size p f)
+  | p, .bind w r k => .bind w r (read asm size p k)
+  | p, .ite c t f => .ite c (read asm size p t) (read asm size p f)
   | _, .jump h as => .jump h as
-  | p, .callT w g as k => .callT w g as (read l fs size p k)
-  | p, .load w o k => fence l fs size p o (.load p w size o (read l fs size p k))
-  | p, .store w z o v k => fence l fs size p o (.store p w z o v (read l fs size p k))
+  | p, .callT w g as k => want asm p g as (.callT w g as (read asm size p k))
+  | p, .load w o k => fence asm p (widthBytes w) o (.load p w size o (read asm size p k))
+  | p, .store w z o v k => fence asm p (widthBytes w) o (.store p w z o v (read asm size p k))
   | p, .callP w g as k =>
-    if g < mark then .callP p w g as (read l fs size p k)
+    if g < mark then want asm p g as (.callP p w g as (read asm size p k))
     else match g - mark, as with
-      | 0, [(_, .lit q)] => read l fs size q k
-      | 1, [(w, b)] => .note p (.div w b) (read l fs size p k)
-      | 2, [(w, a), (_, b)] => .note p (.sdiv w a b) (read l fs size p k)
-      | 3, [(w, b)] => .note p (.shift w b) (read l fs size p k)
-      | 4, [(w, a), (_, b)] => .note p (.wrap .add w a b) (read l fs size p k)
-      | 5, [(w, a), (_, b)] => .note p (.wrap .sub w a b) (read l fs size p k)
-      | 6, [(w, a), (_, b)] => .note p (.wrap .mul w a b) (read l fs size p k)
-      | _, _ => .callP p w g as (read l fs size p k)
+      | 0, [(_, .lit q)] => read asm size q k
+      | 1, [(w, b)] => .note p (.div w b) (read asm size p k)
+      | 2, [(w, a), (_, b)] => .note p (.sdiv w a b) (read asm size p k)
+      | 3, [(w, b)] => .note p (.shift w b) (read asm size p k)
+      | 4, [(w, a), (_, b)] => .note p (.wrap .add w a b) (read asm size p k)
+      | 5, [(w, a), (_, b)] => .note p (.wrap .sub w a b) (read asm size p k)
+      | 6, [(w, a), (_, b)] => .note p (.wrap .mul w a b) (read asm size p k)
+      | _, _ => .callP p w g as (read asm size p k)
 
-def quests (u : Fn) (ps : List Prog) : List Q :=
-  let l := ps.flatMap starts
-  let fs := ps.flatMap fixed
+def quests (u : Fn) (_ : List Prog) (a : Asm := {}) : List Q :=
   (List.range u.heads.length).map fun h => match Fn.told u h with
-    | .ok p => read l fs u.size 0 p
+    | .ok p => read a u.size 0 p
     | .error _ => .ret (.lit 0)
 
 def same (u : Fn) (ps : List Prog) : Bool := decide ((quests u ps).map Q.strip = ps)
@@ -211,10 +227,6 @@ inductive Stop where
   | fuel
   | at (y : Why) (pc : Nat)
   deriving DecidableEq, Repr
-
-def widthBytes : Width → Nat
-  | .w => 4
-  | .x => 8
 
 def missed (size : Nat) (w : Width) (o : BitVec 64) : Why :=
   if o.toNat + widthBytes w ≤ size then .raw else .wild
@@ -330,10 +342,10 @@ theorem body_strip {qs : List Q} {ps : List Prog} (h : qs.map Q.strip = ps) (i :
   simp only [body, A64Run.body, List.getD_eq_getElem?_getD, List.getElem?_map]
   cases qs[i]? <;> rfl
 
-variable {u : Fn} {ps : List Prog} {C : Calls} {sk : Nat → Bool}
+variable {a : Asm} {u : Fn} {ps : List Prog} {C : Calls} {sk : Nat → Bool}
 
-theorem iter_ok (hs : (quests u ps).map Q.strip = ps) (k : Nat) : ∀ h as m r,
-    iterQ (rw := u.sig.ret) sk (quests u ps) C k h as m = .ok r → iter u ps C k h as m = some r := by
+theorem iter_ok (hs : (quests u ps a).map Q.strip = ps) (k : Nat) : ∀ h as m r,
+    iterQ (rw := u.sig.ret) sk (quests u ps a) C k h as m = .ok r → iter u ps C k h as m = some r := by
   induction k with
   | zero => intro h as m r e; cases e
   | succ k ih =>
@@ -342,8 +354,8 @@ theorem iter_ok (hs : (quests u ps).map Q.strip = ps) (k : Nat) : ∀ h as m r,
     rw [body_strip hs] at this
     exact this
 
-theorem iter_none (hs : (quests u ps).map Q.strip = ps) (k : Nat) : ∀ h as m y,
-    iterQ (rw := u.sig.ret) hidden (quests u ps) C k h as m = .error y → iter u ps C k h as m = none := by
+theorem iter_none (hs : (quests u ps a).map Q.strip = ps) (k : Nat) : ∀ h as m y,
+    iterQ (rw := u.sig.ret) hidden (quests u ps a) C k h as m = .error y → iter u ps C k h as m = none := by
   induction k with
   | zero => intro h as m r e; rfl
   | succ k ih =>
@@ -403,9 +415,9 @@ theorem iter_add {rw : Width} {qs : List Q} (j k : Nat) {h : Nat} {as : List Val
   | zero => exact e
   | succ j ih => exact iter_more _ _ _ _ _ ih hx
 
-theorem stops {F : Blocks u.sig.ret} (hs : (quests u ps).map Q.strip = ps) (hl : Least u ps C F) (hn : 0 < u.heads.length)
+theorem stops {F : Blocks u.sig.ret} (hs : (quests u ps a).map Q.strip = ps) (hl : Least u ps C F) (hn : 0 < u.heads.length)
     {k : Nat} {as : List Val} {y : Why} {pc : Nat} (hw : as.map Val.wd = paramsAt u 0)
-    (e : iterQ (rw := u.sig.ret) hidden (quests u ps) C k 0 as noMem = .error (.at y pc)) : F 0 as noMem = none := by
+    (e : iterQ (rw := u.sig.ret) hidden (quests u ps a) C k 0 as noMem = .error (.at y pc)) : F 0 as noMem = none := by
   cases hf : F 0 as noMem with
   | none => rfl
   | some r =>

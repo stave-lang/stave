@@ -63,6 +63,104 @@ theorem NearE.set {m n : Nat} {ρ σ : Env} (h : NearE m ρ σ) {b : Bool} {x y 
   · rw [set_ne hi, set_ne hi, show Nat.beq i n = false from beq_ne hi, Bool.and_false, Bool.or_false]
     exact h i
 
+def LowF (on : Bool) (f : Nat → Nat) (σ : Env) : Prop := on = true → ∀ i, Low (f i) (σ i).at64.toNat
+
+theorem LowF.put {on : Bool} {f : Nat → Nat} {σ : Env} (h : LowF on f σ) {n k : Nat} {x : A64Run.Val} (hx : Low k x.at64.toNat) :
+    LowF on (zPut on f n k) (σ.set n x) := by
+  intro ho i
+  subst ho
+  show Low (bif Nat.beq i n then k else f i) _
+  by_cases hi : i = n
+  · subst hi
+    rw [set_eq, show Nat.beq i i = true from Nat.beq_refl i]
+    exact hx
+  · rw [set_ne hi, show Nat.beq i n = false from beq_ne hi]
+    exact h rfl i
+
+theorem zAt_ok {as : List A64Run.Val} {zs : List Nat} (h : ZsOk as zs) (i : Nat) : Low (zAt zs i) (envOf as i).at64.toNat := by
+  unfold zAt
+  by_cases hi : i < as.length
+  · exact (h i hi).of_le (least_le _ _).1
+  · have h1 : envOf as i = .x 0#64 := by
+      unfold envOf
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (Nat.le_of_not_lt hi)]
+      rfl
+    rw [h1]
+    exact ⟨(least_le _ _).2, Nat.zero_mod _⟩
+
+def NearM (wd : Bool) (m m' : A64Run.Mem) : Prop :=
+  match wd with
+  | true => ∀ a : BitVec 64, a.toNat % 8 = 0 → NearO .dbl .x (A64Run.ld64 m a) (A64Run.ld64 m' a)
+  | false => m = m'
+
+theorem NearM.refl (wd : Bool) (m : A64Run.Mem) : NearM wd m m := by
+  cases wd with
+  | false => rfl
+  | true =>
+    intro a _
+    cases A64Run.ld64 m a with
+    | none => trivial
+    | some v => exact Near64.refl v
+
+theorem ld64_congr {m m' : A64Run.Mem} {a : BitVec 64} (h : ∀ i, i < 8 → m' (a + BitVec.ofNat 64 i) = m (a + BitVec.ofNat 64 i)) :
+    A64Run.ld64 m' a = A64Run.ld64 m a := by
+  have h0 : A64Run.ld32 m' a = A64Run.ld32 m a := ld32_congr fun i hi => h i (by omega)
+  have h1 : A64Run.ld32 m' (a + 4#64) = A64Run.ld32 m (a + 4#64) := ld32_congr fun i hi => by
+    have := h (4 + i) (by omega)
+    rwa [← A64Run.add_off a 4 i] at this
+  unfold A64Run.ld32 at h0 h1
+  unfold A64Run.ld64 A64.State.readU64
+  rw [h0, h1]
+
+theorem ld64_put {m : A64Run.Mem} {o v a : BitVec 64} (ho : o.toNat % 8 = 0) (ha : a.toNat % 8 = 0) :
+    A64Run.ld64 (A64Run.wr m o 8 v) a = if a = o then some v else A64Run.ld64 m a := by
+  split
+  · rename_i e
+    subst e
+    refine A64Run.read64 _ _ _ fun i hi => ?_
+    show A64Run.wr m a 8 v _ = _
+    unfold A64Run.wr
+    rw [A64Run.sub_self_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), ite_eq_left hi]
+  · rename_i e
+    have e : a.toNat ≠ o.toNat := fun h => e (BitVec.eq_of_toNat_eq h)
+    refine ld64_congr fun i hi => ?_
+    unfold A64Run.wr
+    rw [ite_eq_right]
+    have := a.isLt
+    have := o.isLt
+    rw [BitVec.toNat_sub, BitVec.toNat_add, BitVec.toNat_ofNat]
+    omega
+
+theorem stW_x (s : Nat) (m : A64Run.Mem) (o v : BitVec 64) : A64Run.stW s m o .x v = if o.toNat + 8 ≤ s then some (A64Run.wr m o 8 v) else none := by
+  cases h : A64Run.stW s m o .x v with
+  | some m' =>
+    obtain ⟨h1, rfl⟩ := A64Run.st_wr .x s m m' o v h
+    exact (ite_eq_left h1).symm
+  | none =>
+    split
+    · rename_i h1
+      rw [show A64Run.stW s m o .x v = some _ from ite_eq_left h1] at h
+      cases h
+    · rfl
+
+theorem st_near {s : Nat} {m m' : A64Run.Mem} {o v v' : BitVec 64} (ho : o.toNat % 8 = 0) (hm : NearM true m m') (hv : Near64 v v') :
+    (A64Run.stW s m o .x v = none ∧ A64Run.stW s m' o .x v' = none) ∨
+      ∃ a b, A64Run.stW s m o .x v = some a ∧ A64Run.stW s m' o .x v' = some b ∧ NearM true a b := by
+  rw [stW_x, stW_x]
+  split
+  · refine .inr ⟨_, _, rfl, rfl, fun a ha => ?_⟩
+    rw [ld64_put ho ha, ld64_put ho ha]
+    split
+    · exact hv
+    · exact hm a ha
+  · exact .inl ⟨rfl, rfl⟩
+
+theorem farE_ok {f : Nat → Nat} {w : Width} {o : E} (h : farE f w o = true) {σ : Env} (hf : ∀ i, Low (f i) (σ i).at64.toNat) :
+    w = .x ∧ (o.ev σ .x).toNat % 8 = 0 := by
+  cases w with
+  | w => cases h
+  | x => exact ⟨rfl, ((zG_ok hf o .x).of_le (Nat.le_of_ble_eq_true h)).2⟩
+
 section
 variable {m : Nat} {ρ σ : Env} (h : NearE m ρ σ)
 include h
@@ -92,6 +190,7 @@ theorem closed_ok (e : E) : closed m e = true → ∀ w, e.ev ρ w = e.ev σ w :
     unfold closed at hc
     rw [Bool.and_eq_true] at hc
     cases s <;> simp only [E.ev, iha hc.1, ihb hc.2]
+  | bit op a ih => intro hc w; simp only [E.ev, ih hc]
 
 theorem closedC_ok (c : Cnd) : closedC m c = true → c.ev ρ = c.ev σ := by
   induction c with
@@ -315,18 +414,20 @@ theorem nearV_r {b : Bool} {q : Cls} {w : Width} {r s : BitVec w.bits} (h : Near
       · exact A64Run.Val.w.inj h
       · exact h
 
-theorem marksOk_at {cs : List Callee} {ls : List (List Bool)} {hs : List Nat} {all : List (List Width)} {rw : Width} {rc : Cls} : ∀ {ms : List Nat} {wss : List (List Width)} {ps : List Prog},
-    marksOk cs ls hs all rw rc ms wss ps = true → ∀ (h m : Nat), ms[h]? = some m →
-      ∃ (ws : List Width) (p : Prog), wss[h]? = some ws ∧ ps[h]? = some p ∧ mark cs ls hs all rw rc p m ws.length = true
-  | [], _, _, _, _, _, hm => by cases hm
-  | m :: ms, ws :: wss, p :: ps, hc, h, q, hm => by
+theorem marksOk_at {cs : List Callee} {ls : List (List Bool)} {hs : List Nat} {all : List (List Width)} {rw : Width} {rc : Cls} {wd : Area8} : ∀ {ms : List Nat} {wss : List (List Width)} {ps : List Prog} {j : Nat},
+    marksOk cs ls hs all rw rc wd j ms wss ps = true → ∀ (h m : Nat), ms[h]? = some m →
+      ∃ (ws : List Width) (p : Prog), wss[h]? = some ws ∧ ps[h]? = some p ∧ mark cs ls hs all rw rc wd p m (zAt (wd.zs.getD (j + h) [])) ws.length = true
+  | [], _, _, _, _, _, _, hm => by cases hm
+  | m :: ms, ws :: wss, p :: ps, j, hc, h, q, hm => by
     unfold marksOk at hc
     rw [Bool.and_eq_true] at hc
     cases h with
     | zero => cases hm; exact ⟨ws, p, rfl, rfl, hc.1⟩
-    | succ h => exact marksOk_at hc.2 h q hm
-  | _ :: _, [], _, hc, _, _, _ => by cases hc
-  | _ :: _, _ :: _, [], hc, _, _, _ => by cases hc
+    | succ h =>
+      rw [show j + (h + 1) = j + 1 + h by omega]
+      exact marksOk_at hc.2 h q hm
+  | _ :: _, [], _, _, hc, _, _, _ => by cases hc
+  | _ :: _, _ :: _, [], _, hc, _, _, _ => by cases hc
 
 section
 variable {W : World} {B : Ir.Types} {u : A64Run.Fn} {ls : List (List Bool)} {C C' : Calls} (hT : Twin W B u ls C C')
@@ -386,45 +487,50 @@ theorem call_near {m : Nat} {ρ σ : Env} (h : NearE m ρ σ) {tot : Bool} {w : 
     cases ht : c.total <;> rw [ht] at h4 <;> exact h4
   · cases hc
 
-theorem run_near {hs : List Nat} {wss : List (List Width)} {rw : Width} {rc : Cls} {F F' : Blocks rw}
-    (hF : ∀ h q ws as bs mm, hs[h]? = some q → wss[h]? = some ws → as.map A64Run.Val.wd = ws → as.length = bs.length → NearE q (envOf as) (envOf bs) → NearO rc rw (F h as mm) (F' h bs mm)) (p : Prog) :
-    ∀ (m n : Nat) (ρ σ : Env) (mm : A64Run.Mem), mark u.callees ls hs wss rw rc p m n = true → NearE m ρ σ → NearO rc rw (p.run C F n ρ mm) (p.run C' F' n σ mm) := by
+theorem run_near {hs : List Nat} {wss : List (List Width)} {rw : Width} {rc : Cls} {wd : Area8} {F F' : Blocks rw}
+    (hF : ∀ h q ws as bs mm mm', hs[h]? = some q → wss[h]? = some ws → as.map A64Run.Val.wd = ws → as.length = bs.length → NearE q (envOf as) (envOf bs) →
+      LowF wd.on (zAt (wd.zs.getD h [])) (envOf bs) → NearM wd.on mm mm' → NearO rc rw (F h as mm) (F' h bs mm')) (p : Prog) :
+    ∀ (m : Nat) (f : Nat → Nat) (n : Nat) (ρ σ : Env) (mm mm' : A64Run.Mem), mark u.callees ls hs wss rw rc wd p m f n = true → NearE m ρ σ → LowF wd.on f σ →
+      NearM wd.on mm mm' → NearO rc rw (p.run C F n ρ mm) (p.run C' F' n σ mm') := by
   induction p with
   | ret e =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h _ _
     unfold mark at hc
     split at hc
     · rename_i b hb
       exact nearV_r (markE_ok h hb) hc
     · cases hc
   | bind w r k ih =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     split at hc
     · rename_i b hb
-      exact ih _ _ _ _ _ hc (h.set (markR_ok h hb) (.inr trivial))
+      exact ih _ _ _ _ _ _ _ hc (h.set (markR_ok h hb) (.inr trivial)) (fun ho => (hz.put (by rw [at64_mk]; exact zGR_ok (hz ho) r w)) ho) hm
     · cases hc
   | ite c a b iha ihb =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     simp only [Bool.and_eq_true] at hc
     simp only [Prog.run, closedC_ok h c hc.1]
     cases c.ev σ
-    · exact ihb _ _ _ _ _ hc.2.2 h
-    · exact iha _ _ _ _ _ hc.2.1 h
+    · exact ihb _ _ _ _ _ _ _ hc.2.2 h hz hm
+    · exact iha _ _ _ _ _ _ _ hc.2.1 h hz hm
   | jump j as =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     split at hc
     · rename_i q ws hq hw
-      rw [Bool.and_eq_true] at hc
+      simp only [Bool.and_eq_true] at hc
       simp only [Prog.run, A64Run.onTop_eq]
-      refine hF j q ws _ _ mm hq hw (widthsE_ok hc.1) (by unfold argVals; rw [List.length_map, List.length_map]) fun i => ?_
-      have := argsMark_ok h hc.2 i
-      rwa [Nat.zero_add] at this
+      refine hF j q ws _ _ mm mm' hq hw (widthsE_ok hc.1) (by unfold argVals; rw [List.length_map, List.length_map]) (fun i => ?_) (fun ho i => ?_) hm
+      · have := argsMark_ok h hc.2.1 i
+        rwa [Nat.zero_add] at this
+      · have h1 := hc.2.2
+        rw [ho] at h1
+        exact zAt_ok (zsOk_ok (hz ho) h1) i
     · cases hc
   | callT w g as k ih =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     simp only [Prog.run, A64Run.onTop_eq]
     cases hg : Nat.ble fbase g <;> rw [hg] at hc
@@ -432,12 +538,12 @@ theorem run_near {hs : List Nat} {wss : List (List Width)} {rw : Width} {rc : Cl
       split at hc
       · rename_i b hb
         obtain ⟨q, rfl, h2⟩ := call_near hT h hb
-        exact ih _ _ _ _ _ hc (h.set (nearR_v h2) (.inr trivial))
+        exact ih _ _ _ _ _ _ _ hc (h.set (nearR_v h2) (.inr trivial)) (hz.put (low0 _)) hm
       · cases hc
     · rw [Bool.cond_true, Bool.and_eq_true] at hc
-      exact ih _ _ _ _ _ hc.2 (h.set (fop_near hT h hg hc.1) (.inr trivial))
+      exact ih _ _ _ _ _ _ _ hc.2 (h.set (fop_near hT h hg hc.1) (.inr trivial)) (hz.put (low0 _)) hm
   | callP w g as k ih =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     simp only [Prog.run, A64Run.onTop_eq]
     split at hc
@@ -453,43 +559,79 @@ theorem run_near {hs : List Nat} {wss : List (List Width)} {rw : Width} {rc : Cl
         rw [h3] at h2
         obtain ⟨s, h4, h5⟩ := h2.some_left
         rw [h4]
-        exact ih _ _ _ _ _ hc (h.set (nearR_v h5) (.inr trivial))
+        exact ih _ _ _ _ _ _ _ hc (h.set (nearR_v h5) (.inr trivial)) (hz.put (low0 _)) hm
     · cases hc
   | load w o k ih =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     rw [Bool.and_eq_true] at hc
-    simp only [Prog.run, closed_ok h o hc.1]
-    cases A64Run.ldW mm (o.ev σ .x) w with
-    | none => trivial
-    | some v => exact ih _ _ _ _ _ hc.2 (h.set (b := false) (NearV.refl _ _) (.inr trivial))
+    obtain ⟨hc, h1⟩ := hc
+    simp only [Prog.run, closed_ok h o hc]
+    cases hw : wd.on <;> rw [hw] at h1 hm
+    · cases (show mm = mm' from hm)
+      cases A64Run.ldW mm (o.ev σ .x) w with
+      | none => trivial
+      | some v =>
+        refine ih _ _ _ _ _ _ _ h1 (h.set (b := false) (NearV.refl _ _) (.inr trivial)) (fun ho => ?_) (by rw [hw]; exact NearM.refl _ _)
+        rw [hw] at ho
+        cases ho
+    · rw [Bool.cond_true, Bool.and_eq_true] at h1
+      obtain ⟨rfl, h2⟩ := farE_ok h1.1 (hz hw)
+      have h3 : NearO .dbl .x (A64Run.ldW mm (o.ev σ .x) .x) (A64Run.ldW mm' (o.ev σ .x) .x) := hm _ h2
+      cases h4 : A64Run.ldW mm (o.ev σ .x) .x with
+      | none =>
+        rw [h4] at h3
+        rw [h3.none_left]
+        trivial
+      | some r =>
+        rw [h4] at h3
+        obtain ⟨s, h5, h6⟩ := h3.some_left
+        rw [h5]
+        refine ih _ _ _ _ _ _ _ h1.2 (h.set (nearR_v h6) (.inr trivial)) ?_ (by rw [hw]; exact hm)
+        have h7 := hz.put (n := n) (k := 0) (x := .mk .x s) (low0 _)
+        unfold zPut at h7
+        rw [hw] at h7 ⊢
+        exact h7
   | store w s o v k ih =>
-    intro m n ρ σ mm hc h
+    intro m f n ρ σ mm mm' hc h hz hm
     unfold mark at hc
     simp only [Bool.and_eq_true] at hc
-    simp only [Prog.run, closed_ok h o hc.1, closed_ok h v hc.2.1]
-    cases A64Run.stW s mm (o.ev σ .x) w (v.ev σ w) with
-    | none => trivial
-    | some m' => exact ih _ _ _ _ _ hc.2.2 h
+    obtain ⟨hc, h1, h2⟩ := hc
+    simp only [Prog.run, closed_ok h o hc]
+    cases hw : wd.on <;> rw [hw] at h1 hm
+    · cases (show mm = mm' from hm)
+      rw [closed_ok h v h1]
+      cases A64Run.stW s mm (o.ev σ .x) w (v.ev σ w) with
+      | none => trivial
+      | some m' => exact ih _ _ _ _ _ _ _ h2 h hz (by rw [hw]; exact NearM.refl _ _)
+    · rw [Bool.cond_true, Bool.and_eq_true] at h1
+      obtain ⟨rfl, h3⟩ := farE_ok h1.1 (hz hw)
+      obtain ⟨b, hb⟩ := Option.isSome_iff_exists.1 h1.2
+      rcases st_near (s := s) h3 hm (markE_ok h hb).x64 with ⟨h4, h5⟩ | ⟨a, b, h4, h5, h6⟩
+      · rw [show A64Run.stW s mm (o.ev σ .x) .x (v.ev ρ .x) = none from h4, show A64Run.stW s mm' (o.ev σ .x) .x (v.ev σ .x) = none from h5]
+        trivial
+      · rw [show A64Run.stW s mm (o.ev σ .x) .x (v.ev ρ .x) = some a from h4, show A64Run.stW s mm' (o.ev σ .x) .x (v.ev σ .x) = some b from h5]
+        exact ih _ _ _ _ _ _ _ h2 h hz (by rw [hw]; exact h6)
 
-theorem iter_near {ps : List Prog} {hs : List Nat}
-    (hm : marksOk u.callees ls hs (u.heads.map (·.params)) u.sig.ret (resCls u.sig) hs (u.heads.map (·.params)) ps = true) (k : Nat) :
-    ∀ h q ws as bs mm, hs[h]? = some q → (u.heads.map (·.params))[h]? = some ws → as.map A64Run.Val.wd = ws → as.length = bs.length →
-      NearE q (envOf as) (envOf bs) → NearO (resCls u.sig) u.sig.ret (iter u ps C k h as mm) (iter u ps C' k h bs mm) := by
+theorem iter_near {ps : List Prog} {hs : List Nat} {wd : Area8}
+    (hm : marksOk u.callees ls hs (u.heads.map (·.params)) u.sig.ret (resCls u.sig) wd 0 hs (u.heads.map (·.params)) ps = true) (k : Nat) :
+    ∀ h q ws as bs mm mm', hs[h]? = some q → (u.heads.map (·.params))[h]? = some ws → as.map A64Run.Val.wd = ws → as.length = bs.length →
+      NearE q (envOf as) (envOf bs) → LowF wd.on (zAt (wd.zs.getD h [])) (envOf bs) → NearM wd.on mm mm' →
+      NearO (resCls u.sig) u.sig.ret (iter u ps C k h as mm) (iter u ps C' k h bs mm') := by
   induction k with
-  | zero => exact fun _ _ _ _ _ _ _ _ _ _ _ => trivial
+  | zero => exact fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial
   | succ k ih =>
-    intro h q ws as bs mm hq hw hwd hl hn
+    intro h q ws as bs mm mm' hq hw hwd hl hn hz hmm
     obtain ⟨ws', p, h1, h2, h3⟩ := marksOk_at hm h q hq
     cases hw.symm.trans h1
     have hb : body ps h = p := by
       unfold body
       rw [List.getD_eq_getElem?_getD, h2]
       rfl
-    show NearO _ _ ((body ps h).run C _ as.length (envOf as) mm) ((body ps h).run C' _ bs.length (envOf bs) mm)
+    show NearO _ _ ((body ps h).run C _ as.length (envOf as) mm) ((body ps h).run C' _ bs.length (envOf bs) mm')
     rw [hb, ← hl]
-    refine run_near hT ih p q as.length _ _ mm ?_ hn
-    rw [← hwd, List.length_map] at h3
+    refine run_near hT ih p q _ as.length _ _ mm mm' ?_ hn hz hmm
+    rw [← hwd, List.length_map, Nat.zero_add] at h3
     exact h3
 
 end
@@ -572,7 +714,7 @@ theorem meetsF_of {F : Blocks u.sig.ret} (hO : FloatsOk M.tab.types W.toFixed) (
     MeetsF W M f u.sig mk.loose fun as => F 0 as noMem := by
   unfold checkF markOk at hc
   simp only [Bool.and_eq_true] at hc
-  obtain ⟨hc, h1, h2, h3, h4⟩ := hc
+  obtain ⟨hc, h1, h2, h3, h3z, h4⟩ := hc
   have hlen := Nat.eq_of_beq_eq_true h1
   have hsmall := Nat.le_of_ble_eq_true h2
   have h3 := Nat.eq_of_beq_eq_true h3
@@ -626,9 +768,14 @@ theorem meetsF_of {F : Blocks u.sig.ret} (hO : FloatsOk M.tab.types W.toFixed) (
       | cons a t => rw [hh] at h4; cases h4
     | cons a t => exact ⟨a, rfl, h3⟩
   obtain ⟨q, hq1, rfl⟩ := hq
-  have step (k : Nat) := iter_near hT h4 k 0 _ _ as bs noMem hq1 hw0 hw n1 fun i => by
+  have hz0 : mk.wide.zs.getD 0 [] = [] := by
+    generalize mk.wide.zs = l at h3z
+    cases l with
+    | nil => rfl
+    | cons a l => exact List.isEmpty_iff.1 h3z
+  have step (k : Nat) := iter_near hT h4 k 0 _ _ as bs noMem noMem hq1 hw0 hw n1 (fun i => by
     rw [bitsAt_at]
-    exact n2 i
+    exact n2 i) (fun _ i => by rw [hz0]; exact zAt_ok (as := bs) (zs := []) (fun i _ => low0 _) i) (NearM.refl _ _)
   have hiff := ends_iff hu hc he hl as hw
   dsimp only
   cases hd : F 0 as noMem with
@@ -649,6 +796,12 @@ theorem meetsF_of {F : Blocks u.sig.ret} (hO : FloatsOk M.tab.types W.toFixed) (
       cases ha : iter u ps C k 0 as noMem with
       | none => rw [ha] at h5; exact h5.elim
       | some r => exact absurd (((hiff r).2 ⟨k, ha⟩).symm.trans hd) nofun
+
+theorem checkF_of (h1 : checkK true M f u ps cert = true)
+    (h2 : markOk u ps cert.gs.length mk.callees mk.loose mk.heads mk.wide = true) : checkF M f u ps cert mk = true := by
+  unfold checkF
+  rw [h1, h2]
+  rfl
 
 theorem checkF_ir (hc : checkF M f u ps cert mk = true) : checkK true M f u ps cert = true := by
   unfold checkF at hc

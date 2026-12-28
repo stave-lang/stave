@@ -106,21 +106,21 @@ theorem maskedN (w : Width) (k : Nat) (h : k < w.bits) (s : Bool) : (IT.mk s w.b
 
 theorem ofInt_toInt' {n : Nat} (v : BitVec n) : BitVec.ofInt n v.toInt = v := BitVec.ofInt_toInt
 
-def Low (z n : Nat) : Prop := z ≤ 2 ∧ n % 2 ^ z = 0
+def Low (z n : Nat) : Prop := z ≤ 3 ∧ n % 2 ^ z = 0
 
 theorem low0 (n : Nat) : Low 0 n := ⟨by decide, Nat.mod_one n⟩
 
-theorem z_cases {z : Nat} (h : z ≤ 2) : z = 0 ∨ z = 1 ∨ z = 2 := by omega
+theorem z_cases {z : Nat} (h : z ≤ 3) : z = 0 ∨ z = 1 ∨ z = 2 ∨ z = 3 := by omega
 
 theorem Low.of_le {a b n : Nat} (h : Low b n) (hab : a ≤ b) : Low a n := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨by omega, ?_⟩
-  rcases z_cases h1 with rfl | rfl | rfl <;> rcases z_cases (Nat.le_trans hab h1) with rfl | rfl | rfl <;> omega
+  rcases z_cases h1 with rfl | rfl | rfl | rfl <;> rcases z_cases (Nat.le_trans hab h1) with rfl | rfl | rfl | rfl <;> omega
 
 theorem Low.mod {z n : Nat} (h : Low z n) (w : Width) : Low z (n % 2 ^ w.bits) := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨h1, ?_⟩
-  rcases z_cases h1 with rfl | rfl | rfl <;> cases w <;> simp only [Width.bits] at * <;> omega
+  rcases z_cases h1 with rfl | rfl | rfl | rfl <;> cases w <;> simp only [Width.bits] at * <;> omega
 
 theorem least_le (a b : Nat) : least a b ≤ a ∧ least a b ≤ b := by
   unfold least
@@ -138,12 +138,15 @@ theorem most_is (a b : Nat) : most a b = a ∨ most a b = b := by
 
 theorem litZ_ok (n : Nat) : Low (litZ n) n := by
   unfold litZ
-  cases h : Nat.beq (n % 4) 0 with
-  | true => exact ⟨Nat.le_refl 2, Nat.eq_of_beq_eq_true h⟩
+  cases h : Nat.beq (n % 8) 0 with
+  | true => exact ⟨Nat.le_refl 3, Nat.eq_of_beq_eq_true h⟩
   | false =>
-    cases h : Nat.beq (n % 2) 0 with
-    | true => exact ⟨Nat.le_succ 1, Nat.eq_of_beq_eq_true h⟩
-    | false => exact low0 n
+    cases h : Nat.beq (n % 4) 0 with
+    | true => exact ⟨Nat.le_succ 2, Nat.eq_of_beq_eq_true h⟩
+    | false =>
+      cases h : Nat.beq (n % 2) 0 with
+      | true => exact ⟨by decide, Nat.eq_of_beq_eq_true h⟩
+      | false => exact low0 n
 
 section
 variable {z : Nat} {w : Width} {x y : BitVec w.bits}
@@ -159,7 +162,7 @@ theorem low_sub (hx : Low z x.toNat) (hy : Low z y.toNat) : Low z (x - y).toNat 
   have h1 := hx.2
   have h2 := hy.2
   have := y.isLt
-  rcases z_cases hx.1 with rfl | rfl | rfl <;> cases w <;> simp only [Width.bits] at * <;> omega
+  rcases z_cases hx.1 with rfl | rfl | rfl | rfl <;> cases w <;> simp only [Width.bits] at * <;> omega
 
 theorem low_or (hx : Low z x.toNat) (hy : Low z y.toNat) : Low z (x ||| y).toNat := by
   refine ⟨hx.1, ?_⟩
@@ -178,11 +181,11 @@ theorem low_and (h : Low z x.toNat ∨ Low z y.toNat) : Low z (x &&& y).toNat :=
   · refine ⟨h.1, ?_⟩
     rw [BitVec.toNat_and, Nat.and_mod_two_pow, h.2, Nat.and_zero]
 
-theorem low_shl {k : Nat} (hx : Low z x.toNat) : Low (least 2 (z + k)) (x <<< k).toNat := by
+theorem low_shl {k : Nat} (hx : Low z x.toNat) : Low (least 3 (z + k)) (x <<< k).toNat := by
   rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
-  obtain ⟨h1, h2⟩ := least_le 2 (z + k)
+  obtain ⟨h1, h2⟩ := least_le 3 (z + k)
   refine Low.mod ⟨h1, ?_⟩ w
-  generalize least 2 (z + k) = q at h1 h2
+  generalize least 3 (z + k) = q at h1 h2
   have h3 : 2 ^ q ∣ x.toNat * 2 ^ k := by
     refine Nat.dvd_trans (Nat.pow_dvd_pow 2 h2) ?_
     rw [Nat.pow_add]

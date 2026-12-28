@@ -80,17 +80,17 @@ theorem slC_rd (V : VE) (q : Cls) (w : Width) (n : Nat) : (slC q w n).den V = rd
     | w => rfl
     | x => exact congrArg U (unF_F64 _)
 
-theorem parsAt_ok {q : Nat → Cls} : ∀ {ws : List Width} {j i : Nat} {s : Slot}, MEnv.get (parsAt q j ws) i = some s →
-    j ≤ i ∧ ws[i - j]? = some s.w ∧ s.t = slC (q i) s.w i ∧ s.z = 0
+theorem parsAt_ok {q : Nat → Cls} {z : Nat → Nat} : ∀ {ws : List Width} {j i : Nat} {s : Slot}, MEnv.get (parsAt q z j ws) i = some s →
+    j ≤ i ∧ ws[i - j]? = some s.w ∧ s.t = slC (q i) s.w i ∧ s.z = z i
   | [], _, _, _, h => by cases h
   | w :: ws, j, i, s, h => by
     unfold parsAt at h
     by_cases hj : j = i
     · subst hj
-      rw [MEnv.get_self (parsAt q (j + 1) ws) ⟨j, w, slC (q j) w j, 0⟩] at h
+      rw [MEnv.get_self (parsAt q z (j + 1) ws) ⟨j, w, slC (q j) w j, z j⟩] at h
       cases h
       exact ⟨Nat.le_refl _, by simp, rfl, rfl⟩
-    · rw [MEnv.get_ne (parsAt q (j + 1) ws) ⟨j, w, slC (q j) w j, 0⟩ hj] at h
+    · rw [MEnv.get_ne (parsAt q z (j + 1) ws) ⟨j, w, slC (q j) w j, z j⟩ hj] at h
       obtain ⟨h1, h2, h3⟩ := parsAt_ok h
       exact ⟨by omega, by rw [show i - j = i - (j + 1) + 1 by omega]; exact h2, h3⟩
 
@@ -122,6 +122,7 @@ theorem locsT_ok {V : VE} {e : Names} {as : List A64Run.Val} {I₀ : IEnv} (h₀
     refine (locsT_ok h₀ hV h2 fun a b hm => hl a b (List.mem_cons_of_mem _ hm)).know ?_
     have h3 := hl v x List.mem_cons_self
     cases x with
+    | same u => exact h3.trans (h₀ u t h1)
     | lit k z => cases h1; exact h3.trans (lit_den k z).symm
     | dbl j =>
       simp only [locT, Option.map_eq_some_iff] at h1
@@ -145,19 +146,37 @@ theorem locsT_ok {V : VE} {e : Names} {as : List A64Run.Val} {I₀ : IEnv} (h₀
 def cellV (e : Names) (cs : List Cl) (k : Nat) : A64Run.Val :=
   match cs[k]? with
   | some (.at v) => .w (BitVec.ofInt 32 (e.val v).toInt)
+  | some (.lo v) => .x (unF (e.val v))
   | _ => .w 0#32
 
-theorem cellV_ok {e : Names} {mm : A64Run.Mem} {cs : List Cl} (h : CellsAt e mm cs) {k : Nat} {v : Vid} (hk : cs[k]? = some (.at v)) :
-    encV (cellV e cs k) = e.val v := by
-  obtain ⟨y, h1, _⟩ := h k _ hk
-  unfold cellV
-  rw [hk]
-  show U (BitVec.ofInt 32 (e.val v).toInt) = e.val v
-  rw [h1]
-  show U (BitVec.ofInt 32 (y.toNat : Int)) = U y
-  rw [ofInt_toNat]
+def CellV (V : VE) (e : Names) (k : Nat) : Cl → Prop
+  | .at v => e.val v = (T.var .w k).den V
+  | .lo v => e.val v = (T.dbl k).den V
+  | _ => True
 
-theorem cellsI_ok {V : VE} {e : Names} : ∀ {cs : List Cl} {j : Nat}, (∀ k v, cs[k]? = some (.at v) → e.val v = (T.var .w (j + k)).den V) →
+theorem cellV_ok {V : VE} {e : Names} {mm : A64Run.Mem} {cs : List Cl} (h : CellsAt e mm cs) {k : Nat} {c : Cl} (hk : cs[k]? = some c)
+    (hV : V k = cellV e cs k) : CellV V e k c := by
+  have h1 := h k _ hk
+  unfold cellV at hV
+  rw [hk] at hV
+  cases c with
+  | «at» v =>
+    obtain ⟨y, h1, _⟩ := h1
+    show e.val v = rd V.env .w k
+    rw [rd_mk (w := .w) (v := BitVec.ofInt 32 (e.val v).toInt) hV, h1]
+    exact congrArg U (ofInt_toNat y).symm
+  | lo v =>
+    obtain ⟨y, h1, _⟩ := h1
+    have hV : V k = .x (unF (e.val v)) := hV
+    show e.val v = F64 (V k).at64
+    rw [hV]
+    show e.val v = F64 (unF (e.val v))
+    rw [h1, unF_F64]
+  | lit n => trivial
+  | off => trivial
+  | hi v => trivial
+
+theorem cellsI_ok {V : VE} {e : Names} : ∀ {cs : List Cl} {j : Nat}, (∀ k c, cs[k]? = some c → CellV V e (j + k) c) →
     IOk V e (cellsI j cs)
   | [], _, _ => fun _ _ h => by cases h
   | c :: cs, j, h => by
@@ -165,7 +184,9 @@ theorem cellsI_ok {V : VE} {e : Names} : ∀ {cs : List Cl} {j : Nat}, (∀ k v,
       rw [show j + 1 + k = j + (k + 1) by omega]
       exact h (k + 1) v hk
     cases c with
-    | «at» v => exact h1.know (h 0 v rfl)
+    | «at» v => exact h1.know (h 0 _ rfl)
+    | lo v => exact h1.know (h 0 _ rfl)
+    | hi v => exact h1
     | lit n => exact h1
     | off => exact h1
 
@@ -190,6 +211,14 @@ theorem cellsZ_ok {V : VE} {e : Names} {I : IEnv} (hI : IOk V e I) {mm : A64Run.
         cases hk
         exact ⟨y, (lit_den _ _).trans h1, h2⟩
       | off => cases hk
+      | lo v =>
+        obtain ⟨y, h1, h2⟩ := h0
+        obtain ⟨u, h3, rfl⟩ := Option.map_eq_some_iff.1 (show (IEnv.get I v).map loR = some t from hk)
+        exact ⟨_, (halfR_ok ((hI v u h3).symm.trans h1)).1, h2⟩
+      | hi v =>
+        obtain ⟨y, h1, h2⟩ := h0
+        obtain ⟨u, h3, rfl⟩ := Option.map_eq_some_iff.1 (show (IEnv.get I v).map hiR = some t from hk)
+        exact ⟨_, (halfR_ok ((hI v u h3).symm.trans h1)).2, h2⟩
     | false =>
       have hne := Nat.ne_of_beq_eq_false hb
       have h1 : Cells.at (cellsZ I cs) (k - 1) = some t := by
@@ -224,7 +253,7 @@ theorem step_ok {d : Ir.Dest} {rest : List Ir.Frame} {m : Ir.Mem} {A : Aim W M d
     (hG : CalleesIr A N fl (u.callees.zip cert.gs) C m) (hQ : ∀ r, R r → A.Q (some (outC (resK fl u.sig) u.sig.ret r)) m) (hF : Arrives A.next (ctxOf fl M f u cert) d rest m J)
     (hJ : ∀ h as mm, h < ps.length → J₁ h as mm → fate C N R J (body ps h) as.length (envOf as) mm) :
     Arrives A.now (ctxOf fl M f u cert) d rest m J₁ := by
-  intro h as mm s ws x hi hs hw hwd hx hmm e he hce fr hfr
+  intro h as mm s ws x hi hs hw hwd hx hmm e he hce hzs fr hfr
   have hlt : h < ps.length := by
     have h1 : (u.heads.map (·.params))[h]? = some ws := hw
     rw [List.getElem?_map, Option.map_eq_some_iff] at h1
@@ -260,18 +289,13 @@ theorem step_ok {d : Ir.Dest} {rest : List Ir.Frame} {m : Ir.Mem} {A : Aim W M d
       rw [ite_eq_right (by omega), Nat.add_sub_cancel]
     have hVa : ∀ i, i < as.length → V (i + base) = envOf as i :=
       fun i hi => (hV i).trans (last_lt C _ _ _ _ i (by rw [List.length_map]; exact hi))
-    have hVc : ∀ k v, s.cells[k]? = some (.at v) → e.val v = (T.var .w (0 + k)).den V := by
-      intro k v hk
+    have hVc : ∀ k c, s.cells[k]? = some c → CellV V e (0 + k) c := by
+      intro k c hk
       have hk64 : k < 64 := by
         have := (List.getElem?_eq_some_iff.1 hk).1
         omega
       rw [Nat.zero_add]
-      refine (cellV_ok hce hk).symm.trans ?_
-      have h2 : V k = cellV e s.cells k := by rw [hVdef]; exact ite_eq_left hk64
-      have h3 : (cellV e s.cells k).wd = .w := by unfold cellV; split <;> rfl
-      have := rd_wd h2
-      rw [h3] at this
-      exact this.symm
+      exact cellV_ok hce hk (by rw [hVdef]; exact ite_eq_left hk64)
     have hIOk := locsT_ok (cellsI_ok hVc) hVa hI he
     refine A.block hx hfr ?_
     refine go_ok hE (fun h => by rw [hE]; exact (hfl h).1) (fun h => (hfl h).2)
@@ -286,7 +310,7 @@ theorem step_ok {d : Ir.Dest} {rest : List Ir.Frame} {m : Ir.Mem} {A : Aim W M d
         rw [List.length_map] at this
         rw [h3, h4]
         have h5 := hVa i (by omega)
-        refine ⟨(slC_rd V _ s.w i).trans ?_, low0 _⟩
+        refine ⟨(slC_rd V _ s.w i).trans ?_, hzs i (by omega)⟩
         cases s.w <;> simp only [rd] <;> rw [show V.env (i + base) = _ from h5]
       · obtain ⟨_, h2, h3⟩ := parsAt_ok hs
         exact (List.getElem?_eq_some_iff.1 h2).1
@@ -310,7 +334,7 @@ theorem keeps_ok {d : Ir.Dest} {rest : List Ir.Frame} {m : Ir.Mem} (hfl : FltOk 
     (hp : ∀ p, p ∈ ps → p.cellFree = true) (hG : ∀ k, CalleesIr (Aim.keeps W M d rest k) True fl (u.callees.zip cert.gs) C m) (k : Nat) :
     Arrives (Keeps W M k) (ctxOf fl M f u cert) d rest m (fun h as mm => ∀ n, iter u ps C n h as mm = none) := by
   induction k with
-  | zero => exact fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial
+  | zero => exact fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => trivial
   | succ k ih =>
     refine step_ok (A := Aim.keeps W M d rest k) (R := fun _ => False) hfl hk hlen hz (hG k) (fun _ e => e) ih fun h as mm hlt hi => ?_
     refine fate_none _ (hp _ ?_) _ _ _ fun n => hi (n + 1)
@@ -359,6 +383,56 @@ structure Parts (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List P
   heads : headsOk (ctxOf fl M f u cert) cert.fuel ps 0 = .ok ()
   exact : u.sig.exact = true → (∀ c, c ∈ u.callees → c.sig.exact = true) ∧ ∀ p, p ∈ ps → p.cellFree = true
 
+def frameOk (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) : Bool :=
+  (Nat.beq (u.size % 4) 0 && Nat.ble u.size 256) && (sigTyped fl M f u.sig &&
+    ((Nat.beq ps.length u.heads.length && sigOk (ctxOf fl M f u cert) (argK fl u.sig) u.sig.args) &&
+      ((outOfRange u.heads.length ps).isNone && exactOk u ps)))
+
+def siteOk (c : Ctx) (fuel : Nat) (p : Prog) (h : Nat) : Bool :=
+  match headOk c fuel p h with
+  | .ok _ => true
+  | .error _ => false
+
+def SiteAt (fl : Bool) (M : Module) (f : FnId) (u : A64Run.Fn) (ps : List Prog) (cert : Cert) (h : Nat) : Prop :=
+  siteOk (ctxOf fl M f u cert) cert.fuel (body ps h) h = true
+
+theorem headsOk_of {c : Ctx} {fuel : Nat} : ∀ (ps : List Prog) (k : Nat), (∀ i p, ps[i]? = some p → siteOk c fuel p (k + i) = true) →
+    headsOk c fuel ps k = .ok ()
+  | [], _, _ => rfl
+  | p :: ps, k, h => by
+    have h1 := h 0 p rfl
+    unfold siteOk at h1
+    unfold headsOk
+    split at h1
+    · rename_i e
+      rw [Nat.add_zero] at e
+      rw [e]
+      exact headsOk_of ps (k + 1) fun i q hi => by
+        have h2 := h (i + 1) q hi
+        rwa [show k + (i + 1) = k + 1 + i by omega] at h2
+    · cases h1
+
+theorem accepted_of (h0 : frameOk fl M f u ps cert = true) (h : A64Run.AllIn (SiteAt fl M f u ps cert) (List.range u.heads.length)) :
+    checkK fl M f u ps cert = true := by
+  unfold frameOk at h0
+  obtain ⟨h1, h0⟩ := Bool.and_eq_true_iff.1 h0
+  obtain ⟨h2, h0⟩ := Bool.and_eq_true_iff.1 h0
+  obtain ⟨h3, h0⟩ := Bool.and_eq_true_iff.1 h0
+  obtain ⟨h4, h5⟩ := Bool.and_eq_true_iff.1 h0
+  have hn : outOfRange u.heads.length ps = none := Option.isNone_iff_eq_none.1 h4
+  have hl : ps.length = u.heads.length := Nat.eq_of_beq_eq_true (Bool.and_eq_true_iff.1 h3).1
+  have hh : headsOk (ctxOf fl M f u cert) cert.fuel ps 0 = .ok () := headsOk_of ps 0 fun i p hi => by
+    have hlt := (List.getElem?_eq_some_iff.1 hi).1
+    have h6 : siteOk (ctxOf fl M f u cert) cert.fuel (body ps i) i = true := h.use (List.mem_range.2 (hl ▸ hlt))
+    unfold body at h6
+    rw [List.getD_eq_getElem?_getD, hi] at h6
+    rw [Nat.zero_add]
+    exact h6
+  unfold checkK runK
+  dsimp only
+  rw [h1, h2, h3, h5, hn, hh]
+  rfl
+
 theorem parts (hc : checkK fl M f u ps cert = true) : Parts fl M f u ps cert := by
   unfold checkK at hc
   split at hc
@@ -404,7 +478,7 @@ theorem entry_ok (hfl : FltOk fl W M C) (hc : checkK fl M f u ps cert = true) {a
   split at h2
   · rename_i b ws s hb hws hs0
     simp only [Bool.and_eq_true] at h2
-    obtain ⟨h3, h4, h5, h6, h7, h8⟩ := h2
+    obtain ⟨h3, h4, h5, h6, h7, h8, h8z⟩ := h2
     have hws' : ws = as.map A64Run.Val.wd := by
       rw [hw, ← widthsAre_ok h4, varsAt_wd]
     subst hws'
@@ -419,13 +493,13 @@ theorem entry_ok (hfl : FltOk fl W M C) (hc : checkK fl M f u ps cert = true) {a
     have hlen : b.params.length = as.length := by rw [Nat.eq_of_beq_eq_true h3, ← hw, List.length_map]
     have hs := Nat.eq_of_beq_eq_true h6
     refine ⟨b, hb, List.isEmpty_iff.1 h5, Nat.le_of_eq hlen, fun P d rest m J hA hJ fr hfr => ?_⟩
-    refine hA 0 as noMem s _ b hJ hs0 hws rfl (by rw [hs]; exact hb) (noMem_ok _) _ ?_ ?_ fr (by rw [hs]; exact hfr)
+    refine hA 0 as noMem s _ b hJ hs0 hws rfl (by rw [hs]; exact hb) (noMem_ok _) _ ?_ ?_ (by rw [List.isEmpty_iff.1 h8z]; exact fun _ _ => low0 _) fr (by rw [hs]; exact hfr)
     have hI : IOk ⟨envOf as, W.toFixed⟩ (Names.bind b.params (encL (argK fl u.sig) as) [])
         (bindT b.params (varsOut 0 (argK fl u.sig) (as.map A64Run.Val.wd)) .nil) := by
       rw [← houts]
       exact IOk.bind fun _ _ h => by cases h
     · exact arrive_ok (V := ⟨envOf as, W.toFixed⟩) (fun h => (hfl h).1) defs_nil hI hvars h7
-    · have h9 := arriveC_ok (V := ⟨envOf as, W.toFixed⟩) (e := Names.bind b.params (encL (argK fl u.sig) as) []) (I := .nil) (fun _ _ h => by cases h) (mm := noMem) 0
+    · have h9 := arriveC_ok (V := ⟨envOf as, W.toFixed⟩) (e := Names.bind b.params (encL (argK fl u.sig) as) []) (I := .nil) defs_nil (fun _ _ h => by cases h) (mm := noMem) 0
         (fun k t ht => ?_) h8
       · intro k c hk
         have := h9 k c hk

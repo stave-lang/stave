@@ -108,7 +108,7 @@ structure Node where
 instance : Inhabited Slot := ⟨.word 0#32⟩
 instance : Inhabited Node := ⟨⟨default, none, [], [], []⟩⟩
 instance : Inhabited Sig := ⟨{ args := [], ret := .x, depth := 0, keep := [], exact := true }⟩
-instance : Inhabited Fn := ⟨⟨[], default, 0, 0, [], [], []⟩⟩
+instance : Inhabited Fn := ⟨⟨[], default, 0, 0, [], [], [], [], []⟩⟩
 instance : Inhabited Head := ⟨⟨0, [], ⟨0, [], .junk, 0, []⟩⟩⟩
 
 def node (callees : List Callee) (len : Nat) (fret : Bool) (pc : Nat) (sl : Slot) : Node :=
@@ -118,8 +118,25 @@ def node (callees : List Callee) (len : Nat) (fret : Bool) (pc : Nat) (sl : Slot
     let args := (c.map fun c => (List.range c.sig.args.length).map c.sig.key).getD []
     let keep := (c.map fun c => c.sig.keep).getD []
     ⟨sl, none, [pc + 1], args, (flagsReg :: (List.range 31).filter fun r => !keep.contains r || r == 30) ++ ((List.range 32).map (64 + ·)).filter fun r => !keep.contains r⟩
+  | .tail g =>
+    let c := callees[g]?
+    let keep := (c.map fun c => c.sig.keep).getD []
+    ⟨sl, none, [], 30 :: (c.map fun c => (List.range c.sig.args.length).map c.sig.key).getD [],
+      (List.range 30 ++ (List.range 32).map (64 + ·)).filter fun r => !keep.contains r⟩
   | .page rd _ => ⟨sl, none, [pc + 1].filter (· < len), [], [rd.toNat]⟩
-  | .loadD rt rn _ => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rt]⟩
+  | .loadD rt rn _ | .loadQ rt rn _ => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rt]⟩
+  | .addLo rd rn _ => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [rd.toNat]⟩
+  | .adrAt rd _ => ⟨sl, none, [pc + 1].filter (· < len), [], [rd.toNat]⟩
+  | .memLo op rt rn _ =>
+    match op with
+    | .ldr .. => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [rt.toNat]⟩
+    | .str .. => ⟨sl, none, [pc + 1].filter (· < len), [rt.toNat, rn.toNat], []⟩
+    | .fldr => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rt]⟩
+    | .fstr => ⟨sl, none, [pc + 1].filter (· < len), [vkey rt, rn.toNat], []⟩
+  | .litAt op rt _ =>
+    match op with
+    | .fldr => ⟨sl, none, [pc + 1].filter (· < len), [], [vkey rt]⟩
+    | _ => ⟨sl, none, [pc + 1].filter (· < len), [], [rt.toNat]⟩
   | .word w =>
     match decode w with
     | none => if let some d := decodeDM w then ⟨sl, some (asInt d), [pc + 1].filter (· < len), (useDefD d).1, (useDefD d).2⟩ else
@@ -130,6 +147,10 @@ def node (callees : List Callee) (len : Nat) (fret : Bool) (pc : Nat) (sl : Slot
         | some i => ⟨sl, none, [pc + 1].filter (· < len), (useDefF i).1, (useDefF i).2⟩
       | some (.imm rd _) => ⟨sl, none, [pc + 1].filter (· < len), [], [vkey rd]⟩
       | some (.st rs _ rn _) => ⟨sl, none, [pc + 1].filter (· < len), rn.toNat :: rs.map vkey, []⟩
+      | some (.fold _ rd rn) => ⟨sl, none, [pc + 1].filter (· < len), [vkey rn], [vkey rd]⟩
+      | some (.dup4 rd rn) | some (.fix rd rn _) => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rd]⟩
+      | some (.pair _ rd rn rm) | some (.mask _ rd rn rm) => ⟨sl, none, [pc + 1].filter (· < len), [vkey rn, vkey rm], [vkey rd]⟩
+      | some (.ldq rt rn _) => ⟨sl, none, [pc + 1].filter (· < len), [rn.toNat], [vkey rt]⟩
     | some i =>
       let (u, d) := match i with
         | .ret _ => (if fret then [64] else [0], [])
@@ -188,7 +209,7 @@ partial def liveness (ns : Array Node) : Array (List Nat) := Id.run do
       let pc := ns.size - 1 - k
       let n := ns[pc]!
       let out := n.succ.foldl (fun acc s => acc ++ (live[s]!).filter fun r => !acc.contains r) []
-      let inn := n.use ++ out.filter fun r => !n.dfn.contains r && !n.use.contains r
+      let inn := n.use.eraseDups ++ out.filter fun r => !n.dfn.contains r && !n.use.contains r
       if inn.length != (live[pc]!).length then
         live := live.set! pc inn
         changed := true
@@ -229,7 +250,7 @@ def depthOf (ns : Array Node) (off : Array Int) (callees : List Callee) : Nat :=
     let o' := (-(off[pc]! + ((ns[pc]!.instr.map spDelta).getD 0))).toNat
     d := max d o'
     match ns[pc]!.slot with
-    | .call g => d := max d (o + ((callees[g]?.map (·.sig.depth)).getD 0))
+    | .call g | .tail g => d := max d (o + ((callees[g]?.map (·.sig.depth)).getD 0))
     | _ => pure ()
   return up16 d
 
@@ -261,6 +282,9 @@ def encRV : RV → Width × E
   | .frame k => (.x, .bin .sar (.lit 1001000) (.lit k))
   | .ptr k s e => (.x, .bin .sar (.lit (1003000 + s)) (.bin .add (.lit k) e))
   | .page i => (.x, .bin .sar (.lit 1004000) (.lit i))
+  | .roPage k b off => (.x, .bin .sar (.lit 1005000) (.bin .add (.lit k) (.bin .add (.lit b) (.lit off))))
+  | .ro b e => (.x, .bin .sar (.lit (1006000 + b)) e)
+  | .gpage k e => (.x, .bin .sar (.lit 1005500) (.bin .add (.lit k) e))
   | .junk => (.x, .bin .sar (.lit 1002000) (.lit 0))
 
 def decRV : Width × E → RV
@@ -268,8 +292,14 @@ def decRV : Width × E → RV
   | (_, .bin .sar (.lit 1001000) (.lit k)) => .frame k
   | (_, .bin .sar (.lit 1002000) _) => .junk
   | (_, .bin .sar (.lit 1004000) (.lit i)) => .page i
+  | (_, .bin .sar (.lit 1005000) (.bin .add (.lit k) (.bin .add (.lit b) (.lit off)))) => .roPage k b off
+  | (_, .bin .sar (.lit 1005500) (.bin .add (.lit k) e)) => .gpage k e
   | (.x, .bin .sar (.lit n) (.bin .add (.lit k) e)) =>
-    if 1003000 ≤ n ∧ n < 1003064 then .ptr k (n - 1003000) e else .full (.bin .sar (.lit n) (.bin .add (.lit k) e))
+    if 1003000 ≤ n ∧ n < 1003064 then .ptr k (n - 1003000) e
+    else if 1006000 ≤ n ∧ n < 1100000 then .ro (n - 1006000) (.bin .add (.lit k) e)
+    else .full (.bin .sar (.lit n) (.bin .add (.lit k) e))
+  | (.x, .bin .sar (.lit n) e) =>
+    if 1006000 ≤ n ∧ n < 1100000 then .ro (n - 1006000) e else .full (.bin .sar (.lit n) e)
   | (.x, e) => .full e
   | (.w, e) => .low e
 
@@ -298,6 +328,9 @@ inductive Abs where
   | frame (k : Nat)
   | ptr (k s : Nat)
   | page (i : Nat)
+  | roPage (k b off : Nat)
+  | roLit (b off : Nat)
+  | ro (b : Nat)
   | junk
   deriving DecidableEq, Repr, Inhabited
 
@@ -309,6 +342,10 @@ def absOf : RV → Abs
   | .frame k => .frame k
   | .ptr k s _ => .ptr k s
   | .page i => .page i
+  | .roPage k b off => .roPage k b off
+  | .ro b (.lit off) => .roLit b off
+  | .ro b _ => .ro b
+  | .gpage _ _ => .junk
   | .junk => .junk
 
 def scaleOf (k k' : Nat) : Nat :=
@@ -332,6 +369,10 @@ def joinAbs (a b : Abs) : Abs :=
     | .frame k, .ptr k' s => .ptr (min k k') (min s (scaleOf k k'))
     | .ptr k s, .frame k' => .ptr (min k k') (min s (scaleOf k k'))
     | .ptr k s, .ptr k' s' => .ptr (min k k') (min (min s s') (scaleOf k k'))
+    | .roLit b _, .roLit b' _ => if b == b' then .ro b else .junk
+    | .roLit b _, .ro b' => if b == b' then .ro b else .junk
+    | .ro b, .roLit b' _ => if b == b' then .ro b else .junk
+    | .ro b, .ro b' => if b == b' then .ro b else .junk
     | _, _ => .junk
 
 inductive VAbs where
@@ -390,9 +431,12 @@ def inst (a : Abs) (n : Nat) : RV × List Width :=
   | .frame k => (.frame k, [])
   | .ptr k s => (.ptr k s (.var .x n), [.x])
   | .page i => (.page i, [])
+  | .roPage k b off => (.roPage k b off, [])
+  | .roLit b off => (.ro b (.lit off), [])
+  | .ro b => (.ro b (.var .x n), [.x])
   | .junk => (.junk, [])
 
-def instT (pc : Nat) (t : Tmpl) : Head × List String := Id.run do
+def instT (held : List (Nat × RV)) (pc : Nat) (t : Tmpl) : Head × List String := Id.run do
   let mut n := 0
   let mut ks : List Width := []
   let mut regs : List (Nat × RV) := []
@@ -406,10 +450,11 @@ def instT (pc : Nat) (t : Tmpl) : Head × List String := Id.run do
     if v != .init r then regs := regs ++ [(r, v)]
     r := r + 1
   let mut d := 64
+  let short := scratchD.all fun p => t.vecs[p.1 - 64]? != some .init
   for v in t.vecs do
     match v with
     | .init => pure ()
-    | .junk => if !scratchD.contains (d, .junk) then regs := regs ++ [(d, .junk)]
+    | .junk => if !short || !scratchD.contains (d, .junk) then regs := regs ++ [(d, .junk)]
     | .const k => regs := regs ++ [(d, .full (.lit k))]
     | .par =>
       regs := regs ++ [(d, .low (.var .x n))]
@@ -417,7 +462,7 @@ def instT (pc : Nat) (t : Tmpl) : Head × List String := Id.run do
       ks := ks ++ [.x]
       names := names ++ [s!"d{d - 64}"]
     d := d + 1
-  if t.vecs.any (· != .init) then regs := regs ++ scratchD
+  regs := regs ++ (if short then scratchD else []) ++ held
   let mut cells : List Cell := []
   for (o, w, a) in t.cells do
     let (v, k) := inst a n
@@ -453,8 +498,84 @@ def written (ns : Array Node) (seen : Array Bool) : List Nat := Id.run do
       | _ => pure ()
   return w
 
+def starts (code : List Slot) (callees : List Callee) (fret : Bool) : List Nat :=
+  let ns := (code.zipIdx.map fun (s, i) => node callees code.length fret i s).toArray
+  let seen := reachFrom ns [0] fun _ => false
+  let off := spOffs ns
+  let depth := depthOf ns off callees
+  let spots := (List.range ns.size).filterMap fun pc =>
+    if !seen[pc]! then none
+    else match ns[pc]!.instr with
+      | some (.addSubImm .add .x rd rn imm sh) =>
+        if rn = 31#5 ∧ rd ≠ 31#5 then some (off[pc]! + depth + (if sh then imm.toNat * 4096 else imm.toNat)).toNat else none
+      | some (.str _ _ (.regOff rn ..)) => if rn = 31#5 then some (off[pc]! + depth).toNat else none
+      | some (.ldr _ _ (.regOff rn ..)) => if rn = 31#5 then some (off[pc]! + depth).toNat else none
+      | _ => none
+  ((spots.filter fun o => o > ownBottom off depth && o < depth).mergeSort).eraseDups
+
+inductive Tag where
+  | any
+  | nan
+  | bits
+  deriving DecidableEq
+
+def tagE (vs : Array Tag) : E → Tag
+  | .lit _ => .any
+  | .var .x i => vs.getD i .any
+  | .bin .xor a (.lit _) => tagE vs a
+  | .bin .and a (.lit _) => tagE vs a
+  | _ => .bits
+
+def Tag.or : Tag → Tag → Tag
+  | .nan, _ => .nan
+  | _, .nan => .nan
+  | .any, t => t
+  | t, _ => t
+
+structure Look where
+  dyn : Bool := false
+  odd : Bool := false
+  nan : Bool := false
+
+def Look.or (a b : Look) : Look := ⟨a.dyn || b.dyn, a.odd || b.odd, a.nan || b.nan⟩
+
+def lookAt : Width → E → Look
+  | w, .lit o => { odd := w == Width.w || o % 8 != 0 }
+  | w, _ => { dyn := true, odd := w == Width.w }
+
+def tagCall (cs : List Callee) (w : Width) (g : Nat) : Tag :=
+  if w == Width.w then .bits
+  else if Nat.ble fbase g then (if Nat.blt g (fbase + 6) then .nan else if Nat.blt g (fbase + 10) then .any else .bits)
+  else match cs[g]? with
+    | some c => if c.sig.fret then .any else .bits
+    | none => .any
+
+def look (cs : List Callee) (vs : Array Tag) : Prog → Look
+  | .bind .x (.val e) k => look cs (vs.push (tagE vs e)) k
+  | .bind .x (.sel _ a b) k => look cs (vs.push ((tagE vs a).or (tagE vs b))) k
+  | .bind .w _ k => look cs (vs.push .bits) k
+  | .ite _ a b => (look cs vs a).or (look cs vs b)
+  | .callT w g _ k => look cs (vs.push (tagCall cs w g)) k
+  | .callP w g _ k => look cs (vs.push (tagCall cs w g)) k
+  | .load w o k => (lookAt w o).or (look cs (vs.push .any) k)
+  | .store w _ o v k =>
+    let a := lookAt w o
+    Look.or { a with odd := a.odd || tagE vs v = .bits, nan := w == Width.x && tagE vs v = .nan } (look cs vs k)
+  | _ => {}
+
+def Lifted.muddled (l : Lifted) : Bool :=
+  let k : Look := (l.bodies.zip l.u.heads).foldl (fun (k : Look) (p, h) => k.or (look l.u.callees (h.params.map fun _ => Tag.any).toArray p)) {}
+  k.dyn && k.odd && k.nan
+
+def hasRoCall : Prog → Bool
+  | .ret _ | .jump _ _ => false
+  | .bind _ _ k | .callT _ _ _ k | .load _ _ k | .store _ _ _ _ k => hasRoCall k
+  | .ite _ t f => hasRoCall t || hasRoCall f
+  | .callP _ g _ k => (decide (roBase ≤ g) && decide (g < 2 ^ 40)) || hasRoCall k
+
 def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat) (zoned : Bool)
-    (locs : List Nat) (fret : Bool) (data : List (BitVec 64)) :
+    (locs : List Nat) (fret : Bool) (data : List (BitVec 64)) (low : Option Nat := none)
+    (blobs : List (List (BitVec 8)) := []) (rmap : List (Nat × Nat × Nat) := []) :
     Except Stop Lifted := do
   let ns := (code.zipIdx.map fun (s, i) => node callees code.length fret i s).toArray
   let seen := reachFrom ns [0] fun _ => false
@@ -470,16 +591,18 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
     r.foldl (fun a b => if b then a + 1 else a) 0 > cutMin
   let cuts := (loops ++ sized).mergeSort
   let wr := written ns seen
-  let keep := ((List.range 31).filter fun r => calleeSaved.contains r || (!wr.contains r && !((List.range args.length).any fun i => locs.getD i i == r))) ++
-    (List.range 8).map (72 + ·)
+  let free (r : Nat) : Bool := !wr.contains r && r != (if fret then 64 else 0)
+  let keep := ((List.range 31).filter fun r => calleeSaved.contains r || free r) ++
+    ((List.range 32).map (64 + ·)).filter fun r => (72 ≤ r && r < 80) || free r
   let dyn := (List.range ns.size).any fun pc => seen[pc]! && ((ns[pc]!.instr.map isDyn).getD false)
-  let lo := if dyn || zoned then max (savedEnd ns off depth) (ownBottom off depth) else 0
+  let lo := if dyn || zoned then low.getD (max (savedEnd ns off depth) (ownBottom off depth)) else 0
   let size := if dyn || zoned then depth - lo else 0
-  let sig : Sig := ⟨args, ret, depth, keep, size == 0 && callees.all fun c => c.sig.exact, locs, fret⟩
+  let sig : Sig := ⟨args, ret, depth, keep, size == 0 && blobs.isEmpty && callees.all fun c => c.sig.exact, locs, fret⟩
   let base : Head := ⟨0, args, entrySt sig⟩
+  let held := heldArgs sig
   let mut tm : Array (Option Tmpl) := (cuts.map fun _ => none).toArray
   let mk (tm : Array (Option Tmpl)) : List Head :=
-    base :: ((cuts.zip tm.toList).map fun (pc, t) => ((t.map fun t => (instT pc t).1).getD ⟨pc, [], entrySt sig⟩))
+    base :: ((cuts.zip tm.toList).map fun (pc, t) => ((t.map fun t => (instT held pc t).1).getD ⟨pc, [], entrySt sig⟩))
   let mut work : List Nat := [0]
   let mut fuel := 4000
   while !work.isEmpty && fuel > 0 do
@@ -489,9 +612,9 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
     | b :: rest =>
       work := rest
       let hs := mk tm
-      let u : Fn := ⟨code, sig, lo, size, hs, callees, data⟩
+      let u : Fn := ⟨code, sig, lo, size, hs, callees, data, blobs, rmap⟩
       let h := hs[b]!
-      let p ← lift u (fun h _ st => .ok (.jump h (encSt st))) (code.length + 1) true h.pc h.st
+      let p ← liftCore u (fun h _ st => .ok (.jump h (encSt st))) (code.length + 1) true h.pc h.st
       for (j, as) in jumps p do
         let st := decSt as
         let a := tmplOf (live[cuts[j - 1]!]!) st
@@ -504,23 +627,127 @@ def attempt (code : List Slot) (args : List Width) (ret : Width) (callees : List
   let used := (List.range cuts.length).filter fun i => (tm[i]!).isSome
   let cuts' := used.map fun i => cuts[i]!
   let tm' := used.filterMap fun i => tm[i]!
-  let hs := base :: ((cuts'.zip tm').map fun (pc, t) => (instT pc t).1)
-  let nm := ((List.range args.length).map fun i => let k := locs.getD i i; if k < 64 then s!"x{k}" else s!"d{k - 64}") :: ((cuts'.zip tm').map fun (pc, t) => (instT pc t).2)
-  let u : Fn := ⟨code, sig, lo, size, hs, callees, data⟩
-  let bodies ← hs.mapM fun h => lift u (jumpTo hs) (code.length + 1) true h.pc h.st
-  return ⟨u, bodies, nm⟩
+  let hs := base :: ((cuts'.zip tm').map fun (pc, t) => (instT held pc t).1)
+  let nm := ((List.range args.length).map fun i => let k := locs.getD i i; if k < 64 then s!"x{k}" else s!"d{k - 64}") :: ((cuts'.zip tm').map fun (pc, t) => (instT held pc t).2)
+  let u : Fn := ⟨code, sig, lo, size, hs, callees, data, blobs, rmap⟩
+  let bodies ← hs.mapM fun h => liftCore u (jumpToRo hs) (code.length + 1) true h.pc h.st
+  let exact := size == 0 && !bodies.any hasRoCall && callees.all fun c => c.sig.exact
+  let sig := { sig with exact := exact }
+  let hs := ⟨0, args, entrySt sig⟩ :: hs.tail
+  return ⟨{ u with sig := sig, heads := hs }, bodies, nm⟩
 
 def Lifted.total (l : Lifted) : Bool :=
   l.bodies.all Prog.total
 
-def plan (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat := 6)
-    (locs : List Nat := []) (fret : Bool := false) (data : List (BitVec 64) := []) :
-    Except Stop Lifted :=
-  match attempt code args ret callees cutMin false locs fret data with
-  | .ok l => .ok l
-  | .error e =>
-    match attempt code args ret callees cutMin true locs fret data with
+def seenE : E → Nat
+  | .lit _ => 0
+  | .var _ i => 1 <<< i
+  | .bin _ a b => seenE a ||| seenE b
+  | .shi _ a _ => seenE a
+  | .not a => seenE a
+  | .low a => seenE a
+  | .sx a => seenE a
+  | .mulh _ a b => seenE a ||| seenE b
+  | .bit _ a => seenE a
+
+def seenC : Cnd → Nat
+  | .tt => 0
+  | .ff => 0
+  | .cmp _ _ a b => seenE a ||| seenE b
+  | .bit _ a _ => seenE a
+  | .carry _ a b => seenE a ||| seenE b
+  | .addOv _ a b => seenE a ||| seenE b
+  | .subOv _ a b => seenE a ||| seenE b
+  | .not c => seenC c
+  | .and a b => seenC a ||| seenC b
+  | .or a b => seenC a ||| seenC b
+
+def seenR : Rhs → Nat
+  | .val e => seenE e
+  | .sel c a b => seenC c ||| seenE a ||| seenE b
+
+def seenL (as : List (Width × E)) : Nat := as.foldl (fun m a => m ||| seenE a.2) 0
+
+def seenP (at' : Nat → Nat) : Prog → Nat → Nat
+  | .ret e, _ => seenE e
+  | .bind _ r k, i => let l := seenP at' k (i + 1); if l.testBit i then l ||| seenR r else l
+  | .ite c a b, i => seenC c ||| seenP at' a i ||| seenP at' b i
+  | .jump h as, _ => as.zipIdx.foldl (fun m (a, j) => if (at' h).testBit j then m ||| seenE a.2 else m) 0
+  | .callT _ g as k, i => let l := seenP at' k (i + 1); if Nat.ble fbase g && !l.testBit i then l else l ||| seenL as
+  | .callP _ _ as k, i => seenP at' k (i + 1) ||| seenL as
+  | .load _ o k, i => seenP at' k (i + 1) ||| seenE o
+  | .store _ _ o v k, i => seenP at' k i ||| seenE o ||| seenE v
+
+def seenAll (ps : List (Prog × Nat)) : Nat → Array Nat
+  | 0 => (ps.map fun (_, k) => 2 ^ k - 1).toArray
+  | n + 1 => Id.run do
+    let mut a : Array Nat := (ps.map fun _ => 0).toArray
+    for _ in [0:n + 1] do
+      let b := (ps.map fun (p, k) => seenP (fun h => a.getD h 0) p k % 2 ^ k).toArray
+      if a == b then return a
+      a := b
+    return (ps.map fun (_, k) => 2 ^ k - 1).toArray
+
+def pruneRV (seen : Nat) : RV → RV
+  | .full (.var w i) => if seen.testBit i then .full (.var w (rank i)) else .junk
+  | .low (.var w i) => if seen.testBit i then .low (.var w (rank i)) else .junk
+  | .ptr k s (.var w i) => if seen.testBit i then .ptr k s (.var w (rank i)) else .junk
+  | .ro b (.var w i) => if seen.testBit i then .ro b (.var w (rank i)) else .junk
+  | v => v
+where
+  rank (i : Nat) : Nat := ((List.range i).filter seen.testBit).length
+
+def pruneHead (seen : Nat) (h : Head) : Head :=
+  let ps := (h.params.zipIdx.filter fun p => seen.testBit p.2).map (·.1)
+  { h with
+    params := ps
+    st := { h.st with
+      n := ps.length
+      regs := h.st.regs.map fun p => (p.1, pruneRV seen p.2)
+      cells := (h.st.cells.map fun c => { c with rv := pruneRV seen c.rv }).filter (·.rv != .junk) } }
+
+def onlyCells (h : Head) (seen : Nat) : Nat :=
+  h.st.regs.foldl (fun m p => m ||| (valOf p.2 |>.map seenE).getD 0 ||| (match p.2 with | .ptr _ _ e => seenE e | .ro _ e => seenE e | _ => 0)) seen % 2 ^ h.params.length
+
+def Lifted.pruned (l : Lifted) : Lifted :=
+  let sizes := l.u.heads.map (·.params.length)
+  let seen := (seenAll (l.bodies.zip sizes) (sizes.foldl (· + ·) 1)).toList
+  let go (seen : List Nat) : Option Lifted :=
+    let hs := (l.u.heads.zip seen).zipIdx.map fun ((h, s), i) => if i = 0 then h else pruneHead s h
+    let u := { l.u with heads := hs }
+    let nm := (l.names.zip seen).zipIdx.map fun ((n, s), i) => if i = 0 then n else (n.zipIdx.filter fun p => s.testBit p.2).map (·.1)
+    (hs.mapM fun h => liftCore u (jumpToRo hs) (u.code.length + 1) true h.pc h.st).toOption.map fun ps => ⟨u, ps, nm⟩
+  let cells := (l.u.heads.zip seen).map fun (h, s) => onlyCells h s
+  let whole (m : List Nat) : Bool := (sizes.zip m).tail.all fun (k, s) => s == 2 ^ k - 1
+  if whole seen then l
+  else match go seen with
+    | some l' => l'
+    | none => if whole cells then l else (go cells).getD l
+
+def Stop.framed : Stop → Bool
+  | .badFrame _ => true
+  | _ => false
+
+def later (a b : Stop) : Stop :=
+  if Stop.framed a != Stop.framed b then (if Stop.framed a then b else a) else if a.pc ≤ b.pc then b else a
+
+def firstOf (worst : Stop) : List (Unit → Except Stop Lifted) → Except Stop Lifted
+  | [] => .error worst
+  | f :: fs =>
+    match f () with
     | .ok l => .ok l
-    | .error e' => .error (if e.pc ≤ e'.pc then e' else e)
+    | .error e => firstOf (later worst e) fs
+
+def plan (code : List Slot) (args : List Width) (ret : Width) (callees : List Callee) (cutMin : Nat := 6)
+    (locs : List Nat := []) (fret : Bool := false) (data : List (BitVec 64) := [])
+    (blobs : List (List (BitVec 8)) := []) (rmap : List (Nat × Nat × Nat) := []) :
+    Except Stop Lifted :=
+  let go (zoned : Bool) (low : Option Nat) := attempt code args ret callees cutMin zoned locs fret data low blobs rmap
+  let lows := (starts code callees fret).take 4
+  let first : Except Stop Lifted := match go false none with
+    | .ok l => .ok l
+    | .error e => firstOf e ((fun _ => go true none) :: lows.map fun low _ => go true (some low))
+  first.map fun l =>
+    Lifted.pruned (if l.muddled then (lows.findSome? fun low => (go true (some low)).toOption.filter fun (l : Lifted) => !l.muddled).getD l else l)
 
 end A64Run.Plan

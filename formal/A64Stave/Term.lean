@@ -195,6 +195,26 @@ def T.atom : T → Bool
   | .raw a => T.atom a
   | _ => false
 
+def foldA (D : Defs) (t : T) : T := bif T.atom t then t else fold D t
+
+def foldC (D : Defs) (t : T) : T :=
+  match t with
+  | .cast _ (.raw _) => t
+  | .cast _ (.tot .shr _ (.raw _) _) => t
+  | t => foldA D t
+
+def cst : T → Option Nat
+  | .lit .u64 (.ofNat n) => bif Nat.blt n 0x10000000000000000 then some n else none
+  | .cast .u32 a => (cst a).map fun n => Nat.mod n 0x100000000
+  | .tot .shr .u64 a (.lit .u64 (.ofNat 32)) => (cst a).map fun n => Nat.div n 0x100000000
+  | _ => none
+
+def eqN : Option Nat → Option Nat → Bool
+  | some a, some b => Nat.beq a b
+  | _, _ => false
+
+def eqF (D : Defs) (a b : T) : Bool := T.beq a b || (T.beq (foldC D a) (foldC D b) || eqN (cst a) (cst b))
+
 def foldEq : T → T
   | .tot .eq .bool (.lit .u64 (.ofNat a)) (.lit .u64 (.ofNat b)) => .lit .bool (bif Nat.beq a b then 1 else 0)
   | t => t
@@ -252,18 +272,19 @@ def sdivT (D : Defs) (w : Width) (a b : T) : T :=
   | .ones => bin D .sub (un w) (zero (un w)) a
   | .other => sdivV D w a b
 
-def binT (D : Defs) (w : Width) (a b : T) : Bin → T
-  | .add => bin D .add (un w) a b
-  | .sub => bin D .sub (un w) a b
-  | .mul => bin D .mul (un w) a b
-  | .and => bin D .and (un w) a b
-  | .or => bin D .or (un w) a b
-  | .xor => bin D .xor (un w) a b
-  | .shl => bin D .shl (un w) a b
-  | .shr => bin D .shr (un w) a b
-  | .sar => fold D (.cast (un w) (bin D .shr (sg w) (signed D w a) (signed D w b)))
-  | .udiv => udivT D w a b
-  | .sdiv => sdivT D w a b
+def binT (D : Defs) (w : Width) (a b : T) : Bin → Option T
+  | .add => some (bin D .add (un w) a b)
+  | .sub => some (bin D .sub (un w) a b)
+  | .mul => some (bin D .mul (un w) a b)
+  | .and => some (bin D .and (un w) a b)
+  | .or => some (bin D .or (un w) a b)
+  | .xor => some (bin D .xor (un w) a b)
+  | .shl => some (bin D .shl (un w) a b)
+  | .shr => some (bin D .shr (un w) a b)
+  | .sar => some (fold D (.cast (un w) (bin D .shr (sg w) (signed D w a) (signed D w b))))
+  | .udiv => some (udivT D w a b)
+  | .sdiv => some (sdivT D w a b)
+  | .ror => none
 
 def shiT (D : Defs) (w : Width) (a : T) (k : Nat) : ShiftKind → Option T
   | .lsl => bif lt k w.bits then some (bin D .shl (un w) a (lit (un w) (Int.ofNat k))) else none
@@ -276,8 +297,8 @@ def shiT (D : Defs) (w : Width) (a : T) (k : Nat) : ShiftKind → Option T
 
 def xE (S : MEnv) (D : Defs) : E → Width → Option T
   | .lit n, w => some (lit (un w) (Int.ofNat (n % 2 ^ w.bits)))
-  | .var k i, w => (MEnv.get S i).bind fun s => bif Nat.beq (wid s.w) (wid k) then some (conv D k w s.t) else none
-  | .bin o a b, w => (xE S D a w).bind fun a => (xE S D b w).map fun b => binT D w a b o
+  | .var k i, w => (MEnv.get S i).bind fun s => bif Nat.beq (wid s.w) (wid k) then some (conv D k w (foldC D s.t)) else none
+  | .bin o a b, w => (xE S D a w).bind fun a => (xE S D b w).bind fun b => binT D w a b o
   | .shi o a k, w => (xE S D a w).bind fun a => shiT D w a k o
   | .not a, w => (xE S D a w).map fun a => bin D .not (un w) a (zero .u64)
   | .low a, w => (xE S D a .w).map fun a => conv D .w w a
@@ -286,6 +307,7 @@ def xE (S : MEnv) (D : Defs) : E → Width → Option T
   | .mulh false a b, w => (xE S D a .x).bind fun a => (xE S D b .x).map fun b => conv D .x w (fold D (.hi .u64 a b))
   | .mulh true a b, w => (xE S D a .x).bind fun a => (xE S D b .x).map fun b =>
       conv D .x w (fold D (.cast .u64 (fold D (.hi .i64 (signed D .x a) (signed D .x b)))))
+  | .bit _ _, _ => none
 
 def cmpT (D : Defs) (w : Width) (a b : T) : Cmp → T
   | .eq => bin D .eq .bool a b
@@ -362,7 +384,7 @@ def pairF : T → Option T
   | _ => none
 
 def asF (D : Defs) : T → Option T
-  | .raw a => bif isF a then some a else none
+  | .raw a => bif isF a then some (foldA D a) else none
   | .tot o k a b => match signOf o k b with
     | some i => (asF D a).map fun a => f1 D i a
     | none => (pairF (.tot o k a b)).map (fold D)
@@ -438,28 +460,34 @@ def xR (S : MEnv) (D : Defs) : Rhs → Width → Option T
   | .val e, w => xE S D e w
   | .sel c a b, w => (xC S D c).bind fun c => (xE S D a w).bind fun a => (xE S D b w).map fun b => fold D (.sel c a b)
 
-def litZ (n : Nat) : Nat := bif Nat.beq (n % 4) 0 then 2 else bif Nat.beq (n % 2) 0 then 1 else 0
+def litZ (n : Nat) : Nat := bif Nat.beq (n % 8) 0 then 3 else bif Nat.beq (n % 4) 0 then 2 else bif Nat.beq (n % 2) 0 then 1 else 0
 
 def least (a b : Nat) : Nat := bif Nat.ble a b then a else b
 def most (a b : Nat) : Nat := bif Nat.ble a b then b else a
 
-def zE (S : MEnv) : E → Nat
+def zG (f : Nat → Nat) : E → Nat
   | .lit n => litZ n
-  | .var _ i => match MEnv.get S i with
-    | some s => s.z
-    | none => 0
-  | .bin .and a b => most (zE S a) (zE S b)
-  | .bin .add a b => least (zE S a) (zE S b)
-  | .bin .sub a b => least (zE S a) (zE S b)
-  | .bin .or a b => least (zE S a) (zE S b)
-  | .bin .xor a b => least (zE S a) (zE S b)
-  | .shi .lsl a k => least 2 (zE S a + k)
-  | .low a => zE S a
+  | .var _ i => f i
+  | .bin .and a b => most (zG f a) (zG f b)
+  | .bin .add a b => least (zG f a) (zG f b)
+  | .bin .sub a b => least (zG f a) (zG f b)
+  | .bin .or a b => least (zG f a) (zG f b)
+  | .bin .xor a b => least (zG f a) (zG f b)
+  | .shi .lsl a k => least 3 (zG f a + k)
+  | .low a => zG f a
   | _ => 0
 
-def zR (S : MEnv) : Rhs → Nat
-  | .val e => zE S e
-  | .sel _ a b => least (zE S a) (zE S b)
+def zGR (f : Nat → Nat) : Rhs → Nat
+  | .val e => zG f e
+  | .sel _ a b => least (zG f a) (zG f b)
+
+def zS (S : MEnv) (i : Nat) : Nat :=
+  match MEnv.get S i with
+  | some s => s.z
+  | none => 0
+
+def zE (S : MEnv) (e : E) : Nat := zG (zS S) e
+def zR (S : MEnv) (r : Rhs) : Nat := zGR (zS S) r
 
 def Cells.at : Cells → Nat → Option T
   | [], _ => none
@@ -478,16 +506,16 @@ def isIdx (D : Defs) (i : T) (k : Nat) : T := bin D .eq .bool i (lit .u64 (Int.o
 def pick (D : Defs) (i : T) : Nat → Cells → Option T
   | _, [] => none
   | k, z :: Z => match Z with
-    | [] => z
-    | _ :: _ => z.bind fun t => (pick D i (k + 1) Z).map fun r => fold D (.sel (isIdx D i k) t r)
+    | [] => z.map (foldC D)
+    | _ :: _ => z.bind fun t => (pick D i (k + 1) Z).map fun r => fold D (.sel (isIdx D i k) (foldC D t) r)
 
 def set1 (D : Defs) (i x : T) : Nat → Cells → Cells
   | _, [] => []
-  | k, z :: Z => (z.map fun t => fold D (.sel (isIdx D i k) x t)) :: set1 D i x (k + 1) Z
+  | k, z :: Z => (z.map fun t => fold D (.sel (isIdx D i k) x (foldC D t))) :: set1 D i x (k + 1) Z
 
 def set2 (D : Defs) (i j x y : T) : Nat → Cells → Cells
   | _, [] => []
-  | k, z :: Z => (z.map fun t => fold D (.sel (isIdx D i k) x (fold D (.sel (isIdx D j k) y t)))) :: set2 D i j x y (k + 1) Z
+  | k, z :: Z => (z.map fun t => fold D (.sel (isIdx D i k) x (fold D (.sel (isIdx D j k) y (foldC D t))))) :: set2 D i j x y (k + 1) Z
 
 inductive Spot where
   | at (k : Nat)
@@ -507,8 +535,8 @@ def after (D : Defs) (i : T) : T := bin D .add .u64 i (one .u64)
 def ldT (S : MEnv) (D : Defs) (Z : Cells) (size : Nat) (w : Width) (off : E) : Option T :=
   match spot S D size w off with
   | some (.at k) => match w with
-    | .w => Cells.at Z k
-    | .x => (Cells.at Z k).bind fun a => (Cells.at Z (k + 1)).map fun b => pair D a b
+    | .w => (Cells.at Z k).map (foldC D)
+    | .x => (Cells.at Z k).bind fun a => (Cells.at Z (k + 1)).map fun b => pair D (foldC D a) (foldC D b)
   | some (.dyn i) => match w with
     | .w => pick D i 0 Z
     | .x => (pick D i 0 Z).bind fun a => (pick D (after D i) 0 Z).map fun b => pair D a b
@@ -523,5 +551,51 @@ def stT (S : MEnv) (D : Defs) (Z : Cells) (size : Nat) (w : Width) (off v : E) :
     | .w => some (set1 D i t 0 Z)
     | .x => some (set2 D i (after D i) (lo D t) (hi D t) 0 Z)
   | _, _ => none
+
+def halfL : T → T → Option T
+  | .lit .u64 (.ofNat a), .lit .u64 (.ofNat b) =>
+    bif Nat.blt a 0x100000000 && Nat.blt b 0x100000000 then some (.flit (b * 0x100000000 + a)) else none
+  | a, b => halfF a b
+
+def halfO : Option T → Option T → Option T
+  | some a, some b => halfL a b
+  | _, _ => none
+
+def loR (f : T) : T := .cast .u32 (.raw f)
+def hiR (f : T) : T := .cast .u32 (.tot .shr .u64 (.raw f) (.lit .u64 32))
+
+def pickD (D : Defs) (i : T) : Nat → Cells → Option T
+  | k, a :: b :: Z => (halfO a b).bind fun f => match Z with
+    | [] => some (foldA D f)
+    | _ :: _ => (pickD D i (k + 1) Z).map fun r => fold D (.sel (isIdx D i k) (foldA D f) r)
+  | _, _ => none
+
+def setP (n : Option T) (Z : Cells) : Cells := n.map loR :: n.map hiR :: Z
+
+def setD (D : Defs) (i x : T) : Nat → Cells → Cells
+  | k, a :: b :: Z => setP ((halfO a b).map fun f => fold D (.sel (isIdx D i k) x (foldA D f))) (setD D i x (k + 1) Z)
+  | _, [_] => [none]
+  | _, [] => []
+
+def spotD (S : MEnv) (D : Defs) (size : Nat) (off : E) : Option Spot :=
+  match off with
+  | .lit o => bif Nat.beq (o % 8) 0 && Nat.ble (o + 8) size then some (.at (o / 4)) else none
+  | e => bif Nat.ble 3 (zE S e) then (xE S D e .x).map fun t => .dyn (bin D .shr .u64 t (lit .u64 3)) else none
+
+def ldD (S : MEnv) (D : Defs) (Z : Cells) (size : Nat) (w : Width) (off : E) : Option T :=
+  match w with
+  | .w => none
+  | .x => match spotD S D size off with
+    | some (.at k) => (halfO (Cells.at Z k) (Cells.at Z (k + 1))).map .raw
+    | some (.dyn i) => (pickD D i 0 Z).map .raw
+    | none => none
+
+def stD (S : MEnv) (D : Defs) (Z : Cells) (size : Nat) (w : Width) (off v : E) : Option Cells :=
+  match w with
+  | .w => none
+  | .x => match spotD S D size off, xE S D v .x with
+    | some (.at k), some t => some (Cells.put (Cells.put Z k (loR (argF D t))) (k + 1) (hiR (argF D t)))
+    | some (.dyn i), some t => some (setD D i (argF D t) 0 Z)
+    | _, _ => none
 
 end A64Stave

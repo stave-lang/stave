@@ -76,16 +76,55 @@ theorem getR_entry (locs : List Nat) (l : List Width) (j k : Nat) :
         · rw [show j + (i + 1) = j + 1 + i by omega]; exact h2
         · rw [show j + (i + 1) = j + 1 + i by omega]; exact h3
 
+theorem getR_heldArgs (l : List (Nat × RV)) (g : Sig) (k : Nat) (hk : k < 128) : getR (l ++ heldArgs g) k = getR l k := by
+  induction l with
+  | nil =>
+    show getR (heldArgs g) k = .init k
+    unfold heldArgs
+    generalize ((List.range g.args.length).map g.key).filter (fun r => g.keep.contains r) = q
+    induction q with
+    | nil => rfl
+    | cons a t ih =>
+      rw [List.map_cons]
+      unfold getR
+      rw [ite_eq_right (by omega)]
+      exact ih
+  | cons p t ih =>
+    rw [List.cons_append]
+    unfold getR
+    rw [ih]
+
+theorem entry_cap (g : Sig) (k b : Nat) : getR (entryRegs g.locs g.args 0 ++ heldArgs g) k ≠ .low (.lit b) := by
+  have h1 (l : List Width) (i : Nat) : ∀ p ∈ entryRegs g.locs l i, p.2 ≠ .low (.lit b) := by
+    induction l generalizing i with
+    | nil => intro p hp; cases hp
+    | cons w t ih =>
+      intro p hp
+      unfold entryRegs at hp
+      rw [List.mem_cons] at hp
+      rcases hp with rfl | hp
+      · cases w <;> simp only [entRV] <;> split <;> nofun
+      · exact ih _ p hp
+  intro h
+  have h2 := getR_mem h nofun
+  rw [List.mem_append] at h2
+  rcases h2 with h2 | h2
+  · exact h1 _ _ _ h2 rfl
+  · unfold heldArgs at h2
+    rw [List.mem_map] at h2
+    obtain ⟨a, _, e⟩ := h2
+    cases e
+
 theorem entRV_lt {i k : Nat} {w : Width} (h : k < 64) : entRV i k w = resRV i w := by
   cases w <;> exact ite_eq_left h
 
 theorem entRV_ge {i k : Nat} {w : Width} (h : 64 ≤ k) : entRV i k w = fresRV i w := by
   cases w <;> exact ite_eq_right (by omega)
 
-theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : State} {as : List Val}
-    (hc : u.check ps = true) (hp : Pre img base u.sig.depth s0) (hw : as.map Val.wd = u.sig.args) (ha : ArgsAt s0 as u.sig.locs) :
+theorem entry_on {img : Mem} {base : BitVec 64} {u : Fn} {s0 : State} {as : List Val}
+    (hc : u.shapeOk = true) (hp : Pre img base u.sig.depth s0) (hw : as.map Val.wd = u.sig.args) (ha : ArgsAt s0 as u.sig.locs) :
     At u base s0 0 as noMem s0 := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := shape_ok (check_ok hc).1
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := shape_ok hc
   refine ⟨_, h1, hw, ⟨fun ρ' hρ => ?_, fun o b ho => by cases ho⟩, ?_⟩
   · have hlen : as.length = u.sig.args.length := by rw [← hw, List.length_map]
     have val (i : Nat) (w : Width) (h : u.sig.args[i]? = some w) :
@@ -101,8 +140,9 @@ theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : 
       · have h9 := congrArg (·[i]?) hw
         simp only [List.getElem?_map, hi, Option.map_some, h, Option.some.injEq] at h9
         exact h9.symm
-    refine ⟨fun r hr => ?_, fun _ _ hk => (by cases hk), fun r => ?_, ?_, Nat.le_refl _, fun c hc => (by cases hc), fun a _ => rfl, fun a h => h⟩
-    · show RVok _ _ _ (getR (entryRegs u.sig.locs u.sig.args 0) r) _
+    refine ⟨fun r hr => ⟨?_, fun _ => rfl, fun b c => absurd c (entry_cap _ _ _)⟩, fun _ _ hk => (by cases hk), fun r => ⟨?_, fun _ => rfl, fun _ c => absurd c (entry_cap _ _ _)⟩, ?_, Nat.le_refl _, fun c hc => (by cases hc), fun a _ => rfl, fun a h => h⟩
+    · show RVok _ _ _ (getR (entryRegs u.sig.locs u.sig.args 0 ++ heldArgs u.sig) r) _
+      rw [getR_heldArgs _ _ _ (by omega)]
       rcases getR_entry u.sig.locs u.sig.args 0 r with h | ⟨i, w, g1, g2, g3⟩
       · rw [h]
         exact (keyReg_lt s0 (show r < 64 by omega)).symm
@@ -121,7 +161,8 @@ theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : 
           show gpr s0 r = (ρ' i).at64 ∧ (gpr s0 r).setWidth 32 = (ρ' i).at64.setWidth 32
           rw [g4, ← keyReg_lt s0 (show r < 64 by omega), show keyReg s0 r = v from g5]
           exact ⟨rfl, rfl⟩
-    · show VOk _ _ (getR (entryRegs u.sig.locs u.sig.args 0) (vkey r)) _
+    · show VOk _ _ (getR (entryRegs u.sig.locs u.sig.args 0 ++ heldArgs u.sig) (vkey r)) _
+      rw [getR_heldArgs _ _ _ (by unfold vkey; omega)]
       rcases getR_entry u.sig.locs u.sig.args 0 (vkey r) with h | ⟨i, w, g1, g2, g3⟩
       · rw [h]
         exact (low64_key s0 r).symm
@@ -146,6 +187,10 @@ theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : 
   · rw [hp.pc]
     unfold pcOf
     simp
+
+theorem entry_at {img : Mem} {base : BitVec 64} {u : Fn} {ps : List Prog} {s0 : State} {as : List Val}
+    (hc : u.check ps = true) (hp : Pre img base u.sig.depth s0) (hw : as.map Val.wd = u.sig.args) (ha : ArgsAt s0 as u.sig.locs) :
+    At u base s0 0 as noMem s0 := entry_on (check_ok hc).1 hp hw ha
 
 theorem mk_setup {img : Mem} {base : BitVec 64} {callee : Nat → BitVec 64} {u : Fn} {ps : List Prog} {C : Calls} {s0 : State}
     (hc : u.check ps = true) (hpl : ∃ data, Placed img base u.code callee data ∧ Holds img u.data data) (hcal : CalleesOk img callee u C)
@@ -317,6 +362,15 @@ def EqAt (u : Fn) (ps : List Prog) (C : Calls) (F : Blocks u.sig.ret) (h : Nat) 
 theorem eqs_of {u : Fn} {ps : List Prog} {C : Calls} {F : Blocks u.sig.ret} (h : AllIn (EqAt u ps C F) (List.range u.heads.length)) :
     Eqs u ps C F :=
   fun j as m hj hw => (h.use (List.mem_range.2 hj)).use (P := fun as => ∀ m, F j as m = _) hw m
+
+def HeadAt (u : Fn) (ps : List Prog) (h : Nat) : Prop :=
+  ((u.block h).is (body ps h) && (jumps (body ps h)).all fun j => decide (j.2 = paramsAt u j.1)) = true
+
+theorem check_of {u : Fn} {ps : List Prog} (h0 : (u.shapeOk && ps.length == u.heads.length) = true)
+    (h : AllIn (HeadAt u ps) (List.range u.heads.length)) : u.check ps = true := by
+  unfold Fn.check
+  rw [h0, Bool.true_and, List.all_eq_true]
+  exact fun j hj => h.use hj
 
 theorem least_of {u : Fn} {ps : List Prog} {C : Calls} {F : Blocks u.sig.ret}
     (h : AllIn (EndsAt u ps C F) (List.range u.heads.length)) : Least u ps C F :=

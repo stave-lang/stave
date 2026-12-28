@@ -39,7 +39,7 @@ theorem base_ok {u : Fn} {ρ : Env} {s0 : State} {st : St} {s : State} (h : Core
     exact h.sp
   · rename_i h31
     rw [readGprSp_eq _ _ _ h31, readGpr_eq]
-    have hv := h.regs r.toNat (toNat_lt h31)
+    have hv := (h.regs r.toNat (toNat_lt h31)).1
     split at hb
     · rename_i k' heq
       cases hb
@@ -127,7 +127,7 @@ theorem frameI_ok {u : Fn} {s0 : State} {ρ : Env} {st st' : St} {m : Mem} {s : 
         write_pc _ _ _ _, ⟨fun ρ' hρ => ?_, hr.zone.of_mem (write_mem _ _ _ _)⟩, rfl⟩
       have hcore := hr.core ρ' hρ
       refine hcore.of_same ?_ ?_ (hcore.vec.put (write_vregs _ _ _ _) _ _) ?_ hcore.spLe (write_mem _ _ _ _) rfl
-      · refine regs_put (x := gpr s rm.toNat) hcore.regs (fun _ => hcore.regs _ (toNat_lt hm31)) (fun j => ?_)
+      · refine regs_put (x := gpr s rm.toNat) hcore.regs (fun _ => (hcore.regs _ (toNat_lt hm31)).1) (fun j => ?_)
         rw [gpr_write]
         rfl
       · intro c g hf

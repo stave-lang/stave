@@ -38,6 +38,8 @@ def condOf : Arm64.Cond → Cond
   | .al => .al
   | .nv => .nv
 
+def scaleLit (k : Nat) : Nat := (1023 - k) * 2 ^ 52
+
 def cmpFl (e : E) : Fl :=
   .cc (.cmp .ne .w e (.lit 0)) (.cc (.cmp .ne .w e (.lit 1)) (.cc (.cmp .ne .w e (.lit 2))
     (.cc .ff (.log .w (.lit 0)) 3#4) 2#4) 6#4) 8#4

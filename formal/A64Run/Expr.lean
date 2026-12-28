@@ -41,8 +41,13 @@ def sdiv {n : Nat} (a b : BitVec n) : BitVec n :=
 def ror {n : Nat} (a : BitVec n) (k : Nat) : BitVec n :=
   (a >>> k) ||| (a <<< (n - k))
 
+def evBit (op : BitOp) (w : Width) (v : BitVec w.bits) : BitVec w.bits :=
+  match w with
+  | .w => (evalBitOp op .w (v.setWidth 64)).setWidth 32
+  | .x => evalBitOp op .x v
+
 inductive Bin where
-  | add | sub | mul | and | or | xor | udiv | sdiv | shl | shr | sar
+  | add | sub | mul | and | or | xor | udiv | sdiv | shl | shr | sar | ror
   deriving DecidableEq, Repr
 
 inductive E where
@@ -54,6 +59,7 @@ inductive E where
   | low (a : E)
   | sx (a : E)
   | mulh (signed : Bool) (a b : E)
+  | bit (op : BitOp) (a : E)
   deriving DecidableEq, Repr
 
 def evBin {n : Nat} (o : Bin) (a b : BitVec n) : BitVec n :=
@@ -69,6 +75,7 @@ def evBin {n : Nat} (o : Bin) (a b : BitVec n) : BitVec n :=
   | .shl => a <<< (b.toNat % n)
   | .shr => a >>> (b.toNat % n)
   | .sar => a.sshiftRight (b.toNat % n)
+  | .ror => if b.toNat % n = 0 then a else ror a (b.toNat % n)
 
 def evShi {n : Nat} (o : ShiftKind) (a : BitVec n) (k : Nat) : BitVec n :=
   match o with
@@ -88,6 +95,7 @@ def E.ev (ρ : Env) : E → (w : Width) → BitVec w.bits
   | .sx a, w => (a.ev ρ .w).signExtend w.bits
   | .mulh false a b, w => of64 w (umulh (a.ev ρ .x) (b.ev ρ .x))
   | .mulh true a b, w => of64 w (smulh (a.ev ρ .x) (b.ev ρ .x))
+  | .bit op a, w => evBit op w (a.ev ρ w)
 
 inductive Cmp where
   | eq | ne | ult | ule | slt | sle

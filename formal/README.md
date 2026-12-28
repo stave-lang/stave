@@ -72,7 +72,7 @@ code owes:
 | `X64` | pure Lean decoder, state and one-step semantics for the integer, stack, branch and small `xmm` move subset of x86-64 that the compiler emits in leaf functions; unknown encodings and undefined flags are not executable. Compared with a CPU by exe `x64test` |
 | `A64Run` | lifts the words of an AArch64 function to a Lean model of its result, with a checker and the theorem that the old bytes return what the model says; exes `a64lift` and `a64fpmem` |
 | `A64Stave` | prints the model as Stave, checks the IR of that text against the model, and joins both proofs: old bytes and IR give the same result; exes `a64print`, `a64join`, `a64refine`, `a64check`, `a64mutate` |
-| `A64Safe` | certificates that a lifted model always gives a result and that no hidden trap is reached, and a search for inputs that show the opposite; exe `a64safe` |
+| `A64Safe` | certificates that a lifted model always gives a result and that no hidden trap is reached, and a search for inputs that show the opposite; exe `a64safe`. For functions that read and write buffers of the caller or call unknown code: exe `a64outside` |
 | `Core` | the few types of `std` and `runtime` that own raw memory: lent slots, nodes of the ordered map, free lists, a heap, a value computed once; each with the wrong uses that break it |
 | `A64` | pure Lean decoder, state, direct step semantics for the integer, branch, load/store, pair, exception-generating, and `NZCV` subset of AArch64, and `OutsideQ`/`OutsideA` query/resumption semantics (`applyOutside`, `localOutside`, `stepWith`) for atomics, barriers, hints, PAC/BTI, cache/TLB maintenance, `eret`, and general system registers (FP/NEON/SVE excluded); exe `a64test` |
 | `Arm64` | 248-constructor AArch64 subset (including selected `SimdFp` operations; unmodeled encodings such as `fsqrt`, `fmsub`, `fcvt`, `movi`, `ld1`, `prfm`, and vector FP decode as `none` and trap as `Undefined`), canonical encode/decode round-trip proofs, `EL0..EL3` / VMSAv8-64 MMU / TLB / GICv3 / SMMUv3 system model (not validated against hardware, unused by the compiler), and `A64Bridge` state/encoding/event and spot-step correspondence lemmas from `A64`; exes `arm64oracle` and `a64fp` |
@@ -1439,21 +1439,40 @@ model, a Lean function on 32 and 64 bit words. The model is printed as Stave, th
 theorem each join the old bytes to the model and the model to that IR.
 
 ```
-cd formal; lake build A64Stave a64print a64join a64safe
+cd formal; lake build A64Stave A64Safe a64print a64join a64safe a64outside
 python3 A64Stave/chain.py OLD.o f g --sigs functions.json --out DIR --stave STAVE --std STD_DIR
 ```
 
 writes `DIR/port/src/ops.stv` (Stave), `DIR/port.ir`, `DIR/port.lean` (the theorems, checked by Lean) and `DIR/port.tsv`: one row for each function, with the
 reason when it is refused. The lifter names the instruction, the IR checker the block of the old code and the value in the Stave text where it stopped.
 A refused function stays in `ops.stv` below a line `// not proved: ..`. With `--vm NAME` the compiler runs in that `lima` machine. More than 500 functions
-are split over several Lean files (`--split`). `functions.json` names the C types: `u8` to `u64`, `i8` to `i64`, at most eight arguments. More options:
+are split over several Lean files (`--split`). `functions.json` names the C types: `u8` to `u64`, `i8` to `i64`, `f64`, at most eight arguments. Without it the types come from the debug
+information of the object, and `DIR/port.sigs.json` lists what was read there; `--sigs` wins. A type without a rule (`pointer to u32`, `struct pair`, `f32`) is named as the reason. A function that
+the compiler made from another one (`f.isra.0`, `f.part.0`) gets the result type of that one, and its arguments are the registers that its code reads. More options:
 
 - `--typed` adds an entry `NAME_typed` with the signed and narrow C types, which casts and calls the function on register words.
 - `--safety` writes `port.safety.tsv` and `port.safety.lean`: one row for each place that can stop the model (access outside the function's own frame area,
   read of a byte nobody wrote, loop without end) or that hides what Stave traps (divisor 0, `MIN / -1`, shift amount not below the width, `brk`),
-  with a proof for all inputs, an input that shows it, or `unknown`. An index that can go from one local array to the next (`crosses`), or to a place that the code
-  also uses with a constant offset (`beside`), has a row too. Rows `hint` (`wrap`, `arrays`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
+  with a proof for all inputs, an input that shows it, or `unknown`. Two more rows speak about the borders between local arrays, which are not in the binary and are guessed from the bytes that
+  each index can reach and from the base registers. `crosses`: the index goes past a place where one array may end and the next begin. It is `proved` (the index stays in the bytes that the row
+  names) or `unknown`, with arguments that go past the border when some were found; never `input`, because right code can have the same instructions. `beside`: the index reaches a place that
+  other instructions use with a constant offset or begin at, or a store goes one element past what is ever read there, with the verdict `if_one_array`: for all inputs it stays in the bytes that the row names, and that is no error only if those bytes are one array. A row `end`
+  that is `unknown` with arguments means that no end was found in 20,000 rounds and no state was seen twice; the loop may only be long. A row `callee` with an address of another function says whether a call from here reaches that listed
+  place: `proved` for the arguments that are passed here, `input`, or `unknown`. Rows `hint` (`wrap`, `arrays`, `fdiv`, `to_int`) are no verdict: the last two say what a float division by zero
   and a float to integer conversion out of range give. Neither traps.
+- The search for an input counts its work in loop rounds, not in seconds, so the same request gives the same table on each machine. When the limit was reached, each `unknown` row says so.
+- A folder in place of `OLD.o` with `--all` means every function of every `.o` file in it. More than 500 functions are worked on in blocks (`--block`, 60 functions with their callees),
+  `--jobs` of them side by side. A block that fails or is late does not stop the others, and a run that was stopped goes on where it was when it is started again: a result counts
+  as long as the words, the callees, the tools and the options are the same. `--only-safety` makes the table of `--safety` alone and needs no compiler.
+- Functions with a pointer argument, or with a callee that is not in the given objects, have no Stave text and are counted as refused. When `a64outside` is built, `--safety` adds rows for them:
+  `access` for each load and store through a pointer, and `outside`, `proved` only when Lean accepts a theorem that names what the caller has to keep. For that the length of a buffer
+  is needed, which debug information does not have: write `{"ptr": "u32", "len": 1}` (argument 1 counts the elements) or `{"ptr": "u32", "count": 10}` into a copy of `port.sigs.json` and
+  give it with `--sigs`. These rows say nothing about divisions, shifts or the end of the run, so the row `model` stays and the function is never counted under all proved. A function that `a64safe`
+  refuses for another reason goes to `a64outside` too; when both refuse, the row `model` has the reason of the second.
+- `port.summary.tsv` counts the functions (joined; for `--safety` all proved, proved if an area is one array, an input, unknown, refused) and every reason, with the smallest function that has it. A time limit is a reason
+  of its own (`no answer in N s`), never an answer. The exit code is 0 when everything is proved, 1 when not, 2 when a step failed. With `--safety` that counts every row of every
+  function, callees too; with `--no-lean` nothing is proved and the code is not 0.
+- The last column `source` of both tables is the file and line of `.debug_line`. It is empty for a stripped object, and nothing depends on it.
 - `A64Stave/refine.py` is for clean Stave written by hand: it states that its IR gives the result of the model `old_f`, and joins that to the old bytes. The proof is
   yours; `Refine*.lean` has the rules and tactics, `Test/RefineCorpus.lean` and `Test/RefineOwn.lean` 21 examples.
 - `A64Run/lift.py` stops at the model and its theorem `f.correct`. It writes no Stave text.
@@ -1462,14 +1481,22 @@ are split over several Lean files (`--split`). `functions.json` names the C type
 
 | Theorem | Says |
 |---|---|
-| `A64Run.meets_ok` (per function `f.meets`, `f.correct`) | `Fn.check` accepted the words and the model. If the model gives `r`, the old bytes, loaded at an aligned address, with the stack frame mapped and apart from the code, run to the return address with `r` in `x0` or `d0`. `sp`, `x19` to `x30`, the low halves of `v8` to `v15`, the other registers in the list `keep` and all memory outside the frame are as at the call. If the function has no local array (`exact`) and the model gives nothing, the machine runs for ever |
+| `A64Run.meets_ok` (per function `f.meets`, `f.correct`) | `Fn.check` accepted the words and the model. If the model gives `r`, the old bytes, loaded at an aligned address, with the stack frame mapped and apart from the code, run to the return address with `r` in `x0` or `d0`. `sp`, `x19` to `x30`, the low halves of `v8` to `v15`, the other registers in the list `keep` (every `x` and `v` register that neither the function nor a callee writes, of `v` the low half) and all memory outside the frame are as at the call. If the function has no local array (`exact`) and the model gives nothing, the machine runs for ever |
 | `A64Stave.same_of`, `joined_of` (`old_f.joined`) | in addition `A64Stave.check` accepted the IR. If the model gives `r`, the IR returns `r` for every memory and leaves it as it is, or stops with a stack overflow at a call. If an exact model gives nothing, the IR never ends either |
 | `A64Stave.bytes_ir_of` (`old_f.bytes_ir`) | the same for an exact function, without the model in the statement |
-| `A64Stave.entry_of` (`old_f.typed`) | the same for the entry with the C types, for registers that hold the extended arguments |
+| `A64Stave.entry_of`, with floats `entry_F` (`old_f.typed`) | the same for the entry with the C types, for registers that hold the extended arguments; an `f64` result is equal in the sense of `Near64` |
 | `A64Stave.refined_joined`, `refined_bytes` (`old_f.port_joined`, `old_f.port_bytes`) | the same for clean Stave whose IR was proved to follow the model |
 | `A64Safe.total_of` (`old_f.never_none`, `old_f.returns`) | a certificate was accepted: the model gives a result for every input, so the old bytes always return |
 | `A64Safe.strict_ok`, `quiet`, `finishes` (`old_f.strict`, `old_f.guarded`, `old_f.ends`) | every run of the model with marks ends, or stops only at a listed place |
-| `A64Safe.shows_of` (`old_f.shift_64` and so on) | on this input the run stops at this address for this reason |
+| `Strict`, `Guarded`, `Ends` with the lists `cross` and `near` | the same, and at each instruction in a list the access stays inside the area `[a, b)` that stands beside its number, or the place is listed. The areas are a guess of the program: that one of them is an array is not in the bytes. A row whose area holds a place that may belong to another array says `if_one_array` and never `proved` |
+| `A64Safe.raised_iter` (inside `certified`) | code without optimization keeps each variable in a stack cell. A certificate can name cells for each loop head; the checker then works on a copy of the model in which those cells are parameters of the head. If the copy ends or stops at a listed place, the model does the same. A store through an index has to stay in the byte range that the certificate gives it (`room`), away from the cells, or the cells are forgotten there |
+| `A64Safe.within_of`, `ends_within_of` (`old_f.within_g`) | for arguments of `g` that meet the statement (a range for each one, and facts such as "the low 22 bits are 0"), `g` stops at none of the places that are not listed. The certificate of the caller shows that its call passes such arguments (list `needs` in `old_f.strict`) |
+| `A64Safe.shows_of` (`old_f.shift_64` and so on) | on this input the run stops at this address for this reason. For `crosses` and `beside` the reason is only that the access leaves the area named in the theorem |
+| `A64Run.calls_plain`, `calls_out` | `OFn.check` accepted the words and a model that has the memory of the caller as a value. If the model gives a result and a new memory, the old bytes return with this result, the lent memory holds the new bytes, and `sp`, `x19` to `x30`, the low halves of `v8` to `v15`, the code and the set of mapped addresses are as at the call. When the model is out of rounds after `k` of them, the machine has made `k` steps without a stop. With unknown callees, `calls_out` has the hypothesis `Strange`: there is a list of answers that the callees really gave in this run, one after the other (`Heard`), it does not run out, and with it the model gives what the machine does |
+| `A64Safe.fine_plain`, `fine_ask` (`f.outside`) | in addition no run of the model, however long, leaves the buffers that the signature gives |
+| `A64Safe.Fine.ends` | when the machine stops, the model has given the result of the machine, or has read a byte of the function's own frame that nobody wrote |
+| `A64Safe.Fine.whole` (`f.whole`) | no block of the model reads or writes the own frame through a computed address, so that second case cannot happen. Without `f.whole` the row says so |
+| `A64Safe.stops_run` (`f.leaves`) | from this start state the machine stops at this load or store: the address is not mapped |
 
 The heads, the printed text, the certificates and the inputs are found by programs that nobody has to trust: a wrong one is refused.
 
@@ -1478,36 +1505,78 @@ Functions with `f64`, in their own code or in a callee, get `old_f.joined` and `
 NaN; compares, conversions from and to integers, negation, `abs` and the copy of the bits between `f64` and `u64` give exactly the result of the ARM model.
 The results of the function are then equal bits, or both a quiet NaN (`Near64`). No theorem says which NaN comes back.
 
+### Buffers of the caller and unknown callees
+
+`a64outside DIR` reads one line for each function, `fn NAME RESULT COUNT ARGUMENTS.. cc CALLEES.. WORDS..`, and writes `DIR/rows.tsv` and `DIR/NAME.lean`. An argument is `w`, `x`, `d`, a pointer
+to elements counted by another argument (`p4@1`: 4-byte elements, argument 1 counts them), to a fixed number (`p4*10`), or without a length (`p4`). `+8:p4*10` after a pointer: at byte 8 of its buffer stands a pointer to ten elements of 4 bytes. A callee is `!NAME`: unknown code; the name of a call or a jump to a PLT stub
+comes from the relocation of its GOT cell.
+
+Data of the program outside the function is lent memory with unknown content: `$SIZE` or `*BYTES` for an object, `#K:OBJECT:OFFSET` or `@K:OBJECT:OFFSET` for the address `K` that an instruction names. Rows call it `g0`, `g1`.
+The size is the size of the symbol. A relocation against a section, and every address in a linked program, does not say which variable is meant: compilers reach several variables from one address.
+For these `^OBJECT:SECTION:OFFSET:SIZE:GUESS` gives the place in the section. When a run leaves such an object and stays in its section, the whole section is taken as one buffer, and the row says that an index from one
+variable into the next is not seen. `GUESS` is 1 when no symbol covers the address; the object then ends at the next symbol, and the row says so. No byte is lent memory and a known constant at once.
+
+- Row `access`: one for each load and store through a pointer argument, with the compares before it, and for each compare whether other places are reached when its branch is changed.
+  That is a test on sample inputs, never a verdict: the row is a `hint`.
+- Row `outside`: `open` when `NAME.lean` holds the theorem `NAME.outside`. With `check=SECONDS` as second argument, under `lake env`, the program gives the files to Lean and writes `proved`
+  when Lean accepts the theorem with the three axioms, `unknown` when it refuses or does not answer in that time; `NAME.more`, when it exists, is a second try with more relations.
+  The row names what the theorem assumes. `input` when an input leaves the buffer: the theorem is `NAME.leaves`, or the row says that there is none. `unknown` in all other cases, with the reason.
+
+Hypotheses of `NAME.outside`, all in the statement: the frame is mapped and apart from the code (`Pre`); the lent memory is mapped, apart from the frame and from the code (`Lends`), and contains the
+buffers (`Covers`), the objects of the program among them (`GMapOk` ties their addresses to the instructions); no buffer goes past the end of the address space; a pointer named in a field is there at the start (`dwordAt`) and, when the function
+stores, its buffer is apart from its slot. Buffers may overlap each other. For each unknown callee `Strange` says that it returns, keeps `x19` to `x30`, `sp`, the low halves of
+`v8` to `v15`, the bytes of the caller's frame, the code and what is mapped. It may change all other memory and registers. The row of such a function names the callee and this assumption. A function
+that gives a callee an address of its own frame is refused.
+
+- Nothing says that such a function ends. The model has a number of rounds, and the theorem holds for each number.
+- No Stave text is made for these functions, and callees with a known body count as unknown.
+- `unknown`: an access through a pointer that was loaded from memory and that no field describes.
+- Refused or `unknown`: flags that a second branch reads when a store stands between the two branches, vectors, `f32`, stores of a stack address, relations that are not linear.
+- `A64Run/{Out,OutStep,OutRule,OutLift,OutSound}.lean`: model, checker and theorem. `A64Safe/{OutVc,OutVcOk,OutEnd}.lean`: the conditions for each block and the theorem. `A64Safe/OutHit.lean`: the machine run
+  of an input. `A64Run/OutPlan.lean` and `A64Safe/{OutInv,OutPick,OutText,OutGuard,OutRow,OutMain}.lean`: search and printing; not trusted. `A64Safe/OutTest.lean`: examples and planted faults.
+
 ### What is not proved
 
-- The ARM model is trusted: `A64`, and in addition `A64Run/VecM.lean` (vector constants and their stores) and `A64Run/FloatM.lean` (scalar
+- The ARM model is trusted: `A64`, and in addition `A64Run/VecM.lean` (vector constants, their stores and loads, `fneg`, `addp`, `mvn`, `dup`, `cmeq` and `umaxp` in one shape each, `ucvtf` with a scale, and `fcmge` and `fcmgt` of two doubles) and `A64Run/FloatM.lean` (scalar
   floats, by `Arm64.execSimdFp`, and loads and stores of `d` registers). `scripts/a64run/sign_cpu.sh`, `scripts/a64forms/run.sh`, `scripts/a64fp/check.sh`
   and `scripts/a64fp/memory.sh` compare model and rules with the CPU of an AArch64 Linux machine; `scripts/a64fp/plant.sh` plants faults that the comparison must find.
 - `FPCR` is 0 for the whole run; that is part of the machine definition and does not stand in the statements. The exception flags in `FPSR` are not described. The model `Arm64`
   lets a program write the bits 0 to 2 of `FPCR` (`FEAT_AFP`) and gives them no effect.
+- `next1` steps `paciasp` and `autiasp` with `x30` unchanged, modelling a CPU without pointer authentication. Nothing is claimed about a CPU that signs or authenticates return addresses. A row of `--safety` says so when the function, or for `a64safe` a function it calls, has one of the two; the table of
+  joined functions does not repeat it.
 - `FloatsOk` is an assumption about the compiler, taken from the rules of the language; `floats_possible` only shows that it can be met. The theorems hold for the IR text made for
   `aarch64-linux`. Nothing is claimed for x86-64: `a64join` refuses a function with floats when the IR is made for another target. A caller that runs with another rounding mode is outside.
-- A function whose result or branch depends on the bits of a NaN from an operation is refused. Also refused by the checker, and then marked `not proved`: `f64` cells of a local array with a
-  computed index, halves of a double kept in the frame across a loop head, and a loop whose IR block has fewer parameters than the model has loop variables. `old_f.live` and `--typed` are for
-  integer functions only.
-- The upper halves of the vector registers, and `v0` to `v7` and `v16` to `v31` beside the result, are not mentioned.
+- A function whose result or branch depends on the bits of a NaN from an operation is refused. A NaN from an operation may lie in the stack area when every access to that area has 8 bytes at a
+  multiple of 8 (`Area8`); in another stack area a stored value must have fixed bits, or the function is marked `not proved`.
+- The upper halves of the vector registers are not mentioned. A register that the function or a callee writes, beside the result and the saved ones, is not mentioned either.
 - For a function with a local array the theorems speak only of inputs for which the model gives a result, unless `--safety` proved `never_none`.
   `never_none` and `bytes_ir` stand in two files.
 - Old bytes do not contain the lengths of local arrays. In the model, in the printed Stave and in the theorems all arrays of a function are one area of the frame, so an index
   that leaves its array and stays inside that area is no error there: it reads or writes the neighbour as the old code does. `never_none` and `returns` do not exclude it.
-  `--safety` lists it where the index can reach another place that the code uses: `crosses`, and `beside`, which stays `unknown` because that place may be an element of the
-  same array. An index that only reaches padding has no row of its own.
+  `--safety` lists it where the index can reach another place that the code uses. `crosses` is written when another index ends or begins at the border and the shape does not look like one
+  array that is walked with a shift (`a[i - 1]`, `a[i]`); this is a rule of thumb. It can be wrong both ways: one array worked on in two halves can get a row `unknown`, and an index that only
+  reaches padding by more than one element, or a compiler that writes each access with its own constant offset, leaves nothing to be seen. `beside` has at best `if_one_array`, because the other place may be an
+  element of the same array.
+- The area begins above the saved registers. When the function keeps the address of an array, or an integer beside an array of doubles, in a slot below the lowest array, the area
+  begins at that array: the slots below are values of the model and no bytes, and the model gives no result for an index that would reach them.
 - `--safety` speaks about the machine words, not about the C source. What the compiler folded or removed is not in the table: `a / b == 0` becomes a compare, `a << 32` a
   constant, `a / -1` a negation, a variable that was never set disappears. Not every wrap of `+ - *` has a hint.
+- `--safety` computes a float operation only on constants. Of any other float result it knows the width, and of a compare that it is one of four values, so a shift
+  amount or an index that comes from a float often stays `unknown`.
 - `--safety`: the mark at each instruction that hides a trap comes from the list `sites` in `A64Safe/Quest.lean`; that the list is complete is not a theorem.
   The lifter refuses `brk`; the tool reads it as a jump to itself, so those rows speak of changed words. Rows `end` and `brk` with an input are answers of the program.
+- The types of a function, from `--sigs`, from the debug information or from the registers that the code reads: a theorem speaks about the registers that they name. A wrong type gives a
+  theorem about other registers than the C function uses, or a refusal, never a wrong theorem. Lines and files of `source` are not checked.
 - The way from Stave source to IR and from IR to machine code, the reader and printer of the IR, the ELF reader in `lift.py` and `objects.py`.
-- Constants outside the function: `adrp` and `ldr d` of one 8-byte constant are lifted. The constant is in `f.data`, and `f.Loaded` says that memory holds it at an
+- Constants outside the function: `adrp` with `ldr d` of an 8-byte or `ldr q` of a 16-byte constant is lifted. The constant is in `f.data`, and `f.Loaded` says that memory holds it at an
   address that these two words name. `lift.py` and `objects.py` take the bytes from the object file. They refuse a constant in a writable section, one that the linker
   writes (relocation) and one that another file can replace. That the program does not write to these bytes later is in `Pre`: they are there at each call. A linker that rewrites the
   two words (`--fix-cortex-a53-843419` can) makes a program for which `f.Loaded` does not hold.
-- Refused, with the reason: other data outside the function (tables, strings, 4 and 16 byte constants, constants in general registers), calls to code without a symbol, tail calls, recursion, structs and pointers as
-  parameters, arguments on the stack, `f32` and `f16`, `clz`, `rev`, `rbit`, byte and halfword loads and stores, vectors beyond a constant that is stored to the own frame.
+- Other read-only data (tables, strings, small constants) has no Stave text. `a64lift` and `a64safe` take it as `f.blobs`: a load at a fixed place gives its bytes, and `BlobAt` and `RMapOk` say that memory holds them. `a64safe` refuses a load
+  at a computed place; `a64outside` reads it as lent memory.
+- `clz`, `rbit`, `rev16`, `rev32`, `rev64` and a rotation by a register are lifted for `--safety`. They have no Stave text.
+- Refused, with the reason: writable data outside the function, calls to code without a symbol, a jump to a function that keeps less, uses more frame or returns another type, recursion, structs and pointers as
+  parameters, arguments on the stack, `f32` and `f16`, byte and halfword stores, byte and halfword loads beside the low end of a spilled value, vectors beyond a constant that is stored to the own frame or folded, and a compare of four equal lanes with a constant whose pairs differ.
 - The commands `lift_check`, `stave_check` and the tests with planted faults read definitions with `evalConst`, which is `unsafe`. It only chooses the
   terms; the kernel checks them. Some functions of the planner, the printers and the
   commands are `partial`. No theorem speaks about an `unsafe` or a `partial` definition.
@@ -1516,12 +1585,15 @@ The results of the function are then equal bits, or both a quiet NaN (`Near64`).
 
 - `A64Run/Spec.lean`: the machine run, start and end states, `Returns`, `Forever`, `Meets`. `A64Run/Expr.lean`: the language of the models.
 - `A64Run/Lift.lean`: the symbolic run and `Fn.check`. Rules in files of their own: `Sign.lean` (bit fields, signed products), `FloatE.lean` (scalar floats).
-- `A64Run/{ValI,Forms,SignSound,FloatSound}.lean`: value rules. `A64Run/{MemI,PtrI,VecI,FloatMem}.lean`: the own stack frame. `A64Run/{Block,Sound,Loop}.lean`: blocks, calls, the whole function.
-- `A64Run/Slots.lean`: the text form of a word whose immediate the linker fills in: `%page:RD:K`, `%ldrd:RT:RN:K` and the constants `=HEX`. `scripts/a64run/constants.py` tests the reader.
+- `A64Run/{ValI,Forms,SignSound,FloatSound}.lean`: value rules. `A64Run/Fix.lean`: a conversion with a scale is the conversion times a power of two. `A64Run/{MemI,PtrI,VecI,FloatMem}.lean`: the own stack frame. `A64Run/{Block,Sound,Loop}.lean`: blocks, calls, the whole function.
+- `A64Run/Slots.lean`: the text form of a word whose immediate the linker fills in: `%page:RD:K`, `%ldrd:RT:RN:K`, `%ldrq:RT:RN:K`, `%tail:K` and the constants `=HEX`. `scripts/a64run/constants.py` tests the reader.
 - `A64Run/{Plan,Print,Emit,Why}.lean`: finds heads and frame, prints the model, names the reason of a refusal; not trusted. `A64Run/Check.lean`: the command `lift_check`.
 - `A64Stave/{Check,Sound,Statement,Join}.lean`: the checker of the IR and its theorem. `A64Stave/{Find,Print,Loose}.lean`: certificate and Stave text; not trusted. `A64Stave/Typed.lean`: the typed entry.
 - `A64Stave/Test/`: functions from bytes to IR, and planted faults in words, heads, IR and model that must be refused.
-- `A64Safe/{Quest,Lin,Dom,Learn,Go,Run,Final}.lean`: the model with marks, the certificate checker and its proof. `A64Safe/{Find,Hunt}.lean`: search; not trusted.
+- `A64Stave/chain.py` runs the steps. `safety.py`: the step `--safety` in blocks, its store and the summary. `outside.py`: the rows of functions with pointers or unknown callees. `objects.py`, `dwarf.py`, `reads.py`: functions, types and lines of the objects.
+  `scripts/a64run/{blocks,debug,constants}.py` test these with made objects and stand-ins for the programs; they need neither Lean nor a compiler.
+- `A64Safe/{Quest,Lin,Dom,Learn,Go,Run,Final}.lean`: the model with marks, the certificate checker and its proof. `A64Safe/{Find,Hunt,Reach}.lean`: search,
+  `Reach` for the places that a call can reach; not trusted. `A64Safe/Trim.lean`: takes the facts out of a certificate that its proof does not need.
 
 ## `Ir.Eval`, `IrCode.Rules`, and `irlean`
 

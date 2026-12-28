@@ -26,6 +26,9 @@ def srcRV : RV → String
   | .frame k => s!".frame {k}"
   | .ptr k s e => s!".ptr {k} {s} ({srcE e})"
   | .page i => s!".page {i}"
+  | .roPage k b off => s!".roPage {k} {b} {off}"
+  | .ro b e => s!".ro {b} ({srcE e})"
+  | .gpage k e => s!".gpage {k} ({srcE e})"
   | .junk => ".junk"
 
 def srcRegs (l : List (Nat × RV)) : String :=
@@ -39,11 +42,29 @@ def srcSt (st : St) : String :=
 def srcHead (h : Head) : String :=
   s!"⟨{h.pc}, {ls srcW h.params}, {srcSt h.st}⟩"
 
+def srcMW : MemWidth → String
+  | .b => ".b"
+  | .h => ".h"
+  | .w => ".w"
+  | .x => ".x"
+
+def srcLoMem : LoMem → String
+  | .ldr mw signed w => s!".ldr {srcMW mw} {signed} {srcW w}"
+  | .str mw w => s!".str {srcMW mw} {srcW w}"
+  | .fldr => ".fldr"
+  | .fstr => ".fstr"
+
 def srcSlot : Slot → String
   | .word w => s!".word 0x{String.ofList (Nat.toDigits 16 w.toNat)}#32"
   | .call k => s!".call {k}"
   | .page rd k => s!".page {rd.toNat} {k}"
   | .loadD rt rn k => s!".loadD {rt.toNat} {rn.toNat} {k}"
+  | .loadQ rt rn k => s!".loadQ {rt.toNat} {rn.toNat} {k}"
+  | .tail k => s!".tail {k}"
+  | .addLo rd rn k => s!".addLo {rd.toNat} {rn.toNat} {k}"
+  | .adrAt rd k => s!".adrAt {rd.toNat} {k}"
+  | .memLo op rt rn k => s!".memLo ({srcLoMem op}) {rt.toNat} {rn.toNat} {k}"
+  | .litAt op rt k => s!".litAt ({srcLoMem op}) {rt.toNat} {k}"
 
 def srcSig (g : Sig) : String :=
   s!"⟨{ls srcW g.args}, {srcW g.ret}, {g.depth}, {ls toString g.keep}, {g.exact}, {ls toString g.locs}, {g.fret}⟩"
@@ -153,9 +174,14 @@ def unitSrc (callees : List Done) (f : String) (l : Lifted) : String :=
   let u := l.u
   s!"def {f}.code : List Slot :=\n  {wrapWords (u.code.map srcSlot)}\n\n" ++
   (if u.data.isEmpty then "" else s!"def {f}.data : List (BitVec 64) :=\n  {wrapWords (u.data.map fun v => s!"0x{hex16 v}#64")}\n\n") ++
+  (if u.blobs.isEmpty then "" else s!"def {f}.blobs : List (List (BitVec 8)) :=\n  {ls (fun bs => ls (fun b => s!"0x{String.ofList (Nat.toDigits 16 b.toNat)}#8") bs) u.blobs}\n\n") ++
+  (if u.rmap.isEmpty then "" else s!"def {f}.rmap : List (Nat × Nat × Nat) :=\n  {ls (fun (k, b, o) => s!"({k}, {b}, {o})") u.rmap}\n\n") ++
   s!"def {f}.unit : Fn where\n  code := {f}.code\n  sig := {srcSig u.sig}\n  lo := {u.lo}\n  size := {u.size}\n" ++
   s!"  heads := [\n    {",\n    ".intercalate (u.heads.map srcHead)}]\n" ++
-  s!"  callees := {ls (fun (d : Done) => s!"⟨{d.name}.unit.sig, {d.total}⟩") callees}\n" ++ (if u.data.isEmpty then "\n" else s!"  data := {f}.data\n\n")
+  s!"  callees := {ls (fun (d : Done) => s!"⟨{d.name}.unit.sig, {d.total}⟩") callees}\n" ++
+  (if u.data.isEmpty then "" else s!"  data := {f}.data\n") ++
+  (if u.blobs.isEmpty then "" else s!"  blobs := {f}.blobs\n") ++
+  (if u.rmap.isEmpty then "" else s!"  rmap := {f}.rmap\n") ++ "\n"
 
 def vals (ps : List (String × Width)) : String :=
   ls (fun (p : String × Width) => s!"{srcW p.2} {p.1}") ps
