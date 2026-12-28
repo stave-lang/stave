@@ -67,6 +67,8 @@ code owes:
 | `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
 | `X64Leaf` | the same for x86-64 leaf functions against `Ir` and `X64`; exe `x64leaf` |
 | `Leaf` | what both share: the IR step for arithmetic that traps, and the contract of a function that is called, with a closing theorem for functions that call each other |
+| `Wasm` | WebAssembly as the compiler writes it for `wasm32`: reader and writer of the binary format, types, one step, the `v128` instructions, and the instruction sequence of each vector operation of the IR; exe `wasmtest` |
+| `WasmLeaf` | compares the last IR text of a release program with its `wasm32` module, functions with calls included, up to a theorem about the run from `_start`; exe `wasmleaf` |
 | `X64` | pure Lean decoder, state and one-step semantics for the integer, stack, branch and small `xmm` move subset of x86-64 that the compiler emits in leaf functions; unknown encodings and undefined flags are not executable. Compared with a CPU by exe `x64test` |
 | `A64Run` | lifts the words of an AArch64 function to a Lean model of its result, with a checker and the theorem that the old bytes return what the model says; exes `a64lift` and `a64fpmem` |
 | `A64Stave` | prints the model as Stave, checks the IR of that text against the model, and joins both proofs: old bytes and IR give the same result; exes `a64print`, `a64join`, `a64refine`, `a64check`, `a64mutate` |
@@ -1117,6 +1119,73 @@ The other files are about calls. No checker accepts a function with a call yet; 
 An overflow of the stack counts only when the machine faults in the guard area and the frames of the calls do not fit into the free stack. The sizes of the frames are
 given with the program, and the contract demands only that they are large enough. A checker for calls has to compare them with the code. An IR run may stop with
 `stackOverflow` at any call, so a trap of that kind without a site is no answer of the machine.
+
+## `Wasm` and `WasmLeaf`
+
+### The module and one step (`Wasm/`)
+
+`Module.load` takes the bytes of a module only if they are exactly what `Module.write` gives for the result, so the writer defines what a file means and the reader is
+not trusted (`load_ok`, `load_only`). `Module.valid` is the validation algorithm of the specification. `Module.safe` proves that a valid module without imports never gets
+stuck and returns values of the declared types, for each permitted answer from outside (`memory.grow`, the bits of a NaN).
+
+Not proved: that `step` is the step of the specification. It was written from the text of WebAssembly 3.0. `wasmtest` compares it with `node`: one instruction at a time,
+the types, and whole programs from `_start`.
+
+```
+lake build wasmtest
+sh scripts/wasmtest/run.sh [FOLDER NAME...]
+.lake/build/bin/wasmtest read FILE.wasm...
+sh scripts/wasmtest/start.sh STEPS FILE.wasm...
+```
+
+`Wasm/Vec*.lean` gives the meaning of the `v128` instructions that the compiler writes (`Vec.exec`) and, for the vector operations of the IR, the instruction sequence
+that stands for each, with a theorem that both give the same bytes: `_plain` for `wasm32` (lanes one by one in the frame), `_sound` for `wasm32+simd128`. Results that are a
+NaN are equal up to its bits. `wasmleaf` does not use these theorems yet. Missing: `vec.fma`, and `cast.try` with floats.
+
+### A module against its IR (`WasmLeaf/`)
+
+```
+stave build P --release --target wasm32 --names --dump=opt --dump-dir D -o X.wasm
+lake build wasmleaf
+.lake/build/bin/wasmleaf [--records | --summary] [--fn PATH] D/opt.txt X.wasm
+STAVE=<compiler> sh scripts/wasmleaf/corpus.sh FOLDER
+python3 scripts/wasmleaf/count.py .lake/build/bin/wasmleaf FOLDER
+python3 scripts/wasmleaf/planted.py .lake/build/bin/wasmleaf FOLDER PROGRAM...
+```
+
+`wasmleaf` pairs functions by the names in the module. A name is a hint: a wrong one can only refuse. It checks that the data segment holds the strings and statics of the
+IR, that the stack is 1 MiB or more and ends where the data begins, that each slot of the table leads to its function, and that the helpers for `_start`, exports and thunks
+only call their function. The module must export the memory, `_start` for `main` and each function with a symbol, under its name and to the helper that calls it, and nothing else.
+Each function is run with symbols in place of values, in the IR and in the module, from one cut point to the next: entry, joins, loop heads. The search for the cut points and for
+the sites of the traps is not trusted; its result is checked. A function is *accepted* when that check says yes, and *closed* when each function that it calls is closed as
+well; an indirect call counts each function whose address is taken. The exit code is 0 only when something was accepted and nothing refused.
+
+- `joined_goal`: an accepted function does in the module what the IR says, provided that the functions it calls do: same result, same memory, or a trap of the same kind.
+- `found_function`: for a closed function this proviso is gone. Recursion and runs that never end are covered.
+- `found_program`: what `program accepted` says. For `_start` and each other export, as the first call in a fresh instance: the module starts with the memory of the IR, and
+  the run ends as the function of the IR does, never ends as it never ends, or has used up its stack or its calls. The trap handler, `main` and the exported functions are
+  closed. The theorem also gives a world with the addresses of this module, so it is not empty.
+- `found_full`: what "used up its stack" means. At the start of some function less is left than its frame needs. The limits come from the IR and not from the module: the
+  lowest 1 KiB of the stack is for the trap handler, and a frame is no larger than `frameMost` of the function. A module with a larger frame or another floor is refused.
+
+The rest is the model of the module, the meaning of the IR text, and that the engine follows the specification. What "accepted" does not say:
+
+- Nothing is said about the module when the IR goes wrong (undefined behavior): `found_program` then only says that the module reaches some state.
+- At a trap the statement ends at the `unreachable` or at the call of the trap handler with the right kind. The handler is accepted and closed as a function of its own, so its
+  calls do what the IR says, but no theorem joins the two into one run. The line `closed` of another function does not count the handler; `program accepted` needs it.
+- An export that the host calls after another call, for example the text of the last panic after a trap, is covered as a function, not as a part of the same run.
+- "Its calls" is one number for the whole run: the engine gives up when that many calls are open. An engine whose limit depends on the size of the frames is not covered.
+- A release module passes -1 instead of a place at each trap. The checker says which trap of the IR it is; the module tells only the kind.
+- The theorem is for an engine that answers with the positive canonical NaN (`nanOf`). No accepted function has a float operation, so no other choice can occur in one.
+- That slices are shorter than 4 GiB is assumed by the compiler. Functions that need it are refused, because nothing shows it at a call yet.
+
+Refused: `memory.grow` and the start of the heap (so each program that allocates stays open), `copy_bytes`, structs and enums that go through memory at a call,
+floats, vectors, and some forms of saturating arithmetic.
+
+`planted.py` changes one thing at a time in a module, only in code that can run. Many such changes have no effect, for example the loss of a trap whose condition is never
+true. So each change that `wasmleaf` accepts is run in `node` (`same.mjs`) beside the function as it was, with the same arguments and memory. Another result, another trap,
+other bytes above the stack, or no end within 20 times the time of the function as it was (2 seconds at least) is a failure. Arguments for which the function as it was does not
+end in 2 seconds are left out and counted. A change at a place that no run reached is listed as `never reached`: there only the theorem speaks, not the test.
 
 ## `Ptx`, `PtxLeaf` and `PtxThreads`
 

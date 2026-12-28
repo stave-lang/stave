@@ -1,0 +1,27 @@
+enum Op { Add(i64), Mul(i64), Neg, Stop }
+
+fn step(o: Op, x: i64) -> i64 {
+    return match o {
+        Op.Add(k) => x +% k,
+        Op.Mul(k) => x *% k,
+        Op.Neg => 0 -% x,
+        Op.Stop => x,
+    };
+}
+
+fn name(d: u8) -> u8 {
+    return match d {
+        0 => b'a', 1 => b'c', 2 => b'x', 3 => b'q', 4 => b'z', _ => b'?',
+    };
+}
+
+fn main() -> i32 {
+    let mut x: i64 = 5;
+    x = step(Op.Add(2), x);
+    x = step(Op.Mul(3), x);
+    x = step(Op.Neg, x);
+    x = step(Op.Stop, x);
+    if x != -21 { return 1; }
+    if name(3) != b'q' { return 2; }
+    return 0;
+}

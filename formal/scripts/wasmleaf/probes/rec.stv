@@ -1,0 +1,20 @@
+rec fn fib(n: u32) -> u64 {
+    if n < 2 { return n as u64; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+rec fn even(n: u32) -> bool {
+    if n == 0 { return true; }
+    return odd(n - 1);
+}
+
+rec fn odd(n: u32) -> bool {
+    if n == 0 { return false; }
+    return even(n - 1);
+}
+
+fn main() -> i32 {
+    if fib(12) != 144 { return 1; }
+    if !even(10) { return 2; }
+    return 0;
+}

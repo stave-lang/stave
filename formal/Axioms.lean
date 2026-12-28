@@ -49,6 +49,8 @@ import Leaf.CloseOutside
 import Leaf.CloseDuoTotal
 import Leaf.CallLeaf
 import Leaf.CallA64
+import Wasm
+import WasmLeaf
 import A64Run
 import A64Stave
 import A64Stave.Test.All
@@ -63,7 +65,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `IrDrop, `Ptx, `PtxLeaf, `PtxThreads,
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf, `Wasm, `WasmLeaf, `IrDrop, `Ptx, `PtxLeaf, `PtxThreads,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `StaveExtracted, `StaveSpecs, `StaveProofs]
 
