@@ -50,6 +50,7 @@ pub struct Fact {
     pub a: bfacts_fold.Side,
     pub b: bfacts_fold.Side,
     pub sk: u8,
+    pub late: bool,
 }
 
 impl Copy for Fact {}
@@ -57,6 +58,7 @@ impl Copy for Fact {}
 pub struct FuncGraph {
     pub frm: vec.Vec<u32>,
     pub fact: vec.Vec<Fact>,
+    late: bool,
 }
 
 pub struct Cache {
@@ -131,7 +133,7 @@ pub fn asserted(m: &model.Module, ca: &mut Cache, targ: usize) -> u64 {
 }
 
 pub fn empty_graph() -> FuncGraph {
-    return FuncGraph.{ frm: vec.Vec::<u32>.new(), fact: vec.Vec::<Fact>.new() };
+    return FuncGraph.{ frm: vec.Vec::<u32>.new(), fact: vec.Vec::<Fact>.new(), late: false };
 }
 
 fn add_sides(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk: u32, after: u32, sk: u8, sa: u32, sb: u32, a: bfacts_fold.Side, b: bfacts_fold.Side, w: arith.I128, eq: u32) {
@@ -154,7 +156,7 @@ fn add_sides(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk
     // it is judged on its own facts.
     if ta.node == tb.node && (!arith.i128_is_neg(folded) || sk == witness.SRC_ARG) { return; }
     fg.frm.push(ta.node);
-    fg.fact.push(Fact.{ to: tb.node, blk: blk, after: after, eq: eq, w: folded, wop: wop, sa: sa, sb: sb, a: a, b: b, sk: sk });
+    fg.fact.push(Fact.{ to: tb.node, blk: blk, after: after, eq: eq, w: folded, wop: wop, sa: sa, sb: sb, a: a, b: b, sk: sk, late: fg.late });
 }
 
 pub fn add_le(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk: u32, after: u32, sk: u8, sa: u32, sb: u32, a: bfacts_fold.Side, b: bfacts_fold.Side, w: arith.I128, eq: u32) {
@@ -221,6 +223,19 @@ fn cond_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, c:
         // `v != v` never holds: stated as `v < v`, a self-edge (the checker reads it the same way).
         add_le(m, bm, fg, blk, after, sk, sa, sb, bfacts_fold.side_val(x), bfacts_fold.side_val(y), arith.i128_from_i64(-1), NONE);
     }
+}
+
+fn apart_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, c: bfacts_fold.Opnd, pol_in: bool, blk: u32, after: u32, sk: u8, sa: u32, sb: u32) {
+    let (ok_c, eff, _, x, y) = cond_cmp(m, bm, c, pol_in);
+    if !ok_c || eff != 5 { return; }
+    let (is_cy, cy) = bfacts_fold.small_const(m, bm, y);
+    let (is_cx, cx) = bfacts_fold.small_const(m, bm, x);
+    let v = if is_cy then x else y;
+    let zero = if is_cy then arith.i128_eq(cy, arith.I128_ZERO) else is_cx && arith.i128_eq(cx, arith.I128_ZERO);
+    if !zero || v.kind != model.O_VALUE { return; }
+    let (ok_t, sgn, _) = bfacts_fold.int_ty(m, bm, v.id);
+    if !ok_t || sgn { return; }
+    add_le(m, bm, fg, blk, after, sk, sa, sb, bfacts_fold.side_zero(), bfacts_fold.side_val(v), arith.i128_from_i64(-1), NONE);
 }
 
 fn is_cmp_opnd(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> bool {
@@ -443,9 +458,30 @@ pub fn build(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cl: &witne
             add_le(m, bm, &mut fg, db, da, witness.SRC_RANGE, v, 0, bfacts_fold.side_val(bfacts_fold.opnd_val(v)), bfacts_fold.side_zero(), top, NONE);
         }
     }
+    if m.level == model.LEVEL_OPT { late_facts(m, bm, g, &mut fg, checks.as_slice()); }
     // Stable sort by `frm`
     by_start(&mut fg);
     return fg;
+}
+
+fn late_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &mut FuncGraph, checks: &[u32]) {
+    fg.late = true;
+    for t in 1..bm.nb {
+        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
+        if ok_e { apart_facts(m, bm, fg, bfacts_fold.opnd_at(m, top as usize), pol, t as% u32, NONE, witness.SRC_BRANCH, t as% u32, 0); }
+    }
+    for qp in checks {
+        let q = *qp;
+        let row = bm.inst_row.as_slice()[q as usize] as usize;
+        if m.ins_opnd_n.as_slice()[row] != 2 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let x = bfacts_fold.opnd_at(m, ol);
+        let y = bfacts_fold.opnd_at(m, ol + 1);
+        let (ck, sgn, _) = bfacts_fold.compare_ty_opnd(m, bm, x, y);
+        if ck != 2 || sgn { continue; }
+        add_le(m, bm, fg, bm.block_of.as_slice()[q as usize], q, witness.SRC_CHECK, q, 0, bfacts_fold.side_val(x), bfacts_fold.side_val(y), arith.i128_from_i64(-1), NONE);
+    }
+    fg.late = false;
 }
 
 pub fn by_start(fg: &mut FuncGraph) {
@@ -562,8 +598,9 @@ fn prove_pass(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.T
             if frm[fi] != u { break; }
             let e = &facts[fi];
             if !holds(g, e.blk, e.after, blk, at) { continue; }
-            if !use_self && e.to == u {
+            if !use_self && (e.to == u || e.late) {
                 saw_self = true;
+                if e.late { break; }
                 continue;
             }
             steps = steps + 1;

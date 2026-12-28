@@ -30,7 +30,7 @@ RE_PROBE_RES = re.compile(r"^probe reserve slot (\d+) off ([+-]\d+) below (\d+) 
 RE_BLOCK = re.compile(r"^block b(\d+) (bypassed|0x[0-9a-f]+)$")
 RE_EDGE = re.compile(r"^edge b(\d+) -> b(\d+) \[0x([0-9a-f]+), 0x([0-9a-f]+)\)$")
 RE_LOC = re.compile(
-    r"^loc %(\d+) (reg x\d+|reg sp|reg v\d+|slot \[sp\+\d+\] \d+|slot \[x29[+-]\d+\] \d+|const 0x[0-9a-f]+) \[0x([0-9a-f]+), 0x([0-9a-f]+)\)$"
+    r"^loc %(\d+) (reg [wx]\d+|reg sp|reg v\d+|slot \[sp\+\d+\] \d+|slot \[x29[+-]\d+\] \d+|const 0x[0-9a-f]+) \[0x([0-9a-f]+), 0x([0-9a-f]+)\)$"
 )
 RE_TRAP = re.compile(
     r"^trap 0x([0-9a-f]+) -> 0x([0-9a-f]+) (\S+) site (\d+) (-|b\d+ i\d+)$"
@@ -167,7 +167,7 @@ def objdump_insns(elf_path, objdump_bin):
 
 
 def loc_sort_key(v, place, llo, lhi):
-    if place.startswith("reg x"):
+    if place.startswith(("reg x", "reg w")):
         return (v, 0, int(place[5:]), 0, 0, llo, lhi)
     if place == "reg sp":
         return (v, 1, 0, 0, 0, llo, lhi)

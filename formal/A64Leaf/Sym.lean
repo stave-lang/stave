@@ -647,6 +647,7 @@ private theorem zextBv_32_evalSymBin_w (op : SymBin) (hop : op ≠ .smulh ∧ op
 
 def stripZext32 : SymExpr → SymExpr
   | .un (.zext 32) .x inner => inner
+  | .un (.sext 32) .x inner => inner
   | e => e
 
 private theorem maskWidth_w_stripZext32 (ρ : SymEnv) (e : SymExpr) :
@@ -671,6 +672,20 @@ private theorem maskWidth_w_stripZext32 (ρ : SymEnv) (e : SymExpr) :
           exact (Nat.mod_eq_of_lt hlt).symm
         · simp [stripZext32, hk]
       | w => simp [stripZext32]
+    | sext k =>
+      cases wd with
+      | x =>
+        by_cases hk : k = 32
+        · subst hk
+          simp only [stripZext32, evalSymExpr, evalSymUn, A64.State.maskWidth, sextBv,
+            show ¬(32 ≥ 64) by omega, ite_false]
+          congr 1
+          apply BitVec.eq_of_getLsbD_eq
+          intro i hi
+          simp only [BitVec.getLsbD_setWidth, BitVec.getLsbD_signExtend, hi, decide_true, Bool.true_and,
+            ite_eq_left, show i < 64 by omega]
+        · simp [stripZext32, hk]
+      | w => simp [stripZext32]
     | _ => simp [stripZext32]
   | _ => simp [stripZext32]
 
@@ -685,6 +700,24 @@ private theorem evalSymBin_w_stripZext32 (ρ : SymEnv) (op : SymBin)
   | umulh => exact absurd rfl hop.2
   | add | sub | mul | udiv | sdiv | umod | smod | and | or | xor | lsl | lsr | asr | ror =>
     simp only [evalSymBin, ha, hb]
+
+def wordOf : SymExpr → SymExpr
+  | .bin op .w lhs rhs =>
+    if op != .smulh && op != .umulh then .bin op .w lhs rhs
+    else .un (.zext 32) .x (.bin op .w lhs rhs)
+  | e => .un (.zext 32) .x e
+
+private theorem evalSymExpr_wordOf (ρ : SymEnv) (e : SymExpr) :
+    evalSymExpr ρ (wordOf e) = zextBv 32 (evalSymExpr ρ e) := by
+  unfold wordOf
+  split
+  · rename_i op lhs rhs
+    by_cases hc : (op != .smulh && op != .umulh) = true
+    · rw [ite_eq_left hc]
+      simp only [Bool.and_eq_true, bne_iff_ne] at hc
+      exact (zextBv_32_evalSymBin_w op hc (evalSymExpr ρ lhs) (evalSymExpr ρ rhs)).symm
+    · rw [ite_eq_right hc]; rfl
+  · rfl
 
 def simpUn : SymUn → A64.Width → SymExpr → SymExpr
   | .zext k, .w, a =>
@@ -712,6 +745,7 @@ def simpUn : SymUn → A64.Width → SymExpr → SymExpr
   | .zext 32, .x, .bin op .w lhs rhs =>
     if op != .smulh && op != .umulh then .bin op .w lhs rhs
     else .un (.zext 32) .x (.bin op .w lhs rhs)
+  | .zext 32, .x, .un (.sext 32) .x inner => wordOf inner
   | .sext k, .x, .un (.zext m) wd' inner =>
     match wd' with
     | .x => if k ≤ m then (if k ≥ 64 then inner else .un (.sext k) .x inner) else .un (.sext k) .x (.un (.zext m) .x inner)
@@ -811,6 +845,9 @@ theorem evalSymExpr_simpUn (ρ : SymEnv) (op : SymUn) (wd : A64.Width) (a : SymE
       simp only [evalSymExpr, evalSymUn, A64.State.maskWidth]
       exact (zextBv_32_evalSymBin_w bop hc (evalSymExpr ρ lhs) (evalSymExpr ρ rhs)).symm
     · rw [ite_eq_right hc]; rfl
+  · rename_i inner
+    rw [evalSymExpr_wordOf]
+    exact maskWidth_w_stripZext32 ρ (.un (.sext 32) .x inner)
   · rename_i k m wd' inner
     cases wd' with
     | x =>
@@ -836,7 +873,7 @@ theorem evalSymExpr_simpUn (ρ : SymEnv) (op : SymUn) (wd : A64.Width) (a : SymE
         rw [hmw]
         exact (sextBv_zextBv_le k (min 32 m) (by omega) (evalSymExpr ρ inner)).symm
       · rw [ite_eq_right hc]; rfl
-  · rename_i k _ _ _
+  · rename_i k _ _ _ _
     by_cases hk : k ≥ 64
     · rw [ite_eq_left hk]; simp [evalSymUn, zextBv, A64.State.maskWidth, hk]
     · rw [ite_eq_right hk]; rfl

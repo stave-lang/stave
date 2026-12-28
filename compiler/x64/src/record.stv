@@ -49,7 +49,8 @@ impl cg.Cg {
             if c == cg.NOREG { self.log.holds(v, map.Place.{ kind: map.P_HOME, at: 0, size: 0 }); }
         }
         if c < 16 {
-            self.log.holds(v, map.Place.{ kind: map.P_GPR, at: c as i32, size: 0 });
+            let size = if self.upper_open(v) then 4u32 else 0u32;
+            self.log.holds(v, map.Place.{ kind: map.P_GPR, at: c as i32, size: size });
         } else if c < 32 {
             self.log.holds(v, map.Place.{ kind: map.P_XMM, at: (c - 16) as i32, size: 0 });
         }
@@ -59,17 +60,18 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
-    fn home_place(&self, v: u32) -> Result<map.Place, cg.Fault> {
+    fn home_place(&mut self, v: u32) -> Result<map.Place, cg.Fault> {
         return Result.Ok(map.Place.{ kind: map.P_RBP, at: self.home_off[v as usize], size: self.home_bytes(v)? });
     }
 
-    fn home_bytes(&self, v: u32) -> Result<u32, cg.Fault> {
+    fn home_bytes(&mut self, v: u32) -> Result<u32, cg.Fault> {
         let t = self.vty(v)?;
         if self.is_slot[v as usize] {
             let (ok, size, _, _) = lay.of(&self.cx.layouts, self.pointee(t)?);
             let room = 0 - (self.home_off[v as usize] as i64);
             return Result.Ok(if ok && size <= room as% u64 then size as% u32 else 0u32);
         }
+        if self.upper_open(v) { return Result.Ok(4); }
         return Result.Ok(match self.vcls(t)? {
             abi.VCls.M.{ size, al: _ } => size,
             abi.VCls.V.{ size } => size,

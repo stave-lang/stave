@@ -64,9 +64,18 @@ def lensOf (S : Opnd → Option Box) (i : Inst) (r : Vid) : List (Vid × Box) :=
     | none => []
   | _, _ => []
 
+def narrowed (H : Hulls) (o : Opnd) (b : Box) : Hulls := match o with | .val v => H.insert v b | _ => H
+
+def Scene.checked (T : Elide.Tab) (K : Kinds) (c : Scene) (i : Inst) : Scene :=
+  match i.op, i.args with
+  | .checkBounds, [x, n] => match side T.B.types c.now K x, side T.B.types c.now K n with
+    | some a, some b => { c with now := narrowed (narrowed c.now x (a.1, min a.2 (b.2 - 1))) n (max b.1 (a.1 + 1), b.2) }
+    | _, _ => c
+  | _, _ => c
+
 def Scene.after (T : Elide.Tab) (H : Hulls) (K : Kinds) (c : Scene) (i : Inst) : Scene :=
   match i.res with
-  | none => c
+  | none => c.checked T K i
   | some r => ⟨reset H c.now r (c.fits T K i),
       news T (side T.B.types c.now K) i r ++ (c.whens.filter fun w => w.on != r && w.of != r),
       lensOf (side T.B.types c.now K) i r ++ c.lens.filter fun p => p.1 != r⟩
@@ -218,6 +227,35 @@ theorem whenOf_ok {F : Fixed} {S : Opnd → Option Box} {e : Env} {r : Vid} {o :
       · cases hw
   · cases hw
 
+theorem narrowed_ok {F : Fixed} {T : Tables} {N : Hulls} {e : Env} (h : Boxed N e) {o : Opnd} {b : Box} (k : b.Holds (opnd F T e o).toInt) : Boxed (narrowed N o b) e := by
+  unfold narrowed
+  split
+  · intro v q y hq hy
+    rw [hull_insert] at hq
+    split at hq
+    · rename_i ev; subst ev; cases hq
+      rwa [show opnd F T e (.val _) = y from val_get hy] at k
+    · exact h v q y hq hy
+  · exact h
+
+theorem checked_ok {F : Fixed} {sg : Sight} {c : Scene} {f : Frame} (fine : f.Fine A) (hx : A.body? f.fn = some bs) (h : Sees c f.env) {i : Inst}
+    (hb : ∀ o ∈ i.args, ∀ v ∈ o.uses, (f.env[v]?).isSome) (k : Passed F A.tab i f.env) : Sees (c.checked (tabOf A sg) (kinds bs) i) f.env := by
+  unfold Scene.checked
+  split
+  · rename_i x n ho hargs
+    split
+    · rename_i a b ha hn
+      have lt := k _ _ ho hargs
+      have h1 := side_ok (F := F) fine hx h.now (hb x (by simp [hargs])) ha
+      have h2 := side_ok (F := F) fine hx h.now (hb n (by simp [hargs])) hn
+      have g1 : Boxed (narrowed c.now x (a.1, min a.2 (b.2 - 1))) f.env :=
+        narrowed_ok (F := F) (T := A.tab) h.now ⟨h1.1, Int.le_min.mpr ⟨h1.2, by have := h2.2; omega⟩⟩
+      have g2 : Boxed (narrowed (narrowed c.now x (a.1, min a.2 (b.2 - 1))) n (max b.1 (a.1 + 1), b.2)) f.env :=
+        narrowed_ok (F := F) (T := A.tab) g1 ⟨Int.max_le.mpr ⟨h2.1, by have := h1.1; omega⟩, h2.2⟩
+      exact ⟨g2, h.whens, h.lens⟩
+    · exact h
+  · exact h
+
 theorem after_ok {F : Fixed} {sg : Sight} {c : Scene} {f : Frame} (fine : f.Fine A) (hx : A.body? f.fn = some bs) (h : Sees c f.env) {i : Inst} {e : Env}
     (hb : ∀ o ∈ i.args, ∀ v ∈ o.uses, (f.env[v]?).isSome) (hH : Boxed H e) (k : Became F A.tab i f.env e) :
     Sees (c.after (tabOf A sg) H (kinds bs) i) e := by
@@ -225,8 +263,8 @@ theorem after_ok {F : Fixed} {sg : Sight} {c : Scene} {f : Frame} (fine : f.Fine
   cases hr : i.res with
   | none =>
     cases k with
-    | rest => exact h
-    | wait => exact h
+    | rest _ k => exact checked_ok fine hx h hb k
+    | wait _ k => exact checked_ok fine hx h hb k
     | put k => rw [hr] at k; cases k
   | some r =>
     dsimp only
@@ -244,7 +282,7 @@ theorem after_ok {F : Fixed} {sg : Sight} {c : Scene} {f : Frame} (fine : f.Fine
       exact h.lens p hp.1 x hx
     cases k with
     | rest k => rw [hr] at k; cases k
-    | wait k =>
+    | wait k _ =>
       rw [fits_clear k, news_scalar k, lens_clear k]
       exact ⟨reset_ok h.now hH (fun _ _ => rfl) fun _ e => (by cases e), old fun _ _ => rfl, olds fun _ _ => rfl⟩
     | @put r' v k1 k2 =>

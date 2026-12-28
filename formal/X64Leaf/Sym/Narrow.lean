@@ -108,6 +108,28 @@ def node (ci : Ints) (e : SymExpr) : SymExpr :=
     if bits ci a < k then a else if k ≤ 32 then .un (.sext k) .x (lowE a) else e
   | _ => e
 
+def maskLen (e : SymExpr) : Option Nat :=
+  match e with
+  | .const c => if c = 255#64 then some 8 else if c = 65535#64 then some 16 else none
+  | _ => none
+
+def maskE (e : SymExpr) : SymExpr :=
+  match e with
+  | .bin .and _ a b =>
+    match maskLen b with
+    | some k => .un (.zext k) .x a
+    | none =>
+      match maskLen a with
+      | some k => .un (.zext k) .x b
+      | none => e
+  | _ => e
+
+def dropE (ci : Ints) (e : SymExpr) : SymExpr :=
+  match e with
+  | .bin .and .x a (.const c) => if c.toNat % 2 ^ bits ci a = 0 then .const 0#64 else e
+  | .bin .or .x a b => if a = .const 0#64 then b else e
+  | _ => e
+
 def wide (wd : A64.Width) (e : SymExpr) : SymExpr :=
   match wd with
   | .w => lowE e
@@ -118,7 +140,7 @@ mutual
 def narrowX (ci : Ints) : SymExpr → SymExpr
   | .const v => .const v
   | .var id => .var id
-  | .bin op wd a b => node ci (.bin op wd (narrowX ci a) (narrowX ci b))
+  | .bin op wd a b => node ci (dropE ci (maskE (.bin op wd (narrowX ci a) (narrowX ci b))))
   | .un op wd a => node ci (.un op wd (narrowX ci a))
   | .extr wd a b lsb => .extr wd (narrowX ci a) (narrowX ci b) lsb
   | .ite c t f => .ite (narrowC ci c) (narrowX ci t) (narrowX ci f)

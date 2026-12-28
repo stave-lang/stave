@@ -77,7 +77,8 @@ def through : List (String × String) :=
   ("operand type", "9.3"), ("operand type", "9.3"), ("swap next", "9.0"), ("alive", "8.end"), ("op", "8.0"), ("double", "8.0"),
   ("drop inst noresult", "8.0"), ("operand", "7.1"), ("condition", "6.end"), ("other arm", "6.end"), ("operand", "6.1"),
   ("swap args", "6.1"), ("swap next", "4.5"), ("operand", "4.4"), ("swap next", "4.4"), ("swap next", "4.2"), ("alive", "3.end"),
-  ("double", "3.0"), ("alive", "1.end"), ("double", "1.0"), ("swap next", "0.2"), ("swap next", "0.1")]
+  ("op", "3.0"), ("double", "3.0"), ("drop inst noresult", "3.0"), ("condition", "2.end"), ("other arm", "2.end"), ("alive", "1.end"),
+  ("double", "1.0"), ("swap next", "0.2"), ("swap next", "0.1")]
 
 def small (t : String) (body : List String) : List String :=
   ["stave.ir 4 \"x86_64-linux-v2\" release opt", s!"type t0 {t}", "type t1 int u 32", "type t2 bool", "site 0 \"app.stv\" 1 4 app.f", "fn @0 f(t0, t0, t2) -> t1 {",

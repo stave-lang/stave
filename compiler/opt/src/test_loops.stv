@@ -1,6 +1,7 @@
 import clean;
 import decide;
 import expand;
+import fast;
 import fused;
 import hoist;
 import loops;
@@ -24,6 +25,7 @@ import std.atomic;
 import std.debug;
 import std.idx;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -32,6 +34,7 @@ const ALL: u32 = 0;
 const UNROLL: u32 = 1;
 const HOIST: u32 = 2;
 const UNSWITCH: u32 = 3;
+const FAST: u32 = 4;
 
 view struct Only {
     cx: phase.Cx,
@@ -59,6 +62,7 @@ impl clean.BodyPhase<phase.Work> for Only {
             if self.what == UNROLL && unroll.run(b, cx, w) { changed = true; }
             if self.what == HOIST && hoist.run(b, cx, w) { changed = true; }
             if self.what == UNSWITCH && unswitch.run(b, cx, w) { changed = true; }
+            if self.what == FAST && fast.run(b, cx, w) { changed = true; }
         }
         let _ = self.steps.fetch_add(w.taken() - before);
         if changed { let _ = b.rounds(m, cx.cl, cx.ix, &clean.WAKES); }
@@ -227,4 +231,98 @@ test fn hal_ops_stay_ordered_and_block_trapping_hoist() {
     let p4 = bytes.find_bytes(body, trap_add);
     debug.assert(p0 < p1 && p1 < p2 && p2 < p3 && p3 < p4 && p4 < body.len(), "hal ops stay in order and trapping add stays after them");
     debug.assert(bytes.find_bytes(body, mem.str_bytes("br b1(")) < body.len(), "latch stays in loop body");
+}
+
+fn count_of(hay: &[u8], what: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let mut at: usize = 0;
+    while at < hay.len() {
+        let k = bytes.find_bytes(&hay[at..hay.len()], what);
+        if k == hay.len() - at { break; }
+        n = n + 1;
+        at = at + k + what.len();
+    }
+    return n;
+}
+
+fn doubles(sig: &str, src: &[&str], tests: &[&str], what: &str) {
+    let (got, _, _) = after(whole(sig, src).as_slice(), FAST);
+    let text = got.as_slice();
+    debug.assert(count_of(text, mem.str_bytes("check.bounds")) == 2, what);
+    for k in 0..tests.len() {
+        debug.assert(count_of(text, mem.str_bytes(tests[k])) == 1, tests[k]);
+    }
+}
+
+test fn a_loop_with_a_bounded_index_is_made_twice() {
+    doubles("fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %5 %4", "  %9 = addr.elem t5 %3 %5", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"], &["le t2 %1 %4"], "the trips are at most the length");
+    doubles("fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = add t0 %5 1", "  check.bounds () %8 %4", "  %9 = addr.elem t5 %3 %8", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"], &["lt t2 %1 %4"], "the index is one above the counter");
+    doubles("fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = add t0 %5 2", "  check.bounds () %8 %4", "  %9 = addr.elem t5 %3 %8", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"], &["sub.sat t1 %4 1", "lt t2 %1 %5"], "the index is two above the counter");
+    doubles("fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 24", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %5 %4", "  %9 = addr.elem t5 %3 %5", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"], &["lt t2 23 %4"], "a constant number of trips");
+    doubles("fn @0 m.f(t3, t0, t3) -> t2 {", &["b0(%0: t3, %1: t0, %2: t3):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = cast t0 %6", "  %9 = and t0 %8 255", "  check.bounds () %9 %4", "  %10 = addr.elem t5 %3 %9", "  %11 = load t2 %10", "  %12 = xor t2 %6 %11", "  %13 = add.wrap t0 %5 1", "  br b1(%13, %12)", "b3():", "  ret %6"], &["lt t2 255 %4"], "a mask bounds the index");
+}
+
+test fn a_loop_without_a_test_that_helps_stays_one() {
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %4", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %5 %4", "  %9 = addr.elem t5 %3 %5", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"]), "the check holds without a test");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = add.wrap t0 %2 %5", "  check.bounds () %8 %4", "  %9 = addr.elem t5 %3 %8", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"]), "a sum that may wrap");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = add t0 %5 %5", "  check.bounds () %8 %4", "  %9 = addr.elem t5 %3 %8", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"]), "a sum of two counters");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t3) -> t2 {", &["b0(%0: t3, %1: t0, %2: t3):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  %8 = cast t0 %6", "  check.bounds () %8 %4", "  %9 = addr.elem t5 %3 %8", "  %10 = load t2 %9", "  %11 = add.wrap t0 %5 1", "  br b1(%11, %10)", "b3():", "  ret %6"]), "an index read from memory");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0) -> t2 {", &["b0(%0: t3, %1: t0):", "  %2 = slice.ptr t5 %0", "  %3 = slice.len t0 %0", "  br b1(%1, 0)", "b1(%4: t0, %5: t2):", "  %6 = eq t1 %4 0", "  cbr %6 b3() b2()", "b2():", "  %7 = sub t0 %4 1", "  check.bounds () %7 %3", "  %8 = addr.elem t5 %2 %7", "  %9 = load t2 %8", "  %10 = add.wrap t2 %5 %9", "  br b1(%7, %10)", "b3():", "  ret %5"]), "a counter tested for one value");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %5 %4", "  %9 = addr.elem t5 %3 %5", "  %10 = load t2 %9", "  %11 = call t2 @0 %0 %1 %5", "  %12 = add.wrap t2 %6 %11", "  %13 = add.wrap t0 %5 1", "  br b1(%13, %12)", "b3():", "  ret %6"]), "a loop with a call");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 24", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %5 16", "  %9 = add.wrap t2 %6 1", "  %10 = add.wrap t0 %5 1", "  br b1(%10, %9)", "b3():", "  ret %6"]), "more trips than a fixed length");
+    debug.assert(keeps(FAST, "fn @0 m.f(t3, t0, t0) -> t2 {", &["b0(%0: t3, %1: t0, %2: t0):", "  %3 = slice.ptr t5 %0", "  %4 = slice.len t0 %0", "  br b1(0, 0)", "b1(%5: t0, %6: t2):", "  %7 = lt t1 %5 %1", "  cbr %7 b2() b3()", "b2():", "  check.bounds () %2 %4", "  %9 = addr.elem t5 %3 %2", "  %10 = load t2 %9", "  %11 = add.wrap t2 %6 %10", "  %12 = add.wrap t0 %5 1", "  br b1(%12, %11)", "b3():", "  ret %6"]), "an index that stays the same");
+}
+
+fn bases(n: usize, more: usize) -> string.String {
+    let mut o = string.String.new();
+    o.push_str("b0(%0: t3, %1: t0, %2: t0):\n  %3 = slice.ptr t5 %0\n  %4 = slice.len t0 %0\n");
+    for k in 0..n {
+        let (v, c) = (5 + k, k + 1);
+        let row = f"  %{v} = xor t0 %2 {c}\n";
+        o.push_str(&row);
+    }
+    let (i, s, c) = (5 + n, 6 + n, 7 + n);
+    let head = f"  br b1(0, 0)\nb1(%{i}: t0, %{s}: t2):\n  %{c} = lt t1 %{i} %1\n  cbr %{c} b2() b3()\nb2():\n";
+    o.push_str(&head);
+    let mut last = s;
+    let mut v = 8 + n;
+    for k in 0..n {
+        let len = 5 + k;
+        let row = f"  check.bounds () %{i} %{len}\n  %{v} = add.wrap t2 %{last} 1\n";
+        o.push_str(&row);
+        last = v;
+        v = v + 1;
+    }
+    for _ in 0..more {
+        let row = f"  %{v} = mul.wrap t2 %{last} 3\n";
+        o.push_str(&row);
+        last = v;
+        v = v + 1;
+    }
+    let end = f"  %{v} = add.wrap t0 %{i} 1\n  br b1(%{v}, %{last})\nb3():\n  ret %{s}";
+    o.push_str(&end);
+    return o;
+}
+
+test fn a_length_that_is_a_number_is_tested_once() {
+    let sig = "fn @0 m.f(t3, t0, t0) -> t2 {";
+    let src = "b0(%0: t3, %1: t0, %2: t0):\n  br b1(0, 0)\nb1(%3: t0, %4: t2):\n  %5 = lt t1 %3 %1\n  cbr %5 b2() b3()\nb2():\n  check.bounds () %3 24\n  check.bounds () %3 24\n  %6 = add.wrap t2 %4 1\n  %7 = add.wrap t0 %3 1\n  br b1(%7, %6)\nb3():\n  ret %4";
+    let (got, _, _) = after(whole(sig, &[src]).as_slice(), FAST);
+    debug.assert(count_of(got.as_slice(), mem.str_bytes("check.bounds")) == 4, "the loop is made twice");
+    debug.assert(count_of(got.as_slice(), mem.str_bytes("le t2 %1 24")) == 1, "one test for both checks");
+}
+
+test fn a_copy_has_few_tests_and_few_rows() {
+    let sig = "fn @0 m.f(t3, t0, t0) -> t2 {";
+    let checks = mem.str_bytes("check.bounds");
+    let eight = bases(8, 0);
+    let (got, _, _) = after(whole(sig, &[eight.as_str()]).as_slice(), FAST);
+    debug.assert(count_of(got.as_slice(), checks) == 16, "eight tests are allowed");
+    let nine = bases(9, 0);
+    debug.assert(keeps(FAST, sig, &[nine.as_str()]), "nine tests are too many");
+    let small = bases(1, 380);
+    let (long, _, _) = after(whole(sig, &[small.as_str()]).as_slice(), FAST);
+    debug.assert(count_of(long.as_slice(), checks) == 2, "a long loop below the limit");
+    let big = bases(1, 400);
+    debug.assert(keeps(FAST, sig, &[big.as_str()]), "a loop above the limit");
 }

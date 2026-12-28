@@ -1,0 +1,115 @@
+import clean;
+import reads;
+import walk;
+import ir.arith;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import std.idx;
+
+const NONE: u32 = idx.NONE;
+
+fn truth(b: &clean.Body, m: &model.Module, i: usize, x: usize) -> (bool, bool) {
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let left = b.ok.as_slice()[lo] == model.O_VALUE;
+    let (c, hi, k) = b.int_const(m, if left then lo + 1 else lo);
+    let (is, xh, xl) = b.int_const(m, x);
+    if !c || !is { return (false, false); }
+    let r = arith.i128_cmp(arith.I128.{ hi: xh, lo: xl }, arith.I128.{ hi: hi, lo: k });
+    let held = if r < 0 then walk.LESS else if r == 0 then walk.SAME else walk.MORE;
+    let ask = walk.relation(b.i_op.as_slice()[i]);
+    return (true, (if left then ask else walk.turned(ask)) & held != 0);
+}
+
+fn known(sp: &reads.Reads, b: &clean.Body, m: &model.Module, i: usize, a: usize) -> bool {
+    if b.is_int_const(a) { return truth(b, m, i, a).0; }
+    let d = sp.def_of(b, a);
+    if d == NONE || b.i_op.as_slice()[d as usize] != term.IR_T_KW_SELECT || sp.uses.as_slice()[b.oi.as_slice()[a] as usize] != 1 { return false; }
+    let lo = b.i_lo.as_slice()[d as usize] as usize;
+    return truth(b, m, i, lo + 1).0 && truth(b, m, i, lo + 2).0;
+}
+
+fn settle(sp: &reads.Reads, b: &mut clean.Body, e: &walk.With, i: usize, a: usize) {
+    if b.is_int_const(a) {
+        let (_, yes) = truth(&*b, e.m, i, a);
+        let c = b.new_int(e.m, e.ix, 0, if yes then 1u64 else 0u64);
+        b.oi.as_mut_slice()[a] = c;
+        return;
+    }
+    let d = sp.def_of(&*b, a) as usize;
+    let lo = b.i_lo.as_slice()[d] as usize;
+    let (_, yes) = truth(&*b, e.m, i, lo + 1);
+    let (_, no) = truth(&*b, e.m, i, lo + 2);
+    if yes == no {
+        let c = b.new_int(e.m, e.ix, 0, if yes then 1u64 else 0u64);
+        b.ok.as_mut_slice()[a] = model.O_CONST;
+        b.oi.as_mut_slice()[a] = c;
+    } else if yes || sp.turn(b, e.m, lo) {
+        let (k, v) = (b.ok.as_slice()[lo], b.oi.as_slice()[lo]);
+        b.ok.as_mut_slice()[a] = k;
+        b.oi.as_mut_slice()[a] = v;
+    } else {
+        let ty = b.i_ty.as_slice()[i];
+        let r = b.i_res.as_slice()[d] as usize;
+        b.i_ty.as_mut_slice()[d] = ty;
+        b.ty.as_mut_slice()[r] = ty;
+        for x in lo + 1..lo + 3 {
+            let c = b.new_int(e.m, e.ix, 0, (x - lo - 1) as u64);
+            b.oi.as_mut_slice()[x] = c;
+        }
+        return;
+    }
+    b.i_live.as_mut_slice()[d] = false;
+}
+
+fn sunk(sp: &mut reads.Reads, b: &mut clean.Body, e: &walk.With, i: usize) -> bool {
+    if walk.relation(b.i_op.as_slice()[i]) == 0 || b.i_n.as_slice()[i] != 2 { return false; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let x = if b.ok.as_slice()[lo] == model.O_VALUE then lo else lo + 1;
+    if b.ok.as_slice()[x] != model.O_VALUE || !b.is_int_const(lo + lo + 1 - x) { return false; }
+    let p = b.oi.as_slice()[x];
+    let home = sp.home.as_slice()[p as usize];
+    if home == NONE || home == 0 || sp.uses.as_slice()[p as usize] != 1 || sp.def.as_slice()[p as usize] != NONE { return false; }
+    let plo = b.p_lo.as_slice()[home as usize] as usize;
+    let mut at: usize = 0;
+    while at < b.p_n.as_slice()[home as usize] as usize && b.pv.as_slice()[plo + at] != p { at = at + 1; }
+    let (from_e, to_e) = (b.e_off.as_slice()[home as usize] as usize, b.e_off.as_slice()[home as usize + 1] as usize);
+    for q in from_e..to_e {
+        let t = b.e_rows.as_slice()[q] as usize;
+        if !known(&*sp, &*b, e.m, i, b.t_lo.as_slice()[t] as usize + at) { return false; }
+    }
+    for q in from_e..to_e {
+        let t = b.e_rows.as_slice()[q] as usize;
+        let a = b.t_lo.as_slice()[t] as usize + at;
+        settle(&*sp, b, e, i, a);
+    }
+    let r = b.i_res.as_slice()[i];
+    let ty = b.i_ty.as_slice()[i];
+    let read = sp.uses.as_slice()[r as usize];
+    b.ty.as_mut_slice()[p as usize] = ty;
+    b.i_live.as_mut_slice()[i] = false;
+    sp.uses.as_mut_slice()[p as usize] = read;
+    b.replace(r, model.O_VALUE, p);
+    return true;
+}
+
+fn any(b: &clean.Body) -> bool {
+    for i in 0..b.i_op.len() {
+        if !b.i_live.as_slice()[i] || walk.relation(b.i_op.as_slice()[i]) == 0 { continue; }
+        let lo = b.i_lo.as_slice()[i] as usize;
+        if b.is_int_const(lo) != b.is_int_const(lo + 1) { return true; }
+    }
+    return false;
+}
+
+pub fn run(b: &mut clean.Body, e: &walk.With, sp: &mut reads.Reads) -> bool {
+    if !any(&*b) { return false; }
+    b.edges_into();
+    sp.count(&*b);
+    let mut changed = false;
+    for i in 0..b.i_op.len() {
+        let r = b.i_res.as_slice()[i];
+        if b.i_live.as_slice()[i] && r != NONE && sp.def.as_slice()[r as usize] == i as% u32 && sunk(sp, b, e, i) { changed = true; }
+    }
+    if changed { b.rewrite_all(); }
+    return changed;
+}

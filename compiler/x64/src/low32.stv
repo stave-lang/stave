@@ -1,0 +1,193 @@
+import cg;
+import be.link;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import std.vec;
+
+const FULL: u8 = 0;
+const LOW: u8 = 1;
+const DIRTY: u8 = 2;
+const ROUNDS: u32 = 16;
+
+struct Flow {
+    src: vec.Vec<u32>,
+    dst: vec.Vec<u32>,
+}
+
+enum Read {
+    Low,
+    Full,
+    Flows,
+}
+
+impl Copy for Read {}
+
+fn makes_low(op: u16) -> bool {
+    return op == tk.IR_T_KW_ADD
+        || op == tk.IR_T_KW_SUB
+        || op == tk.IR_T_KW_MUL
+        || op == tk.IR_T_ADD_DOT_WRAP
+        || op == tk.IR_T_SUB_DOT_WRAP
+        || op == tk.IR_T_MUL_DOT_WRAP
+        || op == tk.IR_T_KW_NEG
+        || op == tk.IR_T_KW_SHL
+        || op == tk.IR_T_SHL_DOT_WRAP;
+}
+
+impl cg.Cg {
+    pub fn upper_open(&mut self, v: u32) -> bool {
+        if !self.rel { return false; }
+        if self.low.len() == 0 { self.find_low(); }
+        return (v as usize) < self.low.len() && self.low[v as usize] == DIRTY;
+    }
+
+    pub fn open_opnd(&mut self, o: cg.Opnd) -> bool {
+        return o.kind == model.O_VALUE && self.upper_open(o.id);
+    }
+
+    fn is_i32(&self, t: u32) -> bool {
+        let m = self.m;
+        return (t as usize) < m.types.len() && m.types.tag_of(t) == types.TK_INT && m.types.b_of(t) == types.W_32 && m.types.a_of(t) == 1;
+    }
+
+    fn find_low(&mut self) {
+        let m = self.m;
+        let nv = self.vreg.len();
+        self.low = col.filled(if nv == 0 then 1usize else nv, FULL);
+        let nb = m.fn_blk_n[self.f as usize] as usize;
+        let blo = self.blk_lo as usize;
+        let mut made = vec.Vec::<u32>.new();
+        for b in 0..nb {
+            let il = m.blk_ins_lo[blo + b];
+            for i in il..il + m.blk_ins_n[blo + b] {
+                let v = link.ins_res(m, i);
+                if (v as usize) < nv && self.is_i32(m.val_ty[(self.val_lo + v) as usize]) && self.opens(i) { made.push(v); }
+            }
+        }
+        if made.len() == 0 { return; }
+        for v in 0..nv {
+            if self.is_i32(m.val_ty[self.val_lo as usize + v]) { self.low[v] = LOW; }
+        }
+        let mut flow = Flow.{ src: vec.Vec::<u32>.new(), dst: vec.Vec::<u32>.new() };
+        for b in 0..nb { self.read_block(b, &mut flow); }
+        if !self.settle_low(&flow) {
+            self.low = col.filled(nv, FULL);
+            return;
+        }
+        for k in 0..made.len() {
+            let v = made[k] as usize;
+            if self.low[v] == LOW { self.low[v] = DIRTY; }
+        }
+        if !self.spread_open(&flow) { self.low = col.filled(nv, FULL); }
+    }
+
+    fn opens(&self, i: u32) -> bool {
+        let op = self.op(i);
+        if makes_low(op) { return true; }
+        let a = self.args(i);
+        if op != tk.IR_T_CAST_DOT_WRAP || a.n != 1 { return false; }
+        return match self.osk(self.opnd(a.lo)) {
+            Option.Some(cg.Sk.Int(s)) => s.bits == 64 || (s.bits == 32 && !s.signed),
+            _ => false,
+        };
+    }
+
+    fn read_block(&mut self, b: usize, flow: &mut Flow) {
+        let m = self.m;
+        let bi = self.blk_lo as usize + b;
+        let il = m.blk_ins_lo[bi];
+        for i in il..il + m.blk_ins_n[bi] {
+            let a = self.args(i);
+            for n in 0..a.n {
+                let o = self.opnd(a.lo + n);
+                if o.kind != model.O_VALUE || self.low[o.id as usize] == FULL { continue; }
+                match self.reads_low(i, n, o.id, b) {
+                    Read.Low => {}
+                    Read.Full => { self.low[o.id as usize] = FULL; }
+                    Read.Flows => {
+                        flow.src.push(o.id);
+                        flow.dst.push(link.ins_res(m, i));
+                    }
+                }
+            }
+        }
+        let top = m.blk_topnd[bi];
+        if top != cg.NONE {
+            let o = self.opnd(top);
+            if o.kind == model.O_VALUE { self.low[o.id as usize] = FULL; }
+        }
+        let tl = m.blk_tgt_lo[bi] as usize;
+        for t in tl..tl + m.blk_tgt_n[bi] as usize {
+            let ol = m.tgt_opnd_lo[t];
+            let to = m.tgt_blk[t] as usize;
+            for n in 0..m.tgt_opnd_n[t] {
+                let o = self.opnd(ol + n);
+                if o.kind != model.O_VALUE || self.low[o.id as usize] == FULL { continue; }
+                flow.src.push(o.id);
+                flow.dst.push(m.blk_val_lo[self.blk_lo as usize + to] + n);
+            }
+        }
+    }
+
+    fn reads_low(&self, i: u32, n: u32, v: u32, b: usize) -> Read {
+        let op = self.op(i);
+        let a = self.args(i);
+        if op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP { return if n == 0 then Read.Low else Read.Full; }
+        if makes_low(op) || vtypes.is_compare(op) { return Read.Low; }
+        if op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP { return if n == 0 then Read.Flows else Read.Full; }
+        if op == tk.IR_T_KW_AND && a.n == 2 {
+            return match self.int_const(self.opnd(a.lo + 1 - n)) {
+                Option.Some(c) if c.hi == 0 && c.lo < 0x8000_0000 => Read.Low,
+                _ => Read.Flows,
+            };
+        }
+        if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return Read.Flows; }
+        if op == tk.IR_T_KW_SELECT { return if n == 0 then Read.Full else Read.Flows; }
+        if op == tk.IR_T_KW_STORE { return if n == 1 then Read.Low else Read.Full; }
+        if op != tk.IR_T_KW_CAST && op != tk.IR_T_CAST_DOT_WRAP { return Read.Full; }
+        return match self.sk(self.ins_ty(i)) {
+            Option.Some(cg.Sk.Int(t)) => if t.bits == 32 && t.signed then Read.Flows else if t.bits <= 32 || self.colder(b, v) then Read.Low else Read.Full,
+            Option.Some(cg.Sk.Float(f)) => if f == vtypes.F32 || f == vtypes.F64 then Read.Low else Read.Full,
+            _ => Read.Full,
+        };
+    }
+
+    fn colder(&self, b: usize, v: u32) -> bool {
+        let depth = self.an.edges.depth();
+        let d = self.an.facts.def_block[v as usize] as usize;
+        return b < depth.len() && d < depth.len() && depth[b] < depth[d];
+    }
+
+    fn settle_low(&mut self, flow: &Flow) -> bool {
+        for _ in 0..ROUNDS {
+            let mut same = true;
+            let mut k = flow.src.len();
+            while k > 0 {
+                k = k - 1;
+                let v = flow.src[k] as usize;
+                if self.low[v] == FULL || self.low[flow.dst[k] as usize] != FULL { continue; }
+                self.low[v] = FULL;
+                same = false;
+            }
+            if same { return true; }
+        }
+        return false;
+    }
+
+    fn spread_open(&mut self, flow: &Flow) -> bool {
+        for _ in 0..ROUNDS {
+            let mut same = true;
+            for k in 0..flow.src.len() {
+                let w = flow.dst[k] as usize;
+                if self.low[flow.src[k] as usize] != DIRTY || self.low[w] != LOW { continue; }
+                self.low[w] = DIRTY;
+                same = false;
+            }
+            if same { return true; }
+        }
+        return false;
+    }
+}

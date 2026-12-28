@@ -3,6 +3,7 @@ import decide;
 import flow;
 import grow;
 import memfacts;
+import reads;
 import shape;
 import sites;
 import sitesum;
@@ -20,14 +21,15 @@ pub const MEM: u8 = 3;
 pub const SCALAR: u8 = 4;
 pub const UNROLL: u8 = 5;
 pub const UNSWITCH: u8 = 6;
-pub const LOOPS: u8 = 7;
-pub const LOAD2: u8 = 8;
-pub const SLOT2: u8 = 9;
-pub const MEM2: u8 = 10;
-pub const SCALAR2: u8 = 11;
-pub const SITE: u8 = 12;
+pub const HOIST: u8 = 7;
+pub const LOOPS: u8 = 8;
+pub const LOAD2: u8 = 9;
+pub const SLOT2: u8 = 10;
+pub const MEM2: u8 = 11;
+pub const SCALAR2: u8 = 12;
+pub const SITE: u8 = 13;
 
-pub const POINTS: u8 = 13;
+pub const POINTS: u8 = 14;
 
 pub fn point_name(at: u8) -> &str {
     return match at {
@@ -38,11 +40,12 @@ pub fn point_name(at: u8) -> &str {
         4 => "scalar",
         5 => "unroll",
         6 => "unswitch",
-        7 => "loops",
-        8 => "load2",
-        9 => "slot2",
-        10 => "mem2",
-        11 => "scalar2",
+        7 => "hoist",
+        8 => "loops",
+        9 => "load2",
+        10 => "slot2",
+        11 => "mem2",
+        12 => "scalar2",
         _ => "site",
     };
 }
@@ -80,13 +83,14 @@ pub struct Work {
     pub folds: bool,
     pub grow_left: u32,
     pub walk: walk.Walk,
+    pub reads: reads.Reads,
     pub threads: thread.Threads,
     pub steps: u64,
 }
 
 impl Work {
     pub fn new() -> Work {
-        return Work.{ flow: flow.Flow.new(), facts: memfacts.MemFacts.new(), map: grow.CopyMap.new(), list: vec.Vec::<u32>.new(), marks: vec.Vec::<bool>.new(), uses: shape.Uses.new(), moves: shape.Moves.new(), site: sitesum.Walk.new(), folds: false, grow_left: 0, walk: walk.Walk.new(), threads: thread.Threads.new(), steps: 0 };
+        return Work.{ flow: flow.Flow.new(), facts: memfacts.MemFacts.new(), map: grow.CopyMap.new(), list: vec.Vec::<u32>.new(), marks: vec.Vec::<bool>.new(), uses: shape.Uses.new(), moves: shape.Moves.new(), site: sitesum.Walk.new(), folds: false, grow_left: 0, walk: walk.Walk.new(), reads: reads.Reads.{ def: vec.Vec::<u32>.new(), uses: vec.Vec::<u32>.new(), home: vec.Vec::<u32>.new() }, threads: thread.Threads.new(), steps: 0 };
     }
 
     pub fn taken(&self) -> u64 {

@@ -971,9 +971,13 @@ fn then_jump(c: &func.Compiled, before: &[u8], cc: u8) -> bool {
 
 test fn narrow_sums_read_the_flags_of_the_operation() {
     let a = one_op("u 8", "  %2 = add t1 %0 %1 !0");
-    debug.assert(then_jump(&a, &[0xffu8, 0, 0, 0], CC_A) && !has(&a, &MOVZX8), "u8 add: cmp r32, 255; ja");
+    debug.assert(then_jump(&a, &[0x40u8, 0x00, 0xf7], CC_B) && !has(&a, &MOVZX8), "u8 add: add dil, sil; jb");
     let b = one_op("u 16", "  %2 = add t1 %0 %1 !0");
-    debug.assert(then_jump(&b, &[0xffu8, 0xff, 0, 0], CC_A) && !has(&b, &MOVZX16), "u16 add: cmp r32, 65535; ja");
+    debug.assert(then_jump(&b, &[0x66u8, 0x01, 0xf7], CC_B) && !has(&b, &MOVZX16), "u16 add: add di, si; jb");
+    let k = one_op("u 16", "  %2 = add t1 %0 300 !0");
+    debug.assert(then_jump(&k, &[0xffu8, 0xff, 0, 0], CC_A) && !has(&k, &[0x66u8]), "u16 add of a long constant: add r32, 300; cmp r32, 65535; ja");
+    let w = one_op("u 8", "  %2 = add.wrap t1 %0 %1");
+    debug.assert(has(&w, &[0x40u8, 0x00, 0xf7]) && !has(&w, &MOVZX8), "u8 add.wrap: add dil, sil");
     let c = one_op("u 8", "  %2 = sub t1 %0 %1 !0");
     debug.assert(then_jump(&c, &[0x29u8, 0xf7], CC_B) && !has(&c, &MOVZX8), "u8 sub: sub edi, esi; jb");
     let d = one_op("s 8", "  %2 = add t1 %0 100 !0");

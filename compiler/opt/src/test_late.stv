@@ -1,0 +1,118 @@
+import late;
+import share;
+import split;
+import test_combine;
+import ir.bytes;
+import ir.generated.ir_text_terminals as ops;
+import ir.load;
+import ir.read;
+import ir.verify;
+import std.debug;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u size\ntype t1 int u 8\ntype t2 bool\ntype t3 slice t1\ntype t4 ref t3\ntype t5 ptr const t1\ntype t6 ref t1\ntype t7 int u 64\ntype t8 tuple t7 t7\ntype t9 ptr const t8\ntype t10 ref t8\ntype t11 ref t7\nsite 0 \"a.stv\" 1 1 app.f\n";
+
+fn loaded(body: &str) -> read.Loaded {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, HEAD);
+    bytes.push_str(&mut b, body);
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), body);
+    return ld;
+}
+
+fn swept(body: &str) -> read.Loaded {
+    let mut ld = loaded(body);
+    late.sweep(&mut ld.m);
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "the swept body is well formed");
+    return ld;
+}
+
+test fn a_chain_nothing_reads_goes() {
+    let ld = swept("fn @0 app.f(t4, t0) -> t0 {\nb0(%0: t4, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = add.wrap t0 %1 3\n  %4 = xor t0 %3 %3\n  %5 = and t0 %4 7\n  %6 = sub.wrap t0 %1 1\n  ret %6\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice()[0] == 1, "one row is left");
+    debug.assert(test_combine.count(&ld.m, ops.IR_T_SUB_DOT_WRAP) == 1, "the one that is read");
+}
+
+test fn rows_that_may_stop_or_act_stay() {
+    let ld = swept("fn @0 app.f(t4, t0) -> t0 {\nb0(%0: t4, %1: t0):\n  %2 = add.wrap t0 %1 3\n  %3 = add t0 %2 1 !0\n  %4 = div t0 5 %1 !0\n  %5 = slice.len t0 %0\n  check.bounds () %1 %5 !0\n  %6 = slice.ptr t5 %0\n  %7 = addr.elem t6 %6 %1\n  %8 = load t1 %7\n  %9 = call t0 @0 %0 %1\n  ret 0\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice()[0] == 9, "a trap, a check, a load and a call stay, and what they read");
+}
+
+test fn a_value_an_edge_or_a_test_reads_stays() {
+    let ld = swept("fn @0 app.f(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 3\n  %3 = lt t2 %0 %1\n  %4 = add.wrap t0 %0 4\n  cbr %3 b1(%2) b2()\nb1(%5: t0):\n  %6 = add.wrap t0 %5 5\n  br b2()\nb2():\n  %7 = add.wrap t0 %0 6\n  ret %7\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice()[0] == 2 && ld.m.blk_ins_n.as_slice()[1] == 0 && ld.m.blk_ins_n.as_slice()[2] == 1, "the argument, the condition and the result stay");
+}
+
+test fn each_body_keeps_its_own_rows() {
+    let ld = swept("fn @0 app.a(t0) -> t0 {\nb0(%0: t0):\n  %1 = add.wrap t0 %0 1\n  ret %0\n}\nfn @1 app.b(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 3\n  ret %1\n}\nfn @2 app.c(t0) -> t0 {\nb0(%0: t0):\n  %1 = sub.wrap t0 %0 1\n  %2 = add.wrap t0 %0 2\n  %3 = xor t0 %1 9\n  ret %3\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice().eq(&[0u32, 1, 2]), "one row, none and one go");
+    debug.assert(test_combine.count(&ld.m, ops.IR_T_ADD_DOT_WRAP) == 0 && test_combine.count(&ld.m, ops.IR_T_MUL_DOT_WRAP) == 1 && test_combine.count(&ld.m, ops.IR_T_KW_XOR) == 1, "the rows that are read stay");
+}
+
+fn parted(body: &str) -> read.Loaded {
+    let mut ld = loaded(body);
+    split.run(&mut ld.m);
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "the split body is well formed");
+    late.sweep(&mut ld.m);
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "and the swept one");
+    return ld;
+}
+
+fn left(ld: &read.Loaded, op: u16, n: usize, what: &str) {
+    debug.assert(test_combine.count(&ld.m, op) == n, what);
+}
+
+test fn parts_of_a_made_slice_read_its_operands() {
+    let ld = parted("fn @0 app.f(t5, t0, t0) -> t1 {\nb0(%0: t5, %1: t0, %2: t0):\n  %3 = slice.make t4 %0 %1\n  %4 = slice.len t0 %3\n  %5 = lt t2 %2 %4\n  cbr %5 b1() b2()\nb1():\n  %6 = slice.ptr t5 %3\n  %7 = addr.elem t6 %6 %2\n  %8 = load t1 %7\n  ret %8\nb2():\n  ret 0\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice().eq(&[1u32, 2, 0]), "the compare, the address and the load are left");
+}
+
+test fn a_part_of_a_part_reads_the_first_operands() {
+    let ld = parted("fn @0 app.f(t5, t0) -> t0 {\nb0(%0: t5, %1: t0):\n  %2 = slice.make t4 %0 %1\n  %3 = slice.ptr t5 %2\n  %4 = slice.len t0 %2\n  %5 = slice.make t4 %3 %4\n  %6 = slice.len t0 %5\n  ret %6\n}\n");
+    debug.assert(ld.m.blk_ins_n.as_slice()[0] == 0, "nothing but the return is left");
+}
+
+test fn a_pointer_of_another_type_is_cast() {
+    let ld = parted("fn @0 app.f(t5, t0) -> t1 {\nb0(%0: t5, %1: t0):\n  %2 = slice.make t4 %0 %1\n  %3 = slice.ptr t6 %2\n  %4 = load t1 %3\n  ret %4\n}\n");
+    left(&ld, ops.IR_T_SLICE_DOT_MAKE, 0, "the slice goes");
+    left(&ld, ops.IR_T_KW_CAST, 1, "the pointer gets the type of the part");
+}
+
+test fn a_constant_length_goes_only_beside_a_value() {
+    let ld = parted("fn @0 app.f(t5, t0) -> t2 {\nb0(%0: t5, %1: t0):\n  %2 = slice.make t4 %0 8\n  %3 = slice.len t0 %2\n  %4 = lt t2 %1 %3\n  ret %4\n}\n");
+    left(&ld, ops.IR_T_SLICE_DOT_LEN, 0, "a compare with a value");
+    let ld = parted("fn @0 app.f(t5) -> t7 {\nb0(%0: t5):\n  %1 = slice.make t4 %0 8\n  %2 = slice.len t0 %1\n  %3 = cast t7 %2\n  ret %3\n}\n");
+    left(&ld, ops.IR_T_SLICE_DOT_LEN, 1, "a cast of a bare constant has no type to come from");
+    let ld = parted("fn @0 app.f(t5) -> t2 {\nb0(%0: t5):\n  %1 = slice.make t4 %0 8\n  %2 = slice.make t4 %0 9\n  %3 = slice.len t0 %1\n  %4 = slice.len t0 %2\n  %5 = lt t2 %3 %4\n  ret %5\n}\n");
+    left(&ld, ops.IR_T_SLICE_DOT_LEN, 2, "neither has two of them");
+}
+
+test fn a_slice_that_is_passed_on_stays() {
+    let ld = parted("fn @0 app.f(t5, t0) -> t0 {\nb0(%0: t5, %1: t0):\n  %2 = slice.make t4 %0 %1\n  %3 = slice.len t0 %2\n  %4 = call t0 @1 %2 %3\n  ret %4\n}\nfn @1 app.g(t4, t0) -> t0 {\nb0(%0: t4, %1: t0):\n  %2 = slice.len t0 %0\n  %3 = add.wrap t0 %2 %1\n  ret %3\n}\n");
+    left(&ld, ops.IR_T_SLICE_DOT_MAKE, 1, "the call needs the pair");
+    left(&ld, ops.IR_T_SLICE_DOT_LEN, 1, "the length of a param stays, that of the pair goes");
+}
+
+fn addresses(body: &str, n: usize, what: &str) {
+    let mut ld = loaded(body);
+    share.run(&mut ld.m);
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "the body with one address is well formed");
+    late.sweep(&mut ld.m);
+    left(&ld, ops.IR_T_ADDR_DOT_ELEM, n, what);
+}
+
+test fn an_address_of_an_aggregate_is_made_once() {
+    addresses("fn @0 app.f(t9, t0) -> t7 {\nb0(%0: t9, %1: t0):\n  %2 = addr.elem t10 %0 %1\n  %3 = addr.field t11 %2 0\n  %4 = load t7 %3\n  %5 = addr.elem t10 %0 %1\n  %6 = addr.field t11 %5 1\n  %7 = load t7 %6\n  %8 = xor t7 %4 %7\n  ret %8\n}\n", 1, "twice in one block");
+    addresses("fn @0 app.f(t9, t0, t2) -> t7 {\nb0(%0: t9, %1: t0, %2: t2):\n  %3 = addr.elem t10 %0 %1\n  %4 = addr.field t11 %3 0\n  %5 = load t7 %4\n  cbr %2 b1() b2()\nb1():\n  %6 = addr.elem t10 %0 %1\n  %7 = addr.field t11 %6 1\n  %8 = load t7 %7\n  ret %8\nb2():\n  ret %5\n}\n", 1, "again behind a branch");
+}
+
+test fn addresses_that_stay_apart() {
+    addresses("fn @0 app.f(t9, t0, t2) -> t7 {\nb0(%0: t9, %1: t0, %2: t2):\n  cbr %2 b1() b2()\nb1():\n  %3 = addr.elem t10 %0 %1\n  %4 = addr.field t11 %3 0\n  %5 = load t7 %4\n  ret %5\nb2():\n  %6 = addr.elem t10 %0 %1\n  %7 = addr.field t11 %6 1\n  %8 = load t7 %7\n  ret %8\n}\n", 2, "neither side dominates the other");
+    addresses("fn @0 app.f(t9, t9, t0, t0) -> t7 {\nb0(%0: t9, %1: t9, %2: t0, %3: t0):\n  %4 = addr.elem t10 %0 %2\n  %5 = addr.field t11 %4 0\n  %6 = load t7 %5\n  %7 = addr.elem t10 %1 %2\n  %8 = addr.field t11 %7 0\n  %9 = load t7 %8\n  %10 = addr.elem t10 %0 %3\n  %11 = addr.field t11 %10 0\n  %12 = load t7 %11\n  %13 = xor t7 %6 %9\n  %14 = xor t7 %13 %12\n  ret %14\n}\n", 3, "another base and another index");
+    addresses("fn @0 app.f(t5, t0) -> t1 {\nb0(%0: t5, %1: t0):\n  %2 = addr.elem t6 %0 %1\n  %3 = load t1 %2\n  %4 = addr.elem t6 %0 %1\n  %5 = load t1 %4\n  %6 = xor t1 %3 %5\n  ret %6\n}\n", 2, "a byte is reached by the address of the access itself");
+}

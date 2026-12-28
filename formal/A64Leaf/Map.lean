@@ -47,6 +47,7 @@ structure LocHint where
   place : Place
   lo : Nat
   hi : Nat
+  low : Bool := false
   deriving DecidableEq, Repr
 
 structure TrapHint where
@@ -312,7 +313,10 @@ private def parseFnDetail (fn : FnHint) (toks : List String) : Except String FnH
         .ok { fn with locs := fn.locs ++ [{ val := vid, place := .regX idx, lo := lo, hi := hi }] }
       | none, some idx =>
         .ok { fn with locs := fn.locs ++ [{ val := vid, place := .regV idx, lo := lo, hi := hi }] }
-      | none, none => .error s!"bad loc reg: {rT}"
+      | none, none =>
+        match parsePrefixedNat "w" rT with
+        | some idx => .ok { fn with locs := fn.locs ++ [{ val := vid, place := .regX idx, lo := lo, hi := hi, low := true }] }
+        | none => .error s!"bad loc reg: {rT}"
     | _, _ => .error s!"bad loc line: {toks}"
   | ["loc", vT, "slot", slT, szT, loT, hiT] =>
     match parsePrefixedNat "%" vT, parseDecNat szT, parseRange loT hiT with

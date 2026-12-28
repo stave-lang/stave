@@ -1,0 +1,520 @@
+import clean;
+import edits;
+import fill;
+import flow;
+import memfacts;
+import phase;
+import shape;
+import ir.bytes;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.types as ty;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const WIDTH: u32 = 128;
+const BYTES: u64 = 16;
+const ROW: u64 = 16;
+const COST: u32 = 8;
+const MOST: usize = 4;
+const NO_WORDS: [u32; 0] = [];
+const STILL: [u16; 4] = [term.IR_T_SLICE_DOT_LEN, term.IR_T_SLICE_DOT_PTR, term.IR_T_ADDR_DOT_FIELD, term.IR_T_ADDR_DOT_ELEM];
+
+const N_LEN: u8 = 0;
+const N_END: u8 = 1;
+const N_FAR: u8 = 2;
+
+type Opnd = (u8, u32);
+
+struct Part {
+    to: u32,
+    of: u32,
+    value: Opnd,
+    ends: [Opnd; 2],
+    n: usize,
+    still: vec.Vec<u32>,
+    made: vec.Vec<u32>,
+}
+
+impl Part {
+    fn varies(&self, o: Opnd) -> bool {
+        if o.0 != model.O_VALUE { return o.0 != model.O_CONST; }
+        for k in 0..self.made.len() {
+            if self.made.as_slice()[k] == o.1 { return true; }
+        }
+        return false;
+    }
+
+    fn is_still(&self, b: &clean.Body, i: usize) -> bool {
+        if !edits.listed(&STILL, b.i_op.as_slice()[i]) { return false; }
+        let lo = b.i_lo.as_slice()[i] as usize;
+        for x in lo..lo + b.i_n.as_slice()[i] as usize {
+            if self.varies(at(b, x)) { return false; }
+        }
+        return true;
+    }
+}
+
+struct Move {
+    way: u32,
+    start: Opnd,
+    end: Opnd,
+    lo: u64,
+    n: u64,
+    to: u32,
+    of: u32,
+    value: Opnd,
+    elem: u32,
+    vec: u32,
+    lanes: u64,
+    asked: [(u8, Opnd); 4],
+    asks: usize,
+}
+
+impl Copy for Move {}
+
+pub fn types(m: &mut model.Module) {
+    if bytes.is_none_target(m.target) { return; }
+    let n = m.types.len();
+    for t in 0..n as% u32 {
+        let bits = lane_bits(&*m, t);
+        if bits != 0 { let _ = m.types.key(ty.TK_VECTOR, t, WIDTH / bits); }
+    }
+}
+
+fn lane_bits(m: &model.Module, t: u32) -> u32 {
+    let (ok, c) = vtypes.lane_cls(m, t);
+    if !ok || (c.k != vtypes.K_INT && c.k != vtypes.K_FLOAT) { return 0; }
+    if c.k == vtypes.K_FLOAT && c.fmt != vtypes.F32 && c.fmt != vtypes.F64 { return 0; }
+    return vtypes.lane_bits(c);
+}
+
+fn elem_of(m: &model.Module, t: u32) -> u32 {
+    let (ok, e, _, _, _) = vtypes.mem_operand(m, t);
+    if ok { return e; }
+    let (thin, u, _) = vtypes.elem_ptr_operand(m, t);
+    return if thin then u else NONE;
+}
+
+fn at(b: &clean.Body, x: usize) -> Opnd {
+    return (b.ok.as_slice()[x], b.oi.as_slice()[x]);
+}
+
+fn same(x: Opnd, y: Opnd) -> bool {
+    return x.0 == y.0 && x.1 == y.1;
+}
+
+fn base_at(b: &clean.Body, places: &[(u32, u32); 2], x: usize) -> u32 {
+    let (k, v) = at(b, x);
+    if k != model.O_VALUE { return NONE; }
+    return if v == places[0].0 then places[0].1 else if v == places[1].0 then places[1].1 else NONE;
+}
+
+fn part_of(b: &clean.Body, r: &fill.Frame) -> Option<Part> {
+    let mut p = Part.{ to: NONE, of: NONE, value: (model.O_CONST, NONE), ends: [(model.O_CONST, NONE); 2], n: 0, still: vec.Vec::<u32>.new(), made: vec.Vec::<u32>.new() };
+    p.made.push(r.turn);
+    p.made.push(r.cmp);
+    let hlo = b.l_lo.as_slice()[r.head as usize] as usize;
+    for j in hlo..hlo + b.l_n.as_slice()[r.head as usize] as usize {
+        let i = b.il.as_slice()[j];
+        if !b.i_live.as_slice()[i as usize] || b.i_res.as_slice()[i as usize] == r.cmp { continue; }
+        if !p.is_still(b, i as usize) { return Option.None; }
+        p.still.push(i);
+    }
+    let mut places: [(u32, u32); 2] = [(NONE, NONE); 2];
+    let mut n: usize = 0;
+    let mut got = NONE;
+    let mut steps = false;
+    let lo = b.l_lo.as_slice()[r.body as usize] as usize;
+    for j in lo..lo + b.l_n.as_slice()[r.body as usize] as usize {
+        let i = b.il.as_slice()[j] as usize;
+        if !b.i_live.as_slice()[i] { continue; }
+        if p.is_still(b, i) {
+            p.still.push(i as% u32);
+            continue;
+        }
+        let op = b.i_op.as_slice()[i];
+        let v = b.i_res.as_slice()[i];
+        let x = b.i_lo.as_slice()[i] as usize;
+        if v != NONE { p.made.push(v); }
+        if v != NONE && v == r.next {
+            steps = true;
+        } else if op == term.IR_T_ADDR_DOT_ELEM {
+            if n == 2 || b.ok.as_slice()[x] != model.O_VALUE || p.varies(at(b, x)) || !fill.is_value(b, x + 1, r.turn) { return Option.None; }
+            places[n] = (v, b.oi.as_slice()[x]);
+            n = n + 1;
+        } else if op == term.IR_T_CHECK_DOT_BOUNDS {
+            if p.n == 2 || !fill.is_value(b, x, r.turn) || p.varies(at(b, x + 1)) { return Option.None; }
+            p.ends[p.n] = at(b, x + 1);
+            p.n = p.n + 1;
+        } else if op == term.IR_T_KW_LOAD {
+            p.of = base_at(b, &places, x);
+            if p.of == NONE || got != NONE || p.to != NONE { return Option.None; }
+            got = v;
+        } else if op == term.IR_T_KW_STORE {
+            if p.to != NONE { return Option.None; }
+            p.to = base_at(b, &places, x);
+            p.value = at(b, x + 1);
+            if p.to == NONE { return Option.None; }
+        } else {
+            return Option.None;
+        }
+    }
+    let whole = if got == NONE then !p.varies(p.value) else same(p.value, (model.O_VALUE, got));
+    return if steps && p.to != NONE && whole && !p.varies(at(b, r.end)) then Option.Some(p) else Option.None;
+}
+
+view struct Judge {
+    b: &clean.Body,
+    cx: &phase.Cx,
+    fc: &memfacts.MemFacts,
+}
+
+impl Judge {
+    fn op_of(&self, v: u32, op: u16) -> Opnd {
+        let i = self.fc.df.as_slice()[v as usize];
+        if i == NONE || self.b.i_op.as_slice()[i as usize] != op { return (model.O_CONST, NONE); }
+        return at(self.b, self.b.i_lo.as_slice()[i as usize] as usize);
+    }
+
+    fn steps_by_one(&self, r: &fill.Frame) -> bool {
+        let i = self.fc.df.as_slice()[r.next as usize];
+        if i == NONE { return false; }
+        let op = self.b.i_op.as_slice()[i as usize];
+        let x = self.b.i_lo.as_slice()[i as usize] as usize;
+        if op != term.IR_T_KW_ADD && op != term.IR_T_ADD_DOT_WRAP { return false; }
+        return fill.is_value(self.b, x, r.turn) && fill.is_number(self.b, self.cx.m, x + 1, 1);
+    }
+
+    fn slice_of(&self, base: u32) -> u32 {
+        let m = self.cx.m;
+        let t = vtypes.pointee(m, self.b.vty(base));
+        if t != NONE && m.types.tag_of(t) == ty.TK_SLICE { return base; }
+        let (k, s) = self.op_of(base, term.IR_T_SLICE_DOT_PTR);
+        return if k == model.O_VALUE then s else NONE;
+    }
+
+    fn is_len(&self, o: Opnd, s: u32) -> bool {
+        return o.0 == model.O_VALUE && same(self.op_of(o.1, term.IR_T_SLICE_DOT_LEN), (model.O_VALUE, s));
+    }
+
+    fn below(&self, mv: &mut Move, end: Opnd) -> bool {
+        if same(end, mv.end) { return true; }
+        if end.0 == model.O_CONST && mv.n > 0 { return mv.n <= self.word(end); }
+        return ask(mv, N_END, end);
+    }
+
+    fn word(&self, o: Opnd) -> u64 {
+        if self.b.ck.as_slice()[o.1 as usize] != model.C_INT { return 0; }
+        let (hi, lo) = self.b.w.value(&self.cx.m.wide, self.b.cb.as_slice()[o.1 as usize] as% u32);
+        return if hi == 0 then lo else 0;
+    }
+
+    fn holds(&self, mv: &mut Move, p: &Part, base: u32) -> bool {
+        let m = self.cx.m;
+        let t = vtypes.pointee(m, self.b.vty(base));
+        if t != NONE && m.types.tag_of(t) == ty.TK_ARRAY {
+            let len = vtypes.array_len(m, t);
+            if mv.n > 0 { return mv.n <= len; }
+            for k in 0..p.n {
+                if p.ends[k].0 == model.O_CONST && self.word(p.ends[k]) <= len { return true; }
+            }
+            return false;
+        }
+        let s = self.slice_of(base);
+        if s == NONE { return false; }
+        if self.is_len(mv.end, s) { return true; }
+        for k in 0..p.n {
+            if self.is_len(p.ends[k], s) { return true; }
+        }
+        return ask(mv, N_LEN, (model.O_VALUE, s));
+    }
+
+    fn apart(&self, mv: &mut Move) -> bool {
+        let x = self.fc.nd.as_slice()[mv.to as usize];
+        let y = self.fc.nd.as_slice()[mv.of as usize];
+        if x == NONE || y == NONE { return false; }
+        let r = self.fc.root.as_slice()[x as usize];
+        let s = self.fc.root.as_slice()[y as usize];
+        let own = self.fc.alone(r as usize) || self.fc.alone(s as usize);
+        if own { return r != s; }
+        let of = mv.of;
+        return ask(mv, N_FAR, (model.O_VALUE, of));
+    }
+
+    fn move_of(&self, r: &fill.Frame, p: &Part) -> Option<Move> {
+        let m = self.cx.m;
+        let c = vtypes.classify(m, self.b.vty(r.turn));
+        let t = elem_of(m, self.b.vty(p.to));
+        let bits = if t == NONE then 0 else lane_bits(m, t);
+        if c.signed || c.bits != 64 || bits == 0 || !self.steps_by_one(r) { return Option.None; }
+        if p.of != NONE && elem_of(m, self.b.vty(p.of)) != t { return Option.None; }
+        let lanes = WIDTH / bits;
+        let v = m.types.find(ty.TK_VECTOR, t, lanes, &NO_WORDS);
+        if v == NONE { return Option.None; }
+        let x = self.b.t_lo.as_slice()[r.way as usize] as usize;
+        let (known, hi, n) = self.b.int_const(m, r.end);
+        let (starts, sh, lo) = self.b.int_const(m, x);
+        if known && (hi != 0 || !starts || sh != 0 || lo > n || n - lo < lanes as u64) { return Option.None; }
+        let mut mv = Move.{ way: r.way, start: at(self.b, x), end: at(self.b, r.end), lo: lo, n: if known then n else 0, to: p.to, of: p.of, value: p.value, elem: t, vec: v, lanes: lanes as u64, asked: [(N_END, (model.O_CONST, NONE)); 4], asks: 0 };
+        for k in 0..p.n {
+            if !self.below(&mut mv, p.ends[k]) { return Option.None; }
+        }
+        if !self.holds(&mut mv, p, p.to) { return Option.None; }
+        if p.of != NONE && (!self.holds(&mut mv, p, p.of) || !self.apart(&mut mv)) { return Option.None; }
+        return Option.Some(mv);
+    }
+}
+
+fn ask(mv: &mut Move, kind: u8, o: Opnd) -> bool {
+    for k in 0..mv.asks {
+        if mv.asked[k].0 == kind && same(mv.asked[k].1, o) { return true; }
+    }
+    if mv.asks == MOST { return false; }
+    mv.asked[mv.asks] = (kind, o);
+    mv.asks = mv.asks + 1;
+    return true;
+}
+
+view struct Emit {
+    b: &mut clean.Body,
+    cx: &phase.Cx,
+    mv: &Move,
+    turn: u32,
+    flag: u32,
+    fail: u32,
+    at: u32,
+    rows: vec.Vec<u32>,
+    news: vec.Vec<(u32, u32)>,
+    splat: Opnd,
+}
+
+impl Emit {
+    fn now(&self, o: Opnd) -> Opnd {
+        if o.0 != model.O_VALUE { return o; }
+        for k in 0..self.news.len() {
+            let (was, is) = self.news.as_slice()[k];
+            if was == o.1 { return (o.0, is); }
+        }
+        return o;
+    }
+
+    fn lead(&mut self, still: &[u32]) {
+        for k in 0..still.len() {
+            let i = still[k] as usize;
+            let lo = self.b.i_lo.as_slice()[i] as usize;
+            let mut args = vec.Vec::<Opnd>.new();
+            for x in lo..lo + self.b.i_n.as_slice()[i] as usize {
+                args.push(self.now(at(self.b, x)));
+            }
+            let op = self.b.i_op.as_slice()[i];
+            let t = self.b.i_ty.as_slice()[i];
+            let v = self.put(op, t, args.as_slice());
+            self.news.push((self.b.i_res.as_slice()[i], v.1));
+        }
+    }
+
+    fn number(&mut self, n: u64) -> Opnd {
+        return (model.O_CONST, self.b.new_int(self.cx.m, self.cx.ix, 0, n));
+    }
+
+    fn put(&mut self, op: u16, t: u32, args: &[Opnd]) -> Opnd {
+        let (i, v) = self.b.add_ins(op, NONE, t, args, NONE);
+        self.rows.push(i);
+        return (model.O_VALUE, v);
+    }
+
+    fn seal(&mut self, next: u32) {
+        self.b.set_code(self.at, self.rows.as_slice());
+        self.rows.clear();
+        self.at = next;
+    }
+
+    fn jump(&mut self, to: u32, pass: Opnd) {
+        let t = self.b.set_br(self.at, to);
+        self.b.add_arg(t, pass.0, pass.1);
+    }
+
+    fn address(&mut self, base: u32) -> Opnd {
+        let m = self.cx.m;
+        let mut p = self.now((model.O_VALUE, base));
+        let t = vtypes.pointee(m, self.b.vty(base));
+        if m.types.tag_of(t) == ty.TK_SLICE {
+            let thin = m.types.find(ty.TK_PTR, 0, self.mv.elem, &NO_WORDS);
+            p = self.put(term.IR_T_SLICE_DOT_PTR, thin, &[p]);
+        }
+        return self.put(term.IR_T_KW_CAST, self.turn, &[p]);
+    }
+
+    fn gate(&mut self, kind: u8, o: Opnd) {
+        let mut c = o;
+        if kind == N_FAR {
+            let x = self.address(self.mv.of);
+            let y = self.address(self.mv.to);
+            let d = self.put(term.IR_T_SUB_DOT_WRAP, self.turn, &[y, x]);
+            let by = self.number(BYTES);
+            c = self.put(term.IR_T_KW_GE, self.flag, &[d, by]);
+        } else {
+            let mut len = self.now(o);
+            if kind == N_LEN { len = self.put(term.IR_T_SLICE_DOT_LEN, self.turn, &[len]); }
+            let end = self.now(self.mv.end);
+            c = self.put(term.IR_T_KW_LE, self.flag, &[end, len]);
+        }
+        let yes = self.b.add_block();
+        let top = self.b.push_row(c.0, c.1);
+        let g = self.b.set_cbr(self.at, top, yes, self.fail);
+        self.b.add_arg(g + 1, self.mv.start.0, self.mv.start.1);
+        self.seal(yes);
+    }
+
+    fn begin(&mut self, still: &[u32]) {
+        let mv = self.mv;
+        self.at = self.b.split_edge(mv.way);
+        self.lead(still);
+        for k in 0..mv.asks {
+            self.gate(mv.asked[k].0, mv.asked[k].1);
+        }
+        if mv.of == NONE {
+            let v = self.now(mv.value);
+            self.splat = self.put(term.IR_T_VEC_DOT_SPLAT, mv.vec, &[v]);
+        }
+    }
+
+    fn one(&mut self, i: Opnd) {
+        let mut v = self.splat;
+        if self.mv.of != NONE {
+            let p = self.now((model.O_VALUE, self.mv.of));
+            v = self.put(term.IR_T_VEC_DOT_LOAD, self.mv.vec, &[p, i]);
+        }
+        let q = self.now((model.O_VALUE, self.mv.to));
+        let _ = self.put(term.IR_T_VEC_DOT_STORE, NONE, &[q, i, v]);
+    }
+
+    fn row(&mut self, q: u64) {
+        for k in 0..q {
+            let i = self.number(self.mv.lo + k * self.mv.lanes);
+            self.one(i);
+        }
+    }
+
+    fn turns(&mut self, end: Opnd) -> Opnd {
+        let h = self.b.add_block();
+        let x = self.b.add_block();
+        let out = self.b.add_block();
+        self.jump(h, self.mv.start);
+        self.seal(h);
+        let j = (model.O_VALUE, self.b.add_param(h, self.turn));
+        let c = self.put(term.IR_T_KW_LT, self.flag, &[j, end]);
+        let top = self.b.push_row(c.0, c.1);
+        let _ = self.b.set_cbr(h, top, x, out);
+        self.seal(x);
+        self.one(j);
+        let by = self.number(self.mv.lanes);
+        let next = self.put(term.IR_T_ADD_DOT_WRAP, self.turn, &[j, by]);
+        self.jump(h, next);
+        self.seal(out);
+        return j;
+    }
+
+    fn run(&mut self, r: &fill.Fill, still: &[u32], seen: bool) {
+        let mv = self.mv;
+        self.begin(still);
+        if mv.n == 0 {
+            let by = self.number(mv.lanes - 1);
+            let n = self.now(mv.end);
+            let end = self.put(term.IR_T_SUB_DOT_SAT, self.turn, &[n, by]);
+            let j = self.turns(end);
+            self.jump(r.head, j);
+            self.seal(NONE);
+            return;
+        }
+        let q = (mv.n - mv.lo) / mv.lanes;
+        let past = mv.lo + q * mv.lanes;
+        if q <= ROW {
+            self.row(q);
+        } else {
+            let end = self.number(past - mv.lanes + 1);
+            let _ = self.turns(end);
+        }
+        let j = self.number(past);
+        if !seen && mv.asks == 0 {
+            if past != mv.n {
+                let i = self.number(mv.n - mv.lanes);
+                self.one(i);
+            }
+            shape.go(self.b, r.head, r.leave);
+        }
+        self.jump(r.head, j);
+        self.seal(NONE);
+    }
+}
+
+fn cost(mv: &Move) -> u32 {
+    let q = if mv.n > 0 then (mv.n - mv.lo) / mv.lanes else 0;
+    return COST + 2 * (mv.asks as% u32) + (if q <= ROW then 2 * (q as% u32) else 0);
+}
+
+pub fn likely(b: &clean.Body, fl: &flow.Flow) -> bool {
+    for l in 0..fl.loops() {
+        let bs = fl.blocks(l);
+        if bs.len() != 2 || fl.latches(l).len() != 1 { continue; }
+        let x = fl.src.as_slice()[fl.latches(l)[0] as usize] as usize;
+        let lo = b.l_lo.as_slice()[x] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if b.i_live.as_slice()[i] && b.i_op.as_slice()[i] == term.IR_T_KW_STORE { return true; }
+        }
+    }
+    return false;
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work) -> bool {
+    if cx.ty.cell.len() == 0 || bytes.is_none_target(cx.m.target) { return false; }
+    let mut parts = vec.Vec::<Part>.new();
+    let mut frames = vec.Vec::<fill.Frame>.new();
+    for l in 0..w.flow.loops() {
+        let got_r = fill.frame(&*b, cx, &w.flow, l);
+        if got_r.is_none() { continue; }
+        let r = got_r.unwrap();
+        let got_p = part_of(&*b, &r);
+        if got_p.is_none() { continue; }
+        let p = got_p.unwrap();
+        parts.push(p);
+        frames.push(r);
+    }
+    if parts.len() == 0 { return false; }
+    w.facts.scan(&*b, &memfacts.Env.{ m: cx.m, ty: cx.ty, sum: cx.sum, sites: cx.sites, f: f }, &w.flow, cx.lim.mem > 1);
+    let mut loops = vec.Vec::<fill.Fill>.new();
+    let mut moves = vec.Vec::<Move>.new();
+    let mut from_p = vec.Vec::<u32>.new();
+    for k in 0..parts.len() {
+        let r = frames.as_slice()[k];
+        let got_mv = Judge.{ b: &*b, cx: cx, fc: &w.facts }.move_of(&r, &parts.as_slice()[k]);
+        if got_mv.is_none() { continue; }
+        let mv = got_mv.unwrap();
+        loops.push(fill.Fill.{ head: r.head, body: r.body, leave: r.leave, turn: r.turn, cmp: r.cmp, slot: mv.to, n: mv.n });
+        moves.push(mv);
+        from_p.push(k as% u32);
+    }
+    if moves.len() == 0 { return false; }
+    let mut seen = col.filled(moves.len(), false);
+    fill.seen_after(&*b, &w.flow, loops.as_slice(), seen.as_mut_slice());
+    let mut changed = false;
+    for k in 0..moves.len() {
+        let mv = moves.as_slice()[k];
+        let r = loops.as_slice()[k];
+        let still = parts.as_slice()[from_p.as_slice()[k] as usize].still.as_slice();
+        let n = cost(&mv) + still.len() as% u32;
+        if n > w.grow_left { continue; }
+        w.grow_left = w.grow_left - n;
+        let turn = b.vty(r.turn);
+        let flag = b.vty(r.cmp);
+        let mut e = Emit.{ b: &mut *b, cx: cx, mv: &mv, turn: turn, flag: flag, fail: r.head, at: NONE, rows: vec.Vec::<u32>.new(), news: vec.Vec::<(u32, u32)>.new(), splat: mv.value };
+        e.run(&r, still, seen.as_slice()[k]);
+        changed = true;
+    }
+    return changed;
+}

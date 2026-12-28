@@ -109,7 +109,7 @@ pub struct Classes {
     how: vec.Vec<u8>,
 }
 
-const REPEATS: [u16; 28] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE, term.IR_T_KW_GET, term.IR_T_ENUM_DOT_TAG, term.IR_T_ENUM_DOT_GET, term.IR_T_KW_CAST, term.IR_T_SLICE_DOT_MAKE, term.IR_T_CHECK_DOT_BOUNDS];
+const REPEATS: [u16; 30] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_DIV, term.IR_T_KW_REM, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE, term.IR_T_KW_GET, term.IR_T_ENUM_DOT_TAG, term.IR_T_ENUM_DOT_GET, term.IR_T_KW_CAST, term.IR_T_SLICE_DOT_MAKE, term.IR_T_CHECK_DOT_BOUNDS];
 
 pub const W_REPEAT: u8 = 1;
 pub const W_PART: u8 = 2;
@@ -343,7 +343,7 @@ fn segment(segs: &mut vec.Vec<u32>, lo: u32, n: u32) {
     segs.push(lo + n);
 }
 
-fn is_shift(op: u16) -> bool {
+pub fn is_shift(op: u16) -> bool {
     return op == term.IR_T_KW_SHL || op == term.IR_T_KW_SHR || op == term.IR_T_SHL_DOT_WRAP || op == term.IR_T_SHR_DOT_WRAP;
 }
 
@@ -1515,7 +1515,7 @@ impl Body {
                     how.push(0);
                 }
             }
-            if !ok || sel + nacc == 0 || sel > opt_table.OPT_IF_SELECT { continue; }
+            if !ok || (sel + nacc == 0 && !at && !af) || sel > opt_table.OPT_IF_SELECT { continue; }
             if !sourced {
                 sourced = true;
                 self.index_sources(&mut isrc);
@@ -2575,7 +2575,7 @@ impl Body {
                     how.push(0);
                 }
             }
-            if !ok || sel + nacc == 0 || sel > opt_table.OPT_IF_SELECT { continue; }
+            if !ok || (sel + nacc == 0 && !at && !af) || sel > opt_table.OPT_IF_SELECT { continue; }
             if inc.n_index_ops > 0 {
                 if !sourced {
                     sourced = true;

@@ -1,4 +1,6 @@
+import blocks;
 import clean;
+import fast;
 import fill;
 import hoist;
 import phase;
@@ -26,7 +28,19 @@ pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again
         again(b, cx, w);
         changed = true;
     }
-    if cx.goes_past(phase.UNSWITCH) && hoist.run(b, cx, w) || changed { return true; }
+    if cx.goes_past(phase.UNSWITCH) && hoist.run(b, cx, w) {
+        again(b, cx, w);
+        changed = true;
+    }
+    if cx.goes_past(phase.HOIST) {
+        let copied = fast.run(b, cx, w);
+        if copied { changed = true; }
+        if blocks.likely(&*b, &w.flow) {
+            if copied { again(b, cx, w); }
+            if blocks.run(b, cx, f, w) { changed = true; }
+        }
+    }
+    if changed { return true; }
     if made { let _ = b.rounds(cx.m, cx.cl, cx.ix, &clean.WAKES); }
     return false;
 }

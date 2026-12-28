@@ -11,6 +11,7 @@ import IrKit.Exact
 import IrKit.Half
 import IrKit.Config
 import IrKit.Form
+import IrKit.Parts
 import IrKit.Solo
 import IrKit.Both
 import IrKit.Land

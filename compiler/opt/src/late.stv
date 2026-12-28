@@ -1,5 +1,7 @@
+import base;
 import combine;
 import prove;
+import share;
 import shuffle;
 import split;
 import ir.baudit;
@@ -9,6 +11,8 @@ import ir.generated.ir_text_terminals as ops;
 import ir.known;
 import ir.model;
 import ir.witness;
+import prims.col;
+import std.idx;
 import std.thread;
 import std.vec;
 
@@ -69,10 +73,10 @@ pub fn audit(m: &model.Module, prove_too: bool) -> Verdict {
     return v;
 }
 
-pub fn drop_checks(m: &mut model.Module, v: &mut Verdict) {
+fn squeeze(m: &mut model.Module, gone: &[u32], all: bool) -> vec.Vec<u32> {
     let mut left = vec.Vec::<u32>.new();
     let mut next: usize = 0;
-    let n = v.proofs.len();
+    let n = gone.len();
     for f in 0..m.fns() {
         if next == n { break; }
         if !m.has_body(f) { continue; }
@@ -80,15 +84,15 @@ pub fn drop_checks(m: &mut model.Module, v: &mut Verdict) {
         let bhi = blo + m.fn_blk_n.as_slice()[f] as usize;
         if blo == bhi { continue; }
         let end = m.blk_ins_lo.as_slice()[bhi - 1] + m.blk_ins_n.as_slice()[bhi - 1];
-        if v.proofs.as_slice()[next] >= end { continue; }
+        if gone[next] >= end { continue; }
         let mut to = m.blk_ins_lo.as_slice()[blo] as usize;
         for b in blo..bhi {
             let lo = m.blk_ins_lo.as_slice()[b] as usize;
             let start = to;
             for row in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
-                let hit = next < n && v.proofs.as_slice()[next] as usize == row;
+                let hit = next < n && gone[next] as usize == row;
                 if hit { next = next + 1; }
-                if hit && m.ins_op.as_slice()[row] == ops.IR_T_CHECK_DOT_BOUNDS { continue; }
+                if hit && (all || m.ins_op.as_slice()[row] == ops.IR_T_CHECK_DOT_BOUNDS) { continue; }
                 if hit { left.push(to as% u32); }
                 if to != row { combine.move_row(m, to, row); }
                 to = to + 1;
@@ -97,7 +101,97 @@ pub fn drop_checks(m: &mut model.Module, v: &mut Verdict) {
             m.blk_ins_n.as_mut_slice()[b] = (to - start) as% u32;
         }
     }
+    return left;
+}
+
+pub fn drop_checks(m: &mut model.Module, v: &mut Verdict) {
+    let left = squeeze(m, v.proofs.as_slice(), false);
     v.proofs = left;
+}
+
+struct Unread {
+    lo: usize,
+    hi: usize,
+    uses: vec.Vec<u32>,
+    def: vec.Vec<u32>,
+    work: vec.Vec<u32>,
+    dead: vec.Vec<bool>,
+    rows: vec.Vec<u32>,
+}
+
+impl Unread {
+    fn drop(&mut self, m: &model.Module, o: &base.Ops, f: usize, v: u32) {
+        let d = self.def.as_slice()[v as usize];
+        if d != idx.NONE && (o.removable(m, m, f, d as usize) || shuffle.is_static_addr(m, d as usize)) { self.work.push(d); }
+    }
+
+    fn body(&mut self, m: &model.Module, o: &base.Ops, f: usize) {
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let bhi = blo + m.fn_blk_n.as_slice()[f] as usize;
+        if blo == bhi { return; }
+        let nv = m.fn_val_n.as_slice()[f];
+        col.refill(&mut self.uses, nv as usize, 0u32);
+        col.refill(&mut self.def, nv as usize, idx.NONE);
+        for b in blo..bhi {
+            let lo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in lo..lo + m.blk_ins_n.as_slice()[b] as usize {
+                let v = m.ins_res.as_slice()[i];
+                if v < nv { self.def.as_mut_slice()[v as usize] = i as% u32; }
+                base.count(m, m.ins_opnd_lo.as_slice()[i], m.ins_opnd_n.as_slice()[i], self.uses.as_mut_slice());
+            }
+            let x = m.blk_topnd.as_slice()[b];
+            if x != idx.NONE { base.count(m, x, 1, self.uses.as_mut_slice()); }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            for t in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
+                base.count(m, m.tgt_opnd_lo.as_slice()[t], m.tgt_opnd_n.as_slice()[t], self.uses.as_mut_slice());
+            }
+        }
+        self.work.clear();
+        for v in 0..nv {
+            if self.uses.as_slice()[v as usize] == 0 { self.drop(m, o, f, v); }
+        }
+        if self.work.len() == 0 { return; }
+        let first = m.blk_ins_lo.as_slice()[blo] as usize;
+        let end = (m.blk_ins_lo.as_slice()[bhi - 1] + m.blk_ins_n.as_slice()[bhi - 1]) as usize;
+        col.refill(&mut self.dead, end - first, false);
+        while self.work.len() > 0 {
+            let top = self.work.len() - 1;
+            let i = self.work.as_slice()[top] as usize;
+            self.work.truncate(top);
+            self.dead.as_mut_slice()[i - first] = true;
+            let lo = m.ins_opnd_lo.as_slice()[i] as usize;
+            for x in lo..lo + m.ins_opnd_n.as_slice()[i] as usize {
+                let v = m.opnd_id.as_slice()[x];
+                if m.opnd_kind.as_slice()[x] != model.O_VALUE || v >= nv { continue; }
+                let c = self.uses.as_slice()[v as usize] - 1;
+                self.uses.as_mut_slice()[v as usize] = c;
+                if c == 0 { self.drop(m, o, f, v); }
+            }
+        }
+        for k in 0..self.dead.len() {
+            if self.dead.as_slice()[k] { self.rows.push((first + k) as% u32); }
+        }
+    }
+}
+
+pub fn sweep(m: &mut model.Module) {
+    let o = base.ops(&*m);
+    let cuts = m.fn_runs(m.run_count());
+    let mut parts = vec.Vec::<Unread>.with_capacity(cuts.len() - 1);
+    for k in 0..cuts.len() - 1 {
+        parts.push(Unread.{ lo: cuts.as_slice()[k], hi: cuts.as_slice()[k + 1], uses: vec.Vec::<u32>.new(), def: vec.Vec::<u32>.new(), work: vec.Vec::<u32>.new(), dead: vec.Vec::<bool>.new(), rows: vec.Vec::<u32>.new() });
+    }
+    let sh = &*m;
+    thread.par_for_mut(parts.as_mut_slice(), fn(_k: usize, p: &mut Unread) {
+        for f in p.lo..p.hi {
+            if sh.has_body(f) { p.body(sh, &o, f); }
+        }
+    });
+    let mut rows = vec.Vec::<u32>.new();
+    for k in 0..parts.len() {
+        rows.extend_from_slice(parts.as_slice()[k].rows.as_slice());
+    }
+    let _ = squeeze(m, rows.as_slice(), true);
 }
 
 pub fn recheck(m: &mut model.Module, v: &mut Verdict) {
@@ -106,7 +200,7 @@ pub fn recheck(m: &mut model.Module, v: &mut Verdict) {
     v.bad = bad;
 }
 
-pub fn run(m: &mut model.Module, v: &Verdict) {
+pub fn apply(m: &mut model.Module, v: &Verdict) {
     let mut w = Verdict.{ bad: baudit.unguardeds_new(), proofs: vec.Vec.from_slice(v.proofs.as_slice()) };
     drop_checks(m, &mut w);
     for k in 0..w.proofs.len() {
@@ -115,7 +209,17 @@ pub fn run(m: &mut model.Module, v: &Verdict) {
         m.ins_op.as_mut_slice()[row] = op;
         m.ins_site.as_mut_slice()[row] = prove.NONE;
     }
+}
+
+pub fn reduce(m: &mut model.Module) {
     split.run(m);
+    share.run(m);
     let _ = combine.run(m);
     let _ = shuffle.run(m);
+    sweep(m);
+}
+
+pub fn run(m: &mut model.Module, v: &Verdict) {
+    apply(m, v);
+    reduce(m);
 }

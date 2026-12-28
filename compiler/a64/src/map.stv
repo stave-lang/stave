@@ -339,6 +339,13 @@ impl FuncRec {
         }
     }
 
+    pub fn mark_low(&mut self, low: &[bool]) {
+        for k in 0..self.locs.len() {
+            let v = self.locs[k].val as usize;
+            if self.locs[k].pkind == PK_REG_X && v < low.len() && low[v] { self.locs[k].psize = 4; }
+        }
+    }
+
     pub fn open_slot_sp(&mut self, val: u32, off: i64, size: u32, pc: u32) {
         if val == NONE || off < 0 || size == 0 { return; }
         let o = off as% u64;
@@ -642,7 +649,7 @@ fn render_func(out: &mut vec.Vec<u8>, f: &FuncRec, img: &image.Image, text_addr:
         bytes.push_u32(out, l.val);
         out.push(32);
         if l.pkind == PK_REG_X {
-            bytes.push_str(out, "reg x");
+            bytes.push_str(out, if l.psize == 4 then "reg w" else "reg x");
             bytes.push_u32(out, l.pnum as u32);
         } else if l.pkind == PK_REG_SP {
             bytes.push_str(out, "reg sp");

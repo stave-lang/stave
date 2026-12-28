@@ -776,7 +776,7 @@ test fn bsummary_safe_post_diverging_const_bool_and_end_to_end() {
 fn push_test_fg_edge(fg: &mut bfacts.FuncGraph, frm: u32, to: u32, blk: u32) {
     let side = bfacts_fold.side_zero();
     fg.frm.push(frm);
-    fg.fact.push(bfacts.Fact.{ to: to, blk: blk, after: NONE, eq: NONE, w: arith.I128_ZERO, wop: arith.I128_ZERO, sa: 0, sb: 0, a: side, b: side, sk: witness.SRC_BRANCH });
+    fg.fact.push(bfacts.Fact.{ to: to, blk: blk, after: NONE, eq: NONE, w: arith.I128_ZERO, wop: arith.I128_ZERO, sa: 0, sb: 0, a: side, b: side, sk: witness.SRC_BRANCH, late: false });
 }
 
 test fn non_dominating_zero_edges_do_not_consume_step_budget() {

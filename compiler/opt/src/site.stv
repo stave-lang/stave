@@ -7,6 +7,7 @@ import sites;
 import sitesum;
 import ir.generated.ir_text_terminals as term;
 import ir.model;
+import ir.vtypes;
 import prims.col;
 import std.idx;
 import std.vec;
@@ -50,7 +51,8 @@ fn event(b: &clean.Body, cx: &phase.Cx, w: &mut sitesum.Walk, i: usize) -> u8 {
         if b.ok.as_slice()[x] != model.O_FUNC { return READ | WRITE; }
         let g = b.oi.as_slice()[x];
         if s.sums.is_get(g) { return READ | GET; }
-        return (if s.reads_site(g) then READ else 0) | (if s.writes_site(g) then WRITE else 0);
+        let does = (if s.reads_site(g) then READ else 0) | (if s.writes_site(g) then WRITE else 0);
+        return if w.mark.len() == 0 then does else passed(b, cx, w, i, does);
     }
     if op == term.IR_T_CALL_DOT_IND { return READ | WRITE; }
     if op == term.IR_T_INTR {
@@ -59,31 +61,60 @@ fn event(b: &clean.Body, cx: &phase.Cx, w: &mut sitesum.Walk, i: usize) -> u8 {
         return if s.place.runs(r) then READ | WRITE else 0;
     }
     if op == term.IR_T_KW_CAST {
-        if operand_mark(b, w, x) == M_BASE { put_mark(b, w, b.i_res.as_slice()[i], M_BASE); }
+        let k = operand_mark(b, w, x);
+        if k >= M_OWN && vtypes.pointee(cx.m, b.i_ty.as_slice()[i]) == NONE { w.lost = true; }
+        if k != 0 { put_mark(b, w, b.i_res.as_slice()[i], k); }
         return 0;
     }
     if op == term.IR_T_ADDR_DOT_FIELD {
         if b.ok.as_slice()[x] != model.O_VALUE { return 0; }
         let t = b.vty(b.oi.as_slice()[x]);
-        if !s.place.points(cx.m, t) { return 0; }
+        let was = operand_mark(b, w, x);
+        if was < M_OWN && !s.place.points(cx.m, t) { return 0; }
         let (k, hi, lo) = b.int_const(cx.m, x + 1);
+        if was >= M_OWN {
+            put_mark(b, w, b.i_res.as_slice()[i], if k && hi == 0 && lo == 0 then was else M_OTHER);
+            return 0;
+        }
         if k && hi == 0 && lo != s.place.field { return 0; }
-        let own = operand_mark(b, w, x) == M_BASE;
+        let own = k && was == M_BASE;
         put_mark(b, w, b.i_res.as_slice()[i], if own then M_OWN else M_OTHER);
         return 0;
     }
     if op == term.IR_T_KW_LOAD {
         let k = operand_mark(b, w, x);
-        if k == M_OWN { return READ | GET; }
-        return if k == M_OTHER || edits.is_flag(s.place.whole.as_slice(), b.i_ty.as_slice()[i]) then READ else 0;
+        if k == M_OWN && b.i_ty.as_slice()[i] == s.place.word { return READ | GET; }
+        return if k >= M_OWN || edits.is_flag(s.place.whole.as_slice(), b.i_ty.as_slice()[i]) then READ else 0;
     }
     if op == term.IR_T_KW_STORE {
         let k = operand_mark(b, w, x);
-        if k == M_OWN { return OVER; }
-        if k == M_OTHER { return WRITE; }
+        if k == M_OWN && vtypes.pointee(cx.m, b.vty(b.oi.as_slice()[x])) == s.place.word { return OVER; }
+        if k >= M_OWN { return WRITE; }
         return if b.ok.as_slice()[x + 1] == model.O_VALUE && edits.is_flag(s.place.whole.as_slice(), b.vty(b.oi.as_slice()[x + 1])) then WRITE else 0;
     }
     return 0;
+}
+
+fn passed(b: &clean.Body, cx: &phase.Cx, w: &mut sitesum.Walk, i: usize, does: u8) -> u8 {
+    let x = b.i_lo.as_slice()[i] as usize;
+    let g = b.oi.as_slice()[x];
+    let mut all: u8 = 0;
+    let mut mark: u8 = 0;
+    for y in x + 1..x + b.i_n.as_slice()[i] as usize {
+        let k = operand_mark(b, w, y);
+        if k < M_OWN { continue; }
+        all = all | cx.sites.sums.through(g, (y - x - 1) as% u32);
+        mark = if mark == 0 then k else M_OTHER;
+    }
+    if mark == 0 { return does; }
+    if all & sitesum.T_KEEPS != 0 { w.lost = true; }
+    if all & sitesum.T_BACK != 0 { put_mark(b, w, b.i_res.as_slice()[i], mark); }
+    let gives = mark == M_OWN && all & sitesum.T_GIVES != 0 && does == 0;
+    return does | (all & (READ | WRITE)) | (if gives then GET else 0);
+}
+
+fn held(op: u16) -> bool {
+    return op == term.IR_T_KW_CAST || op == term.IR_T_ADDR_DOT_FIELD || op == term.IR_T_KW_EQ || op == term.IR_T_KW_NE || op == term.IR_T_KW_CALL || op == term.IR_T_KW_STORE || op == term.IR_T_INTR;
 }
 
 fn collect(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, w: &mut sitesum.Walk) {
@@ -123,7 +154,10 @@ fn leaks(b: &clean.Body, w: &sitesum.Walk) -> bool {
             let op = b.i_op.as_slice()[i];
             let at = b.i_lo.as_slice()[i] as usize;
             for y in at..at + b.i_n.as_slice()[i] as usize {
-                if operand_mark(b, w, y) >= M_OWN && (y != at || (op != term.IR_T_KW_LOAD && op != term.IR_T_KW_STORE)) { return true; }
+                let k = operand_mark(b, w, y);
+                if k == M_BASE && !held(op) && op != term.IR_T_KW_LOAD { return true; }
+                if k < M_OWN || (y != at && op == term.IR_T_KW_CALL) { continue; }
+                if y != at || !(op == term.IR_T_KW_LOAD || op == term.IR_T_KW_STORE || op == term.IR_T_KW_CAST || op == term.IR_T_ADDR_DOT_FIELD) { return true; }
             }
         }
         let top = b.top.as_slice()[x];
@@ -463,9 +497,10 @@ pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again
     let back = cx.sites.sums.read_after(f);
     let s = &mut w.site;
     s.mark.clear();
+    s.lost = false;
     w.flow.order(&*b);
     collect(&*b, cx, &w.flow, s);
-    if s.mark.len() > 0 && leaks(&*b, &*s) { return false; }
+    if s.lost || (s.mark.len() > 0 && leaks(&*b, &*s)) { return false; }
     values(&*b, &w.flow, s);
     w.folds = forward(b, s);
     liveness(&*b, &w.flow, s, back);

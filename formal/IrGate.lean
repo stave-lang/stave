@@ -11,3 +11,4 @@ import IrGate.House
 import IrGate.Planted
 import IrGate.Spoils
 import IrGate.Small
+import IrGate.Word

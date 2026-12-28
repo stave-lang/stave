@@ -1,12 +1,13 @@
 import IrArms.Kit
 import IrScalar.Seek
+import IrScalar.Words
 set_option autoImplicit false
 
 namespace Ir.Scalar
 
 open Arms (floaty exact)
 
-def kit : Kit := { rules := selfRule :: Arms.rules, sures := Arms.sures }
+def kit : Kit := { rules := selfRule :: amountRule :: rollRule :: fixedRule :: cutRule :: wholeRule :: Arms.rules, sures := Arms.sures, depth := 4 }
 def search : Finder := lone (seek kit Arms.opts false)
 def softSearch : Finder := lone (seek kit Arms.opts true)
 

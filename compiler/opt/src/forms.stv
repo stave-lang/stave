@@ -1,0 +1,409 @@
+import clean;
+import combine;
+import reads;
+import walk;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.vtypes;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const DEEP: u32 = 4;
+const TREE: u32 = 16;
+
+struct Word {
+    bits: u32,
+    signed: bool,
+    top: u64,
+}
+
+impl Copy for Word {}
+
+struct Part {
+    x: usize,
+    top: u64,
+    deep: u32,
+    op: u16,
+    by: u64,
+    at: usize,
+    z: u64,
+}
+
+impl Copy for Part {}
+
+fn word(m: &model.Module, ty: u32) -> Option<Word> {
+    let c = vtypes.classify(m, ty);
+    if c.k == vtypes.K_BOOL { return Option.Some(Word.{ bits: 1, signed: false, top: 1 }); }
+    if c.k == vtypes.K_CHAR { return Option.Some(Word.{ bits: 32, signed: false, top: 0xffff_ffff }); }
+    if c.k != vtypes.K_INT { return Option.None; }
+    return Option.Some(Word.{ bits: c.bits, signed: c.signed, top: if c.bits >= 64 then ~0u64 else (1u64 << (c.bits as u64)) - 1 });
+}
+
+fn is_mix(op: u16) -> bool {
+    return op == term.IR_T_KW_OR || op == term.IR_T_KW_XOR;
+}
+
+fn wanted(op: u16) -> bool {
+    return clean.is_shift(op) || op == term.IR_T_KW_SELECT || op == term.IR_T_KW_ROTL || op == term.IR_T_KW_ROTR || is_mix(op) || op == term.IR_T_KW_AND || op == term.IR_T_CAST_DOT_WRAP || op == term.IR_T_MASK_DOT_SELECT || walk.relation(op) != 0;
+}
+
+fn operand(b: &clean.Body, i: u32, k: usize) -> usize {
+    return b.i_lo.as_slice()[i as usize] as usize + k;
+}
+
+fn copy_row(b: &mut clean.Body, to: usize, x: usize) {
+    let (k, i) = (b.ok.as_slice()[x], b.oi.as_slice()[x]);
+    b.ok.as_mut_slice()[to] = k;
+    b.oi.as_mut_slice()[to] = i;
+}
+
+fn type_at(b: &clean.Body, x: usize) -> u32 {
+    return if b.ok.as_slice()[x] == model.O_VALUE then b.vty(b.oi.as_slice()[x]) else NONE;
+}
+
+fn word_at(b: &clean.Body, m: &model.Module, x: usize) -> Option<Word> {
+    let t = type_at(b, x);
+    return if t == NONE then Option.None else word(m, t);
+}
+
+fn taken(b: &mut clean.Body, sp: &mut reads.Reads, to: usize, row: usize) {
+    copy_row(b, to, row);
+    if b.ok.as_slice()[to] == model.O_VALUE { sp.read(b.oi.as_slice()[to]); }
+}
+
+fn inverted_bit(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, i: usize) -> bool {
+    if b.i_op.as_slice()[i] != term.IR_T_KW_SELECT || b.i_n.as_slice()[i] != 3 || vtypes.classify(m, b.i_ty.as_slice()[i]).k != vtypes.K_INT { return false; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let (k1, h1, v1) = b.int_const(m, lo + 1);
+    let (k2, h2, v2) = b.int_const(m, lo + 2);
+    if !k1 || !k2 || h1 != 0 || h2 != 0 || v1 != 0 || v2 != 1 || !sp.turn(b, m, lo) { return false; }
+    b.i_op.as_mut_slice()[i] = term.IR_T_KW_CAST;
+    b.i_n.as_mut_slice()[i] = 1;
+    return true;
+}
+
+fn below(b: &clean.Body, m: &model.Module, sp: &reads.Reads, x: usize, bits: u32) -> bool {
+    let mut at = x;
+    for _ in 0..DEEP {
+        let d = sp.def_of(b, at);
+        if d == NONE { return false; }
+        let op = b.i_op.as_slice()[d as usize];
+        let lo = operand(b, d, 0);
+        if op == term.IR_T_KW_AND {
+            for k in 0usize..2 {
+                let (c, hi, v) = b.int_const(m, lo + k);
+                if c && hi == 0 && v < bits as u64 { return true; }
+            }
+            return false;
+        }
+        if (op != term.IR_T_KW_CAST && op != term.IR_T_CAST_DOT_WRAP) || vtypes.classify(m, b.i_ty.as_slice()[d as usize]).k != vtypes.K_INT { return false; }
+        at = lo;
+    }
+    return false;
+}
+
+fn masked_amount(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, i: usize) -> bool {
+    let op = b.i_op.as_slice()[i];
+    let turns = op == term.IR_T_KW_ROTL || op == term.IR_T_KW_ROTR;
+    if (!clean.is_shift(op) && !turns) || b.i_n.as_slice()[i] != 2 { return false; }
+    let c = vtypes.classify(m, b.i_ty.as_slice()[i]);
+    let y = b.i_lo.as_slice()[i] as usize + 1;
+    if c.k != vtypes.K_INT || b.is_int_const(y) { return false; }
+    let mut changed = false;
+    if op == term.IR_T_KW_SHL || op == term.IR_T_KW_SHR {
+        if !below(&*b, m, &*sp, y, c.bits) { return false; }
+        b.i_op.as_mut_slice()[i] = if op == term.IR_T_KW_SHL then term.IR_T_SHL_DOT_WRAP else term.IR_T_SHR_DOT_WRAP;
+        b.i_site.as_mut_slice()[i] = NONE;
+        changed = true;
+    }
+    let least = c.bits as u64 - 1;
+    let mut at = y;
+    for _ in 0..DEEP {
+        let d = sp.def_of(&*b, at);
+        if d == NONE { return changed; }
+        let by = b.i_op.as_slice()[d as usize];
+        let lo = operand(&*b, d, 0);
+        if by == term.IR_T_KW_AND {
+            for k in 0usize..2 {
+                let (is, hi, v) = b.int_const(m, lo + k);
+                if !is || hi != 0 || v & least != least { continue; }
+                taken(b, sp, at, lo + 1 - k);
+                return true;
+            }
+            return changed;
+        }
+        if by != term.IR_T_KW_CAST && by != term.IR_T_CAST_DOT_WRAP || sp.uses.as_slice()[b.oi.as_slice()[at] as usize] != 1 { return changed; }
+        let got_s = word_at(&*b, m, lo);
+        if got_s.is_none() { return changed; }
+        let s = got_s.unwrap();
+        if s.bits == 1 { return changed; }
+        at = lo;
+    }
+    return changed;
+}
+
+fn part(x: usize, top: u64, deep: u32) -> Part {
+    return Part.{ x: x, top: top, deep: deep, op: 0, by: 0, at: 0, z: 0 };
+}
+
+fn opened(b: &clean.Body, m: &model.Module, sp: &reads.Reads, parts: &mut vec.Vec<Part>, n: usize) {
+    let p = parts.as_slice()[n];
+    let (c, _, v) = b.int_const(m, p.x);
+    if c {
+        parts.as_mut_slice()[n].z = ~v & p.top;
+        return;
+    }
+    let d = sp.def_of(b, p.x);
+    if d == NONE || p.deep == 0 { return; }
+    let op = b.i_op.as_slice()[d as usize];
+    let lo = operand(b, d, 0);
+    let mut by: u64 = 0;
+    let mut top = p.top;
+    let two = op == term.IR_T_KW_AND || is_mix(op);
+    if !two {
+        let got_w = word(m, b.i_ty.as_slice()[d as usize]);
+        if got_w.is_none() { return; }
+        let w = got_w.unwrap();
+        if clean.is_shift(op) {
+            let (is, hi, k) = b.int_const(m, lo + 1);
+            if !is || hi != 0 || k >= w.bits as u64 || (w.signed && !combine.shifts(op)) { return; }
+            by = k;
+        } else {
+            if op != term.IR_T_KW_CAST { return; }
+            let got_s = word_at(b, m, lo);
+            if got_s.is_none() { return; }
+            let s = got_s.unwrap();
+            if s.signed { return; }
+            top = s.top;
+        }
+    }
+    let at = parts.len();
+    parts.as_mut_slice()[n].op = op;
+    parts.as_mut_slice()[n].by = by;
+    parts.as_mut_slice()[n].at = at;
+    parts.push(part(lo, top, p.deep - 1));
+    if two { parts.push(part(lo + 1, top, p.deep - 1)); }
+}
+
+fn zeros(b: &clean.Body, m: &model.Module, sp: &reads.Reads, x: usize, top: u64) -> u64 {
+    let (c, _, v) = b.int_const(m, x);
+    if c { return ~v & top; }
+    if sp.def_of(b, x) == NONE { return 0; }
+    let mut parts = vec.Vec::<Part>.new();
+    parts.push(part(x, top, DEEP));
+    let mut n: usize = 0;
+    while n < parts.len() {
+        opened(b, m, sp, &mut parts, n);
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        let p = parts.as_slice()[n];
+        if p.op == 0 { continue; }
+        let below = parts.as_slice()[p.at];
+        let z = if p.op == term.IR_T_KW_AND then below.z | parts.as_slice()[p.at + 1].z else if is_mix(p.op) then below.z & parts.as_slice()[p.at + 1].z else if p.op == term.IR_T_KW_CAST then below.z | (p.top & ~below.top) else if combine.shifts(p.op) then ((below.z << p.by) | ((1u64 << p.by) - 1)) & p.top else (below.z >> p.by) | (p.top & ~(p.top >> p.by));
+        parts.as_mut_slice()[n].z = z;
+    }
+    return parts.as_slice()[0].z;
+}
+
+fn trimmed(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, x: usize, bits: u64) -> bool {
+    let mut todo = vec.Vec::<(usize, u64)>.new();
+    todo.push((x, bits));
+    let mut changed = false;
+    for _ in 0..TREE {
+        if todo.len() == 0 { break; }
+        let (at, d) = todo.as_slice()[todo.len() - 1];
+        todo.truncate(todo.len() - 1);
+        let i = sp.def_of(&*b, at);
+        if i == NONE { continue; }
+        let got_w = word(m, b.i_ty.as_slice()[i as usize]);
+        if got_w.is_none() { continue; }
+        let w = got_w.unwrap();
+        let op = b.i_op.as_slice()[i as usize];
+        let lo = operand(&*b, i, 0);
+        let sole = sp.uses.as_slice()[b.oi.as_slice()[at] as usize] == 1;
+        if op == term.IR_T_KW_AND || is_mix(op) {
+            let (p, q) = (zeros(&*b, m, &*sp, lo, w.top), zeros(&*b, m, &*sp, lo + 1, w.top));
+            let keep = if op == term.IR_T_KW_AND then (if b.is_int_const(lo + 1) && d & ~p & q == 0 then 0usize else if b.is_int_const(lo) && d & ~q & p == 0 then 1 else 2) else if d & ~q == 0 then 0 else if d & ~p == 0 then 1 else 2;
+            if keep < 2 {
+                taken(b, sp, at, lo + keep);
+                todo.push((at, d));
+                changed = true;
+            } else if sole {
+                todo.push((lo, d));
+                todo.push((lo + 1, d));
+            }
+            continue;
+        }
+        if !sole { continue; }
+        if clean.is_shift(op) {
+            let (is, hi, k) = b.int_const(m, lo + 1);
+            if !is || hi != 0 || k >= w.bits as u64 || (w.signed && !combine.shifts(op)) { continue; }
+            todo.push((lo, if combine.shifts(op) then d >> k else (d << k) & w.top));
+        } else if op == term.IR_T_KW_CAST {
+            let got_s = word_at(&*b, m, lo);
+            if got_s.is_none() { continue; }
+            let s = got_s.unwrap();
+            if !s.signed { todo.push((lo, d & s.top)); }
+        }
+    }
+    return changed;
+}
+
+fn masked_bits(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, i: usize) -> bool {
+    let op = b.i_op.as_slice()[i];
+    let lo = b.i_lo.as_slice()[i] as usize;
+    if op == term.IR_T_CAST_DOT_WRAP {
+        let got_from_w = word_at(&*b, m, lo);
+        if got_from_w.is_none() { return false; }
+        let from_w = got_from_w.unwrap();
+        let to = vtypes.classify(m, b.i_ty.as_slice()[i]);
+        if to.k != vtypes.K_INT || to.bits >= from_w.bits { return false; }
+        return trimmed(b, m, sp, lo, (1u64 << (to.bits as u64)) - 1);
+    }
+    if op != term.IR_T_KW_AND || vtypes.classify(m, b.i_ty.as_slice()[i]).k != vtypes.K_INT { return false; }
+    let got_w = word(m, b.i_ty.as_slice()[i]);
+    if got_w.is_none() { return false; }
+    let w = got_w.unwrap();
+    for k in 0usize..2 {
+        let (c, _, v) = b.int_const(m, lo + k);
+        if !c { continue; }
+        let changed = trimmed(b, m, sp, lo + 1 - k, v & w.top);
+        if w.top & ~v & ~zeros(&*b, m, &*sp, lo + 1 - k, w.top) != 0 { return changed; }
+        b.i_live.as_mut_slice()[i] = false;
+        let (rk, ri) = (b.ok.as_slice()[lo + 1 - k], b.oi.as_slice()[lo + 1 - k]);
+        b.replace(b.i_res.as_slice()[i], rk, ri);
+        return true;
+    }
+    return false;
+}
+
+fn turned_word(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, i: usize) -> bool {
+    if !is_mix(b.i_op.as_slice()[i]) { return false; }
+    let c = vtypes.classify(m, b.i_ty.as_slice()[i]);
+    if c.k != vtypes.K_INT || c.signed { return false; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let (p, q) = (sp.def_of(&*b, lo), sp.def_of(&*b, lo + 1));
+    if p == NONE || q == NONE || !clean.is_shift(b.i_op.as_slice()[p as usize]) || !clean.is_shift(b.i_op.as_slice()[q as usize]) || combine.shifts(b.i_op.as_slice()[p as usize]) == combine.shifts(b.i_op.as_slice()[q as usize]) { return false; }
+    let (l, r) = if combine.shifts(b.i_op.as_slice()[p as usize]) then (operand(&*b, p, 0), operand(&*b, q, 0)) else (operand(&*b, q, 0), operand(&*b, p, 0));
+    let (lc, lh, lk) = b.int_const(m, l + 1);
+    let (rc, rh, rk) = b.int_const(m, r + 1);
+    let bits = c.bits as u64;
+    if !lc || !rc || lh != 0 || rh != 0 || lk == 0 || lk >= bits || rk != bits - lk || b.ok.as_slice()[l] != model.O_VALUE || !b.same_operand(l, r) { return false; }
+    let x = b.oi.as_slice()[l];
+    taken(b, sp, lo + 1, r + 1);
+    sp.read(x);
+    b.ok.as_mut_slice()[lo] = model.O_VALUE;
+    b.oi.as_mut_slice()[lo] = x;
+    b.i_op.as_mut_slice()[i] = term.IR_T_KW_ROTR;
+    return true;
+}
+
+fn splat_of(b: &clean.Body, m: &model.Module, sp: &reads.Reads, x: usize) -> (bool, u64) {
+    let d = sp.def_of(b, x);
+    if d == NONE || b.i_op.as_slice()[d as usize] != term.IR_T_VEC_DOT_SPLAT { return (false, 0); }
+    let (c, _, v) = b.int_const(m, operand(b, d, 0));
+    return (c, v);
+}
+
+fn top_lanes(b: &mut clean.Body, m: &model.Module, sp: &mut reads.Reads, i: usize) -> bool {
+    if b.i_op.as_slice()[i] != term.IR_T_MASK_DOT_SELECT || b.i_n.as_slice()[i] != 3 { return false; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let ty = b.i_ty.as_slice()[i];
+    let d = sp.def_of(&*b, lo);
+    let (ok, _, lane, _) = vtypes.vec_shape(m, ty);
+    if !ok || d == NONE || lane.k != vtypes.K_INT { return false; }
+    let op = b.i_op.as_slice()[d as usize];
+    let v = operand(&*b, d, 0);
+    let high = 1u64 << (lane.bits as u64 - 1);
+    let top = high | (high - 1);
+    let (c, k) = splat_of(&*b, m, &*sp, v + 1);
+    if !c || type_at(&*b, v) != ty { return false; }
+    let on = if lane.signed then op == term.IR_T_VEC_DOT_LT && k & top == 0 else op == term.IR_T_VEC_DOT_GE && k & top == high;
+    let off = if lane.signed then op == term.IR_T_VEC_DOT_GE && k & top == 0 else op == term.IR_T_VEC_DOT_LT && k & top == high;
+    if !on && !off { return false; }
+    let yes = if on then lo + 1 else lo + 2;
+    let (cy, y) = splat_of(&*b, m, &*sp, yes);
+    let (cn, n) = splat_of(&*b, m, &*sp, if on then lo + 2 else lo + 1);
+    if !cy || !cn || y & top != high || n & top != 0 { return false; }
+    taken(b, sp, lo + 1, yes);
+    taken(b, sp, lo, v);
+    b.i_op.as_mut_slice()[i] = term.IR_T_VEC_DOT_AND;
+    b.i_n.as_mut_slice()[i] = 2;
+    return true;
+}
+
+fn at_the_end(b: &mut clean.Body, e: &walk.With, i: usize) -> bool {
+    let r = walk.relation(b.i_op.as_slice()[i]);
+    if r == 0 || b.i_n.as_slice()[i] != 2 { return false; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    let left = b.ok.as_slice()[lo] == model.O_VALUE;
+    let (c, _, k) = b.int_const(e.m, if left then lo + 1 else lo);
+    let t = type_at(&*b, if left then lo else lo + 1);
+    if !c || t == NONE { return false; }
+    let got_w = word(e.m, t);
+    if got_w.is_none() { return false; }
+    let w = got_w.unwrap();
+    if w.bits == 1 { return false; }
+    let least = if w.signed then (w.top >> 1) + 1 else 0;
+    let ask = if left then r else walk.turned(r);
+    let never = if k & w.top == least then walk.LESS else if k & w.top == w.top ^ least then walk.MORE else 0;
+    if never == 0 { return false; }
+    let holds = walk.ANY & ~never;
+    if ask != holds && ask != never { return false; }
+    let v = b.new_int(e.m, e.ix, 0, if ask == holds then 1u64 else 0u64);
+    b.i_live.as_mut_slice()[i] = false;
+    b.replace(b.i_res.as_slice()[i], model.O_CONST, v);
+    return true;
+}
+
+fn any(b: &clean.Body) -> bool {
+    for i in 0..b.i_op.len() {
+        if b.i_live.as_slice()[i] && wanted(b.i_op.as_slice()[i]) { return true; }
+    }
+    return false;
+}
+
+fn unread_shift(b: &clean.Body, m: &model.Module, i: usize) -> bool {
+    if !clean.is_shift(b.i_op.as_slice()[i]) { return false; }
+    let (c, hi, k) = b.int_const(m, b.i_lo.as_slice()[i] as usize + 1);
+    return c && hi == 0 && k < vtypes.classify(m, b.i_ty.as_slice()[i]).bits as u64;
+}
+
+fn drop_unread(b: &mut clean.Body, e: &walk.With, sp: &mut reads.Reads) {
+    sp.count(&*b);
+    let mut i = b.i_op.len();
+    while i > 0 {
+        i = i - 1;
+        let r = b.i_res.as_slice()[i];
+        if !b.i_live.as_slice()[i] || r == NONE || sp.def.as_slice()[r as usize] != i as% u32 || sp.uses.as_slice()[r as usize] != 0 || (!unread_shift(&*b, e.m, i) && !b.removable(e.m, e.cl, i)) { continue; }
+        b.i_live.as_mut_slice()[i] = false;
+        let lo = b.i_lo.as_slice()[i] as usize;
+        for x in lo..lo + b.i_n.as_slice()[i] as usize {
+            if b.ok.as_slice()[x] == model.O_VALUE { sp.unread(b.oi.as_slice()[x]); }
+        }
+    }
+}
+
+pub fn run(b: &mut clean.Body, e: &walk.With, sp: &mut reads.Reads) -> bool {
+    if !any(&*b) { return false; }
+    sp.count(&*b);
+    let mut changed = false;
+    for i in 0..b.i_op.len() {
+        let r = b.i_res.as_slice()[i];
+        if !b.i_live.as_slice()[i] || r == NONE || !wanted(b.i_op.as_slice()[i]) || sp.def.as_slice()[r as usize] != i as% u32 { continue; }
+        if inverted_bit(b, e.m, sp, i) { changed = true; }
+        if masked_amount(b, e.m, sp, i) { changed = true; }
+        if masked_bits(b, e.m, sp, i) { changed = true; }
+        if turned_word(b, e.m, sp, i) { changed = true; }
+        if top_lanes(b, e.m, sp, i) { changed = true; }
+        if at_the_end(b, e, i) { changed = true; }
+    }
+    if changed {
+        b.rewrite_all();
+        drop_unread(b, e, sp);
+    }
+    return changed;
+}

@@ -448,6 +448,8 @@ pub fn bump_cand_g_sym(cs: &mut vec.Vec<HoistCandG>, sym: u32, val: u64, add: u3
     cs.push(HoistCandG.{ val: val, sym: sym, score: add });
 }
 
+pub const AT_VALUE: u32 = 0x8000_0000;
+
 pub fn bump_cand_g(cs: &mut vec.Vec<HoistCandG>, val: u64, add: u32) {
     bump_cand_g_sym(cs, NONE, val, add);
 }
@@ -465,7 +467,7 @@ pub fn bump_cand_f(cs: &mut vec.Vec<HoistCandF>, kind: u8, lo: u64, hi: u64, add
     cs.push(HoistCandF.{ kind: kind, lo: lo, hi: chi, score: add });
 }
 
-pub fn pick_hoist_plan(own_g_mask: u32, own_f_mask: u32, cg_list: &mut vec.Vec<HoistCandG>, cf_list: &mut vec.Vec<HoistCandF>) -> HoistPlan {
+pub fn pick_hoist_plan(own_g_mask: u32, own_f_mask: u32, keep_g: u32, keep_f: u32, cg_list: &mut vec.Vec<HoistCandG>, cf_list: &mut vec.Vec<HoistCandF>) -> HoistPlan {
     let mut plan = HoistPlan.empty();
     let mut avail_g = GPOOL & ~own_g_mask;
     let mut picked_g: usize = 0;
@@ -475,8 +477,10 @@ pub fn pick_hoist_plan(own_g_mask: u32, own_f_mask: u32, cg_list: &mut vec.Vec<H
             if cg_list.as_slice()[k].score > cg_list.as_slice()[best].score { best = k; }
         }
         let c = cg_list.swap_remove(best);
-        let pref = avail_g & 0x00ffu32;
-        let r = (if pref != 0u32 then pref else avail_g).ctz() as% u8;
+        let open_g = avail_g & ~keep_g;
+        if open_g == 0u32 { break; }
+        let pref = open_g & 0x00ffu32;
+        let r = (31 - (if pref != 0u32 then pref else open_g).clz()) as% u8;
         let bit = 1u32 << (r as u32);
         avail_g = avail_g & ~bit;
         plan.g_mask = plan.g_mask | bit;
@@ -493,8 +497,10 @@ pub fn pick_hoist_plan(own_g_mask: u32, own_f_mask: u32, cg_list: &mut vec.Vec<H
             if cf_list.as_slice()[k].score > cf_list.as_slice()[best].score { best = k; }
         }
         let c = cf_list.swap_remove(best);
-        let pref = avail_f & 0x00ffu32;
-        let r = (if pref != 0u32 then pref else avail_f).ctz() as% u8;
+        let open_f = avail_f & ~keep_f;
+        if open_f == 0u32 { break; }
+        let pref = open_f & 0x00ffu32;
+        let r = (31 - (if pref != 0u32 then pref else open_f).clz()) as% u8;
         let bit = 1u32 << (r as u32);
         avail_f = avail_f & ~bit;
         plan.f_mask = plan.f_mask | bit;
@@ -581,6 +587,9 @@ pub view struct Cg {
     pub at: usize,
     // Release: hinted owned register for the current instruction's result, `NOREG` otherwise.
     pub hint: u8,
+    pub goal: u8,
+    pub goal_over: bool,
+    pub goal_from: u32,
     pub line_site: u32,
     pub has_reserve: bool,
     pub reserve_off: i64,
@@ -687,6 +696,9 @@ impl Cg {
             saved_in: col.filled(nv, 0u32),
             at: 0,
             hint: NOREG,
+            goal: NOREG,
+            goal_over: false,
+            goal_from: NONE,
             line_site: NONE,
             has_reserve: false,
             reserve_off: 0,
@@ -1585,7 +1597,7 @@ impl Cg {
         let free = pool & ~self.gocc & ~self.gtmp & ~self.gpin;
         if free == 0 { return Option.None; }
         let pref = free & 0x00ffu32;
-        return Option.Some((if pref != 0 then pref else free).ctz() as% u8);
+        return Option.Some((31 - (if pref != 0 then pref else free).clz()) as% u8);
     }
 
     pub fn alloc_const_f_slot(&self) -> Option<u8> {
@@ -1594,7 +1606,7 @@ impl Cg {
         let free = pool & ~self.focc & ~self.ftmp & ~self.fpin;
         if free == 0 { return Option.None; }
         let pref = free & 0x00ffu32;
-        return Option.Some((if pref != 0 then pref else free).ctz() as% u8);
+        return Option.Some((31 - (if pref != 0 then pref else free).clz()) as% u8);
     }
 
     pub fn record_const_g(&mut self, r: u8, bits: u64) {
@@ -1809,6 +1821,10 @@ impl Cg {
             Option.Some(r) => { return Result.Ok(vr(r)); }
             Option.None => {}
         }
+        match self.take_goal(v, true) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
         return self.tmp_f();
     }
 
@@ -1880,6 +1896,10 @@ impl Cg {
                     return Result.Ok(r);
                 }
                 analysis.Vk.Slot => {
+                    match self.find_sym_g(AT_VALUE | v, 0) {
+                        Option.Some(hr) => { return Result.Ok(xr(hr)); }
+                        Option.None => {}
+                    }
                     let r = self.alloc_g()?;
                     self.add_imm(r, SP, self.home(v))?;
                     self.bind_g(v, r.num(), false);
@@ -2035,6 +2055,10 @@ impl Cg {
             Option.Some(r) => { return Result.Ok(xr(r)); }
             Option.None => {}
         }
+        match self.take_goal(v, false) {
+            Option.Some(r) => { return Result.Ok(xr(r)); }
+            Option.None => {}
+        }
         let r = self.alloc_g()?;
         self.bind_g_at(v, r.num(), true, true);
         return Result.Ok(r);
@@ -2049,9 +2073,48 @@ impl Cg {
             Option.Some(r) => { return Result.Ok(vr(r)); }
             Option.None => {}
         }
+        match self.take_goal(v, true) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
         let r = self.alloc_f()?;
         self.bind_f_at(v, r.num(), true, true);
         return Result.Ok(r);
+    }
+
+    fn take_goal(&mut self, v: u32, fp: bool) -> Option<u8> {
+        let r = self.goal;
+        self.goal = NOREG;
+        if r == NOREG { return Option.None; }
+        let bit = 1u32 << (r as u32);
+        let pool = if fp then self.fpool() else self.gpool();
+        if pool & bit == 0 { return Option.None; }
+        let occ = if fp then self.focc else self.gocc;
+        if occ & bit != 0 {
+            let w = if fp then self.fval[r as usize] else self.gval[r as usize];
+            if !self.goal_over || (w != self.goal_from && !self.dies_at(self.row, w)) { return Option.None; }
+        } else {
+            let busy = if fp then self.fpin | self.ftmp else self.gpin | self.gtmp;
+            if busy & bit != 0 { return Option.None; }
+        }
+        if fp {
+            self.touch_f(r);
+            self.bind_f_at(v, r, true, true);
+        } else {
+            self.touch_g(r);
+            self.bind_g_at(v, r, true, true);
+        }
+        return Option.Some(r);
+    }
+
+    fn dies_at(&self, i: u32, w: u32) -> bool {
+        let a = self.args(i);
+        if (w as usize) >= self.an.end.len() || self.an.end.as_slice()[w as usize] != self.cur { return false; }
+        for k in 0..a.n {
+            let o = self.opnd(a.lo + k);
+            if o.kind == model.O_VALUE && o.id == w && self.an.is_last_use((a.lo + k) as usize) { return true; }
+        }
+        return false;
     }
 
     pub fn release(&mut self, v: u32) {
@@ -2103,6 +2166,43 @@ impl Cg {
         self.touch_g(r);
         self.bind_g_at(v, r, true, true);
         return true;
+    }
+
+    pub fn share_g(&mut self, i: u32, k: u32, v: u32) -> bool {
+        let a = self.args(i);
+        if !self.rel || k >= a.n || self.hint != NOREG || self.owned(v).is_some() { return false; }
+        let o = self.opnd(a.lo + k);
+        if o.kind != model.O_VALUE || o.id == v { return false; }
+        match self.vkind(v) {
+            analysis.Vk.Gpr(_) => {}
+            _ => { return false; }
+        }
+        match (self.vkind(o.id), self.owned(o.id)) {
+            (analysis.Vk.Gpr(_), Option.Some(r)) => {
+                if !self.an.lives_to(v, i) { return false; }
+                self.vreg.as_mut_slice()[v as usize] = r;
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn share_hoisted(&mut self, i: u32, v: u32, r: u8) -> bool {
+        if self.hoist_g_mask & (1u32 << (r as u32)) == 0 || self.hint != NOREG || self.owned(v).is_some() || !self.an.lives_to(v, i) { return false; }
+        self.vreg.as_mut_slice()[v as usize] = r;
+        return true;
+    }
+
+    pub fn is_low(&self, v: u32) -> bool {
+        return (v as usize) < self.an.low.len() && self.an.low.as_slice()[v as usize];
+    }
+
+    pub fn low(&self, o: Opnd) -> bool {
+        return o.kind == model.O_VALUE && self.is_low(o.id);
+    }
+
+    pub fn shares(&self, o: Opnd, r: u8) -> bool {
+        return o.kind == model.O_VALUE && self.owned(o.id).is_none() && (o.id as usize) < self.vreg.len() && self.vreg.as_slice()[o.id as usize] == r;
     }
 
     pub fn tmp_mark(&self) -> [u32; 4] {
@@ -2271,6 +2371,21 @@ impl Cg {
         }
     }
 
+    pub fn stored_const(&mut self, o: Opnd) -> Result<asm.Reg, Fault> {
+        let mut bits: u64 = 0;
+        match self.scalar_const_bits(o) {
+            Option.Some(b) => { bits = b; }
+            Option.None => { return Result.Err(bad("constant")); }
+        }
+        if bits == 0 { return Result.Ok(ZR); }
+        match self.find_const_g(bits) {
+            Option.Some(r) => { return Result.Ok(xr(r)); }
+            Option.None => {}
+        }
+        ck(self.a.mov_imm(X, s15(), bits))?;
+        return Result.Ok(s15());
+    }
+
     pub fn put(&mut self, o: Opnd, t: abi.Ty, base: asm.Reg, off: i64) -> Result<(), Fault> {
         match t {
             abi.Ty.Sc(s) => {
@@ -2296,13 +2411,8 @@ impl Cg {
                         _ => { return Result.Err(bad_v_use(o.id, k, "as a scalar")); }
                     }
                 } else if o.kind == model.O_CONST {
-                    let mut bits: u64 = 0;
-                    match self.scalar_const_bits(o) {
-                        Option.Some(b) => { bits = b; }
-                        Option.None => { return Result.Err(bad("constant")); }
-                    }
-                    if bits == 0 { return self.st(sz, ZR, base, off); }
-                    ck(self.a.mov_imm(X, s15(), bits))?;
+                    let r = self.stored_const(o)?;
+                    return self.st(sz, r, base, off);
                 } else if o.kind == model.O_FUNC {
                     let sym = self.cx.func_sym(o.id)?;
                     ck(self.a.addr_of_sym(s15(), sym, 0))?;

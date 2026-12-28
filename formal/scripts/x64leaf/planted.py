@@ -37,7 +37,7 @@ def make_map(sym, size, entry, blocks, locs, locals_sz=0, saved=(), epilogue=Non
     lines += [f"saved x{reg} [x29-{off}]" for reg, off in saved]
     lines += [f"block b{b} 0x{pc:x}" for b, pc in blocks]
     lines += list(extra)
-    lines += [f"loc %{v} reg x{reg} [0x{lo:x}, 0x{hi:x})" for v, reg, lo, hi in locs]
+    lines += [f"loc %{v} reg {reg if isinstance(reg, str) else f'x{reg}'} [0x{lo:x}, 0x{hi:x})" for v, reg, lo, hi in locs]
     return "\n".join(lines) + "\n"
 
 
@@ -68,6 +68,7 @@ BASE_OF = {
     "second_block_adds_two": "two_blocks_one_place",
     "second_block_subtracts": "two_blocks_one_place",
     "block_without_code_takes_other_value": "block_without_code",
+    "sum_low_called_whole": "sum_low",
 }
 U32 = ["int u 32", "bool"]
 
@@ -374,6 +375,36 @@ def cases():
         ("callee_saved_not_saved", 8, "48895df8", "0f1f4000"),
         ("restore_from_wrong_slot", 38, "488b5df8", "488b5df0"),
         ("wrong_bound", 30, "4939d9", "4939c1"),
+    ]))
+
+    ir = make_ir("fn @0 sum_low(t0, t0) -> t1 {\nb0(%0: t0, %1: t0):\n  br b1(%0, 0)\nb1(%2: t0, %3: t0):\n  %4 = gt t2 %2 0\n"
+                 "  cbr %4 b2() b3()\nb2():\n  %5 = xor t0 %2 %1\n  %6 = add.wrap t0 %3 %5\n  %7 = sub.wrap t0 %2 1\n"
+                 "  br b1(%7, %6)\nb3():\n  %8 = cast t1 %3\n  ret %8\n}", ["int s 32", "int s 64", "bool"])
+    code = hx("55 4889e5 4883ec10 48895df8 4889f3 4989f9 4531c0 eb0d 4c89ce 4831de 4101f0 4183e901 4585c9 7fee "
+              "4963f0 4889f0 488b5df8 c9 c3")
+
+    def low_map(half):
+        return lambda: make_map(
+            "sum_low", 53, 15, [(0, 15), (1, 36), (2, 23), (3, 41)],
+            [(0, 7, 15, 23), (1, 3, 15, 41), (2, f"{half}9", 23, 41), (3, f"{half}8", 23, 32), (3, f"{half}8", 36, 44),
+             (5, f"{half}6", 29, 32), (6, f"{half}8", 32, 36), (8, 6, 44, 53)],
+            locals_sz=16, saved=[(3, 8)], epilogue=47, extra=["edge b0 -> b1 [0xf, 0x15)"])
+
+    out.append(("sum_low", ir, code, low_map("w"), [
+        ("extension_dropped", 41, "4963f0", "4c89c6"),
+        ("extension_unsigned", 41, "4963f0", "4489c6"),
+        ("test_of_64_bits", 36, "4585c9", "4d85c9"),
+        ("signed_to_unsigned", 39, "7fee", "77ee"),
+        ("sum_to_difference", 29, "4101f0", "4129f0"),
+        ("step_two", 32, "4183e901", "4183e902"),
+    ]))
+    out.append(("sum_low_called_whole", ir, code, low_map("x"), None))
+
+    ir = make_ir("fn @0 mask_low(t0) -> t0 {\nb0(%0: t0):\n  %1 = and t0 %0 255\n  %2 = xor t0 %1 %0\n  ret %2\n}", ["int u 64"])
+    out.append(("mask_low", ir, hx("55 4889e5 400fb6f7 4831fe 4889f0 c9 c3"), lambda: make_map(
+        "mask_low", 16, 4, [(0, 4)], [(0, 7, 4, 11), (1, 6, 8, 11), (2, 6, 11, 16)], epilogue=14), [
+        ("mask_sign_extended", 4, "400fb6f7", "400fbef7"),
+        ("mask_of_16_bits", 4, "400fb6f7", "400fb7f7"),
     ]))
 
     ir = make_ir("fn @0 sum_bytes(t1, t0) -> t0 {\nb0(%0: t1, %1: t0):\n  br b1(0, 0)\nb1(%2: t0, %3: t0):\n  %4 = lt t2 %2 %1\n  cbr %4 b2() b3()\nb2():\n  %5 = cast t3 %0\n  %6 = cast t3 %2\n  %7 = add.wrap t3 %5 %6\n  %8 = cast t1 %7\n  %9 = load t4 %8\n  %10 = cast t0 %9\n  %11 = add.wrap t0 %3 %10\n  %12 = add.wrap t0 %2 1\n  br b1(%12, %11)\nb3():\n  ret %3\n}",

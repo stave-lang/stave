@@ -6,10 +6,10 @@ import os
 import re
 import sys
 
-STEPS = {"elide": "removed checks", "calls": "expanded calls", "tidy": "clean-up before the steps", "load": "repeated loads", "slot": "slots that go", "mem": "parts of values",
-         "scalar": "tests and jumps", "unroll": "unrolled loops", "unswitch": "loops made two", "loops": "work moved out of loops", "load2": "repeated loads, again",
+STEPS = {"elide": "removed checks", "calls1": "expanded calls, first round", "clean1": "clean-up, first round", "calls": "expanded calls", "tidy": "clean-up before the steps", "load": "repeated loads", "slot": "slots that go", "mem": "parts of values",
+         "scalar": "tests and jumps", "unroll": "unrolled loops", "unswitch": "loops made two", "hoist": "work moved out of loops", "loops": "loops with their checks in front", "load2": "repeated loads, again",
          "slot2": "slots that go, again", "mem2": "parts of values, again", "scalar2": "tests and jumps, again", "site": "calls at one place", "arms": "clean-up",
-         "base": "slices and repeated work", "late": "checks that can not fail", "reader": "the reader"}
+         "base": "slices and repeated work", "late": "checks that can not fail", "swept": "rows behind the proofs", "reader": "the reader"}
 NEVER = ("differs", "noReason", "text")
 OFTEN = {("late", "differs"), ("late", "noReason")}
 KEYS = ("instructions", "checks", "calls", "selects", "loads", "stores")

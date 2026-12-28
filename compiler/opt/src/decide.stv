@@ -51,6 +51,7 @@ pub struct Limits {
     pub slot_discount: u64,
     pub const_discount: u64,
     pub stop: u8,
+    pub stop_round: u64,
 }
 
 impl Copy for Limits {}
@@ -82,6 +83,7 @@ impl Limits {
             slot_discount: opt_table.OPT_SLOT_DISCOUNT as u64,
             const_discount: opt_table.OPT_CONST_DISCOUNT as u64,
             stop: NO_STOP,
+            stop_round: 0,
         };
     }
 
@@ -258,6 +260,17 @@ fn rebate(m: &model.Module, fx: &facts.Facts, lim: &Limits, bm: &mut Option<bfac
     return if sum > lim.threshold then lim.threshold else sum;
 }
 
+fn turns(m: &model.Module, g: usize) -> bool {
+    let blo = m.fn_blk_lo.as_slice()[g] as usize;
+    for b in 0..m.fn_blk_n.as_slice()[g] as usize {
+        let tlo = m.blk_tgt_lo.as_slice()[blo + b] as usize;
+        for t in tlo..tlo + m.blk_tgt_n.as_slice()[blo + b] as usize {
+            if m.tgt_blk.as_slice()[t] as usize <= b { return true; }
+        }
+    }
+    return false;
+}
+
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
     return decide_in(m, fx, lim, 0);
 }
@@ -311,6 +324,10 @@ pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize) -> 
 }
 
 impl Decision {
+    pub fn leave_sites(&mut self) {
+        self.site = facts.NONE;
+    }
+
     fn straight(&self, m: &model.Module, fx: &facts.Facts, g: u32) -> bool {
         let b0 = m.fn_blk_lo.as_slice()[g as usize] as usize;
         if self.slots.as_slice()[g as usize] != 0 || m.blk_tkind.as_slice()[b0] != model.TM_RET || m.blk_topnd.as_slice()[b0] != facts.NONE { return false; }
@@ -421,7 +438,8 @@ impl DecideRun {
                     s = s -| rebate(m, fx, lim, &mut bm, f, r);
                     big = s > lim.threshold;
                 }
-                if big && s <= t_loop {
+                let own = !big && !lim.unbounded && m.level == model.LEVEL_OPT && turns(m, g);
+                if own || (big && s <= t_loop) {
                     if !asked {
                         in_loop = facts.in_loop(m, fx, f);
                         asked = true;

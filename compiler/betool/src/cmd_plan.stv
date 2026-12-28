@@ -1,9 +1,6 @@
 // `betool plan --self TEXT`: the release plan of every fn of the IR text TEXT, computed by `be`
 // from the body and the `in` columns `x64.func.plan_inputs` gives (the format:
-// tools/ci-step/be-gate/plan.sh). Pass 0 allocates as x86-64 release ownership does, with the
-// column of calls that read their operands first (`regalloc.assign_reads`); the mask pass and the
-// two other pools take the rule that every clobbering instruction may clobber first, as the
-// x86-64 mask pass and AArch64 do. Prints `plan 1`, per fn its `fn` line (number and path from
+// tools/ci-step/be-gate/plan.sh). Prints `plan 1`, per fn its `fn` line (number and path from
 // TEXT) and its `out` lines, then `end`. Exit 0 printed; 1 TEXT refused (`FILE:LINE: error:
 // MSG`); 2 usage, or a file that cannot be read.
 import be.blocks;
@@ -25,13 +22,13 @@ import x64.regs;
 
 const NONE: u32 = blocks.NONE;
 
-fn refuse(path: &string.String, line: u32, msg: &str) -> i32 {
+fn refuse(path: &string.String, line: u32, msg: &[u8]) -> i32 {
     let mut v = vec.Vec::<u8>.new();
     v.extend_from_slice(path.as_bytes());
     v.push(58);
     bytes.push_u32(&mut v, line);
     bytes.push_str(&mut v, ": error: ");
-    bytes.push_str(&mut v, msg);
+    v.extend_from_slice(msg);
     v.push(10);
     let _ = io.write_all(2, v.as_slice());
     return 1;
@@ -69,16 +66,38 @@ fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignmen
         bytes.push_u32(o, a.last.as_slice()[v]);
     }
     o.push(10);
+    if a.part_v.len() > 0 {
+        bytes.push_str(o, "out parts ");
+        bytes.push_u64(o, k as u64);
+        o.push(32);
+        bytes.push_str(o, name);
+        for b in 0..a.part_lo.len() - 1 {
+            for s in a.part_lo[b] as usize..a.part_lo[b + 1] as usize {
+                o.push(32);
+                bytes.push_u64(o, b as u64);
+                o.push(58);
+                bytes.push_u32(o, a.part_v[s]);
+                o.push(58);
+                bytes.push_u32(o, a.part_r[s] as u32);
+            }
+        }
+        o.push(10);
+    }
+    if a.pass_at.len() > 0 { push_pairs(o, "out passes ", k, name, a.pass_at.as_slice(), a.pass_v.as_slice()); }
     if a.saves_at.len() == 0 { return; }
-    bytes.push_str(o, "out saves ");
+    push_pairs(o, "out saves ", k, name, a.saves_at.as_slice(), a.saves_v.as_slice());
+}
+
+fn push_pairs(o: &mut vec.Vec<u8>, what: &str, k: usize, name: &str, at: &[u32], vs: &[u32]) {
+    bytes.push_str(o, what);
     bytes.push_u64(o, k as u64);
     o.push(32);
     bytes.push_str(o, name);
-    for s in 0..a.saves_at.len() {
+    for s in 0..at.len() {
         o.push(32);
-        bytes.push_u32(o, a.saves_at.as_slice()[s]);
+        bytes.push_u32(o, at[s]);
         o.push(58);
-        bytes.push_u32(o, a.saves_v.as_slice()[s]);
+        bytes.push_u32(o, vs[s]);
     }
     o.push(10);
 }
@@ -86,7 +105,7 @@ fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignmen
 // The `out` lines of fn f from its input columns: `reg` per value, `clobber` and `reads` per
 // instruction, and per pass its pools, the class column (`class[k * nv..]`), and whether it takes
 // `reads` (`first[k]`).
-fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], reads: &[bool], pools: &[regalloc.Pools], class: &[u8], first: &[bool], o: &mut vec.Vec<u8>) {
+fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], reads: &[bool], pools: &[regalloc.Pools], class: &[u8], first: &[bool], near: &[u8], o: &mut vec.Vec<u8>) -> bool {
     let nv = m.fn_val_n.as_slice()[f] as usize;
     bytes.push_str(o, "fn ");
     bytes.push_u64(o, f as u64);
@@ -111,11 +130,26 @@ fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], reads: &[
     for k in 0..pools.len() {
         let c = &class[k * nv..(k + 1) * nv];
         let r = if first[k] then reads else &reads[0..0];
-        let a = regalloc.assign_reads(m, f, ord.as_slice(), c, clobber, r, pools[k]);
+        let a = plan_pass(m, f, ord.as_slice(), c, clobber, r, near, pools[k], first[k]);
         push_assign(o, k, "order", &a);
-        let b = regalloc.assign_reads(m, f, rot.as_slice(), c, clobber, r, pools[k]);
+        let b = plan_pass(m, f, rot.as_slice(), c, clobber, r, near, pools[k], first[k]);
         push_assign(o, k, "rotated", &b);
+        if !regalloc.check(m, f, c, clobber, r, pools[k], &a) || !regalloc.check(m, f, c, clobber, r, pools[k], &b) { return false; }
     }
+    return true;
+}
+
+fn plan_pass(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobber: &[bool], reads: &[bool], near: &[u8], pools: regalloc.Pools, parts: bool) -> regalloc.Assignment {
+    if !parts { return regalloc.assign_reads(m, f, order, class, clobber, reads, pools); }
+    return regalloc.assign_parts(m, f, order, class, clobber, reads, near, pools, func.spare_g(pools.int_scratch));
+}
+
+fn few_ok(m: &model.Module, f: usize, class: &[u8], reg: &[bool], clobber: &[bool], reads: &[bool], near: &[u8], pools: regalloc.Pools) -> bool {
+    for ord in [blocks.order(m, f), blocks.rotated_order(m, f, reg)] {
+        let a = plan_pass(m, f, ord.as_slice(), class, clobber, reads, near, pools, true);
+        if !regalloc.check(m, f, class, clobber, reads, pools, &a) { return false; }
+    }
+    return true;
 }
 
 fn append_pass(pools: &mut vec.Vec<regalloc.Pools>, class: &mut vec.Vec<u8>, first: &mut vec.Vec<bool>, p: regalloc.Pools, src: &[u8], reads: bool) {
@@ -135,16 +169,17 @@ fn run_self(file: &string.String) -> i32 {
     }
     canon.canon(&mut ld.m);
     let mut o = vec.Vec::<u8>.new();
-    if !plan_module(&ld.m, &mut o) { return refuse(file, 1, "the body's instructions are not in block order"); }
+    match plan_module(&ld.m, &mut o) {
+        Option.Some(msg) => { return refuse(file, 1, msg.as_slice()); }
+        Option.None => {}
+    }
     match io.write_all(1, o.as_slice()) {
         Result.Ok(_) => { return 0; }
         Result.Err(_) => { return 2; }
     }
 }
 
-// The plan of the canonical module m, `plan 1` to `end`, into o; false when a body's
-// instructions are not in block order.
-pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
+pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> Option<vec.Vec<u8>> {
     let cx = cg.Ctx.new(m, true, features.baseline(m.target));
     let x64 = regalloc.Pools.{
         int_saved: regs.CALLEE_SAVED.len() as% u8,
@@ -153,6 +188,7 @@ pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
         float_scratch: regs.OWN_X_COUNT,
         vec_saved: 0,
     };
+    let few = regalloc.Pools.{ int_saved: x64.int_saved, int_scratch: regs.OWN_G_FEW, float_saved: 0, float_scratch: x64.float_scratch, vec_saved: 0 };
     let kpool = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
     let a64 = regalloc.Pools.{ int_saved: 10, int_scratch: 0, float_saved: 8, float_scratch: 0, vec_saved: 0 };
     let tight = regalloc.Pools.{ int_saved: 1, int_scratch: 1, float_saved: 2, float_scratch: 1, vec_saved: 1 };
@@ -166,7 +202,11 @@ pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
     for f in 0..m.fn_flags.len() {
         if m.fn_flags.as_slice()[f] & model.F_BODY == 0 { continue; }
         let bd = blocks.body(m, f);
-        if !bd.contiguous(m) { return false; }
+        if !bd.contiguous(m) {
+            let mut msg = vec.Vec::<u8>.new();
+            bytes.push_str(&mut msg, "the body's instructions are not in block order");
+            return Option.Some(msg);
+        }
         let (cls, clobber, reads) = func.plan_inputs(m, &cx, f as% u32);
         let cs = cls.as_slice();
         reg.clear();
@@ -182,6 +222,7 @@ pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
                 plain.push(c);
             }
         }
+        let near = func.plan_near(m, &cx, f as% u32, plain.as_slice(), x64.int_scratch);
         pools.clear();
         class.clear();
         first.clear();
@@ -195,10 +236,15 @@ pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
         }
         append_pass(&mut pools, &mut class, &mut first, a64, plain.as_slice(), false);
         append_pass(&mut pools, &mut class, &mut first, tight, plain.as_slice(), false);
-        plan_fn(m, f, reg.as_slice(), clobber.as_slice(), reads.as_slice(), pools.as_slice(), class.as_slice(), first.as_slice(), o);
+        if !plan_fn(m, f, reg.as_slice(), clobber.as_slice(), reads.as_slice(), pools.as_slice(), class.as_slice(), first.as_slice(), near.as_slice(), o) || !few_ok(m, f, plain.as_slice(), reg.as_slice(), clobber.as_slice(), reads.as_slice(), func.plan_near(m, &cx, f as% u32, plain.as_slice(), few.int_scratch).as_slice(), few) {
+            let mut msg = vec.Vec::<u8>.new();
+            bytes.push_str(&mut msg, "the allocator check refuses ");
+            msg.extend_from_slice(m.fn_path.row(f));
+            return Option.Some(msg);
+        }
     }
     bytes.push_str(o, "end\n");
-    return true;
+    return Option.None;
 }
 
 pub fn run(args: &[string.String]) -> i32 {

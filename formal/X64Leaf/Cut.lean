@@ -49,7 +49,8 @@ def placeHint (lh : A64Leaf.LocHint) : Option CutPlace :=
   | .const v => some (.const v)
   | _ => none
 
-def modeOf (T : Ir.Types) (t : Ir.Ty) : CutPlace → RepMode
+def modeOf (T : Ir.Types) (t : Ir.Ty) (low : Bool) : CutPlace → RepMode
+  | .reg _ => if low then .lowBits else .canon
   | .slot _ .q => .canon
   | .slot _ _ => if isNarrowSigned T t then .lowBits else .canon
   | _ => .canon
@@ -58,7 +59,7 @@ def bindParam (T : Ir.Types) (hint : A64Leaf.FnHint) (off : Nat) (p : Ir.Vid × 
   let at_ := hint.locs.find? (fun lh => lh.val == p.1 && decide (lh.lo ≤ off) && decide (off < lh.hi))
   match at_.or (hint.locs.find? (fun lh => lh.val == p.1 && lh.lo == off)) with
   | none => none
-  | some lh => (placeHint lh).map (fun pl => { vid := p.1, ty := p.2, place := pl, mode := modeOf T p.2 pl })
+  | some lh => (placeHint lh).map (fun pl => { vid := p.1, ty := p.2, place := pl, mode := modeOf T p.2 lh.low pl })
 
 def entryBinds (ps : List (Ir.Vid × Ir.Ty)) : List CutBinding :=
   (ps.zip argRegs).map (fun p => { vid := p.1.1, ty := p.1.2, place := .reg p.2, mode := .canon })

@@ -14,22 +14,24 @@ import std.vec;
 const FILE_G: u64 = 0xffff;
 const FILE_X: u64 = 0xffff_0000;
 const FILE_K: u64 = 0xff_0000_0000;
-const ALLOC_G: u64 = 0xf3cf;
+pub const ALLOC_G: u64 = 0xf3cf;
 const ALLOC_X: u64 = 0x3fff_0000;
 const ALLOC_K: u64 = 0xfe_0000_0000;
 const TRIED_FIRST: u64 = 0x3c0;
+const FIXED_G: u64 = 0x7;
 const CALLER_SAVED: u64 = 0xfe_3fff_03c7;
 pub const CALLEE_SAVED: [asm.Gpr; 5] = [asm.RBX, asm.R12, asm.R13, asm.R14, asm.R15];
 // `rbx`, `r12`..`r15` as a register set.
 pub const CALLEE_SAVED_SET: u16 = 0xf008;
-// Release: call-clobbered registers a value may own for its whole life (`rax`, `rcx`, `rdx` have fixed uses).
-pub const OWN_G_SCRATCH: [asm.Gpr; 2] = [asm.R9, asm.R8];
+pub const OWN_G_SCRATCH: [asm.Gpr; 4] = [asm.R9, asm.R8, asm.RDI, asm.RSI];
+pub const OWN_G_FEW: u8 = 2;
 pub const OWN_X_FIRST: u8 = 6;
 pub const OWN_X_COUNT: u8 = 8;
 // `k1`..`k7` hold mask values (K mode); `k0` cannot be a write mask and is scratch.
 pub const NK: u8 = 8;
 pub const OWN_K_FIRST: u8 = 4;
 pub const OWN_K_COUNT: u8 = 4;
+pub const SHARE_MOST: u32 = 8;
 pub const OUT_OF_G: &str = "internal: out of general registers";
 pub const OUT_OF_X: &str = "internal: out of vector registers";
 pub const OUT_OF_K: &str = "internal: out of mask registers";
@@ -130,11 +132,28 @@ impl cg.Cg {
     // it into a locked register before any allocation that could take its hint, which may name
     // the register the operand is in (`take_hint`).
     pub fn extend_use(&mut self, o: cg.Opnd, at: u32) {
-        if o.kind != model.O_VALUE || (o.id as usize) >= self.last_use.len() { return; }
-        let lu = self.last_use[o.id as usize];
+        let v = o.id as usize;
+        if o.kind != model.O_VALUE || v >= self.last_use.len() { return; }
+        if v < self.read_to.len() && self.read_to[v] != cg.NONE && self.read_to[v] < at { self.read_to[v] = at; }
+        self.extend_ring(o.id, at);
+    }
+
+    pub fn extend_ring(&mut self, v: u32, at: u32) {
+        self.extend_one(v, at);
+        if self.twin.len() == 0 || self.twin[v as usize] == cg.NONE { return; }
+        let mut w = self.twin[v as usize];
+        for _ in 0..SHARE_MOST {
+            if w == v || w == cg.NONE { return; }
+            self.extend_one(w, at);
+            w = self.twin[w as usize];
+        }
+    }
+
+    fn extend_one(&mut self, v: u32, at: u32) {
+        let lu = self.last_use[v as usize];
         if lu == cg.NONE || lu < at {
-            self.last_use[o.id as usize] = at;
-            self.touched.push(o.id);
+            self.last_use[v as usize] = at;
+            self.touched.push(v);
         }
     }
 
@@ -254,6 +273,97 @@ impl cg.Cg {
         return self.own_code(v) != cg.NOREG;
     }
 
+    pub fn is_homed(&self, v: u32) -> bool {
+        return (v as usize) < self.homed.len() && self.homed[v as usize];
+    }
+
+    pub fn own_at(&self, v: u32, b: u32) -> u8 {
+        if !self.is_homed(v) { return self.own_code(v); }
+        for k in self.part_lo[b as usize]..self.part_lo[b as usize + 1] {
+            if self.part_v[k as usize] == v { return self.part_r[k as usize]; }
+        }
+        return cg.NOREG;
+    }
+
+    pub fn leave_parts(&mut self, b: u32) {
+        if self.part_lo.len() == 0 { return; }
+        for k in self.part_lo[b as usize]..self.part_lo[b as usize + 1] {
+            let v = self.part_v[k as usize] as usize;
+            self.own[v] = cg.NOREG;
+            self.vreg[v] = cg.NOREG;
+        }
+    }
+
+    pub fn enter_parts(&mut self, b: u32) {
+        if self.part_lo.len() == 0 { return; }
+        for k in self.part_lo[b as usize]..self.part_lo[b as usize + 1] {
+            let v = self.part_v[k as usize] as usize;
+            self.own[v] = self.part_r[k as usize];
+            if self.an.facts.def_block[v] != b { self.vreg[v] = self.part_r[k as usize]; }
+        }
+    }
+
+    pub fn part_loaded(&self, k: u32) -> bool {
+        let c = self.part_r[k as usize];
+        return self.own_code(self.part_v[k as usize]) == c && !self.dead_out(cg.reg_at(c));
+    }
+
+    pub fn release_owned(&mut self, x: u32, c: u8, late: bool) -> Result<(), cg.Fault> {
+        let xi = x as usize;
+        self.lent.push(x);
+        if !self.needed(x) || (late && self.is_homed(x)) {
+            self.vreg[xi] = cg.NOREG;
+            return Result.Ok(());
+        }
+        if !late {
+            self.hold(c, x);
+            self.gone = x;
+            return Result.Ok(());
+        }
+        let r = cg.reg_at(c);
+        let d = match r {
+            cg.R.G(_) => cg.R.G(self.alloc_g_cache()?),
+            cg.R.X(_) => cg.R.X(self.alloc_x_cache()?),
+            cg.R.K(_) => cg.R.K(self.alloc_k_cache()?),
+        };
+        self.load_val(x, d)?;
+        self.set_occ(d, x);
+        self.vreg[xi] = cg.code_of(d);
+        self.in_home[xi] = false;
+        return Result.Ok(());
+    }
+
+    pub fn part_twins(&mut self, res: u32) -> Result<(), cg.Fault> {
+        let c = self.own_code(res);
+        if c >= 16 || self.shared[c as usize] == cg.NONE { return Result.Ok(()); }
+        let x = self.shared[c as usize];
+        self.shared[c as usize] = cg.NONE;
+        let mut w = self.twin[x as usize];
+        for _ in 0..SHARE_MOST {
+            if w == cg.NONE { break; }
+            let to = self.read_to[w as usize];
+            if to != cg.NONE && to >= self.pos && self.code_in(w) == c {
+                let d = cg.R.G(self.alloc_g_cache()?);
+                self.load_val(w, d)?;
+                self.own[w as usize] = cg.NOREG;
+                self.set_occ(d, w);
+                self.vreg[w as usize] = cg.code_of(d);
+                self.in_home[w as usize] = false;
+            }
+            if w == x { break; }
+            w = self.twin[w as usize];
+        }
+        return Result.Ok(());
+    }
+
+    pub fn return_lent(&mut self) {
+        for k in 0..self.lent.len() {
+            let v = self.lent[k];
+            if !self.is_homed(v) { self.vreg[v as usize] = self.own_code(v); }
+        }
+        self.lent.clear();
+    }
+
     fn take_hint(&mut self, file: u64) -> Result<u8, cg.Fault> {
         let h = self.hint;
         if h == cg.NOREG || (1u64 << (h as u64)) & file & ~(self.busy | self.locks) == 0 { return Result.Ok(cg.NOREG); }
@@ -325,7 +435,8 @@ impl cg.Cg {
         let mut left = pool & ~(self.temps | self.locks | self.skip);
         let idle = left & ~self.busy;
         if idle != 0 {
-            let c = first_of(idle);
+            let calm = idle & ~(if self.pos < self.fixed_to then FIXED_G else self.own_set);
+            let c = first_of(if calm != 0 then calm else idle);
             self.take(c);
             return Result.Ok(c);
         }
@@ -385,13 +496,26 @@ impl cg.Cg {
         return r;
     }
 
-    // Takes this very register as a temporary (its value is saved first).
     pub fn reserve(&mut self, r: cg.R) -> Result<(), cg.Fault> {
         if self.locked(r) { return Result.Err(cg.bad("internal: fixed register already in use")); }
-        self.evict(r)?;
+        if !self.move_away(r)? { self.evict(r)?; }
         self.set_occ(r, cg.OCC_TEMP);
         self.lock(r);
         return Result.Ok(());
+    }
+
+    pub fn move_away(&mut self, r: cg.R) -> Result<bool, cg.Fault> {
+        let c = cg.code_of(r);
+        let v = self.held[c as usize];
+        if !self.rel || c >= 16 || (v as usize) >= self.vreg.len() || !self.needed(v) { return Result.Ok(false); }
+        let idle = ALLOC_G & ~(self.busy | self.locks | self.skip | FIXED_G);
+        if idle == 0 { return Result.Ok(false); }
+        let d = first_of(idle);
+        self.a.mov_rr(asm.Size.Q, asm.Gpr.of_low(d), asm.Gpr.of_low(c));
+        self.hold(c, cg.OCC_FREE);
+        self.hold(d, v);
+        self.vreg[v as usize] = d;
+        return Result.Ok(true);
     }
 
     pub fn reserve_g(&mut self, g: asm.Gpr) -> Result<(), cg.Fault> {
@@ -410,7 +534,7 @@ impl cg.Cg {
         self.vreg[vi] = c;
         self.lock(r);
         self.in_home[vi] = false;
-        if self.an.facts.escapes[vi] && !self.is_owned(v) { self.store_home(v, r)?; }
+        if self.an.facts.escapes[vi] && (!self.is_owned(v) || self.is_homed(v)) { self.store_home(v, r)?; }
         return Result.Ok(());
     }
 
@@ -455,7 +579,7 @@ impl cg.Cg {
                 let u = self.occ(rv);
                 if u != cg.OCC_FREE && u != cg.OCC_TEMP { self.evict(rv)?; }
                 self.load_val(v, rv)?;
-                self.in_home[vi] = false;
+                self.in_home[vi] = self.is_homed(v);
             }
         }
         self.set_occ(rv, cg.OCC_FREE);
@@ -516,6 +640,12 @@ impl cg.Cg {
     // last and of a result nothing reads later, and every temporary; unlocks all.
     pub fn end_inst(&mut self, i: u32) -> Result<(), cg.Fault> {
         self.hint = cg.NOREG;
+        if self.gone != cg.NONE {
+            let c = self.own_code(self.gone);
+            if self.held[c as usize] == self.gone { self.free_code(c); }
+            self.vreg[self.gone as usize] = cg.NOREG;
+            self.gone = cg.NONE;
+        }
         let v = self.ins_res(i);
         if v != cg.NONE {
             match self.owned(v) {
@@ -742,13 +872,10 @@ impl cg.Cg {
         return Result.Ok(x);
     }
 
-    // The value's register may be overwritten: this is its last use in the block, and its home
-    // holds it or nothing outside the block reads it. An owned register has one owner in the
-    // block, so it is dead after the owner's last use when no value holding it is live into a
-    // successor.
     pub fn takeable(&self, v: u32) -> bool {
         let vi = v as usize;
         if self.last_use[vi] != self.pos { return false; }
+        if v == self.gone { return true; }
         match self.owned(v) {
             Option.Some(r) => { return self.dead_out(r); }
             Option.None => { return self.in_home[vi] || !self.an.facts.escapes[vi]; }
@@ -763,10 +890,8 @@ impl cg.Cg {
         return b < self.an.own_out.len() && (self.an.own_out[b] & rbit(r)) == 0;
     }
 
-    // Gives operand v's register r, `takeable`, to the instruction as a temporary. An owned value
-    // keeps its binding: it is dead here, and the blocks that read it later find it in r.
     fn take_reg(&mut self, v: u32, r: cg.R) {
-        if !self.is_owned(v) { self.vreg[v as usize] = cg.NOREG; }
+        if !self.is_owned(v) || v == self.gone { self.vreg[v as usize] = cg.NOREG; }
         self.set_occ(r, cg.OCC_TEMP);
         self.lock(r);
     }

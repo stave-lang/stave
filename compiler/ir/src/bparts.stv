@@ -1,0 +1,82 @@
+import arith;
+import bfacts;
+import bfacts_fold;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Parts {
+    ready: bool,
+    checks: vec.Vec<Pair>,
+}
+
+struct Pair {
+    ok: bool,
+    v: u32,
+    x: bfacts_fold.Term,
+    y: bfacts_fold.Term,
+}
+
+impl Copy for Pair {}
+
+const NO_PAIR: Pair = Pair.{ ok: false, v: NONE, x: bfacts_fold.TERM_ZERO, y: bfacts_fold.TERM_ZERO };
+
+view struct At {
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+}
+
+impl At {
+    fn pair(&self, q: u32) -> Pair {
+        let row = self.bm.inst_row[q as usize] as usize;
+        if self.m.ins_opnd_n[row] != 2 { return NO_PAIR; }
+        let lo = self.m.ins_opnd_lo[row] as usize;
+        let (ok_x, x) = bfacts_fold.fold_no_emit(self.m, self.bm, bfacts_fold.opnd_at(self.m, lo));
+        let (ok_y, y) = bfacts_fold.fold_no_emit(self.m, self.bm, bfacts_fold.opnd_at(self.m, lo + 1));
+        return Pair.{ ok: ok_x && ok_y, v: self.m.ins_res[row], x: x, y: y };
+    }
+}
+
+fn gap(x: bfacts_fold.Term, y: bfacts_fold.Term) -> (bool, arith.I128) {
+    return arith.i128_checked_sub(bfacts_fold.term_k(x), bfacts_fold.term_k(y));
+}
+
+impl Parts {
+    pub fn new() -> Parts {
+        return Parts.{ ready: false, checks: vec.Vec::<Pair>.new() };
+    }
+
+    pub fn clear(&mut self) {
+        self.ready = false;
+        self.checks.clear();
+    }
+
+    fn fill(&mut self, a: &At) {
+        if self.ready { return; }
+        self.ready = true;
+        for q in 0..a.bm.ni {
+            if a.m.ins_op[a.bm.inst_row[q] as usize] != ops.IR_T_CHECK_DOT_BOUNDS { continue; }
+            let b = a.bm.block_of[q] as usize;
+            if b >= a.g.nb || !a.g.reach[b] { continue; }
+            let p = a.pair(q as% u32);
+            if p.ok { self.checks.push(Pair.{ ok: true, v: q as% u32, x: p.x, y: p.y }); }
+        }
+    }
+
+    pub fn checked(&mut self, m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, s: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+        self.fill(&At.{ m: m, bm: bm, g: g });
+        for j in 0..self.checks.len() {
+            let c = self.checks[j];
+            if c.x.node != t.node || c.y.node != n.node || !bfacts.holds(g, bm.block_of[c.v as usize], c.v, s, NONE) { continue; }
+            let (ok_x, x) = gap(t, c.x);
+            let (ok_y, y) = gap(n, c.y);
+            if ok_x && ok_y && arith.i128_le(x, y) { return true; }
+        }
+        return false;
+    }
+}

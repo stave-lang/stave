@@ -2,6 +2,7 @@ import arith;
 import baudit;
 import bfacts;
 import bfacts_fold;
+import bopt;
 import bounds_reason;
 import cfg;
 import generated.ir_text_terminals as ops;
@@ -351,7 +352,7 @@ pub fn last_turn(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &b
     let mut len = n;
     if reads.len() > 0 {
         len.node = last.end.node;
-    } else if !baudit.fixed_above(bm, g, last.end, head) || !baudit.fixed_above(bm, g, n, head) {
+    } else if !bopt.fixed_above(bm, g, last.end, head) || !bopt.fixed_above(bm, g, n, head) {
         return NO_TURN;
     }
     let (ok, far) = bfacts_fold.term_plus(last.at, bfacts_fold.term_k(i));

@@ -82,6 +82,11 @@ def addSubArm (sub s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=
       | true, false => .cmp .ult .x a b
     some (over (bin op .x a b) c)
 
+def fitsByte (e : SymExpr) : Bool :=
+  match e with
+  | .const c => decide (c.toNat < 128)
+  | _ => true
+
 def addSubX64 (sub s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=
   let op : SymBin := if sub then .sub else .add
   if n < 32 then
@@ -93,7 +98,8 @@ def addSubX64 (sub s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=
       some (over (bin op .w a b) (.cmp .ult .w a b))
     else
       let r := bin op .w a b
-      some (over r (.cmp .ult .w (lit (topOf false n)) r))
+      let v := if n = 8 ∨ (fitsByte a && fitsByte b) = true then norm false n r else r
+      some (over v (.cmp .ult .w (lit (topOf false n)) r))
   else none
 
 def mulArm (s : Bool) (n : Nat) (a b : SymExpr) : Option Out :=

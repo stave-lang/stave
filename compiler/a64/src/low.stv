@@ -1,0 +1,244 @@
+import abi;
+import analysis;
+import be.blocks;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import prims.col;
+import std.vec;
+
+pub const READ_ALL: u8 = 0;
+pub const READ_LOW: u8 = 1;
+pub const READ_AS_RESULT: u8 = 2;
+pub const READ_EXTENDED: u8 = 3;
+
+fn is_i32(s: abi.Sc) -> bool {
+    return s.eq(abi.Sc.Int.{ bits: 32, signed: true });
+}
+
+struct Edge {
+    arg: u32,
+    next: u32,
+}
+
+impl Copy for Edge {}
+
+view struct Scan {
+    m: &model.Module,
+    an: &analysis.Analysis,
+    tys: &[abi.Ty],
+    clo: u32,
+    low: vec.Vec<bool>,
+    ext: vec.Vec<bool>,
+    head: vec.Vec<u32>,
+    edges: vec.Vec<Edge>,
+    work: vec.Vec<u32>,
+}
+
+impl Scan {
+    fn sc(&self, t: u32) -> Option<abi.Sc> {
+        if (t as usize) >= self.tys.len() { return Option.None; }
+        return match self.tys[t as usize] {
+            abi.Ty.Sc(s) => Option.Some(s),
+            _ => Option.None,
+        };
+    }
+
+    fn value(&self, oi: usize) -> u32 {
+        return if self.m.opnd_kind.as_slice()[oi] == model.O_VALUE then self.m.opnd_id.as_slice()[oi] else model.NONE;
+    }
+
+    fn is_mask(&self, oi: usize) -> bool {
+        if self.m.opnd_kind.as_slice()[oi] != model.O_CONST { return false; }
+        let c = (self.clo + self.m.opnd_id.as_slice()[oi]) as usize;
+        if self.m.const_kind.as_slice()[c] != model.C_INT { return false; }
+        let w = self.m.const_bits.as_slice()[c] as usize;
+        return self.m.wide.hi.as_slice()[w] == 0 && self.m.wide.lo.as_slice()[w] < 0x8000_0000;
+    }
+
+    fn read(&self, k: usize, j: usize) -> u8 {
+        let op = self.m.ins_op.as_slice()[k];
+        let ol = self.m.ins_opnd_lo.as_slice()[k] as usize;
+        if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_NEG { return READ_LOW; }
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return READ_LOW; }
+        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP { return READ_LOW; }
+        if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE { return READ_LOW; }
+        if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return READ_LOW; }
+        if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR { return if j == 0 then READ_LOW else READ_ALL; }
+        if op == tk.IR_T_KW_STORE { return if j == 1 then READ_LOW else READ_ALL; }
+        if op == tk.IR_T_KW_AND { return if self.is_mask(ol + 1 - j) then READ_LOW else READ_AS_RESULT; }
+        if op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_SELECT { return READ_AS_RESULT; }
+        if op != tk.IR_T_KW_CAST && op != tk.IR_T_CAST_DOT_WRAP { return READ_ALL; }
+        return match self.sc(self.m.ins_ty.as_slice()[k]) {
+            Option.Some(abi.Sc.F32) | Option.Some(abi.Sc.F64) => READ_LOW,
+            Option.Some(abi.Sc.Int.{ bits, signed }) => if bits == 64 then READ_EXTENDED else if bits == 32 && signed then READ_ALL else READ_LOW,
+            _ => READ_ALL,
+        };
+    }
+
+    fn makes(&self, k: usize) -> bool {
+        let op = self.m.ins_op.as_slice()[k];
+        if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP { return true; }
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
+        if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
+        if op != tk.IR_T_CAST_DOT_WRAP { return false; }
+        let x = self.value(self.m.ins_opnd_lo.as_slice()[k] as usize);
+        if x == model.NONE { return false; }
+        return match self.an.kind.as_slice()[x as usize] {
+            analysis.Vk.Gpr(abi.Sc.Int.{ bits, signed }) => bits == 64 || (bits == 32 && !signed),
+            _ => false,
+        };
+    }
+
+    fn passes(&self, k: usize, j: usize) -> bool {
+        let op = self.m.ins_op.as_slice()[k];
+        if op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP { return j == 0 && self.value(self.m.ins_opnd_lo.as_slice()[k] as usize + 1) != model.NONE; }
+        return self.read(k, j) == READ_AS_RESULT;
+    }
+
+    fn drop(&mut self, v: u32) {
+        if v == model.NONE || !self.low.as_slice()[v as usize] { return; }
+        self.low.as_mut_slice()[v as usize] = false;
+        self.work.push(v);
+    }
+
+    fn depth(&self, blk: u32) -> u32 {
+        let r = self.an.rpo_of.as_slice()[blk as usize];
+        let mut l = if (r as usize) < self.an.block_loop.len() then self.an.block_loop.as_slice()[r as usize] else model.NONE;
+        let mut n = 0u32;
+        while l != model.NONE {
+            n = n + 1;
+            l = self.an.loop_parent.as_slice()[l as usize];
+        }
+        return n;
+    }
+
+    fn extend(&mut self, v: u32, blk: u32) {
+        let i = v as usize;
+        if self.ext.as_slice()[i] || self.depth(blk) > self.depth(self.an.def_blk.as_slice()[i]) {
+            self.drop(v);
+        } else {
+            self.ext.as_mut_slice()[i] = true;
+        }
+    }
+
+    fn block(&mut self, bd: &blocks.Body, blk: u32) {
+        let m = self.m;
+        let (il, ih) = bd.insts(m, blk as usize);
+        for k in il..ih {
+            let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+            let res = m.ins_res.as_slice()[k];
+            for j in 0..m.ins_opnd_n.as_slice()[k] as usize {
+                let v = self.value(ol + j);
+                if v == model.NONE || !self.low.as_slice()[v as usize] { continue; }
+                let r = self.read(k, j);
+                if r == READ_ALL || (r == READ_AS_RESULT && (res == model.NONE || !self.low.as_slice()[res as usize])) { self.drop(v); }
+                if r == READ_EXTENDED { self.extend(v, blk); }
+            }
+        }
+        let b = bd.blo + (blk as usize);
+        let top = m.blk_topnd.as_slice()[b];
+        if top != model.NONE { self.drop(self.value(top as usize)); }
+        let (tl, th) = bd.targets(m, blk as usize);
+        for t in tl..th {
+            let (p0, np) = bd.params(m, m.tgt_blk.as_slice()[t] as usize);
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            for j in 0..m.tgt_opnd_n.as_slice()[t] {
+                let v = self.value(ol + (j as usize));
+                if v == model.NONE || !self.low.as_slice()[v as usize] { continue; }
+                if j >= np || !self.low.as_slice()[(p0 + j) as usize] {
+                    self.drop(v);
+                    continue;
+                }
+                let p = (p0 + j) as usize;
+                self.edges.push(Edge.{ arg: v, next: self.head.as_slice()[p] });
+                self.head.as_mut_slice()[p] = (self.edges.len() - 1) as% u32;
+            }
+        }
+    }
+
+    fn settle(&mut self) {
+        let m = self.m;
+        loop {
+            let mut v = model.NONE;
+            match self.work.pop() {
+                Option.Some(x) => { v = x; }
+                Option.None => { return; }
+            }
+            let mut e = self.head.as_slice()[v as usize];
+            while e != model.NONE {
+                let Edge.{ arg, next } = self.edges.as_slice()[e as usize];
+                self.drop(arg);
+                e = next;
+            }
+            let k = self.an.def_inst.as_slice()[v as usize];
+            if k == model.NONE { continue; }
+            let ol = m.ins_opnd_lo.as_slice()[k as usize] as usize;
+            for j in 0..m.ins_opnd_n.as_slice()[k as usize] as usize {
+                if self.read(k as usize, j) == READ_AS_RESULT { self.drop(self.value(ol + j)); }
+            }
+        }
+    }
+
+    fn made(&self, v: usize, seen: &[bool]) -> bool {
+        let k = self.an.def_inst.as_slice()[v];
+        if k == model.NONE {
+            let mut e = self.head.as_slice()[v];
+            while e != model.NONE {
+                let x = self.edges.as_slice()[e as usize];
+                if seen[x.arg as usize] { return true; }
+                e = x.next;
+            }
+            return false;
+        }
+        let i = k as usize;
+        if self.makes(i) { return true; }
+        let ol = self.m.ins_opnd_lo.as_slice()[i] as usize;
+        for j in 0..self.m.ins_opnd_n.as_slice()[i] as usize {
+            let x = self.value(ol + j);
+            if x != model.NONE && seen[x as usize] && self.passes(i, j) { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn values(m: &model.Module, an: &analysis.Analysis, tys: &[abi.Ty], f: usize) -> vec.Vec<bool> {
+    let bd = blocks.body(m, f);
+    let mut s = Scan.{
+        m: m,
+        an: an,
+        tys: tys,
+        clo: m.fn_const_lo.as_slice()[f],
+        low: col.filled(bd.nv, false),
+        ext: vec.Vec::<bool>.new(),
+        head: vec.Vec::<u32>.new(),
+        edges: vec.Vec::<Edge>.new(),
+        work: vec.Vec::<u32>.new(),
+    };
+    let mut any = false;
+    for v in 0..bd.nv {
+        let narrow = match an.kind.as_slice()[v] {
+            analysis.Vk.Gpr(sc) => is_i32(sc),
+            _ => false,
+        };
+        if !narrow || (an.unused.as_slice()[v] && an.start.as_slice()[v] == an.end.as_slice()[v]) || an.def_blk.as_slice()[v] == model.NONE || (an.def_param_idx.as_slice()[v] != model.NONE && an.def_blk.as_slice()[v] == 0) { continue; }
+        s.low.as_mut_slice()[v] = true;
+        any = true;
+    }
+    if !any { return vec.Vec::<bool>.new(); }
+    s.ext = col.filled(bd.nv, false);
+    s.head = col.filled(bd.nv, model.NONE);
+    for i in 0..an.rpo.len() { s.block(&bd, an.rpo.as_slice()[i]); }
+    s.settle();
+    let mut seen = col.filled(bd.nv, false);
+    let mut more = true;
+    while more {
+        more = false;
+        for v in 0..bd.nv {
+            if s.low.as_slice()[v] && !seen.as_slice()[v] && s.made(v, seen.as_slice()) {
+                seen.as_mut_slice()[v] = true;
+                more = true;
+            }
+        }
+    }
+    return seen;
+}

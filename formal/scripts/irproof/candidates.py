@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import copies
 
-STEPS = ("calls", "arms", "base")
+STEPS = (("calls1", "inline1"), ("clean1", "clean1"), ("calls", "inline"), ("arms", "clean"), ("base", "opt"))
 
 
 def run(command, **options):
@@ -37,11 +37,12 @@ def lowered(compiler, case, release, work):
 
 
 def optimized(compiler, given, work, limits):
+    steps = STEPS[2:] if "rounds=1" in limits else STEPS
     out = [given]
-    for name, option in (("inline", ["--dump-phase=inline"]), ("clean", ["--dump-phase=clean"]), ("opt", [])):
-        done = run([compiler, "ir", "opt", *option, *limits, given])
+    for _, name in steps:
+        done = run([compiler, "ir", "opt", *([] if name == "opt" else ["--dump-phase=" + name]), *limits, given])
         out.append(written(os.path.join(work, name + ".txt"), done.stdout))
-    return out
+    return tuple(step for step, _ in steps), out
 
 
 def chain(options, path, work):
@@ -56,7 +57,7 @@ def chain(options, path, work):
             passes = read(os.path.join(case, "passes")).decode().strip()
             done = run([options.compiler, "ir", "opt", "--passes=" + passes, *limits, given])
             return ("base",), [given, written(os.path.join(work, "opt.txt"), done.stdout)]
-        return STEPS, optimized(options.compiler, given, work, limits)
+        return optimized(options.compiler, given, work, limits)
     lir, ir = lowered(options.compiler, case, ".release." in name, work)
     if name.startswith("ir."):
         return ("elide",), [lir, ir]

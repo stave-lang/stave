@@ -155,4 +155,32 @@ def turn (a b : String) : String := s!"  br b1({a}, {b})"
 #guard refused (nums (loop [] ["  %13 = add t0 %0 %1 !1", "  %14 = add.wrap t0 %10 1"] (turn "%14" "%13")))
   (nums (loop ["  %9 = add t0 %0 %1 !1"] ["  %14 = add.wrap t0 %10 1"] (turn "%14" "%9")))
 
+def made (rows : List String) (last : String) : List String :=
+  ["fn @0 app.f(t4, t1, t1) -> t1 {", "b0(%0: t4, %1: t1, %2: t1):"] ++ rows ++ [s!"  ret {last}", "}"]
+
+def lengthOf (n : String) : List String := made ["  %3 = slice.ptr t10 %0", s!"  %4 = slice.make t4 %3 {n}", "  %5 = slice.len t1 %4"] "%5"
+
+#guard judge (lengthOf "%1") (made [] "%1") == "yes"
+#guard refused (lengthOf "%1") (made [] "%2")
+#guard refused (lengthOf "%1") (made ["  %3 = slice.len t1 %0"] "%3")
+#guard judge (lengthOf "7") (made [] "7") == "yes"
+#guard refused (lengthOf "7") (made [] "8")
+
+def firstOf (p : String) (rows : List String) : List String :=
+  nums (["fn @0 app.f(t4, t4, t1) -> t0 {", "b0(%0: t4, %1: t4, %2: t1):", "  %3 = slice.ptr t10 %0", "  %4 = slice.ptr t10 %1"] ++ rows ++
+    [s!"  %7 = load t0 {p}", "  ret %7", "}"])
+
+def through : List String := ["  %5 = slice.make t4 %3 %2", "  %6 = slice.ptr t10 %5"]
+
+#guard judge (firstOf "%6" through) (firstOf "%3" []) == "yes"
+#guard refused (firstOf "%6" through) (firstOf "%4" [])
+
+def numberOf (rows : List String) (last : String) : List String :=
+  nums (["fn @0 app.f(t3, t3, t1) -> t1 {", "b0(%0: t3, %1: t3, %2: t1):"] ++ rows ++ [s!"  %7 = cast t1 {last}", "  ret %7", "}"])
+
+def opaquely : List String := ["  %5 = slice.make t4 %0 %2", "  %6 = slice.ptr t10 %5"]
+
+#guard judge (numberOf opaquely "%6") (numberOf ["  %6 = cast t10 %0"] "%6") == "yes"
+#guard refused (numberOf opaquely "%6") (numberOf ["  %6 = cast t10 %1"] "%6")
+
 end Ir.Base.Planted

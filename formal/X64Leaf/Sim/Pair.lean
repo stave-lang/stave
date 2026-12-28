@@ -1,6 +1,7 @@
 import X64Leaf.Sim.Cut
 import X64Leaf.Sim.MemBase
 import X64Leaf.Sim.Narrow
+import X64Leaf.Sim.Half
 
 set_option autoImplicit false
 
@@ -290,7 +291,7 @@ end
 theorem eval_plain {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) (e : SymExpr) :
     evalSymExpr ρ (plainE ci e) = evalSymExpr ρ e := by
   unfold plainE
-  rw [A64Leaf.eval_simpConst, eval_canonX hci, Narrow.eval_narrowX hci, A64Leaf.eval_simpConst]
+  rw [Half.eval_halfX hci, A64Leaf.eval_simpConst, eval_canonX hci, Narrow.eval_narrowX hci, A64Leaf.eval_simpConst]
 
 theorem sub_neg (wd : A64.Width) (a c : BitVec 64) :
     A64Leaf.evalSymBin .sub wd a c = A64Leaf.evalSymBin .add wd a (negC wd c) := by
@@ -395,6 +396,18 @@ theorem kills_ok {ρ : SymEnv} {a b : SymCond} (h : kills a b = true) (ha : eval
     obtain ⟨rfl, h⟩ := h
     have hv : evalSymExpr ρ e = v := by simpa [evalSymCond, A64Leaf.evalSymCmp, evalSymExpr] using ha
     simp only [evalSymCond, evalSymExpr, hv, h]
+  · rename_i e v op w e'
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
+    obtain ⟨rfl, h⟩ := h
+    have hv : Narrow.Same (evalSymExpr ρ e) v := beq_iff_eq.mp ha
+    simp only [evalSymCond, evalSymExpr]
+    exact (Half.cmp_same op rfl hv).trans h
+  · rename_i e v op e' w _
+    simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at h
+    obtain ⟨rfl, h⟩ := h
+    have hv : Narrow.Same (evalSymExpr ρ e) v := beq_iff_eq.mp ha
+    simp only [evalSymCond, evalSymExpr]
+    exact (Half.cmp_same op hv rfl).trans h
   · cases h
 
 theorem clash_ok {ρ : SymEnv} {ls : List SymCond} (h : ∀ l ∈ ls, evalSymCond ρ l = true) : clash ls = false := by
@@ -476,8 +489,9 @@ theorem lits_both {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonInt
 theorem apart_ok {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) {a b : SymCond}
     (ha : evalSymCond ρ a = true) (hb : evalSymCond ρ b = true) : apart ci a b = false := by
   unfold apart
-  rw [Bool.or_eq_false_iff, Bool.or_eq_false_iff]
-  refine ⟨⟨?_, refute_ok hci 5 (lits_both hci ha hb)⟩, refute_ok (ρ := ρ) hci 5 (fun l hl => ?_)⟩
+  rw [Bool.or_eq_false_iff, Bool.or_eq_false_iff, Bool.or_eq_false_iff]
+  refine ⟨⟨⟨?_, refute_ok hci 5 (lits_both hci ha hb)⟩, refute_ok (ρ := ρ) hci 5 (fun l hl => ?_)⟩,
+    refute_ok (ρ := ρ) hci 5 (Half.joined_ok (fun l hl => ?_))⟩
   · cases hu : unsat (normCond (simpAnd a b)) with
     | false => rfl
     | true =>
@@ -487,6 +501,9 @@ theorem apart_ok {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonInts
   · obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hl
     unfold plusL
     rw [eval_settle hci, eval_canonC hci, eval_plusC]
+    exact lits_both hci ha hb x hx
+  · obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hl
+    rw [Half.eval_halfC hci]
     exact lits_both hci ha hb x hx
 
 structure LogFacts (fr : Frame) (ci : List (Nat × Bool × Nat)) (ao : Outcome) (io : IrSymOutcome) : Prop where
@@ -572,7 +589,7 @@ theorem ir_write_ok {X : Ctx} {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} {ao
     simp only at h1
     rw [h1]
     have h2 := write_same (ρ := ρ) (m := ρ.memAt (irCount ws)) ha' hmw' hv
-    simp only [plainWrite, eval_plain hci] at h2
+    simp only [plainWrite, Half.write_low, eval_plain hci] at h2
     exact h2.symm
   · intro j hj
     rw [ha']; exact hmap _ hlt j (by rw [← hmw']; exact hj)
@@ -758,14 +775,17 @@ theorem same_e {T : Ir.Types} {ci : List (Nat × Bool × Nat)} {ty : Ir.Ty} {mod
     {v : Ir.Val} {ρ : SymEnv} (hci : CanonIntsOk ρ ci) (h : sameE T ci ty mode irE e = true)
     (hv : ValRep T ty v (evalSymExpr ρ irE)) : ValRepAt mode T ty v (evalSymExpr ρ e) := by
   unfold sameE at h
-  rw [Bool.or_eq_true, Bool.or_eq_true] at h
-  rcases h with (h | h) | h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ((h | h) | h) | ⟨rfl, h⟩
   · exact A64Leaf.exprsMatch_sound hci h hv
   · have := A64Leaf.exprsMatch_sound hci h (v := v) (by rw [eval_plain hci]; exact hv)
     rw [eval_plain hci] at this
     exact this
   · have := A64Leaf.exprsMatch_sound hci h (v := v) (by rw [eval_plus hci]; exact hv)
     rw [eval_plus hci] at this
+    exact this
+  · have := Half.sameLow_sound hci h (v := v) (by rw [eval_plain hci]; exact hv)
+    rw [eval_plain hci] at this
     exact this
 
 theorem place_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}

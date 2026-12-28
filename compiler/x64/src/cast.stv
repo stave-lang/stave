@@ -6,6 +6,7 @@ import asm;
 import cg;
 import inst;
 import lay;
+import regs;
 import be.layout;
 import be.link;
 import ir.arith;
@@ -14,10 +15,16 @@ import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import prims.col;
+import std.cmp;
 import std.mem;
 import std.vec;
 import vex;
 import vex_ops;
+
+const SHARE_WINDOW: u32 = 64;
+const SHARE_SCRATCH: u16 = 0x300;
+const HINT_WINDOW: u32 = 5;
 
 const F64_2P63: i64 = 0x43e0_0000_0000_0000;
 const F64_2P64: i64 = 0x43f0_0000_0000_0000;
@@ -465,7 +472,7 @@ impl cg.Cg {
                 let p = prec(tf)?;
                 let r = self.read_g(a)?;
                 let x = self.alloc_x()?;
-                self.cvt_int(p, x, r, s)?;
+                if self.open_opnd(a) { cg.ck(self.a.cvtsi2s(p, x, asm.Size.D, asm.Rm.R(r)))?; } else { self.cvt_int(p, x, r, s)?; }
                 return self.bind(v, cg.R.X(x));
             }
             cg.Sk.Int(t) => {
@@ -480,32 +487,109 @@ impl cg.Cg {
                         let r = self.take_g(a)?;
                         return self.bind_g(v, r);
                     }
+                    if self.upper_open(v) { return self.same_bits(a, v); }
                     return self.wrap_int(a, t, v);
                 }
-                let r = self.take_g(a)?;
-                if kind == vtypes.C_SAT {
-                    self.sat_clamp(r, s, t)?;
+                if t.bits > 32 && self.open_opnd(a) {
+                    let src = self.read_g(a)?;
+                    let r = self.alloc_g()?;
+                    self.norm_into(r, src, s)?;
+                    return self.bind_g(v, r);
                 }
-                return self.bind_g(v, r);
-            }
-            cg.Sk.Char => {
+                if kind != vtypes.C_SAT { return self.same_bits(a, v); }
                 let r = self.take_g(a)?;
+                self.sat_clamp(r, s, t)?;
                 return self.bind_g(v, r);
             }
-            cg.Sk.Ptr => {
-                let r = self.take_g(a)?;
-                return self.bind_g(v, r);
-            }
+            cg.Sk.Char => { return self.same_bits(a, v); }
+            cg.Sk.Ptr => { return self.same_bits(a, v); }
             cg.Sk.Bool => {
                 match fk {
-                    cg.Sk.Bool if kind == vtypes.C_EXACT => {
-                        let r = self.take_g(a)?;
-                        return self.bind_g(v, r);
-                    }
+                    cg.Sk.Bool if kind == vtypes.C_EXACT => { return self.same_bits(a, v); }
                     _ => { return Result.Err(unsup_pair("cast ", fk, to)); }
                 }
             }
         }
+    }
+
+    pub fn same_bits(&mut self, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if self.share_reg(a, v) { return Result.Ok(()); }
+        let r = self.take_g(a)?;
+        return self.bind_g(v, r);
+    }
+
+    pub fn cast_hint(&self, i: u32, ih: u32) -> u8 {
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return cg.NOREG; }
+        let lim = if i + HINT_WINDOW < ih then i + HINT_WINDOW else ih;
+        for k in (i + 1)..lim {
+            let a = self.args(k);
+            if a.n != 1 { continue; }
+            let o = self.opnd(a.lo);
+            if o.kind != model.O_VALUE || o.id != v { continue; }
+            let op = self.op(k);
+            let c = self.own_code(self.ins_res(k));
+            return if c < 16 && (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) then c else cg.NOREG;
+        }
+        return cg.NOREG;
+    }
+
+    fn share_reg(&mut self, a: cg.Opnd, v: u32) -> bool {
+        let nv = self.last_use.len();
+        if !self.rel || a.kind != model.O_VALUE || (a.id as usize) >= nv || (v as usize) >= nv { return false; }
+        let c = self.own_code(a.id);
+        if c >= 16 || self.code_in(a.id) != c || self.is_owned(v) || self.an.facts.escapes[v as usize] || self.takeable(a.id) { return false; }
+        let end = self.last_use[v as usize];
+        if end == cg.NONE || end <= self.pos || end - self.pos > SHARE_WINDOW || self.owner_in(c, self.cur_inst + 1, end - self.pos) { return false; }
+        let bit = 1u16 << (c as u16);
+        if bit & regs.CALLEE_SAVED_SET == 0 {
+            if bit & SHARE_SCRATCH == 0 { return false; }
+            let n = self.m.blk_ins_n.as_slice()[(self.blk_lo + self.an.rpo[self.cur_at as usize]) as usize];
+            let hi = if end < n then end + 1 else n;
+            if self.clobber_in(self.cur_inst + 1, self.cur_inst + (hi - self.pos)) { return false; }
+        }
+        if !self.pair_up(a.id, v) { return false; }
+        self.read_to[v as usize] = end;
+        self.shared[c as usize] = v;
+        self.own[v as usize] = c;
+        self.vreg[v as usize] = c;
+        return true;
+    }
+
+    fn owner_in(&self, c: u8, lo: u32, n: u32) -> bool {
+        let b = (self.blk_lo + self.an.rpo[self.cur_at as usize]) as usize;
+        let hi = self.m.blk_ins_lo.as_slice()[b] + self.m.blk_ins_n.as_slice()[b];
+        for k in lo..cmp.min(lo + n, hi) {
+            let r = self.ins_res(k);
+            if r != cg.NONE && self.own_code(r) == c { return true; }
+        }
+        return false;
+    }
+
+    fn pair_up(&mut self, a: u32, v: u32) -> bool {
+        if self.twin.len() == 0 {
+            self.twin = col.filled(self.last_use.len(), cg.NONE);
+            self.read_to = col.filled(self.last_use.len(), cg.NONE);
+            self.shared = col.filled(16, cg.NONE);
+        }
+        let ai = a as usize;
+        let vi = v as usize;
+        let mut w = self.twin[ai];
+        if w != cg.NONE && self.an.facts.def_block[w as usize] != self.an.facts.def_block[vi] && self.an.facts.def_block[a as usize] != self.an.facts.def_block[vi] {
+            self.twin[ai] = cg.NONE;
+            w = cg.NONE;
+        }
+        let mut n: u32 = 1;
+        while w != cg.NONE && w != a {
+            n = n + 1;
+            if n > regs.SHARE_MOST { return false; }
+            w = self.twin[w as usize];
+        }
+        self.twin[vi] = if self.twin[ai] == cg.NONE then a else self.twin[ai];
+        self.twin[ai] = v;
+        let la = self.last_use[ai];
+        if la == cg.NONE || la < self.last_use[vi] { self.extend_ring(a, self.last_use[vi]); } else { self.extend_ring(v, la); }
+        return true;
     }
 
     // Release: v's one use is the stored value of the next instruction of the block, a `store`

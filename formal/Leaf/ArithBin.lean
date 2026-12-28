@@ -274,7 +274,12 @@ theorem addSubX64_good {ρ : SymEnv} {sub s : Bool} {n : Nat} {a b : SymExpr} {x
       have hv : evalSymExpr ρ (Arith.bin .add .w a b) = BitVec.ofInt 64 (x + y) := by
         refine val_w (Or.inl rfl) hl ?_ ?_ <;> rcases hn' with rfl | rfl <;>
           simp only [Bool.false_eq_true, ite_false, Int.reducePow] at hx hy <;> omega
-      refine keep_good ?_ (fun _ => hv)
+      refine keep_good ?_ (fun hf => ?_)
+      rotate_left
+      · split
+        · rw [norm_wrap hn (Or.inl hv)]
+          exact congrArg _ (wrap_fits hn hf)
+        · exact hv
       rcases hn' with rfl | rfl <;> simp only [Bool.false_eq_true, ite_false, Int.reducePow] at hx hy
       all_goals
         rw [ult_w (x := Arith.topOf false _) (lowOf rfl) hl (by simp [Arith.topOf]) (by omega), Bool.eq_iff_iff]

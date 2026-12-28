@@ -1,6 +1,7 @@
 import clean;
 import walk;
 import ir.arith;
+import ir.cfg;
 import ir.generated.ir_text_terminals as term;
 import ir.generated.opt_table;
 import ir.model;
@@ -15,6 +16,7 @@ const WANT: u8 = 254;
 const INNER: u8 = 253;
 const TEST: u8 = 1;
 const PASS: u8 = 2;
+const KNOWN: u8 = 3;
 const HOPS: u32 = 8;
 const ROWS: u32 = 16;
 const STEPS: u64 = 4;
@@ -43,6 +45,17 @@ pub struct Threads {
     r_at: vec.Vec<u32>,
     r_next: vec.Vec<u32>,
     code: vec.Vec<u32>,
+    given: vec.Vec<(u8, u32)>,
+    turning: u32,
+    shut: u32,
+    trust: u32,
+    hint: bool,
+    tops: vec.Vec<u32>,
+    ways: vec.Vec<u32>,
+    picks: vec.Vec<(u32, u32)>,
+    to: vec.Vec<u32>,
+    g: cfg.Cfg,
+    gw: cfg.Work,
     pub left: u32,
     stop: u64,
     pub steps: u64,
@@ -97,7 +110,39 @@ fn sort_of(b: &clean.Body, e: &walk.With, x: usize) -> u8 {
         if w > e.weight { return 0; }
     }
     let top = b.top.as_slice()[x] as usize;
-    return if b.ok.as_slice()[top] == model.O_VALUE && own(b, x, b.oi.as_slice()[top]) then TEST else 0;
+    if b.ok.as_slice()[top] != model.O_VALUE { return 0; }
+    return if own(b, x, b.oi.as_slice()[top]) then TEST else if k == model.TM_CBR then KNOWN else 0;
+}
+
+struct Compare {
+    r: u8,
+    on: [(u8, u32); 2],
+}
+
+fn compared(b: &clean.Body, m: &model.Module, d: u32) -> Compare {
+    let mut c = Compare.{ r: 0, on: [(0u8, 0u32), (0, 0)] };
+    if d == NONE || !b.i_live.as_slice()[d as usize] { return c; }
+    let r = walk.relation(b.i_op.as_slice()[d as usize]);
+    let lo = b.i_lo.as_slice()[d as usize] as usize;
+    if r == 0 || !walk.ordered(m, b, lo) { return c; }
+    c.r = r;
+    c.on = [(b.ok.as_slice()[lo], b.oi.as_slice()[lo]), (b.ok.as_slice()[lo + 1], b.oi.as_slice()[lo + 1])];
+    return c;
+}
+
+fn alike(b: &clean.Body, x: (u8, u32), y: (u8, u32)) -> bool {
+    if x.0 != y.0 { return false; }
+    if x.0 != model.O_CONST { return x.1 == y.1; }
+    let i = x.1 as usize;
+    let j = y.1 as usize;
+    return b.ck.as_slice()[i] == b.ck.as_slice()[j] && b.cb.as_slice()[i] == b.cb.as_slice()[j];
+}
+
+fn match_of(b: &clean.Body, asked: &Compare, fact: &Compare, holds: bool) -> u8 {
+    let r = if holds then fact.r else walk.ANY & ~fact.r;
+    if alike(b, asked.on[0], fact.on[0]) && alike(b, asked.on[1], fact.on[1]) { return r; }
+    if alike(b, asked.on[0], fact.on[1]) && alike(b, asked.on[1], fact.on[0]) { return walk.turned(r); }
+    return 0;
 }
 
 fn live_size(b: &clean.Body) -> u64 {
@@ -144,6 +189,17 @@ impl Threads {
             r_at: vec.Vec::<u32>.new(),
             r_next: vec.Vec::<u32>.new(),
             code: vec.Vec::<u32>.new(),
+            given: vec.Vec::<(u8, u32)>.new(),
+            turning: NONE,
+            shut: NONE,
+            trust: NONE,
+            hint: false,
+            tops: vec.Vec::<u32>.new(),
+            ways: vec.Vec::<u32>.new(),
+            picks: vec.Vec::<(u32, u32)>.new(),
+            to: vec.Vec::<u32>.new(),
+            g: cfg.Cfg.new(),
+            gw: cfg.Work.new(),
             left: 0,
             stop: 0,
             steps: 0,
@@ -167,7 +223,7 @@ impl Threads {
             if k == 0 { continue; }
             self.kind.as_mut_slice()[x] = k;
             self.marked.push(x as% u32);
-            if k == TEST {
+            if k != PASS {
                 let lo = b.l_lo.as_slice()[x] as usize;
                 let hi = lo + b.l_n.as_slice()[x] as usize;
                 let mut w = lo;
@@ -196,12 +252,306 @@ impl Threads {
         }
     }
 
-    fn heads(&mut self, w: &walk.Walk) -> bool {
+    fn heads(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk) -> bool {
+        self.tops.clear();
         for k in 0..w.g.back_to.len() {
             let h = w.g.back_to.as_slice()[k];
             if !w.g.dominates(h as usize, w.g.back_from.as_slice()[k] as usize) { return false; }
+            if self.kind.as_slice()[h as usize] == TEST { self.tops.push(h); }
             self.kind.as_mut_slice()[h as usize] = 0;
         }
+        for k in 0..self.tops.len() {
+            let h = self.tops.as_slice()[k];
+            self.kind.as_mut_slice()[h as usize] = TEST;
+            if !self.leaves_to_itself(&*b, h) && self.answers(b, e, w, h) {
+                self.turning = h;
+                self.shut = h;
+                return true;
+            }
+            self.kind.as_mut_slice()[h as usize] = 0;
+            if self.steps > self.stop { break; }
+        }
+        return true;
+    }
+
+    fn leaves_to_itself(&self, b: &clean.Body, h: u32) -> bool {
+        let g = b.g_lo.as_slice()[h as usize] as usize;
+        for t in g..g + b.g_n.as_slice()[h as usize] as usize {
+            if b.t_blk.as_slice()[t] == h { return true; }
+        }
+        return false;
+    }
+
+    fn answers(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, h: u32) -> bool {
+        self.ways.clear();
+        self.picks.clear();
+        let mut into = vec.Vec::<u32>.new();
+        into.push(h);
+        let mut turns = false;
+        let mut k: usize = 0;
+        while k < into.len() {
+            let x = into.as_slice()[k];
+            k = k + 1;
+            for q in b.e_off.as_slice()[x as usize]..b.e_off.as_slice()[x as usize + 1] {
+                let t = b.e_rows.as_slice()[q as usize];
+                if b.t_blk.as_slice()[t as usize] != x { continue; }
+                let s = self.src.as_slice()[t as usize];
+                self.edge_fact(&*b, s as usize, t);
+                let (y, g) = self.path(b, e, w, t);
+                self.forget();
+                if self.steps > self.stop { return false; }
+                let d = if y == h && g != NONE then NONE else self.choice(b, e, w, t, h);
+                if y == h && g != NONE {
+                    self.ways.push(t);
+                } else if d != NONE {
+                    self.picks.push((t, d));
+                } else {
+                    if self.kind_of(s) == PASS && into.len() < HOPS as usize { into.push(s); }
+                    continue;
+                }
+                if w.g.dominates(h as usize, s as usize) { turns = true; }
+            }
+        }
+        return turns;
+    }
+
+    fn choice(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, t: u32, h: u32) -> u32 {
+        if b.tk.as_slice()[self.src.as_slice()[t as usize] as usize] != model.TM_BR { return NONE; }
+        let lo = b.t_lo.as_slice()[t as usize] as usize;
+        for r in lo..lo + b.t_n.as_slice()[t as usize] as usize {
+            if b.ok.as_slice()[r] != model.O_VALUE { continue; }
+            let v = b.oi.as_slice()[r];
+            let d = w.def.as_slice()[v as usize];
+            if d == NONE || !b.i_live.as_slice()[d as usize] || b.i_op.as_slice()[d as usize] != term.IR_T_KW_SELECT || b.i_n.as_slice()[d as usize] != 3 { continue; }
+            let on = b.i_lo.as_slice()[d as usize] as usize;
+            if b.ok.as_slice()[on] != model.O_VALUE || b.ok.as_slice()[on + 1] != model.O_CONST || b.ok.as_slice()[on + 2] != model.O_CONST { continue; }
+            let first = b.oi.as_slice()[on + 1];
+            let second = b.oi.as_slice()[on + 2];
+            let yes = self.taken(b, e, w, t, h, v, first);
+            let no = self.taken(b, e, w, t, h, v, second);
+            if yes != NONE && no != NONE && yes != no { return d; }
+        }
+        return NONE;
+    }
+
+    fn taken(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, t: u32, h: u32, v: u32, c: u32) -> u32 {
+        self.known = v;
+        self.known_as = c;
+        let (x, g) = self.path(b, e, w, t);
+        self.forget();
+        return if x == h then g else NONE;
+    }
+
+    fn fork(&mut self, b: &mut clean.Body, t: u32, d: u32) {
+        let s = self.src.as_slice()[t as usize];
+        let to = b.t_blk.as_slice()[t as usize];
+        let lo = b.t_lo.as_slice()[t as usize] as usize;
+        let n = b.t_n.as_slice()[t as usize];
+        let v = b.i_res.as_slice()[d as usize];
+        let on = b.i_lo.as_slice()[d as usize] as usize;
+        let cond = b.oi.as_slice()[on];
+        let row = b.push_row(model.O_VALUE, cond);
+        let first = b.set_cbr(s, row, to, to);
+        for side in 0..2u32 {
+            let at = col.ids(b.ok.len());
+            for r in lo..lo + n as usize {
+                let from_d = b.ok.as_slice()[r] == model.O_VALUE && b.oi.as_slice()[r] == v;
+                let x = if from_d then on + 1 + side as usize else r;
+                let k = b.ok.as_slice()[x];
+                let i = b.oi.as_slice()[x];
+                let _ = b.push_row(k, i);
+            }
+            b.t_lo.as_mut_slice()[(first + side) as usize] = at;
+            b.t_n.as_mut_slice()[(first + side) as usize] = n;
+            self.ways.push(first + side);
+        }
+        b.t_blk.as_mut_slice()[t as usize] = 0;
+        self.src.resize(b.t_blk.len(), NONE);
+        self.src.as_mut_slice()[first as usize] = s;
+        self.src.as_mut_slice()[first as usize + 1] = s;
+    }
+
+    fn told(&self, b: &clean.Body, m: &model.Module, w: &walk.Walk, t: u32, top: usize) -> u32 {
+        let raw = b.oi.as_slice()[top];
+        let here = self.inner(raw);
+        let (kz, z) = self.at(b, top);
+        if kz != model.O_VALUE { return 2; }
+        let d = w.def.as_slice()[z as usize];
+        let mut asked = compared(b, m, d);
+        if here {
+            let lo = if d == NONE then 0usize else b.i_lo.as_slice()[d as usize] as usize;
+            for k in 0..2usize {
+                if asked.r == 0 { return 2; }
+                let (ok, id) = self.at(b, lo + k);
+                if ok == model.O_VALUE && self.inner(id) { return 2; }
+                asked.on[k] = (ok, id);
+            }
+        }
+        let mut open = walk.ANY;
+        let mut x = self.src.as_slice()[t as usize];
+        let mut g = t;
+        for _ in 0..HOPS {
+            let lo = b.g_lo.as_slice()[x as usize];
+            if g != NONE && b.tk.as_slice()[x as usize] == model.TM_CBR && g >= lo && g < lo + 2 {
+                let on = b.top.as_slice()[x as usize] as usize;
+                if b.ok.as_slice()[on] == model.O_VALUE {
+                    let c = b.oi.as_slice()[on];
+                    if !here && c == z { return g - lo; }
+                    let fact = compared(b, m, w.def.as_slice()[c as usize]);
+                    let left = if fact.r == 0 || asked.r == 0 then 0 else match_of(b, &asked, &fact, g == lo);
+                    if left != 0 {
+                        open = open & left;
+                        if open & asked.r == 0 { return 1; }
+                        if open & ~asked.r == 0 { return 0; }
+                    }
+                }
+            }
+            if x == 0 { break; }
+            let q = b.e_off.as_slice()[x as usize];
+            if b.e_off.as_slice()[x as usize + 1] == q + 1 {
+                g = b.e_rows.as_slice()[q as usize];
+                if b.t_blk.as_slice()[g as usize] != x { g = NONE; }
+            } else {
+                g = NONE;
+            }
+            x = w.g.idom.as_slice()[x as usize];
+            if x == NONE { break; }
+        }
+        return 2;
+    }
+
+    fn before(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, x: u32) -> bool {
+        self.ways.clear();
+        if b.tk.as_slice()[x as usize] != model.TM_CBR { return false; }
+        let glo = b.g_lo.as_slice()[x as usize];
+        let mut n = [0u32, 0];
+        let mut hinted = [false, false];
+        let mut rest: u32 = 0;
+        self.trust = x;
+        for q in b.e_off.as_slice()[x as usize]..b.e_off.as_slice()[x as usize + 1] {
+            let t = b.e_rows.as_slice()[q as usize];
+            if b.t_blk.as_slice()[t as usize] != x { continue; }
+            self.hint = false;
+            self.edge_fact(&*b, self.src.as_slice()[t as usize] as usize, t);
+            let (y, g) = self.path(b, e, w, t);
+            self.forget();
+            if y != x || g == NONE {
+                rest = 1;
+                continue;
+            }
+            let side = (g - glo) as usize;
+            self.ways.push(t);
+            n[side] = n[side] + 1;
+            if self.hint { hinted[side] = true; }
+        }
+        self.trust = NONE;
+        if self.steps > self.stop { return false; }
+        for side in 0..2usize {
+            let u = b.t_blk.as_slice()[glo as usize + side] as usize;
+            if u >= self.kind.len() || u + 1 >= b.e_off.len() { return false; }
+            if hinted[side] && n[side] + rest > 1 && b.e_off.as_slice()[u + 1] < b.e_off.as_slice()[u] + 2 { return false; }
+        }
+        return hinted[0] || hinted[1];
+    }
+
+    fn earlier(&mut self, b: &mut clean.Body, e: &walk.With, w: &mut walk.Walk, ready: bool) -> bool {
+        let mut any = false;
+        for k in 0..self.marked.len() {
+            let x = self.marked.as_slice()[k];
+            if self.kind_of(x) != 0 && self.before(b, e, &*w, x) {
+                any = true;
+                break;
+            }
+        }
+        if !any { return false; }
+        if !ready { self.uses(&*b, e.m, &*w); }
+        let mut changed = false;
+        for k in 1..w.g.rpo.len() {
+            let x = w.g.rpo.as_slice()[k];
+            if self.kind.as_slice()[x as usize] == 0 || !self.before(b, e, &*w, x) { continue; }
+            self.trust = x;
+            if self.fits(b, e, &*w, x) {
+                let glo = b.g_lo.as_slice()[x as usize] as usize;
+                for g in glo..glo + 2 {
+                    self.kind.as_mut_slice()[b.t_blk.as_slice()[g] as usize] = 0;
+                }
+                self.go(b, e, w);
+                changed = true;
+            }
+            self.trust = NONE;
+        }
+        return changed;
+    }
+
+    fn fits(&mut self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, x: u32) -> bool {
+        self.to.clear();
+        let mut n: u64 = 0;
+        for k in 0..self.ways.len() {
+            let t = self.ways.as_slice()[k];
+            self.edge_fact(&*b, self.src.as_slice()[t as usize] as usize, t);
+            let (_, g) = self.path(b, e, w, t);
+            let done = self.over.as_slice()[g as usize];
+            let row = if done == NONE then g else done;
+            let to = b.t_blk.as_slice()[row as usize];
+            n = n + self.copied(&*b, x, row, to) as u64;
+            self.forget();
+            self.to.push(to);
+        }
+        return n <= self.left as u64;
+    }
+
+    fn go(&mut self, b: &mut clean.Body, e: &walk.With, w: &mut walk.Walk) {
+        for k in 0..self.ways.len() {
+            let t = self.ways.as_slice()[k];
+            self.edge_fact(&*b, self.src.as_slice()[t as usize] as usize, t);
+            let _ = self.turn(b, e, w, t);
+            self.forget();
+        }
+    }
+
+    fn one_way_in(&mut self, b: &clean.Body) -> bool {
+        self.steps = self.steps + b.live.len() as u64;
+        let mut to = vec.Vec.from_slice(b.t_blk.as_slice());
+        for k in 0..self.ways.len() {
+            to.as_mut_slice()[self.ways.as_slice()[k] as usize] = self.to.as_slice()[k];
+        }
+        self.g.flow_rows(b.g_lo.as_slice(), b.g_n.as_slice(), to.as_slice(), &mut self.gw);
+        self.g.doms(&mut self.gw);
+        self.g.tree(&mut self.gw);
+        for k in 0..self.g.back_to.len() {
+            if !self.g.dominates(self.g.back_to.as_slice()[k] as usize, self.g.back_from.as_slice()[k] as usize) { return false; }
+        }
+        return true;
+    }
+
+    fn unbind(&mut self, b: &mut clean.Body, w: &mut walk.Walk, h: u32) -> bool {
+        let glo = b.g_lo.as_slice()[h as usize];
+        let mut changed = false;
+        for g in glo..glo + b.g_n.as_slice()[h as usize] {
+            let kid = b.t_blk.as_slice()[g as usize];
+            if kid as usize >= self.need.len() { continue; }
+            if self.need.as_slice()[kid as usize] == NONE { continue; }
+            self.carry(b, w, g, kid);
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn state(&mut self, b: &mut clean.Body, e: &walk.With, w: &mut walk.Walk, h: u32) -> bool {
+        let glo = b.g_lo.as_slice()[h as usize] as usize;
+        for g in glo..glo + b.g_n.as_slice()[h as usize] as usize {
+            let row = if self.over.as_slice()[g] == NONE then g else self.over.as_slice()[g] as usize;
+            if b.t_blk.as_slice()[row] as usize >= self.need.len() { return false; }
+        }
+        self.shut = NONE;
+        self.kind.as_mut_slice()[h as usize] = TEST;
+        if !self.answers(b, e, &*w, h) { return false; }
+        for k in 0..self.picks.len() {
+            let (t, d) = self.picks.as_slice()[k];
+            self.fork(b, t, d);
+        }
+        if !self.fits(b, e, &*w, h) || !self.one_way_in(&*b) { return self.picks.len() > 0; }
+        self.go(b, e, w);
         return true;
     }
 
@@ -264,8 +614,13 @@ impl Threads {
     fn enter(&mut self, b: &clean.Body, x: u32, t: u32) {
         let plo = b.p_lo.as_slice()[x as usize] as usize;
         let lo = b.t_lo.as_slice()[t as usize] as usize;
-        for j in 0..b.p_n.as_slice()[x as usize] as usize {
-            let (k, i) = self.at(b, lo + j);
+        let n = b.p_n.as_slice()[x as usize] as usize;
+        self.given.clear();
+        for j in 0..n {
+            self.given.push(self.at(b, lo + j));
+        }
+        for j in 0..n {
+            let (k, i) = self.given.as_slice()[j];
             let v = b.pv.as_slice()[plo + j];
             if k == model.O_VALUE && i == self.known { self.bind(v, model.O_CONST, self.known_as); } else { self.bind(v, k, i); }
         }
@@ -282,7 +637,7 @@ impl Threads {
             x = b.t_blk.as_slice()[via as usize];
             n = n + 1;
         }
-        if self.kind_of(x) != TEST { return (x, NONE); }
+        if x == self.shut || (self.kind_of(x) != TEST && (x != self.trust || self.kind_of(x) != KNOWN)) { return (x, NONE); }
         self.enter(&*b, x, via);
         let lo = b.l_lo.as_slice()[x as usize] as usize;
         for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
@@ -295,8 +650,15 @@ impl Threads {
         }
         let (k, id) = self.at(&*b, b.top.as_slice()[x as usize] as usize);
         let (c, hi, lo) = int_of(&*b, e.m, k, id);
-        if !c { return (x, NONE); }
         let g = b.g_lo.as_slice()[x as usize];
+        if !c {
+            if x != self.trust { return (x, NONE); }
+            let side = self.told(&*b, e.m, w, t, b.top.as_slice()[x as usize] as usize);
+            self.steps = self.steps + HOPS as u64;
+            if side == 2 { return (x, NONE); }
+            self.hint = true;
+            return (x, g + side);
+        }
         if b.tk.as_slice()[x as usize] == model.TM_CBR { return (x, if lo == 1 then g else g + 1); }
         let gn = b.g_n.as_slice()[x as usize];
         self.steps = self.steps + gn as u64;
@@ -308,11 +670,11 @@ impl Threads {
         return k == INNER || k == WANT;
     }
 
-    fn part(&self, b: &clean.Body, e: &walk.With, w: &walk.Walk, i: usize, v: u32) -> (u8, u32) {
+    fn part(&self, b: &clean.Body, e: &walk.With, w: &walk.Walk, i: usize, v: u32, here: bool) -> (u8, u32) {
         let d = w.def.as_slice()[v as usize];
         if d == NONE { return (walk.OPEN, 0); }
         let (k, id) = walk.parts(b, e.m, i, d as usize);
-        return self.mapped(k, id);
+        return if here then self.mapped(k, id) else (k, id);
     }
 
     fn value(&self, b: &mut clean.Body, e: &walk.With, w: &walk.Walk, i: usize) -> (u8, u32) {
@@ -323,7 +685,7 @@ impl Threads {
         let (ka, ia) = self.at(&*b, lo);
         if e.cl.walk_of(op) & clean.W_PART != 0 {
             if ka != model.O_VALUE { return (walk.OPEN, 0); }
-            return self.part(&*b, e, w, i, ia);
+            return self.part(&*b, e, w, i, ia, self.inner(b.oi.as_slice()[lo]));
         }
         let (ca, ah, al) = int_of(&*b, e.m, ka, ia);
         if op == term.IR_T_KW_SELECT {
@@ -369,7 +731,7 @@ impl Threads {
                 live_n = live_n + 1;
                 let r = b.i_res.as_slice()[i];
                 if r == NONE { continue; }
-                self.home.as_mut_slice()[r as usize] = if self.kind.as_slice()[x] == TEST && fixed(b, m, i) then x as% u32 | STAYS else x as% u32;
+                self.home.as_mut_slice()[r as usize] = if self.kind.as_slice()[x] != 0 && fixed(b, m, i) then x as% u32 | STAYS else x as% u32;
             }
             self.steps = self.steps + 1 + live_n;
         }
@@ -581,9 +943,16 @@ impl Threads {
 
     fn edges(&mut self, b: &mut clean.Body, e: &walk.With, w: &mut walk.Walk) -> bool {
         let mut changed = false;
+        let mut last = NONE;
         for k in 1..w.g.rpo.len() {
             let x = w.g.rpo.as_slice()[k];
             if self.kind.as_slice()[x as usize] == 0 { continue; }
+            if x == self.turning {
+                if self.unbind(b, w, x) { changed = true; }
+                self.kind.as_mut_slice()[x as usize] = 0;
+                last = x;
+                continue;
+            }
             for q in b.e_off.as_slice()[x as usize]..b.e_off.as_slice()[x as usize + 1] {
                 let mut t = b.e_rows.as_slice()[q as usize];
                 if b.t_blk.as_slice()[t as usize] != x { continue; }
@@ -598,7 +967,23 @@ impl Threads {
                 if self.steps > self.stop { return changed; }
             }
         }
+        if last != NONE && self.state(b, e, w, last) { changed = true; }
         return changed;
+    }
+
+    fn define(&mut self, b: &clean.Body, w: &mut walk.Walk) {
+        col.refill(&mut w.def, b.rk.len(), NONE);
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let n = b.l_n.as_slice()[x] as usize;
+            self.steps = self.steps + 1 + n as u64;
+            for j in lo..lo + n {
+                let i = b.il.as_slice()[j] as usize;
+                let v = b.i_res.as_slice()[i];
+                if b.i_live.as_slice()[i] && v != NONE { w.def.as_mut_slice()[v as usize] = i as% u32; }
+            }
+        }
     }
 
     pub fn run(&mut self, b: &mut clean.Body, e: &walk.With, w: &mut walk.Walk, walked: bool) -> bool {
@@ -610,19 +995,25 @@ impl Threads {
             return false;
         }
         self.sources(&*b);
-        if !walked { let _ = w.defs(&*b, e.cl); }
+        if !walked { self.define(&*b, w); }
         walk.fit(&mut self.mk, nv, walk.OPEN);
         walk.fit(&mut self.mi, nv, 0u32);
         let size = live_size(&*b);
         self.stop = before + STEPS * size;
+        self.turning = NONE;
+        self.shut = NONE;
         let mut changed = false;
-        if self.found(b, e, &*w) {
-            if !walked { w.flow(&*b); }
-            if self.heads(&*w) {
+        let hit = self.found(b, e, &*w);
+        if !walked { w.flow(&*b); }
+        self.stop = self.steps + STEPS * size;
+        if self.heads(b, e, &*w) {
+            let use_all = hit || self.turning != NONE;
+            if use_all {
                 self.uses(&*b, e.m, &*w);
                 self.stop = self.steps + STEPS * size;
                 changed = self.edges(b, e, w);
             }
+            if !changed && self.steps <= self.stop { changed = self.earlier(b, e, w, use_all); }
         }
         self.reset();
         if changed {

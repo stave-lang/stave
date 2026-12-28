@@ -83,7 +83,7 @@ pub fn plan(m: &model.Module, fx: &facts.Facts, d: &decide.Decision) -> Plan {
     }
     p.site = d.site;
     for r in 0..d.verdict.len() {
-        if d.verdict.as_slice()[r] != facts.V_SITE { continue; }
+        if d.site == NONE || d.verdict.as_slice()[r] != facts.V_SITE { continue; }
         let b = m.fn_blk_lo.as_slice()[fx.site_f.as_slice()[r] as usize] + fx.site_b.as_slice()[r];
         p.sites.push(m.blk_ins_lo.as_slice()[b as usize] + fx.site_k.as_slice()[r]);
     }

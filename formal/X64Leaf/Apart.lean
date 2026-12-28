@@ -1,6 +1,7 @@
 import X64Leaf.Range
 import X64Leaf.Sym.Mem
 import X64Leaf.Sym.Narrow
+import X64Leaf.Sym.Half
 
 set_option autoImplicit false
 
@@ -142,7 +143,8 @@ def canonC (ci : List (Nat × Bool × Nat)) : SymCond → SymCond
 
 end
 
-def plainE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : SymExpr := simpConst (canonX ci (Narrow.narrowX ci (simpConst e)))
+def plainE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : SymExpr :=
+  Half.halfX ci (simpConst (canonX ci (Narrow.narrowX ci (simpConst e))))
 
 def negC (wd : A64.Width) (c : BitVec 64) : BitVec 64 := A64.State.maskWidth wd (-c)
 
@@ -177,7 +179,7 @@ end
 def plusE (ci : List (Nat × Bool × Nat)) (e : SymExpr) : SymExpr := simpConst (canonX ci (plusX (plainE ci e)))
 
 def plainWrite (ci : List (Nat × Bool × Nat)) (w : SymWrite) : SymWrite :=
-  { w with addr := plainE ci w.addr, val := plainE ci w.val }
+  { w with addr := plainE ci w.addr, val := Half.lowW w.mw (plainE ci w.val) }
 
 def plainRead (ci : List (Nat × Bool × Nat)) (r : SymRead) : SymRead := { r with addr := plainE ci r.addr }
 
@@ -195,6 +197,8 @@ def litsOf : Nat → SymCond → List SymCond
 def kills : SymCond → SymCond → Bool
   | .cmp .eq .x e (.const v), .cmp op wd (.const w) e' => e == e' && !evalSymCmp op wd w v
   | .cmp .eq .x e (.const v), .cmp op wd e' (.const w) => e == e' && !evalSymCmp op wd v w
+  | .cmp .eq .w e (.const v), .cmp op .w (.const w) e' => e == e' && !evalSymCmp op .w w v
+  | .cmp .eq .w e (.const v), .cmp op .w e' (.const w) => e == e' && !evalSymCmp op .w v w
   | _, _ => false
 
 def clash (ls : List SymCond) : Bool :=
@@ -224,7 +228,8 @@ def litsBoth (ci : List (Nat × Bool × Nat)) (a b : SymCond) : List SymCond :=
   litsOf 64 (settle ci (canonC ci (Narrow.narrowC ci a))) ++ litsOf 64 (settle ci (canonC ci (Narrow.narrowC ci b)))
 
 def apart (ci : List (Nat × Bool × Nat)) (a b : SymCond) : Bool :=
-  unsat (normCond (simpAnd a b)) || refute ci 5 (litsBoth ci a b) || refute ci 5 ((litsBoth ci a b).map (plusL ci))
+  unsat (normCond (simpAnd a b)) || refute ci 5 (litsBoth ci a b) || refute ci 5 ((litsBoth ci a b).map (plusL ci)) ||
+    refute ci 5 (Half.joined ((litsBoth ci a b).map (Half.halfC ci)))
 
 end Pairs
 

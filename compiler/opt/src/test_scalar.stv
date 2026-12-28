@@ -133,6 +133,13 @@ fn stays(head: &str, xs: &[&str]) -> bool {
     return equal;
 }
 
+fn gives(head: &str, xs: &[&str], part: &str) -> bool {
+    let got = after(joined(head, xs).as_slice(), 1);
+    let hit = got.as_slice().contains(mem.str_bytes(part));
+    if !hit { let _ = io.write_all(2, got.as_slice()); }
+    return hit;
+}
+
 const INTS: &str = "type t0 int u 8\ntype t1 int s 8\ntype t2 int u 64\ntype t3 int s 64\ntype t4 bool\n";
 const MASKS: [u8; 6] = [LESS, LESS | SAME, SAME, LESS | MORE, MORE, SAME | MORE];
 
@@ -214,7 +221,7 @@ test fn two_tests_of_one_pair_that_share_a_target_are_one() {
             let got = after(src.as_slice(), 1);
             let pair_of = ["%0 %1\n  cbr", "%1 %0\n  cbr"];
             let tests = count(got.as_slice(), "  cbr ");
-            let mut right = mask == 0 && tests == 1 && count(got.as_slice(), "ret 1") == 0;
+            let mut right = mask == 0 && tests == 0 && count(got.as_slice(), "ret 1") == 0;
             if mask != 0 && tests == 1 {
                 for o in 0..6usize {
                     let hit = got.as_slice().contains(mem.str_bytes(op_name(o))) && got.as_slice().contains(mem.str_bytes(pair_of[0]));
@@ -320,6 +327,74 @@ test fn a_loop_head_is_not_passed_by() {
     debug.assert(stays(head, &src), "the first trip is not peeled");
 }
 
+test fn a_loop_head_whose_state_a_back_edge_answers_goes() {
+    let head = "type t0 int u 64\ntype t1 bool\n";
+    let src = ["fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  br b1(1, 0, %0)", "b1(%1: t0, %2: t0, %3: t0):", "  %4 = eq t1 %1 1", "  cbr %4 b2() b3()", "b2():", "  %5 = add.wrap t0 %2 %3", "  %6 = lt t1 %5 100", "  cbr %6 b4() b5()", "b4():", "  br b1(1, %5, %3)", "b5():", "  br b1(2, %5, %2)", "b3():", "  %7 = xor t0 %2 %3", "  ret %7", "}"];
+    let want = ["fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  br b1(0)", "b1(%1: t0):", "  %2 = add.wrap t0 %1 %0", "  %3 = lt t1 %2 100", "  cbr %3 b2() b3()", "b2():", "  br b1(%2)", "b3():", "  %4 = xor t0 %2 %1", "  ret %4", "}"];
+    debug.assert(becomes(head, &src, &want), "each state goes to its own block");
+}
+
+test fn a_loop_head_passes_the_values_of_the_round_before() {
+    let src = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  br b1(1, %0, %1, 0)", "b1(%3: t0, %4: t0, %5: t0, %6: t0):", "  %7 = eq t2 %3 1", "  cbr %7 b2() b3()", "b2():", "  %8 = add.wrap t0 %6 1", "  %9 = lt t2 %8 5", "  %10 = sub.wrap t0 %4 %8", "  cbr %9 b4() b5()", "b4():", "  br b1(1, %5, %10, %8)", "b5():", "  br b1(0, %5, %4, %6)", "b3():", "  %11 = xor t0 %4 %6", "  %12 = sub.wrap t0 %11 %5", "  ret %12", "}"];
+    let (done, moved) = agree(joined(ENUM, &src).as_slice());
+    debug.assert(done == 10 && moved == 1, "two values that change places on the way round");
+}
+
+test fn a_loop_head_stays_when_the_new_loop_would_have_two_ways_in() {
+    let head = "type t0 int u 64\ntype t1 bool\n";
+    let src = ["fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b6() b7()", "b6():", "  br b1(1, %0)", "b7():", "  br b1(2, %0)", "b1(%2: t0, %3: t0):", "  %4 = eq t1 %2 1", "  cbr %4 b2() b3()", "b2():", "  %5 = add.wrap t0 %3 7", "  %6 = lt t1 %5 100", "  cbr %6 b4() b5()", "b4():", "  br b1(2, %5)", "b3():", "  %7 = mul.wrap t0 %3 3", "  %8 = lt t1 %7 1000", "  cbr %8 b8() b5()", "b8():", "  br b1(1, %7)", "b5():", "  ret %3", "}"];
+    debug.assert(gives(head, &src, "b1(%2: t1, %3: t0):\n  cbr %2 "), "either state is entered from outside and from the other one");
+}
+
+fn turning(middle: &str) -> bool {
+    let head = "type t0 int u 64\ntype t1 bool\ntype t2 ptr mut t0\n";
+    let src = ["fn @0 m.f(t0, t2) -> t0 {", "b0(%0: t0, %1: t2):", "  br b1(1, %0)", "b1(%2: t0, %3: t0):", middle, "  %6 = eq t1 %2 1", "  cbr %6 b2() b3()", "b2():", "  %7 = add.wrap t0 %3 %5", "  %8 = lt t1 %7 100", "  cbr %8 b4() b5()", "b4():", "  br b1(1, %7)", "b5():", "  br b1(2, %7)", "b3():", "  ret %3", "}"];
+    return !gives(head, &src, "  br b1(1, %0)\n");
+}
+
+test fn a_loop_head_that_does_more_than_test_stays() {
+    debug.assert(turning("  %5 = xor t0 %3 9"), "an operation that goes with the edge");
+    debug.assert(!turning("  %5 = load t0 %1"), "a load");
+    debug.assert(!turning("  store () %1 %3\n  %5 = xor t0 %3 9"), "a store");
+    debug.assert(!turning("  %5 = call t0 @0 %3 %1"), "a call");
+    debug.assert(!turning("  %5 = add t0 %3 9"), "an operation that can trap");
+}
+
+test fn a_loop_head_read_behind_a_shared_target_stays() {
+    let head = "type t0 int u 64\ntype t1 bool\n";
+    let src = ["fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  br b1(0, %0)", "b1(%1: t1, %2: t0):", "  cbr %1 b3() b2()", "b2():", "  %3 = add.wrap t0 %2 3", "  %4 = lt t1 %3 100", "  cbr %4 b4() b3()", "b4():", "  %5 = gt t1 %3 50", "  cbr %5 b5() b6()", "b5():", "  br b1(1, %3)", "b6():", "  br b1(0, %3)", "b3():", "  ret %2", "}"];
+    debug.assert(stays(head, &src), "the last block reads a value of the head and has two ways in");
+}
+
+const CELL: &str = "type t0 int u 64\ntype t1 bool\ntype t2 ptr mut t0\ntype t3 float 64\n";
+
+fn behind(middle: &str) -> bool {
+    let src = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  %3 = lt t1 %0 %1", "  cbr %3 b1() b2()", "b1():", "  %4 = load t0 %2", "  %5 = eq t1 %4 32", "  cbr %5 b3() b4()", "b2():", "  store () %2 7", "  br b4()", "b3():", "  store () %2 9", "  ret 3", "b4():", middle, "  cbr %6 b5() b6()", "b5():", "  store () %2 1", "  ret 1", "b6():", "  store () %2 2", "  ret 2", "}"];
+    return !stays(CELL, &src);
+}
+
+test fn a_test_that_an_earlier_branch_answers_on_each_edge_goes() {
+    let once = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  %3 = lt t1 %0 %1", "  cbr %3 b1() b2()", "b1():", "  %4 = load t0 %2", "  %5 = eq t1 %4 32", "  cbr %5 b3() b4()", "b2():", "  store () %2 7", "  br b4()", "b3():", "  store () %2 9", "  ret 3", "b4():", "  %6 = ge t1 %0 %1", "  cbr %6 b5() b6()", "b5():", "  store () %2 1", "  ret 1", "b6():", "  store () %2 2", "  ret 2", "}"];
+    let want = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  %3 = lt t1 %0 %1", "  cbr %3 b1() b2()", "b1():", "  %4 = load t0 %2", "  %5 = eq t1 %4 32", "  cbr %5 b3() b4()", "b2():", "  store () %2 7", "  store () %2 1", "  ret 1", "b3():", "  store () %2 9", "  ret 3", "b4():", "  store () %2 2", "  ret 2", "}"];
+    debug.assert(becomes(CELL, &once, &want), "either edge knows the answer");
+    let again = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  br b1(%0)", "b1(%3: t0):", "  %4 = lt t1 %3 %1", "  cbr %4 b2() b4()", "b2():", "  %5 = load t0 %2", "  %6 = eq t1 %5 32", "  cbr %6 b3() b4()", "b3():", "  %7 = add.wrap t0 %3 1", "  store () %2 %7", "  br b1(%7)", "b4():", "  %8 = ge t1 %3 %1", "  cbr %8 b5() b6()", "b5():", "  ret %0", "b6():", "  store () %2 %3", "  %9 = load t0 %2", "  ret %9", "}"];
+    let left = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  br b1(%0)", "b1(%3: t0):", "  %4 = lt t1 %3 %1", "  cbr %4 b2() b4()", "b2():", "  %5 = load t0 %2", "  %6 = eq t1 %5 32", "  cbr %6 b3() b5()", "b3():", "  %7 = add.wrap t0 %3 1", "  store () %2 %7", "  br b1(%7)", "b4():", "  ret %0", "b5():", "  store () %2 %3", "  %8 = load t0 %2", "  ret %8", "}"];
+    debug.assert(becomes(CELL, &again, &left), "behind the head of a loop and behind its first test");
+    debug.assert(behind("  %6 = gt t1 %1 %0"), "the same pair the other way round");
+    debug.assert(!behind("  %6 = le t1 %0 %1"), "one of the edges does not know, and a target would get two ways in");
+    debug.assert(!behind("  %6 = ge t1 %0 7"), "another pair");
+}
+
+test fn a_target_with_one_way_in_never_gets_two_from_an_earlier_branch() {
+    let src = ["fn @0 m.f(t0, t0, t2) -> t0 {", "b0(%0: t0, %1: t0, %2: t2):", "  %3 = lt t1 %0 %1", "  cbr %3 b1() b2()", "b1():", "  %4 = load t0 %2", "  %5 = eq t1 %4 32", "  cbr %5 b3() b4()", "b2():", "  store () %2 7", "  br b4()", "b3():", "  store () %2 9", "  %6 = load t0 %2", "  %7 = eq t1 %6 5", "  cbr %7 b4() b7()", "b7():", "  store () %2 8", "  ret 3", "b4():", "  %8 = ge t1 %0 %1", "  cbr %8 b5() b6()", "b5():", "  store () %2 1", "  ret 1", "b6():", "  store () %2 2", "  ret 2", "}"];
+    debug.assert(stays(CELL, &src), "the last block would lose the branch that guards it");
+}
+
+test fn an_earlier_branch_on_floats_answers_nothing_else() {
+    let src = ["fn @0 m.f(t3, t3, t2) -> t0 {", "b0(%0: t3, %1: t3, %2: t2):", "  %3 = lt t1 %0 %1", "  cbr %3 b1() b2()", "b1():", "  %4 = load t0 %2", "  %5 = eq t1 %4 32", "  cbr %5 b3() b4()", "b2():", "  store () %2 7", "  br b4()", "b3():", "  store () %2 9", "  ret 3", "b4():", "  %6 = ge t1 %0 %1", "  cbr %6 b5() b6()", "b5():", "  store () %2 1", "  ret 1", "b6():", "  store () %2 2", "  ret 2", "}"];
+    debug.assert(stays(CELL, &src), "neither less nor not less says greater or equal of a NaN");
+}
+
 test fn a_region_with_two_entries_stays() {
     let head = "type t0 int u 64\ntype t1 bool\n";
     let src = ["fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(0) b2(%0)", "b1(%2: t0):", "  %3 = eq t1 %2 0", "  panic.assert ()", "  cbr %3 b2(%2) b3(%2)", "b2(%4: t0):", "  %5 = eq t1 %4 5", "  cbr %5 b3(%4) b1(%4)", "b3(%6: t0):", "  ret %6", "}"];
@@ -345,6 +420,16 @@ test fn repeats_go_where_the_first_one_dominates() {
     let sides = ["fn @0 m.f(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1() b2()", "b1():", "  %2 = cast.wrap t4 %0", "  panic.assert ()", "  br b3(%2)", "b2():", "  %3 = cast.wrap t4 %0", "  %4 = eq t1 %3 9", "  %5 = eq t1 %3 9", "  %6 = or t1 %4 %5", "  %7 = select t4 %6 1 2", "  br b3(%7)", "b3(%8: t4):", "  %9 = cast.wrap t0 %8", "  ret %9", "}"];
     let got = after(joined(head, &sides).as_slice(), 1);
     debug.assert(count(got.as_slice(), "cast.wrap t1 %0") == 2 && count(got.as_slice(), "eq t2") == 1 && !got.as_slice().contains(mem.str_bytes("or t2")), "no value crosses to the other side");
+}
+
+test fn a_repeated_division_goes_where_the_first_one_dominates() {
+    let head = "type t0 int u 64\ntype t1 bool\n";
+    let below = ["fn @0 m.f(t0, t0, t1) -> t0 {", "b0(%0: t0, %1: t0, %2: t1):", "  %3 = div t0 %0 %1", "  %4 = rem t0 %0 %1", "  cbr %2 b1() b2()", "b1():", "  %5 = div t0 %0 %1", "  %6 = rem t0 %0 %1", "  %7 = xor t0 %5 %6", "  panic.assert ()", "  ret %7", "b2():", "  %8 = xor t0 %3 %4", "  ret %8", "}"];
+    let got = after(joined(head, &below).as_slice(), 1);
+    debug.assert(count(got.as_slice(), "= div ") == 1 && count(got.as_slice(), "= rem ") == 1, "one quotient and one remainder");
+    let sides = ["fn @0 m.f(t0, t0, t1) -> t0 {", "b0(%0: t0, %1: t0, %2: t1):", "  cbr %2 b1() b2()", "b1():", "  %3 = div t0 %0 %1", "  panic.assert ()", "  ret %3", "b2():", "  %4 = div t0 %0 %1", "  %5 = add.wrap t0 %4 1", "  %6 = add.wrap t0 %4 1", "  %7 = xor t0 %5 %6", "  %8 = or t0 %7 %5", "  ret %8", "}"];
+    let got = after(joined(head, &sides).as_slice(), 1);
+    debug.assert(count(got.as_slice(), "= div ") == 2, "no quotient crosses to the other side");
 }
 
 test fn a_compare_of_one_value_with_itself_is_decided_for_integers_only() {

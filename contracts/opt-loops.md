@@ -25,11 +25,11 @@ bounds audit reads the facts of a test from the block behind it.
 
 ## 2. Order
 
-    fill ; C* ; unroll ; C* ; unswitch ; C* ; hoist
+    fill ; C* ; unroll ; C* ; unswitch ; C* ; hoist ; C* ; fast ; C* ; blocks
 
 `C*` runs only when the step in front of it changed the body, and the loops are found anew after it.
-Each step reads the loops once and collects its edits. `fill` is section 7. Unrolling and unswitching
-go through the loops in the order of their heads, hoisting from the innermost loop out.
+Each step reads the loops once and collects its edits. `fill` is section 7, `fast` is section 8, `blocks`
+section 9. Unrolling and unswitching go through the loops in the order of their heads, hoisting from the innermost loop out.
 
 ## 3. Unrolling
 
@@ -143,3 +143,78 @@ The facts are LC and O7 of [soundness.md](soundness.md) "Memory facts", use 2. T
 gets out of the slot) and `compiler/opt/src/test_w13_zero.stv`; `tests/conformance/run/release_fill_*.stv`,
 programs that alias on purpose; `tests/mutants/fill.txt`, a list of faults put into the pass and into the
 facts it reads, each caught by a unit test (`tools/ci-step/run.sh opt-mutants`).
+
+## 8. The fast copy
+
+A loop whose `check.bounds` hold in every trip once a few tests in front of it hold is made twice. The
+tests stand at the end of the preheader and in new blocks behind it. When all hold, control goes to one
+copy, else to the other. Both copies are the whole old loop, with every check and every site, so the step
+alone changes no trap, no store, and no report. The late step ([opt-late.md](opt-late.md)) then takes out
+of the first copy the checks that the tests prove; a check it cannot prove stays in both.
+
+**What a test may be.** Only instructions that cannot trap and have no effect: `slice.len`, `cast` to a
+type that is no narrower, `sub.sat`, and a compare, on constants and values from outside the loop. The
+type of the lengths is `usize`.
+
+**Top of a value.** For a check of the index `x` against the length `n`, `n` from outside the loop or the
+`slice.len` or `slice.make` of values from outside, the step looks for a bound `x <= v + c` with `v` from
+outside the loop or no `v`. It goes from `x` through `add` and `sub` of constants, unsigned casts, `and`
+and `rem` with a constant, `shr`, sums and products of values with constant bounds, and compares on the
+branches that dominate the check inside the loop; an unsigned type of at most 16 bits is a bound too. At
+most 8 steps, 32 dominators for each.
+
+| Index | Tests in front |
+|---|---|
+| `x <= v + c` | `v + c < n`: `v <= n` for `c < 0`, `v < n` for `c = 0`, else `v < sub.sat n c` |
+
+Tests on the same values are made once, with the largest `c`. A check of two constants asks for no test,
+and a check of an index from outside the loop gets none.
+
+**Which loop.** A loop has at most 400 instructions and no call but the store of the call-site word,
+fits the budget, can be closed, and needs at most 8 tests. A check counts `8^d`, `d` the depth of its block,
+at most 5. The outermost loop is taken that gains at least as much as the best choice among the loops
+inside it. A loop inside a loop that was copied is not copied again. A loop without a check that needs a
+test is left alone.
+
+## 9. Blocks
+
+A loop that writes one element per trip writes 16 bytes per trip, and the loop as it was does the rest.
+The loop has this form:
+
+- a head with one param `i` of 64 bits without a sign, the test `lt i n`, where `n` does not change in
+  the loop, and one more block, which adds 1 to `i`;
+- the block stores to element `i` of a place `to` that does not change: either a value that does not
+  change (a fill), or the element `i` of a place `of` loaded before the store (a copy);
+- besides these it holds at most two `check.bounds i m` where `m` does not change, and `slice.len`,
+  `slice.ptr`, `addr.field` and `addr.elem` of operands that do not change, which move in front;
+- the element is an int of 8 to 64 bits (not `usize` or `isize`), `f32` or `f64`. `N` is the number of
+  elements in 16 bytes.
+
+In front of the loop stand these tests, each only when it is not known; when one fails the old loop runs
+from its start, so it traps at the same place after the same stores:
+
+- `n <= m` for each check, and `n <=` the length of each slice. An array has to be long enough by its
+  type and the constants, else the loop stays;
+- for a copy `(to - of) mod 2^64 >= 16`. A copy forward by blocks of `b` bytes gives what the copy by
+  elements gives when no element read in a block is one written earlier in the same block, and that is
+  `(to - of) mod 2^64 >= b`. The test is not needed when `to` and `of` have different roots and one of them is
+  a slot that has not escaped (LC of [soundness.md](soundness.md)); two places in one such slot stay a loop.
+
+Then the blocks:
+
+- `n` not a constant: a loop from the start of `i` while `i < n -| (N - 1)`, step `N`. Then `i + N <= n`, which
+  the bounds audit derives for each access. The old loop goes on from the `i` this loop ends with;
+- `n` a constant (the start too, else the loop stays): a row of at most 16 blocks, or the same loop with a constant end. When there
+  is no test in front and nothing reads `i` or the test behind the loop, the old loop goes, and the last block, if
+  elements are left, ends at `n` and writes some of them a second time. In a copy these have the same value
+  because `of` is not written.
+
+Nothing traps in the new code, no load or store moves over a trap, and no byte outside the elements below `n` is
+read or written. The step adds 8 instructions, 2 per test, 2 per block of a row and what moves in front, and takes them
+from the growth that is left to the loop phase. It does not run for `aarch64-none`, where vectors may be switched off, nor
+without the type table of the memory facts. H4 gives it the vector types.
+
+The equalities of the copy and the fill, the last block and the range of the index are proved in
+`formal/IrLoops/Blocks.lean` for bytes in a memory of 2^64 places. That is no proof about the pass: `irproof` has no rule for
+this form and refuses each function that has it in the step `loops`. Tests: `compiler/opt/src/test_blocks.stv`,
+`tests/conformance/run/release_blocks.stv`, and the rows `blocks-*` of `tests/mutants/fill.txt`.

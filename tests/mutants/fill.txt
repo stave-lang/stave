@@ -1,4 +1,4 @@
-start-is-not-read	fill.stv	 || !is_number(b, cx.m, b.t_lo.as_slice()[way as usize] as usize, 0) { return	 { return
+start-is-not-read	fill.stv	if r.more > 0 || !is_number(b, cx.m, b.t_lo.as_slice()[r.way as usize] as usize, 0) {	if r.more > 0 {
 step-is-not-read	fill.stv	!is_value(b, at, turn) || !is_number(b, cx.m, at + 1, 1)	!is_value(b, at, turn)
 step-of-any-value	fill.stv	!is_value(b, at, turn) || !is_number(b, cx.m, at + 1, 1)	!is_number(b, cx.m, at + 1, 1)
 step-by-any-op	fill.stv	            if op != term.IR_T_KW_ADD && op != term.IR_T_ADD_DOT_WRAP { return NONE; }\n	
@@ -11,7 +11,7 @@ test-by-any-op	fill.stv	c == NONE || b.i_op.as_slice()[c as usize] != term.IR_T_
 test-of-any-value	fill.stv	 || !is_value(b, at, turn) { return Option.None; }	 { return Option.None; }
 branch-on-any-value	fill.stv	cmp == NONE || !is_value(b, b.top.as_slice()[h as usize] as usize, cmp) ||	cmp == NONE ||
 ways-out-are-swapped	fill.stv	way == NONE || stay != b.g_lo.as_slice()[h as usize] ||	way == NONE ||
-head-holds-more	fill.stv	        if c != NONE { return Option.None; }\n	
+head-holds-more	fill.stv	if r.more > 0 || !is_number	if !is_number
 body-stores-twice	fill.stv	if to != NONE || b.i_n	if b.i_n
 body-stores-anywhere	fill.stv	 || !is_value(b, at + 1, turn) { return NONE; }	 { return NONE; }
 body-does-anything	fill.stv	} else if !b.removable(cx.m, cx.cl, i) {	} else if op == term.IR_T_KW_SLOT {
@@ -76,3 +76,38 @@ d8-an-intrinsic	memfacts.stv	                    return;\n                }\n   
 d9-a-callee-that-keeps	memfacts.stv	if e.sum.keeps(g, (x - lo - 1) as% u32) { self.leak(b, x); } else { self.reads(b, x); }	self.reads(b, x);
 d9-a-fn-without-a-body	summary.stv	return self.row(f, i) & KEEPS != 0;	return self.row(f, i) & KEEPS != 0 && (f as usize) + 1 > self.lo.len();
 a-slot-is-never-left	memfacts.stv	self.r_kind.as_slice()[r] == R_SLOT && !self.r_left.as_slice()[r];	self.r_kind.as_slice()[r] == R_SLOT;
+blocks-start-anywhere-in-front	blocks.stv	self.jump(h, self.mv.start);	let z = self.number(0);\n        self.jump(h, z);
+blocks-step-is-not-read	blocks.stv	 && fill.is_number(self.b, self.cx.m, x + 1, 1);	;
+blocks-step-of-any-value	blocks.stv	return fill.is_value(self.b, x, r.turn) && fill.is_number	return fill.is_number
+blocks-step-by-any-op	blocks.stv	        if op != term.IR_T_KW_ADD && op != term.IR_T_ADD_DOT_WRAP { return false; }\n	
+blocks-start-is-not-read	blocks.stv	hi != 0 || !starts || sh != 0	hi != 0 || sh != 0
+blocks-less-than-a-block	blocks.stv	lo > n || n - lo < lanes as u64)	lo > n)
+blocks-length-of-an-array-is-not-read	blocks.stv	if mv.n > 0 { return mv.n <= len; }	if mv.n > 0 { return true; }
+blocks-known-check-is-not-read	blocks.stv	return mv.n <= self.word(end);	return true;
+blocks-check-is-not-tested	blocks.stv	        return ask(mv, N_END, end);\n	        return true;\n
+blocks-check-of-another-length-will-do	blocks.stv	            if self.is_len(p.ends[k], s) { return true; }\n	            if p.ends[k].0 == model.O_VALUE { return true; }\n
+blocks-any-bound-is-the-length	blocks.stv	        if self.is_len(mv.end, s) { return true; }\n	        if mv.end.0 == model.O_VALUE { return true; }\n
+blocks-places-are-apart	blocks.stv	        return ask(mv, N_FAR, (model.O_VALUE, of));	        return of != NONE;
+blocks-one-slot-is-apart-from-itself	blocks.stv	if own { return r != s; }	if own { return true; }
+blocks-nothing-is-apart	blocks.stv	if own { return r != s; }	if own && r == s { return false; }
+blocks-a-test-too-few	blocks.stv	for k in 0..mv.asks {\n            self.gate(	for k in 1..mv.asks {\n            self.gate(
+blocks-stores-twice	blocks.stv	            if p.to != NONE { return Option.None; }\n            p.to = base_at	            p.to = base_at
+blocks-body-does-anything	blocks.stv	        } else {\n            return Option.None;\n        }\n    }\n    let whole	        } else {\n            continue;\n        }\n    }\n    let whole
+blocks-check-of-any-value	blocks.stv	if p.n == 2 || !fill.is_value(b, x, r.turn) || p.varies	if p.n == 2 || p.varies
+blocks-place-of-any-value	blocks.stv	p.varies(at(b, x)) || !fill.is_value(b, x + 1, r.turn) {	p.varies(at(b, x)) {
+blocks-place-may-vary	blocks.stv	b.ok.as_slice()[x] != model.O_VALUE || p.varies(at(b, x)) || !fill	b.ok.as_slice()[x] != model.O_VALUE || !fill
+blocks-count-is-free	blocks.stv	if !seen && mv.asks == 0 {	if mv.asks == 0 {
+blocks-tests-never-fail	blocks.stv	if !seen && mv.asks == 0 {	if !seen {
+blocks-no-last-block	blocks.stv	if past != mv.n {	if past > mv.n {
+blocks-end-is-one-late	blocks.stv	let end = self.number(past - mv.lanes + 1);	let end = self.number(past + 1);
+blocks-bound-is-one-late	blocks.stv	let by = self.number(mv.lanes - 1);	let by = self.number(mv.lanes - 2);
+blocks-steps-are-too-long	blocks.stv	let by = self.number(self.mv.lanes);	let by = self.number(self.mv.lanes + 1);
+blocks-run-on-a-bare-image	blocks.stv	if cx.ty.cell.len() == 0 || bytes.is_none_target(cx.m.target) {	if cx.ty.cell.len() == 0 {
+blocks-types-may-be-missing	blocks.stv	if cx.ty.cell.len() == 0 || bytes.is_none_target(cx.m.target) {	if bytes.is_none_target(cx.m.target) {
+blocks-growth-has-no-end	blocks.stv	        if n > w.grow_left { continue; }\n        w.grow_left = w.grow_left - n;\n	
+blocks-rows-have-no-end	blocks.stv	const ROW: u64 = 16;	const ROW: u64 = 64;
+blocks-far-is-one-less	blocks.stv	const BYTES: u64 = 16;	const BYTES: u64 = 15;
+blocks-a-failed-test-starts-again	blocks.stv	self.b.add_arg(g + 1, self.mv.start.0, self.mv.start.1);	let z = self.number(0);\n        self.b.add_arg(g + 1, z.0, z.1);
+blocks-addresses-stay-behind	blocks.stv	if was == o.1 { return (o.0, is); }	if was == o.1 && is == NONE { return (o.0, is); }
+blocks-any-op-moves-in-front	blocks.stv	        if !edits.listed(&STILL, b.i_op.as_slice()[i]) { return false; }\n	
+blocks-far-the-other-way	blocks.stv	&[y, x]);	&[x, y]);

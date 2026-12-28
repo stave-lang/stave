@@ -1,0 +1,149 @@
+import decide;
+import fused;
+import phases;
+import ir.bytes;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.print;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 8\ntype t1 int u 32\ntype t2 int u 64\ntype t3 bool\ntype t4 int s 32\ntype t5 float 64\ntype t6 int u size\ntype t7 slice t1\ntype t8 ref t7\ntype t9 ref t1\n";
+const LANES: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 8\ntype t1 vec t0 16\ntype t2 mask 8 16\ntype t3 bool\n";
+
+struct Shape {
+    text: vec.Vec<u8>,
+}
+
+impl Shape {
+    fn of(head: &str, xs: &[&str], on: u64) -> Shape {
+        let mut src = vec.Vec::<u8>.new();
+        bytes.push_str(&mut src, head);
+        for k in 0..xs.len() {
+            bytes.push_str(&mut src, xs[k]);
+            src.push(10);
+        }
+        let mut ld = load.load(src.as_slice());
+        if !ld.ok() {
+            let why = ld.errs.render(mem.str_bytes("text"));
+            let _ = io.write_all(2, why.as_slice());
+        }
+        debug.assert(ld.ok(), "the module loads");
+        canon.canon(&mut ld.m);
+        let mut lim = decide.Limits.table();
+        lim.mem = 0;
+        lim.loops = 0;
+        lim.site = 0;
+        lim.late = 0;
+        lim.hard = 1;
+        lim.scalars = on;
+        let d = fused.release::<phases.Nothing>(&mut ld.m, &lim, &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
+        debug.assert(d.v.ok(), "the bounds audit accepts the output");
+        return Shape.{ text: print.print(&ld.m) };
+    }
+
+    fn count(&self, part: &str) -> usize {
+        let (t, p) = (self.text.as_slice(), mem.str_bytes(part));
+        let mut n: usize = 0;
+        if t.len() < p.len() { return 0; }
+        for k in 0..t.len() - p.len() + 1 {
+            if t[k..k + p.len()].eq(p) { n = n + 1; }
+        }
+        return n;
+    }
+
+    fn has(&self, part: &str, n: usize) -> bool {
+        let equal = self.count(part) == n;
+        if !equal { let _ = io.write_all(2, self.text.as_slice()); }
+        return equal;
+    }
+}
+
+fn stays(head: &str, xs: &[&str]) -> bool {
+    let (off, on) = (Shape.of(head, xs, 0), Shape.of(head, xs, 1));
+    let equal = on.text.as_slice().eq(off.text.as_slice());
+    if !equal { let _ = io.write_all(2, on.text.as_slice()); }
+    return equal;
+}
+
+fn tests(xs: &[&str]) -> Shape {
+    return Shape.of(HEAD, xs, 1);
+}
+
+test fn a_branch_whose_arms_are_empty_goes_away() {
+    let same = ["fn @0 m.f(t3, t4) -> t4 {", "b0(%0: t3, %1: t4):", "  cbr %0 b1() b2()", "b1():", "  br b3()", "b2():", "  br b3()", "b3():", "  ret %1", "}"];
+    debug.assert(tests(&same).has("cbr", 0), "both edges carry the same");
+}
+
+test fn a_select_of_zero_and_one_is_the_inverted_compare() {
+    let once = ["fn @0 m.f(t1, t1) -> t1 {", "b0(%0: t1, %1: t1):", "  %2 = lt t3 %0 %1", "  %3 = select t1 %2 0 1", "  %4 = add.wrap t1 %3 %0", "  %5 = eq t3 %4 9", "  cbr %5 b1() b2()", "b1():", "  panic.assert ()", "  ret %4", "b2():", "  ret 7", "}"];
+    let twice = ["fn @0 m.f(t1, t1) -> t1 {", "b0(%0: t1, %1: t1):", "  %2 = lt t3 %0 %1", "  %3 = select t1 %2 0 1", "  %4 = add.wrap t1 %3 %0", "  panic.assert ()", "  cbr %2 b1() b2()", "b1():", "  ret %4", "b2():", "  panic.assert ()", "  ret 7", "}"];
+    let float = ["fn @0 m.f(t5, t5) -> t1 {", "b0(%0: t5, %1: t5):", "  %2 = lt t3 %0 %1", "  %3 = select t1 %2 0 1", "  %4 = add.wrap t1 %3 3", "  %5 = eq t3 %4 9", "  cbr %5 b1() b2()", "b1():", "  panic.assert ()", "  ret %4", "b2():", "  ret 7", "}"];
+    let once = tests(&once);
+    debug.assert(once.has("ge ", 1) && once.has("select", 0) && once.has("cast ", 1), "one reader");
+    debug.assert(stays(HEAD, &twice), "the compare has another reader");
+    debug.assert(stays(HEAD, &float), "a NaN fails both compares");
+}
+
+test fn a_masked_amount_needs_no_check_and_no_mask() {
+    let full = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = and t2 %1 63", "  %19 = shl t2 %0 %10", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let narrow = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = and t2 %1 31", "  %19 = shl t2 %0 %10", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let wide = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = and t2 %1 127", "  %19 = shl t2 %0 %10", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let cast = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = and t2 %1 63", "  %11 = cast.wrap t1 %10", "  %19 = shr t2 %0 %11", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let (full, narrow, cast) = (tests(&full), tests(&narrow), tests(&cast));
+    debug.assert(full.has("shl.wrap", 1) && full.has("and ", 0), "the shift takes the low six bits itself");
+    debug.assert(narrow.has("shl.wrap", 1) && narrow.has("and ", 1), "a smaller mask stays");
+    debug.assert(stays(HEAD, &wide), "an amount of 64 or more traps");
+    debug.assert(cast.has("shr.wrap", 1) && cast.has("and ", 0), "through a cast");
+}
+
+test fn parts_a_mask_removes_are_not_computed() {
+    let gone = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = shl.wrap t2 %1 8", "  %11 = or t2 %0 %10", "  %19 = and t2 %11 255", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let used = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %10 = shl.wrap t2 %1 8", "  %11 = or t2 %0 %10", "  %19 = and t2 %11 511", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let shared = ["fn @0 m.f(t2, t2) -> t2 {", "b0(%0: t2, %1: t2):", "  %9 = shl.wrap t2 %1 4", "  %12 = or t2 %0 %9", "  %10 = and t2 %12 4095", "  %13 = and t2 %10 15", "  %14 = mul.wrap t2 %10 7", "  %19 = add.wrap t2 %13 %14", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let (gone, shared) = (tests(&gone), tests(&shared));
+    debug.assert(gone.has("shl.wrap", 0) && gone.has("or ", 0) && gone.has("and ", 1), "no bit of the shifted part is read");
+    debug.assert(stays(HEAD, &used), "one bit of it is read");
+    debug.assert(shared.has("shl.wrap", 1) && shared.has("or ", 1) && shared.has("4095", 1), "the other reader takes all bits");
+}
+
+test fn two_shifts_of_one_word_are_a_rotation() {
+    let turn = ["fn @0 m.f(t1) -> t1 {", "b0(%0: t1):", "  %10 = shr.wrap t1 %0 7", "  %11 = shl.wrap t1 %0 25", "  %19 = or t1 %10 %11", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let mixed = ["fn @0 m.f(t1) -> t1 {", "b0(%0: t1):", "  %10 = shr.wrap t1 %0 7", "  %11 = shl.wrap t1 %0 25", "  %19 = xor t1 %10 %11", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let sum = ["fn @0 m.f(t1) -> t1 {", "b0(%0: t1):", "  %10 = shr.wrap t1 %0 7", "  %11 = shl.wrap t1 %0 24", "  %19 = or t1 %10 %11", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let two = ["fn @0 m.f(t1, t1) -> t1 {", "b0(%0: t1, %1: t1):", "  %10 = shr.wrap t1 %0 7", "  %11 = shl.wrap t1 %1 25", "  %19 = or t1 %10 %11", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let signed = ["fn @0 m.f(t4) -> t1 {", "b0(%0: t4):", "  %10 = shr.wrap t4 %0 7", "  %11 = shl.wrap t4 %0 25", "  %12 = or t4 %10 %11", "  %19 = cast.wrap t1 %12", "  %20 = eq t3 %19 9", "  cbr %20 b1() b2()", "b1():", "  panic.assert ()", "  ret %19", "b2():", "  ret 7", "}"];
+    let (turn, mixed) = (tests(&turn), tests(&mixed));
+    debug.assert(turn.has("rotr", 1) && turn.has(" 7\n", 2) && turn.has("shl.wrap", 0) && mixed.has("rotr", 1), "`or` and `xor` of parts that do not meet");
+    debug.assert(stays(HEAD, &sum), "the amounts do not add to the width");
+    debug.assert(stays(HEAD, &two), "two words");
+    debug.assert(stays(HEAD, &signed), "a signed shift copies the sign");
+}
+
+test fn a_compare_with_the_end_of_a_type_is_known() {
+    let ends = ["fn @0 m.f(t1, t4) -> t1 {", "b0(%0: t1, %1: t4):", "  %2 = gt t3 0 %0", "  cbr %2 b1() b2()", "b1():", "  panic.assert ()", "  ret 1", "b2():", "  %3 = lt t3 %1 0", "  cbr %3 b3() b4()", "b3():", "  panic.assert ()", "  ret 2", "b4():", "  ret 3", "}"];
+    let ends = tests(&ends);
+    debug.assert(ends.has("gt ", 0) && ends.has("ret 1", 0), "no unsigned value is below zero");
+    debug.assert(ends.has("lt ", 1) && ends.has("ret 2", 1), "a signed one can be");
+}
+
+test fn a_select_of_the_top_bit_of_lanes_is_a_mask() {
+    let top = ["fn @0 m.f(t1, t3) -> t1 {", "b0(%0: t1, %1: t3):", "  %2 = vec.splat t1 128", "  %3 = vec.ge t2 %0 %2", "  %4 = vec.splat t1 128", "  %5 = vec.splat t1 0", "  %6 = mask.select t1 %3 %4 %5", "  cbr %1 b1() b2()", "b1():", "  panic.assert ()", "  ret %6", "b2():", "  ret %0", "}"];
+    let lower = ["fn @0 m.f(t1, t3) -> t1 {", "b0(%0: t1, %1: t3):", "  %2 = vec.splat t1 64", "  %3 = vec.ge t2 %0 %2", "  %4 = vec.splat t1 128", "  %5 = vec.splat t1 0", "  %6 = mask.select t1 %3 %4 %5", "  cbr %1 b1() b2()", "b1():", "  panic.assert ()", "  ret %6", "b2():", "  ret %0", "}"];
+    let less = ["fn @0 m.f(t1, t3) -> t1 {", "b0(%0: t1, %1: t3):", "  %2 = vec.splat t1 128", "  %3 = vec.lt t2 %0 %2", "  %4 = vec.splat t1 128", "  %5 = vec.splat t1 0", "  %6 = mask.select t1 %3 %4 %5", "  cbr %1 b1() b2()", "b1():", "  panic.assert ()", "  ret %6", "b2():", "  ret %0", "}"];
+    let top = Shape.of(LANES, &top, 1);
+    debug.assert(top.has("vec.and", 1) && top.has("mask.select", 0), "the compare reads the bit it gives");
+    debug.assert(stays(LANES, &lower), "another limit");
+    debug.assert(stays(LANES, &less), "the other lanes");
+}
+
+test fn a_compare_of_a_param_of_constants_is_a_bool_param() {
+    let known = ["fn @0 m.f(t3, t3, t1) -> t1 {", "b0(%0: t3, %1: t3, %6: t1):", "  cbr %0 b1() b2()", "b1():", "  panic.assert ()", "  br b3(3)", "b2():", "  %2 = select t1 %1 5 4", "  panic.assert ()", "  br b3(%2)", "b3(%3: t1):", "  %4 = le t3 %3 4", "  %7 = eq t3 %6 9", "  %8 = select t1 %7 60 80", "  %5 = select t1 %4 70 %8", "  panic.assert ()", "  ret %5", "}"];
+    let open = ["fn @0 m.f(t3, t3, t1) -> t1 {", "b0(%0: t3, %1: t3, %6: t1):", "  cbr %0 b1() b2()", "b1():", "  panic.assert ()", "  br b3(3)", "b2():", "  %2 = select t1 %1 %6 4", "  panic.assert ()", "  br b3(%2)", "b3(%3: t1):", "  %4 = le t3 %3 4", "  %7 = eq t3 %6 9", "  %8 = select t1 %7 60 80", "  %5 = select t1 %4 70 %8", "  panic.assert ()", "  ret %5", "}"];
+    let (known, open) = (tests(&known), tests(&open));
+    debug.assert(known.has("le ", 0), "every edge knows the answer");
+    debug.assert(open.has("le ", 1), "one edge does not");
+}

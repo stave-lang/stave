@@ -1,0 +1,728 @@
+//~ ARGS --release
+//~ STDOUT release_blocks.stdout
+import std.io;
+fn mix(h: u64, x: u64) -> u64 { return (h ^ x) *% 1099511628211; }
+
+fn hash_u8(h0: u64, xs: &[u8]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, (xs[i] as u64)); }
+    return h;
+}
+fn clear_u8(xs: &mut [u8]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_u8(xs: &mut [u8], v: u8, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_u8(xs: &mut [u8], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_u8(to: &mut [u8], of: &[u8]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_u8(to: &mut [u8], of: &[u8], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_u8(to: &mut [u8; 47], of: &[u8; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_u8(to: &mut [u8; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_u8(to: &mut [u8; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_u8(to: &mut [u8; 600], k: usize) -> usize {
+    let mut tmp: [u8; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_u8(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [u8; 600] = [5; 600];
+    let mut b: [u8; 600] = [5; 600];
+    let mut c: [u8; 47] = [5; 47];
+    let mut d: [u8; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% u8); b[i] = (i as% u8); }
+    for i in 0usize..53 { d[i] = (i as% u8); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_u8(&mut a[k..k + n]);
+        h = hash_u8(h, &a[0..100]);
+        set_u8(&mut a[k..k + 80], b[n], n);
+        h = hash_u8(h, &a[0..100]);
+        from_u8(&mut a[0..100], k, n);
+        h = hash_u8(h, &a[0..100]);
+        copy_u8(&mut a[k..k + n], &b[3..100]);
+        h = hash_u8(h, &a[0..100]);
+        copy2_u8(&mut a[k..100], &b[2..90], n);
+        h = hash_u8(h, &a[0..100]);
+        off_u8(&mut a, n);
+        h = hash_u8(h, &a[0..100]);
+    }
+    arr_u8(&mut c, &d);
+    h = hash_u8(h, &c[0..47]);
+    h = mix(h, slot_u8(&mut a, 77) as u64);
+    h = hash_u8(h, &a[0..600]);
+    big_u8(&mut a);
+    h = hash_u8(h, &a[0..600]);
+    return h;
+}
+
+fn hash_i8(h0: u64, xs: &[i8]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, ((xs[i] as i64) as% u64)); }
+    return h;
+}
+fn clear_i8(xs: &mut [i8]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_i8(xs: &mut [i8], v: i8, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_i8(xs: &mut [i8], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_i8(to: &mut [i8], of: &[i8]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_i8(to: &mut [i8], of: &[i8], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_i8(to: &mut [i8; 47], of: &[i8; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_i8(to: &mut [i8; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_i8(to: &mut [i8; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_i8(to: &mut [i8; 600], k: usize) -> usize {
+    let mut tmp: [i8; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_i8(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [i8; 600] = [5; 600];
+    let mut b: [i8; 600] = [5; 600];
+    let mut c: [i8; 47] = [5; 47];
+    let mut d: [i8; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% i8); b[i] = (i as% i8); }
+    for i in 0usize..53 { d[i] = (i as% i8); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_i8(&mut a[k..k + n]);
+        h = hash_i8(h, &a[0..100]);
+        set_i8(&mut a[k..k + 80], b[n], n);
+        h = hash_i8(h, &a[0..100]);
+        from_i8(&mut a[0..100], k, n);
+        h = hash_i8(h, &a[0..100]);
+        copy_i8(&mut a[k..k + n], &b[3..100]);
+        h = hash_i8(h, &a[0..100]);
+        copy2_i8(&mut a[k..100], &b[2..90], n);
+        h = hash_i8(h, &a[0..100]);
+        off_i8(&mut a, n);
+        h = hash_i8(h, &a[0..100]);
+    }
+    arr_i8(&mut c, &d);
+    h = hash_i8(h, &c[0..47]);
+    h = mix(h, slot_i8(&mut a, 77) as u64);
+    h = hash_i8(h, &a[0..600]);
+    big_i8(&mut a);
+    h = hash_i8(h, &a[0..600]);
+    return h;
+}
+
+fn hash_u16(h0: u64, xs: &[u16]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, (xs[i] as u64)); }
+    return h;
+}
+fn clear_u16(xs: &mut [u16]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_u16(xs: &mut [u16], v: u16, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_u16(xs: &mut [u16], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_u16(to: &mut [u16], of: &[u16]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_u16(to: &mut [u16], of: &[u16], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_u16(to: &mut [u16; 47], of: &[u16; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_u16(to: &mut [u16; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_u16(to: &mut [u16; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_u16(to: &mut [u16; 600], k: usize) -> usize {
+    let mut tmp: [u16; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_u16(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [u16; 600] = [5; 600];
+    let mut b: [u16; 600] = [5; 600];
+    let mut c: [u16; 47] = [5; 47];
+    let mut d: [u16; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% u16); b[i] = (i as% u16); }
+    for i in 0usize..53 { d[i] = (i as% u16); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_u16(&mut a[k..k + n]);
+        h = hash_u16(h, &a[0..100]);
+        set_u16(&mut a[k..k + 80], b[n], n);
+        h = hash_u16(h, &a[0..100]);
+        from_u16(&mut a[0..100], k, n);
+        h = hash_u16(h, &a[0..100]);
+        copy_u16(&mut a[k..k + n], &b[3..100]);
+        h = hash_u16(h, &a[0..100]);
+        copy2_u16(&mut a[k..100], &b[2..90], n);
+        h = hash_u16(h, &a[0..100]);
+        off_u16(&mut a, n);
+        h = hash_u16(h, &a[0..100]);
+    }
+    arr_u16(&mut c, &d);
+    h = hash_u16(h, &c[0..47]);
+    h = mix(h, slot_u16(&mut a, 77) as u64);
+    h = hash_u16(h, &a[0..600]);
+    big_u16(&mut a);
+    h = hash_u16(h, &a[0..600]);
+    return h;
+}
+
+fn hash_u32(h0: u64, xs: &[u32]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, (xs[i] as u64)); }
+    return h;
+}
+fn clear_u32(xs: &mut [u32]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_u32(xs: &mut [u32], v: u32, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_u32(xs: &mut [u32], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_u32(to: &mut [u32], of: &[u32]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_u32(to: &mut [u32], of: &[u32], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_u32(to: &mut [u32; 47], of: &[u32; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_u32(to: &mut [u32; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_u32(to: &mut [u32; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_u32(to: &mut [u32; 600], k: usize) -> usize {
+    let mut tmp: [u32; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_u32(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [u32; 600] = [5; 600];
+    let mut b: [u32; 600] = [5; 600];
+    let mut c: [u32; 47] = [5; 47];
+    let mut d: [u32; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% u32); b[i] = (i as% u32); }
+    for i in 0usize..53 { d[i] = (i as% u32); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_u32(&mut a[k..k + n]);
+        h = hash_u32(h, &a[0..100]);
+        set_u32(&mut a[k..k + 80], b[n], n);
+        h = hash_u32(h, &a[0..100]);
+        from_u32(&mut a[0..100], k, n);
+        h = hash_u32(h, &a[0..100]);
+        copy_u32(&mut a[k..k + n], &b[3..100]);
+        h = hash_u32(h, &a[0..100]);
+        copy2_u32(&mut a[k..100], &b[2..90], n);
+        h = hash_u32(h, &a[0..100]);
+        off_u32(&mut a, n);
+        h = hash_u32(h, &a[0..100]);
+    }
+    arr_u32(&mut c, &d);
+    h = hash_u32(h, &c[0..47]);
+    h = mix(h, slot_u32(&mut a, 77) as u64);
+    h = hash_u32(h, &a[0..600]);
+    big_u32(&mut a);
+    h = hash_u32(h, &a[0..600]);
+    return h;
+}
+
+fn hash_i32(h0: u64, xs: &[i32]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, ((xs[i] as i64) as% u64)); }
+    return h;
+}
+fn clear_i32(xs: &mut [i32]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_i32(xs: &mut [i32], v: i32, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_i32(xs: &mut [i32], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_i32(to: &mut [i32], of: &[i32]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_i32(to: &mut [i32], of: &[i32], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_i32(to: &mut [i32; 47], of: &[i32; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_i32(to: &mut [i32; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_i32(to: &mut [i32; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_i32(to: &mut [i32; 600], k: usize) -> usize {
+    let mut tmp: [i32; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_i32(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [i32; 600] = [5; 600];
+    let mut b: [i32; 600] = [5; 600];
+    let mut c: [i32; 47] = [5; 47];
+    let mut d: [i32; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% i32); b[i] = (i as% i32); }
+    for i in 0usize..53 { d[i] = (i as% i32); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_i32(&mut a[k..k + n]);
+        h = hash_i32(h, &a[0..100]);
+        set_i32(&mut a[k..k + 80], b[n], n);
+        h = hash_i32(h, &a[0..100]);
+        from_i32(&mut a[0..100], k, n);
+        h = hash_i32(h, &a[0..100]);
+        copy_i32(&mut a[k..k + n], &b[3..100]);
+        h = hash_i32(h, &a[0..100]);
+        copy2_i32(&mut a[k..100], &b[2..90], n);
+        h = hash_i32(h, &a[0..100]);
+        off_i32(&mut a, n);
+        h = hash_i32(h, &a[0..100]);
+    }
+    arr_i32(&mut c, &d);
+    h = hash_i32(h, &c[0..47]);
+    h = mix(h, slot_i32(&mut a, 77) as u64);
+    h = hash_i32(h, &a[0..600]);
+    big_i32(&mut a);
+    h = hash_i32(h, &a[0..600]);
+    return h;
+}
+
+fn hash_u64(h0: u64, xs: &[u64]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, (xs[i] as u64)); }
+    return h;
+}
+fn clear_u64(xs: &mut [u64]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_u64(xs: &mut [u64], v: u64, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_u64(xs: &mut [u64], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_u64(to: &mut [u64], of: &[u64]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_u64(to: &mut [u64], of: &[u64], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_u64(to: &mut [u64; 47], of: &[u64; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_u64(to: &mut [u64; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_u64(to: &mut [u64; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_u64(to: &mut [u64; 600], k: usize) -> usize {
+    let mut tmp: [u64; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_u64(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [u64; 600] = [5; 600];
+    let mut b: [u64; 600] = [5; 600];
+    let mut c: [u64; 47] = [5; 47];
+    let mut d: [u64; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% u64); b[i] = (i as% u64); }
+    for i in 0usize..53 { d[i] = (i as% u64); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_u64(&mut a[k..k + n]);
+        h = hash_u64(h, &a[0..100]);
+        set_u64(&mut a[k..k + 80], b[n], n);
+        h = hash_u64(h, &a[0..100]);
+        from_u64(&mut a[0..100], k, n);
+        h = hash_u64(h, &a[0..100]);
+        copy_u64(&mut a[k..k + n], &b[3..100]);
+        h = hash_u64(h, &a[0..100]);
+        copy2_u64(&mut a[k..100], &b[2..90], n);
+        h = hash_u64(h, &a[0..100]);
+        off_u64(&mut a, n);
+        h = hash_u64(h, &a[0..100]);
+    }
+    arr_u64(&mut c, &d);
+    h = hash_u64(h, &c[0..47]);
+    h = mix(h, slot_u64(&mut a, 77) as u64);
+    h = hash_u64(h, &a[0..600]);
+    big_u64(&mut a);
+    h = hash_u64(h, &a[0..600]);
+    return h;
+}
+
+fn hash_i64(h0: u64, xs: &[i64]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, ((xs[i] as i64) as% u64)); }
+    return h;
+}
+fn clear_i64(xs: &mut [i64]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_i64(xs: &mut [i64], v: i64, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_i64(xs: &mut [i64], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_i64(to: &mut [i64], of: &[i64]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_i64(to: &mut [i64], of: &[i64], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_i64(to: &mut [i64; 47], of: &[i64; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_i64(to: &mut [i64; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_i64(to: &mut [i64; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_i64(to: &mut [i64; 600], k: usize) -> usize {
+    let mut tmp: [i64; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_i64(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [i64; 600] = [5; 600];
+    let mut b: [i64; 600] = [5; 600];
+    let mut c: [i64; 47] = [5; 47];
+    let mut d: [i64; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = (i as% i64); b[i] = (i as% i64); }
+    for i in 0usize..53 { d[i] = (i as% i64); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_i64(&mut a[k..k + n]);
+        h = hash_i64(h, &a[0..100]);
+        set_i64(&mut a[k..k + 80], b[n], n);
+        h = hash_i64(h, &a[0..100]);
+        from_i64(&mut a[0..100], k, n);
+        h = hash_i64(h, &a[0..100]);
+        copy_i64(&mut a[k..k + n], &b[3..100]);
+        h = hash_i64(h, &a[0..100]);
+        copy2_i64(&mut a[k..100], &b[2..90], n);
+        h = hash_i64(h, &a[0..100]);
+        off_i64(&mut a, n);
+        h = hash_i64(h, &a[0..100]);
+    }
+    arr_i64(&mut c, &d);
+    h = hash_i64(h, &c[0..47]);
+    h = mix(h, slot_i64(&mut a, 77) as u64);
+    h = hash_i64(h, &a[0..600]);
+    big_i64(&mut a);
+    h = hash_i64(h, &a[0..600]);
+    return h;
+}
+
+fn hash_f32(h0: u64, xs: &[f32]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, ((xs[i] * 2.0) as| u64)); }
+    return h;
+}
+fn clear_f32(xs: &mut [f32]) {
+    for i in 0..xs.len() { xs[i] = 0.0; }
+}
+fn set_f32(xs: &mut [f32], v: f32, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_f32(xs: &mut [f32], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5.5; }
+}
+fn copy_f32(to: &mut [f32], of: &[f32]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_f32(to: &mut [f32], of: &[f32], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_f32(to: &mut [f32; 47], of: &[f32; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_f32(to: &mut [f32; 600]) {
+    for i in 0usize..599 { to[i] = 5.5; }
+}
+fn off_f32(to: &mut [f32; 600], n: usize) {
+    for i in 3..n { to[i] = 0.0; }
+}
+fn slot_f32(to: &mut [f32; 600], k: usize) -> usize {
+    let mut tmp: [f32; 600] = [0.0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_f32(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [f32; 600] = [5.5; 600];
+    let mut b: [f32; 600] = [5.5; 600];
+    let mut c: [f32; 47] = [5.5; 47];
+    let mut d: [f32; 53] = [5.5; 53];
+    for i in 0usize..600 { a[i] = ((i as% u8) as f32); b[i] = ((i as% u8) as f32); }
+    for i in 0usize..53 { d[i] = ((i as% u8) as f32); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_f32(&mut a[k..k + n]);
+        h = hash_f32(h, &a[0..100]);
+        set_f32(&mut a[k..k + 80], b[n], n);
+        h = hash_f32(h, &a[0..100]);
+        from_f32(&mut a[0..100], k, n);
+        h = hash_f32(h, &a[0..100]);
+        copy_f32(&mut a[k..k + n], &b[3..100]);
+        h = hash_f32(h, &a[0..100]);
+        copy2_f32(&mut a[k..100], &b[2..90], n);
+        h = hash_f32(h, &a[0..100]);
+        off_f32(&mut a, n);
+        h = hash_f32(h, &a[0..100]);
+    }
+    arr_f32(&mut c, &d);
+    h = hash_f32(h, &c[0..47]);
+    h = mix(h, slot_f32(&mut a, 77) as u64);
+    h = hash_f32(h, &a[0..600]);
+    big_f32(&mut a);
+    h = hash_f32(h, &a[0..600]);
+    return h;
+}
+
+fn hash_f64(h0: u64, xs: &[f64]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, ((xs[i] * 2.0) as| u64)); }
+    return h;
+}
+fn clear_f64(xs: &mut [f64]) {
+    for i in 0..xs.len() { xs[i] = 0.0; }
+}
+fn set_f64(xs: &mut [f64], v: f64, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_f64(xs: &mut [f64], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5.5; }
+}
+fn copy_f64(to: &mut [f64], of: &[f64]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_f64(to: &mut [f64], of: &[f64], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_f64(to: &mut [f64; 47], of: &[f64; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_f64(to: &mut [f64; 600]) {
+    for i in 0usize..599 { to[i] = 5.5; }
+}
+fn off_f64(to: &mut [f64; 600], n: usize) {
+    for i in 3..n { to[i] = 0.0; }
+}
+fn slot_f64(to: &mut [f64; 600], k: usize) -> usize {
+    let mut tmp: [f64; 600] = [0.0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_f64(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [f64; 600] = [5.5; 600];
+    let mut b: [f64; 600] = [5.5; 600];
+    let mut c: [f64; 47] = [5.5; 47];
+    let mut d: [f64; 53] = [5.5; 53];
+    for i in 0usize..600 { a[i] = ((i as% u8) as f64); b[i] = ((i as% u8) as f64); }
+    for i in 0usize..53 { d[i] = ((i as% u8) as f64); }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_f64(&mut a[k..k + n]);
+        h = hash_f64(h, &a[0..100]);
+        set_f64(&mut a[k..k + 80], b[n], n);
+        h = hash_f64(h, &a[0..100]);
+        from_f64(&mut a[0..100], k, n);
+        h = hash_f64(h, &a[0..100]);
+        copy_f64(&mut a[k..k + n], &b[3..100]);
+        h = hash_f64(h, &a[0..100]);
+        copy2_f64(&mut a[k..100], &b[2..90], n);
+        h = hash_f64(h, &a[0..100]);
+        off_f64(&mut a, n);
+        h = hash_f64(h, &a[0..100]);
+    }
+    arr_f64(&mut c, &d);
+    h = hash_f64(h, &c[0..47]);
+    h = mix(h, slot_f64(&mut a, 77) as u64);
+    h = hash_f64(h, &a[0..600]);
+    big_f64(&mut a);
+    h = hash_f64(h, &a[0..600]);
+    return h;
+}
+
+fn hash_usize(h0: u64, xs: &[usize]) -> u64 {
+    let mut h = h0;
+    for i in 0..xs.len() { h = mix(h, (xs[i] as u64)); }
+    return h;
+}
+fn clear_usize(xs: &mut [usize]) {
+    for i in 0..xs.len() { xs[i] = 0; }
+}
+fn set_usize(xs: &mut [usize], v: usize, n: usize) {
+    for i in 0..n { xs[i] = v; }
+}
+fn from_usize(xs: &mut [usize], a: usize, n: usize) {
+    for i in a..n { xs[i] = 5; }
+}
+fn copy_usize(to: &mut [usize], of: &[usize]) {
+    for i in 0..to.len() { to[i] = of[i]; }
+}
+fn copy2_usize(to: &mut [usize], of: &[usize], n: usize) {
+    for i in 0..n { to[i] = of[i]; }
+}
+fn arr_usize(to: &mut [usize; 47], of: &[usize; 53]) {
+    for i in 0usize..41 { to[i] = of[i]; }
+}
+fn big_usize(to: &mut [usize; 600]) {
+    for i in 0usize..599 { to[i] = 5; }
+}
+fn off_usize(to: &mut [usize; 600], n: usize) {
+    for i in 3..n { to[i] = 0; }
+}
+fn slot_usize(to: &mut [usize; 600], k: usize) -> usize {
+    let mut tmp: [usize; 600] = [0; 600];
+    for i in 0usize..600 { tmp[599 - i] = to[i]; }
+    let mut i: usize = 0;
+    while i < 599 { to[i] = tmp[i]; i = i + 1; }
+    let mut j: usize = 2;
+    while j < k { to[j] = tmp[j]; j = j + 1; }
+    return i + j;
+}
+fn all_usize(h0: u64) -> u64 {
+    let mut h = h0;
+    let mut a: [usize; 600] = [5; 600];
+    let mut b: [usize; 600] = [5; 600];
+    let mut c: [usize; 47] = [5; 47];
+    let mut d: [usize; 53] = [5; 53];
+    for i in 0usize..600 { a[i] = i; b[i] = i; }
+    for i in 0usize..53 { d[i] = i; }
+    for n in 0usize..70 {
+        let k = n & 7;
+        clear_usize(&mut a[k..k + n]);
+        h = hash_usize(h, &a[0..100]);
+        set_usize(&mut a[k..k + 80], b[n], n);
+        h = hash_usize(h, &a[0..100]);
+        from_usize(&mut a[0..100], k, n);
+        h = hash_usize(h, &a[0..100]);
+        copy_usize(&mut a[k..k + n], &b[3..100]);
+        h = hash_usize(h, &a[0..100]);
+        copy2_usize(&mut a[k..100], &b[2..90], n);
+        h = hash_usize(h, &a[0..100]);
+        off_usize(&mut a, n);
+        h = hash_usize(h, &a[0..100]);
+    }
+    arr_usize(&mut c, &d);
+    h = hash_usize(h, &c[0..47]);
+    h = mix(h, slot_usize(&mut a, 77) as u64);
+    h = hash_usize(h, &a[0..600]);
+    big_usize(&mut a);
+    h = hash_usize(h, &a[0..600]);
+    return h;
+}
+fn main() -> i32 {
+    let mut h: u64 = 14695981039346656037;
+    h = all_u8(h);
+    io.print(f"{h}\n");
+    h = all_i8(h);
+    io.print(f"{h}\n");
+    h = all_u16(h);
+    io.print(f"{h}\n");
+    h = all_u32(h);
+    io.print(f"{h}\n");
+    h = all_i32(h);
+    io.print(f"{h}\n");
+    h = all_u64(h);
+    io.print(f"{h}\n");
+    h = all_i64(h);
+    io.print(f"{h}\n");
+    h = all_f32(h);
+    io.print(f"{h}\n");
+    h = all_f64(h);
+    io.print(f"{h}\n");
+    h = all_usize(h);
+    io.print(f"{h}\n");
+    return 0;
+}

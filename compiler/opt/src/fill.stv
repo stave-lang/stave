@@ -24,16 +24,30 @@ const V_ELEM: u8 = 2;
 const V_PART: u8 = 3;
 
 pub struct Fill {
-    head: u32,
-    body: u32,
-    leave: u32,
-    turn: u32,
-    cmp: u32,
-    slot: u32,
-    n: u64,
+    pub head: u32,
+    pub body: u32,
+    pub leave: u32,
+    pub turn: u32,
+    pub cmp: u32,
+    pub slot: u32,
+    pub n: u64,
 }
 
 impl Copy for Fill {}
+
+pub struct Frame {
+    pub head: u32,
+    pub body: u32,
+    pub way: u32,
+    pub leave: u32,
+    pub turn: u32,
+    pub cmp: u32,
+    pub end: usize,
+    pub next: u32,
+    pub more: u32,
+}
+
+impl Copy for Frame {}
 
 struct Now {
     kind: u8,
@@ -45,11 +59,11 @@ impl Copy for Now {}
 
 const OPEN: Now = Now.{ kind: V_OPEN, hi: 0, lo: 0 };
 
-fn is_value(b: &clean.Body, x: usize, v: u32) -> bool {
+pub fn is_value(b: &clean.Body, x: usize, v: u32) -> bool {
     return b.ok.as_slice()[x] == model.O_VALUE && b.oi.as_slice()[x] == v;
 }
 
-fn is_number(b: &clean.Body, m: &model.Module, x: usize, n: u64) -> bool {
+pub fn is_number(b: &clean.Body, m: &model.Module, x: usize, n: u64) -> bool {
     let (known, hi, lo) = b.int_const(m, x);
     return known && hi == 0 && lo == n;
 }
@@ -87,7 +101,7 @@ fn base_of(b: &clean.Body, cx: &phase.Cx, x: u32, turn: u32, next: u32) -> u32 {
     return if steps then base else NONE;
 }
 
-pub fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fill> {
+pub fn frame(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Frame> {
     let h = fl.head.as_slice()[l as usize];
     let way = shape.way_in(b, fl, l);
     let (stay, leave) = shape.sides(b, fl, l, h);
@@ -95,31 +109,40 @@ pub fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fi
     let x = b.t_blk.as_slice()[stay as usize];
     if x == h || b.tk.as_slice()[x as usize] != model.TM_BR || b.p_n.as_slice()[h as usize] != 1 || b.p_n.as_slice()[x as usize] != 0 { return Option.None; }
     let turn = b.pv.as_slice()[b.p_lo.as_slice()[h as usize] as usize];
-    if vtypes.classify(cx.m, b.vty(turn)).k != vtypes.K_INT || !is_number(b, cx.m, b.t_lo.as_slice()[way as usize] as usize, 0) { return Option.None; }
+    if vtypes.classify(cx.m, b.vty(turn)).k != vtypes.K_INT { return Option.None; }
     let mut c = NONE;
+    let mut more: u32 = 0;
     let lo = b.l_lo.as_slice()[h as usize] as usize;
     for j in lo..lo + b.l_n.as_slice()[h as usize] as usize {
         let i = b.il.as_slice()[j];
         if !b.i_live.as_slice()[i as usize] { continue; }
-        if c != NONE { return Option.None; }
+        if c != NONE { more = more + 1; }
         c = i;
     }
     if c == NONE || b.i_op.as_slice()[c as usize] != term.IR_T_KW_LT { return Option.None; }
     let cmp = b.i_res.as_slice()[c as usize];
     let at = b.i_lo.as_slice()[c as usize] as usize;
     if cmp == NONE || !is_value(b, b.top.as_slice()[h as usize] as usize, cmp) || !is_value(b, at, turn) { return Option.None; }
-    let (known, hi, n) = b.int_const(cx.m, at + 1);
-    if !known || hi != 0 || n == 0 || n > MOST { return Option.None; }
     let back = b.t_lo.as_slice()[fl.latches(l)[0] as usize] as usize;
     if b.ok.as_slice()[back] != model.O_VALUE { return Option.None; }
-    let base = base_of(b, cx, x, turn, b.oi.as_slice()[back]);
+    return Option.Some(Frame.{ head: h, body: x, way: way, leave: leave, turn: turn, cmp: cmp, end: at + 1, next: b.oi.as_slice()[back], more: more });
+}
+
+pub fn found(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, l: u32) -> Option<Fill> {
+    let got_r = frame(b, cx, fl, l);
+    if got_r.is_none() { return Option.None; }
+    let r = got_r.unwrap();
+    if r.more > 0 || !is_number(b, cx.m, b.t_lo.as_slice()[r.way as usize] as usize, 0) { return Option.None; }
+    let (known, hi, n) = b.int_const(cx.m, r.end);
+    if !known || hi != 0 || n == 0 || n > MOST { return Option.None; }
+    let base = base_of(b, cx, r.body, r.turn, r.next);
     if base == NONE { return Option.None; }
     let t = vtypes.pointee(cx.m, b.vty(base));
     if t == NONE || vtypes.array_len(cx.m, t) < n { return Option.None; }
-    return Option.Some(Fill.{ head: h, body: x, leave: leave, turn: turn, cmp: cmp, slot: base, n: n });
+    return Option.Some(Fill.{ head: r.head, body: r.body, leave: r.leave, turn: r.turn, cmp: r.cmp, slot: base, n: n });
 }
 
-fn seen_after(b: &clean.Body, fl: &flow.Flow, fills: &[Fill], seen: &mut [bool]) {
+pub fn seen_after(b: &clean.Body, fl: &flow.Flow, fills: &[Fill], seen: &mut [bool]) {
     let mut of = col.filled(b.rk.len(), NONE);
     for k in 0..fills.len() {
         of.as_mut_slice()[fills[k].turn as usize] = k as% u32;

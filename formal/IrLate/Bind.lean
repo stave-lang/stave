@@ -36,6 +36,8 @@ def condOf (r : Vid) (o : Total) (x y : Vid) : List Cond :=
   | .le => [⟨r, [⟨(false, x), (false, y), 0⟩], [⟨(false, y), (false, x), 1⟩]⟩]
   | .gt => [⟨r, [⟨(false, y), (false, x), 1⟩], [⟨(false, x), (false, y), 0⟩]⟩]
   | .ge => [⟨r, [⟨(false, y), (false, x), 0⟩], [⟨(false, x), (false, y), 1⟩]⟩]
+  | .eq => [⟨r, [⟨(false, x), (false, y), 0⟩, ⟨(false, y), (false, x), 0⟩], []⟩]
+  | .ne => [⟨r, [], [⟨(false, x), (false, y), 0⟩, ⟨(false, y), (false, x), 0⟩]⟩]
   | _ => []
 
 def condsOf (T : Elide.Tab) (n : Mind) (i : Inst) (r : Vid) : List Cond :=
@@ -55,7 +57,9 @@ def Knot.ways (k : Knot) : Term → List (Target × List Tie)
 
 def tied (T : Elide.Tab) (K : Kinds) (n : Mind) (c : Scene) (ts : Knot) (i : Inst) : Knot :=
   match i.res with
-  | none => ts
+  | none => match i.op, i.args with
+    | .checkBounds, [.val x, .val y] => if n.keys.contains x && n.keys.contains y then ⟨(⟨(false, x), (false, y), 1⟩ :: ts.ties).take n.room, ts.conds⟩ else ts
+    | _, _ => ts
   | some r => if n.room = 0 then {} else
     ⟨((if n.keys.contains r then (ties T (side T.B.types c.now K) i r).filter n.has else []) ++ ts.ties.filter (Tie.free r)).take n.room,
       (condsOf T n i r ++ ts.conds.filter (Cond.free r)).take n.room⟩
@@ -150,13 +154,46 @@ theorem conds_clear {T : Elide.Tab} {n : Mind} {i : Inst} {r : Vid} (h : clear i
   · rename_i e _ _; rw [e] at h; cases h
   · rfl
 
+theorem same_int {a b : Val} (h : a.same b = true) : a.toInt = b.toInt := by
+  unfold Val.same at h
+  split at h
+  · simp only [Bool.and_eq_true, beq_iff_eq] at h; simp only [Val.toInt, h.1]
+  · simp only [Bool.and_eq_true, beq_iff_eq] at h; simp only [Val.toInt, h.1]
+  · exact beq_iff_eq.mp h
+
 theorem condOf_ok {T : Types} {t u : Ty} {e : Env} {r x y : Vid} {o : Total} (k : T.key t = .bool) (nx : x ≠ r) (ny : y ≠ r) :
     ∀ c ∈ condOf r o x y, c.Says (e.insert r (o.run T t u (e.val x) (e.val y))) := by
   intro c hc
   have put : ∀ {a b : Vid} {j : Int} {v : Val}, a ≠ r → b ≠ r → (e.val a).toInt + j ≤ (e.val b).toInt → (Tie.mk (false, a) (false, b) j).Says (e.insert r v) := by
     intro a b j v ha hb h
     exact says_other (t := ⟨(false, a), (false, b), j⟩) h ha hb
+  have even : ∀ {v : Val}, (e.val x).toInt = (e.val y).toInt → ∀ t ∈ ([⟨(false, x), (false, y), 0⟩, ⟨(false, y), (false, x), 0⟩] : List Tie), t.Says (e.insert r v) := by
+    intro v h t ht
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl
+    · exact put nx ny (by omega)
+    · exact put ny nx (by omega)
   cases o <;> simp only [condOf, List.mem_cons, List.not_mem_nil, or_false] at hc
+  case eq =>
+    subst hc
+    intro v hv t0 ht
+    dsimp only at hv
+    rw [Env.get_insert, ite_eq_left rfl] at hv
+    cases hv
+    split at ht
+    · rename_i hh; exact even (same_int hh) t0 ht
+    · cases ht
+  case ne =>
+    subst hc
+    intro v hv t0 ht
+    dsimp only at hv
+    rw [Env.get_insert, ite_eq_left rfl] at hv
+    cases hv
+    split at ht
+    · cases ht
+    · rename_i hh
+      have hh : ¬ (!(e.val x).same (e.val y)) = true := hh
+      exact even (same_int (by simpa using hh)) t0 ht
   all_goals
     subst hc
     intro v hv t0 ht
@@ -323,9 +360,28 @@ theorem seen_keeps {g : FnId} {sg : Sight} {n : Mind} {F : Flows} {G : Binds} (h
     unfold tied
     cases hr : i.res with
     | none =>
+      have more : Passed W.toFixed A.tab i f.env → (tied (tabOf A sg) (kinds bs) n (sceneAt (tabOf A sg) H (kinds bs) F bs f.blk f.pos)
+          (viewAt (tabOf A sg) H (kinds bs) n F G bs f.blk f.pos).2 i).Says f.env := by
+        intro k
+        unfold tied
+        rw [hr]
+        dsimp only
+        split
+        · rename_i x y ho hargs
+          split
+          · refine ⟨fun t ht => ?_, h.2.conds⟩
+            rcases List.mem_cons.mp (List.mem_of_mem_take ht) with rfl | ht
+            · have := k _ _ ho hargs
+              show (f.env.val x).toInt + 1 ≤ (f.env.val y).toInt
+              exact this
+            · exact h.2.ties t ht
+          · exact h.2
+        · exact h.2
+      unfold tied at more
+      rw [hr] at more
       cases k with
-      | rest => exact h.2
-      | wait => exact h.2
+      | rest _ k => exact more k
+      | wait _ k => exact more k
       | put k => rw [hr] at k; cases k
     | some r =>
       dsimp only
@@ -339,7 +395,7 @@ theorem seen_keeps {g : FnId} {sg : Sight} {n : Mind} {F : Flows} {G : Binds} (h
           replace ht := (List.mem_filter.mp ht).1
           cases k with
           | rest k => rw [hr] at k; cases k
-          | wait k => rw [ties_clear k] at ht; cases ht
+          | wait k _ => rw [ties_clear k] at ht; cases ht
           | @put r' v k1 k2 =>
             rw [hr] at k1; cases k1
             rcases k2 with k | ⟨m, fill, m', ha⟩
@@ -358,7 +414,7 @@ theorem seen_keeps {g : FnId} {sg : Sight} {n : Mind} {F : Flows} {G : Binds} (h
         rcases List.mem_append.mp hc with hc | hc
         · cases k with
           | rest k => rw [hr] at k; cases k
-          | wait k => rw [conds_clear k] at hc; cases hc
+          | wait k _ => rw [conds_clear k] at hc; cases hc
           | @put r' v k1 k2 =>
             rw [hr] at k1; cases k1
             rcases k2 with k | ⟨m, fill, m', ha⟩

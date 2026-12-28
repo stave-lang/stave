@@ -22,7 +22,29 @@ import std.time;
 import std.vec;
 
 pub fn run(m: &mut model.Module, lim: &decide.Limits, off: &[bool]) {
+    early(m, lim);
     let _ = planned::<phases.Nothing>(m, lim, off, false, &phases.Nothing.{});
+}
+
+pub fn early(m: &mut model.Module, lim: &decide.Limits) {
+    for _ in 1..lim.rounds {
+        let fx = facts.build(&*m);
+        let mut d = decide.decide(&*m, &fx, lim);
+        d.leave_sites();
+        let p = expand.plan(&*m, &fx, &d);
+        early_round(m, &p, p.runs());
+    }
+}
+
+pub fn early_round(m: &mut model.Module, p: &expand.Plan, n: usize) {
+    let w = p.weights();
+    let cuts = model.cuts_by(w.as_slice(), n);
+    let cl = clean.classes(&*m);
+    let ix = wides.index(&m.wide);
+    let outs = clean.over::<(), clean.Idle>(&*m, p, &cl, &ix, cuts.as_slice(), &clean.WAKES, &clean.Idle.{});
+    let (parts, _) = clean.commit(m, outs);
+    canon.settle(m, parts);
+    m.level = model.LEVEL_OPT;
 }
 
 pub fn plan(m: &model.Module, lim: &decide.Limits) -> expand.Plan {
@@ -140,6 +162,7 @@ pub struct Done {
 }
 
 pub fn release<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Module, lim: &decide.Limits, extra: &T, sound: fn(&mut model.Module) -> bool) -> Done {
+    early(m, lim);
     let retry = lim.hard == 0 && phase.on(&*m);
     let mut off = vec.Vec::<bool>.new();
     let mut d = Done.{ v: late.Verdict.none(), sound: true, again: 0, again_ns: 0, off: vec.Vec::<bool>.new() };

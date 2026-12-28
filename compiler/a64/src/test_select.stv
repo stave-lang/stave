@@ -2,6 +2,7 @@ import analysis;
 import asm;
 import cast;
 import cg;
+import func;
 import isel;
 import simd;
 import be.layout;
@@ -50,6 +51,7 @@ fn compile_isel(m: &model.Module, f: usize, release: bool) -> (asm.FuncCode, usi
         g.forget_all();
         let bl = g.labels.as_slice()[blk];
         cg.ck(g.a.bind(bl)).unwrap();
+        if blk == 0 { func.bind_entry(&mut g); }
         let b = (g.blk_lo as usize) + blk;
         let il = m.blk_ins_lo.as_slice()[b] as usize;
         let in_n = m.blk_ins_n.as_slice()[b] as usize;
@@ -366,7 +368,7 @@ test fn rotate_idioms_and_rejections() {
     debug.assert(count_ror_w_imm(c32.code.as_slice(), 18) == 1, "rot32 xor swapped");
     debug.assert(count_ror_w_imm(c32.code.as_slice(), 2) == 1, "rot32 add.wrap");
     debug.assert(count_ror_w_imm(c32.code.as_slice(), 13) == 1, "rot32 add");
-    debug.assert(c32.code.len() == 20, "rot32 emits 1 param ldr and exactly 4 ror instructions");
+    debug.assert(c32.code.len() == 16, "rot32 emits exactly 4 ror instructions");
 
     let (c32_dbg, _, _) = compile_isel(&ld.m, 1, false);
     debug.assert(count_ror(c32_dbg.code.as_slice()) == 0, "debug mode does not fuse rotates");
@@ -377,7 +379,7 @@ test fn rotate_idioms_and_rejections() {
     debug.assert(count_ror_x_imm(c64.code.as_slice(), 61) == 1, "rot64 xor swapped");
     debug.assert(count_ror_x_imm(c64.code.as_slice(), 17) == 1, "rot64 add.wrap");
     debug.assert(count_ror_x_imm(c64.code.as_slice(), 29) == 1, "rot64 add");
-    debug.assert(c64.code.len() == 20, "rot64 emits 1 param ldr and exactly 4 ror instructions");
+    debug.assert(c64.code.len() == 16, "rot64 emits exactly 4 ror instructions");
 
     let (crej, _, mrej) = compile_isel(&ld.m, 3, true);
     debug.assert(!mrej, "rot_reject has no home misses");
@@ -446,7 +448,7 @@ test fn bitfield_ubfx_sbfx_and_acyclic_guard() {
 
     let (c1, tr1, m1) = compile_isel(&ld.m, 1, true);
     debug.assert(tr1 == 0 && !m1, "bf_acyclic has no traps or home misses");
-    debug.assert(c1.code.len() == 16, "2 param ldrs + lsl + orr lsr (does not drop shl)");
+    debug.assert(c1.code.len() == 8, "lsl + orr lsr (does not drop shl)");
     debug.assert(is_shifted_logic(c1.code.as_slice(), false, 1, 1, 16), "outer orr fuses shr 16");
 
     let (c2, tr2, m2) = compile_isel(&ld.m, 2, true);
@@ -773,7 +775,7 @@ test fn deferred_last_use_does_not_drop_dirty_value() {
     debug.assert(tr == 0 && !miss, "dirty unhomed intermediates never trigger home_miss");
     debug.assert(count_ror_w_imm(c.code.as_slice(), 7) == 1, "dirty value fuses into ror");
     debug.assert(count_ubfx(c.code.as_slice(), false, 8, 8) == 1, "dirty value fuses into ubfx");
-    debug.assert(c.code.len() == 24, "2 param ldrs + add + ror + add + ubfx");
+    debug.assert(c.code.len() == 16, "add + ror + add + ubfx");
 }
 
 test fn deferred_operand_intervening_use_stays_live() {
