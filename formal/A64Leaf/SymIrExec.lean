@@ -1370,6 +1370,86 @@ theorem mem_close_nil (m : Ir.Mem) : m.close [] = m := by
     change Ir.Mem.mk bytes (live.filter fun x => decide (x ∉ [])) thread = Ir.Mem.mk bytes live thread
     rw [List.filter_eq_self.mpr fun _ _ => decide_eq_true List.not_mem_nil]
 
+def ArithBits (n : Nat) : Prop := n = 8 ∨ n = 16 ∨ n = 32 ∨ n = 64
+
+theorem arithBits_of (bw : Ir.IntW) : ArithBits bw.bits := by
+  cases bw <;> simp [ArithBits, Ir.IntW.bits]
+
+theorem fits_word_inj {s : Bool} {n : Nat} {x y : Int} (hn : ArithBits n) (hx : (Ir.IT.mk s n).fits x = true)
+    (hy : (Ir.IT.mk s n).fits y = true) (h : BitVec.ofInt 64 x = BitVec.ofInt 64 y) : x = y := by
+  have := congrArg (fun v : BitVec 64 => (v.toNat : Int)) h
+  simp only [BitVec.toNat_ofInt, Nat.reducePow, Int.cast_ofNat_Int] at this
+  unfold Ir.IT.fits Ir.IT.lo Ir.IT.hi at hx hy
+  rcases hn with rfl | rfl | rfl | rfl <;> cases s <;>
+    simp only [Bool.false_eq_true, ite_false, ite_true, Bool.and_eq_true, decide_eq_true_eq, Nat.reduceSub,
+      Int.reducePow] at hx hy <;> omega
+
+theorem switchOuts_sound {ρ : SymEnv} {mk : Ir.Target → SymCond → Except Refusal IrSymOutcome} {e : SymExpr}
+    {d : Ir.Target} {z : Int} :
+    ∀ (cs : List (Int × Ir.Target)) (p : SymCond) (outs : List IrSymOutcome), evalSymCond ρ p = true →
+      (∀ q ∈ cs, (evalSymExpr ρ e = BitVec.ofInt 64 q.1) ↔ q.1 = z) →
+      switchOuts mk e d p cs = .ok outs →
+      ∃ io ∈ outs, ∃ jc, mk (((cs.find? (·.1 == z)).map (·.2)).getD d) jc = .ok io ∧ evalSymCond ρ jc = true
+  | [], p, outs, hp, _, h => by
+    unfold switchOuts at h
+    cases hm : mk d p with
+    | error e => rw [hm] at h; cases h
+    | ok o =>
+      rw [hm] at h; simp only [Except.map, Except.ok.injEq] at h; subst h
+      exact ⟨o, List.mem_singleton_self _, p, hm, hp⟩
+  | (c, t) :: r, p, outs, hp, hinj, h => by
+    have hc := hinj (c, t) List.mem_cons_self
+    unfold switchOuts at h
+    cases hm : mk t (normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 c))))) with
+    | error _ => rw [hm] at h; simp [bind, Except.bind] at h
+    | ok o =>
+      rw [hm] at h
+      cases hr : switchOuts mk e d (normCond (simpAnd p (.cmp .ne .x e (.const (BitVec.ofInt 64 c))))) r with
+      | error _ => rw [hr] at h; simp [bind, Except.bind] at h
+      | ok os =>
+        rw [hr] at h; simp only [bind, Except.bind, Except.ok.injEq] at h; subst h
+        by_cases hz : c = z
+        · refine ⟨o, List.mem_cons_self, normCond (simpAnd p (.cmp .eq .x e (.const (BitVec.ofInt 64 c)))), ?_, ?_⟩
+          · rw [List.find?_cons_of_pos (by simpa using hz)]; exact hm
+          · rw [eval_normCond, eval_simpAnd, hp]
+            simp [evalSymCond, evalSymCmp, evalSymExpr, hc.mpr hz]
+        · have hne : ¬ evalSymExpr ρ e = BitVec.ofInt 64 c := fun h => hz (hc.mp h)
+          obtain ⟨io, hio, jc, hmk, hjc⟩ := switchOuts_sound r
+            (normCond (simpAnd p (.cmp .ne .x e (.const (BitVec.ofInt 64 c))))) os
+            (by rw [eval_normCond, eval_simpAnd, hp]; simp [evalSymCond, evalSymCmp, evalSymExpr, hne])
+            (fun q hq => hinj q (List.mem_cons_of_mem _ hq)) hr
+          refine ⟨io, List.mem_cons_of_mem _ hio, jc, ?_, hjc⟩
+          rw [List.find?_cons_of_neg (by simpa using hz)]; exact hmk
+
+theorem switchFits_sound {T : Ir.Types} {ρ : SymEnv} {arg : IrSymArg} {v : Ir.Val} {cs : List (Int × Ir.Target)}
+    (hrel : IrArgRel T ρ arg v) (h : switchFits T arg cs = true) :
+    ∀ q ∈ cs, (evalSymExpr ρ arg.expr = BitVec.ofInt 64 q.1) ↔ q.1 = v.toInt := by
+  intro q hq
+  cases hrel with
+  | lit _ _ => cases h
+  | typed hv =>
+    rename_i ty e
+    unfold switchFits at h
+    unfold ValRep at hv
+    change (evalSymExpr ρ e = BitVec.ofInt 64 q.1) ↔ q.1 = v.toInt
+    cases hk : T.key ty <;> simp only [hk, Bool.false_eq_true] at h hv <;> cases v <;> first | exact hv.elim | skip
+    · rename_i s bw z
+      have hq' := List.all_eq_true.mp h q hq
+      obtain ⟨hz, he⟩ := hv
+      have hn : ArithBits bw.bits := arithBits_of bw
+      rw [he]
+      exact ⟨fun h => (fits_word_inj hn hz hq' h).symm, fun h => by rw [h]; rfl⟩
+    · rename_i z
+      have hq' := List.all_eq_true.mp h q hq
+      obtain ⟨h0, h1, he⟩ := hv
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hq'
+      rw [he]
+      refine ⟨fun h => ?_, fun h => by rw [h]; rfl⟩
+      have := congrArg (fun x : BitVec 64 => (x.toNat : Int)) h
+      simp only [BitVec.toNat_ofInt, Nat.reducePow, Int.cast_ofNat_Int, Int.reducePow] at this hq' h1
+      simp only [Ir.Val.toInt]
+      omega
+
 theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
     {b : Ir.Block} {pos : Nat} {irEnv : Ir.Env} {m : Ir.Mem}
@@ -1561,8 +1641,50 @@ theorem runIrInsts_sound_term {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk 
     rw [ht] at hrun; simp only [Except.ok.injEq] at hrun; subst hrun
     have heq := irEndsInitN_step_fin hEnds (fun ch => by rw [hst ch, ht]; rfl)
     exact ⟨_, List.mem_singleton_self _, .wrong .unreachable heq⟩
-  | switch _ _ _ =>
-    rw [ht] at hrun; cases hrun
+  | switch cond cs d =>
+    rw [ht] at hrun; dsimp only at hrun
+    cases hc : irOpndSym M symEnv cond with
+    | none => rw [hc] at hrun; cases hrun
+    | some carg =>
+      rw [hc] at hrun; dsimp only at hrun
+      split at hrun
+      rotate_left
+      · cases hrun
+      rename_i hfit
+      obtain ⟨io, hio, jc, hmj, hjc⟩ := switchOuts_sound cs path outs hpath
+        (switchFits_sound (irOpndSym_sound_find (F := W.toFixed) henv hc) hfit) hrun
+      refine ⟨io, hio, ?_⟩
+      generalize hbr : ((cs.find? (·.1 == (Ir.opnd W.toFixed M.tab irEnv cond).toInt)).map (·.2)).getD d = tgt at hmj
+      unfold jumpOut at hmj
+      cases htb : blocks[tgt.blk]? with
+      | none => rw [htb] at hmj; cases hmj
+      | some tb =>
+        rw [htb] at hmj; dsimp only at hmj
+        by_cases hl : (tb.params.length != tgt.args.length) = true
+        · rw [ite_eq_left hl] at hmj; cases hmj
+        · rw [ite_eq_right hl] at hmj
+          have hlen : tb.params.length = tgt.args.length := by
+            cases h : (tb.params.length == tgt.args.length)
+            · simp [bne, h] at hl
+            · exact eq_of_beq h
+          cases hgo : goJumpArgs M blk (.switch cond cs d) symEnv (tb.params.zip tgt.args) with
+          | error _ => rw [hgo] at hmj; cases hmj
+          | ok xs =>
+            rw [hgo] at hmj; simp only [Except.map, Except.ok.injEq] at hmj; subst hmj
+            have htbM : M.block? f tgt.blk = some tb := by rw [← hblocks_eq]; exact htb
+            have hnd := (hbo tgt.blk tb htb).1
+            have ⟨_, hargs⟩ := goJumpArgs_sound_find (F := W.toFixed) henv hlen hnd hgo
+            have ⟨n', hn_eq, hnext⟩ := irEndsInitN_step_jump
+              (s1 := ⟨[⟨f, tgt.blk, 0, Ir.bind tb.params (tgt.args.map (Ir.opnd W.toFixed M.tab irEnv)) irEnv, [], .none⟩], m⟩)
+              hEnds (fun ch => by
+                rw [hst ch, ht]
+                dsimp only [Ir.stepTerm]
+                rw [hbr]
+                dsimp only [Ir.jump]; rw [htbM])
+            exact .jump ρ tgt.blk xs (Ir.bind tb.params (tgt.args.map (Ir.opnd W.toFixed M.tab irEnv)) irEnv) m
+              rfl rfl (fun _ _ => rfl) hjc rfl hargs ⟨n', hn_eq, hnext⟩
+              hstep (fun w hw => (hwOk.2 w hw).1) hcd hrd
+              (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])
 
 theorem total_narrow_bit_sound {T : Ir.Types} {ρ : SymEnv} {ty : Ir.Ty}
     {s : Bool} {bw : Ir.IntW} {a b : Ir.Val} {ea eb : SymExpr}

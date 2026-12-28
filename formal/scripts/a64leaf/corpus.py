@@ -293,6 +293,7 @@ def main():
                     f.write("\t".join(str(v) for v in (r["id"], r["sym"], int(r["cand"]), int(r["call"]), r["status"],
                                                        r["tag"], r["detail"], r["extra"], ";".join(r["blockers"]),
                                                        f"{r['seconds']:.2f}")) + "\n")
+        failed = bool(stopped) or not records or any(r["status"] == "crash" for r in records)
         if args.require:
             bad = missing_required(records, required(args.require))
             for line in bad:
@@ -302,9 +303,10 @@ def main():
                 print(f"the checker must accept every function named in {args.require}: look at the new code first. "
                       f"If it is right, teach formal/A64Leaf/Check.lean the new form, or take the name out of the list "
                       f"and say so in the pull request")
-            sys.exit(1 if bad or stopped else 0)
+            sys.exit(1 if bad or failed else 0)
         lines = [f"stopped early: {stopped}"] if stopped else []
         print("\n".join(report(records, lines)))
+        sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

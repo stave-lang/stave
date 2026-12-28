@@ -41,6 +41,10 @@ import X64
 import X64Leaf
 import X64Leaf.Source
 import X64Leaf.Pick
+import Leaf.CloseOutside
+import Leaf.CloseDuoTotal
+import Leaf.CallLeaf
+import Leaf.CallA64
 import A64Run
 import A64Stave
 import A64Stave.Test.All
@@ -55,7 +59,7 @@ def allowed : List Name := [``propext, ``Quot.sound, ``Classical.choice]
 
 def libraries : List Name :=
   [`StaveCore, `Checked, `Oracle, `Model, `Calls, `Linear, `Invariants, `Buffers, `Boundary, `Threads, `Joined,
-   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf,
+   `Core, `A64, `A64Leaf, `Arm64, `Arm64Test, `A64Run, `A64Stave, `A64Safe, `X64, `X64Leaf, `Leaf,
    `Ir, `IrText, `IrRun, `IrKit, `IrWf, `IrElide, `IrCalls, `IrArms, `IrBase, `IrMem, `IrScalar, `IrLoops, `IrLate, `IrCode, `IrGate, `SrcOps, `StaveOwn,
    `Extracted, `Specs, `Proofs]
 
@@ -175,6 +179,15 @@ def requiredTheorems : List Name :=
    `X64Leaf.Ends.Spin.returning_code_refused,
    `X64Leaf.Ends.Overflow.traps,
    `X64Leaf.Ends.Overflow.other_kind_refused,
+   `X64Leaf.both_ok,
+   `X64Leaf.Range.clash_ok,
+   `Leaf.close_heard,
+   `Leaf.root,
+   `Leaf.Duo.duo_total,
+   `Leaf.Duo.duo_heard,
+   `Leaf.X.leaf_meets,
+   `Leaf.X.turn_call,
+   `Leaf.A.turn_call,
    `A64Run.valX_sound,
    `A64Run.signI_ok,
    `A64Run.vecI_ok,

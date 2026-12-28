@@ -1,4 +1,5 @@
 import A64Leaf.SymIrExec
+import Leaf.ArithStep
 
 set_option autoImplicit false
 
@@ -1740,6 +1741,91 @@ private theorem runIrInsts_sound_select {W : Ir.World} {M : Ir.Module} {f : Ir.F
                         rw [hty] at hrel' hle'
                         exact hih_same hrun hrel' hle' hpath hpathLe (by subst hn1; simpa [Ir.Frame.after] using hnext)
 
+private theorem runIrInsts_sound_arith {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
+    {b : Ir.Block} {endOut : Ir.End → Prop}
+    {inst : Ir.Inst} {rest : List Ir.Inst} {pos : Nat} {irEnv : Ir.Env} {m : Ir.Mem}
+    {symEnv : List (Ir.Vid × Ir.Ty × SymExpr)} {ρ : SymEnv} {memId : Nat} {n : RunLen} {o : Leaf.Out}
+    (hbM : M.block? f blk = some b)
+    (hdrop : b.insts.toList.drop pos = inst :: rest)
+    (hns : inst.op ≠ .slot)
+    (hty_sc : match inst.ty with | some t => isScalarTy M.tab.types t = true | none => True)
+    (htys_opq : ∀ u ∈ inst.tys, match u with | some t => (M.tab.types.key t).opaque = false | none => True)
+    (hk : arithStep M.tab.selfThread M.tab.types inst.op inst.ty inst.tys
+      (match inst.args[0]? with | some o => irOpndSym M symEnv o | none => none)
+      (match inst.args[1]? with | some o => irOpndSym M symEnv o | none => none) = some o)
+    (henv : IrEnvFindRel M.tab.types ρ irEnv symEnv)
+    (henvLe : IrEnvMemLe memId symEnv)
+    (hEnds : IrEndsInitN W M n ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ endOut) :
+    Leaf.OutLe memId o ∧
+    ((∃ k, Leaf.firstTrap ρ o.traps = some k ∧ endOut (.trap k inst.site m)) ∨
+     (Leaf.firstTrap ρ o.traps = none ∧ ∃ irEnv',
+        IrEnvFindRel M.tab.types ρ irEnv'
+          (match inst.res, inst.ty with | some v, some ty => (v, ty, simpConst o.val) :: symEnv | _, _ => symEnv) ∧
+        IrEnvMemLe memId
+          (match inst.res, inst.ty with | some v, some ty => (v, ty, simpConst o.val) :: symEnv | _, _ => symEnv) ∧
+        IrEndsInitN W M n.pred ⟨[⟨f, blk, pos + 1, irEnv', [], .none⟩], m⟩ endOut)) := by
+  have hget : ∀ (i : Nat) (x : IrSymArg),
+      (match inst.args[i]? with | some o => irOpndSym M symEnv o | none => none) = some x →
+      IrArgRel M.tab.types ρ x ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD i (.int 0)) ∧ exprMemLe memId x.expr := by
+    intro i x hx
+    cases h0 : inst.args[i]? with
+    | none => rw [h0] at hx; cases hx
+    | some o0 =>
+      rw [h0] at hx
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map, h0]
+      exact ⟨irOpndSym_sound_find (F := W.toFixed) henv hx, irOpndSym_memLe henvLe hx⟩
+  have hval : ∀ (t : Ir.Ty) (v : Ir.Val), inst.ty = some t → Leaf.firstTrap ρ o.traps = none → Leaf.OutLe memId o →
+      ValRep M.tab.types t v (evalSymExpr ρ o.val) →
+      (∀ ch : Ir.Choice, Ir.step W.toFixed M ch ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ =
+        Ir.stepAct M ch ⟨f, blk, pos, irEnv, [], .none⟩ [] m inst (.val (some v) m)) →
+      (Leaf.firstTrap ρ o.traps = none ∧ ∃ irEnv',
+        IrEnvFindRel M.tab.types ρ irEnv'
+          (match inst.res, inst.ty with | some v, some ty => (v, ty, simpConst o.val) :: symEnv | _, _ => symEnv) ∧
+        IrEnvMemLe memId
+          (match inst.res, inst.ty with | some v, some ty => (v, ty, simpConst o.val) :: symEnv | _, _ => symEnv) ∧
+        IrEndsInitN W M n.pred ⟨[⟨f, blk, pos + 1, irEnv', [], .none⟩], m⟩ endOut) := by
+    intro t v hty hnone hle hvr hact
+    have ⟨hrel', hle'⟩ := bind_ir_res_step hty henv henvLe hvr hle.val
+    obtain ⟨n1, hn1, hnext⟩ := irEndsInitN_step_next hEnds (fun ch => by rw [hact ch]; rfl)
+    exact ⟨hnone, _, hrel', hle', by subst hn1; simpa [Ir.Frame.after] using hnext⟩
+  rcases Leaf.ArithStep.arithStep_op hk with ⟨aop, hop, hargs⟩ | ⟨top, hop, hargs⟩
+  · obtain ⟨t, s, bw, hty, hkey, _, _, hgood, hle⟩ := Leaf.ArithStep.arithArgs_sound hargs (hget 0) (hget 1)
+    refine ⟨hle, ?_⟩
+    rw [hty] at hty_sc
+    have hp_ir := param_false_of_irTy_list (T := M.tab.types) (Or.inr (Or.inl ⟨aop, rfl⟩)) (key_opaque_false_of_scalar hty_sc) htys_opq
+    have hact : ∀ ch : Ir.Choice, Ir.step W.toFixed M ch ⟨[⟨f, blk, pos, irEnv, [], .none⟩], m⟩ =
+        Ir.stepAct M ch ⟨f, blk, pos, irEnv, [], .none⟩ [] m inst
+          (match aop.run (Ir.IT.mk s bw.bits) ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 0 (.int 0)).toInt
+              ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 1 (.int 0)).toInt with
+            | .ok z => .val (some (.int z)) m
+            | .trap k => .trap k) := by
+      intro ch
+      rw [step_inst_eq hbM hdrop hns, hop, hty]
+      dsimp only [Ir.act]
+      rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+      simp only [Option.getD_some, hkey, Ir.Key.it]
+      cases aop.run (Ir.IT.mk s bw.bits) ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 0 (.int 0)).toInt
+        ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 1 (.int 0)).toInt <;> rfl
+    cases hres : aop.run (Ir.IT.mk s bw.bits) ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 0 (.int 0)).toInt
+        ((inst.args.map (Ir.opnd W.toFixed M.tab irEnv)).getD 1 (.int 0)).toInt with
+    | trap k =>
+      rw [hres] at hgood
+      exact Or.inl ⟨k, hgood, irEndsInitN_step_fin hEnds (fun ch => by rw [hact ch, hres]; rfl)⟩
+    | ok z =>
+      rw [hres] at hgood
+      obtain ⟨hnone, hv, hfit⟩ := hgood
+      refine Or.inr (hval t (.int z) hty hnone hle ?_ (fun ch => by rw [hact ch, hres]))
+      unfold ValRep; rw [hkey]; exact ⟨hfit, hv⟩
+  · obtain ⟨t, hty, hnone, hle, hvr⟩ := Leaf.ArithStep.totalArgs_sound hargs (hget 0) (hget 1)
+    refine ⟨hle, Or.inr (hval t _ hty hnone hle hvr ?_)⟩
+    intro ch
+    rw [hty] at hty_sc
+    have hp_ir := param_false_of_irTy_list (T := M.tab.types) (Or.inl ⟨top, rfl⟩) (key_opaque_false_of_scalar hty_sc) htys_opq
+    rw [step_inst_eq hbM hdrop hns, hop, hty]
+    dsimp only [Ir.act]
+    rw [ite_eq_right (by intro hp; simp only [Option.getD_some] at hp; exact absurd (hp_ir.symm.trans hp) Bool.false_ne_true)]
+    rfl
+
 theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid}
     {blocks : Array Ir.Block} {L : Layout} {c : Code} {aTpl : A64.State}
     {b : Ir.Block} {nonNegVars : List Nat} {endOut : Ir.End → Prop}
@@ -1806,7 +1892,26 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
         ∃ io ∈ okOuts, IrSymRunRes W M f L c aTpl ρ memId n endOut io := by
       intro irEnv' symEnv' path' okOuts hru hrel hle hp hpl hne
       exact let ⟨io, hio, hres⟩ := ih (pos + 1) irEnv' m symEnv' ρ path' writes reads memId n.pred okOuts hdrop' hru hrel hle hnnOk hp hpl hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hne; ⟨io, hio, IrSymRunRes.mono_mem (Nat.le_refl _) n.pred_le rfl rfl (fun _ _ => rfl) hres⟩
+    have hrun0 := hrun
     unfold runIrInsts at hrun
+    dsimp only at hrun
+    generalize hk : arithStep _ _ _ _ _ _ _ = st at hrun
+    cases st with
+    | some o =>
+      dsimp only at hrun
+      obtain ⟨hoLe, hcase⟩ := runIrInsts_sound_arith hbM hdrop hns hty_sc htys_opq hk henv henvLe hEnds
+      cases hrest : runIrInsts M f blk blocks nonNegVars rest (pos + 1) _ (trapRest path o.traps) writes reads memId with
+      | error e => rw [hrest] at hrun; simp [bind, Except.bind] at hrun
+      | ok okOuts =>
+        rw [hrest] at hrun; simp only [bind, Except.bind, Except.ok.injEq] at hrun; subst hrun
+        rcases hcase with ⟨k, hft, hend⟩ | ⟨hft, irEnv', hrel', hle', hnext⟩
+        · obtain ⟨d, hd, hmem⟩ := Leaf.ArithStep.trapOuts_some (writes := writes) (reads := reads) (site := inst.site) o.traps path hpath hft
+          exact ⟨_, List.mem_append_left _ hmem, .trap ρ k inst.site m rfl rfl (fun _ _ => rfl)
+            hd rfl hend hstep (fun w hw => (hwOk.2 w hw).1) hcd hrd (by rw [hwOk.symWriteIr_eq]) hmOk hdisj hcmt (by rwa [hwOk.1])⟩
+        · have ⟨hp', hpl'⟩ := Leaf.ArithStep.trapRest_none o.traps path hpath hpathLe hft hoLe.traps
+          obtain ⟨io, hio, hres⟩ := hih_sub hrest hrel' hle' hp' hpl' hnext
+          exact ⟨io, List.mem_append_right _ hio, hres⟩
+    | none =>
     dsimp only at hrun
     cases hop : inst.op with
     | total top =>
@@ -2590,7 +2695,7 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
                         rcases h3264 with rfl | rfl | rfl <;> cases s <;> exact List.mem_cons_self
       | _ => simp only [hop] at hrun; cases hrun
     | select =>
-      exact runIrInsts_sound_select hbM hdrop hns htys_opq hop hrun henv henvLe hpath hpathLe hEnds hih_same
+      exact runIrInsts_sound_select hbM hdrop hns htys_opq hop hrun0 henv henvLe hpath hpathLe hEnds hih_same
     | cast cop =>
       rw [hop] at hrun; dsimp only at hrun
       have hc_opt : cop = .exact ∨ cop = .wrap := by
@@ -2701,29 +2806,29 @@ theorem runIrInsts_sound {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.
                 rw [hty] at hrun hty_sc; dsimp only [Option.map] at hrun
                 exact hdo ty hty hty_sc hsc_b hrun)
     | checkBounds =>
-      exact runIrInsts_sound_checkBounds hbM hdrop hdrop' hns hop hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_checkBounds hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | panic k =>
-      exact runIrInsts_sound_panic hbM hdrop hns hop hrun hpath hwOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
+      exact runIrInsts_sound_panic hbM hdrop hns hop hrun0 hpath hwOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
     | load =>
-      exact runIrInsts_sound_load hbM hdrop hdrop' hns hop hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_load hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | store =>
-      exact runIrInsts_sound_store hLOk hbM hdrop hdrop' hns hop hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_store hLOk hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | addrField i =>
-      exact runIrInsts_sound_addrOff (v := 0) (i := i) hbM hdrop hdrop' hns (Or.inl hop) hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_addrOff (v := 0) (i := i) hbM hdrop hdrop' hns (Or.inl hop) hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | addrEnumField v i =>
-      exact runIrInsts_sound_addrOff (v := v) (i := i) hbM hdrop hdrop' hns (Or.inr hop) hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_addrOff (v := v) (i := i) hbM hdrop hdrop' hns (Or.inr hop) hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | addrElem =>
-      exact runIrInsts_sound_addrElem hbM hdrop hdrop' hns hop hrun henv henvLe hnnOk hpath hpathLe
+      exact runIrInsts_sound_addrElem hbM hdrop hdrop' hns hop hrun0 henv henvLe hnnOk hpath hpathLe
         hwOk hrOk hstep hcd hrd hmOk hdisj hcmt hagree hEnds hnotWrong
         (fun p ie mm se rr pp ws rs mi os => ih p ie mm se rr pp ws rs mi n.pred os)
     | _ => rw [hop] at hrun; cases hrun

@@ -30,6 +30,42 @@ theorem eachOk_ok {α : Type} {f : α → Except Refusal Unit} {xs : List α} (h
       · exact hy
       · exact ih h x hx
 
+def checkRun (M : Ir.Module) (f : Ir.FnId) (fr : Frame) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat))
+    (blk : Ir.Bid) (irOuts : List IrSymOutcome) (ao : Outcome) : Except Refusal Unit :=
+  if ao.state.steps = 0 then .error (.block blk "steps" "no instruction")
+  else eachOk (checkMatchPair M f fr cuts ci blk ao) irOuts
+
+def later (cuts : List CutSpec) (cs : CutSpec) : List CutSpec :=
+  cuts.filter (fun c => c.pc == cs.pc && decide (cs.blk < c.blk))
+
+def stay (st : BlockStart) (cs : CutSpec) : Outcome := { cond := st.ss.path, state := st.ss, end_ := .atCut cs }
+
+def orElse (x : Except Refusal Unit) (p : Bool) (y : Except Refusal Unit) : Except Refusal Unit :=
+  match x with
+  | .ok () => .ok ()
+  | .error e =>
+    if p then
+      match y with
+      | .ok () => .ok ()
+      | .error _ => .error e
+    else .error e
+
+theorem orElse_ok {x y : Except Refusal Unit} {p : Bool} (h : orElse x p y = .ok ()) : x = .ok () ∨ y = .ok () := by
+  unfold orElse at h
+  split at h
+  · exact .inl rfl
+  · split at h
+    · split at h
+      · exact .inr rfl
+      · cases h
+    · cases h
+
+def checkCode (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv) (fr : Frame)
+    (cuts : List CutSpec) (cs : CutSpec) (st : BlockStart) (irOuts : List IrSymOutcome) : Except Refusal Unit :=
+  match runX64Paths c tenv fr cuts cs.blk cfg.maxBlockSteps st.ss true with
+  | .error e => .error e
+  | .ok outs => eachOk (checkRun M f fr cuts st.ci cs.blk irOuts) outs
+
 def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (tenv : TrapEnv)
     (fr : Frame) (cuts : List CutSpec) (blocks : Array Ir.Block) (cs : CutSpec) : Except Refusal Unit :=
   match blocks[cs.blk]? with
@@ -41,9 +77,8 @@ def checkBlock (cfg : CheckConfig) (M : Ir.Module) (f : Ir.FnId) (c : Code) (ten
       match runIrInsts M f cs.blk blocks st.nn b.insts.toList 0 st.env .tt [] [] 0 with
       | .error e => .error (.ir e)
       | .ok irOuts =>
-        match runX64Paths c tenv fr cuts cs.blk cfg.maxBlockSteps st.ss true with
-        | .error e => .error e
-        | .ok outs => eachOk (fun ao => eachOk (checkMatchPair M f fr st.ci cs.blk ao) irOuts) outs
+        orElse (checkCode cfg M f c tenv fr cuts cs st irOuts) (!(later cuts cs).isEmpty)
+          (eachOk (checkMatchPair M f fr (later cuts cs) st.ci cs.blk (stay st cs)) irOuts)
 
 def checkClosedX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
     (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit :=
@@ -116,6 +151,26 @@ def checkLeafX64 (cfg : CheckConfig) (M : Ir.Module) (c : Code)
     match closeFn M f with
     | .error e => .error e
     | .ok M' => checkClosedX64 cfg M' c hint tenv f
+
+def Refusal.inBlock : Refusal → Bool
+  | .block .. | .code .. => true
+  | _ => false
+
+def checkBoth (cfg : CheckConfig) (M : Ir.Module) (c : Code)
+    (hint : A64Leaf.FnHint) (tenv : TrapEnv) (f : Ir.FnId) : Except Refusal Unit :=
+  match checkLeafX64 cfg M c hint tenv f with
+  | .ok () => .ok ()
+  | .error e => orElse (.error e) e.inBlock (checkLeafX64 cfg M c { hint with facts := true } tenv f)
+
+theorem both_ok {cfg : CheckConfig} {M : Ir.Module} {c : Code} {hint : A64Leaf.FnHint} {tenv : TrapEnv} {f : Ir.FnId}
+    (h : checkBoth cfg M c hint tenv f = .ok ()) :
+    ∃ hint' : A64Leaf.FnHint, frameOfHint hint' = frameOfHint hint ∧ checkLeafX64 cfg M c hint' tenv f = .ok () := by
+  unfold checkBoth at h
+  split at h
+  · rename_i hk; exact ⟨hint, rfl, hk⟩
+  · rcases orElse_ok h with h | h
+    · cases h
+    · exact ⟨{ hint with facts := true }, rfl, h⟩
 
 theorem accepted_parts {cfg : CheckConfig} {M : Ir.Module} {f : Ir.FnId} {c : Code} {hint : A64Leaf.FnHint}
     {tenv : TrapEnv} (h : checkLeafX64 cfg M c hint tenv f = .ok ()) :

@@ -191,9 +191,8 @@ private def tyName (M : Ir.Module) (t : Ir.Ty) : String :=
   oneLine (toString (repr (M.tab.types.key t)))
 
 private def isEvaluated : Ir.Op → Bool
-  | .arith .add | .arith .sub | .arith .div | .arith .neg => true
-  | .arith _ => false
-  | .total .addSat | .total .subSat | .total .mulSat | .total .rotl | .total .ctz => false
+  | .arith _ | .total .addSat | .total .subSat | .total .mulSat | .total .ctz => true
+  | .total .rotl => false
   | .cast .sat => false
   | op => A64Leaf.isLeafOp op
 
@@ -203,10 +202,7 @@ private def isWide (M : Ir.Module) (t : Ir.Ty) : Bool :=
   | _ => false
 
 private def needsWide : Ir.Op → Bool
-  | .arith _ => true
-  | .total .addWrap | .total .subWrap | .total .mulWrap | .total .not
-  | .total .shlWrap | .total .shrWrap | .total .rotr | .total .clz
-  | .total .reverseBits | .total .bswap => true
+  | .total .not | .total .rotr | .total .reverseBits | .total .bswap => true
   | _ => false
 
 private def usesOtherBlock (b : Ir.Block) : Bool :=
@@ -234,9 +230,6 @@ private def irBlockers (M : Ir.Module) (f : Ir.FnId) : List String := Id.run do
     for b in bs do
       if !(Ir.slotLays M.tab.types b).isEmpty then out := "ir:slot" :: out
       if usesOtherBlock b then out := "ir:value_of_other_block" :: out
-      match b.term with
-      | .switch _ _ _ => out := "ir:switch" :: out
-      | _ => pure ()
       for i in b.insts do
         match i.op with
         | .call _ | .callInd | .cpuInit | .callOnStack => pure ()
@@ -285,9 +278,7 @@ private def codeBlockers (c : A64Leaf.Code) (hint : A64Leaf.FnHint)
     match c.decodeAt pc with
     | some (_, ins) =>
       match ins with
-      | .brk _ | .udf _ => pure ()
-      | .bitOp .rbit _ _ _ => out := "a64:rbit" :: out
-      | .bitOp .clz _ _ _ => out := "a64:clz" :: out
+      | .brk _ | .udf _ | .bitOp .rbit _ _ _ | .bitOp .clz _ _ _ => pure ()
       | .bl imm =>
         if handler? != some (pc + (imm.signExtend 64 <<< 2)) then
           out := "a64:bl_not_trap" :: out

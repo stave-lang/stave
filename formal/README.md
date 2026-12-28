@@ -65,6 +65,7 @@ code owes:
 | `Extracted`, `Specs`, `Proofs` | 22 extracted `std` and `compiler/ir` functions under `Ir.Code.staveStdIr` (`ircode --module staveStdIr`), their specifications, and 45 Lean 4 specification and `Gives` theorems checked by `scripts/extracted/check.sh` |
 | `A64Leaf` | translation-validation checker and soundness proofs for AArch64 leaf functions against `Ir` and `A64`; exe `a64leaf` |
 | `X64Leaf` | the same for x86-64 leaf functions against `Ir` and `X64`; exe `x64leaf` |
+| `Leaf` | what both share: the IR step for arithmetic that traps, and the contract of a function that is called, with a closing theorem for functions that call each other |
 | `X64` | pure Lean decoder, state and one-step semantics for the integer, stack, branch and small `xmm` move subset of x86-64 that the compiler emits in leaf functions; unknown encodings and undefined flags are not executable. Compared with a CPU by exe `x64test` |
 | `A64Run` | lifts the words of an AArch64 function to a Lean model of its result, with a checker and the theorem that the old bytes return what the model says; exes `a64lift` and `a64fpmem` |
 | `A64Stave` | prints the model as Stave, checks the IR of that text against the model, and joins both proofs: old bytes and IR give the same result; exes `a64print`, `a64join`, `a64refine`, `a64check`, `a64mutate` |
@@ -946,6 +947,14 @@ hints: the theorems hold for every hint.
 `checkLeafX64` first adds to each block the values that live into it as parameters (`closeFn`). The theorems speak about the
 function as it was; that the step changes no run is proved in `Close.lean`.
 
+A block may carry conditions on its parameters (`CutSpec.facts`), such as `4096 <= x` after a branch on it. With them the checker sees that an
+overflow check which the compiler left out can not fail. `A64Leaf/Facts.lean` guesses the conditions, and nothing is trusted in the guess: each jump to
+the block has to imply them, and `X64Leaf/Range.lean` has the proved interval reasoning for it. `x64leaf` runs `checkBoth`: first without conditions, then
+with them. By `both_ok` an accepted function is one that `checkLeafX64` accepts for the same code and the same frame.
+
+A jump may lead through empty blocks to a return or to a `panic` block, and several blocks may start at one address. A block without machine code of its own
+is accepted when the block it falls into has a larger number.
+
 ### What is proved
 
 The theorems of the first five rows share these premises: `checkLeafX64` accepted, the layout has the frame of the hint, and `EntryRelX64`
@@ -985,8 +994,9 @@ beside a changed byte that is refused. No example in the kernel goes through the
 
 - Only what the checker accepts: leaf functions for `x86_64-linux` with at most six integer, `bool`, `char` or thin pointer parameters.
   Calls, floats, vector arithmetic, slices, structs and enums as parameters or results, arguments on the stack, stack slots of the IR, frames
-  over 4080 bytes, atomics and threads are refused. So are IR operations that are common in Stave: multiplication, remainder and shifts with a check,
-  saturating arithmetic and casts, `rotl`, `ctz` and `popcount`. Weak memory is not modelled.
+  over 4080 bytes, atomics and threads are refused. So are IR operations that are common in Stave: `i32 / i32`, division by a constant that is
+  no power of two or is negative, saturating arithmetic on `i64`, saturating casts, `mulWide`, narrow `not`, `rotl`, `clz`, `ctz`, `popcount`,
+  and `switch` on `bool`. Weak memory is not modelled.
 - The checker refuses much correct code. In a release build of the compiler for `x86_64-linux`, counted when this section was written, it
   accepted 2141 of 17202 functions; 5841 of the 17202 have no call. 1511 of the 2141 are instances of six tiny helpers of `std`, such as
   `mem.type_align` and `Vec.len`. 1684 have one block, 17 have a trap, none has a loop. Only 74 of the 2141 can still be reached in that program,
@@ -1039,7 +1049,27 @@ beside a changed byte that is refused. No example in the kernel goes through the
   the accepted functions of a program that `corpus.py --out DIR` built.
 - `scripts/x64leaf/corpus.py`: as `scripts/a64leaf/corpus.py`, for `x86_64-linux`. `accepted.txt` names functions of the leaf suite of
   `A64Leaf` that must stay accepted (`corpus.py --require`, job `formal`).
+- `scripts/arith/`: `arith_suite.stv`, small functions for every width and operation of integer arithmetic, and `planted.py`, which changes the machine
+  code of the accepted ones and prints how many changes it leaves out because they keep the meaning. In no CI job.
 - `X64TestMain.lean`, `scripts/x64/`: the comparison of `X64` with a CPU and with `objdump`.
+
+## `Leaf`
+
+`Leaf/Arith*.lean` is the IR step for arithmetic that traps, narrow integers, saturating operations and counts of zero bits. `a64leaf` and `x64leaf` both use it.
+
+The other files are about calls. No checker accepts a function with a call yet; they say what such a checker has to prove.
+
+- `Leaf/Close.lean`: the contract `Contract`, the statement `Meets` for one function, and `close`: when each function of a set keeps its contract under the
+  assumption that its callees keep theirs with less free stack, all of them keep it. Recursion and runs that never end are covered.
+- `Leaf/CloseOutside.lean`: the same next to a kernel, and above functions that are taken as given. Nothing is proved about a given function.
+- `Leaf/{Stack,Value}.lean`: the stack with its guard area, and values that lie in several registers or stack words.
+- `Leaf/{CallX64,CallStep,CallTurn}.lean`, `Leaf/CallA64.lean`: the contract and one call step for x86-64 and for AArch64. The callee returns in registers.
+- `Leaf/{PartX64,CallLeaf}.lean`: x86-64 leaf functions that `checkLeafX64` accepts keep the contract. There is no such theorem for AArch64.
+- `Leaf/CloseDuo*.lean`: two x86-64 functions that call each other, written by hand, and the theorem that they return the right number.
+
+An overflow of the stack counts only when the machine faults in the guard area and the frames of the calls do not fit into the free stack. The sizes of the frames are
+given with the program, and the contract demands only that they are large enough. A checker for calls has to compare them with the code. An IR run may stop with
+`stackOverflow` at any call, so a trap of that kind without a site is no answer of the machine.
 
 ## `A64Run`, `A64Stave` and `A64Safe`
 

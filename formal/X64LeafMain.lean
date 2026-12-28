@@ -1,7 +1,6 @@
 import X64Leaf.Check
 import Ir.Typed
 import Std.Data.HashMap
-import Std.Data.HashSet
 import IrText.Texts
 
 set_option autoImplicit false
@@ -203,9 +202,8 @@ private def tyName (M : Ir.Module) (t : Ir.Ty) : String :=
   oneLine (toString (repr (M.tab.types.key t)))
 
 private def isEvaluated : Ir.Op → Bool
-  | .arith .add | .arith .sub | .arith .div | .arith .neg => true
-  | .arith _ => false
-  | .total .addSat | .total .subSat | .total .mulSat | .total .rotl | .total .ctz => false
+  | .arith _ | .total .addSat | .total .subSat | .total .mulSat => true
+  | .total .rotl | .total .ctz => false
   | .cast .sat => false
   | op => A64Leaf.isLeafOp op
 
@@ -215,17 +213,8 @@ private def isWide (M : Ir.Module) (t : Ir.Ty) : Bool :=
   | _ => false
 
 private def needsWide : Ir.Op → Bool
-  | .arith _ => true
-  | .total .addWrap | .total .subWrap | .total .mulWrap | .total .not
-  | .total .shlWrap | .total .shrWrap | .total .rotr | .total .clz
-  | .total .reverseBits | .total .bswap => true
+  | .total .not | .total .rotr | .total .clz | .total .reverseBits | .total .bswap => true
   | _ => false
-
-private def usesOtherBlock (b : Ir.Block) : Bool :=
-  let own : Std.HashSet Nat :=
-    Std.HashSet.ofList (b.params.map Prod.fst ++ b.insts.toList.filterMap (fun i => i.res))
-  let used := b.insts.toList.flatMap (fun i => i.args.flatMap Ir.Opnd.uses) ++ b.term.uses
-  used.any fun v => !own.contains v
 
 private def irBlockers (M : Ir.Module) (f : Ir.FnId) : List String := Id.run do
   let mut out : List String := []
@@ -245,10 +234,6 @@ private def irBlockers (M : Ir.Module) (f : Ir.FnId) : List String := Id.run do
   | some bs =>
     for b in bs do
       if !(Ir.slotLays M.tab.types b).isEmpty then out := "ir:slot" :: out
-      if usesOtherBlock b then out := "ir:value_of_other_block" :: out
-      match b.term with
-      | .switch _ _ _ => out := "ir:switch" :: out
-      | _ => pure ()
       for i in b.insts do
         match i.op with
         | .call _ | .callInd | .cpuInit | .callOnStack => pure ()
@@ -266,12 +251,9 @@ private def irBlockers (M : Ir.Module) (f : Ir.FnId) : List String := Id.run do
 private def hintBlockers (M : Ir.Module) (f : Ir.FnId) (hint : A64Leaf.FnHint) :
     List String := Id.run do
   let mut out : List String := []
-  let mut seen : List Nat := []
   for bh in hint.blocks do
     match bh with
-    | .atPc _ off =>
-      if seen.contains off then out := "map:two_blocks_one_pc" :: out
-      seen := off :: seen
+    | .atPc _ _ => pure ()
     | .bypassed b =>
       match (M.body? f).bind (fun bs => bs[b]?) with
       | some blk =>
@@ -346,7 +328,7 @@ private def emitRecord (cfg : A64Leaf.CheckConfig) (M : Ir.Module) (hints : Hint
     let blockers := irBlockers M f ++ hintBlockers M f h ++ mapBlockers h ++ codeBlockers c tenv.handlerPc
     out.putStrLn s!"begin\t{f}"
     out.flush
-    match X64Leaf.checkLeafX64 cfg M c h tenv f with
+    match X64Leaf.checkBoth cfg M c h tenv f with
     | .ok () =>
       out.putStrLn (record M hints f "accept" "" "" "" blockers)
       out.flush
@@ -430,7 +412,7 @@ def run (argv : List String) : IO UInt32 := do
     let hint := hint?.getD (A64Leaf.FnHint.empty f)
     let c := codeSliceForFn args.base codeBytes hint?
     let name := fnLabel hints f
-    match X64Leaf.checkLeafX64 cfg M c hint tenv f with
+    match X64Leaf.checkBoth cfg M c hint tenv f with
     | .ok () =>
       accepted := accepted + 1
       unless args.summary do

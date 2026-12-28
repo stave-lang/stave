@@ -24,43 +24,6 @@ theorem eval_comm (ρ : SymEnv) {op : A64Leaf.SymBin} (h : commutes op = true) (
   | xor => simp only [evalSymExpr, A64Leaf.evalSymBin]; exact congrArg _ (BitVec.xor_comm _ _)
   | _ => cases h
 
-theorem low_load (o : Option (BitVec 32)) (s : Bool) (wd : A64.Width) :
-    ((o.map (fun v => if false = true then A64.State.maskWidth .w (v.signExtend 64) else v.setWidth 64)).getD 0#64).setWidth 32 =
-    ((o.map (fun v => if s = true then A64.State.maskWidth wd (v.signExtend 64) else v.setWidth 64)).getD 0#64).setWidth 32 := by
-  cases o with
-  | none => rfl
-  | some v =>
-    cases s <;> cases wd <;> simp only [Option.map_some, Option.getD_some, A64.State.maskWidth, ite_true,
-      Bool.false_eq_true, ite_false] <;>
-      apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
-      simp [BitVec.getLsbD_setWidth, BitVec.getElem_signExtend, hi, show i < 64 by omega]
-
-theorem low_ok (ρ : SymEnv) : ∀ e : SymExpr, (evalSymExpr ρ (low e)).setWidth 32 = (evalSymExpr ρ e).setWidth 32
-  | .un (.zext k) wd e => by
-    unfold low
-    split
-    · rename_i h
-      rw [low_ok ρ e]
-      cases wd <;> simp only [evalSymExpr, A64Leaf.evalSymUn, A64Leaf.zextBv, A64.State.maskWidth] <;> split <;>
-        apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
-        simp [BitVec.getLsbD_setWidth, hi, show i < 64 by omega, show i < k by omega]
-    · rfl
-  | .un (.sext k) wd e => by
-    unfold low
-    split
-    · rename_i h
-      rw [low_ok ρ e]
-      cases wd <;> simp only [evalSymExpr, A64Leaf.evalSymUn, A64Leaf.sextBv, A64.State.maskWidth] <;> split <;>
-        apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
-        simp [BitVec.getLsbD_setWidth, BitVec.getElem_signExtend, hi, show i < 64 by omega, show i < k by omega]
-    · rfl
-  | .load id .w s wd a => by
-    simp only [low, evalSymExpr, A64Leaf.readMemFromFn]
-    exact low_load _ s wd
-  | .const _ | .var _ | .bin .. | .extr .. | .ite .. => rfl
-  | .un .not _ _ | .un .neg _ _ | .un .rev16 _ _ | .un .rev32 _ _ | .un .rev64 _ _ | .un .rbit _ _ | .un .clz _ _ => rfl
-  | .load _ .b _ _ _ | .load _ .h _ _ _ | .load _ .x _ _ _ => rfl
-
 theorem eval_swapB (ρ : SymEnv) (op : A64Leaf.SymBin) (wd : A64.Width) (a b : SymExpr) :
     evalSymExpr ρ (swapB op wd a b) = evalSymExpr ρ (.bin op wd a b) := by
   unfold swapB
@@ -329,6 +292,53 @@ theorem eval_plain {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIn
   unfold plainE
   rw [A64Leaf.eval_simpConst, eval_canonX hci, Narrow.eval_narrowX hci, A64Leaf.eval_simpConst]
 
+theorem sub_neg (wd : A64.Width) (a c : BitVec 64) :
+    A64Leaf.evalSymBin .sub wd a c = A64Leaf.evalSymBin .add wd a (negC wd c) := by
+  cases wd
+  · apply BitVec.eq_of_toNat_eq
+    simp only [A64Leaf.evalSymBin, negC, A64.State.maskWidth, BitVec.toNat_setWidth, BitVec.toNat_sub, BitVec.toNat_add,
+      BitVec.toNat_neg]
+    omega
+  · simp only [A64Leaf.evalSymBin, negC, A64.State.maskWidth]
+    rw [BitVec.sub_eq_add_neg]
+
+mutual
+
+theorem eval_plusX (ρ : SymEnv) : ∀ e : SymExpr, evalSymExpr ρ (plusX e) = evalSymExpr ρ e
+  | .const _ | .var _ => rfl
+  | .bin op wd a b => by
+    unfold plusX
+    split
+    · rename_i heq; cases heq
+      simp only [evalSymExpr, eval_plusX ρ a, sub_neg]
+    · rename_i heq; cases heq
+      simp only [evalSymExpr, eval_plusX ρ a, eval_plusX ρ b]
+    all_goals (rename_i heq; cases heq)
+  | .un op wd a => by simp only [plusX, evalSymExpr, eval_plusX ρ a]
+  | .extr wd a b lsb => by simp only [plusX, evalSymExpr, eval_plusX ρ a, eval_plusX ρ b]
+  | .ite c t f => by simp only [plusX, evalSymExpr, eval_plusC ρ c, eval_plusX ρ t, eval_plusX ρ f]
+  | .load mid mw s wd a => by simp only [plusX, evalSymExpr, eval_plusX ρ a]
+
+theorem eval_plusC (ρ : SymEnv) : ∀ c : SymCond, evalSymCond ρ (plusC c) = evalSymCond ρ c
+  | .tt | .ff => rfl
+  | .cmp op wd a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .addOv wd a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .subOv wd a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .addCarry wd a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .subNoBorrow wd a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .mulOv s bits a b => by simp only [plusC, evalSymCond, eval_plusX ρ a, eval_plusX ρ b]
+  | .bit wd e idx => by cases wd <;> simp only [plusC, evalSymCond, eval_plusX ρ e]
+  | .not c => by simp only [plusC, evalSymCond, eval_plusC ρ c]
+  | .and a b => by simp only [plusC, evalSymCond, eval_plusC ρ a, eval_plusC ρ b]
+  | .or a b => by simp only [plusC, evalSymCond, eval_plusC ρ a, eval_plusC ρ b]
+
+end
+
+theorem eval_plus {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) (e : SymExpr) :
+    evalSymExpr ρ (plusE ci e) = evalSymExpr ρ e := by
+  unfold plusE
+  rw [A64Leaf.eval_simpConst, eval_canonX hci, eval_plusX, eval_plain hci]
+
 theorem ne_one_zero {ρ : SymEnv} {wd : A64.Width} {b : SymCond} :
     evalSymCond ρ (.cmp .ne wd (.ite b (.const 1#64) (.const 0#64)) (.const 0#64)) = evalSymCond ρ b := by
   cases wd <;> cases h : evalSymCond ρ b <;> simp [evalSymCond, A64Leaf.evalSymCmp, evalSymExpr, h]
@@ -438,40 +448,48 @@ theorem choice_ok {ρ : SymEnv} : ∀ {ls : List SymCond} {a b : SymCond} {r : L
         · exact h1 l hl
       · cases h
 
-theorem refute_ok {ρ : SymEnv} : ∀ (n : Nat) {ls : List SymCond}, (∀ l ∈ ls, evalSymCond ρ l = true) →
-    refute n ls = false
-  | 0, _, h => clash_ok h
+theorem refute_ok {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) : ∀ (n : Nat)
+    {ls : List SymCond}, (∀ l ∈ ls, evalSymCond ρ l = true) → refute ci n ls = false
+  | 0, _, h => by
+    unfold refute
+    rw [clash_ok h, Range.clash_ok hci h]; rfl
   | n + 1, ls, h => by
     unfold refute
     rw [clash_ok h, Bool.false_or]
     split
     · rename_i a b r hs
       obtain ⟨hr, hab⟩ := choice_ok hs h
-      have side : ∀ c, evalSymCond ρ c = true → refute n (litsOf 64 c ++ r) = false := fun c hc =>
-        refute_ok n (fun l hl => (List.mem_append.mp hl).elim (lits_ok 64 c hc l) (hr l))
+      have side : ∀ c, evalSymCond ρ c = true → refute ci n (litsOf 64 c ++ r) = false := fun c hc =>
+        refute_ok hci n (fun l hl => (List.mem_append.mp hl).elim (lits_ok 64 c hc l) (hr l))
       rcases hab with ha | hb
       · rw [side a ha]; rfl
       · rw [side b hb, Bool.and_false]
-    · rfl
+    · exact Range.clash_ok hci h
+
+theorem lits_both {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) {a b : SymCond}
+    (ha : evalSymCond ρ a = true) (hb : evalSymCond ρ b = true) : ∀ l ∈ litsBoth ci a b, evalSymCond ρ l = true := by
+  intro l hl
+  rcases List.mem_append.mp hl with hl | hl
+  · exact lits_ok _ _ (by rw [eval_settle hci, eval_canonC hci, Narrow.eval_narrowC hci]; exact ha) l hl
+  · exact lits_ok _ _ (by rw [eval_settle hci, eval_canonC hci, Narrow.eval_narrowC hci]; exact hb) l hl
 
 theorem apart_ok {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) {a b : SymCond}
     (ha : evalSymCond ρ a = true) (hb : evalSymCond ρ b = true) : apart ci a b = false := by
   unfold apart
-  rw [Bool.or_eq_false_iff]
-  constructor
+  rw [Bool.or_eq_false_iff, Bool.or_eq_false_iff]
+  refine ⟨⟨?_, refute_ok hci 5 (lits_both hci ha hb)⟩, refute_ok (ρ := ρ) hci 5 (fun l hl => ?_)⟩
   · cases hu : unsat (normCond (simpAnd a b)) with
     | false => rfl
     | true =>
       have := A64Leaf.unsat_sound _ hu ρ
       rw [A64Leaf.eval_normCond, A64Leaf.eval_simpAnd, ha, hb] at this
       cases this
-  · refine refute_ok (ρ := ρ) 5 (fun l hl => ?_)
-    rcases List.mem_append.mp hl with hl | hl
-    · exact lits_ok _ _ (by rw [eval_settle hci, eval_canonC hci, Narrow.eval_narrowC hci]; exact ha) l hl
-    · exact lits_ok _ _ (by rw [eval_settle hci, eval_canonC hci, Narrow.eval_narrowC hci]; exact hb) l hl
+  · obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hl
+    unfold plusL
+    rw [eval_settle hci, eval_canonC hci, eval_plusC]
+    exact lits_both hci ha hb x hx
 
 structure LogFacts (fr : Frame) (ci : List (Nat × Bool × Nat)) (ao : Outcome) (io : IrSymOutcome) : Prop where
-  steps : 0 < ao.state.steps
   writes : writeListsEq (ao.state.writes.map (plainWrite ci)) (io.writes.map (plainWrite ci)) = true
   reads : readsCovered (ao.state.reads.map (plainRead ci)) (io.reads.map (plainRead ci)) = true
   frame : ∀ w ∈ ao.state.writes, writeInFrame fr w = true
@@ -488,17 +506,14 @@ theorem logs_facts {fr : Frame} {ci : List (Nat × Bool × Nat)} {blk : Ir.Bid} 
   split at h
   · cases h
   rename_i h3
-  split at h
-  · cases h
-  rename_i h4
-  refine ⟨by omega, by simpa using h2, by simpa using h3, ?_⟩
-  have : ao.state.writes.all (writeInFrame fr) = true := by simpa using h4
+  refine ⟨by simpa using h1, by simpa using h2, ?_⟩
+  have : ao.state.writes.all (writeInFrame fr) = true := by simpa using h3
   exact List.all_eq_true.mp this
 
-theorem pair_facts {M : Ir.Module} {f : Ir.FnId} {fr : Frame} {ci : List (Nat × Bool × Nat)} {blk : Ir.Bid}
-    {ao : Outcome} {io : IrSymOutcome} {ρ : SymEnv} (h : checkMatchPair M f fr ci blk ao io = .ok ())
+theorem pair_facts {M : Ir.Module} {f : Ir.FnId} {fr : Frame} {cuts : List CutSpec} {ci : List (Nat × Bool × Nat)}
+    {blk : Ir.Bid} {ao : Outcome} {io : IrSymOutcome} {ρ : SymEnv} (h : checkMatchPair M f fr cuts ci blk ao io = .ok ())
     (hci : CanonIntsOk ρ ci) (ha : evalSymCond ρ ao.cond = true) (hi : evalSymCond ρ io.cond = true)
-    (hne : io.end_ ≠ .unreachable) : LogFacts fr ci ao io ∧ checkEnds M f fr ci blk ao io = .ok () := by
+    (hne : io.end_ ≠ .unreachable) : LogFacts fr ci ao io ∧ checkEnds M f fr cuts ci blk ao io = .ok () := by
   unfold checkMatchPair at h
   rw [apart_ok hci ha hi] at h
   simp only [Bool.false_eq_true, ite_false, hne] at h
@@ -585,9 +600,9 @@ theorem frame_write_ok {X : Ctx} {ρ : SymEnv} (hL : X.L.Ok X.c) (he : ρ.vars e
   · cases h
 
 theorem pair_logs : PairLogs := by
-  intro X ci blk ao io ρ m' hX hck ha hi hne hci he hF
+  intro X cuts ci blk ao io ρ m' hX hck ha hi hne hci he hF
   obtain ⟨F, _⟩ := pair_facts hck hci ha hi hne
-  refine ⟨F.steps, ?_, ?_⟩
+  refine ⟨?_, ?_⟩
   · have key : ∀ (ws pre : List SymWrite), ao.state.writes = pre ++ ws → WritesOk X ρ ws := by
       intro ws
       induction ws with
@@ -743,10 +758,14 @@ theorem same_e {T : Ir.Types} {ci : List (Nat × Bool × Nat)} {ty : Ir.Ty} {mod
     {v : Ir.Val} {ρ : SymEnv} (hci : CanonIntsOk ρ ci) (h : sameE T ci ty mode irE e = true)
     (hv : ValRep T ty v (evalSymExpr ρ irE)) : ValRepAt mode T ty v (evalSymExpr ρ e) := by
   unfold sameE at h
-  rcases Bool.or_eq_true _ _ ▸ h with h | h
+  rw [Bool.or_eq_true, Bool.or_eq_true] at h
+  rcases h with (h | h) | h
   · exact A64Leaf.exprsMatch_sound hci h hv
   · have := A64Leaf.exprsMatch_sound hci h (v := v) (by rw [eval_plain hci]; exact hv)
     rw [eval_plain hci] at this
+    exact this
+  · have := A64Leaf.exprsMatch_sound hci h (v := v) (by rw [eval_plus hci]; exact hv)
+    rw [eval_plus hci] at this
     exact this
 
 theorem place_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
@@ -769,42 +788,6 @@ theorem bind_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : I
     exact ⟨v, _, hv, place_here hM H hx, A64Leaf.keyEq_valRepAt h.1 (same_e hci h.2 hr)⟩
   · cases h
 
-def Dead (W : Ir.World) (M : Ir.Module) (s : Ir.State) : Prop :=
-  ∃ t w, Through W M s t ∧ ∀ ch, Ir.step W.toFixed M ch t = .fin (.wrong w)
-
-theorem dead_end {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {e : Ir.Env} {m : Ir.Mem} {b : Ir.Block}
-    (hb : M.block? f blk = some b) (hi : b.insts.size = 0) (ht : b.term = .unreachable) :
-    Dead W M (initState f blk e m) := by
-  refine ⟨_, .unreachable, .here _, fun ch => ?_⟩
-  unfold Ir.step initState
-  simp only [hb]
-  rw [Array.getElem?_eq_none (by omega)]
-  simp only [ht, Ir.stepTerm]
-
-theorem dead_ends {W : Ir.World} {M : Ir.Module} {s : Ir.State} (h : Dead W M s) {out : Ir.End}
-    (he : A64Leaf.IrEndsInit W M s out) : ∃ w, out = .wrong w := by
-  obtain ⟨t, w, ht, hstep⟩ := h
-  induction ht with
-  | here => exact ⟨w, A64Leaf.irEndsInit_step_fin he hstep⟩
-  | more hs _ ih => exact ih (A64Leaf.irEndsInit_step_next he hs) hstep
-
-theorem dead_stops {W : Ir.World} {M : Ir.Module} {s : Ir.State} (h : Dead W M s) : ¬ IrForeverInit W M s := by
-  intro hf
-  obtain ⟨t, w, ht, hstep⟩ := h
-  obtain ⟨g, h0, hg⟩ := ht.forever hf
-  obtain ⟨_, ch, hs⟩ := hg 0
-  rw [h0, hstep] at hs; cases hs
-
-theorem dead_goal {W : Ir.World} {M : Ir.Module} {s : Ir.State} (h : Dead W M s) : DeadEnd W M s := by
-  first
-    | exact h
-    | exact ⟨fun _ he => dead_ends h he, dead_stops h⟩
-
-theorem dead_through {W : Ir.World} {M : Ir.Module} {s s' : Ir.State} (h : ∀ t, Through W M s' t → Through W M s t)
-    (hd : Dead W M s') : Dead W M s := by
-  obtain ⟨t, w, ht, hs⟩ := hd
-  exact ⟨t, w, h t ht, hs⟩
-
 theorem find_of_args {T : Ir.Types} {ρ : SymEnv} {e : Ir.Env} {args : List (Ir.Vid × Ir.Ty × SymExpr)}
     (h : ∀ p ∈ args, ∃ v, e[p.1]? = some v ∧ ValRep T p.2.1 v (evalSymExpr ρ p.2.2)) : IrEnvFindRel T ρ e args := by
   intro vid p hf
@@ -812,15 +795,71 @@ theorem find_of_args {T : Ir.Types} {ρ : SymEnv} {e : Ir.Env} {args : List (Ir.
   have : p.1 = vid := by simpa using List.find?_some hf
   exact ⟨v, by rw [← this]; exact hv, hr⟩
 
-def Landed (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (goal : Option Ir.Bid) (ρ : SymEnv) (s : Ir.State) (m : Ir.Mem) :
+def Landed (W : Ir.World) (M : Ir.Module) (f : Ir.FnId) (goals : List CutSpec) (ρ : SymEnv) (s : Ir.State) (m : Ir.Mem) :
     Landing → Prop
   | .dead => Dead W M s
-  | .block args => ∃ b, goal = some b ∧ ∃ e, Through W M s (initState f b e m) ∧ IrEnvFindRel M.tab.types ρ e args
+  | .ret val => ∃ v, RetVal M f ρ val v ∧ StopsWith W M s (.ret v m)
+  | .trap k site => StopsWith W M s (.trap k site m)
+  | .block cs args => cs ∈ goals ∧ ∃ e, Through W M s (initState f cs.blk e m) ∧ IrEnvFindRel M.tab.types ρ e args
 
-theorem walk_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {goal : Option Ir.Bid} {ρ : SymEnv} {m : Ir.Mem} :
+theorem landed_through {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {goals : List CutSpec} {ρ : SymEnv} {m : Ir.Mem}
+    {s s' : Ir.State} (h : ∀ t, Through W M s' t → Through W M s t) {l : Landing}
+    (hl : Landed W M f goals ρ s' m l) : Landed W M f goals ρ s m l := by
+  cases l with
+  | dead => obtain ⟨t, w, ht, hs⟩ := hl; exact ⟨t, w, h t ht, hs⟩
+  | ret val => obtain ⟨v, hv, t, ht, hs⟩ := hl; exact ⟨v, hv, t, h t ht, hs⟩
+  | trap k site => obtain ⟨t, ht, hs⟩ := hl; exact ⟨t, h t ht, hs⟩
+  | block cs args => obtain ⟨hg, e, ht, he⟩ := hl; exact ⟨hg, e, h _ ht, he⟩
+
+theorem step_empty {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {e : Ir.Env} {m : Ir.Mem} {b : Ir.Block}
+    (hb : M.block? f blk = some b) (hi : b.insts.toList = []) (ch : Ir.Choice) :
+    Ir.step W.toFixed M ch (initState f blk e m) = Ir.stepTerm W.toFixed M ⟨f, blk, 0, e, [], .none⟩ [] m b.term :=
+  A64Leaf.step_term_eq hb (by rw [hi]; rfl)
+
+theorem end_val {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {e : Ir.Env} {m : Ir.Mem} {b : Ir.Block}
+    {goals : List CutSpec} {ρ : SymEnv} {args : List (Ir.Vid × Ir.Ty × SymExpr)} {o : Option Ir.Opnd} {l : Landing}
+    (hb : M.block? f blk = some b) (hi : b.insts.toList = []) (ht : b.term = .ret o)
+    (he : IrEnvFindRel M.tab.types ρ e args) (h : endVal M f args o = some l) :
+    Landed W M f goals ρ (initState f blk e m) m l := by
+  have hst : ∀ ch, Ir.step W.toFixed M ch (initState f blk e m) =
+      .fin (.ret (o.map (Ir.opnd W.toFixed M.tab e)) m) := fun ch => by
+    rw [step_empty hb hi, ht]
+    simp only [Ir.stepTerm, A64Leaf.mem_close_nil]
+  unfold endVal at h
+  split at h
+  · rename_i hr
+    cases h
+    exact ⟨none, ⟨hr.symm, trivial⟩, _, .here _, hst⟩
+  · rename_i o rty hr
+    split at h
+    · rename_i arg ha
+      split at h
+      · rename_i hm
+        cases h
+        refine ⟨some _, ⟨hr.symm, ?_⟩, _, .here _, hst⟩
+        have := A64Leaf.argMatchesTy_sound (A64Leaf.irOpndSym_sound_find (F := W.toFixed) he ha) hm
+        simp only [A64Leaf.eval_simpConst]
+        exact this
+      · cases h
+    · cases h
+  · cases h
+
+theorem step_panic {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {blk : Ir.Bid} {e : Ir.Env} {m : Ir.Mem} {b : Ir.Block}
+    {i : Ir.Inst} {rest : List Ir.Inst} {k : Ir.TrapKind}
+    (hb : M.block? f blk = some b) (hi : b.insts.toList = i :: rest) (hk : i.op = .panic k) (ch : Ir.Choice) :
+    Ir.step W.toFixed M ch (initState f blk e m) = .fin (.trap k i.site m) := by
+  have hp : M.tab.types.param (.panic k) (i.ty.getD 0)
+      (i.tys.map (fun u => match u with | some u => M.tab.types.key u | none => .int true .w64)) = false := by
+    simp [Ir.Types.param, Ir.Op.lanewise, Ir.Op.scalar]
+  unfold initState
+  rw [A64Leaf.step_inst_eq hb (by rw [hi]; rfl) (by rw [hk]; exact nofun), hk]
+  dsimp only [Ir.stepAct, Ir.act]
+  rw [ite_eq_right (by intro h; exact absurd (hp.symm.trans h) Bool.false_ne_true)]
+
+theorem walk_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {goals : List CutSpec} {ρ : SymEnv} {m : Ir.Mem} :
     ∀ (n : Nat) (blk : Ir.Bid) (args : List (Ir.Vid × Ir.Ty × SymExpr)) (e : Ir.Env) (l : Landing),
-      walk M f goal n blk args = some l → IrEnvFindRel M.tab.types ρ e args →
-      Landed W M f goal ρ (initState f blk e m) m l := by
+      walk M f goals n blk args = some l → IrEnvFindRel M.tab.types ρ e args →
+      Landed W M f goals ρ (initState f blk e m) m l := by
   intro n
   induction n with
   | zero => intro _ _ _ _ h _; cases h
@@ -828,19 +867,27 @@ theorem walk_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {goal : Option Ir.B
     intro blk args e l h he
     unfold walk at h
     split at h
-    · rename_i hg
+    · rename_i cs hg
       cases h
-      exact ⟨blk, hg, e, .here _, he⟩
+      have hb : cs.blk = blk := by simpa using List.find?_some hg
+      exact ⟨List.mem_of_find?_eq_some hg, e, by rw [hb]; exact .here _, he⟩
     split at h
     · cases h
     rename_i b hb
     split at h
-    case isFalse => cases h
-    rename_i hsz
+    · rename_i i rest hi
+      split at h
+      · rename_i k hk
+        cases h
+        exact ⟨_, .here _, step_panic hb hi hk⟩
+      · cases h
+    rename_i hi
     split at h
     · rename_i ht
       cases h
-      exact dead_end hb hsz ht
+      exact ⟨_, .unreachable, .here _, fun ch => by rw [step_empty hb hi, ht]; rfl⟩
+    · rename_i o ht
+      exact end_val hb hi ht he h
     · rename_i t ht
       split at h
       · cases h
@@ -855,22 +902,27 @@ theorem walk_ok {W : Ir.World} {M : Ir.Module} {f : Ir.FnId} {goal : Option Ir.B
       have hstep : ∀ ch, Ir.step W.toFixed M ch (initState f blk e m) =
           .next (initState f t.blk (Ir.bind tb.params (t.args.map (Ir.opnd W.toFixed M.tab e)) e) m) := by
         intro ch
-        unfold Ir.step initState
-        simp only [hb]
-        rw [Array.getElem?_eq_none (by omega)]
-        simp only [ht, Ir.stepTerm, Ir.jump, htb]
-      have hr := ih t.blk xs _ l h (find_of_args hargs)
-      have hthr := fun s' (hs : Through W M _ s') => Through.more hstep hs
-      cases l with
-      | dead => exact dead_through hthr hr
-      | block args' =>
-        obtain ⟨b', hb', e', hth, he'⟩ := hr
-        exact ⟨b', hb', e', hthr _ hth, he'⟩
+        rw [step_empty hb hi, ht]
+        simp only [Ir.stepTerm, Ir.jump, htb, initState]
+      exact landed_through (fun _ hs => .more hstep hs) (ih t.blk xs _ l h (find_of_args hargs))
     · cases h
 
+theorem implied_ok {T : Ir.Types} {ρ : SymEnv} {e : Ir.Env} {ci : List (Nat × Bool × Nat)} {path φ : SymCond}
+    {args : List (Ir.Vid × Ir.Ty × SymExpr)} (hci : CanonIntsOk ρ ci) (hp : evalSymCond ρ path = true)
+    (he : IrEnvFindRel T ρ e args) (h : implied ci path args φ = true) : evalSymCond (A64Leaf.factEnv e) φ = true := by
+  unfold implied at h
+  split at h
+  · rename_i ψ hψ
+    cases hv : evalSymCond ρ ψ with
+    | true => rw [← A64Leaf.Facts.overC_ok he φ ψ hψ]; exact hv
+    | false => rw [apart_ok hci hp (by rw [A64Leaf.eval_simpNot, hv]; rfl)] at h; cases h
+  · cases h
+
 theorem cut_facts {T : Ir.Types} {fr : Frame} {ci : List (Nat × Bool × Nat)} {blk : Ir.Bid} {ss : SymState}
-    {cs : CutSpec} {args : List (Ir.Vid × Ir.Ty × SymExpr)} (h : checkCut T fr ci blk ss cs args = .ok ()) :
-    inBody fr ss = true ∧ savedOk fr ss = true ∧ ∀ b ∈ cs.bindings, bindOk T ci ss args b = true := by
+    {path : SymCond} {cs : CutSpec} {args : List (Ir.Vid × Ir.Ty × SymExpr)}
+    (h : checkCut T fr ci blk ss path cs args = .ok ()) :
+    inBody fr ss = true ∧ savedOk fr ss = true ∧ (∀ b ∈ cs.bindings, bindOk T ci ss args b = true) ∧
+      ∀ φ ∈ cs.facts, implied ci path args φ = true := by
   unfold checkCut at h
   split at h
   · cases h
@@ -880,18 +932,34 @@ theorem cut_facts {T : Ir.Types} {fr : Frame} {ci : List (Nat × Bool × Nat)} {
   rename_i h2
   split at h
   · rename_i h3
-    refine ⟨by simpa using h1, by simpa using h2, fun b hb => ?_⟩
+    split at h
+    case isFalse => cases h
+    rename_i h4
+    refine ⟨by simpa using h1, by simpa using h2, fun b hb => ?_, fun φ hφ => List.all_eq_true.mp h4 φ hφ⟩
     simpa using List.find?_eq_none.mp h3 b hb
   · cases h
 
 theorem cut_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hM : MemGoal) (H : Here X ρ base ss m' a) {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci) {blk : Ir.Bid}
     {args : List (Ir.Vid × Ir.Ty × SymExpr)} {e : Ir.Env} (he : IrEnvFindRel X.T ρ e args) {cs : CutSpec}
-    (h : checkCut X.T X.fr ci blk ss cs args = .ok ()) (hpc : a.rip = cs.pc) (h0 : cs.blk ≠ 0) :
+    {path : SymCond} (hp : evalSymCond ρ path = true)
+    (h : checkCut X.T X.fr ci blk ss path cs args = .ok ()) (hpc : a.rip = cs.pc) (h0 : cs.blk ≠ 0) :
     CutRelX64 X.T X.L X.c X.f cs X.a0 (initState X.f cs.blk e m') a := by
-  obtain ⟨h1, h2, h3⟩ := cut_facts h
-  exact ⟨H.env.layout, ⟨e, rfl, fun b hb => bind_here hM H hci he (h3 b hb)⟩, hpc, H.mem, fun h => absurd h h0,
-    fun _ => ⟨in_body H h1, saved_here hM H h2⟩⟩
+  obtain ⟨h1, h2, h3, h4⟩ := cut_facts h
+  refine ⟨H.env.layout, ⟨e, rfl, fun b hb => bind_here hM H hci he (h3 b hb)⟩, fun fr hfr φ hφ => ?_, hpc, H.mem,
+    fun h => absurd h h0, fun _ => ⟨in_body H h1, saved_here hM H h2⟩⟩
+  rw [List.mem_singleton.mp hfr]
+  exact implied_ok hci hp he (h4 φ hφ)
+
+theorem goals_mem {cuts : List CutSpec} {ae : OutcomeEnd} {cs : CutSpec} (h : cs ∈ goalsOf cuts ae) :
+    ∃ cs0, ae = .atCut cs0 ∧ cs ∈ cuts ∧ cs.pc = cs0.pc ∧ cs.blk ≠ 0 := by
+  unfold goalsOf at h
+  split at h
+  · rename_i cs0
+    obtain ⟨h1, h2⟩ := List.mem_filter.mp h
+    simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at h2
+    exact ⟨cs0, rfl, h1, h2.1, h2.2⟩
+  · cases h
 
 theorem ret_here {X : Ctx} {ρ : SymEnv} {base : MemFn} {ss : SymState} {m' : Ir.Mem} {a : X64.State}
     (hX : LeafOk X) (H : Here X ρ base ss m' a) {ci : List (Nat × Bool × Nat)} (hci : CanonIntsOk ρ ci)
@@ -1065,11 +1133,10 @@ theorem last_same (X : Ctx) (ao : Outcome) : (Outcome.last X ao).regs = ao.state
   unfold Outcome.last
   split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-theorem pair_ends (hM : MemGoal) : PairEnds := by
-  intro X ci blk ao io ρ base m' a' hX hck ha hi hci hB hF hlog hmach hend
-  by_cases hne : io.end_ = .unreachable
-  · rw [hne]; trivial
-  obtain ⟨F, hE⟩ := pair_facts hck hci ha hi hne
+theorem here_end (hM : MemGoal) {X : Ctx} {fr : Frame} {ci : List (Nat × Bool × Nat)} {ao : Outcome} {io : IrSymOutcome}
+    {ρ : SymEnv} {base : MemFn} {m' : Ir.Mem} {a' : X64.State} (F : LogFacts fr ci ao io) (hB : BlockEnv X ρ base)
+    (hF : IrFacts X.L X.c ρ io m') (hlog : LogOk X ρ ao.state) (hmach : MachRel ρ base (Outcome.last X ao) a') :
+    Here X ρ base { ao.state with pc := a'.rip } m' a' := by
   obtain ⟨l1, l2, l3, l4, l5, l6⟩ := last_same X ao
   have hkept := hM.keep X ρ base ao.state.writes hB hlog.writes
   have hcount := count_eq (ρ := ρ) F hF.all
@@ -1078,13 +1145,18 @@ theorem pair_ends (hM : MemGoal) : PairEnds := by
     rw [hmemeq]
     exact mem_rel_of hF.ok hF.disjoint hF.text hF.agree hkept.code hkept.frame
       (fun x hx => by rw [← hcount]; exact hkept.off x hx)
-  let ss : SymState := { ao.state with pc := a'.rip }
-  have H : Here X ρ base ss m' a' := by
-    refine ⟨hB, ⟨rfl, ?_, ?_, ?_, hmemeq, ?_⟩, ⟨hlog.writes, hlog.reads⟩, hmem⟩
-    · intro r; have := hmach.regs r; rw [l1] at this; exact this
-    · intro r; have := hmach.xmm r; rw [l4] at this; exact this
-    · have := hmach.flags; rw [l5] at this; exact this
-    · have := hmach.memId; rw [l6, l2] at this; exact this
+  refine ⟨hB, ⟨rfl, ?_, ?_, ?_, hmemeq, ?_⟩, ⟨hlog.writes, hlog.reads⟩, hmem⟩
+  · intro r; have := hmach.regs r; rw [l1] at this; exact this
+  · intro r; have := hmach.xmm r; rw [l4] at this; exact this
+  · have := hmach.flags; rw [l5] at this; exact this
+  · have := hmach.memId; rw [l6, l2] at this; exact this
+
+theorem pair_ends (hM : MemGoal) : PairEnds := by
+  intro X cuts ci blk ao io ρ base m' a' hX hck ha hi hci hB hF hlog hmach hend
+  by_cases hne : io.end_ = .unreachable
+  · rw [hne]; trivial
+  obtain ⟨F, hE⟩ := pair_facts hck hci ha hi hne
+  have H := here_end hM F hB hF hlog hmach
   unfold checkEnds at hE
   split at hE
   · rename_i he; exact absurd he hne
@@ -1093,33 +1165,17 @@ theorem pair_ends (hM : MemGoal) : PairEnds := by
     split at hE
     · rename_i hae
       rw [hae] at hend
-      exact ⟨hae, fun v hv => ret_here (ss := ss) hX H hci hE hend hv⟩
+      exact fun v hv => ret_here hX H hci hE hend hv
     · cases hE
   · rename_i k site he
     rw [he]
     split at hE
     · rename_i pc stub hae
-      obtain ⟨h1, h2⟩ := trap_here (ss := ss) hM H hE
+      obtain ⟨h1, h2⟩ := trap_here hM H hE
       exact ⟨pc, stub, hae, h1, h2⟩
     · cases hE
   · rename_i tgt args he
-    rw [he]
-    split at hE
-    · rename_i hw
-      exact .inr (fun e hargs => dead_goal (walk_ok (W := X.W) 64 tgt args e _ hw (find_of_args hargs)))
-    · rename_i args' hw
-      split at hE
-      · rename_i cs hae
-        rw [hae] at hw hend
-        refine .inl ⟨cs, hae, fun e hargs => ?_⟩
-        obtain ⟨b, hb, e', hth, he'⟩ := walk_ok (W := X.W) (m := m') 64 tgt args e _ hw (find_of_args hargs)
-        have h0 : cs.blk ≠ 0 := by
-          intro h0; simp only [goalOf, h0, ite_true] at hb; cases hb
-        simp only [goalOf, h0, ite_false, Option.some.injEq] at hb
-        subst hb
-        exact ⟨e', hth, cut_here (ss := ss) hM H hci he' hE hend.2 h0⟩
-      · cases hE
-    · cases hE
+    rw [he]; trivial
 
 end X64Leaf.Sim.Pair
 

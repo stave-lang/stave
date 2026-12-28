@@ -1,5 +1,6 @@
 import X64Leaf.Sym.Mem
 import X64Leaf.Sym.Cond
+import Leaf.ArithNarrow
 
 set_option autoImplicit false
 
@@ -22,7 +23,7 @@ def addFlags (wd : X64.Width) (a b : SymExpr) : SymFlags :=
   match wd with
   | .d | .q => ⟨some (.addCarry (awOf wd) a b), none, none, some (.cmp .eq (awOf wd) r (.const 0#64)),
       some (.bit (awOf wd) r ((awOf wd).bits - 1)), some (.addOv (awOf wd) a b)⟩
-  | .b | .w => ⟨none, none, none, some (.cmp .eq .w (zextE wd r) (.const 0#64)), none, none⟩
+  | .b | .w => ⟨none, none, none, some (.cmp .eq .w (zextE wd r) (.const 0#64)), none, some (Leaf.ovNarrow .add wd.bits a b)⟩
 
 def subFlags (wd : X64.Width) (a b : SymExpr) : SymFlags :=
   if b = .const 0#64 then zeroFlags wd a else
@@ -31,7 +32,8 @@ def subFlags (wd : X64.Width) (a b : SymExpr) : SymFlags :=
   | .d | .q => ⟨some (.not (.subNoBorrow (awOf wd) a b)), none, none,
       some (.cmp .eq (awOf wd) r (.const 0#64)),
       some (.bit (awOf wd) r ((awOf wd).bits - 1)), some (.subOv (awOf wd) a b)⟩
-  | .b | .w => ⟨some (.not (.subNoBorrow .w a b)), none, none, some (.cmp .eq .w r (.const 0#64)), none, none⟩
+  | .b | .w => ⟨some (.not (.subNoBorrow .w a b)), none, none, some (.cmp .eq .w r (.const 0#64)), none,
+      some (Leaf.ovNarrow .sub wd.bits a b)⟩
 
 def negFlags (wd : X64.Width) (a : SymExpr) : SymFlags :=
   match wd with
@@ -39,7 +41,8 @@ def negFlags (wd : X64.Width) (a : SymExpr) : SymFlags :=
       some (.bit .w (.un .neg .w a) 31), some (.cmp .eq .w a (.const 0x8000_0000#64))⟩
   | .q => ⟨some (.cmp .ne .x a (.const 0#64)), none, none, some (.cmp .eq .x a (.const 0#64)),
       some (.bit .x (.un .neg .x a) 63), some (.cmp .eq .x a (.const 0x8000_0000_0000_0000#64))⟩
-  | .b | .w => ⟨some (.cmp .ne .w a (.const 0#64)), none, none, some (.cmp .eq .w a (.const 0#64)), none, none⟩
+  | .b | .w => ⟨some (.cmp .ne .w a (.const 0#64)), none, none, some (.cmp .eq .w a (.const 0#64)), none,
+      some (.cmp .eq .w a (.const (BitVec.ofNat 64 (2 ^ (wd.bits - 1)))))⟩
 
 def logicE (op : SymBin) (wd : X64.Width) (a b : SymExpr) : SymExpr :=
   if a = b then a else .bin op (awOf wd) a b

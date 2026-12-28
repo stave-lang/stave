@@ -237,32 +237,42 @@ structure PathsGoal : Prop where
   stubs : StubsRun
 
 def PairLogs : Prop :=
-  ∀ (X : Ctx) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
+  ∀ (X : Ctx) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
     (ρ : SymEnv) (m' : Ir.Mem),
-    LeafOk X → checkMatchPair X.M X.f X.fr ci blk ao io = .ok () →
+    LeafOk X → checkMatchPair X.M X.f X.fr cuts ci blk ao io = .ok () →
     evalSymCond ρ ao.cond = true → evalSymCond ρ io.cond = true →
     io.end_ ≠ .unreachable → CanonIntsOk ρ ci → ρ.vars entryVar = X.L.entrySp → IrFacts X.L X.c ρ io m' →
-    0 < ao.state.steps ∧ LogOk X ρ ao.state
+    LogOk X ρ ao.state
 
-def DeadEnd (W : Ir.World) (M : Ir.Module) (s : Ir.State) : Prop :=
-  (∀ out, IrEndsInit W M s out → ∃ w, out = .wrong w) ∧ ¬ IrForeverInit W M s
+def TrapHere (X : Ctx) (ae : OutcomeEnd) (k : Ir.TrapKind) (site : Option Nat) (m' : Ir.Mem) (a' : X64.State) : Prop :=
+  ∃ pc stub, ae = .atStub pc stub ∧ X64.mapped a'.mem (a'.gprs X64.Reg.rsp - 8#64) 8 = true ∧
+    ∀ t, StubEnd X a' stub t → TrapRelX64 X.tenv X.L X.c X.a0 k site m' t
 
-def PairEnd (X : Ctx) (ρ : SymEnv) (ae : OutcomeEnd) (ie : A64Leaf.IrSymEnd) (m' : Ir.Mem) (a' : X64.State) : Prop :=
+def StopsWith (W : Ir.World) (M : Ir.Module) (s : Ir.State) (e : Ir.End) : Prop :=
+  ∃ t, Through W M s t ∧ ∀ ch, Ir.step W.toFixed M ch t = .fin e
+
+inductive JumpTo (X : Ctx) (cuts : List CutSpec) (ae : OutcomeEnd) (s : Ir.State) (m' : Ir.Mem) (a' : X64.State) :
+    Prop where
+  | cut (cs : CutSpec) (e : Ir.Env) : cs ∈ cuts → Through X.W X.M s (initState X.f cs.blk e m') →
+      CutRelX64 X.T X.L X.c X.f cs X.a0 (initState X.f cs.blk e m') a' → JumpTo X cuts ae s m' a'
+  | ret (v : Option Ir.Val) : StopsWith X.W X.M s (.ret v m') → ExitRelX64 X.M X.f X.L X.c X.a0 v m' a' →
+      JumpTo X cuts ae s m' a'
+  | trap (k : Ir.TrapKind) (site : Option Nat) : StopsWith X.W X.M s (.trap k site m') → TrapHere X ae k site m' a' →
+      JumpTo X cuts ae s m' a'
+  | dead : Dead X.W X.M s → JumpTo X cuts ae s m' a'
+
+def PairEnd (X : Ctx) (ρ : SymEnv) (ae : OutcomeEnd) (ie : A64Leaf.IrSymEnd) (m' : Ir.Mem)
+    (a' : X64.State) : Prop :=
   match ie with
-  | .ret val => ae = .ret ∧ ∀ v, RetVal X.M X.f ρ val v → ExitRelX64 X.M X.f X.L X.c X.a0 v m' a'
-  | .jump tgt args => (∃ cs, ae = .atCut cs ∧ ∀ e, ArgVals X.T ρ args e →
-      ∃ e', Through X.W X.M (initState X.f tgt e m') (initState X.f cs.blk e' m') ∧
-        CutRelX64 X.T X.L X.c X.f cs X.a0 (initState X.f cs.blk e' m') a') ∨
-      ∀ e, ArgVals X.T ρ args e → DeadEnd X.W X.M (initState X.f tgt e m')
-  | .trap k site => ∃ pc stub, ae = .atStub pc stub ∧
-      X64.mapped a'.mem (a'.gprs X64.Reg.rsp - 8#64) 8 = true ∧
-      ∀ t, StubEnd X a' stub t → TrapRelX64 X.tenv X.L X.c X.a0 k site m' t
+  | .ret val => ∀ v, RetVal X.M X.f ρ val v → ExitRelX64 X.M X.f X.L X.c X.a0 v m' a'
+  | .jump _ _ => True
+  | .trap k site => TrapHere X ae k site m' a'
   | .unreachable => True
 
 def PairEnds : Prop :=
-  ∀ (X : Ctx) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
+  ∀ (X : Ctx) (cuts : List CutSpec) (ci : List (Nat × Bool × Nat)) (blk : Ir.Bid) (ao : Outcome) (io : IrSymOutcome)
     (ρ : SymEnv) (base : MemFn) (m' : Ir.Mem) (a' : X64.State),
-    LeafOk X → checkMatchPair X.M X.f X.fr ci blk ao io = .ok () →
+    LeafOk X → checkMatchPair X.M X.f X.fr cuts ci blk ao io = .ok () →
     evalSymCond ρ ao.cond = true → evalSymCond ρ io.cond = true →
     CanonIntsOk ρ ci → BlockEnv X ρ base → IrFacts X.L X.c ρ io m' → LogOk X ρ ao.state →
     MachRel ρ base (Outcome.last X ao) a' → EndAt X X.cuts ao.end_ a' →
@@ -283,9 +293,9 @@ structure StartRel (X : Ctx) (ρ : SymEnv) (st : BlockStart) (s : Ir.State) (a :
   ir : ∀ fr ∈ s.frames, IrEnvFindRel X.T ρ fr.env st.env
   nonNeg : NonNegVarsOk ρ st.nn
   canon : CanonIntsOk ρ st.ci
+  path : evalSymCond ρ st.ss.path = true
 
 structure StartOk (X : Ctx) (st : BlockStart) (s : Ir.State) (a : X64.State) (vars : Nat → BitVec 64) : Prop where
-  path : st.ss.path = .tt
   ci : st.ss.ci = st.ci
   steps : st.ss.steps = 0
   irWrites : SymWriteIr st.ss.writes = []

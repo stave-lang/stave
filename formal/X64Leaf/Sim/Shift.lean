@@ -460,6 +460,16 @@ theorem divisorOk_sound {ρ : SymEnv} {ss : SymState} {wd : X64.Width} {b : SymE
         change (BitVec.setWidth 32 (evalSymExpr ρ b)).signExtend 64 = 0#64
         rw [hl]; decide
 
+theorem underZext_low (ρ : SymEnv) (e : SymExpr) :
+    (evalSymExpr ρ (SymShift.underZext e)).setWidth 32 = (evalSymExpr ρ e).setWidth 32 := by
+  unfold SymShift.underZext
+  split
+  · simp only [evalSymExpr, A64Leaf.evalSymUn, A64.State.maskWidth, A64Leaf.zextBv]
+    apply BitVec.eq_of_toNat_eq
+    simp only [Nat.reduceLeDiff, ge_iff_le, ite_false, BitVec.toNat_setWidth]
+    omega
+  · rfl
+
 theorem differsLow_sound {ρ : SymEnv} {ss : SymState} {e : SymExpr} {v : BitVec 64}
     (hp : evalSymCond ρ ss.path = true) (hci : CanonIntsOk ρ ss.ci) (hv : X64.sext .d v = v)
     (h : SymShift.differsLow ss e v = true) : (evalSymExpr ρ e).setWidth 32 ≠ v.setWidth 32 := by
@@ -467,11 +477,11 @@ theorem differsLow_sound {ρ : SymEnv} {ss : SymState} {e : SymExpr} {v : BitVec
   rcases Bool.or_eq_true _ _ ▸ h with h | h
   · exact differs_sound hp .w e v h hz
   · obtain ⟨hc, hd⟩ := Bool.and_eq_true _ _ ▸ h
-    have he := canon_sound hci true e hc
-    refine differs_sound hp .x e v hd ?_
+    have he := canon_sound hci true (SymShift.underZext e) hc
+    refine differs_sound hp .x (SymShift.underZext e) v hd ?_
     rw [← he, ← hv]
-    change (BitVec.setWidth 32 (evalSymExpr ρ e)).signExtend 64 = (BitVec.setWidth 32 v).signExtend 64
-    rw [hz]
+    change (BitVec.setWidth 32 (evalSymExpr ρ (SymShift.underZext e))).signExtend 64 = (BitVec.setWidth 32 v).signExtend 64
+    rw [underZext_low, hz]
 
 theorem highU_sound {ρ : SymEnv} {ss : SymState} {wd : X64.Width} (h : SymShift.highOk ss false wd = true) :
     X64.trunc wd (evalSymExpr ρ (ss.regs X64.Reg.rdx)) = 0#64 := by
@@ -563,10 +573,28 @@ theorem divOk_q {n : Nat} {a b : BitVec 64} (hn : (BitVec.ofNat 128 n).toInt = a
   · simp only [ite_true, SymShift.armW, X64.trunc]; exact h2
   · simp only [ite_true, SymShift.armW, X64.trunc]; exact h3
 
+theorem small_low {ρ : SymEnv} {ci : List (Nat × Bool × Nat)} {e : SymExpr} (hci : CanonIntsOk ρ ci)
+    (h : SymShift.isSmall ci e = true) : (evalSymExpr ρ e).setWidth 32 ≠ 0x80000000#32 := by
+  intro hb
+  have he := congrArg (evalSymExpr ρ) (beq_iff_eq.mp h)
+  rw [A64Leaf.eval_simpCanon ρ ci hci, A64Leaf.eval_simpConst] at he
+  have h3 : BitVec.ofInt 64 ((evalSymExpr ρ e).setWidth 16).toInt = evalSymExpr ρ e := he
+  have h1 := BitVec.le_toInt ((evalSymExpr ρ e).setWidth 16)
+  have h2 := BitVec.toInt_lt (x := (evalSymExpr ρ e).setWidth 16)
+  rw [← h3] at hb
+  generalize ((evalSymExpr ρ e).setWidth 16).toInt = z at h1 h2 hb
+  have h4 := congrArg BitVec.toNat hb
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_ofInt, BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceSub, Int.reducePow,
+    Int.cast_ofNat_Int, Nat.reduceMod] at h4 h1 h2
+  omega
+
 theorem fits_d {ρ : SymEnv} {ss : SymState} {x y : SymExpr} (hp : evalSymCond ρ ss.path = true)
     (hci : CanonIntsOk ρ ss.ci) (h : SymShift.quotientFits ss .d x y = true) :
     ¬ ((evalSymExpr ρ x).setWidth 32 = 0x80000000#32 ∧ (evalSymExpr ρ y).setWidth 32 = -1#32) := by
   rintro ⟨ha, hb⟩
+  rcases Bool.or_eq_true _ _ ▸ h with h | h
+  rotate_left
+  · exact small_low hci h (by rw [underZext_low, ha])
   rcases Bool.or_eq_true _ _ ▸ h with h | h
   · have h1 := differsLow_sound hp hci (by decide) h
     rw [hb] at h1

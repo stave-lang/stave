@@ -350,11 +350,11 @@ theorem eval_a64ExtExpr (ρ : SymEnv) (v : SymExpr) (ext : A64.ExtendKind) (sh :
 
 theorem eval_evalBitOpSym (ρ : SymEnv) (op : A64.BitOp) (wd : A64.Width) (v e : SymExpr)
     (h : evalBitOpSym op wd v = some e) :
-    (op, wd) ≠ (.rev64, .w) ∧ op ≠ .rbit ∧ op ≠ .clz ∧
+    (op, wd) ≠ (.rev64, .w) ∧
     evalSymExpr ρ e = evalSymUn (match op with
       | .rev16 => .rev16 | .rev32 => .rev32 | .rev64 => .rev64 | .rbit => .rbit | .clz => .clz) wd (evalSymExpr ρ v) := by
   cases op <;> cases wd <;> simp [evalBitOpSym] at h
-  all_goals subst h; refine ⟨by decide, by decide, by decide, rfl⟩
+  all_goals subst h; refine ⟨by decide, rfl⟩
 
 private theorem maskWidth_w_not (v : BitVec 64) :
     A64.State.maskWidth .w (~~~A64.State.maskWidth .w v) = A64.State.maskWidth .w (~~~v) := by
